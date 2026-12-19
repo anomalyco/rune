@@ -177,7 +177,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
         {
             return;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (node_id, node_epoch, layer_opacity) = (n.id, n.epoch, n.vis.layer_opacity);
         let Some(p) = pending.filter(|p| p.node_idx == i && p.node_id == node_id) else {
             return;
@@ -349,7 +349,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
             if i == app_root || !self.is_unlifted_shape_leaf(i) {
                 return false;
             }
-            let Some(n) = self.tree.nodes.get(i).filter(|n| n.id == node_id) else {
+            let Some(n) = self.tree.get_node(i).filter(|n| n.id == node_id) else {
                 return false;
             };
             let scan_flags = k.scan_flags.get(i).copied().unwrap_or(0);

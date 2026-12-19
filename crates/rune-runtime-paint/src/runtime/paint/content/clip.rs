@@ -62,7 +62,7 @@ impl PaintContentClipCoreExt for RuntimeCore {
     /// grapheme). `None` when the cut fits. Leaves vertical bounds on the inherited `clip`.
     fn truncate_clip(&self, i: usize, (r, r_exact): ([f32; 4], [f32; 4]), sc: f32, clip: [f32; 4]) -> Option<[f32; 4]> {
         let s = self.env.scale;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (Some(spec), Some(laid)) = (&n.text(), n.text_layout()) else { return None };
         if !matches!(laid, TextLayout::Single(_) | TextLayout::Custom(_)) { return None; }
         if !(spec.truncate || n.elided.is_some()) { return None; }
@@ -86,7 +86,7 @@ impl PaintContentClipCoreExt for RuntimeCore {
     /// pixel-snapped line box at fractional DPI scales.
     fn text_clip(&self, i: usize, (r, r_exact): ([f32; 4], [f32; 4]), sc: f32, clip: [f32; 4]) -> Option<([f32; 4], [f32; 4], bool)> {
         let s = self.env.scale;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.input.is_some() { return None; }
         let (Some(spec), Some(laid)) = (&n.text(), n.text_layout()) else { return None };
         if !matches!(laid, TextLayout::Single(_) | TextLayout::Custom(_)) { return None; }
@@ -126,7 +126,7 @@ impl PaintContentClipCoreExt for RuntimeCore {
     /// outer bounds on an unclipped axis still sits clear of an ancestor rounded clip's corners.
     fn text_ink_bounds(&self, i: usize, (r, r_exact): ([f32; 4], [f32; 4]), sc: f32, tc: [f32; 4]) -> [f32; 4] {
         let s = self.env.scale;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (Some(spec), Some(layout)) = (&n.text(), n.text_layout().and_then(TextLayout::single)) else {
             return tc;
         };
@@ -175,7 +175,7 @@ impl PaintContentClipCoreExt for RuntimeCore {
         (mask, radii): ([f32; 4], [f32; 4]),
     ) -> bool {
         let s = self.env.scale;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (Some(spec), Some(inp)) = (&n.text(), &n.input) else {
             return true;
         };
@@ -223,14 +223,14 @@ impl PaintContentClipCoreExt for RuntimeCore {
         fade: [f32; 4],
         fade_origin: [f32; 4],
     ) -> bool {
-        let Some(spec) = &self.tree.nodes[i].text() else { return false };
+        let Some(spec) = &self.tree.node(i).text() else { return false };
         if !spec.truncate_fade { return false; }
         let Some((text_clip, bounds, true)) = self.text_clip(i, (r, r_exact), sc, clip) else { return false };
         let width = (spec.style.size * spec.cold.fade_em * sc * self.env.scale)
             .min((bounds[2] - bounds[0]).max(0.0))
             .clamp(0.0, 65504.0);
         if width <= 0.0 { return false; }
-        let line = self.tree.nodes[i].text_layout().and_then(TextLayout::single).map_or(crate::el::Flow::Ltr, |l| crate::el::Flow::of_layout(l));
+        let line = self.tree.node(i).text_layout().and_then(TextLayout::single).map_or(crate::el::Flow::Ltr, |l| crate::el::Flow::of_layout(l));
         let own = if (spec.align == Align::End) != (line == crate::el::Flow::Rtl) {
             [width, 0.0, 0.0, 0.0]
         } else {
@@ -256,7 +256,7 @@ impl PaintContentClipCoreExt for RuntimeCore {
         let Some(text_start) = text_start else { return };
         let s = self.env.scale;
         if let Some((text_clip, bounds, overflows)) = self.text_clip(i, (r, r_exact), sc, clip)
-            && let Some(spec) = &self.tree.nodes[i].text()
+            && let Some(spec) = &self.tree.node(i).text()
         {
             let mut widths = fade;
             let mut origins = fade_origin;
@@ -266,7 +266,7 @@ impl PaintContentClipCoreExt for RuntimeCore {
                 // past the box on that side. An Arabic title in a left-to-right row fades on the
                 // left and keeps its first words whole; a Latin one in a right-to-left row on the
                 // right.
-                let line = self.tree.nodes[i].text_layout().and_then(TextLayout::single).map_or(crate::el::Flow::Ltr, |l| crate::el::Flow::of_layout(l));
+                let line = self.tree.node(i).text_layout().and_then(TextLayout::single).map_or(crate::el::Flow::Ltr, |l| crate::el::Flow::of_layout(l));
                 let own = if (spec.align == Align::End) != (line == crate::el::Flow::Rtl) { [width, 0.0, 0.0, 0.0] }
                     else { [0.0, 0.0, width, 0.0] };
                 inherit_fade(&mut widths, &mut origins, text_clip, bounds, own);

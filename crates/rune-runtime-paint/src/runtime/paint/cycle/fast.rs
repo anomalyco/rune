@@ -345,7 +345,7 @@ impl PaintStateCycleFastExt for paint_state::PaintState {
 impl PaintCycleFastCoreExt for RuntimeCore {
     #[inline]
     fn wants_leaf_opacity_slot(&self, i: usize) -> bool {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if let Some(l) = n.looping.as_deref() {
             return matches!(
                 l.kind,
@@ -359,7 +359,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
     }
 
     fn maybe_open_track_layer(&mut self, info: &CycleLayerOpen) {
-        let n = &self.tree.nodes[info.node];
+        let n = self.tree.node(info.node);
         let Some(source) = opacity_slot_source(&self.scene, n) else { return };
         if self.paint.keep.or_init().cycles.open_cycle.is_some()
             || self.paint.keep.or_init().cycles.open_sequence.is_some()
@@ -400,10 +400,9 @@ impl PaintCycleFastCoreExt for RuntimeCore {
     }
 
     fn maybe_record_leaf_track(&mut self, info: &LeafCycleInfo) {
-        let end = super::super::slide::subtree_end(&self.tree.nodes, info.node);
         // Never record a parent whose children were `.raise()`d / lifted into a separate paint slot.
-        if end != info.node + 1 { return; }
-        let n = &self.tree.nodes[info.node];
+        if crate::runtime::paint::helpers::tree_has_child(&self.tree, info.node) { return; }
+        let n = self.tree.node(info.node);
         let Some(source) = opacity_slot_source(&self.scene, n) else { return };
         if self.paint.keep.or_init().cycles.open_cycle.is_some()
             || self.paint.keep.or_init().cycles.open_sequence.is_some()
@@ -464,7 +463,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
         let has_rewind_target = n.key.is_some() || n.trace_name.is_some();
         let rewind_exact = !has_rewind_target || pinh_opacity == 1.0;
         self.paint.keep.or_insert().cycles.track_slots.push(OpacityTrackSlot {
-            node: info.node, node_id: n.id, end, source, layer_opacity: 1.0,
+            node: info.node, node_id: n.id, end: info.node + 1, source, layer_opacity: 1.0,
             pinh_paint_opacity: info.pinh_paint_opacity, pinh_opacity, hairline_alpha: info.hairline_alpha,
             fold_scale: 1.0, from_folded_layer: false, must_stay_isolated: false,
             o_side_lock, leaf_alpha, hit_scale: pinh_opacity, scales_paint_opacity: true,
@@ -560,7 +559,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
             let lists = self.node_lists();
             let (slots, offsets) = { let c = &self.paint.keep.or_init().cycles; (&c.track_slots, &c.offsets) };
             for &i in &lists.live {
-                let node = &self.tree.nodes[i];
+                let node = self.tree.node(i);
                 if let Some(lt) = node.text().and_then(|t| t.cold.live.as_ref())
                     && lt.is_dirty(node.cold.get().and_then(|c| c.live_text_seen))
                     && !crate::runtime::selectable::freeze::has_frozen_live_node(&self.edit.selectable.frozen_texts, node)
@@ -659,7 +658,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
                     (s.node, s.node_id)
                 };
                 let mut v_commit = None;
-                if let Some(rare) = self.tree.nodes[node_idx].cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                if let Some(rare) = self.tree.node_mut(node_idx).cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
                     for bound in &mut rare.live {
                         if bound.property == Property::Opacity && bound.is_tween() && bound.enter.is_none() && bound.leave.is_none() {
                             let prev_seen = bound.seen;
@@ -698,7 +697,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
                     (s.node, s.node_id)
                 };
                 let mut commit = false;
-                if let Some(rare) = self.tree.nodes[node_idx].cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                if let Some(rare) = self.tree.node_mut(node_idx).cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
                     for bound in &mut rare.live {
                         if bound.property == Property::Offset && bound.is_tween() && bound.enter.is_none() && bound.leave.is_none() {
                             let prev_seen = bound.seen;

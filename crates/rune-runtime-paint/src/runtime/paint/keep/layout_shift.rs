@@ -264,7 +264,7 @@ fn plan_layout_shift(
         || !shift::f32_same(pinh.dx, sr_origin[0]) || !shift::f32_same(pinh.dy, sr_origin[1])
         || !shift::f32_same(pinh.rigid[0], sr_origin[2]) || !shift::f32_same(pinh.rigid[1], sr_origin[3])
     { return None; }
-    let parent = rt.tree.nodes[i].parent();
+    let parent = rt.tree.node(i).parent();
     if let Some(p) = parent && (rt.paint.self_origin_delta.get(p).is_some_and(|&v| v != ([0.0; 2], [0.0; 2])) || rt.paint.offset_snap_now.get(p).is_some_and(Option::is_some)) { return None; }
     let sticky_band = |sf: [f32; 8]| {
         [sf[0], sf[1], f32::NEG_INFINITY, f32::INFINITY, sf[4], sf[5], f32::NEG_INFINITY, f32::INFINITY]
@@ -296,8 +296,8 @@ fn plan_layout_shift(
     };
     let (s, pow2) = (rt.env.scale, shift::is_pow2_scale(rt.env.scale));
     if !s.is_finite() || s <= 0.0 { return None; }
-    let p0 = rt.scene.presented(rt.tree.nodes[i].id)?;
-    let (rect_pt0, sr0) = offscreen_node_rect_px(&p0, &rt.tree.nodes[i], rt.geom(), pinh.dx, pinh.dy, rt.paint.row_h_at(i), s);
+    let p0 = rt.scene.presented(rt.tree.node(i).id)?;
+    let (rect_pt0, sr0) = offscreen_node_rect_px(&p0, rt.tree.node(i), rt.geom(), pinh.dx, pinh.dy, rt.paint.row_h_at(i), s);
     let (cur_drawn0, old_drawn0) = ([sr0[0] / s, sr0[1] / s, (sr0[2] - sr0[0]) / s, (sr0[3] - sr0[1]) / s], k.drawn[o]);
     if cur_drawn0[3].to_bits() != old_drawn0[3].to_bits() { return None; }
     let (ddx, ddy, ddx_px, ddy_px, slack_text) = if len == 1
@@ -350,7 +350,7 @@ fn plan_layout_shift(
     let (eff_shift_x, mut depth, mut common_shift_x, mut any_gliding, mut common_outline_rebase, mut root_scroll_y) = ((rigid_x + 0.5).floor(), 0usize, None::<f32>, false, None::<(f32, f32, f32)>, None::<[f32; 2]>);
     let mut stack = [(0usize, None::<pixel_snap::Parent>, false, 1.0f32, 0.0f32); MAX_STACK_DEPTH];
     for d in 0..len {
-        let (j, old_j, n) = (i + d, o + d, &rt.tree.nodes[i + d]);
+        let (j, old_j, n) = (i + d, o + d, rt.tree.node(i + d));
         if rt.paint.spatial.prev_sid_of(old_j) != rt.paint.spatial.cur_sid() || store.is_node_animating(n.id) || store.get(n.id, prop::OFFSET).is_some()
             || pose::size_frac(&rt.scene, n) != [None, None] || rt.paint.row_dy_at(j) != 0.0
             || rt.paint.row_dy_exact_at(j) != 0.0 || rt.paint.row_phase_pt_at(j) != 0.0
@@ -435,7 +435,7 @@ fn plan_layout_shift(
             } else if rt.paint.pixel_snap.or_init().node_gliding(n.id) || out_sp.is_some() {
                 return None;
             }
-            if j + 1 < end && rt.tree.nodes[j + 1].parent() == Some(j) {
+            if j + 1 < end && rt.tree.node(j + 1).parent() == Some(j) {
                 if depth >= MAX_STACK_DEPTH { return None; }
                 stack[depth] = (j, out_sp, steps, eff_op, next_grp);
                 depth += 1;
@@ -576,7 +576,7 @@ fn fold_child_rec(nodes: &[Node], k: &mut PaintKeep, child: usize, parent: usize
     id: NodeId, root_i: usize, outer_clip: [f32; 4], s: f32, for_hit: bool,
 ) -> Option<[f32; 4]> {
     let &idx = tree.node_index.get(&id)?;
-    let (n, h, p) = (&tree.nodes[idx], paint.inh_scratch[idx], scene.presented(id)?);
+    let (n, h, p) = (tree.node(idx), paint.inh_scratch[idx], scene.presented(id)?);
     let (rect_pt, _) = offscreen_node_rect_px(&p, n, geom, h.dx, h.dy, paint.row_h_at(idx), s);
     let mut out = if for_hit { rect_pt.map(|v| (v * s) / s) } else { rect_pt };
     if let Some(pr) = n.parent() {
@@ -660,7 +660,7 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
                     }
                 }
                 if (self.paint.keep.or_init().prev_shift[o].extra_flags & shift::HAS_TRUE_OUTLINE) != 0 {
-                    for j in i..end { if self.tree.nodes[j].text().is_some() { self.text.keep_outline_moving(self.tree.nodes[j].id.0); } }
+                    for j in i..end { if self.tree.node(j).text().is_some() { self.text.keep_outline_moving(self.tree.node(j).id.0); } }
                     self.paint.keep.or_insert().has_outlines = true;
                 }
             }
@@ -676,9 +676,9 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
         for d in 0..len {
             let (idx, old_idx) = (i + d, o + d);
             if has_layer && (self.paint.keep.or_init().prev_shift[old_idx].flags & shift::SELF_LAYER) != 0 { layer_end = layer_end.max((self.paint.keep.or_init().prev[old_idx].end as usize).saturating_sub(o)); }
-            if shift_round && (self.tree.nodes[idx].vis.clip_radius.is_some() || self.tree.nodes[idx].vis.clip_corners.is_some()) { round_end = round_end.max((self.paint.keep.or_init().prev[old_idx].end as usize).saturating_sub(o)); }
+            if shift_round && (self.tree.node(idx).vis.clip_radius.is_some() || self.tree.node(idx).vis.clip_corners.is_some()) { round_end = round_end.max((self.paint.keep.or_init().prev[old_idx].end as usize).saturating_sub(o)); }
             let (ent_sp, ent_steps) = if d == 0 { (plan.entering_snap_parent, plan.entering_steps) } else {
-                let pr = self.tree.nodes[idx].parent().unwrap();
+                let pr = self.tree.node(idx).parent().unwrap();
                 while depth > 0 && stack[depth - 1].0 != pr { depth -= 1; }
                 (stack[depth - 1].1, stack[depth - 1].2)
             };
@@ -689,12 +689,12 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
                 [expected_drawn_coord(old_drawn[0], sp.ddx, s, pow2), expected_drawn_coord(old_drawn[1], sp.ddy, s, pow2), old_drawn[2], old_drawn[3]]
             };
             self.paint.drawn[idx] = new_drawn;
-            let (old_h, steps) = (self.paint.keep.or_init().inh[old_idx], ent_steps || self.tree.nodes[idx].vis.cold.get().is_some_and(|c| c.motion_snaps));
+            let (old_h, steps) = (self.paint.keep.or_init().inh[old_idx], ent_steps || self.tree.node(idx).vis.cold.get().is_some_and(|c| c.motion_snaps));
             let (mut h, old_cold) = (old_h, old_h.cold);
             if has_mods && h.mod_id != 0 {
                 let old_m = h.mod_id;
                 h.mod_id = if old_m == last_mod.0 { last_mod.1 } else {
-                    let pm = self.tree.nodes[idx].parent().map_or(0, |pr| self.paint.inh_scratch[pr].mod_id);
+                    let pm = self.tree.node(idx).parent().map_or(0, |pr| self.paint.inh_scratch[pr].mod_id);
                     let m = inh::store_inh_mod_in(&mut self.paint.inh_mods, pm, self.paint.keep.or_init().inh_mods[old_m as usize - 1]);
                     last_mod = (old_m, m);
                     m
@@ -704,9 +704,9 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
             let (mut new_sp, mut sp_changed) = (old_c.snap_parent, false);
             if plan.slack_text.is_none() && sp.mode == shift::ShiftMode::Visible && self.paint.keep.or_init().seen.get(old_idx).copied().unwrap_or(false) {
                 if sp.ddy == 0.0 {
-                    let node_id = self.tree.nodes[idx].id;
+                    let node_id = self.tree.node(idx).id;
                     let p = self.scene.presented(node_id).unwrap();
-                    let (_, next_sp, gl, _) = eval_node_snap_x(self, &self.tree.nodes[idx], &p, drawn_to_rx(new_drawn, s), drawn_to_rx(old_drawn, s), old_c.snap_parent, ent_sp, steps, self.paint.keep.or_init().prev_shift[old_idx].flags, (plan.entering_dx, sp.ddx_px, rigid_x, eff_shift_x), plan.entering_in_scroll, s).unwrap();
+                    let (_, next_sp, gl, _) = eval_node_snap_x(self, self.tree.node(idx), &p, drawn_to_rx(new_drawn, s), drawn_to_rx(old_drawn, s), old_c.snap_parent, ent_sp, steps, self.paint.keep.or_init().prev_shift[old_idx].flags, (plan.entering_dx, sp.ddx_px, rigid_x, eff_shift_x), plan.entering_in_scroll, s).unwrap();
                     if gl { self.paint.pixel_snap.or_insert().commit_kept_x_glide(node_id, ent_sp); }
                     if old_c.snap_parent.is_some() { (new_sp, sp_changed) = (next_sp, true); }
                 } else if let Some(old_sp) = old_c.snap_parent {
@@ -715,7 +715,7 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
             }
             let shift_node_round = shift_round && d < round_end;
             if has_hover || shift_node_round || sp.group_rect_moved || sp.fade_origin_changed || sp_changed {
-                let (mut cold, n) = (old_c, &self.tree.nodes[idx]);
+                let (mut cold, n) = (old_c, self.tree.node(idx));
                 if has_hover || sp.group_rect_moved {
                     let ent_gr = if d == 0 { sp.outer_group_rect } else { let pc = self.paint.inh_scratch[n.parent().unwrap()].cold; if pc == 0 { inh::DEFAULT_GROUP_RECT } else { self.paint.inh_cold[pc as usize - 1].group_rect } };
                     cold.group_rect = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
@@ -729,14 +729,14 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
             } else if old_cold != 0 {
                 h.cold = shift::remap_kept_inh_cold_one(&self.tree.nodes, &self.paint.inh_scratch, &mut self.paint.inh_cold, self.paint.keep.or_init(), (i, o, idx), old_cold, &mut last_cold);
             }
-            let parent_cid = self.tree.nodes[idx].parent().map_or(inh::CLIP_DEFAULT, |pr| self.paint.inh_scratch[pr].clip_id);
+            let parent_cid = self.tree.node(idx).parent().map_or(inh::CLIP_DEFAULT, |pr| self.paint.inh_scratch[pr].clip_id);
             if has_clip || has_layer || sp.clip_changed {
                 let (cur_c, cur_pc) = if sp.mode == shift::ShiftMode::Visible {
                     let (mut c, mut pc) = self.paint.keep.or_init().prev_inh_clips_of(&old_h);
                     patch_visible_clips_xy(&mut c, &mut pc, &sp, has_clip, d < layer_end);
                     (c, pc)
                 } else {
-                    let n = &self.tree.nodes[idx];
+                    let n = self.tree.node(idx);
                     let (lc, mut pc) = if d == 0 { (sp.outer_clip, sp.outer_paint_clip) } else { inh::resolve_inh_clips(&self.paint.inh_scratch[n.parent().unwrap()], &self.paint.inh_clips, &self.paint.inh_cold) };
                     if let Some(axes) = if n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some() { Some(crate::el::ClipAxes::Both) } else { n.clip_axes() } {
                         pc = axes.intersect(pc, [new_drawn[0] * s, new_drawn[1] * s, (new_drawn[0] + new_drawn[2]) * s, (new_drawn[1] + new_drawn[3]) * s]);
@@ -753,12 +753,12 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
             }
             self.paint.inh_scratch[idx] = h;
             if has_sticky { self.scroll.sticky_frame.copy_shifted_one(idx, old_idx, &self.paint.keep.or_init().sticky_frame, sp.ddx, sp.ddy, &mut last_sticky); }
-            if idx + 1 < end && self.tree.nodes[idx + 1].parent() == Some(idx) { stack[depth] = (idx, new_sp, steps); depth += 1; }
+            if idx + 1 < end && self.tree.node(idx + 1).parent() == Some(idx) { stack[depth] = (idx, new_sp, steps); depth += 1; }
         }
         if sp.mode == shift::ShiftMode::Visible && !pow2 && (r.range_mask & RANGE_HIT_ANY) != 0 {
             recompute_non_pow2_hits(self, i, sp.outer_clip, bases, s);
         }
-        let (root_up, k) = (self.tree.nodes[i].parent().map_or(0, |pr| (i - pr) as u32), self.paint.keep.or_insert());
+        let (root_up, k) = (self.tree.node(i).parent().map_or(0, |pr| (i - pr) as u32), self.paint.keep.or_insert());
         let deltas = reclip::RebaseDeltas::new(r.inst_start, r.extra_starts(&k.prev_rec_extras), bases, o, i);
         for d in 0..len {
             let (idx, p, mut ps) = (i + d, k.prev[o + d], k.prev_shift[o + d]);
@@ -773,7 +773,7 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
                 ps.origin_id = shift::intern_shift_origin(&mut k.shift_origins, prev_o);
             }
             let new_inh = if d == 0 { ps.inh_base = sp.inh_base; sp.inh_full } else {
-                let cpinh = self.paint.inh_scratch[self.tree.nodes[idx].parent().unwrap()];
+                let cpinh = self.paint.inh_scratch[self.tree.node(idx).parent().unwrap()];
                 let cp_cold = if cpinh.cold == 0 { &InhCold::DEFAULT } else { &self.paint.inh_cold[cpinh.cold as usize - 1] };
                 let cp_clips = inh::resolve_inh_clips(&cpinh, &self.paint.inh_clips, &self.paint.inh_cold);
                 if !has_sticky && !shift_round && cp_cold.snap_parent.is_none() {

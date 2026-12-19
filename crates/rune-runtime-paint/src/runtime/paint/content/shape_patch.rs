@@ -519,7 +519,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
         in_open_layer: bool,
     ) {
         let pending = self.paint.fast.get_mut().and_then(|fast| fast.pending_shape_slot.take());
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let is_versioned = n
             .vis
             .cold
@@ -601,12 +601,11 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             }
             return;
         }
-        let nodes = &self.tree.nodes;
-        let node_index = &self.tree.node_index;
+        let tree = &self.tree;
         let is_mounted_versioned = |id: &NodeId| {
-            node_index
+            tree.node_index
                 .get(id)
-                .and_then(|&i| nodes.get(i))
+                .and_then(|&i| tree.get_node(i))
                 .and_then(|n| n.vis.cold.get())
                 .and_then(|vc| vc.shape_builder.as_ref())
                 .is_some_and(|sb| sb.is_versioned())
@@ -701,7 +700,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
         let mut ok = true;
 
         for &i in &self.tree.versioned_shape_nodes {
-            let Some(n) = self.tree.nodes.get(i) else { ok = false; break };
+            let Some(n) = self.tree.get_node(i) else { ok = false; break };
             let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()) else {
                 ok = false; break;
             };
@@ -883,7 +882,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             self.paint.fast.or_insert().record_painted_rev(p.node_id, p.node_epoch, p.rev);
             self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev, p.shape_flags);
             let staged = p.staged_shape.take();
-            let evicted = if let Some(sb) = self.tree.nodes.get(p.node_idx)
+            let evicted = if let Some(sb) = self.tree.get_node(p.node_idx)
                 .and_then(|n| n.vis.cold.get())
                 .and_then(|vc| vc.shape_builder.as_ref())
             {

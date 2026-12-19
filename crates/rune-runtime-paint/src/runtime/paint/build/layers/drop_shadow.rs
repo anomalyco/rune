@@ -35,7 +35,7 @@ impl PaintBuildLayersDropShadowCoreExt for RuntimeCore {
         if skip_paint || !paint_visible_alpha {
             return None;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.vis.alpha_cast == 0 && !self.motion.has_retreating_shadows(n.id) {
             return None;
         }
@@ -69,7 +69,7 @@ impl PaintBuildLayersDropShadowCoreExt for RuntimeCore {
         rounded: &mut Option<([f32; 4], [f32; 4])>,
         layers: &mut Vec<(usize, usize, usize)>,
     ) -> Option<usize> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let focus_flat = n.focus.flat_within && self.focus_within(i);
         if focus_flat {
             return None;
@@ -109,7 +109,7 @@ impl PaintBuildLayersDropShadowCoreExt for RuntimeCore {
         box_rect: [f32; 4],
         eff_scale: f32,
     ) -> Option<LayerDropShadowDraw> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let srgb = self.paint.srgb_blend;
         let (eff_brightness, _, eff_color_matrix) = self.node_eff_color_filters(i, pcold);
         let mut entries = [DropShadowEntry::default(); MAX_DROP_SHADOWS];

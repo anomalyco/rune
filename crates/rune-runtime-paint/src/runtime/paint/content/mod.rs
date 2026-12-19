@@ -44,18 +44,18 @@ impl PaintContentCoreExt for RuntimeCore {
         glyph_count: &mut usize,
     ) -> Option<usize> {
         let s = self.env.scale;
-        let link_fx = self.tree.nodes[i].text().is_some().then(|| self.link_fx(i));
-        let node_id = self.tree.nodes[i].id;
-        let text_color = self.tree.nodes[i].vis.icon.as_ref().map(|(_, c)| *c)
-            .or_else(|| self.tree.nodes[i].text().map(|sp| sp.color))
+        let link_fx = self.tree.node(i).text().is_some().then(|| self.link_fx(i));
+        let node_id = self.tree.node(i).id;
+        let text_color = self.tree.node(i).vis.icon.as_ref().map(|(_, c)| *c)
+            .or_else(|| self.tree.node(i).text().map(|sp| sp.color))
             .map(|c| self.color(node_id, P_TEXT, c));
         // A terminal's cell grid paints its rows itself (`grid.rs`).
-        if let Some(g) = self.tree.nodes[i].vis.grid.as_deref() {
+        if let Some(g) = self.tree.node(i).vis.grid.as_deref() {
             let grid_s = if b.sc == 1.0 { s } else { s * b.sc };
-            let vis = &self.tree.nodes[i].vis;
+            let vis = &self.tree.node(i).vis;
             let grid_color = vis.grid_color.or(self.commit.defaults.foreground).unwrap_or(Color::WHITE);
             let caret_color = vis.grid_caret_color;
-            crate::runtime::hooks::paint_grid(&mut self.paint, node_id, self.tree.nodes[i].flow(), grid_s, g, grid_color, caret_color, b.r, b.r_exact, b.clip, b.fade, b.o, glyph_count, &mut self.text, &mut self.images, &mut self.instances);
+            crate::runtime::hooks::paint_grid(&mut self.paint, node_id, self.tree.node(i).flow(), grid_s, g, grid_color, caret_color, b.r, b.r_exact, b.clip, b.fade, b.o, glyph_count, &mut self.text, &mut self.images, &mut self.instances);
         }
         self.fill_visible_by_line(
             i,
@@ -69,16 +69,16 @@ impl PaintContentCoreExt for RuntimeCore {
             (b.gliding || b.rigid_gliding[1]) && !b.rotated,
             b.shown,
         );
-        let group = group_lit(&self.scene, &self.tree.nodes[i], b.group);
+        let group = group_lit(&self.scene, self.tree.node(i), b.group);
         self.paint_box_shape_and_pixels(i, &b);
-        if let (Some((ic, _)), Some(tc)) = (self.tree.nodes[i].vis.icon.clone(), text_color) {
+        if let (Some((ic, _)), Some(tc)) = (self.tree.node(i).vis.icon.clone(), text_color) {
             crate::runtime::hooks::paint_leaf_icon(self, i, &b, &ic, group, tc);
             None
-        } else if self.tree.nodes[i].text_spec().is_some_and(|t| t.positioned().is_some()) {
+        } else if self.tree.node(i).text_spec().is_some_and(|t| t.positioned().is_some()) {
             let text_start = self.instances.len();
             self.paint_positioned_text(i, &b, text_color, link_fx.as_ref(), sel_ranges, mark_ranges);
             Some(text_start)
-        } else if self.tree.nodes[i].text().is_some() && self.tree.nodes[i].text_layout().is_some() {
+        } else if self.tree.node(i).text().is_some() && self.tree.node(i).text_layout().is_some() {
             let (Some(tc), Some(lfx)) = (text_color, link_fx) else { return None };
             self.paint_leaf_text(i, &b, group, tc, lfx, sel_ranges, mark_ranges, glyph_count)
         } else {

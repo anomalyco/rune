@@ -641,7 +641,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
                 lo = lo.min(r_inst[0] as usize);
                 hi = hi.max(r_inst[1] as usize);
             }
-            cur = self.tree.nodes.get(idx).and_then(|n| n.parent());
+            cur = self.tree.get_node(idx).and_then(|n| n.parent());
         }
         (lo, hi)
     }

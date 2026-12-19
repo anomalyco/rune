@@ -311,7 +311,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         }
         let store = self.scene.store();
         keep.drawn_loops.iter().any(|&i| {
-            self.tree.nodes.get(i).is_some_and(|n| {
+            self.tree.get_node(i).is_some_and(|n| {
                 let node_t = store.node_time(n.id);
                 self.motion.loop_runs(n.id, node_t, self.reduced_motion)
                     || self.motion.loop_track(n.id).is_some_and(|tr| {
@@ -456,7 +456,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             }) else {
                 return true;
             };
-            let node = &self.tree.nodes[owner];
+            let node = self.tree.node(owner);
             if recs[owner].id != node.id || node.hidden() {
                 return true;
             }

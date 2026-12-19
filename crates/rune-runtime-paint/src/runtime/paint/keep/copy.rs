@@ -129,7 +129,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
     fn classify_unclean_node(&self, i: usize) -> PaintKeepMissReason {
         let k = self.paint.keep.or_init();
         let flags = k.scan_flags.get(i).copied().unwrap_or(0);
-        let node = &self.tree.nodes[i];
+        let node = self.tree.node(i);
         let o = if k.last_same_topo {
             i as u32
         } else {
@@ -234,7 +234,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         let k = self.paint.keep.or_init();
         let reason = if k.in_lifted || (k.on && k.scan_flag(i, SCAN_KEEP)) { PaintKeepMissReason::EffectOrLayer }
             else if k.has_lifted && k.scan_flag(i, SCAN_LIFTED_EXCL) { PaintKeepMissReason::LiftedAncestor }
-            else { scan::classify_unfit_node(&self.tree.nodes[i]) };
+            else { scan::classify_unfit_node(self.tree.node(i)) };
         self.paint.keep.or_insert().bump_pass_miss_reason(reason);
     }
 
@@ -484,7 +484,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         // Copying popped `i` from `k.open` and skipped `keep_close`, so fold its shift
         // metadata (INNER_CLIP, bounds, cull, hits, visibility) into its freshly painted parent.
         let k = self.paint.keep.or_insert();
-        if let Some(p) = self.tree.nodes[i].parent() {
+        if let Some(p) = self.tree.node(i).parent() {
             let closed = k.recs[i];
             if !closed.keep() { k.recs[p].set_keep(false); }
             if !closed.layout_vis() { k.recs[p].set_layout_vis(false); }
@@ -498,7 +498,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     #[inline]
     fn can_coalesce_keep_siblings(&self, i: usize, o: usize, r: PaintRec, inh: u64, layer: u32, vp_changed: bool, tree_order: bool) -> bool {
-        let (k, slot, node_i, has_sticky) = (self.paint.keep.or_init(), r.capture_slot(), &self.tree.nodes[i], self.tree.has_sticky);
+        let (k, slot, node_i, has_sticky) = (self.paint.keep.or_init(), r.capture_slot(), self.tree.node(i), self.tree.has_sticky);
         if (tree_order
             && (!k.same_layer_order
                 || self.paint.layer_paint_order.len() != self.tree.nodes.len()
@@ -514,7 +514,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             || (has_sticky && (self.scroll.sticky_frame.is_ancestor(i) || k.sticky_frame.raw_idx(i) == u16::MAX))
             || self.paint.row_dy_at(i) != 0.0 || self.paint.row_dy_exact_at(i) != 0.0 || self.paint.row_phase_pt_at(i) != 0.0
         { return false; }
-        let Some(p) = node_i.parent().filter(|&p| self.tree.nodes[p].text().is_none()) else { return false };
+        let Some(p) = node_i.parent().filter(|&p| self.tree.node(p).text().is_none()) else { return false };
         let parent_inh = self.paint.inh_scratch[p];
         parent_inh.cold == 0 || self.paint.inh_cold_of(&parent_inh).first_fade >= 1.0
     }
@@ -604,7 +604,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
     #[inline(never)]
     fn keep_copy_siblings(&mut self, i: usize, first_end: usize, inh: u64, glyph_count: &mut usize) -> usize {
         let (n, has_sticky) = (self.tree.nodes.len(), self.tree.has_sticky);
-        let parent = self.tree.nodes[i].parent().expect("checked by can_coalesce_keep_siblings");
+        let parent = self.tree.node(i).parent().expect("checked by can_coalesce_keep_siblings");
         let (slot, first_sticky, inst_lo, mut inst_hi, mut total_glyphs, mut merged_ranges, mut end, mut sib_count, mut has_marker, mut has_unboxed, mut all_kept_copy, mut any_range_mask, mut extras_span, mut extras_contig) = {
             let k = self.paint.keep.or_init();
             let r0 = k.prev[i];
@@ -626,7 +626,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         })).flatten();
         let (tree_order, order_pos) = (!self.paint.layer_paint_order.is_empty(), self.paint.keep.or_init().cur_paint_index);
         while end < n {
-            let (next, node_next, k) = (end, &self.tree.nodes[end], self.paint.keep.or_init());
+            let (next, node_next, k) = (end, self.tree.node(end), self.paint.keep.or_init());
             if node_next.parent() != Some(parent) || node_next.hidden() || node_next.vis_flags.raise()
                 || node_next.above.is_some() || node_next.material.is_some() || node_next.vis.has_surface()
                 || node_next.virtual_list() || node_next.scroll.is_some() || node_next.sticky.is_some() || !self.paint.spatial.can_reuse_keep_node(next, next)
@@ -777,8 +777,8 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         shift::copy_kept_visible(self, r, bases, glyph_count, None);
         if (self.paint.keep.or_init().prev_shift[o].extra_flags & shift::HAS_TRUE_OUTLINE) != 0 {
             for j in i..end {
-                if self.tree.nodes[j].text().is_some() {
-                    self.text.keep_outline_moving(self.tree.nodes[j].id.0);
+                if self.tree.node(j).text().is_some() {
+                    self.text.keep_outline_moving(self.tree.node(j).id.0);
                 }
             }
             self.paint.keep.or_insert().has_outlines = true;
@@ -797,7 +797,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         let k = self.paint.keep.or_insert();
         k.shift[i..end].copy_from_slice(&k.prev_shift[o..o + len]);
         k.remap_shift_origins_range(i, len);
-        let root_up = self.tree.nodes[i].parent().map_or(0, |pr| (i - pr) as u32);
+        let root_up = self.tree.node(i).parent().map_or(0, |pr| (i - pr) as u32);
         let prev_recs = &k.prev[o..o + len];
         let dst_recs = &mut k.recs[i..end];
         let prev_extras = &k.prev_rec_extras;

@@ -220,7 +220,7 @@ impl PaintCycleLayersCoreExt for RuntimeCore {
     /// turn it into a cycle slot (either open layer or folded single primitive) once its subtree
     /// completes.
     fn maybe_open_cycle_layer(&mut self, info: CycleLayerOpen) {
-        let n = &self.tree.nodes[info.node];
+        let n = self.tree.node(info.node);
         let curve = match n.looping.as_ref().map(|l| l.kind) {
             Some(rune_motion::LoopKind::OpacityCycle(curve)) => curve,
             Some(rune_motion::LoopKind::Sequence(seq)) => {
@@ -266,7 +266,7 @@ impl PaintCycleLayersCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     fn maybe_record_leaf_cycle(&mut self, info: LeafCycleInfo) {
-        let n = &self.tree.nodes[info.node];
+        let n = self.tree.node(info.node);
         let curve = match n.looping.as_ref().map(|l| l.kind) {
             Some(rune_motion::LoopKind::OpacityCycle(curve)) => curve,
             Some(rune_motion::LoopKind::Sequence(seq)) => {

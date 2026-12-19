@@ -107,6 +107,52 @@ use crate::runtime::paint::intersect;
     record_presence_blur_cohort_cold(
         cohort,
         nodes,
+        None,
+        present_len,
+        i,
+        raw_edges,
+        pinh_scale,
+        anchor,
+        anchor_to,
+        clip,
+        vp,
+        s,
+        max_blur_pt,
+        cur_blur_pt,
+    );
+}
+
+/// [`crate::runtime::types::TreeState`]-backed variant of [`record_presence_blur_cohort_node`]
+/// walking present descendants via `SlotTopo` when synchronized (skipping retained exiting tails).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime::paint) fn record_presence_blur_cohort_tree(
+    cohort: &mut Vec<BlurCohortSlot>,
+    tree: &crate::runtime::types::TreeState,
+    scene: &rune_motion::Scene,
+    present_len: usize,
+    enabled: bool,
+    i: usize,
+    raw_edges: [f32; 4],
+    pinh_scale: f32,
+    anchor: [f32; 2],
+    anchor_to: [f32; 2],
+    clip: [f32; 4],
+    vp: [f32; 4],
+    s: f32,
+    cur_blur_pt: f32,
+) {
+    if !enabled {
+        return;
+    }
+    let max_blur_pt = scene.active_presence_blur(tree.node(i).id);
+    if !(max_blur_pt > 0.0 && max_blur_pt.is_finite()) {
+        return;
+    }
+    record_presence_blur_cohort_cold(
+        cohort,
+        &tree.nodes,
+        tree.topo_is_synced().then_some(tree),
         present_len,
         i,
         raw_edges,
@@ -127,6 +173,7 @@ use crate::runtime::paint::intersect;
 fn record_presence_blur_cohort_cold(
     cohort: &mut Vec<BlurCohortSlot>,
     nodes: &[Node],
+    topo_tree: Option<&crate::runtime::types::TreeState>,
     present_len: usize,
     i: usize,
     raw_edges: [f32; 4],
@@ -176,12 +223,27 @@ fn record_presence_blur_cohort_cold(
         }
     };
     add_shadows(i);
-    let live_end = present_len.min(nodes.len());
-    if i < live_end {
-        let mut j = i + 1;
-        while j < live_end && nodes[j].parent().is_some_and(|p| p >= i) {
-            add_shadows(j);
-            j += 1;
+    if let Some(tree) = topo_tree {
+        if tree.is_present(i) {
+            let mut cur = tree.walk_preorder_skip(i);
+            while let Some(j) = cur.next() {
+                if tree.is_exiting(j) {
+                    cur.skip_subtree(j);
+                    continue;
+                }
+                if j != i {
+                    add_shadows(j);
+                }
+            }
+        }
+    } else {
+        let live_end = present_len.min(nodes.len());
+        if i < live_end {
+            let mut j = i + 1;
+            while j < live_end && nodes[j].parent().is_some_and(|p| p >= i) {
+                add_shadows(j);
+                j += 1;
+            }
         }
     }
     // Include the 1 px AA quad expansion (`GROW_RECT_PAD` / `GROW_FLAT`) added by

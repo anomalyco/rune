@@ -88,8 +88,9 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
         }
         let sticky_key = Some((self.tree.nodes_gen(), holds_sig));
         if self.scroll.sticky_frame.prepare_reusing_ancestors_keyed(n_nodes, sticky_key) {
-            for idx in (0..n_nodes).rev() {
-                let n = &self.tree.nodes[idx];
+            let mut rev = RevAllSlots::new(&self.tree);
+            while let Some(idx) = rev.next(&self.tree) {
+                let n = self.tree.node(idx);
                 let has_sticky = n.sticky.is_some();
                 if (has_sticky || self.scroll.sticky_frame.is_ancestor(idx))
                     && let Some(pr) = n.parent()
@@ -99,10 +100,10 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                 if has_sticky && !n.hidden() && n.above.is_none() {
                     if let Some((edge, _)) = self.scroll.sticky_x_of(&self.tree.nodes, idx) {
                         let is_x_vp = |a: usize| {
-                            let pn = &self.tree.nodes[a];
+                            let pn = self.tree.node(a);
                             pn.scroll.is_some() && pn.scroll_axes.x()
                         };
-                        if std::iter::successors(n.parent(), |&a| self.tree.nodes[a].parent()).any(is_x_vp) {
+                        if std::iter::successors(n.parent(), |&a| self.tree.node(a).parent()).any(is_x_vp) {
                             let side = usize::from(edge == crate::el::StickyEdge::Right);
                             let mut cur = n.parent();
                             while let Some(pr) = cur {
@@ -111,16 +112,16 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                                 {
                                     break;
                                 }
-                                cur = self.tree.nodes[pr].parent();
+                                cur = self.tree.node(pr).parent();
                             }
                         }
                     }
                     if let Some((edge, _, _)) = self.scroll.sticky_y_of(&self.tree.nodes, idx) {
                         let is_y_vp = |a: usize| {
-                            let pn = &self.tree.nodes[a];
+                            let pn = self.tree.node(a);
                             pn.scroll.is_some() && pn.scroll_axes.y()
                         };
-                        if std::iter::successors(n.parent(), |&a| self.tree.nodes[a].parent()).any(is_y_vp) {
+                        if std::iter::successors(n.parent(), |&a| self.tree.node(a).parent()).any(is_y_vp) {
                             let side = usize::from(edge == crate::el::StickyEdge::Bottom);
                             let mut cur = n.parent();
                             while let Some(pr) = cur {
@@ -129,7 +130,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                                 {
                                     break;
                                 }
-                                cur = self.tree.nodes[pr].parent();
+                                cur = self.tree.node(pr).parent();
                             }
                         }
                     }
@@ -140,21 +141,21 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                     if let Some(hold) = &keep.hold
                         && let Some(idx) = self.tree.index_of_path(&hold.path)
                     {
-                        let hn = &self.tree.nodes[idx];
+                        let hn = self.tree.node(idx);
                         let mut cur = hn.parent();
                         while let Some(pr) = cur {
                             if self.scroll.sticky_frame.is_ancestor(pr) {
                                 break;
                             }
                             self.scroll.sticky_frame.mark_ancestor(pr);
-                            cur = self.tree.nodes[pr].parent();
+                            cur = self.tree.node(pr).parent();
                         }
                         if !hn.hidden() && hn.above.is_none() {
                             let is_y_vp = |a: usize| {
-                                let pn = &self.tree.nodes[a];
+                                let pn = self.tree.node(a);
                                 pn.scroll.is_some() && pn.scroll_axes.y()
                             };
-                            if std::iter::successors(hn.parent(), |&a| self.tree.nodes[a].parent()).any(is_y_vp) {
+                            if std::iter::successors(hn.parent(), |&a| self.tree.node(a).parent()).any(is_y_vp) {
                                 let mut cur = hn.parent();
                                 while let Some(pr) = cur {
                                     if is_y_vp(pr)
@@ -162,7 +163,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                                     {
                                         break;
                                     }
-                                    cur = self.tree.nodes[pr].parent();
+                                    cur = self.tree.node(pr).parent();
                                 }
                             }
                         }
@@ -192,7 +193,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
         let tree = &self.tree;
         self.paint.icon_anim_clocks.retain(|&(id, scope_id, icon_key), _| {
             let Some(&idx) = tree.node_index.get(&id) else { return false };
-            let n = &tree.nodes[idx];
+            let n = tree.node(idx);
             if scope_id == id.0 {
                 return n.vis.icon.as_ref().is_some_and(|(ic, _)| ic.cache_key() == icon_key);
             }
@@ -295,7 +296,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                 }
             }
             if text_start.is_some() {
-                let text_clip = if self.tree.nodes[i].collapsing() && !self.tree.nodes[i].clips_both_axes() {
+                let text_clip = if self.tree.node(i).collapsing() && !self.tree.node(i).clips_both_axes() {
                     intersect(clip, r)
                 } else {
                     clip
@@ -349,7 +350,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
         layers: &mut Vec<(usize, usize, usize)>,
     ) -> [f32; 4] {
         let mut own_child_fade = [0.0f32; 4];
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let skip_retained_root_scroll_fade = self.should_skip_retained_root_scroll_fade(i);
         let skip_retained_root_scroll_clip = skip_retained_root_scroll_fade
             || (self.retained_capture_is_node(i)
@@ -454,7 +455,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
             next_cold.contain_at(next_rigid, o);
         }
         let mut scroll_y = (None, false);
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.scroll.is_some()
             && let Some(st) = self.scroll.scrolls.get(&n.id)
         {
@@ -471,7 +472,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
             let active_lag = if stuck.is_some() {
                 let d_top = self
                     .scroll_content(i)
-                    .map(|c| self.tree.nodes[c].id)
+                    .map(|c| self.tree.node(c).id)
                     .and_then(|cid| {
                         let cr = self.scene.rest(cid)?;
                         let cp = self.scene.presented(cid)?;
@@ -531,14 +532,14 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
             }
             scroll_pose::combine_phase_quad(&mut next_cold, phase_quad);
         }
-        if self.tree.nodes[i].scroll_axes.x() {
+        if self.tree.node(i).scroll_axes.x() {
             if self.paint.is_masked_snapshot_pass() {
-                if let Some(st) = self.scroll.scrolls.get(&self.tree.nodes[i].id) {
+                if let Some(st) = self.scroll.scrolls.get(&self.tree.node(i).id) {
                     let drawn_x = grid(st.x.shift() as f32, s);
                     *dx -= drawn_x;
                     next_rigid[0] -= drawn_x;
                 }
-            } else if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) {
+            } else if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.node(i).id) {
                 st.drawn_x = grid(st.x.shift() as f32, s);
                 *dx -= st.drawn_x;
                 next_rigid[0] -= st.drawn_x;
@@ -670,7 +671,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
     #[inline(never)]
     fn finish_sticky_fade_cold(&mut self, i: usize, s: f32, first_instance: usize, faded_slot: Option<usize>) {
         if !self.should_skip_retained_root_scroll_fade(i) {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if n.scroll.is_some()
                 && n.scroll_edges.fade_style.below_sticky
                 && n.scroll_edges.fade > 0.0
@@ -702,7 +703,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
             let start = first_instance.min(self.instances.len()) as u32;
             let end = self.instances.len() as u32;
             if start < end || opened_layer {
-                bridge.chrome_paint_spans.push((self.tree.nodes[i].id, start, end, opened_layer));
+                bridge.chrome_paint_spans.push((self.tree.node(i).id, start, end, opened_layer));
             }
         }
     }

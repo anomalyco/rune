@@ -29,14 +29,6 @@ const FX_K: u64 = 0x517c_c1b7_2722_0a95;
 
 #[inline(always)] fn fx_step(acc: u64, word: u64) -> u64 { (acc.rotate_left(5) ^ word).wrapping_mul(FX_K) }
 
-#[inline(always)] fn is_ancestor(nodes: &[Node], mut node_parent: Option<usize>, ancestor: usize) -> bool {
-    while let Some(p) = node_parent {
-        if p == ancestor { return true; }
-        node_parent = nodes[p].parent();
-    }
-    false
-}
-
 /// Inputs passed from `finish_node_paint` when evaluating whether scrollport `i` opens a spatial
 /// scope for its descendants.
 #[doc(hidden)] pub struct SpatialScrollArgs<'a> {
@@ -91,7 +83,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             let mut spilled = false;
             for sid in 1..self.paint.spatial.entries.len() {
                 let e = self.paint.spatial.entries[sid];
-                if !e.is_sticky && is_ancestor(&self.tree.nodes, node_parent, e.node_idx) {
+                if !e.is_sticky && node_parent.is_some_and(|p| self.tree.contains_descendant(e.node_idx, p)) {
                     if self.paint.spatial.record_spilled(e.node_id) {
                         self.paint.spatial.needs_retry = true;
                     }
@@ -103,7 +95,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             return;
         }
         while let Some(&(owner, _)) = self.paint.spatial.active_stack.last() {
-            if is_ancestor(&self.tree.nodes, node_parent, owner) { break; }
+            if node_parent.is_some_and(|p| self.tree.contains_descendant(owner, p)) { break; }
             self.paint.spatial.active_stack.pop();
         }
     }
@@ -133,7 +125,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
     ) -> f32 {
         if self.paint.spatial.needs_retry { return 1.0; }
         let Some(pr) = node_parent else { self.spill_active_spatial(); return 1.0; };
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let pmod = self.paint.inh_mod_of(pinh);
         let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
         let parent_sid = self.paint.spatial.cur_sid();
@@ -166,7 +158,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             let Some(vp_parent) = self.paint.spatial.find_vp_parent_sid(vp_idx) else { self.spill_active_spatial(); return 1.0; };
             let eff_inset = if tail { inset - h } else { inset };
             let target = if edge == StickyEdge::Top { frame[0] + eff_inset } else { frame[1] - eff_inset };
-            if self.tree.nodes[vp_idx].scroll_edges.fade > 0.0 || is_frac(local_rect[0]) || is_frac(local_rect[1]) || is_frac(target) {
+            if self.tree.node(vp_idx).scroll_edges.fade > 0.0 || is_frac(local_rect[0]) || is_frac(local_rect[1]) || is_frac(target) {
                 self.spill_active_spatial();
                 return 1.0;
             }
@@ -178,7 +170,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             let (frame, Some(vp_idx)) = self.sticky_frame_of(i, edge) else { self.spill_active_spatial(); return 1.0; };
             let Some(vp_parent) = self.paint.spatial.find_vp_parent_sid(vp_idx) else { self.spill_active_spatial(); return 1.0; };
             let target = if edge == StickyEdge::Left { frame[4] + inset } else { frame[5] - inset };
-            if self.tree.nodes[vp_idx].scroll_edges.fade > 0.0 || is_frac(local_rect[2]) || is_frac(local_rect[3]) || is_frac(target) {
+            if self.tree.node(vp_idx).scroll_edges.fade > 0.0 || is_frac(local_rect[2]) || is_frac(local_rect[3]) || is_frac(target) {
                 self.spill_active_spatial();
                 return 1.0;
             }
@@ -188,7 +180,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         }
         let pe = self.paint.spatial.entries[usize::from(parent_sid)];
         let entry = SpatialEntry {
-            parent: parent_sid, node_id: self.tree.nodes[i].id, node_idx: i, is_sticky: true,
+            parent: parent_sid, node_id: self.tree.node(i).id, node_idx: i, is_sticky: true,
             snap_int: pe.snap_int, outline_glide: pe.outline_glide, rigid_corr_px: pe.rigid_corr_px,
             pixel_locked_y: pe.pixel_locked_y, sticky: Some(spec), ..SpatialEntry::IDENTITY
         };
@@ -205,7 +197,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
     fn tag_spatial_node_instances(&mut self, i: usize, first_instance: usize, blocked: bool) {
         let cur_sid = self.paint.spatial.cur_sid();
         if cur_sid == 0 || self.paint.spatial.needs_retry { return; }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let unsupported = blocked || n.above.is_some() || n.vis.has_surface()
             || n.vis.backdrop_blur > 0.0 || n.vis.effect.is_some()
             || n.vis.cold.get().is_some_and(|c| c.paint_contain.is_some() || c.clip_in_scroll);
@@ -236,7 +228,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         if pc_orig.in_scroll || pc_orig.scroll_rigid_err != 0.0 || pc_orig.snap_phase != 0.0 || pc_orig.snap_phase_err != 0.0 || pc_orig.rigid_gliding != [false; 2] || pc_orig.group_hidden || pc_orig.group_rect != inh::DEFAULT_GROUP_RECT {
             return false;
         }
-        let n = &self.tree.nodes[a.i];
+        let n = self.tree.node(a.i);
         let id = n.id;
         let has_edge_fade = n.scroll_edges.fade > 0.0;
         let own_soft = has_nonzero_fade(*a.fade) || has_edge_fade;
@@ -390,7 +382,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let mut offset_changed = [false; MAX_SPATIAL_NODES];
         for sid in 1..len {
             let e = self.paint.spatial.entries[sid];
-            if self.tree.nodes.get(e.node_idx).is_none_or(|n| n.id != e.node_id) { return false; }
+            if self.tree.get_node(e.node_idx).is_none_or(|n| n.id != e.node_id) { return false; }
             if e.is_sticky { continue; }
             if always_snap && (e.snap_int != [true, true] || e.outline_glide) { return false; }
             let Some(st) = self.scroll.scrolls.get(&e.node_id) else { return false; };
@@ -408,7 +400,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             next_offsets[sid] = [-drawn_x, -drawn_y];
             offset_changed[sid] = next_offsets[sid] != e.offset_pt;
             if e.has_edge_fade {
-                if self.tree.nodes[e.node_idx].scroll_edges.fade_style.has_blur() { return false; }
+                if self.tree.node(e.node_idx).scroll_edges.fade_style.has_blur() { return false; }
                 let (own_f, own_o) = self.scroll_edge_fade(e.node_idx, e.authored_fade_pt, e.own_bounds_px, s, e.presented_bottom_pt);
                 if has_nonzero_fade(e.outer_fade.0) && mixed_fade_overlap_mask(e.outer_fade.0, e.outer_fade.1, e.local_clip_px, own_o, own_f) != 0 {
                     return false;

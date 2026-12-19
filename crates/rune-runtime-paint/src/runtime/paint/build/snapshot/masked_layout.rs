@@ -211,7 +211,11 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let drop_path = self.edit.text_drag.drop_caret().map(|c| c.path.as_str());
         let menu_held = self.menu_held_input();
-        (0..present_len).any(|i| is_masked_snapshot_node(&self.tree.nodes, i, drop_path, menu_held))
+        if self.tree.topo_is_synced() {
+            self.tree.walk_present().any(|i| is_masked_snapshot_node(&self.tree.nodes, i, drop_path, menu_held))
+        } else {
+            (0..present_len).any(|i| is_masked_snapshot_node(&self.tree.nodes, i, drop_path, menu_held))
+        }
     }
 
     /// Recomputes layout on a cloned Taffy engine with every non-empty unmasked `.secure()` leaf
@@ -220,15 +224,15 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
     fn rebuild_masked_snapshot(&mut self) {
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         if present_len == 0
-            || self.commit.layout.mounted_node_index(self.tree.nodes[0].id.0) != Some(0)
+            || self.commit.layout.mounted_node_index(self.tree.node(0).id.0) != Some(0)
         {
             return;
         }
 
         let mut taffy = self.commit.layout.clone();
         for &(i, ref orig) in &self.commit.reuse.above_fit_styles {
-            if i < present_len && taffy.mounted_node_index(self.tree.nodes[i].id.0) == Some(i) {
-                let n = &self.tree.nodes[i];
+            if i < present_len && taffy.mounted_node_index(self.tree.node(i).id.0) == Some(i) {
+                let n = self.tree.node(i);
                 taffy.set_style_and_mark_ancestors(
                     n.taffy,
                     orig.clone(),
@@ -237,13 +241,13 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
             }
         }
         for i in 0..present_len {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if let Some(fit) = n.cold.get().and_then(|c| c.aspect_fit.as_deref())
                 && taffy.mounted_node_index(n.id.0) == Some(i)
             {
                 let parent_row = n.parent().is_some_and(|p| {
                     matches!(
-                        taffy.style(self.tree.nodes[p].taffy).flex_direction(),
+                        taffy.style(self.tree.node(p).taffy).flex_direction(),
                         FlexDirection::Row | FlexDirection::RowReverse
                     )
                 });
@@ -259,9 +263,9 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
         let mut any_marked = false;
         for i in 0..present_len {
             if is_masked_snapshot_node(&self.tree.nodes, i, drop_path.as_deref(), menu_held)
-                && taffy.mounted_node_index(self.tree.nodes[i].id.0) == Some(i)
+                && taffy.mounted_node_index(self.tree.node(i).id.0) == Some(i)
             {
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 taffy.mark_dirty_and_ancestors(
                     n.taffy,
                     taffy_ancestors(&self.tree.nodes, n.parent()),
@@ -289,7 +293,7 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
                 AvailableSpace::Definite(self.viewport.1)
             },
         };
-        let root_id = self.tree.nodes[0].taffy;
+        let root_id = self.tree.node(0).taffy;
         let trailing_sizes = crate::runtime::commit::inline::measure_trailing_children(
             &mut taffy,
             &self.tree.nodes[..present_len],
@@ -330,7 +334,7 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
         }
         let mut refit = false;
         for i in 0..present_len {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if let Some(fit) = n.cold.get().and_then(|c| c.aspect_fit.as_deref())
                 && taffy.mounted_node_index(n.id.0) == Some(i)
             {
@@ -458,18 +462,18 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
             let RuntimeCore { tree, commit, .. } = &mut *guard.core;
             let taffy = &commit.layout;
             for i in 0..present_len {
-                let mut l = taffy.box_layout(tree.nodes[i].taffy);
-                let rtl_parent = tree.nodes[i]
+                let mut l = taffy.box_layout(tree.node(i).taffy);
+                let rtl_parent = tree.node(i)
                     .parent()
-                    .is_some_and(|p| tree.nodes[p].flow() == crate::el::Flow::Rtl && tree.nodes[i].pin() == crate::el::Pin::Flowing);
-                if rtl_parent && let Some(p) = tree.nodes[i].parent() {
-                    let pw = crate::runtime::types::NodeGeom::with_overrides(taffy, &tree.local_overrides).w(&tree.nodes[p]);
+                    .is_some_and(|p| tree.node(p).flow() == crate::el::Flow::Rtl && tree.node(i).pin() == crate::el::Pin::Flowing);
+                if rtl_parent && let Some(p) = tree.node(i).parent() {
+                    let pw = crate::runtime::types::NodeGeom::with_overrides(taffy, &tree.local_overrides).w(tree.node(p));
                     l.x = pw - l.x - l.w;
                 }
                 crate::runtime::types::set_placed_geom(&mut tree.local_overrides, &mut tree.nodes[i], rtl_parent);
-                let [px, py] = tree.nodes[i].parent().map_or([0.0, 0.0], |p| tree.root_origins[p]);
+                let [px, py] = tree.node(i).parent().map_or([0.0, 0.0], |p| tree.root_origins[p]);
                 tree.root_origins[i] = [px + l.x, py + l.y];
-                if tree.nodes[i].cold.get().is_some_and(|c| c.span_y_of.is_some()) {
+                if tree.node(i).cold.get().is_some_and(|c| c.span_y_of.is_some()) {
                     span_y.push(i);
                 }
             }
@@ -485,7 +489,7 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
             if is_masked_snapshot_node(&guard.core.tree.nodes, i, drop_path.as_deref(), menu_held) {
                 continue;
             }
-            let Some((width_sensitive, has_inline)) = guard.core.tree.nodes[i]
+            let Some((width_sensitive, has_inline)) = guard.core.tree.node(i)
                 .text_spec()
                 .map(|sp| (sp.wrap || sp.truncate || sp.max_lines > 0, needs_inline_placement(sp)))
             else {
@@ -493,11 +497,11 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
             };
             let (_, _, old_local, old_ins) = guard.saved_geom[i];
             let new_geom = guard.core.geom();
-            let new_ins = new_geom.inset(&guard.core.tree.nodes[i]);
+            let new_ins = new_geom.inset(guard.core.tree.node(i));
             let old_w = (old_local.w - old_ins[0] - old_ins[2]).max(0.0);
-            let new_w = (new_geom.w(&guard.core.tree.nodes[i]) - new_ins[0] - new_ins[2]).max(0.0);
+            let new_w = (new_geom.w(guard.core.tree.node(i)) - new_ins[0] - new_ins[2]).max(0.0);
             if width_sensitive && (new_w - old_w).abs() > 1e-4 {
-                let n = &guard.core.tree.nodes[i];
+                let n = guard.core.tree.node(i);
                 guard.saved_text.push(SavedNodeText {
                     index: i,
                     layout: n.text_layout().cloned(),
@@ -536,7 +540,7 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
         let mut acc_off: Vec<[f32; 2]> = Vec::with_capacity(present_len);
         let mut masked_poses: Vec<MaskedNodePose> = Vec::with_capacity(present_len);
         for i in 0..present_len {
-            let n = &guard.core.tree.nodes[i];
+            let n = guard.core.tree.node(i);
             let parent_off = n.parent().and_then(|p| acc_off.get(p).copied()).unwrap_or([0.0, 0.0]);
             let own_off = guard
                 .core
@@ -546,10 +550,10 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
             let virtual_before = n
                 .parent()
                 .filter(|&p| {
-                    let pn = &guard.core.tree.nodes[p];
+                    let pn = guard.core.tree.node(p);
                     pn.virtual_list() && pn.growth.is_some()
                 })
-                .and_then(|p| guard.core.commit.virtuals.get(guard.core.tree.nodes[p].path.as_str()))
+                .and_then(|p| guard.core.commit.virtuals.get(guard.core.tree.node(p).path.as_str()))
                 .filter(|v| v.uses_growth_rows())
                 .map_or(0.0, |v| v.scene_before() as f32);
             let off = [parent_off[0] + own_off[0], parent_off[1] + own_off[1] - virtual_before];

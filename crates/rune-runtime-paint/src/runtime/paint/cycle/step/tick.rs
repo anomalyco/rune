@@ -198,7 +198,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         if self.paint.keep.or_init().cycles.scrolls.iter().any(|sl| cp.rects.iter().any(|&(at, _)| sl.inst.contains(&at))) {
             return Err(err_overlap);
         }
-        let Some(n) = self.tree.nodes.get(cp.node).filter(|n| n.id == cp.node_id) else {
+        let Some(n) = self.tree.get_node(cp.node).filter(|n| n.id == cp.node_id) else {
             return Err(err_changed);
         };
         match &n.input {
@@ -327,7 +327,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
             {
                 continue;
             }
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if self.motion.loop_held(n.id, self.reduced_motion) { return "a held loop still settling"; }
             match n.looping.as_ref().map(|l| l.kind) {
                 Some(rune_motion::LoopKind::OpacityCycle(_)) => {
@@ -346,7 +346,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
                     let parent = n.parent().map_or_else(|| self.root_inh(), |p| self.paint.inh_scratch[p]);
                     return if inh.in_cache() || inh.skip_paint() || self.paint.inh_mod_of(&inh).turn != 0 || parent.in_cache() || parent.skip_paint() || self.paint.inh_mod_of(&parent).turn != 0 { "a rotation in a layer" }
                         else if !self.paint.seen.get(i).copied().unwrap_or(false) { "a rotation out of sight" }
-                        else if self.tree.nodes.get(i + 1).is_some_and(|m| m.parent() == Some(i)) { "a rotation with children" }
+                        else if crate::runtime::paint::helpers::tree_has_child(&self.tree, i) { "a rotation with children" }
                         else if n.handlers.get().is_some() || n.focus.get().is_some() || n.vis_flags.hit() { "a rotation that takes input" }
                         else if n.vis.icon.is_none() { "a rotation without an icon" }
                         else { "a rotation paint didn't record" };
@@ -423,8 +423,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         for s in &c.dot_cycles {
             let node_time_scale = self
                 .tree
-                .nodes
-                .get(s.node)
+                .get_node(s.node)
                 .map_or(0.0, |n| store.node_time_scale(n.id));
             if node_time_scale > 0.0
                 && !s.spec.held(self.reduced_motion)

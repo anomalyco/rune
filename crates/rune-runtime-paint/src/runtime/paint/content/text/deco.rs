@@ -121,7 +121,7 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
         rows: &std::ops::Range<f32>, link_fx: &links::LinkFx,
         mut meta: Option<&mut Vec<(&'static str, Option<crate::DecorationStyle>)>>,
     ) -> bool {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return false };
         let flow = laid.view();
         let clen = spec.display_str(n.input.as_deref()).len();
@@ -410,7 +410,7 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
         let &TextLeaf {
             i, s, srgb, o, color, tk, raster, scale_motion, x0, x1, rest_origin, still_origin, glide, clip, fade, ..
         } = leaf;
-        let (Some(spec), Some(laid)) = (&self.tree.nodes[i].text(), &self.tree.nodes[i].text_layout()) else { return };
+        let (Some(spec), Some(laid)) = (&self.tree.node(i).text(), &self.tree.node(i).text_layout()) else { return };
         let flow = laid.view();
         let blocks = spec.cold.blocks.iter().any(|&b| b != crate::edit::Block::Paragraph);
         let line_fills = !spec.cold.line_fills.is_empty();
@@ -425,7 +425,7 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
             emit_block_decorations(&mut self.instances, &mut self.text, &mut self.images, &mut self.paint.glyph_scratch, &text_paint);
         }
         if line_fills {
-            let drawn = self.tree.nodes[i].elided.map(|e| e.line_fills(&spec.cold.line_fills));
+            let drawn = self.tree.node(i).elided.map(|e| e.line_fills(&spec.cold.line_fills));
             emit_line_fills(&mut self.instances, drawn.as_deref().unwrap_or(&spec.cold.line_fills), &text_paint);
         }
     }
@@ -451,7 +451,7 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
         {
             return None;
         }
-        let spec = self.tree.nodes[i].text()?;
+        let spec = self.tree.node(i).text()?;
         if opening {
             rune_core::sort::sort_by_u64_key_stable(&mut self.paint.deco_scratch, |d| {
                 (u64::from(d.line_index) << 8) | u64::from(Self::deco_sort_key(d))
@@ -492,7 +492,7 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
         let TextLeaf {
             i, s, srgb, now, o, color, tk, raster, resting_image, rest_origin: base_rest, glide, clip, fade, shown, shown_x, ..
         } = *leaf;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (Some(spec), Some(laid)) = (n.text(), n.text_layout()) else { return };
         let reveal = if spec.cold.advance_in.is_none() { self.motion.reveal_fade(n.id) } else { None };
         let deco_time = self.scene.store().node_time(n.id);
@@ -546,7 +546,7 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
         }
         self.paint.pill_icons_scratch.clear();
         let invert_inline = self.host.system_invert_colors
-            && self.tree.nodes[i].vis.cold.get().and_then(|c| c.ignores_invert_colors).unwrap_or(true);
+            && self.tree.node(i).vis.cold.get().and_then(|c| c.ignores_invert_colors).unwrap_or(true);
         let mut inline_image_wake: Option<f64> = None;
         let mut pill_images = std::mem::take(&mut self.paint.pill_images_scratch);
         for (pixels, px, at, img_byte) in pill_images.drain(..) {
@@ -567,7 +567,7 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
         self.paint.pill_images_scratch = pill_images;
         for idx in 0..self.paint.bare_all_scratch.len() {
             let (pill_idx, at, px) = self.paint.bare_all_scratch[idx];
-            let Some(pill) = self.tree.nodes[i].text().and_then(|sp| sp.cold.pills.get(pill_idx)) else { continue };
+            let Some(pill) = self.tree.node(i).text().and_then(|sp| sp.cold.pills.get(pill_idx)) else { continue };
             let Some(b) = pill.bare.as_deref() else { continue };
             let mut at = [
                 base_rest[0] + (at[0] - base_d_origin[0]) * tk,

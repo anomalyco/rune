@@ -45,23 +45,40 @@ use crate::runtime::paint::PaintSlotExt;
             let mut cur = Some(f);
             while let Some(a) = cur {
                 scan_flags[a] |= SCAN_MOVED;
-                cur = tree.nodes[a].parent();
+                cur = tree.node(a).parent();
             }
             // `focus_ring_visible` walks up to the nearest `takes_focus` ancestor, so non-focusable
             // descendants with `focus_fill`, `focus_border`, or `focus_ring` also depend on `f`.
             // `caret_browsing` `selection_group` hosts also hide/show the descendant collapsed
             // caret when keyboard focus modality flips without moving the caret byte.
-            let caret_host = tree.nodes[f].focus.get().is_some_and(|fc| fc.caret_browsing);
-            for j in f + 1..n {
-                if tree.nodes[j].parent().is_none_or(|p| p < f) {
-                    break;
-                }
-                if (caret_host && tree.nodes[j].text().is_some_and(|t| t.selectable))
-                    || tree.nodes[j].focus.get().is_some_and(|fc| {
+            let caret_host = tree.node(f).focus.get().is_some_and(|fc| fc.caret_browsing);
+            let mark_desc = |j: usize, scan_flags: &mut [u8]| {
+                if (caret_host && tree.node(j).text().is_some_and(|t| t.selectable))
+                    || tree.node(j).focus.get().is_some_and(|fc| {
                         fc.fill.is_some() || fc.border.is_some() || fc.ring.is_some()
                     })
                 {
                     scan_flags[j] |= SCAN_MOVED;
+                }
+            };
+            if tree.topo_is_synced() {
+                let root_present = tree.is_present(f);
+                let mut cur = tree.walk_preorder_skip(f);
+                while let Some(j) = cur.next() {
+                    if root_present && tree.is_exiting(j) {
+                        cur.skip_subtree(j);
+                        continue;
+                    }
+                    if j != f {
+                        mark_desc(j, scan_flags);
+                    }
+                }
+            } else {
+                for j in f + 1..n {
+                    if tree.node(j).parent().is_none_or(|p| p < f) {
+                        break;
+                    }
+                    mark_desc(j, scan_flags);
                 }
             }
             return;
@@ -75,7 +92,7 @@ use crate::runtime::paint::PaintSlotExt;
                 let mut cur = Some(a);
                 while let Some(p) = cur {
                     scan_flags[p] |= SCAN_MOVED;
-                    cur = tree.nodes[p].parent();
+                    cur = tree.node(p).parent();
                 }
                 break;
             }
@@ -148,22 +165,51 @@ use crate::runtime::paint::PaintSlotExt;
 /// Marks every raised or lifted-anchor subtree and its ancestor chain in `SCAN_LIFTED_EXCL` so
 /// Pass-0 siblings with no lifted descendants record and copy cleanly.
 #[doc(hidden)] pub fn prepare_lifted(rt: &mut RuntimeCore, tree_order: bool) {
-    let nodes = &rt.tree.nodes;
-    let n = nodes.len();
+    let tree = &rt.tree;
+    let n = tree.nodes.len();
     let lifted_anchors = &rt.paint.lifted_anchors;
     let is_lifted_root = |i: usize| {
-        nodes[i].vis_flags.raise()
+        tree.node(i).vis_flags.raise()
             || (tree_order && u32::try_from(i).is_ok_and(|idx| lifted_anchors.binary_search(&idx).is_ok()))
     };
     let k = rt.paint.keep.or_insert();
-    for i in 0..n {
-        if is_lifted_root(i) || nodes[i].parent().is_some_and(|p| (k.scan_flags[p] & SCAN_LIFTED_EXCL) != 0) {
-            k.scan_flags[i] |= SCAN_LIFTED_EXCL;
+    if tree.topo_is_synced() {
+        for i in 0..n {
+            if (k.scan_flags[i] & SCAN_LIFTED_EXCL) != 0 || !is_lifted_root(i) {
+                continue;
+            }
+            let mut cur = tree.walk_preorder_skip(i);
+            while let Some(j) = cur.next() {
+                if (k.scan_flags[j] & SCAN_LIFTED_EXCL) != 0 {
+                    cur.skip_subtree(j);
+                    continue;
+                }
+                k.scan_flags[j] |= SCAN_LIFTED_EXCL;
+            }
         }
-    }
-    for i in (0..n).rev() {
-        if (k.scan_flags[i] & SCAN_LIFTED_EXCL) != 0 && let Some(p) = nodes[i].parent() {
-            k.scan_flags[p] |= SCAN_LIFTED_EXCL;
+        for i in 0..n {
+            if (k.scan_flags[i] & SCAN_LIFTED_EXCL) == 0 {
+                continue;
+            }
+            let mut cur = tree.node(i).parent();
+            while let Some(p) = cur {
+                if (k.scan_flags[p] & SCAN_LIFTED_EXCL) != 0 {
+                    break;
+                }
+                k.scan_flags[p] |= SCAN_LIFTED_EXCL;
+                cur = tree.node(p).parent();
+            }
+        }
+    } else {
+        for i in 0..n {
+            if is_lifted_root(i) || tree.node(i).parent().is_some_and(|p| (k.scan_flags[p] & SCAN_LIFTED_EXCL) != 0) {
+                k.scan_flags[i] |= SCAN_LIFTED_EXCL;
+            }
+        }
+        for i in (0..n).rev() {
+            if (k.scan_flags[i] & SCAN_LIFTED_EXCL) != 0 && let Some(p) = tree.node(i).parent() {
+                k.scan_flags[p] |= SCAN_LIFTED_EXCL;
+            }
         }
     }
 }
@@ -180,9 +226,9 @@ pub(super) fn mark_row_pose_ancestors(rt: &mut RuntimeCore) {
     if row_dy_exact.is_empty() && row_phase_pt.is_empty() {
         return;
     }
-    let nodes = &rt.tree.nodes;
+    let tree = &rt.tree;
     let scan_flags = &mut keep.or_insert().scan_flags;
-    let n = nodes.len().min(scan_flags.len());
+    let n = tree.nodes.len().min(scan_flags.len());
     let limit = n.min(row_dy_exact.len().max(row_phase_pt.len()));
     for j in 0..limit {
         let has_dy = row_dy_exact.get(j).copied().unwrap_or(0.0) != 0.0;
@@ -190,13 +236,13 @@ pub(super) fn mark_row_pose_ancestors(rt: &mut RuntimeCore) {
         if !has_dy && !has_phase {
             continue;
         }
-        let mut cur = nodes[j].parent();
+        let mut cur = tree.node(j).parent();
         while let Some(p) = cur {
-            if p >= n || nodes[p].scroll.is_some() || (scan_flags[p] & SCAN_DYNAMIC_EXCL) != 0 {
+            if p >= n || tree.node(p).scroll.is_some() || (scan_flags[p] & SCAN_DYNAMIC_EXCL) != 0 {
                 break;
             }
             scan_flags[p] |= SCAN_DYNAMIC_EXCL;
-            cur = nodes[p].parent();
+            cur = tree.node(p).parent();
         }
     }
 }
@@ -230,9 +276,9 @@ pub(super) fn has_descendant_row_pose(rt: &RuntimeCore, i: usize) -> bool {
     if row_dy_exact.is_empty() && row_phase_pt.is_empty() {
         return false;
     }
-    let nodes = &rt.tree.nodes;
-    let n = nodes.len();
-    if i >= n || nodes[i].scroll.is_some() {
+    let tree = &rt.tree;
+    let n = tree.nodes.len();
+    if i >= n || tree.node(i).scroll.is_some() {
         return false;
     }
     let limit = n.min(row_dy_exact.len().max(row_phase_pt.len()));
@@ -242,15 +288,15 @@ pub(super) fn has_descendant_row_pose(rt: &RuntimeCore, i: usize) -> bool {
         {
             continue;
         }
-        let mut cur = nodes[j].parent();
+        let mut cur = tree.node(j).parent();
         while let Some(p) = cur {
-            if p >= n || nodes[p].scroll.is_some() {
+            if p >= n || tree.node(p).scroll.is_some() {
                 break;
             }
             if p == i {
                 return true;
             }
-            cur = nodes[p].parent();
+            cur = tree.node(p).parent();
         }
     }
     false

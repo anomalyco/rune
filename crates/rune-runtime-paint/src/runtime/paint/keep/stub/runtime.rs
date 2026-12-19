@@ -505,10 +505,9 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
         {
             return None;
         }
-        let node_idx = self.tree.nodes.iter().enumerate().find_map(|(i, n)| {
-            (n.vis.has_surface() && self.paint.seen.get(i).copied().unwrap_or(false)).then_some(i)
-        })?;
-        let label = crate::runtime::commit::path::keyed_scope(&self.tree.nodes[node_idx].path);
+        let node_idx = crate::runtime::paint::helpers::iter_all_slots(&self.tree)
+            .find(|&i| self.tree.node(i).vis.has_surface() && self.paint.seen.get(i).copied().unwrap_or(false))?;
+        let label = crate::runtime::commit::path::keyed_scope(&self.tree.node(node_idx).path);
         (!label.is_empty()).then_some(label)
     }
 
@@ -556,7 +555,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
         &mut self,
         p: cycle::dot_cycle::DotCyclePaint<'_>,
     ) {
-        let Some(spec) = self.tree.nodes[p.i]
+        let Some(spec) = self.tree.node(p.i)
             .vis
             .cold
             .get()
@@ -573,7 +572,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
         {
             return;
         }
-        let n = &self.tree.nodes[p.i];
+        let n = self.tree.node(p.i);
         let (node_id, continuous, mirror_x) = (
             n.id,
             n.vis_flags.continuous_corners(),

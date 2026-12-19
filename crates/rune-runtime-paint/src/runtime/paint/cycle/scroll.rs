@@ -205,7 +205,7 @@ impl ScrollSlot {
 impl PaintCycleScrollCoreExt for RuntimeCore {
     /// Exact horizontal overflow matching `scroll/x.rs::scroll_overflow_x`.
     fn plain_scroll_overflow_x(&self, v: usize) -> f64 {
-        let (view, flow, end_pad) = (self.node_target(v), self.tree.nodes[v].flow(), f64::from(self.scroll_end_inset_x(v)));
+        let (view, flow, end_pad) = (self.node_target(v), self.tree.node(v).flow(), f64::from(self.scroll_end_inset_x(v)));
         let content_w = self.scroll_children(v)
             .map(|c| {
                 let r = self.node_target(c);
@@ -268,7 +268,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
         let has_active_tracks = store.active_len() > 0;
         let mut above_deps: Option<Vec<usize>> = None;
         for &v in &lists.scrolls {
-            let vn = &self.tree.nodes[v];
+            let vn = self.tree.node(v);
             let Some(sp) = vn.scroll else { continue };
             if sp.stick_bottom || vn.virtual_list() || vn.scroll_edges.fade != 0.0
                 || vn.sticky.is_some() || vn.above.is_some() || self.paint.is_lifted_anchor(v)
@@ -371,7 +371,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             let (mut off_max_lo, mut off_min_hi) = ([f32::NEG_INFINITY; 2], [f32::INFINITY; 2]);
             let mut agg_flags = 0u16;
             for j in v + 1..end {
-                let (m, rec, sr) = (&self.tree.nodes[j], k.recs[j], k.shift[j]);
+                let (m, rec, sr) = (self.tree.node(j), k.recs[j], k.shift[j]);
                 if m.scroll.is_some() || m.virtual_list() || m.looping.is_some()
                     || m.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some())
                     || m.sticky.is_some()
@@ -483,7 +483,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
                 b.group_rects.clear();
                 if (agg_flags & INNER_HOVER) != 0 {
                     for j in v + 1..end {
-                        let m = &self.tree.nodes[j];
+                        let m = self.tree.node(j);
                         if m.vis.tracks_hover_paint() || m.vis_flags.hover_group() {
                             b.group_rects.push((j, self.paint.inh_cold_of(&self.paint.inh_scratch[j]).group_rect));
                         }
@@ -542,7 +542,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
         let commit_gen = self.commit.commit_gen();
         let mut steps = Vec::with_capacity(slots.len());
         for &v in &lists.scrolls {
-            let vn = &self.tree.nodes[v];
+            let vn = self.tree.node(v);
             if vn.scroll.is_none() || self.subtree_exiting(v) { continue; }
             let Some(st) = self.scroll.scrolls.get(&vn.id) else { continue };
             if st.nudge.due().is_some() || st.slack.height() != 0.0 || st.coast_elastic != [false, false] { return Err("motion: a scroll"); }
@@ -801,11 +801,11 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
                         shift::layers::shift_clip_against_outer(&mut c, vp_clip, step.total_step_x, step.total_step_y);
                         if j < layer_end { shift::layers::shift_open_clip(&mut pc, step.total_step_x, step.total_step_y); }
                         else { shift::layers::shift_clip_against_outer(&mut pc, vp_pclip, step.total_step_x, step.total_step_y); }
-                        let parent_cid = self.tree.nodes[j].parent().map_or(inh::CLIP_DEFAULT, |p| self.paint.inh_scratch[p].clip_id);
+                        let parent_cid = self.tree.node(j).parent().map_or(inh::CLIP_DEFAULT, |p| self.paint.inh_scratch[p].clip_id);
                         self.paint.set_inh_clips(&mut h, parent_cid, c, pc);
                     }
                     if has_round || has_hover {
-                        let m = &self.tree.nodes[j];
+                        let m = self.tree.node(j);
                         let parent_cold = m.parent().map_or(0, |p| self.paint.inh_scratch[p].cold);
                         let src_cold = base_cold_ids[d];
                         let mut cold = if src_cold == 0 { InhCold::DEFAULT } else { self.paint.inh_cold[src_cold as usize - 1] };

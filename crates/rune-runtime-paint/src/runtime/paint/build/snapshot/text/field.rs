@@ -253,15 +253,15 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
         carets: &mut SnapshotCarets,
         selected_ink: &mut Option<(usize, usize, Color)>,
     ) {
-        let Some(inp_check) = self.tree.nodes[i].input.as_ref() else { return };
+        let Some(inp_check) = self.tree.node(i).input.as_ref() else { return };
         let is_secure = self.tree.node_is_secure(i) || inp_check.edit.is_secure();
         let empty_for_pl = inp_check.edit.text.is_empty()
             && inp_check.edit.preedit().is_none()
             && !inp_check.placeholder.is_empty();
-        let node_id = self.tree.nodes[i].id;
+        let node_id = self.tree.node(i).id;
         let departing = self.field_departing(i, now);
         let pl_alpha = self.motion.launches().placeholder_alpha(node_id, self.t, self.reduced_motion);
-        let is_custom = self.tree.nodes[i].text_layout().is_some_and(|l| l.custom().is_some());
+        let is_custom = self.tree.node(i).text_layout().is_some_and(|l| l.custom().is_some());
         // Skip empty-field placeholder emission on secure fields/subtrees so custom measurers stay
         // bypassed, Parley caches stay untouched, and snapshot redaction stays consistent.
         if empty_for_pl && !is_secure && !departing && pl_alpha > 0.001 {
@@ -286,7 +286,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
                 node_flow,
                 single_line,
             ) = {
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 let (Some(spec), Some(inp)) = (&n.text(), &n.input) else { return };
                 let pl_indent = crate::runtime::commit::text_layout::placeholder_indent(spec, s) * tk;
                 let wraps = crate::runtime::commit::text_layout::placeholder_wraps(spec, inp);
@@ -313,7 +313,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
                 )
             };
             let custom_pl = if is_custom {
-                self.tree.nodes[i].text().and_then(|spec| {
+                self.tree.node(i).text().and_then(|spec| {
                     let pl_input = spec.as_text_input_unkeyed(&pl_text, pl_style);
                     let tw = if pl_wraps {
                         let w_pt = ((x1 - x0 - pl_indent).max(0.0) / tk.max(1e-4)) * inv_s;
@@ -358,7 +358,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
             let (pl_x, pl_clip) = Self::placeholder_x_and_clip(
                 spec_align, own, node_flow, pl_flow, pl_wrap.is_some(), pl_indent, pl_w, ins, x0, x1, off[0], single_line, clip,
             );
-            let spec_ref = self.tree.nodes[i].text().unwrap();
+            let spec_ref = self.tree.node(i).text().unwrap();
             let pl_origin = [pl_x + glide[0], text_y(spec_ref, y0 - off[1], y1 - off[1], pl_h) + pl_vgap + glide[1]];
             let pl_family: Arc<str> = Arc::from(
                 resolved_pl_family
@@ -435,9 +435,9 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
         let hidden_secure_anchor = if masked.is_none()
             && is_secure
             && !departing
-            && ((self.tree.nodes[i].input.as_ref().is_some_and(|inp| inp.edit.focused)
+            && ((self.tree.node(i).input.as_ref().is_some_and(|inp| inp.edit.focused)
                 && input_caret.is_some())
-                || self.edit.text_drag.drop_caret_for(&self.tree.nodes[i].path).is_some())
+                || self.edit.text_drag.drop_caret_for(&self.tree.node(i).path).is_some())
         {
             self.hidden_secure_caret_anchor(i, x0, s, inv_s, tk)
         } else {
@@ -452,9 +452,9 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
             caret
         };
 
-        let show_selection = !self.tree.nodes[i].input.as_ref().is_some_and(|inp| inp.edit.focused)
+        let show_selection = !self.tree.node(i).input.as_ref().is_some_and(|inp| inp.edit.focused)
             && self.input_shows_selection(i);
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (Some(spec), Some(laid), Some(inp)) = (&n.text(), &n.text_layout(), &n.input) else { return };
         let e = &inp.edit;
 
@@ -625,7 +625,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
         if !is_secure
             && let Some((found, caret, shown_a, shown_b)) = self.field_misspelled_ranges(i, read_only, departing, shown_bytes)
         {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let (Some(laid), Some(inp)) = (&n.text_layout(), &n.input) else { return };
             let (flow, e) = (laid.view(), &inp.edit);
             let sp_c = scale_color_alpha(SPELLING, o);
@@ -684,7 +684,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
         selected_ink: &mut Option<(usize, usize, Color)>,
     ) {
         let browse = if sel_ranges.is_empty() { self.caret_browse_collapsed_on(i) } else { None };
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
         if !spec.selectable || n.input.is_some() {
             return;

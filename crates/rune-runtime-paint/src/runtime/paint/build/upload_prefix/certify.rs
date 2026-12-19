@@ -20,7 +20,7 @@ pub(super) const MAX_DIRECT_SUFFIX_COMPARE: usize = 256;
 #[inline]
 pub(super) fn pass0_inst_end(rt: &RuntimeCore, n: usize, tree_order: bool) -> Option<usize> {
     let k = rt.paint.keep.or_init();
-    let (root, node) = (k.recs.first()?, rt.tree.nodes.first()?);
+    let (root, node) = (k.recs.first()?, rt.tree.root_slot().map(|r| rt.tree.node(r))?);
     if node.vis_flags.raise() || (tree_order && rt.paint.is_lifted_anchor(0)) {
         return Some(0);
     }
@@ -388,7 +388,7 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
                 let end = now.end as usize;
                 let next_child = self.next_paint_sibling(tree_order, c, end, parent_end);
                 if k.has_lifted
-                    && (self.tree.nodes[c].vis_flags.raise()
+                    && (self.tree.node(c).vis_flags.raise()
                         || (tree_order && self.paint.is_lifted_anchor(c)))
                 {
                     child = next_child;
@@ -397,7 +397,7 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
                 let bounds_ok = (now_inst[0] as usize) >= suffix_floor
                     && (now_inst[1] as usize) <= suffix_frontier
                     && tail_ok_start.is_none_or(|_| (now_inst[0] as usize) == tail_ok_end)
-                    && !(self.tree.has_above && self.tree.nodes[c].above.is_some())
+                    && !(self.tree.has_above && self.tree.node(c).above.is_some())
                     && end > c
                     && end <= n
                     && k.old[c] != NONE;
@@ -437,7 +437,7 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
                 break;
             };
             if suffix_frontier <= suffix_floor
-                || (self.tree.has_above && self.tree.nodes[d].above.is_some())
+                || (self.tree.has_above && self.tree.node(d).above.is_some())
             {
                 break;
             }
@@ -518,7 +518,7 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
             let rec_inst = rec.inst(&k.rec_extras);
             let u_end = rec.end as usize;
             if (rec_inst[0] as usize) != pos
-                || (self.tree.has_above && self.tree.nodes[u].above.is_some())
+                || (self.tree.has_above && self.tree.node(u).above.is_some())
                 || k.old[u] == NONE
                 || !self.subtree_is_unshifted_keep_copy(u, k.old[u], child_limit)
             {
@@ -704,7 +704,7 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
             return false;
         }
         if (was_shift.flags & shift::HAS_OUTLINE_GLYPH) != 0 {
-            let pcold = self.tree.nodes[i].parent().map_or(&InhCold::DEFAULT, |p| {
+            let pcold = self.tree.node(i).parent().map_or(&InhCold::DEFAULT, |p| {
                 self.paint.inh_cold_of(&self.paint.inh_scratch[p])
             });
             if !(pcold.rigid_gliding[0] || pcold.rigid_gliding[1]) || pcold.rigid_corr != [0.0; 2] {

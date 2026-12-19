@@ -510,7 +510,7 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
             hits_custom || (has_loop_dirty && start < loop_hi && end > loop_lo)
         };
         let is_lifted_root = |idx: usize| -> bool {
-            self.tree.nodes[idx].vis_flags.raise()
+            self.tree.node(idx).vis_flags.raise()
                 || (tree_order && self.paint.is_lifted_anchor(idx))
         };
 
@@ -560,7 +560,7 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
             if i0 == i1 || i1 <= win_start || i0 >= frame.layer_end_limit {
                 continue;
             }
-            if (self.tree.has_above && self.tree.nodes[i].above.is_some())
+            if (self.tree.has_above && self.tree.node(i).above.is_some())
                 || (k.has_lifted && is_lifted_root(i))
             {
                 flush_open_span(&mut open, &mut best, &mut best_len);

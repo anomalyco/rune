@@ -447,9 +447,9 @@ impl PaintKeep {
         let k = rt.paint.keep.or_init();
         let flags = k.scan_flags[idx];
         let r = &k.prev[idx];
-        let up = rt.tree.nodes[idx].parent().map_or(0, |p| (idx - p) as u32);
+        let up = rt.tree.node(idx).parent().map_or(0, |p| (idx - p) as u32);
         debug_assert_eq!(dbg_own, default_own, "clean span own mismatch at node {idx}");
-        debug_assert_eq!(r.epoch, rt.tree.nodes[idx].epoch, "clean span epoch mismatch at node {idx}");
+        debug_assert_eq!(r.epoch, rt.tree.node(idx).epoch, "clean span epoch mismatch at node {idx}");
         if (flags & SCAN_LIFTED_EXCL) == 0 {
             debug_assert_eq!(r.own, default_own, "clean span prev.own mismatch at node {idx}");
             debug_assert_eq!(r.up, up, "clean span up mismatch at node {idx}");
@@ -518,16 +518,17 @@ impl PaintKeep {
     let stamp = (rt.tree.nodes_gen(), current_epoch(), n);
     let k = rt.paint.keep.or_insert();
     if k.fits_stamp == Some(stamp) && k.scan_flags.len() == n { return; }
-    let nodes = &rt.tree.nodes;
+    let tree = &rt.tree;
     let update_node = |k: &mut PaintKeep, i: usize| {
         let o = k.old[i];
-        let fits = match k.prev.get(o as usize).filter(|r| o != NONE && r.epoch == nodes[i].epoch) {
+        let node = tree.node(i);
+        let fits = match k.prev.get(o as usize).filter(|r| o != NONE && r.epoch == node.epoch) {
             Some(r) => r.fits(),
-            None => static_ok(&nodes[i]),
+            None => static_ok(node),
         };
         if fits { k.scan_flags[i] |= SCAN_FITS; } else { k.scan_flags[i] &= !SCAN_FITS; }
-        if nodes[i].vis.screen_box() { k.prev_any_screen_box = true; }
-        if nodes[i].virtual_list() { k.virtual_list_nodes.push(i as u32); }
+        if node.vis.screen_box() { k.prev_any_screen_box = true; }
+        if node.virtual_list() { k.virtual_list_nodes.push(i as u32); }
     };
     k.virtual_list_nodes.clear();
     if reuse_clean_fits {
@@ -538,9 +539,9 @@ impl PaintKeep {
             for i in cur..cs { update_node(k, i); }
             #[cfg(debug_assertions)]
             for i in cs..ce {
-                debug_assert_eq!((k.scan_flags[i] & SCAN_FITS) != 0, static_ok(&nodes[i]), "preserved SCAN_FITS mismatch at node {i}");
-                debug_assert!(!nodes[i].vis.screen_box() || k.prev_any_screen_box, "clean span missed screen_box at node {i}");
-                debug_assert!(!nodes[i].virtual_list(), "clean span contained virtual_list at node {i}");
+                debug_assert_eq!((k.scan_flags[i] & SCAN_FITS) != 0, static_ok(tree.node(i)), "preserved SCAN_FITS mismatch at node {i}");
+                debug_assert!(!tree.node(i).vis.screen_box() || k.prev_any_screen_box, "clean span missed screen_box at node {i}");
+                debug_assert!(!tree.node(i).virtual_list(), "clean span contained virtual_list at node {i}");
             }
             cur = ce;
         }
@@ -550,14 +551,12 @@ impl PaintKeep {
         for i in 0..n { update_node(k, i); }
     }
     k.subtree_unfit.clear();
-    for i in (0..n).rev() {
-        if ((k.scan_flags[i] & SCAN_FITS) == 0
-            || k.subtree_unfit.get(i).copied().unwrap_or(false))
-            && let Some(p) = nodes[i].parent()
+    let mut rev = crate::runtime::paint::helpers::RevAllSlots::new(tree);
+    while let Some(i) = rev.next(tree) {
+        if ((k.scan_flags[i] & SCAN_FITS) == 0 || k.subtree_unfit.get(i).copied().unwrap_or(false))
+            && let Some(p) = tree.node(i).parent()
         {
-            if k.subtree_unfit.len() != n {
-                k.subtree_unfit.clear_and_resize(n);
-            }
+            if k.subtree_unfit.len() != n { k.subtree_unfit.clear_and_resize(n); }
             k.subtree_unfit.set(p, true);
         }
     }
@@ -569,7 +568,7 @@ impl PaintKeep {
 /// `last_anchor_targets` mutated during paint), plus `dot_cycle`, `native_view`, and `ime_cursor`.
 #[inline]
 fn node_may_read_modal(rt: &RuntimeCore, i: usize) -> bool {
-    let n = &rt.tree.nodes[i];
+    let n = rt.tree.node(i);
     n.vis_flags.hit()
         || n.vis_flags.raise()
         || n.handlers.get().is_some()
@@ -617,20 +616,20 @@ fn own_key_with(
     if row_dy_exact != 0.0 {
         h.write_u64(row_dy_exact.to_bits());
     }
-    if rt.tree.nodes[i].virtual_list() {
+    if rt.tree.node(i).virtual_list() {
         h.write_u64(rt.virtual_growth_origin(i).to_bits());
     }
     let dissolve = has_dissolve && rt.paint.dissolve_scratch.get(i).copied().unwrap_or(false);
     let additive_parent = has_dissolve
-        && rt.tree.nodes[i]
+        && rt.tree.node(i)
             .parent()
             .is_some_and(|p| rt.paint.dissolve_scratch.get(p).copied().unwrap_or(false));
     let modal = !has_modal || !node_may_read_modal(rt, i) || rt.modal_member(i);
     let in_cached = rt.tree.has_cache && rt.paint.cache_inside_scratch.get(i).copied().unwrap_or(false);
-    let screen_box = rt.tree.nodes[i].vis.screen_box();
+    let screen_box = rt.tree.node(i).vis.screen_box();
     h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2) | ((in_cached as u8) << 3) | ((screen_box as u8) << 4));
     if has_versioned_shape
-        && let Some(sb) = rt.tree.nodes[i].vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
+        && let Some(sb) = rt.tree.node(i).vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
         && sb.is_versioned()
     {
         h.write_u64(rev_override.unwrap_or_else(|| sb.effective_rev(passive_shape_mode)));
@@ -647,8 +646,8 @@ fn own_key_with(
         Some(default_own)
             if !is_versioned
                 && !(ctx.has_modal && node_may_read_modal(rt, i))
-                && !rt.tree.nodes[i].virtual_list()
-                && !rt.tree.nodes[i].vis.screen_box() =>
+                && !rt.tree.node(i).virtual_list()
+                && !rt.tree.node(i).vis.screen_box() =>
         {
             default_own
         }
@@ -666,7 +665,7 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
         return false;
     }
     if ctx.has_reveals || ctx.has_loops {
-        let id = rt.tree.nodes[i].id;
+        let id = rt.tree.node(i).id;
         if (ctx.has_reveals && rt.motion.reveal_fading(id))
             || (ctx.has_loops && rt.motion.has_loop(id))
         {
@@ -674,18 +673,18 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
         }
     }
     if (ctx.has_active_growth || ctx.has_active_rigid)
-        && rt.tree.nodes[i].growth.is_some()
-        && rt.growth_rigid_active(rt.tree.nodes[i].id)
+        && rt.tree.node(i).growth.is_some()
+        && rt.growth_rigid_active(rt.tree.node(i).id)
     {
         return false;
     }
-    if (ctx.has_unresolved_hold && rt.scroll.hold_of(&rt.tree.nodes[i].path).is_some())
+    if (ctx.has_unresolved_hold && rt.scroll.hold_of(&rt.tree.node(i).path).is_some())
         || (ctx.has_unresolved_fold_header
             && rt
                 .motion
                 .fold_headers
                 .values()
-                .any(|p| p == &rt.tree.nodes[i].path))
+                .any(|p| p == &rt.tree.node(i).path))
     {
         return false;
     }
@@ -772,15 +771,15 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
     {
         return false;
     }
-    let id = rt.tree.nodes[i].id;
+    let id = rt.tree.node(i).id;
     (!rt.motion.reveal_fading(id))
         && (rt.motion.loops_is_empty() || !rt.motion.has_loop(id))
         && rt.paint.static_scales.get().is_none_or(|scales| !scales.contains_key(&id))
         && !rt.motion.has_retreating_shadows(id)
-        && (rt.tree.nodes[i].growth.is_none() || !rt.growth_rigid_active(id))
-        && (!rt.scroll.requests.has_keeps() || rt.scroll.hold_of(&rt.tree.nodes[i].path).is_none())
+        && (rt.tree.node(i).growth.is_none() || !rt.growth_rigid_active(id))
+        && (!rt.scroll.requests.has_keeps() || rt.scroll.hold_of(&rt.tree.node(i).path).is_none())
         && (rt.motion.fold_headers.is_empty()
-            || !rt.motion.fold_headers.values().any(|p| p == &rt.tree.nodes[i].path))
+            || !rt.motion.fold_headers.values().any(|p| p == &rt.tree.node(i).path))
         && (rt.scene.exiting().is_empty() || !rt.subtree_exiting(i))
         && invalidation::row_pose_ancestor_ok(rt, i, flags)
 }

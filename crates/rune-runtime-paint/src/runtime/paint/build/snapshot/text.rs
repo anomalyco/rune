@@ -403,7 +403,7 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
         let inv_s = inv_scale(s);
 
         let (node_id, color, tk, raster, zk, zr) = {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let color = paint_tracks::press_tint(paint_tracks::group_tint(n, text_color, group), press_to, pressed);
             let (zk, zr) = match cover {
                 Some((k, c)) => (
@@ -426,10 +426,10 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
         }
 
         let redacted = self.tree.node_is_secure(i);
-        let unmasked_secret = redacted && self.tree.nodes[i].has_unmasked_text_if_secure();
+        let unmasked_secret = redacted && self.tree.node(i).has_unmasked_text_if_secure();
         let masked = if unmasked_secret { self.build_masked_snapshot_layout(i, s) } else { None };
         let (ins, x0, x1, y0, y1, mut origin, glide, off) = {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
             let flow = masked.as_ref().map_or_else(|| laid.view(), |m| crate::text::TextFlow::Single(&m.layout));
             let ins = self.node_inset(n).map(|v| v * zk * s);
@@ -463,12 +463,12 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
         let single_scroll = if let Some(m) = masked.as_ref() {
             self.masked_single_scroll(i, m, x0, x1, s, tk)
         } else {
-            let keep_unfocused = self.tree.nodes[i]
+            let keep_unfocused = self.tree.node(i)
                 .input
                 .as_ref()
                 .is_some_and(|inp| inp.single_line && !inp.edit.focused)
                 && self.input_shows_selection(i);
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if let (Some(spec), Some(laid), Some(inp)) =
                 (&n.text(), &n.text_layout(), n.input.as_ref().filter(|inp| inp.single_line))
                 && (laid.single().is_some() || laid.custom().is_some())
@@ -501,7 +501,7 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
             clip = tc;
             shown = [shown[0].max(tc[1]), shown[1].min(tc[3])];
             shown_x = [shown_x[0].max(tc[0]), shown_x[1].min(tc[2])];
-            if self.tree.nodes[i].text().is_some_and(|sp| sp.truncate_fade) && overflows {
+            if self.tree.node(i).text().is_some_and(|sp| sp.truncate_fade) && overflows {
                 self.paint.snapshot_warn("soft_clip", key.as_deref());
             }
         } else if let Some(tc) = self.truncate_clip(i, (r, r_exact), sc, clip) {
@@ -540,7 +540,7 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
         );
 
         let (rows, has_fx, has_grad, has_path, base_style) = {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else {
                 if pushed_text_clip && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                     rec.pop_one();
@@ -577,7 +577,7 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
             self.paint.snapshot_warn("text_path", key.as_deref());
         }
         let base_family: Arc<str> = {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let fam = if redacted {
                 self.text.resolved_family(base_style.family)
             } else {
@@ -597,9 +597,9 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
         let element_href: Option<Arc<str>> = if redacted {
             None
         } else {
-            std::iter::successors(Some(i), |&idx| self.tree.nodes[idx].parent())
+            std::iter::successors(Some(i), |&idx| self.tree.node(idx).parent())
                 .find_map(|idx| {
-                    self.tree.nodes[idx]
+                    self.tree.node(idx)
                         .a11y
                         .more
                         .as_deref()
@@ -610,13 +610,13 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
         };
 
         let lands = {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             self.motion.flights().iter().any(|f| f.lands(&n.path, n.key.as_deref()))
         };
         if !lands && let Some(m) = masked.as_ref() {
             self.snapshot_redacted_text_runs(i, &key, m, rest_origin, glide, inv_s, tk, o, color, clip, base_style, &base_family);
         } else if !lands {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) {
                 let reveal = if spec.cold.advance_in.is_none() {
                     self.motion.reveal_fade(node_id)

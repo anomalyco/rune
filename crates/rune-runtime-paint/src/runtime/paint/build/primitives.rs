@@ -81,7 +81,7 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
             video_signature, glyph_count,
         } = node;
         let turned = turn_index != 0;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let mut faded_slot = None;
         // Disabled styling is distributed to each authored paint leaf at build time.
         // Keep this local to emission: it neither propagates to children nor opens scopes.
@@ -156,7 +156,7 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
                 resolved_fill, stuck_k, focus_flat, native_material, wayland_blur_hole, windows_blur_hole, blur_hole,
             );
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         // Shadows keep circular corners; the element's own shapes take the sign, and
         // negative radii draw continuous corners (shader.wgsl `sd_rounded`).
         let radii = if n.vis_flags.continuous_corners() { radii.map(|v| -v) } else { radii };
@@ -171,7 +171,7 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
         } else {
             false
         };
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let stuck_shadows: (f32, &[crate::el::Shadow]) = match &n.sticky {
             Some(s) if stuck_k > 0.0 => (stuck_k, &s.shadows),
             _ => (0.0, &[]),
@@ -283,7 +283,7 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
                 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
                 {
                     let abs_idx = (self.instances.len() - 1) as u32;
-                    let n = &self.tree.nodes[i];
+                    let n = self.tree.node(i);
                     let node_id = n.id;
                     let eligible = n.cold.get().is_some_and(|c| !c.live.is_empty())
                         && !recorded_plain_rect
@@ -349,7 +349,7 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
         // Inset shadows draw inside the border (CSS's padding box), under it.
         let (inner, inner_radii) = border_paint::inset_box([r[0], r[1], w, h], radii, padding);
         if has_any_shadow && inner[2] > 0.0 && inner[3] > 0.0 {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let stuck_shadows: (f32, &[crate::el::Shadow]) = match &n.sticky {
                 Some(s) if stuck_k > 0.0 => (stuck_k, &s.shadows),
                 _ => (0.0, &[]),
@@ -363,7 +363,7 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
         if emit_border_linear {
             self.paint_border_linear_gradient_cold(i, r, w, h, radii, inner, inner_radii, o, srgb, clip, fade);
         }
-        if !effect_emitted && let Some(effect) = self.tree.nodes[i].vis.effect {
+        if !effect_emitted && let Some(effect) = self.tree.node(i).vis.effect {
             let fade = crate::render::pack_fade(fade, clip, clip);
             let before_effect = self.instances.len();
             faded_slot = paint_slots::push_effect(&mut self.instances, &mut self.paint.effect_backdrops, (effect, mark), ([r[0], r[1], w, h], radii, clip, fade), (s, sc), o, slant);
@@ -372,15 +372,15 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
             }
         }
         let focus_ring = self.node_focus_ring(i, default_ring);
-        if let Some(ol) = focus_ring.or(self.tree.nodes[i].vis.outline) {
+        if let Some(ol) = focus_ring.or(self.tree.node(i).vis.outline) {
             self.paint_focus_ring_or_outline_cold(
                 i, focus_ring.is_some(), ol, r, w, h, radii, s, sc, target_s, stroke_user_sc, o, srgb, slant, clip, fade,
             );
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let has_web_image = n.vis.cold.get().is_some_and(|c| c.web_image.is_some());
         let border_inset = if has_area && (border_a > 0.0005 || dashed.is_some() || emit_border_linear) { padding } else { [0.0; 4] };
-        let rot_has_children = next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i));
+        let rot_has_children = next.is_some_and(|j| self.tree.node(j).parent() == Some(i));
         let rot_in_layer = !rot_has_children && (isolate || in_cache || skip_paint || turned);
         let rot_eligible = !rot_has_children
             && !rot_in_layer
@@ -430,7 +430,7 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
             .is_some_and(|t| !t.axis_aligned_scale);
         let ca_caret_eligible = self.paint.native_dot_cycles
             && cfg!(any(feature = "retained-paint", test, feature = "test-helpers"))
-            && self.tree.nodes[i].input.is_some()
+            && self.tree.node(i).input.is_some()
             && self.paint.spatial.cur_sid_of(i) == 0
             && !gliding
             && !pos_gliding
@@ -460,7 +460,7 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
             && o >= 1.0 / 255.0
             && fade == [0.0; 4]
             && {
-                let nc = &self.tree.nodes[i];
+                let nc = self.tree.node(i);
                 let pc = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
                 (self.scene.store().node_time_scale(nc.id) - 1.0).abs() <= 1e-5
                     && !nc.vis_flags.cache()
@@ -558,7 +558,7 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
                 eligible: leaf_cycle_eligible,
             });
         }
-        if self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()) {
+        if self.tree.node(i).vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()) {
             let pc_dc = pcold_buf.copied().unwrap_or_else(|| *self.paint.inh_cold_of(pinh));
             self.paint_dot_cycle(paint_keep::cycle::dot_cycle::DotCyclePaint { i, r, w, h, sc, o, hairline_alpha, effective_opacity, base_opacity, pinh, pcold: &pc_dc, content_clip, fade, vp, mark, isolate, in_cache, skip_paint, in_open_layer, loop_vis, turn_index, direct_shape_turn, cover });
         }
@@ -566,7 +566,7 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
             self.record_web_image(i, r, radii, border_inset, effective_opacity, pinh_clip, content_clip, turn_index);
         }
         #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
-        if self.paint.paint_rank.is_some() && !in_cache && !skip_paint && unscaled && (scale_motion == ScaleMotion::Still || moving_to_one) && !turned && cover.is_none() && self.tree.nodes[i].vis.cold.get().is_none_or(|c| c.growth_card.is_none()) { self.record_pixel_probe(i, raw_edges.map(|v| v * s), r, content_start); }
+        if self.paint.paint_rank.is_some() && !in_cache && !skip_paint && unscaled && (scale_motion == ScaleMotion::Still || moving_to_one) && !turned && cover.is_none() && self.tree.node(i).vis.cold.get().is_none_or(|c| c.growth_card.is_none()) { self.record_pixel_probe(i, raw_edges.map(|v| v * s), r, content_start); }
         (faded_slot, text_start, border_inset)
     }
 }

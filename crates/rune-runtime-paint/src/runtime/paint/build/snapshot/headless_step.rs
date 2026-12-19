@@ -113,8 +113,7 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
     fn headless_shown_pixels_current(&self) -> bool {
         self.paint.fast.get().is_none_or(|fast| fast.headless_pixels.iter().all(|&(idx, pid, pgen)| {
             self.tree
-                .nodes
-                .get(idx)
+                .get_node(idx)
                 .and_then(|n| n.vis.pixels.as_ref())
                 .is_some_and(|p| p.signature() == (pid, pgen))
         }))
@@ -130,7 +129,7 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
         let recorded = self.paint.fast.get().map_or(&[][..], |fast| fast.headless_shape_revs.as_slice());
         let mut cur = 0usize;
         for &i in &self.tree.versioned_shape_nodes {
-            let Some(n) = self.tree.nodes.get(i) else {
+            let Some(n) = self.tree.get_node(i) else {
                 continue;
             };
             let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()) else {
@@ -166,12 +165,12 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
         if o <= 1.0 / 255.0 || color.a <= 1.0 / 255.0 {
             return;
         }
-        let node_id = self.tree.nodes[i].id;
+        let node_id = self.tree.node(i).id;
         let icon_playback = self
             .scene
             .get(node_id, P_ICON_PROGRESS)
             .map(crate::AnimPlayback::progress)
-            .unwrap_or(self.tree.nodes[i].vis.icon_playback);
+            .unwrap_or(self.tree.node(i).vis.icon_playback);
         observe_animated_icon_state(
             &mut self.text,
             &mut self.paint,
@@ -198,7 +197,7 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
         if o <= 1.0 / 255.0 {
             return;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let node_id = n.id;
         let icon_playback = self
             .scene
@@ -212,7 +211,7 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
         let group = group_lit(&self.scene, n, self.paint.inh_mod_of(pinh).group);
         let text_color = self.color(node_id, P_TEXT, base_color);
         let color = paint_tracks::press_tint(
-            paint_tracks::group_tint(&self.tree.nodes[i], text_color, group),
+            paint_tracks::group_tint(self.tree.node(i), text_color, group),
             press_to,
             pressed,
         );
@@ -224,7 +223,7 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
         let time_scale = self.time_scale;
         let reduced_motion = self.reduced_motion;
         let RuntimeCore { tree, text, paint, .. } = self;
-        if let Some((ic, _)) = tree.nodes[i].vis.icon.as_ref()
+        if let Some((ic, _)) = tree.node(i).vis.icon.as_ref()
             && crate::runtime::hooks::icon_kind_source(text, ic)
                 == crate::text::IconKind::AnimatedMono
         {
@@ -258,7 +257,7 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
             video_signature, loop_vis, gliding, unscaled, un_snapped_offset,
             ..
         } = node;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let node_id = n.id;
         let o = (o * n.vis.paint_alpha).clamp(0.0, 1.0);
         let has_area = w > 0.0 && h > 0.0;
@@ -273,7 +272,7 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
         }
 
         #[cfg(feature = "media")]
-        if self.tree.nodes[i].vis.has_surface() {
+        if self.tree.node(i).vis.has_surface() {
             crate::runtime::paint::hooks::snapshot_surface_leaf(
                 self,
                 i,
@@ -286,8 +285,8 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
         #[cfg(not(feature = "media"))]
         let _ = (now, video_clock, video_signature);
 
-        let border_inset = if has_area && self.tree.nodes[i].vis.border_width() > 0.0 {
-            let stroke_user_sc = if self.tree.nodes[i]
+        let border_inset = if has_area && self.tree.node(i).vis.border_width() > 0.0 {
+            let stroke_user_sc = if self.tree.node(i)
                 .vis
                 .resolve_screen_units(
                     pcold_buf
@@ -302,10 +301,10 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
                 sc
             };
             let bw_px =
-                pixel_snap::line_width(self.tree.nodes[i].vis.border_width() * s) * stroke_user_sc;
-            let focus_flat = self.tree.nodes[i].focus.flat_within && self.focus_within(i);
-            let focus_border = self.tree.nodes[i].focus.border.filter(|_| self.focus_ring_visible(i));
-            let n = &self.tree.nodes[i];
+                pixel_snap::line_width(self.tree.node(i).vis.border_width() * s) * stroke_user_sc;
+            let focus_flat = self.tree.node(i).focus.flat_within && self.focus_within(i);
+            let focus_border = self.tree.node(i).focus.border.filter(|_| self.focus_ring_visible(i));
+            let n = self.tree.node(i);
             let hov_v = if !focus_flat
                 && (n.vis.tracks_hover_paint() || self.scene.store().is_animating(node_id, P_HOVER_C))
             {
@@ -379,15 +378,15 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
             [0.0; 4]
         };
 
-        let content_clip = if self.tree.nodes[i].collapsing()
-            && !self.tree.nodes[i].clips_both_axes()
+        let content_clip = if self.tree.node(i).collapsing()
+            && !self.tree.node(i).clips_both_axes()
         {
             intersect(clip, r)
         } else {
             clip
         };
 
-        if self.tree.nodes[i]
+        if self.tree.node(i)
             .text_layout()
             .is_some_and(|l| matches!(l, crate::text::TextLayout::Paragraphs(p) if p.waiting()))
         {
@@ -404,7 +403,7 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
                 pixel_snap::quantize_px(pinh.rigid[0] * s),
                 scroll_pose::quantize_rigid_y(pinh.rigid[1], pc_rigid_err, pc_phase, pc_phase_err, s),
             ];
-            let snap_disabled = pinh.snap_off() || self.tree.nodes[i].vis_flags.no_pixel_snap();
+            let snap_disabled = pinh.snap_off() || self.tree.node(i).vis_flags.no_pixel_snap();
             let moving_to_one = scale_motion == ScaleMotion::Moving
                 && scale_lands_at_one
                 && (pc_still_0 - 1.0).abs() <= 1e-5;
@@ -437,14 +436,14 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
             );
         }
 
-        if self.tree.nodes[i].vis.icon.is_some() {
+        if self.tree.node(i).vis.icon.is_some() {
             if cover.is_none() && scale_motion == ScaleMotion::Live {
                 self.paint.scale_frame = Some(AnotherFrame);
             }
             self.observe_headless_node_icon(i, o, pinh, pressed, press_to);
         }
 
-        if let Some(spec) = self.tree.nodes[i]
+        if let Some(spec) = self.tree.node(i)
             .vis
             .cold
             .get()

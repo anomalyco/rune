@@ -374,7 +374,7 @@ impl PaintKeepCoreExt for RuntimeCore {
             && !self.commit.defaults.force_focus_rings && !disabled() && !self.paint.is_snapshot();
         let cur_focus = self.kbd.focus.path();
         let cur_focus_flags = (self.kbd.focus.keyboard(), self.kbd.focus.shown(), self.kbd.focus.entered_by_keys());
-        let cur_default_ring = default_ring.map(|i| self.tree.nodes[i].id);
+        let cur_default_ring = default_ring.map(|i| self.tree.node(i).id);
         let cur_links = self.active_link_nodes();
         let key = shareable.then(|| {
             let mut h = rune_motion::Fx::default();
@@ -534,15 +534,15 @@ impl PaintKeepCoreExt for RuntimeCore {
             if preserve_lifted {
                 let mut expected = vec![false; n];
                 for j in 0..n {
-                    if self.tree.nodes[j].vis_flags.raise()
+                    if self.tree.node(j).vis_flags.raise()
                         || (tree_order && self.paint.is_lifted_anchor(j))
-                        || self.tree.nodes[j].parent().is_some_and(|p| expected[p])
+                        || self.tree.node(j).parent().is_some_and(|p| expected[p])
                     {
                         expected[j] = true;
                     }
                 }
                 for j in (0..n).rev() {
-                    if expected[j] && let Some(p) = self.tree.nodes[j].parent() {
+                    if expected[j] && let Some(p) = self.tree.node(j).parent() {
                         expected[p] = true;
                     }
                 }
@@ -557,7 +557,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         }
         let k = self.paint.keep.or_insert();
         let same_topo = if same_topo_known {
-            debug_assert!(k.prev.iter().enumerate().all(|(i, r)| r.id == self.tree.nodes[i].id));
+            debug_assert!(k.prev.iter().enumerate().all(|(i, r)| r.id == self.tree.node(i).id));
             if k.old_identity_len != Some(n) {
                 k.old.clear(); reserve_twin_headroom(&mut k.old, n, 64); k.old.extend(0..n as u32);
                 k.old_identity_len = Some(n);
@@ -684,7 +684,7 @@ impl PaintKeepCoreExt for RuntimeCore {
                     }
                 }
             }
-            let parent = self.tree.nodes[i].parent();
+            let parent = self.tree.node(i).parent();
             let (own, fit) = scan::own_and_dynamic(self, &scan_ctx, i);
             let k = self.paint.keep.or_insert();
             k.own_at.push(own);
@@ -701,16 +701,16 @@ impl PaintKeepCoreExt for RuntimeCore {
             k.scan_flags[i] &= !SCAN_LAYOUT_CAND;
             let moved = (k.scan_flags[i] & SCAN_MOVED) != 0;
             if logging() {
-                let why = if !fit { 0 } else if o == NONE { 1 } else if moved { 2 } else if k.prev[o as usize].epoch != self.tree.nodes[i].epoch { 3 } else if k.prev[o as usize].own != own { 4 } else { 5 };
+                let why = if !fit { 0 } else if o == NONE { 1 } else if moved { 2 } else if k.prev[o as usize].epoch != self.tree.node(i).epoch { 3 } else if k.prev[o as usize].own != own { 4 } else { 5 };
                 k.why[why] += 1;
                 if (why == 2 || why == 3) && log_level() == 2 {
-                    eprintln!("rune: paint keep:   {} {}", if why == 2 { "moved" } else { "rebuilt" }, self.tree.nodes[i].path);
+                    eprintln!("rune: paint keep:   {} {}", if why == 2 { "moved" } else { "rebuilt" }, self.tree.node(i).path);
                 }
             }
             if fit && o != NONE && !focus_or_link {
                 let r = &k.prev[o as usize];
                 let up = parent.map_or(0, |p| (i - p) as u32);
-                if r.epoch == self.tree.nodes[i].epoch && r.own == own
+                if r.epoch == self.tree.node(i).epoch && r.own == own
                     && !pages::rec_touches_mask(r, &k.prev_rec_extras, &k.prev_pages, evicted_pages)
                 {
                     if same_topo {
@@ -722,7 +722,7 @@ impl PaintKeepCoreExt for RuntimeCore {
                         let po = k.old[p];
                         if po != NONE && r.up > 0 && o >= r.up && o - r.up == po {
                             if r.up == up { k.scan_flags[i] |= SCAN_LAYOUT_CAND; }
-                            if !moved && (r.up == up || self.tree.nodes[p].looping.is_none()) { k.scan_flags[i] |= SCAN_CLEAN; }
+                            if !moved && (r.up == up || self.tree.node(p).looping.is_none()) { k.scan_flags[i] |= SCAN_CLEAN; }
                         }
                     } else if r.up == 0 {
                         k.scan_flags[i] |= SCAN_LAYOUT_CAND;
@@ -761,7 +761,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         (self.text.atlas.global_clock(), 0, self.text.text_epoch(), self.text.atlas.outlines.generation())
     }
     #[inline]
-    fn is_lifted_root(&self, i: usize) -> bool { self.tree.nodes[i].vis_flags.raise() || self.paint.is_lifted_anchor(i) }
+    fn is_lifted_root(&self, i: usize) -> bool { self.tree.node(i).vis_flags.raise() || self.paint.is_lifted_anchor(i) }
 
     /// Opens node `i`'s record, before it paints anything.
     fn keep_open(&mut self, i: usize, glyphs: usize) {
@@ -775,8 +775,8 @@ impl PaintKeepCoreExt for RuntimeCore {
         if self.paint.keep.or_init().in_lifted {
             let k = self.paint.keep.or_insert();
             let mut rec = PaintRec::default();
-            rec.id = self.tree.nodes[i].id;
-            rec.epoch = self.tree.nodes[i].epoch;
+            rec.id = self.tree.node(i).id;
+            rec.epoch = self.tree.node(i).epoch;
             rec.set_fits((k.scan_flags[i] & SCAN_FITS) != 0);
             k.recs[i] = rec;
             k.shift[i] = shift::ShiftRec::default();
@@ -805,11 +805,11 @@ impl PaintKeepCoreExt for RuntimeCore {
             glyphs: glyphs as u32,
         };
         let rec = PaintRec {
-            id: self.tree.nodes[i].id,
+            id: self.tree.node(i).id,
             own,
             inh: 0,
-            epoch: self.tree.nodes[i].epoch,
-            up: self.tree.nodes[i].parent().map_or(0, |p| (i - p) as u32),
+            epoch: self.tree.node(i).epoch,
+            up: self.tree.node(i).parent().map_or(0, |p| (i - p) as u32),
             end: 0,
             inst_start: self.instances.len() as u32,
             extra_base_and_slot: PaintRec::pack_extra_base_and_slot(EXTRA_NONE, capture_slot),

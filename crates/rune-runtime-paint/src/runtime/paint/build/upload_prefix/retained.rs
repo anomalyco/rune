@@ -352,7 +352,7 @@ impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
                 .first()
                 .and_then(|c| self.tree.node_index.get(&c.root_node).copied())
                 .is_some_and(|mut idx| {
-                    while let Some(p) = self.tree.nodes[idx].parent() {
+                    while let Some(p) = self.tree.node(idx).parent() {
                         if (k.shift[p].flags & shift::SELF_LAYER) != 0 {
                             return false;
                         }
@@ -561,7 +561,7 @@ impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
     ) -> (usize, u64, bool) {
         let k = self.paint.keep.or_init();
         let is_lifted_root = |idx: usize| -> bool {
-            self.tree.nodes[idx].vis_flags.raise()
+            self.tree.node(idx).vis_flags.raise()
                 || (tree_order && self.paint.is_lifted_anchor(idx))
         };
 
@@ -578,7 +578,7 @@ impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
                 break;
             }
             steps += 1;
-            if (self.tree.has_above && self.tree.nodes[i].above.is_some())
+            if (self.tree.has_above && self.tree.node(i).above.is_some())
                 || (k.has_lifted && is_lifted_root(i))
             {
                 break;
@@ -599,7 +599,7 @@ impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
             {
                 break;
             }
-            if let Some(p) = self.tree.nodes[i].parent()
+            if let Some(p) = self.tree.node(i).parent()
                 && verified_parent != Some(p)
             {
                 let po = k.old[p];
@@ -629,7 +629,7 @@ impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
                         if sib != NONE {
                             break Some(sib as usize);
                         }
-                        let Some(parent) = self.tree.nodes[u].parent() else {
+                        let Some(parent) = self.tree.node(u).parent() else {
                             break None;
                         };
                         if open_depth > 0 && open_layers[open_depth - 1].node == parent {

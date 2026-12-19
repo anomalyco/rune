@@ -162,7 +162,7 @@ impl PaintTextFillCoreExt for RuntimeCore {
         gliding: bool,
         shown: [f32; 2],
     ) {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.text().is_none()
             || !matches!(n.text_layout(), Some(crate::text::TextLayout::Paragraphs(p)) if p.waiting())
         {
@@ -186,7 +186,7 @@ impl PaintTextFillCoreExt for RuntimeCore {
         gliding: bool,
         shown: [f32; 2],
     ) {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let is_input = n.input.is_some();
         let node_id = n.id;
         let (Some(spec), Some(crate::text::TextLayout::Paragraphs(p))) =
@@ -298,7 +298,7 @@ impl PaintTextFillCoreExt for RuntimeCore {
         let unwrapped = !spec.wrap;
         let old_full_width = TextFlow::Paragraphs(p).full_width();
         let Some(crate::text::TextLayout::Paragraphs(mut p)) =
-            self.tree.nodes[i].take_text_layout()
+            self.tree.node_mut(i).take_text_layout()
         else {
             return;
         };
@@ -313,11 +313,11 @@ impl PaintTextFillCoreExt for RuntimeCore {
         let still_waiting = p.waiting();
         let width_moved = unwrapped
             && (TextFlow::Paragraphs(&p).full_width() - old_full_width).abs() > 0.5;
-        self.tree.nodes[i].set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
+        self.tree.node_mut(i).set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
         if let Some(moved) = filled {
-            self.tree.nodes[i].set_text_epoch(self.text.text_epoch());
+            self.tree.node_mut(i).set_text_epoch(self.text.text_epoch());
             self.tree.text_fill_gen = self.tree.text_fill_gen.wrapping_add(1);
-            if !still_waiting && !is_viewport_bounded_input(&self.tree.nodes[i], rows) {
+            if !still_waiting && !is_viewport_bounded_input(self.tree.node(i), rows) {
                 self.paint.text_rows.remove(&node_id);
             }
             if moved || width_moved {
@@ -357,7 +357,7 @@ impl PaintTextFillCoreExt for RuntimeCore {
                 needs_prune = true;
                 continue;
             };
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let Some(crate::text::TextLayout::Paragraphs(p)) = n.text_layout() else {
                 needs_prune = true;
                 continue;
@@ -390,7 +390,7 @@ impl PaintTextFillCoreExt for RuntimeCore {
         };
         if let Some(ix) = self.tree.fresh_input_indices() {
             for &i in &ix.inputs {
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 if self.paint.text_rows.contains_key(&n.id)
                     || !scope.contains(&self.tree, i)
                     || (!pre_first_paint && is_viewport_bounded_policy(n))
@@ -473,14 +473,14 @@ impl PaintTextFillCoreExt for RuntimeCore {
             } else {
                 std::time::Duration::MAX
             };
-            let old_full_width = match self.tree.nodes[i].text_layout() {
+            let old_full_width = match self.tree.node(i).text_layout() {
                 Some(crate::text::TextLayout::Paragraphs(p)) if p.waiting() => {
                     TextFlow::Paragraphs(p).full_width()
                 }
                 _ => continue,
             };
             let Some(crate::text::TextLayout::Paragraphs(mut p)) =
-                self.tree.nodes[i].take_text_layout()
+                self.tree.node_mut(i).take_text_layout()
             else {
                 continue;
             };
@@ -488,9 +488,9 @@ impl PaintTextFillCoreExt for RuntimeCore {
                 .text
                 .fill_paragraphs_in_place(&mut p, rem_budget, rows, eff_reach)
             else {
-                let node_id = self.tree.nodes[i].id;
-                let stale = p.waiting() && self.tree.nodes[i].text_epoch() != self.text.text_epoch();
-                self.tree.nodes[i].set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
+                let node_id = self.tree.node(i).id;
+                let stale = p.waiting() && self.tree.node(i).text_epoch() != self.text.text_epoch();
+                self.tree.node_mut(i).set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
                 if stale {
                     let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
                     if i < present_len && self.commit.layout.mounted_node_index(node_id.0) == Some(i) {
@@ -502,11 +502,11 @@ impl PaintTextFillCoreExt for RuntimeCore {
                 continue;
             };
             shaped_any = true;
-            let width_moved = self.tree.nodes[i].text().is_some_and(|spec| !spec.wrap)
+            let width_moved = self.tree.node(i).text().is_some_and(|spec| !spec.wrap)
                 && (TextFlow::Paragraphs(&p).full_width() - old_full_width).abs() > 0.5;
             more |= has_waiting_in_reach(&p, rows, eff_reach);
             let node_id = {
-                let n = &mut self.tree.nodes[i];
+                let n = self.tree.node_mut(i);
                 n.set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
                 n.set_text_epoch(self.text.text_epoch());
                 n.epoch = paint_state::next_epoch();
@@ -546,7 +546,7 @@ impl PaintTextFillCoreExt for RuntimeCore {
                 };
                 evicted_any |= self.evict_node_offscreen(i, rows, EVICT_VIEWPORTS, rem_budget);
                 evict_worked = true;
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 if let Some(crate::text::TextLayout::Paragraphs(p)) = n.text_layout()
                     && node_evict_due(n, p, rows, EVICT_VIEWPORTS)
                 {
@@ -581,7 +581,7 @@ impl PaintTextFillCoreExt for RuntimeCore {
             .iter()
             .filter_map(|(&id, &rows)| {
                 let i = self.tree.index_of_id(id)?;
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 let due = is_viewport_bounded_input(n, rows)
                     && matches!(n.text_layout(), Some(crate::text::TextLayout::Paragraphs(p)) if node_evict_due(n, p, rows, viewports));
                 due.then_some((i, rows))
@@ -608,11 +608,11 @@ impl PaintTextFillCoreExt for RuntimeCore {
     }
 
     fn evict_node_offscreen(&mut self, i: usize, rows: (f32, f32), viewports: f32, budget: std::time::Duration) -> bool {
-        let Some(crate::text::TextLayout::Paragraphs(mut p)) = self.tree.nodes[i].take_text_layout() else {
+        let Some(crate::text::TextLayout::Paragraphs(mut p)) = self.tree.node_mut(i).take_text_layout() else {
             return false;
         };
         let evicted = {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if let (Some(spec), Some(inp)) = (n.text(), n.input.as_deref()) {
                 let content = spec.display_str(Some(inp));
                 let pinned = collect_pinned_bytes(spec, inp, content);
@@ -621,7 +621,7 @@ impl PaintTextFillCoreExt for RuntimeCore {
                 false
             }
         };
-        self.tree.nodes[i].set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
+        self.tree.node_mut(i).set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
         evicted
     }
 

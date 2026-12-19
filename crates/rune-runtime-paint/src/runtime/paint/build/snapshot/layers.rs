@@ -141,7 +141,7 @@ impl PaintBuildSnapshotLayersCoreExt for RuntimeCore {
             if stop_at == Some(p) {
                 break;
             }
-            parent = self.tree.nodes[p].parent();
+            parent = self.tree.node(p).parent();
         }
         if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
             for &p_u32 in chain.iter().rev() {
@@ -185,13 +185,9 @@ impl PaintBuildSnapshotLayersCoreExt for RuntimeCore {
                 }
             }
             Some(node_parent) => {
-                let nodes = &self.tree.nodes;
+                let tree = &self.tree;
                 while let Some(&scope) = rec.scopes.last() {
-                    let mut parent = node_parent;
-                    while parent.is_some_and(|p| p != scope.ancestor) {
-                        parent = nodes[parent.unwrap()].parent();
-                    }
-                    if parent == Some(scope.ancestor) {
+                    if node_parent.is_some_and(|p| tree.contains_descendant(scope.ancestor, p)) {
                         break;
                     }
                     rec.scopes.pop();
@@ -215,13 +211,13 @@ impl PaintBuildSnapshotLayersCoreExt for RuntimeCore {
         } = node;
         let inv_s = inv_scale(s);
         let skip_paint = pinh.skip_paint();
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
         let continuous = n.vis_flags.continuous_corners();
         let own_shader = n.vis.cold.get().and_then(|vc| vc.shader.as_ref()).cloned();
         let mask_r = self.clamp_to_scroll_viewport(i, r, snap_disabled, s);
         let (mw, mh) = ((mask_r[2] - mask_r[0]).max(0.0), (mask_r[3] - mask_r[1]).max(0.0));
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let own_round = n
             .vis
             .clip_corners
@@ -405,7 +401,7 @@ impl PaintBuildSnapshotLayersCoreExt for RuntimeCore {
         brightness: f32,
     ) {
         let srgb = self.paint.srgb_blend;
-        let key = self.tree.nodes[i].key.as_deref();
+        let key = self.tree.node(i).key.as_deref();
         let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) else { return };
         let start = rec.node_cmd_start.min(rec.commands.len());
         let scale_c = |c: &mut Color| {
@@ -458,7 +454,7 @@ impl PaintBuildSnapshotLayersCoreExt for RuntimeCore {
         i: usize,
         matrix: crate::color_matrix::ColorMatrix,
     ) {
-        let key = self.tree.nodes[i].key.as_deref();
+        let key = self.tree.node(i).key.as_deref();
         let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) else { return };
         let start = rec.node_cmd_start.min(rec.commands.len());
         let mut untinted_media = false;

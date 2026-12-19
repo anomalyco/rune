@@ -236,7 +236,7 @@ fn text_is_static(m: &Node, check_nowrap: bool) -> bool {
 }
 
 fn offset_slot_source(rt: &RuntimeCore, v: usize, parent: usize) -> Option<OffsetSource> {
-    let n = &rt.tree.nodes[v];
+    let n = rt.tree.node(v);
     if !node_tree_plain(n) || n.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some())
         || rt.scene.presented(n.id)?.phase != rune_motion::Phase::Present { return None; }
     let store = rt.scene.store();
@@ -256,7 +256,7 @@ fn stationary_clipped_ancestors(rt: &RuntimeCore, parent: usize) -> bool {
     let (store, mut saw_clip, mut cur) = (rt.scene.store(), false, Some(parent));
     let has_active = store.active_len() > 0;
     while let Some(p) = cur {
-        let an = &rt.tree.nodes[p];
+        let an = rt.tree.node(p);
         if an.looping.is_some() || an.growth.is_some() || an.sticky.is_some()
             || an.above.is_some() || an.vis_flags.raise() || rt.paint.is_lifted_anchor(p)
             || an.vis_flags.cache() || an.vis.effect.is_some() || an.vis.backdrop_blur > 0.0
@@ -312,7 +312,7 @@ fn range_conflicts(
 }
 
 fn check_node_pose(rt: &RuntimeCore, ctx: &RecordCtx, j: usize, snap_boxes: &mut Vec<[f32; 4]>) -> Option<()> {
-    let (m, store) = (&rt.tree.nodes[j], rt.scene.store());
+    let (m, store) = (rt.tree.node(j), rt.scene.store());
     if !node_tree_plain(m) || !node_vis_plain(m, ctx.source == OffsetSource::Track)
         || rt.paint.is_lifted_anchor(j) || rt.subtree_exiting(j) || rt.motion.reveal_fading(m.id)
         || rt.paint.row_dy_at(j) != 0.0 || rt.paint.row_h_at(j) >= 0.0 || rt.paint.row_mask_at(j) >= 0.0
@@ -357,7 +357,7 @@ fn classify_cached(rt: &RuntimeCore, ctx: &RecordCtx, inst_range: &Range<usize>,
     let (mut caches, mut desc_ranges, mut vis_nodes, mut j) = (Vec::new(), Vec::new(), Vec::new(), ctx.v);
     while j < ctx.end {
         check_node_pose(rt, ctx, j, snap_boxes)?;
-        let (m, mrec) = (&rt.tree.nodes[j], k.recs[j]);
+        let (m, mrec) = (rt.tree.node(j), k.recs[j]);
         let mend = mrec.end as usize;
         if mrec.id != m.id || mrec.capture_slot() != 0 || mend <= j || mend > ctx.end
             || !rt.paint.seen.get(j).copied().unwrap_or(false) { return None; }
@@ -393,7 +393,7 @@ fn classify_cached(rt: &RuntimeCore, ctx: &RecordCtx, inst_range: &Range<usize>,
             let (store, has_ver) = (rt.scene.store(), rt.tree.has_versioned_shapes());
             let has_active = store.active_len() > 0;
             for c_idx in j + 1..mend {
-                let (cm, ch) = (&rt.tree.nodes[c_idx], rt.paint.inh_scratch[c_idx]);
+                let (cm, ch) = (rt.tree.node(c_idx), rt.paint.inh_scratch[c_idx]);
                 if cm.hidden() || ch.anchor_hidden() {
                     if rt.paint.drawn[c_idx] != [0.0; 4] || rt.paint.seen.get(c_idx).copied().unwrap_or(false) { return None; }
                     continue;
@@ -452,7 +452,7 @@ fn classify_rigid(rt: &RuntimeCore, ctx: &RecordCtx, inst_range: &Range<usize>, 
     let (mut vis_bounds, mut has_pi, mut has_text) = ([f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY], false, false);
     for j in ctx.v..ctx.end {
         check_node_pose(rt, ctx, j, snap_boxes)?;
-        let (m, rec, sr) = (&rt.tree.nodes[j], k.recs[j], k.shift[j]);
+        let (m, rec, sr) = (rt.tree.node(j), k.recs[j], k.shift[j]);
         let keep_ok = if j == ctx.v && ctx.source == OffsetSource::LiveTween {
             // `keep_scan::static_ok` always excludes `!n.live.is_empty()`, so validate the
             // moving root's own keep invariants directly (matching `content/live_fill.rs`).
@@ -502,7 +502,7 @@ fn classify_rigid(rt: &RuntimeCore, ctx: &RecordCtx, inst_range: &Range<usize>, 
     if has_hits {
         if rt.tree.has_hover_scale || rt.tree.has_group_scale { return None; }
         for j in ctx.v..ctx.end {
-            let m = &rt.tree.nodes[j];
+            let m = rt.tree.node(j);
             if m.text().is_some() || rt.is_line_widget_child(j)
                 || m.handlers.get().is_some_and(|h| h.press_offset.is_some())
                 || m.has_press_scale() || m.vis.tracks_press()
@@ -544,7 +544,7 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
         if lists.live.is_empty() && !has_active_tracks { return; }
         let mut candidates: Vec<usize> = Vec::new();
         for &i in &lists.live {
-            if self.tree.nodes.get(i).is_some_and(|n| n.live.iter().any(|b| b.property == Property::Offset && b.is_tween() && b.enter.is_none() && b.leave.is_none())) {
+            if self.tree.get_node(i).is_some_and(|n| n.live.iter().any(|b| b.property == Property::Offset && b.is_tween() && b.enter.is_none() && b.leave.is_none())) {
                 candidates.push(i);
             }
         }
@@ -561,7 +561,7 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
         let mut above_deps: Option<Vec<usize>> = None;
         for v in candidates {
             if v >= k.recs.len() || v >= self.tree.nodes.len() { continue; }
-            let vn = &self.tree.nodes[v];
+            let vn = self.tree.node(v);
             let Some(parent) = vn.parent() else { continue };
             let Some(source) = offset_slot_source(self, v, parent) else { continue };
             let vrec = k.recs[v];
@@ -761,7 +761,7 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
         if self.paint.drawn.len() == self.tree.nodes.len() {
             let mut drawn_changed = false;
             for j in node..end {
-                let m = &self.tree.nodes[j];
+                let m = self.tree.node(j);
                 if m.hidden() || self.paint.inh_scratch[j].anchor_hidden() { continue; }
                 let Some(p) = self.scene.presented(m.id) else { continue };
                 let (_, screen_r) = offscreen_node_rect_px(&p, m, self.tree.geom(&self.commit.layout), parent_dxy[0], parent_dxy[1], -1.0, s);

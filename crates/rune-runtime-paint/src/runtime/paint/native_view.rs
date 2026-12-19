@@ -50,9 +50,9 @@ fn nearest_rounded_ancestor_clip(
     if !s.is_finite() || s <= 0.0 {
         return None;
     }
-    let mut parent = rt.tree.nodes[i].parent();
+    let mut parent = rt.tree.node(i).parent();
     while let Some(p) = parent {
-        let anc = &rt.tree.nodes[p];
+        let anc = rt.tree.node(p);
         parent = anc.parent();
         let Some(inh) = rt.paint.inh_scratch.get(p) else {
             continue;
@@ -233,7 +233,7 @@ impl PaintNativeViewCoreExt for RuntimeCore {
         in_isolated_layer: bool,
     ) -> bool {
         let placement = {
-            let Some(nv) = self.tree.nodes[i].native_view.as_ref() else {
+            let Some(nv) = self.tree.node(i).native_view.as_ref() else {
                 return false;
             };
             match nv.placement() {
@@ -241,7 +241,7 @@ impl PaintNativeViewCoreExt for RuntimeCore {
                 other => other,
             }
         };
-        if self.tree.nodes[i].hidden() || self.subtree_exiting(i) {
+        if self.tree.node(i).hidden() || self.subtree_exiting(i) {
             return false;
         }
         let in_modal = self.modal_member(i);
@@ -264,7 +264,7 @@ impl PaintNativeViewCoreExt for RuntimeCore {
             }
             return false;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let Some(nv) = n.native_view.as_ref() else {
             return false;
         };

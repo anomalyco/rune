@@ -81,7 +81,7 @@ fn ancestors_plain(rt: &RuntimeCore, parent: Option<usize>) -> bool {
     let has_dissolve = rt.tree.has_dissolve;
     let mut cur = parent;
     while let Some(p) = cur {
-        let Some(an) = rt.tree.nodes.get(p) else {
+        let Some(an) = rt.tree.get_node(p) else {
             return false;
         };
         if (has_dissolve && rt.paint.dissolve_scratch.get(p).copied().unwrap_or(false))
@@ -245,7 +245,7 @@ pub(super) fn record_slots(rt: &mut RuntimeCore) {
         {
             continue;
         }
-        let Some(n) = rt.tree.nodes.get(i).filter(|n| n.id == node_id) else {
+        let Some(n) = rt.tree.get_node(i).filter(|n| n.id == node_id) else {
             continue;
         };
         let store = rt.scene.store();
