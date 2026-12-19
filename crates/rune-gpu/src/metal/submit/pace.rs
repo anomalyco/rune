@@ -219,7 +219,11 @@ impl PaceWaiter {
     }
 
     /// Moves every waiter whose target satisfies `cleared` into `ready`; returns `false` if closed.
-    fn take_ready(&self, cleared: impl Fn(u64) -> bool, ready: &mut Vec<ArmedPaceWake>) -> bool {
+    fn take_ready(
+        &self,
+        cleared: impl Fn(u64) -> bool,
+        ready: &mut SmallBuf<ArmedPaceWake, 4>,
+    ) -> bool {
         ready.clear();
         let mut inner = self.inner.lock();
         if inner.closed {
@@ -271,7 +275,7 @@ super::super::send_sync!(SendEvent);
 
 fn pace_waiter_loop(weak: Weak<Shared>, event: SendEvent, waiter: Arc<PaceWaiter>) {
     let event = event.0;
-    let mut ready: Vec<ArmedPaceWake> = Vec::new();
+    let mut ready: SmallBuf<ArmedPaceWake, 4> = SmallBuf::new();
     loop {
         let target = loop {
             let timed_out = {
@@ -343,7 +347,7 @@ fn pace_waiter_loop(weak: Weak<Shared>, event: SendEvent, waiter: Arc<PaceWaiter
         if !waiter.take_ready(cleared, &mut ready) {
             return;
         }
-        for wake in ready.drain(..) {
+        for wake in std::mem::take(&mut ready) {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake.run())).is_err() {
                 eprintln!("rune-gpu: Metal pace wake callback panicked");
             }
@@ -606,24 +610,25 @@ mod pace_wake_tests {
 
         // Arm A on ticket 1; completion A leaves the waiter before executing its callback.
         assert!(waiter.arm(7, 10, Some(pace_wake.arm())).is_ok());
-        let mut ready_a = Vec::new();
+        let mut ready_a = SmallBuf::new();
         assert!(waiter.take_ready(|v| v <= 10, &mut ready_a));
         assert_eq!(ready_a.len(), 1);
+        assert!(!ready_a.spilled());
 
         // Before A's callback runs, a fallback acquire advances the ticket to 2 and arms B.
         current_ticket.store(2, Ordering::Release);
         assert!(waiter.arm(7, 11, Some(pace_wake.arm())).is_ok());
 
         // A's delayed callback must only ever post ticket 1 (never B's ticket 2).
-        for wake in ready_a.drain(..) {
+        for wake in ready_a {
             wake.run();
         }
         assert_eq!(*posted.lock(), vec![1]);
 
         // B's own completion posts ticket 2 cleanly.
-        let mut ready_b = Vec::new();
+        let mut ready_b = SmallBuf::new();
         assert!(waiter.take_ready(|v| v <= 11, &mut ready_b));
-        for wake in ready_b.drain(..) {
+        for wake in ready_b {
             wake.run();
         }
         assert_eq!(*posted.lock(), vec![1, 2]);
@@ -646,10 +651,10 @@ mod pace_wake_tests {
         let fresh = PaceWaiter::new();
         assert!(fresh.arm(9, 42, returned).is_ok());
 
-        let mut ready = Vec::new();
+        let mut ready = SmallBuf::new();
         assert!(fresh.take_ready(|v| v <= 42, &mut ready));
         assert_eq!(ready.len(), 1);
-        for w in ready.drain(..) {
+        for w in ready {
             w.run();
         }
         assert_eq!(fired.load(Ordering::Relaxed), 1);
@@ -732,13 +737,34 @@ mod pace_wake_tests {
         );
 
         // Sibling surface 2 survived both cancels and still fires on `take_ready`.
-        let mut ready = Vec::new();
+        let mut ready = SmallBuf::new();
         assert!(waiter.take_ready(|v| v <= 20, &mut ready));
         assert_eq!(ready.len(), 1);
-        for w in ready.drain(..) {
+        for w in ready {
             w.run();
         }
         assert_eq!(sibling_fired.load(Ordering::Relaxed), 1);
+
+        // Verify `take_ready` stays inline up to 4 wakes, spills past 4, and `take` resets inline.
+        let mut buf = SmallBuf::new();
+        for sid in 10..14u64 {
+            assert!(waiter.arm(sid, 100, Some(make_wake())).is_ok());
+        }
+        assert!(waiter.take_ready(|v| v <= 100, &mut buf));
+        assert_eq!(buf.len(), 4);
+        assert!(!buf.spilled());
+        assert_eq!(std::mem::take(&mut buf).into_iter().count(), 4);
+        assert!(!buf.spilled());
+        for sid in 20..26u64 {
+            assert!(waiter.arm(sid, 200, Some(make_wake())).is_ok());
+        }
+        assert!(waiter.take_ready(|v| v <= 200, &mut buf));
+        assert_eq!(buf.len(), 6);
+        assert!(buf.spilled());
+        assert_eq!(std::mem::take(&mut buf).into_iter().count(), 6);
+        assert!(!buf.spilled());
+        assert_eq!(dropped.load(Ordering::Relaxed), 17);
+        assert!(!saw_locked.load(Ordering::Relaxed));
     }
 
     #[test]

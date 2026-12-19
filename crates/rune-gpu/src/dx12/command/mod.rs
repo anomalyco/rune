@@ -527,7 +527,7 @@ impl Dx12CommandEncoder {
             pass::validate_timestamp_write(qs.ty, qs.count, idx)?;
         }
         let mut validated_colors = SmallBuf::<_, 8>::with_capacity(active_len);
-        let mut resolves = Vec::new();
+        let mut resolves = SmallBuf::new();
         let mut pending_lazy = init::PendingLazyBuf::new();
         let (mut vp_w, mut vp_h) = (0u32, 0u32);
 

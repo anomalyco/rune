@@ -7,6 +7,7 @@
 use std::mem::ManuallyDrop;
 use std::ops::Range;
 
+use rune_alloc::SmallBuf;
 use rune_win32::Win32::Foundation::RECT;
 use crate::win_com::d3d12::*;
 use crate::win_com::{D3D_PRIMITIVE_TOPOLOGY, DXGI_FORMAT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT};
@@ -290,7 +291,7 @@ impl GraphicsCommandSink<Dx12RenderPipeline, Dx12BindGroup> for Dx12GraphicsSink
 
 struct Dx12ComputeSink<'a> {
     encoder: &'a mut Dx12CommandEncoder,
-    uav_resources: &'a mut Vec<ID3D12Resource>,
+    uav_resources: &'a mut SmallBuf<ID3D12Resource, 4>,
 }
 
 impl Dx12ComputeSink<'_> {
@@ -329,7 +330,7 @@ impl RootCommandSink<Dx12ComputePipeline, Dx12BindGroup> for Dx12ComputeSink<'_>
         for (buf, state) in group.buffers_to_bind.iter() {
             self.encoder.queue_buffer_transition(buf, *state);
             if *state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-                && !self.uav_resources.contains(&buf.resource)
+                && !self.uav_resources.iter().any(|r| r == &buf.resource)
             {
                 self.uav_resources.push(buf.resource.clone());
             }
@@ -337,7 +338,7 @@ impl RootCommandSink<Dx12ComputePipeline, Dx12BindGroup> for Dx12ComputeSink<'_>
         for (tv, state) in group.views_to_bind.iter() {
             self.encoder.queue_texture_view(tv, *state);
             if *state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-                && !self.uav_resources.contains(&tv.texture.resource)
+                && !self.uav_resources.iter().any(|r| r == &tv.texture.resource)
             {
                 self.uav_resources.push(tv.texture.resource.clone());
             }
@@ -382,11 +383,14 @@ impl RootCommandSink<Dx12ComputePipeline, Dx12BindGroup> for Dx12ComputeSink<'_>
 /// `encoder.graphics_state` so it persists across `dx12::exports` transient `with_raw_pass` calls.
 pub struct Dx12RenderPass<'a> {
     pub(crate) encoder: &'a mut Dx12CommandEncoder,
-    pub(crate) resolves: Vec<ResolveEntry>,
+    pub(crate) resolves: SmallBuf<ResolveEntry, 2>,
 }
 
 impl<'a> Dx12RenderPass<'a> {
-    pub(super) fn new(encoder: &'a mut Dx12CommandEncoder, resolves: Vec<ResolveEntry>) -> Self {
+    pub(super) fn new(
+        encoder: &'a mut Dx12CommandEncoder,
+        resolves: SmallBuf<ResolveEntry, 2>,
+    ) -> Self {
         Self { encoder, resolves }
     }
 
@@ -630,13 +634,13 @@ impl Drop for Dx12RenderPass<'_> {
 /// Concrete zero-vtable DX12 compute pass encoder with automatic inter-dispatch UAV barriers.
 pub struct Dx12ComputePass<'a> {
     pub(crate) encoder: &'a mut Dx12CommandEncoder,
-    pub(crate) uav_resources: Vec<ID3D12Resource>,
+    pub(crate) uav_resources: SmallBuf<ID3D12Resource, 4>,
     pub(crate) had_dispatch: bool,
 }
 
 impl<'a> Dx12ComputePass<'a> {
     pub(super) fn new(encoder: &'a mut Dx12CommandEncoder) -> Self {
-        Self { encoder, uav_resources: Vec::new(), had_dispatch: false }
+        Self { encoder, uav_resources: SmallBuf::new(), had_dispatch: false }
     }
 
     fn list(&self) -> &ID3D12GraphicsCommandList {
