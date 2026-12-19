@@ -550,7 +550,7 @@ fn node_text_origin_with(view: SemanticView<'_>, i: usize, spec: &TextSpec, layo
         if runs::layout_end_byte(layout, &content) != Some(content.len()) {
             return None;
         }
-        let mut lines = lines(layout, &content, &spec.cold.pills, px, origin);
+        let mut lines = runs::lines_with_waiting(layout, &content, &spec.cold.pills, px, origin, runs::WaitingShape::Fast);
         if lines.len() > (LINK_BASE as usize - 2)
             || lines.iter().map(|l| l.range.len()).sum::<usize>() != content.len()
         {
@@ -648,7 +648,8 @@ fn node_lines_with<'a>(view: SemanticView<'a>, i: usize, local: bool) -> Option<
         return None;
     }
     let (origin, px) = node_text_origin_with(view, i, spec, layout, local);
-    let mut lines = lines(layout, &content, &spec.cold.pills, px, origin);
+    let waiting_shape = if n.input.is_some() { runs::WaitingShape::Exact } else { runs::WaitingShape::Fast };
+    let mut lines = runs::lines_with_waiting(layout, &content, &spec.cold.pills, px, origin, waiting_shape);
     // `line_id` holds up to `LINK_BASE - 2` (`32,766`) runs per node; if a block exceeds that
     // or its runs don't cover `content`, publish its whole value/label without `TextRun`s.
     if lines.len() > (LINK_BASE as usize - 2)

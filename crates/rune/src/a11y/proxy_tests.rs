@@ -288,18 +288,36 @@ fn a11y_clip_clips_nodes_text_runs_links_grid_nested_disjoint_and_live_pan() {
     let ids = ["left", "right", "out", "touch", "sibling"].map(|k| mirror.by_key(k).unwrap().0);
     let [run_id, rtl_id, grid_id] =
         ["text", "rtl", "grid"].map(|k| mirror.by_key(k).unwrap().1.children()[0]);
-    let ltr_x = |node: &Node| node.bounds().unwrap().x0 + f64::from(node.character_positions().unwrap()[0]);
-    let original_char_x = ltr_x(&mirror.nodes[&run_id]);
-    let original_link = mirror.by_key("inline").unwrap().1.bounds().unwrap();
-    let rtl_x = |node: &Node| {
+    let parent_tx = |mirror: &TreeMirror, mut id: NodeId| {
+        let mut tx = 0.0;
+        while let Some(&p) = mirror.parent.get(&id) {
+            if let Some(t) = mirror.nodes.get(&p).and_then(|n| n.transform()) {
+                tx += t.as_coeffs()[4];
+            }
+            id = p;
+        }
+        tx
+    };
+    let ltr_x = |mirror: &TreeMirror, id: NodeId| {
+        let node = &mirror.nodes[&id];
+        parent_tx(mirror, id)
+            + node.bounds().unwrap().x0
+            + f64::from(node.character_positions().unwrap()[0])
+    };
+    let original_char_x = ltr_x(&mirror, run_id);
+    let (inline_id, inline_node) = mirror.by_key("inline").unwrap();
+    let original_link_x0 = parent_tx(&mirror, inline_id) + inline_node.bounds().unwrap().x0;
+    let rtl_x = |mirror: &TreeMirror, id: NodeId| {
+        let node = &mirror.nodes[&id];
+        let tx = parent_tx(mirror, id);
         assert_eq!(node.text_direction(), Some(TextDirection::RightToLeft));
         node.character_positions()
             .unwrap()
             .iter()
-            .map(|&x| node.bounds().unwrap().x1 - f64::from(x))
+            .map(|&x| tx + node.bounds().unwrap().x1 - f64::from(x))
             .collect::<Vec<_>>()
     };
-    let original_rtl_x = rtl_x(&mirror.nodes[&rtl_id]);
+    let original_rtl_x = rtl_x(&mirror, rtl_id);
 
     rt.update(|s, tx| {
         s.clip = true;
@@ -329,12 +347,12 @@ fn a11y_clip_clips_nodes_text_runs_links_grid_nested_disjoint_and_live_pan() {
     assert_eq!(mirror.by_key("disjoint-zero").unwrap().1.bounds(), None);
     assert_eq!(mirror.by_key("rule").unwrap().1.bounds(), Some(Rect::new(60.0, 30.0, 70.0, 30.0)));
     assert_eq!(mirror.nodes[&run_id].bounds().unwrap().x0, 40.0);
-    assert_eq!(ltr_x(&mirror.nodes[&run_id]), original_char_x);
-    assert!(original_link.x0 < 40.0);
+    assert_eq!(ltr_x(&mirror, run_id), original_char_x);
+    assert!(original_link_x0 < 40.0);
     assert_eq!(mirror.by_key("inline").unwrap().1.bounds().unwrap().x0, 40.0);
     let rtl = &mirror.nodes[&rtl_id];
     assert_eq!(rtl.bounds().map(|r| (r.x0, r.x1)), Some((40.0, 140.0)));
-    let clipped_x = rtl_x(rtl);
+    let clipped_x = rtl_x(&mirror, rtl_id);
     assert_eq!(clipped_x.len(), original_rtl_x.len());
     assert!(clipped_x.iter().zip(original_rtl_x).all(|(a, b)| (a - b).abs() < 1e-4));
     assert_eq!(mirror.nodes[&grid_id].bounds(), Some(Rect::new(40.0, 85.0, 140.0, 100.0)));
