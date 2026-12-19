@@ -210,3 +210,55 @@ fn unset_renderers_preserve_code_and_text_fallbacks() {
         "unset inline math preserves literal text"
     );
 }
+
+#[test]
+fn scan_source_hints_matches_individual_checks_and_early_exits() {
+    let huge = format!("```mermaid\n$x | y\n{}\n", "a".repeat(65_536));
+    let cases = [
+        "",
+        "plain prose without any markers at all",
+        "two backticks `` and two tildes ~~ only",
+        "trailing backslash \\",
+        "```",
+        "~~~",
+        "```rust",
+        "```rust\nlet x = &y;\nlet s = \"\\math\";\n```\n",
+        "```diff\n-old & a\n+new\n```\n",
+        "```math\nx + 1\n```",
+        "~~~LATEX\nx\n~~~",
+        "```MaTh,numbered\nx\n```",
+        "````math\nx\n````",
+        "~~~  \t latex\nx\n~~~",
+        "```m&#97;th\nx\n```",
+        "```\\math\nx\n```",
+        "~~~l&#x61;tex\nx\n~~~",
+        "```rust ~~~math\n",
+        "```rust ```math\n",
+        "~~~rust ~~~latex\n",
+        "```rust\n~~~math\n",
+        "```rust\r\n~~~math\r\n",
+        "```mermaid\nflowchart LR\n```",
+        "mermermaid",
+        "mer",
+        "MERMAID",
+        "costs $5",
+        "$$x^2$$",
+        "a \\(x\\) b",
+        "a \\[x\\] b",
+        "a \\\\(x\\\\) b",
+        "a \\x b",
+        "| a | b |",
+        "a|b",
+        "```é\n你好 $x | mermaid\n```",
+        huge.as_str(),
+    ];
+    for src in cases {
+        let got = renderers::scan_source_hints(src);
+        assert_eq!(got.has_fence(), src.contains("```") || src.contains("~~~"), "has_fence mismatch for {src:?}");
+        assert_eq!(got.may_have_math(), renderers::may_have_math(src), "may_have_math mismatch for {src:?}");
+        assert_eq!(got.has_mermaid(), src.contains("mermaid"), "has_mermaid mismatch for {src:?}");
+        assert_eq!(got.has_pipe(), src.contains('|'), "has_pipe mismatch for {src:?}");
+    }
+    let all = renderers::scan_source_hints(&huge);
+    assert!(all.has_fence() && all.may_have_math() && all.has_mermaid() && all.has_pipe());
+}

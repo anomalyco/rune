@@ -58,7 +58,7 @@ pub(super) struct Parsed {
     pub(super) cuts: Rc<Vec<Cut>>,
     pub(super) meta: Meta,
     /// Incrementally maintained 2-level summaries of full settled top-level block chunks (populated
-    /// for streaming parses; empty for static documents cached whole at the root).
+    /// for streaming and verified-key parses; empty for unkeyed static documents cached whole).
     pub(super) chunks: Chunks,
     /// Cached sum of owned AST + `BlockMap` + `Source` heap bytes beneath `doc`, updated incrementally.
     pub(super) ast_bytes: usize,
