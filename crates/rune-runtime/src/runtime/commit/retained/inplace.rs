@@ -263,6 +263,7 @@ impl RuntimeCore {
             || tx.relayout
             || tx.window_step
             || self.scene.store().reduced_motion() != self.reduced_motion
+            || self.host.resize_anchor != self.host.committed_resize_anchor
             || tx
                 .cold()
                 .and_then(|c| c.resize_anchor)
@@ -438,6 +439,7 @@ impl RuntimeCore {
         self.kbd.set_focus_returned(false);
         let next = self.kbd.focus.owned();
         let keyboard = self.kbd.focus.keyboard();
+        let was_built = std::mem::replace(&mut self.tree.built, false);
         let saved_modal_scope = self.kbd.modal_scope.take();
         let changed = self.set_focus_entry_with_inputs(
             app,
@@ -447,12 +449,17 @@ impl RuntimeCore {
             false,
             Some(&new_inputs),
         );
+        let link_activated = self.edit.link_focus().is_some()
+            || self.edit.link_focus_reported().is_some()
+            || self.focused_index().is_some_and(|i| {
+                self.tree.nodes[i].input.is_none()
+                    && !self.edit.link_focused(&self.tree.nodes[i])
+                    && crate::runtime::selection::links::link_count(&self.tree.nodes[i]) > 0
+            });
         self.kbd.modal_scope = saved_modal_scope;
-        if let Some(i) = self.focused_index()
-            && self.tree.nodes[i].input.is_none()
-            && !self.edit.link_focused(&self.tree.nodes[i])
-        {
-            self.edit.enter_links(&self.tree.nodes[i], false);
+        self.tree.built = was_built;
+        if link_activated {
+            return true;
         }
         if let Some(dp) = self.edit.input_click.dragging_path() {
             let still_input = self

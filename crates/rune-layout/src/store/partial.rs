@@ -229,11 +229,13 @@ impl LayoutStore {
         self.dead_children
     }
 
-    /// Whether `curr_children` has accumulated enough dead entries (`> len / 2`) that the caller
+    /// Whether `curr_children` has accumulated enough dead entries (`> len / 2`) or
+    /// `curr_live_slots` has accumulated enough stale entries (`> live * 2 + 64`) that the caller
     /// should run a single full [`Self::begin_commit`] (or [`Self::trim_in_place`]) to compact it.
     #[inline]
     pub fn needs_children_compact(&self) -> bool {
         self.dead_children > self.curr_children.len() / 2
+            || self.curr_live_slots.len() > self.live_count().saturating_mul(2).saturating_add(64)
     }
 
     /// Updates `slot`'s `node_idx` without re-syncing its style or children, recording undo state

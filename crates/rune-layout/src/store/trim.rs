@@ -481,6 +481,7 @@ impl LayoutStore {
             self.committed_free_len = kept_committed;
             self.reclaim_floor = dropped_floor;
             self.mutated_slots.retain(|&s| (s as usize) < n);
+            self.curr_live_slots.retain(|&s| (s as usize) < n);
         }
         let cap = self.meta.len().saturating_mul(2).max(64);
         self.trim_soa_vecs(idle_rest, cap);
