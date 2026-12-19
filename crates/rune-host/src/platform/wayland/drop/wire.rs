@@ -57,6 +57,8 @@ use crate::window::FileStep;
 #[doc(hidden)] pub mod app_drag;
 #[doc(hidden)] pub mod clipboard;
 #[doc(hidden)] pub mod overlay;
+mod promised;
+#[doc(hidden)] pub use promised::{has_pending_promised_feedback, next_feedback_deadline, poll_feedback_timeouts, set_feedback};
 use app_drag::AppDragWire;
 #[doc(hidden)] pub use app_drag::{begin_app_drag, sync_app_drag, take_app_drag};
 use clipboard::{ClipboardWorker, OwnedClipboard};
@@ -190,7 +192,7 @@ impl Drop for DropTarget {
     }).unwrap_or(false)
 }
 
-fn with_window_seats(window: &winit::window::Window, mut f: impl FnMut(&mut QueueState, u32, SurfaceId, WindowToken)) {
+pub(super) fn with_window_seats(window: &winit::window::Window, mut f: impl FnMut(&mut QueueState, u32, SurfaceId, WindowToken)) {
     let Some((display_ptr, surface_id)) = wayland_ids(window) else { return };
     CONTROLLERS.with(|map| {
         let mut map = map.borrow_mut();
@@ -211,16 +213,6 @@ fn with_window_seats(window: &winit::window::Window, mut f: impl FnMut(&mut Queu
         if let Some(c) = map.borrow_mut().get_mut(&display_ptr) {
             c.state.windows.set_interest(surface_id, interest);
         }
-    });
-}
-
-/// Syncs `window`'s hovered [`crate::DropFeedback`] to `wl_data_offer.accept` / `set_actions`.
-#[doc(hidden)] pub fn set_feedback(window: &winit::window::Window, feedback: Option<&crate::DropFeedback>) {
-    let Some(fb) = feedback else { return };
-    let (actions, preferred) = machine::wayland_actions_from_feedback(fb);
-    let accepted = !fb.accepted_operations().is_empty();
-    with_window_seats(window, |state, seat, surface, token| {
-        state.step_seat(seat, Event::SetFeedback { surface, token, accepted, actions, preferred });
     });
 }
 
@@ -264,6 +256,8 @@ fn with_window_seats(window: &winit::window::Window, mut f: impl FnMut(&mut Queu
     #[doc(hidden)] pub device: WlDataDevice,
     #[doc(hidden)] pub pending: OfferSet,
     #[doc(hidden)] pub state: State,
+    pub(super) offer_seq: u64,
+    pub(super) feedback_deadline: Option<(Attempt, crate::time::Instant)>,
 }
 
 #[doc(hidden)] pub struct QueueState {
@@ -275,6 +269,7 @@ fn with_window_seats(window: &winit::window::Window, mut f: impl FnMut(&mut Queu
     #[doc(hidden)] pub overlays: FxHashMap<WindowToken, overlay::OverlayFlags>,
     #[doc(hidden)] pub pending_finishes: Vec<(WindowToken, OfferId)>,
     #[doc(hidden)] pub seq: Seq,
+    pub(super) next_offer_seq: u64,
     #[doc(hidden)] pub readers: FxHashMap<Attempt, ActiveReader>,
     #[doc(hidden)] pub reply_tx: mpsc::Sender<WorkerReply>,
     #[doc(hidden)] pub reply_pending: Arc<AtomicBool>,
@@ -300,7 +295,7 @@ impl QueueState {
         Self {
             manager: None, seats: FxHashMap::default(), offers: FxHashMap::default(),
             offer_seat: FxHashMap::default(), windows: WindowMap::default(), overlays: FxHashMap::default(),
-            pending_finishes: Vec::new(), seq: Seq::default(), readers: FxHashMap::default(), reply_tx,
+            pending_finishes: Vec::new(), seq: Seq::default(), next_offer_seq: 0, readers: FxHashMap::default(), reply_tx,
             reply_pending: Arc::new(AtomicBool::new(false)), wakers, drag_source: DragSourceWire::new(),
             app_drag: AppDragWire::default(), mimes: FxHashMap::default(), selection: FxHashMap::default(),
             clipboard: None, clipboard_workers: Vec::new(), needs_flush: false, tearing_down: false,
@@ -312,7 +307,7 @@ impl QueueState {
         let Some(manager) = &self.manager else { return };
         let seat = registry.bind::<WlSeat, _, _>(name, version.min(5), qh, name);
         let device = manager.get_data_device(&seat, qh, name);
-        self.seats.insert(name, SeatDevice { seat, device, pending: OfferSet::default(), state: State::Idle });
+        self.seats.insert(name, SeatDevice { seat, device, pending: OfferSet::default(), state: State::Idle, offer_seq: 0, feedback_deadline: None });
         self.needs_flush = true;
     }
 
@@ -328,12 +323,6 @@ impl QueueState {
         release_or_destroy(&backend, &seat_dev.device, 2, WlDataDevice::release);
         release_or_destroy(&backend, &seat_dev.seat, 5, WlSeat::release);
         self.needs_flush = true;
-    }
-
-    fn step_seat(&mut self, seat_name: u32, event: Event) {
-        let Some(seat_dev) = self.seats.get_mut(&seat_name) else { return };
-        let effects = machine::step(&mut self.seq, &mut seat_dev.state, event);
-        self.apply_effects(seat_name, effects);
     }
 
     fn destroy_offer(&mut self, offer_id: OfferId) {
@@ -743,6 +732,7 @@ impl Controller {
         }
         self.state.reap_clipboard_workers();
         let cmds_err = self.pump_clipboard_cmds();
+        self.state.poll_feedback_timeouts(crate::time::now());
         let flush_err = !self.flush_queue();
         let lost = dispatch_err || cmds_err || flush_err || crate::platform::wayland::foreign_connection_is_dead(&self.conn);
         if lost {

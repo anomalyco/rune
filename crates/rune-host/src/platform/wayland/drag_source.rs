@@ -8,6 +8,7 @@
 #[doc(hidden)] pub mod icon;
 #[doc(hidden)] pub mod machine;
 #[doc(hidden)] pub mod mime;
+#[doc(hidden)] pub mod promised;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 #[doc(hidden)] pub mod wire;
 

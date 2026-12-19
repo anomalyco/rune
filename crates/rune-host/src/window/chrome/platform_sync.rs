@@ -92,13 +92,30 @@ fn sync_platform_core_inner(l: &mut Win, rt: &mut RuntimeCore, secure_input: &mu
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {
+        let publish = should_publish_drop_feedback(rt.files_held());
         if l.native.drop_target.is_some() {
-            crate::platform::wayland::drop::set_feedback(&l.window, rt.drop_feedback());
+            if publish {
+                crate::platform::wayland::drop::set_feedback(&l.window, rt.drop_feedback());
+            } else {
+                l.request_redraw();
+            }
             for (_, op) in rt.take_drop_finishes() {
                 crate::platform::wayland::drop::finish_drop(&l.window, op);
             }
         } else {
             let _ = rt.take_drop_finishes();
+        }
+        #[cfg(feature = "x11")]
+        if l.native.x11_drag_window.is_some() {
+            if !publish {
+                l.request_redraw();
+            } else if let Some(fb) = rt.drop_feedback() {
+                use winit::platform::x11::WindowExtX11;
+                l.window.set_x11_dnd_feedback_for_gen(
+                    !fb.accepted_operations().is_empty(),
+                    l.native.x11_dnd_gen.get(),
+                );
+            }
         }
         if let Some(cmd) = rt.take_native_view_focus_command() {
             l.native.native_views.schedule_focus(cmd);
@@ -108,6 +125,16 @@ fn sync_platform_core_inner(l: &mut Win, rt: &mut RuntimeCore, secure_input: &mu
     let _ = rt.take_drop_finishes();
     clipboard.flush_core(rt);
     if !ime_waits { host_events::sync_ime(&l.window, rt, ime, focused); }
+}
+
+/// Whether `rt`'s hovered drop feedback is safe to publish to Wayland/X11.
+///
+/// While `rt.files_held()` is `true`, a queued file enter/move is waiting one frame for the
+/// freshly built tree, so `rt.drop_feedback()` still reflects the prior position.
+#[inline]
+#[doc(hidden)]
+pub fn should_publish_drop_feedback(files_held: bool) -> bool {
+    !files_held
 }
 
 /// Synchronizes the Win32 layered `El::help` popup strictly when the owner `HWND` hosts actual

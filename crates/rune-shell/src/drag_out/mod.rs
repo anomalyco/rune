@@ -110,7 +110,7 @@ pub use rune_transfer::drag_out::{
             return;
         }
         let scale = window.scale_factor() as f32;
-        let offers = crate::platform::wayland::drag_source::mime::offers_from_item(&start.item);
+        let offers = crate::platform::wayland::drag_source::mime::session_offers_from_item(&start.item);
         let actions_mask =
             crate::platform::wayland::drag_source::mime::dnd_action_mask(start.item.operations());
         let has_viewporter = crate::platform::wayland::drop::has_viewporter(window);

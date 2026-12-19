@@ -15,7 +15,7 @@ use crate::platform::wayland::drag_source::icon::shm::build_icon_surface_with_vi
 use crate::platform::wayland::drag_source::machine::{
     self as src_machine, DragId, Effect as SrcEffect, Event as SrcEvent,
 };
-use crate::platform::wayland::drag_source::mime::{OfferedMime, dnd_action_mask, offers_from_item};
+use crate::platform::wayland::drag_source::mime::{OfferedMime, dnd_action_mask, session_offers_from_item};
 use crate::platform::wayland::drag_source::report_done;
 use crate::platform::wayland::pipe_write::unix::ActiveWriter;
 use crate::platform::wayland::pipe_write::{MAX_PIPE_WRITE_BYTES, PIPE_WRITE_TIMEOUT};
@@ -165,7 +165,7 @@ impl LayerSurface {
             report_done(done, DragOutcome::Cancelled);
             return;
         };
-        let offers: Vec<OfferedMime> = offers_from_item(&start.item);
+        let offers: Vec<OfferedMime> = session_offers_from_item(&start.item);
         let actions_mask = dnd_action_mask(start.item.operations());
         let picture = rune_transfer::drag_out::picture(&start.item, snapshot);
         let has_viewporter = self.globals.has_viewporter();

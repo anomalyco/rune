@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use rune_core::fx::FxHashMap;
 
+use super::super::drag_source::promised::{PROMISED_HOVER_MIME_PREFIX, lookup_promised_hover_paths};
 use super::text::{TextEncoding, TextMime, record_text_mime};
 use rune_transfer::drag_out::{DragOperation, DragOperations};
 use crate::el::DropFeedback;
@@ -21,6 +22,10 @@ use crate::window::FileStep;
 #[doc(hidden)] pub const ENTER_READ_TIMEOUT: Duration = Duration::from_millis(500);
 /// Post-drop fallback pipe-read timeout before giving up on a silent peer.
 #[doc(hidden)] pub const DROP_READ_TIMEOUT: Duration = Duration::from_millis(2_000);
+/// Post-drop pipe-read timeout for an in-process promised-file drag whose writers stage on drop.
+#[doc(hidden)] pub const PROMISED_DROP_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Upper bound to wait for host `SetFeedback` after `drop` arrives for a promised-file drag.
+#[doc(hidden)] pub const PROMISED_FEEDBACK_TIMEOUT: Duration = Duration::from_secs(2);
 /// Cap on unclaimed `wl_data_offer` proxies retained between `data_offer` and `enter`/`selection`.
 #[doc(hidden)] pub const MAX_PENDING_OFFERS: usize = 16;
 
@@ -39,6 +44,7 @@ use crate::window::FileStep;
 #[doc(hidden)] pub enum ReadPhase {
     Enter,
     Drop,
+    PromisedDrop,
 }
 
 impl ReadPhase {
@@ -46,6 +52,7 @@ impl ReadPhase {
         match self {
             Self::Enter => ENTER_READ_TIMEOUT,
             Self::Drop => DROP_READ_TIMEOUT,
+            Self::PromisedDrop => PROMISED_DROP_READ_TIMEOUT,
         }
     }
 }
@@ -165,6 +172,7 @@ impl SelectedAction {
     #[doc(hidden)] pub version: u32,
     #[doc(hidden)] pub has_uri_list: bool,
     #[doc(hidden)] pub text_mime: Option<TextMime>,
+    #[doc(hidden)] pub promised_hover_paths: Option<Vec<PathBuf>>,
     #[doc(hidden)] pub source_actions: Option<DragOperations>,
     #[doc(hidden)] pub selected_action: SelectedAction,
 }
@@ -176,12 +184,16 @@ impl SelectedAction {
     Files(Vec<PathBuf>),
     /// Accepted plain-text MIME; its pipe is read on `wl_data_device.drop`.
     Text(TextMime),
+    /// In-process `within_app()` promised-file drag; preview paths came from the private token
+    /// registry on `enter` and `text/uri-list` is read only after `drop` and host feedback.
+    /// `fallback_text` is boxed to keep `machine::State` compact (`<= 56` bytes on 64-bit).
+    Promised { fallback_text: Option<Box<TextMime>>, feedback_ready: bool },
 }
 
 impl HoverPayload {
     #[doc(hidden)] pub fn accepted_mime(&self) -> Cow<'static, str> {
         match self {
-            Self::Files(_) => Cow::Borrowed(URI_LIST_MIME),
+            Self::Files(_) | Self::Promised { .. } => Cow::Borrowed(URI_LIST_MIME),
             Self::Text(t) => Cow::Owned(t.mime.clone()),
         }
     }
@@ -190,8 +202,40 @@ impl HoverPayload {
 /// What an in-flight `StartRead` pipe transfer is decoding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum ReadKind {
-    UriList { fallback_text: Option<TextMime> },
+    /// `fallback_text` is boxed to keep `machine::State` compact (`<= 56` bytes on 64-bit).
+    UriList { fallback_text: Option<Box<TextMime>>, hover_emitted: bool },
     Text { encoding: TextEncoding, hover_emitted: bool },
+}
+
+/// Masks `actions` and `preferred` to valid Wayland DnD action bits and clears `accepted` on v3+
+/// when no action remains.
+#[inline]
+pub(super) fn normalize_feedback(version: u32, accepted: bool, actions: u32, preferred: u32) -> (bool, u32, u32) {
+    let actions = actions & (DND_ACTION_COPY | DND_ACTION_MOVE | DND_ACTION_ASK);
+    let preferred = if preferred != DND_ACTION_NONE && preferred.is_power_of_two() && (actions & preferred) != 0 {
+        preferred
+    } else {
+        DND_ACTION_NONE
+    };
+    (accepted && (version < 3 || actions != DND_ACTION_NONE), actions, preferred)
+}
+
+#[inline] pub(super) fn effective_allowed(source_actions: Option<DragOperations>) -> DragOperations {
+    source_actions.unwrap_or(DragOperations::COPY)
+}
+
+#[inline] pub(super) fn can_deliver_drop(version: u32, action: SelectedAction, sent_actions: u32) -> bool {
+    if version < 3 { return true; }
+    let bit = action.wayland_bit();
+    bit != DND_ACTION_NONE && (sent_actions & bit) != 0
+}
+
+#[inline] pub(super) fn should_auto_finish(version: u32, action: SelectedAction) -> bool {
+    version >= 3 && action.is_final_action()
+}
+
+#[inline] pub(super) fn is_ask_drop(version: u32, action: SelectedAction, sent_actions: u32) -> bool {
+    version >= 3 && action == SelectedAction::Ask && (sent_actions & DND_ACTION_ASK) != 0
 }
 
 /// Bounded queue of `wl_data_offer` objects announced by `wl_data_device.data_offer` that have
@@ -215,6 +259,7 @@ impl OfferSet {
             version,
             has_uri_list: false,
             text_mime: None,
+            promised_hover_paths: None,
             source_actions: None,
             selected_action: SelectedAction::None,
         });
@@ -226,6 +271,10 @@ impl OfferSet {
         let Some(entry) = self.pending.iter_mut().find(|o| o.id == id) else { return };
         if mime == URI_LIST_MIME {
             entry.has_uri_list = true;
+        } else if mime.starts_with(PROMISED_HOVER_MIME_PREFIX) {
+            if entry.promised_hover_paths.is_none() {
+                entry.promised_hover_paths = lookup_promised_hover_paths(mime);
+            }
         } else {
             record_text_mime(&mut entry.text_mime, mime);
         }
@@ -297,6 +346,8 @@ impl DropInterest {
     token: WindowToken,
     interest: DropInterest,
     steps: Vec<FileStep>,
+    enqueued_promised: (u64, u64),
+    taken_promised: (u64, u64),
 }
 
 impl WindowMap {
@@ -315,7 +366,13 @@ impl WindowMap {
     ) -> WindowToken {
         self.next_token = self.next_token.wrapping_add(1).max(1);
         let token = self.next_token;
-        self.windows.insert(surface, WindowEntry { token, interest, steps: Vec::new() });
+        self.windows.insert(surface, WindowEntry {
+            token,
+            interest,
+            steps: Vec::new(),
+            enqueued_promised: (0, 0),
+            taken_promised: (0, 0),
+        });
         token
     }
 
@@ -363,9 +420,26 @@ impl WindowMap {
         true
     }
 
+    /// Records the latest promised-drag `(offer_seq, position_gen)` enqueued for `surface`.
+    #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[doc(hidden)] pub fn note_promised_position(&mut self, surface: SurfaceId, token: WindowToken, offer_seq: u64, position_gen: u64) {
+        if let Some(entry) = self.windows.get_mut(&surface).filter(|w| w.token == token) {
+            entry.enqueued_promised = (offer_seq, position_gen);
+        }
+    }
+
+    /// Returns the latest promised-drag `(offer_seq, position_gen)` drained via `take`.
+    #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[doc(hidden)] pub fn taken_promised(&self, surface: SurfaceId, token: WindowToken) -> (u64, u64) {
+        self.windows.get(&surface).filter(|w| w.token == token).map_or((0, 0), |w| w.taken_promised)
+    }
+
     /// Drains pending `FileStep`s for `surface`.
     #[doc(hidden)] pub fn take(&mut self, surface: SurfaceId) -> Vec<FileStep> {
-        self.windows.get_mut(&surface).map(|w| std::mem::take(&mut w.steps)).unwrap_or_default()
+        self.windows.get_mut(&surface).map(|w| {
+            w.taken_promised = w.enqueued_promised;
+            std::mem::take(&mut w.steps)
+        }).unwrap_or_default()
     }
 
     #[doc(hidden)] pub fn is_empty(&self) -> bool {

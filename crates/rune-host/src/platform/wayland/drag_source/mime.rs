@@ -81,16 +81,17 @@ impl OfferedPayload {
     pub mime: String,
     pub bytes: Arc<[u8]>,
     pub lazy: Option<LazyPayload>,
+    pub(crate) promised_guard: Option<Arc<super::promised::PromisedDragGuard>>,
 }
 
 impl OfferedMime {
     #[doc(hidden)] pub fn eager(mime: String, bytes: Arc<[u8]>) -> Self {
-        Self { mime, bytes, lazy: None }
+        Self { mime, bytes, lazy: None, promised_guard: None }
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub fn lazy(mime: String, producer: LazyPayload) -> Self {
-        Self { mime, bytes: Arc::from([]), lazy: Some(producer) }
+        Self { mime, bytes: Arc::from([]), lazy: Some(producer), promised_guard: None }
     }
 
     #[doc(hidden)] pub fn to_payload(&self) -> OfferedPayload {
@@ -237,6 +238,26 @@ fn stage_selection(
 /// `application/vnd.portal.filetransfer` when the Documents portal is available on this session.
 #[doc(hidden)] pub fn offers_from_item(item: &rune_transfer::drag_out::DragItem) -> Vec<OfferedMime> {
     offers_from_item_with_portal(item, super::file_transfer::is_available())
+}
+
+/// Assembles offered Wayland MIME entries for a live drag session, appending a process-scoped
+/// private hover-preview token when `item` is a `within_app()` promised-file drag without an
+/// explicit custom `text/uri-list` override. Dropping the returned list unregisters the token.
+#[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+#[doc(hidden)] pub fn session_offers_from_item(item: &rune_transfer::drag_out::DragItem) -> Vec<OfferedMime> {
+    let mut offers = offers_from_item(item);
+    if offers.iter().any(|o| o.mime == MIME_URI_LIST)
+        && let Some(paths) = super::promised::promised_hover_paths(item)
+    {
+        let guard = Arc::new(super::promised::PromisedDragGuard::register(paths));
+        offers.push(OfferedMime {
+            mime: guard.mime().to_owned(),
+            bytes: Arc::from([]),
+            lazy: None,
+            promised_guard: Some(guard),
+        });
+    }
+    offers
 }
 
 /// Assembles offered MIME entries from a `DragItem` without `application/vnd.portal.filetransfer`

@@ -10,7 +10,7 @@ use rune_transfer::drag_out::DragOperation;
 use rune_wayland::Proxy;
 use rune_wayland::protocol::wl_data_device::WlDataDevice;
 
-use super::super::machine::{self, Event, OfferId, SurfaceId, WindowToken};
+use super::super::machine::{Event, OfferId, SurfaceId, WindowToken};
 use super::super::types::DropInterest;
 use super::{CONTROLLERS, Controller, QueueState};
 use crate::runtime::Waker;
@@ -250,6 +250,9 @@ impl Controller {
             self.state.complete_pending_finishes(token);
             let _ = self.flush_queue();
         } else {
+            if matched {
+                self.state.reject_awaiting_promised_for_surface(surface, token);
+            }
             self.state.cancel_pending_finishes(token);
             let _ = self.flush_queue();
         }
@@ -455,21 +458,25 @@ fn with_overlay_seats(
 /// Syncs `reg`'s hovered [`crate::DropFeedback`] to `wl_data_offer.accept` / `set_actions`.
 #[doc(hidden)]
 pub fn set_feedback(reg: &OverlayRegistration, feedback: Option<&crate::DropFeedback>, dead: bool) {
-    let Some(fb) = feedback else { return };
-    let (actions, preferred) = machine::wayland_actions_from_feedback(fb);
-    let accepted = !fb.accepted_operations().is_empty();
     with_overlay_seats(reg, dead, |state, seat, surface, token| {
-        state.step_seat(
-            seat,
-            Event::SetFeedback {
-                surface,
-                token,
-                accepted,
-                actions,
-                preferred,
-            },
-        );
+        state.apply_feedback(seat, surface, token, feedback);
     });
+}
+
+/// True when `reg` has an active promised-file drag awaiting feedback for its latest position.
+#[doc(hidden)]
+pub fn has_pending_promised_feedback(reg: &OverlayRegistration, dead: bool) -> bool {
+    if dead || !super::has_any_controller() {
+        return false;
+    }
+    CONTROLLERS
+        .try_with(|map| {
+            let map = map.borrow();
+            let Some(c) = map.get(&reg.display).filter(|c| !c.is_dead()) else { return false };
+            c.state.windows.token(reg.surface) == Some(reg.token)
+                && c.state.surface_has_pending_promised_feedback(reg.surface, reg.token)
+        })
+        .unwrap_or(false)
 }
 
 /// Resolves or cancels a pending Wayland v3 `Ask` drop on `reg`.
