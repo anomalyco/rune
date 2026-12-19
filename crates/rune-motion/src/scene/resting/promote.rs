@@ -3,6 +3,8 @@
 
 use std::collections::VecDeque;
 
+use rune_alloc::SmallVec;
+
 use super::*;
 
 impl Scene {
@@ -10,7 +12,7 @@ impl Scene {
     /// storage, preserving exact presented poses (`world`, `origin`, `rests`, `last`) and
     /// maintaining the closed active prefix invariant. Does not bump `mutation_gen`.
     pub(in crate::scene) fn promote_resting(&mut self, r: usize) -> usize {
-        let mut chain = Vec::new();
+        let mut chain: SmallVec<u32, 16> = SmallVec::new();
         let mut cur = r as u32;
         let mut active_parent = loop {
             chain.push(cur);
@@ -263,7 +265,7 @@ impl Scene {
             return;
         };
         self.nodes[active_parent].set_has_resting_children(false);
-        let mut promoted = Vec::new();
+        let mut promoted: SmallVec<(usize, bool), 16> = SmallVec::new();
         let mut work = VecDeque::new();
         let mut c = first;
         while c != NONE {
@@ -531,3 +533,7 @@ impl Scene {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "promote_tests.rs"]
+mod promote_tests;
