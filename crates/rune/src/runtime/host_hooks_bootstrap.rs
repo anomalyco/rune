@@ -168,7 +168,10 @@ pub(crate) fn ensure_platform() -> &'static PlatformRuntimeHooks {
 
         ensure_el_hooks: crate::ensure_el_hooks,
         clipboard_flush_memory: crate::clipboard::flush_memory,
+        #[cfg(any(not(target_arch = "wasm32"), feature = "headless", test))]
         register_clipboard: crate::clipboard::register_clipboard,
+        #[cfg(all(target_arch = "wasm32", not(any(feature = "headless", test))))]
+        register_clipboard: || {},
         #[cfg(feature = "text-edit")]
         register_drag_out: crate::drag_out::register_drag_out,
         #[cfg(all(target_os = "linux", feature = "dbus"))]
@@ -182,7 +185,12 @@ pub(crate) fn ensure_platform() -> &'static PlatformRuntimeHooks {
         ))]
         open_url_system_with_token: crate::open_url::open_system_with_token,
         url_scheme_dispatch_native: crate::open_url::scheme::dispatch_native,
+        #[cfg(any(not(target_arch = "wasm32"), feature = "headless", test))]
         url_scheme_dispatch_headless: crate::open_url::scheme::dispatch_headless,
+        #[cfg(all(target_arch = "wasm32", not(any(feature = "headless", test))))]
+        url_scheme_dispatch_headless: |_, request| {
+            crate::open_url::scheme::dispatch_unsupported(request)
+        },
         #[cfg(feature = "desktop-shell")]
         open_path_native: crate::open_path::dispatch_path_native,
         #[cfg(feature = "desktop-shell")]
@@ -325,6 +333,12 @@ pub(crate) fn register_bootstraps() {
     use rune_runtime::runtime::host_hooks;
 
     // Publish companion bootstrap pointers before primary app/window bootstraps.
+    #[cfg(any(
+        not(target_arch = "wasm32"),
+        feature = "headless",
+        feature = "desktop-shell",
+        test,
+    ))]
     crate::app::menu::register_dispatch_bootstrap(crate::native_menu::ensure_dispatch_hooks);
     #[cfg(all(
         unix,
@@ -348,11 +362,30 @@ pub(crate) fn register_bootstraps() {
     crate::platform::target_hooks::register_bootstrap(
         crate::platform::ios::ensure_target_host_hooks,
     );
+    #[cfg(any(
+        not(target_arch = "wasm32"),
+        feature = "headless",
+        feature = "desktop-shell",
+        test,
+    ))]
     crate::app::shell_hooks::register_bootstrap(crate::session_lock::ensure_app_shell_hooks);
+    #[cfg(all(
+        target_arch = "wasm32",
+        not(any(feature = "headless", feature = "desktop-shell", test)),
+    ))]
+    crate::app::shell_hooks::register_bootstrap(
+        crate::session_lock::ensure_lean_web_app_shell_hooks,
+    );
     #[cfg(not(target_arch = "wasm32"))]
     crate::app::shell_hooks::register_clipboard_watch_bootstrap(
         crate::clipboard::watch::register_clipboard_watch,
     );
+    #[cfg(any(
+        not(target_arch = "wasm32"),
+        feature = "headless",
+        feature = "desktop-shell",
+        test,
+    ))]
     crate::app::shell_hooks::register_native_menu_bootstrap(
         crate::native_menu::register_native_menu,
     );
