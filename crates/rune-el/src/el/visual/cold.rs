@@ -447,7 +447,6 @@ impl Empty for VisualCold {
         pop_cold_rc(&VISUAL_COLD_POOL).unwrap_or_else(|| Rc::new(Self::EMPTY.clone()))
     }
 
-    #[inline]
     fn recycle_cold_rc(mut rc: Rc<Self>) {
         let Some(slot) = Rc::get_mut(&mut rc) else {
             return;

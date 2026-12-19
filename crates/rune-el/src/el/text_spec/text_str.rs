@@ -436,7 +436,6 @@ impl From<&mut str> for TextStr {
     fn from(s: &mut str) -> Self { Self::from(&*s) }
 }
 impl From<String> for TextStr {
-    #[inline]
     fn from(s: String) -> Self {
         if s.is_empty() {
             if s.capacity() > 0 {

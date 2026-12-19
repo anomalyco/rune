@@ -292,7 +292,6 @@ fn park_el_cold_slot_rc(rc: Rc<ElColdSlotInner>) {
     );
 }
 
-#[inline]
 fn recycle_el_cold_slot_rc(mut rc: Rc<ElColdSlotInner>) {
     let Some(ElColdSlotInner::Cold(slot)) = Rc::get_mut(&mut rc) else {
         return;
@@ -332,7 +331,6 @@ impl Empty for ElCold {
         pop_cold_rc(&EL_COLD_POOL).unwrap_or_else(|| Rc::new(Self::EMPTY.clone()))
     }
 
-    #[inline]
     fn recycle_cold_rc(mut rc: Rc<Self>) {
         let Some(slot) = Rc::get_mut(&mut rc) else {
             return;

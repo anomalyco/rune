@@ -471,7 +471,6 @@ fn discard_if_secure(el: &mut El) {
     }
 }
 
-#[inline]
 pub(super) fn drop_el(el: &mut El) {
     discard_if_secure(el);
     if let Some(text) = el.text.take() {
