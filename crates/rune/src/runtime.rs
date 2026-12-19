@@ -2808,6 +2808,8 @@ pub mod paint {
         mod scaled_tests;
         #[path = "paint/keep/slack_text_tests.rs"]
         mod slack_text_tests;
+        #[path = "paint/keep/subtree_pruners_tests.rs"]
+        mod subtree_pruners_tests;
         #[path = "paint/keep_tests.rs"]
         mod tests;
         #[path = "paint/keep_trim_tests.rs"]
