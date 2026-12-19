@@ -292,6 +292,7 @@ fn active_region_mode(scope_mode: Option<MemoVerifyMode>) -> MemoVerifyMode {
     built: &Built,
     key: &str,
     strict: bool,
+    site: &std::panic::Location<'_>,
     build: &mut dyn FnMut() -> El,
 ) {
     let fresh = {
@@ -303,24 +304,31 @@ fn active_region_mode(scope_mode: Option<MemoVerifyMode>) -> MemoVerifyMode {
         .as_ref()
         .map_or(key, |(id, _)| id.as_ref());
     if let Some(d) = diff::diff_el(reused, &fresh) {
-        record_stale_reuse(memo_id, &d, strict);
+        record_stale_reuse(memo_id, &d, strict, site);
     }
 }
 
 #[cfg(debug_assertions)]
 #[cold]
 #[inline(never)]
-fn record_stale_reuse(memo_id: &str, diff: &diff::MemoDiff, strict: bool) {
+fn record_stale_reuse(
+    memo_id: &str,
+    diff: &diff::MemoDiff,
+    strict: bool,
+    site: &std::panic::Location<'_>,
+) {
     let head = format!("rune: stale memo {memo_id:?} reused at {} ({}", diff.path, diff.kind);
     let detail = match &diff.detail {
         Some(d) => format!("{}: {d}", diff.kind),
         None => diff.kind.to_owned(),
     };
     let message = format!(
-        "rune: stale memo {memo_id:?} reused at {} ({detail}): version matched while rebuilt \
-         subtree differed. Include every input the closure reads in version \
+        "rune: stale memo {memo_id:?} reused at {} ({detail}) [{}:{}]: version matched while \
+         rebuilt subtree differed. Include every input the closure reads in version \
          (set RUNE_VERIFY_MEMO=panic to panic).",
         diff.path,
+        site.file(),
+        site.line(),
     );
     let mut is_new_for_scope = true;
     SCOPES.with_borrow_mut(|scopes| {

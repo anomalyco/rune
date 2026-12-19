@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::El;
 use crate::cold::{Cold, SharedBox};
 use crate::el::{
-    ElColdSlot, ElFlags, ElPortalCold, TextFlags, TextSpec, Visual, VisualCold, VisualColdSlot,
+    ElColdSlot, ElFlags, ElPortalCold, TextFlags, TextSpec, Visual, VisualColdSlot,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +54,59 @@ fn snippet(s: &str) -> String {
     match s.char_indices().nth(MAX) {
         Some((at, _)) => format!("{:?}", [&s[..at], "…"].concat()),
         None => format!("{s:?}"),
+    }
+}
+
+fn dbg_snippet(v: &impl std::fmt::Debug) -> String {
+    const MAX: usize = 48;
+    let s = format!("{v:?}");
+    match s.char_indices().nth(MAX) {
+        Some((at, _)) => [&s[..at], "…"].concat(),
+        None => s,
+    }
+}
+
+fn field_dbg(name: &str, a: &impl std::fmt::Debug, b: &impl std::fmt::Debug) -> String {
+    let da = dbg_snippet(a);
+    let db = dbg_snippet(b);
+    if da == db {
+        format!("{name} changed")
+    } else {
+        format!("{name} {da} -> {db}")
+    }
+}
+
+fn field_opt_dbg<T: std::fmt::Debug>(name: &str, a: &Option<T>, b: &Option<T>) -> String {
+    match (a, b) {
+        (Some(x), Some(y)) => field_dbg(name, x, y),
+        (None, Some(y)) => format!("{name} none -> {}", dbg_snippet(y)),
+        (Some(x), None) => format!("{name} {} -> none", dbg_snippet(x)),
+        (None, None) => format!("{name} changed"),
+    }
+}
+
+fn field_opt_str<S: AsRef<str>>(
+    name: &str,
+    a: &Option<S>,
+    b: &Option<S>,
+    redacted: bool,
+) -> String {
+    if redacted {
+        return format!("{name} [redacted] -> [redacted]");
+    }
+    match (a, b) {
+        (Some(x), Some(y)) => format!("{name} {} -> {}", snippet(x.as_ref()), snippet(y.as_ref())),
+        (None, Some(y)) => format!("{name} none -> {}", snippet(y.as_ref())),
+        (Some(x), None) => format!("{name} {} -> none", snippet(x.as_ref())),
+        (None, None) => format!("{name} changed"),
+    }
+}
+
+fn field_opt_changed(name: &str, a: bool, b: bool) -> String {
+    match (a, b) {
+        (false, true) => format!("{name} none -> present"),
+        (true, false) => format!("{name} present -> none"),
+        _ => format!("{name} changed"),
     }
 }
 
@@ -192,327 +245,12 @@ fn diff_visual(a: &Visual, b: &Visual, path: &str) -> Option<MemoDiff> {
             return Some(diff(path, "box paint", None));
         }
         if !VisualColdSlot::cold_ptr_eq(&a.cold, &b.cold)
-            && !same_visual_cold_semantic(&a.cold, &b.cold)
+            && let Some(detail) = diff_visual_cold(&a.cold, &b.cold)
         {
-            return Some(diff(path, "visuals", None));
+            return Some(diff(path, "visuals", Some(detail)));
         }
     }
     None
-}
-
-fn same_visual_cold_semantic(a: &VisualCold, b: &VisualCold) -> bool {
-    let VisualCold {
-        rare,
-        icon,
-        clip,
-        hover_fill,
-        press_fill,
-        group_opacity,
-        clip_radius,
-        clip_axes,
-        clip_in_scroll,
-        clip_fade_while_moving,
-        clip_to_content,
-        icon_inked,
-        icon_one_color,
-        hover_alone,
-        mirror_rtl,
-    } = b;
-    a.clip == *clip
-        && a.clip_axes == *clip_axes
-        && opt_f32_eq(a.clip_radius, *clip_radius)
-        && a.clip_in_scroll == *clip_in_scroll
-        && a.clip_fade_while_moving == *clip_fade_while_moving
-        && a.clip_to_content == *clip_to_content
-        && match (&a.icon, icon) {
-            (None, None) => true,
-            (Some((ia, ca)), Some((ib, cb))) => ia.same_identity(ib) && ca == cb,
-            _ => false,
-        }
-        && a.icon_inked == *icon_inked
-        && a.icon_one_color == *icon_one_color
-        && a.group_opacity == *group_opacity
-        && a.hover_fill == *hover_fill
-        && a.press_fill == *press_fill
-        && a.hover_alone == *hover_alone
-        && a.mirror_rtl == *mirror_rtl
-        && (crate::cold::Cold::ptr_eq(&a.rare, rare) || same_visual_rare_semantic(&a.rare, rare))
-}
-
-fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> bool {
-    let crate::el::VisualRare {
-        #[cfg(feature = "media")]
-        surface,
-        surface_place,
-        border_bottom,
-        border_linear,
-        border_sides,
-        border_layout,
-        border_dash,
-        border_dash_phase,
-        shadows,
-        alpha_cast,
-        shadow_outside,
-        blur_motion,
-        clip_corners,
-        cutouts,
-        icon_stroke_scale,
-        icon_anim_rate,
-        icon_playback,
-        gradient,
-        radial,
-        outline,
-        shape,
-        shape_builder,
-        grid,
-        grid_caret_color,
-        grid_color,
-        dot_cycle,
-        pixels,
-        pixels_fit,
-        pixels_wrap,
-        pixels_tint,
-        web_image,
-        image_filter,
-        image_menu,
-        effect,
-        shader,
-        backdrop_blur,
-        backdrop_color_matrix,
-        hover_motion,
-        hover_motion_default,
-        hover_within,
-        press_motion,
-        group_color,
-        group_fill,
-        group_border,
-        hover_share,
-        hover_pointer_only,
-        group_focus,
-        group_motion,
-        icon_turn,
-        cache_key,
-        offset_motion,
-        scale_motion,
-        origin,
-        rotate_motion,
-        rotate_y_motion,
-        rotate_x_motion,
-        child_exit,
-        child_exit_motion,
-        child_exit_opacity_motion,
-        enter_delay,
-        exit_delay,
-        motion_intent,
-        instant_motion,
-        flight_fit,
-        flight_in_place,
-        launch_fill,
-        hold_landing,
-        row_face,
-        adaptive_stream,
-        press_color,
-        hover_border,
-        press_border,
-        brightness,
-        hover_brightness,
-        press_brightness,
-        hover_scale,
-        group_scale,
-        hover_radius,
-        group_radius,
-        brightness_motion,
-        color_matrix,
-        ignores_invert_colors,
-        blend_mode,
-        paint_contain,
-        motion_snaps,
-        reflow_motion,
-        reflow_turn,
-        glide_wrap,
-        hairline,
-        no_offset_snap,
-        growth_card,
-        offset,
-        paint_alpha,
-        layer_opacity,
-        blur,
-        rotate,
-        rotate_y,
-        rotate_x,
-        perspective,
-        slant,
-        affine,
-        transform_3d,
-        mask,
-        motion_blur,
-        mark,
-        paint_order,
-        screen_units,
-        screen_box,
-        no_occlude,
-    } = b;
-    ({
-        #[cfg(feature = "media")]
-        match (&a.surface, surface) {
-            (None, None) => true,
-            (Some((sa, fa)), Some((sb, fb))) => sa.key() == sb.key() && fa == fb,
-            _ => false,
-        }
-        #[cfg(not(feature = "media"))]
-        {
-            true
-        }
-    }) && a.surface_place == *surface_place
-        && a.border_bottom == *border_bottom
-        && opt_box_eq(&a.border_linear, border_linear)
-        && a.border_sides == *border_sides
-        && a.border_layout == *border_layout
-        && a.border_dash == *border_dash
-        && f32_eq(a.border_dash_phase, *border_dash_phase)
-        && a.shadows == *shadows
-        && a.alpha_cast == *alpha_cast
-        && a.shadow_outside == *shadow_outside
-        && opt_box_eq(&a.blur_motion, blur_motion)
-        && a.clip_corners == *clip_corners
-        && a.cutouts == *cutouts
-        && f32_eq(a.icon_stroke_scale, *icon_stroke_scale)
-        && a.icon_anim_rate == *icon_anim_rate
-        && a.icon_playback == *icon_playback
-        && opt_box_eq(&a.gradient, gradient)
-        && opt_box_eq(&a.radial, radial)
-        && a.outline == *outline
-        && a.shape == *shape
-        && a.shape_builder.is_some() == shape_builder.is_some()
-        && match (&a.grid, grid) {
-            (None, None) => true,
-            (Some(x), Some(y)) => {
-                Rc::ptr_eq(x, y)
-                    || (x.cols == y.cols
-                        && x.cell == y.cell
-                        && x.caret == y.caret
-                        && x.rows.len() == y.rows.len()
-                        && x.rows.iter().zip(&y.rows).all(|(p, q)| {
-                            Rc::ptr_eq(p, q)
-                                || (p.wraps == q.wraps
-                                    && p.wrap_spacer == q.wrap_spacer
-                                    && p.byte_order == q.byte_order
-                                    && p.line.content == q.line.content
-                                    && p.line.color == q.line.color
-                                    && p.line.inked() == q.line.inked()
-                                    && p.line.cold.text_decorations == q.line.cold.text_decorations
-                                    && p.line.cold.links.len() == q.line.cold.links.len()
-                                    && p.cells.len() == q.cells.len()
-                                    && p.line.cold.grid_cell_extras == q.line.cold.grid_cell_extras
-                                    && p.fills.len() == q.fills.len())
-                        }))
-            }
-            _ => false,
-        }
-        && a.grid_caret_color == *grid_caret_color
-        && a.grid_color == *grid_color
-        && opt_box_eq(&a.dot_cycle, dot_cycle)
-        && match (&a.pixels, pixels) {
-            (None, None) => true,
-            (Some(pa), Some(pb)) => Arc::ptr_eq(&pa.source, &pb.source),
-            _ => false,
-        }
-        && a.pixels_fit == *pixels_fit
-        && a.pixels_wrap == *pixels_wrap
-        && a.pixels_tint == *pixels_tint
-        && a.web_image == *web_image
-        && a.image_filter == *image_filter
-        && a.image_menu.is_some() == image_menu.is_some()
-        && a.effect == *effect
-        && (opt_rc_eq(&a.shader, shader) || a.shader == *shader)
-        && f32_eq(a.backdrop_blur, *backdrop_blur)
-        && opt_box_eq(&a.backdrop_color_matrix, backdrop_color_matrix)
-        && match (&a.hover_motion, hover_motion) {
-            (None, None) => true,
-            (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
-            _ => false,
-        }
-        && a.hover_motion_default == *hover_motion_default
-        && match (&a.hover_within, hover_within) {
-            (None, None) => true,
-            (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
-            _ => false,
-        }
-        && match (&a.press_motion, press_motion) {
-            (None, None) => true,
-            (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
-            _ => false,
-        }
-        && a.group_color == *group_color
-        && a.group_fill == *group_fill
-        && a.group_border == *group_border
-        && a.hover_share == *hover_share
-        && a.hover_pointer_only == *hover_pointer_only
-        && a.group_focus == *group_focus
-        && match (&a.group_motion, group_motion) {
-            (None, None) => true,
-            (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
-            _ => false,
-        }
-        && f32_eq(a.icon_turn, *icon_turn)
-        && a.cache_key == *cache_key
-        && opt_box_eq(&a.offset_motion, offset_motion)
-        && opt_box_eq(&a.scale_motion, scale_motion)
-        && a.origin == *origin
-        && opt_box_eq(&a.rotate_motion, rotate_motion)
-        && opt_box_eq(&a.rotate_y_motion, rotate_y_motion)
-        && opt_box_eq(&a.rotate_x_motion, rotate_x_motion)
-        && opt_box_eq(&a.child_exit, child_exit)
-        && opt_box_eq(&a.child_exit_motion, child_exit_motion)
-        && opt_box_eq(&a.child_exit_opacity_motion, child_exit_opacity_motion)
-        && f32_eq(a.enter_delay, *enter_delay)
-        && f32_eq(a.exit_delay, *exit_delay)
-        && a.motion_intent == *motion_intent
-        && a.instant_motion == *instant_motion
-        && a.flight_fit == *flight_fit
-        && a.flight_in_place == *flight_in_place
-        && a.launch_fill == *launch_fill
-        && a.hold_landing == *hold_landing
-        && a.row_face == *row_face
-        && opt_f32_eq(a.adaptive_stream, *adaptive_stream)
-        && a.press_color == *press_color
-        && a.hover_border == *hover_border
-        && a.press_border == *press_border
-        && f32_eq(a.brightness, *brightness)
-        && opt_f32_eq(a.hover_brightness, *hover_brightness)
-        && opt_f32_eq(a.press_brightness, *press_brightness)
-        && opt_f32_eq(a.hover_scale, *hover_scale)
-        && opt_f32_eq(a.group_scale, *group_scale)
-        && opt_f32_eq(a.hover_radius, *hover_radius)
-        && opt_f32_eq(a.group_radius, *group_radius)
-        && opt_box_eq(&a.brightness_motion, brightness_motion)
-        && opt_box_eq(&a.color_matrix, color_matrix)
-        && a.ignores_invert_colors == *ignores_invert_colors
-        && a.blend_mode == *blend_mode
-        && a.paint_contain == *paint_contain
-        && a.motion_snaps == *motion_snaps && a.reflow_motion == *reflow_motion && opt_box_eq(&a.reflow_turn, reflow_turn)
-        && a.glide_wrap == *glide_wrap
-        && a.hairline == *hairline
-        && a.no_offset_snap == *no_offset_snap
-        && a.growth_card == *growth_card
-        && a.offset == *offset
-        && f32_eq(a.paint_alpha, *paint_alpha)
-        && f32_eq(a.layer_opacity, *layer_opacity)
-        && f32_eq(a.blur, *blur)
-        && f32_eq(a.rotate, *rotate)
-        && f32_eq(a.rotate_y, *rotate_y)
-        && f32_eq(a.rotate_x, *rotate_x)
-        && f32_eq(a.perspective, *perspective)
-        && f32_eq(a.slant, *slant)
-        && opt_box_eq(&a.affine, affine)
-        && opt_box_eq(&a.transform_3d, transform_3d)
-        && opt_box_eq(&a.mask, mask)
-        && opt_box_eq(&a.motion_blur, motion_blur)
-        && a.mark == *mark
-        && a.paint_order == *paint_order
-        && a.screen_units == *screen_units
-        && a.screen_box == *screen_box
-        && a.no_occlude == *no_occlude
 }
 
 fn is_secure_el(a: &El, b: &El) -> bool {
@@ -520,8 +258,8 @@ fn is_secure_el(a: &El, b: &El) -> bool {
         || b.cold.a11y.secure
         || a.text.as_ref().is_some_and(|t| t.redacted)
         || b.text.as_ref().is_some_and(|t| t.redacted)
-        || a.cold.input.as_ref().is_some_and(|i| i.edit.is_secure())
-        || b.cold.input.as_ref().is_some_and(|i| i.edit.is_secure())
+        || a.cold.input.as_ref().is_some_and(|i| i.secure || i.edit.is_secure())
+        || b.cold.input.as_ref().is_some_and(|i| i.secure || i.edit.is_secure())
 }
 
 fn diff_text(a: &El, b: &El, path: &str) -> Option<MemoDiff> {
@@ -697,13 +435,14 @@ fn diff_el_cold(el_a: &El, el_b: &El, path: &str) -> Option<MemoDiff> {
             Some(format!("{} -> {}", a.focus.disabled, b.focus.disabled)),
         ));
     }
+    let secure = is_secure_el(el_a, el_b);
     if a.a11y != b.a11y {
-        return Some(diff(path, "a11y", None));
+        return Some(diff(path, "a11y", diff_a11y(&a.a11y, &b.a11y, secure)));
     }
     if !Cold::ptr_eq(&a.focus, &b.focus) && !same_focus_semantic(&a.focus, &b.focus) {
         return Some(diff(path, "focus", None));
     }
-    if let Some(d) = diff_input(&a.input, &b.input, is_secure_el(el_a, el_b), path) {
+    if let Some(d) = diff_input(&a.input, &b.input, secure, path) {
         return Some(d);
     }
     if a.help != b.help
@@ -741,8 +480,8 @@ fn diff_el_cold(el_a: &El, el_b: &El, path: &str) -> Option<MemoDiff> {
     {
         return Some(diff(path, "live binding", None));
     }
-    if !same_el_cold_other(a, b) {
-        return Some(diff(path, "element properties", None));
+    if let Some(detail) = diff_el_cold_other(a, b, secure) {
+        return Some(diff(path, "element properties", Some(detail)));
     }
     None
 }
@@ -784,6 +523,69 @@ fn diff_portal(
     }
 }
 
+macro_rules! cmp_eq {
+    ($a:expr, $b:expr, $name:literal) => {{
+        let (lhs, rhs) = (&$a, $b);
+        if lhs != rhs {
+            return Some(super::field_dbg($name, lhs, rhs));
+        }
+    }};
+}
+
+macro_rules! cmp_opt_eq {
+    ($a:expr, $b:expr, $name:literal) => {{
+        let (lhs, rhs) = (&$a, $b);
+        if lhs != rhs {
+            return Some(super::field_opt_dbg($name, lhs, rhs));
+        }
+    }};
+}
+
+macro_rules! cmp_f32 {
+    ($a:expr, $b:expr, $name:literal) => {{
+        let (lhs, rhs) = (&$a, $b);
+        if !super::f32_eq(*lhs, *rhs) {
+            return Some(super::field_dbg($name, lhs, rhs));
+        }
+    }};
+}
+
+macro_rules! cmp_opt_f32 {
+    ($a:expr, $b:expr, $name:literal) => {{
+        let (lhs, rhs) = (&$a, $b);
+        if !super::opt_f32_eq(*lhs, *rhs) {
+            return Some(super::field_opt_dbg($name, lhs, rhs));
+        }
+    }};
+}
+
+macro_rules! cmp_opt_box {
+    ($a:expr, $b:expr, $name:literal) => {{
+        let (lhs, rhs) = (&$a, $b);
+        if !super::opt_box_eq(lhs, rhs) {
+            return Some(super::field_opt_dbg($name, lhs, rhs));
+        }
+    }};
+}
+
+macro_rules! cmp_opt_str {
+    ($a:expr, $b:expr, $name:literal, $redacted:expr) => {{
+        let (lhs, rhs) = (&$a, $b);
+        if lhs != rhs {
+            return Some(super::field_opt_str($name, lhs, rhs, $redacted));
+        }
+    }};
+}
+
+#[path = "diff/a11y.rs"]
+mod a11y;
 #[path = "diff/handlers.rs"]
 mod handlers;
-use handlers::{diff_handlers, diff_input, same_el_cold_other, same_focus_semantic};
+#[path = "diff/props.rs"]
+mod props;
+#[path = "diff/visuals.rs"]
+mod visuals;
+use a11y::diff_a11y;
+use handlers::{diff_handlers, diff_input, same_focus_semantic};
+use props::diff_el_cold_other;
+use visuals::diff_visual_cold;
