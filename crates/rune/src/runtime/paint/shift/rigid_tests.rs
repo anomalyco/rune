@@ -1303,6 +1303,7 @@ fn run_hover_coalesce_case(
     min_absorbed: usize,
     tag: &str,
 ) {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let (start_y, steps) = scroll;
     for scale in [1.0_f32, 1.5, 2.0] {
         let mut rts = [(); 3].map(|_| Runtime::new((), view, vp, Env::new(true, scale)));
@@ -1552,6 +1553,7 @@ fn hover_siblings_coalesce_in_plain_sticky_and_mixed_lists() {
 
 #[test]
 fn hover_siblings_do_not_coalesce_across_clip_fade_sibling() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let rows = (0..40).map(|i| {
             let base = col()

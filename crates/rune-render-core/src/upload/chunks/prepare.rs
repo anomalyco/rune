@@ -7,9 +7,10 @@ use std::sync::atomic::Ordering;
 
 use rune_staging::GrowBuffer;
 
-#[cfg(any(test, feature = "test-hooks"))]
-use super::ChunkArenaStats;
-use super::{ActiveChunk, ChunkArena, ChunkSlot, DrawChunkRef, INITIAL_CHUNK_CAP, bucket_capacity};
+use super::{
+    ActiveChunk, ChunkArena, ChunkArenaStats, ChunkSlot, DrawChunkRef, INITIAL_CHUNK_CAP,
+    bucket_capacity,
+};
 use crate::upload::{Uploads, image_fast, surfaces};
 use crate::{GlyphAtlas, Instance, Kind, Renderer, SpatialNode, draw, variant};
 
@@ -217,7 +218,7 @@ impl Renderer {
             );
         let preamble = self.prepare_atlas_preamble(device, queue, atlas, retain_cpu, false, true);
         let staging = preamble.staging;
-        if preamble.atlas_reset {
+        if preamble.atlas_reset || preamble.host_lost {
             self.uploads.invalidate_chunk_arena();
         }
         let atlas_resets_now = self.uploads.atlas_resets;
@@ -251,6 +252,7 @@ impl Renderer {
                 promoted,
                 ..
             } = &mut self.uploads;
+            let promoted_cap_before = promoted.capacity();
             let newly_allocated = arena_slot.is_none();
             let arena =
                 arena_slot.get_or_insert_with(|| Box::new(ChunkArena::new(atlas_resets_now)));
@@ -359,7 +361,9 @@ impl Renderer {
                 arena.active = true;
                 arena.held_paint = held_paint;
             }
-            newly_allocated || arena.heap_bytes() != prev_heap
+            newly_allocated
+                || arena.heap_bytes() != prev_heap
+                || promoted.capacity() != promoted_cap_before
         };
         if heap_changed {
             self.uploads.sync_gauge();
@@ -465,24 +469,33 @@ impl Renderer {
         self.uploads.is_chunk_mode_active()
     }
 
-    /// Returns cumulative chunk-arena upload counters (`0` when no arena is allocated).
-    #[cfg(any(test, feature = "test-hooks"))]
+    /// Returns cumulative spatial-node and chunk-arena upload counters (`0` when unused).
     #[inline]
     #[doc(hidden)]
     pub fn chunk_arena_stats(&self) -> ChunkArenaStats {
-        self.uploads
+        let mut stats = self
+            .uploads
             .chunks
             .as_deref()
-            .map_or_default(ChunkArena::stats)
+            .map_or_default(ChunkArena::stats);
+        stats.spatial_bytes_uploaded = self
+            .uploads
+            .spatial
+            .as_deref()
+            .map_or(0, |sp| sp.bytes_uploaded);
+        stats
     }
 
-    /// Resets cumulative chunk-arena upload counters when an arena is allocated.
+    /// Resets cumulative spatial-node and chunk-arena upload counters when allocated.
     #[cfg(any(test, feature = "test-hooks"))]
     #[inline]
     #[doc(hidden)]
     pub fn reset_chunk_arena_stats(&mut self) {
         if let Some(arena) = self.uploads.chunks.as_deref_mut() {
             arena.reset_stats();
+        }
+        if let Some(sp) = self.uploads.spatial.as_deref_mut() {
+            sp.bytes_uploaded = 0;
         }
     }
 }
