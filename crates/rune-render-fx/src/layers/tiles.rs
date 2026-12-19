@@ -24,6 +24,7 @@ pub mod grid;
 pub use grid::*;
 pub mod gpu;
 pub(crate) mod over_budget;
+mod resize;
 #[cfg(test)]
 mod tests;
 pub use cull::*;
@@ -254,6 +255,7 @@ pub struct TiledLayers {
     /// Reusable `Vec<u64>` coord buffers recycled from `Atlas::resident_cache_tiles` so
     /// `sync_resident_cache_tiles` avoids per-frame heap allocations at 160 Hz.
     resident_coords_pool: Vec<Vec<u64>>,
+    resize: resize::TileResizeTracker,
     #[cfg(any(test, feature = "test-hooks"))]
     pub drawn_instances: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -277,6 +279,27 @@ impl TiledLayers {
         self.retained.clear();
         self.by_layer.clear();
         self.resident_coords_pool.clear();
+        self.resize.clear();
+    }
+
+    #[inline]
+    pub(crate) fn has_deferred_resize(&self) -> bool {
+        self.resize.has_deferred()
+    }
+
+    #[inline]
+    pub(crate) fn tick_kept_frame(&mut self) {
+        self.resize.tick_kept_frame();
+    }
+
+    #[inline]
+    pub(crate) fn clear_resize_flight(&mut self) {
+        self.resize.clear();
+    }
+
+    #[inline]
+    pub(crate) fn resize_heap_bytes(&self) -> usize {
+        self.resize.heap_bytes()
     }
 
     /// Moves confirmed active tiles into the retained LRU pool at the start of `prepare_layers`.
@@ -287,6 +310,7 @@ impl TiledLayers {
     /// never be matched as cache hits or advertised as resident.
     pub fn park_active_to_retained(&mut self) {
         self.by_layer.clear();
+        self.resize.begin_frame();
         self.retained.retain(RetainedTile::is_confirmed);
         let confirmed: usize = self
             .active
@@ -535,6 +559,7 @@ impl TiledLayers {
         if self.resident_coords_pool.capacity() > MAX_RESIDENT_COORD_POOL {
             self.resident_coords_pool.shrink_to(MAX_RESIDENT_COORD_POOL);
         }
+        self.resize.shrink();
     }
 }
 
