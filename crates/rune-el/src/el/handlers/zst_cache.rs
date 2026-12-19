@@ -231,6 +231,20 @@ pub(crate) fn cached_layout_tx<Tag: 'static, S: 'static, F: 'static>(
     cached_in::<Tag, S, F, LayoutTxFn>(&LAYOUT_TX_CACHE, f, init)
 }
 
+/// Builds (and caches when stateless) the [`LayoutTxFn`] for
+/// [`El::on_drawn_layout_tx`](crate::El::on_drawn_layout_tx).
+#[inline]
+pub(crate) fn cached_drawn_layout_tx<
+    S: 'static,
+    F: Fn(&mut S, [f32; 4], &mut crate::el::Tx) + 'static,
+>(
+    f: F,
+) -> LayoutTxFn {
+    cached_layout_tx::<LayoutTx, S, F>(f, |f| -> LayoutTxFn {
+        std::rc::Rc::new(move |s, r, tx| f(crate::states::downcast::<S>(s), r, tx))
+    })
+}
+
 #[cfg(test)]
 pub(super) fn press_cache_stats() -> (usize, usize) {
     PRESS_CACHE
