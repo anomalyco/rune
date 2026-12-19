@@ -355,7 +355,7 @@ svg-raster = ["svg", "rune-image/svg-raster"]
 # Opt-in SVG `<text>` rasterization using app-supplied font bytes (`SvgRasterOptions`,
 # `svg_rgba_with_options`) via `rune-image/svg-text`, isolated from host system fonts. Off by
 # default so vector-only builds avoid linking the SVG text shaping stack.
-svg-text = ["svg", "rune-image/svg-text"]
+svg-text = ["svg", "rune-image/svg-text", "rune-host?/svg-text"]
 # AVIF stills (`ImageCache::load` on AVIF bytes), decoded natively via `rune-image/avif`
 # (OS-native `ImageIO` on Apple, runtime-loaded `libdav1d.so.7` or `libheif` on non-Apple Unix,
 # and `dav1d.dll` / `heif.dll` / WIC on Windows); animated AVIF (`avis`) is rejected natively.

@@ -237,6 +237,7 @@ impl Drop for OverlayHost {
         in_window_popup_menus.unwrap_or(defaults.app.in_window_popup_menus);
 
     let text = TextSystem::for_window(defaults.fonts, defaults.families);
+    crate::app::runtime_init::seed_default_svg_fonts(defaults.fonts, defaults.families);
     let mut rt = Runtime::with_text_hosted(state, view, size, Env::default(), text);
     rt.configure(runtime);
     rt.core_mut().set_window_key(Some(name));

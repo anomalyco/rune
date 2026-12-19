@@ -25,6 +25,11 @@ pub(crate) mod header;
 mod options;
 
 pub use options::SvgRasterOptions;
+#[cfg(feature = "svg-text")]
+pub(crate) use options::{
+    DefaultSvgFonts, has_default_svg_fonts, hash_default_svg_fonts,
+    seed_default_svg_fonts_if_unset, set_default_svg_fonts_if_unset, snapshot_default_svg_fonts,
+};
 pub use rune_core::svg_sanitize as sanitize;
 
 use crate::{Decoded, ImageError, ImageLimits, header as raster_header};
@@ -36,6 +41,7 @@ const MAX_COMPILED_SVG_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct CompiledSvgKey {
     bytes_hash: [u8; 32],
+    fonts_hash: [u8; 32],
     bytes_len: usize,
     max_side: u32,
     max_pixels: u64,
@@ -173,14 +179,26 @@ fn map_err(err: rune_svg::SvgError) -> ImageError {
     ImageError(err.0.into_string())
 }
 
+#[cfg(feature = "svg-text")]
+fn unpack_default_fonts(
+    fonts: Option<&DefaultSvgFonts>,
+) -> ([u8; 32], Option<Arc<rune_svg::FontSet>>) {
+    match fonts {
+        Some(f) => (f.hash, Some(Arc::clone(&f.set))),
+        None => (options::NO_SVG_FONTS_HASH, None),
+    }
+}
+
 fn compiled_svg_cached(
     bytes: &[u8],
+    fonts_hash: [u8; 32],
     limits: ImageLimits,
     decode_rasters: bool,
     opts: &SvgOptions,
 ) -> Result<Arc<CompiledSvg>, ImageError> {
     let key = CompiledSvgKey {
         bytes_hash: *rune_core::blake3::hash(bytes).as_bytes(),
+        fonts_hash,
         bytes_len: bytes.len(),
         max_side: limits.max_side(),
         max_pixels: limits.max_pixels(),
@@ -215,20 +233,59 @@ pub fn svg_icon_compile_options(current_color: [u8; 4]) -> rune_svg::CompileOpti
     opts
 }
 
+pub(crate) fn svg_preflight_dimensions_with_fonts(
+    bytes: &[u8],
+    limits: ImageLimits,
+    #[cfg(feature = "svg-text")] fonts: Option<&DefaultSvgFonts>,
+) -> Result<(u32, u32), ImageError> {
+    #[cfg(feature = "svg-text")]
+    let (fonts_hash, font_set) = unpack_default_fonts(fonts);
+    #[cfg(not(feature = "svg-text"))]
+    let fonts_hash = [0u8; 32];
+    let opts = build_options(
+        limits,
+        false,
+        #[cfg(feature = "svg-text")]
+        font_set,
+    );
+    let compiled = compiled_svg_cached(bytes, fonts_hash, limits, false, &opts)?;
+    rune_svg::preflight_compiled_svg_dimensions(&compiled, &opts).map_err(map_err)
+}
+
 /// Pre-flights an SVG or SVGZ document's default rasterized pixel dimensions `(w, h)` against
 /// `limits` without allocating a pixmap or decoding embedded raster images.
 pub fn svg_preflight_dimensions(
     bytes: &[u8],
     limits: ImageLimits,
 ) -> Result<(u32, u32), ImageError> {
+    #[cfg(feature = "svg-text")]
+    let fonts = snapshot_default_svg_fonts();
+    svg_preflight_dimensions_with_fonts(
+        bytes,
+        limits,
+        #[cfg(feature = "svg-text")]
+        fonts.as_ref(),
+    )
+}
+
+pub(crate) fn svg_pixmap_with_fonts(
+    bytes: &[u8],
+    px: u32,
+    limits: ImageLimits,
+    #[cfg(feature = "svg-text")] fonts: Option<&DefaultSvgFonts>,
+) -> Result<(u32, u32, [f32; 2], rune_svg::Pixmap), ImageError> {
+    #[cfg(feature = "svg-text")]
+    let (fonts_hash, font_set) = unpack_default_fonts(fonts);
+    #[cfg(not(feature = "svg-text"))]
+    let fonts_hash = [0u8; 32];
     let opts = build_options(
         limits,
-        false,
+        true,
         #[cfg(feature = "svg-text")]
-        None,
+        font_set,
     );
-    let compiled = compiled_svg_cached(bytes, limits, false, &opts)?;
-    rune_svg::preflight_compiled_svg_dimensions(&compiled, &opts).map_err(map_err)
+    let compiled = compiled_svg_cached(bytes, fonts_hash, limits, true, &opts)?;
+    rune_svg::render_compiled_svg_pixmap(&compiled, px, &opts).map_err(map_err)
 }
 
 /// Rasterizes an SVG or SVGZ into a premultiplied [`rune_svg::Pixmap`], reusing the bounded
@@ -238,14 +295,15 @@ pub(crate) fn svg_pixmap_with_size_and_limits(
     px: u32,
     limits: ImageLimits,
 ) -> Result<(u32, u32, [f32; 2], rune_svg::Pixmap), ImageError> {
-    let opts = build_options(
+    #[cfg(feature = "svg-text")]
+    let fonts = snapshot_default_svg_fonts();
+    svg_pixmap_with_fonts(
+        bytes,
+        px,
         limits,
-        true,
         #[cfg(feature = "svg-text")]
-        None,
-    );
-    let compiled = compiled_svg_cached(bytes, limits, true, &opts)?;
-    rune_svg::render_compiled_svg_pixmap(&compiled, px, &opts).map_err(map_err)
+        fonts.as_ref(),
+    )
 }
 
 /// Rasterizes an SVG or SVGZ directly into a linear-premultiplied `Decoded` mip chain (reusing the
@@ -295,15 +353,36 @@ pub fn svg_rgba(bytes: &[u8], px: u32) -> Result<(u32, u32, Vec<u8>), ImageError
 /// decoded through the same sandboxed options as [`crate::ImageCache`].
 pub fn svg_rgba_cover(bytes: &[u8], px: u32) -> Result<Vec<u8>, ImageError> {
     let limits = ImageLimits::new();
+    #[cfg(feature = "svg-text")]
+    let fonts = snapshot_default_svg_fonts();
+    #[cfg(feature = "svg-text")]
+    let (fonts_hash, font_set) = unpack_default_fonts(fonts.as_ref());
+    #[cfg(not(feature = "svg-text"))]
+    let fonts_hash = [0u8; 32];
     let opts = build_options(
         limits,
         true,
         #[cfg(feature = "svg-text")]
-        None,
+        font_set,
     );
-    let compiled = compiled_svg_cached(bytes, limits, true, &opts)?;
+    let compiled = compiled_svg_cached(bytes, fonts_hash, limits, true, &opts)?;
     let pm = rune_svg::render_compiled_svg_cover_pixmap(&compiled, px, &opts).map_err(map_err)?;
     Ok(pm.into_straight_rgba())
+}
+
+pub(crate) fn set_default_svg_fonts(options: &SvgRasterOptions) -> Result<(), ImageError> {
+    #[cfg(not(feature = "svg-text"))]
+    {
+        if options.has_text_options() {
+            return Err(needs_svg_text_feature());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "svg-text")]
+    {
+        options::set_default_svg_fonts(options)
+    }
 }
 
 /// The refusal [`svg_rgba_with_options`] returns when font bytes or a fallback family are
@@ -341,9 +420,9 @@ pub fn svg_rgba_with_options(
     {
         let fonts = options.build_font_set()?;
         if fonts.is_none() {
-            let (w, h, _, rgba) =
-                svg_rgba_with_size_and_limits(bytes, options.max_side(), options.limits_value())?;
-            return Ok((w, h, rgba));
+            let (w, h, _, pm) =
+                svg_pixmap_with_fonts(bytes, options.max_side(), options.limits_value(), None)?;
+            return Ok((w, h, pm.into_straight_rgba()));
         }
         let opts = build_options(options.limits_value(), true, fonts);
         let (w, h, _, rgba) =

@@ -48,7 +48,7 @@ mod quit_request;
 #[doc(hidden)] pub mod remote_notification;
 #[doc(hidden)] pub mod requests;
 #[doc(hidden)] pub mod run;
-mod runtime_init;
+pub(crate) mod runtime_init;
 #[doc(hidden)] pub mod saved_state;
 #[doc(hidden)] pub mod service;
 #[doc(hidden)] pub mod settle;

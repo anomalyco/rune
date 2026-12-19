@@ -30,6 +30,7 @@ struct SharedWindowCoreParams<'a> {
 #[inline(never)]
 fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
     let text = TextSystem::for_window(p.defaults.fonts, p.defaults.families);
+    super::super::runtime_init::seed_default_svg_fonts(p.defaults.fonts, p.defaults.families);
     let mut core = RuntimeCore::new(p.size, p.env, text);
     core.enable_motion_needs_cause();
     core.set_window_key(Some(p.key));

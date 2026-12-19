@@ -131,6 +131,7 @@ impl ImageCache {
         hash.update(url.as_bytes());
         hash.update(&[0]);
         hash.update(&px.to_le_bytes());
+        crate::cache::mix_svg_fonts(&mut hash);
         self.request(*hash.finalize().as_bytes(), Input::Url(url.to_owned(), px))
     }
 
@@ -161,6 +162,7 @@ impl ImageCache {
         hash.update(url.as_bytes());
         hash.update(&[0]);
         hash.update(srcset.as_bytes());
+        crate::cache::mix_svg_fonts(&mut hash);
         self.request_set(*hash.finalize().as_bytes(), Input::Url(url.to_owned(), width.max(1)), Some(srcset.into()))
     }
 }

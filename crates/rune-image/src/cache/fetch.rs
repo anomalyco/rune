@@ -428,6 +428,7 @@ pub(super) fn keyed_id(key: ImageId, limits: ImageLimits) -> ImageId {
         hash_limits(&mut hash, limits);
     }
     hash.update(&key);
+    super::mix_svg_fonts(&mut hash);
     *hash.finalize().as_bytes()
 }
 
@@ -442,6 +443,7 @@ pub(super) fn keyed_scaled_id(key: ImageId, max_px: u32, limits: ImageLimits) ->
         hash_limits(&mut hash, limits);
     }
     hash.update(&key);
+    super::mix_svg_fonts(&mut hash);
     *hash.finalize().as_bytes()
 }
 

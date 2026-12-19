@@ -1,6 +1,10 @@
 //! Options and isolated font preparation for [`crate::svg_rgba_with_options`].
 
 use std::sync::Arc;
+#[cfg(feature = "svg-text")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "svg-text")]
+use std::sync::{OnceLock, RwLock};
 
 #[cfg(feature = "svg-text")]
 use crate::ImageError;
@@ -131,4 +135,213 @@ impl SvgRasterOptions {
         }
         Ok(Some(Arc::new(set)))
     }
+
+    /// Builds a validated, isolated [`DefaultSvgFonts`] entry and its content digest from `self`.
+    /// Returns `Ok(None)` when `self` carries no font blobs.
+    #[cfg(feature = "svg-text")]
+    pub(super) fn build_default_svg_fonts(&self) -> Result<Option<DefaultSvgFonts>, ImageError> {
+        if self.fonts.is_empty() {
+            return Ok(None);
+        }
+        let Some(set) = self.build_font_set()? else {
+            return Ok(None);
+        };
+        let hash = hash_svg_fonts(
+            self.fonts.iter().map(|b: &Arc<[u8]>| b.as_ref()),
+            self.fallback_family.as_deref(),
+        );
+        Ok(Some(DefaultSvgFonts { hash, set }))
+    }
+}
+
+/// Sentinel digest when no process-wide default SVG text fonts are configured.
+#[cfg(feature = "svg-text")]
+pub(super) const NO_SVG_FONTS_HASH: [u8; 32] = [0u8; 32];
+
+/// Pre-validated, shared SVG `<text>` font collection paired with its deterministic BLAKE3 digest.
+#[cfg(feature = "svg-text")]
+#[derive(Clone)]
+pub(crate) struct DefaultSvgFonts {
+    pub(super) hash: [u8; 32],
+    pub(super) set: Arc<rune_svg::FontSet>,
+}
+
+#[cfg(feature = "svg-text")]
+static HAS_DEFAULT_SVG_FONTS: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "svg-text")]
+static DEFAULT_SVG_FONTS: OnceLock<RwLock<Option<DefaultSvgFonts>>> = OnceLock::new();
+
+#[cfg(feature = "svg-text")]
+#[inline]
+fn default_svg_fonts_lock() -> &'static RwLock<Option<DefaultSvgFonts>> {
+    DEFAULT_SVG_FONTS.get_or_init(|| RwLock::new(None))
+}
+
+#[cfg(feature = "svg-text")]
+fn hash_svg_fonts<'a>(
+    blobs: impl IntoIterator<Item = &'a [u8]>,
+    fallback_family: Option<&str>,
+) -> [u8; 32] {
+    let mut hash = rune_core::blake3::Hasher::new();
+    hash.update(b"rune-svg-fonts-v1\0");
+    match fallback_family.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(fb) => {
+            hash.update(&[1]);
+            hash.update(&(fb.len() as u64).to_le_bytes());
+            hash.update(fb.as_bytes());
+        }
+        None => {
+            hash.update(&[0]);
+        }
+    }
+    for blob in blobs {
+        hash.update(&[1]);
+        hash.update(&(blob.len() as u64).to_le_bytes());
+        hash.update(blob);
+    }
+    hash.update(&[0]);
+    *hash.finalize().as_bytes()
+}
+
+/// Builds a [`DefaultSvgFonts`] from raw slices (for app-startup seeding), skipping empty,
+/// unsupported, malformed, or over-budget blobs instead of failing startup.
+#[cfg(feature = "svg-text")]
+pub(super) fn build_default_from_slices(
+    fonts: &[&[u8]],
+    fallback_family: Option<&str>,
+) -> Option<DefaultSvgFonts> {
+    let mut set = rune_svg::FontSet::new();
+    let mut accepted: Vec<&[u8]> = Vec::new();
+    let mut total_bytes = 0usize;
+    for &blob in fonts {
+        if accepted.len() >= MAX_SVG_FONT_BLOBS {
+            break;
+        }
+        if blob.is_empty() {
+            continue;
+        }
+        let Some(next_total) = total_bytes
+            .checked_add(blob.len())
+            .filter(|&n| n <= MAX_SVG_FONT_BYTES)
+        else {
+            continue;
+        };
+        if set.add_font_bytes(blob).is_err() {
+            continue;
+        }
+        accepted.push(blob);
+        total_bytes = next_total;
+    }
+    if set.is_empty() {
+        return None;
+    }
+    if let Some(fb) = fallback_family {
+        set.set_fallback_family(fb);
+    }
+    let hash = hash_svg_fonts(accepted, fallback_family);
+    Some(DefaultSvgFonts {
+        hash,
+        set: Arc::new(set),
+    })
+}
+
+#[cfg(feature = "svg-text")]
+#[inline]
+pub(crate) fn has_default_svg_fonts() -> bool {
+    HAS_DEFAULT_SVG_FONTS.load(Ordering::Acquire)
+}
+
+#[cfg(feature = "svg-text")]
+pub(crate) fn snapshot_default_svg_fonts() -> Option<DefaultSvgFonts> {
+    if !has_default_svg_fonts() {
+        return None;
+    }
+    default_svg_fonts_lock()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+#[cfg(feature = "svg-text")]
+pub(crate) fn hash_default_svg_fonts(hasher: &mut rune_core::blake3::Hasher) {
+    if !has_default_svg_fonts() {
+        return;
+    }
+    let Some(fonts_hash) = default_svg_fonts_lock()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|fonts| fonts.hash)
+    else {
+        return;
+    };
+    if fonts_hash != NO_SVG_FONTS_HASH {
+        hasher.update(b"\0rune-svg-fonts\0");
+        hasher.update(&fonts_hash);
+    }
+}
+
+#[cfg(feature = "svg-text")]
+pub(super) fn set_default_svg_fonts(options: &SvgRasterOptions) -> Result<(), ImageError> {
+    let next = options.build_default_svg_fonts()?;
+    let mut guard = default_svg_fonts_lock()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let has_fonts = next.is_some();
+    *guard = next;
+    HAS_DEFAULT_SVG_FONTS.store(has_fonts, Ordering::Release);
+    Ok(())
+}
+
+#[cfg(feature = "svg-text")]
+pub(crate) fn set_default_svg_fonts_if_unset(
+    options: &SvgRasterOptions,
+) -> Result<bool, ImageError> {
+    if has_default_svg_fonts()
+        && default_svg_fonts_lock()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    {
+        return Ok(false);
+    }
+    let Some(next) = options.build_default_svg_fonts()? else {
+        return Ok(false);
+    };
+    let mut guard = default_svg_fonts_lock()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.is_some() {
+        return Ok(false);
+    }
+    *guard = Some(next);
+    HAS_DEFAULT_SVG_FONTS.store(true, Ordering::Release);
+    Ok(true)
+}
+
+#[cfg(feature = "svg-text")]
+pub(crate) fn seed_default_svg_fonts_if_unset(fonts: &[&[u8]], fallback_family: &str) -> bool {
+    if fonts.is_empty() {
+        return false;
+    }
+    if has_default_svg_fonts()
+        && default_svg_fonts_lock()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    {
+        return false;
+    }
+    let Some(next) = build_default_from_slices(fonts, Some(fallback_family)) else {
+        return false;
+    };
+    let mut guard = default_svg_fonts_lock()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.is_some() {
+        return false;
+    }
+    *guard = Some(next);
+    HAS_DEFAULT_SVG_FONTS.store(true, Ordering::Release);
+    true
 }

@@ -683,3 +683,121 @@ fn rejects_empty_invalid_over_budget_fonts_and_respects_image_limits() {
     assert_eq!((w, h), (64, 64));
     assert!(count_opaque_red_pixels(&rgba) > 50);
 }
+
+#[test]
+fn default_svg_fonts_hash_is_deterministic_and_domain_separated() {
+    let font_a = make_synthetic_ttf("HashFontA", 400, (100, 0, 300, 600));
+    let font_b = make_synthetic_ttf("HashFontB", 400, (150, 0, 350, 600));
+
+    assert!(
+        SvgRasterOptions::new(0)
+            .build_default_svg_fonts()
+            .expect("empty options succeed")
+            .is_none()
+    );
+    assert!(
+        SvgRasterOptions::new(0)
+            .fallback_family("HashFontA")
+            .build_default_svg_fonts()
+            .expect("fallback without font blobs clears to None")
+            .is_none()
+    );
+
+    let a1 = SvgRasterOptions::new(0)
+        .font_bytes(font_a.clone())
+        .fallback_family("HashFontA")
+        .build_default_svg_fonts()
+        .unwrap()
+        .unwrap();
+    let a2 = SvgRasterOptions::new(64)
+        .font_bytes(font_a.clone())
+        .fallback_family("  HashFontA  ")
+        .build_default_svg_fonts()
+        .unwrap()
+        .unwrap();
+    let a_no_fb = SvgRasterOptions::new(0)
+        .font_bytes(font_a.clone())
+        .build_default_svg_fonts()
+        .unwrap()
+        .unwrap();
+    let a_other_fb = SvgRasterOptions::new(0)
+        .font_bytes(font_a.clone())
+        .fallback_family("HashFontB")
+        .build_default_svg_fonts()
+        .unwrap()
+        .unwrap();
+    let ab = SvgRasterOptions::new(0)
+        .font_bytes(font_a.clone())
+        .font_bytes(font_b.clone())
+        .build_default_svg_fonts()
+        .unwrap()
+        .unwrap();
+    let ba = SvgRasterOptions::new(0)
+        .font_bytes(font_b)
+        .font_bytes(font_a)
+        .build_default_svg_fonts()
+        .unwrap()
+        .unwrap();
+
+    assert_ne!(a1.hash, super::options::NO_SVG_FONTS_HASH);
+    assert_eq!(a1.hash, a2.hash, "max_side and whitespace around fallback do not change hash");
+    assert_ne!(a1.hash, a_no_fb.hash);
+    assert_ne!(a1.hash, a_other_fb.hash);
+    assert_ne!(ab.hash, ba.hash, "font blob ordering affects digest");
+}
+
+#[test]
+fn build_default_from_slices_skips_invalid_and_matches_options_hash() {
+    let valid = make_synthetic_ttf("SeedFont", 400, (100, 0, 350, 700));
+    assert!(super::options::build_default_from_slices(&[], Some("SeedFont")).is_none());
+    assert!(
+        super::options::build_default_from_slices(&[b"", b"not-a-font"], Some("SeedFont"))
+            .is_none()
+    );
+
+    let seeded = super::options::build_default_from_slices(
+        &[b"", b"wOF2-unsupported", &valid, b"corrupt"],
+        Some("SeedFont"),
+    )
+    .expect("valid slice survives alongside invalid blobs");
+    let expected = SvgRasterOptions::new(0)
+        .font_bytes(valid.clone())
+        .fallback_family("SeedFont")
+        .build_default_svg_fonts()
+        .unwrap()
+        .unwrap();
+    assert_eq!(seeded.hash, expected.hash);
+
+    // Extra blobs beyond MAX_SVG_FONT_BLOBS are silently skipped rather than rejected.
+    let many: Vec<&[u8]> = vec![valid.as_slice(); MAX_SVG_FONT_BLOBS + 4];
+    let capped = super::options::build_default_from_slices(&many, Some("SeedFont"))
+        .expect("over-cap slice list keeps first MAX_SVG_FONT_BLOBS faces");
+    assert!(!capped.set.is_empty());
+}
+
+#[test]
+fn compiled_svg_cache_separates_entries_by_fonts_hash() {
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+        <text x="8" y="48" font-size="32" fill="#ff0000">A</text>
+    </svg>"##;
+    let limits = ImageLimits::new();
+    let base_key = super::CompiledSvgKey {
+        bytes_hash: *rune_core::blake3::hash(svg).as_bytes(),
+        fonts_hash: super::options::NO_SVG_FONTS_HASH,
+        bytes_len: svg.len(),
+        max_side: limits.max_side(),
+        max_pixels: limits.max_pixels(),
+        max_alloc_bytes: limits.max_alloc(),
+        decode_rasters: true,
+    };
+    let font_key = super::CompiledSvgKey {
+        fonts_hash: [0x5Au8; 32],
+        ..base_key
+    };
+    let opts = super::build_options(limits, true, None);
+    let compiled = Arc::new(rune_svg::compile_svg(svg, &opts).expect("compile"));
+    let mut cache = super::CompiledSvgCache::default();
+    cache.insert(base_key, Arc::clone(&compiled));
+    assert!(cache.get(base_key).is_some());
+    assert!(cache.get(font_key).is_none());
+}

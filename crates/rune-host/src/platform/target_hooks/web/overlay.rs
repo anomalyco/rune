@@ -110,6 +110,7 @@ impl PendingWebOverlay {
         let level = spec.options.level;
         let keys = spec.options.keys;
         let text = TextSystem::for_window(defaults.fonts, defaults.families);
+        crate::app::runtime_init::seed_default_svg_fonts(defaults.fonts, defaults.families);
         let mut rt = SplitRuntime::new(
             RuntimeCore::new(at.size, Env::default(), text),
             state,

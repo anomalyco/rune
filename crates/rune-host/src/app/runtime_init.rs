@@ -5,6 +5,18 @@ use crate::text::TextSystem;
 
 use super::{AppSpec, RuntimeConfig};
 
+/// Seeds `ImageCache`'s process-wide default SVG text font set once from app-bundled font bytes
+/// when no SVG font set has been registered yet, skipping unsupported or malformed faces.
+#[inline]
+pub(crate) fn seed_default_svg_fonts(fonts: &[&[u8]], families: (&str, &str)) {
+    #[cfg(feature = "svg-text")]
+    if !fonts.is_empty() {
+        let _seeded = crate::ImageCache::seed_default_svg_fonts_if_unset(fonts, families.0);
+    }
+    #[cfg(not(feature = "svg-text"))]
+    let _ = (fonts, families);
+}
+
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub fn runtime_for<S: 'static>(
     spec: &AppSpec<S>,
@@ -30,6 +42,7 @@ use super::{AppSpec, RuntimeConfig};
 ) -> Box<Runtime<S>> {
     crate::marks::mark("text.begin");
     let text = TextSystem::for_window(spec.fonts, spec.families);
+    seed_default_svg_fonts(spec.fonts, spec.families);
     crate::marks::mark("text.fonts");
     let mut rt = Runtime::boxed(state, spec.view, size, env, text);
     rt.poll = spec.poll;

@@ -6,8 +6,8 @@ pub(crate) mod layout;
 use std::sync::Arc;
 
 use rune_font::{
-    FontRef, GlyphScratch, OutlineSink, ShapeBuffer, ShapePlan, guess_script_direction,
-    is_default_ignorable, name_id,
+    F2Dot14, FontRef, GlyphScratch, OutlineSink, ShapeBuffer, ShapePlan, guess_script_direction,
+    is_default_ignorable, name_id, tags,
 };
 
 use crate::limits::SvgError;
@@ -31,6 +31,7 @@ pub(crate) struct LoadedFace {
     pub(crate) families: Vec<Box<str>>,
     pub(crate) weight: u16,
     pub(crate) italic: bool,
+    pub(crate) is_fixed_pitch: bool,
 }
 
 /// Validated, isolated in-memory font set for SVG `<text>` rendering (zero host OS fonts).
@@ -118,12 +119,14 @@ impl FontSet {
             } else {
                 (400, false)
             };
+            let is_fixed_pitch = font.post().is_ok_and(|post| post.is_fixed_pitch);
             pending_faces.push(LoadedFace {
                 data: Arc::clone(&blob),
                 index: idx,
                 families,
                 weight,
                 italic,
+                is_fixed_pitch,
             });
         }
         if pending_faces.is_empty() {
@@ -169,6 +172,11 @@ impl FontSet {
             if name.is_empty() {
                 continue;
             }
+            if is_monospace_generic(name)
+                && let Some(face) = self.best_matching_face(weight, italic, |f| f.is_fixed_pitch)
+            {
+                return Some(face);
+            }
             let target = if is_generic_family(name) {
                 fallback_name
             } else {
@@ -189,20 +197,33 @@ impl FontSet {
     }
 
     fn best_face_for_family(&self, family: &str, weight: u16, italic: bool) -> Option<&LoadedFace> {
+        self.best_matching_face(weight, italic, |face| {
+            face.families.iter().any(|f| f.eq_ignore_ascii_case(family))
+        })
+    }
+
+    fn best_matching_face(
+        &self,
+        weight: u16,
+        italic: bool,
+        matches: impl Fn(&LoadedFace) -> bool,
+    ) -> Option<&LoadedFace> {
         let mut best: Option<(&LoadedFace, (u8, u16))> = None;
         for face in &self.faces {
-            if !face.families.iter().any(|f| f.eq_ignore_ascii_case(family)) {
+            if !matches(face) {
                 continue;
             }
-            let style_pen = u8::from(face.italic != italic);
-            let weight_pen = face.weight.abs_diff(weight);
-            let score = (style_pen, weight_pen);
+            let score = (u8::from(face.italic != italic), face.weight.abs_diff(weight));
             if best.is_none_or(|(_, b_score)| score < b_score) {
                 best = Some((face, score));
             }
         }
         best.map(|(f, _)| f)
     }
+}
+
+fn is_monospace_generic(name: &str) -> bool {
+    name.eq_ignore_ascii_case("monospace") || name.eq_ignore_ascii_case("ui-monospace")
 }
 
 fn is_generic_family(name: &str) -> bool {
@@ -212,6 +233,10 @@ fn is_generic_family(name: &str) -> bool {
         || name.eq_ignore_ascii_case("cursive")
         || name.eq_ignore_ascii_case("fantasy")
         || name.eq_ignore_ascii_case("system-ui")
+        || name.eq_ignore_ascii_case("ui-sans-serif")
+        || name.eq_ignore_ascii_case("ui-serif")
+        || name.eq_ignore_ascii_case("ui-monospace")
+        || name.eq_ignore_ascii_case("ui-rounded")
 }
 
 fn push_unique_family(families: &mut Vec<Box<str>>, raw: &str) {
@@ -254,12 +279,43 @@ fn scaled_line_metrics(font: &FontRef<'_>, scale: f32) -> (f32, f32) {
     (ascent, descent)
 }
 
+/// Normalizes CSS `font-weight` against `font`'s `fvar`/`avar` `wght` axis without allocating for
+/// fonts with up to 8 axes. Returns an empty slice for static fonts or default coordinates.
+fn normalized_weight_coords<'a>(
+    font: &FontRef<'_>,
+    font_weight: u16,
+    inline: &'a mut [F2Dot14; 8],
+    heap: &'a mut Vec<F2Dot14>,
+) -> &'a [F2Dot14] {
+    let Ok(Some(fvar)) = font.fvar() else {
+        return &[];
+    };
+    let axis_count = fvar.axis_count() as usize;
+    let settings = [(tags::WGHT, f32::from(font_weight))];
+    let coords: &'a [F2Dot14] = if axis_count <= inline.len() {
+        match font.normalize_coords_into_slice(&settings, &mut inline[..axis_count]) {
+            Ok(written) if written == axis_count => &inline[..written],
+            _ => return &[],
+        }
+    } else if font.normalize_coords(&settings, heap).is_ok() {
+        heap.as_slice()
+    } else {
+        return &[];
+    };
+    if coords.iter().any(|c| *c != F2Dot14::ZERO) {
+        coords
+    } else {
+        &[]
+    }
+}
+
 /// Shapes `text` and extracts glyph outlines via `rune-font`, returning
 /// `(outline_path, total_advance_x, ascent, descent)`.
 pub(crate) fn shape_run_to_path(
     face: &LoadedFace,
     text: &str,
     font_size: f32,
+    font_weight: u16,
     letter_spacing: f32,
     origin_x: f32,
     baseline_y: f32,
@@ -269,10 +325,14 @@ pub(crate) fn shape_run_to_path(
     let scale = font_size / upem;
     let (ascent, descent) = scaled_line_metrics(&font, scale);
 
+    let mut inline_coords = [F2Dot14::ZERO; 8];
+    let mut heap_coords = Vec::new();
+    let coords = normalized_weight_coords(&font, font_weight, &mut inline_coords, &mut heap_coords);
+
     let (script, direction) = guess_script_direction(text);
-    let plan = ShapePlan::new(&font, script, None, direction, &[], &[]).ok()?;
+    let plan = ShapePlan::new(&font, script, None, direction, &[], coords).ok()?;
     let mut buf = ShapeBuffer::new();
-    plan.shape_scaled(&font, text, &[], scale, &mut buf).ok()?;
+    plan.shape_scaled(&font, text, coords, scale, &mut buf).ok()?;
 
     let mut scratch = GlyphScratch::new();
     let mut pb = PathBuilder::new();
@@ -298,7 +358,7 @@ pub(crate) fn shape_run_to_path(
             oy: gy,
         };
         if font
-            .outline_glyph_scaled(glyph.gid, &[], scale, &mut scratch, &mut sink)
+            .outline_glyph_scaled(glyph.gid, coords, scale, &mut scratch, &mut sink)
             .is_ok()
         {
             pb.push_path_builder(&glyph_pb);
@@ -657,3 +717,6 @@ fn validate_cff2(t: &[u8]) -> bool {
     }
     validate_cff_index(t, subr_pos, 4).is_some()
 }
+
+#[cfg(test)]
+mod tests;

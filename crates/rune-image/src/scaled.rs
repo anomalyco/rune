@@ -562,11 +562,20 @@ pub(crate) fn web_resize_target(
 /// Computes the SVG rasterization longest-side target for `resize`, covering both axes on
 /// `SurfaceFit::Fill` / `SurfaceFit::Stretch` and fitting inside the target box on
 /// `SurfaceFit::Fit`.
-fn svg_target_px(bytes: &[u8], target: crate::mips::ResizeTarget, limits: ImageLimits) -> u32 {
+fn svg_target_px(
+    bytes: &[u8],
+    target: crate::mips::ResizeTarget,
+    limits: ImageLimits,
+    #[cfg(feature = "svg-text")] fonts: Option<&crate::svg::DefaultSvgFonts>,
+) -> u32 {
     if !target.preserve_intrinsic {
         return target.max_px();
     }
-    let Ok((iw, ih)) = crate::svg::svg_preflight_dimensions(bytes, limits) else {
+    #[cfg(feature = "svg-text")]
+    let preflight = crate::svg::svg_preflight_dimensions_with_fonts(bytes, limits, fonts);
+    #[cfg(not(feature = "svg-text"))]
+    let preflight = crate::svg::svg_preflight_dimensions(bytes, limits);
+    let Ok((iw, ih)) = preflight else {
         return target.max_px();
     };
     if iw == 0 || ih == 0 {
@@ -592,12 +601,24 @@ pub(crate) fn decode_svg_resized_alive(
     limits: ImageLimits,
     alive: &dyn Fn() -> bool,
 ) -> Option<Result<crate::Decoded, ImageError>> {
-    let svg_px = svg_target_px(bytes, target, limits);
-    let (mut w, mut h, intrinsic, mut rgba) =
-        match crate::svg::svg_rgba_with_size_and_limits(bytes, svg_px, limits) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
-        };
+    #[cfg(feature = "svg-text")]
+    let fonts = crate::svg::snapshot_default_svg_fonts();
+    let svg_px = svg_target_px(
+        bytes,
+        target,
+        limits,
+        #[cfg(feature = "svg-text")]
+        fonts.as_ref(),
+    );
+    #[cfg(feature = "svg-text")]
+    let rendered = crate::svg::svg_pixmap_with_fonts(bytes, svg_px, limits, fonts.as_ref())
+        .map(|(w, h, intrinsic, pm)| (w, h, intrinsic, pm.into_straight_rgba()));
+    #[cfg(not(feature = "svg-text"))]
+    let rendered = crate::svg::svg_rgba_with_size_and_limits(bytes, svg_px, limits);
+    let (mut w, mut h, intrinsic, mut rgba) = match rendered {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
     if !alive() {
         return None;
     }

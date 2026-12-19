@@ -2,10 +2,20 @@
 
 use std::sync::Arc;
 
-use super::{Image, ImageCache, ImageId, ImageLimits, Input};
+use super::{Image, ImageCache, ImageId, ImageLimits, Input, mix_svg_fonts};
 use crate::decode::{hash_limits, icon_pixels, scaled_pixels};
 use crate::mips::ResizeTarget;
 use crate::place::SurfaceFit;
+
+#[inline]
+fn mix_svg_fonts_if_svg(hash: &mut rune_core::blake3::Hasher, bytes: &[u8]) {
+    #[cfg(feature = "svg-text")]
+    if crate::svg::has_default_svg_fonts() && crate::decode::is_svg(bytes) {
+        crate::svg::hash_default_svg_fonts(hash);
+    }
+    #[cfg(not(feature = "svg-text"))]
+    let _ = (hash, bytes);
+}
 
 #[inline]
 const fn fit_tag(fit: SurfaceFit) -> u8 {
@@ -80,6 +90,7 @@ impl ImageCache {
         let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-encoded\0");
         hash.update(&bytes);
+        mix_svg_fonts_if_svg(&mut hash, &bytes);
         let id = *hash.finalize().as_bytes();
         self.request(id, Input::Encoded(bytes))
     }
@@ -106,6 +117,7 @@ impl ImageCache {
         hash.update(b"rune-encoded-limited\0");
         hash_limits(&mut hash, limits);
         hash.update(&bytes);
+        mix_svg_fonts_if_svg(&mut hash, &bytes);
         self.request(*hash.finalize().as_bytes(), Input::EncodedLimited(bytes, Box::new(limits)))
     }
 
@@ -164,6 +176,7 @@ impl ImageCache {
         let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-keyed\0");
         hash.update(&key);
+        mix_svg_fonts(&mut hash);
         let id = *hash.finalize().as_bytes();
         self.request_lazy(id, || Input::Encoded(bytes.into()))
     }
@@ -178,6 +191,7 @@ impl ImageCache {
         hash.update(b"rune-keyed-limited\0");
         hash_limits(&mut hash, limits);
         hash.update(&key);
+        mix_svg_fonts(&mut hash);
         let id = *hash.finalize().as_bytes();
         self.request_lazy(id, || Input::EncodedLimited(bytes.into(), Box::new(limits)))
     }
@@ -250,6 +264,7 @@ impl ImageCache {
         hash.update(b"rune-encoded-scaled\0");
         hash.update(&max_px.to_le_bytes());
         hash.update(&bytes);
+        mix_svg_fonts_if_svg(&mut hash, &bytes);
         self.request(*hash.finalize().as_bytes(), Input::EncodedScaled(bytes, max_px))
     }
 
@@ -277,6 +292,7 @@ impl ImageCache {
         hash.update(&max_px.to_le_bytes());
         hash_limits(&mut hash, limits);
         hash.update(&bytes);
+        mix_svg_fonts_if_svg(&mut hash, &bytes);
         self.request(*hash.finalize().as_bytes(), Input::EncodedScaledLimited(bytes, max_px, Box::new(limits)))
     }
 
@@ -353,6 +369,7 @@ impl ImageCache {
         hash.update(&target_h.to_le_bytes());
         hash.update(&[fit_tag(fit)]);
         hash.update(&bytes);
+        mix_svg_fonts_if_svg(&mut hash, &bytes);
         self.request(*hash.finalize().as_bytes(), Input::EncodedResized(Box::new((bytes, target, limits))))
     }
 
@@ -373,6 +390,7 @@ impl ImageCache {
             hash.update(b"rune-svg\0");
             hash.update(&px.to_le_bytes());
             hash.update(&bytes);
+            mix_svg_fonts(&mut hash);
             self.request(*hash.finalize().as_bytes(), Input::Svg(bytes, px))
         } else {
             let limits = self.default_limits;
@@ -381,6 +399,7 @@ impl ImageCache {
             hash.update(&px.to_le_bytes());
             hash_limits(&mut hash, limits);
             hash.update(&bytes);
+            mix_svg_fonts(&mut hash);
             self.request(*hash.finalize().as_bytes(), Input::SvgLimited(Box::new((bytes, px, limits))))
         }
     }
@@ -420,6 +439,7 @@ impl ImageCache {
         hash.update(path.as_os_str().as_encoded_bytes());
         hash.update(&[0]);
         hash.update(&px.to_le_bytes());
+        mix_svg_fonts(&mut hash);
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         let input = Input::Url(path.to_string_lossy().into_owned(), px);
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -457,6 +477,7 @@ impl ImageCache {
         hash.update(&[0]);
         hash.update(&px.to_le_bytes());
         hash_limits(&mut hash, limits);
+        mix_svg_fonts(&mut hash);
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         let input = Input::UrlLimited(Box::new((path.to_string_lossy().into_owned(), px, limits)));
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -573,6 +594,7 @@ impl ImageCache {
         hash.update(&target_w.to_le_bytes());
         hash.update(&target_h.to_le_bytes());
         hash.update(&[fit_tag(fit)]);
+        mix_svg_fonts(&mut hash);
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         let input = Input::UrlResized(Box::new((path.to_string_lossy().into_owned(), target, limits)));
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -608,6 +630,7 @@ impl ImageCache {
                     hash_limits(&mut hash, limits);
                 }
             }
+            mix_svg_fonts(&mut hash);
             let input = Input::UrlScaled(Box::new((path.to_string_lossy().into_owned(), max_px, eff_limits)));
             return self.request(*hash.finalize().as_bytes(), input);
         }
@@ -662,6 +685,7 @@ impl ImageCache {
                     hash_limits(&mut hash, limits);
                 }
             }
+            mix_svg_fonts(&mut hash);
             let input = Input::FileScaled(Box::new((path, max_px, eff_limits)));
             self.request_with_ktx2(*hash.finalize().as_bytes(), input, Some(reg))
         }

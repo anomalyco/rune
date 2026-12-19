@@ -57,6 +57,14 @@ impl From<RgbaError> for ImageError {
     }
 }
 
+#[inline]
+pub(crate) fn mix_svg_fonts(hash: &mut rune_core::blake3::Hasher) {
+    #[cfg(feature = "svg-text")]
+    crate::svg::hash_default_svg_fonts(hash);
+    #[cfg(not(feature = "svg-text"))]
+    let _ = hash;
+}
+
 /// Minimum cache misses between dead weak-entry sweeps on [`ImageCache`]. Larger live sets scale
 /// the interval to `entries.len() / SWEEP_DIVISOR` so bulk admission stays O(1) amortized while
 /// dead weak shells remain bounded to roughly `max(MIN_SWEEP_INTERVAL, live / SWEEP_DIVISOR)`.
@@ -370,6 +378,28 @@ impl ImageCache {
     /// Returns a process-wide GPU image texture residency snapshot across all caches and windows.
     pub fn gpu_stats() -> crate::GpuStats {
         crate::residency::gpu_stats()
+    }
+
+    /// Sets the process-wide isolated font set used for SVG `<text>` decoded by any
+    /// [`ImageCache`] and [`crate::svg_rgba_cover`], pre-validating once instead of per decode.
+    /// Pass options with no font bytes to clear; never reads host OS fonts.
+    pub fn set_default_svg_fonts(options: &crate::SvgRasterOptions) -> Result<(), ImageError> {
+        #[cfg(feature = "svg")]
+        { crate::svg::set_default_svg_fonts(options) }
+        #[cfg(not(feature = "svg"))]
+        { let _ = options; Err(ImageError("SVG images need rune's `svg` feature".into())) }
+    }
+
+    #[cfg(feature = "svg-text")]
+    #[doc(hidden)]
+    pub fn set_default_svg_fonts_if_unset(options: &crate::SvgRasterOptions) -> Result<bool, ImageError> {
+        crate::svg::set_default_svg_fonts_if_unset(options)
+    }
+
+    #[cfg(feature = "svg-text")]
+    #[doc(hidden)]
+    pub fn seed_default_svg_fonts_if_unset(fonts: &[&[u8]], fallback_family: &str) -> bool {
+        crate::svg::seed_default_svg_fonts_if_unset(fonts, fallback_family)
     }
 
     /// Straight-alpha sRGB RGBA8. Validation, premultiplication and mips happen off-thread.
