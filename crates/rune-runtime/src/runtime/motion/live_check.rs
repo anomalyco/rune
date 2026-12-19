@@ -380,11 +380,12 @@ impl RuntimeCore {
 #[cfg(debug_assertions)]
 fn propagate_live_check_subtree(tree: &types::TreeState, geom: types::NodeGeom<'_>, rects: &mut [[f32; 4]], root: usize) {
     let nodes = &tree.nodes;
+    let root_present = tree.is_present(root);
     let mut cur = tree.walk_preorder_skip(root);
     cur.next();
     while let Some(c) = cur.next() {
         let node = tree.node(c);
-        if node.above.is_some() || is_elided_inline_child(nodes, geom, c) {
+        if (root_present && tree.is_exiting(c)) || node.above.is_some() || is_elided_inline_child(nodes, geom, c) {
             cur.skip_subtree(c);
             continue;
         }
@@ -403,10 +404,11 @@ fn propagate_live_check_subtree(tree: &types::TreeState, geom: types::NodeGeom<'
 #[cfg(debug_assertions)]
 fn mark_live_check_mode_subtree(tree: &types::TreeState, modes: &mut [TargetMode], root: usize, mode: TargetMode) {
     modes[root] = mode;
+    let root_present = tree.is_present(root);
     let mut cur = tree.walk_preorder_skip(root);
     cur.next();
     while let Some(c) = cur.next() {
-        if tree.node(c).above.is_some() {
+        if (root_present && tree.is_exiting(c)) || tree.node(c).above.is_some() {
             cur.skip_subtree(c);
             continue;
         }
@@ -442,12 +444,13 @@ fn set_live_check_anchor_target(
 fn apply_live_check_span_y(tree: &types::TreeState, geom: types::NodeGeom<'_>, rects: &mut [[f32; 4]], modes: &mut [TargetMode], i: usize) {
     let Some(parent) = tree.parent_of(i) else { return };
     let Some(key) = tree.node(i).cold.get().and_then(|c| c.span_y_of.as_deref()) else { return };
+    let parent_present = tree.is_present(parent);
     let mut found = None;
     let mut cur = tree.walk_preorder_skip(parent);
     cur.next();
     while let Some(j) = cur.next() {
-        if j == i {
-            cur.skip_subtree(i);
+        if j == i || (parent_present && tree.is_exiting(j)) {
+            cur.skip_subtree(j);
             continue;
         }
         if tree.node(j).key.as_deref() == Some(key) {

@@ -378,7 +378,7 @@ impl tracks::MotionState {
             }
             return;
         };
-        let found = tree.walk_preorder(i).find_map(|j| {
+        let found = tree.walk_preorder(i).filter(|&j| !(tree.is_present(i) && tree.is_exiting(j))).find_map(|j| {
             let (Some(spec), Some(laid)) = (&tree.node(j).text(), &tree.node(j).text_layout()) else { return None };
             let (r, raw_clip) = painted_source(tree, paint, j, scale)?;
             if r[2] <= 0.0 || r[3] <= 0.0 { return None; }

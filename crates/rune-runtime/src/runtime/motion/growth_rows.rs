@@ -403,14 +403,15 @@ impl RuntimeCore {
         // the header it shuts under.
         for idx in 0..self.paint.row_lifts().len() {
             let (ri, lift) = self.paint.row_lifts()[idx];
-            for k in self.tree.children(ri) {
+            let ri_exiting = self.tree.is_exiting(ri);
+            for k in self.tree.children(ri).filter(|&k| self.tree.is_present(k) || ri_exiting) {
                 self.paint.row_dy[k] -= lift;
                 if !self.paint.row_dy_exact.is_empty() {
                     self.paint.row_dy_exact[k] -= f64::from(lift);
                 }
             }
             let header = self.motion.fold_headers.get(&self.tree.node(ri).id).and_then(|p| self.tree.path_ids.get(p.as_str())).and_then(|id| self.tree.node_index.get(id));
-            if let Some(&h) = header.filter(|&&h| h != ri && self.tree.contains_descendant(ri, h)) {
+            if let Some(&h) = header.filter(|&&h| h != ri && (self.tree.is_present(h) || ri_exiting) && self.tree.contains_descendant(ri, h)) {
                 self.paint.row_dy[h] += lift;
                 if !self.paint.row_dy_exact.is_empty() {
                     self.paint.row_dy_exact[h] += f64::from(lift);

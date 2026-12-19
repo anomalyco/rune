@@ -167,7 +167,7 @@ impl RuntimeCore {
     /// table column resize handle or toolbar divider) strictly outside `i`'s ancestor chain.
     fn is_horizontal_rule(&self, k: usize, i: usize) -> bool {
         let n = self.tree.node(k);
-        if n.role() != "separator" || n.a11y.hidden || self.within(i, k) {
+        if n.role() != "separator" || n.a11y.hidden || !self.tree.is_present(k) || self.subtree_exiting(k) || self.within(i, k) {
             return false;
         }
         if n.a11y.more.as_deref().and_then(|m| m.orientation) == Some(crate::el::Orientation::Vertical) {

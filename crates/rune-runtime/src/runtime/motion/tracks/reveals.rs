@@ -63,7 +63,13 @@ impl MotionState {
         }
         let store = scene.store();
         let mut rem = 0.0_f32;
-        for j in tree.walk_preorder(ri) {
+        let root_present = tree.is_present(ri);
+        let mut cur = tree.walk_preorder_skip(ri);
+        while let Some(j) = cur.next() {
+            if root_present && tree.is_exiting(j) {
+                cur.skip_subtree(j);
+                continue;
+            }
             let nid = tree.node(j).id;
             if let Some(fade) = self.reveal_fade(nid)
                 && store.node_time_scale(nid) > 0.0
