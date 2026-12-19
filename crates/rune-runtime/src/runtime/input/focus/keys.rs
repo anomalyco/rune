@@ -56,6 +56,9 @@ impl RuntimeCore {
                 if !self.reachable(anc) { return false; }
                 anc
             }
+            None if self.active_virtual_focus().is_some() => {
+                return self.virtual_element_key_preview(app, ev, tx, layer_scope);
+            }
             _ => return false,
         };
         self.dispatch_element_keys(app, i, ev, tx, layer_scope, true)
@@ -64,7 +67,9 @@ impl RuntimeCore {
     /// `El::on_key` handlers on the focused element and its ancestors, innermost first. A
     /// focused text field's keys stay its own.
     #[doc(hidden)] pub fn element_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
-        let Some(i) = self.focused_index() else { return false };
+        let Some(i) = self.focused_index() else {
+            return self.virtual_element_key(app, ev, tx, layer_scope);
+        };
         if !self.can_focus(i) || self.focused_input().is_some() { return false; }
         let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.node(i).flow() == crate::el::Flow::Rtl);
         let took = self.dispatch_element_keys(app, i, ev, tx, layer_scope, false);
@@ -74,7 +79,7 @@ impl RuntimeCore {
 
     // Step through a portal root's logical owner so element key dispatch aligns with `key_layer`
     // and `focus_within`, stopping at modal (`allowed`), exiting, or `layer_scope` boundaries.
-    fn dispatch_element_keys(&self, app: &mut dyn AppDriver, i: usize, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>, preview: bool) -> bool {
+    pub(super) fn dispatch_element_keys(&self, app: &mut dyn AppDriver, i: usize, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>, preview: bool) -> bool {
         let len = self.tree.nodes.len();
         let mut handlers: Vec<_> = std::iter::successors(Some(i).filter(|&k| k < len), |&j| {
             crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
@@ -89,7 +94,8 @@ impl RuntimeCore {
         })
         .collect();
         if preview { handlers.reverse(); }
-        let can_target = (!preview || (self.focused_index() == Some(i) && self.focused_input().is_none()))
+        let can_target = self.focused_index() == Some(i)
+            && (!preview || self.focused_input().is_none())
             && self.edit.focused_link_id(self.tree.node(i)).is_none();
         let prev_on_focused = tx.key_on_focused;
         let mut took = false;
@@ -140,7 +146,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn default_button_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
         if self.kbd.focus.path().is_none() && self.focus_menu_bar_key(app, ev, tx) { return true; }
         if ev.key != Key::Enter || ev.mods != crate::Mods::default() { return false; }
-        if self.focused_input().is_some() || self.focused_index().is_some_and(|i| self.takes_return(i)) { return false; }
+        if self.focused_input().is_some() || self.focused_index().is_some_and(|i| self.takes_return(i)) || self.virtual_focus_takes_return() { return false; }
         self.press_default_button_in(app, tx, layer_scope)
     }
 
@@ -414,7 +420,9 @@ impl RuntimeCore {
         }
         // WAI-ARIA Select-Only Combobox: Alt+Down opens a focused combobox popup.
         if ev.mods.alt && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.logo || ev.mods.shift) && ev.key == Key::Down {
-            let Some(i) = self.focused_index().filter(|&i| self.can_focus(i)) else { return Ignored; };
+            let Some(i) = self.focused_index().filter(|&i| self.can_focus(i)) else {
+                return self.virtual_focus_alt_down(app, physical_key, tx);
+            };
             if self.tree.node(i).role() == "combobox" && self.tree.node(i).input.is_none() {
                 if tx.key_repeat { tx.local_only = true; return Local; }
                 self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
@@ -464,8 +472,11 @@ impl RuntimeCore {
             return self.handle_tab_key(app, ev.mods.shift, option_tab, layer_scope, tx);
         }
         let Some(i) = self.focused_index() else {
+            let outcome = self.virtual_focus_key(app, ev, shown, layer_scope, physical_key, tx);
+            if outcome != Ignored { return outcome; }
             if !ev.mods.shift
                 && self.focused_input().is_none()
+                && self.active_virtual_focus().is_none()
                 && self.directional_focus_enter_unfocused(app, ev, layer_scope, tx)
             {
                 tx.local_only = true;

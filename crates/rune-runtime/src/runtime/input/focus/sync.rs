@@ -7,7 +7,7 @@ use super::*;
 /// falling back to a linear scan on an index miss, path mismatch, or duplicate paths (matching
 /// `TreeState::find_path`).
 #[inline]
-fn any_node_at_path(
+pub(super) fn any_node_at_path(
     path_ids: &HashMap<types::NodePath, NodeId>,
     node_index: &NodeIndex,
     nodes: &[Node],
@@ -436,6 +436,7 @@ impl RuntimeCore {
                         && node_visible(nodes, j)
                         && !ancestor_disabled(nodes, j)
                 }) || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused)
+                    || self.virtual_focus_can_keep_in(nodes, new_geom, p)
             })).flatten().map(|p| (p, false)))
             .or_else(|| keep_focus.then(|| first_requested.or_else(|| virtual_req().min_by_key(|&(p, _)| p).map(|(p, _)| p)).map(|p| (p.to_owned(), false))).flatten())
             .or_else(|| (keep_focus && !no_focus_rescue && step_in.is_none() && !keep_pending_step && self.kbd.pending_virtual_focus.is_none()).then(|| self.focus_fallback(nodes, new_geom, old_geom).map(|p| (p, kbd_active))).flatten());
@@ -558,6 +559,12 @@ impl RuntimeCore {
             self.kbd.focus.step(focus_machine::FocusEvent::Settled);
         }
         self.kbd.prune_unmounted_focused(nodes, &new_inputs, &self.commit.virtual_inputs);
+        if self.commit.virtual_focus.as_deref().is_some_and(|vf| {
+            self.kbd.focus.path() != Some(vf.path.as_str())
+                || any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, &vf.path, |_, _| true)
+        }) {
+            self.commit.virtual_focus = None;
+        }
         changed
     }
 

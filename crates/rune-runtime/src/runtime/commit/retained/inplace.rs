@@ -256,7 +256,7 @@ impl RuntimeCore {
             || !self.commit.virtuals.is_empty()
             || !self.commit.virtual_items.is_empty()
             || !self.commit.virtual_culled.is_empty()
-            || !self.commit.virtual_inputs.is_empty()
+            || !self.commit.virtual_inputs.is_empty() || self.commit.virtual_focus.is_some()
             || !self.commit.eager_scroll_cull.viewports().is_empty()
             || !self.commit.layout_seen.reads.is_empty()
             || !self.edit.selectable.frozen_texts.is_empty()

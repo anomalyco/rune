@@ -282,12 +282,17 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
         {
             return Err(());
         }
-        if !self.commit.virtual_inputs.is_empty()
+        if (!self.commit.virtual_inputs.is_empty()
             && self
                 .commit
                 .virtual_inputs
                 .keys()
-                .any(|k| k == lp || k.strip_prefix(lp).is_some_and(|r| r.starts_with('/')))
+                .any(|k| k == lp || k.strip_prefix(lp).is_some_and(|r| r.starts_with('/'))))
+            || self
+                .commit
+                .virtual_focus
+                .as_deref()
+                .is_some_and(|vf| vf.path == lp || vf.path.strip_prefix(lp).is_some_and(|r| r.starts_with('/')))
         {
             return Err(());
         }

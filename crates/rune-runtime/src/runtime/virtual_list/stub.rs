@@ -315,6 +315,13 @@ pub mod window {
         _: &mut HashMap<String, Box<InputSpec>>,
     ) {
     }
+    pub fn collect_virtual_focus(
+        _: &El,
+        _: &crate::el::virtual_list::RowKey,
+        _: &crate::runtime::input::focus::virtual_focus::CollectVirtualFocusCtx<'_>,
+        _: &mut Option<Box<crate::runtime::input::focus::virtual_focus::VirtualFocus>>,
+    ) {
+    }
     pub fn set_uniform_grid_cell_h(_: Option<(NodeId, u64, u32)>) {}
     pub fn fixed_uniform_cell_height(_: &El) -> Option<f32> {
         None

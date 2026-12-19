@@ -5,7 +5,7 @@ use crate::el::ElFlags;
 #[doc(hidden)] pub mod virtuals;
 #[cfg(not(any(feature = "virtual-list", any(test, feature = "test-helpers"))))]
 #[doc(hidden)] pub use crate::runtime::virtual_list::measure_stub as virtuals;
-#[doc(hidden)] pub use virtuals::{collect_virtual_inputs, resize_proportion::ResizeProportions};
+#[doc(hidden)] pub use virtuals::{collect_virtual_focus, collect_virtual_inputs, resize_proportion::ResizeProportions};
 
 /// Which measurement pass a commit is on. The first pass trusts the last commit's geometry; a
 /// retry measures again because a virtual window fell short; past eight retries the pass is
@@ -172,7 +172,7 @@ impl RuntimeCore {
             resize_proportions: &mut self.commit.resize_proportions, touch_scroll: self.pointer.touch_scroll_mut(),
             virtuals: &mut self.commit.virtuals, recent_virtuals: &mut self.commit.recent_virtuals,
             virtual_items: &mut self.commit.virtual_items, retained: &mut self.commit.retained,
-            virtual_culled: &mut self.commit.virtual_culled, virtual_inputs: &mut self.commit.virtual_inputs,
+            virtual_culled: &mut self.commit.virtual_culled, virtual_inputs: &mut self.commit.virtual_inputs, virtual_focus: &mut self.commit.virtual_focus,
             stats: &mut self.stats, key_diagnostics: &mut self.commit.key_diagnostics,
             portal_warnings: (full && committing).then_some(&mut self.commit.portal_warnings),
             focused: self.kbd.focus.path(), state_unchanged, pass: Pass::First, hold_windows,
@@ -348,7 +348,7 @@ impl Measurement<'_> {
     #[doc(hidden)] pub fn abandon_build_staging(&mut self) {
         self.kept_lists.clear(); self.parked_scroll_seed = None;
         self.virtual_culled.clear();
-        self.virtual_inputs.clear();
+        self.virtual_inputs.clear(); *self.virtual_focus = None;
         self.windowed.clear(); self.windowed_pass = false;
         self.virtual_items.clear_staged();
         self.retained.clear_staged();

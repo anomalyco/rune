@@ -37,6 +37,17 @@ fn next_row_in_dir(cur: usize, len: usize, scan_dir: isize, clamped: bool, start
     (next != start).then_some(next)
 }
 
+/// Origin of focus when routing a roving `focus_group` key across a virtual list.
+pub(super) enum GroupFocusOrigin {
+    Mounted(usize),
+    Virtual {
+        row_key: crate::el::virtual_list::RowKey,
+        row_index: usize,
+        has_highlight: bool,
+        selected: bool,
+    },
+}
+
 impl RuntimeCore {
     /// Handles focus-group navigation (`Arrow`, `Home`, `End`, `PageUp`/`PageDown`, and
     /// type-select with `El::virtual_row_labels`) when focus group `g` wraps a single live
@@ -61,6 +72,21 @@ impl RuntimeCore {
         physical_key: Option<crate::PhysicalKeyCode>,
         tx: &mut Tx,
     ) -> Option<FocusKeyOutcome> {
+        self.virtual_focus_group_key_from(app, ev, shown, GroupFocusOrigin::Mounted(focused), g, items, physical_key, tx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn virtual_focus_group_key_from(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        shown: bool,
+        origin: GroupFocusOrigin,
+        g: usize,
+        items: &[usize],
+        physical_key: Option<crate::PhysicalKeyCode>,
+        tx: &mut Tx,
+    ) -> Option<FocusKeyOutcome> {
         let outcome = |cb: bool| if cb { FocusKeyOutcome::Handled } else { FocusKeyOutcome::Local };
         let (vl, list_path) = self.group_virtual_list(g, items)?;
         let (len, row_labels, cur_row) = {
@@ -69,10 +95,26 @@ impl RuntimeCore {
             if len == 0 {
                 return None;
             }
-            let cur_row = (focused != g)
-                .then(|| self.virtual_row_of_node(vl, v, focused))
-                .flatten();
+            let cur_row = match &origin {
+                GroupFocusOrigin::Mounted(focused) => (*focused != g)
+                    .then(|| self.virtual_row_of_node(vl, v, *focused))
+                    .flatten(),
+                GroupFocusOrigin::Virtual { row_key, row_index, .. } => {
+                    v.index_of(row_key.as_str()).or(Some((*row_index).min(len - 1)))
+                }
+            };
             (len, v.row_labels.clone(), cur_row)
+        };
+        let mounted_focused = match &origin {
+            GroupFocusOrigin::Mounted(f) => Some(*f),
+            GroupFocusOrigin::Virtual { .. } => None,
+        };
+        let (has_highlight, is_selected) = match &origin {
+            GroupFocusOrigin::Mounted(f) => {
+                let n = self.tree.node(*f);
+                (n.focus.highlight.is_some(), n.focus.selected)
+            }
+            GroupFocusOrigin::Virtual { has_highlight, selected, .. } => (*has_highlight, *selected),
         };
         let has_move_cb = self.tree.node(g).focus.on_group_move.is_some();
         let prev_focus = has_move_cb.then(|| self.kbd.focus.owned()).flatten();
@@ -123,6 +165,7 @@ impl RuntimeCore {
                     .and_then(|rk| self.mounted_row_group_items(&group_path, &list_path, &rk))
                     .is_some_and(|(a, b)| a != b);
                 if multi_in_row
+                    && let Some(focused) = mounted_focused
                     && let Some(pos) = items.iter().position(|&j| j == focused)
                 {
                     let paged = self.page_item(items, pos, down);
@@ -164,74 +207,62 @@ impl RuntimeCore {
                     (target, true, -1, true)
                 }
             }
-            (Some(_), _) if self.tree.node(focused).focus.highlight.is_some() && !shown => {
-                if backward && !self.tree.node(focused).focus.selected && !wrap_disabled {
+            (Some(row), _) if has_highlight && !shown => {
+                if backward && !is_selected && !wrap_disabled {
                     (len - 1, true, -1, clamped)
-                } else {
+                } else if let Some(focused) = mounted_focused {
                     let cb = self.focus_group_item(
-                        app,
-                        &group_path,
-                        &list_path,
-                        prev_focus.as_deref(),
-                        focused,
-                        physical_key,
-                        tx,
+                        app, &group_path, &list_path, prev_focus.as_deref(), focused, physical_key, tx,
                     );
                     return Some(outcome(cb));
+                } else {
+                    (row, false, 1, clamped)
                 }
             }
             (Some(row), _) => {
-                let row_key = self
-                    .commit
-                    .virtuals
-                    .get(&list_path)
-                    .and_then(|v| v.keys.get(row).map(|k| k.as_str().to_owned()));
-                if let Some(rk) = row_key.as_deref()
-                    && let Some(sibling) = self.sibling_in_mounted_row(&group_path, &list_path, rk, focused, forward)
-                {
-                    let cb = self.focus_group_item(
-                        app,
-                        &group_path,
-                        &list_path,
-                        prev_focus.as_deref(),
-                        sibling,
-                        physical_key,
-                        tx,
-                    );
-                    return Some(outcome(cb));
+                if let Some(focused) = mounted_focused {
+                    let row_key = self
+                        .commit
+                        .virtuals
+                        .get(&list_path)
+                        .and_then(|v| v.keys.get(row).map(|k| k.as_str().to_owned()));
+                    if let Some(rk) = row_key.as_deref()
+                        && let Some(sibling) = self.sibling_in_mounted_row(&group_path, &list_path, rk, focused, forward)
+                    {
+                        let cb = self.focus_group_item(
+                            app, &group_path, &list_path, prev_focus.as_deref(), sibling, physical_key, tx,
+                        );
+                        return Some(outcome(cb));
+                    }
                 }
                 if backward {
                     if row == 0 {
                         if clamped {
-                            let cb = self.focus_group_item(
-                                app,
-                                &group_path,
-                                &list_path,
-                                prev_focus.as_deref(),
-                                focused,
-                                physical_key,
-                                tx,
-                            );
-                            return Some(outcome(cb));
+                            if let Some(focused) = mounted_focused {
+                                let cb = self.focus_group_item(
+                                    app, &group_path, &list_path, prev_focus.as_deref(), focused, physical_key, tx,
+                                );
+                                return Some(outcome(cb));
+                            }
+                            (0, false, 1, true)
+                        } else {
+                            (len - 1, true, -1, clamped)
                         }
-                        (len - 1, true, -1, clamped)
                     } else {
                         (row - 1, true, -1, clamped)
                     }
                 } else if row + 1 >= len {
                     if clamped {
-                        let cb = self.focus_group_item(
-                            app,
-                            &group_path,
-                            &list_path,
-                            prev_focus.as_deref(),
-                            focused,
-                            physical_key,
-                            tx,
-                        );
-                        return Some(outcome(cb));
+                        if let Some(focused) = mounted_focused {
+                            let cb = self.focus_group_item(
+                                app, &group_path, &list_path, prev_focus.as_deref(), focused, physical_key, tx,
+                            );
+                            return Some(outcome(cb));
+                        }
+                        (len - 1, true, -1, true)
+                    } else {
+                        (0, false, 1, clamped)
                     }
-                    (0, false, 1, clamped)
                 } else {
                     (row + 1, false, 1, clamped)
                 }

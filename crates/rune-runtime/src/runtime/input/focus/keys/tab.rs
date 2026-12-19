@@ -246,21 +246,31 @@ impl RuntimeCore {
             }
             return FocusKeyOutcome::Ignored;
         }
-        let current = order
+        let mut current = order
             .iter()
             .position(|&i| self.kbd.focus.is(&self.tree.node(i).path));
+        let mut virtual_key = None;
+        if current.is_none() {
+            match self.virtual_tab_anchor(&order, None) {
+                Ok(pos) => current = Some(pos),
+                Err(key) => virtual_key = key,
+            }
+        }
         // With nothing focused, Tab goes on from where focus was or the pointer pressed last;
         // from an element outside the Tab order (`tab_index(-1)`, a region a request focused),
         // it goes on from that element's place, as a browser's does.
-        let from = self
-            .kbd
-            .focus
-            .tab_start()
-            .filter(|_| self.commit.defaults.web_focus)
-            .and_then(|p| self.tree.find_path(p, |_| true))
-            .or_else(|| self.focused_index().filter(|_| current.is_none()));
-        let next = match (current, from) {
-            (Some(i), _) if shift => {
+        let from = if virtual_key.is_some() {
+            None
+        } else {
+            self.kbd
+                .focus
+                .tab_start()
+                .filter(|_| self.commit.defaults.web_focus)
+                .and_then(|p| self.tree.find_path(p, |_| true))
+                .or_else(|| self.focused_index().filter(|_| current.is_none()))
+        };
+        let next = match (current, from, virtual_key) {
+            (Some(i), _, _) if shift => {
                 if i == 0 {
                     if exit_at_boundary {
                         None
@@ -271,7 +281,7 @@ impl RuntimeCore {
                     Some(i - 1)
                 }
             }
-            (Some(i), _) => {
+            (Some(i), _, _) => {
                 if i + 1 >= order.len() {
                     if exit_at_boundary {
                         None
@@ -282,7 +292,7 @@ impl RuntimeCore {
                     Some(i + 1)
                 }
             }
-            (None, Some(k)) if shift => {
+            (None, Some(k), _) if shift => {
                 let key = tab_sort_key(&self.tree.nodes, k);
                 match order
                     .iter()
@@ -293,7 +303,7 @@ impl RuntimeCore {
                     None => Some(order.len() - 1),
                 }
             }
-            (None, Some(k)) => {
+            (None, Some(k), _) => {
                 let key = tab_sort_key(&self.tree.nodes, k);
                 match order
                     .iter()
@@ -304,8 +314,24 @@ impl RuntimeCore {
                     None => Some(0),
                 }
             }
-            (None, None) if shift => Some(order.len() - 1),
-            (None, None) => Some(0),
+            (None, None, Some(key)) if shift => match order
+                .iter()
+                .rposition(|&j| tab_sort_key(&self.tree.nodes, j) < key)
+            {
+                Some(pos) => Some(pos),
+                None if exit_at_boundary => None,
+                None => Some(order.len() - 1),
+            },
+            (None, None, Some(key)) => match order
+                .iter()
+                .position(|&j| tab_sort_key(&self.tree.nodes, j) >= key)
+            {
+                Some(pos) => Some(pos),
+                None if exit_at_boundary => None,
+                None => Some(0),
+            },
+            (None, None, None) if shift => Some(order.len() - 1),
+            (None, None, None) => Some(0),
         };
         let Some(next) = next else {
             let exit = if shift {
@@ -320,7 +346,8 @@ impl RuntimeCore {
             };
         };
         let target = if self.commit.defaults.tab_into_view {
-            self.tab_into_view(&order, next, current.map(|c| order[c]).or(from), shift, &tab_ctx)
+            let from_view = current.map(|c| order[c]).or(from).or_else(|| self.active_virtual_focus_host());
+            self.tab_into_view(&order, next, from_view, shift, &tab_ctx)
         } else {
             order[next]
         };

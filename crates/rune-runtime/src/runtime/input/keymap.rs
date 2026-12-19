@@ -361,6 +361,9 @@ impl RuntimeCore {
         }
         if let Some(i) = self.focused_index().filter(|&i| i < len) {
             (self.allowed(i) && !self.subtree_exiting(i)).then_some(i)
+        } else if self.active_virtual_focus().is_some() {
+            self.active_virtual_focus_host()
+                .filter(|&vl| vl < len && self.allowed(vl) && !self.subtree_exiting(vl))
         } else if self.focused_input().is_some() {
             self.kbd.focus.path().and_then(|path| {
                 std::iter::successors(

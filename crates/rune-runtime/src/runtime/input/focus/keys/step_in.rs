@@ -189,14 +189,21 @@ impl RuntimeCore {
             return rescue_lost_modal(self, app);
         }
 
-        let current = order
+        let mut current = order
             .iter()
             .position(|&i| self.kbd.focus.is(&self.tree.node(i).path));
+        let mut virtual_key = None;
+        if current.is_none() {
+            match self.virtual_tab_anchor(&order, Some(scope)) {
+                Ok(pos) => current = Some(pos),
+                Err(key) => virtual_key = key,
+            }
+        }
 
         // When focus sits on a `tab_index(-1)` strict descendant of `scope` (or was just lost
         // from one in the same commit, e.g. control became disabled), step from its Tab sort
         // position inside `scope` without jumping back to the start or double-stepping.
-        let strict_from = if current.is_some() {
+        let strict_from = if current.is_some() || virtual_key.is_some() {
             None
         } else {
             focused
@@ -210,30 +217,36 @@ impl RuntimeCore {
                 })
         };
 
-        let next = match (current, strict_from) {
-            (Some(i), _) if backward => i.checked_sub(1),
-            (Some(i), _) => (i + 1 < order.len()).then_some(i + 1),
-            (None, Some(k)) if backward => {
+        let next = match (current, strict_from, virtual_key) {
+            (Some(i), _, _) if backward => i.checked_sub(1),
+            (Some(i), _, _) => (i + 1 < order.len()).then_some(i + 1),
+            (None, Some(k), _) if backward => {
                 let key = tab_sort_key(&self.tree.nodes, k);
                 order
                     .iter()
                     .rposition(|&j| tab_sort_key(&self.tree.nodes, j) < key)
             }
-            (None, Some(k)) => {
+            (None, Some(k), _) => {
                 let key = tab_sort_key(&self.tree.nodes, k);
                 order
                     .iter()
                     .position(|&j| tab_sort_key(&self.tree.nodes, j) > key)
             }
-            (None, None) if backward => Some(order.len() - 1),
-            (None, None) => Some(0),
+            (None, None, Some(key)) if backward => order
+                .iter()
+                .rposition(|&j| tab_sort_key(&self.tree.nodes, j) < key),
+            (None, None, Some(key)) => order
+                .iter()
+                .position(|&j| tab_sort_key(&self.tree.nodes, j) >= key),
+            (None, None, None) if backward => Some(order.len() - 1),
+            (None, None, None) => Some(0),
         };
         let Some(next) = next else {
             return rescue_lost_modal(self, app);
         };
 
         let target = if self.commit.defaults.tab_into_view {
-            let from_view = current.map(|c| order[c]).or(strict_from);
+            let from_view = current.map(|c| order[c]).or(strict_from).or_else(|| self.active_virtual_focus_host());
             self.tab_into_view(&order, next, from_view, backward, &tab_ctx)
         } else {
             order[next]

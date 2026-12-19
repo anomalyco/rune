@@ -113,7 +113,7 @@ impl RuntimeCore {
         let scroll_requests = scroll::requests::Requests::default();
         let mut resize_proportions = measure::ResizeProportions::default();
         let mut touch_scroll = None;
-        let (mut virtual_culled, mut virtual_inputs, mut stats, mut key_diagnostics) = (HashSet::default(), HashMap::default(), FrameStats::default(), crate::input::key_diagnostics::KeyDiagnostics::non_strict());
+        let (mut virtual_culled, mut virtual_inputs, mut virtual_focus, mut stats, mut key_diagnostics) = (HashSet::default(), HashMap::default(), None, FrameStats::default(), crate::input::key_diagnostics::KeyDiagnostics::non_strict());
         let mut released_layouts = Vec::new();
         let mut departing_glides = crate::runtime::motion::tracks::DepartingGlides::default();
         let mut panic = panic_recovery::PanicRecovery::default();
@@ -182,6 +182,7 @@ impl RuntimeCore {
             retained: &mut retained,
             virtual_culled: &mut virtual_culled,
             virtual_inputs: &mut virtual_inputs,
+            virtual_focus: &mut virtual_focus,
             stats: &mut stats,
             key_diagnostics: &mut key_diagnostics,
             portal_warnings: None,

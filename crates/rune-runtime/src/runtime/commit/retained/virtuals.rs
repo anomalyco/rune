@@ -19,6 +19,7 @@ struct VirtualSpliceCheckpointInner {
     saved_touch_scroll: Option<scroll_touch::TouchScroll>,
     saved_resize_proportions: measure::ResizeProportions,
     saved_virtual_inputs: Vec<(String, Box<InputSpec>)>,
+    saved_virtual_focus: Option<Box<crate::runtime::input::focus::virtual_focus::VirtualFocus>>,
     saved_virtual_culled: HashSet<String>,
 }
 
@@ -87,6 +88,7 @@ impl VirtualSpliceCheckpointInner {
         touch_scroll: &mut Option<scroll_touch::TouchScroll>,
         resize_proportions: &mut measure::ResizeProportions,
         virtual_inputs: &mut HashMap<String, Box<InputSpec>>,
+        virtual_focus: &mut Option<Box<crate::runtime::input::focus::virtual_focus::VirtualFocus>>,
         virtual_culled: &mut HashSet<String>,
     ) {
         let dirty_prefixes = &self.dirty_prefixes;
@@ -114,6 +116,12 @@ impl VirtualSpliceCheckpointInner {
         virtual_inputs.retain(|path, _| !is_dirty(path));
         for (path, input) in self.saved_virtual_inputs {
             virtual_inputs.insert(path, input);
+        }
+        if virtual_focus.as_deref().is_some_and(|vf| is_dirty(&vf.path)) {
+            *virtual_focus = None;
+        }
+        if let Some(vf) = self.saved_virtual_focus {
+            *virtual_focus = Some(vf);
         }
         *virtual_culled = self.saved_virtual_culled;
     }
@@ -148,6 +156,11 @@ impl VirtualSpliceCheckpoint {
             .filter(|(p, _)| is_dirty(p))
             .map(|(p, inp)| (p.clone(), inp.clone()))
             .collect();
+        let saved_virtual_focus = m
+            .virtual_focus
+            .as_ref()
+            .filter(|vf| is_dirty(&vf.path))
+            .cloned();
 
         Self(Some(VirtualSpliceCheckpointInner {
             dirty_prefixes,
@@ -158,6 +171,7 @@ impl VirtualSpliceCheckpoint {
             saved_touch_scroll: *m.touch_scroll,
             saved_resize_proportions: m.resize_proportions.clone(),
             saved_virtual_inputs,
+            saved_virtual_focus,
             saved_virtual_culled: m.virtual_culled.clone(),
         }))
     }
@@ -220,6 +234,7 @@ impl VirtualSpliceCheckpoint {
         touch_scroll: &mut Option<scroll_touch::TouchScroll>,
         resize_proportions: &mut measure::ResizeProportions,
         virtual_inputs: &mut HashMap<String, Box<InputSpec>>,
+        virtual_focus: &mut Option<Box<crate::runtime::input::focus::virtual_focus::VirtualFocus>>,
         virtual_culled: &mut HashSet<String>,
     ) {
         if !retained_region_active() {
@@ -234,6 +249,7 @@ impl VirtualSpliceCheckpoint {
                 touch_scroll,
                 resize_proportions,
                 virtual_inputs,
+                virtual_focus,
                 virtual_culled,
             );
         }
@@ -249,6 +265,7 @@ impl VirtualSpliceCheckpoint {
             m.touch_scroll,
             m.resize_proportions,
             m.virtual_inputs,
+            m.virtual_focus,
             m.virtual_culled,
         );
         m.windowed.clear();
@@ -486,6 +503,10 @@ impl Measurement<'_> {
                 .virtual_inputs
                 .keys()
                 .any(|p| path_eq_or_under(p, &plan.path))
+                || self
+                    .virtual_focus
+                    .as_deref()
+                    .is_some_and(|vf| path_eq_or_under(&vf.path, &plan.path))
             {
                 result = Err(RetainedFallbackReason::FocusOrIme);
                 break;

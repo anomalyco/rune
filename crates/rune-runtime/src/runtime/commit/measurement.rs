@@ -2,6 +2,38 @@
 //! [`RuntimeCore`] for one measure pass.
 use super::*;
 
+/// Drag-read state captured during a view build (`Cx::is_app_dragging` / `Cx::active_app_drag`).
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)] pub struct AppDragCommitRead {
+    #[doc(hidden)] pub mask: u8,
+    #[doc(hidden)] pub drag: Option<(crate::AppDragId, Option<[f32; 2]>)>,
+}
+
+/// Whether the next commit lands running motion, and whether it also re-pins scrolled-up
+/// `stick_bottom` viewports.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub enum PendingSettle {
+    #[default]
+    None,
+    /// Window uncover, unhide or restore: land motion without re-pinning scrolled-up viewports.
+    KeepScroll,
+    /// Explicit `Runtime::settle_all`: land motion and pin stick-to-bottom viewports.
+    PinBottom,
+}
+
+/// The tree nodes whose nearest focusable ancestor-or-self draws a custom focus ring, cached
+/// for [`RuntimeCore::forced_default_ring`]: rebuilt when the tree's nodes change (commit,
+/// compaction or replacement), so a paint answers in O(1) per painted control instead of
+/// scanning every node for each of them.
+#[derive(Default)]
+#[doc(hidden)] pub struct RingOwners {
+    /// Commit, node generation, count and buffer: what the table's indices describe. A paint
+    /// frame bumps neither, so a 120 Hz scroll or animation never rebuilds it.
+    #[doc(hidden)] pub stamp: Option<(u64, u64, usize, usize)>,
+    #[doc(hidden)] pub owners: Vec<bool>,
+}
+
 /// Measurement-local anchored scroll target recorded by a single admitted parked virtual-list
 /// probe this pass, consulted read-only by Pass-1 `measure_virtuals` before `apply` inserts
 /// `ScrollState` and `scroll_to_offsets` lands the jump (never mutating live `scrolls`).
@@ -128,6 +160,7 @@ use super::*;
     #[doc(hidden)] pub retained: &'a mut crate::memo::retained::RetainedRegistry,
     #[doc(hidden)] pub virtual_culled: &'a mut HashSet<String>,
     #[doc(hidden)] pub virtual_inputs: &'a mut HashMap<String, Box<InputSpec>>,
+    #[doc(hidden)] pub virtual_focus: &'a mut Option<Box<crate::runtime::input::focus::virtual_focus::VirtualFocus>>,
     #[doc(hidden)] pub stats: &'a mut FrameStats,
     #[doc(hidden)] pub key_diagnostics: &'a mut crate::input::key_diagnostics::KeyDiagnostics,
     #[doc(hidden)] pub portal_warnings: Option<&'a mut portal::PortalWarnings>,
@@ -318,6 +351,7 @@ impl CommitState {
                 touch_scroll,
                 &mut self.resize_proportions,
                 &mut self.virtual_inputs,
+                &mut self.virtual_focus,
                 &mut self.virtual_culled,
             );
         }

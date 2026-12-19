@@ -1,31 +1,7 @@
 //! Build entering virtual rows and apply an admitted remount plan to the layout tree.
 
-use super::emit::EmitCtx;
+use super::emit::{EmitCtx, build_indexed_row};
 use super::*;
-
-fn build_indexed_row(
-    rows: &crate::el::virtual_rows::RowSource,
-    state: crate::states::StatesRef<'_>,
-    path: &str,
-    key: &str,
-    i: usize,
-    enclosing_region: Option<u64>,
-    key_diagnostics: &mut crate::input::key_diagnostics::KeyDiagnostics,
-) -> El {
-    let tag = crate::memo::virtual_row_tag(path, key);
-    let build_row = || crate::memo::in_virtual_row(tag, || rows.build_row(state, i));
-    let mut row = match enclosing_region {
-        Some(region_id) => crate::memo::in_retained_region(region_id, build_row),
-        None => build_row(),
-    }
-    .key(key.to_owned());
-    if crate::input::key_diagnostics::clean(&row) {
-        return row;
-    }
-    let duplicates = crate::input::key_diagnostics::repair_at(&mut row, &format!("{path}/{key}"));
-    key_diagnostics.record_duplicates(duplicates);
-    row
-}
 
 /// Restores authored unclamped styles for previously clamped `anchored_fit` overlays (reindexed
 /// through `old_to_new`) before a full-root remount `solve()` so `fit_anchored` re-evaluates them
@@ -403,6 +379,15 @@ impl Measurement<'_> {
                         if let Some(i) = plan.focused {
                             let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, enclosing, self.key_diagnostics);
                             measure::collect_virtual_inputs(&row, &plan.path, i, plan.inert, plan.in_secure, self.virtual_inputs);
+                            if let Some(fp) = self.focused {
+                                let list_node = &self.nodes[plan.old_list_idx];
+                                let ctx = crate::runtime::input::focus::virtual_focus::CollectVirtualFocusCtx {
+                                    list_path: &plan.path, row_index: i, focused_path: fp, inert: plan.inert,
+                                    disabled: list_node.focus.disabled || crate::runtime::input::focus::ancestor_disabled(self.nodes, plan.old_list_idx),
+                                    in_secure: plan.in_secure, flow: list_node.flow(),
+                                };
+                                measure::collect_virtual_focus(&row, &v.keys[i], &ctx, self.virtual_focus);
+                            }
                             if plan.pinned.contains(&i) {
                                 let before = v.selection.pins.texts().len();
                                 selectable::virtual_selection::collect_row_into_pins_with_state(

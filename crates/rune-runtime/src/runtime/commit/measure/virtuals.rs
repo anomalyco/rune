@@ -9,7 +9,7 @@ use super::*;
 #[doc(hidden)] pub mod window;
 
 #[doc(hidden)] pub use scroll_ctx::ScrollCtx;
-#[doc(hidden)] pub use scroll_ctx::collect_virtual_inputs;
+#[doc(hidden)] pub use scroll_ctx::{collect_virtual_focus, collect_virtual_inputs, fixed_uniform_cell_height};
 use scroll_ctx::{AxisScrollCtx, HintedIter, OwnedAxisScrollCtx, WindowedList, windowed_lists};
 
 rune_core::tls::thread_local! {
@@ -20,33 +20,6 @@ rune_core::tls::thread_local! {
 
 #[inline]
 #[doc(hidden)] pub fn set_uniform_grid_cell_h(hint: Option<(NodeId, u64, u32)>) { UNIFORM_GRID_CELL_H.set(hint); }
-#[inline]
-fn cold_blocks_fixed_height(c: &crate::el::ElCold) -> bool {
-    c.memo.is_some() || c.input.is_some() || c.rare.get().is_some_and(|r| {
-        r.above.is_some() || r.portal.is_some() || r.span_y_of.is_some() || r.aspect_fit != 0.0
-            || r.ride_bottom.is_some() || r.growth.is_some() || r.sticky.is_some() || !r.live.is_empty()
-            || r.virtual_rows.is_some() || r.virtual_items.is_some() || r.on_path.is_some() || r.matched.is_some()
-    })
-}
-
-#[inline]
-#[doc(hidden)] pub fn fixed_uniform_cell_height(row: &El) -> Option<f32> {
-    use rune_layout::prelude::{BoxSizing, CompactLength, Display};
-    let len = |r: CompactLength| (r.tag() == CompactLength::LENGTH_TAG).then(|| r.value()).filter(|&v| v >= 0.0 && !v.is_sign_negative() && v.is_finite());
-    if row.text.is_some() || row.vis.cold.get().is_some_and(|v| v.border_layout) || row.cold.get().is_some_and(cold_blocks_fixed_height) { return None; }
-    let s = &row.style;
-    if s.display() == Display::None || s.position().is_out_of_flow() || s.box_sizing() != BoxSizing::BorderBox
-        || s.aspect_ratio().is_some() || s.is_replaced() || s.is_compressible_replaced()
-        || !s.min_size().height.is_auto() || !s.max_size().height.is_auto()
-    { return None; }
-    let m = s.margin();
-    if len(m.top.into_raw()) != Some(0.0) || len(m.bottom.into_raw()) != Some(0.0) { return None; }
-    let h = len(s.size().height.into_raw())?;
-    let (p, b) = (s.padding(), s.border());
-    let pb_h = len(p.top.into_raw())? + len(b.top.into_raw())? + len(p.bottom.into_raw())? + len(b.bottom.into_raw())?;
-    (h >= pb_h).then_some(h)
-}
-
 impl Measurement<'_> {
     /// Finishes all row measurements before scene/growth mutation. Newly measured estimates
     /// above the viewport adjust the scroll offset by exactly the same amount.
@@ -181,7 +154,7 @@ impl Measurement<'_> {
                 el.style.set_pad_top(w.pad_start);
                 el.style.set_pad_bottom(w.pad_end);
             }
-            self.populate_virtual_children(el, &path, source, inert, disabled, selection_off, freeze_while_selected, in_secure, group);
+            self.populate_virtual_children(el, &path, source, inert, disabled, selection_off, freeze_while_selected, in_secure, group, flow);
             if let Some(id) = record_list_id {
                 el.cold_mut().virtual_flat = crate::el::VirtualFlat::Record(id);
             }
@@ -323,7 +296,7 @@ impl Measurement<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn populate_virtual_children(&mut self, el: &mut El, path: &str, source: Option<Rc<crate::el::virtual_rows::RowSource>>, inert: bool, disabled: bool, selection_off: bool, freeze_while_selected: bool, in_secure: bool, group: Option<&str>) {
+    #[doc(hidden)] pub fn populate_virtual_children(&mut self, el: &mut El, path: &str, source: Option<Rc<crate::el::virtual_rows::RowSource>>, inert: bool, disabled: bool, selection_off: bool, freeze_while_selected: bool, in_secure: bool, group: Option<&str>, flow: crate::el::Flow) {
         let state = self.app.states_ref();
         let frozen_texts = self.frozen_texts;
         let enclosing_region = self.retained.enclosing_id(path);
@@ -391,6 +364,10 @@ impl Measurement<'_> {
                     if let Some(i) = focused {
                         let row = build(i, v.keys[i].as_str());
                         collect_virtual_inputs(&row, path, i, inert || disabled, in_secure, self.virtual_inputs);
+                        if let Some(fp) = self.focused {
+                            let ctx = crate::runtime::input::focus::virtual_focus::CollectVirtualFocusCtx { list_path: path, row_index: i, focused_path: fp, inert, disabled, in_secure, flow };
+                            collect_virtual_focus(&row, &v.keys[i], &ctx, self.virtual_focus);
+                        }
                         if pinned.contains(&i) {
                             collect_offscreen_pin(&mut v.selection.pins, &row, path, &v.keys[i], i, list_group.as_deref(), inert, selection_off, freeze_while_selected, in_secure, frozen_texts, state);
                         }
@@ -476,6 +453,7 @@ impl Measurement<'_> {
                 v.range.end.min(prev_len).saturating_sub(v.range.start.min(prev_len))
                     + v.pinned_headers.as_slice().iter().filter(|&&h| h < prev_len && !v.range.contains(&h)).count()
             };
+            let focused_in_list = self.focused.filter(|f| f.strip_prefix(path).is_some_and(|r| r.starts_with('/')));
             let mut row_flags = ElFlags::default();
             crate::el::pool::extend_children(
                 &mut el.children,
@@ -484,6 +462,10 @@ impl Measurement<'_> {
                     iter: prev_children.drain(..).enumerate().filter_map(|(i, mut child)| {
                         if !v.is_mounted(i) {
                             collect_virtual_inputs(&child, path, i, inert || disabled, in_secure, self.virtual_inputs);
+                            if let Some(fp) = focused_in_list && self.virtual_focus.is_none() && v.focused_row.as_deref().is_none_or(|fk| v.keys[i].as_str() == fk) {
+                                let ctx = crate::runtime::input::focus::virtual_focus::CollectVirtualFocusCtx { list_path: path, row_index: i, focused_path: fp, inert, disabled, in_secure, flow };
+                                collect_virtual_focus(&child, &v.keys[i], &ctx, self.virtual_focus);
+                            }
                             if pinned.contains(&i) {
                                 collect_offscreen_pin(&mut v.selection.pins, &child, path, &v.keys[i], i, list_group.as_deref(), inert, selection_off, freeze_while_selected, in_secure, frozen_texts, state);
                             }

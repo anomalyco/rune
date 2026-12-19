@@ -382,7 +382,7 @@ impl RuntimeCore {
     /// Innermost active modal layer containing the current focus, if any.
     #[inline]
     #[doc(hidden)] pub fn focused_modal_layer(&self) -> Option<usize> {
-        self.focused_index().and_then(|f| self.modal_containing(f))
+        self.focused_or_virtual_host_index().and_then(|f| self.modal_containing(f))
     }
 
     /// Innermost active scoped modal whose host (or own subtree, when portaled) encloses
@@ -426,7 +426,7 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn modal_tab_scope(&self) -> Option<usize> {
         self.focused_modal_layer()
-            .or_else(|| self.focused_index().and_then(|f| self.exempt_scoped_modal(f)))
+            .or_else(|| self.focused_or_virtual_host_index().and_then(|f| self.exempt_scoped_modal(f)))
             .or_else(|| self.window_modal())
     }
 
@@ -435,7 +435,7 @@ impl RuntimeCore {
     /// modal when nothing is focused.
     #[inline]
     #[doc(hidden)] pub fn escape_modal(&self) -> Option<usize> {
-        if self.focused_index().is_some() {
+        if self.focused_or_virtual_host_index().is_some() {
             self.focused_modal_layer().or_else(|| self.window_modal())
         } else {
             let len = self.tree.nodes.len();

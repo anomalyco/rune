@@ -259,7 +259,7 @@ impl RuntimeCore {
                 let outermost_restore = outermost.and_then(|l| l.restore.clone());
                 let carried_pointer_menu = outermost.is_some_and(|l| l.opened == Opened::PointerMenu);
                 let top_new = *new_layers.last().unwrap();
-                let inside_top = self.focused_index().is_some_and(|j| self.modal_own_member(top_new, j));
+                let inside_top = self.focused_or_virtual_host_index().is_some_and(|j| self.modal_own_member(top_new, j));
                 let carried = outermost_restore
                     .filter(|p| self.node_index(p).is_some_and(|idx| self.can_focus_unblocked(idx)));
                 let fallback = (!inside_top && !returned).then(|| self.kbd.focus.path()).flatten()
@@ -291,7 +291,7 @@ impl RuntimeCore {
                     cb_dirty |= self.modal_step(app, ModalEvent::Opened { path, restore: None, opened });
                 }
                 let top_path = self.tree.node(top_new).path.clone();
-                if !self.focused_index().is_some_and(|j| self.modal_own_member(top_new, j)) {
+                if !self.focused_or_virtual_host_index().is_some_and(|j| self.modal_own_member(top_new, j)) {
                     cb_dirty |= self.modal_step(app, ModalEvent::FocusOutside { path: top_path });
                 }
                 return cb_dirty;
@@ -319,7 +319,7 @@ impl RuntimeCore {
             None => return cb_dirty,
         };
         let has_deeper_lost_scoped = self.kbd.pending_focus_step.is_none()
-            && self.focused_index().is_none()
+            && self.focused_or_virtual_host_index().is_none()
             && self.kbd.focus_before_commit.as_deref().is_some_and(|p| {
                 layers.iter().any(|&(idx, sc)| {
                     sc && self.tree.get_node(idx).is_some_and(|n| {
@@ -333,7 +333,7 @@ impl RuntimeCore {
             let Some(node) = self.tree.get_node(i) else { continue };
             let path = node.path.clone();
             let was_new = !self.kbd.modal_holds(&path);
-            let inside = self.focused_index().is_some_and(|j| self.modal_own_member(i, j));
+            let inside = self.focused_or_virtual_host_index().is_some_and(|j| self.modal_own_member(i, j));
             if was_new {
                 // A field in the modal that asked for focus took it earlier in this commit, or a
                 // closing menu handed focus back to its trigger as its pick opened this modal
@@ -351,10 +351,10 @@ impl RuntimeCore {
                     cb_dirty |= self.modal_step(app, ModalEvent::FocusOutside { path });
                 }
             } else if !scoped {
-                let defer_step = self.kbd.pending_focus_step.is_some() && self.focused_index().is_none();
+                let defer_step = self.kbd.pending_focus_step.is_some() && self.focused_or_virtual_host_index().is_none();
                 if !defer_step
                     && !has_deeper_lost_scoped
-                    && !self.focused_index().is_some_and(|j| self.allowed(j))
+                    && !self.focused_or_virtual_host_index().is_some_and(|j| self.allowed(j))
                 {
                     cb_dirty |= self.modal_step(app, ModalEvent::FocusOutside { path });
                 }
@@ -362,7 +362,7 @@ impl RuntimeCore {
                 // Scoped modal already open: allow focus to remain on controls outside its host,
                 // but rescue focus if it is on an inert node, blocked by this modal's own host
                 // mask, or if a focused control inside this modal unmounted during the commit.
-                let focused_disallowed = self.focused_index().is_some_and(|j| {
+                let focused_disallowed = self.focused_or_virtual_host_index().is_some_and(|j| {
                     !self.allowed(j)
                         && (self.tree.get_node(j).is_some_and(|n| n.inert())
                             || self.kbd.modal_scope.as_ref().is_some_and(|scope| {
@@ -374,7 +374,7 @@ impl RuntimeCore {
                             }))
                 });
                 let lost_inside = self.kbd.pending_focus_step.is_none()
-                    && self.focused_index().is_none()
+                    && self.focused_or_virtual_host_index().is_none()
                     && self.kbd.focus_before_commit.as_deref().is_some_and(|p| {
                         p.strip_prefix(path.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
                     });

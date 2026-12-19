@@ -98,37 +98,7 @@ macro_rules! measurement {
 #[doc(hidden)] pub mod watch;
 #[doc(hidden)] pub mod why;
 
-/// Drag-read state captured during a view build (`Cx::is_app_dragging` / `Cx::active_app_drag`).
-#[derive(Clone, Copy, Debug)]
-#[doc(hidden)] pub struct AppDragCommitRead {
-    #[doc(hidden)] pub mask: u8,
-    #[doc(hidden)] pub drag: Option<(crate::AppDragId, Option<[f32; 2]>)>,
-}
-
-/// Whether the next commit lands running motion, and whether it also re-pins scrolled-up
-/// `stick_bottom` viewports.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[doc(hidden)] pub enum PendingSettle {
-    #[default]
-    None,
-    /// Window uncover, unhide or restore: land motion without re-pinning scrolled-up viewports.
-    KeepScroll,
-    /// Explicit `Runtime::settle_all`: land motion and pin stick-to-bottom viewports.
-    PinBottom,
-}
-
-/// The tree nodes whose nearest focusable ancestor-or-self draws a custom focus ring, cached
-/// for [`RuntimeCore::forced_default_ring`]: rebuilt when the tree's nodes change (commit,
-/// compaction or replacement), so a paint answers in O(1) per painted control instead of
-/// scanning every node for each of them.
-#[derive(Default)]
-#[doc(hidden)] pub struct RingOwners {
-    /// Commit, node generation, count and buffer: what the table's indices describe. A paint
-    /// frame bumps neither, so a 120 Hz scroll or animation never rebuilds it.
-    #[doc(hidden)] pub stamp: Option<(u64, u64, usize, usize)>,
-    #[doc(hidden)] pub owners: Vec<bool>,
-}
+#[doc(hidden)] pub use measurement::{AppDragCommitRead, PendingSettle, RingOwners};
 
 /// View commit, Taffy layout, memoization, virtual list windows and layout/visibility callback
 /// tracking owned by [`RuntimeCore`]. Ordered hot-first under `#[repr(C)]` so per-frame flags
@@ -189,6 +159,10 @@ macro_rules! measurement {
     #[doc(hidden)] pub virtual_culled: HashSet<String>,
     /// Fresh view accessors for focused text fields omitted by virtualization.
     #[doc(hidden)] pub virtual_inputs: HashMap<String, Box<InputSpec>>,
+    /// Fresh view handlers for a focused non-input control omitted by virtualization.
+    #[doc(hidden)] pub virtual_focus: Option<Box<crate::runtime::input::focus::virtual_focus::VirtualFocus>>,
+    /// Pre-commit snapshot of `virtual_focus` for focus-loss callbacks; cleared before `commit` returns.
+    #[doc(hidden)] pub prev_virtual_focus: Option<Box<crate::runtime::input::focus::virtual_focus::VirtualFocus>>,
     /// Whether an index-built list still fills its overscan, and for how many frames.
     #[doc(hidden)] pub virtual_fill: virtual_fill::Fill,
     #[doc(hidden)] pub resize_proportions: measure::ResizeProportions,
@@ -266,6 +240,8 @@ impl CommitState {
             retained: crate::memo::retained::RetainedRegistry::default(),
             virtual_culled: HashSet::default(),
             virtual_inputs: HashMap::default(),
+            virtual_focus: None,
+            prev_virtual_focus: None,
             virtual_fill: virtual_fill::Fill::default(),
             resize_proportions: measure::ResizeProportions::default(),
             layout_seen: Default::default(),
@@ -481,6 +457,7 @@ impl CommitState {
         self.resize_proportions.rest();
         shrink_set(&mut self.virtual_culled, 16);
         shrink_map(&mut self.virtual_inputs, 16);
+        self.prev_virtual_focus = None;
         self.key_diagnostics.rest();
         self.portal_warnings.rest();
         let fit_cap = (self.reuse.above_fit_styles.len().saturating_mul(2)).max(16);
@@ -610,6 +587,8 @@ impl RuntimeCore {
                 scroll.pin();
             }
         }
+        self.track_focused_rows();
+        self.commit.prev_virtual_focus = self.commit.virtual_focus.clone();
         self.note_drawn_rows();
         self.capture_resize_proportions(tx); self.capture_reflow_caret(tx);
         self.commit.apply_scratch.released_layouts.clear(); self.commit.apply_scratch.departing_glides.clear();
@@ -665,6 +644,8 @@ impl RuntimeCore {
             };
             self.edit.selectable.unfroze_dirty = false;
             self.prepare_keymap_cx();
+            self.track_focused_rows();
+            self.commit.prev_virtual_focus = self.commit.virtual_focus.clone();
             let next_measured = self.measure_commit(app, &follow_tx);
             let next_measured = self.settle_reads_and_focus(app, next_measured, &follow_tx);
             focus_follow_up = self.apply(app, next_measured, &follow_tx) | self.sync_keymap_after_commit();
@@ -692,6 +673,7 @@ impl RuntimeCore {
         #[cfg(debug_assertions)]
         if COMMITS.get() % 16 == 1 { self.a11y_warn_nameless(); }
         if !pruned { self.prune_text_selection(); }
+        self.commit.prev_virtual_focus = None;
         self.flush_pending_panic_hook(app);
         budget.end(self.commit.watch.cause, self.window_key());
     }
@@ -724,6 +706,9 @@ impl RuntimeCore {
                 break;
             }
             self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
+            if self.commit.virtual_focus.is_some() {
+                self.commit.prev_virtual_focus = self.commit.virtual_focus.clone();
+            }
             measured = self.measure(app, tx);
             measured = self.settle_layout_reads(app, measured, tx);
         }

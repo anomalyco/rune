@@ -651,7 +651,7 @@ impl RuntimeCore {
             self.commit.retained.update_env_stamp(env_stamp);
         }
         let step_cb = self.sync_focus_step(app);
-        if self.kbd.modal_scope.is_some() && self.focused_index().is_none() {
+        if self.kbd.modal_scope.is_some() && self.focused_or_virtual_host_index().is_none() {
             modal_cb |= self.sync_modals(app);
         }
         let space_cb = self.sync_armed_space(app);
