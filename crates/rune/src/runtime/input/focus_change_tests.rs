@@ -940,3 +940,53 @@ fn tx_focused_path_disambiguates_shared_leaf_keys_and_matches_lifecycle() {
     rt2.update(|_, tx| p_tb = tx.focused_path().map(str::to_owned));
     assert_eq!(p_tb.as_deref(), Some("#0/toolbar/input"));
 }
+
+#[test]
+fn tx_focus_cache_reuses_rc_and_updates_on_change_link_and_blur() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().key("app").size(240.0, 120.0)
+            .child(el().key("alpha").focusable(true).size(60.0, 20.0))
+            .child(el().key("beta").focusable(true).size(60.0, 20.0))
+            .child(
+                text("docs and info")
+                    .key("body").size(160.0, 20.0).focusable(true)
+                    .link(Link::new(0..4, "docs-link"))
+                    .link(Link::new(9..13, "info-link")),
+            )
+    }
+    let snap = |rt: &mut Runtime<()>| {
+        let mut out = (None, None, None);
+        rt.update(|_, tx| out = (tx.focused.clone(), tx.focused_path.clone(), tx.focused_link.clone()));
+        out
+    };
+    let mut rt = Runtime::new((), view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("alpha", true));
+    rt.frame(1.0 / 60.0);
+    let (f0, p0, l0) = snap(&mut rt);
+    let (f1, p1, l1) = snap(&mut rt);
+    assert_eq!((f0.as_deref(), p0.as_deref(), l0.as_deref()), (Some("alpha"), Some("app/alpha"), None));
+    assert!(Rc::ptr_eq(f0.as_ref().unwrap(), f1.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(p0.as_ref().unwrap(), p1.as_ref().unwrap()));
+    assert!(l1.is_none());
+
+    rt.update(|_, tx| tx.focus("beta", true));
+    rt.frame(1.0 / 60.0);
+    let (fb, pb, lb) = snap(&mut rt);
+    assert_eq!((fb.as_deref(), pb.as_deref(), lb.as_deref()), (Some("beta"), Some("app/beta"), None));
+
+    rt.update(|_, tx| tx.focus("docs-link", true));
+    rt.frame(1.0 / 60.0);
+    let (fl0, pl0, ll0) = snap(&mut rt);
+    assert_eq!((fl0.as_deref(), pl0.as_deref(), ll0.as_deref()), (Some("docs-link"), Some("app/body"), Some("docs-link")));
+    assert!(Rc::ptr_eq(fl0.as_ref().unwrap(), ll0.as_ref().unwrap()));
+    rt.update(|_, tx| tx.focus("info-link", true));
+    rt.frame(1.0 / 60.0);
+    let (fl2, pl2, ll2) = snap(&mut rt);
+    assert_eq!((fl2.as_deref(), pl2.as_deref(), ll2.as_deref()), (Some("info-link"), Some("app/body"), Some("info-link")));
+    assert!(Rc::ptr_eq(pl0.as_ref().unwrap(), pl2.as_ref().unwrap()));
+
+    rt.update(|_, tx| tx.blur());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(snap(&mut rt), (None, None, None));
+}

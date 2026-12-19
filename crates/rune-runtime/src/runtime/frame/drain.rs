@@ -138,9 +138,7 @@ impl RuntimeCore {
         drag_cancelled: &mut bool,
         #[cfg(debug_assertions)] ran_other: &mut bool,
     ) {
-        if queue.is_empty() {
-            return;
-        }
+        if queue.is_empty() { self.recycle_action_queue(queue); return; }
         self.run_action_queue_active(
             app, queue, tx, ran, ran_shared, ran_layout, why, pointer_hover, handler_ran, drag_cancelled,
             #[cfg(debug_assertions)] ran_other,
@@ -648,6 +646,7 @@ impl RuntimeCore {
                 });
             }
         }
+        self.recycle_action_deque(pending_actions);
     }
 
     /// Runs bounded same-frame follow-up `poll <-> handlers` rounds through [`drain_turn`]
@@ -765,7 +764,7 @@ impl RuntimeCore {
                     *c.frame_had_input |= c.rt.frame.queue.has_input();
                     let ended: Vec<_> = c.rt.pointer.drag_ends.borrow_mut().drain(..).collect();
                     let q = order_drag_ends(
-                        std::mem::take(&mut c.rt.frame.queue),
+                        c.rt.take_action_queue(),
                         ended,
                         &mut c.rt.pointer.drags_open,
                     );

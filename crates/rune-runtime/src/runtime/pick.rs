@@ -239,31 +239,40 @@ impl RuntimeCore {
         let (x, y) = self.pointer.pos.filter(|&(x, y)| self.in_viewport(x, y))?;
         let held = self.pointer.hover_held() && !self.pointer.captured();
         let pos = Some((x.to_bits(), y.to_bits()));
-        let basis = crate::runtime::input::capture::HoverBasis {
-            commits: self.commit.commits,
-            commit_gen: self.commit.commit_gen(),
-            nodes_gen: self.tree.nodes_gen(),
-            hit_geom_gen: self.tree.hit_geom_gen,
-            built: self.tree.built,
-            pos,
-            pressing: self.pointer.pressing(),
-            press_inside: self.pointer.press_inside(),
-            secondary_held: self.pointer.secondary_held(),
-            captured: self.pointer.captured_path().map(str::to_owned),
-            held,
-            modal: self.active_modal(),
-        };
+        let commits = self.commit.commits;
+        let commit_gen = self.commit.commit_gen();
+        let nodes_gen = self.tree.nodes_gen();
+        let hit_geom_gen = self.tree.hit_geom_gen;
+        let built = self.tree.built;
+        let pressing = self.pointer.pressing();
+        let press_inside = self.pointer.press_inside();
+        let secondary_held = self.pointer.secondary_held();
+        let captured = self.pointer.captured_path();
+        let modal = self.active_modal();
         {
             let cache = self.pointer.hover_cache.borrow();
-            if cache.basis.as_ref() == Some(&basis) {
+            if let Some(b) = cache.basis.as_ref()
+                && b.commits == commits
+                && b.commit_gen == commit_gen
+                && b.nodes_gen == nodes_gen
+                && b.hit_geom_gen == hit_geom_gen
+                && b.built == built
+                && b.pos == pos
+                && b.pressing == pressing
+                && b.press_inside == press_inside
+                && b.secondary_held == secondary_held
+                && b.held == held
+                && b.modal == modal
+                && b.captured.as_deref() == captured
+            {
                 return cache.snapshot.clone();
             }
         }
-        let snapshot = if held || !self.tree.built {
+        let snapshot = if held || !built {
             let last = self.pointer.hover_cache.borrow().last_built.clone()
                 .filter(|(p, _)| *p == pos)
                 .map(|(_, s)| s);
-            self.live_hover_snapshot(last.as_deref(), !self.tree.built && !held)
+            self.live_hover_snapshot(last.as_deref(), !built && !held)
         } else {
             self.compute_hover_snapshot(x, y)
         }.map(Rc::new);
@@ -272,10 +281,25 @@ impl RuntimeCore {
         {
             cache.recomputes += 1;
         }
-        if self.tree.built && !held {
+        if built && !held {
             cache.last_built = snapshot.clone().map(|s| (pos, s));
         }
-        cache.basis = Some(basis);
+        let basis = cache.basis.get_or_insert_with(Default::default);
+        basis.commits = commits;
+        basis.commit_gen = commit_gen;
+        basis.nodes_gen = nodes_gen;
+        basis.hit_geom_gen = hit_geom_gen;
+        basis.built = built;
+        basis.pos = pos;
+        basis.pressing = pressing;
+        basis.press_inside = press_inside;
+        basis.secondary_held = secondary_held;
+        basis.held = held;
+        basis.modal = modal;
+        match (&mut basis.captured, captured) {
+            (Some(dst), Some(src)) => src.clone_into(dst),
+            (dst, src) => *dst = src.map(str::to_owned),
+        }
         cache.snapshot = snapshot.clone();
         snapshot
     }
@@ -289,13 +313,13 @@ impl RuntimeCore {
     }
 
     fn node_visually_contains(&self, i: usize, x: f32, y: f32) -> bool {
-        !self.subtree_exiting(i)
-            && !self.subtree_unmounted(i)
-            && self.allowed(i)
-            && !self.tree.nodes[i].focus.hover_below
+        !self.tree.nodes[i].focus.hover_below
             && self.paint.drawn.get(i).is_some()
             && self.paint.inh_scratch.get(i).is_some_and(|h| h.opacity > 0.001)
+            && self.allowed(i)
             && self.node_contains(i, x, y)
+            && !self.subtree_exiting(i)
+            && !self.subtree_unmounted(i)
     }
 
     fn hovered_link_at(&self, i: usize, x: f32, y: f32) -> Option<(String, String)> {
@@ -318,48 +342,180 @@ impl RuntimeCore {
         leaves.push(j);
     }
 
-    #[doc(hidden)] pub fn collect_keyed_descendants(&self, root: usize, x: f32, y: f32, paths: &mut Vec<String>) {
+    fn ensure_hover_tree_index(&self, scratch: &mut HoverPickScratch) {
         let nodes = &self.tree.nodes;
-        if root >= nodes.len() { return; }
-        let mut found: Vec<usize> = (0..nodes.len())
-            .rev()
-            .filter(|&j| {
-                j != root
-                    && nodes[j].key.is_some()
-                    && self.node_holds(root, j)
-                    && self.node_visually_contains(j, x, y)
-            })
-            .collect();
-        if found.is_empty() { return; }
-        if found.len() == 1 {
-            paths.push(nodes[found[0]].path.to_string());
+        let present_len = self.commit.memo.present_len.min(nodes.len());
+        let exiting_len = self.scene.exiting().len();
+        let stamp = HoverTreeStamp {
+            runtime_id: self.host.companion.runtime_id(),
+            commits: self.commit.commits,
+            commit_gen: self.commit.commit_gen(),
+            nodes_gen: self.tree.nodes_gen(),
+            nodes_ptr: nodes.as_ptr().addr(),
+            nodes_len: nodes.len(),
+            present_len,
+            exiting_len,
+        };
+        if scratch.trees[0].stamp == Some(stamp) { return; }
+        if scratch.trees[1].stamp == Some(stamp) {
+            scratch.trees.swap(0, 1);
+            return;
+        }
+        if scratch.trees[0].stamp.is_some() {
+            scratch.trees.swap(0, 1);
+        }
+        let live_len = if present_len < nodes.len()
+            && exiting_len > 0
+            && (present_len..nodes.len()).all(|j| self.subtree_exiting(j))
+        {
+            present_len
+        } else {
+            nodes.len()
+        };
+        let entry = &mut scratch.trees[0];
+        let stack = &mut scratch.dfs_stack;
+        entry.keyed.clear();
+        stack.clear();
+        let mut preorder = u32::try_from(live_len).is_ok();
+        entry.subtree_end.clear();
+        if preorder {
+            entry.subtree_end.resize(live_len, 0);
+        }
+        for (i, node) in nodes[..live_len].iter().enumerate() {
+            if node.key.is_some() {
+                entry.keyed.push(i as u32);
+            }
+            if preorder {
+                let parent = node.parent();
+                while stack.last().copied() != parent {
+                    if let Some(closed) = stack.pop() {
+                        entry.subtree_end[closed] = i as u32;
+                    } else {
+                        break;
+                    }
+                }
+                if parent.is_some() && stack.is_empty() {
+                    preorder = false;
+                } else {
+                    stack.push(i);
+                }
+            }
+        }
+        if preorder {
+            let end = live_len as u32;
+            for closed in stack.drain(..) {
+                entry.subtree_end[closed] = end;
+            }
+        } else {
+            stack.clear();
+            entry.subtree_end.clear();
+        }
+        if entry.subtree_end.capacity() > 16_384 && entry.subtree_end.capacity() > entry.subtree_end.len().saturating_mul(4) {
+            entry.subtree_end.shrink_to(entry.subtree_end.len().saturating_mul(2).max(256));
+        }
+        if entry.keyed.capacity() > 16_384 && entry.keyed.capacity() > entry.keyed.len().saturating_mul(4) {
+            entry.keyed.shrink_to(entry.keyed.len().saturating_mul(2).max(256));
+        }
+        if stack.capacity() > 1024 {
+            stack.shrink_to(256);
+        }
+        entry.live_len = live_len;
+        entry.preorder = preorder;
+        entry.stamp = Some(stamp);
+        scratch.sync_gauge();
+    }
+
+    fn finish_keyed_matches(&self, scratch: &mut HoverPickScratch, paths: &mut Vec<String>) {
+        if scratch.found.is_empty() { return; }
+        if scratch.found.len() == 1 {
+            paths.push(self.tree.nodes[scratch.found[0]].path.to_string());
+            scratch.found.clear();
             return;
         }
         let order = self.paint.layer_paint_order();
         if !order.is_empty() {
             let n_nodes = self.tree.nodes.len();
+            let runtime_id = self.host.companion.runtime_id();
+            let layer_order_gen = self.paint.layer_order_gen();
+            let order_ptr = order.as_ptr().addr();
+            let order_len = order.len();
             let mut cache = self.pointer.hover_cache.borrow_mut();
             let rank = &mut cache.rank_scratch;
-            rank.clear();
-            rank.resize(n_nodes, 0);
-            for (pos, &node_i) in order.iter().enumerate() {
-                if let Some(slot) = rank.get_mut(node_i as usize) {
-                    *slot = pos as u32;
+            if rank.len() != n_nodes
+                || !scratch.has_rank_stamp(runtime_id, layer_order_gen, order_ptr, order_len, n_nodes)
+            {
+                rank.clear();
+                rank.resize(n_nodes, 0);
+                for (pos, &node_i) in order.iter().enumerate() {
+                    if let Some(slot) = rank.get_mut(node_i as usize) {
+                        *slot = pos as u32;
+                    }
                 }
+                if rank.capacity() > 16_384 && rank.capacity() > n_nodes.saturating_mul(4) {
+                    rank.shrink_to(n_nodes.saturating_mul(2).max(256));
+                }
+                scratch.set_rank_stamp(runtime_id, layer_order_gen, order_ptr, order_len, n_nodes);
             }
-            rune_core::sort::small_sort_unstable_by(&mut found, |&a, &b| {
+            rune_core::sort::small_sort_unstable_by(&mut scratch.found, |&a, &b| {
                 rank.get(b).copied().unwrap_or(0) < rank.get(a).copied().unwrap_or(0)
             });
-            rank.clear();
-            if rank.capacity() > 16_384 && rank.capacity() > n_nodes.saturating_mul(4) {
-                rank.shrink_to(n_nodes.saturating_mul(2).max(256));
+        }
+        scratch.leaves.clear();
+        for &j in &scratch.found {
+            self.push_hover_leaf_index(&mut scratch.leaves, j);
+        }
+        paths.extend(scratch.leaves.drain(..).map(|j| self.tree.nodes[j].path.to_string()));
+        scratch.found.clear();
+    }
+
+    #[doc(hidden)] pub fn collect_keyed_descendants(&self, root: usize, x: f32, y: f32, paths: &mut Vec<String>) {
+        let nodes = &self.tree.nodes;
+        let n = nodes.len();
+        if root >= n { return; }
+        with_hover_pick_scratch(|scratch| {
+            scratch.found.clear();
+            if n > HOVER_INDEX_MIN_NODES && u32::try_from(n).is_ok() {
+                self.ensure_hover_tree_index(scratch);
+                let (trees, found) = (&scratch.trees, &mut scratch.found);
+                let entry = &trees[0];
+                if root >= entry.live_len { return; }
+                if entry.preorder {
+                    let end = entry.subtree_end[root] as usize;
+                    if end > root + 1 {
+                        let lo = entry.keyed.partition_point(|&k| (k as usize) <= root);
+                        let hi = lo + entry.keyed[lo..].partition_point(|&k| (k as usize) < end);
+                        for &k in entry.keyed[lo..hi].iter().rev() {
+                            let j = k as usize;
+                            if nodes[j].key.is_some() && self.node_visually_contains(j, x, y) {
+                                found.push(j);
+                            }
+                        }
+                    }
+                } else {
+                    for &k in entry.keyed.iter().rev() {
+                        let j = k as usize;
+                        if j != root
+                            && nodes[j].key.is_some()
+                            && self.node_holds(root, j)
+                            && self.node_visually_contains(j, x, y)
+                        {
+                            found.push(j);
+                        }
+                    }
+                }
+            } else {
+                for j in (0..n).rev() {
+                    if j != root
+                        && nodes[j].key.is_some()
+                        && self.node_holds(root, j)
+                        && self.node_visually_contains(j, x, y)
+                    {
+                        scratch.found.push(j);
+                    }
+                }
             }
-        }
-        let mut leaves = Vec::with_capacity(found.len());
-        for j in found {
-            self.push_hover_leaf_index(&mut leaves, j);
-        }
-        paths.extend(leaves.into_iter().map(|j| self.tree.nodes[j].path.to_string()));
+            self.finish_keyed_matches(scratch, paths);
+        });
     }
 
     fn compute_hover_snapshot(&self, x: f32, y: f32) -> Option<crate::el::HoverSnapshot> {
@@ -394,16 +550,36 @@ impl RuntimeCore {
                 paths.push(self.tree.nodes[t].path.to_string());
             }
         } else {
-            let order = self.paint.layer_paint_order();
-            let count = if order.is_empty() { self.tree.nodes.len() } else { order.len() };
-            let mut leaves = Vec::new();
-            for rev in (0..count).rev() {
-                let i = if order.is_empty() { rev } else { order[rev] as usize };
-                if self.tree.nodes[i].key.is_some() && self.node_visually_contains(i, x, y) {
-                    self.push_hover_leaf_index(&mut leaves, i);
+            with_hover_pick_scratch(|scratch| {
+                let order = self.paint.layer_paint_order();
+                let n = self.tree.nodes.len();
+                if n > HOVER_INDEX_MIN_NODES
+                    && u32::try_from(n).is_ok()
+                    && (order.is_empty() || order.len() == n)
+                {
+                    self.ensure_hover_tree_index(scratch);
+                    let nodes = &self.tree.nodes;
+                    let (trees, found) = (&scratch.trees, &mut scratch.found);
+                    found.clear();
+                    for &k in trees[0].keyed.iter().rev() {
+                        let j = k as usize;
+                        if nodes[j].key.is_some() && self.node_visually_contains(j, x, y) {
+                            found.push(j);
+                        }
+                    }
+                    self.finish_keyed_matches(scratch, &mut paths);
+                } else {
+                    let count = if order.is_empty() { n } else { order.len() };
+                    scratch.leaves.clear();
+                    for rev in (0..count).rev() {
+                        let i = if order.is_empty() { rev } else { order[rev] as usize };
+                        if self.tree.nodes[i].key.is_some() && self.node_visually_contains(i, x, y) {
+                            self.push_hover_leaf_index(&mut scratch.leaves, i);
+                        }
+                    }
+                    paths.extend(scratch.leaves.drain(..).map(|j| self.tree.nodes[j].path.to_string()));
                 }
-            }
-            paths.extend(leaves.into_iter().map(|j| self.tree.nodes[j].path.to_string()));
+            });
         }
         if paths.is_empty() && link.is_none() { return None; }
         let key = link.as_ref().map(|(_, id)| id.clone())
@@ -453,4 +629,165 @@ impl RuntimeCore {
             .or_else(|| unkeyed_hit.then(|| paths.first().map(|p| p.rsplit('/').next().unwrap_or(p).to_owned())).flatten());
         Some(crate::el::HoverSnapshot { key, paths, link })
     }
+}
+
+const HOVER_INDEX_MIN_NODES: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HoverTreeStamp {
+    runtime_id: u64,
+    commits: u64,
+    commit_gen: u64,
+    nodes_gen: u64,
+    nodes_ptr: usize,
+    nodes_len: usize,
+    present_len: usize,
+    exiting_len: usize,
+}
+
+struct HoverTreeEntry {
+    stamp: Option<HoverTreeStamp>,
+    live_len: usize,
+    preorder: bool,
+    subtree_end: Vec<u32>,
+    keyed: Vec<u32>,
+}
+
+impl HoverTreeEntry {
+    const EMPTY: Self = Self {
+        stamp: None,
+        live_len: 0,
+        preorder: false,
+        subtree_end: Vec::new(),
+        keyed: Vec::new(),
+    };
+}
+
+#[derive(Clone, Copy)]
+struct RankStampEntry {
+    occupied: bool,
+    runtime_id: u64,
+    layer_order_gen: u64,
+    order_ptr: usize,
+    order_len: usize,
+    n_nodes: usize,
+}
+
+impl RankStampEntry {
+    const EMPTY: Self = Self {
+        occupied: false,
+        runtime_id: 0,
+        layer_order_gen: 0,
+        order_ptr: 0,
+        order_len: 0,
+        n_nodes: 0,
+    };
+}
+
+struct HoverPickScratch {
+    found: Vec<usize>,
+    leaves: Vec<usize>,
+    dfs_stack: Vec<usize>,
+    trees: [HoverTreeEntry; 2],
+    rank_stamps: [RankStampEntry; 4],
+    rank_next: usize,
+    lease: procwatch::Lease,
+}
+
+impl HoverPickScratch {
+    const fn new() -> Self {
+        Self {
+            found: Vec::new(),
+            leaves: Vec::new(),
+            dfs_stack: Vec::new(),
+            trees: [HoverTreeEntry::EMPTY; 2],
+            rank_stamps: [RankStampEntry::EMPTY; 4],
+            rank_next: 0,
+            lease: procwatch::Lease::empty(&crate::runtime::types::tree_state::NODES_GAUGE),
+        }
+    }
+
+    fn has_rank_stamp(&self, runtime_id: u64, layer_order_gen: u64, order_ptr: usize, order_len: usize, n_nodes: usize) -> bool {
+        self.rank_stamps.iter().any(|e| {
+            e.occupied
+                && e.runtime_id == runtime_id
+                && e.layer_order_gen == layer_order_gen
+                && e.order_ptr == order_ptr
+                && e.order_len == order_len
+                && e.n_nodes == n_nodes
+        })
+    }
+
+    fn set_rank_stamp(&mut self, runtime_id: u64, layer_order_gen: u64, order_ptr: usize, order_len: usize, n_nodes: usize) {
+        let entry = RankStampEntry { occupied: true, runtime_id, layer_order_gen, order_ptr, order_len, n_nodes };
+        if let Some(slot) = self.rank_stamps.iter_mut().find(|e| e.occupied && e.runtime_id == runtime_id) {
+            *slot = entry;
+            return;
+        }
+        if let Some(slot) = self.rank_stamps.iter_mut().find(|e| !e.occupied) {
+            *slot = entry;
+            return;
+        }
+        let idx = self.rank_next & 3;
+        self.rank_stamps[idx] = entry;
+        self.rank_next = (idx + 1) & 3;
+    }
+
+    fn sync_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            let mut bytes = self.found.capacity().saturating_mul(std::mem::size_of::<usize>())
+                .saturating_add(self.leaves.capacity().saturating_mul(std::mem::size_of::<usize>()))
+                .saturating_add(self.dfs_stack.capacity().saturating_mul(std::mem::size_of::<usize>()));
+            for t in &self.trees {
+                bytes = bytes
+                    .saturating_add(t.subtree_end.capacity().saturating_mul(std::mem::size_of::<u32>()))
+                    .saturating_add(t.keyed.capacity().saturating_mul(std::mem::size_of::<u32>()));
+            }
+            self.lease.set(bytes);
+        }
+    }
+}
+
+thread_local! {
+    static HOVER_PICK_SCRATCH: std::cell::RefCell<HoverPickScratch> =
+        const { std::cell::RefCell::new(HoverPickScratch::new()) };
+    static HOVER_PICK_HOOKS_REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn clear_hover_pick_scratch() {
+    HOVER_PICK_SCRATCH.try_with(|cell| {
+        if let Ok(mut s) = cell.try_borrow_mut() {
+            s.found = Vec::new();
+            s.leaves = Vec::new();
+            s.dfs_stack = Vec::new();
+            s.trees = [HoverTreeEntry::EMPTY; 2];
+            s.rank_stamps = [RankStampEntry::EMPTY; 4];
+            s.rank_next = 0;
+            s.sync_gauge();
+        }
+    }).ok();
+}
+
+fn trim_hover_pick_scratch() {
+    HOVER_PICK_SCRATCH.try_with(|cell| {
+        if let Ok(mut s) = cell.try_borrow_mut() {
+            crate::runtime::rest::shrink_clear(&mut s.found, 64);
+            crate::runtime::rest::shrink_clear(&mut s.leaves, 64);
+            crate::runtime::rest::shrink_clear(&mut s.dfs_stack, 64);
+            s.trees[1] = HoverTreeEntry::EMPTY;
+            if s.trees[0].subtree_end.capacity() > 32_768 {
+                s.trees[0] = HoverTreeEntry::EMPTY;
+            }
+            s.sync_gauge();
+        }
+    }).ok();
+}
+
+#[inline]
+fn with_hover_pick_scratch<R>(f: impl FnOnce(&mut HoverPickScratch) -> R) -> R {
+    if let Ok(false) = HOVER_PICK_HOOKS_REGISTERED.try_with(|c| c.replace(true)) {
+        crate::runtime::rest::register_thread_rest_hook(clear_hover_pick_scratch);
+        crate::runtime::rest::register_thread_trim_hook(trim_hover_pick_scratch);
+    }
+    HOVER_PICK_SCRATCH.with(|cell| f(&mut cell.borrow_mut()))
 }
