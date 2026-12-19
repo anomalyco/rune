@@ -208,20 +208,117 @@ pub fn append_sampled_layer_instances(
     let src_marks = content.marks.as_deref().map(Vec::as_slice);
     let root_mark = src_marks.and_then(|m| m.first().copied()).unwrap_or(0);
     let bounds_px = sample_bounds_px(sample, s);
-
-    match sample.compositing {
-        CompositingMode::Direct => {
+    let stationary_spans = content.stationary_spans();
+    let fade_extra = usize::from(content.fade_count());
+    let emit_body = |scoped_bounds: Option<[f32; 4]>,
+                     out: &mut Vec<Instance>,
+                     mut out_marks: Option<&mut Vec<u32>>| {
+        if let Some(sf) = content.scroll_fade {
+            let inset = if sf.top_inset_px.is_finite() && sf.top_inset_px > 0.0 {
+                sf.top_inset_px.round()
+            } else {
+                0.0
+            };
+            let rows_top = (outer_clip_px[1] + inset).min(outer_clip_px[3]);
+            let rows_clip_px = [outer_clip_px[0], rows_top, outer_clip_px[2], outer_clip_px[3]];
+            let fade_quads = sf.evaluate(sample.scroll_offset.y, rows_clip_px);
+            let push_fade = |out: &mut Vec<Instance>, out_marks: &mut Option<&mut Vec<u32>>| {
+                out.extend_from_slice(&fade_quads);
+                if let Some(m) = out_marks.as_deref_mut() {
+                    m.push(root_mark);
+                    m.push(root_mark);
+                }
+            };
+            if stationary_spans.is_empty() {
+                push_transformed_instances(
+                    &content.instances,
+                    src_marks,
+                    &[],
+                    dx_px,
+                    dy_px,
+                    rows_clip_px,
+                    scoped_bounds,
+                    out,
+                    out_marks.as_deref_mut(),
+                );
+                push_fade(out, &mut out_marks);
+            } else {
+                let len = content.instances.len();
+                let slice_marks = |a: usize, b: usize| {
+                    src_marks.map(|m| &m[a.min(m.len())..b.min(m.len())])
+                };
+                // 1. Non-clamped scrolling retained spans clipped to `rows_clip_px`.
+                let mut cursor = 0usize;
+                for &[ss, se] in stationary_spans {
+                    let s_idx = (ss as usize).min(len);
+                    let e_idx = (se as usize).min(len);
+                    if cursor < s_idx {
+                        push_transformed_instances(
+                            &content.instances[cursor..s_idx],
+                            slice_marks(cursor, s_idx),
+                            &[],
+                            dx_px,
+                            dy_px,
+                            rows_clip_px,
+                            scoped_bounds,
+                            out,
+                            out_marks.as_deref_mut(),
+                        );
+                    }
+                    cursor = cursor.max(e_idx);
+                }
+                if cursor < len {
+                    push_transformed_instances(
+                        &content.instances[cursor..len],
+                        slice_marks(cursor, len),
+                        &[],
+                        dx_px,
+                        dy_px,
+                        rows_clip_px,
+                        scoped_bounds,
+                        out,
+                        out_marks.as_deref_mut(),
+                    );
+                }
+                // 2. Stationary `scroll_fade` scrims fading ONLY scrolling rows.
+                push_fade(out, &mut out_marks);
+                // 3. Clamped sticky header stationary spans clipped to `outer_clip_px` (unfaded).
+                for &[ss, se] in stationary_spans {
+                    let s_idx = (ss as usize).min(len);
+                    let e_idx = (se as usize).min(len);
+                    if s_idx < e_idx {
+                        push_transformed_instances(
+                            &content.instances[s_idx..e_idx],
+                            slice_marks(s_idx, e_idx),
+                            &[],
+                            0.0,
+                            0.0,
+                            outer_clip_px,
+                            scoped_bounds,
+                            out,
+                            out_marks.as_deref_mut(),
+                        );
+                    }
+                }
+            }
+        } else {
             push_transformed_instances(
                 &content.instances,
                 src_marks,
-                content.stationary_spans(),
+                stationary_spans,
                 dx_px,
                 dy_px,
                 outer_clip_px,
-                Some(bounds_px),
+                scoped_bounds,
                 out,
-                out_marks.as_deref_mut(),
+                out_marks,
             );
+        }
+    };
+
+    match sample.compositing {
+        CompositingMode::Direct => {
+            emit_body(Some(bounds_px), out, out_marks.as_deref_mut());
         }
         CompositingMode::IsolatedGroup { group_opacity } => {
             if group_opacity <= 0.0 {
@@ -238,25 +335,15 @@ pub fn append_sampled_layer_instances(
                     clip_curve: ClipCurve::Circular,
                 },
             );
-            out.reserve(content.instances.len() + 2);
+            out.reserve(content.instances.len() + 2 + fade_extra);
             out.push(begin);
             if let Some(marks) = out_marks.as_deref_mut() {
-                marks.reserve(content.instances.len() + 2);
+                marks.reserve(content.instances.len() + 2 + fade_extra);
                 marks.push(root_mark);
             }
             // Preserve full authored child opacity (`sample.child_opacity_scale() == 1.0`).
             // The enclosing `IsolatedGroup` layer already enforces `outer_clip_px`.
-            push_transformed_instances(
-                &content.instances,
-                src_marks,
-                content.stationary_spans(),
-                dx_px,
-                dy_px,
-                outer_clip_px,
-                None,
-                out,
-                out_marks.as_deref_mut(),
-            );
+            emit_body(None, out, out_marks.as_deref_mut());
             out.push(Instance::end_layer());
             if let Some(marks) = out_marks {
                 marks.push(root_mark);
@@ -457,7 +544,8 @@ pub(crate) fn composite_presented_instances_with_captures(
                 let slot = content.z_slot.min(base_len);
                 plan.push((slot, sample_idx, content_idx));
                 let wrap = usize::from(sample.requires_isolation_target()) * 2;
-                extra_cap = extra_cap.saturating_add(content.instances.len() + wrap);
+                let fade_extra = usize::from(content.fade_count());
+                extra_cap = extra_cap.saturating_add(content.instances.len() + wrap + fade_extra);
             }
         }
     }

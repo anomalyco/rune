@@ -332,6 +332,7 @@ impl PresentBridge {
                 content.base_scroll_offset,
                 slice.as_slice(),
                 &content.stationary_spans[..stat_n],
+                content.scroll_fade.as_ref(),
             );
             true
         };

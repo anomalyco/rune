@@ -6,7 +6,7 @@ use rune_motion::Vec2;
 use super::{
     ArmedPoseLayer, POSE_MAX_CHROME_QUADS, PoseChromeQuad, PoseFastPathEffect, PoseFastPathEvent,
     PoseFastPathState, PoseFrameInput, PosePlan, PoseRejectReason, PoseSubmit, PoseTelemetry,
-    compute_pose_projection_from_base, outer_clip_to_integer_scissor,
+    compute_pose_projection_from_base, evaluate_plan_fade, outer_clip_to_integer_scissor,
 };
 use crate::composite::sample_outer_clip_px;
 use crate::types::{CompositingMode, FrameId, sanitize_scale};
@@ -27,10 +27,16 @@ pub fn step_pose_fast_path(
                 *state = PoseFastPathState::Full;
                 return PoseFastPathEffect::ReleaseGpuBindings;
             }
+            let Some(suffix_shift) = armed.retained_len.checked_add(u32::from(armed.fade_count()))
+            else {
+                telemetry.record_rejected(PoseRejectReason::ResourceBudgetExceeded);
+                *state = PoseFastPathState::Full;
+                return PoseFastPathEffect::ReleaseGpuBindings;
+            };
             if let Some(chrome) = &armed.scroll_chrome
                 && let Err(reason) = chrome.build_pose_quads(
                     armed.prefix_end,
-                    armed.retained_len,
+                    suffix_shift,
                     armed.total_instances,
                     armed.last_scroll_offset.y,
                 )
@@ -105,10 +111,20 @@ pub fn step_pose_fast_path(
                         };
                     }
                 };
+            let Some(suffix_shift) = armed.retained_len.checked_add(u32::from(armed.fade_count()))
+            else {
+                telemetry.record_rejected(PoseRejectReason::ResourceBudgetExceeded);
+                *state = PoseFastPathState::Full;
+                return PoseFastPathEffect::RequestFullCommit {
+                    authoritative_offset: None,
+                    residual_delta: Vec2::ZERO,
+                    reason: PoseRejectReason::ResourceBudgetExceeded,
+                };
+            };
             let (chrome, chrome_count) = match &armed.scroll_chrome {
                 Some(sc) => match sc.build_pose_quads(
                     armed.prefix_end,
-                    armed.retained_len,
+                    suffix_shift,
                     armed.total_instances,
                     input.sample.scroll_offset.y,
                 ) {
@@ -125,6 +141,8 @@ pub fn step_pose_fast_path(
                 },
                 None => ([PoseChromeQuad::default(); POSE_MAX_CHROME_QUADS], 0),
             };
+            let (fade_count, fade_quads, rows_scissor_top_px) =
+                evaluate_plan_fade(armed.scroll_fade, input.sample.scroll_offset.y, scissor_px);
             let projection = compute_pose_projection_from_base(
                 &input.sample,
                 armed.base_scroll_offset,
@@ -144,6 +162,9 @@ pub fn step_pose_fast_path(
                 chrome,
                 stationary_span_count: armed.stationary_span_count,
                 stationary_spans: armed.stationary_spans,
+                fade_count,
+                fade_quads,
+                rows_scissor_top_px,
             };
             *state = PoseFastPathState::PosePending {
                 armed,

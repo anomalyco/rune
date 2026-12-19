@@ -501,6 +501,7 @@ impl PaintCycleStepRetainedCoreExt for RuntimeCore {
                     content.base_scroll_offset,
                     &content.instances,
                     content.stationary_spans(),
+                    content.scroll_fade.as_ref(),
                 );
                 content.glyph_pages_mask = crate::present::glyph_pages_mask(&content.instances);
             }

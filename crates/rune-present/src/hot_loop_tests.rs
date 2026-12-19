@@ -47,7 +47,7 @@ fn make_content(id: u64, z_slot: usize, overlay_slot: usize, inst: Instance) -> 
     let vp = PresentRect::new(0.0, 0.0, 400.0, 300.0);
     let insts = vec![inst];
     let (content_hash, pages) =
-        hash_and_scan_retained_content(1.0, vp, vp, Vec2::ZERO, &insts, &[]);
+        hash_and_scan_retained_content(1.0, vp, vp, Vec2::ZERO, &insts, &[], None);
     RetainedLayerContent {
         key: LayerContentKey(id),
         layer_id: RetainedLayerId(id),
@@ -75,6 +75,7 @@ fn make_content(id: u64, z_slot: usize, overlay_slot: usize, inst: Instance) -> 
         painted_coverage: PaintedCoverage::default(),
         virtual_window: None,
         scroll_chrome: None,
+        scroll_fade: None,
         stationary_span_count: 0,
         stationary_spans: Default::default(),
         stationary_targets: Default::default(),
@@ -97,23 +98,28 @@ fn hash_and_scan_retained_content_matches_separate_hash_and_glyph_mask() {
     ];
 
     let (combined_hash, combined_mask) =
-        hash_and_scan_retained_content(2.0, bounds, clip, scroll, &instances, &[]);
+        hash_and_scan_retained_content(2.0, bounds, clip, scroll, &instances, &[], None);
     assert_eq!(
         combined_hash,
-        hash_retained_content(2.0, bounds, clip, scroll, &instances, &[])
+        hash_retained_content(2.0, bounds, clip, scroll, &instances, &[], None)
     );
     assert_ne!(
         combined_hash,
-        hash_and_scan_retained_content(2.0, bounds, clip, scroll, &instances, &[[1, 3]]).0
+        hash_and_scan_retained_content(2.0, bounds, clip, scroll, &instances, &[[1, 3]], None).0
+    );
+    let sf = crate::RetainedScrollFadeSpec::default();
+    assert_ne!(
+        combined_hash,
+        hash_and_scan_retained_content(2.0, bounds, clip, scroll, &instances, &[], Some(&sf)).0
     );
     assert_eq!(combined_mask, glyph_pages_mask(&instances));
     assert_eq!(combined_mask, (1 << 0) | (1 << 5) | (1 << 31));
 
     let (empty_hash, empty_mask) =
-        hash_and_scan_retained_content(1.0, bounds, clip, Vec2::ZERO, &[], &[]);
+        hash_and_scan_retained_content(1.0, bounds, clip, Vec2::ZERO, &[], &[], None);
     assert_eq!(
         empty_hash,
-        hash_retained_content(1.0, bounds, clip, Vec2::ZERO, &[], &[])
+        hash_retained_content(1.0, bounds, clip, Vec2::ZERO, &[], &[], None)
     );
     assert_eq!(empty_mask, 0);
 }

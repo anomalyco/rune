@@ -164,7 +164,8 @@ fn try_splice_uncertified_scroll_chrome(rt: &mut RuntimeCore, idx: usize) -> boo
             && content.dpi_scale.to_bits() == s.to_bits()
             && !content.painted_coverage.has_inner_layers_or_effects
             && content.painted_coverage.enclosing_layer_depth == 0
-            && content.painted_coverage.clip_provenance == ClipProvenance::ProvenFixedRect;
+            && content.painted_coverage.clip_provenance == ClipProvenance::ProvenFixedRect
+            && content.scroll_fade.is_none();
         if !stationary {
             return None;
         }

@@ -34,7 +34,9 @@ mod types;
 #[cfg(not(target_arch = "wasm32"))]
 pub use lease::PoseLeaseEncoder;
 
-use rune_present::{LayerContentKey, PosePlan, PoseSubmit, RetainedLayerId};
+use rune_present::{
+    LayerContentKey, POSE_MAX_FADE_QUADS, PosePlan, PoseSubmit, RetainedLayerId,
+};
 use rune_paint::atlas::GlyphAtlas;
 
 pub use types::{ArmedGpuLayout, ArmedPoseDraw, PoseArmInput, PoseGpuState, StagedPoseOp};
@@ -384,12 +386,14 @@ impl Renderer {
         let (atlas_epoch, binding_epoch) = self.pose_epochs();
         let [tw, th] = self.target_frame(None).1;
         let targets_ready = pose.targets_encoded || (allow_encode_blur && self.has_backdrop_blur());
+        let fade_end = plan.fade_end();
         targets_ready
             && armed.layer_id == plan.layer_id
             && armed.content_key == plan.content_key
             && armed.prefix_end == plan.prefix_end
             && armed.retained_start == plan.retained_start
             && armed.retained_end == plan.retained_end
+            && armed.fade_count == plan.fade_count
             && armed.total_instances == plan.total_instances
             && self.count == plan.total_instances
             && armed.viewport == (tw, th)
@@ -397,9 +401,10 @@ impl Renderer {
             && armed.srgb_blend == self.srgb_blend
             && armed.atlas_epoch == atlas_epoch
             && armed.binding_epoch == binding_epoch
+            && plan.has_valid_fade_quads()
             && self
                 .layers
-                .plan_disjoint_from_pose_range(plan.retained_start as usize, plan.retained_end as usize)
+                .plan_disjoint_from_pose_range(plan.retained_start as usize, fade_end as usize)
             && self
                 .layers
                 .has_ready_pose_targets(self.format, self.count, true)
@@ -407,13 +412,14 @@ impl Renderer {
             && self.layers.chrome_quads_outside_isolated_layers(plan)
             && self.pose_effects_ready(
                 plan.retained_start,
-                plan.retained_end,
+                fade_end,
                 Some(plan.scissor_px),
                 Some(plan.chrome_quads()),
                 !allow_encode_blur,
             )
             && !self.has_active_surfaces()
             && plan.has_valid_stationary_spans()
+            && chrome::validate_live_fade_quads(plan, &self.kinds)
             && chrome::validate_live_chrome_quads(plan, &self.kinds)
     }
 
@@ -451,6 +457,7 @@ impl Renderer {
         };
         let (atlas_epoch, binding_epoch) = self.pose_epochs();
         let [tw, th] = self.target_frame(None).1;
+        let pose_end = armed.retained_end.saturating_add(u32::from(armed.fade_count));
         pose.targets_encoded
             && armed.layer_id == layer_id
             && armed.content_key == content_key
@@ -461,15 +468,14 @@ impl Renderer {
             && armed.srgb_blend == self.srgb_blend
             && armed.atlas_epoch == atlas_epoch
             && armed.binding_epoch == binding_epoch
-            && self.layers.plan_disjoint_from_pose_range(
-                armed.retained_start as usize,
-                armed.retained_end as usize,
-            )
+            && self
+                .layers
+                .plan_disjoint_from_pose_range(armed.retained_start as usize, pose_end as usize)
             && self
                 .layers
                 .has_ready_pose_targets(self.format, self.count, true)
             && !self.layers.has_pending_cache_renders()
-            && self.pose_effects_ready(armed.retained_start, armed.retained_end, None, None, true)
+            && self.pose_effects_ready(armed.retained_start, pose_end, None, None, true)
             && !self.has_active_surfaces()
     }
 
@@ -516,14 +522,18 @@ impl Renderer {
         viewport: (u32, u32),
         plan: PosePlan,
     ) -> bool {
+        let fade_quads = plan.fade_quads();
         let expected_total = prefix
             .len()
             .saturating_add(retained.len())
+            .saturating_add(usize::from(plan.fade_count))
             .saturating_add(suffix.len());
         if expected_total != plan.total_instances as usize
             || prefix.len() != plan.prefix_end as usize
             || plan.retained_start != plan.prefix_end
             || plan.retained_end as usize != prefix.len().saturating_add(retained.len())
+            || !plan.has_valid_fade_quads()
+            || !chrome::validate_fade_quad_instances(fade_quads)
             || matches!(self.uber, crate::variant::Uber::FlatCore)
             || self.has_active_surfaces()
             || slices_have_pose_incompatible_markers(prefix, retained, suffix)
@@ -546,6 +556,7 @@ impl Renderer {
         all.reserve(expected_total);
         all.extend_from_slice(prefix);
         all.extend_from_slice(retained);
+        all.extend_from_slice(fade_quads);
         all.extend_from_slice(suffix);
 
         let Some(chrome_resident) = chrome::validate_arm_chrome_quads(&plan, &all) else {
@@ -568,16 +579,17 @@ impl Renderer {
         self.uploads.occlusion.invalidate();
         self.uploads.invalidate_run_bounds();
 
-        if !self.layers.plan_disjoint_from_pose_range(
-            plan.retained_start as usize,
-            plan.retained_end as usize,
-        ) || !self
+        let fade_end = plan.fade_end();
+        if !self
             .layers
-            .has_ready_pose_targets(self.format, self.count, false)
+            .plan_disjoint_from_pose_range(plan.retained_start as usize, fade_end as usize)
+            || !self
+                .layers
+                .has_ready_pose_targets(self.format, self.count, false)
             || !self.layers.chrome_quads_outside_isolated_layers(&plan)
             || !self.pose_effects_ready(
                 plan.retained_start,
-                plan.retained_end,
+                fade_end,
                 Some(plan.scissor_px),
                 Some(plan.chrome_quads()),
                 false,
@@ -612,15 +624,20 @@ impl Renderer {
         let blurs_ready = !self.has_backdrop_blur()
             || self.pose_effects_ready(
                 plan.retained_start,
-                plan.retained_end,
+                fade_end,
                 Some(plan.scissor_px),
                 Some(plan.chrome_quads()),
                 true,
             );
         let targets_encoded = self.layers.plan_is_empty() && blurs_ready;
         self.rebuild_pose_binds_for_range(device, plan.retained_start..plan.retained_end);
+        let mut fade_resident = [None; POSE_MAX_FADE_QUADS];
+        for (dst, &inst) in fade_resident.iter_mut().zip(plan.fade_quads()) {
+            *dst = Some(inst);
+        }
         let pose = self.ensure_pose_state(device);
         pose.chrome_resident = chrome_resident;
+        pose.fade_resident = fade_resident;
         pose.targets_encoded = targets_encoded;
         pose.armed = Some(ArmedGpuLayout {
             layer_id: plan.layer_id,
@@ -628,6 +645,7 @@ impl Renderer {
             prefix_end: plan.prefix_end,
             retained_start: plan.retained_start,
             retained_end: plan.retained_end,
+            fade_count: plan.fade_count,
             total_instances: plan.total_instances,
             viewport,
             format,

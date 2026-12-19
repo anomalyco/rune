@@ -520,12 +520,12 @@ fn content_local_descendant_clips_and_fades_admit_pose_only_while_outer_fades_re
             if r.layer == RetainedLayerId(5) && r.reason == FallbackReason::NonRectangularClip
     )));
 
-    fn root_scroll_fade_view(_: &(), _: &mut Cx<()>) -> El {
+    fn root_scroll_fade_view(alpha: &f32, _: &mut Cx<f32>) -> El {
         let spec = RetainedLayerSpec::new(RetainedLayerId(6)).with_scroll(ScrollConfig::vertical(
             PopulatedRange::vertical(0.0, 600.0),
             0.0,
         ));
-        el().w_full().h_full().fill(BG).child(
+        el().w_full().h_full().fill(Color { a: *alpha, ..BG }).child(
             col()
                 .key("root-sf")
                 .size(200.0, 150.0)
@@ -535,14 +535,12 @@ fn content_local_descendant_clips_and_fades_admit_pose_only_while_outer_fades_re
                 .retained_layer(spec),
         )
     }
-    let mut rt_sf = Runtime::new(
-        (),
-        root_scroll_fade_view,
-        (240.0, 190.0),
-        Env::new(true, 1.0),
-    );
+    let mut rt_sf = Runtime::new(1.0, root_scroll_fade_view, (240.0, 190.0), Env::new(true, 1.0));
     let _ = rt_sf.frame(0.0);
-    assert!(rt_sf.present_layer_content(RetainedLayerId(6)).is_none());
+    assert!(rt_sf.present_layer_content(RetainedLayerId(6)).is_some_and(|c| c.scroll_fade.is_some()));
+    let mut rt_sf_t = Runtime::new(0.4, root_scroll_fade_view, (240.0, 190.0), Env::new(true, 1.0));
+    let _ = rt_sf_t.frame(0.0);
+    assert!(rt_sf_t.present_layer_content(RetainedLayerId(6)).is_none());
 }
 
 #[test]

@@ -79,7 +79,12 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
             // Allow orthogonal content-local scroll-edge fades on inner scrollers (e.g. horizontal
             // `.scroll_x().scroll_edge_fade(...)` Markdown code blocks and tables inside a vertical
             // retained layer): their horizontal fade edges translate cleanly with vertical `PoseOnly`.
+            let root_certifiable_fade = j == root_idx
+                && crate::runtime::paint::retained::scroll_fade::is_certifiable_root_scroll_fade(
+                    node,
+                );
             let blocking_scroll_fade = node.scroll_edges.fade != 0.0
+                && !root_certifiable_fade
                 && (j == root_idx
                     || node.scroll.is_none()
                     || same_scroll_axis

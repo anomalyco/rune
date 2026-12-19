@@ -103,6 +103,7 @@ fn push_pooled_capture(
         painted_coverage: PaintedCoverage::default(),
         virtual_window: None,
         scroll_chrome: None,
+        scroll_fade: None,
         stationary_span_count: 0,
         stationary_spans: Default::default(),
         stationary_targets: Default::default(),

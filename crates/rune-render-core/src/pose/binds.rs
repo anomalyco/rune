@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use rune_present::{POSE_MAX_CHROME_QUADS, POSE_PROJECTION_UNIFORM_BYTES};
+use rune_present::{POSE_MAX_CHROME_QUADS, POSE_MAX_FADE_QUADS, POSE_PROJECTION_UNIFORM_BYTES};
 
 use super::PoseGpuState;
 use crate::{BatchBind, Renderer};
@@ -36,6 +36,7 @@ impl Renderer {
                     targets_encoded: false,
                     staged: None,
                     chrome_resident: [None; POSE_MAX_CHROME_QUADS],
+                    fade_resident: [None; POSE_MAX_FADE_QUADS],
                     last_submit: None,
                     pose_16b_writes: 0,
                     pose_chrome_quad_writes: 0,

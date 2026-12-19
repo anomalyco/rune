@@ -3107,6 +3107,8 @@ pub mod paint {
         mod pose_focus_hold_tests;
         #[path = "paint/retained/side_table_tests.rs"]
         mod side_table_tests;
+        #[path = "paint/retained/scroll_fade_pose_tests.rs"]
+        mod scroll_fade_pose_tests;
         #[path = "paint/retained/sticky_pose_tests.rs"]
         mod sticky_pose_tests;
         #[path = "paint/retained/timeline_pose_tests.rs"]

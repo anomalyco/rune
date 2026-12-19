@@ -8,7 +8,7 @@
 //!   (no sliding viewport background/border strip, no lost root wheel target after scrolling > 1 vp)
 //! - Descendant `virtual_rows` lists intersect coverage with measured mounted extents (stripping
 //!   virtual leading/trailing spacer padding) and block `PoseOnly` until virtual-window admission
-//! - `.scroll_fade(...)` on a retained scrollport falls back cleanly with `NonRectangularClip` even
+//! - `.scroll_fade(...)` over a flat opaque backdrop certifies scrim-based retention, while
 //!   when top fade is zero at `offset == 0`
 
 #[allow(unused_imports)]
@@ -282,6 +282,7 @@ fn direct_leaf_band_omission_inside_small_populated_range_shrinks_proven_interva
             early_fallback: None,
             duplicate_id: false,
             stationary: Default::default(),
+            scroll_fade: None,
         });
         let synth_leaf = crate::runtime::paint::content::TextLeaf {
             i: para_idx,
@@ -620,34 +621,36 @@ fn descendant_virtual_list_strips_spacer_padding_and_blocks_pose_while_scroll_fa
         assert!(armed.virtual_window.is_some());
     }
 
-    // 2. Scrollport carrying `.scroll_fade(...)` at `offset == 0` MUST fall back immediately with
-    //    `FallbackReason::NonRectangularClip` (never arming `PoseOnly` without its soft ramp).
-    fn faded_view(_: &(), _: &mut Cx<()>) -> El {
+    // 2. Vertical `.scroll_fade(...)` over a flat opaque backdrop certifies with `scroll_fade`;
+    //    over a translucent backdrop it falls back with `FallbackReason::NonRectangularClip`.
+    fn faded_view(alpha: &f32, _: &mut Cx<f32>) -> El {
         let spec = RetainedLayerSpec::new(RetainedLayerId(9)).with_scroll(ScrollConfig::vertical(
             PopulatedRange::vertical(0.0, 600.0),
             0.0,
         ));
-        el().w_full().h_full().fill(WINDOW_BG).child(
+        let bg = Color { a: *alpha, ..WINDOW_BG };
+        el().w_full().h_full().fill(bg).child(
             col()
                 .key("faded")
                 .absolute(10.0, 10.0)
                 .size(200.0, 120.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
+                .scroll(ScrollSpec { stick_bottom: false })
                 .scroll_fade(ScrollFade::strength(24.0))
                 .child(el().size(180.0, 500.0).fill(BACKING_CARD))
                 .retained_layer(spec),
         )
     }
 
-    let mut rt_fade = Runtime::new((), faded_view, (260.0, 180.0), Env::new(true, 1.0));
+    let mut rt_fade = Runtime::new(1.0, faded_view, (260.0, 180.0), Env::new(true, 1.0));
     let _ = rt_fade.frame(0.0);
     assert!(
-        rt_fade.present_layer_content(RetainedLayerId(9)).is_none(),
-        "scroll_fade viewport must fall back to standard paint until fixed-fade shader support lands"
+        rt_fade.present_layer_content(RetainedLayerId(9)).is_some_and(|c| c.scroll_fade.is_some()),
+        "vertical scroll_fade over flat opaque backdrop must certify scrim spec"
     );
-    let fb = rt_fade.present_drain_feedback();
+    let mut rt_trans = Runtime::new(0.5, faded_view, (260.0, 180.0), Env::new(true, 1.0));
+    let _ = rt_trans.frame(0.0);
+    assert!(rt_trans.present_layer_content(RetainedLayerId(9)).is_none());
+    let fb = rt_trans.present_drain_feedback();
     assert!(fb.iter().any(|item| matches!(
         item,
         PresenterFeedback::LayerFallback(r)

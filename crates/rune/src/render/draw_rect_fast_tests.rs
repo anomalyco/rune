@@ -685,6 +685,9 @@ fn rect_opaque_disables_on_fractional_and_scaled_pose_only_projections() {
         chrome: [rune_present::PoseChromeQuad::default(); rune_present::POSE_MAX_CHROME_QUADS],
         stationary_span_count: 0,
         stationary_spans: Default::default(),
+        fade_count: 0,
+        fade_quads: rune_present::PosePlan::ZERO_FADE_QUADS,
+        rows_scissor_top_px: 0,
     };
 
     for format in [super::OFFSCREEN_FORMAT, super::OFFSCREEN_FORMAT_LINEAR] {

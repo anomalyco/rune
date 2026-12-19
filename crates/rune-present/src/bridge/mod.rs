@@ -171,6 +171,7 @@ pub struct OpenRetainedCapture {
     pub early_fallback: Option<FallbackReason>,
     pub duplicate_id: bool,
     pub stationary: super::pose::StationaryCapture,
+    pub scroll_fade: Option<super::pose::ScrollFadeCapture>,
 }
 
 /// In-flight correlation between a host `FrameEncoded`/`FramePresented` submission and a

@@ -577,7 +577,8 @@ impl RuntimeCore {
         let Some(p) = node.parent() else {
             return Err(());
         };
-        if super::edge::sticky_band_for(&self.scroll.sticky_bands, p).is_some()
+        if super::edge::sticky_band_for(&self.scroll.sticky_bands, p)
+            .is_some_and(|b| p != viewport_idx || b.left.is_some() || b.right.is_some())
             || vertical_viewport(nodes, node_idx) != Some(viewport_idx)
         {
             return Err(());

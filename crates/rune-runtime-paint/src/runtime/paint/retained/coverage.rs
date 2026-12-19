@@ -269,8 +269,8 @@ impl PaintRetainedCoverageCoreExt for RuntimeCore {
             .as_deref()
             .and_then(|p| p.open_capture.as_ref())
             .filter(|c| c.node_index == node_index && !c.children_active)
-            .map(|c| (c.root_node, c.spec.clone(), c.base_bounds, c.dpi_scale));
-        let Some((root_node, spec, base_bounds, dpi_scale)) = open_meta else {
+            .map(|c| (c.root_node, c.spec.clone(), c.base_bounds, c.outer_clip_px, c.dpi_scale));
+        let Some((root_node, spec, base_bounds, outer_clip_px, dpi_scale)) = open_meta else {
             return;
         };
         let baked_offset = self.baked_scroll_offset_for_capture(root_node, &spec);
@@ -297,6 +297,16 @@ impl PaintRetainedCoverageCoreExt for RuntimeCore {
         let shader_len = self.paint.element_shaders.len();
         let mask_len = self.paint.layer_masks.len();
         let mat_len = self.paint.materials.len();
+        let scroll_fade_cap = self
+            .should_skip_retained_root_scroll_fade(node_index)
+            .then(|| {
+                self.compute_root_scroll_fade_capture(
+                    node_index,
+                    dpi_scale,
+                    outer_clip_px,
+                    base_bounds,
+                )
+            });
         let open_child_clip = if let Some(cap) = self
             .paint
             .present
@@ -304,6 +314,7 @@ impl PaintRetainedCoverageCoreExt for RuntimeCore {
             .and_then(|p| p.open_capture.as_mut())
         {
             cap.baked_scroll_offset = baked_offset;
+            cap.scroll_fade = scroll_fade_cap;
             cap.proven_interval = proven_interval;
             cap.cull_rect_px = cull_rect_px;
             cap.scroll_axes_mask = scroll_axes_mask;
@@ -335,9 +346,18 @@ impl PaintRetainedCoverageCoreExt for RuntimeCore {
                 NO_CLIP,
                 NO_CLIP,
             );
-            if self.paint.inh_cold_of(&inh).rounded.is_some() {
-                let mut cold = *self.paint.inh_cold_of(&inh);
+            let prev_cold = *self.paint.inh_cold_of(&inh);
+            let clear_fade = scroll_fade_cap.is_some()
+                && (prev_cold.fade != [0.0; 4] || prev_cold.paint_fade != [0.0; 4]);
+            if prev_cold.rounded.is_some() || clear_fade {
+                let mut cold = prev_cold;
                 cold.rounded = None;
+                if clear_fade {
+                    cold.fade = [0.0; 4];
+                    cold.fade_origin = NO_CLIP;
+                    cold.paint_fade = [0.0; 4];
+                    cold.paint_fade_origin = NO_CLIP;
+                }
                 inh.cold = self.paint.store_inh_cold(inh.cold, cold);
             }
             self.paint.inh_scratch[node_index] = inh;

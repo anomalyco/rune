@@ -115,6 +115,8 @@ impl Renderer {
             || self.has_backdrop_blur()
             || self.has_active_surfaces()
             || pose.chrome_resident.iter().any(Option::is_some)
+            || armed.fade_count != 0
+            || pose.fade_resident.iter().any(Option::is_some)
         {
             return None;
         }
@@ -273,7 +275,7 @@ impl PoseLeaseEncoder {
     #[cold]
     #[inline(never)]
     fn encode_to_view_cold(&self, view: &rune_gpu::TextureView, plan: &PosePlan) -> bool {
-        if plan.chrome_count != 0
+        if plan.chrome_count != 0 || plan.fade_count != 0 || self.armed.fade_count != 0
             || plan.layer_id != self.armed.layer_id
             || plan.content_key != self.armed.content_key
             || plan.prefix_end != self.armed.prefix_end
