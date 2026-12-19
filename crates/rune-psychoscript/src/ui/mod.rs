@@ -147,7 +147,7 @@ pub(crate) struct Frame {
     pub(crate) env: Rc<Env>,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
     static GENERATION: Cell<u64> = const { Cell::new(0) };
     static POOL: RefCell<Vec<Vec<Option<El>>>> = const { RefCell::new(Vec::new()) };

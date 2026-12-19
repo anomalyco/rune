@@ -13,7 +13,7 @@ use crate::runtime::paint::retained::virtual_window::{
 };
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static DETECT_SUBTREE_TRAITS_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

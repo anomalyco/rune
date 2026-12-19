@@ -54,7 +54,7 @@ impl Default for FakeCameraState {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static INSTALLED_FAKE: RefCell<Option<FakeCamera>> = const { RefCell::new(None) };
 }
 

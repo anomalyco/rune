@@ -210,7 +210,7 @@ pub struct Census {
 /// glyph sizes, so this is some thousand times that.
 const MARGIN: f32 = 1.0 / 64.0;
 
-thread_local! {
+rune_core::tls::thread_local! {
     static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
 }
 

@@ -28,7 +28,7 @@ pub struct BuildObsHooks {
 
 static HOOKS: OnceLock<BuildObsHooks> = OnceLock::new();
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// Nesting depth marking background pipeline-warming threads (`EffectWarm`,
     /// `rune-element-shader`) so builds on those threads tag `warm_thread: true` and route through
     /// the session-tagged background queue instead of UI-thread TLS.

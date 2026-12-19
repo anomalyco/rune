@@ -313,7 +313,8 @@ python3 "$ROOT/scripts/check_android_so.py" \
   --clang "$CC_PATH" \
   --nm "$NDK_BIN/llvm-nm" \
   --readelf "$NDK_BIN/llvm-readelf" \
-  --require-symbol JNI_OnLoad
+  --require-symbol JNI_OnLoad \
+  --max-tls-keys 24
 
 OUT="$ROOT/target/android/$PKG/$ABI"
 rm -rf "$OUT"

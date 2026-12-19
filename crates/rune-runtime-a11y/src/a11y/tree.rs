@@ -462,7 +462,7 @@ impl Found {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     /// Every test update checks the sent tree against a whole build; the cost bench doesn't.
     #[doc(hidden)] pub static CHECK_SENT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }

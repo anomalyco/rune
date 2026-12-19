@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
-use std::thread::LocalKey;
+use rune_core::tls::LocalKey;
 
 use rune_core::fx::FxHashMap;
 

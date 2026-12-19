@@ -111,7 +111,7 @@ impl Drop for BoldScratchGuard<'_> {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static BOLD_SCRATCH: RefCell<BoldScratch> = RefCell::new(BoldScratch::default());
 }
 

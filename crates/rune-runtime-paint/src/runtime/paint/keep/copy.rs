@@ -996,7 +996,7 @@ fn copy_zero_delta_recs(
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static SIBLING_BULK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     static ZERO_DELTA_COPY: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }

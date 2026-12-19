@@ -40,7 +40,7 @@ fn next_fonts_generation() -> u64 {
     FONTS_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// This thread's [`with_families`] or [`with_fonts`] state: a private copy that notes land in.
     pub static OVERRIDE: RefCell<Option<Fonts>> = const { RefCell::new(None) };
     /// The fonts and families this thread's own [`crate::TextSystem`]s were built or updated with.

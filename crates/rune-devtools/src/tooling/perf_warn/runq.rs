@@ -10,7 +10,7 @@
 use super::{STALL_CPU_RATIO, STALL_MS};
 
 #[cfg(all(any(test, feature = "test-hooks"), debug_assertions))]
-thread_local! {
+rune_core::tls::thread_local! {
     static PROBE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

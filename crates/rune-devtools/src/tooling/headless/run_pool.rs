@@ -4,7 +4,7 @@
 use super::*;
 
 #[cfg(any(test, feature = "test-hooks"))]
-thread_local! {
+rune_core::tls::thread_local! {
     #[doc(hidden)] pub static HEADLESS_GPU_INITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     #[doc(hidden)] pub static HEADLESS_CPU_INITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     #[doc(hidden)] pub static HEADLESS_RASTER_FRAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

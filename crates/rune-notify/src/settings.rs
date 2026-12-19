@@ -68,7 +68,7 @@ impl std::error::Error for OpenSettingsError {}
 static HEADLESS: AtomicBool = AtomicBool::new(false);
 static OPEN_SETTINGS_REQUESTS: AtomicUsize = AtomicUsize::new(0);
 
-thread_local! {
+rune_core::tls::thread_local! {
     static HEADLESS_LOCAL: Cell<Option<bool>> = const { Cell::new(None) };
 }
 

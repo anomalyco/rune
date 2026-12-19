@@ -417,7 +417,7 @@ impl HinterKey {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// The hinting instances this thread made last, the latest used at the end. Making one runs
     /// the font's own set-up programs (`fpgm`, then `prep` at the size), which for the built-in
     /// Inter took as long as a dozen glyphs' outlines; a glyph only reads it, so every glyph of a

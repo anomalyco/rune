@@ -14,6 +14,9 @@ mod hooks {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
+    #[cfg(any(feature = "in-app", feature = "win-install"))]
+    use rune_core::tls::thread_local;
+
     /// Environment variable pointing child helper/probe processes at a JSON [`FaultPlan`] file.
     pub const FAULT_PLAN_ENV: &str = "RUNE_UPDATE_FAULT_PLAN";
 

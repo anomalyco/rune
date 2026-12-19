@@ -58,7 +58,7 @@ fn active_budget() -> Option<(f64, bool)> {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static TIMES: Cell<[f64; PHASES]> = const { Cell::new([0.0; PHASES]) };
     /// Commits underway on this thread: one inside another counts toward the outer one.
     static DEPTH: Cell<u32> = const { Cell::new(0) };

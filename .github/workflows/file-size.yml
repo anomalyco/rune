@@ -3,7 +3,8 @@ name: file size
 # Fast repository hygiene checks on pull requests (seconds on Linux, no Rust toolchain):
 # Rust file-size and folder-shape (scripts/file-size.sh), API index drift
 # (scripts/gen-api-index.py), Win32 lParam pointer convention guard
-# (scripts/check-win32-lparam-casts.mjs), and motion-audit/shell script sanity checks.
+# (scripts/check-win32-lparam-casts.mjs), Android TLS bank guard
+# (scripts/check-android-tls.mjs), and motion-audit/shell script sanity checks.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -31,6 +32,10 @@ jobs:
         run: python3 scripts/gen-api-index.py --kit --check
       - name: Check Win32 lParam pointer convention
         run: node scripts/check-win32-lparam-casts.mjs
+      - name: Check Android TLS bank convention
+        run: |
+          node scripts/check-android-tls.mjs --self-test
+          node scripts/check-android-tls.mjs
       - name: Check motion-audit tests and shell script syntax
         run: |
           python3 scripts/motion-audit/test_analyze.py

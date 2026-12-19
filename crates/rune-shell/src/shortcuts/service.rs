@@ -132,12 +132,12 @@ use std::cell::RefCell;
 }
 
 #[cfg(not(target_os = "linux"))]
-thread_local! {
+rune_core::tls::thread_local! {
     // Native handles never cross threads, even though AppHandle can.
     #[doc(hidden)] pub static ENGINES: RefCell<FxHashMap<usize, Installed>> = RefCell::default();
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// The generation of the host delivering updates on this thread, while it delivers them.
     #[doc(hidden)] pub static RECEIVING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// Runs as a drain is about to take the waiting calls, so a test can pause it there.

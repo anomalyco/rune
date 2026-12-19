@@ -58,7 +58,7 @@ struct ActiveRowCtx {
     bind: Rc<CellBindCtx>,
 }
 
-thread_local! {
+rune::tls::thread_local! {
     static ACTIVE_ROW_CTX: RefCell<Vec<ActiveRowCtx>> = const { RefCell::new(Vec::new()) };
 }
 

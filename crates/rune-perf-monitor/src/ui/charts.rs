@@ -73,7 +73,7 @@ impl P995Scratch {
     }
 }
 
-thread_local! {
+rune::tls::thread_local! {
     // Reusable UI-thread scratch for histogram rolling-P99.5 polyline runs (bounded by PLOT_CAPACITY).
     static P995_SCRATCH: RefCell<P995Scratch> = const { RefCell::new(P995Scratch::new()) };
 }

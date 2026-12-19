@@ -191,7 +191,7 @@ fn trim_vec<T>(v: &mut Vec<T>, max_cap: usize) {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static STROKE_SCRATCH: RefCell<StrokeScratch> = const { RefCell::new(StrokeScratch::new()) };
 }
 

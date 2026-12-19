@@ -437,7 +437,7 @@ pub(crate) fn decode_bytes_with_limits(
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static FS_OPS_ON_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

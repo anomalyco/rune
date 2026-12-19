@@ -53,7 +53,7 @@ pub mod test_scope {
     static ACTIVE_EPOCH: AtomicU64 = AtomicU64::new(0);
     static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
-    thread_local! {
+    rune_core::tls::thread_local! {
         static OWNED_EPOCH: Cell<u64> = const { Cell::new(0) };
     }
 

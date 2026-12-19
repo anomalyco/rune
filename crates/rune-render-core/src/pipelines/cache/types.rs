@@ -86,7 +86,7 @@ pub fn bypass_for_test() -> bool {
 }
 
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
-std::thread_local! {
+rune_core::tls::thread_local! {
     static BYPASS_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

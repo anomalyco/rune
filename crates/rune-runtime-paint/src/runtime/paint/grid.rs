@@ -698,7 +698,7 @@ fn refill_drawn_buffers(
 
 #[inline]
 fn empty_laid_cells() -> Rc<[Rc<crate::text::BrokenParagraph>]> {
-    thread_local! {
+    rune_core::tls::thread_local! {
         static EMPTY: Rc<[Rc<crate::text::BrokenParagraph>]> = Rc::from([]);
     }
     EMPTY.try_with(Rc::clone).unwrap_or_else(|_| Rc::from([]))

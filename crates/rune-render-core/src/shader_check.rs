@@ -225,7 +225,7 @@ pub const INVALID_WGSL: &str =
     "@vertex fn vs() -> @builtin(position) vec4<f32> { return missing_symbol; }";
 
 #[cfg(any(test, feature = "test-hooks"))]
-std::thread_local! {
+rune_core::tls::thread_local! {
     static REFUSE_CLASSIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static REFUSE_WINDFOIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

@@ -27,7 +27,7 @@ use crate::a11y_ext::{SemanticHostA11yExt, SemanticViewA11yExt};
 use crate::runtime::semantic::{SemanticHost, SemanticView};
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static LAST_PREBUILD_DEFERRED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LAST_GEOM_PATCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LAST_ANNOUNCE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

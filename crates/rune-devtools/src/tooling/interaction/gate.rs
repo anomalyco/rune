@@ -21,7 +21,7 @@ static STATE: AtomicU8 = AtomicU8::new(UNKNOWN);
 static ENDPOINT: OnceLock<Option<SocketAddr>> = OnceLock::new();
 
 #[cfg(not(target_arch = "wasm32"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static SCOPED_HEADLESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -137,7 +137,7 @@ fn decide(headless: bool) -> bool {
 #[doc(hidden)] pub fn collector() -> Option<SocketAddr> { ENDPOINT.get().copied().flatten() }
 
 #[cfg(any(test, feature = "test-hooks"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

@@ -422,7 +422,7 @@ struct Headless {
     audio: Vec<Weak<Shared>>,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static HEADLESS: std::cell::RefCell<Headless> = std::cell::RefCell::default();
 }
 
