@@ -3,6 +3,7 @@
 use super::*;
 use crate::el::layout::el_cold_setters;
 
+mod clone;
 mod types;
 
 #[doc(hidden)] pub use types::InputModelFlags;
@@ -660,7 +661,7 @@ impl El {
             crate::text::edit::hints::evict_model_edit_hints(model_id);
             Box::new(InputSpec::new(edit, model_flags))
         } else if let Some(mut pooled) = InputSpec::take_pooled(edit.model_id()) {
-            pooled.edit = edit;
+            *pooled.edit = edit;
             pooled.model_flags = model_flags; pooled.selectable = false;
             pooled
         } else {

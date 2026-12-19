@@ -510,7 +510,7 @@ impl WebRuntimeCoreExt for RuntimeCore {
             Some(input) => {
                 let peer = self.focused_index().and_then(|idx| self.web_credential_peer(idx));
                 mirror.update_step(
-                    self.kbd.focus.path().unwrap_or_default(), Some(&input.edit),
+                    self.kbd.focus.path().unwrap_or_default(), Some(&*input.edit),
                     input.single_line, input.input_mode, input.enter_key_hint, input.autofill,
                     input.autocapitalize, input.autocorrect, peer, self.focused_input_test_id(),
                     false, reset,

@@ -124,11 +124,16 @@ impl InputSpec {
     }
 
     #[doc(hidden)] pub fn recycle_box(model_id: u64, mut spec: Box<Self>) {
+        if spec.edit.is_secure() || spec.secure {
+            Self::evict_model_from_pool(model_id);
+            return;
+        }
+        // Never clone a still-shared snapshot (or evict another parked slot) just to recycle it.
+        if !spec.is_edit_unique() {
+            return;
+        }
         let cap = spec.edit.text.capacity();
-        if spec.edit.is_secure()
-            || cap > MAX_INPUT_SPEC_POOL_LARGE_TEXT_CAP
-            || !spec.reset_for_pool()
-        {
+        if cap > MAX_INPUT_SPEC_POOL_LARGE_TEXT_CAP || !spec.reset_for_pool() {
             Self::evict_model_from_pool(model_id);
             return;
         }

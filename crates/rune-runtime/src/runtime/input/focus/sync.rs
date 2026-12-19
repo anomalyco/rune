@@ -365,7 +365,7 @@ impl RuntimeCore {
         };
         let virtual_req = || self.commit.virtual_inputs.iter()
             .filter(|(_, i)| i.edit.focused)
-            .map(|(p, i)| (p.as_str(), &i.edit));
+            .map(|(p, i)| (p.as_str(), &*i.edit));
         // Hash iteration must not decide between simultaneous offscreen requests. Select
         // only the winning path rather than allocating and sorting every focused field.
         let newly_requested = |p: &str, edit: &crate::edit::TextEdit| {

@@ -318,11 +318,15 @@ impl TextGeometryLine {
 }
 
 /// A text field bound to a [`TextEdit`] in app state.
-#[derive(Clone)]
+///
+/// The detached [`TextEdit`] snapshot lives behind [`crate::cold::SharedBox`] so cloning a
+/// non-secure `InputSpec` during borrowed `memo`/`region` flattening shares the backing buffer
+/// (and preserves its `(ptr, len)` edit hint and certified hash) while keeping per-node styling
+/// and override flags independent. Secure snapshots are always deep-cloned on clone/flatten.
 pub struct InputSpec {
     /// Text edits are immediate, but dependent layout (e.g. filtered results) may animate.
     pub animate_layout: bool,
-    pub edit: TextEdit,
+    pub edit: crate::cold::SharedBox<TextEdit>,
     pub placeholder: String,
     pub placeholder_color: Color,
     /// [`El::placeholder_font`]: the placeholder's own style, as CSS's `::placeholder`; else the field's.
@@ -570,7 +574,7 @@ impl InputSpec {
         crate::el::used::mark_edit();
         Self {
             animate_layout: false,
-            edit,
+            edit: crate::cold::SharedBox::new(edit),
             placeholder: String::new(),
             placeholder_color: Color::WHITE.alpha(0.4),
             placeholder_style: None,
@@ -650,9 +654,14 @@ impl InputSpec {
 impl InputSpec {
     /// Resets every non-`edit` field to match [`InputSpec::new`], dropping all closures, vectors,
     /// and overrides strictly outside any pool borrow while keeping `edit.text`'s heap capacity.
-    /// Returns `false` if `self.edit.is_secure()` so secure specs drop and wipe immediately.
+    /// Returns `false` if `self` is secure or shares its `TextEdit` snapshot with another owner so
+    /// secure specs drop and wipe immediately and shared snapshots are never cloned to recycle.
     #[doc(hidden)] pub fn reset_for_pool(&mut self) -> bool {
-        if self.secure || !self.edit.reset_for_non_secure_pool() {
+        if self.secure
+            || self.edit.is_secure()
+            || !self.is_edit_unique()
+            || !self.edit.reset_for_non_secure_pool()
+        {
             return false;
         }
         self.animate_layout = false;
@@ -736,7 +745,7 @@ impl std::fmt::Debug for InputSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InputSpec")
             .field("animate_layout", &self.animate_layout)
-            .field("edit", &self.edit)
+            .field("edit", &*self.edit)
             .field("placeholder", &self.placeholder)
             .field("placeholder_color", &self.placeholder_color)
             .field("caret", &self.caret)
