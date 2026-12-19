@@ -296,7 +296,7 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
 ) -> u64 {
     let mut h = FxHasher::default();
     1u8.hash(&mut h);
-    let d = view.drawn()[i];
+    let d = view.drawn_at(i);
     let base = [
         round(f64::from(d[0]) + w.shift[0]),
         round(f64::from(d[1]) + w.shift[1]),
@@ -410,7 +410,7 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
     if !has_sub_print || !text_uses_local_origin(view, i, w, false) {
         return *w;
     }
-    let d = view.drawn()[i];
+    let d = view.drawn_at(i);
     let base = [
         round(f64::from(d[0]) + w.shift[0]),
         round(f64::from(d[1]) + w.shift[1]),
@@ -462,7 +462,7 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
     let local_origin = runs && text_uses_local_origin(view, i, w, long_field);
     let mut h = FxHasher::default();
     (2u8, n.input.is_some(), runs, t.redacted, local_origin, text_content_hash).hash(&mut h);
-    let d = view.drawn()[i];
+    let d = view.drawn_at(i);
     let base = if local_origin {
         [0.0, 0.0]
     } else {

@@ -711,7 +711,7 @@ fn classify_bounds_only_slot(
     if old.has_lbox || (old.elem_kids_print, old.elem_kids_count) != expected_elem_kids {
         return None;
     }
-    let d = view.drawn()[i];
+    let d = view.drawn_at(i);
     let (mut new_shift, mut new_transform) = if is_transform_container(view, i, s.role, &s.walk) {
         let ox = f64::from(d[0]) + s.walk.shift[0];
         let oy = f64::from(d[1]) + s.walk.shift[1];

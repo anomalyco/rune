@@ -1816,6 +1816,8 @@ pub mod input {
         mod presented_cursor_tests;
         #[path = "input/hit/register_tests.rs"]
         mod register_tests;
+        #[path = "input/spatial_hit_tests.rs"]
+        mod spatial_hit_tests;
         #[path = "input/hit_tests.rs"]
         mod tests;
     }

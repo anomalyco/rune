@@ -187,7 +187,7 @@ impl RuntimeCore {
     /// `i` lives inside an eligible retained layer (single null check when unused).
     #[inline]
     #[doc(hidden)] pub fn offset_rect_for_presented(&self, i: usize, r: [f32; 4]) -> [f32; 4] {
-        let Some((d, _, _, _)) = self.presented_pose_for(i) else { return r; };
+        let Some((d, _, _, _)) = self.presented_pose_for(i) else { return self.spatial_offset_edges(i, r); };
         [r[0] + d.x, r[1] + d.y, r[2] + d.x, r[3] + d.y]
     }
 
@@ -195,7 +195,7 @@ impl RuntimeCore {
     /// lives inside an eligible retained layer (single null check when unused).
     #[inline]
     #[doc(hidden)] pub fn offset_xywh_for_presented(&self, i: usize, r: [f32; 4]) -> [f32; 4] {
-        let Some((d, _, _, _)) = self.presented_pose_for(i) else { return r; };
+        let Some((d, _, _, _)) = self.presented_pose_for(i) else { return self.spatial_offset_xywh(i, r); };
         [r[0] + d.x, r[1] + d.y, r[2], r[3]]
     }
 
@@ -203,7 +203,7 @@ impl RuntimeCore {
     /// lives inside an eligible retained layer (single null check when unused).
     #[inline]
     #[doc(hidden)] pub fn presented_origin_for(&self, i: usize, x0: f32, y0: f32) -> [f32; 2] {
-        let Some((d, _, _, _)) = self.presented_pose_for(i) else { return [x0, y0]; };
+        let Some((d, _, _, _)) = self.presented_pose_for(i) else { return self.spatial_offset_point(i, x0, y0); };
         [x0 + d.x, y0 + d.y]
     }
 
@@ -212,7 +212,7 @@ impl RuntimeCore {
     /// scroll delta), shifting only clips introduced strictly below the layer root by `d`.
     #[inline]
     #[doc(hidden)] pub fn presented_clip_for(&self, i: usize, clip_pt: [f32; 4], include_self: bool) -> [f32; 4] {
-        let Some((d, root_t, outer, root_idx)) = self.presented_pose_for(i) else { return clip_pt; };
+        let Some((d, root_t, outer, root_idx)) = self.presented_pose_for(i) else { return self.spatial_clip_for_node(i, clip_pt, include_self); };
         if root_idx == Some(i) && !include_self { return outer; }
         let open = 9e5 / self.env.scale.max(1.0);
         let shift = |r: [f32; 4], o: Vec2| {
@@ -398,7 +398,9 @@ impl RuntimeCore {
         if !(zoom > 0.0 && zoom.is_finite()) { return DragHitKind::Client; }
         let (vx, vy) = (x / zoom, y / zoom);
         let exact_zoom = zoom == 1.0 || (vx * zoom == x && vy * zoom == y);
-        let safe_hit_grid = if exact_zoom || !self.should_use_grid(self.hit.hits.len(), vx, vy) {
+        let safe_hit_grid = if self.paint.spatial.is_active() {
+            exact_zoom
+        } else if exact_zoom || !self.should_use_grid(self.hit.hits.len(), vx, vy) {
             true
         } else {
             self.ensure_grid(GridKind::Hits, &self.hit.hits, |&e| e);
@@ -434,7 +436,9 @@ impl RuntimeCore {
             let rect = self.to_window(self.hit_screen_rect(hid, hr));
             rect[2] > rect[0] && rect[3] > rect[1] && crate::overlay::options::contains(rect, x, y)
         };
-        let safe_help_grid = if exact_zoom || !self.should_use_grid(self.hit.help_hits.len(), vx, vy) {
+        let safe_help_grid = if self.paint.spatial.is_active() {
+            exact_zoom
+        } else if exact_zoom || !self.should_use_grid(self.hit.help_hits.len(), vx, vy) {
             true
         } else {
             self.ensure_grid(GridKind::Help, &self.hit.help_hits, |&(id, r, _, _)| (id, r));
@@ -677,10 +681,10 @@ impl RuntimeCore {
         y: f32,
     ) -> (Option<NodeId>, Option<NodeId>, Vec<usize>) {
         let wheel = self.find_wheel_hit_at(x, y, |id, r| {
-            crate::overlay::options::contains(r, x, y).then_some(id)
+            self.hit_contains(id, r, x, y).then_some(id)
         });
         let help = self
-            .top_help_at(x, y, |_, r, _| crate::overlay::options::contains(r, x, y))
+            .top_help_at(x, y, |id, r, _| self.hit_contains(id, r, x, y))
             .map(|(id, _, _)| id);
         let mut both = Vec::new();
         self.collect_hits_at(

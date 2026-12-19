@@ -366,7 +366,7 @@ fn role_with_text(
     }
     // Its box in its container/viewport's local space, which scrolling and ancestor container
     // translations leave alone. Transform containers also hash their exact parent-space origin.
-    let d = view.drawn()[i];
+    let d = view.drawn_at(i);
     let r = rect(d, w.shift);
     [r.x0, r.y0, r.x1, r.y1].map(f64::to_bits).hash(&mut h);
     let is_tf = tree::is_transform_container(view, i, resolved_role, w);
@@ -642,7 +642,7 @@ fn role_with_text(
     // only the container node without invalidating descendant bounds or `Role::TextRun` leaves.
     let mut shift = w.shift;
     let origin = if tree::is_transform_container(view, i, resolved_role, w) {
-        let d = view.drawn()[i];
+        let d = view.drawn_at(i);
         let ox = f64::from(d[0]) + shift[0];
         let oy = f64::from(d[1]) + shift[1];
         shift = [-f64::from(d[0]), -f64::from(d[1])];
@@ -674,7 +674,7 @@ fn role_with_text(
         node.set_scroll_y_max(max);
     }
     if !more.is_some_and(|m| m.proxy.omit_bounds)
-        && let Some(bounds) = w.clip_bounds(rect(view.drawn()[i], shift), shift)
+        && let Some(bounds) = w.clip_bounds(rect(view.drawn_at(i), shift), shift)
     {
         node.set_bounds(bounds);
     }

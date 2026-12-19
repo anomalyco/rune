@@ -20,7 +20,7 @@ const MIN_DIM: usize = 8;
 const MAX_DIM: usize = 64;
 
 /// Upper entry count guaranteeing `len * MAX_CELLS_PER_RECT <= u32::MAX` for CSR offsets.
-const MAX_INDEXED_LEN: usize = (u32::MAX as usize) / MAX_CELLS_PER_RECT;
+pub(super) const MAX_INDEXED_LEN: usize = (u32::MAX as usize) / MAX_CELLS_PER_RECT;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)] pub struct GridStamp {

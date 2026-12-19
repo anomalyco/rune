@@ -693,9 +693,8 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
                 self.hit.hits.extend_from_slice(&k.hits[range.clone()]);
                 self.hit.copy_kept_packed_hits(range, k.hits.len(), bases[1], self.tree.nodes_gen(), self.commit.commit_gen(), None);
             }
-            let [wlo, whi] = merged_ranges[1];
+            let ([wlo, whi], [olo, ohi]) = (merged_ranges[1], merged_ranges[2]);
             if whi > wlo { self.hit.wheel_hits.extend_from_slice(&k.wheel[wlo as usize..whi as usize]); }
-            let [olo, ohi] = merged_ranges[2];
             if ohi > olo { self.hit.overlay_hits.extend_from_slice(&k.overlay[olo as usize..ohi as usize]); }
         } else {
             let mut sib = i;
@@ -706,6 +705,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             }
             if has_unboxed { self.paint.fast.or_insert().retained_unshiftable_shape = true; }
         }
+        self.hit.record_spatial_since(bases[1], bases[2], bases[3], bases[4], bases[5], self.paint.spatial.cur_sid());
         if found_marker || has_marker { self.paint.has_compositor_markers = true; }
         let [plo, phi] = merged_ranges[5];
         if phi > plo {

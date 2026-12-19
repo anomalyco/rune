@@ -24,6 +24,7 @@ impl RuntimeCore {
     fn modal_geom_stamp(&self) -> Option<crate::runtime::focus::ModalGeomStamp> {
         let n = self.tree.nodes.len();
         (self.tree.built
+            && !self.paint.spatial.is_active()
             && self.paint.drawn.len() == n
             && self.paint.inh_scratch.len() == n
             && (self.paint.drawn_scale.is_empty() || self.paint.drawn_scale.len() == n))

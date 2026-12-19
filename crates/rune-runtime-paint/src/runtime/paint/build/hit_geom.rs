@@ -204,7 +204,9 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
         #[cfg_attr(not(any(target_os = "windows", any(test, feature = "test-helpers"))), allow(unused_variables))]
         let (hit_changed, drag_changed, carry_hits_ptr) = {
             let prev = self.paint.keep.or_init().prev_hit_geom();
+            let spatial_changed = self.paint.spatial.is_active_entries() || self.paint.spatial.prev_had_spatial;
             let base_changed = !was_built
+                || spatial_changed
                 || prev_meta.scale_bits != cur_meta.scale_bits
                 || (prev_meta.flags & META_COMPARE_MASK) != (cur_meta.flags & META_COMPARE_MASK)
                 || meta_volatile
@@ -256,6 +258,8 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
             let drawn_changed = {
                 let prev = self.paint.keep.or_init().prev_hit_geom();
                 !was_built
+                    || self.paint.spatial.is_active_entries()
+                    || self.paint.spatial.prev_had_spatial
                     || self.paint.drawn.len() != prev.drawn.len()
                     || !self
                         .paint

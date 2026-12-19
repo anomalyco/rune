@@ -101,6 +101,10 @@ impl hit::HitState {
         shrink_vec(&mut self.overlay_hits, 32);
         shrink_vec(&mut self.help_hits, 32);
         shrink_vec(&mut self.drop_hits, 32);
+        shrink_vec(&mut self.spatial_runs, 0);
+        shrink_vec(&mut self.wheel_spatial_runs, 0);
+        shrink_vec(&mut self.help_spatial_runs, 0);
+        shrink_vec(&mut self.drop_spatial_runs, 0);
         self.clear_disabled_cursor_cache();
         self.clear_grids();
     }
@@ -112,6 +116,11 @@ impl hit::HitState {
         self.help_hits = Vec::new();
         self.help_held = None;
         self.drop_hits = Vec::new();
+        self.spatial_runs = Vec::new();
+        self.wheel_spatial_runs = Vec::new();
+        self.help_spatial_runs = Vec::new();
+        self.drop_spatial_runs = Vec::new();
+        self.has_spatial_overlay_hit = false;
         self.clear_disabled_cursor_cache();
         self.clear_grids();
     }

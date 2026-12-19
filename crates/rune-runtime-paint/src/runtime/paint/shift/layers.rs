@@ -80,9 +80,26 @@ fn shift_outer_or_inner_clip(clip: &mut [f32; 4], outer: [f32; 4], shift_x: f32,
     }
 }
 
+#[cfg(any(test, feature = "test-helpers"))]
+rune_core::tls::thread_local! {
+    static SHIFT_INSTANCES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)] pub fn reset_shift_instances_calls() {
+    SHIFT_INSTANCES_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)] pub fn shift_instances_calls() -> usize {
+    SHIFT_INSTANCES_CALLS.with(std::cell::Cell::get)
+}
+
 /// Shifts a contiguous subtree instance slice in place.
 #[inline]
 #[doc(hidden)] pub fn shift_instances(instances: &mut [Instance], plan: &ShiftPlan) {
+    #[cfg(any(test, feature = "test-helpers"))]
+    SHIFT_INSTANCES_CALLS.with(|c| c.set(c.get().saturating_add(1)));
     let mut layer_depth = 0u32;
     for q in instances {
         shift_instance_at_depth(q, plan, &mut layer_depth);

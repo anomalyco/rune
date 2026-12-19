@@ -185,7 +185,7 @@ pub(super) fn prepare_scroll_batch(
                 continue;
             }
             let w = walk_at(view, i);
-            let d = view.drawn()[i];
+            let d = view.drawn_at(i);
             let origin = [f64::from(d[0]) + w.shift[0], f64::from(d[1]) + w.shift[1]];
             let omit = view.nodes()[i]
                 .a11y
@@ -527,7 +527,7 @@ fn walk_at(view: SemanticView<'_>, i: usize) -> Walk {
     } else if !pn.a11y.disabled && pn.handlers.get().is_some_and(|h| h.on_a11y_action.is_some()) {
         w.flags.set(WalkFlags::DELEGATED_A11Y);
     }
-    let pr = view.drawn()[p];
+    let pr = view.drawn_at(p);
     if pn.clips_y() {
         w.clip_y = [w.clip_y[0].max(pr[1]), w.clip_y[1].min(pr[1] + pr[3].max(0.0))];
     }

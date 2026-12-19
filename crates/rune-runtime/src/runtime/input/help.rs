@@ -456,7 +456,7 @@ impl RuntimeCore {
         let tag = Some(TEXT_HELP + k);
         self.hit.help_hits().iter()
             .filter(|&&(hid, _, _, link)| hid == id && link == tag)
-            .map(|&(_, r, _, _)| r)
+            .filter_map(|&(_, r, _, _)| { let w = self.hit_screen_rect(id, r); (w[2] > w[0] && w[3] > w[1]).then_some(w) })
             .reduce(union_rect)
             .or_else(|| self.text_help_boxes_for(i, k, rect).into_iter().map(|(_, r)| r).reduce(union_rect))
     }

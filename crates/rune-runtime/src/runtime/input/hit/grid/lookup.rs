@@ -82,6 +82,9 @@ impl RuntimeCore {
         entry_of: impl FnMut(&E) -> (NodeId, [f32; 4]),
         mut f: impl FnMut(usize, &E) -> Option<T>,
     ) -> Option<T> {
+        if !self.spatial_runs_for(kind).is_empty() && self.paint.spatial.is_active() {
+            return self.find_spatial_rev_in_grid(kind, slice, x, y, entry_of, f);
+        }
         if !self.should_use_grid(slice.len(), x, y) {
             return slice.iter().enumerate().rev().find_map(|(k, e)| f(k, e));
         }
@@ -115,6 +118,10 @@ impl RuntimeCore {
 
     #[inline]
     #[doc(hidden)] pub fn for_each_base_hit_at(&self, x: f32, y: f32, mut f: impl FnMut(NodeId, [f32; 4])) {
+        if !self.hit.spatial_runs.is_empty() && self.paint.spatial.is_active() {
+            self.for_each_base_hit_spatial_at(x, y, f);
+            return;
+        }
         let slice = &self.hit.hits;
         if !self.should_use_grid(slice.len(), x, y) {
             for &(id, r) in slice { f(id, r); }
@@ -290,8 +297,11 @@ impl RuntimeCore {
             }
             (true, true) => {
                 if self.paint.has_active_retained_layers() { self.collect_hits_both_with_presented(x, y, resolve, out); return; }
-                let use_h = self.should_use_grid(self.hit.hits.len(), x, y);
-                let use_d = self.should_use_grid(self.hit.drop_hits.len(), x, y);
+                let spatial_on = self.paint.spatial.is_active();
+                let use_h = !(spatial_on && !self.hit.spatial_runs.is_empty())
+                    && self.should_use_grid(self.hit.hits.len(), x, y);
+                let use_d = !(spatial_on && !self.hit.drop_spatial_runs.is_empty())
+                    && self.should_use_grid(self.hit.drop_hits.len(), x, y);
                 if use_h {
                     self.ensure_grid(GridKind::Hits, &self.hit.hits, |&e| e);
                 }

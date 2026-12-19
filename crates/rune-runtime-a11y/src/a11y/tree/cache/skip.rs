@@ -275,7 +275,7 @@ fn find_in_unclaimed_gaps(
                 if (pr.flags & super::F_SUBTREE_GONE) != 0 {
                     continue;
                 }
-                let dn = drawn[nj];
+                let dn = view.drawn_at(nj);
                 let dp = prev_drawn[oj];
                 if dn[0].to_bits() != dp[0].to_bits()
                     || dn[1].to_bits() != dp[1].to_bits()
@@ -296,7 +296,7 @@ fn find_in_unclaimed_gaps(
                 if (pr.flags & super::F_SUBTREE_GONE) != 0 {
                     continue;
                 }
-                let dn = drawn[nj];
+                let dn = view.drawn_at(nj);
                 let dp = prev_drawn[oj];
                 if dn[2].to_bits() != dp[2].to_bits()
                     || dn[3].to_bits() != dp[3].to_bits()
