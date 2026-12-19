@@ -320,3 +320,315 @@ fn scoped_layout_read_finds_text_highlight_inside_scope() {
     assert!(b.is_some_and(|x| x >= 120.0), "panel-b highlight starts in panel-b: {b:?}");
     assert_eq!(missing, None, "missing scope returns None for text highlights");
 }
+
+#[test]
+fn first_time_read_on_mounted_unmoved_key_settles_in_one_pass() {
+    use std::cell::{Cell, RefCell};
+
+    struct State {
+        open: bool,
+        runs: Cell<usize>,
+        seen: RefCell<Vec<(Option<f32>, Option<f32>, Option<f32>)>>,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        s.runs.set(s.runs.get() + 1);
+        if s.open {
+            s.seen.borrow_mut().push((
+                cx.layout_with("model", |r| r[1]),
+                cx.window_layout_with("model", |r| r[1]),
+                cx.layout_with("dup", |r| r[2]),
+            ));
+        }
+        col()
+            .w_full()
+            .h_full()
+            .child(
+                col()
+                    .key("scroller")
+                    .w(200.0)
+                    .h(100.0)
+                    .scroll(crate::ScrollSpec { stick_bottom: false })
+                    .child(el().w_full().h(40.0))
+                    .child(el().key("model").size(80.0, 24.0))
+                    .child(el().w_full().h(200.0)),
+            )
+            .child(col().key("a").child(el().key("dup").size(30.0, 10.0)))
+            .child(col().key("b").child(el().key("dup").size(90.0, 10.0)))
+    }
+
+    let mut rt = Runtime::new(
+        State { open: false, runs: Cell::new(0), seen: RefCell::new(Vec::new()) },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_to_instant("scroller", 0.0, 25.0));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.tree.built);
+    assert!(!rt.commit.layout_seen.rects.contains_key("model"));
+
+    let runs_before = rt.state.runs.get();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.open = true;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.runs.get() - runs_before, 1, "already-mounted unmoved keys settle in 1 pass");
+    assert_eq!(*rt.state.seen.borrow(), vec![(Some(40.0), Some(15.0), Some(30.0))]);
+}
+
+#[test]
+fn first_time_read_on_newly_mounted_key_settles_on_pass_two() {
+    use std::cell::{Cell, RefCell};
+
+    struct State {
+        open: bool,
+        runs: Cell<usize>,
+        seen: RefCell<Vec<Option<[f32; 4]>>>,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        s.runs.set(s.runs.get() + 1);
+        let mut root = col().w_full().h_full();
+        if s.open {
+            s.seen.borrow_mut().push(cx.window_layout_with("late", |r| r));
+            root = root.child(el().key("late").size(80.0, 24.0));
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(
+        State { open: false, runs: Cell::new(0), seen: RefCell::new(Vec::new()) },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let runs_before = rt.state.runs.get();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.open = true;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.runs.get() - runs_before, 2, "newly mounted key must settle on Pass 2");
+    assert_eq!(*rt.state.seen.borrow(), vec![None, Some([0.0, 0.0, 80.0, 24.0])]);
+}
+
+#[test]
+fn first_time_read_on_moving_mounted_key_triggers_pass_two() {
+    use std::cell::{Cell, RefCell};
+
+    struct State {
+        open: bool,
+        width: f32,
+        runs: Cell<usize>,
+        seen: RefCell<Vec<Option<f32>>>,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        s.runs.set(s.runs.get() + 1);
+        if s.open {
+            s.seen.borrow_mut().push(cx.layout_with("target", |r| r[2]));
+        }
+        col().w_full().h_full().child(el().key("target").size(s.width, 24.0))
+    }
+
+    let mut rt = Runtime::new(
+        State { open: false, width: 100.0, runs: Cell::new(0), seen: RefCell::new(Vec::new()) },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let runs_before = rt.state.runs.get();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.open = true;
+        s.width = 180.0;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.runs.get() - runs_before, 2, "moved key must trigger Pass 2");
+    assert_eq!(*rt.state.seen.borrow(), vec![Some(100.0), Some(180.0)]);
+}
+
+#[test]
+fn first_time_read_inside_memo_seeds_and_replays_same_rect() {
+    use std::cell::Cell;
+
+    struct State {
+        open: bool,
+        tick: u32,
+        width: f32,
+        runs: Cell<usize>,
+        memo_builds: Cell<usize>,
+        seen: Cell<Option<[f32; 4]>>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.runs.set(s.runs.get() + 1);
+        let mut root = col().w_full().h_full().pl(15.0).pt(25.0).child(el().key("anchor").size(s.width, 20.0));
+        if s.open {
+            let popup = crate::memo::memo("picker", 0u8, || {
+                s.memo_builds.set(s.memo_builds.get() + 1);
+                s.seen.set(crate::memo::window_layout_with("anchor", |r| r));
+                el().size(40.0, 40.0)
+            });
+            root = root.child(popup);
+        }
+        let _ = s.tick;
+        root
+    }
+
+    let mut rt = Runtime::new(
+        State { open: false, tick: 0, width: 90.0, runs: Cell::new(0), memo_builds: Cell::new(0), seen: Cell::new(None) },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let runs_before = rt.state.runs.get();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.open = true;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.runs.get() - runs_before, 1);
+    assert_eq!(rt.state.memo_builds.get(), 1);
+    assert_eq!(rt.state.seen.get(), Some([15.0, 25.0, 90.0, 20.0]));
+
+    let runs_before = rt.state.runs.get();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tick += 1;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.runs.get() - runs_before, 1);
+    assert_eq!(rt.state.memo_builds.get(), 1, "memo must replay on identical seeded rect");
+
+    rt.update(|s, tx| {
+        tx.instant();
+        s.width = 130.0;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.memo_builds.get(), 2, "replayed memo must stay subscribed when anchor moves");
+    assert_eq!(rt.state.seen.get(), Some([15.0, 25.0, 130.0, 20.0]));
+}
+
+#[test]
+fn first_time_read_on_exiting_key_returns_none() {
+    use std::cell::{Cell, RefCell};
+
+    struct State {
+        show: bool,
+        read: bool,
+        runs: Cell<usize>,
+        seen: RefCell<Vec<Option<[f32; 4]>>>,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        s.runs.set(s.runs.get() + 1);
+        if s.read {
+            s.seen.borrow_mut().push(cx.window_layout_with("ghost", |r| r));
+        }
+        let parent = col().key("parent").w_full().h_full();
+        if s.show {
+            parent.child(
+                el().key("ghost")
+                    .size(60.0, 24.0)
+                    .fill(crate::color::Color::WHITE)
+                    .transition(crate::Transition::offset(24.0, 0.0))
+                    .transition_motion(crate::Anim::INSTANT, crate::Curve::tween(0.2, crate::Easing::EASE_OUT)),
+            )
+        } else {
+            parent.child_exit(crate::Transition::offset(-24.0, 0.0))
+        }
+    }
+
+    let mut rt = Runtime::new(
+        State { show: true, read: false, runs: Cell::new(0), seen: RefCell::new(Vec::new()) },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0);
+    rt.update(|s, tx| {
+        s.show = false;
+        tx.animated();
+    });
+    rt.frame(0.0);
+    assert!(rt.tree.nodes.len() > rt.commit.memo.present_len, "ghost stays in exiting tail");
+    assert!(rt.elements().into_iter().any(|e| e.key.as_deref() == Some("ghost") && e.exiting));
+
+    let runs_before = rt.state.runs.get();
+    rt.update(|s, _| s.read = true);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.runs.get() - runs_before, 1);
+    assert_eq!(*rt.state.seen.borrow(), vec![None], "exiting key must not be returned by fallback");
+}
+
+#[test]
+fn first_time_read_skips_fallback_after_release_hidden_and_indexes_past_scan_limit() {
+    use std::cell::{Cell, RefCell};
+
+    struct State {
+        read_all: bool,
+        runs: Cell<usize>,
+        first_seen: RefCell<Option<Option<f32>>>,
+        widths: RefCell<Vec<Option<f32>>>,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        s.runs.set(s.runs.get() + 1);
+        if s.read_all {
+            let widths: Vec<_> = (0..12).map(|i| cx.layout_with(&format!("k{i}"), |r| r[2])).collect();
+            let mut first = s.first_seen.borrow_mut();
+            if first.is_none() {
+                *first = Some(widths[0]);
+            }
+            *s.widths.borrow_mut() = widths;
+        }
+        col().w_full().h_full().children((0..12).map(|i| el().key(format!("k{i}")).size(10.0 + i as f32, 8.0)))
+    }
+
+    let mut rt = Runtime::new(
+        State { read_all: false, runs: Cell::new(0), first_seen: RefCell::new(None), widths: RefCell::new(Vec::new()) },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // 12 first-time reads exceed `SCAN_READS` (8) and still settle in 1 pass via lazy `KeyIndex`.
+    let runs_before = rt.state.runs.get();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.read_all = true;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.runs.get() - runs_before, 1);
+    let expected: Vec<_> = (0..12).map(|i| Some(10.0 + i as f32)).collect();
+    assert_eq!(*rt.state.widths.borrow(), expected);
+
+    // After `release_hidden`, `tree.built` is false so a fresh runtime's first-time read skips fallback.
+    let mut rt2 = Runtime::new(
+        State { read_all: false, runs: Cell::new(0), first_seen: RefCell::new(None), widths: RefCell::new(Vec::new()) },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt2.frame(0.0);
+    rt2.core_mut().release_hidden();
+    assert!(!rt2.tree.built);
+    let runs_before = rt2.state.runs.get();
+    rt2.update(|s, tx| {
+        tx.instant();
+        s.read_all = true;
+    });
+    rt2.frame(1.0 / 60.0);
+    assert_eq!(*rt2.state.first_seen.borrow(), Some(None), "release_hidden disables Pass-1 fallback");
+    assert_eq!(rt2.state.runs.get() - runs_before, 2);
+}

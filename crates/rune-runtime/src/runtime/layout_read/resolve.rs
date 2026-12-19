@@ -29,7 +29,83 @@ impl types::TreeState {
     }
 }
 
+fn placed_in(
+    nodes: &[Node], tables: &types::NodeTables, scrolls: &HashMap<NodeId, ScrollState>,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>, viewport: (f32, f32),
+    inset_win: impl FnOnce() -> [f32; 4], has_sticky: bool, i: usize, scrolled: bool,
+) -> [f32; 4] {
+    let unscrolled;
+    let scrolls = if scrolled { scrolls } else { unscrolled = HashMap::default(); &unscrolled };
+    let t = nodes[i].target;
+    let [mut sx, mut sy] = if scrolled {
+        let [mut dx, mut dy] = scrolled_delta_f64(nodes, scrolls, virtuals, i);
+        if has_sticky {
+            let [st_dx, st_dy] = sticky::target_shift(nodes, tables, scrolls, virtuals, i);
+            dx += f64::from(st_dx);
+            dy += f64::from(st_dy);
+        }
+        [dx, dy]
+    } else {
+        [0.0, virtual_layout_origin_between_in(nodes, virtuals, i, None)]
+    };
+    if let Some(anc) = std::iter::successors(Some(i), |&p| nodes[p].parent()).find(|&p| nodes[p].above.is_some())
+        && let Some(a) = &nodes[anc].above
+    {
+        let inset_win = inset_win();
+        let target = if a.rect.is_some() { a.explicit_target() } else { anchor_index(nodes, anc, a).map(|k| sticky::anchored_target(nodes, tables, scrolls, virtuals, k, viewport, inset_win)) };
+        if let Some(at) = target {
+            let b = anchor::boundary_index(nodes, anc);
+            let win = if a.backdrop { [0.0, 0.0, viewport.0, viewport.1] } else { inset_win };
+            let bounds = if a.rect.is_some() { anchor::anchor_bounds_zoomed(nodes, tables, scrolls, virtuals, b, viewport, win) } else { anchor::anchor_bounds(nodes, tables, scrolls, virtuals, b, viewport, win) };
+            let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
+            let (ax, ay, _, _) = anchor_position(a, at, (w, h), bounds);
+            sx += f64::from(ax - nodes[anc].target[0]);
+            sy += f64::from(ay - nodes[anc].target[1]);
+        }
+    }
+    // Layout's own size, not the edges' difference, which rounds differently where it sits.
+    [(f64::from(t[0]) + sx) as f32, (f64::from(t[1]) + sy) as f32, nodes[i].local.w, nodes[i].local.h]
+}
+
+impl Measurement<'_> {
+    #[doc(hidden)] pub fn with_layout_fallback_build<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        if !layout_fallback_active() { return f(self); }
+        let seen = self.layout_seen.clone();
+        with_fallback_build(&seen, || f(self))
+    }
+
+    #[doc(hidden)] pub fn with_committed_layout_fallback<R>(&self, f: impl FnOnce() -> R) -> R {
+        let index = std::cell::OnceCell::new();
+        with_committed_fallback(&self.layout_seen, |cfg, misses, key| {
+            let (scope, key, scrolled) = parse_layout_key(key)?;
+            let present = &self.nodes[..cfg.present_len.min(self.nodes.len())];
+            let first = if misses >= key_index::SCAN_READS {
+                index.get_or_init(|| KeyIndex::of(present)).first_in(present, scope, key)
+            } else {
+                key_index::scan_first_in(present, scope, key)
+            };
+            Some(first.map(|i| placed_in(present, self.tables, self.scrolls, self.virtuals, self.viewport, || self.anchor_window_bounds(false), cfg.has_sticky, i, scrolled)))
+        }, f)
+    }
+}
+
 impl RuntimeCore {
+    /// Enables first-time `seen_rect` fallback against the committed present tree for a committing
+    /// pass-0 measurement, then merges any resolved entries into `layout_seen.rects`.
+    #[doc(hidden)] pub fn with_layout_fallback<R>(&mut self, committing: bool, passes: usize, f: impl FnOnce(&mut Self) -> R) -> R {
+        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        let env = ColdLayoutEnv { viewport: self.viewport, scale: self.env.scale };
+        let cfg = (committing && passes == 0 && self.commit.commits > 0 && self.tree.built
+            && present_len > 0 && self.commit.layout_seen.settled_env == Some(env))
+            .then_some(FallbackConfig { present_len, has_sticky: self.tree.has_sticky });
+        let (out, seeded) = with_fallback_session(cfg, || f(self));
+        if !seeded.is_empty() {
+            let rects = &mut *self.commit.layout_seen.rects;
+            for (key, rect) in seeded { rects.entry(key).or_insert(rect); }
+        }
+        out
+    }
+
     /// Node `i`'s laid-out rect `[x, y, w, h]` in window points, after its viewports' scrolling
     /// and any sticky shift on `i` or its ancestors.
     #[doc(hidden)] pub fn laid_out(&self, nodes: &[Node], i: usize) -> [f32; 4] {
@@ -39,65 +115,12 @@ impl RuntimeCore {
     /// [`Self::laid_out`], or when not `scrolled`, where it would be with every viewport
     /// scrolled to its origin and no sticky shift applied, which only a commit moves.
     #[doc(hidden)] pub fn placed(&self, nodes: &[Node], i: usize, scrolled: bool) -> [f32; 4] {
-        let unscrolled;
-        let scrolls = if scrolled { &self.scroll.scrolls } else { unscrolled = HashMap::default(); &unscrolled };
-        let t = nodes[i].target;
-        let [mut sx, mut sy] = if scrolled {
-            let [mut dx, mut dy] = scrolled_delta_f64(nodes, scrolls, &self.commit.virtuals, i);
-            if self.tree.has_sticky || !std::ptr::eq(nodes, self.tree.nodes.as_slice()) {
-                let [st_dx, st_dy] = sticky::target_shift(
-                    nodes,
-                    &self.tree.tables,
-                    scrolls,
-                    &self.commit.virtuals,
-                    i,
-                );
-                dx += f64::from(st_dx);
-                dy += f64::from(st_dy);
-            }
-            [dx, dy]
-        } else {
-            [0.0, virtual_layout_origin_between_in(nodes, &self.commit.virtuals, i, None)]
-        };
-        if let Some(anc) = std::iter::successors(Some(i), |&p| nodes[p].parent()).find(|&p| nodes[p].above.is_some())
-            && let Some(a) = &nodes[anc].above
-        {
-            let inset_win = self.anchor_window_bounds(false);
-            let target = if a.rect.is_some() {
-                a.explicit_target()
-            } else {
-                anchor_index(nodes, anc, a).map(|k| {
-                    sticky::anchored_target(nodes, &self.tree.tables, scrolls, &self.commit.virtuals, k, self.viewport, inset_win)
-                })
-            };
-            if let Some(at) = target {
-                let b = anchor::boundary_index(nodes, anc);
-                let win = if a.backdrop { [0.0, 0.0, self.viewport.0, self.viewport.1] } else { inset_win };
-                let bounds = if a.rect.is_some() {
-                    anchor::anchor_bounds_zoomed(nodes, &self.tree.tables, scrolls, &self.commit.virtuals, b, self.viewport, win)
-                } else {
-                    anchor::anchor_bounds(nodes, &self.tree.tables, scrolls, &self.commit.virtuals, b, self.viewport, win)
-                };
-                let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
-                let (ax, ay, _, _) = anchor_position(a, at, (w, h), bounds);
-                sx += f64::from(ax - nodes[anc].target[0]);
-                sy += f64::from(ay - nodes[anc].target[1]);
-            }
-        }
-        // Layout's own size, not the edges' difference, which rounds differently where it sits.
-        [(f64::from(t[0]) + sx) as f32, (f64::from(t[1]) + sy) as f32, nodes[i].local.w, nodes[i].local.h]
+        let has_sticky = self.tree.has_sticky || !std::ptr::eq(nodes, self.tree.nodes.as_slice());
+        placed_in(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, self.viewport, || self.anchor_window_bounds(false), has_sticky, i, scrolled)
     }
 
     #[doc(hidden)] pub fn layout_of(&self, nodes: &[Node], index: Option<&KeyIndex>, key: &str) -> Option<[f32; 4]> {
-        if key == SELECTION || key == TOUCH_SELECTION || key.starts_with(ANCHOR) || is_field_selection_read_key(key) { return None; }
-        let (scope, key, scrolled) = if let Some(rest) = key.strip_prefix(WINDOW) {
-            let (scope, key) = split_scoped_key(rest);
-            (scope, key, true)
-        } else {
-            let (scope, key) = split_scoped_key(key);
-            let key = if scope.is_some() { key } else { decode_user_key(key) };
-            (scope, key, false)
-        };
+        let (scope, key, scrolled) = parse_layout_key(key)?;
         let first = match index {
             Some(index) => index.first_in(nodes, scope, key),
             None => key_index::scan_first_in(nodes, scope, key),
@@ -373,7 +396,7 @@ impl RuntimeCore {
                 break;
             }
             self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::LayoutBoundsChanged);
-            measured = self.measure(app, tx);
+            measured = without_layout_fallback(|| self.measure(app, tx));
         }
         if !settled { self.layout_moved(Some(std::mem::take(&mut measured.layout_reads)), Some((&measured.nodes, &measured.selection)), true); }
         self.commit
