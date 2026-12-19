@@ -247,9 +247,12 @@ function cancelBodyQuietly(body) {
     }
 }
 
-export function fetchWasmModule(url, maxBytes, timeoutMs, onDone) {
+export function fetchWasmModule(url, maxBytes, timeoutMs, onDone, pinned = false) {
     const cap = Math.max(MIN_WASM_BYTES, maxBytes >>> 0);
     const timeout = Math.max(1, timeoutMs >>> 0);
+    // When pinned, forward any bounded (<= cap) payload to Rust so `verify_wasm_bytes`
+    // classifies short or bad-magic responses as `Integrity` instead of `FetchFailed`.
+    const allowUnvalidated = Boolean(pinned);
     const controller = typeof globalThis.AbortController === 'function' ? new AbortController() : null;
     let aborted = false;
     let settled = false;
@@ -386,7 +389,7 @@ export function fetchWasmModule(url, maxBytes, timeoutMs, onDone) {
                     if (controller) { try { controller.abort(); } catch {} }
                     throw new Error('wasm response blob exceeds max_wasm_bytes');
                 }
-                if (blob.size < MIN_WASM_BYTES) {
+                if (!allowUnvalidated && blob.size < MIN_WASM_BYTES) {
                     finish(null);
                     return;
                 }
@@ -400,7 +403,7 @@ export function fetchWasmModule(url, maxBytes, timeoutMs, onDone) {
                 }
                 bytes = new Uint8Array(ab);
             } else if (declared !== null && typeof resp.arrayBuffer === 'function') {
-                if (declared < MIN_WASM_BYTES) {
+                if (!allowUnvalidated && declared < MIN_WASM_BYTES) {
                     finish(null);
                     return;
                 }
@@ -415,7 +418,7 @@ export function fetchWasmModule(url, maxBytes, timeoutMs, onDone) {
                 if (controller) { try { controller.abort(); } catch {} }
                 throw new Error('unbounded non-streaming wasm response: missing body stream, blob(), and Content-Length');
             }
-            finish(isValidWasmBytes(bytes, cap) ? bytes : null);
+            finish(allowUnvalidated || isValidWasmBytes(bytes, cap) ? bytes : null);
         } catch (err) {
             finish(null, err instanceof Error ? err : new Error(String(err)));
         }

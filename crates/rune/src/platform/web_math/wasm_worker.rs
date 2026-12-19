@@ -343,6 +343,11 @@ impl WasmWorkerConfig {
     /// Pins the exact byte length required for the `.wasm` module before instantiation.
     pub fn expected_size(mut self, bytes: usize) -> Self { self.expected_size = Some(bytes); self }
 
+    /// Returns `true` when either a BLAKE3 digest or exact byte length pin is configured.
+    pub(crate) fn has_integrity_pin(&self) -> bool {
+        self.blake3.is_some() || self.expected_size.is_some()
+    }
+
     /// Validates all caps, deadlines, and export identifiers.
     pub fn validate(&self) -> Result<(), WasmWorkerError> {
         if self.max_wasm_bytes < MIN_WASM_BYTES || self.max_wasm_bytes > u32::MAX as usize {
@@ -471,6 +476,23 @@ pub fn verify_wasm_bytes(bytes: &[u8], config: &WasmWorkerConfig) -> Result<(), 
         }
     }
     validate_wasm_bytes(bytes, config.max_wasm_bytes)
+}
+
+/// Classifies the outcome of a browser `.wasm` URL fetch (`None` for transport, HTTP, HTML-MIME,
+/// timeout, or `max_wasm_bytes` cap failures; `Some(bytes)` for a bounded payload).
+///
+/// Pinned configs (`blake3` or `expected_size` set) preserve [`verify_wasm_bytes`] errors so
+/// truncated or bad-magic payloads report [`WasmWorkerError::Integrity`]. Unpinned configs keep
+/// [`WasmWorkerError::FetchFailed`] for any rejected fetched payload.
+pub(crate) fn classify_fetched_wasm(
+    bytes: Option<&[u8]>,
+    config: &WasmWorkerConfig,
+) -> Result<(), WasmWorkerError> {
+    let Some(bytes) = bytes else {
+        return Err(WasmWorkerError::FetchFailed);
+    };
+    let check = verify_wasm_bytes(bytes, config);
+    if config.has_integrity_pin() { check } else { check.map_err(|_| WasmWorkerError::FetchFailed) }
 }
 
 /// Normalizes and validates a `.wasm` module URL, rejecting empty strings, control characters,

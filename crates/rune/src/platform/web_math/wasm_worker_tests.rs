@@ -867,3 +867,59 @@ fn integrity_failure_is_terminal_and_never_spawns_or_retries() {
         vec![WorkerEffect::Complete { job: 3, result: Err(WasmWorkerError::Integrity) }]
     );
 }
+
+#[test]
+fn fetched_wasm_classification_for_pinned_and_unpinned_urls() {
+    let wasm = [0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
+    let digest = *rune_core::blake3::hash(&wasm).as_bytes();
+    let plain = WasmWorkerConfig::default().with_max_wasm_bytes(16);
+    let by_hash = plain.clone().blake3(digest);
+    let size_only = plain.clone().expected_size(wasm.len());
+    let pinned = by_hash.clone().expected_size(wasm.len());
+
+    assert!(!plain.has_integrity_pin());
+    assert!(by_hash.has_integrity_pin());
+    assert!(size_only.has_integrity_pin());
+    assert!(pinned.has_integrity_pin());
+
+    // Short (< MIN_WASM_BYTES) payloads fail with Integrity on every pinned config.
+    for short in [b"".as_slice(), &wasm[..4], &wasm[..7]] {
+        assert_eq!(classify_fetched_wasm(Some(short), &by_hash), Err(WasmWorkerError::Integrity));
+        assert_eq!(classify_fetched_wasm(Some(short), &size_only), Err(WasmWorkerError::Integrity));
+        assert_eq!(classify_fetched_wasm(Some(short), &pinned), Err(WasmWorkerError::Integrity));
+        assert_eq!(classify_fetched_wasm(Some(short), &plain), Err(WasmWorkerError::FetchFailed));
+    }
+
+    // Bad-magic payloads fail with Integrity when blake3 is pinned (or size mismatches),
+    // InvalidModule when only expected_size matches, and FetchFailed when unpinned.
+    let bad_same_len = b"not a wasm!!".as_slice();
+    let bad_diff_len = b"<!doctype html>".as_slice();
+    for bad in [bad_same_len, bad_diff_len] {
+        assert_eq!(classify_fetched_wasm(Some(bad), &by_hash), Err(WasmWorkerError::Integrity));
+        assert_eq!(classify_fetched_wasm(Some(bad), &pinned), Err(WasmWorkerError::Integrity));
+        assert_eq!(classify_fetched_wasm(Some(bad), &plain), Err(WasmWorkerError::FetchFailed));
+    }
+    assert_eq!(classify_fetched_wasm(Some(bad_diff_len), &size_only), Err(WasmWorkerError::Integrity));
+    assert!(matches!(
+        classify_fetched_wasm(Some(bad_same_len), &size_only),
+        Err(WasmWorkerError::InvalidModule(_))
+    ));
+
+    // Valid bytes succeed; None (transport/HTTP/HTML/cap failure) stays FetchFailed.
+    for cfg in [&plain, &by_hash, &size_only, &pinned] {
+        assert_eq!(classify_fetched_wasm(Some(&wasm), cfg), Ok(()));
+        assert_eq!(classify_fetched_wasm(None, cfg), Err(WasmWorkerError::FetchFailed));
+    }
+
+    // Pinned lazy URL fetches receiving short or bad-magic payloads transition terminally to Failed(Integrity).
+    for payload in [&wasm[..4], bad_same_len] {
+        let mut m = WorkerMachine::<u32>::new_lazy(pinned.clone());
+        let fx = collect_fx(&mut m, WorkerEvent::Enqueue { job: 1, input_len: 1, now: 0.0 });
+        let WorkerEffect::FetchModule { attempt } = fx[0] else { panic!("expected FetchModule") };
+        let result = classify_fetched_wasm(Some(payload), m.config());
+        let fx = collect_fx(&mut m, WorkerEvent::ModuleFetched { attempt, result, now: 5.0 });
+        assert_eq!(fx, vec![WorkerEffect::Complete { job: 1, result: Err(WasmWorkerError::Integrity) }]);
+        assert_eq!(m.status(), WasmWorkerStatus::Failed);
+        assert_eq!(m.check_admit(1), Err(WasmWorkerError::Integrity));
+    }
+}
