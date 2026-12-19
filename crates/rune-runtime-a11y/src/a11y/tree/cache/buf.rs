@@ -89,6 +89,7 @@ impl CachedNode {
     #[doc(hidden)] pub scrollers: Vec<(usize, Walk)>,
     #[doc(hidden)] pub sticky: Vec<(usize, [f64; 2])>,
     #[doc(hidden)] pub modal_live: Vec<(u64, u64)>,
+    #[doc(hidden)] pub expand_static_text_runs: bool,
 }
 
 impl WalkBuf {

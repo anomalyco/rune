@@ -326,7 +326,7 @@ use presentation::FitHold;
     #[doc(hidden)] pub a11y_revision: u64,
     /// Whether the OS currently reports an active screen reader (defaults to `false` in
     /// `Runtime::new` so headless tests stay deterministic).
-    #[doc(hidden)] pub system_screen_reader: bool, #[doc(hidden)] pub system_screen_reader_cell: Rc<std::cell::Cell<bool>>, #[doc(hidden)] pub system_screen_reader_read: bool,
+    #[doc(hidden)] pub system_screen_reader: bool, #[doc(hidden)] pub system_screen_reader_cell: Rc<std::cell::Cell<bool>>, #[doc(hidden)] pub system_screen_reader_read: bool, #[doc(hidden)] pub a11y_expand_static_text_runs: bool,
     /// Covered-window screen-reader refresh pacer (`semantic::hooks::covered`).
     #[doc(hidden)] pub covered_a11y: semantic::hooks::covered::State,
     /// `CommitState::commits` snapshot when `covered_a11y` was armed; any intervening commit
@@ -536,7 +536,7 @@ impl HostState {
             haptics: Default::default(),
             a11y: None,
             a11y_revision: 0,
-            system_screen_reader: false, system_screen_reader_cell: Rc::new(std::cell::Cell::new(false)), system_screen_reader_read: false,
+            system_screen_reader: false, system_screen_reader_cell: Rc::new(std::cell::Cell::new(false)), system_screen_reader_read: false, a11y_expand_static_text_runs: true,
             covered_a11y: semantic::hooks::covered::State::Idle,
             covered_a11y_commit: 0,
             page: None,

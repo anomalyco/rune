@@ -292,6 +292,7 @@ fn role_with_text(
         (
             t.redacted,
             t.selectable,
+            text::emits_text_runs(view, i),
             t.flags.has(crate::el::TextFlags::NO_LINK_MENU),
             t.cold.on_link.is_some(),
             t.cold.on_link_secondary.is_some(),
