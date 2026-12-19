@@ -11,7 +11,7 @@
 
 use super::MslWriter;
 use super::helpers::msl_scalar;
-use crate::ast::{AccessMode, AddressSpace, Expr};
+use crate::ast::{AccessMode, AddressSpace, Expr, UnOp};
 use crate::check::{Scalar, Type};
 
 enum VecComponent<'a> {
@@ -57,7 +57,7 @@ impl<'a> MslWriter<'a> {
             Expr::Member { base, field } => (base.as_ref(), VecComponent::Field(field.as_str())),
             _ => return None,
         };
-        let space_kw = match self.resolve_place_view(base) {
+        let space_kw = match self.resolve_place_view(lhs) {
             (AddressSpace::Storage, AccessMode::ReadWrite) => "device",
             (AddressSpace::Workgroup, AccessMode::ReadWrite) => "threadgroup",
             _ => return None,
@@ -70,14 +70,20 @@ impl<'a> MslWriter<'a> {
         };
         let base_str = self.emit_expr(base);
         let scalar_ty = msl_scalar(scalar);
-        if is_ptr {
-            Some(format!(
-                "(({space_kw} {scalar_ty}*)({base_str}))[{idx_str}]"
-            ))
+        let ptr_str = if !is_ptr {
+            format!("&({base_str})")
+        } else if matches!(
+            base,
+            Expr::Unary {
+                op: UnOp::AddrOf,
+                ..
+            }
+        ) {
+            // `emit_expr` already wraps non-array `AddrOf` results as `(&...)`.
+            base_str
         } else {
-            Some(format!(
-                "(({space_kw} {scalar_ty}*)&({base_str}))[{idx_str}]"
-            ))
-        }
+            format!("({base_str})")
+        };
+        Some(format!("(({space_kw} {scalar_ty}*){ptr_str})[{idx_str}]"))
     }
 }

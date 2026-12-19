@@ -446,7 +446,7 @@ impl<'a> MslWriter<'a> {
                 }
                 (AddressSpace::Function, AccessMode::ReadWrite)
             }
-            Expr::Unary { op: UnOp::Deref, expr: base }
+            Expr::Unary { op: UnOp::Deref | UnOp::AddrOf, expr: base }
             | Expr::Member { base, .. }
             | Expr::Index { base, .. } => {
                 if let Some(Type::Ptr { space, access, .. }) = self.resolve_expr_type(base) {

@@ -16,13 +16,25 @@ var<workgroup> v: array<vec4<f32>, 16>;
 fn race(@builtin(local_invocation_index) t: u32, @builtin(workgroup_id) wid: vec3<u32>) {
     let g = wid.x * 64u + t;
     v[t / 4u][t % 4u] = f32(g);
-    v[t / 4u].y = 1.0;
-    v[t / 4u].z = 2.0;
+    if (t % 4u == 1u) {
+        v[t / 4u].y = 1.0;
+    }
+    if (t % 4u == 2u) {
+        v[t / 4u].z = 2.0;
+    }
     out_v[g / 4u][g % 4u] = f32(g);
-    out_v[g / 4u].r = 3.0;
-    out_v[g / 4u].g = 4.0;
-    out_v[g / 4u].b = 5.0;
-    out_v[g / 4u].a = 6.0;
+    if (g % 4u == 0u) {
+        out_v[g / 4u].r = 3.0;
+    }
+    if (g % 4u == 1u) {
+        out_v[g / 4u].g = 4.0;
+    }
+    if (g % 4u == 2u) {
+        out_v[g / 4u].b = 5.0;
+    }
+    if (g % 4u == 3u) {
+        out_v[g / 4u].a = 6.0;
+    }
     workgroupBarrier();
     out_f[g] = v[t / 4u][t % 4u];
 }
@@ -287,4 +299,87 @@ fn main_ptrs(@builtin(local_invocation_index) t: u32) {
         out.source
     );
     verify_msl_with_xcrun("issue_10046_ptrs_and_thread", &out.source);
+}
+
+#[test]
+fn direct_addr_of_vector_component_stores_use_scalar_pointers() {
+    let src = r#"
+@group(0) @binding(0) var<storage, read_write> out_vec: vec4<f32>;
+@group(0) @binding(1) var<storage, read_write> out_v: array<vec4<f32>>;
+var<workgroup> wg_vec: vec4<f32>;
+var<workgroup> wg_v: array<vec4<f32>, 16>;
+var<private> priv_vec: vec4<f32> = vec4<f32>(0.0);
+
+fn write_readdr(
+    sp: ptr<storage, vec4<f32>, read_write>,
+    wp: ptr<workgroup, vec4<f32>>,
+    j: u32,
+) {
+    (&*sp).y = 5.0;
+    (&*wp)[j] = 6.0;
+}
+
+@compute @workgroup_size(1)
+fn main_addr_of(@builtin(local_invocation_index) t: u32) {
+    let i = t / 4u;
+    let j = t % 4u;
+    let x = f32(t);
+    (&out_vec).x = 1.0;
+    (&out_v[i])[j] = x;
+    (&out_v[i]).z = 2.0;
+    (&wg_vec).x = 3.0;
+    (&wg_vec).y += 1.0;
+    (&wg_v[i])[j] = x;
+    (&wg_v[i]).w = 4.0;
+    write_readdr(&out_v[1u], &wg_v[1u], j);
+    var local_vec = vec4<f32>(0.0);
+    (&local_vec).x = 7.0;
+    (&local_vec)[j] = 8.0;
+    (&priv_vec).y = 9.0;
+    out_vec.w = local_vec.x + priv_vec.y;
+}
+"#;
+    let out =
+        compile_to_msl(src, &MslOptions::default()).expect("compile #10046 direct addr-of to MSL");
+    for expected in [
+        "((device float*)(&out_vec))[0] = 1.0f;",
+        "((device float*)(&out_v[i]))[j] = x;",
+        "((device float*)(&out_v[i]))[2] = 2.0f;",
+        "((threadgroup float*)(&wg_vec))[0] = 3.0f;",
+        "((threadgroup float*)(&wg_vec))[1] += 1.0f;",
+        "((threadgroup float*)(&wg_v[i]))[j] = x;",
+        "((threadgroup float*)(&wg_v[i]))[3] = 4.0f;",
+        "((device float*)(&(*sp)))[1] = 5.0f;",
+        "((threadgroup float*)(&(*wp)))[j] = 6.0f;",
+        "(*(&local_vec)).x = 7.0f;",
+        "(*(&local_vec))[j] = 8.0f;",
+        "(*(&priv_vec)).y = 9.0f;",
+    ] {
+        assert!(
+            out.source.contains(expected),
+            "missing `{expected}` in MSL:\n{}",
+            out.source
+        );
+    }
+    for forbidden in [
+        "(*(&out_vec)).x =",
+        "(*(&out_v[i]))[j] =",
+        "(*(&out_v[i])).z =",
+        "(*(&wg_vec)).x =",
+        "(*(&wg_vec)).y +=",
+        "(*(&wg_v[i]))[j] =",
+        "(*(&wg_v[i])).w =",
+        "(*(&(*sp))).y =",
+        "(*(&(*wp)))[j] =",
+        "&(&",
+        "&((&",
+        "(thread float*)",
+    ] {
+        assert!(
+            !out.source.contains(forbidden),
+            "unexpected `{forbidden}` in MSL:\n{}",
+            out.source
+        );
+    }
+    verify_msl_with_xcrun("issue_10046_direct_addr_of", &out.source);
 }
