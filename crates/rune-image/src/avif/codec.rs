@@ -11,8 +11,9 @@
 //! buffers.
 #![deny(unsafe_code)]
 
+use super::color::{NclxColor, parse_av1_seq_hdr_color, resolve_cicp};
 use super::limits::too_large;
-use crate::{ImageError, ImageLimits};
+use crate::{ColorGamut, ImageError, ImageLimits};
 
 #[cfg(target_vendor = "apple")]
 mod apple;
@@ -37,14 +38,16 @@ mod validate_tests;
 pub(super) const CODEC_UNAVAILABLE_PREFIX: &str = "AVIF codec unavailable: ";
 
 /// Decoded straight-alpha RGBA8 AVIF frame plus flags indicating whether the backend already
-/// applied embedded ICC colour conversion or container `irot`/`imir` orientation.
+/// applied ICC/CICP colour management or container `irot`/`imir` orientation.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct DecodedAvif {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) pixels: Vec<u8>,
-    pub(super) icc_applied: bool,
+    pub(super) color_applied: bool,
     pub(super) orientation_applied: bool,
+    pub(super) gamut: ColorGamut,
+    pub(super) cicp: NclxColor,
 }
 
 #[cfg(all(any(unix, windows), not(target_vendor = "apple")))]
@@ -73,7 +76,7 @@ fn codec_unavailable(msg: &str) -> ImageError {
 
 /// Parses and validates an AVIF container strictly as a single-frame `av01` still (with an
 /// optional `av01` alpha plane) before any OS or runtime decoder backend is loaded or invoked.
-fn parse_and_validate_avif(bytes: &[u8]) -> Result<rune_avif_parse::AvifData, ImageError> {
+pub(super) fn parse_and_validate_avif(bytes: &[u8]) -> Result<rune_avif_parse::AvifData, ImageError> {
     use rune_avif_parse::FourCc;
 
     let parse_limits = rune_avif_parse::ParseLimits::new()
@@ -122,23 +125,32 @@ pub(super) fn decode_avif(
 ) -> Result<DecodedAvif, ImageError> {
     let frame_size_limit = limits.avif_frame_size_limit().ok_or_else(too_large)?;
     let avif = parse_and_validate_avif(bytes)?;
+    let container_nclx = avif.nclx().map(NclxColor::from_parsed);
+    let seq_cicp = parse_av1_seq_hdr_color(&avif.primary_item)
+        .or_else(|| avif.av1c.as_ref().and_then(|c| parse_av1_seq_hdr_color(&c.config_obus)));
+    let cicp = resolve_cicp(container_nclx, seq_cicp);
 
     #[cfg(target_vendor = "apple")]
     {
         let _ = (frame_size_limit, avif);
-        apple::decode_avif(bytes, limits, has_icc)
+        let retag_raw_rgb = has_icc || cicp.is_preserved_srgb_transfer_wide_gamut();
+        let mut decoded = apple::decode_avif(bytes, limits, retag_raw_rgb)?;
+        decoded.cicp = cicp;
+        Ok(decoded)
     }
 
     #[cfg(all(unix, not(target_vendor = "apple")))]
     {
-        let _ = has_icc;
-        let dav1d_err = match dav1d::decode_avif(avif, limits, frame_size_limit) {
+        let dav1d_err = match dav1d::decode_avif(avif, limits, frame_size_limit, has_icc) {
             Ok(decoded) => return Ok(decoded),
             Err(BackendError::Fatal(err)) => return Err(err),
             Err(BackendError::Unavailable(msg)) => msg,
         };
         match libheif::decode_avif(bytes, limits) {
-            Ok(decoded) => Ok(decoded),
+            Ok(mut decoded) => {
+                decoded.cicp = cicp;
+                Ok(decoded)
+            }
             Err(BackendError::Fatal(err)) => Err(err),
             Err(BackendError::Unavailable(heif_err)) => {
                 Err(codec_unavailable(&format!("{dav1d_err}; {heif_err}")))
@@ -148,19 +160,24 @@ pub(super) fn decode_avif(
 
     #[cfg(target_os = "windows")]
     {
-        let _ = has_icc;
-        let dav1d_err = match dav1d::decode_avif(avif, limits, frame_size_limit) {
+        let dav1d_err = match dav1d::decode_avif(avif, limits, frame_size_limit, has_icc) {
             Ok(decoded) => return Ok(decoded),
             Err(BackendError::Fatal(err)) => return Err(err),
             Err(BackendError::Unavailable(msg)) => msg,
         };
         let heif_err = match libheif::decode_avif(bytes, limits) {
-            Ok(decoded) => return Ok(decoded),
+            Ok(mut decoded) => {
+                decoded.cicp = cicp;
+                return Ok(decoded);
+            }
             Err(BackendError::Fatal(err)) => return Err(err),
             Err(BackendError::Unavailable(msg)) => msg,
         };
         match wic::decode_avif(bytes, limits) {
-            Ok(decoded) => Ok(decoded),
+            Ok(mut decoded) => {
+                decoded.cicp = cicp;
+                Ok(decoded)
+            }
             Err(BackendError::Fatal(err)) => Err(err),
             Err(BackendError::Unavailable(wic_err)) => Err(codec_unavailable(&format!(
                 "{dav1d_err}; {heif_err}; {wic_err}"
@@ -170,7 +187,7 @@ pub(super) fn decode_avif(
 
     #[cfg(not(any(target_vendor = "apple", unix, windows)))]
     {
-        let _ = (bytes, has_icc, frame_size_limit, avif);
+        let _ = (bytes, has_icc, frame_size_limit, avif, cicp);
         Err(codec_unavailable(
             "no native AVIF decoder backend on this target",
         ))

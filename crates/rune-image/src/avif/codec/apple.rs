@@ -10,10 +10,11 @@ use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
 
+use super::super::color::NclxColor;
 use super::super::limits::too_large;
 use super::super::{checked_rgba_bytes_with, unpremultiply_row};
 use super::{DecodedAvif, codec_unavailable, invalid};
-use crate::{ImageError, ImageLimits};
+use crate::{ColorGamut, ImageError, ImageLimits};
 use rune_objc::cf::{CFEqual, CFGetTypeID, CFNumberGetTypeID, CFRelease};
 use rune_objc::{
     CFArray, CFBoolean, CFData, CFDictionary, CFNumber, CFString, CGFloat, CGPoint, CGRect, CGSize,
@@ -239,10 +240,13 @@ fn cf_u32(dict: &CFDictionary, key: *const CFString) -> Option<u32> {
 ///
 /// `CGImageSourceCreateImageAtIndex` returns raw un-oriented coded pixels, so
 /// `orientation_applied` is always `false` and the caller applies `irot`/`imir` in `ipma` order.
+/// When `retag_raw_rgb` is `true` (embedded ICC or preserved sRGB-transfer Display P3/BT.2020),
+/// 3-component RGB images are re-tagged as sRGB so ColorSync leaves raw code values intact for
+/// `avif::decode_rgba_inner` to classify or convert once.
 pub(super) fn decode_avif(
     bytes: &[u8],
     limits: ImageLimits,
-    has_icc: bool,
+    retag_raw_rgb: bool,
 ) -> Result<DecodedAvif, ImageError> {
     if bytes.is_empty() {
         return Err(invalid("empty AVIF input"));
@@ -333,7 +337,7 @@ pub(super) fn decode_avif(
 
     let color_space =
         CgColorSpace::srgb().ok_or_else(|| invalid("CoreGraphics sRGB color space unavailable"))?;
-    let (draw_image, icc_applied) = if has_icc {
+    let (draw_image, color_applied) = if retag_raw_rgb {
         // SAFETY: `cg_image` is live; returns a borrowed (`+0`) `CGColorSpaceRef` or NULL.
         let src_space = unsafe { CGImageGetColorSpace(cg_image.as_ptr()) };
         let is_rgb = if src_space.is_null() {
@@ -404,7 +408,9 @@ pub(super) fn decode_avif(
         width,
         height,
         pixels,
-        icc_applied,
+        color_applied,
         orientation_applied: false,
+        gamut: ColorGamut::Srgb,
+        cicp: NclxColor::UNSPECIFIED,
     })
 }

@@ -11,6 +11,7 @@ use super::dav1d::{
     DAV1D_PIXEL_LAYOUT_I444, Dav1dPicture, Dav1dPixelLayout, Dav1dSequenceHeader,
 };
 
+use super::super::color::{CICP_UNSPECIFIED, NclxColor};
 use super::super::limits::too_large;
 use super::convert::{Range, StandardMatrix};
 use super::invalid;
@@ -55,9 +56,18 @@ pub(super) enum Matrix {
     Standard(StandardMatrix),
 }
 
-pub(super) fn picture_matrix(pic: &Dav1dPicture) -> Result<Matrix, ImageError> {
-    let mc = seq_hdr(pic).map_or(DAV1D_MC_UNKNOWN, |h| h.mtrx);
-    match mc {
+pub(super) fn picture_color(pic: &Dav1dPicture) -> Option<NclxColor> {
+    let h = seq_hdr(pic)?;
+    Some(NclxColor {
+        color_primaries: u16::try_from(h.pri).unwrap_or(CICP_UNSPECIFIED),
+        transfer_characteristics: u16::try_from(h.trc).unwrap_or(CICP_UNSPECIFIED),
+        matrix_coefficients: u16::try_from(h.mtrx).unwrap_or(CICP_UNSPECIFIED),
+        full_range: h.color_range != 0,
+    })
+}
+
+pub(super) fn matrix_from_cicp(mc: u16) -> Result<Matrix, ImageError> {
+    match u32::from(mc) {
         DAV1D_MC_IDENTITY => Ok(Matrix::Identity),
         DAV1D_MC_SMPTE_YCGCO => Ok(Matrix::YCgCo),
         DAV1D_MC_BT709 => Ok(Matrix::Standard(StandardMatrix::Bt709)),
@@ -69,6 +79,12 @@ pub(super) fn picture_matrix(pic: &Dav1dPicture) -> Result<Matrix, ImageError> {
         DAV1D_MC_BT2020_NCL | DAV1D_MC_BT2020_CL => Ok(Matrix::Standard(StandardMatrix::Bt2020)),
         _ => Err(invalid("unsupported matrix coefficients")),
     }
+}
+
+pub(super) fn picture_matrix(pic: &Dav1dPicture) -> Result<Matrix, ImageError> {
+    let mc = seq_hdr(pic).map_or(DAV1D_MC_UNKNOWN, |h| h.mtrx);
+    let mc = u16::try_from(mc).map_err(|_| invalid("unsupported matrix coefficients"))?;
+    matrix_from_cicp(mc)
 }
 
 pub(super) fn plane_dims(w: usize, h: usize, plane: usize, chroma: Chroma) -> (usize, usize) {
