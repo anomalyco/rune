@@ -370,7 +370,7 @@ impl Measurement<'_> {
         }
 
         let capture_loc = self.panic.enabled() && self.panic.capture_location();
-        let emptied = self.panic.enabled().then(|| self.memo.emptied());
+        let emptied = self.panic.enabled().then(|| self.memo.emptied()); let boundaries = self.enter_boundaries(false);
         let memo = crate::memo::enter_partial(
             std::mem::take(self.memo),
             &kept_rows,
@@ -519,11 +519,11 @@ impl Measurement<'_> {
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build_rows)) {
                 drop((memo, view_time));
                 let el_ctx = active_plan_idx.get().and_then(|idx| plans.get(idx)).map(|p| p.path().to_owned());
-                self.note_remount_panic(emptied, el_ctx.as_deref(), payload);
+                self.note_remount_panic(emptied, el_ctx.as_deref(), payload); boundaries.finish(self.panic);
                 return RemountOutcome::Fallback;
             }
         } else { build_rows(); }
-        let (memo, replayed) = memo.finish();
+        let (memo, replayed) = memo.finish(); boundaries.finish(self.panic);
         drop(view_time);
         self.restore_memo(memo);
         if let Some(path) = retained_blocker {

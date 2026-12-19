@@ -245,6 +245,7 @@ impl RuntimeCore {
         self.commit.clear_memo();
         self.commit.layout = LayoutEngine::with_capacity(0);
         self.commit.rest();
+        self.commit.panic.trim_boundaries(Some(self.now_clock()));
         self.commit.dirty = true;
         self.commit.relayout = true;
         self.tree.sync_nodes_gauge(None);
@@ -394,6 +395,7 @@ impl RuntimeCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub fn trim_after_view_close(&mut self) {
         self.commit.trim_after_view_close();
+        self.commit.panic.trim_boundaries(Some(self.now_clock()));
         self.prune_path_ids_if_needed();
         self.tree.rest(true, Some(&self.commit.memo));
         if self.text.trim_after_view_close() {
@@ -477,6 +479,7 @@ impl RuntimeCore {
     fn rest_inner(&mut self, unseen_budgeted: bool) {
         self.host.companion.note_rest_commits(self.commit.commits);
         self.commit.rest();
+        self.commit.panic.trim_boundaries(Some(self.now_clock()));
         self.prune_path_ids_if_needed();
         self.tree.rest(true, Some(&self.commit.memo));
         self.defer_idle_eager_scroll_overscan();
