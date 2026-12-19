@@ -411,6 +411,7 @@ fn image_mip_accessors_zero_copy_selection_gamut_and_lifecycle() {
     let (gate_tx, gate_rx) = mpsc::channel();
     let pending = cache.request(
         [0x61; 32],
+        crate::cache::SvgFontSnapshot::empty(),
         Input::Gated(Box::new(Input::Rgba(4, 4, Arc::from(vec![255u8; 4 * 4 * 4]))), gate_rx),
     );
     assert_eq!(pending.mip_count(), 0);

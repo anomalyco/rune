@@ -66,7 +66,7 @@ fn a_small_image_queued_behind_a_large_one_decodes_without_waiting_for_it() {
     let cache = ImageCache::new(Arc::new(move || { tx.send(std::thread::current().id()).ok(); }));
     let (release, gate) = mpsc::channel();
     let input = Input::Rgba(128, 128, vec![128; 128 * 128 * 4].into());
-    let large = cache.request([8; 32], Input::Gated(Box::new(input), gate));
+    let large = cache.request([8; 32], crate::cache::SvgFontSnapshot::empty(), Input::Gated(Box::new(input), gate));
     let inline = cache.rgba(64, 64, vec![255; 64 * 64 * 4]);
     assert_eq!(inline.size(), Some([64, 64]));
     assert_eq!(rx.try_recv(), Ok(caller));
@@ -195,7 +195,7 @@ fn a_jpeg_turns_upright_by_its_exif_orientation() {
 fn a_decoder_panic_fails_its_image_and_the_worker_goes_on() {
     let (tx, rx) = mpsc::channel();
     let cache = ImageCache::new(Arc::new(move || { tx.send(()).unwrap(); }));
-    let broken = cache.request([7; 32], Input::Panic);
+    let broken = cache.request([7; 32], crate::cache::SvgFontSnapshot::empty(), Input::Panic);
     rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
     assert_eq!(broken.error(), Some(&ImageError("image decoder panicked: decoder bug".into())));
     let next = cache.rgba(65, 64, vec![255; 65 * 64 * 4]);
@@ -512,6 +512,7 @@ fn intrinsic_size_exposes_svg_css_dimensions_independently_of_raster_size() {
         let (release, gate) = mpsc::channel();
         let pending = cache.request(
             [9; 32],
+            crate::cache::SvgFontSnapshot::empty(),
             Input::Gated(Box::new(Input::Rgba(4, 2, vec![255; 4 * 2 * 4].into())), gate),
         );
         assert_eq!(pending.intrinsic_size(), None, "pending image has no intrinsic size yet");

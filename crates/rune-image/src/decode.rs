@@ -748,6 +748,7 @@ mod unwind_tests {
             id[1] = i as u8;
             let img = cache.request(
                 id,
+                crate::cache::SvgFontSnapshot::empty(),
                 Input::Hook(Box::new(|| crate::mips::mip_chain(1, 1, &[10, 20, 30, 255]).map_err(DecodeFailure::from))),
             );
             let (wtx, wrx) = mpsc::channel();
@@ -768,6 +769,7 @@ mod unwind_tests {
         }));
         let img = cache.request(
             [0xE8; 32],
+            crate::cache::SvgFontSnapshot::empty(),
             Input::Hook(Box::new(|| crate::mips::mip_chain(1, 1, &[40, 50, 60, 255]).map_err(DecodeFailure::from))),
         );
         assert!(
