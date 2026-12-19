@@ -163,10 +163,12 @@ node scripts/check-web-split.mjs
 
 `--split` is a release-only build that implies `--size`, runs `rune split`, optimizes `app_bg.wasm`
 and each chunk independently (comparing 1x `wasm-opt -Oz` against the unoptimized module by
-Brotli-11 size, or gzip-9 fallback, unless `--opt-by` or `--opt-level` overrides it), stamps
-`split-manifest.json` into `chunk-loader.js`, and exposes `window.__runeSplitLoad`,
-`window.__runeSplitPrefetch`, and `window.__runeSplitChunks` so chunks share `main`'s linear
-memory, indirect function table, and stack pointer without duplicating `wasm-bindgen` glue.
+Brotli-11 size, or gzip-9 fallback, unless `--opt-by` or `--opt-level` overrides it; on split
+builds, `app_bg.wasm` is compared before `--finalize-manifest` hashes `main` and stamps the
+`rune_build_id` custom section, matching `--opt-by brotli`), stamps `split-manifest.json` into
+`chunk-loader.js`, and exposes `window.__runeSplitLoad`, `window.__runeSplitPrefetch`, and
+`window.__runeSplitChunks` so chunks share `main`'s linear memory, indirect function table, and
+stack pointer without duplicating `wasm-bindgen` glue.
 
 ### Wiring a split entrypoint with `rune::split::slot`
 

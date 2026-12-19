@@ -3874,7 +3874,7 @@ esac
         assert.match(
             res.stderr,
             new RegExp(
-                `note: app_bg\\.wasm: keeping unoptimized wasm \\(wasm-opt -Oz grew brotli size from ${measureBrotliSize(rawGood)} to ${measureBrotliSize(ozBad)} bytes; pass --opt-by raw or --opt-level z to force -Oz\\)`,
+                `note: app_bg\\.wasm: keeping unoptimized wasm \\(wasm-opt -Oz grew brotli size from ${measureBrotliSize(rawGood)} to ${measureBrotliSize(ozBad)} bytes; pass --opt-by raw to prefer smaller raw bytes, or --opt-level z to force -Oz\\)`,
             ),
         );
         assert.equal(existsSync(join(ws.out, 'app_bg.wasm.opt.wasm')), false);

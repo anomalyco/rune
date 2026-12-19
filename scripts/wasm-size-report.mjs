@@ -875,6 +875,11 @@ function runCli(argv) {
         else { console.error(`unknown option: ${arg}`); process.exit(2); }
     }
 
+    if (transferMetric !== null && !transferMode) {
+        console.error('error: --metric is only supported with --transfer-size');
+        process.exit(2);
+    }
+
     if (stripIn && stripOut) {
         writeFileSync(stripOut, stripNameSection(new Uint8Array(readFileSync(stripIn))));
         return;

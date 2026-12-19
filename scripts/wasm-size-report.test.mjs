@@ -870,6 +870,9 @@ test('CLI supports --transfer-size and --raw-size with --strip and --metric', as
             ['--transfer-size', '--unknown', namedPath],
             ['--raw-size'],
             ['--raw-size', '--unknown', namedPath],
+            ['--raw-size', namedPath, '--metric', 'invalid'],
+            ['--raw-size', namedPath, '--metric=gzip'],
+            ['--brotli-size', namedPath, '--metric', 'gzip'],
         ]) {
             const res = spawnSync(process.execPath, [CLI, ...badArgs], { encoding: 'utf8' });
             assert.equal(res.status, 2, `expected exit 2 for ${badArgs.join(' ')}, got ${res.status}: ${res.stderr}`);

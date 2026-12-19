@@ -768,12 +768,14 @@ optimize_wasm_file() {
         local best_lvl=none best_file="$wasm_path" best_br best_raw
         best_br=$(measure_wasm_brotli "$wasm_path" "$strip_for_measure") || return 1
         best_br=${best_br%$'\r'}
+        [[ ${best_br:-} =~ ^[0-9]+$ ]] || return 1
         if $strip_for_measure; then
             best_raw=$(measure_wasm_raw "$wasm_path" true) || return 1
             best_raw=${best_raw%$'\r'}
         else
             best_raw=$(wc -c < "$wasm_path" | tr -d '[:space:]')
         fi
+        [[ ${best_raw:-} =~ ^[0-9]+$ ]] || return 1
         local lvl cand cand_br cand_raw
         for lvl in z s 3; do
             cand="${wasm_path}.trial-${lvl}.wasm"
@@ -781,12 +783,14 @@ optimize_wasm_file() {
                 "$wasm_path" -o "$cand" || { rm -f "${wasm_path}".trial-*.wasm; return 1; }
             cand_br=$(measure_wasm_brotli "$cand" "$strip_for_measure") || { rm -f "${wasm_path}".trial-*.wasm; return 1; }
             cand_br=${cand_br%$'\r'}
+            [[ ${cand_br:-} =~ ^[0-9]+$ ]] || { rm -f "${wasm_path}".trial-*.wasm; return 1; }
             if $strip_for_measure; then
                 cand_raw=$(measure_wasm_raw "$cand" true) || { rm -f "${wasm_path}".trial-*.wasm; return 1; }
                 cand_raw=${cand_raw%$'\r'}
             else
                 cand_raw=$(wc -c < "$cand" | tr -d '[:space:]')
             fi
+            [[ ${cand_raw:-} =~ ^[0-9]+$ ]] || { rm -f "${wasm_path}".trial-*.wasm; return 1; }
             if (( cand_br < best_br || (cand_br == best_br && cand_raw < best_raw) )); then
                 best_lvl=$lvl
                 best_file=$cand
@@ -826,9 +830,12 @@ optimize_wasm_file() {
     fi
     if $opt_level_explicit; then
         [[ $opt_level == none ]] && return 0
-        wasm-opt "-O${opt_level}" ${keep[@]+"${keep[@]}"} "${wasm_opt_features[@]}" \
-            "$wasm_path" -o "${wasm_path}.opt.wasm" || return 1
-        mv "${wasm_path}.opt.wasm" "$wasm_path" || return 1
+        if ! wasm-opt "-O${opt_level}" ${keep[@]+"${keep[@]}"} "${wasm_opt_features[@]}" \
+            "$wasm_path" -o "${wasm_path}.opt.wasm"; then
+            rm -f "${wasm_path}.opt.wasm"
+            return 1
+        fi
+        mv "${wasm_path}.opt.wasm" "$wasm_path" || { rm -f "${wasm_path}.opt.wasm"; return 1; }
         return 0
     fi
     if $run_opt; then
@@ -848,7 +855,7 @@ optimize_wasm_file() {
         else
             rm -f "$cand" || return 1
             if (( cand_comp > orig_comp )); then
-                echo "note: $(basename "$wasm_path"): keeping unoptimized wasm (wasm-opt -Oz grew $metric size from $orig_comp to $cand_comp bytes; pass --opt-by raw or --opt-level z to force -Oz)" >&2
+                echo "note: $(basename "$wasm_path"): keeping unoptimized wasm (wasm-opt -Oz grew $metric size from $orig_comp to $cand_comp bytes; pass --opt-by raw to prefer smaller raw bytes, or --opt-level z to force -Oz)" >&2
             elif (( cand_raw > orig_raw )); then
                 echo "note: $(basename "$wasm_path"): keeping unoptimized wasm (wasm-opt -Oz kept $metric size at $orig_comp bytes but grew raw size from $orig_raw to $cand_raw bytes; pass --opt-level z to force -Oz)" >&2
             fi
@@ -1957,6 +1964,8 @@ PY
     rm -rf "$bindgen_dir" || { rm -rf "$split_stage"; return 1; }
 
     # Optimize main (${out_name}_bg.wasm) via --opt-level / --opt-by brotli|raw / default -Oz.
+    # Runs before --finalize-manifest because build_id hashes main's post-opt bytes and wasm-opt
+    # can strip the appended rune_build_id custom section.
     if $run_wasm_opt; then
         local opt_keep_names=false strip_for_measure=false
         ($keep_names || $need_named_copy) && opt_keep_names=true

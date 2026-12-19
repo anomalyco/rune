@@ -786,6 +786,7 @@ class WasmSizeReportPyTests(unittest.TestCase):
                 ["--transfer-size", "--unknown", str(named_path)],
                 ["--raw-size"],
                 ["--raw-size", "--unknown", str(named_path)],
+                ["--raw-size", str(named_path), "--metric", "invalid"],
             ):
                 rc, _, err = run_cli(bad_args)
                 self.assertEqual(rc, 2, f"expected rc=2 for {bad_args}, got {rc} ({err})")
