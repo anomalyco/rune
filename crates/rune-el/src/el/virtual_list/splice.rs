@@ -262,6 +262,7 @@ impl VirtualList {
         if u32::try_from(new_mid).is_err() {
             return None;
         }
+        let pure_prepend = old_range.start == 0 && old_range.end == 0 && new_mid > 0;
 
         let mut scratch = std::mem::take(&mut self.splice_scratch);
         scratch.clear_work();
@@ -316,7 +317,12 @@ impl VirtualList {
             }
         }
 
-        self.materialize_pending();
+        // Pure prepends shift every existing row intact without removing entries, so keep any
+        // pending lazy reconciliation and height-layer stamps for `sync_extents_checked` (matching
+        // `append_row_keys_inner`).
+        if !pure_prepend {
+            self.materialize_pending();
+        }
 
         let track_known = !self.known.is_empty();
         let track_est = !self.estimates.is_empty();
@@ -449,7 +455,9 @@ impl VirtualList {
         let removed_no_anchor =
             track_no_anchor && self.row_no_anchor[old_range.clone()].iter().any(|&v| v);
 
-        if any_mid_extent {
+        if pure_prepend && self.extents.has_stale() {
+            self.extents.prepend_stale(new_mid);
+        } else if any_mid_extent {
             self.extents
                 .replace_range_fresh(old_range.clone(), scratch.mid_extents.drain(..));
         } else {
@@ -490,6 +498,13 @@ impl VirtualList {
         }
         self.places
             .splice_range(&mut self.keys, old_range, new_keys.drain(..));
+        if pure_prepend {
+            let start = self.range.start.min(old_len);
+            let end = self.range.end.min(old_len);
+            if start < end {
+                self.range = (start + new_mid)..(end + new_mid);
+            }
+        }
 
         if new_mid < old_mid {
             shrink_hysteresis_deque(&mut self.keys);
@@ -506,14 +521,17 @@ impl VirtualList {
 
         self.keys_gen = self.keys_gen.wrapping_add(1);
         self.layout_gen = self.layout_gen.wrapping_add(1);
-        self.heights_cache.clear_stamp();
-        self.heights_cache.clear_reconcile();
-        self.recount_height_layers();
+        if !pure_prepend {
+            self.heights_cache.clear_stamp();
+            self.heights_cache.clear_reconcile();
+            self.recount_height_layers();
+        }
         self.clear_reported_visible();
         #[cfg(debug_assertions)]
         {
             self.append_only_fast = false;
         }
+        debug_assert_eq!(self.extents.has_stale(), self.heights_cache.is_pending());
         Some(anchor)
     }
 }

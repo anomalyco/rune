@@ -96,10 +96,15 @@ impl VirtualList {
         state: StatesRef<'_>,
         ctx: &SyncContext<'_>,
     ) -> (bool, bool) {
+        let pre = if ctx.prepended > 0 && self.extents.has_stale() {
+            self.reconcile_range(0..ctx.prepended, state, usize::MAX)
+        } else {
+            ChunkOutcome::default()
+        };
         let prio = self.reconcile_priority_window(state, ctx);
         #[cfg(any(test, feature = "test-helpers"))]
         {
-            self.heights_cache.last_stats.priority_visited = prio.visited;
+            self.heights_cache.last_stats.priority_visited = pre.visited + prio.visited;
         }
         let exact = match ctx.exact_need {
             ExactNeed::None => ChunkOutcome::default(),
@@ -112,7 +117,10 @@ impl VirtualList {
         {
             self.heights_cache.last_stats.exact_visited = exact.visited;
         }
-        if ctx.allow_offscreen_step && ctx.exact_need == ExactNeed::None && self.extents.has_stale()
+        if ctx.prepended == 0
+            && ctx.allow_offscreen_step
+            && ctx.exact_need == ExactNeed::None
+            && self.extents.has_stale()
         {
             let off = self.reconcile_offscreen_step(
                 state,
@@ -126,14 +134,17 @@ impl VirtualList {
             }
             self.finish_reconcile_if_clean();
             return (
-                prio.known_changed || exact.known_changed || off.known_changed,
-                prio.estimates_changed || exact.estimates_changed || off.estimates_changed,
+                pre.known_changed || prio.known_changed || exact.known_changed || off.known_changed,
+                pre.estimates_changed
+                    || prio.estimates_changed
+                    || exact.estimates_changed
+                    || off.estimates_changed,
             );
         }
         self.finish_reconcile_if_clean();
         (
-            prio.known_changed || exact.known_changed,
-            prio.estimates_changed || exact.estimates_changed,
+            pre.known_changed || prio.known_changed || exact.known_changed,
+            pre.estimates_changed || prio.estimates_changed || exact.estimates_changed,
         )
     }
 
@@ -238,6 +249,11 @@ impl VirtualList {
             .or_else(|| self.anchor.as_ref().and_then(|(k, _)| self.index_of(k)))
             .map(|i| self.row_of_item(i));
         let anchor_old_top = anchor_row.map(|r| self.prefix(r));
+        let base_offset = if ctx.prepended > 0 && ctx.anchor_key.is_some() {
+            ctx.offset + self.prefix(ctx.prepended.min(rows))
+        } else {
+            ctx.offset
+        };
 
         if let Some(r) = anchor_row {
             total.merge(self.reconcile_range(r..r + 1, state, 1));
@@ -286,7 +302,7 @@ impl VirtualList {
                     (Some(r), Some(old)) => self.prefix(r) - old,
                     _ => 0.0,
                 };
-                (ctx.offset + shift).clamp(0.0, max)
+                (base_offset + shift).clamp(0.0, max)
             };
             let (mut lo, hi) = self.overscan(eff_offset);
             if ctx.pinned {
@@ -387,23 +403,44 @@ impl VirtualList {
         total
     }
 
-    fn reconcile_range(
+    pub(super) fn reconcile_range(
         &mut self,
         range: Range<usize>,
         state: StatesRef<'_>,
         max_rows: usize,
     ) -> ChunkOutcome {
+        self.reconcile_range_inner(range, state, max_rows, false)
+    }
+
+    /// Re-queries active deferred callbacks across already-fresh rows in `range` (used for the
+    /// bounded prepend seam `by..by + 2`) without treating them as older than `ClearOlderThan`.
+    pub(super) fn refresh_range(
+        &mut self,
+        range: Range<usize>,
+        state: StatesRef<'_>,
+    ) -> ChunkOutcome {
+        self.reconcile_range_inner(range, state, usize::MAX, true)
+    }
+
+    fn reconcile_range_inner(
+        &mut self,
+        range: Range<usize>,
+        state: StatesRef<'_>,
+        max_rows: usize,
+        force_fresh: bool,
+    ) -> ChunkOutcome {
         let rows = self.row_count();
         let hi = range.end.min(rows);
         let mut cursor = range.start.min(hi);
-        if cursor >= hi || max_rows == 0 || !self.extents.has_stale() {
+        if cursor >= hi || max_rows == 0 || (!force_fresh && !self.extents.has_stale()) {
             return ChunkOutcome::default();
         }
         let ReconcileState::Pending(p) = &self.heights_cache.reconcile else {
             return ChunkOutcome::default();
         };
         let StaleApprox::PriorExtent = p.approx;
-        debug_assert_eq!(p.generation, self.extents.generation());
+        let current_gen = p.generation;
+        debug_assert_eq!(current_gen, self.extents.generation());
         let known_mode = p.known_mode;
         let est_mode = p.estimates_mode;
         let measured_policy = p.measured_policy;
@@ -432,8 +469,16 @@ impl VirtualList {
         let mut new_est_reads: Option<crate::tracked::Reads> = None;
 
         while cursor < hi && remaining > 0 {
-            let Some((stale, run_gen)) = self.extents.first_stale_with_gen(cursor..hi) else {
-                break;
+            let (stale, run_gen) = if force_fresh {
+                let end = cursor
+                    .saturating_add(remaining.min(RESOLVE_BATCH_CAP))
+                    .min(hi);
+                (cursor..end, current_gen)
+            } else {
+                let Some(found) = self.extents.first_stale_with_gen(cursor..hi) else {
+                    break;
+                };
+                found
             };
             let chunk_len = stale.len().min(remaining).min(RESOLVE_BATCH_CAP);
             let chunk_end = stale.start + chunk_len;
