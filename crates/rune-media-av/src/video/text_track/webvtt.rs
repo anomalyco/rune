@@ -14,13 +14,14 @@ pub(super) const MAX_WEBVTT_CUES: usize = 65_536;
 
 /// Reason a WebVTT payload could not be parsed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WebVttError {
+pub(in crate::video) enum WebVttError {
     InputTooLarge,
     MissingHeader,
     TooManyCues,
 }
 
 /// A single parsed WebVTT cue over the half-open interval `[start, end)` in seconds.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct WebVttCue {
     pub(super) start: f64,
@@ -32,6 +33,7 @@ pub(super) struct WebVttCue {
 
 /// Sorted cue interval table augmented with prefix maximum end times for fast overlap queries and
 /// a deduplicated boundary table for scheduling the next cue transition.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct CueTable {
     cues: Vec<WebVttCue>,
@@ -39,10 +41,12 @@ pub(super) struct CueTable {
 }
 
 /// Normalizes a playback timestamp to a finite, non-negative value (collapsing `-0.0` to `0.0`).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(in crate::video) fn sanitize_time(t: f64) -> f64 {
     if t.is_finite() && t > 0.0 { t } else { 0.0 }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl CueTable {
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
@@ -90,16 +94,62 @@ impl CueTable {
 }
 
 /// Parses `input` as WebVTT using the default byte and cue limits.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(super) fn parse_webvtt(input: &str) -> Result<CueTable, WebVttError> {
     parse_webvtt_with_limits(input, MAX_WEBVTT_BYTES, MAX_WEBVTT_CUES)
 }
 
 /// Parses `input` as WebVTT with explicit byte and cue caps.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(super) fn parse_webvtt_with_limits(
     input: &str,
     max_bytes: usize,
     max_cues: usize,
 ) -> Result<CueTable, WebVttError> {
+    let mut cues: Vec<WebVttCue> = Vec::new();
+    scan_webvtt_with_limits(input, max_bytes, max_cues, |start, end, order, text| {
+        cues.push(WebVttCue { start, end, prefix_max_end: end, order, text: Box::from(text) });
+    })?;
+
+    cues.sort_unstable_by(|a, b| a.start.total_cmp(&b.start).then_with(|| a.order.cmp(&b.order)));
+    let mut max_end = 0.0_f64;
+    let mut boundaries = Vec::with_capacity(cues.len().saturating_mul(2));
+    for cue in &mut cues {
+        if cue.end > max_end {
+            max_end = cue.end;
+        }
+        cue.prefix_max_end = max_end;
+        boundaries.push(cue.start);
+        boundaries.push(cue.end);
+    }
+    boundaries.sort_unstable_by(f64::total_cmp);
+    boundaries.dedup();
+    Ok(CueTable { cues, boundaries })
+}
+
+/// Validates `input` against the default byte and cue limits, returning the count of non-empty
+/// valid cues without allocating a `CueTable`.
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test))]
+pub(in crate::video) fn count_webvtt_cues(input: &str) -> Result<usize, WebVttError> {
+    count_webvtt_cues_with_limits(input, MAX_WEBVTT_BYTES, MAX_WEBVTT_CUES)
+}
+
+/// Validates `input` with explicit byte and cue caps, returning the count of non-empty valid cues.
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test))]
+pub(super) fn count_webvtt_cues_with_limits(
+    input: &str,
+    max_bytes: usize,
+    max_cues: usize,
+) -> Result<usize, WebVttError> {
+    scan_webvtt_with_limits(input, max_bytes, max_cues, |_, _, _, _| {})
+}
+
+fn scan_webvtt_with_limits(
+    input: &str,
+    max_bytes: usize,
+    max_cues: usize,
+    mut on_cue: impl FnMut(f64, f64, u32, &str),
+) -> Result<usize, WebVttError> {
     if input.len() > max_bytes {
         return Err(WebVttError::InputTooLarge);
     }
@@ -112,9 +162,10 @@ pub(super) fn parse_webvtt_with_limits(
     let _header = lines.next();
     skip_until_blank(&mut lines);
 
-    let mut cues: Vec<WebVttCue> = Vec::new();
+    let mut count: usize = 0;
     let mut pending: Option<&str> = None;
     let mut payload: Vec<&str> = Vec::new();
+    let mut text = String::new();
 
     while let Some(first) = pending.take().or_else(|| lines.next()) {
         if first.is_empty() {
@@ -154,31 +205,19 @@ pub(super) fn parse_webvtt_with_limits(
             payload.push(line);
         }
 
-        let text = clean_cue_text(&payload);
+        clean_cue_text_into(&payload, &mut text);
         if text.is_empty() {
             continue;
         }
-        if cues.len() >= max_cues {
+        if count >= max_cues {
             return Err(WebVttError::TooManyCues);
         }
-        let order = u32::try_from(cues.len()).map_err(|_| WebVttError::TooManyCues)?;
-        cues.push(WebVttCue { start, end, prefix_max_end: end, order, text: text.into_boxed_str() });
+        let order = u32::try_from(count).map_err(|_| WebVttError::TooManyCues)?;
+        count += 1;
+        on_cue(start, end, order, &text);
     }
 
-    cues.sort_unstable_by(|a, b| a.start.total_cmp(&b.start).then_with(|| a.order.cmp(&b.order)));
-    let mut max_end = 0.0_f64;
-    let mut boundaries = Vec::with_capacity(cues.len().saturating_mul(2));
-    for cue in &mut cues {
-        if cue.end > max_end {
-            max_end = cue.end;
-        }
-        cue.prefix_max_end = max_end;
-        boundaries.push(cue.start);
-        boundaries.push(cue.end);
-    }
-    boundaries.sort_unstable_by(f64::total_cmp);
-    boundaries.dedup();
-    Ok(CueTable { cues, boundaries })
+    Ok(count)
 }
 
 struct VttLines<'a>(&'a str);
@@ -282,28 +321,29 @@ fn parse_timestamp(tok: &str) -> Option<f64> {
     secs.is_finite().then_some(secs)
 }
 
-fn clean_cue_text(lines: &[&str]) -> String {
+fn clean_cue_text_into(lines: &[&str], out: &mut String) {
+    out.clear();
     let cap: usize = lines.iter().map(|l| l.len().saturating_add(1)).sum();
-    let mut out = String::with_capacity(cap);
-    let mut in_tag = false;
+    out.reserve(cap);
     for (idx, line) in lines.iter().enumerate() {
-        if idx > 0 && !in_tag {
+        if idx > 0 {
             out.push('\n');
         }
         let bytes = line.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
-            if in_tag {
-                if bytes[i] == b'>' {
-                    in_tag = false;
-                }
-                i += 1;
-                continue;
-            }
             match bytes[i] {
                 b'<' => {
-                    in_tag = true;
-                    i += 1;
+                    // Strip only matched inline tags on the same line (without crossing another
+                    // `<`); keep an unmatched `<` literal so later text and lines survive.
+                    if let Some(rel) = bytes[i + 1..].iter().position(|&b| b == b'>' || b == b'<')
+                        && bytes[i + 1 + rel] == b'>'
+                    {
+                        i += rel + 2;
+                    } else {
+                        out.push('<');
+                        i += 1;
+                    }
                 }
                 b'&' => {
                     if let Some((decoded, consumed)) = decode_entity(&line[i..]) {
@@ -330,7 +370,6 @@ fn clean_cue_text(lines: &[&str]) -> String {
             }
         }
     }
-    out
 }
 
 fn decode_entity(s: &str) -> Option<(char, usize)> {

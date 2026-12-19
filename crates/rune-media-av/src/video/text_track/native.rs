@@ -9,6 +9,7 @@ use super::source::load_native_track_source;
 use super::webvtt::{CueTable, parse_webvtt, sanitize_time};
 use crate::lock::lock;
 use crate::video::Shared;
+use std::borrow::Cow;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -130,6 +131,24 @@ impl NativeTextTracks {
         self.last_eval = Some(key);
         let cues = track.cues.active_at(t);
         self.registry.set_active_cues(cues)
+    }
+
+    /// Evaluates active cues at `time` without updating `last_eval` or the cached snapshot so
+    /// read-only getters never swallow a cue transition before the next `sync_at` tick.
+    fn active_cues_at(&self, time: f64) -> Cow<'_, [String]> {
+        let Some(id) = self.registry.active() else {
+            return Cow::Borrowed(&[]);
+        };
+        let Some(track) = self.parsed.iter().find(|p| p.id == id) else {
+            return Cow::Borrowed(&[]);
+        };
+        let t = sanitize_time(time);
+        let key = (id, track.revision, t.to_bits());
+        if self.last_eval == Some(key) {
+            Cow::Borrowed(self.registry.active_cues())
+        } else {
+            Cow::Owned(track.cues.active_at(t))
+        }
     }
 
     fn next_boundary_after(&self, time: f64) -> Option<f64> {
@@ -353,12 +372,8 @@ pub(super) fn active_text_cues(shared: &Shared) -> Vec<String> {
         return Vec::new();
     }
     let time = shared.text_track_time();
-    let mut guard = lock(&shared.text_tracks.inner);
-    let Some(state) = guard.as_deref_mut() else {
-        return Vec::new();
-    };
-    state.sync_at(time);
-    state.registry.active_cues().to_vec()
+    let guard = lock(&shared.text_tracks.inner);
+    guard.as_deref().map_or_else(Vec::new, |state| state.active_cues_at(time).into_owned())
 }
 
 pub(super) fn active_text_cue(shared: &Shared) -> Option<String> {
@@ -366,10 +381,6 @@ pub(super) fn active_text_cue(shared: &Shared) -> Option<String> {
         return None;
     }
     let time = shared.text_track_time();
-    let mut guard = lock(&shared.text_tracks.inner);
-    let Some(state) = guard.as_deref_mut() else {
-        return None;
-    };
-    state.sync_at(time);
-    join_active_cues(state.registry.active_cues())
+    let guard = lock(&shared.text_tracks.inner);
+    guard.as_deref().and_then(|state| join_active_cues(&state.active_cues_at(time)))
 }

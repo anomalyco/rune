@@ -19,7 +19,7 @@ mod registry;
 mod source;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 mod tests;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 mod webvtt;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -27,6 +27,8 @@ pub(in crate::video) use self::native::TextTrackSlot;
 pub(in crate::video) use self::registry::{
     TextTrackRegistry, TextTrackSpec, TrackReplaceOutcome, join_active_cues,
 };
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+pub(in crate::video) use self::webvtt::count_webvtt_cues;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(in crate::video) use self::webvtt::sanitize_time;
 
@@ -178,7 +180,7 @@ impl Player {
     /// Replaces the WebVTT track identified by `id` in place with new in-memory UTF-8 `vtt` text,
     /// `language`, and optional `label`, keeping `id` and whether the track is currently active.
     ///
-    /// Returns `false` if `id` is unknown, `vtt` fails header/size validation, the clip has
+    /// Returns `false` if `id` is unknown, `vtt` fails header, size, or cue-limit validation, the clip has
     /// failed, or the build targets `wasm32` without `web-video`.
     pub fn replace_text_track_webvtt(
         &self,

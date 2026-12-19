@@ -1,6 +1,9 @@
 use super::source::{decode_base64_bounded, parse_data_vtt_url, parse_file_url_to_path};
-use super::webvtt::{WebVttError, parse_webvtt, parse_webvtt_with_limits};
-use super::{TextTrackSlot, has_webvtt_header};
+use super::webvtt::{
+    MAX_WEBVTT_CUES, WebVttError, count_webvtt_cues, count_webvtt_cues_with_limits, parse_webvtt,
+    parse_webvtt_with_limits,
+};
+use super::{MAX_WEBVTT_BYTES, TextTrackSlot, has_webvtt_header};
 use crate::native_surface::NativeSurface;
 use crate::video::{BACKEND, Control, Kind, MediaSource, Meta, Player, Shared, WakerSlot, backend};
 use std::path::PathBuf;
@@ -110,7 +113,7 @@ literal A & B &unknown; &#0; &#xD800; tail <unclosed";
         "Hello & bold italic hi\n",
         "<b>not a tag</b> &lt; \u{00A0} \"q\" 'a' ' ' \u{1F600}\n",
         "漢かん \u{200E}\u{200F}\n",
-        "literal A & B &unknown; &#0; &#xD800; tail ",
+        "literal A & B &unknown; &#0; &#xD800; tail <unclosed",
     );
     assert_eq!(table.cues()[0].text.as_ref(), expected);
 
@@ -461,4 +464,140 @@ fn failed_player_rejects_adds_and_replaces_and_virtual_clock_advances_cues() {
     assert!(player.select_text_track(None));
     assert!(player.remove_text_track(id));
     player.clear_text_tracks();
+}
+
+#[test]
+fn preserves_unmatched_open_angle_brackets_across_multiline_utf8() {
+    let vtt = "WEBVTT\n\n\
+00:00.000 --> 00:01.000\n\
+1 < 2\n\
+café 🚀\n\n\
+00:01.000 --> 00:02.000\n\
+<i>hi</i> & x < y\n\n\
+00:02.000 --> 00:03.000\n\
+a < b & <i>café</i> 🚀\n\n\
+00:03.000 --> 00:04.000\n\
+a < b\n\
+<i>second line 🚀</i>\n\n\
+00:04.000 --> 00:05.000\n\
+a < b &lt; c <a <b <\n\n\
+00:05.000 --> 00:06.000\n\
+<>\n\n\
+00:06.000 --> 00:07.000\n\
+<\n\n\
+00:07.000 --> 00:08.000\n\
+a > b\n";
+
+    let table = parse_webvtt(vtt).unwrap();
+    let texts: Vec<&str> = table.cues().iter().map(|c| c.text.as_ref()).collect();
+    assert_eq!(
+        texts,
+        vec![
+            "1 < 2\ncafé 🚀",
+            "hi & x < y",
+            "a < b & café 🚀",
+            "a < b\nsecond line 🚀",
+            "a < b < c <a <b <",
+            "<",
+            "a > b",
+        ],
+    );
+}
+
+#[test]
+fn cue_getters_do_not_swallow_transitions_before_settle() {
+    let player = bare_player(Kind::Video);
+    let vtt = "WEBVTT\n\n00:01.000 --> 00:02.000\nFirst\n\n00:03.000 --> 00:04.000\nSecond\n";
+    assert!(player.add_text_track_webvtt(vtt, "en", None).is_some());
+    let wakes = attach_counter(&player);
+    let win_wake = rune_core::live::Wake::new(Arc::new(|| {}));
+    crate::lock::lock(&player.shared.wakes).push(Arc::downgrade(&win_wake));
+
+    {
+        let mut ctl = crate::lock::lock(&player.shared.ctl);
+        ctl.open(Ok(Meta { duration: 10.0, size: Some((16, 16)), frame: Some(0.25), sound: false }));
+    }
+    player.play();
+    crate::lock::lock(&player.shared.ctl).advance_virtual(0.0);
+    player.shared.settle(true);
+    let _ = win_wake.take_visible();
+    assert_eq!(player.active_text_cue(), None);
+
+    let generation = || crate::lock::lock(&player.shared.ctl).generation;
+    let g0 = generation();
+    let w0 = wakes.load(Ordering::Relaxed);
+
+    // `active_text_cue` returns the updated cue without consuming the transition for `settle`.
+    crate::lock::lock(&player.shared.ctl).advance_virtual(1.5);
+    assert_eq!(player.active_text_cue().as_deref(), Some("First"));
+    assert_eq!(generation(), g0);
+    assert_eq!(wakes.load(Ordering::Relaxed), w0);
+    assert!(!win_wake.take_visible());
+
+    player.shared.settle(true);
+    assert_eq!(generation(), g0 + 1);
+    assert_eq!(wakes.load(Ordering::Relaxed), w0 + 1);
+    assert!(win_wake.take_visible());
+
+    player.shared.settle(true);
+    assert_eq!(generation(), g0 + 1);
+    assert_eq!(wakes.load(Ordering::Relaxed), w0 + 1);
+    assert!(!win_wake.take_visible());
+
+    // `active_text_cues` across cue exit preserves the transition for `settle`.
+    crate::lock::lock(&player.shared.ctl).advance_virtual(2.5);
+    assert!(player.active_text_cues().is_empty());
+    assert_eq!(generation(), g0 + 1);
+    assert_eq!(wakes.load(Ordering::Relaxed), w0 + 1);
+    assert!(!win_wake.take_visible());
+
+    player.shared.settle(true);
+    assert_eq!(generation(), g0 + 2);
+    assert_eq!(wakes.load(Ordering::Relaxed), w0 + 2);
+    assert!(win_wake.take_visible());
+
+    // `active_text_cues` across cue entry also preserves `sync_text_tracks() == true`.
+    crate::lock::lock(&player.shared.ctl).advance_virtual(3.5);
+    assert_eq!(player.active_text_cues(), vec!["Second"]);
+    assert_eq!(generation(), g0 + 2);
+    assert!(player.shared.sync_text_tracks());
+    assert_eq!(generation(), g0 + 3);
+    assert!(!player.shared.sync_text_tracks());
+    player.shared.settle(true);
+    assert_eq!(wakes.load(Ordering::Relaxed), w0 + 3);
+    assert!(win_wake.take_visible());
+}
+
+#[test]
+fn count_webvtt_cues_matches_native_limits_and_skips_ignored_blocks() {
+    assert_eq!(count_webvtt_cues(""), Err(WebVttError::MissingHeader));
+    assert_eq!(count_webvtt_cues("hello"), Err(WebVttError::MissingHeader));
+
+    let vtt = "WEBVTT\n\n\
+NOTE ignored comment\n\n\
+STYLE\n::cue { color: white; }\n\n\
+REGION\nid:r1\n\n\
+00:05.000 --> 00:01.000\nreversed\n\n\
+00:01.000 --> 00:02.000\n<c></c>\n\n\
+00:02.000 --> 00:03.000\nFirst\n\n\
+00:03.000 --> 00:04.000\nx < y\n";
+
+    assert_eq!(count_webvtt_cues_with_limits(vtt, vtt.len() - 1, 10), Err(WebVttError::InputTooLarge));
+    assert_eq!(count_webvtt_cues_with_limits(vtt, vtt.len(), 1), Err(WebVttError::TooManyCues));
+    let counted = count_webvtt_cues_with_limits(vtt, vtt.len(), 2).unwrap();
+    let parsed = parse_webvtt_with_limits(vtt, vtt.len(), 2).unwrap();
+    assert_eq!(counted, 2);
+    assert_eq!(counted, parsed.len());
+
+    // Exact MAX_WEBVTT_CUES boundary accepted; MAX_WEBVTT_CUES + 1 rejected well below 8 MiB.
+    let mut at_limit = String::from("WEBVTT\n\n");
+    let cue = "00:00.000-->00:00.001\na\n";
+    at_limit.reserve(cue.len() * (MAX_WEBVTT_CUES + 1));
+    for _ in 0..MAX_WEBVTT_CUES {
+        at_limit.push_str(cue);
+    }
+    assert!(at_limit.len() + cue.len() <= MAX_WEBVTT_BYTES);
+    assert_eq!(count_webvtt_cues(&at_limit), Ok(MAX_WEBVTT_CUES));
+    at_limit.push_str(cue);
+    assert_eq!(count_webvtt_cues(&at_limit), Err(WebVttError::TooManyCues));
 }

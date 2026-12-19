@@ -7,7 +7,7 @@
 
 use super::state::{TextTrackRegistry, TextTrackSpec, TrackMode};
 use super::super::Shared;
-use super::super::text_track::{MAX_WEBVTT_BYTES, has_webvtt_header};
+use super::super::text_track::count_webvtt_cues;
 use std::sync::Arc;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
@@ -49,9 +49,7 @@ impl Drop for OwnedTrackUrls {
 }
 
 fn create_vtt_blob_url(vtt: &str) -> Option<String> {
-    if vtt.len() > MAX_WEBVTT_BYTES || !has_webvtt_header(vtt) {
-        return None;
-    }
+    count_webvtt_cues(vtt).ok()?;
     let parts = js_sys::Array::of1(&JsValue::from_str(vtt));
     let bag = web_sys::BlobPropertyBag::new();
     bag.set_type("text/vtt;charset=utf-8");
