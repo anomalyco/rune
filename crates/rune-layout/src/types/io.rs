@@ -144,68 +144,126 @@ pub struct OofCandidate {
     pub static_position: Point<AxisStaticPosition>,
 }
 
-/// Zero-allocation-when-empty collection of [`OofCandidate`]s.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct OofCandidates(Option<Vec<OofCandidate>>);
+#[derive(Debug, Clone, Default)]
+enum OofCandidatesRepr {
+    #[default]
+    Empty,
+    One(OofCandidate),
+    Many(Vec<OofCandidate>),
+}
+
+/// Collection of [`OofCandidate`]s storing 0 or 1 candidate inline without allocating.
+#[derive(Debug, Clone, Default)]
+pub struct OofCandidates(OofCandidatesRepr);
+
+impl PartialEq for OofCandidates {
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
 
 impl OofCandidates {
-    pub const NONE: Self = Self(None);
+    pub const NONE: Self = Self(OofCandidatesRepr::Empty);
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn new() -> Self {
-        Self(None)
+        Self(OofCandidatesRepr::Empty)
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn is_empty(&self) -> bool {
-        self.0.as_ref().is_none_or(Vec::is_empty)
+        match &self.0 {
+            OofCandidatesRepr::Empty => true,
+            OofCandidatesRepr::One(_) => false,
+            OofCandidatesRepr::Many(v) => v.is_empty(),
+        }
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn len(&self) -> usize {
-        self.0.as_ref().map_or(0, Vec::len)
+        match &self.0 {
+            OofCandidatesRepr::Empty => 0,
+            OofCandidatesRepr::One(_) => 1,
+            OofCandidatesRepr::Many(v) => v.len(),
+        }
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.0.as_ref().map_or(0, |v| v.capacity() * core::mem::size_of::<OofCandidate>())
+        match &self.0 {
+            OofCandidatesRepr::Empty | OofCandidatesRepr::One(_) => 0,
+            OofCandidatesRepr::Many(v) => v.capacity() * core::mem::size_of::<OofCandidate>(),
+        }
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn as_slice(&self) -> &[OofCandidate] {
-        self.0.as_deref().unwrap_or(&[])
+        match &self.0 {
+            OofCandidatesRepr::Empty => &[],
+            OofCandidatesRepr::One(cand) => core::slice::from_ref(cand),
+            OofCandidatesRepr::Many(v) => v.as_slice(),
+        }
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn as_mut_slice(&mut self) -> &mut [OofCandidate] {
-        self.0.as_deref_mut().unwrap_or(&mut [])
+        match &mut self.0 {
+            OofCandidatesRepr::Empty => &mut [],
+            OofCandidatesRepr::One(cand) => core::slice::from_mut(cand),
+            OofCandidatesRepr::Many(v) => v.as_mut_slice(),
+        }
     }
 
     #[inline]
     pub fn push(&mut self, cand: OofCandidate) {
-        self.0.get_or_insert_with(Vec::new).push(cand);
+        match &mut self.0 {
+            OofCandidatesRepr::Empty => self.0 = OofCandidatesRepr::One(cand),
+            OofCandidatesRepr::One(first) => {
+                // Match `Vec`'s initial `MIN_NON_ZERO_CAP` (4 for 40 B `OofCandidate`) so 3-4
+                // candidates spill once instead of reallocating `2 -> 4` on the third push.
+                let mut v = Vec::with_capacity(4);
+                v.push(*first);
+                v.push(cand);
+                self.0 = OofCandidatesRepr::Many(v);
+            }
+            OofCandidatesRepr::Many(v) => v.push(cand),
+        }
     }
 
     #[inline]
     pub fn append(&mut self, other: &mut Self) {
-        let Some(mut src) = other.0.take() else { return };
-        if src.is_empty() {
-            return;
-        }
-        match &mut self.0 {
-            Some(dst) => dst.append(&mut src),
-            None => self.0 = Some(src),
+        match core::mem::take(&mut other.0) {
+            OofCandidatesRepr::Empty => {}
+            OofCandidatesRepr::One(cand) => self.push(cand),
+            OofCandidatesRepr::Many(mut src) => {
+                if src.is_empty() {
+                    return;
+                }
+                match &mut self.0 {
+                    OofCandidatesRepr::Empty => self.0 = OofCandidatesRepr::Many(src),
+                    OofCandidatesRepr::One(first) => {
+                        src.insert(0, *first);
+                        self.0 = OofCandidatesRepr::Many(src);
+                    }
+                    OofCandidatesRepr::Many(dst) => dst.append(&mut src),
+                }
+            }
         }
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn take(&mut self) -> Self {
-        Self(self.0.take())
+        Self(core::mem::take(&mut self.0))
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn into_vec(self) -> Vec<OofCandidate> {
-        self.0.unwrap_or_default()
+        match self.0 {
+            OofCandidatesRepr::Empty => Vec::new(),
+            OofCandidatesRepr::One(cand) => vec![cand],
+            OofCandidatesRepr::Many(v) => v,
+        }
     }
 
     #[inline]
@@ -218,6 +276,82 @@ impl OofCandidates {
         }
     }
 }
+
+#[derive(Debug)]
+enum OofCandidatesIntoIterRepr {
+    Empty,
+    One(OofCandidate),
+    Many(std::vec::IntoIter<OofCandidate>),
+}
+
+/// Owning iterator over an [`OofCandidates`] collection.
+#[derive(Debug)]
+pub struct OofCandidatesIntoIter(OofCandidatesIntoIterRepr);
+
+impl IntoIterator for OofCandidates {
+    type Item = OofCandidate;
+    type IntoIter = OofCandidatesIntoIter;
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    fn into_iter(self) -> Self::IntoIter {
+        OofCandidatesIntoIter(match self.0 {
+            OofCandidatesRepr::Empty => OofCandidatesIntoIterRepr::Empty,
+            OofCandidatesRepr::One(cand) => OofCandidatesIntoIterRepr::One(cand),
+            OofCandidatesRepr::Many(v) => OofCandidatesIntoIterRepr::Many(v.into_iter()),
+        })
+    }
+}
+
+impl Iterator for OofCandidatesIntoIter {
+    type Item = OofCandidate;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.0 {
+            OofCandidatesIntoIterRepr::Empty => None,
+            OofCandidatesIntoIterRepr::One(cand) => {
+                let out = *cand;
+                self.0 = OofCandidatesIntoIterRepr::Empty;
+                Some(out)
+            }
+            OofCandidatesIntoIterRepr::Many(iter) => iter.next(),
+        }
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl DoubleEndedIterator for OofCandidatesIntoIter {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match &mut self.0 {
+            OofCandidatesIntoIterRepr::Empty => None,
+            OofCandidatesIntoIterRepr::One(cand) => {
+                let out = *cand;
+                self.0 = OofCandidatesIntoIterRepr::Empty;
+                Some(out)
+            }
+            OofCandidatesIntoIterRepr::Many(iter) => iter.next_back(),
+        }
+    }
+}
+
+impl ExactSizeIterator for OofCandidatesIntoIter {
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    fn len(&self) -> usize {
+        match &self.0 {
+            OofCandidatesIntoIterRepr::Empty => 0,
+            OofCandidatesIntoIterRepr::One(_) => 1,
+            OofCandidatesIntoIterRepr::Many(iter) => iter.len(),
+        }
+    }
+}
+
+impl core::iter::FusedIterator for OofCandidatesIntoIter {}
 
 /// Containing-block rectangle established by a container for its out-of-flow descendants.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

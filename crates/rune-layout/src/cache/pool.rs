@@ -430,18 +430,48 @@ mod tests {
         let mut pool = CacheOverflowPool::new();
         assert_eq!(pool.heap_bytes(), 0);
 
-        let cand = sample_oof(7);
+        let c1 = sample_oof(7);
+        let c2 = sample_oof(8);
+        let c3 = sample_oof(9);
+        let mut oof = OofCandidates::new();
+        assert_eq!(oof.heap_bytes(), 0);
+        // 0 -> 1 stays inline (`One`) with zero heap allocation.
+        oof.push(c1);
+        assert_eq!(oof.len(), 1);
+        assert_eq!(oof.heap_bytes(), 0);
+        // 1 -> 2 spills to `Many`; `take()` returns `Many` and resets to empty inline (`0 B`).
+        oof.push(c2);
+        assert_eq!(oof.len(), 2);
+        assert!(oof.heap_bytes() >= 2 * core::mem::size_of::<OofCandidate>());
+        let taken = oof.take();
+        assert_eq!(taken.as_slice(), &[c1, c2]);
+        assert!(oof.is_empty());
+        assert_eq!(oof.heap_bytes(), 0);
+        // Re-pushing one candidate after `take()` stays inline (`0 B`).
+        oof.push(c1);
+        assert_eq!(oof.heap_bytes(), 0);
+
+        // Single inline candidate cached in `CacheOverflowPool` adds 0 B beyond `entries`/`free`.
+        let mut single_out = LayoutOutput::from_outer_size(Size::new(50.0, 20.0));
+        single_out.oof_candidates = oof;
+        let mut cache = CompactCache::new();
+        let mut ov = NO_OVERFLOW;
+        cache.store(&mut ov, &mut pool, &final_input(), single_out);
+        assert_ne!(ov, NO_OVERFLOW);
+        assert_eq!(
+            pool.heap_bytes(),
+            pool.entries.capacity() * core::mem::size_of::<CacheOverflow>()
+                + pool.free.capacity() * core::mem::size_of::<u32>(),
+        );
+
         let mut oof = OofCandidates::new();
         let mut ref_vec = Vec::new();
-        for _ in 0..3 {
+        for cand in [c1, c2, c3] {
             oof.push(cand);
             ref_vec.push(cand);
         }
         let mut out = LayoutOutput::from_outer_size(Size::new(50.0, 20.0));
         out.oof_candidates = oof;
-
-        let mut cache = CompactCache::new();
-        let mut ov = NO_OVERFLOW;
         cache.store(&mut ov, &mut pool, &final_input(), out);
         assert_ne!(ov, NO_OVERFLOW);
 
