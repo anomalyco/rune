@@ -1,6 +1,6 @@
 use super::*;
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "generated"))]
 #[test]
 fn a_fresh_module_keeps_nothing_above_its_first_page() {
     let w = Wasm::new_patched();
@@ -683,7 +683,7 @@ fn twig_and_bsl_highlight_with_dedicated_lexers() {
     assert_eq!(bsl_session.doc_tokens_in_lines(0..bsl_session.line_count()), bsl_runs);
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "generated"))]
 #[test]
 fn generated_highlights_matches_vendored_wasm_and_translator() {
     use std::fmt::Write as _;
@@ -848,7 +848,7 @@ fn disabled_lexers_are_plain_and_do_not_stall() {
         assert_eq!(s2.lang(), Lang::PLAIN);
     }
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "generated"))]
     {
         assert_eq!(h.heap_bytes(), 0);
         assert!(!rt::disable_embedded_aliases(&mut []));
@@ -927,7 +927,7 @@ fn disabled_lexers_are_plain_and_do_not_stall() {
 
 /// Runs `id`'s lexer on `src` without the disabled-language guard (so tests can reach the lexers
 /// that never return), returning whether it trapped and whether it ran out of fuel.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "generated"))]
 fn run_raw_lexer(wasm: &mut Wasm, id: u8, src: &str) -> (bool, bool) {
     let input = wasm.input_ptr() as u32 as usize;
     let need = (input + src.len() + SLACK).div_ceil(PAGE) * PAGE;
@@ -943,7 +943,7 @@ fn run_raw_lexer(wasm: &mut Wasm, id: u8, src: &str) -> (bool, bool) {
     (trapped, trapped && wasm.out_of_fuel())
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "generated"))]
 #[test]
 fn fuel_budget_stops_lexers_that_never_return() {
     // A 1 MB file gets a budget far above what real lexing spends (at most ~8 units per byte
@@ -979,7 +979,7 @@ fn fuel_budget_stops_lexers_that_never_return() {
 /// Short inputs that made upstream lexers loop forever (`<[----` for imba, `<a ==` + FF for marko,
 /// VT/FF-led lines for rst and asciidoc) and their neighbours. Every active lexer must finish
 /// each one well within its fuel budget, so a new hanging lexer fails CI here.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "generated"))]
 #[test]
 fn no_active_lexer_runs_out_of_fuel_on_adversarial_inputs() {
     let base = [

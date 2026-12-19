@@ -52,6 +52,11 @@ mod session_tests;
 mod tests;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod wasm_host;
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "wasmi", any(test, not(feature = "generated"))))]
+#[cfg_attr(feature = "generated", allow(dead_code))]
+mod wasmi_host;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "wasmi"))]
+mod wasmi_host_tests;
 mod web_state;
 #[cfg(test)]
 mod web_state_tests;
@@ -76,10 +81,18 @@ pub use web_state::set_web_highlights_url;
 pub use web_state::set_web_waker;
 pub use web_state::web_ready_generation;
 
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(any(feature = "generated", feature = "wasmi"))))]
+compile_error!(
+    "rune-highlights requires either the `generated` or `wasmi` feature on non-browser targets"
+);
+
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(crate) use wasm_host::Wasm;
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "wasmi", not(feature = "generated")))]
+pub(crate) use wasmi_host::Wasm;
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "generated"))]
 include!("generated_highlights.rs.inc");
 
 use std::ops::Range;

@@ -122,10 +122,10 @@ pub(crate) fn disable_embedded_aliases(mem: &mut [u8]) -> bool {
     disable_embedded_aliases_in_table(table)
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "generated"))]
 pub use native_rt::{V128, bitmask, lanes, map2};
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "generated"))]
 mod native_rt {
     use super::{PAGE, trap};
 

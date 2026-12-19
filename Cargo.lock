@@ -1700,6 +1700,7 @@ dependencies = [
  "rune-core",
  "rune-unicode",
  "wasm-bindgen",
+ "wasmi",
  "web-sys",
 ]
 
