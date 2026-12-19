@@ -906,3 +906,71 @@ fn retained_commits_preserve_mounted_text_layouts_across_rest() {
         "rest() must keep both untouched outer labels and the latest retained text while evicting stale ticks",
     );
 }
+
+#[test]
+fn prune_exited_disables_tail_only_when_portal_host_exits() {
+    const LAYER: crate::OverlayTarget = crate::OverlayTarget::new("prune-portal-layer");
+
+    fn view(show_host: &bool, _: &mut Cx<bool>) -> El {
+        let mut root = col().key("root").size(200.0, 120.0).child(
+            el().key("owner")
+                .size(40.0, 20.0)
+                .fill(crate::Color::BLACK)
+                .portal(LAYER, el().key("pop").size(30.0, 20.0).fill(crate::Color::BLACK)),
+        );
+        if *show_host {
+            root = root.child(
+                el().key("host")
+                    .size(100.0, 60.0)
+                    .fill(crate::Color::BLACK)
+                    .overlay_target(LAYER)
+                    .transition(crate::Transition::opacity()),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(true, view, (200.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let host_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("host")).unwrap().id;
+    let pop_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("pop")).unwrap().id;
+    assert!(rt.tree.has_portal);
+
+    // Unmounting the transitioning overlay_target relocates `pop` into `0..present_len` while
+    // `Scene` still parents it under exiting `host`.
+    rt.update(|show_host, _| *show_host = false);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.tree.has_portal);
+    assert!(rt.tree.node_index.contains_key(&host_id), "host must remain while exiting");
+    let pop_idx = *rt.tree.node_index.get(&pop_id).expect("relocated portal must remain mounted");
+    assert!(pop_idx < rt.commit.memo.present_len);
+    assert_eq!(rt.commit.apply_scratch.prefix_present_scene_gen, None);
+
+    for _ in 0..180 {
+        rt.frame(1.0 / 60.0);
+        if !rt.tree.node_index.contains_key(&host_id) {
+            break;
+        }
+    }
+    assert!(!rt.tree.node_index.contains_key(&host_id), "host must prune after exit finishes");
+    assert_eq!(rt.commit.apply_scratch.prefix_present_scene_gen, None);
+    assert!(rt.tree.node_index.is_synced_len(rt.tree.nodes.len()));
+    assert!(rt.tree.nodes.iter().all(|n| rt.scene.contains(n.id)));
+
+    // Direct `prune_exited()` right after an instant commit (matching `last_apply_scene_gen`)
+    // must also skip tail-only compaction when `host` immediately cascade-unmounts `pop`.
+    rt.update(|show_host, tx| {
+        *show_host = true;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    let mut tx = crate::Tx::default();
+    tx.instant();
+    rt.state = false;
+    rt.commit(&tx);
+    assert!(rt.tree.has_portal);
+    assert_eq!(rt.commit.apply_scratch.last_apply_scene_gen, Some(rt.scene.presence_gen()));
+    rt.prune_exited();
+    assert!(rt.tree.node_index.is_synced_len(rt.tree.nodes.len()));
+    assert!(rt.tree.nodes.iter().all(|n| rt.scene.contains(n.id)));
+}

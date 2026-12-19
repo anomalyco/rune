@@ -565,8 +565,10 @@ impl RuntimeCore {
         );
         let cur_scene_gen = self.scene.presence_gen();
         let scratch = &self.commit.apply_scratch;
-        let prefix_present = scratch.prefix_present_scene_gen == Some((prev_nodes_gen, cur_scene_gen))
-            || (present_unchanged && scratch.last_apply_scene_gen == Some(cur_scene_gen));
+        // Relocated portals keep their old Scene parent until remove_now cascades.
+        let prefix_present = !self.tree.has_portal
+            && (scratch.prefix_present_scene_gen == Some((prev_nodes_gen, cur_scene_gen))
+                || (present_unchanged && scratch.last_apply_scene_gen == Some(cur_scene_gen)));
         let tail_only = !self.tracing()
             && prefix_present
             && self.tree.node_index.is_synced_len(old_len)
