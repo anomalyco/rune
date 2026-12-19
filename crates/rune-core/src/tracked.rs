@@ -328,7 +328,7 @@ impl TrackedToken {
 
 #[inline]
 fn record_key(key: CellKey) {
-    if RECORDING.get() > 0 {
+    if is_recording() {
         // `try_with` fails only once this thread's locals are torn down; no region can be
         // recording reads then, so there is nothing to record into.
         READS
@@ -345,7 +345,7 @@ fn record_key(key: CellKey) {
 
 #[inline]
 pub(crate) fn record_dep(dep: RecordedDep) {
-    if RECORDING.get() > 0 {
+    if is_recording() {
         READS
             .try_with(|r| {
                 if let Some(frame) = r.borrow_mut().active_mut() {
@@ -361,7 +361,7 @@ pub(crate) fn record_dep(dep: RecordedDep) {
 #[doc(hidden)]
 #[inline]
 pub fn record_deps(deps: &[RecordedDep]) {
-    if RECORDING.get() > 0 && !deps.is_empty() {
+    if is_recording() && !deps.is_empty() {
         READS
             .try_with(|r| {
                 if let Some(frame) = r.borrow_mut().active_mut() {
@@ -528,7 +528,7 @@ pub fn shrink_tracked_slab() {
 
 /// Whether raw tracked reads currently contribute to a recording scope.
 #[doc(hidden)]
-pub fn is_recording() -> bool { RECORDING.get() > 0 }
+#[inline] pub fn is_recording() -> bool { RECORDING.try_with(Cell::get).unwrap_or(0) > 0 }
 
 /// Temporarily suppress raw reads, while allowing nested regions to record their own.
 #[doc(hidden)]
@@ -549,7 +549,7 @@ impl Drop for Paused {
 /// A region starts building: its reads go to a frame of their own.
 #[doc(hidden)]
 pub fn begin() {
-    RECORDING.set(RECORDING.get() + 1);
+    RECORDING.try_with(|c| c.set(c.get() + 1)).ok();
     // Fails only during TLS teardown, when no region builds; `end` tolerates the missing frame.
     READS.try_with(|r| r.borrow_mut().push()).ok();
 }
@@ -558,12 +558,12 @@ pub fn begin() {
 /// inside it begins). Returns what `resume` restores.
 #[doc(hidden)]
 pub fn pause() -> u32 {
-    RECORDING.replace(0)
+    RECORDING.try_with(|c| c.replace(0)).unwrap_or(0)
 }
 
 #[doc(hidden)]
 pub fn resume(recording: u32) {
-    RECORDING.set(recording);
+    RECORDING.try_with(|c| c.set(recording)).ok();
 }
 
 #[inline]
@@ -582,7 +582,7 @@ fn prepare_frame(frame: &mut ReadFrame) {
 
 #[inline]
 fn pop_frame_with<R>(f: impl FnOnce(&mut ReadFrame) -> R) -> Option<R> {
-    RECORDING.set(RECORDING.get().saturating_sub(1));
+    RECORDING.try_with(|c| c.set(c.get().saturating_sub(1))).ok();
     READS
         .try_with(|r| r.borrow_mut().pop_with(f))
         .ok()
@@ -693,7 +693,7 @@ impl Reads {
     /// Counts the values as read again, by a region building around a caller that reuses what
     /// it derived from them instead of reading them.
     pub fn read(&self) {
-        if RECORDING.get() > 0 && (!self.keys.is_empty() || !self.deps.is_empty()) {
+        if is_recording() && (!self.keys.is_empty() || !self.deps.is_empty()) {
             // Fails only during TLS teardown, when no region is recording reads.
             READS
                 .try_with(|r| {
@@ -793,7 +793,7 @@ impl Drop for ReadScope {
                 .try_with(|r| r.try_borrow_mut().is_ok_and(|mut s| s.discard()))
                 .unwrap_or(true)
         {
-            RECORDING.set(RECORDING.get().saturating_sub(1));
+            RECORDING.try_with(|c| c.set(c.get().saturating_sub(1))).ok();
         }
     }
 }

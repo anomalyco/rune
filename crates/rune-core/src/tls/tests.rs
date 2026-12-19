@@ -347,3 +347,132 @@ fn macro_supports_empty_mixed_attrs_visibility_and_parens() {
     assert_eq!(LAZY.with_borrow(Clone::clone), "hi!");
     assert_eq!(NO_SEMI.get(), 9);
 }
+
+#[test]
+fn older_slot_destructor_handles_destroyed_newer_recording_and_scoped_slots() {
+    static RECORDING: LocalKey<Cell<u32>> = LocalKey::__new(|| Cell::new(0));
+    static SCOPED: LocalKey<Cell<u8>> = LocalKey::__new(|| Cell::new(0));
+
+    fn is_recording() -> bool {
+        RECORDING.try_with(Cell::get).unwrap_or(0) > 0
+    }
+
+    fn with_scoped<R>(value: u8, f: impl FnOnce() -> R) -> R {
+        struct Restore(u8);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SCOPED.try_with(|c| c.set(self.0)).ok();
+            }
+        }
+        let _restore = SCOPED.try_with(|c| c.replace(value)).ok().map(Restore);
+        f()
+    }
+
+    struct Older {
+        done: Arc<AtomicUsize>,
+    }
+    impl Drop for Older {
+        fn drop(&mut self) {
+            assert!(RECORDING.try_with(Cell::get).is_err());
+            assert!(SCOPED.try_with(Cell::get).is_err());
+            assert!(!is_recording());
+            assert_eq!(with_scoped(9, || 123), 123);
+            assert_eq!(SCOPED.try_with(Cell::get).unwrap_or(0), 0);
+            self.done.store(1, Ordering::SeqCst);
+        }
+    }
+
+    static OLDER: LocalKey<RefCell<Option<Older>>> = LocalKey::__new(|| RefCell::new(None));
+
+    let done = Arc::new(AtomicUsize::new(0));
+    let worker_done = Arc::clone(&done);
+    thread::spawn(move || {
+        // Initialize `OLDER` first so LIFO teardown destroys `RECORDING` and `SCOPED` before it.
+        OLDER.set(Some(Older { done: worker_done }));
+        RECORDING.set(2);
+        assert!(is_recording());
+        assert_eq!(
+            with_scoped(7, || SCOPED.try_with(Cell::get).unwrap_or(0)),
+            7
+        );
+        assert_eq!(SCOPED.try_with(Cell::get).unwrap_or(0), 0);
+        RECORDING.set(0);
+    })
+    .join()
+    .expect("teardown thread exited cleanly");
+
+    assert_eq!(done.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn cell_and_refcell_set_skip_initializer_on_first_use() {
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+    struct TrackedVal(u32);
+    impl Drop for TrackedVal {
+        fn drop(&mut self) {
+            DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    static CELL_NO_INIT: LocalKey<Cell<u32>> =
+        LocalKey::__new(|| panic!("cell initializer must not run"));
+    static REF_NO_INIT: LocalKey<RefCell<TrackedVal>> =
+        LocalKey::__new(|| panic!("refcell initializer must not run"));
+
+    thread::spawn(|| {
+        CELL_NO_INIT.set(77);
+        assert_eq!(CELL_NO_INIT.get(), 77);
+        CELL_NO_INIT.set(88);
+        assert_eq!(CELL_NO_INIT.get(), 88);
+
+        REF_NO_INIT.set(TrackedVal(10));
+        assert_eq!(REF_NO_INIT.with_borrow(|v| v.0), 10);
+        assert_eq!(DROPS.load(Ordering::Relaxed), 0);
+
+        REF_NO_INIT.set(TrackedVal(20));
+        assert_eq!(REF_NO_INIT.with_borrow(|v| v.0), 20);
+        assert_eq!(DROPS.load(Ordering::Relaxed), 1);
+    })
+    .join()
+    .expect("set-without-init thread exited cleanly");
+
+    assert_eq!(DROPS.load(Ordering::Relaxed), 2);
+}
+
+#[cfg(not(panic = "abort"))]
+#[test]
+fn set_during_initializing_panics_and_busy_sentinel_rejects_reentrancy() {
+    static IN_INIT: LocalKey<Cell<u32>> = LocalKey::__new(|| {
+        let nested = std::panic::catch_unwind(|| IN_INIT.set(99));
+        assert!(nested.is_err());
+        Cell::new(5)
+    });
+    static READY: LocalKey<Cell<u32>> = LocalKey::__new(|| Cell::new(11));
+    static FRESH: LocalKey<Cell<u32>> = LocalKey::__new(|| Cell::new(22));
+
+    // Before the thread allocates its bank, `busy_ptr()` rejects `try_with` and recovers on unwind.
+    thread::spawn(|| {
+        let unwound = std::panic::catch_unwind(|| {
+            super::bank::run_while_busy(|| {
+                assert!(FRESH.try_with(Cell::get).is_err());
+                panic!("unwind while busy");
+            });
+        });
+        assert!(unwound.is_err());
+        assert_eq!(READY.get(), 11);
+
+        // Once the bank exists, `busy_ptr()` rejects both ready and uninitialized slots.
+        super::bank::run_while_busy(|| {
+            assert!(READY.try_with(Cell::get).is_err());
+            assert!(FRESH.try_with(Cell::get).is_err());
+            let set_res = std::panic::catch_unwind(|| FRESH.set(33));
+            assert!(set_res.is_err());
+        });
+        assert_eq!(READY.get(), 11);
+        assert_eq!(FRESH.get(), 22);
+        assert_eq!(IN_INIT.get(), 5);
+    })
+    .join()
+    .expect("busy/reentrancy thread exited cleanly");
+}
