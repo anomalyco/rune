@@ -513,3 +513,352 @@ fn standalone_selectable_without_text_input_drags_out_and_excludes_secure_from_h
     sec.frame(0.0);
     assert!(!sec.core().has_drag_out());
 }
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[test]
+#[ignore = "invoked in a fresh child process by selection_only_tree_sets_drag_out_used"]
+fn selection_only_tree_sets_drag_out_used_child() {
+    use std::sync::atomic::Ordering;
+
+    assert!(!crate::el::used::drag_out_used(), "fresh process must start with drag_out_used false");
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            col()
+                .size(200.0, 60.0)
+                .child(text("solo").key("solo").font(style()).selectable(true).size(120.0, 22.0))
+        },
+        (200.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(!crate::el::used::USED_DRAG_OUT.load(Ordering::Relaxed));
+    #[cfg(feature = "text-edit")]
+    assert!(!crate::el::used::USED_EDIT.load(Ordering::Relaxed));
+    assert!(crate::el::used::drag_out_used(), "selection-only tree must enable drag_out_used");
+    assert!(crate::drag_out::drag_out_hook_registered());
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[test]
+fn selection_only_tree_sets_drag_out_used() {
+    let exe = std::env::current_exe().expect("test binary path");
+    let filter = format!(
+        "{}::selection_only_tree_sets_drag_out_used_child",
+        module_path!().strip_prefix("rune::").unwrap_or(module_path!())
+    );
+    let out = std::process::Command::new(exe)
+        .args(["--exact", &filter, "--ignored", "--nocapture"])
+        .output()
+        .expect("spawn isolated drag_out_used probe");
+    assert!(
+        out.status.success(),
+        "isolated drag_out_used probe failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn cancelling_pending_or_active_drag_drops_press_without_firing_ancestor_on_press() {
+    #[derive(Clone, Copy, Debug)]
+    enum CancelKind { ClearSelection, MutateSelection, FocusOther, Escape, Blur, PointerCancel }
+
+    for active in [false, true] {
+        for kind in [
+            CancelKind::ClearSelection,
+            CancelKind::MutateSelection,
+            CancelKind::FocusOther,
+            CancelKind::Escape,
+            CancelKind::Blur,
+            CancelKind::PointerCancel,
+        ] {
+            let mut rt = runtime();
+            rt.update(|_, tx| tx.select_text("click-text", 0..5));
+            rt.frame(1.0);
+            let cp = text_point_at(&rt, "click-text", 2, 0.5);
+            rt.pointer_down(cp.0, cp.1);
+            assert!(rt.core().edit.text_drag.is_engaged(), "active={active} kind={kind:?}");
+            let mut up = cp;
+            if active {
+                up = (cp.0 + DRAG_THRESHOLD + 8.0, cp.1);
+                rt.pointer_move(up.0, up.1);
+                assert!(rt.core().edit.text_drag.is_active(), "kind={kind:?}");
+            }
+            match kind {
+                CancelKind::ClearSelection => {
+                    rt.update(|_, tx| tx.clear_text_selection());
+                    rt.frame(1.0 / 60.0);
+                }
+                CancelKind::MutateSelection => {
+                    rt.update(|_, tx| tx.select_text("single", 0..3));
+                    rt.frame(1.0 / 60.0);
+                }
+                CancelKind::FocusOther => {
+                    rt.update(|_, tx| tx.focus("dst", false));
+                    rt.frame(1.0 / 60.0);
+                }
+                CancelKind::Escape => rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE }),
+                CancelKind::Blur => {
+                    rt.window_focus(false);
+                    rt.window_focus(true);
+                }
+                CancelKind::PointerCancel => rt.cancel_pointer(),
+            }
+            assert!(!rt.core().edit.text_drag.is_engaged(), "active={active} kind={kind:?}");
+            assert!(!rt.core().pointer_captured(), "active={active} kind={kind:?} retained capture");
+            rt.pointer_up(up.0, up.1);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.row_presses, 0, "active={active} kind={kind:?} fired on_press");
+        }
+    }
+
+    // Uncancelled quick click below threshold still collapses selection and fires ancestor on_press.
+    let mut rt = runtime();
+    rt.update(|_, tx| tx.select_text("click-text", 0..5));
+    rt.frame(1.0);
+    let cp = text_point_at(&rt, "click-text", 2, 0.5);
+    rt.pointer_down(cp.0, cp.1);
+    rt.pointer_move(cp.0 + 1.0, cp.1);
+    rt.pointer_up(cp.0 + 1.0, cp.1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.row_presses, 1);
+    assert_eq!(rt.selected_text(), None);
+}
+
+#[test]
+fn demoted_readonly_input_preserves_drag_selection_false_without_growing_hot_structs() {
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<El>(), 160);
+        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
+        assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112);
+        assert!(std::mem::size_of::<crate::el::TextCold>() <= 96);
+    }
+    struct DemoState { off: TextEdit, on: TextEdit, allow_drag: bool }
+    let mut rt = Runtime::new(
+        DemoState {
+            off: TextEdit::new("no drag here"),
+            on: TextEdit::new("drag me here"),
+            allow_drag: false,
+        },
+        |s: &DemoState, _: &mut Cx<DemoState>| {
+            let st = style();
+            col()
+                .size(260.0, 120.0)
+                .padding(16.0)
+                .gap(6.0)
+                .child(
+                    text_input(&s.off, st)
+                        .single_line()
+                        .read_only(true)
+                        .selectable(true)
+                        .drag_selection(s.allow_drag)
+                        .key("ro-off")
+                        .size(220.0, 22.0),
+                )
+                .child(
+                    text_input(&s.on, st)
+                        .single_line()
+                        .read_only(true)
+                        .selectable(true)
+                        .key("ro-on")
+                        .size(220.0, 22.0),
+                )
+        },
+        (260.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.window_focus(true);
+    rt.set_os_drag(true);
+    rt.frame(0.0);
+
+    let off_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("ro-off")).unwrap();
+    let on_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("ro-on")).unwrap();
+    assert!(rt.tree.nodes[off_i].input.is_none(), "ro-off must demote");
+    assert!(rt.tree.nodes[on_i].input.is_none(), "ro-on must demote");
+    assert!(rt.tree.nodes[off_i].text().unwrap().cold.no_drag_selection);
+    assert!(!rt.tree.nodes[on_i].text().unwrap().cold.no_drag_selection);
+    assert!(!rt.core().can_drag_selection_out(off_i));
+    assert!(rt.core().can_drag_selection_out(on_i));
+
+    rt.update(|_, tx| tx.select_text("ro-off", 0..7));
+    rt.frame(1.0);
+    let pt = text_point_at(&rt, "ro-off", 3, 0.5);
+    rt.pointer_move(pt.0, pt.1);
+    assert_eq!(rt.cursor(), Cursor::Text);
+    rt.pointer_down(pt.0, pt.1);
+    assert!(!rt.core().edit.text_drag.is_engaged());
+    rt.pointer_move(-15.0, pt.1);
+    assert!(rt.take_drag_out().is_none());
+    rt.pointer_up(-15.0, pt.1);
+
+    // Re-enabling drag_selection on the demoted field updates the node and allows dragging.
+    rt.update(|s, _| s.allow_drag = true);
+    rt.frame(1.0);
+    let off_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("ro-off")).unwrap();
+    assert!(rt.core().can_drag_selection_out(off_i));
+    rt.update(|_, tx| tx.select_text("ro-off", 0..7));
+    rt.frame(1.0);
+    let pt = text_point_at(&rt, "ro-off", 3, 0.5);
+    rt.pointer_move(pt.0, pt.1);
+    assert_eq!(rt.cursor(), Cursor::Default);
+    rt.pointer_down(pt.0, pt.1);
+    rt.pointer_move(-15.0, pt.1);
+    assert_eq!(rt.take_drag_out().expect("drag after re-enable").item.plain_text(), Some("no drag"));
+
+    // A runtime containing only an opted-out demoted field reports has_drag_out() == false.
+    let mut only_off = Runtime::new(
+        TextEdit::new("locked"),
+        |e: &TextEdit, _: &mut Cx<TextEdit>| {
+            col().size(200.0, 60.0).child(
+                text_input(e, style())
+                    .single_line()
+                    .read_only(true)
+                    .selectable(true)
+                    .drag_selection(false)
+                    .size(160.0, 22.0),
+            )
+        },
+        (200.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    only_off.set_os_drag(true);
+    only_off.frame(0.0);
+    assert!(!only_off.core().has_drag_out());
+}
+
+#[test]
+fn oversized_selection_truncates_plain_at_utf8_boundary_and_drops_oversized_html() {
+    use crate::drag_out::MAX_CUSTOM_DATA_BYTES;
+
+    fn make_padded(head: &str, fill: u8, count: usize, tail: &str) -> String {
+        let mut buf = Vec::with_capacity(head.len() + count + tail.len());
+        buf.extend_from_slice(head.as_bytes());
+        buf.resize(head.len() + count, fill);
+        buf.extend_from_slice(tail.as_bytes());
+        String::from_utf8(buf).unwrap()
+    }
+    let mut rt = Runtime::new(
+        0u8,
+        |s: &u8, _: &mut Cx<u8>| {
+            let m = *s;
+            col()
+                .size(260.0, 100.0)
+                .padding(16.0)
+                .child(
+                    text("big")
+                        .key("big")
+                        .font(style())
+                        .selectable(true)
+                        .size(200.0, 22.0)
+                        .selection_copy(move |_| match m {
+                            0 => Some(make_padded("", b'a', MAX_CUSTOM_DATA_BYTES - 1, "🦀tail")),
+                            1 => Some(make_padded("", b'b', MAX_CUSTOM_DATA_BYTES - 2, "中tail")),
+                            _ => Some("short".to_owned()),
+                        })
+                        .selection_copy_html(move |_| match m {
+                            0 | 2 => Some(make_padded("<b>", b'x', MAX_CUSTOM_DATA_BYTES, "</b>")),
+                            _ => Some("<b>ok</b>".to_owned()),
+                        }),
+                )
+        },
+        (260.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.window_focus(true);
+    rt.set_os_drag(true);
+    rt.frame(0.0);
+
+    for (m, expected_len, fill, expected_html) in [
+        (0u8, MAX_CUSTOM_DATA_BYTES - 1, Some(b'a'), None),
+        (1u8, MAX_CUSTOM_DATA_BYTES - 2, Some(b'b'), Some(b"<b>ok</b>".as_slice())),
+        (2u8, 5, None, None),
+    ] {
+        rt.update(|s, tx| {
+            *s = m;
+            tx.select_text("big", 0..3);
+        });
+        rt.frame(1.0);
+        let pt = text_point_at(&rt, "big", 1, 0.5);
+        rt.pointer_down(pt.0, pt.1);
+        rt.pointer_move(pt.0 + DRAG_THRESHOLD + 6.0, pt.1);
+        assert!(rt.core().edit.text_drag.is_active(), "mode={m} must start drag");
+        assert!(rt.text_selection().is_some_and(|(_, r)| r.start == 0 && r.end == 3), "mode={m} collapsed selection");
+        rt.pointer_move(-15.0, pt.1);
+        let start = rt.take_drag_out().expect("oversized drag must hand off");
+        let plain = start.item.plain_text().expect("plain payload");
+        assert_eq!(plain.len(), expected_len, "mode={m}");
+        if let Some(byte) = fill {
+            assert!(plain.bytes().all(|b| b == byte), "mode={m}");
+        } else {
+            assert_eq!(plain, "short");
+        }
+        assert_eq!(start.item.data_for("text/html"), expected_html, "mode={m}");
+        assert!(rt.text_selection().is_some_and(|(_, r)| r.start == 0 && r.end == 3), "mode={m} kept selection");
+    }
+}
+
+#[test]
+fn pointer_release_lost_cancels_pending_and_active_text_drag_without_dropping() {
+    let mut rt = runtime();
+    rt.update(|_, tx| tx.select_text("single", 6..11));
+    rt.frame(1.0);
+    let src = text_point_at(&rt, "single", 8, 0.5);
+
+    // 1. Active selectable drag hovering an editable text_input must cancel, not insert.
+    let dst_pt = input_byte_edge(&rt, "dst", 0);
+    rt.pointer_down(src.0, src.1);
+    rt.pointer_move(dst_pt.0, dst_pt.1);
+    assert!(rt.core().edit.text_drag.is_active());
+    assert!(rt.core().text_drag_drop_caret().is_some());
+    rt.pointer_release_lost(dst_pt.0, dst_pt.1);
+    rt.frame(1.0);
+    assert!(!rt.core().edit.text_drag.is_engaged());
+    assert!(!rt.core().pointer_captured());
+    assert!(rt.core().text_drag_drop_caret().is_none());
+    assert_eq!(rt.state.dst.text, "target box");
+    assert_eq!(rt.state.dst_changes, 0);
+    assert_eq!(rt.selected_text().as_deref(), Some("world"));
+
+    // 2. Active selectable drag hovering an on_drop_text zone must cancel, not drop.
+    let dz = rect_of(&rt, "drop-zone");
+    rt.pointer_down(src.0, src.1);
+    rt.pointer_move(dz[0] + 20.0, dz[1] + 10.0);
+    rt.pointer_release_lost(dz[0] + 20.0, dz[1] + 10.0);
+    rt.frame(1.0);
+    assert!(rt.state.drops.is_empty());
+
+    // 3. Pending selectable drag inside an ancestor on_press must cancel without pressing or collapsing.
+    rt.update(|_, tx| tx.select_text("click-text", 0..5));
+    rt.frame(1.0);
+    let cp = text_point_at(&rt, "click-text", 2, 0.5);
+    rt.pointer_down(cp.0, cp.1);
+    assert!(rt.core().edit.text_drag.is_engaged());
+    rt.pointer_release_lost(cp.0, cp.1);
+    rt.frame(1.0);
+    assert!(!rt.core().edit.text_drag.is_engaged());
+    assert!(!rt.core().pointer_captured());
+    assert_eq!(rt.state.row_presses, 0);
+    assert_eq!(rt.selected_text().as_deref(), Some("click"));
+
+    // 4. Active text_input selection drag must also cancel without mutating the field.
+    rt.update(|_, tx| tx.focus("dst", false));
+    rt.frame(1.0);
+    rt.update(|s, _| {
+        s.dst.focused = true;
+        s.dst.set_selection(0, 6);
+    });
+    rt.frame(1.0);
+    let in_src = input_byte_edge(&rt, "dst", 2);
+    let in_dst = input_byte_edge(&rt, "dst", 10);
+    rt.pointer_down(in_src.0, in_src.1);
+    rt.pointer_move(in_dst.0, in_dst.1);
+    assert!(rt.core().edit.text_drag.is_active());
+    rt.pointer_release_lost(in_dst.0, in_dst.1);
+    rt.frame(1.0);
+    assert!(!rt.core().edit.text_drag.is_engaged());
+    assert!(!rt.core().pointer_captured());
+    assert_eq!(rt.state.dst.text, "target box");
+    assert_eq!(rt.state.dst_changes, 0);
+}

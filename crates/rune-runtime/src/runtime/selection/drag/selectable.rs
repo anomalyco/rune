@@ -4,6 +4,22 @@
 use super::super::selectable::{Unit, phase, range_in};
 use super::{RuntimeCore, ViewDriver};
 
+fn cap_selectable_drag_content(
+    mut plain: String,
+    html: Option<String>,
+    cap: usize,
+) -> Option<(String, Option<String>)> {
+    if plain.len() > cap {
+        let end = plain.floor_char_boundary(cap);
+        plain.truncate(end);
+    }
+    if plain.is_empty() {
+        return None;
+    }
+    let html = html.filter(|h| !h.is_empty() && h.len() <= cap);
+    Some((plain, html))
+}
+
 impl RuntimeCore {
     /// Whether primary press target `primary` owns a conflicting drag, window gesture, textbox, or
     /// disabled/exiting state that must handle the press instead of dragging a read-only selection.
@@ -37,6 +53,7 @@ impl RuntimeCore {
         let Some(n) = self.tree.nodes.get(i) else { return false };
         let Some(spec) = n.text() else { return false };
         if spec.redacted
+            || spec.cold.no_drag_selection
             || !self.is_selectable(i)
             || self.node_disabled(i)
             || !self.allowed(i)
@@ -126,6 +143,7 @@ impl RuntimeCore {
             || self.edit.selectable.shift
             || !self.kbd.held_mods.is_empty()
             || self.selectable_drag_blocked(primary)
+            || self.tree.nodes.get(i).and_then(|n| n.text()).is_some_and(|t| t.cold.no_drag_selection)
         {
             return false;
         }
@@ -160,6 +178,7 @@ impl RuntimeCore {
             && self.has_nonempty_selection()
             && self.live_index(source_path).is_some_and(|si| {
                 self.is_selectable(si)
+                    && self.tree.nodes[si].text().is_some_and(|t| !t.cold.no_drag_selection)
                     && !self.node_disabled(si)
                     && self.allowed(si)
                     && !self.tree.node_is_secure(si)
@@ -167,7 +186,9 @@ impl RuntimeCore {
     }
 
     /// Extracts `(plain_text, optional_html)` for the active read-only selection when crossing the
-    /// drag threshold. Returns `None` if invalid, secure, empty, or over the drag payload byte cap.
+    /// drag threshold. Plain text exceeding [`crate::drag_out::MAX_CUSTOM_DATA_BYTES`] is truncated
+    /// to a UTF-8 character boundary; `text/html` exceeding that cap is dropped rather than
+    /// truncated mid-tag. Returns `None` if invalid, secure, or empty after capping.
     pub(super) fn extract_selectable_drag_content(
         &self,
         app: &dyn ViewDriver,
@@ -181,17 +202,33 @@ impl RuntimeCore {
         if ranges.iter().any(|&(j, _, _)| self.tree.node_is_secure(j)) {
             return None;
         }
+        let cap = crate::drag_out::MAX_CUSTOM_DATA_BYTES;
         let mounted_bytes = ranges
             .iter()
-            .try_fold(0usize, |acc, &(_, a, b)| acc.checked_add(b.saturating_sub(a)))?;
-        if mounted_bytes > crate::drag_out::MAX_CUSTOM_DATA_BYTES {
-            return None;
-        }
-        let (plain, html) = self.copy_content(app)?;
-        if plain.is_empty() || plain.len() > crate::drag_out::MAX_CUSTOM_DATA_BYTES {
-            return None;
-        }
-        Some((plain, html))
+            .try_fold(0usize, |acc, &(_, a, b)| acc.checked_add(b.saturating_sub(a)));
+        let has_provider = ranges
+            .first()
+            .zip(ranges.last())
+            .is_some_and(|(&(first, ..), &(last, ..))| {
+                self.tree.selection_copy_provider(first, last).is_some()
+            });
+        let (plain, html) = if !self.is_host_selection()
+            && !self.selection_spans_unmounted()
+            && !has_provider
+            && mounted_bytes.is_none_or(|n| n > cap)
+        {
+            if let Some(vdoc) = self.try_virtual_document_copy() {
+                (vdoc, None)
+            } else {
+                let (drawn, capped) = self.join_mounted_ranges(&ranges, cap, |_, _, _| {});
+                // Skip serializing oversized HTML only to discard it below.
+                let html = if capped || drawn.is_empty() { None } else { self.copy_html() };
+                (drawn, html)
+            }
+        } else {
+            self.copy_content(app)?
+        };
+        cap_selectable_drag_content(plain, html, cap)
     }
 
     /// Collapses or clears the selection for a pending read-only text drag that released below the

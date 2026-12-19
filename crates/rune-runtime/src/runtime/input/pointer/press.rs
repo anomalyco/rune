@@ -516,6 +516,14 @@ impl RuntimeCore {
             self.leave_after_release(false);
             return;
         }
+        if self.edit.text_drag.cancel() {
+            let left = self.pointer.press.held().is_some_and(|h| h.left);
+            self.finish_cancelled_text_drag();
+            self.pointer.clear_press_clicks();
+            self.move_pointer(app, x, y, false, true);
+            self.leave_after_release(left);
+            return;
+        }
         let held = self.pointer.press.held().filter(|h| h.button == crate::PointerButton::Primary)
             .map(|h| (h.left, h.moved || !h.within_slop((x, y))));
         if let Some((left, moved)) = held && self.cancel_drag_at(Some((x, y))) {

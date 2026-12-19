@@ -371,6 +371,7 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
         || a.mono_tab_columns != b.mono_tab_columns
         || a.secure_revealed != b.secure_revealed
         || a.secure_concealed != b.secure_concealed
+        || a.no_drag_selection != b.no_drag_selection
         || a.lang != b.lang
     {
         return false;

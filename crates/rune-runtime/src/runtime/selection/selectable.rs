@@ -487,12 +487,17 @@ impl RuntimeCore {
             }
             _ => false,
         };
-        if !same {
+        let cancelled_drag = if !same {
             self.edit.selectable.bump_revision();
-            self.edit.text_drag.cancel_selectable();
-        }
+            self.edit.text_drag.cancel_selectable()
+        } else {
+            false
+        };
         self.carry_select(effects);
         self.sync_frozen_selection();
+        if cancelled_drag {
+            self.finish_cancelled_text_drag();
+        }
     }
 
     fn carry_select(&mut self, effects: crate::machine::Effects<phase::Effect>) {

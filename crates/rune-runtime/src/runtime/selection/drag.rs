@@ -58,7 +58,7 @@ impl RuntimeCore {
         }
         match n.input.as_deref() {
             Some(inp) => inp.drag_selection && !inp.edit.is_secure(),
-            None => self.is_selectable(i),
+            None => self.is_selectable(i) && n.text().is_some_and(|t| !t.cold.no_drag_selection),
         }
     }
 
@@ -234,6 +234,7 @@ impl RuntimeCore {
             PendingAction::Wait => return,
             PendingAction::Cancel => {
                 self.edit.text_drag.cancel();
+                self.finish_cancelled_text_drag();
                 return;
             }
             PendingAction::StartInput { source_path, read_only, selection } => {
@@ -256,8 +257,8 @@ impl RuntimeCore {
                     self.edit.text_drag.cancel();
                     if valid {
                         self.collapse_pending_selectable_drag(&source_path, down, down, on_link, wait_slop);
-                        self.select_step(super::selectable::phase::Event::Release);
                     }
+                    self.finish_cancelled_text_drag();
                     return;
                 };
                 self.edit.selectable.presses.clear();
@@ -313,8 +314,7 @@ impl RuntimeCore {
         };
         if !source_valid {
             self.edit.text_drag.cancel();
-            self.edit.input_click.clear();
-            self.drop_press();
+            self.finish_cancelled_text_drag();
             return;
         }
 
@@ -503,6 +503,8 @@ impl RuntimeCore {
                             on_link,
                             wait_slop,
                         );
+                    } else {
+                        self.finish_cancelled_text_drag();
                     }
                     true
                 }
