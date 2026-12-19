@@ -18,6 +18,7 @@ pub(crate) const TAG_RVRN: Tag = Tag::new(*b"rvrn");
 pub(crate) const TAG_FRAC: Tag = Tag::new(*b"frac");
 pub(crate) const TAG_NUMR: Tag = Tag::new(*b"numr");
 pub(crate) const TAG_DNOM: Tag = Tag::new(*b"dnom");
+#[cfg(feature = "aat")]
 pub(crate) const TAG_TRAK: Tag = Tag::new(*b"trak");
 
 pub(crate) const MASK_FRAC: u64 = 1 << 0;
@@ -356,6 +357,7 @@ pub(crate) fn is_tag_enabled_at(
 }
 
 /// Returns `true` when AAT `trak` is enabled at `cluster`.
+#[cfg(feature = "aat")]
 #[inline]
 pub(crate) fn is_trak_enabled_at(base: bool, features: &[Feature], cluster: usize) -> bool {
     is_tag_enabled_at(base, TAG_TRAK, features, cluster)

@@ -1,10 +1,13 @@
 mod common;
 
-use common::{base_tables, build_layout, build_lookup, build_sfnt, gsub_single2, pi16, pu16, pu32};
+#[cfg(feature = "aat")]
+use common::{pi16, pu16, pu32};
+use common::{base_tables, build_layout, build_lookup, build_sfnt, gsub_single2};
 use rune_font::{
     DEFAULT_FEATURES, Direction, FontRef, GlyphId, SFNT_TRUETYPE, ShapeBuffer, ShapePlan, Tag, tags,
 };
 
+#[cfg(feature = "aat")]
 fn aat_lookup8(first: u16, vals: &[u16]) -> Vec<u8> {
     let mut o = Vec::new();
     pu16(&mut o, 8);
@@ -37,6 +40,7 @@ fn direction_aliases_and_default_horizontal_features() {
     }
 }
 
+#[cfg(feature = "aat")]
 #[test]
 fn shape_plan_dispatches_morx_kerx_and_fallback_marks() {
     let nc = aat_lookup8(1, &[2]);
