@@ -12,7 +12,9 @@ use std::rc::Rc;
 use crate::present::{
     PopulatedRange, PoseRejectReason, RetainedLayerId, RetainedLayerSpec, ScrollConfig,
 };
-use crate::{Color, Cx, El, Env, GesturePhase, Runtime, ScrollSpec, Shadow, WheelEvent, col, el};
+use crate::{
+    Color, Cx, El, Env, GesturePhase, GrowthSpec, Runtime, ScrollSpec, Shadow, WheelEvent, col, el,
+};
 
 const BG: Color = Color {
     r: 0.07,
@@ -630,6 +632,7 @@ fn virtual_rows_pinned_sticky_header_certifies_and_steps_pose_only() {
         let list = col()
             .key("rows")
             .w_full()
+            .growth(GrowthSpec::default())
             .virtual_rows(
                 200,
                 40.0,
