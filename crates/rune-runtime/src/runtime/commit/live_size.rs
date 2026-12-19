@@ -506,6 +506,7 @@ impl RuntimeCore {
 
         // Sync growth stack row heights, margins and top offsets when rows rewrap during live resize.
         if !self.motion.stacks.is_empty() {
+            self.motion.mark_growth_active();
             for (&cid, stack) in &mut self.motion.stacks {
                 let Some(&ci) = self.tree.node_index.get(&cid) else { continue };
                 if ci >= present_len { continue; }

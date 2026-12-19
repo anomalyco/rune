@@ -339,3 +339,103 @@ fn airborne_launch_flight_inh_and_growth_settled_callback_hold_invariants() {
     assert!(rt.motion.flying.is_empty(), "launched Bubble settled");
     assert_eq!(rt.state.settled_calls, 1, "on_growth_settled fires exactly once when growth settles");
 }
+
+#[test]
+fn settled_growth_stack_skips_cold_step_and_rearms_on_mutations() {
+    use crate::{Color, Cx, El, GrowthSpec, col, el};
+
+    struct State {
+        rows: Vec<(&'static str, f32)>,
+        width: f32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut stack = col().key("stack").w(s.width).growth(GrowthSpec::default());
+        for &(k, h) in &s.rows {
+            stack = stack.child(el().key(k).w_full().h(h).fill(Color::WHITE));
+        }
+        el().size(320.0, 320.0).child(stack)
+    }
+
+    let node_id = |rt: &crate::Runtime<State>, key: &str| {
+        rt.tree.nodes.iter().find(|n| n.named(key)).expect(key).id
+    };
+    let settle = |rt: &mut crate::Runtime<State>| {
+        for _ in 0..360 {
+            if !rt.frame(1.0 / 60.0) && !rt.motion.growth_active() {
+                break;
+            }
+        }
+        assert!(!rt.motion.growth_active(), "settled stack must clear growth_active");
+    };
+
+    let mut rt = crate::Runtime::new(
+        State { rows: vec![("r1", 32.0)], width: 240.0 },
+        view,
+        (320.0, 320.0),
+        crate::Env::new(true, 1.0),
+    );
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+    settle(&mut rt);
+
+    let stack_id = node_id(&rt, "stack");
+    let r1_id = node_id(&rt, "r1");
+    assert!(!rt.motion.stacks.is_empty());
+    let h_before = rt.motion.grows[&r1_id].h;
+    let cold0 = super::growth::step_growth_cold_calls();
+    assert!(!rt.core_mut().step_growth(1.0 / 60.0));
+    assert!(!rt.frame(1.0 / 60.0));
+    assert_eq!(
+        super::growth::step_growth_cold_calls(),
+        cold0,
+        "settled growth stack must skip step_growth_cold"
+    );
+    assert_eq!(rt.motion.grows[&r1_id].h, h_before);
+
+    // 1. Adding a row re-arms growth_active and settles to the new row's height.
+    rt.update(|s, tx| {
+        s.rows.push(("r2", 40.0));
+        tx.animated();
+    });
+    rt.frame(0.0);
+    assert!(rt.motion.growth_active(), "adding a row must re-arm growth_active");
+    let r2_id = node_id(&rt, "r2");
+    settle(&mut rt);
+    assert!((rt.motion.grows[&r2_id].h - 40.0).abs() < 1e-4);
+
+    // 2. Retargeting height re-arms growth_active and reaches the new target.
+    rt.update(|s, tx| {
+        s.rows[0].1 = 64.0;
+        tx.animated();
+    });
+    rt.frame(0.0);
+    assert!(rt.motion.growth_active(), "retargeting height must re-arm growth_active");
+    settle(&mut rt);
+    assert!((rt.motion.grows[&r1_id].h - 64.0).abs() < 1e-4);
+
+    // 3. Removing a row enters `closing` and keeps growth_active until retired.
+    rt.update(|s, tx| {
+        s.rows.pop();
+        tx.animated();
+    });
+    rt.frame(0.0);
+    assert!(!rt.motion.stacks[&stack_id].closing.is_empty());
+    assert!(rt.motion.growth_active(), "closing row must re-arm growth_active");
+    settle(&mut rt);
+    assert!(rt.motion.stacks[&stack_id].closing.is_empty());
+    assert!(!rt.motion.grows.contains_key(&r2_id));
+
+    // 4. Width + height change populates `pending_heights` and stays active until applied.
+    rt.update(|s, tx| {
+        s.width = 180.0;
+        s.rows[0].1 = 80.0;
+        tx.animated();
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.motion.stacks[&stack_id].pending_heights.get(&r1_id).copied(), Some(80.0));
+    assert!(rt.motion.growth_active(), "pending_heights must re-arm growth_active");
+    settle(&mut rt);
+    assert!(rt.motion.stacks[&stack_id].pending_heights.is_empty());
+    assert!((rt.motion.grows[&r1_id].h - 80.0).abs() < 1e-4);
+}

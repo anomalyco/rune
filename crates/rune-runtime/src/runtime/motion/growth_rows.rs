@@ -390,8 +390,11 @@ impl RuntimeCore {
                 self.paint.row_mask[i] = 0.0;
             }
         }
-        for id in emptied {
-            if let Some(g) = self.motion.grows.get_mut(&id) { g.forget_folded(); }
+        if !emptied.is_empty() {
+            for id in emptied {
+                if let Some(g) = self.motion.grows.get_mut(&id) { g.forget_folded(); }
+            }
+            self.motion.mark_growth_active();
         }
         self.scroll.fold_sections.retain(|(row, section), _| {
             self.tree.node_index.contains_key(row) && self.tree.node_index.contains_key(section)

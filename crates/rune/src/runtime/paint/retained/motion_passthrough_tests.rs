@@ -303,3 +303,191 @@ fn live_width_spring_with_layout_read_captures_on_exact_settle_frame() {
         0
     );
 }
+
+#[test]
+fn stationary_blur_free_same_axis_inner_scroll_fade_admits_pose_while_active_and_blur_reject() {
+    const ID: RetainedLayerId = RetainedLayerId(901);
+    const ID_BLUR: RetainedLayerId = RetainedLayerId(902);
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let spec = RetainedLayerSpec::new(ID)
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 380.0), 0.0));
+        el().w_full().h_full().fill(BG).child(
+            col()
+                .key("outer")
+                .absolute(10.0, 10.0)
+                .size(200.0, 160.0)
+                .scroll(ScrollSpec::default())
+                .scroll_fade(ScrollFade::strength(16.0))
+                .child(
+                    col()
+                        .key("inner-v-fade")
+                        .size(180.0, 80.0)
+                        .scroll(ScrollSpec::default())
+                        .scroll_edge_fade(24.0)
+                        .child(el().size(180.0, 260.0).fill(BOX_BG)),
+                )
+                .child(el().size(180.0, 300.0).fill(THUMB_C))
+                .retained_layer(spec),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (240.0, 200.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    let _ = rt.frame(0.0);
+    for _ in 0..40 {
+        if !rt.frame(1.0 / 120.0) && rt.wake_deadline().is_none() {
+            break;
+        }
+    }
+    let outer_idx = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("outer"))
+        .expect("outer scrollport");
+    assert!(
+        !rt.core().subtree_has_static_fallback_trait(outer_idx),
+        "stationary blur-free same-axis inner scroll_edge_fade must not flag static fallback"
+    );
+    let content = rt
+        .present_layer_content(ID)
+        .expect("stationary blur-free same-axis inner scroll_edge_fade must admit retention");
+    assert!(
+        content.scroll_fade.is_some(),
+        "outer certifiable root scroll_fade must remain certified alongside stationary inner fade"
+    );
+    assert!(
+        content.instances.iter().any(|inst| inst.fade != [0; 4]),
+        "stationary inner scroll_edge_fade must emit faded instances inside the retained slice"
+    );
+    assert!(
+        rt.present_arm_pose_headless([240, 200]).is_ok(),
+        "outer scrollport with stationary blur-free same-axis inner fade must arm PoseOnly"
+    );
+
+    // Actively gliding the same-axis inner scroller must fail closed immediately.
+    rt.update(|_, tx| tx.scroll_to("inner-v-fade", 0.0, 80.0));
+    let _ = rt.frame(1.0 / 120.0);
+    assert!(
+        rt.core().subtree_has_static_fallback_trait(outer_idx),
+        "actively gliding same-axis inner scroll_edge_fade must flag static fallback"
+    );
+    assert!(
+        rt.present_layer_content(ID).is_none(),
+        "actively gliding same-axis inner scroll_edge_fade must reject outer retention"
+    );
+    assert!(rt.present_arm_pose_headless([240, 200]).is_err());
+
+    // Stationary same-axis inner scroller with progressive blur must stay rejected.
+    let mut rt_blur = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            let spec = RetainedLayerSpec::new(ID_BLUR).with_scroll(ScrollConfig::vertical(
+                PopulatedRange::vertical(0.0, 380.0),
+                0.0,
+            ));
+            el().w_full().h_full().fill(BG).child(
+                col()
+                    .key("outer-blur")
+                    .absolute(10.0, 10.0)
+                    .size(200.0, 160.0)
+                    .scroll(ScrollSpec::default())
+                    .child(
+                        col()
+                            .key("inner-v-blur")
+                            .size(180.0, 80.0)
+                            .scroll(ScrollSpec::default())
+                            .scroll_fade(ScrollFade::strength(24.0).blur(4.0))
+                            .child(el().size(180.0, 260.0).fill(BOX_BG)),
+                    )
+                    .child(el().size(180.0, 300.0).fill(THUMB_C))
+                    .retained_layer(spec),
+            )
+        },
+        (240.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt_blur.frame(0.0);
+    let blur_idx = rt_blur
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("outer-blur"))
+        .expect("outer-blur scrollport");
+    assert!(rt_blur.core().subtree_has_static_fallback_trait(blur_idx));
+    assert!(rt_blur.present_layer_content(ID_BLUR).is_none());
+}
+
+#[test]
+fn close_ineligible_memo_fast_path_skips_detect_subtree_traits() {
+    use rune_runtime_paint::runtime::paint::retained::fallback::traits::detect_subtree_traits_calls;
+
+    const ID_MEMO: RetainedLayerId = RetainedLayerId(903);
+    fn view(changed: &bool, _: &mut Cx<bool>) -> El {
+        let spec = RetainedLayerSpec::new(ID_MEMO)
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 320.0), 0.0));
+        el().w_full().h_full().fill(BG).child(
+            col()
+                .key("outer")
+                .absolute(10.0, 10.0)
+                .size(200.0, 140.0)
+                .scroll(ScrollSpec::default())
+                .child(el().key(if *changed { "b" } else { "a" }).size(180.0, 320.0).fill(BOX_BG))
+                .retained_layer(spec),
+        )
+    }
+
+    let mut rt = Runtime::new(false, view, (240.0, 180.0), Env::new(true, 1.0));
+    let _ = rt.frame(0.0);
+    let vp_idx = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("outer"))
+        .expect("outer scrollport");
+
+    let before_unmemoized = detect_subtree_traits_calls();
+    rt.core_mut().build();
+    assert!(
+        detect_subtree_traits_calls() > before_unmemoized,
+        "unmemoized scrollport build must run detect_subtree_traits"
+    );
+
+    let env = rt.core().close_ineligible_memo_env(vp_idx);
+    let digest = rt.core().close_ineligible_memo_digest(vp_idx);
+    rt.core_mut().record_close_ineligible_memo(
+        ID_MEMO,
+        [0.0, 0.0],
+        [200.0, 140.0],
+        LayerTraits::SUPPORTED_2D,
+        FallbackReason::StickyOverlap,
+    );
+    rt.core().record_close_memo_digest(ID_MEMO, env, digest);
+
+    let before_memo = detect_subtree_traits_calls();
+    rt.core_mut().build();
+    assert_eq!(
+        detect_subtree_traits_calls(),
+        before_memo,
+        "matching close_ineligible_memo must skip detect_subtree_traits"
+    );
+    assert!(has_close_memo(&rt, ID_MEMO));
+    assert!(rt.present_layer_content(ID_MEMO).is_none());
+
+    let before_inval = detect_subtree_traits_calls();
+    rt.update(|changed, tx| {
+        *changed = true;
+        tx.instant();
+    });
+    let _ = rt.frame(1.0 / 60.0);
+    assert!(
+        detect_subtree_traits_calls() > before_inval,
+        "invalidated close_ineligible_memo must re-run detect_subtree_traits"
+    );
+    assert!(!has_close_memo(&rt, ID_MEMO));
+    assert!(rt.present_layer_content(ID_MEMO).is_some());
+}

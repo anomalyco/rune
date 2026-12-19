@@ -62,7 +62,9 @@ impl RuntimeCore {
     ) {
         let cid = nodes[c].id;
         if self.commit.virtuals.get(nodes[c].path.as_str()).is_some_and(|v| !v.uses_growth_rows()) {
-            self.motion.stacks.remove(&cid);
+            if self.motion.stacks.remove(&cid).is_some() {
+                self.motion.mark_growth_active();
+            }
             return;
         }
         let instant = instant || nodes[c].instant_changes();
@@ -705,5 +707,6 @@ impl RuntimeCore {
         (scratch.opened, scratch.shut, scratch.reopened, scratch.held_folds, scratch.resolved_margins) = (opened, shut, reopened, held_folds, resolved_margins);
         scratch.order = std::mem::replace(&mut stack.order, order);
         self.motion.stacks.insert(cid, stack);
+        self.motion.mark_growth_active();
     }
 }

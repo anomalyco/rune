@@ -1,7 +1,30 @@
 //! Growth-stack presented extent queries and per-frame growth stepping.
 use super::*;
 
+#[cfg(any(test, feature = "test-helpers"))]
+thread_local! {
+    static STEP_GROWTH_COLD_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)]
+pub fn step_growth_cold_calls() -> u64 {
+    STEP_GROWTH_COLD_CALLS.with(std::cell::Cell::get)
+}
+
 impl MotionState {
+    /// Marks growth stacks as needing at least one `step_growth_cold` pass.
+    #[inline]
+    #[doc(hidden)] pub fn mark_growth_active(&mut self) {
+        self.growth_active = true;
+    }
+
+    /// Whether `step_growth` will inspect growth stacks on the next frame.
+    #[inline]
+    #[doc(hidden)] pub fn growth_active(&self) -> bool {
+        self.growth_active
+    }
+
     /// Presented content extent of a growth stack from its `order` and `grows` (points).
     #[inline]
     #[doc(hidden)] pub fn stack_presented_h(
@@ -41,7 +64,7 @@ impl MotionState {
 impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn step_growth(&mut self, dt: f32) -> bool {
-        if self.motion.stacks.is_empty() {
+        if !self.motion.growth_active || self.motion.stacks.is_empty() {
             return false;
         }
         self.step_growth_cold(dt)
@@ -50,6 +73,8 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     fn step_growth_cold(&mut self, dt: f32) -> bool {
+        #[cfg(any(test, feature = "test-helpers"))]
+        STEP_GROWTH_COLD_CALLS.with(|c| c.set(c.get().wrapping_add(1)));
         // Frame time, stepped in whole substeps and the rest (`growth::substeps`).
         let steps = crate::growth::substeps(dt);
         let now = self.t;
@@ -57,6 +82,7 @@ impl RuntimeCore {
         let win_scale = f64::from(self.time_scale.max(0.0));
         let mut moving = false;
         let mut placed = false;
+        let mut stay_active = !(dt.is_finite() && dt > 0.0);
         let (mut restored, mut gave, mut landed_shut) = (Vec::new(), Vec::new(), Vec::new());
         // Step stacks bottom-up (descending pre-order tree index) so inner stacks update their
         // presented extents before enclosing stacks refresh `nested_deficits`.
@@ -257,6 +283,25 @@ impl RuntimeCore {
                     || (g.h - h0).abs() > 1e-5
                     || margin_delta.abs() > 1e-5;
                 st_moving |= stack.slides.step(*id, g, spec.spring, steps);
+                if !stay_active {
+                    let (raw_rate, rate) = g.arrival_rates();
+                    if now_moving
+                        || g.mask > 0.0
+                        || g.staged()
+                        || g.give.is_some()
+                        || g.restore > 0.0
+                        || g.exact_h() != f64::from(g.target)
+                        || g.v != 0.0
+                        || (g.paced()
+                            && (g.streaming
+                                || g.rested_at.is_none()
+                                || raw_rate.abs() > 1e-4
+                                || rate.abs() > 1e-4))
+                        || stack.row_margin_unsettled(id, g.h)
+                    {
+                        stay_active = true;
+                    }
+                }
             }
             st_moving |= !stack.pending_heights.is_empty();
             let closing = &stack.closing;
@@ -343,6 +388,14 @@ impl RuntimeCore {
                 &self.tree.node_index,
                 &mut self.scroll.scrolls,
             );
+            stay_active |= st_moving
+                || st_growing
+                || !stack.closing.is_empty()
+                || !stack.pending_heights.is_empty()
+                || !stack.runs.is_empty()
+                || !stack.nested_deficits.is_empty()
+                || stack.handoff.row().is_some()
+                || stack.slides.shifts().next().is_some();
             self.motion.stacks.insert(cid, stack);
             // Keep the shared clock awake through the hold. No timer thread or remeasurement.
             moving |= st_moving;
@@ -354,6 +407,7 @@ impl RuntimeCore {
         if placed {
             self.scene.present();
         }
+        stay_active |= !restored.is_empty() || !gave.is_empty() || !landed_shut.is_empty();
         for (ci, id, r) in restored {
             self.restore_above(ci, id, r);
         }
@@ -363,6 +417,11 @@ impl RuntimeCore {
         for id in landed_shut {
             self.finish_shut_hold(id);
         }
+        self.motion.growth_active = !self.motion.stacks.is_empty()
+            && (stay_active
+                || moving
+                || placed
+                || (self.motion.stacks.len() > 1 && !self.scene.exiting().is_empty()));
         moving
     }
 }

@@ -12,6 +12,83 @@ use crate::runtime::paint::retained::virtual_window::{
     has_blocking_viewport_root_observer, has_non_visible_rows_observer,
 };
 
+#[cfg(any(test, feature = "test-helpers"))]
+thread_local! {
+    static DETECT_SUBTREE_TRAITS_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)]
+pub fn detect_subtree_traits_calls() -> u64 {
+    DETECT_SUBTREE_TRAITS_CALLS.with(std::cell::Cell::get)
+}
+
+/// Returns `true` when `rt.tree.nodes[j]` carries a `.scroll_edge_fade` / `.scroll_fade` that
+/// cannot be translated or composited on the retained `PoseOnly` fast path: uncertified root
+/// fades, non-scroll nodes, progressive-blur fades, fades inside a non-scroll retained layer, and
+/// actively scrolling same-axis inner scrollers. Stationary blur-free inner scrollers (orthogonal
+/// or same-axis) keep constant content-local fade edges during outer `PoseOnly` scrolling because
+/// wheel/touch targeting them fails with `ScrollChainHandoff`.
+#[inline]
+pub(super) fn has_blocking_scroll_fade(
+    rt: &RuntimeCore,
+    root_idx: usize,
+    j: usize,
+    root_scroll_axes: Option<crate::el::ScrollAxes>,
+    active_inner_scroller: bool,
+) -> bool {
+    let node = &rt.tree.nodes[j];
+    if node.scroll_edges.fade == 0.0 {
+        return false;
+    }
+    if j == root_idx {
+        return !crate::runtime::paint::retained::scroll_fade::is_certifiable_root_scroll_fade(
+            node,
+        );
+    }
+    if node.scroll.is_none() || node.scroll_edges.fade_style.has_blur() {
+        return true;
+    }
+    match root_scroll_axes {
+        Some(axes) => {
+            active_inner_scroller
+                && ((axes.x() && node.scroll_axes.x()) || (axes.y() && node.scroll_axes.y()))
+        }
+        None => true,
+    }
+}
+
+/// Returns `true` when open-time `args`, `spec`, and presenter state carry no unsupported
+/// early-fallback trait that could override a cached `close_ineligible_memo` fallback without
+/// bumping `nodes_gen` or `close_ineligible_memo_env`.
+#[inline]
+pub(in crate::runtime::paint::retained) fn can_skip_traits_for_close_memo(
+    rt: &RuntimeCore,
+    spec: &crate::present::RetainedLayerSpec,
+    args: RetainedOpenArgs,
+    stationary_scrollport: bool,
+    has_baked: bool,
+    duplicate_id: bool,
+) -> bool {
+    stationary_scrollport
+        && !has_baked
+        && !duplicate_id
+        && spec.traits.first_unsupported().is_none()
+        && args.blur <= 0.0
+        && !args.has_rounded_clip
+        && args.fade == [0.0; 4]
+        && !args.is_turned
+        && !args.in_cache
+        && !args.lifted
+        && !rt.edit.app_ime_composing()
+        && rt.retained_presenter_scroll_idle(spec)
+        && rt
+            .paint
+            .present
+            .as_deref()
+            .is_none_or(|b| b.fallback_pose_for(spec).scroll_delta == rune_motion::Vec2::ZERO)
+}
+
 impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
     /// Scans the subtree rooted at `root_idx` in a single pass for static/runtime Phase 1
     /// exclusion traits and pose-only-blocking descendants (observers, focused text inputs/carets,
@@ -21,6 +98,8 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
         root_idx: usize,
         args: RetainedOpenArgs,
     ) -> (LayerTraits, bool) {
+        #[cfg(any(test, feature = "test-helpers"))]
+        DETECT_SUBTREE_TRAITS_CALLS.with(|c| c.set(c.get().wrapping_add(1)));
         let mut traits = LayerTraits::SUPPORTED_2D;
         let mut pose_blocked = self.has_anchored_overlay_in_subtree(root_idx);
         let mut clamped_sticky_count = 0usize;
@@ -51,10 +130,12 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
         let app_ime = self.edit.app_ime_composing();
         let n_nodes = self.tree.nodes.len();
         for j in root_idx..n_nodes {
-            if j > root_idx && !self.is_descendant_of(j, root_idx) {
+            let node = &self.tree.nodes[j];
+            if j > root_idx && node.parent().is_none_or(|p| p < root_idx) {
                 break;
             }
-            let node = &self.tree.nodes[j];
+            let active_inner_scroller =
+                j > root_idx && node.scroll.is_some() && self.inner_scroller_active(node.id);
             if node.vis.has_surface() {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_external_surface());
             }
@@ -69,26 +150,13 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
                         .scene
                         .presented(node.id)
                         .is_some_and(|p| !p.mask.is_none() && p.mask.feather.0 != [0.0; 4]));
-            let same_scroll_axis = node.scroll.is_some()
-                && match root_scroll_axes {
-                    Some(axes) => {
-                        (axes.x() && node.scroll_axes.x()) || (axes.y() && node.scroll_axes.y())
-                    }
-                    None => true,
-                };
-            // Allow orthogonal content-local scroll-edge fades on inner scrollers (e.g. horizontal
-            // `.scroll_x().scroll_edge_fade(...)` Markdown code blocks and tables inside a vertical
-            // retained layer): their horizontal fade edges translate cleanly with vertical `PoseOnly`.
-            let root_certifiable_fade = j == root_idx
-                && crate::runtime::paint::retained::scroll_fade::is_certifiable_root_scroll_fade(
-                    node,
-                );
-            let blocking_scroll_fade = node.scroll_edges.fade != 0.0
-                && !root_certifiable_fade
-                && (j == root_idx
-                    || node.scroll.is_none()
-                    || same_scroll_axis
-                    || node.scroll_edges.fade_style.has_blur());
+            let blocking_scroll_fade = has_blocking_scroll_fade(
+                self,
+                root_idx,
+                j,
+                root_scroll_axes,
+                active_inner_scroller,
+            );
             if root_non_rect_clip || !node.vis.cutouts.is_empty() || blocking_scroll_fade {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
             }
@@ -165,7 +233,7 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
                     }
                 }
             }
-            if j > root_idx && node.scroll.is_some() && self.inner_scroller_active(node.id) {
+            if active_inner_scroller {
                 pose_blocked = true;
             }
             if allowed_vlist_idx.is_some() && j > root_idx && self.is_exiting(node.id) {
@@ -481,7 +549,7 @@ fn inner_scroll_chrome_animating(rt: &RuntimeCore, viewport_idx: usize) -> bool 
     let n_nodes = rt.tree.nodes.len();
     let store = rt.scene.store();
     let mut s = outer_idx + 1;
-    while s < n_nodes && rt.is_descendant_of(s, outer_idx) {
+    while s < n_nodes && rt.tree.nodes[s].parent().is_some_and(|p| p >= outer_idx) {
         let end = (rt.tree.subtree_end(s) + 1).min(n_nodes);
         if matches!(
             rt.tree.nodes[s].key.as_deref(),
