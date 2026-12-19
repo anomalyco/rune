@@ -567,6 +567,94 @@ class GenKitApiIndexTests(unittest.TestCase):
             ):
                 self.assertNotIn(absent, content)
 
+    def test_kit_live_path_overrides_excluded_mod_subtree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hl = root / "crates" / "rune-headless" / "src"
+            for sub in (
+                hl / "fixtures" / "helper" / "live" / "nested",
+                hl / "helper_mod",
+            ):
+                sub.mkdir(parents=True)
+
+            (hl / "lib.rs").write_text(
+                "#[cfg(test)]\n"
+                "mod fixtures { mod helper; }\n"
+                '#[path = "fixtures/helper/live.rs"]\n'
+                "pub mod live;\n"
+                "#[cfg(test)]\n"
+                "mod helper_mod;\n"
+                '#[cfg(feature = "kept")]\n'
+                '#[path = "helper_mod/reused.rs"]\n'
+                "pub mod reused;\n"
+                "#[cfg(test)]\n"
+                "mod test_only;\n",
+                encoding="utf-8",
+            )
+            (hl / "fixtures" / "helper.rs").write_text(
+                '#[cfg(feature = "leaked")]\n'
+                "pub mod live;\n"
+                "mod deep;\n"
+                "pub fn leaked_helper() {}\n",
+                encoding="utf-8",
+            )
+            (hl / "fixtures" / "helper" / "other.rs").write_text("pub fn leaked_other() {}\n", encoding="utf-8")
+            (hl / "fixtures" / "helper" / "deep.rs").write_text("pub fn leaked_deep() {}\n", encoding="utf-8")
+            (hl / "fixtures" / "helper" / "test_only_ref.rs").write_text(
+                "pub fn leaked_test_only_ref() {}\n", encoding="utf-8"
+            )
+            (hl / "fixtures" / "helper" / "live.rs").write_text(
+                "pub mod child;\n"
+                "pub mod nested;\n"
+                '#[path = "live_sibling.rs"]\n'
+                "pub mod sibling;\n"
+                "#[cfg(test)]\n"
+                "mod live_unit;\n"
+                "pub fn kept_live() {}\n",
+                encoding="utf-8",
+            )
+            (hl / "fixtures" / "helper" / "live" / "child.rs").write_text(
+                "pub fn kept_live_child() {}\n", encoding="utf-8"
+            )
+            (hl / "fixtures" / "helper" / "live" / "nested" / "mod.rs").write_text(
+                "pub fn kept_live_nested() {}\n", encoding="utf-8"
+            )
+            (hl / "fixtures" / "helper" / "live_sibling.rs").write_text(
+                "pub fn kept_live_sibling() {}\n", encoding="utf-8"
+            )
+            (hl / "fixtures" / "helper" / "live" / "live_unit.rs").write_text(
+                "pub fn leaked_live_unit() {}\n", encoding="utf-8"
+            )
+            (hl / "helper_mod.rs").write_text("pub fn leaked_helper_mod() {}\n", encoding="utf-8")
+            (hl / "helper_mod" / "unused.rs").write_text("pub fn leaked_helper_mod_unused() {}\n", encoding="utf-8")
+            (hl / "helper_mod" / "reused.rs").write_text("pub fn kept_reused() {}\n", encoding="utf-8")
+            (hl / "test_only.rs").write_text(
+                '#[path = "fixtures/helper/test_only_ref.rs"]\n'
+                "pub mod ref_mod;\n",
+                encoding="utf-8",
+            )
+
+            content, _ = gen_api_index.generate_kit_index(root)
+            for expected in (
+                "- `pub fn kept_live()` [crates/rune-headless/src/fixtures/helper/live.rs]",
+                "- `pub fn kept_live_child()` [crates/rune-headless/src/fixtures/helper/live/child.rs]",
+                "- `pub fn kept_live_nested()` [crates/rune-headless/src/fixtures/helper/live/nested/mod.rs]",
+                "- `pub fn kept_live_sibling()` [crates/rune-headless/src/fixtures/helper/live_sibling.rs]",
+                '- `pub fn kept_reused()` `[cfg(feature = "kept")]` [crates/rune-headless/src/helper_mod/reused.rs]',
+            ):
+                self.assertIn(expected, content)
+            for absent in (
+                "leaked_helper",
+                "leaked_other",
+                "leaked_deep",
+                "leaked_test_only_ref",
+                "leaked_live_unit",
+                "leaked_helper_mod",
+                "leaked_helper_mod_unused",
+                'feature = "leaked"',
+            ):
+                self.assertNotIn(absent, content)
+
     def test_kit_path_attr_inside_inline_mod_resolves_dir_and_cfgs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

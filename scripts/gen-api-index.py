@@ -683,9 +683,8 @@ def _merge_kit_cfgs(arm_cfgs: list[str]) -> str:
 def collect_kit_mod_info(
     file_toks: list[tuple[str, list[Tok]]],
 ) -> tuple[dict[str, tuple[str, ...]], set[str]]:
-    excluded: set[str] = set()
-    dir_excluded: set[str] = set()
-    edges: list[tuple[str, tuple[str, ...], tuple[str, ...], bool]] = []
+    excluded_targets: set[str] = set()
+    edges: list[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...], bool]] = []
     for rel, toks in file_toks:
         i, n = 0, len(toks)
         mod_stack: list[tuple[int, str, tuple[str, ...], bool]] = []
@@ -701,60 +700,52 @@ def collect_kit_mod_info(
                 is_excl = in_excluded or m.cfg_test or m.hidden
                 if nxt == ";":
                     targets = _mod_targets(rel, cur_dir, mod_name, m.path)
+                    direct = (targets[0],) if m.path else (targets[0], f"{targets[1]}mod.rs")
                     cfgs = () if is_excl else combine_cfgs(*(c for _, _, c, _ in mod_stack), m.cfgs)
-                    edges.append((rel, targets, cfgs, is_excl))
+                    edges.append((rel, targets, direct, cfgs, is_excl))
                     if is_excl:
-                        excluded.update(targets)
+                        excluded_targets.update(targets)
                     i = after_vis + 3; continue
                 if nxt == "{":
                     end = find_matching(toks, after_vis + 2)
                     mod_dir = _resolve_mod_dir(rel, cur_dir, mod_name, m.path)
                     if is_excl and not m.path:
-                        dir_excluded.add(f"{mod_dir}/")
+                        excluded_targets.add(f"{mod_dir}/")
                     mod_stack.append((end, mod_dir, () if is_excl else m.cfgs, is_excl))
                     i = after_vis + 3; continue
             i = i + 1 if toks[i].text == "}" else skip_to(toks, i, n, True)
 
-    def propagate_excluded() -> None:
+    if excluded_targets:
         changed = True
         while changed:
             changed = False
-            for src_rel, targets, _, is_excl in edges:
-                if not is_excl and _matches_any(src_rel, excluded):
-                    before = len(excluded)
-                    excluded.update(targets)
-                    if len(excluded) > before:
+            for src_rel, targets, _, _, is_excl in edges:
+                if not is_excl and _matches_any(src_rel, excluded_targets):
+                    before = len(excluded_targets)
+                    excluded_targets.update(targets)
+                    if len(excluded_targets) > before:
                         changed = True
-
-    propagate_excluded()
-    if dir_excluded:
-        live_roots: set[str] = set()
-        for src_rel, targets, _, is_excl in edges:
-            if not is_excl and not _matches_any(src_rel, excluded) and not _matches_any(src_rel, dir_excluded):
-                live_roots.update(targets)
+        all_files = {rel for rel, _ in file_toks}
+        live_files = {rel for rel in all_files if not _matches_any(rel, excluded_targets)}
         changed = True
         while changed:
             changed = False
-            for src_rel, targets, _, is_excl in edges:
-                if not is_excl and _matches_any(src_rel, live_roots) and not _matches_any(src_rel, excluded):
-                    before = len(live_roots)
-                    live_roots.update(targets)
-                    if len(live_roots) > before:
-                        changed = True
-        for d in dir_excluded:
-            if not any(t.startswith(d) or (t.endswith("/") and d.startswith(t)) for t in live_roots):
-                excluded.add(d)
-        for rel, _ in file_toks:
-            if _matches_any(rel, dir_excluded) and not _matches_any(rel, live_roots):
-                excluded.add(rel)
-        propagate_excluded()
+            for src_rel, _, direct, _, is_excl in edges:
+                if not is_excl and src_rel in live_files:
+                    for tgt in direct:
+                        if tgt in all_files and tgt not in live_files:
+                            live_files.add(tgt)
+                            changed = True
+        excluded = all_files - live_files
+    else:
+        excluded = set()
 
     mod_cfgs: dict[str, tuple[str, ...]] = {}
     while True:
         sorted_cfgs = sorted(mod_cfgs.items())
         next_cfgs: dict[str, tuple[str, ...]] = {}
-        for src_rel, targets, edge_cfgs, is_excl in edges:
-            if is_excl or _matches_any(src_rel, excluded):
+        for src_rel, targets, _, edge_cfgs, is_excl in edges:
+            if is_excl or src_rel in excluded:
                 continue
             src_cfgs = combine_cfgs(
                 *(c for k, c in sorted_cfgs if src_rel == k or (k.endswith("/") and src_rel.startswith(k))),
