@@ -410,7 +410,7 @@ fn spatial_node_parity_all_kinds_fast_paths_clips_and_clamping() {
     let mut r_base = make_renderer(false);
     r_base.pinned = Some(Vec::new());
     r_base.prepare_ui(&gpu.device, &gpu.queue, &mut text.atlas, &base_insts, size);
-    r_base.upload_images_retaining_cpu(&gpu.device, &gpu.queue, &mut images);
+    r_base.upload_images(&gpu.device, &gpu.queue, &mut images);
     let gpu_base = draw_once(&gpu, &mut r_base, &target);
 
     let mut r_uber = make_renderer(false);
@@ -423,7 +423,7 @@ fn spatial_node_parity_all_kinds_fast_paths_clips_and_clamping() {
         &spatial_insts,
         size,
     );
-    r_uber.upload_images_retaining_cpu(&gpu.device, &gpu.queue, &mut images);
+    r_uber.upload_images(&gpu.device, &gpu.queue, &mut images);
     let gpu_uber = draw_once(&gpu, &mut r_uber, &target);
     assert_eq!(
         diff_count(&gpu_uber, &gpu_base),
@@ -442,7 +442,7 @@ fn spatial_node_parity_all_kinds_fast_paths_clips_and_clamping() {
         &spatial_insts,
         size,
     );
-    r_fast.upload_images_retaining_cpu(&gpu.device, &gpu.queue, &mut images);
+    r_fast.upload_images(&gpu.device, &gpu.queue, &mut images);
     let mut gpu_fast = draw_once(&gpu, &mut r_fast, &target);
     if !r_fast.compact_glyphs.is_active() {
         let _ = r_fast.take_glyph_pack_stats();
