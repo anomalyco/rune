@@ -100,24 +100,24 @@ pub(crate) fn paced_bounds_mode(
             streaming = false;
         }
     }
-    let drawn_gen_changed = view
-        .a11y()
-        .is_some_and(|t| t.drawn_gen != view.drawn_gen());
-    let live_bounds_dirty = view.a11y().is_some_and(|t| {
+    let geom_changed = view.a11y().is_some_and(|t| {
+        let cur = t.observed_geom(view);
+        if t.last_observed_geom.replace(Some(cur)) == Some(cur) {
+            return false;
+        }
         t.drawn_gen == 0
+            || t.drawn_gen != cur.drawn_gen
             || !t.cache.live_geom_clean(view)
             || t.stamp.as_ref().is_some_and(|last| {
-                let vp = view.viewport();
-                let vp_bits = (vp.0.to_bits(), vp.1.to_bits(), view.scale().to_bits());
-                last.live_layout != view.live_layout_gen()
-                    || last.exiting_len != view.exiting_len()
-                    || last.viewport != vp_bits
+                last.live_layout != cur.live_layout
+                    || last.exiting_len != cur.exiting_len
+                    || last.viewport != cur.viewport
             })
     });
     let geometry_only_dirty = turn.live_visible
         && !dirty.urgent_semantic_dirty
         && !pending_commit
-        && (motion || drawn_gen_changed || live_bounds_dirty);
+        && (motion || geom_changed);
     let settling_motion = !motion
         && !streaming
         && matches!(

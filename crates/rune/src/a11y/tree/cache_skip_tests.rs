@@ -936,7 +936,7 @@ fn repeated_urgent_updates_do_not_starve_motion_deadline_bounds_flush() {
         assert_eq!(rt.state.clicks, expected);
         assert!(rt.core().a11y_non_streaming_motion_active());
     };
-    let mut sync_at = |rt: &mut Runtime<S>, throttle: &mut ThrottleState, start: crate::time::Instant, dur: Duration| {
+    let mut sync_at = |link: &mut AccessibilityLink, rt: &mut Runtime<S>, throttle: &mut ThrottleState, start: crate::time::Instant, dur: Duration| {
         let call = Cell::new(0u8);
         let mut out = None;
         assert!(link.sync_paced_with(
@@ -947,11 +947,14 @@ fn repeated_urgent_updates_do_not_starve_motion_deadline_bounds_flush() {
         out.expect("dispatched TreeUpdate")
     };
 
-    // Repeated urgent updates (with non-zero dispatch time) must not extend `cap` while
-    // suppressing bounds-only sibling geometry.
-    for (step, offset_ms) in [(1, 300), (2, 650)] {
+    // Repeated urgent updates (with non-zero dispatch time) during ongoing motion ticks must not
+    // extend `cap` while suppressing bounds-only sibling geometry.
+    for (step, offset_ms, ticks) in [(1, 300u64, &[100u64, 200][..]), (2, 650, &[400, 500, 600][..])] {
+        for &tick_ms in ticks {
+            assert!(link.update_paced(rt.core_mut(), &mut throttle, t_defer + Duration::from_millis(tick_ms)).is_none());
+        }
         click_action(&mut rt, step);
-        let upd = sync_at(&mut rt, &mut throttle, t_defer + Duration::from_millis(offset_ms), Duration::from_millis(15));
+        let upd = sync_at(&mut link, &mut rt, &mut throttle, t_defer + Duration::from_millis(offset_ms), Duration::from_millis(15));
         let label = format!("Clicks {step}");
         assert!(upd.nodes.iter().any(|(id, n)| *id == action_id && n.label() == Some(label.as_str())));
         assert!(!upd.nodes.iter().any(|(id, _)| *id == moved_id));
@@ -962,9 +965,12 @@ fn repeated_urgent_updates_do_not_starve_motion_deadline_bounds_flush() {
 
     // An urgent update at `cap` flushes both the urgent label and deferred sibling bounds,
     // then advances the next cap past sync completion.
+    for tick_ms in [750u64, 850, 950] {
+        assert!(link.update_paced(rt.core_mut(), &mut throttle, t_defer + Duration::from_millis(tick_ms)).is_none());
+    }
     click_action(&mut rt, 3);
     let dispatch_dur = Duration::from_millis(10);
-    let due_upd = sync_at(&mut rt, &mut throttle, cap, dispatch_dur);
+    let due_upd = sync_at(&mut link, &mut rt, &mut throttle, cap, dispatch_dur);
     assert!(due_upd.nodes.iter().any(|(id, n)| *id == action_id && n.label() == Some("Clicks 3")));
     assert!(due_upd.nodes.iter().any(|(id, _)| *id == moved_id));
     assert_eq!(throttle, ThrottleState::SettleCooldown { last_sync: cap + dispatch_dur });

@@ -70,6 +70,17 @@ const SUB: u32 = 16;
     (id & ((1 << SUB) - 1)) == 0 || id == ROOT.0 || id == TOOLTIP.0 || id == ANNOUNCER.0
 }
 
+/// Geometry snapshot recorded on the prior paced turn or sync so trailing settle debounce only
+/// extends when geometry actually changes since the previous turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ObservedGeom {
+    pub(crate) drawn_gen: u64,
+    pub(crate) live_layout: u64,
+    pub(crate) exiting_len: usize,
+    pub(crate) viewport: (u32, u32, u32),
+    pub(crate) live_geom_sig: u64,
+}
+
 /// An activated tree: what the platform adapter holds, to diff the next update against.
 #[derive(Default)]
 #[doc(hidden)] pub struct A11yTree {
@@ -115,6 +126,9 @@ const SUB: u32 = 16;
     /// `PaintState::drawn_gen()` at the last emitted update, used to skip full walks in `O(1)`
     /// when `Stamp::animating` flips without any drawn geometry or scale change.
     #[doc(hidden)] pub drawn_gen: u64,
+    /// Geometry snapshot observed on the previous paced turn or committed sync so unchanged host
+    /// turns do not extend `State::Defer::settle_due`.
+    pub(crate) last_observed_geom: std::cell::Cell<Option<ObservedGeom>>,
     /// Single-turn cache shared between `dirty_state_for_turn` and `stamp::compute`.
     urgent_cache: std::cell::Cell<Option<(stamp::UrgentPropsKey, u64, u64)>>,
     proxy_focus: Option<AkId>,
@@ -180,6 +194,18 @@ impl A11yTree {
     #[inline]
     #[doc(hidden)] pub fn prev_walk_nodes_gen(&self) -> u64 {
         self.cache.prev_nodes_gen()
+    }
+
+    #[inline]
+    pub(crate) fn observed_geom(&self, view: SemanticView<'_>) -> ObservedGeom {
+        let vp = view.viewport();
+        ObservedGeom {
+            drawn_gen: view.drawn_gen(),
+            live_layout: view.live_layout_gen(),
+            exiting_len: view.exiting_len(),
+            viewport: (vp.0.to_bits(), vp.1.to_bits(), view.scale().to_bits()),
+            live_geom_sig: self.cache.live_geom_sig(view),
+        }
     }
 
     fn shrink_buffers(&mut self) {
@@ -410,6 +436,7 @@ thread_local! {
     tree.stamp = None;
     tree.stamp_key = None;
     tree.drawn_gen = 0;
+    tree.last_observed_geom.set(None);
     tree.urgent_cache.set(None);
     if first && stale { tree.activation_build = true; }
     name.clone_into(&mut tree.name);

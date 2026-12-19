@@ -1,5 +1,5 @@
-//! `O(1)` accessibility update classification (`focus_only`, `announce_only`, `scrolled_only`)
-//! and pre-build `BoundsMode::DeferInMotion` slot suppression.
+//! Fast-path accessibility update classification (`O(1)` `focus_only`, `O(root children)`
+//! `announce_only`, `scrolled_only`) and pre-build `BoundsMode::DeferInMotion` slot suppression.
 
 use rune_a11y::{
     A11yTree as CanonicalTree, Affine, DetachMode, Live, Node as AkNode, NodeId as AkId,
@@ -11,7 +11,7 @@ use super::super::super::{roles, text};
 use super::super::cache::{A11yWalkOutcome, WalkCache};
 use super::super::stamp::Stamp;
 use super::super::{
-    A11yTree, ANNOUNCER, Changes, ROOT, Slot, TOOLTIP, WalkView, focus_now,
+    A11yTree, ANNOUNCER, Changes, ROOT, Slot, TOOLTIP, WalkView, element_id, focus_now,
     is_transform_container, lines_box_id, link_id, mix, rect, split_id, walk,
 };
 #[cfg(any(test, feature = "test-helpers"))]
@@ -35,7 +35,7 @@ pub fn last_prebuild_deferred() -> usize {
     LAST_PREBUILD_DEFERRED.get()
 }
 
-/// Whether the last committed update took the `O(1)` `announce_only` fast path.
+/// Whether the last committed update took the `O(root children)` `announce_only` fast path.
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)]
 pub fn last_announce_only() -> bool {
@@ -119,11 +119,18 @@ pub(super) fn classify(
         && (defer_mode || tree.drawn_gen != 0)
         && prev.focus != stamp.focus
         && !view.announcement().has_queued()
-        && view.link_focus().is_none_or(|k| {
-            view.focused_index()
-                .is_some_and(|i| tree.contains_sent(link_id(view.nodes()[i].id, k)))
-        })
-        && tree.cache.allows_focus_only(view)
+        && match view.link_focus() {
+            Some(k) => view
+                .focused_index()
+                .and_then(|i| view.nodes().get(i))
+                .is_some_and(|n| tree.contains_sent(link_id(n.id, k))),
+            None => view.focused_index().is_none_or(|i| {
+                view.nodes()
+                    .get(i)
+                    .is_some_and(|n| tree.contains_sent(element_id(n.id)))
+            }),
+        }
+        && tree.cache.allows_focus_only(view, defer_mode)
     {
         let can_defer_live_layout = defer_mode
             && tree.scrollers.is_empty()
@@ -146,7 +153,8 @@ pub(super) fn classify(
             let deferred_geom = defer_mode
                 && (tree.drawn_gen == 0
                     || tree.drawn_gen != drawn_gen
-                    || prev.live_layout != stamp.live_layout);
+                    || prev.live_layout != stamp.live_layout
+                    || !live_geom_clean);
             return FastOutcome::FocusOnly {
                 prev_live_layout: prev.live_layout,
                 deferred_geom,
@@ -224,7 +232,7 @@ pub(super) fn apply_focus_only(
     Some((focus, false, UpdateKind::FocusOnly, revision))
 }
 
-/// Applies an `O(1)` announcement-only update touching only `ROOT`'s stored print and
+/// Applies an `O(root children)` announcement-only update touching only `ROOT`'s stored print and
 /// `ANNOUNCER`'s node entry, keeping `tree.drawn_gen = 0` when geometry was deferred.
 pub(super) fn apply_announce_only(
     host: &mut SemanticHost<'_>,
@@ -321,7 +329,6 @@ pub(super) fn apply_announce_only(
 /// Clears `changed[k]` for slots proven strictly bounds/transform-only before
 /// `walk::build_with_reuse` runs so zero `AkNode`s or `TextRun`s are allocated for sliding
 /// subtrees during mid-motion urgent flushes. Returns `true` if any slot was suppressed.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn suppress_bounds_only_slots(
     view: SemanticView<'_>,
     tree: &A11yTree,
@@ -329,17 +336,8 @@ pub(super) fn suppress_bounds_only_slots(
     outcome: &A11yWalkOutcome,
     found: WalkView<'_>,
     shared: &CanonicalTree,
-    stamp: &Stamp,
     changed: &mut [bool],
 ) -> bool {
-    let text_meta_clean = tree.stamp.as_ref().is_some_and(|prev| {
-        prev.text_settled == stamp.text_settled
-            && prev.live_texts == stamp.live_texts
-            && prev.text_fills == stamp.text_fills
-            && prev.spell_rev == stamp.spell_rev
-            && prev.spell_pause == stamp.spell_pause
-            && prev.viewport == stamp.viewport
-    });
     let mut elem_kids: Vec<(u64, u32)> = Vec::new();
     let mut any_suppressed = false;
     #[cfg(any(test, feature = "test-helpers"))]
@@ -365,7 +363,6 @@ pub(super) fn suppress_bounds_only_slots(
             found,
             shared,
             s,
-            text_meta_clean,
             expected_kids,
         ) {
             changed[k] = false;
@@ -390,7 +387,6 @@ fn can_skip_slot_prebuild(
     found: WalkView<'_>,
     shared: &CanonicalTree,
     s: &Slot,
-    text_meta_clean: bool,
     expected_elem_kids: (u64, u32),
 ) -> bool {
     if s.id == ROOT || s.id == ANNOUNCER || s.id == TOOLTIP {
@@ -457,17 +453,7 @@ fn can_skip_slot_prebuild(
     if s.text_sub_print == 0 {
         prev_sub.is_none()
     } else {
-        prev_sub.is_some_and(|prev| {
-            prev == s.text_sub_print
-                || (text_meta_clean
-                    && old.node.bounds().zip(new_bounds).is_some_and(|(o, nb)| {
-                        (o.width() - nb.width()).abs() < 1e-6
-                            && (o.height() - nb.height()).abs() < 1e-6
-                    })
-                    && view.drawn_scale().get(i).copied().unwrap_or(1.0).to_bits()
-                        == 1.0_f32.to_bits()
-                    && n.text_spec().is_some_and(|t| t.positioned().is_none()))
-        })
+        prev_sub == Some(s.text_sub_print)
     }
 }
 

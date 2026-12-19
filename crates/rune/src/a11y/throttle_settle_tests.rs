@@ -277,3 +277,163 @@ fn concurrent_streaming_and_live_size_springs_stay_deferred_mid_slide() {
     assert!(throttle.is_deferred());
     assert!(!mid.nodes.iter().any(|(id, _)| *id == sib_id), "sibling bounds must stay deferred");
 }
+
+#[test]
+fn settle_cooldown_flushes_non_geometry_and_commit_free_title_immediately() {
+    let t0 = crate::time::now();
+    let mut state = State::SettleCooldown { last_sync: t0 };
+    assert_eq!(state.deadline(), None);
+    let fx: Vec<_> = step(
+        &mut state,
+        Event::Turn {
+            now: t0 + Duration::from_millis(10),
+            motion: false,
+            streaming: false,
+            urgent: false,
+            geometry_only_dirty: false,
+        },
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(fx, [Effect::SyncNow]);
+    assert_eq!(state, State::Rest);
+    assert_eq!(state.deadline(), None);
+
+    struct App {
+        offset: LiveValue<[f32; 2]>,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col().key("root").size(300.0, 120.0).child(
+            el().key("mover")
+                .role("button")
+                .label("Mover")
+                .size(80.0, 24.0)
+                .live_offset(&s.offset),
+        )
+    }
+
+    let offset = LiveValue::new([0.0_f32, 0.0]);
+    let mut rt = Runtime::new(App { offset: offset.clone() }, view, (300.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut link = AccessibilityLink::new();
+    let mut throttle = State::default();
+    link.activate();
+    let _ = link.receive_core(rt.core_mut(), "Initial");
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t0).is_some());
+
+    let t_move = t0 + Duration::from_millis(16);
+    offset.set([24.0, 0.0]);
+    rt.frame(1.0 / 60.0);
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t_move).is_none());
+    let t_settle = t_move + GEOMETRY_SETTLE_DEBOUNCE;
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t_settle).is_some());
+    assert_eq!(throttle, State::SettleCooldown { last_sync: t_settle });
+
+    // Commit-free Tx::set_title inside SettleCooldown must flush immediately (0 ms) instead of
+    // stranding behind a cooldown with deadline() == None.
+    let commits_before = rt.stats.commits;
+    assert!(!rt.update_if(|_, tx| {
+        tx.set_title("Renamed During Cooldown");
+        false
+    }));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.stats.commits, commits_before);
+    let upd = link
+        .update_paced(rt.core_mut(), &mut throttle, t_settle + Duration::from_millis(10))
+        .expect("commit-free Tx::set_title during SettleCooldown must flush immediately");
+    assert_eq!(throttle, State::Rest);
+    assert_eq!(throttle.deadline(), None);
+    assert!(
+        upd.nodes
+            .iter()
+            .any(|(id, n)| *id == crate::a11y::tree::ROOT && n.label() == Some("Renamed During Cooldown")),
+        "root label must reflect updated window title",
+    );
+}
+
+#[test]
+fn single_movement_followed_by_unchanged_turns_flushes_at_settle_not_cap() {
+    struct App {
+        offset: LiveValue<[f32; 2]>,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col().key("root").size(300.0, 120.0).child(
+            el().key("mover")
+                .role("button")
+                .label("Mover")
+                .size(80.0, 24.0)
+                .live_offset(&s.offset),
+        )
+    }
+
+    let offset = LiveValue::new([0.0_f32, 0.0]);
+    let mut rt = Runtime::new(App { offset: offset.clone() }, view, (300.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut link = AccessibilityLink::new();
+    let mut throttle = State::default();
+    let t0 = crate::time::now();
+    link.activate();
+    let _ = link.receive_core(rt.core_mut(), "TrailingDebounce");
+    let init = link.update_paced(rt.core_mut(), &mut throttle, t0).expect("initial tree");
+    let (mover_id, mover_init) = init.nodes.iter().find(|(_, n)| n.author_id() == Some("mover")).unwrap();
+    let mover_id = *mover_id;
+    let init_x0 = mover_init.bounds().unwrap().x0;
+
+    let t_move = t0 + Duration::from_millis(16);
+    offset.set([40.0, 0.0]);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().animating);
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t_move).is_none());
+    let expected_settle = t_move + GEOMETRY_SETTLE_DEBOUNCE;
+    assert_eq!(throttle.deadline(), Some(expected_settle));
+
+    // Unchanged host turns must not push settle_due out toward MOTION_MAX_DEFER (1000 ms).
+    for ms in [40u64, 80, 120, 149] {
+        rt.frame(1.0 / 60.0);
+        assert!(link.update_paced(rt.core_mut(), &mut throttle, t_move + Duration::from_millis(ms)).is_none());
+        assert_eq!(
+            throttle.deadline(),
+            Some(expected_settle),
+            "unchanged turn at +{ms} ms must not extend settle_due",
+        );
+    }
+
+    let flushed = link
+        .update_paced(rt.core_mut(), &mut throttle, expected_settle)
+        .expect("single movement must flush at 150 ms settle, not 1000 ms cap");
+    assert_eq!(throttle, State::SettleCooldown { last_sync: expected_settle });
+    let x0_after = flushed
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == mover_id)
+        .and_then(|(_, n)| n.bounds())
+        .expect("mover bounds emitted on settle")
+        .x0;
+    assert!((x0_after - (init_x0 + 40.0)).abs() < 0.5);
+
+    // An actual follow-up movement extends settle_due, while a subsequent unchanged turn does not.
+    let t_m2 = expected_settle + Duration::from_millis(20);
+    offset.set([80.0, 0.0]);
+    rt.frame(1.0 / 60.0);
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t_m2).is_none());
+    let t_m3 = t_m2 + Duration::from_millis(60);
+    offset.set([100.0, 0.0]);
+    rt.frame(1.0 / 60.0);
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t_m3).is_none());
+    let expected_settle2 = t_m3 + GEOMETRY_SETTLE_DEBOUNCE;
+    assert_eq!(throttle.deadline(), Some(expected_settle2));
+    rt.frame(1.0 / 60.0);
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t_m3 + Duration::from_millis(80)).is_none());
+    assert_eq!(throttle.deadline(), Some(expected_settle2));
+    let flushed2 = link
+        .update_paced(rt.core_mut(), &mut throttle, expected_settle2)
+        .expect("second burst must flush 150 ms after last movement");
+    let x0_final = flushed2
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == mover_id)
+        .and_then(|(_, n)| n.bounds())
+        .expect("final mover bounds emitted")
+        .x0;
+    assert!((x0_final - (init_x0 + 100.0)).abs() < 0.5);
+}

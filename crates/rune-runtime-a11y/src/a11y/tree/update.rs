@@ -227,7 +227,6 @@ fn sync_in_place_inner(
                         &outcome,
                         found,
                         &shared_guard,
-                        &stamp,
                         &mut changed,
                     )
                 {
@@ -615,6 +614,12 @@ fn sync_in_place_inner(
         | fast::FastOutcome::UpdateStampOnly => unreachable!(),
     };
     host.clear_a11y_commit_why();
+    {
+        let view = host.view();
+        if let Some(tree) = view.a11y() {
+            tree.last_observed_geom.set(Some(tree.observed_geom(view)));
+        }
+    }
     if !is_fast {
         let idle = !host.view().animating() && !host.view().motion_active();
         if let Some(tree) = host.a11y_mut() {

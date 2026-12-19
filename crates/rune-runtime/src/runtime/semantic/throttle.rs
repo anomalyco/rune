@@ -63,8 +63,10 @@ pub enum State {
     /// motion never starves assistive clients.
     Defer { cap_due: Instant, settle_due: Instant },
     /// Synced after a deferred geometry flush at `last_sync`; no timer is armed
-    /// (`deadline() == None`), and a back-to-back micro-animation immediately re-enters
-    /// [`Self::Defer`] while respecting adaptive backoff `last_sync + interval`.
+    /// (`deadline() == None`). A back-to-back micro-animation immediately re-enters
+    /// [`Self::Defer`] while respecting adaptive backoff `last_sync + interval`, whereas
+    /// non-geometry turns (including commit-free semantic updates) flush immediately (`0 ms`)
+    /// back to [`Self::Rest`].
     SettleCooldown { last_sync: Instant },
     /// Synced while `GROWTH | REVEAL` streaming was active at `last_sync`;
     /// no update is currently held.
@@ -213,7 +215,10 @@ impl State {
             urgent: true,
             ..
         } => match *state {
-            State::Defer { cap_due, .. } if now < cap_due => {
+            State::Defer {
+                cap_due,
+                settle_due,
+            } if now < cap_due && now < settle_due => {
                 *state = State::Defer {
                     cap_due,
                     settle_due: (now + GEOMETRY_SETTLE_DEBOUNCE).min(cap_due),
@@ -285,14 +290,14 @@ impl State {
             urgent,
             ..
         } => match *state {
-            State::Rest | State::Cooldown { .. } | State::Holding { .. } => {
+            State::Rest
+            | State::SettleCooldown { .. }
+            | State::Cooldown { .. }
+            | State::Holding { .. } => {
                 *state = State::Rest;
                 Effects::one(Effect::SyncNow)
             }
-            State::Defer { .. }
-            | State::SettleCooldown { .. }
-            | State::CommitCooldown { .. }
-            | State::HoldingCommit { .. }
+            State::Defer { .. } | State::CommitCooldown { .. } | State::HoldingCommit { .. }
                 if urgent =>
             {
                 *state = State::Rest;
@@ -301,14 +306,6 @@ impl State {
             State::Defer { cap_due, settle_due } => {
                 if now >= settle_due || now >= cap_due {
                     *state = State::SettleCooldown { last_sync: now };
-                    Effects::one(Effect::SyncNow)
-                } else {
-                    Effects::none()
-                }
-            }
-            State::SettleCooldown { last_sync } => {
-                if now >= last_sync + GEOMETRY_SETTLE_DEBOUNCE.max(interval) {
-                    *state = State::Rest;
                     Effects::one(Effect::SyncNow)
                 } else {
                     Effects::none()

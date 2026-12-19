@@ -125,7 +125,11 @@ pub use crate::runtime::semantic::hooks::A11yWalkStats;
 }
 
 impl WalkCache {
-    #[doc(hidden)] pub fn allows_focus_only(&self, view: SemanticView<'_>) -> bool {
+    #[doc(hidden)] pub fn allows_focus_only(
+        &self,
+        view: SemanticView<'_>,
+        allow_dirty_live_geom: bool,
+    ) -> bool {
         let nodes = view.nodes();
         let is_input = |i: usize| nodes.get(i).is_some_and(|n| n.input.is_some());
         if self.prev_focused.is_some_and(|i| is_input(i.get()))
@@ -141,7 +145,7 @@ impl WalkCache {
             view.node_help_text(i as usize)
                 .and_then(|s| NodeIx::from_usize(s.len()))
                 == prev_len
-        }) && self.live_geom_clean(view)
+        }) && (allow_dirty_live_geom || self.live_geom_clean(view))
     }
 
     #[inline]
@@ -149,6 +153,15 @@ impl WalkCache {
         self.live_geom_watch
             .iter()
             .all(|&(i, s0, s1, prev)| live_geom_hash(view, i, s0, s1) == prev)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn live_geom_sig(&self, view: SemanticView<'_>) -> u64 {
+        self.live_geom_watch
+            .iter()
+            .fold(0u64, |h, &(i, s0, s1, _)| {
+                mix(h, live_geom_hash(view, i, s0, s1))
+            })
     }
 
     #[inline]

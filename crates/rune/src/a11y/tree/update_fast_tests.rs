@@ -1,4 +1,4 @@
-//! Unit tests for `O(1)` `focus_only` during active animation, `O(1)` `announce_only`,
+//! Unit tests for `O(1)` `focus_only` during active animation, `O(root children)` `announce_only`,
 //! and pre-build `BoundsMode::DeferInMotion` slot suppression.
 
 use std::time::Duration;
@@ -101,7 +101,7 @@ fn focus_only_fires_during_active_motion_defer_and_flushes_bounds_on_settle() {
 }
 
 #[test]
-fn announce_only_updates_in_o1_and_drains_queued_announcements() {
+fn announce_only_skips_tree_walk_and_drains_queued_announcements() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let mut root = col().key("root").size(320.0, 400.0);
         for i in 0..12 {
@@ -114,20 +114,20 @@ fn announce_only_updates_in_o1_and_drains_queued_announcements() {
     rt.frame(0.0);
     let (mut link, mut mirror) = activate_mirror(&mut rt);
 
-    // Single announcement updates only ANNOUNCER in O(1).
+    // Single announcement updates only ANNOUNCER in O(root children) without walking the tree.
     let _ = rt.update_if(|_, tx| {
         tx.announce("Saved", LiveRegion::Polite);
         false
     });
     let u1 = step_and_assert(&mut rt, &mut link, &mut mirror, "single polite announce");
-    assert!(last_announce_only(), "expected O(1) announce_only fast path");
+    assert!(last_announce_only(), "expected announce_only fast path");
     assert_eq!(u1.nodes.len(), 1);
     assert_eq!(u1.nodes[0].0, ANNOUNCER);
     let st = rt.core().a11y_last_walk_stats();
     assert_eq!(st.nodes_visited, 0);
     assert_eq!(st.content_hashed, 0);
 
-    // Same-frame Assertive + Polite queue drains cleanly in O(1) and schedules follow-up wake.
+    // Same-frame Assertive + Polite queue drains cleanly without walking the tree and schedules a wake.
     let _ = rt.update_if(|_, tx| {
         tx.announce("First polite", LiveRegion::Polite);
         tx.announce("Urgent alert", LiveRegion::Assertive);

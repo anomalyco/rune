@@ -935,15 +935,24 @@ fn urgent_motion_turn_preserves_defer_cap_until_deadline() {
     let t0 = crate::time::now();
     let cap = t0 + MOTION_MAX_DEFER;
     let mut state = State::Defer { cap_due: cap, settle_due: t0 + GEOMETRY_SETTLE_DEBOUNCE };
+    let t_early = t0 + Duration::from_millis(100);
+    let before_settle = Event::Turn { now: t_early, motion: true, streaming: false, urgent: true, geometry_only_dirty: false };
+    assert!(!is_defer_deadline(state, before_settle));
+    assert_eq!(step(&mut state, before_settle).into_iter().collect::<Vec<_>>(), [Effect::SyncNow]);
+    assert_eq!(state, State::Defer { cap_due: cap, settle_due: t_early + GEOMETRY_SETTLE_DEBOUNCE });
+    // Once settle_due expires (even before cap_due), an urgent motion turn leaves Defer into
+    // SettleCooldown so paced_bounds_mode flushes settled bounds with BoundsMode::Emit.
     let t_mid = t0 + Duration::from_millis(400);
-    let before = Event::Turn { now: t_mid, motion: true, streaming: false, urgent: true, geometry_only_dirty: false };
-    assert!(!is_defer_deadline(state, before));
-    assert_eq!(step(&mut state, before).into_iter().collect::<Vec<_>>(), [Effect::SyncNow]);
-    assert_eq!(state, State::Defer { cap_due: cap, settle_due: t_mid + GEOMETRY_SETTLE_DEBOUNCE });
+    let past_settle = Event::Turn { now: t_mid, motion: true, streaming: false, urgent: true, geometry_only_dirty: false };
+    assert!(!is_defer_deadline(state, past_settle));
+    assert_eq!(step(&mut state, past_settle).into_iter().collect::<Vec<_>>(), [Effect::SyncNow]);
+    assert_eq!(state, State::SettleCooldown { last_sync: t_mid });
+    assert_eq!(state.deadline(), None);
+    let mut capped = State::Defer { cap_due: cap, settle_due: cap };
     let at_cap = Event::Turn { now: cap, motion: true, streaming: false, urgent: true, geometry_only_dirty: false };
-    assert!(is_defer_deadline(state, at_cap));
-    assert_eq!(step(&mut state, at_cap).into_iter().collect::<Vec<_>>(), [Effect::SyncNow]);
-    assert_eq!(state, State::SettleCooldown { last_sync: cap });
+    assert!(is_defer_deadline(capped, at_cap));
+    assert_eq!(step(&mut capped, at_cap).into_iter().collect::<Vec<_>>(), [Effect::SyncNow]);
+    assert_eq!(capped, State::SettleCooldown { last_sync: cap });
     let next_cap = cap + MOTION_MAX_DEFER;
     let next_state = State::Defer { cap_due: next_cap, settle_due: next_cap };
     let past_cap = Event::Turn { now: next_cap + Duration::from_millis(5), motion: true, streaming: false, urgent: true, geometry_only_dirty: false };
