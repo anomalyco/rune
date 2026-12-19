@@ -73,13 +73,13 @@ impl ImeContext {
             // SAFETY: `GetKeyboardLayout(0)` queries the calling UI thread's active `HKL`.
             let hkl = unsafe { GetKeyboardLayout(0) };
             let is_korean = is_korean_hkl(hkl.addr());
-            let cursor = if should_query_composition_cursor(&text, lparam) {
+            let cursor = if should_query_composition_cursor(&text, lparam, is_korean) {
                 // SAFETY: same live `self.himc`.
                 unsafe { self.get_composition_cursor(&text) }
             } else {
                 None
             };
-            normalize_composition_cursor(&text, lparam, is_korean, cursor)
+            normalize_composition_cursor(&text, is_korean, cursor)
         });
         Some((text, first, last))
     }
@@ -383,32 +383,34 @@ pub(crate) const fn is_korean_hkl(hkl: usize) -> bool {
 /// Returns whether `ImmGetCompositionStringW(himc, GCS_CURSORPOS, ...)` should be queried for a
 /// non-targeted `WM_IME_COMPOSITION` update.
 ///
-/// When `CS_NOMOVECARET` is set without `GCS_CURSORPOS`, the IME updated the composition string
-/// in place without refreshing the cursor slot, so skip reading a potentially stale value.
-pub(crate) const fn should_query_composition_cursor(text: &str, lparam: isize) -> bool {
-    let flags = lparam as u32;
-    text.is_empty() || (flags & CS_NOMOVECARET) == 0 || (flags & GCS_CURSORPOS) != 0
-}
-
-/// Adjusts a fallback `GCS_CURSORPOS` UTF-8 byte offset for Korean IME and `CS_NOMOVECARET`
-/// composition updates.
-///
-/// The Windows Korean IME leaves the IMM32 cursor at `0` (and commonly sets `CS_NOMOVECARET` or
-/// omits `GCS_CURSORPOS`) while composing an in-place Hangul syllable so legacy overwrite controls
-/// sit before the syllable. For a bar caret, promote an absent or `0` offset to `text.len()` so
-/// the caret renders after the composing syllable, while keeping explicit `Left`-arrow moves to
-/// `0` in Japanese and Chinese IMEs intact.
-pub(crate) const fn normalize_composition_cursor(
+/// On a Korean `HKL`, when `CS_NOMOVECARET` is set without `GCS_CURSORPOS`, the IME updated the
+/// composition string in place without refreshing the cursor slot, so skip reading a potentially
+/// stale value. Non-Korean IMEs keep querying `GCS_CURSORPOS` even when `CS_NOMOVECARET` is set.
+pub(crate) const fn should_query_composition_cursor(
     text: &str,
     lparam: isize,
     is_korean: bool,
+) -> bool {
+    let flags = lparam as u32;
+    let has_no_move_caret = (flags & CS_NOMOVECARET) != 0;
+    let has_cursor_pos = (flags & GCS_CURSORPOS) != 0;
+    text.is_empty() || !(is_korean && has_no_move_caret && !has_cursor_pos)
+}
+
+/// Adjusts a fallback `GCS_CURSORPOS` UTF-8 byte offset for Korean IME composition updates.
+///
+/// The Windows Korean IME leaves the IMM32 cursor at `0` (and commonly sets `CS_NOMOVECARET` or
+/// omits `GCS_CURSORPOS`) while composing an in-place Hangul syllable so legacy overwrite controls
+/// sit before the syllable. For a bar caret on a Korean `HKL`, promote an absent or `0` offset to
+/// `text.len()` so the caret renders after the composing syllable. Non-Korean IMEs (such as
+/// Japanese and Chinese) keep their cursor unchanged, including explicit `Some(0)` and `None`,
+/// even when `CS_NOMOVECARET` is set.
+pub(crate) const fn normalize_composition_cursor(
+    text: &str,
+    is_korean: bool,
     cursor: Option<usize>,
 ) -> Option<usize> {
-    if text.is_empty() {
-        return cursor;
-    }
-    let no_move_caret = (lparam as u32 & CS_NOMOVECARET) != 0;
-    if (is_korean || no_move_caret) && matches!(cursor, None | Some(0)) {
+    if is_korean && !text.is_empty() && matches!(cursor, None | Some(0)) {
         Some(text.len())
     } else {
         cursor
