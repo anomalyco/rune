@@ -1,0 +1,1 @@
+- Expose read-only `Runtime::safe_area(&self) -> [f32; 4]` forwarding `RuntimeCore::safe_area()` in `[top, right, bottom, left]` logical-point order (matching `Cx::safe_area()`), so custom compositors can read safe-area insets directly from `frame.rt`. (#9793)
