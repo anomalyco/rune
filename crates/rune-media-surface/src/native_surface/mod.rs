@@ -644,6 +644,13 @@ impl NativeSurface {
         self.state().latest.clone()
     }
 
+    /// Returns the latest pushed frame's transfer function without cloning the frame handle.
+    #[inline]
+    #[doc(hidden)]
+    pub fn latest_transfer(&self) -> Option<Transfer> {
+        self.state().latest.as_ref().map(|f| f.color.transfer)
+    }
+
     pub(crate) fn latest_snapshot(&self) -> Option<(Arc<Frame>, bool, u64)> {
         let s = self.state();
         s.latest.clone().map(|f| (f, s.mirrored, s.revision))

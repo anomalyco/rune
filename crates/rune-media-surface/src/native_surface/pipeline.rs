@@ -73,6 +73,12 @@ impl SurfaceRenderer {
     pub fn srgb_blend(&self) -> bool {
         match self.0 {}
     }
+    pub fn set_target_format(&mut self, _: rune_gpu::TextureFormat) {
+        match self.0 {}
+    }
+    pub fn target_format(&self) -> rune_gpu::TextureFormat {
+        match self.0 {}
+    }
     pub fn set_edr_headroom(&mut self, _: f32) {
         match self.0 {}
     }
@@ -407,6 +413,8 @@ pub struct SurfaceRenderer {
     queries_used: std::sync::atomic::AtomicBool,
     pipeline: rune_gpu::RenderPipeline,
     format: rune_gpu::TextureFormat,
+    /// Active composition target format used for HDR headroom gating and `draw`.
+    target_format: rune_gpu::TextureFormat,
     extra: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
     additive: Option<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
     layout: rune_gpu::BindGroupLayout,
@@ -476,6 +484,16 @@ impl SurfaceRenderer {
     /// always tone-map PQ and HLG frames to `1.0`.
     pub fn set_edr_headroom(&mut self, headroom: f32) {
         self.edr_headroom = hdr::sanitize_headroom(headroom);
+    }
+
+    /// Sets the active composition target format used by [`Self::prepare`] and [`Self::draw`].
+    pub fn set_target_format(&mut self, format: rune_gpu::TextureFormat) {
+        self.target_format = format;
+    }
+
+    /// The active composition target format (defaults to the format passed to [`Self::new`]).
+    pub fn target_format(&self) -> rune_gpu::TextureFormat {
+        self.target_format
     }
 
     /// The configured Extended Dynamic Range (EDR) headroom multiplier (`>= 1.0`, default `1.0`).

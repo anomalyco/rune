@@ -692,6 +692,7 @@ impl Renderer {
         #[cfg(feature = "media")]
         if let Some(s) = &mut self.surfaces {
             s.set_srgb_blend(self.srgb_blend);
+            s.set_target_format(format);
         }
         if self.layer_format() != old_layer_fmt {
             self.invalidate_layer_format(old_layer_fmt);

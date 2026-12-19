@@ -302,6 +302,7 @@ impl Renderer {
         self.uploads.give_back_instances();
         self.uploads.give_back_rect();
         self.uploads.trim();
+        self.set_edr_headroom(1.0);
         self.image_batches.clear();
         self.count = 0;
         self.ground = None;

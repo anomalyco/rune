@@ -1,9 +1,9 @@
 use super::*;
 use super::gpu_tests::{Gpu, draw, pixel};
 use super::hdr::{
-    HLG_PEAK_SCALE, bt2390_eetf_edr, decode_rgb_linear, hdr_uniform, hlg_inv_oetf,
-    parse_content_light_level_info, parse_mastering_display_max_nits, resolve_content_peak_nits,
-    sanitize_headroom, sanitize_peak_nits,
+    HLG_PEAK_SCALE, bt2390_eetf_edr, decode_rgb_linear, effective_headroom, hdr_uniform,
+    hlg_inv_oetf, parse_content_light_level_info, parse_mastering_display_max_nits,
+    resolve_content_peak_nits, sanitize_headroom, sanitize_peak_nits,
 };
 use super::transfer_tests::{pixel_f16, render_into, render_into_on};
 
@@ -479,4 +479,84 @@ fn tone_map_bt2390_and_decode_handle_inf_and_nan_without_black_inversion() {
         ),
         [f32::MAX, 0.0, 100_000.0]
     );
+}
+
+#[test]
+fn effective_headroom_and_uniform_follow_active_target_and_sanitize() {
+    use rune_gpu::TextureFormat as Tf;
+
+    let pq_full = PQ_PEAK_NITS / SDR_REFERENCE_WHITE_NITS;
+    for fmt in [Tf::Bgra8Unorm, Tf::Rgba8Unorm, Tf::Bgra8UnormSrgb, Tf::Rgba8UnormSrgb, Tf::Rgb10a2Unorm] {
+        assert_eq!(effective_headroom(fmt, false, 16.0), 1.0, "{fmt:?} linear");
+        assert_eq!(effective_headroom(fmt, true, pq_full), 1.0, "{fmt:?} srgb_blend");
+    }
+    for fmt in [Tf::Rgba16Float, Tf::Rgba32Float] {
+        assert_eq!(effective_headroom(fmt, false, 1.0), 1.0, "{fmt:?} 1x");
+        assert_eq!(effective_headroom(fmt, false, 16.0), 16.0, "{fmt:?} 16x");
+        assert_eq!(effective_headroom(fmt, false, pq_full), pq_full, "{fmt:?} full PQ");
+        assert_eq!(effective_headroom(fmt, true, 16.0), 1.0, "{fmt:?} srgb_blend clamps");
+    }
+    for bad in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, -10.0, 0.0, -0.0, 0.5, 0.999] {
+        assert_eq!(effective_headroom(Tf::Rgba16Float, false, bad), 1.0, "bad={bad:?}");
+    }
+
+    // SDR -> HDR -> SDR transition updates `Uniforms.hdr.y` (`target_edr`) while non-HDR stays 1.0.
+    let sdr_u = hdr_uniform(Transfer::Pq, Some(1000.0), effective_headroom(Tf::Bgra8UnormSrgb, false, 16.0));
+    let hdr_u = hdr_uniform(Transfer::Pq, Some(1000.0), effective_headroom(Tf::Rgba16Float, false, 16.0));
+    let back_u = hdr_uniform(Transfer::Pq, Some(1000.0), effective_headroom(Tf::Bgra8Unorm, true, 16.0));
+    assert_eq!(sdr_u[1], 1.0);
+    assert_eq!(hdr_u[1], 16.0);
+    assert_eq!(back_u[1], 1.0);
+    assert_eq!(
+        hdr_uniform(Transfer::Linear, None, effective_headroom(Tf::Rgba16Float, false, 16.0)),
+        [1.0, 1.0, 0.0, 0.0]
+    );
+    assert_eq!(
+        hdr_uniform(Transfer::Srgb, None, effective_headroom(Tf::Rgba16Float, false, 16.0)),
+        [1.0, 1.0, 0.0, 0.0]
+    );
+}
+
+#[test]
+fn surface_renderer_dynamic_target_format_preserves_and_reverts_pq_highlights_wgpu() {
+    let Some(gpu) = Gpu::headless_wgpu() else { return };
+    let mut renderer = SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba8Unorm);
+    assert_eq!(renderer.target_format(), rune_gpu::TextureFormat::Rgba8Unorm);
+
+    let surface = NativeSurface::new();
+    let pq_color = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Pq, gamut: ColorGamut::Bt2020 };
+    let e_1000 = pq_inv_eotf(1000.0 / PQ_PEAK_NITS);
+    surface
+        .push_bytes_with_peak_nits(rgba16f_solid(8, 8, [e_1000, e_1000, e_1000, 1.0], pq_color), 1, 1000.0)
+        .unwrap();
+
+    // Populate the initial SDR pipeline cache first.
+    let sdr_px = pixel(
+        &render_into(&gpu, &mut renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), rune_gpu::TextureFormat::Rgba8Unorm),
+        8, 4, 4,
+    );
+    assert!(sdr_px[0] > 0);
+
+    // Promote the same renderer to linear Rgba16Float with full PQ headroom: 1,000 nits -> ~4.926.
+    renderer.set_target_format(rune_gpu::TextureFormat::Rgba16Float);
+    renderer.set_srgb_blend(false);
+    renderer.set_edr_headroom(PQ_PEAK_NITS / SDR_REFERENCE_WHITE_NITS);
+    assert_eq!(renderer.target_format(), rune_gpu::TextureFormat::Rgba16Float);
+    let hdr_px = pixel_f16(
+        &render_into(&gpu, &mut renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), rune_gpu::TextureFormat::Rgba16Float),
+        8, 4, 4,
+    );
+    assert!((hdr_px[0] - (1000.0 / SDR_REFERENCE_WHITE_NITS)).abs() < 0.1, "hdr_px={hdr_px:?}");
+
+    // Demote back to SDR and verify non-finite headroom clamps to 1.0.
+    renderer.set_target_format(rune_gpu::TextureFormat::Rgba8Unorm);
+    renderer.set_srgb_blend(true);
+    renderer.set_edr_headroom(f32::NAN);
+    assert_eq!(renderer.target_format(), rune_gpu::TextureFormat::Rgba8Unorm);
+    assert_eq!(renderer.edr_headroom(), 1.0);
+    let back_px = pixel(
+        &render_into(&gpu, &mut renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), rune_gpu::TextureFormat::Rgba8Unorm),
+        8, 4, 4,
+    );
+    assert_eq!(back_px, sdr_px);
 }

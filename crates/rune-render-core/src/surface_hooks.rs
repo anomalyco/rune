@@ -130,6 +130,14 @@ pub trait SurfaceRendererBackend: MaybeSend {
 
     fn set_srgb_blend(&mut self, enabled: bool);
 
+    fn set_target_format(&mut self, format: rune_gpu::TextureFormat) {
+        let _ = format;
+    }
+
+    fn set_edr_headroom(&mut self, headroom: f32) {
+        let _ = headroom;
+    }
+
     fn set_staging(&mut self, staging: rune_staging::Staging);
 
     fn ensure_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat);

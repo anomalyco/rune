@@ -105,7 +105,7 @@ impl Host {
                 let ok = sz.0 > 0
                     && sz.1 > 0
                     && armed_meta.is_some_and(|(lid, ck)| renderer.can_preflight_pose(lid, ck, sz));
-                ([sz.0, sz.1], l.alpha.is_some(), ok, renderer.pose_epochs())
+                ([sz.0, sz.1], l.has_offscreen_pass(), ok, renderer.pose_epochs())
             })
         else {
             return Err(PoseRejectReason::SurfaceOrDeviceLost);

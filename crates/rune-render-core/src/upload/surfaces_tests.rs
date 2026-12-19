@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use rune_core::Blend;
 use rune_image::place::{ImportResidency, SurfaceDraw, SurfaceFit, SurfaceRevision};
 
-use super::{INLINE_SURFACE_SCOPES, changed_surfaces_in_plain_scopes, compute_surface_scopes};
+use super::{
+    INLINE_SURFACE_SCOPES, changed_surfaces_in_plain_scopes, compute_surface_scopes,
+    sanitize_edr_headroom,
+};
 use crate::surface_hooks::{
     HostedSurface, SurfaceBackendHooks, SurfaceBuildingBackend, SurfaceDrawList,
     SurfaceImporterBackend, SurfaceRendererBackend, register_surface_backend_hooks,
@@ -96,6 +99,8 @@ impl SurfaceImporterBackend for MockImporter {
 struct MockRenderer {
     adopted_tag: Option<u32>,
     srgb_blend: bool,
+    target_format: Option<rune_gpu::TextureFormat>,
+    edr_headroom: f32,
 }
 
 impl SurfaceRendererBackend for MockRenderer {
@@ -105,6 +110,14 @@ impl SurfaceRendererBackend for MockRenderer {
 
     fn set_srgb_blend(&mut self, enabled: bool) {
         self.srgb_blend = enabled;
+    }
+
+    fn set_target_format(&mut self, format: rune_gpu::TextureFormat) {
+        self.target_format = Some(format);
+    }
+
+    fn set_edr_headroom(&mut self, headroom: f32) {
+        self.edr_headroom = headroom;
     }
 
     fn set_staging(&mut self, _staging: rune_staging::Staging) {}
@@ -466,4 +479,31 @@ fn register_surface_backend_hooks_and_hosted_surface_seam() {
         mock_new_renderer
             as fn(&rune_gpu::Device, rune_gpu::TextureFormat) -> Box<dyn SurfaceRendererBackend>
     ));
+}
+
+#[test]
+fn sanitize_edr_headroom_and_surface_backend_target_transitions() {
+    for bad in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, -2.0, 0.0, -0.0, 0.5, 0.999] {
+        assert_eq!(sanitize_edr_headroom(bad), 1.0, "bad={bad:?}");
+    }
+    assert_eq!(sanitize_edr_headroom(1.0), 1.0);
+    assert_eq!(sanitize_edr_headroom(4.0), 4.0);
+    let pq_full = 10_000.0 / 203.0;
+    assert_eq!(sanitize_edr_headroom(pq_full), pq_full);
+
+    let mut mock = MockRenderer::default();
+    mock.set_target_format(rune_gpu::TextureFormat::Bgra8UnormSrgb);
+    mock.set_edr_headroom(sanitize_edr_headroom(1.0));
+    assert_eq!(mock.target_format, Some(rune_gpu::TextureFormat::Bgra8UnormSrgb));
+    assert_eq!(mock.edr_headroom, 1.0);
+
+    mock.set_target_format(rune_gpu::TextureFormat::Rgba16Float);
+    mock.set_edr_headroom(sanitize_edr_headroom(pq_full));
+    assert_eq!(mock.target_format, Some(rune_gpu::TextureFormat::Rgba16Float));
+    assert_eq!(mock.edr_headroom, pq_full);
+
+    mock.set_target_format(rune_gpu::TextureFormat::Bgra8Unorm);
+    mock.set_edr_headroom(sanitize_edr_headroom(f32::NAN));
+    assert_eq!(mock.target_format, Some(rune_gpu::TextureFormat::Bgra8Unorm));
+    assert_eq!(mock.edr_headroom, 1.0);
 }

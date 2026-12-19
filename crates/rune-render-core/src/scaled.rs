@@ -477,7 +477,7 @@ impl Renderer {
         self.upload_images(device, queue, images);
         #[cfg(feature = "media")]
         if !scaled.surfaces.is_empty() || self.surfaces.is_some() {
-            self.prepare_surfaces_generic(device, queue, &scaled.surfaces, scaled.size);
+            self.prepare_surfaces_for_format_generic(device, queue, &scaled.surfaces, scaled.size, format);
         }
         let byte_source = scaled.srgb_blend
             && matches!(
@@ -504,6 +504,10 @@ impl Renderer {
         self.draw_target_range_with(encoder, view, format, load, range, hook);
 
         self.set_srgb_blend(prev_srgb);
+        #[cfg(feature = "media")]
+        if let Some(s) = &mut self.surfaces {
+            s.set_target_format(self.format);
+        }
         self.set_fade_stops(prev_fade_stops);
         self.layers.pending_shaders = prev_shaders;
         self.layers.pending_masks = prev_masks;

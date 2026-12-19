@@ -238,6 +238,7 @@ impl SurfaceRenderer {
             queries_used: std::sync::atomic::AtomicBool::new(false),
             pipeline,
             format,
+            target_format: format,
             extra,
             additive: None,
             layout,

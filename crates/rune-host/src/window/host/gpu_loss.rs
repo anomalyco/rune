@@ -134,6 +134,7 @@ impl Host {
         if let Some(w) = self.win.as_mut() {
             w.stop_pacing();
             w.backoff_step(BackoffEvent::Lapsed);
+            w.reset_wayland_hdr10(self.app.rt_mut());
             w.alpha = None;
             w.corners = None;
             w.presented = None;
@@ -243,6 +244,7 @@ impl Host {
             return false;
         }
         let window = w.window.clone();
+        w.reset_wayland_hdr10(self.app.rt_mut());
         w.alpha = None;
         w.corners = None;
         w.presented = None;

@@ -162,7 +162,26 @@ fn changed_surfaces_in_plain_scopes(instances: &[Instance], changed_befores: &[u
     true
 }
 
+/// Clamps non-finite or `< 1.0` display EDR headroom multipliers to SDR (`1.0`).
+#[inline]
+pub(crate) fn sanitize_edr_headroom(h: f32) -> f32 {
+    if h.is_finite() && h >= 1.0 { h } else { 1.0 }
+}
+
 impl Renderer {
+    /// Sets the active display EDR headroom (`>= 1.0`; non-finite or `< 1.0` clamps to `1.0`).
+    #[inline]
+    pub fn set_edr_headroom(&mut self, headroom: f32) {
+        let clean = sanitize_edr_headroom(headroom);
+        self.uploads.edr_headroom = clean;
+        #[cfg(feature = "media")]
+        if let Some(s) = &mut self.surfaces { s.set_edr_headroom(clean); }
+    }
+
+    /// Configured display EDR headroom multiplier (`>= 1.0`, default `1.0`).
+    #[inline]
+    pub fn edr_headroom(&self) -> f32 { self.uploads.edr_headroom }
+
     /// Trims idle platform copy pools and standby `ByteFrame` ring slots on native-surface caches.
     pub fn trim_unused_surfaces(&mut self) {
         #[cfg(feature = "media")]
@@ -371,6 +390,19 @@ impl Renderer {
         draws: &[rune_image::place::SurfaceDraw<S>],
         viewport: (u32, u32),
     ) {
+        self.prepare_surfaces_for_format_generic(device, queue, draws, viewport, self.format);
+    }
+
+    /// Prepares native-surface draws targeting an explicit composition `target_format`.
+    #[cfg(feature = "media")]
+    pub(crate) fn prepare_surfaces_for_format_generic<S: rune_image::place::SurfaceRevision>(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        draws: &[rune_image::place::SurfaceDraw<S>],
+        viewport: (u32, u32),
+        target_format: rune_gpu::TextureFormat,
+    ) {
         let built = match &self.surfaces_building {
             Some(building) => building.try_finish(device),
             None => None,
@@ -397,6 +429,8 @@ impl Renderer {
                     surfaces.adopt_importer(importer.into_any());
                 }
                 surfaces.set_srgb_blend(self.srgb_blend);
+                surfaces.set_target_format(target_format);
+                surfaces.set_edr_headroom(self.uploads.edr_headroom);
                 surfaces.set_staging(self.uploads.staging(device, queue));
                 surfaces.set_collect_sampled_surfaces(self.uploads.collect_sampled_surfaces);
                 #[cfg(any(test, feature = "test-hooks"))]
@@ -420,6 +454,12 @@ impl Renderer {
         let layer_fmt = self.layer_format();
         if let Some(s) = &mut self.surfaces {
             s.set_srgb_blend(self.srgb_blend);
+            s.set_target_format(target_format);
+            s.set_edr_headroom(self.uploads.edr_headroom);
+            #[cfg(any(test, feature = "test-hooks"))]
+            if !draws.is_empty() && s.add_format(device, target_format) { self.uploads.surface_format_compiles += 1; }
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            if !draws.is_empty() { s.ensure_format(device, target_format); }
             if self.layers.additive.is_some() {
                 s.add_plus_lighter(device, layer_fmt);
             }
