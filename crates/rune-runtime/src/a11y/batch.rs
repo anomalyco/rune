@@ -378,7 +378,7 @@ fn expand_nodes(
             if !runs.is_empty() {
                 let existing = b.node.children();
                 if existing.is_empty() {
-                    b.node.set_children(runs.iter().map(|(id, _)| *id).collect());
+                    b.node.set_children(runs.iter().map(|(id, _)| *id).collect::<Vec<_>>());
                 } else {
                     let mut kids = Vec::with_capacity(runs.len() + existing.len());
                     kids.extend(runs.iter().map(|(id, _)| *id));
