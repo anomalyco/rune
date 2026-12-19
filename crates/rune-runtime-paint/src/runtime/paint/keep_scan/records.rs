@@ -84,7 +84,66 @@ use crate::runtime::paint::retained::keep::prev_paint_slices;
     assert!(k.recs[hi..].iter().all(|r| r.inst(&k.rec_extras).iter().all(|&v| v as usize <= start)), "paint keep: a record past {hi} follows layer {owner}'s marker");
 }
 
+/// Returns `true` when `[cs_start, cs_end)` is completely covered by a strictly contiguous run of
+/// eligible in-place (`same_path`, `moved`, `new_start == old_start`) `ReusedSpan`s starting at
+/// or after `*ri`.
+///
+/// Advances `*ri` past spans ending at or before `cs_start` and leaves `*ri` on the last span
+/// inspected so later intervals starting inside the same span or after a rejected span continue in
+/// `O(skip_spans.len() + reused.len())` total time. Zero-length spans are skipped; holes, overlaps,
+/// `!same_path`, `!moved`, shifted spans (`new_start != old_start`), and overflowing endpoints
+/// return `false`.
+#[inline]
+pub(super) fn covered_by_in_place_reused(
+    reused: &[crate::runtime::memo_reuse::ReusedSpan],
+    ri: &mut usize,
+    cs_start: usize,
+    cs_end: usize,
+) -> bool {
+    while *ri < reused.len()
+        && reused[*ri]
+            .new_start
+            .checked_add(reused[*ri].len)
+            .is_some_and(|end| end <= cs_start)
+    {
+        *ri += 1;
+    }
+    let mut covered = cs_start;
+    while covered < cs_end {
+        let Some(rs) = reused.get(*ri) else {
+            return false;
+        };
+        if rs.len == 0 {
+            *ri += 1;
+            continue;
+        }
+        let Some(rs_end) = rs.new_start.checked_add(rs.len) else {
+            return false;
+        };
+        if !rs.same_path
+            || !rs.moved
+            || rs.new_start != rs.old_start
+            || rs.new_start > covered
+            || (covered > cs_start && rs.new_start != covered)
+        {
+            return false;
+        }
+        covered = rs_end;
+        if covered < cs_end {
+            *ri += 1;
+        }
+    }
+    true
+}
+
 impl PaintKeep {
+    /// Tests: returns the same-topology clean intervals accepted by `note_same_id_topo`.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)] pub fn same_topo_clean_spans(&self) -> &[(u32, u32)] {
+        &self.same_topo.clean_spans
+    }
+
     #[inline]
     #[doc(hidden)] pub fn is_recording(&self) -> bool {
         self.recording
