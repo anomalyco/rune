@@ -2,7 +2,8 @@
 //!
 //! Stores UTF-8 keys up to `INLINE_CAP` bytes (`22` on 64-bit, `10` on 32-bit/`wasm32`) directly
 //! inline with zero heap allocation, spilling longer keys to an `Arc<str>` so cloning a
-//! [`super::TextHighlight`] never allocates or copies key bytes and keeps it `Send + Sync`.
+//! [`super::TextHighlight`] never allocates on the heap (inline clones copy the small inline
+//! buffer; spilled clones bump the refcount without copying key bytes) and keeps it `Send + Sync`.
 //! Both `HighlightKey` and `Option<HighlightKey>` match `String` / `Option<String>` in size
 //! (`24 B` on 64-bit, `12 B` on 32-bit/`wasm32`).
 
@@ -29,7 +30,9 @@ enum Repr {
 /// Compact key string for [`super::TextHighlight`].
 ///
 /// Keys up to `22` UTF-8 bytes on 64-bit targets (`10` on 32-bit/`wasm32`) are stored inline with
-/// zero heap allocation; longer keys share a single `Arc<str>` allocation so clones stay `O(1)`.
+/// zero heap allocation; longer keys share a single `Arc<str>` allocation. Cloning never allocates
+/// on the heap: inline clones copy the small inline buffer, and spilled clones bump the refcount
+/// without copying key bytes.
 #[derive(Clone)]
 pub struct HighlightKey(Repr);
 

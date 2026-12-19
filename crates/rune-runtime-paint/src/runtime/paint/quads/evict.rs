@@ -116,7 +116,7 @@ impl TextQuads {
 
     #[inline]
     #[doc(hidden)] pub fn clear_displaced(&mut self) {
-        self.displaced = VecDeque::new();
+        self.displaced = std::collections::VecDeque::new();
         self.displaced_bytes = 0;
     }
 
