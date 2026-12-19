@@ -678,9 +678,6 @@ pub(super) fn cached_cpu_first_env() -> Option<&'static str> {
 #[allow(dead_code)]
 pub(crate) fn run<S: 'static>(mut app: App<S>) -> Result<(), String> {
     let inspect_endpoint = app.inspect_socket.take();
-    let render_mode = render_error::resolve_render_mode(
-        crate::platform::target_hooks::AndroidRenderPolicy::from_app(&app),
-    );
     if super::prewarm::should_auto_prewarm(
         app.cpu_first,
         cached_cpu_first_env(),
@@ -690,7 +687,11 @@ pub(crate) fn run<S: 'static>(mut app: App<S>) -> Result<(), String> {
     }
     inspect::set_explicit_endpoint(inspect_endpoint);
     let key = app.primary_window_key().to_owned();
-    install_initial_specs(vec![WindowSpec::from_app(key, app).into()], render_mode);
+    let (specs, render_mode) = render_error::resolve_render_mode_for_initial_specs(
+        vec![WindowSpec::from_app(key, app).into()],
+        None,
+    );
+    install_initial_specs(specs, render_mode);
     Ok(())
 }
 
@@ -718,13 +719,11 @@ pub(crate) fn run_windows(
     if specs.is_empty() {
         return Err("the app created no windows".into());
     }
+    let (specs, render_mode) =
+        render_error::resolve_render_mode_for_initial_specs(specs, render_policy);
     if super::prewarm::should_auto_prewarm_specs(&specs, cached_cpu_first_env()) {
         crate::platform::embed::prewarm();
     }
-    let render_mode = match render_policy {
-        Some(policy) => render_error::resolve_render_mode(policy),
-        None => render_error::resolve_render_mode_for_specs(&specs),
-    };
     inspect::set_explicit_endpoint(inspect_endpoint);
     install_initial_specs(specs, render_mode);
     Ok(())

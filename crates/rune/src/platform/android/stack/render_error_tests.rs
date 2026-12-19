@@ -6,8 +6,9 @@ use crate::{App, AppSpec, GpuLossPolicy, el};
 
 use super::{
     AndroidRenderMode, AttachBackend, GpuFailureAction, MAX_RENDER_ERROR_BYTES,
-    RenderFallbackState, format_terminal_error, resolve_android_render_mode,
-    resolve_android_render_mode_for_specs, resolve_android_render_policy,
+    RenderFallbackState, flatten_and_resolve_android_render_mode, format_terminal_error,
+    resolve_android_render_mode, resolve_android_render_mode_for_specs,
+    resolve_android_render_policy,
 };
 
 #[test]
@@ -355,6 +356,131 @@ fn resolve_policy_and_specs_preserve_builder_mode_explicit_gpu_and_terminal_loss
 }
 
 #[test]
+fn nested_app_window_specs_resolve_strictest_mode_across_complete_tree() {
+    use AndroidRenderMode::{GpuOnly, OpenOnCpu, VulkanThenCpu};
+    use GpuLossPolicy::{Recover, Terminal};
+
+    let make_spec = || AppSpec::new("Test", (360.0, 640.0), || (), |_, _| el());
+    let make_app = |cpu: CpuFirst, loss: GpuLossPolicy| {
+        App::new(make_spec()).cpu_first(cpu).gpu_loss_policy(loss)
+    };
+    let resolve_pair = |parent_cpu: CpuFirst,
+                        parent_loss: GpuLossPolicy,
+                        child_cpu: CpuFirst,
+                        child_loss: GpuLossPolicy,
+                        forward_policy: bool| {
+        let mut parent = make_app(parent_cpu, parent_loss);
+        let _ = parent.window(WindowSpec::from_app("child", make_app(child_cpu, child_loss)));
+        let policy = forward_policy.then(|| AndroidRenderPolicy::from_app(&parent));
+        let (flat, mode) = flatten_and_resolve_android_render_mode(
+            vec![WindowSpec::from_app("main", parent).into()],
+            policy,
+            None,
+            true,
+            false,
+        );
+        let keys: Vec<&str> = flat.iter().map(AnyWindowSpec::key).collect();
+        assert_eq!(keys, ["main", "child"]);
+        mode
+    };
+
+    for forward_policy in [false, true] {
+        // Auto parent + Off/Terminal child -> GpuOnly, and vice versa.
+        assert_eq!(resolve_pair(CpuFirst::Auto, Recover, CpuFirst::Off, Recover, forward_policy), GpuOnly);
+        assert_eq!(resolve_pair(CpuFirst::Auto, Recover, CpuFirst::Auto, Terminal, forward_policy), GpuOnly);
+        assert_eq!(resolve_pair(CpuFirst::Off, Recover, CpuFirst::Auto, Recover, forward_policy), GpuOnly);
+        assert_eq!(resolve_pair(CpuFirst::Auto, Terminal, CpuFirst::Auto, Recover, forward_policy), GpuOnly);
+
+        // Only parent + Off/Terminal child -> GpuOnly, and vice versa.
+        assert_eq!(resolve_pair(CpuFirst::Only, Recover, CpuFirst::Off, Recover, forward_policy), GpuOnly);
+        assert_eq!(resolve_pair(CpuFirst::Only, Recover, CpuFirst::Auto, Terminal, forward_policy), GpuOnly);
+        assert_eq!(resolve_pair(CpuFirst::Off, Recover, CpuFirst::Only, Recover, forward_policy), GpuOnly);
+        assert_eq!(resolve_pair(CpuFirst::Auto, Terminal, CpuFirst::Only, Recover, forward_policy), GpuOnly);
+
+        // VulkanThenCpu dominates OpenOnCpu in both directions; OpenOnCpu requires every window.
+        assert_eq!(resolve_pair(CpuFirst::Only, Recover, CpuFirst::Auto, Recover, forward_policy), VulkanThenCpu);
+        assert_eq!(resolve_pair(CpuFirst::Auto, Recover, CpuFirst::Only, Recover, forward_policy), VulkanThenCpu);
+        assert_eq!(resolve_pair(CpuFirst::Only, Recover, CpuFirst::Only, Recover, forward_policy), OpenOnCpu);
+    }
+
+    // Multi-level descendants are flattened depth-first and folded into the shared mode.
+    for (grand_cpu, grand_loss, expected) in [
+        (CpuFirst::Only, Recover, OpenOnCpu),
+        (CpuFirst::Auto, Recover, VulkanThenCpu),
+        (CpuFirst::Off, Recover, GpuOnly),
+        (CpuFirst::Auto, Terminal, GpuOnly),
+    ] {
+        let mut parent = make_app(CpuFirst::Only, Recover);
+        let mut child = make_app(CpuFirst::Only, Recover);
+        let _ = child.window(WindowSpec::from_app("grandchild", make_app(grand_cpu, grand_loss)));
+        let _ = parent.window(WindowSpec::from_app("child", child));
+        let (flat, mode) = flatten_and_resolve_android_render_mode(
+            vec![WindowSpec::from_app("main", parent).into()],
+            None,
+            None,
+            true,
+            false,
+        );
+        let keys: Vec<&str> = flat.iter().map(AnyWindowSpec::key).collect();
+        assert_eq!(keys, ["main", "child", "grandchild"]);
+        assert_eq!(mode, expected);
+    }
+
+    // Multiple top-level roots: a stricter child nested under a later root still yields GpuOnly.
+    let mut second = make_app(CpuFirst::Auto, Recover);
+    let _ = second.window(WindowSpec::from_app("nested-off", make_app(CpuFirst::Off, Recover)));
+    let (flat, mode) = flatten_and_resolve_android_render_mode(
+        vec![
+            WindowSpec::from_app("first", make_app(CpuFirst::Only, Recover)).into(),
+            WindowSpec::from_app("second", second).into(),
+        ],
+        None,
+        None,
+        true,
+        false,
+    );
+    let keys: Vec<&str> = flat.iter().map(AnyWindowSpec::key).collect();
+    assert_eq!(keys, ["first", "second", "nested-off"]);
+    assert_eq!(mode, GpuOnly);
+
+    // Explicit env override, forwarded stricter policy, and empty-specs edge cases.
+    let mut env_parent = make_app(CpuFirst::Auto, Recover);
+    let _ = env_parent.window(WindowSpec::from_app("child", make_app(CpuFirst::Off, Recover)));
+    let (_, env_mode) = flatten_and_resolve_android_render_mode(
+        vec![WindowSpec::from_app("main", env_parent).into()],
+        None,
+        Some("only"),
+        true,
+        false,
+    );
+    assert_eq!(env_mode, OpenOnCpu);
+
+    let explicit_gpu = AndroidRenderPolicy {
+        cpu_first: CpuFirst::Only,
+        has_explicit_gpu: true,
+        gpu_loss_policy: Recover,
+    };
+    let (_, gpu_mode) = flatten_and_resolve_android_render_mode(
+        vec![WindowSpec::from_app("main", make_app(CpuFirst::Only, Recover)).into()],
+        Some(explicit_gpu),
+        None,
+        true,
+        false,
+    );
+    assert_eq!(gpu_mode, GpuOnly);
+
+    let from_only = AndroidRenderPolicy::from_app(&make_app(CpuFirst::Only, Recover));
+    assert_eq!(
+        flatten_and_resolve_android_render_mode(vec![], Some(from_only), None, true, false).1,
+        OpenOnCpu,
+    );
+    assert_eq!(
+        flatten_and_resolve_android_render_mode(vec![], None, None, true, false).1,
+        VulkanThenCpu,
+    );
+}
+
+#[test]
 fn host_run_windows_fallback_capture_exclusion_and_draw_order_are_guarded() {
     let host_mod_src = include_str!("../host/mod.rs");
     let host_emit_src = include_str!("../host/emit.rs");
@@ -363,15 +489,27 @@ fn host_run_windows_fallback_capture_exclusion_and_draw_order_are_guarded() {
     let stack_err_src = include_str!("render_error.rs");
     let cpu_native_src = include_str!("../surface/cpu/native.rs");
 
-    // 1. `host::run_windows` accepts `render_policy` and resolves it instead of `default_render_mode()`.
+    // 1. `host::run` and `host::run_windows` flatten and resolve the full initial window tree
+    //    (plus forwarded `render_policy`) before prewarming/installing, never `default_render_mode()`.
+    let run_start = host_mod_src.find("pub(crate) fn run<S: 'static>(").expect("run");
     let rw_start = host_mod_src.find("pub(crate) fn run_windows(").expect("run_windows");
     let rw_end = host_mod_src[rw_start..]
         .find("static NOTIFY_OPENED")
         .expect("run_windows end");
+    let run_slice = &host_mod_src[run_start..rw_start];
     let rw_slice = &host_mod_src[rw_start..rw_start + rw_end];
+    assert!(run_slice.contains("render_error::resolve_render_mode_for_initial_specs("));
     assert!(rw_slice.contains("render_policy: Option<crate::platform::target_hooks::AndroidRenderPolicy>"));
-    assert!(rw_slice.contains("render_error::resolve_render_mode(policy)"));
-    assert!(rw_slice.contains("render_error::resolve_render_mode_for_specs(&specs)"));
+    let resolve_pos = rw_slice
+        .find("render_error::resolve_render_mode_for_initial_specs(specs, render_policy)")
+        .expect("resolve_render_mode_for_initial_specs call");
+    let prewarm_pos = rw_slice
+        .find("should_auto_prewarm_specs(&specs, cached_cpu_first_env())")
+        .expect("should_auto_prewarm_specs call");
+    let install_pos = rw_slice
+        .find("install_initial_specs(specs, render_mode)")
+        .expect("install_initial_specs call");
+    assert!(resolve_pos < prewarm_pos && prewarm_pos < install_pos);
     assert!(!rw_slice.contains("default_render_mode()"));
 
     // 2. `handle_gpu_draw_error` rechecks capture exclusion after `stack.pump()` before CPU draw,

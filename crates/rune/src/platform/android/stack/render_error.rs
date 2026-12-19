@@ -27,6 +27,18 @@ pub(crate) enum AndroidRenderMode {
     GpuOnly,
 }
 
+impl AndroidRenderMode {
+    /// Returns the stricter of `self` and `other` (`GpuOnly > VulkanThenCpu > OpenOnCpu`).
+    #[inline]
+    pub(crate) const fn stricter(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::GpuOnly, _) | (_, Self::GpuOnly) => Self::GpuOnly,
+            (Self::VulkanThenCpu, _) | (_, Self::VulkanThenCpu) => Self::VulkanThenCpu,
+            (Self::OpenOnCpu, Self::OpenOnCpu) => Self::OpenOnCpu,
+        }
+    }
+}
+
 impl Default for AndroidRenderMode {
     fn default() -> Self {
         if cfg!(feature = "cpu-boot") {
@@ -74,10 +86,10 @@ pub(crate) fn resolve_android_render_policy(
     )
 }
 
-/// Resolves one shared [`AndroidRenderMode`] across the initial `specs` supplied to Android
-/// `run_windows`. `GpuOnly` dominates `VulkanThenCpu`, which dominates `OpenOnCpu`, matching
+/// Resolves one shared [`AndroidRenderMode`] across an already-flattened `specs` slice.
+/// `GpuOnly` dominates `VulkanThenCpu`, which dominates `OpenOnCpu`, matching
 /// `should_auto_prewarm_specs`.
-pub(crate) fn resolve_android_render_mode_for_specs(
+fn resolve_android_render_mode_for_specs(
     specs: &[crate::windows::AnyWindowSpec],
     env_cpu_first: Option<&str>,
     cpu_boot_enabled: bool,
@@ -91,24 +103,54 @@ pub(crate) fn resolve_android_render_mode_for_specs(
             adapter_pinned,
         );
     }
-    let mut all_open_on_cpu = true;
+    let mut mode = AndroidRenderMode::OpenOnCpu;
     for spec in specs {
-        match resolve_android_render_policy(
+        mode = mode.stricter(resolve_android_render_policy(
             spec.android_render_policy(),
             env_cpu_first,
             cpu_boot_enabled,
             adapter_pinned,
-        ) {
-            AndroidRenderMode::GpuOnly => return AndroidRenderMode::GpuOnly,
-            AndroidRenderMode::VulkanThenCpu => all_open_on_cpu = false,
-            AndroidRenderMode::OpenOnCpu => {}
+        ));
+        if mode == AndroidRenderMode::GpuOnly {
+            return AndroidRenderMode::GpuOnly;
         }
     }
-    if all_open_on_cpu {
-        AndroidRenderMode::OpenOnCpu
-    } else {
-        AndroidRenderMode::VulkanThenCpu
-    }
+    mode
+}
+
+/// Flattens `specs` with the same depth-first `App::window` traversal as
+/// `PageStack::set_initial_with_saved_state` and resolves one shared [`AndroidRenderMode`] across
+/// the complete initial window tree plus any optional forwarded `render_policy`, keeping
+/// `GpuOnly > VulkanThenCpu > OpenOnCpu`.
+pub(crate) fn flatten_and_resolve_android_render_mode(
+    specs: Vec<crate::windows::AnyWindowSpec>,
+    render_policy: Option<crate::platform::target_hooks::AndroidRenderPolicy>,
+    env_cpu_first: Option<&str>,
+    cpu_boot_enabled: bool,
+    adapter_pinned: bool,
+) -> (Vec<crate::windows::AnyWindowSpec>, AndroidRenderMode) {
+    let flat = crate::windows::flatten(specs);
+    let mode = match (flat.is_empty(), render_policy) {
+        (true, Some(policy)) => {
+            resolve_android_render_policy(policy, env_cpu_first, cpu_boot_enabled, adapter_pinned)
+        }
+        (_, Some(policy)) => {
+            resolve_android_render_policy(policy, env_cpu_first, cpu_boot_enabled, adapter_pinned)
+                .stricter(resolve_android_render_mode_for_specs(
+                    &flat,
+                    env_cpu_first,
+                    cpu_boot_enabled,
+                    adapter_pinned,
+                ))
+        }
+        (_, None) => resolve_android_render_mode_for_specs(
+            &flat,
+            env_cpu_first,
+            cpu_boot_enabled,
+            adapter_pinned,
+        ),
+    };
+    (flat, mode)
 }
 
 /// Backend selected when attaching an incoming `ANativeWindow`.

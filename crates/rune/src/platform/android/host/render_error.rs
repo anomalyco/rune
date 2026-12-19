@@ -12,7 +12,7 @@ use crate::platform::android::machine::Surface;
 #[cfg(feature = "cpu-boot")]
 use crate::platform::android::stack::DrawTopOutcome;
 use crate::platform::android::stack::render_error::{
-    AndroidRenderMode, AttachBackend, GpuFailureAction, resolve_android_render_mode_for_specs,
+    AndroidRenderMode, AttachBackend, GpuFailureAction, flatten_and_resolve_android_render_mode,
     resolve_android_render_policy,
 };
 use crate::platform::android::surface::AndroidSurface;
@@ -32,11 +32,13 @@ pub(super) fn resolve_render_mode(policy: AndroidRenderPolicy) -> AndroidRenderM
     )
 }
 
-pub(super) fn resolve_render_mode_for_specs(
-    specs: &[crate::windows::AnyWindowSpec],
-) -> AndroidRenderMode {
-    resolve_android_render_mode_for_specs(
+pub(super) fn resolve_render_mode_for_initial_specs(
+    specs: Vec<crate::windows::AnyWindowSpec>,
+    render_policy: Option<AndroidRenderPolicy>,
+) -> (Vec<crate::windows::AnyWindowSpec>, AndroidRenderMode) {
+    flatten_and_resolve_android_render_mode(
         specs,
+        render_policy,
         super::cached_cpu_first_env(),
         cfg!(feature = "cpu-boot"),
         matches!(
