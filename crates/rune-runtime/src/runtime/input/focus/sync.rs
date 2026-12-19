@@ -336,9 +336,15 @@ impl RuntimeCore {
                         && !ancestor_disabled(nodes, j)
                         && self.group_in(nodes, j) == Some(group_idx)
                     {
-                        picked = Some(j);
-                        if !pending.prefer_last {
+                        if pending.target_path.as_deref() == Some(nodes[j].path.as_str()) {
+                            picked = Some(j);
                             break;
+                        }
+                        if pending.target_path.is_none() || picked.is_none() || pending.prefer_last {
+                            picked = Some(j);
+                            if pending.target_path.is_none() && !pending.prefer_last {
+                                break;
+                            }
                         }
                     }
                 }

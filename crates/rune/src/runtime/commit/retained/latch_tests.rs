@@ -88,6 +88,7 @@ fn empty_virtual_splice_checkpoint_methods_are_noops() {
     let mut touch = None;
     let mut resize = measure::ResizeProportions::default();
     let mut inputs = HashMap::default();
+    let mut virtual_focus = None;
     let mut culled = HashSet::default();
     cp.rollback(
         &mut virtuals,
@@ -97,10 +98,12 @@ fn empty_virtual_splice_checkpoint_methods_are_noops() {
         &mut touch,
         &mut resize,
         &mut inputs,
+        &mut virtual_focus,
         &mut culled,
     );
     assert!(virtuals.is_empty());
     assert!(scrolls.is_empty());
+    assert!(virtual_focus.is_none());
     assert!(culled.is_empty());
 
     drop(VirtualSpliceCheckpoint::empty());

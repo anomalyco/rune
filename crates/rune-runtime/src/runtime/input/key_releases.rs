@@ -480,7 +480,7 @@ impl RuntimeCore {
                 .input
                 .as_ref()
                 .is_some_and(|input| input.edit.is_secure())
-        });
+        }) || self.virtual_focus_is_secure();
         let is_space_release = ev.key == crate::Key::Text(" ".into())
             || tx.physical_key == Some(PhysicalKeyCode::Space);
         if app.has_on_key_up_capture()
@@ -644,6 +644,7 @@ impl RuntimeCore {
     ) -> bool {
         let focus_machine::ArmedSpace::Held {
             node,
+            path,
             link_index,
             on_pressing_change,
             delivered,
@@ -663,6 +664,20 @@ impl RuntimeCore {
                 && !self.subtree_exiting(i)
                 && self.space_activates_on_release(i)
         });
+        let virtual_target = (target.is_none() && link_index.is_none())
+            .then(|| {
+                let vl = self.reachable_virtual_focus_host()?;
+                let vf = self.active_virtual_focus()?;
+                if !self.armed_space_matches_virtual(node, path.as_deref(), vf)
+                    || vf.aria_disabled
+                    || self.node_disabled(vl)
+                    || !self.virtual_space_activates_on_release(vf)
+                {
+                    return None;
+                }
+                Some((vl, vf.clone()))
+            })
+            .flatten();
         let pressing_cb = delivered
             .then(|| {
                 target
@@ -672,6 +687,13 @@ impl RuntimeCore {
                             .get()
                             .and_then(|h| h.on_pressing_change.clone())
                             .map(|f| (f, self.is_node_local_only(i)))
+                    })
+                    .or_else(|| {
+                        let (vl, vf) = virtual_target.as_ref()?;
+                        let host_local = self.is_node_local_only(*vl);
+                        vf.on_pressing_change
+                            .as_ref()
+                            .map(|(f, l)| (f.clone(), l.unwrap_or(host_local)))
                     })
                     .or(on_pressing_change)
             })
@@ -700,6 +722,15 @@ impl RuntimeCore {
                 }
                 press_ran = true;
             }
+        } else if let Some((vl, vf)) = virtual_target
+            && !(vf.press_disabled || self.node_press_disabled(vl))
+            && let Some(f) = vf.on_press
+        {
+            f(app.states(), tx);
+            if vf.local_only.unwrap_or_else(|| self.is_node_local_only(vl)) {
+                tx.local_only = true;
+            }
+            press_ran = true;
         }
         if let Some(prev) = saved {
             if press_ran {

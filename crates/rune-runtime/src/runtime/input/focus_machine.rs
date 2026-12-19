@@ -344,6 +344,7 @@ impl FocusState {
     #[doc(hidden)] pub group_path: String,
     #[doc(hidden)] pub list_path: String,
     #[doc(hidden)] pub row_key: String,
+    #[doc(hidden)] pub target_path: Option<String>,
     #[doc(hidden)] pub prefer_last: bool,
     #[doc(hidden)] pub ring: bool,
 }
@@ -471,6 +472,7 @@ impl FocusPass {
     Idle,
     Held {
         node: rune_motion::NodeId,
+        path: Option<String>,
         /// Focused inline link index at arm time (`None` for non-link controls).
         link_index: Option<usize>,
         /// Captured `on_pressing_change` callback + `local_only` flag so unmount still delivers `false`.
@@ -491,6 +493,13 @@ impl ArmedSpace {
         match self {
             Self::Idle => None,
             Self::Held { node, .. } => Some(*node),
+        }
+    }
+    #[inline]
+    #[doc(hidden)] pub fn path(&self) -> Option<&str> {
+        match self {
+            Self::Idle => None,
+            Self::Held { path, .. } => path.as_deref(),
         }
     }
 

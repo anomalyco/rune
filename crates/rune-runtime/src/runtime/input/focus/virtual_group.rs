@@ -45,6 +45,8 @@ pub(super) enum GroupFocusOrigin {
         row_index: usize,
         has_highlight: bool,
         selected: bool,
+        prev_sibling: Option<String>,
+        next_sibling: Option<String>,
     },
 }
 
@@ -109,12 +111,14 @@ impl RuntimeCore {
             GroupFocusOrigin::Mounted(f) => Some(*f),
             GroupFocusOrigin::Virtual { .. } => None,
         };
-        let (has_highlight, is_selected) = match &origin {
+        let (has_highlight, is_selected, prev_sibling, next_sibling) = match origin {
             GroupFocusOrigin::Mounted(f) => {
-                let n = self.tree.node(*f);
-                (n.focus.highlight.is_some(), n.focus.selected)
+                let n = self.tree.node(f);
+                (n.focus.highlight.is_some(), n.focus.selected, None, None)
             }
-            GroupFocusOrigin::Virtual { has_highlight, selected, .. } => (*has_highlight, *selected),
+            GroupFocusOrigin::Virtual { has_highlight, selected, prev_sibling, next_sibling, .. } => {
+                (has_highlight, selected, prev_sibling, next_sibling)
+            }
         };
         let has_move_cb = self.tree.node(g).focus.on_group_move.is_some();
         let prev_focus = has_move_cb.then(|| self.kbd.focus.owned()).flatten();
@@ -148,6 +152,7 @@ impl RuntimeCore {
         }
 
         self.kbd.type_select.reset();
+        let mut target_path: Option<String> = None;
         let (target_row, prefer_last, scan_dir, clamp_scan) = match (cur_row, &ev.key) {
             (_, Key::Home) => (0, false, 1, true),
             (_, Key::End) => (len - 1, true, -1, true),
@@ -220,11 +225,8 @@ impl RuntimeCore {
                 }
             }
             (Some(row), _) => {
-                if let Some(focused) = mounted_focused {
-                    let row_key = self
-                        .commit
-                        .virtuals
-                        .get(&list_path)
+                let same_row = if let Some(focused) = mounted_focused {
+                    let row_key = self.commit.virtuals.get(&list_path)
                         .and_then(|v| v.keys.get(row).map(|k| k.as_str().to_owned()));
                     if let Some(rk) = row_key.as_deref()
                         && let Some(sibling) = self.sibling_in_mounted_row(&group_path, &list_path, rk, focused, forward)
@@ -234,8 +236,16 @@ impl RuntimeCore {
                         );
                         return Some(outcome(cb));
                     }
-                }
-                if backward {
+                    None
+                } else if forward {
+                    next_sibling
+                } else {
+                    prev_sibling
+                };
+                if let Some(sibling) = same_row {
+                    target_path = Some(sibling);
+                    (row, !forward, if forward { 1 } else { -1 }, clamped)
+                } else if backward {
                     if row == 0 {
                         if clamped {
                             if let Some(focused) = mounted_focused {
@@ -276,6 +286,7 @@ impl RuntimeCore {
                 &list_path,
                 prev_focus.as_deref(),
                 target_row,
+                target_path,
                 prefer_last,
                 scan_dir,
                 clamp_scan,
@@ -589,6 +600,7 @@ impl RuntimeCore {
         list_path: &str,
         prev_focus: Option<&str>,
         start_row: usize,
+        mut target_path: Option<String>,
         mut prefer_last: bool,
         scan_dir: isize,
         clamped: bool,
@@ -611,17 +623,23 @@ impl RuntimeCore {
             }) else {
                 break;
             };
+            let pick_target = |this: &Self, tp: Option<&str>, first: usize, last: usize, prefer_last: bool| {
+                tp.and_then(|p| {
+                    let g = this.live(group_path)?;
+                    this.live(p).filter(|&j| this.can_focus(j) && this.focus_group(j) == Some(g))
+                })
+                .unwrap_or(if prefer_last { last } else { first })
+            };
             if mounted {
-                if let Some((first, last)) =
-                    self.mounted_row_group_items(group_path, list_path, &row_key)
-                {
-                    let target = if prefer_last { last } else { first };
+                if let Some((first, last)) = self.mounted_row_group_items(group_path, list_path, &row_key) {
+                    let target = pick_target(self, target_path.as_deref(), first, last, prefer_last);
                     return Some(sync_cb | self.focus_group_item(app, group_path, list_path, prev_focus, target, physical_key, tx));
                 }
                 let Some(next) = next_row_in_dir(cur, len, scan_dir, clamped, start_row) else {
                     break;
                 };
                 cur = next;
+                target_path = None;
                 prefer_last = scan_dir < 0;
                 continue;
             }
@@ -631,6 +649,7 @@ impl RuntimeCore {
                 group_path: group_path.to_owned(),
                 list_path: list_path.to_owned(),
                 row_key: row_key.clone(),
+                target_path: target_path.clone(),
                 prefer_last,
                 ring: true,
             });
@@ -656,11 +675,9 @@ impl RuntimeCore {
                     app, group_path, list_path, &row_path, prev_focus, physical_key, tx,
                 ));
             }
-            if let Some((first, last)) =
-                self.mounted_row_group_items(group_path, list_path, &row_key)
-            {
+            if let Some((first, last)) = self.mounted_row_group_items(group_path, list_path, &row_key) {
                 self.kbd.pending_virtual_focus = None;
-                let target = if prefer_last { last } else { first };
+                let target = pick_target(self, target_path.as_deref(), first, last, prefer_last);
                 return Some(sync_cb | self.focus_group_item(app, group_path, list_path, prev_focus, target, physical_key, tx));
             }
             if self.live(&row_path).is_some() {
@@ -669,6 +686,7 @@ impl RuntimeCore {
                     break;
                 };
                 cur = next;
+                target_path = None;
                 prefer_last = scan_dir < 0;
                 continue;
             }
@@ -743,6 +761,7 @@ impl RuntimeCore {
                 list_path,
                 prev_focus,
                 row_idx,
+                None,
                 false,
                 0,
                 true,

@@ -4,9 +4,20 @@
 
 use super::*;
 use crate::edit::Key;
+use crate::el::handlers::keymap::KeymapElSpec;
 use crate::el::handlers::{InputKeyFn, PressFn, StepFn, StepLimitFn};
 use crate::el::virtual_list::RowKey;
 use crate::el::{Flow, FocusFollows, WindowFocusFn};
+
+#[cfg(any(feature = "virtual-list", any(test, feature = "test-helpers")))]
+mod collect;
+#[cfg(any(feature = "virtual-list", any(test, feature = "test-helpers")))]
+#[doc(hidden)]
+pub use collect::collect_virtual_focus;
+
+/// Sentinel `NodeId` stored in `ArmedSpace::Held` when an offscreen control has no retained
+/// `path_ids` entry; matching falls back to `ArmedSpace::Held::path`.
+pub(crate) const UNMAPPED_VIRTUAL_NODE: NodeId = NodeId(u64::MAX);
 
 /// Inherited list-level context passed when harvesting an offscreen focused non-input control.
 #[derive(Clone, Copy)]
@@ -26,6 +37,62 @@ pub struct CollectVirtualFocusCtx<'a> {
     pub in_secure: bool,
     #[doc(hidden)]
     pub flow: Flow,
+}
+
+/// Ordered focusable `focus_group` item paths inside a multi-item unmounted virtual row, populated
+/// only when the row has more than one candidate item.
+#[derive(Clone)]
+#[doc(hidden)]
+pub enum RowGroupSiblings {
+    #[doc(hidden)]
+    Shared(Box<[String]>),
+    #[doc(hidden)]
+    Split {
+        #[doc(hidden)]
+        base: Box<[String]>,
+        #[doc(hidden)]
+        web: Box<[String]>,
+    },
+}
+
+impl RowGroupSiblings {
+    pub(crate) fn neighbor(&self, current: &str, forward: bool, web_focus: bool) -> Option<&str> {
+        let list = match self {
+            Self::Shared(s) => s,
+            Self::Split { base, web } => {
+                if web_focus {
+                    web
+                } else {
+                    base
+                }
+            }
+        };
+        let pos = list.iter().position(|p| p == current)?;
+        if forward {
+            list.get(pos + 1).map(String::as_str)
+        } else {
+            pos.checked_sub(1)
+                .and_then(|p| list.get(p))
+                .map(String::as_str)
+        }
+    }
+}
+
+/// Row-internal keymap entry (`El::key_context*` / `El::on_action*`) along the path from target up
+/// to the row root, ordered innermost-first.
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct VirtualKeymapEntry {
+    #[doc(hidden)]
+    pub path: String,
+    #[doc(hidden)]
+    pub spec: KeymapElSpec,
+    #[doc(hidden)]
+    pub flow: Flow,
+    #[doc(hidden)]
+    pub local_only: Option<bool>,
+    #[doc(hidden)]
+    pub aria_disabled: bool,
 }
 
 /// Fresh handler and focus metadata captured from an unmounted virtual row holding keyboard focus.
@@ -69,8 +136,13 @@ pub struct VirtualFocus {
     /// takes focus or starts an inner `focus_group`, preventing membership in an enclosing group.
     #[doc(hidden)]
     pub has_row_focusable_ancestor: (bool, bool),
+    /// Same-row roving `focus_group` siblings when the row contains more than one candidate item.
+    #[doc(hidden)]
+    pub group_siblings: Option<Box<RowGroupSiblings>>,
     #[doc(hidden)]
     pub press_on_return: Option<bool>,
+    #[doc(hidden)]
+    pub press_on_space_release: Option<bool>,
     #[doc(hidden)]
     pub has_highlight: bool,
     #[doc(hidden)]
@@ -82,6 +154,8 @@ pub struct VirtualFocus {
     #[doc(hidden)]
     pub on_press: Option<PressFn>,
     #[doc(hidden)]
+    pub on_pressing_change: Option<(WindowFocusFn, Option<bool>)>,
+    #[doc(hidden)]
     pub step: Option<StepFn>,
     #[doc(hidden)]
     pub step_limit: Option<StepLimitFn>,
@@ -91,6 +165,9 @@ pub struct VirtualFocus {
     /// `(handler, local_only_override, is_target)` ordered target-to-row-root.
     #[doc(hidden)]
     pub keys: Vec<(InputKeyFn, Option<bool>, bool)>,
+    /// Row-internal keymap specs ordered innermost-first (target up to row root).
+    #[doc(hidden)]
+    pub keymaps: Vec<VirtualKeymapEntry>,
     #[doc(hidden)]
     pub on_focus_change: Option<(WindowFocusFn, Option<bool>)>,
     /// `(path, handler, local_only_override)` ordered innermost-first.
@@ -103,158 +180,6 @@ impl VirtualFocus {
     pub(crate) fn takes_focus(&self, web_focus: bool) -> bool {
         self.enabled || self.native_tab_focus || (web_focus && self.web_pressable)
     }
-}
-
-#[cfg(any(feature = "virtual-list", any(test, feature = "test-helpers")))]
-#[derive(Clone, Copy)]
-struct WalkState {
-    local_only: Option<bool>,
-    press_disabled: bool,
-    aria_disabled: bool,
-    in_secure: bool,
-    flow: Flow,
-    blocks_group: (bool, bool),
-}
-
-/// Walks culled `row` (including unexpanded `El::memo` shared children) down to `ctx.focused_path`
-/// and returns a fresh [`VirtualFocus`] if the target is a live, focusable non-input control.
-#[cfg(any(feature = "virtual-list", any(test, feature = "test-helpers")))]
-#[doc(hidden)]
-pub fn collect_virtual_focus(
-    row: &El,
-    row_key: &RowKey,
-    ctx: &CollectVirtualFocusCtx<'_>,
-) -> Option<VirtualFocus> {
-    if ctx.inert || ctx.disabled {
-        return None;
-    }
-    let st = WalkState {
-        local_only: None,
-        press_disabled: false,
-        aria_disabled: false,
-        in_secure: ctx.in_secure,
-        flow: ctx.flow,
-        blocks_group: (false, false),
-    };
-    let mut vf = collect_in(row, ctx.list_path, ctx.row_index, row_key, ctx, st)?;
-    vf.key_previews.reverse();
-    Some(vf)
-}
-
-#[cfg(any(feature = "virtual-list", any(test, feature = "test-helpers")))]
-fn collect_in(
-    el: &El,
-    parent: &str,
-    index: usize,
-    row_key: &RowKey,
-    ctx: &CollectVirtualFocusCtx<'_>,
-    st: WalkState,
-) -> Option<VirtualFocus> {
-    use crate::el::ElFlags;
-    use crate::runtime::commit::measure::virtuals::resize_proportion::exact_size;
-    use crate::runtime::commit::path::node_path;
-
-    let path = node_path(parent, el.key.as_deref(), index);
-    let is_target = path == ctx.focused_path;
-    if !is_target && !path_holds(&path, ctx.focused_path) {
-        return None;
-    }
-    if el.style.is_hidden()
-        || el.flags.has(ElFlags::INERT)
-        || el.cold.focus.disabled
-        || el.vis.opacity <= 0.0
-    {
-        return None;
-    }
-    let handlers = el.handlers.get();
-    let local_only = handlers.and_then(|h| h.local_only).or(st.local_only);
-    let a11y_disabled = el.cold.a11y.disabled;
-    let press_disabled = st.press_disabled || (a11y_disabled && !el.cold.a11y.disabled_pressable());
-    let aria_disabled = st.aria_disabled || a11y_disabled;
-    let in_secure = st.in_secure || el.cold.a11y.secure;
-    let (flow, _) = crate::el::step_direction(st.flow, crate::el::DirEvent::of(el));
-    let role = el.role_name();
-    let enabled = el.cold.focus.enabled;
-    let native_tab_focus = el
-        .cold
-        .native_view
-        .as_ref()
-        .is_some_and(crate::el::HostedNativeView::takes_tab_focus);
-    let web_pressable =
-        el.handlers.on_press.is_some() && PRESSABLE_ROLES.binary_search(&role).is_ok();
-
-    let mut vf = if is_target {
-        if el.cold.focus.opt_out || el.cold.input.is_some() {
-            return None;
-        }
-        let (ew, eh) = exact_size(&el.style);
-        if ew.is_some_and(|w| w <= 0.0) || eh.is_some_and(|h| h <= 0.0) {
-            return None;
-        }
-        if !(enabled || native_tab_focus || web_pressable) {
-            return None;
-        }
-        VirtualFocus {
-            path: path.clone(),
-            list_path: ctx.list_path.to_owned(),
-            row_key: row_key.clone(),
-            row_index: ctx.row_index,
-            key: el.key.as_deref().map(str::to_owned),
-            role,
-            order: el.cold.focus.order,
-            flow,
-            follows: el.cold.focus.follows,
-            in_secure,
-            local_only,
-            enabled,
-            native_tab_focus,
-            web_pressable,
-            group_opt_out: el.cold.focus.group_opt_out,
-            has_row_focusable_ancestor: st.blocks_group,
-            press_on_return: el.cold.focus.press_on_return,
-            has_highlight: el.cold.focus.highlight.is_some(),
-            selected: el.cold.focus.selected,
-            press_disabled,
-            aria_disabled,
-            on_press: el.handlers.on_press.clone(),
-            step: el.cold.focus.step.clone(),
-            step_limit: el.cold.focus.step_limit.clone(),
-            key_previews: Vec::new(),
-            keys: Vec::new(),
-            on_focus_change: handlers
-                .and_then(|h| h.on_focus_change.clone())
-                .map(|f| (f, local_only)),
-            on_focus_within_change: Vec::new(),
-        }
-    } else {
-        let base_focus = !el.cold.focus.opt_out && (enabled || native_tab_focus);
-        let web_focus = base_focus || (!el.cold.focus.opt_out && web_pressable);
-        let next = WalkState {
-            local_only,
-            press_disabled,
-            aria_disabled,
-            in_secure,
-            flow,
-            blocks_group: (
-                st.blocks_group.0 || el.cold.focus.group || base_focus,
-                st.blocks_group.1 || el.cold.focus.group || web_focus,
-            ),
-        };
-        el.all_children()
-            .enumerate()
-            .find_map(|(i, child)| collect_in(child, &path, i, row_key, ctx, next))?
-    };
-
-    if let Some(f) = el.cold.focus.key_preview.clone() {
-        vf.key_previews.push((f, local_only, is_target));
-    }
-    if let Some(f) = el.cold.focus.key.clone() {
-        vf.keys.push((f, local_only, is_target));
-    }
-    if let Some(f) = handlers.and_then(|h| h.on_focus_within_change.clone()) {
-        vf.on_focus_within_change.push((path, f, local_only));
-    }
-    Some(vf)
 }
 
 impl RuntimeCore {
@@ -278,7 +203,7 @@ impl RuntimeCore {
     }
 
     /// Live, reachable, non-disabled host virtual list index for keyboard dispatch.
-    fn reachable_virtual_focus_host(&self) -> Option<usize> {
+    pub(crate) fn reachable_virtual_focus_host(&self) -> Option<usize> {
         let vl = self.active_virtual_focus_host()?;
         (self.reachable(vl)
             && !self.tree.node(vl).focus.disabled
@@ -293,6 +218,58 @@ impl RuntimeCore {
     pub fn focused_or_virtual_host_index(&self) -> Option<usize> {
         self.focused_index()
             .or_else(|| self.active_virtual_focus_host())
+    }
+
+    /// Whether an offscreen virtual focus target activates on `Space` key-up rather than key-down.
+    #[inline]
+    pub(crate) fn virtual_space_activates_on_release(&self, vf: &VirtualFocus) -> bool {
+        vf.press_on_space_release
+            .unwrap_or(self.commit.defaults.press_on_space_release)
+    }
+
+    /// Whether an `ArmedSpace::Held` identity `(node, path)` refers to offscreen target `vf`.
+    #[inline]
+    pub(crate) fn armed_space_matches_virtual(
+        &self,
+        node: NodeId,
+        path: Option<&str>,
+        vf: &VirtualFocus,
+    ) -> bool {
+        path == Some(vf.path.as_str())
+            || (node != UNMAPPED_VIRTUAL_NODE
+                && self.tree.path_ids.get(vf.path.as_str()) == Some(&node))
+    }
+
+    /// Whether the active offscreen virtual focus carries row-internal keymap data.
+    #[inline]
+    pub(crate) fn has_virtual_keymap(&self) -> bool {
+        self.active_virtual_focus()
+            .is_some_and(|vf| !vf.keymaps.is_empty())
+    }
+
+    /// Returns `(host_list_idx, entries)` (innermost-first) for the active offscreen row when
+    /// `chain` starts at its host virtual list node (so modal/inert/`layer_scope` already passed).
+    pub(crate) fn virtual_keymaps_for_chain(
+        &self,
+        chain: &[usize],
+    ) -> Option<(usize, &[VirtualKeymapEntry])> {
+        let &first = chain.first()?;
+        let vl = self.active_virtual_focus_host()?;
+        if first != vl {
+            return None;
+        }
+        let vf = self.active_virtual_focus()?;
+        (!vf.keymaps.is_empty()).then_some((vl, vf.keymaps.as_slice()))
+    }
+
+    /// Stable `NodeId` key for deduplicating a row-local keymap entry in `TriedKeymapHandlers`.
+    #[inline]
+    pub(crate) fn virtual_keymap_node_id(&self, path: &str, idx: usize) -> NodeId {
+        self.tree
+            .path_ids
+            .get(path)
+            .copied()
+            .unwrap_or_else(|| NodeId((1u64 << 63) | idx as u64))
     }
 
     /// Whether `path` matches an active offscreen [`VirtualFocus`] whose host list is still live,
@@ -664,11 +641,22 @@ impl RuntimeCore {
                 .walk_present()
                 .filter(|&j| self.can_focus(j) && self.focus_group(j) == Some(g))
                 .collect();
+            let web = self.commit.defaults.web_focus;
             let origin = super::virtual_group::GroupFocusOrigin::Virtual {
                 row_key: vf.row_key.clone(),
                 row_index: vf.row_index,
                 has_highlight: vf.has_highlight,
                 selected: vf.selected,
+                prev_sibling: vf
+                    .group_siblings
+                    .as_deref()
+                    .and_then(|s| s.neighbor(&vf.path, false, web))
+                    .map(str::to_owned),
+                next_sibling: vf
+                    .group_siblings
+                    .as_deref()
+                    .and_then(|s| s.neighbor(&vf.path, true, web))
+                    .map(str::to_owned),
             };
             if let Some(outcome) = self.virtual_focus_group_key_from(
                 app,
@@ -716,6 +704,9 @@ impl RuntimeCore {
             if repeat {
                 tx.local_only = true;
                 return Local;
+            }
+            if space && self.virtual_space_activates_on_release(&vf) {
+                return self.arm_virtual_space(app, vl, &vf, tx);
             }
             if !press_disabled && let Some(f) = vf.on_press {
                 tx.with_physical_key(physical_key, |tx| f(app.states(), tx));

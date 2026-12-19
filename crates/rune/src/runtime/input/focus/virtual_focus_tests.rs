@@ -70,7 +70,7 @@ fn offscreen_scroll_leaves_sibling_text_input_untouched() {
     fn view(s: &Form, _: &mut Cx<Form>) -> El {
         let with_press = s.with_press;
         let list = if s.eager {
-            let mut c = col().key("rows").w_full().virtualize(40.0);
+            let mut c = col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(40.0);
             for i in 0..64 {
                 c = c.child(el().key(format!("r{i}")).size(300.0, 40.0).focusable(true));
             }
@@ -208,6 +208,8 @@ fn offscreen_focus_routes_press_keys_preview_and_keymap() {
         pressed: usize,
         default_pressed: usize,
         pinged: usize,
+        row_starred: usize,
+        row_intercepts_ping: bool,
     }
 
     fn view(s: &S, _: &mut Cx<S>) -> El {
@@ -290,6 +292,19 @@ fn offscreen_focus_routes_press_keys_preview_and_keymap() {
                                     };
                                     col()
                                         .size(300.0, 40.0)
+                                        .key_context("RowCtx")
+                                        .on_action_id("row.star", |s: &mut S, _| {
+                                            s.row_starred += 1;
+                                            true
+                                        })
+                                        .on_action_id("list.ping", |s: &mut S, _| {
+                                            if s.row_intercepts_ping {
+                                                s.row_starred += 10;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        })
                                         .on_key_preview(|s: &mut S, ev, tx| {
                                             if ev.key == Key::Text("x".into()) {
                                                 s.log.push(("row-pre", tx.key_on_focused()));
@@ -310,7 +325,9 @@ fn offscreen_focus_routes_press_keys_preview_and_keymap() {
             )
     }
 
-    let km = Keymap::new().bind_when("ctrl+k", "ListCtx", "list.ping");
+    let km = Keymap::new()
+        .bind_when("ctrl+k", "ListCtx", "list.ping")
+        .bind_when("ctrl+s", "RowCtx", "row.star");
     let mut rt = Runtime::new(
         S {
             takes_return: true,
@@ -325,6 +342,8 @@ fn offscreen_focus_routes_press_keys_preview_and_keymap() {
     settle(&mut rt);
 
     click(&mut rt, "b2");
+    assert_eq!(rt.state.pressed, 1);
+    rt.state.pressed = 0;
     scroll_bottom(&mut rt, "pane");
     assert!(rt.find("b2").is_none());
     assert!(focused_path(&rt).is_some_and(|p| p.ends_with("/r2/b2")));
@@ -374,14 +393,23 @@ fn offscreen_focus_routes_press_keys_preview_and_keymap() {
         ]
     );
 
-    // Keymap resolves from the offscreen row's host list context.
-    rt.key(KeyEvent {
-        key: Key::Command('k'),
-        mods: Mods {
-            ctrl: true,
-            ..Mods::default()
-        },
-    });
+    // Row-local keymap context & action resolve first; declined actions bubble to host list.
+    assert!(rt.active_key_context().has_tag("RowCtx"));
+    assert!(rt.core().is_action_available("row.star"));
+    rt.key(KeyEvent { key: Key::Command('s'), mods: Mods { ctrl: true, ..Mods::default() } });
+    settle(&mut rt);
+    assert_eq!(rt.state.row_starred, 1);
+
+    rt.update(|s, _| s.row_intercepts_ping = true);
+    settle(&mut rt);
+    rt.key(KeyEvent { key: Key::Command('k'), mods: Mods { ctrl: true, ..Mods::default() } });
+    settle(&mut rt);
+    assert_eq!(rt.state.row_starred, 11);
+    assert_eq!(rt.state.pinged, 0);
+
+    rt.update(|s, _| s.row_intercepts_ping = false);
+    settle(&mut rt);
+    rt.key(KeyEvent { key: Key::Command('k'), mods: Mods { ctrl: true, ..Mods::default() } });
     settle(&mut rt);
     assert_eq!(rt.state.pinged, 1);
 }
@@ -479,7 +507,7 @@ fn offscreen_focus_tab_and_shift_tab_order() {
 fn offscreen_roving_group_navigation_and_prefix_bootstrap() {
     let mut labels: Vec<String> = (0..600).map(|i| format!("Item {i:03}")).collect();
     labels[0] = "Alpha 0".into();
-    labels[500] = "Zephyr".into();
+    labels[300] = "Zephyr".into();
     let mut rt = Runtime::new(
         ListApp {
             role: "listbox",
@@ -491,44 +519,64 @@ fn offscreen_roving_group_navigation_and_prefix_bootstrap() {
     );
     rt.set_system_reduced_motion(true);
     rt.frame(0.0);
-    rt.update(|_, tx| tx.focus("row-2", true));
-    settle(&mut rt);
+    // Focus via pure-local keyboard moves so Frame-0 PrefixBootstrap remains unhydrated.
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Down);
+    assert_eq!(rt.presented_focus_key(), Some("row-2"));
+    assert!(rt.core().has_unhydrated_virtual_prefix());
 
-    // Scroll to row ~25 (culls row-2 while keeping tail > 256 unhydrated).
-    scroll_to_y(&mut rt, "vp", 600.0);
+    let wheel_down = |rt: &mut Runtime<ListApp>| {
+        for _ in 0..3 {
+            rt.wheel(120.0, 60.0, -200.0);
+        }
+        settle(rt);
+    };
+
+    // Wheel-scroll via remount so row-2 culls while the tail > 256 stays unhydrated.
+    wheel_down(&mut rt);
     assert!(!virtual_range(&rt).contains(&2));
     assert!(focused_path(&rt).is_some_and(|p| p.ends_with("/row-2")));
+    assert!(rt.core().has_unhydrated_virtual_prefix());
 
     press(&mut rt, Key::Down);
     settle(&mut rt);
     assert_eq!(rt.presented_focus_key(), Some("row-3"));
+    assert!(rt.core().has_unhydrated_virtual_prefix());
 
-    scroll_to_y(&mut rt, "vp", 600.0);
+    wheel_down(&mut rt);
+    assert!(!virtual_range(&rt).contains(&3) && rt.core().has_unhydrated_virtual_prefix());
     press(&mut rt, Key::Up);
     settle(&mut rt);
     assert_eq!(rt.presented_focus_key(), Some("row-2"));
 
-    scroll_to_y(&mut rt, "vp", 600.0);
+    wheel_down(&mut rt);
+    assert!(!virtual_range(&rt).contains(&2) && rt.core().has_unhydrated_virtual_prefix());
     press(&mut rt, Key::PageDown);
     settle(&mut rt);
     assert_eq!(rt.presented_focus_key(), Some("row-6"));
 
-    scroll_to_y(&mut rt, "vp", 600.0);
+    wheel_down(&mut rt);
+    assert!(!virtual_range(&rt).contains(&6) && rt.core().has_unhydrated_virtual_prefix());
     press(&mut rt, Key::Home);
     settle(&mut rt);
     assert_eq!(rt.presented_focus_key(), Some("row-0"));
 
-    scroll_to_y(&mut rt, "vp", 600.0);
+    // Type-select from an offscreen focused row hydrates only as far as row-300.
+    wheel_down(&mut rt);
+    assert!(!virtual_range(&rt).contains(&0) && rt.core().has_unhydrated_virtual_prefix());
+    press(&mut rt, Key::Text("z".into()));
+    settle(&mut rt);
+    assert_eq!(rt.presented_focus_key(), Some("row-300"));
+    assert!(rt.core().has_unhydrated_virtual_prefix());
+
+    // End from offscreen row-300 hydrates the remaining tail and lands on row-599.
+    wheel_down(&mut rt);
+    assert!(!virtual_range(&rt).contains(&300) && rt.core().has_unhydrated_virtual_prefix());
     press(&mut rt, Key::End);
     settle(&mut rt);
     assert_eq!(rt.presented_focus_key(), Some("row-599"));
-
-    // Type-select from an offscreen focused row hydrates & focuses matching row.
-    scroll_to_y(&mut rt, "vp", 600.0);
-    assert!(!virtual_range(&rt).contains(&599));
-    press(&mut rt, Key::Text("z".into()));
-    settle(&mut rt);
-    assert_eq!(rt.presented_focus_key(), Some("row-500"));
+    assert!(!rt.core().has_unhydrated_virtual_prefix());
 
     // Clamped `list` role: Up at row 0 and Down at last row while unmounted scroll back & remount.
     let mut clamped = Runtime::new(
@@ -776,6 +824,8 @@ fn offscreen_focus_inside_and_behind_modal() {
     rt.set_full_keyboard_access(true);
     settle(&mut rt);
     click(&mut rt, "r2");
+    assert_eq!(rt.state.pressed, vec![2]);
+    rt.state.pressed.clear();
     scroll_bottom(&mut rt, "pane");
     assert!(rt.find("r2").is_none());
     assert!(
@@ -849,6 +899,8 @@ fn offscreen_focus_inside_and_behind_modal() {
     rt.set_full_keyboard_access(true);
     settle(&mut rt);
     click(&mut rt, "r2");
+    assert_eq!(rt.state.pressed, 1);
+    rt.state.pressed = 0;
     scroll_bottom(&mut rt, "pane");
     assert!(rt.find("r2").is_none());
     rt.update(|s, _| {
@@ -866,3 +918,6 @@ fn offscreen_focus_inside_and_behind_modal() {
     press(&mut rt, Key::Text(" ".into()));
     assert_eq!(rt.state.pressed, 0);
 }
+
+#[path = "virtual_focus_extra_tests.rs"]
+mod virtual_focus_extra_tests;
