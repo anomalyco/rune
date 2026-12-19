@@ -405,7 +405,6 @@ impl PaintKeepCoreExt for RuntimeCore {
         }
         if retry_pass && k.recording && k.on && k.scan_flags.len() == n && k.own_at.len() == n && k.end.len() == n && k.old.len() == n {
             self.keep_finish_retry_begin(evicted_pages);
-            layout_shift::clear_layout_cand(&mut self.paint.keep.or_insert().scan_flags);
             return;
         }
         if !k.recording {

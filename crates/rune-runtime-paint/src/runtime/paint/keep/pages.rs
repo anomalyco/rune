@@ -183,13 +183,19 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
     }
 
     /// Re-validates Pass 1's `scan_flags` on a same-frame retained fallback retry pass: invalidates
-    /// any pages evicted during Pass 1 and clears `SCAN_CLEAN` strictly on the retried retained
-    /// layer subtree(s) and their ancestors, leaving unrelated clean subtrees reusable.
+    /// any pages evicted during Pass 1, clears `SCAN_CLEAN` strictly on the retried retained layer
+    /// subtree(s), and propagates only those retry-specific invalidations upward so unrelated
+    /// folded-layer owners (whose `!prev[o].keep()` descendants already had `SCAN_CLEAN` stripped
+    /// in `propagate_scan_flags`) stay reusable. Also clears `SCAN_LAYOUT_CAND`, reusing it as a
+    /// zero-allocation scratch bit while propagating.
     #[cold]
     #[inline(never)]
     fn keep_finish_retry_begin(&mut self, evicted_pages: u32) {
+        const RETRY_DIRTY: u8 = SCAN_LAYOUT_CAND;
         let n = self.tree.nodes.len();
         let (present, keep) = (&self.paint.present, self.paint.keep.or_insert());
+        layout_shift::clear_layout_cand(&mut keep.scan_flags);
+        let mut any_dirty = false;
         if evicted_pages != 0 {
             for i in 0..n {
                 if (keep.scan_flags[i] & SCAN_CLEAN) == 0 {
@@ -204,7 +210,8 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
                         evicted_pages,
                     )
                 {
-                    keep.scan_flags[i] &= !SCAN_CLEAN;
+                    keep.scan_flags[i] = (keep.scan_flags[i] & !SCAN_CLEAN) | RETRY_DIRTY;
+                    any_dirty = true;
                 }
             }
         }
@@ -224,16 +231,23 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
                     for f in &mut keep.scan_flags[i..end] {
                         *f &= !SCAN_CLEAN;
                     }
+                    keep.scan_flags[i] |= RETRY_DIRTY;
+                    any_dirty = true;
                 }
             }
         }
-        for i in (0..n).rev() {
-            if (keep.scan_flags[i] & SCAN_CLEAN) == 0
-                && let Some(p) = self.tree.nodes[i].parent()
-            {
-                keep.scan_flags[p] &= !SCAN_CLEAN;
+        if any_dirty {
+            for i in (0..n).rev() {
+                if (keep.scan_flags[i] & RETRY_DIRTY) != 0 {
+                    keep.scan_flags[i] &= !RETRY_DIRTY;
+                    if let Some(p) = self.tree.nodes[i].parent() {
+                        debug_assert!(p < i);
+                        keep.scan_flags[p] = (keep.scan_flags[p] & !SCAN_CLEAN) | RETRY_DIRTY;
+                    }
+                }
             }
         }
+        debug_assert!(keep.scan_flags.iter().all(|&f| (f & RETRY_DIRTY) == 0));
     }
 }
 
