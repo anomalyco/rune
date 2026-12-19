@@ -274,7 +274,8 @@ impl<T: 'static> LocalKey<T> {
         // SAFETY: `bank` belongs exclusively to this thread; the shared reference ends before `f`
         // or `init_slot` runs.
         let existing = unsafe {
-            match (*bank).slots.get(idx) {
+            let inner = &*bank;
+            match inner.slots.get(idx) {
                 Some(Slot::Ready(entry)) => Ok(Some(entry.ptr)),
                 Some(Slot::Initializing | Slot::Destroyed) => Err(AccessError::new()),
                 None | Some(Slot::Uninit) => Ok(None),
