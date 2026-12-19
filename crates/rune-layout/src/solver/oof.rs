@@ -265,10 +265,9 @@ pub(crate) fn begin_oof_pass(
         size: finite_size_non_neg(raw_area.size),
         offset: Point { x: finite_or_zero(raw_area.offset.x), y: finite_or_zero(raw_area.offset.y) },
     };
-    let incoming = out.oof_candidates.take().into_vec();
     let base = solver.store.scratch.oof_list.len() as u32;
     let mut remaining = OofCandidates::new();
-    for cand in incoming {
+    for cand in out.oof_candidates.take() {
         if resolves_here(&cand, is_root, cb_pos, cb_contain) {
             solver.store.scratch.oof_list.push(cand);
         } else {
@@ -521,7 +520,7 @@ pub(crate) fn step_oof_pass(
         let mut nested = c_out.oof_candidates.take();
         if !nested.is_empty() {
             nested.translate(Point { x, y });
-            for nc in nested.into_vec() {
+            for nc in nested {
                 if resolves_here(&nc, state.is_root, state.cb_pos, state.cb_contain) {
                     debug_assert_eq!(solver.store.scratch.oof_list.len() as u32, state.end);
                     solver.store.scratch.oof_list.push(nc);
@@ -539,3 +538,7 @@ pub(crate) fn step_oof_pass(
     solver.store.scratch.oof_list.truncate(state.base as usize);
     StepOutcome::Done(core::mem::take(&mut state.in_flow_out))
 }
+
+#[cfg(test)]
+#[path = "oof_tests.rs"]
+mod tests;
