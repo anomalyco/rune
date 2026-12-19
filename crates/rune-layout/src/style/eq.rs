@@ -58,7 +58,28 @@ fn components_to_track_def(comps: &[GridTemplateComponent]) -> Option<TrackDef> 
             }
         }
     }
-    let mut flat = Vec::new();
+    let repeat_count = |count| match count {
+        RepetitionCount::Count(n) => usize::from(n),
+        RepetitionCount::AutoFit | RepetitionCount::AutoFill => 1,
+    };
+    let mut exact_len = 0usize;
+    for c in comps {
+        match c {
+            GridTemplateComponent::Single(_) => exact_len = exact_len.saturating_add(1),
+            GridTemplateComponent::Repeat(rep) => {
+                exact_len = exact_len
+                    .saturating_add(rep.tracks.len().saturating_mul(repeat_count(rep.count)));
+            }
+        }
+        if exact_len >= MAX_GRID_TRACKS {
+            exact_len = MAX_GRID_TRACKS;
+            break;
+        }
+    }
+    if exact_len == 0 {
+        return None;
+    }
+    let mut flat = Vec::with_capacity(exact_len);
     for c in comps {
         if flat.len() == MAX_GRID_TRACKS {
             break;
@@ -69,11 +90,7 @@ fn components_to_track_def(comps: &[GridTemplateComponent]) -> Option<TrackDef> 
                 if rep.tracks.is_empty() {
                     continue;
                 }
-                let reps = match rep.count {
-                    RepetitionCount::Count(n) => usize::from(n),
-                    RepetitionCount::AutoFit | RepetitionCount::AutoFill => 1,
-                };
-                for _ in 0..reps {
+                for _ in 0..repeat_count(rep.count) {
                     let rem = MAX_GRID_TRACKS - flat.len();
                     if rem == 0 {
                         break;
@@ -84,7 +101,8 @@ fn components_to_track_def(comps: &[GridTemplateComponent]) -> Option<TrackDef> 
             }
         }
     }
-    if flat.is_empty() { None } else { Some(TrackDef::Explicit(flat.into_boxed_slice())) }
+    debug_assert_eq!(flat.len(), exact_len);
+    Some(TrackDef::Explicit(flat.into_boxed_slice()))
 }
 
 #[inline(always)]

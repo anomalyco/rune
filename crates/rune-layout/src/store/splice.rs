@@ -61,11 +61,13 @@ impl LayoutStore {
     ) -> (SlotId, bool) {
         let len = nodes.len();
         debug_assert!(len > 0 && styles.len() == len && child_ends.len() == len);
-        let mut dirty_stack = [0u64; 8];
+        const STACK_DIRTY_WORDS: usize = 32;
+        const STACK_DIRTY_NODES: usize = STACK_DIRTY_WORDS * 64;
+        let mut dirty_stack = [0u64; STACK_DIRTY_WORDS];
         let mut dirty_heap: Vec<u64> =
-            if len > 512 { vec![0u64; len.div_ceil(64)] } else { Vec::new() };
+            if len > STACK_DIRTY_NODES { vec![0u64; len.div_ceil(64)] } else { Vec::new() };
         let dirty_words: &mut [u64] =
-            if len > 512 { &mut dirty_heap } else { &mut dirty_stack };
+            if len > STACK_DIRTY_NODES { &mut dirty_heap } else { &mut dirty_stack };
         let mut m_cursor = measures.len();
         for k in (0..len).rev() {
             let child_mark = self.begin_children();
