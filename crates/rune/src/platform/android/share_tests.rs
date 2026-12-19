@@ -654,168 +654,13 @@ fn page_stack_ids_are_monotonic_across_replacement_hosts_and_ignore_stale_id() {
 }
 
 #[test]
-fn settle_window_rotation_retains_id_buffers_outcome_and_isolates_request_codes() {
-    use std::collections::HashMap;
-
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    enum Outcome {
-        Chosen(&'static str),
-        Dismissed,
-    }
-    struct Session {
-        view: Option<u32>,
-        settling: bool,
-        finished: bool,
-        buffered: Option<Outcome>,
-    }
-    struct Coordinator {
-        sessions: HashMap<u64, Session>,
-        pending_id: Option<u64>,
-        codes: HashMap<i32, u64>,
-        next_offset: i32,
-        delivered: Vec<(u32, u64, Outcome)>,
-    }
-    impl Coordinator {
-        fn new() -> Self {
-            Self {
-                sessions: HashMap::new(),
-                pending_id: None,
-                codes: HashMap::new(),
-                next_offset: 0,
-                delivered: Vec::new(),
-            }
-        }
-        fn launch(&mut self, view: u32, id: u64) -> Option<i32> {
-            if self
-                .sessions
-                .values()
-                .any(|s| !s.finished && s.view == Some(view))
-            {
-                return None;
-            }
-            if self.pending_id.is_some_and(|p| p != id) {
-                return None;
-            }
-            let code = REQUEST_CODE_SHARE + (self.next_offset % REQUEST_CODE_SHARE_COUNT);
-            self.next_offset = (self.next_offset + 1) % REQUEST_CODE_SHARE_COUNT;
-            self.sessions.insert(
-                id,
-                Session {
-                    view: Some(view),
-                    settling: false,
-                    finished: false,
-                    buffered: None,
-                },
-            );
-            self.pending_id = Some(id);
-            self.codes.insert(code, id);
-            Some(code)
-        }
-        fn on_activity_result(&mut self, code: i32) {
-            let Some(id) = self.codes.remove(&code) else {
-                return;
-            };
-            if let Some(s) = self.sessions.get_mut(&id) {
-                if !s.finished {
-                    s.settling = true;
-                }
-            }
-        }
-        fn finish(&mut self, id: u64, outcome: Outcome) {
-            let Some(s) = self.sessions.get_mut(&id) else {
-                return;
-            };
-            if s.finished {
-                return;
-            }
-            s.finished = true;
-            s.settling = false;
-            if let Some(v) = s.view {
-                self.sessions.remove(&id);
-                if self.pending_id == Some(id) {
-                    self.pending_id = None;
-                }
-                self.codes.retain(|_, v_id| *v_id != id);
-                self.delivered.push((v, id, outcome));
-            } else {
-                s.buffered = Some(outcome);
-            }
-        }
-        fn detach(&mut self, view: u32) -> Option<u64> {
-            for s in self.sessions.values_mut() {
-                if s.view == Some(view) {
-                    s.view = None;
-                }
-            }
-            self.pending_id.take()
-        }
-        fn rebind(&mut self, new_view: u32, retained: Option<u64>) {
-            self.pending_id = retained;
-            let Some(id) = retained else { return };
-            if let Some(s) = self.sessions.get_mut(&id) {
-                s.view = Some(new_view);
-                if let Some(outcome) = s.buffered.take() {
-                    self.sessions.remove(&id);
-                    if self.pending_id == Some(id) {
-                        self.pending_id = None;
-                    }
-                    self.delivered.push((new_view, id, outcome));
-                }
-            } else {
-                self.pending_id = None;
-            }
-        }
-    }
-
-    let mut coord = Coordinator::new();
-    // Case A: rotation during 120 ms settle window; chosen broadcast arrives while detached.
-    let c1 = coord.launch(1, 10).unwrap();
-    assert!(coord.launch(1, 11).is_none(), "overlapping launch rejected");
-    coord.on_activity_result(c1);
-    assert_eq!(
-        coord.pending_id,
-        Some(10),
-        "ID retained during settle window"
-    );
-    let retained = coord.detach(1);
-    assert_eq!(retained, Some(10));
-    coord.finish(10, Outcome::Chosen("com.gm/.Compose"));
-    coord.finish(10, Outcome::Dismissed); // settle timeout after chosen is ignored
-    assert!(coord.delivered.is_empty());
-    coord.rebind(2, retained);
-    assert_eq!(coord.pending_id, None);
-    assert_eq!(
-        coord.delivered,
-        [(2, 10, Outcome::Chosen("com.gm/.Compose"))]
-    );
-
-    // Case B: settle timer expires while detached -> buffered Dismissed flushes on rebind.
-    let c2 = coord.launch(2, 12).unwrap();
-    assert_ne!(c2, c1);
-    coord.on_activity_result(c2);
-    let retained2 = coord.detach(2);
-    coord.finish(12, Outcome::Dismissed);
-    coord.rebind(3, retained2);
-    assert_eq!(coord.pending_id, None);
-    assert_eq!(coord.delivered.last(), Some(&(3, 12, Outcome::Dismissed)));
-
-    // Case C: late onActivityResult for old code never arms settle on newer request.
-    let c3 = coord.launch(3, 13).unwrap();
-    coord.finish(13, Outcome::Chosen("com.ex/.A"));
-    let c4 = coord.launch(3, 14).unwrap();
-    assert_ne!(c4, c3);
-    coord.on_activity_result(c3);
-    assert!(!coord.sessions[&14].settling);
-    assert_eq!(coord.pending_id, Some(14));
-}
-
-#[test]
 fn kotlin_and_manifest_share_wiring_matches_rust_contract() {
     let plan_src = include_str!("share/plan.rs");
     let host_jni_src = include_str!("host/jni.rs");
     let activity_src = include_str!("../../../android/src/main/java/dev/rune/RuneActivity.kt");
     let view_src = include_str!("../../../android/src/main/java/dev/rune/RuneView.kt");
     let share_src = include_str!("../../../android/src/main/java/dev/rune/RuneShare.kt");
+    let state_src = include_str!("../../../android/src/main/java/dev/rune/RuneShareState.kt");
     let provider_src = include_str!("../../../android/src/main/java/dev/rune/RuneShareProvider.kt");
     let hello_manifest = include_str!("../../../../../examples/android-hello/AndroidManifest.xml");
     let gallery_manifest =
@@ -829,7 +674,11 @@ fn kotlin_and_manifest_share_wiring_matches_rust_contract() {
     assert!(activity_src.contains("private const val REQUEST_CODE_SHARE: Int = 0x5258"));
     assert!(activity_src.contains("private const val REQUEST_CODE_SHARE_COUNT: Int = 8"));
     assert!(activity_src.contains("pendingShareRequestId"));
-    assert!(activity_src.contains("pendingShareRequestCodes"));
+    assert!(activity_src.contains("shareRequestSlots"));
+    assert!(
+        activity_src.contains("ShareRequestSlots(REQUEST_CODE_SHARE, REQUEST_CODE_SHARE_COUNT)")
+    );
+    assert!(activity_src.contains("runeView.deliverShareBusy(requestId)"));
     assert!(activity_src.contains("runeView.onShare ="));
     assert!(activity_src.contains("runeView.onShareFinished ="));
     assert!(activity_src.contains("runeView.onShareActivityResult(requestId)"));
@@ -839,6 +688,13 @@ fn kotlin_and_manifest_share_wiring_matches_rust_contract() {
         .find("override fun onRequestPermissionsResult(")
         .unwrap();
     assert!(!activity_src[ar_start..ar_start + ar_end].contains("pendingShareRequestId = null"));
+    let cp_start = activity_src
+        .find("private fun clearPendingShareIfMatches(")
+        .unwrap();
+    let cp_end = activity_src[cp_start..]
+        .find("protected open fun launchShare(")
+        .unwrap();
+    assert!(!activity_src[cp_start..cp_start + cp_end].contains("shareRequestSlots.release"));
 
     assert!(view_src.contains("var onShare: ((requestId: Long, intent: Intent) -> Unit)? = null"));
     assert!(view_src.contains("var onShareFinished: ((requestId: Long) -> Unit)? = null"));
@@ -873,11 +729,26 @@ fn kotlin_and_manifest_share_wiring_matches_rust_contract() {
         "ACTION_SEND_MULTIPLE",
         "ClipData.Item(",
         "SETTLE_DELAY_MS",
-        "hasOtherActiveSessionLocked",
+        "ShareSessionTracker<RuneView>()",
     ] {
         assert!(share_src.contains(needle), "RuneShare.kt missing {needle}");
     }
 
+    assert!(
+        !state_src.contains("import android."),
+        "RuneShareState.kt must have zero android.* imports"
+    );
+    for needle in [
+        "class ShareRequestSlots(",
+        "class ShareSessionTracker<V : Any>",
+        "fun allocate(requestId: Long): Int?",
+        "return null",
+    ] {
+        assert!(
+            state_src.contains(needle),
+            "RuneShareState.kt missing {needle}"
+        );
+    }
     for needle in [
         "private object Api33",
         "ComponentInfoFlags.of(0L)",

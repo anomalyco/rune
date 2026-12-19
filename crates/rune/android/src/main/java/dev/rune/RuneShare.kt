@@ -20,13 +20,10 @@ import java.util.HashMap
  * AndroidX-free coordinator for `Tx::share` backed by `Intent.createChooser`, a one-shot
  * `EXTRA_CHOSEN_COMPONENT` broadcast receiver, and [RuneShareProvider] for local files.
  *
- * Sessions are anchored to `applicationContext` and keyed by process-wide monotonic `requestId`s
- * so an active share chooser (including its 120 ms `onActivityResult` settle window) survives
- * `Activity`/`RuneView` recreation across configuration changes: [detachForView] clears the dying
- * view reference and buffers any outcome that arrives in the gap until [rebind] connects the
- * replacement view. A single synchronized lock guarantees each `requestId` is claimed and
- * delivered at most once across broadcast receipt, the settle timer, launch errors, and destroy
- * cancellation, and rejects overlapping launches on the same [RuneView] with [STATUS_BUSY].
+ * Pure session-lifecycle transitions (exclusivity, at-most-once delivery, settle-window survival,
+ * and detach/rebind buffering) live in [ShareSessionTracker]. This object owns only the Android
+ * platform resources (`BroadcastReceiver`, `PendingIntent`, main-looper settle timer) and protects
+ * both with a single synchronized lock.
  */
 internal object RuneShare {
 
@@ -38,28 +35,11 @@ internal object RuneShare {
     private const val SETTLE_DELAY_MS: Long = 120L
     private const val ACTION_PREFIX: String = ".rune.SHARE_CHOSEN."
 
-    private data class BufferedOutcome(
-        val status: Int,
-        val value: String?,
-    )
-
-    private class Session(
-        val requestId: Long,
+    private class AndroidResources(
         val appContext: Context,
-        var view: RuneView?,
-        var receiver: BroadcastReceiver? = null,
-        var pendingIntent: PendingIntent? = null,
-        var settleRunnable: Runnable? = null,
-        var finished: Boolean = false,
-        var buffered: BufferedOutcome? = null,
-    )
-
-    private class DeliveryCleanup(
-        val appContext: Context,
-        val targetView: RuneView?,
         val receiver: BroadcastReceiver?,
         val pendingIntent: PendingIntent?,
-        val settleRunnable: Runnable?,
+        var settleRunnable: Runnable? = null,
     )
 
     /** Isolated API 31+ helper so ART on API 26–30 never verifies `PendingIntent.FLAG_MUTABLE`. */
@@ -84,16 +64,8 @@ internal object RuneShare {
 
     private val lock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val sessions = HashMap<Long, Session>()
-
-    private fun hasOtherActiveSessionLocked(view: RuneView, requestId: Long): Boolean {
-        for (session in sessions.values) {
-            if (!session.finished && session.requestId != requestId && session.view === view) {
-                return true
-            }
-        }
-        return false
-    }
+    private val tracker = ShareSessionTracker<RuneView>()
+    private val resources = HashMap<Long, AndroidResources>()
 
     fun start(
         view: RuneView,
@@ -107,8 +79,7 @@ internal object RuneShare {
         launcher: ((requestId: Long, intent: Intent) -> Unit)?,
         hostActivity: Activity?,
     ) {
-        val alreadyBusy = synchronized(lock) { hasOtherActiveSessionLocked(view, requestId) }
-        if (alreadyBusy) {
+        if (synchronized(lock) { tracker.isBusyFor(view, requestId) }) {
             deliverOnMain(view, requestId, STATUS_BUSY, null)
             return
         }
@@ -213,7 +184,6 @@ internal object RuneShare {
 
         val pkg = appContext.packageName
         val action = pkg + ACTION_PREFIX + RuneShareProvider.randomHexToken()
-        val session = Session(requestId = requestId, appContext = appContext, view = view)
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 val chosen = if (intent != null) extractChosenComponent(intent) else null
@@ -254,17 +224,15 @@ internal object RuneShare {
         if (registered.isNotEmpty()) {
             chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        session.receiver = registeredReceiver
-        session.pendingIntent = pendingIntent
-        val rejectedBusy = synchronized(lock) {
-            if (hasOtherActiveSessionLocked(view, requestId)) {
+        val began = synchronized(lock) {
+            if (tracker.tryBegin(requestId, view)) {
+                resources[requestId] = AndroidResources(appContext, registeredReceiver, pendingIntent)
                 true
             } else {
-                sessions[requestId] = session
                 false
             }
         }
-        if (rejectedBusy) {
+        if (!began) {
             registeredReceiver?.let { r -> runCatching { appContext.unregisterReceiver(r) } }
             pendingIntent?.let { pi -> runCatching { pi.cancel() } }
             deliverOnMain(view, requestId, STATUS_BUSY, null)
@@ -283,25 +251,28 @@ internal object RuneShare {
      * `PendingIntent` broadcasts win before falling back to [STATUS_DISMISSED].
      *
      * Returns `true` when [requestId] matched an active session (still settling or just finished
-     * inline) so callers retain the pending ID until terminal delivery via
-     * [RuneView.onShareFinished], or `false` when no matching active session exists.
+     * inline), or `false` when no matching active session exists.
      */
     fun onActivityResult(requestId: Long): Boolean {
         var settle: Runnable? = null
         var immediateDismiss = false
+        var active = true
         synchronized(lock) {
-            val session = sessions[requestId] ?: return false
-            if (session.finished || session.settleRunnable != null) {
-                return !session.finished
-            }
-            if (session.receiver == null) {
-                immediateDismiss = true
-            } else {
-                val r = Runnable {
-                    finishAndDeliver(requestId, STATUS_DISMISSED, null)
+            when (tracker.onActivityResult(requestId)) {
+                ShareActivityResultAction.IGNORE_DONE -> active = false
+                ShareActivityResultAction.ALREADY_SETTLING -> active = true
+                ShareActivityResultAction.START_SETTLE -> {
+                    val res = resources[requestId]
+                    if (res?.receiver == null) {
+                        immediateDismiss = true
+                    } else {
+                        val r = Runnable {
+                            finishAndDeliver(requestId, STATUS_DISMISSED, null)
+                        }
+                        res.settleRunnable = r
+                        settle = r
+                    }
                 }
-                session.settleRunnable = r
-                settle = r
             }
         }
         if (immediateDismiss) {
@@ -309,12 +280,12 @@ internal object RuneShare {
         } else {
             settle?.let { mainHandler.postDelayed(it, SETTLE_DELAY_MS) }
         }
-        return true
+        return active
     }
 
     /** Completes [requestId] from a host launcher or direct embedder delivery helper. */
     fun complete(view: RuneView, requestId: Long, status: Int, value: String?) {
-        val hasSession = synchronized(lock) { sessions.containsKey(requestId) }
+        val hasSession = synchronized(lock) { tracker.hasPending(requestId) }
         if (hasSession) {
             finishAndDeliver(requestId, status, value)
         } else {
@@ -325,11 +296,7 @@ internal object RuneShare {
     /** Detaches [view] for configuration-change recreation without cancelling active sessions. */
     fun detachForView(view: RuneView) {
         synchronized(lock) {
-            for (session in sessions.values) {
-                if (session.view === view) {
-                    session.view = null
-                }
-            }
+            tracker.detach(view)
         }
     }
 
@@ -338,97 +305,68 @@ internal object RuneShare {
      * outcome immediately. Returns `true` if a session existed for [requestId], `false` otherwise.
      */
     fun rebind(requestId: Long, view: RuneView): Boolean {
-        val buffered: BufferedOutcome? = synchronized(lock) {
-            val session = sessions[requestId] ?: return false
-            session.view = view
-            val pending = session.buffered
-            if (pending != null) {
-                session.buffered = null
-                sessions.remove(requestId)
+        return when (val result = synchronized(lock) { tracker.rebind(requestId, view) }) {
+            is ShareRebindResult.Done -> false
+            is ShareRebindResult.Active -> true
+            is ShareRebindResult.Flush -> {
+                deliverOnMain(
+                    result.delivery.view,
+                    result.delivery.requestId,
+                    result.delivery.outcome.status,
+                    result.delivery.outcome.value,
+                )
+                true
             }
-            pending
         }
-        if (buffered != null) {
-            deliverOnMain(view, requestId, buffered.status, buffered.value)
-        }
-        return true
     }
 
     /** Cancels and delivers [STATUS_DISMISSED] for every session still bound to [view] on destroy. */
     fun cancelForView(view: RuneView) {
-        val ids = synchronized(lock) {
-            val list = ArrayList<Long>()
-            for (session in sessions.values) {
-                if (session.view === view) {
-                    list.add(session.requestId)
-                }
+        val toRelease = ArrayList<AndroidResources>()
+        val deliveries = synchronized(lock) {
+            val list = tracker.cancelForView(view, STATUS_DISMISSED)
+            for (d in list) {
+                resources.remove(d.requestId)?.let { toRelease.add(it) }
             }
             list
         }
-        for (id in ids) {
-            finishAndDeliver(id, STATUS_DISMISSED, null)
+        for (res in toRelease) {
+            releaseResources(res)
+        }
+        for (d in deliveries) {
+            deliverOnMain(d.view, d.requestId, d.outcome.status, d.outcome.value)
         }
     }
 
     /** Releases receivers, `PendingIntent`s, and timers for detached sessions when a parked host dies. */
     fun cancelAllDetached() {
-        val detached = ArrayList<DeliveryCleanup>()
+        val toRelease = ArrayList<AndroidResources>()
         synchronized(lock) {
-            val it = sessions.values.iterator()
-            while (it.hasNext()) {
-                val s = it.next()
-                if (s.view == null) {
-                    it.remove()
-                    detached.add(
-                        DeliveryCleanup(
-                            appContext = s.appContext,
-                            targetView = null,
-                            receiver = s.receiver,
-                            pendingIntent = s.pendingIntent,
-                            settleRunnable = s.settleRunnable,
-                        ),
-                    )
-                }
+            for (id in tracker.removeAllDetached()) {
+                resources.remove(id)?.let { toRelease.add(it) }
             }
         }
-        for (cleanup in detached) {
-            releaseResources(cleanup)
+        for (res in toRelease) {
+            releaseResources(res)
         }
     }
 
     private fun finishAndDeliver(requestId: Long, status: Int, value: String?) {
-        val cleanup: DeliveryCleanup = synchronized(lock) {
-            val session = sessions[requestId] ?: return
-            if (session.finished) return
-            session.finished = true
-            val view = session.view
-            val info = DeliveryCleanup(
-                appContext = session.appContext,
-                targetView = view,
-                receiver = session.receiver,
-                pendingIntent = session.pendingIntent,
-                settleRunnable = session.settleRunnable,
-            )
-            session.receiver = null
-            session.pendingIntent = null
-            session.settleRunnable = null
-            if (view != null) {
-                sessions.remove(requestId)
-            } else {
-                session.buffered = BufferedOutcome(status, value)
-            }
-            info
+        var delivery: ShareDelivery<RuneView>? = null
+        var res: AndroidResources? = null
+        synchronized(lock) {
+            if (!tracker.hasPending(requestId)) return
+            delivery = tracker.finish(requestId, ShareOutcome(status, value))
+            res = resources.remove(requestId)
         }
-        releaseResources(cleanup)
-        cleanup.targetView?.let { target ->
-            deliverOnMain(target, requestId, status, value)
-        }
+        res?.let { releaseResources(it) }
+        delivery?.let { d -> deliverOnMain(d.view, d.requestId, d.outcome.status, d.outcome.value) }
     }
 
-    private fun releaseResources(cleanup: DeliveryCleanup) {
-        cleanup.settleRunnable?.let { mainHandler.removeCallbacks(it) }
-        cleanup.receiver?.let { r -> runCatching { cleanup.appContext.unregisterReceiver(r) } }
-        cleanup.pendingIntent?.let { pi -> runCatching { pi.cancel() } }
+    private fun releaseResources(res: AndroidResources) {
+        res.settleRunnable?.let { mainHandler.removeCallbacks(it) }
+        res.receiver?.let { r -> runCatching { res.appContext.unregisterReceiver(r) } }
+        res.pendingIntent?.let { pi -> runCatching { pi.cancel() } }
     }
 
     private fun extractChosenComponent(intent: Intent): ComponentName? {
