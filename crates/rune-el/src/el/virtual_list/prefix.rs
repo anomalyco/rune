@@ -331,11 +331,6 @@ impl VirtualList {
             let (places, _) = Places::from_keys_deduping(&mut all);
             return places.get(&all, key);
         }
-        for i in self.keys.len()..total {
-            if rows.key_mismatch(state, i, key).is_none() {
-                return Some(i);
-            }
-        }
-        None
+        (self.keys.len()..total).find(|&i| rows.key_mismatch(state, i, key).is_none())
     }
 }
