@@ -48,6 +48,8 @@ pub struct Shared {
     /// The generation windows last heard about.
     pub(super) notified: AtomicU64,
     pub(super) native: Mutex<backend::Native>,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(super) text_tracks: super::text_track::TextTrackSlot,
     pub(super) backend: &'static Backend,
 }
 
@@ -78,6 +80,8 @@ impl Shared {
     /// Tell the app's waker (and, outside a frame, the windows) that the state changed.
     /// Call with no locks held.
     pub(super) fn settle(&self, windows: bool) {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        self.sync_text_tracks();
         let generation = lock(&self.ctl).generation;
         self.waker.tell(generation);
         if self.notified.swap(generation, Ordering::AcqRel) != generation && windows {
@@ -90,6 +94,58 @@ impl Shared {
         wakes.retain(|w| w.strong_count() > 0);
         if !wakes.iter().any(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(wake))) {
             wakes.push(Arc::downgrade(wake));
+        }
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(super) fn text_track_time(&self) -> f64 {
+        let (time, live) = {
+            let c = lock(&self.ctl);
+            (c.time, c.live())
+        };
+        backend::live_time(self, live).unwrap_or(time)
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(super) fn sync_text_tracks(&self) -> bool {
+        if !self.text_tracks.has_active() {
+            return false;
+        }
+        let pos = self.text_track_time();
+        if self.text_tracks.sync_at(pos) {
+            let mut ctl = lock(&self.ctl);
+            ctl.generation = ctl.generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(super) fn clamp_due_for_text_tracks(
+        &self,
+        due: Option<rune_core::time::Instant>,
+        active: bool,
+    ) -> Option<rune_core::time::Instant> {
+        let current_due = due?;
+        if !active || !self.text_tracks.has_active() {
+            return Some(current_due);
+        }
+        let (time, live, playing, rate) = {
+            let c = lock(&self.ctl);
+            (c.time, c.live(), c.playing(), c.rate)
+        };
+        if !playing || !rate.is_finite() || rate <= 0.0 {
+            return Some(current_due);
+        }
+        let pos = super::text_track::sanitize_time(backend::live_time(self, live).unwrap_or(time));
+        let Some(next) = self.text_tracks.next_boundary_after(pos) else {
+            return Some(current_due);
+        };
+        let delta_secs = ((next - pos) / f64::from(rate)).clamp(super::WAKE_MIN, 3600.0);
+        match Duration::try_from_secs_f64(delta_secs).ok().and_then(|d| rune_core::time::now().checked_add(d)) {
+            Some(cue_due) => Some(current_due.min(cue_due)),
+            None => Some(current_due),
         }
     }
 
@@ -144,6 +200,10 @@ impl Shared {
                     Duration::ZERO
                 }
             };
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            if self.sync_text_tracks() {
+                self.settle(false);
+            }
             return Pulled { active: false, generation: lock(&self.ctl).generation, due: None, decode };
         }
         let (active, due, decode) = match clock {
@@ -152,6 +212,11 @@ impl Shared {
                 (active, None, decode)
             }
             Clock::Display(target) => ((self.backend.pull)(self, surface, target), (self.backend.due)(self), Duration::ZERO),
+        };
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let due = {
+            self.sync_text_tracks();
+            self.clamp_due_for_text_tracks(due, active)
         };
         let (pulled, clear_surface) = {
             let mut c = lock(&self.ctl);
