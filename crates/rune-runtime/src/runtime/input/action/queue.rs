@@ -65,7 +65,7 @@ impl RuntimeCore {
         match action {
             Action::WindowFocus(_) => {
                 let root = self.app_root();
-                self.tree.nodes.get(root).is_some() && self.is_node_local_only(root)
+                self.tree.get_node(root).is_some() && self.is_node_local_only(root)
             }
             Action::PointerMove(p, _)
             | Action::PointerLockMotion(p, _)

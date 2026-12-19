@@ -281,7 +281,7 @@ impl RuntimeCore {
         }
         let mut sh = rune_motion::Fx::default();
         for &i in &self.tree.versioned_shape_nodes {
-            if let Some(n) = self.tree.nodes.get(i)
+            if let Some(n) = self.tree.get_node(i)
                 && let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
                 && sb.is_active()
             {

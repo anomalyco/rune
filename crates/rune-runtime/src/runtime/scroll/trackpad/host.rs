@@ -499,7 +499,7 @@ impl RuntimeCore {
             (id, held)
         };
         self.cancel_glide_reveal_for(id);
-        let stick = self.tree.node_index.get(&id).and_then(|&i| self.tree.nodes[i].scroll).is_some_and(|s| s.stick_bottom);
+        let stick = self.tree.node_index.get(&id).and_then(|&i| self.tree.node(i).scroll).is_some_and(|s| s.stick_bottom);
         let allow_rubber = self.allows_rubber_band(id, false);
         let track_hand = self.tracks_hand_scroll_hover();
         self.prepare_host_target(id, false, momentum);

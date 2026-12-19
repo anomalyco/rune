@@ -78,7 +78,7 @@ impl RuntimeCore {
         let candidates: Vec<(usize, crate::el::MagicTapFn)> =
             match self.resolve_magic_tap_start(target) {
                 Some(start) => {
-                    std::iter::successors(Some(start), |&j| self.tree.nodes[j].parent())
+                    std::iter::successors(Some(start), |&j| self.tree.node(j).parent())
                         .take_while(|&j| {
                             self.allowed(j)
                                 && !self.subtree_exiting(j)
@@ -88,7 +88,7 @@ impl RuntimeCore {
                             if self.node_disabled(j) {
                                 return None;
                             }
-                            let handler = self.tree.nodes[j]
+                            let handler = self.tree.node(j)
                                 .handlers
                                 .get()
                                 .and_then(|h| h.on_magic_tap.clone())?;
@@ -108,7 +108,7 @@ impl RuntimeCore {
         let mut handled = false;
         for (idx, handler) in candidates {
             if Tx::took(handler(app.states(), &mut one), &mut one) {
-                log_event!(self, "magic_tap {}", self.tree.nodes[idx].path);
+                log_event!(self, "magic_tap {}", self.tree.node(idx).path);
                 if self.is_node_local_only(idx) {
                     one.local_only = true;
                 }

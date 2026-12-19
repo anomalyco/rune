@@ -243,10 +243,11 @@ impl RuntimeCore {
             .and_then(|_| a11y_hooks::modal_mask(view));
         a11y_hooks::with_accessible_name_lookup(view, |accessible_name| {
             let mut matches = Vec::new();
-            for (i, n) in self.tree.nodes.iter().enumerate() {
-                if scope.is_some_and(|s| !self.tree.is_descendant(i, s)) {
+            for i in self.tree.walk_present() {
+                if scope.is_some_and(|s| !self.tree.contains_descendant(s, i)) {
                     continue;
                 }
+                let n = self.tree.node(i);
                 if self.scene.presented(n.id).is_none()
                     || self.subtree_exiting(i)
                     || self.subtree_unmounted(i)
@@ -482,7 +483,7 @@ impl RuntimeCore {
         let (node_index, target_node, path) = match matched {
             RoleMatch::Node { index, path, .. } => (
                 index,
-                a11y_hooks::element_id(self.tree.nodes[index].id),
+                a11y_hooks::element_id(self.tree.node(index).id),
                 path,
             ),
             RoleMatch::Link {
@@ -492,7 +493,7 @@ impl RuntimeCore {
                 ..
             } => (
                 node_index,
-                a11y_hooks::link_id(self.tree.nodes[node_index].id, link_index),
+                a11y_hooks::link_id(self.tree.node(node_index).id, link_index),
                 path,
             ),
         };
@@ -560,13 +561,13 @@ impl RuntimeCore {
         let matched = self.resolve_unique_by_role(within, role, name)?;
         let target_node = match matched {
             RoleMatch::Node { index, .. } => {
-                a11y_hooks::element_id(self.tree.nodes[index].id)
+                a11y_hooks::element_id(self.tree.node(index).id)
             }
             RoleMatch::Link {
                 node_index,
                 link_index,
                 ..
-            } => a11y_hooks::link_id(self.tree.nodes[node_index].id, link_index),
+            } => a11y_hooks::link_id(self.tree.node(node_index).id, link_index),
         };
         Ok(a11y_hooks::action(
             &mut self.semantic_host(),

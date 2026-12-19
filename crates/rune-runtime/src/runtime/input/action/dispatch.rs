@@ -94,7 +94,7 @@ impl RuntimeCore {
                 else {
                     return false;
                 };
-                let Some(f) = self.tree.nodes[i].handlers.pointer_lock.clone() else {
+                let Some(f) = self.tree.node(i).handlers.pointer_lock.clone() else {
                     return false;
                 };
                 f(app.states(), delta, one);
@@ -158,7 +158,7 @@ impl RuntimeCore {
                     (!inside)
                         .then(|| self.tree.find_path(&path, |_| true))
                         .flatten()
-                        .and_then(|i| self.tree.nodes[i].handlers.on_hover_change.clone())
+                        .and_then(|i| self.tree.node(i).handlers.on_hover_change.clone())
                 };
                 let Some(f) = self
                     .node(&path)
@@ -187,7 +187,7 @@ impl RuntimeCore {
                         self.pointer.discard_pressing_id(id);
                         return false;
                     };
-                    let Some(f) = self.tree.nodes[i].handlers.on_pressing_change.clone() else {
+                    let Some(f) = self.tree.node(i).handlers.on_pressing_change.clone() else {
                         self.pointer.discard_pressing_id(id);
                         return false;
                     };
@@ -288,7 +288,7 @@ impl RuntimeCore {
                 else {
                     return false;
                 };
-                let Some(f) = self.tree.nodes[i]
+                let Some(f) = self.tree.node(i)
                     .handlers
                     .get()
                     .and_then(|h| h.matching_modified_press(mods, self.kbd.key_platform))
@@ -307,7 +307,7 @@ impl RuntimeCore {
                 let Some(i) = self.live_index(&path).filter(|&i| self.allowed(i)) else {
                     return false;
                 };
-                let Some(f) = self.tree.nodes[i].handlers.on_any_press.clone() else {
+                let Some(f) = self.tree.node(i).handlers.on_any_press.clone() else {
                     return false;
                 };
                 log_event!(self, "any press {path}");
@@ -342,11 +342,11 @@ impl RuntimeCore {
             Action::SecondaryPress(path, point, clicks) => {
                 let Some(i) = self
                     .node_index(&path)
-                    .filter(|&i| !self.is_exiting(self.tree.nodes[i].id) && !self.node_disabled(i))
+                    .filter(|&i| !self.is_exiting(self.tree.node(i).id) && !self.node_disabled(i))
                 else {
                     return false;
                 };
-                if let Some(f) = self.tree.nodes[i].handlers.on_secondary_press.clone() {
+                if let Some(f) = self.tree.node(i).handlers.on_secondary_press.clone() {
                     log_event!(self, "secondary press {path}");
                     one.press_clicks = clicks;
                     f(app.states(), point, one);

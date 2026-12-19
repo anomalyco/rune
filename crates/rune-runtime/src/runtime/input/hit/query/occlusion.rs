@@ -50,10 +50,10 @@ impl RuntimeCore {
             return (0..self.tree.nodes.len()).any(|j| {
                 in_own(j)
                     && !self.subtree_exiting(j)
-                    && (j == layer.index || self.tree.nodes[j].above.is_some()
-                        || self.tree.nodes[j].is_portal_surface()
-                        || self.tree.nodes[j].handlers.get().is_some_and(crate::el::Handlers::takes_hit)
-                        || self.tree.nodes[j].focus.get().is_some_and(|f| f.enabled))
+                    && (j == layer.index || self.tree.node(j).above.is_some()
+                        || self.tree.node(j).is_portal_surface()
+                        || self.tree.node(j).handlers.get().is_some_and(crate::el::Handlers::takes_hit)
+                        || self.tree.node(j).focus.get().is_some_and(|f| f.enabled))
                     && self.authored_opaque(j)
                     && self.node_contains(j, x, y)
             });
@@ -117,7 +117,7 @@ impl RuntimeCore {
         if !fresh_scope {
             return (0..self.tree.nodes.len()).any(|j| {
                 host_nodes.get(j).copied().unwrap_or(false)
-                    && !self.subtree_exiting(j) && !self.tree.nodes[j].above.as_ref().is_some_and(|a| a.backdrop)
+                    && !self.subtree_exiting(j) && !self.tree.node(j).above.as_ref().is_some_and(|a| a.backdrop)
                     && self.authored_opaque(j)
                     && self.node_contains(j, x, y)
             });
@@ -178,7 +178,7 @@ impl RuntimeCore {
             scope.exempt_surface_nodes.iter().copied().any(check)
         } else {
             (0..self.tree.nodes.len()).any(|j| {
-                check(j) && crate::runtime::input::focus::is_modal_exempt_surface(&self.tree.nodes[j])
+                check(j) && crate::runtime::input::focus::is_modal_exempt_surface(self.tree.node(j))
             })
         }
     }
@@ -250,7 +250,7 @@ impl RuntimeCore {
             return indices.above_overlays[start..].iter().copied().any(covers);
         }
         (i + 1..self.tree.nodes.len()).any(|j| {
-            self.tree.nodes[j].above.as_ref().is_some_and(|a| !a.backdrop) && covers(j)
+            self.tree.node(j).above.as_ref().is_some_and(|a| !a.backdrop) && covers(j)
         })
     }
 

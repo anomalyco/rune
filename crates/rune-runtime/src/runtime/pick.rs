@@ -54,7 +54,7 @@ impl RuntimeCore {
                 (self.paint.drawn.get(i).is_some()
                     && !self.subtree_exiting(i)
                     && self.allowed(i)
-                    && scope.is_none_or(|scope| self.tree.is_descendant(i, scope)))
+                    && scope.is_none_or(|scope| self.tree.contains_descendant(scope, i)))
                     .then_some(i)
             };
             match (pick.interactive, pick.drop_targets) {
@@ -70,14 +70,13 @@ impl RuntimeCore {
         } else if let Some(hit) = self.pick_top_in_grid(x, y, pick.transparent, scope) {
             return hit.map(|p| self.picked_fast(p, x, y));
         } else {
-            let n = self.tree.nodes.len();
             let order = self.paint.layer_paint_order();
-            let at = |k: usize| if order.is_empty() { k } else { order[k] as usize };
-            let count = if order.is_empty() { n } else { order.len() };
-            (0..count).rev().map(at).find(|&i| {
-                scope.is_none_or(|scope| self.tree.is_descendant(i, scope))
-                    && self.pickable(i, x, y, pick)
-            })
+            let ok = |i: usize| scope.is_none_or(|s| self.tree.contains_descendant(s, i)) && self.pickable(i, x, y, pick);
+            if order.is_empty() {
+                crate::runtime::input::find_rev_present_safe(&self.tree, ok)
+            } else {
+                order.iter().rev().map(|&k| k as usize).find(|&i| ok(i))
+            }
         };
         hit.map(|i| self.picked(i, x, y))
     }
@@ -121,7 +120,7 @@ impl RuntimeCore {
                 (self.paint.drawn.get(i).is_some()
                     && !self.subtree_exiting(i)
                     && self.allowed(i)
-                    && scope.is_none_or(|scope| self.tree.is_descendant(i, scope)))
+                    && scope.is_none_or(|scope| self.tree.contains_descendant(scope, i)))
                     .then_some(i)
             };
             self.collect_hits_at(
@@ -133,16 +132,16 @@ impl RuntimeCore {
                 &mut indices,
             );
         } else if !self.collect_pick_in_grid(x, y, pick.transparent, scope, &mut indices) {
-            let n = self.tree.nodes.len();
             let order = self.paint.layer_paint_order();
-            let at = |k: usize| if order.is_empty() { k } else { order[k] as usize };
-            let count = if order.is_empty() { n } else { order.len() };
-            for i in (0..count).rev().map(at) {
-                if scope.is_none_or(|scope| self.tree.is_descendant(i, scope))
-                    && self.pickable(i, x, y, pick)
-                {
+            let mut push = |i: usize| {
+                if scope.is_none_or(|s| self.tree.contains_descendant(s, i)) && self.pickable(i, x, y, pick) {
                     indices.push(i);
                 }
+            };
+            if order.is_empty() {
+                let _ = crate::runtime::input::for_each_rev_present_safe(&self.tree, |i| { push(i); std::ops::ControlFlow::<()>::Continue(()) });
+            } else {
+                for &k in order.iter().rev() { push(k as usize); }
             }
         }
         indices.into_iter().map(|i| self.picked(i, x, y)).collect()
@@ -166,7 +165,7 @@ impl RuntimeCore {
             if self.paint.drawn.get(i).is_none() || self.subtree_exiting(i) || !self.allowed(i) {
                 return false;
             }
-            let id = self.tree.nodes[i].id;
+            let id = self.tree.node(i).id;
             let in_hits = pick.interactive && self.node_in_hits_at(id, x, y);
             let in_drops = pick.drop_targets && self.node_in_drop_hits_at(id, x, y);
             return in_hits || in_drops;
@@ -186,7 +185,7 @@ impl RuntimeCore {
             } else {
                 self.data_path(p.node_idx)
             };
-            let n = &self.tree.nodes[p.node_idx];
+            let n = self.tree.node(p.node_idx);
             return Picked {
                 path: n.path.clone(),
                 key: n.key.clone(),
@@ -200,7 +199,7 @@ impl RuntimeCore {
 
     fn picked(&self, i: usize, x: f32, y: f32) -> Picked {
         let rect = self.offset_xywh_for_presented(i, self.paint.drawn.get(i).copied().unwrap_or_else(|| self.target_rect_in_window(i)));
-        let data = if (i < self.commit.memo.present_len && self.knows_no_el_data())
+        let data = if (self.tree.is_present(i) && self.knows_no_el_data())
             || self.hit.pick_grid_knows_no_data(self.tree.nodes_gen())
         {
             Vec::new()
@@ -208,8 +207,8 @@ impl RuntimeCore {
             self.data_path(i)
         };
         Picked {
-            path: self.tree.nodes[i].path.clone(),
-            key: self.tree.nodes[i].key.clone(),
+            path: self.tree.node(i).path.clone(),
+            key: self.tree.node(i).key.clone(),
             rect,
             local: self.to_local(i, x, y),
             data,
@@ -221,7 +220,7 @@ impl RuntimeCore {
         let mut data = Vec::new();
         let mut at = Some(i);
         while let Some(j) = at {
-            let n = &self.tree.nodes[j];
+            let n = self.tree.node(j);
             if let Some(c) = n.cold.get() && !c.data.is_empty() {
                 data.extend_from_slice(&c.data);
             }
@@ -313,7 +312,7 @@ impl RuntimeCore {
     }
 
     fn node_visually_contains(&self, i: usize, x: f32, y: f32) -> bool {
-        !self.tree.nodes[i].focus.hover_below
+        !self.tree.node(i).focus.hover_below
             && self.paint.drawn.get(i).is_some()
             && self.paint.inh_scratch.get(i).is_some_and(|h| h.opacity > 0.001)
             && self.allowed(i)
@@ -325,8 +324,8 @@ impl RuntimeCore {
     fn hovered_link_at(&self, i: usize, x: f32, y: f32) -> Option<(String, String)> {
         if self.node_disabled(i) { return None; }
         let k = self.link_at(i, x, y)?;
-        let id = self.tree.nodes[i].text_spec()?.cold.links.get(k)?.id.clone();
-        Some((self.tree.nodes[i].path.to_string(), id))
+        let id = self.tree.node(i).text_spec()?.cold.links.get(k)?.id.clone();
+        Some((self.tree.node(i).path.to_string(), id))
     }
 
     fn push_hover_leaf(paths: &mut Vec<String>, path: &str) {
@@ -336,12 +335,13 @@ impl RuntimeCore {
     }
 
     fn push_hover_leaf_index(&self, leaves: &mut Vec<usize>, j: usize) {
-        let path = self.tree.nodes[j].path.as_str();
-        if leaves.iter().any(|&k| super::hover::holds(path, &self.tree.nodes[k].path)) { return; }
-        leaves.retain(|&k| !super::hover::holds(&self.tree.nodes[k].path, path));
+        let path = self.tree.node(j).path.as_str();
+        if leaves.iter().any(|&k| super::hover::holds(path, &self.tree.node(k).path)) { return; }
+        leaves.retain(|&k| !super::hover::holds(&self.tree.node(k).path, path));
         leaves.push(j);
     }
 
+    // EG2-PR7A: tests swap `tree.nodes` without `sync_topo()`; already falls back to `node_holds`.
     fn ensure_hover_tree_index(&self, scratch: &mut HoverPickScratch) {
         let nodes = &self.tree.nodes;
         let present_len = self.commit.memo.present_len.min(nodes.len());
@@ -428,7 +428,7 @@ impl RuntimeCore {
     fn finish_keyed_matches(&self, scratch: &mut HoverPickScratch, paths: &mut Vec<String>) {
         if scratch.found.is_empty() { return; }
         if scratch.found.len() == 1 {
-            paths.push(self.tree.nodes[scratch.found[0]].path.to_string());
+            paths.push(self.tree.node(scratch.found[0]).path.to_string());
             scratch.found.clear();
             return;
         }
@@ -464,7 +464,7 @@ impl RuntimeCore {
         for &j in &scratch.found {
             self.push_hover_leaf_index(&mut scratch.leaves, j);
         }
-        paths.extend(scratch.leaves.drain(..).map(|j| self.tree.nodes[j].path.to_string()));
+        paths.extend(scratch.leaves.drain(..).map(|j| self.tree.node(j).path.to_string()));
         scratch.found.clear();
     }
 
@@ -534,20 +534,20 @@ impl RuntimeCore {
                 link = self.hovered_link_at(cap_i, x, y);
                 self.collect_keyed_descendants(cap_i, x, y, &mut paths);
                 if paths.is_empty() {
-                    paths.push(self.tree.nodes[cap_i].path.to_string());
+                    paths.push(self.tree.node(cap_i).path.to_string());
                 }
-            } else if let Some(a) = std::iter::successors(self.tree.nodes[cap_i].parent(), |&p| self.tree.nodes[p].parent())
+            } else if let Some(a) = std::iter::successors(self.tree.node(cap_i).parent(), |&p| self.tree.node(p).parent())
                 .find(|&a| self.node_visually_contains(a, x, y))
-                && crate::el::innermost_hover_key(&self.tree.nodes[a].path).is_some()
+                && crate::el::innermost_hover_key(&self.tree.node(a).path).is_some()
             {
-                paths.push(self.tree.nodes[a].path.to_string());
+                paths.push(self.tree.node(a).path.to_string());
             }
         } else if let Some(t) = self.top_hover_hit(x, y) {
             hit = true;
             link = self.hovered_link_at(t, x, y);
             self.collect_keyed_descendants(t, x, y, &mut paths);
             if paths.is_empty() {
-                paths.push(self.tree.nodes[t].path.to_string());
+                paths.push(self.tree.node(t).path.to_string());
             }
         } else {
             with_hover_pick_scratch(|scratch| {
@@ -573,11 +573,11 @@ impl RuntimeCore {
                     scratch.leaves.clear();
                     for rev in (0..count).rev() {
                         let i = if order.is_empty() { rev } else { order[rev] as usize };
-                        if self.tree.nodes[i].key.is_some() && self.node_visually_contains(i, x, y) {
+                        if self.tree.node(i).key.is_some() && self.node_visually_contains(i, x, y) {
                             self.push_hover_leaf_index(&mut scratch.leaves, i);
                         }
                     }
-                    paths.extend(scratch.leaves.drain(..).map(|j| self.tree.nodes[j].path.to_string()));
+                    paths.extend(scratch.leaves.drain(..).map(|j| self.tree.node(j).path.to_string()));
                 }
             });
         }

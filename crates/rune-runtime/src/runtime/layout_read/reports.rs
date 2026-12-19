@@ -226,7 +226,7 @@ impl RuntimeCore {
         if !rect_moved && !scale_changed { return (Some(old.unwrap_or((drawn, laid, scale))), false); }
         let external = rect_moved && old.is_some_and(|(_, l, _)| !moved(Some(l), Some(laid)));
         if quiet && !external { return (Some((drawn, laid, scale)), false); }
-        let path = self.tree.nodes[i].path.clone();
+        let path = self.tree.node(i).path.clone();
         self.frame
             .queue
             .retain(|a| !matches!(a, Action::DrawnLayout(p, ..) if *p == path));
@@ -254,8 +254,7 @@ impl RuntimeCore {
         let nodes_gen = self.tree.nodes_gen();
         let retained_splices = self.commit.retained.stats.splices;
         let same_topo_rebuilds = self.tree.report_gates.same_topo_rebuilds;
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
-        let no_exiting = self.scene.exiting().is_empty() && self.tree.nodes.len() == present_len;
+        let no_exiting = self.scene.exiting().is_empty() && self.tree.exiting_slots().is_empty();
         let live_layout_gen = self.frame.live_layout_gen;
         let quiet = !self.layout_feedback_open();
         let scale = self.env.scale.to_bits();
@@ -310,7 +309,7 @@ impl RuntimeCore {
                     continue;
                 }
                 entries[k].rect = cur_rect;
-                let id = self.tree.nodes[i].id;
+                let id = self.tree.node(i).id;
                 let old = self.commit.drawn_fired_get(id);
                 let (next, springing) = self.eval_drawn_observer(i, scale, quiet, old, &mut spring_memo, &mut spring_touched, &mut queued);
                 entries[k].springing = springing;
@@ -339,7 +338,7 @@ impl RuntimeCore {
         let (last, mut fired) = self.commit.take_drawn_fired();
         for &i in &observers.on_drawn_layout {
             let cur_rect = self.paint.drawn.get(i).map(|r| r.map(f32::to_bits));
-            let id = self.tree.nodes[i].id;
+            let id = self.tree.node(i).id;
             let old = last.get(&id).copied();
             let (next, springing) = self.eval_drawn_observer(i, scale, quiet, old, &mut spring_memo, &mut spring_touched, &mut queued);
             if let Some(val) = next {
@@ -385,7 +384,7 @@ impl RuntimeCore {
         }
         let mut wrote = false;
         for &i in &lists.drawn_rect {
-            let Some(h) = self.tree.nodes[i].handlers.get() else {
+            let Some(h) = self.tree.node(i).handlers.get() else {
                 continue;
             };
             let Some(live) = h.drawn_rect.as_ref() else {
@@ -408,7 +407,7 @@ impl RuntimeCore {
             let Some(rect) = self.reveal_caret_of_node(i) else {
                 continue;
             };
-            if let Some(live) = self.tree.nodes[i]
+            if let Some(live) = self.tree.node(i)
                 .handlers
                 .get()
                 .and_then(|h| h.reveal_caret.as_ref())
@@ -422,7 +421,7 @@ impl RuntimeCore {
     #[inline]
     fn node_self_springing(&self, p: usize) -> bool {
         let store = self.scene.store();
-        let id = self.tree.nodes[p].id;
+        let id = self.tree.node(p).id;
         store.is_animating(id, prop::FRAME)
             || store.is_animating(id, prop::TRAVEL)
             || store.is_animating(id, prop::PRESENCE)
@@ -457,7 +456,7 @@ impl RuntimeCore {
         memo: &mut Vec<u8>,
         touched: &mut Vec<u32>,
     ) -> bool {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if !self.motion.flights().is_empty()
             && self
                 .motion
@@ -490,7 +489,7 @@ impl RuntimeCore {
 
     /// Whether a spring is moving node `i`'s drawn rect: its own, its anchor's, or an ancestor's.
     #[doc(hidden)] pub fn rect_springing(&self, i: usize) -> bool {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         self.motion
             .flights()
             .iter()
@@ -518,7 +517,7 @@ impl RuntimeCore {
         let [x, y, w, h] = self.laid_out(&self.tree.nodes, i);
         let r = [x * k + ox, y * k + oy, w * k, h * k];
         let scale_changed = !screen && old.is_some_and(|(_, s)| s != scale);
-        let rect_changed = if !screen && self.tree.nodes[i].handlers.on_layout_exact {
+        let rect_changed = if !screen && self.tree.node(i).handlers.on_layout_exact {
             old.is_none_or(|(prev, _)| {
                 prev.into_iter().zip(r).any(|(a, b)| (a - b).abs() > 0.0)
             })
@@ -526,7 +525,7 @@ impl RuntimeCore {
             moved(old.map(|(r, _)| r), Some(r))
         };
         if !quiet && (rect_changed || scale_changed) {
-            let path = self.tree.nodes[i].path.clone();
+            let path = self.tree.node(i).path.clone();
             *queued = true;
             if screen {
                 // Several moves between frames (a window drag) deliver only the latest.
@@ -629,8 +628,7 @@ impl RuntimeCore {
         let nodes_gen = self.tree.nodes_gen();
         let retained_splices = self.commit.retained.stats.splices;
         let same_topo_rebuilds = self.tree.report_gates.same_topo_rebuilds;
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
-        let no_exiting = self.scene.exiting().is_empty() && self.tree.nodes.len() == present_len;
+        let no_exiting = self.scene.exiting().is_empty() && self.tree.exiting_slots().is_empty();
         let live_layout_gen = self.frame.live_layout_gen;
         let origin_bits = (ox.to_bits(), oy.to_bits());
         let zoom_bits = k.to_bits();
@@ -693,7 +691,7 @@ impl RuntimeCore {
                     if !affected {
                         continue;
                     }
-                    let id = self.tree.nodes[i].id;
+                    let id = self.tree.node(i).id;
                     let old = self.commit.layout_fired_get(screen, id);
                     match self.eval_layout_observer(i, screen, quiet, ox, oy, k, scale, old, &mut queued) {
                         Some(val) => self.commit.layout_fired_insert(screen, id, val),
@@ -741,7 +739,7 @@ impl RuntimeCore {
                     && if same_topo_ok {
                         Self::same_topo_layout_ancestors_ok(&self.tree.nodes, &self.scroll.scrolls, observers, gate, self.tree.has_sticky, !self.commit.virtuals.is_empty())
                     } else {
-                        !self.tree.has_above || observers.iter().all(|&i| std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).all(|p| self.tree.nodes[p].above.is_none()))
+                        !self.tree.has_above || observers.iter().all(|&i| std::iter::successors(Some(i), |&p| self.tree.node(p).parent()).all(|p| self.tree.node(p).above.is_none()))
                     };
                 let keep_meta = same_topo_ok
                     || (gate.meta_nodes_gen == gate.nodes_gen && {
@@ -767,7 +765,7 @@ impl RuntimeCore {
         let (last, mut fired) = self.commit.take_layout_fired(screen);
         let mut queued = false;
         for &i in observers {
-            let id = self.tree.nodes[i].id;
+            let id = self.tree.node(i).id;
             let old = last.get(&id).copied();
             if let Some(val) = self.eval_layout_observer(i, screen, quiet, ox, oy, k, scale, old, &mut queued) {
                 fired.insert(id, val);

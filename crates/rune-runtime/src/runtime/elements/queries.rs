@@ -93,9 +93,9 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn live_named(&self, scope: Option<&str>, key: &str) -> Option<usize> {
         if key.is_empty() { return None; }
         let has_slash = key.contains('/');
-        (0..self.tree.nodes.len()).find(|&i| {
+        self.tree.walk_present().find(|&i| {
             self.live_node_matches(i, key, has_slash)
-                && self.tree.nodes[i].parent().is_none_or(|p| in_scope(&self.tree.nodes[p].path, scope))
+                && self.tree.node(i).parent().is_none_or(|p| in_scope(&self.tree.node(p).path, scope))
         })
     }
 
@@ -103,7 +103,7 @@ impl RuntimeCore {
     /// path, or keyed-ancestor suffix such as `slider/knob`), or a `/`-separated path suffix
     /// when `has_slash` (its caller's `key.contains('/')`).
     #[doc(hidden)] pub fn live_node_matches(&self, i: usize, key: &str, has_slash: bool) -> bool {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let matched = n.named(key)
             || (has_slash && (n.path.strip_suffix(key).is_some_and(|head| head.ends_with('/')) || element_path::keyed_suffix_matches(&n.path, key)));
         matched && !self.subtree_exiting(i) && !self.subtree_unmounted(i)
@@ -136,7 +136,7 @@ impl RuntimeCore {
             return Ok((r[0] + r[2] * 0.5, r[1] + r[3] * 0.5));
         }
         let edges = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
-        let clip = self.presented_clip_for(i, self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| self.paint.inh_clip_of(h)).map(|v| v / self.env.scale), false);
+        let clip = self.presented_clip_for(i, self.tree.node(i).parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| self.paint.inh_clip_of(h)).map(|v| v / self.env.scale), false);
         let window = [0.0, 0.0, self.viewport.0, self.viewport.1];
         let shown = intersect(intersect(edges, clip), window);
         // An element with no width or height of its own (an anchor) is shown when its line is.
@@ -163,10 +163,10 @@ impl RuntimeCore {
             };
             return self.click_point_in_node(key, i, r);
         }
-        let inline = (0..self.tree.nodes.len())
+        let inline = self.tree.walk_present()
             .filter(|&i| !self.subtree_exiting(i) && !self.subtree_unmounted(i))
             .find_map(|i| {
-                let k = self.tree.nodes[i].text()?.cold.links.iter().position(|l| l.id == key)?;
+                let k = self.tree.node(i).text()?.cold.links.iter().position(|l| l.id == key)?;
                 let (_, b) = self.link_boxes_for(i, k, self.drawn_box(i)).into_iter().next()?;
                 Some((i, b))
             })
@@ -182,7 +182,7 @@ impl RuntimeCore {
             return Err(ClickError::ZeroSize { key: key.to_owned(), rect: r });
         }
         let edges = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
-        let clip = self.presented_clip_for(i, self.screen_clip_of_parent(self.tree.nodes[i].parent()).map(|v| v / self.env.scale), false);
+        let clip = self.presented_clip_for(i, self.screen_clip_of_parent(self.tree.node(i).parent()).map(|v| v / self.env.scale), false);
         let window = [0.0, 0.0, self.viewport.0, self.viewport.1];
         let within = intersect(clip, window);
         let shown = intersect(edges, within);
@@ -213,7 +213,8 @@ impl RuntimeCore {
     /// `self.scene` (exiting or not; unmounted nodes awaiting `prune_exited` are skipped so
     /// [`Self::presented`] and [`Self::presented_pose`] agree with [`Self::elements`] and paint).
     #[doc(hidden)] pub fn presented_index(&self, selector: &str) -> Option<usize> {
-        self.tree.nodes.iter().enumerate().position(|(i, n)| {
+        self.tree.walk_present().chain(self.tree.exiting_slots()).find(|&i| {
+            let n = self.tree.node(i);
             n.named(selector)
                 && self.scene.presented(n.id).is_some()
                 && !self.subtree_unmounted(i)
@@ -233,8 +234,8 @@ impl RuntimeCore {
     /// without building the inspection list.
     pub fn presented_focus_key(&self) -> Option<&str> {
         let path = self.kbd.focus.path()?;
-        let i = self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.scene.presented(self.tree.nodes[i].id).is_some())?;
-        let n = &self.tree.nodes[i];
+        let i = self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.scene.presented(self.tree.node(i).id).is_some())?;
+        let n = self.tree.node(i);
         if let Some(spec) = n.text().filter(|t| !t.cold.links.is_empty()) {
             if let Some(k) = self.edit.link_focus()
                 && let Some(link) = spec.cold.links.get(k)
@@ -256,7 +257,7 @@ impl RuntimeCore {
     pub fn text_offset_at(&self, key: &str, x: f32, y: f32) -> Option<usize> {
         if !x.is_finite() || !y.is_finite() { return None; }
         let i = self.live_named(None, key)?;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.is_secure() { return None; }
         if let Some(inp) = n.input.as_deref() {
             return self.input_hit_at(i, &inp.edit, x, y, inp.single_line).map(|h| h.caret);
@@ -286,24 +287,23 @@ impl RuntimeCore {
         if self.subtree_exiting(root) || self.subtree_unmounted(root) {
             return None;
         }
-        if std::iter::successors(Some(root), |&p| self.tree.nodes[p].parent())
-            .any(|k| self.tree.nodes[k].is_secure())
+        if std::iter::successors(Some(root), |&p| self.tree.node(p).parent())
+            .any(|k| self.tree.node(k).is_secure())
         {
             return None;
         }
-        let nodes = &self.tree.nodes;
-        let end = reveal_subtree_end(nodes, root);
+        let root_present = self.tree.is_present(root);
         let mut any_reveal = false;
         let mut first_reveal: Option<(usize, usize)> = None;
         let mut last_visible_reveal: Option<(usize, usize)> = None;
         let mut first_any: Option<(usize, usize)> = None;
         let mut last_visible_any: Option<(usize, usize)> = None;
 
-        let mut j = root;
-        while j < end {
-            let n = &nodes[j];
-            if j > root && (self.subtree_exiting(j) || n.is_secure()) {
-                j = reveal_subtree_end(nodes, j);
+        let mut cur = self.tree.walk_preorder_skip(root);
+        while let Some(j) = cur.next() {
+            let n = self.tree.node(j);
+            if j != root && ((root_present && self.tree.is_exiting(j)) || self.subtree_exiting(j) || n.is_secure()) {
+                cur.skip_subtree(j);
                 continue;
             }
             if let Some(spec) = n.text()
@@ -341,7 +341,6 @@ impl RuntimeCore {
                     }
                 }
             }
-            j += 1;
         }
         let (target, byte) = if any_reveal {
             last_visible_reveal.or(first_reveal)?
@@ -362,7 +361,7 @@ impl RuntimeCore {
         byte: usize,
         affinity: crate::text::Affinity,
     ) -> Option<[f32; 4]> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let spec = n.text()?;
         let valid_drawn = self.tree.built
             && self.paint.drawn.get(i).is_some_and(|d| d[2] > 0.0 || d[3] > 0.0);
@@ -426,7 +425,7 @@ impl RuntimeCore {
     fn live_virtual_with_scroll_offset(&self, key: &str) -> Option<(&crate::el::virtual_list::VirtualList, f64)> {
         if self.commit.virtuals.is_empty() { return None; }
         let i = self.live_named(None, key)?;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if !n.virtual_list() { return None; }
         let v = self.commit.virtuals.get(n.path.as_str())?;
         let scroll_offset = self.tree.id_of_path(&v.scroll_path)
@@ -452,13 +451,4 @@ impl RuntimeCore {
         };
         v.scroll_anchors_wide(scroll_offset, limit)
     }
-}
-
-#[inline]
-fn reveal_subtree_end(nodes: &[Node], root: usize) -> usize {
-    let mut end = root + 1;
-    while end < nodes.len() && nodes[end].parent().is_some_and(|p| p >= root) {
-        end += 1;
-    }
-    end
 }

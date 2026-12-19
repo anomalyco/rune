@@ -11,10 +11,10 @@ impl RuntimeCore {
         let Some(i) = self.live(path) else {
             return false;
         };
-        self.tree.nodes[i].input.is_none()
+        self.tree.node(i).input.is_none()
             && !self.commit.virtual_inputs.contains_key(path)
             && ancestor_indices(&self.tree.nodes, Some(i)).any(|j| {
-                self.tree.nodes[j]
+                self.tree.node(j)
                     .handlers
                     .get()
                     .is_some_and(|h| h.modal.is_some())
@@ -33,7 +33,7 @@ impl RuntimeCore {
     /// focused node, if any.
     fn focused_native_view_id(&self) -> Option<crate::NativeViewId> {
         let i = self.focused_index()?;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.inert() || n.focus.disabled || n.focus.opt_out {
             return None;
         }
@@ -50,9 +50,9 @@ impl RuntimeCore {
     }
 
     fn find_live_native_view_node(&self, view: crate::NativeViewId) -> Option<usize> {
-        (0..self.tree.nodes.len()).rev().find(|&i| {
+        crate::runtime::input::find_rev_present_safe(&self.tree, |i| {
             self.can_focus(i)
-                && self.tree.nodes[i]
+                && self.tree.node(i)
                     .native_view
                     .as_ref()
                     .is_some_and(|nv| nv.view_id() == view && nv.takes_tab_focus())
@@ -127,7 +127,7 @@ impl RuntimeCore {
                         self.kbd.native_view_focus.request_reclaim(Some(view));
                         continue;
                     };
-                    let path = self.tree.nodes[idx].path.clone();
+                    let path = self.tree.node(idx).path.clone();
                     let already = self.kbd.focus.is(&path) && !self.kbd.focus.keyboard();
                     self.kbd.native_view_focus.on_clicked_in(view);
                     if !already {
@@ -180,9 +180,10 @@ impl RuntimeCore {
         if self.has_focus() {
             return false;
         }
-        let Some(path) = (0..self.tree.nodes.len())
-            .find(|&i| self.tree.nodes[i].focus.autofocus && self.can_focus(i))
-            .map(|i| self.tree.nodes[i].path.to_string())
+        let Some(path) = self.tree
+            .walk_present()
+            .find(|&i| self.tree.node(i).focus.autofocus && self.can_focus(i))
+            .map(|i| self.tree.node(i).path.to_string())
         else {
             return false;
         };
@@ -257,9 +258,9 @@ impl RuntimeCore {
             link_focus::LinkFocusEntry::None => {}
             link_focus::LinkFocusEntry::Enter { backward } => {
                 if let Some(i) = self.focused_index()
-                    && self.tree.nodes[i].input.is_none()
+                    && self.tree.node(i).input.is_none()
                 {
-                    self.edit.enter_links(&self.tree.nodes[i], backward);
+                    self.edit.enter_links(self.tree.node(i), backward);
                 }
             }
             link_focus::LinkFocusEntry::Index(k) => self.edit.set_link_focus(k),
@@ -610,7 +611,7 @@ impl RuntimeCore {
         };
         if let Some(inputs) = known_inputs {
             for &i in inputs {
-                visit_node(&mut self.tree.nodes[i]);
+                visit_node(self.tree.node_mut(i));
             }
         } else if self
             .tree
@@ -672,10 +673,10 @@ impl RuntimeCore {
                     self.on_focus_moved_keymap();
                     if let Some(fi) = self.focused_index()
                         && let Some(gi) = self.focus_group(fi)
-                        && self.tree.nodes[gi].focus_extra().is_some_and(|f| f.group_memory)
+                        && self.tree.node(gi).focus_extra().is_some_and(|f| f.group_memory)
                     {
-                        let gp = self.tree.nodes[gi].path.as_str().to_owned();
-                        let fp = self.tree.nodes[fi].path.as_str().to_owned();
+                        let gp = self.tree.node(gi).path.as_str().to_owned();
+                        let fp = self.tree.node(fi).path.as_str().to_owned();
                         self.kbd.group_memory.insert(gp, fp);
                         if self.kbd.group_memory.len() > 256 {
                             self.kbd.group_memory.retain(|p, _| self.tree.index_of_path(p).is_some());
@@ -701,8 +702,8 @@ impl RuntimeCore {
             .and_then(|f| landmark_of(&self.tree.nodes, f).map(|m| (m, f)))
         {
             let (mark, at) = (
-                self.tree.nodes[mark].path.to_string(),
-                self.tree.nodes[at].path.to_string(),
+                self.tree.node(mark).path.to_string(),
+                self.tree.node(at).path.to_string(),
             );
             self.kbd.focus.remember_scope(mark, at);
         }
@@ -711,7 +712,7 @@ impl RuntimeCore {
         if moved {
             self.cancel_pending_caret();
             if let Some(fi) = self.focused_index()
-                && self.is_caret_browsing_node(&self.tree.nodes[fi])
+                && self.is_caret_browsing_node(self.tree.node(fi))
             {
                 self.enter_caret_browsing_focus(fi);
             }

@@ -295,7 +295,7 @@ impl RuntimeCore {
         let Some(i) = owner else {
             return PointerTarget { cursor, ..PointerTarget::default() };
         };
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let target_id = match link_idx {
             Some(k) => n.id.0 ^ ((k as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
             None => n.id.0,

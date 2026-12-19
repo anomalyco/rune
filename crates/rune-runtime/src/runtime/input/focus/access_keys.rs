@@ -203,7 +203,7 @@ impl RuntimeCore {
         let focused = self.kbd.focus.path().and_then(|path| {
             self.tree
                 .find_path(path, |i| !self.subtree_exiting(i))
-                .and_then(|i| self.tree.nodes[i].key.as_deref().map(str::to_owned))
+                .and_then(|i| self.tree.node(i).key.as_deref().map(str::to_owned))
         });
         let requested = match &self.kbd.focus_request {
             Some(focus_machine::FocusRequest::Focus(_, key, _, _)) => Some(key.clone()),
@@ -245,22 +245,23 @@ impl RuntimeCore {
     /// keyboard focus, else the last in tree order. Blocked behind active modals or `El::inert`.
     #[doc(hidden)] pub fn find_menu_bar_key(&self) -> Option<usize> {
         let mut fallback = None;
-        for i in (0..self.tree.nodes.len()).rev() {
-            let has = self.tree.nodes[i]
+        crate::runtime::input::for_each_rev_present_safe(&self.tree, |i| {
+            let has = self.tree.node(i)
                 .handlers
                 .get()
                 .is_some_and(|h| h.menu_bar_key.is_some());
             if !has || !self.allowed(i) || self.subtree_exiting(i) || self.subtree_unmounted(i) {
-                continue;
+                return std::ops::ControlFlow::Continue(());
             }
             if self.focus_inside_layer(i) {
-                return Some(i);
+                return std::ops::ControlFlow::Break(i);
             }
             if fallback.is_none() {
                 fallback = Some(i);
             }
-        }
-        fallback
+            std::ops::ControlFlow::Continue(())
+        })
+        .or(fallback)
     }
 
     #[inline]
@@ -276,11 +277,11 @@ impl RuntimeCore {
         tx: &mut Tx,
     ) -> bool {
         let Some(idx) = self.find_menu_bar_key() else { return false };
-        let Some(f) = self.tree.nodes[idx].handlers.get().and_then(|h| h.menu_bar_key.clone())
+        let Some(f) = self.tree.node(idx).handlers.get().and_then(|h| h.menu_bar_key.clone())
         else {
             return false;
         };
-        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[idx].flow() == crate::el::Flow::Rtl);
+        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.node(idx).flow() == crate::el::Flow::Rtl);
         let took = Tx::took(f(app.states(), ev, tx), tx);
         tx.key_rtl = rtl;
         if took && self.is_node_local_only(idx) {
@@ -294,21 +295,22 @@ impl RuntimeCore {
     /// keyboard focus, else the last in tree order. Blocked behind active modals or `El::inert`.
     pub(crate) fn find_menu_shortcut(&self, fallback: bool) -> Option<usize> {
         let mut found = None;
-        for i in (0..self.tree.nodes.len()).rev() {
-            let has = self.tree.nodes[i].handlers.get().is_some_and(|h| {
+        crate::runtime::input::for_each_rev_present_safe(&self.tree, |i| {
+            let has = self.tree.node(i).handlers.get().is_some_and(|h| {
                 if fallback { h.menu_shortcut_fallback.is_some() } else { h.menu_shortcut.is_some() }
             });
             if !has || !self.allowed(i) || self.subtree_exiting(i) || self.subtree_unmounted(i) {
-                continue;
+                return std::ops::ControlFlow::Continue(());
             }
             if self.focus_inside_layer(i) {
-                return Some(i);
+                return std::ops::ControlFlow::Break(i);
             }
             if found.is_none() {
                 found = Some(i);
             }
-        }
-        found
+            std::ops::ControlFlow::Continue(())
+        })
+        .or(found)
     }
 
     /// Dispatches `ev` to the active reachable in-window menu shortcut handler (`fallback == false`
@@ -322,12 +324,12 @@ impl RuntimeCore {
         fallback: bool,
     ) -> bool {
         let Some(idx) = self.find_menu_shortcut(fallback) else { return false };
-        let Some(f) = self.tree.nodes[idx].handlers.get().and_then(|h| {
+        let Some(f) = self.tree.node(idx).handlers.get().and_then(|h| {
             if fallback { h.menu_shortcut_fallback.clone() } else { h.menu_shortcut.clone() }
         }) else {
             return false;
         };
-        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[idx].flow() == crate::el::Flow::Rtl);
+        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.node(idx).flow() == crate::el::Flow::Rtl);
         let took = Tx::took(f(app.states(), ev, tx), tx);
         tx.key_rtl = rtl;
         if took && self.is_node_local_only(idx) {

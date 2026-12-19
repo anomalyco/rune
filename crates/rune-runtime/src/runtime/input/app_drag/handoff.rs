@@ -103,7 +103,7 @@ impl RuntimeCore {
         origin: (f32, f32),
         grab_offset: [f32; 2],
     ) -> DualDragOut {
-        let n = &self.tree.nodes[node_idx];
+        let n = self.tree.node(node_idx);
         let bounds = self.offset_xywh_for_presented(node_idx, self.paint.drawn.get(node_idx).copied().unwrap_or_else(|| self.target_rect_in_window(node_idx)));
         let clip = self.presented_clip_for(node_idx, self.screen_clip_of_parent(n.parent()).map(|v| v / self.env.scale), false);
         let (x0, y0) = (bounds[0].max(clip[0]), bounds[1].max(clip[1]));
@@ -150,7 +150,7 @@ impl RuntimeCore {
             return false;
         }
         let drag_out_fn = match self.live_index(&source_path) {
-            Some(i) => self.tree.nodes[i].handlers.drag_out.clone(),
+            Some(i) => self.tree.node(i).handlers.drag_out.clone(),
             None => dual.drag_out.clone(),
         };
         let Some(f) = drag_out_fn else {
@@ -207,7 +207,7 @@ impl RuntimeCore {
         let live = self.live_index(&source_path);
         let (rect, orig_bounds, grab_offset, on_start, on_end) = match live {
             Some(i) => {
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 let bounds = self.offset_xywh_for_presented(i, self.paint.drawn.get(i).copied().unwrap_or_else(|| self.target_rect_in_window(i)));
                 let clip = self.presented_clip_for(i, self.screen_clip_of_parent(n.parent()).map(|v| v / self.env.scale), false);
                 let (x0, y0) = (bounds[0].max(clip[0]), bounds[1].max(clip[1]));
@@ -238,7 +238,7 @@ impl RuntimeCore {
         log_event!(self, "drag-out {source_path}");
         let node_path = live.map_or_else(
             || source_path.clone(),
-            |i| self.tree.nodes[i].path.clone(),
+            |i| self.tree.node(i).path.clone(),
         );
         self.drop_drag_out_request();
         self.frame.queue.push(Action::DragStart(node_path));

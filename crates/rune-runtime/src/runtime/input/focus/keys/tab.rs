@@ -184,7 +184,7 @@ impl RuntimeCore {
     ) -> FocusKeyOutcome {
         if self
             .focused_index()
-            .is_some_and(|i| self.edit.link_tab(&self.tree.nodes[i], shift))
+            .is_some_and(|i| self.edit.link_tab(self.tree.node(i), shift))
         {
             let mut cb_dirty = false;
             let space_cb = self
@@ -214,8 +214,8 @@ impl RuntimeCore {
         let trap_modal = self.modal_tab_scope();
         let exit_at_boundary = self.should_exit_focus_at_tab_boundary(trap_modal, layer_scope);
         let tab_ctx = crate::runtime::selectable::caret_browse::TabFilterCtx {
-            trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.to_string()),
-            layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.to_string()),
+            trap_modal_path: trap_modal.map(|m| self.tree.node(m).path.to_string()),
+            layer_scope_path: layer_scope.map(|l| self.tree.node(l).path.to_string()),
             clamp_scope_path: None,
             option_tab,
             ring: true,
@@ -248,7 +248,7 @@ impl RuntimeCore {
         }
         let current = order
             .iter()
-            .position(|&i| self.kbd.focus.is(&self.tree.nodes[i].path));
+            .position(|&i| self.kbd.focus.is(&self.tree.node(i).path));
         // With nothing focused, Tab goes on from where focus was or the pointer pressed last;
         // from an element outside the Tab order (`tab_index(-1)`, a region a request focused),
         // it goes on from that element's place, as a browser's does.
@@ -325,7 +325,7 @@ impl RuntimeCore {
             order[next]
         };
         let (prev_is_input, prev_is_shared_input) = match self.focused_index() {
-            Some(fi) if self.tree.nodes[fi].input.is_some() => (true, !self.is_node_local_only(fi)),
+            Some(fi) if self.tree.node(fi).input.is_some() => (true, !self.is_node_local_only(fi)),
             _ => match self
                 .kbd
                 .focus
@@ -336,7 +336,7 @@ impl RuntimeCore {
                 None => (false, false),
             },
         };
-        let target_is_input = self.tree.nodes[target].input.is_some();
+        let target_is_input = self.tree.node(target).input.is_some();
         let target_is_shared_input = target_is_input && !self.is_node_local_only(target);
         let (input_focus_changed, shared_input_focus_changed) = if let Some(host) = self
             .caret_row_stops_host_of(target)
@@ -344,7 +344,7 @@ impl RuntimeCore {
         {
             self.enter_caret_row_stops_host(app, host, shift, &tab_ctx, tx);
             let (after_is_input, after_is_shared_input) = match self.focused_index() {
-                Some(ni) if self.tree.nodes[ni].input.is_some() => {
+                Some(ni) if self.tree.node(ni).input.is_some() => {
                     (true, !self.is_node_local_only(ni))
                 }
                 _ => (false, false),
@@ -389,8 +389,8 @@ impl RuntimeCore {
             .active_key_layer()
             .filter(|&l| self.focus_inside_layer(l));
         let tab_ctx = crate::runtime::selectable::caret_browse::TabFilterCtx {
-            trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.to_string()),
-            layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.to_string()),
+            trap_modal_path: trap_modal.map(|m| self.tree.node(m).path.to_string()),
+            layer_scope_path: layer_scope.map(|l| self.tree.node(l).path.to_string()),
             clamp_scope_path: None,
             option_tab: false,
             ring: true,
@@ -440,8 +440,8 @@ impl RuntimeCore {
         let layer_scope = self.active_key_layer();
         let exit_at_boundary = self.should_exit_focus_at_tab_boundary(trap_modal, layer_scope);
         let tab_ctx = crate::runtime::selectable::caret_browse::TabFilterCtx {
-            trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.to_string()),
-            layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.to_string()),
+            trap_modal_path: trap_modal.map(|m| self.tree.node(m).path.to_string()),
+            layer_scope_path: layer_scope.map(|l| self.tree.node(l).path.to_string()),
             clamp_scope_path: None,
             option_tab: false,
             ring: true,
@@ -468,7 +468,7 @@ impl RuntimeCore {
             return true;
         }
         let matches_view = |idx: usize| {
-            self.tree.nodes[idx]
+            self.tree.node(idx)
                 .native_view
                 .as_ref()
                 .is_some_and(|nv| nv.view_id() == view)
@@ -556,8 +556,8 @@ impl RuntimeCore {
     /// stops while a sibling/unrelated scope behind the modal retains none of them).
     #[doc(hidden)] pub fn clamp_scope_node(&self, path: &str) -> Option<usize> {
         self.tree.find_path(path, |i| {
-            !self.tree.nodes[i].hidden()
-                && !self.tree.nodes[i].inert()
+            !self.tree.node(i).hidden()
+                && !self.tree.node(i).inert()
                 && !self.subtree_exiting(i)
                 && !self.subtree_unmounted(i)
         })
@@ -581,7 +581,7 @@ impl RuntimeCore {
         }
         if let Some(sp) = ctx.clamp_scope_path.as_deref() {
             if let Some(scope) = self.clamp_scope_node(sp) {
-                order.retain(|&i| i != scope && node_in_subtree(&self.tree.nodes, i, scope));
+                order.retain(|&i| i != scope && self.tree.contains_descendant(scope, i));
             } else {
                 order.clear();
             }
@@ -599,17 +599,17 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn tab_mode_admits(&self, i: usize, option_tab: bool) -> bool {
         self.kbd.tab_visits_all()
             || option_tab
-            || self.tree.nodes[i].input.is_some()
-            || self.tree.nodes[i]
+            || self.tree.node(i).input.is_some()
+            || self.tree.node(i)
                 .native_view
                 .as_ref()
                 .is_some_and(crate::el::HostedNativeView::takes_tab_focus)
-            || self.tree.nodes[i].focus.key.is_some()
-            || self.tree.nodes[i].focus.tab_always
-            || self.is_caret_browsing_node(&self.tree.nodes[i])
+            || self.tree.node(i).focus.key.is_some()
+            || self.tree.node(i).focus.tab_always
+            || self.is_caret_browsing_node(self.tree.node(i))
             || self.focus_group(i).is_some_and(|g| {
-                LIST_ROLES.contains(&self.tree.nodes[g].role())
-                    || self.tree.nodes[g].focus.tab_always
+                LIST_ROLES.contains(&self.tree.node(g).role())
+                    || self.tree.node(g).focus.tab_always
             })
     }
 }

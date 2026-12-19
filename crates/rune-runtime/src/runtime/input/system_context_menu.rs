@@ -61,7 +61,7 @@ impl RuntimeCore {
             if self.node_disabled(index) {
                 continue;
             }
-            let n = &self.tree.nodes[index];
+            let n = self.tree.node(index);
             let Some(spec) = n
                 .handlers
                 .get()
@@ -166,7 +166,7 @@ impl RuntimeCore {
         {
             return false;
         }
-        let Some(on_action) = self.tree.nodes[idx]
+        let Some(on_action) = self.tree.node(idx)
             .handlers
             .get()
             .and_then(|h| h.system_context_menu.as_deref())

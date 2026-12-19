@@ -389,12 +389,12 @@ impl RuntimeCore {
             let Some(i) = self.scroll_viewport_on(&key, want_x, want_y) else {
                 continue;
             };
-            if self.tree.nodes[i].hidden() || self.subtree_exiting(i) {
+            if self.tree.node(i).hidden() || self.subtree_exiting(i) {
                 continue;
             }
-            let id = self.tree.nodes[i].id;
-            let axes = self.tree.nodes[i].scroll_axes;
-            let stick = self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom);
+            let id = self.tree.node(i).id;
+            let axes = self.tree.node(i).scroll_axes;
+            let stick = self.tree.node(i).scroll.is_some_and(|s| s.stick_bottom);
             let fresh_x = axes.x().then(|| self.scroll_overflow_x(i));
             let fresh_y = axes.y().then(|| self.scroll_overflow(i));
             if let Some(st) = self.scroll.scrolls.get_mut(&id) {

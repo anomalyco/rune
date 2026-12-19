@@ -264,7 +264,7 @@ impl RuntimeCore {
         if let Some(d) = self.paint.drawn.get(node_idx).copied() && (d[2] > 0.0 || d[3] > 0.0) {
             return Some(d);
         }
-        let _ = self.tree.nodes.get(node_idx)?;
+        let _ = self.tree.get_node(node_idx)?;
         let t = self.node_target(node_idx);
         let (w, h) = ((t[2] - t[0]).max(0.0), (t[3] - t[1]).max(0.0));
         (w > 0.0 || h > 0.0).then_some([t[0], t[1], w, h])

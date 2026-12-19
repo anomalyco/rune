@@ -21,7 +21,7 @@ impl RuntimeCore {
                 .find_map(|p| self.tree.find_path(p, |_| true))
         });
         if let Some(f) = focused
-            && self.kbd.focus.is(&self.tree.nodes[f].path)
+            && self.kbd.focus.is(&self.tree.node(f).path)
             && (!staged || self.under(f, crate::runtime::tooling_hooks::is_playground_stage))
             && self.scroller_key(f, ev)
         {
@@ -29,10 +29,10 @@ impl RuntimeCore {
         }
         if !matches!(ev.key, PageUp | PageDown | Home | End) { return false; }
         let pageable = |i: usize| self.pageable(i) && (!staged || self.under(i, crate::runtime::tooling_hooks::is_playground_stage));
-        let around = |from: usize| std::iter::successors(Some(from), |&i| self.tree.nodes[i].parent()).find(|&i| pageable(i));
+        let around = |from: usize| std::iter::successors(Some(from), |&i| self.tree.node(i).parent()).find(|&i| pageable(i));
         let i = focused.and_then(around)
             .or_else(|| self.pointer.pos.and_then(|(x, y)| self.scroll_at(x, y)).and_then(|id| self.tree.node_index.get(&id).copied()).and_then(around))
-            .or_else(|| (0..self.tree.nodes.len()).find(|&i| pageable(i)));
+            .or_else(|| self.tree.walk_present().find(|&i| pageable(i)));
         let Some(i) = i else { return false };
         let directional = matches!(ev.key, PageUp | PageDown);
         if !self.page_to_axis_dyn_mode(i, false, crate::ScrollSource::Direct, directional, &mut |offset, max, page| match ev.key { PageUp => offset - page, PageDown => offset + page, Home => 0.0, _ => max }) { return false; }
@@ -59,7 +59,7 @@ impl RuntimeCore {
             _ if can_y && space && ev.mods.shift => self.page_to(i, |offset, _, page| offset - page),
             _ if can_y && space => self.page_to(i, |offset, _, page| offset + page),
             Left | Right if can_x => {
-                let id = self.tree.nodes[i].id;
+                let id = self.tree.node(i).id;
                 let phys = if ev.key == Left { LINE } else { -LINE };
                 let Some(delta) = self.scroll.scrolls.get(&id).map(|st| st.x.toward(phys)) else {
                     return false;
@@ -83,7 +83,7 @@ impl RuntimeCore {
 
     /// A focused scroll view that presses nothing passes Space on to scroll itself.
     #[doc(hidden)] pub fn scrolls_on_space(&self, i: usize) -> bool {
-        self.tree.nodes[i].handlers.on_press.is_none() && self.pageable(i)
+        self.tree.node(i).handlers.on_press.is_none() && self.pageable(i)
     }
 
     /// Whether focused scroll viewport `i` uses arrow `key` to scroll itself rather than
@@ -104,7 +104,7 @@ impl RuntimeCore {
     /// Whether node `i` is a live scroll view whose content overflows it on `horizontal` (or vertical).
     #[doc(hidden)] pub fn pageable_axis(&self, i: usize, horizontal: bool) -> bool {
         self.is_scroll_viewport(i, horizontal)
-            && self.scroll.scrolls.get(&self.tree.nodes[i].id).is_some_and(|st| {
+            && self.scroll.scrolls.get(&self.tree.node(i).id).is_some_and(|st| {
                 (if horizontal { st.x.max } else { st.max }) > 0.5
             })
     }
@@ -132,10 +132,10 @@ impl RuntimeCore {
     fn page_to_axis_dyn_mode(&mut self, i: usize, horizontal: bool, source: crate::ScrollSource, directional: bool, to: &mut dyn FnMut(f64, f64, f64) -> f64) -> bool {
         self.release_hover_hold();
         self.drop_scroll_holds();
-        let id = self.tree.nodes[i].id;
+        let id = self.tree.node(i).id;
         self.interrupt_scroll_coast(Some((id, horizontal)));
         if horizontal {
-            let raw_page = f64::from(self.node_w(&self.tree.nodes[i]) * 0.9);
+            let raw_page = f64::from(self.node_w(self.tree.node(i)) * 0.9);
             let page = if raw_page.is_finite() && raw_page > 0.0 { raw_page } else { 0.0 };
             let Some((before, max, raw)) = self.scroll.scrolls.get(&id).map(|st| {
                 let max = scroll_snap::clamp_max(st.x.max);
@@ -152,9 +152,9 @@ impl RuntimeCore {
             if (st.x.offset - before).abs() > 1e-6 { st.note_source(source); }
             return true;
         }
-        let raw_page = f64::from(self.node_h(&self.tree.nodes[i]) * 0.9);
+        let raw_page = f64::from(self.node_h(self.tree.node(i)) * 0.9);
         let page = if raw_page.is_finite() && raw_page > 0.0 { raw_page } else { 0.0 };
-        let stick = self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom);
+        let stick = self.tree.node(i).scroll.is_some_and(|s| s.stick_bottom);
         self.cancel_glide_reveal_for(id);
         let Some((before, max, raw)) = self.scroll.scrolls.get_mut(&id).map(|st| {
             let max = scroll_snap::clamp_max(st.max);

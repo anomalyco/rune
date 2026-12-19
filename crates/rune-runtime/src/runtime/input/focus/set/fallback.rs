@@ -24,6 +24,7 @@ impl RuntimeCore {
     /// started over at its top. Windows that want focus to end with the control that held it can
     /// opt out with [`Cx::no_focus_rescue`](crate::Cx::no_focus_rescue). A modal's own focus is
     /// left to the modal machine, which returns it where it was.
+    // EG2-PR7A: pre-finalize_apply (called from `sync_requested_focus`; old tree may hold moved stubs).
     #[doc(hidden)] pub fn focus_fallback(
         &self,
         nodes: &[Node],
@@ -71,7 +72,7 @@ impl RuntimeCore {
         {
             return None;
         }
-        if self.kbd.focus.path().is_none() && self.tree.nodes[at].input.is_none() {
+        if self.kbd.focus.path().is_none() && self.tree.node(at).input.is_none() {
             return None;
         }
         if self.modal_containing(at).is_some() {
@@ -85,7 +86,7 @@ impl RuntimeCore {
         // Building the new tree hands an old node's path and id to the node that replaces it and
         // leaves it without a path, so a control still here can look absent. Resolve those by id.
         let at_new = |i: usize| -> Option<usize> {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if !n.path.is_empty() {
                 return new.get(n.path.as_str()).copied();
             }
@@ -112,8 +113,8 @@ impl RuntimeCore {
             let (p, root) = match (at_new(j), at_new(s)) {
                 (Some(p), Some(r)) => (nodes[p].path.as_str(), nodes[r].path.as_str()),
                 _ => (
-                    self.tree.nodes[j].path.as_str(),
-                    self.tree.nodes[s].path.as_str(),
+                    self.tree.node(j).path.as_str(),
+                    self.tree.node(s).path.as_str(),
                 ),
             };
             root.is_empty()
@@ -121,7 +122,7 @@ impl RuntimeCore {
         };
         // Each surviving container, nearest first, with its descendants' span in the old tree.
         let mut scopes = Vec::new();
-        for s in ancestor_indices(&self.tree.nodes, self.tree.nodes[at].parent()) {
+        for s in ancestor_indices(&self.tree.nodes, self.tree.node(at).parent()) {
             if at_new(s).is_some() {
                 scopes.push((
                     s,
@@ -140,7 +141,7 @@ impl RuntimeCore {
         let item =
             |i: usize| survivor(i).filter(|&j| home.is_some() && self.group_in(nodes, j) == home);
         let tab = |i: usize| survivor(i).filter(|&j| self.tab_stop_in(nodes, j));
-        let lost_tab_stop = self.tree.nodes[at].focus.order >= 0 && self.focus_group(at).is_none();
+        let lost_tab_stop = self.tree.node(at).focus.order >= 0 && self.focus_group(at).is_none();
         rescue(lost_tab_stop, at, &scopes, &item, &tab, &survivor)
             .map(|j| nodes[j].path.to_string())
     }

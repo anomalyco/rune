@@ -221,7 +221,7 @@ impl RuntimeCore {
         handles: &[FileHandle],
     ) -> Option<HandleTarget> {
         chain.iter().copied().find_map(|i| {
-            let drop = self.tree.nodes[i].handlers.drop.as_ref()?;
+            let drop = self.tree.node(i).handlers.drop.as_ref()?;
             if !drop.takes_handle_drop() && !drop.claims_rejects_handles() {
                 return None;
             }
@@ -240,9 +240,9 @@ impl RuntimeCore {
         meta: DragMeta,
     ) -> DropFeedback {
         let Some(t) = target else { return DropFeedback::none() };
-        let Some(drop) = self.tree.nodes[t.i].handlers.drop.as_deref() else { return DropFeedback::none() };
+        let Some(drop) = self.tree.node(t.i).handlers.drop.as_deref() else { return DropFeedback::none() };
         if let Some(f) = &drop.feedback {
-            let point = self.drop_point(&self.tree.nodes[t.i].path, at);
+            let point = self.drop_point(&self.tree.node(t.i).path, at);
             let info = DropInfo { id, paths: &[], point, mods: meta.mods, allowed: meta.allowed };
             return f(states, &info).constrain(meta.allowed);
         }
@@ -271,9 +271,9 @@ impl RuntimeCore {
         ran |= self.set_drop_hover_within(app, Vec::new(), None, tx);
         let mut claimed = false;
         if let Some(HandleTarget { i, files, rejected }) = target
-            && let Some(drop) = self.tree.nodes[i].handlers.drop.as_deref().cloned()
+            && let Some(drop) = self.tree.node(i).handlers.drop.as_deref().cloned()
         {
-            let path = self.tree.nodes[i].path.clone();
+            let path = self.tree.node(i).path.clone();
             let mut resolved_op = operation.or_else(|| base_feedback.resolved_operation(meta.mods));
             let mut had_override = drop.feedback.is_some();
             if operation.is_none()

@@ -43,11 +43,11 @@ impl RuntimeCore {
         let pos = (!self.pointer.left()).then_some(self.pointer.pos).flatten();
         let secondary_check = pos.filter(|_| self.pointer.secondary_held()).and_then(|(x, y)| {
             let i = self.pointer.captured_path().and_then(|p| self.tree.index_of_path(p))?;
-            Some((self.tree.nodes[i].id, self.node_contains(i, x, y)))
+            Some((self.tree.node(i).id, self.node_contains(i, x, y)))
         });
         let tint_check = pos.and_then(|(x, y)| {
             let i = self.pointer.tint_path().and_then(|p| self.tree.index_of_path(p))?;
-            Some((self.tree.nodes[i].id, self.node_contains(i, x, y)))
+            Some((self.tree.node(i).id, self.node_contains(i, x, y)))
         });
         self.pointer.hover_hold.carried.secondary_check = secondary_check;
         self.pointer.hover_hold.carried.tint_check = tint_check;
@@ -166,7 +166,7 @@ impl RuntimeCore {
                 if self.subtree_exiting(i) || (f.on && pointer_away) {
                     continue;
                 }
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 let (target, anim) = match f.kind {
                     FlipKind::Hover => {
                         if f.on
@@ -222,7 +222,7 @@ impl RuntimeCore {
                         let curves = vc
                             .and_then(|c| c.group_motion.as_deref())
                             .copied()
-                            .or_else(|| group_idx.and_then(|g| self.tree.nodes[g].hover_motion(&self.tree.tables)))
+                            .or_else(|| group_idx.and_then(|g| self.tree.node(g).hover_motion(&self.tree.tables)))
                             .or_else(|| n.hover_motion(&self.tree.tables));
                         let anim = hover_scale_anim(curves, f.on);
                         (target, anim)
@@ -248,7 +248,7 @@ impl RuntimeCore {
     }
 
     fn carried_press_contains(&self, i: usize, snap: Option<(NodeId, bool)>) -> bool {
-        let id = self.tree.nodes[i].id;
+        let id = self.tree.node(i).id;
         if let Some((snap_id, inside)) = snap && snap_id == id {
             return inside;
         }
@@ -262,7 +262,7 @@ impl RuntimeCore {
         {
             return false;
         }
-        let target = if self.tree.nodes[i].is_group_press()
+        let target = if self.tree.node(i).is_group_press()
             && let Some(g) = self.press_group_above(i)
         {
             if self.subtree_exiting(g)
@@ -275,7 +275,7 @@ impl RuntimeCore {
         } else {
             i
         };
-        let n = &self.tree.nodes[target];
+        let n = self.tree.node(target);
         let path = n.path.as_str();
         let captured = self.pointer.captured_path() == Some(path);
         let capture_inside = if !captured {
@@ -319,23 +319,23 @@ impl RuntimeCore {
         let tint_idx = self.pointer.tint_path().and_then(|p| self.tree.index_of_path(p));
         let targets = [captured_idx, tint_idx.filter(|&t| Some(t) != captured_idx)];
         for i in targets.into_iter().flatten() {
-            let id = self.tree.nodes[i].id;
+            let id = self.tree.node(i).id;
             if active_tracks[..prev_len].contains(&id) || self.subtree_exiting(i) {
                 continue;
             }
             let down = self.carried_press_down(i);
             self.apply_node_press_tracks(i, down, &mut active_tracks);
-            if self.tree.nodes[i].is_press_group() {
-                let end = self.tree.nodes.len();
-                let mut j = i + 1;
-                while j < end && self.tree.nodes[j].parent() >= Some(i) {
-                    let cid = self.tree.nodes[j].id;
-                    let is_member = self.tree.nodes[j].is_group_press();
+            if self.tree.node(i).is_press_group() {
+                let i_present = self.tree.is_present(i);
+                let mut next = crate::runtime::input::next_preorder_descendant(&self.tree, i, i_present, i);
+                while let Some(j) = next {
+                    next = crate::runtime::input::next_preorder_descendant(&self.tree, i, i_present, j);
+                    let cid = self.tree.node(j).id;
+                    let is_member = self.tree.node(j).is_group_press();
                     if is_member && !active_tracks[..prev_len].contains(&cid) && !self.subtree_exiting(j) {
                         let cdown = self.carried_press_down(j);
                         self.apply_node_press_tracks(j, cdown, &mut active_tracks);
                     }
-                    j += 1;
                 }
             }
         }
@@ -343,7 +343,7 @@ impl RuntimeCore {
         active_tracks.retain(|&id| {
             self.tree.node_index.get(&id).copied().is_some_and(|i| {
                 let ex = self.subtree_exiting(i);
-                retain_active_track(&mut self.scene, &self.tree.nodes[i], self.tree.geom(&self.commit.layout).target(&self.tree.nodes, i), ex, id, &mut changed)
+                retain_active_track(&mut self.scene, self.tree.node(i), self.tree.geom(&self.commit.layout).target(&self.tree.nodes, i), ex, id, &mut changed)
             })
         });
         let _ = changed;
@@ -364,7 +364,7 @@ impl RuntimeCore {
         let pointer_away = !self.pointer.hovers() && !self.kbd.focus.keyboard();
         let mut active_tracks = std::mem::take(&mut self.pointer.hover_hold.active_tracks);
         for i in 0..self.tree.nodes.len() {
-            let Some((enter, _)) = self.tree.nodes[i]
+            let Some((enter, _)) = self.tree.node(i)
                 .vis
                 .cold
                 .get()
@@ -373,7 +373,7 @@ impl RuntimeCore {
             else {
                 continue;
             };
-            let id = self.tree.nodes[i].id;
+            let id = self.tree.node(i).id;
             if self.scene.store().has(id, P_GROUP_LIT)
                 || self.subtree_exiting(i)
                 || !self.allowed(i)
@@ -383,13 +383,13 @@ impl RuntimeCore {
             let focused = group_focused(
                 self.kbd.focus.keyboard(),
                 self.kbd.focus.path(),
-                &self.tree.nodes[i],
+                self.tree.node(i),
             );
             let lit = !pointer_away
                 && self.group_above(i).is_some_and(|g| {
                     self.scene
                         .store()
-                        .target(self.tree.nodes[g].id, P_HOVER)
+                        .target(self.tree.node(g).id, P_HOVER)
                         .unwrap_or(0.0)
                         > 0.0
                 });

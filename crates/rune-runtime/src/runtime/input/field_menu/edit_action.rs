@@ -23,8 +23,8 @@ impl RuntimeCore {
     fn focused_is_secure(&self) -> bool {
         self.focused_input().is_some_and(|i| i.edit.is_secure())
             || self.focused_index().is_some_and(|i| {
-                std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
-                    .any(|k| self.tree.nodes[k].is_secure())
+                std::iter::successors(Some(i), |&p| self.tree.node(p).parent())
+                    .any(|k| self.tree.node(k).is_secure())
             })
     }
 

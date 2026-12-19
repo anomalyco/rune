@@ -196,7 +196,7 @@ impl RuntimeCore {
                 }
                 self.kbd.held = physical_dispatch::Activation::Up;
             }
-            if self.commit.commits == 0 || self.commit.dirty || self.tree.nodes.get(self.app_root()).is_some_and(|n| n.handlers.on_window_focus.is_some()) {
+            if self.commit.commits == 0 || self.commit.dirty || self.tree.get_node(self.app_root()).is_some_and(|n| n.handlers.on_window_focus.is_some()) {
                 self.frame.queue.push(Action::WindowFocus(focused));
             }
             if !focused {

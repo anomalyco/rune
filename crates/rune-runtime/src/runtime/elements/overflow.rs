@@ -214,31 +214,30 @@ impl RuntimeCore {
     ///   fields) with a line or unbreakable word wider than their content box by more than `1.0`
     ///   pt (single-line text inputs are exempt).
     pub fn overflow_warnings(&self) -> Vec<OverflowWarning> {
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
-        if present_len == 0 {
+        let len = self.tree.nodes.len();
+        if len == 0 {
             return Vec::new();
         }
-        let nodes = &self.tree.nodes[..present_len];
         let scale = if self.env.scale.is_finite() && self.env.scale > 0.0 {
             self.env.scale
         } else {
             1.0
         };
-        let mut flags = vec![0u8; present_len];
+        let mut flags = vec![0u8; len];
         let mut out = Vec::new();
 
-        for i in 0..present_len {
-            let n = &nodes[i];
+        for i in self.tree.walk_present() {
+            let n = self.tree.node(i);
             let parent_flags = n
                 .parent()
-                .filter(|&p| p < i)
+                .filter(|&p| self.tree.is_present(p))
                 .map_or(0, |p| flags[p]);
 
             let skip_self = (parent_flags & SKIP_SUBTREE) != 0
                 || n.is_moved_stub()
                 || n.hidden()
                 || self.subtree_exiting(i)
-                || is_elided_inline_child(nodes, self.geom(), i);
+                || is_elided_inline_child(&self.tree.nodes, self.geom(), i);
             if skip_self {
                 flags[i] = SKIP_SUBTREE;
                 continue;
@@ -253,9 +252,9 @@ impl RuntimeCore {
             // 1. Escape: horizontal overflow > 1.0 pt past parent (outermost escaping node only).
             if !overlay_or_portal
                 && (parent_flags & (SKIP_ESCAPE_DESCENDANTS | ESCAPED_SUBTREE)) == 0
-                && let Some(pi) = n.parent().filter(|&p| p < present_len)
+                && let Some(pi) = n.parent().filter(|&p| self.tree.is_present(p))
             {
-                let parent = &nodes[pi];
+                let parent = self.tree.node(pi);
                 let (nt, pt) = (self.node_target(i), self.node_target(pi));
                 if parent.scroll.is_none() && rect_finite(nt) && rect_finite(pt) {
                     let parent_w = pt[2] - pt[0];
@@ -361,24 +360,27 @@ impl RuntimeCore {
     /// Kept separate from [`Self::overflow_warnings`] and default `--tree` `"warnings"` so
     /// standalone 280 pt fields never trip overflow assertions.
     pub fn default_width_warnings(&self) -> Vec<String> {
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
-        if present_len == 0 {
+        let order: Vec<usize> = self.tree.walk_present().collect();
+        if order.is_empty() {
             return Vec::new();
         }
-        let nodes = &self.tree.nodes[..present_len];
-        let mut skipped = vec![false; present_len];
-        let mut in_textbox = vec![false; present_len];
-        let mut has_editable = vec![false; present_len];
+        let len = self.tree.nodes.len();
+        let mut skipped = vec![false; len];
+        let mut in_textbox = vec![false; len];
+        let mut has_editable = vec![false; len];
 
-        for i in 0..present_len {
-            let n = &nodes[i];
-            let parent_skipped = n.parent().filter(|&p| p < i).is_some_and(|p| skipped[p]);
+        for &i in &order {
+            let n = self.tree.node(i);
+            let parent_skipped = n
+                .parent()
+                .filter(|&p| self.tree.is_present(p))
+                .is_some_and(|p| skipped[p]);
             if parent_skipped
                 || n.is_moved_stub()
                 || n.hidden()
                 || self.subtree_exiting(i)
                 || is_overlay_or_portal(n)
-                || is_elided_inline_child(nodes, self.geom(), i)
+                || is_elided_inline_child(&self.tree.nodes, self.geom(), i)
             {
                 skipped[i] = true;
                 continue;
@@ -388,11 +390,11 @@ impl RuntimeCore {
             }
         }
 
-        for i in (0..present_len).rev() {
+        for &i in order.iter().rev() {
             if skipped[i] || !has_editable[i] {
                 continue;
             }
-            if let Some(p) = nodes[i].parent().filter(|&p| p < i)
+            if let Some(p) = self.tree.parent_of(i).filter(|&p| self.tree.is_present(p))
                 && !skipped[p]
             {
                 has_editable[p] = true;
@@ -400,12 +402,15 @@ impl RuntimeCore {
         }
 
         let mut out = Vec::new();
-        for i in 0..present_len {
+        for &i in &order {
             if skipped[i] {
                 continue;
             }
-            let n = &nodes[i];
-            let parent_in_textbox = n.parent().filter(|&p| p < i).is_some_and(|p| in_textbox[p]);
+            let n = self.tree.node(i);
+            let parent_in_textbox = n
+                .parent()
+                .filter(|&p| self.tree.is_present(p))
+                .is_some_and(|p| in_textbox[p]);
             let is_textbox_root = !parent_in_textbox
                 && has_editable[i]
                 && (n.input.is_some() || matches!(n.role(), "textbox" | "searchbox"));
@@ -420,10 +425,10 @@ impl RuntimeCore {
             if !is_default_field_width(style.size().width) {
                 continue;
             }
-            let Some(pi) = n.parent().filter(|&p| p < present_len && !skipped[p]) else {
+            let Some(pi) = n.parent().filter(|&p| self.tree.is_present(p) && !skipped[p]) else {
                 continue;
             };
-            let parent = &nodes[pi];
+            let parent = self.tree.node(pi);
             let pt = self.node_target(pi);
             if !rect_finite(pt) {
                 continue;

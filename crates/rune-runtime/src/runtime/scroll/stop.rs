@@ -83,22 +83,17 @@ impl RuntimeCore {
         if key.is_empty() {
             return None;
         }
-        let nodes = &self.tree.nodes;
-        let mut skip_under: Option<usize> = None;
-        for j in viewport + 1..nodes.len() {
-            let Some(p) = nodes[j].parent() else { break };
-            if p < viewport {
-                break;
-            }
-            if let Some(skip) = skip_under {
-                if p >= skip {
-                    continue;
-                }
-                skip_under = None;
-            }
-            let n = &nodes[j];
-            if n.above.is_some() || self.is_exiting(n.id) || !self.scene.contains(n.id) {
-                skip_under = Some(j);
+        let vp_present = self.tree.is_present(viewport);
+        let mut cur = self.tree.walk_preorder_skip(viewport);
+        cur.next();
+        while let Some(j) = cur.next() {
+            let n = self.tree.node(j);
+            if (vp_present && self.tree.is_exiting(j))
+                || n.above.is_some()
+                || self.is_exiting(n.id)
+                || !self.scene.contains(n.id)
+            {
+                cur.skip_subtree(j);
                 continue;
             }
             if self.live_node_matches(j, key, has_slash) {
@@ -107,7 +102,7 @@ impl RuntimeCore {
             // A nested vertical scroll viewport itself scrolls with `viewport` (checked above),
             // whereas its descendants scroll inside the inner viewport.
             if n.scroll.is_some() && n.scroll_axes.y() {
-                skip_under = Some(j);
+                cur.skip_subtree(j);
             }
         }
         None
@@ -146,25 +141,20 @@ impl RuntimeCore {
         if key.is_empty() || self.commit.virtuals.is_empty() {
             return None;
         }
-        let nodes = &self.tree.nodes;
-        let vp_path = nodes[viewport].path.as_str();
+        let vp_path = self.tree.node(viewport).path.as_str();
         let vp_top = self.node_target(viewport)[1];
+        let vp_present = self.tree.is_present(viewport);
         let scan = |descendant_pass: bool| -> Option<f64> {
-            let mut skip_under: Option<usize> = None;
-            for j in viewport + 1..nodes.len() {
-                let Some(p) = nodes[j].parent() else { break };
-                if p < viewport {
-                    break;
-                }
-                if let Some(skip) = skip_under {
-                    if p >= skip {
-                        continue;
-                    }
-                    skip_under = None;
-                }
-                let n = &nodes[j];
-                if n.above.is_some() || self.is_exiting(n.id) || !self.scene.contains(n.id) {
-                    skip_under = Some(j);
+            let mut cur = self.tree.walk_preorder_skip(viewport);
+            cur.next();
+            while let Some(j) = cur.next() {
+                let n = self.tree.node(j);
+                if (vp_present && self.tree.is_exiting(j))
+                    || n.above.is_some()
+                    || self.is_exiting(n.id)
+                    || !self.scene.contains(n.id)
+                {
+                    cur.skip_subtree(j);
                     continue;
                 }
                 if let Some(v) = self.commit.virtuals.get(n.path.as_str())
@@ -185,7 +175,7 @@ impl RuntimeCore {
                     }
                 }
                 if n.scroll.is_some() && n.scroll_axes.y() {
-                    skip_under = Some(j);
+                    cur.skip_subtree(j);
                 }
             }
             None
@@ -213,10 +203,10 @@ impl RuntimeCore {
         laid: Option<f64>,
         was_direct: bool,
     ) {
-        let id = self.tree.nodes[viewport].id;
+        let id = self.tree.node(viewport).id;
         let stack_growing = laid.is_some() && self.viewport_growing(viewport);
         let (before, max, bottom, disarmed) = {
-            let active_key = self.tree.nodes[viewport]
+            let active_key = self.tree.node(viewport)
                 .stick_bottom_stop
                 .as_ref()
                 .map(|(k, _)| k.as_ref());
@@ -238,7 +228,7 @@ impl RuntimeCore {
         };
 
         let trigger = if !disarmed {
-            self.tree.nodes[viewport].stick_bottom_stop.as_ref().and_then(|(key, top_offset)| {
+            self.tree.node(viewport).stick_bottom_stop.as_ref().and_then(|(key, top_offset)| {
                 let (raw_stop, from_virtual) =
                     self.raw_stick_bottom_stop_offset(viewport, key.as_ref(), *top_offset)?;
                 let stop_offset = raw_stop.min(max);
@@ -279,9 +269,9 @@ impl RuntimeCore {
     /// Disarms `viewport`'s active `stick_bottom_stop_at` guard when its current bottom `max`
     /// already pushes the guarded descendant above `viewport.top + top_offset`.
     #[doc(hidden)] pub fn disarm_stop_if_past(&mut self, viewport: usize) {
-        let id = self.tree.nodes[viewport].id;
+        let id = self.tree.node(viewport).id;
         let Some(max) = self.scroll.scrolls.get(&id).map(|st| st.max) else { return };
-        let disarm_key = self.tree.nodes[viewport].stick_bottom_stop.as_ref().and_then(|(key, top_offset)| {
+        let disarm_key = self.tree.node(viewport).stick_bottom_stop.as_ref().and_then(|(key, top_offset)| {
             if self.scroll.scrolls.get(&id).is_some_and(|st| st.stop.disarmed_for(key.as_ref())) {
                 return None;
             }
@@ -298,7 +288,7 @@ impl RuntimeCore {
     /// Keeps `viewport`'s `StopState` synchronized with its declared `stick_bottom_stop_at` key
     /// (clearing when removed or `stick_bottom` is off; re-arming when the key changes).
     #[doc(hidden)] pub fn sync_stop_state(&mut self, viewport: usize, stick_bottom: bool) {
-        let n = &self.tree.nodes[viewport];
+        let n = self.tree.node(viewport);
         let Some(st) = self.scroll.scrolls.get_mut(&n.id) else { return };
         if stick_bottom && n.scroll_axes.y()
             && let Some((key, _)) = n.stick_bottom_stop.as_ref()
@@ -354,7 +344,7 @@ impl RuntimeCore {
                             pending.swap_remove(idx);
                             continue;
                         };
-                        let stop = self.tree.nodes[vi]
+                        let stop = self.tree.node(vi)
                             .stick_bottom_stop
                             .as_ref()
                             .map(|(k, off)| (Rc::clone(k), *off));

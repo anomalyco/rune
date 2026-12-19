@@ -193,10 +193,11 @@ impl RuntimeCore {
         let sem_view = self.semantic_view();
         let mut elements: Vec<ElementInfo> =
             crate::runtime::semantic::hooks::with_accessible_name_lookup(sem_view, |accessible_name| {
-                self.tree.nodes
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, n)| {
+                self.tree
+                    .walk_present()
+                    .chain(self.tree.exiting_slots())
+                    .filter_map(|i| {
+                        let n = self.tree.node(i);
                         let p = self.scene.presented(n.id)?;
                         let exiting = self.subtree_exiting(i);
                         let flight = self.motion.flights().iter().find(|f| f.lands(&n.path, n.key.as_deref()));
@@ -230,10 +231,10 @@ impl RuntimeCore {
                         }
                         // A group_opacity swap under an instant hover group is a deliberate cut (Beta's
                         // status/close swap), for it and what it contains: opacity and transition intent.
-                        let up = |from: Option<usize>| std::iter::successors(from, |&pi| self.tree.nodes[pi].parent());
-                        if let Some(gi) = up(Some(i)).find(|&j| self.tree.nodes[j].vis.group_opacity.is_some()) {
-                            let group = up(self.tree.nodes[gi].parent())
-                                .map(|pi| &self.tree.nodes[pi])
+                        let up = |from: Option<usize>| std::iter::successors(from, |&pi| self.tree.node(pi).parent());
+                        if let Some(gi) = up(Some(i)).find(|&j| self.tree.node(j).vis.group_opacity.is_some()) {
+                            let group = up(self.tree.node(gi).parent())
+                                .map(|pi| self.tree.node(pi))
                                 .find(|g| g.vis.tracks_hover_paint() || g.vis_flags.hover_group());
                             if group.and_then(|g| g.hover_motion(&self.tree.tables)).is_some_and(|(e, x)| [e, x].iter().any(|a| matches!(a.curve, rune_motion::Curve::Instant))) {
                                 live_intent |= 4 | 16;
@@ -259,14 +260,14 @@ impl RuntimeCore {
                                 }
                                 None => at.map_or(v, |at| self.content_to_window(at, v)),
                             };
-                            if j != i && let Some(st) = self.scroll.scrolls.get(&self.tree.nodes[j].id) {
+                            if j != i && let Some(st) = self.scroll.scrolls.get(&self.tree.node(j).id) {
                                 let [x, y] = to_window(Some(j), [st.drawn_x, st.drawn.y() as f32]);
                                 scrolled = [scrolled[0] + x, scrolled[1] + y];
                             }
                             // A launch, and what it carries, leaves under the offsets it launched against
                             // and takes on the scroll's only as it lands.
-                            let id = self.tree.nodes[j].id;
-                            let parent = self.tree.nodes[j].parent();
+                            let id = self.tree.node(j).id;
+                            let parent = self.tree.node(j).parent();
                             let fix = self.motion.launches().carried(&self.scene, id);
                             if fix != [0.0; 2] {
                                 let k = parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(1.0, |h| self.paint.inh_cold_of(h).still.0);
@@ -274,7 +275,7 @@ impl RuntimeCore {
                             }
                             if lifted.is_none() && self.motion.flying.iter().any(|f| f.0 == id) {
                                 let is_launch = self.motion.launches().launched(id);
-                                let in_place = self.tree.nodes[j].vis.flight_in_place && !is_launch;
+                                let in_place = self.tree.node(j).vis.flight_in_place && !is_launch;
                                 lifted = Some(parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or((1.0, 0), |h| {
                                     let c = self.paint.inh_cold_of(h);
                                     (if is_launch { c.still.0 } else { c.held.0 }, if in_place { self.paint.inh_mod_of(h).turn } else { 0 })
@@ -283,7 +284,7 @@ impl RuntimeCore {
                             steps += 1;
                             if steps >= self.tree.nodes.len() { break; }
                             let Some(pi) = step_up(&self.tree.nodes, j) else { break };
-                            let p = &self.tree.nodes[pi];
+                            let p = self.tree.node(pi);
                             disabled |= p.a11y.disabled || p.focus.disabled;
                             moving |= animating(p.id)
                                 || self.motion.stacks.get(&p.id).is_some_and(|s| s.moving)
@@ -317,10 +318,10 @@ impl RuntimeCore {
                             Some([w, h])
                         }).flatten();
                         let layout_info = if !exiting
-                            && i < self.commit.memo.present_len
+                            && self.tree.is_present(i)
                             && self.commit.layout.mounted_node_index(n.id.0).is_some()
                         {
-                            let parent_node = n.parent().and_then(|pi| self.tree.nodes.get(pi));
+                            let parent_node = n.parent().and_then(|pi| self.tree.get_node(pi));
                             inspect::margin_and_flex(self.commit.layout.style(n.taffy), n, parent_node, self.geom(), self.viewport.0)
                         } else {
                             ([0.0; 4], None)
@@ -462,7 +463,7 @@ impl RuntimeCore {
         if key.is_empty() { return None; }
         let i = self.scroll_viewport_on(key, true, true)?;
         if self.subtree_exiting(i) || self.subtree_unmounted(i) { return None; }
-        let st = self.scroll.scrolls.get(&self.tree.nodes[i].id)?;
+        let st = self.scroll.scrolls.get(&self.tree.node(i).id)?;
         let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
         let max = [st.x.max as f32, st.max as f32];
         Some(self.build_viewport_scroll_pos(i, offset, max, crate::ScrollSource::None))
@@ -550,7 +551,7 @@ impl RuntimeCore {
     /// Presented shadows for node `i`: sprung `El::box_shadow`s followed by active
     /// `El::stuck_shadow`s scaled by their current sticky fade, matching paint order.
     #[doc(hidden)] pub fn presented_shadows_at(&self, i: usize) -> Vec<crate::el::Shadow> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let mut shadows: Vec<_> = n.vis.shadows.iter().enumerate().map(|(k, sh)| {
             let sh = self.shadow_at(n.id, k, sh);
             let mut color = P_SHADOWS.get(k).map_or(sh.color, |&p| self.color(n.id, p, sh.color));
@@ -634,12 +635,12 @@ impl RuntimeCore {
 
     pub fn presented_pose(&self, key: &str) -> Option<Pose> {
         let i = self.presented_index(key)?;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let store = self.scene.store();
         let shadows = self.presented_shadows_at(i);
         let moving = self.rect_springing(i)
             || anchor_ancestors(&self.tree.nodes, i).any(|p| {
-                let id = self.tree.nodes[p].id;
+                let id = self.tree.node(p).id;
                 paint_pose_springing(store, id)
                     || self.motion.loop_runs(id, store.node_time(id), self.reduced_motion)
             });
@@ -660,7 +661,7 @@ impl RuntimeCore {
     /// flight entries).
     pub fn element_details(&self, key: &str) -> Option<ElementDetails> {
         let i = self.presented_index(key)?;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let secure = self.tree.node_is_secure(i);
         let snap = n.cold.get().and_then(|c| c.scroll_snap.as_deref());
         Some(ElementDetails {
@@ -688,7 +689,7 @@ impl RuntimeCore {
     /// follow it, so they flip when the app changes theme itself).
     #[doc(hidden)] pub fn backdrop_dark(&self) -> Option<bool> {
         if self.transparent { return None; }
-        let n = self.tree.nodes.get(self.tree.app_root())?;
+        let n = self.tree.get_node(self.tree.app_root())?;
         let c = self.color(n.id, P_FILL, n.vis.fill);
         (c.a > 0.5).then_some(c.luminance() < 0.25)
     }
@@ -697,8 +698,8 @@ impl RuntimeCore {
     /// equals `key_or_path` or whose path contains `key_or_path`, reading `NodeCold` immutably
     /// without triggering CoW clones.
     #[doc(hidden)] pub fn input_snapshot_buffer(&self, key_or_path: &str) -> Option<(usize, usize)> {
-        let present = self.commit.memo.present_len.min(self.tree.nodes.len());
-        self.tree.nodes[..present].iter().find_map(|n| {
+        self.tree.walk_present().find_map(|i| {
+            let n = self.tree.node(i);
             let matches =
                 n.key.as_deref() == Some(key_or_path) || n.path.as_str().contains(key_or_path);
             if !matches {

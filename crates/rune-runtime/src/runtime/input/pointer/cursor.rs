@@ -63,7 +63,7 @@ impl RuntimeCore {
         let mut single: Option<usize> = None;
         let mut count = 0usize;
         for i in focus::ancestor_indices(&self.tree.nodes, Some(top)) {
-            if self.tree.nodes[i]
+            if self.tree.node(i)
                 .handlers
                 .get()
                 .is_some_and(|h| h.on_pointer_move.is_some())
@@ -80,13 +80,13 @@ impl RuntimeCore {
         // already confirmed its single hit entry contains `(x, y)`.
         if count == 1
             && single == Some(top)
-            && self.tree.nodes[top]
+            && self.tree.node(top)
                 .text()
                 .is_none_or(|t| t.cold.links.is_empty())
         {
             let point = self.pointer_event(top, x, y);
             self.frame.queue.push(Action::PointerMove(
-                self.tree.nodes[top].path.clone(),
+                self.tree.node(top).path.clone(),
                 point,
             ));
             return;
@@ -96,7 +96,7 @@ impl RuntimeCore {
             if self.hit_contains(id, rect, x, y)
                 && let Some(&i) = self.tree.node_index.get(&id)
                 && self.allowed(i)
-                && self.tree.nodes[i]
+                && self.tree.node(i)
                     .handlers
                     .get()
                     .is_some_and(|h| h.on_pointer_move.is_some())
@@ -108,7 +108,7 @@ impl RuntimeCore {
         for i in matched {
             let point = self.pointer_event(i, x, y);
             self.frame.queue.push(Action::PointerMove(
-                self.tree.nodes[i].path.clone(),
+                self.tree.node(i).path.clone(),
                 point,
             ));
         }
@@ -173,7 +173,7 @@ impl RuntimeCore {
         };
         let known_hover_top = match known_top {
             Some(None) => Some(None),
-            Some(Some(i)) if !self.tree.nodes[i].focus.hover_below => Some(Some(i)),
+            Some(Some(i)) if !self.tree.node(i).focus.hover_below => Some(Some(i)),
             _ => None,
         };
         self.refresh_hover_with_top(x, y, known_top);
@@ -358,7 +358,7 @@ impl RuntimeCore {
             return known_hover_top;
         };
         let (id, r, has_drag) = (
-            self.tree.nodes[i].id,
+            self.tree.node(i).id,
             self.node_target(i),
             is_drag && !self.node_disabled(i) && self.drags_with(i, button),
         );
@@ -384,7 +384,7 @@ impl RuntimeCore {
             self.sync_pressing_observer_bounds(inside);
         }
         if has_drag && drag_move && self.pointer.press.is_held() {
-            let path = self.tree.nodes[i].path.clone();
+            let path = self.tree.node(i).path.clone();
             let (dx, dy) = (x - at.0, y - at.1);
             let [lx, ly] = self.to_local(i, x, y);
             let d = Drag {
@@ -670,7 +670,7 @@ impl RuntimeCore {
             && self.paint.drawn.len() == self.tree.nodes.len()
             && self.paint.inh_scratch.len() == self.tree.nodes.len()
         {
-            for i in 0..self.tree.nodes.len() {
+            for i in self.tree.walk_present() {
                 if !self.is_disabled_control(i) || self.subtree_exiting(i) || !self.allowed(i) {
                     continue;
                 }

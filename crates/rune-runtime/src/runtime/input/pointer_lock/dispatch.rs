@@ -171,7 +171,7 @@ impl RuntimeCore {
             (!self.subtree_exiting(i)
                 && self.allowed(i)
                 && !self.node_disabled(i)
-                && self.tree.nodes[i].handlers.get().is_some_and(|h| h.pointer_lock.is_some()))
+                && self.tree.node(i).handlers.get().is_some_and(|h| h.pointer_lock.is_some()))
             .then_some(i)
         })
     }
@@ -272,7 +272,7 @@ impl RuntimeCore {
             return;
         }
         let Some(i) = self.pointer_lock_target() else { return };
-        let path = &self.tree.nodes[i].path;
+        let path = &self.tree.node(i).path;
         let current_mods = ModifiersSnapshot {
             mods: self.kbd.held_mods,
             key_modifier_state: self.kbd.key_modifier_state,

@@ -225,7 +225,7 @@ impl RuntimeCore {
     }
 
     fn node_down_handled(&self, i: usize, x: f32, y: f32, primary: bool) -> PointerHandled {
-        let Some(n) = self.tree.nodes.get(i) else {
+        let Some(n) = self.tree.get_node(i) else {
             return PointerHandled::None;
         };
         if !self.node_disabled(i) {
@@ -260,7 +260,7 @@ impl RuntimeCore {
     ) -> WindowPointerEvent {
         let k = self.zoom();
         let (node_id, role, trace_name, disabled) =
-            match node_idx.and_then(|i| self.tree.nodes.get(i).map(|n| (i, n))) {
+            match node_idx.and_then(|i| self.tree.get_node(i).map(|n| (i, n))) {
                 Some((i, n)) => (Some(n.id.0), n.role(), n.trace_name, self.node_disabled(i)),
                 None => (None, "", None, false),
             };

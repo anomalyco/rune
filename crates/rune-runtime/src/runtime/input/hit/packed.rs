@@ -275,7 +275,7 @@ impl RuntimeCore {
     /// applies only over its actual links (`link_at`).
     #[inline]
     #[doc(hidden)] pub fn is_link_only_primary_text(&self, i: usize) -> bool {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         n.input.is_none()
             && n.role() != "textbox"
             && !n.has_primary_handler()
@@ -291,7 +291,7 @@ impl RuntimeCore {
     /// Bakes `(node_idx, flags, turn_plus_one)` for node `i` while `self.tree.nodes[i]` is hot.
     #[inline]
     #[doc(hidden)] pub fn bake_hit_entry_meta(&self, i: usize) -> (u32, u16, u16) {
-        let Some(n) = self.tree.nodes.get(i) else {
+        let Some(n) = self.tree.get_node(i) else {
             return (u32::MAX, 0, 0);
         };
         let Ok(node_idx) = u32::try_from(i) else {
@@ -344,7 +344,7 @@ impl RuntimeCore {
         {
             flags |= HIT_UNIT_AXIS_ALIGNED;
         }
-        if i < self.commit.memo.present_len && self.knows_no_el_data() {
+        if self.tree.is_present(i) && self.knows_no_el_data() {
             flags |= HIT_NO_EL_DATA;
         }
         if self.paint.spatial.cur_sid_of(i) != 0 { flags |= HIT_HAS_SPATIAL; }
@@ -501,7 +501,7 @@ impl RuntimeCore {
             if i >= drawn_len
                 || (check_exit && self.subtree_exiting(i))
                 || (check_modal && !self.kbd.modal_member(i))
-                || scope.is_some_and(|sc| !self.tree.is_descendant(i, sc))
+                || scope.is_some_and(|sc| !self.tree.contains_descendant(sc, i))
             {
                 return None;
             }
@@ -567,10 +567,8 @@ impl RuntimeCore {
         let n = self.tree.nodes.len();
         let count = if order.is_empty() { n } else { order.len() };
         let has_any_data = if self.knows_no_el_data() {
-            let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
-            self.tree.nodes[present_len..]
-                .iter()
-                .any(|node| node.cold.get().is_some_and(|c| !c.data.is_empty()))
+            self.tree.exiting_slots()
+                .any(|i| self.tree.node(i).cold.get().is_some_and(|c| !c.data.is_empty()))
         } else {
             self.tree
                 .nodes
@@ -594,45 +592,28 @@ impl RuntimeCore {
         }
         pg.entries.clear();
         pg.entries.reserve(count.min(256));
-        for k in 0..count {
-            let i = if order.is_empty() { k } else { order[k] as usize };
-            let Some(h) = self.paint.inh_scratch.get(i) else {
-                continue;
-            };
-            let Some((rect, exact)) = self.node_conservative_screen_rect(i) else {
-                continue;
-            };
-            let Ok(node_idx) = u32::try_from(i) else {
-                continue;
-            };
+        let mut push_entry = |i: usize| {
+            let Some(h) = self.paint.inh_scratch.get(i) else { return };
+            let Some((rect, exact)) = self.node_conservative_screen_rect(i) else { return };
+            let Ok(node_idx) = u32::try_from(i) else { return };
             let mut flags = 0u32;
-            if h.opacity > 0.0 {
-                flags |= PICK_OPAQUE;
-            }
-            if exact {
-                flags |= PICK_EXACT;
-            }
-            if !has_any_data {
-                flags |= PICK_NO_EL_DATA;
-            }
+            if h.opacity > 0.0 { flags |= PICK_OPAQUE; }
+            if exact { flags |= PICK_EXACT; }
+            if !has_any_data { flags |= PICK_NO_EL_DATA; }
             let unit_aligned = self.paint.inh_mod_of(h).turn == 0
                 && self.paint.drawn_scale.get(i).copied().unwrap_or(1.0) == 1.0;
             if unit_aligned {
                 flags |= PICK_UNIT_AXIS_ALIGNED;
-                if self
-                    .paint
-                    .drawn
-                    .get(i)
-                    .is_some_and(|&d| rect_matches_drawn_bits(rect, d))
-                {
+                if self.paint.drawn.get(i).is_some_and(|&d| rect_matches_drawn_bits(rect, d)) {
                     flags |= PICK_RECT_IS_DRAWN;
                 }
             }
-            pg.entries.push(PickEntry {
-                rect,
-                node_idx,
-                flags,
-            });
+            pg.entries.push(PickEntry { rect, node_idx, flags });
+        };
+        if order.is_empty() {
+            for i in self.tree.walk_present().chain(self.tree.exiting_slots()) { push_entry(i); }
+        } else {
+            for &k in order { push_entry(k as usize); }
         }
         let (vw, vh) = self.viewport;
         if pg.entries.len() >= GRID_THRESHOLD {
@@ -688,7 +669,7 @@ impl RuntimeCore {
                 return None;
             }
             let i = e.node_idx as usize;
-            if scope.is_some_and(|sc| !self.tree.is_descendant(i, sc)) {
+            if scope.is_some_and(|sc| !self.tree.contains_descendant(sc, i)) {
                 return None;
             }
             if check_exit && self.subtree_exiting(i) {
@@ -765,7 +746,7 @@ impl RuntimeCore {
                 return;
             }
             let i = e.node_idx as usize;
-            if scope.is_some_and(|sc| !self.tree.is_descendant(i, sc)) {
+            if scope.is_some_and(|sc| !self.tree.contains_descendant(sc, i)) {
                 return;
             }
             if check_exit && self.subtree_exiting(i) {

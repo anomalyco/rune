@@ -115,13 +115,10 @@ impl crate::runtime::RuntimeCore {
         if !indices.preorder || self.tree.has_portal {
             return true;
         }
-        let nodes = &self.tree.nodes;
-        let present_len = self.commit.memo.present_len.min(nodes.len());
-        if root >= present_len {
+        if !self.tree.is_present(root) {
             return true;
         }
-        // In contiguous DFS pre-order, `root` is a leaf iff `root + 1` is not its direct child.
-        if root + 1 >= present_len || nodes[root + 1].parent() != Some(root) {
+        if self.tree.children(root).all(|c| self.tree.is_exiting(c)) {
             return false;
         }
         let Some(lists) = self.tree.fresh_node_lists(self.commit.commit_gen()) else {
@@ -131,28 +128,18 @@ impl crate::runtime::RuntimeCore {
         let Some(&cand) = lists.hover_or_press_nodes.get(lo) else {
             return false;
         };
-        if cand >= present_len {
+        if !self.tree.is_present(cand) {
             return false;
         }
         // Because `root`'s subtree is contiguous in DFS pre-order, the first candidate strictly
         // after `root` is a descendant iff any candidate in `hover_or_press_nodes` is.
-        let mut cur = nodes[cand].parent();
-        while let Some(p) = cur {
-            if p == root {
-                return true;
-            }
-            if p < root {
-                break;
-            }
-            cur = nodes[p].parent();
-        }
-        false
+        self.tree.contains_descendant(root, cand)
     }
 
     #[inline]
     fn node_has_subnode_hover(&self, i: usize) -> bool {
         (self.tree.has_link_hover || self.tree.has_text_hover_offset)
-            && self.tree.nodes[i]
+            && self.tree.node(i)
                 .text_spec()
                 .and_then(|t| t.cold.get())
                 .is_some_and(|c| c.on_link_hover.is_some() || c.on_hover_offset.is_some())

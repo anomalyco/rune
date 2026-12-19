@@ -364,6 +364,24 @@ fn is_window_caption(nodes: &[Node], n: &Node) -> bool {
     ancestor_indices(nodes, Some(candidate)).any(|k| k == root)
 }
 
+/// Like [`is_menu_modal_node`], walking `SlotTopo` direct children when `input_indices` is fresh.
+#[inline]
+pub(super) fn is_menu_modal_in(tree: &types::TreeState, i: usize) -> bool {
+    if tree.fresh_input_indices().is_none() {
+        return is_menu_modal_node(&tree.nodes, i);
+    }
+    let Some(node) = tree.get_node(i) else { return false };
+    let role = node.role();
+    if role == "menu" { return true; }
+    if matches!(role, "dialog" | "alertdialog" | "listbox") { return false; }
+    let i_present = tree.is_present(i);
+    tree.children(i).any(|j| {
+        !(i_present && tree.is_exiting(j))
+            && tree.node(j).role() == "menu"
+            && !tree.node(j).handlers.get().is_some_and(|h| h.modal.is_some())
+    })
+}
+
 /// Whether node `n` matches a modal scope selector `key` (key, path, or keyed suffix).
 #[doc(hidden)] pub fn matches_scope_key(n: &Node, key: &str, has_slash: bool) -> bool {
     n.named(key)
@@ -697,6 +715,7 @@ pub(super) fn focus_scope_matches(path: &str, scope: &str, ask: crate::el::Focus
 /// focus is handed only to Tab stops (`tab`) while any container out to the root has one; only
 /// then to any control (`any`). Anything else hands focus to any control. Focus that was in a
 /// roving group goes first to another of that group's items (`item`), whatever it was.
+// EG2-PR7A: pre-finalize_apply (called only from `focus_fallback` / `fallback_in_new`).
 fn rescue(lost_tab_stop: bool, at: usize, scopes: &[(usize, usize)], item: &dyn Fn(usize) -> Option<usize>, tab: &dyn Fn(usize) -> Option<usize>, any: &dyn Fn(usize) -> Option<usize>) -> Option<usize> {
     let pass = |ok: &dyn Fn(usize) -> Option<usize>| scopes.iter().find_map(|&(s, end)| {
         (at + 1..end).find_map(ok).or_else(|| (s + 1..at).rev().find_map(ok)).or_else(|| ok(s))

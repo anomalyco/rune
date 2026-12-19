@@ -537,7 +537,7 @@ impl RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     fn offer_physical(&mut self, app: &mut dyn AppDriver, event: &PhysicalInput, key_fallback: Option<crate::KeyFallback>, tx: &mut Tx, live: &mut Option<bool>, local: &mut Option<bool>, retained: &mut Option<bool>) -> bool {
         let Some(i) = self.kbd.focus.path().and_then(|p| self.node_index(p)) else { return false };
-        let Some(handler) = self.tree.nodes[i].focus.physical.clone() else { return false };
+        let Some(handler) = self.tree.node(i).focus.physical.clone() else { return false };
         let node_local = self.is_node_local_only(i);
         let mut one = Tx {
             key_repeat: matches!(event, PhysicalInput::Key { repeat: true, .. }),
@@ -556,7 +556,7 @@ impl RuntimeCore {
     /// The focused element's `on_focus_lost`; true if it ran. It never takes the event.
     fn observe_focus_lost(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, live: &mut Option<bool>, local: &mut Option<bool>, retained: &mut Option<bool>) -> bool {
         let Some(i) = self.kbd.focus.path().and_then(|p| self.node_index(p)) else { return false };
-        let Some(f) = self.tree.nodes[i].focus.focus_lost.clone() else { return false };
+        let Some(f) = self.tree.node(i).focus.focus_lost.clone() else { return false };
         let node_local = self.is_node_local_only(i);
         let mut one = self.transaction(app);
         f(app.states(), &mut one);

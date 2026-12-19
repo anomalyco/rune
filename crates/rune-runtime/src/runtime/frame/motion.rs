@@ -779,18 +779,18 @@ impl RuntimeCore {
                     && scroll.requests.keeps().any(|k| {
                         k.hold
                             .as_ref()
-                            .is_some_and(|h| h.path == tree.nodes[i].path)
+                            .is_some_and(|h| h.path == tree.node(i).path)
                     }))
-                    || tree.nodes[i]
+                    || tree.node(i)
                         .sticky
                         .as_deref()
                         .is_some_and(crate::el::Sticky::has_edge)
             },
             |i| {
                 !scene.exiting().is_empty()
-                    && std::iter::successors(Some(i), |&p| tree.nodes[p].parent()).any(|p| {
+                    && std::iter::successors(Some(i), |&p| tree.node(p).parent()).any(|p| {
                         matches!(
-                            scene.phase(tree.nodes[p].id),
+                            scene.phase(tree.node(p).id),
                             Some(PresencePhase::Exiting { .. })
                         )
                     })

@@ -183,7 +183,7 @@ impl RuntimeCore {
     /// Whether the focus is in, or under, a secure element.
     fn primary_focus_secure(&self) -> bool {
         self.focused_index().is_some_and(|i| {
-            std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).any(|k| self.tree.nodes[k].is_secure())
+            std::iter::successors(Some(i), |&p| self.tree.node(p).parent()).any(|k| self.tree.node(k).is_secure())
         })
     }
 
@@ -202,7 +202,7 @@ impl RuntimeCore {
                 None => input.edit.range(),
             };
             if a == b { return None; }
-            let path = self.focused_index().map(|i| self.tree.nodes[i].path.as_str());
+            let path = self.focused_index().map(|i| self.tree.node(i).path.as_str());
             return Some(hasher.hash_one(("field", path, a, b)));
         }
         let s = self.edit.selectable.phase.selection()?;
@@ -257,15 +257,15 @@ impl RuntimeCore {
             .filter(|&i| self.allowed(i) && !self.subtree_exiting(i))
             .and_then(|i| self.textbox_input(i))
         else { return false };
-        let blocked = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).any(|k| {
-            let n = &self.tree.nodes[k];
+        let blocked = std::iter::successors(Some(i), |&p| self.tree.node(p).parent()).any(|k| {
+            let n = self.tree.node(k);
             n.is_secure() || n.a11y.disabled || n.a11y.more.as_ref().is_some_and(|m| m.read_only())
         });
         if blocked { return false; }
-        let takes = self.tree.nodes[i].input.as_ref().is_some_and(|input| input.access.is_some());
+        let takes = self.tree.node(i).input.as_ref().is_some_and(|input| input.access.is_some());
         if !takes { return false; }
         self.place_caret(i, x, y);
-        self.edit.primary.paste = Some(self.tree.nodes[i].path.to_string());
+        self.edit.primary.paste = Some(self.tree.node(i).path.to_string());
         true
     }
 }

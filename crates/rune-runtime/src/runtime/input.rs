@@ -84,3 +84,104 @@ impl KeyOutcome {
         matches!(self, Self::Handled | Self::FocusExited)
     }
 }
+
+/// Next slot in `root`'s pre-order subtree after `cur`, skipping retained exiting subtrees when
+/// `root_present` is true.
+#[inline]
+pub(crate) fn next_preorder_descendant(
+    tree: &types::TreeState,
+    root: usize,
+    root_present: bool,
+    mut cur: usize,
+) -> Option<usize> {
+    let skip_exiting = |s: usize| root_present && tree.is_exiting(s);
+    if !skip_exiting(cur)
+        && let Some(c) = tree.children(cur).find(|&c| !skip_exiting(c))
+    {
+        return Some(c);
+    }
+    while cur != root {
+        let mut sib = tree.next_sibling(cur);
+        while let Some(s) = sib {
+            if !skip_exiting(s) {
+                return Some(s);
+            }
+            sib = tree.next_sibling(s);
+        }
+        cur = tree.parent_of(cur)?;
+    }
+    None
+}
+
+/// Stackless reverse pre-order walk of `root`'s subtree, skipping retained exiting subtrees when
+/// `root` is present, stopping early on [`std::ops::ControlFlow::Break`].
+pub(crate) fn for_each_rev_preorder<T>(
+    tree: &types::TreeState,
+    root: usize,
+    mut visit: impl FnMut(usize) -> std::ops::ControlFlow<T>,
+) -> Option<T> {
+    tree.get_node(root)?;
+    let root_present = tree.is_present(root);
+    let skip = |s: usize| root_present && tree.is_exiting(s);
+    let descend_right = |mut u: usize| -> usize {
+        while let Some(c) = tree.children_rev(u).find(|&c| !skip(c)) {
+            u = c;
+        }
+        u
+    };
+    let mut cur = descend_right(root);
+    loop {
+        if let std::ops::ControlFlow::Break(v) = visit(cur) {
+            return Some(v);
+        }
+        if cur == root {
+            return None;
+        }
+        let mut prev = tree.prev_sibling(cur);
+        while let Some(s) = prev {
+            if !skip(s) {
+                break;
+            }
+            prev = tree.prev_sibling(s);
+        }
+        cur = match prev {
+            Some(p) => descend_right(p),
+            None => tree.parent_of(cur)?,
+        };
+    }
+}
+
+/// Stackless reverse pre-order walk over present nodes rooted at [`types::TreeState::root_slot`],
+/// falling back to reverse slot order when `input_indices` is stale (e.g. direct test edits via
+/// `nodes_replaced()` without `sync_topo()`).
+#[inline]
+pub(crate) fn for_each_rev_present_safe<T>(
+    tree: &types::TreeState,
+    mut visit: impl FnMut(usize) -> std::ops::ControlFlow<T>,
+) -> Option<T> {
+    if tree.fresh_input_indices().is_some() {
+        let root = tree.root_slot().filter(|&r| tree.is_present(r))?;
+        for_each_rev_preorder(tree, root, visit)
+    } else {
+        (0..tree.nodes.len()).rev().find_map(|i| match visit(i) {
+            std::ops::ControlFlow::Break(v) => Some(v),
+            std::ops::ControlFlow::Continue(()) => None,
+        })
+    }
+}
+
+/// Finds the last present slot in pre-order matching `pred` (with stale-topology fallback via
+/// [`for_each_rev_present_safe`]).
+#[inline]
+pub(crate) fn find_rev_present_safe(
+    tree: &types::TreeState,
+    mut pred: impl FnMut(usize) -> bool,
+) -> Option<usize> {
+    for_each_rev_present_safe(tree, |i| {
+        if pred(i) {
+            std::ops::ControlFlow::Break(i)
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    })
+}

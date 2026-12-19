@@ -70,7 +70,7 @@ impl RuntimeCore {
         max: [f32; 2],
         source: crate::ScrollSource,
     ) -> crate::ScrollPos {
-        viewport_scroll_pos(&self.tree.nodes[i], self.geom(), &self.scene, offset, max, source)
+        viewport_scroll_pos(self.tree.node(i), self.geom(), &self.scene, offset, max, source)
     }
 
     /// A keep resolves against drawn geometry. Refresh just the thumb before the
@@ -79,7 +79,7 @@ impl RuntimeCore {
         let mut changed = false;
         let lists = self.node_lists();
         for &i in &lists.on_scroll_offset {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if n.hidden() { continue; }
             let Some(driver) = n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.scroll_chrome.as_ref()) else { continue };
             let Some(st) = self.scroll.scrolls.get_mut(&n.id) else { continue };
@@ -109,8 +109,8 @@ impl RuntimeCore {
     fn drawn_thumb_slot(&self, viewport: usize) -> Option<[f32; 2]> {
         // The scene already advanced the independent spring this tick. Use
         // the previous paint, matching IDs even if a row just remounted.
-        let owner = self.tree.nodes[viewport].parent()?;
-        let path = crate::child_path(&self.tree.nodes[owner].path, "scroll-bar");
+        let owner = self.tree.node(viewport).parent()?;
+        let path = crate::child_path(&self.tree.node(owner).path, "scroll-bar");
         let painted = |path: &str| {
             let id = self.tree.id_of_path(path)?;
             let i = self.tree.index_of_id(id)?;
@@ -150,7 +150,7 @@ impl RuntimeCore {
             });
         let lists = self.node_lists();
         for &i in &lists.on_scroll_offset {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if n.hidden() {
                 continue;
             }
@@ -278,7 +278,7 @@ impl RuntimeCore {
                 let attached = self
                     .tree
                     .index_of_id(id)
-                    .and_then(|idx| self.tree.nodes.get(idx))
+                    .and_then(|idx| self.tree.get_node(idx))
                     .is_some_and(|n| {
                         n.handlers
                             .get()
@@ -303,7 +303,7 @@ impl RuntimeCore {
                 continue;
             }
             let node_local = self.is_node_local_only(i);
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if n.hidden() {
                 continue;
             }
@@ -372,7 +372,7 @@ impl RuntimeCore {
                     let el_ctx = self
                         .tree
                         .index_of_id(node_id)
-                        .and_then(|idx| self.tree.nodes.get(idx))
+                        .and_then(|idx| self.tree.get_node(idx))
                         .map(|n| n.key.as_deref().unwrap_or(n.path.as_str()).to_owned());
                     self.handle_caught_panic_in(
                         app,

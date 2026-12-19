@@ -155,27 +155,27 @@ impl RuntimeCore {
     fn presented_pose_for(&self, i: usize) -> Option<(Vec2, Vec2, [f32; 4], Option<usize>)> {
         let bridge = self.paint.present.as_deref()?;
         if !bridge.has_active_layers() { return None; }
-        let target_node = self.tree.nodes.get(i)?;
+        let target_node = self.tree.get_node(i)?;
         let mut cur = Some(i);
         let (content, root_idx) = loop {
             let Some(idx) = cur else { break (bridge.content_for_node(target_node.id)?, None); };
-            let id = self.tree.nodes[idx].id;
+            let id = self.tree.node(idx).id;
             if let Some(c) = bridge.contents.iter().find(|c| c.root_node == id) { break (c, Some(idx)); }
-            cur = self.tree.nodes[idx].parent();
+            cur = self.tree.node(idx).parent();
         };
         let (content_delta, root_translation, clip) = bridge.presented_content_pose(content, self.present_event_time_s())?;
         let in_stationary = content.stationary_targets.count > 0 && {
             let mut c = Some(i);
             let mut found = false;
             while let Some(idx) = c {
-                if content.stationary_targets.contains_node(self.tree.nodes[idx].id) {
+                if content.stationary_targets.contains_node(self.tree.node(idx).id) {
                     found = true;
                     break;
                 }
                 if root_idx == Some(idx) {
                     break;
                 }
-                c = self.tree.nodes[idx].parent();
+                c = self.tree.node(idx).parent();
             }
             found
         };
@@ -224,7 +224,7 @@ impl RuntimeCore {
         let root_clip = self.paint.inh_scratch.get(root).map_or(crate::render::NO_CLIP, |h| self.paint.inh_clip_of(h)).map(|v| v / self.env.scale);
         let mut res = crate::runtime::intersect(shift(root_clip, root_t), outer);
         if root_clip.iter().all(|v| v.abs() >= open) { return crate::runtime::intersect(shift(clip_pt, d), res); }
-        let mut cur = if include_self { Some(i) } else { self.tree.nodes[i].parent() };
+        let mut cur = if include_self { Some(i) } else { self.tree.node(i).parent() };
         if cur == Some(root) { return res; }
         if clip_pt != root_clip {
             if clip_pt[0] > root_clip[0] && clip_pt[0].abs() < open { res[0] = res[0].max(clip_pt[0] + d.x); }
@@ -234,7 +234,7 @@ impl RuntimeCore {
         }
         while let Some(a) = cur {
             if a == root { break; }
-            let n = &self.tree.nodes[a];
+            let n = self.tree.node(a);
             if (n.vis.clip.is_some() || n.scroll.is_some() || n.collapsing()) && let Some(&b) = self.paint.drawn.get(a) {
                 let edges = [b[0], b[1], b[0] + b[2], b[1] + b[3]];
                 let own = if n.vis.clip.is_some() || n.scroll.is_some() { n.child_clip_axes().intersect(crate::render::NO_CLIP, edges) } else { edges };
@@ -255,13 +255,13 @@ impl RuntimeCore {
         if nodes.is_empty() { return; }
         let bridge = self.paint.has_active_retained_layers().then_some(self.paint.present.as_deref()).flatten();
         let Some(bridge) = bridge else {
-            nodes.retain(|&i| self.has_base_hit_id(self.tree.nodes[i].id));
+            nodes.retain(|&i| self.has_base_hit_id(self.tree.node(i).id));
             return;
         };
         if nodes.len() <= 64 {
             let (mut live, mut missing) = (0u64, 0u64);
             for (bit, &i) in nodes.iter().enumerate() {
-                if self.has_base_hit_id(self.tree.nodes[i].id) { live |= 1u64 << bit; } else { missing |= 1u64 << bit; }
+                if self.has_base_hit_id(self.tree.node(i).id) { live |= 1u64 << bit; } else { missing |= 1u64 << bit; }
             }
             if missing == 0 { return; }
             let query = bridge.effective_hit_query(&HitQuery::hover(Vec2::ZERO, self.present_event_time_s()));
@@ -275,7 +275,7 @@ impl RuntimeCore {
                     while rem != 0 {
                         let bit = rem.trailing_zeros() as usize;
                         rem &= rem - 1;
-                        if self.tree.nodes[nodes[bit]].id == entry_id { matched |= 1u64 << bit; }
+                        if self.tree.node(nodes[bit]).id == entry_id { matched |= 1u64 << bit; }
                     }
                     if matched != 0 && check_retained_entry(bridge, reg, &mut cur_layer, entry) {
                         live |= matched;
@@ -293,15 +293,15 @@ impl RuntimeCore {
             nodes.truncate(write);
             return;
         }
-        if nodes.iter().all(|&i| self.has_base_hit_id(self.tree.nodes[i].id)) { return; }
+        if nodes.iter().all(|&i| self.has_base_hit_id(self.tree.node(i).id)) { return; }
         let query = bridge.effective_hit_query(&HitQuery::hover(Vec2::ZERO, self.present_event_time_s()));
         let Ok((frame, _, targets)) = bridge.select_frame_for_query(&query) else {
-            nodes.retain(|&i| self.has_base_hit_id(self.tree.nodes[i].id));
+            nodes.retain(|&i| self.has_base_hit_id(self.tree.node(i).id));
             return;
         };
         let reg = targets.as_ref();
         nodes.retain(|&i| {
-            let id = self.tree.nodes[i].id;
+            let id = self.tree.node(i).id;
             self.has_base_hit_id(id) || has_retained_live_hit_in_frame(bridge, &frame, reg, id)
         });
     }
@@ -425,7 +425,7 @@ impl RuntimeCore {
         };
         if !self.win32_bare_drag_region(hit_i) || (exempt_only && !self.is_modal_exempt(hit_i)) { return DragHitKind::Client; }
         let hit = DragHitKind::Caption {
-            double_click: self.tree.nodes[hit_i].window_drag() == crate::el::WindowDrag::Drag,
+            double_click: self.tree.node(hit_i).window_drag() == crate::el::WindowDrag::Drag,
         };
         if !self.hit.has_help_hits() && !self.has_retained_help_hits() { return hit; }
         let mut help_pred = |hid: NodeId, hr: [f32; 4], link: Option<usize>| {

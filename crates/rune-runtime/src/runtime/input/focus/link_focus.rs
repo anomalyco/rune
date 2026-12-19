@@ -36,7 +36,7 @@ impl RuntimeCore {
         } else {
             self.live_index(path)?
         };
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.input.is_some() || n.focus.disabled || n.inert() {
             return None;
         }
@@ -61,10 +61,10 @@ impl RuntimeCore {
         }
         if let Some((old, old_ov, old_orig)) = old_nodes
             && self.paint.drawn.len() == old.len()
-            && let Some(&old_i) = self.tree.node_index.get(&self.tree.nodes[i].id)
+            && let Some(&old_i) = self.tree.node_index.get(&self.tree.node(i).id)
             && old.get(old_i).is_some_and(|o| {
                 let og = types::NodeGeom::prev(&self.commit.layout, old_ov, &self.tree.exiting_boxes, &self.tree.hidden_boxes, old_orig);
-                o.id == self.tree.nodes[i].id && og.target(old, old_i) == self.node_target(i)
+                o.id == self.tree.node(i).id && og.target(old, old_i) == self.node_target(i)
             })
             && let Some(d) = self.paint.drawn.get(old_i).copied().filter(|d| d[2] > 0.0 || d[3] > 0.0)
         {
@@ -110,8 +110,8 @@ impl RuntimeCore {
         let next = self.current_link_focus_target(old_nodes);
         let same = match (self.edit.link_focus_reported(), &next) {
             (Some(cur), Some((i, k, id, _, _))) => {
-                cur.path == self.tree.nodes[*i].path
-                    && cur.node_id == self.tree.nodes[*i].id
+                cur.path == self.tree.node(*i).path
+                    && cur.node_id == self.tree.node(*i).id
                     && cur.link_index == *k
                     && cur.link_id == *id
             }
@@ -132,22 +132,22 @@ impl RuntimeCore {
         let mut calls: Vec<(crate::el::LinkFocusFn, Option<String>, Option<[f32; 4]>, bool)> =
             Vec::with_capacity(2);
         if let Some(old) = prev
-            && next.as_ref().is_none_or(|(i, ..)| old.path != self.tree.nodes[*i].path)
+            && next.as_ref().is_none_or(|(i, ..)| old.path != self.tree.node(*i).path)
         {
             let ReportedLinkFocus { path: old_path, handler: old_handler, local_only: old_local, .. } = *old;
             let (leave_handler, leave_local) = self
                 .tree
                 .find_path(&old_path, |i| old_nodes.is_some() || !self.subtree_exiting(i))
                 .and_then(|i| {
-                    let f = self.tree.nodes[i].text_spec()?.cold.get()?.on_link_focus.clone()?;
+                    let f = self.tree.node(i).text_spec()?.cold.get()?.on_link_focus.clone()?;
                     Some((f, super::super::action::nodes_local_only(&self.tree.nodes, i)))
                 })
                 .unwrap_or((old_handler, old_local));
             calls.push((leave_handler, None, None, leave_local));
         }
         if let Some((i, k, id, handler, local_only)) = next {
-            let new_path = self.tree.nodes[i].path.to_string();
-            let new_node_id = self.tree.nodes[i].id;
+            let new_path = self.tree.node(i).path.to_string();
+            let new_node_id = self.tree.node(i).id;
             let rect = self.link_focus_rect(i, k, old_nodes);
             *self.edit.link_focus_reported_mut() = Some(Box::new(ReportedLinkFocus {
                 path: new_path,

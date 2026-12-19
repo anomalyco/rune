@@ -267,7 +267,7 @@ impl capture::PointerState {
 impl RuntimeCore {
     #[inline]
     fn arena_node_geometry_ready(&self, i: usize) -> bool {
-        self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.nodes[i].id)
+        self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.node(i).id)
     }
 
     fn arena_node_visible(&self, mut i: usize) -> bool {
@@ -279,7 +279,7 @@ impl RuntimeCore {
             return false;
         }
         loop {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if n.vis.opacity <= 0.001 {
                 return false;
             }
@@ -293,7 +293,7 @@ impl RuntimeCore {
         if !self.allowed(i) || self.node_disabled(i) || !self.arena_node_visible(i) {
             return None;
         }
-        let spec = self.tree.nodes[i].handlers.gestures.as_deref()?.gesture_arena.as_deref()?;
+        let spec = self.tree.node(i).handlers.gestures.as_deref()?.gesture_arena.as_deref()?;
         Some((i, spec.handler.clone()))
     }
 
@@ -304,7 +304,7 @@ impl RuntimeCore {
             if self.subtree_exiting(i) || !self.allowed(i) {
                 break;
             }
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if !self.node_disabled(i)
                 && self.arena_node_visible(i)
                 && let Some(spec) =

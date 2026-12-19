@@ -17,7 +17,7 @@ impl RuntimeCore {
             return indices.key_layers.iter().rev().copied().find(|&i| ok(i));
         }
         (0..self.tree.nodes.len()).rev().find(|&i| {
-            self.tree.nodes[i]
+            self.tree.node(i)
                 .handlers
                 .get()
                 .is_some_and(|h| h.key_layer.is_some() || h.key_layer_up.is_some())
@@ -34,7 +34,7 @@ impl RuntimeCore {
     /// Whether the focused element (including a scrolled-out virtual input) is `layer` or inside it.
     #[doc(hidden)] pub fn focus_inside_layer(&self, layer: usize) -> bool {
         let Some(p) = self.kbd.focus.path() else { return false };
-        let Some(node) = self.tree.nodes.get(layer) else { return false };
+        let Some(node) = self.tree.get_node(layer) else { return false };
         let root = node.path.as_str();
         p == root || root.is_empty() || (p.len() > root.len() && p.starts_with(root) && p.as_bytes()[root.len()] == b'/')
     }
@@ -66,7 +66,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn element_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
         let Some(i) = self.focused_index() else { return false };
         if !self.can_focus(i) || self.focused_input().is_some() { return false; }
-        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[i].flow() == crate::el::Flow::Rtl);
+        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.node(i).flow() == crate::el::Flow::Rtl);
         let took = self.dispatch_element_keys(app, i, ev, tx, layer_scope, false);
         tx.key_rtl = rtl;
         took
@@ -78,19 +78,19 @@ impl RuntimeCore {
         let len = self.tree.nodes.len();
         let mut handlers: Vec<_> = std::iter::successors(Some(i).filter(|&k| k < len), |&j| {
             crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
-                .or_else(|| self.tree.nodes.get(j)?.parent())
+                .or_else(|| self.tree.get_node(j)?.parent())
                 .filter(|&p| p < len)
         })
         .take(len)
         .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
         .filter_map(|j| {
-            let f = if preview { &self.tree.nodes[j].focus.key_preview } else { &self.tree.nodes[j].focus.key };
+            let f = if preview { &self.tree.node(j).focus.key_preview } else { &self.tree.node(j).focus.key };
             Some((j, f.clone()?))
         })
         .collect();
         if preview { handlers.reverse(); }
         let can_target = (!preview || (self.focused_index() == Some(i) && self.focused_input().is_none()))
-            && self.edit.focused_link_id(&self.tree.nodes[i]).is_none();
+            && self.edit.focused_link_id(self.tree.node(i)).is_none();
         let prev_on_focused = tx.key_on_focused;
         let mut took = false;
         for (j, f) in handlers {
@@ -107,13 +107,13 @@ impl RuntimeCore {
 
     /// Runs `layer`'s `El::key_layer` handler, returning whether it consumed `ev`.
     #[doc(hidden)] pub fn run_key_layer(&mut self, app: &mut dyn AppDriver, layer: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        let Some(f) = self.tree.nodes[layer].handlers.get().and_then(|h| h.key_layer.clone()) else { return false };
-        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[layer].flow() == crate::el::Flow::Rtl);
+        let Some(f) = self.tree.node(layer).handlers.get().and_then(|h| h.key_layer.clone()) else { return false };
+        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.node(layer).flow() == crate::el::Flow::Rtl);
         let prev_on_focused = std::mem::replace(
             &mut tx.key_on_focused,
             self.focused_index() == Some(layer)
                 && self.focused_input().is_none()
-                && self.edit.focused_link_id(&self.tree.nodes[layer]).is_none(),
+                && self.edit.focused_link_id(self.tree.node(layer)).is_none(),
         );
         let took = Tx::took(f(app.states(), ev, tx), tx);
         tx.key_on_focused = prev_on_focused;
@@ -124,8 +124,8 @@ impl RuntimeCore {
 
     /// Runs `layer`'s `El::key_layer_up` handler, logging and returning whether it consumed `ev`.
     #[doc(hidden)] pub fn take_key_layer_up(&mut self, app: &mut dyn AppDriver, layer: usize, ev: &KeyEvent, tx: &mut Tx, secure: bool) -> bool {
-        let Some(f) = self.tree.nodes[layer].handlers.get().and_then(|h| h.key_layer_up.clone()) else { return false };
-        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[layer].flow() == crate::el::Flow::Rtl);
+        let Some(f) = self.tree.node(layer).handlers.get().and_then(|h| h.key_layer_up.clone()) else { return false };
+        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.node(layer).flow() == crate::el::Flow::Rtl);
         let took = Tx::took(f(app.states(), ev, tx), tx);
         tx.key_rtl = rtl;
         if took {
@@ -151,15 +151,15 @@ impl RuntimeCore {
         let found = match self.tree.fresh_input_indices() {
             Some(indices) => indices.default_buttons.iter().rev().copied().find(|&i| ok(i)),
             None => (0..self.tree.nodes.len()).rev().find(|&i| {
-                self.tree.nodes[i].focus.default
-                    && self.tree.nodes[i].handlers.on_press.is_some()
+                self.tree.node(i).focus.default
+                    && self.tree.node(i).handlers.on_press.is_some()
                     && ok(i)
             }),
         };
         let Some(i) = found else { return false };
         if tx.key_repeat { tx.local_only = true; return true; }
-        let f = self.tree.nodes[i].handlers.on_press.clone().unwrap();
-        log_event!(self, "default {}", self.tree.nodes[i].path);
+        let f = self.tree.node(i).handlers.on_press.clone().unwrap();
+        log_event!(self, "default {}", self.tree.node(i).path);
         f(app.states(), tx);
         if self.is_node_local_only(i) { tx.local_only = true; }
         true
@@ -187,7 +187,7 @@ impl RuntimeCore {
         let mut best: Option<(usize, i32, bool, usize)> = None;
         let mut consider = |i: usize| {
             if !ok(i) { return; }
-            if self.tree.nodes[i].handlers.get().and_then(|h| h.on_escape.as_ref()).is_none() {
+            if self.tree.node(i).handlers.get().and_then(|h| h.on_escape.as_ref()).is_none() {
                 return;
             }
             let explicit = crate::runtime::commit::portal::effective_escape_band(&self.tree, i);
@@ -217,11 +217,11 @@ impl RuntimeCore {
         {
             return false;
         }
-        let Some(f) = self.tree.nodes[i].handlers.get().and_then(|h| h.on_escape.clone()) else {
+        let Some(f) = self.tree.node(i).handlers.get().and_then(|h| h.on_escape.clone()) else {
             return false;
         };
         if tx.key_repeat { tx.local_only = true; return true; }
-        log_event!(self, "escape {}", self.tree.nodes[i].path);
+        log_event!(self, "escape {}", self.tree.node(i).path);
         f(app.states(), tx);
         if self.is_node_local_only(i) { tx.local_only = true; }
         true
@@ -240,8 +240,8 @@ impl RuntimeCore {
                 }
                 up = nodes[s].parent();
             }
-            nodes.iter().enumerate()
-                .position(|(i, n)| n.named(selector) && !self.subtree_exiting(i))
+            self.tree.walk_present()
+                .find(|&i| self.tree.node(i).named(selector) && !self.subtree_exiting(i))
                 .and_then(|i| {
                     std::iter::successors(Some(i), |&p| nodes[p].parent())
                         .find(|&p| nodes[p].scroll.is_some())
@@ -255,8 +255,8 @@ impl RuntimeCore {
             {
                 return false;
             }
-            if let Some(i) = nodes.iter().enumerate()
-                .position(|(i, n)| n.named(&r.key) && !self.subtree_exiting(i))
+            if let Some(i) = self.tree.walk_present()
+                .find(|&i| self.tree.node(i).named(&r.key) && !self.subtree_exiting(i))
             {
                 return std::iter::successors(Some(i), |&p| nodes[p].parent())
                     .find(|&p| nodes[p].scroll.is_some())
@@ -301,9 +301,9 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn focus_and_reveal_inner(&mut self, app: &mut dyn AppDriver, target: usize, ring: bool, link_entry: link_focus::LinkFocusEntry, tx: &mut Tx) -> (bool, bool) {
-        let path = self.tree.nodes[target].path.clone();
-        let key = self.tree.nodes[target].key.clone();
-        let reveal_caret = self.tree.nodes[target].input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
+        let path = self.tree.node(target).path.clone();
+        let key = self.tree.node(target).key.clone();
+        let reveal_caret = self.tree.node(target).input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
         let (changed, cb_changed, cb_tx) = self.set_focus_collecting_with_links(app, Some(path.to_string()), ring, true, link_entry);
         if let Some(mut cb_tx) = cb_tx {
             let cb_asked_focus = cb_tx.blur
@@ -319,7 +319,7 @@ impl RuntimeCore {
                     Some(focus_machine::FocusRequest::Blur | focus_machine::FocusRequest::StepIn { .. }) => true,
                     Some(focus_machine::FocusRequest::Focus(scope, to, _, ask)) => {
                         let out_of_scope = scope.as_deref().is_some_and(|s| {
-                            s.is_empty() || !self.tree.nodes.get(target).and_then(|n| n.parent()).is_some_and(|p| super::focus_scope_matches(&self.tree.nodes[p].path, s, *ask))
+                            s.is_empty() || !self.tree.get_node(target).and_then(|n| n.parent()).is_some_and(|p| super::focus_scope_matches(&self.tree.node(p).path, s, *ask))
                         });
                         out_of_scope || (to != &path && key.as_deref() != Some(to.as_str()))
                     }
@@ -355,8 +355,9 @@ impl RuntimeCore {
                             .is_some_and(|g| nodes[g].focus.landmark_entry && in_mark(g)))
             })
             .or_else(|| {
-                (0..nodes.len())
-                    .find(|&j| nodes[j].focus.landmark_entry && self.can_focus(j) && in_mark(j))
+                self.tree
+                    .walk_present()
+                    .find(|&j| self.tree.node(j).focus.landmark_entry && self.can_focus(j) && in_mark(j))
             })
     }
 
@@ -368,7 +369,8 @@ impl RuntimeCore {
     fn cycle_landmark(&mut self, app: &mut dyn AppDriver, back: bool, tx: &mut Tx) -> bool {
         if self.has_window_modal() || self.focused_modal_layer().is_some() { return false; }
         let order = self.tab_order();
-        let marks: Vec<(usize, usize)> = (0..self.tree.nodes.len())
+        let marks: Vec<(usize, usize)> = self.tree
+            .walk_present()
             .filter(|&i| is_landmark(&self.tree.nodes, i) && self.allowed(i) && node_sized(&self.tree.nodes, self.geom(), i) && !self.subtree_exiting(i))
             .filter_map(|i| {
                 let first = order
@@ -391,7 +393,7 @@ impl RuntimeCore {
         let remembered = self
             .kbd
             .focus
-            .scope_memory(&self.tree.nodes[mark].path)
+            .scope_memory(&self.tree.node(mark).path)
             .and_then(|p| {
                 self.live(p).filter(|&j| {
                     self.can_focus(j) && landmark_of(&self.tree.nodes, j) == Some(mark)
@@ -413,11 +415,11 @@ impl RuntimeCore {
         // WAI-ARIA Select-Only Combobox: Alt+Down opens a focused combobox popup.
         if ev.mods.alt && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.logo || ev.mods.shift) && ev.key == Key::Down {
             let Some(i) = self.focused_index().filter(|&i| self.can_focus(i)) else { return Ignored; };
-            if self.tree.nodes[i].role() == "combobox" && self.tree.nodes[i].input.is_none() {
+            if self.tree.node(i).role() == "combobox" && self.tree.node(i).input.is_none() {
                 if tx.key_repeat { tx.local_only = true; return Local; }
                 self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
                 if !self.node_press_disabled(i)
-                    && let Some(f) = self.tree.nodes[i].handlers.on_press.clone()
+                    && let Some(f) = self.tree.node(i).handlers.on_press.clone()
                 {
                     tx.with_physical_key(physical_key, |tx| f(app.states(), tx));
                     if self.is_node_local_only(i) { tx.local_only = true; }
@@ -442,7 +444,7 @@ impl RuntimeCore {
         let repeat = tx.key_repeat;
         if ev.key == Key::Escape && let Some(i) = self.escape_modal() {
             if repeat { tx.local_only = true; return Local; }
-            if let Some(f) = self.tree.nodes[i].handlers.modal.as_ref().and_then(|m| m.dismiss.clone()) {
+            if let Some(f) = self.tree.node(i).handlers.modal.as_ref().and_then(|m| m.dismiss.clone()) {
                 self.set_focus(app, None, self.kbd.focus.keyboard());
                 f(app.states(), tx);
                 if self.is_node_local_only(i) { tx.local_only = true; }
@@ -477,10 +479,10 @@ impl RuntimeCore {
         if ev.mods.shift && !matches!(&ev.key, Key::Text(t) if !t.trim().is_empty()) { return Ignored; }
         // A slider's keys come before its group's arrows. On a text field (a spin button),
         // Left and Right stay with the caret.
-        if !self.node_disabled(i) && let Some(step) = self.tree.nodes[i].focus.step.clone() {
+        if !self.node_disabled(i) && let Some(step) = self.tree.node(i).focus.step.clone() {
             // A right-to-left slider runs from its right: Left raises it.
-            let rtl = self.tree.nodes[i].flow() == crate::el::Flow::Rtl;
-            let field = self.tree.nodes[i].input.is_some();
+            let rtl = self.tree.node(i).flow() == crate::el::Flow::Rtl;
+            let field = self.tree.node(i).input.is_some();
             let delta = match ev.key {
                 Key::Left if !field => Some(if rtl { 1 } else { -1 }),
                 Key::Right if !field => Some(if rtl { -1 } else { 1 }),
@@ -494,7 +496,7 @@ impl RuntimeCore {
                 return Handled;
             }
             if matches!(ev.key, Key::Home | Key::End) {
-                let Some(f) = self.tree.nodes[i].focus.step_limit.clone() else { return Ignored };
+                let Some(f) = self.tree.node(i).focus.step_limit.clone() else { return Ignored };
                 f(app.states(), ev.key == Key::End, tx);
                 if self.is_node_local_only(i) { tx.local_only = true; }
                 return Handled;
@@ -503,23 +505,23 @@ impl RuntimeCore {
         // A focused field inside a list row (an inline rename) keeps its letters and arrows.
         // When a focusable `focus_group` container holds focus itself, navigation and typeahead
         // enter its items directly (WAI-ARIA Menu and Listbox container focus).
-        if self.tree.nodes[i].input.is_none()
-            && !self.is_caret_browsing_node(&self.tree.nodes[i])
-            && let Some(g) = self.focus_group(i).or_else(|| self.tree.nodes[i].focus.group.then_some(i))
+        if self.tree.node(i).input.is_none()
+            && !self.is_caret_browsing_node(self.tree.node(i))
+            && let Some(g) = self.focus_group(i).or_else(|| self.tree.node(i).focus.group.then_some(i))
                 .filter(|&g| layer_scope.is_none_or(|l| self.node_inside_layer(g, l)))
         {
-            let items: Vec<_> = (0..self.tree.nodes.len()).filter(|&j| self.can_focus(j) && self.focus_group(j) == Some(g)).collect();
+            let items: Vec<_> = self.tree.walk_present().filter(|&j| self.can_focus(j) && self.focus_group(j) == Some(g)).collect();
             if let Some(outcome) = self.virtual_focus_group_key(app, ev, shown, i, g, &items, physical_key, tx) {
                 if outcome != Ignored {
-                    let cur_is_input = self.focused_index().is_some_and(|fi| self.tree.nodes[fi].input.is_some());
+                    let cur_is_input = self.focused_index().is_some_and(|fi| self.tree.node(fi).input.is_some());
                     return if outcome == Local && cur_is_input { Handled } else { outcome };
                 }
             } else if !items.is_empty() {
-                let (backward, forward) = focus_group_arrow_dir(&self.tree.nodes[g], &ev.key);
-                let clamped = focus_group_clamped(&self.tree.nodes[g]);
-                let wrap_disabled = self.tree.nodes[g].focus.group_wrap == Some(false);
+                let (backward, forward) = focus_group_arrow_dir(self.tree.node(g), &ev.key);
+                let clamped = focus_group_clamped(self.tree.node(g));
+                let wrap_disabled = self.tree.node(g).focus.group_wrap == Some(false);
                 let pos = items.iter().position(|&j| j == i);
-                let page = matches!(ev.key, Key::PageUp | Key::PageDown) && PAGED_ROLES.contains(&self.tree.nodes[g].role());
+                let page = matches!(ev.key, Key::PageUp | Key::PageDown) && PAGED_ROLES.contains(&self.tree.node(g).role());
                 let next = if backward || forward || page || matches!(ev.key, Key::Home | Key::End) {
                     self.kbd.type_select.reset();
                     Some(match (pos, &ev.key) {
@@ -533,23 +535,23 @@ impl RuntimeCore {
                         // A highlight the user cannot see yet appears where it is (a popup's checked
                         // item, else the first) before arrows move it; Up from nothing is the last
                         // unless wrapping is explicitly disabled.
-                        (Some(pos), _) if self.tree.nodes[i].focus.highlight.is_some() && !shown =>
-                            if backward && !self.tree.nodes[i].focus.selected && !wrap_disabled { items.len() - 1 } else { pos },
+                        (Some(pos), _) if self.tree.node(i).focus.highlight.is_some() && !shown =>
+                            if backward && !self.tree.node(i).focus.selected && !wrap_disabled { items.len() - 1 } else { pos },
                         (Some(pos), _) if clamped =>
                             if backward { pos.saturating_sub(1) } else { (pos + 1).min(items.len() - 1) },
                         (Some(pos), _) if backward => (pos + items.len() - 1) % items.len(),
                         (Some(pos), _) => (pos + 1) % items.len(),
                     })
-                } else if let Key::Text(t) = &ev.key && TYPE_SELECT_ROLES.contains(&self.tree.nodes[g].role()) && !t.trim().is_empty() {
+                } else if let Key::Text(t) = &ev.key && TYPE_SELECT_ROLES.contains(&self.tree.node(g).role()) && !t.trim().is_empty() {
                     let now = self.now_clock();
                     self.kbd.type_select(&self.tree.nodes, &items, pos, t, now)
                 } else { None };
                 if let Some(next) = next {
                     let target = items[next];
                     let moved = target != i;
-                    let move_info = (moved && self.tree.nodes[g].focus.on_group_move.is_some()).then(|| {
+                    let move_info = (moved && self.tree.node(g).focus.on_group_move.is_some()).then(|| {
                         self.virtual_focus_group_move_in_group(g, &items, target)
-                            .unwrap_or_else(|| crate::FocusGroupMove::from_parts(next, self.tree.nodes[target].key.as_deref().map(str::to_owned)))
+                            .unwrap_or_else(|| crate::FocusGroupMove::from_parts(next, self.tree.node(target).key.as_deref().map(str::to_owned)))
                     });
                     self.focus_and_reveal(app, target, tx);
                     if self.run_focus_group_callbacks(app, g, target, moved, move_info, physical_key, tx) {
@@ -558,11 +560,11 @@ impl RuntimeCore {
                     return Local;
                 }
             }
-        } else if self.tree.nodes[i].role() == "combobox" && self.tree.nodes[i].input.is_none() && matches!(ev.key, Key::Up | Key::Down) {
+        } else if self.tree.node(i).role() == "combobox" && self.tree.node(i).input.is_none() && matches!(ev.key, Key::Up | Key::Down) {
             // A popup button opens on its arrows as well as Space (NSPopUpButton).
             if repeat { tx.local_only = true; return Local; }
             if !self.node_press_disabled(i)
-                && let Some(f) = self.tree.nodes[i].handlers.on_press.clone()
+                && let Some(f) = self.tree.node(i).handlers.on_press.clone()
             {
                 tx.with_physical_key(physical_key, |tx| f(app.states(), tx));
                 if self.is_node_local_only(i) { tx.local_only = true; }
@@ -571,8 +573,8 @@ impl RuntimeCore {
             tx.local_only = true;
             return Local;
         }
-        if self.tree.nodes[i].input.is_none()
-            && !self.is_caret_browsing_node(&self.tree.nodes[i])
+        if self.tree.node(i).input.is_none()
+            && !self.is_caret_browsing_node(self.tree.node(i))
             && !self.scroller_owns_arrow(i, &ev.key)
             && self.directional_focus_key(app, ev, i, layer_scope, tx)
         {
@@ -582,9 +584,9 @@ impl RuntimeCore {
         // Space presses the focused control. Return presses only rows and links; for a button
         // it goes on to the default button (`default_button_key`, which ran first) or `on_key`.
         let space = ev.key == Key::Text(" ".into()) && !self.scrolls_on_space(i);
-        if self.tree.nodes[i].input.is_none() && (space || (ev.key == Key::Enter && self.takes_return(i))) {
+        if self.tree.node(i).input.is_none() && (space || (ev.key == Key::Enter && self.takes_return(i))) {
             // A row the user cannot see highlighted (the pointer left it) chooses nothing.
-            if self.tree.nodes[i].focus.highlight.is_some() && !shown { self.kbd.focus.step(focus_machine::FocusEvent::Pointed); tx.local_only = true; return Local; }
+            if self.tree.node(i).focus.highlight.is_some() && !shown { self.kbd.focus.step(focus_machine::FocusEvent::Pointed); tx.local_only = true; return Local; }
             if repeat { tx.local_only = true; return Local; }
             if space && self.space_activates_on_release(i) {
                 return self.arm_space(app, i, tx);
@@ -594,7 +596,7 @@ impl RuntimeCore {
                 return Handled;
             }
             if !self.node_press_disabled(i)
-                && let Some(f) = self.tree.nodes[i].handlers.on_press.clone()
+                && let Some(f) = self.tree.node(i).handlers.on_press.clone()
             {
                 tx.with_physical_key(physical_key, |tx| f(app.states(), tx));
                 if self.is_node_local_only(i) { tx.local_only = true; }
@@ -609,10 +611,10 @@ impl RuntimeCore {
     /// viewport's height of it, as a list's highlight pages in AppKit, at least one item on and
     /// stopping at the ends. Without a scroll view around it, the last (or first).
     #[doc(hidden)] pub fn page_item(&self, items: &[usize], pos: usize, down: bool) -> usize {
-        let at = &self.tree.nodes[items[pos]];
+        let at = self.tree.node(items[pos]);
         let at_t = self.node_target(items[pos]);
-        let page = std::iter::successors(at.parent(), |&p| self.tree.nodes[p].parent())
-            .find(|&p| self.tree.nodes[p].scroll.is_some()).map_or(f32::INFINITY, |v| self.node_h(&self.tree.nodes[v]));
+        let page = std::iter::successors(at.parent(), |&p| self.tree.node(p).parent())
+            .find(|&p| self.tree.node(p).scroll.is_some()).map_or(f32::INFINITY, |v| self.node_h(self.tree.node(v)));
         let within = |j: &usize| {
             let nt = self.node_target(items[*j]);
             if down { nt[3] - at_t[1] <= page + 0.5 } else { at_t[3] - nt[1] <= page + 0.5 }
@@ -640,10 +642,10 @@ impl RuntimeCore {
         tx: &mut Tx,
     ) -> bool {
         let action = (self.roving_follows(g, target) && !self.node_press_disabled(target))
-            .then(|| self.tree.nodes[target].handlers.on_press.clone())
+            .then(|| self.tree.node(target).handlers.on_press.clone())
             .flatten();
         let on_move = if moved {
-            self.tree.nodes[g].focus.on_group_move.clone()
+            self.tree.node(g).focus.on_group_move.clone()
         } else {
             None
         };

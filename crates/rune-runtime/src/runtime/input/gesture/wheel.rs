@@ -498,7 +498,7 @@ impl RuntimeCore {
                         self.scroll.wheel_lock.set_forward_curve(gesture, None);
                         let parent = self
                             .live_index(&path)
-                            .and_then(|i| self.tree.nodes[i].parent());
+                            .and_then(|i| self.tree.node(i).parent());
                         let rest = self.gesture_chain_from(parent, |g| g.wheel.is_some());
                         self.dispatch_wheel_chain(
                             app,
@@ -660,7 +660,7 @@ impl RuntimeCore {
             self.scroll.set_wheel_owner(gesture, WheelOwner::default());
             return WheelOutcome::Drop;
         };
-        let target_id = self.tree.nodes[target].id;
+        let target_id = self.tree.node(target).id;
         let prev_owner = self
             .scroll
             .wheel_lock
