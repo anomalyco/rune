@@ -2,11 +2,11 @@
 //! reclamation for [`Tape`](super::Tape).
 
 use super::name::{
-    TapeName, retain_by_mask, shrink_deque_hysteresis, shrink_deque_slack, shrink_vec_hysteresis,
-    shrink_vec_slack,
+    StableKey, TapeName, retain_by_mask, shrink_deque_hysteresis, shrink_deque_slack,
+    shrink_vec_hysteresis, shrink_vec_slack,
 };
 use super::ring::Mark;
-use super::{COMPACT_AT, Tape};
+use super::{COMPACT_AT, FIELDS, Tape};
 
 /// Dead element slots past which active 30 s [`Tape::trim_unused`] runs compaction.
 #[cfg(any(test, not(target_arch = "wasm32")))]
@@ -25,13 +25,8 @@ impl Tape {
         let total = self.names.len();
         if total >= self.compact_at {
             let min_dead = Self::budget_min_dead(total);
-            let scan_key = (total, self.evicted_nonempty_frames, min_dead);
-            if self.dead_slots_upper_bound() >= min_dead
-                && scan_key != self.last_budget_scan
-                && !self.compact_with_min_dead(min_dead)
-                && self.open.is_none()
-            {
-                self.last_budget_scan = scan_key;
+            if self.free_slots.len() >= min_dead {
+                self.compact_with_min_dead(min_dead);
             }
             self.compact_at = next_compact_at(self.names.len());
             self.shrink_slack();
@@ -57,6 +52,11 @@ impl Tape {
         shrink_vec_slack(&mut self.last, 32);
         shrink_vec_slack(&mut self.seen, 32);
         shrink_vec_slack(&mut self.base, 32);
+        shrink_vec_slack(&mut self.ring_refs, 32);
+        shrink_vec_slack(&mut self.free_slots, 32);
+        let scratch_floor = self.names.len().max(32);
+        shrink_vec_hysteresis(&mut self.keep_scratch, scratch_floor);
+        shrink_vec_hysteresis(&mut self.map_scratch, scratch_floor);
     }
 
     /// O(1) upper bound on dead element slots (`names.len() - max(live_base_count, present.len())`).
@@ -85,15 +85,8 @@ impl Tape {
             usize::MAX
         };
         let min_dead = TRIM_COMPACT_DEAD_SLOTS.min(ratio_min);
-        if self.dead_slots_upper_bound() >= min_dead
-            && (total, self.evicted_nonempty_frames) != self.last_trim_scan
-        {
-            if self.compact_with_min_dead(min_dead) {
-                self.compact_at = next_compact_at(self.names.len());
-                self.last_trim_scan = (0, 0);
-            } else {
-                self.last_trim_scan = (total, self.evicted_nonempty_frames);
-            }
+        if self.free_slots.len() >= min_dead && self.compact_with_min_dead(min_dead) {
+            self.compact_at = next_compact_at(self.names.len());
         }
         self.shrink_slack();
         self.sync_gauge();
@@ -131,6 +124,10 @@ impl Tape {
         shrink_vec_hysteresis(&mut self.last, 32);
         shrink_vec_hysteresis(&mut self.seen, 32);
         shrink_vec_hysteresis(&mut self.base, 32);
+        shrink_vec_hysteresis(&mut self.ring_refs, 32);
+        shrink_vec_hysteresis(&mut self.free_slots, 32);
+        shrink_vec_hysteresis(&mut self.keep_scratch, 0);
+        shrink_vec_hysteresis(&mut self.map_scratch, 0);
     }
 
     #[inline]
@@ -143,16 +140,10 @@ impl Tape {
         if self.heap_bytes() <= self.max_bytes {
             return;
         }
-        let total = self.names.len();
-        let min_dead = Self::budget_min_dead(total);
-        let scan_key = (total, self.evicted_nonempty_frames, min_dead);
-        if self.dead_slots_upper_bound() >= min_dead && scan_key != self.last_budget_scan {
-            if self.compact_with_min_dead(min_dead) {
-                self.compact_at = next_compact_at(self.names.len());
-                self.shrink_for_budget();
-            } else if self.open.is_none() {
-                self.last_budget_scan = scan_key;
-            }
+        let min_dead = Self::budget_min_dead(self.names.len());
+        if self.free_slots.len() >= min_dead && self.compact_with_min_dead(min_dead) {
+            self.compact_at = next_compact_at(self.names.len());
+            self.shrink_for_budget();
         }
     }
 
@@ -165,8 +156,6 @@ impl Tape {
         }
         self.compact_with_min_dead(1);
         self.compact_at = next_compact_at(self.names.len());
-        self.last_trim_scan = (0, 0);
-        self.last_budget_scan = (0, 0, 0);
         self.ids.shrink_to_fit();
         self.ring.shrink_to_fit();
         self.clock.shrink_to_fit();
@@ -179,68 +168,90 @@ impl Tape {
         self.last.shrink_to_fit();
         self.seen.shrink_to_fit();
         self.base.shrink_to_fit();
+        self.ring_refs.shrink_to_fit();
+        self.free_slots.shrink_to_fit();
+        self.keep_scratch.shrink_to_fit();
+        self.map_scratch.shrink_to_fit();
         self.sync_gauge();
     }
 
-    /// Forgets elements nothing kept refers to (not on screen, not in `base`, and in no kept frame)
-    /// when at least `min_dead` slots can be reclaimed. Returns `true` if compaction ran.
+    /// Compacts reclaimed `free_slots` (tracked in O(1) via `ring_refs`, with zero `ring` live
+    /// scans) when at least `min_dead` dead slots are queued. Truncates in place without rewriting
+    /// `ring` when all dead slots are strictly trailing. Returns `true` if compaction ran.
     fn compact_with_min_dead(&mut self, min_dead: usize) -> bool {
         if self.open.is_some() {
             return false;
         }
-        if self.names.is_empty()
-            || self.live_base_count == self.names.len()
-            || self.present.len() == self.names.len()
-        {
+        let dead = self.free_slots.len();
+        if dead == 0 || dead < min_dead || self.names.is_empty() {
             self.next_present.clear();
             return false;
         }
-        let mut keep = vec![false; self.names.len()];
-        for &id in &self.present {
-            keep[id as usize] = true;
-        }
-        for (k, b) in keep.iter_mut().zip(&self.base) {
-            *k |= b.is_some();
-        }
-        // Check `present ∪ base` before scanning `ring`: disjoint live sets exit in O(names).
-        let unkept_before_ring = keep.iter().filter(|&&k| !k).count();
-        if unkept_before_ring < min_dead {
+        let total = self.names.len();
+        let next = total - dead;
+        let any_moved = self.free_slots.iter().any(|&id| (id as usize) < next);
+        if !any_moved {
+            #[cfg(debug_assertions)]
+            for &id in &self.free_slots {
+                let i = id as usize;
+                debug_assert_eq!(self.ring_refs[i], 0);
+                debug_assert!(self.base[i].is_none());
+                debug_assert_ne!(self.seen[i], self.serial);
+            }
+            self.element_keys.truncate(next);
+            self.names.truncate(next);
+            self.static_names.truncate(next);
+            self.last.truncate(next);
+            self.seen.truncate(next);
+            self.base.truncate(next);
+            self.ring_refs.truncate(next);
+            self.free_slots.clear();
             self.next_present.clear();
-            return false;
+            return true;
         }
-        #[cfg(any(test, feature = "test-helpers"))]
-        {
-            self.ring_live_scans = self.ring_live_scans.saturating_add(1);
+        self.keep_scratch.clear();
+        self.keep_scratch.resize(total, true);
+        for &id in &self.free_slots {
+            let i = id as usize;
+            debug_assert_eq!(self.ring_refs[i], 0);
+            debug_assert!(self.base[i].is_none());
+            debug_assert_ne!(self.seen[i], self.serial);
+            debug_assert!(self.keep_scratch[i], "duplicate free slot {id}");
+            self.keep_scratch[i] = false;
         }
-        self.ring.mark_live_ids(&self.frames, &mut keep);
-        let actual_dead = keep.iter().filter(|&&k| !k).count();
-        if actual_dead < min_dead {
-            self.next_present.clear();
-            return false;
-        }
-        let mut map = vec![u32::MAX; keep.len()];
-        let mut next = 0u32;
-        for (m, k) in map.iter_mut().zip(&keep) {
-            if *k {
-                *m = next;
-                next += 1;
+        self.map_scratch.clear();
+        self.map_scratch.resize(total, u32::MAX);
+        let mut dst = 0u32;
+        for (m, &k) in self.map_scratch.iter_mut().zip(&self.keep_scratch) {
+            if k {
+                *m = dst;
+                dst += 1;
             }
         }
-        retain_by_mask(&mut self.element_keys, &keep);
-        retain_by_mask(&mut self.names, &keep);
-        retain_by_mask(&mut self.static_names, &keep);
-        self.name_bytes = self
-            .names
-            .iter()
-            .fold(0u64, |acc, n| acc.saturating_add(n.len() as u64));
-        self.name_heap_bytes = self.names.iter().map(TapeName::heap_bytes).sum();
-        retain_by_mask(&mut self.last, &keep);
-        retain_by_mask(&mut self.seen, &keep);
-        retain_by_mask(&mut self.base, &keep);
+        debug_assert_eq!(dst as usize, next);
+        retain_by_mask(&mut self.element_keys, &self.keep_scratch);
+        retain_by_mask(&mut self.names, &self.keep_scratch);
+        retain_by_mask(&mut self.static_names, &self.keep_scratch);
+        retain_by_mask(&mut self.last, &self.keep_scratch);
+        retain_by_mask(&mut self.seen, &self.keep_scratch);
+        retain_by_mask(&mut self.base, &self.keep_scratch);
+        retain_by_mask(&mut self.ring_refs, &self.keep_scratch);
+        self.free_slots.clear();
         debug_assert_eq!(
             self.live_base_count,
             self.base.iter().filter(|b| b.is_some()).count()
         );
+        debug_assert_eq!(
+            self.name_bytes,
+            self.names
+                .iter()
+                .fold(0u64, |acc, n| acc.saturating_add(n.len() as u64))
+        );
+        debug_assert_eq!(
+            self.name_heap_bytes,
+            self.names.iter().map(TapeName::heap_bytes).sum::<usize>()
+        );
+        let map = &self.map_scratch;
         self.ids.retain(|_, id| {
             *id = map[*id as usize];
             *id != u32::MAX
@@ -249,13 +260,50 @@ impl Tape {
             *id = map[*id as usize];
         }
         self.next_present.clear();
-        self.ring.remap_ids(&mut self.frames, &map);
-        self.last_budget_scan = (0, 0, 0);
-        #[cfg(any(test, not(target_arch = "wasm32")))]
-        {
-            self.last_trim_scan = (0, 0);
+        if !self.ring.is_empty() {
+            self.ring.remap_ids(&mut self.frames, map);
+            #[cfg(any(test, feature = "test-helpers"))]
+            {
+                self.ring_remaps = self.ring_remaps.saturating_add(1);
+            }
         }
+        self.keep_scratch.clear();
+        self.map_scratch.clear();
         true
+    }
+
+    #[inline]
+    fn clear_reclaimed_slot(&mut self, id: u32) {
+        let i = id as usize;
+        let old_key = std::mem::replace(&mut self.element_keys[i], StableKey::free_slot(id));
+        let _removed = self.ids.remove(&old_key);
+        debug_assert_eq!(_removed, Some(id));
+        let old_name = std::mem::replace(&mut self.names[i], TapeName::EMPTY);
+        self.name_bytes = self.name_bytes.saturating_sub(old_name.len() as u64);
+        self.name_heap_bytes = self.name_heap_bytes.saturating_sub(old_name.heap_bytes());
+        self.static_names[i] = false;
+        self.seen[i] = 0;
+        self.last[i] = [i32::MIN; FIELDS];
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn reclaim_aborted_frame_slots(&mut self) {
+        self.seen.fill(0);
+        for &id in &self.present {
+            self.seen[id as usize] = self.serial;
+        }
+        for i in 0..self.names.len() {
+            if self.ring_refs[i] == 0
+                && self.base[i].is_none()
+                && self.seen[i] != self.serial
+                && self.ids.contains_key(&self.element_keys[i])
+            {
+                let id = i as u32;
+                self.clear_reclaimed_slot(id);
+                self.free_slots.push(id);
+            }
+        }
     }
 
     #[inline]
@@ -289,21 +337,31 @@ impl Tape {
         self.evict(t);
     }
 
-    fn evict_front_frame(&mut self) -> usize {
+    fn evict_front_frame(&mut self) {
         let Some(mark) = self.frames.pop_front() else {
-            return 0;
+            return;
         };
         self.evicted_frames = self.evicted_frames.saturating_add(1);
-        if mark.byte_len > 0 {
-            self.evicted_nonempty_frames = self.evicted_nonempty_frames.saturating_add(1);
-        }
-        let disappeared = self.ring.drain_frame_into_base(
+        let serial = self.serial;
+        let seen = &self.seen;
+        let free_slots = &mut self.free_slots;
+        let free_start = free_slots.len();
+        self.ring.drain_frame_into_base(
             mark.byte_len as usize,
             &mut self.base,
             &mut self.live_base_count,
+            &mut self.ring_refs,
+            |id| {
+                if seen[id as usize] != serial {
+                    free_slots.push(id);
+                }
+            },
         );
+        for idx in free_start..self.free_slots.len() {
+            let id = self.free_slots[idx];
+            self.clear_reclaimed_slot(id);
+        }
         self.clock.on_pop_front(self.frames.front_mut());
-        disappeared
     }
 
     fn evict(&mut self, now: f64) {
@@ -326,18 +384,19 @@ impl Tape {
         }
 
         // 3. Evict oldest frames until physical `heap_bytes()` fits within `max_bytes`, always
-        //    keeping at least one frame (and never looping when `frames` is empty). Count actual
-        //    `Some -> None` disappearance transitions so equal-size churn triggers batched
-        //    compaction without draining history down to a single frame.
+        //    keeping at least one frame (and never looping when `frames` is empty). Reclaimed dead
+        //    slots free their dynamic names immediately and trigger batched table compaction only
+        //    once `free_slots.len()` reaches `budget_min_dead`.
         let mut evicted_any = false;
-        let mut disappeared = 0usize;
         let mut frames_cap = self.frames.capacity();
         while self.frames.len() > 1 && self.heap_bytes() > self.max_bytes {
-            disappeared = disappeared.saturating_add(self.evict_front_frame());
+            self.evict_front_frame();
             evicted_any = true;
+            if self.heap_bytes() <= self.max_bytes {
+                break;
+            }
             let compact_batch = Self::budget_min_dead(self.names.len());
-            if disappeared >= compact_batch && !self.ring_dominates_budget() {
-                disappeared = 0;
+            if self.free_slots.len() >= compact_batch && !self.ring_dominates_budget() {
                 self.reclaim_for_budget();
                 frames_cap = self.frames.capacity();
             } else if self.frames.len().max(16).saturating_mul(2) < frames_cap {

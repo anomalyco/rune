@@ -9,9 +9,11 @@ use std::time::Duration;
 
 use crate::el::PassiveShapeMode;
 use crate::render::KIND_RECT;
+use crate::rewind::Rewind;
 use crate::runtime::AnimSource;
 use crate::{
-    CaretStyle, Color, Cx, Cycle, El, Env, Runtime, TextEdit, TextStyle, col, el, text_input,
+    CaretStyle, Color, Cx, Cycle, Easing, El, Env, ManualClock, Runtime, ScrollSpec, TextEdit,
+    TextStyle, col, el, text_input,
 };
 
 const DT: f64 = 1.0 / 60.0;
@@ -660,4 +662,215 @@ fn hard_caret_blink_steps_visible_hidden_visible_resting_in_place_with_exact_dam
         checked.frame(dt);
         assert_eq!(checked.core_mut().loop_checked(), Some((0, 0.0)), "{label}");
     }
+}
+
+#[test]
+fn scroll_and_offset_fast_paths_unblock_paused_and_exact_active_rewind() {
+    fn attach_clock<S: 'static>(rt: &mut Runtime<S>, hz: f64, start_s: f64) {
+        rt.set_system_reduced_motion(false);
+        rt.set_live_visible(true);
+        rt.core_mut().wall_start = Some(crate::time::now());
+        let mut clock = ManualClock::new(hz);
+        clock.seek(start_s);
+        rt.core_mut().frame.set_test_clock(clock);
+    }
+    fn assert_rewind_eq(actual: &Rewind, expected: &Rewind, label: &str) {
+        let ca = actual.freeze();
+        let cb = expected.freeze();
+        assert_eq!(ca.len(), cb.len(), "{label}: rewind frame count mismatch");
+        for k in 0..ca.len() {
+            assert_eq!(ca.frame(k), cb.frame(k), "{label}: rewind frame {k} differed");
+            assert_eq!(ca.changes(k), cb.changes(k), "{label}: rewind changes {k} differed");
+        }
+    }
+
+    // 1. Scroll with keyed visible children: active Rewind runs exact at 1.0x with tape parity,
+    //    unkeyed children run at 1.25x, keyed 1.25x fails closed while recording, unblocks when
+    //    paused, and forces a sync frame on resume.
+    const SCROLL_DT: f64 = 1.0 / 128.0;
+    struct ScrollRewindState {
+        keyed_children: bool,
+        rewind: Rewind,
+    }
+    fn scroll_view(s: &ScrollRewindState, _: &mut Cx<ScrollRewindState>) -> El {
+        let card = |k: &'static str, c: Color| {
+            let e = el().size(260.0, 36.0).fill(c);
+            if s.keyed_children { e.key(k) } else { e }
+        };
+        let list = col()
+            .w_full()
+            .pt(80.0)
+            .gap(12.0)
+            .child(card("c1", BAR_A))
+            .child(card("c2", BAR_B))
+            .child(el().size(10.0, 480.0));
+        col().size(360.0, 380.0).child(
+            col().key("vp").size(320.0, 340.0).scroll(ScrollSpec { stick_bottom: false }).child(list),
+        )
+    }
+    let make_scroll = |scale: f32, keyed_children: bool| {
+        let mut rt = Runtime::new(
+            ScrollRewindState { keyed_children, rewind: Rewind::new() },
+            scroll_view,
+            (360.0, 380.0),
+            Env::new(true, scale),
+        );
+        attach_clock(&mut rt, 128.0, 1.0);
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            tx.record_rewind(Some(&s.rewind));
+            tx.scroll_to("vp", 0.0, 180.0);
+        });
+        rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.0 + SCROLL_DT);
+        rt.frame(SCROLL_DT);
+        rt
+    };
+
+    for (scale, keyed, label) in [
+        (1.0, true, "scroll-1x-keyed"),
+        (1.25, false, "scroll-1.25x-unkeyed"),
+    ] {
+        let (mut fast, mut ref_rt) = (make_scroll(scale, keyed), make_scroll(scale, keyed));
+        assert_eq!(fast.core().paint.keep.or_init().cycles.scrolls.len(), 1, "{label}");
+        let mut now = 1.0 + SCROLL_DT;
+        let mut hits = 0usize;
+        for step in 0..30usize {
+            now += SCROLL_DT;
+            fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+            ref_rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+            if fast.core_mut().loop_step(SCROLL_DT).is_ok() {
+                hits += 1;
+            } else {
+                fast.frame(SCROLL_DT);
+            }
+            if let Some(f) = ref_rt.core_mut().paint.fast.get_mut() { f.idle_stamp = None; }
+            ref_rt.frame(SCROLL_DT);
+            assert_bit_identical(&fast, &ref_rt, &format!("{label} step={step}"));
+        }
+        assert!(hits >= 3, "{label}: expected >= 3 scroll loop_step hits, got {hits}");
+        assert_rewind_eq(&fast.state.rewind, &ref_rt.state.rewind, label);
+    }
+
+    let mut frac = make_scroll(1.25, true);
+    assert_eq!(frac.core().paint.keep.or_init().cycles.scrolls.len(), 1);
+    let mut now = 1.0 + 2.0 * SCROLL_DT;
+    frac.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+    assert_eq!(
+        frac.core_mut().loop_step(SCROLL_DT),
+        Err("motion: a scroll"),
+        "non-pow2 keyed scroll must fail closed while Rewind is actively recording"
+    );
+    drop(frac.state.rewind.freeze());
+    let frozen_frames = frac.state.rewind.frames();
+    let mut paused_hits = 0usize;
+    for _ in 0..4usize {
+        if frac.core_mut().loop_step(SCROLL_DT).is_ok() {
+            paused_hits += 1;
+            now += SCROLL_DT;
+            frac.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+        } else {
+            break;
+        }
+    }
+    assert!(paused_hits >= 3, "paused Rewind must unblock fractional keyed scroll, got {paused_hits}");
+    assert_eq!(frac.state.rewind.frames(), frozen_frames, "paused Rewind must stay frozen");
+    frac.state.rewind.resume();
+    assert_eq!(
+        frac.core_mut().loop_step(SCROLL_DT),
+        Err("rewind: needs sync"),
+        "resuming Rewind must force a sync frame before the next loop_step"
+    );
+    frac.frame(SCROLL_DT);
+    assert_eq!(frac.state.rewind.frames(), frozen_frames + 1);
+
+    // 2. Rigid `OffsetTrackSlot` at 1.25x with keyed mover: patches in place under active Rewind
+    //    (both quiet `frame()` and `loop_step()`) with tape parity, and stays unblocked paused.
+    struct OffsetRewindState {
+        x: f32,
+        rewind: Rewind,
+    }
+    fn offset_view(s: &OffsetRewindState, _: &mut Cx<OffsetRewindState>) -> El {
+        el().w_full().h_full().fill(CARET_COLOR).child(
+            el().key("clip")
+                .absolute(40.0, 64.0)
+                .size(160.0, 80.0)
+                .clip_soft(0.0)
+                .child(
+                    el().key("mover")
+                        .absolute(16.0, 16.0)
+                        .size(40.0, 24.0)
+                        .fill(SEL_COLOR)
+                        .hit()
+                        .motion_snaps()
+                        .offset(s.x, 0.0),
+                ),
+        )
+    }
+    let make_offset = || {
+        let mut rt = Runtime::new(
+            OffsetRewindState { x: 0.0, rewind: Rewind::new() },
+            offset_view,
+            (260.0, 160.0),
+            Env::new(true, 1.25),
+        );
+        attach_clock(&mut rt, 60.0, 1.0);
+        rt.frame(0.0);
+        rt.pointer_move(4.0, 4.0);
+        rt.update(|s, tx| {
+            tx.record_rewind(Some(&s.rewind));
+            s.x = 40.0;
+            tx.motion_curve(rune_motion::Curve::tween(0.4, Easing::LINEAR));
+        });
+        rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.0 + DT);
+        rt.frame(DT);
+        rt
+    };
+    let (mut ofast, mut oref) = (make_offset(), make_offset());
+    assert_eq!(ofast.core().paint.keep.or_init().cycles.offsets.len(), 1);
+    let mut onow = 1.0 + DT;
+    let q0 = ofast.core().paint.fast.or_init().quiet_loop_patches;
+    for step in 0..5usize {
+        onow += DT;
+        ofast.core_mut().frame.test_clock_mut().expect("manual clock").seek(onow);
+        oref.core_mut().frame.test_clock_mut().expect("manual clock").seek(onow);
+        if let Some(f) = oref.core_mut().paint.fast.get_mut() { f.idle_stamp = None; }
+        ofast.frame(DT);
+        oref.frame(DT);
+        assert_bit_identical(&ofast, &oref, &format!("offset quiet step={step}"));
+    }
+    assert!(ofast.core().paint.fast.or_init().quiet_loop_patches > q0);
+    let mut ohits = 0usize;
+    for step in 0..8usize {
+        onow += DT;
+        ofast.core_mut().frame.test_clock_mut().expect("manual clock").seek(onow);
+        oref.core_mut().frame.test_clock_mut().expect("manual clock").seek(onow);
+        if ofast.core_mut().loop_step(DT).is_ok() {
+            ohits += 1;
+        } else {
+            ofast.frame(DT);
+        }
+        if let Some(f) = oref.core_mut().paint.fast.get_mut() { f.idle_stamp = None; }
+        oref.frame(DT);
+        assert_bit_identical(&ofast, &oref, &format!("offset loop_step step={step}"));
+    }
+    assert!(ohits >= 3, "expected >= 3 active-Rewind offset loop_step hits, got {ohits}");
+    assert_rewind_eq(&ofast.state.rewind, &oref.state.rewind, "offset-1.25x");
+
+    let ofrozen = ofast.state.rewind.frames();
+    let mut opaused_hits = 0usize;
+    for _ in 0..4usize {
+        onow += DT;
+        ofast.core_mut().frame.test_clock_mut().expect("manual clock").seek(onow);
+        if ofast.core_mut().loop_step(DT).is_ok() {
+            opaused_hits += 1;
+        } else {
+            ofast.frame(DT);
+        }
+    }
+    assert!(opaused_hits >= 1, "paused Rewind must keep offset loop_step unblocked");
+    assert_eq!(ofast.state.rewind.frames(), ofrozen);
+    ofast.state.rewind.resume();
+    onow += DT;
+    ofast.core_mut().frame.test_clock_mut().expect("manual clock").seek(onow);
+    assert_eq!(ofast.core_mut().loop_step(DT), Err("rewind: needs sync"));
 }

@@ -90,15 +90,19 @@ const COMPACT_AT: usize = 2048;
     live_base_count: usize,
     /// Known elements past which the next frame's end forgets those nothing kept refers to.
     compact_at: usize,
-    /// Evicted frames with `byte_len > 0` (evicting unchanged frames cannot free element IDs).
-    evicted_nonempty_frames: u64,
-    /// `(names.len(), evicted_nonempty_frames)` from the last no-op active `trim_unused()` scan.
-    #[cfg(any(test, not(target_arch = "wasm32")))]
-    last_trim_scan: (usize, u64),
-    /// `(names.len(), evicted_nonempty_frames, min_dead)` from the last no-op budget scan.
-    last_budget_scan: (usize, u64, usize),
+    /// Parallel to `names`: exact count of encoded delta entries in `ring` referencing each slot
+    /// (stickily saturating at `u32::MAX`), maintained in O(1) on push and eviction.
+    ring_refs: Vec<u32>,
+    /// Reclaimed dead slot IDs (`ring_refs == 0`, `base.is_none()`, not in `present`), already
+    /// removed from `ids` with `names` cleared to `TapeName::EMPTY` and `element_keys` set to
+    /// `StableKey::free_slot(id)`.
+    free_slots: Vec<u32>,
+    /// Reusable compaction mark scratch (`len == 0` between compactions).
+    keep_scratch: Vec<bool>,
+    /// Reusable compaction ID-remap scratch (`len == 0` between compactions).
+    map_scratch: Vec<u32>,
     #[cfg(any(test, feature = "test-helpers"))]
-    ring_live_scans: u64,
+    ring_remaps: u64,
     /// Unique monotonic ID per `Tape` instance so swapping attached `Rewind` tapes invalidates caches.
     tape_id: u64,
     /// Monotonic epoch bumped whenever dead-ID compaction remaps interned slot indices.
@@ -138,12 +142,12 @@ impl Tape {
             base: Vec::new(),
             live_base_count: 0,
             compact_at: COMPACT_AT,
-            evicted_nonempty_frames: 0,
-            #[cfg(any(test, not(target_arch = "wasm32")))]
-            last_trim_scan: (0, 0),
-            last_budget_scan: (0, 0, 0),
+            ring_refs: Vec::new(),
+            free_slots: Vec::new(),
+            keep_scratch: Vec::new(),
+            map_scratch: Vec::new(),
             #[cfg(any(test, feature = "test-helpers"))]
-            ring_live_scans: 0,
+            ring_remaps: 0,
             tape_id: NEXT_TAPE_ID.fetch_add(1, Ordering::Relaxed),
             compaction_epoch: 0,
             tracked_names_len: 0,
@@ -297,22 +301,38 @@ impl Tape {
                 } else {
                     (make_dyn(), false)
                 };
-                assert!(
-                    self.names.len() <= MAX_ID as usize,
-                    "rewind tape exceeded 27-bit element ID limit ({MAX_ID})"
-                );
-                let id = self.names.len() as u32;
                 self.name_bytes = self.name_bytes.saturating_add(name.len() as u64);
                 self.name_heap_bytes = self.name_heap_bytes.saturating_add(name.heap_bytes());
-                self.element_keys.push(key);
-                self.names.push(name);
-                self.tracked_names_len = self.names.len();
-                self.static_names.push(is_static);
-                entry.insert(id);
-                self.last.push([i32::MIN; FIELDS]);
-                self.seen.push(0);
-                self.base.push(None);
-                (id, false)
+                if let Some(id) = self.free_slots.pop() {
+                    let i = id as usize;
+                    debug_assert_eq!(self.ring_refs[i], 0);
+                    debug_assert!(self.base[i].is_none());
+                    self.element_keys[i] = key;
+                    self.names[i] = name;
+                    self.static_names[i] = is_static;
+                    entry.insert(id);
+                    self.last[i] = [i32::MIN; FIELDS];
+                    self.seen[i] = 0;
+                    self.base[i] = None;
+                    self.ring_refs[i] = 0;
+                    (id, false)
+                } else {
+                    assert!(
+                        self.names.len() <= MAX_ID as usize,
+                        "rewind tape exceeded 27-bit element ID limit ({MAX_ID})"
+                    );
+                    let id = self.names.len() as u32;
+                    self.element_keys.push(key);
+                    self.names.push(name);
+                    self.tracked_names_len = self.names.len();
+                    self.static_names.push(is_static);
+                    entry.insert(id);
+                    self.last.push([i32::MIN; FIELDS]);
+                    self.seen.push(0);
+                    self.base.push(None);
+                    self.ring_refs.push(0);
+                    (id, false)
+                }
             }
         };
         if existed && secure {
@@ -369,6 +389,7 @@ impl Tape {
         let prev = if was { self.last[i] } else { [0; FIELDS] };
         if self.ring.push_q_delta(id, prev, q, !was) {
             self.last[i] = q;
+            bump_ring_ref(&mut self.ring_refs, id);
         }
     }
 
@@ -380,13 +401,15 @@ impl Tape {
         for &id in &self.present {
             if self.seen[id as usize] != self.serial {
                 self.ring.push_entry(id, 0, &[0; FIELDS]);
+                bump_ring_ref(&mut self.ring_refs, id);
             }
         }
         let Ok(byte_len) = u32::try_from(self.ring.len() - start) else {
             // Unreachable in practice: 27-bit `MAX_ID` with one entry per ID caps valid frames
             // below `u32::MAX` (~3.75 GiB for 2^27 * 30 B); roll back rather than desyncing `ring`.
-            self.ring.truncate_tail(start);
+            self.rollback_ring_tail(start);
             self.next_present.clear();
+            self.reclaim_aborted_frame_slots();
             self.rec.step(RecEvent::MarkNeedsSync);
             self.sync_gauge();
             return;
@@ -512,10 +535,11 @@ impl Tape {
             let i = id as usize;
             if self.ring.push_q_delta(id, self.last[i], q, false) {
                 self.last[i] = q;
+                bump_ring_ref(&mut self.ring_refs, id);
             }
         }
         let Ok(byte_len) = u32::try_from(self.ring.len() - start) else {
-            self.ring.truncate_tail(start);
+            self.rollback_ring_tail(start);
             self.rec.step(RecEvent::MarkNeedsSync);
             self.sync_gauge();
             return false;
@@ -548,10 +572,11 @@ impl Tape {
             let i = id as usize;
             if self.ring.push_q_delta(id, self.last[i], q, false) {
                 self.last[i] = q;
+                bump_ring_ref(&mut self.ring_refs, id);
             }
         }
         let Ok(byte_len) = u32::try_from(self.ring.len() - start) else {
-            self.ring.truncate_tail(start);
+            self.rollback_ring_tail(start);
             self.rec.step(RecEvent::MarkNeedsSync);
             self.sync_gauge();
             return false;
@@ -632,9 +657,21 @@ impl Tape {
             .saturating_add(vec_bytes(&self.last))
             .saturating_add(vec_bytes(&self.seen))
             .saturating_add(vec_bytes(&self.base))
+            .saturating_add(vec_bytes(&self.ring_refs))
+            .saturating_add(vec_bytes(&self.free_slots))
+            .saturating_add(vec_bytes(&self.keep_scratch))
+            .saturating_add(vec_bytes(&self.map_scratch))
             .saturating_add(vec_bytes(&self.present))
             .saturating_add(vec_bytes(&self.next_present))
             .saturating_add(ids_bytes)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rollback_ring_tail(&mut self, start: usize) {
+        self.ring.truncate_tail(start);
+        self.ring_refs.fill(0);
+        self.ring.count_live_refs(&self.frames, &mut self.ring_refs);
     }
 
     #[inline]
@@ -678,7 +715,25 @@ impl Tape {
     #[inline]
     #[doc(hidden)]
     pub fn ring_live_scans(&self) -> u64 {
-        self.ring_live_scans
+        0
+    }
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn ring_remaps(&self) -> u64 {
+        self.ring_remaps
+    }
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn ring_ref(&self, id: u32) -> u32 {
+        self.ring_refs[id as usize]
+    }
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn free_slots_len(&self) -> usize {
+        self.free_slots.len()
     }
 
     /// Decodes a frozen [`Clip`](super::Clip) frame's expanded absolute words into
@@ -686,4 +741,10 @@ impl Tape {
     #[doc(hidden)] pub fn decode(words: &[u32], each: impl FnMut(u32, u32, &Q)) {
         ring::decode_words(words, each);
     }
+}
+
+#[inline]
+fn bump_ring_ref(ring_refs: &mut [u32], id: u32) {
+    let r = &mut ring_refs[id as usize];
+    *r = r.saturating_add(1);
 }

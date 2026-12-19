@@ -460,12 +460,21 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
     }
 
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
-    fn record_loop_rewind(&mut self, opacity_plan: &fast::OpacityPlan) {
+    fn record_loop_rewind(
+        &mut self,
+        opacity_plan: &fast::OpacityPlan,
+        offset_plan: &offset::OffsetPlan,
+        scroll_steps: &[scroll::ScrollStep],
+    ) {
         let c = &self.paint.keep.or_init().cycles;
         let any_slide = c.slides.iter().any(|sl| sl.has_rewind_target);
         let any_track = opacity_plan.track_updates.iter().chain(&opacity_plan.live_updates)
             .any(|&(idx, _)| c.track_slots[idx].has_rewind_target);
-        if !c.has_keyed_cycle && !any_slide && !any_track {
+        let any_offset = offset_plan.track_updates.iter().chain(&offset_plan.live_updates)
+            .any(|step| c.offsets[step.slot_idx].has_rewind_target);
+        let any_scroll = scroll_steps.iter()
+            .any(|st| st.moved_drawn() && c.scrolls[st.slot_idx()].has_rewind_target);
+        if !c.has_keyed_cycle && !any_slide && !any_track && !any_offset && !any_scroll {
             self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
             return;
         }
@@ -483,6 +492,18 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         if any_track {
             for &(idx, _) in opacity_plan.track_updates.iter().chain(&opacity_plan.live_updates) {
                 c.track_slots[idx].push_rewind_nodes(&self.tree.nodes, &mut changed);
+            }
+        }
+        if any_offset {
+            for step in offset_plan.track_updates.iter().chain(&offset_plan.live_updates) {
+                c.offsets[step.slot_idx].push_rewind_nodes(&self.tree.nodes, &mut changed);
+            }
+        }
+        if any_scroll {
+            for st in scroll_steps {
+                if st.moved_drawn() {
+                    c.scrolls[st.slot_idx()].push_rewind_nodes(&self.tree.nodes, &mut changed);
+                }
             }
         }
         rune_core::sort::sort_usize(&mut changed);
@@ -507,5 +528,10 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
     fn apply_rotations_with(&mut self, turns: &[f32], patched: &mut Vec<u32>, include_prior_dirty: bool);
     fn rearm_loop_wake(&mut self, icon_wake: Option<f64>);
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
-    fn record_loop_rewind(&mut self, opacity_plan: &fast::OpacityPlan);
+    fn record_loop_rewind(
+        &mut self,
+        opacity_plan: &fast::OpacityPlan,
+        offset_plan: &offset::OffsetPlan,
+        scroll_steps: &[scroll::ScrollStep],
+    );
 }
