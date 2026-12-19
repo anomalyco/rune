@@ -510,6 +510,14 @@ impl NodeMore {
 }
 
 impl Node {
+    /// Drops an out-of-line `NodeMore` allocation once all of its fields are empty.
+    #[inline]
+    pub(crate) fn prune_empty_more(&mut self) {
+        if self.more.as_deref().is_some_and(NodeMore::is_empty) {
+            self.more = None;
+        }
+    }
+
     /// Approximate Rust heap bytes owned by this node (excluding inline `size_of::<Node>()`).
     #[inline]
     pub fn heap_bytes(&self) -> usize {

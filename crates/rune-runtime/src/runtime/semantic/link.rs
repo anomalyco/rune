@@ -18,7 +18,7 @@ mod active {
 
     #[cfg(any(test, feature = "test-helpers"))]
     use crate::runtime::semantic::hooks::SemanticActionFence;
-    use crate::a11y::batch::PreparedBatch;
+    use crate::a11y::batch::{PreparedBatch, RecycledBatchBufs};
     use crate::runtime::semantic::hooks::{
         self, BoundsMode, PacedTurn, SemanticActionRejection, SemanticRevision,
     };
@@ -509,7 +509,28 @@ mod active {
         #[doc(hidden)]
         #[allow(private_interfaces)]
         pub fn prepare_batch(&mut self, rt: &mut RuntimeCore) -> Option<PreparedBatch> {
-            self.prepare_batch_with_bounds(rt, BoundsMode::Emit)
+            let mut bufs = RecycledBatchBufs::default();
+            self.prepare_batch_with_bounds(rt, BoundsMode::Emit, &mut bufs)
+        }
+
+        #[cfg_attr(
+            not(any(
+                any(test, feature = "test-helpers"),
+                all(
+                    feature = "accessibility",
+                    any(target_os = "windows", target_os = "macos", target_os = "linux")
+                )
+            )),
+            allow(dead_code)
+        )]
+        #[doc(hidden)]
+        #[allow(private_interfaces)]
+        pub fn prepare_batch_with_bufs(
+            &mut self,
+            rt: &mut RuntimeCore,
+            bufs: &mut RecycledBatchBufs,
+        ) -> Option<PreparedBatch> {
+            self.prepare_batch_with_bounds(rt, BoundsMode::Emit, bufs)
         }
 
         #[cfg_attr(
@@ -526,6 +547,7 @@ mod active {
             &mut self,
             rt: &mut RuntimeCore,
             bounds: BoundsMode,
+            bufs: &mut RecycledBatchBufs,
         ) -> Option<PreparedBatch> {
             self.adopt(rt);
             if self.has_pending_reset() {
@@ -534,7 +556,8 @@ mod active {
             let hooks = hooks::a11y();
             let started = (hooks.log_enabled)().then(crate::time::now);
             let mut record = |rev| self.record_published_revision(rev);
-            let prepared = (hooks.prepare_batch)(&mut rt.semantic_host(), bounds, &mut record)?;
+            let prepared =
+                (hooks.prepare_batch)(&mut rt.semantic_host(), bounds, bufs, &mut record)?;
             if let Some(t) = started {
                 eprintln!(
                     "rune: a11y prepare ({}) in {:.0} us",
@@ -562,11 +585,12 @@ mod active {
             throttle: &mut throttle::State,
             last_sync_dur: &mut Duration,
             mut now_fn: impl FnMut() -> Instant,
+            bufs: &mut RecycledBatchBufs,
         ) -> Option<PreparedBatch> {
             let interval = throttle::adaptive_interval(*last_sync_dur);
             let sync_start = now_fn();
             let bounds = self.should_sync_paced(rt, throttle, sync_start, interval)?;
-            let prepared = self.prepare_batch_with_bounds(rt, bounds)?;
+            let prepared = self.prepare_batch_with_bounds(rt, bounds, bufs)?;
             let finished_at = now_fn();
             *last_sync_dur = finished_at.saturating_duration_since(sync_start);
             if bounds != BoundsMode::DeferInMotion {

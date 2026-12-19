@@ -11,6 +11,7 @@ use crate::model::{Node, NodeId, UpdateKind};
 use crate::roles::Role;
 
 use super::{A11yTree, BridgeChangeHandler, ChangeFlags, NodeEntry, NodeRef, NodeStats, TreeView};
+mod patch;
 
 /// How detached child subtrees are pruned during [`A11yTree::transact`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

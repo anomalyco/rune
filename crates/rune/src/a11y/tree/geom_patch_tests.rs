@@ -1,0 +1,395 @@
+//! End-to-end parity tests for in-place `BatchGeomPatch` emission (including `NodeMore` pruning on
+//! `transform: Some -> None`, collapsed-bounds transitions, `CHECK_SENT`, `HeadlessCommitTarget`
+//! `TreeUpdate` parity, and `BridgeChangeHandler` flags) and `BuildScratch` reuse / `rest()`.
+
+use std::mem::size_of;
+
+use rune_a11y::{
+    A11yTree as CanonicalTree, Action, Affine, BridgeChangeHandler, ChangeFlags, Node as AkNode,
+    NodeId as AkId, NodeRef, SharedA11yTree,
+};
+use rune_runtime::a11y::batch::{A11yCommitBatch, RecycledBatchBufs};
+
+use super::*;
+use crate::a11y::tree::update::last_geom_patched;
+use crate::a11y::tree::{
+    BoundsMode, CHECK_SENT, TreeCommitTarget, sync_in_place, update_with_revision,
+};
+
+struct RecordingCommitTarget {
+    updated: Vec<(AkId, ChangeFlags)>,
+}
+
+impl RecordingCommitTarget {
+    fn new() -> Self {
+        Self { updated: Vec::new() }
+    }
+}
+
+impl BridgeChangeHandler for RecordingCommitTarget {
+    fn node_added(&mut self, _node: &NodeRef<'_>) {}
+    fn node_updated(&mut self, _old: &NodeRef<'_>, new: &NodeRef<'_>, flags: ChangeFlags) {
+        self.updated.push((new.id(), flags));
+    }
+    fn focus_moved(&mut self, _old: Option<&NodeRef<'_>>, _new: Option<&NodeRef<'_>>) {}
+    fn node_removed(&mut self, _node: &NodeRef<'_>) {}
+}
+
+impl TreeCommitTarget for RecordingCommitTarget {
+    fn commit_full(
+        &mut self,
+        shared: &mut SharedA11yTree,
+        apply_reset: &mut dyn FnMut(&mut CanonicalTree),
+        _apply_diff: &mut dyn FnMut(&mut CanonicalTree, &mut dyn BridgeChangeHandler),
+    ) {
+        apply_reset(&mut shared.write());
+    }
+
+    fn commit_delta(
+        &mut self,
+        shared: &mut SharedA11yTree,
+        apply: &mut dyn FnMut(&mut CanonicalTree, &mut dyn BridgeChangeHandler),
+    ) {
+        apply(&mut shared.write(), self);
+    }
+}
+
+fn find_by_label<'a>(mirror: &'a TreeMirror, label: &str) -> (AkId, &'a AkNode) {
+    mirror
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some(label))
+        .map(|(id, n)| (*id, n))
+        .unwrap_or_else(|| panic!("missing node with label {label:?}"))
+}
+
+#[test]
+fn geom_patch_parity_and_node_more_pruning_under_check_sent() {
+    let prev_check = CHECK_SENT.replace(true);
+    struct ResetCheck(bool);
+    impl Drop for ResetCheck {
+        fn drop(&mut self) {
+            CHECK_SENT.set(self.0);
+        }
+    }
+    let _guard = ResetCheck(prev_check);
+
+    struct S {
+        sidebar_w: LiveValue<f32>,
+        box_w: LiveValue<f32>,
+        focus_w: LiveValue<f32>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut buttons = col().size(200.0, 200.0);
+        for i in 0..8 {
+            buttons = buttons.child(
+                el().key(format!("btn-{i}"))
+                    .role("button")
+                    .label(format!("Btn {i}"))
+                    .size(120.0, 20.0),
+            );
+        }
+        // Intentionally unkeyed so `Node::author_id` does not allocate `NodeMore`: only
+        // `Affine::translate` (when `sidebar_w > 0`) allocates `NodeMore`.
+        let panel = col()
+            .role("region")
+            .label("Panel")
+            .size(160.0, 60.0)
+            .child(el().key("inner").role("button").label("Inner").size(80.0, 24.0));
+        row()
+            .key("root")
+            .size(800.0, 400.0)
+            .child(el().w(0.0).h(400.0).live_width(&s.sidebar_w))
+            .child(panel)
+            .child(buttons)
+            .child(el().key("bar").role("region").label("Bar").w(80.0).h(20.0).live_width(&s.box_w))
+            .child(
+                el().key("fbtn")
+                    .role("button")
+                    .label("FocusBtn")
+                    .focusable(true)
+                    .w(80.0)
+                    .h(20.0)
+                    .live_width(&s.focus_w),
+            )
+    }
+
+    let sidebar_w = LiveValue::new(0.0_f32);
+    let box_w = LiveValue::new(80.0_f32);
+    let focus_w = LiveValue::new(80.0_f32);
+    let mut rt = Runtime::new(
+        S {
+            sidebar_w: sidebar_w.clone(),
+            box_w: box_w.clone(),
+            focus_w: focus_w.clone(),
+        },
+        view,
+        (800.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+
+    let panel_id = find_by_label(&mirror, "Panel").0;
+    let bar_id = mirror.by_key("bar").expect("bar").0;
+    let fbtn_id = mirror.by_key("fbtn").expect("fbtn").0;
+    let (panel_bytes_init, panel_tf_init) = {
+        let tree = rt.core().semantic_view().a11y().expect("active");
+        let shared = tree.shared.read();
+        assert_eq!(shared.tracked_node_heap_bytes(), shared.exact_node_heap_bytes());
+        let n = &shared.entry(panel_id).expect("panel entry").node;
+        (n.heap_bytes(), n.transform().copied())
+    };
+    assert_eq!(panel_tf_init, None, "panel at x=0 starts without transform");
+    assert!(mirror.by_key("fbtn").expect("fbtn").1.supports_action(Action::Focus));
+
+    // 1. Shift sidebar 0 -> 120 under `BoundsMode::Emit`: panel gains `Affine::translate((120, 0))`
+    //    and sibling buttons shift via `BatchGeomPatch` with exact `CHECK_SENT` + mirror parity.
+    sidebar_w.set(120.0);
+    rt.frame(1.0 / 60.0);
+    let (upd_emit, _) = update_with_revision(&mut rt.core_mut().semantic_host(), BoundsMode::Emit)
+        .expect("emit update");
+    assert!(
+        last_geom_patched() >= 9,
+        "expected panel + 8 buttons patched in place, got {}",
+        last_geom_patched()
+    );
+    assert!(upd_emit.nodes.iter().any(|(id, _)| *id == panel_id));
+    mirror.apply(upd_emit);
+    mirror.assert_matches_full(&rt, "emit sidebar shift 0 -> 120");
+    let panel_bytes_shifted = {
+        let tree = rt.core().semantic_view().a11y().expect("active");
+        let shared = tree.shared.read();
+        assert_eq!(shared.tracked_node_heap_bytes(), shared.exact_node_heap_bytes());
+        let n = &shared.entry(panel_id).expect("panel entry").node;
+        assert_eq!(n.transform().copied(), Some(Affine::translate((120.0, 0.0))));
+        n.heap_bytes()
+    };
+    assert!(
+        panel_bytes_shifted > panel_bytes_init,
+        "setting transform must allocate NodeMore ({panel_bytes_shifted} > {panel_bytes_init})"
+    );
+
+    // 2. Shift sidebar back 120 -> 0 under `BoundsMode::ForceFlush`: `transform: Some -> None`
+    //    prunes `NodeMore` back to `panel_bytes_init`.
+    sidebar_w.set(0.0);
+    rt.frame(1.0 / 60.0);
+    let (upd_flush, _) =
+        update_with_revision(&mut rt.core_mut().semantic_host(), BoundsMode::ForceFlush)
+            .expect("force-flush update");
+    assert!(last_geom_patched() >= 9);
+    mirror.apply(upd_flush);
+    mirror.assert_matches_full(&rt, "force-flush sidebar shift 120 -> 0");
+    {
+        let tree = rt.core().semantic_view().a11y().expect("active");
+        let shared = tree.shared.read();
+        assert_eq!(shared.tracked_node_heap_bytes(), shared.exact_node_heap_bytes());
+        let n = &shared.entry(panel_id).expect("panel entry").node;
+        assert_eq!(n.transform(), None);
+        assert_eq!(
+            n.heap_bytes(),
+            panel_bytes_init,
+            "clearing transform must prune empty NodeMore back to initial heap_bytes"
+        );
+    }
+
+    // 3. Collapsed-bounds transitions:
+    //    - Non-focusable `bar` collapses 80 -> 0 and expands 0 -> 80 via `BatchGeomPatch`.
+    //    - Focusable `fbtn` collapses 80 -> 0 (dropping `Action::Focus`) and expands 0 -> 80
+    //      (restoring `Action::Focus`), staying in exact parity under `CHECK_SENT`.
+    box_w.set(0.0);
+    focus_w.set(0.0);
+    rt.frame(1.0 / 60.0);
+    let (upd_collapse, _) =
+        update_with_revision(&mut rt.core_mut().semantic_host(), BoundsMode::Emit)
+            .expect("collapse update");
+    assert!(last_geom_patched() >= 1, "non-focusable collapsed bar must use BatchGeomPatch");
+    mirror.apply(upd_collapse);
+    mirror.assert_matches_full(&rt, "collapse bar and fbtn");
+    assert_eq!(mirror.nodes.get(&bar_id).expect("bar").bounds().map(|r| r.width()), Some(0.0));
+    assert!(!mirror.nodes.get(&fbtn_id).expect("fbtn").supports_action(Action::Focus));
+
+    box_w.set(80.0);
+    focus_w.set(80.0);
+    rt.frame(1.0 / 60.0);
+    let (upd_expand, _) =
+        update_with_revision(&mut rt.core_mut().semantic_host(), BoundsMode::Emit)
+            .expect("expand update");
+    assert!(last_geom_patched() >= 1, "non-focusable expanded bar must use BatchGeomPatch");
+    mirror.apply(upd_expand);
+    mirror.assert_matches_full(&rt, "expand bar and fbtn");
+    assert!(mirror.nodes.get(&fbtn_id).expect("fbtn").supports_action(Action::Focus));
+
+    // 4. `BridgeChangeHandler` receives `BOUNDS_OR_TRANSFORM` and `changes.moved == true` via
+    //    `sync_in_place` when only `BatchGeomPatch`es fire.
+    let mut rec = RecordingCommitTarget::new();
+    sidebar_w.set(64.0);
+    rt.frame(1.0 / 60.0);
+    let _ = sync_in_place(
+        &mut rt.core_mut().semantic_host(),
+        BoundsMode::Emit,
+        &mut rec,
+        &mut |_| {},
+    )
+    .expect("sync_in_place");
+    assert!(last_geom_patched() >= 9);
+    assert!(rec.updated.contains(&(panel_id, ChangeFlags::BOUNDS_OR_TRANSFORM)));
+    assert!(crate::a11y::tree::changes(rt.core().semantic_view()).moved);
+
+    // 5. Inspect raw `A11yCommitBatch::Delta` via `prepare_batch_with_bufs`: pure geometry move
+    //    produces empty `nodes` and populated `geom_patches`, and recycles `geom_patches`.
+    sidebar_w.set(32.0);
+    rt.frame(1.0 / 60.0);
+    let mut bufs = RecycledBatchBufs::default();
+    let mut prepared = link
+        .prepare_batch_with_bufs(rt.core_mut(), &mut bufs)
+        .expect("prepared geom-patch batch");
+    match &prepared.batch {
+        A11yCommitBatch::Delta {
+            nodes,
+            geom_patches,
+            ..
+        } => {
+            assert!(nodes.is_empty(), "expected zero rebuilt nodes, got {}", nodes.len());
+            assert!(geom_patches.iter().any(|p| p.id == panel_id));
+        }
+        _ => panic!("expected A11yCommitBatch::Delta"),
+    }
+    let mut raw_out = Vec::new();
+    let outcome = prepared.batch.commit_to_target_recycling(
+        &mut prepared.shared,
+        &mut rec,
+        Some(&mut raw_out),
+        Some(&mut bufs),
+    );
+    assert!(outcome.changes.moved);
+    assert!(raw_out.iter().any(|(id, _)| *id == panel_id));
+    assert!(bufs.geom_patches.capacity() > 0 && bufs.geom_patches.is_empty());
+}
+
+#[test]
+fn build_scratch_reused_accounted_and_freed_on_rest() {
+    struct S {
+        count: usize,
+        tick: usize,
+        offset: LiveValue<f32>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut list = col().key("list").size(240.0, 800.0);
+        for i in 0..s.count {
+            let label = if i == 0 {
+                format!("Row 0 ({})", s.tick)
+            } else {
+                format!("Row {i}")
+            };
+            list = list.child(el().key(format!("r-{i}")).role("button").label(label).size(120.0, 16.0));
+        }
+        row()
+            .key("root")
+            .size(400.0, 800.0)
+            .child(el().w(0.0).h(800.0).live_width(&s.offset))
+            .child(list)
+    }
+
+    let offset = LiveValue::new(0.0_f32);
+    let mut rt = Runtime::new(
+        S {
+            count: 600,
+            tick: 0,
+            offset: offset.clone(),
+        },
+        view,
+        (400.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+
+    // Move once to populate `elem_kids`, then remove one item to populate `live_slots`.
+    offset.set(20.0);
+    rt.frame(1.0 / 60.0);
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "populate elem_kids");
+    rt.update(|s, tx| {
+        s.count = 599;
+        s.tick = 1;
+        tx.instant();
+    });
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "populate live_slots");
+
+    let (warm_caps, warm_bytes) = {
+        let tree = rt.core().semantic_view().a11y().expect("active");
+        let c = tree.build_scratch.capacities();
+        let expected = c[0] * size_of::<u32>()
+            + c[1] * size_of::<u32>()
+            + c[2] * size_of::<u32>()
+            + c[3] * size_of::<AkId>()
+            + c[4] * size_of::<(u64, u32)>()
+            + c[5] * size_of::<(AkId, AkNode)>()
+            + c[6] * size_of::<u64>();
+        assert_eq!(tree.build_scratch.heap_bytes(), expected);
+        assert!(c[0] >= 600 && c[3] >= 599 && c[4] >= 600 && c[6] >= 599);
+        if procwatch::gauges_enabled() {
+            assert_eq!(tree.gauge_bytes(), tree.heap_bytes());
+        }
+        (c, expected)
+    };
+
+    // Steady-state removal/edit reuses `build_scratch` without growing `slot_bucket` / `live_slots`.
+    rt.update(|s, tx| {
+        s.count = 598;
+        s.tick = 2;
+        tx.instant();
+    });
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "reuse scratch");
+    let steady_caps = rt
+        .core()
+        .semantic_view()
+        .a11y()
+        .expect("active")
+        .build_scratch
+        .capacities();
+    assert_eq!(steady_caps[0], warm_caps[0]);
+    assert_eq!(steady_caps[4], warm_caps[4]);
+    assert_eq!(steady_caps[6], warm_caps[6]);
+
+    // Resting `build_scratch` drops `heap_bytes()` by exact `cur_bytes`.
+    {
+        let mut host = rt.core_mut().semantic_host();
+        let tree = host.a11y_mut().expect("active");
+        let cur_bytes = tree.build_scratch.heap_bytes();
+        let cur_total = tree.heap_bytes();
+        assert!(cur_bytes >= warm_bytes);
+        tree.build_scratch.rest();
+        tree.sync_gauge();
+        assert_eq!(tree.build_scratch.capacities(), [0; 7]);
+        assert_eq!(tree.build_scratch.heap_bytes(), 0);
+        assert_eq!(tree.heap_bytes(), cur_total - cur_bytes);
+        if procwatch::gauges_enabled() {
+            assert_eq!(tree.gauge_bytes(), tree.heap_bytes());
+        }
+    }
+
+    // Re-populate at 600, drop to 10, verify `shrink_if_oversized` trims idempotently, then `rest()`.
+    rt.update(|s, tx| {
+        s.count = 600;
+        s.tick = 3;
+        tx.instant();
+    });
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "regrow 600");
+    rt.update(|s, tx| {
+        s.count = 10;
+        s.tick = 4;
+        tx.instant();
+    });
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "shrink to 10");
+    {
+        let mut host = rt.core_mut().semantic_host();
+        let tree = host.a11y_mut().expect("active");
+        assert!(!tree.is_oversized(), "post-update shrink must leave build_scratch within hysteresis");
+        let trimmed = tree.build_scratch.capacities();
+        assert!(trimmed[0] <= 512 && trimmed[3] <= 512 && trimmed[4] <= 512 && trimmed[6] <= 512);
+        tree.rest();
+        assert_eq!(tree.build_scratch.capacities(), [0; 7]);
+        assert_eq!(tree.build_scratch.heap_bytes(), 0);
+    }
+}

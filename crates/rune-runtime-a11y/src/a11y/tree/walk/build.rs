@@ -6,11 +6,13 @@ use rune_runtime::a11y::batch::{DeferredTextPayload, NO_DEFERRED_TEXT};
 
 use super::super::super::key_index::Relations;
 use super::super::super::{node, roles, text};
+use super::super::scratch::BuildScratch;
 use super::super::{
     ANNOUNCER, ROOT, TOOLTIP, WalkView, live_muted, mix, rect, round,
 };
 use super::BuiltNode;
 use crate::a11y_ext::SemanticViewA11yExt;
+use crate::runtime::Node;
 use crate::runtime::semantic::SemanticView;
 
 /// The nodes of `found` whose `changed` flag is set, built, with their lines and links.
@@ -54,6 +56,29 @@ pub fn build_with_reuse(
     )
 }
 
+#[inline]
+fn may_have_text_sub_nodes(view: SemanticView<'_>, i: usize, n: &Node) -> bool {
+    if n.is_secure() || n.role() == "list-marker" {
+        return false;
+    }
+    if n.vis.grid.is_some() {
+        return true;
+    }
+    let Some(spec) = n.text_spec() else {
+        return false;
+    };
+    if n.input.is_some() || text::emits_text_runs(view, i) || text::uses_long_field(view, i) {
+        return true;
+    }
+    !spec.redacted
+        && (!spec.cold.links.is_empty()
+            || spec.cold.pills.iter().any(|p| {
+                p.bare
+                    .as_deref()
+                    .is_some_and(|b| b.replace.is_none() && b.label.is_some())
+            }))
+}
+
 /// Like [`build_with_reuse`], additionally recording plain `Role::TextRun` batches into
 /// `deferred_out` when `Some` so `AkNode` expansion runs on the `rune-a11y` worker thread.
 #[allow(clippy::too_many_arguments)]
@@ -66,30 +91,84 @@ pub fn build_with_deferred(
     hold_words: bool,
     rels: &Relations<'_>,
     reuse_sub_nodes: bool,
-    mut deferred_out: Option<&mut Vec<Option<DeferredTextPayload>>>,
+    deferred_out: Option<&mut Vec<Option<DeferredTextPayload>>>,
 ) -> Vec<BuiltNode> {
+    let mut scratch = BuildScratch::default();
+    build_with_scratch(
+        view,
+        found,
+        changed,
+        fallback_name,
+        hold_words,
+        rels,
+        reuse_sub_nodes,
+        deferred_out,
+        &mut scratch,
+    )
+}
+
+/// Like [`build_with_deferred`], reusing [`BuildScratch`] flat child-CSR and text-staging buffers
+/// owned by `A11yTree`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_with_scratch(
+    view: SemanticView<'_>,
+    found: WalkView<'_>,
+    changed: &[bool],
+    fallback_name: &str,
+    hold_words: bool,
+    rels: &Relations<'_>,
+    reuse_sub_nodes: bool,
+    mut deferred_out: Option<&mut Vec<Option<DeferredTextPayload>>>,
+    scratch: &mut BuildScratch,
+) -> Vec<BuiltNode> {
+    if !changed.iter().any(|&c| c) {
+        return Vec::new();
+    }
     let nodes = view.nodes();
     let vp = view.viewport();
-    let mut slot_bucket = vec![u32::MAX; found.slots.len()];
+    scratch.slot_bucket.clear();
+    scratch.slot_bucket.resize(found.slots.len(), u32::MAX);
     let mut changed_count = 0usize;
     for (k, &is_changed) in changed.iter().enumerate() {
         if is_changed {
-            slot_bucket[k] = changed_count as u32;
+            scratch.slot_bucket[k] = changed_count as u32;
             changed_count += 1;
         }
     }
-    let mut children: Vec<Vec<AkId>> = vec![Vec::new(); changed_count];
-    if changed_count > 0 {
+    scratch.child_offsets.clear();
+    scratch.child_offsets.resize(changed_count + 1, 0);
+    for &(parent, _) in found.kids {
+        let b = scratch.slot_bucket[parent];
+        if b != u32::MAX {
+            scratch.child_offsets[b as usize + 1] += 1;
+        }
+    }
+    for b in 0..changed_count {
+        scratch.child_offsets[b + 1] += scratch.child_offsets[b];
+    }
+    let total_kids = scratch.child_offsets[changed_count] as usize;
+    scratch.child_ids.clear();
+    if total_kids > 0 {
+        scratch.child_ids.resize(total_kids, AkId(0));
+        scratch.child_cursor.clear();
+        scratch
+            .child_cursor
+            .extend_from_slice(&scratch.child_offsets[..changed_count]);
         for &(parent, id) in found.kids {
-            let b = slot_bucket[parent];
+            let b = scratch.slot_bucket[parent];
             if b != u32::MAX {
-                children[b as usize].push(id);
+                let pos = scratch.child_cursor[b as usize] as usize;
+                scratch.child_ids[pos] = id;
+                scratch.child_cursor[b as usize] = (pos + 1) as u32;
             }
         }
     }
     let mut out = Vec::with_capacity(changed_count);
     for (k, s) in found.slots.iter().enumerate().filter(|(k, _)| changed[*k]) {
-        let bucket = slot_bucket[k] as usize;
+        let bucket = scratch.slot_bucket[k] as usize;
+        let kid_start = scratch.child_offsets[bucket] as usize;
+        let kid_end = scratch.child_offsets[bucket + 1] as usize;
+        let bucket_kids = &scratch.child_ids[kid_start..kid_end];
         let slot_print = if live_muted(view, s.id) {
             mix(s.print, 1)
         } else {
@@ -108,9 +187,11 @@ pub fn build_with_deferred(
             if !title.is_empty() {
                 root.set_label(title);
             }
-            let mut kids = std::mem::take(&mut children[bucket]);
+            let tip = view.help_tooltip();
+            let mut kids = Vec::with_capacity(bucket_kids.len() + 1 + usize::from(tip.is_some()));
+            kids.extend_from_slice(bucket_kids);
             // Rune draws `El::help` tooltips itself off macOS: the one showing is the root's child.
-            if let Some((tip, r)) = view.help_tooltip() {
+            if let Some((tip, r)) = tip {
                 let mut tip_node = AkNode::new(Role::Tooltip);
                 tip_node.set_label(tip);
                 tip_node.set_bounds(rect(r, [0.0; 2]));
@@ -196,8 +277,10 @@ pub fn build_with_deferred(
             s.text_sub_print != 0,
             &mut built,
         );
-        if can_reuse_subs {
-            built.set_children(std::mem::take(&mut children[bucket]));
+        if can_reuse_subs || !may_have_text_sub_nodes(view, i, n) {
+            if !bucket_kids.is_empty() {
+                built.set_children(bucket_kids.to_vec());
+            }
             out.push(BuiltNode {
                 id: s.id,
                 element: Some(i),
@@ -205,27 +288,36 @@ pub fn build_with_deferred(
                 print: slot_print,
                 live_sig: s.live_sig,
                 text_sub_print: s.text_sub_print,
-                reused_subs: true,
-                inherit_text_selection: n.input.is_some() || n.vis.grid.is_some(),
+                reused_subs: can_reuse_subs,
+                inherit_text_selection: can_reuse_subs && (n.input.is_some() || n.vis.grid.is_some()),
                 deferred_idx: NO_DEFERRED_TEXT,
                 deferred_run_count: 0,
             });
         } else {
             // Its text's lines and links come first, then its element children.
-            let mut text_out = vec![(s.id, built)];
+            scratch.text_out.clear();
+            scratch.text_out.push((s.id, built));
             let (deferred_idx, deferred_run_count) = text::text_nodes_with_deferred(
                 view,
                 i,
                 &text_walk,
-                &mut text_out,
+                &mut scratch.text_out,
                 deferred_out.as_deref_mut(),
                 slot_print,
             );
-            let mut text_iter = text_out.into_iter();
+            let mut text_iter = scratch.text_out.drain(..);
             let (id, mut built) = text_iter.next().unwrap_or((s.id, AkNode::new(s.role)));
-            let mut kids = built.children().to_vec();
-            kids.append(&mut children[bucket]);
-            built.set_children(kids);
+            if built.children().is_empty() {
+                if !bucket_kids.is_empty() {
+                    built.set_children(bucket_kids.to_vec());
+                }
+            } else if !bucket_kids.is_empty() {
+                let existing = built.children();
+                let mut kids = Vec::with_capacity(existing.len() + bucket_kids.len());
+                kids.extend_from_slice(existing);
+                kids.extend_from_slice(bucket_kids);
+                built.set_children(kids);
+            }
             out.push(BuiltNode {
                 id,
                 element: Some(i),
@@ -241,6 +333,7 @@ pub fn build_with_deferred(
             out.extend(text_iter.map(|(id, n)| BuiltNode::plain(id, n, slot_print)));
         }
     }
+    scratch.clear_build();
     out
 }
 

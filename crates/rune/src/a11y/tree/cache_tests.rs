@@ -975,3 +975,5 @@ mod skip_tests;
 mod retain_tests;
 #[path = "update_fast_tests.rs"]
 mod update_fast_tests;
+#[path = "geom_patch_tests.rs"]
+mod geom_patch_tests;

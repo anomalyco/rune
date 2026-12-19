@@ -30,8 +30,11 @@ use crate::runtime::semantic::hooks::{
 };
 use crate::runtime::semantic::host_bridge::TreeCommitTarget;
 
+mod recycle;
 mod scroll;
 
+#[doc(hidden)]
+pub use recycle::{BatchGeomPatch, MAX_RECYCLED_BATCH_CAP, RecycledBatchBufs};
 use scroll::apply_scroll_batch;
 #[doc(hidden)]
 pub use scroll::{ScrollBatch, ScrollLongField, ScrollScroller, ScrollSticky};
@@ -351,6 +354,7 @@ pub enum A11yCommitBatch {
         focus: AkId,
         pass: u32,
         nodes: Vec<BatchNode>,
+        geom_patches: Vec<BatchGeomPatch>,
         deferred_texts: Vec<Option<DeferredTextPayload>>,
         kept_boxes: Vec<AkId>,
         removed_top_ids: Vec<AkId>,
@@ -373,6 +377,8 @@ pub enum A11yCommitBatch {
 const _: () = {
     const fn assert_send<T: Send>() {}
     assert_send::<BatchNode>();
+    assert_send::<BatchGeomPatch>();
+    assert_send::<RecycledBatchBufs>();
     assert_send::<ScrollBatch>();
     assert_send::<A11yCommitBatch>();
 };
@@ -526,10 +532,23 @@ impl A11yCommitBatch {
     /// emitted `(AkId, AkNode)` pairs into `out_delta` for headless `TreeUpdate` callers.
     #[doc(hidden)]
     pub fn commit_to_target(
+        self,
+        shared: &mut SharedA11yTree,
+        target: &mut dyn TreeCommitTarget,
+        out_delta: Option<&mut Vec<(AkId, AkNode)>>,
+    ) -> CommitOutcome {
+        self.commit_to_target_recycling(shared, target, out_delta, None)
+    }
+
+    /// Like [`Self::commit_to_target`], returning drained `Vec<BatchNode>` and
+    /// `Vec<BatchGeomPatch>` allocations (capped at [`MAX_RECYCLED_BATCH_CAP`]) into `recycle`.
+    #[doc(hidden)]
+    pub fn commit_to_target_recycling(
         mut self,
         shared: &mut SharedA11yTree,
         target: &mut dyn TreeCommitTarget,
         mut out_delta: Option<&mut Vec<(AkId, AkNode)>>,
+        recycle: Option<&mut RecycledBatchBufs>,
     ) -> CommitOutcome {
         self.expand_deferred();
         let mut outcome = CommitOutcome::default();
@@ -553,36 +572,46 @@ impl A11yCommitBatch {
                 target.commit_full(
                     shared,
                     &mut |a11y_tree| {
-                        let built = nodes_cell.take();
+                        let mut built = nodes_cell.take();
                         a11y_tree.reset_full_with_prints(
                             info,
                             TreeId::ROOT,
                             focus,
                             pass,
-                            built.into_iter().map(|b| (b.id, b.node, b.print)),
+                            built.drain(..).map(|b| (b.id, b.node, b.print)),
                         );
+                        nodes_cell.set(built);
                         record_heap_bytes(a11y_tree, heap_bytes.as_deref());
                     },
                     &mut |a11y_tree, handler| {
-                        let built = nodes_cell.take();
+                        let mut built = nodes_cell.take();
                         a11y_tree.apply_full_with_prints(
                             info,
                             TreeId::ROOT,
                             focus,
                             pass,
-                            built.into_iter().map(|b| (b.id, b.node, b.print)),
+                            built.drain(..).map(|b| (b.id, b.node, b.print)),
                             handler,
                         );
+                        nodes_cell.set(built);
                         record_heap_bytes(a11y_tree, heap_bytes.as_deref());
                     },
                 );
+                if let Some(slot) = recycle {
+                    slot.push(nodes_cell.into_inner(), Vec::new());
+                }
             }
             other => {
                 let mut batch_opt = Some(other);
+                let mut recycle = recycle;
                 target.commit_delta(shared, &mut |a11y_tree, handler| {
                     if let Some(batch) = batch_opt.take() {
-                        outcome =
-                            batch.apply_non_full(a11y_tree, handler, out_delta.as_deref_mut());
+                        outcome = batch.apply_non_full(
+                            a11y_tree,
+                            handler,
+                            out_delta.as_deref_mut(),
+                            recycle.as_deref_mut(),
+                        );
                     }
                 });
             }
@@ -595,12 +624,14 @@ impl A11yCommitBatch {
         a11y_tree: &mut CanonicalTree,
         handler: &mut dyn BridgeChangeHandler,
         mut out_delta: Option<&mut Vec<(AkId, AkNode)>>,
+        recycle: Option<&mut RecycledBatchBufs>,
     ) -> CommitOutcome {
         match self {
             Self::Delta {
                 focus,
                 pass,
-                nodes,
+                mut nodes,
+                mut geom_patches,
                 kept_boxes,
                 removed_top_ids,
                 shrink_if_oversized,
@@ -615,7 +646,7 @@ impl A11yCommitBatch {
                     DetachMode::Explicit,
                     focus,
                     |tx| {
-                        for mut b in nodes {
+                        for mut b in nodes.drain(..) {
                             if b.reused_subs
                                 && let Some(old) = tx.entry(b.id)
                             {
@@ -668,6 +699,18 @@ impl A11yCommitBatch {
                             outcome.changes.structure |= up.structure_changed;
                             outcome.changes.moved |= up.moved;
                         }
+                        for p in geom_patches.drain(..) {
+                            if let Some(moved) =
+                                tx.patch_geometry(p.id, p.bounds, p.transform, p.print, pass)
+                            {
+                                outcome.changes.moved |= moved;
+                                if let Some(out) = out_delta.as_deref_mut()
+                                    && let Some(entry) = tx.entry(p.id)
+                                {
+                                    out.push((p.id, entry.node.clone()));
+                                }
+                            }
+                        }
                         for &box_id in &kept_boxes {
                             tx.mark_pass(box_id, pass);
                         }
@@ -697,6 +740,9 @@ impl A11yCommitBatch {
                 record_heap_bytes(a11y_tree, heap_bytes.as_deref());
                 if let Some(slot) = deferred_reconcile {
                     let _ = slot.push_committed(&outcome.committed_deferred_ids);
+                }
+                if let Some(slot) = recycle {
+                    slot.push(nodes, geom_patches);
                 }
                 outcome
             }

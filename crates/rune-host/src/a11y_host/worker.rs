@@ -22,7 +22,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rune_a11y::{Node as AkNode, NodeId as AkId};
-use rune_runtime::a11y::batch::A11yCommitBatch;
+use rune_runtime::a11y::batch::{A11yCommitBatch, RecycledBatchBufs};
 
 /// Maximum number of queued urgent operations before the oldest entry is evicted (`HostFocus`
 /// lives in a dedicated non-evictable slot outside this queue).
@@ -85,6 +85,17 @@ pub trait WorkerTarget: Send + 'static {
     /// Expands deferred payloads, commits `queued`, drops all Rust locks, and notifies the OS
     /// unless `shutting_down` is set.
     fn apply_batch(&mut self, queued: QueuedBatch, shutting_down: &AtomicBool);
+
+    /// Like [`Self::apply_batch`], returning drained `Vec<BatchNode>` / `Vec<BatchGeomPatch>`
+    /// allocations (capped at `MAX_RECYCLED_BATCH_CAP`) into `recycle` for UI-thread reuse.
+    fn apply_batch_recycling(
+        &mut self,
+        queued: QueuedBatch,
+        _recycle: &mut RecycledBatchBufs,
+        shutting_down: &AtomicBool,
+    ) {
+        self.apply_batch(queued, shutting_down);
+    }
 }
 
 #[derive(Default)]
@@ -92,6 +103,7 @@ struct MailboxState {
     pending_host_focus: Option<(bool, u64)>,
     urgent: VecDeque<UrgentA11yOp>,
     batches: VecDeque<QueuedBatch>,
+    recycled: RecycledBatchBufs,
     wake_on_idle: bool,
     shutdown: bool,
     exited: bool,
@@ -106,6 +118,7 @@ pub struct WorkerMailbox {
     condvar: Condvar,
     done_cv: Condvar,
     busy: AtomicBool,
+    has_recycled: AtomicBool,
     shutting_down: AtomicBool,
     next_focus_seq: AtomicU64,
 }
@@ -187,6 +200,35 @@ impl WorkerMailbox {
     pub fn queued_urgent_len(&self) -> usize {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.urgent.len() + usize::from(state.pending_host_focus.is_some())
+    }
+
+    /// Takes the single-slot recycled `Vec<BatchNode>` / `Vec<BatchGeomPatch>` buffers without
+    /// locking when empty.
+    #[inline]
+    #[doc(hidden)]
+    pub fn take_recycled(&self) -> RecycledBatchBufs {
+        if !self.has_recycled.load(Ordering::Acquire) {
+            return RecycledBatchBufs::default();
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.has_recycled.store(false, Ordering::Release);
+        std::mem::take(&mut state.recycled)
+    }
+
+    /// Returns cleared batch buffers (dropping any allocation above `MAX_RECYCLED_BATCH_CAP`
+    /// outside the mutex) to the single-slot return pool for the next UI-thread extraction.
+    #[inline]
+    #[doc(hidden)]
+    pub fn return_recycled(&self, mut bufs: RecycledBatchBufs) {
+        bufs.trim_oversized();
+        if bufs.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.shutdown {
+            state.recycled.merge(bufs);
+            self.has_recycled.store(!state.recycled.is_empty(), Ordering::Release);
+        }
     }
 
     /// Gate called on the UI thread before extracting a tree snapshot.
@@ -427,6 +469,24 @@ impl A11yWorkerHandle {
             .is_some_and(|r| r.mailbox.push_urgent(op))
     }
 
+    /// Takes the single-slot recycled batch buffers when the worker is running.
+    #[inline]
+    #[doc(hidden)]
+    pub fn take_recycled(&self) -> RecycledBatchBufs {
+        self.running
+            .as_ref()
+            .map_or_else(RecycledBatchBufs::default, |r| r.mailbox.take_recycled())
+    }
+
+    /// Returns unused recycled batch buffers when the worker is running.
+    #[inline]
+    #[doc(hidden)]
+    pub fn return_recycled(&self, bufs: RecycledBatchBufs) {
+        if let Some(r) = &self.running {
+            r.mailbox.return_recycled(bufs);
+        }
+    }
+
     /// Enqueues a [`QueuedBatch`] if the worker is currently running.
     #[inline]
     #[doc(hidden)]
@@ -451,6 +511,8 @@ impl A11yWorkerHandle {
         state.pending_host_focus = None;
         state.urgent.clear();
         state.batches.clear();
+        state.recycled = RecycledBatchBufs::default();
+        running.mailbox.has_recycled.store(false, Ordering::Release);
         running.mailbox.condvar.notify_one();
         let deadline = crate::time::now() + timeout;
         let slice = Duration::from_millis(10);
@@ -528,10 +590,19 @@ fn run_worker<T: WorkerTarget>(mailbox: Arc<WorkerMailbox>, target: T, wake: cra
 
 fn run_loop<T: WorkerTarget>(mailbox: &WorkerMailbox, target: &mut T, wake: &crate::Waker) {
     let mut applied_focus_seq: u64 = 0;
+    let mut pending_recycled = RecycledBatchBufs::default();
     loop {
         let mut should_wake = false;
+        pending_recycled.trim_oversized();
         let item = {
             let mut state = mailbox.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !pending_recycled.is_empty() {
+                let returned = std::mem::take(&mut pending_recycled);
+                if !state.shutdown {
+                    state.recycled.merge(returned);
+                    mailbox.has_recycled.store(!state.recycled.is_empty(), Ordering::Release);
+                }
+            }
             loop {
                 if state.shutdown {
                     mailbox.busy.store(false, Ordering::Release);
@@ -588,7 +659,7 @@ fn run_loop<T: WorkerTarget>(mailbox: &WorkerMailbox, target: &mut T, wake: &cra
                         applied_focus_seq = seq;
                     }
                 }
-                target.apply_batch(batch, &mailbox.shutting_down);
+                target.apply_batch_recycling(batch, &mut pending_recycled, &mailbox.shutting_down);
             }
             None => {}
         }

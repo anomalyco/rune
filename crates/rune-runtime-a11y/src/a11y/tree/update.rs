@@ -13,7 +13,9 @@ use rune_a11y::{
     A11yTree as CanonicalTree, BridgeChangeHandler, Node as AkNode, NodeId as AkId,
     NoopChangeHandler, SharedA11yTree, TreeId, TreeUpdate, UpdateKind,
 };
-use rune_runtime::a11y::batch::{A11yCommitBatch, DeferredTextPayload, PreparedBatch};
+use rune_runtime::a11y::batch::{
+    A11yCommitBatch, DeferredTextPayload, PreparedBatch, RecycledBatchBufs,
+};
 
 use super::super::key_index::Relations;
 use super::super::semantic::SemanticRevision;
@@ -33,7 +35,9 @@ use emit::{MirrorState, build_delta_batch, build_full_batch};
 
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)]
-pub use fast::{last_announce_only, last_prebuild_deferred, last_range_value_only};
+pub use fast::{
+    last_announce_only, last_geom_patched, last_prebuild_deferred, last_range_value_only,
+};
 
 #[doc(hidden)]
 pub use crate::runtime::semantic::hooks::BoundsMode;
@@ -166,6 +170,20 @@ pub fn prepare_batch(
     bounds_mode: BoundsMode,
     on_revision: &mut dyn FnMut(SemanticRevision),
 ) -> Option<PreparedBatch> {
+    let mut bufs = RecycledBatchBufs::default();
+    prepare_batch_with_bufs(host, bounds_mode, &mut bufs, on_revision)
+}
+
+/// Like [`prepare_batch`], drawing `Vec<BatchNode>` and `Vec<BatchGeomPatch>` backing buffers from
+/// `bufs` (recycled from the off-thread `rune-a11y` worker) and leaving any unused buffers inside
+/// `bufs`.
+#[doc(hidden)]
+pub fn prepare_batch_with_bufs(
+    host: &mut SemanticHost<'_>,
+    bounds_mode: BoundsMode,
+    bufs: &mut RecycledBatchBufs,
+    on_revision: &mut dyn FnMut(SemanticRevision),
+) -> Option<PreparedBatch> {
     let paced_geom = {
         let view = host.view();
         let paced = view.a11y().and_then(|t| t.pending_paced_geom.take());
@@ -246,7 +264,7 @@ pub fn prepare_batch(
             fast::prepare_announce_only(host, stamp, deferred_geom, on_revision)?
         }
         fast::FastOutcome::RangeValueOnly => {
-            match fast::try_prepare_range_value_only(host, &stamp, on_revision) {
+            match fast::try_prepare_range_value_only(host, &stamp, bufs, on_revision) {
                 fast::RangeOutcome::Emitted(batch) => batch,
                 fast::RangeOutcome::NoChange => {
                     host.clear_dirty_range_nodes();
@@ -260,12 +278,12 @@ pub fn prepare_batch(
                 }
                 fast::RangeOutcome::Fallback => {
                     full_walk = true;
-                    prepare_full_or_incremental(host, stamp, bounds_mode, on_revision)?
+                    prepare_full_or_incremental(host, stamp, bounds_mode, bufs, on_revision)?
                 }
             }
         }
         fast::FastOutcome::FullOrIncremental => {
-            prepare_full_or_incremental(host, stamp, bounds_mode, on_revision)?
+            prepare_full_or_incremental(host, stamp, bounds_mode, bufs, on_revision)?
         }
         fast::FastOutcome::Unchanged
         | fast::FastOutcome::UpdateDrawnGen(_)
@@ -303,6 +321,7 @@ fn prepare_full_or_incremental(
     host: &mut SemanticHost<'_>,
     stamp: stamp::Stamp,
     bounds_mode: BoundsMode,
+    bufs: &mut RecycledBatchBufs,
     on_revision: &mut dyn FnMut(SemanticRevision),
 ) -> Option<PreparedBatch> {
     let modal_mask = node::modal_mask(host.view());
@@ -314,6 +333,7 @@ fn prepare_full_or_incremental(
         mut changed,
         mut kept_boxes,
         mut sub_stack,
+        mut build_scratch,
         mut scroll_rels,
         mut scroll_rels_heap_bytes,
     ) = {
@@ -326,6 +346,7 @@ fn prepare_full_or_incremental(
             std::mem::take(&mut tree.changed_scratch),
             std::mem::take(&mut tree.kept_boxes_scratch),
             std::mem::take(&mut tree.sub_stack),
+            std::mem::take(&mut tree.build_scratch),
             std::mem::take(&mut tree.scroll_rels),
             std::mem::take(&mut tree.scroll_rels_heap_bytes),
         )
@@ -344,8 +365,10 @@ fn prepare_full_or_incremental(
     let hold = full && host.view().announcement().recent();
     host.a11y_mut()?.sync_modal_live(found, full);
     let defer_bounds = !full && !held && bounds_mode == BoundsMode::DeferInMotion;
+    let patch_bounds =
+        !full && !held && matches!(bounds_mode, BoundsMode::Emit | BoundsMode::ForceFlush);
     let mut deferred_texts: Vec<Option<DeferredTextPayload>> = Vec::new();
-    let (nodes, defer_candidates, prebuild_suppressed) = {
+    let (nodes, defer_candidates, prebuild_suppressed, geom_patches, sticky_geom_patches) = {
         let view = host.view();
         let tree = view.a11y()?;
         changed.clear();
@@ -361,9 +384,36 @@ fn prepare_full_or_incremental(
                     || tree.sent_prints.get(&s.id).is_none_or(|&old| old != print),
             );
         }
-        let prebuild_suppressed = defer_bounds
-            && fast::suppress_bounds_only_slots(view, tree, &cache, &outcome, found, &mut changed);
-        let mut built = walk::build_with_deferred(
+        let (prebuild_suppressed, geom_patches, sticky_geom_patches) = if defer_bounds {
+            (
+                fast::suppress_bounds_only_slots(
+                    view,
+                    tree,
+                    &cache,
+                    &outcome,
+                    found,
+                    &mut changed,
+                    &mut build_scratch.elem_kids,
+                ),
+                Vec::new(),
+                Vec::new(),
+            )
+        } else if patch_bounds {
+            let (patches, sticky) = fast::collect_geom_patch_slots(
+                view,
+                tree,
+                &cache,
+                &outcome,
+                found,
+                &mut changed,
+                &mut build_scratch.elem_kids,
+                &mut bufs.geom_patches,
+            );
+            (false, patches, sticky)
+        } else {
+            (false, Vec::new(), Vec::new())
+        };
+        let mut built = walk::build_with_scratch(
             view,
             found,
             &changed,
@@ -372,6 +422,7 @@ fn prepare_full_or_incremental(
             &rels,
             !full,
             Some(&mut deferred_texts),
+            &mut build_scratch,
         );
         kept_boxes.clear();
         let rt_nodes = view.nodes();
@@ -424,7 +475,7 @@ fn prepare_full_or_incremental(
         }
         let defer_candidates =
             fast::build_defer_candidates(view, tree, &cache, &outcome, &built, defer_bounds);
-        (built, defer_candidates, prebuild_suppressed)
+        (built, defer_candidates, prebuild_suppressed, geom_patches, sticky_geom_patches)
     };
     if hold {
         host.mark_dirty();
@@ -471,6 +522,7 @@ fn prepare_full_or_incremental(
                     deferred_texts,
                     pass,
                     heap_bytes,
+                    bufs,
                 ),
                 false,
             )
@@ -483,13 +535,17 @@ fn prepare_full_or_incremental(
                 cache.prev_walk_slots(),
                 root_changed,
                 nodes,
+                geom_patches,
+                &sticky_geom_patches,
                 &defer_candidates,
                 deferred_texts,
                 &kept_boxes,
                 &mut sub_stack,
+                &mut build_scratch.live_slots,
                 pass,
                 heap_bytes,
                 Some(deferred_reconcile_slot),
+                bufs,
             )
         }
     };
@@ -540,6 +596,7 @@ fn prepare_full_or_incremental(
         tree.changed_scratch = changed;
         tree.kept_boxes_scratch = kept_boxes;
         tree.sub_stack = sub_stack;
+        tree.build_scratch = build_scratch;
     }
     on_revision(revision);
     Some(PreparedBatch {
