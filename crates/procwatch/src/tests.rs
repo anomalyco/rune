@@ -936,3 +936,48 @@ fn an_exited_thread_counts_only_its_last_stretch() {
     let new = Snapshot { cpu_s: 161.0, threads: vec![thread(1, "main", 55.0)], ..Default::default() };
     assert_eq!(busiest(&old, &new, 60.0), "main 90%, exited threads 10%");
 }
+
+#[test]
+fn sharded_counters_reconcile_across_threads_tags_and_wraparound() {
+    use std::sync::mpsc;
+
+    // 1. Cross-thread producer/consumer: allocate on tagged producer, free on untagged consumer.
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let producer = std::thread::spawn(move || {
+        alloc::tag_thread("pw-shard-prod");
+        let v = std::hint::black_box(vec![7u8; 512 << 10]);
+        tx.send(v).unwrap();
+    });
+    let received = rx.recv().unwrap();
+    producer.join().unwrap();
+    let h_mid = alloc::heap().unwrap();
+    assert!(h_mid.peak >= h_mid.live, "peak {} < live {}", h_mid.peak, h_mid.live);
+    assert!(h_mid.largest >= (512 << 10));
+    let prod_mid = h_mid.tags.iter().find(|(n, _)| *n == "pw-shard-prod").map_or(0, |&(_, v)| v);
+    assert!(prod_mid >= (512 << 10), "expected producer tag net >= 512 KiB, got {prod_mid}");
+    drop(received);
+
+    // 2. Spawn >64 threads to exercise shard-index wraparound and exact per-thread traffic.
+    let allocs0 = alloc::heap().unwrap().allocations;
+    let handles: Vec<_> = (0..72)
+        .map(|_| {
+            std::thread::spawn(|| {
+                let before = alloc::thread_traffic().unwrap();
+                for _ in 0..32 {
+                    let mut v = Vec::<u8>::with_capacity(64);
+                    v.reserve(192);
+                    v.shrink_to(32);
+                    std::hint::black_box(&v);
+                }
+                alloc::thread_traffic().unwrap().delta_since(before)
+            })
+        })
+        .collect();
+    for h in handles {
+        let d = h.join().unwrap();
+        assert_eq!(d.net_bytes(), 0);
+        assert!(d.requests >= 64);
+    }
+    let allocs1 = alloc::heap().unwrap().allocations;
+    assert!(allocs1.wrapping_sub(allocs0) >= 72 * 64);
+}
