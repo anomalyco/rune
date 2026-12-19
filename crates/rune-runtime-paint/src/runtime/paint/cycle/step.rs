@@ -28,6 +28,7 @@ impl CyclePaint {
                 || !self.dot_cycles.is_empty()
                 || !self.drawn_loops.is_empty()
                 || !self.slots.is_empty()
+                || !self.sequences.is_empty()
                 || !self.rotations.is_empty()
                 || !self.slides.is_empty()
                 || !self.icons.is_empty())
@@ -54,10 +55,12 @@ impl CyclePaint {
     #[inline]
     pub(super) fn has_any_retained_slot(&self) -> bool {
         !self.slots.is_empty()
+            || !self.sequences.is_empty()
             || !self.dot_cycles.is_empty()
             || !self.rotations.is_empty()
             || !self.icons.is_empty()
             || !self.track_slots.is_empty()
+            || !self.fill_slots.is_empty()
             || !self.slides.is_empty()
             || !self.offsets.is_empty()
             || self.caret_pulse.is_some()
@@ -218,7 +221,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
         let virtual_check = check && self.wall_start.is_none();
         let wall = if virtual_check { self.clock + dt } else { self.now_clock() };
         let keep = &self.paint.keep.or_init().cycles;
-        let loops = keep.slots.len() + keep.rotations.len() + keep.slides.iter().map(super::super::slide::Slide::loop_count).sum::<usize>();
+        let loops = keep.slots.len() + keep.sequences.len() + keep.rotations.len() + keep.slides.iter().map(super::super::slide::Slide::loop_count).sum::<usize>();
         let drawn_loops = keep.drawn_loops.len();
         let has_icons = !keep.icons.is_empty();
         let has_dot_cycles = keep.dot_cycle_count > 0;
@@ -226,6 +229,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
         // Paint recorded a running loop or dot cycle: under reduced motion, only an essential one.
         let has_running_loops = loops > 0 || has_dot_cycles;
         let has_track_slots = !keep.track_slots.is_empty()
+            || !keep.fill_slots.is_empty()
             || keep.offsets.iter().any(|s| s.source == offset::OffsetSource::Track);
         let has_live_slots = self.has_live_opacity_slots() || self.has_live_offset_slots();
         let has_scroll_slots = !keep.scrolls.is_empty();
@@ -312,6 +316,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
         }
         let step_dt = (t - self.t) as f32;
         self.paint.slide_poses(&self.tree.nodes, &self.motion, &self.scene, &self.instances, self.t, self.reduced_motion, rewind_active, t)?;
+        let seq_vals = sequence::plan_opacities(self, t)?;
         let turns = self.rotation_turns(wall, t)?;
         let mut offset_plan = offset::OffsetPlan::default();
         let opacity_plan = self.plan_opacity_slots(wall, t, has_live, &mut offset_plan)?;
@@ -323,6 +328,9 @@ impl PaintCycleStepCoreExt for RuntimeCore {
             let mut predicted = self.instances.clone();
             for s in &self.paint.keep.or_init().cycles.slots {
                 s.apply(s.curve.sample(wall), &mut predicted);
+            }
+            for (s, &v) in self.paint.keep.or_init().cycles.sequences.iter().zip(&seq_vals) {
+                s.apply(v, &mut predicted);
             }
             for s in &self.paint.keep.or_init().cycles.dot_cycles {
                 s.apply(wall, self.reduced_motion, &mut predicted);
@@ -354,6 +362,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
         let has_offset_updates = !offset_plan.is_empty();
         let has_track_or_offset = !opacity_plan.track_updates.is_empty()
             || !opacity_plan.live_updates.is_empty()
+            || !opacity_plan.fill_updates.is_empty()
             || has_offset_updates;
         self.clock = wall;
         self.t = t;
@@ -361,6 +370,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
         self.scene.set_time(t);
         let _ = self.text.mask_cache_frame(false);
         self.sample_cycle_slots(patched);
+        sequence::apply_opacities(self, &seq_vals, patched, true);
         self.apply_rotations(&turns, patched);
         self.paint.apply_slides(&self.tree.nodes, &self.scene, &mut self.instances, patched, false);
         let icon_wake = if has_icons { self.sample_icon_slots(patched) } else { None };
@@ -455,10 +465,12 @@ impl PaintCycleStepCoreExt for RuntimeCore {
     fn slots_hold(&self) -> bool {
         let c = &self.paint.keep.or_init().cycles;
         c.slots.iter().all(|s| s.holds(&self.instances))
+            && c.sequences.iter().all(|s| s.holds(&self.instances))
             && c.dot_cycles.iter().all(|s| s.holds(&self.instances))
             && c.rotations.iter().all(|s| self.instances.get(s.at).is_some_and(|q| q.rect == s.rect && q.params[1] == KIND_GLYPH && q.uv == s.uv))
             && c.icons.iter().all(|s| self.instances.get(s.at).is_some_and(|q| q.rect == s.rect && q.params[1] == KIND_GLYPH))
             && c.track_slots.iter().all(|s| s.holds(&self.instances))
+            && c.fill_slots.iter().all(|s| s.holds(&self.instances))
             && c.offsets.iter().all(|s| s.holds(&self.instances))
             && c.scrolls.iter().all(|s| s.holds(&self.instances))
             && c.caret_pulse.as_ref().is_none_or(|cp| cp.holds(&self.instances))

@@ -274,6 +274,9 @@ impl PaintCycleStepRetainedCoreExt for RuntimeCore {
         for s in &mut cycles.slots {
             ok &= CyclePaint::map_slot_kind(&mut s.kind, |at| map_for(s.node, at));
         }
+        for s in &mut cycles.sequences {
+            ok &= CyclePaint::map_slot_kind(&mut s.kind, |at| map_for(s.node, at));
+        }
         for s in &mut cycles.dot_cycles {
             ok &= map_for(s.node, &mut s.first_inst);
         }
@@ -295,6 +298,13 @@ impl PaintCycleStepRetainedCoreExt for RuntimeCore {
         }
         for ts in &mut cycles.track_slots {
             ok &= CyclePaint::map_slot_kind(&mut ts.kind, |at| map_for(ts.node, at));
+        }
+        for fs in &mut cycles.fill_slots {
+            if owner_capture(fs.node).is_some() {
+                ok = false;
+                break;
+            }
+            ok &= map_for(fs.node, &mut fs.at);
         }
         if let Some(cp) = cycles.caret_pulse.as_mut() {
             for (at, _) in &mut cp.rects {

@@ -21,6 +21,9 @@ use super::*;
     #[doc(hidden)] pub slots: Vec<Slot>,
     slots_dirty: u64,
     slots_dirty_overflow: bool,
+    #[doc(hidden)] pub sequences: Vec<sequence::SequenceSlot>,
+    sequences_dirty: u64,
+    sequences_dirty_overflow: bool,
     #[doc(hidden)] pub dot_cycles: Vec<dot_cycle::DotCycleSlot>,
     #[doc(hidden)] pub dot_cycle_count: usize,
     dot_cycles_dirty: u64,
@@ -38,6 +41,7 @@ use super::*;
     #[doc(hidden)] pub spliced_shape_ranges: Vec<std::ops::Range<u32>>,
     #[doc(hidden)] pub icons: Vec<IconSlot>,
     #[doc(hidden)] pub track_slots: Vec<fast::OpacityTrackSlot>,
+    #[doc(hidden)] pub fill_slots: Vec<fill::FillTrackSlot>,
     #[doc(hidden)] pub offsets: Vec<offset::OffsetTrackSlot>,
     #[doc(hidden)] pub scrolls: Vec<scroll::ScrollSlot>,
     /// Recycled `ScrollSlot` allocations kept across `begin()` frames so non-power-of-two DPI
@@ -75,6 +79,8 @@ use super::*;
     #[doc(hidden)] pub open_cycle: Option<OpenCycle>,
     /// The isolated `prop::OPACITY` track / direct-live subtree whose `KIND_LAYER` is open.
     open_track: Option<fast::OpenTrackLayer>,
+    /// The isolated repeating opacity-only `LoopKind::Sequence` subtree whose `KIND_LAYER` is open.
+    open_sequence: Option<sequence::OpenSequence>,
     /// Why this paint recorded no window, rotation, or cycle slot for a loop it drew, if it didn't.
     #[doc(hidden)] pub missed: Option<&'static str>,
     /// What the last step would have drawn, while `RUNE_LOOP_CHECK=1` runs ordinary frames instead.
@@ -444,6 +450,7 @@ impl CyclePaint {
         use crate::runtime::rest::shrink_vec;
         shrink_vec(&mut self.drawn_loops, 32);
         shrink_vec(&mut self.slots, 16);
+        shrink_vec(&mut self.sequences, 16);
         shrink_vec(&mut self.dot_cycles, 16);
         shrink_vec(&mut self.rotations, 16);
         shrink_vec(&mut self.slides, 16);
@@ -454,6 +461,7 @@ impl CyclePaint {
         shrink_vec(&mut self.spliced_shape_ranges, 8);
         shrink_vec(&mut self.icons, 16);
         shrink_vec(&mut self.track_slots, 16);
+        shrink_vec(&mut self.fill_slots, 8);
         shrink_vec(&mut self.offsets, 8);
         self.scroll_pool.clear();
         self.scroll_pool.shrink_to_fit();
@@ -474,6 +482,9 @@ impl CyclePaint {
         self.slots.clear();
         self.slots_dirty = 0;
         self.slots_dirty_overflow = false;
+        self.sequences.clear();
+        self.sequences_dirty = 0;
+        self.sequences_dirty_overflow = false;
         self.dot_cycles.clear();
         self.dot_cycle_count = 0;
         self.dot_cycles_dirty = 0;
@@ -487,6 +498,7 @@ impl CyclePaint {
         self.spliced_shape_ranges.clear();
         self.icons.clear();
         self.track_slots.clear();
+        self.fill_slots.clear();
         self.offsets.clear();
         for mut sl in self.scrolls.drain(..) {
             sl.clear_for_reuse();
@@ -499,6 +511,7 @@ impl CyclePaint {
         self.open = None;
         self.open_cycle = None;
         self.open_track = None;
+        self.open_sequence = None;
         self.missed = None;
         self.opened = (usize::MAX, 0);
         self.has_keyed_cycle = false;
@@ -545,12 +558,13 @@ impl CyclePaint {
 
     #[inline]
     #[doc(hidden)] pub fn has_open_cycle(&self) -> bool {
-        self.open_cycle.is_some() || self.open_track.is_some()
+        self.open_cycle.is_some() || self.open_track.is_some() || self.open_sequence.is_some()
     }
 
     #[doc(hidden)] pub fn disqualify_open(&mut self, why: &'static str) {
         if let Some(oc) = self.open_cycle.as_mut() { oc.disqualified.get_or_insert(why); }
         if let Some(ot) = self.open_track.as_mut() { ot.disqualified = true; }
+        if let Some(os) = self.open_sequence.as_mut() { os.disqualified = true; }
     }
 
     /// Notes a node that finished painting while an isolated opacity-cycle or track layer is open.
@@ -562,17 +576,27 @@ impl CyclePaint {
         if let Some(ot) = self.open_track.as_mut() && (node >= ot.end || animated_icon) {
             ot.disqualified = true;
         }
+        if let Some(os) = self.open_sequence.as_mut() && (node >= os.end || animated_icon) {
+            os.disqualified = true;
+        }
+    }
+
+    #[inline]
+    fn recompute_rewind_flags(&mut self) {
+        self.has_keyed_cycle = self.slots.iter().any(|s| s.has_rewind_target)
+            || self.sequences.iter().any(|s| s.has_rewind_target);
+        self.has_inexact_rewind_cycle = self.slots.iter().any(|s| !s.rewind_exact)
+            || self.sequences.iter().any(|s| !s.rewind_exact);
     }
 
     /// Drops a leaf slot recorded for `node` when post-primitive effects (such as non-unit
     /// brightness) altered its emitted colours after recording.
     #[doc(hidden)] pub fn drop_slot_for(&mut self, node: usize) {
-        if self.slots.last().is_some_and(|s| s.node == node)
-            && self.slots.pop().is_some_and(|s| s.has_rewind_target)
-        {
-            self.has_keyed_cycle = self.slots.iter().any(|s| s.has_rewind_target);
-            self.has_inexact_rewind_cycle = self.slots.iter().any(|s| !s.rewind_exact);
-        }
+        let mut dropped_rewind = self.slots.last().is_some_and(|s| s.node == node)
+            && self.slots.pop().is_some_and(|s| s.has_rewind_target);
+        dropped_rewind |= self.sequences.last().is_some_and(|s| s.node == node)
+            && self.sequences.pop().is_some_and(|s| s.has_rewind_target);
+        if dropped_rewind { self.recompute_rewind_flags(); }
         if self.dot_cycles.last().is_some_and(|s| s.node == node) { self.dot_cycles.pop(); }
         if self.track_slots.last().is_some_and(|s| s.node == node) { self.track_slots.pop(); }
         if self.caret_pulse.as_ref().is_some_and(|cp| cp.node == node) { self.caret_pulse = None; }
@@ -586,6 +610,9 @@ impl CyclePaint {
             let ratio = if effective_opacity > 0.0 { hit_opacity / effective_opacity } else { 1.0 };
             let next = s.opacity_scale * ratio;
             if next.is_finite() { s.hit_scale = next; }
+        }
+        if let Some(s) = self.sequences.last_mut().filter(|s| s.node == node) {
+            s.sync_hit_scale(effective_opacity, hit_opacity);
         }
         if let Some(s) = self.track_slots.last_mut().filter(|s| s.node == node) {
             s.sync_hit_scale(effective_opacity, hit_opacity);
@@ -648,9 +675,17 @@ impl CyclePaint {
             slot.first_inst -= 1;
             slot.scale *= opacity;
         }
+        for slot in self.sequences.iter_mut().rev() {
+            slot.layer_folded(start, opacity);
+        }
         for slot in self.track_slots.iter_mut().rev() {
             slot.layer_folded(start, opacity);
         }
+        self.fill_slots.retain_mut(|fs| {
+            if fs.at <= start { return true; }
+            fs.at -= 1;
+            opacity == 1.0
+        });
         if multi {
             self.exclude_multi_fold_geometry_slots(start);
         } else {
@@ -708,12 +743,14 @@ impl CyclePaint {
         abs_end: usize,
     ) -> bool {
         self.slots.iter().any(|s| s.node == i)
+            || self.sequences.iter().any(|s| i >= s.node && i < s.end)
             || self.dot_cycles.iter().any(|s| s.node == i)
             || self.rotations.iter().any(|r| r.node == i || (r.at >= abs_start && r.at < abs_end))
             || self.icons.iter().any(|ic| ic.at >= abs_start && ic.at < abs_end)
             || self.caret_pulse.as_ref().is_some_and(|cp| cp.node == i)
             || self.slides.iter().any(|sl| (i >= sl.window && i < sl.end) || (sl.instances.start < abs_end && abs_start < sl.instances.end))
             || self.track_slots.iter().any(|ts| i >= ts.node && i < ts.end)
+            || self.fill_slots.iter().any(|fs| fs.node == i || (fs.at >= abs_start && fs.at < abs_end))
             || self.scrolls.iter().any(|sl| sl.inst.start < abs_end && abs_start < sl.inst.end)
             || self.offsets.iter().any(|sl| (i >= sl.node && i < sl.end) || (sl.inst.start < abs_end && abs_start < sl.inst.end))
     }
@@ -783,6 +820,8 @@ fn detail() -> bool {
 #[doc(hidden)] pub mod dot_cycle;
 #[path = "cycle/fast.rs"]
 #[doc(hidden)] pub mod fast;
+#[path = "cycle/fill.rs"]
+#[doc(hidden)] pub mod fill;
 #[path = "cycle/layers.rs"]
 #[doc(hidden)] pub mod layers;
 #[path = "cycle/offset.rs"]
@@ -791,5 +830,7 @@ fn detail() -> bool {
 #[doc(hidden)] pub mod quiet;
 #[path = "cycle/scroll.rs"]
 #[doc(hidden)] pub mod scroll;
+#[path = "cycle/sequence.rs"]
+#[doc(hidden)] pub mod sequence;
 #[path = "cycle/step.rs"]
 #[doc(hidden)] pub mod step;
