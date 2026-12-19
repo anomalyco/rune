@@ -477,8 +477,8 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
             };
             let cull_clip = counter_cull.unwrap_or(clip);
             let outer_culled = counter_cull.is_some();
-            let base_exp = if cacheable { self.text.coverage_exponent(base) } else { 1.0 };
-            let mut cached_ink: (u32, [f32; 4], f32) = (0, base, base_exp);
+            let base_exp = if !lands && !self.paint.glyph_scratch.is_empty() { self.text.coverage_exponent(base) } else { 1.0 };
+            let mut cached_ink: (u32, Option<[f32; 4]>, f32) = (0, None, base_exp);
             let glyphs = if lands { &[][..] } else { &self.paint.glyph_scratch[..] };
             let mut lines = layout.lines().enumerate();
             let (mut line_end, mut next, mut clearance) = (0, 0, 1.0);
@@ -543,17 +543,17 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                         continue;
                     }
                     let (f, exp) = if q.ink == cached_ink.0 {
-                        (cached_ink.1, cached_ink.2)
+                        (cached_ink.1.unwrap_or(base), cached_ink.2)
                     } else if q.ink == 0 {
-                        cached_ink = (0, base, base_exp);
+                        cached_ink = (0, None, base_exp);
                         (base, base_exp)
                     } else if let Some(c) = span_color(q.ink) {
                         let f = premul(c, o, srgb);
                         let exp = self.text.coverage_exponent(f);
-                        cached_ink = (q.ink, f, exp);
+                        cached_ink = (q.ink, Some(f), exp);
                         (f, exp)
                     } else {
-                        cached_ink = (q.ink, base, base_exp);
+                        cached_ink = (q.ink, None, base_exp);
                         (base, base_exp)
                     };
                     let mut g = blend::glyph(q, f, clip, fade);
@@ -581,14 +581,26 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                     continue;
                 }
                 if out { continue; }
-                let mut override_color: Option<[f32; 4]> = None;
-                if let Some(c) = span_color(q.ink) {
-                    override_color = Some(premul(c, o, srgb));
-                }
+                let (mut override_color, span_exp) = if q.ink == cached_ink.0 {
+                    (cached_ink.1, cached_ink.2)
+                } else if q.ink == 0 {
+                    cached_ink = (0, None, base_exp);
+                    (None, base_exp)
+                } else if let Some(c) = span_color(q.ink) {
+                    let f = premul(c, o, srgb);
+                    let exp = self.text.coverage_exponent(f);
+                    cached_ink = (q.ink, Some(f), exp);
+                    (Some(f), exp)
+                } else {
+                    cached_ink = (q.ink, None, base_exp);
+                    (None, base_exp)
+                };
+                let mut custom_override = false;
                 let reveal_a = if bytes {
                     let cbyte = piece.content(q.byte as usize);
                     if let Some((a, b, c)) = selected_ink && Self::byte_in_selected_ink(n, (a, b), cbyte) {
                         override_color = Some(c);
+                        custom_override = true;
                     }
                     if has_hl_fg
                         && let Some(c) = spec.cold.highlights.iter().rev().find_map(|h| {
@@ -597,9 +609,11 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                         })
                     {
                         override_color = Some(premul(c, o, srgb));
+                        custom_override = true;
                     }
                     if !link_fx.is_empty() && let Some(c) = link_fx.glyph_color(cbyte as u32) {
                         override_color = Some(premul(c, o, srgb));
+                        custom_override = true;
                     }
                     if let Some(fade_rev) = piece_reveal {
                         let a = fade_rev.alpha(cbyte as u32, self.scene.store().node_time(n.id));
@@ -635,11 +649,18 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                     continue;
                 }
                 let mut f = override_color.unwrap_or(base);
-                if reveal_a < 1.0 {
+                let faded = reveal_a < 1.0;
+                if faded {
                     f = f.map(|v| v * reveal_a);
                 }
-                self.instances.extend(glyph_or_image(q, &self.text, &mut self.images, f, clip, fade)
-                    .map(|g| zoom_glyph(g, origin, r_origin, zoom)));
+                if q.color == 0 && !custom_override && !faded {
+                    let mut g = blend::glyph(q, f, clip, fade);
+                    g.params[3] = span_exp;
+                    self.instances.push(zoom_glyph(g, origin, r_origin, zoom));
+                } else {
+                    self.instances.extend(glyph_or_image(q, &self.text, &mut self.images, f, clip, fade)
+                        .map(|g| zoom_glyph(g, origin, r_origin, zoom)));
+                }
                 *glyph_count += 1;
             }
             if let Some(((node, piece_index, glide_key), layout_id, (key, band_key, margin, ltr_unindented, em, emit_key, page_gens_before, missed_before), start)) = quads {

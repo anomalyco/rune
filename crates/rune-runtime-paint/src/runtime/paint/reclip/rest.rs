@@ -328,7 +328,8 @@ impl PaintStateReclipRestExt for PaintState {
             + vb(&self.order_first) + vb(&self.order_next) + vb(&self.order_ranks)
             + vb(&self.order_lifted) + vb(&self.order_lifted_pos) + vb(&self.order_base_rank) + vb(&self.order_above)
             + vb(&self.dissolve_scratch) + vb(&self.glyph_scratch) + vb(&self.deco_scratch)
-            + vb(&self.piece_spans_scratch) + vb(&self.pill_icons_scratch) + vb(&self.pill_images_scratch)
+            + vb(&self.piece_spans_scratch) + vb(&self.piece_pills_scratch) + vb(&self.piece_span_boxes_scratch)
+            + vb(&self.pill_icons_scratch) + vb(&self.pill_images_scratch)
             + vb(&self.bare_scratch) + vb(&self.bare_all_scratch) + vb(&self.pages_scratch)
             + vb(&self.quad_inst_scratch) + vb(&self.extra_carets_scratch) + vb(&self.selection_rect_indices) + vb(&self.layer_scratch)
             + vb(&self.isolated_node_scratch) + vb(&self.isolated_inh_scratch) + vb(&self.isolated_layers_scratch)
@@ -429,6 +430,8 @@ impl PaintStateReclipRestExt for PaintState {
         self.glyph_scratch = Vec::new();
         self.deco_scratch = Vec::new();
         self.piece_spans_scratch = Vec::new();
+        self.piece_pills_scratch = Vec::new();
+        self.piece_span_boxes_scratch = Vec::new();
         self.pill_icons_scratch = Vec::new();
         self.pill_images_scratch = Vec::new();
         self.bare_scratch = Vec::new();
@@ -520,6 +523,8 @@ impl PaintStateReclipRestExt for PaintState {
     shrink_tight_clear(&mut ps.glyph_scratch, 64);
     shrink_tight_clear(&mut ps.deco_scratch, 32);
     shrink_tight_clear(&mut ps.piece_spans_scratch, 32);
+    shrink_tight_clear(&mut ps.piece_pills_scratch, 16);
+    shrink_tight_clear(&mut ps.piece_span_boxes_scratch, 16);
     shrink_tight_clear(&mut ps.pill_icons_scratch, 16);
     shrink_tight_clear(&mut ps.pill_images_scratch, 16);
     for v in [&mut ps.bare_scratch, &mut ps.bare_all_scratch] {

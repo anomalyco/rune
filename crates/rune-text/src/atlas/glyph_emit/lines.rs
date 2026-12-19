@@ -308,6 +308,11 @@ impl TextSystem {
                     }
                     self.prewarm_platform_glyphs(&face, k, &pre_reqs);
                 }
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+                let outline_eligible = self.raster.emit == outline::Emit::Outline && self.raster.glyph_effect.is_none() && !platform;
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
+                let outline_eligible = self.raster.emit == outline::Emit::Outline && self.raster.glyph_effect.is_none();
+                let mut outline_run = if outline_eligible { OutlineRunState::Pending } else { OutlineRunState::Skip };
                 let mut glyphs = glyph_run.positioned_glyphs();
                 while let Some((rel, g)) = glyphs.next_with_pen() {
                     let px = pen_x(rel, g.x);
@@ -334,7 +339,33 @@ impl TextSystem {
                     if offset.is_some() {
                         self.raster.glide = motion;
                     }
-                    self.push_glyph(&face, &coords, g.id, at, k, ink, byte, out);
+                    match &mut outline_run {
+                        OutlineRunState::Ready(run) => {
+                            if self.raster.push_outline_run(&mut self.atlas, run, &face, &coords, g.id, at, ink, byte, out).is_none() {
+                                self.raster.push_glyph_atlas(&mut self.atlas, self.smoothing, &face, &coords, g.id, at, k, ink, byte, out);
+                            }
+                        }
+                        OutlineRunState::Skip => {
+                            self.push_glyph(&face, &coords, g.id, at, k, ink, byte, out);
+                        }
+                        OutlineRunState::AtlasOnly => {
+                            self.raster.push_glyph_atlas(&mut self.atlas, self.smoothing, &face, &coords, g.id, at, k, ink, byte, out);
+                        }
+                        OutlineRunState::Pending => {
+                            match self.raster.prepare_outline_run(self.smoothing, &face, &coords, k, ink) {
+                                Some(mut run) => {
+                                    if self.raster.push_outline_run(&mut self.atlas, &mut run, &face, &coords, g.id, at, ink, byte, out).is_none() {
+                                        self.raster.push_glyph_atlas(&mut self.atlas, self.smoothing, &face, &coords, g.id, at, k, ink, byte, out);
+                                    }
+                                    outline_run = OutlineRunState::Ready(run);
+                                }
+                                None => {
+                                    self.raster.push_glyph_atlas(&mut self.atlas, self.smoothing, &face, &coords, g.id, at, k, ink, byte, out);
+                                    outline_run = OutlineRunState::AtlasOnly;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             debug_assert!(!need_bytes || gi == table.len());
@@ -342,5 +373,131 @@ impl TextSystem {
         self.raster.glide = glide;
         self.cluster_scratch = table;
         self.coords_scratch = coords;
+    }
+}
+
+enum OutlineRunState {
+    Pending,
+    Ready(crate::raster::windfoil::ResolvedOutlineRun),
+    AtlasOnly,
+    Skip,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune_core::color::Color;
+
+    const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
+
+    #[allow(clippy::type_complexity)]
+    fn quad_bits(q: &GlyphQuad) -> ([u32; 4], [u32; 2], u32, u32, u32, Option<([u32; 2], u32, u32, u32, u32, u32, u32)>, bool) {
+        (
+            q.rect.map(f32::to_bits),
+            q.uv.map(f32::to_bits),
+            q.ink,
+            q.byte,
+            q.color,
+            q.outline.map(|o| (
+                o.pen.map(f32::to_bits),
+                o.scale.to_bits(),
+                o.zoom.to_bits(),
+                o.record,
+                o.hint,
+                o.radius.to_bits(),
+                o.coverage,
+            )),
+            q.lcd,
+        )
+    }
+
+    fn setup_outline_ts(mode: FontSmoothing, spans: &[Span]) -> TextSystem {
+        let mut ts = TextSystem::new_local(&[INTER], ("Inter", "Inter"));
+        ts.raster.respect_user_smoothing = false;
+        ts.set_font_smoothing(mode);
+        ts.atlas.outlines.set_support(outline::Support::Drawn);
+        ts.set_emit(outline::Emit::Outline);
+        ts.set_glide([0.37, -0.25]);
+        ts.set_glyph_inks(Color::BLACK, spans);
+        ts
+    }
+
+    #[test]
+    fn outline_run_emission_matches_push_outline_cold_and_warm() {
+        let text = "Hello world! Hello";
+        let spans = [
+            Span::new(0, 5).color(Color::WHITE),
+            Span::new(6, 11).bold(),
+            Span::new(13, 18).color(Color { r: 0.4, g: 0.4, b: 0.4, a: 1.0 }),
+        ];
+        let origin = [3.2, 5.4];
+        let k = 1.0;
+
+        for mode in [FontSmoothing::WindfoilChromium, FontSmoothing::Windfoil] {
+            let mut ts_run = setup_outline_ts(mode, &spans);
+            let mut ts_ref = setup_outline_ts(mode, &spans);
+            let layout = ts_run.layout_rich(text, &spans, TextStyle::new(14.0, 400.0), 1.0, None);
+            ts_run.set_glyph_inks(Color::BLACK, &spans);
+            ts_ref.set_glyph_inks(Color::BLACK, &spans);
+
+            let mut cold = Vec::new();
+            ts_run.glyphs_for_layout_scaled(&layout, origin, k, true, &mut cold);
+            let glyphs_after_cold = ts_run.atlas.outlines.glyphs.len();
+            let used_after_cold = ts_run.atlas.outlines.used;
+            assert!(!cold.is_empty());
+            assert!(cold.iter().all(|q| q.outline.is_some()));
+            assert!(glyphs_after_cold > 0 && used_after_cold > 0);
+
+            let mut warm = Vec::new();
+            ts_run.glyphs_for_layout_scaled(&layout, origin, k, true, &mut warm);
+            assert_eq!(ts_run.atlas.outlines.glyphs.len(), glyphs_after_cold);
+            assert_eq!(ts_run.atlas.outlines.used, used_after_cold);
+
+            let mut expected = Vec::new();
+            let mut table = Vec::new();
+            let mut coords = Vec::new();
+            let mut cursor = 0usize;
+            for line in layout.lines() {
+                line_glyph_bytes(&line, &mut table);
+                let mut gi = 0usize;
+                for item in line.items() {
+                    let PositionedItem::GlyphRun(gr) = item else { continue };
+                    let face = super::super::face_of(&gr, &mut coords);
+                    let shift_x = gr.mono_shift_px();
+                    let baseline = (origin[1] + face.baseline * k).round();
+                    let mut mark_y = crate::layout::symbol_spacing::RunMarkY::new(&gr);
+                    let mut glyphs = gr.positioned_glyphs();
+                    while let Some((rel, g)) = glyphs.next_with_pen() {
+                        let byte = table[gi];
+                        gi += 1;
+                        let ink = ts_ref.ink_at(byte, &mut cursor);
+                        let px = origin[0] + (rel + (g.x + shift_x));
+                        let gy = mark_y.next_y(&gr, g);
+                        let placed = ts_ref.raster.push_outline(
+                            &mut ts_ref.atlas, ts_ref.smoothing, &face, &coords, g.id, [px, baseline + gy * k], k, ink, byte, &mut expected,
+                        );
+                        assert!(placed.is_some());
+                    }
+                }
+            }
+            let exp_bits: Vec<_> = expected.iter().map(quad_bits).collect();
+            assert_eq!(cold.iter().map(quad_bits).collect::<Vec<_>>(), exp_bits);
+            assert_eq!(warm.iter().map(quad_bits).collect::<Vec<_>>(), exp_bits);
+            assert_eq!(ts_run.atlas.outlines.used, ts_ref.atlas.outlines.used);
+        }
+
+        // Completely x-culled runs and blank-only runs leave the outline store untouched.
+        let mut ts_culled = setup_outline_ts(FontSmoothing::Windfoil, &[]);
+        let layout = ts_culled.layout_rich("Hello", &[], TextStyle::new(14.0, 400.0), 1.0, None);
+        let mut out = Vec::new();
+        ts_culled.glyphs_in_lines_in_x(&layout, 0..layout.len(), origin, 1.0, false, 10_000.0..10_100.0, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(ts_culled.atlas.outlines.used, 0);
+
+        let mut ts_blank = setup_outline_ts(FontSmoothing::Windfoil, &[]);
+        let blank = ts_blank.layout_rich("   ", &[], TextStyle::new(14.0, 400.0), 1.0, None);
+        ts_blank.glyphs_for_layout(&blank, 1.0, origin, false, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(ts_blank.atlas.outlines.used, 0);
     }
 }
