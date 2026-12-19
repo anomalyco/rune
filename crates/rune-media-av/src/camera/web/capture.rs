@@ -43,6 +43,7 @@ struct ActiveWebSession {
     poll_handle: Option<(i32, Closure<dyn FnMut()>)>,
     on_ended: Closure<dyn FnMut(web_sys::Event)>,
     ended_targets: Vec<(web_sys::EventTarget, &'static str)>,
+    on_error: Closure<dyn FnMut(web_sys::Event)>,
 }
 
 fn clear_media_src(media: &web_sys::HtmlMediaElement) {
@@ -71,6 +72,9 @@ impl Drop for ActiveWebSession {
                 .remove_event_listener_with_callback(event, cb_fn)
                 .ok();
         }
+        self.media
+            .remove_event_listener_with_callback("error", self.on_error.as_ref().unchecked_ref())
+            .ok();
         clear_media_src(&self.media);
         let retained = std::mem::take(&mut self.initial_tracks);
         stop_tracks(&self.stream, &retained);
@@ -388,6 +392,35 @@ fn attach_stream(
         }
     }
 
+    let detached_err = Rc::clone(&detached);
+    let state_err = Arc::clone(capture_state);
+    let media_err = media.clone();
+    let on_error = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+        if detached_err.get() {
+            return;
+        }
+        let msg = media_err.error().map_or_else(String::new, |err| {
+            let detail = err.message();
+            if detail.trim().is_empty() {
+                format!("media error code {}", err.code())
+            } else {
+                detail
+            }
+        });
+        // Defer removal to the next microtask so this closure is never dropped while active and
+        // teardown never runs inside a `SESSIONS` `RefCell` borrow.
+        fail_web_session(
+            session_id,
+            &detached_err,
+            &state_err,
+            CameraError::Backend(format_dom_error("camera playback failed", &msg)),
+            true,
+        );
+    });
+    media
+        .add_event_listener_with_callback("error", on_error.as_ref().unchecked_ref())
+        .ok();
+
     let active = ActiveWebSession {
         stream,
         initial_tracks,
@@ -399,6 +432,7 @@ fn attach_stream(
         poll_handle,
         on_ended,
         ended_targets,
+        on_error,
     };
 
     // Dropping `active` on error cleans up callbacks, listeners, `srcObject`, and tracks.

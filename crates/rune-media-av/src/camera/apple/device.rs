@@ -9,7 +9,9 @@ use crate::camera::{CameraConfig, CameraError};
 use rune_objc::av_foundation::AVCaptureDevice;
 use rune_objc::core_media::{CMTime, CMTimeFlags};
 use rune_objc::foundation::{NSArray, NSError, NSString};
-use rune_objc::{AnyObject, BOOL, Class, Retained, from_objc_bool, lookup_class, msg_send, sel};
+use rune_objc::{
+    AnyObject, BOOL, Class, Retained, from_objc_bool, lookup_class, msg_send, objc_bool, sel,
+};
 use std::ptr;
 
 pub(super) fn alloc_init(cls: &Class) -> Option<Retained<AnyObject>> {
@@ -147,11 +149,36 @@ fn apply_session_preset(session: *mut AnyObject, config: &CameraConfig) {
     }
 }
 
+struct DeviceConfigLockGuard<'a> {
+    device: &'a AVCaptureDevice,
+}
+
+impl<'a> DeviceConfigLockGuard<'a> {
+    fn lock(device: &'a AVCaptureDevice) -> Option<Self> {
+        let dev_ptr = device.as_objc_ptr();
+        if !responds_to_obj(dev_ptr, sel!(lockForConfiguration:))
+            || !responds_to_obj(dev_ptr, sel!(unlockForConfiguration))
+        {
+            return None;
+        }
+        let mut lock_err: *mut NSError = ptr::null_mut();
+        // SAFETY: Verified `device` responds to `lockForConfiguration:`; `lock_err` is a valid
+        // out-pointer.
+        let locked: BOOL = unsafe { msg_send![dev_ptr, lockForConfiguration: &raw mut lock_err] };
+        from_objc_bool(locked).then_some(Self { device })
+    }
+}
+
+impl Drop for DeviceConfigLockGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `Self::lock` succeeded on `self.device` and verified `unlockForConfiguration`.
+        let (): () = unsafe { msg_send![self.device.as_objc_ptr(), unlockForConfiguration] };
+    }
+}
+
 pub(super) fn configure_device_fps(device: &AVCaptureDevice, fps: u32) {
     let dev_ptr = device.as_objc_ptr();
     if !responds_to_obj(dev_ptr, sel!(activeFormat))
-        || !responds_to_obj(dev_ptr, sel!(lockForConfiguration:))
-        || !responds_to_obj(dev_ptr, sel!(unlockForConfiguration))
         || !responds_to_obj(dev_ptr, sel!(setActiveVideoMinFrameDuration:))
         || !responds_to_obj(dev_ptr, sel!(setActiveVideoMaxFrameDuration:))
     {
@@ -161,6 +188,12 @@ pub(super) fn configure_device_fps(device: &AVCaptureDevice, fps: u32) {
         return;
     };
     let duration = CMTime::make(1, timescale);
+
+    // Lock before inspecting `activeFormat` so the active format cannot change between checking
+    // `videoSupportedFrameRateRanges` and writing the manual frame durations.
+    let Some(_lock) = DeviceConfigLockGuard::lock(device) else {
+        return;
+    };
 
     // SAFETY: Verified `device` responds to `activeFormat`.
     let fmt_raw: *mut AnyObject = unsafe { msg_send![dev_ptr, activeFormat] };
@@ -212,18 +245,32 @@ pub(super) fn configure_device_fps(device: &AVCaptureDevice, fps: u32) {
         return;
     }
 
-    let mut lock_err: *mut NSError = ptr::null_mut();
-    // SAFETY: Verified `device` responds to `lockForConfiguration:`; `lock_err` is a valid out-pointer.
-    let locked: BOOL = unsafe { msg_send![dev_ptr, lockForConfiguration: &raw mut lock_err] };
-    if !from_objc_bool(locked) {
-        return;
+    // AVFoundation (macOS 15+ / iOS 18+) raises `NSInvalidArgumentException` when setting manual
+    // frame durations while `autoVideoFrameRateEnabled` is `YES`.
+    if responds_to_obj(dev_ptr, sel!(isAutoVideoFrameRateEnabled)) {
+        // SAFETY: Verified `device` responds to `isAutoVideoFrameRateEnabled` (`BOOL`).
+        let auto_enabled: BOOL = unsafe { msg_send![dev_ptr, isAutoVideoFrameRateEnabled] };
+        if from_objc_bool(auto_enabled) {
+            if !responds_to_obj(dev_ptr, sel!(setAutoVideoFrameRateEnabled:)) {
+                return;
+            }
+            // SAFETY: Device is locked for configuration and responds to
+            // `setAutoVideoFrameRateEnabled:` (`BOOL`).
+            let (): () =
+                unsafe { msg_send![dev_ptr, setAutoVideoFrameRateEnabled: objc_bool(false)] };
+            // SAFETY: Verified `device` responds to `isAutoVideoFrameRateEnabled` (`BOOL`).
+            let still_enabled: BOOL = unsafe { msg_send![dev_ptr, isAutoVideoFrameRateEnabled] };
+            if from_objc_bool(still_enabled) {
+                return;
+            }
+        }
     }
-    // SAFETY: Device is locked for configuration, `duration` lies inside a reported
-    // `AVFrameRateRange`, and `device` responds to both setters and `unlockForConfiguration`.
+
+    // SAFETY: Device is locked for configuration via `_lock`, auto video frame rate is disabled,
+    // `duration` lies inside a reported `AVFrameRateRange`, and `device` responds to both setters.
     unsafe {
         let (): () = msg_send![dev_ptr, setActiveVideoMinFrameDuration: duration];
         let (): () = msg_send![dev_ptr, setActiveVideoMaxFrameDuration: duration];
-        let (): () = msg_send![dev_ptr, unlockForConfiguration];
     }
 }
 

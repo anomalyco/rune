@@ -1,10 +1,9 @@
 //! Apple (macOS and iOS) `AVCaptureSession` live camera capture and
-//! `AVCaptureVideoDataOutputSampleBufferDelegate` bridge pushing zero-copy `'420v'` NV12
-//! `CVPixelBuffer` frames into [`NativeSurface`](crate::NativeSurface).
+//! `AVCaptureVideoDataOutputSampleBufferDelegate` bridge pushing zero-copy `CVPixelBuffer` frames
+//! into [`NativeSurface`](crate::NativeSurface).
 
 #![allow(unsafe_code)]
 
-use super::classify_av_error_code;
 use super::device::{
     alloc_init, configure_device_fps, configure_session, create_device_input, resolve_device,
 };
@@ -12,16 +11,21 @@ use super::imp::{
     error_description, has_usage_description, lookup_nsstring_symbol, permission, responds_to_obj,
     video_media_type,
 };
+use super::{classify_av_error_code, select_supported_pixel_format};
 use crate::camera::{CameraConfig, CameraError, CaptureState, MediaPermission};
 use crate::lock::lock;
 use crate::native_surface::NativeSurface;
 use crate::native_surface::macos::PixelBuffer;
 use rune_objc::core_media::CMSampleBuffer;
 use rune_objc::core_video::{
-    kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    OSType, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32BGRA,
+    kCVPixelFormatType_64RGBAHalf, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+    kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
 };
 use rune_objc::foundation::{
-    NSDictionary, NSError, NSNotification, NSNotificationCenter, NSNumber,
+    NSArray, NSDictionary, NSError, NSNotification, NSNotificationCenter, NSNumber,
 };
 use rune_objc::runtime::objc_getProtocol;
 use rune_objc::{
@@ -31,10 +35,22 @@ use rune_objc::{
 use std::ffi::{CStr, c_char, c_void};
 use std::mem;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 const IVAR_NAME: &CStr = c"_rune_ivars";
+const MAX_CONSECUTIVE_FRAME_FAILURES: u32 = 8;
+
+/// Preferred CoreVideo pixel formats accepted by `PixelBuffer::new`, ordered from most widely
+/// supported 8-bit NV12 to BGRA and 10-bit/half-float fallbacks.
+const PREFERRED_PIXEL_FORMATS: [OSType; 6] = [
+    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    kCVPixelFormatType_32BGRA,
+    kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+    kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+    kCVPixelFormatType_64RGBAHalf,
+];
 
 static SAMPLE_DELEGATE_CLS: OnceLock<&'static Class> = OnceLock::new();
 
@@ -88,7 +104,9 @@ unsafe impl Send for SendObjc {}
 struct OutputIvars {
     surface: NativeSurface,
     capture_state: Arc<CaptureState>,
+    shared: Weak<AppleStreamShared>,
     frame_seq: AtomicU64,
+    consecutive_failures: AtomicU32,
 }
 
 // SAFETY: Registered as `-[RuneCameraSampleDelegate dealloc]` (`v@:`); invoked once by the
@@ -155,11 +173,36 @@ unsafe extern "C-unwind" fn capture_did_output_sample_buffer(
         let Some(cv) = sample_ref.pixel_buffer() else {
             return;
         };
-        let Ok(pb) = PixelBuffer::new(cv) else {
-            return;
+        let reason = match PixelBuffer::new(cv) {
+            Ok(pb) => {
+                let seq = ivars.frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                match ivars.surface.push(pb, seq) {
+                    Ok(()) => {
+                        ivars.consecutive_failures.store(0, Ordering::Relaxed);
+                        return;
+                    }
+                    Err(err) => err,
+                }
+            }
+            Err(err) => err,
         };
-        let seq = ivars.frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        ivars.surface.push(pb, seq).ok();
+        let failures = ivars.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if failures >= MAX_CONSECUTIVE_FRAME_FAILURES {
+            let detail = reason.trim();
+            let msg = if detail.is_empty() {
+                format!("failed to import camera frame after {failures} consecutive attempts")
+            } else {
+                format!(
+                    "failed to import camera frame after {failures} consecutive attempts: {detail}"
+                )
+            };
+            let err = CameraError::Backend(msg);
+            if let Some(shared) = ivars.shared.upgrade() {
+                request_stop(&shared, Some(err));
+            } else {
+                ivars.capture_state.fail(err);
+            }
+        }
     }))
     .ok();
 }
@@ -241,6 +284,9 @@ struct LiveCamera {
     observer: Option<SendObjc>,
     _sample_queue: SerialQueue,
     session_queue: Arc<SerialQueue>,
+    // Set before invoking `startRunning` so teardown always calls `stopRunning`, even when
+    // `isRunning` returns `false` (iOS preserves interrupted background start requests).
+    start_attempted: bool,
 }
 
 enum StreamPhase {
@@ -255,12 +301,7 @@ struct AppleStreamShared {
     capture_state: Arc<CaptureState>,
 }
 
-struct TeardownJob {
-    live: LiveCamera,
-    need_stop: bool,
-}
-
-fn teardown_live(mut live: LiveCamera, need_stop: bool) {
+fn teardown_live(mut live: LiveCamera) {
     if let Some(token) = live.observer.take()
         && lookup_class(c"NSNotificationCenter").is_some()
     {
@@ -275,7 +316,7 @@ fn teardown_live(mut live: LiveCamera, need_stop: bool) {
             queue: ptr::null::<c_void>()
         ]
     };
-    if need_stop {
+    if live.start_attempted {
         // SAFETY: `session` is a live `AVCaptureSession` on the dedicated serial `session_queue`.
         let (): () = unsafe { msg_send![live.session.0.as_ptr(), stopRunning] };
     }
@@ -283,24 +324,24 @@ fn teardown_live(mut live: LiveCamera, need_stop: bool) {
 }
 
 // SAFETY: Invoked once by libdispatch on `session_queue` with a uniquely owned
-// `Box<TeardownJob>` pointer allocated by `dispatch_teardown`.
+// `Box<LiveCamera>` pointer allocated by `dispatch_teardown`.
 unsafe extern "C" fn teardown_trampoline(ctx: *mut c_void) {
     if ctx.is_null() {
         return;
     }
-    // SAFETY: Ownership of `TeardownJob` was transferred via `Box::into_raw`.
-    let job = unsafe { *Box::from_raw(ctx.cast::<TeardownJob>()) };
+    // SAFETY: Ownership of `LiveCamera` was transferred via `Box::into_raw`.
+    let live = unsafe { *Box::from_raw(ctx.cast::<LiveCamera>()) };
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        autoreleasepool(|| teardown_live(job.live, job.need_stop));
+        autoreleasepool(|| teardown_live(live));
     }))
     .ok();
 }
 
-fn dispatch_teardown(live: LiveCamera, need_stop: bool) {
+fn dispatch_teardown(live: LiveCamera) {
     let queue = Arc::clone(&live.session_queue);
-    let ctx = Box::into_raw(Box::new(TeardownJob { live, need_stop })).cast::<c_void>();
+    let ctx = Box::into_raw(Box::new(live)).cast::<c_void>();
     // SAFETY: `queue` remains retained across `dispatch_async_f` via the local `Arc`, and `ctx`
-    // transfers a uniquely owned `Box<TeardownJob>` consumed once by `teardown_trampoline`.
+    // transfers a uniquely owned `Box<LiveCamera>` consumed once by `teardown_trampoline`.
     unsafe { dispatch_async_f(queue.as_raw(), ctx, teardown_trampoline) };
 }
 
@@ -308,7 +349,8 @@ fn run_start_on_queue(shared: &Arc<AppleStreamShared>) {
     let (session, abort_live) = {
         let mut phase = lock(&shared.phase);
         match mem::replace(&mut *phase, StreamPhase::Stopped) {
-            StreamPhase::Starting(Some(live)) if !shared.capture_state.is_stopped() => {
+            StreamPhase::Starting(Some(mut live)) if !shared.capture_state.is_stopped() => {
+                live.start_attempted = true;
                 let session = live.session.clone();
                 *phase = StreamPhase::Starting(Some(live));
                 (Some(session), None)
@@ -322,7 +364,7 @@ fn run_start_on_queue(shared: &Arc<AppleStreamShared>) {
         }
     };
     if let Some(live) = abort_live {
-        teardown_live(live, false);
+        teardown_live(live);
         return;
     }
     let Some(session) = session else {
@@ -337,33 +379,31 @@ fn run_start_on_queue(shared: &Arc<AppleStreamShared>) {
     let is_running = from_objc_bool(running_raw);
     drop(session);
 
-    let (report_err, to_teardown, need_stop) = {
+    let (report_err, to_teardown) = {
         let mut phase = lock(&shared.phase);
         match (is_running, mem::replace(&mut *phase, StreamPhase::Stopped)) {
             (true, StreamPhase::Starting(Some(live))) if !shared.capture_state.is_stopped() => {
                 *phase = StreamPhase::Running(live);
-                (None, None, false)
+                (None, None)
             }
-            (true, StreamPhase::Starting(live) | StreamPhase::Stopping(live)) => (None, live, true),
+            (true, StreamPhase::Starting(live) | StreamPhase::Stopping(live)) => (None, live),
             (true, StreamPhase::Running(live)) => {
                 *phase = StreamPhase::Running(live);
-                (None, None, false)
+                (None, None)
             }
-            (true, StreamPhase::Stopped) => (None, None, false),
+            (true, StreamPhase::Stopped) | (false, StreamPhase::Stopped) => (None, None),
             (false, StreamPhase::Starting(live)) => {
                 let err = (!shared.capture_state.is_stopped())
                     .then(|| CameraError::Backend("camera capture session failed to start".into()));
-                (err, live, false)
+                (err, live)
             }
-            (false, StreamPhase::Stopping(live)) => (None, live, false),
+            (false, StreamPhase::Stopping(live)) => (None, live),
             (false, StreamPhase::Running(live)) => (
                 Some(CameraError::Backend(
                     "camera capture session stopped unexpectedly".into(),
                 )),
                 Some(live),
-                false,
             ),
-            (false, StreamPhase::Stopped) => (None, None, false),
         }
     };
 
@@ -371,7 +411,7 @@ fn run_start_on_queue(shared: &Arc<AppleStreamShared>) {
         shared.capture_state.fail(err);
     }
     if let Some(live) = to_teardown {
-        teardown_live(live, need_stop);
+        teardown_live(live);
     }
 }
 
@@ -414,7 +454,7 @@ fn request_stop(shared: &Arc<AppleStreamShared>, err: Option<CameraError>) {
         }
     };
     if let Some(live) = to_stop {
-        dispatch_teardown(live, true);
+        dispatch_teardown(live);
     }
 }
 
@@ -431,7 +471,7 @@ impl Drop for AppleSession {
 fn extract_notification_error(note: NonNull<NSNotification>) -> CameraError {
     let fallback = "camera capture session failed";
     // SAFETY: Foundation guarantees `note` is a live `NSNotification` for the callback.
-    let Some(info) = (unsafe { note.as_ref() }.user_info()) else {
+    let Some(info) = unsafe { note.as_ref() }.user_info() else {
         return CameraError::Backend(fallback.into());
     };
     let Some(key) = lookup_nsstring_symbol(c"AVCaptureSessionErrorKey") else {
@@ -476,6 +516,46 @@ fn observe_runtime_error(
     // token is removed via `remove_observer` during `teardown_live`.
     let token = unsafe { center.add_observer_for_name(Some(&name), Some(session), None, &block) };
     Some(SendObjc(token))
+}
+
+fn select_output_pixel_format(output: *mut AnyObject) -> Result<OSType, CameraError> {
+    if !responds_to_obj(output, sel!(availableVideoCVPixelFormatTypes)) {
+        return Err(CameraError::Unsupported(
+            "AVCaptureVideoDataOutput selectors are unavailable".into(),
+        ));
+    }
+    let Some(num_cls) = lookup_class(c"NSNumber") else {
+        return Err(CameraError::Unsupported("NSNumber is unavailable".into()));
+    };
+    // SAFETY: Verified `output` responds to `availableVideoCVPixelFormatTypes`
+    // (`NSArray<NSNumber *>`).
+    let raw: *mut NSArray = unsafe { msg_send![output, availableVideoCVPixelFormatTypes] };
+    // SAFETY: `raw` is null or a live autoreleased `NSArray *`.
+    let Some(list) = (unsafe { Retained::retain_raw(raw) }) else {
+        return Err(CameraError::Unsupported(
+            "camera output does not report any supported pixel formats".into(),
+        ));
+    };
+    let count = list.count();
+    let mut available = Vec::with_capacity(count);
+    for idx in 0..count {
+        let Some(item) = list.object_at_index(idx) else {
+            continue;
+        };
+        // SAFETY: `item` is a live array entry and `num_cls` is `NSNumber`.
+        let is_num: BOOL = unsafe { msg_send![&*item, isKindOfClass: num_cls] };
+        if !from_objc_bool(is_num) {
+            continue;
+        }
+        // SAFETY: Verified `item` is an `NSNumber` via `isKindOfClass:`.
+        let num = unsafe { item.cast::<NSNumber>() };
+        available.push(num.unsigned_int_value());
+    }
+    select_supported_pixel_format(&PREFERRED_PIXEL_FORMATS, &available).ok_or_else(|| {
+        CameraError::Unsupported(
+            "camera output does not support a compatible CoreVideo pixel format".into(),
+        )
+    })
 }
 
 pub(in crate::camera) fn start(
@@ -537,7 +617,8 @@ pub(in crate::camera) fn start(
         let output = alloc_init(output_cls).ok_or_else(|| {
             CameraError::Backend("failed to initialize AVCaptureVideoDataOutput".into())
         })?;
-        if !responds_to_obj(output.as_ptr(), sel!(setVideoSettings:))
+        if !responds_to_obj(output.as_ptr(), sel!(availableVideoCVPixelFormatTypes))
+            || !responds_to_obj(output.as_ptr(), sel!(setVideoSettings:))
             || !responds_to_obj(output.as_ptr(), sel!(setAlwaysDiscardsLateVideoFrames:))
             || !responds_to_obj(output.as_ptr(), sel!(setSampleBufferDelegate:queue:))
         {
@@ -546,9 +627,11 @@ pub(in crate::camera) fn start(
             ));
         }
 
+        configure_session(session.as_ptr(), input.as_ptr(), output.as_ptr(), config)?;
+        let pixel_format = select_output_pixel_format(output.as_ptr())?;
         // Only `kCVPixelBufferPixelFormatTypeKey` is set here because iOS forbids other keys in
         // `AVCaptureVideoDataOutput.videoSettings`.
-        let fmt_num = NSNumber::new_u32(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        let fmt_num = NSNumber::new_u32(pixel_format);
         // SAFETY: `kCVPixelBufferPixelFormatTypeKey` is an immutable static `CFStringRef`
         // toll-free bridged to `NSString` (conforming to `NSCopying`), and `fmt_num` is live.
         let settings = unsafe {
@@ -557,14 +640,14 @@ pub(in crate::camera) fn start(
                 &[fmt_num.as_objc_ptr().cast_const()],
             )
         };
-        // SAFETY: Verified `output` responds to both setters; `settings` is a live `NSDictionary`.
+        // SAFETY: Verified `output` responds to both setters; `settings` is a live `NSDictionary`
+        // selecting a pixel format reported by `availableVideoCVPixelFormatTypes`.
         unsafe {
             let (): () = msg_send![output.as_ptr(), setVideoSettings: settings.as_ptr()];
             let (): () =
                 msg_send![output.as_ptr(), setAlwaysDiscardsLateVideoFrames: objc_bool(true)];
         }
 
-        configure_session(session.as_ptr(), input.as_ptr(), output.as_ptr(), config)?;
         if let Some(fps) = config.fps {
             configure_device_fps(&device, fps);
         }
@@ -576,10 +659,16 @@ pub(in crate::camera) fn start(
             Arc::new(SerialQueue::new(c"dev.rune.camera-session").ok_or_else(|| {
                 CameraError::Backend("failed to create camera session dispatch queue".into())
             })?);
+        let shared = Arc::new(AppleStreamShared {
+            phase: Mutex::new(StreamPhase::Starting(None)),
+            capture_state: state,
+        });
         let delegate = new_sample_delegate(OutputIvars {
             surface: surface.clone(),
-            capture_state: Arc::clone(&state),
+            capture_state: Arc::clone(&shared.capture_state),
+            shared: Arc::downgrade(&shared),
             frame_seq: AtomicU64::new(0),
+            consecutive_failures: AtomicU32::new(0),
         })
         .ok_or_else(|| CameraError::Backend("failed to allocate camera sample delegate".into()))?;
 
@@ -593,10 +682,6 @@ pub(in crate::camera) fn start(
             ]
         };
 
-        let shared = Arc::new(AppleStreamShared {
-            phase: Mutex::new(StreamPhase::Starting(None)),
-            capture_state: state,
-        });
         let observer = observe_runtime_error(&session, Arc::downgrade(&shared));
         let mut pending = Some(LiveCamera {
             session: SendObjc(session),
@@ -605,6 +690,7 @@ pub(in crate::camera) fn start(
             observer,
             _sample_queue: sample_queue,
             session_queue: Arc::clone(&session_queue),
+            start_attempted: false,
         });
         {
             let mut phase = lock(&shared.phase);
@@ -615,7 +701,7 @@ pub(in crate::camera) fn start(
             }
         }
         if let Some(live) = pending {
-            teardown_live(live, false);
+            teardown_live(live);
         } else {
             dispatch_start(&session_queue, Arc::clone(&shared));
         }

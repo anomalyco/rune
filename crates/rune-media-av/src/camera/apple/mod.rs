@@ -83,17 +83,25 @@ pub(super) fn invoke_permission_callback(
 /// Maps a public `AVFoundationErrorDomain` (`AVError`) numeric code to [`CameraError`].
 pub(super) fn classify_av_error_code(code: isize, message: String) -> CameraError {
     match code {
-        // `AVErrorApplicationIsNotAuthorized` (-11840),
+        // `AVErrorApplicationIsNotAuthorized` (-11836),
         // `AVErrorApplicationIsNotAuthorizedToUseDevice` (-11852).
-        -11840 | -11852 => CameraError::PermissionDenied(message),
+        -11836 | -11852 => CameraError::PermissionDenied(message),
         // `AVErrorDeviceWasDisconnected` (-11808), `AVErrorDeviceNotConnected` (-11814).
         -11808 | -11814 => CameraError::DeviceNotFound(message),
         // `AVErrorDeviceAlreadyUsedByAnotherSession` (-11804),
         // `AVErrorDeviceInUseByAnotherApplication` (-11815),
-        // `AVErrorDeviceLockedForConfigurationByAnotherProcess` (-11816).
-        -11804 | -11815 | -11816 => CameraError::Busy(message),
+        // `AVErrorDeviceLockedForConfigurationByAnotherProcess` (-11817).
+        -11804 | -11815 | -11817 => CameraError::Busy(message),
         _ => CameraError::Backend(message),
     }
+}
+
+/// Returns the first CoreVideo pixel format in `preferred` present in `available`.
+pub(super) fn select_supported_pixel_format(preferred: &[u32], available: &[u32]) -> Option<u32> {
+    preferred
+        .iter()
+        .copied()
+        .find(|fmt| available.contains(fmt))
 }
 
 /// Ranks standard `AVCaptureSessionPreset*` symbol names by proximity to `(width, height)`.

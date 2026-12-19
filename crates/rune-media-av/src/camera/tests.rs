@@ -6,7 +6,7 @@
 use super::apple::{
     PermissionCallback, classify_av_error_code, invoke_permission_callback,
     is_valid_usage_description, map_authorization_status, map_device_position,
-    session_preset_candidates,
+    select_supported_pixel_format, session_preset_candidates,
 };
 use super::linux::{
     V4L2_CAP_DEVICE_CAPS, V4L2_CAP_META_CAPTURE, V4L2_CAP_VIDEO_CAPTURE, build_linux_camera_device,
@@ -738,7 +738,7 @@ fn apple_and_web_capture_helpers() {
         CameraError::PermissionDenied("no auth".into())
     );
     assert_eq!(
-        classify_av_error_code(-11840, "denied".into()),
+        classify_av_error_code(-11836, "denied".into()),
         CameraError::PermissionDenied("denied".into())
     );
     assert_eq!(
@@ -758,13 +758,40 @@ fn apple_and_web_capture_helpers() {
         CameraError::Busy("other session".into())
     );
     assert_eq!(
-        classify_av_error_code(-11816, "locked".into()),
+        classify_av_error_code(-11817, "locked".into()),
         CameraError::Busy("locked".into())
+    );
+    assert_eq!(
+        classify_av_error_code(-11840, "encoder busy".into()),
+        CameraError::Backend("encoder busy".into())
+    );
+    assert_eq!(
+        classify_av_error_code(-11816, "other".into()),
+        CameraError::Backend("other".into())
     );
     assert_eq!(
         classify_av_error_code(-11800, "unknown".into()),
         CameraError::Backend("unknown".into())
     );
+
+    let preferred = [0x3432_3076, 0x3432_3066, 0x4247_5241];
+    assert_eq!(
+        select_supported_pixel_format(&preferred, &[0x4247_5241, 0x3432_3076]),
+        Some(0x3432_3076)
+    );
+    assert_eq!(
+        select_supported_pixel_format(&preferred, &[0x3276_7579, 0x3432_3066]),
+        Some(0x3432_3066)
+    );
+    assert_eq!(
+        select_supported_pixel_format(&preferred, &[0x4247_5241]),
+        Some(0x4247_5241)
+    );
+    assert_eq!(
+        select_supported_pixel_format(&preferred, &[0x3276_7579]),
+        None
+    );
+    assert_eq!(select_supported_pixel_format(&preferred, &[]), None);
 
     assert_eq!(session_preset_candidates(None, None), None);
     assert_eq!(
