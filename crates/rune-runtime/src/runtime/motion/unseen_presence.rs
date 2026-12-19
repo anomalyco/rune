@@ -197,7 +197,7 @@ impl RuntimeCore {
                                             && (nodes.iter().position(|n| n.path == k.path).is_some_and(|ki| ki < end)
                                                 || k.virtual_row.as_ref().is_some_and(|(vp, key, _)| {
                                                     *vp == nodes[c].path
-                                                        && self.commit.virtuals.get(vp).is_some_and(|v| {
+                                                        && self.commit.virtuals.get(vp.as_str()).is_some_and(|v| {
                                                             match (
                                                                 v.index_of(key),
                                                                 nodes[j].key.as_deref().and_then(|rk| v.index_of(rk)),

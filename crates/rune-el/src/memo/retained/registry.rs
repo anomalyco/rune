@@ -372,6 +372,25 @@ impl RetainedRegistry {
         })
     }
 
+    /// Whether `path` encloses, equals, or descends from any queued live dirty region.
+    #[inline]
+    #[doc(hidden)] pub fn path_overlaps_pending_live(&self, path: &str) -> bool {
+        retained_region_used() && self.path_overlaps_pending_live_cold(path)
+    }
+
+    #[cold] #[inline(never)]
+    fn path_overlaps_pending_live_cold(&self, path: &str) -> bool {
+        if self.mounted.is_empty() { return false; }
+        let eq_or_under = |p: &str, anc: &str| p == anc || p.strip_prefix(anc).is_some_and(|rest| rest.starts_with('/'));
+        self.ingress.as_ref().is_some_and(|ingress| {
+            ingress.has_live(|id, gen_id| {
+                self.is_entry_live(id, gen_id) && self.mounted.get(&id).is_some_and(|e| {
+                    path.is_empty() || e.path.is_empty() || eq_or_under(path, e.path.as_str()) || eq_or_under(e.path.as_str(), path)
+                })
+            })
+        })
+    }
+
     /// Drops stale/unmounted entries from the ingress queue (updating `stale_dropped`) and returns
     /// whether at least one live mount still awaits splicing.
     #[inline]

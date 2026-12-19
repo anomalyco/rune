@@ -643,3 +643,124 @@ fn layout_seed_exports_live_entries_only_excluding_cold_tabs() {
     assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 2);
     assert_eq!(rt.core().layout_seed(), None);
 }
+
+#[test]
+fn same_id_topo_rebuild_skips_unchanged_observer_gates_and_fires_on_move() {
+    use crate::{Color, Cx, El, RetainedRegion};
+
+    struct TopoState {
+        tick: u32,
+        ret_tick: u32,
+        obs_y: f32,
+        region: RetainedRegion,
+        layouts: Vec<f32>,
+        screens: usize,
+        drawns: Vec<f32>,
+        visibles: Vec<bool>,
+    }
+
+    fn view(s: &TopoState, _: &mut Cx<TopoState>) -> El {
+        let obs = el()
+            .key("obs")
+            .absolute(10.0, s.obs_y)
+            .size(80.0, 20.0)
+            .fill(Color::WHITE)
+            .on_layout(|st: &mut TopoState, r| st.layouts.push(r[1]))
+            .on_screen_layout(|st: &mut TopoState, _| st.screens += 1)
+            .on_drawn_layout(|st: &mut TopoState, r| st.drawns.push(r[1]))
+            .on_visible(|st: &mut TopoState, on, _| st.visibles.push(on));
+        let label = el()
+            .key("label")
+            .size(80.0, 20.0)
+            .fill(if s.tick % 2 == 0 { Color::WHITE } else { Color::BLACK });
+        let ret_pane = s
+            .region
+            .view("ret-pane", |s: &TopoState, _| {
+                let c = if s.ret_tick % 2 == 0 { Color::WHITE } else { Color::BLACK };
+                el().key("ret-inner").size(80.0, 20.0).fill(c)
+            })
+            .size(80.0, 20.0);
+        col()
+            .key("root")
+            .size(280.0, 220.0)
+            .child(obs)
+            .child(label)
+            .child(ret_pane)
+    }
+
+    let mut rt = Runtime::new(
+        TopoState {
+            tick: 0,
+            ret_tick: 0,
+            obs_y: 10.0,
+            region: RetainedRegion::new(),
+            layouts: Vec::new(),
+            screens: 0,
+            drawns: Vec::new(),
+            visibles: Vec::new(),
+        },
+        view,
+        (280.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.layouts, vec![10.0]);
+    assert_eq!(rt.state.drawns, vec![10.0]);
+    assert_eq!(rt.state.visibles, vec![true]);
+
+    let passes = |rt: &Runtime<TopoState>| {
+        let g = &rt.core().tree.report_gates;
+        (g.layout_passes, g.screen_layout_passes, g.drawn_passes, g.visible_passes)
+    };
+
+    // 1. Retained splice after `obs` skips both observer passes and VisibleMeta rebuilds.
+    let p0 = passes(&rt);
+    let m0 = rt.core().tree.report_gates.visible.meta_rebuilds;
+    rt.update_retained(|s, tx| {
+        s.ret_tick = 1;
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.retained_stats().splices, 1);
+    assert_eq!(passes(&rt), p0);
+    assert_eq!(rt.core().tree.report_gates.visible.meta_rebuilds, m0);
+
+    // 2. Full same_id_topo Rebuild leaving `obs` unchanged skips all 4 observer gate rebuilds.
+    let commits0 = rt.core().commit.commits;
+    rt.update(|s, tx| {
+        s.tick = 1;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.commits, commits0 + 1);
+    assert_eq!(rt.retained_stats().splices, 1);
+    assert_eq!(passes(&rt), p0);
+    assert_eq!(rt.state.layouts, vec![10.0]);
+    assert_eq!(rt.state.screens, 1);
+    assert_eq!(rt.state.drawns, vec![10.0]);
+    assert_eq!(rt.state.visibles, vec![true]);
+
+    // 3. Full same_id_topo Rebuild that moves `obs` off-screen delivers layout, drawn, and visible.
+    rt.update(|s, tx| {
+        s.obs_y = 400.0;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.layouts.last(), Some(&400.0));
+    assert_eq!(rt.state.drawns.last(), Some(&400.0));
+    assert_eq!(rt.state.visibles.last(), Some(&false));
+
+    // 4. Moving `obs` back into view delivers the restored rect and visibility.
+    rt.update(|s, tx| {
+        s.obs_y = 10.0;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.layouts.last(), Some(&10.0));
+    assert_eq!(rt.state.visibles.last(), Some(&true));
+}

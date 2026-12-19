@@ -768,8 +768,8 @@ fn passive_scroll_keep_allows_idle_build_skip_and_moved_target_rebuilds() {
         crate::runtime::scroll::requests::Event::Arrive(
             crate::runtime::scroll::requests::Request::Capture(
                 crate::runtime::scroll::sticky::Keep {
-                    path: rt.core().tree.nodes[target_idx].path.to_string(),
-                    viewport: rt.core().tree.nodes[vp_idx].path.to_string(),
+                    path: rt.core().tree.nodes[target_idx].path.clone(),
+                    viewport: rt.core().tree.nodes[vp_idx].path.clone(),
                     was: y,
                     virtual_row: None,
                     hold: None,

@@ -614,7 +614,7 @@ impl<I: Fn(&str) -> Option<usize>> Transition for FoldOpens<'_, I> {
 impl<P: Fn(&str) -> bool> Transition for EndTakesOver<'_, P> {
     fn apply(self, requests: &mut Requests) -> Effects<Effect> {
         let Self { giving, pinned } = self;
-        requests.keeps.retain(|k| !(k.hold.as_ref().is_some_and(|h| giving.contains(&&h.path)) && pinned(&k.viewport)));
+        requests.keeps.retain(|k| !(k.hold.as_ref().is_some_and(|h| giving.iter().any(|g| g.as_str() == h.path.as_str())) && pinned(&k.viewport)));
         Effects::none()
     }
 }

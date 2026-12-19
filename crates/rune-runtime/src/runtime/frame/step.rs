@@ -361,9 +361,13 @@ impl RuntimeCore {
             }
             apply_pure_deferred_scroll_tell(&mut tx, scroll_tell_deferred, other);
             self.settled = tx.commit.lands();
-            self.commit.set_state_unchanged(
-                !ran && !self.commit.dirty && !scroll_tell_deferred && !ran_layout && !settling && self.commit.commits > 0,
-            );
+            let state_unchanged = !ran
+                && !self.commit.dirty
+                && !scroll_tell_deferred
+                && !ran_layout
+                && !settling
+                && self.commit.commits > 0;
+            self.commit.set_state_unchanged(state_unchanged);
             #[cfg(debug_assertions)]
             if ran_other || besides || ran_layout || read_moved || scroll_tell_deferred {
                 self.frame.clear_live_check();
@@ -382,7 +386,13 @@ impl RuntimeCore {
                     &mut tx,
                 );
                 self.capture_highlight_read_anchors(&mut tx);
-                self.capture_keeps(&mut tx);
+                let retained_scope = state_unchanged
+                    && !self.commit.relayout
+                    && !self.commit.reuse.read_moved
+                    && !shifted
+                    && retained_dirty
+                    && self.retained_global_blocker(&tx).is_none();
+                self.capture_keeps_scoped(&mut tx, retained_scope);
             }
             let flag = |on: bool, bit: u16| if on { bit } else { 0 };
             // Motion has a cause: the user, in this window. A commit nothing in this frame's

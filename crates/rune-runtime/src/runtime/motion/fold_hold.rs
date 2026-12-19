@@ -355,7 +355,7 @@ impl RuntimeCore {
                 && (nodes.iter().position(|n| n.path == k.path).is_some_and(|i| i < end)
                     || k.virtual_row.as_ref().is_some_and(|(vp, key, _)| {
                         *vp == nodes[c].path
-                            && self.commit.virtuals.get(vp).is_some_and(|v| {
+                            && self.commit.virtuals.get(vp.as_str()).is_some_and(|v| {
                                 match (v.index_of(key), nodes[j].key.as_deref().and_then(|rk| v.index_of(rk))) {
                                     (Some(ki), Some(ji)) => ki <= ji,
                                     _ => false,
@@ -377,8 +377,8 @@ impl RuntimeCore {
         {
             let was = sticky::keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, v);
             self.scroll.requests.step(requests::Event::Arrive(requests::Request::FoldAnchor(sticky::Keep {
-                path: below.path.to_string(),
-                viewport: viewport.to_string(),
+                path: below.path.clone(),
+                viewport: viewport.clone(),
                 was,
                 virtual_row: None,
                 hold: None,
