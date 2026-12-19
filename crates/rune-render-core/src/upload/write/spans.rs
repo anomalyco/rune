@@ -80,6 +80,7 @@ pub(super) fn diff_with_shadow_clean_spans(
     occ_empty_valid: bool,
     layer_scopes: Option<&[(u32, u32)]>,
     clean_spans: UploadCleanSpans,
+    wide_skipped: &[Range<u32>],
     tracked: &mut ConsumerFirstDirty,
     mut flush_span: impl FnMut(Range<usize>, SpanImageScan),
 ) -> (DiffOutcome, u64) {
@@ -90,6 +91,7 @@ pub(super) fn diff_with_shadow_clean_spans(
         occ_empty_valid,
         layer_scopes,
         clean_spans,
+        wide_skipped,
         Some(tracked),
         &mut flush_span,
     )
@@ -114,6 +116,7 @@ pub(crate) fn diff_shadow_with_clean_spans(
         false,
         layer_scopes,
         clean_spans,
+        &[],
         None,
         &mut |span, _| emit_span(span.start, &instances[span]),
     )
@@ -125,6 +128,7 @@ fn scan_subblock(
     instances: &[Instance],
     sub_start: usize,
     end: usize,
+    wide_skipped: &[Range<u32>],
     scopes: &[(u32, u32)],
     open: &mut Option<Range<usize>>,
     outcome: &mut DiffOutcome,
@@ -170,6 +174,7 @@ fn scan_subblock(
         instances,
         open,
         first..last,
+        wide_skipped,
         scopes,
         outcome,
         keep_empty_occ,
@@ -185,6 +190,7 @@ fn scan_gap(
     instances: &[Instance],
     gap_start: usize,
     gap_end: usize,
+    wide_skipped: &[Range<u32>],
     scopes: &[(u32, u32)],
     open: &mut Option<Range<usize>>,
     outcome: &mut DiffOutcome,
@@ -204,6 +210,7 @@ fn scan_gap(
             instances,
             gap_start,
             block_end,
+            wide_skipped,
             scopes,
             open,
             outcome,
@@ -222,6 +229,7 @@ fn scan_gap(
             instances,
             start,
             (start + BLOCK).min(gap_end),
+            wide_skipped,
             scopes,
             open,
             outcome,
@@ -241,6 +249,7 @@ fn diff_shadow_clean_spans_dyn(
     occ_empty_valid: bool,
     layer_scopes: Option<&[(u32, u32)]>,
     clean_spans: UploadCleanSpans,
+    wide_skipped: &[Range<u32>],
     mut tracked: Option<&mut ConsumerFirstDirty>,
     flush_span: &mut dyn FnMut(Range<usize>, SpanImageScan),
 ) -> (DiffOutcome, u64) {
@@ -271,6 +280,7 @@ fn diff_shadow_clean_spans_dyn(
                 instances,
                 cursor,
                 s,
+                wide_skipped,
                 scopes,
                 &mut open,
                 &mut outcome,
@@ -288,6 +298,7 @@ fn diff_shadow_clean_spans_dyn(
             instances,
             cursor,
             shared,
+            wide_skipped,
             scopes,
             &mut open,
             &mut outcome,
@@ -317,6 +328,7 @@ fn diff_shadow_clean_spans_dyn(
             instances,
             &mut open,
             shared..instances.len(),
+            wide_skipped,
             scopes,
             &mut outcome,
             &mut keep_empty_occ,
@@ -364,6 +376,7 @@ fn join_shadow_span(
     instances: &[Instance],
     open: &mut Option<Range<usize>>,
     span: Range<usize>,
+    wide_skipped: &[Range<u32>],
     scopes: &[(u32, u32)],
     outcome: &mut DiffOutcome,
     keep_empty_occ: &mut bool,
@@ -371,12 +384,13 @@ fn join_shadow_span(
     tracked: Option<&mut ConsumerFirstDirty>,
     flush_span: &mut dyn FnMut(Range<usize>, SpanImageScan),
 ) {
-    // Keep the `BLOCK` (64-instance) staging coalesce gap in exact parity with
-    // `block_hash::join_shadow_span`: 32..64-instance clean spans still skip shadow comparisons
-    // in `scan_gap` and avoid GPU re-upload whenever neighboring dirty edits stay `> BLOCK` apart
-    // or sit on only one side of the span.
+    // Match `block_hash::join_shadow_span` (`MAX_COALESCE_GAP` = 8 instances and no bridging
+    // across unchanged `wide_skipped` compact-glyph runs) so neighboring dirty edits stay split
+    // instead of re-copying wide gaps or triggering spurious compact-glyph repacks.
     match open {
-        Some(o) if span.start <= o.end + BLOCK => o.end = span.end,
+        Some(o) if block_hash::should_coalesce_shadow_span(o, &span, wide_skipped) => {
+            o.end = o.end.max(span.end);
+        }
         _ => {
             if let Some(o) = open.replace(span) {
                 write_shadow_span(

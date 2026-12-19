@@ -383,6 +383,10 @@ impl Renderer {
                 occ_empty_valid = self.uploads.occlusion.is_valid_empty_for(prev_len);
                 shadow_tracked =
                     block_hash::ConsumerFirstDirty::new(occ_valid, prev_len, instances.len());
+                let wide_skipped = self
+                    .compact_glyphs
+                    .active()
+                    .map_or(&[][..], |cg| cg.wide_skipped.as_slice());
                 let res = if skip_span_count > 0 {
                     let all_clean = prefix::UploadCleanSpans::from_edges_and_spans(
                         skip_prefix,
@@ -399,6 +403,7 @@ impl Renderer {
                         occ_empty_valid,
                         layer_scopes,
                         all_clean,
+                        wide_skipped,
                         &mut shadow_tracked,
                         |span, scan| dirty_spans.push((span, scan)),
                     )
@@ -411,14 +416,11 @@ impl Renderer {
                         layer_scopes,
                         skip_prefix,
                         skip_suffix,
+                        wide_skipped,
                         &mut shadow_tracked,
                         |span, scan| dirty_spans.push((span, scan)),
                     )
                 };
-                let wide_skipped = self
-                    .compact_glyphs
-                    .active()
-                    .map_or(&[][..], |cg| cg.wide_skipped.as_slice());
                 let can_bypass = compact_synced
                     && prev_len == instances.len()
                     && !(instances.is_empty() && has_prev_compact)

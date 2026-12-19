@@ -2,9 +2,9 @@
 //! upload spans already classified during shadow diff, patched slot, and block-hash walks.
 
 use super::block_hash::{
-    BlockDigest, changes_layer_structure, classify_patched_span, classify_shadow_span,
-    diff_with_hashes_with, diff_with_shadow_with, digest_all, hash_block_batch_and_images,
-    index_in_scopes, write_patched_slots_with,
+    BlockDigest, MAX_COALESCE_GAP, changes_layer_structure, classify_patched_span,
+    classify_shadow_span, diff_with_hashes_with, diff_with_shadow_with, digest_all,
+    hash_block_batch_and_images, index_in_scopes, write_patched_slots_with,
 };
 use super::image_fast::{
     SpanImageScan, is_promotable_unit_image, prepare_promoted_subslice_with_scan,
@@ -198,7 +198,7 @@ fn ref_diff_with_shadow(
             outcome.first_changed = Some(first);
         }
         match &mut open {
-            Some(o) if first <= o.end + BLOCK => o.end = last,
+            Some(o) if first <= o.end + MAX_COALESCE_GAP as usize => o.end = last,
             _ => {
                 if let Some(o) = open.replace(first..last) {
                     flush(&mut held, &mut scratch, &mut writes, o, &mut outcome);
@@ -211,7 +211,7 @@ fn ref_diff_with_shadow(
     }
     if next.len() > shared {
         match &mut open {
-            Some(o) if shared <= o.end + BLOCK => o.end = next.len(),
+            Some(o) if shared <= o.end + MAX_COALESCE_GAP as usize => o.end = next.len(),
             _ => {
                 if let Some(o) = open.replace(shared..next.len()) {
                     flush(&mut held, &mut scratch, &mut writes, o, &mut outcome);
