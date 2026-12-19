@@ -113,6 +113,8 @@ impl IMFMediaType {
 
     pub(crate) unsafe fn GetGUID(&self, key: &Guid) -> ComResult<Guid> {
         let mut out = Guid::default();
+        // SAFETY: `self` is a live `IMFMediaType` inheriting `IMFAttributes` at offset 0;
+        // `key` and `out` are valid pointers for the duration of the call.
         unsafe { (self.vtbl().base.GetGUID)(self.as_raw(), key, &mut out) }.ok()?;
         Ok(out)
     }
@@ -134,6 +136,8 @@ impl IMFMediaType {
     }
 
     pub(crate) unsafe fn SetUINT64(&self, key: &Guid, value: u64) -> ComResult<()> {
+        // SAFETY: `self` is a live `IMFMediaType` inheriting `IMFAttributes` at offset 0;
+        // `key` is a valid pointer for the duration of the call.
         unsafe { (self.vtbl().base.SetUINT64)(self.as_raw(), key, value) }.ok()
     }
 

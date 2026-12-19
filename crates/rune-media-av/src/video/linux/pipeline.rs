@@ -194,8 +194,8 @@ impl GstPipeline {
         if pipe.playbin().set_state(GstState::Paused) == GstStateChange::Failure {
             let mut msg = "failed to start GStreamer pipeline".to_owned();
             while let Some(ev) = pipe.bus().pop() {
-                if let BusEvent::Error(err) = ev {
-                    msg = err;
+                if let BusEvent::Error { message, .. } = ev {
+                    msg = message;
                     break;
                 }
             }

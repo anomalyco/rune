@@ -35,8 +35,8 @@ impl StillDecoder {
         if pipe.playbin().set_state(GstState::Paused) == GstStateChange::Failure {
             let mut msg = "failed to open media with GStreamer".to_owned();
             while let Some(ev) = pipe.bus().pop() {
-                if let BusEvent::Error(err) = ev {
-                    msg = err;
+                if let BusEvent::Error { message, .. } = ev {
+                    msg = message;
                     break;
                 }
             }
@@ -52,7 +52,7 @@ impl StillDecoder {
             if let Some(ev) = pipe.bus().timed_pop(POLL_NS) {
                 match ev {
                     BusEvent::AsyncDone => break,
-                    BusEvent::Error(err) => return Err(err),
+                    BusEvent::Error { message, .. } => return Err(message),
                     BusEvent::StreamCollection { has_audio } => stream_has_audio = Some(has_audio),
                     _ => {}
                 }
@@ -136,7 +136,7 @@ impl StillDecoder {
             if let Some(ev) = self.pipe.bus().timed_pop(POLL_NS) {
                 match ev {
                     BusEvent::AsyncDone => return Ok(()),
-                    BusEvent::Error(err) => return Err(err),
+                    BusEvent::Error { message, .. } => return Err(message),
                     _ => {}
                 }
             }
@@ -153,7 +153,7 @@ impl StillDecoder {
         for _ in 0..MAX_STILL_SCAN {
             while let Some(ev) = self.pipe.bus().pop() {
                 match ev {
-                    BusEvent::Error(err) => return Err(err),
+                    BusEvent::Error { message, .. } => return Err(message),
                     BusEvent::Eos => return Ok(()),
                     _ => {}
                 }

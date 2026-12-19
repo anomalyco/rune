@@ -266,17 +266,13 @@ fn validate_strided_span(
     Ok(abs_pitch)
 }
 
-fn nv12_luma_rows(pitch: i32, avail: usize, coded_h: u32, w: usize, h: usize) -> Option<usize> {
-    let pitch = usize::try_from(pitch).ok().filter(|&p| p >= w && p > 0)?;
-    let inferred_u128 = (u128::from(avail as u64) * 2) / (3 * u128::from(pitch as u64));
-    let inferred = usize::try_from(inferred_u128).ok()?;
-    let rows = if inferred == 0 {
-        (coded_h as usize).max(h)
-    } else {
-        inferred.max(h)
-    };
-    let total_rows = rows.checked_add(h / 2)?;
-    (total_rows.checked_mul(pitch)? <= avail).then_some(rows)
+fn nv12_luma_rows(stride: usize, avail: usize, coded_h: usize, uv_rows: usize) -> Option<usize> {
+    if stride == 0 {
+        return None;
+    }
+    let inferred = (u128::from(avail as u64) * 2) / (3 * u128::from(stride as u64));
+    let rows = usize::try_from(inferred).ok()?.max(coded_h);
+    (rows.checked_add(uv_rows)?.checked_mul(stride)? <= avail).then_some(rows)
 }
 
 fn copy_strided_packed_rows(
@@ -330,12 +326,43 @@ fn unpack_nv12(
     if w < 2 || h < 2 {
         return Err("NV12 camera frame is smaller than 2x2".into());
     }
-    let plane = buf
-        .get(scanline0_offset..)
-        .ok_or_else(|| "camera NV12 scanline offset out of range".to_owned())?;
-    let rows = nv12_luma_rows(pitch, plane.len(), height, w, h)
-        .ok_or_else(|| "camera NV12 buffer is smaller than expected".to_owned())?;
-    let stride = pitch as usize;
+    let (coded_w, coded_h) = (width as usize, height as usize);
+    let uv_w = coded_w
+        .div_ceil(2)
+        .checked_mul(2)
+        .ok_or_else(|| "camera frame width overflow".to_owned())?;
+    let stride = pitch.unsigned_abs() as usize;
+    if stride < uv_w {
+        return Err("invalid camera frame stride".into());
+    }
+    let min_uv = coded_h.div_ceil(2);
+    let small = || "camera NV12 buffer is smaller than expected".to_owned();
+    let (uv_base, uv_rows) = if pitch > 0 {
+        let avail = buf
+            .len()
+            .checked_sub(scanline0_offset)
+            .ok_or_else(|| "camera NV12 scanline offset out of range".to_owned())?;
+        let rows = nv12_luma_rows(stride, avail, coded_h, min_uv).ok_or_else(small)?;
+        let uv_off = rows.checked_mul(stride).ok_or_else(small)?;
+        let uv_base = scanline0_offset.checked_add(uv_off).ok_or_else(small)?;
+        (uv_base, min_uv)
+    } else {
+        // Bottom-up MF buffer: `scanline0_offset` is visual row 0 (highest-addressed Y row),
+        // and the UV plane begins immediately above it at `scanline0_offset + stride`.
+        validate_strided_span(buf.len(), scanline0_offset, pitch, uv_w, coded_h)?;
+        let uv_base = scanline0_offset.checked_add(stride).ok_or_else(small)?;
+        let uv_rows = nv12_luma_rows(stride, buf.len(), coded_h, min_uv)
+            .filter(|&r| (r - 1).checked_mul(stride) == Some(scanline0_offset))
+            .map_or(min_uv, |r| r.div_ceil(2));
+        let uv_bytes = uv_rows.checked_mul(stride).ok_or_else(small)?;
+        if uv_base
+            .checked_add(uv_bytes)
+            .is_none_or(|end| end > buf.len())
+        {
+            return Err(small());
+        }
+        (uv_base, uv_rows)
+    };
     let luma_len = w
         .checked_mul(h)
         .ok_or_else(|| "camera frame size overflow".to_owned())?;
@@ -348,13 +375,17 @@ fn unpack_nv12(
         .try_reserve_exact(chroma_len)
         .map_err(|_| "camera frame allocation failed".to_owned())?;
     for row in 0..h {
-        let start = row * stride;
-        luma.extend_from_slice(&plane[start..start + w]);
+        let start = if pitch > 0 {
+            scanline0_offset + row * stride
+        } else {
+            scanline0_offset - row * stride
+        };
+        luma.extend_from_slice(&buf[start..start + w]);
     }
-    let uv_base = rows * stride;
     for row in 0..(h / 2) {
-        let start = uv_base + row * stride;
-        chroma.extend_from_slice(&plane[start..start + w]);
+        let row_idx = if pitch > 0 { row } else { uv_rows - 1 - row };
+        let start = uv_base + row_idx * stride;
+        chroma.extend_from_slice(&buf[start..start + w]);
     }
     let fmt = if full_range {
         Format::Nv12Full

@@ -197,7 +197,12 @@ pub(in crate::camera) fn select_linux_source_kind(
             "neither v4l2src nor pipewiresrc GStreamer plugin is available".into(),
         ));
     }
-    if has_v4l2 && let Some(path) = first_v4l2_device {
+    if let Some(path) = first_v4l2_device {
+        if !has_v4l2 {
+            return Err(CameraError::Unsupported(
+                "GStreamer v4l2src plugin is unavailable".into(),
+            ));
+        }
         return Ok(LinuxSourceKind::V4l2(path.to_owned()));
     }
     if has_pipewire {
@@ -301,10 +306,7 @@ pub(in crate::camera) fn build_camera_appsink_caps(
 
 /// Returns `true` when a GStreamer bus error indicates caps negotiation failed.
 pub(in crate::camera) fn is_negotiation_error(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    lower.contains("not-negotiated")
-        || lower.contains("could not negotiate")
-        || lower.contains("failed to negotiate")
+    crate::video::linux::state::is_gst_not_negotiated(message, None)
 }
 
 /// Maps a GStreamer bus error message to a structured [`CameraError`].

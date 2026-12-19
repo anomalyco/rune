@@ -17,6 +17,7 @@ use super::windows::{
 };
 use super::{CameraError, CaptureState};
 use crate::native_surface::{ColorGamut, ColorInfo, Format, Matrix, Orient, Transfer};
+use crate::video::linux::state::is_gst_not_negotiated;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn cand(
@@ -254,6 +255,91 @@ fn unpack_cpu_frame_handles_nv12_yuy2_rgb32_and_negative_stride() {
 }
 
 #[test]
+fn unpack_cpu_frame_handles_bottom_up_nv12_and_rejects_out_of_bounds() {
+    let color = ColorInfo::default();
+
+    // Even height 2x4 bottom-up NV12 with padded stride -4 (16 Y bytes + 8 UV bytes).
+    let even = [
+        70, 80, 99, 99, // Y row 3
+        50, 60, 99, 99, // Y row 2
+        30, 40, 99, 99, // Y row 1
+        10, 20, 99, 99, // Y row 0 (scanline 0)
+        140, 150, 99, 99, // UV row 1
+        120, 130, 99, 99, // UV row 0
+    ];
+    let even_off = resolve_1d_scanline0_offset(even.len(), -4, 4).unwrap();
+    assert_eq!(even_off, 12);
+    let frame =
+        unpack_cpu_frame(MfPixelFormat::Nv12, &even, even_off, -4, 2, 4, true, color).unwrap();
+    assert_eq!(frame.format, Format::Nv12Full);
+    assert_eq!((frame.width, frame.height), (2, 4));
+    assert_eq!(frame.planes[0], vec![10, 20, 30, 40, 50, 60, 70, 80]);
+    assert_eq!(frame.planes[1], vec![120, 130, 140, 150]);
+
+    // Odd height 2x5 bottom-up NV12 with stride -2 (5 Y rows + ceil(5/2)=3 UV rows = 16 bytes);
+    // output crops to even 2x4 (top 4 Y rows and top 2 UV rows).
+    let odd = [
+        90, 91, // Y row 4 (cropped)
+        70, 71, // Y row 3
+        50, 51, // Y row 2
+        30, 31, // Y row 1
+        10, 11, // Y row 0 (scanline 0)
+        160, 161, // UV row 2 (cropped)
+        140, 141, // UV row 1
+        120, 121, // UV row 0
+    ];
+    let odd_off = resolve_1d_scanline0_offset(odd.len(), -2, 5).unwrap();
+    assert_eq!(odd_off, 8);
+    let frame =
+        unpack_cpu_frame(MfPixelFormat::Nv12, &odd, odd_off, -2, 2, 5, false, color).unwrap();
+    assert_eq!(frame.format, Format::Nv12Video);
+    assert_eq!((frame.width, frame.height), (2, 4));
+    assert_eq!(frame.planes[0], vec![10, 11, 30, 31, 50, 51, 70, 71]);
+    assert_eq!(frame.planes[1], vec![120, 121, 140, 141]);
+
+    // 2x4 bottom-up NV12 inside a 6-row aligned surface (Lock2DSize scanline0 = (6 - 1) * 2 = 10).
+    let aligned = [
+        0, 0, 0, 0, // 2 padded Y rows below visual row 3
+        70, 71, 50, 51, 30, 31, 10, 11, // Y rows 3..=0
+        0, 0, // 1 padded UV row below visual UV row 1
+        140, 141, 120, 121, // UV rows 1..=0
+    ];
+    let frame =
+        unpack_cpu_frame(MfPixelFormat::Nv12, &aligned, 10, -2, 2, 4, false, color).unwrap();
+    assert_eq!(frame.planes[0], vec![10, 11, 30, 31, 50, 51, 70, 71]);
+    assert_eq!(frame.planes[1], vec![120, 121, 140, 141]);
+
+    // Out-of-bounds offsets, truncated planes, and narrow/zero/extreme strides fail cleanly.
+    assert!(
+        unpack_cpu_frame(MfPixelFormat::Nv12, &even[..23], 12, -4, 2, 4, false, color).is_err()
+    );
+    assert!(unpack_cpu_frame(MfPixelFormat::Nv12, &odd[..15], 8, -2, 2, 5, false, color).is_err());
+    assert!(unpack_cpu_frame(MfPixelFormat::Nv12, &even, 0, -4, 2, 4, false, color).is_err());
+    assert!(unpack_cpu_frame(MfPixelFormat::Nv12, &even, 8, -4, 2, 4, false, color).is_err());
+    assert!(unpack_cpu_frame(MfPixelFormat::Nv12, &even, 16, -4, 2, 4, false, color).is_err());
+    assert!(
+        unpack_cpu_frame(
+            MfPixelFormat::Nv12,
+            &even,
+            usize::MAX,
+            -4,
+            2,
+            4,
+            false,
+            color
+        )
+        .is_err()
+    );
+    assert!(unpack_cpu_frame(MfPixelFormat::Nv12, &even, 12, -1, 2, 4, false, color).is_err());
+    assert!(unpack_cpu_frame(MfPixelFormat::Nv12, &[0u8; 32], 9, -3, 3, 4, false, color).is_err());
+    assert!(unpack_cpu_frame(MfPixelFormat::Nv12, &even, 12, 0, 2, 4, false, color).is_err());
+    assert!(
+        unpack_cpu_frame(MfPixelFormat::Nv12, &even, 12, i32::MIN, 2, 4, false, color).is_err()
+    );
+    assert!(unpack_cpu_frame(MfPixelFormat::Nv12, &odd[..14], 0, 2, 2, 5, false, color).is_err());
+}
+
+#[test]
 fn linux_teardown_state_is_idempotent_and_never_drains_quarantined_buffers() {
     // Clean stop path: drains once, second call is a no-op and does not invoke stop_fn.
     let mut state = TeardownState::Active;
@@ -348,6 +434,15 @@ fn linux_source_selection_prefers_v4l2_and_falls_back_to_pipewire_only_when_unsp
         select_linux_source_kind(None, None, true, true),
         Ok(LinuxSourceKind::PipeWire)
     );
+    assert_eq!(
+        select_linux_source_kind(None, None, false, true),
+        Ok(LinuxSourceKind::PipeWire)
+    );
+    // Unspecified device with a discovered v4l2 node but missing v4l2src -> Unsupported.
+    assert!(matches!(
+        select_linux_source_kind(None, Some("/dev/video0"), false, true),
+        Err(CameraError::Unsupported(ref msg)) if msg.contains("v4l2src")
+    ));
     // Neither plugin installed -> Unsupported.
     assert!(matches!(
         select_linux_source_kind(None, Some("/dev/video0"), false, false),
@@ -401,6 +496,20 @@ fn linux_gst_error_classification_and_capture_state_ordering() {
         "Internal data stream error (reason not-negotiated (-4))"
     ));
     assert!(!is_negotiation_error("Device '/dev/video0' is busy"));
+    assert!(is_gst_not_negotiated(
+        "Internal data stream error.",
+        Some("gstbasesrc.c(3127): streaming stopped, reason not-negotiated (-4)"),
+    ));
+    assert!(is_gst_not_negotiated(
+        "Internal data stream error.",
+        Some("Could not negotiate format"),
+    ));
+    assert!(is_gst_not_negotiated("Failed to negotiate caps", None));
+    assert!(!is_gst_not_negotiated(
+        "Internal data stream error.",
+        Some("gstbasesrc.c(3127): streaming stopped, reason error (-5)"),
+    ));
+    assert!(!is_gst_not_negotiated("Device '/dev/video0' is busy", None));
 
     // Verify CaptureState stores the error before Release-storing `stopped = true`.
     let state = CaptureState::new();

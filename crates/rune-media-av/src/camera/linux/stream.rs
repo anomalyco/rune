@@ -71,6 +71,30 @@ impl Drop for CameraPipeline {
     }
 }
 
+enum OpenFailure {
+    /// Creating, adding, or linking the optional `videoconvert` element failed before starting the
+    /// pipeline; all elements were already dropped cleanly in `GST_STATE_NULL`.
+    VideoconvertFailed(CameraError),
+    /// Opening or starting the pipeline failed (`quarantined` is `true` when `GST_STATE_NULL` was
+    /// not confirmed during teardown).
+    Failed { err: CameraError, quarantined: bool },
+}
+
+impl OpenFailure {
+    fn fail(err: CameraError) -> Self {
+        Self::Failed {
+            err,
+            quarantined: false,
+        }
+    }
+
+    fn into_error(self) -> CameraError {
+        match self {
+            Self::VideoconvertFailed(err) | Self::Failed { err, .. } => err,
+        }
+    }
+}
+
 impl CameraPipeline {
     fn open(
         api: GstApi,
@@ -78,7 +102,7 @@ impl CameraPipeline {
         config: &CameraConfig,
         allow_dmabuf: bool,
         use_videoconvert: bool,
-    ) -> Result<Self, (CameraError, bool)> {
+    ) -> Result<Self, OpenFailure> {
         let mut import_formats = Vec::new();
         let dmabuf_enabled = allow_dmabuf
             && !use_videoconvert
@@ -92,81 +116,72 @@ impl CameraPipeline {
         let caps_str =
             build_camera_appsink_caps(&base_caps, config.width, config.height, config.fps);
         let c_caps = CString::new(caps_str).map_err(|_| {
-            (
-                CameraError::Backend("invalid GStreamer caps literal".into()),
-                false,
-            )
+            OpenFailure::fail(CameraError::Backend(
+                "invalid GStreamer caps literal".into(),
+            ))
         })?;
-        let caps =
-            GstCapsRef::from_str(api, &c_caps).map_err(|msg| (CameraError::Backend(msg), false))?;
+        let caps = GstCapsRef::from_str(api, &c_caps)
+            .map_err(|msg| OpenFailure::fail(CameraError::Backend(msg)))?;
 
         let pipeline = GstElementRef::make_pipeline(api, c"rune-camera")
-            .map_err(|msg| (CameraError::Backend(msg), false))?;
+            .map_err(|msg| OpenFailure::fail(CameraError::Backend(msg)))?;
         let source = match source_kind {
             LinuxSourceKind::V4l2(path) => {
                 let elem = GstElementRef::make(api, c"v4l2src")
-                    .map_err(|msg| (CameraError::Unsupported(msg), false))?;
+                    .map_err(|msg| OpenFailure::fail(CameraError::Unsupported(msg)))?;
                 if !elem.has_property(c"device") {
-                    return Err((
-                        CameraError::Unsupported("v4l2src element lacks 'device' property".into()),
-                        false,
-                    ));
+                    return Err(OpenFailure::fail(CameraError::Unsupported(
+                        "v4l2src element lacks 'device' property".into(),
+                    )));
                 }
                 let c_path = CString::new(path.as_str()).map_err(|_| {
-                    (
-                        CameraError::DeviceNotFound(format!(
-                            "camera device '{path}' was not found"
-                        )),
-                        false,
-                    )
+                    OpenFailure::fail(CameraError::DeviceNotFound(format!(
+                        "camera device '{path}' was not found"
+                    )))
                 })?;
                 elem.set_string_prop(c"device", &c_path);
                 elem
             }
             LinuxSourceKind::PipeWire => GstElementRef::make(api, c"pipewiresrc")
-                .map_err(|msg| (CameraError::Unsupported(msg), false))?,
+                .map_err(|msg| OpenFailure::fail(CameraError::Unsupported(msg)))?,
         };
-        let convert = if use_videoconvert {
-            Some(
-                GstElementRef::make(api, c"videoconvert")
-                    .map_err(|msg| (CameraError::Unsupported(msg), false))?,
-            )
-        } else {
-            None
-        };
+        let convert =
+            if use_videoconvert {
+                Some(GstElementRef::make(api, c"videoconvert").map_err(|msg| {
+                    OpenFailure::VideoconvertFailed(CameraError::Unsupported(msg))
+                })?)
+            } else {
+                None
+            };
         let appsink = GstElementRef::make(api, c"appsink")
-            .map_err(|msg| (CameraError::Unsupported(msg), false))?;
+            .map_err(|msg| OpenFailure::fail(CameraError::Unsupported(msg)))?;
         // `sync=false`, `drop=true`, `max-buffers=1` (and `emit-signals=false` inside helper).
         appsink.appsink_configure(&caps, false, true, 1);
 
         let bus = pipeline.bus().ok_or_else(|| {
-            (
-                CameraError::Backend("failed to obtain GStreamer pipeline bus".into()),
-                false,
-            )
+            OpenFailure::fail(CameraError::Backend(
+                "failed to obtain GStreamer pipeline bus".into(),
+            ))
         })?;
 
         // `GstElementRef` holds a sunk strong reference; any element whose `bin_add` fails (and any
         // not-yet-added element) is unreffed cleanly by `Drop` on early return.
         if !pipeline.bin_add(&source) {
-            return Err((
-                CameraError::Backend("failed to add camera source element to pipeline".into()),
-                false,
-            ));
+            return Err(OpenFailure::fail(CameraError::Backend(
+                "failed to add camera source element to pipeline".into(),
+            )));
         }
         if let Some(ref conv) = convert
             && !pipeline.bin_add(conv)
         {
-            return Err((
-                CameraError::Backend("failed to add videoconvert element to pipeline".into()),
-                false,
-            ));
+            return Err(OpenFailure::VideoconvertFailed(CameraError::Backend(
+                "failed to add videoconvert element to pipeline".into(),
+            )));
         }
         if !pipeline.bin_add(&appsink) {
-            return Err((
-                CameraError::Backend("failed to add appsink element to pipeline".into()),
-                false,
-            ));
+            return Err(OpenFailure::fail(CameraError::Backend(
+                "failed to add appsink element to pipeline".into(),
+            )));
         }
 
         let linked = match convert.as_ref() {
@@ -174,10 +189,12 @@ impl CameraPipeline {
             None => source.link(&appsink),
         };
         if !linked {
-            return Err((
-                CameraError::Backend("failed to link GStreamer camera pipeline".into()),
-                false,
-            ));
+            let err = CameraError::Backend("failed to link GStreamer camera pipeline".into());
+            return Err(if use_videoconvert {
+                OpenFailure::VideoconvertFailed(err)
+            } else {
+                OpenFailure::fail(err)
+            });
         }
         drop(source);
         drop(convert);
@@ -207,7 +224,10 @@ impl CameraPipeline {
                 .unwrap_or_else(|| "failed to start GStreamer camera pipeline".into());
             active.teardown();
             let quarantined = active.teardown_state == TeardownState::Quarantined;
-            return Err((classify_gst_error(&err_msg), quarantined));
+            return Err(OpenFailure::Failed {
+                err: classify_gst_error(&err_msg),
+                quarantined,
+            });
         }
 
         Ok(active)
@@ -279,10 +299,10 @@ impl CameraPipeline {
 fn drain_bus_error(bus: &GstBusRef) -> Option<String> {
     let mut first_error = None;
     while let Some(event) = bus.pop() {
-        if let BusEvent::Error(msg) = event
+        if let BusEvent::Error { message, .. } = event
             && first_error.is_none()
         {
-            first_error = Some(msg);
+            first_error = Some(message);
         }
     }
     first_error
@@ -310,9 +330,24 @@ fn open_pipeline_with_fallback(
         initial_videoconvert,
     ) {
         Ok(pipe) => Ok(pipe),
-        Err((err, quarantined)) => {
+        Err(OpenFailure::VideoconvertFailed(err)) => {
+            if initial_videoconvert {
+                CameraPipeline::open(api, source_kind, config, false, false)
+                    .map_err(OpenFailure::into_error)
+            } else {
+                Err(err)
+            }
+        }
+        Err(OpenFailure::Failed { err, quarantined }) => {
             if !quarantined && !initial_videoconvert && has_videoconvert {
-                CameraPipeline::open(api, source_kind, config, false, true).map_err(|(e, _)| e)
+                match CameraPipeline::open(api, source_kind, config, false, true) {
+                    Ok(pipe) => Ok(pipe),
+                    Err(OpenFailure::VideoconvertFailed(_)) => {
+                        CameraPipeline::open(api, source_kind, config, false, false)
+                            .map_err(OpenFailure::into_error)
+                    }
+                    Err(OpenFailure::Failed { err: retry_err, .. }) => Err(retry_err),
+                }
             } else {
                 Err(err)
             }
@@ -356,13 +391,16 @@ fn run_worker(
             pipeline.downgrade_to_cpu(api, &config);
         }
 
-        let mut bus_error: Option<String> = None;
+        let mut bus_error: Option<(String, bool)> = None;
         let mut saw_eos = false;
         if let Some(ref bus) = pipeline.bus {
             while let Some(event) = bus.pop() {
                 match event {
-                    BusEvent::Error(msg) => {
-                        bus_error = Some(msg);
+                    BusEvent::Error {
+                        message,
+                        not_negotiated,
+                    } => {
+                        bus_error = Some((message, not_negotiated));
                         break;
                     }
                     BusEvent::Eos => {
@@ -376,8 +414,11 @@ fn run_worker(
                 }
             }
         }
-        if let Some(msg) = bus_error {
-            if !pipeline.used_videoconvert && has_videoconvert && is_negotiation_error(&msg) {
+        if let Some((msg, not_negotiated)) = bus_error {
+            if !pipeline.used_videoconvert
+                && has_videoconvert
+                && (not_negotiated || is_negotiation_error(&msg))
+            {
                 pipeline.teardown();
                 if pipeline.teardown_state == TeardownState::Quarantined {
                     fail_if_open(&closed, &state, classify_gst_error(&msg));
@@ -388,8 +429,8 @@ fn run_worker(
                         pipeline = next;
                         continue 'capture;
                     }
-                    Err((err, _)) => {
-                        fail_if_open(&closed, &state, err);
+                    Err(failure) => {
+                        fail_if_open(&closed, &state, failure.into_error());
                         break 'capture;
                     }
                 }
@@ -477,7 +518,7 @@ pub(in crate::camera) fn start(
     let has_pipewire = GstElementRef::factory_exists(api, c"pipewiresrc");
     let has_videoconvert = GstElementRef::factory_exists(api, c"videoconvert");
 
-    let first_v4l2 = if config.device_id.is_none() && has_v4l2 {
+    let first_v4l2 = if config.device_id.is_none() {
         list_devices().into_iter().next().map(|dev| dev.id)
     } else {
         None

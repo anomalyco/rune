@@ -23,7 +23,7 @@ use super::caps::{
 };
 use super::lifecycle::DmabufLifecycle;
 use super::pool::{PlaneBufferPool, PooledByteFrame};
-use super::state::{DecodedFrame, format_gst_error, gst_ns_to_secs};
+use super::state::{DecodedFrame, format_gst_error, gst_ns_to_secs, is_gst_not_negotiated};
 use crate::native_surface::ByteFrame;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;
@@ -33,7 +33,7 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub(crate) enum BusEvent {
     Eos,
-    Error(String),
+    Error { message: String, not_negotiated: bool },
     AsyncDone,
     DurationChanged,
     StreamCollection { has_audio: bool },
@@ -114,7 +114,11 @@ impl GstBusRef {
                     unsafe { (self.api.g_free)(debug.cast::<c_void>()) };
                     Some(s)
                 };
-                BusEvent::Error(format_gst_error(&message, debug_str.as_deref()))
+                let not_negotiated = is_gst_not_negotiated(&message, debug_str.as_deref());
+                BusEvent::Error {
+                    message: format_gst_error(&message, debug_str.as_deref()),
+                    not_negotiated,
+                }
             }
             other => self.parse_extended(msg, other),
         }
