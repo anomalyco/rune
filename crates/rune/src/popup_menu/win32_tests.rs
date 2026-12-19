@@ -119,6 +119,9 @@ fn build_appends_badge_to_item_label_and_skips_empty() {
 
     use crate::popup_menu::{PopupItem, PopupMenu};
 
+    let _guard = crate::labels::test_lock();
+    crate::set_labels(|_| None);
+
     let spec = PopupMenu::new()
         .item(PopupItem::new("plain", "Plain"))
         .item(PopupItem::new("empty", "Empty").badge(""))
@@ -127,6 +130,14 @@ fn build_appends_badge_to_item_label_and_skips_empty() {
         .item(
             PopupItem::new("sc", "Connect")
                 .badge("offline")
+                .key_equivalent("ctrl+k".parse::<crate::Shortcut>().unwrap()),
+        )
+        .item(PopupItem::new("mnemonic-miss", "Host").access_key('f').badge("offline"))
+        .item(PopupItem::new("mnemonic-hit", "Host").access_key('o').badge("offline"))
+        .item(
+            PopupItem::new("mnemonic-sc", "Host")
+                .access_key('f')
+                .badge("R&D\tflag")
                 .key_equivalent("ctrl+k".parse::<crate::Shortcut>().unwrap()),
         );
     let mut ids = Vec::new();
@@ -143,4 +154,7 @@ fn build_appends_badge_to_item_label_and_skips_empty() {
     assert_eq!(read_label(2), "prod-db (offline)");
     assert_eq!(read_label(3), "A && B (R&&D)");
     assert_eq!(read_label(4), "Connect (offline)\tCtrl+K");
+    assert_eq!(read_label(5), "Host(&F) (offline)");
+    assert_eq!(read_label(6), "H&ost (offline)");
+    assert_eq!(read_label(7), "Host(&F) (R&&D flag)\tCtrl+K");
 }

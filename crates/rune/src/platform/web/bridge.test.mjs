@@ -2164,6 +2164,7 @@ test('showMenu renders non-empty badges via textContent and ignores empty badges
     assert.equal(hostBadge.tagName, 'SPAN');
     assert.equal(hostBadge.textContent, 'offline');
     assert.equal(hostBadge.getAttribute('aria-hidden'), 'true');
+    assert.match(hostBadge.style.cssText, /color:#616161;background:#ebebeb;/);
     assert.equal(menu.children[2].getAttribute('aria-description'), 'offline');
 
     const xssBadge = findBadge(menu.children[3]);
@@ -2171,7 +2172,23 @@ test('showMenu renders non-empty badges via textContent and ignores empty badges
     assert.equal(xssBadge.textContent, xss);
     assert.equal(xssBadge.innerHTML, undefined);
     assert.equal(xssBadge.children.length, 0);
+    bridge.hideMenu(h);
 
+    // Dark default badge foreground also meets WCAG AA (>= 4.5:1) on chip fill and menu bg.
+    bridge.showMenu(h, JSON.stringify({ items: [{ id: 'host', title: 'prod-db', badge: 'offline' }] }), 10, 10, 160, true);
+    const darkMenu = body.children.find(el => el.getAttribute('data-rune-menu') !== null);
+    assert.match(findBadge(darkMenu.children[0]).style.cssText, /color:#b3b3b3;background:#3d3d3d;/);
+    bridge.hideMenu(h);
+
+    // Explicit validated style.muted is honored; invalid values fall back to the AA default.
+    bridge.showMenu(h, JSON.stringify({ items: [{ id: 'host', title: 'prod-db', badge: 'offline' }], style: { muted: '#123456ff' } }), 10, 10, 160, false);
+    const styledMenu = body.children.find(el => el.getAttribute('data-rune-menu') !== null);
+    assert.match(findBadge(styledMenu.children[0]).style.cssText, /color:#123456ff;/);
+    bridge.hideMenu(h);
+
+    bridge.showMenu(h, JSON.stringify({ items: [{ id: 'host', title: 'prod-db', badge: 'offline' }], style: { muted: 'red;x:y' } }), 10, 10, 160, false);
+    const fallbackMenu = body.children.find(el => el.getAttribute('data-rune-menu') !== null);
+    assert.match(findBadge(fallbackMenu.children[0]).style.cssText, /color:#616161;/);
     bridge.hideMenu(h);
     bridge.destroy(h);
 });
