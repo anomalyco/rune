@@ -28,9 +28,9 @@ pub(crate) struct DeferredTextUndo {
     #[cfg(not(target_arch = "wasm32"))]
     old_idx: usize,
     #[cfg(not(target_arch = "wasm32"))]
-    slot: SlotId,
+    row_start: usize,
     #[cfg(not(target_arch = "wasm32"))]
-    root_slot: SlotId,
+    slot: SlotId,
     #[cfg(not(target_arch = "wasm32"))]
     prev_spec: crate::cold::SharedBox<TextSpec>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -175,15 +175,33 @@ fn rollback_deferred_text_patches(
         } else {
             crate::el::pool::recycle_text_spec_rc(u.prev_spec.into_rc());
         }
+        let was_deferred = n.deferred_offscreen();
         n.epoch = u.prev_node_epoch;
         n.set_deferred_offscreen(true);
         n.set_elided(None);
         taffy.set_leaf_hash(u.slot, u.prev_leaf_hash);
-        if taffy.has_cached_layout(u.slot) {
-            taffy.clear_slot_cache(u.slot);
-        }
-        if taffy.has_cached_layout(u.root_slot) {
-            taffy.clear_slot_cache(u.root_slot);
+        let woke = !was_deferred
+            || taffy.has_cached_layout(u.slot)
+            || old_nodes
+                .get(u.row_start)
+                .is_some_and(|r| taffy.has_cached_layout(r.taffy));
+        if woke {
+            if u.row_start < old_nodes.len() {
+                let end =
+                    crate::runtime::commit::eager_scroll_cull::subtree_end(old_nodes, u.row_start);
+                for (j, node) in old_nodes[u.row_start..end].iter_mut().enumerate() {
+                    if taffy.has_cached_layout(node.taffy) {
+                        taffy.clear_slot_cache(node.taffy);
+                    }
+                    if j > 0 && !node.is_moved_stub() {
+                        node.set_deferred_offscreen(true);
+                        node.set_text_layout(None);
+                        node.set_elided(None);
+                    }
+                }
+            } else if taffy.has_cached_layout(u.slot) {
+                taffy.clear_slot_cache(u.slot);
+            }
         }
     }
 }
@@ -410,6 +428,20 @@ pub(super) fn can_patch_child(
         && (already_allowed || is_allowed())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn deferred_row_start(old_nodes: &[Node], old_start: usize) -> usize {
+    let mut cur = old_start;
+    while let Some(node) = old_nodes.get(cur)
+        && node.deferred_offscreen()
+        && let Some(parent) = node.parent()
+        && parent < cur
+    {
+        cur = parent;
+    }
+    cur
+}
+
 /// Replaces `n`'s [`TextSpec`] with `spec`, clears `taffy`'s cached leaf measure hash to `0`,
 /// canonicalizes direction, inherited foreground color, and deferred shape metadata while dropping
 /// any cached layout, preserving `NodeFlags::DEFERRED_OFFSCREEN`, and journaling the prior state
@@ -419,7 +451,7 @@ fn apply_deferred_text_patch(
     n: &mut Node,
     taffy: &mut LayoutEngine,
     old_idx: usize,
-    root_slot: SlotId,
+    row_start: usize,
     mut spec: crate::cold::SharedBox<TextSpec>,
     scale_bits: u32,
     foreground: Option<Color>,
@@ -446,8 +478,8 @@ fn apply_deferred_text_patch(
         PENDING_UNDO.with(|u| {
             u.borrow_mut().push(DeferredTextUndo {
                 old_idx,
+                row_start,
                 slot,
-                root_slot,
                 prev_spec,
                 prev_text_epoch,
                 prev_node_epoch,
@@ -458,7 +490,7 @@ fn apply_deferred_text_patch(
         {
             let _ = (
                 old_idx,
-                root_slot,
+                row_start,
                 prev_text_epoch,
                 prev_node_epoch,
                 prev_leaf_hash,
@@ -466,7 +498,7 @@ fn apply_deferred_text_patch(
             crate::el::pool::recycle_text_spec_rc(prev_spec.into_rc());
         }
     } else {
-        let _ = (old_idx, root_slot, prev_node_epoch, prev_leaf_hash);
+        let _ = (old_idx, row_start, prev_node_epoch, prev_leaf_hash);
         debug_assert!(
             false,
             "apply_deferred_text_patch requires existing NodeText"
@@ -482,15 +514,22 @@ fn apply_deferred_text_patch(
 #[inline]
 pub(super) fn apply_patch_mask(
     nodes: &mut [Node],
+    old_nodes: &[Node],
     taffy: &mut LayoutEngine,
     old_start: usize,
     new_start: usize,
-    root_slot: SlotId,
     mut patch_mask: u8,
     scale_bits: u32,
     foreground: Option<Color>,
     mut take_spec: impl FnMut(usize) -> Option<crate::cold::SharedBox<TextSpec>>,
 ) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let row_start = deferred_row_start(old_nodes, old_start);
+    #[cfg(target_arch = "wasm32")]
+    let row_start = {
+        let _ = old_nodes;
+        old_start
+    };
     while patch_mask != 0 {
         let k = patch_mask.trailing_zeros() as usize;
         patch_mask &= patch_mask - 1;
@@ -499,7 +538,7 @@ pub(super) fn apply_patch_mask(
                 &mut nodes[new_start + 1 + k],
                 taffy,
                 old_start + 1 + k,
-                root_slot,
+                row_start,
                 spec,
                 scale_bits,
                 foreground,

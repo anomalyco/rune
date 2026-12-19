@@ -770,8 +770,8 @@ fn move_plain_same_slot(
     let (new_start, root_taffy) = move_plain_same_slot(matched, 1 + el.children.len(), t);
     if patch_mask != 0 {
         defer_patch::apply_patch_mask(
-            t.nodes, t.taffy, old_start, new_start, root_taffy, patch_mask, t.scale.to_bits(),
-            t.memo_ctx.foreground, |k| el.children[k].text.clone(),
+            t.nodes, t.memo_ctx.old_nodes, t.taffy, old_start, new_start, patch_mask,
+            t.scale.to_bits(), t.memo_ctx.foreground, |k| el.children[k].text.clone(),
         );
     }
     Some((root_taffy, false))
@@ -791,8 +791,8 @@ pub(super) fn try_reuse_plain_same_slot_owned(
     let (new_start, root_taffy) = move_plain_same_slot(matched, 1 + el.children.len(), t);
     if patch_mask != 0 {
         defer_patch::apply_patch_mask(
-            t.nodes, t.taffy, old_start, new_start, root_taffy, patch_mask, t.scale.to_bits(),
-            t.memo_ctx.foreground, |k| el.children[k].text.take(),
+            t.nodes, t.memo_ctx.old_nodes, t.taffy, old_start, new_start, patch_mask,
+            t.scale.to_bits(), t.memo_ctx.foreground, |k| el.children[k].text.take(),
         );
     }
     Some((root_taffy, false))
