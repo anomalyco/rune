@@ -45,8 +45,8 @@ impl ParkedAt {
 }
 
 #[derive(Clone)]
-struct ParkedVirtual {
-    path: Box<str>,
+#[doc(hidden)] pub struct ParkedVirtual {
+    #[doc(hidden)] pub path: Box<str>,
     #[doc(hidden)] pub list: VirtualList,
     parked_at: ParkedAt,
 }
@@ -58,6 +58,8 @@ struct ParkedVirtual {
     entries: VecDeque<ParkedVirtual>,
     #[doc(hidden)] pub total_keys: usize,
     probe_paths: Vec<Box<str>>,
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub last_rollback_snapshot: Option<(Vec<(String, u64, usize, String)>, usize)>,
 }
 
 impl RecentVirtuals {
@@ -185,6 +187,26 @@ impl RecentVirtuals {
         Some(entry.list)
     }
 
+    #[inline]
+    #[doc(hidden)] pub fn peek(&self, path: &str) -> Option<&VirtualList> {
+        self.entries.iter().find(|e| &*e.path == path).map(|e| &e.list)
+    }
+
+    /// Removes a parked entry with its prior LRU index without calling `mark_restored`, so a
+    /// speculative warm-splice probe can return it untouched via [`Self::restore_raw`] on mismatch.
+    #[doc(hidden)] pub fn take_raw(&mut self, path: &str) -> Option<(usize, ParkedVirtual)> {
+        let idx = self.entries.iter().position(|e| &*e.path == path)?;
+        let entry = self.entries.remove(idx)?;
+        self.total_keys = self.total_keys.saturating_sub(entry.list.keys.len());
+        Some((idx, entry))
+    }
+
+    /// Re-inserts a parked entry taken by [`Self::take_raw`] at its prior LRU slot.
+    #[doc(hidden)] pub fn restore_raw(&mut self, idx: usize, entry: ParkedVirtual) {
+        self.total_keys += entry.list.keys.len();
+        self.entries.insert(idx.min(self.entries.len()), entry);
+    }
+
     /// Snapshots all parked entries if at least one matches `matches`, so an isolated
     /// `RetainedRegion` splice that restores a parked list can roll back atomically on fallback.
     #[doc(hidden)] pub fn snapshot_if_any_under(
@@ -266,6 +288,19 @@ impl RecentVirtuals {
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub fn contains_key(&self, path: &str) -> bool {
         self.entries.iter().any(|e| &*e.path == path)
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub fn debug_entries(&self) -> Vec<(String, u64, usize, String)> {
+        self.entries
+            .iter()
+            .map(|e| (e.path.to_string(), e.list.layout_gen, e.list.keys.len(), format!("{:?}", e.parked_at)))
+            .collect()
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub fn record_rollback_snapshot(&mut self) {
+        self.last_rollback_snapshot = Some((self.debug_entries(), self.total_keys));
     }
 
     #[cfg(all(any(test, feature = "test-helpers"), not(target_arch = "wasm32")))]

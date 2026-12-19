@@ -190,6 +190,8 @@ pub enum VirtualFill {
     /// The selected row on the last commit of an `El::reveal_selected(true)` stack.
     pub selected_row: Option<RowKey>,
     pub reveal_selected: Option<RowKey>,
+    /// Whether the list's `El` enabled `El::reveal_selected(true)` (preserved across park).
+    #[doc(hidden)] pub reveal_selected_enabled: bool,
     pub scroll_path: String,
     pub viewport: f32,
     /// Last committed non-zero scroll viewport main-axis extent (points), preserved across

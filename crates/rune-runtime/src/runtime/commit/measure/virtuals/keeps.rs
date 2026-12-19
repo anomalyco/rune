@@ -171,13 +171,7 @@ fn restore_all(
     }
 }
 
-#[inline]
-fn is_descendant_path(candidate: &str, ancestor: &str) -> bool {
-    !ancestor.is_empty()
-        && candidate.len() > ancestor.len()
-        && candidate.starts_with(ancestor)
-        && candidate.as_bytes()[ancestor.len()] == b'/'
-}
+use crate::runtime::memo_reuse::parked::check::is_descendant_path;
 
 /// Partitions live `m.virtuals` under `memo_path` into the skeleton `lists` discovered by
 /// `windowed_lists` and nested virtual lists strictly under one of those outer lists.
@@ -635,6 +629,49 @@ struct ParkedProbe {
     meta_idx: usize,
     rows: std::rc::Rc<crate::el::virtual_rows::RowSource>,
     seed_scroll: Option<f64>,
+    raw_offset: f64,
+    held: bool,
+    viewport: f32,
+}
+
+struct ParkedNestedProbe {
+    lru_idx: usize,
+    entry: crate::runtime::commit::parked_virtuals::ParkedVirtual,
+    snap: NestedSnapshot,
+    layout_gen: u64,
+    meta_idx: usize,
+    rows: std::rc::Rc<crate::el::virtual_rows::RowSource>,
+    skip_eager_selection: bool,
+}
+
+fn restore_parked_nested_entry(
+    m: &mut super::Measurement<'_>,
+    lru_idx: usize,
+    mut entry: crate::runtime::commit::parked_virtuals::ParkedVirtual,
+    snap: NestedSnapshot,
+    layout_gen: u64,
+) {
+    snap.restore(&mut entry.list);
+    entry.list.layout_gen = layout_gen;
+    entry.list.viewport = 0.0;
+    entry.list.viewport_end_inset = 0.0;
+    entry.list.top = 0.0;
+    entry.list.tail = 0.0;
+    entry.list.sole_scroll_child = false;
+    entry.list.visible_inset = (0.0, 0.0);
+    m.recent_virtuals.restore_raw(lru_idx, entry);
+}
+
+fn rollback_parked_nested(m: &mut super::Measurement<'_>, nested: Vec<ParkedNestedProbe>) {
+    #[cfg(any(test, feature = "test-helpers"))]
+    let had_any = !nested.is_empty();
+    for np in nested.into_iter().rev() {
+        restore_parked_nested_entry(m, np.lru_idx, np.entry, np.snap, np.layout_gen);
+    }
+    #[cfg(any(test, feature = "test-helpers"))]
+    if had_any {
+        m.recent_virtuals.record_rollback_snapshot();
+    }
 }
 
 fn rollback_parked_probes(m: &mut super::Measurement<'_>, probes: Vec<ParkedProbe>) {
@@ -787,6 +824,9 @@ fn probe_parked_list(
         return Err(None);
     }
     let Some(rows) = list_el.cold.virtual_rows.clone() else { return Err(None); };
+    if meta.deps_gen != rows.deps.as_ref().map(crate::memo::deferred::Deferred::generation) {
+        return Err(None);
+    }
     let w = m.window(list_el, list_path, estimate, scroll, el_bound_w, tx, force_all, flow);
     if !w.same { return Err(Some(w)); }
     let prev_scroll = m.committed_node(meta.scroll_path.as_ref());
@@ -850,13 +890,176 @@ fn probe_parked_list(
         snap.restore(v);
         return Err(Some(w));
     }
-    Ok(ParkedProbe { path: list_path.to_owned(), window: w, snap, meta_idx, rows, seed_scroll })
+    let viewport = v.viewport;
+    Ok(ParkedProbe { path: list_path.to_owned(), window: w, snap, meta_idx, rows, seed_scroll, raw_offset, held: pinned, viewport })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_parked_nested(
+    m: &mut super::Measurement<'_>,
+    meta: &crate::runtime::memo_reuse::ParkedVirtualMeta,
+    meta_idx: usize,
+    outer: &ParkedProbe,
+    outer_meta: &crate::runtime::memo_reuse::ParkedVirtualMeta,
+    outer_scroll: super::AxisScrollCtx<'_>,
+    outer_group: Option<&str>,
+    env: crate::el::virtual_list::VirtualParkEnv,
+    tx: &super::Tx,
+    force_all: bool,
+) -> Option<ParkedNestedProbe> {
+    use crate::el::virtual_list::norm_f32_bits;
+    let nm = meta.nested.as_deref()?;
+    let path = meta.path.as_ref();
+    if force_all
+        || outer.seed_scroll.is_some()
+        || !outer.rows.is_tracked()
+        || meta.horizontal != outer_meta.horizontal
+        || meta.grid_cols != 0
+        || meta.scroll_path.as_ref() != outer_meta.scroll_path.as_ref()
+        || norm_f32_bits(outer.viewport) != nm.viewport_bits
+        || m.virtuals.contains_key(path)
+        || m.windowed.contains_key(path)
+        || (!m.resize_proportions.is_empty() && nm.scroll_resize_proportion)
+        || tx.cold().is_some_and(|c| c.scroll_affects_path_ignoring_anchored(path))
+        || !meta.row_reads.hold()
+        || nm.rows.deps.is_none()
+        || meta.deps_gen != nm.rows.deps.as_ref().map(crate::memo::deferred::Deferred::generation)
+        || !nm.rows.is_tracked()
+    {
+        return None;
+    }
+    let group_ok = meta.group_path.as_deref() == outer_group
+        || meta
+            .group_path
+            .as_deref()
+            .is_some_and(|g| g == outer.path || is_descendant_path(g, &outer.path));
+    if !group_ok {
+        return None;
+    }
+    let osc = if meta.horizontal { outer_scroll.x } else { outer_scroll.y }?;
+    if osc.path != meta.scroll_path.as_ref()
+        || osc.sticky != nm.scroll_sticky
+        || osc.axes != nm.scroll_axes
+        || osc.no_anchor != nm.scroll_no_anchor
+        || osc.anchor_off_top != nm.scroll_anchor_off_top
+        || osc.resize_proportion != nm.scroll_resize_proportion
+        || !osc.enclosing_growth.is_empty()
+    {
+        return None;
+    }
+    let cross_bound = Some(if meta.horizontal { osc.bound } else { osc.bound_w });
+    {
+        let v = m.recent_virtuals.peek(path)?;
+        if !v.indexed
+            || !v.nested
+            || v.horizontal != meta.horizontal
+            || v.grid_cols != 0
+            || v.scroll_path.as_str() != meta.scroll_path.as_ref()
+            || v.measured_env() != Some(env)
+            || norm_f32_bits(v.last_measured_viewport) != nm.viewport_bits
+            || nm.rows.count != v.keys.len()
+            || v.has_unhydrated_prefix()
+            || v.is_restored_pending()
+            || v.has_deferred_overscan_fill()
+            || v.reveal_selected_enabled
+            || v.sticky_headers.is_some()
+            || v.set_pos.is_some()
+            || v.row_labels.is_some()
+            || v.eager_set_items.is_some()
+            || v.reveal_selected.is_some()
+            || (v.fill_mode() == crate::el::VirtualFill::Lazy && meta.deferred_row_range.is_some())
+            || !v.nested_heights_hold(
+                env,
+                Some(f32::from_bits(nm.committed_cross_bits)),
+                cross_bound,
+                false,
+            )
+            || (v.keys_version.is_none() && !nm.rows.all_keys_match(m.app.states_ref(), &v.keys))
+            || has_offscreen_focus(v, path, m.focused)
+        {
+            return None;
+        }
+    }
+    let (lru_idx, mut entry) = m.recent_virtuals.take_raw(path)?;
+    let layout_gen = entry.list.layout_gen;
+    let snap = {
+        let v = &entry.list;
+        NestedSnapshot {
+            path: String::new(),
+            indices: None,
+            raw_offset: outer.raw_offset,
+            held: outer.held,
+            passed: v.passed(),
+            range: v.range.clone(),
+            col_range: v.col_range.clone(),
+            pad_left_grid: v.pad_left_grid,
+            pad_right_grid: v.pad_right_grid,
+            before: v.before,
+            after: v.after,
+            before_f64: v.before_f64,
+            after_f64: v.after_f64,
+            layout_origin: v.layout_origin,
+            tail_omitted: v.tail_omitted,
+            pinned_headers: v.pinned_headers.clone(),
+            overscan_fill: v.overscan_fill(),
+            anchor: v.anchor.clone(),
+            anchor_offset: v.anchor_offset,
+        }
+    };
+    let ok = {
+        let v = &mut entry.list;
+        v.viewport = f32::from_bits(nm.viewport_bits);
+        v.viewport_end_inset = f32::from_bits(nm.viewport_end_inset_bits);
+        v.top = meta.top;
+        v.tail = nm.tail;
+        v.sole_scroll_child = nm.sole_scroll_child;
+        v.visible_inset = nm.visible_inset;
+        let (list_offset, list_pinned) = v.locate(outer.raw_offset, outer.held);
+        v.select_with(list_offset, list_pinned, crate::el::virtual_list::SelectBudget::None, m.committing);
+        v.anchor = None;
+        v.anchor_offset = None;
+        if let Some(motion) = m.motion {
+            motion.launches().mount_destinations(path, v);
+        }
+        let exact_match = crate::el::virtual_list::Mounted::of(v) == meta.mounted
+            && !v.has_deferred_overscan_fill();
+        let deferred_match = !exact_match
+            && try_match_deferred_parked(
+                v, meta, list_offset, list_pinned, outer.held, &snap.range, force_all, false, tx,
+            )
+            && {
+                if let Some(motion) = m.motion {
+                    motion.launches().mount_destinations(path, v);
+                }
+                crate::el::virtual_list::Mounted::of(v) == meta.mounted
+            };
+        (exact_match || deferred_match)
+            && v.mounted_indices()
+                .map(|i| v.keys[i].as_str())
+                .eq(meta.mounted_keys.iter().map(AsRef::as_ref))
+            && !has_offscreen_focus(v, path, m.focused)
+    };
+    if !ok {
+        restore_parked_nested_entry(m, lru_idx, entry, snap, layout_gen);
+        return None;
+    }
+    Some(ParkedNestedProbe {
+        lru_idx,
+        entry,
+        snap,
+        layout_gen,
+        meta_idx,
+        rows: std::rc::Rc::clone(&nm.rows),
+        skip_eager_selection: nm.skip_eager_selection,
+    })
 }
 
 fn finalize_parked_probes(
     m: &mut super::Measurement<'_>,
     probes: Vec<ParkedProbe>,
+    nested: Vec<ParkedNestedProbe>,
     metas: &[crate::runtime::memo_reuse::ParkedVirtualMeta],
+    env: crate::el::virtual_list::VirtualParkEnv,
 ) {
     let commits = m.commits;
     let mut tags = Vec::new();
@@ -879,6 +1082,25 @@ fn finalize_parked_probes(
                 top: meta.top,
             }));
         }
+    }
+    for np in nested {
+        let meta = &metas[np.meta_idx];
+        let path = np.entry.path.into_string();
+        let mut v = np.entry.list;
+        v.mark_restored(meta.horizontal, env);
+        v.mounted = Some(meta.mounted.clone());
+        v.row_reads = meta.row_reads.clone();
+        v.selection.scope = meta.selection_scope.clone();
+        v.selection.skip_eager_selection = np.skip_eager_selection;
+        v.selection.pins.set_source(crate::runtime::selectable::virtual_selection::Source::Rebuild(np.rows));
+        v.anchor = None;
+        v.anchor_offset = None;
+        v.replay_heights_reads();
+        v.row_reads.replay();
+        let quiet: Vec<bool> = v.mounted_indices().map(|i| v.mounts_quietly(i, commits)).collect();
+        tags.extend(v.mounted_indices().map(|i| crate::memo::virtual_row_tag(&path, &v.keys[i])));
+        m.kept_lists.push((path.clone(), quiet));
+        m.virtuals.insert(path, v);
     }
     crate::memo::keep_rows(tags.into_iter());
 }
@@ -903,12 +1125,41 @@ fn parked_keep_eligible(m: &super::Measurement<'_>, path: &str, tx: &super::Tx, 
     if metas.iter().any(|meta| meta.measured_env != env) { return false; }
     let mut lists = Vec::new();
     if !super::windowed_lists(el, path, scroll, bounds_xy, group, parent_flow, &mut lists)
-        || lists.len() != metas.len()
+        || metas.len() < lists.len()
         || lists.iter().any(|(p, ..)| m.windowed.contains_key(p))
     {
         return false;
     }
+    let mut nested_indices = Vec::new();
+    if metas.len() > lists.len() {
+        for (mi, meta) in metas.iter().enumerate() {
+            if lists.iter().any(|(lp, ..)| lp == meta.path.as_ref()) {
+                continue;
+            }
+            let Some(owner) = lists
+                .iter()
+                .enumerate()
+                .filter(|(_, (lp, ..))| is_descendant_path(meta.path.as_ref(), lp))
+                .max_by_key(|(_, (lp, ..))| lp.len())
+                .map(|(i, _)| i)
+            else {
+                return false;
+            };
+            nested_indices.push((mi, owner));
+        }
+        if nested_indices.len() + lists.len() != metas.len() {
+            return false;
+        }
+        if nested_indices.len() > 1 {
+            rune_core::sort::small_sort_unstable_by(&mut nested_indices, |a, b| {
+                let (pa, pb) = (metas[a.0].path.as_ref(), metas[b.0].path.as_ref());
+                pa.len().cmp(&pb.len()).then_with(|| pa.cmp(pb)).is_lt()
+            });
+        }
+    }
+    let has_nested = !nested_indices.is_empty();
     let mut probes = Vec::with_capacity(lists.len());
+    let mut outer_ctx = Vec::with_capacity(if has_nested { lists.len() } else { 0 });
     for (list_path, list_el, list_scroll, list_bound_w, list_group, list_flow) in lists {
         let Some(estimate) = list_el.cold.virtual_estimate else {
             rollback_parked_probes(m, probes);
@@ -919,7 +1170,10 @@ fn parked_keep_eligible(m: &super::Measurement<'_>, path: &str, tx: &super::Tx, 
             return false;
         };
         match probe_parked_list(m, list_el, &list_path, estimate, list_scroll.as_ref(), list_bound_w, list_group.as_deref(), tx, force_all, list_flow, &metas[meta_idx], meta_idx) {
-            Ok(probe) => probes.push(probe),
+            Ok(probe) => {
+                probes.push(probe);
+                if has_nested { outer_ctx.push((list_scroll, list_group)); }
+            }
             Err(maybe_w) => {
                 if let Some(w) = maybe_w { m.windowed.insert(list_path, w); }
                 rollback_parked_probes(m, probes);
@@ -927,11 +1181,24 @@ fn parked_keep_eligible(m: &super::Measurement<'_>, path: &str, tx: &super::Tx, 
             }
         }
     }
-    if probes.len() > 1 && probes.iter().any(|p| p.seed_scroll.is_some()) {
+    if (probes.len() > 1 || has_nested) && probes.iter().any(|p| p.seed_scroll.is_some()) {
         rollback_parked_probes(m, probes);
         return false;
     }
-    finalize_parked_probes(m, probes, &metas);
+    let mut nested_probes = Vec::with_capacity(nested_indices.len());
+    for (mi, owner) in nested_indices {
+        let (ref osc, ref og) = outer_ctx[owner];
+        let Some(np) = probe_parked_nested(
+            m, &metas[mi], mi, &probes[owner], &metas[probes[owner].meta_idx],
+            osc.as_ref(), og.as_deref(), env, tx, force_all,
+        ) else {
+            rollback_parked_nested(m, nested_probes);
+            rollback_parked_probes(m, probes);
+            return false;
+        };
+        nested_probes.push(np);
+    }
+    finalize_parked_probes(m, probes, nested_probes, &metas, env);
     true
 }
 
@@ -945,11 +1212,37 @@ fn parked_keep_eligible(m: &super::Measurement<'_>, path: &str, tx: &super::Tx, 
     if !parked_keep_eligible(m, path, tx, in_secure) { return false; }
     let Some(metas) = m.memo_reuse.parked.virtuals_for(crate::runtime::memo_reuse::ParkedKey::List(rows_id.get())) else { return false; };
     let env = park_env(m);
-    if metas.len() != 1 || metas[0].path.as_ref() != path || metas[0].measured_env != env { return false; }
+    if metas.iter().any(|meta| meta.measured_env != env) { return false; }
+    let Some(outer_mi) = metas.iter().position(|meta| meta.path.as_ref() == path) else { return false; };
+    let mut nested_indices = Vec::new();
+    if metas.len() > 1 {
+        for (mi, meta) in metas.iter().enumerate() {
+            if mi == outer_mi { continue; }
+            if !is_descendant_path(meta.path.as_ref(), path) { return false; }
+            nested_indices.push(mi);
+        }
+        if nested_indices.len() > 1 {
+            rune_core::sort::small_sort_unstable_by(&mut nested_indices, |&a, &b| {
+                let (pa, pb) = (metas[a].path.as_ref(), metas[b].path.as_ref());
+                pa.len().cmp(&pb.len()).then_with(|| pa.cmp(pb)).is_lt()
+            });
+        }
+    }
     let list_group = if el.flags.has(crate::el::ElFlags::SELECTION_GROUP) { Some(path) } else { group };
-    match probe_parked_list(m, el, path, estimate, scroll, el_bound_w, list_group, tx, force_all, flow, &metas[0], 0) {
+    match probe_parked_list(m, el, path, estimate, scroll, el_bound_w, list_group, tx, force_all, flow, &metas[outer_mi], outer_mi) {
         Ok(probe) => {
-            finalize_parked_probes(m, vec![probe], &metas);
+            let mut nested_probes = Vec::with_capacity(nested_indices.len());
+            for mi in nested_indices {
+                let Some(np) = probe_parked_nested(
+                    m, &metas[mi], mi, &probe, &metas[outer_mi], scroll, list_group, env, tx, force_all,
+                ) else {
+                    rollback_parked_nested(m, nested_probes);
+                    rollback_parked_probes(m, vec![probe]);
+                    return false;
+                };
+                nested_probes.push(np);
+            }
+            finalize_parked_probes(m, vec![probe], nested_probes, &metas, env);
             el.cold_mut().virtual_flat = crate::el::VirtualFlat::Reuse(rows_id);
             true
         }

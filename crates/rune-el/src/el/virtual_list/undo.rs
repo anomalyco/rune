@@ -129,6 +129,7 @@ impl VirtualListUndo {
     selection: PinnedSelection,
     selected_row: Option<RowKey>,
     reveal_selected: Option<RowKey>,
+    reveal_selected_enabled: bool,
     scroll_path: String,
     viewport: f32,
     viewport_end_inset: f32,
@@ -218,6 +219,7 @@ impl VirtualListDelta {
             selection: v.selection.clone(),
             selected_row: v.selected_row.clone(),
             reveal_selected: v.reveal_selected.clone(),
+            reveal_selected_enabled: v.reveal_selected_enabled,
             scroll_path: v.scroll_path.clone(),
             viewport: v.viewport,
             viewport_end_inset: v.viewport_end_inset,
@@ -375,6 +377,7 @@ impl VirtualListDelta {
         v.selection = self.selection;
         v.selected_row = self.selected_row;
         v.reveal_selected = self.reveal_selected;
+        v.reveal_selected_enabled = self.reveal_selected_enabled;
         v.scroll_path = self.scroll_path;
         v.viewport = self.viewport;
         v.viewport_end_inset = self.viewport_end_inset;

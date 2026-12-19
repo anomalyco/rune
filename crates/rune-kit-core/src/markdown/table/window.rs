@@ -577,20 +577,24 @@ impl Renderer<'_> {
         let est_snap = Rc::clone(&snap);
         let copy_snap = snap;
 
-        let mut vrows = col()
-            .key("vrows")
-            .w_full()
-            .role("rowgroup")
-            .transition(rune::Transition::none())
-            .growth(rune::GrowthSpec::default())
-            .exact_rows()
-            .virtual_selection_skip_eager(true)
-            .virtual_rows_erased_key_with(
-                row_count,
-                uniform_est,
-                move |_, i, emit| with_table_row_key(card, i, emit),
-                move |_, i| build_snap.build_row(i),
-            )
+        // Capture `RowSource::tracked = true` even inside a plain `rune::memo`; see `blocks/window.rs`.
+        let mut vrows = {
+            let _tracked = rune_core::tracked::ReadScope::new();
+            col()
+                .key("vrows")
+                .w_full()
+                .role("rowgroup")
+                .transition(rune::Transition::none())
+                .growth(rune::GrowthSpec::default())
+                .exact_rows()
+                .virtual_selection_skip_eager(true)
+                .virtual_rows_erased_key_with(
+                    row_count,
+                    uniform_est,
+                    move |_, i, emit| with_table_row_key(card, i, emit),
+                    move |_, i| build_snap.build_row(i),
+                )
+        }
             .virtual_rows_version(prefix_ver)
             .virtual_rows_prefix_version(prefix_ver)
             .virtual_rows_append_only()

@@ -6,6 +6,14 @@
 use super::*;
 
 #[inline]
+#[doc(hidden)] pub fn is_descendant_path(candidate: &str, ancestor: &str) -> bool {
+    !ancestor.is_empty()
+        && candidate.len() > ancestor.len()
+        && candidate.starts_with(ancestor)
+        && candidate.as_bytes()[ancestor.len()] == b'/'
+}
+
+#[inline]
 #[doc(hidden)] pub fn attach_taffy_children(n: &Node) -> bool {
     n.text().is_none_or(|t| {
         t.cold.inline_boxes.is_empty()
