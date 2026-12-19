@@ -679,7 +679,11 @@ impl RuntimeCore {
             });
         }
         self.track_focused_rows();
-        if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) { self.sync_arena_gauges(); self.commit.sync_scene_gauge(&self.scene); }
+        if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) {
+            self.sync_arena_gauges();
+            self.commit.sync_scene_gauge(&self.scene);
+            if self.commit.commits > 1 { crate::el::pool::trim_pool_to_live_hint(self.tree.nodes.len()); }
+        }
         #[cfg(debug_assertions)]
         if COMMITS.get() % 16 == 1 { self.a11y_warn_nameless(); }
         if !pruned { self.prune_text_selection(); }
