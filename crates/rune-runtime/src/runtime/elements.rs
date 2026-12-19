@@ -193,7 +193,7 @@ impl RuntimeCore {
         let sem_view = self.semantic_view();
         let mut elements: Vec<ElementInfo> =
             crate::runtime::semantic::hooks::with_accessible_name_lookup(sem_view, |accessible_name| {
-                let mut build = |i: usize| {
+                let build = |i: usize| {
                         let n = self.tree.node(i);
                         let p = self.scene.presented(n.id)?;
                         let exiting = self.subtree_exiting(i);

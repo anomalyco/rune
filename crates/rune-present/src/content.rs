@@ -383,7 +383,7 @@ pub fn hash_and_scan_retained_content(
     let mut mask = 0u32;
     for inst in instances {
         mix_instance_words(&mut h, inst);
-        if inst.params[1] == rune_paint::KIND_GLYPH {
+        if inst.kind() == Some(rune_paint::Kind::Glyph) {
             mask |= 1u32 << (inst.params[2].max(0.0) as u32).min(31);
         }
     }
@@ -396,7 +396,7 @@ pub fn glyph_pages_mask(instances: &[Instance]) -> u32 {
     let mut mask = 0u32;
     for inst in instances
         .iter()
-        .filter(|i| i.params[1] == rune_paint::KIND_GLYPH)
+        .filter(|i| i.kind() == Some(rune_paint::Kind::Glyph))
     {
         mask |= 1u32 << (inst.params[2].max(0.0) as u32).min(31);
     }
@@ -408,4 +408,34 @@ pub fn glyph_pages_mask(instances: &[Instance]) -> u32 {
 pub fn instances_bytes_eq(a: &[Instance], b: &[Instance]) -> bool {
     a.len() == b.len()
         && bytemuck::cast_slice::<Instance, u8>(a) == bytemuck::cast_slice::<Instance, u8>(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use rune_paint::{Instance, KIND_GLYPH, KIND_RECT, NO_CLIP};
+
+    use super::{PresentRect, Vec2, glyph_pages_mask, hash_and_scan_retained_content};
+
+    #[test]
+    fn glyph_pages_mask_decodes_spatial_tagged_glyphs() {
+        let tagged = Instance {
+            params: [0.0, KIND_GLYPH, 7.0, 1.0],
+            clip: NO_CLIP,
+            ..bytemuck::Zeroable::zeroed()
+        }
+        .with_spatial_id(3);
+        let rect = Instance {
+            params: [0.0, KIND_RECT, 2.0, 0.0],
+            clip: NO_CLIP,
+            ..bytemuck::Zeroable::zeroed()
+        }
+        .with_spatial_id(3);
+        let instances = [tagged, rect];
+        let r = PresentRect::new(0.0, 0.0, 100.0, 100.0);
+        assert_eq!(glyph_pages_mask(&instances), 1 << 7);
+        assert_eq!(
+            hash_and_scan_retained_content(1.0, r, r, Vec2::ZERO, &instances, &[], None).1,
+            1 << 7
+        );
+    }
 }

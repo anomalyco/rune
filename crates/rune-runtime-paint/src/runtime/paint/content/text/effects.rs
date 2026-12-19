@@ -32,6 +32,11 @@ use crate::runtime::paint::PaintSlotExt;
 ) {
     let Some(cold) = ep.spec.cold.get() else { return };
     let (s, srgb, o, raster, clip, fade) = (leaf.s, leaf.srgb, leaf.o, leaf.raster, leaf.clip, leaf.fade);
+    let cycles_open = paint.keep.or_init().cycles.open.is_some();
+    let cull_clip = glyph_cull_clip(clip, leaf.shown, leaf.shown_x, paint.spatial.has_open(), cycles_open);
+    if !cycles_open && (cull_clip[2] <= cull_clip[0] || cull_clip[3] <= cull_clip[1]) {
+        return;
+    }
     let stroke = cold.text_stroke.filter(|st| st.width > 0.0 && st.color.a > 0.0);
     let stroke_px = stroke.map_or(0.0, |st| st.width * s * raster);
     let bytes = ep.reveal.is_some();
@@ -52,6 +57,7 @@ use crate::runtime::paint::PaintSlotExt;
             zoom,
             bytes,
             clip,
+            cull_clip,
             fade,
             text,
             paint,
@@ -73,6 +79,7 @@ use crate::runtime::paint::PaintSlotExt;
             zoom,
             bytes,
             clip,
+            cull_clip,
             fade,
             text,
             paint,
@@ -95,6 +102,7 @@ fn emit_effect_pass(
     zoom: f32,
     bytes: bool,
     clip: [f32; 4],
+    cull_clip: [f32; 4],
     fade: [f32; 4],
     text: &mut TextSystem,
     paint: &mut paint_state::PaintState,
@@ -125,7 +133,7 @@ fn emit_effect_pass(
             std::array::from_fn(|k| ep.origin[k] + (q.rect[k] - ep.r_origin[k]) * zoom)
         };
         let (x1, y1) = (x0 + q.rect[2] * zoom, y0 + q.rect[3] * zoom);
-        let out = y0 > clip[3] || y1 < clip[1] || x0 > clip[2] || x1 < clip[0];
+        let out = y0 > cull_clip[3] || y1 < cull_clip[1] || x0 > cull_clip[2] || x1 < cull_clip[0];
         paint.keep.or_insert().cycles.glyph([x0, y0, x1, y1], !out);
         if out {
             continue;
