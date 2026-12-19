@@ -494,10 +494,13 @@ impl RuntimeCore {
         // is temporarily swapped in so focus/keymap callbacks never read stale modal indices.
         let before_swap_gen = self.tree.nodes_gen();
         let saved_modal_scope = self.kbd.modal_scope.take();
+        let saved_topo = self.tree.take_topo_for_swap();
         std::mem::swap(&mut self.tree.nodes, nodes);
         std::mem::swap(&mut self.tree.local_overrides, new_overrides);
         std::mem::swap(&mut self.tree.root_origins, new_origins);
         self.nodes_replaced();
+        let swapped_len = self.tree.nodes.len();
+        self.tree.sync_topo_with_present(swapped_len);
         let mut changed = self.set_focus_entry_with_inputs(app, next, keyboard, focus_machine::FocusPass::SyncAll { keep_entry }, select_all, Some(&new_inputs));
         if let Some(link) = target_link {
             match link {
@@ -516,6 +519,7 @@ impl RuntimeCore {
         std::mem::swap(&mut self.tree.nodes, nodes);
         std::mem::swap(&mut self.tree.local_overrides, new_overrides);
         std::mem::swap(&mut self.tree.root_origins, new_origins);
+        self.tree.restore_topo_after_swap(saved_topo);
         self.kbd.modal_scope = saved_modal_scope;
         self.tree.built = was_built;
         self.nodes_replaced();
