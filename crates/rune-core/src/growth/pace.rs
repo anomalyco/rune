@@ -218,7 +218,6 @@ impl GrowTrack {
         if target < aim || self.h > aim {
             return false;
         }
-        self.target = target;
         let lift_anchor = if let Some(base_start) = self.stage_lift_start {
             Some(if self.h < base_start && lift <= 1.0 / 64.0 {
                 (base_start.min(aim), 0.0)
@@ -230,17 +229,28 @@ impl GrowTrack {
         } else {
             None
         };
-        if let Some((lift_start, start_lift)) = lift_anchor {
+        let next_lift = if let Some((lift_start, start_lift)) = lift_anchor {
             let end = (target - aim).max(0.0);
             let lift_d = aim - lift_start;
-            self.lift = if end <= 1e-4 && start_lift <= 1e-4 {
-                Lift::None
+            if end <= 1e-4 && start_lift <= 1e-4 {
+                Some(Lift::None)
             } else if lift_d > 1e-4 {
                 let next_b = (end - start_lift) / lift_d;
-                Lift::Easing { a: start_lift - next_b * lift_start, b: next_b }
+                Some(Lift::Easing { a: start_lift - next_b * lift_start, b: next_b })
+            } else if (end - start_lift).abs() <= 1e-4 {
+                Some(Lift::Easing { a: end, b: 0.0 })
             } else {
-                Lift::Easing { a: end, b: 0.0 }
-            };
+                // Zero-length ramp (e.g. an opening that fit entirely inside `spare`, so
+                // `lift_start == aim`, or `h == aim`): release the stage before mutating `target`
+                // so `retarget` activates streaming without jumping `lift` from `start_lift` to `end`.
+                return false;
+            }
+        } else {
+            None
+        };
+        self.target = target;
+        if let Some(lift_expr) = next_lift {
+            self.lift = lift_expr;
             self.lift_cap = None;
         }
         true

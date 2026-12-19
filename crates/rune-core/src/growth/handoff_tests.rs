@@ -413,3 +413,25 @@ fn set_stage_free_reinterpolates_non_converging_lift_to_target() {
     bad.set_stage_free();
     assert_eq!(bad.lift, Lift::None);
 }
+
+#[test]
+fn spare_only_opening_growing_past_aim_releases_stage_without_lift_jump() {
+    let mut g = GrowTrack::settled(28.0);
+    g.set_kind(false, false, Some((FoldGlide::new(0.20), 900.0)));
+    g.retarget(400.0);
+    g.ride_up_within(400.0 - 28.0, 320.0, 560.0);
+    assert_eq!(g.stage, Stage::RideTo(400.0));
+    assert_eq!(g.stage_lift_start, Some(400.0));
+
+    g.set_exact_h(200.0);
+    assert_eq!(g.lift(), 0.0);
+    g.set_kind(true, false, None);
+    assert_eq!(g.stage, Stage::RideTo(400.0));
+
+    g.retarget(2500.0);
+    assert_eq!(g.stage, Stage::Free);
+    assert_eq!(g.stage_lift_start, None);
+    assert!(g.lift() <= 1e-4, "lift must not jump on zero-length ramp: {}", g.lift());
+    assert!(g.paced());
+    assert_eq!(g.target, 2500.0);
+}
