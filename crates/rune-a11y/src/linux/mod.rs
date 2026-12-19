@@ -7,6 +7,7 @@ mod adapter;
 mod bus;
 mod collection;
 mod context;
+mod handler;
 mod hypertext;
 mod interfaces;
 mod node;

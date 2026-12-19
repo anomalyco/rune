@@ -1,10 +1,12 @@
-//! Queued macOS `NSAccessibility` notifications and [`EventGenerator`] change handler.
+//! Queued macOS `NSAccessibility` notifications, [`MacEventDiff`], and [`EventGenerator`].
 
 #![allow(unsafe_code)]
 
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use rune_core::SmallBuf;
+use rune_core::fx::FxHashSet;
 use rune_objc::app_kit::{
     NSAccessibilityAnnouncementKey, NSAccessibilityAnnouncementRequestedNotification,
     NSAccessibilityFocusedUIElementChangedNotification, NSAccessibilityPostNotification,
@@ -16,7 +18,6 @@ use rune_objc::app_kit::{
 };
 use rune_objc::foundation::{NSMutableDictionary, NSNumber};
 use rune_objc::{AnyObject, NSString};
-use rune_core::fx::FxHashSet;
 
 use crate::long_text::long_text;
 use crate::{
@@ -30,10 +31,41 @@ use super::text_change::{
     TextSelectionChange, build_text_selection_user_info, derive_text_selection_change,
 };
 
+/// `Send`able discriminant for immutable AppKit `NSAccessibility` notification name statics.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MacNotificationKind {
+    FocusedUIElementChanged = 0,
+    ValueChanged = 1,
+    TitleChanged = 2,
+    SelectedRowsChanged = 3,
+    RowExpanded = 4,
+    RowCollapsed = 5,
+}
+
+impl MacNotificationKind {
+    #[inline]
+    pub(crate) fn as_ns_notification(self) -> *const AnyObject {
+        // SAFETY: every variant resolves to an immutable AppKit `NSString *` static.
+        unsafe {
+            match self {
+                Self::FocusedUIElementChanged => {
+                    NSAccessibilityFocusedUIElementChangedNotification
+                }
+                Self::ValueChanged => NSAccessibilityValueChangedNotification,
+                Self::TitleChanged => NSAccessibilityTitleChangedNotification,
+                Self::SelectedRowsChanged => NSAccessibilitySelectedRowsChangedNotification,
+                Self::RowExpanded => NSAccessibilityRowExpandedNotification,
+                Self::RowCollapsed => NSAccessibilityRowCollapsedNotification,
+            }
+        }
+    }
+}
+
 pub(crate) enum QueuedEvent {
     Generic {
         node_id: NodeId,
-        notification: *const AnyObject,
+        notification: MacNotificationKind,
     },
     TextSelectionChanged {
         node_id: NodeId,
@@ -45,6 +77,10 @@ pub(crate) enum QueuedEvent {
         priority: NSAccessibilityPriorityLevel,
     },
 }
+
+/// `Send`able macOS `NSAccessibility` notification descriptor emitted off the main thread by
+/// [`MacEventDiff`] and wrapped into [`QueuedEvents`] on the main thread for posting.
+pub struct MacEventSpec(pub(crate) QueuedEvent);
 
 impl QueuedEvent {
     fn live_region_announcement(text: String, live: Live) -> Self {
@@ -60,11 +96,17 @@ impl QueuedEvent {
 
     fn raise(self, context: &Rc<Context>) {
         match self {
-            Self::Generic { node_id, notification } => {
+            Self::Generic {
+                node_id,
+                notification,
+            } => {
                 let platform_node = context.get_or_create_platform_node(node_id);
                 // SAFETY: called on the main thread with a valid `PlatformNode` and AppKit static.
                 unsafe {
-                    NSAccessibilityPostNotification(platform_node.as_objc_ptr(), notification);
+                    NSAccessibilityPostNotification(
+                        platform_node.as_objc_ptr(),
+                        notification.as_ns_notification(),
+                    );
                 }
             }
             Self::TextSelectionChanged { node_id, change } => {
@@ -126,7 +168,11 @@ pub struct QueuedEvents {
 
 impl QueuedEvents {
     pub(crate) fn new(context: Rc<Context>, events: Vec<QueuedEvent>) -> Self {
-        Self { context, events, retired: None }
+        Self {
+            context,
+            events,
+            retired: None,
+        }
     }
 
     pub(crate) fn with_retired(
@@ -134,7 +180,11 @@ impl QueuedEvents {
         events: Vec<QueuedEvent>,
         retired: super::adapter::DeactivatedContext,
     ) -> Self {
-        Self { context, events, retired: Some(retired) }
+        Self {
+            context,
+            events,
+            retired: Some(retired),
+        }
     }
 
     #[cfg(test)]
@@ -155,30 +205,57 @@ impl QueuedEvents {
 pub(crate) fn focus_event(node_id: NodeId) -> QueuedEvent {
     QueuedEvent::Generic {
         node_id,
-        // SAFETY: immutable AppKit notification name static.
-        notification: unsafe { NSAccessibilityFocusedUIElementChangedNotification },
+        notification: MacNotificationKind::FocusedUIElementChanged,
     }
 }
 
-pub(crate) struct EventGenerator {
-    context: Rc<Context>,
-    events: Vec<QueuedEvent>,
+/// `Send`able [`BridgeChangeHandler`] that collects [`MacEventSpec`] notifications on a worker
+/// thread without holding `Rc<Context>` or calling AppKit.
+#[derive(Default)]
+pub struct MacEventDiff {
+    /// Prepended events stored in push order (popped LIFO to match `Vec::insert(0, _)`).
+    front: SmallBuf<QueuedEvent, 2>,
+    events: SmallBuf<QueuedEvent, 4>,
     text_changed: FxHashSet<NodeId>,
     selected_rows_changed: FxHashSet<NodeId>,
 }
 
-impl EventGenerator {
-    pub(crate) fn new(context: Rc<Context>) -> Self {
-        Self {
-            context,
-            events: Vec::new(),
-            text_changed: FxHashSet::default(),
-            selected_rows_changed: FxHashSet::default(),
-        }
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<MacNotificationKind>();
+    assert_send::<MacEventSpec>();
+    assert_send::<MacEventDiff>();
+};
+
+impl MacEventDiff {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    pub(crate) fn into_result(self) -> QueuedEvents {
-        QueuedEvents::new(self.context, self.events)
+    /// Consumes the collected diff into an inline-buffered `SmallBuf<MacEventSpec, 4>` ready to
+    /// queue for main-thread delivery.
+    pub fn into_specs(mut self) -> SmallBuf<MacEventSpec, 4> {
+        let mut out = SmallBuf::new();
+        while let Some(ev) = self.front.pop() {
+            out.push(MacEventSpec(ev));
+        }
+        for ev in self.events {
+            out.push(MacEventSpec(ev));
+        }
+        out
+    }
+
+    pub(crate) fn into_vec(mut self) -> Vec<QueuedEvent> {
+        if self.front.is_empty() {
+            return self.events.into_vec();
+        }
+        let mut out = Vec::with_capacity(self.front.len() + self.events.len());
+        while let Some(ev) = self.front.pop() {
+            out.push(ev);
+        }
+        out.extend(self.events);
+        out
     }
 
     fn remove_subtree(&mut self, node: &NodeRef<'_>) {
@@ -200,14 +277,10 @@ impl EventGenerator {
         if !self.text_changed.insert(id) {
             return;
         }
-        self.events.insert(
-            0,
-            QueuedEvent::Generic {
-                node_id: id,
-                // SAFETY: immutable AppKit notification name static.
-                notification: unsafe { NSAccessibilityValueChangedNotification },
-            },
-        );
+        self.front.push(QueuedEvent::Generic {
+            node_id: id,
+            notification: MacNotificationKind::ValueChanged,
+        });
     }
 
     fn insert_text_change_if_needed(&mut self, node: &NodeRef<'_>) {
@@ -226,8 +299,7 @@ impl EventGenerator {
         }
         self.events.push(QueuedEvent::Generic {
             node_id: id,
-            // SAFETY: immutable AppKit notification name static.
-            notification: unsafe { NSAccessibilitySelectedRowsChangedNotification },
+            notification: MacNotificationKind::SelectedRowsChanged,
         });
     }
 
@@ -241,7 +313,7 @@ impl EventGenerator {
     }
 }
 
-impl BridgeChangeHandler for EventGenerator {
+impl BridgeChangeHandler for MacEventDiff {
     fn node_added(&mut self, node: &NodeRef<'_>) {
         self.insert_text_change_if_needed(node);
         if filter(node) != FilterResult::Include {
@@ -258,7 +330,12 @@ impl BridgeChangeHandler for EventGenerator {
         }
     }
 
-    fn node_updated(&mut self, old_node: &NodeRef<'_>, new_node: &NodeRef<'_>, _flags: ChangeFlags) {
+    fn node_updated(
+        &mut self,
+        old_node: &NodeRef<'_>,
+        new_node: &NodeRef<'_>,
+        _flags: ChangeFlags,
+    ) {
         if old_node.raw_value() != new_node.raw_value() {
             self.insert_text_change_if_needed(new_node);
         }
@@ -281,19 +358,17 @@ impl BridgeChangeHandler for EventGenerator {
         if old_wrapper.title() != new_wrapper.title() {
             self.events.push(QueuedEvent::Generic {
                 node_id,
-                // SAFETY: immutable AppKit notification name static.
-                notification: unsafe { NSAccessibilityTitleChangedNotification },
+                notification: MacNotificationKind::TitleChanged,
             });
         }
         let new_value = new_wrapper.value();
         if old_wrapper.value() != new_value {
             let ev = QueuedEvent::Generic {
                 node_id,
-                // SAFETY: immutable AppKit notification name static.
-                notification: unsafe { NSAccessibilityValueChangedNotification },
+                notification: MacNotificationKind::ValueChanged,
             };
             if !new_node.is_focused() && new_value.is_some_and(|v| matches!(v, Value::Bool(_))) {
-                self.events.insert(0, ev);
+                self.front.push(ev);
             } else {
                 self.events.push(ev);
             }
@@ -316,8 +391,10 @@ impl BridgeChangeHandler for EventGenerator {
                 || new_node.live() != old_node.live()
                 || old_filter_result != FilterResult::Include)
         {
-            self.events
-                .push(QueuedEvent::live_region_announcement(new_label, new_node.live()));
+            self.events.push(QueuedEvent::live_region_announcement(
+                new_label,
+                new_node.live(),
+            ));
         }
         if new_node.is_selected() != old_node.is_selected()
             || (old_filter_result != FilterResult::Include && new_node.is_selected() == Some(true))
@@ -327,16 +404,17 @@ impl BridgeChangeHandler for EventGenerator {
         if old_filter_result == FilterResult::Include
             && matches!(new_node.role(), Role::TreeItem | Role::Row)
         {
-            match (old_node.data().is_expanded(), new_node.data().is_expanded()) {
+            match (
+                old_node.data().is_expanded(),
+                new_node.data().is_expanded(),
+            ) {
                 (Some(false), Some(true)) => self.events.push(QueuedEvent::Generic {
                     node_id,
-                    // SAFETY: immutable AppKit notification name static.
-                    notification: unsafe { NSAccessibilityRowExpandedNotification },
+                    notification: MacNotificationKind::RowExpanded,
                 }),
                 (Some(true), Some(false)) => self.events.push(QueuedEvent::Generic {
                     node_id,
-                    // SAFETY: immutable AppKit notification name static.
-                    notification: unsafe { NSAccessibilityRowCollapsedNotification },
+                    notification: MacNotificationKind::RowCollapsed,
                 }),
                 _ => {}
             }
@@ -357,6 +435,47 @@ impl BridgeChangeHandler for EventGenerator {
             self.enqueue_selected_rows_change_if_needed(node);
         }
         self.events.push(QueuedEvent::NodeDestroyed(node.id()));
+    }
+}
+
+pub(crate) struct EventGenerator {
+    context: Rc<Context>,
+    diff: MacEventDiff,
+}
+
+impl EventGenerator {
+    pub(crate) fn new(context: Rc<Context>) -> Self {
+        Self {
+            context,
+            diff: MacEventDiff::new(),
+        }
+    }
+
+    pub(crate) fn into_result(self) -> QueuedEvents {
+        QueuedEvents::new(self.context, self.diff.into_vec())
+    }
+}
+
+impl BridgeChangeHandler for EventGenerator {
+    fn node_added(&mut self, node: &NodeRef<'_>) {
+        self.diff.node_added(node);
+    }
+
+    fn node_updated(
+        &mut self,
+        old_node: &NodeRef<'_>,
+        new_node: &NodeRef<'_>,
+        flags: ChangeFlags,
+    ) {
+        self.diff.node_updated(old_node, new_node, flags);
+    }
+
+    fn focus_moved(&mut self, old_node: Option<&NodeRef<'_>>, new_node: Option<&NodeRef<'_>>) {
+        self.diff.focus_moved(old_node, new_node);
+    }
+
+    fn node_removed(&mut self, node: &NodeRef<'_>) {
+        self.diff.node_removed(node);
     }
 }
 

@@ -490,11 +490,12 @@ unsafe extern "system" fn simple_provider_options(
     this: *mut c_void,
     ret_val: *mut ProviderOptions,
 ) -> HResult {
-    // SAFETY: `com_out_ptr` validates `this` (live slot 0) and `ret_val` before calling the closure.
+    // SAFETY: `com_out_ptr` validates `this` (live slot 0) and `ret_val` before calling the closure;
+    // both `PlatformNodeCom` and `PlatformRangeCom` implement `AgileComServer` (FTM) over sync state.
     unsafe {
         com_out_ptr(this, ret_val, 0, || {
             (*base_from_slot::<PlatformNodeCom, 0>(this)).inner.upgrade_context().ok();
-            Ok(ProviderOptions_ServerSideProvider)
+            Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
         })
     }
 }
@@ -593,15 +594,15 @@ unsafe extern "system" fn simple_host_raw_element_provider(
     let body = || {
         // SAFETY: `this` is non-null slot 0 of a live `PlatformNodeCom`.
         let node = unsafe { &(*base_from_slot::<PlatformNodeCom, 0>(this)).inner };
-        node.with_tree_and_context(|tree, context| {
-            if !node.is_root(tree) {
-                return Ok(ptr::null_mut());
-            }
-            let mut out = ptr::null_mut();
-            // SAFETY: returns UIA's default HWND host provider for this live window.
-            HResult(unsafe { UiaHostProviderFromHwnd(context.hwnd.0, &mut out) }).ok()?;
-            Ok(out)
-        })
+        let Some(hwnd) =
+            node.with_tree_and_context(|tree, context| Ok(node.is_root(tree).then_some(context.hwnd.0)))?
+        else {
+            return Ok(ptr::null_mut());
+        };
+        let mut out = ptr::null_mut();
+        // SAFETY: returns UIA's default HWND host provider outside the `SharedA11yTree` read lock.
+        HResult(unsafe { UiaHostProviderFromHwnd(hwnd, &mut out) }).ok()?;
+        Ok(out)
     };
     // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
     unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }

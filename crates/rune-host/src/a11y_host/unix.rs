@@ -2,26 +2,21 @@
 //! bus once the desktop turns it on, with each surface as one of its windows. It needs no window
 //! handle, so layer-shell overlays have a tree too.
 
-use rune_a11y::Rect;
+use std::sync::{Arc, Mutex};
 
+use rune_a11y::Rect;
+use rune_runtime::a11y::batch::A11yCommitBatch;
+
+use super::worker::{QueuedBatch, UrgentA11yOp, WorkerTarget};
 use crate::a11y::{Actions, Activation, Deactivation};
 
-#[doc(hidden)] pub struct Adapter(rune_a11y::linux::Adapter);
-
-impl Adapter {
-    #[doc(hidden)] pub fn new(activation: Activation, actions: Actions, deactivation: Deactivation) -> Self {
-        #[cfg(feature = "dbus")]
-        status::watch(&activation.0);
-        Adapter(rune_a11y::linux::Adapter::new(
-            activation,
-            actions,
-            deactivation,
-        ))
-    }
-
+#[doc(hidden)] pub struct Adapter {
+    inner: Arc<Mutex<rune_a11y::linux::Adapter>>,
 }
 
-impl crate::a11y::tree::TreeCommitTarget for Adapter {
+struct LinuxCommit<'a>(&'a mut rune_a11y::linux::Adapter);
+
+impl crate::a11y::tree::TreeCommitTarget for LinuxCommit<'_> {
     fn commit_full(
         &mut self,
         shared: &mut rune_a11y::SharedA11yTree,
@@ -40,20 +35,125 @@ impl crate::a11y::tree::TreeCommitTarget for Adapter {
     }
 }
 
-impl Adapter {
+fn rect_from_xywh(r: [f64; 4]) -> Rect {
+    Rect {
+        x0: r[0],
+        y0: r[1],
+        x1: r[0] + r[2],
+        y1: r[1] + r[3],
+    }
+}
 
+/// Off-thread worker target executing Linux AT-SPI2 commits and pushing `Message`s into
+/// `WakeSender<Message>` after dropping `SharedA11yTree::write()` and `AdapterState` locks.
+pub(crate) struct UnixWorkerTarget {
+    inner: Arc<Mutex<rune_a11y::linux::Adapter>>,
+    tree: rune_a11y::SharedA11yTree,
+}
+
+impl WorkerTarget for UnixWorkerTarget {
+    type ThreadGuard = ();
+
+    fn enter_thread(&self) {}
+
+    fn apply_urgent(&mut self, op: UrgentA11yOp) {
+        match op {
+            UrgentA11yOp::HostFocus(focused) => {
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .update_window_focus_state(focused);
+            }
+            UrgentA11yOp::Bounds { outer, inner } => {
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .set_root_window_bounds(rect_from_xywh(outer), rect_from_xywh(inner));
+            }
+            UrgentA11yOp::FocusOnly { focus } => {
+                self.apply_batch(QueuedBatch {
+                    batch: A11yCommitBatch::FocusOnly { focus },
+                    host_focus: None,
+                    motion: false,
+                });
+            }
+            UrgentA11yOp::AnnounceOnly { focus, pass, print, announcer } => {
+                self.apply_batch(QueuedBatch {
+                    batch: A11yCommitBatch::AnnounceOnly { focus, pass, print, announcer },
+                    host_focus: None,
+                    motion: false,
+                });
+            }
+        }
+    }
+
+    fn apply_batch(&mut self, mut queued: QueuedBatch) {
+        queued.batch.expand_deferred();
+        let mut adapter = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut commit = LinuxCommit(&mut adapter);
+        let _ = queued.batch.commit_to_target(&mut self.tree, &mut commit, None);
+    }
+}
+
+impl Adapter {
+    #[doc(hidden)] pub fn new(activation: Activation, actions: Actions, deactivation: Deactivation) -> Self {
+        #[cfg(feature = "dbus")]
+        status::watch(&activation.0);
+        Adapter {
+            inner: Arc::new(Mutex::new(rune_a11y::linux::Adapter::new(
+                activation,
+                actions,
+                deactivation,
+            ))),
+        }
+    }
+
+    pub(crate) fn make_worker_target(&self) -> UnixWorkerTarget {
+        UnixWorkerTarget {
+            inner: Arc::clone(&self.inner),
+            tree: rune_a11y::SharedA11yTree::empty(),
+        }
+    }
+}
+
+impl crate::a11y::tree::TreeCommitTarget for Adapter {
+    fn commit_full(
+        &mut self,
+        shared: &mut rune_a11y::SharedA11yTree,
+        apply_reset: &mut dyn FnMut(&mut rune_a11y::A11yTree),
+        apply_diff: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+    ) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .commit_shared_full(shared, apply_reset, apply_diff);
+    }
+
+    fn commit_delta(
+        &mut self,
+        shared: &mut rune_a11y::SharedA11yTree,
+        apply: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+    ) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .commit_shared_delta(shared, apply);
+    }
+}
+
+impl Adapter {
     #[doc(hidden)] pub fn focus(&mut self, focused: bool) {
-        self.0.update_window_focus_state(focused);
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .update_window_focus_state(focused);
     }
 
     #[doc(hidden)] pub fn bounds(&mut self, outer: [f64; 4], inner: [f64; 4]) {
-        let rect = |r: [f64; 4]| Rect {
-            x0: r[0],
-            y0: r[1],
-            x1: r[0] + r[2],
-            y1: r[1] + r[3],
-        };
-        self.0.set_root_window_bounds(rect(outer), rect(inner));
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_root_window_bounds(rect_from_xywh(outer), rect_from_xywh(inner));
     }
 }
 

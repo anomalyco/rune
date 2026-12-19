@@ -18,6 +18,7 @@ mod active {
 
     #[cfg(any(test, feature = "test-helpers"))]
     use crate::runtime::semantic::hooks::SemanticActionFence;
+    use crate::a11y::batch::PreparedBatch;
     use crate::runtime::semantic::hooks::{
         self, BoundsMode, PacedTurn, SemanticActionRejection, SemanticRevision,
     };
@@ -491,6 +492,87 @@ mod active {
             } else {
                 false
             }
+        }
+
+        /// Extracts a `Send`able [`PreparedBatch`] without locking [`rune_a11y::SharedA11yTree`],
+        /// recording its monotonic revision before returning for asynchronous worker submission.
+        #[cfg_attr(
+            not(any(
+                any(test, feature = "test-helpers"),
+                all(
+                    feature = "accessibility",
+                    any(target_os = "windows", target_os = "macos", target_os = "linux")
+                )
+            )),
+            allow(dead_code)
+        )]
+        #[doc(hidden)]
+        #[allow(private_interfaces)]
+        pub fn prepare_batch(&mut self, rt: &mut RuntimeCore) -> Option<PreparedBatch> {
+            self.prepare_batch_with_bounds(rt, BoundsMode::Emit)
+        }
+
+        #[cfg_attr(
+            not(any(
+                any(test, feature = "test-helpers"),
+                all(
+                    feature = "accessibility",
+                    any(target_os = "windows", target_os = "macos", target_os = "linux")
+                )
+            )),
+            allow(dead_code)
+        )]
+        fn prepare_batch_with_bounds(
+            &mut self,
+            rt: &mut RuntimeCore,
+            bounds: BoundsMode,
+        ) -> Option<PreparedBatch> {
+            self.adopt(rt);
+            if self.has_pending_reset() {
+                return None;
+            }
+            let hooks = hooks::a11y();
+            let started = (hooks.log_enabled)().then(crate::time::now);
+            let mut record = |rev| self.record_published_revision(rev);
+            let prepared = (hooks.prepare_batch)(&mut rt.semantic_host(), bounds, &mut record)?;
+            if let Some(t) = started {
+                eprintln!(
+                    "rune: a11y prepare ({}) in {:.0} us",
+                    prepared.revision,
+                    t.elapsed().as_secs_f64() * 1e6
+                );
+            }
+            Some(prepared)
+        }
+
+        /// Paced variant of [`Self::prepare_batch`] for desktop hosts dispatching batches onto the
+        /// lazy off-thread `rune-a11y` worker without blocking on [`rune_a11y::SharedA11yTree`].
+        #[cfg_attr(
+            not(all(
+                feature = "accessibility",
+                any(target_os = "windows", target_os = "macos", target_os = "linux")
+            )),
+            allow(dead_code)
+        )]
+        #[doc(hidden)]
+        #[allow(private_interfaces)]
+        pub fn prepare_batch_paced(
+            &mut self,
+            rt: &mut RuntimeCore,
+            throttle: &mut throttle::State,
+            last_sync_dur: &mut Duration,
+            mut now_fn: impl FnMut() -> Instant,
+        ) -> Option<PreparedBatch> {
+            let interval = throttle::adaptive_interval(*last_sync_dur);
+            let sync_start = now_fn();
+            let bounds = self.should_sync_paced(rt, throttle, sync_start, interval)?;
+            let prepared = self.prepare_batch_with_bounds(rt, bounds)?;
+            let finished_at = now_fn();
+            *last_sync_dur = finished_at.saturating_duration_since(sync_start);
+            if bounds != BoundsMode::DeferInMotion {
+                throttle.record_sync_finished(finished_at);
+            }
+            Some(prepared)
         }
 
         #[cfg_attr(not(any(test, feature = "test-helpers")), allow(dead_code))]

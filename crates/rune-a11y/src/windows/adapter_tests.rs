@@ -575,7 +575,10 @@ fn root_only_probe_deactivates_at_2s_while_traversed_client_stays_active() {
     let root_froot: ComPtr<IRawElementProviderFragmentRoot> = root_simple.cast().unwrap();
     // SAFETY: calling our in-process COM provider methods directly in a unit test.
     unsafe {
-        let _ = test_client::provider_options(&root_simple).unwrap();
+        assert_eq!(
+            test_client::provider_options(&root_simple).unwrap(),
+            ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading,
+        );
         let _ = test_client::get_property_value(&root_simple, UIA_NamePropertyId).unwrap();
         drop(test_client::get_pattern_provider(&root_simple, UIA_WindowPatternId));
         drop(test_client::get_focus(&root_froot));

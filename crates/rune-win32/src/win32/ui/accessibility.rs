@@ -77,6 +77,7 @@ pub const OrientationType_None: OrientationType = 0i32;
 pub const OrientationType_Vertical: OrientationType = 2i32;
 pub const Polite: LiveSetting = 1i32;
 pub const ProviderOptions_ServerSideProvider: ProviderOptions = 2i32;
+pub const ProviderOptions_UseComThreading: ProviderOptions = 32i32;
 pub const RowOrColumnMajor_RowMajor: RowOrColumnMajor = 0i32;
 pub const ScrollAmount_LargeDecrement: ScrollAmount = 0i32;
 pub const ScrollAmount_LargeIncrement: ScrollAmount = 3i32;

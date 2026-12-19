@@ -60,8 +60,8 @@ fn notifications(ctx: &Rc<Context>, update: TreeUpdate) -> Vec<(NodeId, String)>
                 notification,
             } => {
                 let (local, _) = tree.locate_node(node_id)?;
-                // SAFETY: `notification` is a non-null AppKit `NSString *` static.
-                Some((local, unsafe { NSString::read_ptr(notification) }))
+                // SAFETY: `notification` maps to a non-null AppKit `NSString *` static.
+                Some((local, unsafe { NSString::read_ptr(notification.as_ns_notification()) }))
             }
             _ => None,
         })
