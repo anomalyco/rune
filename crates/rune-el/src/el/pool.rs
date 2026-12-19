@@ -645,7 +645,6 @@ fn alloc_text_spec_with<T>(
 
 /// Recycles a uniquely-owned, non-redacted `Rc<TextSpec>` dropped by `El` or `NodeColdSlot` under
 /// a single `EL_POOL` borrow + `sync_gauge()`, clearing all payloads strictly outside the borrow.
-#[inline]
 #[doc(hidden)] pub fn recycle_text_spec_rc(rc: Rc<TextSpec>) {
     let (mut rc, mut str_buf) = harvest_text_spec(rc);
     if rc.is_none() && str_buf.is_none() {
@@ -660,7 +659,6 @@ fn alloc_text_spec_with<T>(
 
 /// Allocates an `Rc<Handlers>` initialized to [`Handlers::EMPTY`], reusing a pooled allocation
 /// when available.
-#[inline]
 #[doc(hidden)] pub fn alloc_handlers_rc() -> Rc<Handlers> {
     if let Some(rc) = pop_pooled_rc(|p| p.handlers.pop()) {
         #[cfg(any(test, feature = "test-helpers"))]
@@ -675,7 +673,6 @@ fn alloc_text_spec_with<T>(
 
 /// Recycles a uniquely-owned `Rc<Handlers>` dropped by [`Cold<Handlers>`] under a single
 /// `EL_POOL` borrow, clearing closures and `Cold<HandlersRare>` strictly outside the borrow.
-#[inline]
 #[doc(hidden)] pub fn recycle_handlers_rc(mut rc: Rc<Handlers>) {
     let Some(handlers) = Rc::get_mut(&mut rc) else {
         return;

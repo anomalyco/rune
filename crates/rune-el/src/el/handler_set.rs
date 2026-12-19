@@ -643,12 +643,10 @@ impl Empty for Handlers {
 
     const RECYCLES: bool = true;
 
-    #[inline]
     fn alloc_cold_rc() -> std::rc::Rc<Self> {
         crate::el::pool::alloc_handlers_rc()
     }
 
-    #[inline]
     fn recycle_cold_rc(rc: std::rc::Rc<Self>) {
         crate::el::pool::recycle_handlers_rc(rc);
     }
@@ -669,7 +667,6 @@ fn trim_handlers_mid_pool() { trim_cold_rc_pool(&HANDLERS_MID_POOL); }
 fn clear_handlers_rare_pool() { clear_cold_rc_pool(&HANDLERS_RARE_POOL); }
 fn trim_handlers_rare_pool() { trim_cold_rc_pool(&HANDLERS_RARE_POOL); }
 
-#[inline]
 fn recycle_handler_tier<T: Empty>(mut rc: Rc<T>, pool: &'static std::thread::LocalKey<RefCell<ColdRcPool<T>>>, max: usize, clear: fn(), trim: fn()) {
     let Some(slot) = Rc::get_mut(&mut rc) else { return };
     // Reset strictly outside any TLS borrow so nested `Drop`s (and cascading tiers) never re-enter.
@@ -696,9 +693,7 @@ impl Empty for HandlersMid {
     };
 
     const RECYCLES: bool = true;
-    #[inline]
     fn alloc_cold_rc() -> Rc<Self> { pop_cold_rc(&HANDLERS_MID_POOL).unwrap_or_else(|| Rc::new(Self::EMPTY.clone())) }
-    #[inline]
     fn recycle_cold_rc(rc: Rc<Self>) { recycle_handler_tier(rc, &HANDLERS_MID_POOL, MAX_HANDLERS_MID_POOL_LEN, clear_handlers_mid_pool, trim_handlers_mid_pool); }
 }
 
@@ -781,9 +776,7 @@ impl Empty for HandlersRare {
     };
 
     const RECYCLES: bool = true;
-    #[inline]
     fn alloc_cold_rc() -> Rc<Self> { pop_cold_rc(&HANDLERS_RARE_POOL).unwrap_or_else(|| Rc::new(Self::EMPTY.clone())) }
-    #[inline]
     fn recycle_cold_rc(rc: Rc<Self>) { recycle_handler_tier(rc, &HANDLERS_RARE_POOL, MAX_HANDLERS_RARE_POOL_LEN, clear_handlers_rare_pool, trim_handlers_rare_pool); }
 }
 

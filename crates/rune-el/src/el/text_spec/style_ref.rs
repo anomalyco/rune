@@ -102,7 +102,6 @@ fn family_eq_fast(a: Family, b: Family) -> bool {
     }
 }
 
-#[inline]
 #[doc(hidden)] pub fn style_bits_eq(a: TextStyle, b: TextStyle) -> bool {
     // Exhaustive destructuring so adding a field to `TextStyle` fails to compile here instead of
     // silently aliasing distinct styles in the interner.

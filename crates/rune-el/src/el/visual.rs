@@ -160,7 +160,6 @@ pub struct Visual {
 }
 
 impl Visual {
-    #[inline]
     #[doc(hidden)] pub fn cold_mut(&mut self) -> &mut VisualCold {
         &mut self.cold
     }
