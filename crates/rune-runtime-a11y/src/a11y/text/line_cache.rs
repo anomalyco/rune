@@ -393,7 +393,7 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
     {
         return false;
     }
-    n.text_spec().is_some_and(|t| n.input.is_some() || t.selectable)
+    super::emits_text_runs(view, i)
 }
 
 /// Re-roots a [`text_uses_local_origin`] parent `node` at `(0, 0)` with
@@ -448,7 +448,7 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
     let Some(t) = n.text_spec() else {
         return 0;
     };
-    let runs = n.input.is_some() || t.selectable;
+    let runs = super::emits_text_runs(view, i);
     let has_links = !t.redacted && !t.cold.links.is_empty();
     let has_icons = !t.redacted
         && t.cold.pills.iter().any(|p| {

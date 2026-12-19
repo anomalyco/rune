@@ -105,6 +105,21 @@ impl std::ops::Deref for LocalLines {
 const FIELD_SELECTION: bool = cfg!(any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android"));
 
 
+/// Whether element `i` emits `Role::TextRun` children (and associated line-split wrappers).
+///
+/// Non-secure editable inputs always emit runs (unless routed through [`uses_long_field`]).
+/// Static selectable text emits runs only when `a11y_expand_static_text_runs` is enabled.
+#[inline]
+#[doc(hidden)] pub fn emits_text_runs(view: SemanticView<'_>, i: usize) -> bool {
+    let n = &view.nodes()[i];
+    if n.is_secure() || n.role() == "list-marker" {
+        return false;
+    }
+    n.text_spec().is_some_and(|spec| {
+        n.input.is_some() || (spec.selectable && view.a11y_expand_static_text_runs())
+    })
+}
+
 /// Node `i`'s text as AccessKit sees it: the lines of a field or selectable text, and the
 /// links and named inline icons of any text, pushed after it as its children.
 #[doc(hidden)] pub fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut Vec<(AkId, AkNode)>) {
@@ -116,7 +131,7 @@ const FIELD_SELECTION: bool = cfg!(any(target_os = "windows", target_os = "macos
     }
     let Some(spec) = n.text_spec() else { return };
     let me = out.len() - 1;
-    let runs = (n.input.is_some() || spec.selectable) && !n.is_secure();
+    let runs = emits_text_runs(view, i);
     let long_field = uses_long_field(view, i);
     let found = (!long_field && runs).then(|| node_lines_local(view, i)).flatten();
     let has_heading = spec.cold.blocks.iter().any(|b| b.is_heading());
@@ -705,7 +720,12 @@ fn node_lines_with<'a>(view: SemanticView<'a>, i: usize, local: bool) -> Option<
 /// mounted `Role::TextRun` children of its anchor and focus text nodes.
 #[doc(hidden)] pub fn caret_selection(view: SemanticView<'_>, host: usize) -> Option<TextSelection> {
     let (h, ai, a_byte, fi, f_byte) = view.caret_browse_endpoints()?;
-    if h != host || !node::in_tree(view, ai) || !node::in_tree(view, fi) {
+    if h != host
+        || !node::in_tree(view, ai)
+        || !node::in_tree(view, fi)
+        || !emits_text_runs(view, ai)
+        || !emits_text_runs(view, fi)
+    {
         return None;
     }
     let nodes = view.nodes();
