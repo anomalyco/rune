@@ -8,6 +8,17 @@ mod ime;
 #[cfg(target_os = "windows")]
 #[doc(hidden)] pub use ime::DeferredIme;
 
+/// Pure pre-check for dropping an acquired Windows DX12 drawable when the frame step is unchanged.
+#[cfg(any(test, target_os = "windows"))]
+#[inline]
+const fn post_step_unchanged_allowed(
+    dx12_ready: bool, frame_blocked: bool, ran_loop_step: bool,
+    has_pose: bool, pending_callbacks: bool, host_or_surface_busy: bool,
+) -> bool {
+    dx12_ready && !frame_blocked && !ran_loop_step
+        && !has_pose && !pending_callbacks && !host_or_surface_busy
+}
+
 impl WindowFrame<'_> {
     #[doc(hidden)] pub fn post_step_check_inner(&mut self, info: &mut StepInfo) -> PostStepCheck {
         self.latch_post_acquire_live_if_needed(info);
@@ -162,7 +173,30 @@ impl WindowFrame<'_> {
         if self.needs_copy_src_upgrade() || self.needs_metal_alpha_upgrade() {
             return PostStepCheck::Reacquire(ReacquireReason::SurfaceUsage);
         }
+        // Windows DX12 only: dropping an unpresented `VulkanSurfaceTexture` forces swapchain
+        // recreation, while DX12 retains its permit via `SlotState::Claimed` and `on_drop_unpresented`.
+        #[cfg(target_os = "windows")]
+        if self.can_drop_unchanged_post_step(info) {
+            if let Some(l) = self.host.win.as_mut() { l.unclaim_pacing(); }
+            return PostStepCheck::Unchanged;
+        }
         PostStepCheck::Keep
+    }
+
+    #[cfg(target_os = "windows")]
+    fn can_drop_unchanged_post_step(&self, info: &StepInfo) -> bool {
+        let (Some(l), Some((gpu, renderer))) = (self.host.win.as_ref(), self.host.gpu.as_ref()) else { return false };
+        if !Presented::is_valid(&l.presented) { return false; }
+        let (h, s, rt) = (&self.host, &self.state, self.host.app.rt());
+        let dx12_ready = gpu.backend() == rune_gpu::Backend::Dx12 && !gpu.is_lost() && !renderer.async_pipelines_pending();
+        let frame_blocked = s.hidden || s.quiet_step.is_some() || s.urgent_admitted;
+        let has_pose = s.pose_plan.is_some() || s.encoded_present_frame_id.is_some();
+        let pending_cb = !h.after_presented.is_empty() || rt.has_pending_after_presented() || !h.subtree_readbacks.is_empty();
+        let busy = h.in_unsolicited_os_paint() || h.is_tracing() || h.virtual_clock_enabled()
+            || h.window_motion_moving() || h.window_motion_pending() || h.opacity_moving()
+            || rt.stale() || !self.quiet_surface_matches_window(l);
+        post_step_unchanged_allowed(dx12_ready, frame_blocked, s.ran_loop_step, has_pose, pending_cb, busy)
+            && self.quiet_is_unchanged(info)
     }
 
     #[doc(hidden)] pub fn prepare_reacquire_inner(
@@ -746,5 +780,27 @@ impl WindowFrame<'_> {
             .as_ref()
             .is_some_and(|l| l.native.metal_alpha.tracks_presented())
             && self.frame_needs_metal_alpha();
+    }
+}
+
+#[cfg(test)]
+mod post_step_unchanged_gate_tests {
+    use super::post_step_unchanged_allowed;
+
+    #[test]
+    fn allows_only_when_dx12_ready_and_all_blockers_clear() {
+        assert!(post_step_unchanged_allowed(true, false, false, false, false, false));
+        // Non-DX12, lost GPU, or pending async pipeline.
+        assert!(!post_step_unchanged_allowed(false, false, false, false, false, false));
+        // Hidden launcher, already quiet-stepped, or urgent-admitted frame.
+        assert!(!post_step_unchanged_allowed(true, true, false, false, false, false));
+        // `ran_loop_step` must not abort as unchanged.
+        assert!(!post_step_unchanged_allowed(true, false, true, false, false, false));
+        // `pose_plan` / `encoded_present_frame_id` must not abort as unchanged.
+        assert!(!post_step_unchanged_allowed(true, false, false, true, false, false));
+        // `after_presented` or `subtree_readbacks` must not abort as unchanged.
+        assert!(!post_step_unchanged_allowed(true, false, false, false, true, false));
+        // Unsolicited OS paint, tracing, virtual clock, window motion, stale rt, or size/scale mismatch.
+        assert!(!post_step_unchanged_allowed(true, false, false, false, false, true));
     }
 }

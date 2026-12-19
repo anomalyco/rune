@@ -10,7 +10,7 @@ use crate::window::Missed;
     /// The gate declined to draw (covered, occluded, suspended, backed off, waiting for a swap
     /// chain slot, or display-link Wait).
     Skipped,
-    /// A resting timer frame built the same pixels already on screen and skipped presentation.
+    /// A frame built the same pixels already on screen and skipped presentation.
     Unchanged,
     /// Acquisition, surface reconfiguration, or a forced miss ended the frame without presenting.
     Missed,
@@ -107,6 +107,10 @@ impl Gate {
     /// content resize waiting for the compositor's matching `configure`).
     #[cfg(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     Hold,
+    /// Drop the current drawable without presenting and settle as unchanged (acquire-first
+    /// Windows DX12 frames whose step produced no visual change).
+    #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+    Unchanged,
 }
 
 /// Result of [`FrameHost::prepare_render`](super::FrameHost::prepare_render).
@@ -182,6 +186,8 @@ impl Phase {
     PostStepMissed(Missed),
     #[cfg(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     PostStepHold,
+    #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+    PostStepUnchanged,
     Reacquired,
     ReacquireMissed(Missed),
     Synced,
@@ -210,6 +216,8 @@ impl Phase {
     DropAndMiss(Missed),
     #[cfg(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     DropAndHold,
+    #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+    DropAndUnchanged,
     Missed { missed: Missed, stepped: bool },
     Sync,
     Prepare,
@@ -304,6 +312,11 @@ impl Phase {
         (Phase::PostStepChecking { .. }, Event::PostStepHold) => {
             *phase = Phase::Done(Outcome::Skipped);
             Effects::one(Effect::DropAndHold)
+        }
+        #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+        (Phase::PostStepChecking { .. }, Event::PostStepUnchanged) => {
+            *phase = Phase::Done(Outcome::Unchanged);
+            Effects::one(Effect::DropAndUnchanged)
         }
         (Phase::Reacquiring { reacquired }, Event::Reacquired) => {
             *phase = Phase::PostStepChecking { reacquired };

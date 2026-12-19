@@ -1,0 +1,1 @@
+- **Drop unchanged acquire-first DX12 drawables (`rune-host`):** Add `PostStepCheck::Unchanged` and `Effect::DropAndUnchanged` to drop acquired Windows DX12 drawables without rendering or presenting when `step_runtime()` produces no visual change, rolling back tentative compositor-clock pacing while keeping the waitable swap-chain permit claimed.
