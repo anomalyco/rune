@@ -864,3 +864,82 @@ fn retained_memo_cache_index_skips_global_scan_and_tracks_unmounts() {
     assert_eq!(always_builds.get(), 1);
     assert_eq!(keep_builds.get(), 1);
 }
+
+#[test]
+fn enter_before_enter_retained_does_not_skip_full_keep_since() {
+    use crate::memo::{MemoCache, enter, enter_retained, in_retained_region, memo};
+
+    let enter_full = |cache: MemoCache| {
+        enter(
+            cache,
+            Env::new(true, 1.0),
+            crate::SystemAccent::DEFAULT,
+            false,
+            false,
+            false,
+            0,
+            true,
+            [0; 6],
+            (200.0, 200.0),
+            crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+            false,
+            false,
+            None,
+            crate::runtime::layout_read::LayoutRects::default(),
+        )
+    };
+    let enter_ret = |cache: MemoCache, dirty: &HashSet<u64>| {
+        enter_retained(
+            cache,
+            dirty,
+            Env::new(true, 1.0),
+            crate::SystemAccent::DEFAULT,
+            false,
+            false,
+            false,
+            0,
+            true,
+            [0; 6],
+            (200.0, 200.0),
+            crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+            false,
+            false,
+            None,
+            crate::runtime::layout_read::LayoutRects::default(),
+        )
+    };
+
+    let mut cache = MemoCache::default();
+    let since1 = cache.next_pass();
+    let g = enter_full(cache);
+    drop(memo("ext-keep", 0u32, crate::el));
+    drop(memo("ext-drop", 0u32, crate::el));
+    drop(in_retained_region(7, || memo("reg-keep", 0u32, crate::el)));
+    cache = g.finish().0;
+    cache.keep_since(since1, 1.0);
+    assert_eq!(cache.live_len(), 3);
+
+    // Full `enter()` at `since2` omits `ext-drop`; a subsequent `enter_retained()` at `since2 + 1`
+    // before `keep_since(since2)` must not bypass the full retention scan.
+    let since2 = cache.next_pass();
+    let g = enter_full(cache);
+    drop(memo("ext-keep", 0u32, crate::el));
+    drop(in_retained_region(7, || memo("reg-keep", 0u32, crate::el)));
+    cache = g.finish().0;
+
+    let mut dirty = HashSet::default();
+    dirty.insert(7u64);
+    let g = enter_ret(cache, &dirty);
+    drop(in_retained_region(7, || memo("reg-keep", 0u32, crate::el)));
+    cache = g.finish().0;
+
+    cache.keep_since(since2, 2.0);
+    assert_eq!(cache.live_len(), 2);
+    assert_eq!(cache.entries["ext-keep"].cold.cold_since, 0);
+    assert_ne!(
+        cache.entries["ext-drop"].cold.cold_since, 0,
+        "memo unmounted by earlier enter() must move to cold when retained_keep_pass > since",
+    );
+    assert!(cache.flush_cold());
+    assert!(!cache.entries.contains_key("ext-drop"));
+}

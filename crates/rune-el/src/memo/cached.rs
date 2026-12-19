@@ -73,6 +73,7 @@ fn public_memo_id(id: &Rc<str>) -> Rc<str> {
 fn record_hit_on_entry(
     e: &mut Entry,
     gauges: &mut retention::MemoGauges,
+    retained_index: &mut rune_core::HashMap<u64, rune_core::HashSet<EntryKey>>,
     replayed: &mut Replayed,
     reads: &mut [Reads],
     nested_stack: &mut [Vec<EntryKey>],
@@ -89,7 +90,16 @@ fn record_hit_on_entry(
     }
     retention::revive_entry(gauges, e);
     e.virtual_row = virtual_row;
-    e.set_retained_region(retained_region);
+    let prev_region = e.cold.retained_region;
+    if prev_region != retained_region {
+        if prev_region != 0 {
+            retention::remove_retained_key(retained_index, prev_region, &e.id);
+        }
+        if retained_region != 0 {
+            retained_index.entry(retained_region).or_default().insert(e.id.clone());
+        }
+        e.set_retained_region(retained_region);
+    }
     if let Some(r) = e.reads.get() {
         r.replay_cx(replayed);
         note_reads(reads, &r.cx, &r.states, &r.deps, &r.deferred);
@@ -140,6 +150,7 @@ fn finish_entry_reuse(
     let out = record_hit_on_entry(
         e,
         &mut s.cache.gauges,
+        &mut s.cache.retained_index,
         &mut s.replayed,
         &mut s.reads,
         &mut s.nested,
@@ -408,6 +419,7 @@ pub(super) fn write_scope_prefix(
                             reused = Some(record_hit_on_entry(
                                 e,
                                 &mut s.cache.gauges,
+                                &mut s.cache.retained_index,
                                 &mut s.replayed,
                                 &mut s.reads,
                                 &mut s.nested,

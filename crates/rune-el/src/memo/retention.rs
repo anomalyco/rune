@@ -317,12 +317,10 @@ impl MemoCache {
             .saturating_add(vec_cap_bytes(&self.retained_dirty))
             .saturating_add(self.dropped_virtual_rows.heap_bytes())
             .saturating_add(vec_cap_bytes(&self.cold_evict_scratch))
-            .saturating_add(self.ghost.heap_bytes());
-        if !self.retained_index.is_empty() {
-            bytes = bytes.saturating_add(map_cap_bytes(&self.retained_index));
-            for keys in self.retained_index.values() {
-                bytes = bytes.saturating_add(set_cap_bytes(keys));
-            }
+            .saturating_add(self.ghost.heap_bytes())
+            .saturating_add(map_cap_bytes(&self.retained_index));
+        for keys in self.retained_index.values() {
+            bytes = bytes.saturating_add(set_cap_bytes(keys));
         }
         bytes
     }
@@ -519,7 +517,7 @@ impl MemoCache {
             return false;
         }
         let mut effective_since = since;
-        if self.last_since > 0 && self.retained_keep_pass >= since {
+        if self.last_since > 0 && self.retained_keep_pass == since {
             let live_since = self.last_since;
             let mut any_unmounted = false;
             for &region_id in &self.retained_dirty {
@@ -807,7 +805,9 @@ impl MemoCache {
             }
         }
         shrink_map(&mut self.retained_index, 0);
-        clear_vec(&mut self.retained_dirty, 0);
+        if self.retained_keep_pass == 0 {
+            clear_vec(&mut self.retained_dirty, 0);
+        }
         self.dropped_virtual_rows.clear_and_shrink();
         for e in self.entries.values_mut().chain(self.digest_entries.values_mut()) {
             if let Some(r) = e.reads.get_mut_if_some() {
