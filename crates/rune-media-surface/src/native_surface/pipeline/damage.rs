@@ -77,6 +77,8 @@ impl TrackedSurfaceDraw {
             Format::Nv12Full => 3,
             Format::P010Video => 4,
             Format::P010Full => 5,
+            Format::Rgbx => 6,
+            Format::Bgrx => 7,
         };
         Self {
             key,

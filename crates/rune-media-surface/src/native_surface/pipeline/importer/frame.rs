@@ -537,9 +537,10 @@ impl SurfaceImporter {
                     // Standalone `SurfaceImporter::import` exports `ImportedSurface` directly to
                     // callers who may retain cloned `rune_gpu::Texture` handles after dropping
                     // `ImportedSurface`: allocate a fresh texture per new frame.
-                    let (formats, biplanar, swizzle_bgra) = byte_plane_formats(b.format);
-                    let (textures, _) =
-                        create_byte_textures(device, b.width, b.height, formats, biplanar);
+                    let layout = byte_plane_formats(b.format);
+                    let (textures, _) = create_byte_textures(
+                        device, b.width, b.height, layout.formats, layout.biplanar,
+                    );
                     let mut scratch = Vec::new();
                     write_byte_frame_rect(
                         queue,
@@ -547,7 +548,8 @@ impl SurfaceImporter {
                         &mut scratch,
                         &textures,
                         b,
-                        swizzle_bgra,
+                        frame.plane0_stride_bytes(),
+                        layout.transform,
                         [0, 0, b.width, b.height],
                     );
                     #[cfg(target_arch = "wasm32")]

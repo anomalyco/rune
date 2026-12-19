@@ -548,3 +548,354 @@ fn byte_ring_trim_drops_unshown_to_zero_while_shown_keeps_one() {
     );
     assert_eq!(evicted.len(), 4);
 }
+
+#[test]
+fn strided_byte_frame_validation_and_layout_bounds() {
+    assert_eq!(Format::Rgbx.packed_bpp(), Some(4));
+    assert_eq!(Format::Bgrx.packed_bpp(), Some(4));
+    assert_eq!(Format::Rgbx.biplanar_bpc(), None);
+    assert_eq!(Format::Bgrx.biplanar_bpc(), None);
+
+    let surface = NativeSurface::new();
+    let make = |w: u32, h: u32, format: Format, len: usize, p1_len: usize| ByteFrame {
+        width: w,
+        height: h,
+        format,
+        color: ColorInfo::default(),
+        planes: [vec![0u8; len], vec![0u8; p1_len]],
+    };
+
+    // Tight stride (3 * 4 = 12, 2 rows = 24 bytes).
+    for fmt in [Format::Rgbx, Format::Bgrx, Format::Bgra] {
+        surface
+            .push_strided_bytes(make(3, 2, fmt, 24, 0).with_stride_bytes(12), 1)
+            .expect("tight stride accepted");
+        // Padded 16-byte rows: exact boundary (2 - 1) * 16 + 12 = 28, full 32, and oversized 64.
+        for len in [28, 32, 64] {
+            surface
+                .push_strided_bytes(StridedByteFrame::new(make(3, 2, fmt, len, 0), 16), 2)
+                .unwrap_or_else(|e| panic!("{fmt:?} len={len} should succeed: {e}"));
+        }
+        // 1-byte-short buffer rejected.
+        assert!(
+            surface
+                .push_strided_bytes(make(3, 2, fmt, 27, 0).with_stride_bytes(16), 3)
+                .is_err(),
+            "{fmt:?} 1-byte-short must be rejected"
+        );
+        // Undersized stride (< width * 4) rejected.
+        for bad_stride in [0usize, 1, 11] {
+            assert!(
+                surface
+                    .push_strided_bytes(make(3, 2, fmt, 64, 0).with_stride_bytes(bad_stride), 4)
+                    .is_err(),
+                "{fmt:?} stride={bad_stride} must be rejected"
+            );
+        }
+    }
+
+    // Single-row padded stride requires only width * 4 bytes.
+    surface
+        .push_strided_bytes(make(3, 1, Format::Rgbx, 12, 0).with_stride_bytes(16), 5)
+        .expect("single-row exact boundary");
+    assert!(
+        surface
+            .push_strided_bytes(make(3, 1, Format::Rgbx, 11, 0).with_stride_bytes(16), 6)
+            .is_err()
+    );
+
+    // Zero dimensions, non-empty plane 1, and biplanar formats rejected.
+    assert!(
+        surface
+            .push_strided_bytes(make(0, 2, Format::Rgbx, 32, 0).with_stride_bytes(16), 7)
+            .is_err()
+    );
+    assert!(
+        surface
+            .push_strided_bytes(make(3, 0, Format::Rgbx, 32, 0).with_stride_bytes(16), 8)
+            .is_err()
+    );
+    assert!(
+        surface
+            .push_strided_bytes(make(3, 2, Format::Rgbx, 32, 1).with_stride_bytes(16), 9)
+            .is_err()
+    );
+    assert!(
+        surface
+            .push_strided_bytes(
+                ByteFrame::new(2, 2, Format::Nv12Video, ColorInfo::default(), [vec![0; 4], vec![0; 2]])
+                    .with_stride_bytes(2),
+                10,
+            )
+            .is_err()
+    );
+
+    // Overflow in checked_mul and checked_add rejected cleanly without wrapping.
+    assert!(
+        surface
+            .push_strided_bytes(make(1, 2, Format::Rgbx, 16, 0).with_stride_bytes(usize::MAX), 11)
+            .is_err()
+    );
+    assert!(
+        surface
+            .push_strided_bytes(
+                make(1, 3, Format::Rgbx, 16, 0).with_stride_bytes((usize::MAX / 2) + 1),
+                12,
+            )
+            .is_err()
+    );
+    assert!(super::super::types::checked_strided_plane_len(1, 0, 4, 4).is_err());
+    assert!(super::super::types::checked_strided_plane_len(1, 2, 4, usize::MAX).is_err());
+    assert!(
+        super::super::types::checked_strided_plane_len(1, 3, 4, (usize::MAX / 2) + 1).is_err()
+    );
+    assert_eq!(super::super::types::checked_strided_plane_len(3, 2, 4, 16), Ok(28));
+
+    // Uniform format code and external texture descriptor treat Rgbx/Bgrx as single-plane RGB.
+    for fmt in [Format::Rgbx, Format::Bgrx] {
+        assert_eq!(super::frame::color_uniform(fmt, ColorInfo::default(), false, 1.0)[0], 0.0);
+        let desc = external_texture_descriptor(
+            [3, 2],
+            fmt,
+            ColorInfo::default(),
+            Orient::UP,
+            false,
+            ExternalTextureOptions::default(),
+            None,
+        )
+        .expect("external texture descriptor");
+        assert_eq!(desc.format, rune_gpu::ExternalTextureFormat::Rgba);
+    }
+}
+
+#[test]
+fn pack_rows_transformed_forces_opaque_swizzles_and_skips_padding() {
+    let sentinel = [0xDE, 0xAD, 0xBE, 0xEF];
+    let mut padded = Vec::new();
+    padded.extend_from_slice(&[10, 20, 30, 0x00, 40, 50, 60, 0x42, 70, 80, 90, 0x7F]);
+    padded.extend_from_slice(&sentinel);
+    padded.extend_from_slice(&[11, 22, 33, 0x01, 44, 55, 66, 0x00, 77, 88, 99, 0xFE]);
+
+    let mut out = Vec::new();
+    rune_staging::pack_rows_transformed(
+        &mut out,
+        &padded,
+        16,
+        12,
+        2,
+        rune_staging::RowTransform::ForceOpaqueAlpha,
+    );
+    assert_eq!(
+        out,
+        vec![
+            10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255,
+            11, 22, 33, 255, 44, 55, 66, 255, 77, 88, 99, 255,
+        ]
+    );
+
+    rune_staging::pack_rows_transformed(
+        &mut out,
+        &padded,
+        16,
+        12,
+        2,
+        rune_staging::RowTransform::SwapRbForceOpaqueAlpha,
+    );
+    assert_eq!(
+        out,
+        vec![
+            30, 20, 10, 255, 60, 50, 40, 255, 90, 80, 70, 255,
+            33, 22, 11, 255, 66, 55, 44, 255, 99, 88, 77, 255,
+        ]
+    );
+
+    rune_staging::pack_rows_transformed(
+        &mut out,
+        &padded,
+        16,
+        12,
+        2,
+        rune_staging::RowTransform::SwapRb,
+    );
+    assert_eq!(
+        out,
+        vec![
+            30, 20, 10, 0x00, 60, 50, 40, 0x42, 90, 80, 70, 0x7F,
+            33, 22, 11, 0x01, 66, 55, 44, 0x00, 99, 88, 77, 0xFE,
+        ]
+    );
+
+    // Row wider than the 4 KiB internal transform chunk with padded stride.
+    let wide_row = 1030 * 4;
+    let wide_stride = wide_row + 32;
+    let mut wide = vec![0xAA; wide_stride * 2];
+    for r in 0..2 {
+        for x in 0..1030 {
+            let i = r * wide_stride + x * 4;
+            wide[i..i + 4].copy_from_slice(&[(x & 0xFF) as u8, (x >> 8) as u8, r as u8, 0x00]);
+        }
+    }
+    rune_staging::pack_rows_transformed(
+        &mut out,
+        &wide,
+        wide_stride,
+        wide_row,
+        2,
+        rune_staging::RowTransform::ForceOpaqueAlpha,
+    );
+    assert_eq!(out.len(), wide_row * 2);
+    for r in 0..2 {
+        for x in 0..1030 {
+            let i = (r * 1030 + x) * 4;
+            assert_eq!(&out[i..i + 4], &[(x & 0xFF) as u8, (x >> 8) as u8, r as u8, 255]);
+        }
+    }
+}
+
+#[test]
+fn rgbx_and_bgrx_strided_frames_render_opaque_and_preserve_bgra_alpha() {
+    let Some(gpu) = Gpu::headless_wgpu() else {
+        return;
+    };
+    let expected: [[[u8; 4]; 3]; 2] = [
+        [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]],
+        [[255, 255, 255, 255], [0, 0, 0, 255], [0, 255, 255, 255]],
+    ];
+    let x_bytes: [[u8; 3]; 2] = [[0x00, 0x42, 0x00], [0x01, 0x00, 0x7F]];
+    let build_plane = |bgr: bool, stride: usize, trailing_pad: bool| {
+        let len = if trailing_pad { stride * 2 } else { stride + 12 };
+        let mut buf = vec![0xDEu8; len];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = [0xDE, 0xAD, 0xBE, 0xEF][i % 4];
+        }
+        for y in 0..2 {
+            for x in 0..3 {
+                let [r, g, b, _] = expected[y][x];
+                let px = if bgr { [b, g, r, x_bytes[y][x]] } else { [r, g, b, x_bytes[y][x]] };
+                let off = y * stride + x * 4;
+                buf[off..off + 4].copy_from_slice(&px);
+            }
+        }
+        buf
+    };
+
+    for use_staging in [true, false] {
+        let staging = use_staging.then(|| rune_staging::Staging::new(&gpu.device, &gpu.queue));
+        let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        if let Some(s) = &staging {
+            renderer.set_staging(s.clone());
+        }
+        let surface = NativeSurface::new();
+        let mut frame_id = 1u64;
+
+        for (fmt, bgr) in [(Format::Rgbx, false), (Format::Bgrx, true)] {
+            for (stride, trailing_pad) in [(16, true), (16, false), (12, false)] {
+                let data = build_plane(bgr, stride, trailing_pad);
+                let frame = ByteFrame::new(3, 2, fmt, ColorInfo::default(), [data, Vec::new()])
+                    .with_stride_bytes(stride);
+                surface.push_strided_bytes(frame, frame_id).expect("push strided");
+                let out = render_unobserved(
+                    &gpu,
+                    &mut renderer,
+                    staging.as_ref(),
+                    &[draw(&surface, [0.0, 0.0, 3.0, 2.0])],
+                    (3, 2),
+                );
+                for y in 0..2 {
+                    for x in 0..3 {
+                        assert_eq!(
+                            pixel(&out, 3, x as u32, y as u32),
+                            expected[y][x],
+                            "staging={use_staging} fmt={fmt:?} stride={stride} pad={trailing_pad} ({x},{y})"
+                        );
+                    }
+                }
+                frame_id += 1;
+            }
+        }
+
+        // Dirty-rect sub-upload on a padded Rgbx frame replaces only (2, 1) with opaque alpha.
+        let mut dirty_data = build_plane(false, 16, true);
+        dirty_data[16 + 8..16 + 12].copy_from_slice(&[255, 0, 255, 0x00]);
+        let pred = frame_id;
+        frame_id += 1;
+        surface
+            .push_strided_bytes(
+                ByteFrame::new(3, 2, Format::Rgbx, ColorInfo::default(), [build_plane(false, 16, true), Vec::new()])
+                    .with_stride_bytes(16),
+                pred,
+            )
+            .expect("push base");
+        let _ = render_unobserved(
+            &gpu,
+            &mut renderer,
+            staging.as_ref(),
+            &[draw(&surface, [0.0, 0.0, 3.0, 2.0])],
+            (3, 2),
+        );
+        surface
+            .push_strided_bytes(
+                ByteFrame::new(3, 2, Format::Rgbx, ColorInfo::default(), [dirty_data, Vec::new()])
+                    .with_stride_bytes(16)
+                    .with_predecessor_frame_id(pred)
+                    .with_dirty_rects(vec![[2, 1, 1, 1]]),
+                frame_id,
+            )
+            .expect("push dirty");
+        let out = render_unobserved(
+            &gpu,
+            &mut renderer,
+            staging.as_ref(),
+            &[draw(&surface, [0.0, 0.0, 3.0, 2.0])],
+            (3, 2),
+        );
+        assert_eq!(pixel(&out, 3, 2, 1), [255, 0, 255, 255]);
+        assert_eq!(pixel(&out, 3, 0, 0), [255, 0, 0, 255]);
+        frame_id += 1;
+
+        // BGRA retains alpha blending, including with an unaligned 14-byte row stride.
+        let mut bgra = vec![0xAAu8; 26];
+        bgra[0..12].copy_from_slice(&[0, 0, 255, 0x00, 0, 0, 255, 0x80, 255, 0, 0, 0xFF]);
+        bgra[14..26].copy_from_slice(&[0, 255, 0, 0xFF, 255, 255, 255, 0xFF, 0, 255, 0, 0x00]);
+        surface
+            .push_strided_bytes(
+                ByteFrame::new(3, 2, Format::Bgra, ColorInfo::default(), [bgra, Vec::new()])
+                    .with_stride_bytes(14),
+                frame_id,
+            )
+            .expect("push strided bgra");
+        let out = render_unobserved(
+            &gpu,
+            &mut renderer,
+            staging.as_ref(),
+            &[draw(&surface, [0.0, 0.0, 3.0, 2.0])],
+            (3, 2),
+        );
+        assert_eq!(pixel(&out, 3, 0, 0), [0, 0, 0, 0]);
+        let half = pixel(&out, 3, 1, 0);
+        assert!((i16::from(half[3]) - 128).abs() <= 2, "expected ~128 alpha, got {half:?}");
+        assert_eq!(pixel(&out, 3, 2, 0), [0, 0, 255, 255]);
+        assert_eq!(pixel(&out, 3, 0, 1), [0, 255, 0, 255]);
+        assert_eq!(pixel(&out, 3, 2, 1), [0, 0, 0, 0]);
+    }
+
+    // Standalone SurfaceImporter imports strided Rgbx/Bgrx into single-plane RGB textures.
+    let mut importer = SurfaceImporter::new(&gpu.device);
+    let surface = NativeSurface::new();
+    for (fmt, bgr, expected_tex_fmt, id) in [
+        (Format::Rgbx, false, rune_gpu::TextureFormat::Rgba8Unorm, 1),
+        (Format::Bgrx, true, rune_gpu::TextureFormat::Bgra8Unorm, 2),
+    ] {
+        surface
+            .push_strided_bytes(
+                ByteFrame::new(3, 2, fmt, ColorInfo::default(), [build_plane(bgr, 16, false), Vec::new()])
+                    .with_stride_bytes(16),
+                id,
+            )
+            .expect("push strided");
+        let imported = importer.import(&gpu.queue, &surface).expect("import").expect("frame");
+        assert_eq!(imported.planes().len(), 1);
+        assert!(imported.chroma().is_none());
+        assert_eq!(imported.texture().format(), expected_tex_fmt);
+    }
+}

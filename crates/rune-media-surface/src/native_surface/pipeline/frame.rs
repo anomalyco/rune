@@ -108,7 +108,7 @@ pub(super) fn color_uniform(
     };
     [
         match format {
-            Format::Bgra | Format::Rgba16Float => 0.0,
+            Format::Bgra | Format::Rgbx | Format::Bgrx | Format::Rgba16Float => 0.0,
             Format::Nv12Video => 1.0,
             Format::Nv12Full => 2.0,
             Format::P010Video => 3.0,

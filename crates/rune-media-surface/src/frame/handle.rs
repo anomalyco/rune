@@ -136,6 +136,7 @@ impl VideoFrame {
                 meta,
                 release: None,
                 recycler: None,
+                plane0_stride: None,
             },
         })
     }

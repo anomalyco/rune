@@ -17,6 +17,12 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Bgra,
+    /// 8-bit single-plane opaque RGBX (`[R, G, B, X]` bytes in memory, 4 bytes/pixel).
+    /// The unused `X` byte is ignored and forced opaque (`255` / `1.0`) on upload.
+    Rgbx,
+    /// 8-bit single-plane opaque BGRX (`[B, G, R, X]` bytes in memory, 4 bytes/pixel).
+    /// The unused `X` byte is ignored and forced opaque (`255` / `1.0`) on upload.
+    Bgrx,
     Rgba16Float,
     Nv12Video,
     Nv12Full,
@@ -29,7 +35,7 @@ pub enum Format {
 impl Format {
     pub(crate) const fn packed_bpp(self) -> Option<usize> {
         match self {
-            Self::Bgra => Some(4),
+            Self::Bgra | Self::Rgbx | Self::Bgrx => Some(4),
             Self::Rgba16Float => Some(8),
             Self::Nv12Video | Self::Nv12Full | Self::P010Video | Self::P010Full => None,
         }
@@ -39,7 +45,7 @@ impl Format {
     /// `None` for single-plane packed formats.
     pub(crate) const fn biplanar_bpc(self) -> Option<usize> {
         match self {
-            Self::Bgra | Self::Rgba16Float => None,
+            Self::Bgra | Self::Rgbx | Self::Bgrx | Self::Rgba16Float => None,
             Self::Nv12Video | Self::Nv12Full => Some(1),
             Self::P010Video | Self::P010Full => Some(2),
         }
@@ -156,6 +162,73 @@ impl DirtyByteFrame {
     pub fn into_parts(self) -> (ByteFrame, ByteFrameDelta) {
         (self.frame, self.delta)
     }
+
+    /// Pairs this frame and its delta metadata with an explicit row stride in bytes
+    /// (`stride_bytes >= width * bytes_per_pixel`) for single-plane packed formats.
+    #[inline]
+    pub fn with_stride_bytes(self, stride_bytes: usize) -> StridedByteFrame {
+        StridedByteFrame {
+            frame: self.frame,
+            stride_bytes,
+            delta: self.delta,
+        }
+    }
+}
+
+/// Owned single-plane packed [`ByteFrame`] paired with an explicit row stride in bytes
+/// (`stride_bytes >= width * bytes_per_pixel`) and optional incremental [`ByteFrameDelta`]
+/// metadata, keeping [`ByteFrame`]'s 5-field exhaustive literal layout untouched.
+///
+/// Construct with [`StridedByteFrame::new`] or [`ByteFrame::with_stride_bytes`] and submit via
+/// [`NativeSurface::push_strided_bytes`](super::NativeSurface::push_strided_bytes) or
+/// [`NativeSurface::push_strided_bytes_with_recycler`](super::NativeSurface::push_strided_bytes_with_recycler).
+#[non_exhaustive]
+pub struct StridedByteFrame {
+    pub frame: ByteFrame,
+    pub stride_bytes: usize,
+    pub delta: ByteFrameDelta,
+}
+
+impl StridedByteFrame {
+    /// Pairs a single-plane packed [`ByteFrame`] with an explicit row stride in bytes.
+    #[inline]
+    pub const fn new(frame: ByteFrame, stride_bytes: usize) -> Self {
+        Self {
+            frame,
+            stride_bytes,
+            delta: ByteFrameDelta {
+                dirty_rects: None,
+                predecessor_frame_id: None,
+            },
+        }
+    }
+
+    /// Attaches incremental [`ByteFrameDelta`] metadata for sub-rectangle upload.
+    #[inline]
+    pub fn with_delta(mut self, delta: ByteFrameDelta) -> Self {
+        self.delta = delta;
+        self
+    }
+
+    /// Attaches changed buffer-space sub-rectangles (`[x, y, width, height]`).
+    #[inline]
+    pub fn with_dirty_rects(mut self, dirty_rects: impl Into<Arc<[[u32; 4]]>>) -> Self {
+        self.delta = self.delta.with_dirty_rects(dirty_rects);
+        self
+    }
+
+    /// Attaches the `predecessor_frame_id` its dirty rectangles update.
+    #[inline]
+    pub fn with_predecessor_frame_id(mut self, predecessor_frame_id: u64) -> Self {
+        self.delta.predecessor_frame_id = Some(predecessor_frame_id);
+        self
+    }
+
+    /// Splits into `(frame, stride_bytes, delta)`.
+    #[inline]
+    pub fn into_parts(self) -> (ByteFrame, usize, ByteFrameDelta) {
+        (self.frame, self.stride_bytes, self.delta)
+    }
 }
 
 impl From<ByteFrame> for DirtyByteFrame {
@@ -194,6 +267,13 @@ impl ByteFrame {
             color,
             planes,
         }
+    }
+
+    /// Pairs this single-plane packed frame with an explicit row stride in bytes
+    /// (`stride_bytes >= width * bytes_per_pixel`).
+    #[inline]
+    pub const fn with_stride_bytes(self, stride_bytes: usize) -> StridedByteFrame {
+        StridedByteFrame::new(self, stride_bytes)
     }
 
     /// Pairs this frame with owned [`ByteFrameDelta`] metadata for incremental sub-rectangle upload.
@@ -304,6 +384,142 @@ pub struct Frame {
     pub(crate) meta: crate::frame::FrameMeta,
     pub(crate) release: Option<Arc<release::ReleaseGuard>>,
     pub(crate) recycler: Option<Arc<dyn PlaneRecycler>>,
+    /// Explicit plane 0 row stride in bytes for single-plane packed `Source::Bytes` frames
+    /// (`None` means tightly packed `width * bytes_per_pixel`).
+    pub(crate) plane0_stride: Option<std::num::NonZeroUsize>,
+}
+
+impl Frame {
+    /// Returns the explicit plane 0 row stride in bytes, or `None` for tightly packed frames.
+    #[inline]
+    pub(crate) fn plane0_stride_bytes(&self) -> Option<usize> {
+        self.plane0_stride.map(std::num::NonZeroUsize::get)
+    }
+}
+
+pub(crate) fn validate_byte_frame(frame: &ByteFrame) -> Result<(), String> {
+    let size = [frame.width, frame.height];
+    super::gpu_frame::validate_gpu_size(size)?;
+    super::gpu_frame::validate_biplanar_size(frame.format, size)?;
+    let sizes = frame
+        .format
+        .plane_byte_sizes(size[0] as usize, size[1] as usize);
+    if frame.planes[0].len() != sizes[0] || frame.planes[1].len() != sizes[1] {
+        return Err("video plane length does not match dimensions".into());
+    }
+    Ok(())
+}
+
+/// Computes the minimum plane 0 byte length `(height - 1) * stride_bytes + width * bpp` for a
+/// non-empty `width × height` single-plane packed image, rejecting undersized strides and overflow.
+pub(crate) fn checked_strided_plane_len(
+    width: u32,
+    height: u32,
+    bpp: usize,
+    stride_bytes: usize,
+) -> Result<usize, String> {
+    if width == 0 || height == 0 || bpp == 0 {
+        return Err("video size must be 1..16384".into());
+    }
+    let row_bytes = (width as usize)
+        .checked_mul(bpp)
+        .ok_or_else(|| "video row byte length overflow".to_string())?;
+    if stride_bytes < row_bytes {
+        return Err("video row stride is smaller than packed row width".into());
+    }
+    (height as usize - 1)
+        .checked_mul(stride_bytes)
+        .and_then(|v| v.checked_add(row_bytes))
+        .ok_or_else(|| "video plane byte length overflow".to_string())
+}
+
+pub(crate) fn validate_strided_byte_frame(
+    frame: &ByteFrame,
+    stride_bytes: usize,
+) -> Result<usize, String> {
+    super::gpu_frame::validate_gpu_size([frame.width, frame.height])?;
+    let Some(bpp) = frame.format.packed_bpp() else {
+        return Err("strided byte frames require a single-plane packed format".into());
+    };
+    if !frame.planes[1].is_empty() {
+        return Err("video plane length does not match dimensions".into());
+    }
+    let required = checked_strided_plane_len(frame.width, frame.height, bpp, stride_bytes)?;
+    if frame.planes[0].len() < required {
+        return Err("video plane length does not match dimensions".into());
+    }
+    Ok(required)
+}
+
+impl super::NativeSurface {
+    fn push_strided_bytes_inner(
+        &self,
+        strided: StridedByteFrame,
+        frame_id: u64,
+        orient: Orient,
+        recycler: Option<Arc<dyn PlaneRecycler>>,
+    ) -> Result<(), String> {
+        let delta = (!strided.delta.is_none()).then_some(strided.delta);
+        self.push_bytes_inner(
+            strided.frame,
+            Some(strided.stride_bytes),
+            delta,
+            frame_id,
+            orient,
+            None,
+            recycler,
+        )
+    }
+
+    /// Pushes a single-plane packed [`StridedByteFrame`] whose rows are separated by
+    /// `frame.stride_bytes` (`>= width * bytes_per_pixel`).
+    ///
+    /// Rejects zero or oversized dimensions, biplanar formats, non-empty `planes[1]`,
+    /// `stride_bytes < width * bytes_per_pixel`, arithmetic overflow, and buffers shorter than
+    /// `(height - 1) * stride_bytes + width * bytes_per_pixel`.
+    pub fn push_strided_bytes(
+        &self,
+        frame: StridedByteFrame,
+        frame_id: u64,
+    ) -> Result<(), String> {
+        self.push_strided_bytes_inner(frame, frame_id, Orient::UP, None)
+    }
+
+    /// Like [`Self::push_strided_bytes`], turning or flipping the frame with `orient` while
+    /// sampling. Placement uses `orient.upright([frame.frame.width, frame.frame.height])`.
+    pub fn push_strided_bytes_oriented(
+        &self,
+        frame: StridedByteFrame,
+        frame_id: u64,
+        orient: Orient,
+    ) -> Result<(), String> {
+        self.push_strided_bytes_inner(frame, frame_id, orient, None)
+    }
+
+    /// Like [`Self::push_strided_bytes`], returning `frame.frame.planes` to `recycler` once the
+    /// last internal handle to the published frame drops, or immediately if validation rejects it.
+    /// `recycle` runs outside the surface mailbox lock and may be invoked from any thread.
+    pub fn push_strided_bytes_with_recycler(
+        &self,
+        frame: StridedByteFrame,
+        frame_id: u64,
+        recycler: Arc<dyn PlaneRecycler>,
+    ) -> Result<(), String> {
+        self.push_strided_bytes_inner(frame, frame_id, Orient::UP, Some(recycler))
+    }
+
+    /// Like [`Self::push_strided_bytes_with_recycler`], turning or flipping the frame with
+    /// `orient` while sampling. Returns `frame.frame.planes` to `recycler` immediately if
+    /// `orient` or buffer validation rejects the frame.
+    pub fn push_strided_bytes_oriented_with_recycler(
+        &self,
+        frame: StridedByteFrame,
+        frame_id: u64,
+        orient: Orient,
+        recycler: Arc<dyn PlaneRecycler>,
+    ) -> Result<(), String> {
+        self.push_strided_bytes_inner(frame, frame_id, orient, Some(recycler))
+    }
 }
 
 #[cfg(target_os = "windows")]

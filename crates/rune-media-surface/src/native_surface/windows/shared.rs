@@ -110,6 +110,12 @@ impl SharedTexture {
         if !format::is_valid_win_handle_raw(handle.as_raw_handle()) {
             return Err("invalid D3D12 shared texture handle".into());
         }
+        if matches!(format, Format::Rgbx | Format::Bgrx) {
+            return Err(format!(
+                "shared texture format {} is only supported for CPU ByteFrame uploads",
+                format::dxgi_format_label(format)
+            ));
+        }
         format::validate_dimensions([width, height], format)?;
         Ok(Self::from_shared_nt_handle(Arc::new(handle), [width, height], format, 0, None))
     }
