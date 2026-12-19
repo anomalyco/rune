@@ -133,6 +133,7 @@ impl RuntimeCore {
             self.host.page.is_some(),
             self.images.animated_images_paused(),
             self.host.system_invert_colors,
+            self.host.blur_allowed(),
         )
             .hash(&mut h);
         let (page_win_top, page_win_h) = self.page_window();

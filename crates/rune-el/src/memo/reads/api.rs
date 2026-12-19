@@ -122,6 +122,11 @@ use crate::runtime::layout_read::{encode_user_key, scoped_key, size, window_key}
     record(|| Read::ShortcutsInhibitStatus(Rc::clone(cell), value));
 }
 
+/// Records a `Cx::blur_allowed` read for the memo building, if any.
+#[doc(hidden)] pub fn read_blur_allowed(cell: &Rc<Cell<bool>>, value: bool) {
+    record(|| Read::BlurAllowed(Rc::clone(cell), value));
+}
+
 /// Records a `Cx::caret` read for the memo building, if any.
 #[doc(hidden)] pub fn read_caret(key: &str, rect: Option<[f32; 4]>) {
     record(|| Read::Caret(Rc::from(key), rect));

@@ -131,6 +131,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn try_route_pending_pose_scroll(&mut self, app: &mut dyn AppDriver) -> bool {
         if self.needs_commit_excluding_pose_scroll()
             || self.commit.relayout
+            || self.paint.repaint_pending
             || self.has_pending_input()
             || self.live_pending()
             || !self.frame.pending.is_only_instant_vertical_scroll_offsets()
@@ -204,6 +205,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn stale(&self) -> bool {
         self.needs_commit()
             || self.commit.relayout
+            || self.paint.repaint_pending
             || self.mounts_pending()
             || !self.frame.queue.is_empty()
             || hooks::paint::image_resume_pending(&self.paint)
