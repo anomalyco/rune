@@ -560,3 +560,335 @@ fn clear_final_emptying_ancestor_clears_grandparent_measure_cache() {
     assert!(st.layout(anc).bit_eq(&fresh.layout(fa)));
     assert!(st.layout(gp).bit_eq(&fresh.layout(fg)));
 }
+
+#[test]
+fn partial_commit_same_size_updates_in_place_and_preserves_outside_slots() {
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+    let mut kids = Vec::new();
+    for i in 0..8u64 {
+        let m = st.begin_children();
+        let (s, _) = st.sync_node(100 + i, (i + 1) as u32, fixed_style(20.0, 10.0), None, false, m, false);
+        kids.push(s);
+    }
+    let pm = st.begin_children();
+    st.push_child(kids[0]);
+    let (host, _) = st.sync_node(10, 9, fixed_style(100.0, 40.0), None, false, pm, true);
+    let rm = st.begin_children();
+    for &k in &kids[1..] {
+        st.push_child(k);
+    }
+    st.push_child(host);
+    let (root, _) = st.sync_node(1, 0, fixed_style(300.0, 200.0), None, false, rm, true);
+    st.finish_flatten();
+    st.compute_layout(root, Size::MAX_CONTENT, zero_leaf);
+
+    let before_children_len = st.curr_children.len();
+    let before_live = st.live_count();
+    let before_outside_node_idx = st.node_idx[kids[3].0 as usize];
+    let before_outside_meta = st.meta[kids[3].0 as usize];
+    let before_outside_cache = format!("{:?}", st.caches[kids[3].0 as usize]);
+
+    // Update only `kids[0]` and `host` (same child count `1`) via partial commit.
+    st.begin_partial_commit([host, kids[0]]);
+    assert!(st.can_reuse(100, kids[0]) || st.node_idx[kids[0].0 as usize] == super::UNMOUNTED);
+    assert_eq!(st.node_idx[kids[3].0 as usize], before_outside_node_idx);
+    let km = st.begin_children();
+    let (new_kid, kid_dirty) =
+        st.sync_node(100, 1, fixed_style(55.0, 18.0), None, false, km, false);
+    assert_eq!(new_kid, kids[0]);
+    assert!(kid_dirty);
+    let hm = st.begin_children();
+    st.push_child(new_kid);
+    let (new_host, host_dirty) =
+        st.sync_node(10, 9, fixed_style(100.0, 40.0), None, false, hm, kid_dirty);
+    assert_eq!(new_host, host);
+    assert!(host_dirty);
+    st.finish_partial_commit();
+
+    assert_eq!(st.curr_children.len(), before_children_len);
+    assert_eq!(st.dead_children(), 0);
+    assert_eq!(st.live_count(), before_live);
+    assert_eq!(st.node_idx[kids[3].0 as usize], before_outside_node_idx);
+    assert_eq!(st.meta[kids[3].0 as usize], before_outside_meta);
+    assert_eq!(format!("{:?}", st.caches[kids[3].0 as usize]), before_outside_cache);
+    assert!(st.has_cached_layout(kids[3]));
+    assert!(!st.has_cached_layout(host));
+
+    // Re-solving only the host subtree updates the dirty leaf cleanly.
+    st.compute_subtree_layout(host, Size::MAX_CONTENT, zero_leaf);
+    assert!((st.box_layout(kids[0]).w - 55.0).abs() < 1e-4);
+    assert!((st.box_layout(kids[0]).h - 18.0).abs() < 1e-4);
+}
+
+#[test]
+fn partial_commit_different_size_and_removed_slot_tracks_dead_children_and_frees() {
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+    let m1 = st.begin_children();
+    let (a, _) = st.sync_node(2, 1, fixed_style(20.0, 10.0), None, false, m1, false);
+    let pm = st.begin_children();
+    st.push_child(a);
+    let (root, _) = st.sync_node(1, 0, fixed_style(200.0, 50.0), None, false, pm, true);
+    st.finish_flatten();
+    assert_eq!(st.live_count(), 2);
+    assert_eq!(st.curr_children.len(), 1);
+
+    // Replace `[a]` with `[b, c]` (grow `1 -> 2`, remove `a`).
+    st.begin_partial_commit([root, a]);
+    let mb = st.begin_children();
+    let (b, bd) = st.sync_node(3, 1, fixed_style(30.0, 10.0), None, false, mb, false);
+    let mc = st.begin_children();
+    let (c, cd) = st.sync_node(4, 2, fixed_style(40.0, 10.0), None, false, mc, false);
+    let rm = st.begin_children();
+    st.push_child(b);
+    st.push_child(c);
+    let (r2, _) = st.sync_node(1, 0, fixed_style(200.0, 50.0), None, false, rm, bd || cd);
+    assert_eq!(r2, root);
+    st.finish_partial_commit();
+
+    assert_eq!(st.live_count(), 3);
+    assert_eq!(st.mounted_node_index(2), None);
+    assert_eq!(st.mounted_node_index(3), Some(1));
+    assert_eq!(st.mounted_node_index(4), Some(2));
+    assert!(st.free.contains(&a.0));
+    assert_eq!(st.dead_children(), 1);
+    assert_eq!(st.curr_children.len(), 3);
+
+    // Replace `[b, c]` with `[b, d]` (same len `2 -> 2`, overwrites in place, frees `c`).
+    let len_before = st.curr_children.len();
+    st.begin_partial_commit([root, c]);
+    let md = st.begin_children();
+    let (d, dd) = st.sync_node(5, 2, fixed_style(15.0, 10.0), None, false, md, false);
+    let rm = st.begin_children();
+    st.push_child(b);
+    st.push_child(d);
+    st.sync_node(1, 0, fixed_style(200.0, 50.0), None, false, rm, dd);
+    st.finish_partial_commit();
+
+    assert_eq!(st.curr_children.len(), len_before);
+    assert_eq!(st.dead_children(), 1);
+    assert_eq!(st.live_count(), 3);
+    assert_eq!(st.mounted_node_index(4), None);
+    assert_eq!(st.mounted_node_index(5), Some(2));
+
+    // A full `begin_commit` resets `dead_children` back to 0.
+    st.begin_commit();
+    assert_eq!(st.dead_children(), 0);
+    st.reuse_slot(root, 0);
+    st.reuse_slot(b, 1);
+    st.reuse_slot(d, 2);
+    st.finish_flatten();
+    assert_eq!(st.curr_children.len(), 2);
+}
+
+#[test]
+fn partial_commit_abort_restores_bit_exact_state() {
+    let mut st = LayoutStore::new();
+    // Initial commit with a sacrificial slot to populate `free` on the second commit.
+    st.begin_commit();
+    let ms = st.begin_children();
+    let (sac, _) = st.sync_node(99, 1, fixed_style(5.0, 5.0), None, false, ms, false);
+    let rm = st.begin_children();
+    st.push_child(sac);
+    st.sync_node(1, 0, fixed_style(200.0, 80.0), None, false, rm, true);
+    st.finish_flatten();
+
+    st.begin_commit();
+    let ma = st.begin_children();
+    let (a, ad) = st.sync_node(2, 1, fixed_style(40.0, 20.0), Some(0x1234), false, ma, false);
+    let mb = st.begin_children();
+    let (b, bd) = st.sync_node(3, 2, fixed_style(50.0, 20.0), None, false, mb, false);
+    let rm = st.begin_children();
+    st.push_child(a);
+    st.push_child(b);
+    let (root, _) = st.sync_node(1, 0, fixed_style(200.0, 80.0), None, false, rm, ad || bd);
+    st.finish_flatten();
+    st.compact_if_sparse(|_, _| {});
+    st.compute_layout(root, Size::MAX_CONTENT, zero_leaf);
+    st.clear_box_written();
+
+    let snap = st.clone();
+
+    // Mutate style, measure hash, overwrite same-len child list in place, insert new slots
+    // (consuming `free` and extending `meta`), and leave `b` unvisited — then abort.
+    st.begin_partial_commit([root, a, b]);
+    let ma2 = st.begin_children();
+    let (a2, a2d) = st.sync_node(2, 7, fixed_style(99.0, 33.0), Some(0x5678), false, ma2, false);
+    assert_eq!(a2, a);
+    let mn1 = st.begin_children();
+    let (n1, _) = st.sync_node(50, 8, fixed_style(10.0, 10.0), None, false, mn1, false);
+    let mn2 = st.begin_children();
+    let (n2, _) = st.sync_node(51, 9, fixed_style(12.0, 12.0), None, false, mn2, false);
+    // Re-visit newly born slot `n1` to verify `is_preexisting_partial` ignores born-this-commit slots.
+    let mn1b = st.begin_children();
+    st.push_child(n2);
+    st.sync_node(50, 8, fixed_style(14.0, 14.0), None, false, mn1b, true);
+    let rm = st.begin_children();
+    st.push_child(n1);
+    st.push_child(a2);
+    st.sync_node(1, 0, fixed_style(200.0, 80.0), None, false, rm, a2d || n1 != n2);
+    st.abort_partial_commit();
+
+    assert_eq!(st.node_idx, snap.node_idx);
+    assert_eq!(st.meta, snap.meta);
+    assert_eq!(st.curr_children, snap.curr_children);
+    assert_eq!(st.curr_live_slots, snap.curr_live_slots);
+    assert_eq!(st.live_count(), snap.live_count());
+    assert_eq!(st.free, snap.free);
+    assert_eq!(st.committed_free_len, snap.committed_free_len);
+    assert_eq!(st.reclaim_floor, snap.reclaim_floor);
+    assert_eq!(st.parents, snap.parents);
+    assert_eq!(st.leaf_hashes, snap.leaf_hashes);
+    assert_eq!(st.born_commit, snap.born_commit);
+    assert_eq!(st.slot_keys, snap.slot_keys);
+    assert_eq!(st.styles, snap.styles);
+    assert_eq!(st.dead_children(), snap.dead_children());
+    assert_eq!(st.mutated_slots, snap.mutated_slots);
+    assert_eq!(st.zero_key_slot, snap.zero_key_slot);
+    assert_eq!(st.dense_live, snap.dense_live);
+    assert_eq!(st.dense_by_key, snap.dense_by_key);
+    assert_eq!(st.sparse_by_key, snap.sparse_by_key);
+    assert_eq!(st.box_written_slots, snap.box_written_slots);
+    assert_eq!(st.boxes_clean_since_apply(), snap.boxes_clean_since_apply());
+    assert_eq!(st.cache_overflow, snap.cache_overflow);
+    assert_eq!(st.commit_gen, snap.commit_gen);
+    assert_eq!(st.phase, super::CommitPhase::BetweenCommits);
+    assert_eq!(format!("{:?}", st.caches), format!("{:?}", snap.caches));
+    for (a_box, b_box) in st.boxes.iter().zip(snap.boxes.iter()) {
+        assert!(a_box.bit_eq(b_box));
+    }
+    assert_eq!(st.mounted_node_index(50), None);
+    assert_eq!(st.mounted_node_index(51), None);
+    assert_eq!(st.mounted_node_index(3), Some(2));
+}
+
+#[test]
+fn partial_commit_dead_children_compaction_bounds_arena_and_stats() {
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+    let ma = st.begin_children();
+    let (a, _) = st.sync_node(2, 1, fixed_style(20.0, 10.0), None, false, ma, false);
+    let mb = st.begin_children();
+    let (b, _) = st.sync_node(3, 2, fixed_style(20.0, 10.0), None, false, mb, false);
+    let rm = st.begin_children();
+    st.push_child(a);
+    let (root, _) = st.sync_node(1, 0, fixed_style(200.0, 50.0), None, false, rm, true);
+    st.finish_flatten();
+
+    let mut compactions = 0usize;
+    let mut extra_child = false;
+    let _ = b;
+    for step in 0..200u64 {
+        if st.needs_children_compact() {
+            st.trim_in_place(false);
+            assert!(!st.needs_children_compact());
+            compactions += 1;
+        }
+        extra_child = !extra_child;
+        st.begin_partial_commit([root]);
+        let rm = st.begin_children();
+        st.push_child(a);
+        if extra_child {
+            let mk = st.begin_children();
+            let (k, _) = st.sync_node(1000 + step, 2, fixed_style(10.0, 10.0), None, false, mk, false);
+            st.push_child(k);
+        }
+        st.sync_node(1, 0, fixed_style(200.0, 50.0), None, false, rm, true);
+        st.finish_partial_commit();
+        // Also prune the previous extra slot when shrinking via a scoped commit.
+        if !extra_child && let Some(prev_s) = st.key_get(1000 + step - 1) {
+            st.begin_partial_commit([SlotId(prev_s)]);
+            st.finish_partial_commit();
+        }
+    }
+    assert!(compactions > 0, "expected dead_children compaction to trigger");
+    assert!(
+        st.curr_children.len() <= 16,
+        "curr_children grew unbounded: {}",
+        st.curr_children.len()
+    );
+    let stats_before_rest = st.storage_stats();
+    st.trim_in_place(true);
+    let stats_after_rest = st.storage_stats();
+    assert_eq!(st.dead_children(), 0);
+    assert!(stats_after_rest.inline_buffer_bytes <= stats_before_rest.inline_buffer_bytes);
+}
+
+#[test]
+fn partial_commit_tail_unmount_then_trim_in_place_and_full_flatten() {
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+    let ma = st.begin_children();
+    let (a, _) = st.sync_node(2, 1, fixed_style(20.0, 10.0), None, false, ma, false);
+    let mb = st.begin_children();
+    let (b, _) = st.sync_node(3, 2, fixed_style(20.0, 10.0), None, false, mb, false);
+    let rm = st.begin_children();
+    st.push_child(a);
+    st.push_child(b);
+    let (root, _) = st.sync_node(1, 0, fixed_style(200.0, 50.0), None, false, rm, true);
+    st.finish_flatten();
+
+    // Add `tail` in a second commit so it occupies the highest slot index.
+    st.begin_commit();
+    st.reuse_slot(a, 1);
+    st.reuse_slot(b, 2);
+    let mt = st.begin_children();
+    let (tail, td) = st.sync_node(4, 3, fixed_style(20.0, 10.0), None, false, mt, false);
+    let rm = st.begin_children();
+    st.push_child(a);
+    st.push_child(b);
+    st.push_child(tail);
+    let (root2, _) = st.sync_node(1, 0, fixed_style(200.0, 50.0), None, false, rm, td);
+    assert_eq!(root2, root);
+    st.finish_flatten();
+    assert_eq!(tail.0 as usize, st.meta.len() - 1);
+
+    // Unmount `tail` via partial commit, then truncate trailing dead slots in place.
+    st.begin_partial_commit([root, tail]);
+    let rm = st.begin_children();
+    st.push_child(a);
+    st.push_child(b);
+    st.sync_node(1, 0, fixed_style(200.0, 50.0), None, false, rm, true);
+    st.finish_partial_commit();
+
+    st.trim_in_place(false);
+    assert_eq!(st.meta.len(), 3);
+    assert!(st.curr_live_slots.iter().all(|&s| (s as usize) < st.meta.len()));
+
+    // A subsequent full commit that also unmounts `b` sweeps `prev_live_slots` without OOB.
+    st.begin_commit();
+    st.reuse_slot(a, 1);
+    let rm = st.begin_children();
+    st.push_child(a);
+    st.sync_node(1, 0, fixed_style(200.0, 50.0), None, false, rm, true);
+    st.finish_flatten();
+    assert_eq!(st.live_count(), 2);
+    assert_eq!(st.mounted_node_index(1), Some(0));
+    assert_eq!(st.mounted_node_index(2), Some(1));
+    assert_eq!(st.mounted_node_index(3), None);
+    assert_eq!(st.mounted_node_index(4), None);
+
+    // Repeated same-length slot replacement must eventually flag `needs_children_compact` via
+    // `curr_live_slots` growth even when `dead_children` stays 0.
+    let mut cur_key = 2u64;
+    let mut cur_slot = a;
+    for step in 0..80u64 {
+        let next_key = 500 + step;
+        st.begin_partial_commit([root, cur_slot]);
+        let mk = st.begin_children();
+        let (next_slot, kd) =
+            st.sync_node(next_key, 1, fixed_style(20.0, 10.0), None, false, mk, false);
+        let rm = st.begin_children();
+        st.push_child(next_slot);
+        st.sync_node(1, 0, fixed_style(200.0, 50.0), None, false, rm, kd);
+        st.finish_partial_commit();
+        cur_key = next_key;
+        cur_slot = next_slot;
+    }
+    assert_eq!(st.dead_children(), 0);
+    assert!(st.needs_children_compact());
+    st.trim_in_place(false);
+    assert!(!st.needs_children_compact());
+    assert_eq!(st.mounted_node_index(cur_key), Some(1));
+}

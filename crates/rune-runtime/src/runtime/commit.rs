@@ -639,7 +639,8 @@ impl RuntimeCore {
         }
         // Settle layout reads first so a field that mounts once a rect is known is in `nodes`.
         measured = self.settle_reads_and_focus(app, measured, tx);
-        if measured.caret_read && self.caret_moved(Some(&measured.nodes)) {
+        let caret_nodes = measured.in_place_retained.is_none().then_some(measured.nodes.as_slice());
+        if measured.caret_read && self.caret_moved(caret_nodes) {
             self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
             measured = self.measure(app, tx);
             measured = self.settle_layout_reads(app, measured, tx);
@@ -696,6 +697,14 @@ impl RuntimeCore {
     /// or redirects focus.
     fn settle_reads_and_focus(&mut self, app: &mut dyn AppDriver, measured: Measured, tx: &Tx) -> Measured {
         let mut measured = self.settle_layout_reads(app, measured, tx);
+        if let Some(patch) = measured.in_place_retained.as_ref() {
+            if self.settle_in_place_retained_focus(app, patch) {
+                self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
+                measured = self.measure(app, tx);
+                return self.settle_reads_and_focus(app, measured, tx);
+            }
+            return measured;
+        }
         for pass in 0..4 {
             let changed = self.sync_requested_focus(
                 app,

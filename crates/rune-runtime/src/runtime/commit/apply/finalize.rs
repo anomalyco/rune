@@ -63,6 +63,7 @@ fn retained_node_flags(
     #[doc(hidden)] pub skip_spans: Vec<memo_reuse::CleanApplySpan>,
     #[doc(hidden)] pub landed: bool,
     #[doc(hidden)] pub flying_idx: flying::FlyingIndex,
+    #[doc(hidden)] pub in_place: Option<retained::InPlaceApplyInfo>,
 }
 
 impl RuntimeCore {
@@ -102,6 +103,7 @@ impl RuntimeCore {
             mut skip_spans,
             landed,
             flying_idx,
+            in_place,
         } = fin;
 
         scratch.old_finder.reset();
@@ -119,70 +121,146 @@ impl RuntimeCore {
         let mut old_nodes = std::mem::take(&mut self.tree.nodes);
         let prev_nodes_gen = self.tree.nodes_gen();
         self.tree.nodes_changed();
-        let old_present_len = self.commit.memo.present_len.min(old_nodes.len());
-        exits::carry_live_bindings(
-            &self.tree.node_index,
-            &mut self.scene,
-            &mut nodes,
-            &old_nodes,
-            &memo_reused,
-            &mut scratch.moved_spans,
-            tx,
-            prev_summary_valid.then_some((scratch.prev_summary.node_lists.live.as_slice(), old_present_len)),
-            Some(next_summary.node_lists.live.as_slice()),
-        );
+        let old_present_len = if in_place.is_some() {
+            old_nodes.len()
+        } else {
+            self.commit.memo.present_len.min(old_nodes.len())
+        };
+        if in_place.is_some() {
+            exits::carry_live_bindings(
+                &self.tree.node_index,
+                &mut self.scene,
+                &mut nodes,
+                &old_nodes,
+                &[],
+                &mut scratch.moved_spans,
+                tx,
+                None,
+                Some(next_summary.node_lists.live.as_slice()),
+            );
+        } else {
+            exits::carry_live_bindings(
+                &self.tree.node_index,
+                &mut self.scene,
+                &mut nodes,
+                &old_nodes,
+                &memo_reused,
+                &mut scratch.moved_spans,
+                tx,
+                prev_summary_valid.then_some((scratch.prev_summary.node_lists.live.as_slice(), old_present_len)),
+                Some(next_summary.node_lists.live.as_slice()),
+            );
+        }
         if !first
             && self.commit.reuse.scale == self.env.scale
             && self.commit.reuse.srgb == Some(self.paint.srgb_blend())
         {
-            keep_epoch::preserve_unchanged_epochs(
-                &old_nodes[..old_present_len],
-                &mut nodes[..present_len],
-                &memo_reused,
-                &mut scratch.moved_spans,
-                &self.tree.node_index,
-                &scratch.released_layouts,
-                &self.text,
-            );
+            if let Some(ip) = in_place {
+                debug_assert!(scratch.released_layouts.is_empty());
+                keep_epoch::preserve_unchanged_epochs_slice(
+                    &old_nodes,
+                    ip.start,
+                    &mut nodes[..present_len],
+                    &self.text,
+                );
+            } else {
+                keep_epoch::preserve_unchanged_epochs(
+                    &old_nodes[..old_present_len],
+                    &mut nodes[..present_len],
+                    &memo_reused,
+                    &mut scratch.moved_spans,
+                    &self.tree.node_index,
+                    &scratch.released_layouts,
+                    &self.text,
+                );
+            }
         }
         if cfg!(any(target_arch = "wasm32", any(test, feature = "test-helpers"))) || self.a11y_active() {
-            self.commit.a11y_reused.record_commit(
-                prev_nodes_gen,
-                self.tree.nodes_gen(),
-                &old_nodes,
-                old_present_len,
-                &nodes,
-                present_len,
-                &memo_reused,
-                &taffy,
-                self.commit.text_epoch == self.text.text_epoch(),
-                self.motion.reflow_widths.is_empty(),
-            );
+            if let Some(ip) = in_place {
+                let exterior_box_clean = !self.tree.tables.needs_compact()
+                    && next_summary.node_lists.live.is_empty();
+                self.commit.a11y_reused.record_in_place_commit(
+                    prev_nodes_gen,
+                    self.tree.nodes_gen(),
+                    &old_nodes,
+                    ip.container_idx,
+                    ip.start,
+                    ip.end,
+                    &nodes,
+                    present_len,
+                    &memo_reused[ip.inner_reused_start..ip.inner_reused_end],
+                    &taffy,
+                    self.commit.text_epoch == self.text.text_epoch(),
+                    self.motion.reflow_widths.is_empty(),
+                    exterior_box_clean,
+                );
+            } else {
+                self.commit.a11y_reused.record_commit(
+                    prev_nodes_gen,
+                    self.tree.nodes_gen(),
+                    &old_nodes,
+                    old_present_len,
+                    &nodes,
+                    present_len,
+                    &memo_reused,
+                    &taffy,
+                    self.commit.text_epoch == self.text.text_epoch(),
+                    self.motion.reflow_widths.is_empty(),
+                );
+            }
         } else {
             self.commit.a11y_reused.clear();
         }
         taffy.clear_box_written();
-        scan::carry_versioned_shapes(
-            &self.tree.versioned_shape_nodes,
-            &old_nodes,
-            &nodes,
-            &self.tree.node_index,
-            &mut self.scene,
-            &mut self.paint,
-        );
-        let layer_order_structurally_same = scan::layer_order_unchanged(
-            &old_nodes,
-            &nodes,
-            &memo_reused,
-            scratch.layer_order_guard,
-            self.paint.layer_order_gen(),
-            prev_summary_valid,
-            any_gone,
-            !self.motion.flying.is_empty(),
-            landed,
-            self.scroll.requests.keeps().any(|k| k.hold.is_some()),
-            !self.scene.exiting().is_empty(),
-        );
+        if let Some(ip) = in_place {
+            scan::carry_versioned_shapes_slice(
+                &self.tree.versioned_shape_nodes,
+                &old_nodes,
+                ip.start,
+                ip.end,
+                &nodes,
+                &self.tree.node_index,
+                &mut self.scene,
+                &mut self.paint,
+            );
+        } else {
+            scan::carry_versioned_shapes(
+                &self.tree.versioned_shape_nodes,
+                &old_nodes,
+                &nodes,
+                &self.tree.node_index,
+                &mut self.scene,
+                &mut self.paint,
+            );
+        }
+        let layer_order_structurally_same = if let Some(ip) = in_place {
+            scan::layer_order_unchanged_slice(
+                &old_nodes,
+                &nodes[ip.start..ip.end],
+                scratch.layer_order_guard,
+                self.paint.layer_order_gen(),
+                prev_summary_valid,
+                any_gone,
+                !self.motion.flying.is_empty(),
+                landed,
+                self.scroll.requests.keeps().any(|k| k.hold.is_some()),
+                !self.scene.exiting().is_empty(),
+            )
+        } else {
+            scan::layer_order_unchanged(
+                &old_nodes,
+                &nodes,
+                &memo_reused,
+                scratch.layer_order_guard,
+                self.paint.layer_order_gen(),
+                prev_summary_valid,
+                any_gone,
+                !self.motion.flying.is_empty(),
+                landed,
+                self.scroll.requests.keeps().any(|k| k.hold.is_some()),
+                !self.scene.exiting().is_empty(),
+            )
+        };
         scratch.released_layouts.clear();
         recycle_replaced_inputs(
             &mut old_nodes,
@@ -193,13 +271,18 @@ impl RuntimeCore {
             &scratch.prev_summary.flags.inputs,
             &next_summary.flags.inputs,
             prev_summary_valid,
+            in_place.map(|ip| ip.start),
         );
-        let same_id_topo = !first
-            && !any_gone
-            && old_present_len == present_len
-            && old_nodes.len() == present_len
-            && nodes.len() == present_len
-            && is_same_id_topo(&old_nodes, &nodes, &memo_reused);
+        let same_id_topo = if in_place.is_some() {
+            true
+        } else {
+            !first
+                && !any_gone
+                && old_present_len == present_len
+                && old_nodes.len() == present_len
+                && nodes.len() == present_len
+                && is_same_id_topo(&old_nodes, &nodes, &memo_reused)
+        };
         if same_id_topo {
             let base_clean_epochs = matches!(
                 kind,
@@ -247,10 +330,15 @@ impl RuntimeCore {
             kind == relayout::CommitKind::Retained,
             clean_prefix,
         );
-        if !any_gone {
+        if in_place.is_some() {
+            self.tree.exit_slots.clear();
+            old_nodes.clear();
+            self.commit.memo_reuse.retained_scratch = old_nodes;
+        } else if !any_gone {
             self.tree.exit_slots.clear();
             old_nodes =
                 apply_scratch::clear_old_nodes(old_nodes, &memo_reused, &mut scratch.moved_spans);
+            self.tree.spare_nodes = old_nodes;
         } else {
             let mut pruned = apply_scratch::take_cleared(&mut scratch.pruned);
             exits::retire_removed_nodes(
@@ -289,11 +377,11 @@ impl RuntimeCore {
                 pruned.clear();
             }
             scratch.pruned = pruned;
+            self.tree.spare_nodes = old_nodes;
         }
         drew_nothing.clear();
         scratch.drew_nothing = drew_nothing;
         scratch.culled.clear();
-        self.tree.spare_nodes = old_nodes;
 
         if time_scaled {
             // Exits keep following their present ancestors' scale, so one under a frozen subtree
@@ -345,6 +433,11 @@ impl RuntimeCore {
         scratch.departing_glides.clear();
         scratch.last_apply_scene_gen = Some(self.scene.presence_gen());
         self.commit.apply_scratch = scratch;
+        #[cfg(any(test, feature = "test-helpers"))]
+        if in_place.is_some() {
+            self.commit.memo_reuse.in_place_retained_splices =
+                self.commit.memo_reuse.in_place_retained_splices.saturating_add(1);
+        }
         let had_reused = !memo_reused.is_empty();
         let frozen_texts = (!self.edit.selectable.frozen_texts.is_empty())
             .then_some(&self.edit.selectable.frozen_texts);
@@ -682,6 +775,7 @@ fn recycle_replaced_inputs(
     prev_inputs: &[usize],
     next_inputs: &[usize],
     prev_summary_valid: bool,
+    slice_offset: Option<usize>,
 ) {
     let old_present_len = old_present_len.min(old_nodes.len());
     let has_exiting = old_present_len < old_nodes.len();
@@ -760,6 +854,16 @@ fn recycle_replaced_inputs(
             crate::el::InputSpec::recycle_box(model_id, boxed);
         }
     };
+    if let Some(start) = slice_offset {
+        for &oi in prev_inputs {
+            if let Some(local) = oi.checked_sub(start)
+                && let Some(old) = old_nodes.get_mut(local)
+            {
+                handle(old, true);
+            }
+        }
+        return;
+    }
     for old in &mut old_nodes[old_present_len..] {
         handle(old, false);
     }

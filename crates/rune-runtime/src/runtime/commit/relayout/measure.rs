@@ -174,6 +174,7 @@ impl Measurement<'_> {
             retained_region_reads: Vec::new(),
             eager_scroll_culls: self.eager_scroll_culls.take(),
             virtual_splice_rollback: None,
+            in_place_retained: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
         }, scan))

@@ -650,6 +650,43 @@ fn layer_order_node_same(old: &Node, new: &Node) -> bool {
     }
     true
 }
+
+/// Like [`layer_order_unchanged`] when only a contiguous same-size slice changed in place.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn layer_order_unchanged_slice(
+    old_slice: &[Node],
+    new_slice: &[Node],
+    guard: LayerOrderGuard,
+    paint_order_gen: u64,
+    prev_summary_valid: bool,
+    any_gone: bool,
+    has_flying: bool,
+    landed: bool,
+    has_scroll_holds: bool,
+    has_exiting: bool,
+) -> bool {
+    if !prev_summary_valid
+        || any_gone
+        || !guard.clean
+        || guard.order_gen != paint_order_gen
+        || old_slice.len() != new_slice.len()
+        || has_flying
+        || landed
+        || has_scroll_holds
+        || has_exiting
+    {
+        return false;
+    }
+    old_slice.iter().zip(new_slice).all(|(old, new)| {
+        if old.is_moved_stub() {
+            new.parent() == old.parent()
+        } else {
+            layer_order_node_same(old, new)
+        }
+    })
+}
+
 /// Retires offscreen virtual-culled nodes from `Scene` and `MotionState::grows` immediately so
 /// re-entering historical rows mount settled instead of replaying streaming entrances.
 #[doc(hidden)] pub fn retire_virtual_culled(
@@ -763,6 +800,39 @@ fn layer_order_node_same(old: &Node, new: &Node) -> bool {
         scene.translate_root_y(root.id, fit_shift);
     }
 }
+/// Like [`carry_versioned_shapes`] for a same-size in-place retained splice covering `start..end`.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn carry_versioned_shapes_slice(
+    versioned_shape_nodes: &[usize],
+    old_slice: &[Node],
+    start: usize,
+    end: usize,
+    nodes: &[Node],
+    node_index: &NodeIndex,
+    scene: &mut Scene,
+    paint: &mut crate::runtime::paint_state::PaintState,
+) {
+    for &old_i in versioned_shape_nodes {
+        if old_i < start || old_i >= end {
+            continue;
+        }
+        let Some(old) = old_slice.get(old_i - start) else { continue };
+        let Some(old_sb) = old.vis.shape_builder.as_ref() else { continue };
+        let Some(&new_i) = node_index.get(&old.id) else { continue };
+        let new_sb = nodes[new_i].vis.shape_builder.as_ref();
+        if old_sb.link().is_some() && new_sb.is_none_or(|b| b.link().is_none()) {
+            scene.store_mut().remove(old.id, P_SHAPE_MIX);
+        }
+        if let Some(new_sb) = new_sb && new_sb.carry_last_painted_from(old_sb) {
+            let local = crate::runtime::hooks::paint::carry_painted_rev_epoch(paint, old.id, old.epoch, nodes[new_i].epoch);
+            if std::rc::Rc::strong_count(new_sb) == 1 {
+                new_sb.sync_carried_painted_rev(local);
+            }
+        }
+    }
+}
+
 /// Carry paint revisions and retire abandoned morphs on the old versioned shapes only.
 #[doc(hidden)] pub fn carry_versioned_shapes(
     versioned_shape_nodes: &[usize],

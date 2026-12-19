@@ -257,9 +257,27 @@ impl CommitState {
         mut measured: Measured,
         retained_reason: crate::memo::retained::RetainedFallbackReason,
     ) {
-        crate::runtime::commit::flatten::plain_reuse::restore_moved_and_undo(old_nodes, &mut measured.nodes, &measured.memo_reused, &mut self.apply_scratch.departing_glides, &mut self.memo_reuse.defer_patch_undo, &mut measured.layout);
-        measured.nodes.clear();
-        *spare_nodes = measured.nodes;
+        if let Some(mut patch) = measured.in_place_retained.take() {
+            retained::restore_in_place_patch(
+                old_nodes,
+                &mut patch,
+                &measured.memo_reused,
+                &mut self.apply_scratch.departing_glides,
+                &mut measured.layout,
+            );
+            self.memo_reuse.retained_scratch = patch.old_interior;
+        } else {
+            crate::runtime::commit::flatten::plain_reuse::restore_moved_and_undo(
+                old_nodes,
+                &mut measured.nodes,
+                &measured.memo_reused,
+                &mut self.apply_scratch.departing_glides,
+                &mut self.memo_reuse.defer_patch_undo,
+                &mut measured.layout,
+            );
+            measured.nodes.clear();
+            *spare_nodes = measured.nodes;
+        }
         if let Some(mut pending) = measured.memo_flattened {
             pending.clear();
             self.memo_reuse.pending_scratch = pending;

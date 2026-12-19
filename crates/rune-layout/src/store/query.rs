@@ -63,7 +63,14 @@ impl LayoutStore {
         if word >= self.box_written_slots.len() {
             self.box_written_slots.resize(word + 1, 0);
         }
-        self.box_written_slots[word] |= 1u64 << (idx & 63);
+        let bit = 1u64 << (idx & 63);
+        if self.phase == CommitPhase::PartialFlattening
+            && word < self.partial.saved_box_written_len
+            && (self.box_written_slots[word] & bit) == 0
+        {
+            self.partial.box_written_undo.push((word, self.box_written_slots[word]));
+        }
+        self.box_written_slots[word] |= bit;
     }
 
     #[inline]
@@ -75,6 +82,11 @@ impl LayoutStore {
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn boxes_clean_since_apply(&self) -> bool {
         self.boxes_clean_since_apply
+    }
+
+    #[inline]
+    pub fn has_any_box_written(&self) -> bool {
+        self.box_written_slots.iter().any(|&w| w != 0)
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -205,12 +217,20 @@ impl LayoutStore {
 
     #[inline]
     pub fn clear_leaf_hash(&mut self, slot: SlotId) -> u64 {
-        self.leaf_hashes.get_mut(slot.0 as usize).map_or(0, |h| core::mem::replace(h, 0))
+        let idx = slot.0 as usize;
+        if self.phase == CommitPhase::PartialFlattening && idx < self.partial.saved_meta_len && self.born_commit[idx] != self.commit_gen {
+            self.record_partial_slot_undo(slot.0);
+        }
+        self.leaf_hashes.get_mut(idx).map_or(0, |h| core::mem::replace(h, 0))
     }
 
     #[inline]
     pub fn set_leaf_hash(&mut self, slot: SlotId, hash: u64) {
-        if let Some(h) = self.leaf_hashes.get_mut(slot.0 as usize) { *h = hash; }
+        let idx = slot.0 as usize;
+        if self.phase == CommitPhase::PartialFlattening && idx < self.partial.saved_meta_len && self.born_commit[idx] != self.commit_gen {
+            self.record_partial_slot_undo(slot.0);
+        }
+        if let Some(h) = self.leaf_hashes.get_mut(idx) { *h = hash; }
     }
 
     #[inline]

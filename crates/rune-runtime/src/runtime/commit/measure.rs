@@ -539,7 +539,7 @@ impl Measurement<'_> {
             retained_rebuilt: 0,
             retained_region_reads: Vec::new(),
             eager_scroll_culls: self.eager_scroll_culls.take(),
-            virtual_splice_rollback: None,
+            virtual_splice_rollback: None, in_place_retained: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
         }
@@ -794,7 +794,7 @@ impl Measurement<'_> {
     #[doc(hidden)] pub retained_rebuilt: u64,
     #[doc(hidden)] pub retained_region_reads: Vec<(u64, crate::memo::RetainedRegionReads)>,
     #[doc(hidden)] pub eager_scroll_culls: Option<Vec<eager_scroll_cull::EagerCullViewport>>,
-    #[doc(hidden)] pub virtual_splice_rollback: Option<Box<retained::VirtualSpliceCheckpoint>>,
+    #[doc(hidden)] pub virtual_splice_rollback: Option<Box<retained::VirtualSpliceCheckpoint>>, #[doc(hidden)] pub in_place_retained: Option<retained::InPlaceRetainedPatch>,
     #[cfg(debug_assertions)]
     #[doc(hidden)] pub retained_snapshots: Vec<(u64, Vec<String>)>,
 }

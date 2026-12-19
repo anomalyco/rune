@@ -4,13 +4,18 @@ use crate::style::LayoutStyle;
 
 use super::commit::ReconcileMode;
 use super::slot::SlotId;
-use super::{LayoutStore, ParkedSlotLayout, UNMOUNTED};
+use super::{CommitPhase, LayoutStore, ParkedSlotLayout, UNMOUNTED};
 
 impl LayoutStore {
     pub fn rekey_and_reuse_batch(
         &mut self,
         items: impl ExactSizeIterator<Item = (u64, u64, SlotId, u32)> + Clone,
     ) {
+        debug_assert_ne!(
+            self.phase,
+            CommitPhase::PartialFlattening,
+            "rekey_and_reuse_batch requires a full commit",
+        );
         for (old_key, _, slot, _) in items.clone() {
             let removed = self.key_remove(old_key);
             debug_assert_eq!(removed, Some(slot.0));

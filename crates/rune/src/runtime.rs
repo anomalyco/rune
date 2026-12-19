@@ -956,6 +956,8 @@ pub mod commit {
         use std::rc::Rc;
         #[path = "commit/retained/coalesce_tests.rs"]
         mod coalesce_tests;
+        #[path = "commit/retained/in_place_tests.rs"]
+        mod in_place_tests;
         #[path = "commit/retained/latch_tests.rs"]
         mod latch_tests;
         #[path = "commit/retained/optimistic_subtree_tests.rs"]

@@ -330,3 +330,47 @@ fn is_line_widget_parent(n: &Node) -> bool {
         }
     });
 }
+
+/// Like [`preserve_unchanged_epochs`] for a same-size in-place retained splice whose replaced
+/// old nodes for `start..start + old_slice.len()` live in `old_slice`.
+#[doc(hidden)]
+pub fn preserve_unchanged_epochs_slice(
+    old_slice: &[Node],
+    start: usize,
+    nodes: &mut [Node],
+    text: &TextSystem,
+) {
+    let end = start + old_slice.len();
+    for (k, old) in old_slice.iter().enumerate() {
+        if old.is_moved_stub() {
+            continue;
+        }
+        let ni = start + k;
+        if ni >= nodes.len() || nodes[ni].epoch == old.epoch {
+            continue;
+        }
+        let new_lw = nodes[ni]
+            .parent()
+            .and_then(|p| nodes.get(p))
+            .is_some_and(is_line_widget_parent);
+        let old_lw = old.parent().is_some_and(|p| {
+            if p >= start && p < end {
+                let op = &old_slice[p - start];
+                if op.is_moved_stub() {
+                    new_lw
+                } else {
+                    is_line_widget_parent(op)
+                }
+            } else {
+                nodes.get(p).is_some_and(is_line_widget_parent)
+            }
+        });
+        if old_lw != new_lw {
+            continue;
+        }
+        if same_node(old, &nodes[ni], None, text) {
+            nodes[ni].epoch = old.epoch;
+            nodes[ni].clear_repainted();
+        }
+    }
+}
