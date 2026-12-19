@@ -15,12 +15,27 @@ impl RuntimeCore {
         )
     }
 
-    /// Whether the view has read [`Cx::keyboard_inset`](crate::Cx::keyboard_inset) or [`Cx::visible_viewport`](crate::Cx::visible_viewport), signaling
-    /// that the app manages keyboard-aware layout itself rather than relying on whole-canvas shift.
-    #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
+    /// Whether the last committed view (including reused memos/regions and mounted
+    /// `RetainedRegion`s) read [`Cx::keyboard_inset`](crate::Cx::keyboard_inset),
+    /// [`Cx::keyboard_inset_target`](crate::Cx::keyboard_inset_target), or
+    /// [`Cx::visible_viewport`](crate::Cx::visible_viewport).
+    #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
     #[inline]
     #[doc(hidden)] pub fn keyboard_inset_read(&self) -> bool {
-        self.host.keyboard_inset_read.get()
+        self.host.keyboard_inset_read || self.commit.retained.keyboard_inset_read()
+    }
+
+    /// Whether the web shell should suppress automatic whole-canvas `keyboardShift` for this commit
+    /// (and keep iOS scroll-drift realignment active), honoring
+    /// [`Cx::keyboard_shift`](crate::Cx::keyboard_shift).
+    #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
+    #[inline]
+    #[doc(hidden)] pub fn app_handles_keyboard(&self) -> bool {
+        match self.commit.defaults.keyboard_shift {
+            crate::KeyboardShift::Auto => self.keyboard_inset_read(),
+            crate::KeyboardShift::Enabled => false,
+            crate::KeyboardShift::Disabled => true,
+        }
     }
 
     /// Overrides the visible unoccluded viewport rect `[x, y, width, height]` in logical window

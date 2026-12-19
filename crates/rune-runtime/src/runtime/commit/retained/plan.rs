@@ -179,6 +179,7 @@ impl Measurement<'_> {
             builder: entry.builder.clone(),
             child: None,
             region_reads: crate::memo::RetainedRegionReads::NONE,
+            prev_keyboard_shift: entry.region_reads.keyboard_shift,
             expected_focused_input: old_focused_input,
             windowed_virtuals: Vec::new(),
             #[cfg(debug_assertions)]

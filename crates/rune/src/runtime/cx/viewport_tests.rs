@@ -443,3 +443,506 @@ fn keyboard_inset_read_latches_for_keyboard_inset_and_visible_viewport_only() {
     retype_rt.frame(0.0);
     assert!(retype_rt.core().keyboard_inset_read());
 }
+
+#[test]
+fn keyboard_inset_read_resets_per_commit_and_replays_through_memo_and_relayout() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        None,
+        Inset,
+        Target,
+        Visible,
+        MemoInset,
+        MemoTarget,
+        MemoVisible,
+    }
+    struct S {
+        mode: Mode,
+        tick: u32,
+        memo_builds: Cell<u32>,
+    }
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        let child = match s.mode {
+            Mode::None => el().key("idle").size(10.0, 10.0),
+            Mode::Inset => {
+                let _ = cx.keyboard_inset();
+                el().key("inset").size(10.0, 10.0)
+            }
+            Mode::Target => {
+                let _ = cx.keyboard_inset_target();
+                el().key("target").size(10.0, 10.0)
+            }
+            Mode::Visible => {
+                let _ = cx.visible_viewport();
+                el().key("visible").size(10.0, 10.0)
+            }
+            Mode::MemoInset => memo("m-inset", 0u8, || {
+                s.memo_builds.set(s.memo_builds.get() + 1);
+                let _ = cx.keyboard_inset();
+                el().key("mi").size(10.0, 10.0)
+            }),
+            Mode::MemoTarget => memo("m-target", 0u8, || {
+                s.memo_builds.set(s.memo_builds.get() + 1);
+                let _ = cx.keyboard_inset_target();
+                el().key("mt").size(10.0, 10.0)
+            }),
+            Mode::MemoVisible => memo("m-visible", 0u8, || {
+                s.memo_builds.set(s.memo_builds.get() + 1);
+                let _ = cx.visible_viewport();
+                el().key("mv").size(10.0, 10.0)
+            }),
+        };
+        col().key(format!("r-{}", s.tick)).child(child)
+    }
+
+    let mut rt = Runtime::new(
+        S { mode: Mode::None, tick: 0, memo_builds: Cell::new(0) },
+        view,
+        (390.0, 844.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    assert!(!rt.core().keyboard_inset_read());
+    assert!(!rt.core().app_handles_keyboard());
+
+    // Direct reads latch for that commit, survive resize-only Relayout, and release when removed.
+    rt.update(|s, _| {
+        s.mode = Mode::Inset;
+        s.tick += 1;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().keyboard_inset_read());
+    let rebuilds = rt.stats.rebuilds;
+    rt.set_viewport((400.0, 844.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.stats.rebuilds, rebuilds, "resize must take CommitKind::Relayout");
+    assert!(rt.core().keyboard_inset_read(), "Relayout must preserve keyboard_inset_read");
+
+    for mode in [Mode::None, Mode::Target, Mode::None, Mode::Visible, Mode::None] {
+        rt.update(|s, _| {
+            s.mode = mode;
+            s.tick += 1;
+        });
+        rt.frame(1.0 / 60.0);
+        let expect = !matches!(mode, Mode::None);
+        assert_eq!(rt.core().keyboard_inset_read(), expect);
+        assert_eq!(rt.core().app_handles_keyboard(), expect);
+    }
+
+    // Memo-wrapped reads replay across reused memos and release once the memo stops mounting.
+    for mode in [Mode::MemoInset, Mode::MemoTarget, Mode::MemoVisible] {
+        rt.state.memo_builds.set(0);
+        rt.update(|s, _| {
+            s.mode = mode;
+            s.tick += 1;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.memo_builds.get(), 1);
+        assert!(rt.core().keyboard_inset_read());
+
+        rt.update(|s, _| s.tick += 1);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.memo_builds.get(), 1, "memo must be reused on unrelated root rebuild");
+        assert!(rt.core().keyboard_inset_read(), "reused memo must replay keyboard_inset_read");
+
+        rt.update(|s, _| {
+            s.mode = Mode::None;
+            s.tick += 1;
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.core().keyboard_inset_read(), "unmounting memo must release keyboard_inset_read");
+    }
+}
+
+#[test]
+fn keyboard_inset_read_tracks_retained_regions_across_splices_and_unmount() {
+    use crate::{RetainedRegion, text};
+
+    struct S {
+        region_a: RetainedRegion,
+        region_b: RetainedRegion,
+        mount_a: bool,
+        a_read: bool,
+        phase: u32,
+        views: Cell<u32>,
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            region_a: RetainedRegion::new(),
+            region_b: RetainedRegion::new(),
+            mount_a: true,
+            a_read: false,
+            phase: 0,
+            views: Cell::new(0),
+        },
+        |s: &S, _cx: &mut Cx<S>| {
+            s.views.set(s.views.get() + 1);
+            let mut root = col().key("root").w_full().h_full();
+            if s.mount_a {
+                let panel_a = s
+                    .region_a
+                    .view("panel-a", |s: &S, cx: &mut Cx<S>| {
+                        let body = if s.a_read {
+                            memo("ret-a-kb", 0u8, || {
+                                let _ = cx.keyboard_inset();
+                                text("a-kb").key("a-lbl")
+                            })
+                        } else {
+                            text(format!("a-p{}", s.phase)).key("a-lbl")
+                        };
+                        el().key("panel-a-body").w_full().h_full().child(body)
+                    })
+                    .size(160.0, 40.0);
+                root = root.child(panel_a);
+            }
+            let panel_b = s
+                .region_b
+                .view("panel-b", |s: &S, _cx: &mut Cx<S>| {
+                    el().key("panel-b-body")
+                        .w_full()
+                        .h_full()
+                        .child(text(format!("b-p{}", s.phase)).key("b-lbl"))
+                })
+                .size(160.0, 40.0);
+            root.child(panel_b)
+        },
+        (200.0, 120.0),
+        Env::default(),
+    );
+
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1);
+    assert!(!rt.core().keyboard_inset_read());
+
+    // Retained splice in region_a reading cx.keyboard_inset() inside a memo latches.
+    rt.update_retained(|s, tx| {
+        s.a_read = true;
+        s.phase = 1;
+        tx.instant();
+        s.region_a.invalidate();
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1, "must take CommitKind::Retained");
+    assert_eq!(rt.retained_stats().splices, 1);
+    assert!(rt.core().keyboard_inset_read());
+
+    // Unrelated splice in region_b must NOT falsely unlatch region_a's read.
+    rt.update_retained(|s, tx| {
+        s.phase = 2;
+        tx.instant();
+        s.region_b.invalidate();
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1);
+    assert_eq!(rt.retained_stats().splices, 2);
+    assert!(rt.core().keyboard_inset_read(), "unrelated retained splice must keep latch");
+
+    // Re-splicing region_a while its memo is reused preserves the latch.
+    rt.update_retained(|s, tx| {
+        s.phase = 3;
+        tx.instant();
+        s.region_a.invalidate();
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1);
+    assert_eq!(rt.retained_stats().splices, 3);
+    assert!(rt.core().keyboard_inset_read());
+
+    // Removing the read in region_a releases cleanly on CommitKind::Retained.
+    rt.update_retained(|s, tx| {
+        s.a_read = false;
+        s.phase = 4;
+        tx.instant();
+        s.region_a.invalidate();
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1);
+    assert_eq!(rt.retained_stats().splices, 4);
+    assert!(!rt.core().keyboard_inset_read());
+
+    // Simultaneous splice of region_a (reading) and region_b (not reading) must not leak into region_b.
+    rt.update_retained(|s, tx| {
+        s.a_read = true;
+        s.phase = 5;
+        tx.instant();
+        s.region_a.invalidate();
+        s.region_b.invalidate();
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1);
+    assert!(rt.core().keyboard_inset_read());
+
+    rt.update_retained(|s, tx| {
+        s.a_read = false;
+        s.phase = 6;
+        tx.instant();
+        s.region_a.invalidate();
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1);
+    assert!(
+        !rt.core().keyboard_inset_read(),
+        "sibling retained region must not inherit keyboard_inset_read during multi-region splice",
+    );
+
+    // Unmounting region_a while it reads releases on the outer rebuild.
+    rt.update(|s, _| s.a_read = true);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().keyboard_inset_read());
+    rt.update(|s, _| s.mount_a = false);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().keyboard_inset_read());
+}
+
+#[test]
+fn keyboard_shift_policy_overrides_per_commit_and_resets_to_auto() {
+    use crate::KeyboardShift;
+
+    #[derive(Clone, Copy)]
+    enum ReadKind {
+        None,
+        Inset,
+        Target,
+        Visible,
+    }
+    struct S {
+        read: ReadKind,
+        policy: Option<KeyboardShift>,
+        seen_inset: Cell<f32>,
+    }
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        if let Some(policy) = s.policy {
+            cx.keyboard_shift(policy);
+        }
+        match s.read {
+            ReadKind::None => {}
+            ReadKind::Inset => s.seen_inset.set(cx.keyboard_inset()),
+            ReadKind::Target => s.seen_inset.set(cx.keyboard_inset_target()),
+            ReadKind::Visible => s.seen_inset.set(cx.visible_viewport()[3]),
+        }
+        el().size(10.0, 10.0)
+    }
+
+    let mut rt = Runtime::new(
+        S { read: ReadKind::None, policy: None, seen_inset: Cell::new(0.0) },
+        view,
+        (390.0, 844.0),
+        Env::default(),
+    );
+    rt.set_keyboard_inset(312.0);
+    rt.frame(0.0);
+    assert_eq!(KeyboardShift::default(), KeyboardShift::Auto);
+    assert!(!rt.core().keyboard_inset_read());
+    assert!(!rt.core().app_handles_keyboard());
+
+    // KeyboardShift::Enabled keeps automatic web keyboardShift active even when reading any getter.
+    for read in [ReadKind::Inset, ReadKind::Target, ReadKind::Visible] {
+        rt.update(|s, _| {
+            s.read = read;
+            s.policy = Some(KeyboardShift::Enabled);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.core().keyboard_inset_read());
+        assert!(!rt.core().app_handles_keyboard());
+    }
+    rt.update(|s, _| {
+        s.read = ReadKind::Inset;
+        s.policy = Some(KeyboardShift::Enabled);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.seen_inset.get(), 312.0);
+
+    // KeyboardShift::Disabled suppresses automatic shift without reading any getter.
+    rt.update(|s, _| {
+        s.read = ReadKind::None;
+        s.policy = Some(KeyboardShift::Disabled);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().keyboard_inset_read());
+    assert!(rt.core().app_handles_keyboard());
+
+    // Omitting Cx::keyboard_shift on the next commit resets back to Auto.
+    rt.update(|s, _| {
+        s.read = ReadKind::None;
+        s.policy = None;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().app_handles_keyboard());
+
+    rt.update(|s, _| s.read = ReadKind::Inset);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().app_handles_keyboard());
+}
+
+#[test]
+fn keyboard_shift_policy_last_call_wins_and_replays_on_memo_hit() {
+    use crate::KeyboardShift as K;
+
+    #[derive(Clone, Copy)]
+    enum MK { None, Single(usize, K), Repeat, Nested }
+    struct S { before: Option<K>, mk: MK, after: Option<K>, read: bool, ver: u8, tick: u32, builds: Cell<u32>, inner: Cell<u32> }
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        if s.read { let _ = cx.keyboard_inset(); }
+        if let Some(p) = s.before { cx.keyboard_shift(p); }
+        let mid = match s.mk {
+            MK::None => el().key("idle").size(10.0, 10.0),
+            MK::Single(i, p) => memo(format!("ks-s-{i}"), 0u8, || {
+                s.builds.set(s.builds.get() + 1);
+                cx.keyboard_shift(p);
+                el().key("ms").size(10.0, 10.0)
+            }),
+            MK::Repeat => memo("ks-rep", 0u8, || {
+                s.builds.set(s.builds.get() + 1);
+                for p in [K::Disabled, K::Enabled, K::Disabled] { cx.keyboard_shift(p); }
+                el().key("mr").size(10.0, 10.0)
+            }),
+            MK::Nested => memo("ks-out", s.ver, || {
+                s.builds.set(s.builds.get() + 1);
+                cx.keyboard_shift(K::Disabled);
+                let inner = memo("ks-in", 0u8, || {
+                    s.inner.set(s.inner.get() + 1);
+                    cx.keyboard_shift(K::Enabled);
+                    el().key("mi").size(10.0, 10.0)
+                });
+                col().key("mo").child(inner)
+            }),
+        };
+        if let Some(p) = s.after { cx.keyboard_shift(p); }
+        col().key(format!("r-{}", s.tick)).child(mid)
+    }
+
+    let mut rt = Runtime::new(
+        S { before: None, mk: MK::None, after: None, read: false, ver: 0, tick: 0, builds: Cell::new(0), inner: Cell::new(0) },
+        view, (390.0, 844.0), Env::default(),
+    );
+    rt.frame(0.0);
+
+    // Direct last-call-wins, including explicit Auto overriding Enabled/Disabled.
+    for (b, a, read, want, handles) in [
+        (K::Disabled, K::Enabled, true, K::Enabled, false),
+        (K::Enabled, K::Disabled, false, K::Disabled, true),
+        (K::Disabled, K::Auto, false, K::Auto, false),
+        (K::Enabled, K::Auto, true, K::Auto, true),
+    ] {
+        rt.update(|s, _| { s.before = Some(b); s.after = Some(a); s.mk = MK::None; s.read = read; s.tick += 1; });
+        rt.frame(1.0 / 60.0);
+        assert_eq!((rt.core().commit.defaults.keyboard_shift, rt.core().app_handles_keyboard()), (want, handles));
+    }
+
+    // Memo-hit replay for Disabled/Enabled/Auto, plus last-call-wins before and after the memo.
+    for (i, (b, mp, a, read, want, handles)) in [
+        (None, K::Disabled, None, false, K::Disabled, true),
+        (None, K::Enabled, None, true, K::Enabled, false),
+        (Some(K::Disabled), K::Auto, None, false, K::Auto, false),
+        (Some(K::Disabled), K::Enabled, None, true, K::Enabled, false),
+        (None, K::Disabled, Some(K::Auto), false, K::Auto, false),
+        (None, K::Disabled, Some(K::Enabled), true, K::Enabled, false),
+    ].into_iter().enumerate() {
+        rt.state.builds.set(0);
+        rt.update(|s, _| { s.before = b; s.mk = MK::Single(i, mp); s.after = a; s.read = read; s.tick += 1; });
+        rt.frame(1.0 / 60.0);
+        assert_eq!((rt.state.builds.get(), rt.core().commit.defaults.keyboard_shift, rt.core().app_handles_keyboard()), (1, want, handles));
+        rt.update(|s, _| s.tick += 1);
+        rt.frame(1.0 / 60.0);
+        assert_eq!((rt.state.builds.get(), rt.core().commit.defaults.keyboard_shift, rt.core().app_handles_keyboard()), (1, want, handles));
+        rt.update(|s, _| { s.mk = MK::None; s.before = None; s.after = None; s.tick += 1; });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.core().commit.defaults.keyboard_shift, K::Auto);
+    }
+
+    // Repeated call inside one memo (Disabled -> Enabled -> Disabled) keeps Disabled on replay.
+    rt.state.builds.set(0);
+    rt.update(|s, _| { s.mk = MK::Repeat; s.read = false; s.tick += 1; });
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.builds.get(), rt.core().commit.defaults.keyboard_shift), (1, K::Disabled));
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.builds.get(), rt.core().commit.defaults.keyboard_shift), (1, K::Disabled));
+
+    // Nested memo: inner hit overrides outer on both outer miss and subsequent outer hit.
+    rt.state.builds.set(0);
+    rt.state.inner.set(0);
+    rt.update(|s, _| { s.mk = MK::Nested; s.read = true; s.tick += 1; });
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.builds.get(), rt.state.inner.get(), rt.core().commit.defaults.keyboard_shift), (1, 1, K::Enabled));
+    rt.update(|s, _| { s.ver = 1; s.tick += 1; });
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.builds.get(), rt.state.inner.get(), rt.core().commit.defaults.keyboard_shift), (2, 1, K::Enabled));
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.builds.get(), rt.state.inner.get(), rt.core().commit.defaults.keyboard_shift), (2, 1, K::Enabled));
+}
+
+#[test]
+fn keyboard_shift_policy_in_retained_region_restores_auto_when_removed() {
+    use crate::{KeyboardShift as K, RetainedRegion, text};
+
+    struct S { a: RetainedRegion, b: RetainedRegion, root_p: Option<K>, read: bool, a_p: Option<K>, a_memo: bool, phase: u32, views: Cell<u32>, a_builds: Cell<u32> }
+    let mut rt = Runtime::new(
+        S { a: RetainedRegion::new(), b: RetainedRegion::new(), root_p: None, read: false, a_p: Some(K::Disabled), a_memo: false, phase: 0, views: Cell::new(0), a_builds: Cell::new(0) },
+        |s: &S, cx: &mut Cx<S>| {
+            s.views.set(s.views.get() + 1);
+            if s.read { let _ = cx.keyboard_inset(); }
+            if let Some(p) = s.root_p { cx.keyboard_shift(p); }
+            let pa = s.a.view("panel-a", |s: &S, cx: &mut Cx<S>| {
+                let body = if s.a_memo {
+                    let p = s.a_p.unwrap();
+                    memo("ret-a-ks", p, || { s.a_builds.set(s.a_builds.get() + 1); cx.keyboard_shift(p); text("a-m").key("a-lbl") })
+                } else {
+                    if let Some(p) = s.a_p { cx.keyboard_shift(p); }
+                    text(format!("a-p{}", s.phase)).key("a-lbl")
+                };
+                el().key("panel-a-body").w_full().h_full().child(body)
+            }).size(160.0, 40.0);
+            let pb = s.b.view("panel-b", |s: &S, _cx: &mut Cx<S>| {
+                el().key("panel-b-body").w_full().h_full().child(text(format!("b-p{}", s.phase)).key("b-lbl"))
+            }).size(160.0, 40.0);
+            col().key("root").w_full().h_full().child(pa).child(pb)
+        },
+        (200.0, 120.0), Env::default(),
+    );
+    let splice = |rt: &mut Runtime<S>, inv_a: bool, f: fn(&mut S)| {
+        rt.update_retained(|s, tx| { f(s); s.phase += 1; tx.instant(); if inv_a { s.a.invalidate(); } else { s.b.invalidate(); } });
+        rt.frame(0.0);
+    };
+
+    rt.frame(0.0);
+    assert_eq!((rt.state.views.get(), rt.core().commit.defaults.keyboard_shift, rt.core().app_handles_keyboard()), (1, K::Disabled, true));
+    // Unchanged policy in region_a and unrelated splice in region_b stay on CommitKind::Retained.
+    for inv_a in [true, false] {
+        splice(&mut rt, inv_a, |_| {});
+        assert_eq!((rt.state.views.get(), rt.core().commit.defaults.keyboard_shift), (1, K::Disabled));
+    }
+    // Stopping keyboard_shift in region_a on splice falls back and restores Auto; next splice stays retained.
+    splice(&mut rt, true, |s| s.a_p = None);
+    assert_eq!((rt.state.views.get(), rt.core().commit.defaults.keyboard_shift, rt.core().app_handles_keyboard()), (2, K::Auto, false));
+    splice(&mut rt, true, |_| {});
+    assert_eq!(rt.state.views.get(), 2);
+
+    // Memo inside region_a replays across both retained splice and full rebuild, and restores Auto on removal.
+    rt.update(|s, _| { s.a_p = Some(K::Disabled); s.a_memo = true; });
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.views.get(), rt.state.a_builds.get(), rt.core().commit.defaults.keyboard_shift), (3, 1, K::Disabled));
+    splice(&mut rt, true, |_| {});
+    assert_eq!((rt.state.views.get(), rt.state.a_builds.get(), rt.core().commit.defaults.keyboard_shift), (3, 1, K::Disabled));
+    rt.update(|_, _| {});
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.views.get(), rt.state.a_builds.get(), rt.core().commit.defaults.keyboard_shift), (4, 1, K::Disabled));
+    splice(&mut rt, true, |s| { s.a_p = None; s.a_memo = false; });
+    assert_eq!((rt.state.views.get(), rt.core().commit.defaults.keyboard_shift), (5, K::Auto));
+
+    // Removing Enabled while root reads keyboard_inset restores Auto (app_handles_keyboard = true),
+    // and removing an explicit Auto restores root's Disabled override.
+    rt.update(|s, _| { s.read = true; s.a_p = Some(K::Enabled); });
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.core().commit.defaults.keyboard_shift, rt.core().app_handles_keyboard()), (K::Enabled, false));
+    splice(&mut rt, true, |s| s.a_p = None);
+    assert_eq!((rt.core().commit.defaults.keyboard_shift, rt.core().app_handles_keyboard()), (K::Auto, true));
+
+    rt.update(|s, _| { s.read = false; s.root_p = Some(K::Disabled); s.a_p = Some(K::Auto); });
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.core().commit.defaults.keyboard_shift, rt.core().app_handles_keyboard()), (K::Auto, false));
+    splice(&mut rt, true, |s| s.a_p = None);
+    assert_eq!((rt.core().commit.defaults.keyboard_shift, rt.core().app_handles_keyboard()), (K::Disabled, true));
+}

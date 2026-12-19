@@ -17,7 +17,7 @@ mod dep_scratch;
 #[doc(hidden)] pub use api::{
     read_a11y_active, read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
     read_external_generation,
-    read_field_selection, read_keyboard_resizes_viewport, read_layout, read_layout_with,
+    read_field_selection, read_keyboard_inset, read_keyboard_resizes_viewport, record_keyboard_shift, read_layout, read_layout_with,
     read_network_status, read_popup_open, read_selection, read_shader_status,
     read_shortcuts_inhibit_status, read_system_chrome, read_touch_selection,
     read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_focused,
@@ -53,6 +53,10 @@ pub use api::{
     WindowHeight(f32),
     /// A `Cx::visible_viewport` read, and the unoccluded rect in view points it returned.
     VisibleViewport([f32; 4]),
+    /// A `Cx::keyboard_inset` or `Cx::keyboard_inset_target` read (invalidated via `languages_gen`).
+    KeyboardInset,
+    /// A `Cx::keyboard_shift` policy call replayed on memo reuse (last call wins).
+    KeyboardShift(crate::KeyboardShift),
     /// A `Cx::unoccluded_viewport_size` read, and the pre-keyboard size in view points it returned.
     UnoccludedViewportSize((f32, f32)),
     /// A `Cx::keyboard_resizes_viewport` read, and the flag it returned.
@@ -98,6 +102,8 @@ impl PartialEq for Read {
             (Read::WindowWidth(a), Read::WindowWidth(b)) => a == b,
             (Read::WindowHeight(a), Read::WindowHeight(b)) => a == b,
             (Read::VisibleViewport(a), Read::VisibleViewport(b)) => a == b,
+            (Read::KeyboardInset, Read::KeyboardInset) => true,
+            (Read::KeyboardShift(a), Read::KeyboardShift(b)) => a == b,
             (Read::UnoccludedViewportSize(a), Read::UnoccludedViewportSize(b)) => a == b,
             (Read::KeyboardResizesViewport(a), Read::KeyboardResizesViewport(b)) => a == b,
             (Read::WindowFocused(a), Read::WindowFocused(b)) => a == b,
@@ -140,6 +146,8 @@ impl Seen {
             Read::WindowWidth(width) => self.window_size.0 == *width,
             Read::WindowHeight(height) => self.window_size.1 == *height,
             Read::VisibleViewport(rect) => self.viewport_metrics.visible == *rect,
+            Read::KeyboardInset => true,
+            Read::KeyboardShift(_) => true,
             Read::UnoccludedViewportSize(size) => self.viewport_metrics.unoccluded == *size,
             Read::KeyboardResizesViewport(resizes) => self.viewport_metrics.keyboard_resizes == *resizes,
             Read::WindowFocused(focused) => self.window_focused == *focused,
@@ -179,12 +187,12 @@ impl Seen {
             Read::TouchSelection(_) => note_read(&mut replayed.layout, TOUCH_SELECTION, None),
             Read::WindowWidth(_) => replayed.window_size.width = true,
             Read::WindowHeight(_) => replayed.window_size.height = true,
-            Read::WindowSize(_)
-            | Read::VisibleViewport(_)
-            | Read::UnoccludedViewportSize(_)
-            | Read::KeyboardResizesViewport(_) => {
+            Read::WindowSize(_) | Read::UnoccludedViewportSize(_) | Read::KeyboardResizesViewport(_) => {
                 replayed.window_size = crate::runtime::WindowSizeRead::BOTH;
             }
+            Read::VisibleViewport(_) => { replayed.window_size = crate::runtime::WindowSizeRead::BOTH; replayed.keyboard_inset = true; }
+            Read::KeyboardInset => replayed.keyboard_inset = true,
+            Read::KeyboardShift(policy) => replayed.keyboard_shift = Some(*policy),
             Read::WindowFocused(..) => replayed.window_focused = true,
             Read::A11yActive(..) => replayed.a11y_active = true,
             Read::PopupOpen(..) => {}
@@ -237,7 +245,9 @@ impl Seen {
         }
     }
     for read in cx {
-        if !frame.cx.contains(read) {
+        if let Read::KeyboardShift(policy) = read {
+            if let Some(slot) = frame.cx.iter_mut().find_map(|r| match r { Read::KeyboardShift(p) => Some(p), _ => None }) { *slot = *policy; } else { frame.cx.push(Read::KeyboardShift(*policy)); }
+        } else if !frame.cx.contains(read) {
             frame.cx.push(read.clone());
         }
     }
@@ -254,8 +264,8 @@ impl Seen {
     pub shader_statuses: Vec<u64>,
     #[doc(hidden)] pub network_status: bool,
     pub shortcuts_inhibit_status: bool,
-    #[doc(hidden)] pub clock_generation: bool,
-    pub wall_wake: Option<i128>,
+    #[doc(hidden)] pub clock_generation: bool, #[doc(hidden)] pub keyboard_inset: bool,
+    pub wall_wake: Option<i128>, #[doc(hidden)] pub keyboard_shift: Option<crate::KeyboardShift>,
     #[doc(hidden)] pub retained_seen: bool,
     pub layout: crate::runtime::layout_read::LayoutReads,
 }
@@ -652,16 +662,16 @@ fn end_recording(
 #[doc(hidden)] pub struct RetainedRegionReads {
     pub window_size: crate::runtime::WindowSizeRead,
     #[doc(hidden)] pub window_focused: bool,
-    pub clock_generation: bool,
-    #[doc(hidden)] pub wall_wake: Option<i128>,
+    pub clock_generation: bool, #[doc(hidden)] pub keyboard_inset: bool,
+    #[doc(hidden)] pub wall_wake: Option<i128>, #[doc(hidden)] pub keyboard_shift: Option<crate::KeyboardShift>,
 }
 
 impl RetainedRegionReads {
     #[doc(hidden)] pub const NONE: Self = Self {
         window_size: crate::runtime::WindowSizeRead::NONE,
         window_focused: false,
-        clock_generation: false,
-        wall_wake: None,
+        clock_generation: false, keyboard_inset: false,
+        wall_wake: None, keyboard_shift: None,
     };
 
     #[inline]
@@ -669,7 +679,7 @@ impl RetainedRegionReads {
         Self {
             window_size: self.window_size.merge(other.window_size),
             window_focused: self.window_focused || other.window_focused,
-            clock_generation: self.clock_generation || other.clock_generation,
+            clock_generation: self.clock_generation || other.clock_generation, keyboard_inset: self.keyboard_inset || other.keyboard_inset, keyboard_shift: other.keyboard_shift.or(self.keyboard_shift),
             wall_wake: match (self.wall_wake, other.wall_wake) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
@@ -681,7 +691,7 @@ impl RetainedRegionReads {
     #[doc(hidden)] pub fn is_empty(self) -> bool {
         self.window_size == crate::runtime::WindowSizeRead::NONE
             && !self.window_focused
-            && !self.clock_generation
+            && !self.clock_generation && !self.keyboard_inset && self.keyboard_shift.is_none()
             && self.wall_wake.is_none()
     }
 }
@@ -701,8 +711,8 @@ impl RetainedRegionReads {
                     if let Some(s) = scopes.last_mut() {
                         s.replayed.window_size = prev.window_size;
                         s.replayed.window_focused = prev.window_focused;
-                        s.replayed.clock_generation = prev.clock_generation;
-                        s.replayed.wall_wake = prev.wall_wake;
+                        s.replayed.clock_generation = prev.clock_generation; s.replayed.keyboard_inset = prev.keyboard_inset;
+                        s.replayed.wall_wake = prev.wall_wake; s.replayed.keyboard_shift = prev.keyboard_shift;
                     }
                 });
             }
@@ -715,8 +725,8 @@ impl RetainedRegionReads {
                 crate::runtime::WindowSizeRead::NONE,
             ),
             window_focused: std::mem::replace(&mut s.replayed.window_focused, false),
-            clock_generation: std::mem::replace(&mut s.replayed.clock_generation, false),
-            wall_wake: s.replayed.wall_wake.take(),
+            clock_generation: std::mem::replace(&mut s.replayed.clock_generation, false), keyboard_inset: std::mem::replace(&mut s.replayed.keyboard_inset, false),
+            wall_wake: s.replayed.wall_wake.take(), keyboard_shift: s.replayed.keyboard_shift.take(),
         })
     });
     let mut restore = Restore(prev);
@@ -730,8 +740,8 @@ impl RetainedRegionReads {
                 clock_generation: std::mem::replace(
                     &mut s.replayed.clock_generation,
                     prev.clock_generation,
-                ),
-                wall_wake: std::mem::replace(&mut s.replayed.wall_wake, prev.wall_wake),
+                ), keyboard_inset: std::mem::replace(&mut s.replayed.keyboard_inset, prev.keyboard_inset),
+                wall_wake: std::mem::replace(&mut s.replayed.wall_wake, prev.wall_wake), keyboard_shift: std::mem::replace(&mut s.replayed.keyboard_shift, prev.keyboard_shift),
             }
         } else {
             RetainedRegionReads::NONE

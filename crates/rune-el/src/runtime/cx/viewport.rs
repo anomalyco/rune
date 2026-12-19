@@ -182,13 +182,21 @@ impl CxCore {
     #[inline]
     #[doc(hidden)] pub fn keyboard_inset(&self) -> f32 {
         self.keyboard_inset_read.set(true);
+        crate::memo::read_keyboard_inset();
         self.keyboard_inset
     }
 
     #[inline]
     #[doc(hidden)] pub fn keyboard_inset_target(&self) -> f32 {
         self.keyboard_inset_read.set(true);
+        crate::memo::read_keyboard_inset();
         self.keyboard_inset_target
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn keyboard_shift(&mut self, policy: KeyboardShift) {
+        self.defaults.keyboard_shift = policy;
+        crate::memo::record_keyboard_shift(policy);
     }
 
     #[inline]

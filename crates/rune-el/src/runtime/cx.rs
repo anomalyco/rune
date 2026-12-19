@@ -15,7 +15,7 @@ pub mod provided;
 pub mod shortcuts_inhibit;
 #[doc(hidden)] pub mod viewport;
 #[doc(hidden)] pub mod window;
-pub use display_features::{DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState}; pub use edr_headroom::EdrHeadroom; pub use keyboard_inset::KeyboardCurve; pub use provided::{Provided, provided};
+pub use display_features::{DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState}; pub use edr_headroom::EdrHeadroom; pub use keyboard_inset::{KeyboardCurve, KeyboardShift}; pub use provided::{Provided, provided};
 #[doc(hidden)] pub use {provided::{ScopeNode, capture_provided, with_provided}, shader_status::{ShaderStatusCell, note_shader_read}, viewport::ViewportMetrics, window::WindowSizeRead};
 
 #[derive(Clone, Copy, Debug)]
@@ -48,7 +48,7 @@ impl Default for Env {
     #[doc(hidden)] pub focus_into_popovers: bool,
     pub option_tab: bool,
     #[doc(hidden)] pub no_focus_rescue: bool,
-    pub keyboard_focus_only: bool,
+    pub keyboard_focus_only: bool, pub keyboard_shift: KeyboardShift,
     #[doc(hidden)] pub force_focus_rings: bool,
     pub marks: Rc<[super::TextMark]>,
 }
@@ -245,7 +245,7 @@ impl CxCore {
             (&self.wm_state_read, &other.wm_state_read), (&self.window_focused_read, &other.window_focused_read),
             (&self.primary_pointer_read, &other.primary_pointer_read),
             (&self.edr_headroom_read, &other.edr_headroom_read),
-            (&self.network_status_read, &other.network_status_read), (&self.clock_generation_read, &other.clock_generation_read), (&self.shortcuts_inhibit_status_read, &other.shortcuts_inhibit_status_read),
+            (&self.network_status_read, &other.network_status_read), (&self.clock_generation_read, &other.clock_generation_read), (&self.shortcuts_inhibit_status_read, &other.shortcuts_inhibit_status_read), (&*self.keyboard_inset_read, &*other.keyboard_inset_read),
         ] {
             dst.set(dst.get() || src.get());
         }
