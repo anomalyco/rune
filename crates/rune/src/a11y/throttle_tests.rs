@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use super::{Effect, Event, MOTION_MAX_DEFER, SYNC_INTERVAL, State, is_defer_deadline, step};
+use super::{Effect, Event, GEOMETRY_SETTLE_DEBOUNCE, MOTION_MAX_DEFER, SYNC_INTERVAL, State, is_defer_deadline, step};
 use crate::a11y::AccessibilityLink;
 use crate::a11y::tests_support::ak_node;
 use crate::{Cx, El, Env, LiveRegion, Runtime, Tx, col, el, text};
@@ -29,15 +29,7 @@ fn poll_commit_pacing_coalesces_within_80ms_and_flushes_on_deadline_or_urgent() 
     // MUST stay in CommitCooldown with deadline() == None (no spurious 80 ms wake timer).
     let t_idle = t0 + Duration::from_millis(8);
     assert!(
-        step(
-            &mut state,
-            Event::Turn {
-                now: t_idle,
-                motion: false,
-                streaming: false,
-                urgent: false,
-            },
-        )
+        step(&mut state, Event::Turn { now: t_idle, motion: false, streaming: false, urgent: false, geometry_only_dirty: false })
         .is_empty()
     );
     assert_eq!(state, State::CommitCooldown { last_sync: t0 });
@@ -80,15 +72,7 @@ fn poll_commit_pacing_coalesces_within_80ms_and_flushes_on_deadline_or_urgent() 
     // 80 ms does not bypass HoldingCommit.
     let t3 = t0 + Duration::from_millis(48);
     assert!(
-        step(
-            &mut state,
-            Event::Turn {
-                now: t3,
-                motion: false,
-                streaming: false,
-                urgent: false
-            },
-        )
+        step(&mut state, Event::Turn { now: t3, motion: false, streaming: false, urgent: false, geometry_only_dirty: false })
         .is_empty()
     );
     assert_eq!(
@@ -100,15 +84,7 @@ fn poll_commit_pacing_coalesces_within_80ms_and_flushes_on_deadline_or_urgent() 
 
     // Deadline wake after commits stop flushes trailing state and returns cleanly to Rest.
     let due = t0 + SYNC_INTERVAL;
-    let fx: Vec<_> = step(
-        &mut state,
-        Event::Turn {
-            now: due,
-            motion: false,
-            streaming: false,
-            urgent: false,
-        },
-    )
+    let fx: Vec<_> = step(&mut state, Event::Turn { now: due, motion: false, streaming: false, urgent: false, geometry_only_dirty: false })
     .into_iter()
     .collect();
     assert_eq!(fx, [Effect::SyncNow]);
@@ -172,15 +148,7 @@ fn poll_commit_pacing_coalesces_within_80ms_and_flushes_on_deadline_or_urgent() 
         .is_empty()
     );
     assert!(state.deadline().is_some());
-    let fx: Vec<_> = step(
-        &mut state,
-        Event::Turn {
-            now: t_urgent + Duration::from_millis(16),
-            motion: false,
-            streaming: false,
-            urgent: true,
-        },
-    )
+    let fx: Vec<_> = step(&mut state, Event::Turn { now: t_urgent + Duration::from_millis(16), motion: false, streaming: false, urgent: true, geometry_only_dirty: false })
     .into_iter()
     .collect();
     assert_eq!(fx, [Effect::SyncNow]);
@@ -648,16 +616,8 @@ fn poll_commits_flush_immediately_on_proxy_focus_a11y_modal_live_region_and_moti
     rt.touch(1, TouchPhase::Moved, sx, sy - 40.0, 0.016);
     rt.frame(1.0 / 60.0);
     assert!(rt.core().a11y_scroll_active());
-    assert!(
-        link.update_paced(rt.core_mut(), &mut throttle, t_scroll)
-            .is_none()
-    );
-    assert_eq!(
-        throttle,
-        State::Defer {
-            cap_due: t_scroll + MOTION_MAX_DEFER
-        }
-    );
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t_scroll).is_none());
+    assert_eq!(throttle, State::Defer { cap_due: t_scroll + MOTION_MAX_DEFER, settle_due: t_scroll + GEOMETRY_SETTLE_DEBOUNCE });
 
     // Hold scroll updates in Defer with only the 1000 ms safety cap, then end scroll and let
     // motion settle while a poll commit also lands.
@@ -671,13 +631,9 @@ fn poll_commits_flush_immediately_on_proxy_focus_a11y_modal_live_region_and_moti
         )
         .is_none()
     );
-    assert_eq!(
-        throttle,
-        State::Defer {
-            cap_due: t_scroll + MOTION_MAX_DEFER
-        }
-    );
-    assert_eq!(throttle.deadline(), Some(t_scroll + MOTION_MAX_DEFER));
+    let t_s1 = t_scroll + Duration::from_millis(16);
+    assert_eq!(throttle, State::Defer { cap_due: t_scroll + MOTION_MAX_DEFER, settle_due: t_s1 + GEOMETRY_SETTLE_DEBOUNCE });
+    assert_eq!(throttle.deadline(), Some(t_s1 + GEOMETRY_SETTLE_DEBOUNCE));
 
     rt.touch(1, TouchPhase::Ended, sx, sy - 70.0, 0.048);
     for _ in 0..360 {
@@ -829,8 +785,8 @@ fn spring_live_size_and_window_motion_pace_non_urgent_commits_while_keeping_urge
     assert!(rt.core().animating, "spring transition must be animating");
     assert!(rt.core().a11y_motion_active(), "spring animation must set motion_active");
     assert!(link.update_paced(rt.core_mut(), &mut throttle, t0).is_none());
-    assert_eq!(throttle, State::Defer { cap_due: t0 + MOTION_MAX_DEFER });
-    assert_eq!(throttle.deadline(), Some(t0 + MOTION_MAX_DEFER));
+    assert_eq!(throttle, State::Defer { cap_due: t0 + MOTION_MAX_DEFER, settle_due: t0 + GEOMETRY_SETTLE_DEBOUNCE });
+    assert_eq!(throttle.deadline(), Some(t0 + GEOMETRY_SETTLE_DEBOUNCE));
 
     rt.update(|s, _| s.tag += 1);
     rt.frame(1.0 / 60.0);
@@ -840,7 +796,7 @@ fn spring_live_size_and_window_motion_pace_non_urgent_commits_while_keeping_urge
             .is_none(),
         "non-urgent commit during active spring animation must stay deferred"
     );
-    assert_eq!(throttle.deadline(), Some(t0 + MOTION_MAX_DEFER));
+    assert_eq!(throttle.deadline(), Some(t0 + Duration::from_millis(16) + GEOMETRY_SETTLE_DEBOUNCE));
 
     // 2b. User pointer input (CommitWhy::INPUT) during active spring animation flushes at 0 ms,
     //     while the next geometry-only spring tick stays deferred in State::Defer.
@@ -856,7 +812,7 @@ fn spring_live_size_and_window_motion_pace_non_urgent_commits_while_keeping_urge
         link.update_paced(rt.core_mut(), &mut throttle, t_input).is_some(),
         "CommitWhy::INPUT button press must flush at 0 ms during active spring animation"
     );
-    assert_eq!(throttle, State::Defer { cap_due: t0 + MOTION_MAX_DEFER });
+    assert_eq!(throttle, State::Defer { cap_due: t0 + MOTION_MAX_DEFER, settle_due: t_input + GEOMETRY_SETTLE_DEBOUNCE });
     rt.frame(1.0 / 60.0);
     assert!(rt.core().a11y_motion_active());
     assert!(!crate::a11y::tree::dirty_state(rt.core().semantic_view()).urgent_semantic_dirty);
@@ -978,15 +934,21 @@ fn spring_live_size_and_window_motion_pace_non_urgent_commits_while_keeping_urge
 fn urgent_motion_turn_preserves_defer_cap_until_deadline() {
     let t0 = crate::time::now();
     let cap = t0 + MOTION_MAX_DEFER;
-    let mut state = State::Defer { cap_due: cap };
-    let before = Event::Turn { now: t0 + Duration::from_millis(400), motion: true, streaming: false, urgent: true };
+    let mut state = State::Defer { cap_due: cap, settle_due: t0 + GEOMETRY_SETTLE_DEBOUNCE };
+    let t_mid = t0 + Duration::from_millis(400);
+    let before = Event::Turn { now: t_mid, motion: true, streaming: false, urgent: true, geometry_only_dirty: false };
     assert!(!is_defer_deadline(state, before));
     assert_eq!(step(&mut state, before).into_iter().collect::<Vec<_>>(), [Effect::SyncNow]);
-    assert_eq!(state, State::Defer { cap_due: cap });
-    let at_cap = Event::Turn { now: cap, motion: true, streaming: false, urgent: true };
+    assert_eq!(state, State::Defer { cap_due: cap, settle_due: t_mid + GEOMETRY_SETTLE_DEBOUNCE });
+    let at_cap = Event::Turn { now: cap, motion: true, streaming: false, urgent: true, geometry_only_dirty: false };
     assert!(is_defer_deadline(state, at_cap));
     assert_eq!(step(&mut state, at_cap).into_iter().collect::<Vec<_>>(), [Effect::SyncNow]);
-    assert_eq!(state, State::Defer { cap_due: cap + MOTION_MAX_DEFER });
-    let past_cap = Event::Turn { now: cap + MOTION_MAX_DEFER + Duration::from_millis(5), motion: true, streaming: false, urgent: true };
-    assert!(is_defer_deadline(state, past_cap));
+    assert_eq!(state, State::SettleCooldown { last_sync: cap });
+    let next_cap = cap + MOTION_MAX_DEFER;
+    let next_state = State::Defer { cap_due: next_cap, settle_due: next_cap };
+    let past_cap = Event::Turn { now: next_cap + Duration::from_millis(5), motion: true, streaming: false, urgent: true, geometry_only_dirty: false };
+    assert!(is_defer_deadline(next_state, past_cap));
 }
+
+#[path = "throttle_settle_tests.rs"]
+mod settle_tests;

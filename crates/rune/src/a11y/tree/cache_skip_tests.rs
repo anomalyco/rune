@@ -762,7 +762,7 @@ fn mid_motion_suppresses_bounds_only_churn_and_flushes_settled_bounds_on_rest() 
     }
     assert!(!rt.core().a11y_non_streaming_motion_active());
     let settled = link
-        .update_paced(rt.core_mut(), &mut throttle, t_urg + Duration::from_millis(16))
+        .update_paced(rt.core_mut(), &mut throttle, t_urg + crate::a11y::throttle::GEOMETRY_SETTLE_DEBOUNCE)
         .expect("post-motion settle flush");
     mirror.apply(settled.clone());
     mirror.assert_matches_full(&rt, "post-motion settle flush");
@@ -923,8 +923,9 @@ fn repeated_urgent_updates_do_not_starve_motion_deadline_bounds_flush() {
     assert!(rt.core().a11y_non_streaming_motion_active());
     let t_defer = t0 + Duration::from_millis(16);
     let cap = t_defer + MOTION_MAX_DEFER;
+    let settle = crate::a11y::throttle::GEOMETRY_SETTLE_DEBOUNCE;
     assert!(link.update_paced(rt.core_mut(), &mut throttle, t_defer).is_none());
-    assert_eq!(throttle.deadline(), Some(cap));
+    assert_eq!(throttle.deadline(), Some(t_defer + settle));
 
     let click_action = |rt: &mut Runtime<S>, expected: usize| {
         let (ax, ay) = rt.find("action").expect("action center");
@@ -954,7 +955,7 @@ fn repeated_urgent_updates_do_not_starve_motion_deadline_bounds_flush() {
         let label = format!("Clicks {step}");
         assert!(upd.nodes.iter().any(|(id, n)| *id == action_id && n.label() == Some(label.as_str())));
         assert!(!upd.nodes.iter().any(|(id, _)| *id == moved_id));
-        assert_eq!(throttle.deadline(), Some(cap));
+        assert_eq!(throttle.deadline(), Some((t_defer + Duration::from_millis(offset_ms) + settle).min(cap)));
         mirror.apply(upd);
         assert_eq!(mirror.by_key("moved-btn").unwrap().1.bounds().unwrap().x0, x0_init);
     }
@@ -966,7 +967,8 @@ fn repeated_urgent_updates_do_not_starve_motion_deadline_bounds_flush() {
     let due_upd = sync_at(&mut rt, &mut throttle, cap, dispatch_dur);
     assert!(due_upd.nodes.iter().any(|(id, n)| *id == action_id && n.label() == Some("Clicks 3")));
     assert!(due_upd.nodes.iter().any(|(id, _)| *id == moved_id));
-    assert_eq!(throttle.deadline(), Some(cap + dispatch_dur + MOTION_MAX_DEFER));
+    assert_eq!(throttle, ThrottleState::SettleCooldown { last_sync: cap + dispatch_dur });
+    assert_eq!(throttle.deadline(), None);
     mirror.apply(due_upd);
     mirror.assert_matches_full(&rt, "urgent deadline flush");
     assert!(mirror.by_key("moved-btn").unwrap().1.bounds().unwrap().x0 > x0_init + 1.0);

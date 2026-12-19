@@ -76,13 +76,16 @@ pub(crate) fn paced_bounds_mode(
     interval: std::time::Duration,
     turn: crate::runtime::semantic::hooks::PacedTurn,
 ) -> Option<tree::BoundsMode> {
+    use crate::a11y_ext::SemanticViewA11yExt;
+
     let mut streaming = turn.live_visible && tree::streaming_active(view);
-    let mut motion = turn.live_visible && view.non_streaming_motion_active();
+    // Keep `motion` active when spatial non-streaming motion (scroll, drag, `live_size_springs`,
+    // layout tracks, or window move) runs concurrently with `GROWTH | REVEAL` streaming so
+    // streaming cannot break out of `State::Defer` into a mid-slide `BoundsMode::Emit`.
+    let mut motion = turn.live_visible && view.spatial_non_streaming_motion_active();
     let pending_commit = tree::has_pending_commit(view);
-    if streaming && !turn.dragging && !turn.scroll_active && !turn.window_motion_moving {
-        motion = false;
-    }
     let commit_free_streaming = streaming
+        && !motion
         && !pending_commit
         && !matches!(*throttle, throttle::State::Holding { .. });
     let dirty = tree::dirty_state_for_turn(view, turn.dragging);
@@ -97,6 +100,24 @@ pub(crate) fn paced_bounds_mode(
             streaming = false;
         }
     }
+    let drawn_gen_changed = view
+        .a11y()
+        .is_some_and(|t| t.drawn_gen != view.drawn_gen());
+    let live_bounds_dirty = view.a11y().is_some_and(|t| {
+        t.drawn_gen == 0
+            || !t.cache.live_geom_clean(view)
+            || t.stamp.as_ref().is_some_and(|last| {
+                let vp = view.viewport();
+                let vp_bits = (vp.0.to_bits(), vp.1.to_bits(), view.scale().to_bits());
+                last.live_layout != view.live_layout_gen()
+                    || last.exiting_len != view.exiting_len()
+                    || last.viewport != vp_bits
+            })
+    });
+    let geometry_only_dirty = turn.live_visible
+        && !dirty.urgent_semantic_dirty
+        && !pending_commit
+        && (motion || drawn_gen_changed || live_bounds_dirty);
     let settling_motion = !motion
         && !streaming
         && matches!(
@@ -117,6 +138,8 @@ pub(crate) fn paced_bounds_mode(
     } else {
         let urgent = if motion {
             dirty.urgent_semantic_dirty
+        } else if !turn.live_visible {
+            true
         } else {
             *throttle != throttle::State::Rest && tree::urgent_from_dirty(view, dirty)
         };
@@ -125,6 +148,7 @@ pub(crate) fn paced_bounds_mode(
             motion,
             streaming,
             urgent,
+            geometry_only_dirty,
         }
     };
     let deadline_flush = throttle::is_defer_deadline(*throttle, event);

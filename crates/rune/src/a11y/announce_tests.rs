@@ -404,7 +404,8 @@ fn active_scroll_pacing_flushes_queued_follow_up_announcement_immediately() {
     assert_eq!(
         throttle,
         ThrottleState::Defer {
-            cap_due: t0 + super::throttle::MOTION_MAX_DEFER
+            cap_due: t0 + super::throttle::MOTION_MAX_DEFER,
+            settle_due: t0 + super::throttle::GEOMETRY_SETTLE_DEBOUNCE,
         }
     );
 

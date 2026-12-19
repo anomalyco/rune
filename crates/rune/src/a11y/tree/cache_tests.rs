@@ -902,3 +902,5 @@ fn same_topology_and_zero_delta_copy_subtree_preserve_full_parity() {
 mod context_tests;
 #[path = "cache_skip_tests.rs"]
 mod skip_tests;
+#[path = "update_fast_tests.rs"]
+mod update_fast_tests;
