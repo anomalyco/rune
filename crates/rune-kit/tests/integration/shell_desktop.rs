@@ -778,7 +778,9 @@ fn split_view_sidebar_and_toggle_stay_below_modal_dialog_across_peek_states() {
 
         // Back-to-front painter order: sidebar and toggle emit before the scrim, dialog after.
         let scrim_fill = premul(srgb, k.c.scrim, scrim.opacity);
-        let dlg_fill = premul(srgb, k.c.layer_01, dlg.opacity);
+        // Multi-child dialog isolates its fade-in opacity into a layer, so its rect keeps alpha 1.0.
+        let dlg_fill_layer = premul(srgb, k.c.layer_01, 1.0);
+        let dlg_fill_direct = premul(srgb, k.c.layer_01, dlg.opacity);
         let scrim_idx = rt
             .instances
             .iter()
@@ -787,7 +789,11 @@ fn split_view_sidebar_and_toggle_stay_below_modal_dialog_across_peek_states() {
         let dlg_idx = rt
             .instances
             .iter()
-            .position(|i| i.kind() == Some(Kind::Rect) && close4(i.rect, dlg_r, 0.5) && close4(i.fill, dlg_fill, 2e-3))
+            .position(|i| {
+                i.kind() == Some(Kind::Rect)
+                    && close4(i.rect, dlg_r, 0.5)
+                    && (close4(i.fill, dlg_fill_layer, 2e-3) || close4(i.fill, dlg_fill_direct, 2e-3))
+            })
             .unwrap_or_else(|| panic!("{ctx}: missing dlg-dialog instance at {dlg_r:?} (op={})", dlg.opacity));
         assert!(scrim_idx < dlg_idx, "{ctx}: dialog ({dlg_idx}) must paint after scrim ({scrim_idx})");
 
