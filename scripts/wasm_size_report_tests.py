@@ -710,6 +710,93 @@ class WasmSizeReportPyTests(unittest.TestCase):
                     rc = mod.main(["--wasm", str(main_path), "--max-fn-bytes", bad])
                 self.assertEqual(rc, 2, f"expected rc=2 for {bad}")
 
+    def test_transfer_size_raw_size_and_brotli_fallback(self) -> None:
+        import gzip
+        from unittest import mock
+
+        named = build_synthetic_wasm(include_name=True)
+        stripped = mod.strip_name_section(named)
+        self.assertLess(len(stripped), len(named))
+        expected_gz_named = len(gzip.compress(named, compresslevel=9, mtime=0))
+        expected_gz_stripped = len(gzip.compress(stripped, compresslevel=9, mtime=0))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            named_path = Path(tmp) / "named.wasm"
+            stripped_path = Path(tmp) / "stripped.wasm"
+            bad_path = Path(tmp) / "bad.wasm"
+            named_path.write_bytes(named)
+            stripped_path.write_bytes(stripped)
+            bad_path.write_bytes(b"\x00asm\x01\x00\x00\x00\x00\x10\x04name")
+
+            def run_cli(args: list[str]) -> tuple[int, str, str]:
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = mod.main(args)
+                return rc, out.getvalue().strip(), err.getvalue()
+
+            # --raw-size (with and without --strip)
+            rc, out, err = run_cli(["--raw-size", str(named_path)])
+            self.assertEqual((rc, out), (0, str(len(named))), err)
+            rc, out, err = run_cli(["--raw-size", "--strip", str(named_path)])
+            self.assertEqual((rc, out), (0, str(len(stripped))), err)
+            rc, out, err = run_cli(["--raw-size", str(stripped_path)])
+            self.assertEqual((rc, out), (0, str(len(stripped))), err)
+
+            # --transfer-size --metric gzip (with and without --strip, --metric=gzip)
+            rc, out, err = run_cli(["--transfer-size", "--metric", "gzip", str(named_path)])
+            self.assertEqual((rc, out), (0, f"gzip {expected_gz_named} {len(named)}"), err)
+            rc, out, err = run_cli(["--transfer-size", "--strip", "--metric=gzip", str(named_path)])
+            self.assertEqual((rc, out), (0, f"gzip {expected_gz_stripped} {len(stripped)}"), err)
+
+            # When brotli is available, default metric is brotli and explicit --metric works.
+            with mock.patch.object(mod, "brotli_size", return_value=123):
+                rc, out, err = run_cli(["--transfer-size", str(named_path)])
+                self.assertEqual((rc, out), (0, f"brotli 123 {len(named)}"), err)
+                rc, out, err = run_cli(["--transfer-size", "--strip", str(named_path)])
+                self.assertEqual((rc, out), (0, f"brotli 123 {len(stripped)}"), err)
+                rc, out, err = run_cli(["--transfer-size", "--metric", "brotli", str(named_path)])
+                self.assertEqual((rc, out), (0, f"brotli 123 {len(named)}"), err)
+                rc, out, err = run_cli(["--transfer-size", "--metric", "gzip", str(named_path)])
+                self.assertEqual((rc, out), (0, f"gzip {expected_gz_named} {len(named)}"), err)
+
+            # When brotli is unavailable, omitted --metric falls back to gzip-9; explicit brotli exits 1.
+            with mock.patch.object(mod, "brotli_size", return_value=None):
+                rc, out, err = run_cli(["--transfer-size", str(named_path)])
+                self.assertEqual((rc, out), (0, f"gzip {expected_gz_named} {len(named)}"), err)
+                rc, out, err = run_cli(["--transfer-size", "--strip", str(named_path)])
+                self.assertEqual((rc, out), (0, f"gzip {expected_gz_stripped} {len(stripped)}"), err)
+                rc, out, err = run_cli(["--transfer-size", "--metric", "brotli", str(named_path)])
+                self.assertEqual(rc, 1)
+                self.assertIn("brotli", err)
+                # --brotli-size still fails closed with exit 1.
+                rc, out, err = run_cli(["--brotli-size", str(named_path)])
+                self.assertEqual(rc, 1)
+                self.assertIn("brotli", err)
+
+            # Missing brotli package and CLI causes brotli_size() to return None.
+            with mock.patch.dict(sys.modules, {"brotli": None}), mock.patch.object(mod.shutil, "which", return_value=None):
+                self.assertIsNone(mod.brotli_size(stripped))
+
+            # Argument validation and malformed wasm handling.
+            for bad_args in (
+                ["--transfer-size"],
+                ["--transfer-size", "--metric"],
+                ["--transfer-size", "--metric", "zstd", str(named_path)],
+                ["--transfer-size", "--metric=zstd", str(named_path)],
+                ["--transfer-size", "--unknown", str(named_path)],
+                ["--raw-size"],
+                ["--raw-size", "--unknown", str(named_path)],
+                ["--raw-size", str(named_path), "--metric", "invalid"],
+            ):
+                rc, _, err = run_cli(bad_args)
+                self.assertEqual(rc, 2, f"expected rc=2 for {bad_args}, got {rc} ({err})")
+
+            for malformed_args in (
+                ["--transfer-size", "--strip", str(bad_path)],
+                ["--raw-size", "--strip", str(bad_path)],
+            ):
+                rc, _, err = run_cli(malformed_args)
+                self.assertEqual(rc, 1, f"expected rc=1 for {malformed_args}, got {rc} ({err})")
 
 if __name__ == "__main__":
     unittest.main()

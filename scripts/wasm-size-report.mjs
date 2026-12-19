@@ -551,6 +551,29 @@ export function measureBrotliSize(bytes, quality = 11) {
     }
 }
 
+export function measureGzipSize(bytes, level = 9) {
+    return gzipSync(bytes, { level }).length;
+}
+
+export function measureTransferSize(bytes, metric = null, brotliQuality = 11) {
+    const raw = bytes.length;
+    if (metric === 'gzip') {
+        return { metric: 'gzip', compressed: measureGzipSize(bytes), raw };
+    }
+    if (metric === 'brotli') {
+        const compressed = measureBrotliSize(bytes, brotliQuality);
+        return compressed === null ? null : { metric: 'brotli', compressed, raw };
+    }
+    if (metric !== null) {
+        throw new Error(`invalid --metric: ${metric} (expected brotli or gzip)`);
+    }
+    const compressed = measureBrotliSize(bytes, brotliQuality);
+    if (compressed !== null) {
+        return { metric: 'brotli', compressed, raw };
+    }
+    return { metric: 'gzip', compressed: measureGzipSize(bytes), raw };
+}
+
 function validateSafeFilename(name) {
     if (
         typeof name !== 'string'
@@ -789,6 +812,8 @@ function tryRunTwiggy(wasmPath, topN = 15) {
 
 function runCli(argv) {
     let stripIn = null, stripOut = null, brotliPath = null, brotliStrip = false;
+    let transferMode = false, transferPath = null, transferMetric = null;
+    let rawSizeMode = false, rawSizePath = null;
     let wasmPath = null, namedPath = null, manifestPath = null, autoManifest = true;
     let webglWasmPath = null, webglNamedPath = null, webglManifestPath = null;
     let json = false, topN = 20, useTwiggy = true;
@@ -799,6 +824,43 @@ function runCli(argv) {
             if (argv[i + 1] === '--strip') { brotliStrip = true; i++; }
             brotliPath = argv[++i];
         }
+        else if (arg === '--transfer-size') {
+            transferMode = true;
+            while (i + 1 < argv.length) {
+                if (argv[i + 1] === '--strip') { brotliStrip = true; i++; }
+                else if (argv[i + 1] === '--metric') {
+                    if (i + 2 >= argv.length) {
+                        console.error('error: --metric requires brotli or gzip');
+                        process.exit(2);
+                    }
+                    transferMetric = argv[i + 2];
+                    i += 2;
+                }
+                else if (argv[i + 1].startsWith('--metric=')) {
+                    transferMetric = argv[i + 1].slice('--metric='.length);
+                    i++;
+                }
+                else break;
+            }
+            if (i + 1 < argv.length && !argv[i + 1].startsWith('--')) {
+                transferPath = argv[++i];
+            }
+        }
+        else if (arg === '--raw-size') {
+            rawSizeMode = true;
+            if (argv[i + 1] === '--strip') { brotliStrip = true; i++; }
+            if (i + 1 < argv.length && !argv[i + 1].startsWith('--')) {
+                rawSizePath = argv[++i];
+            }
+        }
+        else if (arg === '--metric') {
+            if (i + 1 >= argv.length) {
+                console.error('error: --metric requires brotli or gzip');
+                process.exit(2);
+            }
+            transferMetric = argv[++i];
+        }
+        else if (arg.startsWith('--metric=')) transferMetric = arg.slice('--metric='.length);
         else if (arg === '--strip') brotliStrip = true;
         else if (arg === '--wasm') wasmPath = argv[++i];
         else if (arg === '--named') namedPath = argv[++i];
@@ -811,6 +873,11 @@ function runCli(argv) {
         else if (arg === '--top') topN = Math.max(1, Number.parseInt(argv[++i], 10) || 20);
         else if (arg === '--no-twiggy') useTwiggy = false;
         else { console.error(`unknown option: ${arg}`); process.exit(2); }
+    }
+
+    if (transferMetric !== null && !transferMode) {
+        console.error('error: --metric is only supported with --transfer-size');
+        process.exit(2);
     }
 
     if (stripIn && stripOut) {
@@ -826,6 +893,49 @@ function runCli(argv) {
             process.exit(1);
         }
         process.stdout.write(`${br}\n`);
+        return;
+    }
+    if (transferMode) {
+        if (transferMetric !== null && transferMetric !== 'brotli' && transferMetric !== 'gzip') {
+            console.error(`invalid --metric: ${transferMetric} (expected brotli or gzip)`);
+            process.exit(2);
+        }
+        if (!transferPath) {
+            console.error('usage: wasm-size-report.mjs --transfer-size [--strip] [--metric brotli|gzip] FILE');
+            process.exit(2);
+        }
+        let bytes = new Uint8Array(readFileSync(transferPath));
+        if (brotliStrip) {
+            try {
+                bytes = stripNameSection(bytes);
+            } catch (err) {
+                console.error(`error: ${err.message}`);
+                process.exit(1);
+            }
+        }
+        const measured = measureTransferSize(bytes, transferMetric);
+        if (measured === null) {
+            console.error('error: brotli compression is not available in this runtime');
+            process.exit(1);
+        }
+        process.stdout.write(`${measured.metric} ${measured.compressed} ${measured.raw}\n`);
+        return;
+    }
+    if (rawSizeMode) {
+        if (!rawSizePath) {
+            console.error('usage: wasm-size-report.mjs --raw-size [--strip] FILE');
+            process.exit(2);
+        }
+        let bytes = new Uint8Array(readFileSync(rawSizePath));
+        if (brotliStrip) {
+            try {
+                bytes = stripNameSection(bytes);
+            } catch (err) {
+                console.error(`error: ${err.message}`);
+                process.exit(1);
+            }
+        }
+        process.stdout.write(`${bytes.length}\n`);
         return;
     }
     if (!wasmPath) {

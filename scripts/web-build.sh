@@ -2,7 +2,7 @@
 # Run from the app's Cargo workspace. Produces a static, HTTPS-hostable folder.
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-usage="usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--opt-level z|s|3|none] [--opt-by brotli] [--size] [--build-std] [--split] [--keep-chunks N] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names] [--dual-gpu] [--webgl-feature FEATURE] [--webgl-lto fat|thin]"
+usage="usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--opt-level z|s|3|none] [--opt-by brotli|raw] [--size] [--build-std] [--split] [--keep-chunks N] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names] [--dual-gpu] [--webgl-feature FEATURE] [--webgl-lto fat|thin]"
 print_help() {
     cat <<EOF
 $usage
@@ -12,13 +12,17 @@ Options:
   --features LIST        Pass --features LIST to cargo build
   --no-default-features  Pass --no-default-features to cargo build
   --out DIR              Output directory (default: target/web)
-  --opt                  Run wasm-opt -Oz (requires binaryen's wasm-opt on PATH)
-  --opt-level LEVEL      Select wasm-opt level per build: z, s, 3, or none
-  --opt-by brotli        Trial wasm-opt -Oz/-Os/-O3 and raw bytes per .wasm artifact
-                         and keep the smallest brotli-compressed output
+  --opt                  Run 1x wasm-opt -Oz and keep it only when it shrinks transfer
+                         size (Brotli-11, or gzip-9 fallback; requires binaryen's
+                         wasm-opt on PATH)
+  --opt-level LEVEL      Force wasm-opt level per build (z, s, 3) or skip (none)
+  --opt-by METRIC        Select optimization metric: brotli trials -Oz/-Os/-O3 and
+                         unoptimized (~3x wasm-opt passes) for smallest Brotli output;
+                         raw runs 1x -Oz and keeps the smaller raw byte count
   --size                 Size-optimized release preset: opt-level=z, fat LTO,
-                         codegen-units=1, panic=abort, plus wasm-opt -Oz and per-file
-                         esbuild JS minification when available on PATH
+                         codegen-units=1, panic=abort, plus transfer-size-guarded 1x
+                         wasm-opt -Oz and per-file esbuild JS minification when
+                         available on PATH
   --build-std            Opt-in nightly build: rebuild std from source with
                          -Z build-std=std,panic_abort,
                          -Z build-std-features=optimize_for_size,
@@ -82,7 +86,7 @@ while (($#)); do
         --opt) opt=true; shift ;;
         --opt-level) opt_level=${2:?--opt-level needs a level (z|s|3|none)}; opt_level_explicit=true; shift 2 ;;
         --opt-level=*) opt_level=${1#--opt-level=}; opt_level_explicit=true; shift ;;
-        --opt-by) opt_by=${2:?--opt-by needs a metric (brotli)}; shift 2 ;;
+        --opt-by) opt_by=${2:?--opt-by needs a metric (brotli|raw)}; shift 2 ;;
         --opt-by=*) opt_by=${1#--opt-by=}; shift ;;
         --size) size=true; shift ;;
         --build-std) build_std=true; shift ;;
@@ -109,8 +113,8 @@ if $opt_level_explicit; then
         *) echo "invalid --opt-level: $opt_level (expected z, s, 3, or none)" >&2; exit 2 ;;
     esac
 fi
-if [[ -n $opt_by && $opt_by != brotli ]]; then
-    echo "invalid --opt-by: $opt_by (expected brotli)" >&2
+if [[ -n $opt_by && $opt_by != brotli && $opt_by != raw ]]; then
+    echo "invalid --opt-by: $opt_by (expected brotli or raw)" >&2
     exit 2
 fi
 if [[ -n $opt_by ]] && $opt_level_explicit; then
@@ -715,24 +719,46 @@ strip_wasm_name_section() {
     fi
 }
 
-measure_wasm_brotli() {
-    local file=$1 strip_names=${2:-false} helper="$script_dir/wasm-size-report.mjs" py_helper="$script_dir/wasm-size-report.py"
-    local args=(--brotli-size)
-    $strip_names && args+=(--strip)
-    args+=("$file")
+run_wasm_size_helper() {
+    local helper="$script_dir/wasm-size-report.mjs" py_helper="$script_dir/wasm-size-report.py"
     local out_val
     if [[ -f $helper ]] && command -v node >/dev/null 2>&1; then
-        out_val=$(node "$helper" "${args[@]}") || return 1
+        out_val=$(node "$helper" "$@") || return 1
     elif [[ -f $helper ]] && command -v bun >/dev/null 2>&1; then
-        out_val=$(bun "$helper" "${args[@]}") || return 1
+        out_val=$(bun "$helper" "$@") || return 1
     else
-        out_val=$(python3 "$py_helper" "${args[@]}") || return 1
+        out_val=$(python3 "$py_helper" "$@") || return 1
     fi
     printf '%s\n' "${out_val%$'\r'}"
 }
 
-# Optimizes a single .wasm file in place according to --opt-by brotli, --opt-level z|s|3|none,
-# or the default --opt/--size -Oz pass.
+measure_wasm_brotli() {
+    local file=$1 strip_names=${2:-false}
+    local args=(--brotli-size)
+    $strip_names && args+=(--strip)
+    args+=("$file")
+    run_wasm_size_helper "${args[@]}"
+}
+
+measure_wasm_transfer() {
+    local file=$1 strip_names=${2:-false} forced_metric=${3:-}
+    local args=(--transfer-size)
+    $strip_names && args+=(--strip)
+    [[ -n $forced_metric ]] && args+=(--metric "$forced_metric")
+    args+=("$file")
+    run_wasm_size_helper "${args[@]}"
+}
+
+measure_wasm_raw() {
+    local file=$1 strip_names=${2:-false}
+    local args=(--raw-size)
+    $strip_names && args+=(--strip)
+    args+=("$file")
+    run_wasm_size_helper "${args[@]}"
+}
+
+# Optimizes a single .wasm file in place according to --opt-by brotli|raw, --opt-level z|s|3|none,
+# or the default transfer-size-guarded --opt/--size 1x -Oz pass.
 optimize_wasm_file() {
     local wasm_path=$1 keep_names=$2 strip_for_measure=$3 run_opt=${4:-true}
     local keep=()
@@ -741,14 +767,30 @@ optimize_wasm_file() {
     if [[ $opt_by == brotli ]]; then
         local best_lvl=none best_file="$wasm_path" best_br best_raw
         best_br=$(measure_wasm_brotli "$wasm_path" "$strip_for_measure") || return 1
-        best_raw=$(wc -c < "$wasm_path" | tr -d '[:space:]')
+        best_br=${best_br%$'\r'}
+        [[ ${best_br:-} =~ ^[0-9]+$ ]] || return 1
+        if $strip_for_measure; then
+            best_raw=$(measure_wasm_raw "$wasm_path" true) || return 1
+            best_raw=${best_raw%$'\r'}
+        else
+            best_raw=$(wc -c < "$wasm_path" | tr -d '[:space:]')
+        fi
+        [[ ${best_raw:-} =~ ^[0-9]+$ ]] || return 1
         local lvl cand cand_br cand_raw
         for lvl in z s 3; do
             cand="${wasm_path}.trial-${lvl}.wasm"
             wasm-opt "-O${lvl}" ${keep[@]+"${keep[@]}"} "${wasm_opt_features[@]}" \
                 "$wasm_path" -o "$cand" || { rm -f "${wasm_path}".trial-*.wasm; return 1; }
             cand_br=$(measure_wasm_brotli "$cand" "$strip_for_measure") || { rm -f "${wasm_path}".trial-*.wasm; return 1; }
-            cand_raw=$(wc -c < "$cand" | tr -d '[:space:]')
+            cand_br=${cand_br%$'\r'}
+            [[ ${cand_br:-} =~ ^[0-9]+$ ]] || { rm -f "${wasm_path}".trial-*.wasm; return 1; }
+            if $strip_for_measure; then
+                cand_raw=$(measure_wasm_raw "$cand" true) || { rm -f "${wasm_path}".trial-*.wasm; return 1; }
+                cand_raw=${cand_raw%$'\r'}
+            else
+                cand_raw=$(wc -c < "$cand" | tr -d '[:space:]')
+            fi
+            [[ ${cand_raw:-} =~ ^[0-9]+$ ]] || { rm -f "${wasm_path}".trial-*.wasm; return 1; }
             if (( cand_br < best_br || (cand_br == best_br && cand_raw < best_raw) )); then
                 best_lvl=$lvl
                 best_file=$cand
@@ -765,17 +807,59 @@ optimize_wasm_file() {
         echo "opt-by brotli: $(basename "$wasm_path") -> $best_label ($best_br bytes brotli)" >&2
         return 0
     fi
+    if [[ $opt_by == raw ]]; then
+        local orig_raw cand_raw cand="${wasm_path}.opt.wasm" best_label="none" best_raw
+        orig_raw=$(measure_wasm_raw "$wasm_path" "$strip_for_measure") || return 1
+        orig_raw=${orig_raw%$'\r'}
+        [[ ${orig_raw:-} =~ ^[0-9]+$ ]] || return 1
+        best_raw=$orig_raw
+        wasm-opt -Oz ${keep[@]+"${keep[@]}"} "${wasm_opt_features[@]}" \
+            "$wasm_path" -o "$cand" || { rm -f "$cand"; return 1; }
+        cand_raw=$(measure_wasm_raw "$cand" "$strip_for_measure") || { rm -f "$cand"; return 1; }
+        cand_raw=${cand_raw%$'\r'}
+        [[ ${cand_raw:-} =~ ^[0-9]+$ ]] || { rm -f "$cand"; return 1; }
+        if (( cand_raw < orig_raw )); then
+            mv "$cand" "$wasm_path" || { rm -f "$cand"; return 1; }
+            best_label="-Oz"
+            best_raw=$cand_raw
+        else
+            rm -f "$cand" || return 1
+        fi
+        echo "opt-by raw: $(basename "$wasm_path") -> $best_label ($best_raw bytes raw)" >&2
+        return 0
+    fi
     if $opt_level_explicit; then
         [[ $opt_level == none ]] && return 0
-        wasm-opt "-O${opt_level}" ${keep[@]+"${keep[@]}"} "${wasm_opt_features[@]}" \
-            "$wasm_path" -o "${wasm_path}.opt.wasm" || return 1
-        mv "${wasm_path}.opt.wasm" "$wasm_path" || return 1
+        if ! wasm-opt "-O${opt_level}" ${keep[@]+"${keep[@]}"} "${wasm_opt_features[@]}" \
+            "$wasm_path" -o "${wasm_path}.opt.wasm"; then
+            rm -f "${wasm_path}.opt.wasm"
+            return 1
+        fi
+        mv "${wasm_path}.opt.wasm" "$wasm_path" || { rm -f "${wasm_path}.opt.wasm"; return 1; }
         return 0
     fi
     if $run_opt; then
+        local cand="${wasm_path}.opt.wasm" out_val metric orig_comp orig_raw cand_metric cand_comp cand_raw
+        out_val=$(measure_wasm_transfer "$wasm_path" "$strip_for_measure") || return 1
+        out_val=${out_val%$'\r'}
+        read -r metric orig_comp orig_raw <<< "$out_val"
+        [[ -n ${metric:-} && ${orig_comp:-} =~ ^[0-9]+$ && ${orig_raw:-} =~ ^[0-9]+$ ]] || return 1
         wasm-opt -Oz ${keep[@]+"${keep[@]}"} "${wasm_opt_features[@]}" \
-            "$wasm_path" -o "${wasm_path}.opt.wasm" || return 1
-        mv "${wasm_path}.opt.wasm" "$wasm_path" || return 1
+            "$wasm_path" -o "$cand" || { rm -f "$cand"; return 1; }
+        out_val=$(measure_wasm_transfer "$cand" "$strip_for_measure" "$metric") || { rm -f "$cand"; return 1; }
+        out_val=${out_val%$'\r'}
+        read -r cand_metric cand_comp cand_raw <<< "$out_val"
+        [[ ${cand_metric:-} == "$metric" && ${cand_comp:-} =~ ^[0-9]+$ && ${cand_raw:-} =~ ^[0-9]+$ ]] || { rm -f "$cand"; return 1; }
+        if (( cand_comp < orig_comp || (cand_comp == orig_comp && cand_raw < orig_raw) )); then
+            mv "$cand" "$wasm_path" || { rm -f "$cand"; return 1; }
+        else
+            rm -f "$cand" || return 1
+            if (( cand_comp > orig_comp )); then
+                echo "note: $(basename "$wasm_path"): keeping unoptimized wasm (wasm-opt -Oz grew $metric size from $orig_comp to $cand_comp bytes; pass --opt-by raw to prefer smaller raw bytes, or --opt-level z to force -Oz)" >&2
+            elif (( cand_raw > orig_raw )); then
+                echo "note: $(basename "$wasm_path"): keeping unoptimized wasm (wasm-opt -Oz kept $metric size at $orig_comp bytes but grew raw size from $orig_raw to $cand_raw bytes; pass --opt-level z to force -Oz)" >&2
+            fi
+        fi
     fi
 }
 
@@ -1879,7 +1963,9 @@ PY
     done
     rm -rf "$bindgen_dir" || { rm -rf "$split_stage"; return 1; }
 
-    # Optimize main (${out_name}_bg.wasm) via --opt-level / --opt-by brotli / default -Oz.
+    # Optimize main (${out_name}_bg.wasm) via --opt-level / --opt-by brotli|raw / default -Oz.
+    # Runs before --finalize-manifest because build_id hashes main's post-opt bytes and wasm-opt
+    # can strip the appended rune_build_id custom section.
     if $run_wasm_opt; then
         local opt_keep_names=false strip_for_measure=false
         ($keep_names || $need_named_copy) && opt_keep_names=true
@@ -2797,9 +2883,9 @@ build_once() {
     rm -rf "$next" || return 1
     mkdir -p "$next" || return 1
     local run_wasm_opt=false
-    if [[ $opt_by == brotli ]]; then
+    if [[ -n $opt_by ]]; then
         if ! command -v wasm-opt >/dev/null 2>&1; then
-            echo "wasm-opt not found on PATH; --opt-by brotli requires binaryen's wasm-opt" >&2
+            echo "wasm-opt not found on PATH; --opt-by $opt_by requires binaryen's wasm-opt" >&2
             return 1
         fi
         run_wasm_opt=true

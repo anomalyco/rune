@@ -1697,6 +1697,7 @@ test('--help documents --opt-level, --opt-by, and --split and rejects invalid fl
             [['demo', '--opt-level', '2'], /invalid --opt-level: 2/],
             [['demo', '--opt-by', 'gzip'], /invalid --opt-by: gzip/],
             [['demo', '--opt-by', 'brotli', '--opt-level', 'z'], /--opt-by brotli cannot be combined with --opt-level/],
+            [['demo', '--opt-by', 'raw', '--opt-level', 'z'], /--opt-by raw cannot be combined with --opt-level/],
             [['demo', '--split', '--dev'], /--split is release-only and cannot be combined with --dev/],
             [['demo', '--webgl-lto', 'full'], /invalid --webgl-lto: full/],
             [['demo', '--keep-chunks', '-1'], /invalid --keep-chunks: -1/],
@@ -3699,6 +3700,394 @@ exit 1
         const metaRf = readFileSync(metaEnvLog, 'utf8');
         assert.ok(!metaRf.includes('immediate-abort'), `cargo metadata must not inherit immediate-abort: ${metaRf}`);
         assert.ok(!metaRf.includes('location-detail=none'), `cargo metadata must not inherit location-detail: ${metaRf}`);
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('default --size/--split compares 1x wasm-opt -Oz by transfer size, supports --opt-by raw, gzip fallback, and --size-report stripping', async () => {
+    const { measureBrotliSize, measureGzipSize, stripNameSection } = await import('./wasm-size-report.mjs');
+    const ws = makeStubWorkspace();
+    try {
+        const encodeU32 = (n) => {
+            const out = [];
+            let v = n >>> 0;
+            do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; out.push(b); } while (v);
+            return out;
+        };
+        const encodeStr = (s) => {
+            const b = [...new TextEncoder().encode(s)];
+            return [...encodeU32(b.length), ...b];
+        };
+        const encodeSec = (id, p) => [id, ...encodeU32(p.length), ...p];
+        const encodeNameSection = (entries) => {
+            const sub = [...encodeU32(entries.length)];
+            for (const [idx, nm] of entries) {
+                sub.push(...encodeU32(idx), ...encodeStr(nm));
+            }
+            return encodeSec(0, [...encodeStr('name'), 1, ...encodeU32(sub.length), ...sub]);
+        };
+        const makeCodeAndData = (dataPayload) => new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+            ...encodeSec(10, [1, ...encodeU32(48), ...new Array(48).fill(0x01)]),
+            ...encodeSec(11, dataPayload),
+        ]);
+        const withNames = (wasm, entries) => new Uint8Array([...wasm, ...encodeNameSection(entries)]);
+        const highEntropy = (len, seed) => {
+            const out = new Array(len);
+            let s = seed >>> 0;
+            for (let i = 0; i < len; i++) {
+                s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+                out[i] = (s >>> 24) & 0xff;
+            }
+            return out;
+        };
+
+        const rawGood = makeCodeAndData(new Array(300).fill(0x41));
+        const ozBad = makeCodeAndData(highEntropy(220, 22));
+        const rawBad = makeCodeAndData(highEntropy(280, 55));
+        const ozGood = makeCodeAndData(new Array(260).fill(0x42));
+        const ozBiggerRaw = makeCodeAndData(new Array(340).fill(0x43));
+
+        assert.ok(ozBad.length < rawGood.length, 'fixture: -Oz is smaller raw than rawGood');
+        assert.ok(measureBrotliSize(ozBad) > measureBrotliSize(rawGood), 'fixture: -Oz grows brotli');
+        assert.ok(measureGzipSize(ozBad) > measureGzipSize(rawGood), 'fixture: -Oz grows gzip');
+        assert.ok(measureBrotliSize(ozGood) < measureBrotliSize(rawBad), 'fixture: ozGood beats rawBad in brotli');
+        assert.ok(ozBiggerRaw.length > rawGood.length, 'fixture: ozBiggerRaw is larger raw than rawGood');
+
+        const bulkyNames = Array.from({ length: 40 }, (_, i) => [
+            i,
+            i === 0
+                ? '_ZN10kept_crate4draw17h0123456789abcdefE'
+                : `rune::sym_${i}_${((i * 2654435761) >>> 0).toString(16)}_${((i * 1597334677) >>> 0).toString(36)}`,
+        ]);
+        const tinyOptNames = [[0, '_ZN9opt_crate4draw17h0123456789abcdefE']];
+        const rawNamed = withNames(rawGood, bulkyNames);
+        const ozNamed = withNames(ozBad, tinyOptNames);
+        assert.ok(measureBrotliSize(rawNamed) > measureBrotliSize(ozNamed), 'fixture: unstripped name section skews brotli');
+        assert.ok(
+            measureBrotliSize(stripNameSection(rawNamed)) < measureBrotliSize(stripNameSection(ozNamed)),
+            'fixture: stripped unoptimized wins brotli',
+        );
+
+        let tieSmall = null;
+        let tieLarge = null;
+        for (let n = 180; n <= 400; n++) {
+            const a = makeCodeAndData(new Array(n).fill(0x41));
+            const b = makeCodeAndData(new Array(n + 1).fill(0x41));
+            if (measureBrotliSize(a) === measureBrotliSize(b)) {
+                tieSmall = a;
+                tieLarge = b;
+                break;
+            }
+        }
+        assert.ok(tieSmall && tieLarge, 'fixture: expected brotli-tie payload pair');
+        const tieSmallNamed = withNames(tieSmall, bulkyNames);
+        const tieLargeNamed = withNames(tieLarge, tinyOptNames);
+        assert.ok(tieSmallNamed.length > tieLargeNamed.length, 'fixture: unstripped tieSmallNamed is larger than tieLargeNamed');
+        assert.equal(measureBrotliSize(stripNameSection(tieSmallNamed)), measureBrotliSize(stripNameSection(tieLargeNamed)));
+        assert.ok(stripNameSection(tieSmallNamed).length < stripNameSection(tieLargeNamed).length);
+
+        const rawPath = join(ws.dir, 'raw.wasm');
+        const ozPath = join(ws.dir, 'oz.wasm');
+        const osPath = join(ws.dir, 'os.wasm');
+        const o3Path = join(ws.dir, 'o3.wasm');
+        const chunkOzPath = join(ws.dir, 'chunk-oz.wasm');
+        const optLog = join(ws.dir, 'wasm-opt.log');
+
+        const bindgenPath = join(ws.dir, 'bin', 'wasm-bindgen');
+        writeFileSync(
+            bindgenPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--version" ]]; then echo "wasm-bindgen 0.2.129"; exit 0; fi
+out_dir=; out_name=
+while (($#)); do
+    case "$1" in
+        --out-dir) out_dir=$2; shift 2 ;;
+        --out-name) out_name=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$out_dir"
+printf 'export default async function init() {}\\n' > "$out_dir/\${out_name}.js"
+cp "${toPosix(rawPath)}" "$out_dir/\${out_name}_bg.wasm"
+`,
+        );
+        chmodSync(bindgenPath, 0o755);
+
+        const wasmOptPath = join(ws.dir, 'bin', 'wasm-opt');
+        writeFileSync(
+            wasmOptPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+level=""; out_file=""; in_file=""
+while (($#)); do
+    case "$1" in
+        -Oz|-Os|-O3) level="$1"; shift ;;
+        -o) out_file="$2"; shift 2 ;;
+        -*) shift ;;
+        *) in_file="$1"; shift ;;
+    esac
+done
+base=$(basename "$in_file")
+printf '%s %s\\n' "$base" "$level" >> "${toPosix(optLog)}"
+if [[ "$base" == settings.* && -f "${toPosix(chunkOzPath)}" ]]; then
+    cp "${toPosix(chunkOzPath)}" "$out_file"
+    exit 0
+fi
+case "$level" in
+    -Oz) cp "${toPosix(ozPath)}" "$out_file" ;;
+    -Os) cp "${toPosix(osPath)}" "$out_file" ;;
+    -O3) cp "${toPosix(o3Path)}" "$out_file" ;;
+    *) echo "unexpected opt level: $level" >&2; exit 1 ;;
+esac
+`,
+        );
+        chmodSync(wasmOptPath, 0o755);
+
+        const cleanEnv = { ...ws.env };
+        for (const k of Object.keys(cleanEnv)) {
+            if (k.startsWith('CARGO_PROFILE_RELEASE_') || k === 'RUSTFLAGS') delete cleanEnv[k];
+        }
+
+        const runBuild = (args, env = cleanEnv, bashBin = 'bash') => {
+            writeFileSync(optLog, '');
+            const res = spawnSync(bashBin, [SCRIPT, 'demo', ...args, '--no-html', '--out', ws.out], {
+                cwd: ws.dir,
+                env,
+                encoding: 'utf8',
+            });
+            return {
+                ...res,
+                optCalls: readFileSync(optLog, 'utf8').trim() ? readFileSync(optLog, 'utf8').trim().split(/\r?\n/) : [],
+            };
+        };
+
+        // 1) Default --size when -Oz shrinks raw but grows Brotli: 1x -Oz, keeps unoptimized, emits stderr note.
+        writeFileSync(rawPath, rawGood);
+        writeFileSync(ozPath, ozBad);
+        let res = runBuild(['--size']);
+        assert.equal(res.status, 0, res.stderr);
+        assert.deepEqual(res.optCalls, ['app_bg.wasm -Oz']);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), rawGood);
+        assert.match(
+            res.stderr,
+            new RegExp(
+                `note: app_bg\\.wasm: keeping unoptimized wasm \\(wasm-opt -Oz grew brotli size from ${measureBrotliSize(rawGood)} to ${measureBrotliSize(ozBad)} bytes; pass --opt-by raw to prefer smaller raw bytes, or --opt-level z to force -Oz\\)`,
+            ),
+        );
+        assert.equal(existsSync(join(ws.out, 'app_bg.wasm.opt.wasm')), false);
+
+        // 2) Default --size when -Oz is byte-identical: keeps unoptimized silently.
+        writeFileSync(rawPath, rawGood);
+        writeFileSync(ozPath, rawGood);
+        res = runBuild(['--size']);
+        assert.equal(res.status, 0, res.stderr);
+        assert.deepEqual(res.optCalls, ['app_bg.wasm -Oz']);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), rawGood);
+        assert.doesNotMatch(res.stderr, /keeping unoptimized wasm/);
+
+        // 3) Default --size when -Oz wins Brotli: keeps -Oz.
+        writeFileSync(rawPath, rawBad);
+        writeFileSync(ozPath, ozGood);
+        res = runBuild(['--size']);
+        assert.equal(res.status, 0, res.stderr);
+        assert.deepEqual(res.optCalls, ['app_bg.wasm -Oz']);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), ozGood);
+        assert.doesNotMatch(res.stderr, /keeping unoptimized wasm/);
+
+        // 4) Default --size when -Oz ties Brotli bytes but grows raw bytes: keeps unoptimized with truthful note.
+        writeFileSync(rawPath, tieSmall);
+        writeFileSync(ozPath, tieLarge);
+        res = runBuild(['--size']);
+        assert.equal(res.status, 0, res.stderr);
+        assert.deepEqual(res.optCalls, ['app_bg.wasm -Oz']);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), tieSmall);
+        assert.match(
+            res.stderr,
+            new RegExp(
+                `note: app_bg\\.wasm: keeping unoptimized wasm \\(wasm-opt -Oz kept brotli size at ${measureBrotliSize(tieSmall)} bytes but grew raw size from ${tieSmall.length} to ${tieLarge.length} bytes; pass --opt-level z to force -Oz\\)`,
+            ),
+        );
+
+        // 5) --size --opt-by raw keeps -Oz when raw shrinks (even when Brotli grows).
+        writeFileSync(rawPath, rawGood);
+        writeFileSync(ozPath, ozBad);
+        res = runBuild(['--size', '--opt-by', 'raw']);
+        assert.equal(res.status, 0, res.stderr);
+        assert.deepEqual(res.optCalls, ['app_bg.wasm -Oz']);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), ozBad);
+        assert.match(res.stderr, new RegExp(`opt-by raw: app_bg\\.wasm -> -Oz \\(${ozBad.length} bytes raw\\)`));
+
+        // 6) --size --opt-by raw keeps unoptimized when -Oz grows raw.
+        writeFileSync(rawPath, rawGood);
+        writeFileSync(ozPath, ozBiggerRaw);
+        res = runBuild(['--size', '--opt-by=raw']);
+        assert.equal(res.status, 0, res.stderr);
+        assert.deepEqual(res.optCalls, ['app_bg.wasm -Oz']);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), rawGood);
+        assert.match(res.stderr, new RegExp(`opt-by raw: app_bg\\.wasm -> none \\(${rawGood.length} bytes raw\\)`));
+
+        // 7) --size --opt-level z forces -Oz unconditionally.
+        writeFileSync(rawPath, rawGood);
+        writeFileSync(ozPath, ozBad);
+        res = runBuild(['--size', '--opt-level', 'z']);
+        assert.equal(res.status, 0, res.stderr);
+        assert.deepEqual(res.optCalls, ['app_bg.wasm -Oz']);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), ozBad);
+        assert.doesNotMatch(res.stderr, /keeping unoptimized wasm/);
+
+        // 8) --size --report-json compares stripped bytes, keeps stdout pure JSON, and attributes kept unoptimized wasm.
+        writeFileSync(rawPath, rawNamed);
+        writeFileSync(ozPath, ozNamed);
+        res = runBuild(['--size', '--report-json']);
+        assert.equal(res.status, 0, res.stderr);
+        assert.deepEqual(res.optCalls, ['app_bg.wasm -Oz']);
+        assert.match(res.stderr, /note: app_bg\.wasm: keeping unoptimized wasm/);
+        const report = JSON.parse(res.stdout);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), rawGood);
+        assert.equal(report.sizes.raw, rawGood.length);
+        assert.equal(report.has_name_section, true);
+        assert.equal(report.crates[0].crate, 'kept_crate');
+        assert.equal(existsSync(join(ws.out, '.wasm-size-report.named.wasm')), false);
+
+        // 9) --opt-by brotli --report-json breaks Brotli tie using stripped raw size (not unstripped name section).
+        writeFileSync(rawPath, tieSmallNamed);
+        writeFileSync(ozPath, tieLargeNamed);
+        writeFileSync(osPath, tieLargeNamed);
+        writeFileSync(o3Path, tieLargeNamed);
+        res = runBuild(['--opt-by', 'brotli', '--report-json']);
+        assert.equal(res.status, 0, res.stderr);
+        assert.deepEqual(res.optCalls, ['app_bg.wasm -Oz', 'app_bg.wasm -Os', 'app_bg.wasm -O3']);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), tieSmall);
+        assert.match(res.stderr, /opt-by brotli: app_bg\.wasm -> none/);
+        assert.equal(JSON.parse(res.stdout).crates[0].crate, 'kept_crate');
+
+        // 10) Default --split --report-json runs 1x -Oz per artifact, keeps unoptimized main, keeps winning chunk, stdout pure JSON.
+        writeFileSync(rawPath, rawGood);
+        writeFileSync(ozPath, ozBad);
+        writeFileSync(chunkOzPath, ozGood);
+        const fakeRune = join(ws.dir, 'bin', 'rune');
+        writeFileSync(
+            fakeRune,
+            `#!/usr/bin/env bash
+set -euo pipefail
+shift
+finalize_dir=; out_dir=
+while (($#)); do
+    case "$1" in
+        --finalize-manifest) finalize_dir=$2; shift 2 ;;
+        --out-dir|-o) out_dir=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+if [[ -n $finalize_dir ]]; then
+    python3 - "$finalize_dir" <<'PY'
+import hashlib, json, os, pathlib, sys
+stage = pathlib.Path(sys.argv[1])
+mpath = stage / "split-manifest.json"
+m = json.loads(mpath.read_text(encoding="utf-8"))
+bid = "0123456789abcdef"
+m["build_id"] = bid
+main_p = stage / m["main"]["file"]
+sec = b"\\x0drune_build_id" + bid.encode()
+main_b = main_p.read_bytes() + b"\\x00" + bytes([len(sec)]) + sec
+main_p.write_bytes(main_b)
+m["main"]["raw_bytes"] = len(main_b)
+for ent in m.get("chunks") or []:
+    p = stage / ent["file"]
+    b = p.read_bytes()
+    d12 = hashlib.sha256((ent["name"] + "\\0").encode() + b).hexdigest()[:12]
+    nf = f"{ent['name']}.{d12}.wasm"
+    if nf != ent["file"]:
+        os.replace(p, stage / nf)
+        ent["file"] = nf
+    ent["raw_bytes"] = len(b)
+mpath.write_text(json.dumps(m, indent=2) + "\\n", encoding="utf-8")
+PY
+    exit 0
+fi
+mkdir -p "$out_dir"
+python3 - "$out_dir" <<'PY'
+import base64, json, pathlib, sys
+out = pathlib.Path(sys.argv[1])
+main_b = base64.b64decode("${Buffer.from(rawGood).toString('base64')}")
+chunk_b = base64.b64decode("${Buffer.from(rawBad).toString('base64')}")
+cf = "settings.000000000002.wasm"
+(out / "main.wasm").write_bytes(main_b)
+(out / cf).write_bytes(chunk_b)
+man = {
+    "build_id": "0000000000000001",
+    "main": {"file": "main.wasm", "hash": "0"*64, "raw_bytes": len(main_b), "brotli_bytes": None},
+    "shared": None,
+    "chunks": [{"name": "settings", "file": cf, "hash": "2"*64, "raw_bytes": len(chunk_b), "brotli_bytes": None, "imports": ["main"], "split_points": ["__rune_split_impl_settings"]}],
+}
+(out / "split-manifest.json").write_text(json.dumps(man, indent=2) + "\\n", encoding="utf-8")
+PY
+`,
+        );
+        chmodSync(fakeRune, 0o755);
+        res = runBuild(['--split', '--report-json'], { ...cleanEnv, RUNE_CLI: toPosix(fakeRune) });
+        assert.equal(res.status, 0, res.stderr);
+        assert.deepEqual(res.optCalls, ['app_bg.wasm -Oz', 'settings.000000000002.wasm -Oz']);
+        assert.match(res.stderr, /note: app_bg\.wasm: keeping unoptimized wasm/);
+        assert.doesNotMatch(res.stderr, /settings\.000000000002\.wasm: keeping unoptimized wasm/);
+        const splitReport = JSON.parse(res.stdout);
+        const shippedMain = new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm')));
+        assert.deepEqual(shippedMain.subarray(0, rawGood.length), rawGood);
+        const shippedChunk = new Uint8Array(readFileSync(join(ws.out, splitReport.split.chunks[0].file)));
+        assert.deepEqual(shippedChunk, ozGood);
+
+        // 11) Python-only PATH without node/bun/brotli falls back to gzip-9, and missing wasm-opt fails --opt-by raw.
+        if (process.platform !== 'win32') {
+            const realPy = spawnSync('bash', ['-c', 'python3 -c "import sys; print(sys.executable)"'], {
+                encoding: 'utf8',
+            }).stdout.trim();
+            if (realPy && realPy.startsWith('/')) {
+                const pyBin = join(ws.dir, 'py-only-bin');
+                const noBrotliDir = join(ws.dir, 'no-brotli');
+                mkdirSync(pyBin, { recursive: true });
+                mkdirSync(noBrotliDir, { recursive: true });
+                writeFileSync(join(noBrotliDir, 'brotli.py'), 'raise ImportError("brotli disabled")\n');
+                for (const tool of ['cargo', 'wasm-bindgen', 'wasm-opt']) {
+                    symlinkSync(join(ws.dir, 'bin', tool), join(pyBin, tool));
+                }
+                writeFileSync(
+                    join(pyBin, 'python3'),
+                    `#!/usr/bin/env bash\nexport PYTHONPATH="${toPosix(noBrotliDir)}\${PYTHONPATH:+:$PYTHONPATH}"\nexec "${toPosix(realPy)}" "$@"\n`,
+                );
+                chmodSync(join(pyBin, 'python3'), 0o755);
+                for (const tool of [
+                    'bash', 'sh', 'env', 'basename', 'dirname', 'cp', 'mv', 'rm', 'mkdir', 'cat',
+                    'wc', 'tr', 'sed', 'grep', 'sort', 'find', 'mktemp', 'date', 'chmod', 'ls',
+                    'head', 'tail', 'cut', 'uname', 'touch', 'sleep', 'readlink', 'realpath', 'awk',
+                ]) {
+                    const found = spawnSync('bash', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).stdout.trim();
+                    if (found.startsWith('/') && !existsSync(join(pyBin, tool))) {
+                        try { symlinkSync(found, join(pyBin, tool)); } catch { /* ignore */ }
+                    }
+                }
+                if (existsSync(join(pyBin, 'bash'))) {
+                    writeFileSync(rawPath, rawGood);
+                    writeFileSync(ozPath, ozBad);
+                    const pyEnv = { ...cleanEnv, PATH: pyBin };
+                    res = runBuild(['--size'], pyEnv, join(pyBin, 'bash'));
+                    assert.equal(res.status, 0, res.stderr);
+                    assert.deepEqual(res.optCalls, ['app_bg.wasm -Oz']);
+                    assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), rawGood);
+                    assert.match(
+                        res.stderr,
+                        new RegExp(`grew gzip size from ${measureGzipSize(rawGood)} to ${measureGzipSize(ozBad)} bytes`),
+                    );
+
+                    rmSync(join(pyBin, 'wasm-opt'));
+                    res = runBuild(['--opt-by', 'raw'], pyEnv, join(pyBin, 'bash'));
+                    assert.notEqual(res.status, 0);
+                    assert.match(res.stderr, /wasm-opt not found on PATH; --opt-by raw requires binaryen's wasm-opt/);
+                }
+            }
+        }
     } finally {
         rmSync(ws.dir, { recursive: true, force: true });
     }
