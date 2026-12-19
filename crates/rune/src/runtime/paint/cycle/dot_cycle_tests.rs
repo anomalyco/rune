@@ -6,7 +6,6 @@ use rune_runtime_paint::paint_ext::*;
 #[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
 use crate::{BlendMode, Color, Cx, Cycle, Direction, DotCycle, DotCycleDot, El, Env, Runtime, col, el, row, text};
-use crate::render::KIND_RECT;
 
 const TEST_STOPS: &[(f32, f32)] = &[
     (0.0, 1.0),
@@ -58,7 +57,7 @@ fn gpu_dot_instances<S: 'static>(rt: &Runtime<S>) -> Vec<crate::render::Instance
     rt.instances
         .iter()
         .copied()
-        .filter(|q| q.params[1] == KIND_RECT && q.rect[2] > 0.0 && q.rect[2] <= 5.0)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Rect) && q.rect[2] > 0.0 && q.rect[2] <= 5.0)
         .collect()
 }
 
@@ -300,12 +299,12 @@ fn dot_cycle_ca_eligibility_and_fallback_matrix() {
         let pop_idx = rt
             .instances
             .iter()
-            .position(|q| q.params[1] == KIND_RECT && q.rect == [24.0, 24.0, 60.0, 40.0])
+            .position(|q| q.kind() == Some(crate::render::Kind::Rect) && q.rect == [24.0, 24.0, 60.0, 40.0])
             .expect("popover instance");
         let last_dot_idx = rt
             .instances
             .iter()
-            .rposition(|q| q.params[1] == KIND_RECT && q.rect[2] <= 5.0)
+            .rposition(|q| q.kind() == Some(crate::render::Kind::Rect) && q.rect[2] <= 5.0)
             .expect("dot instance");
         assert!(
             last_dot_idx < pop_idx,

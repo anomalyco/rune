@@ -471,7 +471,7 @@ fn elided_cached_material_tracks_ancestor_translation_scale_and_opacity() {
     scale.set(1.0);
     rt.paint.set_native_materials(true);
     rt.frame(1.0 / 60.0);
-    assert!(!rt.instances.iter().any(|q| q.params[1] == crate::render::KIND_LAYER && q.params[3] == 1.0),
+    assert!(!rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer) && q.params[3] == 1.0),
         "native_materials=true must bypass cached raster and draw live");
     assert_eq!(rt.system_materials().len(), 1);
 }
@@ -522,19 +522,18 @@ fn prim(kind: f32, p0: f32, p2: f32) -> Instance {
 
 /// dev's per-primitive reach in `close_cached_layer`, transcribed.
 fn dev_reach(inst: &Instance) -> [f32; 4] {
-    use crate::render::{KIND_DASHED, KIND_GRADIENT, KIND_RADIAL};
     let mut rect = inst.rect;
-    if inst.params[1] == KIND_GLYPH && inst.params[0] != 0.0 {
+    if inst.kind() == Some(crate::render::Kind::Glyph) && inst.params[0] != 0.0 {
         let (sin, cos) = inst.params[0].sin_cos();
         let width = cos.abs() * rect[2] + sin.abs() * rect[3];
         let height = sin.abs() * rect[2] + cos.abs() * rect[3];
         rect = [rect[0] + (rect[2] - width) * 0.5, rect[1] + (rect[3] - height) * 0.5, width, height];
     }
-    let grow = match inst.params[1] {
-        KIND_GLYPH => 0.0,
-        KIND_SHADOW => inst.params[2] * 3.0 + 1.0,
-        KIND_EFFECT => inst.params[2] + 1.0,
-        KIND_RECT | KIND_GRADIENT | KIND_DASHED | KIND_RADIAL => 1.0 + inst.params[2] * 2.0,
+    let grow = match inst.kind() {
+        Some(crate::render::Kind::Glyph) => 0.0,
+        Some(crate::render::Kind::Shadow) => inst.params[2] * 3.0 + 1.0,
+        Some(crate::render::Kind::Effect) => inst.params[2] + 1.0,
+        Some(crate::render::Kind::Rect | crate::render::Kind::Gradient | crate::render::Kind::Dashed | crate::render::Kind::Radial) => 1.0 + inst.params[2] * 2.0,
         _ => 1.0,
     };
     [
@@ -679,7 +678,7 @@ fn a_held_loop_dropped_inside_a_cache_rests_in_the_cached_picture() {
     }
     // The red bar as paint last emitted it: `None` on a frame the cache reused its raster.
     fn bar(rt: &Runtime<S>) -> Option<[f32; 4]> {
-        rt.instances.iter().find(|q| q.params[1] == KIND_RECT && q.fill[0] > 0.9 && q.fill[1] < 0.1 && q.fill[3] > 0.9).map(|q| q.rect)
+        rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Rect) && q.fill[0] > 0.9 && q.fill[1] < 0.1 && q.fill[3] > 0.9).map(|q| q.rect)
     }
     fn frame(rt: &mut Runtime<S>, dt: f64) -> Option<[f32; 4]> {
         rt.frame(dt);
@@ -717,9 +716,7 @@ fn a_held_loop_dropped_inside_a_cache_rests_in_the_cached_picture() {
 
 #[test]
 fn folded_opaque_clip_fade_layer_shifts_backdrop_filter_draw_index_and_preserves_trailing_sibling() {
-    use crate::render::{
-        BACKDROP_FILTER_PARAM, KIND_BACKDROP_BLUR, KIND_LAYER, KIND_LAYER_END, pack_u64_f32,
-    };
+    use crate::render::{BACKDROP_FILTER_PARAM, pack_u64_f32};
     fn view(_: &(), _: &mut Cx<()>) -> El {
         // The opaque middle node inside `clip_fade` has a sub-cull fill (`0.0001 <= 0.0005`), so
         // `check_soft_fade_isolate_cold` opens an opaque isolating `Kind::Layer` with zero own
@@ -766,12 +763,12 @@ fn folded_opaque_clip_fade_layer_shifts_backdrop_filter_draw_index_and_preserves
         "bg + 3 filtered + 1 unfiltered backdrop blurs with no leftover folded layer markers",
     );
     assert!(
-        !rt.instances.iter().any(|i| i.params[1] == KIND_LAYER || i.params[1] == KIND_LAYER_END),
+        !rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer) || i.kind() == Some(crate::render::Kind::LayerEnd)),
         "opaque single-child clip_fade layer must fold",
     );
     assert_ne!(rt.instances[2].fade, [0; 4], "folded backdrop blur must inherit the clip_fade ramp");
     let unfiltered = rt.instances[3];
-    assert_eq!(unfiltered.params[1], KIND_BACKDROP_BLUR, "unfiltered trailing blur must emit Kind::BackdropBlur");
+    assert_eq!(unfiltered.kind(), Some(crate::render::Kind::BackdropBlur), "unfiltered trailing blur must emit Kind::BackdropBlur");
     assert_eq!(unfiltered.params[2], 0.0, "unfiltered trailing blur must not carry filter tag");
     assert_eq!(unfiltered.uv, [0.0; 4], "unfiltered trailing blur must not carry a filter hash");
     assert_eq!(unfiltered.rect, [120.0, 70.0, 40.0, 40.0]);
@@ -784,7 +781,7 @@ fn folded_opaque_clip_fade_layer_shifts_backdrop_filter_draw_index_and_preserves
     assert_ne!(filters[0].state_hash, filters[2].state_hash);
     for (idx, draw) in filters.iter().enumerate() {
         let inst = rt.instances[draw.instance as usize];
-        assert_eq!(inst.params[1], KIND_BACKDROP_BLUR, "filter {idx} must point at Kind::BackdropBlur");
+        assert_eq!(inst.kind(), Some(crate::render::Kind::BackdropBlur), "filter {idx} must point at Kind::BackdropBlur");
         assert_eq!(inst.params[2], BACKDROP_FILTER_PARAM, "filter {idx} must carry filter tag");
         assert_eq!(inst.uv, pack_u64_f32(draw.state_hash), "filter {idx} hash must match instance uv");
     }
@@ -795,7 +792,7 @@ fn folded_opaque_clip_fade_layer_shifts_backdrop_filter_draw_index_and_preserves
 
 #[test]
 fn isolated_walk_layer_fold_preserves_live_backdrop_filters() {
-    use crate::render::{BACKDROP_FILTER_PARAM, KIND_BACKDROP_BLUR, pack_u64_f32};
+    use crate::render::{BACKDROP_FILTER_PARAM, pack_u64_f32};
     fn view(_: &(), _: &mut Cx<()>) -> El {
         crate::el()
             .size(200.0, 160.0)
@@ -826,7 +823,7 @@ fn isolated_walk_layer_fold_preserves_live_backdrop_filters() {
     assert!(capture.backdrop_filters.is_empty());
     assert_eq!(rt.backdrop_filters(), live_before.as_slice());
     let inst = rt.instances[rt.backdrop_filters()[0].instance as usize];
-    assert_eq!(inst.params[1], KIND_BACKDROP_BLUR);
+    assert_eq!(inst.kind(), Some(crate::render::Kind::BackdropBlur));
     assert_eq!(inst.params[2], BACKDROP_FILTER_PARAM);
     assert_eq!(inst.uv, pack_u64_f32(live_before[0].state_hash));
 }
@@ -834,8 +831,7 @@ fn isolated_walk_layer_fold_preserves_live_backdrop_filters() {
 #[test]
 fn resident_cache_commit_truncation_prunes_inner_mask_drop_shadow_and_shader_draws_while_keeping_outer_and_siblings() {
     use crate::render::{
-        KIND_LAYER, KIND_LAYER_END, LAYER_DROP_SHADOW_PARAM, LAYER_MASK_PARAM, LAYER_SHADER_PARAM,
-        pack_u64_f32,
+        LAYER_DROP_SHADOW_PARAM, LAYER_MASK_PARAM, LAYER_SHADER_PARAM, pack_u64_f32,
     };
     fn make_shader() -> crate::ElementShader {
         const PASS_WGSL: &str =
@@ -919,9 +915,9 @@ fn resident_cache_commit_truncation_prunes_inner_mask_drop_shadow_and_shader_dra
     let cache_start = rt
         .instances
         .iter()
-        .position(|i| i.params[1] == KIND_LAYER && i.params[3] == 1.0 && i.radii == pack_u64_f32(cache_id.0))
+        .position(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[3] == 1.0 && i.radii == pack_u64_f32(cache_id.0))
         .expect("sealed cache marker");
-    assert_eq!(rt.instances[cache_start + 1].params[1], KIND_LAYER_END, "resident body must truncate");
+    assert_eq!(rt.instances[cache_start + 1].kind(), Some(crate::render::Kind::LayerEnd), "resident body must truncate");
 
     let check = |label: &str, items: Vec<(u32, u64)>, param: f32| {
         assert_eq!(items.len(), 3, "{label}: inner draw pruned, leading + outer + trailing kept");
@@ -929,7 +925,7 @@ fn resident_cache_commit_truncation_prunes_inner_mask_drop_shadow_and_shader_dra
         assert!(items[2].0 > cache_start as u32 + 1, "{label}: trailing sibling kept past truncated cache");
         for (idx, (at, hash)) in items.into_iter().enumerate() {
             let inst = rt.instances[at as usize];
-            assert_eq!(inst.params[1], KIND_LAYER, "{label}[{idx}] must target Kind::Layer");
+            assert_eq!(inst.kind(), Some(crate::render::Kind::Layer), "{label}[{idx}] must target Kind::Layer");
             assert_eq!(inst.params[3], param, "{label}[{idx}] must target matching effect tag");
             assert_eq!(inst.uv, pack_u64_f32(hash), "{label}[{idx}] state_hash must match marker uv");
         }

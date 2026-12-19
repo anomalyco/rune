@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 use crate::el::{col, el, positioned_text, text};
-use crate::render::{KIND_GLYPH, KIND_RECT};
 use crate::{
     GrowthSpec, Key, KeyEvent, Link, LinkPaint, Live, Mods, PhysicalInput, PositionedText, ScrollSpec,
     TextHighlight, TextMark, TextStyle, oklch,
@@ -78,7 +77,7 @@ fn drag<S: 'static>(rt: &mut Runtime<S>, a: (f32, f32), b: (f32, f32), t0: f64) 
 }
 
 fn glyph_quad_count<S: 'static>(rt: &Runtime<S>) -> usize {
-    rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count()
+    rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count()
 }
 
 #[test]
@@ -114,7 +113,7 @@ fn drag_forward_backward_double_triple_shift_and_select_all() {
     drag(&mut rt, (21.0, 27.0), (67.0, 27.0), 0.1);
     assert_eq!(rt.selected_text().as_deref(), Some("P1 foo"));
     assert_eq!(glyph_quad_count(&rt), 0);
-    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_RECT), "selection highlight painted");
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Rect)), "selection highlight painted");
 
     // Backward drag over `"foo"` (`x = 67 -> 45`).
     drag(&mut rt, (67.0, 27.0), (45.0, 27.0), 1.0);
@@ -271,7 +270,7 @@ fn caret_browsing_across_lines_and_pages() {
     let p1_caret = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("p1")).unwrap().caret;
     assert!(p1_caret.is_some(), "collapsed caret visible on positioned_text");
     assert_eq!(glyph_quad_count(&rt), 0);
-    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_RECT), "caret bar painted");
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Rect)), "caret bar painted");
 
     for k in 0..4 { rt.key(plain_key(Key::Right)); rt.frame(0.12 + k as f64 * 0.01); }
     assert_eq!(rt.text_selection().map(|(_, r)| r), Some(4..4));
@@ -386,7 +385,7 @@ fn selection_rects_tx_text_offset_at_highlights_and_marks() {
     );
     rt.frame(0.0);
     assert_eq!(glyph_quad_count(&rt), 0);
-    assert!(rt.instances.iter().filter(|i| i.params[1] == KIND_RECT).count() >= 2);
+    assert!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect)).count() >= 2);
 
     // Select `"M1 foo"` and verify Cx::selection_rects + mark_texts.
     drag(&mut rt, (21.0, 27.0), (67.0, 27.0), 0.1);
@@ -399,7 +398,7 @@ fn selection_rects_tx_text_offset_at_highlights_and_marks() {
     let mark = sel.texts()[0].mark();
     rt.update(|s, tx| { s.mark = Some(mark.clone()); tx.clear_text_selection(); });
     rt.frame(0.2);
-    assert!(rt.instances.iter().filter(|i| i.params[1] == KIND_RECT).count() >= 3);
+    assert!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect)).count() >= 3);
 
     // Verify Tx::text_offset_at resolves exact byte offset in `"M1 foo.bar"` (byte 3 = 'f').
     rt.update(|_, tx| tx.text_offset_at("pdf", 45.0, 27.0, |s: &mut S, off, _| s.tx_offset = off));
@@ -682,7 +681,7 @@ fn positioned_text_thin_line_box_underline_clamps_to_box_height_at_2x() {
     rt.frame(0.0);
     rt.pointer_move(20.0, 20.25);
     rt.frame(1.0 / 60.0);
-    let ul = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.fill[1] > 0.5).expect("underline rect");
+    let ul = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill[1] > 0.5).expect("underline rect");
     assert_eq!(ul.rect, [20.0, 40.0, 64.0, 1.0], "1-device-px line box underline must clamp to pr[3]");
     let pix = rt.capture_subtree_pixels("pdf").expect("capture");
     let (above, on_row, below) = pix

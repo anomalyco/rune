@@ -4,7 +4,6 @@
 
 use std::time::Duration;
 
-use crate::render::KIND_RECT;
 use crate::runtime::AnimSource;
 use crate::runtime::commit::memo_reuse::same_visual;
 use crate::runtime::selection::blink::{IDLE_TIMEOUT_SECS, PULSE_MIN_ALPHA, pulse_alpha};
@@ -21,7 +20,7 @@ fn find_caret_instances<S: 'static>(rt: &Runtime<S>) -> Vec<crate::render::Insta
         .iter()
         .copied()
         .filter(|q| {
-            q.params[1] == KIND_RECT
+            q.kind() == Some(crate::render::Kind::Rect)
                 && q.fill[3] > 0.0
                 && q.fill[0] > 0.0
                 && q.fill[1].abs() < 0.01

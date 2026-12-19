@@ -161,7 +161,7 @@ fn rect_classification_distinguishes_opaque_flat_fast_and_general_uber() {
     for (label, inst) in general_cases {
         assert!(!is_opaque_flat_rect(&inst), "{label} must NOT be opaque flat");
         assert!(!is_fast_rect(&inst), "{label} must NOT be rect_fast");
-        if inst.params[1] == KIND_RECT {
+        if inst.kind() == Some(crate::render::Kind::Rect) {
             let area = inst.rect[2] * inst.rect[3];
             let expected = if inst.rect[2] > 0.0 && inst.rect[3] > 0.0 && area >= LARGE_IMAGE_MIN_AREA {
                 RunKind::RectLarge

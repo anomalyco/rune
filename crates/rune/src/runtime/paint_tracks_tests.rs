@@ -253,7 +253,7 @@ fn shadow_fade_view(s: &ShadowFadeState, cx: &mut Cx<ShadowFadeState>) -> El {
 }
 
 fn shadow_instances(rt: &Runtime<ShadowFadeState>, kind: f32) -> Vec<&Instance> {
-    rt.instances.iter().filter(|i| i.params[1] == kind).collect()
+    rt.instances.iter().filter(|i| i.kind() == crate::render::Kind::from_f32(kind)).collect()
 }
 
 fn settle_shadow_rt(rt: &mut Runtime<ShadowFadeState>) -> usize {

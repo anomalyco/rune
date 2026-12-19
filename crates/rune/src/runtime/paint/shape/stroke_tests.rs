@@ -3,7 +3,7 @@ use std::f32::consts::FRAC_PI_4;
 
 use super::{RectSnap, push_expanded_stroke, push_shape, push_stroke_segments, push_triangles};
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
-use crate::render::{Instance, KIND_LAYER, KIND_SEGMENT, KIND_TRIANGLE, STOP_FADE_BIAS};
+use crate::render::{Instance, KIND_SEGMENT, STOP_FADE_BIAS};
 use crate::runtime::paint::blend::premul;
 use crate::runtime::paint::pixel_snap::quantize_px;
 use crate::{Color, Env, LineCap, LineJoin, Runtime, Shape, StrokeStyle, canvas, el};
@@ -47,8 +47,8 @@ fn translucent_polyline_and_self_crossing_stroke_do_not_double_blend() {
     // Unstyled Op::Stroke L-corner with translucent stroke color (element opacity = 1.0).
     let corner = Shape::new().stroke([[8.0, 24.0], [24.0, 24.0], [24.0, 40.0]], 10.0, half_white);
     let (rt, px) = render_shape(corner, 48.0, 48.0);
-    assert_eq!(rt.instances.iter().filter(|i| i.params[1] == KIND_SEGMENT).count(), 0);
-    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_TRIANGLE));
+    assert_eq!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Segment)).count(), 0);
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Triangle)));
     let leg = rgba_at(&px, 48, 13, 24);
     let joint = rgba_at(&px, 48, 24, 24);
     assert!(leg[0] > 50 && leg[0] < 220, "expected translucent leg pixel, got {leg:?}");
@@ -76,8 +76,8 @@ fn opaque_solid_butt_and_round_stay_on_segment_fast_path() {
         .stroke([[4.0, 12.0], [20.0, 12.0], [20.0, 28.0]], 3.0, Color::WHITE)
         .line([4.0, 32.0], [28.0, 32.0], 2.0, LineCap::Butt, Color::WHITE);
     let (rt, _) = render_shape(opaque, 40.0, 40.0);
-    assert_eq!(rt.instances.iter().filter(|i| i.params[1] == KIND_SEGMENT).count(), 3);
-    assert_eq!(rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).count(), 0);
+    assert_eq!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Segment)).count(), 3);
+    assert_eq!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Triangle)).count(), 0);
 }
 
 #[test]
@@ -149,7 +149,7 @@ fn single_fading_styled_stroke_needs_no_layer_and_exports_svg_attrs() {
     rt.page_mode();
     rt.frame(0.0);
     assert!(
-        !rt.instances.iter().any(|i| i.params[1] == KIND_LAYER),
+        !rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer)),
         "single styled stroke is non-overlapping and needs no fade layer"
     );
     let nodes = rt.export_nodes();
@@ -619,7 +619,7 @@ fn push_shape_stroke_paths_and_translucent_fallback_match_expected_emission() {
                         fade,
                     );
                     assert_eq!(instance_bytes(&actual), instance_bytes(&expected));
-                    assert!(actual.iter().all(|i| i.params[1] == KIND_SEGMENT));
+                    assert!(actual.iter().all(|i| i.kind() == Some(crate::render::Kind::Segment)));
                 }
             }
         }
@@ -738,12 +738,12 @@ fn push_shape_stroke_paths_and_translucent_fallback_match_expected_emission() {
                         quantize, turn_sc, translucent_fill, clip, fade,
                     );
                     assert_eq!(
-                        expanded.iter().filter(|i| i.params[1] == KIND_SEGMENT).count(),
+                        expanded.iter().filter(|i| i.kind() == Some(crate::render::Kind::Segment)).count(),
                         0,
                         "translucent {name} closed={closed} width={width} must not emit KIND_SEGMENT"
                     );
                     assert!(
-                        expanded.iter().any(|i| i.params[1] == KIND_TRIANGLE),
+                        expanded.iter().any(|i| i.kind() == Some(crate::render::Kind::Triangle)),
                         "translucent {name} closed={closed} width={width} must keep KIND_TRIANGLE expansion"
                     );
                     assert_eq!(

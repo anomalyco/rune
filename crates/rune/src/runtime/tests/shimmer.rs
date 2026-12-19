@@ -1,7 +1,6 @@
 #[allow(unused_imports)]
 use rune_runtime_paint::paint_ext::*;
 use super::*;
-use crate::render::KIND_GLYPH;
 use crate::{Color, TextStyle, text};
 
 /// A text shimmer: a clipped window slides across a dim label while the bright copy inside it
@@ -67,7 +66,7 @@ fn lit_offsets(rt: &Runtime<Shimmer>) -> Vec<f32> {
     let srgb = rt.srgb_blend();
     let glyphs = |c: Color| {
         let want = if srgb { c.premul_srgb(1.0) } else { c.premul(1.0) };
-        rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH && (i.fill[0] - want[0]).abs() < 0.02 && (i.fill[1] - want[1]).abs() < 0.02)
+        rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph) && (i.fill[0] - want[0]).abs() < 0.02 && (i.fill[1] - want[1]).abs() < 0.02)
             .map(|i| i.rect).collect::<Vec<_>>()
     };
     let (dim, lit) = (glyphs(DIM), glyphs(LIT));
@@ -487,7 +486,7 @@ fn counter_sliding_shimmer_preserves_ancestor_offset_snap_and_binade_alignment()
             let want = if srgb { c.premul_srgb(1.0) } else { c.premul(1.0) };
             rt.instances
                 .iter()
-                .filter(|i| i.params[1] == KIND_GLYPH && (i.fill[0] - want[0]).abs() < 0.02 && (i.fill[1] - want[1]).abs() < 0.02)
+                .filter(|i| i.kind() == Some(crate::render::Kind::Glyph) && (i.fill[0] - want[0]).abs() < 0.02 && (i.fill[1] - want[1]).abs() < 0.02)
                 .map(|i| i.rect)
                 .collect::<Vec<_>>()
         };

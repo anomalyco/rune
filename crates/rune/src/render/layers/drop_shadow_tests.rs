@@ -11,8 +11,8 @@ use super::drop_shadow::{
 use crate::present::{RetainedLayerId, RetainedLayerSpec};
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene as CpuScene, Target as CpuTarget};
 use crate::render::{
-    Gpu, Instance, KIND_SHADOW, LayerSpec, OFFSCREEN_FORMAT, Offscreen, Renderer,
-    RendererFxAccessExt as _, pack_u64_f32,
+    Gpu, Instance, LayerSpec, OFFSCREEN_FORMAT, Offscreen, Renderer, RendererFxAccessExt as _,
+    pack_u64_f32,
 };
 use crate::runtime::{Node, same_visual};
 use crate::{Color, Cx, El, Env, Live, Pixels, Runtime, Shadow, Tx, el};
@@ -307,7 +307,7 @@ fn mixed_box_and_drop_shadow_list_springs_fades_and_slot_swap() {
         assert_eq!(rt_drop_only.core().layer_drop_shadows().len(), 1);
         assert!(approx(rt_drop_only.core().layer_drop_shadows()[0].shadows[0].offset_px[1], dy, 1e-4));
         // Pure drop_shadow emits zero KIND_SHADOW box quads.
-        assert_eq!(rt_drop_only.instances.iter().filter(|i| i.params[1] == KIND_SHADOW).count(), 0);
+        assert_eq!(rt_drop_only.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Shadow)).count(), 0);
     }
 
     // Mixed list: slot 0 box_shadow + slot 1 drop_shadow both emit & spring on their own slots.
@@ -318,7 +318,7 @@ fn mixed_box_and_drop_shadow_list_springs_fades_and_slot_swap() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_SHADOW), "slot 0 box_shadow emits KIND_SHADOW");
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Shadow)), "slot 0 box_shadow emits KIND_SHADOW");
     assert_eq!(rt.core().layer_drop_shadows().len(), 1, "slot 1 drop_shadow emits LayerDropShadowDraw");
     assert_eq!(rt.core().layer_drop_shadows()[0].count, 1);
 

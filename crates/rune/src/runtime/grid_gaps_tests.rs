@@ -1,6 +1,5 @@
 use std::rc::Rc;
 
-use crate::render::{KIND_DASHED, KIND_GLYPH, KIND_RECT};
 use crate::text::DecoPattern;
 use crate::{
     CaretKind, Color, Cx, DecorationStyle, El, Env, GridRow, ImePurpose, Link, OptionAsAlt,
@@ -74,7 +73,7 @@ fn grid_default_color_precedence_and_drawn_row_cache_invalidation() {
     let row_glyphs = |rt: &Runtime<State>, top_row: bool| -> Vec<[f32; 4]> {
         rt.instances
             .iter()
-            .filter(|inst| inst.params[1] == KIND_GLYPH && (inst.rect[1] < 18.0) == top_row)
+            .filter(|inst| inst.kind() == Some(crate::render::Kind::Glyph) && (inst.rect[1] < 18.0) == top_row)
             .map(|inst| inst.fill)
             .collect()
     };
@@ -170,13 +169,13 @@ fn grid_styled_decorations_and_pinned_cell_spans_paint_and_account_retained_byte
 
     let has_wavy = |c: Color| {
         rt.instances.iter().any(|i| {
-            i.params[1] == KIND_DASHED && i.uv[3] == DecoPattern::WAVY && premul_eq(i.fill, c)
+            i.kind() == Some(crate::render::Kind::Dashed) && i.uv[3] == DecoPattern::WAVY && premul_eq(i.fill, c)
         })
     };
     let has_rect = |c: Color| {
         rt.instances
             .iter()
-            .any(|i| i.params[1] == KIND_RECT && premul_eq(i.fill, c))
+            .any(|i| i.kind() == Some(crate::render::Kind::Rect) && premul_eq(i.fill, c))
     };
     assert!(
         has_wavy(red),
@@ -243,13 +242,13 @@ fn grid_intrinsic_size_ime_cursor_and_opt_in_caret_render() {
     assert!(
         !rt.instances
             .iter()
-            .any(|i| i.params[1] == KIND_RECT && premul_eq(i.fill, caret_c))
+            .any(|i| i.kind() == Some(crate::render::Kind::Rect) && premul_eq(i.fill, caret_c))
     );
 
     rt.update(|s, _| s.caret_color = Some(caret_c));
     rt.frame(0.0);
     assert!(rt.instances.iter().any(|i| {
-        i.params[1] == KIND_RECT && premul_eq(i.fill, caret_c) && i.rect == [24.0, 18.0, 8.0, 18.0]
+        i.kind() == Some(crate::render::Kind::Rect) && premul_eq(i.fill, caret_c) && i.rect == [24.0, 18.0, 8.0, 18.0]
     }));
 }
 
@@ -479,25 +478,25 @@ fn grid_clamps_out_of_range_fills_and_pinned_cells_to_cols() {
     let partial_rects: Vec<[f32; 4]> = rt
         .instances
         .iter()
-        .filter(|i| i.params[1] == KIND_RECT && premul_eq(i.fill, partial_c))
+        .filter(|i| i.kind() == Some(crate::render::Kind::Rect) && premul_eq(i.fill, partial_c))
         .map(|i| i.rect)
         .collect();
     assert_eq!(partial_rects, vec![[16.0, 0.0, 16.0, 18.0]]);
     assert!(
         !rt.instances
             .iter()
-            .any(|i| i.params[1] == KIND_RECT && premul_eq(i.fill, past_c)),
+            .any(|i| i.kind() == Some(crate::render::Kind::Rect) && premul_eq(i.fill, past_c)),
         "fill starting at or past g.cols must be skipped"
     );
     assert!(
         rt.instances
             .iter()
-            .any(|i| i.params[1] == KIND_GLYPH && premul_eq(i.fill, in_c))
+            .any(|i| i.kind() == Some(crate::render::Kind::Glyph) && premul_eq(i.fill, in_c))
     );
     let wide_glyphs: Vec<[f32; 4]> = rt
         .instances
         .iter()
-        .filter(|i| i.params[1] == KIND_GLYPH && premul_eq(i.fill, wide_c))
+        .filter(|i| i.kind() == Some(crate::render::Kind::Glyph) && premul_eq(i.fill, wide_c))
         .map(|i| i.clip)
         .collect();
     assert!(!wide_glyphs.is_empty());
@@ -507,7 +506,7 @@ fn grid_clamps_out_of_range_fills_and_pinned_cells_to_cols() {
     );
     assert!(
         !rt.instances.iter().any(|i| {
-            (i.params[1] == KIND_GLYPH || i.params[1] == KIND_DASHED) && premul_eq(i.fill, out_c)
+            (i.kind() == Some(crate::render::Kind::Glyph) || i.kind() == Some(crate::render::Kind::Dashed)) && premul_eq(i.fill, out_c)
         }),
         "pinned cells at or past g.cols must emit nothing"
     );

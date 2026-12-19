@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use super::*;
 use crate::el::icon;
-use crate::render::{KIND_GLYPH, KIND_RECT};
 use crate::motion_gate::AllowRow;
 use crate::{Color, Cycle, DotCycle, DotCycleDot, Easing, LoopSpec};
 
@@ -55,7 +54,7 @@ fn until_wake<S: 'static>(rt: &Runtime<S>) -> f64 {
 }
 
 fn dot_alphas<S: 'static>(rt: &Runtime<S>) -> Vec<f32> {
-    rt.instances.iter().filter(|q| q.params[1] == KIND_RECT && q.rect[2] <= 5.0).map(|q| q.params[3]).collect()
+    rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Rect) && q.rect[2] <= 5.0).map(|q| q.params[3]).collect()
 }
 
 fn el_rect<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
@@ -133,7 +132,7 @@ fn essential_cycle_and_rotation_step_under_reduced_motion() {
             .looping(LoopSpec::rotation(0.9).fps(30.0).essential(*essential));
         col().w_full().h_full().gap(8.0).padding(12.0).fill(Color::BLACK).child(dot).child(spin)
     }
-    let glyph_turn = |rt: &Runtime<bool>| rt.instances.iter().find(|q| q.params[1] == KIND_GLYPH).expect("the arc").params[0];
+    let glyph_turn = |rt: &Runtime<bool>| rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Glyph)).expect("the arc").params[0];
     let phase = |rt: &Runtime<bool>, key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().loop_phase;
 
     let mut held = Runtime::new(false, view, (160.0, 120.0), Env::new(true, 1.0));
@@ -404,7 +403,7 @@ fn an_animated_icon_holds_still_under_reduced_motion_and_leaves_an_essential_spi
     for (label, playback) in [("auto", None), ("play", Some(crate::AnimPlayback::play().looping())), ("seek", Some(crate::AnimPlayback::progress(0.75)))] {
         let mut rt = Runtime::new((true, playback), view, (120.0, 80.0), Env::new(true, 1.0));
         assert!(!rt.frame(0.0), "{label}: only the spinner's timer asks for frames");
-        assert!(rt.instances.iter().any(|q| q.params[1] == KIND_GLYPH), "{label}: the icon draws");
+        assert!(rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Glyph)), "{label}: the icon draws");
         let step_dt = f64::from(DT as f32);
         for step in 0..8 {
             let dt = until_wake(&rt);
@@ -604,7 +603,7 @@ fn a_held_loop_its_element_drops_lands_at_rest_and_an_essential_one_eases_there(
             let mut frames = 0;
             let mut asked = rt.frame(1.0 / 60.0);
             assert!(near(el_rect(&rt, "held"), rest), "{label}: at rest in the commit's frame: {:?}", el_rect(&rt, "held"));
-            assert!(rt.instances.iter().any(|q| q.params[1] == KIND_RECT && near(q.rect, rest)), "{label}: and drawn there");
+            assert!(rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && near(q.rect, rest)), "{label}: and drawn there");
             while asked {
                 asked = rt.frame(1.0 / 60.0);
                 frames += 1;

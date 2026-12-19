@@ -4,7 +4,6 @@ use rune_a11y::{Action as Ak, ActionData, ActionRequest, Role, TextPosition, Tex
 
 use super::*;
 use crate::el::{col, text_input};
-use crate::render::{KIND_GLYPH, KIND_RECT};
 use crate::{Block, Color, RichStyle, TextEdit, TextStyle};
 
 struct RichApp {
@@ -59,9 +58,9 @@ fn rich_headings_scale_layout_and_rule_paints_divider_rect() {
     assert!(line_heights[1] > line_heights[3], "h2 taller than body: {line_heights:?}");
 
     // Glyphs and a full-width 1px horizontal rule rect are emitted in the painted instances.
-    assert!(rt.instances.iter().any(|q| q.params[1] == KIND_GLYPH));
+    assert!(rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Glyph)));
     let has_rule_rect = rt.instances.iter().any(|q| {
-        q.params[1] == KIND_RECT
+        q.kind() == Some(crate::render::Kind::Rect)
             && (q.rect[3] - 1.0).abs() < 0.5
             && q.rect[2] >= 200.0
             && q.fill[2] > q.fill[0] + 0.3
@@ -73,7 +72,7 @@ fn rich_headings_scale_layout_and_rule_paints_divider_rect() {
     let mut solo_rt = Runtime::new(RichApp { edit: solo }, rich_view, (320.0, 240.0), Env::new(true, 1.0));
     solo_rt.frame(0.0);
     let has_solo_rule = solo_rt.instances.iter().any(|q| {
-        q.params[1] == KIND_RECT && (q.rect[3] - 1.0).abs() < 0.5 && q.rect[2] >= 200.0
+        q.kind() == Some(crate::render::Kind::Rect) && (q.rect[3] - 1.0).abs() < 0.5 && q.rect[2] >= 200.0
     });
     assert!(has_solo_rule, "expected standalone <hr> to paint horizontal rule rect");
 }

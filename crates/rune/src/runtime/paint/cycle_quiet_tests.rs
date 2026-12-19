@@ -8,7 +8,6 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::el::PassiveShapeMode;
-use crate::render::KIND_RECT;
 use crate::rewind::Rewind;
 use crate::runtime::AnimSource;
 use crate::{
@@ -296,7 +295,7 @@ fn quiet_co_splice_patches_loop_pulsing_caret_and_fixed_arity_shape_bit_identica
     assert!(
         fast.instances
             .iter()
-            .filter(|q| q.params[1] == KIND_RECT)
+            .filter(|q| q.kind() == Some(crate::render::Kind::Rect))
             .count()
             >= 4
     );
@@ -537,7 +536,7 @@ fn hard_caret_blink_steps_visible_hidden_visible_resting_in_place_with_exact_dam
         rt.instances
             .iter()
             .position(|q| {
-                q.params[1] == KIND_RECT
+                q.kind() == Some(crate::render::Kind::Rect)
                     && (0..4).all(|k| (q.fill[k] - want[k]).abs() < 1e-3)
             })
             .expect("visible hard-blink caret rect")

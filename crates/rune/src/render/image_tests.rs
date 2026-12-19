@@ -520,7 +520,7 @@ fn gpu_sub_texel_image_crop_samples_own_texel_not_atlas_neighbour() {
 #[test]
 fn gpu_image_filter_nearest_keeps_crisp_blocks_and_mip_zero() {
     use crate::el::row;
-    use crate::render::{KIND_IMAGE, instance::shader_consts as sc};
+    use crate::render::instance::shader_consts as sc;
     use crate::ImageFilter;
     let _lock = image_lock();
 
@@ -542,7 +542,7 @@ fn gpu_image_filter_nearest_keeps_crisp_blocks_and_mip_zero() {
         }
         let mut rt = Runtime::new((px.clone(), filter), view, (64.0, 64.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        let inst = rt.instances.iter().find(|i| i.params[1] == KIND_IMAGE).expect("image instance");
+        let inst = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Image)).expect("image instance");
         let params = inst.params;
         let Some(gpu) = Gpu::test_headless() else { return (Vec::new(), params) };
         let mut renderer = renderer_for(&gpu, OFFSCREEN_FORMAT);
@@ -592,7 +592,7 @@ fn gpu_image_filter_nearest_keeps_crisp_blocks_and_mip_zero() {
     }
     let mut rt = Runtime::new(big.pixels().clone(), mip_view, (32.0, 16.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let imgs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_IMAGE).collect();
+    let imgs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Image)).collect();
     assert_eq!(imgs.len(), 2);
     assert_eq!([imgs[0].uv[2], imgs[0].uv[3]], [16.0, 16.0], "Linear uses 16x16 mip");
     assert_eq!([imgs[1].uv[2], imgs[1].uv[3]], [64.0, 64.0], "Nearest requests 64x64 mip 0");
@@ -606,7 +606,7 @@ fn gpu_image_filter_nearest_keeps_crisp_blocks_and_mip_zero() {
 fn gpu_pixels_tint_recolors_alpha_mask_in_linear_and_srgb_blend() {
     use crate::color::Color;
     use crate::el::row;
-    use crate::render::{KIND_IMAGE, OFFSCREEN_FORMAT_LINEAR, instance::shader_consts as sc};
+    use crate::render::{OFFSCREEN_FORMAT_LINEAR, instance::shader_consts as sc};
     use crate::ImageFilter;
     let _lock = image_lock();
 
@@ -649,7 +649,7 @@ fn gpu_pixels_tint_recolors_alpha_mask_in_linear_and_srgb_blend() {
         rt.set_srgb_blend(srgb_blend);
         rt.frame(0.0);
 
-        let imgs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_IMAGE).collect();
+        let imgs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Image)).collect();
         assert_eq!(imgs.len(), 4);
         assert_eq!(imgs[0].params[2] as u32, sc::IMAGE_FLAG_NEAREST);
         assert_eq!(imgs[1].params[2] as u32, sc::IMAGE_FLAG_TINT | sc::IMAGE_FLAG_NEAREST);
@@ -701,7 +701,7 @@ fn gpu_pixels_tint_recolors_alpha_mask_in_linear_and_srgb_blend() {
 fn memo_reuse_invalidates_when_pixels_tint_or_image_filter_changes() {
     use crate::color::Color;
     use crate::memo::memo;
-    use crate::render::{KIND_IMAGE, instance::shader_consts as sc};
+    use crate::render::instance::shader_consts as sc;
     use crate::ImageFilter;
 
     struct State {
@@ -727,7 +727,7 @@ fn memo_reuse_invalidates_when_pixels_tint_or_image_filter_changes() {
     );
     rt.frame(0.0);
     let flags = |rt: &Runtime<State>| -> u32 {
-        rt.instances.iter().find(|i| i.params[1] == KIND_IMAGE).unwrap().params[2] as u32
+        rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Image)).unwrap().params[2] as u32
     };
     assert_eq!(flags(&rt), 0);
 
@@ -751,7 +751,7 @@ fn memo_reuse_invalidates_when_pixels_tint_or_image_filter_changes() {
 fn gpu_pixels_wrap_and_tile_modes_and_atlas_isolation() {
     use crate::color::Color;
     use crate::el::row;
-    use crate::render::{KIND_IMAGE, instance::shader_consts as sc};
+    use crate::render::instance::shader_consts as sc;
     use crate::{ImageFilter, PixelsWrap};
     let _lock = image_lock();
 
@@ -796,7 +796,7 @@ fn gpu_pixels_wrap_and_tile_modes_and_atlas_isolation() {
 
     let mut rt = Runtime::new((tile, guard, mask), view, (124.0, 24.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let imgs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_IMAGE).collect();
+    let imgs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Image)).collect();
     assert_eq!(imgs.len(), 6);
     assert_eq!(imgs[0].params[3] as u32, sc::IMAGE_WRAP_REPEAT);
     assert_eq!(imgs[0].border, [0.0, 0.0, 8.0, 8.0]);
@@ -885,7 +885,7 @@ fn gpu_pixels_wrap_and_tile_modes_and_atlas_isolation() {
 fn pixels_wrap_and_tile_layout_mip_edges_and_memo() {
     use crate::el::col;
     use crate::memo::memo;
-    use crate::render::{KIND_IMAGE, instance::shader_consts as sc};
+    use crate::render::instance::shader_consts as sc;
     use crate::{ImageFilter, PixelsWrap};
     let _lock = image_lock();
 
@@ -915,7 +915,7 @@ fn pixels_wrap_and_tile_layout_mip_edges_and_memo() {
     assert_eq!(r_tiled[3] - r_tiled[1], 0.0, "El::pixels_tile must not supply intrinsic aspect ratio");
     assert_eq!(r_wrapped[3] - r_wrapped[1], 0.0, "El::pixels_wrap must not supply intrinsic aspect ratio");
     // Only the plain image emitted a KIND_IMAGE instance (zero/neg/NaN rects draw nothing).
-    let imgs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_IMAGE).collect();
+    let imgs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Image)).collect();
     assert_eq!(imgs.len(), 1, "degenerate wrap rects must emit no KIND_IMAGE instance");
 
     // 2. HiDPI & mip selection: 64x64 mipmapped image tiled at 8x8 pt at scale 2.0 (16x16 dev px)
@@ -930,7 +930,7 @@ fn pixels_wrap_and_tile_layout_mip_edges_and_memo() {
     }
     let mut rt_mip = Runtime::new(big.pixels().clone(), mip_view, (80.0, 100.0), Env::new(true, 2.0));
     rt_mip.frame(0.0);
-    let mimgs: Vec<_> = rt_mip.instances.iter().filter(|i| i.params[1] == KIND_IMAGE).collect();
+    let mimgs: Vec<_> = rt_mip.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Image)).collect();
     assert_eq!(mimgs.len(), 2);
     assert_eq!([mimgs[0].uv[2], mimgs[0].uv[3]], [16.0, 16.0], "Linear selects 16x16 mip for 8pt*2x tile");
     assert_eq!([mimgs[1].uv[2], mimgs[1].uv[3]], [64.0, 64.0], "Nearest keeps 64x64 mip 0");
@@ -952,22 +952,22 @@ fn pixels_wrap_and_tile_layout_mip_edges_and_memo() {
     px.set(4, 4, vec![255; 4 * 4 * 4]);
     let mut rt_m = Runtime::new(MemoState { px, wrap: None }, memo_view, (32.0, 32.0), Env::new(true, 1.0));
     rt_m.frame(0.0);
-    let img0 = rt_m.instances.iter().find(|i| i.params[1] == KIND_IMAGE).unwrap();
+    let img0 = rt_m.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Image)).unwrap();
     assert_eq!((img0.params[3], img0.border), (1.0, [0.0; 4]));
 
     rt_m.update(|s, _| s.wrap = Some(([2.0, 4.0, 8.0, 8.0], PixelsWrap::Repeat)));
     rt_m.frame(0.0);
-    let img1 = rt_m.instances.iter().find(|i| i.params[1] == KIND_IMAGE).unwrap();
+    let img1 = rt_m.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Image)).unwrap();
     assert_eq!((img1.params[3] as u32, img1.border), (sc::IMAGE_WRAP_REPEAT, [2.0, 4.0, 8.0, 8.0]));
 
     rt_m.update(|s, _| s.wrap = Some(([2.0, 4.0, 8.0, 8.0], PixelsWrap::Mirror)));
     rt_m.frame(0.0);
-    let img2 = rt_m.instances.iter().find(|i| i.params[1] == KIND_IMAGE).unwrap();
+    let img2 = rt_m.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Image)).unwrap();
     assert_eq!(img2.params[3] as u32, sc::IMAGE_WRAP_MIRROR);
 
     rt_m.update(|s, _| s.wrap = Some(([6.0, 4.0, 12.0, 8.0], PixelsWrap::Extend)));
     rt_m.frame(0.0);
-    let img3 = rt_m.instances.iter().find(|i| i.params[1] == KIND_IMAGE).unwrap();
+    let img3 = rt_m.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Image)).unwrap();
     assert_eq!((img3.params[3] as u32, img3.border), (sc::IMAGE_WRAP_EXTEND, [6.0, 4.0, 12.0, 8.0]));
 }
 
@@ -989,5 +989,5 @@ fn load_keyed_and_with_limits_render_via_rune_reexports() {
     }
     let mut rt = crate::Runtime::new(hit.pixels().clone(), view, (16.0, 16.0), crate::Env::new(true, 1.0));
     rt.frame(0.0);
-    assert!(rt.instances.iter().any(|i| i.params[1] == crate::render::KIND_IMAGE));
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Image)));
 }

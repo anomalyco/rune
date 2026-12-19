@@ -2,7 +2,7 @@
 use crate::runtime::paint::PaintSlotExt as _;
 use crate::color::{Color, hex};
 use crate::motion_gate::check::paint::{C_BORDER, C_FILL, C_GRADIENT};
-use crate::render::{Instance, KIND_GRADIENT, KIND_LAYER, KIND_RADIAL, KIND_RECT};
+use crate::render::Instance;
 use crate::runtime::commit::memo_reuse;
 use crate::runtime::paint::{helpers, pixel_snap};
 use crate::{Anim, Curve, Cx, Easing, El, Env, Key, KeyEvent, Mods, Runtime, Tx, col, el, row};
@@ -17,7 +17,7 @@ fn find_rect<S: 'static>(rt: &Runtime<S>, x: f32, y: f32, w: f32) -> Option<Inst
     rt.instances
         .iter()
         .find(|inst| {
-            inst.params[1] == KIND_RECT
+            inst.kind() == Some(crate::render::Kind::Rect)
                 && (inst.rect[0] - x).abs() < 0.5
                 && (inst.rect[1] - y).abs() < 0.5
                 && (inst.rect[2] - w).abs() < 0.5
@@ -41,7 +41,7 @@ fn tab<S: 'static>(rt: &mut Runtime<S>) {
 fn cache_sig<S: 'static>(rt: &Runtime<S>) -> [u32; 4] {
     rt.instances
         .iter()
-        .find(|i| i.params[1] == KIND_LAYER && i.params[3] == 1.0)
+        .find(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[3] == 1.0)
         .expect("cached layer marker")
         .uv
         .map(f32::to_bits)
@@ -511,8 +511,8 @@ fn group_motion_midpoint_fade_gradients_and_cache_invalidation() {
     rt.set_srgb_blend(false);
     rt.frame(0.0);
     let sig_rest = cache_sig(&rt);
-    assert!(rt.instances.iter().any(|i| (i.rect[0] - 80.0).abs() < 0.5 && i.params[1] == KIND_GRADIENT));
-    assert!(rt.instances.iter().any(|i| (i.rect[0] - 150.0).abs() < 0.5 && i.params[1] == KIND_RADIAL));
+    assert!(rt.instances.iter().any(|i| (i.rect[0] - 80.0).abs() < 0.5 && i.kind() == Some(crate::render::Kind::Gradient)));
+    assert!(rt.instances.iter().any(|i| (i.rect[0] - 150.0).abs() < 0.5 && i.kind() == Some(crate::render::Kind::Radial)));
 
     // Hover group: group track cuts immediately, fader fades linearly over 0.2 s.
     rt.pointer_move(310.0, 30.0);
@@ -525,10 +525,10 @@ fn group_motion_midpoint_fade_gradients_and_cache_invalidation() {
         mid.fill
     );
     // Gradient & radial suppressed on instant group track; probe reports 0 gradient alpha.
-    assert!(!rt.instances.iter().any(|i| (i.rect[0] - 80.0).abs() < 0.5 && i.params[1] == KIND_GRADIENT));
-    assert!(!rt.instances.iter().any(|i| (i.rect[0] - 150.0).abs() < 0.5 && i.params[1] == KIND_RADIAL));
+    assert!(!rt.instances.iter().any(|i| (i.rect[0] - 80.0).abs() < 0.5 && i.kind() == Some(crate::render::Kind::Gradient)));
+    assert!(!rt.instances.iter().any(|i| (i.rect[0] - 150.0).abs() < 0.5 && i.kind() == Some(crate::render::Kind::Radial)));
     let grad_rects: Vec<_> = rt.instances.iter()
-        .filter(|i| (i.rect[0] - 80.0).abs() < 0.5 && i.params[1] == KIND_RECT)
+        .filter(|i| (i.rect[0] - 80.0).abs() < 0.5 && i.kind() == Some(crate::render::Kind::Rect))
         .copied()
         .collect();
     assert!(grad_rects.iter().any(|i| approx4(i.fill, solid_g.premul(1.0), 1e-4)), "replacement group_fill painted");

@@ -48,8 +48,8 @@ fn line_fills_paint_full_width_bg_and_left_bar_under_glyphs() {
         Env::new(true, 1.0),
     );
     rt_plain.frame(0.0);
-    assert!(!rt_plain.instances.iter().any(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, CODE_BG)));
-    assert!(!rt_plain.instances.iter().any(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, QUOTE_BAR)));
+    assert!(!rt_plain.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, CODE_BG)));
+    assert!(!rt_plain.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, QUOTE_BAR)));
     let a11y_plain = rt_plain.accessibility_tree();
 
     let fills = vec![
@@ -73,11 +73,11 @@ fn line_fills_paint_full_width_bg_and_left_bar_under_glyphs() {
     };
     assert_eq!(val(&a11y_filled), val(&a11y_plain));
 
-    let bg_idx = rt.instances.iter().position(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, CODE_BG))
+    let bg_idx = rt.instances.iter().position(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, CODE_BG))
         .expect("code block LineFill::bg emits a rect");
-    let bar_idx = rt.instances.iter().position(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, QUOTE_BAR))
+    let bar_idx = rt.instances.iter().position(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, QUOTE_BAR))
         .expect("quote LineFill::left_bar emits a bar rect");
-    let first_glyph_idx = rt.instances.iter().position(|q| q.params[1] == crate::render::KIND_GLYPH)
+    let first_glyph_idx = rt.instances.iter().position(|q| q.kind() == Some(crate::render::Kind::Glyph))
         .expect("field emits text glyphs");
 
     assert!(bg_idx < first_glyph_idx, "LineFill::bg ({bg_idx}) must paint under glyphs ({first_glyph_idx})");
@@ -94,7 +94,7 @@ fn line_fills_paint_full_width_bg_and_left_bar_under_glyphs() {
 
     rt.update(|s, _| s.width = 160.0);
     rt.frame(0.0);
-    let tall_bar = rt.instances.iter().find(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, QUOTE_BAR)).unwrap();
+    let tall_bar = rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, QUOTE_BAR)).unwrap();
     assert!(tall_bar.rect[3] > bar.rect[3] + 15.0, "wrapped quote bar grows vertically: {} -> {}", bar.rect[3], tall_bar.rect[3]);
 }
 
@@ -158,7 +158,7 @@ fn line_fills_shift_cleanly_across_ime_preedit_and_ignore_empty_or_secure_fields
     let inside_shift = "漢字".len();
     assert_eq!(fills_of(&rt).len(), 1, "IME preedit inside a LineFill keeps one contiguous fill");
     assert_eq!(fills_of(&rt)[0].range(), code_start..(code_end + inside_shift));
-    let bg_count = rt.instances.iter().filter(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, CODE_BG)).count();
+    let bg_count = rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, CODE_BG)).count();
     assert_eq!(bg_count, 1, "one contiguous background rect during IME composition");
 
     rt.update(|s, _| {
@@ -167,7 +167,7 @@ fn line_fills_shift_cleanly_across_ime_preedit_and_ignore_empty_or_secure_fields
     });
     rt.frame(0.0);
     assert!(fills_of(&rt).is_empty(), "secure field must not retain line_fills");
-    assert!(!rt.instances.iter().any(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, CODE_BG)));
+    assert!(!rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, CODE_BG)));
 }
 
 #[test]
@@ -184,12 +184,12 @@ fn line_fills_work_on_static_and_rtl_text_and_empty_text_emits_nothing() {
     };
     let mut rt_empty = Runtime::new(String::new(), view, (300.0, 80.0), Env::new(true, 1.0));
     rt_empty.frame(0.0);
-    assert!(!rt_empty.instances.iter().any(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, CODE_BG)));
+    assert!(!rt_empty.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, CODE_BG)));
 
     let mut rt_rtl = Runtime::new("שלום עולם\nשורה שנייה".into(), view, (300.0, 100.0), Env::new(true, 1.0));
     rt_rtl.frame(0.0);
-    let bg = rt_rtl.instances.iter().find(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, CODE_BG)).unwrap();
-    let bar = rt_rtl.instances.iter().find(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, QUOTE_BAR)).unwrap();
+    let bg = rt_rtl.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, CODE_BG)).unwrap();
+    let bar = rt_rtl.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, QUOTE_BAR)).unwrap();
     assert!((bg.rect[2] - 260.0).abs() < 1.5);
     assert!(bg.rect[3] >= 35.0);
     assert!((bar.rect[2] - 2.0).abs() < 0.5);
@@ -281,7 +281,7 @@ fn line_fill_outset_expands_bg_and_left_bar_without_shifting_glyphs() {
     let glyph_rects = |rt: &Runtime<S>| -> Vec<[f32; 4]> {
         rt.instances
             .iter()
-            .filter(|q| q.params[1] == crate::render::KIND_GLYPH)
+            .filter(|q| q.kind() == Some(crate::render::Kind::Glyph))
             .map(|q| q.rect)
             .collect()
     };
@@ -289,7 +289,7 @@ fn line_fill_outset_expands_bg_and_left_bar_without_shifting_glyphs() {
         rt.instances
             .iter()
             .copied()
-            .filter(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, c))
+            .filter(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, c))
             .collect()
     };
 
@@ -384,12 +384,12 @@ fn line_fill_outset_rtl_ime_preservation_and_offscreen_bleed_culling() {
     let rt0 = make_rtl(0.0, 0.0);
     let rt1 = make_rtl(6.0, 1.5);
     let glyphs = |rt: &Runtime<(f32, f32)>| -> Vec<[f32; 4]> {
-        rt.instances.iter().filter(|q| q.params[1] == crate::render::KIND_GLYPH).map(|q| q.rect).collect()
+        rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).map(|q| q.rect).collect()
     };
     assert_eq!(glyphs(&rt0), glyphs(&rt1), "RTL glyphs must not shift with outset");
-    let bg0 = rt0.instances.iter().find(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, CODE_BG)).unwrap().rect;
-    let bg1 = rt1.instances.iter().find(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, CODE_BG)).unwrap().rect;
-    let bar1 = rt1.instances.iter().find(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, QUOTE_BAR)).unwrap().rect;
+    let bg0 = rt0.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, CODE_BG)).unwrap().rect;
+    let bg1 = rt1.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, CODE_BG)).unwrap().rect;
+    let bar1 = rt1.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, QUOTE_BAR)).unwrap().rect;
     assert!((bg1[0] - (bg0[0] - 6.0)).abs() < 1e-4);
     assert!((bg1[1] - (bg0[1] - 1.5)).abs() < 1e-4);
     assert!((bg1[2] - (bg0[2] + 12.0)).abs() < 1e-4);
@@ -458,7 +458,7 @@ fn line_fill_outset_rtl_ime_preservation_and_offscreen_bleed_culling() {
     let edge_bg = rt_edge
         .instances
         .iter()
-        .find(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, CODE_BG))
+        .find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, CODE_BG))
         .expect("LineFill vertical outset reaching into viewport must not be culled");
     assert!(edge_bg.rect[1] < 100.0, "outset top enters viewport: {:?}", edge_bg.rect);
 }

@@ -6,7 +6,7 @@ fn reading(i: usize, k: u64) -> String {
 fn glyph_rects_bits(instances: &[crate::render::Instance]) -> Vec<[u32; 4]> {
     instances
         .iter()
-        .filter(|inst| inst.params[1] == crate::render::KIND_GLYPH)
+        .filter(|inst| inst.kind() == Some(crate::render::Kind::Glyph))
         .map(|inst| inst.rect.map(f32::to_bits))
         .collect()
 }
@@ -14,7 +14,7 @@ fn glyph_rects_bits(instances: &[crate::render::Instance]) -> Vec<[u32; 4]> {
 fn glyph_uvs_bits(instances: &[crate::render::Instance]) -> Vec<[u32; 4]> {
     instances
         .iter()
-        .filter(|inst| inst.params[1] == crate::render::KIND_GLYPH)
+        .filter(|inst| inst.kind() == Some(crate::render::Kind::Glyph))
         .map(|inst| inst.uv.map(f32::to_bits))
         .collect()
 }
@@ -371,7 +371,7 @@ fn live_text_preserves_dynamic_element_font_features_across_ticks() {
     let span_right = |instances: &[crate::render::Instance]| -> f32 {
         instances
             .iter()
-            .filter(|inst| inst.params[1] == crate::render::KIND_GLYPH)
+            .filter(|inst| inst.kind() == Some(crate::render::Kind::Glyph))
             .map(|inst| inst.rect[0] + inst.rect[2])
             .fold(0.0_f32, f32::max)
     };

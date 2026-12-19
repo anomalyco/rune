@@ -161,7 +161,7 @@ fn dissolve_keeps_opaque_coverage_and_isolates_each_state() {
         rt.state.0.set(1.0 - t); rt.state.1.set(t); rt.frame(0.0);
         renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (32, 16));
         if t == 0.0 || t == 1.0 {
-            assert!(rt.instances.iter().all(|i| i.params[1] != KIND_LAYER), "no dissolve scope at rest");
+            assert!(rt.instances.iter().all(|i| i.kind() != Some(crate::render::Kind::Layer)), "no dissolve scope at rest");
             assert_eq!(renderer.layer_stats().extra_passes, 0);
         } else {
             assert!(renderer.layers_fx().targets[0].is_some(), "mid-fade dissolve must isolate");
@@ -224,7 +224,7 @@ fn dissolve_samples_sequence_opacity_before_selecting_scopes() {
     let mut rt = Runtime::new((), view, (32.0, 16.0), Env::new(true, 1.0));
     for (dt, active) in [(0.0, false), (0.5, true), (0.5, false)] {
         rt.frame(dt);
-        assert_eq!(rt.instances.iter().any(|i| i.params[1] == KIND_LAYER), active);
+        assert_eq!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer)), active);
         renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (32, 16));
         let out = pixels(&gpu, &renderer, &target);
         // On 8-bit SDR Rgba8Unorm layers, complementary One/One additive draws at t = 0.5 can round to 254/255.
@@ -311,8 +311,8 @@ fn live_group_opacity_changes_scopes_without_view_or_layout_work() {
     alpha.set(0.5);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.stats.commits, commits);
-    assert_eq!(rt.instances.first().unwrap().params[1], KIND_LAYER);
-    assert_eq!(rt.instances.last().unwrap().params[1], KIND_LAYER_END);
+    assert_eq!(rt.instances.first().unwrap().kind(), Some(crate::render::Kind::Layer));
+    assert_eq!(rt.instances.last().unwrap().kind(), Some(crate::render::Kind::LayerEnd));
     assert_eq!(rt.instances[1].fill[3], 1.0);
     alpha.set(0.0);
     rt.frame(1.0 / 60.0);
@@ -339,8 +339,8 @@ fn isolated_exit_descendants_stay_inside_their_fading_parent() {
     rt.set_srgb_blend(false);
     rt.frame(0.0);
     rt.state = false; rt.invalidate(); rt.frame(0.0);
-    let start = rt.instances.iter().position(|i| i.params[1] == KIND_LAYER).unwrap();
-    let end = rt.instances.iter().position(|i| i.params[1] == KIND_LAYER_END).unwrap();
+    let start = rt.instances.iter().position(|i| i.kind() == Some(crate::render::Kind::Layer)).unwrap();
+    let end = rt.instances.iter().position(|i| i.kind() == Some(crate::render::Kind::LayerEnd)).unwrap();
     assert_eq!(end - start, 3, "both retained descendants share the scope");
     assert_eq!(rt.instances[end + 1].fill, [0.0, 0.0, 1.0, 1.0], "sibling paints outside the group");
 }
@@ -370,7 +370,7 @@ fn single_leaf_groups_keep_the_direct_path_and_springs_stay_live() {
     let a = rt.instances[0].fill[3];
     rt.frame(1.0 / 60.0);
     let b = rt.instances[0].fill[3];
-    assert_eq!(rt.instances[0].params[1], KIND_LAYER);
+    assert_eq!(rt.instances[0].kind(), Some(crate::render::Kind::Layer));
     assert!(b < a && b > 0.5, "spring samples change the group each presentation: {a} -> {b}");
     assert_eq!(rt.stats.commits, commits);
 }
@@ -403,7 +403,7 @@ fn clipped_single_draw_fades_do_not_allocate_targets() {
         for video in [false, true] {
             let mut rt = Runtime::new((video.then(|| surface.clone()), mode), view, (64.0, 48.0), Env::new(true, 1.0));
             rt.frame(0.0);
-            assert!(rt.instances.iter().all(|i| i.params[1] != KIND_LAYER));
+            assert!(rt.instances.iter().all(|i| i.kind() != Some(crate::render::Kind::Layer)));
             renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (64, 48));
             renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, (64, 48));
             assert_eq!(renderer.layer_stats().targets, 0, "mode={mode} video={video}");
@@ -436,7 +436,7 @@ fn opacity_motion_samples_group_alpha_until_the_terminal_frame() {
     let commits = rt.stats.commits;
     rt.frame(0.05);
     let first = rt.instances[0].fill[3];
-    assert_eq!(rt.instances[0].params[1], KIND_LAYER);
+    assert_eq!(rt.instances[0].kind(), Some(crate::render::Kind::Layer));
     rt.frame(0.05);
     assert!(rt.instances[0].fill[3] < first);
     assert_eq!(rt.instances[1].fill[3], 1.0);

@@ -61,7 +61,7 @@ fn runtime(view: fn(&u8, &mut Cx<u8>) -> El, native: bool) -> Runtime<u8> {
 }
 
 fn kind<S: 'static>(rt: &Runtime<S>, kind: f32) -> Vec<Instance> {
-    rt.instances.iter().filter(|q| q.params[1] == kind).copied().collect()
+    rt.instances.iter().filter(|q| q.kind() == crate::render::Kind::from_f32(kind)).copied().collect()
 }
 
 #[test]
@@ -116,7 +116,7 @@ fn without_native_views_the_element_draws_its_fallback_and_a_full_shadow() {
 #[test]
 fn over_native_views_the_fill_goes_and_the_shadow_is_cut_out() {
     let rt = runtime(one_card, true);
-    assert!(!rt.instances.iter().any(|q| q.params[1] == KIND_RECT && q.rect == [60.0, 40.0, 240.0, 120.0] && q.fill[3] > 0.0));
+    assert!(!rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && q.rect == [60.0, 40.0, 240.0, 120.0] && q.fill[3] > 0.0));
     let shadows = kind(&rt, KIND_SHADOW);
     assert_eq!(shadows.len(), 1);
     let s = shadows[0];
@@ -409,7 +409,7 @@ fn sidebar_follows_continuous_corners_and_draws_fallback_when_non_native() {
     assert!(fills.iter().any(|q| q.rect == [120.0, 40.0, 80.0, 80.0] && q.fill == tint && q.radii[0] == -20.0));
 
     let native = runtime(view, true);
-    assert!(!native.instances.iter().any(|q| q.params[1] == KIND_RECT && q.rect == [20.0, 40.0, 80.0, 80.0] && q.fill[3] > 0.0));
+    assert!(!native.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && q.rect == [20.0, 40.0, 80.0, 80.0] && q.fill[3] > 0.0));
     let shadows = kind(&native, KIND_SHADOW);
     assert_eq!(shadows.len(), 1);
     assert_eq!(shadows[0].radii[3], 20.0, "plain Sidebar shadow hole stays circular");
@@ -672,7 +672,7 @@ fn on_materials_contract_animating_rest_exact_box_and_under_cache() {
             let last = calls.borrow().last().unwrap().clone();
             assert_eq!(last.len(), 1, "cached={cached}: always exactly 1 entry while visible");
             let pill_info = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("pill")).unwrap();
-            let painted_pill = rt.instances.iter().find(|q| q.params[1] == KIND_RECT && q.rect[0] == 16.0 && q.rect[1] == 12.0).unwrap();
+            let painted_pill = rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Rect) && q.rect[0] == 16.0 && q.rect[1] == 12.0).unwrap();
             assert_eq!(last[0], painted_pill.rect, "cached={cached}: material rect must match painted pill quad exactly");
             for k in 0..4 {
                 assert!((last[0][k] - pill_info.rect[k]).abs() <= 1.0, "cached={cached}: rect[{k}] {:?} vs {:?}", last[0], pill_info.rect);

@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 
 use crate::{Color, Cx, El, Env, HelpKey, HelpLook, Icon, Runtime, TextStyle, el};
-use crate::render::{KIND_GLYPH, KIND_RECT};
 
 const BOX_ICON: Icon = Icon {
     name: "test-box-key",
@@ -31,7 +30,7 @@ fn keycap_rects(rt: &Runtime<impl Sized>, fill: Color) -> Vec<[f32; 4]> {
     rt.instances
         .iter()
         .filter(|inst| {
-            inst.params[1] == KIND_RECT
+            inst.kind() == Some(crate::render::Kind::Rect)
                 && (0..4).all(|k| (inst.fill[k] - want[k]).abs() < 1e-3)
         })
         .map(|inst| inst.rect)
@@ -42,7 +41,7 @@ fn glyphs_inside(rt: &Runtime<impl Sized>, r: [f32; 4]) -> Vec<[f32; 4]> {
     rt.instances
         .iter()
         .filter(|inst| {
-            inst.params[1] == KIND_GLYPH
+            inst.kind() == Some(crate::render::Kind::Glyph)
                 && inst.rect[0] >= r[0] - 2.0
                 && inst.rect[1] >= r[1] - 2.0
                 && inst.rect[0] + inst.rect[2] <= r[0] + r[2] + 2.0
@@ -342,6 +341,6 @@ fn icon_keycap_scales_on_hidpi_fades_out_and_updates_when_icon_changes() {
     rt.pointer_move(250.0, 150.0);
     rt.frame(1.65);
     assert!(rt.help_tooltip().is_none(), "tooltip is closing");
-    let leaving_glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    let leaving_glyphs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
     assert!(!leaving_glyphs.is_empty(), "leaving tooltip keeps drawing its icon during fade-out");
 }

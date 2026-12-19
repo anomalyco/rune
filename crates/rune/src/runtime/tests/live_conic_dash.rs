@@ -22,7 +22,7 @@ fn halo_stops() -> [(f32, Color); 3] {
 fn conic_angle_of<S: 'static>(rt: &Runtime<S>) -> f32 {
     rt.instances
         .iter()
-        .find(|i| i.params[1] == KIND_RADIAL && i.uv[2] < 0.0)
+        .find(|i| i.kind() == Some(crate::render::Kind::Radial) && i.uv[2] < 0.0)
         .expect("expected conic gradient KIND_RADIAL instance")
         .uv[3]
 }
@@ -30,7 +30,7 @@ fn conic_angle_of<S: 'static>(rt: &Runtime<S>) -> f32 {
 fn dash_phase_of<S: 'static>(rt: &Runtime<S>) -> f32 {
     rt.instances
         .iter()
-        .find(|i| i.params[1] == KIND_DASHED && i.uv[3] == 0.0)
+        .find(|i| i.kind() == Some(crate::render::Kind::Dashed) && i.uv[3] == 0.0)
         .expect("expected dashed border KIND_DASHED instance")
         .uv[2]
 }
@@ -347,7 +347,7 @@ fn live_conic_angle_and_live_dash_phase_support_smooth_reduced_motion_and_tween(
         let mut out = Vec::new();
         let mut last_rect = None;
         for i in &rt.instances {
-            if i.params[1] == KIND_RADIAL && i.uv[2] < 0.0 && last_rect != Some(i.rect) {
+            if i.kind() == Some(crate::render::Kind::Radial) && i.uv[2] < 0.0 && last_rect != Some(i.rect) {
                 last_rect = Some(i.rect);
                 out.push(i.uv[3]);
             }
@@ -357,7 +357,7 @@ fn live_conic_angle_and_live_dash_phase_support_smooth_reduced_motion_and_tween(
     let dash_phases = |rt: &Runtime<State>| -> Vec<f32> {
         rt.instances
             .iter()
-            .filter(|i| i.params[1] == KIND_DASHED && i.uv[3] == 0.0)
+            .filter(|i| i.kind() == Some(crate::render::Kind::Dashed) && i.uv[3] == 0.0)
             .map(|i| i.uv[2])
             .collect()
     };
@@ -402,7 +402,6 @@ fn live_conic_angle_and_live_dash_phase_support_smooth_reduced_motion_and_tween(
 
 #[test]
 fn cached_layer_invalidates_when_live_conic_angle_or_dash_phase_changes() {
-    use crate::render::KIND_LAYER;
     use crate::runtime::paint::cache_layer::RasterPhase;
 
     struct State {
@@ -458,7 +457,7 @@ fn cached_layer_invalidates_when_live_conic_angle_or_dash_phase_changes() {
         let marker_uv = rt
             .instances
             .iter()
-            .find(|i| i.params[1] == KIND_LAYER && i.params[3] == 1.0)
+            .find(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[3] == 1.0)
             .expect("cached layer marker")
             .uv
             .map(f32::to_bits);

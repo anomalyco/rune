@@ -184,7 +184,7 @@ fn single_line_placeholder_clips_to_the_field_box_like_typed_text() {
             let (x0, x1) = ((x + inset) * scale, (x + w - inset) * scale);
             let (y0, y1) = (y * scale, (y + h) * scale);
             let glyphs: Vec<_> = rt.instances.iter()
-                .filter(|i| i.params[1] == crate::render::KIND_GLYPH && i.fill[3] > 0.0)
+                .filter(|i| i.kind() == Some(crate::render::Kind::Glyph) && i.fill[3] > 0.0)
                 .filter(|i| (y0..y1).contains(&(i.rect[1] + i.rect[3] * 0.5)))
                 .collect();
             assert!(!glyphs.is_empty(), "scale={scale} {key}: expected placeholder/text glyphs");

@@ -80,7 +80,7 @@ fn multiple_inline_images_work_inside_styled_spans_and_clickable_links_with_high
     let img_quads: Vec<[f32; 4]> = rt
         .instances
         .iter()
-        .filter(|q| q.params[1] == crate::render::KIND_IMAGE)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Image))
         .map(|q| q.rect)
         .collect();
     assert_eq!(img_quads.len(), 2, "both inline images painted: {img_quads:?}");
@@ -88,7 +88,7 @@ fn multiple_inline_images_work_inside_styled_spans_and_clickable_links_with_high
     let hl_quads: Vec<[f32; 4]> = rt
         .instances
         .iter()
-        .filter(|q| q.params[1] == crate::render::KIND_RECT && q.fill[3] > 0.1)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Rect) && q.fill[3] > 0.1)
         .map(|q| q.rect)
         .collect();
     assert_eq!(hl_quads.len(), 1, "image-only highlight painted: {hl_quads:?}");
@@ -124,7 +124,7 @@ fn multiple_inline_images_work_inside_styled_spans_and_clickable_links_with_high
     let full_hl: Vec<[f32; 4]> = rt
         .instances
         .iter()
-        .filter(|q| q.params[1] == crate::render::KIND_RECT && q.fill[3] > 0.1)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Rect) && q.fill[3] > 0.1)
         .map(|q| q.rect)
         .collect();
     assert_eq!(full_hl.len(), 1, "full-line highlight merges across both images without gaps: {full_hl:?}");
@@ -317,7 +317,7 @@ fn resting_inline_image_and_pill_image_snap_origin_and_near_native_size_across_s
         let imgs: Vec<[f32; 4]> = rt
             .instances
             .iter()
-            .filter(|q| q.params[1] == crate::render::KIND_IMAGE)
+            .filter(|q| q.kind() == Some(crate::render::Kind::Image))
             .map(|q| q.rect)
             .collect();
         assert_eq!(imgs.len(), 2, "scale={scale}: expected inline image and pill image: {imgs:?}");
@@ -392,7 +392,7 @@ fn inline_image_shifts_rigidly_under_fractional_scroll_with_zero_paint_keep_mism
         let img0 = rt
             .instances
             .iter()
-            .find(|q| q.params[1] == crate::render::KIND_IMAGE)
+            .find(|q| q.kind() == Some(crate::render::Kind::Image))
             .expect("initial inline image")
             .rect;
         assert_eq!(img0[0], img0[0].round(), "scale={scale}: initial x integer: {img0:?}");
@@ -412,7 +412,7 @@ fn inline_image_shifts_rigidly_under_fractional_scroll_with_zero_paint_keep_mism
             let img = rt
                 .instances
                 .iter()
-                .find(|q| q.params[1] == crate::render::KIND_IMAGE)
+                .find(|q| q.kind() == Some(crate::render::Kind::Image))
                 .expect("scrolled inline image")
                 .rect;
             let expected_dy = ((0.25 - y) * scale + 0.5).floor() - rigid0_y;
@@ -465,7 +465,7 @@ fn gliding_and_scaled_inline_images_stay_unsnapped() {
     let scaled_rect = scaled_rt
         .instances
         .iter()
-        .find(|q| q.params[1] == crate::render::KIND_IMAGE)
+        .find(|q| q.kind() == Some(crate::render::Kind::Image))
         .expect("scaled inline image")
         .rect;
     assert!((scaled_rect[2] - 25.0).abs() < 0.05 && (scaled_rect[3] - 20.0).abs() < 0.05, "scaled size kept: {scaled_rect:?}");
@@ -481,7 +481,7 @@ fn gliding_and_scaled_inline_images_stay_unsnapped() {
     let mut saw_fractional_x = false;
     for _ in 0..30 {
         glide_rt.frame(1.0 / 120.0);
-        if let Some(q) = glide_rt.instances.iter().find(|q| q.params[1] == crate::render::KIND_IMAGE)
+        if let Some(q) = glide_rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Image))
             && (q.rect[0] - q.rect[0].round()).abs() > 1e-3
         {
             saw_fractional_x = true;
@@ -531,7 +531,7 @@ fn truncate_and_max_lines_1_preserve_inline_image_before_cut_and_fit_width() {
         let img_quads: Vec<[f32; 4]> = rt
             .instances
             .iter()
-            .filter(|q| q.params[1] == crate::render::KIND_IMAGE)
+            .filter(|q| q.kind() == Some(crate::render::Kind::Image))
             .map(|q| q.rect)
             .collect();
         assert_eq!(img_quads.len(), 1, "clamp={clamp}: inline image before the cut must paint");
@@ -548,7 +548,7 @@ fn truncate_and_max_lines_1_preserve_inline_image_before_cut_and_fit_width() {
         let wide_quads: Vec<[f32; 4]> = rt
             .instances
             .iter()
-            .filter(|q| q.params[1] == crate::render::KIND_IMAGE)
+            .filter(|q| q.kind() == Some(crate::render::Kind::Image))
             .map(|q| q.rect)
             .collect();
         assert_eq!(wide_quads.len(), 1, "clamp={clamp}: wider inline image still paints");
@@ -592,7 +592,7 @@ fn inline_image_at_or_past_cut_is_dropped_whole_without_slicing_or_leaking_raw_b
             rt.update(|s, _| s.width = w as f32);
             rt.frame(0.0);
             let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
-            let imgs = rt.instances.iter().filter(|q| q.params[1] == crate::render::KIND_IMAGE).count();
+            let imgs = rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Image)).count();
             if let Some(e) = n.elided {
                 assert!(e.head <= 3 || e.head >= 8, "clamp={clamp}, w={w}: head {} sliced mid-pill 3..8", e.head);
                 if e.head <= 3 {
@@ -617,7 +617,7 @@ fn inline_image_at_or_past_cut_is_dropped_whole_without_slicing_or_leaking_raw_b
         let n = rt_tex.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
         let e = n.elided.expect("long TeX sentence elides in 90pt box");
         assert!(e.head >= tex_end, "clamp={clamp}: 14pt image must survive despite long TeX source (head={})", e.head);
-        let imgs = rt_tex.instances.iter().filter(|q| q.params[1] == crate::render::KIND_IMAGE).count();
+        let imgs = rt_tex.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Image)).count();
         assert_eq!(imgs, 1, "clamp={clamp}: surviving long-TeX image must paint");
     }
 }
@@ -672,7 +672,7 @@ fn max_lines_2_keeps_inline_images_on_visible_lines_and_drops_later_ones() {
     let mut widths: Vec<f32> = rt
         .instances
         .iter()
-        .filter(|q| q.params[1] == crate::render::KIND_IMAGE)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Image))
         .map(|q| q.rect[2])
         .collect();
     widths.sort_by(f32::total_cmp);
@@ -723,7 +723,7 @@ fn middle_and_head_truncation_remap_pill_indices_chips_icons_and_span_boxes() {
     let mut widths: Vec<f32> = rt
         .instances
         .iter()
-        .filter(|q| q.params[1] == crate::render::KIND_IMAGE)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Image))
         .map(|q| q.rect[2])
         .collect();
     widths.sort_by(f32::total_cmp);
@@ -740,7 +740,7 @@ fn middle_and_head_truncation_remap_pill_indices_chips_icons_and_span_boxes() {
     let head_widths: Vec<f32> = rt
         .instances
         .iter()
-        .filter(|q| q.params[1] == crate::render::KIND_IMAGE)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Image))
         .map(|q| q.rect[2])
         .collect();
     assert_eq!(head_widths.len(), 1, "only $c$ paints under truncate_head: {head_widths:?}");

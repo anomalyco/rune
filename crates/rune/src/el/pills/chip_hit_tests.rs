@@ -46,13 +46,13 @@ fn pill_with_image_and_link_hit_tests_leading_image_and_recolors_chip_on_hover()
     let chip = rt
         .instances
         .iter()
-        .find(|q| q.params[1] == crate::render::KIND_RECT && q.params[0] > 0.5 && q.border[3] > 0.5)
+        .find(|q| q.kind() == Some(crate::render::Kind::Rect) && q.params[0] > 0.5 && q.border[3] > 0.5)
         .copied()
         .expect("ringed pill chip rect");
     let img = rt
         .instances
         .iter()
-        .find(|q| q.params[1] == crate::render::KIND_IMAGE)
+        .find(|q| q.kind() == Some(crate::render::Kind::Image))
         .copied()
         .expect("leading pill image");
     let link_el = rt
@@ -78,7 +78,7 @@ fn pill_with_image_and_link_hit_tests_leading_image_and_recolors_chip_on_hover()
     let hover_rects: Vec<_> = rt
         .instances
         .iter()
-        .filter(|q| q.params[1] == crate::render::KIND_RECT && q.params[0] > 0.5)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Rect) && q.params[0] > 0.5)
         .copied()
         .collect();
     assert_eq!(hover_rects.len(), 1, "hover keeps single ringed pill chip: {hover_rects:?}");

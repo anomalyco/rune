@@ -5,7 +5,7 @@ use crate::app::CloseResponse;
 use crate::el::Cursor;
 use crate::overlay::{Availability, OverlaySpec};
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
-use crate::render::{ClipCurve, Instance, KIND_RECT, KIND_SEGMENT, KIND_SHADOW, NO_CLIP};
+use crate::render::{ClipCurve, Instance, KIND_RECT, NO_CLIP};
 use crate::{
     Align, AnyWindowSpec, App, AppSpec, CaptureError, Color, CommittedOutcome, DisplayTarget,
     KeyPolicy, Mods, OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement, PointerButton,
@@ -185,8 +185,8 @@ fn build_window_instances_translates_clips_and_preserves_layer_end_and_rounded_c
     build_window_instances(&[rect, rounded, layer_end], style, &mut staged);
 
     // Emits drop shadow, rounded frame/titlebar, 2× close segments, translated content, and border ring.
-    assert!(staged.iter().any(|i| i.params[1] == KIND_SHADOW));
-    assert_eq!(staged.iter().filter(|i| i.params[1] == KIND_SEGMENT).count(), 2);
+    assert!(staged.iter().any(|i| i.kind() == Some(crate::render::Kind::Shadow)));
+    assert_eq!(staged.iter().filter(|i| i.kind() == Some(crate::render::Kind::Segment)).count(), 2);
 
     let translated = staged.iter().find(|i| i.fill == [1.0, 0.0, 0.0, 1.0] && i.fade == [0; 4]).expect("translated rect");
     let ox = 200.0;

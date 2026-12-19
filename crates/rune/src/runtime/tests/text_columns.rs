@@ -234,7 +234,7 @@ fn drag_selection_across_columns_copies_exact_utf8_without_tab_and_never_bridges
     let painted_sel: Vec<[f32; 4]> = rt
         .instances
         .iter()
-        .filter(|inst| inst.params[1] == crate::render::KIND_RECT && inst.fill[3] > 0.0 && inst.fill[2] > inst.fill[0])
+        .filter(|inst| inst.kind() == Some(crate::render::Kind::Rect) && inst.fill[3] > 0.0 && inst.fill[2] > inst.fill[0])
         .map(|inst| inst.rect)
         .collect();
     assert!(painted_sel.len() >= 2, "expected multiple painted selection quads across columns");

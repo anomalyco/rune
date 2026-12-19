@@ -288,7 +288,7 @@ fn missing_or_empty_bitmap_glyph_pages_classify_as_hard_blockers_never_cosmetic(
     let painter = CpuPainter::new(1);
     painter.fill_masks(&mut rt.core_mut().text.atlas);
     assert!(
-        rt.instances.iter().any(|i| i.params[1] == KIND_GLYPH && i.radii[3] <= 0.0),
+        rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Glyph) && i.radii[3] <= 0.0),
         "test must exercise a real bitmap KIND_GLYPH instance",
     );
     let populated = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, rt.clear_color());

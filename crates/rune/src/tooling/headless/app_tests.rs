@@ -298,7 +298,7 @@ fn headless_runtime_ignores_user_font_smoothing_and_distinguishes_on_and_off() {
     off.frame(0.0);
     let ink = |rt: &Runtime<()>| -> u64 {
         rt.instances.iter()
-            .filter(|i| i.params[1] == crate::render::KIND_GLYPH)
+            .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
             .map(|i| {
                 let page = rt.text.atlas.page_data(i.params[2] as usize).unwrap();
                 let (ux, uy) = (i.uv[0] as u32, i.uv[1] as u32);

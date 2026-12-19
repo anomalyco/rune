@@ -40,7 +40,7 @@ fn assert_instances_bit_identical(
             ib.params.map(f32::to_bits),
             "{label}[{idx}].params"
         );
-        if ia.params[1] == crate::render::KIND_GLYPH && ia.radii[3] == 0.0 {
+        if ia.kind() == Some(crate::render::Kind::Glyph) && ia.radii[3] == 0.0 {
             // Independent `TextSystem` glyph atlases can pack subpixel glyphs at different shelf
             // origins (`uv[0..2]`) across frames; compare the glyph mask extent (`uv[2..4]`).
             assert_eq!(

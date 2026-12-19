@@ -101,7 +101,7 @@ fn idle_links_keep_and_active_link_hover_press_focus_blur_unmount_repaint_cleanl
             "{label}: non-spinner instances must restore idle paint",
         );
         let (c, idl) = (cur[0], idle_instances[0]);
-        assert_eq!(c.params[1], crate::render::KIND_SEGMENT, "{label}: instances[0] must be rotated spinner");
+        assert_eq!(c.kind(), Some(crate::render::Kind::Segment), "{label}: instances[0] must be rotated spinner");
         let seg_center = |r: [f32; 4]| [(r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5];
         let seg_len = |r: [f32; 4]| (r[2] - r[0]).hypot(r[3] - r[1]);
         let seg_angle = |r: [f32; 4]| (r[3] - r[1]).atan2(r[2] - r[0]);

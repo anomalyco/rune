@@ -260,7 +260,6 @@ fn rtl_scroll_x_normalizes_all_browser_models_and_round_trips() {
 fn web_runtime_tracks_marks_only_when_compositor_is_attached() {
     use std::sync::Arc;
     use crate::compose::{Compositor, Frame};
-    use crate::render::KIND_EFFECT;
     use crate::{App, AppSpec, Cx, El, Env, col, effect};
 
     struct NoopCompositor;
@@ -290,7 +289,7 @@ fn web_runtime_tracks_marks_only_when_compositor_is_attached() {
         .instances
         .iter()
         .enumerate()
-        .filter(|(_, inst)| inst.params[1] == KIND_EFFECT)
+        .filter(|(_, inst)| inst.kind() == Some(crate::render::Kind::Effect))
         .map(|(i, _)| rt_with.marks[i])
         .collect();
     assert_eq!(effect_marks, [42]);

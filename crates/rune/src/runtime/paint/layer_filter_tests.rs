@@ -7,7 +7,7 @@ use std::f32::consts::FRAC_PI_4;
 use std::mem::{align_of, size_of};
 
 use crate::el::{Visual, VisualCold};
-use crate::render::{Instance, KIND_LAYER, LayerSpec, unpack_u64_f32};
+use crate::render::{Instance, LayerSpec, unpack_u64_f32};
 use crate::runtime::{Node, same_visual};
 use crate::{Color, Cx, El, Env, LayerFilter, Runtime, Tx, el};
 
@@ -116,7 +116,7 @@ fn same_visual_and_paint_keep_invalidate_on_filter_and_mips_changes() {
         let marker = rt
             .instances
             .iter()
-            .find(|i| i.params[1] == KIND_LAYER)
+            .find(|i| i.kind() == Some(crate::render::Kind::Layer))
             .expect("affine layer emitted");
         assert!(marker.is_affine_layer());
         assert_eq!(marker.layer_filter(), filter, "step {step}");
@@ -144,7 +144,7 @@ fn rotated_leaf_with_custom_filter_opens_layer_and_cache_sig_tracks_mips() {
     let rot_marker = rt_rot
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_LAYER)
+        .find(|i| i.kind() == Some(crate::render::Kind::Layer))
         .expect("filtered rotated leaf bypasses direct box turn and opens a layer");
     assert_eq!(rot_marker.layer_filter(), LayerFilter::Nearest);
     assert!(!rot_marker.layer_mips());
@@ -168,7 +168,7 @@ fn rotated_leaf_with_custom_filter_opens_layer_and_cache_sig_tracks_mips() {
     let sig_off = rt_cache
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_LAYER && i.params[3] == 1.0)
+        .find(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[3] == 1.0)
         .map(|i| (i.layer_mips(), unpack_u64_f32(i.uv)))
         .expect("cached layer marker without mips");
     assert!(!sig_off.0);
@@ -182,7 +182,7 @@ fn rotated_leaf_with_custom_filter_opens_layer_and_cache_sig_tracks_mips() {
     let sig_on = rt_cache
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_LAYER && i.params[3] == 1.0)
+        .find(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[3] == 1.0)
         .map(|i| (i.layer_mips(), unpack_u64_f32(i.uv)))
         .expect("cached layer marker with mips");
     assert!(sig_on.0);

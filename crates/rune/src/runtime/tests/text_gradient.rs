@@ -7,7 +7,7 @@ use super::*;
 use crate::color::{Color, hex};
 use crate::el::{col, el, text};
 use crate::render::cpu_boot::{self, Scene, Target};
-use crate::render::{Gpu, KIND_GLYPH, KIND_IMAGE, OFFSCREEN_FORMAT, Offscreen, Renderer};
+use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use crate::{Env, Gradient, Span, TextStyle};
 
 const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
@@ -22,11 +22,11 @@ fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32, clear: [f32; 4]) -> V
 }
 
 fn image_instances<S: 'static>(rt: &Runtime<S>) -> Vec<&crate::render::Instance> {
-    rt.instances.iter().filter(|i| i.params[1] == KIND_IMAGE).collect()
+    rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Image)).collect()
 }
 
 fn glyph_instances<S: 'static>(rt: &Runtime<S>) -> Vec<&crate::render::Instance> {
-    rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect()
+    rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect()
 }
 
 #[test]
@@ -223,8 +223,8 @@ fn composes_with_text_stroke_shadow_opacity_spans_and_paint_keep() {
     // Gradient fill carries element opacity (or 1.0 inside isolated opacity layer).
     assert!(imgs[0].fill[3] > 0.0);
     // Gradient fill sits AFTER its shadow and stroke in instance order.
-    let last_stroke_pos = rt.instances.iter().rposition(|i| i.params[1] == KIND_GLYPH && i.fill[1] > 0.4 && i.fill[0] < 0.05 && i.fill[2] < 0.05).unwrap();
-    let grad_pos = rt.instances.iter().position(|i| i.params[1] == KIND_IMAGE).unwrap();
+    let last_stroke_pos = rt.instances.iter().rposition(|i| i.kind() == Some(crate::render::Kind::Glyph) && i.fill[1] > 0.4 && i.fill[0] < 0.05 && i.fill[2] < 0.05).unwrap();
+    let grad_pos = rt.instances.iter().position(|i| i.kind() == Some(crate::render::Kind::Image)).unwrap();
     assert!(grad_pos > last_stroke_pos, "gradient fill must draw over text_stroke");
 
     // Steady subsequent frames produce zero PaintKeep mismatches and stay idle.

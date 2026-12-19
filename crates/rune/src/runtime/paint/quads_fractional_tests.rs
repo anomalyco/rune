@@ -566,7 +566,7 @@ fn partially_clipped_code_block_up_to_64_lines_hits_quads_across_scroll() {
                 &format!("48-line scale={scale} step={step}"),
             );
             for (idx, inst) in cached.instances.iter().enumerate() {
-                if inst.params[1] == crate::render::KIND_GLYPH && inst.rect[1] == 0.0 {
+                if inst.kind() == Some(crate::render::Kind::Glyph) && inst.rect[1] == 0.0 {
                     assert_eq!(
                         inst.rect[1].to_bits(),
                         0.0f32.to_bits(),

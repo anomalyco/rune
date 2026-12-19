@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use super::super::pacing::timer_wants_frame_core;
 use super::*;
-use crate::render::KIND_RECT;
 use crate::{Color, Cx, El, Env, HelpLook, Runtime, col, el};
 
 fn config() -> rune_gpu::SurfaceConfiguration {
@@ -68,7 +67,7 @@ fn presented_quiet_timer_tooltip_fade_enter_settle_rest_and_exit() {
     let card_alpha = |rt: &Runtime<()>, base_len: usize| -> Option<f32> {
         rt.instances[base_len..]
             .iter()
-            .find(|inst| inst.params[1] == KIND_RECT)
+            .find(|inst| inst.kind() == Some(crate::render::Kind::Rect))
             .map(|inst| inst.fill[3])
     };
 

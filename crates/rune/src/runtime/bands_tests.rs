@@ -264,7 +264,7 @@ fn own_clip_rounded_on_opaque_caster_keeps_crisp_offset_shadow_unbanded() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    let banded: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.uv[2] < 0.0).collect();
+    let banded: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.uv[2] < 0.0).collect();
     assert!(banded.is_empty(), "caster's own clip_rounded must keep crisp offset shadow unbanded");
 
     let atlas = Atlas::new();

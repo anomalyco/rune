@@ -63,7 +63,7 @@ fn span_box_grows_layout_emits_per_corner_radii_and_keeps_copy_bytes() {
     let mut plain = Runtime::new(S { boxed: false }, view, (360.0, 80.0), Env::new(true, 1.0));
     plain.frame(0.0);
     let plain_w = plain.elements().into_iter().find(|e| e.key.as_deref() == Some("chips")).unwrap().rect[2];
-    assert!(!plain.instances.iter().any(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, KEY_BG)));
+    assert!(!plain.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, KEY_BG)));
 
     let mut rt = Runtime::new(S { boxed: true }, view, (360.0, 80.0), Env::new(true, 1.0));
     rt.frame(0.0);
@@ -77,13 +77,13 @@ fn span_box_grows_layout_emits_per_corner_radii_and_keeps_copy_bytes() {
         .instances
         .iter()
         .copied()
-        .find(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, KEY_BG))
+        .find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, KEY_BG))
         .expect("key SpanBox rect emitted");
     let val_inst = rt
         .instances
         .iter()
         .copied()
-        .find(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, VAL_BG))
+        .find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, VAL_BG))
         .expect("value SpanBox rect emitted");
     assert_eq!(key_inst.radii, [5.0, 0.0, 0.0, 5.0]);
     assert_eq!(val_inst.radii, [0.0, 5.0, 5.0, 0.0]);
@@ -190,8 +190,8 @@ fn span_box_validation_text_case_isolates_paragraphs_and_field_ignore() {
     };
     let mut rt = Runtime::new((), view, (320.0, 220.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let key_rects = rt.instances.iter().filter(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, KEY_BG)).count();
-    let val_rects = rt.instances.iter().filter(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, VAL_BG)).count();
+    let key_rects = rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, KEY_BG)).count();
+    let val_rects = rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, VAL_BG)).count();
     assert_eq!(key_rects, 3, "cased + bidi + trunc all emit KEY_BG rects");
     assert_eq!(val_rects, 1, "by_line emits VAL_BG rect");
 }
@@ -271,7 +271,7 @@ fn span_box_wrapped_border_omits_broken_edges_and_pad_y_grows_vertical_bounds() 
         .instances
         .iter()
         .copied()
-        .find(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, KEY_BG))
+        .find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, KEY_BG))
         .expect("single-line SpanBox rect emitted");
     assert_eq!(single.uv, [0.0; 4], "single-line unbroken box uses uniform border");
     assert!((single.params[0] - 2.0).abs() < 0.01);
@@ -281,7 +281,7 @@ fn span_box_wrapped_border_omits_broken_edges_and_pad_y_grows_vertical_bounds() 
         .instances
         .iter()
         .copied()
-        .find(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, VAL_BG))
+        .find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, VAL_BG))
         .expect("pad_y SpanBox rect emitted");
     assert!(
         ((padded_y.rect[3] - single.rect[3]) - 5.0).abs() <= 1.0,
@@ -295,7 +295,7 @@ fn span_box_wrapped_border_omits_broken_edges_and_pad_y_grows_vertical_bounds() 
         .instances
         .iter()
         .copied()
-        .filter(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, FILL))
+        .filter(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, FILL))
         .collect();
     frags.sort_by(|a, b| a.rect[1].total_cmp(&b.rect[1]));
     assert!(frags.len() >= 3, "expected >= 3 wrapped SpanBox fragments, got {}", frags.len());
@@ -370,9 +370,9 @@ fn overline_paints_above_strike_and_underline_wraps_and_renders_pixels() {
     let mut rt = Runtime::new((), view, (240.0, 140.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let overs: Vec<_> = rt.instances.iter().filter(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, OVER_C)).collect();
-    let strikes: Vec<_> = rt.instances.iter().filter(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, STRIKE_C)).collect();
-    let unders: Vec<_> = rt.instances.iter().filter(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, UNDER_C)).collect();
+    let overs: Vec<_> = rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, OVER_C)).collect();
+    let strikes: Vec<_> = rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, STRIKE_C)).collect();
+    let unders: Vec<_> = rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, UNDER_C)).collect();
 
     assert!(overs.len() >= 3, "OVER + >=2 wrapped overline segments, got {}", overs.len());
     assert_eq!(strikes.len(), 1);
@@ -428,7 +428,7 @@ fn text_input_overlines_persist_across_rebuilds_and_shift_across_ime_preedit() {
             .text().unwrap().cold.overlines.clone()
     };
     assert_eq!(overlines_of(&rt), vec![(2, 8, Some(OVER_C)), (8, 11, None)]);
-    assert!(rt.instances.iter().any(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, OVER_C)));
+    assert!(rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, OVER_C)));
 
     // Preedit before the range shifts it right by 3 bytes ("abc").
     rt.update(|s, _| {
@@ -455,5 +455,5 @@ fn text_input_overlines_persist_across_rebuilds_and_shift_across_ime_preedit() {
     });
     rt.frame(0.0);
     assert!(overlines_of(&rt).is_empty());
-    assert!(!rt.instances.iter().any(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, OVER_C)));
+    assert!(!rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, OVER_C)));
 }

@@ -281,8 +281,8 @@ fn cleared_ground_range_enforces_exact_match_and_fail_closed_guards() {
 mod gpu_tests {
     use super::{full_rect, wgpu_color};
     use crate::render::{
-        Gpu, Instance, KIND_LAYER, KIND_RECT, KeptDraw, NO_CLIP, OFFSCREEN_FORMAT,
-        OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer,
+        Gpu, Instance, KIND_RECT, KeptDraw, NO_CLIP, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR,
+        Offscreen, Renderer,
     };
     use crate::{Color, Cx, El, Env, Runtime, col, el};
     use bytemuck::Zeroable as _;
@@ -592,7 +592,7 @@ mod gpu_tests {
             },
             "isolated layer root",
         );
-        assert_eq!(layer_root_instances[0].params[1], KIND_LAYER);
+        assert_eq!(layer_root_instances[0].kind(), Some(crate::render::Kind::Layer));
 
         fn layered_view(_: &(), _: &mut Cx<()>) -> El {
             el().w_full().h_full().fill(opaque(0.1, 0.1, 0.1)).child(

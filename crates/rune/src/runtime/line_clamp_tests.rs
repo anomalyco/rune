@@ -231,14 +231,13 @@ fn clamped_elision_cache_reuses_cut_across_commits() {
 
 #[test]
 fn narrow_clamped_text_clips_to_box_and_draws_nothing_at_zero_width() {
-    use crate::render::KIND_GLYPH;
     let zero = clamp("Hello world", 1, None, 0.0);
-    assert_eq!(zero.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count(), 0);
+    assert_eq!(zero.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count(), 0);
 
     let narrow = clamp("Hello world", 1, None, 5.0);
     let nt = narrow.core().node_target(node_idx(&narrow, "t"));
     let (x0, x1) = (nt[0] * 2.0, nt[2] * 2.0);
-    let glyphs: Vec<_> = narrow.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    let glyphs: Vec<_> = narrow.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
     assert!(!glyphs.is_empty());
     for g in glyphs {
         assert!(g.clip[0] >= x0 - 0.5 && g.clip[2] <= x1 + 0.5, "glyph clip {:?} overflows [{x0}, {x1}]", g.clip);
@@ -471,7 +470,7 @@ fn max_lines_elide_cache_separates_end_middle_and_head() {
 
 #[test]
 fn max_lines_elide_edges_empty_zero_narrow_huge_live_and_text_input() {
-    use crate::{LiveText, TextEdit, render::KIND_GLYPH, text, text_input};
+    use crate::{LiveText, TextEdit, text, text_input};
     let huge = format!("start {} end.xlsx", "word ".repeat(600));
     struct State {
         huge: String,
@@ -529,7 +528,7 @@ fn max_lines_elide_edges_empty_zero_narrow_huge_live_and_text_input() {
         col().w(0.0).child(text(FILE_NAME).key("z").font(style()).max_lines(2).elide_middle())
     }, (0.0, 200.0), Env::new(true, 2.0));
     zero.frame(0.0);
-    assert_eq!(zero.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count(), 0);
+    assert_eq!(zero.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count(), 0);
 }
 
 #[test]

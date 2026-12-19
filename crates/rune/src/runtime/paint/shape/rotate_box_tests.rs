@@ -1,7 +1,6 @@
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene, Target};
-use crate::render::{KIND_LAYER, KIND_SEGMENT, KIND_TRIANGLE};
 use crate::{Color, Env, Runtime, Shape, canvas, el, text};
 
 const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
@@ -30,7 +29,7 @@ fn rgba_at(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
 }
 
 fn has_turned_layer<S: 'static>(rt: &Runtime<S>) -> bool {
-    rt.instances.iter().any(|i| i.params[1] == KIND_LAYER && i.border[1].abs() > 1e-6)
+    rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer) && i.border[1].abs() > 1e-6)
 }
 
 fn rot_pt(pivot: [f32; 2], local: [f32; 2], angle: f32) -> (u32, u32) {
@@ -63,8 +62,8 @@ fn turned_pill_bar_issue_4540_paints_on_cpu_without_layer() {
     );
     rt.frame(0.0);
 
-    assert!(!rt.instances.iter().any(|i| i.params[1] == KIND_LAYER), "turned pill must emit zero KIND_LAYER");
-    assert_eq!(rt.instances.iter().filter(|i| i.params[1] == KIND_SEGMENT).count(), 1, "pill uses one analytical KIND_SEGMENT");
+    assert!(!rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer)), "turned pill must emit zero KIND_LAYER");
+    assert_eq!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Segment)).count(), 1, "pill uses one analytical KIND_SEGMENT");
 
     let px = cpu_render(&rt, 320.0, 240.0, 1.0);
     let bg = rgba_at(&px, 320, 4, 4);
@@ -97,7 +96,7 @@ fn turned_chevron_bars_paint_on_cpu_across_scales() {
         );
         rt.frame(0.0);
         assert!(!has_turned_layer(&rt), "scale {scale}: chevron bars must not open turned layers");
-        assert_eq!(rt.instances.iter().filter(|i| i.params[1] == KIND_SEGMENT).count(), 2);
+        assert_eq!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Segment)).count(), 2);
         let px = cpu_render(&rt, 48.0, 48.0, scale);
         let lit = px.chunks_exact(4).filter(|p| p[2] > 200 && p[1] > 200 && p[0] > 200).count();
         let aa = px.chunks_exact(4).filter(|p| p[2] > 0 && p[2] < 255).count();
@@ -119,8 +118,8 @@ fn turned_uniform_non_pill_and_per_corner_and_oversized_radii_match_sd_rounded()
         Env::new(true, 1.0),
     );
     rt_uni.frame(0.0);
-    assert!(!rt_uni.instances.iter().any(|i| i.params[1] == KIND_LAYER));
-    assert!(rt_uni.instances.iter().any(|i| i.params[1] == KIND_TRIANGLE));
+    assert!(!rt_uni.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer)));
+    assert!(rt_uni.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Triangle)));
     let px_uni = cpu_render(&rt_uni, 140.0, 140.0, 1.0);
     assert_eq!(rgba_at(&px_uni, 140, 70, 70), [255, 255, 255, 255]);
     let (ox, oy) = rot_pt([70.0, 70.0], [39.0, -19.0], 0.7);
@@ -144,7 +143,7 @@ fn turned_uniform_non_pill_and_per_corner_and_oversized_radii_match_sd_rounded()
         Env::new(true, 1.0),
     );
     rt_pc.frame(0.0);
-    assert!(!rt_pc.instances.iter().any(|i| i.params[1] == KIND_LAYER));
+    assert!(!rt_pc.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer)));
     let px_pc = cpu_render(&rt_pc, 140.0, 140.0, 1.0);
     let (tlx, tly) = rot_pt([70.0, 70.0], [-37.0, -17.0], 0.7);
     let (trx, try_) = rot_pt([70.0, 70.0], [37.0, -17.0], 0.7);
@@ -195,7 +194,7 @@ fn turned_bordered_boxes_keep_parity_and_isolate_faded_overlap() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    assert!(!rt.instances.iter().any(|i| i.params[1] == KIND_LAYER));
+    assert!(!rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer)));
     let px = cpu_render(&rt, 140.0, 140.0, 1.0);
     assert_eq!(rgba_at(&px, 140, 70, 70), [255, 255, 255, 255], "interior white");
     let (rx, ry) = rot_pt([70.0, 70.0], [0.0, -17.0], 0.7);
@@ -217,7 +216,7 @@ fn turned_bordered_boxes_keep_parity_and_isolate_faded_overlap() {
         Env::new(true, 1.0),
     );
     rt_ring.frame(0.0);
-    assert!(!rt_ring.instances.iter().any(|i| i.params[1] == KIND_LAYER));
+    assert!(!rt_ring.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer)));
     let px_ring = cpu_render(&rt_ring, 140.0, 140.0, 1.0);
     assert_eq!(rgba_at(&px_ring, 140, 70, 70), [0, 0, 0, 255], "border-only centre stays background");
     assert_eq!(rgba_at(&px_ring, 140, rx, ry), [255, 0, 0, 255], "border-only ring is red");

@@ -151,7 +151,7 @@ fn icon_rotation_springs_and_jumps_under_reduced_motion() {
         )
     }
     fn turn(rt: &Runtime<S>) -> f32 {
-        rt.instances.iter().find(|q| q.params[1] == KIND_GLYPH).expect("the chevron draws").params[0]
+        rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Glyph)).expect("the chevron draws").params[0]
     }
     let quarter = -std::f32::consts::FRAC_PI_2;
     for reduced in [false, true] {

@@ -791,7 +791,6 @@ fn snapshot_isolates_mono_span_features_and_preserves_mono_element_features() {
 
 #[test]
 fn reveal_fades_multi_paragraph_pill_and_bare_images_in_live_and_snapshot() {
-    use crate::render::KIND_IMAGE;
 
     #[derive(Clone)]
     struct Streamed {
@@ -835,7 +834,7 @@ fn reveal_fades_multi_paragraph_pill_and_bare_images_in_live_and_snapshot() {
         "unrevealed inline images must emit no snapshot Image command at o == 0"
     );
     assert!(
-        !rt_gpu.instances.iter().any(|inst| (inst.params[1] - KIND_IMAGE).abs() < 0.5),
+        !rt_gpu.instances.iter().any(|inst| inst.kind() == Some(crate::render::Kind::Image)),
         "unrevealed inline images must emit no GPU KIND_IMAGE instance at o == 0"
     );
 
@@ -863,7 +862,7 @@ fn reveal_fades_multi_paragraph_pill_and_bare_images_in_live_and_snapshot() {
     let gpu_img_alphas: Vec<f32> = rt_gpu
         .instances
         .iter()
-        .filter(|inst| (inst.params[1] - KIND_IMAGE).abs() < 0.5)
+        .filter(|inst| inst.kind() == Some(crate::render::Kind::Image))
         .map(|inst| inst.fill[3])
         .collect();
     assert_eq!(gpu_img_alphas.len(), 2, "expected 2 inline KIND_IMAGE instances");
@@ -879,7 +878,7 @@ fn reveal_fades_multi_paragraph_pill_and_bare_images_in_live_and_snapshot() {
     let settled_gpu: Vec<f32> = rt_gpu
         .instances
         .iter()
-        .filter(|inst| (inst.params[1] - KIND_IMAGE).abs() < 0.5)
+        .filter(|inst| inst.kind() == Some(crate::render::Kind::Image))
         .map(|inst| inst.fill[3])
         .collect();
     assert!(

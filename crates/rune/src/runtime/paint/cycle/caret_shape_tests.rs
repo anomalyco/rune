@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::el::PassiveShapeMode;
-use crate::render::{Instance, KIND_GLYPH, KIND_RECT};
+use crate::render::Instance;
 use crate::rewind::Rewind;
 use crate::runtime::selection::blink::{IDLE_TIMEOUT_SECS, PULSE_MIN_ALPHA, pulse_alpha};
 use crate::runtime::{AnimSource, RuntimeCore};
@@ -55,7 +55,7 @@ fn caret_index<S: 'static>(rt: &Runtime<S>) -> usize {
     rt.instances
         .iter()
         .position(|q| {
-            q.params[1] == KIND_RECT && q.fill[3] > 0.0 && q.rect[2] > 0.0 && q.rect[2] <= 6.0
+            q.kind() == Some(crate::render::Kind::Rect) && q.fill[3] > 0.0 && q.rect[2] > 0.0 && q.rect[2] <= 6.0
         })
         .expect("expected visible caret rect instance")
 }
@@ -336,7 +336,7 @@ fn versioned_shape_same_length_splices_in_loop_step_and_hold_decline_is_atomic()
         .core()
         .instances
         .iter()
-        .filter(|q| q.params[1] == KIND_RECT)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Rect))
         .map(|q| q.rect[2])
         .collect();
     assert!(widths.contains(&18.0) && widths.contains(&20.0));
@@ -344,7 +344,7 @@ fn versioned_shape_same_length_splices_in_loop_step_and_hold_decline_is_atomic()
         fast.core()
             .instances
             .iter()
-            .any(|q| q.params[1] == KIND_GLYPH)
+            .any(|q| q.kind() == Some(crate::render::Kind::Glyph))
     );
 
     // A subsequent clean spinner tick keeps `paint_count` unchanged AND still includes the

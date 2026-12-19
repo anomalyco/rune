@@ -1,5 +1,4 @@
 use super::{snap, snap_with};
-use crate::render::KIND_RECT;
 use crate::runtime::scroll::drawn::SnapEvent;
 use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, col, el};
 
@@ -7,7 +6,7 @@ fn fills<S: 'static>(rt: &Runtime<S>) -> Vec<[f32; 4]> {
     rt.core()
         .instances
         .iter()
-        .filter(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill[3] > 0.0)
         .map(|i| i.rect)
         .collect()
 }

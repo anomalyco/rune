@@ -42,7 +42,7 @@ fn translated_unclipped_text_hits_quads_and_matches_uncached() {
         cached.frame(0.0);
         uncached.frame(0.0);
         assert_eq!(instance_bytes(&cached), instance_bytes(&uncached), "initial frame matches");
-        let base_first = cached.instances.iter().find(|i| i.params[1] == KIND_GLYPH).expect("glyph").rect;
+        let base_first = cached.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Glyph)).expect("glyph").rect;
 
         let steps = [
             (8.0, 13.0),
@@ -70,7 +70,7 @@ fn translated_unclipped_text_hits_quads_and_matches_uncached() {
             uncached.paint.keep.or_insert().off_once = true;
             uncached.frame(1.0 / 120.0);
 
-            let cur_first = cached.instances.iter().find(|i| i.params[1] == KIND_GLYPH).expect("glyph").rect;
+            let cur_first = cached.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Glyph)).expect("glyph").rect;
             assert_eq!(
                 [cur_first[0] - base_first[0], cur_first[1] - base_first[1]],
                 [(nx - 8.0) * scale, (ny - 12.0) * scale],
@@ -392,7 +392,7 @@ fn incomplete_or_empty_text_quads_entries_never_serve_translated_hits() {
     let layout = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("s")).unwrap()
         .text_layout().unwrap().single().unwrap().clone();
     let layout_id = rt.text.layout_id(&layout).unwrap();
-    let sample = *rt.instances.iter().find(|i| i.params[1] == KIND_GLYPH).unwrap();
+    let sample = *rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Glyph)).unwrap();
     let clip = [0.0, 0.0, 240.0, 120.0];
     let meta = QuadMeta {
         key: 42,

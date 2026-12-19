@@ -230,7 +230,7 @@ fn caret_browsing_selection_group_navigation_selection_collapse_and_copy() {
     let caret_c = Color { r: 0.2, g: 0.7, b: 1.0, a: 1.0 };
     let caret_rgb = if rt.core().paint.srgb_blend { caret_c.premul_srgb(1.0) } else { caret_c.premul(1.0) };
     let has_painted_caret = rt.instances.iter().any(|inst| {
-        inst.params[1] == crate::render::KIND_RECT
+        inst.kind() == Some(crate::render::Kind::Rect)
             && (inst.fill[0] - caret_rgb[0]).abs() < 0.02
             && (inst.fill[1] - caret_rgb[1]).abs() < 0.02
             && (inst.fill[2] - caret_rgb[2]).abs() < 0.02
@@ -294,7 +294,7 @@ fn caret_browsing_selection_group_navigation_selection_collapse_and_copy() {
     assert_eq!(rt.selected_text().as_deref(), Some("hello"));
     assert!(elem(&rt, "p1").caret.is_some());
     let has_painted_caret_during_sel = rt.instances.iter().any(|inst| {
-        inst.params[1] == crate::render::KIND_RECT
+        inst.kind() == Some(crate::render::Kind::Rect)
             && (inst.fill[0] - caret_rgb[0]).abs() < 0.02
             && (inst.fill[1] - caret_rgb[1]).abs() < 0.02
             && (inst.fill[2] - caret_rgb[2]).abs() < 0.02

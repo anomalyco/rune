@@ -437,7 +437,7 @@ fn soft_fade_isolation_stays_scoped_to_below_sticky_x_subtree() {
         .core()
         .instances
         .iter()
-        .filter(|i| i.params[1] == crate::render::KIND_RECT && is_rgb(i, false, true, false) && i.rect[1] < 50.0)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Rect) && is_rgb(i, false, true, false) && i.rect[1] < 50.0)
         .collect();
     assert!(!active_mids.is_empty(), "active below_sticky scroller emits visible middle cell");
     for m in &active_mids {
@@ -449,7 +449,7 @@ fn soft_fade_isolation_stays_scoped_to_below_sticky_x_subtree() {
         .core()
         .instances
         .iter()
-        .filter(|i| i.params[1] == crate::render::KIND_LAYER)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Layer))
         .map(|i| i.rect[1])
         .collect();
     assert!(
@@ -547,14 +547,14 @@ fn soft_fade_isolation_stays_scoped_to_below_sticky_y_subtree() {
         .core()
         .instances
         .iter()
-        .find(|i| i.params[1] == crate::render::KIND_RECT && is_rgb(i, true, false, false) && i.rect[0] < 50.0)
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect) && is_rgb(i, true, false, false) && i.rect[0] < 50.0)
         .expect("active sticky_top header rect");
     assert_eq!(crate::render::unpack_fade(active_hdr.fade).0[1], 0.0, "active sticky_top header stays unfaded on top");
     let active_body = rt
         .core()
         .instances
         .iter()
-        .find(|i| i.params[1] == crate::render::KIND_RECT && is_rgb(i, false, true, false) && i.rect[0] < 50.0)
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect) && is_rgb(i, false, true, false) && i.rect[0] < 50.0)
         .expect("active body rect");
     assert!((active_body.clip[1] - 30.0).abs() <= 0.5, "active body clips at sticky_top edge 30: {:?}", active_body.clip);
     assert!(crate::render::unpack_fade(active_body.fade).0[1] > 0.0, "active body keeps top fade below header");
@@ -563,7 +563,7 @@ fn soft_fade_isolation_stays_scoped_to_below_sticky_y_subtree() {
         .core()
         .instances
         .iter()
-        .find(|i| i.params[1] == crate::render::KIND_RECT && is_rgb(i, true, false, false) && i.rect[0] >= 500.0)
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect) && is_rgb(i, true, false, false) && i.rect[0] >= 500.0)
         .expect("bottom sticky_bottom footer rect");
     assert_eq!(crate::render::unpack_fade(bottom_ftr.fade).0[3], 0.0, "sticky_bottom footer stays unfaded on bottom");
 
@@ -571,7 +571,7 @@ fn soft_fade_isolation_stays_scoped_to_below_sticky_y_subtree() {
         .core()
         .instances
         .iter()
-        .filter(|i| i.params[1] == crate::render::KIND_LAYER)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Layer))
         .map(|i| i.rect[0])
         .collect();
     assert!(!layer_xs.iter().any(|&x| x < 50.0), "active below_sticky sticky_top card defers soft_fade_isolate: {layer_xs:?}");
@@ -623,7 +623,7 @@ fn soft_fade_isolation_defers_for_below_sticky_blurred_bottom_footer() {
         .core()
         .instances
         .iter()
-        .filter(|i| i.params[1] == crate::render::KIND_LAYER && i.params[3] != crate::render::LAYER_SCROLL_FADE_BLUR_PARAM)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[3] != crate::render::LAYER_SCROLL_FADE_BLUR_PARAM)
         .count();
     assert_eq!(non_sfb_layers, 0, "wrapper of sticky_bottom footer must defer soft_fade_isolate when bottom is blurred");
 
@@ -632,7 +632,7 @@ fn soft_fade_isolation_defers_for_below_sticky_blurred_bottom_footer() {
         .instances
         .iter()
         .enumerate()
-        .find(|(_, i)| i.params[1] == crate::render::KIND_RECT && is_rgb(i, true, false, false))
+        .find(|(_, i)| i.kind() == Some(crate::render::Kind::Rect) && is_rgb(i, true, false, false))
         .expect("sticky_bottom footer rect");
     assert_eq!(crate::render::unpack_fade(ftr.fade).0[3], 0.0, "sticky_bottom footer stays unfaded on bottom");
     assert!(
@@ -652,7 +652,7 @@ fn soft_fade_isolation_defers_for_below_sticky_blurred_bottom_footer() {
         .core()
         .instances
         .iter()
-        .filter(|i| i.params[1] == crate::render::KIND_LAYER && i.params[3] != crate::render::LAYER_SCROLL_FADE_BLUR_PARAM)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[3] != crate::render::LAYER_SCROLL_FADE_BLUR_PARAM)
         .count();
     assert_eq!(non_sfb_at_end, 1, "card retains soft_fade_isolate once bottom_hidden is 0");
 }
@@ -705,7 +705,7 @@ fn fade_beside_sticky_insets_scrolling_parent_row_paint_and_preserves_viewport_b
         .core()
         .instances
         .iter()
-        .find(|i| i.params[1] == crate::render::KIND_RECT && is_rgb(i, false, false, true))
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect) && is_rgb(i, false, false, true))
         .expect("band rect at scroll 0");
     assert_eq!(band_0.clip[0], 0.0);
     assert!((band_0.clip[2] - 240.0).abs() <= 0.5, "trailing inset at scroll 0: {:?}", band_0.clip);
@@ -721,7 +721,7 @@ fn fade_beside_sticky_insets_scrolling_parent_row_paint_and_preserves_viewport_b
     for (scale, insts) in [(1.0_f32, &rt_1x.core().instances), (2.0_f32, &rt_2x.core().instances)] {
         let band_rect = insts
             .iter()
-            .find(|i| i.params[1] == crate::render::KIND_RECT && is_rgb(i, false, false, true))
+            .find(|i| i.kind() == Some(crate::render::Kind::Rect) && is_rgb(i, false, false, true))
             .expect("band rect scrolled");
         assert!((band_rect.clip[0] - 60.0 * scale).abs() <= 0.5, "scale {scale}: {:?}", band_rect.clip);
         assert!((band_rect.clip[2] - 240.0 * scale).abs() <= 0.5, "scale {scale}: {:?}", band_rect.clip);
@@ -731,7 +731,7 @@ fn fade_beside_sticky_insets_scrolling_parent_row_paint_and_preserves_viewport_b
 
         let direct_bg = insts
             .iter()
-            .find(|i| i.params[1] == crate::render::KIND_RECT && is_rgb(i, true, true, false))
+            .find(|i| i.kind() == Some(crate::render::Kind::Rect) && is_rgb(i, true, true, false))
             .expect("direct viewport bg");
         assert_eq!(direct_bg.clip[0], 0.0, "viewport's own stationary fill must not be inset");
     }

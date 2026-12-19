@@ -12,7 +12,6 @@ use rune_core::{AdapterInfo, Backend, DeviceType};
 
 use crate::app::shared_runtime::SharedWindowDefaults;
 use crate::app::shared_runtime::window_parts::shared_window_parts;
-use crate::render::{KIND_BACKDROP_BLUR, KIND_LAYER, KIND_RECT};
 use crate::{
     App, AppSpec, BlurPolicy, Color, Cx, El, ElementInfo, Env, Live, RenderTier, RendererKind,
     RetainedRegion, Runtime, ScrollFade, ScrollSpec, SharedWindowSpec, Transition, WindowOptions,
@@ -26,13 +25,13 @@ fn adapter(device_type: DeviceType, backend: Backend) -> Arc<AdapterInfo> {
 fn has_backdrop_blur<S>(rt: &Runtime<S>) -> bool {
     rt.instances
         .iter()
-        .any(|q| q.params[1] == KIND_BACKDROP_BLUR)
+        .any(|q| q.kind() == Some(crate::render::Kind::BackdropBlur))
 }
 
 fn max_layer_blur<S>(rt: &Runtime<S>) -> f32 {
     rt.instances
         .iter()
-        .filter(|q| q.params[1] == KIND_LAYER)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Layer))
         .map(|q| q.params[2])
         .fold(0.0_f32, f32::max)
 }
@@ -561,11 +560,11 @@ fn disabled_blur_policy_skips_blur_passes_and_preserves_fill_border_and_opacity(
         "Disabled skips scroll_fade blur",
     );
     assert!(
-        rt.instances.iter().any(|q| q.params[1] == KIND_RECT),
+        rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect)),
         "solid/bordered rects remain painted when blur is disabled",
     );
     assert!(
-        rt.instances.iter().any(|q| q.params[1] == KIND_LAYER
+        rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer)
             && (q.fill[3] - 0.7).abs() < 1e-4
             && q.params[2] == 0.0),
         "opacity layer remains intact with blur cleared to 0",

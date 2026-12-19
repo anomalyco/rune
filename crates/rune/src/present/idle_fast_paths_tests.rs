@@ -12,7 +12,6 @@ use std::time::Duration;
 use rune_motion::{Spring, Vec2};
 
 use super::{PropertyUpdate, RetainedLayerId, RetainedLayerSpec};
-use crate::render::KIND_RECT;
 use crate::{Color, Cx, Cycle, DotCycle, DotCycleDot, El, Env, Runtime, el};
 
 const BG: Color = Color { r: 0.05, g: 0.06, b: 0.09, a: 1.0 };
@@ -468,7 +467,7 @@ fn idle_retained_layer_allows_dot_cycle_ca_offload_and_respects_overlap_inside_a
     let gpu_dots = rt_ov
         .instances
         .iter()
-        .filter(|q| q.params[1] == KIND_RECT && (q.rect[2] - 3.0).abs() < 1e-2)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Rect) && (q.rect[2] - 3.0).abs() < 1e-2)
         .count();
     assert_eq!(gpu_dots, TEST_DOTS.len(), "fallback GPU dots must be emitted");
 }

@@ -45,7 +45,7 @@ fn assert_instances_bit_identical(
             ib.params.map(f32::to_bits),
             "{label}[{idx}].params"
         );
-        if ia.params[1] == crate::render::KIND_GLYPH && ia.radii[3] == 0.0 {
+        if ia.kind() == Some(crate::render::Kind::Glyph) && ia.radii[3] == 0.0 {
             assert_eq!(
                 [ia.uv[2], ia.uv[3]].map(f32::to_bits),
                 [ib.uv[2], ib.uv[3]].map(f32::to_bits),

@@ -4,7 +4,6 @@ use super::*;
 use crate::el::{icon, text, text_input};
 use crate::live::Live;
 use crate::memo::memo;
-use crate::render::KIND_GLYPH;
 use crate::runtime::AnimSource;
 use crate::text::Icon;
 use crate::{AnimLoop, AnimPlayback, Color, Cycle, InlineIcon, PillStyle, TextEdit, TextStyle};
@@ -29,7 +28,7 @@ fn icon_glyph_indices<S: 'static>(rt: &Runtime<S>) -> Vec<usize> {
     rt.instances
         .iter()
         .enumerate()
-        .filter_map(|(i, q)| (q.params[1] == KIND_GLYPH).then_some(i))
+        .filter_map(|(i, q)| (q.kind() == Some(crate::render::Kind::Glyph)).then_some(i))
         .collect()
 }
 

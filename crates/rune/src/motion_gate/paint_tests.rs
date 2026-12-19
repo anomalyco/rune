@@ -239,7 +239,6 @@ fn a_press_scale_release_does_not_flash_text_on_the_settle_frame() {
     // to keep the glyphs on their exact origin). `paint_content` must apply `exact_off` on
     // that frame too, rather than waiting for `ScaleMotion::Still`, or the text jumps 1 px
     // for one frame and snaps back on both CPU and GPU renders.
-    use crate::render::KIND_GLYPH;
     use crate::{Curve, Easing, row, text};
     use crate::tok::{radius, type_};
 
@@ -278,7 +277,7 @@ fn a_press_scale_release_does_not_flash_text_on_the_settle_frame() {
             saw_near_one_moving = true;
         }
         let y0 = run.rt.instances.iter()
-            .find(|i| i.params[1] == KIND_GLYPH)
+            .find(|i| i.kind() == Some(crate::render::Kind::Glyph))
             .expect("button label draws glyphs")
             .rect[1];
         glyph_ys.push((btn.scale, btn.moving, y0));
@@ -304,7 +303,6 @@ fn a_scale_anchor_popover_open_never_jitters_text_across_settle() {
     // 2. While `presence` stayed animating after `|sc - 1| <= 1e-5`, `ScaleMotion::Moving` kept
     //    `r_origin = [0, 0]` (rounding baselines and glyph phases relative to 0 rather than the
     //    resting origin), jumping up to ±1 px when `ScaleMotion::Still` switched `r_origin` back.
-    use crate::render::KIND_GLYPH;
     use crate::{SpringPair, TextStyle, Transition, Vec2, row, text};
 
     fn popover_view(open: &bool, _: &mut Cx<bool>) -> El {
@@ -349,7 +347,7 @@ fn a_scale_anchor_popover_open_never_jitters_text_across_settle() {
         run.idle(0.1);
         run.step();
         // Record the baseline chip glyphs so we track only the popover's glyphs.
-        let chip_glyphs = run.rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count();
+        let chip_glyphs = run.rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count();
         run.act("open", |rt| rt.update(|open, tx| { tx.color_motion(Spring::NONE); *open = true; }));
 
         let mut traces: Vec<(f32, bool, Vec<[f32; 2]>)> = Vec::new();
@@ -365,7 +363,7 @@ fn a_scale_anchor_popover_open_never_jitters_text_across_settle() {
                 saw_still = true;
             }
             let glyphs: Vec<[f32; 2]> = run.rt.instances.iter()
-                .filter(|i| i.params[1] == KIND_GLYPH)
+                .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
                 .skip(chip_glyphs)
                 .map(|i| [i.rect[0], i.rect[1]])
                 .collect();
@@ -413,7 +411,6 @@ fn a_scale_anchor_popover_open_never_jitters_text_across_settle() {
 
 #[test]
 fn a_centered_scale_anchor_label_does_not_jitter_and_static_scaled_scroll_stays_locked() {
-    use crate::render::{KIND_GLYPH, KIND_RECT};
     use crate::{Align, ScrollSpec, SpringPair, TextStyle, Transition, Vec2, row, text};
 
     fn view(open: &bool, _: &mut Cx<bool>) -> El {
@@ -445,7 +442,7 @@ fn a_centered_scale_anchor_label_does_not_jitter_and_static_scaled_scroll_stays_
         run.step();
         let card = run.rt.elements().into_iter().find(|e| e.key.as_deref() == Some("card")).unwrap();
         let g = run.rt.instances.iter()
-            .find(|i| i.params[1] == KIND_GLYPH)
+            .find(|i| i.kind() == Some(crate::render::Kind::Glyph))
             .expect("centered label draws glyphs");
         card_pos.push((card.scale, card.moving, [g.rect[0], g.rect[1]]));
     }
@@ -482,11 +479,11 @@ fn a_centered_scale_anchor_label_does_not_jitter_and_static_scaled_scroll_stays_
         rt.wheel(100.0, 100.0, -3.7);
         rt.frame((step + 1) as f64 * (1.0 / 60.0));
         let row_y = rt.instances.iter()
-            .find(|i| i.params[1] == KIND_RECT && i.rect[2] > 100.0 && i.rect[3] > 35.0 && i.rect[3] < 50.0 && i.rect[1] > 40.0)
+            .find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.rect[2] > 100.0 && i.rect[3] > 35.0 && i.rect[3] < 50.0 && i.rect[1] > 40.0)
             .expect("visible scaled row rect")
             .rect[1];
         let glyph_y = rt.instances.iter()
-            .find(|i| i.params[1] == KIND_GLYPH && i.rect[1] >= row_y && i.rect[1] < row_y + 42.0)
+            .find(|i| i.kind() == Some(crate::render::Kind::Glyph) && i.rect[1] >= row_y && i.rect[1] < row_y + 42.0)
             .expect("visible scaled row glyph")
             .rect[1];
         offsets.push(glyph_y - row_y);
@@ -537,7 +534,7 @@ fn a_centered_scale_anchor_label_does_not_jitter_and_static_scaled_scroll_stays_
         let mut run = Run::new(rt, 60.0);
         run.idle(0.1);
         run.step();
-        let base_glyphs = run.rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count();
+        let base_glyphs = run.rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count();
         run.act("open menu", |rt| rt.update(|open, tx| { tx.color_motion(Spring::NONE); *open = true; }));
         let mut frames = Vec::new();
         for _ in 0..30 {
@@ -545,7 +542,7 @@ fn a_centered_scale_anchor_label_does_not_jitter_and_static_scaled_scroll_stays_
             let menu = run.rt.elements().into_iter().find(|e| e.key.as_deref() == Some("menu")).unwrap();
             let aprons = run.rt.paint.icon_aprons();
             let items: Vec<[f32; 4]> = run.rt.instances.iter()
-                .filter(|i| i.params[1] == KIND_GLYPH)
+                .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
                 .skip(base_glyphs)
                 .map(|i| {
                     // Off-grid/scaled icons carry a 1-texel transparent filtering apron (`icon_inst`)

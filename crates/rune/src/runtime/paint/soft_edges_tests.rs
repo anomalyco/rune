@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::el::{El, GrowthSpec, ScrollSpec, col, el, row, text};
-use crate::render::{Instance, KIND_GLYPH, KIND_LAYER, KIND_LAYER_END, KIND_RECT, NO_CLIP, STOP_FADE_BIAS, pack_fade, unpack_fade};
+use crate::render::{Instance, NO_CLIP, STOP_FADE_BIAS, pack_fade, unpack_fade};
 use crate::runtime::{Env, Runtime};
 use crate::{Color, Cx, Spring};
 
@@ -183,11 +183,11 @@ fn nested_scroll_edge_fade_keeps_partial_ramp_while_inner_wheel_mask_is_rejected
         let mut layer_bottoms = Vec::new();
         let mut glyphs = Vec::new();
         for inst in &rt.instances {
-            if inst.params[1] == KIND_LAYER {
+            if inst.kind() == Some(crate::render::Kind::Layer) {
                 layer_bottoms.push(unpack_fade(inst.fade).0[3]);
-            } else if inst.params[1] == KIND_LAYER_END {
+            } else if inst.kind() == Some(crate::render::Kind::LayerEnd) {
                 layer_bottoms.pop();
-            } else if inst.params[1] == KIND_GLYPH {
+            } else if inst.kind() == Some(crate::render::Kind::Glyph) {
                 let own_b = unpack_fade(inst.fade).0[3];
                 let outer_smooth = layer_bottoms.iter().copied().fold(own_b, f32::max);
                 glyphs.push(outer_smooth);
@@ -647,11 +647,11 @@ fn eval_clip_alpha_2d(px: f32, py: f32, clip: [f32; 4], packed: [u32; 4]) -> f32
 fn eval_white_rect_stack_alpha(instances: &[Instance], px: f32, py: f32) -> (f32, usize, [f32; 4]) {
     let mut stack: Vec<&Instance> = Vec::new();
     for inst in instances {
-        if inst.params[1] == KIND_LAYER {
+        if inst.kind() == Some(crate::render::Kind::Layer) {
             stack.push(inst);
-        } else if inst.params[1] == KIND_LAYER_END {
+        } else if inst.kind() == Some(crate::render::Kind::LayerEnd) {
             stack.pop();
-        } else if inst.params[1] == KIND_RECT && inst.fill[3] > 0.99 {
+        } else if inst.kind() == Some(crate::render::Kind::Rect) && inst.fill[3] > 0.99 {
             let mut alpha = eval_clip_alpha_2d(px, py, inst.clip, inst.fade);
             for layer in &stack {
                 alpha *= eval_clip_alpha_2d(px, py, layer.clip, layer.fade);

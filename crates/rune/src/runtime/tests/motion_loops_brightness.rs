@@ -6,7 +6,7 @@
 use super::*;
 use crate::color::{Color, srgb_decode};
 use crate::el::{Shadow, col, el};
-use crate::render::{KIND_RECT, KIND_SHADOW, cpu_boot};
+use crate::render::cpu_boot;
 use rune_motion::{Anim, Beat, Easing, LoopSpec, Sequence, ShadowBeat, ShadowSequence};
 
 fn approx(a: f32, b: f32, eps: f32) -> bool {
@@ -110,12 +110,12 @@ fn motion_looping_shadow_keyframes_animate_expand_damage_bounds_and_respect_redu
 
     let mut rt = Runtime::new(S { ringing: true }, view, (120.0, 120.0), Env::new(true, 1.0));
     assert!(rt.frame(0.0), "repeating shadow loop requests frames");
-    let sh0 = rt.instances.iter().find(|i| i.params[1] == KIND_SHADOW).expect("shadow at t=0");
+    let sh0 = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Shadow)).expect("shadow at t=0");
     let b0 = sh0.damage_quad_bounds().expect("damage bounds at t=0");
     let alpha0 = sh0.fill[3];
 
     assert!(rt.frame(0.5));
-    let sh_mid = rt.instances.iter().find(|i| i.params[1] == KIND_SHADOW).expect("shadow at t=0.5");
+    let sh_mid = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Shadow)).expect("shadow at t=0.5");
     let b_mid = sh_mid.damage_quad_bounds().expect("damage bounds at t=0.5");
     assert!(b_mid.0 < b0.0 - 5.0 && b_mid.2 > b0.2 + 5.0, "damage bounds expand horizontally: {b0:?} -> {b_mid:?}");
     assert!(b_mid.1 < b0.1 - 5.0 && b_mid.3 > b0.3 + 5.0, "damage bounds expand vertically: {b0:?} -> {b_mid:?}");
@@ -188,7 +188,7 @@ fn motion_brightness_filter_clamps_inherits_hovers_presses_and_renders_cpu_pixel
         let rect_at = |rt: &Runtime<BState>, y: f32| {
             rt.instances
                 .iter()
-                .find(|i| i.params[1] == KIND_RECT && (i.rect[1] - y).abs() < 1.0)
+                .find(|i| i.kind() == Some(crate::render::Kind::Rect) && (i.rect[1] - y).abs() < 1.0)
                 .copied()
                 .unwrap_or_else(|| panic!("missing rect at y={y} (srgb={srgb})"))
         };

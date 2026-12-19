@@ -559,7 +559,6 @@ fn frame_draw_ui_at_scale_renders_3x_offscreen_and_1x_window_on_same_encoder() {
 
 #[test]
 fn paint_at_scale_and_subtree_capture_isolate_paint_keep_dot_cycles() {
-    use crate::render::KIND_RECT;
     use crate::runtime::paint::PaintSlotExt as _;
     use crate::runtime::paint_keep::cycle::dot_cycle::KeptDotKind;
     use crate::{CaretStyle, Cycle, DotCycle, DotCycleDot, TextEdit, col, row, text_input};
@@ -679,7 +678,7 @@ fn paint_at_scale_and_subtree_capture_isolate_paint_keep_dot_cycles() {
             .iter()
             .copied()
             .filter(|q| {
-                q.params[1] == KIND_RECT
+                q.kind() == Some(crate::render::Kind::Rect)
                     && q.rect[2] > 0.0
                     && q.rect[2] <= 5.0
                     && q.rect[3] > 0.0

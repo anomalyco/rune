@@ -1,5 +1,5 @@
 use super::*;
-use crate::render::{Gpu, KIND_GLYPH, KIND_RECT, Offscreen, Renderer};
+use crate::render::{Gpu, Offscreen, Renderer};
 use crate::{Color, Cx, El, Env, Runtime, col, el, row, text};
 
 const FORMAT: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Rgba8Unorm;
@@ -30,7 +30,7 @@ fn render<S: 'static>(state: S, view: fn(&S, &mut Cx<S>) -> El, w: u32, h: u32, 
 }
 
 fn fills<S: 'static>(rt: &Runtime<S>) -> Vec<[f32; 4]> {
-    rt.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0).map(|i| i.rect).collect()
+    rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill[3] > 0.0).map(|i| i.rect).collect()
 }
 
 fn whole(v: f32) -> bool {
@@ -191,7 +191,7 @@ fn text_keeps_its_place_against_its_fill() {
         let mut rt = Runtime::new(y, view, (80.0, 40.0), Env::new(true, 2.0));
         rt.frame(0.0);
         let fill = fills(&rt)[0];
-        let glyph = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).map(|i| i.rect[1]).fold(f32::MAX, f32::min);
+        let glyph = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).map(|i| i.rect[1]).fold(f32::MAX, f32::min);
         assert!(glyph < f32::MAX, "draws glyphs");
         (glyph, fill[1])
     };
@@ -616,7 +616,6 @@ fn settles_without_a_jump(rt: &Runtime<f32>, knobs: &[[f32; 4]], start: [f32; 4]
 
 #[test]
 fn pixel_snap_false_emits_exact_unquantized_box_pixels_and_shape_coords() {
-    use crate::render::{KIND_IMAGE, KIND_SEGMENT, KIND_TRIANGLE};
     use crate::{Live, Pixels, Shape, SurfaceFit, canvas};
 
     struct St {
@@ -686,10 +685,10 @@ fn pixel_snap_false_emits_exact_unquantized_box_pixels_and_shape_coords() {
         );
         rt.frame(0.0);
 
-        let rects: Vec<[f32; 4]> = rt.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0).map(|i| i.rect).collect();
-        let imgs: Vec<[f32; 4]> = rt.instances.iter().filter(|i| i.params[1] == KIND_IMAGE).map(|i| i.rect).collect();
-        let tris: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).collect();
-        let segs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_SEGMENT).collect();
+        let rects: Vec<[f32; 4]> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill[3] > 0.0).map(|i| i.rect).collect();
+        let imgs: Vec<[f32; 4]> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Image)).map(|i| i.rect).collect();
+        let tris: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Triangle)).collect();
+        let segs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Segment)).collect();
 
         assert_eq!(rects.len(), 2, "scale {scale}: box fill + shape Op::Rect");
         assert_eq!(imgs.len(), 2, "scale {scale}: square + wide Pixels");
@@ -756,9 +755,9 @@ fn pixel_snap_false_emits_exact_unquantized_box_pixels_and_shape_coords() {
             rt.state.shape_rect.set(cur);
             rt.frame(1.0 / 120.0);
 
-            let bx = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0).unwrap().rect[0];
-            let ix = rt.instances.iter().find(|i| i.params[1] == KIND_IMAGE).unwrap().rect[0];
-            let tx = rt.instances.iter().find(|i| i.params[1] == KIND_TRIANGLE).unwrap().radii[0];
+            let bx = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill[3] > 0.0).unwrap().rect[0];
+            let ix = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Image)).unwrap().rect[0];
+            let tx = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Triangle)).unwrap().radii[0];
             near(bx - prev_box_x, step * scale, &format!("scale {scale} frame {frame} box step"));
             near(ix - prev_img_x, step * scale, &format!("scale {scale} frame {frame} img step"));
             near(tx - prev_tri_x, step * scale, &format!("scale {scale} frame {frame} tri step"));
@@ -769,7 +768,6 @@ fn pixel_snap_false_emits_exact_unquantized_box_pixels_and_shape_coords() {
 
 #[test]
 fn pixel_snap_true_preserves_default_snapping_for_box_pixels_and_shape() {
-    use crate::render::{KIND_IMAGE, KIND_TRIANGLE};
     use crate::{Live, Pixels, Shape, SurfaceFit, canvas};
 
     struct St {
@@ -802,9 +800,9 @@ fn pixel_snap_true_preserves_default_snapping_for_box_pixels_and_shape() {
         let mut rt = Runtime::new(St { rect: Live::new(frac), px }, view, (200.0, 200.0), Env::new(true, scale));
         rt.frame(0.0);
 
-        let rects: Vec<[f32; 4]> = rt.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0).map(|i| i.rect).collect();
-        let img = rt.instances.iter().find(|i| i.params[1] == KIND_IMAGE).unwrap().rect;
-        let tri = rt.instances.iter().find(|i| i.params[1] == KIND_TRIANGLE).unwrap();
+        let rects: Vec<[f32; 4]> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill[3] > 0.0).map(|i| i.rect).collect();
+        let img = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Image)).unwrap().rect;
+        let tri = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Triangle)).unwrap();
 
         assert_eq!(rects.len(), 2);
         // Box fill and shape Op::Rect land on whole device pixels.

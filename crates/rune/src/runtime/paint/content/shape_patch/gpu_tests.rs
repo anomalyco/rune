@@ -8,7 +8,7 @@ use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::render::{Gpu, Instance, KIND_LAYER, KeptDraw, OFFSCREEN_FORMAT, Renderer};
+use crate::render::{Gpu, Instance, KeptDraw, OFFSCREEN_FORMAT, Renderer};
 use crate::{Color, Cx, Cycle, El, Env, Runtime, col, el, icon};
 
 const DT: f64 = 1.0 / 60.0;
@@ -150,7 +150,7 @@ fn arm_loop_inline_partial_draw_with_open_layer_and_tree_order_shape_splice() {
         rt.core()
             .instances
             .iter()
-            .any(|q| q.params[1] == KIND_LAYER)
+            .any(|q| q.kind() == Some(crate::render::Kind::Layer))
     );
 
     let mut render_whole = |rev_val: u64, steps: &[(f64, f64)], expected: &[Instance]| -> Vec<u8> {

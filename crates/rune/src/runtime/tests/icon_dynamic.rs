@@ -4,7 +4,6 @@ use std::borrow::Cow;
 
 use super::*;
 use crate::el::{icon, row};
-use crate::render::KIND_GLYPH;
 use crate::runtime::PaintCommand;
 use crate::{DynamicIconCache, DynamicIconLimits, Icon, OwnedIcon};
 
@@ -51,7 +50,7 @@ fn dynamic_owned_icon_renders_survives_eviction_and_updates_generation() {
     let glyph_uvs = |rt: &Runtime<State>| -> Vec<[f32; 4]> {
         rt.instances
             .iter()
-            .filter(|i| i.params[1] == KIND_GLYPH)
+            .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
             .map(|i| i.uv)
             .collect()
     };
@@ -137,9 +136,9 @@ fn dynamic_animated_icon_advances_without_box_leak() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_GLYPH));
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Glyph)));
     rt.frame(0.25);
-    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_GLYPH));
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Glyph)));
 }
 #[test]
 fn swapping_dynamic_animated_icons_prunes_stale_playback_clocks() {

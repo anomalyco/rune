@@ -7,8 +7,7 @@ use super::mask::{LAYER_MASK_PARAM, LayerMaskDraw, MAX_MASK_STOPS, MaskUniforms,
 use crate::color::srgb_decode;
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene as CpuScene, Target as CpuTarget};
 use crate::render::{
-    Gpu, Instance, KIND_LAYER, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer,
-    pack_u64_f32,
+    Gpu, Instance, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, pack_u64_f32,
 };
 use crate::runtime::{Node, same_visual};
 use crate::{Color, Cx, Direction, El, Env, Runtime, el};
@@ -92,7 +91,7 @@ fn noop_and_non_finite_masks_avoid_cold_alloc_and_layer() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    assert!(rt.instances.iter().all(|q| q.params[1] != KIND_LAYER));
+    assert!(rt.instances.iter().all(|q| q.kind() != Some(crate::render::Kind::Layer)));
     assert!(rt.layer_masks().is_empty());
 }
 
@@ -107,7 +106,7 @@ fn empty_masked_container_elides_layer_and_draw() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    assert!(rt.instances.iter().all(|q| q.params[1] != KIND_LAYER), "empty masked container emits no layer");
+    assert!(rt.instances.iter().all(|q| q.kind() != Some(crate::render::Kind::Layer)), "empty masked container emits no layer");
     assert!(rt.layer_masks().is_empty(), "empty masked container leaves no orphan LayerMaskDraw");
 }
 
@@ -280,7 +279,7 @@ fn memo_reuse_and_keep_epoch_detect_mask_changes() {
     rt.frame(0.048);
     assert_eq!(rt.core().paint.keep_check_mismatches(), 0);
     assert!(rt.layer_masks().is_empty());
-    assert!(rt.instances.iter().all(|q| q.params[1] != KIND_LAYER));
+    assert!(rt.instances.iter().all(|q| q.kind() != Some(crate::render::Kind::Layer)));
 }
 
 #[test]

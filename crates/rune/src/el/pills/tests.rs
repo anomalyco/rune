@@ -227,7 +227,7 @@ mod live {
     }
 
     fn placed_rgba<T: 'static>(rt: &Runtime<T>) -> Option<[u8; 4]> {
-        let inst = rt.instances.iter().find(|q| q.params[1] == crate::render::KIND_IMAGE)?;
+        let inst = rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Image))?;
         let page = &rt.images.pages[inst.params[0] as usize];
         let (x, y) = (inst.uv[0] as usize, inst.uv[1] as usize);
         let at = (y * page.width as usize + x) * 4;
@@ -317,7 +317,7 @@ mod live {
             Env::new(true, 1.0),
         );
         rt.frame(0.0);
-        assert!(rt.instances.iter().all(|q| q.params[1] != crate::render::KIND_LAYER), "cached ancestor must draw live for inline images");
+        assert!(rt.instances.iter().all(|q| q.kind() != Some(crate::render::Kind::Layer)), "cached ancestor must draw live for inline images");
         assert_eq!(placed_rgba(&rt), Some(red), "cached: frame 0");
         rt.frame(0.1);
         assert_eq!(placed_rgba(&rt), Some(green), "cached: advances to frame 1");
@@ -401,12 +401,12 @@ mod live {
         };
         assert_eq!(field_value(&a11y_styled), field_value(&a11y_plain));
 
-        let ringed = rt.instances.iter().find(|q| q.params[1] == crate::render::KIND_RECT && q.params[0] > 0.5 && q.border[3] > 0.5)
+        let ringed = rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Rect) && q.params[0] > 0.5 && q.border[3] > 0.5)
             .expect("pill with PillStyle::ring emits a bordered rect instance");
         assert!((ringed.params[0] - 1.0).abs() < 0.01);
         assert!((ringed.radii[0] - ringed.rect[3] * 0.5).abs() < 0.5, "capsule radius clamped to half height: {:?}", ringed);
 
-        let img = rt.instances.iter().find(|q| q.params[1] == crate::render::KIND_IMAGE).expect("pill_image emits a KIND_IMAGE instance");
+        let img = rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Image)).expect("pill_image emits a KIND_IMAGE instance");
         assert!(
             img.rect[0] >= ringed.rect[0] - 0.5
                 && img.rect[0] + img.rect[2] <= ringed.rect[0] + ringed.rect[2] + 0.5
@@ -428,8 +428,8 @@ mod live {
             Env::new(true, 1.0),
         );
         rt_static.frame(0.0);
-        assert!(rt_static.instances.iter().any(|q| q.params[1] == crate::render::KIND_RECT && q.params[0] > 0.5 && q.border[3] > 0.5));
-        assert!(rt_static.instances.iter().any(|q| q.params[1] == crate::render::KIND_IMAGE));
+        assert!(rt_static.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && q.params[0] > 0.5 && q.border[3] > 0.5));
+        assert!(rt_static.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Image)));
     }
 
     #[test]
@@ -451,7 +451,7 @@ mod live {
         let chip_rect = |rt: &Runtime<PillStyle>| -> [f32; 4] {
             rt.instances
                 .iter()
-                .find(|q| q.params[1] == crate::render::KIND_RECT && q.fill[3] > 0.1)
+                .find(|q| q.kind() == Some(crate::render::Kind::Rect) && q.fill[3] > 0.1)
                 .expect("pill chip rect")
                 .rect
         };
@@ -515,7 +515,7 @@ mod live {
         let find_chip = |rt: &Runtime<InputState>| -> [f32; 4] {
             rt.instances
                 .iter()
-                .find(|q| q.params[1] == crate::render::KIND_RECT && q.fill[3] > 0.1)
+                .find(|q| q.kind() == Some(crate::render::Kind::Rect) && q.fill[3] > 0.1)
                 .expect("input pill chip rect")
                 .rect
         };
@@ -601,12 +601,12 @@ mod live {
             rt.frame(0.0);
 
             // Exactly one KIND_IMAGE instance for `:gato:` at ~20x20, and only ONE chip rect (for `@ada`).
-            let images: Vec<_> = rt.instances.iter().filter(|q| q.params[1] == crate::render::KIND_IMAGE).collect();
+            let images: Vec<_> = rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Image)).collect();
             assert_eq!(images.len(), 1, "inline_first={inline_first}: expected 1 KIND_IMAGE for :gato:");
             let img = images[0].rect;
             assert!((img[2] - 20.0).abs() <= 1.0 && (img[3] - 20.0).abs() <= 1.0, "emoji rect={img:?}");
 
-            let chip_rects: Vec<_> = rt.instances.iter().filter(|q| q.params[1] == crate::render::KIND_RECT && q.fill[3] > 0.1).collect();
+            let chip_rects: Vec<_> = rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Rect) && q.fill[3] > 0.1).collect();
             assert_eq!(chip_rects.len(), 1, "inline_first={inline_first}: only @ada draws a chip rect, not :gato:");
             assert!(chip_rects[0].rect[0] > img[0] + img[2], "@ada chip sits to the right of :gato: image");
 
@@ -664,16 +664,16 @@ mod live {
             Env::new(true, 1.0),
         );
         rt.frame(0.0);
-        assert!(!rt.instances.iter().any(|q| q.params[1] == crate::render::KIND_IMAGE), "no image before emoji loads");
+        assert!(!rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Image)), "no image before emoji loads");
         let h_before = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap().text_layout().unwrap().view().height();
 
         // Emoji finishes loading: switches from chip to taller 24x28 replaced image.
         rt.update(|s, _| s.emoji = Some(emoji_px.clone()));
         rt.frame(0.0);
-        let img = rt.instances.iter().find(|q| q.params[1] == crate::render::KIND_IMAGE).expect("emoji image drawn").rect;
+        let img = rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Image)).expect("emoji image drawn").rect;
         let h_after = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap().text_layout().unwrap().view().height();
         assert!(h_after > h_before + 4.0, "taller inline emoji grew multi-paragraph height: before={h_before} after={h_after}");
-        assert!(!rt.instances.iter().any(|q| q.params[1] == crate::render::KIND_RECT && q.fill[3] > 0.1), "chip rect disappears once replaced by image");
+        assert!(!rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && q.fill[3] > 0.1), "chip rect disappears once replaced by image");
 
         // Click left half -> caret before `:gato:`; click right half -> caret after `:gato:`.
         let mid_y = img[1] + img[3] * 0.5;
@@ -705,7 +705,7 @@ mod live {
         assert_eq!(rt.state.edit.range(), (pill_start, pill_end));
         assert_eq!(rt.state.edit.selected(), ":gato:");
         assert!(
-            rt.instances.iter().any(|q| q.params[1] == crate::render::KIND_RECT && q.rect[2] >= img[2] - 1.5 && (q.rect[0] - img[0]).abs() <= 2.0),
+            rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && q.rect[2] >= img[2] - 1.5 && (q.rect[0] - img[0]).abs() <= 2.0),
             "selection highlight covers replaced emoji image",
         );
 

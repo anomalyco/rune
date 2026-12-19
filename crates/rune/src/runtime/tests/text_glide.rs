@@ -1,5 +1,4 @@
 use super::*;
-use crate::render::{KIND_GLYPH, KIND_RECT};
 use crate::{Color, TextStyle};
 use rune_motion::Spring;
 
@@ -23,7 +22,7 @@ fn card(s: &Card, _: &mut Cx<Card>) -> El {
 
 /// The card's drawn top-left (device px).
 fn card_at(rt: &Runtime<Card>) -> [f32; 2] {
-    let r = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0).expect("the card's fill").rect;
+    let r = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill[3] > 0.0).expect("the card's fill").rect;
     [r[0], r[1]]
 }
 
@@ -33,7 +32,7 @@ fn ink_at(rt: &Runtime<Card>) -> [f32; 2] {
     let atlas = &rt.text.atlas;
     let size = crate::text::ATLAS_SIZE as usize;
     let (mut sum, mut at) = (0.0f64, [0.0f64; 2]);
-    for i in rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH) {
+    for i in rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)) {
         if i.radii[3] > 0.0 {
             let z = i.radii[3];
             let (rec, hint, radius) = (i.border[0] as u32, i.border[1] as u32, i.border[2]);
@@ -115,7 +114,7 @@ fn text_glides_with_its_box() {
 fn a_glide_keeps_the_atlas_bounded() {
     let mut rt = Runtime::new(Card { at: [0.0; 2], spring: 0.3 }, card, (240.0, 120.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    let glyphs = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count();
+    let glyphs = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count();
     let (_, _, masks) = glide(1, 0.3, 60);
     assert!(masks <= glyphs * crate::text::GLIDE_PHASES as usize, "{masks} new masks for {glyphs} glyphs");
 }
@@ -148,7 +147,7 @@ fn settling_an_outline_glide_draws_the_resting_masks_immediately() {
     rt.frame(0.0);
     let glyphs = |rt: &Runtime<Card>| {
         let mut counts = [0, 0];
-        for q in rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH) {
+        for q in rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)) {
             counts[usize::from(q.radii[3] > 0.0)] += 1;
         }
         counts

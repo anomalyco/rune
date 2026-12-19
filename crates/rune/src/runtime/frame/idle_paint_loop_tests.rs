@@ -6,7 +6,7 @@
 use rune_runtime_paint::paint_ext::*;
 use crate::runtime::paint::PaintSlotExt as _;
 use crate::el::{icon, row};
-use crate::render::{Instance, KIND_GLYPH, KIND_RECT};
+use crate::render::Instance;
 use crate::runtime::types::AnimSource;
 use crate::text::Icon;
 use crate::{Color, Cx, Cycle, El, Env, Runtime, ScrollSpec, WheelEvent, col, el};
@@ -170,7 +170,7 @@ fn clamped_wheel_with_animated_icon_skips_full_build_and_matches_reference_bit_f
         .core()
         .instances
         .iter()
-        .position(|inst| inst.params[1] == KIND_GLYPH)
+        .position(|inst| inst.kind() == Some(crate::render::Kind::Glyph))
         .expect("animated icon glyph instance");
     assert!(
         fast.core().instances.len() >= 128 && icon_idx >= 64,
@@ -401,7 +401,7 @@ fn clamped_wheel_with_continuous_cycle_skips_full_build_bit_identically() {
         .instances
         .iter()
         .position(|inst| {
-            inst.params[1] == KIND_RECT && inst.rect[2] == 16.0 && inst.rect[3] == 16.0
+            inst.kind() == Some(crate::render::Kind::Rect) && inst.rect[2] == 16.0 && inst.rect[3] == 16.0
         })
         .expect("cycle dot rect instance");
 

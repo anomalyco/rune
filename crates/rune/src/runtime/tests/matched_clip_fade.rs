@@ -1,5 +1,5 @@
 use super::*;
-use crate::render::{Instance, KIND_RECT, cpu_boot, unpack_fade};
+use crate::render::{Instance, cpu_boot, unpack_fade};
 use crate::{Color, ScrollFade, ScrollSpec};
 
 const PIC_COLOR: Color = Color { r: 0.9, g: 0.2, b: 0.4, a: 1.0 };
@@ -101,7 +101,7 @@ fn approx_color(inst: &Instance, c: Color) -> bool {
 fn pic_instance(rt: &Runtime<SoftGalleryApp>) -> Instance {
     *rt.instances
         .iter()
-        .find(|q| q.params[1] == KIND_RECT && approx_color(q, PIC_COLOR))
+        .find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(q, PIC_COLOR))
         .expect("picture quad emitted")
 }
 
@@ -551,7 +551,7 @@ fn stop_flight_view(s: &StopFlightApp, _: &mut Cx<StopFlightApp>) -> El {
 fn stop_rect_by_color(rt: &Runtime<StopFlightApp>, color: Color) -> Instance {
     *rt.instances
         .iter()
-        .find(|q| q.params[1] == KIND_RECT && approx_color(q, color))
+        .find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(q, color))
         .expect("stop-faded rect emitted")
 }
 

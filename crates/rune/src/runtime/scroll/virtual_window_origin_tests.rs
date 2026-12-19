@@ -1,4 +1,4 @@
-use crate::render::{KIND_GLYPH, KIND_LAYER, KIND_RECT, KIND_SEGMENT};
+use crate::render::{KIND_GLYPH, KIND_RECT, KIND_SEGMENT};
 use crate::text::Icon;
 use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollPos, ScrollSpec, col, el, icon, text};
 use std::{cell::Cell, rc::Rc};
@@ -190,7 +190,7 @@ fn sample(rt: &Runtime<State>, pinned: bool) -> Sample {
         let [x, y, w, h] = element.rect.map(|p| p * SCALE);
         let mut quads = rt.instances.iter().filter(|q| {
             let [a, b, c, d] = q.rect;
-            q.params[1] == kind
+            q.kind() == crate::render::Kind::from_f32(kind)
                 && ((a + c / 2.) - (x + w / 2.)).abs() < 2.
                 && ((b + d / 2.) - (y + h / 2.)).abs() < 2.
         });
@@ -409,7 +409,7 @@ fn direct_virtual_stack_window_slide_preserves_rows_and_sibling() {
                     .iter()
                     .find(|q| {
                         let [a, b, c, d] = q.rect;
-                        q.params[1] == kind
+                        q.kind() == crate::render::Kind::from_f32(kind)
                             && ((a + c / 2.) - (x + w / 2.)).abs() < 2.
                             && ((b + d / 2.) - (y + h / 2.)).abs() < 2.
                     })
@@ -421,7 +421,7 @@ fn direct_virtual_stack_window_slide_preserves_rows_and_sibling() {
             let glyphs: Vec<f32> = rt.instances
                 .iter()
                 .filter(|q| {
-                    q.params[1] == KIND_GLYPH
+                    q.kind() == Some(crate::render::Kind::Glyph)
                         && q.rect[0] >= tx - 2. && q.rect[0] <= tx + tw + 2.
                         && q.rect[1] >= ty - 2. && q.rect[1] <= ty + th + 2.
                 })
@@ -469,7 +469,7 @@ fn virtual_window_slide_invariant_under_scale_change_and_transforms() {
             .iter()
             .find(|q| {
                 let [a, b, c, d] = q.rect;
-                q.params[1] == kind
+                q.kind() == crate::render::Kind::from_f32(kind)
                     && ((a + c / 2.) - (x + w / 2.)).abs() < 2.
                     && ((b + d / 2.) - (y + h / 2.)).abs() < 2.
             })
@@ -562,13 +562,13 @@ fn virtual_window_slide_invariant_under_scale_change_and_transforms() {
             let [x, y, w, h] = e.rect.map(|p| p * SCALE);
             if matches!(mode, TxMode::RotateLayer) {
                 assert!(
-                    rt.instances.iter().any(|q| q.params[1] == KIND_LAYER && (q.border[1] - 0.02).abs() < 1e-4),
+                    rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer) && (q.border[1] - 0.02).abs() < 1e-4),
                     "rotated subtree probe must open a turned layer",
                 );
             }
             let qy = rt.instances.iter().find(|q| {
                 let [a, b, c, d] = q.rect;
-                q.params[1] == expected_kind
+                q.kind() == crate::render::Kind::from_f32(expected_kind)
                     && q.fill[0] > 0.5
                     && ((a + c / 2.) - (x + w / 2.)).abs() < 4.
                     && ((b + d / 2.) - (y + h / 2.)).abs() < 4.

@@ -54,6 +54,6 @@ fn secure_fields_keep_no_glyphs() {
     let mut rt = Runtime::new(crate::TextEdit::new("hunter2"), view, (200.0, 40.0), Env::new(true, 2.0));
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
-    assert!(rt.instances.iter().any(|q| q.params[1] == KIND_GLYPH));
+    assert!(rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Glyph)));
     assert_eq!(rt.text.cached_layout_count(), 0, "secure fields must not cache shaped layouts");
 }

@@ -14,7 +14,6 @@
 #[allow(unused_imports)]
 use rune_runtime_paint::paint_ext::*;
 use rune_motion::Vec2;
-use rune_paint::KIND_GLYPH;
 use rune_present::POSE_MAX_CAPTURE_OVERSCAN_VP;
 
 use crate::present::{
@@ -133,7 +132,7 @@ fn huge_mounted_paragraph_with_omitted_far_lines_never_claims_full_populated_ran
     let deep_glyphs = content
         .instances
         .iter()
-        .filter(|inst| inst.params[1] == KIND_GLYPH && inst.rect[1] > 350.0)
+        .filter(|inst| inst.kind() == Some(crate::render::Kind::Glyph) && inst.rect[1] > 350.0)
         .count();
     assert!(
         deep_glyphs > 20,

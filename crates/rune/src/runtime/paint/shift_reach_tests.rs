@@ -8,7 +8,7 @@ fn quad(kind: f32, p0: f32, p2: f32) -> Instance {
 
 /// dev's per-instance pad in `note_painted`, transcribed.
 fn dev_reach(q: &Instance) -> [f32; 4] {
-    let pad = if q.params[1] == crate::render::KIND_SHADOW { q.params[2] * 3.0 + 2.0 } else { 2.0 };
+    let pad = if q.kind() == Some(crate::render::Kind::Shadow) { q.params[2] * 3.0 + 2.0 } else { 2.0 };
     [q.rect[0] - pad, q.rect[1] - pad, q.rect[0] + q.rect[2] + pad, q.rect[1] + q.rect[3] + pad]
 }
 

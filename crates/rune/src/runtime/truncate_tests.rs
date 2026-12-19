@@ -251,7 +251,6 @@ fn elision_cache_reuses_cut_evicts_superseded_and_bypasses_secure() {
 
 #[test]
 fn narrow_truncated_text_clips_to_box_and_draws_nothing_at_zero_width() {
-    use crate::render::KIND_GLYPH;
     use crate::row;
 
     type RowState = (&'static str, Elide, f32, bool);
@@ -267,7 +266,7 @@ fn narrow_truncated_text_clips_to_box_and_draws_nothing_at_zero_width() {
         // Zero-width box: draws no glyphs or decorations, keeps full a11y text.
         let mut zero = Runtime::new(("Hello world", elide, 0.0, true), row_view, (200.0, 40.0), Env::new(true, scale));
         zero.frame(0.0);
-        let glyphs = zero.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count();
+        let glyphs = zero.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count();
         assert_eq!(glyphs, 0, "{elide:?}: zero-width truncated text must draw no glyphs");
         let want_pill = pill().premul(1.0);
         let deco = zero.instances.iter().filter(|i| i.fill.iter().zip(want_pill).all(|(a, b)| (a - b).abs() < 1e-3)).count();
@@ -280,7 +279,7 @@ fn narrow_truncated_text_clips_to_box_and_draws_nothing_at_zero_width() {
         narrow.frame(0.0);
         let nt = narrow.core().node_target(node_idx(&narrow));
         let (x0, x1) = (nt[0] * scale, nt[2] * scale);
-        let glyph_list: Vec<_> = narrow.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let glyph_list: Vec<_> = narrow.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!glyph_list.is_empty(), "{elide:?}: 5 pt box should paint clipped content");
         for g in &glyph_list {
             assert!(g.clip[0] >= x0 - 0.5 && g.clip[2] <= x1 + 0.5,
@@ -308,7 +307,7 @@ fn narrow_truncated_text_clips_to_box_and_draws_nothing_at_zero_width() {
     assert!(n.text_cut(single.geom(), scale), "clipped single grapheme still counts as truncated for tooltips");
     let nt = single.core().node_target(node_idx(&single));
     let (x0, x1) = (nt[0] * scale, nt[2] * scale);
-    let glyphs: Vec<_> = single.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    let glyphs: Vec<_> = single.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
     assert!(!glyphs.is_empty());
     for g in glyphs {
         assert!(g.clip[0] >= x0 - 0.5 && g.clip[2] <= x1 + 0.5, "single glyph clip {:?} overflows [{x0}, {x1}]", g.clip);
@@ -590,7 +589,6 @@ fn shrink_by_preserves_min_w_leaves_min_h_and_composes_with_truncate_in_either_o
 #[test]
 fn truncate_middle_with_preserves_tail_graphemes_and_custom_ellipsis() {
     use crate::MiddleTruncate;
-    use crate::render::KIND_GLYPH;
 
     const FILE: &str = "quarterly_financial_report_v3.pdf";
     let opts = MiddleTruncate::tail(7).ellipsis("...");
@@ -647,7 +645,7 @@ fn truncate_middle_with_preserves_tail_graphemes_and_custom_ellipsis() {
     // Zero-width box paints no glyphs and keeps full accessibility text.
     rt.set_viewport((0.0, 40.0), 2.0);
     rt.frame(0.4);
-    let glyphs = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count();
+    let glyphs = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count();
     assert_eq!(glyphs, 0);
     let a11y_zero = rt.elements().into_iter().find(|el| el.key.as_deref() == Some("t")).unwrap();
     assert_eq!(a11y_zero.text.as_deref(), Some(FILE));

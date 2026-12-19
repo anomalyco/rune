@@ -1,6 +1,6 @@
 //! Unit tests for GPU presence-scale affine hoisting, turned+opacity layer folding guards,
 //! hardware bilinear scoping, and retained-exit descendant exclusion.
-use crate::render::{Instance, KIND_GLYPH, KIND_LAYER, KIND_LAYER_END};
+use crate::render::Instance;
 #[cfg(feature = "media")]
 use crate::{NativeSurface, SurfaceFit};
 use crate::{
@@ -68,13 +68,13 @@ fn presence_scale_opacity_subtree_uses_single_affine_layer_with_invariant_inner_
             .instances
             .iter()
             .enumerate()
-            .filter_map(|(idx, q)| (q.params[1] == KIND_LAYER).then_some(idx))
+            .filter_map(|(idx, q)| (q.kind() == Some(crate::render::Kind::Layer)).then_some(idx))
             .collect();
         assert_eq!(layer_starts.len(), 1, "step {step}: opacity + presence scale must fold into ONE layer");
         let start = layer_starts[0];
         let end = rt.instances[start + 1..]
             .iter()
-            .position(|q| q.params[1] == KIND_LAYER_END)
+            .position(|q| q.kind() == Some(crate::render::Kind::LayerEnd))
             .map(|rel| start + 1 + rel)
             .expect("matching layer end");
         let marker = rt.instances[start];
@@ -83,7 +83,7 @@ fn presence_scale_opacity_subtree_uses_single_affine_layer_with_invariant_inner_
         assert!(approx(marker.border[3], detail.scale, 1e-4), "step {step}: affine sy matches ElementInfo::scale");
         assert!(approx(marker.fill[3], detail.opacity, 1e-4), "step {step}: folded opacity matches ElementInfo::opacity");
         assert!(
-            rt.instances[start + 1..end].iter().any(|q| q.params[1] == KIND_GLYPH),
+            rt.instances[start + 1..end].iter().any(|q| q.kind() == Some(crate::render::Kind::Glyph)),
             "step {step}: text inside GPU-scaled presence layer stays on crisp glyph atlas",
         );
 
@@ -125,7 +125,7 @@ fn presence_scale_opacity_subtree_uses_single_affine_layer_with_invariant_inner_
         rt.frame(1.0 / 60.0);
     }
     assert!(
-        rt.instances.iter().all(|q| q.params[1] != KIND_LAYER),
+        rt.instances.iter().all(|q| q.kind() != Some(crate::render::Kind::Layer)),
         "settled detail page must emit zero isolated layers",
     );
     let inner_ref = first_inner.as_ref().unwrap();
@@ -171,7 +171,7 @@ fn rotate_with_opacity_folds_into_single_layer() {
         Env::new(false, 1.0),
     );
     rt.frame(0.0);
-    let layers: Vec<&Instance> = rt.instances.iter().filter(|q| q.params[1] == KIND_LAYER).collect();
+    let layers: Vec<&Instance> = rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Layer)).collect();
     assert_eq!(layers.len(), 1, "rotate + opacity must fold into one isolated layer");
     assert!(approx(layers[0].fill[3], 0.6, 1e-4), "folded opacity preserved: {}", layers[0].fill[3]);
     assert!(layers[0].layer_transform().is_some(), "rotation transform preserved");
@@ -199,7 +199,7 @@ fn turned_opacity_does_not_fold_across_rounded_clip_or_backdrop_effects() {
         Env::new(false, 1.0),
     );
     rt_round.frame(0.0);
-    let round_layers: Vec<&Instance> = rt_round.instances.iter().filter(|q| q.params[1] == KIND_LAYER).collect();
+    let round_layers: Vec<&Instance> = rt_round.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Layer)).collect();
     assert_eq!(round_layers.len(), 2, "rounded clip must keep separate inner isolating layer");
     assert!(approx(round_layers[0].fill[3], 1.0, 1e-4), "outer turned layer must stay opaque");
     assert!(approx(round_layers[1].fill[3], 0.6, 1e-4), "inner rounded-clip layer carries opacity");
@@ -225,7 +225,7 @@ fn turned_opacity_does_not_fold_across_rounded_clip_or_backdrop_effects() {
         Env::new(false, 1.0),
     );
     rt_blur.frame(0.0);
-    let blur_layers: Vec<&Instance> = rt_blur.instances.iter().filter(|q| q.params[1] == KIND_LAYER).collect();
+    let blur_layers: Vec<&Instance> = rt_blur.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Layer)).collect();
     assert_eq!(blur_layers.len(), 2, "backdrop_blur must not fold opacity onto outer turned layer");
     assert!(approx(blur_layers[0].fill[3], 1.0, 1e-4), "outer turned layer must stay opaque to avoid double alpha");
     assert!(approx(blur_layers[1].fill[3], 0.5, 1e-4), "inner opacity layer applies alpha once to children");
@@ -252,7 +252,7 @@ fn turned_opacity_does_not_fold_across_rounded_clip_or_backdrop_effects() {
         Env::new(false, 1.0),
     );
     rt_fx.frame(0.0);
-    let fx_layers: Vec<&Instance> = rt_fx.instances.iter().filter(|q| q.params[1] == KIND_LAYER).collect();
+    let fx_layers: Vec<&Instance> = rt_fx.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Layer)).collect();
     assert_eq!(fx_layers.len(), 2, "backdrop effect applying opacity must not fold onto outer turned layer");
     assert!(approx(fx_layers[0].fill[3], 1.0, 1e-4), "outer turned layer must stay opaque");
     assert!(approx(fx_layers[1].fill[3], 0.5, 1e-4), "inner layer carries opacity once");

@@ -11,7 +11,6 @@ use crate::color::srgb_decode;
 use crate::runtime::Node;
 use crate::render::cpu_boot::{self, Scene, Target};
 use crate::render::shader_consts;
-use crate::render::{KIND_IMAGE, KIND_RECT};
 use crate::{
     Color, Cx, El, Env, InlineImage, NativeView, PillStyle, Pixels, Runtime, TextStyle, col, el,
     memo, rich, text,
@@ -211,7 +210,7 @@ fn smart_invert_media_exemption_flags_cpu_pixels_and_native_view_parity() {
     let img_flags = |rt: &Runtime<SceneState>| -> Vec<u32> {
         rt.instances
             .iter()
-            .filter(|i| i.params[1] == KIND_IMAGE)
+            .filter(|i| i.kind() == Some(crate::render::Kind::Image))
             .map(|i| (i.params[2].max(0.0) + 0.5) as u32)
             .collect()
     };
@@ -239,7 +238,7 @@ fn smart_invert_media_exemption_flags_cpu_pixels_and_native_view_parity() {
     assert_eq!(rgba_at(&px_on, 40, 20, 30), [204, 51, 102, 255], "opted-out photo stays un-inverted");
 
     // Explicit opt-in fills: exempt-fill and nested exempt-nested both pre-invert ONCE; exempt-cancel stays un-inverted.
-    let rect_fills: Vec<[f32; 4]> = rt.instances.iter().filter(|i| i.params[1] == KIND_RECT).map(|i| i.fill).collect();
+    let rect_fills: Vec<[f32; 4]> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect)).map(|i| i.fill).collect();
     assert_eq!(rect_fills.len(), 3);
     let fill_px = rgba_at(&px_on, 40, 20, 70);
     let nested_px = rgba_at(&px_on, 40, 20, 90);
@@ -319,7 +318,7 @@ fn smart_invert_inline_images_and_pill_images_propagate_invert_flag_and_opt_out(
     let img_quads = |rt: &Runtime<InlineState>| -> Vec<(u32, [f32; 4])> {
         rt.instances
             .iter()
-            .filter(|i| i.params[1] == KIND_IMAGE)
+            .filter(|i| i.kind() == Some(crate::render::Kind::Image))
             .map(|i| ((i.params[2].max(0.0) + 0.5) as u32, i.rect))
             .collect()
     };

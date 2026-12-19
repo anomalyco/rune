@@ -3,7 +3,6 @@ use rune_runtime_paint::paint_ext::*;
 #[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
 use crate::el::{GrowthSpec, ScrollSpec};
-use crate::render::KIND_RECT;
 use crate::{Color, Cx, El, Env, Runtime, WheelEvent, col, el, row, text};
 
 fn whole(v: f32) -> bool {
@@ -13,7 +12,7 @@ fn whole(v: f32) -> bool {
 fn fill_coord_by_alpha<S: 'static>(rt: &Runtime<S>, alpha: f32, axis: usize) -> f32 {
     rt.instances
         .iter()
-        .find(|i| i.params[1] == KIND_RECT && (i.fill[3] - alpha).abs() < 0.02)
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect) && (i.fill[3] - alpha).abs() < 0.02)
         .unwrap_or_else(|| panic!("missing KIND_RECT with alpha ~ {alpha}"))
         .rect[axis]
 }

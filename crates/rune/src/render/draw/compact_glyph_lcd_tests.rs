@@ -105,7 +105,7 @@ fn assert_dual_lcd_pixels_match(got: &[u8], want: &[u8], width: u32, instances: 
         let x = (idx % stride) / 4;
         let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
         let in_unit_gamma_lcd = instances.iter().any(|inst| {
-            inst.params[1] == KIND_GLYPH
+            inst.kind() == Some(crate::render::Kind::Glyph)
                 && inst.radii[0] > 0.5
                 && inst.params[3] == 1.0
                 && px >= inst.rect[0]

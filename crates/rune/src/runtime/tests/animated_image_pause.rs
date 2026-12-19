@@ -43,7 +43,7 @@ fn load_three_frame_gif() -> crate::Image {
 fn image_quad_colors<S>(rt: &Runtime<S>) -> Vec<[u8; 4]> {
     rt.instances
         .iter()
-        .filter(|i| i.params[1] == KIND_IMAGE)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Image))
         .map(|i| {
             let page = &rt.core().images.pages[i.params[0] as usize];
             let x = i.uv[0] as u32;

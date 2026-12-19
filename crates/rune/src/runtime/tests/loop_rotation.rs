@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use super::*;
 use crate::el::icon;
-use crate::render::KIND_GLYPH;
 use crate::{Icon, LoopSpec, PaintCommand, Shape, canvas};
 
 const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
@@ -305,7 +304,7 @@ fn reduced_motion_essential_fps_pacing_offscreen_sleep_and_icon_fast_path() {
     let patched = ic.core_mut().loop_step(1.0 / 30.0).expect("icon leaf must keep RotationSlot loop_step fast path");
     assert_eq!(patched.len(), 1, "only the icon glyph instance is patched");
     assert_eq!(ic.core().paint_count(), paint0, "loop_step skips full paint");
-    let glyph_turn = ic.instances.iter().find(|q| q.params[1] == KIND_GLYPH).expect("icon glyph").params[0];
+    let glyph_turn = ic.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Glyph)).expect("icon glyph").params[0];
     assert!(glyph_turn > 0.0, "icon glyph turned via fast path");
     assert!(approx(ic.presented_pose("spin-icon").unwrap().rotation(), 0.0, 1e-6));
     let icon_id = ic

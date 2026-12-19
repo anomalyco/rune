@@ -422,7 +422,7 @@ fn ime_composition_custom_layout_exact_widths_clip_culling_and_element_info() {
         .instances
         .iter()
         .filter(|inst| {
-            inst.params[1] == crate::render::KIND_RECT
+            inst.kind() == Some(crate::render::Kind::Rect)
                 && inst.rect[1] < 4.0
                 && (approx(inst.rect[3], 1.0, 1e-4) || approx(inst.rect[3], 2.0, 1e-4))
                 && inst.rect[2] >= 2.5
@@ -552,7 +552,7 @@ fn engine_ime_composition_keeps_1pt_inset_and_matches_live_paint() {
         .instances
         .iter()
         .filter(|inst| {
-            inst.params[1] == crate::render::KIND_RECT
+            inst.kind() == Some(crate::render::Kind::Rect)
                 && (approx(inst.rect[3], 1.0, 1e-4) || approx(inst.rect[3], 2.0, 1e-4))
                 && inst.rect[2] > 5.0
         })

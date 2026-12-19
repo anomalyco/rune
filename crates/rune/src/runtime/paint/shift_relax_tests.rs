@@ -2,7 +2,6 @@
 use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{Color, Cx, El, Env, Live, Runtime, ScrollSpec, TextStyle, WheelEvent, col, el, row, text};
-use crate::render::{KIND_LAYER, KIND_LAYER_END};
 
 fn rgb(r: f32, g: f32, b: f32) -> Color {
     Color { r, g, b, a: 1.0 }
@@ -125,8 +124,8 @@ fn shift_reuses_isolated_kind_layer_rows_bit_exact() {
 
     let mut probe = Runtime::new((), view, (420.0, 420.0), Env::new(true, 1.0));
     probe.frame(0.0);
-    assert!(probe.instances.iter().any(|q| q.params[1] == KIND_LAYER), "expected open KIND_LAYER");
-    assert!(probe.instances.iter().any(|q| q.params[1] == KIND_LAYER_END), "expected KIND_LAYER_END");
+    assert!(probe.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer)), "expected open KIND_LAYER");
+    assert!(probe.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::LayerEnd)), "expected KIND_LAYER_END");
 
     check_scroll_parity(|| (), view, &[1.0, 1.25, 1.5, 2.0], true, "kind_layer");
 }

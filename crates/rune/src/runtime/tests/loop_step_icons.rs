@@ -2,7 +2,6 @@ use std::time::Duration;
 
 use super::*;
 use crate::el::{icon, row};
-use crate::render::{KIND_GLYPH, KIND_RECT};
 use crate::text::Icon;
 use crate::{Color, Cycle, TextStyle, text};
 
@@ -109,11 +108,11 @@ fn mode_view(mode: &Mode, _: &mut Cx<Mode>) -> El {
 }
 
 fn find_icon_slot(rt: &Runtime<Mode>) -> usize {
-    rt.instances.iter().position(|i| i.params[1] == KIND_GLYPH).expect("animated icon glyph instance")
+    rt.instances.iter().position(|i| i.kind() == Some(crate::render::Kind::Glyph)).expect("animated icon glyph instance")
 }
 
 fn find_cycle_slot(rt: &Runtime<Mode>) -> usize {
-    rt.instances.iter().position(|i| i.params[1] == KIND_RECT).expect("opacity cycle rect instance")
+    rt.instances.iter().position(|i| i.kind() == Some(crate::render::Kind::Rect)).expect("opacity cycle rect instance")
 }
 
 fn set_wall_clock<S: 'static>(rt: &mut Runtime<S>, secs: f64) {
@@ -446,7 +445,7 @@ fn animated_icon_alone_in_faded_box_steps_and_matches_ordinary_frames() {
         set_wall_clock(&mut rt, 0.0);
         assert!(!rt.frame(0.0));
         assert!(
-            !rt.instances.iter().any(|q| q.params[1] == crate::render::KIND_LAYER),
+            !rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer)),
             "{label}: faded box around lone animated icon must fold"
         );
         let paint0 = rt.core().paint_count();

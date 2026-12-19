@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use super::*;
 use crate::el::{icon, row};
-use crate::render::{KIND_GLYPH, KIND_IMAGE, KIND_LAYER, KIND_LAYER_END, KIND_RECT};
 use crate::text::Icon;
 use crate::{Color, Cycle, text};
 
@@ -103,11 +102,11 @@ fn cycle_badge_with_text_child_steps_loop_only_and_matches_ordinary_frames() {
             let layer_idx = stepped
                 .instances
                 .iter()
-                .position(|q| q.params[1] == KIND_LAYER)
+                .position(|q| q.kind() == Some(crate::render::Kind::Layer))
                 .expect("filled badge with text child opens an opacity layer");
-            assert!(stepped.instances.iter().any(|q| q.params[1] == KIND_RECT));
-            assert!(stepped.instances.iter().any(|q| q.params[1] == KIND_GLYPH));
-            assert!(stepped.instances.iter().any(|q| q.params[1] == KIND_LAYER_END));
+            assert!(stepped.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect)));
+            assert!(stepped.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Glyph)));
+            assert!(stepped.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::LayerEnd)));
 
             let dot_node = stepped.tree.nodes.iter().position(|n| n.named("dot")).unwrap();
             let glyph_node = stepped.tree.nodes.iter().position(|n| n.named("glyph")).unwrap();
@@ -212,11 +211,11 @@ fn cycle_container_with_single_child_primitive_folds_and_steps_under_faded_paren
         ordinary.core_mut().set_loop_check_clock(stepped.clock);
         ordinary.frame(0.0);
         assert!(
-            !stepped.instances.iter().any(|q| q.params[1] == KIND_LAYER),
+            !stepped.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer)),
             "{label}: single-glyph container layer should fold",
         );
         assert_eq!(stepped.instances.len(), 1);
-        assert_eq!(stepped.instances[0].params[1], KIND_GLYPH);
+        assert_eq!(stepped.instances[0].kind(), Some(crate::render::Kind::Glyph));
 
         let paint0 = stepped.core().paint_count();
         let badge = stepped.tree.nodes.iter().position(|n| n.named("badge")).unwrap();
@@ -274,7 +273,7 @@ fn cycle_pill_with_icon_label_border_and_dim_child_steps_loop_only() {
 
     let mut checked = Runtime::new((), view, (200.0, 60.0), Env::new(true, 1.5));
     checked.frame(0.0);
-    assert!(checked.instances.iter().any(|q| q.params[1] == KIND_LAYER));
+    assert!(checked.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer)));
     for step in 1..=12 {
         let dt = 0.05;
         assert_eq!(checked.core_mut().loop_step_checked(dt), Err("checked against an ordinary frame"));
@@ -357,7 +356,7 @@ fn cycle_unisolated_leaves_text_fill_text_icons_and_border_step_loop_only() {
         ordinary.core_mut().set_loop_check_clock(stepped.clock);
         ordinary.frame(0.0);
         if label == "color_icon_leaf" {
-            assert!(stepped.instances.iter().any(|q| q.params[1] == KIND_IMAGE));
+            assert!(stepped.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Image)));
         }
         let paint0 = stepped.core().paint_count();
         let leaf = stepped.tree.nodes.iter().position(|n| n.named("leaf")).unwrap();

@@ -572,7 +572,6 @@ fn bottom_clamped_shutting_fold_hold_skips_anchor_shift_and_target_locks_settle(
 
 #[test]
 fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
-    use crate::render::{KIND_GLYPH, KIND_RECT};
 
     #[derive(Clone, Copy)]
     struct State {
@@ -699,13 +698,13 @@ fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
                     let lifted_rects: Vec<f32> = rt
                         .instances
                         .iter()
-                        .filter(|i| i.params[1] == KIND_RECT && is_blue(i.fill))
+                        .filter(|i| i.kind() == Some(crate::render::Kind::Rect) && is_blue(i.fill))
                         .map(|i| i.rect[1])
                         .collect();
                     let lifted_glyphs: Vec<f32> = rt
                         .instances
                         .iter()
-                        .filter(|i| i.params[1] == KIND_GLYPH && is_green(i.fill))
+                        .filter(|i| i.kind() == Some(crate::render::Kind::Glyph) && is_green(i.fill))
                         .map(|i| i.rect[1])
                         .collect();
                     if rt.core().motion.grows[&fold_id].moving()
@@ -734,13 +733,13 @@ fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
                     let after_rects: Vec<f32> = rt
                         .instances
                         .iter()
-                        .filter(|i| i.params[1] == KIND_RECT && is_red(i.fill))
+                        .filter(|i| i.kind() == Some(crate::render::Kind::Rect) && is_red(i.fill))
                         .map(|i| i.rect[1])
                         .collect();
                     let after_glyphs: Vec<f32> = rt
                         .instances
                         .iter()
-                        .filter(|i| i.params[1] == KIND_GLYPH && is_red(i.fill))
+                        .filter(|i| i.kind() == Some(crate::render::Kind::Glyph) && is_red(i.fill))
                         .map(|i| i.rect[1])
                         .collect();
                     assert!(!after_rects.is_empty() && !after_glyphs.is_empty(), "scale={scale} hz={hz} f={f}: missing after instances");
@@ -942,7 +941,6 @@ fn keep_deadband_scales_with_device_quantum_and_preserves_unit_floor() {
 
 #[test]
 fn fractional_growth_row_in_animating_scroll_keeps_scaled_height() {
-    use crate::render::KIND_RECT;
     use crate::Live;
 
     struct State {
@@ -986,7 +984,7 @@ fn fractional_growth_row_in_animating_scroll_keeps_scaled_height() {
                 saw_moving_growth_row = true;
             }
             let rect = rt.instances.iter().find(|i| {
-                i.params[1] == KIND_RECT && i.fill[0] > 0.99 && i.fill[1] < 0.01 && i.fill[2] < 0.01
+                i.kind() == Some(crate::render::Kind::Rect) && i.fill[0] > 0.99 && i.fill[1] < 0.01 && i.fill[2] < 0.01
             }).unwrap_or_else(|| panic!("scale={scale}: missing frac-row rect instance"));
             let want_h_px = 50.0 * scale;
             assert!(

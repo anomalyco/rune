@@ -372,7 +372,7 @@ fn gpu_crossfade_rest_compacts_later_shelf_shrinks_page_and_renders_valid_uvs() 
     let uv_before = rt
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_IMAGE)
+        .find(|i| i.kind() == Some(crate::render::Kind::Image))
         .expect("image instance before rest")
         .uv;
     assert_eq!(uv_before[1], 360.0, "B sits on shelf 1 before rest");
@@ -384,7 +384,7 @@ fn gpu_crossfade_rest_compacts_later_shelf_shrinks_page_and_renders_valid_uvs() 
     let uv_after = rt
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_IMAGE)
+        .find(|i| i.kind() == Some(crate::render::Kind::Image))
         .expect("image instance after rest")
         .uv;
     assert_eq!(uv_after[1], 0.0, "rest must remap existing image instance UVs to compacted shelf 0");
@@ -557,7 +557,7 @@ fn retained_layer_recomposite_after_atlas_compaction_renders_compacted_uvs() {
     let imgs_before: Vec<_> = rt
         .instances
         .iter()
-        .filter(|i| i.params[1] == KIND_IMAGE)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Image))
         .collect();
     assert_eq!(imgs_before.len(), 2);
     assert!(
@@ -592,12 +592,12 @@ fn retained_layer_recomposite_after_atlas_compaction_renders_compacted_uvs() {
     let base_img = rt
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_IMAGE && (i.rect[0] - 0.0).abs() < 1e-2)
+        .find(|i| i.kind() == Some(crate::render::Kind::Image) && (i.rect[0] - 0.0).abs() < 1e-2)
         .expect("recomposited base KIND_IMAGE");
     let ret_img = rt
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_IMAGE && (i.rect[0] - 128.0).abs() < 1e-2)
+        .find(|i| i.kind() == Some(crate::render::Kind::Image) && (i.rect[0] - 128.0).abs() < 1e-2)
         .expect("recomposited retained KIND_IMAGE at translated x=128");
     assert_eq!(
         base_img.uv[1], 0.0,

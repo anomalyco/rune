@@ -1,7 +1,6 @@
 use std::{cell::Cell, rc::Rc};
 
 use super::{combine_phase_px, pair_phase_px, wrap_phase_px};
-use crate::render::KIND_GLYPH;
 use crate::{Cx, El, Env, GrowthSpec, Runtime, ScrollPos, ScrollSpec, col, el, text};
 
 struct ReproState {
@@ -56,7 +55,7 @@ fn sample_glyphs(rt: &Runtime<ReproState>) -> (f32, Vec<f32>) {
     let title = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("title")).unwrap();
     assert!(title.visible[3] > 27.0);
     let glyph_y: Vec<f32> =
-        rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).map(|q| q.rect[1]).collect();
+        rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).map(|q| q.rect[1]).collect();
     assert_eq!(glyph_y.len(), 10, "expected all 10 non-space glyphs of \"Fixed title\"");
     assert_eq!(rt.paint_keep_mismatches(), 0, "PaintKeep mismatch during pinned reflow");
     (title.rect[1], glyph_y)
@@ -249,7 +248,7 @@ fn pinned_reflow_preserves_glyphs_when_the_tail_changes() {
         assert!(p.max[1] > 0.0 && (p.offset[1] - p.max[1]).abs() < 0.001);
         let title = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("title")).unwrap();
         assert!(title.visible[3] > 27.0);
-        let glyph_y: Vec<_> = rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH)
+        let glyph_y: Vec<_> = rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph))
             .map(|q| q.rect[1]).collect();
         assert_eq!(glyph_y.len(), 10);
         assert_eq!(rt.paint_keep_mismatches(), 0);
@@ -378,7 +377,7 @@ fn pinned_tail_mutations_preserve_glyphs_across_scales_and_cycles() {
         assert_eq!(rt.scroll_pinned("viewport"), Some(true));
         assert_eq!(rt.paint_keep_mismatches(), 0);
         let ys: Vec<f32> =
-            rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).map(|q| q.rect[1]).collect();
+            rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).map(|q| q.rect[1]).collect();
         assert_eq!(ys.len(), 10);
         ys
     };
@@ -456,7 +455,7 @@ fn pinned_tail_grow_cancelled_by_shrink_above_matches_control() {
         refl.frame(0.0);
         let ys = |rt: &Runtime<St>| -> Vec<f32> {
             assert_eq!(rt.paint_keep_mismatches(), 0);
-            rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).map(|q| q.rect[1]).collect()
+            rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).map(|q| q.rect[1]).collect()
         };
         assert_eq!(ys(&refl), ys(&ctrl), "scale={scale}: exact shrink/grow cancellation drifted");
     }
@@ -515,7 +514,7 @@ fn pinned_virtual_tail_replace_and_append_preserve_glyphs() {
         let ys = |rt: &Runtime<St>| -> Vec<f32> {
             assert_eq!(rt.scroll_pinned("viewport"), Some(true));
             assert_eq!(rt.paint_keep_mismatches(), 0);
-            rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).map(|q| q.rect[1]).collect()
+            rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).map(|q| q.rect[1]).collect()
         };
         assert_eq!(ys(&refl), ys(&ctrl), "virtual tail={tail:?}: reflow shifted glyphs");
     }

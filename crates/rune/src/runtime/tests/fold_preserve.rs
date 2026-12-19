@@ -298,7 +298,7 @@ fn rounded_card_and_footer_follow_the_same_edge_through_a_fold_reversal() {
                 let rect = |key: &str| elements.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
                 let footer = rect("footer");
                 let bottom = rect("next")[1] - 8.0;
-                let bg = rt.instances.iter().find(|i| i.params[1] == crate::render::KIND_RECT && i.radii[3] > 0.0).unwrap();
+                let bg = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.radii[3] > 0.0).unwrap();
                 let edge = (bg.rect[1] + bg.rect[3]) / scale;
                 assert!((edge - bottom).abs() <= 0.51, "card {edge}, row {bottom} at {scale}x");
                 assert!((footer[1] + footer[3] - bottom).abs() <= 0.51, "footer {footer:?}, row {bottom}");

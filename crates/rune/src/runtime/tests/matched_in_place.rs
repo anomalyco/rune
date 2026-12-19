@@ -1,7 +1,6 @@
 use super::*;
 use crate::Color;
 use crate::live::Live;
-use crate::render::{KIND_GLYPH, KIND_LAYER, KIND_LAYER_END, KIND_RECT};
 use rune_motion::{Curve, Easing, Transition};
 
 const PILL_COLOR: Color = Color { r: 0.2, g: 0.5, b: 1.0, a: 1.0 };
@@ -127,9 +126,9 @@ fn matched_in_place_paints_before_following_siblings_while_interpolating_and_def
     let mid = rt.presented("pill-2").unwrap().0;
     assert!(mid[0] > 70.0 && mid[0] < 130.0, "mid-flight pill x should interpolate smoothly: {mid:?}");
 
-    let pill_idx = rt.instances.iter().position(|q| q.params[1] == KIND_RECT && approx_color(q, PILL_COLOR))
+    let pill_idx = rt.instances.iter().position(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(q, PILL_COLOR))
         .expect("flying pill rect emitted");
-    let first_glyph_idx = rt.instances.iter().position(|q| q.params[1] == KIND_GLYPH)
+    let first_glyph_idx = rt.instances.iter().position(|q| q.kind() == Some(crate::render::Kind::Glyph))
         .expect("label glyphs emitted");
     assert!(
         pill_idx < first_glyph_idx,
@@ -151,9 +150,9 @@ fn matched_in_place_paints_before_following_siblings_while_interpolating_and_def
     rt_lifted.frame(0.0);
     rt_lifted.frame(0.12);
     assert!(!rt_lifted.motion.flying.is_empty());
-    let lifted_pill_idx = rt_lifted.instances.iter().position(|q| q.params[1] == KIND_RECT && approx_color(q, PILL_COLOR))
+    let lifted_pill_idx = rt_lifted.instances.iter().position(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(q, PILL_COLOR))
         .expect("lifted pill rect emitted");
-    let last_glyph_idx = rt_lifted.instances.iter().rposition(|q| q.params[1] == KIND_GLYPH)
+    let last_glyph_idx = rt_lifted.instances.iter().rposition(|q| q.kind() == Some(crate::render::Kind::Glyph))
         .expect("label glyphs emitted");
     assert!(
         lifted_pill_idx > last_glyph_idx,
@@ -176,11 +175,11 @@ fn matched_in_place_keeps_ancestor_opacity_layer_and_rounded_clip_open() {
     rt.frame(0.10);
     assert!(!rt.motion.flying.is_empty());
 
-    let layer_start = rt.instances.iter().position(|q| q.params[1] == KIND_LAYER).expect("ancestor layer opened");
-    let layer_end = rt.instances.iter().position(|q| q.params[1] == KIND_LAYER_END).expect("ancestor layer closed");
-    let pill_idx = rt.instances.iter().position(|q| q.params[1] == KIND_RECT && approx_color(q, PILL_COLOR))
+    let layer_start = rt.instances.iter().position(|q| q.kind() == Some(crate::render::Kind::Layer)).expect("ancestor layer opened");
+    let layer_end = rt.instances.iter().position(|q| q.kind() == Some(crate::render::Kind::LayerEnd)).expect("ancestor layer closed");
+    let pill_idx = rt.instances.iter().position(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(q, PILL_COLOR))
         .expect("flying pill rect emitted");
-    let glyph_idx = rt.instances.iter().position(|q| q.params[1] == KIND_GLYPH).expect("glyph emitted");
+    let glyph_idx = rt.instances.iter().position(|q| q.kind() == Some(crate::render::Kind::Glyph)).expect("glyph emitted");
     assert!(
         layer_start < pill_idx && pill_idx < glyph_idx && glyph_idx < layer_end,
         "in-place flight must stay inside open ancestor opacity layer: layer=[{layer_start}..{layer_end}], pill={pill_idx}, glyph={glyph_idx}"
@@ -198,7 +197,7 @@ fn matched_in_place_keeps_ancestor_opacity_layer_and_rounded_clip_open() {
     rt_clip.frame(0.0);
     rt_clip.frame(0.10);
     assert!(!rt_clip.motion.flying.is_empty());
-    let pill_inst = rt_clip.instances.iter().find(|q| q.params[1] == KIND_RECT && approx_color(q, PILL_COLOR))
+    let pill_inst = rt_clip.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(q, PILL_COLOR))
         .expect("flying pill rect emitted");
     // Rounded clip corners are packed into fade[3] (round_clip_corners).
     assert_ne!(pill_inst.fade[3], 0, "in-place flight must retain ancestor clip_rounded mask");
@@ -317,7 +316,7 @@ fn matched_in_place_respects_ancestor_scroll_viewport_clip_and_offset() {
     let mid = rt.presented("pill-2").unwrap().0;
     assert!(mid[0] > start[0] + 50.0 && mid[0] < slot2[0] - 50.0, "interpolates horizontally inside scroll: {mid:?}");
     assert!((mid[1] - start[1]).abs() < 0.5, "stays at scrolled y while flying: {mid:?} vs {start:?}");
-    let pill_inst = rt.instances.iter().find(|q| q.params[1] == KIND_RECT && approx_color(q, PILL_COLOR))
+    let pill_inst = rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(q, PILL_COLOR))
         .expect("flying pill rect emitted");
     assert!(pill_inst.clip[3] <= 160.5, "in-place flight stays clipped to 160 pt scroll viewport: {:?}", pill_inst.clip);
 

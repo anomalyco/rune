@@ -1,5 +1,5 @@
 use super::*;
-use crate::render::{Instance, KIND_RECT};
+use crate::render::Instance;
 use crate::{Color, MotionElement, ScrollSpec};
 use rune_motion::{AnimExt, Curve, Easing, Velocity};
 
@@ -67,7 +67,7 @@ fn approx_color(inst: &Instance, c: Color) -> bool {
 fn pic_instance(rt: &Runtime<GalleryApp>) -> Instance {
     *rt.instances
         .iter()
-        .find(|q| q.params[1] == KIND_RECT && approx_color(q, PIC_COLOR))
+        .find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(q, PIC_COLOR))
         .expect("picture quad emitted")
 }
 

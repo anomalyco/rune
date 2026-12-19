@@ -1,11 +1,11 @@
 use std::hash::Hasher as _;
 
 use crate::render::cpu_boot::{self, Scene as CpuScene, Target as CpuTarget};
-use crate::render::{Instance, KIND_INSET, KIND_LAYER, KIND_RECT, KIND_SHADOW, NO_CLIP};
+use crate::render::{Instance, KIND_INSET, KIND_RECT, KIND_SHADOW, NO_CLIP};
 use crate::{Color, Cx, Direction, El, Env, Live, Runtime, ScrollSpec, Shadow, Spring, col, el, memo, row};
 
 fn shadows_of(instances: &[Instance], kind: f32) -> Vec<&Instance> {
-    instances.iter().filter(|i| i.params[1] == kind).collect()
+    instances.iter().filter(|i| i.kind() == crate::render::Kind::from_f32(kind)).collect()
 }
 
 fn approx(a: f32, b: f32, eps: f32) -> bool {
@@ -703,12 +703,12 @@ fn crisp_ring_and_opaque_offset_shadows_band_disjointly_and_fall_back_safely() {
         Env::new(true, 1.0),
     );
     rt_rot.frame(0.0);
-    assert!(rt_rot.instances.iter().any(|i| i.params[1] == KIND_LAYER), "rotated box with shadows opens a layer");
+    assert!(rt_rot.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer)), "rotated box with shadows opens a layer");
     let banded_in_layer: Vec<Instance> = rt_rot
         .instances
         .iter()
         .copied()
-        .filter(|i| i.params[1] == KIND_RECT && i.uv[2] < 0.0)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.uv[2] < 0.0)
         .collect();
     assert_eq!(banded_in_layer.len(), 8, "both crisp shadows band upright inside the rotated layer");
 }
@@ -739,13 +739,13 @@ fn crisp_banded_shadows_match_unbanded_cpu_boot_pixels_byte_for_byte() {
     );
     rt.frame(0.0);
 
-    let banded_count = rt.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.uv[2] < 0.0).count();
+    let banded_count = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.uv[2] < 0.0).count();
     assert_eq!(banded_count, 12, "3 crisp shadows on 180x150 rounded box should emit 12 bands");
 
     // Collapse each shadow's consecutive bands back to one unbanded quad as the reference stream.
     let mut unbanded: Vec<Instance> = Vec::with_capacity(rt.instances.len());
     for &inst in &rt.instances {
-        if inst.params[1] == KIND_RECT && inst.uv[2] < 0.0 {
+        if inst.kind() == Some(crate::render::Kind::Rect) && inst.uv[2] < 0.0 {
             let whole = Instance { uv: [0.0; 4], ..inst };
             if unbanded.last().is_none_or(|prev| bytemuck::bytes_of(prev) != bytemuck::bytes_of(&whole)) {
                 unbanded.push(whole);
@@ -871,11 +871,11 @@ fn self_clipped_opaque_rounded_sheet_bands_outer_shadows_and_tighter_ancestor_fa
         Env::new(true, 1.0),
     );
     rt_crisp.frame(0.0);
-    let banded_crisp = rt_crisp.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.uv[2] < 0.0).count();
+    let banded_crisp = rt_crisp.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.uv[2] < 0.0).count();
     assert_eq!(banded_crisp, 4, "crisp offset shadow on self-clipped opaque rounded sheet must emit 4 bands");
     let mut unbanded = Vec::with_capacity(rt_crisp.instances.len());
     for &inst in &rt_crisp.instances {
-        if inst.params[1] == KIND_RECT && inst.uv[2] < 0.0 {
+        if inst.kind() == Some(crate::render::Kind::Rect) && inst.uv[2] < 0.0 {
             let whole = Instance { uv: [0.0; 4], ..inst };
             if unbanded.last().is_none_or(|prev| bytemuck::bytes_of(prev) != bytemuck::bytes_of(&whole)) {
                 unbanded.push(whole);

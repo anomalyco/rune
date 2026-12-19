@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::el::Visual;
 use crate::render::cpu_boot::{self, NeedsGpu, Scene, Target};
 use crate::render::{
-    Instance, KIND_LAYER, KIND_RECT, LAYER_PERSPECTIVE_PARAM, LayerSpec, LayerTransform, NO_CLIP, end_layer,
+    Instance, KIND_RECT, LAYER_PERSPECTIVE_PARAM, LayerSpec, LayerTransform, NO_CLIP, end_layer,
     invert_homography_3x3, perspective_bounds, translate_homography_3x3, unturn_point_3x3,
 };
 use crate::runtime::Node;
@@ -104,7 +104,7 @@ fn zero_and_invalid_inputs_avoid_cold_allocation_and_layer_overhead() {
     );
     rt.frame(0.0);
     assert!(
-        rt.instances.iter().all(|q| q.params[1] != KIND_LAYER),
+        rt.instances.iter().all(|q| q.kind() != Some(crate::render::Kind::Layer)),
         "unrotated element with perspective() must emit zero layers",
     );
 }

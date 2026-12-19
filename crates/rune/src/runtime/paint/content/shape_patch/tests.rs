@@ -8,7 +8,7 @@ use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::render::{Instance, KIND_LAYER, KIND_LAYER_END};
+use crate::render::Instance;
 use crate::{Align, Color, Cx, Cycle, El, Env, Runtime, ScrollSpec, Side, col, el, icon, row};
 
 pub(super) const DT: f64 = 1.0 / 60.0;
@@ -395,7 +395,7 @@ fn loop_step_zero_shift_shape_splice_inside_open_layer_and_rejects_hazards() {
                 .core()
                 .instances
                 .iter()
-                .any(|q| q.params[1] == KIND_LAYER),
+                .any(|q| q.kind() == Some(crate::render::Kind::Layer)),
             "{label}: test scene must emit KIND_LAYER"
         );
         let chart_id = checked.core().tree.nodes[node_idx_of(&checked, "chart")].id;
@@ -457,7 +457,7 @@ fn loop_step_zero_shift_shape_splice_inside_open_layer_and_rejects_hazards() {
                     !rt.core()
                         .instances
                         .iter()
-                        .any(|q| q.params[1] == KIND_LAYER),
+                        .any(|q| q.kind() == Some(crate::render::Kind::Layer)),
                     "{label}: single-primitive opacity layer must fold during build"
                 );
                 assert!(
@@ -476,8 +476,8 @@ fn loop_step_zero_shift_shape_splice_inside_open_layer_and_rejects_hazards() {
                     "{label}: cutout-wrapped chart must keep rec.keep == true"
                 );
                 assert_eq!(end - start, 1, "{label}: expected 1-primitive chart");
-                assert_eq!(rt.core().instances[start - 1].params[1], KIND_LAYER);
-                assert_eq!(rt.core().instances[end].params[1], KIND_LAYER_END);
+                assert_eq!(rt.core().instances[start - 1].kind(), Some(crate::render::Kind::Layer));
+                assert_eq!(rt.core().instances[end].kind(), Some(crate::render::Kind::LayerEnd));
             }
             Case::InsideRaise | Case::InsideLiftedAnchor => {
                 let chart_idx = node_idx_of(&rt, "chart");

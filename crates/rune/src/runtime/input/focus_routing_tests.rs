@@ -218,7 +218,7 @@ fn a_control_without_a_ring_draws_the_default_one_from_the_keyboard_only() {
     rt.set_tab_visits_controls(true);
     rt.frame(0.0);
     let rings = |rt: &Runtime<crate::TextEdit>| -> Vec<([f32; 4], [f32; 4], f32)> {
-        rt.instances.iter().filter(|i| i.fill == [0.0; 4] && i.border[3] > 0.0 && i.params[1] == KIND_RECT)
+        rt.instances.iter().filter(|i| i.fill == [0.0; 4] && i.border[3] > 0.0 && i.kind() == Some(crate::render::Kind::Rect))
             .map(|i| (i.rect, i.border, i.radii[0])).collect()
     };
     assert!(rings(&rt).is_empty());
@@ -409,7 +409,7 @@ fn a_focused_link_draws_no_default_ring_and_is_what_tx_focused_names() {
     press(&mut rt, Key::Tab);
     let link = rt.elements().into_iter().find(|e| e.focused).unwrap();
     assert_eq!(link.key.as_deref(), Some("docs"));
-    let rings = rt.instances.iter().filter(|i| i.fill == [0.0; 4] && i.border[3] > 0.0 && i.params[1] == KIND_RECT).count();
+    let rings = rt.instances.iter().filter(|i| i.fill == [0.0; 4] && i.border[3] > 0.0 && i.kind() == Some(crate::render::Kind::Rect)).count();
     assert_eq!(rings, 0, "the link's own look shows its focus, not a ring round the paragraph");
     assert_eq!(rt.state.seen, [None], "Tab with nothing focused");
     press(&mut rt, Key::Text("x".into()));

@@ -6,7 +6,6 @@
 use std::borrow::Cow;
 
 use super::*;
-use crate::render::KIND_RECT;
 use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, WheelEvent, col, el, text};
 
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
@@ -32,7 +31,7 @@ fn rect_quad_y<S: 'static>(rt: &Runtime<S>, key: &str, scale: f32) -> f32 {
         .iter()
         .find(|q| {
             let [a, b, c, d] = q.rect;
-            q.params[1] == KIND_RECT
+            q.kind() == Some(crate::render::Kind::Rect)
                 && ((a + c * 0.5) - (x + w * 0.5)).abs() < 2.0
                 && ((b + d * 0.5) - (y + h * 0.5)).abs() < 2.0
         })

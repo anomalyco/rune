@@ -298,7 +298,7 @@ fn span_y_of_tracks_descendant_across_relayout_and_clip_in_scroll_stays_stationa
     rt.wheel_xy(60.0, body1[1] + 8.0, -160.0, 0.0);
     for _ in 0..30 { rt.frame(1.0 / 60.0); }
     assert_eq!(rt.paint_keep_mismatches(), 0);
-    let inst = rt.instances.iter().find(|i| i.params[1] == crate::render::KIND_RECT).unwrap();
+    let inst = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect)).unwrap();
     assert!((inst.clip[0] - bg1[0] * 1.5).abs() < 1.0 && (inst.clip[2] - (bg1[0] + bg1[2]) * 1.5).abs() < 1.0);
 }
 
