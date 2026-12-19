@@ -328,6 +328,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         width_leads,
         instant_entrances,
         mount_whole,
+        modal_exempt,
         option_as_alt,
         ime_purpose,
         window_drag_cold,
@@ -412,6 +413,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.width_leads == *width_leads
         && a.instant_entrances == *instant_entrances
         && a.mount_whole == *mount_whole
+        && a.modal_exempt == *modal_exempt
         && a.option_as_alt == *option_as_alt
         && a.ime_purpose == *ime_purpose
         && a.window_drag_cold == *window_drag_cold

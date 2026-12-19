@@ -122,6 +122,11 @@ const _: () = assert!(is_sorted_roles(&LANDMARK_ROLES) && is_sorted_roles(&PRESS
     /// what is behind that dialog out without letting shadowed rear dialogs block the front one.
     #[doc(hidden)] pub outer_non_menu_blocked: Option<Box<[bool]>>,
     #[doc(hidden)] pub has_window_modal: bool,
+    /// Live nodes exempt from modal isolation (built-in frame chrome or `El::modal_exempt`, plus
+    /// their non-hidden descendants and non-modal anchored/portaled overlays), or `None` when none exist.
+    #[doc(hidden)] pub exempt: Option<Box<[bool]>>,
+    /// Ascending indices in `exempt` qualifying as hit/drag surfaces during frame-0 opacity fades.
+    #[doc(hidden)] pub exempt_surface_nodes: Vec<usize>,
     /// `TreeState::nodes_gen` when this scope was built; mismatch falls back to full scan.
     #[doc(hidden)] pub nodes_gen: u64,
 }
@@ -492,59 +497,8 @@ fn pick_top_window_modal(
     best
 }
 
-/// Builds the live-surface mask for modal `index`: itself, its descendants, transitive anchored
-/// or portaled overlays, and window captions.
-fn build_own_mask(
-    nodes: &[Node],
-    index: usize,
-    is_exiting: &impl Fn(usize) -> bool,
-    is_unmounted: &impl Fn(usize) -> bool,
-) -> Vec<bool> {
-    let mut own: Vec<bool> = nodes.iter().enumerate().map(|(i, n)| i == index || is_window_caption(nodes, n)).collect();
-    loop {
-        let mut changed = false;
-        for (i, n) in nodes.iter().enumerate() {
-            if own[i] || n.hidden() || is_exiting(i) || is_unmounted(i) { continue; }
-            let parent_inside = n.parent().is_some_and(|p| own[p]);
-            let anchor_inside = anchor_scope_key(n).is_some_and(|key| nodes.iter().enumerate()
-                .any(|(j, anchor)| anchor.key.as_deref() == Some(key) && own[j]));
-            let portal_owner_inside = n.portal_owner_path().is_some_and(|owner| nodes.iter().enumerate()
-                .any(|(j, cand)| own[j] && cand.path == owner));
-            if parent_inside || anchor_inside || portal_owner_inside { own[i] = true; changed = true; }
-        }
-        if !changed { break; }
-    }
-    own
-}
-
-/// Builds the isolated host mask for `host` excluding `own` (and window captions): `host`, its
-/// descendants not in `own`, and transitive overlays anchored or portaled inside `host` outside `own`.
-fn build_host_mask(
-    nodes: &[Node],
-    host: usize,
-    own: &[bool],
-    is_exiting: &impl Fn(usize) -> bool,
-    is_unmounted: &impl Fn(usize) -> bool,
-) -> Vec<bool> {
-    let mut mask = vec![false; nodes.len()];
-    if !own[host] && !is_window_caption(nodes, &nodes[host]) {
-        mask[host] = true;
-    }
-    loop {
-        let mut changed = false;
-        for (i, n) in nodes.iter().enumerate() {
-            if mask[i] || own[i] || n.hidden() || is_exiting(i) || is_unmounted(i) || is_window_caption(nodes, n) { continue; }
-            let parent_inside = n.parent().is_some_and(|p| mask[p]);
-            let anchor_inside = anchor_scope_key(n).is_some_and(|key| nodes.iter().enumerate()
-                .any(|(j, anchor)| anchor.key.as_deref() == Some(key) && mask[j]));
-            let portal_owner_inside = n.portal_owner_path().is_some_and(|owner| nodes.iter().enumerate()
-                .any(|(j, cand)| mask[j] && cand.path == owner));
-            if parent_inside || anchor_inside || portal_owner_inside { mask[i] = true; changed = true; }
-        }
-        if !changed { break; }
-    }
-    mask
-}
+pub(crate) use query::is_modal_exempt_surface;
+use query::{build_exempt_mask, build_host_mask, build_own_mask};
 
 fn collect_surface_nodes(nodes: &[Node], index: usize, own: &[bool]) -> Vec<usize> {
     let mut out = Vec::new();
@@ -620,11 +574,17 @@ impl ModalScope {
         };
         let window_modal = pick_top_window_modal(nodes, &all, &paint_pos, &is_exiting, &is_unmounted);
         let by_host = query::resolve_modals_by_host(nodes, &all, &paint_pos, &is_exiting, &is_unmounted);
+        let exempt = build_exempt_mask(nodes, &is_exiting, &is_unmounted);
         let mut layers = Vec::with_capacity(usize::from(window_modal.is_some()) + by_host.len());
         let (mut members, has_window_modal) = if let Some(w) = window_modal {
             let own = build_own_mask(nodes, w, &is_exiting, &is_unmounted);
             let surface_nodes = collect_surface_nodes(nodes, w, &own);
-            let members = own.clone();
+            let mut members = own.clone();
+            if let Some(ex) = exempt.as_deref() {
+                for (slot, &keep) in members.iter_mut().zip(ex.iter()) {
+                    if keep { *slot = true; }
+                }
+            }
             layers.push(ActiveModal {
                 index: w,
                 host: None,
@@ -641,7 +601,7 @@ impl ModalScope {
         for (h, m) in by_host {
             if !members[h] || !members[m] { continue; }
             let own = build_own_mask(nodes, m, &is_exiting, &is_unmounted);
-            let host_nodes = build_host_mask(nodes, h, &own, &is_exiting, &is_unmounted);
+            let host_nodes = build_host_mask(nodes, h, &own, exempt.as_deref(), &is_exiting, &is_unmounted);
             let surface_nodes = collect_surface_nodes(nodes, m, &own);
             let host_surface_nodes = collect_host_surface_nodes(nodes, h, &host_nodes);
             for (slot, &blocked) in members.iter_mut().zip(host_nodes.iter()) {
@@ -661,15 +621,21 @@ impl ModalScope {
             nodes,
             &all,
             &layers,
+            exempt.as_deref(),
             &paint_pos,
             &is_exiting,
             &is_unmounted,
         );
+        let exempt_surface_nodes = exempt.as_deref().map_or_else(Vec::new, |ex| {
+            nodes.iter().enumerate().filter_map(|(j, n)| (ex[j] && is_modal_exempt_surface(n)).then_some(j)).collect()
+        });
         Some(Self {
             layers,
             members: members.into_boxed_slice(),
             outer_non_menu_blocked,
             has_window_modal,
+            exempt: exempt.map(Vec::into_boxed_slice),
+            exempt_surface_nodes,
             nodes_gen,
         })
     }

@@ -52,6 +52,92 @@ use super::*;
     by_host
 }
 
+/// Closes `mask` over live, non-hidden descendants and transitive anchored or portaled overlays.
+fn close_modal_mask(
+    nodes: &[Node],
+    mask: &mut [bool],
+    is_exiting: &impl Fn(usize) -> bool,
+    is_unmounted: &impl Fn(usize) -> bool,
+    skip: impl Fn(usize, &Node) -> bool,
+) {
+    loop {
+        let mut changed = false;
+        for (i, n) in nodes.iter().enumerate() {
+            if mask[i] || n.hidden() || is_exiting(i) || is_unmounted(i) || skip(i, n) { continue; }
+            let parent_inside = n.parent().is_some_and(|p| mask[p]);
+            let anchor_inside = anchor_scope_key(n).is_some_and(|key| nodes.iter().enumerate()
+                .any(|(j, anchor)| anchor.key.as_deref() == Some(key) && mask[j]));
+            let portal_owner_inside = n.portal_owner_path().is_some_and(|owner| nodes.iter().enumerate()
+                .any(|(j, cand)| mask[j] && cand.path == owner));
+            if parent_inside || anchor_inside || portal_owner_inside { mask[i] = true; changed = true; }
+        }
+        if !changed { break; }
+    }
+}
+
+/// Builds the exempt-chrome mask for built-in window captions and `El::modal_exempt(true)` nodes,
+/// their descendants, and transitive non-modal anchored/portaled overlays.
+pub(super) fn build_exempt_mask(
+    nodes: &[Node],
+    is_exiting: &impl Fn(usize) -> bool,
+    is_unmounted: &impl Fn(usize) -> bool,
+) -> Option<Vec<bool>> {
+    let is_root = |i: usize, n: &Node| {
+        !n.hidden() && !is_exiting(i) && !is_unmounted(i) && (n.modal_exempt() || is_window_caption(nodes, n))
+    };
+    if !nodes.iter().enumerate().any(|(i, n)| is_root(i, n)) { return None; }
+    let mut exempt: Vec<bool> = nodes.iter().enumerate().map(|(i, n)| is_root(i, n)).collect();
+    close_modal_mask(nodes, &mut exempt, is_exiting, is_unmounted, |_, n| {
+        n.handlers.get().is_some_and(|h| h.modal.is_some())
+    });
+    Some(exempt)
+}
+
+/// Builds the live-surface mask for modal `index`: itself, its descendants, and transitive anchored
+/// or portaled overlays (excluding `El::modal_exempt` chrome and built-in window captions so Tab
+/// trapping and initial modal focus stay inside the modal).
+pub(super) fn build_own_mask(
+    nodes: &[Node],
+    index: usize,
+    is_exiting: &impl Fn(usize) -> bool,
+    is_unmounted: &impl Fn(usize) -> bool,
+) -> Vec<bool> {
+    let mut own = vec![false; nodes.len()];
+    own[index] = true;
+    close_modal_mask(nodes, &mut own, is_exiting, is_unmounted, |_, _| false);
+    own
+}
+
+/// Builds the isolated host mask for `host` excluding `own` and `exempt`: `host`, its descendants
+/// not in `own`/`exempt`, and transitive overlays anchored or portaled inside `host` outside them.
+pub(super) fn build_host_mask(
+    nodes: &[Node],
+    host: usize,
+    own: &[bool],
+    exempt: Option<&[bool]>,
+    is_exiting: &impl Fn(usize) -> bool,
+    is_unmounted: &impl Fn(usize) -> bool,
+) -> Vec<bool> {
+    let is_exempt = |i: usize| exempt.is_some_and(|e| e[i]);
+    let mut mask = vec![false; nodes.len()];
+    if !own[host] && !is_exempt(host) {
+        mask[host] = true;
+    }
+    close_modal_mask(nodes, &mut mask, is_exiting, is_unmounted, |i, _| own[i] || is_exempt(i));
+    mask
+}
+
+/// Whether an exempt node qualifies as an interactive/hit/drag surface for frame-0 occlusion tests
+/// (omitting bare full-window wrappers such as `rune-frame-edges`).
+pub(crate) fn is_modal_exempt_surface(n: &Node) -> bool {
+    n.above.is_some()
+        || n.is_portal_surface()
+        || n.vis_flags.hit()
+        || n.handlers.get().is_some_and(crate::el::Handlers::takes_hit)
+        || n.focus.get().is_some_and(|f| f.enabled)
+        || n.window_drag() != crate::el::WindowDrag::None
+}
+
 /// Nodes blocked by the topmost active non-menu modal scope beneath an open menu modal
 /// (e.g. the frontmost dialog under an open menu), or `None` when no menu modal sits over a
 /// non-menu modal.
@@ -59,6 +145,7 @@ use super::*;
     nodes: &[Node],
     all: &[(usize, Option<usize>)],
     layers: &[ActiveModal],
+    exempt: Option<&[bool]>,
     paint_pos: &impl Fn(usize) -> usize,
     is_exiting: &impl Fn(usize) -> bool,
     is_unmounted: &impl Fn(usize) -> bool,
@@ -78,14 +165,20 @@ use super::*;
         is_exiting,
         is_unmounted,
     ) {
-        build_own_mask(nodes, w, is_exiting, is_unmounted)
+        let mut m = build_own_mask(nodes, w, is_exiting, is_unmounted);
+        if let Some(ex) = exempt {
+            for (slot, &keep) in m.iter_mut().zip(ex.iter()) {
+                if keep { *slot = true; }
+            }
+        }
+        m
     } else {
         vec![true; nodes.len()]
     };
     for (h, m) in resolve_modals_by_host(nodes, &non_menu, paint_pos, is_exiting, is_unmounted) {
         if !nm_members[h] || !nm_members[m] { continue; }
         let own = build_own_mask(nodes, m, is_exiting, is_unmounted);
-        let host_nodes = build_host_mask(nodes, h, &own, is_exiting, is_unmounted);
+        let host_nodes = build_host_mask(nodes, h, &own, exempt, is_exiting, is_unmounted);
         for (slot, &blocked) in nm_members.iter_mut().zip(host_nodes.iter()) {
             if blocked { *slot = false; }
         }
@@ -108,6 +201,19 @@ impl focus_machine::KeyboardState {
         self.modal_scope
             .as_ref()
             .is_some_and(|m| m.has_window_modal)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn has_modal_exempt(&self) -> bool {
+        self.modal_scope.as_ref().is_some_and(|m| m.exempt.is_some())
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn is_modal_exempt(&self, i: usize) -> bool {
+        self.modal_scope
+            .as_ref()
+            .and_then(|m| m.exempt.as_deref())
+            .is_some_and(|e| e.get(i).copied().unwrap_or(false))
     }
 
     #[inline]
@@ -195,6 +301,16 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn has_window_modal(&self) -> bool {
         self.kbd.has_window_modal()
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn has_modal_exempt(&self) -> bool {
+        self.kbd.has_modal_exempt()
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn is_modal_exempt(&self, i: usize) -> bool {
+        self.kbd.is_modal_exempt(i)
     }
 
     #[inline]

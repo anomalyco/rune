@@ -607,3 +607,269 @@ fn scoped_modal_returning_focus_to_nothing_does_not_leak_to_behind_controls() {
     }
     assert!(!rt.has_focus(), "scoped modal returning focus to nothing must stay unfocused across commits");
 }
+
+fn probe_titlebar_drag<S: 'static>(
+    rt: &mut Runtime<S>,
+    x: f32,
+    y: f32,
+) -> Option<crate::runtime::TitlebarAction> {
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    let mut action = rt.take_titlebar_action();
+    if action.is_none() {
+        rt.pointer_move(x + 10.0, y);
+        action = rt.take_titlebar_action();
+    }
+    rt.pointer_up(x, y);
+    rt.frame(1.0);
+    action
+}
+
+#[test]
+fn modal_exempt_keeps_chrome_live_for_pointer_drag_resize_and_a11y() {
+    use crate::{Cursor, ResizeEdge, row};
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
+        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136, "Node must remain 136 bytes");
+    }
+    assert!(el().modal_exempt(false).cold.is_empty(), "modal_exempt(false) must not allocate ElCold");
+    assert!(!el().modal_exempt(true).cold.is_empty());
+
+    struct S {
+        open: bool,
+        exempt: bool,
+        close_clicks: usize,
+        inert_clicks: usize,
+        bg_clicks: usize,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = el()
+            .size(600.0, 400.0)
+            .child(el().key("plain-bar").absolute(0.0, 40.0).size(600.0, 32.0).window_drag())
+            .child(
+                el().key("bg-btn")
+                    .absolute(20.0, 80.0)
+                    .size(100.0, 32.0)
+                    .role("button")
+                    .label("Background")
+                    .on_press(|s: &mut S| s.bg_clicks += 1),
+            );
+        if s.open {
+            root = root.child(
+                col()
+                    .key("dlg")
+                    .absolute(150.0, 140.0)
+                    .size(300.0, 160.0)
+                    .role("dialog")
+                    .label("Confirm")
+                    .modal(true, |s: &mut S| s.open = false)
+                    .child(button("dlg-btn")),
+            );
+        }
+        let chrome = row()
+            .key("chrome-bar")
+            .absolute(0.0, 0.0)
+            .size(600.0, 32.0)
+            .window_drag()
+            .preserve_focus_on_press(true)
+            .modal_exempt(s.exempt)
+            .child(el().key("resize-n").size(20.0, 32.0).window_resize(ResizeEdge::North))
+            .child(el().grow(1.0).h_full())
+            .child(el().key("nodrag-gap").size(40.0, 32.0).no_window_drag())
+            .child(
+                el().key("inert-btn")
+                    .size(40.0, 32.0)
+                    .role("button")
+                    .label("Inert")
+                    .inert()
+                    .on_press(|s: &mut S| s.inert_clicks += 1),
+            )
+            .child(
+                el().key("exempt-close")
+                    .size(80.0, 32.0)
+                    .role("button")
+                    .label("Close")
+                    .cursor(Cursor::Pointer)
+                    .focusable(false)
+                    .no_window_drag()
+                    .on_press(|s: &mut S| s.close_clicks += 1),
+            );
+        root.child(chrome)
+    }
+
+    let mut rt = Runtime::new(
+        S { open: true, exempt: true, close_clicks: 0, inert_clicks: 0, bg_clicks: 0 },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(0.0);
+
+    // Exempt button stays hoverable, clickable, and does not dismiss the modal.
+    rt.pointer_move(560.0, 16.0);
+    assert_eq!(rt.cursor(), Cursor::Pointer);
+    click(&mut rt, "exempt-close");
+    assert_eq!(rt.state.close_clicks, 1);
+    assert!(rt.state.open, "clicking modal_exempt control must not dismiss modal");
+
+    // Exempt drag band drags the window; no_window_drag descendant does not; neither dismisses.
+    assert_eq!(
+        probe_titlebar_drag(&mut rt, 200.0, 16.0),
+        Some(crate::runtime::TitlebarAction::Drag),
+    );
+    assert!(rt.state.open, "dragging modal_exempt titlebar must not dismiss modal");
+    assert_eq!(probe_titlebar_drag(&mut rt, 460.0, 16.0), None);
+    assert!(rt.state.open, "pressing no_window_drag inside modal_exempt must not dismiss modal");
+
+    // Exempt resize strip stays live while the modal is open.
+    rt.pointer_move(10.0, 16.0);
+    assert_eq!(rt.cursor(), Cursor::ResizeNs);
+    rt.pointer_down(10.0, 16.0);
+    assert_eq!(rt.take_resize_action(), Some(ResizeEdge::North));
+    rt.pointer_up(10.0, 16.0);
+    rt.frame(1.0);
+    assert!(rt.state.open, "resizing from modal_exempt edge must not dismiss modal");
+
+    // Inert descendant inside modal_exempt remains blocked.
+    let inert_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("inert-btn")).unwrap();
+    assert!(!rt.core().allowed(inert_idx));
+    assert_eq!(rt.state.inert_clicks, 0);
+
+    // On Windows, WM_NCHITTEST drag queries keep only exempt bare drag regions alive.
+    #[cfg(target_os = "windows")]
+    {
+        use crate::runtime::input::titlebar::DragHitKind;
+        assert!(!rt.core().window_drag_hits().is_empty());
+        assert_eq!(rt.core().window_drag_hit_at(200.0, 16.0), DragHitKind::Caption { double_click: true });
+        assert_eq!(rt.core().window_drag_hit_at(460.0, 16.0), DragHitKind::Client);
+        assert_eq!(rt.core().window_drag_hit_at(560.0, 16.0), DragHitKind::Client);
+        assert_eq!(rt.core().window_drag_hit_at(200.0, 56.0), DragHitKind::Client);
+    }
+
+    // Accessibility tree, web mirror, and assistive actions stay live for exempt chrome only.
+    let tree = rt.accessibility_json();
+    assert!(find_a11y(&tree, "exempt-close").is_some(), "exempt control stays in a11y tree: {tree}");
+    assert!(find_a11y(&tree, "bg-btn").is_none(), "background control stays hidden: {tree}");
+    assert!(web_a11y_has_key(&rt, "exempt-close"));
+    assert!(!web_a11y_has_key(&rt, "bg-btn"));
+    assert!(rt.accessibility_action("exempt-close", crate::rune_a11y::Action::Click, None));
+    rt.frame(0.016);
+    assert_eq!(rt.state.close_clicks, 2);
+    assert!(rt.state.open);
+    assert!(!rt.accessibility_action("bg-btn", crate::rune_a11y::Action::Click, None));
+    assert_eq!(rt.state.bg_clicks, 0);
+
+    // Toggling modal_exempt(false) while open invalidates a11y and restores modal isolation.
+    rt.update(|s, _| s.exempt = false);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    #[cfg(target_os = "windows")]
+    assert!(rt.core().window_drag_hits().is_empty(), "non-exempt bar must clear win32 drag hits");
+    let tree_off = rt.accessibility_json();
+    assert!(find_a11y(&tree_off, "exempt-close").is_none(), "clearing modal_exempt hides control: {tree_off}");
+    assert!(!rt.accessibility_action("exempt-close", crate::rune_a11y::Action::Click, None));
+
+    // Clicking a non-exempt drag bar or button is blocked and dismisses the modal.
+    rt.update(|s, _| s.exempt = true);
+    rt.frame(0.0);
+    assert_eq!(probe_titlebar_drag(&mut rt, 200.0, 56.0), None);
+    assert!(!rt.state.open, "pressing non-exempt drag bar dismisses click-outside modal");
+    rt.update(|s, _| s.open = true);
+    rt.frame(0.0);
+    click(&mut rt, "bg-btn");
+    assert_eq!(rt.state.bg_clicks, 0);
+    assert!(!rt.state.open, "pressing background button dismisses click-outside modal");
+}
+
+#[test]
+fn modal_exempt_keeps_initial_focus_and_tab_trapped_in_modal_and_works_when_scoped() {
+    #[derive(Default)]
+    struct S {
+        open: bool,
+        scoped: bool,
+        chrome_clicks: usize,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut host = col()
+            .key("host")
+            .size(400.0, 300.0)
+            .child(
+                col()
+                    .key("chrome")
+                    .modal_exempt(true)
+                    .child(
+                        button("chrome-auto")
+                            .autofocus()
+                            .on_press(|s: &mut S| s.chrome_clicks += 1),
+                    ),
+            )
+            .child(button("host-behind"));
+        if s.open {
+            let mut dlg = col()
+                .key("dlg")
+                .size(200.0, 120.0)
+                .role("dialog")
+                .label("Dialog")
+                .modal(true, |s: &mut S| s.open = false)
+                .child(button("dlg-a"))
+                .child(button("dlg-b"));
+            if s.scoped {
+                dlg = dlg.modal_scope("host");
+            }
+            host = host.child(dlg);
+        }
+        col().w_full().h_full().child(host)
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.set_tab_visits_controls(true);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("chrome-auto", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("chrome-auto"));
+
+    // Opening a whole-window modal moves initial focus into the modal despite earlier autofocus.
+    rt.update(|s, _| s.open = true);
+    rt.frame(0.016);
+    assert_eq!(focused_key(&rt).as_deref(), Some("dlg-a"));
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("dlg-b"));
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("dlg-a"));
+    shift_tab(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("dlg-b"));
+
+    // Clicking the exempt button fires it without dismissing, and Tab returns strictly to the modal.
+    click(&mut rt, "chrome-auto");
+    assert_eq!(rt.state.chrome_clicks, 1);
+    assert!(rt.state.open);
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("dlg-a"));
+
+    // Closing restores focus to the exempt opener.
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.open);
+    assert_eq!(focused_key(&rt).as_deref(), Some("chrome-auto"));
+
+    // Scoped modal inside `host`: exempt chrome stays live and a11y-visible; Tab stays trapped.
+    rt.update(|s, _| {
+        s.scoped = true;
+        s.open = true;
+    });
+    rt.frame(0.016);
+    rt.frame(0.016);
+    assert_eq!(focused_key(&rt).as_deref(), Some("dlg-a"));
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("dlg-b"));
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("dlg-a"));
+    let tree = rt.accessibility_json();
+    assert!(find_a11y(&tree, "chrome-auto").is_some());
+    assert!(find_a11y(&tree, "host-behind").is_none());
+    click(&mut rt, "chrome-auto");
+    assert_eq!(rt.state.chrome_clicks, 2);
+    assert!(rt.state.open);
+}

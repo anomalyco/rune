@@ -361,14 +361,15 @@ impl RuntimeCore {
     /// selectable text, `.no_window_drag()` elements, overlays and tooltips in `HTCLIENT`.
     #[cfg(target_os = "windows")]
     #[doc(hidden)] pub fn window_drag_hits(&self) -> Vec<DragHit> {
-        if self.has_window_modal() { return Vec::new(); }
+        let exempt_only = self.has_window_modal();
+        if exempt_only && !self.has_modal_exempt() { return Vec::new(); }
         let help = self.hit.help_hits();
         let init = ([f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY], None::<usize>, help.len(), Vec::new());
         let (_, _, _, out) = self.visit_window_drag_source_hits(
             init,
             |(bounds, min_idx, _, _), idx, id, r| {
                 let Some(&i) = self.tree.node_index.get(&id) else { return };
-                if self.subtree_exiting(i) || !self.allowed(i) || !self.win32_bare_drag_region(i) { return; }
+                if self.subtree_exiting(i) || !self.allowed(i) || !self.win32_bare_drag_region(i) || (exempt_only && !self.is_modal_exempt(i)) { return; }
                 let rect = self.to_window(self.hit_screen_rect(id, r));
                 if rect[2] <= rect[0] || rect[3] <= rect[1] { return; }
                 min_idx.get_or_insert(idx);
@@ -393,7 +394,7 @@ impl RuntimeCore {
                 if self.subtree_exiting(i) || !self.allowed(i) { return; }
                 let rect = self.to_window(self.hit_screen_rect(id, r));
                 if rect[2] <= rect[0] || rect[3] <= rect[1] || !overlaps(rect) { return; }
-                let drag = self.win32_bare_drag_region(i);
+                let drag = self.win32_bare_drag_region(i) && (!exempt_only || self.is_modal_exempt(i));
                 let double_click = drag && self.tree.nodes[i].window_drag().allows_double_click();
                 out.push(DragHit { rect, drag, double_click });
             },

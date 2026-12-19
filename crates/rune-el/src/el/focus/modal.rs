@@ -237,4 +237,22 @@ impl El {
         }
         self.set_modal_scope_inner(host.into())
     }
+    /// Keeps this element, its descendants, and non-modal overlays anchored to or portaled from it
+    /// live outside active modal isolation (default `false`), for custom window chrome such as
+    /// titlebar drag bands and caption buttons.
+    ///
+    /// Exempt subtrees stay reachable for pointer events, hover, cursor resolution, window drag
+    /// and resize (including [`El::window_drag`], [`El::window_drag_only`], and
+    /// [`El::window_resize`], while respecting [`El::no_window_drag`] and [`El::inert`]), and
+    /// accessibility across whole-window and scoped modals without dismissing those modals. `Tab`
+    /// cycling and initial modal focus stay trapped inside the modal and exclude exempt chrome.
+    ///
+    /// Paint and hit order remain governed by the element tree: place exempt chrome above any
+    /// modal scrim so it receives hits in front of the scrim.
+    pub fn modal_exempt(mut self, exempt: bool) -> Self {
+        if exempt || self.cold.modal_exempt {
+            self.cold_mut().modal_exempt = exempt;
+        }
+        self
+    }
 }

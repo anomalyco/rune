@@ -48,7 +48,7 @@ use crate::window::surface::Win;
             crate::platform::win32::dark_mode::set_menu_theme(mode);
         }
         crate::platform::win32::drop_target::set_feedback(&l.window, rt.drop_feedback());
-        let no_drag = l.window.fullscreen().is_some() || rt.has_window_modal();
+        let no_drag = l.window.fullscreen().is_some() || (rt.has_window_modal() && !rt.has_modal_exempt());
         if l.native.drag_sync.needs_update(
             rt.commit_generation(),
             rt.drag_hit_gen(),
