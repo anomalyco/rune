@@ -571,3 +571,206 @@ fn build_parked_subtree_preserves_cold_and_rare_rc_when_live_empty_and_detaches_
             .is_some_and(|r| r.live.iter().all(|b| b.seen.is_some()))
     );
 }
+
+#[test]
+fn tx_cold_scroll_affects_path_matches_target_and_fails_closed() {
+    use crate::{ScrollAnchor, Tx};
+
+    type Ask = fn(&mut Tx);
+    let affects = |path: &str, apply: Ask| {
+        let mut tx = Tx::default();
+        apply(&mut tx);
+        tx.cold().is_some_and(|c| c.scroll_affects_path(path))
+    };
+
+    let target = "root/session/scroll-ses_123";
+    assert!(!affects(target, |tx| tx.set_title("no-scroll")));
+    let unrelated: [(&str, Ask); 12] = [
+        ("scroll_to_y", |tx| tx.scroll_to_y("sidebar-scroll", 40.0)),
+        ("scroll_to_x", |tx| tx.scroll_to_x("tab-strip", 40.0)),
+        ("scroll_to", |tx| tx.scroll_to("sidebar-scroll", 0.0, 40.0)),
+        ("scroll_to_bottom", |tx| tx.scroll_to_bottom("sidebar-scroll")),
+        ("scroll_page", |tx| tx.scroll_page("sidebar-scroll", 1)),
+        ("fling", |tx| tx.fling("sidebar-scroll", [0.0, -400.0])),
+        ("stop_scroll", |tx| tx.stop_scroll("sidebar-scroll")),
+        ("release_stick_bottom", |tx| tx.release_stick_bottom("sidebar-scroll")),
+        ("suffix_collision_tail", |tx| tx.scroll_to_y("scroll-ses_123-other", 10.0)),
+        ("suffix_collision_head", |tx| tx.scroll_to_y("other-scroll-ses_123", 10.0)),
+        ("scoped_into_view", |tx| tx.scroll_into_view_in("tab-strip", "tab-0")),
+        ("scoped_center", |tx| tx.scroll_center_in("sidebar-scroll", "side-0")),
+    ];
+    for (name, ask) in unrelated {
+        assert!(!affects(target, ask), "{name} should not affect {target}");
+    }
+    assert!(!affects("root/pane-a/scroll", |tx| tx.scroll_to_y("pane-b/scroll", 10.0)));
+    assert!(!affects("root/pane-a/scroll", |tx| tx.scroll_to_y("pane-b/scroll/child", 10.0)));
+    assert!(!affects("root/#0", |tx| tx.scroll_to_y("root/sidebar", 10.0)));
+
+    let affecting: [(&str, Ask); 18] = [
+        ("key_y", |tx| tx.scroll_to_y("scroll-ses_123", 0.0)),
+        ("keyed_suffix_y", |tx| tx.scroll_to_y("session/scroll-ses_123", 10.0)),
+        ("full_path_y", |tx| tx.scroll_to_y("root/session/scroll-ses_123", 10.0)),
+        ("descendant_keyed", |tx| tx.scroll_to_y("scroll-ses_123/rows/r-1", 10.0)),
+        ("descendant_full", |tx| tx.scroll_to_y("root/session/scroll-ses_123/rows/r-1", 10.0)),
+        ("scroll_to_bottom", |tx| tx.scroll_to_bottom("scroll-ses_123")),
+        ("scroll_page", |tx| tx.scroll_page("scroll-ses_123", 1)),
+        ("fling", |tx| tx.fling("scroll-ses_123", [0.0, -400.0])),
+        ("stop_scroll", |tx| tx.stop_scroll("scroll-ses_123")),
+        ("release_stick_bottom", |tx| tx.release_stick_bottom("scroll-ses_123")),
+        ("scoped_ancestor", |tx| tx.scroll_into_view_in("session", "r-1")),
+        ("scoped_self", |tx| tx.scroll_into_view_in("scroll-ses_123", "r-1")),
+        ("unscoped_into_view", |tx| tx.scroll_into_view("tab-0")),
+        ("unscoped_center", |tx| tx.scroll_center("tab-0")),
+        ("scroll_key_to", |tx| tx.scroll_key_to("side-0", 0.0)),
+        ("scroll_key_center_at", |tx| tx.scroll_key_center_at("side-0", 0.0)),
+        ("scroll_to_anchor", |tx| tx.scroll_to_anchor(ScrollAnchor::new("side-0", 0.0))),
+        ("empty_selector", |tx| tx.scroll_to_y("", 0.0)),
+    ];
+    for (name, ask) in affecting {
+        assert!(affects(target, ask), "{name} must affect {target}");
+    }
+    assert!(affects("root/session/#0/scroll-ses_123", |tx| tx.scroll_to_y("session/scroll-ses_123", 10.0)));
+    assert!(affects("root/#!a%2Fb", |tx| tx.scroll_to_y("a/b", 10.0)));
+    assert!(affects("root/#0", |tx| tx.scroll_to_y("root/#0/child", 10.0)));
+    assert!(affects("", |tx| tx.scroll_to_y("sidebar-scroll", 10.0)));
+    assert!(affects("", |tx| tx.scroll_into_view_in("sidebar-scroll", "side-0")));
+}
+
+#[test]
+fn parked_virtual_window_reuses_on_unrelated_scroll_and_blocks_on_target_or_unscoped_reveal() {
+    use std::borrow::Cow;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use crate::{GrowthSpec, ScrollSpec, TextStyle, Tx};
+
+    struct State {
+        use_region: bool,
+        tab: u8,
+        builds: Rc<Cell<usize>>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let sidebar = col()
+            .key("sidebar-scroll")
+            .w_full()
+            .h(60.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..20).map(|i| {
+                text(format!("Side {i}"))
+                    .key(format!("side-{i}"))
+                    .h(28.0)
+                    .font(TextStyle::new(12.0, 400.0))
+            }));
+        let tabs = col()
+            .key("tab-strip")
+            .w_full()
+            .h(32.0)
+            .scroll_x()
+            .child(row().gap(6.0).children((0..12).map(|i| {
+                text(format!("Tab {i}"))
+                    .key(format!("tab-btn-{i}"))
+                    .padding(4.0)
+                    .font(TextStyle::new(12.0, 400.0))
+            })));
+        let body = if s.tab == 0 {
+            let build_pane = || {
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        col()
+                            .key("rows")
+                            .w_full()
+                            .growth(GrowthSpec::default())
+                            .virtual_rows(
+                                60,
+                                28.0,
+                                |_: &State, i| Cow::Owned(format!("r-{i}")),
+                                |st: &State, i| {
+                                    st.builds.set(st.builds.get() + 1);
+                                    row().w_full().h(28.0).padding(4.0).child(
+                                        text(format!("Row {i}"))
+                                            .font(TextStyle::new(12.0, 400.0))
+                                            .key("lbl"),
+                                    )
+                                },
+                            ),
+                    )
+            };
+            if s.use_region {
+                crate::memo::region("vtab-0", build_pane)
+            } else {
+                build_pane().key("vtab-0")
+            }
+        } else {
+            col().key("other-tab").w_full().grow(1.0).child(text("Other").key("o"))
+        };
+        col().key("root").w_full().h_full().children([sidebar, tabs, body])
+    }
+
+    let settle = |rt: &mut Runtime<State>| {
+        rt.frame(0.0);
+        for _ in 0..80 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+    };
+
+    let run = |label: &str, expect_reuse: bool, apply: fn(&mut Tx)| {
+        let builds_m = Rc::new(Cell::new(0usize));
+        let mut rt_m = Runtime::new(
+            State { use_region: true, tab: 0, builds: Rc::clone(&builds_m) },
+            view,
+            (420.0, 320.0),
+            Env::new(true, 1.0),
+        );
+        let mut rt_f = Runtime::new(
+            State { use_region: false, tab: 0, builds: Rc::new(Cell::new(0)) },
+            view,
+            (420.0, 320.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt_m);
+        settle(&mut rt_f);
+        for rt in [&mut rt_m, &mut rt_f] {
+            rt.update(|s, tx| {
+                tx.instant();
+                s.tab = 1;
+            });
+            settle(rt);
+        }
+        assert_eq!(rt_m.commit.memo_reuse.parked.len(), 1, "{label}: vtab-0 must park");
+        let splices_before = rt_m.commit.memo_reuse.parked.splice_count();
+        builds_m.set(0);
+        for rt in [&mut rt_m, &mut rt_f] {
+            rt.update(|s, tx| {
+                tx.instant();
+                apply(tx);
+                s.tab = 0;
+            });
+            settle(rt);
+        }
+        assert_same_tree(&rt_m, &rt_f, label);
+        let spliced = rt_m.commit.memo_reuse.parked.splice_count() > splices_before;
+        if expect_reuse {
+            assert!(spliced, "{label}: unrelated scroll must allow warm parked splice");
+            assert_eq!(builds_m.get(), 0, "{label}: warm splice must skip row builds");
+        } else {
+            assert!(!spliced, "{label}: matching or unscoped scroll must block warm parked splice");
+            assert!(builds_m.get() > 0, "{label}: blocked splice must rebuild rows");
+        }
+    };
+
+    run("unrelated-scroll-y", true, |tx| tx.scroll_to_y("sidebar-scroll", 40.0));
+    run("unrelated-scroll-x", true, |tx| tx.scroll_to_x("tab-strip", 40.0));
+    run("unrelated-scoped-reveal", true, |tx| tx.scroll_into_view_in("sidebar-scroll", "side-12"));
+    run("target-scrollport-y", false, |tx| tx.scroll_to_y("vtab-0", 0.0));
+    run("target-list-key-y", false, |tx| tx.scroll_to_y("rows", 120.0));
+    run("target-scoped-reveal", false, |tx| tx.scroll_into_view_in("vtab-0", "r-40"));
+    run("unscoped-reveal", false, |tx| tx.scroll_into_view("side-12"));
+    run("unscoped-key-anchor", false, |tx| tx.scroll_key_to("side-12", 0.0));
+}
