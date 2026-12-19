@@ -40,6 +40,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use self::host::{
     api_level, promote_app_context, promote_live_activity, refresh_channels, resolve_vm,
+    should_skip_launch_intent,
 };
 use self::jni::{JavaVM, LocalRef, jobject, jvalue, with_env, with_env_void};
 use self::notify::{post_with_env, read_activity_launch_intent, read_and_consume_intent};
@@ -68,6 +69,7 @@ static REQUESTED_FLAG: AtomicBool = AtomicBool::new(false);
 static CHANNELS_DIRTY: AtomicBool = AtomicBool::new(true);
 static FOCUS_OVERRIDE: AtomicI8 = AtomicI8::new(-1); // -1 = query OS, 0 = false, 1 = true
 static TAP_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
+static HOOKS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 struct HostRefs {
     app_context: jobject,
@@ -321,14 +323,44 @@ pub(super) fn remove(ids: &[&str]) {
     }
 }
 
+/// Installs `rune-notify`'s Android forwarding hooks in `rune-core` once so `RuneActivity` and
+/// `RuneView` route permission results and tap intents here automatically, then drains any taps
+/// buffered before registration outside any lock.
+pub(super) fn ensure_host_hooks() {
+    if HOOKS_REGISTERED.load(Ordering::Acquire) {
+        return;
+    }
+    rune_core::android_jni::register_notify_hooks(rune_core::android_jni::AndroidNotifyHooks {
+        on_request_permissions_result: self::requests::on_request_permissions_result,
+        on_tap: handle_pending_tap,
+    });
+    HOOKS_REGISTERED.store(true, Ordering::Release);
+}
+
+fn handle_pending_tap(tap: rune_core::android_jni::PendingAndroidNotifyTap) -> bool {
+    let input = IntentTapInput {
+        recreated: false,
+        flags: tap.flags,
+        payload: tap.payload.as_deref(),
+        fallback_id: tap.fallback_id.as_deref(),
+        action: tap.action.as_deref(),
+        nonce: tap.nonce.as_deref(),
+    };
+    android_format::extract_tap(input).is_some_and(deliver_or_buffer)
+}
+
 pub(super) fn prepare() {
     let Some(vm) = resolve_vm() else {
         return;
     };
+    let skip_launch = should_skip_launch_intent();
     // SAFETY: `vm` is live for the process lifetime.
     let parsed = unsafe {
         with_env(vm, |env| {
             refresh_channels(env);
+            if skip_launch {
+                return None;
+            }
             let act = promote_live_activity(env)?;
             read_activity_launch_intent(env, &act)
         })
@@ -345,6 +377,9 @@ pub(super) fn inspect_launch_intent() {
     let Some(vm) = resolve_vm() else {
         return;
     };
+    if should_skip_launch_intent() {
+        return;
+    }
     // SAFETY: `vm` is live for the process lifetime.
     let parsed = unsafe {
         with_env(vm, |env| {

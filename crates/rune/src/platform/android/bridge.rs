@@ -76,6 +76,9 @@ pub(super) fn jni_guard<R>(fallback: R, body: impl FnOnce() -> R) -> R {
 
 pub(super) fn set_java_vm(vm: *mut JavaVM) {
     JAVA_VM.store(vm, Ordering::Release);
+    // SAFETY: `set_java_vm` is called strictly from `JNI_OnLoad` with the valid, process-live
+    // `JavaVM*` supplied by ART, which stays live for the lifetime of the process.
+    unsafe { rune_core::android_jni::set_notify_vm(vm.cast()) };
 }
 
 /// Runs `f` with a `JNIEnv*` attached to the current thread, caching daemon attachment per
