@@ -28,7 +28,7 @@ use crate::types;
 use policy::{
     FramePermitState, PresentSync, SwapchainResizeKey, WaitableHandle, build_default_config,
     build_surface_capabilities, build_swapchain_desc1, classify_present_error,
-    effective_dirty_rects, present_sync_and_flags, select_swap_effect,
+    effective_dirty_rects, present_increments_count, present_sync_and_flags, select_swap_effect,
     validate_surface_format_and_color_space,
 };
 pub(crate) use policy::{
@@ -251,6 +251,14 @@ impl Dx12Surface {
         self
     }
 
+    /// Returns `true` (and clears the flag) if a prior `present()` attempt did not return `S_OK`
+    /// (for example `DXGI_STATUS_OCCLUDED`, a present error, or a failed fallback transition),
+    /// signaling optimistic `PresentCount` tracking to re-seed synchronously.
+    #[must_use]
+    pub fn take_present_count_untracked(&self) -> bool {
+        self.present_sync.take_count_untracked()
+    }
+
     /// Selects `DXGI_SWAP_EFFECT_FLIP_DISCARD` on subsequent [`Self::configure`] calls when
     /// `prefer` is `true` (for example when retained partial damage is disabled). Toggling this
     /// forces swapchain recreation because DXGI forbids changing `SwapEffect` via `ResizeBuffers`.
@@ -379,6 +387,7 @@ impl Dx12Surface {
             }
         }
         present_guard.clear_error();
+        self.present_sync.clear_count_untracked();
         guard.dirty_rects.clear();
         let use_flip_discard = guard.prefer_flip_discard;
         let resize_key = SwapchainResizeKey {
@@ -608,6 +617,7 @@ impl Dx12Surface {
             let mut present_guard = self.present_sync.lock();
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             present_guard.clear_error();
+            self.present_sync.clear_count_untracked();
             guard.dirty_rects.clear();
             let _ = guard.dcomp.step(DCompEvent::Reset);
             match std::mem::replace(&mut guard.state, SwapchainState::Unconfigured) {
@@ -821,6 +831,12 @@ pub(crate) enum TryPresentError {
 }
 
 impl Dx12SurfaceTexture {
+    /// Marks DXGI's `PresentCount` as untracked when a fallback transition aborts before `Present1`.
+    #[inline]
+    pub(crate) fn mark_present_count_untracked(&self) {
+        self.present_sync.mark_count_untracked();
+    }
+
     /// Presents this frame via `IDXGISwapChain1::Present1`, clamping staged dirty rects to the
     /// current swapchain extent and passing `DXGI_PRESENT_ALLOW_TEARING` when `Immediate` + tearing.
     pub fn present(self) -> Result<(), SurfaceError> {
@@ -860,9 +876,13 @@ impl Dx12SurfaceTexture {
             let sc = match &mut inner.state {
                 SwapchainState::Configured(sc) if sc.generation == self.generation => sc,
                 SwapchainState::Configured(_) | SwapchainState::Unconfigured => {
+                    present_sync.mark_count_untracked();
                     return Err(TryPresentError::Surface(SurfaceError::Outdated));
                 }
-                SwapchainState::Lost => return Err(TryPresentError::Surface(SurfaceError::Lost)),
+                SwapchainState::Lost => {
+                    present_sync.mark_count_untracked();
+                    return Err(TryPresentError::Surface(SurfaceError::Lost));
+                }
             };
             let state = self.texture.committed_subresource_state(0);
             if state != D3D12_RESOURCE_STATE_PRESENT {
@@ -872,6 +892,7 @@ impl Dx12SurfaceTexture {
                     drop(present_guard);
                     return Err(TryPresentError::NeedsTransition(self));
                 }
+                present_sync.mark_count_untracked();
                 return Err(TryPresentError::Surface(SurfaceError::Other(format!(
                     "cannot present DX12 backbuffer in state {state:?}; expected D3D12_RESOURCE_STATE_PRESENT"
                 ))));
@@ -902,6 +923,9 @@ impl Dx12SurfaceTexture {
         let hr = unsafe { raw.Present1(sync_interval, flags, &params) };
         drop(raw);
         present_guard.record_completed();
+        if !present_increments_count(hr) {
+            present_sync.mark_count_untracked();
+        }
         if let Some(err) = classify_present_error(hr) {
             if matches!(err, SurfaceError::Lost) {
                 self.sync.removed.store(true, Ordering::Release);
@@ -912,8 +936,12 @@ impl Dx12SurfaceTexture {
                 }
             }
             present_guard.record_error(&err);
+            drop(self);
+            drop(present_guard);
             return Err(TryPresentError::Surface(err));
         }
+        drop(self);
+        drop(present_guard);
         Ok(())
     }
 }

@@ -139,6 +139,7 @@ impl Host {
         let Some(hwnd) = crate::platform::win32::hwnd(&w.window) else {
             return Err("window has no Win32 HWND".into());
         };
+        w.wait_present_worker();
         let mut swap_chain = w.native.resize_sync.take_swap_chain();
         let mut seam = Win32DragSeam {
             hwnd,

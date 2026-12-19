@@ -3,6 +3,7 @@
 
 #![allow(unsafe_code)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use rune_alloc::SmallVec;
@@ -87,6 +88,14 @@ pub(super) fn effective_dirty_rects(
     }
 }
 
+/// Returns `true` only when `IDXGISwapChain1::Present1` returned `S_OK` (`0`), meaning DXGI is
+/// expected to have incremented `GetLastPresentCount()`. Non-`S_OK` status codes (such as
+/// `DXGI_STATUS_OCCLUDED`) and errors return `false` so callers re-seed synchronously.
+#[inline]
+pub(super) const fn present_increments_count(hr: HResult) -> bool {
+    hr.0 == 0
+}
+
 /// Classifies an `IDXGISwapChain1::Present1` `HRESULT` into `None` for success status codes
 /// (including `S_OK` and `DXGI_STATUS_OCCLUDED`) or a typed `SurfaceError` on failure.
 pub(super) fn classify_present_error(hr: HResult) -> Option<SurfaceError> {
@@ -155,6 +164,10 @@ impl PresentSyncState {
 #[derive(Default)]
 pub(super) struct PresentSync {
     state: Mutex<PresentSyncState>,
+    /// Set whenever a `present()` attempt does not return `S_OK` (aborted transition, error, or
+    /// non-`S_OK` status such as `DXGI_STATUS_OCCLUDED`) so optimistic `PresentCount` tracking
+    /// re-seeds synchronously on the next tracked frame.
+    count_untracked: AtomicBool,
 }
 
 impl PresentSync {
@@ -168,6 +181,21 @@ impl PresentSync {
     #[inline]
     pub(super) fn snapshot_seq(&self) -> u64 {
         self.lock().completed_seq()
+    }
+
+    #[inline]
+    pub(super) fn mark_count_untracked(&self) {
+        self.count_untracked.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn clear_count_untracked(&self) {
+        self.count_untracked.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn take_count_untracked(&self) -> bool {
+        self.count_untracked.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -822,18 +850,23 @@ mod tests {
 
     #[test]
     fn classify_present_error_handles_occluded_device_loss_oom_and_other() {
-        use super::classify_present_error;
+        use super::{classify_present_error, present_increments_count};
 
+        assert!(present_increments_count(HResult(0)));
         assert_eq!(classify_present_error(HResult(0)), None);
-        // DXGI_STATUS_OCCLUDED (0x087A_0001) is a non-error success status code.
+        // DXGI_STATUS_OCCLUDED (0x087A_0001) is a non-error status that does not advance PresentCount.
+        assert!(!present_increments_count(HResult(0x087A_0001)));
         assert_eq!(classify_present_error(HResult(0x087A_0001)), None);
         for lost in [0x887A_0005u32, 0x887A_0006, 0x887A_0007, 0x887A_0020] {
+            assert!(!present_increments_count(HResult(lost as i32)));
             assert_eq!(classify_present_error(HResult(lost as i32)), Some(SurfaceError::Lost));
         }
+        assert!(!present_increments_count(HResult(0x8007_000Eu32 as i32)));
         assert_eq!(
             classify_present_error(HResult(0x8007_000Eu32 as i32)),
             Some(SurfaceError::OutOfMemory)
         );
+        assert!(!present_increments_count(HResult(0x887A_0001u32 as i32)));
         assert!(matches!(
             classify_present_error(HResult(0x887A_0001u32 as i32)),
             Some(SurfaceError::Other(_))
@@ -849,6 +882,13 @@ mod tests {
 
         let sync = Arc::new(PresentSync::default());
         assert_eq!(sync.snapshot_seq(), 0);
+        assert!(!sync.take_count_untracked());
+        sync.mark_count_untracked();
+        assert!(sync.take_count_untracked());
+        assert!(!sync.take_count_untracked());
+        sync.mark_count_untracked();
+        sync.clear_count_untracked();
+        assert!(!sync.take_count_untracked());
 
         let mut guard = sync.lock();
         let waiter_sync = Arc::clone(&sync);

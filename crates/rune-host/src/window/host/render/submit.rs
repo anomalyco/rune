@@ -294,6 +294,10 @@ use super::*;
         || host.app.rt().has_pending_after_presented()
         || host.app.rt().wants_present_feedback();
     #[cfg(target_os = "windows")]
+    if l.surface.as_ref().is_some_and(rune_gpu::Surface::take_present_count_untracked) {
+        l.native.dxgi_present.note_untracked_present();
+    }
+    #[cfg(target_os = "windows")]
     let offload_dx12 = crate::frame::present_worker::Win32PresentOffload {
         sync_env_forced: crate::frame::present_worker::win32_sync_present_forced(),
         is_dx12: gpu.backend() == rune_gpu::Backend::Dx12,
@@ -380,6 +384,8 @@ use super::*;
         } else {
             l.native.dxgi_present.record_present(surface, crate::time::now(), hz)
         };
+    } else {
+        l.native.dxgi_present.note_untracked_present();
     }
     let mut idle_wait = FrameIdleWait::default();
     #[cfg(target_os = "windows")]
@@ -514,11 +520,16 @@ use super::*;
     };
     if present_ok {
         #[cfg(all(target_os = "windows", feature = "media"))]
-        l.native
-            .video_layers
-            .drawn(l.native.mode.handover(), |key| {
-                renderer.surface_drew_isolated(key)
-            });
+        {
+            if l.native.video_layers.has_retiring_visual() {
+                l.wait_present_worker();
+            }
+            l.native
+                .video_layers
+                .drawn(l.native.mode.handover(), |key| {
+                    renderer.surface_drew_isolated(key)
+                });
+        }
         l.note_gpu_frame_presented();
         #[cfg(target_os = "macos")]
         if let Some(shadow) = &l.native.shadow {

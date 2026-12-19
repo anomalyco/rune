@@ -541,3 +541,72 @@ fn pending_present_requires_seed_wraps_u32_and_clears_on_reset() {
     tracker.reset();
     assert!(!tracker.can_record_pending_present());
 }
+
+#[test]
+fn pending_present_invalidates_on_untracked_timeout_and_none_until_reseeded() {
+    let base = crate::time::now() + Duration::from_secs(10);
+    let dxgi = FakeDxgi::new(1_000_000, 1_000_000);
+    let mut tracker = DxgiPresentTracker::default();
+
+    // Seed synchronously at count 5.
+    dxgi.present(5);
+    assert_eq!(tracker.record_present_with(&dxgi, base, Some(165.0)), Some(5));
+    assert!(tracker.can_record_pending_present());
+
+    // 1. Feedbackless / occluded / failed present invalidates prediction while keeping baseline.
+    tracker.note_untracked_present();
+    assert!(!tracker.can_record_pending_present());
+    assert_eq!(tracker.last_present_raw, Some((5, 5)));
+    assert_eq!(tracker.record_pending_present(base + Duration::from_millis(6), Some(165.0)), None);
+
+    // Next synchronous present after 3 skipped frames re-seeds at 9 and re-enables prediction.
+    dxgi.present(9);
+    let t1 = base + Duration::from_millis(12);
+    assert_eq!(tracker.record_present_with(&dxgi, t1, Some(165.0)), Some(9));
+    assert!(tracker.can_record_pending_present());
+
+    // 2. SETTLE_TIMEOUT clears predictability while keeping baseline until re-seeded.
+    let mut out = Vec::new();
+    let expired = t1 + SETTLE_TIMEOUT;
+    assert_eq!(tracker.poll_with(&dxgi, expired, Some(165.0), &[9], &mut out), PollAction::StopWaiting);
+    assert!(!tracker.can_record_pending_present());
+    assert_eq!(tracker.record_pending_present(expired, Some(165.0)), None);
+
+    dxgi.present(10);
+    let t2 = expired + Duration::from_millis(6);
+    assert_eq!(tracker.record_present_with(&dxgi, t2, Some(165.0)), Some(10));
+    assert!(tracker.can_record_pending_present());
+
+    // 3. record_present_with returning None (delta == 0, out-of-window, or missing count) clears it.
+    dxgi.present(10);
+    assert_eq!(tracker.record_present_with(&dxgi, t2 + Duration::from_millis(1), Some(165.0)), None);
+    assert!(!tracker.can_record_pending_present());
+
+    dxgi.present(11);
+    assert_eq!(tracker.record_present_with(&dxgi, t2 + Duration::from_millis(6), Some(165.0)), Some(11));
+    assert!(tracker.can_record_pending_present());
+
+    dxgi.present(11 + 2048);
+    assert_eq!(tracker.record_present_with(&dxgi, t2 + Duration::from_millis(12), Some(165.0)), None);
+    assert!(!tracker.can_record_pending_present());
+
+    dxgi.present(12);
+    assert_eq!(tracker.record_present_with(&dxgi, t2 + Duration::from_millis(18), Some(165.0)), Some(12));
+    assert!(tracker.can_record_pending_present());
+
+    dxgi.last_present.set(None);
+    assert_eq!(tracker.record_present_with(&dxgi, t2 + Duration::from_millis(24), Some(165.0)), None);
+    assert!(!tracker.can_record_pending_present());
+
+    // 4. defer_poll_while_in_flight advances expired deadline without moving a future one.
+    dxgi.present(13);
+    let t3 = t2 + Duration::from_millis(30);
+    assert_eq!(tracker.record_present_with(&dxgi, t3, Some(165.0)), Some(13));
+    let initial_deadline = tracker.next_deadline().unwrap();
+    tracker.defer_poll_while_in_flight(t3 + Duration::from_millis(1), Some(165.0));
+    assert_eq!(tracker.next_deadline(), Some(initial_deadline));
+    tracker.defer_poll_while_in_flight(initial_deadline, Some(165.0));
+    assert!(tracker.next_deadline().unwrap() > initial_deadline);
+    tracker.defer_poll_while_in_flight(t3 + SETTLE_TIMEOUT - Duration::from_millis(1), Some(165.0));
+    assert_eq!(tracker.next_deadline(), Some(t3 + SETTLE_TIMEOUT));
+}
