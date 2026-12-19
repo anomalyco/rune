@@ -229,31 +229,31 @@ fn evaluate_dyn(
             }
             // vmoveto
             4 => {
-                strip_width(&mut scratch.stack, &mut has_width, 1);
-                if scratch.stack.is_empty() {
+                let args = strip_width(&scratch.stack, &mut has_width, 1);
+                if args.is_empty() {
                     return Err(FontError::InvalidCharString);
                 }
-                let dy = scratch.stack[0];
+                let dy = args[0];
                 scratch.stack.clear();
                 pen.rmove(0.0, dy);
             }
             // hmoveto
             22 => {
-                strip_width(&mut scratch.stack, &mut has_width, 1);
-                if scratch.stack.is_empty() {
+                let args = strip_width(&scratch.stack, &mut has_width, 1);
+                if args.is_empty() {
                     return Err(FontError::InvalidCharString);
                 }
-                let dx = scratch.stack[0];
+                let dx = args[0];
                 scratch.stack.clear();
                 pen.rmove(dx, 0.0);
             }
             // rmoveto
             21 => {
-                strip_width(&mut scratch.stack, &mut has_width, 2);
-                if scratch.stack.len() < 2 {
+                let args = strip_width(&scratch.stack, &mut has_width, 2);
+                if args.len() < 2 {
                     return Err(FontError::InvalidCharString);
                 }
-                let (dx, dy) = (scratch.stack[0], scratch.stack[1]);
+                let (dx, dy) = (args[0], args[1]);
                 scratch.stack.clear();
                 pen.rmove(dx, dy);
             }
@@ -446,18 +446,15 @@ fn read_number(b0: u8, code: &[u8], pos: &mut usize) -> Result<Option<f32>, Font
 }
 
 #[inline]
-fn strip_width(stack: &mut Vec<f32>, has_width: &mut bool, expected: usize) {
-    if !*has_width && stack.len() == expected + 1 {
-        stack.remove(0);
-    }
+fn strip_width<'a>(stack: &'a [f32], has_width: &mut bool, expected: usize) -> &'a [f32] {
+    let args = if !*has_width && stack.len() == expected + 1 { &stack[1..] } else { stack };
     *has_width = true;
+    args
 }
 
 #[inline]
 fn consume_stem_args(stack: &mut Vec<f32>, has_width: &mut bool, num_stems: &mut usize) {
-    if !*has_width && stack.len() % 2 == 1 {
-        stack.remove(0);
-    }
+    // Integer division drops any leading odd width operand: `(2k + 1) / 2 == k`.
     *has_width = true;
     *num_stems = num_stems.saturating_add(stack.len() / 2);
     stack.clear();
@@ -866,5 +863,72 @@ mod tests {
             .unwrap_err(),
             FontError::InvalidCharString,
         );
+    }
+
+    fn eval_cmds(program: &[u8], is_cff2: bool) -> Result<Vec<Cmd>, FontError> {
+        let ctx = CharStringCtx {
+            is_cff2,
+            global_subrs: Index::empty(),
+            local_subrs: Index::empty(),
+            vstore: None,
+            coords: &[],
+            vsindex: 0,
+        };
+        let mut scratch = CffScratch::new();
+        let mut ops = 0usize;
+        let mut sink = RecordSink::default();
+        assert!(evaluate(program, &ctx, 0, &mut ops, false, &mut scratch, &mut sink)?.is_none());
+        Ok(sink.cmds)
+    }
+
+    #[test]
+    fn strip_width_and_stem_counts_match_cff1_and_cff2() {
+        // CFF1 strips a single leading width operand on the first moveto.
+        assert_eq!(eval_cmds(&[enc(99), enc(15), 4, 14], false).unwrap(), [Cmd::Move(0.0, 15.0), Cmd::Close]);
+        assert_eq!(eval_cmds(&[enc(15), 4, 14], false).unwrap(), [Cmd::Move(0.0, 15.0), Cmd::Close]);
+        assert_eq!(eval_cmds(&[enc(99), enc(12), 22, 14], false).unwrap(), [Cmd::Move(12.0, 0.0), Cmd::Close]);
+        assert_eq!(eval_cmds(&[enc(12), 22, 14], false).unwrap(), [Cmd::Move(12.0, 0.0), Cmd::Close]);
+        assert_eq!(
+            eval_cmds(&[enc(99), enc(10), enc(-5), 21, 14], false).unwrap(),
+            [Cmd::Move(10.0, -5.0), Cmd::Close],
+        );
+
+        // Width is stripped at most once; subsequent moves keep operand 0.
+        assert_eq!(
+            eval_cmds(&[enc(99), enc(10), 22, enc(5), enc(6), enc(7), 21, 14], false).unwrap(),
+            [Cmd::Move(10.0, 0.0), Cmd::Close, Cmd::Move(15.0, 6.0), Cmd::Close],
+        );
+
+        // Odd-count stem operators also mark width consumed so later movetos do not strip.
+        assert_eq!(
+            eval_cmds(&[enc(50), enc(10), enc(20), 1, enc(3), enc(4), enc(99), 21, 14], false).unwrap(),
+            [Cmd::Move(3.0, 4.0), Cmd::Close],
+        );
+
+        // `(2k + 1) / 2 == k` preserves exact hintmask byte length across the 8/9-stem boundary.
+        let mut prog8 = Vec::from([enc(77)]);
+        for _ in 0..16 {
+            prog8.push(enc(1));
+        }
+        prog8.extend_from_slice(&[1, 19, 0xFF, enc(8), 22, 14]);
+        assert_eq!(eval_cmds(&prog8, false).unwrap(), [Cmd::Move(8.0, 0.0), Cmd::Close]);
+
+        let mut prog9 = Vec::from([enc(77)]);
+        for _ in 0..18 {
+            prog9.push(enc(1));
+        }
+        prog9.extend_from_slice(&[19, 0xFF, 0x80, enc(9), 4, 14]);
+        assert_eq!(eval_cmds(&prog9, false).unwrap(), [Cmd::Move(0.0, 9.0), Cmd::Close]);
+
+        // CFF2 carries no inline width, so extra leading operands stay unstripped.
+        assert_eq!(eval_cmds(&[enc(7), enc(20), 4], true).unwrap(), [Cmd::Move(0.0, 7.0), Cmd::Close]);
+        assert_eq!(eval_cmds(&[enc(7), enc(20), 22], true).unwrap(), [Cmd::Move(7.0, 0.0), Cmd::Close]);
+        assert_eq!(eval_cmds(&[enc(7), enc(8), enc(20), 21], true).unwrap(), [Cmd::Move(7.0, 8.0), Cmd::Close]);
+
+        // Underflow on each moveto variant still returns `InvalidCharString`.
+        assert_eq!(eval_cmds(&[4], false).unwrap_err(), FontError::InvalidCharString);
+        assert_eq!(eval_cmds(&[22], false).unwrap_err(), FontError::InvalidCharString);
+        assert_eq!(eval_cmds(&[enc(1), 21], false).unwrap_err(), FontError::InvalidCharString);
+        assert_eq!(eval_cmds(&[enc(1), 21], true).unwrap_err(), FontError::InvalidCharString);
     }
 }

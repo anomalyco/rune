@@ -19,6 +19,7 @@
 use core::ffi::{CStr, c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use core::ptr;
 use core::slice;
+use std::collections::VecDeque;
 use std::ffi::CString;
 
 use super::linux_ffi::{
@@ -31,7 +32,7 @@ use super::{
     SystemFontStyle,
 };
 
-const MAX_MATCH_CACHE: usize = 64;
+pub(super) const MAX_MATCH_CACHE: usize = 64;
 struct CachedFace {
     path: CString,
     face_index: c_long,
@@ -52,7 +53,7 @@ pub(super) struct LinuxEngine {
     ft_library: *mut c_void,
     fc_config: *mut c_void,
     faces: Vec<CachedFace>,
-    matches: Vec<(MatchKey, Option<(CString, c_long)>)>,
+    matches: VecDeque<(MatchKey, Option<(CString, c_long)>)>,
 }
 
 impl Drop for LinuxEngine {
@@ -88,7 +89,7 @@ impl LinuxEngine {
             return None;
         }
         let mut engine =
-            Self { ft, fc, ft_library, fc_config, faces: Vec::new(), matches: Vec::new() };
+            Self { ft, fc, ft_library, fc_config, faces: Vec::new(), matches: VecDeque::new() };
         // Fail fast if Fontconfig cannot resolve even the default `sans-serif` font (and prime
         // the match cache when it can); `Drop` releases `ft_library` and `fc_config` on `None`.
         engine.resolve_path(SystemFontStyle::default())?;
@@ -296,6 +297,11 @@ impl LinuxEngine {
         self.matches.clear();
     }
 
+    #[cfg(test)]
+    pub(super) fn cached_match_weights(&self) -> Vec<u16> {
+        self.matches.iter().map(|(k, _)| k.weight).collect()
+    }
+
     fn release_faces(&mut self) {
         for entry in self.faces.drain(..) {
             if !entry.face.is_null() {
@@ -320,9 +326,9 @@ impl LinuxEngine {
         }
         let resolved = self.query_fontconfig(family, weight, style.italic);
         if self.matches.len() >= MAX_MATCH_CACHE {
-            self.matches.remove(0);
+            self.matches.pop_front();
         }
-        self.matches.push((
+        self.matches.push_back((
             MatchKey { family: family.to_owned(), weight, italic: style.italic },
             resolved.clone(),
         ));

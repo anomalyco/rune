@@ -13,6 +13,7 @@ use crate::{Alignment, BreakReason, BrokenParagraph};
 
 use crate::{Keep, RichLayoutOptions, Span, TextInput, TextSystem};
 use rune_core::tok::TextStyle;
+use rune_core::{SmallBuf, SmallVec};
 
 /// Rounding slack (in device pixels) absorbed when packing [`ColumnPolicy::Sequential`] lines so
 /// `1/64`-px `spec_height` quantization and point-to-device roundtrips never push a line that
@@ -119,7 +120,7 @@ impl ColumnLayout {
         } else {
             layout.len()
         };
-        let mut bounds: Vec<(f32, f32)> = Vec::with_capacity(line_count);
+        let mut bounds: SmallVec<(f32, f32), 32> = SmallVec::with_capacity(line_count);
         for li in 0..line_count {
             if let Some(line) = layout.get(li) {
                 let m = line.metrics();
@@ -128,25 +129,31 @@ impl ColumnLayout {
         }
         let orphans = usize::from(config.orphan_lines());
         let widows = usize::from(config.widow_lines());
-        let ranges = if bounds.is_empty() {
-            Vec::new()
-        } else if count <= 1 || bounds.len() <= 1 {
-            Vec::from([0..bounds.len()])
+        let ranges: SmallBuf<Range<usize>, 4> = if bounds.is_empty() {
+            SmallBuf::new()
+        } else if count <= 1
+            || bounds.len() <= 1
+            || (config.column_policy() == ColumnPolicy::Sequential
+                && max_height.is_none_or(|h| !h.is_finite()))
+        {
+            let mut single = SmallBuf::new();
+            single.push(0..bounds.len());
+            single
         } else if orphans <= 1 && widows <= 1 {
-            match config.column_policy() {
+            SmallBuf::from(match config.column_policy() {
                 ColumnPolicy::Balanced => partition_balanced(&bounds, count),
                 ColumnPolicy::Sequential => partition_sequential(&bounds, count, max_height),
-            }
+            })
         } else {
             let para = paragraph_bounds(&layout, line_count);
-            match config.column_policy() {
+            SmallBuf::from(match config.column_policy() {
                 ColumnPolicy::Balanced => {
                     partition_balanced_constrained(&bounds, &para, count, orphans, widows)
                 }
                 ColumnPolicy::Sequential => partition_sequential_constrained(
                     &bounds, &para, count, max_height, orphans, widows,
                 ),
-            }
+            })
         };
         let rtl = layout.is_rtl();
         let stride = clamp_nonneg(col_w + gap_px);

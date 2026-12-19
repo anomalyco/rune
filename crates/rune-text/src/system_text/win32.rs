@@ -10,6 +10,7 @@
 
 use core::ffi::c_void;
 use core::ptr;
+use std::collections::VecDeque;
 
 use rune_core::com::ComPtr;
 use rune_win32::Win32::Foundation::RECT;
@@ -33,7 +34,7 @@ use crate::dwrite_com::{
 };
 
 const MAX_LAYOUT_EXTENT: f32 = 1.0e7;
-const MAX_CACHED_FORMATS: usize = 32;
+pub(super) const MAX_CACHED_FORMATS: usize = 32;
 const EMPTY_LOCALE: [u16; 1] = [0];
 
 #[derive(Clone, PartialEq, Eq)]
@@ -48,7 +49,7 @@ struct FormatKey {
 pub(super) struct Win32Engine {
     factory: ComPtr<IDWriteFactory2>,
     renderer: ComPtr<IDWriteTextRenderer>,
-    formats: Vec<(FormatKey, ComPtr<IDWriteTextFormat>)>,
+    formats: VecDeque<(FormatKey, ComPtr<IDWriteTextFormat>)>,
     faces: Vec<CachedFace>,
     utf16_scratch: Vec<u16>,
     alpha_scratch: Vec<u8>,
@@ -61,7 +62,7 @@ impl Win32Engine {
         Some(Self {
             factory,
             renderer,
-            formats: Vec::new(),
+            formats: VecDeque::new(),
             faces: Vec::new(),
             utf16_scratch: Vec::new(),
             alpha_scratch: Vec::new(),
@@ -264,6 +265,11 @@ impl Win32Engine {
         self.alpha_scratch.shrink_to_fit();
     }
 
+    #[cfg(test)]
+    pub(super) fn cached_format_size_bits(&self) -> Vec<u32> {
+        self.formats.iter().map(|(k, _)| k.size_bits).collect()
+    }
+
     fn create_analysis(
         &self,
         run: &DWRITE_GLYPH_RUN,
@@ -345,9 +351,9 @@ impl Win32Engine {
         }
 
         if self.formats.len() >= MAX_CACHED_FORMATS {
-            self.formats.remove(0);
+            self.formats.pop_front();
         }
-        self.formats.push((
+        self.formats.push_back((
             FormatKey { family: family_name.to_owned(), size_bits, weight, italic: style.italic, wrap },
             fmt.clone(),
         ));

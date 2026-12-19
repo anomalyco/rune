@@ -755,3 +755,68 @@ fn column_entry_points_sanitize_invalid_scale_before_shaping() {
         check("layout_text_columns", s, got, &want_spec);
     }
 }
+
+#[test]
+fn build_clamped_handles_inline_and_spilled_bounds_and_ranges() {
+    let mut ts = TextSystem::default();
+    let text = (0..40).map(|i| format!("Line {i}")).collect::<Vec<_>>().join("\n");
+    let base = ts.layout_columns(
+        &text,
+        &[],
+        body(),
+        1.0,
+        Some(400.0),
+        None,
+        TextColumns::SINGLE,
+        RichLayoutOptions::new(),
+    );
+    assert_eq!(base.layout.len(), 40);
+    assert_eq!(base.column_count(), 1);
+    assert_eq!(base.columns[0].lines, 0..40);
+
+    // Exercise the 32-line inline `bounds` boundary and heap spill (33, 40) across
+    // inline single-column, inline multi-column (3), and >4-column (6) ranges.
+    for (max_lines, expected_len) in [(32usize, 32usize), (33, 33), (0, 40)] {
+        let single = ColumnLayout::build_clamped(
+            base.layout.clone(),
+            TextColumns::SINGLE,
+            1.0,
+            Some(400.0),
+            None,
+            max_lines,
+        );
+        assert_eq!(single.column_count(), 1);
+        assert_eq!(single.columns[0].lines, 0..expected_len);
+
+        let line_bounds: Vec<(f32, f32)> = (0..expected_len)
+            .map(|li| {
+                let m = base.layout.get(li).expect("line").metrics();
+                (m.block_min_coord, m.block_max_coord.max(m.block_min_coord))
+            })
+            .collect();
+        for col_count in [3usize, 6] {
+            let built = ColumnLayout::build_clamped(
+                base.layout.clone(),
+                TextColumns::new(col_count, 12.0),
+                1.0,
+                Some(600.0),
+                None,
+                max_lines,
+            );
+            let got: Vec<Range<usize>> = built.columns.iter().map(|c| c.lines.clone()).collect();
+            assert_eq!(got, partition_balanced(&line_bounds, col_count));
+        }
+    }
+
+    // Sequential columns with no finite height cap stay in one column, even with orphans/widows.
+    for cfg in [
+        TextColumns::new(3, 12.0).policy(ColumnPolicy::Sequential),
+        TextColumns::new(3, 12.0).policy(ColumnPolicy::Sequential).orphans(2).widows(2),
+    ] {
+        for cap in [None, Some(f32::INFINITY), Some(f32::NEG_INFINITY), Some(f32::NAN)] {
+            let built = ColumnLayout::build(base.layout.clone(), cfg, 1.0, Some(600.0), cap);
+            assert_eq!(built.column_count(), 1);
+            assert_eq!(built.columns[0].lines, 0..40);
+        }
+    }
+}

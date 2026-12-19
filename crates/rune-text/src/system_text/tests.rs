@@ -185,3 +185,66 @@ fn utf16_safe_step_never_splits_surrogate_pair() {
     assert_eq!(utf16_safe_step(&[0xD83D, u16::from(b'A')], 0, 0), 1);
     assert_eq!(utf16_safe_step(&[0xD83D], 0, 0), 1);
 }
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+#[test]
+fn linux_match_cache_evicts_fifo_and_clears() {
+    let Some(mut engine) = live_engine() else {
+        return;
+    };
+    engine.clear_cache();
+    let cap = super::linux::MAX_MATCH_CACHE;
+    let overflow = 16usize;
+    let total = cap + overflow;
+    for i in 0..total {
+        let weight = 100 + i as u16;
+        let style = SystemFontStyle::new(16.0).with_weight(weight);
+        assert!(engine.shape_line("A", style).is_some(), "shape_line failed for weight={weight}");
+    }
+    // Re-querying the oldest retained entry is a cache hit and keeps FIFO order unchanged.
+    let oldest = 100 + overflow as u16;
+    assert!(engine.shape_line("A", SystemFontStyle::new(16.0).with_weight(oldest)).is_some());
+    let expected: Vec<u16> = (oldest..(100 + total as u16)).collect();
+    assert_eq!(engine.inner.cached_match_weights(), expected);
+
+    // One more distinct entry evicts the oldest retained entry.
+    let extra = 100 + total as u16;
+    assert!(engine.shape_line("A", SystemFontStyle::new(16.0).with_weight(extra)).is_some());
+    let expected_after: Vec<u16> = ((oldest + 1)..=extra).collect();
+    assert_eq!(engine.inner.cached_match_weights(), expected_after);
+
+    engine.clear_cache();
+    assert!(engine.inner.cached_match_weights().is_empty());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn win32_format_cache_evicts_fifo_and_clears() {
+    let Some(mut engine) = live_engine() else {
+        return;
+    };
+    engine.clear_cache();
+    let cap = super::win32::MAX_CACHED_FORMATS;
+    let overflow = 16usize;
+    let total = cap + overflow;
+    for i in 0..total {
+        let size = 10.0 + i as f32;
+        assert!(
+            engine.shape_line("A", SystemFontStyle::new(size)).is_some(),
+            "shape_line failed for size={size}"
+        );
+    }
+    // Re-querying the oldest retained entry is a cache hit and keeps FIFO order unchanged.
+    assert!(engine.shape_line("A", SystemFontStyle::new(10.0 + overflow as f32)).is_some());
+    let expected: Vec<u32> = (overflow..total).map(|i| (10.0 + i as f32).to_bits()).collect();
+    assert_eq!(engine.inner.cached_format_size_bits(), expected);
+
+    // One more distinct entry evicts the oldest retained entry.
+    let extra_size = 10.0 + total as f32;
+    assert!(engine.shape_line("A", SystemFontStyle::new(extra_size)).is_some());
+    let expected_after: Vec<u32> = ((overflow + 1)..=total).map(|i| (10.0 + i as f32).to_bits()).collect();
+    assert_eq!(engine.inner.cached_format_size_bits(), expected_after);
+
+    engine.clear_cache();
+    assert!(engine.inner.cached_format_size_bits().is_empty());
+}
