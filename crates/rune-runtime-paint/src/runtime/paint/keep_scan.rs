@@ -28,6 +28,28 @@ fn fold_layer_snap(base: u64, pixel_snap: &pixel_snap::Glides, snap_layer: u32) 
     h.finish()
 }
 
+const UNBOUNDED_STICKY_BAND: [f32; 4] =
+    [f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY];
+
+/// Folds the parent's sticky viewport band into `base` only when bounded, so nodes outside any
+/// scroll viewport keep the same `inh` key across `TreeState::has_sticky` transitions.
+#[inline]
+fn fold_sticky_band(base: u64, nodes: &[Node], sticky_frame: &inh::StickyFrameTable, i: usize) -> u64 {
+    let Some(pr) = nodes[i].parent() else { return base };
+    if sticky_frame.raw_idx(pr) == 0 {
+        return base;
+    }
+    let sf = sticky_frame[pr];
+    let band = [sf[0], sf[1], sf[4], sf[5]];
+    if band == UNBOUNDED_STICKY_BAND {
+        return base;
+    }
+    let mut h = rune_motion::Fx::default();
+    h.write_u64(base);
+    bits(&mut h, &band);
+    h.finish()
+}
+
 /// Inherited state keys for node `i`, folding the enclosing scaled snap layer's `LayerSnap` and
 /// scroll viewport's sticky band so neither a changed layer nor a resized viewport reuses stale paint.
 #[allow(clippy::too_many_arguments)]
@@ -38,14 +60,7 @@ fn fold_layer_snap(base: u64, pixel_snap: &pixel_snap::Glides, snap_layer: u32) 
         ^ inh::rigid_glide_mask(c.rigid_gliding, c.rigid_corr);
     let mut base = fold_layer_snap(inh_base ^ xor_mix, pixel_snap, c.snap_layer);
     if has_sticky {
-        let band = nodes[i].parent().map_or([f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY], |pr| {
-            let sf = sticky_frame[pr];
-            [sf[0], sf[1], sf[4], sf[5]]
-        });
-        let mut h = rune_motion::Fx::default();
-        h.write_u64(base);
-        bits(&mut h, &band);
-        base = h.finish();
+        base = fold_sticky_band(base, nodes, sticky_frame, i);
     }
     base ^= xor_mix;
     let lx = pixel_snap.layer_snap_x(c.snap_layer);
@@ -106,19 +121,6 @@ impl InhBaseKey {
     } else {
         0
     };
-    let fold_sticky = |raw_base: u64| {
-        let band = nodes[i].parent().map_or(
-            [f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY],
-            |pr| {
-                let sf = sticky_frame[pr];
-                [sf[0], sf[1], sf[4], sf[5]]
-            },
-        );
-        let mut h = rune_motion::Fx::default();
-        h.write_u64(raw_base);
-        bits(&mut h, &band);
-        h.finish()
-    };
     let inh_base = if from_table && (!has_sticky || sticky_id != u16::MAX) {
         let key = InhBaseKey::of(p, if is_default { 0 } else { p.cold }, sticky_id);
         match *cache {
@@ -130,7 +132,7 @@ impl InhBaseKey {
                         ^ inh::rigid_glide_mask(pcold.rigid_gliding, pcold.rigid_corr)
                 } else { 0 };
                 let raw_base = fold_layer_snap(base ^ xor_mix, pixel_snap, pcold.snap_layer);
-                let base = (if has_sticky { fold_sticky(raw_base) } else { raw_base }) ^ xor_mix;
+                let base = (if has_sticky { fold_sticky_band(raw_base, nodes, sticky_frame, i) } else { raw_base }) ^ xor_mix;
                 *cache = Some((key, base));
                 base
             }
@@ -141,7 +143,7 @@ impl InhBaseKey {
                 ^ inh::rigid_glide_mask(pcold.rigid_gliding, pcold.rigid_corr)
         } else { 0 };
         let raw_base = fold_layer_snap(inh_keys(p, pmod, pcold, is_default, clips).1 ^ xor_mix, pixel_snap, pcold.snap_layer);
-        (if has_sticky { fold_sticky(raw_base) } else { raw_base }) ^ xor_mix
+        (if has_sticky { fold_sticky_band(raw_base, nodes, sticky_frame, i) } else { raw_base }) ^ xor_mix
     };
     let lx = pixel_snap.layer_snap_x(pcold.snap_layer);
     let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [pcold.scroll_dy_err, pcold.scroll_rigid_err], pcold.snap_shift_int, [pcold.snap_steady[0], pcold.snap_contain[0], lx[0], lx[1]], pcold.group_rect, clips.0, clips.1, pcold.fade_origin, pcold.paint_fade_origin);
@@ -154,7 +156,7 @@ impl InhBaseKey {
 /// touching empty maps, inactive modal scopes or cold `Node` fields.
 #[doc(hidden)] pub struct ScanCtx {
     has_dissolve: bool,
-    has_modal: bool,
+    #[doc(hidden)] pub has_modal: bool,
     has_versioned_shape: bool,
     passive_shape_mode: crate::el::PassiveShapeMode,
     has_row_mask: bool,
@@ -255,7 +257,6 @@ impl InhBaseKey {
     let has_exits = !rt.scene.exiting().is_empty();
     let has_row_mask = !rt.paint.row_mask.is_empty();
     let plain_own = (!has_dissolve
-        && !has_modal
         && !rt.tree.has_cache
         && rt.paint.row_dy.is_empty()
         && rt.paint.row_h.is_empty()
@@ -546,6 +547,41 @@ impl PaintKeep {
     k.fits_stamp = Some(stamp);
 }
 
+/// Whether painting node `i` can read `modal_member` or `allowed`: conservative superset of
+/// `RuntimeCore::register_node_hits` (omitting the ancestor `is_text_hidden` walk, which reads
+/// `last_anchor_targets` mutated during paint), plus `dot_cycle`, `native_view`, and `ime_cursor`.
+#[inline]
+fn node_may_read_modal(rt: &RuntimeCore, i: usize) -> bool {
+    let n = &rt.tree.nodes[i];
+    n.vis_flags.hit()
+        || n.vis_flags.raise()
+        || n.handlers.get().is_some()
+        || n.input.is_some()
+        || n.ime_cursor()
+        || n.is_portal_surface()
+        || n.role() == "textbox"
+        || n.window_drag() != crate::el::WindowDrag::None
+        || n.focus.get().is_some_and(|f| f.enabled)
+        || n.vis.cold.get().is_some_and(|c| c.image_menu.is_some() || c.dot_cycle.is_some())
+        || n.cold.get().is_some_and(|c| {
+            c.scroll.is_some()
+                || c.above.is_some()
+                || c.sticky.is_some()
+                || c.help.is_some()
+                || c.native_view.is_some()
+        })
+        || rt.is_line_widget_child(i)
+        || n.text().is_some_and(|t| {
+            (t.selectable && !t.redacted)
+                || t.cold.get().is_some_and(|c| {
+                    !c.links.is_empty()
+                        || c.on_hover_offset.is_some()
+                        || (rt.tree.has_text_help && !c.helps.is_empty())
+                        || (rt.tree.has_icon_help && !c.pills.is_empty())
+                })
+        })
+}
+
 #[inline]
 fn own_key_with(
     rt: &RuntimeCore,
@@ -568,7 +604,7 @@ fn own_key_with(
         && rt.tree.nodes[i]
             .parent()
             .is_some_and(|p| rt.paint.dissolve_scratch.get(p).copied().unwrap_or(false));
-    let modal = !has_modal || rt.modal_member(i);
+    let modal = !has_modal || !node_may_read_modal(rt, i) || rt.modal_member(i);
     let in_cached = rt.tree.has_cache && rt.paint.cache_inside_scratch.get(i).copied().unwrap_or(false);
     let screen_box = rt.tree.nodes[i].vis.screen_box();
     h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2) | ((in_cached as u8) << 3) | ((screen_box as u8) << 4));
@@ -589,6 +625,7 @@ fn own_key_with(
     let own = match ctx.plain_own {
         Some(default_own)
             if !is_versioned
+                && !(ctx.has_modal && node_may_read_modal(rt, i))
                 && !rt.tree.nodes[i].virtual_list()
                 && !rt.tree.nodes[i].vis.screen_box() =>
         {

@@ -510,3 +510,198 @@ fn edge_scroll_same_frame_repaint_preserves_paint_keep() {
     assert!(scrolled > 0.0, "holding drag below bottom edge must scroll (got {scrolled})");
     assert!(saw_edge_repaint_kept, "expected PaintKeep reuse across same-frame edge.repaint builds");
 }
+#[test]
+fn opening_and_closing_raised_popover_keeps_background_and_matches_fresh() {
+    struct State {
+        open: bool,
+    }
+
+    fn make_bg(prefix: &'static str) -> El {
+        col().key(prefix).w(180.0).children((0..4).map(move |i| {
+            row()
+                .key(format!("{prefix}-row-{i}"))
+                .size(180.0, 18.0)
+                .fill(rgb(0.12, 0.14, 0.18))
+                .child(text(format!("{prefix} {i}")).key(format!("{prefix}-lbl-{i}")).color(Color::WHITE))
+                .child(el().key(format!("{prefix}-dot-{i}")).size(8.0, 8.0).fill(Color::WHITE))
+        }))
+    }
+
+    let view = |s: &State, _: &mut Cx<State>| {
+        let mut host = col()
+            .key("host")
+            .size(180.0, 24.0)
+            .child(el().key("trigger").size(48.0, 20.0).fill(rgb(0.2, 0.3, 0.5)));
+        if s.open {
+            host = host.child(
+                col()
+                    .key("popover")
+                    .absolute(10.0, 24.0)
+                    .size(120.0, 72.0)
+                    .fill(rgb(0.2, 0.22, 0.26))
+                    .transition(crate::Transition::none())
+                    .raise()
+                    .children((0..4).map(|i| {
+                        row()
+                            .key(format!("pop-item-{i}"))
+                            .size(120.0, 18.0)
+                            .fill(rgb(0.24, 0.26, 0.3))
+                            .child(text(format!("Item {i}")).key(format!("pop-lbl-{i}")).color(Color::WHITE))
+                    })),
+            );
+        }
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .child(crate::memo("bg-before", 0u32, || make_bg("bg-before")))
+            .child(host)
+            .child(crate::memo("bg-after", 0u32, || make_bg("bg-after")))
+    };
+
+    let dt = 1.0 / 60.0;
+    let init = || State { open: false };
+    let mut strict = Runtime::new(init(), view, (240.0, 220.0), Env::new(true, 1.0));
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    let mut copy = Runtime::new(init(), view, (240.0, 220.0), Env::new(true, 1.0));
+    let mut fresh = Runtime::new(init(), view, (240.0, 220.0), Env::new(true, 1.0));
+    let idx_of = |rt: &Runtime<State>, k: &str| {
+        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap()
+    };
+
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.frame(0.0);
+        r.frame(dt);
+    }
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
+    assert!(copy.core().paint.layer_paint_order().is_empty(), "closed popover must use tree order");
+
+    for (open, label) in [(true, "popover-open"), (false, "popover-close")] {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update(|s, tx| {
+                s.open = open;
+                tx.instant();
+            });
+        }
+        assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, label);
+        assert_eq!(copy.core().paint.drawn, fresh.core().paint.drawn, "{label}: drawn differ");
+        assert_eq!(copy.core().paint.seen, fresh.core().paint.seen, "{label}: seen differ");
+        assert_eq!(
+            !copy.core().paint.layer_paint_order().is_empty(),
+            open,
+            "{label}: unexpected layer_paint_order state",
+        );
+        let k = copy.core().paint.keep.or_init();
+        assert!(k.on, "{label}: PaintKeep must stay on across tree_order flip");
+        assert!(k.scan_flag(idx_of(&copy, "bg-before"), SCAN_CLEAN), "{label}: bg-before must stay clean");
+        assert!(k.scan_flag(idx_of(&copy, "bg-after"), SCAN_CLEAN), "{label}: bg-after must stay clean");
+        assert!(k.last_kept >= 26, "{label}: expected both 13-node backgrounds kept, got {}", k.last_kept);
+    }
+}
+
+#[test]
+fn mounting_and_unmounting_sticky_keeps_unbounded_background_and_reorders_modal() {
+    struct State {
+        sticky: bool,
+    }
+
+    let view = |s: &State, _: &mut Cx<State>| {
+        let bg_static = crate::memo("bg-static", 0u32, || {
+            col().key("bg-static").w(160.0).children((0..4).map(|i| {
+                row()
+                    .key(format!("bg-s-{i}"))
+                    .size(160.0, 12.0)
+                    .fill(rgb(0.12, 0.14, 0.18))
+                    .child(el().key(format!("bg-d-{i}")).size(8.0, 8.0).fill(Color::WHITE))
+            }))
+        });
+        let mut scroller = col()
+            .key("scroll-pane")
+            .size(160.0, 80.0)
+            .scroll(ScrollSpec { stick_bottom: false });
+        if s.sticky {
+            scroller = scroller.child(
+                el().key("hdr")
+                    .w_full()
+                    .h(20.0)
+                    .fill(rgb(0.3, 0.4, 0.6))
+                    .transition(crate::Transition::none())
+                    .sticky_top(0.0),
+            );
+        }
+        scroller = scroller.child(crate::memo("scroll-rows", 0u32, || {
+            col().key("scroll-rows").w_full().children((0..6).map(|i| {
+                row()
+                    .key(format!("sr-{i}"))
+                    .size(160.0, 20.0)
+                    .fill(rgb(0.16, 0.18, 0.22))
+                    .child(el().key(format!("sr-c-{i}")).size(10.0, 10.0).fill(Color::WHITE))
+            }))
+        }));
+        // Modal sits before `plain-sib` in storage order: `update_layer_paint_order` raises its
+        // rank to 257 only while `has_sticky` is true, flipping their paint order across sticky flips.
+        let modal_host = crate::memo("modal-host", 0u32, || {
+            col()
+                .key("modal-host")
+                .size(120.0, 48.0)
+                .child(
+                    el().key("modal-box")
+                        .size(80.0, 40.0)
+                        .fill(rgb(0.9, 0.2, 0.2))
+                        .focusable(false)
+                        .modal(true, |_: &mut State| {}),
+                )
+                .child(el().key("plain-sib").absolute(0.0, 0.0).size(80.0, 40.0).fill(rgb(0.2, 0.2, 0.9)))
+        });
+        col().key("root").w_full().h_full().child(bg_static).child(scroller).child(modal_host)
+    };
+
+    let dt = 1.0 / 60.0;
+    let init = || State { sticky: false };
+    let mut strict = Runtime::new(init(), view, (200.0, 200.0), Env::new(true, 1.0));
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    let mut copy = Runtime::new(init(), view, (200.0, 200.0), Env::new(true, 1.0));
+    let mut fresh = Runtime::new(init(), view, (200.0, 200.0), Env::new(true, 1.0));
+    let idx_of = |rt: &Runtime<State>, k: &str| {
+        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap()
+    };
+
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.frame(0.0);
+        r.frame(dt);
+    }
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
+    assert!(!copy.core().tree.has_sticky);
+
+    for (sticky, scroll_y, label) in [
+        (true, None, "sticky-mount"),
+        (true, Some(30.0), "sticky-scroll"),
+        (false, None, "sticky-unmount"),
+    ] {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update(|s, tx| {
+                s.sticky = sticky;
+                if let Some(y) = scroll_y {
+                    tx.scroll_to_instant("scroll-pane", 0.0, y);
+                }
+                tx.instant();
+            });
+        }
+        assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, label);
+        assert_eq!(copy.core().hit.wheel_hits, fresh.core().hit.wheel_hits, "{label}: wheel_hits differ");
+        assert_eq!(copy.core().paint.drawn, fresh.core().paint.drawn, "{label}: drawn differ");
+        assert_eq!(copy.core().paint.seen, fresh.core().paint.seen, "{label}: seen differ");
+        assert_eq!(copy.core().tree.has_sticky, sticky, "{label}: unexpected has_sticky");
+        let k = copy.core().paint.keep.or_init();
+        assert!(k.on, "{label}: PaintKeep must stay on across has_sticky transition");
+        assert!(k.scan_flag(idx_of(&copy, "bg-static"), SCAN_CLEAN), "{label}: bg-static must stay clean");
+        assert!(k.last_kept >= 9, "{label}: expected 9-node bg-static kept, got {}", k.last_kept);
+    }
+
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.core_mut().clear_idle_stamp_for_test();
+    }
+    assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "sticky-unmount-steady");
+}
