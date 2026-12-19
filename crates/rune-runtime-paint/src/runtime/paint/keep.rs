@@ -34,6 +34,12 @@ use super::*;
 /// `PaintRec::flags` bits.
 const REC_FLAG_FITS: u8 = 1 << 0;
 const REC_FLAG_OWN_HIT: u8 = 1 << 1;
+/// Set on records produced by an unshifted `keep_copy` / `keep_copy_siblings`.
+/// Invariant: while set on a record, every descendant also carries `REC_FLAG_KEPT_COPY` and all
+/// non-empty records in the subtree occupy one contiguous pre-order span in `rec_extras` starting
+/// at the first non-empty record's `extra_base`. Any in-place mutation that relocates `extra_base`
+/// (such as `PaintRec::set_inst_end` spilling past `INST_LEN_OVERFLOW`) must clear this bit on the
+/// mutated record and every ancestor via `PaintRec::set_kept_copy(false)` / `clear_kept_copy_chain`.
 #[doc(hidden)] pub const REC_FLAG_KEPT_COPY: u8 = 1 << 2;
 const REC_FLAG_LAYOUT_VIS: u8 = 1 << 3;
 const REC_FLAG_KEEP: u8 = 1 << 4;
@@ -194,6 +200,9 @@ impl Default for PaintRec {
     /// Bitpacked per-node scan flags (`SCAN_MOVED`, `SCAN_CLEAN`, `SCAN_FITS`, `SCAN_RANGED`,
     /// `SCAN_KEEP`, `SCAN_LIFTED_EXCL`) replacing 6 separate `Vec<bool>` buffers.
     #[doc(hidden)] pub scan_flags: Vec<u8>,
+    /// Lazy per-node ancestor bitset (`0`-len when every node fits): set on node `i` iff some
+    /// proper descendant has `!SCAN_FITS`, kept in sync with `fits_stamp`.
+    #[doc(hidden)] pub subtree_unfit: super::state::BitVec,
     #[doc(hidden)] pub fits_stamp: Option<(u64, u32, usize)>,
     #[doc(hidden)] pub base_cache: Option<(scan::InhBaseKey, u64)>,
     /// Per-frame `prev -> cur` side-table handle remaps across sibling `keep_copy` / `copy_shifted` calls.
@@ -815,6 +824,19 @@ impl PaintKeepCoreExt for RuntimeCore {
         k.open.push(i);
         k.open_starts.push(starts);
         k.hi = k.hi.max(i + 1);
+    }
+}
+
+/// Clears `REC_FLAG_KEPT_COPY` unconditionally from `start` through every ancestor up to the root
+/// so an in-place `extra_base` relocation invalidates the contiguous pre-order `rec_extras` flag.
+#[inline]
+#[doc(hidden)] pub fn clear_kept_copy_chain(nodes: &[Node], recs: &mut [PaintRec], start: usize) {
+    let mut cur = Some(start);
+    while let Some(idx) = cur {
+        if let Some(rec) = recs.get_mut(idx) {
+            rec.set_kept_copy(false);
+        }
+        cur = nodes.get(idx).and_then(|n| n.parent());
     }
 }
 

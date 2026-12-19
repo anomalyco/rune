@@ -544,6 +544,18 @@ impl PaintKeep {
         k.prev_any_screen_box = false;
         for i in 0..n { update_node(k, i); }
     }
+    k.subtree_unfit.clear();
+    for i in (0..n).rev() {
+        if ((k.scan_flags[i] & SCAN_FITS) == 0
+            || k.subtree_unfit.get(i).copied().unwrap_or(false))
+            && let Some(p) = nodes[i].parent()
+        {
+            if k.subtree_unfit.len() != n {
+                k.subtree_unfit.clear_and_resize(n);
+            }
+            k.subtree_unfit.set(p, true);
+        }
+    }
     k.fits_stamp = Some(stamp);
 }
 

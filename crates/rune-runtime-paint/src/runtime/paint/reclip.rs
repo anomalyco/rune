@@ -287,7 +287,6 @@ impl super::PaintRec {
         (self.flags & super::REC_FLAG_KEPT_COPY) != 0
     }
 
-    #[cfg(any(test, feature = "test-helpers"))]
     #[inline(always)]
     #[doc(hidden)] pub fn set_kept_copy(&mut self, kept: bool) {
         if kept { self.flags |= super::REC_FLAG_KEPT_COPY; } else { self.flags &= !super::REC_FLAG_KEPT_COPY; }
@@ -340,25 +339,28 @@ impl super::PaintRec {
     }
 
     /// Updates `inst_end` in place, spilling into `RANGE_GLYPHS` if `new_end - inst_start >= u16::MAX`.
+    /// Returns `true` when `extra_base` was relocated to the end of `extras` (callers must clear
+    /// `REC_FLAG_KEPT_COPY` on this record and every ancestor).
+    #[must_use]
     #[inline]
-    #[doc(hidden)] pub fn set_inst_end(&mut self, extras: &mut Vec<[u32; 2]>, new_end: u32) {
+    #[doc(hidden)] pub fn set_inst_end(&mut self, extras: &mut Vec<[u32; 2]>, new_end: u32) -> bool {
         let len = new_end.saturating_sub(self.inst_start);
         if len < u32::from(super::INST_LEN_OVERFLOW) {
             self.inst_len = len as u16;
             if let Some(slot) = self.range_mut(extras, super::RANGE_GLYPHS) {
                 slot[1] = new_end;
             }
-            return;
+            return false;
         }
         self.inst_len = super::INST_LEN_OVERFLOW;
         if let Some(slot) = self.range_mut(extras, super::RANGE_GLYPHS) {
             slot[1] = new_end;
-            return;
+            return false;
         }
         if extras.len() >= super::EXTRA_NONE as usize {
             self.set_keep(false);
             self.inst_len = 0;
-            return;
+            return false;
         }
         let new_base = extras.len() as u32;
         if self.range_mask != 0 {
@@ -369,6 +371,7 @@ impl super::PaintRec {
         extras.push([0, new_end]);
         self.set_extra_base(new_base);
         self.range_mask |= super::RANGE_GLYPHS;
+        true
     }
 
     /// Shifts both `inst_start` and `inst_end` by `delta` without changing span length.

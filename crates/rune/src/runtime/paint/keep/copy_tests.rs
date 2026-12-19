@@ -932,3 +932,159 @@ fn record_begin_off_classifies_off_once_and_no_prev_key() {
         assert_eq!(k.stats.miss_reasons, expected_arr, "expected {expected:?}");
     }
 }
+
+#[test]
+fn zero_delta_keep_copy_matches_fresh_and_shifted_parity() {
+    #[derive(Clone, Default)]
+    struct State { tick: u32, prefix: bool, prefix_hit: bool }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let font = TextStyle::new(12.0, 400.0);
+        let tf = if s.tick % 2 == 0 { Color::WHITE } else { Color::BLACK };
+        let mut tick_el = el().key("tick").size(20.0, 10.0).fill(tf);
+        if s.prefix_hit { tick_el = tick_el.hit(); }
+        let mut root = col().key("root").size(240.0, 200.0).child(tick_el);
+        if s.prefix { root = root.child(el().key("pre").size(0.0, 0.0).fill(Color::WHITE)); }
+        root.child(crate::memo("plain", (), || col().key("plain").size(40.0, 20.0)
+                .child(el().key("p0").size(10.0, 10.0).fill(Color::WHITE))
+                .child(el().key("p1").size(10.0, 10.0).fill(Color::BLACK))))
+            .child(el().key("s0").size(10.0, 10.0).fill(tf))
+            .child(crate::memo("glyph", (), move || text("Glyph").key("glyph").font(font).color(Color::WHITE)))
+            .child(el().key("s1").size(10.0, 10.0).fill(tf))
+            .child(crate::memo("rich", (), move || col().key("rich").size(80.0, 20.0).hit().child(text("Alpha").font(font).color(Color::WHITE))))
+            .child(el().key("s2").size(10.0, 10.0).fill(tf))
+            .child(crate::memo("ra", (), move || col().key("ra").size(80.0, 20.0).hit().child(text("Beta").font(font).color(Color::WHITE))))
+            .child(crate::memo("rb", (), move || col().key("rb").size(80.0, 20.0).hit().child(text("Gamma").font(font).color(Color::WHITE))))
+    }
+    let env = Env::new(true, 1.0);
+    for force_copy in [false, true] {
+        let mut rt = Runtime::new(State::default(), view, (240.0, 200.0), env);
+        rt.set_paint_keep_strict(true);
+        rt.set_paint_keep_copies(force_copy);
+        rt.frame(0.0);
+        for (step, prefix, prefix_hit, expect) in [(1u32, false, false, 0u8), (2, false, false, 1), (3, false, true, 0), (4, true, true, 2), (5, true, true, 0), (6, true, true, 1)] {
+            reset_zero_delta_copy_stats();
+            rt.update(|s, tx| { tx.instant(); (s.tick, s.prefix, s.prefix_hit) = (step, prefix, prefix_hit); });
+            rt.frame(f64::from(step) / 60.0);
+            assert_eq!(rt.paint_keep_mismatches(), 0, "copy={force_copy} step={step}");
+            if force_copy && expect == 1 {
+                let (no_ex, with_ex) = zero_delta_copy_stats();
+                assert!(no_ex >= 1 && with_ex >= 3, "step={step}: no_ex={no_ex} with_ex={with_ex}");
+            } else if force_copy && expect == 2 {
+                assert_eq!(zero_delta_copy_stats(), (0, 0), "step={step}: o != i must fall back");
+            }
+            let mut fresh = Runtime::new(rt.state.clone(), view, (240.0, 200.0), env);
+            fresh.frame(0.0);
+            assert_paint_parity(&rt, &fresh, &format!("copy={force_copy} step={step}"));
+        }
+    }
+}
+
+#[test]
+fn subtree_unfit_skips_poisoned_ancestor_inh_keys_and_preserves_keepable() {
+    #[derive(Clone)]
+    struct State { tick: u32, dirty_leaf: bool, fill: crate::Live<Color> }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let tf = if s.tick % 2 == 0 { Color::WHITE } else { Color::BLACK };
+        let df = if s.dirty_leaf { Color::WHITE } else { Color::BLACK };
+        col().key("root").size(200.0, 160.0)
+            .child(el().key("tick").size(10.0, 10.0).fill(tf))
+            .child(col().key("outer").size(80.0, 40.0).opacity(0.9)
+                .child(col().key("poisoned").size(60.0, 30.0)
+                    .child(el().key("live").size(20.0, 20.0).fill(Color::WHITE).live_fill(&s.fill))))
+            .child(crate::memo("keepable", s.dirty_leaf, move || col().key("keepable").size(60.0, 30.0).child(el().key("leaf").size(20.0, 20.0).fill(df))))
+    }
+    let env = Env::new(true, 1.0);
+    let mut rt = Runtime::new(State { tick: 0, dirty_leaf: false, fill: crate::Live::new(Color::WHITE) }, view, (200.0, 160.0), env);
+    rt.set_paint_keep_strict(true);
+    rt.set_paint_keep_copies(true);
+    rt.frame(0.0);
+    let idx = |rt: &Runtime<State>, k: &str| rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap();
+    rt.update(|s, tx| { tx.instant(); s.tick = 1; s.dirty_leaf = true; });
+    rt.frame(1.0 / 60.0);
+    let mut fresh = Runtime::new(rt.state.clone(), view, (200.0, 160.0), env);
+    fresh.frame(0.0);
+    let (pi, li, ki) = (idx(&rt, "poisoned"), idx(&rt, "live"), idx(&rt, "keepable"));
+    {
+        let k = rt.core().paint.keep.or_init();
+        let fk = fresh.core().paint.keep.or_init();
+        assert_eq!(k.subtree_unfit.get(pi).copied(), Some(true));
+        assert_ne!(k.subtree_unfit.get(ki).copied(), Some(true));
+        assert_eq!((k.recs[pi].inh, k.shift[pi].inh_base, k.shift[pi].origin_id), (0, 0, 0));
+        assert!(!k.recs[pi].keep() && k.recs[ki].keep() && !k.scan_flag(ki, SCAN_CLEAN) && k.recs[ki].inh != 0);
+        assert_eq!((k.recs[pi].inh, k.recs[ki].inh), (fk.recs[pi].inh, fk.recs[ki].inh));
+    }
+    for n in [pi, li, ki] {
+        assert_eq!(rt.core().paint.inh_scratch[n].opacity.to_bits(), fresh.core().paint.inh_scratch[n].opacity.to_bits());
+    }
+    assert_paint_parity(&rt, &fresh, "subtree_unfit step=1");
+    rt.update(|s, tx| { tx.instant(); s.tick = 2; });
+    rt.frame(2.0 / 60.0);
+    assert!(rt.core().paint.keep.or_init().recs[ki].kept_copy(), "dirty keepable subtree must reuse on next frame");
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+}
+
+#[test]
+fn set_inst_end_relocation_clears_kept_copy_chain_and_blocks_zero_delta_copy() {
+    let mut extras = Vec::new();
+    let mut r = PaintRec { id: NodeId(1), inst_start: 10, end: 1, ..PaintRec::default() };
+    r.store_ranges(&mut extras, [[0, 1], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0]], 0, 12);
+    assert!(!r.set_inst_end(&mut extras, 20));
+    assert!(r.set_inst_end(&mut extras, 10 + u32::from(INST_LEN_OVERFLOW)));
+    assert!(!r.set_inst_end(&mut extras, 10 + u32::from(INST_LEN_OVERFLOW) + 5));
+    let sib_before = PaintRec { id: NodeId(2), extra_base_and_slot: 0, range_mask: RANGE_HITS, ..PaintRec::default() };
+    assert!(check_kept_subtree_extras_span(&[r, sib_before], r, extras.len()).is_none(), "hi == lo must be rejected");
+
+    #[derive(Clone, Default)]
+    struct State { tick: u32 }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let font = TextStyle::new(12.0, 400.0);
+        let tf = if s.tick % 2 == 0 { Color::WHITE } else { Color::BLACK };
+        col().key("root").size(200.0, 160.0)
+            .child(el().key("tick").size(10.0, 10.0).fill(tf))
+            .child(crate::memo("outer", (), move || col().key("outer").size(100.0, 80.0).hit()
+                .child(col().key("wrap").size(80.0, 60.0).hit()
+                    .child(el().key("leaf-a").size(20.0, 10.0).fill(Color::WHITE).hit())
+                    .child(el().key("leaf-b").size(20.0, 10.0).fill(Color::WHITE).hit())
+                    .child(text("T").key("lbl").font(font).color(Color::WHITE)))))
+            .child(crate::memo("sib", (), || el().key("sib").size(20.0, 10.0).fill(Color::WHITE).hit()))
+    }
+    let mut rt = Runtime::new(State::default(), view, (200.0, 160.0), Env::new(true, 1.0));
+    rt.set_paint_keep_strict(true);
+    rt.set_paint_keep_copies(true);
+    rt.frame(0.0);
+    rt.update(|s, tx| { tx.instant(); s.tick = 1; });
+    rt.frame(1.0 / 60.0);
+    let idx = |k: &str| rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap();
+    let (ri, oi, wi, lai, lbi, si) = (idx("root"), idx("outer"), idx("wrap"), idx("leaf-a"), idx("leaf-b"), idx("sib"));
+    let (o_end, w_end, s_end, wrap_base0) = {
+        let k = rt.core().paint.keep.or_init();
+        for &n in &[oi, wi, lai, lbi, si] { assert!(k.recs[n].kept_copy(), "node {n} must be kept_copy"); }
+        assert_eq!(k.recs[lai].range_mask & RANGE_GLYPHS, 0);
+        assert_ne!(k.recs[wi].range_mask & RANGE_GLYPHS, 0);
+        assert_ne!(k.recs[oi].range_mask & RANGE_GLYPHS, 0);
+        (k.recs[oi].end as usize, k.recs[wi].end as usize, k.recs[si].end as usize, k.recs[wi].extra_base())
+    };
+    rt.core_mut().apply_keep_leaf_splice(lai, 2, &[], 1, Default::default());
+    assert!(rt.core().paint.keep.or_init().recs[oi].kept_copy() && rt.core().paint.keep.or_init().recs[wi].kept_copy());
+    rt.core_mut().apply_keep_leaf_splice(lai, i32::from(INST_LEN_OVERFLOW) as isize, &[], 2, Default::default());
+    let k = rt.core().paint.keep.or_init();
+    assert!(!k.recs[lai].kept_copy() && !k.recs[wi].kept_copy() && !k.recs[oi].kept_copy() && !k.recs[ri].kept_copy());
+    assert!(k.recs[lbi].kept_copy() && k.recs[si].kept_copy(), "untouched sibling records stay kept_copy");
+    assert_eq!(k.recs[wi].extra_base(), wrap_base0);
+    assert!(k.recs[lai].extra_base() > k.recs[si].extra_base());
+    assert!(check_kept_subtree_extras_span(&k.recs[wi..w_end], k.recs[wi], k.rec_extras.len()).is_some_and(|(lo, hi)| hi > lo));
+    let (mut noop_recs, mut noop_ex) = (vec![PaintRec::default(); o_end - oi], Vec::new());
+    assert!(!check_copy_zero_delta_recs(&k.recs[oi..o_end], &mut noop_recs, &k.rec_extras, &mut noop_ex, k.recs[oi].range_mask, k.recs[oi].kept_copy()));
+    assert!(noop_ex.is_empty());
+    let mut sib_recs = vec![PaintRec::default(); s_end - oi];
+    assert!(!check_copy_zero_delta_recs(&k.recs[oi..s_end], &mut sib_recs, &k.rec_extras, &mut noop_ex, k.recs[oi].range_mask | k.recs[si].range_mask, k.recs[oi].kept_copy() && k.recs[si].kept_copy()));
+    let r_out = k.recs[oi];
+    let starts = r_out.extra_starts(&k.rec_extras);
+    let bases: KeepBases = [r_out.inst_start as usize, starts[0] as usize, starts[1] as usize, starts[2] as usize, starts[3] as usize, starts[4] as usize, starts[5] as usize, starts[6] as usize];
+    let deltas = reclip::RebaseDeltas::new(r_out.inst_start, starts, bases, oi, oi);
+    let (mut comp_recs, mut comp_ex) = (vec![PaintRec::default(); o_end - oi], Vec::new());
+    for (dst, &p) in comp_recs.iter_mut().zip(&k.recs[oi..o_end]) { *dst = p.rebase_with_deltas(&deltas, &k.rec_extras, &mut comp_ex, p.up, p.inh, true); }
+    let (mut bulk_recs, mut bulk_ex) = (vec![PaintRec::default(); o_end - oi], Vec::new());
+    assert!(check_copy_zero_delta_recs(&comp_recs, &mut bulk_recs, &comp_ex, &mut bulk_ex, comp_recs[0].range_mask, true));
+    for (a, b) in bulk_recs.iter().zip(&comp_recs) { assert_eq!((a.inst(&bulk_ex), a.hits(&bulk_ex), a.glyphs(&bulk_ex)), (b.inst(&comp_ex), b.hits(&comp_ex), b.glyphs(&comp_ex))); }
+}

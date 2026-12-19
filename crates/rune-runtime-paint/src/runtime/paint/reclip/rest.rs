@@ -181,6 +181,7 @@ impl PaintKeep {
         let sticky_frames_floor = if idle_rest { 16 } else { headroom_for::<[f32; 8]>(live_side.2, 16) };
         self.sticky_frame.shrink_clear(sticky_node_floor, sticky_frames_floor);
         self.seen.shrink_tight_clear(if idle_rest { 64 } else { headroom_1_125(live_nodes, 64) });
+        self.subtree_unfit.shrink_tight_clear(if idle_rest { 64 } else { headroom_1_125(live_nodes, 64) });
         shrink_twin_clear(&mut self.scan_flags, live_nodes, 64, idle_rest);
         for v in [&mut self.old, &mut self.end] {
             shrink_twin_clear(v, live_nodes, 64, idle_rest);
@@ -244,7 +245,7 @@ impl PaintKeep {
             + vb(&self.shift) + vb(&self.prev_shift)
             + vb(&self.shift_origins) + vb(&self.prev_shift_origins) + vb(&self.origin_remap)
             + vb(&self.hits) + vb(&self.wheel) + vb(&self.overlay) + vb(&self.help) + vb(&self.drop)
-            + vb(&self.drawn) + vb(&self.drawn_scale) + self.seen.heap_bytes()
+            + vb(&self.drawn) + vb(&self.drawn_scale) + self.seen.heap_bytes() + self.subtree_unfit.heap_bytes()
             + vb(&self.inh) + vb(&self.inh_clips) + vb(&self.inh_cold) + vb(&self.inh_mods) + self.sticky_frame.retained_bytes()
             + vb(&self.clip_remap) + vb(&self.cold_remap) + vb(&self.shifted_cold_remap) + vb(&self.mod_remap) + vb(&self.sticky_remap)
             + vb(&self.cur_virtual_origins) + vb(&self.prev_virtual_origins) + vb(&self.stepped_virtual_origins)
