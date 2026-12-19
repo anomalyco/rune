@@ -23,6 +23,7 @@ use crate::runtime::rect::intersect;
 #[doc(hidden)] pub mod latch;
 #[doc(hidden)] pub mod passthrough;
 #[doc(hidden)] pub mod pose;
+#[doc(hidden)] pub mod stationary;
 #[doc(hidden)] pub mod touch_pose;
 #[doc(hidden)] pub mod virtual_window;
 #[doc(hidden)] pub mod wheel_pose;
@@ -444,6 +445,7 @@ impl PaintRetainedCoreExt for RuntimeCore {
             has_pose_blocking_descendants,
             early_fallback,
             duplicate_id,
+            stationary: crate::present::StationaryCapture::default(),
         });
     }
 
@@ -455,7 +457,7 @@ impl PaintRetainedCoreExt for RuntimeCore {
         if !PresentBridge::ENABLED {
             return;
         }
-        let Some(cap) = self.paint.present.as_deref_mut().and_then(|p| p.open_capture.take()) else {
+        let Some(mut cap) = self.paint.present.as_deref_mut().and_then(|p| p.open_capture.take()) else {
             return;
         };
         self.close_retained_capture_slide(&cap);
@@ -528,6 +530,8 @@ impl PaintRetainedCoreExt for RuntimeCore {
             return;
         }
 
+        let (stationary_spans, stationary_span_count, stationary_targets) =
+            self.finalize_retained_stationary_spans(&mut cap, inst_start);
         // Outer ancestor clip entered as NO_CLIP, so every closed clip edge here is a real inner
         // rectangular clip authored inside the subtree — keep all inner clips intact!
         let base_scroll_offset = self.baked_scroll_offset_for_capture(cap.root_node, &cap.spec);
@@ -551,12 +555,14 @@ impl PaintRetainedCoreExt for RuntimeCore {
         if cap.cycles_active {
             self.paint.keep.or_insert().cycles.end_retained_capture(true);
         }
+        let active_stationary = &stationary_spans[..stationary_span_count as usize];
         let (content_hash, pages_mask) = rune_present::content::hash_and_scan_retained_content(
             cap.dpi_scale,
             cap.base_bounds,
             cap.base_clip,
             base_scroll_offset,
             &self.instances[inst_start..],
+            active_stationary,
         );
 
         let to_local_rect =
@@ -577,6 +583,8 @@ impl PaintRetainedCoreExt for RuntimeCore {
                 .prev_content(cap.spec.id)
                 .filter(|prev| {
                     prev.content_hash == content_hash
+                        && prev.stationary_span_count == stationary_span_count
+                        && prev.stationary_spans() == active_stationary
                         && instances_bytes_eq(&prev.instances, &self.instances[inst_start..])
                         && prev.marks.as_deref().map(Vec::as_slice) == marks_slice
                 })
@@ -620,43 +628,34 @@ impl PaintRetainedCoreExt for RuntimeCore {
         let Some(bridge) = self.paint.present.as_deref_mut() else {
             return;
         };
+        let to_stationary_rect =
+            |rect: [f32; 4]| retained_local_rect(rect, cap.base_bounds, rune_motion::Vec2::ZERO);
+        let mut has_stationary_targets = false;
         let mut targets = bridge.take_pooled_targets(self.hit.hits.len() - hit_start);
-        for (node_id, rect) in self.hit.hits.drain(hit_start..) {
+        for (rel_idx, (node_id, rect)) in self.hit.hits.drain(hit_start..).enumerate() {
             let target = TargetId(node_id.0);
             let generation = bridge.target_generation_for(target);
-            targets.push(RetainedTargetBinding {
-                target,
-                generation,
-                node_id,
-                local_rect: to_local_rect(rect),
-            });
+            let stationary = cap.stationary.contains_hit(rel_idx as u32);
+            has_stationary_targets |= stationary;
+            let local_rect = if stationary { to_stationary_rect(rect) } else { to_local_rect(rect) };
+            targets.push(RetainedTargetBinding { target, generation, node_id, local_rect, stationary });
         }
         let mut wheel_targets =
             bridge.take_pooled_wheel_targets(self.hit.wheel_hits.len() - wheel_start);
-        wheel_targets.extend(
-            self.hit
-                .wheel_hits
-                .drain(wheel_start..)
-                .map(|(id, r)| (id, to_local_rect(r))),
-        );
+        wheel_targets.extend(self.hit.wheel_hits.drain(wheel_start..).enumerate().map(|(i, (id, r))| {
+            (id, if cap.stationary.contains_wheel(i as u32) { to_stationary_rect(r) } else { to_local_rect(r) })
+        }));
         let mut help_targets =
             bridge.take_pooled_help_targets(self.hit.help_hits.len() - help_start);
-        help_targets.extend(
-            self.hit
-                .help_hits
-                .drain(help_start..)
-                .map(|(id, r, seq, link)| {
-                    (id, to_local_rect(r), seq.saturating_sub(hit_start), link)
-                }),
-        );
+        help_targets.extend(self.hit.help_hits.drain(help_start..).enumerate().map(|(i, (id, r, seq, link))| {
+            let lr = if cap.stationary.contains_help(i as u32) { to_stationary_rect(r) } else { to_local_rect(r) };
+            (id, lr, seq.saturating_sub(hit_start), link)
+        }));
         let mut overlay_local_rects =
             bridge.take_pooled_overlay_local_rects(self.hit.overlay_hits.len() - overlay_start);
-        overlay_local_rects.extend(
-            self.hit
-                .overlay_hits
-                .drain(overlay_start..)
-                .map(to_local_rect),
-        );
+        overlay_local_rects.extend(self.hit.overlay_hits.drain(overlay_start..).enumerate().map(|(i, r)| {
+            if cap.stationary.contains_overlay(i as u32) { to_stationary_rect(r) } else { to_local_rect(r) }
+        }));
         let overlay_occluders = bridge.take_pooled_overlay_occluders();
         self.hit.invalidate_grids();
 
@@ -695,6 +694,10 @@ impl PaintRetainedCoreExt for RuntimeCore {
                 painted_coverage,
                 virtual_window,
                 scroll_chrome: None,
+                stationary_span_count,
+                stationary_spans,
+                stationary_targets,
+                has_stationary_targets,
                 content_hash,
             },
         });

@@ -48,7 +48,7 @@ pub(super) fn fill_hit_regions(targets: &[RetainedTargetBinding], out: &mut Vec<
     out.extend(
         targets
             .iter()
-            .map(|t| HitRegion::new(t.target, t.generation, t.local_rect)),
+            .map(|t| HitRegion::new(t.target, t.generation, t.local_rect).with_stationary(t.stationary)),
     );
 }
 

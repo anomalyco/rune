@@ -23,7 +23,7 @@ fn collect_layer_slots(
     point: Vec2,
     base_len: usize,
     slot_of: impl Fn(&crate::present::RetainedLayerContent) -> Option<usize>,
-) -> Vec<(usize, usize, PresentRect, Vec2)> {
+) -> Vec<(usize, usize, PresentRect, Vec2, Vec2)> {
     let index_map = (bridge.contents.len() > 16).then(|| {
         bridge
             .contents
@@ -53,11 +53,12 @@ fn collect_layer_slots(
         if content.is_occluded_at(point) || reg.check_layer(sample.id, sample.generation).is_err() {
             continue;
         }
+        let stat_origin = sample.screen_bounds.origin();
         let origin = Vec2::new(
-            sample.screen_bounds.x - sample.snapped_scroll_offset.x,
-            sample.screen_bounds.y - sample.snapped_scroll_offset.y,
+            stat_origin.x - sample.snapped_scroll_offset.x,
+            stat_origin.y - sample.snapped_scroll_offset.y,
         );
-        slots.push((raw_slot.min(base_len), ci, clip, origin));
+        slots.push((raw_slot.min(base_len), ci, clip, origin, stat_origin));
     }
     rune_core::sort::sort_by_u64_key_stable(&mut slots, |s| !(s.0 as u64));
     slots
@@ -163,7 +164,22 @@ impl RuntimeCore {
             cur = self.tree.nodes[idx].parent();
         };
         let (content_delta, root_translation, clip) = bridge.presented_content_pose(content, self.present_event_time_s())?;
-        let delta = if root_idx == Some(i) && (target_node.scroll.is_some() || content.painted_coverage.fixed_viewport_box) { root_translation } else { content_delta };
+        let in_stationary = content.stationary_targets.count > 0 && {
+            let mut c = Some(i);
+            let mut found = false;
+            while let Some(idx) = c {
+                if content.stationary_targets.contains_node(self.tree.nodes[idx].id) {
+                    found = true;
+                    break;
+                }
+                if root_idx == Some(idx) {
+                    break;
+                }
+                c = self.tree.nodes[idx].parent();
+            }
+            found
+        };
+        let delta = if in_stationary || (root_idx == Some(i) && (target_node.scroll.is_some() || content.painted_coverage.fixed_viewport_box)) { root_translation } else { content_delta };
         Some((delta, root_translation, clip, root_idx))
     }
 
@@ -461,11 +477,12 @@ impl RuntimeCore {
 
         for base_idx in (0..=base_len).rev() {
             while li < layer_slots.len() && layer_slots[li].0 == base_idx {
-                let (_, ci, clip, origin) = layer_slots[li];
+                let (_, ci, clip, origin, stat_origin) = layer_slots[li];
                 li += 1;
-                for &(nid, local) in bridge.contents[ci].wheel_targets.iter().rev() {
-                    let world =
-                        PresentRect::new(origin.x + local.x, origin.y + local.y, local.w, local.h);
+                let content = &bridge.contents[ci];
+                for (idx, &(nid, local)) in content.wheel_targets.iter().enumerate().rev() {
+                    let o = if content.stationary_targets.contains_wheel(idx as u32) { stat_origin } else { origin };
+                    let world = PresentRect::new(o.x + local.x, o.y + local.y, local.w, local.h);
                     if let Some(cr) = world.intersect(clip)
                         && cr.contains(point)
                         && let Some(out) = f(nid, cr.edges())
@@ -529,16 +546,16 @@ impl RuntimeCore {
 
         for base_idx in (0..=base_len).rev() {
             while li < layer_slots.len() && layer_slots[li].0 == base_idx {
-                let (_, ci, clip, origin) = layer_slots[li];
+                let (_, ci, clip, origin, stat_origin) = layer_slots[li];
                 li += 1;
                 let content = &bridge.contents[ci];
                 let prefix = prefix_targets.get(ci).copied().unwrap_or_else(|| {
                     bridge.contents[..ci].iter().map(|c| c.targets.len()).sum()
                 });
                 let layer_hit_base = content.hit_slot.min(base_hits_len) + prefix;
-                for &(nid, local, local_seq, link) in content.help_targets.iter().rev() {
-                    let world =
-                        PresentRect::new(origin.x + local.x, origin.y + local.y, local.w, local.h);
+                for (idx, &(nid, local, local_seq, link)) in content.help_targets.iter().enumerate().rev() {
+                    let o = if content.stationary_targets.contains_help(idx as u32) { stat_origin } else { origin };
+                    let world = PresentRect::new(o.x + local.x, o.y + local.y, local.w, local.h);
                     if let Some(cr) = world.intersect(clip)
                         && cr.contains(point)
                         && contains(nid, cr.edges(), link)

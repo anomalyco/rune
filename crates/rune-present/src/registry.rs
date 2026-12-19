@@ -5,7 +5,7 @@
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
-use rune_core::fx::FxHashMap;
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use super::query::HitRejectReason;
 use super::types::{HitRegion, ResourceFence, RetainedLayerId, TargetGeneration, TargetId};
@@ -83,6 +83,7 @@ impl FenceTracker {
 pub struct TargetRegistry {
     live_layers: FxHashMap<RetainedLayerId, TargetGeneration>,
     live_targets: FxHashMap<TargetId, TargetGeneration>,
+    stationary_targets: FxHashSet<TargetId>,
 }
 
 impl TargetRegistry {
@@ -118,9 +119,18 @@ impl TargetRegistry {
         }
     }
 
+    /// Returns `true` when `(target, expected)` is live and registered with `stationary == true`.
+    #[inline]
+    pub fn is_target_stationary(&self, target: TargetId, expected: TargetGeneration) -> bool {
+        !self.stationary_targets.is_empty()
+            && self.live_targets.get(&target) == Some(&expected)
+            && self.stationary_targets.contains(&target)
+    }
+
     pub(crate) fn clear(&mut self) {
         self.live_layers.clear();
         self.live_targets.clear();
+        self.stationary_targets.clear();
     }
 
     pub(crate) fn register_layer(
@@ -132,6 +142,11 @@ impl TargetRegistry {
         self.live_layers.insert(id, generation);
         for region in hit_regions {
             self.live_targets.insert(region.target, region.generation);
+            if region.stationary {
+                self.stationary_targets.insert(region.target);
+            } else if !self.stationary_targets.is_empty() {
+                self.stationary_targets.remove(&region.target);
+            }
         }
     }
 
@@ -147,6 +162,9 @@ impl TargetRegistry {
         for region in hit_regions {
             if self.live_targets.get(&region.target) == Some(&region.generation) {
                 self.live_targets.remove(&region.target);
+                if !self.stationary_targets.is_empty() {
+                    self.stationary_targets.remove(&region.target);
+                }
             }
         }
     }
@@ -156,5 +174,6 @@ impl TargetRegistry {
             * (core::mem::size_of::<RetainedLayerId>() + core::mem::size_of::<TargetGeneration>())
             + self.live_targets.capacity()
                 * (core::mem::size_of::<TargetId>() + core::mem::size_of::<TargetGeneration>())
+            + self.stationary_targets.capacity() * core::mem::size_of::<TargetId>()
     }
 }

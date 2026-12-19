@@ -281,6 +281,7 @@ fn direct_leaf_band_omission_inside_small_populated_range_shrinks_proven_interva
             has_pose_blocking_descendants: false,
             early_fallback: None,
             duplicate_id: false,
+            stationary: Default::default(),
         });
         let synth_leaf = crate::runtime::paint::content::TextLeaf {
             i: para_idx,

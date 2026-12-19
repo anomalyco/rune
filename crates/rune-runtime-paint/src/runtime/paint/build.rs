@@ -178,11 +178,13 @@ impl PaintBuildCoreExt for RuntimeCore {
             if tree_order {
                 self.paint.keep.or_insert().cur_paint_index = paint_index;
             }
+            if self.tree.has_sticky && self.tree.has_retained_layer { self.maybe_open_retained_stationary_span(i); }
             if fallback_baked.is_none()
                 && !(self.tree.has_retained_layer && self.is_lazy_chrome_arm_node(i))
                 && let Some(len) = self.keep_or_paint(i, &pinh, pinh_clips, pcold_buf.as_ref(), &mut glyph_count, tree_order)
                     .or_else(|| self.try_skip_offscreen_subtree(i, &pinh, pinh_clips, pcold_buf.as_ref(), parent_cold, parent_clip_id, vp, s, tree_order))
             {
+                if self.tree.has_sticky && self.tree.has_retained_layer { self.close_retained_stationary_span_if_node(i); }
                 skip_to = paint_index + len;
                 continue;
             }

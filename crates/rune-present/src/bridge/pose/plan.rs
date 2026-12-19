@@ -5,8 +5,9 @@ use super::super::latch::used;
 use crate::composite::sample_outer_clip_px;
 use crate::frame::PresentedFrame;
 use crate::pose::{
-    ArmedPoseLayer, POSE_MAX_ARMED_LAYERS, POSE_MAX_CHROME_QUADS, PoseChromeQuad, PosePlan,
-    PoseRejectReason, compute_pose_projection, outer_clip_to_integer_scissor,
+    ArmedPoseLayer, POSE_MAX_ARMED_LAYERS, POSE_MAX_CHROME_QUADS, POSE_MAX_STATIONARY_SPANS,
+    PoseChromeQuad, PosePlan, PoseRejectReason, compute_pose_projection,
+    outer_clip_to_integer_scissor, stationary_spans_valid,
 };
 use crate::types::{CompositingMode, sanitize_scale};
 
@@ -135,6 +136,29 @@ impl PresentBridge {
             }
             None => ([PoseChromeQuad::default(); POSE_MAX_CHROME_QUADS], 0),
         };
+        if content.stationary_span_count as usize > POSE_MAX_STATIONARY_SPANS
+            || !stationary_spans_valid(
+                &content.stationary_spans,
+                content.stationary_span_count,
+                0,
+                retained_u32,
+            )
+            || (content.stationary_span_count > 0 && !content.painted_coverage.fixed_viewport_box)
+        {
+            return Err(PoseRejectReason::UnsupportedSubtree);
+        }
+        let stationary_span_count = content.stationary_span_count;
+        let mut stationary_spans = [[0u32; 2]; POSE_MAX_STATIONARY_SPANS];
+        for (dst, &[s, e]) in stationary_spans
+            .iter_mut()
+            .zip(content.stationary_spans())
+        {
+            let (Some(sa), Some(ea)) = (prefix_u32.checked_add(s), prefix_u32.checked_add(e))
+            else {
+                return Err(PoseRejectReason::ResourceBudgetExceeded);
+            };
+            *dst = [sa, ea];
+        }
         let projection = compute_pose_projection(sample, content, frame.dpi_scale);
         let armed = ArmedPoseLayer {
             layer_id: content.layer_id,
@@ -154,6 +178,8 @@ impl PresentBridge {
             painted_coverage: content.painted_coverage,
             virtual_window: content.virtual_window.clone(),
             scroll_chrome: content.scroll_chrome,
+            stationary_span_count,
+            stationary_spans,
             atlas_epoch,
             binding_epoch,
             last_frame_id: frame.frame_id,
@@ -172,6 +198,8 @@ impl PresentBridge {
             scissor_px,
             chrome_count,
             chrome,
+            stationary_span_count,
+            stationary_spans,
         };
         Ok((armed, plan))
     }

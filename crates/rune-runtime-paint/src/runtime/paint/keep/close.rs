@@ -84,10 +84,12 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 // A scope folded into its one primitive took its marker out: what its subtree
                 // recorded after the marker moved down one.
                 if folded {
+                    self.paint.invalidate_retained_stationary_after(start);
                     let owner_slot = self.retained_unmark_owner_slot(owner);
                     scan::unmark_after(self.paint.keep.or_insert(), owner, start, owner_slot, layer_opacity);
                 } else if self.instances.len() != before + 1 {
                     // A cached scope elided or replaced what it drew.
+                    self.paint.invalidate_retained_stationary_after(start);
                     self.paint.keep.or_insert().recs[owner].set_keep(false);
                 }
             }
@@ -114,6 +116,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 if closed.has_marker() { k.recs[p].set_has_marker(true); }
                 shift::fold_into_parent(&self.tree.nodes, &mut k.shift, closed, r, p);
             }
+            if self.retained_stationary_span_active() { self.close_retained_stationary_span_if_node(r); }
             if self.retained_capture_is_node(r) { self.close_open_retained_capture(); }
             #[cfg(debug_assertions)]
             if self.paint.keep.or_init().verify.get(r).is_some_and(|&o| o != NONE) { self.keep_check(r); }

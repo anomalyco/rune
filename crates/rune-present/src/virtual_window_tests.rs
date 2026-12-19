@@ -62,6 +62,8 @@ fn sample_cert() -> VirtualWindowCertificate {
         mounted_row_bounds: (90..115)
             .map(|r| ((r as f64) * 30.0, ((r + 1) as f64) * 30.0))
             .collect::<Arc<[(f64, f64)]>>(),
+        pinned_headers_len: 0,
+        pinned_headers: Default::default(),
     }
 }
 
@@ -154,6 +156,8 @@ fn begin_pose_and_bridge_rearm_gate_virtual_window_certificate_cleanly() {
         ),
         virtual_window: Some(cert.clone()),
         scroll_chrome: None,
+        stationary_span_count: 0,
+        stationary_spans: Default::default(),
         atlas_epoch: 1,
         binding_epoch: 1,
         last_frame_id: FrameId(1),
@@ -270,6 +274,10 @@ fn begin_pose_and_bridge_rearm_gate_virtual_window_certificate_cleanly() {
         painted_coverage: armed.painted_coverage,
         virtual_window: Some(cert.clone()),
         scroll_chrome: None,
+        stationary_span_count: 0,
+        stationary_spans: Default::default(),
+        stationary_targets: Default::default(),
+        has_stationary_targets: false,
         content_hash: 1,
     };
     bridge
@@ -440,6 +448,10 @@ fn composite_straddling_rounded_inner_layer_and_offset_fade_wrap_slice_once_with
         painted_coverage: PaintedCoverage::default(),
         virtual_window: None,
         scroll_chrome: None,
+        stationary_span_count: 0,
+        stationary_spans: Default::default(),
+        stationary_targets: Default::default(),
+        has_stationary_targets: false,
         content_hash: 9,
     };
 
@@ -562,6 +574,8 @@ fn composite_straddling_rounded_inner_layer_and_offset_fade_wrap_slice_once_with
         .with_threshold_bounds(tb),
         virtual_window: None,
         scroll_chrome: None,
+        stationary_span_count: 0,
+        stationary_spans: Default::default(),
         atlas_epoch: 1,
         binding_epoch: 1,
         last_frame_id: FrameId(1),
@@ -745,6 +759,10 @@ fn arm_attempt_state_machine_deferred_allows_same_rev_while_failed_suppresses_un
         painted_coverage: PaintedCoverage::default(),
         virtual_window: None,
         scroll_chrome: None,
+        stationary_span_count: 0,
+        stationary_spans: Default::default(),
+        stationary_targets: Default::default(),
+        has_stationary_targets: false,
         content_hash: 1,
     };
     let spec = RetainedLayerSpec::new(RetainedLayerId(7))
@@ -832,4 +850,22 @@ fn invalid_offset_bounds_fail_closed_without_clamping() {
     valid.has_visible_rows_observer = true;
     assert!(!valid.preserves_visible_range_at(f64::NAN));
     assert!(!valid.preserves_visible_range_at(f64::INFINITY));
+}
+
+#[test]
+fn certificate_validates_pinned_headers_bounds_and_slice() {
+    let mut cert = sample_cert();
+    let vp = PresentRect::new(0.0, 0.0, 320.0, 240.0);
+    cert.pinned_headers_len = 2;
+    cert.pinned_headers = [0, 40, 0, 0];
+    assert_eq!(cert.pinned_headers(), &[0, 40]);
+    assert!(cert.validate_static(NodeId(10), vp, 2.0));
+
+    let mut oob = cert.clone();
+    oob.pinned_headers[1] = 400;
+    assert!(!oob.validate_static(NodeId(10), vp, 2.0));
+
+    let mut too_many = cert.clone();
+    too_many.pinned_headers_len = (crate::pose::POSE_MAX_STATIONARY_SPANS as u8) + 1;
+    assert!(!too_many.validate_static(NodeId(10), vp, 2.0));
 }

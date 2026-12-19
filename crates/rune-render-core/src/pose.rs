@@ -413,6 +413,7 @@ impl Renderer {
                 !allow_encode_blur,
             )
             && !self.has_active_surfaces()
+            && plan.has_valid_stationary_spans()
             && chrome::validate_live_chrome_quads(plan, &self.kinds)
     }
 
@@ -534,6 +535,7 @@ impl Renderer {
                 &self.layers.pending_backdrop_filters,
             )
             || slices_have_clipped_backdrop_blur(prefix, suffix, [viewport.0, viewport.1])
+            || !plan.has_valid_stationary_spans()
         {
             self.disarm_pose();
             return false;

@@ -323,12 +323,15 @@ impl PresentBridge {
             if !remap(slice.as_mut_slice()) {
                 return false;
             }
+            let stat_n = (content.stationary_span_count as usize)
+                .min(crate::pose::POSE_MAX_STATIONARY_SPANS);
             content.content_hash = crate::content::hash_retained_content(
                 content.dpi_scale,
                 content.base_bounds,
                 content.base_clip,
                 content.base_scroll_offset,
                 slice.as_slice(),
+                &content.stationary_spans[..stat_n],
             );
             true
         };

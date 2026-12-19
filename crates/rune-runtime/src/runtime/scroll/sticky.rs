@@ -31,14 +31,20 @@ use virtual_stack::{virtual_sticky_section, virtual_sticky_stack_inset};
         .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y())
 }
 
-/// Phase-A rigid-translation regime for a vertical `.sticky_top` header inside a vertical scroll
-/// viewport (`PoseOnly` safe when `Unstuck` or `Pushed`, fails closed when `Clamped`).
+/// Rigid-translation / stationary regime for a vertical `.sticky_top` header inside a vertical
+/// scroll viewport (`PoseOnly` safe when `Unstuck`, strictly `Clamped`, or `Pushed`; fails closed
+/// on `ClampedBoundary`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[doc(hidden)] pub enum StickyTopPhase {
     /// Strictly before sticking (`y < y_stick`): sticky shift is constantly `0.0`.
     Unstuck { y_stick: f64 },
-    /// Actively clamped (`y_stick <= y <= y_push`): sticky shift varies with `y`.
-    Clamped,
+    /// Strictly clamped (`y_min <=/< y <=/< y_max`): `dy(y) = y - y_stick` cancels `-y` exactly,
+    /// keeping the entire subtree 100% stationary in screen space (with any `stuck_shadow`
+    /// saturated past `SHADOW_RAMP`).
+    Clamped { y_stick: f64, y_min: f64, min_inclusive: bool, y_max: f64, max_inclusive: bool },
+    /// Actively clamped on a boundary pixel, inside `SHADOW_RAMP`, nested (`depth > 0`), or under
+    /// an intermediate clipping ancestor; fails closed while preserving same-gesture re-arm.
+    ClampedBoundary,
     /// Strictly past push-out (`y > y_push`): sticky shift is constantly `(B_0 - T_0 - h).max(0.0)`.
     Pushed { y_push: f64 },
 }
@@ -555,10 +561,13 @@ impl RuntimeCore {
         }
         let nodes = &self.tree.nodes;
         let node = &nodes[node_idx];
-        let Some((StickyEdge::Top, inset, tail)) = node.sticky.as_deref().and_then(crate::el::Sticky::vertical)
-        else {
+        let Some(sticky) = node.sticky.as_deref() else {
             return Err(());
         };
+        let Some((StickyEdge::Top, inset, tail)) = sticky.vertical() else {
+            return Err(());
+        };
+        let mut depth_zero = sticky.depth() == 0;
         if !inset.is_finite()
             || self.scroll.hold_of(&node.path).is_some()
             || self.motion.fold_headers.values().any(|p| p == &node.path)
@@ -573,11 +582,23 @@ impl RuntimeCore {
         {
             return Err(());
         }
+        let mut ancestor_clips = false;
         let mut cur = node_idx;
         while cur != viewport_idx {
             let cn = &nodes[cur];
-            if cur != node_idx && cn.sticky.is_some() {
-                return Err(());
+            if cur != node_idx {
+                if cn.sticky.is_some() {
+                    return Err(());
+                }
+                if cn.clip_axes().is_some()
+                    || cn.collapsing()
+                    || cn.vis.clip_radius.is_some()
+                    || cn.vis.clip_corners.is_some()
+                    || cn.vis.clip.is_some()
+                    || self.paint.row_mask_at(cur) >= 0.0
+                {
+                    ancestor_clips = true;
+                }
             }
             if self.paint.row_dy_at(cur).abs() > 1e-3 {
                 return Err(());
@@ -624,6 +645,7 @@ impl RuntimeCore {
             virtual_sticky_section(nodes, &self.commit.virtuals, node_idx, p, StickyEdge::Top)
         {
             if depth > 0 {
+                depth_zero = false;
                 stack_inset = f64::from(virtual_sticky_stack_inset(
                     nodes, Some(&self.scroll), v, node_idx, p, row_idx, depth, |an| nodes[an].local.h,
                 ));
@@ -696,6 +718,38 @@ impl RuntimeCore {
         {
             return Ok(StickyTopPhase::Pushed { y_push: safe_y_push });
         }
-        Ok(StickyTopPhase::Clamped)
+        if ancestor_clips || !depth_zero {
+            return Ok(StickyTopPhase::ClampedBoundary);
+        }
+        let has_shadows = !sticky.shadows.is_empty();
+        let (y_min, min_inclusive, lo_ok) = if !has_shadows && y_stick <= 0.0 && b0 > t0 + h + 1e-3
+        {
+            (0.0, true, ref_y >= 0.0 && drawn_y.is_none_or(|d| d >= -1e-3))
+        } else {
+            let y_lo_raw = if has_shadows { y_stick + f64::from(SHADOW_RAMP) } else { y_stick };
+            // Pad inward by 2 whole device pixels past `ceil`/`floor` so the interior guard stays
+            // strictly `>= 1.0` full device pixel even after `f32`/`f64` rounding at fractional DPI.
+            let y_min = ((y_lo_raw * scale).ceil() + 2.0) / scale;
+            (
+                y_min,
+                false,
+                y_min.is_finite() && ref_y > y_min && drawn_y.is_none_or(|d| d > y_lo_raw + 1e-3),
+            )
+        };
+        let (y_max, max_inclusive, hi_ok) = if y_push.is_infinite() {
+            (f64::INFINITY, true, true)
+        } else {
+            let y_max = ((y_push * scale).floor() - 2.0) / scale;
+            (
+                y_max,
+                false,
+                y_max.is_finite() && ref_y < y_max && drawn_y.is_none_or(|d| d < y_push - 1e-3),
+            )
+        };
+        if lo_ok && hi_ok && (y_min < y_max || (y_min == y_max && min_inclusive && max_inclusive)) {
+            Ok(StickyTopPhase::Clamped { y_stick, y_min, min_inclusive, y_max, max_inclusive })
+        } else {
+            Ok(StickyTopPhase::ClampedBoundary)
+        }
     }
 }
