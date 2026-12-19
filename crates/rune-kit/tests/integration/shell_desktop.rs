@@ -680,6 +680,7 @@ fn split_view_sidebar_and_toggle_stay_below_modal_dialog_across_peek_states() {
         picked: usize,
         closed: Vec<usize>,
         dialog: bool,
+        long_hold: bool,
     }
 
     fn d_view(s: &D, _: &mut Cx<D>) -> El {
@@ -709,7 +710,7 @@ fn split_view_sidebar_and_toggle_stay_below_modal_dialog_across_peek_states() {
                     .edge(16.0, ms(40))
                     .toggle_delay(ms(80))
                     .below(56.0)
-                    .hold(HOLD_MARGIN, ms(100))
+                    .hold(HOLD_MARGIN, if s.long_hold { ms(60_000) } else { ms(100) })
                     .spring(Spring::new(0.18, 0.0)),
             );
         let mut layer = Vec::new();
@@ -842,7 +843,7 @@ fn split_view_sidebar_and_toggle_stay_below_modal_dialog_across_peek_states() {
     }
 
     let mut rt = Runtime::new(
-        D { sidebar: PaneState::new(SIDE_W), picked: 0, closed: Vec::new(), dialog: false },
+        D { sidebar: PaneState::new(SIDE_W), picked: 0, closed: Vec::new(), dialog: false, long_hold: false },
         d_view,
         (W, H),
         Env::new(true, 1.0),
@@ -888,7 +889,10 @@ fn split_view_sidebar_and_toggle_stay_below_modal_dialog_across_peek_states() {
     assert_dialog_above(&rt, "peek-left settled");
 
     // 3. Peek (`Peek::Shown`) -> open Dialog while still peeking (frame 0 & settled).
-    rt.update(|s, _| s.dialog = false);
+    rt.update(|s, _| {
+        s.dialog = false;
+        s.long_hold = true;
+    });
     rt.frame(1.0 / 60.0);
     open_peek(&mut rt);
     rt.update(|s, _| s.dialog = true);
@@ -896,12 +900,16 @@ fn split_view_sidebar_and_toggle_stay_below_modal_dialog_across_peek_states() {
     assert!(rt.state.sidebar.is_peeking(), "still peeking on frame 0 when dialog opens");
     assert_dialog_above(&rt, "peek-shown frame 0");
     settle(&mut rt, 1.0 / 60.0, 120);
+    assert!(rt.state.sidebar.is_peeking(), "peek must stay active across settle under long hold");
+    let peek_row = find(&rt, "row0");
+    assert!(peek_row.opacity > 0.5 && peek_row.rect[0] + peek_row.rect[2] > 4.0, "peek row0 must stay visible");
     assert_dialog_above(&rt, "peek-shown settled");
 
     // 4. Peek -> click sidebar-toggle to dock (`Peek::Docked`) -> open Dialog (mid-spring & settled).
     rt.pointer_move(600.0, 300.0);
     rt.update(|s, _| {
         s.dialog = false;
+        s.long_hold = false;
         s.sidebar.end_peek();
         s.sidebar.set_open(false);
     });
