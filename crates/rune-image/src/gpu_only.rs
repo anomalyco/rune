@@ -153,6 +153,7 @@ impl ReloadInput {
 
 pub(crate) struct ReloadSpec {
     pub(crate) input: ReloadInput,
+    pub(crate) svg_fonts: crate::cache::SvgFontSnapshot,
     pub(crate) waker: rune_core::Waker,
 }
 
@@ -376,6 +377,7 @@ impl GpuOnlyImage {
             if !crate::decode::decode_later(crate::decode::Job {
                 target: crate::decode::JobTarget::Reload(Arc::clone(self)),
                 input,
+                svg_fonts: self.reload.svg_fonts.clone(),
                 waker: self.reload.waker.clone(),
                 ktx2_register: None,
             }) {
@@ -404,7 +406,8 @@ pub(crate) fn run_reload_wasm(handle: Arc<GpuOnlyImage>, input: Input) {
             if !alive() {
                 return;
             }
-            let decoded = crate::cache::decode_input_web(input, &weak, &alive).await;
+            let svg_fonts = handle.reload.svg_fonts.clone();
+            let decoded = crate::cache::decode_input_web(input, svg_fonts, &weak, &alive).await;
             if let Some(Ok(decoded)) = decoded
                 && decoded.motion.is_none()
                 && decoded.is_non_empty()
@@ -423,7 +426,7 @@ pub(crate) fn run_reload_wasm(handle: Arc<GpuOnlyImage>, input: Input) {
         if !alive() {
             return;
         }
-        if let Some(Ok(decoded)) = input.decode(&alive)
+        if let Some(Ok(decoded)) = input.decode(&handle.reload.svg_fonts, &alive)
             && decoded.motion.is_none()
             && decoded.is_non_empty()
         {

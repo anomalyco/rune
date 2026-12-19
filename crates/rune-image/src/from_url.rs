@@ -24,8 +24,6 @@ use crate::mips::mip_chain;
 use crate::mips::mip_chain_with_intrinsic;
 #[cfg(all(test, any(feature = "svg", all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))))]
 use crate::svg::svg_rgba_with_size;
-#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", feature = "svg"))]
-use crate::svg::svg_rgba_with_size_and_limits;
 #[cfg(test)]
 use super::MAX_SIDE;
 #[cfg(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
@@ -130,9 +128,10 @@ impl ImageCache {
         hash.update(b"rune-url\0");
         hash.update(url.as_bytes());
         hash.update(&[0]);
+        let svg_fonts = crate::cache::SvgFontSnapshot::capture();
         hash.update(&px.to_le_bytes());
-        crate::cache::mix_svg_fonts(&mut hash);
-        self.request(*hash.finalize().as_bytes(), Input::Url(url.to_owned(), px))
+        svg_fonts.mix_hash(&mut hash);
+        self.request(*hash.finalize().as_bytes(), svg_fonts, Input::Url(url.to_owned(), px))
     }
 
     /// One image in several sizes, as an HTML `srcset`: `sources` are `(url, width in pixels)`,
@@ -161,9 +160,10 @@ impl ImageCache {
         hash.update(b"rune-url-set\0");
         hash.update(url.as_bytes());
         hash.update(&[0]);
+        let svg_fonts = crate::cache::SvgFontSnapshot::capture();
         hash.update(srcset.as_bytes());
-        crate::cache::mix_svg_fonts(&mut hash);
-        self.request_set(*hash.finalize().as_bytes(), Input::Url(url.to_owned(), width.max(1)), Some(srcset.into()))
+        svg_fonts.mix_hash(&mut hash);
+        self.request_set(*hash.finalize().as_bytes(), svg_fonts, Input::Url(url.to_owned(), width.max(1)), Some(srcset.into()))
     }
 }
 
@@ -273,11 +273,9 @@ pub(super) async fn land_in_slices(
     px: u32,
     max_raster_px: Option<u32>,
     limits: ImageLimits,
-    keep_going: &dyn Fn() -> bool,
+    svg_fonts: &crate::cache::SvgFontSnapshot, keep_going: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
-    if !keep_going() {
-        return None;
-    }
+    if !keep_going() { return None; }
     let (w, h, intrinsic, bytes) = match fetched {
         Fetched::Rgba(w, h, bytes) => {
             let (w, h, bytes) = match maybe_downsample_rgba(w, h, bytes, max_raster_px) {
@@ -288,14 +286,17 @@ pub(super) async fn land_in_slices(
         }
         Fetched::Svg(bytes) => {
             #[cfg(feature = "svg")]
-            let (w, h, intrinsic, bytes) = match svg_rgba_with_size_and_limits(&bytes, px, limits) {
+            let (w, h, intrinsic, bytes) = match crate::cache::svg_fonts::rgba_with_size_and_limits(&bytes, px, limits, svg_fonts) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(ImageError(format!("{url}: {e}")))),
             };
             #[cfg(not(feature = "svg"))]
-            let (w, h, intrinsic, bytes) = match crate::svg::header::rasterize_in_browser(url, &bytes, px, limits).await {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
+            let (w, h, intrinsic, bytes) = {
+                let _ = svg_fonts;
+                match crate::svg::header::rasterize_in_browser(url, &bytes, px, limits).await {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                }
             };
             (w, h, Some(intrinsic), bytes)
         }
@@ -358,50 +359,38 @@ impl Drop for FetchCancelGuard {
 /// in main-thread slices. Returns `None` if `keep_going` turns false mid-decode.
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 pub(super) async fn fetch_and_land_in_slices(
-    url: &str,
-    px: u32,
-    state: &std::sync::Weak<crate::State>,
-    keep_going: &dyn Fn() -> bool,
+    url: &str, px: u32, svg_fonts: &crate::cache::SvgFontSnapshot,
+    state: &std::sync::Weak<crate::State>, keep_going: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
-    fetch_and_land_in_slices_with_limits(url, px, None, ImageLimits::new(), true, state, keep_going).await
+    fetch_and_land_in_slices_with_limits(url, px, None, ImageLimits::new(), true, svg_fonts, state, keep_going).await
 }
 
 /// Fetches `url` and decodes it under `limits` (`ImageCache::file_with_limits` on web).
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 pub(super) async fn fetch_and_land_with_limits_in_slices(
-    url: &str,
-    px: u32,
-    limits: ImageLimits,
-    state: &std::sync::Weak<crate::State>,
-    keep_going: &dyn Fn() -> bool,
+    url: &str, px: u32, limits: ImageLimits, svg_fonts: &crate::cache::SvgFontSnapshot,
+    state: &std::sync::Weak<crate::State>, keep_going: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
     let allow_anim = animated::web::allow_browser_animation(None, limits);
-    fetch_and_land_in_slices_with_limits(url, px, None, limits, allow_anim, state, keep_going).await
+    fetch_and_land_in_slices_with_limits(url, px, None, limits, allow_anim, svg_fonts, state, keep_going).await
 }
 
 /// Fetches `url` and decodes it scaled to `max_px` under `limits` (`ImageCache::file_scaled` /
 /// `file_scaled_with_limits` on web).
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 pub(super) async fn fetch_and_land_scaled_in_slices(
-    url: &str,
-    max_px: u32,
-    limits: ImageLimits,
-    state: &std::sync::Weak<crate::State>,
-    keep_going: &dyn Fn() -> bool,
+    url: &str, max_px: u32, limits: ImageLimits, svg_fonts: &crate::cache::SvgFontSnapshot,
+    state: &std::sync::Weak<crate::State>, keep_going: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
     let allow_anim = animated::web::allow_browser_animation(Some(max_px), limits);
-    fetch_and_land_in_slices_with_limits(url, max_px, Some(max_px), limits, allow_anim, state, keep_going).await
+    fetch_and_land_in_slices_with_limits(url, max_px, Some(max_px), limits, allow_anim, svg_fonts, state, keep_going).await
 }
 
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 async fn fetch_and_land_in_slices_with_limits(
-    url: &str,
-    svg_px: u32,
-    max_raster_px: Option<u32>,
-    limits: ImageLimits,
-    allow_animation: bool,
-    state: &std::sync::Weak<crate::State>,
-    keep_going: &dyn Fn() -> bool,
+    url: &str, svg_px: u32, max_raster_px: Option<u32>, limits: ImageLimits,
+    allow_animation: bool, svg_fonts: &crate::cache::SvgFontSnapshot,
+    state: &std::sync::Weak<crate::State>, keep_going: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
     use std::sync::atomic::Ordering;
     use wasm_bindgen::JsCast;
@@ -439,7 +428,7 @@ async fn fetch_and_land_in_slices_with_limits(
     }
     if is_svg {
         rune_core::web_promise::JsFuture::from(next_task()).await.ok();
-        return land_in_slices(url, Fetched::Svg(bytes), svg_px, None, limits, keep_going).await;
+        return land_in_slices(url, Fetched::Svg(bytes), svg_px, None, limits, svg_fonts, keep_going).await;
     }
     decode_and_land_in_browser(url, &bytes, &mime, limits, max_raster_px, allow_animation, keep_going).await
 }
@@ -575,7 +564,7 @@ pub(super) async fn decode_and_land_in_browser(
             if !limits.fits(w, h, 4) {
                 return Some(Err(ImageError(format!("{label}: exceeds pixel budget"))));
             }
-            land_in_slices(label, Fetched::Rgba(w, h, rgba), 0, max_raster_px, limits, keep_going).await
+            land_in_slices(label, Fetched::Rgba(w, h, rgba), 0, max_raster_px, limits, &crate::cache::SvgFontSnapshot::empty(), keep_going).await
         }
     }
 }

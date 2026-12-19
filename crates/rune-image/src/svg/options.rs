@@ -150,7 +150,7 @@ impl SvgRasterOptions {
             self.fonts.iter().map(|b: &Arc<[u8]>| b.as_ref()),
             self.fallback_family.as_deref(),
         );
-        Ok(Some(DefaultSvgFonts { hash, set }))
+        Ok(Some(DefaultSvgFonts::new(hash, set)))
     }
 }
 
@@ -158,12 +158,33 @@ impl SvgRasterOptions {
 #[cfg(feature = "svg-text")]
 pub(super) const NO_SVG_FONTS_HASH: [u8; 32] = [0u8; 32];
 
+#[cfg(feature = "svg-text")]
+struct DefaultSvgFontsInner {
+    hash: [u8; 32],
+    set: Arc<rune_svg::FontSet>,
+}
+
 /// Pre-validated, shared SVG `<text>` font collection paired with its deterministic BLAKE3 digest.
+/// Kept behind a single `Arc` so `Option<DefaultSvgFonts>` stays pointer-sized (8 bytes on 64-bit).
 #[cfg(feature = "svg-text")]
 #[derive(Clone)]
-pub(crate) struct DefaultSvgFonts {
-    pub(super) hash: [u8; 32],
-    pub(super) set: Arc<rune_svg::FontSet>,
+pub(crate) struct DefaultSvgFonts(Arc<DefaultSvgFontsInner>);
+
+#[cfg(feature = "svg-text")]
+impl DefaultSvgFonts {
+    fn new(hash: [u8; 32], set: Arc<rune_svg::FontSet>) -> Self {
+        Self(Arc::new(DefaultSvgFontsInner { hash, set }))
+    }
+
+    #[inline]
+    pub(crate) fn hash(&self) -> [u8; 32] {
+        self.0.hash
+    }
+
+    #[inline]
+    pub(super) fn font_set(&self) -> Arc<rune_svg::FontSet> {
+        Arc::clone(&self.0.set)
+    }
 }
 
 #[cfg(feature = "svg-text")]
@@ -239,10 +260,7 @@ pub(super) fn build_default_from_slices(
         set.set_fallback_family(fb);
     }
     let hash = hash_svg_fonts(accepted, fallback_family);
-    Some(DefaultSvgFonts {
-        hash,
-        set: Arc::new(set),
-    })
+    Some(DefaultSvgFonts::new(hash, Arc::new(set)))
 }
 
 #[cfg(feature = "svg-text")]
@@ -263,18 +281,8 @@ pub(crate) fn snapshot_default_svg_fonts() -> Option<DefaultSvgFonts> {
 }
 
 #[cfg(feature = "svg-text")]
-pub(crate) fn hash_default_svg_fonts(hasher: &mut rune_core::blake3::Hasher) {
-    if !has_default_svg_fonts() {
-        return;
-    }
-    let Some(fonts_hash) = default_svg_fonts_lock()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|fonts| fonts.hash)
-    else {
-        return;
-    };
+#[inline]
+pub(crate) fn hash_svg_fonts_digest(hasher: &mut rune_core::blake3::Hasher, fonts_hash: [u8; 32]) {
     if fonts_hash != NO_SVG_FONTS_HASH {
         hasher.update(b"\0rune-svg-fonts\0");
         hasher.update(&fonts_hash);

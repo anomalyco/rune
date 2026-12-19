@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use crate::decode::{has_svg_extension, is_svg};
 use crate::mips::mip_chain_from_owned_alive;
-use crate::svg::svg_rgba_with_size;
 use crate::{DecodeFailure, Decoded, ImageError};
 
 pub(crate) use index::*;
@@ -212,10 +211,16 @@ pub(crate) fn icon_file_scaled(
 
 /// Decodes a resolved icon file (PNG/raster or SVG at `raster_px`), distinguishing missing
 /// files (`not_found: true`) from corrupt/unreadable/oversized files (`not_found: false`).
-pub(crate) fn decode_icon_file(file: &Path, raster_px: u32) -> Result<IconRaster, DecodeFailure> {
+pub(crate) fn decode_icon_file(
+    file: &Path,
+    raster_px: u32,
+    svg_fonts: &crate::cache::SvgFontSnapshot,
+) -> Result<IconRaster, DecodeFailure> {
     let bytes = read_bounded_bytes(file, MAX_ICON_FILE_BYTES)?;
     if has_svg_extension(file) || is_svg(&bytes) {
-        let (w, h, intrinsic, rgba) = svg_rgba_with_size(&bytes, raster_px).map_err(DecodeFailure::from)?;
+        let (w, h, intrinsic, rgba) = crate::cache::svg_fonts::rgba_with_size_and_limits(
+            &bytes, raster_px, crate::ImageLimits::new(), svg_fonts,
+        ).map_err(DecodeFailure::from)?;
         return Ok((w, h, Some(intrinsic), rgba));
     }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -262,12 +267,14 @@ pub(crate) fn themed_icon_rgba_in(
     let icon_dirs = icon_dirs_from(data_dirs, home);
     let pixmap_dirs = pixmap_dirs_from(data_dirs);
     let Some(file) = find_icon_in_dirs(names, theme, px, scale, &icon_dirs, &pixmap_dirs, global_cache()) else { return Ok(None); };
-    let (w, h, _, rgba) = decode_icon_file(&file, px.saturating_mul(scale).clamp(1, 1024)).map_err(|f| f.error)?;
+    let svg_fonts = crate::cache::SvgFontSnapshot::capture();
+    let (w, h, _, rgba) = decode_icon_file(&file, px.saturating_mul(scale).clamp(1, 1024), &svg_fonts).map_err(|f| f.error)?;
     Ok(Some((w, h, rgba)))
 }
 
 pub(crate) fn decode_themed_icon_in(
     names: &[String], theme: Option<&str>, nominal_px: u32, scale: u32, raster_px: u32, data_dirs: &[PathBuf], home: Option<&Path>,
+    svg_fonts: &crate::cache::SvgFontSnapshot,
 ) -> Result<Decoded, DecodeFailure> {
     let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let icon_dirs = icon_dirs_from(data_dirs, home);
@@ -276,7 +283,7 @@ pub(crate) fn decode_themed_icon_in(
         let label = if name_refs.is_empty() { "<empty>".to_owned() } else { name_refs.join(", ") };
         return Err(DecodeFailure::not_found(format!("no themed icon for {label}")));
     };
-    let (w, h, intrinsic, rgba) = decode_icon_file(&file, raster_px)?;
+    let (w, h, intrinsic, rgba) = decode_icon_file(&file, raster_px, svg_fonts)?;
     mip_chain_from_owned_alive(w, h, rgba, intrinsic, crate::ColorGamut::Srgb, true, &|| true)
         .expect("always alive")
         .map_err(DecodeFailure::from)

@@ -432,6 +432,7 @@ fn decode_queue_pops_highest_recency_lifo_promotes_touched_skips_dead_and_ages()
         DecodeWork::Job(Job {
             target: JobTarget::Image(Arc::downgrade(state)),
             input: Input::Rgba(1, 1, vec![255, 255, 255, 255].into()),
+            svg_fonts: crate::cache::SvgFontSnapshot::empty(),
             waker: Arc::new(|| {}),
             ktx2_register: None,
         })

@@ -124,7 +124,6 @@ fn set_default_svg_fonts_renders_text_and_separates_cache_keys() {
     let after_keyed = cache.load_keyed(key, TEXT_SVG);
     let after_resized = cache.load_resized(TEXT_SVG, [96.0, 48.0], 1.0, SurfaceFit::Fit);
     let after_file = cache.file(&tmp_path, 96.0, 1.0);
-    let _removed = std::fs::remove_file(&tmp_path);
 
     for (label, before, after) in [
         ("svg", &before_svg, &after_svg),
@@ -141,6 +140,7 @@ fn set_default_svg_fonts_renders_text_and_separates_cache_keys() {
         let ink = count_non_transparent(&wait_rgba(after));
         assert!(ink > 0, "{label}: expected rendered text ink, got {ink}");
     }
+    let _removed = std::fs::remove_file(&tmp_path);
 
     // fetch_keyed continues to share the exact ImageId with load_keyed.
     let fetched = cache.fetch_keyed(key, |_| Ok(Arc::from(TEXT_SVG)));
@@ -272,4 +272,114 @@ fn reset_clears_invalid_preserves_and_switching_changes_output() {
     let img_cleared = cache.svg(TEXT_SVG, 96.0, 1.0);
     assert_ne!(img_cleared.id(), img_mono.id());
     assert_eq!(count_non_transparent(&wait_rgba(&img_cleared)), 0);
+}
+
+#[test]
+fn inflight_fetch_uses_snapshot_captured_at_key_derivation() {
+    let _guard = DefaultSvgFontsGuard::lock();
+    let Some(inter) = load_repo_font("Inter-Regular.ttf") else {
+        return;
+    };
+    let Some(mono) = load_repo_font("IBMPlexMono-Regular.ttf") else {
+        return;
+    };
+    let cache = new_cache();
+    let key: ImageId = [0x99u8; 32];
+
+    // Capture expected unscaled outputs for Inter and IBM Plex Mono separately.
+    ImageCache::set_default_svg_fonts(
+        &SvgRasterOptions::new(0)
+            .font_bytes(inter.clone())
+            .fallback_family("Inter"),
+    )
+    .expect("set Inter");
+    let expected_inter = wait_rgba(&cache.load(TEXT_SVG));
+    assert!(count_non_transparent(&expected_inter) > 0);
+
+    ImageCache::set_default_svg_fonts(
+        &SvgRasterOptions::new(0)
+            .font_bytes(mono.clone())
+            .fallback_family("IBM Plex Mono"),
+    )
+    .expect("set Mono");
+    let expected_mono = wait_rgba(&cache.load(TEXT_SVG));
+    assert_ne!(expected_inter, expected_mono);
+
+    // Queue fetch_keyed while Inter is active; switch global default to Mono while blocked.
+    ImageCache::set_default_svg_fonts(
+        &SvgRasterOptions::new(0)
+            .font_bytes(inter)
+            .fallback_family("Inter"),
+    )
+    .expect("restore Inter");
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let inflight = cache.fetch_keyed(key, move |_| {
+        started_tx.send(()).expect("signal fetch started");
+        release_rx.recv().expect("wait for release");
+        Ok(Arc::from(TEXT_SVG))
+    });
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("fetch worker entered closure");
+
+    ImageCache::set_default_svg_fonts(
+        &SvgRasterOptions::new(0)
+            .font_bytes(mono)
+            .fallback_family("IBM Plex Mono"),
+    )
+    .expect("switch global default to Mono mid-flight");
+    release_tx.send(()).expect("release fetch");
+
+    assert_eq!(
+        wait_rgba(&inflight),
+        expected_inter,
+        "in-flight entry must render with the Inter snapshot captured when its ImageId was derived"
+    );
+
+    // Also verify switching global default to None mid-flight does not clear an in-flight entry.
+    let key_clear: ImageId = [0x9Au8; 32];
+    let (started_tx2, started_rx2) = std::sync::mpsc::channel();
+    let (release_tx2, release_rx2) = std::sync::mpsc::channel();
+    let inflight_mono = cache.fetch_keyed(key_clear, move |_| {
+        started_tx2.send(()).expect("signal second fetch started");
+        release_rx2.recv().expect("wait for second release");
+        Ok(Arc::from(TEXT_SVG))
+    });
+    started_rx2
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("second fetch worker entered closure");
+    ImageCache::set_default_svg_fonts(&SvgRasterOptions::new(0)).expect("clear global default");
+    release_tx2.send(()).expect("release second fetch");
+    assert_eq!(wait_rgba(&inflight_mono), expected_mono);
+}
+
+#[test]
+fn icon_cache_keys_separate_when_default_svg_fonts_change() {
+    let _guard = DefaultSvgFontsGuard::lock();
+    let Some(inter) = load_repo_font("Inter-Regular.ttf") else {
+        return;
+    };
+    let cache = new_cache();
+    let app_before = cache
+        .app_icon_scaled("rune-nonexistent-app.desktop", 32.0, 1.0)
+        .id();
+    let themed_before = cache
+        .themed_icon(&["rune-nonexistent-icon"], Some("hicolor"), 32.0, 1.0)
+        .id();
+
+    ImageCache::set_default_svg_fonts(
+        &SvgRasterOptions::new(0)
+            .font_bytes(inter)
+            .fallback_family("Inter"),
+    )
+    .expect("set Inter");
+    let app_after = cache
+        .app_icon_scaled("rune-nonexistent-app.desktop", 32.0, 1.0)
+        .id();
+    let themed_after = cache
+        .themed_icon(&["rune-nonexistent-icon"], Some("hicolor"), 32.0, 1.0)
+        .id();
+    assert_ne!(app_before, app_after);
+    assert_ne!(themed_before, themed_after);
 }

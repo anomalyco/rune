@@ -31,9 +31,11 @@ impl ImageCache {
         hash.update(b"rune-app-icon\0");
         hash.update(path.as_os_str().as_encoded_bytes());
         hash.update(&[0]);
+        let svg_fonts = crate::cache::SvgFontSnapshot::capture();
         hash.update(&size_pt.to_bits().to_le_bytes());
         hash.update(&scale.to_bits().to_le_bytes());
-        self.request(*hash.finalize().as_bytes(), Input::Icon(Box::new((path, nominal_px, scale_int, raster_px))))
+        svg_fonts.mix_hash(&mut hash);
+        self.request(*hash.finalize().as_bytes(), svg_fonts, Input::Icon(Box::new((path, nominal_px, scale_int, raster_px))))
     }
 }
 
@@ -60,7 +62,7 @@ pub fn app_icon_rgba(path: &std::path::Path, px: u32) -> Result<(u32, u32, Vec<u
     #[cfg(target_os = "windows")]
     { windows_icon(path, px).map_err(|f| f.error) }
     #[cfg(target_os = "linux")]
-    { linux_icon(path, px, 1, px).map(|(w, h, _, rgba)| (w, h, rgba)).map_err(|f| f.error) }
+    { linux_icon(path, px, 1, px, &crate::cache::SvgFontSnapshot::capture()).map(|(w, h, _, rgba)| (w, h, rgba)).map_err(|f| f.error) }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     { let _ = path; Err(ImageError("app_icon is unsupported on this platform".into())) }
 }
@@ -71,13 +73,14 @@ pub(crate) fn app_icon_decoded(
     nominal_px: u32,
     scale: u32,
     raster_px: u32,
+    svg_fonts: &crate::cache::SvgFontSnapshot,
 ) -> Result<Decoded, DecodeFailure> {
     if raster_px == 0 || raster_px > 1024 {
         return Err(DecodeFailure::from(ImageError("app icon size must be 1..=1024 pixels".into())));
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = (nominal_px, scale);
+        let _ = (nominal_px, scale, svg_fonts);
         let (w, h, bytes) = macos_icon(path, raster_px)?;
         mip_chain_from_owned_alive(w, h, bytes, None, crate::ColorGamut::Srgb, true, &|| true)
             .expect("always alive")
@@ -85,7 +88,7 @@ pub(crate) fn app_icon_decoded(
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = (nominal_px, scale);
+        let _ = (nominal_px, scale, svg_fonts);
         let (w, h, bytes) = windows_icon(path, raster_px)?;
         mip_chain_from_owned_alive(w, h, bytes, None, crate::ColorGamut::Srgb, true, &|| true)
             .expect("always alive")
@@ -93,14 +96,14 @@ pub(crate) fn app_icon_decoded(
     }
     #[cfg(target_os = "linux")]
     {
-        let (w, h, intrinsic, bytes) = linux_icon(path, nominal_px, scale, raster_px)?;
+        let (w, h, intrinsic, bytes) = linux_icon(path, nominal_px, scale, raster_px, svg_fonts)?;
         mip_chain_from_owned_alive(w, h, bytes, intrinsic, crate::ColorGamut::Srgb, true, &|| true)
             .expect("always alive")
             .map_err(DecodeFailure::from)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
-        let _ = (path, nominal_px, scale);
+        let _ = (path, nominal_px, scale, svg_fonts);
         Err(DecodeFailure::from(ImageError("app_icon is unsupported on this platform".into())))
     }
 }
@@ -188,6 +191,7 @@ fn linux_icon(
     nominal_px: u32,
     scale: u32,
     raster_px: u32,
+    svg_fonts: &crate::cache::SvgFontSnapshot,
 ) -> Result<(u32, u32, Option<[f32; 2]>, Vec<u8>), DecodeFailure> {
     let file = if path.extension().is_some_and(|e| e == "desktop") {
         let dirs = super::freedesktop::data_dirs();
@@ -197,7 +201,7 @@ fn linux_icon(
     } else {
         path.to_path_buf()
     };
-    super::freedesktop::decode_icon_file(&file, raster_px)
+    super::freedesktop::decode_icon_file(&file, raster_px, svg_fonts)
 }
 
 #[cfg(target_os = "macos")]

@@ -188,7 +188,7 @@ pub(super) fn preflight_decoded_image_bytes(
     image_limits: ImageLimits,
 ) -> Result<usize, LottieError> {
     let dims = if crate::decode::is_svg(raw) {
-        crate::svg::svg_preflight_dimensions(raw, image_limits)
+        crate::cache::svg_fonts::preflight_dimensions(raw, image_limits, &crate::cache::SvgFontSnapshot::empty())
     } else {
         crate::header::probe_dimensions_with_limits(raw, image_limits)
     };

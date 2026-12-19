@@ -27,8 +27,8 @@ mod options;
 pub use options::SvgRasterOptions;
 #[cfg(feature = "svg-text")]
 pub(crate) use options::{
-    DefaultSvgFonts, has_default_svg_fonts, hash_default_svg_fonts,
-    seed_default_svg_fonts_if_unset, set_default_svg_fonts_if_unset, snapshot_default_svg_fonts,
+    DefaultSvgFonts, has_default_svg_fonts, hash_svg_fonts_digest, seed_default_svg_fonts_if_unset,
+    set_default_svg_fonts_if_unset, snapshot_default_svg_fonts,
 };
 pub use rune_core::svg_sanitize as sanitize;
 
@@ -180,11 +180,11 @@ fn map_err(err: rune_svg::SvgError) -> ImageError {
 }
 
 #[cfg(feature = "svg-text")]
-fn unpack_default_fonts(
-    fonts: Option<&DefaultSvgFonts>,
+fn unpack_snapshot(
+    fonts: &crate::cache::SvgFontSnapshot,
 ) -> ([u8; 32], Option<Arc<rune_svg::FontSet>>) {
-    match fonts {
-        Some(f) => (f.hash, Some(Arc::clone(&f.set))),
+    match fonts.as_default() {
+        Some(f) => (f.hash(), Some(f.font_set())),
         None => (options::NO_SVG_FONTS_HASH, None),
     }
 }
@@ -236,12 +236,15 @@ pub fn svg_icon_compile_options(current_color: [u8; 4]) -> rune_svg::CompileOpti
 pub(crate) fn svg_preflight_dimensions_with_fonts(
     bytes: &[u8],
     limits: ImageLimits,
-    #[cfg(feature = "svg-text")] fonts: Option<&DefaultSvgFonts>,
+    fonts: &crate::cache::SvgFontSnapshot,
 ) -> Result<(u32, u32), ImageError> {
     #[cfg(feature = "svg-text")]
-    let (fonts_hash, font_set) = unpack_default_fonts(fonts);
+    let (fonts_hash, font_set) = unpack_snapshot(fonts);
     #[cfg(not(feature = "svg-text"))]
-    let fonts_hash = [0u8; 32];
+    let fonts_hash = {
+        let _ = fonts;
+        [0u8; 32]
+    };
     let opts = build_options(
         limits,
         false,
@@ -258,26 +261,22 @@ pub fn svg_preflight_dimensions(
     bytes: &[u8],
     limits: ImageLimits,
 ) -> Result<(u32, u32), ImageError> {
-    #[cfg(feature = "svg-text")]
-    let fonts = snapshot_default_svg_fonts();
-    svg_preflight_dimensions_with_fonts(
-        bytes,
-        limits,
-        #[cfg(feature = "svg-text")]
-        fonts.as_ref(),
-    )
+    svg_preflight_dimensions_with_fonts(bytes, limits, &crate::cache::SvgFontSnapshot::capture())
 }
 
 pub(crate) fn svg_pixmap_with_fonts(
     bytes: &[u8],
     px: u32,
     limits: ImageLimits,
-    #[cfg(feature = "svg-text")] fonts: Option<&DefaultSvgFonts>,
+    fonts: &crate::cache::SvgFontSnapshot,
 ) -> Result<(u32, u32, [f32; 2], rune_svg::Pixmap), ImageError> {
     #[cfg(feature = "svg-text")]
-    let (fonts_hash, font_set) = unpack_default_fonts(fonts);
+    let (fonts_hash, font_set) = unpack_snapshot(fonts);
     #[cfg(not(feature = "svg-text"))]
-    let fonts_hash = [0u8; 32];
+    let fonts_hash = {
+        let _ = fonts;
+        [0u8; 32]
+    };
     let opts = build_options(
         limits,
         true,
@@ -288,40 +287,33 @@ pub(crate) fn svg_pixmap_with_fonts(
     rune_svg::render_compiled_svg_pixmap(&compiled, px, &opts).map_err(map_err)
 }
 
-/// Rasterizes an SVG or SVGZ into a premultiplied [`rune_svg::Pixmap`], reusing the bounded
-/// compiled-SVG cache across multi-size loads.
-pub(crate) fn svg_pixmap_with_size_and_limits(
+/// Rasterizes an SVG or SVGZ directly into a linear-premultiplied `Decoded` mip chain using the
+/// caller-supplied `fonts` snapshot (reusing the compiled-SVG cache without reading global state).
+pub(crate) fn svg_mip_chain_alive_with_fonts(
     bytes: &[u8],
     px: u32,
     limits: ImageLimits,
-) -> Result<(u32, u32, [f32; 2], rune_svg::Pixmap), ImageError> {
-    #[cfg(feature = "svg-text")]
-    let fonts = snapshot_default_svg_fonts();
-    svg_pixmap_with_fonts(
-        bytes,
-        px,
-        limits,
-        #[cfg(feature = "svg-text")]
-        fonts.as_ref(),
-    )
-}
-
-/// Rasterizes an SVG or SVGZ directly into a linear-premultiplied `Decoded` mip chain (reusing the
-/// compiled-SVG cache and avoiding any straight-alpha round-trip allocation).
-pub(crate) fn svg_mip_chain_alive(
-    bytes: &[u8],
-    px: u32,
-    limits: ImageLimits,
+    fonts: &crate::cache::SvgFontSnapshot,
     alive: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
     if !alive() {
         return None;
     }
-    let (w, h, intrinsic, pm) = match svg_pixmap_with_size_and_limits(bytes, px, limits) {
+    let (w, h, intrinsic, pm) = match svg_pixmap_with_fonts(bytes, px, limits, fonts) {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
     crate::mips::mip_chain_from_pixmap_alive(w, h, pm, Some(intrinsic), limits.mips(), alive)
+}
+
+pub(crate) fn svg_rgba_with_size_and_limits_with_fonts(
+    bytes: &[u8],
+    px: u32,
+    limits: ImageLimits,
+    fonts: &crate::cache::SvgFontSnapshot,
+) -> Result<(u32, u32, [f32; 2], Vec<u8>), ImageError> {
+    let (w, h, intrinsic, pm) = svg_pixmap_with_fonts(bytes, px, limits, fonts)?;
+    Ok((w, h, intrinsic, pm.into_straight_rgba()))
 }
 
 /// Like [`svg_rgba`], also returning the SVG document's resolved intrinsic CSS-pixel dimensions
@@ -339,8 +331,12 @@ pub fn svg_rgba_with_size_and_limits(
     px: u32,
     limits: ImageLimits,
 ) -> Result<(u32, u32, [f32; 2], Vec<u8>), ImageError> {
-    let (w, h, intrinsic, pm) = svg_pixmap_with_size_and_limits(bytes, px, limits)?;
-    Ok((w, h, intrinsic, pm.into_straight_rgba()))
+    svg_rgba_with_size_and_limits_with_fonts(
+        bytes,
+        px,
+        limits,
+        &crate::cache::SvgFontSnapshot::capture(),
+    )
 }
 
 #[doc(hidden)]
@@ -354,9 +350,9 @@ pub fn svg_rgba(bytes: &[u8], px: u32) -> Result<(u32, u32, Vec<u8>), ImageError
 pub fn svg_rgba_cover(bytes: &[u8], px: u32) -> Result<Vec<u8>, ImageError> {
     let limits = ImageLimits::new();
     #[cfg(feature = "svg-text")]
-    let fonts = snapshot_default_svg_fonts();
+    let fonts = crate::cache::SvgFontSnapshot::capture();
     #[cfg(feature = "svg-text")]
-    let (fonts_hash, font_set) = unpack_default_fonts(fonts.as_ref());
+    let (fonts_hash, font_set) = unpack_snapshot(&fonts);
     #[cfg(not(feature = "svg-text"))]
     let fonts_hash = [0u8; 32];
     let opts = build_options(
@@ -420,8 +416,12 @@ pub fn svg_rgba_with_options(
     {
         let fonts = options.build_font_set()?;
         if fonts.is_none() {
-            let (w, h, _, pm) =
-                svg_pixmap_with_fonts(bytes, options.max_side(), options.limits_value(), None)?;
+            let (w, h, _, pm) = svg_pixmap_with_fonts(
+                bytes,
+                options.max_side(),
+                options.limits_value(),
+                &crate::cache::SvgFontSnapshot::empty(),
+            )?;
             return Ok((w, h, pm.into_straight_rgba()));
         }
         let opts = build_options(options.limits_value(), true, fonts);
