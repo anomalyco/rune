@@ -795,33 +795,15 @@ fn modal_exempt_keeps_initial_focus_and_tab_trapped_in_modal_and_works_when_scop
         chrome_clicks: usize,
     }
     fn view(s: &S, _: &mut Cx<S>) -> El {
-        let mut host = col()
-            .key("host")
-            .size(400.0, 260.0)
-            .child(
-                row()
-                    .key("chrome")
-                    .modal_exempt(true)
-                    .child(
-                        button("chrome-auto")
-                            .autofocus()
-                            .on_press(|s: &mut S| s.chrome_clicks += 1),
-                    )
-                    .child(button("chrome-second")),
-            )
-            .child(button("host-behind"));
+        let chrome = row().key("chrome").modal_exempt(true)
+            .child(button("chrome-auto").autofocus().on_press(|s: &mut S| s.chrome_clicks += 1))
+            .child(button("chrome-second"));
+        let mut host = col().key("host").size(400.0, 260.0).child(chrome).child(button("host-behind"));
         if s.open {
-            let mut dlg = col()
-                .key("dlg")
-                .size(200.0, 120.0)
-                .role("dialog")
-                .label("Dialog")
+            let mut dlg = col().key("dlg").size(200.0, 120.0).role("dialog").label("Dialog")
                 .modal(true, |s: &mut S| s.open = false)
-                .child(button("dlg-a"))
-                .child(button("dlg-b"));
-            if s.scoped {
-                dlg = dlg.modal_scope("host");
-            }
+                .child(button("dlg-a")).child(button("dlg-b"));
+            if s.scoped { dlg = dlg.modal_scope("host"); }
             host = host.child(dlg);
         }
         col().w_full().h_full().child(button("outside-btn")).child(host)
@@ -970,4 +952,42 @@ fn modal_exempt_inside_dialog_and_duplicate_anchor_keys() {
     assert!(rt.state.inner && rt.state.open);
     press(&mut rt, Key::Tab);
     assert_eq!(focused_key(&rt).as_deref(), Some("inner-btn"));
+}
+
+#[test]
+fn modal_exempt_portaled_overlay_anchored_to_scoped_chrome_traps_tab() {
+    use crate::{Align, OverlayTarget, Side};
+    const POPOVERS: OverlayTarget = OverlayTarget::new("popovers");
+    struct S { open: bool }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut host = col().key("host").absolute(0.0, 40.0).size(400.0, 260.0)
+            .child(col().key("chrome").modal_exempt(true).child(button("chrome-btn")));
+        if s.open {
+            host = host.child(
+                col().key("dlg").absolute(0.0, 100.0).size(200.0, 120.0).role("dialog").label("Dialog")
+                    .modal(true, |s: &mut S| s.open = false).modal_scope("host")
+                    .child(button("dlg-a")).child(button("dlg-b")),
+            );
+        }
+        let pop = col().key("pop").size(120.0, 32.0)
+            .anchored("chrome-btn", Side::Right, Align::Start, 8.0)
+            .child(button("pop-btn"));
+        el().size(400.0, 300.0)
+            .child(button("outside-btn").portal(POPOVERS, pop))
+            .child(host)
+            .child(el().key("overlay-host").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).overlay_target(POPOVERS))
+    }
+
+    let mut rt = Runtime::new(S { open: true }, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.set_tab_visits_controls(true);
+    for _ in 0..5 { rt.frame(0.016); }
+    assert_eq!(elem(&rt, "pop").path, format!("{}/#p/pop", elem(&rt, "outside-btn").path));
+    assert!(!elem(&rt, "outside-btn").inert && !elem(&rt, "pop-btn").inert);
+    click(&mut rt, "pop-btn");
+    assert!(rt.state.open && focused_key(&rt).as_deref() == Some("pop-btn"));
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("dlg-a"));
+    click(&mut rt, "pop-btn");
+    shift_tab(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("dlg-b"));
 }

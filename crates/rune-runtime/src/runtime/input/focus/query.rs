@@ -390,6 +390,7 @@ impl RuntimeCore {
     fn exempt_scoped_modal(&self, f: usize) -> Option<usize> {
         let scope = self.kbd.modal_scope.as_ref()?;
         let exempt = scope.exempt.as_deref().filter(|e| e.get(f).copied().unwrap_or(false))?;
+        let is_exempt = |j: usize| exempt.get(j).copied().unwrap_or(false);
         let (nodes, len) = (&self.tree.nodes, self.tree.nodes.len());
         let key_index = self.key_index_for(nodes);
         let (exiting, unmounted) = (|i: usize| self.subtree_exiting(i), |i: usize| self.subtree_unmounted(i));
@@ -403,9 +404,12 @@ impl RuntimeCore {
             let n = nodes.get(cur)?;
             if hops < crate::runtime::anchor::MAX_ANCHOR_CHAIN
                 && let Some(next) = n.portal_owner_path()
-                    .and_then(|o| self.tree.index_of_path(o).filter(|&j| j != cur && !exiting(j) && !unmounted(j)))
-                    .or_else(|| anchor_scope_node(nodes, key_index, cur, &exiting, &unmounted))
-                    .filter(|&j| exempt.get(j).copied().unwrap_or(false))
+                    .and_then(|o| self.tree.index_of_path(o))
+                    .filter(|&j| j != cur && !exiting(j) && !unmounted(j) && is_exempt(j))
+                    .or_else(|| {
+                        anchor_scope_node(nodes, key_index, cur, &exiting, &unmounted)
+                            .filter(|&j| is_exempt(j))
+                    })
             {
                 hops += 1;
                 cur = next;
