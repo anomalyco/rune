@@ -67,7 +67,7 @@ pub const SPARE_BYTES: u64 = 16 * 1024 * 1024;
 #[cfg(target_arch = "wasm32")]
 pub const SPARE_BYTES: u64 = 8 * 1024 * 1024;
 /// Target count caps preserving exact 1:1 64×64 bucket parity with [`DEFAULT_CACHE_BUDGET`] and
-/// [`SPARE_BYTES`] (and D3D12 `MAX_VIEWS = 16,384` on desktop).
+/// [`SPARE_BYTES`] (and D3D12 `MAX_VIEWS = 32,768` on desktop; 14–16 slots/target).
 #[cfg(not(target_arch = "wasm32"))]
 pub const MAX_RETAINED_TARGETS: usize = 1024;
 #[cfg(target_arch = "wasm32")]

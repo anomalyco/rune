@@ -386,9 +386,9 @@ fn persistent_upload_texture_write_subrect_copy_and_exact_rgba_readback() {
     queue.submit([enc2.finish().expect("finish 2")]).expect("submit 2");
     device.poll(PollType::wait_indefinitely()).expect("poll 2");
 
-    // Verify persistent upload slab reuse: 2 uploads fit into 1 persistently mapped 4 MiB slab!
+    // Verify persistent upload slab reuse: 2 uploads fit into 1 persistently mapped 2 MiB slab!
     let ring_stats = device.upload_ring_stats();
-    assert_eq!(ring_stats.total_map_calls, 1, "upload ring must map 4 MiB slab once and recycle");
+    assert_eq!(ring_stats.total_map_calls, 1, "upload ring must map 2 MiB slab once and recycle");
 
     readback.map_async(MapMode::Read, 0..total_bytes as u64, |r| assert!(r.is_ok()));
     device.poll(PollType::Poll).expect("poll immediate");

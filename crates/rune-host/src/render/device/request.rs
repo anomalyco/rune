@@ -315,7 +315,7 @@ impl Gpu {
     /// 16 KiB Android GLES UBOs), taking adapter resolution, alignment, and buffer sizes, clamping
     /// remaining fields to `adapter_limits` via `or_worse_values_from` (so compute-less GLES ES
     /// 3.0 adapters with zero compute/storage limits succeed for Rune's fragment renderer), and
-    /// capping `max_non_sampler_bindings` at `MAX_VIEWS` (16,384) to limit D3D12 heap commit.
+    /// capping `max_non_sampler_bindings` at `MAX_VIEWS` (32,768) to limit D3D12 heap commit.
     #[cfg(not(target_arch = "wasm32"))]
     fn required_device_limits_baseline(adapter_limits: &rune_gpu::Limits, max_immediate_size: u32) -> rune_gpu::Limits {
         let defaults = rune_gpu::Limits::default();

@@ -1,4 +1,4 @@
-//! Persistently mapped 1 MiB `D3D12_HEAP_TYPE_UPLOAD` slab ring recycled by completed `u64`
+//! Persistently mapped 2 MiB `D3D12_HEAP_TYPE_UPLOAD` slab ring recycled by completed `u64`
 //! serial and pinned by RAII [`UploadSlice`] leases so no slab can be recycled or unmapped while
 //! any CPU writer slice is still alive.
 
@@ -27,7 +27,7 @@ use crate::dx12::sync::{Dx12SyncState, PendingPreamble, ensure_buffer_submittabl
 use crate::dx12::{Dx12CommandBuffer, Dx12Error, borrow_interface_temporarily};
 use crate::types;
 
-pub(super) const UPLOAD_SLAB_SIZE: u64 = 1024 * 1024;
+pub(super) const UPLOAD_SLAB_SIZE: u64 = 2 * 1024 * 1024;
 /// Max completed slabs kept warm across submits, and floor retained across `trim()`.
 pub(super) const MAX_RECYCLED_SLABS: usize = 2;
 pub(super) const TRIM_RETAIN_SLABS: usize = 1;
@@ -125,7 +125,7 @@ pub struct UploadRef {
     pub size: u64,
 }
 
-/// Exclusive CPU-writable RAII handle into a persistently mapped 1 MiB `UPLOAD` slab.
+/// Exclusive CPU-writable RAII handle into a persistently mapped 2 MiB `UPLOAD` slab.
 ///
 /// Pins its backing `UploadSlabInner` via an `Arc` and lease counter so the slab cannot be
 /// recycled or unmapped while this slice is still alive.

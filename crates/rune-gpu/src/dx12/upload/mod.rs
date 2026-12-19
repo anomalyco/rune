@@ -1,6 +1,6 @@
 //! Zero-`gpu-allocator` DX12 memory manager:
 //! - Persistently mapped committed `UPLOAD` / `READBACK` buffers (mapped once at creation)
-//! - 1 MiB persistently mapped `UploadRing` slabs pinned by RAII `UploadSlice` leases
+//! - 2 MiB persistently mapped `UploadRing` slabs pinned by RAII `UploadSlice` leases
 //! - Legacy-Intel-safe 4 MiB linear first-fit coalescing placed `DEFAULT` heaps
 //!   with committed fallback on legacy Intel UMA
 

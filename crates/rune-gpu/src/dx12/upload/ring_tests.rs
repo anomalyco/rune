@@ -832,7 +832,7 @@ fn upload_ring_trim_keeps_one_warm_slab_and_preserves_in_flight() {
     use crate::dx12::Dx12Instance;
     use crate::types::{DeviceDescriptor, InstanceFlags, RequestAdapterOptions};
 
-    assert_eq!(UPLOAD_SLAB_SIZE, 1024 * 1024);
+    assert_eq!(UPLOAD_SLAB_SIZE, 2 * 1024 * 1024);
     assert_eq!(MAX_RECYCLED_SLABS, 2);
     assert_eq!(TRIM_RETAIN_SLABS, 1);
 
@@ -886,4 +886,12 @@ fn upload_ring_trim_keeps_one_warm_slab_and_preserves_in_flight() {
     ring.retire_up_to(5);
     let s = ring.stats();
     assert_eq!((s.active_slabs, s.in_flight_slabs, s.recycled_slabs), (0, 0, TRIM_RETAIN_SLABS));
+
+    // An allocation at exact `UPLOAD_SLAB_SIZE / 2` (1 MiB) stays pooled and reuses the warm slab.
+    let half = ring.alloc_upload_slice(raw, UPLOAD_SLAB_SIZE / 2, 256).expect("alloc half-slab");
+    assert_eq!((ring.stats().active_slabs, ring.stats().recycled_slabs), (1, 0));
+    drop(half);
+    ring.seal_active_serial(6);
+    ring.retire_up_to(6);
+    assert_eq!(ring.stats().recycled_slabs, TRIM_RETAIN_SLABS);
 }

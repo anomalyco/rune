@@ -69,11 +69,13 @@ pub struct Gpu {
 static DIRECT_VULKAN_BYPASSED: AtomicBool = AtomicBool::new(false);
 
 /// The most views and buffers a device binds at once (`Limits::max_non_sampler_bindings`).
-/// D3D12 sizes its shader-visible heap from it and can't grow it: each layer target holds 8–10
-/// descriptors (2 bind groups, 4–5 each), so 1,024 layers need ~10,240+ on Windfoil; 16,384 clears
-/// that with headroom while cutting static heap commit ~75% vs 65,536.
+/// D3D12 sizes its shader-visible heap from it and can't grow it: each layer target holds 14 slots
+/// on Classic or 16 on Windfoil (2 bind groups, 7–8 each including DX12's hidden
+/// `sampler_index_buffer` SRV per bind group with samplers), so 1,280 Windfoil targets need 20,480
+/// slots and 1,024 retained + 512 spare need 24,576; 32,768 (1 MiB at 32 B/slot) clears both with
+/// headroom (callers needing more can opt up to 65,536 via `App::gpu_limits` / `set_gpu_limits`).
 #[cfg(not(target_arch = "wasm32"))]
-#[doc(hidden)] pub const MAX_VIEWS: u32 = 16_384;
+#[doc(hidden)] pub const MAX_VIEWS: u32 = 32_768;
 
 /// Serializes Vulkan loader initialization (which crashes when two threads create instances or
 /// devices concurrently, seen with parallel GPU tests on lavapipe) and adapter/device creation

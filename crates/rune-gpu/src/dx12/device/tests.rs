@@ -194,6 +194,7 @@ fn general_heap_capacity_and_device_limits_clamp_requested_views() {
     assert_eq!(GENERAL_HEAP_CAPACITY, 65_536);
     assert_eq!(device_limits(0).max_non_sampler_bindings, 1);
     assert_eq!(device_limits(16_384).max_non_sampler_bindings, 16_384);
+    assert_eq!(device_limits(32_768).max_non_sampler_bindings, 32_768);
     assert_eq!(device_limits(GENERAL_HEAP_CAPACITY).max_non_sampler_bindings, 65_536);
     assert_eq!(device_limits(1_000_000).max_non_sampler_bindings, 65_536);
     assert_eq!(device_limits(u32::MAX).max_non_sampler_bindings, 65_536);
@@ -209,11 +210,11 @@ fn general_heap_capacity_and_device_limits_clamp_requested_views() {
 
     let (device, _queue) = adapter
         .request_device(&DeviceDescriptor {
-            label: Some("dx12_general_heap_16k"),
-            required_limits: Limits { max_non_sampler_bindings: 16_384, ..Limits::default() },
+            label: Some("dx12_general_heap_32k"),
+            required_limits: Limits { max_non_sampler_bindings: 32_768, ..Limits::default() },
             ..Default::default()
         })
         .expect("create WARP D3D12 device");
-    assert_eq!(device.limits().max_non_sampler_bindings, 16_384);
-    assert_eq!(device.descriptor_heap_stats().general_capacity, 16_384);
+    assert_eq!(device.limits().max_non_sampler_bindings, 32_768);
+    assert_eq!(device.descriptor_heap_stats().general_capacity, 32_768);
 }
