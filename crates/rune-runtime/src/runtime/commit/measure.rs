@@ -164,7 +164,7 @@ impl RuntimeCore {
             edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, shortcuts_inhibit_status_read: false, blur_allowed_read: false, system_screen_reader_read: false, clock_generation_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
             layout_seen, layout_reads: Vec::new(), a11y_active,
             a11y_view: (full && committing).then_some(&mut self.commit.reuse.a11y_view), view_reads: (full && committing && self.commit.record_view_reads).then_some(&mut self.commit.view_reads),
-            nodes: &mut self.tree.nodes, committing, spare_nodes: &mut self.tree.spare_nodes,
+            nodes: &mut self.tree.nodes, present_len: self.commit.memo.present_len, committing, spare_nodes: &mut self.tree.spare_nodes,
             layout: &mut self.commit.layout, spare_layout: &mut self.commit.spare_layout, node_index: &mut self.tree.node_index,
             path_ids: &mut self.tree.path_ids, tables: &mut self.tree.tables, prev_overrides: &self.tree.local_overrides, exiting_boxes: &self.tree.exiting_boxes, hidden_boxes: &self.tree.hidden_boxes, next_overrides: HashMap::default(), memo: &mut self.commit.memo,
             memo_reuse: &mut self.commit.memo_reuse,
