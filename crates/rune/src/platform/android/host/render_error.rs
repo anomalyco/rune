@@ -15,7 +15,7 @@ use crate::platform::android::stack::render_error::{
     AndroidRenderMode, AttachBackend, GpuFailureAction, flatten_and_resolve_android_render_mode,
     resolve_android_render_policy,
 };
-use crate::platform::android::surface::AndroidSurface;
+use crate::platform::android::surface::{AndroidSurface, ChoreographerTarget};
 use crate::platform::target_hooks::AndroidRenderPolicy;
 
 use super::Host;
@@ -322,7 +322,7 @@ impl Host {
         &mut self,
         window_key: Option<&str>,
         message: String,
-        frame_target: Option<crate::time::Instant>,
+        frame_target: ChoreographerTarget,
     ) -> Option<crate::platform::android::stack::DrawnTopFrame> {
         let (viewport, scale) = self.current_viewport_and_scale();
         let (size, applied_scale) =
@@ -340,7 +340,7 @@ impl Host {
     #[cfg(feature = "cpu-boot")]
     pub(super) fn draw_top_cpu(
         &mut self,
-        frame_target: Option<crate::time::Instant>,
+        frame_target: ChoreographerTarget,
     ) -> Option<crate::platform::android::stack::DrawnTopFrame> {
         let cpu = self.cpu_surface.as_mut()?;
         match self.stack.draw_top_cpu(cpu, frame_target) {
@@ -365,7 +365,7 @@ impl Host {
     #[cfg(not(feature = "cpu-boot"))]
     pub(super) fn draw_top_cpu(
         &mut self,
-        _frame_target: Option<crate::time::Instant>,
+        _frame_target: ChoreographerTarget,
     ) -> Option<crate::platform::android::stack::DrawnTopFrame> {
         None
     }

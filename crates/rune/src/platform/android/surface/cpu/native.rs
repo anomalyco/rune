@@ -16,6 +16,7 @@ use crate::platform::target_hooks::AndroidDrawTarget;
 use crate::render::cpu_boot::{CpuPainter, Scene, Target, attach_text};
 use crate::time::Instant;
 
+use super::super::ChoreographerTarget;
 use super::super::telemetry::{
     clear_touch_latency, deliver_sync_touch_present, deliver_touch_drawn_unavailable,
     latch_touch_latency,
@@ -246,7 +247,7 @@ impl CpuSurface {
         clock: &mut FrameClock,
         page: &mut dyn AndroidDrawTarget,
         transparent: bool,
-        target: Option<Instant>,
+        target: ChoreographerTarget,
         refresh_hz: Option<f64>,
         capture_sink: crate::frame::capture::ReplySink,
         frame_reports: &mut FrameReports,
@@ -260,6 +261,7 @@ impl CpuSurface {
         let saved_attempt = frame_scope.saved_attempt();
         if frame_reports.wanted() {
             frame_reports.set_refresh(refresh_hz);
+            frame_reports.set_pacing_code(target.pacing_code());
         }
         let result = self.step_paint_and_present(
             clock,
@@ -278,7 +280,7 @@ impl CpuSurface {
                 let _frame_seq = frame_reports.drawn_with_present(
                     done.encoded,
                     done.present_returned,
-                    target,
+                    target.expected_present,
                     done.started,
                     done.update_ms,
                     false,
@@ -319,7 +321,7 @@ impl CpuSurface {
         clock: &mut FrameClock,
         page: &mut dyn AndroidDrawTarget,
         transparent: bool,
-        target: Option<Instant>,
+        target: ChoreographerTarget,
         capture_sink: crate::frame::capture::ReplySink,
         frame_reports: &mut FrameReports,
         touch_latency: &mut Option<Box<crate::frame::stage::TouchLatencyTracker>>,
@@ -345,7 +347,7 @@ impl CpuSurface {
         frame_reports.latch_input();
         latch_touch_latency(touch_latency, frame_reports);
         let started = crate::time::now();
-        let frame_time = target.unwrap_or(started);
+        let frame_time = target.frame_start.unwrap_or(started);
         let mut stepped = (false, 0.0, 0.0);
         {
             let _runtime = StageGuard::enter(FrameStage::Runtime);
@@ -463,7 +465,7 @@ impl CpuSurface {
         let present_returned = frame_reports.stamp();
         let rt = page.core_mut();
         clock.presented_core(rt, submitted);
-        rt.interaction_presented(submitted, target);
+        rt.interaction_presented(submitted, target.expected_present);
         Ok(PaintDone {
             started,
             encoded,

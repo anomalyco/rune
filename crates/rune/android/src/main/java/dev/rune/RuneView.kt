@@ -90,6 +90,8 @@ open class RuneView @JvmOverloads constructor(
     private var detached = false
     private var parkedHostToken: Long = retainedHostToken
     private var frameScheduled = false
+    private var vsyncCallback: Any? = null
+    private var postedVsyncCallback = false
     private var surfaceTranslucent = false
     private var excludeFromCapture = false
     private var excludeFromCaptureRequested = false
@@ -2017,26 +2019,64 @@ open class RuneView @JvmOverloads constructor(
     }
 
     override fun doFrame(frameTimeNanos: Long) {
+        postedVsyncCallback = false
+        handleChoreographerFrame(frameTimeNanos, 0L)
+    }
+
+    private fun handleChoreographerFrame(frameTimeNanos: Long, expectedPresentNanos: Long) {
         frameScheduled = false
         if (detached) return
-        val lagNanos = if (frameTimeNanos > 0L) System.nanoTime() - frameTimeNanos else 0L
-        nativeFrame(lagNanos)
+        nativeFrame(frameTimeNanos, expectedPresentNanos)
+    }
+
+    private fun postChoreographerFrame() {
+        val choreographer = Choreographer.getInstance()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val posted = try {
+                val callback = vsyncCallback ?: Api33Choreographer.create { frameTimeNanos, expectedPresentNanos ->
+                    postedVsyncCallback = false
+                    handleChoreographerFrame(frameTimeNanos, expectedPresentNanos)
+                }.also { vsyncCallback = it }
+                postedVsyncCallback = true
+                Api33Choreographer.post(choreographer, callback)
+                true
+            } catch (_: Throwable) {
+                postedVsyncCallback = false
+                false
+            }
+            if (posted) return
+        }
+        postedVsyncCallback = false
+        choreographer.postFrameCallback(this)
+    }
+
+    private fun removeChoreographerFrame() {
+        val choreographer = Choreographer.getInstance()
+        if (postedVsyncCallback) {
+            postedVsyncCallback = false
+            val callback = vsyncCallback
+            if (callback != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                try {
+                    Api33Choreographer.remove(choreographer, callback)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        choreographer.removeFrameCallback(this)
     }
 
     /** Called by Rust (UI thread) when a redraw is needed on the next vsync. */
     fun scheduleFrame() {
-        if (detached) return
-        if (!frameScheduled) {
-            frameScheduled = true
-            Choreographer.getInstance().postFrameCallback(this)
-        }
+        if (detached || frameScheduled) return
+        frameScheduled = true
+        postChoreographerFrame()
     }
 
     /** Called by Rust (UI thread) on pause, surface loss, or destroy. */
     fun cancelFrame() {
         if (frameScheduled) {
             frameScheduled = false
-            Choreographer.getInstance().removeFrameCallback(this)
+            removeChoreographerFrame()
         }
         mainHandler.removeCallbacks(wakeRunnable)
         mainHandler.removeCallbacks(timerWakeRunnable)
@@ -3150,7 +3190,7 @@ open class RuneView @JvmOverloads constructor(
     ): Boolean
     private external fun nativeSurfaceChanged(width: Int, height: Int, density: Float)
     private external fun nativeSurfaceDestroyed()
-    private external fun nativeFrame(lagNanos: Long)
+    private external fun nativeFrame(frameTimeNanos: Long, expectedPresentNanos: Long)
     private external fun nativeInsets(
         top: Int,
         right: Int,
@@ -3341,6 +3381,24 @@ open class RuneView @JvmOverloads constructor(
         suggestionCounts: IntArray,
         flatSuggestions: Array<String>,
     )
+
+    /** Isolated API 33+ helper so ART on API 26–32 never verifies `Choreographer.VsyncCallback`. */
+    private object Api33Choreographer {
+        fun create(onVsync: (Long, Long) -> Unit): Any = Choreographer.VsyncCallback { data ->
+            onVsync(
+                data.frameTimeNanos,
+                data.preferredFrameTimeline.expectedPresentationTimeNanos,
+            )
+        }
+
+        fun post(choreographer: Choreographer, callback: Any) {
+            choreographer.postVsyncCallback(callback as Choreographer.VsyncCallback)
+        }
+
+        fun remove(choreographer: Choreographer, callback: Any) {
+            choreographer.removeVsyncCallback(callback as Choreographer.VsyncCallback)
+        }
+    }
 
     /** Isolated API 34+ helper so ART on API 26–33 never verifies `MotionEvent.getEventTimeNanos`. */
     private object Api34MotionEvent {

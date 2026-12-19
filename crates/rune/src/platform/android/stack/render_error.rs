@@ -409,7 +409,7 @@ impl super::PageStack {
     pub(crate) fn draw_top_cpu(
         &mut self,
         surface: &mut crate::platform::android::surface::cpu::CpuSurface,
-        target: Option<crate::time::Instant>,
+        target: crate::platform::android::surface::ChoreographerTarget,
     ) -> super::DrawTopOutcome {
         if self.render_fallback.is_failed() {
             return super::DrawTopOutcome::None;

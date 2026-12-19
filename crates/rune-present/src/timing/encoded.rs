@@ -24,7 +24,8 @@ pub struct CompletedPresentTime {
     /// frame or after a cadence gap).
     pub present_dt_us: Option<u32>,
     /// Signed microseconds by which actual scanout lagged (positive) or beat (negative) the
-    /// paced target timestamp (`presents_at`), when both are known.
+    /// paced presentation target (`presents_at`), when both are known (`None` on Android API
+    /// 26–32, where Choreographer exposes only the frame start timestamp).
     pub target_lag_us: Option<i32>,
 }
 
@@ -313,9 +314,12 @@ impl FrameEncoded {
         /// This window's reports so far, from 0: one per call, whatever the outcome.
         seq: u64;
         /// The display refresh the window's display link aimed this frame at, when one paced it:
-        /// macOS windows that are visible and not being resized. `None` elsewhere, for `Skipped`
-        /// frames, and for a frame drawn at once after the window rested (the first after a key
-        /// press, say), which aims at the next refresh without waiting for a tick.
+        /// `CADisplayLink.targetTimestamp` on macOS (visible, not resizing) and iOS, or the
+        /// preferred `Choreographer.FrameTimeline` expected presentation time on Android API 33+.
+        /// `None` elsewhere (including Android API 26–32, where Choreographer exposes only the
+        /// frame start timestamp), for `Skipped` frames, and for a frame drawn at once after the
+        /// window rested (the first after a key press, say), which aims at the next refresh
+        /// without waiting for a tick.
         presents_at: Option<Instant>;
         /// For `Drawn`, when the frame started, after its drawable came: `at` minus the update and
         /// the encode. A display-paced window starts each frame on a refresh, so the gaps between

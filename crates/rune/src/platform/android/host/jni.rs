@@ -57,7 +57,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeSurfaceCreated", c"(Landroid/view/Surface;IIFZ)Z", native_surface_created as *const () as *mut c_void),
             jni_method(c"nativeSurfaceChanged", c"(IIF)V", native_surface_changed as *const () as *mut c_void),
             jni_method(c"nativeSurfaceDestroyed", c"()V", native_surface_destroyed as *const () as *mut c_void),
-            jni_method(c"nativeFrame", c"(J)V", native_frame as *const () as *mut c_void),
+            jni_method(c"nativeFrame", c"(JJ)V", native_frame as *const () as *mut c_void),
             jni_method(c"nativeInsets", c"(IIIIIF)V", native_insets as *const () as *mut c_void),
             jni_method(c"nativeDisplayFeatures", c"([IF)V", native_display_features as *const () as *mut c_void),
             jni_method(c"nativeDarkMode", c"(Z)V", native_dark_mode as *const () as *mut c_void),
@@ -329,11 +329,18 @@ unsafe extern "system" fn native_surface_destroyed(env: *mut JNIEnv, this: jobje
     jni_guard((), || { let _ = dispatch(env, this, Event::SurfaceDestroyed, ptr::null_mut()); })
 }
 
-unsafe extern "system" fn native_frame(env: *mut JNIEnv, this: jobject, lag_nanos: jlong) {
+unsafe extern "system" fn native_frame(
+    env: *mut JNIEnv,
+    this: jobject,
+    frame_time_ns: jlong,
+    expected_present_ns: jlong,
+) {
     jni_guard((), || {
-        let target = crate::platform::android::surface::frame_target_from_lag_nanos(
+        let target = crate::platform::android::surface::choreographer_target_from_mono_ns(
             crate::time::now(),
-            lag_nanos,
+            crate::frame::host_clock::now_ns(),
+            frame_time_ns,
+            expected_present_ns,
         );
         dispatch_with_target(env, this, Event::Frame, ptr::null_mut(), target);
     })

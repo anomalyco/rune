@@ -7,7 +7,7 @@ use crate::el::Shell;
 #[cfg(target_os = "android")]
 use crate::frame::clock::FrameClock;
 #[cfg(target_os = "android")]
-use crate::platform::android::surface::AndroidSurface;
+use crate::platform::android::surface::{AndroidSurface, ChoreographerTarget};
 #[cfg(target_os = "android")]
 use crate::platform::embed::EmbedFrame;
 use crate::runtime::{Env, Waker};
@@ -585,7 +585,7 @@ impl TypedPage {
         surface: &mut AndroidSurface,
         env: StackEnv,
         wake: &Waker,
-        target: Option<crate::time::Instant>,
+        target: ChoreographerTarget,
         refresh_hz: Option<f64>,
     ) -> Result<EmbedFrame, String> {
         self.ensure_runtime_inner(env, wake);
@@ -681,7 +681,7 @@ impl TypedPage {
         surface: &mut crate::platform::android::surface::cpu::CpuSurface,
         env: StackEnv,
         wake: &Waker,
-        target: Option<crate::time::Instant>,
+        target: ChoreographerTarget,
         refresh_hz: Option<f64>,
     ) -> Result<EmbedFrame, String> {
         self.ensure_runtime_inner(env, wake);
