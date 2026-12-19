@@ -433,6 +433,7 @@ impl RuntimeCore {
             .is_some_and(|ix| ix.preorder);
         propagate_secure_flags(&mut self.tree.nodes, preorder);
         self.tree.has_secure_nodes = true;
+        self.tree.node_index.mark_committed_secure();
         self.motion.set_has_secure_nodes(true);
         self.commit.apply_scratch.prev_summary.invalidate();
     }
