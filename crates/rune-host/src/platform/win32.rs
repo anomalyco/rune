@@ -33,6 +33,7 @@ mod hide_now;
 #[doc(hidden)] pub use rune_text::segmenter;
 #[doc(hidden)] pub mod session_lock;
 #[doc(hidden)] pub mod taskbar;
+#[doc(hidden)] pub mod tooltip;
 #[doc(hidden)] pub mod touch_input;
 #[doc(hidden)] pub mod vblank_clock;
 #[doc(hidden)] pub mod win_com;

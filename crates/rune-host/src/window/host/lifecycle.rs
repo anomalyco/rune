@@ -218,9 +218,14 @@ impl Host {
 
     #[doc(hidden)] pub fn set_exclude_from_capture(&mut self, exclude: bool) {
         self.exclude_from_capture = Some(exclude);
-        let Some(w) = &self.win else { return };
+        let Some(w) = self.win.as_mut() else { return };
         #[cfg(target_os = "windows")]
-        let _ = crate::platform::win32::set_exclude_from_capture(&w.window, exclude);
+        {
+            let r = exclude && w.native.tooltip.set_owner_excluded(&w.window, self.app.rt_mut(), true);
+            let _ = crate::platform::win32::set_exclude_from_capture(&w.window, exclude);
+            let r = r || (!exclude && w.native.tooltip.set_owner_excluded(&w.window, self.app.rt_mut(), false));
+            if r { w.request_redraw(); }
+        }
         #[cfg(target_os = "macos")]
         match &w.native.panel {
             Some(panel) => { let _ = panel.set_capture_exclusion(exclude); }

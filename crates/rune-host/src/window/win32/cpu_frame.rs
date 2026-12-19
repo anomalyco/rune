@@ -620,6 +620,9 @@ impl Host {
                 mode,
                 a11y_start,
                 native_views,
+                tooltip: crate::platform::win32::tooltip::HelpTooltip::with_owner_excluded(
+                    self.windows_window.effective_exclude_from_capture(self.exclude_from_capture).unwrap_or(false),
+                ),
                 ..Default::default()
             }
         };
