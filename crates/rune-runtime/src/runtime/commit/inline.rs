@@ -199,7 +199,7 @@ fn place_inline_children_inner(
 
     let trailing_ord = trailing.map(|tr| tr.child as usize);
     if let Some(tr) = trailing
-        && let Some(&(child_idx, _)) = direct.get(tr.child as usize)
+        && let Some(&(child_idx, sub_end)) = direct.get(tr.child as usize)
     {
         let container_w = (x1 - x0).max(0.0);
         let child_taffy = nodes[child_idx].taffy;
@@ -210,7 +210,7 @@ fn place_inline_children_inner(
                 height: AvailableSpace::MaxContent,
             };
             if let Some(released) = released.as_deref_mut() {
-                super::text_layout::compute_layout_with_trailing_live(taffy, child_taffy, room, false, nodes, tables, text, scale, &[], released);
+                super::text_layout::compute_layout_with_trailing_live(taffy, child_taffy, room, false, nodes, tables, overrides, child_idx..sub_end, text, scale, &[], released);
             } else {
                 super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, tables, text, scale, departing_glides.as_deref_mut());
             }
@@ -242,11 +242,11 @@ fn place_inline_children_inner(
         };
         let child_taffy = nodes[child_idx].taffy;
         if let Some(released) = released.as_deref_mut() {
-            super::text_layout::compute_layout_with_trailing_live(taffy, child_taffy, room, false, nodes, tables, text, scale, &[], released);
+            super::text_layout::compute_layout_with_trailing_live(taffy, child_taffy, room, false, nodes, tables, overrides, child_idx..sub_end, text, scale, &[], released);
         } else {
             super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, tables, text, scale, departing_glides.as_deref_mut());
         }
-        line_widgets::reconcile_detached_auto_widgets(taffy, nodes, tables, text, scale, &[], released.as_deref_mut(), departing_glides.as_deref_mut(), child_idx, sub_end, room);
+        line_widgets::reconcile_detached_auto_widgets(taffy, nodes, tables, text, scale, &[], released.as_deref_mut().map(|r| (r, &*overrides)), departing_glides.as_deref_mut(), child_idx, sub_end, room);
     }
 
     // Write `local`, `target`, and `inset` for each child subtree (or zero if elided).
@@ -353,11 +353,11 @@ fn place_line_widgets(
         };
         let child_taffy = nodes[child_idx].taffy;
         if let Some(released) = released.as_deref_mut() {
-            super::text_layout::compute_layout_with_trailing_live(taffy, child_taffy, room, false, nodes, tables, text, scale, &[], released);
+            super::text_layout::compute_layout_with_trailing_live(taffy, child_taffy, room, false, nodes, tables, overrides, child_idx..sub_end, text, scale, &[], released);
         } else {
             super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, tables, text, scale, departing_glides.as_deref_mut());
         }
-        line_widgets::reconcile_detached_auto_widgets(taffy, nodes, tables, text, scale, &[], released.as_deref_mut(), departing_glides.as_deref_mut(), child_idx, sub_end, room);
+        line_widgets::reconcile_detached_auto_widgets(taffy, nodes, tables, text, scale, &[], released.as_deref_mut().map(|r| (r, &*overrides)), departing_glides.as_deref_mut(), child_idx, sub_end, room);
     }
 
     for (&(child_idx, sub_end), rect) in direct.iter().zip(&placed) {

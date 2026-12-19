@@ -418,7 +418,6 @@ impl RuntimeCore {
         exit_parents.clear();
         scratch.time_scales = time_scales;
         scratch.exit_parents = exit_parents;
-        taffy.clear_box_written();
         if !next_overrides.is_empty() && nodes.len() > present_len {
             for ex in &nodes[present_len..] {
                 next_overrides.remove(&ex.id);
@@ -490,6 +489,7 @@ impl RuntimeCore {
             park_now_s,
             &mut taffy,
         );
+        taffy.clear_box_written();
         if retained::retained_region_active() && (self.commit.retained.is_active() || kind == relayout::CommitKind::Retained) {
             let env_stamp = self.retained_env_stamp();
             let present_nodes = &self.tree.nodes[..present_len];
@@ -545,6 +545,13 @@ impl RuntimeCore {
                 present_len,
             ),
         }
+        // Reinstall `self.commit.layout` before `scroll_layout_overflow` and `sync_modals`/`sync_follows`
+        // so geometry reads see the committed store and callbacks release evicted `PARKED` slots.
+        taffy.compact_if_sparse_with_parked(
+            |me, slot| self.tree.nodes[me as usize].taffy = slot,
+            |table| self.commit.memo_reuse.remap_parked_slots(table),
+        );
+        self.commit.layout = taffy;
         self.sync_virtual_scroll_owners(present_len);
         let scroll_indices = std::mem::take(&mut self.commit.apply_scratch.prev_summary.scroll);
         for &si in &scroll_indices {
@@ -569,13 +576,6 @@ impl RuntimeCore {
         if let Some(path) = rebound_press {
             self.rebind_press_path(&path);
         }
-        // Reinstall `self.commit.layout` before `sync_modals`/`sync_follows` so callbacks calling
-        // `Tx::invalidate_memos_by_prefix` release evicted `PARKED` slots from the live store.
-        taffy.compact_if_sparse_with_parked(
-            |me, slot| self.tree.nodes[me as usize].taffy = slot,
-            |table| self.commit.memo_reuse.remap_parked_slots(table),
-        );
-        self.commit.layout = taffy;
         let mut modal_cb = self.sync_modals(app);
         self.sync_held_drag(app);
         let follows_cb = self.sync_follows(app);

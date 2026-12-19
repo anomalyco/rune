@@ -437,6 +437,7 @@ impl LayoutStore {
             self.uniform_grids.clear();
             self.curr_live_slots.clear();
             self.prev_live_slots.clear();
+            self.box_written_slots.clear();
             self.prev_boxes.get_mut().clear();
             *self.prev_boxes_sorted.get_mut() = true;
             self.retired_boxes.get_mut().clear();
@@ -547,6 +548,23 @@ impl LayoutStore {
             self.styles.truncate(n);
             self.caches.truncate(n);
             self.boxes.truncate(n);
+            let prev = self.prev_boxes.get_mut();
+            if !prev.is_empty() {
+                prev.retain(|&(slot, _)| (slot as usize) < n);
+                if prev.len() <= 1 {
+                    *self.prev_boxes_sorted.get_mut() = true;
+                }
+            }
+            let keep_words = n.div_ceil(64);
+            if self.box_written_slots.len() > keep_words {
+                self.box_written_slots.truncate(keep_words);
+            }
+            if let Some(last) = self.box_written_slots.get_mut(n >> 6) {
+                let rem = n & 63;
+                if rem != 0 {
+                    *last &= (1u64 << rem) - 1;
+                }
+            }
             self.leaf_hashes.truncate(n);
             self.cache_overflow.truncate(n);
             self.born_commit.truncate(n);

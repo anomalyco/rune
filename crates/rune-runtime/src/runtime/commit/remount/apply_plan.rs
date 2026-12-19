@@ -640,7 +640,7 @@ impl Measurement<'_> {
             path_ids: self.path_ids,
             next_id: self.next_id,
             tables: self.tables,
-            prev_overrides: Some(self.prev_overrides),
+            prev_overrides: Some(self.prev_overrides), hidden_boxes: self.hidden_boxes,
             foreground: self.defaults.foreground,
             frozen_texts: self.frozen_texts,
             scale,

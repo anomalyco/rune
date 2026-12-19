@@ -230,6 +230,7 @@ impl timer_wake::FrameState {
                     i,
                     scale,
                 );
+                taffy.clear_box_written();
                 inline_placed = true;
             }
             let node = &mut nodes[i];

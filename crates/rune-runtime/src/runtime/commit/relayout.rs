@@ -630,6 +630,7 @@ impl RuntimeCore {
                         i,
                         scale,
                     );
+                    commit.layout.clear_box_written();
                     if let Some(s) = saved { types::restore_local_override(&mut tree.local_overrides, &mut tree.nodes[i], s); }
                     inline_placed = true;
                 }

@@ -261,7 +261,7 @@ impl RuntimeCore {
             && (tracing || !instant || !live_by_id.is_empty() || !next_summary.instant_animated.is_empty()
                 || (!next_summary.reveal_text.is_empty() && !first && !concealing && (matches!(tx.commit, Commit::Unprompted) || (keeps_flights && !self.motion.reveals_is_empty())))
                 || (matches!(tx.commit, Commit::Unprompted) && !first && !concealing && !next_summary.growth.is_empty() && !self.motion.grows.is_empty()));
-        let unseen = self.unseen_before_and_after(&nodes, &skip_spans, unseen_needed, next_summary.flags.has_non_preorder(), &mut scratch.unseen, &mut scratch.old_finder);
+        let unseen = self.unseen_before_and_after(&nodes, self.tree.prev_geom(&taffy), types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[]), &skip_spans, unseen_needed, next_summary.flags.has_non_preorder(), &mut scratch.unseen, &mut scratch.old_finder);
         let mut unkeyed_snap = apply_scratch::take_cleared(&mut scratch.unkeyed_snap);
         if !first && in_place_info.is_none() && !matches!(kind, relayout::CommitKind::Relayout) {
             let old_preorder = prev_summary_valid && !scratch.prev_summary.flags.has_non_preorder();

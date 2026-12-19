@@ -180,6 +180,7 @@ impl FlattenedMemo {
     #[doc(hidden)] pub next_id: &'a mut u64,
     #[doc(hidden)] pub tables: &'a mut types::NodeTables,
     #[doc(hidden)] pub prev_overrides: Option<&'a HashMap<NodeId, MRect>>,
+    #[doc(hidden)] pub hidden_boxes: &'a [(NodeId, rune_layout::BoxLayout)],
     /// What text, icons and text fields without their own colour draw in (`Cx::foreground`).
     #[doc(hidden)] pub foreground: Option<Color>,
     /// Runtime live clock and frame time for sampling `&Tween<f32>` live size bindings during flatten.

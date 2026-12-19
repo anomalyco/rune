@@ -607,7 +607,7 @@ impl Measurement<'_> {
                 path_ids: &mut *self.path_ids,
                 next_id: &mut *self.next_id,
                 tables: &mut *self.tables,
-                prev_overrides: Some(self.prev_overrides),
+                prev_overrides: Some(self.prev_overrides), hidden_boxes: self.hidden_boxes,
                 foreground: self.defaults.foreground,
                 live_clock: Some((self.live_clock, self.clock)),
                 lands: false,

@@ -238,14 +238,25 @@ impl<'a> NodeGeom<'a> {
     #[inline(always)]
     #[doc(hidden)]
     pub fn local(self, nodes: &[Node], i: usize) -> MRect {
-        let n = &nodes[i];
-        self.local_with_parent(n, n.parent().and_then(|p| nodes.get(p)))
+        self.local_of(nodes, &nodes[i])
     }
 
     #[inline(always)]
     #[doc(hidden)]
     pub fn local_of(self, nodes: &[Node], n: &Node) -> MRect {
-        self.local_with_parent(n, n.parent().and_then(|p| nodes.get(p)))
+        if n.deferred_offscreen() {
+            return MRect::ZERO;
+        }
+        let gf = n.geom_flags.0;
+        if gf == 0 {
+            return box_to_rect(&self.raw_box(n));
+        }
+        let parent = if gf & NodeGeomFlags::RTL_MIRRORED_PARENT != 0 {
+            n.parent().and_then(|p| nodes.get(p))
+        } else {
+            None
+        };
+        self.local_cold(n, parent, gf)
     }
 
     /// Snapshot of `n`'s resolved `(local, inset)` as a `BoxLayout`.

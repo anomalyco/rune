@@ -40,6 +40,7 @@ impl IndexStamp {
     #[doc(hidden)] pub text_nodes: Vec<usize>,
     #[doc(hidden)] pub aspect_fit_nodes: Vec<usize>,
     #[doc(hidden)] pub released_text: text_layout::ReleasedTextMap,
+    #[doc(hidden)] pub saved_flags: Vec<types::NodeGeomFlags>,
     #[doc(hidden)] pub has_trailing: bool,
     #[doc(hidden)] pub has_auto_line_widgets: bool,
     stamp: Option<IndexStamp>,
@@ -61,6 +62,7 @@ impl LiveSizeScratch {
         self.text_nodes.clear();
         self.aspect_fit_nodes.clear();
         self.released_text.clear();
+        self.saved_flags.clear();
         self.has_trailing = false;
         self.has_auto_line_widgets = false;
         self.stamp = None;
@@ -174,6 +176,7 @@ impl LiveSizeScratch {
         crate::runtime::rest::shrink_clear(&mut self.prev, 64);
         crate::runtime::rest::shrink_clear(&mut self.text_nodes, 64);
         crate::runtime::rest::shrink_clear(&mut self.aspect_fit_nodes, 16);
+        crate::runtime::rest::shrink_clear(&mut self.saved_flags, 64);
         self.released_text.clear();
         if self.released_text.capacity() > 64 {
             self.released_text.shrink_to(64);
@@ -299,13 +302,14 @@ fn reset_aspect_fit_node(taffy: &mut LayoutEngine, nodes: &[Node], i: usize) {
     taffy: &mut LayoutEngine,
     nodes: &mut [Node],
     tables: &types::NodeTables,
+    overrides: &HashMap<NodeId, MRect>,
     text: &mut TextSystem,
     scale: f32,
     released: &mut text_layout::ReleasedTextMap,
     reuse_text: bool,
 ) -> Vec<(usize, [f32; 2])> {
     if reuse_text {
-        inline::measure_trailing_children_recording(taffy, nodes, tables, text, scale, released)
+        inline::measure_trailing_children_recording(taffy, nodes, tables, overrides, text, scale, released)
     } else {
         inline::measure_trailing_children(taffy, nodes, tables, text, scale)
     }
@@ -317,6 +321,7 @@ fn reset_aspect_fit_node(taffy: &mut LayoutEngine, nodes: &[Node], i: usize) {
     taffy: &mut LayoutEngine,
     nodes: &mut [Node],
     tables: &types::NodeTables,
+    overrides: &HashMap<NodeId, MRect>,
     text: &mut TextSystem,
     scale: f32,
     trailing_sizes: &[(usize, [f32; 2])],
@@ -328,6 +333,7 @@ fn reset_aspect_fit_node(taffy: &mut LayoutEngine, nodes: &[Node], i: usize) {
             taffy,
             nodes,
             tables,
+            overrides,
             text,
             scale,
             trailing_sizes,
@@ -347,6 +353,8 @@ fn reset_aspect_fit_node(taffy: &mut LayoutEngine, nodes: &[Node], i: usize) {
     subtree: bool,
     nodes: &mut [Node],
     tables: &types::NodeTables,
+    overrides: &HashMap<NodeId, MRect>,
+    range: std::ops::Range<usize>,
     text: &mut TextSystem,
     scale: f32,
     trailing_sizes: &[(usize, [f32; 2])],
@@ -355,7 +363,7 @@ fn reset_aspect_fit_node(taffy: &mut LayoutEngine, nodes: &[Node], i: usize) {
 ) {
     if reuse_text {
         text_layout::compute_layout_with_trailing_live(
-            taffy, root, room, subtree, nodes, tables, text, scale, trailing_sizes, released,
+            taffy, root, room, subtree, nodes, tables, overrides, range, text, scale, trailing_sizes, released,
         );
     } else if subtree {
         text_layout::compute_subtree_layout_with_trailing(

@@ -639,8 +639,8 @@ impl RuntimeCore {
         }
         // Settle layout reads first so a field that mounts once a rect is known is in `nodes`.
         measured = self.settle_reads_and_focus(app, measured, tx);
-        let caret_nodes = measured.in_place_retained.is_none().then_some(measured.nodes.as_slice());
-        if measured.caret_read && self.caret_moved(caret_nodes) {
+        let caret_changed = if measured.caret_read { if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); } std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); let r = self.caret_moved(measured.in_place_retained.is_none().then_some(measured.nodes.as_slice())); if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); } std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); r } else { false };
+        if caret_changed {
             self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
             measured = self.measure(app, tx);
             measured = self.settle_layout_reads(app, measured, tx);

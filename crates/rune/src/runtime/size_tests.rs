@@ -727,3 +727,37 @@ fn shared_slot_diff_and_release_hidden_preserve_geometry() {
     let bi2 = find(&rt.tree.nodes, "box");
     assert_eq!(rt.node_local(bi2), before_local);
 }
+
+#[test]
+fn retained_splice_preserves_container_local_override() {
+    struct S {
+        phase: u8,
+        region: crate::RetainedRegion,
+    }
+    fn view(s: &S, _: &mut crate::Cx<S>) -> El {
+        let host = s.region.view("host", |s: &S, _| match s.phase {
+            0 => col().key("body").w_full().h_full().child(el().key("c0").size(10.0, 10.0)),
+            _ => col().key("body").w_full().h_full().child(el().key("c0").size(10.0, 10.0)).child(el().key("c1").size(10.0, 10.0)),
+        }).size(200.0, 40.0);
+        col().size(400.0, 200.0).child(host)
+    }
+    let mut rt = Runtime::new(S { phase: 0, region: crate::RetainedRegion::new() }, view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let hi = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("host")).unwrap();
+    let base = rt.node_local(hi);
+    let pinned = crate::runtime::MRect::new(base.x + 12.0, base.y + 8.0, base.w, base.h);
+    {
+        let c = rt.core_mut();
+        super::types::set_local_override(&mut c.tree.local_overrides, &mut c.tree.nodes[hi], pinned);
+    }
+    rt.update_retained(|s, tx| {
+        s.phase = 1;
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.retained_stats().splices, 1, "expected retained splice");
+    let hi2 = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("host")).unwrap();
+    assert!(rt.tree.nodes[hi2].geom_flags.has_local_override());
+    assert_eq!(rt.node_local(hi2), pinned);
+}

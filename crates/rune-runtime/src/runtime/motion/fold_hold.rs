@@ -313,7 +313,7 @@ impl RuntimeCore {
     /// its folds grow (points), matching `scroll_overflow`: present direct in-flow children of `s`
     /// use `stack_h` for `c`, `stack_extent` for already-applied outer/sibling stacks, and
     /// `target[3]` otherwise, compared against `nodes[s].target[3]`.
-    #[doc(hidden)] pub fn viewport_spare(&self, nodes: &[Node], c: usize, stack_h: f32) -> f32 {
+    #[doc(hidden)] pub fn viewport_spare(&self, nodes: &[Node], geom: types::NodeGeom<'_>, c: usize, stack_h: f32) -> f32 {
         let Some(s) = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
             .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y()) else { return 0.0 };
         let content_bottom = (s + 1..nodes.len())
@@ -330,7 +330,7 @@ impl RuntimeCore {
             })
             .reduce(f32::max)
             .unwrap_or(nodes[c].target[1] + stack_h);
-        (nodes[s].target[3] - self.node_inset(&nodes[s])[3].max(0.0) - content_bottom).max(0.0)
+        (nodes[s].target[3] - geom.inset(&nodes[s])[3].max(0.0) - content_bottom).max(0.0)
     }
 
     /// Row `j` of the commit's `nodes`, a fold opening from rest or again while its contents
@@ -342,7 +342,8 @@ impl RuntimeCore {
     /// or any row at or above it unpins the viewport instead of letting go. `spare` is the empty
     /// room remaining below the viewport's presented content; returns how much of `spare` this
     /// fold consumes.
-    #[doc(hidden)] pub fn ride_from_end(&mut self, nodes: &[Node], c: usize, j: usize, giving: bool, lifted: bool, spare: f32) -> f32 {
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)] pub fn ride_from_end(&mut self, nodes: &[Node], geom: types::NodeGeom<'_>, c: usize, j: usize, giving: bool, lifted: bool, spare: f32) -> f32 {
         let Some(s) = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
             .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y()) else { return 0.0 };
         let viewport = &nodes[s].path;
@@ -396,7 +397,7 @@ impl RuntimeCore {
             Some((self.paint.drawn[row][1] - self.paint.drawn[view][1]) / scale)
         }).flatten();
         let shown = raw_row_y.unwrap_or(0.0).max(0.0);
-        let leading_hdr = fold_leading_top_header(nodes, self.geom(), j, end);
+        let leading_hdr = fold_leading_top_header(nodes, geom, j, end);
         let hdr_shown = match (raw_row_y, leading_hdr) {
             (Some(ry), Some((h, inset))) => {
                 (ry + (nodes[h].target[1] - nodes[j].target[1]).max(0.0) - inset).max(shown)

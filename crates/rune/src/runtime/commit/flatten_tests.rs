@@ -68,6 +68,7 @@ fn run_flatten<E: FlattenEl>(el: E, foreground: Option<Color>) -> (Vec<Node>, ty
         next_id: &mut next_id,
         tables: &mut tables,
         prev_overrides: None,
+        hidden_boxes: &[],
         foreground,
         live_clock: None,
         lands: false,

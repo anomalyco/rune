@@ -212,7 +212,7 @@ impl RuntimeCore {
         let mut taffy = std::mem::replace(&mut self.commit.layout, LayoutEngine::with_capacity(0));
         taffy.clear_box_written();
         let mut all_nodes = std::mem::take(&mut self.tree.nodes);
-        let saved_flags: Vec<types::NodeGeomFlags> = all_nodes[subroot..sub_end].iter().map(|n| n.geom_flags).collect();
+        scratch.saved_flags.clear(); scratch.saved_flags.extend(all_nodes[subroot..sub_end].iter().map(|n| n.geom_flags));
         let saved_overrides: Option<HashMap<NodeId, MRect>> = (!self.tree.local_overrides.is_empty()).then(|| self.tree.local_overrides.clone());
         let scale = self.env.scale;
         let viewport = self.viewport;
@@ -230,7 +230,7 @@ impl RuntimeCore {
             taffy.restore_prev_boxes();
             if restore_geom {
                 for i in subroot..sub_end {
-                    all_nodes[i].geom_flags = saved_flags[i - subroot];
+                    all_nodes[i].geom_flags = scratch.saved_flags[i - subroot];
                 }
                 match &saved_overrides {
                     Some(prev) => *overrides_slot = prev.clone(),
@@ -317,6 +317,8 @@ impl RuntimeCore {
                 true,
                 &mut all_nodes[..present_len],
                 &self.tree.tables,
+                &self.tree.local_overrides,
+                subroot..sub_end,
                 &mut self.text,
                 scale,
                 &trailing_sizes,

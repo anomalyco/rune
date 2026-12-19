@@ -233,7 +233,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
             old_nodes: &mut [], old_present_len: 0, old_node_index: &empty_index, old_cursor: 0,
             committing: false, committed: &empty_committed, committed_lists: &empty_lists, committed_siblings: None, parked: None, retained: None,
             pending: Vec::new(), reused: Vec::new(),
-            path_ids: &mut path_ids, next_id: &mut next_id, tables: &mut tables, prev_overrides: None,
+            path_ids: &mut path_ids, next_id: &mut next_id, tables: &mut tables, prev_overrides: None, hidden_boxes: &[],
             foreground: self.commit.defaults.foreground, live_clock: Some((&self.frame.live_clock, self.clock)), lands: false, missed_virtual_memo: false, frozen_texts: None, frozen_applied: 0,
         };
         let (root_id, _) = flatten::flatten_with_buf(

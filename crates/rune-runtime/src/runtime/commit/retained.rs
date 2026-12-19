@@ -443,7 +443,7 @@ impl Measurement<'_> {
             if let Some(ready) = in_place_ready {
                 (taffy, Vec::new(), ready.pending, ready.reused, Vec::new(), false, Some(ready.patch))
             } else {
-        self.next_overrides = if self.prev_overrides.is_empty() { HashMap::default() } else { let mut m = self.prev_overrides.clone(); for plan in &plans { for old in &self.nodes[plan.old_idx..plan.subtree_end] { if old.geom_flags.has_local_override() { m.remove(&old.id); } } } m };
+        self.next_overrides = if self.prev_overrides.is_empty() { HashMap::default() } else { let mut m = self.prev_overrides.clone(); for plan in &plans { for old in &self.nodes[(plan.old_idx + 1)..plan.subtree_end] { if old.geom_flags.has_local_override() { m.remove(&old.id); } } } m };
         let mut on_spine = std::mem::take(&mut self.memo_reuse.remount_spine);
         on_spine.clear();
         on_spine.resize(old_len, false);
@@ -548,7 +548,7 @@ impl Measurement<'_> {
                     path_ids: &mut *self.path_ids,
                     next_id: &mut *self.next_id,
                     tables: &mut *self.tables,
-                    prev_overrides: Some(self.prev_overrides),
+                    prev_overrides: Some(self.prev_overrides), hidden_boxes: self.hidden_boxes,
                     foreground: self.defaults.foreground,
                     live_clock: Some((self.live_clock, self.clock)),
                     lands: false,

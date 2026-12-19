@@ -379,13 +379,13 @@ impl RuntimeCore {
             let nodes = &mut all_nodes[..present_len];
             let use_indices = scratch.can_use_indices(nodes, self.commit.commit_gen());
             let mut trailing_sizes = if !use_indices || scratch.has_trailing {
-                indices::measure_trailing(&mut taffy, nodes, &self.tree.tables, &mut self.text, scale, &mut scratch.released_text, reuse_text)
+                indices::measure_trailing(&mut taffy, nodes, &self.tree.tables, &self.tree.local_overrides, &mut self.text, scale, &mut scratch.released_text, reuse_text)
             } else {
                 Vec::new()
             };
             {
                 let _layout_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Layout);
-                indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &self.tree.local_overrides, 0..present_len, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                 for _ in 0..2 {
                     let now_epoch = self.text.text_epoch();
                     if now_epoch == text_epoch {
@@ -398,11 +398,11 @@ impl RuntimeCore {
                         use_indices.then_some(scratch.text_nodes.as_slice()),
                     );
                     trailing_sizes = if !use_indices || scratch.has_trailing {
-                        indices::measure_trailing(&mut taffy, nodes, &self.tree.tables, &mut self.text, scale, &mut scratch.released_text, reuse_text)
+                        indices::measure_trailing(&mut taffy, nodes, &self.tree.tables, &self.tree.local_overrides, &mut self.text, scale, &mut scratch.released_text, reuse_text)
                     } else {
                         Vec::new()
                     };
-                    indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                    indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &self.tree.local_overrides, 0..present_len, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                 }
                 let mut solve_room = room;
                 if fits_w
@@ -415,21 +415,21 @@ impl RuntimeCore {
                     style.set_width(length(max_w));
                     taffy.set_style_and_mark_ancestors(root_id, style, std::iter::empty());
                     solve_room = Size { width: AvailableSpace::Definite(max_w), ..room };
-                    indices::compute_layout(&mut taffy, root_id, solve_room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                    indices::compute_layout(&mut taffy, root_id, solve_room, false, nodes, &self.tree.tables, &self.tree.local_overrides, 0..present_len, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                 }
                 if indices::fit_aspect_fit_nodes(
                     &mut taffy,
                     nodes,
                     use_indices.then_some(scratch.aspect_fit_nodes.as_slice()),
                 ) {
-                    indices::compute_layout(&mut taffy, root_id, solve_room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                    indices::compute_layout(&mut taffy, root_id, solve_room, false, nodes, &self.tree.tables, &self.tree.local_overrides, 0..present_len, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                 }
                 if !use_indices || scratch.has_auto_line_widgets {
                     for _ in 0..3 {
-                        if !indices::measure_auto_line_widgets(&mut taffy, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text) {
+                        if !indices::measure_auto_line_widgets(&mut taffy, nodes, &self.tree.tables, &self.tree.local_overrides, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text) {
                             break;
                         }
-                        indices::compute_layout(&mut taffy, root_id, solve_room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                        indices::compute_layout(&mut taffy, root_id, solve_room, false, nodes, &self.tree.tables, &self.tree.local_overrides, 0..present_len, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                     }
                 }
             }
@@ -444,13 +444,13 @@ impl RuntimeCore {
                 (m.fit_anchored(&mut taffy, nodes, &mut above_fit_styles), m.next_overrides)
             };
             if refit_above {
-                indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &self.tree.local_overrides, 0..present_len, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                 if !use_indices || scratch.has_auto_line_widgets {
                     for _ in 0..3 {
-                        if !indices::measure_auto_line_widgets(&mut taffy, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text) {
+                        if !indices::measure_auto_line_widgets(&mut taffy, nodes, &self.tree.tables, &self.tree.local_overrides, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text) {
                             break;
                         }
-                        indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                        indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &self.tree.local_overrides, 0..present_len, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                     }
                 }
                 let mut m = self.light_measurement(app, content_sizing, content_limits);

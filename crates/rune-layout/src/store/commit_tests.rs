@@ -968,3 +968,26 @@ fn prev_boxes_retired_boxes_restore_and_partial_abort_preserve_committed_geometr
     assert!(st.box_layout(a).bit_eq(&a0));
     assert!(st.retired_box(3).is_none());
 }
+
+#[test]
+fn trim_clears_truncated_and_empty_box_written_and_prev_boxes() {
+    let mut st = LayoutStore::new();
+    let sync = |st: &mut LayoutStore, k: u64, ni: u32, w: f32, h: f32, ch: &[SlotId]| {
+        let m = st.begin_children();
+        for &c in ch { st.push_child(c); }
+        st.sync_node(k, ni, fixed_style(w, h), None, false, m, true).0
+    };
+    st.begin_commit(); let a = sync(&mut st, 2, 1, 40.0, 20.0, &[]); let root = sync(&mut st, 1, 0, 100.0, 50.0, &[a]); st.finish_flatten();
+    st.begin_commit(); let b = sync(&mut st, 3, 2, 30.0, 10.0, &[]); sync(&mut st, 2, 1, 40.0, 20.0, &[]); sync(&mut st, 1, 0, 100.0, 50.0, &[a, b]); st.finish_flatten();
+    st.compute_layout(root, Size::MAX_CONTENT, zero_leaf); st.clear_box_written(); let a0 = st.box_layout(a);
+    st.begin_commit(); sync(&mut st, 2, 1, 60.0, 20.0, &[]); sync(&mut st, 1, 0, 100.0, 50.0, &[a]); st.finish_flatten();
+    st.compute_layout(root, Size::MAX_CONTENT, zero_leaf);
+    assert!(b.0 as usize + 1 == st.boxes.len() && st.is_box_written(b));
+    st.trim_in_place(false);
+    assert!(st.boxes.len() == b.0 as usize && !st.is_box_written(b));
+    assert!(st.prev_boxes.borrow().iter().all(|&(s, _)| (s as usize) < st.boxes.len()) && st.prev_box_layout(a).bit_eq(&a0));
+    st.begin_commit();
+    st.finish_flatten();
+    st.trim_with_parked(true, None, |_, _| {}, |_| {});
+    assert!(st.box_written_slots.is_empty() && st.prev_boxes.borrow().is_empty() && st.retired_boxes.borrow().is_empty() && st.boxes_clean_since_apply());
+}

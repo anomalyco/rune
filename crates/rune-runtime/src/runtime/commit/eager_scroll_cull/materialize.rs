@@ -293,6 +293,7 @@ impl RuntimeCore {
                 self.scene.land_frame(nid, local);
             }
         }
+        self.commit.layout.clear_box_written();
         self.paint.record_moved(self.tree.nodes[row_start..row_end].iter().map(|n| n.id));
     }
 
