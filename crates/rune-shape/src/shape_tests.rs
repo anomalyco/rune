@@ -578,7 +578,7 @@ fn packed_op_size_retained_bytes_and_transforms_cover_all_boxed_variants() {
         corners.ops.capacity() * std::mem::size_of::<Op>() + std::mem::size_of::<RectCornersOp>()
     );
 
-    // 2. Boxed StrokeStyled, Tris, and Gradient ops account for their Box allocations + owned buffers.
+    // 2. Boxed StrokeStyled/Tris ops and arena-backed Gradient ops account for owned buffers.
     let style = StrokeStyle::new().with_join(LineJoin::Miter).with_dash_array([4.0, 2.0]);
     let styled = Shape::new().stroke_styled([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], false, 2.0, style, Color::WHITE);
     let Op::StrokeStyled(st) = &styled.ops[0] else { panic!("expected Op::StrokeStyled") };
@@ -604,7 +604,8 @@ fn packed_op_size_retained_bytes_and_transforms_cover_all_boxed_variants() {
     let grad_rect = Shape::new().rounded_rect_corners_gradient([0.0, 0.0, 20.0, 10.0], [2.0, 0.0, 2.0, 0.0], grad2);
     assert_eq!(
         grad_rect.retained_bytes(),
-        grad_rect.ops.capacity() * std::mem::size_of::<Op>() + std::mem::size_of::<Gradient>()
+        grad_rect.ops.capacity() * std::mem::size_of::<Op>()
+            + grad_rect.gradients.capacity() * std::mem::size_of::<Gradient>()
     );
 
     let grad3 = Gradient::linear(
@@ -617,9 +618,9 @@ fn packed_op_size_retained_bytes_and_transforms_cover_all_boxed_variants() {
     assert_eq!(
         grad_fill.retained_bytes(),
         grad_fill.ops.capacity() * std::mem::size_of::<Op>()
-            + std::mem::size_of::<Gradient>()
+            + grad_fill.gradients.capacity() * std::mem::size_of::<Gradient>()
             + points.capacity() * std::mem::size_of::<[f32; 2]>()
-            + gradient.heap_bytes()
+            + grad_fill.gradient(*gradient).heap_bytes()
     );
 
     // 3. Rotation and trimming work identically across uniform Rect, non-uniform RectCorners, Tris, and Gradient ops.
@@ -641,9 +642,124 @@ fn packed_op_size_retained_bytes_and_transforms_cover_all_boxed_variants() {
     let faded_grad = grad_rect.drawn(0.25);
     match faded_grad.ops.as_slice() {
         [Op::RectGradient { gradient, .. }] => {
+            let gradient = faded_grad.gradient(*gradient);
             assert!((gradient.stops()[0].1.a - 0.25).abs() < 1e-5);
             assert!((gradient.stops()[1].1.a - 0.25).abs() < 1e-5);
         }
         other => panic!("expected Op::RectGradient, got {other:?}"),
     }
+}
+
+#[test]
+fn gradient_side_arena_reuses_capacity_and_preserves_equality_and_live_read() {
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<Op>(), 48);
+
+    // Shapes without gradients never allocate the gradient side arena.
+    let solid = Shape::with_capacity(16).rect([0.0, 0.0, 10.0, 10.0], Color::WHITE);
+    assert!(solid.gradients().is_empty());
+    assert_eq!(solid.gradients.capacity(), 0);
+
+    // Empty gradients do not occupy side-arena slots.
+    let empty_grad = Gradient::linear([0.0, 0.0], [10.0, 0.0], []);
+    let mut sh = Shape::new().rect_gradient([0.0, 0.0, 10.0, 10.0], empty_grad);
+    assert!(sh.is_empty());
+    assert!(sh.gradients().is_empty());
+    assert_eq!(sh.gradients.capacity(), 0);
+
+    let make_bar_grad = |i: usize| {
+        let top = Color { a: (i + 1) as f32 * 0.1, ..Color::WHITE };
+        Gradient::vertical(top, Color::BLACK)
+    };
+    let fill_bars = |mut s: Shape, count: usize| {
+        for i in 0..count {
+            s = s.rect_gradient([i as f32 * 4.0, 0.0, 3.0, 12.0], make_bar_grad(i));
+        }
+        s
+    };
+
+    // Warm up the arena with 8 gradient bars, including one spilled 3-stop gradient.
+    sh = fill_bars(sh, 7).rect_gradient(
+        [28.0, 0.0, 3.0, 12.0],
+        Gradient::linear(
+            [0.0, 0.0],
+            [0.0, 12.0],
+            [(0.0, Color::WHITE), (0.5, Color::TRANSPARENT), (1.0, Color::BLACK)],
+        ),
+    );
+    let spilled = sh.gradient(7).heap_bytes();
+    assert!(spilled > 0);
+    let grad_ptr = sh.gradients().as_ptr();
+    let grad_cap = sh.gradients.capacity();
+    let ops_ptr = sh.ops.as_ptr();
+    assert_eq!(
+        sh.retained_bytes(),
+        sh.ops.capacity() * std::mem::size_of::<Op>()
+            + grad_cap * std::mem::size_of::<Gradient>()
+            + spilled
+    );
+
+    // Clearing drops live gradients (and spilled stop buffers) while retaining arena capacity.
+    for _ in 0..3 {
+        sh.clear();
+        assert!(sh.is_empty());
+        assert!(sh.gradients().is_empty());
+        assert_eq!(sh.gradients.capacity(), grad_cap);
+        assert_eq!(sh.gradients().as_ptr(), grad_ptr);
+        assert_eq!(
+            sh.retained_bytes(),
+            sh.ops.capacity() * std::mem::size_of::<Op>()
+                + grad_cap * std::mem::size_of::<Gradient>()
+        );
+        sh = fill_bars(sh, 8);
+        assert_eq!(sh.ops.as_ptr(), ops_ptr);
+        assert_eq!(sh.gradients().as_ptr(), grad_ptr);
+        assert_eq!(sh.gradients.capacity(), grad_cap);
+        assert_eq!(sh.gradients().len(), 8);
+    }
+
+    // Clone, PartialEq, and trimmed stay exact across multiple gradients.
+    let g1 = Gradient::vertical(Color::WHITE, Color::BLACK);
+    let g2 = Gradient::vertical(Color::BLACK, Color::WHITE);
+    let a = Shape::new()
+        .view_box(100.0, 50.0)
+        .rect_gradient([0.0, 0.0, 10.0, 10.0], g1.clone())
+        .fill_gradient([[0.0, 0.0], [20.0, 0.0], [20.0, 10.0]], g2.clone());
+    let b = a.clone();
+    let c = Shape::new()
+        .view_box(100.0, 50.0)
+        .rect_gradient([0.0, 0.0, 10.0, 10.0], g1.clone())
+        .fill_gradient([[0.0, 0.0], [20.0, 0.0], [20.0, 10.0]], g1.clone());
+    assert_eq!(a, b);
+    assert_ne!(a, c);
+    assert_eq!(b.gradient(0), &g1);
+    assert_eq!(b.gradient(1), &g2);
+
+    let rot = a.rotated(std::f32::consts::FRAC_PI_2, [50.0, 25.0]);
+    assert_eq!(rot.gradients(), &[g1.rotated(std::f32::consts::FRAC_PI_2, [50.0, 25.0]), g2.rotated(std::f32::consts::FRAC_PI_2, [50.0, 25.0])]);
+
+    let stroked = Shape::new()
+        .segment([0.0, 0.0], [100.0, 0.0], 1.0, LineCap::Butt, Color::WHITE)
+        .rect_gradient([0.0, 0.0, 10.0, 10.0], g1.clone())
+        .segment([0.0, 10.0], [100.0, 10.0], 1.0, LineCap::Butt, Color::WHITE)
+        .rect_gradient([10.0, 0.0, 10.0, 10.0], g2.clone());
+    let half = stroked.drawn(0.5);
+    assert_eq!(half.gradients().len(), 1);
+    assert_eq!(half.gradient(0), &g1.with_alpha(1.0));
+    let zero = stroked.drawn(0.0);
+    assert!(zero.gradients().is_empty());
+    assert_eq!(zero.gradients.capacity(), 0);
+
+    // LiveShape::read_into copies gradients and reuses the destination arena buffer.
+    let live = LiveShape::new(a.clone());
+    let mut sampled = Shape::new();
+    assert_eq!(live.read_into(&mut sampled), 0);
+    assert_eq!(sampled, a);
+    let sampled_ptr = sampled.gradients().as_ptr();
+    let sampled_cap = sampled.gradients.capacity();
+    assert!(live.update(|buf| buf.rect_gradient([0.0, 0.0, 8.0, 8.0], g2.clone())));
+    assert_eq!(live.read_into(&mut sampled), 1);
+    assert_eq!(sampled.gradients(), std::slice::from_ref(&g2));
+    assert_eq!(sampled.gradients().as_ptr(), sampled_ptr);
+    assert_eq!(sampled.gradients.capacity(), sampled_cap);
 }

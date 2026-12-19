@@ -503,7 +503,8 @@ impl super::Shape {
     pub fn fill_gradient(mut self, points: impl Into<Vec<[f32; 2]>>, gradient: Gradient) -> super::Shape {
         let points = points.into();
         if points.len() >= 3 && !gradient.is_empty() {
-            self.ops.push(super::Op::FillGradient { points, gradient: Box::new(gradient) });
+            let gradient = self.push_gradient(gradient);
+            self.ops.push(super::Op::FillGradient { points, gradient });
         }
         self
     }
@@ -530,7 +531,8 @@ impl super::Shape {
             .map(|sub| sub.points.clone())
             .collect();
         if !contours.is_empty() {
-            self.ops.push(super::Op::FillCompoundGradient { contours, rule, gradient: Box::new(gradient) });
+            let gradient = self.push_gradient(gradient);
+            self.ops.push(super::Op::FillCompoundGradient { contours, rule, gradient });
         }
         self
     }
@@ -538,7 +540,8 @@ impl super::Shape {
     /// Fills pre-triangulated `area` with `gradient`.
     pub fn fill_area_gradient(mut self, area: &super::Area, gradient: Gradient) -> super::Shape {
         if !area.is_empty() && !gradient.is_empty() {
-            self.ops.push(super::Op::FillAreaGradient { area: area.clone(), gradient: Box::new(gradient) });
+            let gradient = self.push_gradient(gradient);
+            self.ops.push(super::Op::FillAreaGradient { area: area.clone(), gradient });
         }
         self
     }
@@ -575,7 +578,8 @@ impl super::Shape {
     ) -> super::Shape {
         if !gradient.is_empty() && rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0 {
             let radii = radii.map(|r| if r.is_finite() { r.max(0.0) } else { 0.0 });
-            self.ops.push(super::Op::RectGradient { rect, radii, gradient: Box::new(gradient) });
+            let gradient = self.push_gradient(gradient);
+            self.ops.push(super::Op::RectGradient { rect, radii, gradient });
         }
         self
     }
@@ -588,6 +592,7 @@ impl super::Shape {
         }
         let (sin, cos) = radians.sin_cos();
         let rot = |p: [f32; 2]| rotate_point(p, pivot, sin, cos);
+        let gradients = self.gradients.iter().map(|g| g.rotated(radians, pivot)).collect();
         let ops = self.ops.iter().map(|op| match op {
             super::Op::Stroke { points, closed, width, cap, color } => super::Op::Stroke {
                 points: points.iter().copied().map(rot).collect(),
@@ -649,23 +654,23 @@ impl super::Shape {
             })),
             super::Op::FillGradient { points, gradient } => super::Op::FillGradient {
                 points: points.iter().copied().map(rot).collect(),
-                gradient: Box::new(gradient.rotated(radians, pivot)),
+                gradient: *gradient,
             },
             super::Op::FillCompoundGradient { contours, rule, gradient } => super::Op::FillCompoundGradient {
                 contours: contours.iter().map(|c| c.iter().copied().map(rot).collect()).collect(),
                 rule: *rule,
-                gradient: Box::new(gradient.rotated(radians, pivot)),
+                gradient: *gradient,
             },
             super::Op::FillAreaGradient { area, gradient } => super::Op::FillAreaGradient {
                 area: area.rotated(radians, pivot),
-                gradient: Box::new(gradient.rotated(radians, pivot)),
+                gradient: *gradient,
             },
             super::Op::RectGradient { rect, radii, gradient } => super::Op::FillGradient {
                 points: rounded_rect_points(*rect, *radii).into_iter().map(rot).collect(),
-                gradient: Box::new(gradient.rotated(radians, pivot)),
+                gradient: *gradient,
             },
         }).collect();
-        super::Shape { ops, view_box: self.view_box, fixed_arity: self.fixed_arity }
+        super::Shape { ops, gradients, view_box: self.view_box, fixed_arity: self.fixed_arity }
     }
 }
 

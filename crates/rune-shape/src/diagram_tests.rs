@@ -4,7 +4,7 @@ use super::*;
 #[test]
 fn op_and_shape_sizes_stay_locked() {
     assert_eq!(std::mem::size_of::<Op>(), 48);
-    assert_eq!(std::mem::size_of::<Shape>(), 40);
+    assert_eq!(std::mem::size_of::<Shape>(), 64);
 }
 
 #[test]

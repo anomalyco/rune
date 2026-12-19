@@ -15,7 +15,7 @@ use crate::shape::{Op, Shape};
         Op::Rect { .. } | Op::RectCorners(..) => shape.view_box.is_none(),
         Op::RectGradient { gradient, .. } => {
             shape.view_box.is_none()
-                || !match gradient.kind() {
+                || !match shape.gradient(*gradient).kind() {
                     crate::shape::GradientKind::LinearAngle { .. } => true,
                     crate::shape::GradientKind::Radial { rotation, .. } => rotation.abs() <= 1e-6,
                     _ => false,
