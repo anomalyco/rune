@@ -794,3 +794,141 @@ fn passive_matched_hits_paint_keep_layout_shift_and_subsequent_flight_takeoff() 
         }
     }
 }
+
+#[test]
+fn scan_clean_gates_on_prev_keep_without_poisoning_folded_layer_owner() {
+    use crate::frame::stage::{FrameGate, new_host_observability};
+    use crate::{App, AppSpec};
+
+    #[derive(Default)]
+    struct State {
+        tick: u32,
+        flip_wrap: bool,
+        extra: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let fold_box = crate::memo("fold-box", (), || {
+            el().key("fold-box").size(40.0, 20.0).fill(Color::WHITE)
+        });
+        let fold_wrap = col()
+            .key("fold-wrap")
+            .size(40.0, 20.0)
+            .layer_opacity(if s.flip_wrap { 0.4 } else { 0.5 })
+            .child(fold_box);
+        let fill = if s.tick % 2 == 0 { Color::WHITE } else { Color::BLACK };
+        let mut root = col()
+            .key("root")
+            .size(200.0, 160.0)
+            .child(fold_wrap)
+            .child(el().key("ticker").size(20.0, 20.0).fill(fill));
+        if s.extra {
+            root = root.child(el().key("extra").size(20.0, 20.0).fill(Color::WHITE));
+        }
+        root
+    }
+
+    let gate = FrameGate::new(false);
+    let mut app = App::new(AppSpec::new("pk-fold", (200.0, 160.0), || (), |_, _| el()))
+        .on_frame_observation_when(gate.clone(), |_| {});
+    let obs = new_host_observability(app.observability.take(), Some("pk-fold"));
+
+    let mut rt = Runtime::new(State::default(), view, (200.0, 160.0), Env::new(true, 1.0));
+    rt.set_paint_keep_strict(true);
+    rt.set_paint_keep_copies(true);
+    rt.frame(0.0);
+
+    let key_idx = |rt: &Runtime<State>, key: &str| {
+        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap()
+    };
+    let wrap_i = key_idx(&rt, "fold-wrap");
+    let box_i = key_idx(&rt, "fold-box");
+    let box_epoch0 = rt.core().tree.nodes[box_i].epoch;
+    assert!(rt.core().paint.keep.or_init().recs[wrap_i].keep(), "folding owner stays keepable");
+    assert!(!rt.core().paint.keep.or_init().recs[box_i].keep(), "folded child loses keep");
+
+    let dt = 1.0 / 60.0;
+    for (step, extra, expect_same_topo) in [(1u32, false, true), (2, false, true), (3, true, false)] {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.tick = step;
+            s.extra = extra;
+        });
+        rt.frame(dt);
+        let k = rt.core().paint.keep.or_init();
+        let wi = key_idx(&rt, "fold-wrap");
+        let bi = key_idx(&rt, "fold-box");
+        assert!(k.on, "step {step}: PaintKeep must be active");
+        assert_eq!(k.last_same_topo, expect_same_topo, "step {step}: same_topo mismatch");
+        assert!(k.scan_flag(wi, SCAN_CLEAN) && k.scan_flag(wi, SCAN_LAYOUT_CAND), "step {step}: owner stays clean");
+        assert!(!k.scan_flag(bi, SCAN_CLEAN) && !k.scan_flag(bi, SCAN_LAYOUT_CAND), "step {step}: !keep child stripped");
+        assert!(k.recs[wi].keep() && !k.recs[bi].keep(), "step {step}: keep bits preserved");
+    }
+
+    let mut prev_reasons = rt.core().fast_path_paint_keep_snapshot().miss_reasons;
+    let mut step_delta = |rt: &mut Runtime<State>, seq: u64, f: fn(&mut Runtime<State>)| {
+        f(rt);
+        {
+            let _scope = obs.scope_stages(Some(seq));
+            rt.frame(dt);
+        }
+        let cur = rt.core().fast_path_paint_keep_snapshot().miss_reasons;
+        let mut d = [0u64; PaintKeepMissReason::COUNT];
+        for i in 0..PaintKeepMissReason::COUNT {
+            d[i] = cur[i] - prev_reasons[i];
+        }
+        prev_reasons = cur;
+        d
+    };
+    gate.set_enabled(true);
+
+    let d_fold = step_delta(&mut rt, 4, |rt| {
+        rt.update(|s, tx| { tx.instant(); s.tick = 4; s.flip_wrap = true; });
+    });
+    let wi = key_idx(&rt, "fold-wrap");
+    let bi = key_idx(&rt, "fold-box");
+    assert_eq!(rt.core().tree.nodes[bi].epoch, box_epoch0, "memo child keeps epoch");
+    assert!(!rt.core().paint.keep.or_init().scan_flag(wi, SCAN_CLEAN));
+    assert!(!rt.core().paint.keep.or_init().scan_flag(bi, SCAN_CLEAN));
+    assert!(d_fold[PaintKeepMissReason::KeepDisabled as usize] >= 1, "d_fold={d_fold:?}");
+    assert_eq!(d_fold[PaintKeepMissReason::Other as usize], 0, "d_fold={d_fold:?}");
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+
+    let d_off = step_delta(&mut rt, 5, |rt| {
+        rt.update(|s, tx| { tx.instant(); s.tick = 5; });
+        rt.core_mut().paint.keep.or_insert().off_once = true;
+    });
+    assert!(d_off[PaintKeepMissReason::KeepDisabled as usize] >= 1, "d_off={d_off:?}");
+    assert_eq!(d_off[PaintKeepMissReason::Other as usize], 0, "d_off={d_off:?}");
+
+    let d_nokey = step_delta(&mut rt, 6, |rt| {
+        rt.update(|s, tx| { tx.instant(); s.tick = 6; });
+        rt.core_mut().paint.keep.or_insert().key = None;
+    });
+    assert!(d_nokey[PaintKeepMissReason::NoPrevKey as usize] >= 1, "d_nokey={d_nokey:?}");
+    assert_eq!(d_nokey[PaintKeepMissReason::Other as usize], 0, "d_nokey={d_nokey:?}");
+}
+
+#[test]
+fn record_begin_off_classifies_off_once_and_no_prev_key() {
+    use PaintKeepMissReason as R;
+    let mut k = PaintKeep::default();
+    let cases = [
+        (false, 4, None, Some(1), true, R::FirstPaint),
+        (true, 3, None, Some(1), true, R::KeepDisabled),
+        (true, 2, None, Some(1), false, R::NoPrevKey),
+        (true, 5, Some(1), Some(2), false, R::StyleChanged),
+        (true, 1, Some(1), Some(1), false, R::Other),
+    ];
+    for (has_prev, n, prev_key, key, was_off_once, expected) in cases {
+        k.prev.clear();
+        if has_prev { k.prev.push(PaintRec::default()); }
+        let before = k.stats.miss_reasons;
+        k.begin_frame_telemetry(true);
+        k.record_begin_off(n, false, prev_key, key, true, was_off_once, false);
+        k.commit_pass_telemetry();
+        let mut expected_arr = before;
+        expected_arr[expected as usize] += n as u64;
+        assert_eq!(k.stats.miss_reasons, expected_arr, "expected {expected:?}");
+    }
+}
