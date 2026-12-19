@@ -206,15 +206,20 @@ fn terminal_replace_range_maps_single_vs_word_step_and_rearms() {
 }
 
 #[test]
-fn terminal_set_selected_range_supports_word_delete_and_recovers_stray_selection() {
+fn terminal_set_selected_range_hides_sentinel_and_preserves_word_delete_across_frames() {
     let mut doc = terminal_doc();
 
-    // Multi-char selection followed by `delete_backward` emits Alt+Backspace and no `Ime::Select`.
+    // Multi-char selection keeps `selected_range_utf16` collapsed so `text_in_range(selected)`
+    // never exposes `"aaaa "` while direct tokenizer queries stay consistent, and the following
+    // `delete_backward` still emits Alt+Backspace with no `Ime::Select`.
     assert_eq!(
         doc.set_selected_range(SENTINEL_LEN - 5, SENTINEL_LEN),
         Vec::new()
     );
-    assert_eq!(doc.selected_range_utf16(), (SENTINEL_LEN - 5, SENTINEL_LEN));
+    let sel = doc.selected_range_utf16();
+    assert_eq!(sel, (SENTINEL_LEN, SENTINEL_LEN));
+    assert_eq!(doc.text_in_range(sel.0, sel.1), "");
+    assert_eq!(doc.text_in_range(SENTINEL_LEN - 5, SENTINEL_LEN), "aaaa ");
     assert_eq!(doc.delete_backward(), vec![word_backspace()]);
     assert_eq!(doc.utf16_len(), SENTINEL_LEN - 5);
     assert_eq!(
@@ -229,15 +234,36 @@ fn terminal_set_selected_range_supports_word_delete_and_recovers_stray_selection
     assert_eq!(doc.delete_backward(), vec![plain_backspace()]);
     let len = doc.utf16_len();
     assert_eq!(doc.set_selected_range(len, len - 3), Vec::new());
+    assert_eq!(doc.selected_range_utf16(), (len, len));
     assert_eq!(doc.delete_backward(), vec![word_backspace()]);
 
-    // Stray non-empty selection left open across a frame is collapsed and re-armed by `reconcile`.
+    // A pending multi-char selection survives frame reconciliation until `delete_backward`
+    // consumes it, without exposing a non-empty selection or churning `NotifyDocumentChanged`.
     let len = doc.utf16_len();
     assert_eq!(doc.set_selected_range(len - 5, len), Vec::new());
-    assert!(doc.reconcile(false, false, None, None, false));
-    assert_eq!(doc.utf16_len(), SENTINEL_LEN);
-    assert_eq!(doc.selected_range_utf16(), (SENTINEL_LEN, SENTINEL_LEN));
-    assert_eq!(doc.text_in_range(SENTINEL_LEN, SENTINEL_LEN), "");
+    assert!(!doc.reconcile(false, false, None, None, false));
+    assert_eq!(doc.utf16_len(), len);
+    let sel = doc.selected_range_utf16();
+    assert_eq!(sel, (len, len));
+    assert_eq!(doc.text_in_range(sel.0, sel.1), "");
+    assert_eq!(doc.delete_backward(), vec![word_backspace()]);
+    assert_eq!(doc.utf16_len(), len - 5);
+
+    // An explicit caret change (collapsed selection) clears any pending multi-char delete,
+    // and typing (`insert_text`) or empty `replace_range` clears it as well.
+    let len = doc.utf16_len();
+    assert_eq!(doc.set_selected_range(len - 5, len), Vec::new());
+    assert_eq!(doc.set_selected_range(len - 2, len - 2), Vec::new());
+    assert_eq!(doc.delete_backward(), vec![plain_backspace()]);
+    assert_eq!(doc.utf16_len(), len - 1);
+
+    let len = doc.utf16_len();
+    assert_eq!(doc.set_selected_range(len - 5, len), Vec::new());
+    assert_eq!(
+        doc.insert_text("a"),
+        vec![KeyboardEdit::Key(KeyEvent::from(Key::Text("a".into())))]
+    );
+    assert_eq!(doc.delete_backward(), vec![plain_backspace()]);
 }
 
 // ── Composition guards, UTF-16 surrogate math, and sentinel non-leakage ─────────────────────
@@ -357,6 +383,139 @@ fn terminal_composition_utf16_offsets_and_delete_guards_never_leak_sentinel() {
         vec![KeyboardEdit::Ime(Ime::Commit("蚊".into()))]
     );
     assert_eq!(doc.utf16_len(), SENTINEL_LEN);
+}
+
+#[test]
+fn app_editor_replace_range_splices_partial_marked_text_and_commits_full() {
+    let mut doc = terminal_doc();
+    let _ = doc.set_marked_text("にほん", (3, 0));
+
+    // Deleting one interior char splices only that char instead of cancelling composition.
+    assert_eq!(
+        doc.replace_range(SENTINEL_LEN + 1, SENTINEL_LEN + 2, ""),
+        vec![KeyboardEdit::Ime(Ime::Preedit(
+            "にん".into(),
+            Some((3, 3)),
+            Vec::new(),
+        ))]
+    );
+    assert_eq!(
+        doc.marked_range_utf16(),
+        Some((SENTINEL_LEN, SENTINEL_LEN + 2))
+    );
+    assert_eq!(
+        doc.selected_range_utf16(),
+        (SENTINEL_LEN + 1, SENTINEL_LEN + 1)
+    );
+
+    // Non-empty partial replacement preserves unaffected marked characters.
+    assert_eq!(
+        doc.replace_range(SENTINEL_LEN + 1, SENTINEL_LEN + 1, "ぼ"),
+        vec![KeyboardEdit::Ime(Ime::Preedit(
+            "にぼん".into(),
+            Some((6, 6)),
+            Vec::new(),
+        ))]
+    );
+    assert_eq!(
+        doc.replace_range(SENTINEL_LEN + 1, SENTINEL_LEN + 2, "ほ"),
+        vec![KeyboardEdit::Ime(Ime::Preedit(
+            "にほん".into(),
+            Some((6, 6)),
+            Vec::new(),
+        ))]
+    );
+    assert_eq!(
+        doc.marked_range_utf16(),
+        Some((SENTINEL_LEN, SENTINEL_LEN + 3))
+    );
+
+    // Overlapping sentinel + partial marked range keeps the sentinel intact and splices marked.
+    assert_eq!(
+        doc.replace_range(SENTINEL_LEN - 4, SENTINEL_LEN + 1, ""),
+        vec![KeyboardEdit::Ime(Ime::Preedit(
+            "ほん".into(),
+            Some((0, 0)),
+            Vec::new(),
+        ))]
+    );
+    assert_eq!(
+        doc.marked_range_utf16(),
+        Some((SENTINEL_LEN, SENTINEL_LEN + 2))
+    );
+
+    // Surrogate-splitting partial replacement keeps the unaffected prefix char intact.
+    let _ = doc.set_marked_text("a😀", (3, 0));
+    assert_eq!(
+        doc.replace_range(SENTINEL_LEN + 1, SENTINEL_LEN + 2, "!"),
+        vec![KeyboardEdit::Ime(Ime::Preedit(
+            "a!".into(),
+            Some((2, 2)),
+            Vec::new(),
+        ))]
+    );
+
+    // Replacing the entire marked range still commits and resets the sentinel.
+    assert_eq!(
+        doc.replace_range(SENTINEL_LEN, SENTINEL_LEN + 2, "ok"),
+        vec![KeyboardEdit::Ime(Ime::Commit("ok".into()))]
+    );
+    assert_eq!(doc.marked_range_utf16(), None);
+    assert_eq!(doc.utf16_len(), SENTINEL_LEN);
+
+    // Non-terminal `AppEditor` also splices partial marked edits without dropping composition.
+    let mut normal = TextDoc::new(DocKind::AppEditor, false, false, None, None, false);
+    let _ = normal.set_marked_text("にほん", (3, 0));
+    assert_eq!(
+        normal.replace_range(1, 2, ""),
+        vec![KeyboardEdit::Ime(Ime::Preedit(
+            "にん".into(),
+            Some((3, 3)),
+            Vec::new(),
+        ))]
+    );
+    assert_eq!(normal.marked_range_utf16(), Some((0, 2)));
+    assert_eq!(normal.selected_range_utf16(), (1, 1));
+}
+
+#[test]
+fn reconcile_preserves_interior_marked_cursor_and_clamps_when_shortened() {
+    let mut doc = terminal_doc();
+    let _ = doc.set_marked_text("にほん", (1, 0));
+    assert_eq!(
+        doc.selected_range_utf16(),
+        (SENTINEL_LEN + 1, SENTINEL_LEN + 1)
+    );
+
+    // Omitted cursor (`None`) preserves the interior caret without spurious notification.
+    assert!(!doc.reconcile(false, false, None, Some(("にほん", None)), false));
+    assert_eq!(
+        doc.selected_range_utf16(),
+        (SENTINEL_LEN + 1, SENTINEL_LEN + 1)
+    );
+
+    // Omitted cursor with an interior selection range clamps cleanly when preedit shrinks.
+    let _ = doc.set_marked_text("にほん", (1, 2));
+    assert!(doc.reconcile(false, false, None, Some(("にほ", None)), false));
+    assert_eq!(
+        doc.selected_range_utf16(),
+        (SENTINEL_LEN + 1, SENTINEL_LEN + 2)
+    );
+
+    // Caret at the end of marked text advances to the new end when preedit grows.
+    let _ = doc.set_marked_text("にほ", (2, 0));
+    assert!(doc.reconcile(false, false, None, Some(("にほん", None)), false));
+    assert_eq!(
+        doc.selected_range_utf16(),
+        (SENTINEL_LEN + 3, SENTINEL_LEN + 3)
+    );
+
+    // Explicit cursor still overrides the local selection.
+    assert!(doc.reconcile(false, false, None, Some(("にほん", Some((3, 3)))), false));
+    assert_eq!(
+        doc.selected_range_utf16(),
+        (SENTINEL_LEN + 1, SENTINEL_LEN + 1)
+    );
 }
 
 #[test]
@@ -534,15 +693,58 @@ fn runtime_terminal_session_delivers_backspace_and_alt_backspace_and_defers_togg
     );
 
     let out = h.send(|d| d.unmark_text());
+    assert!(out.notify_document_changed);
     assert!(
         out.reload_traits
             .is_some_and(|(n, t)| n == id && t.delete_sentinel)
     );
+    assert_eq!(h.sessions.active().unwrap().doc.utf16_len(), SENTINEL_LEN);
     let fx = h.step();
     assert!(
-        fx.iter()
-            .any(|e| matches!(e, SessionEffect::NotifyDocumentChanged { id: n } if *n == id))
+        fx.is_empty(),
+        "expected no duplicate UIKit effects after immediate sentinel arm, got {fx:?}"
     );
-    assert_eq!(h.sessions.active().unwrap().doc.utf16_len(), SENTINEL_LEN);
     assert_eq!(h.rt.state.ime_log, vec!["preedit:にほん", "commit:にほん"]);
+
+    // Interior CJK composition caret survives a runtime frame and deletes the preceding char.
+    h.rt.state.ime_log.clear();
+    h.send(|d| d.set_marked_text("にほん", (1, 0)));
+    let fx = h.step();
+    assert!(
+        fx.is_empty(),
+        "interior caret must not churn on sync: {fx:?}"
+    );
+    assert_eq!(
+        h.sessions.active().unwrap().doc.selected_range_utf16(),
+        (SENTINEL_LEN + 1, SENTINEL_LEN + 1)
+    );
+    h.send(|d| d.delete_backward());
+    h.step();
+    assert_eq!(h.rt.state.ime_log, vec!["preedit:にほん", "preedit:ほん"]);
+
+    // Switching Terminal -> Normal while composing disarms the sentinel synchronously when
+    // composition finishes so UIKit never sees sentinel bytes during `ReloadTraits`.
+    h.rt.update(|s, _| s.purpose = ImePurpose::Normal);
+    let fx = h.step();
+    assert!(
+        fx.is_empty(),
+        "sentinel disarm and trait reload must wait for composition to finish"
+    );
+    assert_eq!(
+        h.sessions.active().unwrap().doc.marked_range_utf16(),
+        Some((SENTINEL_LEN, SENTINEL_LEN + 2))
+    );
+    let out = h.send(|d| d.insert_text("本"));
+    assert!(out.notify_document_changed);
+    assert!(
+        out.reload_traits
+            .is_some_and(|(n, t)| n == id && !t.delete_sentinel)
+    );
+    assert_eq!(h.sessions.active().unwrap().doc.utf16_len(), 0);
+    assert_eq!(h.sessions.active().unwrap().doc.text_in_range(0, 10), "");
+    let fx = h.step();
+    assert!(
+        fx.is_empty(),
+        "expected no duplicate UIKit effects after immediate sentinel disarm, got {fx:?}"
+    );
 }

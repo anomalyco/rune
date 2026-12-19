@@ -102,6 +102,9 @@ pub(crate) struct SyncOutput {
 pub(crate) struct ResponderOutcome {
     pub(crate) target: KeyboardTarget,
     pub(crate) edits: Vec<KeyboardEdit>,
+    /// Whether the shadow document's terminal sentinel changed synchronously when a deferred
+    /// trait transition unlocked (emit `NotifyDocumentChanged` before `ReloadTraits`).
+    pub(crate) notify_document_changed: bool,
     /// Deferred traits reload unlocked now that composition ended.
     pub(crate) reload_traits: Option<(SessionId, TextTraits)>,
 }
@@ -331,10 +334,9 @@ pub(crate) fn sample_runtime_for(
         }
         KeyboardTarget::App { .. } => {
             let traits = Some(TextTraits::for_app(rt.edit.ime_purpose));
-            let preedit = rt
-                .edit
-                .app_preedit()
-                .map(|s| (s.to_owned(), Some((s.len(), s.len()))));
+            // `AppComposition` stores only preedit text, not cursor; pass `None` so `TextDoc`
+            // preserves any interior marked-text selection across frames.
+            let preedit = rt.edit.app_preedit().map(|s| (s.to_owned(), None));
             let caret_rect = rt.ime_area.unwrap_or([0.0, 0.0, 2.0, 18.0]);
             SessionSnapshot {
                 target: Some(target),
@@ -567,11 +569,13 @@ impl SessionManager {
     {
         let cur = self.active.as_mut().filter(|s| s.id == id)?;
         let edits = f(&mut cur.doc);
+        let mut notify_document_changed = false;
         let reload_traits = if !cur.doc.is_composing()
             && let Some(pending) = cur.pending_traits.take()
             && pending != cur.traits
         {
             cur.traits = pending;
+            notify_document_changed = cur.doc.set_delete_sentinel(pending.delete_sentinel);
             Some((id, pending))
         } else {
             None
@@ -579,6 +583,7 @@ impl SessionManager {
         Some(ResponderOutcome {
             target: cur.target.clone(),
             edits,
+            notify_document_changed,
             reload_traits,
         })
     }

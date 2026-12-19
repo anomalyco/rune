@@ -10,6 +10,7 @@
 
 use std::ops::Range;
 
+use crate::edit::Ime;
 use crate::runtime::KeyboardEdit;
 use crate::{Key, KeyEvent, Mods};
 
@@ -56,6 +57,7 @@ impl TextDoc {
             return false;
         }
         self.delete_sentinel = next;
+        self.pending_sentinel_delete = None;
         if let Some(mr) = self.marked.clone() {
             if next {
                 self.text.insert_str(0, TERMINAL_DELETE_SENTINEL);
@@ -90,6 +92,7 @@ impl TextDoc {
         let end = self.text.len();
         self.selection = end..end;
         self.marked = None;
+        self.pending_sentinel_delete = None;
     }
 
     #[inline]
@@ -107,36 +110,65 @@ impl TextDoc {
             self.text.clear();
             self.selection = 0..0;
             self.marked = None;
+            self.pending_sentinel_delete = None;
         }
+    }
+
+    /// Records a pending non-empty deletion range inside the unmarked terminal sentinel while
+    /// keeping `selection` collapsed at the end so `selectedTextRange` / `textInRange:` never
+    /// expose sentinel bytes. A collapsed range clears any pending deletion.
+    pub(super) fn set_terminal_sentinel_selection(&mut self, start_u16: usize, end_u16: usize) {
+        let (s, e) = if start_u16 <= end_u16 {
+            (start_u16, end_u16)
+        } else {
+            (end_u16, start_u16)
+        };
+        let a = utf16_to_byte_floor(&self.text, s);
+        let b = utf16_to_byte_ceil(&self.text, e).max(a);
+        self.pending_sentinel_delete = (a < b).then_some(a..b);
+        let end = self.text.len();
+        self.selection = end..end;
     }
 
     /// Returns the byte range to overwrite when opening marked text on an unmarked terminal doc,
     /// preserving a valid sentinel prefix and leaving no sentinel bytes after the marked range.
     pub(super) fn prepare_terminal_marked_range(&mut self) -> Range<usize> {
+        self.pending_sentinel_delete = None;
         if !is_valid_terminal_sentinel(&self.text[..self.selection.start]) {
             self.arm_terminal_sentinel();
         }
         self.selection.start..self.text.len()
     }
 
-    /// Applies an unmarked `deleteBackward` against the terminal sentinel, mapping a multi-char
-    /// selection (e.g. UIKit `extendCurrentSelection:` + `deleteBackward`) to `Alt+Backspace`.
-    pub(super) fn delete_terminal_sentinel_backward(&mut self) -> Vec<KeyboardEdit> {
-        let removed_chars = if self.selection.start < self.selection.end {
+    fn delete_one_sentinel_char(&mut self) -> usize {
+        if self.selection.start > 0 {
             let a = self.selection.start;
-            let b = self.selection.end;
-            let count = self.text[a..b].chars().count();
-            self.text.replace_range(a..b, "");
-            self.selection = a..a;
-            count
-        } else {
-            if self.selection.start > 0 {
-                let a = self.selection.start;
-                let from = prev_backspace_byte(&self.text, a);
-                self.text.replace_range(from..a, "");
-                self.selection = from..from;
+            let from = prev_backspace_byte(&self.text, a);
+            self.text.replace_range(from..a, "");
+            self.selection = from..from;
+        }
+        1
+    }
+
+    /// Applies an unmarked `deleteBackward` against the terminal sentinel, mapping a pending
+    /// multi-char selection (e.g. UIKit `setSelectedTextRange:` + `deleteBackward`) to
+    /// `Alt+Backspace`.
+    pub(super) fn delete_terminal_sentinel_backward(&mut self) -> Vec<KeyboardEdit> {
+        let removed_chars = if let Some(range) = self.pending_sentinel_delete.take() {
+            let a = range.start.min(self.text.len());
+            let b = range.end.clamp(a, self.text.len());
+            if let Some(slice) = self.text.get(a..b)
+                && !slice.is_empty()
+            {
+                let count = slice.chars().count();
+                self.text.replace_range(a..b, "");
+                self.selection = a..a;
+                count
+            } else {
+                self.delete_one_sentinel_char()
             }
-            1
+        } else {
+            self.delete_one_sentinel_char()
         };
         self.ensure_terminal_sentinel_armed();
         vec![KeyboardEdit::Key(backspace_for_removed_chars(
@@ -151,6 +183,7 @@ impl TextDoc {
         start_u16: usize,
         end_u16: usize,
     ) -> Vec<KeyboardEdit> {
+        self.pending_sentinel_delete = None;
         let a = utf16_to_byte_floor(&self.text, start_u16);
         let b = utf16_to_byte_ceil(&self.text, end_u16).max(a);
         let removed_chars = self.text[a..b].chars().count();
@@ -165,17 +198,97 @@ impl TextDoc {
         ))]
     }
 
+    /// Splices `s..e` inside an `AppEditor`'s active marked range `mr`, preserving unaffected
+    /// marked characters for partial edits and committing/cancelling only when all of `mr` is
+    /// replaced.
+    pub(super) fn replace_app_marked(
+        &mut self,
+        mr: Range<usize>,
+        s: usize,
+        e: usize,
+        text: &str,
+    ) -> Vec<KeyboardEdit> {
+        let a = utf16_to_byte_floor(&self.text, s);
+        let b = utf16_to_byte_ceil(&self.text, e).max(a);
+        if a == b && text.is_empty() {
+            return Vec::new();
+        }
+        if a < mr.start && b <= mr.start {
+            if text.is_empty() {
+                return Vec::new();
+            }
+            let mut edits = self.unmark_text();
+            edits.extend(self.insert_text(text));
+            return edits;
+        }
+        let sub_a = a.clamp(mr.start, mr.end);
+        let sub_b = b.clamp(sub_a, mr.end);
+        if sub_a == mr.start && sub_b == mr.end {
+            self.reset_app_editor();
+            return if text.is_empty() {
+                vec![KeyboardEdit::Ime(Ime::Preedit(
+                    String::new(),
+                    None,
+                    Vec::new(),
+                ))]
+            } else {
+                vec![KeyboardEdit::Ime(Ime::Commit(text.to_owned()))]
+            };
+        }
+        self.text.replace_range(sub_a..sub_b, text);
+        let new_end = mr.end - (sub_b - sub_a) + text.len();
+        let caret = sub_a + text.len();
+        self.selection = caret..caret;
+        self.marked = Some(mr.start..new_end);
+        let preedit = self.text[mr.start..new_end].to_owned();
+        vec![KeyboardEdit::Ime(Ime::Preedit(
+            preedit,
+            Some((caret - mr.start, caret - mr.start)),
+            Vec::new(),
+        ))]
+    }
+
+    /// Resolves the relative marked-text cursor during `AppEditor` reconciliation. When the
+    /// runtime does not report a cursor (`None`), preserves an existing interior selection offset
+    /// (clamped to `comp_text`'s UTF-8 char boundaries) instead of snapping it to the end.
+    pub(super) fn resolve_app_marked_cursor(
+        &self,
+        mr: Option<&Range<usize>>,
+        comp_text: &str,
+        cursor: Option<(usize, usize)>,
+    ) -> (usize, usize) {
+        let (raw_a, raw_b) = cursor.unwrap_or_else(|| {
+            if let Some(mr) = mr
+                && self.selection.start >= mr.start
+                && self.selection.end <= mr.end
+                && (self.text.get(mr.clone()) == Some(comp_text)
+                    || self.selection != (mr.end..mr.end))
+            {
+                (
+                    self.selection.start - mr.start,
+                    self.selection.end - mr.start,
+                )
+            } else {
+                (comp_text.len(), comp_text.len())
+            }
+        });
+        let ca = clamp_char_boundary(comp_text, raw_a);
+        let cb = clamp_char_boundary(comp_text, raw_b).max(ca);
+        (ca, cb)
+    }
+
     /// Reconciles an active `ImePurpose::Terminal` `AppEditor` shadow document against `preedit`
-    /// without firing spurious `UITextInputDelegate` notifications while the sentinel shrinks.
+    /// without firing spurious `UITextInputDelegate` notifications while the sentinel shrinks or
+    /// dropping a pending multi-char deletion range across frames.
     pub(super) fn reconcile_terminal_app(
         &mut self,
         preedit: Option<(&str, Option<(usize, usize)>)>,
     ) -> bool {
         match preedit {
             Some((comp_text, cursor)) if !comp_text.is_empty() => {
-                let (ca, cb) = cursor.unwrap_or((comp_text.len(), comp_text.len()));
-                let ca = clamp_char_boundary(comp_text, ca);
-                let cb = clamp_char_boundary(comp_text, cb).max(ca);
+                self.pending_sentinel_delete = None;
+                let (ca, cb) =
+                    self.resolve_app_marked_cursor(self.marked.as_ref(), comp_text, cursor);
                 if let Some(mr) = self.marked.clone()
                     && mr.end == self.text.len()
                     && is_valid_terminal_sentinel(&self.text[..mr.start])

@@ -52,6 +52,10 @@ pub(crate) struct TextDoc {
     /// For `AppEditor` with `ImePurpose::Terminal`: keep a synthetic sentinel prefix before the
     /// caret so UIKit repeats held Delete and emits word-granularity deletes.
     delete_sentinel: bool,
+    /// Pending non-empty deletion range selected inside the terminal sentinel via
+    /// `setSelectedTextRange:`, kept separate from `selection` so `selectedTextRange` stays
+    /// collapsed and `textInRange(selectedTextRange)` never exposes sentinel bytes.
+    pending_sentinel_delete: Option<Range<usize>>,
 }
 
 // The same UTF-16 <-> UTF-8 conversions the Windows and Android bridges use
@@ -86,6 +90,7 @@ impl TextDoc {
             marked: None,
             secure_nonempty: false,
             delete_sentinel: false,
+            pending_sentinel_delete: None,
         };
         let _ = doc.reconcile(
             single_line,
@@ -511,31 +516,7 @@ impl TextDoc {
             }
             DocKind::AppEditor => {
                 if let Some(mr) = self.marked.clone() {
-                    if self.delete_sentinel {
-                        let a = utf16_to_byte_floor(&self.text, s);
-                        let b = utf16_to_byte_ceil(&self.text, e).max(a);
-                        if a == b && text.is_empty() {
-                            return Vec::new();
-                        }
-                        if a < mr.start && b <= mr.start {
-                            if text.is_empty() {
-                                return Vec::new();
-                            }
-                            let mut edits = self.unmark_text();
-                            edits.extend(self.insert_text(text));
-                            return edits;
-                        }
-                    }
-                    self.reset_app_editor();
-                    if text.is_empty() {
-                        vec![KeyboardEdit::Ime(Ime::Preedit(
-                            String::new(),
-                            None,
-                            Vec::new(),
-                        ))]
-                    } else {
-                        vec![KeyboardEdit::Ime(Ime::Commit(text.to_owned()))]
-                    }
+                    self.replace_app_marked(mr, s, e, text)
                 } else if text.is_empty() {
                     if self.delete_sentinel {
                         self.delete_terminal_sentinel_range(s, e)
@@ -618,14 +599,7 @@ impl TextDoc {
     ) -> Vec<KeyboardEdit> {
         if self.kind != DocKind::PlainField {
             if self.delete_sentinel && self.marked.is_none() {
-                let (s, e) = if start_u16 <= end_u16 {
-                    (start_u16, end_u16)
-                } else {
-                    (end_u16, start_u16)
-                };
-                let a = utf16_to_byte_floor(&self.text, s);
-                let b = utf16_to_byte_ceil(&self.text, e).max(a);
-                self.selection = a..b;
+                self.set_terminal_sentinel_selection(start_u16, end_u16);
             }
             return Vec::new();
         }
@@ -697,9 +671,8 @@ impl TextDoc {
             DocKind::AppEditor if self.delete_sentinel => self.reconcile_terminal_app(preedit),
             DocKind::AppEditor => match preedit {
                 Some((comp_text, cursor)) if !comp_text.is_empty() => {
-                    let (ca, cb) = cursor.unwrap_or((comp_text.len(), comp_text.len()));
-                    let ca = clamp_char_boundary(comp_text, ca);
-                    let cb = clamp_char_boundary(comp_text, cb).max(ca);
+                    let (ca, cb) =
+                        self.resolve_app_marked_cursor(self.marked.as_ref(), comp_text, cursor);
                     let next_marked = Some(0..comp_text.len());
                     let next_sel = ca..cb;
                     if self.text == comp_text
