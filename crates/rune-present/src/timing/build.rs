@@ -150,7 +150,8 @@ pub struct FrameAcquireTiming {
 ///                                                      PresentedTime / TouchPresented (seq = N)
 /// ```
 ///
-/// On steady-state Android frames, [`super::stage::FrameStage::Acquire`] (including any wait on
+/// Because the worker job is enqueued before `at()` is stamped, `PresentWorker` submission can
+/// begin or finish concurrently before `at()`. On steady-state Android frames, [`super::stage::FrameStage::Acquire`] (including any wait on
 /// the prior worker job) runs between `Runtime` and `Upload` and is excluded from
 /// [`super::encoded::FrameEncoded::encode_ms`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

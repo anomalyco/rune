@@ -141,8 +141,10 @@ pub struct TouchPresentTiming {
     ///
     /// Shares that exact boundary with [`TouchEncodeSample::dispatch_to_encode`]. On steady-state
     /// Android Vulkan frames where submission is offloaded to `PresentWorker`, this spans from
-    /// UI-thread handoff and therefore includes worker-thread submit and present, GPU execution,
-    /// composition, and display scanout, with no gap or double-counting.
+    /// the post-enqueue UI-thread handoff stamp and covers the remaining worker-thread submit and
+    /// present work (which may overlap with or begin before `at()` once enqueued), GPU execution,
+    /// composition, and display scanout, with no gap or double-counting relative to
+    /// `dispatch_to_encode`.
     pub encode_to_present: Option<Duration>,
     /// End-to-end elapsed time from the earliest attributed sample's event timestamp to actual
     /// presentation.

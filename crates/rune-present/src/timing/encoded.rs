@@ -309,10 +309,12 @@ impl FrameEncoded {
         /// offloaded, and the first frame, capture frames, or non-plain submissions on Android),
         /// this is stamped right after inline `queue.submit` returns, before presentation. On
         /// steady-state Android Vulkan frames where submission is offloaded to `PresentWorker`,
-        /// this is stamped right after UI-thread encoding and worker handoff; the worker finishes
-        /// and submits the command encoder asynchronously afterward (so
+        /// this is stamped right after UI-thread encoding and worker handoff; because the job is
+        /// enqueued before `at()` is recorded, the worker executes asynchronously and its
+        /// submission may begin or even finish before `at()` (so
         /// [`PresentWorkerTiming::submit`](crate::timing::build::PresentWorkerTiming::submit)'s
-        /// `completed_at` is typically `>= at()`).
+        /// `completed_at` can overlap with or precede `at()`, though it typically completes
+        /// afterward).
         at: Instant;
         outcome: FrameOutcome;
         /// Per-attempt reason this frame was skipped: `Some(reason)` whenever
