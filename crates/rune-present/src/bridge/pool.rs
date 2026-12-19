@@ -26,7 +26,7 @@ use crate::types::{HitRegion, RetainedLayerId};
 const MAX_POOLED_BUFFERS: usize = 2;
 /// Maximum total Rust heap bytes retained across all recycle pools on one [`PresentBridge`].
 /// Native desktop budgets `1.5 MiB` (`12,288` instances) so typical timeline captures (e.g.
-/// `5,000` instances / `~640 KiB`) still recycle across scroll frames without keeping displaced
+/// `5,000` instances / `625 KiB`) still recycle across scroll frames without keeping displaced
 /// multi-megabyte buffers parked; `wasm32`, `ios`, and `android` keep `512 KiB`. All pooled
 /// buffers still release to `0 B` on [`PresentBridge::rest`] and `clear()`.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -399,7 +399,7 @@ impl CaptureBufferPool {
     }
 
     /// Drops pooled buffers and scratch after `EMPTY_COMMIT_CLEAR_GRACE` consecutive commits with
-    /// zero eligible or live retained layers so displaced tab buffers release promptly.
+    /// zero eligible, live, or fallback retained layers so displaced tab buffers release promptly.
     pub(super) fn note_commit_occupancy(&mut self, empty: bool) {
         if empty {
             self.empty_commit_streak = self.empty_commit_streak.saturating_add(1);
@@ -411,7 +411,8 @@ impl CaptureBufferPool {
         }
     }
 
-    /// Drops every pooled buffer and scratch allocation (called on `rest()` and `shutdown()`).
+    /// Drops every pooled buffer and scratch allocation (called on `trim_unused()`, `rest()`,
+    /// `shutdown()`, and `note_commit_occupancy()`).
     pub(super) fn clear(&mut self) {
         self.pools.clear();
         self.empty_commit_streak = 0;

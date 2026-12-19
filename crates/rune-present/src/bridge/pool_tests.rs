@@ -571,4 +571,26 @@ fn trim_unused_shrinks_live_base_and_unique_contents_with_hysteresis() {
     let exact_2x_cap = bridge.base_instances.capacity();
     bridge.trim_unused();
     assert_eq!(bridge.base_instances.capacity(), exact_2x_cap);
+
+    // Idle `rest(true)` also shrinks oversized live buffers when retained layers keep the bridge
+    // alive (while leaving shared `Arc`s untouched); soft `rest(false)` defers to `trim_unused()`.
+    bridge.base_instances.reserve(2_000);
+    Arc::make_mut(&mut bridge.contents[0].instances).reserve(2_000);
+    Arc::make_mut(&mut bridge.contents[1].instances).reserve(2_000);
+    let base_cap_before_rest = bridge.base_instances.capacity();
+    let unique_cap_before_rest = bridge.contents[0].instances.capacity();
+    let shared_cap_before_rest = bridge.contents[1].instances.capacity();
+    let shared_hold_rest = Arc::clone(&bridge.contents[1].instances);
+    let bytes_before_rest = bridge.approx_heap_bytes();
+
+    assert!(!bridge.rest(false));
+    assert_eq!(bridge.base_instances.capacity(), base_cap_before_rest);
+    assert_eq!(bridge.contents[0].instances.capacity(), unique_cap_before_rest);
+
+    assert!(!bridge.rest(true));
+    assert!(bridge.base_instances.capacity() <= 800);
+    assert!(bridge.contents[0].instances.capacity() <= 512);
+    assert_eq!(bridge.contents[1].instances.capacity(), shared_cap_before_rest);
+    assert!(bridge.approx_heap_bytes() < bytes_before_rest);
+    drop(shared_hold_rest);
 }
