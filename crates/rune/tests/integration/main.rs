@@ -14,6 +14,7 @@ mod batch_c;
 mod border_dash;
 mod border_gradient;
 mod canvas_input;
+mod canvas_triangle;
 mod caret;
 mod caret_blink;
 mod caret_follow;

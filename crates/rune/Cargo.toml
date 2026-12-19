@@ -126,9 +126,9 @@ webgl = []
 # Disable with `default-features = false` (without enabling `devtools`, `tooling`, or `hot`) so
 # lean native and `wasm32` builds skip compiling the snapshot recorder, headless stepper/shutter
 # backends, and static HTML exporter while keeping public data types and no-op/empty stubs.
-headless = ["full-runtime", "rune-el/headless", "rune-runtime/headless", "rune-runtime-a11y/headless", "rune-runtime-paint/headless", "rune-host/headless", "rune-devtools/headless"]
+headless = ["full-runtime", "uber-shaders", "rune-el/headless", "rune-runtime/headless", "rune-runtime-a11y/headless", "rune-runtime-paint/headless", "rune-host/headless", "rune-devtools/headless"]
 devtools = ["headless", "json", "rune-el/devtools", "rune-runtime/devtools", "rune-runtime-a11y/devtools", "rune-runtime-paint/devtools", "rune-host/devtools", "rune-shell/devtools", "rune-devtools/devtools"]
-tooling = ["devtools", "headless", "rune-el/tooling", "rune-runtime/tooling", "rune-runtime-a11y/tooling", "rune-runtime-paint/tooling", "rune-host/tooling", "rune-shell/tooling", "rune-devtools/tooling"]
+tooling = ["devtools", "headless", "uber-shaders", "rune-el/tooling", "rune-runtime/tooling", "rune-runtime-a11y/tooling", "rune-runtime-paint/tooling", "rune-host/tooling", "rune-shell/tooling", "rune-devtools/tooling"]
 # `--keys` and `--pointer` (keycaps and click ripples over headless frames and videos).
 # They draw with a second `Runtime`, about 1.46 MB of an app's exe and extra generic codegen on
 # every build, so `tooling` leaves them out unless `keys-overlay` is explicitly enabled.
@@ -149,7 +149,7 @@ alloc-sites = ["procwatch?/alloc-sites", "rune-gpu/test-gpu-counters", "rune-ren
 # sheets, URL-scheme registration, single-instance handoff, and native file dialogs. Enabled by
 # `default`; disable with `default-features = false` so lean builds compile thin no-op stubs
 # instead (while keeping `rune-transfer`, clipboard, drag-out, and overlays intact).
-desktop-shell = ["full-runtime", "rune-el/desktop-shell", "rune-runtime/desktop-shell", "rune-runtime-paint/desktop-shell", "rune-host/desktop-shell", "rune-shell/desktop-shell"]
+desktop-shell = ["full-runtime", "uber-shaders", "rune-el/desktop-shell", "rune-runtime/desktop-shell", "rune-runtime-paint/desktop-shell", "rune-host/desktop-shell", "rune-shell/desktop-shell"]
 # Native Open, Save and folder dialogs: AppKit NSOpenPanel/NSSavePanel on macOS, Win32 IFileDialog on Windows, the XDG desktop portal over rune-dbus on Linux.
 native-file-dialog = ["desktop-shell", "dbus", "rune-el/native-file-dialog", "rune-host/native-file-dialog", "rune-shell/native-file-dialog"]
 hot = ["devtools", "rune-runtime/hot", "rune-runtime-paint/hot", "rune-host/hot", "rune-shell/hot", "rune-devtools/hot"]
@@ -224,7 +224,7 @@ woff2 = ["text-full", "rune-text/woff2"]
 # `segmenter/web.js`, and Canvas 2D color SVG icons). Off (for example with
 # `default-features = false`), those companion crates emit no `wasm-bindgen` JS snippets. No
 # effect on native or WASI targets.
-web-browser = ["text-full", "icons", "rune-image/web-browser", "rune-text/web-browser"]
+web-browser = ["text-full", "icons", "uber-shaders", "rune-image/web-browser", "rune-text/web-browser"]
 # Web (`wasm32`): play audio (`Player::audio`, `Player::audio_stream`) through hidden `<audio>`
 # elements and capture live PCM microphone input (`AudioInputStream::open_async`,
 # `list_audio_input_devices_async`) via `AudioWorkletNode` without enabling `rune-media-surface/web-video` (browser `<video>` and DOM external-image bindings),
