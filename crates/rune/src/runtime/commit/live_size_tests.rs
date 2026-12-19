@@ -647,7 +647,10 @@ fn live_height_virtual_rows_stays_zero_commit_inside_overscan_and_remounts_when_
     rt.check_live_only(false);
     rt.frame(0.0);
     // Let initial spread-mounted overscan rows finish mounting before starting the drag.
-    while rt.animating {
+    for _ in 0..80 {
+        if !rt.animating && rt.wake_deadline().is_none() {
+            break;
+        }
         rt.frame(1.0 / 60.0);
     }
     let commits0 = rt.stats.commits;

@@ -585,6 +585,7 @@ fn check_unkeyed_shifts_into_resets_touched_counters_across_repeated_commits() {
     let mut rt = Runtime::new(false, view, (300.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let old_nodes = rt.core().tree.nodes.clone();
+    let old_layout = rt.core().commit.layout.clone();
     rt.update(|s, _| *s = true);
     rt.frame(1.0 / 60.0);
     let core = rt.core();
@@ -601,6 +602,7 @@ fn check_unkeyed_shifts_into_resets_touched_counters_across_repeated_commits() {
             &core.tree.nodes,
             &[],
             &core.tree.node_index,
+            &old_layout,
             &core.commit.layout,
             &mut warnings,
             &mut old_u,
@@ -1026,8 +1028,7 @@ fn sparse_mount_unmount_growth_scroll_and_live_binding_parity() {
         }
         if s.show_panel {
             root = root.child(memo("panel-memo", 0u32, || {
-                el().key("panel")
-                    .size(40.0, 20.0)
+                el().size(40.0, 20.0)
                     .on_mount(|st: &mut State, _| st.mounts += 1)
                     .on_unmount(|st: &mut State, _| st.unmounts += 1)
             }));
@@ -1080,7 +1081,7 @@ fn sparse_mount_unmount_growth_scroll_and_live_binding_parity() {
     );
     rt.frame(0.0);
     assert_eq!((rt.state.mounts, rt.state.unmounts), (1, 0));
-    let panel_idx0 = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("panel")).unwrap();
+    let panel_idx0 = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("panel-memo")).unwrap();
     assert_eq!(rt.core().commit.apply_scratch.prev_summary.flags.mount_nodes, vec![panel_idx0]);
     assert_eq!(rt.core().commit.apply_scratch.prev_summary.flags.unmount_nodes, vec![panel_idx0]);
 
