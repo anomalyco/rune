@@ -307,6 +307,35 @@ impl DxgiStatsSeam for SwapChainSeam<'_> {
 }
 
 impl DxgiPresentTracker {
+    /// Whether [`Self::record_pending_present`] can predict the next monotonic `PresentCount`
+    /// without synchronously querying `IDXGISwapChain::GetLastPresentCount` after an off-thread
+    /// present (true once a synchronous present seeded `last_present_raw` or on `Unsupported`).
+    #[inline]
+    #[doc(hidden)] pub fn can_record_pending_present(&self) -> bool {
+        matches!(self.state, State::Unsupported) || self.last_present_raw.is_some()
+    }
+
+    /// Advances the tracked `PresentCount` by one for an off-thread present queued after
+    /// `last_present_raw` was seeded by a prior synchronous frame.
+    #[doc(hidden)] pub fn record_pending_present(
+        &mut self,
+        now: Instant,
+        refresh_hz: Option<f64>,
+    ) -> Option<u64> {
+        if matches!(self.state, State::Unsupported) {
+            return None;
+        }
+        let (prev_raw, prev_u64) = self.last_present_raw?;
+        let raw = prev_raw.wrapping_add(1);
+        let unwrapped = prev_u64 + 1;
+        self.last_present_raw = Some((raw, unwrapped));
+        self.state = State::Waiting {
+            last_submitted: now,
+            next_poll: now + poll_interval(refresh_hz),
+        };
+        Some(unwrapped)
+    }
+
     /// Records the `PresentCount` of a just-presented frame on `surface`.
     #[doc(hidden)] pub fn record_present(
         &mut self,

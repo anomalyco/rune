@@ -57,7 +57,10 @@ impl Host {
         self.app.rt_mut().paint.set_windows_acrylic_materials(false);
         if let Some(w) = self.win.as_mut() {
             #[cfg(target_os = "windows")]
-            w.native.dxgi_present.reset();
+            {
+                w.wait_present_worker();
+                w.native.dxgi_present.reset();
+            }
             #[cfg(target_os = "macos")]
             w.native.slot_wake.detach_surface(w.surface.as_ref());
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -483,6 +486,7 @@ impl Host {
         }
         // The old surface goes first: a DX12 surface takes the visual's content, and the
         // committed tree keeps showing its last frame until the new one commits.
+        w.wait_present_worker();
         w.native.slot.reset();
         w.native.dxgi_present.reset();
         w.damage.reset();

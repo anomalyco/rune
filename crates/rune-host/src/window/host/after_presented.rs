@@ -301,6 +301,9 @@ impl Host {
             self.collect_waiting_retained_drawables(&mut retained_drawables);
         }
         let Some(w) = self.win.as_mut() else { return };
+        if w.native.present.is_in_flight() {
+            return;
+        }
         let Some(surface) = w.surface.as_ref() else { return };
         let hz = super::draw::display_hz(w);
         let mut after_comps = Vec::new();

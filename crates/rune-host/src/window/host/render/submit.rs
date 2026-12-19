@@ -163,6 +163,7 @@ use super::*;
     }
     #[cfg(target_os = "windows")]
     if !gpu.forces_whole_frames()
+        && !renderer.core.retained_damage_policy().is_disabled()
         && !l.compositor_forces_whole_present()
         && let (Some(rects), Some(surface)) = (&present_rect, l.surface.as_ref())
     {
@@ -288,22 +289,60 @@ use super::*;
             record_native_views_synced(nv_key, empty_after);
         }
     }
+    #[cfg(target_os = "windows")]
+    let want_dxgi_feedback = host.frame_presented.wanted()
+        || host.app.rt().has_pending_after_presented()
+        || host.app.rt().wants_present_feedback();
+    #[cfg(target_os = "windows")]
+    let offload_dx12 = crate::frame::present_worker::Win32PresentOffload {
+        sync_env_forced: crate::frame::present_worker::win32_sync_present_forced(),
+        is_dx12: gpu.backend() == rune_gpu::Backend::Dx12,
+        uncovered: host.life.uncovered(),
+        minimized: l.minimized(),
+        first_frame_ready: l.first_frame.ready(),
+        cloak_held: l.native.cloak.held(),
+        materials_active: {
+            #[cfg(feature = "windows-system-material")]
+            { l.native.materials.has_host() }
+            #[cfg(not(feature = "windows-system-material"))]
+            { false }
+        },
+        compositor_pace_enabled: l.native.compositor_pace.is_enabled(),
+        rebinding: matches!(l.native.mode, handover::SurfaceMode::Rebinding { .. }),
+        under_dcomp_commit_pending: under_dcomp_dirty
+            || l.native.under_dcomp_pending_commit.is_some(),
+        resize_sync_leaving: l.native.resize_sync.is_leaving(),
+        feedback_needs_sync_seed: want_dxgi_feedback
+            && !l.native.dxgi_present.can_record_pending_present(),
+    }
+    .eligible();
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
-    let materials_ok = {
+    let (materials_ok, offloaded_present) = {
         let rt = host.app.rt();
         let draws = crate::window::shell_hooks::system_material_windows_present_draws(rt);
         let dark = rt.env.system_dark;
+        let mut offloaded = false;
         let native = &mut l.native;
-        native
+        let materials_ok = native
             .materials
             .present(draws, dark, native.mode.handover_mut(), || {
-                gpu.queue.present(frame);
-            })
+                offloaded = crate::frame::present_worker::dispatch_win32_present(
+                    &gpu.queue,
+                    frame,
+                    &mut native.present,
+                    offload_dx12,
+                );
+            });
+        (materials_ok, offloaded)
     };
-    #[cfg(not(any(
-        target_os = "macos",
-        all(target_os = "windows", feature = "windows-system-material")
-    )))]
+    #[cfg(all(target_os = "windows", not(feature = "windows-system-material")))]
+    let offloaded_present = crate::frame::present_worker::dispatch_win32_present(
+        &gpu.queue,
+        frame,
+        &mut l.native.present,
+        offload_dx12,
+    );
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     gpu.queue.present(frame);
     if l.surface.as_ref().is_some_and(rune_gpu::Surface::take_present_uncommitted) { l.window.cancel_present_notify(); l.window.request_redraw(); renderer.core.disarm_damage(); }
     present_stage.end(); drop(present_wd);
@@ -331,17 +370,16 @@ use super::*;
         l.native.compositor_pace.note_presented(crate::time::now());
     }
     #[cfg(target_os = "windows")]
-    if (host.frame_presented.wanted()
-        || host.app.rt().has_pending_after_presented()
-        || host.app.rt().wants_present_feedback())
+    if want_dxgi_feedback
         && !gpu.is_lost()
         && let Some(surface) = l.surface.as_ref()
     {
         let hz = crate::window::host::draw::display_hz(l);
-        *drawable = l
-            .native
-            .dxgi_present
-            .record_present(surface, crate::time::now(), hz);
+        *drawable = if offloaded_present {
+            l.native.dxgi_present.record_pending_present(crate::time::now(), hz)
+        } else {
+            l.native.dxgi_present.record_present(surface, crate::time::now(), hz)
+        };
     }
     let mut idle_wait = FrameIdleWait::default();
     #[cfg(target_os = "windows")]

@@ -378,6 +378,8 @@ impl WindowFrame<'_> {
         else {
             return false;
         };
+        #[cfg(target_os = "windows")]
+        l.wait_present_worker();
         let Some(surface) = l.surface.as_ref() else {
             return false;
         };

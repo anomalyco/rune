@@ -283,6 +283,10 @@ impl<'window> Surface<'window> {
         self.raw.set_present_rects(rects);
     }
 
+    pub fn set_prefer_flip_discard(&self, prefer: bool) {
+        self.raw.set_prefer_flip_discard(prefer);
+    }
+
     pub fn configure(&self, device: &Device, config: &SurfaceConfiguration) {
         if device.0.error_hub.is_destroyed_or_lost() {
             return;

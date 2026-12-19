@@ -158,6 +158,7 @@ impl Host {
         }
         l.presented = None;
         l.damage.reset();
+        l.wait_present_worker();
         if let (Some(surface), Some((gpu, _))) = (l.surface.as_ref(), self.gpu.as_ref()) {
             let configured = configure(surface, gpu, &l.config);
             l.native.slot.reconfigured(configured.is_ok());
@@ -293,6 +294,7 @@ impl Host {
         l.presented = None;
         l.damage.reset();
         l.native.resize_sync.surface_size_before_drag = None;
+        l.wait_present_worker();
         if let (Some(surface), Some((gpu, _))) = (l.surface.as_ref(), self.gpu.as_ref()) {
             let configured = configure(surface, gpu, &l.config);
             l.native.slot.reconfigured(configured.is_ok());

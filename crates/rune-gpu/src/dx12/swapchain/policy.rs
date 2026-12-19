@@ -3,13 +3,15 @@
 
 #![allow(unsafe_code)]
 
+use std::sync::{Mutex, MutexGuard};
+
 use rune_alloc::SmallVec;
 use rune_win32::Win32::Foundation::{CloseHandle, HANDLE, LUID, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use rune_win32::Win32::System::Threading::WaitForSingleObject;
 
 use crate::types;
 use crate::win_com::dxgi::*;
-use crate::win_com::{hr_message, is_invalid_handle};
+use crate::win_com::{HResult, hr_message, is_invalid_handle};
 
 use super::SurfaceError;
 
@@ -30,6 +32,143 @@ pub(crate) const fn can_resize_swapchain(
     new_waitable: bool,
 ) -> bool {
     cur_tearing == new_tearing && cur_comp == new_comp && cur_waitable == new_waitable
+}
+
+/// Immutable DXGI swapchain traits that `ResizeBuffers` cannot toggle in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SwapchainResizeKey {
+    pub allow_tearing: bool,
+    pub is_composition: bool,
+    pub has_waitable: bool,
+    pub use_flip_discard: bool,
+}
+
+impl SwapchainResizeKey {
+    /// Returns whether `ResizeBuffers` can reuse an existing swapchain with `self` traits.
+    #[inline]
+    pub(crate) const fn can_resize_to(self, next: Self) -> bool {
+        can_resize_swapchain(
+            self.allow_tearing,
+            self.is_composition,
+            self.has_waitable,
+            next.allow_tearing,
+            next.is_composition,
+            next.has_waitable,
+        ) && self.use_flip_discard == next.use_flip_discard
+    }
+}
+
+/// Selects `DXGI_SWAP_EFFECT_FLIP_DISCARD` when retained partial damage is disabled, or
+/// `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` when callers may pass `Present1` dirty rectangles.
+#[inline]
+pub(super) const fn select_swap_effect(prefer_flip_discard: bool) -> DXGI_SWAP_EFFECT {
+    if prefer_flip_discard {
+        DXGI_SWAP_EFFECT_FLIP_DISCARD
+    } else {
+        DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
+    }
+}
+
+/// Returns the clamped dirty rectangles to pass to `IDXGISwapChain1::Present1`.
+///
+/// `DXGI_SWAP_EFFECT_FLIP_DISCARD` rejects `DirtyRectsCount > 0` with `DXGI_ERROR_INVALID_CALL`,
+/// so this always returns an empty list when `use_flip_discard` is `true`.
+#[inline]
+pub(super) fn effective_dirty_rects(
+    rects: &[RECT],
+    width: u32,
+    height: u32,
+    use_flip_discard: bool,
+) -> SmallVec<RECT, 8> {
+    if use_flip_discard {
+        SmallVec::new()
+    } else {
+        clamp_dirty_rects(rects, width, height)
+    }
+}
+
+/// Classifies an `IDXGISwapChain1::Present1` `HRESULT` into `None` for success status codes
+/// (including `S_OK` and `DXGI_STATUS_OCCLUDED`) or a typed `SurfaceError` on failure.
+pub(super) fn classify_present_error(hr: HResult) -> Option<SurfaceError> {
+    if !hr.is_err() {
+        return None;
+    }
+    let code = hr.0 as u32;
+    if crate::dx12::is_dxgi_device_lost_hresult(code) {
+        Some(SurfaceError::Lost)
+    } else if code == 0x8007_000E {
+        Some(SurfaceError::OutOfMemory)
+    } else {
+        Some(SurfaceError::Other(format!("Present1 failed: {hr:?}")))
+    }
+}
+
+/// State guarded by a swapchain's dedicated presentation mutex.
+#[derive(Default)]
+pub(super) struct PresentSyncState {
+    completed_seq: u64,
+    pending_error: Option<SurfaceError>,
+}
+
+impl PresentSyncState {
+    #[inline]
+    pub(super) const fn completed_seq(&self) -> u64 {
+        self.completed_seq
+    }
+
+    #[inline]
+    pub(super) fn record_completed(&mut self) {
+        self.completed_seq = self.completed_seq.wrapping_add(1);
+    }
+
+    /// Latches fatal present errors so the next `get_current_texture` surfaces them even when
+    /// `Present1` ran off the UI thread. `Lost` takes precedence over `Outdated`/`OutOfMemory`.
+    pub(super) fn record_error(&mut self, err: &SurfaceError) {
+        match err {
+            SurfaceError::Lost => self.pending_error = Some(SurfaceError::Lost),
+            SurfaceError::Outdated | SurfaceError::OutOfMemory => {
+                if !matches!(self.pending_error, Some(SurfaceError::Lost)) {
+                    self.pending_error = Some(err.clone());
+                }
+            }
+            SurfaceError::Timeout | SurfaceError::Other(_) => {}
+        }
+    }
+
+    #[inline]
+    pub(super) fn take_error(&mut self) -> Option<SurfaceError> {
+        self.pending_error.take()
+    }
+
+    #[inline]
+    pub(super) fn clear_error(&mut self) {
+        self.pending_error = None;
+    }
+}
+
+/// Per-swapchain lock serializing `Present1`, `ResizeBuffers`, `GetCurrentBackBufferIndex`, and
+/// teardown without holding the device-global `Dx12SyncState::submit_lock` across `Present1`.
+///
+/// Lock order: `PresentSync` -> `Dx12SyncState::submit_lock` -> `SurfaceInner` ->
+/// `subresource_states`. Never hold this lock across `WaitForSingleObject`,
+/// `wait_for_queue_idle`, or user callback dispatch.
+#[derive(Default)]
+pub(super) struct PresentSync {
+    state: Mutex<PresentSyncState>,
+}
+
+impl PresentSync {
+    #[inline]
+    pub(super) fn lock(&self) -> MutexGuard<'_, PresentSyncState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits for any in-flight `Present1` on this surface to finish and returns the completed
+    /// present sequence counter.
+    #[inline]
+    pub(super) fn snapshot_seq(&self) -> u64 {
+        self.lock().completed_seq()
+    }
 }
 
 /// Computes DXGI swapchain flags for `present_mode` and `waitable_mode`:
@@ -331,6 +470,7 @@ pub(super) fn build_swapchain_desc1(
     buffer_count: u32,
     is_composition: bool,
     flags: DXGI_SWAP_CHAIN_FLAG,
+    swap_effect: DXGI_SWAP_EFFECT,
 ) -> DXGI_SWAP_CHAIN_DESC1 {
     DXGI_SWAP_CHAIN_DESC1 {
         Width: config.width,
@@ -341,7 +481,7 @@ pub(super) fn build_swapchain_desc1(
         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
         BufferCount: buffer_count,
         Scaling: DXGI_SCALING_STRETCH,
-        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        SwapEffect: swap_effect,
         AlphaMode: map_alpha_mode(config.alpha_mode, is_composition),
         Flags: flags.0 as u32,
     }
@@ -617,5 +757,139 @@ mod tests {
         let spilled = clamp_dirty_rects(&make(9), 100, 100);
         assert_eq!(spilled.len(), 9);
         assert!(spilled.spilled());
+    }
+
+    #[test]
+    fn flip_discard_selection_desc_resize_key_and_dirty_rect_suppression() {
+        use rune_win32::Win32::Foundation::RECT;
+
+        use super::{
+            SwapchainResizeKey, build_swapchain_desc1, effective_dirty_rects, select_swap_effect,
+        };
+        use crate::types::{
+            CompositeAlphaMode, PresentMode, SurfaceConfiguration, TextureFormat, TextureUsages,
+        };
+        use crate::win_com::dxgi::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        };
+
+        assert_eq!(select_swap_effect(false), DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL);
+        assert_eq!(select_swap_effect(true), DXGI_SWAP_EFFECT_FLIP_DISCARD);
+
+        let cfg = SurfaceConfiguration {
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            format: TextureFormat::Bgra8UnormSrgb,
+            color_space: Default::default(),
+            width: 800,
+            height: 600,
+            present_mode: PresentMode::AutoVsync,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: CompositeAlphaMode::PreMultiplied,
+            view_formats: Vec::new(),
+        };
+        for is_comp in [false, true] {
+            for prefer_discard in [false, true] {
+                let effect = select_swap_effect(prefer_discard);
+                let desc = build_swapchain_desc1(
+                    &cfg,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    3,
+                    is_comp,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                    effect,
+                );
+                assert_eq!(desc.SwapEffect, effect);
+            }
+        }
+
+        let seq = SwapchainResizeKey {
+            allow_tearing: false,
+            is_composition: true,
+            has_waitable: true,
+            use_flip_discard: false,
+        };
+        let discard = SwapchainResizeKey { use_flip_discard: true, ..seq };
+        assert!(seq.can_resize_to(seq));
+        assert!(discard.can_resize_to(discard));
+        assert!(!seq.can_resize_to(discard));
+        assert!(!discard.can_resize_to(seq));
+
+        let rects = [RECT { left: 4, top: 8, right: 64, bottom: 32 }];
+        assert!(effective_dirty_rects(&rects, 800, 600, true).is_empty());
+        assert_eq!(effective_dirty_rects(&rects, 800, 600, false).len(), 1);
+    }
+
+    #[test]
+    fn classify_present_error_handles_occluded_device_loss_oom_and_other() {
+        use super::classify_present_error;
+
+        assert_eq!(classify_present_error(HResult(0)), None);
+        // DXGI_STATUS_OCCLUDED (0x087A_0001) is a non-error success status code.
+        assert_eq!(classify_present_error(HResult(0x087A_0001)), None);
+        for lost in [0x887A_0005u32, 0x887A_0006, 0x887A_0007, 0x887A_0020] {
+            assert_eq!(classify_present_error(HResult(lost as i32)), Some(SurfaceError::Lost));
+        }
+        assert_eq!(
+            classify_present_error(HResult(0x8007_000Eu32 as i32)),
+            Some(SurfaceError::OutOfMemory)
+        );
+        assert!(matches!(
+            classify_present_error(HResult(0x887A_0001u32 as i32)),
+            Some(SurfaceError::Other(_))
+        ));
+    }
+
+    #[test]
+    fn present_sync_serializes_in_flight_drain_and_propagates_fatal_errors() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use super::PresentSync;
+
+        let sync = Arc::new(PresentSync::default());
+        assert_eq!(sync.snapshot_seq(), 0);
+
+        let mut guard = sync.lock();
+        let waiter_sync = Arc::clone(&sync);
+        let waiter_started = Arc::new(AtomicBool::new(false));
+        let waiter_done = Arc::new(AtomicBool::new(false));
+        let started_flag = Arc::clone(&waiter_started);
+        let done_flag = Arc::clone(&waiter_done);
+        let handle = std::thread::spawn(move || {
+            started_flag.store(true, Ordering::Release);
+            let seq = waiter_sync.snapshot_seq();
+            done_flag.store(true, Ordering::Release);
+            seq
+        });
+        while !waiter_started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        assert!(!waiter_done.load(Ordering::Acquire));
+
+        guard.record_completed();
+        guard.record_error(&SurfaceError::Other("transient".into()));
+        guard.record_error(&SurfaceError::Timeout);
+        guard.record_error(&SurfaceError::OutOfMemory);
+        guard.record_error(&SurfaceError::Outdated);
+        guard.record_error(&SurfaceError::Lost);
+        guard.record_error(&SurfaceError::OutOfMemory);
+        drop(guard);
+
+        assert_eq!(handle.join().unwrap(), 1);
+        assert_eq!(sync.lock().take_error(), Some(SurfaceError::Lost));
+        assert_eq!(sync.lock().take_error(), None);
+
+        {
+            let mut g = sync.lock();
+            g.record_error(&SurfaceError::Outdated);
+            g.clear_error();
+            assert_eq!(g.take_error(), None);
+        }
+
+        const fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<super::super::Dx12SurfaceTexture>();
+        assert_send_sync::<crate::dx12::exports::SurfaceTexture>();
+        assert_send_sync::<crate::dx12::exports::Queue>();
     }
 }

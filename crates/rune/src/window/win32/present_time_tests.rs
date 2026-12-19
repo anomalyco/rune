@@ -511,3 +511,33 @@ fn refresh_count_u32_wraparound_extrapolates_forward_and_backward() {
         assert_eq!(at_120, Some(t - Duration::from_millis(25)), "{label}: -3 refreshes at 120 Hz");
     }
 }
+
+#[test]
+fn pending_present_requires_seed_wraps_u32_and_clears_on_reset() {
+    let base = crate::time::now() + Duration::from_secs(10);
+    let dxgi = FakeDxgi::new(1_000_000, 1_000_000);
+    let mut tracker = DxgiPresentTracker::default();
+    assert!(!tracker.can_record_pending_present());
+    assert_eq!(tracker.record_pending_present(base, Some(165.0)), None);
+
+    dxgi.present(u32::MAX);
+    let seeded = tracker.record_present_with(&dxgi, base, Some(165.0)).unwrap();
+    assert_eq!(seeded, u64::from(u32::MAX));
+    assert!(tracker.can_record_pending_present());
+
+    let next = tracker.record_pending_present(base + Duration::from_millis(6), Some(165.0));
+    assert_eq!(next, Some(u64::from(u32::MAX) + 1));
+    assert_eq!(tracker.last_present_raw, Some((0, u64::from(u32::MAX) + 1)));
+
+    let mut out = Vec::new();
+    dxgi.stats.set(StatsRead::Unsupported);
+    assert_eq!(
+        tracker.poll_with(&dxgi, base + Duration::from_millis(12), Some(165.0), &[seeded + 1], &mut out),
+        PollAction::StopWaiting
+    );
+    assert!(tracker.can_record_pending_present());
+    assert_eq!(tracker.record_pending_present(base + Duration::from_millis(18), Some(165.0)), None);
+
+    tracker.reset();
+    assert!(!tracker.can_record_pending_present());
+}
