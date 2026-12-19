@@ -148,7 +148,6 @@ thread_local! {
     POOL_PARK_BORROWS.try_with(|c| c.set(c.get().wrapping_add(1))).ok();
 }
 
-#[inline]
 #[doc(hidden)] pub fn park_leaf_batch(
     mut vec: Option<Vec<El>>,
     specs: &mut [Option<Rc<TextSpec>>],
@@ -488,7 +487,6 @@ pub(super) fn drop_el(el: &mut El) {
 /// `Rc<TextSpec>`, exact-length `TextStr` buffers, and nested `Vec<El>` buffers before parking in
 /// bounded chunks of up to `MAX_RETAINED_SCRATCH_CAP` entries per scratch vector (a single
 /// `EL_POOL` `try_borrow_mut` + `sync_gauge()` when all harvested vectors fit in one chunk).
-#[inline]
 #[doc(hidden)] pub fn recycle_children(mut children: Vec<El>) {
     if children.is_empty() {
         if children_cap_poolable(children.capacity()) {
