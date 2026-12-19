@@ -293,5 +293,214 @@ class GenApiIndexTests(unittest.TestCase):
             self.assertNotIn("flat-core", rendered)
 
 
+
+class GenKitApiIndexTests(unittest.TestCase):
+    def test_kit_repo_check_passes_and_includes_key_items_and_cfg_markers(self) -> None:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = gen_api_index.main(["--kit", "--check", "--repo", str(REPO_ROOT)])
+        self.assertEqual(code, 0, f"stderr={err.getvalue()!r}")
+        self.assertEqual(err.getvalue(), "")
+
+        doc = (REPO_ROOT / "docs" / "kit-api-index.md").read_text(encoding="utf-8")
+        for expected in (
+            "## rune-headless",
+            "### rune-headless root re-exports",
+            "## rune-kit-core",
+            "### rune-kit-core root re-exports",
+            "- `pub struct Acts(_)` [crates/rune-headless/src/lib.rs]",
+            "- `pub fn Acts::apply(self, e: El, enabled: bool) -> El` [crates/rune-headless/src/lib.rs]",
+            "- `pub trait NumberFieldCodec` [crates/rune-headless/src/number_field/codec.rs]",
+            "- `fn NumberFieldCodec::commit(&self, text: &str, previous: Option<&str>) -> Option<String>` [crates/rune-headless/src/number_field/codec.rs]",
+            "- `pub use controls::Switch` [crates/rune-headless/src/lib.rs]",
+            "- `pub struct Kit` [crates/rune-kit-core/src/tokens/kit.rs]",
+            "- `pub Kit.dark: bool` [crates/rune-kit-core/src/tokens/kit.rs]",
+            "- `pub Kit.extensions: KitExtensions` [crates/rune-kit-core/src/tokens/kit.rs]",
+            "- `#[non_exhaustive] pub enum ControlSize` [crates/rune-kit-core/src/lib.rs]",
+            "- `ControlSize::Regular` [crates/rune-kit-core/src/lib.rs]",
+            "- `pub trait KitExt: Clone + Send + Sync + 'static` [crates/rune-kit-core/src/tokens/ext.rs]",
+            '- `pub use ansi_log::AnsiColor` `[cfg(feature = "ansi-log")]` [crates/rune-kit-core/src/lib.rs]',
+            '- `pub const SyntaxSessionPool::DEFAULT_MAX_BYTES: usize` `[cfg(feature = "syntax")]` [crates/rune-kit-core/src/syntax/session/pool.rs]',
+            '- `pub enum ArrowKeys` `[cfg(feature = "node-graph")]` [crates/rune-headless/src/node_graph/navigation.rs]',
+        ):
+            self.assertIn(expected, doc)
+
+        for line in doc.splitlines():
+            if line.startswith("- `"):
+                self.assertEqual(line.count("`") % 2, 0, f"unbalanced backticks: {line}")
+                self.assertNotRegex(line, r"\bpub\(")
+                self.assertNotRegex(line, r":\d+\]$", f"unexpected volatile line number: {line}")
+
+        for leaked_private in ("ControlsConfig", "Frame", "Glide", "Kind", "Magnitude", "Scale", "Wheel"):
+            self.assertNotRegex(doc, rf"`pub (?:const )?(?:fn|struct|enum) {leaked_private}(?:\b|::)")
+
+    def test_kit_synthetic_repo_items_cfgs_exclusions_and_stability(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hl = root / "crates" / "rune-headless" / "src"
+            kit = root / "crates" / "rune-kit-core" / "src"
+            hl.mkdir(parents=True)
+            (kit / "feat").mkdir(parents=True)
+            (kit / "hidden_mod").mkdir(parents=True)
+            (kit / "inline_dir").mkdir(parents=True)
+
+            (hl / "lib.rs").write_text(
+                """
+                pub mod sub;
+                #[cfg(test)]
+                mod fixture_helper;
+                #[doc(hidden)]
+                pub mod secret_mod;
+                #[cfg(feature = "extras")]
+                pub use sub::{Alpha, Beta as BetaAlias, *};
+
+                /// Macro doc.
+                #[macro_export]
+                macro_rules! my_macro { () => {}; }
+
+                #[non_exhaustive]
+                pub struct Widget<T> {
+                    pub label: T,
+                    pub(crate) internal: u32,
+                    #[doc(hidden)]
+                    pub hidden_field: bool,
+                }
+
+                pub struct Wrapper(pub u32, String, pub(super) bool);
+                pub struct Unit;
+
+                #[non_exhaustive]
+                pub enum Mode {
+                    Idle,
+                    Tuple(u8, String),
+                    Struct { count: usize, #[cfg(feature = "extras")] tag: &'static str },
+                    #[doc(hidden)]
+                    HiddenVariant,
+                }
+
+                pub unsafe trait Codec: Clone {
+                    type Error;
+                    const VERSION: u32 = 1;
+                    fn encode(&self, #[allow(unused)] mut value: u32) -> Result<Self::Error, ()>;
+                }
+
+                pub const LIMIT: usize = 42;
+                pub static NAME: &str = "hi";
+                pub static mut COUNTER: u32 = 0;
+                pub type Callback = fn(u32) -> bool;
+
+                pub const fn helper(mut x: u32, y: &mut u32) -> u32 { x + *y }
+
+                struct PrivateOnly;
+                impl PrivateOnly {
+                    pub fn leaked_method(&self) {}
+                }
+
+                impl<T> Widget<T> {
+                    pub fn title(&self) -> &T { &self.label }
+                    pub(crate) fn internal_fn(&self) {}
+                }
+
+                #[doc(hidden)]
+                pub fn hidden_fn() {}
+
+                #[cfg(test)]
+                pub fn test_only_fn() {}
+                """,
+                encoding="utf-8",
+            )
+            (hl / "sub.rs").write_text("pub struct Alpha;\npub struct Beta;\n", encoding="utf-8")
+            (hl / "fixture_helper.rs").write_text("pub fn from_cfg_test_mod() {}\n", encoding="utf-8")
+            (hl / "secret_mod.rs").write_text("pub fn from_doc_hidden_mod() {}\n", encoding="utf-8")
+            (kit / "lib.rs").write_text(
+                '#[cfg(feature = "feat")]\n'
+                "pub mod feat;\n"
+                "#[cfg(feature = \"outer\")]\n"
+                "pub mod inline_dir {\n"
+                "    #[cfg(feature = \"inner\")]\n"
+                "    pub mod child;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (kit / "feat" / "mod.rs").write_text(
+                '#[cfg(target_arch = "wasm32")]\n'
+                "pub const BUF: usize = 1;\n"
+                '#[cfg(not(target_arch = "wasm32"))]\n'
+                "pub const BUF: usize = 2;\n"
+                "pub fn gated() {}\n",
+                encoding="utf-8",
+            )
+            (kit / "inline_dir" / "child.rs").write_text("pub fn nested() {}\n", encoding="utf-8")
+
+            out_path = root / "docs" / "kit-api-index.md"
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(gen_api_index.main(["--kit", "--check", "--repo", str(root)]), 1)
+            self.assertIn("python3 scripts/gen-api-index.py --kit", err.getvalue())
+
+            self.assertEqual(gen_api_index.main(["--kit", "--repo", str(root)]), 0)
+            self.assertEqual(gen_api_index.main(["--kit", "--check", "--repo", str(root)]), 0)
+            raw = out_path.read_bytes()
+            self.assertNotIn(b"\r\n", raw)
+            content = raw.decode("utf-8")
+
+            # CRLF checkout normalization still passes --check.
+            out_path.write_bytes(raw.replace(b"\n", b"\r\n"))
+            self.assertEqual(gen_api_index.main(["--kit", "--check", "--repo", str(root)]), 0)
+
+            for expected in (
+                "- `pub mod sub` [crates/rune-headless/src/lib.rs]",
+                "- `#[macro_export] macro_rules! my_macro` [crates/rune-headless/src/lib.rs]",
+                "- `#[non_exhaustive] pub struct Widget<T>` [crates/rune-headless/src/lib.rs]",
+                "- `pub Widget.label: T` [crates/rune-headless/src/lib.rs]",
+                "- `pub fn Widget::title(&self) -> &T` [crates/rune-headless/src/lib.rs]",
+                "- `pub struct Wrapper(pub u32, _, _)` [crates/rune-headless/src/lib.rs]",
+                "- `pub struct Unit` [crates/rune-headless/src/lib.rs]",
+                "- `#[non_exhaustive] pub enum Mode` [crates/rune-headless/src/lib.rs]",
+                "- `Mode::Idle` [crates/rune-headless/src/lib.rs]",
+                "- `Mode::Tuple(u8, String)` [crates/rune-headless/src/lib.rs]",
+                '- `Mode::Struct { count: usize, #[cfg(feature = "extras")] tag: &\'static str }` [crates/rune-headless/src/lib.rs]',
+                "- `pub unsafe trait Codec: Clone` [crates/rune-headless/src/lib.rs]",
+                "- `type Codec::Error` [crates/rune-headless/src/lib.rs]",
+                "- `const Codec::VERSION: u32` [crates/rune-headless/src/lib.rs]",
+                "- `fn Codec::encode(&self, value: u32) -> Result<Self::Error, ()>` [crates/rune-headless/src/lib.rs]",
+                "- `pub const LIMIT: usize` [crates/rune-headless/src/lib.rs]",
+                "- `pub static NAME: &str` [crates/rune-headless/src/lib.rs]",
+                "- `pub static mut COUNTER: u32` [crates/rune-headless/src/lib.rs]",
+                "- `pub type Callback = fn(u32) -> bool` [crates/rune-headless/src/lib.rs]",
+                "- `pub const fn helper(x: u32, y: &mut u32) -> u32` [crates/rune-headless/src/lib.rs]",
+                '- `pub use sub::*` `[cfg(feature = "extras")]` [crates/rune-headless/src/lib.rs]',
+                '- `pub use sub::Alpha` `[cfg(feature = "extras")]` [crates/rune-headless/src/lib.rs]',
+                '- `pub use sub::Beta as BetaAlias` `[cfg(feature = "extras")]` [crates/rune-headless/src/lib.rs]',
+                '- `pub const BUF: usize` `[cfg(feature = "feat")]` [crates/rune-kit-core/src/feat/mod.rs]',
+                '- `pub fn gated()` `[cfg(feature = "feat")]` [crates/rune-kit-core/src/feat/mod.rs]',
+                '- `pub fn nested()` `[cfg(all(feature = "outer", feature = "inner"))]` [crates/rune-kit-core/src/inline_dir/child.rs]',
+            ):
+                self.assertIn(expected, content)
+
+            for absent in (
+                "internal", "hidden_field", "HiddenVariant", "leaked_method", "internal_fn",
+                "hidden_fn", "test_only_fn", "from_cfg_test_mod", "from_doc_hidden_mod",
+                "secret_mod", "42", '"hi"', "unused",
+            ):
+                self.assertNotIn(absent, content)
+
+            # Adding blank lines, doc comments, or changing const initializers causes zero diff.
+            (hl / "sub.rs").write_text("\n\n/// Updated doc.\npub struct Alpha;\npub struct Beta;\n", encoding="utf-8")
+            (hl / "lib.rs").write_text(
+                (hl / "lib.rs").read_text(encoding="utf-8").replace("LIMIT: usize = 42", "LIMIT: usize = 99"),
+                encoding="utf-8",
+            )
+            self.assertEqual(gen_api_index.main(["--kit", "--check", "--repo", str(root)]), 0)
+
+            # Changing a public signature fails --check.
+            (hl / "lib.rs").write_text(
+                (hl / "lib.rs").read_text(encoding="utf-8").replace("pub label: T,", "pub title_text: T,"),
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(gen_api_index.main(["--kit", "--check", "--repo", str(root)]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

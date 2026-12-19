@@ -27,6 +27,8 @@ jobs:
         run: |
           python3 scripts/gen-api-index.test.py -v
           python3 scripts/gen-api-index.py --check
+      - name: Verify docs/kit-api-index.md drift check
+        run: python3 scripts/gen-api-index.py --kit --check
       - name: Check Win32 lParam pointer convention
         run: node scripts/check-win32-lparam-casts.mjs
       - name: Check motion-audit tests and shell script syntax
