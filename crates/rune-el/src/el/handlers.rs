@@ -385,6 +385,8 @@ const _: () = assert!(std::mem::size_of::<WindowDrag>() == 1);
 
 #[doc(hidden)] pub type A11yActionFn =
     Rc<dyn Fn(crate::states::States<'_>, &str, crate::a11y::Action, &mut Tx) -> bool>;
+#[doc(hidden)] pub type A11yTextActionFn =
+    Rc<dyn Fn(crate::states::States<'_>, crate::a11y::A11yTextAction, &mut Tx) -> bool>;
 #[doc(hidden)] pub type MagicTapFn = Rc<dyn Fn(crate::states::States<'_>, &mut Tx) -> bool>;
 pub type BackGestureFn = Rc<dyn Fn(crate::states::States<'_>, crate::BackGestureEvent, &mut Tx) -> bool>;
 #[doc(hidden)] pub type AnimCompleteFn = Rc<dyn Fn(crate::states::States<'_>, u64, bool, &mut Tx)>;

@@ -71,6 +71,7 @@ fn same_handlers_mid(a: &crate::el::HandlersMid, b: &crate::el::HandlersMid) -> 
 fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) -> bool {
     let crate::el::HandlersRare {
         on_a11y_action,
+        on_a11y_text_action,
         custom_a11y_actions,
         on_magic_tap,
         on_paste,
@@ -143,6 +144,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         && opt_rc_eq(&a.menu_shortcut, menu_shortcut)
         && opt_rc_eq(&a.menu_shortcut_fallback, menu_shortcut_fallback)
         && opt_rc_eq(&a.on_a11y_action, on_a11y_action)
+        && opt_rc_eq(&a.on_a11y_text_action, on_a11y_text_action)
         && opt_rc_eq(&a.on_magic_tap, on_magic_tap)
         && match (&a.custom_a11y_actions, custom_a11y_actions) {
             (None, None) => true,

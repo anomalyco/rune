@@ -158,6 +158,20 @@ impl QueuedActionFence {
     #[doc(hidden)] pub proxy: Option<NodeId>,
 }
 
+/// Boxed payload for [`A11yAct::DelegateText`] so common accessibility actions stay `<= 32 B`.
+#[doc(hidden)] pub struct DelegateTextAct {
+    #[doc(hidden)] pub node_id: NodeId,
+    #[doc(hidden)] pub text_hash: Option<u64>,
+    #[doc(hidden)] pub payload: DelegateTextPayload,
+}
+
+/// Queued payload carried by [`DelegateTextAct`], zeroizing strings on drop until delivery.
+#[doc(hidden)] pub enum DelegateTextPayload {
+    SetTextSelection { anchor: usize, focus: usize },
+    ReplaceSelectedText(rune_core::zeroize::Zeroizing<String>),
+    SetValue(rune_core::zeroize::Zeroizing<String>),
+}
+
 /// An action request resolved against the tree it named, run at the next frame.
 #[doc(hidden)] pub enum A11yAct {
     /// Focus the element, or one of its text's links.
@@ -178,6 +192,8 @@ impl QueuedActionFence {
     ScrollTo { x: f64, y: f64, set_x: bool, set_y: bool },
     /// Delegate an unhandled element action to the nearest ancestor `El::on_a11y_action`.
     Delegate(Box<DelegateAct>),
+    /// Delegate a text action to the element's own `El::on_a11y_text_action`.
+    DelegateText(Box<DelegateTextAct>),
     /// Run a custom accessibility action registered via `El::a11y_action`.
     CustomAction(String),
 }
@@ -199,6 +215,11 @@ impl fmt::Debug for A11yAct {
             Self::Scroll { x, y, pages } => f.debug_struct("Scroll").field("x", x).field("y", y).field("pages", pages).finish(),
             Self::ScrollTo { x, y, set_x, set_y } => f.debug_struct("ScrollTo").field("x", &set_x.then_some(*x)).field("y", &set_y.then_some(*y)).finish(),
             Self::Delegate(d) => f.debug_struct("Delegate").field("target_key", &d.target_key).field("action", &d.action).finish(),
+            Self::DelegateText(d) => match &d.payload {
+                DelegateTextPayload::SetTextSelection { anchor, focus } => f.debug_struct("SetTextSelection").field("anchor", anchor).field("focus", focus).finish(),
+                DelegateTextPayload::ReplaceSelectedText(_) => f.debug_tuple("ReplaceSelectedText").field(&"[redacted]").finish(),
+                DelegateTextPayload::SetValue(_) => f.debug_tuple("SetValue").field(&"[redacted]").finish(),
+            },
             Self::CustomAction(id) => f.debug_tuple("CustomAction").field(id).finish(),
         }
     }

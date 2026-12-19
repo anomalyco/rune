@@ -71,6 +71,9 @@ pub mod batch;
 #[doc(hidden)]
 pub mod covered;
 
+pub use rune_el::a11y::A11yTextAction;
+#[doc(hidden)] pub use rune_el::a11y::A11yTextActions;
+
 #[cfg(any(feature = "a11y-tree", test))]
 #[allow(unused_imports)]
 pub use rune_a11y::{

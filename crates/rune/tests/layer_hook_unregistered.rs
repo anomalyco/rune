@@ -466,6 +466,9 @@ const REGISTER_CASES: &[(&str, fn())] = &[
     ("on_a11y_action", || {
         let _ = el().on_a11y_action(|_: &mut (), _, _: a11y::Action, _: &mut Tx| false);
     }),
+    ("on_a11y_text_action", || {
+        let _ = el().on_a11y_text_action(|_: &mut (), _: a11y::A11yTextAction, _: &mut Tx| false);
+    }),
     ("on_magic_tap", || {
         let _ = el().on_magic_tap(|_: &mut (), _: &mut Tx| false);
     }),

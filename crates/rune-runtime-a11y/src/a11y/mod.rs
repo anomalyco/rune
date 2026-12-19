@@ -46,6 +46,7 @@ pub use rune_a11y::{
     common_filter_with_root_exception,
 };
 pub use roles::intern_role;
+pub use rune_el::a11y::A11yTextAction;
 
 #[cfg(any(
     test,

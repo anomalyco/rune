@@ -91,6 +91,8 @@ mod tests;
 #[cfg(test)]
 pub(crate) mod tests_support;
 #[cfg(test)]
+mod text_actions_tests;
+#[cfg(test)]
 mod tree_tests;
 #[cfg(test)]
 mod virtual_set_pos_tests;

@@ -361,6 +361,34 @@ impl Node {
         })
     }
 
+    /// Declared delegated accessibility text-action bitmask (`El::a11y_text_actions`).
+    #[inline]
+    #[doc(hidden)] pub fn a11y_text_actions(&self) -> crate::a11y::A11yTextActions {
+        self.cold.get().and_then(|c| c.a11y.more.as_deref()).map_or(crate::a11y::A11yTextActions::EMPTY, |m| m.proxy.text_actions)
+    }
+
+    /// Whether this node attaches a per-element `El::on_a11y_text_action` handler.
+    #[inline]
+    #[doc(hidden)] pub fn has_a11y_text_action(&self) -> bool {
+        self.handlers.get().and_then(|h| h.rare_get()).is_some_and(|r| r.on_a11y_text_action.is_some())
+    }
+
+    /// Whether this node is an unbound `text_input` opted into delegated accessibility text actions.
+    #[inline]
+    #[doc(hidden)] pub fn is_delegated_text_provider(&self) -> bool {
+        self.input.as_deref().is_some_and(|inp| inp.access.is_none())
+            && (self.a11y_text_actions().is_set() || self.has_a11y_text_action())
+    }
+
+    /// Whether this unbound `text_input` delegates at least one editing action (`ReplaceSelectedText`
+    /// or `SetValue`) to `El::on_a11y_text_action`, clearing implicit read-only state.
+    #[inline]
+    #[doc(hidden)] pub fn delegates_a11y_text_edit(&self) -> bool {
+        self.input.as_deref().is_some_and(|inp| inp.access.is_none())
+            && self.a11y_text_actions().allows_edit()
+            && self.has_a11y_text_action()
+    }
+
     /// Whether its text is a secret: marked secure, redacted, or a secure field.
     #[doc(hidden)] pub fn is_secure(&self) -> bool {
         self.cold.get().is_some_and(|c| c.a11y.secure)

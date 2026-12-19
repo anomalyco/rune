@@ -49,6 +49,42 @@ impl El {
         self
     }
 
+    /// Handle delegated assistive-technology text actions ([`a11y::A11yTextAction`]) on this
+    /// unbound [`text_input`](crate::text_input) without transferring keyboard/IME focus or
+    /// mutating Rune's local `TextEdit`.
+    ///
+    /// Pair with [`El::a11y_text_actions`] to opt into `Action::SetTextSelection`,
+    /// `Action::ReplaceSelectedText`, and/or `Action::SetValue` individually. Composes
+    /// independently with [`El::a11y_actions`] and enclosing [`El::on_a11y_action`] handlers.
+    /// Return `true` when the request was accepted (triggering a normal view commit so updated
+    /// text or selection publishes on the next frame), or `false` to decline it without local
+    /// changes. Stale, out-of-bounds, or non-UTF-8-boundary selection offsets and requests on
+    /// disabled, inert, or modal-occluded elements are dropped before invoking `f`.
+    ///
+    /// ```
+    /// # use rune::{A11yTextAction, TextEdit, TextStyle, a11y::Action, text_input};
+    /// # struct State;
+    /// # let edit = TextEdit::default();
+    /// let _doc = text_input(&edit, TextStyle::new(14.0, 400.0))
+    ///     .key("doc")
+    ///     .a11y_text_actions(&[Action::SetTextSelection, Action::ReplaceSelectedText])
+    ///     .on_a11y_text_action(|_s: &mut State, action, _tx| match action {
+    ///         A11yTextAction::SetTextSelection { .. }
+    ///         | A11yTextAction::ReplaceSelectedText { .. } => true,
+    ///         A11yTextAction::SetValue { .. } => false,
+    ///     });
+    /// ```
+    pub fn on_a11y_text_action<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, a11y::A11yTextAction, &mut crate::el::Tx) -> bool + 'static,
+    ) -> Self {
+        rune_core::render_used::mark_layer_isolation();
+        self.handlers.on_a11y_text_action = Some(std::rc::Rc::new(move |s, action, tx| {
+            f(crate::states::downcast::<S>(s), action, tx)
+        }));
+        self
+    }
+
     /// Add a named custom accessibility action on this element (VoiceOver's Actions rotor on
     /// macOS, AT-SPI's `Action` interface on Linux, and visually hidden action buttons in the
     /// web accessibility mirror).

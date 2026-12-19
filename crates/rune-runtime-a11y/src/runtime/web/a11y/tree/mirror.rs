@@ -618,7 +618,7 @@ impl WebA11yTreeMirrorCoreExt for RuntimeCore {
         }
         if let Some(inp) = n.input.as_deref() {
             aria.set_multiline(!inp.single_line && !secure);
-            if inp.access.is_none() || self.is_node_read_only(i) {
+            if (inp.access.is_none() && !n.delegates_a11y_text_edit()) || self.is_node_read_only(i) {
                 aria.set_read_only(true);
             }
             if !inp.placeholder.is_empty() { aria.placeholder = Some(inp.placeholder.clone()); }

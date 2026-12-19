@@ -120,6 +120,7 @@ fn diff_a11y_more(a: &A11yMore, b: &A11yMore, is_secure: bool) -> Option<String>
         cmp_opt_eq!(a.proxy.scroll_y, &proxy.scroll_y, "proxy.scroll_y");
         cmp_opt_eq!(a.proxy.selected, &proxy.selected, "proxy.selected");
         cmp_opt_eq!(a.proxy.actions, &proxy.actions, "proxy.actions");
+        cmp_eq!(a.proxy.text_actions, &proxy.text_actions, "proxy.text_actions");
         cmp_eq!(a.proxy.omit_bounds, &proxy.omit_bounds, "proxy.omit_bounds");
         cmp_eq!(a.proxy.focused, &proxy.focused, "proxy.focused");
         cmp_eq!(a.proxy.modal, &proxy.modal, "proxy.modal");

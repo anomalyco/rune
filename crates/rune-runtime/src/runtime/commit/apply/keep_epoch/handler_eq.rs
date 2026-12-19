@@ -313,6 +313,7 @@ fn same_handlers_mid(a: &crate::el::HandlersMid, b: &crate::el::HandlersMid) -> 
 fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) -> bool {
     let crate::el::HandlersRare {
         on_a11y_action,
+        on_a11y_text_action,
         custom_a11y_actions,
         on_magic_tap,
         on_paste,
@@ -377,6 +378,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
             sites: _,
     } = b;
     a.on_a11y_action.is_some() == on_a11y_action.is_some()
+        && a.on_a11y_text_action.is_some() == on_a11y_text_action.is_some()
         && match (&a.custom_a11y_actions, custom_a11y_actions) {
             (None, None) => true,
             (Some(xa), Some(xb)) => {

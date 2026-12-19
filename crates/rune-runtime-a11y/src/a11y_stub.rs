@@ -10,6 +10,7 @@
 pub use semantic::SemanticRevision;
 pub use audit::{A11yAuditOptions, A11yAuditRule, A11yIssue};
 pub use roles::intern_role;
+pub use rune_el::a11y::A11yTextAction;
 #[doc(hidden)]
 pub use rune_runtime::a11y::announcement;
 #[doc(hidden)]
@@ -64,7 +65,9 @@ pub use rune_runtime::runtime::semantic::throttle;
     use crate::runtime::semantic::{SemanticHost, SemanticView};
 
     #[doc(hidden)] pub const EXPLICIT: [Ak; 2] = [Ak::Click, Ak::Focus];
-    #[doc(hidden)] pub use crate::runtime::semantic::hooks::{A11yAct, DelegateAct, SelectTextAct};
+    #[doc(hidden)] pub use crate::runtime::semantic::hooks::{A11yAct, DelegateAct, DelegateTextAct, DelegateTextPayload, SelectTextAct};
+    #[inline(always)] #[doc(hidden)] pub fn push_text_actions(_view: SemanticView<'_>, _i: usize, _node: &mut super::Node) {}
+    #[inline(always)] #[doc(hidden)] pub fn queue_delegate_text_value(_host: &mut SemanticHost<'_>, _i: usize, _value: &str) -> bool { false }
 
     #[inline(always)] #[doc(hidden)] pub fn resolve_custom_action_ids(actions: &[crate::el::CustomA11yAction]) -> Vec<i32> { vec![0; actions.len()] }
     #[inline(always)] #[doc(hidden)] pub fn verify_queued_fence(_view: SemanticView<'_>, _queued: QueuedActionFence) -> bool { false }

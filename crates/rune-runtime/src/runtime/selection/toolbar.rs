@@ -201,8 +201,7 @@ impl RuntimeCore {
             || h.app_drag.is_some()
             || h.pointer_lock.is_some()
             || h.has_long_press()
-            || n.input.is_some()
-            || n.role() == "textbox"
+            || (!n.is_delegated_text_provider() && (n.input.is_some() || n.role() == "textbox"))
             || (n.role() == "button" && (inside_group || n.vis_flags.hit()))
             || n.window_drag() != crate::el::WindowDrag::None
             || self.is_line_widget_child(i)

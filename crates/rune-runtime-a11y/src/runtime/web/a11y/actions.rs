@@ -66,7 +66,7 @@ impl WebA11yActionsCoreExt for RuntimeCore {
                     true
                 } else if self.node_disabled(i) {
                     false
-                } else if self.tree.nodes[i].input.is_some() {
+                } else if self.tree.nodes[i].input.is_some() && !self.tree.nodes[i].is_delegated_text_provider() {
                     self.queue_a11y(path.to_owned(), crate::a11y::actions::A11yAct::Focus(None));
                     true
                 } else {
@@ -97,9 +97,12 @@ impl WebA11yActionsCoreExt for RuntimeCore {
                 let Some(text) = event["text"].as_str() else { return false };
                 let Some(i) = self.live(path) else { return false };
                 if self.node_disabled(i) || !self.allowed(i) || self.is_node_read_only(i) { return false; }
-                if !self.tree.nodes[i].input.as_deref().is_some_and(|inp| inp.access.is_some()) { return false; }
-                self.queue_a11y(path.to_owned(), crate::a11y::actions::A11yAct::SetValue(rune_core::zeroize::Zeroizing::new(text.to_owned())));
-                true
+                if self.tree.nodes[i].input.as_deref().is_some_and(|inp| inp.access.is_some()) {
+                    self.queue_a11y(path.to_owned(), crate::a11y::actions::A11yAct::SetValue(rune_core::zeroize::Zeroizing::new(text.to_owned())));
+                    true
+                } else {
+                    crate::a11y::actions::queue_delegate_text_value(&mut self.semantic_host(), i, text)
+                }
             }
             _ => false,
         }

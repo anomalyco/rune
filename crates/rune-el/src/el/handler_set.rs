@@ -17,7 +17,7 @@ use crate::el::visuals::slot::{
     COLD_POOL_GAUGE, ColdRcPool, clear_cold_rc_pool, park_cold_rc, pop_cold_rc, trim_cold_rc_pool,
 };
 use crate::el::{
-    A11yActionFn, AnimCompleteFn, AnyPressFn, AtBottomFn, BackGestureFn, Cursor, DragEndFn, DragFn,
+    A11yActionFn, A11yTextActionFn, AnimCompleteFn, AnyPressFn, AtBottomFn, BackGestureFn, Cursor, DragEndFn, DragFn,
     DragOutFn, DropSpec, InputKeyFn, LanguagesFn, LayoutTxFn, MagicTapFn, ModalSpec, PasteFn,
     PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, ScrollOffsetTxFn, ScrollSnapFn,
     SelectionChangeFn,
@@ -207,6 +207,7 @@ impl DerefMut for HandlersMid {
 #[derive(Clone)]
 #[doc(hidden)] pub struct HandlersRare {
     pub on_a11y_action: Option<A11yActionFn>,
+    pub on_a11y_text_action: Option<A11yTextActionFn>,
     /// `El::a11y_action`: custom accessibility actions (VoiceOver's Actions rotor, AT-SPI
     /// Action interface, web mirror action buttons), boxed so elements without them pay one
     /// pointer inside `Cold<HandlersRare>`.
@@ -704,6 +705,7 @@ impl Empty for HandlersMid {
 impl Empty for HandlersRare {
     const EMPTY: &'static Self = &HandlersRare {
         on_a11y_action: None,
+        on_a11y_text_action: None,
         custom_a11y_actions: None,
         on_magic_tap: None,
         on_paste: None,
