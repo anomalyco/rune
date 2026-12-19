@@ -38,17 +38,18 @@ fn slot_matches_warm(
     rect_ok && inset_ok && cache_ok
 }
 
-fn try_reuse_live_core(
-    parked: &ParkedSubtrees,
+fn live_core_matches(
+    core: &ParkedFlatCore,
     key: ParkedKey,
     flat: &FlattenedMemo,
     old_nodes: &[Node],
     taffy: &LayoutEngine,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     outgoing_epoch: u64,
-) -> Option<Arc<ParkedFlatCore>> {
-    let core = parked.live_core(key)?;
-    let end = flat.start.checked_add(flat.len)?;
+) -> bool {
+    let Some(end) = flat.start.checked_add(flat.len) else {
+        return false;
+    };
     if core.root_id != flat.root_id
         || core.nodes.len() != flat.len
         || core.inherited != flat.inherited
@@ -58,18 +59,22 @@ fn try_reuse_live_core(
         || flat.start == 0
         || end > old_nodes.len()
     {
-        return None;
+        return false;
     }
     let slice = &old_nodes[flat.start..end];
     if slice[0].id != flat.root_id || slice[flat.len - 1].id != flat.last_id {
-        return None;
+        return false;
     }
-    let old_parent = slice[0].parent()?;
+    let Some(old_parent) = slice[0].parent() else {
+        return false;
+    };
     if old_parent >= flat.start {
-        return None;
+        return false;
     }
     let is_sibling = matches!(key, ParkedKey::Sibling(_));
-    let snap = core.layout_snap.as_ref()?;
+    let Some(snap) = core.layout_snap.as_ref() else {
+        return false;
+    };
 
     for (k, old) in slice.iter().enumerate() {
         let pnode = &core.nodes[k];
@@ -81,15 +86,15 @@ fn try_reuse_live_core(
             || (old.has_text() && old.text_epoch() != outgoing_epoch)
             || !taffy.can_reuse(old.id.0, old.taffy)
         {
-            return None;
+            return false;
         }
         let expected_parent = match old.parent() {
             Some(p) if p == old_parent && (k == 0 || is_sibling) => None,
             Some(p) if p >= flat.start && p < flat.start + k => Some(p - flat.start),
-            _ => return None,
+            _ => return false,
         };
         if expected_parent != pnode.parent() {
-            return None;
+            return false;
         }
         if core.has_pixel_aspect
             && !old.cold.get().and_then(|c| c.pixel_aspect).is_none_or(|r| {
@@ -99,17 +104,19 @@ fn try_reuse_live_core(
                     .is_some_and(|p| super::super::super::flatten::pixel_ratio(p) == r)
             })
         {
-            return None;
+            return false;
         }
         if !rect_bits_eq(old.local, snap.locals[k])
             || !slot_matches_warm(taffy, old.taffy, &snap.slots[k])
         {
-            return None;
+            return false;
         }
     }
 
     for vm in core.virtuals.iter() {
-        let v = virtuals.get(vm.path.as_ref())?;
+        let Some(v) = virtuals.get(vm.path.as_ref()) else {
+            return false;
+        };
         if !v.indexed
             || v.mounted.as_ref() != Some(&vm.mounted)
             || !v
@@ -127,13 +134,11 @@ fn try_reuse_live_core(
             || !vm.row_reads.hold()
             || !v.row_reads.hold()
         {
-            return None;
+            return false;
         }
     }
 
-    #[cfg(any(test, feature = "test-helpers"))]
-    parked.core_reuses.set(parked.core_reuses.get() + 1);
-    Some(Arc::clone(core))
+    true
 }
 
 struct SortedSpan {
@@ -142,6 +147,139 @@ struct SortedSpan {
     target: FlatTarget,
     inherited: InheritedFlatten,
     hover_within: Option<(Anim, Anim)>,
+}
+
+/// Reusable scratch buffers owned by [`MemoReuseCache`] for [`stage_unmounted_for_park`].
+///
+/// Cleared on every return via `ClearScratchOnDrop` while retaining backing capacity across tab
+/// switches; `MemoReuseCache::trim_unused` shrinks sparse tables back to small floors and
+/// `MemoReuseCache::{clear_parked, clear}` drops them completely.
+#[derive(Default)]
+#[doc(hidden)] pub struct ParkStageScratch {
+    pending_keys: HashSet<ParkedKey>,
+    candidates: Vec<(ParkedKey, usize, usize)>,
+    all_spans: Vec<SortedSpan>,
+    wanted_ids: HashSet<u64>,
+    memo_owned: HashSet<usize>,
+    local_seen: HashSet<usize>,
+    probe_seen: HashSet<usize>,
+}
+
+impl ParkStageScratch {
+    #[inline]
+    fn clear_non_empty(&mut self) {
+        if !self.pending_keys.is_empty() {
+            self.pending_keys.clear();
+        }
+        self.candidates.clear();
+        self.all_spans.clear();
+        if !self.wanted_ids.is_empty() {
+            self.wanted_ids.clear();
+        }
+        if !self.memo_owned.is_empty() {
+            self.memo_owned.clear();
+        }
+        if !self.local_seen.is_empty() {
+            self.local_seen.clear();
+        }
+        if !self.probe_seen.is_empty() {
+            self.probe_seen.clear();
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn capacity_bytes(&self) -> usize {
+        use super::super::cache::{set_cap_bytes, vec_cap_bytes};
+        set_cap_bytes(&self.pending_keys)
+            .saturating_add(vec_cap_bytes(&self.candidates))
+            .saturating_add(vec_cap_bytes(&self.all_spans))
+            .saturating_add(set_cap_bytes(&self.wanted_ids))
+            .saturating_add(set_cap_bytes(&self.memo_owned))
+            .saturating_add(set_cap_bytes(&self.local_seen))
+            .saturating_add(set_cap_bytes(&self.probe_seen))
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)] pub fn is_empty(&self) -> bool {
+        self.pending_keys.is_empty()
+            && self.candidates.is_empty()
+            && self.all_spans.is_empty()
+            && self.wanted_ids.is_empty()
+            && self.memo_owned.is_empty()
+            && self.local_seen.is_empty()
+            && self.probe_seen.is_empty()
+    }
+
+    pub(crate) fn shrink_sparse(&mut self) {
+        fn shrink_vec<T>(v: &mut Vec<T>, floor: usize) {
+            v.clear();
+            if v.capacity() > floor {
+                v.shrink_to(floor);
+            }
+        }
+        fn shrink_set<T: Eq + std::hash::Hash>(s: &mut HashSet<T>, floor: usize) {
+            if !s.is_empty() {
+                s.clear();
+            }
+            if s.capacity() > crate::runtime::hash_usable_cap(floor) {
+                s.shrink_to(floor);
+            }
+        }
+        shrink_set(&mut self.pending_keys, 32);
+        shrink_vec(&mut self.candidates, 32);
+        shrink_vec(&mut self.all_spans, 64);
+        shrink_set(&mut self.wanted_ids, 32);
+        shrink_set(&mut self.memo_owned, 64);
+        shrink_set(&mut self.local_seen, 64);
+        shrink_set(&mut self.probe_seen, 16);
+    }
+}
+
+struct ClearScratchOnDrop<'a>(&'a mut ParkStageScratch);
+
+impl Drop for ClearScratchOnDrop<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.clear_non_empty();
+    }
+}
+
+#[inline]
+fn insert_span_built_ids(
+    all_spans: &[SortedSpan],
+    key: ParkedKey,
+    start: usize,
+    end: usize,
+    out: &mut HashSet<u64>,
+) {
+    if let Some(id) = key.built_id() {
+        out.insert(id);
+    }
+    let first = all_spans.partition_point(|s| s.start < start);
+    for s in &all_spans[first..] {
+        if s.start >= end {
+            break;
+        }
+        if s.len > 0
+            && s.start + s.len <= end
+            && let Some(id) = ParkedKey::from_flat_target(s.target).built_id()
+        {
+            out.insert(id);
+        }
+    }
+}
+
+#[cfg(feature = "text-full")]
+#[inline]
+fn promote_slice_layouts(text: &mut crate::text::TextSystem, slice: &[Node]) {
+    for old in slice {
+        if old.has_text()
+            && let Some(laid) = old.text_layout()
+        {
+            text.promote_layout(laid);
+        }
+    }
 }
 
 fn collect_nested_spans(
@@ -311,6 +449,8 @@ fn build_parked_subtree(
         }
         // Drop `TextLayout` handles on park while keeping Taffy `CompactCache` + `TextSpec`'s
         // cached `shape_key` so warm splices re-link from `TextSystem::layouts` without pinning `Rc`.
+        // `stage_unmounted_for_park` promotes staged entries into the protected SLRU segment once
+        // the subtree is accepted so single-hit tab layouts survive past `PROB_MAX_AGE_COMMITS`.
         if n.has_text() {
             n.set_text_layout(None);
             n.set_text_epoch(0);
@@ -429,11 +569,15 @@ fn build_parked_subtree(
     old_nodes: &[Node],
     tables: &types::NodeTables,
     taffy: &mut LayoutEngine,
+    text: &mut crate::text::TextSystem,
     pending: &[PendingFlat],
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     incoming_text_epoch: u64,
     commit_seq: u64,
 ) {
+    #[cfg(not(feature = "text-full"))]
+    let _ = text;
+
     let same_commit_retry = memo_reuse.park_staging_commit == Some(commit_seq);
     let outgoing_epoch = memo_reuse.committed_text_epoch;
     if outgoing_epoch != incoming_text_epoch {
@@ -446,30 +590,33 @@ fn build_parked_subtree(
         memo_reuse.park_staging_commit = Some(commit_seq);
     }
 
-    let mut pending_keys: HashSet<ParkedKey> = HashSet::default();
+    let flattened = &memo_reuse.flattened;
+    let flattened_lists = &memo_reuse.flattened_lists;
+    let flattened_siblings = &memo_reuse.flattened_siblings;
+    let parked = &memo_reuse.parked;
+    let park_staging = &mut memo_reuse.park_staging;
+    let mut scratch_guard = ClearScratchOnDrop(&mut memo_reuse.park_scratch);
+    let scratch = &mut *scratch_guard.0;
+    scratch.clear_non_empty();
+
     let fill_pending = |set: &mut HashSet<ParkedKey>| {
         if set.is_empty() {
             for p in pending {
-                set.insert(match p.target {
-                    FlatTarget::Memo(id) => ParkedKey::Memo(id),
-                    FlatTarget::List(id) => ParkedKey::List(id),
-                    FlatTarget::Sibling(k) => ParkedKey::Sibling(k),
-                });
+                set.insert(ParkedKey::from_flat_target(p.target));
             }
         }
     };
-    if same_commit_retry && !memo_reuse.park_staging.is_empty() {
-        fill_pending(&mut pending_keys);
-        memo_reuse.park_staging.retain(|entry| {
+    if same_commit_retry && !park_staging.is_empty() {
+        fill_pending(&mut scratch.pending_keys);
+        let pending_keys = &scratch.pending_keys;
+        park_staging.retain(|entry| {
             !pending_keys.contains(&entry.core.key) && !taffy.is_used_this_commit(entry.core.root_id.0)
         });
     }
 
     let old_present_len = memo.present_len.min(old_nodes.len());
     if old_present_len < MIN_PARK_LEN
-        || (memo_reuse.flattened.is_empty()
-            && memo_reuse.flattened_lists.is_empty()
-            && memo_reuse.flattened_siblings.is_empty())
+        || (flattened.is_empty() && flattened_lists.is_empty() && flattened_siblings.is_empty())
     {
         return;
     }
@@ -482,43 +629,41 @@ fn build_parked_subtree(
             && !old_live[flat.start].is_moved_stub()
             && taffy.can_reuse(flat.root_id.0, old_live[flat.start].taffy)
     };
-    let mut candidates: Vec<(ParkedKey, usize, usize)> = Vec::new();
-    for (&id, flat) in &memo_reuse.flattened {
+    for (&id, flat) in flattened {
         if eligible(flat) && !under_mounted_virtual_list(old_live, flat.start, taffy) {
-            candidates.push((ParkedKey::Memo(id), flat.start, flat.len));
+            scratch.candidates.push((ParkedKey::Memo(id), flat.start, flat.len));
         }
     }
-    for (&id, flat) in &memo_reuse.flattened_lists {
+    for (&id, flat) in flattened_lists {
         if eligible(flat) {
-            candidates.push((ParkedKey::List(id), flat.start, flat.len));
+            scratch.candidates.push((ParkedKey::List(id), flat.start, flat.len));
         }
     }
-    for (&key, flat) in &memo_reuse.flattened_siblings {
+    for (&key, flat) in flattened_siblings {
         if eligible(flat) {
-            candidates.push((ParkedKey::Sibling(key), flat.start, flat.len));
+            scratch.candidates.push((ParkedKey::Sibling(key), flat.start, flat.len));
         }
     }
-    if candidates.is_empty() {
+    if scratch.candidates.is_empty() {
         return;
     }
 
-    fill_pending(&mut pending_keys);
-    candidates.retain(|&(key, _, _)| {
-        !pending_keys.contains(&key) && !memo_reuse.park_staging.iter().any(|e| e.core.key == key)
+    fill_pending(&mut scratch.pending_keys);
+    let pending_keys = &scratch.pending_keys;
+    scratch.candidates.retain(|&(key, _, _)| {
+        !pending_keys.contains(&key) && !park_staging.iter().any(|e| e.core.key == key)
     });
-    if candidates.is_empty() {
+    if scratch.candidates.is_empty() {
         return;
     }
 
     // Build one sorted span index for O(M log M) nested-span lookup.
-    let mut all_spans = Vec::with_capacity(
-        memo_reuse.flattened.len()
-            + memo_reuse.flattened_lists.len()
-            + memo_reuse.flattened_siblings.len(),
-    );
+    scratch
+        .all_spans
+        .reserve(flattened.len() + flattened_lists.len() + flattened_siblings.len());
     let mut push_span = |target: FlatTarget, nf: &FlattenedMemo| {
         if nf.len > 0 {
-            all_spans.push(SortedSpan {
+            scratch.all_spans.push(SortedSpan {
                 start: nf.start,
                 len: nf.len,
                 target,
@@ -527,28 +672,26 @@ fn build_parked_subtree(
             });
         }
     };
-    for (&id, nf) in &memo_reuse.flattened { push_span(FlatTarget::Memo(id), nf); }
-    for (&id, nf) in &memo_reuse.flattened_lists { push_span(FlatTarget::List(id), nf); }
-    for (&k, nf) in &memo_reuse.flattened_siblings { push_span(FlatTarget::Sibling(k), nf); }
-    rune_core::sort::small_sort_unstable_by(&mut all_spans, |a, b| (a.start, b.len) < (b.start, a.len));
-    rune_core::sort::small_sort_unstable_by(&mut candidates, |a, b| (a.1, b.2) < (b.1, a.2));
+    for (&id, nf) in flattened { push_span(FlatTarget::Memo(id), nf); }
+    for (&id, nf) in flattened_lists { push_span(FlatTarget::List(id), nf); }
+    for (&k, nf) in flattened_siblings { push_span(FlatTarget::Sibling(k), nf); }
+    rune_core::sort::small_sort_unstable_by(&mut scratch.all_spans, |a, b| (a.start, b.len) < (b.start, a.len));
+    rune_core::sort::small_sort_unstable_by(&mut scratch.candidates, |a, b| (a.1, b.2) < (b.1, a.2));
 
-    let max_bytes = memo_reuse.parked.byte_budget();
-    let mut staged_nodes: usize = memo_reuse.park_staging.iter().map(|e| e.core.nodes.len()).sum();
-    let mut staged_bytes: usize = memo_reuse
-        .park_staging
+    let max_bytes = parked.byte_budget();
+    let mut staged_nodes: usize = park_staging.iter().map(|e| e.core.nodes.len()).sum();
+    let mut staged_bytes: usize = park_staging
         .iter()
         .map(|e| e.core.estimated_bytes)
         .sum();
     // `candidates` is sorted by ascending `start`, so `end <= max_covered_end` is an O(1) exact
     // containment check against all previously parked spans without an O(M^2) vector scan.
     let mut max_covered_end = 0usize;
-    let mut memo_owned: Option<HashSet<usize>> = None;
-    let mut local_seen: HashSet<usize> = HashSet::default();
-    let mut probe_seen: HashSet<usize> = HashSet::default();
+    let mut memo_seeded = false;
 
-    for (key, start, len) in candidates {
-        if memo_reuse.park_staging.len() >= MAX_PARKED_SUBTREES
+    for ci in 0..scratch.candidates.len() {
+        let (key, start, len) = scratch.candidates[ci];
+        if park_staging.len() >= MAX_PARKED_SUBTREES
             || staged_nodes.saturating_add(len) > MAX_PARKED_NODES
             || staged_bytes >= max_bytes
         {
@@ -559,43 +702,70 @@ fn build_parked_subtree(
             continue;
         }
         let Some(flat) = (match key {
-            ParkedKey::Memo(id) => memo_reuse.flattened.get(&id),
-            ParkedKey::List(id) => memo_reuse.flattened_lists.get(&id),
-            ParkedKey::Sibling(k) => memo_reuse.flattened_siblings.get(&k),
+            ParkedKey::Memo(id) => flattened.get(&id),
+            ParkedKey::List(id) => flattened_lists.get(&id),
+            ParkedKey::Sibling(k) => flattened_siblings.get(&k),
         }) else {
             continue;
         };
-        if let Some(reused_core) = try_reuse_live_core(
-            &memo_reuse.parked,
-            key,
-            flat,
-            old_live,
-            taffy,
-            virtuals,
-            outgoing_epoch,
-        ) && reused_core.estimated_bytes <= max_bytes.saturating_sub(staged_bytes)
-        {
-            staged_nodes += reused_core.nodes.len();
-            staged_bytes = staged_bytes.saturating_add(reused_core.estimated_bytes);
-            max_covered_end = max_covered_end.max(end);
-            memo_reuse
-                .park_staging
-                .push(ParkedFlatSubtree::new_pending(reused_core));
-            continue;
+        let mut had_live_core = false;
+        if let Some(core) = parked.live_core(key) {
+            had_live_core = true;
+            if core.estimated_bytes <= max_bytes.saturating_sub(staged_bytes)
+                && live_core_matches(core, key, flat, old_live, taffy, virtuals, outgoing_epoch)
+            {
+                #[cfg(any(test, feature = "test-helpers"))]
+                parked.core_reuses.set(parked.core_reuses.get() + 1);
+                #[cfg(feature = "text-full")]
+                promote_slice_layouts(text, &old_live[start..end]);
+                let reused_core = Arc::clone(core);
+                staged_nodes += reused_core.nodes.len();
+                staged_bytes = staged_bytes.saturating_add(reused_core.estimated_bytes);
+                max_covered_end = max_covered_end.max(end);
+                park_staging.push(ParkedFlatSubtree::new_pending(reused_core));
+                continue;
+            }
         }
         // Validate eligibility before allocating nested-span metadata or node clones.
         if !validate_flat_slice(key, flat, old_live, taffy, virtuals, outgoing_epoch) {
             continue;
         }
-        let owned = memo_owned.get_or_insert_with(|| {
-            let mut set = HashSet::default();
-            if !memo.is_empty() {
-                memo.seed_owned_rc_addrs(&mut set);
+        let nested = collect_nested_spans(&scratch.all_spans, key, start, end);
+        // Seed `memo_owned` strictly from candidate `Built`s (and nested memo/sibling spans) in
+        // one `MemoCache` pass on the first `live_core` miss, keeping accounting conservative for
+        // unrelated memos without traversing the entire `MemoCache`.
+        if !memo.is_empty() {
+            if !memo_seeded {
+                memo_seeded = true;
+                let mut scan_end = max_covered_end;
+                for (offset, &(ck, cs, cl)) in scratch.candidates[ci..].iter().enumerate() {
+                    let ce = cs + cl;
+                    if ce <= scan_end {
+                        continue;
+                    }
+                    if offset > 0 && parked.live_core(ck).is_some() {
+                        continue;
+                    }
+                    insert_span_built_ids(&scratch.all_spans, ck, cs, ce, &mut scratch.wanted_ids);
+                    scan_end = ce;
+                }
+                memo.seed_built_rc_addrs(&scratch.wanted_ids, &mut scratch.memo_owned);
+            } else if had_live_core {
+                if !scratch.wanted_ids.is_empty() {
+                    scratch.wanted_ids.clear();
+                }
+                if let Some(id) = key.built_id() {
+                    scratch.wanted_ids.insert(id);
+                }
+                for nf in nested.iter() {
+                    if let Some(id) = ParkedKey::from_flat_target(nf.target).built_id() {
+                        scratch.wanted_ids.insert(id);
+                    }
+                }
+                memo.seed_built_rc_addrs(&scratch.wanted_ids, &mut scratch.memo_owned);
             }
-            set
-        });
-        let nested = collect_nested_spans(&all_spans, key, start, end);
-        if let Some(parked) = build_parked_subtree(
+        }
+        if let Some(parked_entry) = build_parked_subtree(
             key,
             flat,
             old_live,
@@ -604,15 +774,17 @@ fn build_parked_subtree(
             virtuals,
             outgoing_epoch,
             nested,
-            owned,
-            &mut local_seen,
-            &mut probe_seen,
+            &scratch.memo_owned,
+            &mut scratch.local_seen,
+            &mut scratch.probe_seen,
             max_bytes.saturating_sub(staged_bytes),
         ) {
-            staged_nodes += parked.core.nodes.len();
-            staged_bytes = staged_bytes.saturating_add(parked.core.estimated_bytes);
+            #[cfg(feature = "text-full")]
+            promote_slice_layouts(text, &old_live[start..end]);
+            staged_nodes += parked_entry.core.nodes.len();
+            staged_bytes = staged_bytes.saturating_add(parked_entry.core.estimated_bytes);
             max_covered_end = max_covered_end.max(end);
-            memo_reuse.park_staging.push(parked);
+            park_staging.push(parked_entry);
         }
     }
 }

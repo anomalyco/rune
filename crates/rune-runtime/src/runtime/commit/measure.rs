@@ -727,7 +727,7 @@ impl Measurement<'_> {
                 }
             }
             if self.committing {
-                memo_reuse::stage_unmounted_for_park(self.memo_reuse, self.memo, self.nodes, self.tables, &mut taffy, &pending, self.virtuals, self.text_epoch, self.commits);
+                memo_reuse::stage_unmounted_for_park(self.memo_reuse, self.memo, self.nodes, self.tables, &mut taffy, text, &pending, self.virtuals, self.text_epoch, self.commits);
                 release_kept_layouts(self.nodes, &mut nodes, &taffy, text, &reused, self.released_layouts);
             }
             taffy.finish_flatten();

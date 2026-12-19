@@ -774,3 +774,161 @@ fn parked_virtual_window_reuses_on_unrelated_scroll_and_blocks_on_target_or_unsc
     run("unscoped-reveal", false, |tx| tx.scroll_into_view("side-12"));
     run("unscoped-key-anchor", false, |tx| tx.scroll_key_to("side-12", 0.0));
 }
+
+#[test]
+fn candidate_scoped_park_seeding_reuses_scratch_and_promotes_parked_text() {
+    use std::borrow::Cow;
+
+    use crate::{GrowthSpec, ScrollSpec, Tx, TxHandler, VirtualFill};
+
+    struct ScopedState {
+        active: usize,
+        wrap_row_memo: bool,
+        shared: TxHandler,
+        tick: u32,
+    }
+
+    fn view(s: &ScopedState, _: &mut Cx<ScopedState>) -> El {
+        let holder_handler = s.shared.clone();
+        let unrelated = memo("unrelated-holder", 1u32, move || {
+            el().key("unrelated").size(10.0, 10.0).on_press(holder_handler)
+        });
+        let body = if s.active == 0 {
+            crate::memo::region("list-tab", || {
+                col()
+                    .key("scroll-host")
+                    .w_full()
+                    .h(200.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        col()
+                            .key("rows")
+                            .w_full()
+                            .growth(GrowthSpec::default())
+                            .virtual_fill(VirtualFill::Eager)
+                            .virtual_rows(
+                                6,
+                                20.0,
+                                |_: &ScopedState, i| Cow::Owned(format!("vr-{i}")),
+                                |st: &ScopedState, i| {
+                                    let h = st.shared.clone();
+                                    if st.wrap_row_memo {
+                                        memo(format!("vr-m-{i}"), 1u32, move || {
+                                            el().size(40.0, 20.0).on_press(h)
+                                        })
+                                    } else {
+                                        el().size(40.0, 20.0).on_press(h)
+                                    }
+                                },
+                            ),
+                    )
+            })
+        } else {
+            memo("text-tab", 1u32, || {
+                col().key("tt").w_full().h(200.0).children([
+                    text("parked-tab-alpha").key("t0"),
+                    text("parked-tab-beta").key("t1"),
+                    text("parked-tab-gamma").key("t2"),
+                    el().size(4.0, 4.0).key("pad"),
+                ])
+            })
+        };
+        let pulse = el()
+            .key("pulse")
+            .size(10.0, 10.0)
+            .opacity(if s.tick.is_multiple_of(2) { 1.0 } else { 0.9 });
+        col().key("root").w_full().h_full().children([unrelated, pulse, body])
+    }
+
+    let make_rt = |wrap_row_memo: bool, large: bool| -> Runtime<ScopedState> {
+        let shared = if large {
+            let payload = [0x5Au8; 4096];
+            TxHandler::new(move |_: &mut ScopedState, _: &mut Tx| {
+                std::hint::black_box(payload);
+            })
+        } else {
+            TxHandler::new(|_: &mut ScopedState, _: &mut Tx| {})
+        };
+        let mut rt = Runtime::new(
+            ScopedState { active: 0, wrap_row_memo, shared, tick: 0 },
+            view,
+            (320.0, 240.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            tx.instant();
+            s.active = 1;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.commit.memo_reuse.parked.len(), 1);
+        assert!(rt.commit.memo_reuse.park_scratch.is_empty());
+        rt
+    };
+
+    // 1. Unmemoized virtual rows sharing a `TxHandler` with an unrelated mounted memo are counted
+    // conservatively (once across rows via `local_seen`) because unrelated memos are not seeded.
+    let unmemo_small = make_rt(false, false).commit.memo_reuse.parked.total_bytes();
+    let unmemo_large = make_rt(false, true).commit.memo_reuse.parked.total_bytes();
+    assert!(
+        unmemo_large >= unmemo_small + 4096 && unmemo_large < unmemo_small + 8192,
+        "unrelated mounted memo must not suppress shared closure bytes (small={unmemo_small}, large={unmemo_large})",
+    );
+
+    // 2. Nested `FlatTarget::Memo` rows inside the parked region are seeded and excluded.
+    let nested_small = make_rt(true, false).commit.memo_reuse.parked.total_bytes();
+    let mut rt = make_rt(true, true);
+    let nested_large = rt.commit.memo_reuse.parked.total_bytes();
+    assert!(
+        nested_large < nested_small + 1024,
+        "nested FlatTarget::Memo closures must be deduplicated (small={nested_small}, large={nested_large})",
+    );
+
+    // 3. `ParkStageScratch` stays cleared yet retains capacity across repeated staging passes, and
+    // parking `text-tab` promotes its single-hit layouts past `PROB_MAX_AGE_COMMITS`.
+    let cap_after_first = rt.commit.memo_reuse.park_scratch.capacity_bytes();
+    assert!(cap_after_first > 0, "park_scratch must retain scratch capacity after staging");
+
+    // Switch back to tab 0 (parking `text-tab`), then advance 3 unrelated commits.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.active = 0;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.commit.memo_reuse.park_scratch.is_empty());
+    assert!(rt.commit.memo_reuse.park_scratch.capacity_bytes() >= cap_after_first);
+    assert_eq!(rt.commit.memo_reuse.parked.retained_text_layout_count(), 0);
+
+    for _ in 0..3 {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.tick += 1;
+        });
+        rt.frame(1.0 / 60.0);
+    }
+
+    let splices_before = rt.commit.memo_reuse.parked.splice_count();
+    #[cfg(feature = "text-full")]
+    let shaped_before = rt.text.shaped;
+    rt.update(|s, tx| {
+        tx.instant();
+        s.active = 1;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.commit.memo_reuse.parked.splice_count() > splices_before);
+    #[cfg(feature = "text-full")]
+    {
+        assert!(
+            rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some("t0") && n.text_layout().is_some()),
+            "spliced tab text must re-link its cached TextLayout",
+        );
+        assert_eq!(
+            rt.text.shaped,
+            shaped_before,
+            "promoted single-hit parked tab text must not reshape after 3 commits",
+        );
+    }
+
+    rt.rest();
+    assert_eq!(rt.commit.memo_reuse.park_scratch.capacity_bytes(), 0);
+}

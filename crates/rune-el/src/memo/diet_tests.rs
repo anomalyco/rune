@@ -248,3 +248,43 @@ fn region_rebuilds_reuse_reads_and_rc_shells_and_trim_drains_gauge() {
     .join()
     .expect("region reads reuse test panicked");
 }
+
+#[test]
+fn seed_built_rc_addrs_walks_only_requested_named_and_digest_entries() {
+    let mut cache = MemoCache::default();
+    let since = cache.next_pass();
+    let g = scope(cache);
+    drop(memo("target", 1u32, || {
+        col()
+            .on_press(|_: &mut ()| {})
+            .child(memo("nested", 1u32, || el().on_press(|_: &mut ()| {})))
+    }));
+    drop(memo("second", 1u32, || el().on_press(|_: &mut ()| {})));
+    drop(cached((0x11, 0x22), || el().on_press(|_: &mut ()| {})));
+    drop(memo("unrelated", 1u32, || el().on_press(|_: &mut ()| {})));
+    cache = g.finish().0;
+    cache.keep_since(since, 1.0);
+
+    let target = &cache.entries["target"];
+    let nested = &cache.entries["target/nested"];
+    let second = &cache.entries["second"];
+    let unrelated = &cache.entries["unrelated"];
+    let digest = cache.digest_entries.values().next().expect("digest entry");
+
+    let addr = |entry: &Entry| std::ptr::from_ref(entry.built.root.handlers.get().unwrap()).addr();
+    let mut ids = rune_core::HashSet::default();
+    let mut seen = rune_core::HashSet::default();
+    cache.seed_built_rc_addrs(&ids, &mut seen);
+    assert!(seen.is_empty(), "empty id set must seed nothing");
+
+    ids.insert(target.built.id);
+    ids.insert(second.built.id);
+    ids.insert(digest.built.id);
+    ids.insert(u64::MAX);
+    cache.seed_built_rc_addrs(&ids, &mut seen);
+    assert!(seen.contains(&addr(target)), "target entry must be seeded");
+    assert!(seen.contains(&addr(nested)), "nested entry must be seeded");
+    assert!(seen.contains(&addr(second)), "second requested entry must be seeded");
+    assert!(seen.contains(&addr(digest)), "digest entry must be seeded");
+    assert!(!seen.contains(&addr(unrelated)), "unrelated entry must not be walked or seeded");
+}
