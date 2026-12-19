@@ -634,6 +634,16 @@ fn tx_cold_scroll_affects_path_matches_target_and_fails_closed() {
     assert!(affects("root/#0", |tx| tx.scroll_to_y("root/#0/child", 10.0)));
     assert!(affects("", |tx| tx.scroll_to_y("sidebar-scroll", 10.0)));
     assert!(affects("", |tx| tx.scroll_into_view_in("sidebar-scroll", "side-0")));
+    let affects_no_anchor = |path: &str, apply: Ask| {
+        let mut tx = Tx::default();
+        apply(&mut tx);
+        tx.cold().is_some_and(|c| c.scroll_affects_path_ignoring_anchored(path))
+    };
+    assert!(!affects_no_anchor(target, |tx| tx.scroll_key_to("side-0", 0.0)));
+    assert!(!affects_no_anchor(target, |tx| tx.scroll_key_center_at("side-0", 0.0)));
+    assert!(!affects_no_anchor(target, |tx| tx.scroll_to_anchor(ScrollAnchor::new("side-0", 0.0))));
+    assert!(affects_no_anchor(target, |tx| tx.scroll_to_y("scroll-ses_123", 0.0)));
+    assert!(affects_no_anchor("", |tx| tx.scroll_key_to("side-0", 0.0)));
 }
 
 #[test]
@@ -931,4 +941,85 @@ fn candidate_scoped_park_seeding_reuses_scratch_and_promotes_parked_text() {
 
     rt.rest();
     assert_eq!(rt.commit.memo_reuse.park_scratch.capacity_bytes(), 0);
+}
+
+#[test]
+fn parked_stick_bottom_splices_on_matching_instant_scroll_key_to() {
+    use std::borrow::Cow;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use crate::runtime::CommitWhy;
+    use crate::{GrowthSpec, ScrollSpec, TextStyle, Tx};
+
+    struct State { use_region: bool, tab: u8, builds: Rc<Cell<usize>> }
+    const SPACER_H: f32 = 120.0;
+    const ROW_H: f32 = 28.0;
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let body = if s.tab == 0 {
+            let build_pane = || {
+                col().w_full().h_full().scroll(ScrollSpec { stick_bottom: true })
+                    .child(el().key("top-spacer").w_full().h(SPACER_H).min_h(SPACER_H))
+                    .child(col().key("rows").w_full().growth(GrowthSpec::default())
+                        .virtual_overscan(0.5, 0.25)
+                        .virtual_rows(120, ROW_H, |_: &State, i| Cow::Owned(format!("r-{i}")), |st: &State, i| {
+                            st.builds.set(st.builds.get() + 1);
+                            row().w_full().h(ROW_H).child(
+                                text(format!("Row {i}")).font(TextStyle::new(12.0, 400.0)).key("mark"),
+                            )
+                        }))
+            };
+            if s.use_region { crate::memo::region("vtab-0", build_pane) } else { build_pane().key("vtab-0") }
+        } else {
+            col().key("other-tab").w_full().h_full().child(text("Other").key("o"))
+        };
+        col().key("root").w_full().h_full().child(body)
+    }
+
+    let settle = |rt: &mut Runtime<State>| {
+        rt.frame(0.0);
+        for _ in 0..80 { if !rt.frame(1.0 / 60.0) { break; } }
+    };
+    let run = |label: &str, expect_splice: bool, expect_y: f64, apply: fn(&mut Tx)| {
+        let builds_m = Rc::new(Cell::new(0usize));
+        let mut rt_m = Runtime::new(State { use_region: true, tab: 0, builds: Rc::clone(&builds_m) }, view, (420.0, 300.0), Env::new(true, 1.0));
+        let mut rt_f = Runtime::new(State { use_region: false, tab: 0, builds: Rc::new(Cell::new(0)) }, view, (420.0, 300.0), Env::new(true, 1.0));
+        for rt in [&mut rt_m, &mut rt_f] {
+            settle(rt);
+            rt.update(|_, tx| { tx.instant(); tx.scroll_key_to("r-50", 12.0); });
+            settle(rt);
+        }
+        assert_eq!(rt_m.commit.virtuals["root/vtab-0/rows"].top, f64::from(SPACER_H), "{label}: v.top");
+        assert_eq!(rt_m.scroll_offset_f64("vtab-0"), Some((0.0, 1508.0)), "{label}: initial offset");
+        for rt in [&mut rt_m, &mut rt_f] {
+            rt.update(|s, tx| { tx.instant(); s.tab = 1; });
+            settle(rt);
+        }
+        assert_eq!(rt_m.commit.memo_reuse.parked.len(), 1, "{label}: vtab-0 must park");
+        let splices_before = rt_m.commit.memo_reuse.parked.splice_count();
+        let commits_before = rt_m.commit.commits;
+        rt_m.commit.clear_commit_why();
+        builds_m.set(0);
+        for rt in [&mut rt_m, &mut rt_f] {
+            rt.update(|s, tx| { tx.instant(); apply(tx); s.tab = 0; });
+            settle(rt);
+        }
+        assert_eq!(rt_m.scroll_offset_f64("vtab-0"), Some((0.0, expect_y)), "{label}: landed offset");
+        assert_same_tree(&rt_m, &rt_f, label);
+        let splices = rt_m.commit.memo_reuse.parked.splice_count() - splices_before;
+        if expect_splice {
+            assert_eq!(splices, 1, "{label}: expected 1 parked splice");
+            assert_eq!(rt_m.commit.commit_why() & CommitWhy::VIRTUAL, 0, "{label}: no VIRTUAL commit");
+            assert_eq!(rt_m.commit.commits - commits_before, 1, "{label}: expected 1 commit");
+            assert_eq!(builds_m.get(), 0, "{label}: warm splice must skip row builds");
+        } else {
+            assert_eq!(splices, 0, "{label}: must fail closed without splicing");
+            assert!(builds_m.get() > 0, "{label}: fail-closed return must rebuild rows");
+        }
+    };
+
+    run("matching-dup", true, 1508.0, |tx| { tx.scroll_key_to("r-50", 12.0); tx.scroll_key_to("r-50", 12.0); });
+    run("outside-window", false, 248.0, |tx| tx.scroll_key_to("r-5", 12.0));
+    run("sub-key-mark", false, 1508.0, |tx| tx.scroll_key_to("r-50/mark", 12.0));
 }

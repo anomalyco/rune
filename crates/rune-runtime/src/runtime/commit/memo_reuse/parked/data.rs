@@ -99,6 +99,7 @@ impl ParkedKey {
     #[doc(hidden)] pub row_reads: crate::memo::Reads,
     #[doc(hidden)] pub group_path: Option<Box<str>>,
     #[doc(hidden)] pub scroll_path: Box<str>,
+    #[doc(hidden)] pub top: f64,
     #[doc(hidden)] pub horizontal: bool,
     #[doc(hidden)] pub grid_cols: usize,
     #[doc(hidden)] pub measured_env: crate::el::virtual_list::VirtualParkEnv,

@@ -601,6 +601,16 @@ impl TxCold {
     /// encloses `scroll_path`, and keyed-anchor offset requests (`ScrollKeyAnchor != None`) return
     /// `true` because their target viewport cannot be proven disjoint without inspecting the tree.
     #[doc(hidden)] pub fn scroll_affects_path(&self, scroll_path: &str) -> bool {
+        self.scroll_affects_path_inner(scroll_path, true)
+    }
+
+    /// Like [`Self::scroll_affects_path`], skipping keyed-anchor offset requests
+    /// (`ScrollKeyAnchor != None`) so callers inspecting `scroll_offsets` can validate them directly.
+    #[doc(hidden)] pub fn scroll_affects_path_ignoring_anchored(&self, scroll_path: &str) -> bool {
+        self.scroll_affects_path_inner(scroll_path, false)
+    }
+
+    fn scroll_affects_path_inner(&self, scroll_path: &str, include_anchored: bool) -> bool {
         use crate::runtime::{ScrollKeyAnchor, element_path};
         if !self.scrolls() {
             return false;
@@ -612,7 +622,11 @@ impl TxCold {
             || self.scroll_bottom.iter().any(|(k, _)| scroll_selector_targets(scroll_path, k))
             || self.scroll_pages.iter().any(|(k, ..)| scroll_selector_targets(scroll_path, k))
             || self.scroll_offsets.iter().any(|r| {
-                r.anchor != ScrollKeyAnchor::None || scroll_selector_targets(scroll_path, &r.key)
+                if r.anchor != ScrollKeyAnchor::None {
+                    include_anchored
+                } else {
+                    scroll_selector_targets(scroll_path, &r.key)
+                }
             })
             || self.scroll_flings.iter().any(|(k, ..)| scroll_selector_targets(scroll_path, k))
             || self.scroll_stops.iter().any(|k| scroll_selector_targets(scroll_path, k))
