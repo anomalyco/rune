@@ -441,20 +441,20 @@ open class RuneActivity : Activity() {
         pendingShareRequestId = requestId
         try {
             startActivityForResult(intent, code)
-        } catch (e: ActivityNotFoundException) {
+        } catch (e: Throwable) {
             shareRequestSlots.release(code)
             clearPendingShareIfMatches(requestId)
-            runeView.deliverShareFailed(
-                requestId,
-                e.message ?: "no Android activity is available to handle sharing",
-            )
-        } catch (e: SecurityException) {
-            shareRequestSlots.release(code)
-            clearPendingShareIfMatches(requestId)
-            runeView.deliverShareFailed(
-                requestId,
-                e.message ?: "permission denied launching Android share sheet",
-            )
+            when (e) {
+                is ActivityNotFoundException -> runeView.deliverShareFailed(
+                    requestId,
+                    e.message ?: "no Android activity is available to handle sharing",
+                )
+                is SecurityException -> runeView.deliverShareFailed(
+                    requestId,
+                    e.message ?: "permission denied launching Android share sheet",
+                )
+                else -> throw e
+            }
         }
     }
 
