@@ -523,16 +523,48 @@ impl<'a> SemanticView<'a> {
 
     /// Whether non-streaming spatial motion should defer concurrent `GROWTH | REVEAL` streaming.
     ///
-    /// Matches [`Self::spatial_non_streaming_motion_active`] except it ignores `AnimSource::TRACKS`
-    /// because an unfolding or appending `.growth()` / `.reveal()` commit animates its own
-    /// container-height track alongside `GROWTH | REVEAL`; concurrent scroll, drag,
-    /// `live_size_springs`, window moves, and other spatial sources (`LIVE`, `SCALE_SETTLE`,
-    /// `TEXT_FLIGHT`, `VIRTUAL_FILL`) still keep streaming deferred.
+    /// Matches [`Self::spatial_non_streaming_motion_active`] except when `AnimSource::TRACKS` is
+    /// active alongside `GROWTH | REVEAL`: scans active scene tracks and exempts only non-spatial
+    /// tracks and the purely vertical `prop::FRAME` height resize of an actively moving `.growth()`
+    /// stack or fading `.reveal()` node. Concurrent `prop::OFFSET` slides, horizontal frame
+    /// springs, scales, scrolls, drags, `live_size_springs`, window moves, and other spatial
+    /// sources (`LIVE`, `SCALE_SETTLE`, `TEXT_FLIGHT`, `VIRTUAL_FILL`) still keep streaming
+    /// deferred.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[inline(always)]
+    #[inline]
     #[doc(hidden)]
     pub fn spatial_motion_blocking_streaming(self) -> bool {
-        self.spatial_motion_ignoring(crate::runtime::AnimSource::TRACKS)
+        use crate::runtime::AnimSource;
+        self.spatial_motion_ignoring(AnimSource::TRACKS)
+            || (self.core.animating
+                && (self.core.motion.anim_sources() & AnimSource::TRACKS) != 0
+                && self.has_non_streaming_spatial_track())
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    fn has_non_streaming_spatial_track(self) -> bool {
+        use crate::runtime::motion::props::is_spatial_prop;
+        use rune_motion::prop;
+        let store = self.core.scene.store();
+        store.active().any(|(id, prop_id)| {
+            if !is_spatial_prop(prop_id) {
+                return false;
+            }
+            if prop_id != prop::FRAME.id {
+                return true;
+            }
+            if !store.is_moving(id, prop::FRAME) {
+                return false;
+            }
+            if store.is_lane_animating(id, prop::FRAME, 0)
+                || store.is_lane_animating(id, prop::FRAME, 2)
+            {
+                return true;
+            }
+            !self.core.motion.stacks.get(&id).is_some_and(|s| s.moving)
+                && !self.core.motion.reveal_fading(id)
+        })
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

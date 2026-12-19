@@ -965,3 +965,35 @@ fn commit_free_growth_fold_and_reveal_fade_tail_defer_with_zero_mid_animation_sy
     let _ = link.update_paced(rt.core_mut(), &mut throttle, t_end);
     assert_eq!(throttle, State::SettleCooldown { last_sync: t_end });
 }
+
+#[test]
+fn concurrent_offset_spring_during_streaming_stays_deferred() {
+    type S = (f32, bool, String);
+    fn view((dx, open, txt): &S, _: &mut Cx<S>) -> El {
+        let mut g = crate::GrowthSpec::default();
+        g.spring = Spring::new(0.4, 0.0);
+        let drawer = el().key("drawer").size(100.0, 40.0).offset(*dx, 0.0).offset_motion(g.spring);
+        let row = el().key("row").w_full().h(if *open { 100.0 } else { 20.0 });
+        let stream = text(txt.clone()).key("stream").w_full().wrap().font(crate::tok::type_::BODY).reveal(0.35);
+        col().key("root").size(400.0, 200.0).child(drawer).child(col().key("stack").growth(g).w_full().child(row)).child(stream)
+    }
+    let mut rt = Runtime::new((0.0, false, "seed".to_owned()), view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (mut link, mut throttle, t0) = (AccessibilityLink::new(), State::default(), crate::time::now());
+    link.activate();
+    let _ = link.receive_core(rt.core_mut(), "OffsetStream");
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t0).is_some());
+
+    // Unrelated `prop::OFFSET` spring alongside `.growth()` + `.reveal()` must stay in Defer.
+    rt.update(|s, _| { s.0 = 160.0; s.1 = true; s.2.push_str(" tok"); });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().has_live_size_springs());
+    assert!(rt.core().a11y_streaming_active());
+    assert!(rt.core().semantic_view().spatial_motion_blocking_streaming());
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t0).is_none());
+    assert!(throttle.is_deferred());
+    rt.update(|s, _| s.2.push_str(" next"));
+    rt.frame(1.0 / 60.0);
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t0 + Duration::from_millis(16)).is_none());
+    assert!(throttle.is_deferred());
+}

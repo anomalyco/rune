@@ -80,10 +80,11 @@ pub(crate) fn paced_bounds_mode(
 
     let mut streaming = turn.live_visible && tree::streaming_active(view);
     // Keep `motion` active when concurrent spatial non-streaming motion (scroll, drag,
-    // `live_size_springs`, window move, or non-track spatial sources) runs alongside
-    // `GROWTH | REVEAL` streaming so it cannot break out of `State::Defer` into a mid-slide
-    // `BoundsMode::Emit`, while letting a streaming stack's own container-height `TRACKS` spring
-    // take streaming pacing (Frame-0 sync and 80 ms cooldown; commit-free frames still defer).
+    // `live_size_springs`, window move, unrelated spatial `TRACKS`, or other spatial sources) runs
+    // alongside `GROWTH | REVEAL` streaming so it cannot break out of `State::Defer` into a
+    // mid-slide `BoundsMode::Emit`, while letting an active `.growth()` stack's or fading
+    // `.reveal()` node's own vertical `prop::FRAME` spring take streaming pacing (Frame-0 sync and
+    // 80 ms cooldown; commit-free frames still defer).
     let mut motion = turn.live_visible
         && if streaming {
             view.spatial_motion_blocking_streaming()
