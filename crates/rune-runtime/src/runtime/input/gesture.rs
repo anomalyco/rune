@@ -660,7 +660,7 @@ impl RuntimeCore {
         activation: Option<crate::PressActivation>,
     ) {
         if !self.tree.has_any_press { return; }
-        let matched: Vec<usize> = match self.tree.fresh_input_indices() {
+        let matched: rune_core::SmallVec<usize, 8> = match self.tree.fresh_input_indices() {
             Some(indices) => indices.any_press_nodes.iter().rev().copied().filter(|&i| {
                 self.allowed(i) && !self.subtree_exiting(i) && !self.subtree_unmounted(i)
             }).collect(),

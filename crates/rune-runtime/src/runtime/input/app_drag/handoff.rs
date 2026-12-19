@@ -198,7 +198,7 @@ impl RuntimeCore {
         for effect in effects {
             if let AppDragEffect::Finish { source_path: end_path, outcome, .. } = effect {
                 self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::End {
-                    path: String::from(end_path),
+                    path: end_path,
                     outcome,
                 })));
             }

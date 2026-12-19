@@ -152,7 +152,7 @@ use super::*;
 /// Queued in-app drag actions drained on the next frame.
 #[doc(hidden)] pub enum AppDragAction {
     Start {
-        path: String,
+        path: types::NodePath,
         payload: DragPayload,
     },
     HoverMove {
@@ -168,10 +168,10 @@ use super::*;
         outside: bool,
         screen: Option<(i32, i32)>,
         source_window: AppDragWindowId,
-        source_path: String,
+        source_path: types::NodePath,
     },
     End {
-        path: String,
+        path: types::NodePath,
         outcome: PayloadDragOutcome,
     },
 }
@@ -292,7 +292,7 @@ impl RuntimeCore {
                     self.pointer.note_button_up(crate::PointerButton::Primary);
                     self.leave_after_release(false);
                     self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::End {
-                        path: String::from(source_path),
+                        path: source_path,
                         outcome,
                     })));
                 }
@@ -418,7 +418,7 @@ impl RuntimeCore {
                 for effect in effects {
                     if let AppDragEffect::Finish { source_path, .. } = effect {
                         self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::End {
-                            path: String::from(source_path),
+                            path: source_path,
                             outcome,
                         })));
                     }

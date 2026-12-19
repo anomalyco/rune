@@ -664,3 +664,150 @@ fn hover_hit_pressing_observer_and_app_drag_share_node_path() {
     assert!(matches!(drag_rt.pointer.app_drag.phase, AppDragPhase::Idle));
     assert!(!drag_rt.pointer.app_drag.has_hover());
 }
+
+#[test]
+fn hovered_hover_gone_and_app_drag_actions_share_node_path() {
+    use std::rc::Rc;
+
+    use crate::runtime::input::action::Action;
+    use crate::runtime::types::NodePath;
+
+    // 1. `PointerState::hovered` shares `Node::path` across moves and clears on leave.
+    fn hover_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .w_full()
+            .h_full()
+            .child(
+                el().key("a")
+                    .absolute(10.0, 10.0)
+                    .size(80.0, 40.0)
+                    .on_press(|_: &mut ()| {}),
+            )
+            .child(
+                el().key("b")
+                    .absolute(100.0, 10.0)
+                    .size(80.0, 40.0)
+                    .on_press(|_: &mut ()| {}),
+            )
+    }
+
+    let mut rt = Runtime::new((), hover_view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let a_ptr = node_path_ptr(&rt, "a");
+    let b_ptr = node_path_ptr(&rt, "b");
+    let (ax, ay) = rt.find("a").unwrap();
+    let (bx, by) = rt.find("b").unwrap();
+
+    rt.pointer_move(ax, ay);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.pointer.hovered.as_ref().map(|p| p.as_str().as_ptr()),
+        Some(a_ptr)
+    );
+    rt.pointer_move(bx, by);
+    rt.frame(2.0 / 60.0);
+    assert_eq!(
+        rt.pointer.hovered.as_ref().map(|p| p.as_str().as_ptr()),
+        Some(b_ptr)
+    );
+    rt.pointer_leave();
+    rt.frame(3.0 / 60.0);
+    assert!(rt.pointer.hovered.is_none());
+
+    // 2. `hover_gone` retains a shared `NodePath` handle and delivers leave on unmount.
+    let gone_path = NodePath::from("root/gone");
+    let gone_ptr = gone_path.as_str().as_ptr();
+    let cb: crate::el::WindowFocusFn = Rc::new(|_, _, _| {});
+    rt.pointer.push_hover_gone(gone_path.clone(), cb);
+    assert_eq!(gone_path.strong_count(), 2);
+    assert!(rt.pointer.take_hover_gone("root/other").is_none());
+    let taken = rt.pointer.take_hover_gone("root/gone");
+    assert!(taken.is_some());
+    assert_eq!(gone_path.strong_count(), 1);
+    assert_eq!(gone_path.as_str().as_ptr(), gone_ptr);
+
+    struct PruneState {
+        mounted: bool,
+        changes: Vec<bool>,
+    }
+
+    fn prune_view(s: &PruneState, _: &mut Cx<PruneState>) -> El {
+        let mut root = col().w_full().h_full();
+        if s.mounted {
+            root = root.child(
+                el().key("gone")
+                    .absolute(10.0, 10.0)
+                    .size(80.0, 40.0)
+                    .on_hover_change(|st: &mut PruneState, inside, _| st.changes.push(inside)),
+            );
+        }
+        root
+    }
+
+    let mut prune_rt = Runtime::new(
+        PruneState { mounted: true, changes: Vec::new() },
+        prune_view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    prune_rt.frame(0.0);
+    prune_rt.pointer_move(25.0, 25.0);
+    prune_rt.frame(1.0 / 60.0);
+    assert_eq!(prune_rt.state.changes, [true]);
+    prune_rt.update(|s, _| s.mounted = false);
+    prune_rt.frame(2.0 / 60.0);
+    prune_rt.frame(3.0 / 60.0);
+    assert_eq!(prune_rt.state.changes, [true, false]);
+
+    // 3. `AppDragAction::{Start, Drop, End}` carry the source node's shared `NodePath`.
+    let _g = Guard::acquire();
+    let mut drag_rt = Runtime::new(
+        DualApp::dual(),
+        dual_view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    drag_rt.frame(0.0);
+    let doc_ptr = node_path_ptr(&drag_rt, "doc");
+    drag_rt.pointer_down(25.0, 25.0);
+    drag_rt.pointer_move(120.0, 30.0);
+    assert!(drag_rt.frame.queue.iter().any(|a| matches!(
+        a,
+        Action::AppDrag(ev) if matches!(
+            &**ev,
+            AppDragAction::Start { path, .. } if path.as_str().as_ptr() == doc_ptr
+        )
+    )));
+    drag_rt.frame(1.0 / 60.0);
+    drag_rt.pointer_up(120.0, 30.0);
+    assert!(drag_rt.frame.queue.iter().any(|a| matches!(
+        a,
+        Action::AppDrag(ev) if matches!(
+            &**ev,
+            AppDragAction::Drop { source_path, .. } if source_path.as_str().as_ptr() == doc_ptr
+        )
+    )));
+    drag_rt.frame(2.0 / 60.0);
+    assert_eq!(drag_rt.state.drops, [7]);
+    assert_eq!(drag_rt.state.payload_ends, [PayloadDragOutcome::Dropped]);
+
+    let doc_ptr = node_path_ptr(&drag_rt, "doc");
+    drag_rt.pointer_down(25.0, 25.0);
+    drag_rt.pointer_move(120.0, 30.0);
+    drag_rt.frame(3.0 / 60.0);
+    assert!(drag_rt.core_mut().cancel_app_drag_with(true));
+    assert!(drag_rt.frame.queue.iter().any(|a| matches!(
+        a,
+        Action::AppDrag(ev) if matches!(
+            &**ev,
+            AppDragAction::End { path, outcome: PayloadDragOutcome::Escaped }
+                if path.as_str().as_ptr() == doc_ptr
+        )
+    )));
+    drag_rt.pointer_up(120.0, 30.0);
+    drag_rt.frame(4.0 / 60.0);
+    assert_eq!(
+        drag_rt.state.payload_ends,
+        [PayloadDragOutcome::Dropped, PayloadDragOutcome::Escaped]
+    );
+}

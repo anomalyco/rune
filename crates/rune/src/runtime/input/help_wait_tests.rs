@@ -784,3 +784,160 @@ fn help_target_ref_shares_node_path_and_native_regions_reuse_capacity() {
     assert_eq!(native.core().pointer.help.regions.capacity(), cap);
     assert_eq!(native.core().pointer.help.regions.as_ptr(), buf_ptr);
 }
+
+#[test]
+fn tooltip_fade_and_unoccluded_reuse_buffers_and_match_pose() {
+    fn tip_view(label: &String, cx: &mut Cx<String>) -> El {
+        cx.help_look(HelpLook::system(true).delay(0.5).fade(0.12, 0.2, 0.96));
+        col()
+            .size(200.0, 100.0)
+            .child(el().key("btn").size(100.0, 40.0).help(label.clone()))
+    }
+
+    let mut rt = Runtime::new(
+        String::from("Longer tooltip label"),
+        tip_view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.pointer_move(20.0, 20.0);
+    rt.frame(0.01);
+    rt.frame(0.5);
+    let (drawn_ptr, drawn_cap) = {
+        let d = rt.core().pointer.help.drawn.as_ref().expect("drawn");
+        (d.text.as_ptr(), d.text.capacity())
+    };
+    let (tip_ptr, tip_cap) = {
+        let (t, _) = rt.core().pointer.help.tip.as_ref().expect("tip");
+        (t.as_ptr(), t.capacity())
+    };
+    assert!(drawn_cap >= "Longer tooltip label".len());
+    assert!(tip_cap >= "Longer tooltip label".len());
+
+    // Fade-in frames with unchanged text reuse both `Drawn::text` and `tip` allocations.
+    for _ in 0..3 {
+        rt.frame(1.0 / 120.0);
+        let d = rt.core().pointer.help.drawn.as_ref().expect("drawn");
+        let (t, _) = rt.core().pointer.help.tip.as_ref().expect("tip");
+        assert_eq!(
+            (d.text.as_str(), d.text.as_ptr(), d.text.capacity()),
+            ("Longer tooltip label", drawn_ptr, drawn_cap)
+        );
+        assert_eq!(
+            (t.as_str(), t.as_ptr(), t.capacity()),
+            ("Longer tooltip label", tip_ptr, tip_cap)
+        );
+    }
+
+    // `draw_tooltip_pose` matches `draw_tooltip` with overridden alpha and scale without cloning.
+    let sample = rt.core().pointer.help.drawn.clone().expect("drawn");
+    let mut pose_rt = Runtime::new(
+        String::from("Pose"),
+        tip_view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    pose_rt.frame(0.0);
+    let start_a = pose_rt.instances.len();
+    let box_pose = pose_rt.core_mut().draw_tooltip_pose(&sample, 0.45, 0.97);
+    let inst_pose = pose_rt.core_mut().instances.split_off(start_a);
+    let start_b = pose_rt.instances.len();
+    let box_direct = pose_rt.core_mut().draw_tooltip(&super::Drawn {
+        alpha: 0.45,
+        scale: 0.97,
+        ..sample
+    });
+    let inst_direct = pose_rt.core_mut().instances.split_off(start_b);
+    assert_eq!(box_pose, box_direct);
+    assert!(!inst_pose.is_empty());
+    assert_eq!(inst_pose.len(), inst_direct.len());
+    assert!(
+        inst_pose
+            .iter()
+            .zip(&inst_direct)
+            .all(|(a, b)| a.rect == b.rect && a.fill == b.fill && a.border == b.border)
+    );
+
+    // Updating the open tooltip to shorter text keeps the backing allocations and capacity.
+    rt.update(|label, _| *label = "Short".into());
+    rt.frame(1.0 / 120.0);
+    let d = rt.core().pointer.help.drawn.as_ref().expect("drawn");
+    let (t, _) = rt.core().pointer.help.tip.as_ref().expect("tip");
+    assert_eq!(
+        (d.text.as_str(), d.text.as_ptr(), d.text.capacity()),
+        ("Short", drawn_ptr, drawn_cap)
+    );
+    assert_eq!(
+        (t.as_str(), t.as_ptr(), t.capacity()),
+        ("Short", tip_ptr, tip_cap)
+    );
+
+    // Fade-out keeps `leaving`'s `Drawn` buffer and base pose intact across frames.
+    rt.core_mut().dismiss_help();
+    let (leave_ptr, leave_alpha, leave_scale) = {
+        let (d, _) = rt.core().pointer.help.leaving.as_ref().expect("leaving");
+        (d.text.as_ptr(), d.alpha, d.scale)
+    };
+    assert_eq!(leave_ptr, drawn_ptr);
+    assert!(rt.help_tooltip().is_none());
+    rt.frame(0.05);
+    let (d, _) = rt.core().pointer.help.leaving.as_ref().expect("still leaving");
+    assert_eq!(
+        (d.text.as_ptr(), d.alpha, d.scale),
+        (leave_ptr, leave_alpha, leave_scale)
+    );
+    assert!(rt.help_tooltip().is_none());
+    assert!(rt.core().pointer.help.drawn.is_none());
+
+    // Native `update_help` handles single-rect keycap strings and spills past 8 unoccluded rects.
+    fn native_grid_view(split: &bool, _: &mut Cx<bool>) -> El {
+        let label = if *split {
+            "Grid".to_owned()
+        } else {
+            format!("Save{}S", crate::el::HELP_KEY)
+        };
+        let mut root = el().w_full().h_full().child(
+            el().key("box")
+                .size(100.0, 100.0)
+                .pin(Some(0.0), Some(0.0), None, None)
+                .help(label),
+        );
+        if *split {
+            for (key, x, y, w, h) in [
+                ("h1", 0.0, 20.0, 100.0, 10.0),
+                ("h2", 0.0, 60.0, 100.0, 10.0),
+                ("v1", 20.0, 0.0, 10.0, 100.0),
+                ("v2", 60.0, 0.0, 10.0, 100.0),
+            ] {
+                root = root.child(
+                    el().key(key)
+                        .size(w, h)
+                        .pin(Some(x), Some(y), None, None)
+                        .on_press(|_: &mut bool| {}),
+                );
+            }
+        }
+        root
+    }
+
+    let mut native = Runtime::new(false, native_grid_view, (200.0, 200.0), Env::new(true, 1.0));
+    native.pointer.help.native = true;
+    native.frame(0.0);
+    assert_eq!(native.help_regions().len(), 1);
+    assert_eq!(
+        native.help_regions()[0],
+        ([0.0, 0.0, 100.0, 100.0], String::from("Save S"))
+    );
+
+    native.update(|split, _| *split = true);
+    native.frame(0.016);
+    assert_eq!(native.help_regions().len(), 9);
+    assert!(native.help_regions().iter().all(|(_, text)| text == "Grid"));
+    let area: f32 = native
+        .help_regions()
+        .iter()
+        .map(|(r, _)| (r[2] - r[0]) * (r[3] - r[1]))
+        .sum();
+    assert_eq!(area, 6400.0);
+}

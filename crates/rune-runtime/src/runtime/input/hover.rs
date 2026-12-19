@@ -7,7 +7,7 @@ use super::*;
 #[doc(hidden)] pub mod hold;
 #[doc(hidden)] pub mod interaction;
 #[doc(hidden)] pub use hold::{HoverHold, TextHoverState};
-use hold::{Within, set_opt_path, sync_within_paths};
+use hold::{Within, sync_within_paths};
 
 /// `inner` is `outer` or inside it.
 #[doc(hidden)] pub fn holds(outer: &str, inner: &str) -> bool {
@@ -193,9 +193,9 @@ impl RuntimeCore {
     fn apply_hovered(&mut self, mut hovered: Option<usize>, held: bool) -> bool {
         // What's hovered stays; what left the tree, turned inert, or scrolled off by hand lets go now.
         if held { hovered = self.pointer.hovered.as_deref().and_then(|p| self.held_stays(p, hovered)); }
-        let next = hovered.map(|i| self.tree.nodes[i].path.as_str());
-        if next == self.pointer.hovered.as_deref() { return false; }
-        set_opt_path(&mut self.pointer.hovered, next);
+        let next = hovered.map(|i| &self.tree.nodes[i].path);
+        if next == self.pointer.hovered.as_ref() { return false; }
+        self.pointer.hovered = next.cloned();
         self.pointer.hover_dirty = true;
         if let Some(i) = hovered && self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_hover.is_some()) {
             self.frame.queue.push(Action::Hover(self.tree.nodes[i].path.clone()));

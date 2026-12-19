@@ -166,7 +166,7 @@ impl capture::PointerState {
         let shown = self.hover_delays.forget(&n.path);
         let heard = if n.handlers.hover_delay == [0.0; 2] { inside } else { shown };
         let Some(f) = n.handlers.on_hover_change.clone().filter(|_| heard) else { return false };
-        self.push_hover_gone(n.path.to_string(), f);
+        self.push_hover_gone(n.path.clone(), f);
         true
     }
 
