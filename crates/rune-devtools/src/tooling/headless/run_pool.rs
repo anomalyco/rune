@@ -680,7 +680,7 @@ thread_local! {
             Ok((gpu_state, srgb_blend, dims)) => {
                 if let Some(cap) = pool.capture {
                     let rt = pool.windows[cap].app.rt_mut();
-                    rt.set_renderer_kind(crate::RendererKind::Gpu);
+                    gpu_state.publish_runtime_adapter(rt);
                     rt.set_srgb_blend(srgb_blend);
                     gpu_state.renderer.attach_text(&mut rt.text.atlas);
                 }

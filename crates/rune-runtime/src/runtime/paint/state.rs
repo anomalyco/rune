@@ -75,6 +75,9 @@ use super::*;
     #[doc(hidden)] pub video_decode_ms: f64,
     /// A visible `El::shader` opted into the runtime clock: keep drawing frames.
     #[doc(hidden)] pub shader_clocks_active: bool,
+    /// A paint-only setting (such as resolved `BlurPolicy`) flipped without dirtying the view;
+    /// keeps `stale()` true and blocks `PoseOnly` until the next paint pass begins.
+    #[doc(hidden)] pub repaint_pending: bool,
     /// Custom `El::shader` passes emitted for this frame's `instances`.
     #[doc(hidden)] pub element_shaders: Vec<crate::render::ElementShaderDraw>,
     /// Linear-gradient alpha masks emitted for this frame's `instances`.
@@ -331,6 +334,7 @@ impl PaintState {
             videos_active: false,
             video_decode_ms: 0.0,
             shader_clocks_active: false,
+            repaint_pending: false,
             element_shaders: Vec::new(),
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),

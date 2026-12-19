@@ -213,6 +213,11 @@ impl RetainedRegistry {
     }
 
     #[inline]
+    #[doc(hidden)] pub fn blur_allowed_read(&self) -> bool {
+        retained_region_used() && self.region_reads.blur_allowed
+    }
+
+    #[inline]
     #[doc(hidden)] pub fn wall_wake(&self) -> Option<i128> {
         if !retained_region_used() { return None; }
         self.region_reads.wall_wake

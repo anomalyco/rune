@@ -6,6 +6,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rune_core::{AdapterInfo, Backend, DeviceType};
 
@@ -14,8 +15,8 @@ use crate::app::shared_runtime::window_parts::shared_window_parts;
 use crate::render::{KIND_BACKDROP_BLUR, KIND_LAYER, KIND_RECT};
 use crate::{
     App, AppSpec, BlurPolicy, Color, Cx, El, ElementInfo, Env, Live, RenderTier, RendererKind,
-    Runtime, ScrollFade, ScrollSpec, SharedWindowSpec, Transition, WindowOptions, col, el, memo,
-    region, text,
+    RetainedRegion, Runtime, ScrollFade, ScrollSpec, SharedWindowSpec, Transition, WindowOptions,
+    col, el, memo, region, text,
 };
 
 fn adapter(device_type: DeviceType, backend: Backend) -> Arc<AdapterInfo> {
@@ -235,7 +236,8 @@ fn cx_blur_allowed_tracks_only_reading_views_memos_and_regions() {
         }
     }
 
-    // 1. A view that never reads cx.blur_allowed() does not rebuild when policy changes.
+    // 1. A view that never reads cx.blur_allowed() does not rebuild when policy changes,
+    //    but flipping blur_allowed still marks stale, requests a redraw wake, and repaints.
     struct Unread {
         views: Cell<u32>,
     }
@@ -251,17 +253,96 @@ fn cx_blur_allowed_tracks_only_reading_views_memos_and_regions() {
         Env::default(),
     );
     unread.frame(0.0);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    unread.set_live_waker(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::Relaxed);
+    }));
     assert_eq!(unread.state.views.get(), 1);
     assert!(has_backdrop_blur(&unread));
+    assert!(!unread.stale());
     assert!(!unread.set_blur_policy(BlurPolicy::Always));
+    assert!(!unread.stale());
+    assert_eq!(wakes.load(Ordering::Relaxed), 0);
     assert!(unread.set_blur_policy(BlurPolicy::Disabled));
     assert!(!unread.needs_commit());
+    assert!(unread.stale(), "unread policy flip must mark runtime stale for redraw");
+    assert!(unread.live_pending(), "unread policy flip must latch a live wake");
+    assert_eq!(wakes.load(Ordering::Relaxed), 1, "unread policy flip must request redraw");
     unread.frame(1.0 / 60.0);
+    assert!(!unread.stale(), "stale must clear after repaint");
     assert_eq!(unread.state.views.get(), 1, "unread view must not rebuild");
     assert!(
         !has_backdrop_blur(&unread),
         "paint pass must still drop backdrop_blur"
     );
+
+    if crate::present::PresentBridge::ENABLED {
+        use crate::present::{
+            PopulatedRange, PoseFastPathEffect, PresentBridge, RetainedLayerId, RetainedLayerSpec,
+            ScrollConfig,
+        };
+        let mut pose_rt = Runtime::new(
+            (),
+            |_: &(), _| {
+                let rows = (0..10).map(|i| {
+                    el().key(format!("row-{i}"))
+                        .size(200.0, 36.0)
+                        .fill(Color::WHITE)
+                });
+                let spec = RetainedLayerSpec::new(RetainedLayerId(1)).with_scroll(
+                    ScrollConfig::vertical(PopulatedRange::vertical(0.0, 420.0), 0.0),
+                );
+                el().w_full().h_full().child(
+                    col().key("scroller")
+                        .absolute(20.0, 40.0)
+                        .size(200.0, 160.0)
+                        .scroll(ScrollSpec::default())
+                        .gap(4.0)
+                        .children(rows)
+                        .retained_layer(spec),
+                )
+            },
+            (320.0, 240.0),
+            Env::new(true, 1.0),
+        );
+        pose_rt.frame(0.0);
+        let frame = pose_rt.present_latest_frame().expect("latest presented frame");
+        let (armed, _) = pose_rt
+            .core()
+            .paint
+            .present
+            .as_deref()
+            .expect("present bridge")
+            .plan_arm_single_layer(&frame, [320, 240], 1, 1)
+            .expect("retained scroll layer must be pose-armable");
+        assert_eq!(
+            pose_rt
+                .core_mut()
+                .paint
+                .present
+                .as_deref_mut()
+                .expect("present bridge")
+                .commit_armed_pose(armed),
+            PoseFastPathEffect::None,
+        );
+        assert!(pose_rt.set_blur_policy(BlurPolicy::Disabled));
+        assert!(!pose_rt.needs_commit());
+        assert!(pose_rt.stale());
+        assert!(
+            pose_rt
+                .core()
+                .paint
+                .present
+                .as_deref()
+                .and_then(PresentBridge::armed_pose_layer)
+                .is_none(),
+            "unread policy flip must disarm armed PoseOnly layer",
+        );
+        assert!(pose_rt.core().can_pose_only_frame().is_err());
+        pose_rt.frame(1.0 / 60.0);
+        assert!(!pose_rt.stale());
+    }
 
     // 2. Reading views, memos, and regions rebuild only when resolved blur_allowed flips.
     struct Tracked {
@@ -311,10 +392,11 @@ fn cx_blur_allowed_tracks_only_reading_views_memos_and_regions() {
     );
     assert!(rt.find("r-on").is_some());
 
-    // Switching Always -> Auto on default Gpu/None keeps blur_allowed == true: no rebuild.
+    // Switching Always -> Auto on default Gpu/None keeps blur_allowed == true: no rebuild or redraw.
     assert!(rt.set_blur_policy(BlurPolicy::Auto));
     assert!(rt.blur_allowed());
     assert!(!rt.needs_commit());
+    assert!(!rt.stale());
     rt.frame(1.0 / 60.0);
     assert_eq!(
         (memo_builds.get(), static_builds.get(), region_builds.get()),
@@ -385,13 +467,13 @@ fn disabled_blur_policy_skips_blur_passes_and_preserves_fill_border_and_opacity(
         live_blur: Live<f32>,
         show_badge: bool,
     }
-    let fill = Color {
+    const FILL: Color = Color {
         r: 0.2,
         g: 0.4,
         b: 0.8,
         a: 0.9,
     };
-    let border = Color {
+    const BORDER: Color = Color {
         r: 1.0,
         g: 1.0,
         b: 1.0,
@@ -402,20 +484,20 @@ fn disabled_blur_policy_skips_blur_passes_and_preserves_fill_border_and_opacity(
             live_blur: Live::new(5.0),
             show_badge: false,
         },
-        move |s: &State, _| {
+        |s: &State, _| {
             let list = col()
                 .key("list")
                 .size(160.0, 100.0)
                 .scroll(ScrollSpec::default())
                 .scroll_fade(ScrollFade::strength(24.0).blur(6.0))
-                .children((0..12).map(|i| el().key(format!("r-{i}")).w_full().h(30.0).fill(fill)));
+                .children((0..12).map(|i| el().key(format!("r-{i}")).w_full().h(30.0).fill(FILL)));
             let mut root = col()
                 .size(200.0, 260.0)
                 .child(
                     el().key("glass")
                         .size(80.0, 40.0)
-                        .fill(fill)
-                        .border(2.0, border)
+                        .fill(FILL)
+                        .border(2.0, BORDER)
                         .opacity(0.7)
                         .backdrop_blur(10.0)
                         .blur(6.0)
@@ -424,15 +506,23 @@ fn disabled_blur_policy_skips_blur_passes_and_preserves_fill_border_and_opacity(
                 .child(
                     el().key("live")
                         .size(40.0, 40.0)
-                        .fill(fill)
+                        .fill(FILL)
                         .live_blur(&s.live_blur),
+                )
+                .child(
+                    col().key("clipped")
+                        .size(40.0, 20.0)
+                        .clip_rounded(6.0)
+                        .blur(6.0)
+                        .fill(FILL)
+                        .child(el().key("overflow").size(80.0, 40.0).fill(Color::WHITE)),
                 )
                 .child(list);
             if s.show_badge {
                 root = root.child(
                     el().key("badge")
                         .size(40.0, 20.0)
-                        .fill(fill)
+                        .fill(FILL)
                         .transition(Transition::blur_replace()),
                 );
             }
@@ -458,6 +548,8 @@ fn disabled_blur_policy_skips_blur_passes_and_preserves_fill_border_and_opacity(
     let glass_on = info(&els_on, "glass");
     assert!(glass_on.backdrop_blur > 0.0);
     assert!(glass_on.blur > 0.0);
+    assert!(info(&els_on, "clipped").clips);
+    assert!(info(&els_on, "list").clips);
 
     // Disabled strips every blur pass while keeping fills, border, opacity, and elements intact.
     rt.set_blur_policy(BlurPolicy::Disabled);
@@ -483,13 +575,222 @@ fn disabled_blur_policy_skips_blur_passes_and_preserves_fill_border_and_opacity(
     assert_eq!(glass_off.backdrop_blur, 0.0);
     assert_eq!(glass_off.blur, 0.0);
     assert!((glass_off.opacity - 0.7).abs() < 1e-4, "opacity preserved");
-    assert_eq!(glass_off.border_color, Some(border), "border preserved");
-    assert_eq!(glass_off.fill, fill, "fill preserved");
+    assert_eq!(glass_off.border_color, Some(BORDER), "border preserved");
+    assert_eq!(glass_off.fill, FILL, "fill preserved");
     assert_eq!(info(&els_off, "live").blur, 0.0);
+    assert!(info(&els_off, "clipped").clips, "rounded clip preserved");
+    assert_eq!(info(&els_off, "clipped").blur, 0.0);
+    assert_eq!(
+        info(&els_off, "overflow").visible,
+        info(&els_on, "overflow").visible,
+        "clipped child visible rect preserved",
+    );
+    assert!(
+        info(&els_off, "overflow").visible[2] <= 40.0 + 1e-3,
+        "overflow stays clipped to parent width",
+    );
+    assert!(info(&els_off, "list").clips, "scroll clip preserved");
+    assert_eq!(
+        info(&els_off, "list").visible,
+        info(&els_on, "list").visible,
+        "scroll viewport visible rect preserved",
+    );
+
+    // Blur transitions complete exit and re-entry cleanly under Disabled with zero blur.
+    rt.update(|s, tx| {
+        s.show_badge = false;
+        tx.animated();
+    });
+    for _ in 0..180 {
+        rt.frame(1.0 / 60.0);
+        assert_eq!(max_layer_blur(&rt), 0.0);
+    }
+    assert!(
+        rt.elements().iter().all(|e| e.key.as_deref() != Some("badge")),
+        "exiting blur_replace badge must complete and unmount under Disabled",
+    );
+    rt.update(|s, tx| {
+        s.show_badge = true;
+        tx.animated();
+    });
+    for _ in 0..180 {
+        rt.frame(1.0 / 60.0);
+        assert_eq!(max_layer_blur(&rt), 0.0);
+    }
+    let els_entered = rt.elements();
+    let badge_entered = info(&els_entered, "badge");
+    assert!(!badge_entered.exiting);
+    assert!(
+        (badge_entered.opacity - 1.0).abs() < 1e-3,
+        "entering blur_replace badge must finish fading in",
+    );
+    assert_eq!(badge_entered.blur, 0.0);
 
     // Re-enabling Always restores blur passes.
     rt.set_blur_policy(BlurPolicy::Always);
     rt.frame(1.0 / 60.0);
     assert!(has_backdrop_blur(&rt), "Always restores backdrop_blur");
     assert!(max_layer_blur(&rt) > 0.0, "Always restores layer blur");
+}
+
+#[test]
+fn blur_allowed_read_tracks_retained_regions_across_splices_and_unmount() {
+    struct S {
+        region_a: RetainedRegion,
+        region_b: RetainedRegion,
+        mount_a: bool,
+        a_read: bool,
+        phase: u32,
+        views: Cell<u32>,
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            region_a: RetainedRegion::new(),
+            region_b: RetainedRegion::new(),
+            mount_a: true,
+            a_read: false,
+            phase: 0,
+            views: Cell::new(0),
+        },
+        |s: &S, _cx: &mut Cx<S>| {
+            s.views.set(s.views.get() + 1);
+            let mut root = col().key("root").w_full().h_full();
+            if s.mount_a {
+                let panel_a = s
+                    .region_a
+                    .view("panel-a", |s: &S, cx: &mut Cx<S>| {
+                        let body = if s.a_read {
+                            memo("ret-a-bp", 0u8, || {
+                                text(if cx.blur_allowed() { "a-on" } else { "a-off" }).key("a-lbl")
+                            })
+                        } else {
+                            text(format!("a-p{}", s.phase)).key("a-lbl")
+                        };
+                        el().key("panel-a-body").w_full().h_full().child(body)
+                    })
+                    .size(160.0, 40.0);
+                root = root.child(panel_a);
+            }
+            let panel_b = s
+                .region_b
+                .view("panel-b", |s: &S, _cx: &mut Cx<S>| {
+                    el().key("panel-b-body")
+                        .w_full()
+                        .h_full()
+                        .child(text(format!("b-p{}", s.phase)).key("b-lbl"))
+                })
+                .size(160.0, 40.0);
+            root.child(panel_b)
+        },
+        (200.0, 120.0),
+        Env::default(),
+    );
+
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1);
+    assert!(!rt.core().blur_allowed_read());
+
+    // Retained splice in region_a reading cx.blur_allowed() inside a memo latches.
+    rt.update_retained(|s, tx| {
+        s.a_read = true;
+        s.phase = 1;
+        tx.instant();
+        s.region_a.invalidate();
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1, "must take CommitKind::Retained");
+    assert_eq!(rt.retained_stats().splices, 1);
+    assert!(rt.core().blur_allowed_read());
+
+    // Unrelated splice in region_b keeps region_a's subscription.
+    rt.update_retained(|s, tx| {
+        s.phase = 2;
+        tx.instant();
+        s.region_b.invalidate();
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1);
+    assert_eq!(rt.retained_stats().splices, 2);
+    assert!(rt.core().blur_allowed_read(), "unrelated retained splice must keep latch");
+
+    // Re-splicing region_a while its memo is reused preserves the subscription.
+    rt.update_retained(|s, tx| {
+        s.phase = 3;
+        tx.instant();
+        s.region_a.invalidate();
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1);
+    assert_eq!(rt.retained_stats().splices, 3);
+    assert!(rt.core().blur_allowed_read());
+
+    // Removing the last reader in region_a clears the subscription cleanly on CommitKind::Retained.
+    rt.update_retained(|s, tx| {
+        s.a_read = false;
+        s.phase = 4;
+        tx.instant();
+        s.region_a.invalidate();
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1);
+    assert_eq!(rt.retained_stats().splices, 4);
+    assert!(!rt.core().blur_allowed_read());
+
+    // Policy flip after removing the last reader requests repaint without rebuilding the view.
+    assert!(rt.set_blur_policy(BlurPolicy::Disabled));
+    assert!(!rt.needs_commit());
+    assert!(rt.stale());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.views.get(), 1);
+    assert!(rt.set_blur_policy(BlurPolicy::Always));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.views.get(), 1);
+
+    // Simultaneous splice of region_a (reading) and region_b (not reading) must not leak into region_b.
+    rt.update_retained(|s, tx| {
+        s.a_read = true;
+        s.phase = 5;
+        tx.instant();
+        s.region_a.invalidate();
+        s.region_b.invalidate();
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1);
+    assert!(rt.core().blur_allowed_read());
+
+    rt.update_retained(|s, tx| {
+        s.a_read = false;
+        s.phase = 6;
+        tx.instant();
+        s.region_a.invalidate();
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1);
+    assert!(
+        !rt.core().blur_allowed_read(),
+        "sibling retained region must not inherit blur_allowed_read during multi-region splice",
+    );
+
+    // While region_a reads, a policy flip marks needs_commit and updates the memoized region.
+    rt.update_retained(|s, tx| {
+        s.a_read = true;
+        s.phase = 7;
+        tx.instant();
+        s.region_a.invalidate();
+    });
+    rt.frame(0.0);
+    assert!(rt.core().blur_allowed_read());
+    assert!(rt.set_blur_policy(BlurPolicy::Disabled));
+    assert!(rt.needs_commit());
+    assert!(rt.stale());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().blur_allowed_read());
+    let els_after = rt.elements();
+    assert_eq!(info(&els_after, "a-lbl").text.as_deref(), Some("a-off"));
+
+    // Unmounting region_a while it reads releases on the outer rebuild.
+    rt.update(|s, _| s.mount_a = false);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().blur_allowed_read());
 }

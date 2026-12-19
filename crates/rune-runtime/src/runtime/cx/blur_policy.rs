@@ -104,12 +104,22 @@ impl RuntimeCore {
         self.host.blur_allowed()
     }
 
+    /// Whether the last committed view, a reused `memo` / `region`, or a mounted retained region
+    /// read [`Cx::blur_allowed`](crate::Cx::blur_allowed).
+    #[inline]
+    #[doc(hidden)]
+    pub fn blur_allowed_read(&self) -> bool {
+        self.host.blur_allowed_read || self.commit.retained.blur_allowed_read()
+    }
+
     /// Updates the window-scoped [`BlurPolicy`], returning `true` when the stored policy changed.
     ///
     /// When the resolved [`Self::blur_allowed`] value flips, retained paint and idle-build caches
-    /// are invalidated so the next frame repaints cleanly; the view is only marked dirty for
-    /// rebuild when the last committed view (or a reused `memo` / `region`) read
-    /// [`Cx::blur_allowed`](crate::Cx::blur_allowed).
+    /// are invalidated, any armed `PoseOnly` presentation is disarmed, the runtime is marked stale,
+    /// and a redraw wake is requested (once a first frame has committed) so the next frame repaints
+    /// cleanly even when no view read [`Cx::blur_allowed`](crate::Cx::blur_allowed). The view is
+    /// only marked dirty for rebuild when the last committed view (or a reused `memo` / `region`
+    /// or mounted retained region) read [`Cx::blur_allowed`](crate::Cx::blur_allowed).
     #[inline]
     pub fn set_blur_policy(&mut self, policy: BlurPolicy) -> bool {
         if self.host.blur_policy == policy {
@@ -118,8 +128,15 @@ impl RuntimeCore {
         self.host.blur_policy = policy;
         if self.host.sync_blur_allowed() {
             hooks::paint::invalidate_keep_and_idle(&mut self.paint, true);
-            if self.host.blur_allowed_read {
+            self.paint.repaint_pending = true;
+            self.invalidate_armed_pose_from_host(
+                crate::present::PoseRejectReason::CompositorOrEffectPass,
+            );
+            if self.blur_allowed_read() {
                 self.commit.dirty = true;
+            }
+            if self.commit.commits > 0 {
+                self.live_wake().notify();
             }
         }
         true
