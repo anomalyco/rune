@@ -7,7 +7,7 @@ use std::time::Duration;
 use rune::{Color, Curve, Direction, Easing, El, LayoutHandler, StateAccess, Transition, Tx, col, el, memo, row};
 use rune_headless::split_drag::DragDirection;
 
-use super::pane::{PaneMotion, PaneState, Peek, SidebarPeek};
+use super::pane::{PaneMotion, PaneState, SidebarPeek};
 use super::toolbar::{Toolbar, toolbar_height};
 use crate::{ControlSize, IconButton, IconButtonVariant, Kit};
 
@@ -544,7 +544,6 @@ impl SplitView {
             let s = p.state;
             let open = sidebar_open;
             let shown = peek.is_some() && !open && s.is_peeking();
-            let floating = peek.is_some() && s.peek_phase_for(open) != Peek::None;
             if toggle {
                 let label = if open {
                     t.hide_label.unwrap_or(DEFAULT_HIDE_SIDEBAR)
@@ -593,9 +592,6 @@ impl SplitView {
                     } else {
                         bind_peek_hover(b, Rc::clone(&p.access), pk.toggle_delay, Duration::ZERO, PeekHover::Open(PaneState::PEEK_TOGGLE))
                     };
-                }
-                if floating {
-                    b = b.raise();
                 }
                 overlay = Some(b);
             }
@@ -737,7 +733,7 @@ impl SplitView {
         if let Some(s) = sidebar {
             split = split.child(s);
         }
-        let mut root = el().key(shell_key).w_full().h_full().child(split.child(main)).children(zones);
+        let mut root = el().key(shell_key).w_full().h_full().child(split.child(main).children(zones));
         if let Some(bg) = bg {
             root = root.fill(bg);
         }
@@ -783,176 +779,5 @@ const GRIP_STEP: f32 = 8.0;
 const GRIP_COARSE_STEP: f32 = GRIP_STEP * 4.0;
 
 #[cfg(test)]
-mod tests {
-    use super::{Direction, DragDirection, grip_direction};
-
-    #[test]
-    fn grip_direction_flips_horizontal_direction_only_in_rtl() {
-        // Leading sidebar grip: widens rightward in LTR, leftward in RTL.
-        assert_eq!(grip_direction(true, Direction::Ltr), DragDirection::Forward);
-        assert_eq!(grip_direction(true, Direction::Auto), DragDirection::Forward);
-        assert_eq!(grip_direction(true, Direction::Rtl), DragDirection::Reversed);
-        // Trailing inspector grip: widens leftward in LTR, rightward in RTL.
-        assert_eq!(grip_direction(false, Direction::Ltr), DragDirection::Reversed);
-        assert_eq!(grip_direction(false, Direction::Auto), DragDirection::Reversed);
-        assert_eq!(grip_direction(false, Direction::Rtl), DragDirection::Forward);
-    }
-
-    fn probe_drag<S: 'static>(rt: &mut rune::Runtime<S>, x: f32, y: f32) -> Option<rune::TitlebarAction> {
-        rt.pointer_move(x, y);
-        rt.pointer_down(x, y);
-        let mut action = rt.take_titlebar_action();
-        if action.is_none() {
-            rt.pointer_move(x + 10.0, y);
-            action = rt.take_titlebar_action();
-        }
-        rt.pointer_up(x, y);
-        rt.frame(1.0);
-        action
-    }
-
-    #[test]
-    fn split_view_page_and_toolbar_window_drag_opt_out_and_propagation() {
-        use rune::{Cx, Env, Runtime, TitlebarAction, col, el};
-        use super::{Page, PaneState, SplitView, Toolbar};
-        use crate::Kit;
-
-        struct S {
-            sidebar: PaneState,
-            split_drag: Option<bool>,
-            toolbar_drag: Option<bool>,
-            with_toolbar: bool,
-            with_titlebar: bool,
-            drag_first: bool,
-        }
-        fn view(s: &S, _: &mut Cx<S>) -> rune::El {
-            let k = Kit::neutral(true);
-            let mut split = SplitView::new(col().key("body").w_full().h_full())
-                .sidebar(&s.sidebar, |s: &mut S| &mut s.sidebar, col().key("side"))
-                .titlebar(s.with_titlebar)
-                .toolbar_in_panel()
-                .frame_inset(10.0)
-                .reduced_motion(true);
-            let build_tb = || {
-                let tb = Toolbar::new().title("Docs");
-                match s.toolbar_drag {
-                    Some(on) => tb.window_drag(on),
-                    None => tb,
-                }
-            };
-            if s.drag_first {
-                if let Some(on) = s.split_drag { split = split.window_drag(on); }
-                if s.with_toolbar { split = split.toolbar(build_tb()); }
-            } else {
-                if s.with_toolbar { split = split.toolbar(build_tb()); }
-                if let Some(on) = s.split_drag { split = split.window_drag(on); }
-            }
-            split.build(&k)
-        }
-
-        let mut rt = Runtime::new(
-            S {
-                sidebar: PaneState::new(240.0),
-                split_drag: None,
-                toolbar_drag: None,
-                with_toolbar: true,
-                with_titlebar: true,
-                drag_first: false,
-            },
-            view,
-            (800.0, 400.0),
-            Env::new(true, 1.0),
-        );
-        rt.set_system_reduced_motion(true);
-        rt.frame(0.0);
-
-        let drag = Some(TitlebarAction::Drag);
-        // Default: sidebar-titlebar, titlebar-strip, and toolbar all drag the window.
-        assert_eq!(probe_drag(&mut rt, 180.0, 24.0), drag, "default sidebar-titlebar drags");
-        assert_eq!(probe_drag(&mut rt, 400.0, 5.0), drag, "default titlebar-strip drags");
-        assert_eq!(probe_drag(&mut rt, 320.0, 34.0), drag, "default toolbar drags");
-
-        // SplitView::window_drag(false) disables all three regardless of builder order.
-        for drag_first in [false, true] {
-            rt.update(|s, tx| {
-                s.split_drag = Some(false);
-                s.toolbar_drag = None;
-                s.with_toolbar = true;
-                s.drag_first = drag_first;
-                tx.instant();
-            });
-            rt.frame(0.0);
-            assert_eq!(probe_drag(&mut rt, 180.0, 24.0), None);
-            assert_eq!(probe_drag(&mut rt, 400.0, 5.0), None);
-            assert_eq!(probe_drag(&mut rt, 320.0, 34.0), None);
-        }
-
-        // Default (omitted) empty toolbar also inherits SplitView::window_drag(false).
-        rt.update(|s, tx| { s.with_toolbar = false; tx.instant(); });
-        rt.frame(0.0);
-        assert_eq!(probe_drag(&mut rt, 180.0, 24.0), None);
-        assert_eq!(probe_drag(&mut rt, 400.0, 5.0), None);
-        assert_eq!(probe_drag(&mut rt, 320.0, 34.0), None);
-
-        // Explicit Toolbar::window_drag(true) overrides SplitView::window_drag(false).
-        rt.update(|s, tx| { s.with_toolbar = true; s.toolbar_drag = Some(true); tx.instant(); });
-        rt.frame(0.0);
-        assert_eq!(probe_drag(&mut rt, 180.0, 24.0), None);
-        assert_eq!(probe_drag(&mut rt, 400.0, 5.0), None);
-        assert_eq!(probe_drag(&mut rt, 320.0, 34.0), drag);
-
-        // Explicit Toolbar::window_drag(false) overrides default draggable SplitView.
-        rt.update(|s, tx| { s.split_drag = None; s.toolbar_drag = Some(false); tx.instant(); });
-        rt.frame(0.0);
-        assert_eq!(probe_drag(&mut rt, 180.0, 24.0), drag);
-        assert_eq!(probe_drag(&mut rt, 400.0, 5.0), drag);
-        assert_eq!(probe_drag(&mut rt, 320.0, 34.0), None);
-
-        // SplitView::titlebar(false).window_drag(false) disables drag on a supplied toolbar too.
-        rt.update(|s, tx| { s.with_titlebar = false; s.split_drag = Some(false); s.toolbar_drag = None; tx.instant(); });
-        rt.frame(0.0);
-        assert_eq!(probe_drag(&mut rt, 320.0, 34.0), None);
-
-        // Page forwards window_drag(false) and preserves explicit Toolbar::window_drag(true).
-        let run_page = |page_drag: Option<bool>, tb_drag: Option<bool>| {
-            let mut prt = Runtime::new(
-                (page_drag, tb_drag),
-                |&(page_drag, tb_drag): &(Option<bool>, Option<bool>), _: &mut Cx<(Option<bool>, Option<bool>)>| {
-                    let k = Kit::neutral(true);
-                    let mut p = Page::new(el().w_full().h_full()).toolbar_in_panel().frame_inset(10.0);
-                    if let Some(on) = page_drag { p = p.window_drag(on); }
-                    if let Some(on) = tb_drag { p = p.toolbar(Toolbar::new().title("Settings").window_drag(on)); }
-                    else { p = p.title("Settings"); }
-                    p.build(&k)
-                },
-                (600.0, 300.0),
-                Env::new(true, 1.0),
-            );
-            prt.frame(0.0);
-            (probe_drag(&mut prt, 120.0, 5.0), probe_drag(&mut prt, 120.0, 34.0))
-        };
-        assert_eq!(run_page(None, None), (drag, drag));
-        assert_eq!(run_page(Some(false), None), (None, None));
-        assert_eq!(run_page(Some(false), Some(true)), (None, drag));
-        assert_eq!(run_page(None, Some(false)), (drag, None));
-
-        // Standalone Toolbar defaults to draggable and honors window_drag(false).
-        let run_tb = |tb_drag: Option<bool>| {
-            let mut trt = Runtime::new(
-                tb_drag,
-                |&tb_drag: &Option<bool>, _: &mut Cx<Option<bool>>| {
-                    let k = Kit::neutral(true);
-                    let tb = Toolbar::new().title("Solo");
-                    col().w_full().child(match tb_drag { Some(on) => tb.window_drag(on), None => tb }.build(&k))
-                },
-                (400.0, 120.0),
-                Env::new(true, 1.0),
-            );
-            trt.frame(0.0);
-            probe_drag(&mut trt, 40.0, 24.0)
-        };
-        assert_eq!(run_tb(None), drag);
-        assert_eq!(run_tb(Some(false)), None);
-        assert_eq!(run_tb(Some(true)), drag);
-    }
-}
+#[path = "split_tests.rs"]
+mod tests;
