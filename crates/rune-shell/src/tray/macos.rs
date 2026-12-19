@@ -506,8 +506,7 @@ impl ButtonTarget {
         if !is_attached {
             return;
         }
-        let _will_open =
-            (!ivars.in_will_open.replace(true)).then_some(ShowingMenuGuard(&ivars.in_will_open));
+        let _will_open = ReconcileGuard::enter(&ivars.in_will_open);
         ivars.attached_open.set(true);
         let (want_attach, model_nodes) = {
             let mut m = ivars.model.lock().unwrap_or_else(|e| e.into_inner());
