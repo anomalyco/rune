@@ -198,6 +198,33 @@ const fn hoist_group(kind: RunKind) -> Option<u8> {
     }
 }
 
+/// Returns `true` when `kinds` contains at least two maximal contiguous `Rect`/`Glyph`
+/// hoist-group runs (so draw-time hoisting could compare or reorder runs).
+#[inline]
+pub fn has_multiple_hoist_runs(kinds: &[RunKind]) -> bool {
+    let Some((&first, rest)) = kinds.split_first() else {
+        return false;
+    };
+    let Some(diff) = rest.iter().position(|&k| k != first) else {
+        return false;
+    };
+    let mut prev = hoist_group(first);
+    let mut runs = u8::from(prev.is_some());
+    for &kind in &rest[diff..] {
+        let g = hoist_group(kind);
+        if g != prev {
+            prev = g;
+            if g.is_some() {
+                runs += 1;
+                if runs > 1 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Conservative expanded device-pixel screen bounds `[x0, y0, x1, y1]` enclosing every pixel that
 /// a `Kind::Rect` or `Kind::Glyph` instance may touch (with [`HOIST_AA_APRON_PX`] on all four
 /// sides), or `None` to fail closed on any non-finite, rotated, slanted, negative-size,

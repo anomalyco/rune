@@ -144,6 +144,7 @@ fn fill_drift_after_outline_release_reports_unavailable_regenerates_clean_and_ca
         true,
         false,
         true,
+        false,
     );
     assert_eq!(text.atlas.outlines.backing(), rune_text::OutlineBacking::Cpu);
 
