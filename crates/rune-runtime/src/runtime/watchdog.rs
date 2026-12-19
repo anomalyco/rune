@@ -148,8 +148,8 @@ pub fn commit_budget_ms() -> Option<f64> {
 /// Bit 0 of `WATCH_GEN` marks an exclusive in-flight update to the shared turn/window slots.
 /// Bit 1 marks a deferred detach requested while a `SlotGuard` held `BUSY_BIT`; the holder clears
 /// shared state and resets `WATCH_GEN` to `0` on drop. Active generation IDs are always non-zero
-/// multiples of `GEN_STEP` (`4, 8, 12, ...`); `TRANSITION_GEN` (`1`) marks an attach or detach
-/// resetting shared state before publishing a generation or `0`.
+/// multiples of `GEN_STEP` (`4, 8, 12, ...`); `TRANSITION_GEN` (`1`) marks an attach resetting
+/// shared state before publishing a generation.
 #[cfg(not(target_arch = "wasm32"))]
 const BUSY_BIT: u64 = 1;
 #[cfg(not(target_arch = "wasm32"))]
@@ -423,6 +423,38 @@ pub fn attach_current_thread() -> Option<u64> {
     Some(gen_id)
 }
 
+/// Completes or marks a detach without waiting for `BUSY_BIT` to clear once the bounded wait
+/// deadline expires, retrying only on concurrent `WATCH_GEN` changes so `gen_id` is never left
+/// active without `DETACH_BIT`.
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn finalize_detach_nonblocking(gen_id: u64) -> bool {
+    let busy = gen_id | BUSY_BIT;
+    let detaching = busy | DETACH_BIT;
+    let mut cur = WATCH_GEN.load(Ordering::Acquire);
+    loop {
+        if (cur & !GEN_FLAGS_MASK) != gen_id {
+            return true;
+        }
+        if cur == detaching {
+            return false;
+        }
+        // `cur` is `gen_id`, `gen_id | DETACH_BIT`, or `gen_id | BUSY_BIT`.
+        // Transition to `detaching` (`gen_id | BUSY_BIT | DETACH_BIT`): if unbusy we own cleanup
+        // now; if busy we defer cleanup to the holder's `SlotGuard::drop`.
+        match WATCH_GEN.compare_exchange(cur, detaching, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) if cur == busy => return false,
+            Ok(_) => {
+                finish_deferred_detach(gen_id);
+                return true;
+            }
+            Err(next) => cur = next,
+        }
+        std::hint::spin_loop();
+    }
+}
+
 /// Clears shared state and releases the global atomic slot if `gen_id` is still active, waiting
 /// up to `timeout` for any in-flight `BUSY_BIT` writer to finish.
 ///
@@ -441,48 +473,32 @@ pub fn detach_generation_within(gen_id: u64, timeout: Duration) -> bool {
     let mut start = None;
     let mut cur = gen_id;
     let detached = loop {
-        if cur == gen_id {
-            match WATCH_GEN.compare_exchange_weak(
-                gen_id,
-                TRANSITION_GEN,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    clear_shared_state();
-                    clear_thread_state_for(gen_id);
-                    WATCH_GEN.store(0, Ordering::SeqCst);
-                    break true;
-                }
-                Err(next) => cur = next,
-            }
-        } else if cur == busy {
-            match WATCH_GEN.compare_exchange_weak(
-                busy,
-                detaching,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    cur = detaching;
-                    continue;
-                }
-                Err(next) => cur = next,
-            }
-        } else if cur == detaching {
+        if (cur & !GEN_FLAGS_MASK) != gen_id {
+            break true;
+        }
+        if cur == detaching {
             if !wait_for_slot(&mut spins, &mut start, timeout) {
-                break false;
+                break finalize_detach_nonblocking(gen_id);
             }
             cur = WATCH_GEN.load(Ordering::Acquire);
             continue;
-        } else {
-            break true;
         }
-        if cur != gen_id && cur != busy && cur != detaching {
+        match WATCH_GEN.compare_exchange_weak(cur, detaching, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) if cur == busy => {
+                cur = detaching;
+                continue;
+            }
+            Ok(_) => {
+                finish_deferred_detach(gen_id);
+                break true;
+            }
+            Err(next) => cur = next,
+        }
+        if (cur & !GEN_FLAGS_MASK) != gen_id {
             break true;
         }
         if !wait_for_slot(&mut spins, &mut start, timeout) {
-            break false;
+            break finalize_detach_nonblocking(gen_id);
         }
     };
     clear_thread_state_for(gen_id);
@@ -879,5 +895,81 @@ mod tests {
         let next_gen = attach_current_thread().expect("re-attach after deferred detach");
         assert_ne!(next_gen, gen_id);
         assert!(detach_generation(next_gen));
+    }
+
+    #[test]
+    fn finalize_detach_handles_all_generation_bitmasks() {
+        let _lock = SLOT_TEST_LOCK.lock();
+        let gen_id = attach_current_thread().expect("attach gen");
+        let stale = gen_id.wrapping_add(GEN_STEP);
+
+        // Different generation is left untouched.
+        assert!(finalize_detach_nonblocking(stale));
+        assert_eq!(WATCH_GEN.load(Ordering::Acquire), gen_id);
+
+        // Unbusy generation is cleared and released to `0`.
+        assert!(matches!(arm_turn(gen_id), ArmOutcome::Armed(_)));
+        assert!(finalize_detach_nonblocking(gen_id));
+        assert_eq!(WATCH_GEN.load(Ordering::Acquire), 0);
+        assert_eq!(PACKED.load(Ordering::Acquire), 0);
+
+        // Idle slot (`0`) is already detached.
+        assert!(finalize_detach_nonblocking(gen_id));
+        assert_eq!(WATCH_GEN.load(Ordering::Acquire), 0);
+
+        // Unbusy generation with `DETACH_BIT` is cleared and released to `0`.
+        let gen_detach_only = attach_current_thread().expect("attach detach-only gen");
+        assert!(matches!(arm_turn(gen_detach_only), ArmOutcome::Armed(_)));
+        WATCH_GEN.store(gen_detach_only | DETACH_BIT, Ordering::Release);
+        assert!(finalize_detach_nonblocking(gen_detach_only));
+        assert_eq!(WATCH_GEN.load(Ordering::Acquire), 0);
+        assert_eq!(PACKED.load(Ordering::Acquire), 0);
+
+        // Busy generation gains `DETACH_BIT`; already-detaching stays deferred until drop.
+        let gen_busy = attach_current_thread().expect("attach busy gen");
+        let busy_detaching = gen_busy | BUSY_BIT | DETACH_BIT;
+        let guard = SlotGuard::try_lock(gen_busy).expect("lock busy slot");
+        assert!(!finalize_detach_nonblocking(gen_busy));
+        assert_eq!(WATCH_GEN.load(Ordering::Acquire), busy_detaching);
+        assert!(!finalize_detach_nonblocking(gen_busy));
+        assert_eq!(WATCH_GEN.load(Ordering::Acquire), busy_detaching);
+        drop(guard);
+        assert_eq!(WATCH_GEN.load(Ordering::Acquire), 0);
+
+        // Zero-timeout detach clears an unbusy `DETACH_BIT` slot immediately.
+        let gen_zero = attach_current_thread().expect("attach zero-timeout gen");
+        WATCH_GEN.store(gen_zero | DETACH_BIT, Ordering::Release);
+        assert!(detach_generation_within(gen_zero, Duration::ZERO));
+        assert_eq!(WATCH_GEN.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn detach_zero_timeout_under_contention_never_leaves_gen_active() {
+        let _lock = SLOT_TEST_LOCK.lock();
+        for _ in 0..16 {
+            let gen_id = attach_current_thread().expect("attach gen");
+            let detaching = gen_id | BUSY_BIT | DETACH_BIT;
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let worker_stop = std::sync::Arc::clone(&stop);
+            let worker = std::thread::spawn(move || {
+                while !worker_stop.load(Ordering::Relaxed) {
+                    let guard = SlotGuard::try_lock(gen_id);
+                    std::hint::spin_loop();
+                    drop(guard);
+                }
+            });
+            let detached = detach_generation_within(gen_id, Duration::ZERO);
+            let observed = WATCH_GEN.load(Ordering::Acquire);
+            let active = is_generation_active(gen_id);
+            stop.store(true, Ordering::Release);
+            worker.join().expect("join slot worker");
+            assert!(!active);
+            if detached {
+                assert_eq!(observed, 0);
+            } else {
+                assert!(observed == 0 || observed == detaching);
+            }
+            assert_eq!(WATCH_GEN.load(Ordering::Acquire), 0);
+        }
     }
 }
