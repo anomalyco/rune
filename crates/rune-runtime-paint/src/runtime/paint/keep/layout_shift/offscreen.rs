@@ -166,7 +166,13 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         tree_order: bool,
     ) -> Option<usize> {
         let k = self.paint.keep.or_init();
-        if !k.recording || !k.on || k.in_lifted || !k.recs[i].keep() {
+        if !k.recording
+            || !k.on
+            || k.in_lifted
+            || pcold_buf.is_some()
+            || !k.recs[i].keep()
+            || (self.tree.has_sticky && self.scroll.sticky_frame.is_ancestor(i))
+        {
             return None;
         }
         self.try_skip_offscreen_subtree_active(i, pinh, pinh_clips, pcold_buf, parent_cold, parent_clip_id, vp, s, tree_order)

@@ -65,6 +65,7 @@ impl Inner {
 }
 
 pub(super) struct Shared {
+    pub(super) device_id: Option<String>,
     pub(super) format: SampleFormat,
     pub(super) backend: AudioBackend,
     buffer_duration: Duration,
@@ -215,6 +216,7 @@ impl Shared {
             ))
         };
         Arc::new(Self {
+            device_id: spec.device_id,
             format: spec.format,
             backend,
             buffer_duration: spec.buffer_duration,

@@ -20,7 +20,7 @@ use storage::{AllocatedSlab, expand_dirty};
 
 pub(crate) use crate::layers_core::slab_bind::image_bind_group_mip;
 pub use crate::layers_core::slab_bind::{
-    PROJ_BYTES, QUAD_STRIDE, align_projection_stride, bind_group,
+    PROJ_BYTES, QUAD_STRIDE, align_projection_stride, bind_group, bind_group_all_mips,
 };
 
 /// Initial slot capacity allocated on the first isolated layer target (16 slots = 4 KiB

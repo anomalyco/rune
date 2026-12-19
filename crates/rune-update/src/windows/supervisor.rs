@@ -31,6 +31,7 @@ use rune_win32::Win32::System::Threading::{
 };
 
 use crate::apply::{WindowsApplyArgs, parse_windows_apply_argv};
+use crate::crypto::{DigestProvider, ShaDigestProvider};
 use crate::handoff::windows::{
     HandoffEffect, HandoffEvent, HandoffState, PublishFailure, step,
 };
@@ -106,6 +107,15 @@ pub fn run_if_asked(_data_dir: impl FnOnce() -> Option<PathBuf>) {
 /// across `v1 -> v2` handoffs while still allowing explicit `RUNE_UPDATE_*` env overrides from
 /// `v2` callers.
 pub fn run_if_asked_with(make_cfg: impl FnOnce() -> SupervisorConfig) {
+    run_if_asked_with_digest(make_cfg, &ShaDigestProvider);
+}
+
+/// Like [`run_if_asked_with`], identifying and verifying bundles through `digest` without adding
+/// fields to [`SupervisorConfig`].
+pub fn run_if_asked_with_digest(
+    make_cfg: impl FnOnce() -> SupervisorConfig,
+    digest: &dyn DigestProvider,
+) {
     let args_os: Vec<OsString> = std::env::args_os().skip(1).collect();
     if args_os.first().and_then(|a| a.to_str()) != Some("--apply-update") {
         return;
@@ -127,7 +137,7 @@ pub fn run_if_asked_with(make_cfg: impl FnOnce() -> SupervisorConfig) {
     {
         cfg.registry_base = Some(base);
     }
-    std::process::exit(run_apply_args(&args, &cfg));
+    std::process::exit(run_apply_args_with_digest(&args, &cfg, digest));
 }
 
 /// Infers `<exe_stem>.dll` when `configured` is `None` and a regular non-reparse companion library
@@ -153,6 +163,16 @@ pub(crate) fn infer_companion_dll(
 
 /// Runs the Windows `--apply-update` supervisor state machine to completion and returns its exit code.
 pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
+    run_apply_args_with_digest(args, cfg, &ShaDigestProvider)
+}
+
+/// Like [`run_apply_args`], identifying and verifying bundles through `digest_provider` without
+/// adding fields to [`SupervisorConfig`].
+pub fn run_apply_args_with_digest(
+    args: &WindowsApplyArgs,
+    cfg: &SupervisorConfig,
+    digest_provider: &dyn DigestProvider,
+) -> i32 {
     let mut effective_cfg = cfg.clone();
     effective_cfg.companion_dll =
         infer_companion_dll(&args.staged, &args.exe, cfg.companion_dll.as_deref());
@@ -229,7 +249,12 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                     }
                 }
                 let dll = effective_cfg.companion_dll.as_deref();
-                let expected = match bundle::identify(&args.staged, &args.exe, dll) {
+                let expected = match bundle::identify_with(
+                    &args.staged,
+                    &args.exe,
+                    dll,
+                    digest_provider,
+                ) {
                     Ok(id) => id,
                     Err(e) => {
                         let reason = format!("staged bundle is unavailable: {e}");
@@ -243,7 +268,8 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                     }
                 };
                 log.line("staged build identified");
-                let prior_id = bundle::identify(&args.root, &args.exe, dll).ok();
+                let prior_id =
+                    bundle::identify_with(&args.root, &args.exe, dll, digest_provider).ok();
                 match publish_with_retry_for(
                     &args.root,
                     &args.staged,
@@ -253,13 +279,20 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                     &log,
                 ) {
                     Ok(mode) => {
-                        if !bundle::matches_id(&args.root, &args.exe, dll, &expected) {
-                            let rec = recovery::recover_post_publish_mismatch(
+                        if !bundle::matches_id_with(
+                            &args.root,
+                            &args.exe,
+                            dll,
+                            &expected,
+                            digest_provider,
+                        ) {
+                            let rec = recovery::recover_post_publish_mismatch_with(
                                 args,
                                 &old_dir,
                                 dll,
                                 prior_id.as_ref(),
                                 effective_cfg.store.as_deref(),
+                                digest_provider,
                                 &log,
                             );
                             failure_kind = rec.kind;
@@ -410,7 +443,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                 break 1;
             }
             HandoffEffect::FinalizeQuitOnly { swap } => {
-                recovery::finalize_cleanup(args, &effective_cfg, &swap.old_dir, &log);
+                recovery::finalize_cleanup(args, &effective_cfg, &swap.old_dir, digest_provider, &log);
                 break 0;
             }
             HandoffEffect::FinalizeRelaunch {
@@ -420,7 +453,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
             } => {
                 drop(ready_pipe);
                 drop(child);
-                recovery::finalize_cleanup(args, &effective_cfg, &swap.old_dir, &log);
+                recovery::finalize_cleanup(args, &effective_cfg, &swap.old_dir, digest_provider, &log);
                 break 0;
             }
             HandoffEffect::Unexpected { reason, .. } => {

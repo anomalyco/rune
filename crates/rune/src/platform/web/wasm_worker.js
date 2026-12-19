@@ -16,6 +16,8 @@ export const WIRE_HEADER_BYTES = 16;
 export const WIRE_KIND_REQUEST = 1;
 export const WIRE_KIND_REPLY_OK = 2;
 export const WIRE_KIND_REPLY_ERR = 3;
+export const RW_ABI_EXPORT = 'rw_abi';
+export const RW_ABI_VERSION = 1;
 
 const MIN_WASM_BYTES = 8;
 const EXPORT_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,127}$/;
@@ -120,6 +122,8 @@ const ALLOC = ${JSON.stringify(alloc)};
 const CALL = ${JSON.stringify(call)};
 const OUT_PTR = ${JSON.stringify(outPtr)};
 const MEMORY = ${JSON.stringify(memory)};
+const ABI_EXPORT = ${JSON.stringify(RW_ABI_EXPORT)};
+const ABI_VERSION = ${RW_ABI_VERSION};
 const MAX_IN = ${maxIn};
 const MAX_OUT = ${maxOut};
 let inst = null;
@@ -135,6 +139,137 @@ function makeReply(kind, id, payload) {
   if (len > 0) out.set(payload, 16);
   return out;
 }
+function readUleb(bytes, pos, end) {
+  let val = 0;
+  let shift = 0;
+  while (true) {
+    if (pos >= end) return null;
+    const b = bytes[pos++];
+    if (shift === 28 && (b & 0xf0) !== 0) return null;
+    val = (val | ((b & 0x7f) << shift)) >>> 0;
+    if ((b & 0x80) === 0) return [val, pos];
+    shift += 7;
+  }
+}
+function skipValtype(bytes, pos, end) {
+  if (pos >= end) return -1;
+  const t = bytes[pos];
+  if ((t >= 0x69 && t <= 0x74) || (t >= 0x7b && t <= 0x7f)) return pos + 1;
+  if (t === 0x63 || t === 0x64) {
+    if (pos + 1 < end && bytes[pos + 1] >= 0x69 && bytes[pos + 1] <= 0x74) return pos + 2;
+    // Concrete heaptype is non-negative s33: 1..=5 bytes, 5th byte < 0x10 (readUleb), final bit 6 clear.
+    const next = readUleb(bytes, pos + 1, end);
+    return next && (bytes[next[1] - 1] & 0x40) === 0 ? next[1] : -1;
+  }
+  return -1;
+}
+function hasValidAbiSignature(src) {
+  const bytes = src instanceof ArrayBuffer
+    ? new Uint8Array(src)
+    : ArrayBuffer.isView(src)
+      ? new Uint8Array(src.buffer, src.byteOffset, src.byteLength)
+      : null;
+  if (!bytes || bytes.byteLength < 8) return false;
+  let pos = 8;
+  let typeSec = null;
+  let funcSec = null;
+  let expSec = null;
+  let seenImport = false;
+  while (pos < bytes.byteLength) {
+    const id = bytes[pos++];
+    const lenStep = readUleb(bytes, pos, bytes.byteLength);
+    if (!lenStep) return false;
+    const start = lenStep[1];
+    const end = start + lenStep[0];
+    if (end > bytes.byteLength) return false;
+    if (id === 1) {
+      if (typeSec) return false;
+      typeSec = [start, end];
+    } else if (id === 2) {
+      if (seenImport) return false;
+      seenImport = true;
+      const cnt = readUleb(bytes, start, end);
+      if (!cnt || cnt[0] !== 0 || cnt[1] !== end) return false;
+    } else if (id === 3) {
+      if (funcSec) return false;
+      funcSec = [start, end];
+    } else if (id === 7) {
+      if (expSec) return false;
+      expSec = [start, end];
+    }
+    pos = end;
+  }
+  if (!typeSec || !funcSec || !expSec) return false;
+  let step = readUleb(bytes, expSec[0], expSec[1]);
+  if (!step) return false;
+  const expCount = step[0];
+  let ep = step[1];
+  let funcIdx = -1;
+  for (let i = 0; i < expCount; i++) {
+    step = readUleb(bytes, ep, expSec[1]);
+    if (!step) return false;
+    const nLen = step[0];
+    const nStart = step[1];
+    const nEnd = nStart + nLen;
+    if (nEnd >= expSec[1]) return false;
+    const kind = bytes[nEnd];
+    step = readUleb(bytes, nEnd + 1, expSec[1]);
+    if (!step) return false;
+    ep = step[1];
+    if (nLen === ABI_EXPORT.length) {
+      let eq = true;
+      for (let k = 0; k < nLen; k++) {
+        if (bytes[nStart + k] !== ABI_EXPORT.charCodeAt(k)) { eq = false; break; }
+      }
+      if (eq) {
+        if (kind !== 0x00 || funcIdx !== -1) return false;
+        funcIdx = step[0];
+      }
+    }
+  }
+  if (ep !== expSec[1] || funcIdx === -1) return false;
+  step = readUleb(bytes, funcSec[0], funcSec[1]);
+  if (!step) return false;
+  const funcCount = step[0];
+  let fp = step[1];
+  let typeIdx = -1;
+  for (let i = 0; i < funcCount; i++) {
+    step = readUleb(bytes, fp, funcSec[1]);
+    if (!step) return false;
+    if (i === funcIdx) typeIdx = step[0];
+    fp = step[1];
+  }
+  if (fp !== funcSec[1] || typeIdx === -1) return false;
+  step = readUleb(bytes, typeSec[0], typeSec[1]);
+  if (!step) return false;
+  const typeCount = step[0];
+  let tp = step[1];
+  let ok = false;
+  for (let i = 0; i < typeCount; i++) {
+    if (tp >= typeSec[1] || bytes[tp++] !== 0x60) return false;
+    step = readUleb(bytes, tp, typeSec[1]);
+    if (!step) return false;
+    const pCount = step[0];
+    tp = step[1];
+    for (let p = 0; p < pCount; p++) {
+      tp = skipValtype(bytes, tp, typeSec[1]);
+      if (tp < 0) return false;
+    }
+    step = readUleb(bytes, tp, typeSec[1]);
+    if (!step) return false;
+    const rCount = step[0];
+    tp = step[1];
+    const rStart = tp;
+    for (let r = 0; r < rCount; r++) {
+      tp = skipValtype(bytes, tp, typeSec[1]);
+      if (tp < 0) return false;
+    }
+    if (i === typeIdx) {
+      ok = pCount === 0 && rCount === 1 && tp - rStart === 1 && bytes[rStart] === 0x7f;
+    }
+  }
+  return tp === typeSec[1] && ok;
+}
 function sendReply(kind, id, payload, fatal) {
   const frame = makeReply(kind, id, payload);
   self.postMessage(
@@ -146,8 +281,47 @@ self.onmessage = async (ev) => {
   const msg = ev && ev.data;
   if (!msg || typeof msg !== 'object') return;
   if (msg.kind === 'init') {
+    inst = null;
     try {
-      const { instance } = await WebAssembly.instantiate(msg.wasm, {});
+      let mod;
+      try {
+        mod = await WebAssembly.compile(msg.wasm);
+      } catch (err) {
+        if (err instanceof WebAssembly.CompileError) {
+          self.postMessage({ kind: 'invalid_module', reason: 'compile' });
+          return;
+        }
+        throw err;
+      }
+      if (WebAssembly.Module.imports(mod).length > 0) {
+        self.postMessage({ kind: 'invalid_module', reason: 'imports' });
+        return;
+      }
+      let hasAlloc = false;
+      let hasCall = false;
+      let hasOutPtr = false;
+      let hasMemory = false;
+      let hasAbi = false;
+      let badAbi = false;
+      for (const entry of WebAssembly.Module.exports(mod)) {
+        if (entry.name === ALLOC && entry.kind === 'function') hasAlloc = true;
+        if (entry.name === CALL && entry.kind === 'function') hasCall = true;
+        if (entry.name === OUT_PTR && entry.kind === 'function') hasOutPtr = true;
+        if (entry.name === MEMORY && entry.kind === 'memory') hasMemory = true;
+        if (entry.name === ABI_EXPORT) {
+          if (entry.kind === 'function') hasAbi = true;
+          else badAbi = true;
+        }
+      }
+      if (!hasAlloc || !hasCall || !hasOutPtr || !hasMemory) {
+        self.postMessage({ kind: 'invalid_module', reason: 'missing_exports' });
+        return;
+      }
+      if (badAbi || (hasAbi && !hasValidAbiSignature(msg.wasm))) {
+        self.postMessage({ kind: 'invalid_module', reason: 'abi_invalid' });
+        return;
+      }
+      const instance = await WebAssembly.instantiate(mod, {});
       const ex = instance && instance.exports;
       if (
         !ex ||
@@ -156,8 +330,26 @@ self.onmessage = async (ev) => {
         typeof ex[OUT_PTR] !== 'function' ||
         !(ex[MEMORY] instanceof WebAssembly.Memory)
       ) {
-        self.postMessage({ kind: 'init_err' });
+        self.postMessage({ kind: 'invalid_module', reason: 'missing_exports' });
         return;
+      }
+      if (hasAbi) {
+        const abiFn = ex[ABI_EXPORT];
+        if (typeof abiFn !== 'function' || abiFn.length !== 0) {
+          self.postMessage({ kind: 'invalid_module', reason: 'abi_invalid' });
+          return;
+        }
+        let abiVersion;
+        try {
+          abiVersion = abiFn();
+        } catch (_) {
+          self.postMessage({ kind: 'invalid_module', reason: 'abi_invalid' });
+          return;
+        }
+        if (abiVersion !== ABI_VERSION) {
+          self.postMessage({ kind: 'invalid_module', reason: 'abi_mismatch' });
+          return;
+        }
       }
       inst = instance;
       self.postMessage({ kind: 'ready' });
@@ -247,9 +439,12 @@ function cancelBodyQuietly(body) {
     }
 }
 
-export function fetchWasmModule(url, maxBytes, timeoutMs, onDone) {
+export function fetchWasmModule(url, maxBytes, timeoutMs, onDone, pinned = false) {
     const cap = Math.max(MIN_WASM_BYTES, maxBytes >>> 0);
     const timeout = Math.max(1, timeoutMs >>> 0);
+    // When pinned, forward any bounded (<= cap) payload to Rust so `verify_wasm_bytes`
+    // classifies short or bad-magic responses as `Integrity` instead of `FetchFailed`.
+    const allowUnvalidated = Boolean(pinned);
     const controller = typeof globalThis.AbortController === 'function' ? new AbortController() : null;
     let aborted = false;
     let settled = false;
@@ -386,7 +581,7 @@ export function fetchWasmModule(url, maxBytes, timeoutMs, onDone) {
                     if (controller) { try { controller.abort(); } catch {} }
                     throw new Error('wasm response blob exceeds max_wasm_bytes');
                 }
-                if (blob.size < MIN_WASM_BYTES) {
+                if (!allowUnvalidated && blob.size < MIN_WASM_BYTES) {
                     finish(null);
                     return;
                 }
@@ -400,7 +595,7 @@ export function fetchWasmModule(url, maxBytes, timeoutMs, onDone) {
                 }
                 bytes = new Uint8Array(ab);
             } else if (declared !== null && typeof resp.arrayBuffer === 'function') {
-                if (declared < MIN_WASM_BYTES) {
+                if (!allowUnvalidated && declared < MIN_WASM_BYTES) {
                     finish(null);
                     return;
                 }
@@ -415,7 +610,7 @@ export function fetchWasmModule(url, maxBytes, timeoutMs, onDone) {
                 if (controller) { try { controller.abort(); } catch {} }
                 throw new Error('unbounded non-streaming wasm response: missing body stream, blob(), and Content-Length');
             }
-            finish(isValidWasmBytes(bytes, cap) ? bytes : null);
+            finish(allowUnvalidated || isValidWasmBytes(bytes, cap) ? bytes : null);
         } catch (err) {
             finish(null, err instanceof Error ? err : new Error(String(err)));
         }
@@ -447,6 +642,7 @@ export function spawnWorker(
     onInitErr,
     onReply,
     onError,
+    onInvalidModule,
 ) {
     let blobUrl = null;
     let worker = null;
@@ -508,6 +704,12 @@ export function spawnWorker(
                 if (typeof onReady === 'function') onReady();
             } else if (data.kind === 'init_err') {
                 if (typeof onInitErr === 'function') onInitErr();
+            } else if (data.kind === 'invalid_module') {
+                if (typeof onInvalidModule === 'function') {
+                    onInvalidModule(typeof data.reason === 'string' ? data.reason : '');
+                } else if (typeof onInitErr === 'function') {
+                    onInitErr();
+                }
             } else if (data.kind === 'res' && data.frame instanceof ArrayBuffer) {
                 if (data.frame.byteLength > maxTransportBytes) {
                     if (typeof onError === 'function') onError();

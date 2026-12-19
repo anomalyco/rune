@@ -166,10 +166,14 @@ impl DriverState {
     }
 
     pub(super) fn step_once(&mut self, shared: &Shared) -> Work {
-        if self.device.is_none() {
+        if self.device.is_none() || self.handles_closed(shared) {
             return Work::Exit;
         }
-        let _ = self.sink_waker.take_pending();
+        if self.sink_waker.take_pending()
+            && let Some(work) = self.check_woken_status(shared)
+        {
+            return work;
+        }
         match self.next_work(shared) {
             Work::Device(pending) => self.handle_pending_device(shared, pending),
             Work::Resume => self.handle_resume(shared),
@@ -178,6 +182,25 @@ impl DriverState {
             Work::Pull { flush_seq } => self.pull_quantum(shared, flush_seq),
             Work::Poll { draining } => self.poll_empty(shared, draining),
             work => work,
+        }
+    }
+
+    fn check_woken_status(&mut self, shared: &Shared) -> Option<Work> {
+        let dev = self.device.as_deref_mut()?;
+        if dev.is_interrupted() {
+            return None;
+        }
+        match dev.poll_status() {
+            Ok(()) | Err(SinkError::Underrun) => None,
+            Err(SinkError::Rebind(reason)) => {
+                if self.reopen_spec.device_id.is_none()
+                    && matches!(shared.lock_inner().phase, Phase::Ended { .. })
+                {
+                    return None;
+                }
+                Some(self.rebind_device(shared, reason))
+            }
+            Err(SinkError::Lost(reason)) => Some(record_lost(shared, reason)),
         }
     }
 
@@ -548,7 +571,7 @@ pub(super) fn run_worker(
         }
         if g.phase.pending_device().is_some()
             || g.resume_requested
-            || driver.sink_waker.take_pending()
+            || driver.sink_waker.is_pending()
         {
             continue;
         }

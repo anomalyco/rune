@@ -218,6 +218,8 @@ tx_cold_fields! {
             anim_completions: Vec<crate::runtime::AnimCompleteRequest>,
             /// `Tx::invalidate_memos_by_prefix`.
             evict_memos: Vec<String>,
+            /// `Tx::recover_panic_at`: clears latched panic-boundary state for the named keys.
+            recover_panic_at: Vec<String>,
             /// `Tx::invalidate_region` / `Tx::retained_only`, in call order.
             retained_invalidations: Vec<crate::memo::retained::RegionToken>,
             popups: Vec<crate::popup_menu::Call>,
@@ -641,6 +643,7 @@ impl TxCold {
             || self.popup_menu_resolution.is_some()
             || !self.drop_finishes.is_empty()
             || self.recover_panic
+            || !self.recover_panic_at.is_empty()
             || !self.retained_invalidations.is_empty()
     }
 

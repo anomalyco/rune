@@ -41,7 +41,7 @@ fn make_layer(planned: Planned, blur: f32) -> Layer {
         opacity: 1.0,
         blend: Blend::SourceOver,
         blend_mode: BlendMode::Normal,
-        isolated: false,
+        isolated: false, filter: crate::LayerFilter::Linear, mips: false,
         blur,
         blur_atlas: false,
         shader: None,

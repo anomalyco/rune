@@ -40,6 +40,7 @@ use std::mem::ManuallyDrop;
 use std::ops::Range;
 use std::ptr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use rune_alloc::{SmallBuf, SmallVec};
 use rune_win32::Win32::Foundation::RECT;
@@ -171,6 +172,7 @@ pub struct Dx12CommandEncoder {
     pending_work_done: Vec<Box<dyn FnOnce() + Send>>,
     encoding: EncodingState,
     list_state: ListState,
+    heaps_bound: bool,
     trim_state: AllocatorTrimState,
     pub(super) stats: SubmissionStats,
     allocator: Option<SendCom<ID3D12CommandAllocator>>,
@@ -192,6 +194,7 @@ impl Dx12CommandEncoder {
             scratch: Some(scratch),
             encoding,
             list_state: ListState::Closed,
+            heaps_bound: false,
             trim_state,
             stats: SubmissionStats::default(),
             local_queries: validate::LocalQueryWrites::default(),
@@ -264,8 +267,24 @@ impl Dx12CommandEncoder {
         };
         match *slot {
             None => {
-                // First use in this encoder: submit-time preamble will emit `shared -> target`.
-                *slot = Some((target, target));
+                // Speculatively fold `pred -> target` into this list when no staged upload or lazy
+                // zero-init is pending so `build_state_preamble` skips its extra list at submit.
+                // `PRESENT` aliases `COMMON` (`0`), so `0` stays eligible (e.g. backbuffer
+                // `PRESENT -> RENDER_TARGET`); keeping `final_state = target` preserves exact
+                // preamble semantics, and any concurrent `pred -> X` simply emits `X -> pred`.
+                let first = if !self.device.sync.upload_ring.has_staged()
+                    && !texture.lazy_init.as_ref().is_some_and(|l| l.has_uninit())
+                {
+                    texture.committed_subresource_state(subresource)
+                } else {
+                    target
+                };
+                *slot = Some((first, target));
+                if first != target {
+                    clear::coalesce_transition_entry(
+                        &mut scratch.pending_barriers, &texture.resource, subresource, first, target,
+                    );
+                }
                 let _ = self.encoding.step(EncodingEvent::QueueBarrier);
             }
             Some((first, prev)) => {
@@ -355,38 +374,50 @@ impl Dx12CommandEncoder {
                 let _ = self.encoding.step(EncodingEvent::QueueBarrier);
             }
         } else {
+            let first = if !self.device.sync.upload_ring.has_staged()
+                && !buffer.needs_zero_init.load(Ordering::Acquire)
+            {
+                buffer.committed_state()
+            } else {
+                target
+            };
             scratch.local_buf_states.insert(
                 id,
-                RecordedBufferState {
-                    buffer: buffer.clone(),
-                    first_needed: target,
-                    final_state: target,
-                },
+                RecordedBufferState { buffer: buffer.clone(), first_needed: first, final_state: target },
             );
+            if first != target {
+                clear::coalesce_transition_entry(
+                    &mut scratch.pending_barriers, &buffer.resource,
+                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, first, target,
+                );
+            }
             let _ = self.encoding.step(EncodingEvent::QueueBarrier);
         }
     }
 
     pub(super) fn ensure_list(&mut self) -> Result<&ID3D12GraphicsCommandList, Dx12Error> {
         let eff = self.encoding.step(EncodingEvent::RecordCommand);
-        if eff == EncodingEffect::OpenListAndFlushBarriers || self.list_state == ListState::Closed {
-            if self.list.is_none() {
-                let alloc = self.allocator.as_deref().expect("allocator live before finish");
-                let list = self.device.sync.acquire_command_list(alloc).map_err(|e| {
-                    let _ = self.encoding.step(EncodingEvent::Fail);
-                    e
-                })?;
-                self.list = Some(list);
-                self.list_state = ListState::Open;
-                self.stats.lists += 1;
-            }
-            self.bind_descriptor_heaps();
+        if (eff == EncodingEffect::OpenListAndFlushBarriers || self.list_state == ListState::Closed)
+            && self.list.is_none()
+        {
+            let alloc = self.allocator.as_deref().expect("allocator live before finish");
+            let list = self.device.sync.acquire_command_list(alloc).map_err(|e| {
+                let _ = self.encoding.step(EncodingEvent::Fail);
+                e
+            })?;
+            self.list = Some(list);
+            self.list_state = ListState::Open;
+            self.heaps_bound = false;
+            self.stats.lists += 1;
         }
         self.flush_pending_barriers();
         Ok(self.list.as_deref().expect("list opened above"))
     }
 
-    fn bind_descriptor_heaps(&self) {
+    fn ensure_descriptor_heaps(&mut self) {
+        if self.heaps_bound {
+            return;
+        }
         let Some(list) = self.list.as_ref() else { return };
         let heaps = [
             Some(self.device.heaps.general.raw.clone()),
@@ -394,6 +425,7 @@ impl Dx12CommandEncoder {
         ];
         // SAFETY: binding the device's two shader-visible descriptor heaps on open command list.
         unsafe { list.SetDescriptorHeaps(&heaps) };
+        self.heaps_bound = true;
     }
 
     pub(super) fn flush_pending_barriers(&mut self) {
@@ -600,6 +632,7 @@ impl Dx12CommandEncoder {
             },
             |enc| begin_ts.map_or(Ok(()), |(qs, idx)| enc.write_timestamp(qs, idx)),
         )?;
+        self.ensure_descriptor_heaps();
         self.commit_prepared_lazy_init(inline_clears, &pending_lazy);
 
         let mut raw_rtvs = SmallVec::<_, 8>::with_capacity(validated_colors.len());
@@ -688,6 +721,7 @@ impl Dx12CommandEncoder {
         _desc: &Dx12ComputePassDescriptor<'_>,
     ) -> Result<Dx12ComputePass<'a>, Dx12Error> {
         let _ = self.ensure_list()?;
+        self.ensure_descriptor_heaps();
         self.compute_state.reset();
         Ok(Dx12ComputePass::new(self))
     }

@@ -114,7 +114,7 @@ impl Measurement<'_> {
         }
 
         let capture_loc = self.panic.enabled() && self.panic.capture_location();
-        let emptied = self.panic.enabled().then(|| self.memo.emptied());
+        let emptied = self.panic.enabled().then(|| self.memo.emptied()); let boundaries = self.enter_boundaries(false);
         let memo_guard = crate::memo::enter_retained(
             std::mem::take(self.memo),
             &dirty_ids,
@@ -171,7 +171,7 @@ impl Measurement<'_> {
                     sub_cx.titlebar = base_titlebar;
                     sub_cx.provided = plan.provided.clone();
 
-                    let ((mut child, child_cx), region_replayed) =
+                    let ((mut child, mut child_cx), region_replayed) =
                         crate::memo::in_retained_region_reads(plan.id, || {
                             crate::runtime::with_provided(plan.provided.as_ref(), || {
                                 input::focus::access_keys::with_keyboard_cues(cues, || {
@@ -181,6 +181,8 @@ impl Measurement<'_> {
                                 })
                             })
                         });
+                    child_cx.defaults.keyboard_shift =
+                        region_replayed.keyboard_shift.unwrap_or(base_defaults.keyboard_shift);
                     #[cfg(any(test, feature = "test-helpers"))]
                     built_order.push(plan.id);
                     repair_child_keys(&mut child, &plan.path, key_diagnostics);
@@ -260,7 +262,7 @@ impl Measurement<'_> {
             {
                 drop((memo_guard, view_time));
                 let el_ctx = active_plan_idx.get().and_then(|idx| plans.get(idx)).map(|p| p.path.as_str().to_owned());
-                self.note_remount_panic(emptied.take().expect("panic recovery emptied cache"), el_ctx.as_deref(), payload);
+                self.note_remount_panic(emptied.take().expect("panic recovery emptied cache"), el_ctx.as_deref(), payload); boundaries.finish(self.panic);
                 self.retained
                     .note_fallback(RetainedFallbackReason::BuilderPanicked);
                 return SpliceOutcome::Fallback;
@@ -269,7 +271,7 @@ impl Measurement<'_> {
             run_builders();
         }
         if let Some(reason) = fallback {
-            let (memo, _) = memo_guard.finish();
+            let (memo, _) = memo_guard.finish(); boundaries.finish(self.panic);
             drop(view_time);
             self.restore_memo(memo);
             self.retained.note_fallback(reason);
@@ -311,7 +313,7 @@ impl Measurement<'_> {
                         if let Some(cp) = self.splice_undo.take() {
                             cp.rollback_measurement(&mut self);
                         }
-                        self.note_remount_panic(emptied.take().expect("panic recovery emptied cache"), None, payload);
+                        self.note_remount_panic(emptied.take().expect("panic recovery emptied cache"), None, payload); boundaries.finish(self.panic);
                         self.retained
                             .note_fallback(RetainedFallbackReason::BuilderPanicked);
                         return SpliceOutcome::Fallback;
@@ -321,7 +323,7 @@ impl Measurement<'_> {
                 crate::text::lend(&mut *text, || self.window_retained_plans(&mut plans, tx))
             };
             if let Err(reason) = win_res {
-                let (memo, _) = memo_guard.finish();
+                let (memo, _) = memo_guard.finish(); boundaries.finish(self.panic);
                 drop(view_time);
                 self.restore_memo(memo);
                 if let Some(cp) = self.splice_undo.take() {
@@ -332,7 +334,7 @@ impl Measurement<'_> {
             }
         }
 
-        let (memo, replayed) = memo_guard.finish();
+        let (memo, replayed) = memo_guard.finish(); boundaries.finish(self.panic);
         drop(view_time);
         self.restore_memo(memo);
         extra_a11y_read |= replayed.a11y_active;

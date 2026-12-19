@@ -380,8 +380,7 @@ impl LinuxMediaHost for DualPathMockHost {
         _headers: &[(String, String)],
         _kind: Kind,
         video_only: bool,
-        _muted: bool,
-        _volume: f32,
+        _muted: bool, _volume: f32, _output_device: Option<&str>,
     ) -> Result<(), String> {
         self.running = true;
         self.video_only = video_only;
@@ -977,7 +976,7 @@ fn worker_handle_missing_file_fails_asynchronously_via_waker() {
         Kind::Video,
         true,
         true,
-        1.0,
+        1.0, None,
     )
     .expect("WorkerHandle::spawn must not touch FS or dlopen on caller thread");
     let (lock, cv) = &*woken;

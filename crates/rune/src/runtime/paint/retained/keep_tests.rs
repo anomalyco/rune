@@ -918,3 +918,66 @@ fn localized_retained_fallback_retry_preserves_paint_keep_for_unrelated_clean_su
     rt.core_mut().build();
     assert_eq!(retry_inst, instances_bytes(&rt.core().instances));
 }
+
+#[test]
+fn localized_retained_fallback_retry_preserves_unrelated_folded_owner() {
+    use crate::runtime::paint::keep::{SCAN_CLEAN, SCAN_LAYOUT_CAND};
+    struct RetryState { trigger_fade_retry: bool, tick: u32 }
+    fn view(s: &RetryState, _: &mut Cx<RetryState>) -> El {
+        let mut inner = el().key("retry-inner").absolute(0.0, -2.0).size(140.0, 120.0);
+        inner = if s.trigger_fade_retry {
+            inner.clip_fade(0.0, 24.0, 0.0, 0.0).child(
+                el().absolute(0.0, 1.0).size(140.0, 119.0).clip_fade(0.0, 0.0, 0.0, 0.0)
+                    .child(el().size(40.0, 40.0).fill(ACCENT)),
+            )
+        } else {
+            inner.child(el().size(40.0, 40.0).fill(ACCENT))
+        };
+        let fold_wrap = col().key("fold-wrap").absolute(0.0, 40.0).size(40.0, 20.0)
+            .layer_opacity(0.5)
+            .child(crate::memo("fold-box", (), || {
+                el().key("fold-box").size(40.0, 20.0).fill(Color::WHITE)
+            }));
+        el().w_full().h_full().fill(BG)
+            .child(fold_wrap)
+            .child(el().key("retry-host").absolute(90.0, 40.0).size(140.0, 120.0)
+                .clip_fade(0.0, 0.0, 0.0, 0.0)
+                .child(inner.retained_layer(RetainedLayerSpec::new(RetainedLayerId(83)))))
+            .child(text(format!("t={}", s.tick)).key("rtick").color(Color::WHITE))
+    }
+    let key_idx = |rt: &Runtime<RetryState>, key: &str| {
+        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap()
+    };
+
+    let mut rt = Runtime::new(
+        RetryState { trigger_fade_retry: false, tick: 0 }, view, (260.0, 200.0), Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_strict(true);
+    rt.set_paint_keep_copies(true);
+    let _ = rt.frame(0.0);
+    let (wi0, bi0) = (key_idx(&rt, "fold-wrap"), key_idx(&rt, "fold-box"));
+    assert!(rt.core().paint.keep.or_init().recs[wi0].keep(), "folding owner stays keepable");
+    assert!(!rt.core().paint.keep.or_init().recs[bi0].keep(), "folded child loses keep");
+
+    rt.update(|s, _| { s.trigger_fade_retry = true; s.tick += 1; });
+    let _ = rt.frame(1.0 / 60.0);
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    assert!(rt.core().last_frame_paint_passes() >= 2, "expected a retained fallback retry pass");
+    assert!(
+        rt.core().paint.present.as_deref()
+            .is_some_and(|b| b.fallback_fresh_ids.iter().any(|&(id, _)| id == RetainedLayerId(83))),
+        "expected localized retained fallback retry on RetainedLayerId(83)"
+    );
+    let (wi, bi, ri) = (key_idx(&rt, "fold-wrap"), key_idx(&rt, "fold-box"), key_idx(&rt, "retry-host"));
+    let k = rt.core().paint.keep.or_init();
+    assert!(k.on, "PaintKeep must stay active across localized retained retry");
+    assert!(k.scan_flag(wi, SCAN_CLEAN), "unrelated folded owner must stay SCAN_CLEAN on retry");
+    assert!(!k.scan_flag(bi, SCAN_CLEAN), "folded child stays stripped after retry");
+    assert!(!k.scan_flag(ri, SCAN_CLEAN) && !k.scan_flag(0, SCAN_CLEAN), "retried ancestors invalidate");
+    assert!(k.scan_flags.iter().all(|&f| (f & SCAN_LAYOUT_CAND) == 0), "retry clears SCAN_LAYOUT_CAND");
+    assert!(k.recs[wi].kept_copy(), "unrelated folded owner must be copied on retry");
+    assert!(k.recs[wi].keep() && !k.recs[bi].keep(), "keep bits preserved after retry");
+    let retry_inst = instances_bytes(&rt.core().instances);
+    rt.core_mut().build();
+    assert_eq!(retry_inst, instances_bytes(&rt.core().instances));
+}

@@ -14,6 +14,9 @@ impl DriverState {
     pub(super) fn rebind_device(&mut self, shared: &Shared, reason: String) -> Work {
         // Release the invalidated device before opening the new default endpoint.
         self.device = None;
+        if self.reopen_spec.device_id.is_some() {
+            return record_lost(shared, reason);
+        }
         let Some(opener) = self.reopen.as_ref() else {
             return record_lost(shared, reason);
         };

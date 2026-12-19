@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+    RW_ABI_EXPORT,
+    RW_ABI_VERSION,
     WIRE_HEADER_BYTES,
     WIRE_KIND_REPLY_ERR,
     WIRE_KIND_REPLY_OK,
@@ -242,10 +244,10 @@ test('generated worker script executes real WebAssembly module over RW01 binary 
     assert.equal(decAfterTrap.kind, WIRE_KIND_REPLY_ERR);
     assert.equal(decAfterTrap.requestId, 4);
 
-    // 5. Missing required export emits init_err.
+    // 5. Missing required export emits invalid_module (missing_exports).
     const emptyWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
     await fakeSelf.onmessage({ data: { kind: 'init', wasm: emptyWasm.buffer } });
-    assert.deepEqual(posted.shift().msg, { kind: 'init_err' });
+    assert.deepEqual(posted.shift().msg, { kind: 'invalid_module', reason: 'missing_exports' });
 });
 
 test('spawnWorker creates and revokes Blob URL cleanly on terminate and failure', async () => {
@@ -600,4 +602,522 @@ test('fetchWasmModule enforces HTML rejection, byte caps, \\0asm magic, and abor
     cancelTimer(tid);
     await new Promise((r) => setTimeout(r, 70));
     assert.equal(fired, false);
+});
+
+test('fetchWasmModule forwards bounded short and bad-magic payloads only when pinned', async () => {
+    const validWasm = buildEchoXorWasm();
+    const streamResp = (bytes) => ({
+        ok: true,
+        headers: new Headers({ 'content-type': 'application/wasm' }),
+        body: new ReadableStream({
+            start(ctrl) {
+                if (bytes.byteLength > 0) ctrl.enqueue(bytes);
+                ctrl.close();
+            },
+        }),
+    });
+    const blobResp = (bytes) => ({
+        ok: true,
+        headers: new Headers({ 'content-type': 'application/wasm' }),
+        body: null,
+        async blob() {
+            return {
+                size: bytes.byteLength,
+                async arrayBuffer() { return bytes.slice().buffer; },
+            };
+        },
+    });
+    const arrayBufferResp = (bytes) => ({
+        ok: true,
+        headers: new Headers({
+            'content-type': 'application/wasm',
+            'content-length': String(bytes.byteLength),
+        }),
+        body: null,
+        async arrayBuffer() { return bytes.slice().buffer; },
+    });
+    const runFetch = async (makeResp, maxBytes, pinned) => {
+        let got = undefined;
+        let error = null;
+        await withGlobals({ fetch: async (url, init) => makeResp(url, init) }, async () => {
+            const h = pinned === undefined
+                ? fetchWasmModule('mod.wasm', maxBytes, 5000, (b) => { got = b; })
+                : fetchWasmModule('mod.wasm', maxBytes, 5000, (b) => { got = b; }, pinned);
+            await h.promise;
+            error = h.error;
+        });
+        return { got, error };
+    };
+
+    const shortPayloads = [new Uint8Array(0), new Uint8Array([0x00, 0x61, 0x73, 0x6d])];
+    const badMagicPayloads = [
+        new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
+        new TextEncoder().encode('<!doctype html>'),
+    ];
+    for (const payload of [...shortPayloads, ...badMagicPayloads]) {
+        for (const make of [streamResp, blobResp, arrayBufferResp]) {
+            const unpinned = await runFetch(() => make(payload), 64, false);
+            assert.equal(unpinned.got, null);
+            const defaulted = await runFetch(() => make(payload), 64, undefined);
+            assert.equal(defaulted.got, null);
+            const pinned = await runFetch(() => make(payload), 64, true);
+            assert.ok(pinned.got instanceof Uint8Array);
+            assert.deepEqual([...pinned.got], [...payload]);
+            assert.equal(pinned.error, null);
+        }
+    }
+
+    // Valid wasm succeeds, while HTML-MIME and non-OK responses still return null when pinned.
+    const ok = await runFetch(() => streamResp(validWasm), 4096, true);
+    assert.ok(ok.got instanceof Uint8Array);
+    assert.deepEqual([...ok.got], [...validWasm]);
+    const htmlMime = await runFetch(() => ({
+        ok: true,
+        headers: new Headers({ 'content-type': 'text/html; charset=utf-8' }),
+        body: null,
+        async arrayBuffer() { return validWasm.slice().buffer; },
+    }), 4096, true);
+    assert.equal(htmlMime.got, null);
+    const notFound = await runFetch(() => ({
+        ok: false,
+        headers: new Headers({ 'content-type': 'application/wasm' }),
+        body: null,
+    }), 4096, true);
+    assert.equal(notFound.got, null);
+
+    // Oversized (> maxBytes) responses still abort without buffering when pinned.
+    let headerRead = false;
+    let headerAborted = false;
+    const overHeader = await runFetch((_url, init) => {
+        init.signal.addEventListener('abort', () => { headerAborted = true; });
+        return {
+            ok: true,
+            headers: new Headers({ 'content-type': 'application/wasm', 'content-length': '99999999' }),
+            body: {
+                cancel() { return Promise.resolve(); },
+                getReader() { headerRead = true; throw new Error('must not read body'); },
+            },
+        };
+    }, 16, true);
+    assert.equal(overHeader.got, null);
+    assert.equal(headerRead, false);
+    assert.equal(headerAborted, true);
+    assert.match(overHeader.error?.message ?? '', /exceeds max_wasm_bytes/);
+
+    let streamCancelled = false;
+    const overStream = await runFetch(() => ({
+        ok: true,
+        headers: new Headers({ 'content-type': 'application/wasm' }),
+        body: {
+            getReader() {
+                let sent = 0;
+                return {
+                    async read() {
+                        sent += 1;
+                        return sent <= 3
+                            ? { done: false, value: new Uint8Array(10) }
+                            : { done: true, value: undefined };
+                    },
+                    async cancel() { streamCancelled = true; },
+                    releaseLock() {},
+                };
+            },
+        },
+    }), 16, true);
+    assert.equal(overStream.got, null);
+    assert.equal(streamCancelled, true);
+    assert.match(overStream.error?.message ?? '', /exceeds max_wasm_bytes/);
+
+    let blobRead = false;
+    const overBlob = await runFetch(() => ({
+        ok: true,
+        headers: new Headers({ 'content-type': 'application/wasm' }),
+        body: null,
+        async blob() {
+            return {
+                size: 32,
+                async arrayBuffer() {
+                    blobRead = true;
+                    throw new Error('must not buffer oversized blob');
+                },
+            };
+        },
+    }), 16, true);
+    assert.equal(overBlob.got, null);
+    assert.equal(blobRead, false);
+    assert.match(overBlob.error?.message ?? '', /exceeds max_wasm_bytes/);
+
+    const lyingShort = await runFetch(() => ({
+        ok: true,
+        headers: new Headers({ 'content-type': 'application/wasm', 'content-length': '4' }),
+        body: null,
+        async arrayBuffer() { return new Uint8Array(32).buffer; },
+    }), 16, true);
+    assert.equal(lyingShort.got, null);
+    assert.match(lyingShort.error?.message ?? '', /exceeds max_wasm_bytes/);
+});
+
+function buildContractWasm({
+    importFn = false,
+    omit = null,
+    memoryAsFunc = false,
+    abi = null,
+} = {}) {
+    const leb = (n) => {
+        const out = [];
+        let v = n >>> 0;
+        do {
+            let b = v & 0x7f;
+            v >>>= 7;
+            if (v !== 0) b |= 0x80;
+            out.push(b);
+        } while (v !== 0);
+        return out;
+    };
+    const sleb = (n) => {
+        const out = [];
+        let v = n | 0;
+        let more = true;
+        while (more) {
+            let b = v & 0x7f;
+            v >>= 7;
+            if ((v === 0 && (b & 0x40) === 0) || (v === -1 && (b & 0x40) !== 0)) {
+                more = false;
+            } else {
+                b |= 0x80;
+            }
+            out.push(b);
+        }
+        return out;
+    };
+    const str = (s) => [s.length, ...[...s].map((c) => c.charCodeAt(0))];
+    const sec = (id, body) => [id, ...leb(body.length), ...body];
+    const fnEntry = (b) => [...leb(b.length), ...b];
+
+    const types = [
+        [0x60, 1, 0x7f, 1, 0x7f], // 0: (i32) -> i32
+        [0x60, 0, 1, 0x7f],       // 1: () -> i32
+        [0x60, 0, 0],             // 2: () -> ()
+        [0x60, 0, 1, 0x7e],       // 3: () -> i64
+        [0x60, 0, 1, 0x7d],       // 4: () -> f32
+        [0x60, 0, 1, 0x7c],       // 5: () -> f64
+    ];
+    const typeSec = sec(1, [types.length, ...types.flat()]);
+    const importSec = importFn
+        ? sec(2, [1, ...str('env'), ...str('log'), 0x00, 2])
+        : [];
+    const fnBase = importFn ? 1 : 0;
+
+    // Defined functions: alloc_input (0), out_ptr (1), run (0), optional extra.
+    const funcTypes = [0, 1, 0];
+    const bodies = [
+        [0, 0x41, 16, 0x0b],
+        [0, 0x41, 16, 0x0b],
+        [0, 0x41, 0, 0x0b],
+    ];
+    const exports = [];
+    if (omit !== 'alloc_input') exports.push([...str('alloc_input'), 0x00, fnBase]);
+    if (omit !== 'out_ptr') exports.push([...str('out_ptr'), 0x00, fnBase + 1]);
+    if (omit !== 'run') exports.push([...str('run'), 0x00, fnBase + 2]);
+
+    const memSec = memoryAsFunc ? [] : sec(5, [1, 0x00, 1]);
+    if (omit !== 'memory') {
+        if (memoryAsFunc) {
+            exports.push([...str('memory'), 0x00, fnBase + 1]);
+        } else {
+            exports.push([...str('memory'), 0x02, 0]);
+        }
+    }
+
+    let globalSec = [];
+    if (abi && abi.kind === 'i32') {
+        const idx = fnBase + funcTypes.length;
+        funcTypes.push(1);
+        bodies.push([0, 0x41, ...sleb(abi.value), 0x0b]);
+        exports.push([...str(RW_ABI_EXPORT), 0x00, idx]);
+    } else if (abi && abi.kind === 'i64') {
+        const idx = fnBase + funcTypes.length;
+        funcTypes.push(3);
+        bodies.push([0, 0x42, ...sleb(abi.value), 0x0b]);
+        exports.push([...str(RW_ABI_EXPORT), 0x00, idx]);
+    } else if (abi && abi.kind === 'f32') {
+        const idx = fnBase + funcTypes.length;
+        const buf = new ArrayBuffer(4);
+        new DataView(buf).setFloat32(0, abi.value, true);
+        funcTypes.push(4);
+        bodies.push([0, 0x43, ...new Uint8Array(buf), 0x0b]);
+        exports.push([...str(RW_ABI_EXPORT), 0x00, idx]);
+    } else if (abi && abi.kind === 'f64') {
+        const idx = fnBase + funcTypes.length;
+        const buf = new ArrayBuffer(8);
+        new DataView(buf).setFloat64(0, abi.value, true);
+        funcTypes.push(5);
+        bodies.push([0, 0x44, ...new Uint8Array(buf), 0x0b]);
+        exports.push([...str(RW_ABI_EXPORT), 0x00, idx]);
+    } else if (abi && abi.kind === 'void') {
+        const idx = fnBase + funcTypes.length;
+        funcTypes.push(2);
+        bodies.push([0, 0x0b]);
+        exports.push([...str(RW_ABI_EXPORT), 0x00, idx]);
+    } else if (abi && abi.kind === 'arity1') {
+        const idx = fnBase + funcTypes.length;
+        funcTypes.push(0);
+        bodies.push([0, 0x41, 1, 0x0b]);
+        exports.push([...str(RW_ABI_EXPORT), 0x00, idx]);
+    } else if (abi && abi.kind === 'trap') {
+        const idx = fnBase + funcTypes.length;
+        funcTypes.push(1);
+        bodies.push([0, 0x00, 0x0b]);
+        exports.push([...str(RW_ABI_EXPORT), 0x00, idx]);
+    } else if (abi && abi.kind === 'global') {
+        globalSec = sec(6, [1, 0x7f, 0x00, 0x41, 1, 0x0b]);
+        exports.push([...str(RW_ABI_EXPORT), 0x03, 0]);
+    }
+
+    const funcSec = sec(3, [funcTypes.length, ...funcTypes]);
+    const expSec = sec(7, [exports.length, ...exports.flat()]);
+    const codeSec = sec(10, [bodies.length, ...bodies.map(fnEntry).flat()]);
+    return new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        ...typeSec, ...importSec, ...funcSec, ...memSec, ...globalSec, ...expSec, ...codeSec,
+    ]);
+}
+
+test('worker script enforces zero-import, required-export, and optional rw_abi() pre-init checks', async () => {
+    assert.equal(RW_ABI_EXPORT, 'rw_abi');
+    assert.equal(RW_ABI_VERSION, 1);
+
+    const script = buildWorkerScript({
+        alloc: 'alloc_input',
+        call: 'run',
+        outPtr: 'out_ptr',
+        memory: 'memory',
+        maxInputBytes: 64,
+        maxOutputBytes: 64,
+    });
+    const posted = [];
+    const fakeSelf = {
+        onmessage: null,
+        postMessage(msg, transfer) { posted.push({ msg, transfer }); },
+    };
+    new Function('self', script)(fakeSelf);
+
+    const runInit = async (wasm) => {
+        let instantiateCalls = 0;
+        const origInstantiate = WebAssembly.instantiate;
+        WebAssembly.instantiate = (...args) => {
+            instantiateCalls += 1;
+            return origInstantiate.apply(WebAssembly, args);
+        };
+        try {
+            await fakeSelf.onmessage({ data: { kind: 'init', wasm: wasm.slice().buffer } });
+        } finally {
+            WebAssembly.instantiate = origInstantiate;
+        }
+        return { msg: posted.shift().msg, instantiateCalls };
+    };
+
+    // Valid modules: without rw_abi and with rw_abi() == RW_ABI_VERSION.
+    assert.deepEqual(await runInit(buildContractWasm()), { msg: { kind: 'ready' }, instantiateCalls: 1 });
+    assert.deepEqual(
+        await runInit(buildContractWasm({ abi: { kind: 'i32', value: RW_ABI_VERSION } })),
+        { msg: { kind: 'ready' }, instantiateCalls: 1 },
+    );
+
+    // Pre-instantiate rejections never call WebAssembly.instantiate.
+    assert.deepEqual(
+        await runInit(buildContractWasm({ importFn: true })),
+        { msg: { kind: 'invalid_module', reason: 'imports' }, instantiateCalls: 0 },
+    );
+    for (const missing of ['alloc_input', 'run', 'out_ptr', 'memory']) {
+        assert.deepEqual(
+            await runInit(buildContractWasm({ omit: missing })),
+            { msg: { kind: 'invalid_module', reason: 'missing_exports' }, instantiateCalls: 0 },
+        );
+    }
+    assert.deepEqual(
+        await runInit(buildContractWasm({ memoryAsFunc: true })),
+        { msg: { kind: 'invalid_module', reason: 'missing_exports' }, instantiateCalls: 0 },
+    );
+    assert.deepEqual(
+        await runInit(buildContractWasm({ abi: { kind: 'global' } })),
+        { msg: { kind: 'invalid_module', reason: 'abi_invalid' }, instantiateCalls: 0 },
+    );
+    assert.deepEqual(
+        await runInit(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0xff])),
+        { msg: { kind: 'invalid_module', reason: 'compile' }, instantiateCalls: 0 },
+    );
+
+    for (const badAbi of [
+        { kind: 'f32', value: 1.0 },
+        { kind: 'f64', value: 1.0 },
+        { kind: 'i64', value: 1 },
+        { kind: 'arity1' },
+        { kind: 'void' },
+    ]) {
+        assert.deepEqual(
+            await runInit(buildContractWasm({ abi: badAbi })),
+            { msg: { kind: 'invalid_module', reason: 'abi_invalid' }, instantiateCalls: 0 },
+        );
+    }
+
+    // Typed-array views with non-zero byteOffset and trailing bytes respect slice bounds.
+    const validAbiWasm = buildContractWasm({ abi: { kind: 'i32', value: RW_ABI_VERSION } });
+    const padded = new Uint8Array(validAbiWasm.byteLength + 8);
+    padded.set(validAbiWasm, 4);
+    await fakeSelf.onmessage({ data: { kind: 'init', wasm: padded.subarray(4, 4 + validAbiWasm.byteLength) } });
+    assert.deepEqual(posted.shift().msg, { kind: 'ready' });
+
+    // Post-instantiate rw_abi() version mismatches and traps (signature () -> i32 already verified).
+    for (const value of [0, 2, -1]) {
+        assert.deepEqual(
+            await runInit(buildContractWasm({ abi: { kind: 'i32', value } })),
+            { msg: { kind: 'invalid_module', reason: 'abi_mismatch' }, instantiateCalls: 1 },
+        );
+    }
+    assert.deepEqual(
+        await runInit(buildContractWasm({ abi: { kind: 'trap' } })),
+        { msg: { kind: 'invalid_module', reason: 'abi_invalid' }, instantiateCalls: 1 },
+    );
+
+    // After a rejected init, inst remains null so requests return fatal ReplyErr.
+    const req = encodeWireFrame(WIRE_KIND_REQUEST, 9, new Uint8Array([1]));
+    await fakeSelf.onmessage({ data: { kind: 'req', frame: req.buffer } });
+    const afterReject = posted.shift();
+    assert.equal(afterReject.msg.fatal, true);
+    assert.equal(decodeWireFrame(new Uint8Array(afterReject.msg.frame), 64).kind, WIRE_KIND_REPLY_ERR);
+
+    // spawnWorker forwards invalid_module to onInvalidModule (and falls back to onInitErr when omitted).
+    const workers = [];
+    class StubWorker {
+        constructor() { this.onmessage = null; this.onerror = null; workers.push(this); }
+        postMessage() {}
+        terminate() {}
+    }
+    const stubUrl = { createObjectURL: () => 'blob:contract-test', revokeObjectURL: () => {} };
+    await withGlobals({ Worker: StubWorker, URL: stubUrl }, () => {
+        const wasm = buildContractWasm();
+        const reasons = [];
+        let initErrs = 0;
+        const h1 = spawnWorker(
+            wasm, 'alloc_input', 'run', 'out_ptr', 'memory', 64, 64,
+            () => {}, () => { initErrs += 1; }, () => {}, () => {},
+            (reason) => { reasons.push(reason); },
+        );
+        workers[0].onmessage({ data: { kind: 'invalid_module', reason: 'abi_mismatch' } });
+        assert.deepEqual(reasons, ['abi_mismatch']);
+        assert.equal(initErrs, 0);
+        terminateWorkerHandle(h1);
+
+        const h2 = spawnWorker(
+            wasm, 'alloc_input', 'run', 'out_ptr', 'memory', 64, 64,
+            () => {}, () => { initErrs += 1; }, () => {}, () => {},
+        );
+        workers[1].onmessage({ data: { kind: 'invalid_module', reason: 'imports' } });
+        assert.equal(initErrs, 1);
+        terminateWorkerHandle(h2);
+    });
+});
+
+test('worker script validates ref heaptype s33 encoding in rw_abi signature scan', async () => {
+    const script = buildWorkerScript({
+        alloc: 'alloc_input',
+        call: 'run',
+        outPtr: 'out_ptr',
+        memory: 'memory',
+        maxInputBytes: 64,
+        maxOutputBytes: 64,
+    });
+    const posted = [];
+    const fakeSelf = {
+        onmessage: null,
+        postMessage(msg, transfer) { posted.push({ msg, transfer }); },
+    };
+    new Function('self', script)(fakeSelf);
+
+    class FakeCompileError extends Error {}
+    class FakeMemory {}
+    const stubExports = [
+        { name: 'alloc_input', kind: 'function' },
+        { name: 'run', kind: 'function' },
+        { name: 'out_ptr', kind: 'function' },
+        { name: 'memory', kind: 'memory' },
+        { name: RW_ABI_EXPORT, kind: 'function' },
+    ];
+    let instantiateCalls = 0;
+    const stubWasm = {
+        CompileError: FakeCompileError,
+        Memory: FakeMemory,
+        Module: { imports: () => [], exports: () => stubExports },
+        compile: async () => ({}),
+        instantiate: async () => {
+            instantiateCalls += 1;
+            return {
+                exports: {
+                    alloc_input: () => 16,
+                    run: () => 0,
+                    out_ptr: () => 16,
+                    memory: new FakeMemory(),
+                    [RW_ABI_EXPORT]: () => RW_ABI_VERSION,
+                },
+            };
+        },
+    };
+    const wasmWithRefValtype = (vt, complete = true) => {
+        const typeBody = [0x02, 0x60, 0x00, 0x01, 0x7f, 0x60, 0x01, ...vt, ...(complete ? [0x00] : [])];
+        const expName = [...RW_ABI_EXPORT].map((c) => c.charCodeAt(0));
+        const expBody = [0x01, expName.length, ...expName, 0x00, 0x00];
+        return new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, typeBody.length, ...typeBody,
+            0x03, 0x02, 0x01, 0x00,
+            0x07, expBody.length, ...expBody,
+        ]);
+    };
+
+    await withGlobals({ WebAssembly: stubWasm }, async () => {
+        for (const vt of [
+            [0x63, 0x70],
+            [0x64, 0x6e],
+            [0x63, 0x69],
+            [0x64, 0x74],
+            [0x63, 0x00],
+            [0x63, 0x80, 0x00],
+            [0x63, 0x3f],
+            [0x63, 0xff, 0x00],
+            [0x63, 0x80, 0x80, 0x80, 0x80, 0x00],
+            [0x63, 0xff, 0xff, 0xff, 0xff, 0x0f],
+        ]) {
+            instantiateCalls = 0;
+            await fakeSelf.onmessage({ data: { kind: 'init', wasm: wasmWithRefValtype(vt).buffer } });
+            assert.deepEqual(
+                { msg: posted.shift().msg, instantiateCalls },
+                { msg: { kind: 'ready' }, instantiateCalls: 1 },
+                `expected ready for ${vt.map((b) => b.toString(16).padStart(2, '0')).join(' ')}`,
+            );
+        }
+        for (const [vt, complete] of [
+            [[0x63, 0x7f], true],
+            [[0x64, 0x7f], true],
+            [[0x63, 0x40], true],
+            [[0x63, 0x68], true],
+            [[0x63, 0x75], true],
+            [[0x63, 0xf0, 0x7f], true],
+            [[0x64, 0xff, 0x7f], true],
+            [[0x63, 0x80, 0x80, 0x80, 0x80, 0x10], true],
+            [[0x63, 0x80, 0x80, 0x80, 0x80, 0x70], true],
+            [[0x63, 0xff, 0xff, 0xff, 0xff, 0x7f], true],
+            [[0x63, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00], true],
+            [[0x63], false],
+            [[0x63, 0x80], false],
+        ]) {
+            instantiateCalls = 0;
+            await fakeSelf.onmessage({ data: { kind: 'init', wasm: wasmWithRefValtype(vt, complete).buffer } });
+            assert.deepEqual(
+                { msg: posted.shift().msg, instantiateCalls },
+                { msg: { kind: 'invalid_module', reason: 'abi_invalid' }, instantiateCalls: 0 },
+                `expected abi_invalid for ${vt.map((b) => b.toString(16).padStart(2, '0')).join(' ')}`,
+            );
+        }
+    });
 });

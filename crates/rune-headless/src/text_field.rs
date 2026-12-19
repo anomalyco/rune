@@ -393,6 +393,20 @@ impl TextField {
         self
     }
 
+    /// Whether dragging inside a non-empty selection starts a built-in text drag
+    /// ([`El::drag_selection`]). On by default (`true`).
+    pub fn drag_selection(mut self, on: bool) -> Self {
+        self.edits.visual(move |e| e.drag_selection(on));
+        self
+    }
+
+    /// Whether dropping plain text inserts it into this field
+    /// ([`El::accepts_text_drop`]). On by default (`true`).
+    pub fn accepts_text_drop(mut self, on: bool) -> Self {
+        self.edits.visual(move |e| e.accepts_text_drop(on));
+        self
+    }
+
     text_field_setters! {
         /// Overrides the inner editor's element key.
         [some_into] key(key: impl Into<String>) => key;

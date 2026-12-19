@@ -330,6 +330,7 @@ fn a_muted_clip_keeps_its_audio_stream_selected_and_with_no_sound_output() {
         generation: 0,
         looping: false,
         sound: None,
+        output_device: None,
         notify: Box::new(|| {}),
         clock: Arc::new(audio::Clock::default()),
         started: rune_core::time::now(),

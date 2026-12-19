@@ -370,6 +370,8 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                         || inst.layer_blend() != l.blend
                         || inst.layer_blend_mode() != l.blend_mode
                         || inst.layer_isolated() != l.isolated
+                        || inst.layer_filter() != l.filter
+                        || inst.layer_mips() != l.mips
                         || layer_blur::sigma(inst.params[2]) != 0.0
                         || inst.layer_transform().is_some()
                         || inst.layer_fade_stops().is_some()
@@ -388,7 +390,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                         .targets
                         .get(i)
                         .and_then(Option::as_ref)
-                        .filter(|t| t.cache == Some(key))
+                        .filter(|t| t.cache == Some(key) && crate::layers::filter::target_cache_ready(t))
                         .map(|t| t.content_size)
                     else {
                         return false;
@@ -648,6 +650,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                     any_target = true;
                     if !layers.targets[i].as_ref().is_some_and(|t| {
                         t.cache == Some(key)
+                            && crate::layers::filter::target_cache_ready(t)
                             && stops_valid(t, l.fade_stops)
                             && layers.slabs.quad_has_bytes(t.slab_slot.index())
                     }) {
@@ -701,12 +704,20 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
             if (l.blend == Blend::PlusLighter && core.additive.is_none())
                 || (l.blur > 0.0 && layers.blur.is_none())
                 || (uses_standard_composite
+                    && l.uses_filtered_composite()
+                    && layers.filtered_affine.as_ref().is_none_or(crate::layers::filter::FilteredAffinePipelines::is_unavailable))
+                || (l.mips
+                    && matches!(disp, Disposition::Render { .. } | Disposition::Cached { .. })
+                    && (layers.mipmap_gen.is_none() || layers.mip_sampler.is_none()))
+                || (uses_standard_composite
+                    && !l.uses_filtered_composite()
                     && matches!(
                         l.turn,
                         Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))
                     )
                     && layers.affine.is_none())
                 || (uses_standard_composite
+                    && !l.uses_filtered_composite()
                     && !l.blend_mode.is_normal()
                     && layers.blend_pipelines.is_empty())
             {

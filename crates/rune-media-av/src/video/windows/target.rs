@@ -1,9 +1,19 @@
 //! Media targets accepted by Media Foundation, validated before anything loads or touches the
 //! network or filesystem.
 
+use super::super::source::looks_like_hls_url;
 use super::super::{MediaSource, MediaStream};
 use crate::win_com::{wide_nul, wide_os_nul};
 use std::path::{Component, Path, PathBuf, Prefix};
+
+/// Diagnostic returned when a Windows Media Foundation target is a remote HLS playlist URL.
+pub(super) const HLS_UNSUPPORTED_ERROR: &str =
+    "HLS (.m3u8) is not supported by Windows Media Foundation; use progressive MP4/WebM or Player::stream";
+
+/// Returns `true` when `url` is a remote `http(s)://` URL whose path ends in `.m3u8`.
+pub(super) fn is_remote_hls_url(url: &str) -> bool {
+    (url.starts_with("http://") || url.starts_with("https://")) && looks_like_hls_url(url)
+}
 
 /// Validated media target before Media Foundation loads or touches the network/filesystem.
 pub(super) enum Target {
@@ -26,7 +36,12 @@ impl Target {
                 let (path, ext) = validate_local_file(&path)?;
                 Ok(Self::Local { path, ext })
             }
-            MediaSource::Url(url) if url.starts_with("http://") || url.starts_with("https://") => Ok(Self::Remote(wide_nul(url.as_str()))),
+            MediaSource::Url(url) if url.starts_with("http://") || url.starts_with("https://") => {
+                if looks_like_hls_url(url) {
+                    return Err(HLS_UNSUPPORTED_ERROR.to_owned());
+                }
+                Ok(Self::Remote(wide_nul(url.as_str())))
+            }
             MediaSource::Url(url) => Err(url_err_cold("unsupported URL", url)),
             MediaSource::Stream(stream) => {
                 // Validate the borrowed extension first; lowercase it into an owned `String` once.
@@ -228,3 +243,7 @@ fn percent_decode(input: &str) -> Option<String> {
     }
     String::from_utf8(out).ok()
 }
+
+#[cfg(test)]
+#[path = "target_tests.rs"]
+mod tests;

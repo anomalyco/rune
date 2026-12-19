@@ -94,6 +94,7 @@ pub struct Adapter {
     scroll_offset_handler: Option<ScrollOffsetHandler>,
     action_batch_handler: Option<ActionBatchHandler>,
     reactivate_handler: Option<ReactivateHandler>,
+    text_pattern_handler: Option<ReactivateHandler>,
 }
 
 impl Adapter {
@@ -135,6 +136,7 @@ impl Adapter {
             scroll_offset_handler: None,
             action_batch_handler: None,
             reactivate_handler: None,
+            text_pattern_handler: None,
         }
     }
 
@@ -164,6 +166,13 @@ impl Adapter {
     /// context back to active (`true -> false`) so the host publishes a fresh snapshot.
     pub fn with_reactivate_handler(mut self, handler: impl Fn() + Send + Sync + 'static) -> Self {
         self.reactivate_handler = Some(ReactivateHandler::new(handler));
+        self
+    }
+
+    /// Installs a wake callback invoked when an external `TextPattern` / `TextChildPattern` query
+    /// latches lazy static `Role::TextRun` expansion (reset on `Dormant` or deactivation).
+    pub fn with_text_pattern_handler(mut self, handler: impl Fn() + Send + Sync + 'static) -> Self {
+        self.text_pattern_handler = Some(ReactivateHandler::new(handler));
         self
     }
 
@@ -342,6 +351,7 @@ impl Adapter {
                         self.scroll_offset_handler.clone(),
                         self.action_batch_handler.clone(),
                         self.reactivate_handler.clone(),
+                        self.text_pattern_handler.clone(),
                         false,
                     );
                     context.note_uia_query();
@@ -368,6 +378,7 @@ impl Adapter {
                         self.scroll_offset_handler.clone(),
                         self.action_batch_handler.clone(),
                         self.reactivate_handler.clone(),
+                        self.text_pattern_handler.clone(),
                         true,
                     );
                     context.note_uia_query();
@@ -421,9 +432,10 @@ impl Adapter {
     }
 
     /// Returns whether the live UIA context is in query-silence dormancy (`Dormant`).
-    pub fn is_dormant(&self) -> bool {
-        self.context().is_some_and(|c| c.is_dormant())
-    }
+    pub fn is_dormant(&self) -> bool { self.context().is_some_and(|c| c.is_dormant()) }
+
+    /// Returns whether an active external `TextPattern` query requested static `Role::TextRun`s.
+    pub fn is_text_pattern_requested(&self) -> bool { self.context().is_some_and(|c| c.is_text_pattern_requested()) }
 
     /// Elapsed monotonic time since the most recent external UIA query on this adapter's context.
     pub fn last_uia_query_elapsed(&self) -> Option<Duration> {
@@ -437,9 +449,7 @@ impl Adapter {
     }
 
     /// Wakes a dormant context without invoking `reactivate_handler`; returns `true` if woken.
-    pub fn wake_from_dormant(&self) -> bool {
-        self.context().is_some_and(|c| c.wake_from_dormant())
-    }
+    pub fn wake_from_dormant(&self) -> bool { self.context().is_some_and(|c| c.wake_from_dormant()) }
 
     /// Checks dormancy eligibility at `now` and invokes `commit` with an atomic latch closure so
     /// the host can hold its inbox lock while flipping `dormant = true`. Returns `Ok(true)` on
@@ -462,30 +472,19 @@ impl Adapter {
 
     /// Deterministic test seam marking the active UIA context as traversed without requiring a
     /// real Win32 `HWND` for `UiaReturnRawElementProvider`.
-    #[doc(hidden)]
-    pub fn mark_tree_traversed_for_test(&self) {
-        if let Some(c) = self.context() {
-            c.mark_tree_traversed();
-        }
-    }
+    #[doc(hidden)] pub fn mark_tree_traversed_for_test(&self) { if let Some(c) = self.context() { c.mark_tree_traversed(); } }
 
     /// Deterministic test seam recording an incoming UIA query on the active context.
-    #[doc(hidden)]
-    pub fn note_uia_query_for_test(&self) -> bool {
-        self.context().is_some_and(|c| c.note_uia_query())
-    }
+    #[doc(hidden)] pub fn note_uia_query_for_test(&self) -> bool { self.context().is_some_and(|c| c.note_uia_query()) }
+
+    /// Deterministic test seam simulating a `GetPatternProvider` query on `node_id`.
+    #[doc(hidden)] pub fn query_pattern_for_test(&self, node_id: NodeId, pattern_id: i32) -> bool { self.context().is_some_and(|c| c.query_pattern_for_test(node_id, pattern_id)) }
 
     /// Deterministic test seam simulating an external COM action on the active context.
-    #[doc(hidden)]
-    pub fn submit_action_for_test(&self, request: ActionRequest) -> bool {
-        self.context().is_some_and(|c| c.submit_action_for_test(request))
-    }
+    #[doc(hidden)] pub fn submit_action_for_test(&self, request: ActionRequest) -> bool { self.context().is_some_and(|c| c.submit_action_for_test(request)) }
 
     /// Returns the number of cached COM `PlatformNode`s currently held by this adapter.
-    #[doc(hidden)]
-    pub fn cached_platform_node_count(&self) -> usize {
-        self.context().map_or(0, |c| c.platform_node_count())
-    }
+    #[doc(hidden)] pub fn cached_platform_node_count(&self) -> usize { self.context().map_or(0, |c| c.platform_node_count()) }
 
     /// Queries UI Automation's process-wide client-listener flag. Call strictly outside any lock.
     pub fn uia_clients_are_listening() -> bool {

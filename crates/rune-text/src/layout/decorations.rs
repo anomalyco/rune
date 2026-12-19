@@ -241,10 +241,20 @@ impl TextSystem {
         &self, layout: &BrokenParagraph, lines: std::ops::Range<usize>, spans: &[Span], rings: &[(u32, u32, Color, f32)],
         radius: f32, scale: f32, origin: [f32; 2], out: &mut Vec<D>,
     ) {
-        if lines.is_empty() || spans.iter().all(|s| s.bg.is_none() && s.underline.is_none()) {
+        if lines.is_empty() {
             return;
         }
-        let layout_spans: Vec<&Span> = super::span::layout_spans(spans).collect();
+        let (mut layout_count, mut has_deco) = (0usize, false);
+        for s in super::span::layout_spans(spans) {
+            layout_count += 1;
+            if s.bg.is_some() || s.underline.is_some() {
+                has_deco = true;
+            }
+        }
+        if !has_deco {
+            return;
+        }
+        let layout_spans = LayoutSpans::new(spans, layout_count);
         let mut ring_lookup = RingLookup::new(rings);
         let radius = radius * scale;
         for li in lines.start..lines.end.min(layout.len()) {
@@ -257,7 +267,7 @@ impl TextSystem {
                 if ink == 0 {
                     continue;
                 }
-                let Some(&s) = layout_spans.get(ink as usize - 1) else { continue };
+                let Some(s) = layout_spans.get(ink as usize - 1) else { continue };
                 let x0 = origin[0] + gr.offset();
                 let w = gr.advance();
                 let run_base = gr.baseline();
@@ -730,6 +740,72 @@ impl StrikeSpanIndex {
     }
 }
 
+const INLINE_LAYOUT_SPANS: usize = 64;
+const MAX_LAYOUT_SPAN_SCRATCH: usize = 2048;
+
+thread_local! {
+    static LAYOUT_SPAN_SCRATCH: std::cell::Cell<Vec<usize>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+enum LayoutSpans<'a> {
+    Identity(&'a [Span]),
+    Inline { spans: &'a [Span], idx: [u32; INLINE_LAYOUT_SPANS], len: usize },
+    Heap { spans: &'a [Span], idx: Vec<usize> },
+}
+
+impl<'a> LayoutSpans<'a> {
+    #[inline]
+    fn new(spans: &'a [Span], layout_count: usize) -> Self {
+        if layout_count == spans.len() {
+            return Self::Identity(spans);
+        }
+        let base = spans.as_ptr().addr();
+        let stride = std::mem::size_of::<Span>();
+        if layout_count <= INLINE_LAYOUT_SPANS && u32::try_from(spans.len()).is_ok() {
+            let mut idx = [0u32; INLINE_LAYOUT_SPANS];
+            for (slot, s) in super::span::layout_spans(spans).enumerate() {
+                idx[slot] = ((std::ptr::from_ref(s).addr() - base) / stride) as u32;
+            }
+            Self::Inline { spans, idx, len: layout_count }
+        } else {
+            let mut heap = LAYOUT_SPAN_SCRATCH.try_with(std::cell::Cell::take).unwrap_or_default();
+            heap.clear();
+            heap.reserve(layout_count);
+            for s in super::span::layout_spans(spans) {
+                heap.push((std::ptr::from_ref(s).addr() - base) / stride);
+            }
+            Self::Heap { spans, idx: heap }
+        }
+    }
+
+    #[inline]
+    fn get(&self, ordinal: usize) -> Option<&'a Span> {
+        match self {
+            Self::Identity(spans) => spans.get(ordinal),
+            Self::Inline { spans, idx, len } => (ordinal < *len).then(|| &spans[idx[ordinal] as usize]),
+            Self::Heap { spans, idx } => idx.get(ordinal).map(|&i| &spans[i]),
+        }
+    }
+}
+
+impl Drop for LayoutSpans<'_> {
+    fn drop(&mut self) {
+        if let Self::Heap { idx, .. } = self {
+            let mut buf = std::mem::take(idx);
+            buf.clear();
+            if buf.capacity() <= MAX_LAYOUT_SPAN_SCRATCH {
+                if LAYOUT_SPAN_SCRATCH
+                    .try_with(|c| {
+                        let prev = c.take();
+                        c.set(if prev.capacity() > buf.capacity() { prev } else { buf });
+                    })
+                    .is_err()
+                {}
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Visit { DecoRing, StrikeItem, StrikeSpan, HighlightRun, StyledRun, SpanBoxRun }
 
@@ -764,3 +840,39 @@ pub(super) fn take_span_box_run_visits() -> usize { VISITS.with(|v| v[5].replace
 #[cfg(test)]
 #[path = "decorations_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod layout_spans_tests {
+    use super::*;
+
+    #[test]
+    fn layout_spans_index_matches_filter_across_all_tiers() {
+        let cases: Vec<Vec<Span>> = vec![
+            vec![],
+            (0..5).map(|i| Span::new(i, i + 1).bold()).collect(),
+            (0..40)
+                .map(|i| {
+                    if i % 3 == 0 { Span::new(i, i) }
+                    else if i % 2 == 0 { Span::new(i, i + 1).color(Color::WHITE) }
+                    else { Span::new(i, i + 1).underline(Color::BLACK) }
+                })
+                .collect(),
+            (0..220)
+                .map(|i| {
+                    if i % 2 == 0 { Span::new(i, i + 1).color(Color::WHITE) }
+                    else { Span::new(i, i + 1).bold() }
+                })
+                .collect(),
+        ];
+        for _ in 0..2 {
+            for spans in &cases {
+                let expected: Vec<&Span> = super::super::span::layout_spans(spans).collect();
+                let indexed = LayoutSpans::new(spans, expected.len());
+                for (i, &exp) in expected.iter().enumerate() {
+                    assert_eq!(indexed.get(i), Some(exp));
+                }
+                assert_eq!(indexed.get(expected.len()), None);
+            }
+        }
+    }
+}

@@ -40,7 +40,7 @@ use super::*;
 /// with [`El::trailing_on_last_line`](crate::El::trailing_on_last_line).
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn compute_layout_with_trailing(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &[Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
-    compute_layout_inner(taffy, root, room, false, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, false);
+    compute_layout_inner(taffy, root, room, false, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, false, true);
 }
 
 /// Like [`compute_layout_with_trailing`], measuring every non-empty unmasked `.secure()` text leaf
@@ -49,14 +49,14 @@ use super::*;
 #[cfg_attr(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn compute_layout_with_trailing_masked(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &[Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
-    compute_layout_inner(taffy, root, room, false, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, true);
+    compute_layout_inner(taffy, root, room, false, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, true, true);
 }
 
 /// Like [`compute_layout_with_trailing`], releasing preserved layouts on re-measured leaves so
 /// `TextSystem`'s cache holds the sole `Rc` reference and can re-break in place without cloning.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn compute_layout_with_trailing_mut(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &mut [Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], departing_glides: Option<&mut crate::runtime::motion::tracks::DepartingGlides>) {
-    compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None, None, departing_glides, None), tables, text, scale, trailing_sizes, false);
+    compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None, None, departing_glides, None), tables, text, scale, trailing_sizes, false, true);
 }
 
 /// Like [`compute_layout_with_trailing_mut`], also storing freshly measured `Alignment::Start`
@@ -64,22 +64,22 @@ use super::*;
 /// redundant `TextSystem` lookups without clobbering reused nodes' prior `text_epoch` or elision,
 /// and recording `reused` leaves whose `ParagraphLayout` changed during measurement.
 #[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn compute_layout_with_trailing_for_solve(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &mut [Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], reused: &[memo_reuse::ReusedSpan], departing_glides: &mut crate::runtime::motion::tracks::DepartingGlides, para_changed: &mut ChangedParagraphs) {
-    compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None, Some(reused), Some(departing_glides), Some(para_changed)), tables, text, scale, trailing_sizes, false);
+#[doc(hidden)] pub fn compute_layout_with_trailing_for_solve(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &mut [Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], reused: &[memo_reuse::ReusedSpan], departing_glides: &mut crate::runtime::motion::tracks::DepartingGlides, para_changed: &mut ChangedParagraphs, has_secure: bool) {
+    compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None, Some(reused), Some(departing_glides), Some(para_changed)), tables, text, scale, trailing_sizes, false, has_secure);
 }
 
 /// Like [`compute_layout_with_trailing_mut`], recording each released leaf's prior layout identity
 /// and elision into `released` (only for stale or width-moved wrapped leaves) for in-place reflow.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn compute_layout_with_trailing_live(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, subtree: bool, nodes: &mut [Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], released: &mut ReleasedTextMap) {
-    compute_layout_inner(taffy, root, room, subtree, NodesRef::Mut(nodes, Some(released), None, None, None), tables, text, scale, trailing_sizes, false);
+    compute_layout_inner(taffy, root, room, subtree, NodesRef::Mut(nodes, Some(released), None, None, None), tables, text, scale, trailing_sizes, false, true);
 }
 
 /// Like [`compute_layout_with_trailing`], rooted at an interior definite-sized ancestor
 /// preserving its parent-space origin.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn compute_subtree_layout_with_trailing(taffy: &mut LayoutEngine, subroot: SlotId, room: Size<AvailableSpace>, nodes: &[Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
-    compute_layout_inner(taffy, subroot, room, true, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, false);
+    compute_layout_inner(taffy, subroot, room, true, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, false, true);
 }
 
 #[inline]
@@ -130,10 +130,10 @@ impl NodesRef<'_> {
     }
 
     #[inline]
-    fn take_matching_paragraphs(&mut self, i: usize, avail_w: AvailableSpace, scale: f32) -> Option<TextLayout> {
+    fn take_matching_paragraphs(&mut self, i: usize, avail_w: AvailableSpace, scale: f32, has_secure: bool) -> Option<TextLayout> {
         let Self::Mut(nodes, released, _, _, para_changed) = self else { return None };
         let is_input = nodes[i].input.is_some();
-        if (!is_input && released.is_none() && para_changed.is_none()) || types::TreeState::node_is_secure_in(nodes, i) { return None; }
+        if (!is_input && released.is_none() && para_changed.is_none()) || (has_secure && types::TreeState::node_is_secure_in(nodes, i)) { return None; }
         let spec = nodes[i].text()?;
         if spec.positioned().is_some() || spec.text_path().is_some() || spec.cold.advance_in.is_some() || spec.cold.live.is_some() || spec.redacted { return None; }
         let wrap_px = match (spec.wrap, avail_w) {
@@ -177,9 +177,10 @@ impl NodesRef<'_> {
         tables: &types::NodeTables,
         text: &TextSystem,
         scale: f32,
+        has_secure: bool,
     ) -> bool {
         let Self::Mut(nodes, released, _, departing_glides, _) = self else { return false };
-        let node_secure = types::TreeState::node_is_secure_in(nodes, i);
+        let node_secure = has_secure && types::TreeState::node_is_secure_in(nodes, i);
         let n = &mut nodes[i];
         let Some(spec) = n.text_spec() else { return false };
         if spec.cold.live.is_some()
@@ -242,6 +243,7 @@ fn compute_layout_inner(
     scale: f32,
     trailing_sizes: &[(usize, [f32; 2])],
     mask_unmasked_secure: bool,
+    has_secure: bool,
 ) {
     text.forget_diff();
     let mut min_content_cache: HashMap<(usize, bool), (u64, f32, f32, Option<(f32, f32)>)> = HashMap::default();
@@ -263,11 +265,11 @@ fn compute_layout_inner(
             } else {
                 None
             };
-            if nodes.drop_kept_for_measure(i, avail.width, tables, text, scale) {
+            if nodes.drop_kept_for_measure(i, avail.width, tables, text, scale, has_secure) {
                 dropped_in_measure.insert(i);
             }
             let can_store = nodes.can_store_single_line(i) && !dropped_in_measure.contains(&i);
-            let mut taken_input_prev = (!mask_unmasked_secure).then(|| nodes.take_matching_paragraphs(i, avail.width, scale)).flatten();
+            let mut taken_input_prev = (!mask_unmasked_secure).then(|| nodes.take_matching_paragraphs(i, avail.width, scale, has_secure)).flatten();
             let taken_input_id = match taken_input_prev.as_ref() {
                 Some(TextLayout::Paragraphs(p)) => Some((p.id(), p.waiting())),
                 _ => None,
@@ -335,7 +337,7 @@ fn compute_layout_inner(
                 };
             }
             let wrap_px = w.map(|w| if min_content { 0.0 } else { w * scale + FIT_SLACK });
-            let node_secure = types::TreeState::node_is_secure_in(nodes, i);
+            let node_secure = has_secure && types::TreeState::node_is_secure_in(nodes, i);
             let is_hidden_single_secure = nodes[i]
                 .input
                 .as_ref()

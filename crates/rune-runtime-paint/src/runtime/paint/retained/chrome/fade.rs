@@ -584,6 +584,8 @@ impl PaintRetainedChromeFadeCoreExt for RuntimeCore {
             || n.vis.border_width() != 0.0
             || n.vis.slant != 0.0
             || !n.vis.blend_mode().is_normal()
+            || !n.vis.layer_filter().is_linear()
+            || n.vis.layer_mips()
             || n.vis.has_surface()
             || n.material.is_some()
             || n.text().is_some()

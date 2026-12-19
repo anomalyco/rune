@@ -149,6 +149,20 @@ impl RuntimeCore {
         self.focused_input()?.autocorrect
     }
 
+    /// Effective Writing Tools policy of the currently focused editable text field.
+    /// Returns `None` when no editable field is focused or when it is read-only / disabled /
+    /// hidden / exiting. Always returns [`WritingTools::None`](crate::WritingTools::None) when the
+    /// field is secure (including inherited [`El::secure`](crate::El::secure) ancestry) or uses a
+    /// non-prose [`InputMode`](crate::InputMode).
+    #[cfg(any(target_os = "ios", any(test, feature = "test-helpers")))]
+    #[doc(hidden)] pub fn focused_editable_writing_tools(&self) -> Option<crate::WritingTools> {
+        self.focused_editable_input()?;
+        if self.focused_ime_is_secure() {
+            return Some(crate::WritingTools::None);
+        }
+        Some(self.focused_input()?.effective_writing_tools())
+    }
+
     /// Whether a plain Return key inserts a newline in the currently focused editable field.
     ///
     /// Matches `rune-edit`'s `Key::Enter` rule: `false` on single-line fields; `true` on

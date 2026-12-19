@@ -12,7 +12,7 @@ pub use snapshot::WindowSnapshot;
 
 #[cfg(test)]
 use rune::{FrameOutcome, FrameStage};
-use rune::{FrameCacheCounts, FrameGate, FrameObservation, SurfaceCounts};
+use rune::{FrameCacheCounts, FrameGate, FrameObservation, FrameSkip, SurfaceCounts};
 use rune_perf::live::{BinRange, CacheCounts, LatencyHistogram};
 
 use crate::activity::ActivityTracker;
@@ -60,6 +60,30 @@ pub enum Readiness {
 pub struct FrameCacheSummary {
     pub memo: CacheCounts,
     pub paint: CacheCounts,
+}
+
+/// Counts of UI-thread `Skipped` frame attempts that cleared pending, latched, or post-latch
+/// input (`FrameEncoded::retired_input`), broken down by [`FrameSkip`] reason.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RetiredInputSkipCounts {
+    pub total: u64,
+    pub timeout: u64,
+    pub covered: u64,
+    pub surface: u64,
+    pub other: u64,
+}
+
+impl RetiredInputSkipCounts {
+    #[inline]
+    pub(super) fn record(&mut self, reason: Option<FrameSkip>) {
+        self.total = self.total.saturating_add(1);
+        match reason {
+            Some(FrameSkip::Timeout) => self.timeout = self.timeout.saturating_add(1),
+            Some(FrameSkip::Covered) => self.covered = self.covered.saturating_add(1),
+            Some(FrameSkip::Surface) => self.surface = self.surface.saturating_add(1),
+            _ => self.other = self.other.saturating_add(1),
+        }
+    }
 }
 
 /// One recorded `Drawn` frame sample retained in plot/breach/peak storage.
@@ -146,6 +170,7 @@ pub struct WindowMonitor {
     pub(super) recent_breaches: Ring<FrameSample>,
     pub(super) held_peak: Option<HeldPeak>,
     pub(super) stats_window: StatsWindow,
+    pub(super) retired_input_skips: RetiredInputSkipCounts,
     app_caches: [CacheCounts; APP_CACHE_SLOTS],
     pub(super) activity: ActivityTracker,
     gauge: procwatch::Lease,
@@ -187,6 +212,7 @@ impl WindowMonitor {
             recent_breaches: Ring::new(BREACH_CAPACITY),
             held_peak: None,
             stats_window: StatsWindow::new(),
+            retired_input_skips: RetiredInputSkipCounts::default(),
             app_caches: [CacheCounts::default(); APP_CACHE_SLOTS],
             activity: ActivityTracker::default(),
             gauge: procwatch::Lease::empty(&MONITOR_GAUGE),
@@ -503,6 +529,7 @@ impl WindowMonitor {
                     update_ms: enc.update_ms(),
                     encode_ms: enc.encode_ms(),
                     input_to_frame: enc.input_to_frame(),
+                    retired_input: enc.retired_input(),
                     cache: enc.cache_counts(),
                     gpu_stats: enc.gpu_stats(),
                     exec_path: enc.exec_path(),
@@ -556,6 +583,7 @@ impl WindowMonitor {
                 self.recent_breaches.clear();
                 self.held_peak = None;
                 self.stats_window.clear();
+                self.retired_input_skips = RetiredInputSkipCounts::default();
                 self.app_caches = [CacheCounts::default(); APP_CACHE_SLOTS];
                 if self.capture.is_frozen() {
                     self.fast_paths = None;
@@ -638,8 +666,18 @@ impl WindowMonitor {
     pub(crate) fn mean_alloc_bytes(&self) -> Option<f64> {
         self.stats_window.mean_alloc_bytes()
     }
-    pub(crate) fn input_to_frame_p95(&self) -> Option<Duration> {
+    /// Rolling P95 dispatch-to-encode input latency across drawn frames in the stats window
+    /// that carried an `input_to_frame` sample. Pinned while [`Capture::Frozen`] and reset on
+    /// [`Control::Clear`].
+    pub fn input_to_frame_p95(&self) -> Option<Duration> {
         self.stats_window.input_to_frame_p95()
+    }
+
+    /// Counts of UI-thread `Skipped` frame attempts that cleared pending, latched, or post-latch
+    /// input (`FrameEncoded::retired_input`), by [`FrameSkip`] reason. Pinned while
+    /// [`Capture::Frozen`] and reset on [`Control::Clear`].
+    pub fn retired_input_skips(&self) -> RetiredInputSkipCounts {
+        self.retired_input_skips
     }
     fn worst_sample(&self) -> Option<&FrameSample> {
         self.frames
@@ -755,6 +793,7 @@ impl WindowMonitor {
             update_ms,
             encode_ms,
             input_to_frame,
+            retired_input: false,
             cache,
             gpu_stats,
             exec_path: rune_present::FrameExecPath::Unknown,

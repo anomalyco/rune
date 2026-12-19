@@ -38,6 +38,8 @@ pub(super) fn layer_is_plain_tileable(l: &Layer) -> bool {
         && !l.free
         && l.blend == Blend::SourceOver
         && l.blend_mode.is_normal()
+        && l.filter.is_linear()
+        && !l.mips
 }
 
 /// Returns `true` when `l` requires no offscreen isolation beyond caching (matching

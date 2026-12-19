@@ -191,7 +191,7 @@ fn node_vis_plain(m: &Node, allow_motion_snaps: bool) -> bool {
         && m.vis.cutouts.is_empty() && m.vis.clip.is_none()
         && m.vis.clip_radius.is_none() && m.vis.clip_corners.is_none()
         && m.vis.opacity >= 1.0 && m.vis.layer_opacity >= 1.0 && m.vis.paint_alpha == 1.0
-        && m.vis.group_opacity.is_none() && !m.group_fade() && m.vis.blend_mode().is_normal()
+        && m.vis.group_opacity.is_none() && !m.group_fade() && m.vis.blend_mode().is_normal() && m.vis.layer_filter().is_linear() && !m.vis.layer_mips()
         && m.static_scale == 1.0 && !m.scale_track() && !m.vis.screen_box()
         && !m.vis.resolve_screen_units(crate::el::ScreenScale::NONE).any()
         && m.vis.cold.get().is_none_or(|vc| {
@@ -250,7 +250,7 @@ fn stationary_clipped_ancestors(rt: &RuntimeCore, parent: usize) -> bool {
         if an.looping.is_some() || an.growth.is_some() || an.sticky.is_some()
             || an.above.is_some() || an.vis_flags.raise() || rt.paint.is_lifted_anchor(p)
             || an.vis_flags.cache() || an.vis.effect.is_some() || an.vis.backdrop_blur > 0.0
-            || !an.vis.cutouts.is_empty() || !an.vis.blend_mode().is_normal() || an.vis.layer_opacity < 1.0
+            || !an.vis.cutouts.is_empty() || !an.vis.blend_mode().is_normal() || !an.vis.layer_filter().is_linear() || an.vis.layer_mips() || an.vis.layer_opacity < 1.0
             || an.vis.cold.get().is_some_and(|vc| vc.shader.is_some() || vc.mask.is_some() || vc.motion_blur.is_some())
             || (has_active && store.is_node_animating(an.id))
             || an.live.iter().any(|b| matches!(b.property, Property::Offset | Property::Scale | Property::Rotation
@@ -371,7 +371,7 @@ fn classify_cached(rt: &RuntimeCore, ctx: &RecordCtx, inst_range: &Range<usize>,
             let (mk, cl) = (&rt.instances[ms as usize], &rt.instances[ms as usize + 1]);
             if mk.params[1] != KIND_LAYER || cl.params[1] != KIND_LAYER_END || mk.params[3] != 1.0
                 || layer_blur::sigma(mk.params[2]) != 0.0 || mk.fill[3] < 1.0
-                || mk.layer_blend() != Blend::SourceOver || !mk.layer_blend_mode().is_normal()
+                || mk.layer_blend() != Blend::SourceOver || !mk.layer_blend_mode().is_normal() || !mk.layer_filter().is_linear() || mk.layer_mips()
                 || mk.layer_transform().is_some() || mk.layer_fade_stops().is_some() || mk.fade != [0; 4]
                 || mk.clip.map(f32::to_bits) != ctx.pinh_paint_clip.map(f32::to_bits)
                 || unpack_u64_f32(mk.radii) != m.id.0 || unpack_u64_f32(mk.uv) != entry.signature { return None; }

@@ -6,7 +6,7 @@ use crate::el::layout::el_cold_setters;
 mod types;
 
 #[doc(hidden)] pub use types::InputModelFlags;
-pub use types::{Autocapitalize, Autofill, EnterKeyHint, InputMode, InputSpec, MultiCaretClick, TextGeometryLine};
+pub use types::{Autocapitalize, Autofill, EnterKeyHint, InputMode, InputSpec, MultiCaretClick, TextGeometryLine, WritingTools};
 
 /// Which Option key acts as Alt on macOS and iOS (with a hardware keyboard) while an
 /// [`El::ime_cursor`](crate::El::ime_cursor) caret holds the input method
@@ -450,6 +450,26 @@ impl El {
         ///     .autocorrect(false);
         /// ```
         [input(i)] autocorrect(on: bool) => i.autocorrect = Some(on);
+        /// Configure system Writing Tools (proofread, rewrite, summarize) for this [`text_input`].
+        ///
+        /// Defaults to [`WritingTools::Default`]. Automatically clamped to [`WritingTools::None`]
+        /// on [`El::secure`] fields (including fields inside a secure subtree) and on non-prose
+        /// [`InputMode`] values (`Email`, `Url`, `Numeric`, `Decimal`, `Tel`, `None`). Ignored
+        /// on platforms without system Writing Tools.
+        ///
+        /// ```
+        /// # use rune::{TextEdit, TextStyle, WritingTools, text_input};
+        /// # let edit = TextEdit::default();
+        /// let _ = text_input(&edit, TextStyle::new(14.0, 400.0))
+        ///     .writing_tools(WritingTools::None);
+        /// ```
+        [input(i)] writing_tools(mode: WritingTools) => {
+            i.writing_tools = if i.secure || i.edit.is_secure() {
+                WritingTools::None
+            } else {
+                mode
+            };
+        };
         /// Configure automatic text substitutions (Smart Quotes, Smart Dashes, and system Text
         /// Replacement) for this [`text_input`]. Off by default ([`TextSubstitutions::NONE`]);
         /// automatically suppressed on [`El::secure`] password fields and non-prose
@@ -540,6 +560,7 @@ impl El {
             input.edit.set_secure(true);
             input.edit.set_substitutions(crate::edit::TextSubstitutions::NONE);
             input.substitutions_override = Some(crate::edit::TextSubstitutions::NONE);
+            input.writing_tools = WritingTools::None;
             input.concealed_override = None;
             input.replacements_override = None;
             let single = input.single_line;

@@ -1,10 +1,14 @@
 //! Borrowed, allocation-free read-only snapshot over a [`WindowMonitor`].
 
+use std::time::Duration;
+
 use rune::FrameStage;
 use rune::time::Instant;
 use rune_perf::live::{BudgetVerdict, CacheCounts, LatencyHistogram};
 
-use super::{Capture, FrameCacheSummary, FrameSample, Readiness, WindowMonitor};
+use super::{
+    Capture, FrameCacheSummary, FrameSample, Readiness, RetiredInputSkipCounts, WindowMonitor,
+};
 use crate::activity::Activity;
 use crate::fast_paths::FastPathsReport;
 use crate::spans::{HostAttribution, HostSpanSummary};
@@ -98,6 +102,20 @@ impl<'a> WindowSnapshot<'a> {
 
     pub fn eligible_stage_frames(&self) -> usize {
         self.monitor.stats_window.eligible_count
+    }
+
+    /// Rolling P95 dispatch-to-encode input latency across drawn frames in the stats window
+    /// that carried an `input_to_frame` sample. Pinned while [`Capture::Frozen`] and reset on
+    /// [`crate::Control::Clear`].
+    pub fn input_to_frame_p95(&self) -> Option<Duration> {
+        self.monitor.input_to_frame_p95()
+    }
+
+    /// Counts of UI-thread `Skipped` frame attempts that cleared pending, latched, or post-latch
+    /// input (`FrameEncoded::retired_input`), by [`rune::FrameSkip`] reason. Pinned while
+    /// [`Capture::Frozen`] and reset on [`crate::Control::Clear`].
+    pub fn retired_input_skips(&self) -> RetiredInputSkipCounts {
+        self.monitor.retired_input_skips()
     }
 
     /// Rolling memo and paint-keep cache hit/miss totals across the 1,000-frame stats window.

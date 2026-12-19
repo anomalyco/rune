@@ -439,6 +439,8 @@ pub struct InputSpec {
     #[doc(hidden)] pub autocapitalize: Option<Autocapitalize>,
     /// [`El::autocorrect`]: virtual keyboard autocorrection, suggestions, and smart punctuation override.
     #[doc(hidden)] pub autocorrect: Option<bool>,
+    /// [`El::writing_tools`]: system Writing Tools (proofread, rewrite, summarize) behavior.
+    #[doc(hidden)] pub writing_tools: WritingTools,
     /// [`El::text_substitutions`] / [`El::smart_quotes`] / [`El::smart_dashes`] /
     /// [`El::text_replacement`]: explicit text-substitution settings (`None` leaves the model's
     /// own `TextEdit::substitutions` untouched, off by default).
@@ -450,6 +452,18 @@ pub struct InputSpec {
 }
 
 impl InputSpec {
+    /// Effective Writing Tools policy after clamping [`El::secure`] fields (including inherited
+    /// secure ancestry) and non-prose [`InputMode`] values (`Email`, `Url`, `Numeric`, `Decimal`,
+    /// `Tel`, `None`) to [`WritingTools::None`].
+    #[inline]
+    #[doc(hidden)] pub fn effective_writing_tools(&self) -> WritingTools {
+        if self.secure || self.edit.is_secure() || !matches!(self.input_mode, InputMode::Text | InputMode::Search) {
+            WritingTools::None
+        } else {
+            self.writing_tools
+        }
+    }
+
     /// Effective text-substitution flags after enforcing automatic suppression on secure/password
     /// fields and non-prose input modes (`Email`, `Url`, `Numeric`, `Decimal`, `Tel`, `None`).
     #[inline]
@@ -571,9 +585,31 @@ impl From<bool> for MultiCaretClick {
     }
 }
 
+/// System Writing Tools (proofread, rewrite, summarize) behavior for a [`text_input`]
+/// ([`El::writing_tools`]).
+///
+/// Mirrors UIKit's `UIWritingToolsBehavior` and AppKit's `NSWritingToolsBehavior`. Defaults to
+/// [`WritingTools::Default`], letting the platform pick the experience. Automatically clamped to
+/// [`WritingTools::None`] on [`El::secure`] fields (including fields inside a secure subtree) and
+/// on non-prose [`InputMode`] values (`Email`, `Url`, `Numeric`, `Decimal`, `Tel`, `None`).
+/// Ignored on platforms without system Writing Tools.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WritingTools {
+    /// Let the platform choose the appropriate Writing Tools experience (the default).
+    #[default]
+    Default,
+    /// Disable Writing Tools for this field (for example code, identifiers, or tokens).
+    None,
+    /// Request the limited overlay-panel Writing Tools experience when available.
+    Limited,
+    /// Request the complete inline Writing Tools experience when available.
+    Complete,
+}
+
 impl InputSpec {
     #[doc(hidden)] pub fn new(edit: TextEdit, model_flags: InputModelFlags) -> Self {
         crate::el::used::mark_edit();
+        let writing_tools = if edit.is_secure() { WritingTools::None } else { WritingTools::Default };
         Self {
             animate_layout: false,
             edit: crate::cold::SharedBox::new(edit),
@@ -647,6 +683,7 @@ impl InputSpec {
             autofill: None,
             autocapitalize: None,
             autocorrect: None,
+            writing_tools,
             substitutions_override: None,
             text_replacements: None,
             geometry: None,
@@ -738,6 +775,7 @@ impl InputSpec {
         self.autofill = None;
         self.autocapitalize = None;
         self.autocorrect = None;
+        self.writing_tools = WritingTools::Default;
         self.substitutions_override = None;
         self.text_replacements = None;
         self.geometry = None;

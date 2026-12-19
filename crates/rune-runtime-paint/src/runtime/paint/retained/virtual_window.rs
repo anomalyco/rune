@@ -8,6 +8,7 @@ use rune_motion::{NodeId, Vec2, snap::grid};
 
 #[doc(hidden)] pub mod auto_pose;
 
+use super::{stick_bottom_blocks_pose_at, stick_bottom_eval_y};
 use crate::el::virtual_list::VirtualList;
 
 use crate::present::{
@@ -160,9 +161,9 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
     }
 
     /// Like [`Self::structural_virtual_list_for_viewport`], evaluating `stick_bottom` distance and
-    /// offset bounds against `target_offset_y` when provided (for pre-arming on Notch 1 UP from
-    /// `stick_bottom` before the first frame steps `st.offset` off `st.max`) while keeping live
-    /// `st.offset` validation for actual `PoseOnly` admission.
+    /// offset bounds against `target_offset_y` when provided — or [`stick_bottom_eval_y`] when
+    /// `sc.stick_bottom` is set (so Notch 1 UP's `WheelEase` target is evaluated before `st.offset`
+    /// clears `st.max - AT_BOTTOM`, failing closed on `ends_at_end()` and non-finite targets).
     fn structural_virtual_list_for_viewport_at(
         &self,
         viewport_idx: usize,
@@ -178,7 +179,15 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
         let Some(sc) = scroll_node.scroll else { return Err(()) };
         if scroll_node.scroll_axes != crate::el::ScrollAxes::Y || scroll_node.scroll_snap.is_some() { return Err(()); }
         let Some(st) = self.scroll.scrolls.get(&viewport_id) else { return Err(()) };
-        let eval_y = target_offset_y.map_or(st.offset, f64::from);
+        let explicit_y = target_offset_y.map(f64::from);
+        let eval_y = match explicit_y {
+            Some(y) => y,
+            None if sc.stick_bottom => {
+                let Some(y) = stick_bottom_eval_y(st) else { return Err(()) };
+                y
+            }
+            None => st.offset,
+        };
         let live_held = if st.pinned() || st.laid().is_some() {
             st.held
         } else if let Some(p) = self.scene.presented(viewport_id) {
@@ -188,9 +197,7 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
             st.held
         };
         if st.pinned()
-            || (sc.stick_bottom
-                && (st.slack.moving()
-                    || eval_y >= st.max - crate::runtime::scroll::bottom::AT_BOTTOM))
+            || (sc.stick_bottom && stick_bottom_blocks_pose_at(st, explicit_y))
             || live_held
             || st.slack.height() != 0.0
             || st.laid().is_some()

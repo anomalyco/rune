@@ -232,6 +232,7 @@ pub struct FrameEncoded {
     update_ms: Option<f64>,
     encode_ms: Option<f64>,
     input_to_frame: Option<Duration>,
+    retired_input: bool,
     cache_counts: Option<FrameCacheCounts>,
     gpu_stats: Option<super::gpu::FrameGpuStats>,
     urgent_admitted: bool,
@@ -336,6 +337,12 @@ impl FrameEncoded {
         /// finished (`at()`). Measures dispatch-to-encoding, not scanout or causality. Each input
         /// pairs once; `None` when no input preceded this frame or the host does not track it.
         input_to_frame: Option<Duration>;
+        /// Whether this UI-thread `Skipped` attempt cleared pending, latched, or post-latch input
+        /// tracked for [`input_to_frame`](Self::input_to_frame). Always `false` for `Drawn`,
+        /// `Unchanged`, skips with no tracked input, and buffered off-thread skips (such as
+        /// drained pose-lease timeouts, which leave the UI input timer untouched). Pair with
+        /// [`skipped`](Self::skipped) to distinguish `Timeout`, `Surface`, and `Covered`.
+        retired_input: bool;
         /// Per-frame memo and paint-keep cache hit/miss counts for `Drawn` frames when supplied by
         /// the host; `None` for `Unchanged`, `Skipped`, or synthetic reports without runtime stats.
         cache_counts: Option<FrameCacheCounts>;

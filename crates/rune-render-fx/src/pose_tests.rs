@@ -20,7 +20,7 @@ fn make_layer(begin: u32, end: u32) -> Layer {
         opacity: 0.5,
         blend: Blend::SourceOver,
         blend_mode: BlendMode::Normal,
-        isolated: false,
+        isolated: false, filter: crate::LayerFilter::Linear, mips: false,
         blur: 0.0,
         blur_atlas: false,
         shader: None,

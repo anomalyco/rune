@@ -23,6 +23,7 @@ pub(crate) mod lazy_lines;
 pub(crate) mod session;
 pub(crate) mod traits;
 pub(crate) mod undo;
+pub(crate) mod writing_tools;
 
 #[cfg(test)]
 mod autocap_tests;
@@ -42,3 +43,5 @@ mod terminal_delete_tests;
 mod tests;
 #[cfg(test)]
 mod undo_tests;
+#[cfg(test)]
+mod writing_tools_tests;

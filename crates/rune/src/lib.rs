@@ -354,7 +354,7 @@ pub use el::{
     GridTrack, GrowthSpec, HasPopup, HelpKey, HoverOffsetHandler,
     ImePurpose, InlineIcon, InlineImage, InlineTextStr, InputCause, InputCopyHandler, InputMode,
     InputPasteHandler, InputPress, InputPressHandler, IntoPressHandler, IntoTextStr, JustifyItems,
-    JustifySelf, KeyHandler, KeyboardDismissMode, LargeContentSpec, LayoutHandler, LineFill,
+    JustifySelf, KeyHandler, KeyboardDismissMode, LargeContentSpec, LayerFilter, LayoutHandler, LineFill,
     LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, LiveRegion,
     MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, MagicTapHandler,
     MagnifyHandler, OptionAsAlt, Orientation, Outline, OverlayTarget, OverscrollBehavior,
@@ -370,7 +370,7 @@ pub use el::{
     SystemContextMenuActionHandler, SystemContextMenuBuildHandler, TextAnchor, TextGeometryLine,
     TextHelp, TextPath, TextShadow, TextStr, TextStroke, TouchHandler, Tx, TxHandler, ValueHandler,
     VirtualFill, VirtualItems, VisibleRows, VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey,
-    WheelForward, WheelHandler, anchor_rect, anchor_rect_in, auto_grow, canvas, canvas_live,
+    WheelForward, WheelHandler, WritingTools, anchor_rect, anchor_rect_in, auto_grow, canvas, canvas_live,
     canvas_vector, canvas_vector_fit, canvas_with, canvas_with_live, col, col_reverse, edit_access,
     edit_access_opt, effect, el, grid, hairline, icon, lottie, lottie_fit, lottie_static,
     positioned_text, rich, rich_shared, row, row_reverse, rule, secret_edit_access,
@@ -873,13 +873,15 @@ pub use rune_media_surface::{
 #[cfg(feature = "full-runtime")]
 #[cfg(feature = "media")]
 pub use rune_media_av::{
-    AudioBackend, AudioClip, AudioClipError, AudioClipPlayer, AudioEvent, AudioInputCallback,
-    AudioInputConfig, AudioInputDevice, AudioInputError, AudioInputFeeder, AudioInputState,
-    AudioInputStream, AudioLoopBounds, AudioMixerOutput, AudioOutput, AudioOutputError,
-    AudioOutputSpec, AudioOutputState, AudioPosition, AudioPushError, AudioRenderCallback,
+    AudioBackend, AudioClip, AudioClipError, AudioClipPlayer, AudioDeviceEvent, AudioDeviceWatcher,
+    AudioEvent, AudioInputCallback, AudioInputConfig, AudioInputDevice, AudioInputError,
+    AudioInputFeeder, AudioInputState, AudioInputStream, AudioLoopBounds, AudioMixerOutput,
+    AudioOutput, AudioOutputDevice, AudioOutputError, AudioOutputSpec, AudioOutputState,
+    AudioPosition, AudioPushError, AudioRenderCallback,
     AudioRenderInfo, AudioTrim, BarrierFailure, BarrierStatus, BeatMarker, ByteStream,
     CallbackPcmSource, ClockError, ClockMode, DEFAULT_FALLBACK_GOP_WINDOW,
-    DEFAULT_THUMBNAIL_MAX_SIDE, DecodePriority, DecodeTicket, DecodedThumbnail, FakeMicrophone,
+    DEFAULT_THUMBNAIL_MAX_SIDE, DecodePriority, DecodeTicket, DecodedThumbnail, FakeAudioDevices,
+    FakeAudioDevicesGuard, FakeMicrophone,
     FakeVoice, FrameBarrier, FrameBudget, FrameClock, FrameKey, FrameRequest, FrameRingCache,
     GopBatch, GopBatchPlan, GopDecodeRequest, GopDecoderFactory, GopDecoderSession, GopIndex,
     GopRange, KeyframeEntry, Level, MAX_THUMBNAIL_DIMENSION, MediaInfo, MediaRequest, MediaSource,
@@ -899,7 +901,7 @@ pub use rune_media_av::{
     VoiceMic, VoicePushError, VoiceSpeaker, VoiceSpec, VoiceState, WarmupPlan, WaveformBin,
     WaveformBuilder, WaveformConfig, WaveformError, WaveformJob, WaveformLevel, WaveformMipmap,
     WaveformProgress, WaveformState, WindowStreamConfig, list_audio_input_devices,
-    list_audio_input_devices_async,
+    list_audio_input_devices_async, list_audio_output_devices, list_audio_output_devices_async,
     plan_gop_batches, probe_media, resolve_thumbnail_layout, step_shuttle,
 };
 #[cfg(feature = "full-runtime")]
@@ -962,7 +964,7 @@ pub use runtime::{
     VirtualEdgeScrollStatus, VirtualEndpointGeometry, VirtualEndpointState, VirtualRangeGeometry,
     VirtualSelectionAffinity, VirtualSelectionEndpoint, VirtualSelectionHit, VirtualSelectionQuery,
     VirtualSelectionRange, VirtualSelectionRect, Waker, WheelCurve, commit_generation,
-    gesture_arena, is_live_commit, provided, register_thread_rest_hook, register_thread_trim_hook,
+    gesture_arena, is_live_commit, panic_boundary, provided, register_thread_rest_hook, register_thread_trim_hook,
     runtime_commit_generation, runtime_slot, runtime_slot_with_trim, scene_clock, scene_focus,
     scene_hover,
 };

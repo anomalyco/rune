@@ -265,7 +265,8 @@ impl ComputeModule {
     /// Submits `input` to the module and returns a one-shot [`Reply`] handle for its outcome.
     ///
     /// Admission failures ([`ModuleError::Disposed`], [`ModuleError::InputTooLarge`],
-    /// [`ModuleError::QueueFull`], and [`ModuleError::FetchFailed`]) are returned immediately
+    /// [`ModuleError::QueueFull`], [`ModuleError::FetchFailed`], [`ModuleError::Integrity`],
+    /// and [`ModuleError::InvalidModule`]) are returned immediately
     /// without invoking `wake`.
     pub fn call(
         &self,

@@ -8,13 +8,20 @@ use super::pulse::{
     PA_SAMPLE_FLOAT32LE, PA_SAMPLE_S16LE, PA_STREAM_PLAYBACK, PA_USEC_INVALID, PaBufferAttr,
     PaSampleSpec, PulseApi, PulseSink, buffer_attr, pa_format, usec_to_frames,
 };
-use super::{dlopen_library, dlsym_fn, open_with, sanitize_c_string};
+use super::pulse_pinned::{
+    PA_CONTEXT_READY, PA_ERR_NODATA, PA_STREAM_DONT_MOVE, PA_STREAM_FAILED, PA_STREAM_READY,
+    PaContextNotifyCb, PaFreeCb, PaStreamNotifyCb, PaStreamRequestCb, PaStreamSuccessCb,
+    PinnedPulseSink, PulseAsyncFns,
+};
+use super::{DlHandle, dlopen_library, dlsym_fn, open_with, sanitize_c_string};
+use crate::audio::input::linux_sources::PA_ERR_NOENTITY;
 use crate::audio::{
     AudioBackend, AudioOutputError, AudioOutputSpec, SampleFormat, SinkDevice, SinkError,
-    ValidatedSpec,
+    SinkWaker, ValidatedSpec,
 };
 use std::ffi::{CStr, c_char, c_int, c_long, c_uint, c_ulong, c_void};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 fn test_spec(format: SampleFormat) -> ValidatedSpec {
     AudioOutputSpec::new(format, 48_000, 2)
@@ -358,13 +365,17 @@ fn dlopen_missing_library_and_dlsym_missing_symbol_return_clear_errors() {
     let err = dlopen_library(c"libnonexistent_rune_audio_test_9477.so.0").unwrap_err();
     assert!(err.contains("libnonexistent_rune_audio_test_9477.so.0"), "{err}");
 
-    // `dlopen(NULL, ...)` opens the current process image; a missing symbol must fail cleanly.
+    assert!(DlHandle::open(c"libnonexistent_rune_audio_test_9477.so.0").is_err());
+
+    // `dlopen(NULL, ...)` opens the current process image; a missing symbol must fail cleanly and
+    // `DlHandle` closes the handle via `dlclose` on drop when not leaked.
     // SAFETY: `dlopen(NULL, RTLD_LAZY)` returns a valid handle for the current executable.
     let self_handle = unsafe { libc::dlopen(std::ptr::null(), libc::RTLD_LAZY) };
     assert!(!self_handle.is_null());
-    // SAFETY: `self_handle` is valid; symbol lookup fails with NULL.
+    let self_lib = DlHandle { raw: self_handle };
+    // SAFETY: `self_lib` is valid; symbol lookup fails with NULL.
     let sym_err: Result<unsafe extern "C" fn(), String> =
-        unsafe { dlsym_fn(self_handle, c"rune_definitely_missing_audio_symbol_9477") };
+        unsafe { dlsym_fn(self_lib.as_ptr(), c"rune_definitely_missing_audio_symbol_9477") };
     let msg = sym_err.unwrap_err();
     assert!(msg.contains("rune_definitely_missing_audio_symbol_9477"), "{msg}");
 }
@@ -551,4 +562,429 @@ fn missing_optional_strerror_and_alsa_delay_and_flush_failures_format_cleanly() 
         );
     });
     assert_eq!(st.closes, 1);
+}
+
+#[derive(Clone, Copy, Default)]
+enum FakeFlush { #[default] Ok, Fail, Cancelled, Running }
+
+#[derive(Default)]
+struct FakeAsyncPulse {
+    ctx_state: c_int,
+    stream_state: c_int,
+    errno: c_int,
+    device_name: Option<&'static CStr>,
+    writable_bytes: usize,
+    latency_usec: u64,
+    latency_nodata: bool,
+    last_dev: String,
+    last_flags: u32,
+    written_bytes: usize,
+    flush_mode: FakeFlush,
+    flushes: usize,
+    ops_cancelled: usize,
+    ops_unreffed: usize,
+    locks: usize,
+    unlocks: usize,
+    ml_stopped: usize,
+    ml_freed: usize,
+    ctx_disconnected: usize,
+    ctx_unreffed: usize,
+    stream_disconnected: usize,
+    stream_unreffed: usize,
+    ctx_state_cb: Option<(PaContextNotifyCb, usize)>,
+    stream_state_cb: Option<(PaStreamNotifyCb, usize)>,
+    stream_moved_cb: Option<(PaStreamNotifyCb, usize)>,
+}
+
+static FAKE_ASYNC: Mutex<Option<FakeAsyncPulse>> = Mutex::new(None);
+static ASYNC_LOCK: Mutex<()> = Mutex::new(());
+
+const ASYNC_ML_PTR: *mut c_void = 0x3001 as *mut c_void;
+const ASYNC_API_PTR: *const c_void = 0x3002 as *const c_void;
+const ASYNC_CTX_PTR: *mut c_void = 0x3003 as *mut c_void;
+const ASYNC_STREAM_PTR: *mut c_void = 0x3004 as *mut c_void;
+const ASYNC_OP_PTR: *mut c_void = 0x3005 as *mut c_void;
+
+fn with_fake_async_pulse<R>(
+    init: FakeAsyncPulse,
+    f: impl FnOnce(PulseAsyncFns) -> R,
+) -> (R, FakeAsyncPulse) {
+    let _serial = ASYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    *FAKE_ASYNC.lock().unwrap() = Some(init);
+    let api = PulseAsyncFns {
+        threaded_mainloop_new: fake_aml_new,
+        threaded_mainloop_free: fake_aml_free,
+        threaded_mainloop_start: fake_aml_start,
+        threaded_mainloop_stop: fake_aml_stop,
+        threaded_mainloop_lock: fake_aml_lock,
+        threaded_mainloop_unlock: fake_aml_unlock,
+        threaded_mainloop_get_api: fake_aml_get_api,
+        context_new: fake_actx_new,
+        context_set_state_callback: fake_actx_set_state_cb,
+        context_connect: fake_actx_connect,
+        context_get_state: fake_actx_get_state,
+        context_errno: fake_actx_errno,
+        context_disconnect: fake_actx_disconnect,
+        context_unref: fake_actx_unref,
+        stream_new: fake_astream_new,
+        stream_set_state_callback: fake_astream_set_state_cb,
+        stream_set_moved_callback: fake_astream_set_moved_cb,
+        stream_set_write_callback: fake_astream_set_write_cb,
+        stream_connect_playback: fake_astream_connect,
+        stream_get_state: fake_astream_get_state,
+        stream_get_device_name: fake_astream_get_device_name,
+        stream_writable_size: fake_astream_writable_size,
+        stream_write: fake_astream_write,
+        stream_get_latency: fake_astream_get_latency,
+        stream_flush: fake_astream_flush,
+        stream_disconnect: fake_astream_disconnect,
+        stream_unref: fake_astream_unref,
+        operation_get_state: fake_aop_get_state,
+        operation_cancel: fake_aop_cancel,
+        operation_unref: fake_aop_unref,
+        strerror: Some(fake_pa_strerror),
+    };
+    let out = f(api);
+    let final_state = FAKE_ASYNC.lock().unwrap().take().unwrap();
+    (out, final_state)
+}
+
+unsafe extern "C" fn fake_aml_new() -> *mut c_void {
+    ASYNC_ML_PTR
+}
+unsafe extern "C" fn fake_aml_free(_m: *mut c_void) {
+    if let Some(st) = FAKE_ASYNC.lock().unwrap().as_mut() {
+        st.ml_freed += 1;
+    }
+}
+unsafe extern "C" fn fake_aml_start(_m: *mut c_void) -> c_int {
+    0
+}
+unsafe extern "C" fn fake_aml_stop(_m: *mut c_void) {
+    if let Some(st) = FAKE_ASYNC.lock().unwrap().as_mut() {
+        st.ml_stopped += 1;
+    }
+}
+unsafe extern "C" fn fake_aml_lock(_m: *mut c_void) {
+    if let Some(st) = FAKE_ASYNC.lock().unwrap().as_mut() {
+        st.locks += 1;
+    }
+}
+unsafe extern "C" fn fake_aml_unlock(_m: *mut c_void) {
+    if let Some(st) = FAKE_ASYNC.lock().unwrap().as_mut() {
+        st.unlocks += 1;
+    }
+}
+unsafe extern "C" fn fake_aml_get_api(_m: *mut c_void) -> *const c_void {
+    ASYNC_API_PTR
+}
+unsafe extern "C" fn fake_actx_new(_ml: *const c_void, _name: *const c_char) -> *mut c_void {
+    ASYNC_CTX_PTR
+}
+unsafe extern "C" fn fake_actx_set_state_cb(
+    _c: *mut c_void,
+    cb: Option<PaContextNotifyCb>,
+    ud: *mut c_void,
+) {
+    if let Some(st) = FAKE_ASYNC.lock().unwrap().as_mut() {
+        st.ctx_state_cb = cb.map(|f| (f, ud as usize));
+    }
+}
+unsafe extern "C" fn fake_actx_connect(
+    c: *mut c_void,
+    _server: *const c_char,
+    _flags: u32,
+    _api: *const c_void,
+) -> c_int {
+    let cb = FAKE_ASYNC.lock().unwrap().as_ref().and_then(|st| st.ctx_state_cb);
+    if let Some((f, ud)) = cb {
+        // SAFETY: Test invokes callback registered by `PinnedPulseSink`.
+        unsafe { f(c, ud as *mut c_void) };
+    }
+    0
+}
+unsafe extern "C" fn fake_actx_get_state(_c: *const c_void) -> c_int {
+    FAKE_ASYNC.lock().unwrap().as_ref().map_or(0, |st| st.ctx_state)
+}
+unsafe extern "C" fn fake_actx_errno(_c: *const c_void) -> c_int {
+    FAKE_ASYNC.lock().unwrap().as_ref().map_or(0, |st| st.errno)
+}
+unsafe extern "C" fn fake_actx_disconnect(_c: *mut c_void) {
+    if let Some(st) = FAKE_ASYNC.lock().unwrap().as_mut() {
+        st.ctx_disconnected += 1;
+    }
+}
+unsafe extern "C" fn fake_actx_unref(_c: *mut c_void) {
+    if let Some(st) = FAKE_ASYNC.lock().unwrap().as_mut() {
+        st.ctx_unreffed += 1;
+    }
+}
+unsafe extern "C" fn fake_astream_new(
+    _c: *mut c_void,
+    _name: *const c_char,
+    _ss: *const PaSampleSpec,
+    _map: *const c_void,
+) -> *mut c_void {
+    ASYNC_STREAM_PTR
+}
+unsafe extern "C" fn fake_astream_set_state_cb(
+    _s: *mut c_void,
+    cb: Option<PaStreamNotifyCb>,
+    ud: *mut c_void,
+) {
+    if let Some(st) = FAKE_ASYNC.lock().unwrap().as_mut() {
+        st.stream_state_cb = cb.map(|f| (f, ud as usize));
+    }
+}
+unsafe extern "C" fn fake_astream_set_moved_cb(
+    _s: *mut c_void,
+    cb: Option<PaStreamNotifyCb>,
+    ud: *mut c_void,
+) {
+    if let Some(st) = FAKE_ASYNC.lock().unwrap().as_mut() {
+        st.stream_moved_cb = cb.map(|f| (f, ud as usize));
+    }
+}
+unsafe extern "C" fn fake_astream_set_write_cb(
+    _s: *mut c_void,
+    _cb: Option<PaStreamRequestCb>,
+    _ud: *mut c_void,
+) {
+}
+unsafe extern "C" fn fake_astream_connect(
+    s: *mut c_void,
+    dev: *const c_char,
+    _attr: *const PaBufferAttr,
+    flags: u32,
+    _volume: *const c_void,
+    _sync: *mut c_void,
+) -> c_int {
+    let cb = {
+        let mut g = FAKE_ASYNC.lock().unwrap();
+        let st = g.as_mut().unwrap();
+        // SAFETY: `dev` is a valid NUL-terminated C string passed by `PinnedPulseSink`.
+        st.last_dev = unsafe { CStr::from_ptr(dev) }.to_string_lossy().into_owned();
+        st.last_flags = flags;
+        st.stream_state_cb
+    };
+    if let Some((f, ud)) = cb {
+        // SAFETY: Test invokes callback registered by `PinnedPulseSink`.
+        unsafe { f(s, ud as *mut c_void) };
+    }
+    0
+}
+unsafe extern "C" fn fake_astream_get_state(_s: *const c_void) -> c_int {
+    FAKE_ASYNC.lock().unwrap().as_ref().map_or(0, |st| st.stream_state)
+}
+unsafe extern "C" fn fake_astream_get_device_name(_s: *const c_void) -> *const c_char {
+    FAKE_ASYNC
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|st| st.device_name)
+        .map_or(std::ptr::null(), CStr::as_ptr)
+}
+unsafe extern "C" fn fake_astream_writable_size(_s: *const c_void) -> usize {
+    FAKE_ASYNC.lock().unwrap().as_ref().map_or(0, |st| st.writable_bytes)
+}
+unsafe extern "C" fn fake_astream_write(
+    _s: *mut c_void,
+    _data: *const c_void,
+    nbytes: usize,
+    free_cb: Option<PaFreeCb>,
+    _offset: i64,
+    _seek: c_int,
+) -> c_int {
+    assert!(free_cb.is_none());
+    if let Some(st) = FAKE_ASYNC.lock().unwrap().as_mut() {
+        st.written_bytes += nbytes;
+    }
+    0
+}
+unsafe extern "C" fn fake_astream_get_latency(
+    _s: *mut c_void,
+    r_usec: *mut u64,
+    negative: *mut c_int,
+) -> c_int {
+    let g = FAKE_ASYNC.lock().unwrap();
+    let st = g.as_ref().unwrap();
+    if st.latency_nodata {
+        return -PA_ERR_NODATA;
+    }
+    // SAFETY: Valid out-pointers provided by `PinnedPulseSink::latency_frames`.
+    unsafe {
+        *r_usec = st.latency_usec;
+        *negative = 0;
+    }
+    0
+}
+unsafe extern "C" fn fake_astream_flush(
+    s: *mut c_void,
+    cb: Option<PaStreamSuccessCb>,
+    ud: *mut c_void,
+) -> *mut c_void {
+    let mode = {
+        let mut g = FAKE_ASYNC.lock().unwrap();
+        let st = g.as_mut().unwrap();
+        st.flushes += 1;
+        st.flush_mode
+    };
+    let ok = match mode { FakeFlush::Ok => Some(1), FakeFlush::Fail => Some(0), _ => None };
+    if let (Some(f), Some(ok)) = (cb, ok) {
+        // SAFETY: Test invokes flush callback registered by `PinnedPulseSink`.
+        unsafe { f(s, ok, ud) };
+    }
+    ASYNC_OP_PTR
+}
+unsafe extern "C" fn fake_astream_disconnect(_s: *mut c_void) -> c_int {
+    if let Some(st) = FAKE_ASYNC.lock().unwrap().as_mut() {
+        st.stream_disconnected += 1;
+    }
+    0
+}
+unsafe extern "C" fn fake_astream_unref(_s: *mut c_void) {
+    if let Some(st) = FAKE_ASYNC.lock().unwrap().as_mut() {
+        st.stream_unreffed += 1;
+    }
+}
+unsafe extern "C" fn fake_aop_get_state(_o: *const c_void) -> c_int {
+    match FAKE_ASYNC.lock().unwrap().as_ref().map(|st| st.flush_mode).unwrap_or_default() {
+        FakeFlush::Ok | FakeFlush::Fail => 1,
+        FakeFlush::Cancelled => 2,
+        FakeFlush::Running => 0,
+    }
+}
+unsafe extern "C" fn fake_aop_cancel(_o: *mut c_void) {
+    if let Some(st) = FAKE_ASYNC.lock().unwrap().as_mut() {
+        st.ops_cancelled += 1;
+    }
+}
+unsafe extern "C" fn fake_aop_unref(_o: *mut c_void) {
+    if let Some(st) = FAKE_ASYNC.lock().unwrap().as_mut() {
+        st.ops_unreffed += 1;
+    }
+}
+
+#[test]
+fn pinned_pulse_stream_sets_dont_move_and_reports_state_or_move_loss() {
+    let spec = test_spec(SampleFormat::I16);
+
+    // 1) Open passes `PA_STREAM_DONT_MOVE`, writes/flushes, tolerates `PA_ERR_NODATA`, and
+    // reports `SinkError::Lost` + wakes the worker when migrated to a different sink.
+    let (_, st) = with_fake_async_pulse(
+        FakeAsyncPulse {
+            ctx_state: PA_CONTEXT_READY,
+            stream_state: PA_STREAM_READY,
+            device_name: Some(c"alsa_output.usb-hp"),
+            writable_bytes: 4_096,
+            latency_usec: 25_000,
+            latency_nodata: true,
+            ..Default::default()
+        },
+        |api| {
+            let mut sink = PinnedPulseSink::open_with_api(api, &spec, "alsa_output.usb-hp").unwrap();
+            let woke = Arc::new(AtomicBool::new(false));
+            sink.set_waker(SinkWaker::new(woke.clone(), Weak::new(), Weak::new()));
+            assert_eq!(sink.backend(), AudioBackend::PulseAudio);
+            assert_eq!(sink.poll_status(), Ok(()));
+            assert_eq!(sink.latency_frames(), Ok(0));
+            FAKE_ASYNC.lock().unwrap().as_mut().unwrap().latency_nodata = false;
+            assert_eq!(sink.latency_frames(), Ok(1_200));
+            assert_eq!(sink.write(&[0u8; 480 * 4]), Ok(480));
+            assert_eq!(sink.flush(), Ok(()));
+            FAKE_ASYNC.lock().unwrap().as_mut().unwrap().flush_mode = FakeFlush::Fail;
+            assert!(matches!(sink.flush(), Err(SinkError::Lost(msg)) if msg.contains("failed")));
+            FAKE_ASYNC.lock().unwrap().as_mut().unwrap().flush_mode = FakeFlush::Cancelled;
+            assert!(matches!(sink.flush(), Err(SinkError::Lost(msg)) if msg.contains("cancelled")));
+            FAKE_ASYNC.lock().unwrap().as_mut().unwrap().flush_mode = FakeFlush::Running;
+            assert!(matches!(
+                sink.flush_with_timeout(std::time::Duration::ZERO),
+                Err(SinkError::Lost(msg)) if msg.contains("timed out")
+            ));
+            assert_eq!(sink.poll_status(), Ok(()));
+
+            let moved_cb = {
+                let mut g = FAKE_ASYNC.lock().unwrap();
+                let s = g.as_mut().unwrap();
+                s.device_name = Some(c"alsa_output.speakers");
+                s.stream_moved_cb.unwrap()
+            };
+            // SAFETY: Triggers the registered moved callback while `sink` is alive.
+            unsafe { (moved_cb.0)(ASYNC_STREAM_PTR, moved_cb.1 as *mut c_void) };
+            assert!(woke.load(Ordering::Acquire));
+            assert!(matches!(
+                sink.poll_status(),
+                Err(SinkError::Lost(msg)) if msg.contains("alsa_output.speakers")
+            ));
+            assert!(matches!(sink.write(&[0u8; 4]), Err(SinkError::Lost(_))));
+            assert!(matches!(sink.resume(), Err(SinkError::Lost(_))));
+        },
+    );
+    assert_eq!(st.last_dev, "alsa_output.usb-hp");
+    assert_ne!(st.last_flags & PA_STREAM_DONT_MOVE, 0);
+    assert_eq!(st.written_bytes, 480 * 4);
+    assert_eq!((st.flushes, st.ops_cancelled, st.ops_unreffed), (4, 1, 4));
+    assert_eq!(st.locks, st.unlocks);
+    assert_eq!((st.stream_disconnected, st.stream_unreffed), (1, 1));
+    assert_eq!((st.ctx_disconnected, st.ctx_unreffed), (1, 1));
+    assert_eq!((st.ml_stopped, st.ml_freed), (1, 1));
+    assert!(st.ctx_state_cb.is_none());
+    assert!(st.stream_state_cb.is_none());
+    assert!(st.stream_moved_cb.is_none());
+
+    // 2) `PA_STREAM_FAILED` after open wakes the worker and marks the stream lost.
+    let (_, st) = with_fake_async_pulse(
+        FakeAsyncPulse {
+            ctx_state: PA_CONTEXT_READY,
+            stream_state: PA_STREAM_READY,
+            device_name: Some(c"alsa_output.usb-hp"),
+            ..Default::default()
+        },
+        |api| {
+            let mut sink = PinnedPulseSink::open_with_api(api, &spec, "alsa_output.usb-hp").unwrap();
+            let woke = Arc::new(AtomicBool::new(false));
+            sink.set_waker(SinkWaker::new(woke.clone(), Weak::new(), Weak::new()));
+            let state_cb = {
+                let mut g = FAKE_ASYNC.lock().unwrap();
+                let s = g.as_mut().unwrap();
+                s.stream_state = PA_STREAM_FAILED;
+                s.stream_state_cb.unwrap()
+            };
+            // SAFETY: Triggers the registered state callback while `sink` is alive.
+            unsafe { (state_cb.0)(ASYNC_STREAM_PTR, state_cb.1 as *mut c_void) };
+            assert!(woke.load(Ordering::Acquire));
+            assert!(matches!(sink.poll_status(), Err(SinkError::Lost(_))));
+        },
+    );
+    assert_eq!(st.locks, st.unlocks);
+    assert_eq!((st.stream_disconnected, st.stream_unreffed), (0, 1));
+    assert_eq!((st.ml_stopped, st.ml_freed), (1, 1));
+
+    // 3) Silent fallback to a different sink on open is rejected with `PA_ERR_NOENTITY`.
+    let (res, st) = with_fake_async_pulse(
+        FakeAsyncPulse {
+            ctx_state: PA_CONTEXT_READY,
+            stream_state: PA_STREAM_READY,
+            device_name: Some(c"alsa_output.speakers"),
+            ..Default::default()
+        },
+        |api| PinnedPulseSink::open_with_api(api, &spec, "alsa_output.usb-hp").err(),
+    );
+    assert_eq!(res.map(|(code, _)| code), Some(PA_ERR_NOENTITY));
+    assert_eq!(st.locks, st.unlocks);
+    assert_eq!(st.ml_freed, 1);
+
+    // 4) Stream failure during open forwards `pa_context_errno` (`PA_ERR_NOENTITY`).
+    let (res, st) = with_fake_async_pulse(
+        FakeAsyncPulse {
+            ctx_state: PA_CONTEXT_READY,
+            stream_state: PA_STREAM_FAILED,
+            errno: PA_ERR_NOENTITY,
+            ..Default::default()
+        },
+        |api| PinnedPulseSink::open_with_api(api, &spec, "alsa_output.missing").err(),
+    );
+    assert_eq!(res.map(|(code, _)| code), Some(PA_ERR_NOENTITY));
+    assert_eq!(st.locks, st.unlocks);
+    assert_eq!(st.ml_freed, 1);
 }

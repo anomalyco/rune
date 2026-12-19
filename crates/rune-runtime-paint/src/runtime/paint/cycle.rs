@@ -63,6 +63,7 @@ use super::*;
     /// the last paint's indices, but a retained texture still holds the old revision's pixels.
     #[doc(hidden)] pub shape_spliced: bool,
     #[doc(hidden)] pub quiet_patched: Vec<u32>,
+    pub(super) seq_vals_scratch: Vec<f32>,
     #[doc(hidden)] pub ambient_period: Option<f64>,
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
     #[doc(hidden)] pub rewind_changed: Vec<usize>,
@@ -254,7 +255,7 @@ fn node_takes_input(m: &Node) -> bool {
 fn node_blocks_cycle(m: &Node) -> bool {
     m.vis_flags.cache() || m.vis.effect.is_some() || m.vis.backdrop_blur > 0.0
         || m.material.is_some() || m.native_view.is_some() || m.vis.has_surface() || m.vis.web_image.is_some()
-        || m.vis.cold.get().is_some_and(|c| c.shader.is_some() || c.mask.is_some() || !c.blend_mode.is_normal())
+        || m.vis.cold.get().is_some_and(|c| c.shader.is_some() || c.mask.is_some() || !c.blend_mode.is_normal() || !c.layer_filter.is_linear() || c.layer_mips)
 }
 
 impl SavedInst {
@@ -468,6 +469,7 @@ impl CyclePaint {
         shrink_vec(&mut self.scrolls, 8);
         if let Some(cp) = self.caret_pulse.as_mut() { shrink_vec(&mut cp.rects, 2); }
         shrink_vec(&mut self.quiet_patched, 16);
+        shrink_vec(&mut self.seq_vals_scratch, 16);
         #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
         { shrink_vec(&mut self.rewind_changed, 16); shrink_vec(&mut self.rewind_deltas, 16); }
         shrink_vec(&mut self.anchors, 16);
@@ -518,6 +520,7 @@ impl CyclePaint {
         self.has_inexact_rewind_cycle = false;
         self.shape_spliced = false;
         self.quiet_patched.clear();
+        self.seq_vals_scratch.clear();
         #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
         { self.rewind_changed.clear(); self.rewind_deltas.clear(); }
         self.mixed = false;

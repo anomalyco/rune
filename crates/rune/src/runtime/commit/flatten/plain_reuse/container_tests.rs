@@ -185,3 +185,436 @@ fn unchanged_deferred_offscreen_text_preserves_plain_reuse_proof() {
         plain_slot_reuse_hits()
     );
 }
+
+fn assert_plain_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &str) {
+    assert_eq!(rt.paint_keep_mismatches(), 0, "{label}: paint_keep_mismatches");
+    let (ia_slice, ib_slice) = (rt.instances(), fresh.instances());
+    assert_eq!(ia_slice.len(), ib_slice.len(), "{label}: instance count mismatch");
+    for (idx, (ia, ib)) in ia_slice.iter().zip(ib_slice).enumerate() {
+        assert_eq!(ia.rect.map(f32::to_bits), ib.rect.map(f32::to_bits), "{label}[{idx}].rect");
+        assert_eq!(ia.radii.map(f32::to_bits), ib.radii.map(f32::to_bits), "{label}[{idx}].radii");
+        assert_eq!(ia.fill.map(f32::to_bits), ib.fill.map(f32::to_bits), "{label}[{idx}].fill");
+        assert_eq!(
+            ia.border.map(f32::to_bits),
+            ib.border.map(f32::to_bits),
+            "{label}[{idx}].border"
+        );
+        assert_eq!(
+            ia.params.map(f32::to_bits),
+            ib.params.map(f32::to_bits),
+            "{label}[{idx}].params"
+        );
+        if ia.params[1] == crate::render::KIND_GLYPH && ia.radii[3] == 0.0 {
+            assert_eq!(
+                [ia.uv[2], ia.uv[3]].map(f32::to_bits),
+                [ib.uv[2], ib.uv[3]].map(f32::to_bits),
+                "{label}[{idx}].uv[2..4]"
+            );
+        } else {
+            assert_eq!(ia.uv.map(f32::to_bits), ib.uv.map(f32::to_bits), "{label}[{idx}].uv");
+        }
+        assert_eq!(ia.clip.map(f32::to_bits), ib.clip.map(f32::to_bits), "{label}[{idx}].clip");
+        assert_eq!(ia.fade, ib.fade, "{label}[{idx}].fade");
+    }
+    assert_eq!(rt.a11y_json(), fresh.a11y_json(), "{label}: a11y_json mismatch");
+    let (a, b) = (rt.core(), fresh.core());
+    assert_eq!(a.tree.nodes.len(), b.tree.nodes.len(), "{label}: node count mismatch");
+    for (idx, (na, nb)) in a.tree.nodes.iter().zip(&b.tree.nodes).enumerate() {
+        assert_eq!(na.path, nb.path, "{label}: path mismatch at {idx}");
+        assert_eq!(na.local.x.to_bits(), nb.local.x.to_bits(), "{label}: local.x at {}", na.path);
+        assert_eq!(na.local.y.to_bits(), nb.local.y.to_bits(), "{label}: local.y at {}", na.path);
+        assert_eq!(na.local.w.to_bits(), nb.local.w.to_bits(), "{label}: local.w at {}", na.path);
+        assert_eq!(na.local.h.to_bits(), nb.local.h.to_bits(), "{label}: local.h at {}", na.path);
+        assert_eq!(
+            na.target.map(f32::to_bits),
+            nb.target.map(f32::to_bits),
+            "{label}: target at {}",
+            na.path
+        );
+        assert_eq!(
+            a.tree.tables.node_inset(na).map(f32::to_bits),
+            b.tree.tables.node_inset(nb).map(f32::to_bits),
+            "{label}: inset at {}",
+            na.path
+        );
+    }
+    assert_eq!(a.hit.hits.len(), b.hit.hits.len(), "{label}: hit len mismatch");
+    for (idx, ((ida, ra), (idb, rb))) in a.hit.hits.iter().zip(&b.hit.hits).enumerate() {
+        let pa = a.tree.node_index.get(ida).map(|&i| a.tree.nodes[i].path.as_str());
+        let pb = b.tree.node_index.get(idb).map(|&i| b.tree.nodes[i].path.as_str());
+        assert_eq!(pa, pb, "{label}: hit path at {idx}");
+        assert_eq!(ra.map(f32::to_bits), rb.map(f32::to_bits), "{label}: hit rect at {idx}");
+    }
+}
+
+#[test]
+fn shared_handlers_reuse_coalesce_and_reject_capturing_closures() {
+    use super::super::{
+        plain_slot_coalesced_merges, plain_slot_reuse_hits, reset_plain_slot_reuse_hits,
+    };
+    use crate::{Color, LayoutHandler, TxHandler, el};
+
+    #[derive(Clone)]
+    struct S {
+        tick: u32,
+        pad_left: f32,
+        press_version: usize,
+        press_count: u32,
+        hover_count: u32,
+        drawn_count: u32,
+        last_captured: usize,
+        on_press: TxHandler,
+        on_hover: TxHandler,
+        on_drawn: LayoutHandler,
+    }
+
+    const FILL: Color = Color { r: 0.2, g: 0.35, b: 0.6, a: 1.0 };
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let ver = s.press_version;
+        row()
+            .key("root")
+            .size(320.0, 120.0)
+            .pl(s.pad_left)
+            .children((0..4).map(|i| {
+                el().key(format!("b-{i}"))
+                    .size(40.0, 24.0)
+                    .fill(FILL)
+                    .on_press(s.on_press.clone())
+                    .on_hover_handler(s.on_hover.clone())
+                    .on_drawn_layout_handler(s.on_drawn.clone())
+            }))
+            .child(
+                el().key("cap")
+                    .size(40.0, 24.0)
+                    .fill(FILL)
+                    .on_press(move |st: &mut S| st.last_captured = ver),
+            )
+            .child(text(format!("t{}", s.tick)).key("tick"))
+    }
+
+    let init = S {
+        tick: 0,
+        pad_left: 0.0,
+        press_version: 1,
+        press_count: 0,
+        hover_count: 0,
+        drawn_count: 0,
+        last_captured: 0,
+        on_press: TxHandler::new(|s: &mut S, _| s.press_count += 1),
+        on_hover: TxHandler::new(|s: &mut S, _| s.hover_count += 1),
+        on_drawn: LayoutHandler::new(|s: &mut S, _, _| s.drawn_count += 1),
+    };
+    let env = Env::new(true, 1.0);
+    let mut rt = Runtime::new(init, view, (320.0, 120.0), env);
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.drawn_count >= 4, "initial on_drawn_layout must fire");
+
+    let idx_of = |rt: &Runtime<S>, k: &str| {
+        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap()
+    };
+    let b0_idx = idx_of(&rt, "b-0");
+    let cap_idx = idx_of(&rt, "cap");
+
+    // 1. Measure steady update: b-0..b-3 reuse & coalesce into one span; capturing `cap` misses.
+    reset_plain_slot_reuse_hits();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tick = 1;
+        s.press_version = 42;
+    });
+    let tx = rt.transaction();
+    let measured = rt.measure(&tx);
+    assert_eq!(plain_slot_reuse_hits(), 4, "only the 4 shared-handler siblings should reuse");
+    assert_eq!(plain_slot_coalesced_merges(), 3, "4 contiguous keyed interactive siblings coalesce");
+    assert!(
+        measured.memo_reused.iter().any(|sp| {
+            sp.same_path && sp.moved && sp.new_start == b0_idx && sp.old_start == b0_idx && sp.len == 4
+        }),
+        "expected one coalesced span covering b-0..b-3, got {:?}",
+        measured.memo_reused.iter().map(|s| (s.new_start, s.len, s.same_path, s.moved)).collect::<Vec<_>>()
+    );
+    assert!(
+        !measured
+            .memo_reused
+            .iter()
+            .any(|sp| (sp.new_start..sp.new_start + sp.len).contains(&cap_idx)),
+        "capturing closure node must not enter a ReusedSpan"
+    );
+    assert!(rt.core().tree.nodes[b0_idx].is_moved_stub());
+
+    // 2. Roll back via discard_measured and confirm handlers return intact without stubs.
+    rt.core_mut().discard_measured(measured);
+    assert!(rt.core().tree.nodes.iter().all(|n| !n.is_moved_stub()));
+    assert!(
+        rt.core().tree.nodes[b0_idx]
+            .handlers
+            .get()
+            .is_some_and(|h| h.on_press.is_some() && h.on_hover.is_some() && h.on_drawn_layout.is_some()),
+        "discard_measured must restore handlers on moved plain nodes"
+    );
+
+    // 3. Commit a real rebuild, check parity, and verify shared + updated capturing handlers fire.
+    reset_plain_slot_reuse_hits();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tick = 2;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(plain_slot_reuse_hits(), 4);
+    assert_eq!(plain_slot_coalesced_merges(), 3);
+
+    let mut fresh = Runtime::new(rt.state.clone(), view, (320.0, 120.0), env);
+    fresh.frame(0.0);
+    fresh.frame(1.0 / 60.0);
+    assert_plain_parity(&rt, &fresh, "shared-handlers-coalesced");
+
+    let b0_rect = rt.core().tree.nodes[b0_idx].target;
+    rt.pointer_move(b0_rect[0] + 10.0, b0_rect[1] + 10.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.hover_count, 1, "reused on_hover handler must fire");
+    rt.click("b-0");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.press_count, 1, "reused on_press handler must fire");
+    rt.click("cap");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.last_captured, 42, "fresh capturing closure must fire updated value");
+
+    // 4. Shifting parent padding keeps b-0..b-3 reused while firing carried on_drawn_layout.
+    let drawn_before = rt.state.drawn_count;
+    reset_plain_slot_reuse_hits();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.pad_left = 12.0;
+        s.tick = 3;
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(plain_slot_reuse_hits() >= 4, "shifted siblings must still plain-reuse");
+    assert!(rt.state.drawn_count > drawn_before, "carried on_drawn_layout must fire after shift");
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+}
+
+#[test]
+fn modal_nodes_stay_excluded_including_cloned_templates() {
+    use super::super::{
+        plain_slot_coalesced_merges, plain_slot_reuse_hits, reset_plain_slot_reuse_hits,
+    };
+    use crate::{TxHandler, el};
+
+    #[derive(Clone)]
+    struct S {
+        tick: u32,
+        dismiss: TxHandler,
+        modal_template: El,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col()
+            .key("root")
+            .size(240.0, 200.0)
+            .child(el().key("modal-fresh").size(80.0, 40.0).modal_handler(false, s.dismiss.clone()))
+            .child(s.modal_template.clone())
+            .child(el().key("plain-btn").size(80.0, 24.0).on_press(s.dismiss.clone()))
+            .child(text(format!("t{}", s.tick)).key("tick"))
+    }
+
+    let dismiss = TxHandler::new(|_: &mut S, _| {});
+    let modal_template =
+        col().key("modal-cloned").size(80.0, 40.0).modal_handler(false, dismiss.clone());
+    let env = Env::new(true, 1.0);
+    let mut rt = Runtime::new(S { tick: 0, dismiss, modal_template }, view, (240.0, 200.0), env);
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+
+    let idx_of = |rt: &Runtime<S>, k: &str| {
+        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap()
+    };
+    let fresh_idx = idx_of(&rt, "modal-fresh");
+    let cloned_idx = idx_of(&rt, "modal-cloned");
+
+    reset_plain_slot_reuse_hits();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tick = 1;
+    });
+    let tx = rt.transaction();
+    let measured = rt.measure(&tx);
+    assert_eq!(plain_slot_reuse_hits(), 1, "only plain-btn may reuse; modal nodes stay excluded");
+    assert_eq!(plain_slot_coalesced_merges(), 0);
+    for (label, idx) in [("modal-fresh", fresh_idx), ("modal-cloned", cloned_idx)] {
+        assert!(
+            !measured.memo_reused.iter().any(|sp| (sp.new_start..sp.new_start + sp.len).contains(&idx)),
+            "{label} must never be placed in a ReusedSpan"
+        );
+    }
+    rt.core_mut().discard_measured(measured);
+
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tick = 2;
+    });
+    rt.frame(1.0 / 60.0);
+    let mut fresh = Runtime::new(rt.state.clone(), view, (240.0, 200.0), env);
+    fresh.frame(0.0);
+    assert_plain_parity(&rt, &fresh, "modal-excluded");
+}
+
+#[test]
+fn small_container_with_nested_and_memo_child_coalesces_and_rolls_back() {
+    use super::super::{plain_slot_reuse_hits, reset_plain_slot_reuse_hits};
+    use crate::{Color, TxHandler, el, memo};
+
+    #[derive(Clone)]
+    struct S {
+        tick: u32,
+        memo_ver: u32,
+        nested_ver: u32,
+        flip_color: bool,
+        outer_clicks: u32,
+        last_nested: u32,
+        outer_press: TxHandler,
+        nested_press_a: TxHandler,
+        nested_press_b: TxHandler,
+    }
+
+    const BLUE: Color = Color { r: 0.18, g: 0.36, b: 0.72, a: 1.0 };
+    const RED: Color = Color { r: 0.76, g: 0.22, b: 0.2, a: 1.0 };
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let nested_h = if s.nested_ver == 0 {
+            s.nested_press_a.clone()
+        } else {
+            s.nested_press_b.clone()
+        };
+        let fill = if s.flip_color { RED } else { BLUE };
+        let memo_ver = s.memo_ver;
+        col()
+            .key("root")
+            .size(320.0, 200.0)
+            .child(
+                col()
+                    .key("card")
+                    .size(240.0, 120.0)
+                    .on_press(s.outer_press.clone())
+                    .child(row().key("mid").size(120.0, 32.0).child(
+                        row().key("nested-wrap").size(120.0, 32.0).child(
+                            el().key("nested-btn").size(80.0, 24.0).fill(fill).on_press(nested_h),
+                        ),
+                    ))
+                    .child(memo("card-memo", memo_ver, move || {
+                        row()
+                            .key("memo-box")
+                            .size(120.0, 24.0)
+                            .child(text(format!("cached-{memo_ver}")).color(Color::WHITE))
+                    })),
+            )
+            .child(
+                row()
+                    .key("memo-only-wrap")
+                    .size(120.0, 24.0)
+                    .child(memo("solo-memo", 0u32, || {
+                        row().key("solo-box").size(80.0, 20.0).child(text("solo").color(Color::WHITE))
+                    })),
+            )
+            .child(text(format!("t{}", s.tick)).key("tick"))
+    }
+
+    let init = S {
+        tick: 0,
+        memo_ver: 0,
+        nested_ver: 0,
+        flip_color: false,
+        outer_clicks: 0,
+        last_nested: 0,
+        outer_press: TxHandler::new(|s: &mut S, _| s.outer_clicks += 1),
+        nested_press_a: TxHandler::new(|s: &mut S, _| s.last_nested = 1),
+        nested_press_b: TxHandler::new(|s: &mut S, _| s.last_nested = 2),
+    };
+    let env = Env::new(true, 1.0);
+    let mut rt = Runtime::new(init, view, (320.0, 200.0), env);
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    let builds0 = rt.core().commit.memo_builds();
+    let card_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("card")).unwrap();
+
+    // 1. Steady tick: `card` (6 nodes) + `memo-only-wrap` (3 nodes) coalesce into one ReusedSpan (9).
+    reset_plain_slot_reuse_hits();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tick = 1;
+    });
+    let tx = rt.transaction();
+    let measured = rt.measure(&tx);
+    assert!(
+        measured.memo_reused.iter().any(|sp| {
+            sp.same_path && sp.moved && sp.new_start == card_idx && sp.old_start == card_idx && sp.len == 9
+        }),
+        "expected card + memo-only-wrap coalesced into one 9-node ReusedSpan, got {:?}",
+        measured.memo_reused.iter().map(|s| (s.new_start, s.old_start, s.len, s.same_path, s.moved)).collect::<Vec<_>>()
+    );
+    rt.core_mut().discard_measured(measured);
+    assert!(rt.core().tree.nodes.iter().all(|n| !n.is_moved_stub()));
+
+    // 2. Commit steady rebuild and verify handlers + memo reuse count.
+    reset_plain_slot_reuse_hits();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tick = 2;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.memo_builds(), builds0, "memos must stay cached");
+    assert_eq!(rt.core().commit.memo_reuse.last_reused_nodes, 4, "only memo nodes count as memo-reused");
+    assert_eq!(plain_slot_reuse_hits(), 4);
+
+    let click_bare_card = |rt: &mut Runtime<S>| {
+        let r = rt.core().tree.nodes[card_idx].target;
+        rt.pointer_move(r[2] - 12.0, r[3] - 12.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(r[2] - 12.0, r[3] - 12.0);
+        rt.pointer_up(r[2] - 12.0, r[3] - 12.0);
+        rt.frame(1.0 / 60.0);
+    };
+    rt.click("nested-btn");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.last_nested, 1);
+    let outer_before = rt.state.outer_clicks;
+    click_bare_card(&mut rt);
+    assert_eq!(rt.state.outer_clicks, outer_before + 1, "coalesced container on_press must fire");
+
+    // 3. Swap nested handler only (same layout): container rolls back to non-reused root,
+    //    preserving `card`'s own `on_press` handler while firing the updated nested handler.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.nested_ver = 1;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.memo_builds(), builds0, "sibling memo must remain cached");
+    rt.click("nested-btn");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.last_nested, 2, "updated nested handler must fire after rollback");
+    let outer_before2 = rt.state.outer_clicks;
+    click_bare_card(&mut rt);
+    assert_eq!(
+        rt.state.outer_clicks,
+        outer_before2 + 1,
+        "PlainContainerFrame rollback must preserve the container root's on_press handler"
+    );
+
+    let mut fresh = Runtime::new(rt.state.clone(), view, (320.0, 200.0), env);
+    fresh.frame(0.0);
+    assert_plain_parity(&rt, &fresh, "nested-handler-rollback");
+
+    // 4. Mutate nested color and memo version: clean rebuild matches fresh parity.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.flip_color = true;
+        s.memo_ver = 1;
+    });
+    rt.frame(1.0 / 60.0);
+    let mut fresh2 = Runtime::new(rt.state.clone(), view, (320.0, 200.0), env);
+    fresh2.frame(0.0);
+    assert_plain_parity(&rt, &fresh2, "nested-color-and-memo-change");
+}

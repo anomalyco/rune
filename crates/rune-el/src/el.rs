@@ -116,7 +116,7 @@ pub use handlers::{
 #[doc(hidden)] pub use handlers::android_tilt_orientation_to_tilt;
 pub use help::{HelpKey, TextHelp};
 #[doc(hidden)] pub use help::{HELP_KEY, HELP_ROW, HelpKeyIcon, help_words};
-pub use input::{Autocapitalize, Autofill, EnterKeyHint, ImePurpose, InputMode, InputSpec, MultiCaretClick, OptionAsAlt, TextGeometryLine, auto_grow, edit_access, text_input};
+pub use input::{Autocapitalize, Autofill, EnterKeyHint, ImePurpose, InputMode, InputSpec, MultiCaretClick, OptionAsAlt, TextGeometryLine, WritingTools, auto_grow, edit_access, text_input};
 pub use text::{InputPress, edit_access_opt, rich_shared, secret_edit_access, secret_edit_access_opt, secret_input, text_fmt, text_static};
 #[doc(hidden)] pub use input::InputModelFlags;
 pub use items::VirtualItems;
@@ -151,7 +151,7 @@ pub use virtual_rows::{GridSection, GridSectionItem};
 #[doc(hidden)] pub use visual::{ClipAxes, DEFAULT_PERSPECTIVE_PT, PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, Transform3d, VisualColdSlot, VisualFlags, shape_has_unquantized_op, shape_has_unshiftable_ops};
 pub use visual::{Visual, VisualCold, VisualRare};
 #[doc(hidden)] pub use visuals::{GradientGeometry, LinearMask, RadialGradient, ScreenUnitOverride};
-pub use visuals::{DotCycle, DotCycleDot, Outline, RadialRadius, ScaleMode, ScreenScale, Shadow, lottie, lottie_fit, lottie_static};
+pub use visuals::{DotCycle, DotCycleDot, LayerFilter, Outline, RadialRadius, ScaleMode, ScreenScale, Shadow, lottie, lottie_fit, lottie_static};
 
 /// Transparent glyph-less text layer backed by app-placed character boxes
 /// ([`PositionedText`](crate::PositionedText)), for selectable, copyable, and accessible text over

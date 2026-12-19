@@ -15,9 +15,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use crate::win_com::wasapi::{
     IAudioClient, IAudioClock, IAudioRenderClient, IAudioStreamVolume, IMMDevice,
-    IMMDeviceEnumerator, IMMNotificationClient, NotificationHandler, notification_client,
+    IMMDeviceEnumerator, IMMEndpoint, IMMNotificationClient, NotificationHandler,
+    notification_client,
 };
-use crate::win_com::{ComResult, HResult, hr_message, pwstr_to_string_and_free};
+use crate::win_com::{ComResult, DxWrapper, HResult, hr_message, pwstr_to_string_and_free, wide_nul};
 use rune_win32::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use rune_win32::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, eConsole,
@@ -120,14 +121,19 @@ fn device_id_string(device: &IMMDevice) -> Option<String> {
 /// default render endpoint (`eConsole` or `eMultimedia`) and flags `endpoint_available` on device
 /// arrival/activation while the worker is disconnected. Allocates nothing after construction.
 struct DefaultDeviceNotifier {
+    follow_default: bool,
     default_changed: Arc<AtomicBool>,
     endpoint_available: Arc<AtomicBool>,
     disconnected: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
     wake: Arc<OwnedEvent>,
 }
 
 impl NotificationHandler for DefaultDeviceNotifier {
-    fn on_device_state_changed(&self, state: DEVICE_STATE) {
+    fn on_device_state_changed(&self, _device_id: Option<&[u16]>, state: DEVICE_STATE) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         if state == DEVICE_STATE_ACTIVE {
             if self.disconnected.load(Ordering::Acquire) {
                 self.endpoint_available.store(true, Ordering::Release);
@@ -139,19 +145,25 @@ impl NotificationHandler for DefaultDeviceNotifier {
     }
 
     fn on_device_added(&self) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         if self.disconnected.load(Ordering::Acquire) {
             self.endpoint_available.store(true, Ordering::Release);
             signal_event(&self.wake);
         }
     }
 
-    fn on_device_removed(&self) {
-        if !self.disconnected.load(Ordering::Acquire) {
+    fn on_device_removed(&self, _device_id: Option<&[u16]>) {
+        if !self.closed.load(Ordering::Acquire) && !self.disconnected.load(Ordering::Acquire) {
             signal_event(&self.wake);
         }
     }
 
     fn on_default_device_changed(&self, flow: EDataFlow, role: ERole) {
+        if self.closed.load(Ordering::Acquire) || !self.follow_default {
+            return;
+        }
         if flow == eRender && (role == eConsole || role == eMultimedia) {
             self.default_changed.store(true, Ordering::Release);
             self.endpoint_available.store(true, Ordering::Release);
@@ -168,29 +180,31 @@ pub(super) struct DeviceMonitor {
     default_changed: Arc<AtomicBool>,
     endpoint_available: Arc<AtomicBool>,
     disconnected: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
 }
 
 impl DeviceMonitor {
-    pub(super) fn new(wake: Arc<OwnedEvent>) -> Result<Self, String> {
+    pub(super) fn new(wake: Arc<OwnedEvent>, follow_default: bool) -> Result<Self, String> {
         // SAFETY: Called on the MTA sound worker thread while `ComGuard` is live.
         let enumerator = unsafe { IMMDeviceEnumerator::create() }.map_err(hr_message)?;
         let default_changed = Arc::new(AtomicBool::new(false));
         let endpoint_available = Arc::new(AtomicBool::new(false));
         let disconnected = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(AtomicBool::new(false));
         let notifier_obj = notification_client(DefaultDeviceNotifier {
+            follow_default,
             default_changed: default_changed.clone(),
             endpoint_available: endpoint_available.clone(),
             disconnected: disconnected.clone(),
+            closed: closed.clone(),
             wake,
         });
         // SAFETY: Registers a live COM notification client on `enumerator`; unregistered in `Drop`.
-        let notifier =
-            if unsafe { enumerator.RegisterEndpointNotificationCallback(&notifier_obj) }.is_ok() {
-                Some(notifier_obj)
-            } else {
-                None
-            };
-        Ok(Self { enumerator, notifier, default_changed, endpoint_available, disconnected })
+        unsafe { enumerator.RegisterEndpointNotificationCallback(&notifier_obj) }.map_err(
+            |err| format!("failed to register WASAPI endpoint notifications: {}", hr_message(err)),
+        )?;
+        let notifier = Some(notifier_obj);
+        Ok(Self { enumerator, notifier, default_changed, endpoint_available, disconnected, closed })
     }
 
     pub(super) fn set_disconnected(&self, disconnected: bool) {
@@ -235,19 +249,57 @@ impl DeviceMonitor {
         }
     }
 
-    pub(super) fn open_stream(&self, sound: Sound) -> Result<Stream, OpenError> {
-        let device = self.default_endpoint()?;
+    fn target_endpoint(&self, device_id: Option<&str>) -> Result<IMMDevice, OpenError> {
+        let Some(id) = device_id else {
+            return self.default_endpoint();
+        };
+        let wide = wide_nul(id);
+        // SAFETY: `self.enumerator` is a live COM enumerator on this MTA thread.
+        unsafe {
+            let device = self.enumerator.GetDevice(wide.as_ptr()).map_err(|err| {
+                OpenError::from_hr_with_message(err, format!("audio output device '{id}' not found"))
+            })?;
+            if let Ok(endpoint) = device.cast::<IMMEndpoint>()
+                && endpoint.GetDataFlow().ok() != Some(eRender)
+            {
+                return Err(OpenError::other(format!(
+                    "device '{id}' is not an audio output endpoint"
+                )));
+            }
+            if let Ok(state) = device.GetState()
+                && state != DEVICE_STATE_ACTIVE
+            {
+                return Err(OpenError {
+                    kind: WasapiErrorKind::EndpointNotFound,
+                    message: format!("audio output device '{id}' is not active"),
+                });
+            }
+            Ok(device)
+        }
+    }
+
+    pub(super) fn open_stream(
+        &self,
+        sound: Sound,
+        device_id: Option<&str>,
+    ) -> Result<Stream, OpenError> {
+        let device = self.target_endpoint(device_id)?;
         Stream::from_device(&device, sound)
     }
 }
 
 impl Drop for DeviceMonitor {
     fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
         if let Some(notifier) = self.notifier.take() {
             // SAFETY: Unregisters the notification client registered in `DeviceMonitor::new`
-            // before `self.enumerator` and COM tear down.
-            unsafe {
-                self.enumerator.UnregisterEndpointNotificationCallback(&notifier).ok();
+            // before `self.enumerator` and COM tear down. `IMMDeviceEnumerator` does not `AddRef`
+            // the callback, so if unregistration fails, intentionally leak `notifier` (whose
+            // `Arc`s keep `closed` and `wake` alive) so any stray late callback returns `S_OK`
+            // without a use-after-free.
+            if unsafe { self.enumerator.UnregisterEndpointNotificationCallback(&notifier) }.is_err()
+            {
+                std::mem::forget(notifier);
             }
         }
     }

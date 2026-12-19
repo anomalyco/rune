@@ -364,6 +364,7 @@ impl LayersAffineFxExt for crate::Renderer {
         };
         for l in &fx.plan {
             if l.planned != Planned::Hidden
+                && !l.uses_filtered_composite()
                 && matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_)))
             {
                 has_affine = true;

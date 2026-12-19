@@ -174,6 +174,20 @@ impl Adapter {
     }
 
     #[cfg(target_os = "windows")]
+    #[inline]
+    #[doc(hidden)] pub fn is_text_pattern_requested(&self) -> bool {
+        self.inner.is_text_pattern_requested()
+    }
+
+    #[cfg(target_os = "windows")]
+    #[inline]
+    fn sync_static_text_runs(&self, rt: &mut crate::runtime::RuntimeCore) {
+        rt.set_a11y_expand_static_text_runs(
+            rt.host.system_screen_reader || self.inner.is_text_pattern_requested(),
+        );
+    }
+
+    #[cfg(target_os = "windows")]
     fn flush_win_events(&self, now: crate::time::Instant) {
         if !self.inner.has_pending_win_events() {
             return;
@@ -233,6 +247,8 @@ impl Adapter {
         #[cfg(target_os = "macos")]
         self.inner.drain_pending_events();
         let queued = self.link.receive(rt, name);
+        #[cfg(target_os = "windows")]
+        self.sync_static_text_runs(rt);
         if !rt.a11y_active() {
             self.shutdown_worker();
             self.throttle.reset();
@@ -298,7 +314,10 @@ impl Adapter {
         if self.inner.try_deactivate_idle(now) {
             self.shutdown_worker();
             #[cfg(target_os = "windows")]
-            self.inner.clear_pending_events();
+            {
+                self.inner.clear_pending_events();
+                self.sync_static_text_runs(rt);
+            }
             #[cfg(target_os = "macos")]
             self.inner.clear_pending_events();
             self.throttle.reset();
@@ -310,6 +329,8 @@ impl Adapter {
             self.flush_win_events(now);
             return;
         }
+        #[cfg(target_os = "windows")]
+        self.sync_static_text_runs(rt);
         if !self.worker.try_begin(rt.a11y_urgent()) {
             return;
         }
@@ -337,7 +358,10 @@ impl Adapter {
         if self.inner.try_deactivate_idle(now) {
             self.shutdown_worker();
             #[cfg(target_os = "windows")]
-            self.inner.clear_pending_events();
+            {
+                self.inner.clear_pending_events();
+                self.sync_static_text_runs(rt);
+            }
             #[cfg(target_os = "macos")]
             self.inner.clear_pending_events();
             self.throttle.reset();
@@ -349,6 +373,8 @@ impl Adapter {
             self.flush_win_events(now);
             return;
         }
+        #[cfg(target_os = "windows")]
+        self.sync_static_text_runs(rt);
         if !self.worker.try_begin(rt.a11y_urgent()) {
             return;
         }

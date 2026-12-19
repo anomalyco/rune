@@ -618,9 +618,6 @@ impl PaintCycleFastCoreExt for RuntimeCore {
                 }
             }
         }
-        if !plan.fill_updates.is_empty() && self.motion.rewind_recording() {
-            return Err("rewind: fill");
-        }
         if (!plan.track_updates.is_empty() || !plan.live_updates.is_empty())
             && self.motion.rewind_recording()
         {

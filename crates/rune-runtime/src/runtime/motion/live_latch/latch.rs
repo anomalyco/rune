@@ -62,6 +62,7 @@ impl timer_wake::FrameState {
         let mut only_direct_fills = true;
         let mut only_quiet_tracks = true;
         let mut text_changed = false;
+        let mut paint_text_changed = false;
         let mut inline_placed = false;
         let present_len = present_len.min(nodes.len());
         let exiting_any = !scene.exiting().is_empty();
@@ -199,6 +200,7 @@ impl timer_wake::FrameState {
                     mutated = true;
                     only_direct_fills = false;
                     only_quiet_tracks = false;
+                    paint_text_changed = true;
                     node.epoch = crate::runtime::paint::state::next_epoch();
                     if !node.is_secure() && scene.contains(node.id) {
                         text_changed = true;
@@ -260,12 +262,14 @@ impl timer_wake::FrameState {
             let mut want_collapse: Option<bool> = None;
             for bound in &mut rare.live {
                 let (op, active_now) = bound.read(&self.live_clock, clock);
+                let is_range = bound.property == crate::live::Property::RangeValue;
+                let visual_op = op.is_some() && !is_range;
                 active |= active_now;
-                mutated |= active_now || op.is_some();
+                mutated |= active_now || visual_op;
                 if active_now {
                     only_direct_fills = false;
                 }
-                if (active_now || op.is_some()) && only_quiet_tracks {
+                if (active_now || visual_op) && only_quiet_tracks {
                     if active_now
                         && is_quiet_live_track_bound(bound, is_present, exiting_any, scene, node.id)
                     {
@@ -366,7 +370,7 @@ impl timer_wake::FrameState {
                     } else {
                         only_direct_fills = false;
                     }
-                } else {
+                } else if !is_range {
                     only_direct_fills = false;
                 }
                 match bound.property {
@@ -569,6 +573,9 @@ impl timer_wake::FrameState {
         if text_changed {
             self.live_text_gen = self.live_text_gen.wrapping_add(1);
         }
+        if paint_text_changed {
+            self.live_paint_text_gen = self.live_paint_text_gen.wrapping_add(1);
+        }
         if inline_placed {
             self.live_layout_gen = self.live_layout_gen.wrapping_add(1);
         }
@@ -577,7 +584,7 @@ impl timer_wake::FrameState {
         self.last_latch_mutated = mutated || !self.live_text_reflows.is_empty();
         self.last_latch_only_direct_fills = only_direct_fills
             && !active
-            && !text_changed
+            && !paint_text_changed
             && !inline_placed
             && no_reflow_or_size
             && !self.last_latch_direct_fills.is_empty();
@@ -586,7 +593,7 @@ impl timer_wake::FrameState {
         }
         self.last_latch_only_quiet_tracks = only_quiet_tracks
             && (active || mutated)
-            && !text_changed
+            && !paint_text_changed
             && !inline_placed
             && no_reflow_or_size;
         if !self.last_latch_only_quiet_tracks {

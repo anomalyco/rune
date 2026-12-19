@@ -173,11 +173,7 @@ impl LayersPrepareFxExt for crate::Renderer {
             fx.prepares += 1;
         }
         let before = fx.plan.len();
-        for slot in &mut fx.targets {
-            if slot.as_ref().is_some_and(|t| t.cache.is_some()) {
-                fx.retained.push(slot.take().unwrap());
-            }
-        }
+        super::filter::retain_cached_targets(fx);
         self.layers.frame_seq = fx.tiled.park_active_to_retained_at(self.layers.frame_seq);
         fx.plan.clear();
         fx.stack.clear();
@@ -408,9 +404,10 @@ impl LayersPrepareFxExt for crate::Renderer {
             } else {
                 &self.globals
             };
-            let composite = slab::bind_group(device, &self.bind_layout, globals_buf, self.uber.outlines(), &self.atlas, &t.texture, &self.image_sampler, parent_proj);
+            let (composite, composite_mip0) = super::filter::composite_bind_groups(device, &self.bind_layout, globals_buf, self.uber.outlines(), &self.atlas, &t.texture, &self.image_sampler, fx.mip_sampler.as_ref(), parent_proj);
             let t = fx.targets[index].as_mut().unwrap();
             t.composite = composite;
+            t.composite_mip0 = composite_mip0;
             t.composite_parent = parent_key;
             t.composite_slab_gen = slab_gen;
             t.composite_globals_state = want_state;
@@ -681,7 +678,8 @@ impl LayersPreparePrivFxExt for crate::Renderer {
                     self.layers.fx.layers_mut().unwrap().targets[slot] = Some(t);
                 }
                 Move::Create { slot, size } => {
-                    let t = self.make_target(device, size);
+                    let mips = self.layers.fx.layers_ref().unwrap().plan[slot].mips;
+                    let t = self.make_target_with_mips(device, size, mips);
                     self.layers.fx.layers_mut().unwrap().targets[slot] = Some(t);
                 }
                 Move::Unblur(slot) => {
@@ -886,7 +884,7 @@ impl LayersPreparePrivFxExt for crate::Renderer {
                     }
                 }
                 let l = &mut fx.plan[i];
-                l.shader = None; l.mask = None; l.motion_blur = None; l.motion_blur_reach = [0.0; 2]; l.scroll_fade_blur = None; l.drop_shadow = None; l.drop_shadow_reach = [0.0; 4]; l.blend_mode = BlendMode::Normal; l.isolated = false;
+                l.shader = None; l.mask = None; l.motion_blur = None; l.motion_blur_reach = [0.0; 2]; l.scroll_fade_blur = None; l.drop_shadow = None; l.drop_shadow_reach = [0.0; 4]; l.blend_mode = BlendMode::Normal; l.isolated = false; l.filter = LayerFilter::Linear; l.mips = false;
             }
         }
         }

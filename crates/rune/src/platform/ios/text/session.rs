@@ -85,6 +85,9 @@ pub(crate) enum SessionEffect {
     DismissResponder { id: SessionId },
     /// Apply updated `UITextInputTraits` on `id` and call `reloadInputViews`.
     ReloadTraits { id: SessionId, traits: TextTraits },
+    /// Immediately disable Writing Tools on `id` and detach its coordinator without calling
+    /// `reloadInputViews` (used when Writing Tools opts out during active composition).
+    DisableWritingTools { id: SessionId },
     /// Notify `id`'s `UITextInputDelegate` that document text or selection changed externally.
     NotifyDocumentChanged { id: SessionId },
 }
@@ -276,6 +279,9 @@ pub(crate) fn sample_runtime_for(
             let autofill = rt.focused_editable_autofill();
             let autocapitalize = rt.focused_editable_autocapitalize();
             let autocorrect = rt.focused_editable_autocorrect();
+            let writing_tools = rt
+                .focused_editable_writing_tools()
+                .unwrap_or(crate::WritingTools::None);
             let traits = TextTraits::from_field_with_overrides(
                 mode,
                 single_line,
@@ -285,7 +291,8 @@ pub(crate) fn sample_runtime_for(
                 autofill,
                 autocapitalize,
                 autocorrect,
-            );
+            )
+            .map(|t| t.with_writing_tools(mode, writing_tools));
             let ime_text = if secure { None } else { rt.ime_text() };
             let preedit = if secure {
                 None
@@ -333,10 +340,20 @@ pub(crate) fn sample_runtime_for(
             }
         }
         KeyboardTarget::App { .. } => {
-            let traits = Some(TextTraits::for_app(rt.edit.ime_purpose));
+            let secure = rt.focused_ime_is_secure();
+            let purpose = if secure {
+                crate::ImePurpose::Password
+            } else {
+                rt.edit.ime_purpose
+            };
+            let traits = Some(TextTraits::for_app(purpose));
             // `AppComposition` stores only preedit text, not cursor; pass `None` so `TextDoc`
             // preserves any interior marked-text selection across frames.
-            let preedit = rt.edit.app_preedit().map(|s| (s.to_owned(), None));
+            let preedit = if secure {
+                None
+            } else {
+                rt.edit.app_preedit().map(|s| (s.to_owned(), None))
+            };
             let caret_rect = rt.ime_area.unwrap_or([0.0, 0.0, 2.0, 18.0]);
             SessionSnapshot {
                 target: Some(target),
@@ -521,7 +538,19 @@ impl SessionManager {
 
         if next_traits != cur.traits {
             if cur.doc.is_composing() {
-                cur.pending_traits = Some(next_traits);
+                // Never retain an enabled Writing Tools trait across a mid-composition opt-out;
+                // detach any plain-field coordinator right away without reloading input views
+                // (which would abort the open IME composition).
+                if cur.traits.writing_tools_enabled() && !next_traits.writing_tools_enabled() {
+                    cur.traits.writing_tools_behavior = next_traits.writing_tools_behavior;
+                    cur.traits.allowed_writing_tools_result_options =
+                        next_traits.allowed_writing_tools_result_options;
+                    if cur.doc.kind() == DocKind::PlainField {
+                        out.effects
+                            .push(SessionEffect::DisableWritingTools { id: cur.id });
+                    }
+                }
+                cur.pending_traits = (next_traits != cur.traits).then_some(next_traits);
             } else {
                 cur.traits = next_traits;
                 cur.pending_traits = None;

@@ -530,3 +530,108 @@ fn dormant_wake_action_revalidates_and_dispatches_after_fresh_snapshot() {
     assert_eq!(clicks.load(Ordering::SeqCst), 2);
     drop(held);
 }
+
+#[test]
+fn windows_lazy_text_pattern_wake_expands_static_runs_and_resets_on_dormant() {
+    use rune_win32::Win32::UI::Accessibility::UIA_TextPatternId;
+
+    struct State {
+        edit: crate::TextEdit,
+    }
+
+    let hwnd: isize = 0x5065;
+    let sample = |h: isize| NativeFocus::from_handles(h, hwnd, hwnd);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let mut link = AccessibilityLink::with_wake(Arc::new(move || { wakes_cb.fetch_add(1, Ordering::SeqCst); }));
+    let shared = SharedState::new(hwnd, sample(hwnd), Activation(link.shared.clone()), Actions(link.shared.clone()));
+    let mut edit = crate::TextEdit::new("Draft");
+    edit.focused = true;
+    edit.set_caret(3);
+    let mut rt = crate::Runtime::new(
+        State { edit },
+        |s, _| {
+            crate::col()
+                .key("root")
+                .size(600.0, 300.0)
+                .child(crate::text("Hello selectable").key("static").selectable(true).size(300.0, 30.0))
+                .child(crate::text("Plain").key("plain").size(300.0, 30.0))
+                .child(
+                    crate::text_input(&s.edit, crate::tok::type_::BODY)
+                        .key("input")
+                        .label("Prompt")
+                        .w(300.0)
+                        .on_edit(|s: &mut State| &mut s.edit),
+                )
+        },
+        (600.0, 300.0),
+        crate::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("input", true));
+    let sync_expand = |rt: &mut crate::Runtime<State>| {
+        let expand = rt.system_screen_reader() || shared.is_text_pattern_requested();
+        rt.set_a11y_expand_static_text_runs(expand);
+    };
+    sync_expand(&mut rt);
+    assert!(!rt.a11y_expand_static_text_runs());
+
+    let held = handle_wm_getobject_with(&shared, 0, OBJID_CLIENT as isize, || false, crate::time::now());
+    assert!(held.is_some());
+    assert!(!shared.is_text_pattern_requested(), "WM_GETOBJECT alone must not wake static TextRuns");
+    let full = link.service(&mut rt, "App").expect("initial collapsed tree");
+    let (static_id, static_node) = full.nodes.iter().find(|(_, n)| n.author_id() == Some("static")).expect("static");
+    let (plain_id, plain_node) = full.nodes.iter().find(|(_, n)| n.author_id() == Some("plain")).expect("plain");
+    let (input_id, input_node) = full.nodes.iter().find(|(_, n)| n.author_id() == Some("input")).expect("input");
+    let (static_id, plain_id, input_id) = (*static_id, *plain_id, *input_id);
+    assert!(static_node.is_text_runs_suppressed() && static_node.children().is_empty());
+    assert!(!plain_node.is_text_runs_suppressed() && !input_node.is_text_runs_suppressed());
+    assert!(!input_node.children().is_empty());
+    let mut ignore: fn(rune_a11y::windows::QueuedEvents) = drop;
+    update_with(&shared, hwnd, full, &sample, &mut ignore);
+
+    // Non-selectable label and editable input do not trigger expansion.
+    let wakes_before = wakes.load(Ordering::SeqCst);
+    assert!(!shared.state.lock().unwrap().adapter.query_pattern_for_test(plain_id, UIA_TextPatternId));
+    assert!(shared.state.lock().unwrap().adapter.query_pattern_for_test(input_id, UIA_TextPatternId));
+    assert!(!shared.is_text_pattern_requested());
+    assert_eq!(wakes.load(Ordering::SeqCst), wakes_before);
+
+    // Querying TextPattern on the suppressed selectable label wakes once without full rebuild.
+    assert!(!shared.state.lock().unwrap().adapter.query_pattern_for_test(static_id, UIA_TextPatternId));
+    assert!(shared.is_text_pattern_requested());
+    assert_eq!(wakes.load(Ordering::SeqCst), wakes_before + 1);
+    sync_expand(&mut rt);
+    assert!(rt.a11y_expand_static_text_runs() && rt.core().a11y_urgent());
+    let delta = link.service(&mut rt, "App").expect("incremental TextRun expansion");
+    assert!(delta.tree.is_none());
+    assert!(delta.nodes.iter().any(|(_, n)| n.role() == Role::TextRun));
+    let (_, expanded_static) = delta.nodes.iter().find(|(id, _)| *id == static_id).expect("updated static");
+    assert!(!expanded_static.is_text_runs_suppressed() && !expanded_static.children().is_empty());
+    update_with(&shared, hwnd, delta, &sample, &mut ignore);
+    assert!(shared.state.lock().unwrap().adapter.query_pattern_for_test(static_id, UIA_TextPatternId));
+    assert_eq!(wakes.load(Ordering::SeqCst), wakes_before + 1);
+
+    // Dormancy resets the latch so a subsequent bare WM_GETOBJECT stays collapsed.
+    let t_sleep = crate::time::now() + DORMANT_QUERY_SILENCE + Duration::from_millis(50);
+    {
+        let mut s = shared.state.lock().unwrap();
+        let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::RenewDormancy { now: t_sleep, remaining: Duration::ZERO });
+    }
+    assert!(try_deactivate_idle_or_dormant_with(
+        &shared, hwnd, t_sleep, |a| a.try_deactivate_idle_at(t_sleep, IDLE_DEACTIVATE_GRACE, true), || false, &sample, drop,
+    ));
+    assert!(!shared.is_text_pattern_requested());
+    assert!(link.service(&mut rt, "App").is_none());
+
+    drop(handle_wm_getobject_with(&shared, 0, OBJID_CLIENT as isize, || false, t_sleep));
+    assert!(!shared.state.lock().unwrap().adapter.is_dormant());
+    assert!(!shared.is_text_pattern_requested());
+    sync_expand(&mut rt);
+    assert!(!rt.a11y_expand_static_text_runs());
+    let woke_tree = link.service(&mut rt, "App").expect("fresh full tree after bare WM_GETOBJECT");
+    assert!(woke_tree.tree.is_some());
+    let (_, static_after) = woke_tree.nodes.iter().find(|(_, n)| n.author_id() == Some("static")).expect("static");
+    assert!(static_after.is_text_runs_suppressed() && static_after.children().is_empty());
+    drop(held);
+}

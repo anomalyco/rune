@@ -234,9 +234,6 @@ fn plan_quiet_tracks(rt: &mut RuntimeCore) -> Option<(fast::OpacityPlan, offset:
         }
         opacity.any_live_active = rt.frame.live.dirty();
     }
-    if !opacity.fill_updates.is_empty() && rt.motion.rewind_recording() {
-        return None;
-    }
     let has_opacity = !opacity.track_updates.is_empty() || !opacity.live_updates.is_empty();
     if has_opacity && rt.motion.rewind_recording() {
         for &(idx, _) in opacity.track_updates.iter().chain(&opacity.live_updates) {
@@ -620,15 +617,30 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
                 t,
             )
             .ok()?;
-        let seq_vals = sequence::plan_opacities(self, t).ok()?;
-        let turns = self.rotation_turns(wall, t).ok()?;
-        let caret_plan = self.plan_caret_pulse(wall, has_caret_pulse).ok()?;
-        let shape_plan = if has_dirty_shapes {
-            Some(crate::runtime::paint::hooks::plan_loop_shape_splices(self).ok()?)
-        } else {
-            None
+        let mut seq_vals = self
+            .paint
+            .keep
+            .get_mut()
+            .map_or_else(Vec::new, |k| std::mem::take(&mut k.cycles.seq_vals_scratch));
+        let planned = (|| {
+            sequence::plan_opacities_into(self, t, &mut seq_vals).ok()?;
+            let turns = self.rotation_turns(wall, t).ok()?;
+            let caret_plan = self.plan_caret_pulse(wall, has_caret_pulse).ok()?;
+            let shape_plan = if has_dirty_shapes {
+                Some(crate::runtime::paint::hooks::plan_loop_shape_splices(self).ok()?)
+            } else {
+                None
+            };
+            let (opacity_plan, offset_plan) = plan_quiet_tracks(self)?;
+            Some((turns, caret_plan, shape_plan, opacity_plan, offset_plan))
+        })();
+        let Some((turns, caret_plan, shape_plan, opacity_plan, offset_plan)) = planned else {
+            if seq_vals.capacity() > 0 {
+                seq_vals.clear();
+                self.paint.keep.or_insert().cycles.seq_vals_scratch = seq_vals;
+            }
+            return None;
         };
-        let (opacity_plan, offset_plan) = plan_quiet_tracks(self)?;
         let has_track_or_offset = !opacity_plan.track_updates.is_empty()
             || !opacity_plan.live_updates.is_empty()
             || !opacity_plan.fill_updates.is_empty()
@@ -642,6 +654,10 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         patched.clear();
         self.sample_cycle_slots_with(&mut patched, false);
         sequence::apply_opacities(self, &seq_vals, &mut patched, false);
+        if seq_vals.capacity() > 0 {
+            seq_vals.clear();
+            self.paint.keep.or_insert().cycles.seq_vals_scratch = seq_vals;
+        }
         self.apply_rotations_with(&turns, &mut patched, false);
         self.paint.apply_slides(
             &self.tree.nodes,

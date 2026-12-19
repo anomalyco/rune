@@ -437,12 +437,15 @@ impl OverlayCore {
     /// Syncs hovered `DropFeedback` and pending `Tx::finish_drop` resolutions to Wayland layer-shell.
     #[doc(hidden)] pub fn sync_drop_feedback(&mut self, rt: &mut RuntimeCore) {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut() {
-            layer.set_drop_feedback(rt.drop_feedback());
-            for (_, op) in rt.take_drop_finishes() {
-                layer.finish_drop(op);
+        {
+            self.sync_layer_drop_interest(rt);
+            if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut() {
+                layer.set_drop_feedback(rt.drop_feedback());
+                for (_, op) in rt.take_drop_finishes() {
+                    layer.finish_drop(op);
+                }
+                return;
             }
-            return;
         }
         let _ = rt.take_drop_finishes();
     }

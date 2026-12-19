@@ -5,7 +5,8 @@
 #![allow(unsafe_code)]
 
 use super::super::linux_sources::{PulseQuery, PulseSourceRecord};
-use crate::audio::linux::{PaSampleSpec, dlopen_library, dlsym_fn};
+use crate::audio::linux::{DlHandle, PaSampleSpec, dlsym_fn};
+use crate::audio::output_devices::{PulseSinkQuery, PulseSinkRecord};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -82,9 +83,27 @@ pub(crate) struct PaSourceInfo {
 
 pub(crate) type PaServerInfoCb =
     unsafe extern "C" fn(c: *mut c_void, info: *const PaServerInfo, userdata: *mut c_void);
+/// C ABI prefix layout of `pa_sink_info` (`pulse/introspect.h`) through `sample_spec`.
+///
+/// PulseAudio allocates and owns the struct; callbacks only read fields through `*const PaSinkInfo`.
+#[repr(C)]
+#[allow(dead_code)] // C ABI prefix layout read by pointer from `libpulse.so.0`.
+pub(crate) struct PaSinkInfo {
+    pub(crate) name: *const c_char,
+    pub(crate) index: u32,
+    pub(crate) description: *const c_char,
+    pub(crate) sample_spec: PaSampleSpec,
+}
+
 pub(crate) type PaSourceInfoCb = unsafe extern "C" fn(
     c: *mut c_void,
     info: *const PaSourceInfo,
+    eol: c_int,
+    userdata: *mut c_void,
+);
+pub(crate) type PaSinkInfoCb = unsafe extern "C" fn(
+    c: *mut c_void,
+    info: *const PaSinkInfo,
     eol: c_int,
     userdata: *mut c_void,
 );
@@ -119,6 +138,11 @@ pub(crate) struct PulseIntrospectFns {
         cb: PaSourceInfoCb,
         userdata: *mut c_void,
     ) -> *mut c_void,
+    pub(crate) context_get_sink_info_list: unsafe extern "C" fn(
+        c: *mut c_void,
+        cb: PaSinkInfoCb,
+        userdata: *mut c_void,
+    ) -> *mut c_void,
     pub(crate) operation_get_state: unsafe extern "C" fn(o: *const c_void) -> c_int,
     pub(crate) operation_cancel: unsafe extern "C" fn(o: *mut c_void),
     pub(crate) operation_unref: unsafe extern "C" fn(o: *mut c_void),
@@ -131,12 +155,13 @@ fn pulse_introspect_fns() -> Result<PulseIntrospectFns, String> {
 }
 
 fn load_pulse_introspect_api() -> Result<PulseIntrospectFns, String> {
-    let handle = dlopen_library(c"libpulse.so.0")?;
+    let lib = DlHandle::open(c"libpulse.so.0")?;
+    let handle = lib.as_ptr();
     // SAFETY: `handle` was loaded from `libpulse.so.0` and each symbol matches its documented
     // PulseAudio C ABI signature in `pulse/mainloop.h`, `pulse/context.h`, `pulse/introspect.h`,
     // and `pulse/operation.h`.
-    unsafe {
-        Ok(PulseIntrospectFns {
+    let api = unsafe {
+        PulseIntrospectFns {
             mainloop_new: dlsym_fn(handle, c"pa_mainloop_new")?,
             mainloop_free: dlsym_fn(handle, c"pa_mainloop_free")?,
             mainloop_get_api: dlsym_fn(handle, c"pa_mainloop_get_api")?,
@@ -150,11 +175,14 @@ fn load_pulse_introspect_api() -> Result<PulseIntrospectFns, String> {
             context_unref: dlsym_fn(handle, c"pa_context_unref")?,
             context_get_server_info: dlsym_fn(handle, c"pa_context_get_server_info")?,
             context_get_source_info_list: dlsym_fn(handle, c"pa_context_get_source_info_list")?,
+            context_get_sink_info_list: dlsym_fn(handle, c"pa_context_get_sink_info_list")?,
             operation_get_state: dlsym_fn(handle, c"pa_operation_get_state")?,
             operation_cancel: dlsym_fn(handle, c"pa_operation_cancel")?,
             operation_unref: dlsym_fn(handle, c"pa_operation_unref")?,
-        })
-    }
+        }
+    };
+    lib.leak();
+    Ok(api)
 }
 
 struct PaMainloopGuard {
@@ -267,12 +295,21 @@ impl Drop for PaOpGuard {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueryMode {
+    ServerOnly,
+    Sources,
+    Sinks,
+}
+
 #[derive(Default)]
 struct IntrospectState {
     default_source: Option<String>,
+    default_sink: Option<String>,
     sources: Vec<PulseSourceRecord>,
-    sources_done: bool,
-    source_failed: bool,
+    sinks: Vec<PulseSinkRecord>,
+    list_done: bool,
+    list_failed: bool,
 }
 
 fn cstr_opt(ptr: *const c_char) -> Option<String> {
@@ -299,6 +336,7 @@ unsafe extern "C" fn server_info_cb(
         // SAFETY: PulseAudio guarantees `info` is valid for the duration of this callback.
         let srv = unsafe { &*info };
         state.default_source = cstr_opt(srv.default_source_name);
+        state.default_sink = cstr_opt(srv.default_sink_name);
     }))
     .ok();
 }
@@ -314,15 +352,15 @@ unsafe extern "C" fn source_info_cb(
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: `userdata` points to the heap-allocated `IntrospectState` that outlives all
-        // PulseAudio operations in `query_pulse_with_api`.
+        // PulseAudio operations in `run_pulse_query`.
         let state = unsafe { &mut *(userdata.cast::<IntrospectState>()) };
         if eol < 0 {
-            state.source_failed = true;
-            state.sources_done = true;
+            state.list_failed = true;
+            state.list_done = true;
             return;
         }
         if eol > 0 {
-            state.sources_done = true;
+            state.list_done = true;
             return;
         }
         if info.is_null() {
@@ -341,6 +379,47 @@ unsafe extern "C" fn source_info_cb(
             sample_rate: src.sample_spec.rate,
             monitor_of_sink: src.monitor_of_sink,
             monitor_of_sink_name: cstr_opt(src.monitor_of_sink_name),
+        });
+    }))
+    .ok();
+}
+
+unsafe extern "C" fn sink_info_cb(
+    _ctx: *mut c_void,
+    info: *const PaSinkInfo,
+    eol: c_int,
+    userdata: *mut c_void,
+) {
+    if userdata.is_null() {
+        return;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `userdata` points to the heap-allocated `IntrospectState` that outlives all
+        // PulseAudio operations in `run_pulse_query`.
+        let state = unsafe { &mut *(userdata.cast::<IntrospectState>()) };
+        if eol < 0 {
+            state.list_failed = true;
+            state.list_done = true;
+            return;
+        }
+        if eol > 0 {
+            state.list_done = true;
+            return;
+        }
+        if info.is_null() {
+            return;
+        }
+        // SAFETY: PulseAudio guarantees `info` is valid for the duration of this callback when
+        // `eol == 0` and `info` is non-null.
+        let sink = unsafe { &*info };
+        let Some(name) = cstr_opt(sink.name) else {
+            return;
+        };
+        state.sinks.push(PulseSinkRecord {
+            name,
+            description: cstr_opt(sink.description),
+            channels: u16::from(sink.sample_spec.channels),
+            sample_rate: sink.sample_spec.rate,
         });
     }))
     .ok();
@@ -377,13 +456,17 @@ fn pa_failed(call: &str, rc: c_int) -> String {
     format!("{call} failed ({rc})")
 }
 
-pub(crate) fn query_pulse_with_api(
+fn run_pulse_query(
     api: PulseIntrospectFns,
-    include_sources: bool,
+    mode: QueryMode,
     timeout: Duration,
-) -> Result<PulseQuery, String> {
+) -> Result<IntrospectState, String> {
     let mut state = Box::new(IntrospectState::default());
     let state_ptr = (&raw mut *state).cast::<c_void>();
+    let kind_label = match mode {
+        QueryMode::Sinks => "sink",
+        QueryMode::ServerOnly | QueryMode::Sources => "source",
+    };
 
     let query_res = {
         let mainloop = PaMainloopGuard::new(api)?;
@@ -408,21 +491,32 @@ pub(crate) fn query_pulse_with_api(
         }
 
         // SAFETY: `context.ptr` is `PA_CONTEXT_READY`; `state_ptr` lives in the outer scope so it
-        // remains valid until after `op_sources`, `op_server`, `context`, and `mainloop` drop.
+        // remains valid until after `op_list`, `op_server`, `context`, and `mainloop` drop.
         let op_server = PaOpGuard::from_raw(api, unsafe {
             (api.context_get_server_info)(context.ptr, server_info_cb, state_ptr)
         });
-        let op_sources = if include_sources {
-            // SAFETY: `context.ptr` is `PA_CONTEXT_READY` and `state_ptr` outlives this op.
-            let raw = unsafe {
-                (api.context_get_source_info_list)(context.ptr, source_info_cb, state_ptr)
-            };
-            let Some(op) = PaOpGuard::from_raw(api, raw) else {
-                return Err("pa_context_get_source_info_list returned NULL".to_owned());
-            };
-            Some(op)
-        } else {
-            None
+        let op_list = match mode {
+            QueryMode::ServerOnly => None,
+            QueryMode::Sources => {
+                // SAFETY: `context.ptr` is `PA_CONTEXT_READY` and `state_ptr` outlives this op.
+                let raw = unsafe {
+                    (api.context_get_source_info_list)(context.ptr, source_info_cb, state_ptr)
+                };
+                let Some(op) = PaOpGuard::from_raw(api, raw) else {
+                    return Err("pa_context_get_source_info_list returned NULL".to_owned());
+                };
+                Some(op)
+            }
+            QueryMode::Sinks => {
+                // SAFETY: `context.ptr` is `PA_CONTEXT_READY` and `state_ptr` outlives this op.
+                let raw = unsafe {
+                    (api.context_get_sink_info_list)(context.ptr, sink_info_cb, state_ptr)
+                };
+                let Some(op) = PaOpGuard::from_raw(api, raw) else {
+                    return Err("pa_context_get_sink_info_list returned NULL".to_owned());
+                };
+                Some(op)
+            }
         };
 
         loop {
@@ -430,11 +524,11 @@ pub(crate) fn query_pulse_with_api(
                 // SAFETY: `op.ptr` is a live `pa_operation` on this thread.
                 unsafe { (api.operation_get_state)(op.ptr) == PA_OPERATION_RUNNING }
             });
-            let sources_running = op_sources.as_ref().is_some_and(|op| {
+            let list_running = op_list.as_ref().is_some_and(|op| {
                 // SAFETY: `op.ptr` is a live `pa_operation` on this thread.
                 unsafe { (api.operation_get_state)(op.ptr) == PA_OPERATION_RUNNING }
             });
-            if !server_running && !sources_running {
+            if !server_running && !list_running {
                 break;
             }
             // SAFETY: `context.ptr` is live on this thread.
@@ -450,21 +544,31 @@ pub(crate) fn query_pulse_with_api(
             pump_mainloop_once(api, mainloop.ptr, PA_POLL_STEP_US)?;
         }
 
-        let sources_cancelled = op_sources.as_ref().is_some_and(|op| {
+        let list_cancelled = op_list.as_ref().is_some_and(|op| {
             // SAFETY: `op.ptr` is a live `pa_operation` on this thread.
             unsafe { (api.operation_get_state)(op.ptr) == PA_OPERATION_CANCELLED }
         });
-        if sources_cancelled {
-            Err("PulseAudio source enumeration was cancelled".to_owned())
+        if list_cancelled {
+            Err(format!("PulseAudio {kind_label} enumeration was cancelled"))
         } else {
             Ok(())
         }
     };
 
     query_res?;
-    if include_sources && (state.source_failed || !state.sources_done) {
-        return Err("PulseAudio source enumeration failed".to_owned());
+    if mode != QueryMode::ServerOnly && (state.list_failed || !state.list_done) {
+        return Err(format!("PulseAudio {kind_label} enumeration failed"));
     }
+    Ok(*state)
+}
+
+pub(crate) fn query_pulse_with_api(
+    api: PulseIntrospectFns,
+    include_sources: bool,
+    timeout: Duration,
+) -> Result<PulseQuery, String> {
+    let mode = if include_sources { QueryMode::Sources } else { QueryMode::ServerOnly };
+    let state = run_pulse_query(api, mode, timeout)?;
     Ok(PulseQuery {
         default_source: state.default_source,
         sources: state.sources,
@@ -474,6 +578,15 @@ pub(crate) fn query_pulse_with_api(
 pub(super) fn query_pulse_sources() -> Result<PulseQuery, String> {
     let api = pulse_introspect_fns()?;
     query_pulse_with_api(api, true, PA_INTROSPECT_TIMEOUT)
+}
+
+pub(in crate::audio) fn query_pulse_sinks() -> Result<PulseSinkQuery, String> {
+    let api = pulse_introspect_fns()?;
+    let state = run_pulse_query(api, QueryMode::Sinks, PA_INTROSPECT_TIMEOUT)?;
+    Ok(PulseSinkQuery {
+        default_sink: state.default_sink,
+        sinks: state.sinks,
+    })
 }
 
 pub(super) fn query_pulse_default_source() -> Option<String> {

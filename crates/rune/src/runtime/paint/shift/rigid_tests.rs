@@ -8,7 +8,7 @@ use crate::runtime::paint::PaintSlotExt as _;
 use crate::el::{GrowthSpec, ScrollSpec};
 use crate::render::{Instance, KIND_GLYPH, KIND_RECT, KIND_SHADOW};
 use crate::text::outline::Support;
-use crate::runtime::paint::pixel_snap::{Glides, RIGID_SETTLE, quantize_px};
+use crate::runtime::paint::pixel_snap::{Glides, Parent, RIGID_SETTLE, Rest, quantize_px};
 use crate::{
     Color, Cx, El, Env, FontSmoothing, Icon, Runtime, TextStyle, WheelCurve, WheelEvent, col, el,
     icon, row, text,
@@ -17,7 +17,8 @@ use crate::{
 use super::{
     HAS_ATLAS_GLYPH, HAS_CLIPPED_SHADOW, HAS_NON_UNIFORM_SCROLL_CHILD, HAS_OUTLINE_GLYPH,
     HAS_SUB_HALF_PX, HAS_TRUE_OUTLINE, INNER_CLIP, InhCold, SHIFT_VIS, ShiftMode,
-    rigid_corr_shift_safe, rigid_corr_transition_safe,
+    reset_shifted_sibling_bulk_copy_stats, rigid_corr_shift_safe, rigid_corr_transition_safe,
+    shifted_sibling_bulk_copy_stats, siblings,
 };
 
 fn assert_instances_byte_identical<S: 'static>(
@@ -1248,4 +1249,370 @@ fn plain_siblings_reuse_rigid_corr_without_coalescing_guarded_neighbors_or_atlas
             assert_eq!(atlas_hits, 0, "scale={scale}: atlas-row must reject rigid_corr reuse");
         }
     }
+}
+
+fn assert_hover_shift_parity<S: 'static>(copy: &Runtime<S>, fresh: &Runtime<S>, label: &str) {
+    assert_instances_byte_identical(copy, fresh, label);
+    assert_eq!(copy.paint.drawn.len(), fresh.paint.drawn.len(), "{label}: drawn len differs");
+    for (idx, (d1, d2)) in copy.paint.drawn.iter().zip(&fresh.paint.drawn).enumerate() {
+        assert_eq!(
+            d1.map(f32::to_bits),
+            d2.map(f32::to_bits),
+            "{label}: drawn[{idx}] differs ({d1:?} vs {d2:?})",
+        );
+    }
+    assert_eq!(copy.hit.hits.len(), fresh.hit.hits.len(), "{label}: hit len differs");
+    for (idx, ((id1, r1), (id2, r2))) in copy.hit.hits.iter().zip(&fresh.hit.hits).enumerate() {
+        assert_eq!(id1, id2, "{label}: hit[{idx}] id differs");
+        assert_eq!(
+            r1.map(f32::to_bits),
+            r2.map(f32::to_bits),
+            "{label}: hit[{idx}] rect differs ({r1:?} vs {r2:?})",
+        );
+    }
+    assert_eq!(copy.paint.seen, fresh.paint.seen, "{label}: seen differs");
+    assert_eq!(
+        copy.paint.inh_scratch.len(),
+        fresh.paint.inh_scratch.len(),
+        "{label}: inh_scratch len differs",
+    );
+    for idx in 0..copy.paint.inh_scratch.len() {
+        let g1 = copy.paint.inh_cold_of(&copy.paint.inh_scratch[idx]).group_rect;
+        let g2 = fresh.paint.inh_cold_of(&fresh.paint.inh_scratch[idx]).group_rect;
+        assert_eq!(
+            g1.map(f32::to_bits),
+            g2.map(f32::to_bits),
+            "{label}: node {idx} group_rect differs ({g1:?} vs {g2:?})",
+        );
+    }
+}
+
+fn find_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
+    rt.tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing node with key {key:?}"))
+}
+
+fn run_hover_coalesce_case(
+    view: fn(&(), &mut Cx<()>) -> El,
+    vp: (f32, f32),
+    scroll: (f32, &[f32]),
+    check_pair: (&str, &str),
+    min_absorbed: usize,
+    tag: &str,
+) {
+    let (start_y, steps) = scroll;
+    for scale in [1.0_f32, 1.5, 2.0] {
+        let mut rts = [(); 3].map(|_| Runtime::new((), view, vp, Env::new(true, scale)));
+        for r in &mut rts {
+            r.frame(0.0);
+            r.update_if(|_, tx| {
+                tx.scroll_to_instant("vp", 0.0, start_y);
+                false
+            });
+            for _ in 0..4 {
+                r.frame(1.0 / 60.0);
+            }
+        }
+        let [mut strict, mut copy, mut fresh] = rts;
+        strict.set_paint_keep_strict(true);
+        copy.set_paint_keep_strict(true);
+        copy.set_paint_keep_copies(true);
+
+        let idx_a = find_key(&copy, check_pair.0);
+        let idx_b = find_key(&copy, check_pair.1);
+        assert_ne!(
+            copy.paint.inh_scratch[idx_a].cold,
+            copy.paint.inh_scratch[idx_b].cold,
+            "{tag} scale={scale}: expected distinct InhCold indices for {check_pair:?}",
+        );
+        let mut prev_gr_a = copy.paint.inh_cold_of(&copy.paint.inh_scratch[idx_a]).group_rect;
+        let mut prev_y = start_y;
+
+        for (step, &target_y) in steps.iter().enumerate() {
+            for r in [&mut strict, &mut copy, &mut fresh] {
+                r.update_if(|_, tx| {
+                    tx.scroll_to_instant("vp", 0.0, target_y);
+                    false
+                });
+            }
+            strict.frame(1.0 / 60.0);
+            reset_shifted_sibling_bulk_copy_stats();
+            copy.frame(1.0 / 60.0);
+            let (bulk_copies, absorbed) = shifted_sibling_bulk_copy_stats();
+            fresh.paint.keep.or_insert().off_once = true;
+            fresh.frame(1.0 / 60.0);
+
+            let label = format!("{tag} scale={scale} step={step} y={target_y}");
+            assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict mismatch");
+            assert_eq!(copy.paint_keep_mismatches(), 0, "{label}: copy mismatch");
+            assert_hover_shift_parity(&copy, &fresh, &label);
+            assert!(
+                bulk_copies >= 1 && absorbed >= min_absorbed && absorbed > bulk_copies,
+                "{label}: expected >= {min_absorbed} coalesced siblings, got bulk_copies={bulk_copies} absorbed={absorbed}",
+            );
+
+            let cur_gr_a = copy.paint.inh_cold_of(&copy.paint.inh_scratch[idx_a]).group_rect;
+            let ddy = prev_y - target_y;
+            assert_eq!(
+                cur_gr_a[1].to_bits(),
+                (prev_gr_a[1] + ddy).to_bits(),
+                "{label}: {} group_rect top did not shift by {ddy}",
+                check_pair.0,
+            );
+            assert_eq!(
+                cur_gr_a[3].to_bits(),
+                (prev_gr_a[3] + ddy).to_bits(),
+                "{label}: {} group_rect bottom did not shift by {ddy}",
+                check_pair.0,
+            );
+            prev_gr_a = cur_gr_a;
+            prev_y = target_y;
+        }
+
+        let hit_y = (prev_gr_a[1] + prev_gr_a[3]) * 0.5;
+        if hit_y > 16.0 && hit_y < vp.1 - 16.0 {
+            for r in [&mut strict, &mut copy, &mut fresh] {
+                r.pointer_move(vp.0 * 0.5, hit_y);
+            }
+            strict.frame(1.0 / 60.0);
+            copy.frame(1.0 / 60.0);
+            fresh.paint.keep.or_insert().off_once = true;
+            fresh.frame(1.0 / 60.0);
+            let label = format!("{tag} scale={scale} post-scroll hover");
+            assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict mismatch");
+            assert_hover_shift_parity(&copy, &fresh, &label);
+        }
+    }
+}
+
+#[test]
+fn shift_cold_compatible_allows_hover_and_snap_parent_and_rejects_shift_fields() {
+    let base = InhCold {
+        in_scroll: true,
+        group_rect: [0.0, 0.0, 320.0, 32.0],
+        ..InhCold::DEFAULT
+    };
+    assert!(siblings::shift_cold_compatible(&base, &base));
+    assert!(siblings::shift_cold_compatible(
+        &base,
+        &InhCold { group_rect: [0.0, 32.0, 320.0, 64.0], ..base },
+    ));
+
+    let rest_a = Rest { exact: [0.0, 0.0, 320.0, 32.0], at: [0.0, 0.0, 320.0, 32.0] };
+    let rest_b = Rest { exact: [0.0, 32.0, 320.0, 64.0], at: [0.0, 32.0, 320.0, 64.0] };
+    let snap_a = InhCold {
+        snap_parent: Some(Parent { rest: rest_a, now: rest_a, left: [0.0; 4] }),
+        ..base
+    };
+    let snap_b = InhCold {
+        group_rect: [0.0, 32.0, 320.0, 64.0],
+        snap_parent: Some(Parent { rest: rest_b, now: rest_b, left: [0.0; 4] }),
+        ..base
+    };
+    assert!(siblings::shift_cold_compatible(&snap_a, &snap_b));
+
+    let table = [InhCold { group_rect: [0.0, 32.0, 200.0, 64.0], ..InhCold::DEFAULT }];
+    assert!(siblings::shift_cold_indices_compatible(&table, 0, 1));
+    assert!(siblings::shift_cold_indices_compatible(&table, 1, 0));
+    assert!(!siblings::shift_cold_indices_compatible(&table, 0, 2));
+    assert!(!siblings::shift_cold_indices_compatible(&table, 2, 0));
+
+    let rejected: &[(&str, InhCold)] = &[
+        ("rigid_gliding", InhCold { rigid_gliding: [false, true], ..base }),
+        ("rigid_corr_x", InhCold { rigid_corr: [0.25, 0.0], ..base }),
+        ("rigid_corr_y", InhCold { rigid_corr: [0.0, 0.25], ..base }),
+        ("rigid_corr_neg_zero", InhCold { rigid_corr: [0.0, -0.0], ..base }),
+        ("scroll_dy_err", InhCold { scroll_dy_err: 1e-6, ..base }),
+        ("scroll_dy_err_neg_zero", InhCold { scroll_dy_err: -0.0, ..base }),
+        ("scroll_rigid_err", InhCold { scroll_rigid_err: -1e-6, ..base }),
+        ("snap_phase", InhCold { snap_phase: 0.125, ..base }),
+        ("snap_phase_neg_zero", InhCold { snap_phase: -0.0, ..base }),
+        ("snap_phase_err", InhCold { snap_phase_err: 1e-5, ..base }),
+        ("snap_phase_exact", InhCold { snap_phase_exact: 1e-5, ..base }),
+        ("snap_shift_int", InhCold { snap_shift_int: 1, ..base }),
+        ("snap_layer", InhCold { snap_layer: 1, ..base }),
+        ("in_scroll", InhCold { in_scroll: false, ..base }),
+        ("group_hidden", InhCold { group_hidden: true, ..base }),
+        ("first_fade", InhCold { first_fade: 0.5, ..base }),
+        ("growth_bottom", InhCold { growth_bottom: Some(240.0), ..base }),
+        ("fade", InhCold { fade: [0.0, 12.0, 0.0, 0.0], ..base }),
+        ("paint_fade", InhCold { paint_fade: [0.0, 0.0, 0.0, 12.0], ..base }),
+        ("fade_origin", InhCold { fade_origin: [0.0, 0.0, 320.0, 200.0], ..base }),
+        ("paint_fade_origin", InhCold { paint_fade_origin: [0.0, 12.0, 320.0, 200.0], ..base }),
+        ("snap_steady", InhCold { snap_steady: [4.0, 0.0], ..base }),
+        ("snap_contain", InhCold { snap_contain: [4.0, 0.0], ..base }),
+    ];
+    for (label, diff) in rejected {
+        assert!(!siblings::shift_cold_compatible(&base, diff), "{label} must reject coalescing");
+        assert!(!siblings::shift_cold_compatible(diff, &base), "{label} must reject symmetrically");
+    }
+}
+
+#[test]
+fn hover_siblings_coalesce_in_plain_sticky_and_mixed_lists() {
+    fn hover_row(i: usize) -> El {
+        col()
+            .key(format!("row-{i}"))
+            .w_full()
+            .h(32.0)
+            .hover(Color::WHITE.alpha(0.08))
+            .on_press(|_: &mut ()| {})
+            .child(
+                text(format!("Row {i}: amber lantern"))
+                    .font(TextStyle::new(14.0, 400.0))
+                    .color(Color::WHITE),
+            )
+    }
+
+    fn plain_view(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().h_full().fill(Color::BLACK).child(
+            col()
+                .key("vp")
+                .size(360.0, 480.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .clip_fade(0.0, 12.0, 0.0, 12.0)
+                .child(col().w_full().children((0..40).map(hover_row))),
+        )
+    }
+
+    fn sticky_view(_: &(), _: &mut Cx<()>) -> El {
+        let sections = (0..6).map(|section| {
+            col()
+                .key(format!("section-{section}"))
+                .w_full()
+                .child(
+                    text(format!("Section {section}"))
+                        .key(format!("header-{section}"))
+                        .h(32.0)
+                        .w_full()
+                        .fill(Color::BLACK)
+                        .color(Color::WHITE)
+                        .sticky_top(0.0),
+                )
+                .children((0..16).map(move |i| hover_row(section * 16 + i)))
+        });
+        col().w_full().h_full().fill(Color::BLACK).child(
+            col()
+                .key("vp")
+                .size(360.0, 480.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .clip_fade(0.0, 12.0, 0.0, 12.0)
+                .child(col().w_full().children(sections)),
+        )
+    }
+
+    fn mixed_view(_: &(), _: &mut Cx<()>) -> El {
+        let rows = (0..40).map(|i| match i % 3 {
+            0 => col().key(format!("row-{i}")).w_full().h(32.0).child(
+                text(format!("Plain {i}")).font(TextStyle::new(14.0, 400.0)).color(Color::WHITE),
+            ),
+            1 => hover_row(i),
+            _ => col().key(format!("row-{i}")).w_full().h(32.0).hover_group().child(
+                text(format!("Group {i}")).font(TextStyle::new(14.0, 400.0)).color(Color::WHITE),
+            ),
+        });
+        col().w_full().h_full().fill(Color::BLACK).child(
+            col()
+                .key("vp")
+                .size(360.0, 480.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .clip_fade(0.0, 12.0, 0.0, 12.0)
+                .child(col().w_full().children(rows)),
+        )
+    }
+
+    run_hover_coalesce_case(
+        plain_view,
+        (360.0, 480.0),
+        (192.0, &[200.0, 208.0, 200.0]),
+        ("row-10", "row-11"),
+        24,
+        "plain-hover",
+    );
+    run_hover_coalesce_case(
+        sticky_view,
+        (360.0, 480.0),
+        (192.0, &[200.0, 208.0, 200.0]),
+        ("row-10", "row-11"),
+        40,
+        "sticky-hover",
+    );
+    run_hover_coalesce_case(
+        mixed_view,
+        (360.0, 480.0),
+        (192.0, &[200.0, 208.0]),
+        ("row-10", "row-9"),
+        20,
+        "mixed-hover",
+    );
+}
+
+#[test]
+fn hover_siblings_do_not_coalesce_across_clip_fade_sibling() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let rows = (0..40).map(|i| {
+            let base = col()
+                .key(format!("row-{i}"))
+                .w_full()
+                .h(32.0)
+                .hover(Color::WHITE.alpha(0.08))
+                .on_press(|_: &mut ()| {})
+                .child(
+                    text(format!("Row {i}"))
+                        .font(TextStyle::new(14.0, 400.0))
+                        .color(Color::WHITE),
+                );
+            if i == 12 { base.clip_fade(0.0, 8.0, 0.0, 8.0) } else { base }
+        });
+        col().w_full().h_full().fill(Color::BLACK).child(
+            col()
+                .key("vp")
+                .size(360.0, 480.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(col().w_full().children(rows)),
+        )
+    }
+
+    let mut rts = [(); 3].map(|_| Runtime::new((), view, (360.0, 480.0), Env::new(true, 1.0)));
+    for r in &mut rts {
+        r.frame(0.0);
+        r.update_if(|_, tx| {
+            tx.scroll_to_instant("vp", 0.0, 192.0);
+            false
+        });
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+    }
+    let [mut strict, mut copy, mut fresh] = rts;
+    strict.set_paint_keep_strict(true);
+    copy.set_paint_keep_strict(true);
+    copy.set_paint_keep_copies(true);
+
+    let r11 = find_key(&copy, "row-11");
+    let r12 = find_key(&copy, "row-12");
+    let c11 = copy.paint.inh_cold_of(&copy.paint.inh_scratch[r11]);
+    let c12 = copy.paint.inh_cold_of(&copy.paint.inh_scratch[r12]);
+    assert!(!siblings::shift_cold_compatible(c11, c12), "clip_fade row must reject compatibility");
+
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.update_if(|_, tx| {
+            tx.scroll_to_instant("vp", 0.0, 200.0);
+            false
+        });
+    }
+    strict.frame(1.0 / 60.0);
+    reset_shifted_sibling_bulk_copy_stats();
+    copy.frame(1.0 / 60.0);
+    let (bulk_copies, absorbed) = shifted_sibling_bulk_copy_stats();
+    fresh.paint.keep.or_insert().off_once = true;
+    fresh.frame(1.0 / 60.0);
+
+    assert_eq!(strict.paint_keep_mismatches(), 0);
+    assert_hover_shift_parity(&copy, &fresh, "clip-fade split");
+    assert!(bulk_copies >= 3, "expected visible run split around clip_fade row, got {bulk_copies}");
+    assert!(absorbed >= 20 && absorbed <= 38, "unexpected absorbed count {absorbed}");
 }

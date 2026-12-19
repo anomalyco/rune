@@ -477,6 +477,7 @@ fn child_bind_group_cache_hits_and_invalidates_on_resource_change() {
         globals: &key.globals,
         proj_buffer: key.proj_buffer.as_ref(),
         sampler: &key.sampler,
+        mip_sampler: key.mip_sampler.as_ref(),
         layout: &key.layout,
     };
     assert!(key.matches(&base));
@@ -488,6 +489,7 @@ fn child_bind_group_cache_hits_and_invalidates_on_resource_change() {
     assert!(!key.matches(&ChildCompositeSpec { globals: &*other_buf, ..base }));
     assert!(!key.matches(&ChildCompositeSpec { proj_buffer: Some(&*other_buf), ..base }));
     assert!(!key.matches(&ChildCompositeSpec { sampler: &other_sampler, ..base }));
+    assert!(!key.matches(&ChildCompositeSpec { mip_sampler: Some(&other_sampler), ..base }));
     assert!(!key.matches(&ChildCompositeSpec { layout: &other_layout, ..base }));
 
     // Scrolling the child out of the strip evicts its cached entry immediately.
@@ -498,6 +500,100 @@ fn child_bind_group_cache_hits_and_invalidates_on_resource_change() {
     // Zero-size viewport downgrades active strips cleanly without allocating.
     renderer.prepare_layers(&device, &queue, &instances1, (0, 0));
     assert!(!renderer.layers_fx().scroll_fade_blur.has_targets());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn child_bind_group_selects_full_mips_when_valid_and_rebuilds_on_mip_sampler_change() {
+    use std::sync::atomic::Ordering;
+
+    crate::install_fx_bootstrap();
+    let Some((device, queue)) = test_device_and_queue() else { return };
+    crate::layers::register_layer_effects();
+    let mut renderer = crate::Renderer::new(&device, crate::OFFSCREEN_FORMAT);
+    renderer.set_host_hooks(Some(std::sync::Arc::new(LiveHostHooks)));
+    let vp = (128u32, 128u32);
+    let (draw, begin) = make_top_sfb([0.0, 0.0, 128.0, 128.0], 32.0);
+    let instances = vec![
+        begin,
+        crate::Instance::begin_layer(
+            [8.0, 4.0, 100.0, 36.0],
+            [8.0, 4.0, 108.0, 40.0],
+            crate::LayerSpec { opacity: 0.5, ..Default::default() },
+        ),
+        make_rect([8.0, 4.0, 100.0, 36.0], [1.0, 0.0, 0.0, 1.0]),
+        crate::Instance::end_layer(),
+        crate::Instance::end_layer(),
+    ];
+    renderer.set_layer_scroll_fade_blurs(std::slice::from_ref(&draw));
+    renderer.prepare_layers(&device, &queue, &instances, vp);
+    let child_idx = top_strip(&renderer).child_composites[0].child_idx;
+    {
+        let entry = &top_strip(&renderer).child_composites[0];
+        let tc = renderer.layers_fx().targets[child_idx].as_ref().expect("child");
+        assert!(entry.bind_group_mip0.is_none());
+        assert!(entry.key.mip_sampler.is_none());
+        assert_eq!(entry.bind_group_for(tc), &entry.bind_group);
+    }
+
+    let fmt = renderer.layer_format();
+    let mip_tex = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
+        label: Some("test multi-mip child tex"),
+        size: rune_gpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+        mip_level_count: 4,
+        sample_count: 1,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: fmt,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::TEXTURE_BINDING
+            | rune_gpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    }));
+    let mip_sampler_a = device.create_sampler(&rune_gpu::SamplerDescriptor::default());
+    let mip_sampler_b = device.create_sampler(&rune_gpu::SamplerDescriptor::default());
+    {
+        let fx = renderer.layers_fx_mut();
+        fx.mip_sampler = Some(mip_sampler_a.clone());
+        let tc = fx.targets[child_idx].as_mut().expect("child");
+        tc.texture = mip_tex;
+        *tc.mips_valid.get_mut() = false;
+    }
+    renderer.rebind_scroll_fade_blur_composites(&device);
+    assert_eq!(renderer.layers_fx().scroll_fade_blur.child_bind_creates, 2);
+    let (full_a, mip0_a) = {
+        let entry = &top_strip(&renderer).child_composites[0];
+        let tc = renderer.layers_fx().targets[child_idx].as_ref().expect("child");
+        let mip0 = entry.bind_group_mip0.as_ref().expect("multi-mip fallback").clone();
+        assert_ne!(entry.bind_group, mip0);
+        assert_eq!(entry.key.mip_sampler.as_ref(), Some(&mip_sampler_a));
+        assert_eq!(entry.bind_group_for(tc), &mip0);
+        tc.mips_valid.store(true, Ordering::Release);
+        assert_eq!(entry.bind_group_for(tc), &entry.bind_group);
+        (entry.bind_group.clone(), mip0)
+    };
+
+    // Steady-state rebind stays cached while continuing to serve the full-mip bind group;
+    // dropping `mips_valid` back to `false` switches immediately to mip 0.
+    renderer.rebind_scroll_fade_blur_composites(&device);
+    assert_eq!(renderer.layers_fx().scroll_fade_blur.child_bind_creates, 2);
+    {
+        let entry = &top_strip(&renderer).child_composites[0];
+        let tc = renderer.layers_fx().targets[child_idx].as_ref().expect("child");
+        assert_eq!(entry.bind_group_for(tc), &full_a);
+        tc.mips_valid.store(false, Ordering::Release);
+        assert_eq!(entry.bind_group_for(tc), &mip0_a);
+    }
+
+    // Replacing `fx.mip_sampler` invalidates the key and rebuilds the bind-group pair.
+    renderer.layers_fx_mut().mip_sampler = Some(mip_sampler_b.clone());
+    renderer.rebind_scroll_fade_blur_composites(&device);
+    assert_eq!(renderer.layers_fx().scroll_fade_blur.child_bind_creates, 3);
+    let entry = &top_strip(&renderer).child_composites[0];
+    let tc = renderer.layers_fx().targets[child_idx].as_ref().expect("child");
+    assert_ne!(entry.bind_group, full_a);
+    assert_eq!(entry.key.mip_sampler.as_ref(), Some(&mip_sampler_b));
+    tc.mips_valid.store(true, Ordering::Release);
+    assert_eq!(entry.bind_group_for(tc), &entry.bind_group);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

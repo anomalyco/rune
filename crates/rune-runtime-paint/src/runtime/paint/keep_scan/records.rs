@@ -14,6 +14,9 @@ use crate::runtime::paint::retained::keep::prev_paint_slices;
 #[inline(never)]
 #[doc(hidden)] pub fn classify_unfit_node(n: &Node) -> crate::frame::stage::PaintKeepMissReason {
     use crate::frame::stage::PaintKeepMissReason;
+    if !n.live.is_empty() {
+        return PaintKeepMissReason::LiveBinding;
+    }
     if n.vis.has_surface()
         || n.vis.pixels.is_some()
         || n.vis.cold.get().is_some_and(|vc| vc.web_image.is_some())
@@ -32,7 +35,11 @@ use crate::runtime::paint::retained::keep::prev_paint_slices;
                 || vc.alpha_cast != 0
         })
         || n.cold.get().is_some_and(|c| {
-            c.material.is_some() || c.native_view.is_some() || c.retained_layer.is_some()
+            c.material.is_some()
+                || c.native_view.is_some()
+                || c.retained_layer.is_some()
+                || c.above.is_some()
+                || c.help_open
         })
     {
         return PaintKeepMissReason::EffectOrLayer;

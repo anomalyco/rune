@@ -25,7 +25,7 @@ fn oversized_layer() -> Layer {
         opacity: 0.5,
         blend: Blend::SourceOver,
         blend_mode: rune_core::BlendMode::Normal,
-        isolated: false,
+        isolated: false, filter: crate::LayerFilter::Linear, mips: false,
         blur: 0.0,
         blur_atlas: false,
         shader: None,
@@ -126,7 +126,7 @@ fn cached_older_sig_does_not_evict_needed_spare_under_sdr_cap() {
             bytes: u64::from(size[0]) * u64::from(size[1]) * 4,
             cache,
             last_used,
-            content: [0.0; 2],
+            content: [0.0; 2], mipped: false,
         })
     };
     let mut planner = Planner::default();
@@ -215,7 +215,7 @@ fn blurred_cached_layer_accounts_retained_blur_scratch_in_cache_budget() {
         bytes: 128 * 1024,
         cache: None,
         last_used: 1,
-        content: [0.0; 2],
+        content: [0.0; 2], mipped: false,
     })];
     let empty_slots = [None];
 
@@ -267,7 +267,7 @@ fn blurred_cached_layer_accounts_retained_blur_scratch_in_cache_budget() {
         bytes: 32 * 1024,
         cache: Some((8, 1)),
         last_used: 1,
-        content: [0.0; 2],
+        content: [0.0; 2], mipped: false,
     })];
     let pools_roomy = Pools {
         slots: &empty_slots,
@@ -293,7 +293,7 @@ fn blurred_cached_layer_accounts_retained_blur_scratch_in_cache_budget() {
         bytes: 64 * 1024,
         cache: None,
         last_used: 1,
-        content: [0.0; 2],
+        content: [0.0; 2], mipped: false,
     })];
     let pools_exact = Pools {
         slots: &empty_slots,
@@ -367,7 +367,7 @@ fn oversized_slot_drop_preserves_pending_spare_trim_to_sdr_cap() {
             bytes: u64::from(size[0]) * u64::from(size[1]) * 4,
             cache,
             last_used,
-            content: [0.0; 2],
+            content: [0.0; 2], mipped: false,
         })
     };
     let mut planner = Planner::default();
@@ -459,7 +459,7 @@ fn mobile_tbdr_inline_transition_parks_and_reclaims_fullscreen_sheet_spare() {
             bytes: u64::from(size[0]) * u64::from(size[1]) * 4,
             cache: None,
             last_used,
-            content: [0.0; 2],
+            content: [0.0; 2], mipped: false,
         })
     };
     let sheet_bucket = [1280u32, 2752u32]; // 1220x2712 rounded to 64 px = 13.44 MiB SDR
@@ -876,14 +876,14 @@ fn decide_rejects_zero_bucket_cache_and_saturates_active_bytes() {
             bytes: huge,
             cache: Some((10, 1)),
             last_used: 2,
-            content: [0.0; 2],
+            content: [0.0; 2], mipped: false,
         }),
         HeldTarget(super::super::Held {
             size: [64, 64],
             bytes: 100,
             cache: Some((11, 1)),
             last_used: 1,
-            content: [0.0; 2],
+            content: [0.0; 2], mipped: false,
         }),
     ];
     let mut l0 = layer_with(64.0, 64.0, 0.5, 0.0, Some((10, 1)));
@@ -901,7 +901,7 @@ fn decide_rejects_zero_bucket_cache_and_saturates_active_bytes() {
 
     // Zero-bucket and `> max_dim` retained hits are skipped on the fast path.
     let mk_h = |size, bytes, cache, last_used| {
-        HeldTarget(super::super::Held { size, bytes, cache, last_used, content: [0.0; 2] })
+        HeldTarget(super::super::Held { size, bytes, cache, last_used, content: [0.0; 2], mipped: false })
     };
     let fast_ret = [mk_h([64, 64], 16_384, Some((20, 1)), 1), mk_h([4096, 64], 16_384, Some((21, 1)), 2)];
     let sub_hit = layer_with(0.5, 16.0, 0.5, 0.0, Some((20, 1)));

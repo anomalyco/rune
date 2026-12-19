@@ -22,7 +22,7 @@ pub(crate) fn backoff_ms(failures: u32, max_backoff_ms: u32) -> f64 {
 pub(crate) enum WorkerState<J> {
     Unloaded,
     Fetching { attempt: Attempt },
-    ModuleFailed,
+    ModuleFailed(WasmWorkerError),
     Idle,
     Backoff { attempt: Attempt, due: f64 },
     Starting { worker: Attempt, due: f64 },
@@ -34,10 +34,11 @@ pub(crate) enum WorkerState<J> {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum WorkerEvent<J> {
     Enqueue { job: J, input_len: usize, now: f64 },
-    ModuleFetched { attempt: Attempt, ok: bool, now: f64 },
+    ModuleFetched { attempt: Attempt, result: Result<(), WasmWorkerError>, now: f64 },
     SpawnFailed { worker: Attempt, now: f64 },
     Ready { worker: Attempt, now: f64 },
     InitFailed { worker: Attempt, now: f64 },
+    InvalidModule { worker: Attempt, reason: &'static str },
     Crashed { worker: Attempt, now: f64 },
     PostFailed { request_id: Attempt, now: f64 },
     ReplyFrame { worker: Attempt, frame: Vec<u8>, fatal: bool, now: f64 },
@@ -88,7 +89,7 @@ impl<J: Clone> WorkerMachine<J> {
         match &self.state {
             WorkerState::Unloaded => WasmWorkerStatus::Unloaded,
             WorkerState::Fetching { .. } => WasmWorkerStatus::Loading,
-            WorkerState::ModuleFailed => WasmWorkerStatus::Failed,
+            WorkerState::ModuleFailed(_) => WasmWorkerStatus::Failed,
             WorkerState::Idle => WasmWorkerStatus::Idle,
             WorkerState::Backoff { .. } => WasmWorkerStatus::Backoff,
             WorkerState::Starting { .. } => WasmWorkerStatus::Starting,
@@ -110,8 +111,8 @@ impl<J: Clone> WorkerMachine<J> {
         if matches!(self.state, WorkerState::Disposed) {
             return Err(WasmWorkerError::Disposed);
         }
-        if matches!(self.state, WorkerState::ModuleFailed) {
-            return Err(WasmWorkerError::FetchFailed);
+        if let WorkerState::ModuleFailed(err) = &self.state {
+            return Err(*err);
         }
         if input_len > self.config.max_input_bytes {
             return Err(WasmWorkerError::InputTooLarge { len: input_len, max: self.config.max_input_bytes });
@@ -141,7 +142,7 @@ impl<J: Clone> WorkerMachine<J> {
                         fx.push(WorkerEffect::Complete { job, result: Err(WasmWorkerError::Disposed) });
                     }
                     WorkerState::Unloaded
-                    | WorkerState::ModuleFailed
+                    | WorkerState::ModuleFailed(_)
                     | WorkerState::Idle
                     | WorkerState::Backoff { .. }
                     | WorkerState::Disposed => {}
@@ -167,22 +168,25 @@ impl<J: Clone> WorkerMachine<J> {
                     | WorkerState::Starting { .. }
                     | WorkerState::Busy { .. }
                     | WorkerState::Backoff { .. }
-                    | WorkerState::ModuleFailed
+                    | WorkerState::ModuleFailed(_)
                     | WorkerState::Disposed => {}
                 }
             }
-            (WorkerState::Fetching { attempt }, WorkerEvent::ModuleFetched { attempt: a, ok, now })
+            (WorkerState::Fetching { attempt }, WorkerEvent::ModuleFetched { attempt: a, result, now })
                 if a == attempt =>
             {
-                if ok {
-                    if self.queue.is_empty() {
-                        self.state = WorkerState::Idle;
-                    } else {
-                        self.spawn(now, &mut fx);
+                match result {
+                    Ok(()) => {
+                        if self.queue.is_empty() {
+                            self.state = WorkerState::Idle;
+                        } else {
+                            self.spawn(now, &mut fx);
+                        }
                     }
-                } else {
-                    self.state = WorkerState::ModuleFailed;
-                    self.fail_queue(WasmWorkerError::FetchFailed, &mut fx);
+                    Err(err) => {
+                        self.state = WorkerState::ModuleFailed(err);
+                        self.fail_queue(err, &mut fx);
+                    }
                 }
             }
             (WorkerState::Starting { worker, .. }, WorkerEvent::Ready { worker: w, now })
@@ -198,6 +202,14 @@ impl<J: Clone> WorkerMachine<J> {
                 fx.push(WorkerEffect::Kill { worker });
                 self.fail_queue(WasmWorkerError::InitFailed, &mut fx);
                 self.restart(now, &mut fx);
+            }
+            (WorkerState::Starting { worker, .. }, WorkerEvent::InvalidModule { worker: w, reason })
+                if w == worker =>
+            {
+                let err = WasmWorkerError::InvalidModule(reason);
+                self.state = WorkerState::ModuleFailed(err);
+                fx.push(WorkerEffect::Kill { worker });
+                self.fail_queue(err, &mut fx);
             }
             (WorkerState::Starting { worker, .. }, WorkerEvent::Crashed { worker: w, now })
                 if w == worker =>

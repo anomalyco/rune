@@ -152,6 +152,18 @@ impl<'a> Piece<'a> {
         Cow::Owned(pills_in(pills, self.start, self.end, self.isolates).collect())
     }
 
+    /// `pills` inside it on its shaped text, borrowing `pills` directly when this piece is whole
+    /// or `pills` is empty and reusing `scratch` otherwise.
+    #[inline]
+    pub fn pills_into<'s>(&self, pills: &'s [PillChip], scratch: &'s mut Vec<PillChip>) -> &'s [PillChip] {
+        if self.whole || pills.is_empty() {
+            return pills;
+        }
+        scratch.clear();
+        scratch.extend(pills_in(pills, self.start, self.end, self.isolates));
+        scratch.as_slice()
+    }
+
     /// Strikethrough byte ranges over its words, on its shaped text.
     pub fn strikes<'s>(&self, strikes: &'s [(u32, u32, Option<Color>)]) -> Cow<'s, [(u32, u32, Option<Color>)]> {
         if self.whole || strikes.is_empty() { return Cow::Borrowed(strikes); }
@@ -189,6 +201,19 @@ impl<'a> Piece<'a> {
     pub fn span_boxes<'s>(&self, span_boxes: &'s [SpanBoxRun]) -> Cow<'s, [SpanBoxRun]> {
         if self.whole || span_boxes.is_empty() { return Cow::Borrowed(span_boxes); }
         Cow::Owned(span_boxes_in(span_boxes, self.start, self.end, self.isolates).collect())
+    }
+
+    /// [`SpanBoxRun`]s meeting its words, clipped to its paragraph on its shaped text, borrowing
+    /// `span_boxes` directly when this piece is whole or `span_boxes` is empty and reusing
+    /// `scratch` otherwise.
+    #[inline]
+    pub fn span_boxes_into<'s>(&self, span_boxes: &'s [SpanBoxRun], scratch: &'s mut Vec<SpanBoxRun>) -> &'s [SpanBoxRun] {
+        if self.whole || span_boxes.is_empty() {
+            return span_boxes;
+        }
+        scratch.clear();
+        scratch.extend(span_boxes_in(span_boxes, self.start, self.end, self.isolates));
+        scratch.as_slice()
     }
 
     /// Content bytes `a..b` on its shaped text, when they meet its words.
@@ -377,5 +402,115 @@ impl TextFlow<'_> {
             }
         }?;
         b.is_finite().then_some(b)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Alignment, SpanBox, TextInput, TextStyle, TextSystem};
+
+    fn pill(start: u32, end: u32, bg: Option<Color>) -> PillChip {
+        PillChip {
+            start,
+            end,
+            icon: None,
+            icon_anim_rate: None,
+            icon_playback: None,
+            image: None,
+            bg,
+            fg: None,
+            ring: None,
+            radius: Some(4.0),
+            pad_x: Some(3.0),
+            margin_x: Some(1.0),
+            bare: None,
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn pill_key(p: &PillChip) -> (u32, u32, Option<Color>, Option<Color>, Option<(Color, f32)>, Option<f32>, Option<f32>, Option<f32>) {
+        (p.start, p.end, p.bg, p.fg, p.ring, p.radius, p.pad_x, p.margin_x)
+    }
+
+    fn assert_pills_and_boxes_parity(
+        piece: &Piece<'_>,
+        pills: &[PillChip],
+        boxes: &[SpanBoxRun],
+        pill_scratch: &mut Vec<PillChip>,
+        box_scratch: &mut Vec<SpanBoxRun>,
+    ) {
+        let exp_pills = piece.pills(pills);
+        let got_pills = piece.pills_into(pills, pill_scratch);
+        let exp_keys: Vec<_> = exp_pills.iter().map(pill_key).collect();
+        let got_keys: Vec<_> = got_pills.iter().map(pill_key).collect();
+        assert_eq!(got_keys, exp_keys);
+        if piece.is_whole() || pills.is_empty() {
+            assert!(std::ptr::eq(got_pills.as_ptr(), pills.as_ptr()));
+        }
+
+        let exp_boxes = piece.span_boxes(boxes);
+        let got_boxes = piece.span_boxes_into(boxes, box_scratch);
+        assert_eq!(got_boxes, exp_boxes.as_ref());
+        if piece.is_whole() || boxes.is_empty() {
+            assert!(std::ptr::eq(got_boxes.as_ptr(), boxes.as_ptr()));
+        }
+    }
+
+    #[test]
+    fn pills_into_and_span_boxes_into_match_cow_methods() {
+        let mut ts = TextSystem::default();
+        let style = TextStyle::new(14.0, 400.0);
+        let red = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let blue = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
+        let mut pill_scratch = Vec::new();
+        let mut box_scratch = Vec::new();
+
+        // 1. Empty layout and inputs.
+        let empty = ts.layout_text(&TextInput::plain("", &[], style), false, 1.0, Some(240.0), Alignment::Start, None);
+        for piece in empty.view().pieces() {
+            assert_pills_and_boxes_parity(&piece, &[], &[], &mut pill_scratch, &mut box_scratch);
+        }
+
+        // 2. Single-paragraph whole layout: borrows input slices without allocating scratch.
+        let single_pills = [pill(0, 4, Some(red))];
+        let single_boxes = [SpanBoxRun { start: 5, end: 10, style: SpanBox::new().bg(blue).pad_x(4.0, 4.0) }];
+        let single = ts.layout_text(
+            &TextInput { pills: &single_pills, span_boxes: &single_boxes, ..TextInput::plain("@tag world", &[], style) },
+            false, 1.0, Some(240.0), Alignment::Start, None,
+        );
+        for piece in single.view().pieces() {
+            assert!(piece.is_whole());
+            assert_pills_and_boxes_parity(&piece, &[], &[], &mut pill_scratch, &mut box_scratch);
+            assert_pills_and_boxes_parity(&piece, &single_pills, &single_boxes, &mut pill_scratch, &mut box_scratch);
+        }
+        assert_eq!(pill_scratch.capacity(), 0);
+        assert_eq!(box_scratch.capacity(), 0);
+
+        // 3. Multi-paragraph layout with pill isolates, a blank line, and a cross-paragraph span box.
+        let doc = "@tag alpha\nplain\n\n@end omega";
+        let pills = [pill(0, 4, Some(red)), pill(18, 22, Some(blue))];
+        let boxes = [
+            SpanBoxRun { start: 5, end: 16, style: SpanBox::new().bg(red).pad_x(3.0, 5.0) },
+            SpanBoxRun { start: 23, end: 28, style: SpanBox::new().bg(blue) },
+        ];
+        let laid = ts.layout_text(
+            &TextInput { pills: &pills, span_boxes: &boxes, by_paragraph: true, by_line: true, ..TextInput::plain(doc, &[], style) },
+            false, 1.0, Some(240.0), Alignment::Start, None,
+        );
+        let pieces: Vec<_> = laid.view().pieces().collect();
+        assert_eq!(pieces.len(), 4);
+        assert!(pieces.iter().all(|p| !p.is_whole()));
+
+        pill_scratch.reserve(4);
+        box_scratch.reserve(4);
+        let pill_ptr = pill_scratch.as_ptr();
+        let box_ptr = box_scratch.as_ptr();
+        for piece in &pieces {
+            assert_pills_and_boxes_parity(piece, &[], &[], &mut pill_scratch, &mut box_scratch);
+            assert_pills_and_boxes_parity(piece, &pills, &boxes, &mut pill_scratch, &mut box_scratch);
+        }
+        assert_eq!(pill_scratch.as_ptr(), pill_ptr);
+        assert_eq!(box_scratch.as_ptr(), box_ptr);
     }
 }

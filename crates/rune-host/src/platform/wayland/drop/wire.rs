@@ -203,6 +203,17 @@ fn with_window_seats(window: &winit::window::Window, mut f: impl FnMut(&mut Queu
     });
 }
 
+/// Updates which incoming drop payload classes `window`'s registered surface inspects.
+#[doc(hidden)] pub fn set_interest(window: &winit::window::Window, interest: super::types::DropInterest) {
+    if !has_any_controller() { return; }
+    let Some((display_ptr, surface_id)) = wayland_ids(window) else { return };
+    CONTROLLERS.with(|map| {
+        if let Some(c) = map.borrow_mut().get_mut(&display_ptr) {
+            c.state.windows.set_interest(surface_id, interest);
+        }
+    });
+}
+
 /// Syncs `window`'s hovered [`crate::DropFeedback`] to `wl_data_offer.accept` / `set_actions`.
 #[doc(hidden)] pub fn set_feedback(window: &winit::window::Window, feedback: Option<&crate::DropFeedback>) {
     let Some(fb) = feedback else { return };
@@ -482,14 +493,16 @@ impl Dispatch<WlDataDevice, u32> for QueueState {
                 let (surface_id, x, y) = (surface.id().protocol_id(), x as f32, y as f32);
                 let offer = id.and_then(|o| state.seats.get_mut(&seat_name).and_then(|s| s.pending.take(o.id().protocol_id())));
                 if state.try_app_drag_enter(seat_name, serial, surface_id, x, y, &offer) { return; }
-                // Unowned surfaces belong to an unregistered or sibling `wl_data_device`: never reject.
-                let ev = match state.windows.token(surface_id) {
-                    None => Event::EnterForeign { offer: offer.map(|o| o.id) },
-                    Some(t) => Event::Enter {
-                        serial, surface: surface_id, x, y, offer,
-                        target: (!state.drag_source.mutes_drop_in(seat_name) && !state.overlay_mutes_drop_in()).then_some(t),
-                    },
-                };
+                // Unowned surfaces (and unmuted surfaces whose DropInterest does not match) may
+                // belong to a sibling `wl_data_device`: never send accept/set_actions.
+                let ev = machine::route_enter(
+                    serial,
+                    surface_id,
+                    (x, y),
+                    state.windows.entry_info(surface_id),
+                    state.drag_source.mutes_drop_in(seat_name) || state.overlay_mutes_drop_in(),
+                    offer,
+                );
                 state.step_seat(seat_name, ev);
             }
             wl_data_device::Event::Motion { x, y, .. } => {

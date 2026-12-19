@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use rune_core::time::{Instant, now};
 
+use crate::crypto::{DigestProvider, ShaDigestProvider};
 use crate::store::{InstalledRelease, UpdateStore};
 
 use super::beside;
@@ -213,7 +214,32 @@ pub fn stage_with_channel(
     channel: Option<&str>,
     store: &dyn UpdateStore,
 ) -> Result<Release, String> {
-    let id = bundle::identify(path, exe_name, companion_dll)
+    stage_with_channel_and_digest(
+        root,
+        path,
+        exe_name,
+        companion_dll,
+        version,
+        sha256,
+        channel,
+        store,
+        &ShaDigestProvider,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stage_with_channel_and_digest(
+    root: &Path,
+    path: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    version: &str,
+    sha256: &str,
+    channel: Option<&str>,
+    store: &dyn UpdateStore,
+    digest: &dyn DigestProvider,
+) -> Result<Release, String> {
+    let id = bundle::identify_with(path, exe_name, companion_dll, digest)
         .map_err(|e| format!("could not identify staged bundle: {e}"))?;
     let dir = path.file_name().map(|n| n.to_string_lossy().into_owned());
     let clean_channel = channel
@@ -310,6 +336,28 @@ pub fn staged_dir_if_matches_channel(
     active_channel: Option<&str>,
     store: &dyn UpdateStore,
 ) -> Option<PathBuf> {
+    staged_dir_if_matches_channel_with_digest(
+        root,
+        exe_name,
+        companion_dll,
+        version,
+        sha256,
+        active_channel,
+        store,
+        &ShaDigestProvider,
+    )
+}
+
+pub(super) fn staged_dir_if_matches_channel_with_digest(
+    root: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    version: &str,
+    sha256: &str,
+    active_channel: Option<&str>,
+    store: &dyn UpdateStore,
+    digest: &dyn DigestProvider,
+) -> Option<PathBuf> {
     let r = staged(store)?;
     if r.version != version || r.sha256 != sha256 {
         return None;
@@ -326,8 +374,15 @@ pub fn staged_dir_if_matches_channel(
         }
     }
     let path = r.staged_path(root);
-    bundle::matches_id_for_version(&path, exe_name, companion_dll, &r.bundle, &r.version)
-        .then_some(path)
+    bundle::matches_id_for_version_with(
+        &path,
+        exe_name,
+        companion_dll,
+        &r.bundle,
+        &r.version,
+        digest,
+    )
+    .then_some(path)
 }
 
 /// Promotes a verified staged receipt (`rune.stagedBundle`) to `rune.installedBundle` +
@@ -341,8 +396,25 @@ pub fn at(
     companion_dll: Option<&str>,
     store: &dyn UpdateStore,
 ) -> Option<Release> {
+    at_with_digest(root, exe_name, companion_dll, store, &ShaDigestProvider)
+}
+
+pub(super) fn at_with_digest(
+    root: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    store: &dyn UpdateStore,
+    digest: &dyn DigestProvider,
+) -> Option<Release> {
     let staged_hit = staged(store).is_some_and(|r| {
-        bundle::matches_id_for_version(root, exe_name, companion_dll, &r.bundle, &r.version)
+        bundle::matches_id_for_version_with(
+            root,
+            exe_name,
+            companion_dll,
+            &r.bundle,
+            &r.version,
+            digest,
+        )
     });
     if staged_hit {
         let _lock = acquire_stage_lock(root)?;
@@ -355,17 +427,19 @@ pub fn at(
                 let Ok(mut r) = Release::from_json_value(val) else {
                     return false;
                 };
-                if !bundle::matches_id_for_version(
+                if !bundle::matches_id_for_version_with(
                     root,
                     exe_name,
                     companion_dll,
                     &r.bundle,
                     &r.version,
+                    digest,
                 ) {
                     return false;
                 }
                 if r.bundle.dll_len.is_none() && r.bundle.dll_sha256.is_none() {
-                    let Ok(full) = bundle::identify(root, exe_name, companion_dll) else {
+                    let Ok(full) = bundle::identify_with(root, exe_name, companion_dll, digest)
+                    else {
                         return false;
                     };
                     r.bundle = full;
@@ -395,7 +469,14 @@ pub fn at(
         }
     }
     installed(store).filter(|r| {
-        bundle::matches_id_for_version(root, exe_name, companion_dll, &r.bundle, &r.version)
+        bundle::matches_id_for_version_with(
+            root,
+            exe_name,
+            companion_dll,
+            &r.bundle,
+            &r.version,
+            digest,
+        )
     })
 }
 

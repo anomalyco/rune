@@ -10,6 +10,7 @@ use rune_paint::Kind;
 
 use super::keep::{ACTIVE_CAPTURE_SLOT, BASE_CAPTURE_SLOT, CloseIneligibleMemo};
 use super::virtual_window::auto_retained_layer_id;
+use super::{stick_bottom_blocks_pose, stick_bottom_eval_y};
 use crate::el::ClipAxes;
 use crate::present::{
     CapturedLayer, ClipProvenance, FallbackPose, FallbackReason, LayerTraits, OpenRetainedCapture,
@@ -22,9 +23,6 @@ use crate::runtime::paint::keep::{
 };
 use crate::runtime::rect::intersect;
 
-/// Identity fallback pose used for stationary real scrollports whose `ScrollState` already bakes
-/// the authoritative scroll offset directly into pass-through paint (never double-applying a
-/// prior capture's relative `scroll_delta`).
 #[inline]
 fn fnv_mix(h: &mut u64, v: u64) {
     *h ^= v;
@@ -42,6 +40,9 @@ fn scroll_chrome_sibling_tag(key: Option<&str>) -> Option<u64> {
     }
 }
 
+/// Identity fallback pose used for stationary real scrollports whose `ScrollState` already bakes
+/// the authoritative scroll offset directly into pass-through paint (never double-applying a
+/// prior capture's relative `scroll_delta`).
 #[doc(hidden)] pub const IDENTITY_FALLBACK_POSE: FallbackPose = FallbackPose {
     translation: Vec2::ZERO,
     opacity: 1.0,
@@ -116,10 +117,15 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
         false
     }
 
-    /// Pre-paint check for whether `vp_idx`'s scroll threshold observers cannot be certified at the
-    /// live scroll offset (passing `None` for `require_unpinned` so sticky bounds evaluate at
-    /// `st.offset` rather than the previous frame's stale `st.drawn`; sticky `preview_drawn_y`
+    /// Pre-paint check for whether `vp_idx`'s scroll threshold observers cannot be certified at
+    /// open (passing `None` for `require_unpinned` so sticky bounds evaluate at the candidate
+    /// offset rather than the previous frame's stale `st.drawn`; sticky `preview_drawn_y`
     /// eligibility is already checked in `detect_subtree_traits`).
+    ///
+    /// For `stick_bottom` viewports with an active `WheelEase`, evaluates `stick_bottom_eval_y`
+    /// (failing closed on pinned, slack, `ends_at_end()`, or non-finite targets/bounds); close-time
+    /// `compute_viewport_threshold_bounds` and arm-time `verify_viewport_observers_reported_at`
+    /// stay anchored to live `st.offset` so threshold observer crossings cannot be skipped.
     fn scroll_threshold_blocks_open(&self, vp_idx: usize) -> bool {
         let node = &self.tree.nodes[vp_idx];
         let Some(sc) = node.scroll else {
@@ -128,14 +134,21 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
         let Some(st) = self.scroll.scrolls.get(&node.id) else {
             return true;
         };
-        if st.laid().is_some()
-            || st.slack.height() != 0.0
-            || st.slack.moving()
-            || (sc.stick_bottom && st.pinned())
-        {
+        if st.laid().is_some() || st.slack.height() != 0.0 || st.slack.moving() {
             return true;
         }
-        self.compute_viewport_threshold_bounds_at(vp_idx, st.max, st.offset, None)
+        let eval_y = if sc.stick_bottom {
+            if stick_bottom_blocks_pose(st) {
+                return true;
+            }
+            let Some(y) = stick_bottom_eval_y(st) else {
+                return true;
+            };
+            y
+        } else {
+            st.offset
+        };
+        self.compute_viewport_threshold_bounds_at(vp_idx, st.max, eval_y, None)
             .is_err()
     }
 
@@ -243,7 +256,9 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
                     | (u64::from(vc.color_matrix.is_some()) << 20)
                     | (u64::from(vc.alpha_cast != 0) << 21)
                     | (u64::from(vc.clip_in_scroll) << 22)
-                    | (u64::from(vc.clip_to_content) << 23);
+                    | (u64::from(vc.clip_to_content) << 23)
+                    | (u64::from(vc.layer_filter.as_u8()) << 24)
+                    | (u64::from(vc.layer_mips) << 26);
                 fnv_mix(&mut h, u64::from(vc.alpha_cast));
                 for v in [
                     vc.layer_opacity.to_bits(),

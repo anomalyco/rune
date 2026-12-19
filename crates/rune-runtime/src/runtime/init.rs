@@ -92,6 +92,7 @@ impl RuntimeCore {
             media_keys,
             keymap,
             tab_visits_controls,
+            text_drag_and_drop,
             srgb_blend,
             font_smoothing,
             respect_user_font_smoothing,
@@ -122,6 +123,7 @@ impl RuntimeCore {
         self.set_media_keys(media_keys);
         if let Some(km) = keymap { self.set_keymap(km); }
         self.set_tab_visits_controls(tab_visits_controls);
+        self.set_text_drag_and_drop(text_drag_and_drop);
         self.set_srgb_blend(srgb_blend);
         self.set_respect_user_font_smoothing(respect_user_font_smoothing);
         self.set_font_smoothing(font_smoothing);

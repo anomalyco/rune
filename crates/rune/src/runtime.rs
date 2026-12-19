@@ -2521,6 +2521,8 @@ pub mod paint {
         mod blend_mode_tests;
         #[path = "paint/color_matrix_tests.rs"]
         mod color_matrix_tests;
+        #[path = "paint/layer_filter_tests.rs"]
+        mod layer_filter_tests;
     }
     #[doc(hidden)]
     #[path = "."]
@@ -3335,6 +3337,8 @@ pub mod panic_recovery {
     use std::fmt::{self, Write as _};
     #[allow(unused_imports)]
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    #[path = "panic_recovery/boundary_tests.rs"]
+    mod boundary_tests;
     #[path = "panic_recovery/teardown_tests.rs"]
     mod teardown_tests;
 }

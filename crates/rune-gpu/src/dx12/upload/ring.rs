@@ -314,6 +314,9 @@ pub struct UploadRing {
     inner: Mutex<UploadRingInner>,
     /// Mirrors `!inner.staged.is_empty()` (updated strictly under `inner`).
     has_staged: AtomicBool,
+    /// Mirrors `!inner.active.is_empty() || !inner.in_flight.is_empty()` (updated strictly under
+    /// `inner`) so steady-state submits and reaps without uploads skip locking `inner`.
+    has_active_or_in_flight: AtomicBool,
 }
 
 impl UploadRing {
@@ -328,11 +331,18 @@ impl UploadRing {
                 total_uploads: 0,
             }),
             has_staged: AtomicBool::new(false),
+            has_active_or_in_flight: AtomicBool::new(false),
         })
     }
 
     #[inline]
     pub(crate) fn has_staged(&self) -> bool { self.has_staged.load(Ordering::Acquire) }
+
+    #[inline]
+    fn sync_active_or_in_flight(&self, inner: &UploadRingInner) {
+        self.has_active_or_in_flight
+            .store(!inner.active.is_empty() || !inner.in_flight.is_empty(), Ordering::Release);
+    }
 
     pub(crate) fn alloc_upload_slice(
         &self,
@@ -352,6 +362,7 @@ impl UploadRing {
                 .try_alloc(size, align)
                 .ok_or_else(|| Dx12Error::OutOfMemory("transient upload alloc failed".into()))?;
             guard.active.push(slab);
+            self.has_active_or_in_flight.store(true, Ordering::Release);
             return Ok(slice);
         }
 
@@ -374,19 +385,27 @@ impl UploadRing {
             .try_alloc(size, align)
             .ok_or_else(|| Dx12Error::OutOfMemory("upload slab alloc failed".into()))?;
         guard.active.push(slab);
+        self.has_active_or_in_flight.store(true, Ordering::Release);
         Ok(slice)
     }
 
-    pub(crate) fn staged_buffer_destinations(&self) -> Vec<Dx12Buffer> {
+    /// Visits every staged buffer-copy destination in FIFO order without allocating or cloning
+    /// handles. Callers locking `dst.map_state` inside `f` must hold `Dx12SyncState::submit_lock`
+    /// to serialize against `Dx12Buffer::unmap`.
+    pub(crate) fn try_for_each_staged_buffer_destination<E, F>(&self, mut f: F) -> Result<(), E>
+    where
+        F: FnMut(&Dx12Buffer) -> Result<(), E>,
+    {
+        if !self.has_staged() {
+            return Ok(());
+        }
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .staged
-            .iter()
-            .filter_map(|copy| match copy {
-                StagedCopy::Buffer { dst, .. } => Some(dst.clone()),
-                StagedCopy::Texture { .. } => None,
-            })
-            .collect()
+        for copy in &guard.staged {
+            if let StagedCopy::Buffer { dst, .. } = copy {
+                f(dst)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn enqueue_staged_buffer_slice(
@@ -716,25 +735,37 @@ impl UploadRing {
 
     /// Atomically converts all retained [`UploadSlice`]s in `submitted` into [`UploadSlabPin`]s
     /// and seals active slabs with `active_leases == 0` to `in_flight` under one lock.
-    pub(crate) fn seal_submitted_and_active(
+    pub(crate) fn seal_submitted_and_active<const N: usize>(
         &self,
-        submitted: &mut [Dx12CommandBuffer],
+        submitted: &mut SmallBuf<Dx12CommandBuffer, N>,
         serial: u64,
     ) {
+        let has_slices =
+            submitted.iter().any(|cb| !cb.scratch.retained.upload_slices.is_empty());
+        if !has_slices && !self.has_active_or_in_flight.load(Ordering::Acquire) {
+            return;
+        }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        for cb in submitted {
-            let retained = &mut cb.scratch.retained;
-            for slice in retained.upload_slices.drain(..) {
-                retained.upload_slab_pins.push(slice.into_slab_pin());
+        if has_slices {
+            for cb in submitted.iter_mut() {
+                let retained = &mut cb.scratch.retained;
+                for slice in retained.upload_slices.drain(..) {
+                    retained.upload_slab_pins.push(slice.into_slab_pin());
+                }
             }
         }
         Self::seal_active_locked(&mut guard, serial);
+        self.sync_active_or_in_flight(&guard);
     }
 
     #[allow(dead_code)]
     pub(crate) fn seal_active_serial(&self, serial: u64) {
+        if !self.has_active_or_in_flight.load(Ordering::Acquire) {
+            return;
+        }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::seal_active_locked(&mut guard, serial);
+        self.sync_active_or_in_flight(&guard);
     }
 
     fn seal_active_locked(inner: &mut UploadRingInner, serial: u64) {
@@ -752,6 +783,9 @@ impl UploadRing {
     }
 
     pub(crate) fn retire_up_to(&self, completed: u64) {
+        if !self.has_active_or_in_flight.load(Ordering::Acquire) {
+            return;
+        }
         let mut dropped_transients: SmallBuf<UploadSlab, 4> = SmallBuf::new();
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -775,6 +809,7 @@ impl UploadRing {
             }) {
                 Self::retire_slab(slab, &mut inner.recycled, &mut dropped_transients);
             }
+            self.sync_active_or_in_flight(inner);
         }
         drop(dropped_transients);
     }

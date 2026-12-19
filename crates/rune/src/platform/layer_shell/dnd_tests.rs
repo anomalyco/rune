@@ -228,7 +228,8 @@ pub(super) fn spawn_dnd_compositor(
         let mut sources = HashSet::<u32>::new();
         let mut viewporters = HashSet::<u32>::new();
         let mut viewports = HashSet::<u32>::new();
-        let mut offer_ids: HashSet<u32> = HashSet::from([0xff00_0000, 0xff00_0001, 0xff00_0002]);
+        let mut offer_ids: HashSet<u32> =
+            HashSet::from([0xff00_0000, 0xff00_0001, 0xff00_0002, 0xff00_0003]);
         let mut layer_surfaces = HashMap::<u32, u32>::new();
 
         while let Ok(n) = recv_chunk(&server, &mut buf, &mut fds) {

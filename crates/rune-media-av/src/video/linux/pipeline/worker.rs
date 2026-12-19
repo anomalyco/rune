@@ -2,7 +2,7 @@
 //! undrawn suppression, and `pts == 0` first-frame preservation.
 
 use super::super::super::{Kind, MediaSource, Meta, Shared};
-use super::super::abi::{GstState, gst_api};
+use super::super::abi::{GstApi, GstState, gst_api};
 use super::super::caps::NegotiatedCaps;
 use super::super::ffi::{BusEvent, SampleUnpack};
 use super::super::lifecycle::{
@@ -10,7 +10,8 @@ use super::super::lifecycle::{
     should_await_replacement_on_live_downgrade,
 };
 use super::super::state::{
-    FirstFrameHold, GST_SECOND, UNDRAWN_PAUSE, WorkerDrive, WorkerDriveInput, decide_worker_drive,
+    FirstFrameHold, GST_SECOND, ResolvedSource, UNDRAWN_PAUSE, WorkerDrive, WorkerDriveInput,
+    decide_worker_drive,
     is_start_seek, normalize_duration_ns, resolve_source_for_open, sanitize_time, secs_to_gst_ns,
     should_drop_queued_frame_on_pause, should_finish_preroll_on_async_done,
     should_keep_live_video_frame, should_wake_on_video_frame,
@@ -53,6 +54,7 @@ struct WorkerRun {
     applied_rate: f32,
     applied_muted: bool,
     applied_volume: f32,
+    applied_output_device: Option<String>,
     seeking: bool,
     eos: bool,
     prerolling_unpark: bool,
@@ -94,6 +96,44 @@ impl WorkerRun {
             pipe.playbin().set_double_prop(c"volume", f64::from(want_volume.clamp(0.0, 1.0)));
             self.applied_volume = want_volume;
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reopen_pipeline(
+        &mut self, api: GstApi, resolved: &ResolvedSource, headers: &[(String, String)],
+        ch: &WorkerChannel, want_muted: bool, want_volume: f32, want_rate: f32,
+        output_device: Option<String>, pending_seek: Option<SeekCmd>,
+    ) -> Result<GstPipeline, String> {
+        let fresh = GstPipeline::start_live(
+            api, resolved, headers, self.kind, self.video_only, want_muted, want_volume,
+            !self.dmabuf_disabled, output_device.as_deref(),
+        )?;
+        self.applied_muted = want_muted;
+        self.applied_volume = want_volume;
+        self.applied_output_device = output_device;
+        self.applied_playing = false;
+        self.applied_rate = 1.0;
+        self.seeking = false;
+        self.awaiting_cpu_replacement = false;
+        self.eos = false;
+        self.paused_since = None;
+        self.prerolling_unpark = self.ready;
+        self.unpark_seek = self.ready.then(|| {
+            pending_seek.or_else(|| self.unpark_seek.take()).or_else(|| {
+                (self.parked_position > 0.001 || (want_rate - 1.0).abs() > 1e-4).then(|| SeekCmd {
+                    at: self.parked_position, exact: true, rate: want_rate.max(0.01), restart: false,
+                })
+            })
+        }).flatten();
+        let mut s = lock(&ch.state);
+        s.undrawn_paused = false;
+        s.undrawn_suppressed = false;
+        if self.ready && self.kind == Kind::Video
+            && self.unpark_seek.as_ref().is_none_or(|sk| is_start_seek(sk.at, sk.restart))
+        {
+            s.first_frame_hold.arm();
+        }
+        Ok(fresh)
     }
 
     fn execute_seek(
@@ -336,8 +376,7 @@ pub(super) fn run_worker(
     headers: Vec<(String, String)>,
     kind: Kind,
     video_only: bool,
-    init_muted: bool,
-    init_volume: f32,
+    init_muted: bool, init_volume: f32, init_output_device: Option<String>,
 ) {
     let resolved = match resolve_source_for_open(&source, &headers) {
         Ok(resolved) => resolved,
@@ -354,14 +393,8 @@ pub(super) fn run_worker(
         }
     };
     let mut pipe = match GstPipeline::start_live(
-        api,
-        &resolved,
-        &headers,
-        kind,
-        video_only,
-        init_muted,
-        init_volume,
-        true,
+        api, &resolved, &headers, kind, video_only, init_muted, init_volume, true,
+        init_output_device.as_deref(),
     ) {
         Ok(pipe) => Some(pipe),
         Err(err) => {
@@ -379,6 +412,7 @@ pub(super) fn run_worker(
         applied_rate: 1.0,
         applied_muted: init_muted,
         applied_volume: init_volume,
+        applied_output_device: init_output_device,
         seeking: false,
         eos: false,
         prerolling_unpark: false,
@@ -407,17 +441,7 @@ pub(super) fn run_worker(
         }
 
         let now = rune_core::time::now();
-        let (
-            stop,
-            cmd_gen,
-            want_playing,
-            want_rate,
-            want_muted,
-            want_volume,
-            pending_seek,
-            last_pulled_at,
-            hold_state,
-        ) = {
+        let (stop, cmd_gen, want_playing, want_rate, want_muted, want_volume, pending_seek, last_pulled_at, hold_state, changed_device) = {
             let mut s = lock(&ch.state);
             let can_seek = run.ready && !run.prerolling_unpark && !run.awaiting_cpu_replacement;
             let seek = if can_seek { s.pending_seek.take() } else { None };
@@ -427,20 +451,34 @@ pub(super) fn run_worker(
             } else {
                 FirstFrameHold::Inactive
             };
-            (
-                s.stop,
-                s.cmd_gen,
-                s.want_playing,
-                s.want_rate,
-                s.want_muted,
-                s.want_volume,
-                seek,
-                s.last_pulled_at,
-                hold,
-            )
+            let dev = (!video_only && s.want_output_device != run.applied_output_device)
+                .then(|| s.want_output_device.clone());
+            (s.stop, s.cmd_gen, s.want_playing, s.want_rate, s.want_muted, s.want_volume, seek, s.last_pulled_at, hold, dev)
         };
-        if stop {
-            break 'worker;
+        if stop { break 'worker; }
+        if let Some(next_device) = changed_device {
+            if let Some(mut old) = pipe.take() {
+                if run.ready && !run.prerolling_unpark && pending_seek.is_none() {
+                    run.parked_position = old.playbin().query_position_ns().map_or_else(
+                        || sanitize_time(lock(&ch.state).position),
+                        |ns| sanitize_time((ns as f64) / (GST_SECOND as f64)),
+                    );
+                }
+                old.teardown(true);
+                run.applied_gen = cmd_gen;
+                if run.ready && run.eos && !want_playing && pending_seek.is_none() {
+                    run.applied_output_device = next_device;
+                    run.applied_playing = false;
+                    let mut s = lock(&ch.state);
+                    (s.parked, s.position, s.position_at) = (true, run.parked_position, None);
+                    continue;
+                }
+                match run.reopen_pipeline(api, &resolved, &headers, &ch, want_muted, want_volume, want_rate, next_device, pending_seek) {
+                    Ok(fresh) => { pipe = Some(fresh); continue; }
+                    Err(err) => { fail_worker(&ch, &weak, kind, err); break 'worker; }
+                }
+            }
+            run.applied_output_device = next_device;
         }
 
         if !run.ready || run.prerolling_unpark || run.awaiting_cpu_replacement {
@@ -520,53 +558,11 @@ pub(super) fn run_worker(
             }
             WorkerDrive::Unpark => {
                 run.applied_gen = cmd_gen;
-                let fresh = match GstPipeline::start_live(
-                    api,
-                    &resolved,
-                    &headers,
-                    kind,
-                    video_only,
-                    want_muted,
-                    want_volume,
-                    !run.dmabuf_disabled,
-                ) {
-                    Ok(p) => p,
-                    Err(err) => {
-                        fail_worker(&ch, &weak, kind, err);
-                        break 'worker;
-                    }
-                };
-                run.applied_muted = want_muted;
-                run.applied_volume = want_volume;
-                run.applied_playing = false;
-                run.applied_rate = 1.0;
-                run.eos = false;
-                run.paused_since = None;
-                run.prerolling_unpark = true;
-                run.unpark_seek = pending_seek.or_else(|| {
-                    if run.parked_position > 0.001 || (want_rate - 1.0).abs() > 1e-4 {
-                        Some(SeekCmd {
-                            at: run.parked_position,
-                            exact: true,
-                            rate: want_rate.max(0.01),
-                            restart: false,
-                        })
-                    } else {
-                        None
-                    }
-                });
-                {
-                    let mut s = lock(&ch.state);
-                    s.undrawn_paused = false;
-                    s.undrawn_suppressed = false;
-                    if kind == Kind::Video
-                        && run.unpark_seek.as_ref().is_none_or(|sk| is_start_seek(sk.at, sk.restart))
-                    {
-                        s.first_frame_hold.arm();
-                    }
+                let dev = run.applied_output_device.clone();
+                match run.reopen_pipeline(api, &resolved, &headers, &ch, want_muted, want_volume, want_rate, dev, pending_seek) {
+                    Ok(fresh) => { pipe = Some(fresh); continue; }
+                    Err(err) => { fail_worker(&ch, &weak, kind, err); break 'worker; }
                 }
-                pipe = Some(fresh);
-                continue;
             }
             WorkerDrive::ParkToNull => {
                 run.applied_gen = cmd_gen;

@@ -634,7 +634,10 @@ impl AnyHost for OverlayHost {
         core.apply_cursor(app.rt());
         let a11y = core.a11y_turn(app.rt_mut());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        core.sync_layer_secure_focus(app.rt());
+        {
+            core.sync_layer_secure_focus(app.rt());
+            core.sync_layer_drop_interest(app.rt());
+        }
         a11y || more || core.after_committed.has_pending_next_turn()
     }
 

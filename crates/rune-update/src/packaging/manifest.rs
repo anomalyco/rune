@@ -10,6 +10,7 @@ use rune_base64::STANDARD;
 use rune_json::JsonWriter;
 use rune_sha::Sha256;
 
+use crate::crypto::{DigestProvider, ShaDigestProvider, finish_sha256};
 use crate::model::{Checksum, PatchFormat, UpdateError, encode_hex};
 use crate::trust::{
     PatchSigningMeta, TargetSigningMeta, public_key_from_secret, sign_patch, sign_target,
@@ -83,12 +84,30 @@ pub fn sha256_checksum(bytes: &[u8]) -> Checksum {
     Checksum::Sha256(hasher.finalize())
 }
 
+/// Like [`sha256_checksum`], hashing `bytes` through `digest`.
+pub fn sha256_checksum_with_digest(
+    bytes: &[u8],
+    digest: &dyn DigestProvider,
+) -> Result<Checksum, UpdateError> {
+    let mut hasher = digest.sha256()?;
+    hasher.update(bytes);
+    Ok(Checksum::Sha256(finish_sha256(hasher)?))
+}
+
 const STREAM_HASH_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Streams `reader` in 64 KiB chunks, returning its exact byte length and [`Checksum::Sha256`]
 /// without allocating a buffer proportional to the full file size.
 pub fn sha256_reader(reader: &mut dyn std::io::Read) -> Result<(u64, Checksum), UpdateError> {
-    let mut hasher = Sha256::new();
+    sha256_reader_with_digest(reader, &ShaDigestProvider)
+}
+
+/// Like [`sha256_reader`], streaming `reader` through `digest`.
+pub fn sha256_reader_with_digest(
+    reader: &mut dyn std::io::Read,
+    digest: &dyn DigestProvider,
+) -> Result<(u64, Checksum), UpdateError> {
+    let mut hasher = digest.sha256()?;
     let mut buf = vec![0u8; STREAM_HASH_CHUNK_BYTES];
     let mut total: u64 = 0;
     loop {
@@ -108,7 +127,7 @@ pub fn sha256_reader(reader: &mut dyn std::io::Read) -> Result<(u64, Checksum), 
             }
         }
     }
-    Ok((total, Checksum::Sha256(hasher.finalize())))
+    Ok((total, Checksum::Sha256(finish_sha256(hasher)?)))
 }
 
 /// Input describing a binary delta patch (`rnpatch-v1` or `ocpatch-v1`) attached to a target.

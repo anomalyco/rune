@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
-"""Generate and verify docs/api-index.md from crates/rune/src (and crates/rune-el/src when present) without cargo.
+"""Generate and verify docs/api-index.md (and with `--kit`, docs/kit-api-index.md) without cargo.
 
-Parses explicit `pub fn` items and declarative builder/setter/handler/forwarder
+Default mode parses explicit `pub fn` items and declarative builder/setter/handler/forwarder
 macros on `El`, `Cx`, `Tx`, `App`, and `AppSpec` (plus `pub` fields on `AppSpec`),
 including enclosing `#[cfg(...)]` feature/platform gates.
+`--kit` snapshots explicit `pub` declarations and crate-root `pub use` re-exports across
+`crates/rune-headless/src` and `crates/rune-kit-core/src` into `docs/kit-api-index.md`.
 """
 
 from __future__ import annotations
 
 import argparse
+import posixpath
 import re
 import sys
 from pathlib import Path
 from typing import NamedTuple
 
 TARGET_TYPES = ("El", "Cx", "Tx", "App", "AppSpec")
+KIT_CRATES = ("rune-headless", "rune-kit-core")
 FULL_RUNTIME_CFG = 'feature = "full-runtime"'
 TARGET_SET = frozenset(TARGET_TYPES)
 KNOWN_MACROS = frozenset({
@@ -42,6 +46,15 @@ class Tok(NamedTuple):
 
 class Meta(NamedTuple):
     docs: list[str]; hidden: bool; cfg_test: bool; cfgs: tuple[str, ...]; path: str | None
+    non_exhaustive: bool = False; macro_export: bool = False
+
+
+class KitEntry(NamedTuple):
+    group: str; rank: int; name: str; text: str; rel_path: str; cfg: str = ""
+
+    def format_line(self) -> str:
+        tag = f" `[cfg({self.cfg})]`" if self.cfg else ""
+        return f"- `{self.text}`{tag} [{self.rel_path}]"
 
 
 class Entry(NamedTuple):
@@ -108,12 +121,61 @@ def find_matching(toks: list[Tok], open_idx: int) -> int:
     return len(toks) - 1
 
 
+def _is_shift_open(toks: list[Tok], i: int) -> bool:
+    """Return True when `<<` at `i` is a shift operator rather than nested `<...>::` syntax."""
+    if i + 1 >= len(toks) or toks[i + 1].kind != "PUNCT" or toks[i + 1].text != "<":
+        return False
+    j = i + 1
+    while j + 1 < len(toks) and toks[j + 1].kind == "PUNCT" and toks[j + 1].text == "<":
+        j += 1
+    k, depth = j + 1, 1
+    while k < len(toks) and depth > 0:
+        tk = toks[k]
+        if tk.kind == "PUNCT":
+            if tk.text in ("(", "[", "{"):
+                k = find_matching(toks, k)
+            elif tk.text == "<":
+                depth += 1
+            elif tk.text == ">":
+                depth -= 1
+        k += 1
+    return not (depth == 0 and k < len(toks) and toks[k].text == "::")
+
+
+def _find_matching_angle(toks: list[Tok], open_idx: int) -> int | None:
+    depth, i = 0, open_idx
+    while i < len(toks):
+        t = toks[i]
+        if t.kind == "PUNCT":
+            if t.text in ("(", "[", "{"):
+                i = find_matching(toks, i)
+            elif t.text == "<":
+                if _is_shift_open(toks, i):
+                    i += 2; continue
+                depth += 1
+            elif t.text == ">":
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return None
+
+
 def split_top_commas(toks: list[Tok]) -> list[list[Tok]]:
     parts, cur, i = [], [], 0
     while i < len(toks):
         t = toks[i]
         if t.kind == "PUNCT" and t.text in ("(", "[", "{"):
             end = find_matching(toks, i); cur.extend(toks[i : end + 1]); i = end + 1
+        elif t.kind == "PUNCT" and t.text == "<":
+            if _is_shift_open(toks, i):
+                cur.extend(toks[i : i + 2]); i += 2
+            else:
+                end = _find_matching_angle(toks, i)
+                if end is not None:
+                    cur.extend(toks[i : end + 1]); i = end + 1
+                else:
+                    cur.append(t); i += 1
         elif t.kind == "PUNCT" and t.text == ",":
             if cur: parts.append(cur); cur = []
             i += 1
@@ -145,6 +207,7 @@ def unquote(s: str) -> str:
 
 def collect_meta(toks: list[Tok], i: int) -> tuple[int, Meta]:
     docs, cfgs, hidden, cfg_test, path_attr, n = [], [], False, False, None, len(toks)
+    non_exhaustive, macro_export = False, False
     while i < n:
         if toks[i].kind == "DOC": docs.append(toks[i].text); i += 1
         elif toks[i].text == "#" and i + 1 < n and toks[i + 1].text == "[":
@@ -156,6 +219,10 @@ def collect_meta(toks: list[Tok], i: int) -> tuple[int, Meta]:
                 docs.append(unquote(inner[2].text))
             elif len(inner) >= 3 and inner[0].text == "path" and inner[1].text == "=" and inner[2].kind == "STR":
                 path_attr = unquote(inner[2].text)
+            elif len(inner) == 1 and inner[0].kind == "IDENT" and inner[0].text == "non_exhaustive":
+                non_exhaustive = True
+            elif len(inner) >= 1 and inner[0].kind == "IDENT" and inner[0].text == "macro_export":
+                macro_export = True
             elif len(inner) >= 4 and inner[0].text == "cfg" and inner[1].text == "(":
                 body = inner[2 : find_matching(inner, 1)]
                 if is_test_only_cfg(body): cfg_test = True
@@ -166,7 +233,7 @@ def collect_meta(toks: list[Tok], i: int) -> tuple[int, Meta]:
         elif toks[i].text == "#" and i + 2 < n and toks[i + 1].text == "!" and toks[i + 2].text == "[":
             i = find_matching(toks, i + 2) + 1
         else: break
-    return i, Meta(docs, hidden, cfg_test, tuple(cfgs), path_attr)
+    return i, Meta(docs, hidden, cfg_test, tuple(cfgs), path_attr, non_exhaustive, macro_export)
 
 
 def combine_cfgs(*groups: tuple[str, ...]) -> tuple[str, ...]:
@@ -292,7 +359,7 @@ def collect_clause(toks: list[Tok], j: int, stops: tuple[str, ...]) -> tuple[lis
     return out, j
 
 
-def parse_impl_target(toks: list[Tok], i: int) -> tuple[str | None, int]:
+def parse_impl_target(toks: list[Tok], i: int, targets: frozenset[str] | None = TARGET_SET) -> tuple[str | None, int]:
     n, j = len(toks), i + 1
     if j < n and toks[j].text == "<": j = find_matching(toks, j) + 1
     head_start, brace_idx, has_for = j, -1, False
@@ -308,7 +375,7 @@ def parse_impl_target(toks: list[Tok], i: int) -> tuple[str | None, int]:
         if toks[k].kind == "IDENT": last_ident = toks[k].text
         elif toks[k].text != "::": return None, brace_idx
         k += 1
-    return (last_ident if last_ident in TARGET_SET else None), brace_idx
+    return (last_ident if (targets is None or last_ident in targets) else None), brace_idx
 
 
 def parse_fn_item(
@@ -576,21 +643,578 @@ def generate_index(repo_root: Path) -> tuple[str, list[str]]:
     return "\n".join(lines), warnings
 
 
+def _resolve_mod_dir(rel: str, cur_dir: str | None, mod_name: str, path_attr: str | None) -> str:
+    if path_attr:
+        base = cur_dir if cur_dir is not None else rel.rsplit("/", 1)[0]
+        return posixpath.normpath(f"{base}/{path_attr.replace(chr(92), '/')}")
+    if cur_dir is not None:
+        return f"{cur_dir}/{mod_name}"
+    base = rel.rsplit("/", 1)[0] if rel.endswith(("/mod.rs", "/lib.rs")) else rel[:-3]
+    return f"{base}/{mod_name}"
+
+
+def _mod_targets(rel: str, cur_dir: str | None, mod_name: str, path_attr: str | None) -> tuple[str, ...]:
+    if path_attr:
+        joined = _resolve_mod_dir(rel, cur_dir, mod_name, path_attr)
+        if joined.endswith("/mod.rs"):
+            return (joined, f"{joined[:-7]}/")
+        return (joined,)
+    mod_dir = _resolve_mod_dir(rel, cur_dir, mod_name, None)
+    return (f"{mod_dir}.rs", f"{mod_dir}/")
+
+
+def _matches_any(rel: str, targets: set[str] | list[str]) -> bool:
+    return any(rel == k or (k.endswith("/") and rel.startswith(k)) for k in targets)
+
+
+def _merge_kit_cfgs(arm_cfgs: list[str]) -> str:
+    if any(c == "" for c in arm_cfgs): return ""
+    uniq = list(dict.fromkeys(arm_cfgs))
+    if len(uniq) == 1: return uniq[0]
+    parts = [split_cfg_args(c[4:-1]) if (c.startswith("all(") and c.endswith(")")) else [c] for c in uniq]
+    common = [x for x in parts[0] if all(x in p for p in parts[1:])]
+    if common:
+        rest = [format_cfg(tuple(x for x in p if x not in common)) for p in parts]
+        merged_rest = merge_arm_cfgs(rest)
+        return format_cfg(tuple(common) + ((merged_rest,) if merged_rest else ()))
+    return merge_arm_cfgs(uniq)
+
+
+def collect_kit_mod_info(
+    file_toks: list[tuple[str, list[Tok]]],
+) -> tuple[dict[str, tuple[str, ...]], set[str]]:
+    excluded_targets: set[str] = set()
+    edges: list[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...], bool]] = []
+    for rel, toks in file_toks:
+        i, n = 0, len(toks)
+        mod_stack: list[tuple[int, str, tuple[str, ...], bool]] = []
+        while i < n:
+            while mod_stack and i >= mod_stack[-1][0]: mod_stack.pop()
+            i, m = collect_meta(toks, i)
+            if i >= n: break
+            _, after_vis = is_plain_pub(toks, i)
+            if after_vis + 2 < n and toks[after_vis].text == "mod" and toks[after_vis + 1].kind == "IDENT":
+                mod_name, nxt = toks[after_vis + 1].text, toks[after_vis + 2].text
+                cur_dir = mod_stack[-1][1] if mod_stack else None
+                in_excluded = mod_stack[-1][3] if mod_stack else False
+                is_excl = in_excluded or m.cfg_test or m.hidden
+                if nxt == ";":
+                    targets = _mod_targets(rel, cur_dir, mod_name, m.path)
+                    direct = (targets[0],) if m.path else (targets[0], f"{targets[1]}mod.rs")
+                    cfgs = () if is_excl else combine_cfgs(*(c for _, _, c, _ in mod_stack), m.cfgs)
+                    edges.append((rel, targets, direct, cfgs, is_excl))
+                    if is_excl:
+                        excluded_targets.update(targets)
+                    i = after_vis + 3; continue
+                if nxt == "{":
+                    end = find_matching(toks, after_vis + 2)
+                    mod_dir = _resolve_mod_dir(rel, cur_dir, mod_name, m.path)
+                    if is_excl and not m.path:
+                        excluded_targets.add(f"{mod_dir}/")
+                    mod_stack.append((end, mod_dir, () if is_excl else m.cfgs, is_excl))
+                    i = after_vis + 3; continue
+            i = i + 1 if toks[i].text == "}" else skip_to(toks, i, n, True)
+
+    if excluded_targets:
+        changed = True
+        while changed:
+            changed = False
+            for src_rel, targets, _, _, is_excl in edges:
+                if not is_excl and _matches_any(src_rel, excluded_targets):
+                    before = len(excluded_targets)
+                    excluded_targets.update(targets)
+                    if len(excluded_targets) > before:
+                        changed = True
+        all_files = {rel for rel, _ in file_toks}
+        live_files = {rel for rel in all_files if not _matches_any(rel, excluded_targets)}
+        changed = True
+        while changed:
+            changed = False
+            for src_rel, _, direct, _, is_excl in edges:
+                if not is_excl and src_rel in live_files:
+                    for tgt in direct:
+                        if tgt in all_files and tgt not in live_files:
+                            live_files.add(tgt)
+                            changed = True
+        excluded = all_files - live_files
+    else:
+        excluded = set()
+
+    mod_cfgs: dict[str, tuple[str, ...]] = {}
+    while True:
+        sorted_cfgs = sorted(mod_cfgs.items())
+        next_cfgs: dict[str, tuple[str, ...]] = {}
+        for src_rel, targets, _, edge_cfgs, is_excl in edges:
+            if is_excl or src_rel in excluded:
+                continue
+            src_cfgs = combine_cfgs(
+                *(c for k, c in sorted_cfgs if src_rel == k or (k.endswith("/") and src_rel.startswith(k))),
+                edge_cfgs,
+            )
+            if not src_cfgs:
+                continue
+            for tgt in targets:
+                next_cfgs[tgt] = combine_cfgs(next_cfgs.get(tgt, ()), src_cfgs)
+        if next_cfgs.keys() == mod_cfgs.keys() and all(
+            len(next_cfgs[k]) == len(mod_cfgs[k]) for k in next_cfgs
+        ):
+            break
+        mod_cfgs = next_cfgs
+    return mod_cfgs, excluded
+
+
+def skip_fn_qualifiers(toks: list[Tok], i: int, end: int) -> tuple[list[str], int]:
+    quals: list[str] = []
+    if i < end and toks[i].kind == "IDENT" and toks[i].text == "const":
+        if i + 1 < end and toks[i + 1].kind == "IDENT" and toks[i + 1].text in ("fn", "unsafe", "extern"):
+            quals.append("const"); i += 1
+    while i < end and toks[i].kind == "IDENT" and toks[i].text in ("async", "unsafe", "extern"):
+        if toks[i].text == "extern" and i + 1 < end and toks[i + 1].kind == "STR":
+            quals.append(f"extern {toks[i + 1].text}"); i += 2
+        else:
+            quals.append(toks[i].text); i += 1
+    return quals, i
+
+
+def _strip_param_attrs(toks: list[Tok]) -> list[Tok]:
+    out, i, n = [], 0, len(toks)
+    while i < n:
+        if toks[i].text == "#" and i + 1 < n and toks[i + 1].text == "[":
+            i = find_matching(toks, i + 1) + 1
+        elif toks[i].kind == "DOC":
+            i += 1
+        else:
+            out.append(toks[i]); i += 1
+    return out
+
+
+def format_kit_fn(
+    toks: list[Tok], fn_idx: int, end: int, quals: list[str], prefix: str
+) -> tuple[str | None, str, int]:
+    if fn_idx + 1 >= end or toks[fn_idx].text != "fn" or toks[fn_idx + 1].kind != "IDENT":
+        return None, "", skip_to(toks, fn_idx, end, True)
+    name, j, gen_str = toks[fn_idx + 1].text, fn_idx + 2, ""
+    if j < end and toks[j].text == "<":
+        g_end = find_matching(toks, j); gen_str, j = render_tokens(toks[j : g_end + 1]), g_end + 1
+    if j >= end or toks[j].text != "(":
+        return None, "", skip_to(toks, fn_idx, end, True)
+    p_end = find_matching(toks, j)
+    cleaned_params: list[str] = []
+    for part in split_top_commas(_strip_param_attrs(toks[j + 1 : p_end])):
+        if len(part) >= 3 and part[0].kind == "IDENT" and part[0].text == "mut" and part[1].kind == "IDENT" and part[2].text == ":":
+            part = part[1:]
+        elif len(part) >= 2 and part[0].kind == "IDENT" and part[0].text == "mut" and part[1].text == "self":
+            part = part[1:]
+        cleaned_params.append(render_tokens(part))
+    params_str = f"({', '.join(cleaned_params)})"
+    j, ret_toks, where_toks = p_end + 1, [], []
+    if j < end and toks[j].text == "->":
+        ret_toks, j = collect_clause(toks, j + 1, ("{", ";", "where"))
+    if j < end and toks[j].kind == "IDENT" and toks[j].text == "where":
+        where_toks, j = collect_clause(toks, j, ("{", ";"))
+    next_i = skip_to(toks, j, end, True)
+    ret_str = render_tokens(ret_toks)
+    sig = f"{gen_str}{params_str}" + (f" -> {ret_str}" if ret_str and ret_str != "()" else "")
+    if where_toks:
+        sig += " " + re.sub(r",\s*$", "", render_tokens(where_toks))
+    q = f"{' '.join(quals)} " if quals else ""
+    return name, f"{q}fn {prefix}{name}{sig}", next_i
+
+
+def _expand_use_tree(
+    toks: list[Tok], prefix: str, env_cfgs: tuple[str, ...]
+) -> list[tuple[str, tuple[str, ...]]]:
+    i, m = collect_meta(toks, 0)
+    if m.cfg_test or m.hidden or i >= len(toks): return []
+    cfgs = combine_cfgs(env_cfgs, m.cfgs)
+    rest = [t for t in toks[i:] if t.kind != "DOC"]
+    if not rest: return []
+    for idx, t in enumerate(rest):
+        if t.text == "{":
+            end = find_matching(rest, idx)
+            head = "".join(x.text for x in rest[:idx]).rstrip(":")
+            sub_prefix = f"{prefix}::{head}" if (prefix and head) else (prefix or head)
+            out: list[tuple[str, tuple[str, ...]]] = []
+            for part in split_top_commas(rest[idx + 1 : end]):
+                out.extend(_expand_use_tree(part, sub_prefix, cfgs))
+            return out
+    as_idx = next((idx for idx, t in enumerate(rest) if t.kind == "IDENT" and t.text == "as"), -1)
+    path_part = "".join(t.text for t in (rest[:as_idx] if as_idx != -1 else rest))
+    alias_part = "".join(t.text for t in rest[as_idx + 1 :]) if as_idx != -1 else ""
+    if path_part == "self":
+        full = prefix
+    elif prefix:
+        full = f"{prefix}::{path_part}"
+    else:
+        full = path_part
+    if not full: return []
+    return [(f"{full} as {alias_part}" if alias_part else full, cfgs)]
+
+
+def _parse_kit_tuple_fields(toks: list[Tok], open_idx: int) -> tuple[str, int]:
+    end = find_matching(toks, open_idx)
+    rendered: list[str] = []
+    for part in split_top_commas(toks[open_idx + 1 : end]):
+        fi, fm = collect_meta(part, 0)
+        if fm.cfg_test or fi >= len(part): continue
+        fpub, fj = is_plain_pub(part, fi)
+        if fpub and not fm.hidden:
+            ty = render_tokens(part[fj:])
+            cfg_tag = f"#[cfg({format_cfg(fm.cfgs)})] " if fm.cfgs else ""
+            rendered.append(f"{cfg_tag}pub {ty}")
+        else:
+            rendered.append("_")
+    return f"({', '.join(rendered)})", end + 1
+
+
+def _parse_kit_enum_variants(
+    toks: list[Tok], brace_idx: int, owner: str, rel: str, env_cfgs: tuple[str, ...]
+) -> tuple[list[KitEntry], int]:
+    end, entries, i = find_matching(toks, brace_idx), [], brace_idx + 1
+    while i < end:
+        i, vm = collect_meta(toks, i)
+        if i >= end: break
+        if toks[i].kind != "IDENT":
+            i = skip_to(toks, i, end, False); continue
+        vname, j = toks[i].text, i + 1
+        body_str = ""
+        if j < end and toks[j].text == "(":
+            p_end = find_matching(toks, j)
+            t_fields = []
+            for part in split_top_commas(toks[j + 1 : p_end]):
+                fi, fm = collect_meta(part, 0)
+                if not fm.cfg_test and not fm.hidden and fi < len(part):
+                    ftag = f"#[cfg({format_cfg(fm.cfgs)})] " if fm.cfgs else ""
+                    t_fields.append(f"{ftag}{render_tokens(part[fi:])}")
+            body_str, j = f"({', '.join(t_fields)})", p_end + 1
+        elif j < end and toks[j].text == "{":
+            s_end = find_matching(toks, j)
+            s_fields = []
+            for part in split_top_commas(toks[j + 1 : s_end]):
+                fi, fm = collect_meta(part, 0)
+                if not fm.cfg_test and not fm.hidden and fi + 1 < len(part) and part[fi].kind == "IDENT" and part[fi + 1].text == ":":
+                    ftag = f"#[cfg({format_cfg(fm.cfgs)})] " if fm.cfgs else ""
+                    s_fields.append(f"{ftag}{part[fi].text}: {render_tokens(part[fi + 2 :])}")
+            body_str, j = f" {{ {', '.join(s_fields)} }}", s_end + 1
+        while j < end and toks[j].text != ",":
+            if toks[j].kind == "PUNCT" and toks[j].text in ("(", "[", "{"):
+                j = find_matching(toks, j) + 1
+            else:
+                j += 1
+        i = j + 1 if j < end and toks[j].text == "," else j
+        if not vm.hidden and not vm.cfg_test:
+            ne = "#[non_exhaustive] " if vm.non_exhaustive else ""
+            entries.append(KitEntry(owner, 2, vname, f"{ne}{owner}::{vname}{body_str}", rel, format_cfg(combine_cfgs(env_cfgs, vm.cfgs))))
+    return entries, end + 1
+
+
+def _parse_kit_trait_items(
+    toks: list[Tok], brace_idx: int, owner: str, rel: str, env_cfgs: tuple[str, ...]
+) -> tuple[list[KitEntry], int]:
+    end, entries, i = find_matching(toks, brace_idx), [], brace_idx + 1
+    while i < end:
+        i, tm = collect_meta(toks, i)
+        if i >= end: break
+        if tm.cfg_test or tm.hidden:
+            i = skip_to(toks, i, end, True); continue
+        cfgs = format_cfg(combine_cfgs(env_cfgs, tm.cfgs))
+        _, j = is_plain_pub(toks, i)
+        quals, k = skip_fn_qualifiers(toks, j, end)
+        if k < end and toks[k].text == "fn":
+            name, text, next_i = format_kit_fn(toks, k, end, quals, f"{owner}::")
+            if name is not None:
+                entries.append(KitEntry(owner, 4, name, text, rel, cfgs))
+            i = max(next_i, i + 1); continue
+        if k + 1 < end and toks[k].text == "type" and toks[k + 1].kind == "IDENT":
+            tname = toks[k + 1].text
+            clause, end_c = collect_clause(toks, k + 2, (";",))
+            rendered = render_tokens(clause)
+            sep = "" if (not rendered or rendered[0] in ("<", ":")) else " "
+            entries.append(KitEntry(owner, 3, tname, f"type {owner}::{tname}{sep}{rendered}", rel, cfgs))
+            i = min(end_c + 1, end); continue
+        if k + 1 < end and toks[k].text == "const" and toks[k + 1].kind == "IDENT":
+            cname = toks[k + 1].text
+            clause, _ = collect_clause(toks, k + 2, ("=", ";"))
+            rendered = render_tokens(clause)
+            entries.append(KitEntry(owner, 3, cname, f"const {owner}::{cname}{rendered}", rel, cfgs))
+            i = skip_to(toks, k + 2, end, True); continue
+        i = skip_to(toks, i, end, True)
+    return entries, end + 1
+
+
+def _parse_kit_impl_block(
+    toks: list[Tok], brace_idx: int, owner: str, rel: str, env_cfgs: tuple[str, ...]
+) -> tuple[list[KitEntry], int]:
+    end, entries, i = find_matching(toks, brace_idx), [], brace_idx + 1
+    while i < end:
+        i, im = collect_meta(toks, i)
+        if i >= end: break
+        if im.cfg_test or im.hidden:
+            i = skip_to(toks, i, end, True); continue
+        pub, j = is_plain_pub(toks, i)
+        quals, k = skip_fn_qualifiers(toks, j, end)
+        if k < end and toks[k].text == "fn":
+            name, text, next_i = format_kit_fn(toks, k, end, quals, f"{owner}::")
+            if pub and name is not None:
+                entries.append(KitEntry(owner, 4, name, f"pub {text}", rel, format_cfg(combine_cfgs(env_cfgs, im.cfgs))))
+            i = max(next_i, i + 1); continue
+        if pub and k + 1 < end and toks[k].text == "const" and toks[k + 1].kind == "IDENT":
+            cname = toks[k + 1].text
+            clause, _ = collect_clause(toks, k + 2, ("=", ";"))
+            entries.append(KitEntry(owner, 3, cname, f"pub const {owner}::{cname}{render_tokens(clause)}", rel, format_cfg(combine_cfgs(env_cfgs, im.cfgs))))
+            i = skip_to(toks, k + 2, end, True); continue
+        if pub and k + 1 < end and toks[k].text == "type" and toks[k + 1].kind == "IDENT":
+            tname = toks[k + 1].text
+            clause, end_c = collect_clause(toks, k + 2, (";",))
+            rendered = render_tokens(clause)
+            sep = "" if (not rendered or rendered[0] in ("<", ":")) else " "
+            entries.append(KitEntry(owner, 3, tname, f"pub type {owner}::{tname}{sep}{rendered}", rel, format_cfg(combine_cfgs(env_cfgs, im.cfgs))))
+            i = min(end_c + 1, end); continue
+        i = skip_to(toks, i, end, True)
+    return entries, end + 1
+
+
+def _parse_type_head(toks: list[Tok], name_idx: int, n: int, stops: tuple[str, ...]) -> tuple[str, str, int]:
+    name, j, gen_str, where_str = toks[name_idx].text, name_idx + 1, "", ""
+    if j < n and toks[j].text == "<":
+        g_end = find_matching(toks, j); gen_str, j = render_tokens(toks[j : g_end + 1]), g_end + 1
+    if j < n and toks[j].kind == "IDENT" and toks[j].text == "where":
+        w_toks, j = collect_clause(toks, j, stops)
+        where_str = " " + re.sub(r",\s*$", "", render_tokens(w_toks))
+    return name, f"{name}{gen_str}{where_str}", j
+
+
+def parse_kit_file(
+    toks: list[Tok], rel: str, file_cfgs: tuple[str, ...], is_lib: bool, skip_impl_owners: frozenset[str]
+) -> list[KitEntry]:
+    entries, i, n, mod_stack = [], 0, len(toks), []
+    while i < n:
+        while mod_stack and i >= mod_stack[-1][0]: mod_stack.pop()
+        env_cfgs = combine_cfgs(file_cfgs, *(c for _, c in mod_stack))
+        i, m = collect_meta(toks, i)
+        if i >= n: break
+        if m.cfg_test or m.hidden:
+            i = skip_to(toks, i, n, True); continue
+        item_cfgs = combine_cfgs(env_cfgs, m.cfgs)
+        cfg_str = format_cfg(item_cfgs)
+        pub, j = is_plain_pub(toks, i)
+        if j < n and toks[j].text == "macro_rules" and j + 2 < n and toks[j + 1].text == "!" and toks[j + 2].kind == "IDENT":
+            if m.macro_export:
+                mname = toks[j + 2].text
+                entries.append(KitEntry(mname, 0, mname, f"#[macro_export] macro_rules! {mname}", rel, cfg_str))
+            i = skip_to(toks, j + 3, n, True); continue
+        quals, k = skip_fn_qualifiers(toks, j, n)
+        if k >= n: break
+        kw = toks[k].text
+        if kw == "mod" and k + 1 < n and toks[k + 1].kind == "IDENT":
+            mname, nxt_i = toks[k + 1].text, k + 2
+            if pub:
+                entries.append(KitEntry(mname, 0, mname, f"pub mod {mname}", rel, cfg_str))
+            if nxt_i < n and toks[nxt_i].text == "{":
+                mod_stack.append((find_matching(toks, nxt_i), m.cfgs))
+                i = nxt_i + 1; continue
+            i = skip_to(toks, nxt_i, n, True); continue
+        if kw == "use":
+            use_toks, end_u = collect_clause(toks, k + 1, (";",))
+            if pub and is_lib:
+                for path_str, u_cfgs in _expand_use_tree(use_toks, "", item_cfgs):
+                    entries.append(KitEntry(path_str, 5, path_str, f"pub use {path_str}", rel, format_cfg(u_cfgs)))
+            i = min(end_u + 1, n); continue
+        if kw == "fn":
+            name, text, next_i = format_kit_fn(toks, k, n, quals, "")
+            if pub and name is not None:
+                entries.append(KitEntry(name, 0, name, f"pub {text}", rel, cfg_str))
+            i = max(next_i, i + 1); continue
+        if kw in ("struct", "union") and k + 1 < n and toks[k + 1].kind == "IDENT":
+            name, head, after = _parse_type_head(toks, k + 1, n, ("{", "(", ";"))
+            ne = "#[non_exhaustive] " if m.non_exhaustive else ""
+            if after < n and toks[after].text == "{":
+                if pub:
+                    entries.append(KitEntry(name, 0, name, f"{ne}pub {kw} {head}", rel, cfg_str))
+                    f_entries, i = parse_struct_fields(toks, after, name, rel, item_cfgs)
+                    for fe in f_entries:
+                        entries.append(KitEntry(name, 1, fe.name, f"pub {name}.{fe.name}{fe.signature}", rel, fe.cfg))
+                else:
+                    i = find_matching(toks, after) + 1
+                continue
+            if after < n and toks[after].text == "(":
+                tup, after_t = _parse_kit_tuple_fields(toks, after)
+                w_str = ""
+                if after_t < n and toks[after_t].kind == "IDENT" and toks[after_t].text == "where":
+                    w_toks, after_t = collect_clause(toks, after_t, (";",))
+                    w_str = " " + re.sub(r",\s*$", "", render_tokens(w_toks))
+                if pub:
+                    entries.append(KitEntry(name, 0, name, f"{ne}pub {kw} {head}{tup}{w_str}", rel, cfg_str))
+                i = skip_to(toks, after_t, n, True); continue
+            if pub:
+                entries.append(KitEntry(name, 0, name, f"{ne}pub {kw} {head}", rel, cfg_str))
+            i = skip_to(toks, after, n, True); continue
+        if kw == "enum" and k + 1 < n and toks[k + 1].kind == "IDENT":
+            name, head, after = _parse_type_head(toks, k + 1, n, ("{", ";"))
+            if after < n and toks[after].text == "{":
+                if pub:
+                    ne = "#[non_exhaustive] " if m.non_exhaustive else ""
+                    entries.append(KitEntry(name, 0, name, f"{ne}pub enum {head}", rel, cfg_str))
+                    v_entries, i = _parse_kit_enum_variants(toks, after, name, rel, item_cfgs)
+                    entries.extend(v_entries)
+                else:
+                    i = find_matching(toks, after) + 1
+                continue
+            i = skip_to(toks, after, n, True); continue
+        if kw == "trait" and k + 1 < n and toks[k + 1].kind == "IDENT":
+            tname = toks[k + 1].text
+            head_toks, after = collect_clause(toks, k + 2, ("{", ";"))
+            if after < n and toks[after].text == "{":
+                if pub:
+                    h_str = re.sub(r",\s*$", "", render_tokens(head_toks))
+                    sep = "" if (not h_str or h_str[0] in ("<", ":")) else " "
+                    q = f"{' '.join(quals)} " if quals else ""
+                    entries.append(KitEntry(tname, 0, tname, f"pub {q}trait {tname}{sep}{h_str}", rel, cfg_str))
+                    t_entries, i = _parse_kit_trait_items(toks, after, tname, rel, item_cfgs)
+                    entries.extend(t_entries)
+                else:
+                    i = find_matching(toks, after) + 1
+                continue
+            i = skip_to(toks, after, n, True); continue
+        if kw == "type" and k + 1 < n and toks[k + 1].kind == "IDENT":
+            tname = toks[k + 1].text
+            clause, end_c = collect_clause(toks, k + 2, (";",))
+            if pub:
+                rendered = render_tokens(clause)
+                sep = "" if (not rendered or rendered[0] in ("<", ":")) else " "
+                entries.append(KitEntry(tname, 0, tname, f"pub type {tname}{sep}{rendered}", rel, cfg_str))
+            i = min(end_c + 1, n); continue
+        if kw == "const" and k + 1 < n and toks[k + 1].kind == "IDENT":
+            cname = toks[k + 1].text
+            if pub and cname != "_":
+                clause, _ = collect_clause(toks, k + 2, ("=", ";"))
+                entries.append(KitEntry(cname, 0, cname, f"pub const {cname}{render_tokens(clause)}", rel, cfg_str))
+            i = skip_to(toks, k + 2, n, True); continue
+        if kw == "static" and k + 1 < n:
+            is_mut = toks[k + 1].text == "mut" and k + 2 < n and toks[k + 2].kind == "IDENT"
+            s_idx = k + 2 if is_mut else k + 1
+            if pub and s_idx < n and toks[s_idx].kind == "IDENT":
+                sname = toks[s_idx].text
+                clause, _ = collect_clause(toks, s_idx + 1, ("=", ";"))
+                mut_kw = "mut " if is_mut else ""
+                entries.append(KitEntry(sname, 0, sname, f"pub static {mut_kw}{sname}{render_tokens(clause)}", rel, cfg_str))
+            i = skip_to(toks, s_idx + 1, n, True); continue
+        if kw == "impl":
+            owner, brace_idx = parse_impl_target(toks, k, targets=None)
+            if owner is not None and owner not in skip_impl_owners and brace_idx < n and toks[brace_idx].text == "{":
+                m_entries, i = _parse_kit_impl_block(toks, brace_idx, owner, rel, item_cfgs)
+                entries.extend(m_entries); continue
+            i = skip_to(toks, k, n, True); continue
+        i = i + 1 if toks[i].text == "}" else skip_to(toks, i, n, True)
+    return entries
+
+
+def _collect_kit_type_visibility(toks: list[Tok]) -> tuple[set[str], set[str]]:
+    pub_types, non_pub_types, i, n, mod_stack = set(), set(), 0, len(toks), []
+    while i < n:
+        while mod_stack and i >= mod_stack[-1]: mod_stack.pop()
+        i, m = collect_meta(toks, i)
+        if i >= n: break
+        if m.cfg_test:
+            i = skip_to(toks, i, n, True); continue
+        pub, j = is_plain_pub(toks, i)
+        if j + 1 < n and toks[j].text == "mod" and toks[j + 1].kind == "IDENT" and j + 2 < n and toks[j + 2].text == "{":
+            if m.hidden:
+                i = find_matching(toks, j + 2) + 1; continue
+            mod_stack.append(find_matching(toks, j + 2)); i = j + 3; continue
+        if j + 1 < n and toks[j].text in ("struct", "enum", "union") and toks[j + 1].kind == "IDENT":
+            (pub_types if (pub and not m.hidden) else non_pub_types).add(toks[j + 1].text)
+        i = i + 1 if toks[i].text == "}" else skip_to(toks, i, n, True)
+    return pub_types, non_pub_types
+
+
+def generate_kit_index(repo_root: Path) -> tuple[str, list[str]]:
+    lines = [
+        "# Rune Headless & Kit Core Public API Index",
+        "",
+        "Generated by `python3 scripts/gen-api-index.py --kit`. Do not edit by hand; re-run the script",
+        "and verify with `python3 scripts/gen-api-index.py --kit --check` when adding, removing, or",
+        "changing public items in `crates/rune-headless/src` or `crates/rune-kit-core/src`.",
+        "",
+        "Zero-cargo surface snapshot of explicit `pub` declarations (types, public fields, enum variants,",
+        "traits and associated items, free functions, constants, statics, type aliases, modules, exported",
+        "macros, and inherent `pub` items on non-private types) plus crate-root `pub use` re-exports from",
+        "`src/lib.rs`, without expanding crate-local declarative macros or running nightly rustdoc.",
+        "Feature- or platform-gated entries are marked with `` `[cfg(...)]` ``. Source line numbers,",
+        "doc-comment prose, `const`/`static` initializers, and section counts are omitted so body-only",
+        "edits and unrelated parallel PRs stay churn- and conflict-free.",
+        "",
+    ]
+    for crate in KIT_CRATES:
+        src_root = repo_root / "crates" / crate / "src"
+        if not src_root.is_dir():
+            continue
+        file_toks: list[tuple[str, list[Tok]]] = []
+        for path in sorted(src_root.rglob("*.rs")):
+            rel = path.relative_to(repo_root).as_posix()
+            if not TEST_FILE_RE.search(rel):
+                file_toks.append((rel, tokenize(path.read_text(encoding="utf-8"))))
+        mod_cfgs, excluded = collect_kit_mod_info(file_toks)
+        sorted_mod_cfgs = sorted(mod_cfgs.items())
+        lib_rel = f"crates/{crate}/src/lib.rs"
+        parsed_files: list[tuple[str, list[Tok], tuple[str, ...]]] = []
+        pub_types: set[str] = set()
+        non_pub_types: set[str] = set()
+        for rel, toks in file_toks:
+            if _matches_any(rel, excluded):
+                continue
+            f_cfgs = combine_cfgs(*(c for k, c in sorted_mod_cfgs if rel == k or (k.endswith("/") and rel.startswith(k))))
+            pt, npt = _collect_kit_type_visibility(toks)
+            pub_types.update(pt); non_pub_types.update(npt)
+            parsed_files.append((rel, toks, f_cfgs))
+        skip_owners = frozenset(non_pub_types - pub_types)
+        raw_entries: list[KitEntry] = []
+        for rel, toks, f_cfgs in parsed_files:
+            raw_entries.extend(parse_kit_file(toks, rel, f_cfgs, rel == lib_rel, skip_owners))
+        buckets: dict[tuple[str, int, str, str, str], list[str]] = {}
+        for e in sorted(raw_entries, key=lambda x: (x.group, x.rank, x.name, x.text, x.rel_path, x.cfg)):
+            buckets.setdefault((e.group, e.rank, e.name, e.text, e.rel_path), []).append(e.cfg)
+        items: list[KitEntry] = []
+        reexports: list[KitEntry] = []
+        for (group, rank, name, text, rel_path), cfgs in buckets.items():
+            merged = KitEntry(group, rank, name, text, rel_path, _merge_kit_cfgs(cfgs))
+            (reexports if rank == 5 else items).append(merged)
+        items.sort(key=lambda x: (x.group, x.rank, x.name, x.text, x.rel_path, x.cfg))
+        reexports.sort(key=lambda x: (x.text, x.rel_path, x.cfg))
+        lines.append(f"## {crate}")
+        lines.append("")
+        lines.extend(item.format_line() for item in items)
+        lines.append("")
+        if reexports:
+            lines.append(f"### {crate} root re-exports")
+            lines.append("")
+            lines.extend(item.format_line() for item in reexports)
+            lines.append("")
+    return "\n".join(lines), []
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Generate or check docs/api-index.md.")
-    parser.add_argument("--check", action="store_true", help="Exit non-zero if docs/api-index.md is out of date.")
+    parser = argparse.ArgumentParser(description="Generate or check docs/api-index.md (or docs/kit-api-index.md with --kit).")
+    parser.add_argument("--kit", action="store_true", help="Generate or check docs/kit-api-index.md for rune-headless and rune-kit-core.")
+    parser.add_argument("--check", action="store_true", help="Exit non-zero if the generated index is out of date.")
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args(argv)
     repo_root = args.repo.resolve()
-    out_path = args.out or (repo_root / "docs" / "api-index.md")
-    content, warnings = generate_index(repo_root)
+    if args.kit:
+        out_path = args.out or (repo_root / "docs" / "kit-api-index.md")
+        content, warnings = generate_kit_index(repo_root)
+        regen_cmd = "python3 scripts/gen-api-index.py --kit"
+    else:
+        out_path = args.out or (repo_root / "docs" / "api-index.md")
+        content, warnings = generate_index(repo_root)
+        regen_cmd = "python3 scripts/gen-api-index.py"
     for w in warnings: print(f"warning: {w}", file=sys.stderr)
     if args.check:
         try: display = out_path.relative_to(repo_root).as_posix()
         except ValueError: display = str(out_path)
         if not out_path.exists() or out_path.read_text(encoding="utf-8").replace("\r\n", "\n") != content:
-            print(f"{display} is missing or out of date; run `python3 scripts/gen-api-index.py`.", file=sys.stderr)
+            print(f"{display} is missing or out of date; run `{regen_cmd}`.", file=sys.stderr)
             return 1
         return 0
     out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -6,6 +6,8 @@
 //! `requestVideoFrameCallback` or a media frame event (`loadeddata`, `seeked`, `resize`)
 //! reports a new frame. Paused and off-screen clips re-arm no callbacks and upload nothing.
 
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test))]
+mod custom;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
 mod element;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
@@ -20,6 +22,8 @@ mod tracks;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
 use self::element::WebElement;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
+pub(super) use self::element::supports_sink_id;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
 use self::host::DomMediaHost;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
 use self::state::{
@@ -28,11 +32,14 @@ use self::state::{
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use self::state::TextTrackRegistry;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+use self::tracks::OwnedTrackUrls;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(super) use self::tracks::{
-    active_text_cue, active_text_cues, active_text_track, add_text_track,
+    active_text_cue, active_text_cues, active_text_track, add_text_track, add_text_track_webvtt,
     can_enter_picture_in_picture, clear_text_tracks, exit_picture_in_picture,
-    is_picture_in_picture, pip_native_captions, remove_text_track,
-    replace_text_track, request_picture_in_picture, select_text_track, set_pip_native_captions,
+    is_picture_in_picture, pip_native_captions, remove_text_track, replace_text_track,
+    replace_text_track_webvtt, request_picture_in_picture, select_text_track,
+    set_pip_native_captions,
 };
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use super::{BACKEND, Control, Player, WakerSlot, register_enable_hook};
@@ -44,6 +51,8 @@ use crate::lock::lock;
 use crate::native_surface::NativeSurface;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
 use rune_core::time::Instant;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+use std::rc::Rc;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use std::sync::atomic::AtomicU64;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
@@ -62,11 +71,15 @@ pub(crate) struct Native {
     #[cfg(feature = "web-video")]
     pub(super) tracks: TextTrackRegistry,
     #[cfg(feature = "web-video")]
+    pub(super) owned_track_urls: OwnedTrackUrls,
+    #[cfg(feature = "web-video")]
     pub(super) pip_active: bool,
     #[cfg(feature = "web-video")]
     pub(super) pip_native_captions: bool,
     #[cfg(feature = "web-video")]
     pub(super) live_stream: media_stream::LiveStreamSlot,
+    #[cfg(feature = "web-video")]
+    pub(super) custom: custom::CustomSourceSlot<custom::CustomAttach>,
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
@@ -75,6 +88,28 @@ impl Native {
         #[cfg(feature = "web-video")]
         {
             self.live_stream.is_live_stream()
+        }
+        #[cfg(not(feature = "web-video"))]
+        {
+            false
+        }
+    }
+
+    pub(super) fn is_custom_source(&self) -> bool {
+        #[cfg(feature = "web-video")]
+        {
+            self.custom.is_custom()
+        }
+        #[cfg(not(feature = "web-video"))]
+        {
+            false
+        }
+    }
+
+    pub(super) fn is_custom_attaching(&self) -> bool {
+        #[cfg(feature = "web-video")]
+        {
+            self.custom.is_attaching()
         }
         #[cfg(not(feature = "web-video"))]
         {
@@ -111,6 +146,107 @@ pub(super) fn create_media_stream(stream: JsValue) -> Player {
     });
     register_enable_hook();
     Player { surface: NativeSurface::with_video_source(shared.clone()), shared }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+pub(super) fn create_custom(
+    attach: impl FnOnce(JsValue) -> Option<custom::CustomCleanup> + 'static,
+) -> Player {
+    let attach: custom::CustomAttach = Box::new(attach);
+    let ctl = Control { muted: true, kind: Kind::Video, ..Control::default() };
+    let shared = Arc::new(Shared {
+        source: MediaSource::Url("custom:".to_owned()),
+        headers: Vec::new(),
+        kind: Kind::Video,
+        video_only: false,
+        ctl: Mutex::new(ctl),
+        wakes: Mutex::new(Vec::new()),
+        waker: WakerSlot::default(),
+        notified: AtomicU64::new(0),
+        native: Mutex::new(Native {
+            custom: custom::CustomSourceSlot::Pending(attach),
+            ..Native::default()
+        }),
+        backend: &BACKEND,
+    });
+    register_enable_hook();
+    Player { surface: NativeSurface::with_video_source(shared.clone()), shared }
+}
+
+/// Runs a web turn under `Shared::native` and `Shared::ctl` while keeping deferred custom-source
+/// callbacks outside the lock scope so every attach, cleanup, and uninvoked-callback drop runs
+/// strictly after both mutexes release (including on unwind).
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+fn with_custom_turn<R>(
+    shared: &Arc<Shared>,
+    f: impl FnOnce(&mut Native, &mut Control, &mut custom::DeferredCustomHooks) -> R,
+) -> R {
+    struct TurnDeferred<'a>(&'a Shared, custom::DeferredCustomHooks);
+    impl Drop for TurnDeferred<'_> {
+        fn drop(&mut self) {
+            let deferred = std::mem::take(&mut self.1);
+            if deferred.pending_attach.is_some() {
+                lock(&self.0.native).custom.finish_attach();
+            }
+            drop(deferred);
+        }
+    }
+    let mut deferred = TurnDeferred(shared.as_ref(), custom::DeferredCustomHooks::default());
+    let out = {
+        let mut native = lock(&shared.native);
+        let mut ctl = lock(&shared.ctl);
+        f(&mut native, &mut ctl, &mut deferred.1)
+    };
+    let hooks = std::mem::take(&mut deferred.1);
+    drop(deferred);
+    finish_custom_hooks(shared, hooks);
+    out
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+fn finish_custom_hooks(shared: &Arc<Shared>, deferred: custom::DeferredCustomHooks) {
+    let mut attach_guard = custom::AttachGuard::new(deferred.pending_attach.is_some(), || {
+        lock(&shared.native).custom.finish_attach();
+    });
+    drop(deferred.dropped_attaches);
+    for cleanup in deferred.pending_cleanups {
+        cleanup();
+    }
+    let Some(pending) = deferred.pending_attach else {
+        return;
+    };
+    let cleanup = (pending.attach)(pending.element);
+    let mut stale_cleanup = None;
+    let mut replaced_cleanup = None;
+    {
+        let mut native = lock(&shared.native);
+        native.custom.finish_attach();
+        attach_guard.disarm();
+        let ctl = lock(&shared.ctl);
+        let same_element = native
+            .element
+            .as_mut()
+            .filter(|el| Rc::ptr_eq(&el.play_gen, &pending.play_gen));
+        match same_element {
+            Some(el) => {
+                replaced_cleanup = std::mem::replace(&mut el.custom_cleanup, cleanup);
+                if !ctl.failed() && ctl.playing() && !ctl.stage.ready() && !el.primed_play {
+                    el.primed_play = true;
+                    element::set_playback_rate(&el.media, ctl.rate);
+                    if el.media.paused() {
+                        el.start_play(shared);
+                    }
+                }
+            }
+            None => {
+                stale_cleanup = cleanup;
+            }
+        }
+    }
+    drop(replaced_cleanup);
+    if let Some(cleanup) = stale_cleanup {
+        cleanup();
+    }
 }
 
 // SAFETY: wasm32 without threads runs on the single browser main thread; all access to `Native`
@@ -172,8 +308,11 @@ fn drain_pre_enable_video(
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
 pub(super) fn created(shared: &Arc<Shared>) {
-    if lock(&shared.native).is_live_stream() {
-        return;
+    {
+        let native = lock(&shared.native);
+        if native.is_live_stream() || native.is_custom_source() {
+            return;
+        }
     }
     if let Err(err) = validate_source(&shared.source, &shared.headers, shared.kind) {
         lock(&shared.ctl).fail(err);
@@ -210,6 +349,9 @@ pub(super) fn probe(native: &mut Native, source: &MediaSource, headers: &[(Strin
     if native.is_live_stream() {
         return Err("headless media probing isn't supported for live MediaStreams on web".into());
     }
+    if native.is_custom_source() {
+        return Err("headless media probing isn't supported for custom web sources".into());
+    }
     validate_source(source, headers, kind)?;
     Err("headless media probing isn't supported on web".into())
 }
@@ -218,6 +360,9 @@ pub(super) fn probe(native: &mut Native, source: &MediaSource, headers: &[(Strin
 pub(super) fn decode(native: &mut Native, source: &MediaSource, headers: &[(String, String)], _: VirtualFrameRequest) -> Result<(VirtualPicture, f64), String> {
     if native.is_live_stream() {
         return Err("headless video decoding isn't supported for live MediaStreams on web".into());
+    }
+    if native.is_custom_source() {
+        return Err("headless video decoding isn't supported for custom web sources".into());
     }
     validate_source(source, headers, Kind::Video)?;
     Err("headless video decoding isn't supported on web".into())
@@ -245,18 +390,16 @@ pub(super) fn apply(shared: &Arc<Shared>) {
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
 pub(super) fn drive(shared: &Arc<Shared>) {
+    #[cfg(feature = "web-video")]
+    with_custom_turn(shared, |native, ctl, deferred| {
+        let mut host = DomMediaHost::new(shared, native, deferred);
+        let _ = run_web_turn(ctl, &shared.source, &shared.headers, &mut host, rune_core::time::now(), false);
+    });
+    #[cfg(not(feature = "web-video"))]
     {
         let mut native = lock(&shared.native);
         let mut ctl = lock(&shared.ctl);
-        let mut host = DomMediaHost {
-            shared,
-            native: &mut native,
-            #[cfg(feature = "web-video")]
-            surface: None,
-            #[cfg(feature = "web-video")]
-            surface_wake: None,
-            pending_url: None,
-        };
+        let mut host = DomMediaHost::new(shared, &mut native);
         let _ = run_web_turn(&mut ctl, &shared.source, &shared.headers, &mut host, rune_core::time::now(), false);
     }
     shared.settle(true);
@@ -326,18 +469,11 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Insta
     }
     #[cfg(feature = "web-video")]
     {
-        let (active, wake) = {
-            let mut native = lock(&shared.native);
-            let mut ctl = lock(&shared.ctl);
-            let mut host = DomMediaHost {
-                shared,
-                native: &mut native,
-                surface: Some(surface),
-                surface_wake: None,
-                pending_url: None,
-            };
+        let (active, wake) = with_custom_turn(shared, |native, ctl, deferred| {
+            let mut host = DomMediaHost::new(shared, native, deferred);
+            host.surface = Some(surface);
             let active = run_web_turn(
-                &mut ctl,
+                ctl,
                 &shared.source,
                 &shared.headers,
                 &mut host,
@@ -345,7 +481,7 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Insta
                 true,
             );
             (active, host.surface_wake)
-        };
+        });
         if let Some(wake) = wake {
             wake();
         }
@@ -377,3 +513,7 @@ mod pre_enable_tests;
 #[cfg(test)]
 #[path = "web/media_stream_tests.rs"]
 mod media_stream_tests;
+
+#[cfg(test)]
+#[path = "web/custom_tests.rs"]
+mod custom_tests;
