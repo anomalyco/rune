@@ -175,6 +175,26 @@ impl Renderer {
             }
         }
     }
+    /// Replaces `out` with the deduplicated `(surface_id, frame_id)` pairs actually encoded by
+    /// `El::native_surface` draws since the last surface preparation, in first-drawn order.
+    ///
+    /// Callers should invoke this only when an encoded-frame hook or active gated observation
+    /// consumer is subscribed.
+    #[inline]
+    pub fn collect_sampled_surfaces(
+        &self,
+        out: &mut Vec<rune_core::hosted_surface::SampledSurfaceFrame>,
+    ) {
+        #[cfg(feature = "media")]
+        if let Some(s) = &self.surfaces {
+            s.collect_sampled_surfaces(out);
+        } else {
+            out.clear();
+        }
+        #[cfg(not(feature = "media"))]
+        out.clear();
+    }
+
     #[inline]
     pub(crate) fn has_active_surfaces(&self) -> bool {
         #[cfg(feature = "media")]

@@ -698,3 +698,102 @@ fn surface_damage_tracker_matches_inline_and_spilled_prev_lists() {
     assert_eq!(tracker.removed_rects(), &[[216, 0, 226, 10]]);
     assert!(!tracker.force_whole());
 }
+
+#[test]
+fn collect_dedup_sampled_surfaces_preserves_order_and_deduplicates_pairs() {
+    use std::num::NonZeroU64;
+
+    let id = |n: u64| NativeSurfaceId::from_non_zero(NonZeroU64::new(n).unwrap());
+    let s1_a = SampledSurfaceFrame { surface_id: id(1), frame_id: 10 };
+    let s1_b = SampledSurfaceFrame { surface_id: id(1), frame_id: 20 };
+    let s2_a = SampledSurfaceFrame { surface_id: id(2), frame_id: 10 };
+
+    let mut out = Vec::new();
+    super::submit::collect_dedup_sampled_surfaces(std::iter::empty(), &mut out);
+    assert!(out.is_empty());
+    assert_eq!(out.capacity(), 0, "empty sample collection must not allocate");
+
+    super::submit::collect_dedup_sampled_surfaces([s1_a, s2_a, s1_a, s1_b, s2_a], &mut out);
+    assert_eq!(out, vec![s1_a, s2_a, s1_b]);
+
+    super::submit::collect_dedup_sampled_surfaces(std::iter::empty(), &mut out);
+    assert!(out.is_empty(), "subsequent collection must clear stale entries");
+}
+
+#[test]
+fn collect_sampled_surfaces_tracks_drawn_latched_frames_without_timestamp_queries() {
+    let Some(gpu) = Gpu::headless_wgpu() else { return };
+    let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut out = Vec::new();
+
+    let encode_and_submit = |renderer: &mut SurfaceRenderer, draws: &[SurfaceDraw], draw_count: usize, after_prepare: &dyn Fn()| {
+        renderer.prepare(&gpu.device, &gpu.queue, draws, (16, 16));
+        assert!(renderer.timestamp_writes().is_none(), "sampling must not enable GPU timestamp queries");
+        let target = Offscreen::new(&gpu.device, 16, 16);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
+                    view: &target.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: rune_gpu::Operations {
+                        load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                        store: rune_gpu::StoreOp::Store,
+                    },
+                })],
+                timestamp_writes: renderer.timestamp_writes(),
+                ..Default::default()
+            });
+            for i in 0..draw_count {
+                renderer.draw(&mut pass, i);
+            }
+        }
+        after_prepare();
+        renderer.submit(&gpu.queue, encoder);
+    };
+
+    // Frameless surface and zero-sized rect produce no sampled entries and zero allocation.
+    let empty = NativeSurface::new();
+    let zero = NativeSurface::new();
+    zero.push_bytes(solid_bgra(4, 4, [1, 2, 3, 255]), 99).unwrap();
+    let skipped_draws = [draw(&empty, [0.0, 0.0, 8.0, 8.0]), draw(&zero, [0.0, 0.0, 0.0, 8.0])];
+    encode_and_submit(&mut renderer, &skipped_draws, 0, &|| {});
+    renderer.collect_sampled_surfaces(&mut out);
+    assert!(out.is_empty());
+    assert_eq!(out.capacity(), 0);
+
+    // Publish A (10) then B (20) before prepare; draw s1 twice (deduped), s2 once, leave s3 undrawn.
+    let s1 = NativeSurface::new();
+    let s2 = NativeSurface::new();
+    let s3 = NativeSurface::new();
+    s1.push_bytes(solid_bgra(4, 4, [10, 0, 0, 255]), 10).unwrap();
+    s1.push_bytes(solid_bgra(4, 4, [20, 0, 0, 255]), 20).unwrap();
+    s2.push_bytes(solid_bgra(4, 4, [0, 30, 0, 255]), 30).unwrap();
+    s3.push_bytes(solid_bgra(4, 4, [0, 0, 40, 255]), 40).unwrap();
+
+    // Push C (30) onto s1 after prepare; the submitted draw must still report latched B (20).
+    let draws = [
+        draw(&s1, [0.0, 0.0, 8.0, 8.0]),
+        draw(&s1, [8.0, 0.0, 8.0, 8.0]),
+        draw(&s2, [0.0, 8.0, 8.0, 8.0]),
+        draw(&s3, [8.0, 8.0, 8.0, 8.0]),
+    ];
+    encode_and_submit(&mut renderer, &draws, 3, &|| {
+        s1.push_bytes(solid_bgra(4, 4, [30, 0, 0, 255]), 30).unwrap();
+    });
+    renderer.collect_sampled_surfaces(&mut out);
+    assert_eq!(
+        out,
+        vec![
+            SampledSurfaceFrame { surface_id: s1.id(), frame_id: 20 },
+            SampledSurfaceFrame { surface_id: s2.id(), frame_id: 30 },
+        ]
+    );
+    assert_eq!(renderer.timing_buffer_allocations(), 0);
+
+    // Next draw with no surfaces clears the collected slice.
+    encode_and_submit(&mut renderer, &[], 0, &|| {});
+    renderer.collect_sampled_surfaces(&mut out);
+    assert!(out.is_empty());
+}

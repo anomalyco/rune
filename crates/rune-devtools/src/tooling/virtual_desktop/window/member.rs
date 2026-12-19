@@ -485,6 +485,7 @@ impl FrameHost for DesktopFrame<'_> {
     fn submit_and_present(&mut self, (encoder, capture): (rune_gpu::CommandEncoder, Option<crate::frame::capture::GpuCaptureBatch>), _info: &StepInfo) -> Instant {
         let renderer = self.window.renderer.as_mut().expect("renderer ensured by pre-reblend");
         renderer.submit(&self.gpu.queue, encoder);
+        crate::frame::encoded::collect_sampled_surfaces(&mut self.window.reports, renderer);
         if let Some(batch) = capture {
             for (id, res) in batch.finish_blocking(&self.gpu.device) {
                 self.window.app.rt_mut().answer_frame_capture(id, res);

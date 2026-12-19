@@ -249,6 +249,13 @@ impl SurfaceRendererBackend for MediaSurfaceRenderer {
         self.inner.draw_isolated(pass, index, format, blend);
     }
 
+    fn collect_sampled_surfaces(
+        &self,
+        out: &mut Vec<rune_core::hosted_surface::SampledSurfaceFrame>,
+    ) {
+        self.inner.collect_sampled_surfaces(out);
+    }
+
     fn encode_waits(&self, encoder: &mut rune_gpu::CommandEncoder) {
         self.inner.encode_waits(encoder);
     }

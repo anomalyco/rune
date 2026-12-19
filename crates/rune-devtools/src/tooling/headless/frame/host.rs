@@ -475,8 +475,8 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                         ui.note_first_frame_submitted();
                     }
                     g.in_flight.push(submission);
+                    self.encoded_stamp = crate::frame::encoded::stamp_encoded(&mut s.reports, &g.renderer);
                 }
-                self.encoded_stamp = s.reports.stamp();
                 s.finish_gpu_submit(prepared.gpu_frame, prepared.shot.shot);
                 if self.want_pixels
                     && let Some(g) = s.gpu.as_mut()

@@ -770,6 +770,7 @@ impl FrameHost for PageDraw<'_> {
         }
 
         self.frame_reports.set_cache_counts(self.page.core().cache_counts());
+        if self.encoded.is_some() { crate::frame::encoded::collect_sampled_surfaces(self.frame_reports, self.renderer); }
         let report_started = compute_report_started(t0, self.acquire_dur, self.encoded);
         let _frame_seq = self.frame_reports.drawn_with_present(
             self.encoded,

@@ -159,7 +159,7 @@ pub use timing::build::{
 };
 pub use timing::encoded::{
     CompletedPresentTime, FrameCacheCounts, FrameEncoded, FrameExecPath, FrameOutcome,
-    FramePacingCode, FrameSkip,
+    FramePacingCode, FrameSkip, NativeSurfaceId, SampledSurfaceFrame,
 };
 pub use timing::fast_paths::CrossBoundaryCounts;
 pub use timing::fast_paths::FrameFastPaths;

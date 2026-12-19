@@ -3,8 +3,33 @@
 //! Pure frame-encoding records and [FrameReports] live in `rune-present`; this module keeps
 //! Rune's `Runtime<S>` drawn-callback alias and `window::Missed -> FrameSkip` conversion.
 
-pub use rune_present::timing::encoded::{FrameCacheCounts, FrameEncoded, FrameOutcome, FrameSkip};
+pub use rune_present::timing::encoded::{
+    FrameCacheCounts, FrameEncoded, FrameOutcome, FrameSkip, NativeSurfaceId, SampledSurfaceFrame,
+};
 #[doc(hidden)] pub use rune_present::timing::encoded::{FrameReports, OnFrameEncoded};
+
+/// Latches deduplicated sampled native-surface IDs from `renderer` into `reports` when an
+/// encoded-frame hook or active gated observation consumer is subscribed.
+#[inline]
+#[doc(hidden)]
+pub fn collect_sampled_surfaces(reports: &mut FrameReports, renderer: &crate::render::Renderer) {
+    reports.collect_sampled_surfaces(|out| renderer.core.collect_sampled_surfaces(out));
+}
+
+/// Stamps encoding completion time and, when an encoded-frame hook or active gated observation
+/// consumer is subscribed, latches deduplicated sampled native-surface IDs from `renderer`.
+#[inline]
+#[doc(hidden)]
+pub fn stamp_encoded(
+    reports: &mut FrameReports,
+    renderer: &crate::render::Renderer,
+) -> Option<crate::time::Instant> {
+    let stamp = reports.stamp();
+    if stamp.is_some() {
+        collect_sampled_surfaces(reports, renderer);
+    }
+    stamp
+}
 
 /// `App::on_frame_drawn`'s hook.
 #[doc(hidden)] pub type OnFrameDrawn<S> = Box<dyn FnMut(&crate::Runtime<S>)>;

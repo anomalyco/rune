@@ -212,6 +212,9 @@ impl SurfaceRenderer {
     pub fn encode_waits(&self, _: &mut rune_gpu::CommandEncoder) {
         match self.0 {}
     }
+    pub fn collect_sampled_surfaces(&self, _: &mut Vec<SampledSurfaceFrame>) {
+        match self.0 {}
+    }
     pub fn submit(&self, _: &rune_gpu::Queue, _: rune_gpu::CommandEncoder) -> rune_gpu::SubmissionIndex {
         match self.0 {}
     }

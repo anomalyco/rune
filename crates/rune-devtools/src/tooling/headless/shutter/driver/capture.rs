@@ -355,11 +355,11 @@ use super::{HeadlessLoop, HostedWindow, OutputSink, ShutteredFrameCtx};
             }
             let submission = g.renderer.submit(&g.gpu.queue, encoder);
             g.in_flight.push(submission);
+            encoded_stamp = crate::frame::encoded::stamp_encoded(&mut state.reports, &g.renderer);
         }
         #[cfg(any(test, feature = "test-hooks"))]
         crate::tooling::headless::run_pool::note_headless_raster_frame();
         state.target_rendered_frame = Some(ctx.k);
-        encoded_stamp = state.reports.stamp();
         if let Some(batch) = capture_batch {
             let g = state.gpu.as_ref().expect("shuttered capture requires GPU resources");
             for (id, res) in batch.finish_blocking(&g.gpu.device) {

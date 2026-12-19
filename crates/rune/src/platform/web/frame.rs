@@ -489,6 +489,7 @@ impl FrameHost for WebFrameHost<'_> {
                     };
                     gpu_failed = side.gpu.error_gen() != *baseline_error_gen;
                     if !gpu_failed && submitted.present_ok {
+                        if flipping { crate::frame::encoded::collect_sampled_surfaces(&mut self.r.frame_reports, &side.renderer); }
                         if side.backend == rune_gpu::Backend::BrowserWebGpu {
                             self.gpu_presented_gen = Some(side.surface_generation());
                         }
@@ -540,6 +541,7 @@ impl FrameHost for WebFrameHost<'_> {
                 let window = self.window;
                 let submitted = gpu::submit_gpu_frame(side, &self.r.in_canvas, prepared_gpu, &self.r.frame_capture, || window.pre_present_notify());
                 if submitted.present_ok {
+                    crate::frame::encoded::collect_sampled_surfaces(&mut self.r.frame_reports, &side.renderer);
                     if side.backend == rune_gpu::Backend::BrowserWebGpu {
                         self.gpu_presented_gen = Some(side.surface_generation());
                     }

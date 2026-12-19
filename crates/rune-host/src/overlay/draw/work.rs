@@ -537,6 +537,9 @@ use crate::frame::host_step::{
 
     let gpu_live = overlay.core.gpu.as_ref().is_some_and(|g| !g.is_lost());
     if !overlay.prewarm && gpu_live {
+        if let Some(renderer) = overlay.core.renderer.as_ref() {
+            crate::frame::encoded::collect_sampled_surfaces(&mut overlay.core.frame_reports, renderer);
+        }
         let started = overlay.now.unwrap_or(submitted);
         let _seq = overlay.core.frame_reports.drawn(Some(submitted), None, started, info.update_ms);
         overlay.app.run_on_frame_drawn();

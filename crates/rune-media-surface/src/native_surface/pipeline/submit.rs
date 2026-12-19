@@ -4,7 +4,39 @@
 use super::super::*;
 use super::SurfaceRenderer;
 
+/// Replaces `out` with deduplicated `(surface_id, frame_id)` records from `samples`, preserving
+/// first-seen order without allocating when `samples` is empty.
+pub(super) fn collect_dedup_sampled_surfaces(
+    samples: impl IntoIterator<Item = SampledSurfaceFrame>,
+    out: &mut Vec<SampledSurfaceFrame>,
+) {
+    out.clear();
+    for sample in samples {
+        if !out.contains(&sample) {
+            out.push(sample);
+        }
+    }
+}
+
 impl SurfaceRenderer {
+    /// Replaces `out` with the deduplicated `(surface_id, frame_id)` pairs actually encoded by
+    /// draw calls on this renderer since the last [`Self::prepare`], in first-drawn order.
+    ///
+    /// Leaves `out` empty without allocating when no surface draws were encoded, and does not
+    /// enable [`NativeSurface::set_observer`] GPU timestamp queries.
+    pub fn collect_sampled_surfaces(&self, out: &mut Vec<SampledSurfaceFrame>) {
+        collect_dedup_sampled_surfaces(
+            self.draws
+                .iter()
+                .filter(|p| p.drawn.load(std::sync::atomic::Ordering::Relaxed))
+                .map(|p| SampledSurfaceFrame {
+                    surface_id: p.surface.id(),
+                    frame_id: p.imported.frame.id,
+                }),
+            out,
+        );
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub fn submit(
         &self,

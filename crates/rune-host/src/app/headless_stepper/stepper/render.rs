@@ -344,7 +344,7 @@ use super::resolve_stepper_capture_plan;
     }
     let submit_ms = sanitize_ms(submit_start.elapsed().as_secs_f64() * 1000.0);
     let encode_ms = sanitize_ms(args.upload_ms + args.encode_start.elapsed().as_secs_f64() * 1000.0);
-    let encoded_stamp = reports.stamp();
+    let encoded_stamp = crate::frame::encoded::stamp_encoded(reports, renderer);
 
     let gpu_sink_err = if let Some(gf) = args.acquired
         && let Some(driver) = gpu_sink.as_mut()

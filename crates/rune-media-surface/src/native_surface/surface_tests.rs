@@ -300,3 +300,36 @@ fn native_surface_and_surface_draw_layout_sizes() {
     assert_ne!(plain.stamp(), inv.stamp(), "invert_colors toggle must invalidate SurfaceStamp");
     assert_eq!(inv.with_invert_colors(false).stamp(), plain.stamp());
 }
+
+#[test]
+fn native_surface_id_is_monotonic_shared_by_clones_and_never_reused_after_drop() {
+    use std::collections::HashSet;
+    use std::num::NonZeroU64;
+
+    let first = NativeSurface::new();
+    let first_clone = first.clone();
+    let second = NativeSurface::default();
+    let id1 = first.id();
+    let id2 = second.id();
+    assert_eq!(id1, first_clone.id(), "clones share the same NativeSurfaceId");
+    assert!(id1.get() > 0 && id2.get() > 0);
+    assert!(id1 < id2, "NativeSurfaceId must be strictly monotonic: {id1:?} vs {id2:?}");
+    assert_eq!(NativeSurfaceId::from_non_zero(NonZeroU64::new(id1.get()).unwrap()), id1);
+    assert_eq!(id1.to_string(), id1.get().to_string());
+    assert!(!format!("{id1:?}").is_empty());
+
+    let copied: NativeSurfaceId = id1;
+    let mut seen = HashSet::from([copied, id2]);
+    drop(first_clone);
+    drop(first);
+    drop(second);
+
+    let mut prev = id2;
+    for _ in 0..64 {
+        let next = NativeSurface::new();
+        let id = next.id();
+        assert!(id > prev, "dropped NativeSurfaceId must not be reused: {id:?} <= {prev:?}");
+        assert!(seen.insert(id), "duplicate NativeSurfaceId {id:?}");
+        prev = id;
+    }
+}
