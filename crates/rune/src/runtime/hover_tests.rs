@@ -11,7 +11,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             .child(row)
             .child(el().key("action").size(10.0, 10.0).fill(Color::WHITE).group_opacity(0.0, 1.0));
         if s.custom {
-            // Explicit animations still retarget while active without dirtying settled resting nodes.
+            // Explicit animations stay quiet on unchanged targets unless carrying a token, impulse, or decay.
             group.hover_motion_within(Anim::INSTANT, rune_motion::Curve::tween(0.1, rune_motion::Easing::EASE_OUT))
         } else { group }
     });

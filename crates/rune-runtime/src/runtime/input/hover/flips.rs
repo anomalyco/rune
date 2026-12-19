@@ -1,6 +1,6 @@
 //! Hover and press track flips: which tracks the pointer and keyboard would retarget, and whether
 //! moving layout holds them.
-use super::hold::{Flip, FlipKind, Within};
+use super::hold::{Flip, FlipKind, Within, anim_acts_at_target};
 use super::*;
 
 impl RuntimeCore {
@@ -95,7 +95,7 @@ impl RuntimeCore {
             if let Some(f) = self.hover_flip(i, top, captured, alone, shared)
                 && (f.changed
                     || (n.hover_motion(&self.tree.tables).is_some()
-                        && (f.on || self.scene.store().is_animating(n.id, P_HOVER))))
+                        && (f.on || anim_acts_at_target(f.anim))))
             {
                 flips.push(f);
             }

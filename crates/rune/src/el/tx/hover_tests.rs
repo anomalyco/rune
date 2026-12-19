@@ -585,6 +585,7 @@ fn hover_change_poll_and_multiple_runtimes_stay_consistent_and_isolated() {
 #[test]
 fn resting_hover_motion_does_not_allocate_hover_track() {
     use crate::runtime::motion::props::P_HOVER;
+    use rune_motion::{MotionTrace, TraceHeader};
     fn view(_: &(), _: &mut Cx<()>) -> El {
         el().w(100.0)
             .h(100.0)
@@ -599,7 +600,9 @@ fn resting_hover_motion_does_not_allocate_hover_track() {
     }
     let mut rt = Runtime::new((), view, (100.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
+    rt.pointer_move(90.0, 90.0);
     rt.frame(1.0 / 60.0);
+    rt.update_interaction(Some(false));
     let id = rt
         .core()
         .tree
@@ -613,23 +616,47 @@ fn resting_hover_motion_does_not_allocate_hover_track() {
         "resting hover_motion node should not allocate P_HOVER"
     );
 
-    // Hovering creates and drives the track; once settled at 1.0, unchanged updates stay quiet.
+    // Hovering creates and drives the track; once settled at 1.0, an unchanged update submits no
+    // new `Scene::animate` intent (distinguishing a skipped call from a no-op submission).
     rt.pointer_move(10.0, 10.0);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().scene.store().target(id, P_HOVER), Some(1.0));
-    let _ = rt.core_mut().scene.frame();
+    let (trace, buf) = MotionTrace::in_memory(&TraceHeader {
+        launch: "hover-test".into(),
+        width: 100.0,
+        height: 100.0,
+        hz: 60.0,
+        scale: 1.0,
+    });
+    let intent_count = |rt: &mut Runtime<()>| {
+        let _ = rt.core_mut().scene.frame();
+        rt.core_mut().scene.trace_mut().unwrap().flush().unwrap();
+        buf.contents().matches(",\"ai\":[").count()
+    };
+    rt.core_mut().scene.set_trace(Some(trace));
+    let intents_before = intent_count(&mut rt);
     rt.update_interaction(Some(false));
-    assert!(
-        rt.core_mut().scene.frame().changed.is_empty(),
-        "settled lit hover_motion node should not dirty scene poses"
+    assert_eq!(
+        intent_count(&mut rt),
+        intents_before,
+        "settled lit hover_motion node should skip submitting Scene::animate"
     );
+    // Positive control: submitting `Scene::animate` directly at the same target records an intent.
+    rt.core_mut().scene.animate(id, P_HOVER, 1.0, Anim::INSTANT);
+    assert_eq!(
+        intent_count(&mut rt),
+        intents_before + 1,
+        "direct Scene::animate should be observable in MotionTrace intents"
+    );
+    rt.core_mut().scene.set_trace(None);
+
     rt.pointer_move(90.0, 90.0);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().scene.store().target(id, P_HOVER), Some(0.0));
 }
 
 #[test]
-fn animating_hover_motion_retargets_when_curve_changes() {
+fn animating_hover_motion_preserves_trajectory_when_target_unchanged() {
     use crate::runtime::motion::props::P_HOVER;
     fn view(instant_exit: &bool, _: &mut Cx<bool>) -> El {
         let exit: Anim = if *instant_exit {
@@ -668,12 +695,80 @@ fn animating_hover_motion_retargets_when_curve_changes() {
     rt.frame(1.0 / 60.0);
     let mid = rt.core().scene.get(id, P_HOVER).unwrap_or(0.0);
     assert!(
-        mid > 0.0 && rt.core().scene.store().is_animating(id, P_HOVER),
+        mid > 0.0 && mid < 1.0 && rt.core().scene.store().is_animating(id, P_HOVER),
         "expected mid-exit tween, got {mid}"
     );
 
-    // Flip exit curve to INSTANT while still unhovered (`f.changed == false`): must retarget and snap to 0.
+    // Flip exit curve to INSTANT while still unhovered (`f.changed == false`): `AnimationStore`
+    // keeps the running trajectory on unchanged targets instead of snapping to 0.
     rt.update(|s, _| *s = true);
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.core().scene.get(id, P_HOVER), Some(0.0));
+    let after = rt.core().scene.get(id, P_HOVER).unwrap_or(0.0);
+    assert!(
+        after > 0.0 && after < mid && rt.core().scene.store().is_animating(id, P_HOVER),
+        "expected exit tween to continue smoothly, mid={mid} after={after}"
+    );
+}
+
+#[test]
+fn unchanged_hover_motion_preserves_token_impulse_and_decay() {
+    use crate::runtime::motion::props::P_HOVER;
+    use rune_motion::{AnimExt, Curve, Decay, Easing, MotionEvent, Velocity};
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().w(40.0)
+            .h(120.0)
+            .child(
+                el().key("tok")
+                    .w(40.0)
+                    .h(40.0)
+                    .fill(Color::BLACK)
+                    .hover(Color::WHITE)
+                    .hover_motion(Anim::INSTANT, Anim::INSTANT.completion(77)),
+            )
+            .child(
+                el().key("imp")
+                    .w(40.0)
+                    .h(40.0)
+                    .fill(Color::BLACK)
+                    .hover(Color::WHITE)
+                    .hover_motion(
+                        Anim::INSTANT,
+                        Curve::tween(0.25, Easing::LINEAR).velocity(Velocity::Uniform(2.0)),
+                    ),
+            )
+            .child(
+                el().key("dec")
+                    .w(40.0)
+                    .h(40.0)
+                    .fill(Color::BLACK)
+                    .hover(Color::WHITE)
+                    .hover_motion(Anim::INSTANT, Curve::Decay(Decay::IOS_FAST)),
+            )
+    }
+    let mut rt = Runtime::new((), view, (200.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(150.0, 10.0);
+    rt.frame(1.0 / 60.0);
+    let id_of = |rt: &Runtime<()>, suffix: &str| {
+        rt.core()
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.path.ends_with(suffix))
+            .expect(suffix)
+            .id
+    };
+    let (tok_id, imp_id, dec_id) = (id_of(&rt, "/tok"), id_of(&rt, "/imp"), id_of(&rt, "/dec"));
+    assert!(rt.core().scene.store().has(imp_id, P_HOVER), "uniform impulse should allocate P_HOVER");
+    assert!(rt.core().scene.store().is_animating(imp_id, P_HOVER), "uniform impulse should animate");
+    assert!(rt.core().scene.store().has(dec_id, P_HOVER), "decay curve should allocate P_HOVER");
+
+    let _ = rt.core_mut().scene.frame();
+    rt.update_interaction(Some(false));
+    let out = rt.core_mut().scene.frame();
+    let fired = out
+        .events
+        .iter()
+        .any(|e| matches!(e, MotionEvent::Completed { token: 77, node, prop, finished: true } if *node == tok_id && *prop == P_HOVER.id));
+    assert!(fired, "completion token on unchanged hover_motion must fire, got {:?}", out.events);
 }

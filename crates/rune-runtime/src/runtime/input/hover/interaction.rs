@@ -1,5 +1,5 @@
 //! Retargets the hover, press and press-scale tracks from the current pointer state.
-use super::hold::{FlipKind, retain_active_track, track_active_id};
+use super::hold::{FlipKind, anim_acts_at_target, retain_active_track, track_active_id};
 use super::*;
 
 /// Restores cleared `HoverHold` scratch buffers on return or unwind without `catch_unwind`.
@@ -401,11 +401,12 @@ impl RuntimeCore {
             if !f.changed {
                 let target = f.on as u8 as f32;
                 if f.on { track_active_id(&mut active_tracks, f.id); }
-                let store = self.scene.store();
-                if (store.is_animating(f.id, P_HOVER)
-                    || store.target(f.id, P_HOVER).unwrap_or(0.0) != target)
-                    && paint_tracks::ready_from_rest(&mut self.scene, f.id, P_HOVER, 0.0, target)
+                if anim_acts_at_target(f.anim)
+                    || self.scene.store().target(f.id, P_HOVER).unwrap_or(0.0) != target
                 {
+                    if !self.scene.store().has(f.id, P_HOVER) {
+                        self.scene.set(f.id, P_HOVER, 0.0);
+                    }
                     self.scene.animate(f.id, P_HOVER, target, f.anim);
                 }
                 continue;

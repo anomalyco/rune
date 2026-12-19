@@ -313,6 +313,15 @@ fn scroll_carries(s: &ScrollState, now: f64) -> bool {
     keep
 }
 
+/// True when `Scene::animate` has observable work even at an unchanged target: a completion
+/// token, a uniform velocity impulse, or a decay curve (matching `AnimationStore::animate_raw`).
+#[inline]
+pub(super) fn anim_acts_at_target(anim: Anim) -> bool {
+    anim.token != 0
+        || matches!(anim.velocity, rune_motion::Velocity::Uniform(_))
+        || matches!(anim.curve, rune_motion::Curve::Decay(_))
+}
+
 #[doc(hidden)] pub fn track_active_id(active: &mut Vec<NodeId>, id: NodeId) {
     if !active.contains(&id) { active.push(id); }
 }
