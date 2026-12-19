@@ -43,7 +43,8 @@ pub use device::{
 pub use pipeline::{
     BindGroupRootInfo, Dx12BindGroup, Dx12BindGroupDescriptor, Dx12BindGroupEntry,
     Dx12BindGroupLayout, Dx12BindingResource, Dx12BufferBinding, Dx12ComputePipeline,
-    Dx12ComputePipelineDescriptor, Dx12PipelineLayout, Dx12PipelineLayoutDescriptor,
+    Dx12ComputePipelineDescriptor, Dx12PipelineCache, Dx12PipelineLayout,
+    Dx12PipelineLayoutDescriptor, PipelineCacheIdentity,
     Dx12RenderPipeline, Dx12RenderPipelineDescriptor, Dx12VertexState, Dx12FragmentState,
 };
 pub use readback::{

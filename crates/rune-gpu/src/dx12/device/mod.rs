@@ -27,8 +27,9 @@ use crate::dx12::command::{Dx12CommandEncoder, Dx12QuerySet};
 use crate::dx12::descriptor_heap::{DescriptorHeapStats, DescriptorHeaps};
 use crate::dx12::pipeline::{
     Dx12BindGroup, Dx12BindGroupDescriptor, Dx12BindGroupLayout, Dx12ComputePipeline,
-    Dx12ComputePipelineDescriptor, Dx12PipelineLayout, Dx12PipelineLayoutDescriptor,
-    Dx12RenderPipeline, Dx12RenderPipelineDescriptor,
+    Dx12ComputePipelineDescriptor, Dx12PipelineCache, Dx12PipelineLayout,
+    Dx12PipelineLayoutDescriptor, Dx12RenderPipeline, Dx12RenderPipelineDescriptor,
+    PipelineCacheIdentity,
 };
 use crate::dx12::shader::{Dx12ShaderModule, ShaderError};
 use crate::dx12::swapchain::Dx12Surface;
@@ -253,10 +254,14 @@ impl Dx12Adapter {
 
     #[must_use]
     pub fn features(&self) -> types::Features {
-        types::Features::DUAL_SOURCE_BLENDING
+        let mut features = types::Features::DUAL_SOURCE_BLENDING
             | types::Features::TEXTURE_COMPRESSION_BC
             | types::Features::TIMESTAMP_QUERY
-            | types::Features::IMMEDIATES
+            | types::Features::IMMEDIATES;
+        if !self.is_software {
+            features |= types::Features::PIPELINE_CACHE;
+        }
+        features
     }
 
     #[must_use]
@@ -372,18 +377,40 @@ impl Dx12Adapter {
                 types::DeviceType::DiscreteGpu
             };
         }
-        let features = types::Features::DUAL_SOURCE_BLENDING
+        let mut shader_cache = D3D12_FEATURE_DATA_SHADER_CACHE::default();
+        // SAFETY: `shader_cache` matches `D3D12_FEATURE_SHADER_CACHE`.
+        let supports_pipeline_library = !self.is_software
+            && unsafe {
+                raw.CheckFeatureSupport(
+                    D3D12_FEATURE_SHADER_CACHE,
+                    ptr::from_mut(&mut shader_cache).cast(),
+                    size_of_val(&shader_cache) as u32,
+                )
+            }
+            .is_ok()
+            && shader_cache.SupportFlags.contains(D3D12_SHADER_CACHE_SUPPORT_LIBRARY)
+            && raw.cast::<ID3D12Device1>().is_ok();
+
+        let mut features = types::Features::DUAL_SOURCE_BLENDING
             | types::Features::TEXTURE_COMPRESSION_BC
             | types::Features::TIMESTAMP_QUERY
             | types::Features::IMMEDIATES
             | desc.required_features;
+        if supports_pipeline_library {
+            features |= types::Features::PIPELINE_CACHE;
+        } else {
+            features -= types::Features::PIPELINE_CACHE;
+        }
 
         let device = Dx12Device {
             key: DeviceKey::next(),
             raw,
             adapter_luid,
             vendor_id: self.desc.VendorId,
+            sub_sys_id: self.desc.SubSysId,
+            revision: self.desc.Revision,
             is_software: self.is_software,
+            supports_pipeline_library,
             is_uma,
             info,
             features,
@@ -409,7 +436,10 @@ pub struct Dx12Device {
     pub(crate) raw: ID3D12Device,
     pub(crate) adapter_luid: LUID,
     pub(crate) vendor_id: u32,
+    pub(crate) sub_sys_id: u32,
+    pub(crate) revision: u32,
     pub(crate) is_software: bool,
+    pub(crate) supports_pipeline_library: bool,
     pub(crate) is_uma: bool,
     pub(crate) info: types::AdapterInfo,
     pub(crate) features: types::Features,
@@ -660,18 +690,77 @@ impl Dx12Device {
         Dx12PipelineLayout::new(&self.raw, &self.lib, desc)
     }
 
+    /// Stable adapter and driver identity encoded inside `RUNEDXC1` pipeline cache headers.
+    #[must_use]
+    pub fn pipeline_cache_identity(&self) -> PipelineCacheIdentity {
+        PipelineCacheIdentity::new(
+            self.vendor_id,
+            self.info.device,
+            self.sub_sys_id,
+            self.revision,
+            &self.info.driver_info,
+            &self.info.name,
+        )
+    }
+
+    /// Creates an `ID3D12PipelineLibrary`-backed cache, returning `(cache, rejected_initial_data)`.
+    #[must_use]
+    pub fn create_pipeline_cache(
+        &self,
+        label: types::Label<'_>,
+        initial_data: Option<&[u8]>,
+    ) -> (Dx12PipelineCache, bool) {
+        Dx12PipelineCache::new(
+            &self.raw,
+            self.key,
+            self.pipeline_cache_identity(),
+            self.supports_pipeline_library,
+            initial_data,
+            label,
+        )
+    }
+
+    fn check_pipeline_cache_device(&self, cache: Option<&Dx12PipelineCache>) -> Result<(), Dx12Error> {
+        if let Some(cache) = cache
+            && cache.device_key() != self.key
+        {
+            return Err(Dx12Error::InvalidArgument(
+                "cross-device DX12 pipeline cache".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn create_render_pipeline(
         &self,
         desc: &Dx12RenderPipelineDescriptor<'_>,
     ) -> Result<Dx12RenderPipeline, Dx12Error> {
-        Dx12RenderPipeline::new(&self.raw, desc)
+        self.create_render_pipeline_cached(desc, None)
+    }
+
+    pub fn create_render_pipeline_cached(
+        &self,
+        desc: &Dx12RenderPipelineDescriptor<'_>,
+        cache: Option<&Dx12PipelineCache>,
+    ) -> Result<Dx12RenderPipeline, Dx12Error> {
+        self.check_pipeline_cache_device(cache)?;
+        Dx12RenderPipeline::new_with_cache(&self.raw, desc, cache)
     }
 
     pub fn create_compute_pipeline(
         &self,
         desc: &Dx12ComputePipelineDescriptor<'_>,
     ) -> Result<Dx12ComputePipeline, Dx12Error> {
-        Dx12ComputePipeline::new(&self.raw, desc)
+        self.create_compute_pipeline_cached(desc, None)
+    }
+
+    pub fn create_compute_pipeline_cached(
+        &self,
+        desc: &Dx12ComputePipelineDescriptor<'_>,
+        cache: Option<&Dx12PipelineCache>,
+    ) -> Result<Dx12ComputePipeline, Dx12Error> {
+        self.check_pipeline_cache_device(cache)?;
+        Dx12ComputePipeline::new_with_cache(&self.raw, desc, cache)
     }
 
     pub fn create_command_encoder(

@@ -864,15 +864,15 @@ fn set_pipeline_cache_parked_child() {
     assert!(!rune_render_core::pipelines::vulkan_cache::pipeline_cache_enabled());
     match mode.as_str() {
         "default-env" => {
-            #[cfg(any(target_os = "android", target_os = "linux"))]
+            #[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
             assert!(
                 crate::render::prewarm::take().is_none(),
-                "Linux/Android must discard parked GPU when pipeline_cache changes under default env",
+                "Linux/Android/Windows must discard parked GPU when pipeline_cache changes under default env",
             );
-            #[cfg(not(any(target_os = "android", target_os = "linux")))]
+            #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "windows")))]
             assert!(
                 crate::render::prewarm::take().is_some(),
-                "Windows must keep parked GPU for Vulkan-only pipeline_cache toggle",
+                "unsupported targets must keep parked GPU when pipeline_cache changes under default env",
             );
         }
         "forced-env" => {
@@ -915,6 +915,29 @@ fn set_pipeline_cache_parked_gpu_invalidation_respects_platform_and_env_override
             String::from_utf8_lossy(&output.stderr),
         );
     }
+}
+
+#[test]
+fn windows_dx12_cache_dir_and_disjoint_prefixes() {
+    use super::{
+        DX12_FILE_PREFIX, DX12_UBER_FILE_PREFIX, WINDOWS_CACHE_APP_DIR, WINDOWS_CACHE_SUBDIR,
+        resolve_windows_cache_dir,
+    };
+
+    let base = std::env::temp_dir().join("sample-local-app-data");
+    let base_str = base.to_str().expect("utf8 path");
+    let expected = base.join(WINDOWS_CACHE_APP_DIR).join(WINDOWS_CACHE_SUBDIR);
+    assert_eq!(resolve_windows_cache_dir(Some(base_str)), Some(expected));
+    assert_eq!(resolve_windows_cache_dir(None), None);
+    assert_eq!(resolve_windows_cache_dir(Some("")), None);
+    assert_eq!(resolve_windows_cache_dir(Some("relative/local")), None);
+    let bad = format!("{base_str}\0tail");
+    assert_eq!(resolve_windows_cache_dir(Some(&bad)), None);
+
+    assert_eq!(DX12_UBER_FILE_PREFIX, "dxu-");
+    assert_eq!(DX12_FILE_PREFIX, "dx-");
+    assert!(!DX12_UBER_FILE_PREFIX.starts_with(DX12_FILE_PREFIX));
+    assert!(!DX12_FILE_PREFIX.starts_with(DX12_UBER_FILE_PREFIX));
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! Direct3D 12 COM vtables (24 interfaces) with MSVC x64 UDT-return hidden out-pointers (Rule 2)
+//! Direct3D 12 COM vtables (25 interfaces) with MSVC x64 UDT-return hidden out-pointers (Rule 2)
 //! and compile-time `size_of` / `offset_of!` locks on every called slot.
 
 #![allow(unsafe_code, non_snake_case, non_camel_case_types, clippy::too_many_arguments)]
@@ -21,7 +21,8 @@ use crate::win_com::{D3D_PRIMITIVE_TOPOLOGY, Guid, HResult, IUnknownVtbl};
 #[repr(C)]
 pub struct ID3D12ObjectVtbl {
     pub base: IUnknownVtbl,
-    pub _pad_3_5: [usize; 3],
+    pub _pad_3_4: [usize; 2],
+    pub SetPrivateDataInterface: unsafe extern "system" fn(this: *mut c_void, guid: *const Guid, data: *mut c_void) -> HResult,
     pub SetName: unsafe extern "system" fn(this: *mut c_void, name: *const u16) -> HResult,
 }
 
@@ -72,6 +73,16 @@ pub struct ID3D12FenceVtbl {
 pub struct ID3D12PipelineStateVtbl {
     pub base: ID3D12PageableVtbl,
     pub GetCachedBlob: unsafe extern "system" fn(this: *mut c_void, blob: *mut *mut c_void) -> HResult,
+}
+
+#[repr(C)]
+pub struct ID3D12PipelineLibraryVtbl {
+    pub base: ID3D12DeviceChildVtbl,
+    pub StorePipeline: unsafe extern "system" fn(this: *mut c_void, name: *const u16, pipeline: *mut c_void) -> HResult,
+    pub LoadGraphicsPipeline: unsafe extern "system" fn(this: *mut c_void, name: *const u16, desc: *const D3D12_GRAPHICS_PIPELINE_STATE_DESC, riid: *const Guid, pipeline_state: *mut *mut c_void) -> HResult,
+    pub LoadComputePipeline: unsafe extern "system" fn(this: *mut c_void, name: *const u16, desc: *const D3D12_COMPUTE_PIPELINE_STATE_DESC, riid: *const Guid, pipeline_state: *mut *mut c_void) -> HResult,
+    pub GetSerializedSize: unsafe extern "system" fn(this: *mut c_void) -> usize,
+    pub Serialize: unsafe extern "system" fn(this: *mut c_void, data: *mut c_void, data_size_in_bytes: usize) -> HResult,
 }
 
 #[repr(C)]
@@ -208,7 +219,12 @@ pub struct ID3D12DeviceVtbl {
     pub GetAdapterLuid: unsafe extern "system" fn(*mut c_void, *mut LUID) -> *mut LUID,
 }
 
-#[repr(C)] pub struct ID3D12Device1Vtbl { pub base: ID3D12DeviceVtbl, pub _pad_44_46: [usize; 3] }
+#[repr(C)]
+pub struct ID3D12Device1Vtbl {
+    pub base: ID3D12DeviceVtbl,
+    pub CreatePipelineLibrary: unsafe extern "system" fn(this: *mut c_void, library_blob: *const c_void, blob_length: usize, riid: *const Guid, pipeline_library: *mut *mut c_void) -> HResult,
+    pub _pad_45_46: [usize; 2],
+}
 #[repr(C)] pub struct ID3D12Device2Vtbl { pub base: ID3D12Device1Vtbl, pub _pad_47: usize }
 #[repr(C)] pub struct ID3D12Device3Vtbl { pub base: ID3D12Device2Vtbl, pub _pad_48_50: [usize; 3] }
 #[repr(C)] pub struct ID3D12Device4Vtbl { pub base: ID3D12Device3Vtbl, pub _pad_51_56: [usize; 6] }
@@ -230,6 +246,7 @@ pub struct ID3D12DebugVtbl {
 const _: () = {
     const PTR: usize = size_of::<usize>();
     assert!(size_of::<ID3D12ObjectVtbl>() == 7 * PTR);
+    assert!(offset_of!(ID3D12ObjectVtbl, SetPrivateDataInterface) == 5 * PTR);
     assert!(offset_of!(ID3D12ObjectVtbl, SetName) == 6 * PTR);
     assert!(size_of::<ID3D12DeviceChildVtbl>() == 8 * PTR);
     assert!(offset_of!(ID3D12DeviceChildVtbl, GetDevice) == 7 * PTR);
@@ -247,6 +264,12 @@ const _: () = {
     assert!(offset_of!(ID3D12FenceVtbl, SetEventOnCompletion) == 9 * PTR);
     assert!(offset_of!(ID3D12FenceVtbl, Signal) == 10 * PTR);
     assert!(size_of::<ID3D12PipelineStateVtbl>() == 9 * PTR);
+    assert!(size_of::<ID3D12PipelineLibraryVtbl>() == 13 * PTR);
+    assert!(offset_of!(ID3D12PipelineLibraryVtbl, StorePipeline) == 8 * PTR);
+    assert!(offset_of!(ID3D12PipelineLibraryVtbl, LoadGraphicsPipeline) == 9 * PTR);
+    assert!(offset_of!(ID3D12PipelineLibraryVtbl, LoadComputePipeline) == 10 * PTR);
+    assert!(offset_of!(ID3D12PipelineLibraryVtbl, GetSerializedSize) == 11 * PTR);
+    assert!(offset_of!(ID3D12PipelineLibraryVtbl, Serialize) == 12 * PTR);
     assert!(size_of::<ID3D12DescriptorHeapVtbl>() == 11 * PTR);
     assert!(offset_of!(ID3D12DescriptorHeapVtbl, GetDesc) == 8 * PTR);
     assert!(offset_of!(ID3D12DescriptorHeapVtbl, GetCPUDescriptorHandleForHeapStart) == 9 * PTR);
@@ -325,6 +348,7 @@ const _: () = {
     assert!(offset_of!(ID3D12DeviceVtbl, CreateCommandSignature) == 41 * PTR);
     assert!(offset_of!(ID3D12DeviceVtbl, GetAdapterLuid) == 43 * PTR);
     assert!(size_of::<ID3D12Device1Vtbl>() == 47 * PTR);
+    assert!(offset_of!(ID3D12Device1Vtbl, CreatePipelineLibrary) == 44 * PTR);
     assert!(size_of::<ID3D12Device2Vtbl>() == 48 * PTR);
     assert!(size_of::<ID3D12Device3Vtbl>() == 51 * PTR);
     assert!(size_of::<ID3D12Device4Vtbl>() == 57 * PTR);

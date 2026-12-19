@@ -29,7 +29,7 @@ pub(super) fn current_app_identity() -> Option<&'static str> {
     None
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub(super) fn current_app_identity() -> Option<&'static str> {
     static APP_ID: OnceLock<Option<Box<str>>> = OnceLock::new();
     APP_ID
@@ -69,6 +69,17 @@ pub fn platform_cache_dir() -> Option<PathBuf> {
         .clone()
 }
 
+#[cfg(target_os = "windows")]
+pub fn platform_cache_dir() -> Option<PathBuf> {
+    static CACHE_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHE_DIR
+        .get_or_init(|| {
+            let local_app_data = rune_core::env::var("LOCALAPPDATA");
+            super::resolve_windows_cache_dir(local_app_data.as_deref())
+        })
+        .clone()
+}
+
 #[cfg(target_os = "android")]
 pub(super) const fn platform_prune_policy() -> PrunePolicy {
     PrunePolicy::Private
@@ -84,7 +95,12 @@ pub(super) const fn platform_prune_policy() -> PrunePolicy {
     PrunePolicy::Shared { max_bins: super::MACOS_MAX_CACHE_FILES }
 }
 
-#[cfg(any(target_os = "android", target_os = "linux"))]
+#[cfg(target_os = "windows")]
+pub(super) const fn platform_prune_policy() -> PrunePolicy {
+    PrunePolicy::Shared { max_bins: super::WINDOWS_MAX_CACHE_FILES }
+}
+
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
 fn hash_versioned_fingerprint(digest: &str) -> Box<str> {
     let mut h = rune_core::blake3::Hasher::new();
     h.update(env!("CARGO_PKG_VERSION").as_bytes());
@@ -99,7 +115,7 @@ fn hash_versioned_fingerprint(digest: &str) -> Box<str> {
 /// digests (`vku-*.bin`) while `VulkanCacheTier::Auxiliary` hashes the remaining 14 non-uber
 /// built-in shaders (`vk-*.bin`). On macOS, a single Metal archive covers all shaders.
 pub(super) fn current_shader_fingerprint_for_tier(tier: VulkanCacheTier) -> &'static str {
-    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
     {
         match tier {
             VulkanCacheTier::Uber => {
@@ -159,9 +175,10 @@ pub(super) fn backend_device_props(adapter: &rune_gpu::Adapter) -> (u32, u32, [u
     adapter.pipeline_cache_props()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(super) fn backend_device_props(_adapter: &rune_gpu::Adapter) -> (u32, u32, [u8; 16]) {
-    // Rune's native Metal cache header (`RUNEMPC1`) additionally keys the `MTLBinaryArchive`
-    // payload on `MTLDevice::name` and `NSProcessInfo::operatingSystemVersionString`.
+    // Native Metal (`RUNEMPC1`) and DX12 (`RUNEDXC1`) cache headers additionally key payloads on
+    // GPU and OS/driver identity (`vendor_id`, `device_id`, `sub_sys_id`, `revision`, driver
+    // version, and adapter description on DX12).
     (0, 0, [0u8; 16])
 }

@@ -258,7 +258,7 @@ struct Store {
     element_shader_pipelines: BoundedLru<ElementShaderPipelineKey, rune_gpu::RenderPipeline, MAX_SHADER_PIPELINES>,
     element_shader_failed: BoundedLru<ElementShaderPipelineKey, (), MAX_SHADER_PIPELINES>,
     element_shader_watchers: Vec<(ElementShaderPipelineKey, Vec<std::sync::Weak<rune_core::live::Wake>>)>,
-    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
     disk_caches: super::vulkan_cache::VulkanDiskCaches,
     gauge: procwatch::Lease,
 }
@@ -386,7 +386,7 @@ pub struct DevicePipelineCache {
     fill_coordinator: fill_coord::FillPipelineCoordinator,
     #[doc(hidden)]
     pub windfoil_coordinator: crate::variant::windfoil_warm::WindfoilWarmCoordinator,
-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
     save_coordinators: std::sync::OnceLock<super::vulkan_cache::SaveCoordinators>,
     #[cfg(target_os = "macos")]
     metal_disk_cache: Mutex<Option<super::vulkan_cache::DeviceDiskCache>>,
@@ -438,7 +438,7 @@ impl DevicePipelineCache {
                 #[cfg(target_os = "windows")]
                 shader_builds: std::sync::RwLock::new(()),
                 pinned_coordinator, fill_coordinator, windfoil_coordinator,
-                #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
                 save_coordinators: std::sync::OnceLock::new(),
                 #[cfg(target_os = "macos")]
                 metal_disk_cache: Mutex::new(None),
@@ -490,7 +490,7 @@ impl DevicePipelineCache {
             self.fill_coordinator.mark_shutdown();
             self.windfoil_coordinator.mark_shutdown();
         }
-        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
         if let Some(coords) = self.save_coordinators.get() { coords.mark_shutdown(); }
         #[cfg(target_arch = "wasm32")]
         self.evicted.set(true);
@@ -690,7 +690,7 @@ pub struct DevicePipelineGuard {
 
 impl DevicePipelineGuard {
     pub fn register(adapter: &rune_gpu::Adapter, device: &rune_gpu::Device) -> Self {
-        #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows")))]
         let _ = adapter;
         let Some(id) = DeviceId::of(device) else {
             return Self { cache: CacheHandle::new(DevicePipelineCache::new(None)) };
@@ -708,7 +708,7 @@ impl DevicePipelineGuard {
         }
         // Open the persisted Vulkan `wgpu::PipelineCache` outside `REGISTRY` so disk I/O and
         // `vkCreatePipelineCache` never contend with the global device-cache lock.
-        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
         let mut disk_caches = super::vulkan_cache::VulkanDiskCaches::open(adapter, device);
         let cache = with_registry(|reg| {
             reg.retain(|(_, w)| w.strong_count() > 0);
@@ -720,7 +720,7 @@ impl DevicePipelineGuard {
                 return existing;
             }
             let fresh = CacheHandle::new(DevicePipelineCache::new(Some(id)));
-            #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
             if !disk_caches.is_empty() {
                 fresh.save_coordinators.set(disk_caches.coordinators()).ok();
                 fresh.install_disk_caches(std::mem::take(&mut disk_caches));
@@ -728,7 +728,7 @@ impl DevicePipelineGuard {
             reg.push((id, CacheHandle::downgrade(&fresh)));
             fresh
         });
-        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
         drop(disk_caches);
         Self { cache }
     }
@@ -760,7 +760,7 @@ impl Drop for DevicePipelineGuard {
                 self.cache.pinned_coordinator.shutdown_and_join();
                 self.cache.fill_coordinator.shutdown_and_join();
             }
-            #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
             if let Some(coords) = self.cache.save_coordinators.get() { coords.shutdown_and_join(); }
         }
     }

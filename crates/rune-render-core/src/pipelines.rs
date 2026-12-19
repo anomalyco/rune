@@ -5,7 +5,7 @@ pub mod cache;
 #[doc(hidden)]
 pub mod descriptors;
 pub mod fullscreen;
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 pub mod vulkan_cache;
 
 use super::{

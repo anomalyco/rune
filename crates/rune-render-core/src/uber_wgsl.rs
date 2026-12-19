@@ -463,7 +463,7 @@ pub fn glyph_lcd_atlas() -> &'static str {
 
 /// Build-time digest covering only the Classic and Windfoil uber shaders so the startup-critical
 /// Vulkan uber pipeline cache (`vku-*.bin`) stays small and survives unrelated auxiliary shader edits.
-#[cfg(any(target_os = "android", target_os = "linux", all(test, not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows", all(test, not(target_arch = "wasm32"))))]
 pub fn vulkan_uber_shader_fingerprint() -> String {
     let mut h = rune_core::blake3::Hasher::new();
     #[cfg(not(any(feature = "uber-shaders", test)))]
@@ -479,7 +479,7 @@ pub fn vulkan_uber_shader_fingerprint() -> String {
 
 /// Build-time digest covering Rune's 14 non-uber built-in WGSL shaders so the auxiliary Vulkan
 /// pipeline cache (`vk-*.bin`) rotates automatically when any secondary or effect shader changes.
-#[cfg(any(target_os = "android", target_os = "linux", all(test, not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows", all(test, not(target_arch = "wasm32"))))]
 pub fn vulkan_shader_fingerprint() -> String {
     let mut h = rune_core::blake3::Hasher::new();
     let mut feed = |part: &str| {

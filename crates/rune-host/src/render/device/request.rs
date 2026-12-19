@@ -425,7 +425,7 @@ impl Gpu {
         // Linux Vulkan 1.1+ dmabuf imports for biplanar `NV12` / `P010` video surfaces.
         #[cfg(all(feature = "native-surface", target_os = "linux"))]
         let features = features | rune_gpu::Features::TEXTURE_FORMAT_NV12 | rune_gpu::Features::TEXTURE_FORMAT_P010;
-        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
         let features = features | rune_gpu::Features::PIPELINE_CACHE;
         features
     }
@@ -545,7 +545,7 @@ mod tests {
         );
         assert_eq!(
             optional.contains(rune_gpu::Features::PIPELINE_CACHE),
-            cfg!(any(target_os = "android", target_os = "linux", target_os = "macos")),
+            cfg!(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows")),
         );
 
         // Explicit compositor features pass through alongside Rune's optional defaults.

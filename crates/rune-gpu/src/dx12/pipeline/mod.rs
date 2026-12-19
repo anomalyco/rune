@@ -4,6 +4,7 @@
 #![allow(unsafe_code)]
 
 mod bind_group;
+mod cache;
 mod pso;
 #[cfg(test)]
 mod tests;
@@ -12,6 +13,11 @@ pub(crate) use bind_group::DynamicBufferEntry;
 pub use bind_group::{
     Dx12BindGroup, Dx12BindGroupDescriptor, Dx12BindGroupEntry, Dx12BindGroupLayout,
     Dx12BindingResource, Dx12BufferBinding,
+};
+pub use cache::{
+    CacheHeaderError, DX12_PIPELINE_CACHE_FORMAT_VERSION, DX12_PIPELINE_CACHE_HEADER_LEN,
+    DX12_PIPELINE_CACHE_MAGIC, Dx12PipelineCache, MAX_PIPELINE_CACHE_BYTES, PipelineCacheIdentity,
+    decode_cache_blob, encode_cache_blob,
 };
 pub use pso::{
     DX12_PSO_LOCK, Dx12ComputePipeline, Dx12ComputePipelineDescriptor, Dx12FragmentState,
@@ -59,6 +65,7 @@ pub struct Dx12PipelineLayout {
     pub sampler_heap_root: Option<u32>,
     pub special_constants_root: u32,
     pub bindings: RootSignatureBindings,
+    pub(crate) root_signature_hash: [u8; 32],
 }
 
 fn map_range_type(ty: &types::BindingType) -> Option<D3D12_DESCRIPTOR_RANGE_TYPE> {
@@ -508,6 +515,7 @@ impl Dx12PipelineLayout {
         };
         // SAFETY: `parameters` and pre-sized `ranges` outlive `serialize_root_signature`.
         let blob = unsafe { lib.serialize_root_signature(&root_desc)? };
+        let root_signature_hash = *rune_core::blake3::hash(&blob).as_bytes();
         // SAFETY: `blob` is a freshly serialized valid D3D12 v1.0 root signature.
         let raw: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &blob) }
             .map_err(|e| Dx12Error::from_win("CreateRootSignature", &e))?;
@@ -521,6 +529,7 @@ impl Dx12PipelineLayout {
             sampler_heap_root,
             special_constants_root,
             bindings,
+            root_signature_hash,
         })
     }
 }

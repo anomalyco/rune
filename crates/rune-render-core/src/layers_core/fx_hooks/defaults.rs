@@ -60,6 +60,7 @@ pub const DEFAULT_FX_MAKE_HOOKS: FxMakeHooks = FxMakeHooks {
         target_os = "android",
         target_os = "linux",
         target_os = "macos",
+        target_os = "windows",
         all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")),
     ))]
     fx_shader_sources: || &[],
@@ -583,7 +584,7 @@ fn drop_shader_modules(r: &mut Renderer) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn release_pipeline_cache(r: &mut Renderer) {
-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
     if let Some(cache) = r.pipeline_cache.as_ref().and_then(std::sync::Weak::upgrade) {
         cache.release_disk_cache();
     }

@@ -594,7 +594,8 @@ impl Device {
             multisample: desc.multisample,
             fragment: frag,
         };
-        match self.0.create_render_pipeline(&raw_desc) {
+        let cache = desc.cache.and_then(|c| c.raw.as_deref());
+        match self.0.create_render_pipeline_cached(&raw_desc, cache) {
             Ok(p) => RenderPipeline::new(Some(p), saved_layouts, Some(Dx12Live::new(&self.0.counters.render_pipelines))),
             Err(err) => {
                 resources::report_dx12_error(&self.0.error_hub, &err);
@@ -622,7 +623,8 @@ impl Device {
             entry_point: desc.entry_point.unwrap_or("main"),
             constants: desc.compilation_options.constants,
         };
-        match self.0.create_compute_pipeline(&raw_desc) {
+        let cache = desc.cache.and_then(|c| c.raw.as_deref());
+        match self.0.create_compute_pipeline_cached(&raw_desc, cache) {
             Ok(p) => ComputePipeline::new(Some(p), saved_layouts),
             Err(err) => {
                 resources::report_dx12_error(&self.0.error_hub, &err);
@@ -631,11 +633,24 @@ impl Device {
         }
     }
 
+    /// Creates an `ID3D12PipelineLibrary`-backed pipeline cache.
+    ///
+    /// Invalid, mismatched, or corrupted `desc.data` is rejected via the `RUNEDXC1` header before
+    /// invoking D3D12 (and falls back cleanly to an empty library on any driver mismatch).
+    ///
     /// # Safety
-    /// DX12 does not advertise `Features::PIPELINE_CACHE`; returns an inert stub.
+    /// `desc.data` must either be `None` or bytes previously returned by
+    /// `PipelineCache::get_data`. Unrecognized or corrupt blobs are rejected before reaching D3D12.
     #[must_use]
-    pub unsafe fn create_pipeline_cache(&self, _desc: &PipelineCacheDescriptor<'_>) -> PipelineCache {
-        PipelineCache
+    pub unsafe fn create_pipeline_cache(&self, desc: &PipelineCacheDescriptor<'_>) -> PipelineCache {
+        let (cache, rejected) = self.0.create_pipeline_cache(desc.label, desc.data);
+        if rejected && !desc.fallback {
+            let label = desc.label.unwrap_or("PipelineCache");
+            self.0.error_hub.report_validation(format!(
+                "pipeline cache '{label}' initial data was rejected or unsupported on this DX12 device; falling back to empty cache"
+            ));
+        }
+        PipelineCache { raw: cache.is_valid().then(|| Arc::new(cache)) }
     }
 
     #[must_use]

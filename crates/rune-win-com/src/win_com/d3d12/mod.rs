@@ -1,4 +1,4 @@
-//! Direct3D 12 COM wrappers (24 interfaces), ergonomic methods, and System32 device helper.
+//! Direct3D 12 COM wrappers (25 interfaces), ergonomic methods, and System32 device helper.
 
 #![allow(unsafe_code, non_snake_case, non_camel_case_types, clippy::too_many_arguments)]
 
@@ -27,8 +27,12 @@ use rune_win32::Win32::Security::SECURITY_ATTRIBUTES;
 use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
 
 use crate::win_com::{
-    ComArg, ComResult, D3D_FEATURE_LEVEL, DxWrapper, Guid, HResult, load_system_dll,
+    ComArg, ComPtr, ComResult, D3D_FEATURE_LEVEL, DxWrapper, Guid, HResult, IUnknown,
+    load_system_dll,
 };
+
+pub const D3D12_ERROR_ADAPTER_NOT_FOUND: HResult = HResult(0x887E_0001_u32 as i32);
+pub const D3D12_ERROR_DRIVER_VERSION_MISMATCH: HResult = HResult(0x887E_0002_u32 as i32);
 
 dx_interface!(pub struct ID3D12Object : FreeThreaded, vtbl = ID3D12ObjectVtbl, iid = 0xc4fec28f_7966_4e95_9f94_f431cb56c3b8);
 dx_interface!(pub struct ID3D12DeviceChild : FreeThreaded, vtbl = ID3D12DeviceChildVtbl, iid = 0x905db94b_a00c_4140_9df5_2b64ca9ea357);
@@ -39,6 +43,7 @@ dx_interface!(pub struct ID3D12Resource : FreeThreaded, vtbl = ID3D12ResourceVtb
 dx_interface!(pub struct ID3D12CommandAllocator, vtbl = ID3D12CommandAllocatorVtbl, iid = 0x6102dee4_af59_4b09_b999_b44d73f09b24);
 dx_interface!(pub struct ID3D12Fence : FreeThreaded, vtbl = ID3D12FenceVtbl, iid = 0x0a753dcf_c4d8_4b91_adf6_be5a60d95a76);
 dx_interface!(pub struct ID3D12PipelineState : FreeThreaded, vtbl = ID3D12PipelineStateVtbl, iid = 0x765a30f3_f624_4c6f_a828_ace948622445);
+dx_interface!(pub struct ID3D12PipelineLibrary : FreeThreaded, vtbl = ID3D12PipelineLibraryVtbl, iid = 0xc64226a8_9201_46af_b4cc_53fb9ff7414f);
 dx_interface!(pub struct ID3D12DescriptorHeap : FreeThreaded, vtbl = ID3D12DescriptorHeapVtbl, iid = 0x8efb471d_616c_4f49_90f7_127bb763fa51);
 dx_interface!(pub struct ID3D12QueryHeap : FreeThreaded, vtbl = ID3D12QueryHeapVtbl, iid = 0x0d9658ae_ed45_469e_a61d_970ec583cab4);
 dx_interface!(pub struct ID3D12CommandSignature : FreeThreaded, vtbl = ID3D12CommandSignatureVtbl, iid = 0xc36a797c_ec80_4f0a_8985_a7b2475082d1);
@@ -62,8 +67,34 @@ const _: () = {
 };
 
 impl ID3D12Object {
+    pub unsafe fn SetPrivateDataInterface(&self, guid: &Guid, data: Option<&ComPtr<IUnknown>>) -> ComResult<()> {
+        unsafe { (self.vtbl().SetPrivateDataInterface)(self.as_raw(), guid, data.map_or(ptr::null_mut(), ComPtr::as_raw)) }.ok()
+    }
     pub unsafe fn SetName(&self, name: *const u16) -> ComResult<()> {
         unsafe { (self.vtbl().SetName)(self.as_raw(), name) }.ok()
+    }
+}
+
+impl ID3D12PipelineLibrary {
+    pub unsafe fn StorePipeline(&self, name: *const u16, pipeline: &ID3D12PipelineState) -> ComResult<()> {
+        unsafe { (self.vtbl().StorePipeline)(self.as_raw(), name, pipeline.as_raw()) }.ok()
+    }
+    pub unsafe fn LoadGraphicsPipeline<T: DxWrapper>(&self, name: *const u16, desc: *const D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> ComResult<T> {
+        let mut raw = ptr::null_mut();
+        unsafe { (self.vtbl().LoadGraphicsPipeline)(self.as_raw(), name, desc, &T::IID, &mut raw) }.ok()?;
+        unsafe { T::from_raw_opt(raw) }.ok_or(HResult::E_NOINTERFACE)
+    }
+    pub unsafe fn LoadComputePipeline<T: DxWrapper>(&self, name: *const u16, desc: *const D3D12_COMPUTE_PIPELINE_STATE_DESC) -> ComResult<T> {
+        let mut raw = ptr::null_mut();
+        unsafe { (self.vtbl().LoadComputePipeline)(self.as_raw(), name, desc, &T::IID, &mut raw) }.ok()?;
+        unsafe { T::from_raw_opt(raw) }.ok_or(HResult::E_NOINTERFACE)
+    }
+    pub unsafe fn GetSerializedSize(&self) -> usize {
+        unsafe { (self.vtbl().GetSerializedSize)(self.as_raw()) }
+    }
+    pub unsafe fn Serialize(&self, data: &mut [u8]) -> ComResult<()> {
+        let ptr = if data.is_empty() { ptr::null_mut() } else { data.as_mut_ptr().cast() };
+        unsafe { (self.vtbl().Serialize)(self.as_raw(), ptr, data.len()) }.ok()
     }
 }
 
@@ -291,6 +322,16 @@ impl ID3D12Device {
         let mut luid = LUID { LowPart: 0, HighPart: 0 };
         let _ = unsafe { (self.vtbl().GetAdapterLuid)(self.as_raw(), &mut luid) };
         luid
+    }
+}
+
+impl ID3D12Device1 {
+    pub unsafe fn CreatePipelineLibrary<T: DxWrapper>(&self, blob: &[u8]) -> ComResult<T> {
+        let mut raw = ptr::null_mut();
+        // Pass NULL rather than Rust's dangling non-null empty-slice pointer per D3D12 contract.
+        let data = if blob.is_empty() { ptr::null() } else { blob.as_ptr().cast() };
+        unsafe { (self.vtbl().CreatePipelineLibrary)(self.as_raw(), data, blob.len(), &T::IID, &mut raw) }.ok()?;
+        unsafe { T::from_raw_opt(raw) }.ok_or(HResult::E_NOINTERFACE)
     }
 }
 
