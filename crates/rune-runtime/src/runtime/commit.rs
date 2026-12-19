@@ -222,6 +222,9 @@ macro_rules! measurement {
     #[doc(hidden)] pub record_view_reads: bool,
     /// `Tracked` / `Selector` reads recorded during the last committing root `view()` rebuild.
     #[doc(hidden)] pub view_reads: Option<crate::memo::Reads>,
+    /// Reusable scratch layout engine for non-committing `Measurement` passes (`content_height`,
+    /// `measure_content`), cleared when returned and dropped on trim, rest, hide, or pressure.
+    #[doc(hidden)] pub spare_layout: Option<LayoutEngine>,
 }
 
 impl CommitState {
@@ -279,6 +282,7 @@ impl CommitState {
             panic: Default::default(),
             record_view_reads: false,
             view_reads: None,
+            spare_layout: None,
             #[cfg(debug_assertions)]
             last_commit_clock: f64::NEG_INFINITY,
         }
@@ -400,6 +404,7 @@ impl CommitState {
         self.layout
             .storage_stats()
             .total_retained_bytes
+            .saturating_add(self.spare_layout.as_ref().map_or(0, |s| s.storage_stats().total_retained_bytes))
             .saturating_add(self.apply_scratch.estimated_bytes())
             .saturating_add(self.layout_seen.estimated_bytes())
             .saturating_add(self.a11y_reused.heap_bytes())
@@ -451,6 +456,7 @@ impl CommitState {
 
     fn shrink_tables(&mut self) {
         use crate::runtime::rest::{shrink_map, shrink_set, shrink_vec};
+        self.spare_layout = None;
         self.apply_scratch.rest();
         self.eager_scroll_cull.shrink();
         self.layout_seen.shrink_tables();
@@ -567,51 +573,6 @@ impl CommitState {
     #[inline]
     #[doc(hidden)] pub fn step_feedback(&mut self, event: layout_read::FeedbackEvent) {
         self.feedback = self.feedback.step(event);
-    }
-
-    /// Restores any nodes moved out of `old_nodes` and recycles `measured`'s buffers before a
-    /// commit pass re-measures.
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn discard_measured(
-        &mut self,
-        old_nodes: &mut [Node],
-        spare_nodes: &mut Vec<Node>,
-        scrolls: &mut HashMap<NodeId, ScrollState>,
-        touch_scroll: &mut Option<scroll_touch::TouchScroll>,
-        mut measured: Measured,
-        retained_reason: crate::memo::retained::RetainedFallbackReason,
-    ) {
-        memo_reuse::restore_moved_nodes(old_nodes, &mut measured.nodes, &measured.memo_reused, &mut self.apply_scratch.departing_glides);
-        measured.nodes.clear();
-        *spare_nodes = measured.nodes;
-        if let Some(mut pending) = measured.memo_flattened {
-            pending.clear();
-            self.memo_reuse.pending_scratch = pending;
-        }
-        measured.memo_reused.clear();
-        self.memo_reuse.reused_scratch = measured.memo_reused;
-        self.memo_reuse.sync_tables_gauge();
-        if let Some(checkpoint) = measured.virtual_splice_rollback.take() {
-            checkpoint.rollback(
-                &mut self.virtuals,
-                &mut self.recent_virtuals,
-                &mut self.virtual_items,
-                scrolls,
-                touch_scroll,
-                &mut self.resize_proportions,
-                &mut self.virtual_inputs,
-                &mut self.virtual_culled,
-            );
-        }
-        self.recent_virtuals.rollback_probes(&mut self.virtuals);
-        self.virtual_items.clear_staged();
-        self.retained.clear_staged();
-        if measured.kind == relayout::CommitKind::Retained {
-            self.retained.note_fallback(retained_reason);
-        }
-        if measured.owns_layout {
-            self.layout = measured.layout;
-        }
     }
 }
 

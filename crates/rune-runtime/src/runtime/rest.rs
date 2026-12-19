@@ -446,6 +446,9 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn on_memory_pressure(&mut self, critical: bool, unseen: bool) {
         if critical || unseen {
             self.text.flush_retired_paragraphs();
+            if self.commit.spare_layout.take().is_some() {
+                self.commit.sync_layout_gauge();
+            }
         }
         if rune_core::render_used::image_used() {
             if !unseen { self.classify_settled_image_visibility(); }

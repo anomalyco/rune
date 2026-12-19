@@ -163,7 +163,7 @@ impl RuntimeCore {
             layout_seen, layout_reads: Vec::new(), a11y_active,
             a11y_view: (full && committing).then_some(&mut self.commit.reuse.a11y_view), view_reads: (full && committing && self.commit.record_view_reads).then_some(&mut self.commit.view_reads),
             nodes: &mut self.tree.nodes, committing, spare_nodes: &mut self.tree.spare_nodes,
-            layout: &mut self.commit.layout, node_index: &mut self.tree.node_index,
+            layout: &mut self.commit.layout, spare_layout: &mut self.commit.spare_layout, node_index: &mut self.tree.node_index,
             path_ids: &mut self.tree.path_ids, tables: &mut self.tree.tables, memo: &mut self.commit.memo,
             memo_reuse: &mut self.commit.memo_reuse,
             next_id: &mut self.tree.next_id, scrolls: &mut self.scroll.scrolls, scroll_requests: &self.scroll.requests,
@@ -420,9 +420,7 @@ impl Measurement<'_> {
         reused.clear();
         self.memo_reuse.pending_scratch = pending;
         self.memo_reuse.reused_scratch = reused;
-        if self.committing {
-            *self.layout = taffy;
-        }
+        self.return_layout(taffy);
     }
 
     /// Builds the app's custom panic fallback view (falling back to Rune's built-in recovery
@@ -648,11 +646,7 @@ impl Measurement<'_> {
             self.layout_reads = cx.layout_reads.take();
             for read in replayed.layout { layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at); }
 
-            let mut taffy = if self.committing {
-                std::mem::replace(self.layout, LayoutEngine::with_capacity(0))
-            } else {
-                LayoutEngine::with_capacity(self.nodes.len().max(32))
-            };
+            let mut taffy = self.take_or_alloc_layout();
             taffy.begin_commit();
             let mut nodes = std::mem::take(self.spare_nodes);
             nodes.clear();

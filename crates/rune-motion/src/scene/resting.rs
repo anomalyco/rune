@@ -185,6 +185,8 @@ pub(super) struct RestingStore {
     pub(super) promoted_active: VecDeque<(u32, present::BfsKey, usize, bool)>,
     /// Reusable active-parent slot buffer for `seed_marked_resting_bfs`.
     pub(super) touched_active_parents: Vec<u32>,
+    /// Reusable BFS queue for `promote_and_present_resting_subtree`.
+    pub(super) promote_work: VecDeque<promote::PromoteWorkItem>,
     pub(super) live: usize,
     /// Non-zero epoch stamped on newly inserted resting nodes; bumped in O(1) on `frame()` /
     /// `present()` whenever `has_unpresented` is set.
@@ -211,6 +213,7 @@ impl RestingStore {
             active_seeds: Vec::new(),
             promoted_active: VecDeque::new(),
             touched_active_parents: Vec::new(),
+            promote_work: VecDeque::new(),
             live: 0,
             current_epoch: 1,
             has_unpresented: false,
@@ -293,29 +296,6 @@ impl RestingStore {
         }
     }
 
-    /// Releases transient BFS and cascade scratch buffers back to zero capacity on compact/rest.
-    pub(super) fn trim_scratch(&mut self) {
-        if self.cascaded_active_marks.capacity() > 0 {
-            self.cascaded_active_marks = Vec::new();
-            self.cascaded_active_gen = 0;
-        }
-        if self.bfs_queue.capacity() > 0 {
-            self.bfs_queue = VecDeque::new();
-        }
-        if self.pending_roots.capacity() > 0 {
-            self.pending_roots = Vec::new();
-        }
-        if self.active_seeds.capacity() > 0 {
-            self.active_seeds = Vec::new();
-        }
-        if self.promoted_active.capacity() > 0 {
-            self.promoted_active = VecDeque::new();
-        }
-        if self.touched_active_parents.capacity() > 0 {
-            self.touched_active_parents = Vec::new();
-        }
-    }
-
     pub(super) fn estimated_bytes(&self) -> usize {
         self.nodes
             .capacity()
@@ -354,6 +334,11 @@ impl RestingStore {
                     .saturating_mul(size_of::<(u32, present::BfsKey, usize, bool)>()),
             )
             .saturating_add(self.touched_active_parents.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(
+                self.promote_work
+                    .capacity()
+                    .saturating_mul(size_of::<promote::PromoteWorkItem>()),
+            )
     }
 }
 

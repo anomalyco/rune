@@ -145,6 +145,12 @@ impl CacheOverflowPool {
     }
 
     #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.free.clear();
+    }
+
+    #[inline]
     pub(crate) fn clear_and_release(&mut self) {
         self.entries = Vec::new();
         self.free = Vec::new();
