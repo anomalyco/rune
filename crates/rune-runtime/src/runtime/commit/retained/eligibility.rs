@@ -244,6 +244,94 @@ fn el_splice_blocker_inner(
     key_diagnostics.record_duplicates(duplicates);
 }
 
+/// Whether `n` is a plain, in-flow, keyed leaf candidate whose adjacent siblings may be moved
+/// together as one `same_path`, `moved` [`memo_reuse::ReusedSpan`] during an isolated retained
+/// splice (matching `plain_reuse`'s grouping invariants).
+#[inline]
+fn is_coalesceable_keyed_leaf(n: &Node) -> bool {
+    n.in_flow()
+        && !n.is_moved_stub()
+        && !n.has_table_overflow()
+        && n.id != NodeId(0)
+        && n.key.is_some()
+        && n.cold.get().is_none()
+        && n.handlers.is_empty()
+        && n.flow() == crate::el::Flow::Ltr
+        && n.in_row() == RowLayout::Free
+        && !n.virtual_list()
+        && !n.virtual_items()
+        && !n.virtual_mount()
+        && !n.hidden()
+        && !n.in_secure()
+        && !n.deferred_offscreen()
+        && !n.ime_cursor()
+        && !n.directed()
+        && !n.streaming()
+        && !n.whole()
+        && n.pin() == crate::el::Pin::Flowing
+        && !n.collapsing()
+        && !n.width_leads()
+        && !n.animated_changes()
+        && !n.selection_group()
+        && n.vis_flags == crate::el::VisualFlags::default()
+}
+
+/// Extends a single-node leaf at `old_idx` (whose parent is `old_parent`) into a maximal
+/// contiguous run of plain, in-flow, keyed leaf siblings strictly before `limit` that share
+/// `old_parent`, stopping at spine ancestors, unkeyed or out-of-flow nodes, handlers, cold
+/// metadata, nested subtrees, and unsupported parents via `plain_reuse`'s parent predicates.
+///
+/// Callers should check `old_nodes[old_idx].in_flow()` before calling so out-of-flow sibling runs
+/// skip the helper. Caller guarantees `old_idx < limit <= old_nodes.len()`, `!on_spine[old_idx]`,
+/// `old_nodes[old_idx]` is a leaf with `parent() == Some(old_parent)`, and no dirty `SplicePlan`
+/// lies in `old_idx..limit`.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn extend_coalesceable_keyed_leaf_run(
+    old_nodes: &[Node],
+    nodes: &[Node],
+    old_to_new: &[u32],
+    on_spine: &[bool],
+    taffy: &LayoutEngine,
+    old_idx: usize,
+    old_parent: usize,
+    limit: usize,
+) -> usize {
+    let mut end = old_idx + 1;
+    if end >= limit || old_parent >= old_idx {
+        return end;
+    }
+    let Some(&new_parent) = old_to_new.get(old_parent) else {
+        return end;
+    };
+    if new_parent == u32::MAX {
+        return end;
+    }
+    let Some(parent_node) = nodes.get(new_parent as usize) else {
+        return end;
+    };
+    if !flatten::plain_reuse::is_plain_reuse_parent(parent_node)
+        || !flatten::plain_reuse::can_coalesce_keyed_parent(parent_node, taffy)
+        || !is_coalesceable_keyed_leaf(&old_nodes[old_idx])
+    {
+        return end;
+    }
+    let old_len = old_nodes.len();
+    while end < limit {
+        if on_spine[end] {
+            break;
+        }
+        let cand = &old_nodes[end];
+        if cand.parent() != Some(old_parent) || !is_coalesceable_keyed_leaf(cand) {
+            break;
+        }
+        if end + 1 < old_len && old_nodes[end + 1].parent().is_some_and(|p| p >= end) {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
 /// Moves `range` out of `old_nodes` into `nodes`, cloning only `input.is_some()` slots so
 /// `sync_requested_focus`, IME composition, and `apply` keep access to the prior commit's
 /// `old.input` (matching `memo_reuse::reuse_flattened_slice`). Preserves `local`, `target`, and
