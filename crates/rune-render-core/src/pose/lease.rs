@@ -130,18 +130,18 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
-        let (layout, globals, sampler) = (&self.bind_layout, &self.globals, &self.image_sampler);
+        let (layout, globals, spatial, sampler) = (&self.bind_layout, &self.globals, &self.spatial_buf, &self.image_sampler);
         let outlines = self.uber.outlines();
         let make_pose_bind =
             |atlas: &rune_gpu::Texture, image: &rune_gpu::Texture, is_image: bool, mip: u32| {
                 let target = Some(&projection_buf);
                 if is_image {
                     Self::image_bind_group_mip(
-                        device, layout, globals, outlines, atlas, image, sampler, target, mip,
+                        device, layout, globals, spatial, outlines, atlas, image, sampler, target, mip,
                     )
                 } else {
                     Self::bind_group(
-                        device, layout, globals, outlines, atlas, image, sampler, target,
+                        device, layout, globals, spatial, outlines, atlas, image, sampler, target,
                     )
                 }
             };

@@ -404,7 +404,7 @@ impl LayersPrepareFxExt for crate::Renderer {
             } else {
                 &self.globals
             };
-            let (composite, composite_mip0) = super::filter::composite_bind_groups(device, &self.bind_layout, globals_buf, self.uber.outlines(), &self.atlas, &t.texture, &self.image_sampler, fx.mip_sampler.as_ref(), parent_proj);
+            let (composite, composite_mip0) = super::filter::composite_bind_groups(device, &self.bind_layout, globals_buf, &self.spatial_buf, self.uber.outlines(), &self.atlas, &t.texture, &self.image_sampler, fx.mip_sampler.as_ref(), parent_proj);
             let t = fx.targets[index].as_mut().unwrap();
             t.composite = composite;
             t.composite_mip0 = composite_mip0;

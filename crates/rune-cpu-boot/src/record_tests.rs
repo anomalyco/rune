@@ -8,7 +8,7 @@ use super::{
     MAX_IMAGE_DIM, MAX_IMAGE_PAGES, MAX_INSTANCES, Recording, charge_budget, checked_frame_bytes,
     checked_image_bytes, encode, glyph_page_bytes, try_copy_instances, try_vec_with_capacity,
 };
-use rune_paint::{Instance, KIND_RECT, NO_CLIP};
+use rune_paint::{Instance, KIND_RECT, NO_CLIP, SpatialNode};
 
 fn push_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
@@ -90,6 +90,7 @@ fn round_trip_preserves_valid_playback_and_inactive_image_gaps() {
         cpu_effects: false,
         degraded: false,
         dither: false,
+        spatial_nodes: &[SpatialNode::IDENTITY],
     };
 
     let encoded = encode(&scene);
@@ -372,6 +373,7 @@ fn encode_handles_extreme_image_width_without_overflow_and_decode_rejects_it() {
         cpu_effects: false,
         degraded: false,
         dither: false,
+        spatial_nodes: &[SpatialNode::IDENTITY],
     };
     let encoded = encode(&scene);
     assert!(Recording::decode(&encoded).is_none());

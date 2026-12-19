@@ -363,6 +363,7 @@ pub(super) fn base_bind_group(
     device: &rune_gpu::Device,
     layout: &rune_gpu::BindGroupLayout,
     globals: &rune_gpu::Buffer,
+    spatial: &rune_gpu::Buffer,
     outlines: Option<&rune_gpu::Texture>,
     atlas: &rune_gpu::Texture,
     stand_in: &rune_gpu::Texture,
@@ -372,7 +373,7 @@ pub(super) fn base_bind_group(
     debug_assert_ne!(stand_in.format(), rune_gpu::TextureFormat::R8Unorm, "layer base bind group must bind stand_in, not the R8 glyph atlas");
     #[cfg(all(test, not(target_arch = "wasm32")))]
     tests::record_base_bind(atlas, stand_in);
-    slab::bind_group(device, layout, globals, outlines, atlas, stand_in, image_sampler, target)
+    slab::bind_group(device, layout, globals, spatial, outlines, atlas, stand_in, image_sampler, target)
 }
 
 /// Binds `t` to the frame's atlas, stand-in image, and outline texture, and to `generation`: its
@@ -383,6 +384,7 @@ pub fn rebind_target(
     device: &rune_gpu::Device,
     layout: &rune_gpu::BindGroupLayout,
     globals: &rune_gpu::Buffer,
+    spatial: &rune_gpu::Buffer,
     outlines: Option<&rune_gpu::Texture>,
     atlas: &rune_gpu::Texture,
     stand_in: &rune_gpu::Texture,
@@ -394,13 +396,13 @@ pub fn rebind_target(
     slab_gen: u64,
 ) {
     t.base = base_bind_group(
-        device, layout, globals, outlines, atlas, stand_in, image_sampler,
+        device, layout, globals, spatial, outlines, atlas, stand_in, image_sampler,
         slabs.projection_binding(t.slab_slot.index()),
     );
     // Rebuild `composite` against the current `atlas`/`outlines` so old texture views are
     // dropped immediately, and mark `composite_parent = Some((0, 0))` so parented composites rebind.
     let (composite, composite_mip0) = super::filter::composite_bind_groups(
-        device, layout, globals, outlines, atlas, &t.texture, image_sampler, mip_sampler, None,
+        device, layout, globals, spatial, outlines, atlas, &t.texture, image_sampler, mip_sampler, None,
     );
     t.composite = composite;
     t.composite_mip0 = composite_mip0;

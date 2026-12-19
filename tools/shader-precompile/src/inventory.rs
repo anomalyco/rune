@@ -65,9 +65,9 @@ impl Bucket {
 pub enum DxbcLayoutKind {
     /// Shader's own declared bindings match its runtime `PipelineLayout` 1-to-1.
     ShaderDeclared,
-    /// Group 0 is `metallib::uber_bind_entries()` (`0:U, 1:T, 2:T, 3:U, 4:S, 6:T`).
+    /// Group 0 is `metallib::uber_bind_entries()` (`0:U, 1:T, 2:T, 3:U, 4:S, 6:T, 7:U`).
     ClassicUber,
-    /// Group 0 is `variant::windfoil_bind_entries()` (`0:U, 1:T, 2:T, 3:U, 4:S, 5:T, 6:T`),
+    /// Group 0 is `variant::windfoil_bind_entries()` (`0:U, 1:T, 2:T, 3:U, 4:S, 5:T, 6:T, 7:U`),
     /// combined with any group >= 1 bindings declared in the shader (or extra dynamic UBO).
     WindfoilGroup0,
     /// `backdrop_blur.wgsl` group 0: `0:T, 1:T, 2:S, 3:U(dyn)`.

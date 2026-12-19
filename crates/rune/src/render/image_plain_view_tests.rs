@@ -118,7 +118,7 @@ fn install_image_fast_pipeline(
 #[test]
 fn bind_group_layout_includes_plain_image_binding_6() {
     let classic = metallib::uber_bind_entries();
-    assert_eq!(classic.len(), 6);
+    assert_eq!(classic.len(), 7);
     let plain_classic = classic
         .iter()
         .find(|e| e.binding == 6)
@@ -133,10 +133,25 @@ fn bind_group_layout_includes_plain_image_binding_6() {
         }
     );
 
+    let spatial_classic = classic
+        .iter()
+        .find(|e| e.binding == 7)
+        .expect("classic uber bind layout must expose binding 7 (spatial)");
+    assert_eq!(spatial_classic.visibility, rune_gpu::ShaderStages::VERTEX_FRAGMENT);
+    assert_eq!(
+        spatial_classic.ty,
+        rune_gpu::BindingType::Buffer {
+            ty: rune_gpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: std::num::NonZeroU64::new(rune_paint::SPATIAL_TABLE_BYTES as u64),
+        }
+    );
+
     let windfoil = variant::windfoil_bind_entries();
-    assert_eq!(windfoil.len(), 7);
+    assert_eq!(windfoil.len(), 8);
     assert!(windfoil.iter().any(|e| e.binding == 5));
     assert!(windfoil.iter().any(|e| e.binding == 6 && e.ty == plain_classic.ty));
+    assert!(windfoil.iter().any(|e| e.binding == 7 && e.ty == spatial_classic.ty));
 }
 
 #[test]

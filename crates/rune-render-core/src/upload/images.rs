@@ -272,7 +272,7 @@ impl Renderer {
                     crate::upload::worker::note_gpu_copy();
                     force_full = false;
                 }
-                let bind = Self::image_bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, None);
+                let bind = Self::image_bind_group(device, &self.bind_layout, &self.globals, &self.spatial_buf, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, None);
                 self.images[index] = Some((super::ImageSlotTexture::Owned(texture.into()), bind));
                 images.retire_all_page_frees(index);
                 self.uploads.block_images.mip_levels[index] = 0;

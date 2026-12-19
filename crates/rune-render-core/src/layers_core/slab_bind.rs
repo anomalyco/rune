@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::{Globals, Instance};
+use crate::{Globals, Instance, SPATIAL_TABLE_BYTES};
 
 /// Byte size of one isolated layer's `vec4<f32>` projection uniform (`[x, y, w, h]`).
 pub const PROJ_BYTES: u64 = 16;
@@ -39,6 +39,7 @@ pub fn bind_group(
     device: &rune_gpu::Device,
     layout: &rune_gpu::BindGroupLayout,
     globals: &rune_gpu::Buffer,
+    spatial: &rune_gpu::Buffer,
     outlines: Option<&rune_gpu::Texture>,
     atlas: &rune_gpu::Texture,
     images: &rune_gpu::Texture,
@@ -49,6 +50,7 @@ pub fn bind_group(
         device,
         layout,
         globals,
+        spatial,
         outlines,
         atlas,
         images,
@@ -68,6 +70,7 @@ pub fn bind_group_all_mips(
     device: &rune_gpu::Device,
     layout: &rune_gpu::BindGroupLayout,
     globals: &rune_gpu::Buffer,
+    spatial: &rune_gpu::Buffer,
     outlines: Option<&rune_gpu::Texture>,
     atlas: &rune_gpu::Texture,
     images: &rune_gpu::Texture,
@@ -78,6 +81,7 @@ pub fn bind_group_all_mips(
         device,
         layout,
         globals,
+        spatial,
         outlines,
         atlas,
         images,
@@ -98,6 +102,7 @@ pub fn image_bind_group_mip(
     device: &rune_gpu::Device,
     layout: &rune_gpu::BindGroupLayout,
     globals: &rune_gpu::Buffer,
+    spatial: &rune_gpu::Buffer,
     outlines: Option<&rune_gpu::Texture>,
     atlas: &rune_gpu::Texture,
     images: &rune_gpu::Texture,
@@ -109,6 +114,7 @@ pub fn image_bind_group_mip(
         device,
         layout,
         globals,
+        spatial,
         outlines,
         atlas,
         images,
@@ -125,6 +131,7 @@ fn bind_group_inner(
     device: &rune_gpu::Device,
     layout: &rune_gpu::BindGroupLayout,
     globals: &rune_gpu::Buffer,
+    spatial: &rune_gpu::Buffer,
     outlines: Option<&rune_gpu::Texture>,
     atlas: &rune_gpu::Texture,
     images: &rune_gpu::Texture,
@@ -139,6 +146,7 @@ fn bind_group_inner(
     let image_plain =
         crate::pipelines::descriptors::plain_image_view_mip(device, images, alias_plain, mip);
     let outline_view = outlines.map(|t| t.create_view(&Default::default()));
+    debug_assert!(spatial.size() >= SPATIAL_TABLE_BYTES as u64);
     let (buffer, offset) = target.unwrap_or_else(|| {
         debug_assert!(globals.size() >= std::mem::size_of::<Globals>() as u64 + PROJ_BYTES);
         (globals, globals.size() - PROJ_BYTES)
@@ -173,13 +181,21 @@ fn bind_group_inner(
             resource: rune_gpu::BindingResource::TextureView(&image_plain),
         },
         rune_gpu::BindGroupEntry {
+            binding: 7,
+            resource: rune_gpu::BindingResource::Buffer(rune_gpu::BufferBinding {
+                buffer: spatial,
+                offset: 0,
+                size: std::num::NonZeroU64::new(SPATIAL_TABLE_BYTES as u64),
+            }),
+        },
+        rune_gpu::BindGroupEntry {
             binding: 5,
             resource: rune_gpu::BindingResource::TextureView(
                 outline_view.as_ref().unwrap_or(&atlas_view),
             ),
         },
     ];
-    let count = if outline_view.is_some() { 7 } else { 6 };
+    let count = if outline_view.is_some() { 8 } else { 7 };
     device.create_bind_group(&rune_gpu::BindGroupDescriptor {
         label: None,
         layout,

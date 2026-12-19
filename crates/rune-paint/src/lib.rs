@@ -7,8 +7,8 @@
 
 // Deny `unsafe_code` at the crate root; every pure submodule carries `#![forbid(unsafe_code)]`.
 // The sole `#[allow(unsafe_code)]` sites in this crate are the field-sum-verified `Pod`/`Zeroable`
-// implementations on `Globals` and `Instance` in `instance.rs` and on `BackdropCompositeUniform`
-// below.
+// implementations on `Globals` and `Instance` in `instance.rs`, `SpatialNode` in `spatial.rs`
+// (via `impl_pod_zeroable!`), and `BackdropCompositeUniform` below.
 #![deny(unsafe_code)]
 
 pub mod atlas;
@@ -25,6 +25,7 @@ pub mod needs_gpu;
 mod place;
 pub mod shader_consts;
 pub mod shader_spec;
+mod spatial;
 pub mod subtree_capture;
 
 pub use atlas::{
@@ -73,6 +74,11 @@ pub use rune_core::{Blend, BlendMode, Color};
 pub use shader_spec::{
     ELEMENT_SHADER_PRELUDE_WGSL, MAX_MASK_STOPS, MAX_MOTION_BLUR_RADIUS, MAX_SHADER_TEXTURES,
     MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderStatus,
+};
+pub use spatial::{
+    MAX_SPATIAL_NODES, SPATIAL_FLAG_EXEMPT_FADE, SPATIAL_FLAG_FRAC_CLIP, SPATIAL_FLAG_FRAC_OFFSET,
+    SPATIAL_FLAG_HAS_FADE, SPATIAL_FLAG_HAS_OPACITY, SPATIAL_FLAG_HAS_ROUND_CLIP,
+    SPATIAL_TABLE_BYTES, SpatialNode,
 };
 pub use subtree_capture::{
     CACHE_TILE_SIZE, ElementShaderDraw, ElementShaderTexture, LAYER_SHADER_PARAM, LCD_MEAN_EPSILON,

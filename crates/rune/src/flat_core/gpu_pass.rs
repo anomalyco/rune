@@ -3,7 +3,7 @@
 //!
 //! Resolves both shaders from `rune-gpu`'s always-linked flat-core archives via `"b3:<64-hex>"`
 //! sentinels without registering the lazy uber or effects shader libraries, sharing the exact
-//! 7-entry `WindfoilGroup0` group-0 layout so precompiled DXBC/SPIR-V/MSL bindings match.
+//! 8-entry `WindfoilGroup0` group-0 layout so precompiled DXBC/SPIR-V/MSL bindings match.
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod imp {
@@ -15,7 +15,7 @@ mod imp {
     use std::task::{Context, Poll, Waker};
 
     use rune_gpu::{self as g, BufferUsages as BU, ShaderStages as SS, TextureFormat as TF};
-    use rune_paint::{Globals, Instance};
+    use rune_paint::{Globals, Instance, SPATIAL_TABLE_BYTES, SpatialNode};
     use rune_window::window::Window;
 
     use super::super::layout_text::{
@@ -27,8 +27,8 @@ mod imp {
     const GLYPH_COMPACT_UNFADED_SENTINEL: &str =
         "b3:974b1b252772c7c72398eb3559b45e686163064b178cfa2768a913a261224f00";
     const STYLE_BLOCK_BYTES: u64 = 4096;
-    /// Uniform buffers required by `glyph_compact_unfaded` (`g`, `projection`, and `style_block`).
-    const MIN_UNIFORM_BUFFERS_PER_STAGE: u32 = 3;
+    /// Uniform buffers required by `glyph_compact_unfaded` (`g`, `projection`, `spatial`, and `style_block`).
+    const MIN_UNIFORM_BUFFERS_PER_STAGE: u32 = 4;
     const RECT_ATTRS: [g::VertexAttribute; 8] = g::vertex_attr_array![
         0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4,
         4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Uint32x4,
@@ -76,6 +76,7 @@ mod imp {
         device: g::Device,
         queue: g::Queue,
         globals_buf: g::Buffer,
+        spatial_buf: g::Buffer,
         proj_offset: u64,
         last_viewport_bits: Option<[u32; 2]>,
         atlas: g::Texture,
@@ -138,6 +139,7 @@ mod imp {
             let style_stride = STYLE_BLOCK_BYTES.next_multiple_of(align);
             let globals_buf = mk_buf(&device, proj_offset + 16, BU::UNIFORM);
             queue.write_buffer(&globals_buf, proj_offset, &[0u8; 16]);
+            let spatial_buf = mk_spatial_buf(&device);
 
             let atlas_rows = rows.max(1);
             let atlas = mk_tex(&device, TF::R8Unorm, ATLAS_W, atlas_rows);
@@ -155,6 +157,7 @@ mod imp {
                 &group0_bgl,
                 &globals_buf,
                 proj_offset,
+                &spatial_buf,
                 &atlas,
                 &dummy_rgba,
                 &dummy_uint,
@@ -191,6 +194,7 @@ mod imp {
                 device,
                 queue,
                 globals_buf,
+                spatial_buf,
                 proj_offset,
                 last_viewport_bits: None,
                 atlas,
@@ -238,6 +242,7 @@ mod imp {
                 &self.group0_bgl,
                 &self.globals_buf,
                 self.proj_offset,
+                &self.spatial_buf,
                 &self.atlas,
                 &self.dummy_rgba,
                 &self.dummy_uint,
@@ -428,7 +433,7 @@ mod imp {
     }
 
     /// Mirrors `rune-render`'s `supports_compact_glyphs` guard (rejecting pre-27 / Haswell Intel
-    /// DX12 drivers and adapters lacking the 2-group, 3-uniform, `4 KiB` dynamic style limits).
+    /// DX12 drivers and adapters lacking the 2-group, 4-uniform, `4 KiB` dynamic style limits).
     fn supports_compact_glyphs(info: &g::AdapterInfo, limits: &g::Limits) -> bool {
         !g::present_policy::dx12_disables_compact_glyphs(info)
             && limits.max_bind_groups >= 2
@@ -486,11 +491,33 @@ mod imp {
         })
     }
 
+    fn mk_spatial_buf(dev: &g::Device) -> g::Buffer {
+        let buf = dev.create_buffer(&g::BufferDescriptor {
+            label: None,
+            size: SPATIAL_TABLE_BYTES as u64,
+            usage: BU::UNIFORM | BU::COPY_DST,
+            mapped_at_creation: true,
+        });
+        if let Ok(mut range) = buf.slice(..).get_mapped_range_mut() {
+            range.slice(..).fill(0);
+            range
+                .slice(0..size_of::<SpatialNode>())
+                .copy_from_slice(bytemuck::bytes_of(&SpatialNode::IDENTITY));
+        }
+        buf.unmap();
+        buf
+    }
+
     fn mk_group0_bgl(dev: &g::Device) -> g::BindGroupLayout {
         let u = g::BindingType::Buffer {
             ty: g::BufferBindingType::Uniform,
             has_dynamic_offset: false,
             min_binding_size: None,
+        };
+        let spatial = g::BindingType::Buffer {
+            ty: g::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: NonZeroU64::new(SPATIAL_TABLE_BYTES as u64),
         };
         let t = |sample_type| g::BindingType::Texture {
             sample_type,
@@ -517,6 +544,7 @@ mod imp {
             e(4, SS::FRAGMENT, smp),
             e(5, SS::FRAGMENT, t(g::TextureSampleType::Uint)),
             e(6, SS::FRAGMENT, flt),
+            e(7, SS::VERTEX_FRAGMENT, spatial),
         ];
         dev.create_bind_group_layout(&g::BindGroupLayoutDescriptor {
             label: None,
@@ -530,6 +558,7 @@ mod imp {
         layout: &g::BindGroupLayout,
         globals: &g::Buffer,
         proj_off: u64,
+        spatial: &g::Buffer,
         atlas: &g::Texture,
         rgba: &g::Texture,
         uint: &g::Texture,
@@ -553,6 +582,14 @@ mod imp {
             b(4, g::BindingResource::Sampler(smp)),
             tv(5, &uv),
             tv(6, &rv),
+            b(
+                7,
+                g::BindingResource::Buffer(g::BufferBinding {
+                    buffer: spatial,
+                    offset: 0,
+                    size: NonZeroU64::new(SPATIAL_TABLE_BYTES as u64),
+                }),
+            ),
         ];
         dev.create_bind_group(&g::BindGroupDescriptor {
             label: None,
