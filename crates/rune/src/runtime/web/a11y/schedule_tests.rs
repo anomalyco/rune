@@ -885,19 +885,37 @@ fn host_live_region_spoken_text_change_flushes_at_zero_ms_during_spatial_motion(
         let mut root = crate::col().size(320.0, 200.0)
             .child(crate::text("Sliding").key("slider").w(80.0).h(20.0).looping(rune_motion::LoopSpec::slide(1.0, [0.0, 0.0], [1.0, 0.0])))
             .child(crate::text("0").key("tick").live_text(&s.unrelated))
-            .child(crate::col().key("live").live_region(crate::LiveRegion::Polite).size(200.0, 24.0).child(crate::text("idle").key("st").live_text(&s.status)));
+            .child(crate::col().key("live").live_region(crate::LiveRegion::Polite).size(200.0, 24.0).child(crate::text("").key("st").live_text(&s.status)));
         if let Some(msg) = s.alert {
             root = root.child(crate::text(msg).key("alert").role("alert").size(200.0, 24.0));
         }
         root
     }
 
-    let (status, unrelated) = (crate::LiveText::new("idle"), crate::LiveText::new("0"));
+    // Empty live region during initial spatial motion stays deferred with synced_build_id=None.
+    let (status, unrelated) = (crate::LiveText::new(""), crate::LiveText::new("0"));
     let t0 = crate::time::now();
     let rt = Runtime::new(State { status: status.clone(), alert: None, unrelated: unrelated.clone() }, view, (320.0, 200.0), Env::new(false, 1.0));
     let mut host = HostHarness::new(rt, t0);
     host.step_frame(Duration::ZERO);
-    host.consumer_demand();
+    assert!(host.mirror.patch.synced_build_id().is_none());
+    assert!(host.flushes.is_empty());
+    assert!(!matches!(host.state, ScheduleState::UrgentPending { .. }));
+
+    // Early live-region text while initial build is still unsynced flushes at 0 ms without demand.
+    status.set("Saved");
+    host.rt.frame(1.0 / 60.0);
+    host.now += Duration::from_millis(16);
+    let ev_early = host.rt.core().web_a11y_frame_event(&mut host.mirror, host.now, false);
+    assert!(matches!(ev_early, ScheduleEvent::Frame { dirty: true, motion: true, urgent_live: true, .. }), "{ev_early:?}");
+    let eff = effects(&mut host.seq, &mut host.state, ev_early);
+    assert!(matches!(eff.as_slice(), [ScheduleEffect::ScheduleSettle { delay: Duration::ZERO, .. }]), "{eff:?}");
+    host.apply_effects(eff, host.now, true);
+    assert_eq!(host.raf_flushes, 0);
+    host.advance_timers_to(host.now);
+    assert_eq!(host.flushes.len(), 1);
+    assert!(host.flushes[0].1.contains("Saved"), "expected live text in flush: {}", host.flushes[0].1);
+    assert!(host.mirror.patch.synced_build_id().is_some());
     host.flushes.clear();
 
     // Unrelated text update during spatial motion stays non-urgent and deferred.
@@ -910,20 +928,19 @@ fn host_live_region_spoken_text_change_flushes_at_zero_ms_during_spatial_motion(
     host.apply_effects(eff, host.now, true);
     assert!(host.flushes.is_empty());
 
-    // LiveText change inside El::live_region sets urgent_live=true and flushes at 0 ms off rAF.
-    status.set("Saved");
+    // Subsequent LiveText change inside El::live_region sets urgent_live=true and flushes at 0 ms.
+    status.set("Done");
     host.rt.frame(1.0 / 60.0);
     host.now += Duration::from_millis(16);
     let ev_live = host.rt.core().web_a11y_frame_event(&mut host.mirror, host.now, false);
     assert!(matches!(ev_live, ScheduleEvent::Frame { dirty: true, motion: true, urgent_live: true, .. }), "{ev_live:?}");
     let eff = effects(&mut host.seq, &mut host.state, ev_live);
-    assert_eq!(eff.len(), 1);
-    assert!(matches!(eff[0], ScheduleEffect::ScheduleSettle { delay: Duration::ZERO, .. }), "{eff:?}");
+    assert!(matches!(eff.as_slice(), [ScheduleEffect::ScheduleSettle { delay: Duration::ZERO, .. }]), "{eff:?}");
     host.apply_effects(eff, host.now, true);
     assert_eq!(host.raf_flushes, 0);
     host.advance_timers_to(host.now);
     assert_eq!(host.flushes.len(), 1);
-    assert!(host.flushes[0].1.contains("Saved"), "expected live text in flush: {}", host.flushes[0].1);
+    assert!(host.flushes[0].1.contains("Done"), "expected live text in flush: {}", host.flushes[0].1);
     host.flushes.clear();
 
     // Newly mounted role("alert") during cooldown + spatial motion also sets urgent_live=true.
@@ -932,4 +949,13 @@ fn host_live_region_spoken_text_change_flushes_at_zero_ms_during_spatial_motion(
     host.now += Duration::from_millis(16);
     let ev_alert = host.rt.core().web_a11y_frame_event(&mut host.mirror, host.now, false);
     assert!(matches!(ev_alert, ScheduleEvent::Frame { dirty: true, motion: true, urgent_live: true, .. }), "{ev_alert:?}");
+
+    // Initial-frame non-empty role("alert") during spatial motion also fires urgent_live at 0 ms.
+    let rt_boot = Runtime::new(State { status: crate::LiveText::new(""), alert: Some("Boot error"), unrelated: crate::LiveText::new("0") }, view, (320.0, 200.0), Env::new(false, 1.0));
+    let mut boot = HostHarness::new(rt_boot, t0);
+    boot.step_frame(Duration::ZERO);
+    assert_eq!(boot.raf_flushes, 0);
+    boot.advance_timers_to(t0);
+    assert_eq!(boot.flushes.len(), 1);
+    assert!(boot.flushes[0].1.contains("Boot error"), "expected initial alert in flush: {}", boot.flushes[0].1);
 }

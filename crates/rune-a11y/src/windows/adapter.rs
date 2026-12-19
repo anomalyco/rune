@@ -35,7 +35,7 @@ use super::changes::{
 use super::com::IRawElementProviderSimple;
 use super::context::{
     ActionBatchHandler, ActionHandlerNoMut, ActionHandlerWrapper, Context, PartialScrollOffset,
-    ReactivateHandler, ScrollOffsetHandler, UiaRaiseGuard, WindowHandle,
+    ReactivateHandler, ScrollOffsetHandler, UiaRaiseGuard, WindowHandle, in_uia_raise,
 };
 use super::node::{PlatformNodeHandle, RUNTIME_ID_SIZE};
 use super::util::QueuedEvent;
@@ -170,6 +170,10 @@ impl Adapter {
         f()
     }
 
+    /// Returns whether this thread is currently inside [`Self::with_uia_raise_guard`].
+    #[inline]
+    pub fn in_uia_raise() -> bool { in_uia_raise() }
+
     #[inline]
     fn context(&self) -> Option<&Arc<Context>> {
         match &self.state {
@@ -186,10 +190,7 @@ impl Adapter {
     ) -> Option<QueuedEvents> {
         match &self.state {
             State::Inactive { .. } => None,
-            State::Placeholder {
-                context,
-                activated_at,
-            } => {
+            State::Placeholder { context, activated_at } => {
                 if context.is_dormant() {
                     return None;
                 }
@@ -198,30 +199,31 @@ impl Adapter {
                 let activated_at = *activated_at;
                 let is_window_focused = context.read_tree().is_host_focused();
                 let tree = A11yTree::new(update, is_window_focused);
-                *context.write_tree() = tree;
-                context.clear_pending_scroll_offsets();
-                context.is_placeholder.store(false, Ordering::SeqCst);
+                context.with_write_tree_full(true, |t| {
+                    *t = tree;
+                    context.clear_pending_scroll_offsets();
+                    context.is_placeholder.store(false, Ordering::SeqCst);
+                });
                 let result = context
                     .read_tree()
                     .focus()
                     .and_then(|node| focus_event(context, node.id()))
                     .map(|ev| QueuedEvents(vec![ev]));
-                let context = Arc::clone(context);
-                self.state = State::Active {
-                    context,
-                    activated_at,
-                };
+                self.state = State::Active { context: Arc::clone(context), activated_at };
                 result
             }
             State::Active { context, .. } => {
                 if context.is_dormant() {
                     return None;
                 }
+                let update = update_factory();
+                let full = update.tree.is_some() || update.kind == UpdateKind::Full;
                 let mut handler = AdapterChangeHandler::new(context);
-                let mut tree = context.write_tree();
-                tree.apply_update(update_factory(), &mut handler);
-                context.clear_pending_scroll_offsets();
-                handler.finish(&tree);
+                context.with_write_tree_full(full, |tree| {
+                    tree.apply_update(update, &mut handler);
+                    context.clear_pending_scroll_offsets();
+                    handler.finish(tree);
+                });
                 Some(QueuedEvents(handler.queue))
             }
         }
@@ -240,34 +242,26 @@ impl Adapter {
                 apply_reset(&mut shared.write());
                 None
             }
-            State::Placeholder {
-                context,
-                activated_at,
-            } => {
+            State::Placeholder { context, activated_at } => {
                 if context.is_dormant() {
                     apply_reset(&mut shared.write());
                     return None;
                 }
                 let activated_at = *activated_at;
                 *shared = context.tree.clone();
-                {
-                    let mut tree = context.write_tree();
+                context.with_write_tree_full(true, |tree| {
                     let is_window_focused = tree.is_host_focused();
-                    apply_reset(&mut tree);
+                    apply_reset(tree);
                     tree.set_host_focused(is_window_focused);
-                }
-                context.clear_pending_scroll_offsets();
-                context.is_placeholder.store(false, Ordering::SeqCst);
+                    context.clear_pending_scroll_offsets();
+                    context.is_placeholder.store(false, Ordering::SeqCst);
+                });
                 let result = context
                     .read_tree()
                     .focus()
                     .and_then(|node| focus_event(context, node.id()))
                     .map(|ev| QueuedEvents(vec![ev]));
-                let context = Arc::clone(context);
-                self.state = State::Active {
-                    context,
-                    activated_at,
-                };
+                self.state = State::Active { context: Arc::clone(context), activated_at };
                 result
             }
             State::Active { context, .. } => {
@@ -279,12 +273,11 @@ impl Adapter {
                     *shared = context.tree.clone();
                 }
                 let mut handler = AdapterChangeHandler::new(context);
-                {
-                    let mut tree = context.write_tree();
-                    apply_diff(&mut tree, &mut handler);
+                context.with_write_tree_full(true, |tree| {
+                    apply_diff(tree, &mut handler);
                     context.clear_pending_scroll_offsets();
-                    handler.finish(&tree);
-                }
+                    handler.finish(tree);
+                });
                 Some(QueuedEvents(handler.queue))
             }
         }
@@ -423,7 +416,7 @@ impl Adapter {
             State::Placeholder { context, activated_at }
             | State::Active { context, activated_at } => {
                 let woke = context.note_uia_query();
-                if !context.is_dormant() {
+                if !in_uia_raise() && !context.is_dormant() {
                     *activated_at = now;
                 }
                 if woke && self.reactivate_handler.is_none() {
@@ -516,6 +509,12 @@ impl Adapter {
     #[doc(hidden)]
     pub fn note_uia_query_for_test(&self) -> bool {
         self.context().is_some_and(|c| c.note_uia_query())
+    }
+
+    /// Deterministic test seam simulating an external COM action on the active context.
+    #[doc(hidden)]
+    pub fn submit_action_for_test(&self, request: ActionRequest) -> bool {
+        self.context().is_some_and(|c| c.submit_action_for_test(request))
     }
 
     /// Returns the number of cached COM `PlatformNode`s currently held by this adapter.

@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rune_a11y::{
-    Affine, Node, NodeId, Rect, Role, TextPosition, TextSelection, TreeId, TreeInfo, TreeUpdate,
+    Action, ActionRequest, Affine, Node, NodeId, Rect, Role, TextPosition, TextSelection, TreeId,
+    TreeInfo, TreeUpdate,
 };
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER, OBJID_CLIENT, WM_SETTINGCHANGE,
@@ -387,10 +388,145 @@ fn windows_dormancy_enters_after_15s_silence_and_wakes_on_query_getobject_or_set
     assert_eq!(shared.state.borrow().idle_probe.deadline(), Some(t_sleep3 + IDLE_DEACTIVATE_GRACE));
     assert!(link.service(&mut rt, "App").is_some());
 
-    // Source-level wiring check: Context::upgrade stamps query, QueuedEvents::raise_with guards raise.
+    // Source-level wiring check: Context::upgrade stamps query, QueuedEvents::raise_with guards
+    // raise, and ProviderOptions / GetEmbeddedFragmentRoots / ITextRangeProvider::Clone invoke it.
     let ctx_rs = include_str!("../../../rune-a11y/src/windows/context.rs").replace("\r\n", "\n");
     let adp_rs = include_str!("../../../rune-a11y/src/windows/adapter.rs").replace("\r\n", "\n");
+    let node_rs = include_str!("../../../rune-a11y/src/windows/node.rs").replace("\r\n", "\n");
+    let text_rs = include_str!("../../../rune-a11y/src/windows/text.rs").replace("\r\n", "\n");
     assert!(ctx_rs.contains("strong.note_uia_query();"));
     assert!(adp_rs.contains("let _guard = UiaRaiseGuard::enter();"));
+    assert!(adp_rs.contains("if !in_uia_raise() && !context.is_dormant()"));
+    assert!(node_rs.contains("(*base_from_slot::<PlatformNodeCom, 0>(this)).inner.upgrade_context().ok();"));
+    assert!(node_rs.contains("(*base_from_slot::<PlatformNodeCom, 1>(this)).inner.upgrade_context().ok();"));
+    assert!(text_rs.contains("me.upgrade_context().ok();"));
+    drop(held);
+}
+
+#[test]
+fn dormant_wake_action_revalidates_and_dispatches_after_fresh_snapshot() {
+    struct State {
+        clicks: Arc<AtomicUsize>,
+        show_btn: bool,
+    }
+    struct SilentCommit<'a>(&'a SharedState);
+    impl crate::a11y::tree::TreeCommitTarget for SilentCommit<'_> {
+        fn commit_full(
+            &mut self,
+            shared_tree: &mut rune_a11y::SharedA11yTree,
+            apply_reset: &mut dyn FnMut(&mut rune_a11y::A11yTree),
+            apply_diff: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+        ) {
+            drop(self.0.state.borrow_mut().adapter.commit_shared_full(shared_tree, apply_reset, apply_diff));
+        }
+        fn commit_delta(
+            &mut self,
+            shared_tree: &mut rune_a11y::SharedA11yTree,
+            apply: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+        ) {
+            drop(self.0.state.borrow_mut().adapter.commit_shared_delta(shared_tree, apply));
+        }
+    }
+
+    let hwnd: isize = 0x5064;
+    let sample = |h: isize| NativeFocus::from_handles(h, hwnd, hwnd);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let mut link = AccessibilityLink::with_wake(Arc::new(move || { wakes_cb.fetch_add(1, Ordering::SeqCst); }));
+    let shared = SharedState::new(hwnd, sample(hwnd), Activation(link.shared.clone()), Actions(link.shared.clone()));
+    let clicks = Arc::new(AtomicUsize::new(0));
+    let mut rt = crate::Runtime::new(
+        State { clicks: Arc::clone(&clicks), show_btn: true },
+        |s, _| {
+            let mut root = crate::col().size(200.0, 80.0);
+            if s.show_btn {
+                root = root.child(
+                    crate::row().key("go").role("button").focusable(true).size(80.0, 24.0)
+                        .on_press(|s: &mut State| { s.clicks.fetch_add(1, Ordering::SeqCst); })
+                        .child(crate::text("Go")),
+                );
+            }
+            root
+        },
+        (200.0, 80.0),
+        crate::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let held = handle_wm_getobject_with(&shared, 0, OBJID_CLIENT as isize, || false, crate::time::now());
+    assert!(held.is_some());
+    let full = link.service(&mut rt, "App").expect("initial tree");
+    let btn_id = full.nodes.iter().find(|(_, n)| n.role() == Role::Button).expect("button node").0;
+    let mut ignore: fn(rune_a11y::windows::QueuedEvents) = drop;
+    update_with(&shared, hwnd, full, &sample, &mut ignore);
+    shared.state.borrow().adapter.mark_tree_traversed_for_test();
+
+    // Re-entrant WM_GETOBJECT while Active inside IN_UIA_RAISE must not re-arm IdleProbe.
+    let t_active = crate::time::now();
+    {
+        let mut s = shared.state.borrow_mut();
+        let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::GetObject { now: t_active, traversed: true });
+    }
+    rune_a11y::windows::Adapter::with_uia_raise_guard(|| {
+        drop(handle_wm_getobject_with(&shared, 0, OBJID_CLIENT as isize, || false, t_active + Duration::from_secs(9)));
+    });
+    assert_eq!(shared.state.borrow().idle_probe.deadline(), Some(t_active + IDLE_DEACTIVATE_GRACE));
+
+    let enter_dormant = |shared: &SharedState, link: &mut AccessibilityLink, rt: &mut crate::Runtime<State>| {
+        let t_sleep = crate::time::now() + DORMANT_QUERY_SILENCE + Duration::from_millis(50);
+        {
+            let mut s = shared.state.borrow_mut();
+            let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::RenewDormancy { now: t_sleep, remaining: Duration::ZERO });
+        }
+        assert!(try_deactivate_idle_or_dormant_with(
+            shared, hwnd, t_sleep, |a| a.try_deactivate_idle_at(t_sleep, IDLE_DEACTIVATE_GRACE, true), || false, &sample, drop,
+        ));
+        assert!(link.service(rt, "App").is_none());
+        assert!(rt.core().host.a11y_slot().is_none());
+        assert!(link.published_revision().is_none());
+        t_sleep
+    };
+    let click = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: btn_id, data: None };
+
+    // 1. Action invoked directly while Dormant wakes and executes after fresh full snapshot.
+    let t_sleep = enter_dormant(&shared, &mut link, &mut rt);
+    {
+        let _busy = shared.state.borrow_mut();
+        let wakes_before = wakes.load(Ordering::SeqCst);
+        assert!(!handle_settings_change_with(&shared, WM_SETTINGCHANGE, t_sleep, || true));
+        assert!(shared.screen_reader_recheck.get());
+        assert!(wakes.load(Ordering::SeqCst) > wakes_before, "WM_SETTINGCHANGE borrow failure must wake host");
+        shared.screen_reader_recheck.set(false);
+    }
+    assert!(shared.state.borrow().adapter.submit_action_for_test(click.clone()));
+    assert!(!shared.state.borrow().adapter.is_dormant());
+    let refreshed = link.service(&mut rt, "App").expect("fresh full tree after wake");
+    assert!(refreshed.tree.is_some());
+    assert_eq!(clicks.load(Ordering::SeqCst), 0);
+    update_with(&shared, hwnd, refreshed, &sample, &mut ignore);
+    assert!(link.receive_core(rt.core_mut(), "App"), "post-wake action must pass revision fence");
+    rt.frame(0.0);
+    assert_eq!(clicks.load(Ordering::SeqCst), 1);
+
+    // 2. Query wakes first, then action arrives before commit_shared_full publishes.
+    enter_dormant(&shared, &mut link, &mut rt);
+    assert!(shared.state.borrow().adapter.note_uia_query_for_test());
+    assert!(shared.state.borrow().adapter.submit_action_for_test(click.clone()));
+    assert!(!link.receive_core(rt.core_mut(), "App"));
+    let mut target = SilentCommit(&shared);
+    assert!(link.sync_in_place(rt.core_mut(), &mut target));
+    assert!(link.receive_core(rt.core_mut(), "App"), "pre-snapshot action must dispatch after commit_shared_full");
+    rt.frame(0.0);
+    assert_eq!(clicks.load(Ordering::SeqCst), 2);
+
+    // 3. Unmounted button while Dormant drops the buffered action on revalidation.
+    enter_dormant(&shared, &mut link, &mut rt);
+    rt.update(|s, _| s.show_btn = false);
+    rt.frame(0.0);
+    assert!(shared.state.borrow().adapter.submit_action_for_test(click));
+    let refreshed = link.service(&mut rt, "App").expect("fresh tree without button");
+    update_with(&shared, hwnd, refreshed, &sample, &mut ignore);
+    assert!(!link.receive_core(rt.core_mut(), "App"));
+    assert_eq!(clicks.load(Ordering::SeqCst), 2);
     drop(held);
 }

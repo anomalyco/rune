@@ -145,49 +145,57 @@ pub(super) fn is_active_live_region(n: &Node) -> bool {
     )
 }
 
-fn hash_node_spoken(n: &Node, h: &mut rune_core::fx::FxHasher) {
+fn hash_node_spoken(n: &Node, h: &mut rune_core::fx::FxHasher) -> bool {
     if n.a11y.hidden || n.hidden() || n.role() == "list-marker" || n.vis.opacity <= 0.01 || n.is_secure() {
-        return;
+        return false;
     }
+    let mut has_text = false;
     1u8.hash(h);
     if let Some(label) = n.label.as_deref() {
         label.hash(h);
+        has_text |= !label.trim().is_empty();
     } else if n.input.is_none()
         && let Some(spec) = n.text_spec().filter(|t| !t.redacted)
     {
         let content = spec.display_str(None);
         let len = content.len().min(u32::MAX as usize) as u32;
         if let Some(spoken) = spec.extract_slice_for(content, 0, len, crate::el::Extract::SPOKEN) {
-            spoken.as_ref().hash(h);
+            let spoken: &str = spoken.as_ref();
+            spoken.hash(h);
+            has_text |= !spoken.trim().is_empty();
         }
     }
     if let Some(more) = n.a11y.more.as_deref() {
         if let Some(val) = more.value.as_deref() {
             2u8.hash(h);
             val.hash(h);
+            has_text |= !val.trim().is_empty();
         }
         if let Some(range) = more.range {
             3u8.hash(h);
             range.value.to_bits().hash(h);
+            has_text = true;
         }
     }
+    has_text
 }
 
-fn fold_live_region(nodes: &[Node], idx: usize, h: &mut rune_core::fx::FxHasher) -> bool {
-    let Some(root) = nodes.get(idx) else { return false };
+fn fold_live_region(nodes: &[Node], idx: usize, h: &mut rune_core::fx::FxHasher) -> (bool, bool) {
+    let Some(root) = nodes.get(idx) else { return (false, false) };
     if root.a11y.hidden || root.hidden() {
-        return false;
+        return (false, false);
     }
     let live_tag = match root.a11y.live.or_else(|| crate::a11y::roles::default_live(root.role())) {
         Some(crate::LiveRegion::Polite) => 1u8,
         Some(crate::LiveRegion::Assertive) => 2u8,
-        None | Some(crate::LiveRegion::Off) => return false,
+        None | Some(crate::LiveRegion::Off) => return (false, false),
     };
     0xFFu8.hash(h);
     root.id.0.hash(h);
     live_tag.hash(h);
     let mut j = idx;
     let mut hidden_root: Option<usize> = None;
+    let mut has_text = false;
     while j < nodes.len() {
         if j > idx && nodes[j].parent().is_none_or(|p| p < idx) {
             break;
@@ -200,39 +208,47 @@ fn fold_live_region(nodes: &[Node], idx: usize, h: &mut rune_core::fx::FxHasher)
             if n.a11y.hidden || n.hidden() {
                 hidden_root = Some(j);
             } else {
-                hash_node_spoken(n, h);
+                has_text |= hash_node_spoken(n, h);
             }
         }
         j += 1;
     }
-    true
+    (true, has_text)
+}
+
+fn live_region_state(core: &RuntimeCore, mirror: &A11yMirror) -> (u64, bool) {
+    let nodes = &core.tree.nodes;
+    let mut h = rune_core::fx::FxHasher::default();
+    let (mut any, mut has_text) = (false, false);
+    if mirror.positioned_nodes_stamp == Some(tree_cache_stamp(core)) {
+        if mirror.live_region_nodes.is_empty() {
+            return (0, false);
+        }
+        for &i in &mirror.live_region_nodes {
+            let (present, text) = fold_live_region(nodes, i, &mut h);
+            any |= present;
+            has_text |= text;
+        }
+    } else {
+        for (i, n) in nodes.iter().enumerate() {
+            if is_active_live_region(n) {
+                let (present, text) = fold_live_region(nodes, i, &mut h);
+                any |= present;
+                has_text |= text;
+            }
+        }
+    }
+    if !any {
+        return (0, false);
+    }
+    let d = h.finish();
+    (if d == 0 { 1 } else { d }, has_text)
 }
 
 /// Zero-cost-when-empty digest of active authored live-region (`El::live_region`, `role("alert")`,
 /// `role("status")`) spoken content, returning `0` when no visible live region exists.
 pub(super) fn live_region_digest(core: &RuntimeCore, mirror: &A11yMirror) -> u64 {
-    let nodes = &core.tree.nodes;
-    let mut h = rune_core::fx::FxHasher::default();
-    let mut any = false;
-    if mirror.positioned_nodes_stamp == Some(tree_cache_stamp(core)) {
-        if mirror.live_region_nodes.is_empty() {
-            return 0;
-        }
-        for &i in &mirror.live_region_nodes {
-            any |= fold_live_region(nodes, i, &mut h);
-        }
-    } else {
-        for (i, n) in nodes.iter().enumerate() {
-            if is_active_live_region(n) {
-                any |= fold_live_region(nodes, i, &mut h);
-            }
-        }
-    }
-    if !any {
-        return 0;
-    }
-    let d = h.finish();
-    if d == 0 { 1 } else { d }
+    live_region_state(core, mirror).0
 }
 
 /// Builds the [`schedule::ScheduleEvent::Frame`] input for the web host and tests alike.
@@ -250,13 +266,19 @@ pub(super) fn frame_event(
     let patch_current = patch_is_current(mirror);
     let dirty = core.web_a11y_needs_sync_with_live(mirror, sd, pd, lsd, moving) || !patch_current;
     let urgent_live = dirty
-        && mirror.patch.synced_build_id().is_some()
         && (mirror.commits != core.commit.commits
             || mirror.nodes_gen != core.tree.nodes_gen()
             || mirror.live_text_gen != core.frame.live_text_gen
             || mirror.text_fill_gen != core.tree.text_fill_gen
             || !patch_current)
-        && live_region_digest(core, mirror) != mirror.live_region_digest;
+        && {
+            let (digest, has_text) = live_region_state(core, mirror);
+            if mirror.patch.synced_build_id().is_some() {
+                digest != mirror.live_region_digest
+            } else {
+                has_text
+            }
+        };
     let cur = FrameStamp {
         commits: core.commit.commits,
         non_virtual_commits: core.commit.non_virtual_commits,

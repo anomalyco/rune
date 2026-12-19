@@ -447,8 +447,8 @@ impl super::node::PlatformNode {
             if context.is_placeholder.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(super::util::element_not_enabled());
             }
+            let tree = context.read_tree();
             let requests = {
-                let tree = context.read_tree();
                 let (node, target_node, target_tree) = self.node_with_location(&tree)?;
                 if node.is_disabled() {
                     return Err(super::util::element_not_enabled());
@@ -484,7 +484,7 @@ impl super::node::PlatformNode {
                 }
                 requests
             };
-            context.do_actions(requests);
+            context.submit_actions(tree, requests);
             Ok(())
         }))
         .unwrap_or_else(|_| Err(super::util::element_not_available()))
@@ -508,8 +508,8 @@ impl super::node::PlatformNode {
                 Action(crate::ActionRequest),
                 Partial(super::context::PartialScrollOffset),
             }
+            let tree = context.read_tree();
             let dispatch = {
-                let tree = context.read_tree();
                 let (node, target_node, target_tree) = self.node_with_location(&tree)?;
                 if node.is_disabled() {
                     return Err(super::util::element_not_enabled());
@@ -570,12 +570,8 @@ impl super::node::PlatformNode {
             };
             match dispatch {
                 Dispatch::None => {}
-                Dispatch::Action(request) => context.do_action(request),
-                Dispatch::Partial(offset) => {
-                    if let Some(handler) = &context.scroll_offset_handler {
-                        handler.call(offset);
-                    }
-                }
+                Dispatch::Action(request) => context.submit_action(tree, request),
+                Dispatch::Partial(offset) => context.submit_partial_scroll_offset(tree, offset),
             }
             Ok(())
         }))

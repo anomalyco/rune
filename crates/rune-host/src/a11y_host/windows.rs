@@ -232,6 +232,7 @@ fn raise_events(events: rune_a11y::windows::QueuedEvents) {
 
 #[doc(hidden)] pub struct SharedState {
     #[doc(hidden)] pub state: RefCell<State>,
+    #[doc(hidden)] pub inbox: Arc<Shared>,
     /// A focus or activation message arrived while `state` was already borrowed; reconcile once
     /// the borrow ends.
     #[doc(hidden)] pub reconcile_pending: Cell<bool>,
@@ -242,6 +243,7 @@ fn raise_events(events: rune_a11y::windows::QueuedEvents) {
 impl SharedState {
     #[doc(hidden)] pub fn new(hwnd: isize, native: NativeFocus, activation: Activation, actions: Actions) -> Self {
         let focus = HostFocus::from_native(native);
+        let inbox = Arc::clone(&activation.0);
         let (scroll_shared, batch_shared, wake_shared) = (Arc::clone(&actions.0), Arc::clone(&actions.0), Arc::clone(&actions.0));
         let adapter = rune_a11y::windows::Adapter::new(hwnd as HWND, focus.is_focused(), actions)
             .with_scroll_offset_handler(move |offset| {
@@ -259,6 +261,7 @@ impl SharedState {
             .with_reactivate_handler(move || wake_shared.push(Inbox::activate));
         Self {
             state: RefCell::new(State { adapter, activation, focus, idle_probe: IdleProbe::Inactive }),
+            inbox,
             reconcile_pending: Cell::new(false),
             screen_reader_recheck: Cell::new(false),
             destroyed: Cell::new(false),
@@ -540,8 +543,12 @@ where
         if !s.adapter.is_active() && is_iconic() {
             return None;
         }
+        let was_active = s.adapter.is_active();
         let res = s.adapter.handle_wm_getobject(wparam, lparam, &mut s.activation);
-        if res.is_some() && !s.adapter.is_dormant() {
+        if res.is_some()
+            && !s.adapter.is_dormant()
+            && (!was_active || !rune_a11y::windows::Adapter::in_uia_raise())
+        {
             let traversed = s.adapter.has_tree_traversed();
             let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::GetObject { now, traversed });
         }
@@ -570,8 +577,12 @@ where
             Some(inbox)
         }
         Err(_) => {
-            if message == WM_SETTINGCHANGE { shared.screen_reader_recheck.set(true); }
-            None
+            if message == WM_SETTINGCHANGE {
+                shared.screen_reader_recheck.set(true);
+                Some(Arc::clone(&shared.inbox))
+            } else {
+                None
+            }
         }
     };
     if let Some(inbox) = inbox { inbox.wake(); }
