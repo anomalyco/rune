@@ -10,6 +10,32 @@ fn with_sections(sections: &[u8]) -> Vec<u8> {
     out
 }
 
+fn section(id: u8, body: &[u8]) -> Vec<u8> {
+    assert!(body.len() < 0x80, "test helper expects < 128-byte section body");
+    let mut out = Vec::with_capacity(2 + body.len());
+    out.push(id);
+    out.push(body.len() as u8);
+    out.extend_from_slice(body);
+    out
+}
+
+fn module_with_rw_abi(type_entry: &[u8], code_body: &[u8]) -> Vec<u8> {
+    let mut type_body = vec![0x01];
+    type_body.extend_from_slice(type_entry);
+    let mut export_body = vec![0x01, RW_ABI_EXPORT.len() as u8];
+    export_body.extend_from_slice(RW_ABI_EXPORT.as_bytes());
+    export_body.extend_from_slice(&[0x00, 0x00]);
+    assert!(code_body.len() < 0x80, "test helper expects < 128-byte function body");
+    let mut code_sec = vec![0x01, code_body.len() as u8];
+    code_sec.extend_from_slice(code_body);
+    let mut sections = Vec::new();
+    sections.extend_from_slice(&section(0x01, &type_body));
+    sections.extend_from_slice(&section(0x03, &[0x01, 0x00]));
+    sections.extend_from_slice(&section(0x07, &export_body));
+    sections.extend_from_slice(&section(0x0a, &code_sec));
+    with_sections(&sections)
+}
+
 fn collect_fx(machine: &mut WorkerMachine<u32>, event: WorkerEvent<u32>) -> Vec<WorkerEffect<u32>> {
     machine.step(event).into_iter().collect()
 }
@@ -128,6 +154,150 @@ fn classify_fetched_wasm_reports_invalid_module_for_imports() {
     // Oversized unpinned wasm payloads still classify as FetchFailed.
     let small_cap = WasmWorkerConfig::default().with_max_wasm_bytes(16);
     assert_eq!(classify_fetched_wasm(Some(&with_import), &small_cap), Err(WasmWorkerError::FetchFailed));
+
+    // Invalid rw_abi() signature (e.g. () -> f32 returning 1.0) reports InvalidModule on fetch.
+    let mut f32_body = vec![0x00, 0x43];
+    f32_body.extend_from_slice(&1.0_f32.to_le_bytes());
+    f32_body.push(0x0b);
+    let bad_abi = module_with_rw_abi(&[0x60, 0x00, 0x01, 0x7d], &f32_body);
+    let bad_abi_digest = *rune_core::blake3::hash(&bad_abi).as_bytes();
+    let bad_abi_expected = Err(WasmWorkerError::InvalidModule("invalid rw_abi export"));
+    assert_eq!(classify_fetched_wasm(Some(&bad_abi), &plain), bad_abi_expected);
+    assert_eq!(classify_fetched_wasm(Some(&bad_abi), &plain.blake3(bad_abi_digest)), bad_abi_expected);
+}
+
+#[test]
+fn validate_wasm_bytes_validates_rw_abi_signature() {
+    let invalid_abi = Err(WasmWorkerError::InvalidModule("invalid rw_abi export"));
+
+    // Valid () -> i32 returning 1, including padded ULEB128 vector lengths.
+    let valid_i32 = module_with_rw_abi(&[0x60, 0x00, 0x01, 0x7f], &[0x00, 0x41, 0x01, 0x0b]);
+    assert!(validate_wasm_bytes(&valid_i32, 128).is_ok());
+    let padded_i32 = module_with_rw_abi(
+        &[0x60, 0x80, 0x00, 0x81, 0x00, 0x7f],
+        &[0x00, 0x41, 0x01, 0x0b],
+    );
+    assert!(validate_wasm_bytes(&padded_i32, 128).is_ok());
+
+    // Valid rw_abi after an earlier function type using SIMD/reference value types.
+    let mut mixed_sections = Vec::new();
+    mixed_sections.extend_from_slice(&section(
+        0x01,
+        &[
+            0x02,
+            0x60, 0x03, 0x7b, 0x70, 0x63, 0x00, 0x01, 0x6f, // (v128, funcref, (ref null 0)) -> externref
+            0x60, 0x00, 0x01, 0x7f, // () -> i32
+        ],
+    ));
+    mixed_sections.extend_from_slice(&section(0x03, &[0x02, 0x00, 0x01]));
+    mixed_sections.extend_from_slice(&section(
+        0x07,
+        &[0x02, 0x01, b'g', 0x00, 0x00, 0x06, b'r', b'w', b'_', b'a', b'b', b'i', 0x00, 0x01],
+    ));
+    assert!(validate_wasm_bytes(&with_sections(&mixed_sections), 128).is_ok());
+
+    // Reject () -> f32 (1.0), () -> f64 (1.0), () -> i64 (1), (i32) -> i32, () -> (), multi-value.
+    let mut f32_body = vec![0x00, 0x43];
+    f32_body.extend_from_slice(&1.0_f32.to_le_bytes());
+    f32_body.push(0x0b);
+    let mut f64_body = vec![0x00, 0x44];
+    f64_body.extend_from_slice(&1.0_f64.to_le_bytes());
+    f64_body.push(0x0b);
+    let bad_sigs: &[(&str, &[u8], &[u8])] = &[
+        ("f32", &[0x60, 0x00, 0x01, 0x7d], &f32_body),
+        ("f64", &[0x60, 0x00, 0x01, 0x7c], &f64_body),
+        ("i64", &[0x60, 0x00, 0x01, 0x7e], &[0x00, 0x42, 0x01, 0x0b]),
+        ("i32->i32", &[0x60, 0x01, 0x7f, 0x01, 0x7f], &[0x00, 0x41, 0x01, 0x0b]),
+        ("void", &[0x60, 0x00, 0x00], &[0x00, 0x0b]),
+        ("multi", &[0x60, 0x00, 0x02, 0x7f, 0x7f], &[0x00, 0x41, 0x01, 0x41, 0x02, 0x0b]),
+    ];
+    for (label, sig, body) in bad_sigs {
+        let wasm = module_with_rw_abi(sig, body);
+        assert_eq!(
+            validate_wasm_bytes(&wasm, 128),
+            invalid_abi,
+            "expected invalid rw_abi export for signature {label}"
+        );
+    }
+
+    // Reject non-function rw_abi exports, duplicates, missing sections, and out-of-bounds indices.
+    let exp_rw_abi = |kind: u8, idx: u8| {
+        section(0x07, &[0x01, 0x06, b'r', b'w', b'_', b'a', b'b', b'i', kind, idx])
+    };
+    let valid_type = section(0x01, &[0x01, 0x60, 0x00, 0x01, 0x7f]);
+    let valid_func = section(0x03, &[0x01, 0x00]);
+    let invalid_cases: Vec<(&str, Vec<u8>)> = vec![
+        ("global export", [&valid_type[..], &valid_func[..], &exp_rw_abi(0x03, 0)[..]].concat()),
+        ("memory export", exp_rw_abi(0x02, 0)),
+        (
+            "duplicate export",
+            [
+                &valid_type[..],
+                &valid_func[..],
+                &section(
+                    0x07,
+                    &[
+                        0x02,
+                        0x06, b'r', b'w', b'_', b'a', b'b', b'i', 0x00, 0x00,
+                        0x06, b'r', b'w', b'_', b'a', b'b', b'i', 0x00, 0x00,
+                    ],
+                )[..],
+            ]
+            .concat(),
+        ),
+        ("missing func section", [&valid_type[..], &exp_rw_abi(0x00, 0)[..]].concat()),
+        ("oob func idx", [&valid_type[..], &valid_func[..], &exp_rw_abi(0x00, 1)[..]].concat()),
+        ("missing type section", [&valid_func[..], &exp_rw_abi(0x00, 0)[..]].concat()),
+        (
+            "oob type idx",
+            [&valid_type[..], &section(0x03, &[0x01, 0x01])[..], &exp_rw_abi(0x00, 0)[..]].concat(),
+        ),
+    ];
+    for (label, secs) in invalid_cases {
+        assert_eq!(
+            validate_wasm_bytes(&with_sections(&secs), 128),
+            invalid_abi,
+            "expected invalid rw_abi export for {label}"
+        );
+    }
+
+    // Reject duplicate type/func/export sections, unsupported forms, and huge/truncated counts.
+    let malformed: Vec<Vec<u8>> = vec![
+        [&valid_type[..], &valid_type[..]].concat(),
+        [&valid_func[..], &valid_func[..]].concat(),
+        [&exp_rw_abi(0x00, 0)[..], &exp_rw_abi(0x00, 0)[..]].concat(),
+        [&section(0x01, &[0x01, 0x5f, 0x00])[..], &valid_func[..], &exp_rw_abi(0x00, 0)[..]].concat(),
+        [
+            &section(0x01, &[0xff, 0xff, 0xff, 0xff, 0x0f])[..],
+            &valid_func[..],
+            &exp_rw_abi(0x00, 0)[..],
+        ]
+        .concat(),
+        [&valid_type[..], &section(0x03, &[0x01, 0x00, 0x00])[..], &exp_rw_abi(0x00, 0)[..]].concat(),
+        section(0x07, &[0x01, 0x10, b'r']),
+        section(0x07, &[0x00, 0x00]),
+    ];
+    for secs in malformed {
+        assert!(
+            matches!(validate_wasm_bytes(&with_sections(&secs), 128), Err(WasmWorkerError::InvalidModule(_))),
+            "expected InvalidModule for {secs:02x?}"
+        );
+    }
+
+    // Non-empty import section still takes precedence over an invalid rw_abi export.
+    let import_and_bad_abi = with_sections(
+        &[
+            &section(0x01, &[0x01, 0x60, 0x00, 0x00])[..],
+            &section(0x02, &[0x01, 0x01, b'e', 0x01, b'f', 0x00, 0x00])[..],
+            &valid_func[..],
+            &exp_rw_abi(0x00, 0)[..],
+        ]
+        .concat(),
+    );
+    assert_eq!(
+        validate_wasm_bytes(&import_and_bad_abi, 128),
+        Err(WasmWorkerError::InvalidModule("wasm module must not declare imports"))
+    );
 }
 
 #[test]

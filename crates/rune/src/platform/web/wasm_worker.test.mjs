@@ -799,6 +799,8 @@ function buildContractWasm({
         [0x60, 0, 1, 0x7f],       // 1: () -> i32
         [0x60, 0, 0],             // 2: () -> ()
         [0x60, 0, 1, 0x7e],       // 3: () -> i64
+        [0x60, 0, 1, 0x7d],       // 4: () -> f32
+        [0x60, 0, 1, 0x7c],       // 5: () -> f64
     ];
     const typeSec = sec(1, [types.length, ...types.flat()]);
     const importSec = importFn
@@ -837,6 +839,25 @@ function buildContractWasm({
         const idx = fnBase + funcTypes.length;
         funcTypes.push(3);
         bodies.push([0, 0x42, ...sleb(abi.value), 0x0b]);
+        exports.push([...str(RW_ABI_EXPORT), 0x00, idx]);
+    } else if (abi && abi.kind === 'f32') {
+        const idx = fnBase + funcTypes.length;
+        const buf = new ArrayBuffer(4);
+        new DataView(buf).setFloat32(0, abi.value, true);
+        funcTypes.push(4);
+        bodies.push([0, 0x43, ...new Uint8Array(buf), 0x0b]);
+        exports.push([...str(RW_ABI_EXPORT), 0x00, idx]);
+    } else if (abi && abi.kind === 'f64') {
+        const idx = fnBase + funcTypes.length;
+        const buf = new ArrayBuffer(8);
+        new DataView(buf).setFloat64(0, abi.value, true);
+        funcTypes.push(5);
+        bodies.push([0, 0x44, ...new Uint8Array(buf), 0x0b]);
+        exports.push([...str(RW_ABI_EXPORT), 0x00, idx]);
+    } else if (abi && abi.kind === 'void') {
+        const idx = fnBase + funcTypes.length;
+        funcTypes.push(2);
+        bodies.push([0, 0x0b]);
         exports.push([...str(RW_ABI_EXPORT), 0x00, idx]);
     } else if (abi && abi.kind === 'arity1') {
         const idx = fnBase + funcTypes.length;
@@ -927,21 +948,33 @@ test('worker script enforces zero-import, required-export, and optional rw_abi()
         { msg: { kind: 'invalid_module', reason: 'compile' }, instantiateCalls: 0 },
     );
 
-    // Post-instantiate rw_abi() mismatches and invalid signatures/traps.
+    for (const badAbi of [
+        { kind: 'f32', value: 1.0 },
+        { kind: 'f64', value: 1.0 },
+        { kind: 'i64', value: 1 },
+        { kind: 'arity1' },
+        { kind: 'void' },
+    ]) {
+        assert.deepEqual(
+            await runInit(buildContractWasm({ abi: badAbi })),
+            { msg: { kind: 'invalid_module', reason: 'abi_invalid' }, instantiateCalls: 0 },
+        );
+    }
+
+    // Typed-array views with non-zero byteOffset and trailing bytes respect slice bounds.
+    const validAbiWasm = buildContractWasm({ abi: { kind: 'i32', value: RW_ABI_VERSION } });
+    const padded = new Uint8Array(validAbiWasm.byteLength + 8);
+    padded.set(validAbiWasm, 4);
+    await fakeSelf.onmessage({ data: { kind: 'init', wasm: padded.subarray(4, 4 + validAbiWasm.byteLength) } });
+    assert.deepEqual(posted.shift().msg, { kind: 'ready' });
+
+    // Post-instantiate rw_abi() version mismatches and traps (signature () -> i32 already verified).
     for (const value of [0, 2, -1]) {
         assert.deepEqual(
             await runInit(buildContractWasm({ abi: { kind: 'i32', value } })),
             { msg: { kind: 'invalid_module', reason: 'abi_mismatch' }, instantiateCalls: 1 },
         );
     }
-    assert.deepEqual(
-        await runInit(buildContractWasm({ abi: { kind: 'i64', value: 1 } })),
-        { msg: { kind: 'invalid_module', reason: 'abi_mismatch' }, instantiateCalls: 1 },
-    );
-    assert.deepEqual(
-        await runInit(buildContractWasm({ abi: { kind: 'arity1' } })),
-        { msg: { kind: 'invalid_module', reason: 'abi_invalid' }, instantiateCalls: 1 },
-    );
     assert.deepEqual(
         await runInit(buildContractWasm({ abi: { kind: 'trap' } })),
         { msg: { kind: 'invalid_module', reason: 'abi_invalid' }, instantiateCalls: 1 },

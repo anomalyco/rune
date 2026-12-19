@@ -139,6 +139,136 @@ function makeReply(kind, id, payload) {
   if (len > 0) out.set(payload, 16);
   return out;
 }
+function readUleb(bytes, pos, end) {
+  let val = 0;
+  let shift = 0;
+  while (true) {
+    if (pos >= end) return null;
+    const b = bytes[pos++];
+    if (shift === 28 && (b & 0xf0) !== 0) return null;
+    val = (val | ((b & 0x7f) << shift)) >>> 0;
+    if ((b & 0x80) === 0) return [val, pos];
+    shift += 7;
+  }
+}
+function skipValtype(bytes, pos, end) {
+  if (pos >= end) return -1;
+  const t = bytes[pos];
+  if ((t >= 0x69 && t <= 0x74) || (t >= 0x7b && t <= 0x7f)) return pos + 1;
+  if (t === 0x63 || t === 0x64) {
+    if (pos + 1 < end && bytes[pos + 1] >= 0x69 && bytes[pos + 1] <= 0x74) return pos + 2;
+    const next = readUleb(bytes, pos + 1, end);
+    return next ? next[1] : -1;
+  }
+  return -1;
+}
+function hasValidAbiSignature(src) {
+  const bytes = src instanceof ArrayBuffer
+    ? new Uint8Array(src)
+    : ArrayBuffer.isView(src)
+      ? new Uint8Array(src.buffer, src.byteOffset, src.byteLength)
+      : null;
+  if (!bytes || bytes.byteLength < 8) return false;
+  let pos = 8;
+  let typeSec = null;
+  let funcSec = null;
+  let expSec = null;
+  let seenImport = false;
+  while (pos < bytes.byteLength) {
+    const id = bytes[pos++];
+    const lenStep = readUleb(bytes, pos, bytes.byteLength);
+    if (!lenStep) return false;
+    const start = lenStep[1];
+    const end = start + lenStep[0];
+    if (end > bytes.byteLength) return false;
+    if (id === 1) {
+      if (typeSec) return false;
+      typeSec = [start, end];
+    } else if (id === 2) {
+      if (seenImport) return false;
+      seenImport = true;
+      const cnt = readUleb(bytes, start, end);
+      if (!cnt || cnt[0] !== 0 || cnt[1] !== end) return false;
+    } else if (id === 3) {
+      if (funcSec) return false;
+      funcSec = [start, end];
+    } else if (id === 7) {
+      if (expSec) return false;
+      expSec = [start, end];
+    }
+    pos = end;
+  }
+  if (!typeSec || !funcSec || !expSec) return false;
+  let step = readUleb(bytes, expSec[0], expSec[1]);
+  if (!step) return false;
+  const expCount = step[0];
+  let ep = step[1];
+  let funcIdx = -1;
+  for (let i = 0; i < expCount; i++) {
+    step = readUleb(bytes, ep, expSec[1]);
+    if (!step) return false;
+    const nLen = step[0];
+    const nStart = step[1];
+    const nEnd = nStart + nLen;
+    if (nEnd >= expSec[1]) return false;
+    const kind = bytes[nEnd];
+    step = readUleb(bytes, nEnd + 1, expSec[1]);
+    if (!step) return false;
+    ep = step[1];
+    if (nLen === ABI_EXPORT.length) {
+      let eq = true;
+      for (let k = 0; k < nLen; k++) {
+        if (bytes[nStart + k] !== ABI_EXPORT.charCodeAt(k)) { eq = false; break; }
+      }
+      if (eq) {
+        if (kind !== 0x00 || funcIdx !== -1) return false;
+        funcIdx = step[0];
+      }
+    }
+  }
+  if (ep !== expSec[1] || funcIdx === -1) return false;
+  step = readUleb(bytes, funcSec[0], funcSec[1]);
+  if (!step) return false;
+  const funcCount = step[0];
+  let fp = step[1];
+  let typeIdx = -1;
+  for (let i = 0; i < funcCount; i++) {
+    step = readUleb(bytes, fp, funcSec[1]);
+    if (!step) return false;
+    if (i === funcIdx) typeIdx = step[0];
+    fp = step[1];
+  }
+  if (fp !== funcSec[1] || typeIdx === -1) return false;
+  step = readUleb(bytes, typeSec[0], typeSec[1]);
+  if (!step) return false;
+  const typeCount = step[0];
+  let tp = step[1];
+  let ok = false;
+  for (let i = 0; i < typeCount; i++) {
+    if (tp >= typeSec[1] || bytes[tp++] !== 0x60) return false;
+    step = readUleb(bytes, tp, typeSec[1]);
+    if (!step) return false;
+    const pCount = step[0];
+    tp = step[1];
+    for (let p = 0; p < pCount; p++) {
+      tp = skipValtype(bytes, tp, typeSec[1]);
+      if (tp < 0) return false;
+    }
+    step = readUleb(bytes, tp, typeSec[1]);
+    if (!step) return false;
+    const rCount = step[0];
+    tp = step[1];
+    const rStart = tp;
+    for (let r = 0; r < rCount; r++) {
+      tp = skipValtype(bytes, tp, typeSec[1]);
+      if (tp < 0) return false;
+    }
+    if (i === typeIdx) {
+      ok = pCount === 0 && rCount === 1 && tp - rStart === 1 && bytes[rStart] === 0x7f;
+    }
+  }
+  return tp === typeSec[1] && ok;
+}
 function sendReply(kind, id, payload, fatal) {
   const frame = makeReply(kind, id, payload);
   self.postMessage(
@@ -186,7 +316,7 @@ self.onmessage = async (ev) => {
         self.postMessage({ kind: 'invalid_module', reason: 'missing_exports' });
         return;
       }
-      if (badAbi) {
+      if (badAbi || (hasAbi && !hasValidAbiSignature(msg.wasm))) {
         self.postMessage({ kind: 'invalid_module', reason: 'abi_invalid' });
         return;
       }
