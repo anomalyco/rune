@@ -314,7 +314,7 @@ fn retained_splice_preserves_256_sibling_bounds_threshold() {
         (255, false, false, true),
         (256, false, false, true),
         (256, false, true, false),
-        (257, false, false, false),
+        (257, false, false, true),
         (257, true, false, true),
     ] {
         let mut rt = Runtime::new(

@@ -292,10 +292,10 @@ fn bulk_sibling_keep_copy_on_virtual_grid_matches_fresh_strict_and_force_copy() 
     fresh_sz.frame(0.0);
     assert_paint_parity(&rt_copy, &fresh_sz, "grid-bulk-copy-size");
 
-    // Frame 5: viewport resize.
+    // Frame 5: viewport resize (settle deferred overscan before comparing).
     for rt in [&mut rt_verify, &mut rt_copy] {
         rt.set_viewport((420.0, 360.0), 2.0);
-        rt.frame(5.0 / 60.0);
+        let mut m = rt.frame(5.0 / 60.0); for _ in 0..40 { if !m && rt.wake_deadline().is_none() { break; } m = rt.frame(1.0 / 60.0); }
     }
     assert_eq!(rt_verify.core().paint.keep.or_init().check_mismatches, 0);
     let mut fresh_rsz = Runtime::new(rt_copy.state.clone(), view, (420.0, 360.0), env);
