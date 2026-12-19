@@ -69,6 +69,8 @@ pub mod task;
 pub mod text;
 pub mod theme;
 pub mod time;
+#[doc(hidden)]
+pub mod tls;
 pub mod tok;
 pub mod tracked;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]

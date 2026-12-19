@@ -627,7 +627,7 @@ pub(super) fn update_grid_x_measured(
             }
         }
         None => {
-            thread_local! {
+            rune_core::tls::thread_local! {
                 static WARNED: std::cell::RefCell<HashSet<String>> = Default::default();
             }
             if WARNED.with_borrow_mut(|warned| warned.insert(site)) {

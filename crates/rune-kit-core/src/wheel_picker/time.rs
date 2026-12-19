@@ -37,7 +37,7 @@ impl TimeOptionCache {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     // Pure clock-label tables (2 hour tables + up to 16 minute step increments).
     static TIME_OPTIONS: std::cell::RefCell<TimeOptionCache> = const { std::cell::RefCell::new(TimeOptionCache::new()) };
 }

@@ -34,7 +34,7 @@ pub use slot::{
 
 use crate::runtime::Waker;
 
-thread_local! {
+rune_core::tls::thread_local! {
     static ORIGINAL_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

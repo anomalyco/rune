@@ -40,7 +40,7 @@ mod active {
     use super::super::emit::apply_view_schedule;
     use super::super::{HOST, Host};
 
-    thread_local! {
+    rune_core::tls::thread_local! {
         static EXPLICIT_ENDPOINT: RefCell<Option<String>> = const { RefCell::new(None) };
         static INTENT_ENDPOINT: RefCell<AndroidIntentEndpointSlot> =
             const { RefCell::new(AndroidIntentEndpointSlot::new()) };

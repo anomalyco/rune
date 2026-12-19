@@ -656,7 +656,7 @@ impl RuntimeCore {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static LAY_OUT_TEXT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

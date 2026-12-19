@@ -13,7 +13,7 @@ use super::*;
 static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 #[cfg(all(any(test, feature = "test-helpers"), debug_assertions))]
-thread_local! {
+rune_core::tls::thread_local! {
     static SCOPED_WARNED: std::cell::RefCell<Option<(BTreeSet<String>, usize)>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -441,7 +441,7 @@ impl UnkeyedScratch {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static UNKEYED_SCRATCH: std::cell::RefCell<UnkeyedScratch> =
         std::cell::RefCell::new(UnkeyedScratch::default());
 }

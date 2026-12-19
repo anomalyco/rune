@@ -29,7 +29,7 @@ pub use prepared::{DiffHighlightProvider, DiffRowKind, DiffRowMeta, PreparedDiff
 pub type SharedFileDiffs = Rc<Vec<FileDiff>>;
 
 pub(super) fn empty_shared_files() -> SharedFileDiffs {
-    thread_local! { static EMPTY: SharedFileDiffs = Rc::new(Vec::new()); }
+    rune_core::tls::thread_local! { static EMPTY: SharedFileDiffs = Rc::new(Vec::new()); }
     EMPTY.with(Rc::clone)
 }
 

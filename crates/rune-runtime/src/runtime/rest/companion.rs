@@ -31,7 +31,7 @@ struct ThreadRuntimes {
 #[allow(unused_imports)]
 use rune_core::rest_hooks::register_thread_trim_hook;
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// Scoped handle to the currently building runtime's per-runtime companion store.
     static ACTIVE_COMPANION: RefCell<Option<std::rc::Rc<RefCell<CompanionInner>>>> = const { RefCell::new(None) };
     /// Detached fallback store for standalone helper/unit-test calls outside any `Runtime` build.

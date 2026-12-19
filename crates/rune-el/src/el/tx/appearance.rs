@@ -268,7 +268,7 @@ enum PreparedSlot {
     Erased(ErasedPrepareFn),
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// `Tx::prepare_text` / `Tx::prepare_text_erased`'s latest request on this thread and its size
     /// in points if not the window's.
     #[allow(clippy::type_complexity)]

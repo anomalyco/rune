@@ -233,7 +233,7 @@ const MAX_EL_COLD_POOL_LEN: usize = 1_024;
 /// idle `rest()`).
 const MAX_EL_COLD_SLOT_POOL_LEN: usize = 512;
 
-thread_local! {
+rune_core::tls::thread_local! {
     static EL_COLD_POOL: RefCell<ColdRcPool<ElCold>> =
         const { RefCell::new(ColdRcPool::new(&COLD_POOL_GAUGE)) };
     static EL_COLD_SLOT_POOL: RefCell<ColdRcPool<ElColdSlotInner>> =

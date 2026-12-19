@@ -419,7 +419,7 @@ pub fn trim_unused() {
     }).ok();
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     // Pure font-independent syntax highlight spans shared across windows; rested once all runtimes rest.
     static CACHE: RefCell<Budget<u64, Entry>> = {
         rune::register_thread_rest_hook(rest_syntax_cache);

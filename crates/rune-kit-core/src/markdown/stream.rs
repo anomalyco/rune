@@ -23,7 +23,7 @@ use super::parser::{ParsedDoc, Scope, Tail, parse_doc_with_refs, probe_doc_tail}
 /// views (`kept + closers`, `cut + "|"`) without per-token heap allocations.
 const STREAM_SCRATCH_CAP: usize = 64 * 1024;
 
-thread_local! {
+rune_core::tls::thread_local! {
     static STREAM_SCRATCH: RefCell<String> = const { RefCell::new(String::new()) };
 }
 

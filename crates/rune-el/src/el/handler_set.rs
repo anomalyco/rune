@@ -657,7 +657,7 @@ const MAX_HANDLERS_MID_POOL_LEN: usize = 1_024;
 /// Recycled `Rc<HandlersRare>` cap (trimmed to `COLD_POOL_TRIM_KEEP`; drained on `rest()`).
 const MAX_HANDLERS_RARE_POOL_LEN: usize = 256;
 
-thread_local! {
+rune_core::tls::thread_local! {
     static HANDLERS_MID_POOL: RefCell<ColdRcPool<HandlersMid>> = const { RefCell::new(ColdRcPool::new(&COLD_POOL_GAUGE)) };
     static HANDLERS_RARE_POOL: RefCell<ColdRcPool<HandlersRare>> = const { RefCell::new(ColdRcPool::new(&COLD_POOL_GAUGE)) };
 }
@@ -667,7 +667,7 @@ fn trim_handlers_mid_pool() { trim_cold_rc_pool(&HANDLERS_MID_POOL); }
 fn clear_handlers_rare_pool() { clear_cold_rc_pool(&HANDLERS_RARE_POOL); }
 fn trim_handlers_rare_pool() { trim_cold_rc_pool(&HANDLERS_RARE_POOL); }
 
-fn recycle_handler_tier<T: Empty>(mut rc: Rc<T>, pool: &'static std::thread::LocalKey<RefCell<ColdRcPool<T>>>, max: usize, clear: fn(), trim: fn()) {
+fn recycle_handler_tier<T: Empty>(mut rc: Rc<T>, pool: &'static rune_core::tls::LocalKey<RefCell<ColdRcPool<T>>>, max: usize, clear: fn(), trim: fn()) {
     let Some(slot) = Rc::get_mut(&mut rc) else { return };
     // Reset strictly outside any TLS borrow so nested `Drop`s (and cascading tiers) never re-enter.
     *slot = T::EMPTY.clone();

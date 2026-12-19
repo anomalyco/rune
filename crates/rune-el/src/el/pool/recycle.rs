@@ -135,7 +135,7 @@ impl Drop for ScratchClear<'_> {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static RECYCLE_SCRATCH: RefCell<RecycleScratch> = const { RefCell::new(RecycleScratch::new()) };
     static RECYCLE_SCRATCH_BYTES: Cell<usize> = const { Cell::new(0) };
     #[cfg(any(test, feature = "test-helpers"))]

@@ -16,37 +16,37 @@ pub(super) const MAX_PLAN_CACHE_BYTES: usize = 256 * 1024;
 pub(in crate::code_editor::gutter) const TEST_MAX_PLAN_CACHE_BYTES: usize = MAX_PLAN_CACHE_BYTES;
 
 pub(super) fn empty_rows() -> Rc<[usize]> {
-    thread_local! { static E: Rc<[usize]> = Rc::from([]); }
+    rune_core::tls::thread_local! { static E: Rc<[usize]> = Rc::from([]); }
     E.with(Rc::clone)
 }
 
 pub(super) fn empty_row_ys() -> Rc<[f32]> {
-    thread_local! { static E: Rc<[f32]> = Rc::from([]); }
+    rune_core::tls::thread_local! { static E: Rc<[f32]> = Rc::from([]); }
     E.with(Rc::clone)
 }
 
 pub(super) fn empty_aligned_lines() -> Rc<[AlignedGutterLine]> {
-    thread_local! { static E: Rc<[AlignedGutterLine]> = Rc::from([]); }
+    rune_core::tls::thread_local! { static E: Rc<[AlignedGutterLine]> = Rc::from([]); }
     E.with(Rc::clone)
 }
 
 pub(super) fn empty_num_ranges() -> Rc<[(u32, u32)]> {
-    thread_local! { static E: Rc<[(u32, u32)]> = Rc::from([]); }
+    rune_core::tls::thread_local! { static E: Rc<[(u32, u32)]> = Rc::from([]); }
     E.with(Rc::clone)
 }
 
 pub(super) fn empty_line_bounds() -> Rc<[(f32, f32, f32)]> {
-    thread_local! { static E: Rc<[(f32, f32, f32)]> = Rc::from([]); }
+    rune_core::tls::thread_local! { static E: Rc<[(f32, f32, f32)]> = Rc::from([]); }
     E.with(Rc::clone)
 }
 
 pub(super) fn empty_fold_markers() -> Rc<[FoldMarker]> {
-    thread_local! { static E: Rc<[FoldMarker]> = Rc::from([]); }
+    rune_core::tls::thread_local! { static E: Rc<[FoldMarker]> = Rc::from([]); }
     E.with(Rc::clone)
 }
 
 pub(super) fn empty_collapsed_fold_ends() -> Rc<[(usize, usize)]> {
-    thread_local! { static E: Rc<[(usize, usize)]> = Rc::from([]); }
+    rune_core::tls::thread_local! { static E: Rc<[(usize, usize)]> = Rc::from([]); }
     E.with(Rc::clone)
 }
 

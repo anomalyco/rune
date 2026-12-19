@@ -187,7 +187,7 @@ static STATE: Mutex<State> = Mutex::new(State::Running);
     Quitting(QuitReason),
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static SCOPED_QUIT: std::cell::Cell<ScopedQuit> = const { std::cell::Cell::new(ScopedQuit::None) };
 }
 
@@ -581,7 +581,7 @@ pub fn spawn_relaunch() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static LOOP: std::cell::Cell<Loop> = const { std::cell::Cell::new(Loop::Idle) };
 }
 

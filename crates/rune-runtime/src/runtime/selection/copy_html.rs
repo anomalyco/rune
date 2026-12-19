@@ -475,7 +475,7 @@ fn write_escaped(out: &mut String, s: &str, breaks: bool) {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static SPAN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

@@ -366,7 +366,7 @@ struct FreshEntry {
     #[doc(hidden)] pub lists: std::rc::Weak<NodeLists>,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static FRESH_NODE_LISTS: std::cell::RefCell<Vec<FreshEntry>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }

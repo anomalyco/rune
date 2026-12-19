@@ -14,7 +14,7 @@ use super::system::TextSystem;
 #[cfg(feature = "text-system-core")]
 fn with_engine<R>(f: impl FnOnce(&mut crate::system_text::SystemTextEngine) -> R) -> Option<R> {
     use std::cell::RefCell;
-    thread_local! {
+    rune_core::tls::thread_local! {
         static ENGINE: RefCell<Option<Option<crate::system_text::SystemTextEngine>>> =
             const { RefCell::new(None) };
     }

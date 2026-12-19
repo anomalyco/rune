@@ -98,7 +98,7 @@ struct VerifyProbe {
 }
 
 #[cfg(debug_assertions)]
-thread_local! {
+rune_core::tls::thread_local! {
     static VERIFY_OVERRIDE: Cell<Option<MemoVerifyMode>> = const { Cell::new(None) };
     static REGION_VERIFY_OVERRIDE: Cell<Option<MemoVerifyMode>> = const { Cell::new(None) };
     static STALE_WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };

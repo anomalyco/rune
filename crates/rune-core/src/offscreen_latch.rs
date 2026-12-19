@@ -9,10 +9,10 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::cell::Cell;
 #[cfg(not(target_arch = "wasm32"))]
-use std::thread::LocalKey;
+use crate::tls::LocalKey;
 
 #[cfg(not(target_arch = "wasm32"))]
-thread_local! {
+crate::tls::thread_local! {
     static OFFSCREEN_DIALOGS_SUPPRESSED: Cell<usize> = const { Cell::new(0) };
     static OFFSCREEN_REFUSAL_KEYS_SUPPRESSED: Cell<usize> = const { Cell::new(0) };
 }

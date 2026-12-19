@@ -134,7 +134,7 @@ impl<T> ColdRcPool<T> {
 
 #[inline]
 pub(crate) fn pop_cold_rc<T: 'static>(
-    key: &'static std::thread::LocalKey<RefCell<ColdRcPool<T>>>,
+    key: &'static rune_core::tls::LocalKey<RefCell<ColdRcPool<T>>>,
 ) -> Option<Rc<T>> {
     key.try_with(|cell| cell.try_borrow_mut().ok()?.pop()).ok().flatten()
 }
@@ -144,7 +144,7 @@ pub(crate) fn pop_cold_rc<T: 'static>(
 /// borrow.
 #[inline]
 pub(crate) fn park_cold_rc<T: 'static>(
-    key: &'static std::thread::LocalKey<RefCell<ColdRcPool<T>>>,
+    key: &'static rune_core::tls::LocalKey<RefCell<ColdRcPool<T>>>,
     rc: Rc<T>,
     max_len: usize,
     rest_hook: fn(),
@@ -175,7 +175,7 @@ fn register_cold_hooks_cold(rest_hook: fn(), trim_hook: fn()) {
 }
 
 pub(crate) fn trim_cold_rc_pool<T: 'static>(
-    key: &'static std::thread::LocalKey<RefCell<ColdRcPool<T>>>,
+    key: &'static rune_core::tls::LocalKey<RefCell<ColdRcPool<T>>>,
 ) {
     let drained = key
         .try_with(|cell| cell.try_borrow_mut().ok().map(|mut p| p.trim(COLD_POOL_TRIM_KEEP)))
@@ -185,7 +185,7 @@ pub(crate) fn trim_cold_rc_pool<T: 'static>(
 }
 
 pub(crate) fn clear_cold_rc_pool<T: 'static>(
-    key: &'static std::thread::LocalKey<RefCell<ColdRcPool<T>>>,
+    key: &'static rune_core::tls::LocalKey<RefCell<ColdRcPool<T>>>,
 ) {
     let drained =
         key.try_with(|cell| cell.try_borrow_mut().ok().map(|mut p| p.clear())).ok().flatten();
@@ -194,7 +194,7 @@ pub(crate) fn clear_cold_rc_pool<T: 'static>(
 
 #[cfg(test)]
 pub(crate) fn cold_rc_pool_stats<T: 'static>(
-    key: &'static std::thread::LocalKey<RefCell<ColdRcPool<T>>>,
+    key: &'static rune_core::tls::LocalKey<RefCell<ColdRcPool<T>>>,
 ) -> (usize, usize, usize) {
     key.try_with(|cell| {
         cell.try_borrow().map_or((0, 0, 0), |p| (p.items.len(), p.retained_bytes(), p.lease.bytes()))
@@ -202,7 +202,7 @@ pub(crate) fn cold_rc_pool_stats<T: 'static>(
     .unwrap_or((0, 0, 0))
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static VISUAL_EXTRA_POOL: RefCell<ColdRcPool<VisualExtra>> =
         const { RefCell::new(ColdRcPool::new(&COLD_POOL_GAUGE)) };
 }

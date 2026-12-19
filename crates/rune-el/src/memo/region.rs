@@ -92,7 +92,7 @@ fn region_inner(key: &mut dyn MemoKeySlot, version: u64, build: &mut dyn FnMut()
 }
 
 #[cfg(debug_assertions)]
-thread_local! {
+rune_core::tls::thread_local! {
     static REGION_WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 

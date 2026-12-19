@@ -562,7 +562,7 @@ impl TextSystem {
         before: &std::collections::HashSet<u64, S>,
         budget: usize,
     ) -> usize {
-        thread_local! { static PASS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+        rune_core::tls::thread_local! { static PASS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
         let pass = PASS.with(|p| {
             let next = (p.get().wrapping_add(1) & PREPARED_MASK).max(1);
             p.set(next);

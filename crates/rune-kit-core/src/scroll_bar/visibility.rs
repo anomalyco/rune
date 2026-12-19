@@ -14,7 +14,7 @@ use rune::machine::Effects;
 /// end) glide too rather than cutting it short.
 const GLIDE_SPAN: f64 = 0.5;
 
-thread_local! {
+rune_core::tls::thread_local! {
     static GLIDE_SUPPRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

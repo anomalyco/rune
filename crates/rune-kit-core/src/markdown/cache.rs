@@ -233,7 +233,7 @@ pub fn trim_unused() {
     super::text_links::trim_unused();
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     // Pure font-independent parsed-document caches shared across windows; rested once all runtimes rest.
     pub(super) static CACHE: RefCell<Cache> = RefCell::new(Cache::new(CACHE_BYTES));
     /// Sources drawn while still arriving ([`Markdown::streaming`]), parsed with their tail
@@ -292,7 +292,7 @@ pub(super) fn stream_cached_with_transform(src: &str, dialect: Dialect, transfor
 }
 
 fn cached_in(
-    tls: &'static std::thread::LocalKey<RefCell<Cache>>,
+    tls: &'static rune_core::tls::LocalKey<RefCell<Cache>>,
     src: &str,
     parse: fn(&str, Dialect) -> (ParsedDoc, bool, Option<usize>),
     streaming: bool,

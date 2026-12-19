@@ -715,7 +715,7 @@ impl RuntimeCore {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! { static ELEMENTS_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+rune_core::tls::thread_local! { static ELEMENTS_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub fn count_elements_builds<R>(f: impl FnOnce() -> R) -> (R, usize) {
     ELEMENTS_BUILDS.with(|c| c.set(0));

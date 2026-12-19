@@ -12,7 +12,7 @@ pub mod time {
 
     use crate::time::{Instant, turn_now};
 
-    thread_local! {
+    crate::tls::thread_local! {
         static CURRENT: Cell<Option<Instant>> = const { Cell::new(None) };
         static LAST: Cell<Option<Instant>> = const { Cell::new(None) };
     }
@@ -86,7 +86,7 @@ pub mod press_activation {
         Activating,
     }
 
-    thread_local! {
+    crate::tls::thread_local! {
         static CURRENT: Cell<PlatformActivation> = const { Cell::new(PlatformActivation::Unknown) };
     }
 

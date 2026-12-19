@@ -5,7 +5,7 @@ use super::super::*;
 
 const MAX_DIRTY_SCRATCH_CAP: usize = 256;
 
-thread_local! {
+rune_core::tls::thread_local! {
     static DIRTY_FOUND_SCRATCH: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
     static DIRTY_PARAGRAPHS_SCRATCH: std::cell::RefCell<Vec<Paragraph>> = const { std::cell::RefCell::new(Vec::new()) };
 }

@@ -59,7 +59,7 @@ fn parse_strict_env(raw: &str) -> bool {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static FAKE_STRICT_ENV: RefCell<Option<(Option<String>, Option<String>)>> = const { RefCell::new(None) };
 }
 
@@ -366,7 +366,7 @@ impl SeenHashes {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static SEEN_HASHES: RefCell<SeenHashes> = const {
         RefCell::new(SeenHashes {
             slots: Vec::new(),
@@ -618,7 +618,7 @@ fn root_path(root: &El) -> &str {
 
 /// Prints each duplicate once per key for the life of the process.
 #[doc(hidden)] pub fn warn_once(found: &[DuplicateKey]) {
-    thread_local! { static WARNED: RefCell<HashSet<String>> = Default::default(); }
+    rune_core::tls::thread_local! { static WARNED: RefCell<HashSet<String>> = Default::default(); }
     if found.is_empty() {
         return;
     }

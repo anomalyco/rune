@@ -743,7 +743,7 @@ impl StrikeSpanIndex {
 const INLINE_LAYOUT_SPANS: usize = 64;
 const MAX_LAYOUT_SPAN_SCRATCH: usize = 2048;
 
-thread_local! {
+rune_core::tls::thread_local! {
     static LAYOUT_SPAN_SCRATCH: std::cell::Cell<Vec<usize>> = const { std::cell::Cell::new(Vec::new()) };
 }
 

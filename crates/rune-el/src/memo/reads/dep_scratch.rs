@@ -4,7 +4,7 @@ const INLINE_DEP_CAP: usize = 8;
 const POOLED_DEP_CAP: usize = 64;
 const MAX_POOLED_DEP_VECS: usize = 4;
 
-thread_local! {
+rune_core::tls::thread_local! {
     static DEP_SCRATCH_POOL: std::cell::RefCell<Vec<Vec<crate::tracked::RecordedDep>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }

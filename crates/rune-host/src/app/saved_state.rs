@@ -523,7 +523,7 @@ fn read_slice<'a>(buf: &'a [u8], cursor: &mut usize, len: usize) -> Option<&'a [
     Some(slice)
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static PENDING_SAVED_STATE: RefCell<Option<SavedBundle>> = const { RefCell::new(None) };
 }
 

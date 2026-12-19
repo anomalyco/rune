@@ -184,7 +184,7 @@ struct AsciiCmapEntry {
     mask: u128,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static ASCII_CMAP_CACHE: std::cell::RefCell<([AsciiCmapEntry; ASCII_CMAP_CACHE_SLOTS], usize)> =
         const {
             std::cell::RefCell::new((

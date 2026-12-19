@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 static HEADLESS: AtomicBool = AtomicBool::new(false);
 static ACTIVE_SCOPED_HEADLESS: AtomicUsize = AtomicUsize::new(0);
 
-thread_local! {
+crate::tls::thread_local! {
     static HEADLESS_LOCAL: Cell<Option<bool>> = const { Cell::new(None) };
 }
 

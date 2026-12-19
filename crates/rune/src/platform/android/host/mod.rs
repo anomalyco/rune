@@ -542,7 +542,7 @@ pub(super) unsafe fn clear_bound_targets(env: *mut JNIEnv) {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
     static PENDING_SPECS: RefCell<Option<Vec<AnyWindowSpec>>> = const { RefCell::new(None) };
     static PENDING_RENDER_MODE: RefCell<Option<super::stack::render_error::AndroidRenderMode>> = const { RefCell::new(None) };

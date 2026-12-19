@@ -11,7 +11,7 @@ use crate::tracked::{
 
 static NEXT_SELECTOR_ID: AtomicU64 = AtomicU64::new(1);
 
-thread_local! {
+crate::tls::thread_local! {
     /// Active evaluation/validation stack on this thread, for rich cycle diagnostics.
     static ACTIVE_STACK: RefCell<Vec<(u64, Option<Rc<str>>)>> = const { RefCell::new(Vec::new()) };
 }

@@ -22,7 +22,7 @@ pub type SplitHook = Rc<dyn Fn(&'static str) -> SplitHookFuture>;
 
 static ACTIVE_HOOKS: AtomicUsize = AtomicUsize::new(0);
 
-thread_local! {
+rune_core::tls::thread_local! {
     static CURRENT_HOOK: RefCell<Option<SplitHook>> = const { RefCell::new(None) };
 }
 

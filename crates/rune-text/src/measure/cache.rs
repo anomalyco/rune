@@ -567,7 +567,7 @@ impl MeasureCache {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static CACHE: RefCell<MeasureCache> = RefCell::new(MeasureCache::default());
 }
 

@@ -16,7 +16,7 @@ use std::cell::{Cell, RefCell};
 use std::panic::Location;
 use std::sync::Once;
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// Nesting depth of active opt-in panic recovery (`catch_unwind`) scopes on this thread.
     static RECOVERY_SCOPE_DEPTH: Cell<usize> = const { Cell::new(0) };
     /// Whether the innermost active recovery scope on this thread opted into location capture.

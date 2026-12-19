@@ -119,7 +119,7 @@ pub(super) struct TabStripScratch {
     pub(super) group_prefix: Vec<usize>,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static TAB_STRIP_SCRATCH: RefCell<TabStripScratch> = {
         rune::register_thread_rest_hook(clear_tab_strip_scratch);
         rune::register_thread_trim_hook(clear_tab_strip_scratch);

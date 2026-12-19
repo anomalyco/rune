@@ -405,7 +405,7 @@ unsafe fn gnome_text_scaling_factor() -> Option<f32> {
 #[doc(hidden)] pub mod test_overrides {
     use std::cell::Cell;
 
-    thread_local! {
+    rune_core::tls::thread_local! {
         static SCALE: Cell<Option<f32>> = const { Cell::new(None) };
     }
 

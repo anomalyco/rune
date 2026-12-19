@@ -72,7 +72,7 @@ impl Default for ScrollMode {
 #[doc(hidden)] pub mod writes {
     use std::cell::Cell;
 
-    thread_local! { static COUNT: Cell<usize> = const { Cell::new(0) }; }
+    rune_core::tls::thread_local! { static COUNT: Cell<usize> = const { Cell::new(0) }; }
 
     #[doc(hidden)] pub fn note() { COUNT.with(|c| c.set(c.get() + 1)); }
 

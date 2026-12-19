@@ -17,7 +17,7 @@ pub struct SystemSubstitutionPrefs {
     pub smart_period: bool,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static TEST_REPLACEMENTS: RefCell<Option<Vec<(String, String)>>> = const { RefCell::new(None) };
     static TEST_PREFS: RefCell<Option<SystemSubstitutionPrefs>> = const { RefCell::new(None) };
     static TEST_QUOTES: RefCell<Option<[String; 4]>> = const { RefCell::new(None) };

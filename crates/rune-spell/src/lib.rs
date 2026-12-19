@@ -164,7 +164,7 @@ impl CheckedCache {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// Each checked text's misspelled words, by the text's hash, for one generation. The keys are
     /// already `FxHasher` digests, so re-hashing them with SipHash buys nothing.
     static CHECKED: RefCell<CheckedCache> = RefCell::new(CheckedCache::default());

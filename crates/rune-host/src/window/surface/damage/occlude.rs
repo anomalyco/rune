@@ -91,7 +91,7 @@ fn push_occluder(out: &mut Vec<[u32; 4]>, rect: [u32; 4]) {
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
-std::thread_local! {
+rune_core::tls::thread_local! {
     static PREFIX_SCAN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

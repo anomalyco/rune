@@ -8,7 +8,7 @@ pub use rune_core::handoff::{RELAUNCH_DROPS, without_relaunch_drops};
 static EXTRA: OnceLock<Vec<String>> = OnceLock::new();
 static APP_ID: OnceLock<String> = OnceLock::new();
 
-thread_local! {
+rune_core::tls::thread_local! {
     // Active thread-local `extra_args` slice for fallible `try_run*` calls so consecutive and
     // parallel tests stay isolated without latching the process-wide `EXTRA` `OnceLock`.
     static SCOPED_EXTRA: std::cell::Cell<Option<&'static [String]>> = const { std::cell::Cell::new(None) };

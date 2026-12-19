@@ -42,7 +42,7 @@ pub(crate) struct DeferredTextUndo {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static ALLOW_DEFER_TEXT_PATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PENDING_UNDO: std::cell::RefCell<Vec<DeferredTextUndo>> =
         const { std::cell::RefCell::new(Vec::new()) };

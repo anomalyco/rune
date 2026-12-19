@@ -341,7 +341,7 @@ pub enum ScriptPoint {
 
 #[doc(hidden)] pub static RUN: RwLock<Option<&'static HeadlessRun>> = RwLock::new(None);
 
-thread_local! {
+rune_core::tls::thread_local! {
     // Active thread-local `headless_run` slot for fallible `try_run*` calls so consecutive and
     // parallel tests never latch or overwrite the process-wide `RUN`.
     static SCOPED_RUN: std::cell::Cell<Option<Option<&'static HeadlessRun>>> = const { std::cell::Cell::new(None) };
@@ -434,7 +434,7 @@ pub fn headless_run() -> Option<&'static HeadlessRun> {
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
-thread_local! {
+rune_core::tls::thread_local! {
     #[doc(hidden)] pub static TEST_TURN_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_TURN_RUN: std::cell::Cell<Option<Option<&'static HeadlessRun>>> =
         const { std::cell::Cell::new(None) };
@@ -469,10 +469,10 @@ impl Drop for TestTurn {
 static HEADLESS_RUNTIME: AtomicBool = AtomicBool::new(false);
 // Per test thread, so tests that start headless runs don't change what other tests see.
 #[cfg(any(test, feature = "test-hooks"))]
-thread_local!(static HEADLESS_RUNTIME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+rune_core::tls::thread_local!(static HEADLESS_RUNTIME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 // Thread-local scope for fallible `try_run*` headless runs across all builds (including
 // integration tests and downstream `cargo test`, where `cfg!(test)` inside `rune` is false).
-thread_local!(static SCOPED_HEADLESS_RUNTIME: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+rune_core::tls::thread_local!(static SCOPED_HEADLESS_RUNTIME: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
 // Count of active `HeadlessRuntimeGuard` instances across all threads so worker threads calling
 // standalone `open_path` / `reveal_path` during a scoped `try_run*` stay suppressed without
 // weakening thread-local `headless_runtime_noted()` isolation.

@@ -203,7 +203,7 @@ impl DateOptionCache {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     // Pure calendar-label tables (bounded: <= 8 year ranges, 2 month tables, 4 day lengths).
     static DATE_OPTIONS: std::cell::RefCell<DateOptionCache> = const { std::cell::RefCell::new(DateOptionCache::new()) };
 }

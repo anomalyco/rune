@@ -59,7 +59,7 @@ fn clear_cuts_scratch() {
         .ok();
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static CUTS_SCRATCH: RefCell<Vec<u32>> = {
         rune::register_thread_rest_hook(clear_cuts_scratch);
         rune::register_thread_trim_hook(clear_cuts_scratch);

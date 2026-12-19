@@ -9,7 +9,7 @@ use rune_core::fx::FxHashMap;
 // `TypeId` and component-chosen history keys are trusted internal keys, so Fx skips SipHash.
 type Snapshots = FxHashMap<TypeId, FxHashMap<Rc<str>, Rc<dyn Any>>>;
 
-thread_local! {
+rune_core::tls::thread_local! {
     #[doc(hidden)] pub static SCOPES: RefCell<Vec<Snapshots>> = const { RefCell::new(Vec::new()) };
 }
 

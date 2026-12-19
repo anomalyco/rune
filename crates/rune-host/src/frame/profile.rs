@@ -23,7 +23,7 @@ mod enabled {
     use crate::time::Instant;
     use std::cell::Cell;
 
-    thread_local! {
+    rune_core::tls::thread_local! {
         static WALL: Cell<[f64; PHASES]> = const { Cell::new([0.0; PHASES]) };
         /// Raw thread-CPU units per phase (cycles on Windows, ns on Unix), converted in
         /// [`take`] so phases timed before Windows knows the cycles' rate convert once it does.
@@ -348,7 +348,7 @@ impl Drop for Scope {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static TEXT_SCOPES: std::cell::RefCell<Vec<Scope>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -431,7 +431,7 @@ fn enter_stage_boundary(
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static HOST_SCOPES: std::cell::RefCell<Vec<Scope>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }

@@ -506,7 +506,7 @@ static ACTIVE_LISTENERS: AtomicUsize = AtomicUsize::new(0);
 static LISTENER_EPOCH: AtomicU64 = AtomicU64::new(0);
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry::new());
 
-thread_local! {
+crate::tls::thread_local! {
     static IN_DISPATCH: Cell<bool> = const { Cell::new(false) };
 }
 

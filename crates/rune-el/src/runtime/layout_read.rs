@@ -217,7 +217,7 @@ struct FallbackSlot {
     lookup: unsafe fn(*const (), &str) -> Option<[f32; 4]>,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static SEEN_RECT_FALLBACK: Cell<Option<FallbackSlot>> = const { Cell::new(None) };
     static FALLBACK_CONFIG: Cell<Option<FallbackConfig>> = const { Cell::new(None) };
     static FALLBACK_SUPPRESSED: Cell<bool> = const { Cell::new(false) };

@@ -177,7 +177,7 @@ pub(in crate::markdown) fn trim_unused() {
         .ok();
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static INITIALIZED: Cell<bool> = const { Cell::new(false) };
     static CACHE: RefCell<TextLinksCache> = RefCell::new(TextLinksCache::new());
 }

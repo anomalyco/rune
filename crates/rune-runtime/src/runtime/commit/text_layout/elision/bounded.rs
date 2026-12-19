@@ -6,7 +6,7 @@ use super::super::{FIT_SLACK, Rc, TextSpec, TextSystem};
 use super::{Elision, cut_bounds, last_line_width, spec_elide_keys, spec_middle_options};
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static CLAMP_MAX_LAYOUT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CLAMP_MAX_CUT_BOUNDS_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

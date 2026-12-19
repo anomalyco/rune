@@ -173,7 +173,7 @@ impl WindowsCache {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static VIEW_SCOPE: std::cell::Cell<Option<(SystemScrollBars, u64)>> = const { std::cell::Cell::new(None) };
 }
 
@@ -347,7 +347,7 @@ fn platform_generation() -> u64 {
 
     use super::SystemScrollBars;
 
-    thread_local! {
+    rune_core::tls::thread_local! {
         static STATE: Cell<Option<SystemScrollBars>> = const { Cell::new(None) };
         #[cfg(not(target_arch = "wasm32"))]
         static GENERATION: Cell<u64> = const { Cell::new(0) };

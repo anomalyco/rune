@@ -19,6 +19,9 @@ compile_error!(
 ))]
 extern crate rune_window as winit;
 
+#[doc(hidden)]
+pub use rune_core::tls;
+
 #[cfg(all(feature = "flat-core", not(feature = "full-runtime")))]
 mod flat_core;
 #[cfg(all(feature = "flat-core", not(feature = "full-runtime")))]

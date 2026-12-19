@@ -2,7 +2,7 @@
 
 use super::WindowSpec;
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// Windows [`open_window`] asked for, which the event loop starts at the end of its turn.
     static OPENED: std::cell::RefCell<Vec<AnyWindowSpec>> = const { std::cell::RefCell::new(Vec::new()) };
 }

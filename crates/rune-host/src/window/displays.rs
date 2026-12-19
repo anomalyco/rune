@@ -29,7 +29,7 @@ pub use watch::DisplayEvent;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[doc(hidden)] pub use watch::{ActiveSpaceWatch, DisplayWatch};
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// The native windows made on this thread, to read monitors from.
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     static WINDOWS: RefCell<Vec<Weak<Window>>> = const { RefCell::new(Vec::new()) };

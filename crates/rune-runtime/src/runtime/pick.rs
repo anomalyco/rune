@@ -748,7 +748,7 @@ impl HoverPickScratch {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static HOVER_PICK_SCRATCH: std::cell::RefCell<HoverPickScratch> =
         const { std::cell::RefCell::new(HoverPickScratch::new()) };
     static HOVER_PICK_HOOKS_REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

@@ -131,7 +131,7 @@ impl CleanDirtyScratch {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static CLEAN_DIRTY_SCRATCH: std::cell::RefCell<CleanDirtyScratch> =
         std::cell::RefCell::new(CleanDirtyScratch::default());
 }

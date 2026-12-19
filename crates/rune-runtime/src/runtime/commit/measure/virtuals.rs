@@ -12,7 +12,7 @@ use super::*;
 #[doc(hidden)] pub use scroll_ctx::collect_virtual_inputs;
 use scroll_ctx::{AxisScrollCtx, HintedIter, OwnedAxisScrollCtx, WindowedList, windowed_lists};
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// Per-pass uniform definite cell height `(grid_node_id, commits, height_bits)` recorded by
     /// `populate_virtual_children` and consumed once by `measure_virtuals_matching`.
     static UNIFORM_GRID_CELL_H: std::cell::Cell<Option<(NodeId, u64, u32)>> = const { std::cell::Cell::new(None) };

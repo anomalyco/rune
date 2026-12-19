@@ -276,7 +276,7 @@ impl KitTheme {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     // Immutable default `KitTheme::neutral()` singleton; derived kits are keyed by `KitEnv` inside.
     static NEUTRAL: KitTheme = KitTheme::neutral();
 }

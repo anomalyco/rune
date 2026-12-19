@@ -11,7 +11,7 @@ static LEARN_REV: AtomicU64 = AtomicU64::new(0);
 
 type TestMisspelledFn = fn(&str) -> Vec<(usize, usize)>;
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// Thread-local deterministic checker override for headless cross-platform tests.
     static TEST_OVERRIDE: Cell<Option<TestMisspelledFn>> = const { Cell::new(None) };
     /// Bumped when [`TEST_OVERRIDE`] changes so accessibility stamps invalidate on this thread.

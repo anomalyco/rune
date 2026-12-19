@@ -45,7 +45,7 @@ pub struct ImageFrame<'a> {
 /// Chromium's 16 point broken-image glyph, as straight-alpha RGBA.
 const BROKEN: &[u8; 1024] = include_bytes!("broken-image.rgba");
 
-thread_local! {
+rune_core::tls::thread_local! {
     // Immutable 16x16 broken-image placeholder `Pixels` shared across runtimes on this thread.
     static BROKEN_PIXELS: Pixels = {
         let p = Pixels::new();

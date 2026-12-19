@@ -26,7 +26,7 @@ impl ParagraphVecPool {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static PARAGRAPH_VEC_POOL: std::cell::RefCell<ParagraphVecPool> =
         std::cell::RefCell::new(ParagraphVecPool::default());
 }

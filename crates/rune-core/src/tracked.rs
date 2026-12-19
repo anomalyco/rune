@@ -153,7 +153,7 @@ impl ReadStack {
     }
 }
 
-thread_local! {
+crate::tls::thread_local! {
     /// Monotonic per-thread mutation epoch (starts at 1; bumped on thread-exclusive Tracked writes/drops and local selector invalidations).
     static WRITE_EPOCH: Cell<u64> = const { Cell::new(1) };
     /// How many regions are building: reads are recorded only inside one.
