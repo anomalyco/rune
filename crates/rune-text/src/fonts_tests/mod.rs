@@ -14,5 +14,5 @@ mod on_demand_tests;
 mod optical_scale_tests;
 mod shared_fonts_tests;
 pub(crate) mod system_fonts;
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 mod woff2_tests;

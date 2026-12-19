@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use crate::fonts::blob::FontBlob;
 
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 mod glyf;
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 mod sfnt;
 
 /// Four-byte big-endian WOFF2 file signature (`"wOF2"`).
@@ -18,31 +18,31 @@ pub const WOFF2_SIGNATURE: u32 = 0x774F_4632;
 /// matching [`crate::fonts::full_faces::MAX_FONT_BYTES`].
 pub const MAX_WOFF2_DECOMPRESSED_BYTES: usize = crate::fonts::full_faces::MAX_FONT_BYTES;
 
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 const FLAVOR_TRUETYPE: u32 = 0x0001_0000;
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 const FLAVOR_CFF: u32 = 0x4F54_544F; // "OTTO"
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 const FLAVOR_APPLE_TRUE: u32 = 0x7472_7565; // "true"
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 const FLAVOR_COLLECTION: u32 = 0x7474_6366; // "ttcf"
 
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 const TTC_V1: u32 = 0x0001_0000;
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 const TTC_V2: u32 = 0x0002_0000;
 
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 const MAX_WOFF2_TABLES: u16 = 512;
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 const MAX_COLLECTION_FONTS: u16 = 256;
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 const WOFF2_HEADER_LEN: usize = 48;
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 const HEAD_CHECKSUM_MAGIC: u32 = 0xB1B0_AFBA;
 
 /// Known OpenType table tags indexed by WOFF2 table-directory flags bits `0..=5` (W3C WOFF2 §5 Table 1).
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 const KNOWN_TAGS: [[u8; 4]; 63] = [
     *b"cmap", *b"head", *b"hhea", *b"hmtx", *b"maxp", *b"name", *b"OS/2", *b"post",
     *b"cvt ", *b"fpgm", *b"glyf", *b"loca", *b"prep", *b"CFF ", *b"VORG", *b"EBDT",
@@ -75,7 +75,7 @@ pub enum Woff2Error {
     InvalidTransform(&'static str),
     /// WOFF2 font collection (`ttcf`) directory is malformed.
     InvalidCollection(&'static str),
-    /// Native WOFF2 decoding is disabled (enable the opt-in `woff2` feature).
+    /// WOFF2 decoding is disabled (enable the opt-in `woff2` feature).
     Unsupported,
 }
 
@@ -95,7 +95,7 @@ impl fmt::Display for Woff2Error {
             }
             Self::InvalidTransform(msg) => write!(f, "invalid WOFF2 table transform: {msg}"),
             Self::InvalidCollection(msg) => write!(f, "invalid WOFF2 collection directory: {msg}"),
-            Self::Unsupported => f.write_str("WOFF2 decoding requires the `woff2` feature on native targets"),
+            Self::Unsupported => f.write_str("WOFF2 decoding requires the `woff2` feature"),
         }
     }
 }
@@ -116,7 +116,7 @@ pub fn decode_woff2(bytes: &[u8]) -> Result<Vec<u8>, Woff2Error> {
 
 /// Decodes a WOFF2 font container into raw SFNT (TTF, OTF, or TTC) bytes, rejecting any input,
 /// declared SFNT size, Brotli stream expansion, or reconstructed output exceeding `max_bytes`.
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 pub fn decode_woff2_with_limit(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, Woff2Error> {
     if bytes.len() < 4 || !is_woff2(bytes) {
         return Err(Woff2Error::InvalidSignature);
@@ -186,9 +186,9 @@ pub fn decode_woff2_with_limit(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>
 /// Decodes a WOFF2 font container into raw SFNT (TTF, OTF, or TTC) bytes, rejecting any input,
 /// declared SFNT size, Brotli stream expansion, or reconstructed output exceeding `max_bytes`.
 ///
-/// Without the opt-in `woff2` feature on native targets, non-WOFF2 inputs return
+/// Without the opt-in `woff2` feature, non-WOFF2 inputs return
 /// [`Woff2Error::InvalidSignature`] and WOFF2 containers return [`Woff2Error::Unsupported`].
-#[cfg(not(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(not(feature = "woff2"))]
 pub fn decode_woff2_with_limit(bytes: &[u8], _max_bytes: usize) -> Result<Vec<u8>, Woff2Error> {
     if bytes.len() < 4 || !is_woff2(bytes) {
         return Err(Woff2Error::InvalidSignature);
@@ -196,24 +196,24 @@ pub fn decode_woff2_with_limit(bytes: &[u8], _max_bytes: usize) -> Result<Vec<u8
     Err(Woff2Error::Unsupported)
 }
 
-#[cfg(not(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(not(feature = "woff2"))]
 fn warn_woff2_disabled_once() {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         eprintln!(
-            "rune-text: dropping WOFF2 font because native WOFF2 decoding is disabled; enable the `woff2` Cargo feature"
+            "rune-text: dropping WOFF2 font because WOFF2 decoding is disabled; enable the `woff2` Cargo feature"
         );
     }
 }
 
 /// Decodes a WOFF2 font for registration, emitting a one-time stderr warning when a WOFF2 font
-/// is dropped because the opt-in native `woff2` Cargo feature is disabled.
+/// is dropped because the opt-in `woff2` Cargo feature is disabled.
 pub fn decode_woff2_for_registration(bytes: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
-    #[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(feature = "woff2")]
     {
         decode_woff2_with_limit(bytes, max_bytes).ok()
     }
-    #[cfg(not(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown"))))]
+    #[cfg(not(feature = "woff2"))]
     {
         match decode_woff2_with_limit(bytes, max_bytes) {
             Ok(decoded) => Some(decoded),
@@ -257,7 +257,7 @@ pub fn normalize_static_font(data: &'static [u8]) -> Option<FontBlob> {
 
 // ---------------------------------------------------------------------------------------------
 
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 struct Woff2Header {
     flavor: u32,
     num_tables: u16,
@@ -268,7 +268,7 @@ struct Woff2Header {
     priv_length: usize,
 }
 
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 #[derive(Clone, Copy)]
 pub struct TableEntry {
     pub tag: [u8; 4],
@@ -277,24 +277,24 @@ pub struct TableEntry {
     pub transformed: bool,
 }
 
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 pub struct CollectionFont {
     pub flavor: u32,
     pub table_indices: Vec<usize>,
 }
 
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 pub struct CollectionDirectory {
     pub version: u32,
     pub fonts: Vec<CollectionFont>,
 }
 
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 fn is_single_flavor(flavor: u32) -> bool {
     matches!(flavor, FLAVOR_TRUETYPE | FLAVOR_CFF | FLAVOR_APPLE_TRUE)
 }
 
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 fn parse_header(
     cur: &mut Cursor<'_>,
     input_len: usize,
@@ -350,7 +350,7 @@ fn parse_header(
     })
 }
 
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 fn validate_trailing_blocks(
     header: &Woff2Header,
     comp_padded_end: usize,
@@ -377,7 +377,7 @@ fn validate_trailing_blocks(
     Ok(())
 }
 
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 fn parse_table_directory(
     cur: &mut Cursor<'_>,
     num_tables: u16,
@@ -440,7 +440,7 @@ fn parse_table_directory(
     Ok(entries)
 }
 
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 fn check_unique_tags(entries: &[TableEntry]) -> Result<(), Woff2Error> {
     for i in 0..entries.len() {
         for j in (i + 1)..entries.len() {
@@ -452,7 +452,7 @@ fn check_unique_tags(entries: &[TableEntry]) -> Result<(), Woff2Error> {
     Ok(())
 }
 
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 fn parse_collection_directory(
     cur: &mut Cursor<'_>,
     total_tables: usize,
@@ -494,7 +494,7 @@ fn parse_collection_directory(
 
 /// Decompresses a Brotli stream with strict output bounds so zip-bomb inputs abort before
 /// allocating or expanding beyond `min(expected, max_bytes)`.
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 fn decompress_bounded(
     compressed: &[u8],
     expected: usize,
@@ -523,20 +523,20 @@ fn decompress_bounded(
     Ok(out)
 }
 
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 #[inline]
 pub fn round4(n: usize) -> Option<usize> {
     n.checked_add(3).map(|v| v & !3)
 }
 
 /// Bounds-checked big-endian binary reader used across WOFF2 parsing and table reconstruction.
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 pub struct Cursor<'a> {
     data: &'a [u8],
     pos: usize,
 }
 
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 impl<'a> Cursor<'a> {
     #[inline]
     pub fn new(data: &'a [u8]) -> Self {
@@ -627,10 +627,10 @@ impl<'a> Cursor<'a> {
     }
 }
 
-#[cfg(all(test, any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(test, feature = "woff2"))]
 mod tests;
 
-#[cfg(all(test, not(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))))]
+#[cfg(all(test, not(feature = "woff2")))]
 mod disabled_tests {
     use std::sync::Arc;
 
@@ -643,7 +643,7 @@ mod disabled_tests {
     const GEIST_TTF: &[u8] = include_bytes!("../../../../../www/public/fonts/geist.ttf");
 
     #[test]
-    fn disabled_native_woff2_reports_unsupported_and_passes_sfnt_through() {
+    fn disabled_woff2_reports_unsupported_and_passes_sfnt_through() {
         assert!(is_woff2(GEIST_WOFF2));
         assert!(!is_woff2(GEIST_TTF));
         assert_eq!(decode_woff2(GEIST_WOFF2), Err(Woff2Error::Unsupported));
