@@ -131,8 +131,8 @@ fn sorted_count(sorted: &[(u64, u32)], h: u64) -> usize {
 }
 
 /// Returns `true` when `needle` does not appear byte-identically at any unchanged index outside
-/// `diffs` (matching `diff.rs`'s middle-slice uniqueness guard `!new_hashes.contains(&h)` /
-/// `!old_hashes.contains(&h)` so duplicate unchanged instances stay in exact parity).
+/// `diffs` (matching `flat_rect.rs`'s middle-slice uniqueness guard `!counts[&h].seen_new` /
+/// `!counts[&h].seen_old` so duplicate unchanged instances stay in exact parity).
 fn absent_outside_diffs(slice: &[Instance], diffs: &[usize], needle: &Instance) -> bool {
     let needle_bytes = bytemuck::bytes_of(needle);
     let mut cursor = 0usize;
@@ -158,9 +158,55 @@ fn absent_outside_diffs(slice: &[Instance], diffs: &[usize], needle: &Instance) 
     true
 }
 
+/// Compacts `cands[..*len]` to keep only entries absent outside `diffs`, then refills up to
+/// `MAX_RUN_CANDIDATES` from `rest` so an early duplicate cannot crowd out a later valid candidate
+/// when a single contiguous run exceeds `MAX_RUN_CANDIDATES`.
+#[allow(clippy::too_many_arguments)]
+fn compact_and_refill_cands(
+    slice: &[Instance],
+    diffs: &[usize],
+    rest: std::ops::Range<usize>,
+    hash_of: impl Fn(usize) -> u64,
+    is_unique: impl Fn(u64) -> bool,
+    out_has_hash: impl Fn(u64) -> bool,
+    cands: &mut [(usize, u64); MAX_RUN_CANDIDATES],
+    len: &mut usize,
+) {
+    let mut write = 0usize;
+    for read in 0..*len {
+        let (idx, h) = cands[read];
+        if absent_outside_diffs(slice, diffs, &slice[idx]) {
+            cands[write] = (idx, h);
+            write += 1;
+        }
+    }
+    *len = write;
+    for k in rest {
+        if *len >= MAX_RUN_CANDIDATES {
+            break;
+        }
+        let idx = diffs[k];
+        if is_flat_opaque_rect(&slice[idx]) {
+            let h = hash_of(k);
+            if is_unique(h)
+                && !out_has_hash(h)
+                && !cands[..*len].iter().any(|&(_, ch)| ch == h)
+                && absent_outside_diffs(slice, diffs, &slice[idx])
+            {
+                cands[*len] = (idx, h);
+                *len += 1;
+            }
+        }
+    }
+}
+
 /// Pairs unique (`+1` / `-1`) same-style opaque `Kind::Rect` instances within one contiguous run
 /// of mismatched indices (`diffs[run_start..run_end]`), enforcing strictly increasing
 /// `(old_idx, new_idx)` painter order to mirror `flat_rect::collect_gap_pairs`.
+///
+/// `absent_outside_diffs` scans are deferred until `shared_opaque_interior` matches a better pair
+/// (and cached per candidate), except on a side whose run exceeds `MAX_RUN_CANDIDATES`, where
+/// compacting preserves exact cap-boundary parity with `flat_rect::collect_gap_pairs`.
 #[allow(clippy::too_many_arguments)]
 fn collect_run_pairs(
     old: &[Instance],
@@ -178,39 +224,82 @@ fn collect_run_pairs(
         return;
     }
     let mut old_cands = [(0usize, 0u64); MAX_RUN_CANDIDATES];
+    let mut old_ok: [Option<bool>; MAX_RUN_CANDIDATES] = [None; MAX_RUN_CANDIDATES];
     let mut old_n = 0usize;
+    let mut old_overflow: Option<usize> = None;
     let mut new_cands = [(0usize, 0u64); MAX_RUN_CANDIDATES];
+    let mut new_ok: [Option<bool>; MAX_RUN_CANDIDATES] = [None; MAX_RUN_CANDIDATES];
     let mut new_n = 0usize;
+    let mut new_overflow: Option<usize> = None;
+    let run_end = run.end;
     for k in run {
         let idx = diffs[k];
-        if old_n < MAX_RUN_CANDIDATES && is_flat_opaque_rect(&old[idx]) {
+        if old_overflow.is_none() && is_flat_opaque_rect(&old[idx]) {
             let h = hash_of_old(k);
             if is_unique_old(h)
                 && !out.iter().any(|p| p.old_hash == h)
                 && !old_cands[..old_n].iter().any(|&(_, ch)| ch == h)
-                && absent_outside_diffs(old, diffs, &old[idx])
             {
-                old_cands[old_n] = (idx, h);
-                old_n += 1;
+                if old_n < MAX_RUN_CANDIDATES {
+                    old_cands[old_n] = (idx, h);
+                    old_n += 1;
+                } else {
+                    old_overflow = Some(k);
+                }
             }
         }
-        if new_n < MAX_RUN_CANDIDATES && is_flat_opaque_rect(&new[idx]) {
+        if new_overflow.is_none() && is_flat_opaque_rect(&new[idx]) {
             let h = hash_of_new(k);
             if is_unique_new(h)
                 && !out.iter().any(|p| p.new_hash == h)
                 && !new_cands[..new_n].iter().any(|&(_, ch)| ch == h)
-                && absent_outside_diffs(new, diffs, &new[idx])
             {
-                new_cands[new_n] = (idx, h);
-                new_n += 1;
+                if new_n < MAX_RUN_CANDIDATES {
+                    new_cands[new_n] = (idx, h);
+                    new_n += 1;
+                } else {
+                    new_overflow = Some(k);
+                }
             }
         }
     }
     if old_n == 0 || new_n == 0 {
         return;
     }
+    if let Some(first_k) = old_overflow {
+        compact_and_refill_cands(
+            old,
+            diffs,
+            first_k..run_end,
+            &hash_of_old,
+            &is_unique_old,
+            |h| out.iter().any(|p| p.old_hash == h),
+            &mut old_cands,
+            &mut old_n,
+        );
+        if old_n == 0 {
+            return;
+        }
+        old_ok[..old_n].fill(Some(true));
+    }
+    if let Some(first_k) = new_overflow {
+        compact_and_refill_cands(
+            new,
+            diffs,
+            first_k..run_end,
+            &hash_of_new,
+            &is_unique_new,
+            |h| out.iter().any(|p| p.new_hash == h),
+            &mut new_cands,
+            &mut new_n,
+        );
+        if new_n == 0 {
+            return;
+        }
+        new_ok[..new_n].fill(Some(true));
+    }
     let mut min_new_slot = 0usize;
-    for &(oi, oh) in &old_cands[..old_n] {
+    for (o_slot, &(oi, oh)) in old_cands[..old_n].iter().enumerate() {
         if out.len() >= MAX_SYM_HOLES || min_new_slot >= new_n {
             break;
         }
@@ -220,12 +309,27 @@ fn collect_run_pairs(
             if out.last().is_some_and(|prev| oi <= prev.old_idx || nj <= prev.new_idx) {
                 continue;
             }
-            if let Some(inter) = shared_opaque_interior(&old[oi], &new[nj], size) {
-                let a = super::area_u64(inter);
-                if best.is_none_or(|b| a > b.1) {
-                    best = Some((slot, a, inter));
-                }
+            if new_ok[slot] == Some(false) {
+                continue;
             }
+            let Some(inter) = shared_opaque_interior(&old[oi], &new[nj], size) else {
+                continue;
+            };
+            let a = super::area_u64(inter);
+            if best.is_some_and(|b| a <= b.1) {
+                continue;
+            }
+            let old_absent = *old_ok[o_slot]
+                .get_or_insert_with(|| absent_outside_diffs(old, diffs, &old[oi]));
+            if !old_absent {
+                break;
+            }
+            let new_absent = *new_ok[slot]
+                .get_or_insert_with(|| absent_outside_diffs(new, diffs, &new[nj]));
+            if !new_absent {
+                continue;
+            }
+            best = Some((slot, a, inter));
         }
         if let Some((slot, _, inter)) = best {
             min_new_slot = slot + 1;
@@ -444,6 +548,19 @@ fn has_enclosing_or_middle_spatial_layer(old_prefix: &[Instance], old: &[Instanc
             }
         }
         if allow_sym {
+            // Reuse `old_layers`/`new_layers` (unused on the fast path and bounded by
+            // `FAST_DIFF_MAX`) to recover each `s.diffs` slot's already-computed hash without
+            // allocating `s.old`/`s.new` or re-running FNV-1a.
+            s.old_layers.clear();
+            s.old_layers.resize(m, 0);
+            s.new_layers.clear();
+            s.new_layers.resize(m, 0);
+            for &(h, slot) in &s.fast_old {
+                s.old_layers[slot as usize] = h;
+            }
+            for &(h, slot) in &s.fast_new {
+                s.new_layers[slot as usize] = h;
+            }
             let mut run_start = 0usize;
             while run_start < m {
                 let mut run_end = run_start + 1;
@@ -456,14 +573,16 @@ fn has_enclosing_or_middle_spatial_layer(old_prefix: &[Instance], old: &[Instanc
                     &s.diffs,
                     run_start..run_end,
                     size,
-                    |k| hash(&old[s.diffs[k]]),
-                    |k| hash(&new[s.diffs[k]]),
+                    |k| s.old_layers[k],
+                    |k| s.new_layers[k],
                     |h| sorted_count(&s.fast_old, h) == 1 && sorted_count(&s.fast_new, h) == 0,
                     |h| sorted_count(&s.fast_new, h) == 1 && sorted_count(&s.fast_old, h) == 0,
                     &mut s.sym_pairs,
                 );
                 run_start = run_end;
             }
+            s.old_layers.clear();
+            s.new_layers.clear();
             for &pair in &s.sym_pairs {
                 push_sym_diff_strips(
                     &old[pair.old_idx],

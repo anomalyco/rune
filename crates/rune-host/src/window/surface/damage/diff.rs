@@ -29,7 +29,20 @@ use layers::{
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use layers::middle_union;
 
-#[doc(hidden)] pub type Counts = HashMap<u64, (i32, usize), BuildHasherDefault<Hashed>>;
+/// Per-hash multiset tally across the trimmed `old` and `new` middle slices.
+///
+/// Tracks `seen_old` and `seen_new` independently of `net` because `old` and `new` entries are
+/// inserted interleaved while streaming: a hash present twice in `old` and once in `new` has
+/// `net == 1` with both flags set, keeping `flat_rect::collect_gap_pairs` uniqueness checks `O(1)`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[doc(hidden)] pub struct CountEntry {
+    pub net: i32,
+    pub seen_old: bool,
+    pub seen_new: bool,
+    pub at: usize,
+}
+
+#[doc(hidden)] pub type Counts = HashMap<u64, CountEntry, BuildHasherDefault<Hashed>>;
 
 /// The map's keys are hashes already, mixed once more: FNV's multiply carries only upward, so its
 /// low bits, which pick the bucket, come from the words' low bits alone, and most instances share
@@ -126,9 +139,9 @@ fn layer_markers_unchanged(
     counts: &Counts,
 ) -> bool {
     old.iter().zip(old_h).all(|(inst, h)| {
-        !matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) || counts[h].0 == 0
+        !matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) || counts[h].net == 0
     }) && new.iter().zip(new_h).all(|(inst, h)| {
-        !matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) || counts[h].0 == 0
+        !matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) || counts[h].net == 0
     })
 }
 
@@ -136,14 +149,20 @@ fn push_old(inst: &Instance, idx: usize, s: &mut Scratch, has_layer: &mut bool, 
     if matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) { *has_layer = true; }
     let h = hash(inst);
     s.old.push(h);
-    let entry = s.counts.entry(h).or_insert((0, idx));
-    if entry.0 < 0 {
+    let entry = s.counts.entry(h).or_insert(CountEntry {
+        net: 0,
+        seen_old: true,
+        seen_new: false,
+        at: idx,
+    });
+    if entry.net < 0 {
         *added -= 1;
         *matched += 1;
-    } else if entry.0 == 0 {
-        entry.1 = idx;
+    } else if entry.net == 0 {
+        entry.at = idx;
     }
-    entry.0 += 1;
+    entry.seen_old = true;
+    entry.net += 1;
 }
 
 /// Zero-allocation variant of `changed_with_occlude` returning inline [`InlineArea`].
@@ -312,17 +331,19 @@ fn changed_inner_inline(
         if matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) { has_layer = true; }
         let h = hash(inst);
         if let Some(entry) = s.counts.get_mut(&h) {
-            if entry.0 > 0 {
+            if entry.net > 0 {
                 matched += 1;
-                entry.0 -= 1;
+                entry.seen_new = true;
+                entry.net -= 1;
             } else {
                 added += 1;
                 if added > max_added {
                     let used = s.counts.len().max(s.old.len()).max(s.new.len());
                     return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::Many, allow_suffix_occlude, most_pct)), false, used);
                 }
-                if entry.0 == 0 { entry.1 = old.len() + i; }
-                entry.0 -= 1;
+                if entry.net == 0 { entry.at = old.len() + i; }
+                entry.seen_new = true;
+                entry.net -= 1;
             }
         } else {
             added += 1;
@@ -330,7 +351,12 @@ fn changed_inner_inline(
                 let used = s.counts.len().max(s.old.len()).max(s.new.len());
                 return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::Many, allow_suffix_occlude, most_pct)), false, used);
             }
-            s.counts.insert(h, (-1, old.len() + i));
+            s.counts.insert(h, CountEntry {
+                net: -1,
+                seen_old: false,
+                seen_new: true,
+                at: old.len() + i,
+            });
         }
         s.new.push(h);
     }
@@ -350,7 +376,7 @@ fn changed_inner_inline(
         let mut j = 0;
         let (mut old_gap, mut new_gap) = (0usize, 0usize);
         for (i, &h) in s.old.iter().enumerate() {
-            if counts[&h].0 != 0 { continue; }
+            if counts[&h].net != 0 { continue; }
             if j < s.new.len() && s.new[j] == h {
                 if old_gap < i
                     && new_gap < j
@@ -366,7 +392,7 @@ fn changed_inner_inline(
                 new_gap = j;
                 continue;
             }
-            while j < s.new.len() && counts[&s.new[j]].0 != 0 { j += 1; }
+            while j < s.new.len() && counts[&s.new[j]].net != 0 { j += 1; }
             if j >= s.new.len() || s.new[j] != h {
                 return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude, most_pct)), false, hash_used);
             }
@@ -383,7 +409,7 @@ fn changed_inner_inline(
             old_gap = i + 1;
             new_gap = j;
         }
-        if s.new[j..].iter().any(|h| counts[h].0 == 0) {
+        if s.new[j..].iter().any(|h| counts[h].net == 0) {
             return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude, most_pct)), false, hash_used);
         }
         if old_gap < s.old.len()
@@ -402,11 +428,11 @@ fn changed_inner_inline(
         let mut j = 0;
         let (mut old_gap, mut new_gap) = (0usize, 0usize);
         for (i, &h) in s.old.iter().enumerate() {
-            if counts[&h].0 != 0 {
+            if counts[&h].net != 0 {
                 step_layer_stack(&old[i], h, &mut old_base, &mut s.old_layers);
                 continue;
             }
-            while j < s.new.len() && counts[&s.new[j]].0 != 0 {
+            while j < s.new.len() && counts[&s.new[j]].net != 0 {
                 step_layer_stack(&new[j], s.new[j], &mut new_base, &mut s.new_layers);
                 j += 1;
             }
@@ -438,7 +464,7 @@ fn changed_inner_inline(
             new_gap = j;
         }
         for (k, &h) in s.new[j..].iter().enumerate() {
-            if counts[&h].0 == 0 {
+            if counts[&h].net == 0 {
                 let used = hash_used.max(s.each.len());
                 return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude, most_pct)), false, used);
             }
@@ -446,8 +472,8 @@ fn changed_inner_inline(
         }
         if old_base != new_base
             || (s.old_layers != s.new_layers
-                && s.old_layers.iter().all(|h| counts[h].0 == 0)
-                && s.new_layers.iter().all(|h| counts[h].0 == 0))
+                && s.old_layers.iter().all(|h| counts[h].net == 0)
+                && s.new_layers.iter().all(|h| counts[h].net == 0))
         {
             return (InlineArea::All, false, hash_used.max(s.each.len()));
         }
@@ -477,8 +503,8 @@ fn changed_inner_inline(
     }
     // In reading order, so neighbours gather before rectangles run out.
     if s.sym_pairs.is_empty() {
-        s.each.extend(counts.values().filter(|(n, _)| *n != 0).filter_map(|(_, at)| {
-            let inst = if *at < old.len() { &old[*at] } else { &new[*at - old.len()] };
+        s.each.extend(counts.values().filter(|e| e.net != 0).filter_map(|e| {
+            let inst = if e.at < old.len() { &old[e.at] } else { &new[e.at - old.len()] };
             if inst.kind() == Some(Kind::Layer) { return None; }
             bounds(inst, size)
         }));
@@ -487,7 +513,7 @@ fn changed_inner_inline(
         // collisions or unmatched excess occurrences still emit full bounds.
         let paired = &s.sym_pairs;
         for (i, &h) in s.old.iter().enumerate() {
-            if counts[&h].0 <= 0 || paired.iter().any(|p| p.old_idx == i) {
+            if counts[&h].net <= 0 || paired.iter().any(|p| p.old_idx == i) {
                 continue;
             }
             if old[i].kind() != Some(Kind::Layer)
@@ -497,7 +523,7 @@ fn changed_inner_inline(
             }
         }
         for (j, &h) in s.new.iter().enumerate() {
-            if counts[&h].0 >= 0 || paired.iter().any(|p| p.new_idx == j) {
+            if counts[&h].net >= 0 || paired.iter().any(|p| p.new_idx == j) {
                 continue;
             }
             if new[j].kind() != Some(Kind::Layer)

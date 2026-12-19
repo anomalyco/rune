@@ -418,9 +418,10 @@ fn collect_gap_pairs_inner(
     let mut old_n = 0usize;
     for i in old_gap {
         let h = old_hashes[i];
-        if counts[&h].0 == 1
+        let entry = counts[&h];
+        if entry.net == 1
+            && !entry.seen_new
             && is_flat_opaque_rect(&old[i])
-            && !new_hashes.contains(&h)
             && !out.iter().any(|p| p.old_hash == h)
             && !old_cands[..old_n].iter().any(|&(_, ch)| ch == h)
         {
@@ -438,9 +439,10 @@ fn collect_gap_pairs_inner(
     let mut new_n = 0usize;
     for j in new_gap {
         let h = new_hashes[j];
-        if counts[&h].0 == -1
+        let entry = counts[&h];
+        if entry.net == -1
+            && !entry.seen_old
             && is_flat_opaque_rect(&new[j])
-            && !old_hashes.contains(&h)
             && !out.iter().any(|p| p.new_hash == h)
             && !new_cands[..new_n].iter().any(|&(_, ch)| ch == h)
         {

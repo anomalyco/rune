@@ -639,3 +639,153 @@ fn pre_many_top_k_flat_rect_extraction_and_tight_glyph_clusters_localize_damage(
         "translucent resizing panel must fail closed to Area::Many"
     );
 }
+
+#[test]
+fn lazy_absent_outside_diffs_rejects_duplicates_and_picks_runner_up() {
+    let size = (1920u32, 1080u32);
+    let fill = [0.14, 0.15, 0.19, 1.0];
+    let old_panel = solid_rect(100.0, 100.0, 1000.0, 800.0, [0.0; 4], fill);
+    let dup_better = solid_rect(105.0, 100.0, 995.0, 800.0, [0.0; 4], fill);
+    let runner_up = solid_rect(150.0, 100.0, 950.0, 800.0, [0.0; 4], fill);
+    let g0 = glyph(4.0, 4.0, 1.0);
+    let g_tail_a = glyph(1900.0, 4.0, 2.0);
+    let g_tail_b = glyph(1900.0, 4.0, 3.0);
+    let anchor = glyph(20.0, 4.0, 9.0);
+
+    // Higher-overlap `new` candidate `dup_better` appears unchanged outside `diffs` (index 3),
+    // so both slot orderings must reject it and still pair `old_panel` with `runner_up`.
+    for (label, old_frame, new_frame, expected_pair) in [
+        (
+            "duplicate new before runner-up",
+            vec![old_panel, g0, anchor, dup_better, g_tail_a],
+            vec![dup_better, runner_up, anchor, dup_better, g_tail_b],
+            (0usize, 1usize),
+        ),
+        (
+            "runner-up before duplicate new",
+            vec![old_panel, g0, anchor, dup_better, g_tail_a],
+            vec![runner_up, dup_better, anchor, dup_better, g_tail_b],
+            (0usize, 0usize),
+        ),
+    ] {
+        let (mut sf, mut sg) = (Scratch::default(), Scratch::default());
+        let fast = changed(&old_frame, &new_frame, size, &mut sf);
+        let general = changed_general(&old_frame, &new_frame, size, &mut sg);
+        assert_eq!(fast, general, "{label}: fast/general parity");
+        assert_eq!(sf.counts_capacity(), 0, "{label}: fast path must stay HashMap-free");
+        assert_eq!(sf.sym_pairs.len(), 1, "{label}: expected runner-up pair");
+        assert_eq!((sf.sym_pairs[0].old_idx, sf.sym_pairs[0].new_idx), expected_pair, "{label}");
+        assert_eq!(
+            (sg.sym_pairs[0].old_idx, sg.sym_pairs[0].new_idx),
+            expected_pair,
+            "{label}: general"
+        );
+    }
+
+    // Duplicate `old` candidate is skipped without consuming `new_panel`, so the runner-up `old`
+    // rect still pairs with `new_panel`.
+    let valid_old = solid_rect(120.0, 100.0, 980.0, 800.0, [0.0; 4], fill);
+    let new_panel = solid_rect(140.0, 100.0, 960.0, 800.0, [0.0; 4], fill);
+    let old_dup_old = vec![old_panel, valid_old, anchor, old_panel, g_tail_a];
+    let new_dup_old = vec![new_panel, g0, anchor, old_panel, g_tail_b];
+    let (mut sf, mut sg) = (Scratch::default(), Scratch::default());
+    assert_eq!(
+        changed(&old_dup_old, &new_dup_old, size, &mut sf),
+        changed_general(&old_dup_old, &new_dup_old, size, &mut sg),
+        "duplicate old candidate must skip without consuming new_panel"
+    );
+    assert_eq!(sf.counts_capacity(), 0);
+    assert_eq!(sf.sym_pairs.len(), 1);
+    assert_eq!((sf.sym_pairs[0].old_idx, sf.sym_pairs[0].new_idx), (1, 0));
+
+    // A 17-rect contiguous run (> `MAX_RUN_CANDIDATES`, and `m = 18 > FAST_STACK_MAX`) whose
+    // first candidate is duplicated outside `diffs` must compact and still admit slot 16 to match
+    // `changed_general` without allocating `Scratch::old` or `Scratch::new`.
+    let mut ov_old = Vec::with_capacity(20);
+    let mut ov_new = Vec::with_capacity(20);
+    ov_old.push(old_panel);
+    ov_new.push(glyph(10.0, 50.0, 10.0));
+    for k in 1..16usize {
+        let cf = [0.2 + k as f32 * 0.03, 0.3, 0.4, 1.0];
+        ov_old.push(solid_rect(20.0, 50.0 + k as f32 * 20.0, 30.0, 12.0, [0.0; 4], cf));
+        ov_new.push(glyph(10.0, 50.0 + k as f32 * 20.0, 10.0 + k as f32));
+    }
+    ov_old.push(valid_old);
+    ov_new.push(new_panel);
+    ov_old.push(anchor);
+    ov_new.push(anchor);
+    ov_old.push(old_panel);
+    ov_new.push(old_panel);
+    ov_old.push(g_tail_a);
+    ov_new.push(g_tail_b);
+    let (mut sf_ov, mut sg_ov) = (Scratch::default(), Scratch::default());
+    assert_eq!(
+        changed(&ov_old, &ov_new, size, &mut sf_ov),
+        changed_general(&ov_old, &ov_new, size, &mut sg_ov),
+        "overflow run with duplicated first candidate must match changed_general"
+    );
+    assert_eq!((sf_ov.counts_capacity(), sf_ov.old.capacity(), sf_ov.new.capacity()), (0, 0, 0));
+    assert_eq!(sf_ov.sym_pairs.len(), 1);
+    assert_eq!((sf_ov.sym_pairs[0].old_idx, sf_ov.sym_pairs[0].new_idx), (16, 16));
+}
+
+#[test]
+fn count_entry_seen_sides_matches_hash_slices_for_duplicate_net_one() {
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<diff::CountEntry>(), 16);
+
+    let size = (1920u32, 1080u32);
+    let fill = [0.2, 0.35, 0.6, 1.0];
+    let a = solid_rect(100.0, 100.0, 800.0, 600.0, [0.0; 4], fill);
+    let b = solid_rect(120.0, 100.0, 780.0, 600.0, [0.0; 4], fill);
+    let c = solid_rect(140.0, 100.0, 760.0, 600.0, [0.0; 4], fill);
+    let anchor = glyph(10.0, 10.0, 1.0);
+    let extra = glyph(10.0, 30.0, 2.0);
+
+    let assert_seen_matches = |s: &Scratch, label: &str| {
+        for (&h, &entry) in &s.counts {
+            assert_eq!(entry.seen_old, s.old.contains(&h), "{label}: seen_old mismatch");
+            assert_eq!(entry.seen_new, s.new.contains(&h), "{label}: seen_new mismatch");
+        }
+    };
+
+    // Twice in `old`, once in `new` (`net == 1`, both sides seen): must not pair as unique-to-`old`.
+    let mut s = Scratch::default();
+    let _ = changed_general(&[a, a, anchor, extra], &[b, anchor, a], size, &mut s);
+    assert_seen_matches(&s, "2-old-1-new");
+    let ea = s.counts[&diff::hash(&a)];
+    assert_eq!((ea.net, ea.seen_old, ea.seen_new), (1, true, true));
+    let eb = s.counts[&diff::hash(&b)];
+    assert_eq!((eb.net, eb.seen_old, eb.seen_new), (-1, false, true));
+    assert!(s.sym_pairs.is_empty(), "2-old-1-new rect must not pair");
+
+    // Once in `old`, twice in `new` (`net == -1`, both sides seen): must not pair as unique-to-`new`.
+    let _ = changed_general(&[a, anchor, b], &[b, b, anchor, extra], size, &mut s);
+    assert_seen_matches(&s, "1-old-2-new");
+    let ea = s.counts[&diff::hash(&a)];
+    assert_eq!((ea.net, ea.seen_old, ea.seen_new), (1, true, false));
+    let eb = s.counts[&diff::hash(&b)];
+    assert_eq!((eb.net, eb.seen_old, eb.seen_new), (-1, true, true));
+    assert!(s.sym_pairs.is_empty(), "1-old-2-new rect must not pair");
+
+    // Interleaved streaming insertion: `new[0] = b` is inserted before `old` reaches `b` past the
+    // initial `MANY + 1` lookahead window, then `b` appears twice in `old` (`net == 1`).
+    let mut inter_old = Vec::with_capacity(MANY + 4);
+    let mut inter_new = Vec::with_capacity(MANY + 4);
+    inter_new.push(b);
+    for k in 0..=MANY {
+        let g = glyph(20.0 + (k % 64) as f32 * 8.0, 20.0 + (k / 64) as f32 * 10.0, 100.0 + k as f32);
+        inter_old.push(g);
+        inter_new.push(g);
+    }
+    inter_old.push(b);
+    inter_old.push(b);
+    inter_old.push(glyph(1900.0, 10.0, 9999.0));
+    inter_new.push(c);
+    inter_new.push(glyph(1900.0, 20.0, 9998.0));
+    let _ = changed_general(&inter_old, &inter_new, size, &mut s);
+    assert_seen_matches(&s, "interleaved-new-before-2-old");
+    let eb = s.counts[&diff::hash(&b)];
+    assert_eq!((eb.net, eb.seen_old, eb.seen_new), (1, true, true));
+    assert!(s.sym_pairs.is_empty(), "interleaved 2-old-1-new rect must not pair with c");
+}
