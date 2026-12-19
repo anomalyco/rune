@@ -193,7 +193,7 @@ impl InhBaseKey {
     let node_index = &rt.tree.node_index;
     let state::PaintState { static_scales, keep, .. } = &mut rt.paint;
     let mark = |flags: &mut [u8], id: NodeId| {
-        if let Some(&i) = node_index.get(&id) && i < n { flags[i] |= SCAN_DYNAMIC_EXCL; }
+        if let Some(&i) = node_index.get(&id) && i < n { flags[i] |= SCAN_DYNAMIC_EXCL; true } else { false }
     };
     if let Some(scales) = static_scales.get() && !scales.is_empty() {
         let flags = &mut keep.or_insert().scan_flags;
@@ -203,20 +203,19 @@ impl InhBaseKey {
         let flags = &mut keep.or_insert().scan_flags;
         for &id in rt.motion.retreating_shadows.keys() { mark(flags, id); }
     }
-    let has_loops = if !rt.motion.loops.is_empty() && rt.motion.loops.len() <= SPARSE_DYNAMIC_LIMIT {
-        let flags = &mut keep.or_insert().scan_flags;
-        for &id in rt.motion.loops.keys() { mark(flags, id); }
-        false
-    } else {
-        !rt.motion.loops.is_empty()
+    let (mut has_loops, mut has_reveals, mut marked) = (!rt.motion.loops.is_empty(), !rt.motion.reveals.is_empty(), 0usize);
+    let mut try_mark = |flags: &mut [u8], id: NodeId| {
+        marked += 1;
+        marked <= SPARSE_DYNAMIC_LIMIT && mark(flags, id)
     };
-    let has_reveals = if !rt.motion.reveals.is_empty() && rt.motion.reveals.len() <= SPARSE_DYNAMIC_LIMIT {
+    if has_loops && rt.motion.loops.len() <= SPARSE_DYNAMIC_LIMIT {
         let flags = &mut keep.or_insert().scan_flags;
-        for (&id, phase) in &rt.motion.reveals { if phase.fading() { mark(flags, id); } }
-        false
-    } else {
-        !rt.motion.reveals.is_empty()
-    };
+        has_loops = rt.motion.loops.keys().any(|&id| !try_mark(flags, id));
+    }
+    if !has_loops && has_reveals && rt.motion.reveals.len() <= SPARSE_DYNAMIC_LIMIT {
+        let flags = &mut keep.or_insert().scan_flags;
+        has_reveals = rt.motion.reveals.iter().any(|(&id, phase)| phase.fading() && !try_mark(flags, id));
+    }
     let mut has_unresolved_hold = false;
     if rt.scroll.requests.has_keeps() {
         let tree = &rt.tree;
