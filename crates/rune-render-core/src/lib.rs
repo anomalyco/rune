@@ -44,7 +44,7 @@ pub mod backdrop_blur {
 
         #[inline]
         pub const fn backdrop_filter_composite_abi_hash() -> u64 {
-            0x0d5e_17a3_6d89_4633
+            0x418b_8d02_604a_3849
         }
     }
 
