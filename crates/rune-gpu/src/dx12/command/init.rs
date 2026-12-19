@@ -41,12 +41,93 @@ use super::{Dx12CommandBuffer, Dx12CommandEncoder, RetainedResources, Submission
 
 /// Summary of one encoder's operations on a single `(mip, layer, plane)` slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RecordedSlot {
+pub(super) struct RecordedSlot {
     /// `true` when the encoder's first use depends on the slot already being initialized
     /// (requiring a submit-time preamble zero-clear if still uninitialized).
-    first_use_needs_clear: bool,
+    pub(super) first_use_needs_clear: bool,
     /// `true` when the slot leaves this encoder initialized, `false` after `StoreOp::Discard`.
-    final_init: bool,
+    pub(super) final_init: bool,
+}
+
+const INLINE_RECORDED_SLOTS: usize = 4;
+
+/// Inline storage for up to 4 `(mip, layer, plane)` lazy-init slots, avoiding a heap allocation
+/// for single-mip UI textures, combined depth-stencil targets, and small mip/array textures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RecordedSlots {
+    Inline { len: u8, slots: [Option<RecordedSlot>; INLINE_RECORDED_SLOTS] },
+    Heap(Vec<Option<RecordedSlot>>),
+}
+
+impl RecordedSlots {
+    #[inline]
+    pub(super) fn new(count: usize) -> Self {
+        if count <= INLINE_RECORDED_SLOTS {
+            Self::Inline { len: count as u8, slots: [None; INLINE_RECORDED_SLOTS] }
+        } else {
+            Self::Heap(vec![None; count])
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => usize::from(*len),
+            Self::Heap(slots) => slots.len(),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Option<RecordedSlot>] {
+        match self {
+            Self::Inline { len, slots } => &slots[..usize::from(*len)],
+            Self::Heap(slots) => slots.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [Option<RecordedSlot>] {
+        match self {
+            Self::Inline { len, slots } => &mut slots[..usize::from(*len)],
+            Self::Heap(slots) => slots.as_mut_slice(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, idx: usize) -> Option<RecordedSlot> {
+        self.as_slice().get(idx).copied().flatten()
+    }
+
+    #[inline]
+    pub(super) fn record(&mut self, idx: usize, needs_clear: bool, next_init: bool) {
+        let Some(dst) = self.as_mut_slice().get_mut(idx) else {
+            return;
+        };
+        match dst {
+            Some(slot) => slot.final_init = next_init,
+            None => {
+                *dst = Some(RecordedSlot {
+                    first_use_needs_clear: needs_clear,
+                    final_init: next_init,
+                });
+            }
+        }
+    }
+}
+
+/// Returns `texture`'s [`LazyInit`] tracker when recording still needs to track it.
+///
+/// Non-`RENDER_ATTACHMENT` textures (recycled placed allocations) initialize monotonically because
+/// they can never undergo `StoreOp::Discard`, so once `!lazy.has_uninit()` they are skipped
+/// lock-free at record time. `RENDER_ATTACHMENT` textures remain tracked so a concurrently recorded
+/// `StoreOp::Discard` encoder ordered earlier at `Queue::submit` still triggers a preamble clear.
+#[inline]
+fn active_lazy_init(texture: &Dx12Texture) -> Option<&Arc<LazyInit>> {
+    let lazy = texture.lazy_init.as_ref()?;
+    if !texture.usage.contains(types::TextureUsages::RENDER_ATTACHMENT) && !lazy.has_uninit() {
+        return None;
+    }
+    Some(lazy)
 }
 
 /// Per-texture lazy-init summary recorded on one encoder for submit-time preamble resolution.
@@ -60,14 +141,14 @@ pub(crate) struct RecordedLazyInit {
     layers: u32,
     planes: u32,
     /// Indexed by `(plane * layers + layer) * mips + mip`.
-    slots: Vec<Option<RecordedSlot>>,
+    slots: RecordedSlots,
 }
 
 impl RecordedLazyInit {
     fn new(texture: &Dx12Texture, lazy: &Arc<LazyInit>, planes: u32) -> Self {
         let (mips, layers, planes) = (texture.mip_level_count.max(1), texture.array_layer_count.max(1), planes.max(1));
         let count = (mips as usize).saturating_mul(layers as usize).saturating_mul(planes as usize);
-        Self { texture: texture.clone(), lazy: Arc::clone(lazy), mips, layers, planes, slots: vec![None; count] }
+        Self { texture: texture.clone(), lazy: Arc::clone(lazy), mips, layers, planes, slots: RecordedSlots::new(count) }
     }
 
     #[inline]
@@ -85,22 +166,13 @@ impl RecordedLazyInit {
 
     #[inline]
     fn slot(&self, mip: u32, layer: u32, plane: u32) -> Option<RecordedSlot> {
-        self.index(mip, layer, plane).and_then(|i| self.slots[i])
+        self.index(mip, layer, plane).and_then(|i| self.slots.get(i))
     }
 
     #[inline]
     fn record(&mut self, mip: u32, layer: u32, plane: u32, needs_clear: bool, next_init: bool) {
-        let Some(idx) = self.index(mip, layer, plane) else {
-            return;
-        };
-        match &mut self.slots[idx] {
-            Some(slot) => slot.final_init = next_init,
-            dst @ None => {
-                *dst = Some(RecordedSlot {
-                    first_use_needs_clear: needs_clear,
-                    final_init: next_init,
-                });
-            }
+        if let Some(idx) = self.index(mip, layer, plane) {
+            self.slots.record(idx, needs_clear, next_init);
         }
     }
 }
@@ -432,15 +504,22 @@ pub(crate) fn build_lazy_init_preamble(
     let mut updates: SmallVec<(usize, u32, u32, u32, bool), 16> = SmallVec::new();
     for (rec_idx, rec) in recorded.iter().enumerate() {
         let is_ds = is_depth_stencil_format(rec.texture.format);
+        let all_init_and_unshadowed =
+            !rec.lazy.has_uninit() && !shadow.has_entry(Arc::as_ptr(&rec.lazy).addr());
         for layer in 0..rec.layers {
             for mip in 0..rec.mips {
                 let (mut need_color, mut dsv_flags) = (false, D3D12_CLEAR_FLAGS(0));
                 for plane in 0..rec.planes {
                     let Some(slot) = rec.slot(mip, layer, plane) else { continue };
-                    if slot.first_use_needs_clear && shadow.is_uninit(&rec.lazy, rec.layers, mip, layer, plane) {
+                    if !all_init_and_unshadowed
+                        && slot.first_use_needs_clear
+                        && shadow.is_uninit(&rec.lazy, rec.layers, mip, layer, plane)
+                    {
                         if is_ds { dsv_flags |= plane_dsv_clear_flag(rec.texture.format, plane); } else { need_color = true; }
                     }
-                    updates.push((rec_idx, mip, layer, plane, slot.final_init));
+                    if !all_init_and_unshadowed || !slot.final_init {
+                        updates.push((rec_idx, mip, layer, plane, slot.final_init));
+                    }
                 }
                 if need_color || dsv_flags.0 != 0 {
                     let view = rec.texture.create_clear_view(mip, layer)?;
@@ -586,7 +665,7 @@ pub(super) fn push_subresource_lazy_init<'a>(
     mip: u32,
     layer: u32,
 ) {
-    if texture.lazy_init.is_none() {
+    if active_lazy_init(texture).is_none() {
         return;
     }
     let layer = if texture.dimension == types::TextureDimension::D3 { 0 } else { layer };
@@ -599,7 +678,7 @@ pub(super) fn push_color_attachment_lazy_init<'a>(
     view: &'a Dx12TextureView,
     ops: types::Operations<types::Color>,
 ) {
-    if view.texture.lazy_init.is_none() {
+    if active_lazy_init(&view.texture).is_none() {
         return;
     }
     let needs_clear = !matches!(ops.load, types::LoadOp::Clear(_));
@@ -648,7 +727,7 @@ pub(super) fn push_depth_stencil_lazy_init<'a>(
     depth_ops: Option<types::Operations<f32>>,
     stencil_ops: Option<types::Operations<u32>>,
 ) {
-    if view.texture.lazy_init.is_none() { return; }
+    if active_lazy_init(&view.texture).is_none() { return; }
     let (planes, len) = depth_stencil_lazy_init_planes(
         view.texture.format, depth_included, stencil_included, depth_ops, stencil_ops,
     );
@@ -702,7 +781,7 @@ impl Dx12CommandEncoder {
         let mut clears = PreparedInlineClears::new();
         let mut seen: SmallVec<(usize, u32, u32, u32), 16> = SmallVec::new();
         for op in ops {
-            let Some(lazy) = &op.texture.lazy_init else { continue };
+            let Some(lazy) = active_lazy_init(op.texture) else { continue };
             if op.mip >= op.texture.mip_level_count || op.layer >= op.texture.array_layer_count || op.len == 0 {
                 continue;
             }
@@ -759,7 +838,7 @@ impl Dx12CommandEncoder {
         layer: u32,
         plane_ops: &[(u32, bool, bool)],
     ) {
-        let Some(lazy) = &texture.lazy_init else { return };
+        let Some(lazy) = active_lazy_init(texture) else { return };
         if mip >= texture.mip_level_count || layer >= texture.array_layer_count || plane_ops.is_empty() {
             return;
         }
@@ -784,6 +863,9 @@ impl Dx12CommandEncoder {
         layer: u32,
         plane_ops: &[(u32, bool, bool)],
     ) -> Result<(), Dx12Error> {
+        if active_lazy_init(texture).is_none() {
+            return Ok(());
+        }
         let mut planes = [(0u32, false, false); 2];
         let len = plane_ops.len().min(2);
         planes[..len].copy_from_slice(&plane_ops[..len]);
@@ -833,7 +915,7 @@ impl Dx12CommandEncoder {
         mip: u32,
         layer: u32,
     ) -> Result<(), Dx12Error> {
-        if texture.lazy_init.is_none() {
+        if active_lazy_init(texture).is_none() {
             return Ok(());
         }
         let layer = if texture.dimension == types::TextureDimension::D3 { 0 } else { layer };
@@ -845,7 +927,7 @@ impl Dx12CommandEncoder {
     }
 
     pub(super) fn record_view_use(&mut self, view: &Dx12TextureView) -> Result<(), Dx12Error> {
-        if view.texture.lazy_init.is_none() {
+        if active_lazy_init(&view.texture).is_none() {
             return Ok(());
         }
         let mips = view_mip_range(view);

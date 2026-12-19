@@ -1,6 +1,6 @@
 use rune_alloc::{SmallBuf, SmallVec};
 
-use super::super::init::{PendingLazyBuf, PreparedInlineClears};
+use super::super::init::{PendingLazyBuf, PreparedInlineClears, RecordedSlot, RecordedSlots};
 use super::{BARRIER_RETAIN_FLOOR, Dx12EncoderScratch, SCRATCH_VEC_RETAIN_CAP};
 use crate::win_com::d3d12::{D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_BARRIER};
 
@@ -131,6 +131,51 @@ fn lazy_init_scratch_stays_inline_and_spills_past_caps() {
     updates.push((16, 16, 0, 0, true));
     assert!(updates.spilled());
     assert_eq!(updates.into_iter().count(), 17);
+}
+
+#[test]
+fn recorded_lazy_init_slots_stay_inline_up_to_four_and_spill_to_heap() {
+    let mut empty = RecordedSlots::new(0);
+    assert!(matches!(empty, RecordedSlots::Inline { len: 0, .. }));
+    assert_eq!(empty.len(), 0);
+    assert_eq!(empty.get(0), None);
+    empty.record(0, true, true);
+    assert_eq!(empty.get(0), None);
+
+    let mut one = RecordedSlots::new(1);
+    assert!(matches!(one, RecordedSlots::Inline { len: 1, .. }));
+    assert_eq!(one.len(), 1);
+    assert_eq!(one.get(0), None);
+    assert_eq!(one.get(1), None);
+    one.record(0, true, true);
+    assert_eq!(one.get(0), Some(RecordedSlot { first_use_needs_clear: true, final_init: true }));
+    one.record(0, false, false);
+    assert_eq!(one.get(0), Some(RecordedSlot { first_use_needs_clear: true, final_init: false }));
+    one.record(1, true, true);
+    assert_eq!(one.get(1), None);
+
+    let mut four = RecordedSlots::new(4);
+    assert!(matches!(four, RecordedSlots::Inline { len: 4, .. }));
+    assert_eq!(four.len(), 4);
+    four.record(0, false, true);
+    four.record(3, true, false);
+    assert_eq!(four.get(0), Some(RecordedSlot { first_use_needs_clear: false, final_init: true }));
+    assert_eq!(four.get(1), None);
+    assert_eq!(four.get(2), None);
+    assert_eq!(four.get(3), Some(RecordedSlot { first_use_needs_clear: true, final_init: false }));
+    four.record(4, true, true);
+    assert_eq!(four.get(4), None);
+
+    let mut five = RecordedSlots::new(5);
+    assert!(matches!(&five, RecordedSlots::Heap(v) if v.len() == 5));
+    assert_eq!(five.len(), 5);
+    five.record(4, true, true);
+    assert_eq!(five.get(4), Some(RecordedSlot { first_use_needs_clear: true, final_init: true }));
+    five.record(4, false, false);
+    assert_eq!(five.get(4), Some(RecordedSlot { first_use_needs_clear: true, final_init: false }));
+    assert_eq!(five.get(0), None);
+    five.record(5, true, true);
+    assert_eq!(five.get(5), None);
 }
 
 #[test]
