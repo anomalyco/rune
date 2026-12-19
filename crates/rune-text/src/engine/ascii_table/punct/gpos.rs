@@ -8,6 +8,7 @@ use rune_font::audit::{
 use rune_font::{FontRef, GlyphId};
 
 use super::super::audit::{GposVar, pair_vf_mode, resolve_var_x_advance};
+use super::super::index::{GlyphIndex, SlotByGid};
 use super::super::{ASCII_COUNT, ASCII_START, TOTAL_SLOTS, has_byte, slot_to_byte};
 use super::audit::{ALL_SLOTS, PunctAudit, audit_punct_chained, audit_punct_seq, skips_non_marks};
 use super::{PUNCT_COUNT, all_slot_tok, scan_punct_bits};
@@ -115,10 +116,13 @@ fn reject_bad_first(s1: usize, st: &mut PunctAudit) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn audit_pair_punct_subtable(
     sub: PairPos<'_>,
     var: GposVar<'_>,
     all_gids: &[GlyphId; ALL_SLOTS],
+    gidx: &GlyphIndex,
+    by_gid: &mut Option<SlotByGid>,
     matched: &mut [u128; ALL_SLOTS],
     st: &mut PunctAudit,
     ps: &mut PairState,
@@ -126,33 +130,51 @@ fn audit_pair_punct_subtable(
     match sub {
         PairPos::Format1(f1) => {
             let cov = f1.coverage();
+            let cov_m = gidx.covered_mask(&cov, st.eligible_ap());
+            if cov_m == 0 {
+                return Some(());
+            }
             let (bad, has_var) = pair_vf_mode(f1.value_format1(), f1.value_format2(), var);
+            if bad {
+                for s1 in 0..ALL_SLOTS {
+                    if st.punct_eligible == 0 {
+                        break;
+                    }
+                    let tok1 = all_slot_tok(s1);
+                    if has_byte(cov_m, tok1) && has_byte(st.eligible_ap(), tok1) {
+                        reject_bad_first(s1, st);
+                    }
+                }
+                return Some(());
+            }
+            let lookup: &SlotByGid = by_gid.get_or_insert_with(|| SlotByGid::from_slice(all_gids));
             for (s1, &g1) in all_gids.iter().enumerate() {
                 if st.punct_eligible == 0 {
                     break;
                 }
                 let tok1 = all_slot_tok(s1);
-                let Some(ci) = has_byte(st.eligible_ap(), tok1)
-                    .then(|| cov.get(g1))
-                    .flatten()
-                else {
-                    continue;
-                };
-                if bad {
-                    reject_bad_first(s1, st);
+                if !has_byte(cov_m, tok1) || !has_byte(st.eligible_ap(), tok1) {
                     continue;
                 }
+                let Some(ci) = cov.get(g1) else {
+                    continue;
+                };
                 let s2_start = if s1 < TOTAL_SLOTS { TOTAL_SLOTS } else { 0 };
                 let pair_set = f1.pair_set(usize::from(ci)).ok()?;
                 let parent = pair_set.data();
                 'records: for rec in pair_set.iter() {
+                    let hits = lookup.slots(rec.second_glyph);
+                    if hits.is_empty() {
+                        continue;
+                    }
                     let mut vd_cache: Option<Option<f32>> = (!has_var).then_some(Some(0.0));
-                    for s2 in s2_start..ALL_SLOTS {
+                    for &(_, s2_u8) in hits {
+                        let s2 = usize::from(s2_u8);
+                        if s2 < s2_start {
+                            continue;
+                        }
                         let tok2 = all_slot_tok(s2);
-                        if all_gids[s2] != rec.second_glyph
-                            || !has_byte(st.eligible_ap(), tok2)
-                            || has_byte(matched[s1], tok2)
-                        {
+                        if !has_byte(st.eligible_ap(), tok2) || has_byte(matched[s1], tok2) {
                             continue;
                         }
                         let vd = *vd_cache.get_or_insert_with(|| {
@@ -169,6 +191,10 @@ fn audit_pair_punct_subtable(
         }
         PairPos::Format2(f2) => {
             let cov = f2.coverage();
+            let cov_m = gidx.covered_mask(&cov, st.eligible_ap());
+            if cov_m == 0 {
+                return Some(());
+            }
             let (bad, has_var) = pair_vf_mode(f2.value_format1(), f2.value_format2(), var);
             let (parent, cd1, cd2) = (f2.data(), f2.class_def1(), f2.class_def2());
             let (c1_count, c2_count) = (f2.class1_count(), f2.class2_count());
@@ -181,7 +207,7 @@ fn audit_pair_punct_subtable(
                     break;
                 }
                 let tok1 = all_slot_tok(s1);
-                if !has_byte(st.eligible_ap(), tok1) || cov.get(g1).is_none() {
+                if !has_byte(cov_m, tok1) || !has_byte(st.eligible_ap(), tok1) {
                     continue;
                 }
                 if bad {
@@ -230,7 +256,9 @@ pub(super) fn audit_gpos_punct(
     st: &mut PunctAudit,
 ) -> Option<Option<PairState>> {
     let lookups = gpos.lookup_list().ok()?;
-    let sets: Vec<Vec<GlyphId>> = all_gids.iter().map(|&g| vec![g]).collect();
+    let sets: [[GlyphId; 1]; ALL_SLOTS] = std::array::from_fn(|s| [all_gids[s]]);
+    let gidx = GlyphIndex::from_sets(&sets, all_slot_tok);
+    let mut by_gid: Option<SlotByGid> = None;
     let (mut pair_state, mut var_single_mask) = (None::<PairState>, 0_u128);
     for &idx in active {
         if st.punct_eligible == 0 {
@@ -267,44 +295,44 @@ pub(super) fn audit_gpos_punct(
             PositionSubtables::Pair(subs) => {
                 if skips {
                     for sub in subs.iter() {
-                        st.drop_cov(&sets, &sub.ok()?.coverage());
+                        st.drop_cov(&gidx, &sub.ok()?.coverage());
                     }
                     continue;
                 }
                 let ps = pair_state.get_or_insert_with(|| PairState::new(ascii_base, punct_base));
                 let mut matched = [0_u128; ALL_SLOTS];
                 for sub in subs.iter() {
-                    audit_pair_punct_subtable(sub.ok()?, var, all_gids, &mut matched, st, ps)?;
+                    audit_pair_punct_subtable(sub.ok()?, var, all_gids, &gidx, &mut by_gid, &mut matched, st, ps)?;
                 }
             }
             PositionSubtables::Cursive(subs) => {
                 for sub in subs.iter() {
-                    st.drop_cov(&sets, &sub.ok()?.coverage());
+                    st.drop_cov(&gidx, &sub.ok()?.coverage());
                 }
             }
             PositionSubtables::MarkToBase(subs) => {
                 for sub in subs.iter() {
-                    st.drop_cov(&sets, &sub.ok()?.mark_coverage());
+                    st.drop_cov(&gidx, &sub.ok()?.mark_coverage());
                 }
             }
             PositionSubtables::MarkToLig(subs) => {
                 for sub in subs.iter() {
-                    st.drop_cov(&sets, &sub.ok()?.mark_coverage());
+                    st.drop_cov(&gidx, &sub.ok()?.mark_coverage());
                 }
             }
             PositionSubtables::MarkToMark(subs) => {
                 for sub in subs.iter() {
-                    st.drop_cov(&sets, &sub.ok()?.mark1_coverage());
+                    st.drop_cov(&gidx, &sub.ok()?.mark1_coverage());
                 }
             }
             PositionSubtables::Contextual(subs) => {
                 for sub in subs.iter() {
-                    audit_punct_seq(&sub.ok()?, &sets, skips, st)?;
+                    audit_punct_seq(&sub.ok()?, &sets, &gidx, skips, st)?;
                 }
             }
             PositionSubtables::ChainContextual(subs) => {
                 for sub in subs.iter() {
-                    audit_punct_chained(&sub.ok()?, &sets, skips, st)?;
+                    audit_punct_chained(&sub.ok()?, &sets, &gidx, skips, st)?;
                 }
             }
         }

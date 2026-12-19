@@ -12,6 +12,7 @@ mod bounds;
 mod bounds_exact;
 mod context;
 mod face_cache;
+mod index;
 mod latin1;
 mod latin1_ctx;
 mod punct;
