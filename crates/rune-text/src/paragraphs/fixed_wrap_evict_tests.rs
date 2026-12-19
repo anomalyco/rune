@@ -885,3 +885,116 @@ fn wide_layout_skips_exact_pair_mask_until_narrow_midword_break_needs_it() {
     assert_eq!(pl_156.total_visual_lines(), drained_156.total_visual_lines());
     assert_eq!(pl_156.height.to_bits(), drained_156.height.to_bits());
 }
+
+#[test]
+fn readonly_by_line_wrap_anywhere_eligibility_and_200_line_parity() {
+    let mono = TextStyle::new(13.0, 400.0).mono().lh(18.0);
+    let sys_mono = TextStyle { family: Family::SystemMono, ..mono };
+    let sans = TextStyle::new(13.0, 400.0).lh(18.0);
+    let base = TextInput { by_line: true, ..editor_input("abc", mono, 4, true) };
+
+    assert!(lazy::FixedWrapCfg::input_eligible(false, &base, Alignment::Start, true));
+    assert!(lazy::FixedWrapCfg::input_eligible(
+        false,
+        &TextInput { style: sys_mono, ..base },
+        Alignment::Start,
+        true,
+    ));
+    // Proportional, non-by_line, non-Start alignment, non-wrap_anywhere, RTL, pretty,
+    // letter-spacing (tracking), redacted, and !can_defer must stay ineligible.
+    assert!(!lazy::FixedWrapCfg::input_eligible(
+        false,
+        &TextInput { style: sans, ..base },
+        Alignment::Start,
+        true,
+    ));
+    assert!(!lazy::FixedWrapCfg::input_eligible(
+        false,
+        &TextInput { by_line: false, ..base },
+        Alignment::Start,
+        true,
+    ));
+    assert!(!lazy::FixedWrapCfg::input_eligible(false, &base, Alignment::Center, true));
+    assert!(!lazy::FixedWrapCfg::input_eligible(false, &base, Alignment::End, true));
+    assert!(!lazy::FixedWrapCfg::input_eligible(
+        false,
+        &TextInput { wrap_anywhere: false, ..base },
+        Alignment::Start,
+        true,
+    ));
+    assert!(!lazy::FixedWrapCfg::input_eligible(
+        false,
+        &TextInput { dir: TextDir::Fixed(Flow::Rtl), ..base },
+        Alignment::Start,
+        true,
+    ));
+    assert!(!lazy::FixedWrapCfg::input_eligible(
+        false,
+        &TextInput { pretty: true, ..base },
+        Alignment::Start,
+        true,
+    ));
+    assert!(!lazy::FixedWrapCfg::input_eligible(
+        false,
+        &TextInput { style: mono.tracking(0.5), ..base },
+        Alignment::Start,
+        true,
+    ));
+    assert!(!lazy::FixedWrapCfg::input_eligible(
+        false,
+        &TextInput { redacted: true, ..base },
+        Alignment::Start,
+        true,
+    ));
+    assert!(!lazy::FixedWrapCfg::input_eligible(false, &base, Alignment::Start, false));
+
+    let (doc, _) = make_wrapped_tab_doc(200, "\n");
+    let spec = TextInput { by_line: true, ..editor_input(&doc, mono, 4, true) };
+    let mut ts = local_text_system();
+    let pl = unwrap_pl(ts.layout_text(&spec, false, 1.0, Some(150.0), Alignment::Start, None));
+    assert!(pl.waiting(), "200-line wrapped read-only mono by_line must defer");
+    assert!(
+        pl.paragraphs.iter().any(|p| !p.is_shaped() && p.is_fixed_wrap()),
+        "wrapped lines must pack into fixed-wrap waiting records"
+    );
+    assert_eq!(
+        pl.paragraphs.iter().filter(|p| p.is_shaped()).count(),
+        1,
+        "only the final tail line should shape eagerly on commit"
+    );
+    assert!(
+        pl.lazy.as_deref().is_some_and(|l| l.wrap_cache.is_none()),
+        "read-only by_line should not allocate FixedWrapCache"
+    );
+
+    let mut ts_fill = local_text_system();
+    let mut filled = Rc::clone(&pl);
+    let moved = ts_fill.fill_paragraphs_in_place(
+        &mut filled,
+        Duration::MAX,
+        (0.0, f32::INFINITY),
+        f32::INFINITY,
+    );
+    assert_eq!(moved, Some(false), "filling deferred wrapped by_line must not shift height");
+    assert!(!filled.waiting());
+    assert_eq!(filled.paragraphs.len(), 200);
+    assert!(
+        (pl.height - filled.height).abs() <= 1e-2,
+        "height mismatch waiting={} filled={}",
+        pl.height,
+        filled.height
+    );
+    assert_eq!(pl.total_visual_lines(), filled.total_visual_lines());
+    assert!(
+        (pl.width - filled.width).abs() <= 0.05,
+        "width mismatch waiting={} filled={}",
+        pl.width,
+        filled.width
+    );
+    assert!(
+        (pl.full_width - filled.full_width).abs() <= 0.05,
+        "full_width mismatch waiting={} filled={}",
+        pl.full_width,
+        filled.full_width
+    );
+}

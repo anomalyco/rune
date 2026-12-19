@@ -7,7 +7,7 @@ use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollC
 use crate::render::KIND_GLYPH;
 use crate::{
     Color, Cx, El, Env, Ime, PaintCommand, Runtime, ScrollSpec, TextEdit, TextStyle, Tx, col, el,
-    text_input,
+    text, text_input,
 };
 
 const INTER: &[u8] = include_bytes!("../../assets/Inter-Regular.ttf");
@@ -602,6 +602,134 @@ fn retained_layer_editor_fills_visible_viewport_while_preserving_partial_coverag
         span < 2_000.0 && cov.painted_interval.max_y < 14_000.0,
         "retained layer painted_interval must stay bounded around visible viewport: {:?}",
         cov.painted_interval
+    );
+}
+
+#[test]
+fn retained_layer_readonly_by_line_clamps_fill_to_viewport_and_keeps_partial_coverage() {
+    struct CodeState {
+        body: String,
+    }
+    const LAYER_ID: RetainedLayerId = RetainedLayerId(7_236);
+    fn view(s: &CodeState, _: &mut Cx<CodeState>) -> El {
+        let spec = RetainedLayerSpec::new(LAYER_ID).with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 14_400.0),
+            0.0,
+        ));
+        el().w_full()
+            .h_full()
+            .fill(Color::BLACK)
+            .child(
+                col()
+                    .key("scroller")
+                    .absolute(10.0, 10.0)
+                    .size(220.0, 120.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(
+                        text(s.body.as_str())
+                            .key("code")
+                            .font(TextStyle::new(13.0, 400.0).mono().lh(18.0))
+                            .color(Color::WHITE)
+                            .w_full()
+                            .wrap_anywhere()
+                            .by_line(),
+                    )
+                    .retained_layer(spec),
+            )
+            .child(
+                text("a\nb\nc")
+                    .key("clamped")
+                    .absolute(0.0, 140.0)
+                    .font(TextStyle::new(13.0, 400.0).mono().lh(18.0))
+                    .w(200.0)
+                    .wrap_anywhere()
+                    .by_line()
+                    .max_lines(2),
+            )
+    }
+
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let mut rt = Runtime::with_text(
+        CodeState {
+            body: make_lines(800),
+        },
+        view,
+        (260.0, 180.0),
+        Env::new(true, 1.0),
+        embedded_text_system(),
+    );
+    init_without_bg_fill(&mut rt);
+
+    let clamped = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.named("clamped"))
+        .expect("clamped node");
+    assert!(
+        !clamped.text().expect("clamped text").by_paragraph(false),
+        "max_lines must bypass read-only by_line ParagraphLayout deferral"
+    );
+
+    assert!(
+        editor_layout(&rt, "code").waiting(),
+        "800-line retained by_line block must leave offscreen paragraphs waiting on frame 0"
+    );
+    assert!(is_line_shaped(&rt, "code", 0) && is_line_shaped(&rt, "code", 5));
+    // Line 50 sits at y = 900 pt, inside the 1,024 pt retained capture overscan window.
+    assert!(
+        !is_line_shaped(&rt, "code", 50),
+        "overscan line inside retained capture must stay unshaped on synchronous frame 0"
+    );
+    let shaped0 = shaped_count(&rt, "code");
+    assert!(
+        shaped0 < 32,
+        "synchronous frame 0 fill must stay clamped to viewport (shaped={shaped0})"
+    );
+    assert!(
+        rt.core().text_fill_due(),
+        "unshaped overscan lines must schedule incremental fill_text"
+    );
+
+    let content0 = rt
+        .present_layer_content(LAYER_ID)
+        .expect("retained layer content on frame 0");
+    assert!(!glyph_quads(&content0.instances).is_empty());
+    let cov0 = content0.painted_coverage;
+    assert!(
+        cov0.culled_any && cov0.painted_interval.max_y < 400.0,
+        "proven_interval must stop before unshaped overscan lines: {cov0:?}"
+    );
+
+    jump_and_paint(&mut rt, "scroller", 7_200.0);
+    let vis = assert_visible_rows_shaped_at(
+        &rt,
+        "scroller",
+        "code",
+        7_200.0,
+        1.0,
+        120.0,
+        "retained-by-line-jump",
+    );
+    assert!(vis.iter().all(|&l| (380..=430).contains(&l)));
+    assert!(!is_line_shaped(&rt, "code", 350));
+    assert!(!is_line_shaped(&rt, "code", 450));
+    let shaped1 = shaped_count(&rt, "code");
+    assert!(
+        shaped1 < 64,
+        "jump fill must stay clamped to viewport (shaped={shaped1})"
+    );
+    let content1 = rt
+        .present_layer_content(LAYER_ID)
+        .expect("retained layer content after jump");
+    assert!(!glyph_quads(&content1.instances).is_empty());
+    let cov1 = content1.painted_coverage;
+    assert!(
+        cov1.culled_any && cov1.painted_interval.max_y - cov1.painted_interval.min_y < 600.0,
+        "proven_interval after jump must stop before unshaped overscan lines: {cov1:?}"
     );
 }
 
