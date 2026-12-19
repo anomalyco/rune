@@ -648,3 +648,285 @@ fn under_shield_preserves_rounded_corners_with_occluders_and_overlap() {
     }
     assert!(!in_shield(&o_rects, 100.0, 50.0), "uncovered overlap center must stay clickable");
 }
+
+#[test]
+fn rounded_ancestor_clip_emits_css_inset_composes_with_occluders_and_clears() {
+    use crate::NativeViewRoundedClip;
+
+    let slot = NativeView::new();
+    let card = NativeViewRoundedClip { rect: [0.0, 0.0, 400.0, 400.0], radii: [24.0; 4] };
+    // Bottom-flush child at 2x DPR: [0, 40, 200, 160] CSS px inside [0, 0, 200, 200] card (r=12).
+    let draw = make_draw(&slot, [0.0, 80.0, 400.0, 320.0], None, 0.0, 1.0, false, Vec::new())
+        .with_rounded_clip(Some(card));
+    let plan = WebSlotPlan::from_draw(&draw, 2.0, 0.0, 1).expect("rounded clip plan");
+    assert_eq!(
+        plan.clip_path.as_deref(),
+        Some("inset(-40px 0px 0px 0px round 12px 12px 12px 12px)")
+    );
+
+    // Disjoint interior occluder stays in single evenodd SVG path with rounded outer subpath.
+    let mid_occ = Occluder::from_parts([80.0, 120.0, 120.0, 80.0], [0.0; 4], 1.0, Some(Color::WHITE));
+    let occ_draw = make_draw(&slot, [0.0, 80.0, 400.0, 320.0], None, 0.0, 1.0, false, vec![mid_occ])
+        .with_rounded_clip(Some(card));
+    let occ_plan = WebSlotPlan::from_draw(&occ_draw, 2.0, 0.0, 1).expect("evenodd plan");
+    let occ_cp = occ_plan.clip_path.as_deref().expect("clip path");
+    assert!(occ_cp.starts_with("path(evenodd, 'M12 -40"), "got {occ_cp}");
+
+    // Occluder overlapping bottom-right rounded corner switches to parity-safe nonzero path.
+    let corner_occ = Occluder::from_parts([360.0, 360.0, 40.0, 40.0], [0.0; 4], 1.0, Some(Color::WHITE));
+    let corner_draw = make_draw(&slot, [0.0, 80.0, 400.0, 320.0], None, 0.0, 1.0, false, vec![corner_occ])
+        .with_rounded_clip(Some(card));
+    let corner_plan = WebSlotPlan::from_draw(&corner_draw, 2.0, 0.0, 1).expect("nonzero plan");
+    assert!(corner_plan.clip_path.as_deref().is_some_and(|s| s.starts_with("path(nonzero, '")));
+
+    // Cleared rounded_clip resets clip_path to None and encodes a clear flag.
+    let cleared_draw = make_draw(&slot, [0.0, 80.0, 400.0, 320.0], None, 0.0, 1.0, false, Vec::new());
+    let cleared_plan = WebSlotPlan::from_draw(&cleared_draw, 2.0, 0.0, 1).expect("cleared plan");
+    assert_eq!(cleared_plan.clip_path, None);
+    let (mut nums, mut clips) = (Vec::new(), String::new());
+    encode_slot_updates(&[plan], &[cleared_plan], &[], false, &mut nums, &mut clips);
+    assert_eq!(nums.len(), SLOT_UPDATE_STRIDE);
+    let flags = nums[12] as u32;
+    assert_ne!(flags & SLOT_FLAG_CLIP_PATH_CHANGED, 0);
+    assert_eq!(flags & SLOT_FLAG_HAS_CLIP_PATH, 0);
+    assert!(clips.is_empty());
+}
+
+#[test]
+fn under_view_propagates_rounded_ancestor_clip_to_slot_and_shield() {
+    use super::plan::{SLOT_FLAG_UNDER, build_frame_plan_with_under, build_shield_clip_path};
+    use crate::{NativeViewPlacement, NativeViewRoundedClip};
+
+    let slot = NativeView::new();
+    let card = NativeViewRoundedClip { rect: [0.0, 0.0, 200.0, 200.0], radii: [24.0; 4] };
+    let occ = Occluder::from_parts([40.0, 60.0, 60.0, 40.0], [0.0; 4], 1.0, None);
+    // Bottom-flush at 2x DPR: [0, 20, 100, 80] CSS px inside [0, 0, 100, 100] card (r=12).
+    let draw = NativeViewDraw::from_parts(
+        rune_motion::NodeId(3),
+        slot.id(),
+        [0.0, 40.0, 200.0, 160.0],
+        None,
+        0.0,
+        false,
+        1.0,
+        NativeViewPlacement::Under,
+        false,
+        true,
+        vec![occ],
+        slot.downgrade(),
+        None,
+    )
+    .with_rounded_clip(Some(card));
+    let plans = build_frame_plan_with_under(&[draw.clone()], 2.0, 10.0, true);
+    assert!(plans[0].under);
+    assert_eq!(
+        plans[0].clip_path.as_deref(),
+        Some("inset(-20px 0px 0px 0px round 12px 12px 12px 12px)")
+    );
+    let (mut nums, mut clips) = (Vec::new(), String::new());
+    encode_slot_updates(&[], &plans, &[], false, &mut nums, &mut clips);
+    let flags = nums[12] as u32;
+    assert_ne!(flags & SLOT_FLAG_UNDER, 0);
+    assert_ne!(flags & SLOT_FLAG_HAS_CLIP_PATH, 0);
+    assert_ne!(flags & SLOT_FLAG_CLIP_PATH_CHANGED, 0);
+    assert_eq!(clips, "inset(-20px 0px 0px 0px round 12px 12px 12px 12px)");
+
+    // Shield preserves the two flush bottom corners in `evenodd` and excludes the centered occluder.
+    let shield = build_shield_clip_path(&[draw.clone()], &plans, 2.0, 10.0, [400.0, 300.0])
+        .expect("shield");
+    assert!(shield.starts_with("path(evenodd, 'M0 0H400V300H0Z "), "got {shield}");
+    assert_eq!(shield.matches("A12 12 0 0 1").count(), 2, "got {shield}");
+
+    // Fullscreen square Under view inside a flush rounded card keeps all 4 corners shielded.
+    let fs_card = NativeViewRoundedClip { rect: [0.0, 0.0, 200.0, 200.0], radii: [16.0; 4] };
+    let mut fs_draw = draw.clone();
+    fs_draw.rect = [0.0, 0.0, 200.0, 200.0];
+    fs_draw.occluders.clear();
+    fs_draw.rounded_clip = Some(fs_card);
+    let fs_plans = build_frame_plan_with_under(&[fs_draw.clone()], 1.0, 0.0, true);
+    let fs_shield = build_shield_clip_path(&[fs_draw], &fs_plans, 1.0, 0.0, [200.0, 200.0])
+        .expect("fullscreen rounded shield");
+    assert_ne!(fs_shield, "inset(50%)");
+    assert_eq!(fs_shield.matches("A16 16 0 0 1").count(), 4, "got {fs_shield}");
+
+    // Partially trimmed ancestor corner falls back to `nonzero` and keeps clipped pixels shielded.
+    let mut partial = draw.clone();
+    partial.rect = [0.0, 0.0, 200.0, 200.0];
+    partial.clip = Some([0.0, 10.0, 200.0, 190.0]);
+    partial.occluders.clear();
+    partial.rounded_clip = Some(card);
+    let p_plans = build_frame_plan_with_under(&[partial.clone()], 1.0, 0.0, true);
+    let p_shield = build_shield_clip_path(&[partial], &p_plans, 1.0, 0.0, [400.0, 300.0])
+        .expect("partial shield");
+    let inner = p_shield
+        .strip_prefix("path(nonzero, '")
+        .and_then(|s| s.strip_suffix("')"))
+        .unwrap_or_else(|| panic!("expected nonzero shield, got {p_shield}"));
+    let rects: Vec<[f64; 4]> = inner
+        .split('M')
+        .skip(1)
+        .map(|seg| {
+            let (x0, r) = seg.trim().split_once(' ').unwrap();
+            let (y0, r) = r.split_once('H').unwrap();
+            let (x1, r) = r.split_once('V').unwrap();
+            let (y1, _) = r.split_once('H').unwrap();
+            [x0.parse().unwrap(), y0.parse().unwrap(), x1.parse().unwrap(), y1.parse().unwrap()]
+        })
+        .collect();
+    let covered = |x: f64, y: f64| {
+        rects.iter().any(|r| x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3])
+    };
+    assert!(covered(2.0, 11.0), "clipped partial top-left corner must stay shielded: {p_shield}");
+    assert!(covered(198.0, 11.0), "clipped partial top-right corner must stay shielded: {p_shield}");
+    assert!(!covered(100.0, 100.0), "uncovered interior must remain interactive: {p_shield}");
+
+    // Clearing rounded_clip clears the Under slot clip-path again.
+    let cleared = build_frame_plan_with_under(&[draw.with_rounded_clip(None)], 2.0, 10.0, true);
+    assert_eq!(cleared[0].clip_path, None);
+}
+
+#[test]
+fn web_rounded_clip_preserves_rounded_occluder_radii_on_corner_overlap() {
+    use crate::NativeViewRoundedClip;
+
+    let slot = NativeView::new();
+    let card = NativeViewRoundedClip { rect: [0.0, 0.0, 200.0, 200.0], radii: [12.0; 4] };
+
+    // Same-bounds overlay with larger radius sits inside `card`: exact even-odd arcs stay visible.
+    let more_rounded = Occluder::from_parts([0.0, 0.0, 200.0, 200.0], [40.0; 4], 1.0, None);
+    let draw = make_draw(&slot, [0.0, 0.0, 200.0, 200.0], None, 0.0, 1.0, false, vec![more_rounded])
+        .with_rounded_clip(Some(card));
+    let cp = WebSlotPlan::from_draw(&draw, 1.0, 0.0, 1).unwrap().clip_path.unwrap();
+    assert!(cp.starts_with("path(evenodd, '"), "expected exact evenodd, got {cp}");
+    assert_eq!(cp.matches("A12 12 0 0 1").count(), 4, "got {cp}");
+    assert_eq!(cp.matches("A40 40 0 0 1").count(), 4, "got {cp}");
+
+    // Same-bounds overlay with equal or smaller radius completely hides the view.
+    for r in [8.0, 12.0] {
+        let occ = Occluder::from_parts([0.0, 0.0, 200.0, 200.0], [r; 4], 1.0, None);
+        let d = make_draw(&slot, [0.0, 0.0, 200.0, 200.0], None, 0.0, 1.0, false, vec![occ])
+            .with_rounded_clip(Some(card));
+        assert_eq!(
+            WebSlotPlan::from_draw(&d, 1.0, 0.0, 1).unwrap().clip_path.as_deref(),
+            Some("inset(50%)")
+        );
+    }
+
+    // Mixed corners: sharp TL pokes outside `card` (forcing nonzero), while TR/BR/BL (r=40 > 12)
+    // still preserve their visible corner crescents instead of hiding the whole view.
+    let mixed = Occluder::from_parts([0.0, 0.0, 200.0, 200.0], [0.0, 40.0, 40.0, 40.0], 1.0, None);
+    let m_draw = make_draw(&slot, [0.0, 0.0, 200.0, 200.0], None, 0.0, 1.0, false, vec![mixed])
+        .with_rounded_clip(Some(card));
+    let m_cp = WebSlotPlan::from_draw(&m_draw, 1.0, 0.0, 1).unwrap().clip_path.unwrap();
+    let inner = m_cp
+        .strip_prefix("path(nonzero, '")
+        .and_then(|s| s.strip_suffix("')"))
+        .unwrap_or_else(|| panic!("expected nonzero path, got {m_cp}"));
+    let rects: Vec<[f64; 4]> = inner
+        .split('M')
+        .skip(1)
+        .map(|seg| {
+            let (x0, r) = seg.trim().split_once(' ').unwrap();
+            let (y0, r) = r.split_once('H').unwrap();
+            let (x1, r) = r.split_once('V').unwrap();
+            let (y1, _) = r.split_once('H').unwrap();
+            [x0.parse().unwrap(), y0.parse().unwrap(), x1.parse().unwrap(), y1.parse().unwrap()]
+        })
+        .collect();
+    let visible = |x: f64, y: f64| {
+        rects.iter().any(|r| x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3])
+    };
+    assert!(!visible(1.0, 1.0), "TL corner spandrel must stay hidden");
+    assert!(!visible(100.0, 100.0), "occluded center must stay hidden");
+    assert!(visible(185.0, 5.0), "TR crescent between r=12 and r=40 must stay visible");
+    assert!(visible(185.0, 195.0), "BR crescent between r=12 and r=40 must stay visible");
+    assert!(visible(15.0, 195.0), "BL crescent between r=12 and r=40 must stay visible");
+}
+
+#[test]
+fn overlapping_rounded_occluders_preserve_visible_rounded_card_corners() {
+    use crate::NativeViewRoundedClip;
+
+    let slot = NativeView::new();
+    let card = NativeViewRoundedClip { rect: [0.0, 0.0, 200.0, 200.0], radii: [12.0; 4] };
+    let overlay = Occluder::from_parts([0.0, 0.0, 200.0, 200.0], [40.0; 4], 1.0, None);
+    let cutout = ClipCutout { rect: [0.0, 0.0, 200.0, 200.0], radii: [40.0; 4] };
+    assert_eq!(
+        super::super::cutout::plan_mask(200.0, 200.0, &[cutout, cutout]),
+        MaskPlan::FullyOccluded
+    );
+
+    // Two identical radius-40 overlays over a radius-12 card cover its bounding box, yet all
+    // four corner crescents between r=12 and r=40 must remain visible and not fully occluded.
+    let draw = make_draw(
+        &slot,
+        [0.0, 0.0, 200.0, 200.0],
+        None,
+        0.0,
+        1.0,
+        false,
+        vec![overlay, overlay],
+    )
+    .with_rounded_clip(Some(card));
+    let plan = WebSlotPlan::from_draw(&draw, 1.0, 0.0, 1).expect("slot plan");
+    assert!(!plan.fully_occluded, "visible rounded card corners must not mark slot occluded");
+    let cp = plan.clip_path.as_deref().expect("nonzero clip-path");
+    let inner = cp
+        .strip_prefix("path(nonzero, '")
+        .and_then(|s| s.strip_suffix("')"))
+        .unwrap_or_else(|| panic!("expected nonzero path, got {cp}"));
+    let rects: Vec<[f64; 4]> = inner
+        .split('M')
+        .skip(1)
+        .map(|seg| {
+            let (x0, r) = seg.trim().split_once(' ').unwrap();
+            let (y0, r) = r.split_once('H').unwrap();
+            let (x1, r) = r.split_once('V').unwrap();
+            let (y1, _) = r.split_once('H').unwrap();
+            [x0.parse().unwrap(), y0.parse().unwrap(), x1.parse().unwrap(), y1.parse().unwrap()]
+        })
+        .collect();
+    let visible = |x: f64, y: f64| {
+        rects.iter().any(|r| x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3])
+    };
+    for (x, y) in [(15.0, 5.0), (185.0, 5.0), (185.0, 195.0), (15.0, 195.0)] {
+        assert!(visible(x, y), "corner crescent ({x}, {y}) must stay visible: {cp}");
+    }
+    for (x, y) in [(1.0, 1.0), (199.0, 1.0), (199.0, 199.0), (1.0, 199.0), (100.0, 100.0)] {
+        assert!(!visible(x, y), "outer spandrel or occluded center ({x}, {y}) must stay hidden");
+    }
+
+    // Overlapping overlays that actually cover the radius-12 card still collapse cleanly.
+    for radii in [[12.0; 4], [8.0; 4]] {
+        let cover = Occluder::from_parts([0.0, 0.0, 200.0, 200.0], radii, 1.0, None);
+        let hidden_draw = make_draw(
+            &slot,
+            [0.0, 0.0, 200.0, 200.0],
+            None,
+            0.0,
+            1.0,
+            false,
+            vec![cover, cover],
+        )
+        .with_rounded_clip(Some(card));
+        let hidden = WebSlotPlan::from_draw(&hidden_draw, 1.0, 0.0, 1).expect("hidden plan");
+        assert!(hidden.fully_occluded);
+        assert_eq!(hidden.clip_path.as_deref(), Some("inset(50%)"));
+    }
+
+    // A sharp full-cover occluder paired with a rounded overlay stays hidden.
+    let sharp = Occluder::from_parts([0.0, 0.0, 200.0, 200.0], [0.0; 4], 1.0, None);
+    let mixed_draw = make_draw(
+        &slot,
+        [0.0, 0.0, 200.0, 200.0],
+        None,
+        0.0,
+        1.0,
+        false,
+        vec![overlay, sharp],
+    )
+    .with_rounded_clip(Some(card));
+    let mixed = WebSlotPlan::from_draw(&mixed_draw, 1.0, 0.0, 1).expect("mixed plan");
+    assert!(mixed.fully_occluded);
+    assert_eq!(mixed.clip_path.as_deref(), Some("inset(50%)"));
+}

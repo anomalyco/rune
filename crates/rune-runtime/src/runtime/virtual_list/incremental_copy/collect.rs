@@ -591,7 +591,7 @@ impl RuntimeCore {
         if drawn.is_empty() && !byte_limit_reached { return None; }
         if let Some(ranges) = mounted_provider_ranges
             && let (Some(&(first_i, ..)), Some(&(last_i, ..))) = (ranges.first(), ranges.last())
-            && let Some((p, _)) = self.tree.selection_copy_provider(first_i, last_i)
+            && let Some(p) = self.tree.selection_copy_provider(first_i, last_i)
         {
             let g = self.group_of(first_i);
             texts = (p..self.tree.nodes.len())
@@ -621,21 +621,14 @@ impl RuntimeCore {
             EndRef::Offscreen(vi, ti) => self.selection_live(&self.offscreen_text(vi, ti).list_path),
         };
         let (text, html) = if let (Some(n0), Some(n1)) = (node_for(h), node_for(f))
-            && let Some((p, copy_fn)) = self.tree.selection_copy_provider(n0, n1)
+            && let Some(p) = self.tree.selection_copy_provider(n0, n1)
         {
             let base = self.tree.nodes[p].path.as_str();
             for piece in &mut sel.texts {
                 strip_base_in_place(&mut piece.path, base);
             }
-            if let Some(custom_text) = copy_fn(&sel) {
-                let html = match self.tree.nodes[p].handlers.selection_copy_html.clone() {
-                    Some(h_fn) => h_fn(&sel),
-                    None => self.copy_html(),
-                };
-                (custom_text, html)
-            } else {
-                (sel.text.clone(), self.copy_html())
-            }
+            self.run_selection_copy_hooks(p, &sel)
+                .unwrap_or_else(|| (sel.text.clone(), self.copy_html()))
         } else {
             (sel.text.clone(), self.copy_html())
         };

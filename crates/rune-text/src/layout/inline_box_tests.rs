@@ -90,6 +90,11 @@ fn inline_box_clamps_negative_and_non_finite_values() {
     assert_eq!(neg_base.height(), 0.0);
     assert_eq!(neg_base.baseline_offset(), Some(0.0));
 
+    let nan_base = InlineBox::new(20.0, 12.0).baseline(f32::NAN);
+    assert_eq!(nan_base.baseline_offset().unwrap().to_bits(), 0.0_f32.to_bits());
+    let neg_zero = InlineBox::new(20.0, 12.0).baseline(-0.0);
+    assert_eq!(neg_zero.baseline_offset().unwrap().to_bits(), 0.0_f32.to_bits());
+
     // Huge finite dimension never produces NaN/Inf in layout.
     let huge = InlineBox::new(f32::MAX, 16.0);
     let (w, h) = measure_inline("a b", &[], &[(1, huge)], TextStyle::new(14.0, 400.0), Some(200.0));

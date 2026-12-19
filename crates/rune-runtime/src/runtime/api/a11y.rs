@@ -72,6 +72,18 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[inline(always)]
+    #[doc(hidden)] pub fn a11y_expand_static_text_runs(&self) -> bool {
+        self.core().a11y_expand_static_text_runs()
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline(always)]
+    #[doc(hidden)] pub fn set_a11y_expand_static_text_runs(&mut self, expand: bool) {
+        self.core_mut().set_a11y_expand_static_text_runs(expand);
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline(always)]
     #[doc(hidden)] pub fn a11y_changes(&self) -> crate::a11y::tree::Changes { self.core().a11y_changes() }
 
     #[cfg(any(test, feature = "test-helpers"))]

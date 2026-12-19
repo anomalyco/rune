@@ -97,7 +97,7 @@ pub fn run<S: 'static>(app: App<S>, args: Args) -> Result<(), String> {
     {
         let inspect = args.inspect_socket.map(|p| p.to_string_lossy().into_owned());
         let _ = (options, cpu_first);
-        crate::platform::target_hooks::android_run_windows(factory, inspect)
+        crate::platform::target_hooks::android_run_windows(factory, inspect, None)
     }
     #[cfg(target_os = "ios")]
     {

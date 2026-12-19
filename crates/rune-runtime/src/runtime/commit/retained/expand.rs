@@ -160,6 +160,7 @@ impl Measurement<'_> {
                 system_screen_reader: child_cx.system_screen_reader_read.get(),
                 clock_generation: child_cx.clock_generation_read.get(),
                 keyboard_inset: child_cx.keyboard_inset_read.get(),
+                blur_allowed: child_cx.blur_allowed_read.get(),
                 wall_wake: child_cx.wall_wake.get(),
                 keyboard_shift: None,
             }
@@ -173,6 +174,7 @@ impl Measurement<'_> {
             child_cx.system_screen_reader_read.set(false);
             child_cx.clock_generation_read.set(false);
             child_cx.keyboard_inset_read.set(false);
+            child_cx.blur_allowed_read.set(false);
             child_cx.wall_wake.set(None);
             let child_path = node_path(&path, child.key.as_deref(), el.children.len());
             repair_child_keys(&mut child, &child_path, self.key_diagnostics);

@@ -521,7 +521,7 @@ fn live_text_updates_web_a11y_patch_snapshot_focus_and_schedule_without_commit()
     assert_eq!(rt.stats.commits, commits, "LiveText::set must not commit");
     let ev = rt.core().web_a11y_frame_event(&mut patch_mirror, crate::time::now(), false);
     assert!(
-        matches!(ev, crate::runtime::web_a11y::schedule::ScheduleEvent::Frame { dirty: true, scrolling: false, .. }),
+        matches!(ev, crate::runtime::web_a11y::schedule::ScheduleEvent::Frame { dirty: true, motion: false, .. }),
         "expected dirty frame event after LiveText change, got {ev:?}",
     );
     let patch: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut patch_mirror).expect("clock patch")).unwrap();

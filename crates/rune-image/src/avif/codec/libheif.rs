@@ -10,10 +10,11 @@
 use std::ffi::{c_int, c_void};
 use std::ptr;
 
+use super::super::color::NclxColor;
 use super::super::limits::too_large;
 use super::super::{checked_rgba_bytes_with, unpremultiply_row};
 use super::{BackendError, DecodedAvif, invalid};
-use crate::ImageLimits;
+use crate::{ColorGamut, ImageLimits};
 use crate::heif::HeifError;
 use crate::heif::abi::{
     self, HEIF_CHANNEL_INTERLEAVED, HEIF_CHROMA_INTERLEAVED_RGB, HEIF_CHROMA_INTERLEAVED_RGBA,
@@ -261,7 +262,9 @@ pub(super) fn decode_avif(bytes: &[u8], limits: ImageLimits) -> Result<DecodedAv
         width,
         height,
         pixels,
-        icc_applied: false,
+        color_applied: false,
         orientation_applied,
+        gamut: ColorGamut::Srgb,
+        cicp: NclxColor::UNSPECIFIED,
     })
 }

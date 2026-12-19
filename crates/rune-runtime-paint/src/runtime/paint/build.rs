@@ -46,7 +46,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             paint_state_hash, flying, tree_order, default_ring, mut active_cache,
         } = self.begin_paint_frame(s, retry);
         // One past the subtree the last one copied from the last paint.
-        let has_loops = !self.motion.loops_is_empty();
+        let (has_loops, blur_allowed) = (!self.motion.loops_is_empty(), self.host.blur_allowed());
         let (mut skip_to, mut slide_outer) = (0, None::<(usize, [f32; 4], [f32; 4])>);
         let mut origin_stack = [(0usize, NodeId(0), [0.0f64; 2]); 64];
         let mut origin_len = 0usize;
@@ -129,6 +129,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                 self.scene.presented(node_id)
             };
             let Some(mut p) = presented_opt else { continue };
+            if !blur_allowed { p.blur = 0.0; }
             let masked_pose = self.paint.fast.get().and_then(|fast| fast.snapshot.as_deref()).and_then(|rec| rec.masked_pose(i));
             let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
             if let Some(mp) = masked_pose {
@@ -395,7 +396,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             }
             let base_edges = raw_edges;
             raw_edges = pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
-            let cohort_ok = !self.paint.is_snapshot() && !self.host.renderer_kind.is_cpu();
+            let cohort_ok = !self.paint.is_snapshot() && !self.host.renderer_kind.is_cpu() && blur_allowed;
             let cohort_pinh_scale = self.paint.inh_mod_of(&pinh).scale;
             let (pc_anchor, pc_anchor_to) = {
                 let pc = pcold_buf.as_ref().unwrap_or_else(|| self.paint.inh_cold_of(&pinh));

@@ -496,9 +496,14 @@ mod android_runtime {
         SLOT.take_renderer(|warm_gpu| Arc::ptr_eq(warm_gpu, gpu), target_format, gpu.is_lost())
             .map(Renderer::from_warm)
     }
+
+    pub(crate) fn invalidate_gpu(gpu: &Arc<Gpu>) {
+        invalidate_gpu_ptr(Arc::as_ptr(gpu) as usize);
+    }
 }
 
 #[cfg(target_os = "android")]
 pub(crate) use android_runtime::{
-    gpu_and_surface_configured, reattach_gpu_and_surface_configured, start, take_renderer,
+    gpu_and_surface_configured, invalidate_gpu, reattach_gpu_and_surface_configured, start,
+    take_renderer,
 };

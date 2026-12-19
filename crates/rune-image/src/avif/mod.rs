@@ -1,10 +1,13 @@
 //! AVIF stills (`avif` feature), decoded via OS-native or runtime-loaded decoders as
 //! straight-alpha sRGB RGBA8. Animated AVIF (`avis`) is rejected natively; on the web the browser
 //! decodes its first frame.
+#[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
+use crate::ColorGamut;
 use crate::{ImageError, ImageLimits};
 
 #[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
 mod codec;
+mod color;
 mod limits;
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) mod orientation;
@@ -19,17 +22,56 @@ pub(super) use crate::header::bmff::{
 /// again before allocating the RGBA8 conversion buffer.
 #[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
 pub(super) fn rgba_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32, Vec<u8>), ImageError> {
+    let (w, h, pixels, _) = decode_rgba_inner(bytes, limits, false)?;
+    Ok((w, h, pixels))
+}
+
+/// Decodes an AVIF still to straight-alpha RGBA8 under `limits`, preserving Display P3 and
+/// BT.2020 SDR gamuts as a tagged [`ColorGamut`] (matching PNG `cICP` and HEIF `nclx`) while
+/// converting other ICC profiles and tone-mapping PQ/HLG/linear transfers to SDR sRGB.
+#[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
+pub(super) fn rgba_with_gamut_and_limits(
+    bytes: &[u8],
+    limits: ImageLimits,
+) -> Result<(u32, u32, Vec<u8>, ColorGamut), ImageError> {
+    decode_rgba_inner(bytes, limits, true)
+}
+
+#[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
+fn decode_rgba_inner(
+    bytes: &[u8],
+    limits: ImageLimits,
+    preserve_gamut: bool,
+) -> Result<(u32, u32, Vec<u8>, ColorGamut), ImageError> {
     let icc = limits::inspect_with(bytes, limits)?;
     let orientation = orientation::parse_orientation(bytes).unwrap_or_default();
     let mut decoded = codec::decode_avif(bytes, limits, icc.is_some())?;
-    if !decoded.icc_applied {
-        super::icc::convert_rgba_to_srgb(icc, &mut decoded.pixels);
-    }
-    if decoded.orientation_applied {
-        Ok((decoded.width, decoded.height, decoded.pixels))
+    let mut gamut = if decoded.color_applied {
+        decoded.gamut
+    } else if icc.is_some() {
+        if preserve_gamut {
+            super::icc::apply_rgba(icc, None, &mut decoded.pixels)
+        } else {
+            super::icc::convert_rgba_to_srgb(icc, &mut decoded.pixels);
+            ColorGamut::Srgb
+        }
     } else {
-        orientation.apply_rgba(decoded.width, decoded.height, decoded.pixels)
+        decoded.cicp.apply_rgba8(&mut decoded.pixels)
+    };
+    if !preserve_gamut {
+        match gamut {
+            ColorGamut::Srgb => {}
+            ColorGamut::DisplayP3 => crate::mips::convert_straight_p3_to_srgb(&mut decoded.pixels),
+            ColorGamut::Bt2020 => crate::mips::convert_straight_bt2020_to_srgb(&mut decoded.pixels),
+        }
+        gamut = ColorGamut::Srgb;
     }
+    let (w, h, pixels) = if decoded.orientation_applied {
+        (decoded.width, decoded.height, decoded.pixels)
+    } else {
+        orientation.apply_rgba(decoded.width, decoded.height, decoded.pixels)?
+    };
+    Ok((w, h, pixels, gamut))
 }
 
 #[cfg(all(feature = "avif", target_arch = "arm"))]
@@ -102,6 +144,10 @@ pub(super) fn unpremultiply_row(row: &mut [u8]) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "color_tests.rs"]
+mod color_tests;
 
 #[cfg(test)]
 #[path = "tests.rs"]

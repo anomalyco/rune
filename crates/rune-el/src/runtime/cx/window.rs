@@ -69,6 +69,14 @@ impl CxCore {
     #[doc(hidden)] pub fn gpu_adapter_info(&self) -> Option<&rune_core::AdapterInfo> {
         self.gpu_adapter_info.as_deref()
     }
+
+    #[inline]
+    #[doc(hidden)] pub fn blur_allowed(&self) -> bool {
+        let value = self.blur_allowed.get();
+        self.blur_allowed_read.set(true);
+        crate::memo::read_blur_allowed(&self.blur_allowed, value);
+        value
+    }
 }
 
 impl<S> Cx<S> {
@@ -692,6 +700,36 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn gpu_adapter_info(&self) -> Option<&rune_core::AdapterInfo> { self.core.gpu_adapter_info() }
+    /// Whether multi-pass blur effects (`El::blur`, `El::live_blur`, `El::backdrop_blur`,
+    /// `Transition::blur`, `Transition::blur_replace`, and `ScrollFade::blur`) are currently
+    /// allowed for this window under its configured [`BlurPolicy`](crate::BlurPolicy).
+    ///
+    /// Defaults to `true` (matching [`BlurPolicy::Always`](crate::BlurPolicy::Always)). Configure
+    /// per app via [`App::blur_policy`](crate::App::blur_policy), override per window via
+    /// [`WindowOptions::blur_policy`](crate::WindowOptions::blur_policy), or change in headless
+    /// tests via [`Runtime::set_blur_policy`](crate::Runtime::set_blur_policy). When `false`,
+    /// views can raise solid fallback fill opacity on translucent surfaces without sniffing
+    /// backends.
+    ///
+    /// Lazy read-tracked: views, `memo`, and `region` scopes that read this rebuild automatically
+    /// when the resolved value flips (for example on a policy change, CPU/GPU handover,
+    /// render-tier change, adapter change, or Reduce Transparency toggle under
+    /// [`BlurPolicy::Auto`](crate::BlurPolicy::Auto)), while unrelated memos and views that never
+    /// call this stay cached.
+    ///
+    /// ```
+    /// # use rune::{BlurPolicy, Cx, El, Env, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     if cx.blur_allowed() { el().blur(8.0) } else { el() }
+    /// }
+    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+    /// assert!(rt.blur_allowed());
+    /// rt.set_blur_policy(BlurPolicy::Disabled);
+    /// assert!(!rt.blur_allowed());
+    /// rt.frame(0.0);
+    /// ```
+    #[inline(always)]
+    pub fn blur_allowed(&self) -> bool { self.core.blur_allowed() }
     /// The colour of the own-frame caption buttons' symbols (Electron's `titleBarOverlay`
     /// `symbolColor`), for a titlebar whose colours differ from the window's resolved
     /// [`ColorScheme`](crate::ColorScheme): by default black in light mode, white in dark

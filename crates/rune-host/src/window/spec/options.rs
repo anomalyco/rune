@@ -57,6 +57,7 @@ pub fn wrap_send_window_pointer(
     #[doc(hidden)] pub inspect_deny_input: bool,
     #[doc(hidden)] pub whole_frames: bool,
     #[doc(hidden)] pub rest_after: Option<std::time::Duration>,
+    #[doc(hidden)] pub blur_policy: Option<crate::BlurPolicy>,
     #[doc(hidden)] pub on_window_pointer: Option<WindowPointerHook>,
 }
 
@@ -177,6 +178,13 @@ impl WindowOptions {
     /// `30 s`, and hiding or full occlusion still gives back everything immediately.
     pub fn rest_after(mut self, after: std::time::Duration) -> Self { self.extra_mut().rest_after = Some(after); self }
     #[doc(hidden)] pub fn rest_after_override(&self) -> Option<std::time::Duration> { self.extra.as_ref().and_then(|e| e.rest_after) }
+    /// Overrides the app-level [`BlurPolicy`](crate::BlurPolicy)
+    /// ([`App::blur_policy`](crate::App::blur_policy)) for this window.
+    pub fn blur_policy(mut self, policy: crate::BlurPolicy) -> Self { self.extra_mut().blur_policy = Some(policy); self }
+    #[doc(hidden)] pub fn blur_policy_override(&self) -> Option<crate::BlurPolicy> { self.extra.as_ref().and_then(|e| e.blur_policy) }
+    #[doc(hidden)] pub fn set_blur_policy_override(&mut self, policy: Option<crate::BlurPolicy>) {
+        if let Some(policy) = policy { self.extra_mut().blur_policy = Some(policy); } else if let Some(extra) = self.extra.as_mut() { extra.blur_policy = None; }
+    }
     /// Refuses synthetic `--inspect-socket` `input` and `action` calls for this window while
     /// keeping read-only inspection (`tree`, `tree.diff`, `find`, `snap`) available.
     pub fn inspect_deny_input(mut self, deny: bool) -> Self { self.extra_mut().inspect_deny_input = deny; self }
@@ -217,7 +225,7 @@ impl WindowOptions {
         if let Some(e) = extra.resize_edges.take() { *edges = e; }
         let rest_after = extra.rest_after.take();
         tr.merge_from(std::mem::take(&mut extra.transient));
-        if !extra.inspect_deny_input && !extra.whole_frames && extra.on_window_pointer.is_none() { self.extra = None; }
+        if !extra.inspect_deny_input && !extra.whole_frames && extra.on_window_pointer.is_none() && extra.blur_policy.is_none() { self.extra = None; }
         rest_after
     }
 

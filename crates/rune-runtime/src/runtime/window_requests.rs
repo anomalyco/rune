@@ -252,7 +252,7 @@ use presentation::FitHold;
     /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::network_status`.
     #[doc(hidden)] pub network_status_read: bool,
     /// Live platform status of per-window system shortcut inhibition (`Cx::shortcuts_inhibit_status`).
-    #[doc(hidden)] pub shortcuts_inhibit_status: Rc<std::cell::Cell<crate::ShortcutsInhibitStatus>>,
+    #[doc(hidden)] pub shortcuts_inhibit_status: Rc<std::cell::Cell<crate::ShortcutsInhibitStatus>>, #[doc(hidden)] pub blur_policy: crate::BlurPolicy, #[doc(hidden)] pub blur_allowed: Rc<std::cell::Cell<bool>>, #[doc(hidden)] pub blur_allowed_read: bool,
     /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::shortcuts_inhibit_status`.
     #[doc(hidden)] pub shortcuts_inhibit_status_read: bool,
     /// Whether an `App::on_network_change` hook is installed (gates lazy desktop watcher).
@@ -326,7 +326,7 @@ use presentation::FitHold;
     #[doc(hidden)] pub a11y_revision: u64,
     /// Whether the OS currently reports an active screen reader (defaults to `false` in
     /// `Runtime::new` so headless tests stay deterministic).
-    #[doc(hidden)] pub system_screen_reader: bool, #[doc(hidden)] pub system_screen_reader_cell: Rc<std::cell::Cell<bool>>, #[doc(hidden)] pub system_screen_reader_read: bool,
+    #[doc(hidden)] pub system_screen_reader: bool, #[doc(hidden)] pub system_screen_reader_cell: Rc<std::cell::Cell<bool>>, #[doc(hidden)] pub system_screen_reader_read: bool, #[doc(hidden)] pub a11y_expand_static_text_runs: bool,
     /// Covered-window screen-reader refresh pacer (`semantic::hooks::covered`).
     #[doc(hidden)] pub covered_a11y: semantic::hooks::covered::State,
     /// `CommitState::commits` snapshot when `covered_a11y` was armed; any intervening commit
@@ -502,7 +502,7 @@ impl HostState {
             network_path_generation: 0,
             last_network_watch_gen: 0,
             network_status_read: false,
-            shortcuts_inhibit_status: Rc::new(std::cell::Cell::new(crate::ShortcutsInhibitStatus::Inactive)),
+            shortcuts_inhibit_status: Rc::new(std::cell::Cell::new(crate::ShortcutsInhibitStatus::Inactive)), blur_policy: crate::BlurPolicy::default(), blur_allowed: Rc::new(std::cell::Cell::new(true)), blur_allowed_read: false,
             shortcuts_inhibit_status_read: false,
             has_on_network_change: false,
             clock_generation: Rc::new(std::cell::Cell::new(0)),
@@ -536,7 +536,7 @@ impl HostState {
             haptics: Default::default(),
             a11y: None,
             a11y_revision: 0,
-            system_screen_reader: false, system_screen_reader_cell: Rc::new(std::cell::Cell::new(false)), system_screen_reader_read: false,
+            system_screen_reader: false, system_screen_reader_cell: Rc::new(std::cell::Cell::new(false)), system_screen_reader_read: false, a11y_expand_static_text_runs: true,
             covered_a11y: semantic::hooks::covered::State::Idle,
             covered_a11y_commit: 0,
             page: None,
@@ -849,7 +849,7 @@ impl HostState {
         if self.gpu_adapter_info.as_deref() == info.as_deref() {
             return false;
         }
-        self.gpu_adapter_info = info;
+        self.gpu_adapter_info = info; self.sync_blur_allowed();
         self.languages_gen = self.languages_gen.wrapping_add(1);
         true
     }

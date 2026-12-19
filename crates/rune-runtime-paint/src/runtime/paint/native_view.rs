@@ -3,7 +3,11 @@
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
 use super::*;
-use crate::native_view::{NativeViewDraw, NativeViewPlacement};
+use crate::native_view::{NativeViewDraw, NativeViewPlacement, NativeViewRoundedClip};
+
+/// Tolerance in physical pixels when checking whether a visible native-view box enters an
+/// enclosing rounded clip's corner square (avoids 1-ULP drift at fractional DPI).
+const ROUNDED_CLIP_CORNER_EPS: f32 = 1e-3;
 
 /// Intersects two `[x0, y0, x1, y1]` edge boxes.
 #[inline]
@@ -14,6 +18,108 @@ fn intersect_edges(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
         a[2].min(b[2]),
         a[3].min(b[3]),
     ]
+}
+
+/// True when `visible` (`[x0, y0, x1, y1]`) enters any positive-radius corner square of `mask`
+/// (`[x0, y0, x1, y1]`, `radii = [tl, tr, br, bl]`).
+#[inline]
+fn rounded_clip_touches_box(mask: [f32; 4], radii: [f32; 4], visible: [f32; 4]) -> bool {
+    let [mx0, my0, mx1, my1] = mask;
+    let [vx0, vy0, vx1, vy1] = visible;
+    if vx1 <= mx0 || vx0 >= mx1 || vy1 <= my0 || vy0 >= my1 {
+        return false;
+    }
+    let [tl, tr, br, bl] = radii;
+    let eps = ROUNDED_CLIP_CORNER_EPS;
+    (tl > 0.0 && vx0 + eps < mx0 + tl && vy0 + eps < my0 + tl)
+        || (tr > 0.0 && vx1 - eps > mx1 - tr && vy0 + eps < my0 + tr)
+        || (br > 0.0 && vx1 - eps > mx1 - br && vy1 - eps > my1 - br)
+        || (bl > 0.0 && vx0 + eps < mx0 + bl && vy1 - eps > my1 - bl)
+}
+
+/// Finds the nearest upright enclosing rounded clip (`El::clip_rounded` or `El::clip_corners`,
+/// inset inside any active border) whose positive-radius corner zones intersect `visible`
+/// (`[x0, y0, x1, y1]`) in physical device pixels. Returns `None` when no ancestor applies a
+/// non-zero rounded clip touching `visible`.
+fn nearest_rounded_ancestor_clip(
+    rt: &RuntimeCore,
+    i: usize,
+    visible: [f32; 4],
+) -> Option<NativeViewRoundedClip> {
+    let s = rt.env.scale;
+    if !s.is_finite() || s <= 0.0 {
+        return None;
+    }
+    let mut parent = rt.tree.nodes[i].parent();
+    while let Some(p) = parent {
+        let anc = &rt.tree.nodes[p];
+        parent = anc.parent();
+        let Some(inh) = rt.paint.inh_scratch.get(p) else {
+            continue;
+        };
+        let pmod = rt.paint.inh_mod_of(inh);
+        if pmod.turn != 0 {
+            continue;
+        }
+        if anc.vis.clip_radius.is_none() && anc.vis.clip_corners.is_none() {
+            continue;
+        }
+        let Some(&d) = rt.paint.drawn.get(p) else {
+            continue;
+        };
+        let r_px = [d[0] * s, d[1] * s, (d[0] + d[2]) * s, (d[1] + d[3]) * s];
+        if r_px[2] <= r_px[0] || r_px[3] <= r_px[1] {
+            return None;
+        }
+        let snap_off = inh.snap_off() || anc.vis_flags.no_pixel_snap();
+        let mask_px = rt.clamp_to_scroll_viewport(p, r_px, snap_off, s);
+        let (mw, mh) = ((mask_px[2] - mask_px[0]).max(0.0), (mask_px[3] - mask_px[1]).max(0.0));
+        if mw <= 0.0 || mh <= 0.0 {
+            return None;
+        }
+        let raw_radii = anc.vis.clip_corners.unwrap_or_else(|| {
+            if anc.vis.radii() != [0.0; 4] {
+                rt.scene.presented(anc.id).map_or_else(|| anc.vis.radii(), |pr| pr.radius.0)
+            } else {
+                [anc.vis.clip_radius.unwrap_or(0.0); 4]
+            }
+        });
+        let half_px = mw.min(mh) * 0.5;
+        let sc_p = if pmod.scale.is_finite() && pmod.scale > 0.0 { pmod.scale } else { 0.0 };
+        let own_radii_px = raw_radii.map(|v| {
+            if v.is_finite() && v > 0.0 { (v * sc_p * s).min(half_px) } else { 0.0 }
+        });
+        let border_inset_px = rt.node_active_border_inset_px(p, s);
+        let (mask_px, radii_px) = if border_inset_px != [0.0; 4] {
+            let (inner_edges, inner_round) = border::inset_round_mask_for_border(
+                r_px,
+                (mask_px, own_radii_px),
+                border_inset_px,
+            );
+            (inner_edges, inner_round.map_or([0.0; 4], |(_, ir)| ir.map(f32::abs)))
+        } else {
+            (mask_px, own_radii_px)
+        };
+        let radii_px = radii_px.map(|v| if v.is_finite() && v > 0.0 { v } else { 0.0 });
+        let (fw, fh) = ((mask_px[2] - mask_px[0]).max(0.0), (mask_px[3] - mask_px[1]).max(0.0));
+        if fw <= 0.0 || fh <= 0.0 {
+            return None;
+        }
+        if visible[2] <= mask_px[0]
+            || visible[0] >= mask_px[2]
+            || visible[3] <= mask_px[1]
+            || visible[1] >= mask_px[3]
+        {
+            return None;
+        }
+        if rounded_clip_touches_box(mask_px, radii_px, visible) {
+            return Some(NativeViewRoundedClip {
+                rect: [mask_px[0], mask_px[1], fw, fh],
+                radii: radii_px,
+            });
+        }
+    }
+    None
 }
 
 #[allow(clippy::type_complexity)]
@@ -218,22 +324,26 @@ impl PaintNativeViewCoreExt for RuntimeCore {
         let punch_at = (placement == NativeViewPlacement::Under && !self.paint.suppress_under_punch()).then(|| {
             self.push_native_view_under_punch([r[0], r[1], w, h], radii, content_clip, fade, fade_origin)
         });
+        let rounded_clip = nearest_rounded_ancestor_clip(self, i, visible);
         let radius = crate::system_material::clamp_radius(radii.map(f32::abs), w, h);
-        self.paint.push_native_view(NativeViewDraw::from_parts(
-            id,
-            view_id,
-            [r[0], r[1], w, h],
-            clip,
-            radius,
-            continuous,
-            opacity,
-            placement,
-            inert,
-            ignores_invert_colors,
-            Vec::new(),
-            weak,
-            punch_at,
-        ));
+        self.paint.push_native_view(
+            NativeViewDraw::from_parts(
+                id,
+                view_id,
+                [r[0], r[1], w, h],
+                clip,
+                radius,
+                continuous,
+                opacity,
+                placement,
+                inert,
+                ignores_invert_colors,
+                Vec::new(),
+                weak,
+                punch_at,
+            )
+            .with_rounded_clip(rounded_clip),
+        );
         punch_at.is_some()
     }
 

@@ -547,7 +547,6 @@ impl TextSpec {
         (input || self.by_line) && !self.redacted && !self.truncate && !self.truncate_fade
             && self.max_lines == 0 && self.cold.live.is_none() && self.cold.advance_in.is_none() && self.cold.text_path.is_none()
             && self.cold.inline_boxes.is_empty()
-            && self.cold.trailing_last_line.is_none()
             && !self.cold.text_columns.is_active()
             && (self.by_line || (input && (!self.cold.line_widgets.is_empty() || !self.cold.line_layouts.is_empty())) || matches!(self.dir(), TextDir::Plaintext(_)) || content.contains('\n') || (!self.cold.code_block_style.layout().is_default() && self.cold.blocks.contains(&crate::edit::Block::Code)))
     }

@@ -107,10 +107,7 @@ impl RuntimeCore {
             let i1 = self.selection_live(&end_ep.full_path())?;
             let inner = std::iter::successors(Some(i0), |&x| self.tree.nodes[x].parent())
                 .take_while(|&x| x != list_node)
-                .any(|x| {
-                    self.tree.nodes[x].handlers.selection_copy.is_some()
-                        && self.tree.is_descendant(i1, x)
-                });
+                .any(|x| self.tree.has_selection_copy_hook(x) && self.tree.is_descendant(i1, x));
             if inner {
                 return None;
             }
@@ -148,20 +145,15 @@ impl RuntimeCore {
         }
         let (anchor, focus) = self.active_host_endpoints()?;
         let list_node = self.selection_live(anchor.list_path())?;
-        let provider = self.host_selection_copy_provider(list_node, &anchor, &focus);
-        if let Some((p, copy_fn)) = provider {
+        if let Some(p) = self.host_selection_copy_provider(list_node, &anchor, &focus) {
             let sel = self.collect_host_pair_selection(app, &anchor, &focus, Some(p))?;
             if sel.text.is_empty() && !sel.truncated() {
                 return None;
             }
-            if let Some(text) = copy_fn(&sel) {
-                let html = match self.tree.nodes[p].handlers.selection_copy_html.clone() {
-                    Some(h) => h(&sel),
-                    None => self.copy_html(),
-                };
-                return Some((text, html));
-            }
-            return Some((sel.text, self.copy_html()));
+            return Some(
+                self.run_selection_copy_hooks(p, &sel)
+                    .unwrap_or_else(|| (sel.text, self.copy_html())),
+            );
         }
         let sel = self.collect_host_pair_selection(app, &anchor, &focus, None)?;
         (!sel.text.is_empty() || sel.truncated()).then(|| (sel.text, self.copy_html()))
@@ -235,7 +227,7 @@ impl RuntimeCore {
         list_node: usize,
         anchor: &VirtualSelectionEndpoint,
         focus: &VirtualSelectionEndpoint,
-    ) -> Option<(usize, crate::el::SelectionCopy)> {
+    ) -> Option<usize> {
         let n0 = self.selection_live(&anchor.full_path()).unwrap_or(list_node);
         let n1 = self.selection_live(&focus.full_path()).unwrap_or(list_node);
         self.tree.selection_copy_provider(n0, n1)

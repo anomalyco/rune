@@ -266,7 +266,7 @@ impl PaintBuildSnapshotLayersCoreExt for RuntimeCore {
         let has_soft_clip = (!p.mask.is_none() && p.mask.feather.0.iter().any(|&f| f != 0.0))
             || (has_row_mask && self.growth_feather(i) != 0.0);
         let backdrop_blur = n.vis.backdrop_blur > 0.0
-            && !self.host.system_reduced_transparency
+            && self.host.backdrop_blur_allowed()
             && !skip_paint
             && visible
             && effective_opacity > 0.001
