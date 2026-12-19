@@ -557,7 +557,7 @@ impl RuntimeCore {
         physical_key: Option<crate::PhysicalKeyCode>,
         tx: &mut Tx,
     ) -> Option<bool> {
-        let mut cur = start_row;
+        let (mut cur, mut sync_cb, prev_cb_dirty) = (start_row, false, self.kbd.focus_cb_dirty);
         for _ in 0..MAX_SKIP_ROWS {
             if self
                 .commit
@@ -578,7 +578,7 @@ impl RuntimeCore {
                     self.mounted_row_group_items(group_path, list_path, &row_key)
                 {
                     let target = if prefer_last { last } else { first };
-                    return Some(self.focus_group_item(app, group_path, list_path, prev_focus, target, physical_key, tx));
+                    return Some(sync_cb | self.focus_group_item(app, group_path, list_path, prev_focus, target, physical_key, tx));
                 }
                 let Some(next) = next_row_in_dir(cur, len, scan_dir, clamped, start_row) else {
                     break;
@@ -596,11 +596,13 @@ impl RuntimeCore {
                 prefer_last,
                 ring: true,
             });
+            self.kbd.focus_cb_dirty = false;
             self.reveal_row_resolved(
                 app,
                 &crate::runtime::ScrollReveal::into_view(None, row_path.clone()),
                 true,
                 &[],
+                Some((list_path, &row_key)),
             );
             if self.kbd.pending_virtual_focus.is_some()
                 && !self.commit.virtuals.get(list_path).is_some_and(|v| {
@@ -609,15 +611,11 @@ impl RuntimeCore {
             {
                 self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
             }
+            sync_cb |= self.kbd.focus_cb_dirty;
+            self.kbd.focus_cb_dirty = prev_cb_dirty || sync_cb;
             if self.kbd.pending_virtual_focus.is_none() {
-                return Some(self.finish_landed_virtual_focus(
-                    app,
-                    group_path,
-                    list_path,
-                    &row_path,
-                    prev_focus,
-                    physical_key,
-                    tx,
+                return Some(sync_cb | self.finish_landed_virtual_focus(
+                    app, group_path, list_path, &row_path, prev_focus, physical_key, tx,
                 ));
             }
             if let Some((first, last)) =
@@ -625,7 +623,7 @@ impl RuntimeCore {
             {
                 self.kbd.pending_virtual_focus = None;
                 let target = if prefer_last { last } else { first };
-                return Some(self.focus_group_item(app, group_path, list_path, prev_focus, target, physical_key, tx));
+                return Some(sync_cb | self.focus_group_item(app, group_path, list_path, prev_focus, target, physical_key, tx));
             }
             if self.live(&row_path).is_some() {
                 self.kbd.pending_virtual_focus = None;
@@ -636,11 +634,11 @@ impl RuntimeCore {
                 prefer_last = scan_dir < 0;
                 continue;
             }
-            tx.local_only = true;
-            return Some(false);
+            if !sync_cb { tx.local_only = true; }
+            return Some(sync_cb);
         }
         self.kbd.pending_virtual_focus = None;
-        None
+        sync_cb.then_some(true)
     }
 
     /// Type-select across all `0..len` rows of virtual list `list_path` using `El::virtual_row_labels`.

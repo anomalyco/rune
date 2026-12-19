@@ -520,9 +520,11 @@ impl RuntimeCore {
         for item in [cb, space_cb, link_cb].into_iter().flatten() {
             let (dirty, cb_shared, mut cb_tx) = item;
             changed |= dirty;
+            if dirty || cb_tx.frame_work() { self.kbd.focus_cb_dirty = true; }
             if cb_shared { app.notify_state_changed(); }
             self.finish_focus_tx(app, &mut cb_tx);
         }
+        if changed { self.kbd.focus_cb_dirty = true; }
         if (blurred || drop_return || no_focus_rescue) && self.kbd.focus.path().is_none() {
             // An explicit blur, suppressed pointer focus-return, or `Cx::no_focus_rescue` hands
             // nothing on from a gone control. Keep `blurred` intact while a pointer press is held

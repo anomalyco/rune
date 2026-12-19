@@ -224,8 +224,13 @@ fn sibling_focus_preserves_prefix_and_duplicate_tail_rolls_back() {
         Env::new(true, 1.0),
     );
     rt_ver.frame(0.0);
-    rt_ver.update(|_, tx| tx.focus("input", true));
+    assert_eq!(rt_ver.presented_focus_key(), None);
+    rt_ver.key(KeyEvent {
+        key: Key::Tab,
+        mods: Mods::default(),
+    });
     rt_ver.frame(1.0 / 120.0);
+    assert_eq!(rt_ver.presented_focus_key(), Some("input"));
     let list_path = "root/vp/rows";
     assert!(rt_ver.core().commit.virtuals[list_path].has_unhydrated_prefix());
     rt_ver.state.keys.set(0);
