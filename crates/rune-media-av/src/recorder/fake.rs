@@ -193,12 +193,20 @@ fn encode_wav_into<W: Write>(mut out: W, input: &Input, frames: u64, data_bytes:
     out.flush()
 }
 
-/// Writes the first `frames` samples of `input` to a 16-bit mono WAV file.
+/// Writes the first `frames` samples of `input` to a 16-bit mono WAV file. When `private_file`
+/// is `true`, stages into a unique sibling file (`create_new(true)`, mode `0o600` on Unix) and
+/// atomically renames it into place once flushed.
 pub(super) fn write_wav(path: &Path, input: &Input, frames: u64, private_file: bool) -> Result<(), RecorderError> {
     let fail = |e: std::io::Error| RecorderError::Io(format!("couldn't write {}: {e}", path.display()));
     let data_bytes = wav_data_bytes(frames)?;
-    let file = super::container::create_output_file(path, private_file).map_err(fail)?;
-    encode_wav_into(BufWriter::new(file), input, frames, data_bytes).map_err(fail)
+    let file = super::container::OutputFile::create(path, private_file).map_err(fail)?;
+    let mut writer = BufWriter::new(file);
+    encode_wav_into(&mut writer, input, frames, data_bytes).map_err(fail)?;
+    writer
+        .into_inner()
+        .map_err(std::io::IntoInnerError::into_error)
+        .and_then(super::container::OutputFile::finish)
+        .map_err(fail)
 }
 
 /// Encodes the first `frames` samples of `input` into an in-memory 16-bit mono WAV container.

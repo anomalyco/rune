@@ -5,7 +5,7 @@
 
 #![allow(unsafe_code)]
 
-use super::container::{AudioSink, WavFileWriter, create_output_file};
+use super::container::{AudioSink, WavFileWriter};
 use super::control::{StopOutcome, StoppedDevice};
 use super::meter::Meter;
 use super::pcm;
@@ -228,13 +228,6 @@ fn open_pcm_session(
     Ok((stream, sink))
 }
 
-fn enforce_private_file(path: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
-    if let Ok(file) = std::fs::File::open(path) {
-        file.set_permissions(std::fs::Permissions::from_mode(0o600)).ok();
-    }
-}
-
 pub(super) fn start(
     shared: &Arc<Shared>,
     attempt: Attempt,
@@ -250,6 +243,16 @@ pub(super) fn start(
         RecordFormat::Aac if path.is_none() => {
             return Err(RecorderError::Unsupported(
                 "in-memory AAC recording isn't supported on macOS; use RecordFormat::Wav".into(),
+            ));
+        }
+        RecordFormat::Aac if opts.private_file => {
+            return Err(RecorderError::Unsupported(
+                "private_file recording isn't supported with RecordFormat::Aac on macOS; use RecordFormat::Wav".into(),
+            ));
+        }
+        RecordFormat::Aac if opts.max_duration.is_some() => {
+            return Err(RecorderError::Unsupported(
+                "max_duration recording isn't supported with RecordFormat::Aac on macOS; use RecordFormat::Wav".into(),
             ));
         }
         RecordFormat::Wav if path.is_none() || opts.private_file || opts.max_duration.is_some() => {
@@ -370,39 +373,14 @@ fn open(path: &Path, opts: &Options) -> Result<(Retained<AVAudioRecorder>, Optio
         }
         None => default,
     };
-    let precreated = if opts.private_file {
-        let existed = path.exists();
-        if let Err(e) = create_output_file(path, true) {
-            return Err(RecorderError::Io(format!("couldn't write {}: {e}", path.display())));
-        }
-        !existed
-    } else {
-        false
-    };
-    let recorder = match make_recorder(path, opts) {
-        Ok(recorder) => recorder,
-        Err(e) => {
-            if precreated {
-                std::fs::remove_file(path).ok();
-            }
-            return Err(e);
-        }
-    };
+    // `start()` rejects `private_file` and `max_duration` for AAC and routes WAV to `pcm`.
+    let recorder = make_recorder(path, opts)?;
     recorder.set_metering_enabled(true);
     if !recorder.prepare_to_record() {
-        if precreated {
-            std::fs::remove_file(path).ok();
-        }
         return Err(RecorderError::Io(format!("couldn't create {}", path.display())));
-    }
-    if opts.private_file {
-        enforce_private_file(path);
     }
     if !recorder.record() {
         let _deleted = recorder.delete_recording();
-        if precreated {
-            std::fs::remove_file(path).ok();
-        }
         return Err(RecorderError::Backend("couldn't start recording from the microphone".into()));
     }
     Ok((recorder, Some(device)))
@@ -426,32 +404,9 @@ fn run(weak: Weak<Shared>, attempt: Attempt, path: PathBuf, opts: Options, comma
     let recorder = &*recorder;
     let current_time = || -> f64 { recorder.current_time() };
     let stop = || recorder.stop();
-    let max_secs = opts.max_duration.map(|d| d.as_secs_f64());
-    if max_secs == Some(0.0) {
-        autoreleasepool(|| stop());
-        if opts.private_file {
-            enforce_private_file(&path);
-        }
-        if let Some(shared) = weak.upgrade() {
-            shared.stopped(attempt, Ok(StoppedDevice::from_duration(0.0)));
-        }
-        return;
-    }
     let (mut meter, mut last, mut ticks, mut paused, mut recorded) = (Meter::default(), rune_core::time::now(), 0u32, false, 0f64);
     loop {
-        let timeout = if paused {
-            Recorder::METER_INTERVAL
-        } else if let Some(limit) = max_secs {
-            let remaining = (limit - recorded).max(0.0);
-            if remaining.is_finite() {
-                Duration::from_secs_f64(remaining.min(Recorder::METER_INTERVAL.as_secs_f64()))
-            } else {
-                Recorder::METER_INTERVAL
-            }
-        } else {
-            Recorder::METER_INTERVAL
-        };
-        let command = commands.recv_timeout(timeout);
+        let command = commands.recv_timeout(Recorder::METER_INTERVAL);
         let done = autoreleasepool(|| match command {
             Ok(Command::Pause) => {
                 recorded = recorded.max(current_time());
@@ -468,9 +423,6 @@ fn run(weak: Weak<Shared>, attempt: Attempt, path: PathBuf, opts: Options, comma
                 // currentTime reads 0 once stopped.
                 recorded = recorded.max(current_time());
                 stop();
-                if opts.private_file {
-                    enforce_private_file(&path);
-                }
                 reply.send(Ok(recorded)).ok();
                 true
             }
@@ -493,14 +445,6 @@ fn run(weak: Weak<Shared>, attempt: Attempt, path: PathBuf, opts: Options, comma
                     recorder.is_recording(),
                 );
                 recorded = recorded.max(current_time());
-                if let Some(limit) = max_secs && recorded >= limit {
-                    stop();
-                    if opts.private_file {
-                        enforce_private_file(&path);
-                    }
-                    shared.stopped(attempt, Ok(StoppedDevice::from_duration(limit)));
-                    return true;
-                }
                 let now = rune_core::time::now();
                 meter.push_db(peak, average, (now - last).as_secs_f64());
                 last = now;
@@ -516,9 +460,6 @@ fn run(weak: Weak<Shared>, attempt: Attempt, path: PathBuf, opts: Options, comma
                 match lost {
                     Some(reason) => {
                         stop();
-                        if opts.private_file {
-                            enforce_private_file(&path);
-                        }
                         shared.interrupted(attempt, RecorderError::DeviceLost(reason.into()), recorded);
                         true
                     }
@@ -528,9 +469,6 @@ fn run(weak: Weak<Shared>, attempt: Attempt, path: PathBuf, opts: Options, comma
             // Every handle is gone: keep the file.
             Err(RecvTimeoutError::Disconnected) => {
                 stop();
-                if opts.private_file {
-                    enforce_private_file(&path);
-                }
                 true
             }
         });

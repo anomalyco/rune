@@ -13,10 +13,13 @@
 //!   (`audio/webm;codecs=opus` -> `audio/webm` -> `audio/mp4` fallback) with `AnalyserNode`
 //!   metering, returning a `blob:` URL in [`Recording::path`].
 //!
-//! Headless runs (no window event loop yet, as with `Player`) never open a device: recorders
-//! hear a [`FakeMicrophone`], elapsed time follows the virtual clock of the runtime stepping
-//! on the thread that started them, levels come from the fake samples in 10 ms blocks (so they
-//! don't depend on the frame rate), and `stop` writes a real WAV.
+//! Native headless runs (no window event loop yet, as with `Player`) default to
+//! [`FakeMicrophone`] instead of opening a device unless [`RecorderConfig::require_device`] (or
+//! [`Recorder::require_device`]) is `true`: elapsed time follows the virtual clock of the runtime
+//! stepping on the thread that started them, levels come from the fake samples in 10 ms blocks (so
+//! they don't depend on the frame rate), and `stop` writes a WAV file (or returns WAV bytes for
+//! [`Recorder::to_memory`]). On web (`wasm32`), recorders always use the browser backend unless an
+//! explicit [`Recorder::fake`] is set.
 
 mod container;
 mod control;
@@ -395,15 +398,19 @@ impl Recorder {
         lock(&self.shared.opts).require_device = require;
         self
     }
-    /// For the next start, when `private` is `true`, creates output files with owner-only
-    /// permissions (`0o600` on Unix; no-op on platforms without POSIX modes) before writing audio.
+    /// For the next start, when `private` is `true`, stages output files in a unique
+    /// `create_new` sibling file (`0o600` on Unix) and atomically renames into place on finalize
+    /// so existing files are never truncated in place and symlinks are never followed. Fails with
+    /// [`RecorderError::Unsupported`] for macOS [`RecordFormat::Aac`] (use [`RecordFormat::Wav`]).
+    /// See [`RecorderConfig::private_file`] for platform details.
     pub fn private_file(self, private: bool) -> Self {
         lock(&self.shared.opts).private_file = private;
         self
     }
     /// For the next start, caps recording length (pauses excluded) to `duration`, auto-stopping
     /// cleanly into [`RecorderState::Stopped`] at the exact sample boundary on PCM-backed and
-    /// [`FakeMicrophone`] paths.
+    /// [`FakeMicrophone`] paths. Fails with [`RecorderError::Unsupported`] for macOS
+    /// [`RecordFormat::Aac`] and web (`wasm32`) `MediaRecorder`.
     pub fn max_duration(self, duration: Duration) -> Self {
         lock(&self.shared.opts).max_duration = Some(duration);
         self
@@ -509,6 +516,11 @@ impl Recorder {
     /// The typed error for the current [`RecorderState::Failed`] or [`RecorderState::Interrupted`]
     /// state, or `None` otherwise. Cleared on the next [`start`](Self::start), or when an
     /// interrupted recording is cancelled or stopped.
+    ///
+    /// Returns an owned, cloned [`RecorderError`] (matching [`state`](Self::state) and
+    /// [`recording`](Self::recording)) because the underlying recorder state is shared across
+    /// clones and backend threads behind an internal `Mutex`, so a reference cannot borrow across
+    /// the `MutexGuard` without exposing the lock.
     #[must_use]
     pub fn error(&self) -> Option<RecorderError> {
         self.shared.lock_following().error()

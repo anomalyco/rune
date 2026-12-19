@@ -310,7 +310,10 @@ impl Control {
         }
     }
 
-    /// Typed error while failed or interrupted.
+    /// Cloned typed error while failed or interrupted.
+    ///
+    /// Returns an owned `RecorderError` because `Control` is accessed through a `MutexGuard` in
+    /// `Shared`; `Recorder::error` cannot return a reference that outlives the lock.
     pub(super) fn error(&self) -> Option<RecorderError> {
         match &self.phase {
             Phase::Failed(e) | Phase::Interrupted { error: e, .. } => Some(e.clone()),

@@ -378,6 +378,11 @@ mod dom {
                 "in-memory recording isn't supported on web; use Recorder::to_file".into(),
             ));
         }
+        if opts.max_duration.is_some() {
+            return Err(RecorderError::Unsupported(
+                "max_duration isn't supported on web; browser MediaRecorder does not expose sample-exact duration caps".into(),
+            ));
+        }
         let (window, media_devices, get_user_media) = get_media_devices().map_err(RecorderError::Unsupported)?;
         let media_recorder_ctor = get_media_recorder_ctor(&window).map_err(RecorderError::Unsupported)?;
 

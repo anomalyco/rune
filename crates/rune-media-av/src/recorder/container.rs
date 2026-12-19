@@ -4,35 +4,140 @@
 #![cfg_attr(not(any(all(target_os = "windows", feature = "windows-media"), target_os = "linux", test)), allow(dead_code))]
 
 use super::RecorderError;
+use std::collections::hash_map::RandomState;
+use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Cursor, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::hash::BuildHasher as _;
+use std::io::{self, BufWriter, Cursor, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Creates or truncates `path` for writing. When `private` is `true` on Unix, passes mode
-/// `0o600` to `open` and tightens the opened descriptor with `File::set_permissions` (`fchmod`)
-/// so neither new nor overwritten files are ever readable by other users before audio is written.
-pub(crate) fn create_output_file(path: &Path, private: bool) -> std::io::Result<File> {
+/// Unlinks a uniquely created staged sibling file on drop unless disarmed after commit.
+struct TempGuard(Option<PathBuf>);
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if let Some(tmp) = self.0.take() {
+            std::fs::remove_file(tmp).ok();
+        }
+    }
+}
+
+/// Writable output file, either opened directly at its destination (`private == false`) or staged
+/// in a freshly created sibling file and atomically renamed into place on [`finish`](Self::finish)
+/// (`private == true`).
+///
+/// For `private == true`, the staged file is opened with `OpenOptions::create_new(true)` (and mode
+/// `0o600` on Unix via `OpenOptionsExt::mode`) under a unique per-process, per-sequence,
+/// randomized sibling name in the destination's parent directory. Because the destination is never
+/// opened with `create(true).truncate(true)`, existing files are never truncated in place,
+/// pre-existing symlinks are never followed (atomic rename replaces the symlink entry itself), and
+/// readers already holding an open file descriptor to a prior file continue seeing only the old
+/// inode rather than new private audio. Dropping an unfinished private `OutputFile` removes only
+/// the temporary sibling file it created, leaving the destination untouched.
+pub(crate) struct OutputFile {
+    // Declared before `staged` so the OS handle closes before `TempGuard` unlinks `tmp` (required
+    // on Windows).
+    file: File,
+    staged: Option<(TempGuard, PathBuf)>,
+}
+
+impl OutputFile {
+    /// Opens `path` for writing directly, or allocates a unique staged sibling file when `private`
+    /// is `true` (see [`OutputFile`] for the exact privacy and atomicity guarantees).
+    pub(crate) fn create(path: &Path, private: bool) -> io::Result<Self> {
+        if !private {
+            let file = OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
+            return Ok(Self { file, staged: None });
+        }
+        let (tmp, file) = create_unique_private_temp(path)?;
+        Ok(Self { file, staged: Some((TempGuard(Some(tmp)), path.to_path_buf())) })
+    }
+
+    /// Closes the file handle and, for staged private outputs, atomically renames the sibling file
+    /// over the destination path (removing the sibling file if the rename fails). Callers wrapping
+    /// `OutputFile` in a [`BufWriter`] must flush and unwrap it via [`BufWriter::into_inner`] first.
+    pub(crate) fn finish(self) -> io::Result<()> {
+        let Self { file, staged } = self;
+        drop(file);
+        if let Some((mut guard, dest)) = staged
+            && let Some(tmp) = guard.0.take()
+            && let Err(err) = rune_core::fs::rename_replace(&tmp, &dest)
+        {
+            std::fs::remove_file(&tmp).ok();
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+impl Write for OutputFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file.write(buf)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.file.write_all(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Seek for OutputFile {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
+fn create_unique_private_temp(path: &Path) -> io::Result<(PathBuf, File)> {
+    const MAX_ATTEMPTS: usize = 64;
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
+    let Some(name) = path.file_name() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "output path must name a file"));
+    };
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+
+    #[cfg(not(target_os = "wasi"))]
+    let pid = std::process::id();
+    #[cfg(target_os = "wasi")]
+    let pid = 0u32;
+
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    // `create_new(true)` passes `O_CREAT | O_EXCL` on Unix (never follows symlinks, even dangling)
+    // and `CREATE_NEW` on Windows, failing with `AlreadyExists` on any collision.
+    opts.write(true).create_new(true);
     #[cfg(unix)]
-    if private {
+    {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
     }
-    #[cfg(not(unix))]
-    let _ = private;
-    let file = opts.open(path)?;
-    #[cfg(unix)]
-    if private {
-        use std::os::unix::fs::PermissionsExt as _;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+
+    for _ in 0..MAX_ATTEMPTS {
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let nonce = RandomState::new().hash_one(seq);
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(name);
+        let _ = write!(tmp_name, ".{pid}.{seq}.{nonce:016x}.tmp");
+        let tmp = match parent {
+            Some(dir) => dir.join(tmp_name),
+            None => PathBuf::from(tmp_name),
+        };
+        match opts.open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
     }
-    Ok(file)
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "couldn't allocate unique private temp file"))
 }
 
 /// Backing writer for seekable container sinks: either a buffered file or an in-memory buffer.
 enum SinkWriter {
-    File(BufWriter<File>),
+    File(BufWriter<OutputFile>),
     Memory(Cursor<Vec<u8>>),
 }
 
@@ -58,10 +163,10 @@ impl SinkWriter {
         }
     }
 
-    fn finish(self) -> std::io::Result<Option<Vec<u8>>> {
+    fn finish(self) -> io::Result<Option<Vec<u8>>> {
         match self {
-            Self::File(mut w) => {
-                w.flush()?;
+            Self::File(w) => {
+                w.into_inner().map_err(io::IntoInnerError::into_error)?.finish()?;
                 Ok(None)
             }
             Self::Memory(c) => Ok(Some(c.into_inner())),
@@ -144,16 +249,17 @@ impl WavFileWriter {
         Self::create_with_privacy(path, sample_rate, channels, false)
     }
 
-    /// Creates `path` (with mode `0o600` on Unix when `private_file` is `true`) and writes an
-    /// initial 44-byte WAV header.
+    /// Opens `path` (staging in a unique `create_new` sibling file with mode `0o600` on Unix and
+    /// atomically renaming on [`finalize`](Self::finalize) when `private_file` is `true`) and writes
+    /// an initial 44-byte WAV header.
     pub(crate) fn create_with_privacy(
         path: &Path,
         sample_rate: u32,
         channels: u16,
         private_file: bool,
     ) -> Result<Self, RecorderError> {
-        let fail = |e: std::io::Error| RecorderError::Io(format!("couldn't write {}: {e}", path.display()));
-        let file = create_output_file(path, private_file).map_err(fail)?;
+        let fail = |e: io::Error| RecorderError::Io(format!("couldn't write {}: {e}", path.display()));
+        let file = OutputFile::create(path, private_file).map_err(fail)?;
         let mut writer = SinkWriter::File(BufWriter::new(file));
         writer.write_all(&wav_header(sample_rate, channels, 0)).map_err(fail)?;
         writer.flush().map_err(fail)?;
@@ -348,8 +454,9 @@ impl WebmFileWriter {
         Self::create_with_privacy(path, input_sample_rate, channels, pre_skip, false)
     }
 
-    /// Creates `path` (with mode `0o600` on Unix when `private_file` is `true`) and writes the
-    /// WebM EBML header, `Segment`, `Info`, and `Tracks`.
+    /// Opens `path` (staging in a unique `create_new` sibling file with mode `0o600` on Unix and
+    /// atomically renaming on [`finalize`](Self::finalize) when `private_file` is `true`) and writes
+    /// the WebM EBML header, `Segment`, `Info`, and `Tracks`.
     pub(crate) fn create_with_privacy(
         path: &Path,
         input_sample_rate: u32,
@@ -357,8 +464,8 @@ impl WebmFileWriter {
         pre_skip: u16,
         private_file: bool,
     ) -> Result<Self, RecorderError> {
-        let fail = |e: std::io::Error| RecorderError::Io(format!("couldn't write {}: {e}", path.display()));
-        let file = create_output_file(path, private_file).map_err(fail)?;
+        let fail = |e: io::Error| RecorderError::Io(format!("couldn't write {}: {e}", path.display()));
+        let file = OutputFile::create(path, private_file).map_err(fail)?;
         Self::init(SinkWriter::File(BufWriter::new(file)), input_sample_rate, channels, pre_skip, fail)
     }
 

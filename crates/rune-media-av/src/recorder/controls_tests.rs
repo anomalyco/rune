@@ -1,21 +1,29 @@
+#[cfg(not(target_arch = "wasm32"))]
 use super::container::{
     AudioSink, OPUS_DEFAULT_PRE_SKIP, OPUS_SAMPLE_RATE, WavFileWriter, WebmFileWriter,
 };
 use super::control::{Control, Effect, Event, FakeSession, Phase, Source, StoppedDevice};
+#[cfg(not(target_arch = "wasm32"))]
 use super::fake;
 use super::format::max_frames_for;
+#[cfg(not(target_arch = "wasm32"))]
 use super::pcm;
 use super::web::classify_get_user_media_recorder_error;
 use super::{
     FakeMicrophone, MicPermission, RecordFormat, Recorder, RecorderConfig, RecorderError,
     RecorderState,
 };
-use crate::audio::{AudioInputConfig, AudioInputError, AudioInputStream};
+use crate::audio::AudioInputError;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::audio::{AudioInputConfig, AudioInputStream};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
 struct Scratch(PathBuf);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Scratch {
     fn new(name: &str) -> Self {
         let dir =
@@ -30,14 +38,17 @@ impl Scratch {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for Scratch {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.0).ok();
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct HeadlessClock(f64);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl HeadlessClock {
     fn new() -> Self {
         crate::recorder::headless_reset();
@@ -52,6 +63,7 @@ impl HeadlessClock {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn wait_drained(stream: &AudioInputStream) {
     for _ in 0..200 {
         if stream.available_samples() == 0 {
@@ -61,6 +73,7 @@ fn wait_drained(stream: &AudioInputStream) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn wait_stopped(rec: &Recorder) {
     for _ in 0..400 {
         if rec.state() == RecorderState::Stopped {
@@ -139,6 +152,7 @@ fn config_production_control_defaults_builders_and_frame_limits() {
     assert_eq!(max_frames_for(Duration::MAX, 48_000), u64::MAX);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn pcm_max_duration_truncates_partial_stereo_buffer_and_auto_stops_in_memory() {
     let rec = Recorder::to_memory().sample_rate(16_000).channels(2);
@@ -232,6 +246,7 @@ fn pcm_max_duration_truncates_partial_stereo_buffer_and_auto_stops_in_memory() {
     drop(session);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn pcm_max_duration_excludes_paused_samples_and_handles_zero_frame_cap() {
     let rec = Recorder::to_memory().sample_rate(16_000).channels(1);
@@ -318,6 +333,7 @@ fn pcm_max_duration_excludes_paused_samples_and_handles_zero_frame_cap() {
     drop(z_session);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn to_memory_and_fake_max_duration_write_no_files_and_clamp_exactly() {
     let signal: Vec<f32> = (0..4_000)
@@ -391,19 +407,41 @@ fn to_memory_and_fake_max_duration_write_no_files_and_clamp_exactly() {
 
 #[cfg(unix)]
 #[test]
-fn private_file_enforces_0o600_on_unix_for_new_and_overwritten_files() {
-    use std::os::unix::fs::PermissionsExt as _;
+fn private_file_enforces_0o600_on_unix_without_truncating_or_following_symlinks() {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 
-    let mode_of = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-    let dir = Scratch::new("unix-mode");
+    let mode_of =
+        |p: &std::path::Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+    let entries_in = |d: &std::path::Path| -> Vec<PathBuf> {
+        std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect()
+    };
 
-    let wav_path = dir.join("private-wav.wav");
+    // Staged WAV and WebM sibling files are created 0o600 and atomically renamed on finalize.
+    let wav_dir = Scratch::new("unix-mode-wav");
+    let wav_path = wav_dir.join("private-wav.wav");
     let wav = WavFileWriter::create_with_privacy(&wav_path, 16_000, 1, true).unwrap();
-    assert_eq!(mode_of(&wav_path), 0o600);
+    assert!(!wav_path.exists());
+    let staged = entries_in(&wav_dir.0);
+    assert_eq!(staged.len(), 1);
+    assert_eq!(mode_of(&staged[0]), 0o600);
     wav.finalize().unwrap();
     assert_eq!(mode_of(&wav_path), 0o600);
+    assert_eq!(entries_in(&wav_dir.0).len(), 1);
 
-    let webm_path = dir.join("private-webm.webm");
+    // Dropping an unfinished private writer removes its staged sibling file.
+    let drop_dir = Scratch::new("unix-mode-drop");
+    let abandoned =
+        WavFileWriter::create_with_privacy(&drop_dir.join("abandoned.wav"), 16_000, 1, true)
+            .unwrap();
+    drop(abandoned);
+    assert!(entries_in(&drop_dir.0).is_empty());
+
+    let webm_dir = Scratch::new("unix-mode-webm");
+    let webm_path = webm_dir.join("private-webm.webm");
     let webm = WebmFileWriter::create_with_privacy(
         &webm_path,
         OPUS_SAMPLE_RATE,
@@ -412,27 +450,58 @@ fn private_file_enforces_0o600_on_unix_for_new_and_overwritten_files() {
         true,
     )
     .unwrap();
-    assert_eq!(mode_of(&webm_path), 0o600);
+    assert!(!webm_path.exists());
+    let staged = entries_in(&webm_dir.0);
+    assert_eq!(staged.len(), 1);
+    assert_eq!(mode_of(&staged[0]), 0o600);
     webm.finalize(0.0).unwrap();
     assert_eq!(mode_of(&webm_path), 0o600);
+    assert_eq!(entries_in(&webm_dir.0).len(), 1);
 
-    // Pre-existing 0o644 file is tightened to 0o600 before audio is written and after stop.
+    // Pre-existing 0o644 file is replaced with a fresh 0o600 inode; an existing reader FD never
+    // observes the new private audio.
+    let dir = Scratch::new("unix-mode-replace");
     let existing = dir.join("existing.wav");
     std::fs::write(&existing, b"old").unwrap();
     std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert_eq!(mode_of(&existing), 0o644);
+    let mut old_reader = std::fs::File::open(&existing).unwrap();
+    let old_ino = old_reader.metadata().unwrap().ino();
 
     let mut rt = HeadlessClock::new();
     let rec = Recorder::to_file(&existing)
-        .fake(FakeMicrophone::silence())
+        .fake(FakeMicrophone::sine(440.0, 0.5))
         .private_file(true);
     rec.start();
     assert_eq!(mode_of(&existing), 0o600);
+    assert_ne!(std::fs::symlink_metadata(&existing).unwrap().ino(), old_ino);
     rt.frame(0.05);
     rec.stop().unwrap();
     assert_eq!(mode_of(&existing), 0o600);
+    assert_ne!(std::fs::symlink_metadata(&existing).unwrap().ino(), old_ino);
+    let mut old_bytes = Vec::new();
+    old_reader.read_to_end(&mut old_bytes).unwrap();
+    assert_eq!(old_bytes, b"old");
+
+    // Pre-existing symlink is replaced atomically without following or modifying its target.
+    let victim = dir.join("victim.txt");
+    std::fs::write(&victim, b"untouched").unwrap();
+    std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let link = dir.join("link.wav");
+    symlink(&victim, &link).unwrap();
+    let link_rec = Recorder::to_file(&link)
+        .fake(FakeMicrophone::silence())
+        .private_file(true);
+    link_rec.start();
+    link_rec.stop().unwrap();
+    let link_meta = std::fs::symlink_metadata(&link).unwrap();
+    assert!(link_meta.file_type().is_file());
+    assert!(!link_meta.file_type().is_symlink());
+    assert_eq!(link_meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+    assert_eq!(mode_of(&victim), 0o644);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn require_device_suppresses_implicit_fake_fallback_and_surfaces_typed_error() {
     let dir = Scratch::new("require-device");
@@ -458,7 +527,6 @@ fn require_device_suppresses_implicit_fake_fallback_and_surfaces_typed_error() {
     assert!(explicit.shared.fake_mic().is_some());
 
     // Avoid firing an interactive macOS TCC prompt when permission is still Undetermined.
-    #[cfg(not(target_arch = "wasm32"))]
     if !cfg!(target_os = "macos") || super::backend::permission() != MicPermission::Undetermined {
         strict.start();
         for _ in 0..400 {
@@ -496,8 +564,6 @@ fn require_device_suppresses_implicit_fake_fallback_and_surfaces_typed_error() {
 
 #[test]
 fn typed_recorder_error_accessor_covers_categories_and_concurrent_stop_race() {
-    let dir = Scratch::new("errors");
-
     let denied =
         Recorder::to_memory().fake(FakeMicrophone::silence().permission(MicPermission::Denied));
     denied.start();
@@ -515,18 +581,23 @@ fn typed_recorder_error_accessor_covers_categories_and_concurrent_stop_race() {
         Some(RecorderError::PermissionDenied(_))
     ));
 
-    let missing_wav = Recorder::to_memory().fake(FakeMicrophone::wav(dir.join("missing.wav")));
-    missing_wav.start();
-    assert!(matches!(missing_wav.error(), Some(RecorderError::Io(_))));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let dir = Scratch::new("errors");
 
-    let bad_dir = dir.join("no-such-dir");
-    let bad_path = Recorder::to_file(bad_dir.join("clip.wav")).fake(FakeMicrophone::silence());
-    bad_path.start();
-    assert!(matches!(bad_path.error(), Some(RecorderError::Io(_))));
-    std::fs::create_dir_all(&bad_dir).unwrap();
-    bad_path.start();
-    assert_eq!(bad_path.error(), None);
-    bad_path.cancel();
+        let missing_wav = Recorder::to_memory().fake(FakeMicrophone::wav(dir.join("missing.wav")));
+        missing_wav.start();
+        assert!(matches!(missing_wav.error(), Some(RecorderError::Io(_))));
+
+        let bad_dir = dir.join("no-such-dir");
+        let bad_path = Recorder::to_file(bad_dir.join("clip.wav")).fake(FakeMicrophone::silence());
+        bad_path.start();
+        assert!(matches!(bad_path.error(), Some(RecorderError::Io(_))));
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        bad_path.start();
+        assert_eq!(bad_path.error(), None);
+        bad_path.cancel();
+    }
 
     // Mapping from AudioInputError and web DOMException names preserves variant and wording.
     assert!(matches!(

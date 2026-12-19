@@ -89,6 +89,10 @@ impl RecordFormat {
 
 /// Configuration for a [`Recorder`](super::Recorder): output format, sample rate, channel count,
 /// optional input device ID, and production controls.
+///
+/// Prefer constructing via [`RecorderConfig::new`] or [`RecorderConfig::default`] with builder
+/// methods (or `..RecorderConfig::default()`), as this struct is exhaustive and future fields will
+/// break complete struct literals.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecorderConfig {
     /// Output container/codec format.
@@ -104,13 +108,23 @@ pub struct RecorderConfig {
     /// typed [`RecorderError`](super::RecorderError) if unavailable). An explicit per-recorder
     /// [`Recorder::fake`](super::Recorder::fake) still overrides this.
     pub require_device: bool,
-    /// When `true`, creates output files with owner-only permissions (`0o600` on Unix; no-op on
-    /// platforms without POSIX modes) before writing audio data.
+    /// When `true`, stages output files in a freshly created, uniquely named sibling file
+    /// (`OpenOptions::create_new(true)`, mode `0o600` on Unix) and atomically renames them into
+    /// place on finalize (removing only the temporary sibling on failure or cancel). Existing
+    /// files are never truncated in place, symlinks are never followed (the symlink entry itself
+    /// is atomically replaced), and open reader descriptors to a prior file never see new private
+    /// audio. Returns [`RecorderError::Unsupported`](super::RecorderError::Unsupported) for macOS
+    /// [`RecordFormat::Aac`] (`AVAudioRecorder` opens the destination path directly; use
+    /// [`RecordFormat::Wav`]). On platforms without POSIX modes (such as Windows), owner-only ACLs
+    /// are not enforced and file-URL codecs such as Media Foundation AAC write directly to `path`.
     pub private_file: bool,
     /// Optional duration cap (pauses excluded). Once reached, the recorder cleanly stops and
-    /// finalizes into [`RecorderState::Stopped`](super::RecorderState::Stopped). PCM-backed
-    /// capture (WAV, Opus/WebM, Windows AAC) and [`FakeMicrophone`](super::FakeMicrophone) clamp
-    /// at the exact sample boundary `floor(duration * sample_rate)`.
+    /// finalizes into [`RecorderState::Stopped`](super::RecorderState::Stopped) at the exact
+    /// sample boundary `floor(duration * sample_rate)`. Supported on PCM-backed capture (WAV,
+    /// Opus/WebM, Windows AAC) and [`FakeMicrophone`](super::FakeMicrophone); returns
+    /// [`RecorderError::Unsupported`](super::RecorderError::Unsupported) for macOS
+    /// [`RecordFormat::Aac`] and web (`wasm32`) `MediaRecorder`, neither of which exposes
+    /// sample-exact truncation.
     pub max_duration: Option<Duration>,
 }
 
@@ -166,8 +180,9 @@ impl RecorderConfig {
         self
     }
 
-    /// Sets whether to create output files with owner-only permissions (`0o600` on Unix) before
-    /// writing audio data (default `false`).
+    /// Sets whether to stage output files in a unique `create_new` sibling file (`0o600` on Unix)
+    /// and atomically rename them into place on finalize (default `false`). See
+    /// [`Self::private_file`](Self#structfield.private_file) for guarantees and platform limits.
     pub const fn private_file(mut self, private: bool) -> Self {
         self.private_file = private;
         self
@@ -175,7 +190,9 @@ impl RecorderConfig {
 
     /// Caps recording length (pauses excluded) to `duration`, auto-stopping cleanly into
     /// [`RecorderState::Stopped`](super::RecorderState::Stopped) at the exact sample boundary on
-    /// PCM-backed and [`FakeMicrophone`](super::FakeMicrophone) paths.
+    /// PCM-backed and [`FakeMicrophone`](super::FakeMicrophone) paths. Fails with
+    /// [`RecorderError::Unsupported`](super::RecorderError::Unsupported) on macOS
+    /// [`RecordFormat::Aac`] and web (`wasm32`) `MediaRecorder`.
     pub const fn max_duration(mut self, duration: Duration) -> Self {
         self.max_duration = Some(duration);
         self
