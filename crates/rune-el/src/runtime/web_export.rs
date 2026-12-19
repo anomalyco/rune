@@ -92,6 +92,7 @@ impl Default for StaticHtmlOptions {
 }
 
 /// Failure returned when a runtime static HTML snapshot cannot be produced within bounds.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StaticHtmlError {
     /// No visible elements were present in the laid-out frame.
@@ -104,6 +105,12 @@ pub enum StaticHtmlError {
         /// Configured byte cap from [`StaticHtmlOptions::max_bytes`].
         max_bytes: usize,
     },
+    /// The static HTML snapshot exporter is not compiled in.
+    ///
+    /// Returned when `rune` is built with `default-features = false` without enabling
+    /// `static-html-snapshot` or `headless` (including `devtools` / `tooling`), or when the
+    /// snapshot hook has not been registered.
+    FeatureDisabled,
 }
 
 impl fmt::Display for StaticHtmlError {
@@ -116,6 +123,9 @@ impl fmt::Display for StaticHtmlError {
                     "static HTML snapshot is {actual} bytes, exceeding max_bytes cap of {max_bytes}"
                 )
             }
+            Self::FeatureDisabled => f.write_str(
+                "static HTML snapshot exporter is not compiled in; enable the `static-html-snapshot` Cargo feature on `rune`",
+            ),
         }
     }
 }

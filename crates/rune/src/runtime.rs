@@ -25,7 +25,7 @@ pub use rune_runtime_paint::paint_ext::*;
 #[allow(unused_imports)]
 #[doc(hidden)]
 pub use rune_runtime_a11y::runtime::web;
-#[cfg(any(target_arch = "wasm32", feature = "headless", test))]
+#[cfg(any(target_arch = "wasm32", feature = "headless", feature = "static-html-snapshot", test))]
 #[allow(unused_imports)]
 #[doc(hidden)]
 pub use rune_runtime_a11y::runtime::web_a11y;

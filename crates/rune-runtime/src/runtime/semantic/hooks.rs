@@ -590,7 +590,7 @@ pub struct PacedTurn {
     #[doc(hidden)] pub accessibility_action: fn(&mut SemanticHost<'_>, &str, Action, Option<ActionData>) -> bool,
     #[doc(hidden)] pub run_action: fn(&mut SemanticHost<'_>, &mut dyn AppDriver, String, A11yAct, &mut Tx) -> bool,
     #[doc(hidden)] pub role: fn(SemanticView<'_>, usize) -> Option<Role>,
-    #[cfg(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers")))] #[doc(hidden)] pub role_description: for<'a> fn(SemanticView<'a>, usize) -> Option<&'a str>,
+    #[cfg(any(target_arch = "wasm32", feature = "headless", feature = "static-html-snapshot", any(test, feature = "test-helpers")))] #[doc(hidden)] pub role_description: for<'a> fn(SemanticView<'a>, usize) -> Option<&'a str>,
     #[doc(hidden)] pub active_descendant: fn(SemanticView<'_>, usize) -> Option<usize>,
     #[doc(hidden)] pub related_target: fn(SemanticView<'_>, usize, &str) -> Option<usize>,
     #[doc(hidden)] pub portal_owned: fn(SemanticView<'_>, usize) -> Vec<usize>,
@@ -599,7 +599,7 @@ pub struct PacedTurn {
     #[cfg(debug_assertions)] #[doc(hidden)] pub warn_nameless: fn(SemanticView<'_>),
     #[doc(hidden)] pub keyed: fn(SemanticView<'_>, usize, &str) -> Option<usize>,
     #[doc(hidden)] pub words: fn(SemanticView<'_>, usize) -> String,
-    #[cfg(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers")))] #[doc(hidden)] pub help_name: for<'a> fn(SemanticView<'a>, usize) -> Option<Cow<'a, str>>,
+    #[cfg(any(target_arch = "wasm32", feature = "headless", feature = "static-html-snapshot", any(test, feature = "test-helpers")))] #[doc(hidden)] pub help_name: for<'a> fn(SemanticView<'a>, usize) -> Option<Cow<'a, str>>,
     #[doc(hidden)] pub help_description: for<'a, 'b> fn(SemanticView<'a>, usize, Option<&'b str>) -> Option<Cow<'a, str>>,
     #[doc(hidden)] pub virtual_set_pos: fn(SemanticView<'_>, usize, Role) -> Option<(usize, Option<usize>, bool)>,
     #[doc(hidden)] pub caret_active_descendant: fn(SemanticView<'_>, usize) -> Option<usize>,
@@ -622,9 +622,9 @@ pub struct PacedTurn {
 fn noop_accessibility_tree(_: SemanticView<'_>) -> TreeUpdate {
     TreeUpdate { nodes: Vec::new(), tree: None, tree_id: TreeId::ROOT, focus: ROOT, kind: UpdateKind::Full }
 }
-#[cfg(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers")))]
+#[cfg(any(target_arch = "wasm32", feature = "headless", feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
 fn noop_role_description<'a>(_: SemanticView<'a>, _: usize) -> Option<&'a str> { None }
-#[cfg(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers")))]
+#[cfg(any(target_arch = "wasm32", feature = "headless", feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
 fn noop_help_name<'a>(_: SemanticView<'a>, _: usize) -> Option<Cow<'a, str>> { None }
 fn noop_help_description<'a>(_: SemanticView<'a>, _: usize, _: Option<&str>) -> Option<Cow<'a, str>> { None }
 #[cfg(any(test, feature = "test-helpers"))]
@@ -677,7 +677,7 @@ pub const DEFAULT_A11Y: A11yHooks = A11yHooks {
     accessibility_action: |_, _, _, _| false,
     run_action: |_, _, _, _, _| false,
     role: |_, _| None,
-    #[cfg(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers")))] role_description: noop_role_description,
+    #[cfg(any(target_arch = "wasm32", feature = "headless", feature = "static-html-snapshot", any(test, feature = "test-helpers")))] role_description: noop_role_description,
     active_descendant: |_, _| None,
     related_target: |_, _, _| None,
     portal_owned: |_, _| Vec::new(),
@@ -686,7 +686,7 @@ pub const DEFAULT_A11Y: A11yHooks = A11yHooks {
     #[cfg(debug_assertions)] warn_nameless: |_| {},
     keyed: |_, _, _| None,
     words: |_, _| String::new(),
-    #[cfg(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers")))] help_name: noop_help_name,
+    #[cfg(any(target_arch = "wasm32", feature = "headless", feature = "static-html-snapshot", any(test, feature = "test-helpers")))] help_name: noop_help_name,
     help_description: noop_help_description,
     virtual_set_pos: |_, _, _| None,
     caret_active_descendant: |_, _| None,

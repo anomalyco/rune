@@ -3,20 +3,10 @@ use super::*;
 
 #[doc(hidden)]
 pub mod a11y;
-#[cfg(any(
-    feature = "headless",
-    feature = "devtools",
-    feature = "tooling",
-    any(test, feature = "test-helpers")
-))]
+#[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
 #[doc(hidden)]
 pub mod export;
-#[cfg(not(any(
-    feature = "headless",
-    feature = "devtools",
-    feature = "tooling",
-    any(test, feature = "test-helpers")
-)))]
+#[cfg(not(any(feature = "static-html-snapshot", any(test, feature = "test-helpers"))))]
 #[path = "web/export"]
 #[doc(hidden)]
 pub mod export {
@@ -52,7 +42,7 @@ pub mod export {
             &self,
             _opts: StaticHtmlOptions,
         ) -> Result<StaticHtmlSnapshot, StaticHtmlError> {
-            Err(StaticHtmlError::Empty)
+            Err(StaticHtmlError::FeatureDisabled)
         }
     }
 }
@@ -209,12 +199,7 @@ pub mod ext {
     pub use super::a11y::tree::pose::WebA11yTreePoseCoreExt;
     #[doc(hidden)]
     pub use super::export::WebExportCoreExt;
-    #[cfg(any(
-        feature = "headless",
-        feature = "devtools",
-        feature = "tooling",
-        any(test, feature = "test-helpers")
-    ))]
+    #[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
     #[doc(hidden)]
     pub use super::export::snapshot::WebExportSnapshotCoreExt;
     #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
@@ -231,30 +216,15 @@ pub(crate) fn install_web_hooks() {
         hooks::StaticHtmlOptions,
     ) -> Result<hooks::StaticHtmlSnapshot, hooks::StaticHtmlError>;
 
-    #[cfg(any(
-        feature = "headless",
-        feature = "devtools",
-        feature = "tooling",
-        any(test, feature = "test-helpers")
-    ))]
+    #[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
     hooks::register_static_html_snapshot_bootstrap(
         export::snapshot::register_static_html_snapshot_hook,
     );
 
-    #[cfg(any(
-        feature = "headless",
-        feature = "devtools",
-        feature = "tooling",
-        any(test, feature = "test-helpers")
-    ))]
+    #[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
     let snapshot_static_html: SnapshotStaticHtmlFn =
         <crate::runtime::RuntimeCore as export::snapshot::WebExportSnapshotCoreExt>::snapshot_static_html;
-    #[cfg(not(any(
-        feature = "headless",
-        feature = "devtools",
-        feature = "tooling",
-        any(test, feature = "test-helpers")
-    )))]
+    #[cfg(not(any(feature = "static-html-snapshot", any(test, feature = "test-helpers"))))]
     let snapshot_static_html: SnapshotStaticHtmlFn =
         <crate::runtime::RuntimeCore as export::WebExportCoreExt>::snapshot_static_html;
 

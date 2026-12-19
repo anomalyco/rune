@@ -242,7 +242,12 @@ impl RuntimeCore {
         (hooks::a11y().role)(self.semantic_view(), i)
     }
 
-    #[cfg(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers")))]
+    #[cfg(any(
+        target_arch = "wasm32",
+        feature = "headless",
+        feature = "static-html-snapshot",
+        any(test, feature = "test-helpers")
+    ))]
     #[inline]
     #[doc(hidden)] pub fn a11y_role_description(&self, i: usize) -> Option<&str> {
         (hooks::a11y().role_description)(self.semantic_view(), i)
@@ -289,7 +294,12 @@ impl RuntimeCore {
         (hooks::a11y().words)(self.semantic_view(), j)
     }
 
-    #[cfg(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers")))]
+    #[cfg(any(
+        target_arch = "wasm32",
+        feature = "headless",
+        feature = "static-html-snapshot",
+        any(test, feature = "test-helpers")
+    ))]
     #[inline]
     #[doc(hidden)] pub fn a11y_help_name(&self, i: usize) -> Option<std::borrow::Cow<'_, str>> {
         (hooks::a11y().help_name)(self.semantic_view(), i)

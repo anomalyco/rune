@@ -313,6 +313,7 @@ mod a11y_bootstrap {
             #[cfg(any(
                 target_arch = "wasm32",
                 feature = "headless",
+                feature = "static-html-snapshot",
                 any(test, feature = "test-helpers")
             ))]
             role_description: crate::a11y::node::role_description,
@@ -328,6 +329,7 @@ mod a11y_bootstrap {
             #[cfg(any(
                 target_arch = "wasm32",
                 feature = "headless",
+                feature = "static-html-snapshot",
                 any(test, feature = "test-helpers")
             ))]
             help_name: crate::a11y::node::help_name,
@@ -407,12 +409,7 @@ pub fn register_a11y_hooks() {
 /// safe to invoke from pre-main native constructors.
 #[doc(hidden)]
 pub fn register_web_hooks() {
-    #[cfg(any(
-        feature = "headless",
-        feature = "devtools",
-        feature = "tooling",
-        any(test, feature = "test-helpers")
-    ))]
+    #[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
     rune_runtime::runtime::web::hooks::register_static_html_snapshot_bootstrap(
         runtime::web::export::snapshot::register_static_html_snapshot_hook,
     );

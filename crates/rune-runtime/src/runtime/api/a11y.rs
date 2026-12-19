@@ -158,6 +158,10 @@ impl<S: 'static> Runtime<S> {
     /// Safe to call from headless [`Runtime`] tests, [`App::on_frame_drawn`](crate::App::on_frame_drawn),
     /// or after [`Runtime::frame`]; from handlers, `poll`, or [`App::on_quit`](crate::App::on_quit)
     /// (web `pagehide`), use [`Tx::snapshot_static_html`](crate::Tx::snapshot_static_html).
+    ///
+    /// Requires the `static-html-snapshot` Cargo feature on `rune` (implied by `default`,
+    /// `headless`, `devtools`, and `tooling`, and independent of `a11y-tree`). Otherwise, returns
+    /// `Err(StaticHtmlError::FeatureDisabled)`.
     #[inline(always)]
     pub fn snapshot_static_html(
         &self,

@@ -624,3 +624,113 @@ fn static_html_snapshot_preserves_el_and_node_size_invariants() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     assert!(std::mem::size_of::<crate::runtime::Node>() <= 104, "Node must remain <= 104 bytes");
 }
+
+#[test]
+fn feature_disabled_error_display_and_default_web_hooks_fallback() {
+    assert_ne!(StaticHtmlError::FeatureDisabled, StaticHtmlError::Empty);
+    assert_eq!(
+        StaticHtmlError::FeatureDisabled.to_string(),
+        "static HTML snapshot exporter is not compiled in; enable the `static-html-snapshot` Cargo feature on `rune`"
+    );
+    let mut rt = Runtime::new((), demo_page, (800.0, 600.0), Env::default());
+    rt.frame(0.0);
+    let err = (rune_runtime::runtime::web::hooks::DEFAULT_WEB_HOOKS.snapshot_static_html)(
+        rt.core(),
+        StaticHtmlOptions::default(),
+    );
+    assert_eq!(err, Err(StaticHtmlError::FeatureDisabled));
+}
+
+#[test]
+fn static_html_snapshot_feature_manifest_hygiene() {
+    fn feature_entries(manifest: &str, name: &str) -> Vec<String> {
+        let features = manifest
+            .split("[features]\n")
+            .nth(1)
+            .expect("manifest must define [features]")
+            .split("\n[")
+            .next()
+            .unwrap_or("");
+        let prefix = format!("{name} = [");
+        let start = features
+            .lines()
+            .position(|line| line.trim_start().starts_with(&prefix))
+            .unwrap_or_else(|| panic!("missing feature `{name}`"));
+        let mut joined = String::new();
+        for line in features.lines().skip(start) {
+            let code = line.split('#').next().unwrap_or(line).trim();
+            joined.push_str(code);
+            if code.ends_with(']') {
+                break;
+            }
+        }
+        let inner = joined
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or_else(|| panic!("unterminated feature `{name}`: {joined}"));
+        inner
+            .split(',')
+            .map(|entry| entry.trim().trim_matches('"').to_string())
+            .filter(|entry| !entry.is_empty())
+            .collect()
+    }
+
+    let forbidden = [
+        "headless",
+        "devtools",
+        "tooling",
+        "uber-shaders",
+        "json",
+        "a11y-tree",
+        "dep:rune-preview",
+        "rune-runtime-paint/headless",
+        "rune-host/headless",
+        "rune-devtools/headless",
+    ];
+    for rel in [
+        "Cargo.toml",
+        "../rune-el/Cargo.toml",
+        "../rune-runtime/Cargo.toml",
+        "../rune-runtime-a11y/Cargo.toml",
+    ] {
+        let path = format!("{}/{rel}", env!("CARGO_MANIFEST_DIR"));
+        let manifest = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("read {path}: {err}"))
+            .replace("\r\n", "\n");
+        let entries = feature_entries(&manifest, "static-html-snapshot");
+        for banned in forbidden {
+            assert!(
+                !entries.iter().any(|entry| entry == banned),
+                "{rel}: `static-html-snapshot` must not imply `{banned}`, got {entries:?}"
+            );
+        }
+        let headless = feature_entries(&manifest, "headless");
+        assert!(
+            headless.iter().any(|entry| entry == "static-html-snapshot"),
+            "{rel}: `headless` must imply `static-html-snapshot`, got {headless:?}"
+        );
+    }
+
+    let rune_manifest = std::fs::read_to_string(format!("{}/Cargo.toml", env!("CARGO_MANIFEST_DIR")))
+        .expect("read crates/rune/Cargo.toml")
+        .replace("\r\n", "\n");
+    let rune_entries = feature_entries(&rune_manifest, "static-html-snapshot");
+    for required in [
+        "full-runtime",
+        "rune-el/static-html-snapshot",
+        "rune-runtime/static-html-snapshot",
+        "rune-runtime-a11y/static-html-snapshot",
+    ] {
+        assert!(
+            rune_entries.iter().any(|entry| entry == required),
+            "Cargo.toml: `static-html-snapshot` must include `{required}`, got {rune_entries:?}"
+        );
+    }
+    let web_browser = feature_entries(&rune_manifest, "web-browser");
+    assert!(
+        !web_browser
+            .iter()
+            .any(|entry| entry == "static-html-snapshot" || entry == "headless"),
+        "Cargo.toml: `web-browser` must not imply `static-html-snapshot` or `headless`, got {web_browser:?}"
+    );
+}

@@ -1,5 +1,5 @@
-//! Thin compile-time stub for `runtime::web` on native builds compiled without `headless`
-//! (and therefore without `devtools`, `tooling`, or `hot`).
+//! Thin compile-time stub for `runtime::web` on native builds compiled without
+//! `static-html-snapshot` or `headless` (and therefore without `devtools`, `tooling`, or `hot`).
 //!
 //! Keeps `RuntimeCore` and `Runtime` signatures, static HTML snapshot types, and root-offset
 //! geometry helpers intact while skipping the browser DOM accessibility mirror, page-band
@@ -66,7 +66,7 @@ pub mod export {
             &self,
             _opts: StaticHtmlOptions,
         ) -> Result<StaticHtmlSnapshot, StaticHtmlError> {
-            Err(StaticHtmlError::Empty)
+            Err(StaticHtmlError::FeatureDisabled)
         }
     }
 }
