@@ -420,7 +420,12 @@ impl El {
                 self.sync_input_rich();
             }
         } else if let Some(t) = &mut self.text {
-            t.cold.text_decorations.extend(decorations.into_iter().filter(|d| d.start < d.end));
+            let mut iter = decorations.into_iter().filter(|d| d.start < d.end);
+            if let Some(first) = iter.next() {
+                let target = &mut t.cold.text_decorations;
+                target.push(first);
+                target.extend(iter);
+            }
         }
         self
     }
@@ -452,7 +457,12 @@ impl El {
                 self.sync_input_highlights();
             }
         } else if let Some(t) = &mut self.text {
-            t.cold.highlights.extend(highlights.into_iter().filter(|h| h.start < h.end || h.is_caret()));
+            let mut iter = highlights.into_iter().filter(|h| h.start < h.end || h.is_caret());
+            if let Some(first) = iter.next() {
+                let target = &mut t.cold.highlights;
+                target.push(first);
+                target.extend(iter);
+            }
         }
         self
     }
