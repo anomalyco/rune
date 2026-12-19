@@ -2,6 +2,7 @@
 //! edits, and bounded n-gram suggestion fallback.
 
 use rune_hunspell::Dictionary;
+use rune_hunspell::FlagMode;
 use rune_hunspell::HunspellError;
 use rune_hunspell::MAX_SUGGESTIONS;
 
@@ -112,15 +113,21 @@ COMPOUNDRULE (DD)(EE)
     assert!(!num.check("xyyz"));
     assert!(!num.check("zx"));
 
-    // `FlagMode::Utf8` non-ASCII flags and multi-byte UTF-8 pieces.
+    // `FlagMode::Utf8` non-ASCII flags, emoji+variation-selector flags, and multi-byte pieces.
     let utf8 = Dictionary::new(
-        "SET UTF-8\nFLAG UTF-8\nCOMPOUNDMIN 1\nCOMPOUNDRULE 1\nCOMPOUNDRULE é*λ\n",
-        "2\ncafé/é\nbar/λ\n",
+        "SET UTF-8\nFLAG UTF-8\nCOMPOUNDMIN 1\nCOMPOUNDRULE 3\nCOMPOUNDRULE é*λ\nCOMPOUNDRULE ☎️*(⚠️)?\nCOMPOUNDRULE \u{FE0F}a\n",
+        "6\ncafé/é\nbar/λ\ntel/☎️\nfax/⚠️\nlead/\u{FE0F}\ntail/a\n",
     )
     .expect("parse utf8 compoundrule");
     assert!(utf8.check("cafébar"));
     assert!(utf8.check("cafécafébar"));
     assert!(!utf8.check("barcafé"));
+    assert!(utf8.check("telfax"));
+    assert!(utf8.check("teltel"));
+    assert!(utf8.check("teltelfax"));
+    assert!(!utf8.check("faxtel"));
+    assert!(utf8.check("leadtail"));
+    assert!(!utf8.check("taillead"));
 
     // Trailing optional atoms (`ab?c?`) and single-atom Kleene star (`a*`).
     let opt = Dictionary::new(
@@ -719,4 +726,82 @@ fn allcaps_probe_is_independent_of_unrelated_entries() {
     let od = Dictionary::new(aff, "1\nOD/S\n").expect("parse OD/S");
     assert!(od.check("OD") && od.check("ODs") && od.check("ODS"));
     assert!(!od.check("Od") && !od.check("Ods") && !od.check("od") && !od.check("ods"));
+}
+
+#[test]
+fn flag_mode_utf8_variation_selector_flags() {
+    // Mirrors LibreOffice es_ES.aff (`PFX ☎️ Y 3` = U+260E U+FE0F) alongside supplementary-plane
+    // emoji flags, single-flag directives, AF aliases, affix continuations, and runtime `add`.
+    let aff = "\
+SET UTF-8
+FLAG UTF-8
+AF 1
+AF S☎️
+FORBIDDENWORD ⚠️
+KEEPCASE ❄️
+PFX ☎️ Y 3
+PFX ☎️ 0 tel e
+PFX ☎️ 0 teler r
+PFX ☎️ 0 tele [^er]
+PFX 🔭 Y 1
+PFX 🔭 0 macro .
+SFX S Y 1
+SFX S 0 s .
+SFX 🥇 Y 1
+SFX 🥇 o ísimo/☎️ o
+";
+    let dic = "\
+7
+adicto/GS☎️
+estudio/☎️
+radio/1
+biótico/🔭
+marca/❄️
+malo/⚠️
+alto/🥇
+";
+    let mut dict = Dictionary::new(aff, dic).expect("parse utf8 emoji+VS dict");
+    assert_eq!(dict.flag_mode(), FlagMode::Utf8);
+
+    // Base + U+FE0F prefix rules, cross-product, AF alias, continuation, and bare U+260E parity.
+    assert!(dict.check("teleadicto"));
+    assert!(dict.check("teleadictos"));
+    assert!(dict.check("telestudio"));
+    assert!(dict.check("telerradio"));
+    assert!(dict.check("telerradios"));
+    assert!(dict.check("macrobiótico"));
+    assert!(dict.check("telealtísimo"));
+    assert!(dict.check("marca"));
+    assert!(!dict.check("Marca"));
+    assert!(!dict.check("malo"));
+
+    // Text presentation selector (U+FE0E) and bare U+260E decode to the same flag as U+FE0F.
+    dict.add("banco/S☎\u{FE0E}").expect("add with VS-15");
+    dict.add("basura/☎").expect("add bare U+260E");
+    assert!(dict.check("telebancos"));
+    assert!(dict.check("telebasura"));
+
+    // Standalone and leading variation selectors remain literal flags as before.
+    let leading_vs = Dictionary::new(
+        "SET UTF-8\nFLAG UTF-8\nPFX \u{FE0F} Y 1\nPFX \u{FE0F} 0 un .\nSFX A Y 1\nSFX A 0 s .\n",
+        "1\nfoo/\u{FE0F}A\n",
+    )
+    .expect("parse leading/standalone VS flag");
+    assert!(leading_vs.check("unfoo"));
+    assert!(leading_vs.check("foos"));
+    assert!(leading_vs.check("unfoos"));
+
+    // Multi-flag tokens in single-flag slots and Short-mode variation selectors stay rejected.
+    assert!(matches!(
+        Dictionary::new("FLAG UTF-8\nPFX AB Y 1\nPFX AB 0 re .\n", "0\n"),
+        Err(HunspellError::InvalidFlag { line: 2 })
+    ));
+    assert!(matches!(
+        Dictionary::new("FLAG UTF-8\nPFX \u{FE0F}A Y 1\nPFX \u{FE0F}A 0 re .\n", "0\n"),
+        Err(HunspellError::InvalidFlag { line: 2 })
+    ));
+    assert!(matches!(
+        Dictionary::new("PFX A\u{FE0F} Y 1\nPFX A\u{FE0F} 0 re .\n", "0\n"),
+        Err(HunspellError::InvalidFlag { line: 1 })
+    ));
 }

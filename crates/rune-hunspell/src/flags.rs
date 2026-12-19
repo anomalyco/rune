@@ -15,7 +15,8 @@ use crate::error::MAX_FLAGS_PER_SET;
 /// - [`FlagMode::Short`]: `0..=0xFF` (one byte).
 /// - [`FlagMode::Long`]: `0..=0xFFFF` (two bytes packed big-endian).
 /// - [`FlagMode::Num`]: `0..=0xFFFF` (parsed decimal `u16`).
-/// - [`FlagMode::Utf8`]: `0..=0x10_FFFF` (Unicode scalar value).
+/// - [`FlagMode::Utf8`]: `0..=0x10_FFFF` (Unicode scalar value; trailing variation selectors
+///   attached to a base scalar are skipped).
 pub(crate) type Flag = u32;
 
 /// Index of the canonical empty flag set inside [`FlagSetPool`].
@@ -31,7 +32,7 @@ pub enum FlagMode {
     Long,
     /// Comma-separated unsigned 16-bit decimal numbers (`FLAG num`).
     Num,
-    /// Single Unicode scalar value per flag (`FLAG UTF-8`).
+    /// Single Unicode scalar value per flag (`FLAG UTF-8`), ignoring trailing variation selectors.
     Utf8,
 }
 
@@ -67,6 +68,13 @@ const fn single_byte_flag(ch: char) -> Option<u8> {
         '\u{0178}' => Some(0xBE),
         _ => None,
     }
+}
+
+/// Returns `true` if `ch` is a Unicode Variation Selector (`U+FE00..=U+FE0F` or
+/// `U+E0100..=U+E01EF`), matching `rune-font` / HarfRust `CharExt::is_variation_selector`.
+#[inline]
+pub(crate) const fn is_variation_selector(ch: char) -> bool {
+    matches!(ch, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
 }
 
 /// Decodes a flag string into `out` (clearing it first), without sorting or deduplicating.
@@ -119,6 +127,9 @@ pub(crate) fn decode_flags(
         }
         FlagMode::Utf8 => {
             for ch in raw.chars() {
+                if !out.is_empty() && is_variation_selector(ch) {
+                    continue;
+                }
                 if out.len() >= MAX_FLAGS_PER_SET * 2 {
                     return Err(HunspellError::LimitExceeded);
                 }
