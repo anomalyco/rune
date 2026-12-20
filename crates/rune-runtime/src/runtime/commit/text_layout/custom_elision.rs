@@ -37,9 +37,10 @@ fn is_line_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}')
 }
 
+#[inline(never)]
 fn try_ellipsis_fallbacks(
     primary: &str,
-    mut run: impl FnMut(&str, EllipsisSpec) -> CustomElideOutcome,
+    run: &mut dyn FnMut(&str, EllipsisSpec) -> CustomElideOutcome,
 ) -> Option<(Rc<crate::text::CustomTextLayout>, Elision)> {
     match run(primary, EllipsisSpec { len: primary.len(), ascii: false }) {
         CustomElideOutcome::Elided(l, e) => return Some((l, e)),
@@ -122,20 +123,17 @@ fn layout_cut_custom(
 }
 
 type CustomElisionBest = (usize, Rc<crate::text::CustomTextLayout>, Elision);
+type MakeCustomLayout<'a> = dyn FnMut(Elision) -> Option<Rc<crate::text::CustomTextLayout>> + 'a;
 
-fn search_custom_elision<C, M, F>(
+#[inline(never)]
+fn search_custom_elision(
     mut lo: usize,
     mut hi: usize,
     mut best: Option<CustomElisionBest>,
-    cut: &C,
-    make: &mut M,
-    fits: &F,
-) -> Option<(usize, Option<CustomElisionBest>)>
-where
-    C: Fn(usize) -> Elision,
-    M: FnMut(Elision) -> Option<Rc<crate::text::CustomTextLayout>>,
-    F: Fn(&crate::text::CustomTextLayout) -> bool,
-{
+    cut: &dyn Fn(usize) -> Elision,
+    make: &mut MakeCustomLayout<'_>,
+    fits: &dyn Fn(&crate::text::CustomTextLayout) -> bool,
+) -> Option<(usize, Option<CustomElisionBest>)> {
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
         let e = cut(mid);
@@ -150,17 +148,15 @@ where
     Some((lo, best))
 }
 
-fn end_truncated_custom<M>(
+#[inline(never)]
+fn end_truncated_custom(
     content: &str,
     bounds: &[usize],
-    blank: &impl Fn(usize) -> bool,
+    blank: &dyn Fn(usize) -> bool,
     ell: EllipsisSpec,
     max_w: f32,
-    make: &mut M,
-) -> CustomElideOutcome
-where
-    M: FnMut(Elision) -> Option<Rc<crate::text::CustomTextLayout>>,
-{
+    make: &mut MakeCustomLayout<'_>,
+) -> CustomElideOutcome {
     let n = bounds.len() - 1;
     if max_w > 0.0 && n <= 1 {
         return CustomElideOutcome::Unelided;
@@ -215,7 +211,7 @@ where
     };
     let input = spec.as_text_input_for(content, scale, false);
     let fits = |l: &crate::text::CustomTextLayout| custom_first_line_width(l) <= max_w + 0.5;
-    try_ellipsis_fallbacks(primary, |ellipsis, ell| {
+    try_ellipsis_fallbacks(primary, &mut |ellipsis: &str, ell: EllipsisSpec| {
         let mut make = |e: Elision| {
             layout_cut_custom(
                 text,
@@ -382,16 +378,13 @@ fn custom_probe_sufficient(
     }
 }
 
-fn finish_custom<C, M>(
+#[inline(never)]
+fn finish_custom(
     lo: usize,
     best: Option<CustomElisionBest>,
-    cut: &C,
-    make: &mut M,
-) -> CustomElideOutcome
-where
-    C: Fn(usize) -> Elision,
-    M: FnMut(Elision) -> Option<Rc<crate::text::CustomTextLayout>>,
-{
+    cut: &dyn Fn(usize) -> Elision,
+    make: &mut MakeCustomLayout<'_>,
+) -> CustomElideOutcome {
     match best {
         Some((k, l, e)) if k == lo => CustomElideOutcome::Elided(l, e),
         _ => {
@@ -404,18 +397,16 @@ where
     }
 }
 
-fn clamp_end_custom<M>(
+#[inline(never)]
+fn clamp_end_custom(
     content: &str,
     full: &crate::text::CustomTextLayout,
     probe_end: usize,
     lines: usize,
     max_w: f32,
     ell: EllipsisSpec,
-    make: &mut M,
-) -> CustomElideOutcome
-where
-    M: FnMut(Elision) -> Option<Rc<crate::text::CustomTextLayout>>,
-{
+    make: &mut MakeCustomLayout<'_>,
+) -> CustomElideOutcome {
     let limit = probe_end.min(content.len());
     let full_len = full.measured.lines.len();
     let Some(start_raw) =
@@ -454,7 +445,8 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn clamp_middle_tail_custom<M>(
+#[inline(never)]
+fn clamp_middle_tail_custom(
     text: &TextSystem,
     spec: &TextSpec,
     input: &crate::text::TextInput<'_>,
@@ -468,11 +460,8 @@ fn clamp_middle_tail_custom<M>(
     ell: EllipsisSpec,
     tail_b: usize,
     mt: Option<&crate::text::MiddleTruncateOptions>,
-    make: &mut M,
-) -> CustomElideOutcome
-where
-    M: FnMut(Elision) -> Option<Rc<crate::text::CustomTextLayout>>,
-{
+    make: &mut MakeCustomLayout<'_>,
+) -> CustomElideOutcome {
     let e0 = ell.elision(0, tail_b);
     let Some(l0) = make(e0) else {
         return CustomElideOutcome::Declined;
@@ -545,7 +534,8 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn clamp_head_or_middle_custom<M>(
+#[inline(never)]
+fn clamp_head_or_middle_custom(
     spec: &TextSpec,
     content: &str,
     scale: f32,
@@ -553,11 +543,8 @@ fn clamp_head_or_middle_custom<M>(
     max_w: f32,
     ellipsis: &str,
     ell: EllipsisSpec,
-    make: &mut M,
-) -> CustomElideOutcome
-where
-    M: FnMut(Elision) -> Option<Rc<crate::text::CustomTextLayout>>,
-{
+    make: &mut MakeCustomLayout<'_>,
+) -> CustomElideOutcome {
     let fits = |l: &crate::text::CustomTextLayout| custom_all_lines_fit(l, lines, max_w);
     let init = bounded::initial_byte_budget(spec, scale, max_w, lines);
     let ell_margin = bounded::ellipsis_margin(spec, scale, ellipsis);
@@ -737,7 +724,7 @@ where
     let align = line_alignment(spec);
     let mut scratch = if spec.redacted { String::new() } else { String::with_capacity(probe_end.min(4096) + primary.len().max(Elision::ASCII_ELLIPSIS.len())) };
     let input = spec.as_text_input_for(content, scale, false);
-    try_ellipsis_fallbacks(primary, |ellipsis, ell| {
+    try_ellipsis_fallbacks(primary, &mut |ellipsis: &str, ell: EllipsisSpec| {
         let mut make = |e: Elision| layout_cut_custom(text, spec, &input, &mut scratch, e, ellipsis, tw, pw, align, scale);
         if end_mode {
             clamp_end_custom(content, full, probe_end, lines, max_w, ell, &mut make)
