@@ -1149,10 +1149,10 @@ fn build_inner(
     let (raw_anchor_unsafe, raw_neighbor_unsafe) = if segment_pad == 0 {
         (u128::MAX, u128::MAX)
     } else {
-        segment::closed_span_unsafe_masks(
-            gsub.as_ref(), &st.gsub_active, gpos.as_ref(), &st.gpos_active,
-            &reachable, gsub_gidx.as_ref(), st.eligible, st.context_rules.len(), st.ignore_rules.len(),
-        )
+        segment::closed_span_unsafe_masks(gsub.as_ref(), gpos.as_ref(), &segment::ClosedSpanInput {
+            gsub_active: &st.gsub_active, gpos_active: &st.gpos_active, reachable: &reachable,
+            gidx: gsub_gidx.as_ref(), eligible: st.eligible, raw_rule_count: st.context_rules.len(), raw_ignore_count: st.ignore_rules.len(),
+        })
     };
     let can_bound = !has_nonzero_coords
         && language.is_none()

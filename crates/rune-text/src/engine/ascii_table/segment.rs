@@ -518,17 +518,25 @@ fn has_nested_multi_gsub(lookups: &rune_font::audit::GsubLookupList<'_>, records
     })
 }
 
+/// Borrowed audit inputs for [`closed_span_unsafe_masks`].
+pub(super) struct ClosedSpanInput<'a> {
+    pub(super) gsub_active: &'a [u16],
+    pub(super) gpos_active: &'a [u16],
+    pub(super) reachable: &'a [SlotReach],
+    pub(super) gidx: Option<&'a GlyphIndex>,
+    pub(super) eligible: u128,
+    pub(super) raw_rule_count: usize,
+    pub(super) raw_ignore_count: usize,
+}
+
 /// Computes `(anchor_unsafe, neighbor_unsafe)` fail-closed masks for minimal-context closed spans,
 /// excluding overflowed rules, unrecorded `ignore sub` guards, non-empty lookup flags, nested
 /// multi-glyph substitutions, lookups preceding another multi-glyph `GSUB` lookup, and any table
 /// with active contextual `GPOS` or saturated rule/ignore tables.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn closed_span_unsafe_masks(
-    gsub: Option<&Gsub<'_>>, gsub_active: &[u16], gpos: Option<&Gpos<'_>>, gpos_active: &[u16],
-    reachable: &[SlotReach], gidx: Option<&GlyphIndex>, eligible: u128, raw_rule_count: usize, raw_ignore_count: usize,
+    gsub: Option<&Gsub<'_>>, gpos: Option<&Gpos<'_>>, inp: &ClosedSpanInput<'_>,
 ) -> (u128, u128) {
-    closed_span_unsafe_masks_inner(gsub, gsub_active, gpos, gpos_active, reachable, gidx, eligible, raw_rule_count, raw_ignore_count)
-        .unwrap_or((u128::MAX, u128::MAX))
+    closed_span_unsafe_masks_inner(gsub, gpos, inp).unwrap_or((u128::MAX, u128::MAX))
 }
 
 fn gpos_has_ctx_or_pair_vf2(gpos: Option<&Gpos<'_>>, gpos_active: &[u16]) -> bool {
@@ -551,11 +559,10 @@ fn gpos_has_ctx_or_pair_vf2(gpos: Option<&Gpos<'_>>, gpos_active: &[u16]) -> boo
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn closed_span_unsafe_masks_inner(
-    gsub: Option<&Gsub<'_>>, gsub_active: &[u16], gpos: Option<&Gpos<'_>>, gpos_active: &[u16],
-    reachable: &[SlotReach], gidx: Option<&GlyphIndex>, eligible: u128, raw_rule_count: usize, raw_ignore_count: usize,
+    gsub: Option<&Gsub<'_>>, gpos: Option<&Gpos<'_>>, inp: &ClosedSpanInput<'_>,
 ) -> Option<(u128, u128)> {
+    let ClosedSpanInput { gsub_active, gpos_active, reachable, gidx, eligible, raw_rule_count, raw_ignore_count } = *inp;
     if raw_rule_count == 0 || raw_rule_count >= MAX_CONTEXT_RULES || raw_ignore_count >= MAX_IGNORE_RULES
         || gpos_has_ctx_or_pair_vf2(gpos, gpos_active)
     {
