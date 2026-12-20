@@ -421,6 +421,33 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         self.finish_rest();
     }
 
+    /// Like [`Self::rest`], also dropping live entries whose individual byte weight exceeds `limit`
+    /// so a single oversized entry does not stay pinned past idle rest.
+    pub(crate) fn rest_evict_oversized(&mut self) {
+        let limit = self.meta.limit;
+        if self.meta.per_runtime {
+            let now = rune::runtime_commit_generation();
+            self.meta.last_sweep = now;
+            self.map.retain(|_, s| now > 0 && s.commit == now && s.bytes <= limit);
+        } else {
+            self.meta.last_sweep = rune::commit_generation();
+            self.map.retain(|_, s| slot_is_live(s.commit, s.prev_live) && s.bytes <= limit);
+        }
+        self.finish_rest();
+    }
+
+    /// Drops every entry (including entries touched in a live commit), releases bucket-table
+    /// capacity to zero, and zeroes the gauge lease.
+    pub(crate) fn rest_clear(&mut self) {
+        self.meta.last_sweep = self.meta.current_commit();
+        if self.map.is_empty() && self.map.capacity() == 0 {
+            self.meta.evict_exhausted_commit = 0;
+            return;
+        }
+        self.map.clear();
+        self.finish_rest();
+    }
+
     /// Sweeps stale entries older than [`STALE_COMMITS`] (or [`STALE_WALL_AGE`] on native) and
     /// shrinks sparse capacity with hysteresis while keeping warm entries cached.
     pub(crate) fn trim_unused(&mut self) {

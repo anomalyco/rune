@@ -317,7 +317,7 @@ impl Cache {
     }
 
     pub(super) fn rest(&mut self) {
-        self.docs.rest();
+        self.docs.rest_evict_oversized();
         self.verified.rest();
         self.src_hints.clear();
         self.trim_recent();

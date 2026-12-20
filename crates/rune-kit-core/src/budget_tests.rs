@@ -472,3 +472,65 @@ fn get_at_wall_refreshes_same_commit_hit_and_prevents_premature_eviction() {
     .join()
     .unwrap();
 }
+
+#[test]
+fn rest_evict_oversized_and_rest_clear_drop_live_entries_and_shrink_idempotently() {
+    std::thread::spawn(|| {
+        static OVERSIZED_G: procwatch::Gauge = procwatch::Gauge::heap("test.kit.budget.rest_oversized");
+        static CLEAR_G: procwatch::Gauge = procwatch::Gauge::heap("test.kit.budget.rest_clear");
+        let mut rt =
+            rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+        rt.invalidate();
+        rt.frame(0.01);
+
+        let limit = 3 << 20;
+        let small = 512usize;
+        let oversized = 4 << 20;
+        let mut b = Budget::with_gauge(limit, &OVERSIZED_G);
+        b.insert("small", (), small);
+        b.insert("exact", (), limit);
+        b.insert("oversized", (), oversized);
+        assert_eq!(b.map.len(), 3, "active commit retains oversized entries alongside small ones");
+
+        // Plain `rest()` keeps all live entries regardless of single-entry weight.
+        b.rest();
+        assert_eq!(b.map.len(), 3);
+
+        // `rest_evict_oversized()` drops entries strictly above `limit` and keeps small/exact live entries.
+        b.rest_evict_oversized();
+        assert!(b.peek("oversized").is_none(), "entry > limit must evict at idle rest");
+        assert!(b.peek("small").is_some(), "entry < limit must stay warm at idle rest");
+        assert!(b.peek("exact").is_some(), "entry == limit must stay warm at idle rest");
+        assert_eq!(b.bytes(), small + limit);
+        assert_eq!(b.gauge_bytes(), small + limit + b.table_bytes());
+        if procwatch::gauges_enabled() {
+            assert_eq!(OVERSIZED_G.get(), b.gauge_bytes() as i64);
+        }
+
+        // Per-runtime variant drops oversized current-commit entries while keeping small ones.
+        let mut pr = Budget::per_runtime_with_gauge(limit, &CLEAR_G);
+        pr.insert("small", (), small);
+        pr.insert("huge", (), oversized);
+        pr.rest_evict_oversized();
+        assert!(pr.peek("small").is_some());
+        assert!(pr.peek("huge").is_none());
+        pr.rest_clear();
+        assert_eq!((pr.bytes(), pr.capacity(), pr.gauge_bytes()), (0, 0, 0));
+
+        // `rest_clear()` drops even small live current-commit entries, zeroes table capacity, and is idempotent.
+        let mut c = Budget::with_gauge(1024, &CLEAR_G);
+        c.insert("live", (), 64);
+        assert!(c.capacity() > 0 && c.gauge_bytes() > 0);
+        c.rest_clear();
+        assert_eq!((c.bytes(), c.capacity(), c.gauge_bytes()), (0, 0, 0));
+        if procwatch::gauges_enabled() {
+            assert_eq!(CLEAR_G.get(), 0);
+        }
+        let allocs_before = procwatch::alloc::thread_allocations();
+        c.rest_clear();
+        assert_eq!(procwatch::alloc::thread_allocations(), allocs_before);
+        assert_eq!((c.bytes(), c.capacity(), c.gauge_bytes()), (0, 0, 0));
+    })
+    .join()
+    .unwrap();
+}
