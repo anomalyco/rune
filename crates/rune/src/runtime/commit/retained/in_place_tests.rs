@@ -972,3 +972,6 @@ fn in_place_retained_detects_empty_boundary_and_span_y_of_keys() {
         }
     }
 }
+
+#[path = "in_place_keep_scan_tests.rs"]
+mod keep_scan;

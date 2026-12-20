@@ -117,7 +117,10 @@ pub(super) fn reused_spans_ordered_disjoint(
 /// Returns `true` when non-empty `[cs_start, cs_end)` is completely covered by a strictly
 /// contiguous run of eligible in-place (`same_path`, `moved`, `new_start == old_start`)
 /// `ReusedSpan`s starting at or after `*ri`, and the immediately following entry (when non-empty)
-/// starts at or after the covered end without overflow.
+/// starts at or after the covered end without overflow. Here `moved` certifies that every slot
+/// kept its original uncloned `Node` (no `Node::epoch` bump), including the exterior-only
+/// `[0, start)` / `[end, total_len)` slice supplied by `finalize_apply` for in-place retained
+/// splices; `note_same_id_topo` never inspects `old_nodes`.
 ///
 /// Empty or inverted intervals (`cs_start >= cs_end`) return `false` without advancing `*ri`.
 /// Callers scanning multiple intervals or needing rejection of non-adjacent unsorted, overlapping,
@@ -183,6 +186,14 @@ impl PaintKeep {
     #[inline]
     #[doc(hidden)] pub fn same_topo_clean_spans(&self) -> &[(u32, u32)] {
         &self.same_topo.clean_spans
+    }
+
+    /// Tests: returns `true` when the last `keep_begin` observed the same global `EPOCH` that
+    /// `note_same_id_topo` recorded after `apply` (no concurrent `next_epoch` between them).
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)] pub fn same_topo_epoch_matched_last_paint(&self) -> bool {
+        self.prev_paint_epoch == Some(self.same_topo.epoch_after_apply)
     }
 
     #[inline]

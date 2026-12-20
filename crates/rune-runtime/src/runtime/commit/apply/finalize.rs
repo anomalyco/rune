@@ -311,6 +311,41 @@ impl RuntimeCore {
                 && self.motion.reflow_widths.is_empty()
                 && (kind != relayout::CommitKind::Retained
                     || self.commit.text_epoch == self.text.text_epoch());
+            let mut in_place_exterior = [memo_reuse::ReusedSpan {
+                new_start: 0,
+                old_start: 0,
+                len: 0,
+                same_path: true,
+                moved: true,
+            }; 2];
+            let reused_for_keep = if let Some(ip) = in_place {
+                // `inplace.rs` leaves exterior slots (`0..ip.start`, `ip.end..ip.total_len`)
+                // untouched in `nodes` without writing `Node::moved_stub` into `old_nodes`, so
+                // `memo_reused` keeps `moved: false` for `clear_old_nodes`. `note_same_id_topo`
+                // never reads `old_nodes`; it uses `moved` solely to verify that `same_path` spans
+                // kept their original uncloned `Node`s (unchanged `Node::epoch`), distinguishing
+                // untouched exterior spans from cloned `input` spans emitted by `eligibility.rs`
+                // and `remount/emit.rs` (which take the `else` branch below with `moved: false`).
+                // Interior `ip.start..ip.end` stays omitted so cloned interior slots are never
+                // accepted as clean spans.
+                debug_assert_eq!(ip.total_len, present_len);
+                debug_assert!(ip.start <= ip.end && ip.end <= ip.total_len);
+                in_place_exterior[0].len = ip.start;
+                if ip.end < ip.total_len {
+                    in_place_exterior[1] = memo_reuse::ReusedSpan {
+                        new_start: ip.end,
+                        old_start: ip.end,
+                        len: ip.total_len - ip.end,
+                        same_path: true,
+                        moved: true,
+                    };
+                    in_place_exterior.as_slice()
+                } else {
+                    &in_place_exterior[..1]
+                }
+            } else {
+                memo_reused.as_slice()
+            };
             crate::runtime::hooks::paint::note_same_id_topo(
                 &mut self.paint,
                 prev_nodes_gen,
@@ -318,7 +353,7 @@ impl RuntimeCore {
                 present_len,
                 base_clean_epochs,
                 &skip_spans,
-                &memo_reused,
+                reused_for_keep,
                 &next_summary.virtual_list,
                 &next_summary.node_lists.live,
                 self.tree.text_fill_gen,
