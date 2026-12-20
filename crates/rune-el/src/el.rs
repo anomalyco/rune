@@ -60,7 +60,7 @@ mod text;
 pub fn text(content: impl IntoTextStr) -> El {
     text_inner(content.into_text_str())
 }
-#[doc(hidden)] pub fn text_inner(content: TextStr) -> El {
+#[inline] #[doc(hidden)] pub fn text_inner(content: TextStr) -> El {
     let mut e = base(FlexDirection::Row);
     e.role = RoleTag::TEXT;
     e.text = Some(pool::alloc_text_spec(content));

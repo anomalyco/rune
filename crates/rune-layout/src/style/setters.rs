@@ -283,6 +283,35 @@ impl LayoutStyle {
         self.modify_bm(|bm| bm.flex_shrink = v);
     }
 
+    /// Sets `flex-shrink` to `1.0` when currently `0.0` and lowers an `auto` `min-width` to
+    /// `0.0`, leaving any explicit non-zero `flex-shrink`, non-`auto` `min-width`, and
+    /// `min-height` untouched.
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub fn ensure_shrink_and_min_w_zero(&mut self) {
+        if self.extra.is_none() {
+            if (self.flex_shrink_f16 & 0x7FFF) == 0 {
+                self.flex_shrink_f16 = ONE_F16;
+            }
+            if (self.len_tags & (0b10 << 4)) != 0 {
+                self.len_tags &= !(0b11 << 4);
+                self.f16_vals[F16_MIN_W] = 0;
+            }
+        } else {
+            self.ensure_shrink_and_min_w_zero_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_shrink_and_min_w_zero_cold(&mut self) {
+        if self.flex_shrink() == 0.0 {
+            self.set_flex_shrink(1.0);
+        }
+        if self.min_size().width.is_auto() {
+            self.set_min_width(LengthPercentageAuto::ZERO);
+        }
+    }
+
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_flex_basis(&mut self, basis: Dimension) {
         if self.extra.is_none() {
@@ -563,5 +592,69 @@ impl LayoutStyle {
             return;
         }
         self.modify_grid(|g| ColdStyle::set_auto_rows(g, tracks));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LayoutStyle;
+    use crate::length::LengthPercentageAuto;
+    use crate::types::FlexDirection;
+
+    fn reference_ensure(s: &mut LayoutStyle) {
+        if s.flex_shrink() == 0.0 {
+            s.set_flex_shrink(1.0);
+        }
+        if s.min_size().width.is_auto() {
+            s.set_min_width(LengthPercentageAuto::ZERO);
+        }
+    }
+
+    #[test]
+    fn ensure_shrink_and_min_w_zero_matches_reference_inline_and_cold() {
+        let shrinks = [0.0f32, -0.0, 0.5, 1.0, 2.0, -1.0, 0.3];
+        let min_ws = [
+            LengthPercentageAuto::AUTO,
+            LengthPercentageAuto::length(0.0),
+            LengthPercentageAuto::length(-0.0),
+            LengthPercentageAuto::length(24.0),
+            LengthPercentageAuto::length(12.345),
+            LengthPercentageAuto::percent(0.5),
+        ];
+        for with_cold in [false, true] {
+            for &shrink in &shrinks {
+                for &min_w in &min_ws {
+                    let mut fast = LayoutStyle::rune_base(FlexDirection::Row);
+                    fast.set_min_height(LengthPercentageAuto::length(18.0));
+                    if with_cold {
+                        fast.set_margin_left(4.0);
+                    }
+                    fast.set_flex_shrink(shrink);
+                    fast.set_min_width(min_w);
+                    let mut expected = fast.clone();
+                    fast.ensure_shrink_and_min_w_zero();
+                    reference_ensure(&mut expected);
+                    assert_eq!(fast.is_inline_only(), expected.is_inline_only());
+                    assert_eq!(fast, expected);
+                    assert_eq!(fast.flex_shrink().to_bits(), expected.flex_shrink().to_bits());
+                    assert_eq!(fast.min_size().width.tag(), expected.min_size().width.tag());
+                    assert_eq!(
+                        fast.min_size().width.value().to_bits(),
+                        expected.min_size().width.value().to_bits(),
+                    );
+                    assert_eq!(fast.min_size().height, LengthPercentageAuto::length(18.0));
+                    if fast.is_inline_only() {
+                        assert!(fast.bits_eq(&expected));
+                    }
+                }
+            }
+        }
+        let mut neg_zero = LayoutStyle::rune_base(FlexDirection::Row);
+        neg_zero.set_flex_shrink(-0.0);
+        assert!(neg_zero.is_inline_only());
+        neg_zero.ensure_shrink_and_min_w_zero();
+        assert_eq!(neg_zero.flex_shrink().to_bits(), 1.0f32.to_bits());
+        assert_eq!(neg_zero.min_size().width.tag(), LengthPercentageAuto::ZERO.tag());
+        assert_eq!(neg_zero.min_size().width.value().to_bits(), 0.0f32.to_bits());
     }
 }
