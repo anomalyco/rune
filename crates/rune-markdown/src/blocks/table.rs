@@ -13,7 +13,7 @@ pub(crate) const MAX_TABLE_COLUMNS: usize = 1024;
 pub(crate) const MAX_AUTOCOMPLETED_CELLS: usize = 1 << 18;
 
 /// Raw (pipe-delimited) and trimmed source slices for one cell in a GFM table row.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TableCellSlice {
     pub(crate) raw_start: usize,
     pub(crate) raw_end: usize,
@@ -105,22 +105,23 @@ fn strip_outer_pipes(bytes: &[u8], start: usize, end: usize) -> (usize, usize, b
 /// stripping optional single outer pipes and trimming ASCII spaces/tabs per cell.
 ///
 /// Matches `pulldown-cmark` 0.13: any `|` immediately preceded by `\` stays inside
-/// the cell regardless of backslash parity (including `\\|`).
-pub(crate) fn split_table_row(src: &str, start: usize, end: usize) -> Vec<TableCellSlice> {
-    split_table_row_counted(src, start, end).0
-}
-
-/// Like [`split_table_row`], capping the returned slices at [`MAX_TABLE_COLUMNS`] and
-/// returning the column count capped at `MAX_TABLE_COLUMNS + 1` (stopping early once the
-/// row exceeds [`MAX_TABLE_COLUMNS`]).
-pub(crate) fn split_table_row_counted(
+/// the cell regardless of backslash parity (including `\\|`). When `out` is `Some`,
+/// appends at most `max_cols.min(MAX_TABLE_COLUMNS)` cells into it; returns the column
+/// count capped at `cap + 1`, stopping early once the row exceeds `cap`.
+pub(crate) fn split_table_row_into(
     src: &str,
     start: usize,
     end: usize,
-) -> (Vec<TableCellSlice>, usize) {
+    max_cols: usize,
+    mut out: Option<&mut Vec<TableCellSlice>>,
+) -> usize {
+    let cap = max_cols.min(MAX_TABLE_COLUMNS);
+    if cap == 0 {
+        return 1;
+    }
     let bytes = src.as_bytes();
     let (s, e, has_trailing_pipe) = strip_outer_pipes(bytes, start, end);
-    let mut cells = Vec::new();
+    let mut count = 0usize;
     let mut cell_start = s;
     let mut has_escaped = false;
     let mut i = s;
@@ -129,16 +130,19 @@ pub(crate) fn split_table_row_counted(
             if i > s && bytes[i - 1] == b'\\' {
                 has_escaped = true;
             } else {
-                let (cs, ce) = trim_span(bytes, cell_start, i);
-                cells.push(TableCellSlice {
-                    raw_start: cell_start,
-                    raw_end: i,
-                    start: cs,
-                    end: ce,
-                    has_escaped_pipe: has_escaped,
-                });
-                if cells.len() >= MAX_TABLE_COLUMNS {
-                    return (cells, MAX_TABLE_COLUMNS + 1);
+                if let Some(cells) = out.as_deref_mut() {
+                    let (cs, ce) = trim_span(bytes, cell_start, i);
+                    cells.push(TableCellSlice {
+                        raw_start: cell_start,
+                        raw_end: i,
+                        start: cs,
+                        end: ce,
+                        has_escaped_pipe: has_escaped,
+                    });
+                }
+                count += 1;
+                if count >= cap {
+                    return cap + 1;
                 }
                 cell_start = i + 1;
                 has_escaped = false;
@@ -146,14 +150,15 @@ pub(crate) fn split_table_row_counted(
         }
         i += 1;
     }
-    let (cs, ce) = trim_span(bytes, cell_start, e);
-    cells.push(TableCellSlice {
-        raw_start: cell_start,
-        raw_end: if has_trailing_pipe { e } else { end },
-        start: cs,
-        end: ce,
-        has_escaped_pipe: has_escaped,
-    });
-    let total_cols = cells.len();
-    (cells, total_cols)
+    if let Some(cells) = out {
+        let (cs, ce) = trim_span(bytes, cell_start, e);
+        cells.push(TableCellSlice {
+            raw_start: cell_start,
+            raw_end: if has_trailing_pipe { e } else { end },
+            start: cs,
+            end: ce,
+            has_escaped_pipe: has_escaped,
+        });
+    }
+    count + 1
 }

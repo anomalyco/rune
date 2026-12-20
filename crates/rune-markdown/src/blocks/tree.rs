@@ -1,11 +1,12 @@
 //! Arena-backed block AST, open-block stack helpers, and CommonMark §5.3 tightness checks.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::mem;
-use core::ops::Range;
+use core::ops::{Deref, DerefMut, Range};
 
 use crate::event::{Alignment, HeadingLevel, ReferenceDefinitions};
 use crate::options::Options;
@@ -18,11 +19,125 @@ pub(crate) type NodeId = usize;
 
 /// Stripped line slice within the original source (`start..end` excludes the line ending;
 /// `nl_end` sits immediately after `\n`, `\r\n`, or `\r`, or equals `end` at EOF).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SpanLine {
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) nl_end: usize,
+}
+
+/// Inline-first list of [`SpanLine`]s that avoids heap allocation for empty and
+/// single-line blocks (`Heading`, `Paragraph`, `HtmlBlock`).
+#[derive(Clone, Debug, Default)]
+pub(crate) enum SpanLines {
+    #[default]
+    Empty,
+    One(SpanLine),
+    Many(Vec<SpanLine>),
+}
+
+impl SpanLines {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[SpanLine] {
+        match self {
+            Self::Empty => &[],
+            Self::One(line) => core::slice::from_ref(line),
+            Self::Many(lines) => lines.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [SpanLine] {
+        match self {
+            Self::Empty => &mut [],
+            Self::One(line) => core::slice::from_mut(line),
+            Self::Many(lines) => lines.as_mut_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, line: SpanLine) {
+        match self {
+            Self::Empty => *self = Self::One(line),
+            Self::One(first) => *self = Self::Many(vec![*first, line]),
+            Self::Many(lines) => lines.push(line),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pop(&mut self) -> Option<SpanLine> {
+        match self {
+            Self::Empty => None,
+            Self::One(line) => {
+                let line = *line;
+                *self = Self::Empty;
+                Some(line)
+            }
+            Self::Many(lines) => {
+                let popped = lines.pop();
+                if lines.is_empty() {
+                    *self = Self::Empty;
+                }
+                popped
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn drain_prefix(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        match self {
+            Self::Empty => {}
+            Self::One(_) => *self = Self::Empty,
+            Self::Many(lines) => {
+                let n = count.min(lines.len());
+                lines.drain(..n);
+                if lines.is_empty() {
+                    *self = Self::Empty;
+                }
+            }
+        }
+    }
+}
+
+impl Deref for SpanLines {
+    type Target = [SpanLine];
+
+    #[inline]
+    fn deref(&self) -> &[SpanLine] {
+        self.as_slice()
+    }
+}
+
+impl DerefMut for SpanLines {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [SpanLine] {
+        self.as_mut_slice()
+    }
+}
+
+/// Source range and flattened cell end offset for one body row in a [`TableNode`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TableRow {
+    pub(crate) range: Range<usize>,
+    /// Exclusive end index into [`TableNode::cells`]; starts at the previous row's
+    /// `cell_end` (or [`TableNode::header_end`] for row 0). Always `0` when cell
+    /// collection is disabled (e.g. [`super::root_table_rows`]).
+    pub(crate) cell_end: usize,
+}
+
+/// Boxed payload for [`NodeKind::Table`] keeping all header and body-row cells in one
+/// contiguous allocation and keeping [`NodeKind`] sized to [`NodeKind::CodeBlock`].
+pub(crate) struct TableNode {
+    pub(crate) alignments: Vec<Alignment>,
+    pub(crate) header_range: Range<usize>,
+    /// Exclusive end index of header cells in [`Self::cells`] (`0` when cell collection
+    /// is disabled).
+    pub(crate) header_end: usize,
+    pub(crate) cells: Vec<TableCellSlice>,
+    pub(crate) rows: Vec<TableRow>,
 }
 
 /// One line inside an indented or fenced code block, preserving partial-tab virtual spaces.
@@ -66,10 +181,10 @@ pub(crate) enum NodeKind<'a> {
     },
     Heading {
         level: HeadingLevel,
-        lines: Vec<SpanLine>,
+        lines: SpanLines,
     },
     Paragraph {
-        lines: Vec<SpanLine>,
+        lines: SpanLines,
     },
     CodeBlock {
         fenced: bool,
@@ -81,15 +196,10 @@ pub(crate) enum NodeKind<'a> {
     },
     HtmlBlock {
         kind: u8,
-        lines: Vec<SpanLine>,
+        lines: SpanLines,
     },
     ThematicBreak,
-    Table {
-        alignments: Vec<Alignment>,
-        header: Vec<TableCellSlice>,
-        header_range: Range<usize>,
-        rows: Vec<(Range<usize>, Vec<TableCellSlice>)>,
-    },
+    Table(Box<TableNode>),
     Removed,
 }
 
@@ -112,6 +222,7 @@ pub(super) struct BlockParser<'a> {
     pub(super) src: &'a str,
     pub(super) options: Options,
     pub(super) max_block_depth: usize,
+    pub(super) collect_cells: bool,
     pub(super) arena: Vec<Node<'a>>,
     pub(super) open: Vec<NodeId>,
     pub(super) refdefs: ReferenceDefinitions<'a>,
@@ -119,7 +230,12 @@ pub(super) struct BlockParser<'a> {
 }
 
 impl<'a> BlockParser<'a> {
-    pub(super) fn new(src: &'a str, options: Options, max_block_depth: usize) -> Self {
+    pub(super) fn new(
+        src: &'a str,
+        options: Options,
+        max_block_depth: usize,
+        collect_cells: bool,
+    ) -> Self {
         let root = Node {
             kind: NodeKind::Document,
             start: 0,
@@ -137,6 +253,7 @@ impl<'a> BlockParser<'a> {
             src,
             options,
             max_block_depth,
+            collect_cells,
             arena,
             open: vec![0],
             refdefs: ReferenceDefinitions::default(),
@@ -163,7 +280,7 @@ impl<'a> BlockParser<'a> {
             },
             NodeKind::CodeBlock { fenced: false, .. } => OpenKind::IndentedCode,
             NodeKind::HtmlBlock { kind, .. } => OpenKind::Html(*kind),
-            NodeKind::Paragraph { .. } | NodeKind::Table { .. } => OpenKind::ParaOrTable,
+            NodeKind::Paragraph { .. } | NodeKind::Table(_) => OpenKind::ParaOrTable,
             NodeKind::Document
             | NodeKind::Heading { .. }
             | NodeKind::ThematicBreak
