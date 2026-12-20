@@ -79,32 +79,35 @@ impl<S: 'static> Shared<S> {
     /// `App::on_spotlight_open` payloads, running `after` (menu callbacks) after each update.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "ios")), allow(dead_code))]
+    #[inline]
     #[doc(hidden)] pub fn drain_window_with_args(
         &self,
         rt: &mut impl DrainRuntime<S>,
         on_open_args: Option<&crate::app::shell_hooks::OnOpenArgs<S>>,
         on_spotlight_open: Option<&crate::app::OnSpotlightOpen<S>>,
-        after: impl FnMut(bool),
+        mut after: impl FnMut(bool),
     ) -> WindowRequests
     where S: 'static {
-        self.drain_window_with_services(rt, on_open_args, on_spotlight_open, None, after)
+        self.drain_window_dyn(rt, on_open_args, on_spotlight_open, None, None, &mut after)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))]
+    #[inline]
     #[doc(hidden)] pub fn drain_window_with_services(
         &self,
         rt: &mut impl DrainRuntime<S>,
         on_open_args: Option<&crate::app::shell_hooks::OnOpenArgs<S>>,
         on_spotlight_open: Option<&crate::app::OnSpotlightOpen<S>>,
         on_services: Option<&mut super::super::service::ServiceHandlers<S>>,
-        after: impl FnMut(bool),
+        mut after: impl FnMut(bool),
     ) -> WindowRequests
     where S: 'static {
-        self.drain_window_all(rt, on_open_args, on_spotlight_open, on_services, None, after)
+        self.drain_window_dyn(rt, on_open_args, on_spotlight_open, on_services, None, &mut after)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
     #[doc(hidden)] pub fn drain_window_all(
         &self,
         rt: &mut impl DrainRuntime<S>,
@@ -115,71 +118,107 @@ impl<S: 'static> Shared<S> {
         mut after: impl FnMut(bool),
     ) -> WindowRequests
     where S: 'static {
+        self.drain_window_dyn(rt, on_open_args, on_spotlight_open, on_services, on_share, &mut after)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
+    fn drain_window_dyn(
+        &self,
+        rt: &mut dyn DynDrainRuntime<S>,
+        on_open_args: Option<&crate::app::shell_hooks::OnOpenArgs<S>>,
+        on_spotlight_open: Option<&crate::app::OnSpotlightOpen<S>>,
+        on_services: Option<&mut super::super::service::ServiceHandlers<S>>,
+        on_share: Option<&crate::app::shell_hooks::OnShare<S>>,
+        after: &mut dyn FnMut(bool),
+    ) -> WindowRequests {
         // Only these updates’ minimizes, and only those that survive their pick callbacks, are
         // ordered here; a minimize a handler or nested callback latched is already in the machine.
         let mut minimize = None;
         for f in self.take_updates() {
-            let (changed, ordered) = rt.update_if_ordered_drain(f);
-            minimize = minimize.max(ordered);
-            after(changed);
+            let (changed, ordered) = {
+                let mut f = Some(f);
+                rt.update_if_ordered_dyn(&mut |s, tx| f.take().expect("update invoked once")(s, tx))
+            };
+            drain_window_step(&mut minimize, after, changed, ordered);
         }
         if let Some(hook) = on_open_args {
             for launch in self.core.take_open_args() {
-                let (changed, ordered) = rt.update_if_ordered_drain(move |s, tx| { hook(s, launch, tx); true });
-                minimize = minimize.max(ordered);
-                after(changed);
+                let (changed, ordered) = {
+                    let mut launch = Some(launch);
+                    rt.update_if_ordered_dyn(&mut |s, tx| {
+                        hook(s, launch.take().expect("open args invoked once"), tx);
+                        true
+                    })
+                };
+                drain_window_step(&mut minimize, after, changed, ordered);
             }
         }
         if let Some(hook) = on_spotlight_open {
             for id in self.core.take_spotlight_opens() {
-                let (changed, ordered) = rt.update_if_ordered_drain(move |s, tx| { hook(s, id, tx); true });
-                minimize = minimize.max(ordered);
-                after(changed);
+                let (changed, ordered) = {
+                    let mut id = Some(id);
+                    rt.update_if_ordered_dyn(&mut |s, tx| {
+                        hook(s, id.take().expect("spotlight id invoked once"), tx);
+                        true
+                    })
+                };
+                drain_window_step(&mut minimize, after, changed, ordered);
             }
         }
         if let Some(handlers) = on_services && !handlers.is_empty() {
             for req in self.core.take_services() {
                 if handlers.has(&req.message) {
-                    let (changed, ordered) = rt.update_if_ordered_drain(|s, tx| { handlers.dispatch(&req.message, s, &req.input, tx); true });
-                    minimize = minimize.max(ordered);
-                    after(changed);
+                    let (changed, ordered) = rt.update_if_ordered_dyn(&mut |s, tx| {
+                        handlers.dispatch(&req.message, s, &req.input, tx);
+                        true
+                    });
+                    drain_window_step(&mut minimize, after, changed, ordered);
                 }
             }
         }
         if let Some(hook) = on_share {
             for content in self.core.take_shares() {
-                let (changed, ordered) = rt.update_if_ordered_drain(move |s, tx| { hook(s, content, tx); true });
-                minimize = minimize.max(ordered);
-                after(changed);
+                let (changed, ordered) = {
+                    let mut content = Some(content);
+                    rt.update_if_ordered_dyn(&mut |s, tx| {
+                        hook(s, content.take().expect("share content invoked once"), tx);
+                        true
+                    })
+                };
+                drain_window_step(&mut minimize, after, changed, ordered);
             }
         }
-        self.core.finish_drain_window(rt.core_mut_drain(), minimize)
+        self.core.finish_drain_window(rt.core_mut_dyn(), minimize)
     }
 
     /// Drain a native window's updates and any queued `App::on_share` payloads.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "android")), allow(dead_code))]
+    #[inline]
     #[doc(hidden)] pub fn drain_window_with_share(
         &self,
         rt: &mut impl DrainRuntime<S>,
         on_share: Option<&crate::app::shell_hooks::OnShare<S>>,
-        after: impl FnMut(bool),
+        mut after: impl FnMut(bool),
     ) -> WindowRequests
     where S: 'static {
-        self.drain_window_all(rt, None, None, None, on_share, after)
+        self.drain_window_dyn(rt, None, None, None, on_share, &mut after)
     }
 
     /// Drain a native window's updates, running `after` (menu callbacks) after each update.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "ios")), allow(dead_code))]
-    #[doc(hidden)] pub fn drain_window(&self, rt: &mut impl DrainRuntime<S>, after: impl FnMut(bool)) -> WindowRequests
+    #[inline]
+    #[doc(hidden)] pub fn drain_window(&self, rt: &mut impl DrainRuntime<S>, mut after: impl FnMut(bool)) -> WindowRequests
     where S: 'static {
-        self.drain_window_with_args(rt, None, None, after)
+        self.drain_window_dyn(rt, None, None, None, None, &mut after)
     }
 
     /// Permanently closes this app's queues and waker once its host finishes or is rejected,
     /// dropping any queued or later updates, window requests, overlays, and shared-window opens.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline(never)]
     #[doc(hidden)] pub fn close_host(&self) {
         self.core.close_host();
         let dropped_updates = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.updates));
@@ -192,6 +231,7 @@ impl<S: 'static> Shared<S> {
     }
 
     /// Queues `f` for the next `take`, as `AppHandle::update_if` does, without waking the loop.
+    #[inline(never)]
     #[doc(hidden)] pub fn queue_update(&self, f: Update<S>) {
         if self.core.is_closed() { return; }
         let mut updates = crate::sync::lock_unpoisoned(&self.updates);
@@ -218,6 +258,7 @@ impl<S: 'static> Shared<S> {
 
     /// Binds `handle` to this owning app so targeted [`AppHandle::update_island`] calls validate
     /// ownership and purge queued updates immediately on unmount, mount failure, or teardown.
+    #[cfg_attr(any(target_arch = "wasm32", test, feature = "test-hooks"), inline(never))]
     #[doc(hidden)] pub fn bind_web_island(self: &Arc<Self>, handle: &IslandHandle) {
         #[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
         {
@@ -304,6 +345,7 @@ impl<S: 'static> Shared<S> {
     /// Pops the next queued FIFO targeted update for `island_id`, removing the map entry once
     /// empty so a reentrant `IslandHandle::unmount()` cancels and drops remaining callbacks.
     #[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
+    #[inline(never)]
     #[doc(hidden)] pub fn pop_island_update(&self, island_id: u64) -> Option<Update<S>> {
         let mut queues = crate::sync::lock_unpoisoned(&self.island_updates);
         let next = queues
@@ -320,6 +362,7 @@ impl<S: 'static> Shared<S> {
 
     /// Purges and drops all queued targeted updates for `island_id` outside the queue mutex.
     #[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
+    #[inline(never)]
     #[doc(hidden)] pub fn purge_island_updates(&self, island_id: u64) {
         let dropped = crate::sync::lock_unpoisoned(&self.island_updates).remove(&island_id);
         drop(dropped);
@@ -327,6 +370,7 @@ impl<S: 'static> Shared<S> {
 
     /// Purges and drops all queued targeted updates across all islands outside the queue mutex.
     #[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
+    #[inline(never)]
     #[doc(hidden)] pub fn purge_all_island_updates(&self) {
         let dropped = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.island_updates));
         drop(dropped);
@@ -367,11 +411,7 @@ impl<S: 'static> Shared<S> {
     /// to be drained.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub fn has_updates(&self) -> bool {
-        !self.updates.lock().unwrap().is_empty()
-            || self.core.has_open_args()
-            || self.core.has_spotlight_opens()
-            || self.core.has_services()
-            || self.core.has_shares()
+        !self.updates.lock().unwrap().is_empty() || core_has_pending_payloads(&self.core)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -415,6 +455,7 @@ impl<S: 'static> Shared<S> {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
     #[doc(hidden)] pub fn close_shared_windows(&self) {
         let dropped = std::mem::replace(
             &mut *crate::sync::lock_unpoisoned(&self.shared_windows),
@@ -422,11 +463,69 @@ impl<S: 'static> Shared<S> {
         );
         if let SharedWindowQueue::Open(pending) = dropped {
             for (spec, handle) in pending {
-                handle.mark_closed(Some("parent window is closed".into()));
+                mark_shared_window_parent_closed(&handle);
                 drop(spec);
             }
         }
     }
+}
+
+/// Dyn-compatible adapter over [`DrainRuntime<S>`] (whose `update_if_ordered_drain` takes a
+/// generic `impl FnOnce` and cannot be used directly as a trait object).
+#[cfg(not(target_arch = "wasm32"))]
+trait DynDrainRuntime<S: 'static> {
+    fn update_if_ordered_dyn(
+        &mut self,
+        f: &mut dyn FnMut(&mut S, &mut crate::el::Tx) -> bool,
+    ) -> (bool, Option<std::num::NonZeroU64>);
+    fn core_mut_dyn(&mut self) -> &mut crate::runtime::RuntimeCore;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const _: Option<&dyn DynDrainRuntime<()>> = None;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<S: 'static, R: DrainRuntime<S>> DynDrainRuntime<S> for R {
+    #[inline(never)]
+    fn update_if_ordered_dyn(
+        &mut self,
+        f: &mut dyn FnMut(&mut S, &mut crate::el::Tx) -> bool,
+    ) -> (bool, Option<std::num::NonZeroU64>) {
+        self.update_if_ordered_drain(f)
+    }
+
+    #[inline]
+    fn core_mut_dyn(&mut self) -> &mut crate::runtime::RuntimeCore {
+        self.core_mut_drain()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn drain_window_step(
+    minimize: &mut Option<std::num::NonZeroU64>,
+    after: &mut dyn FnMut(bool),
+    changed: bool,
+    ordered: Option<std::num::NonZeroU64>,
+) {
+    *minimize = (*minimize).max(ordered);
+    after(changed);
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline(never)]
+fn core_has_pending_payloads(core: &SharedCore) -> bool {
+    core.has_open_args()
+        || core.has_spotlight_opens()
+        || core.has_services()
+        || core.has_shares()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn mark_shared_window_parent_closed(handle: &crate::WindowHandle) {
+    handle.mark_closed(Some("parent window is closed".into()));
 }
 
 impl WindowRequests {
