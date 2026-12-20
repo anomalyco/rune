@@ -33,6 +33,8 @@ use crate::platform::win32_layered as layered;
 use crate::render::cpu_boot::{CpuPainter, Painted, Scene, Target as PaintTarget};
 #[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
 use crate::runtime::RuntimeCore;
+#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+use crate::text::outline::OutlineStore;
 
 #[cfg(target_os = "windows")]
 use rune_win32::Win32::Foundation::HWND;
@@ -319,6 +321,18 @@ pub struct HelpTooltip {
     owner_excluded: bool,
 }
 
+/// Bounded row cap (256 rows = 4 MiB) for the tooltip-local scratch `OutlineStore` used when
+/// painting direct-outline tooltip frames whose CPU records were dropped from the shared store.
+#[cfg(target_os = "windows")]
+const TOOLTIP_SCRATCH_OUTLINE_ROWS: u32 = 256;
+
+#[cfg(target_os = "windows")]
+fn new_scratch_outlines() -> OutlineStore {
+    let mut store = OutlineStore::default();
+    store.limit_rows(TOOLTIP_SCRATCH_OUTLINE_ROWS);
+    store
+}
+
 #[cfg(target_os = "windows")]
 struct HelpTooltipInner {
     owner: HWND,
@@ -332,6 +346,8 @@ struct HelpTooltipInner {
     painter: CpuPainter,
     presenter: LayeredPresenter<RealLayeredSeam>,
     translated: Vec<Instance>,
+    scratch_outlines: OutlineStore,
+    used_scratch_outlines: bool,
     failed: bool,
 }
 
@@ -500,6 +516,8 @@ impl HelpTooltip {
             }
             inner.presenter.release_surface();
             inner.painter.forget();
+            inner.scratch_outlines = new_scratch_outlines();
+            inner.used_scratch_outlines = false;
             inner.client_bounds = None;
             inner.last_dst = None;
             inner.last_sig = None;
@@ -534,6 +552,8 @@ impl HelpTooltip {
                 painter: CpuPainter::new(1),
                 presenter: LayeredPresenter::new(RealLayeredSeam),
                 translated: Vec::new(),
+                scratch_outlines: new_scratch_outlines(),
+                used_scratch_outlines: false,
                 failed,
             }));
             if failed {
@@ -574,18 +594,23 @@ impl HelpTooltipInner {
         let Ok((pixels, stride, reallocated)) = self.presenter.ensure_surface(bounds.size) else {
             return false;
         };
-        let forget = reallocated || self.client_bounds != Some(bounds) || clearing;
+        let forget = reallocated
+            || self.client_bounds != Some(bounds)
+            || clearing
+            || self.used_scratch_outlines;
         let Some(painted) = paint_tooltip_surface(
             rt,
             bounds,
             &mut self.painter,
             &mut self.translated,
+            &mut self.scratch_outlines,
             pixels,
             stride,
             forget,
         ) else {
             return false;
         };
+        self.used_scratch_outlines = self.scratch_outlines.has_records();
         let sig = frame_signature(rt, bounds);
         if clearing || self.last_dst != Some(dst) || !self.visible.get() || self.client_bounds != Some(bounds) {
             self.presenter.invalidate_full();
@@ -638,17 +663,21 @@ pub fn paint_tooltip_surface(
     bounds: PopupBounds,
     painter: &mut CpuPainter,
     translated: &mut Vec<Instance>,
+    scratch_outlines: &mut OutlineStore,
     pixels: &mut [u8],
     stride: usize,
     forget: bool,
 ) -> Option<Painted> {
     painter.fill_masks(&mut rt.text.atlas);
     translate_instances_into(rt.help_instances(), bounds.client_origin, translated);
-    rt.text.materialize_cpu_glyphs(translated);
-    if forget {
+    if !rt.text.materialize_cpu_glyphs(translated, scratch_outlines) {
+        return None;
+    }
+    let use_scratch = scratch_outlines.has_records();
+    if forget || use_scratch {
         painter.forget();
     }
-    let scene = Scene::new(translated, &rt.text.atlas, &rt.images, bounds.size, [0.0; 4])
+    let mut scene = Scene::new(translated, &rt.text.atlas, &rt.images, bounds.size, [0.0; 4])
         .lcd(false)
         .srgb_blend(rt.srgb_blend())
         .fade_stops(rt.fade_stops())
@@ -656,6 +685,9 @@ pub fn paint_tooltip_surface(
         .native_surfaces(false)
         .compositor(false)
         .font_smoothing(rt.font_smoothing());
+    if use_scratch {
+        scene = scene.with_outlines(scratch_outlines);
+    }
     let mut target = PaintTarget::with_stride(pixels, bounds.size.0, bounds.size.1, stride);
     let res = match painter.paint(&scene, &mut target) {
         Ok(painted) => Ok(painted),

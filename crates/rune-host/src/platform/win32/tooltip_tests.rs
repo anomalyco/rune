@@ -354,24 +354,27 @@ fn help_dismissal_clears_detached_instances_without_update_help() {
 
 #[cfg(all(feature = "cpu-boot", feature = "text-full"))]
 mod gpu_materialization {
+    use bytemuck::Zeroable as _;
     use rune_core::TextStyle;
-    use rune_paint::Kind;
+    use rune_paint::{KIND_GLYPH, Kind, NO_CLIP, shader_consts};
 
+    use crate::Side;
     use crate::render::cpu_boot::CpuPainter;
     use crate::runtime::input::help::Drawn;
     use crate::runtime::input::help::machine::{Target as HelpTarget, Tip};
     use crate::runtime::types::NodePath;
     use crate::runtime::{Env, HelpLook, RuntimeCore};
+    use crate::text::outline::OutlineStore;
     use crate::text::{
         FontConfig, FontSmoothing, OutlineBacking, SubpixelOrder, TextSystem, outline,
         with_dual_source_for_test,
     };
-    use crate::Side;
 
     use super::{Instance, PopupBounds, paint_tooltip_surface, popup_bounds_from_px};
 
     const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
     const LABEL: &str = "Open command palette (Ctrl+Shift+P)";
+    const LONG_LABEL: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()-_=+[]{}|;:',.<>?/ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõöøùúûüýþÿ";
 
     fn isolated_rt(smoothing: FontSmoothing) -> RuntimeCore {
         let mut text = TextSystem::with_config(
@@ -427,23 +430,37 @@ mod gpu_materialization {
         rt.text.atlas.release_cpu_pages();
     }
 
-    fn paint_buf(rt: &mut RuntimeCore, bounds: PopupBounds) -> Vec<u8> {
+    fn paint_buf_with_scratch(
+        rt: &mut RuntimeCore,
+        bounds: PopupBounds,
+        scratch: &mut OutlineStore,
+    ) -> Option<Vec<u8>> {
         let stride = bounds.size.0 as usize * 4;
         let mut pixels = vec![0u8; stride * bounds.size.1 as usize];
         let mut painter = CpuPainter::new(1);
         let mut translated = Vec::new();
-        paint_tooltip_surface(rt, bounds, &mut painter, &mut translated, &mut pixels, stride, true)
-            .expect("tooltip surface must paint without NeedsGpu");
-        pixels
+        paint_tooltip_surface(
+            rt,
+            bounds,
+            &mut painter,
+            &mut translated,
+            scratch,
+            &mut pixels,
+            stride,
+            true,
+        )?;
+        Some(pixels)
+    }
+
+    fn paint_buf(rt: &mut RuntimeCore, bounds: PopupBounds) -> Vec<u8> {
+        let mut scratch = OutlineStore::default();
+        scratch.limit_rows(256);
+        paint_buf_with_scratch(rt, bounds, &mut scratch)
+            .expect("tooltip surface must paint without NeedsGpu")
     }
 
     fn dark_ink_pixels(pixels: &[u8]) -> usize {
         pixels.chunks_exact(4).filter(|p| p[3] > 200 && p[0] < 100).count()
-    }
-
-    fn max_channel_diff(a: &[u8], b: &[u8]) -> u8 {
-        assert_eq!(a.len(), b.len());
-        a.iter().zip(b).map(|(&x, &y)| x.abs_diff(y)).max().unwrap_or(0)
     }
 
     #[test]
@@ -496,7 +513,7 @@ mod gpu_materialization {
         drop_gpu_cpu_copies(&mut rt_gpu);
 
         let mut i = 1u32;
-        while rt_gpu.text.atlas.outlines.rows() <= outline::OutlineStore::MIN_ROWS {
+        while rt_gpu.text.atlas.outlines.rows() <= OutlineStore::MIN_ROWS {
             assert_ne!(
                 rt_gpu
                     .text
@@ -596,17 +613,22 @@ mod gpu_materialization {
                 .count();
             assert!(dropped_outlines > 0, "expected dropped direct-outline glyphs during fade");
             let orig_help: Vec<u8> = bytemuck::cast_slice(rt_gpu.help_instances()).to_vec();
+            let rasterized_before = rt_gpu.text.atlas.rasterized();
 
             let px_ref = paint_buf(&mut rt_ref, bounds_ref);
-            let px_gpu = paint_buf(&mut rt_gpu, bounds_gpu);
+            let mut scratch = OutlineStore::default();
+            scratch.limit_rows(256);
+            let px_gpu = paint_buf_with_scratch(&mut rt_gpu, bounds_gpu, &mut scratch)
+                .expect("fade-scaled tooltip must paint via scratch outlines");
+            assert!(scratch.has_records());
             assert!(dark_ink_pixels(&px_ref) > 20);
-            let diff = max_channel_diff(&px_gpu, &px_ref);
-            assert!(diff <= 1, "fade-scaled WindfoilRgb outline diff {diff} exceeded 1");
+            assert_eq!(px_gpu, px_ref, "scratch OutlineStore must match CPU Painter::outline exactly");
             assert_eq!(
                 bytemuck::cast_slice::<Instance, u8>(rt_gpu.help_instances()),
                 orig_help.as_slice(),
                 "materialize_cpu_glyphs must not mutate source help_instances",
             );
+            assert_eq!(rt_gpu.text.atlas.rasterized(), rasterized_before);
             assert_eq!(rt_gpu.text.atlas.resets(), 0);
             assert!(rt_gpu.text.atlas.gpu_only_counts[0] > 0);
 
@@ -634,5 +656,118 @@ mod gpu_materialization {
             assert_eq!(rt_gpu2.text.atlas.resets(), 0);
             assert!(rt_gpu2.text.atlas.gpu_only_counts[0] > 0);
         });
+    }
+
+    #[test]
+    fn paint_tooltip_surface_does_not_evict_full_shared_atlas_on_fade_outline() {
+        let mut rt_ref = isolated_rt(FontSmoothing::WindfoilChromium);
+        let mut rt_gpu = isolated_rt(FontSmoothing::WindfoilChromium);
+        let bounds_ref = draw_help(&mut rt_ref, LABEL, 0.96);
+        let bounds_gpu = draw_help(&mut rt_gpu, LABEL, 0.96);
+        assert_eq!(bounds_gpu, bounds_ref);
+
+        rt_gpu.text.atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+        assert!(!rt_gpu.text.atlas.outlines.set_backing(OutlineBacking::Gpu));
+        rt_gpu.text.atlas.release_cpu_pages();
+        let filler = vec![1u8; 2046 * 2046];
+        assert!(rt_gpu.text.atlas.put(2046, 2046, &filler, 0, 0).is_some());
+        rt_gpu.text.atlas.begin_frame(0);
+        rt_gpu.text.atlas.begin_frame(0);
+        assert_eq!(rt_gpu.text.atlas.page_count(), 1);
+        assert_eq!(rt_gpu.text.atlas.resets(), 0);
+
+        let epoch0 = rt_gpu.text.atlas.page_epoch(0);
+        let clock0 = rt_gpu.text.atlas.clock();
+        let rasterized0 = rt_gpu.text.atlas.rasterized();
+        let rev0 = rt_gpu.text.atlas.page_content_rev(0);
+        let outline_used0 = rt_gpu.text.atlas.outlines.used_len();
+
+        let px_ref = paint_buf(&mut rt_ref, bounds_ref);
+        let mut scratch = OutlineStore::default();
+        scratch.limit_rows(256);
+        let px_gpu = paint_buf_with_scratch(&mut rt_gpu, bounds_gpu, &mut scratch)
+            .expect("fade outline tooltip must succeed without touching full shared atlas");
+        assert!(scratch.has_records());
+        assert_eq!(px_gpu, px_ref);
+        assert_eq!(rt_gpu.text.atlas.resets(), 0);
+        assert_eq!(rt_gpu.text.atlas.page_count(), 1);
+        assert_eq!(rt_gpu.text.atlas.page_epoch(0), epoch0);
+        assert_eq!(rt_gpu.text.atlas.clock(), clock0);
+        assert_eq!(rt_gpu.text.atlas.rasterized(), rasterized0);
+        assert_eq!(rt_gpu.text.atlas.page_content_rev(0), rev0);
+        assert_eq!(rt_gpu.text.atlas.outlines.used_len(), outline_used0);
+    }
+
+    #[test]
+    fn paint_tooltip_surface_returns_none_on_unavailable_glyph_or_slug() {
+        let mut rt_gpu = isolated_rt(FontSmoothing::WindfoilChromium);
+        let bounds = draw_help(&mut rt_gpu, LABEL, 1.0);
+        drop_gpu_cpu_copies(&mut rt_gpu);
+        let gpu_only_before = rt_gpu.text.atlas.gpu_only_counts[0];
+        assert!(gpu_only_before > 0);
+
+        let mut bad = Instance::zeroed();
+        bad.rect = [10.0, 10.0, 8.0, 8.0];
+        bad.params = [0.0, KIND_GLYPH, 0.0, 1.0];
+        bad.clip = NO_CLIP;
+        let bad_idx = rt_gpu.instances.len();
+        rt_gpu.instances.push(bad);
+        rt_gpu.pointer.help.instances_end += 1;
+
+        let mut scratch = OutlineStore::default();
+        scratch.limit_rows(256);
+
+        // Missing outline record.
+        rt_gpu.instances[bad_idx].radii = [10.0, 10.0, 0.01, 1.0];
+        rt_gpu.instances[bad_idx].border = [999_999.0, 0.0, 0.0, 0.0];
+        assert!(paint_buf_with_scratch(&mut rt_gpu, bounds, &mut scratch).is_none());
+        assert_eq!(rt_gpu.text.atlas.gpu_only_counts[0], gpu_only_before);
+        assert_eq!(rt_gpu.text.atlas.resets(), 0);
+        assert!(!scratch.has_records());
+
+        // `OUTLINE_MODE_SLUG` direct outline.
+        rt_gpu.instances[bad_idx].border = [1.0, 0.0, 0.0, shader_consts::OUTLINE_MODE_SLUG as f32];
+        assert!(paint_buf_with_scratch(&mut rt_gpu, bounds, &mut scratch).is_none());
+        assert_eq!(rt_gpu.text.atlas.gpu_only_counts[0], gpu_only_before);
+
+        // Orphan bitmap slot absent from sparse store and `atlas.map`.
+        rt_gpu.instances[bad_idx].radii = [0.0; 4];
+        rt_gpu.instances[bad_idx].border = [0.0; 4];
+        rt_gpu.instances[bad_idx].uv = [1024.0, 1024.0, 0.0, 0.0];
+        assert!(paint_buf_with_scratch(&mut rt_gpu, bounds, &mut scratch).is_none());
+        assert_eq!(rt_gpu.text.atlas.gpu_only_counts[0], gpu_only_before);
+    }
+
+    #[test]
+    fn paint_tooltip_surface_returns_none_when_scratch_outlines_exhausted() {
+        let mut rt_ref = isolated_rt(FontSmoothing::WindfoilChromium);
+        let mut rt_gpu = isolated_rt(FontSmoothing::WindfoilChromium);
+        let bounds_ref = draw_help(&mut rt_ref, LONG_LABEL, 0.96);
+        let bounds_gpu = draw_help(&mut rt_gpu, LONG_LABEL, 0.96);
+        assert_eq!(bounds_gpu, bounds_ref);
+        assert!(rt_gpu.text.atlas.outlines.used_len() > outline::WIDTH as usize);
+
+        rt_gpu.text.atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+        assert!(!rt_gpu.text.atlas.outlines.set_backing(OutlineBacking::Gpu));
+        rt_gpu.text.atlas.release_cpu_pages();
+        let rasterized_before = rt_gpu.text.atlas.rasterized();
+        let orig_help: Vec<u8> = bytemuck::cast_slice(rt_gpu.help_instances()).to_vec();
+
+        let mut scratch = OutlineStore::default();
+        scratch.limit_rows(1);
+        assert!(paint_buf_with_scratch(&mut rt_gpu, bounds_gpu, &mut scratch).is_none());
+        assert!(!scratch.has_records());
+        assert_eq!(rt_gpu.text.atlas.resets(), 0);
+        assert_eq!(rt_gpu.text.atlas.rasterized(), rasterized_before);
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(rt_gpu.help_instances()),
+            orig_help.as_slice(),
+        );
+
+        scratch.limit_rows(256);
+        let px_ref = paint_buf(&mut rt_ref, bounds_ref);
+        let px_gpu = paint_buf_with_scratch(&mut rt_gpu, bounds_gpu, &mut scratch)
+            .expect("tooltip must paint once scratch capacity is sufficient");
+        assert_eq!(px_gpu, px_ref);
     }
 }

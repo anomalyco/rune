@@ -261,6 +261,8 @@ fn settled_windfoil_gpu_masks_preserve_original_apple_pipeline_and_flag_mixed_pi
     );
 }
 
+const LONG_OUTLINE_SAMPLE: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()-_=+[]{}|;:',.<>?/ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõöøùúûüýþÿ";
+
 fn emit_line(ts: &mut TextSystem, size: f32, text: &str) -> Vec<crate::GlyphQuad> {
     let style = TextStyle::new(size, 400.0);
     let layout = ts.layout_rich(text, &[], style, 1.0, None);
@@ -307,6 +309,29 @@ fn total_gpu_only_count(ts: &TextSystem) -> u32 {
     (0..ts.atlas.page_count()).map(|p| ts.atlas.gpu_only_count(p)).sum()
 }
 
+fn sample_outline_bits(
+    store: &outline::OutlineStore,
+    inst: &rune_paint::Instance,
+) -> Vec<u32> {
+    let x0 = (inst.rect[0] - 0.5).ceil();
+    let y0 = (inst.rect[1] - 0.5).ceil();
+    let w = ((inst.rect[0] + inst.rect[2] - 0.5).ceil() - x0) as u32;
+    let h = ((inst.rect[1] + inst.rect[3] - 0.5).ceil() - y0) as u32;
+    let (rec, hint, radius) = (inst.border[0] as u32, inst.border[1] as u32, inst.border[2]);
+    let (pen_x, pen_y, scale, z) = (inst.radii[0], inst.radii[1], inst.radii[2], inst.radii[3]);
+    let hw = 0.5 / z;
+    let mut out = Vec::with_capacity((w * h) as usize);
+    for row in 0..h {
+        let py = y0 + row as f32 + 0.5;
+        for col in 0..w {
+            let px = x0 + col as f32 + 0.5;
+            let local = [(px - pen_x) / z, (pen_y - py) / z];
+            out.push(outline::coverage(store, rec, hint, local, scale, radius, hw).to_bits());
+        }
+    }
+    out
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn promote_to_gpu_masks(ts: &mut TextSystem) {
     let mut i = 1u32;
@@ -331,6 +356,7 @@ fn materialize_cpu_glyphs_recovers_filled_pending_and_settled_gpu_masks_selectiv
     let _ = ts.set_respect_user_font_smoothing(false);
     ts.set_font_smoothing(FontSmoothing::WindfoilChromium);
     ts.atlas.outlines.set_support(outline::Support::Drawn);
+    let mut scratch = outline::OutlineStore::default();
 
     let open_quads = emit_line(&mut ts, 15.0, "Open command palette");
     let qzx_quads = emit_line(&mut ts, 15.0, "QZXWV");
@@ -347,7 +373,8 @@ fn materialize_cpu_glyphs_recovers_filled_pending_and_settled_gpu_masks_selectiv
 
     // 1. Materialize only the `Filled` glyphs referenced by `open_insts`.
     let mut open_insts: Vec<_> = open_quads.iter().map(|q| quad_to_instance(q, 1.0)).collect();
-    ts.materialize_cpu_glyphs(&mut open_insts);
+    assert!(ts.materialize_cpu_glyphs(&mut open_insts, &mut scratch));
+    assert!(!scratch.has_records());
     assert_eq!(ts.atlas.resets(), 0);
     assert_eq!(
         total_gpu_only_count(&ts) as usize,
@@ -375,9 +402,9 @@ fn materialize_cpu_glyphs_recovers_filled_pending_and_settled_gpu_masks_selectiv
         );
     }
     // Sparse uploads staged by `write_cpu_fill` must stay append-only (`overwrote == false`).
-    let mut scratch = Vec::new();
+    let mut upload_scratch = Vec::new();
     let mut uploaded_rects = 0usize;
-    let overwrote = ts.atlas.drain_sparse_uploads(0, false, &mut scratch, |_, _, _, _, _| {
+    let overwrote = ts.atlas.drain_sparse_uploads(0, false, &mut upload_scratch, |_, _, _, _, _| {
         uploaded_rects += 1;
     });
     assert!(uploaded_rects > 0);
@@ -385,7 +412,7 @@ fn materialize_cpu_glyphs_recovers_filled_pending_and_settled_gpu_masks_selectiv
 
     // Steady-state re-call is a no-op with zero atlas mutation.
     let rev_before = ts.atlas.page_content_rev(0);
-    ts.materialize_cpu_glyphs(&mut open_insts);
+    assert!(ts.materialize_cpu_glyphs(&mut open_insts, &mut scratch));
     assert_eq!(ts.atlas.page_content_rev(0), rev_before);
     assert_eq!(ts.atlas.resets(), 0);
 
@@ -400,7 +427,7 @@ fn materialize_cpu_glyphs_recovers_filled_pending_and_settled_gpu_masks_selectiv
     assert!(ts.atlas.has_pending_fills());
 
     let mut pending_o_insts: Vec<_> = pending_o.iter().map(|q| quad_to_instance(q, 1.0)).collect();
-    ts.materialize_cpu_glyphs(&mut pending_o_insts);
+    assert!(ts.materialize_cpu_glyphs(&mut pending_o_insts, &mut scratch));
     assert!(ts.atlas.has_pending_fills(), "unreferenced deferred Pending glyph must remain queued");
     for q in &pending_o {
         let (page, [uxf, uyf]) = (q.atlas_page(), q.atlas_uv());
@@ -418,7 +445,7 @@ fn materialize_cpu_glyphs_recovers_filled_pending_and_settled_gpu_masks_selectiv
         assert!(matches!(slot_residency(&ts, page, uxf as u32, uyf as u32), Some(Residency::Pending(..))));
     }
     let mut pending_q_insts: Vec<_> = pending_q.iter().map(|q| quad_to_instance(q, 1.0)).collect();
-    ts.materialize_cpu_glyphs(&mut pending_q_insts);
+    assert!(ts.materialize_cpu_glyphs(&mut pending_q_insts, &mut scratch));
     assert!(!ts.atlas.has_pending_fills(), "draining final Pending glyph must clear atlas.fills");
     assert_eq!(ts.atlas.resets(), 0);
     assert_eq!(
@@ -445,7 +472,8 @@ fn materialize_cpu_glyphs_recovers_filled_pending_and_settled_gpu_masks_selectiv
         assert!(!ts2.atlas.has_sparse_masks(0));
 
         let mut open2_insts: Vec<_> = open2.iter().map(|q| quad_to_instance(q, 1.0)).collect();
-        ts2.materialize_cpu_glyphs(&mut open2_insts);
+        assert!(ts2.materialize_cpu_glyphs(&mut open2_insts, &mut scratch));
+        assert!(!scratch.has_records());
         assert_eq!(ts2.atlas.resets(), 0);
         for q in &open2 {
             let (page, [uxf, uyf]) = (q.atlas_page(), q.atlas_uv());
@@ -471,7 +499,7 @@ fn materialize_cpu_glyphs_recovers_filled_pending_and_settled_gpu_masks_selectiv
 }
 
 #[test]
-fn materialize_cpu_glyphs_rewrites_dropped_direct_outline_quads_including_scaled_zoom() {
+fn materialize_cpu_glyphs_uses_scratch_outlines_without_touching_full_shared_atlas() {
     let mut ts = TextSystem::default();
     let _ = ts.set_respect_user_font_smoothing(false);
     ts.set_font_smoothing(FontSmoothing::WindfoilChromium);
@@ -484,7 +512,6 @@ fn materialize_cpu_glyphs_rewrites_dropped_direct_outline_quads_including_scaled
     let mut quads_fade = Vec::new();
     ts.glyphs_for_layout_scaled(&layout, [0.0, 0.0], 1.0, false, &mut quads_1);
     ts.glyphs_for_layout_scaled(&layout, [0.0, 0.0], 0.96, false, &mut quads_fade);
-    ts.set_emit(outline::Emit::Atlas);
     assert!(!quads_1.is_empty() && !quads_fade.is_empty());
     assert!(quads_1[0].outline.is_some());
 
@@ -492,102 +519,249 @@ fn materialize_cpu_glyphs_rewrites_dropped_direct_outline_quads_including_scaled
     let mut shifted_dup = base;
     shifted_dup.rect[0] += 24.0;
     shifted_dup.radii[0] += 24.0;
-
     let mut zoomed = quad_to_instance(&quads_1[0], 0.72);
     zoomed.radii[3] = 0.75;
-
     let mut frac = quad_to_instance(&quads_1[0], 1.0);
     frac.rect[0] += 0.37;
     frac.radii[0] += 0.37;
     frac.rect[1] -= 0.25;
     frac.radii[1] -= 0.25;
 
-    let mut slug = base;
-    slug.border[3] = rune_paint::shader_consts::OUTLINE_MODE_SLUG as f32;
+    // While all CPU outline records remain retained, scratch outlines stay untouched.
+    let mut scratch = outline::OutlineStore::default();
+    let mut retained_check = [base, zoomed];
+    assert!(ts.materialize_cpu_glyphs(&mut retained_check, &mut scratch));
+    assert!(!scratch.has_records());
+    assert_eq!(retained_check[0].border[0], base.border[0]);
+    assert_eq!(retained_check[1].border[0], zoomed.border[0]);
 
-    // While CPU outline records remain retained, `materialize_cpu_glyphs` leaves outline quads alone.
-    let mut retained_check = vec![base, zoomed];
-    ts.materialize_cpu_glyphs(&mut retained_check);
-    assert!(retained_check[0].radii[3] > 0.0);
-    assert!(retained_check[1].radii[3] > 0.0);
+    let expected_zoomed = sample_outline_bits(&ts.atlas.outlines, &zoomed);
+    let expected_frac = sample_outline_bits(&ts.atlas.outlines, &frac);
+    assert!(expected_zoomed.iter().any(|&b| b != 0));
+    assert!(expected_frac.iter().any(|&b| b != 0));
 
-    let sample_expected = |inst: &rune_paint::Instance, bake_gamma: bool| {
-        let x0 = (inst.rect[0] - 0.5).ceil();
-        let y0 = (inst.rect[1] - 0.5).ceil();
-        let w = ((inst.rect[0] + inst.rect[2] - 0.5).ceil() - x0) as u32;
-        let h = ((inst.rect[1] + inst.rect[3] - 0.5).ceil() - y0) as u32;
-        let (rec, hint, radius) = (inst.border[0] as u32, inst.border[1] as u32, inst.border[2]);
-        let (pen_x, pen_y, scale, z) = (inst.radii[0], inst.radii[1], inst.radii[2], inst.radii[3]);
-        let hw = 0.5 / z;
-        let mut out = Vec::with_capacity((w * h) as usize);
-        for row in 0..h {
-            let py = y0 + row as f32 + 0.5;
-            for col in 0..w {
-                let px = x0 + col as f32 + 0.5;
-                let local = [(px - pen_x) / z, (pen_y - py) / z];
-                let cov = outline::coverage(&ts.atlas.outlines, rec, hint, local, scale, radius, hw)
-                    .clamp(0.0, 1.0);
-                let toned = if bake_gamma { cov.powf(inst.params[3]) } else { cov };
-                out.push((toned * 255.0).round_ties_even() as u8);
-            }
-        }
-        (x0, y0, w, h, out)
-    };
-    let (_, _, zw, zh, expected_zoomed) = sample_expected(&zoomed, true);
-    let (fx0, fy0, fw, fh, expected_frac) = sample_expected(&frac, false);
-    assert!(expected_zoomed.iter().any(|&b| b > 0));
-    assert!(expected_frac.iter().any(|&b| b > 0));
+    // Drop CPU outline texels for `Open`, then emit one freshly retained `Z` to exercise mixed
+    // retained + dropped direct-outline quads in a single slice.
+    ts.atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+    assert!(!ts.atlas.outlines.set_backing(OutlineBacking::Gpu));
+    assert!(!ts.atlas.outlines.has_cpu_record(base.border[0] as u32, base.border[1] as u32));
 
-    // Drop CPU outline texels and release CPU atlas pages.
+    let z_layout = ts.layout_rich("Z", &[], style, 1.0, None);
+    let mut quads_z = Vec::new();
+    ts.glyphs_for_layout_scaled(&z_layout, [0.0, 0.0], 1.0, false, &mut quads_z);
+    ts.set_emit(outline::Emit::Atlas);
+    let fresh_z = quad_to_instance(&quads_z[0], 1.0);
+    assert!(ts.atlas.outlines.has_cpu_record(fresh_z.border[0] as u32, fresh_z.border[1] as u32));
+    let expected_z = sample_outline_bits(&ts.atlas.outlines, &fresh_z);
+
+    // Fill shared atlas page 0 completely and age it to Idle so any `atlas.put` would evict it.
+    ts.atlas.release_cpu_pages();
+    let filler = vec![1u8; 2046 * 2046];
+    assert!(ts.atlas.put(2046, 2046, &filler, 0, 0).is_some());
+    ts.atlas.begin_frame(0);
+    ts.atlas.begin_frame(0);
+    assert_eq!(ts.atlas.page_count(), 1);
+    assert_eq!(ts.atlas.resets(), 0);
+    let epoch_before = ts.atlas.page_epoch(0);
+    let clock_before = ts.atlas.clock();
+    let rasterized_before = ts.atlas.rasterized();
+    let rev_before = ts.atlas.page_content_rev(0);
+    let outline_used_before = ts.atlas.outlines.used_len();
+
+    let mut insts = vec![base, shifted_dup, zoomed, frac, fresh_z];
+    insts.extend(quads_fade.iter().map(|q| quad_to_instance(q, 1.0)));
+    assert!(ts.materialize_cpu_glyphs(&mut insts, &mut scratch));
+    assert!(scratch.has_records());
+
+    // Shared atlas and shared outline store are completely untouched (zero eviction / allocation).
+    assert_eq!(ts.atlas.resets(), 0);
+    assert_eq!(ts.atlas.page_count(), 1);
+    assert_eq!(ts.atlas.page_epoch(0), epoch_before);
+    assert_eq!(ts.atlas.clock(), clock_before);
+    assert_eq!(ts.atlas.rasterized(), rasterized_before);
+    assert_eq!(ts.atlas.page_content_rev(0), rev_before);
+    assert_eq!(ts.atlas.outlines.used_len(), outline_used_before);
+
+    // Quads remain direct-outline quads rewritten to share deduplicated records inside `scratch`.
+    assert_eq!(insts[0].radii[3], base.radii[3]);
+    assert_eq!(insts[0].border[0], insts[1].border[0]);
+    assert_eq!(insts[0].border[1], insts[1].border[1]);
+    assert_eq!(insts[2].radii[3], 0.75);
+    assert_eq!(insts[2].params[3], 0.72);
+    assert_eq!(sample_outline_bits(&scratch, &insts[2]), expected_zoomed);
+    assert_eq!(sample_outline_bits(&scratch, &insts[3]), expected_frac);
+    assert_eq!(sample_outline_bits(&scratch, &insts[4]), expected_z);
+    for inst in &insts[5..] {
+        assert!(inst.radii[3] > 0.0);
+        assert!(scratch.has_cpu_record(inst.border[0] as u32, inst.border[1] as u32));
+    }
+
+    // Subsequent call without dropped outlines clears `scratch`.
+    let mut only_fresh = [fresh_z];
+    assert!(ts.materialize_cpu_glyphs(&mut only_fresh, &mut scratch));
+    assert!(!scratch.has_records());
+}
+
+#[test]
+fn materialize_cpu_glyphs_propagates_failures_atomically_and_handles_edge_quads() {
+    let mut ts = TextSystem::default();
+    let _ = ts.set_respect_user_font_smoothing(false);
+    ts.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    ts.atlas.outlines.set_support(outline::Support::Drawn);
+    let mut scratch = outline::OutlineStore::default();
+
+    let ok_quads = emit_line(&mut ts, 15.0, "A");
+    assert!(!ts.atlas.take_fills().is_empty());
     ts.atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
     assert!(!ts.atlas.outlines.set_backing(OutlineBacking::Gpu));
     ts.atlas.release_cpu_pages();
-    assert!(!ts.atlas.outlines.has_cpu_record(base.border[0] as u32, base.border[1] as u32));
+    let ok_inst = quad_to_instance(&ok_quads[0], 1.0);
 
-    let mut insts = vec![base, shifted_dup, zoomed, frac, slug];
-    insts.extend(quads_fade.iter().map(|q| quad_to_instance(q, 1.0)));
-    ts.materialize_cpu_glyphs(&mut insts);
-
+    // 1. Orphan `GpuMask` bundled with a valid `Filled` glyph fails atomically (no partial commit).
+    let orphan_key = GlyphKey::new(u64::MAX, 0, 1, 16.0f32.to_bits(), 0, 0, 0, 0, 0, 0, false);
+    let orphan_glyph = AtlasGlyph::new(0, 1900, 1900, 4, 4, 0, 0, false);
+    ts.atlas.map.insert(orphan_key, Residency::GpuMask(orphan_glyph));
+    ts.atlas.inc_gpu_only(0);
+    let orphan_inst = rune_paint::Instance {
+        rect: [0.0, 0.0, 4.0, 4.0],
+        radii: [0.0; 4],
+        fill: [1.0; 4],
+        border: [0.0; 4],
+        params: [0.0, rune_paint::KIND_GLYPH, 0.0, 1.0],
+        uv: [1900.0, 1900.0, 0.0, 0.0],
+        clip: rune_paint::NO_CLIP,
+        fade: [0; 4],
+    };
+    let gpu_only_before = ts.atlas.gpu_only_count(0);
+    assert!(!ts.materialize_cpu_glyphs(&mut [ok_inst, orphan_inst], &mut scratch));
+    assert_eq!(ts.atlas.gpu_only_count(0), gpu_only_before);
     assert_eq!(ts.atlas.resets(), 0);
-    assert_eq!(ts.atlas.outlines.cpu_texel_bytes(), 0);
-    // Slug outlines are never rewritten.
-    assert!(insts[4].radii[3] > 0.0);
-    // Identical subpixel-aligned duplicates share one placed atlas slot.
-    assert_eq!(insts[0].radii[3], 0.0);
-    assert_eq!(insts[1].radii[3], 0.0);
-    assert_eq!(insts[0].params[2], insts[1].params[2]);
-    assert_eq!(insts[0].uv, insts[1].uv);
-    // Zoomed outline (z = 0.75) with gamma exponent (0.72) bakes gamma and sets params[3] = 1.0.
-    assert_eq!(insts[2].radii[3], 0.0);
-    assert_eq!(insts[2].params[3], 1.0);
-    let z_bytes = ts
-        .atlas
-        .copy_mask_bytes(insts[2].params[2] as usize, insts[2].uv[0] as u32, insts[2].uv[1] as u32, zw, zh)
-        .expect("zoomed outline mask bytes");
-    assert_eq!(z_bytes, expected_zoomed);
-    // Fractional offset outline snaps rect to integer pixel grid with matching coverage.
-    assert_eq!(insts[3].radii[3], 0.0);
-    assert_eq!(insts[3].rect, [fx0, fy0, fw as f32, fh as f32]);
-    let f_bytes = ts
-        .atlas
-        .copy_mask_bytes(insts[3].params[2] as usize, insts[3].uv[0] as u32, insts[3].uv[1] as u32, fw, fh)
-        .expect("fractional outline mask bytes");
-    assert_eq!(f_bytes, expected_frac);
-    // Fade-scaled (`k = 0.96`) outline quads all rewrite to readable bitmap masks.
-    let mut fade_ink = false;
-    for inst in &insts[5..] {
-        assert_eq!(inst.radii[3], 0.0);
-        let bytes = ts
-            .atlas
-            .copy_mask_bytes(
-                inst.params[2] as usize,
-                inst.uv[0] as u32,
-                inst.uv[1] as u32,
-                inst.rect[2] as u32,
-                inst.rect[3] as u32,
-            )
-            .expect("fade-scaled outline mask bytes");
-        fade_ink |= bytes.iter().any(|&b| b > 0);
-    }
-    assert!(fade_ink, "expected non-blank ink for fade-scaled outline quads");
+    let (ok_page, [ok_x, ok_y]) = (ok_quads[0].atlas_page(), ok_quads[0].atlas_uv());
+    assert!(matches!(slot_residency(&ts, ok_page, ok_x as u32, ok_y as u32), Some(Residency::Filled(..))));
+    assert!(!scratch.has_records());
+
+    // 2. Missing outline record, zero record, and `OUTLINE_MODE_SLUG` all return `false`.
+    let make_outline = |rec: f32, mode: f32| rune_paint::Instance {
+        rect: [0.0, 0.0, 8.0, 8.0],
+        radii: [4.0, 8.0, 0.01, 1.0],
+        fill: [1.0; 4],
+        border: [rec, 0.0, 0.0, mode],
+        params: [0.0, rune_paint::KIND_GLYPH, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip: rune_paint::NO_CLIP,
+        fade: [0; 4],
+    };
+    let mut missing_outline = [ok_inst, make_outline(999_999.0, 0.0)];
+    assert!(!ts.materialize_cpu_glyphs(&mut missing_outline, &mut scratch));
+    assert_eq!(ts.atlas.gpu_only_count(0), gpu_only_before);
+    assert!(!ts.materialize_cpu_glyphs(&mut [make_outline(0.0, 0.0)], &mut scratch));
+    assert!(!ts.materialize_cpu_glyphs(
+        &mut [make_outline(1.0, rune_paint::shader_consts::OUTLINE_MODE_SLUG as f32)],
+        &mut scratch,
+    ));
+
+    // 3. Filtered bordered icon apron `(icon.x, icon.y)` succeeds while adjacent `(x - 1, y)` fails.
+    let icon_cov = [200u8; 8 * 8];
+    let (icon_g, _) = ts.atlas.put_bordered(8, &icon_cov).expect("put_bordered");
+    let icon_apron = rune_paint::Instance {
+        rect: [0.0, 0.0, 9.6, 9.6],
+        radii: [0.0; 4],
+        fill: [1.0; 4],
+        border: [0.0; 4],
+        params: [0.0, rune_paint::KIND_GLYPH, f32::from(icon_g.page), 1.0],
+        uv: [f32::from(icon_g.x), f32::from(icon_g.y), 10.0, 10.0],
+        clip: rune_paint::NO_CLIP,
+        fade: [0; 4],
+    };
+    assert!(ts.materialize_cpu_glyphs(&mut [icon_apron], &mut scratch));
+    let mut bad_apron = icon_apron;
+    bad_apron.uv[0] -= 1.0;
+    assert!(!ts.materialize_cpu_glyphs(&mut [bad_apron], &mut scratch));
+
+    // 4. Zero-size bitmap glyph (whitespace) succeeds; unbacked slot on clean GPU page fails.
+    let mut ts_clean = TextSystem::default();
+    ts_clean.atlas.release_cpu_pages();
+    let empty_glyph = rune_paint::Instance {
+        rect: [0.0, 0.0, 0.0, 0.0],
+        radii: [0.0; 4],
+        fill: [1.0; 4],
+        border: [0.0; 4],
+        params: [0.0, rune_paint::KIND_GLYPH, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip: rune_paint::NO_CLIP,
+        fade: [0; 4],
+    };
+    assert!(ts_clean.materialize_cpu_glyphs(&mut [empty_glyph], &mut scratch));
+    assert!(!ts_clean.materialize_cpu_glyphs(&mut [orphan_inst], &mut scratch));
+
+    // 5. CPU-backed page accepts already-`Uploaded` glyphs alongside `Filled` glyphs, and rejects
+    //    rows past `page_data.len()`.
+    let mut ts_cpu = TextSystem::default();
+    let _ = ts_cpu.set_respect_user_font_smoothing(false);
+    ts_cpu.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    ts_cpu.atlas.outlines.set_support(outline::Support::Drawn);
+    let uploaded_g = ts_cpu.atlas.put(4, 4, &[255u8; 16], 0, 0).expect("cpu put");
+    let cpu_filled = emit_line(&mut ts_cpu, 15.0, "A");
+    let _ = ts_cpu.atlas.take_fills();
+    let uploaded_inst = rune_paint::Instance {
+        rect: [0.0, 0.0, 4.0, 4.0],
+        radii: [0.0; 4],
+        fill: [1.0; 4],
+        border: [0.0; 4],
+        params: [0.0, rune_paint::KIND_GLYPH, f32::from(uploaded_g.page), 1.0],
+        uv: [f32::from(uploaded_g.x), f32::from(uploaded_g.y), 0.0, 0.0],
+        clip: rune_paint::NO_CLIP,
+        fade: [0; 4],
+    };
+    let mut cpu_insts = [uploaded_inst, quad_to_instance(&cpu_filled[0], 1.0)];
+    assert!(ts_cpu.materialize_cpu_glyphs(&mut cpu_insts, &mut scratch));
+    assert!(ts_cpu.atlas.page_data(0).is_some_and(|d| d.len() < 2001 * crate::ATLAS_SIZE as usize));
+    let mut oob_inst = uploaded_inst;
+    oob_inst.uv[1] = 2000.0;
+    assert!(!ts_cpu.materialize_cpu_glyphs(&mut [oob_inst], &mut scratch));
+}
+
+#[test]
+fn materialize_cpu_glyphs_returns_false_when_scratch_outlines_overflow() {
+    let mut ts = TextSystem::default();
+    let _ = ts.set_respect_user_font_smoothing(false);
+    ts.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    ts.atlas.outlines.set_support(outline::Support::Drawn);
+    ts.set_emit(outline::Emit::Outline);
+
+    let style = TextStyle::new(14.0, 400.0);
+    let layout = ts.layout_rich(LONG_OUTLINE_SAMPLE, &[], style, 1.0, None);
+    let mut quads = Vec::new();
+    ts.glyphs_for_layout_scaled(&layout, [0.0, 0.0], 0.96, false, &mut quads);
+    ts.set_emit(outline::Emit::Atlas);
+    assert!(
+        ts.atlas.outlines.used_len() > outline::WIDTH as usize,
+        "sample must exceed one OutlineStore row so limit_rows(1) overflows",
+    );
+
+    ts.atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+    assert!(!ts.atlas.outlines.set_backing(OutlineBacking::Gpu));
+    ts.atlas.release_cpu_pages();
+
+    let mut insts: Vec<_> = quads.iter().map(|q| quad_to_instance(q, 1.0)).collect();
+    let orig_records: Vec<(u32, u32)> =
+        insts.iter().map(|i| (i.border[0].to_bits(), i.border[1].to_bits())).collect();
+    let rasterized_before = ts.atlas.rasterized();
+    let resets_before = ts.atlas.resets();
+
+    let mut scratch = outline::OutlineStore::default();
+    scratch.limit_rows(1);
+    assert!(!ts.materialize_cpu_glyphs(&mut insts, &mut scratch));
+    assert!(!scratch.has_records());
+    assert_eq!(ts.atlas.rasterized(), rasterized_before);
+    assert_eq!(ts.atlas.resets(), resets_before);
+    let after_records: Vec<(u32, u32)> =
+        insts.iter().map(|i| (i.border[0].to_bits(), i.border[1].to_bits())).collect();
+    assert_eq!(after_records, orig_records, "instances must stay untouched on scratch overflow");
+
+    scratch.limit_rows(256);
+    assert!(ts.materialize_cpu_glyphs(&mut insts, &mut scratch));
+    assert!(scratch.has_records());
+    assert_eq!(ts.atlas.rasterized(), rasterized_before);
+    assert_eq!(ts.atlas.resets(), resets_before);
 }

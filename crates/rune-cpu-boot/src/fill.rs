@@ -279,6 +279,18 @@ pub(super) fn fill_with_scratch<E: super::raster::Exec>(
     }
 }
 
+impl<'a> crate::Scene<'a> {
+    /// Overrides the outline store sampled by direct-outline `Kind::Glyph` instances for this
+    /// scene (for example, a caller-owned scratch store holding on-demand re-extracted tooltip
+    /// outlines without mutating the shared atlas).
+    #[doc(hidden)]
+    #[inline]
+    pub fn with_outlines(mut self, outlines: &'a outline::OutlineStore) -> Self {
+        self.outlines = Some(outlines);
+        self
+    }
+}
+
 #[cfg(test)]
 #[path = "fill_tests.rs"]
 mod tests;

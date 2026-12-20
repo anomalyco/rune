@@ -166,6 +166,19 @@ impl SparsePage {
         !self.entries.is_empty()
     }
 
+    /// Whether `(x, y)` names a live CPU-written mask origin (or, when `allow_apron` is true for
+    /// filtered icon quads, the 1-texel outer apron of a `bordered` icon slot).
+    #[inline]
+    #[doc(hidden)] pub fn contains_mask(&self, x: u16, y: u16, allow_apron: bool) -> bool {
+        if self.index.contains_key(&(x, y)) {
+            return true;
+        }
+        allow_apron
+            && x.checked_add(1).zip(y.checked_add(1)).is_some_and(|inner| {
+                self.index.get(&inner).is_some_and(|&idx| self.entries[idx as usize].bordered)
+            })
+    }
+
     #[inline]
     #[doc(hidden)] pub fn has_pending_work(&self) -> bool {
         self.full_resend || !self.pending.is_empty()

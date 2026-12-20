@@ -332,11 +332,24 @@ impl TextSystem {
 
     /// Materializes CPU-readable glyph masks on demand for `Kind::Glyph` entries referenced by
     /// `instances` (such as a layered tooltip slice), leaving unrelated GPU-only glyphs untouched.
+    ///
+    /// Any direct-outline quads whose CPU outline records were dropped are populated into
+    /// `scratch_outlines` without mutating `self.atlas` or `self.atlas.outlines`. Returns `false`
+    /// without mutating `self.atlas` or `instances` if any referenced glyph cannot be materialized.
     #[doc(hidden)]
+    #[must_use]
     #[inline]
-    pub fn materialize_cpu_glyphs(&mut self, instances: &mut [rune_paint::Instance]) {
-        self.raster
-            .materialize_cpu_glyphs(&mut self.atlas, &self.font_state.fonts, instances);
+    pub fn materialize_cpu_glyphs(
+        &mut self,
+        instances: &mut [rune_paint::Instance],
+        scratch_outlines: &mut outline::OutlineStore,
+    ) -> bool {
+        self.raster.materialize_cpu_glyphs(
+            &mut self.atlas,
+            &self.font_state.fonts,
+            instances,
+            scratch_outlines,
+        )
     }
 
     /// Each frame (and each timer poll, `frame` false): takes the masks offered, and starts a
