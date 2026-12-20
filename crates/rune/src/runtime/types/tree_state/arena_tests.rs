@@ -1,5 +1,9 @@
-use super::{TreeState, reserve_quarter_octave};
+use super::{
+    NodeFlags, NodeGeomFlags, NodeKey, NodePath, NodeTables, ParentIdx, TreeState,
+    reserve_quarter_octave,
+};
 use crate::runtime::types::Node;
+use rune_layout::SlotId;
 use rune_motion::NodeId;
 
 #[test]
@@ -79,4 +83,66 @@ fn quarter_octave_monotonic_amortized_o1_and_150k_cap() {
     assert!(tree.nodes.capacity() >= 150_003);
     reserve_quarter_octave(&mut tree.built_ids, 150_003);
     assert!(tree.built_ids.capacity() >= 150_003 && tree.built_ids.capacity() <= 163_840);
+}
+
+fn test_node(id: u64) -> Node {
+    Node {
+        id: NodeId(id),
+        path: NodePath::empty(),
+        key: NodeKey::NONE,
+        handlers: Default::default(),
+        cold: Default::default(),
+        vis: crate::el::Visual::default(),
+        taffy: SlotId(0),
+        epoch: 0,
+        flags: NodeFlags::default(),
+        parent_idx: ParentIdx::from_option(None),
+        role_tag: crate::el::RoleTag::GROUP,
+        vis_flags: crate::el::VisualFlags::default(),
+        layout_flags: Default::default(),
+        hover_within_idx: NodeTables::NO_HOVER_WITHIN,
+        motion_idx: NodeTables::DEFAULT_MOTION,
+        geom_flags: NodeGeomFlags::ZERO,
+        lang_idx: NodeTables::NO_LANG,
+    }
+}
+
+#[test]
+fn built_matches_caches_true_and_false_until_invalidated() {
+    let mut tree = TreeState::new();
+    tree.nodes = (1..=6).map(test_node).collect();
+    tree.note_built();
+    assert_eq!(tree.built_matches_scans(), 0);
+    assert!(tree.built_matches());
+    assert_eq!(tree.built_matches_scans(), 0);
+
+    tree.nodes_changed();
+    for _ in 0..3 {
+        assert!(tree.built_matches());
+    }
+    assert_eq!(tree.built_matches_scans(), 1);
+
+    tree.nodes.swap(1, 4);
+    tree.nodes_changed();
+    for _ in 0..3 {
+        assert!(!tree.built_matches());
+    }
+    assert_eq!(tree.built_matches_scans(), 2);
+
+    tree.nodes.swap(1, 4);
+    tree.nodes_changed();
+    for _ in 0..3 {
+        assert!(tree.built_matches());
+    }
+    assert_eq!(tree.built_matches_scans(), 3);
+
+    tree.note_built();
+    assert!(tree.built_matches());
+    assert_eq!(tree.built_matches_scans(), 3);
+
+    tree.nodes.pop();
+    tree.nodes_changed();
+    assert!(!tree.built_matches());
+    assert!(!tree.built_matches());
+    assert_eq!(tree.built_matches_scans(), 4);
 }
