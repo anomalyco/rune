@@ -3,6 +3,36 @@
 use super::AaaMask as Mask;
 use super::edge::{Fixed, MAX, ONE, ceil_to_fixed, ceil_to_int, fixed_mul, floor_to_fixed, floor_to_int, sat_add};
 
+/// Maximum trapezoid span length (`len + 1`) kept inline on the stack before spilling to [`RowScratch`].
+pub(super) const STACK_SPAN: usize = 512;
+
+/// Reusable per-scanline alpha buffers for [`blit_aaa_trapezoid_row`] spans exceeding [`STACK_SPAN`].
+#[derive(Default, Debug)]
+pub(super) struct RowScratch {
+    alphas: Vec<u8>,
+    temp: Vec<u8>,
+}
+
+impl RowScratch {
+    pub(super) fn clear(&mut self) {
+        self.alphas.clear();
+        self.temp.clear();
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.alphas.capacity().saturating_add(self.temp.capacity())
+    }
+
+    fn prepare(&mut self, len: usize, full: u8) -> (&mut [u8], &mut [u8]) {
+        self.alphas.clear();
+        self.alphas.resize(len, full);
+        if self.temp.len() < len {
+            self.temp.resize(len, 0);
+        }
+        (&mut self.alphas[..len], &mut self.temp[..len])
+    }
+}
+
 pub(super) fn get_partial_alpha_fixed(alpha: u8, partial: Fixed) -> u8 {
     ((alpha as i32 * partial + 0x8000) >> 16) as u8
 }
@@ -30,7 +60,7 @@ pub(super) fn safely_add(p: Option<&mut u8>, delta: u8) {
     }
 }
 
-pub(super) fn blit_single_alpha(mask: &mut Mask, y: i32, x: i32, alpha: u8, full: u8, no_real: bool) {
+pub(super) fn blit_single_alpha(mask: &mut Mask<'_>, y: i32, x: i32, alpha: u8, full: u8, no_real: bool) {
     if full == 0xFF && !no_real {
         if let Some(p) = mask.at(y, x) {
             *p = alpha;
@@ -40,12 +70,12 @@ pub(super) fn blit_single_alpha(mask: &mut Mask, y: i32, x: i32, alpha: u8, full
     }
 }
 
-pub(super) fn blit_two_alphas(mask: &mut Mask, y: i32, x: i32, a1: u8, a2: u8) {
+pub(super) fn blit_two_alphas(mask: &mut Mask<'_>, y: i32, x: i32, a1: u8, a2: u8) {
     safely_add(mask.at(y, x), a1);
     safely_add(mask.at(y, x + 1), a2);
 }
 
-pub(super) fn blit_full_alpha(mask: &mut Mask, y: i32, x: i32, len: i32, full: u8) {
+pub(super) fn blit_full_alpha(mask: &mut Mask<'_>, y: i32, x: i32, len: i32, full: u8) {
     for i in 0..len {
         safely_add(mask.at(y, x + i), full);
     }
@@ -94,20 +124,21 @@ pub(super) fn compute_alpha_below_line(alphas: &mut [u8], l: Fixed, r: Fixed, dy
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn blit_aaa_trapezoid_row(mask: &mut Mask, y: i32, ul: Fixed, ur: Fixed, ll: Fixed, lr: Fixed, l_dy: Fixed, r_dy: Fixed, full: u8, no_real: bool) {
-    let (l, r) = (floor_to_int(ul), ceil_to_int(lr));
-    let len = r - l;
-    if len == 1 {
-        let alpha = trapezoid_to_alpha(ur - ul, lr - ll);
-        blit_single_alpha(mask, y, l, alpha, full, no_real);
-        return;
-    }
-    if len <= 0 {
-        return;
-    }
-    let n = len as usize;
-    let mut alphas = vec![full; n + 1];
-    let mut temp = vec![0u8; n + 1];
+fn blit_aaa_trapezoid_span(
+    mask: &mut Mask<'_>,
+    y: i32,
+    l: i32,
+    n: usize,
+    ul: Fixed,
+    ur: Fixed,
+    ll: Fixed,
+    lr: Fixed,
+    l_dy: Fixed,
+    r_dy: Fixed,
+    full: u8,
+    alphas: &mut [u8],
+    temp: &mut [u8],
+) {
     let (u_l, l_l) = (floor_to_int(ul), ceil_to_int(ll));
     if u_l + 2 == l_l {
         let first = (u_l << 16) + ONE - ul;
@@ -118,6 +149,7 @@ pub(super) fn blit_aaa_trapezoid_row(mask: &mut Mask, y: i32, ul: Fixed, ur: Fix
         alphas[1] = alphas[1].saturating_sub(a2);
     } else {
         let off = (u_l - l) as usize;
+        temp.fill(0);
         compute_alpha_below_line(&mut temp[off..], ul - (u_l << 16), ll - (u_l << 16), l_dy, full);
         for i in u_l..l_l {
             let k = (i - l) as usize;
@@ -134,7 +166,7 @@ pub(super) fn blit_aaa_trapezoid_row(mask: &mut Mask, y: i32, ul: Fixed, ur: Fix
         alphas[n - 1] = alphas[n - 1].saturating_sub(a2);
     } else {
         let off = (u_r - l) as usize;
-        temp.iter_mut().for_each(|t| *t = 0);
+        temp.fill(0);
         compute_alpha_above_line(&mut temp[off..], ur - (u_r << 16), lr - (u_r << 16), r_dy, full);
         for i in u_r..l_r {
             let k = (i - l) as usize;
@@ -147,7 +179,71 @@ pub(super) fn blit_aaa_trapezoid_row(mask: &mut Mask, y: i32, ul: Fixed, ur: Fix
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn blit_trapezoid_row(mask: &mut Mask, y: i32, mut ul: Fixed, mut ur: Fixed, mut ll: Fixed, mut lr: Fixed, l_dy: Fixed, r_dy: Fixed, full: u8, no_real: bool) {
+pub(super) fn blit_aaa_trapezoid_row(
+    mask: &mut Mask<'_>,
+    row: &mut RowScratch,
+    y: i32,
+    ul: Fixed,
+    ur: Fixed,
+    ll: Fixed,
+    lr: Fixed,
+    l_dy: Fixed,
+    r_dy: Fixed,
+    full: u8,
+    no_real: bool,
+) {
+    let (l, r) = (floor_to_int(ul), ceil_to_int(lr));
+    let len = r - l;
+    if len == 1 {
+        let alpha = trapezoid_to_alpha(ur - ul, lr - ll);
+        blit_single_alpha(mask, y, l, alpha, full, no_real);
+        return;
+    }
+    if len <= 0 {
+        return;
+    }
+    let n = len as usize;
+    let Some(needed) = n.checked_add(1) else {
+        return;
+    };
+    if needed <= STACK_SPAN {
+        let mut alphas = [full; STACK_SPAN];
+        let mut temp = [0u8; STACK_SPAN];
+        blit_aaa_trapezoid_span(
+            mask,
+            y,
+            l,
+            n,
+            ul,
+            ur,
+            ll,
+            lr,
+            l_dy,
+            r_dy,
+            full,
+            &mut alphas[..needed],
+            &mut temp[..needed],
+        );
+    } else {
+        let (alphas, temp) = row.prepare(needed, full);
+        blit_aaa_trapezoid_span(mask, y, l, n, ul, ur, ll, lr, l_dy, r_dy, full, alphas, temp);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn blit_trapezoid_row(
+    mask: &mut Mask<'_>,
+    row: &mut RowScratch,
+    y: i32,
+    mut ul: Fixed,
+    mut ur: Fixed,
+    mut ll: Fixed,
+    mut lr: Fixed,
+    l_dy: Fixed,
+    r_dy: Fixed,
+    full: u8,
+    no_real: bool,
+) {
     if ul > ur {
         return;
     }
@@ -181,7 +277,7 @@ pub(super) fn blit_trapezoid_row(mask: &mut Mask, y: i32, mut ul: Fixed, mut ur:
                 let a2 = full.wrapping_sub(partial_triangle_to_alpha(second, l_dy));
                 blit_two_alphas(mask, y, ul >> 16, a1, a2);
             } else {
-                blit_aaa_trapezoid_row(mask, y, ul, join_left, ll, join_left, l_dy, MAX, full, no_real);
+                blit_aaa_trapezoid_row(mask, row, y, ul, join_left, ll, join_left, l_dy, MAX, full, no_real);
             }
         }
         if join_left < join_rite {
@@ -199,10 +295,10 @@ pub(super) fn blit_trapezoid_row(mask: &mut Mask, y: i32, mut ul: Fixed, mut ur:
                 let a2 = partial_triangle_to_alpha(second, r_dy);
                 blit_two_alphas(mask, y, join_rite >> 16, a1, a2);
             } else {
-                blit_aaa_trapezoid_row(mask, y, join_rite, ur, join_rite, lr, MAX, r_dy, full, no_real);
+                blit_aaa_trapezoid_row(mask, row, y, join_rite, ur, join_rite, lr, MAX, r_dy, full, no_real);
             }
         }
     } else {
-        blit_aaa_trapezoid_row(mask, y, ul, ur, ll, lr, l_dy, r_dy, full, no_real);
+        blit_aaa_trapezoid_row(mask, row, y, ul, ur, ll, lr, l_dy, r_dy, full, no_real);
     }
 }

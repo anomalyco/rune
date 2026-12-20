@@ -75,14 +75,14 @@ pub(super) fn quick_div(a: FDot6, b: FDot6) -> Fixed {
     fdot6_div(a, b)
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Kind {
     Line,
     Quad,
     Cubic,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Edge {
     pub(super) next: usize,
     pub(super) prev: usize,
@@ -452,22 +452,122 @@ pub(super) fn diff_to_shift(dx: FDot6, dy: FDot6, shift_aa: i32) -> i32 {
     ((32 - (dist as u32).leading_zeros()) >> 1) as i32
 }
 
+/// Maximum edge entries (including the two sentinel nodes) kept inline on the stack by
+/// scratch-free [`super::fill_bounded`] calls before spilling to a `Vec<Edge>`.
+pub(super) const STACK_EDGES: usize = 32;
+
+/// Backing storage for [`build_edges_into`]: inline stack buffer (for scratch-free entry points),
+/// spilled owned `Vec`, or a caller-owned reusable `Vec` from [`super::Scratch`].
+pub(super) enum EdgeList<'a> {
+    Stack { buf: [Edge; STACK_EDGES], len: usize },
+    Owned(Vec<Edge>),
+    Borrowed(&'a mut Vec<Edge>),
+}
+
+impl EdgeList<'_> {
+    pub(super) fn new_stack() -> Self {
+        Self::Stack { buf: [Edge::new(); STACK_EDGES], len: 0 }
+    }
+
+    fn clear_for(&mut self, verb_count: usize) {
+        let hint = verb_count.min(256).saturating_add(2);
+        match self {
+            Self::Stack { len, .. } => *len = 0,
+            Self::Owned(vec) => {
+                vec.clear();
+                vec.reserve(hint);
+            }
+            Self::Borrowed(vec) => {
+                vec.clear();
+                vec.reserve(hint);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Stack { len, .. } => *len,
+            Self::Owned(vec) => vec.len(),
+            Self::Borrowed(vec) => vec.len(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, edge: Edge) {
+        match self {
+            Self::Stack { buf, len } if *len < STACK_EDGES => {
+                buf[*len] = edge;
+                *len += 1;
+            }
+            Self::Stack { buf, len } => {
+                let mut vec = Vec::with_capacity(STACK_EDGES * 2);
+                vec.extend_from_slice(&buf[..*len]);
+                vec.push(edge);
+                *self = Self::Owned(vec);
+            }
+            Self::Owned(vec) => vec.push(edge),
+            Self::Borrowed(vec) => vec.push(edge),
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) {
+        match self {
+            Self::Stack { len, .. } => *len = len.saturating_sub(1),
+            Self::Owned(vec) => {
+                vec.pop();
+            }
+            Self::Borrowed(vec) => {
+                vec.pop();
+            }
+        }
+    }
+
+    #[inline]
+    fn last_mut(&mut self) -> Option<&mut Edge> {
+        match self {
+            Self::Stack { buf, len } => {
+                if *len == 0 {
+                    None
+                } else {
+                    Some(&mut buf[*len - 1])
+                }
+            }
+            Self::Owned(vec) => vec.last_mut(),
+            Self::Borrowed(vec) => vec.last_mut(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_mut_slice(&mut self) -> &mut [Edge] {
+        match self {
+            Self::Stack { buf, len } => &mut buf[..*len],
+            Self::Owned(vec) => vec.as_mut_slice(),
+            Self::Borrowed(vec) => vec.as_mut_slice(),
+        }
+    }
+}
+
 /// `SkEdgeBuilder::build` for an unclipped path: lines (consecutive verticals combined),
 /// quadratics and cubics cut at their y extrema, each contour closed. Two sentinels lead.
-pub(super) fn build_edges(path: &Path) -> Vec<Edge> {
-    let mut list = vec![Edge::sentinel(MIN), Edge::sentinel(MAX)];
-    let add_line = |list: &mut Vec<Edge>, a: Point, b: Point| {
+pub(super) fn build_edges_into(path: &Path, list: &mut EdgeList<'_>) {
+    list.clear_for(path.verbs().len());
+    list.push(Edge::sentinel(MIN));
+    list.push(Edge::sentinel(MAX));
+    let add_line = |list: &mut EdgeList<'_>, a: Point, b: Point| {
         let mut e = Edge::new();
         if !e.set_line(a, b) {
             return;
         }
         let vertical = e.dx == 0 && e.kind == Kind::Line;
         if vertical && list.len() > 2 {
-            let last = list.len() - 1;
-            match combine_vertical(&e, &mut list[last]) {
-                Combine::Total => {
-                    list.pop();
-                }
+            let combined = match list.last_mut() {
+                Some(last) => combine_vertical(&e, last),
+                None => Combine::No,
+            };
+            match combined {
+                Combine::Total => list.pop(),
                 Combine::Partial => {}
                 Combine::No => list.push(e),
             }
@@ -475,7 +575,7 @@ pub(super) fn build_edges(path: &Path) -> Vec<Edge> {
             list.push(e);
         }
     };
-    let add_quad = |list: &mut Vec<Edge>, p: [Point; 3]| {
+    let add_quad = |list: &mut EdgeList<'_>, p: [Point; 3]| {
         let mut mono = [Point::ZERO; 5];
         let n = chop_quad_at_y_extrema(&p, &mut mono);
         for i in 0..=n {
@@ -485,7 +585,7 @@ pub(super) fn build_edges(path: &Path) -> Vec<Edge> {
             }
         }
     };
-    let add_cubic = |list: &mut Vec<Edge>, p: [Point; 4]| {
+    let add_cubic = |list: &mut EdgeList<'_>, p: [Point; 4]| {
         let mut mono = [Point::ZERO; 10];
         let n = chop_cubic_at_y_extrema(&p, &mut mono);
         for i in 0..=n {
@@ -502,7 +602,7 @@ pub(super) fn build_edges(path: &Path) -> Vec<Edge> {
         match verb {
             Verb::Move => {
                 if open {
-                    add_line(&mut list, last, start);
+                    add_line(list, last, start);
                 }
                 start = pts[i];
                 last = start;
@@ -510,19 +610,19 @@ pub(super) fn build_edges(path: &Path) -> Vec<Edge> {
                 open = false;
             }
             Verb::Line => {
-                add_line(&mut list, last, pts[i]);
+                add_line(list, last, pts[i]);
                 last = pts[i];
                 i += 1;
                 open = true;
             }
             Verb::Quad => {
-                add_quad(&mut list, [last, pts[i], pts[i + 1]]);
+                add_quad(list, [last, pts[i], pts[i + 1]]);
                 last = pts[i + 1];
                 i += 2;
                 open = true;
             }
             Verb::Cubic => {
-                add_cubic(&mut list, [last, pts[i], pts[i + 1], pts[i + 2]]);
+                add_cubic(list, [last, pts[i], pts[i + 1], pts[i + 2]]);
                 last = pts[i + 2];
                 i += 3;
                 open = true;
@@ -533,7 +633,7 @@ pub(super) fn build_edges(path: &Path) -> Vec<Edge> {
                 weight += 1;
                 if let Some(q) = AutoConicToQuads::compute(last, pts[i], pts[i + 1], w, 0.25) {
                     for k in 0..q.len as usize {
-                        add_quad(&mut list, [q.points[2 * k], q.points[2 * k + 1], q.points[2 * k + 2]]);
+                        add_quad(list, [q.points[2 * k], q.points[2 * k + 1], q.points[2 * k + 2]]);
                     }
                 }
                 last = pts[i + 1];
@@ -542,7 +642,7 @@ pub(super) fn build_edges(path: &Path) -> Vec<Edge> {
             }
             Verb::Close => {
                 if open {
-                    add_line(&mut list, last, start);
+                    add_line(list, last, start);
                 }
                 last = start;
                 open = false;
@@ -550,9 +650,8 @@ pub(super) fn build_edges(path: &Path) -> Vec<Edge> {
         }
     }
     if open {
-        add_line(&mut list, last, start);
+        add_line(list, last, start);
     }
-    list
 }
 
 pub(super) enum Combine {

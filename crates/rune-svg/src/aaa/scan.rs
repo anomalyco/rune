@@ -8,6 +8,9 @@ use crate::geom::{Fill, Format, Origin, Placement};
 const MAX_ROW_Y_EVENTS: usize = 64;
 /// Cap on backward active-edge crossing probes per pixel row to bound worst-case `O(n^2)` scans.
 const MAX_ROW_CROSSING_PROBES: usize = 4_096;
+/// Maximum scanline accumulator / subpixel coverage length kept inline on the stack before
+/// spilling to [`ScanScratch::row_accum`] / [`ScanScratch::row_cov`].
+pub(super) const STACK_ROW_ACCUM: usize = 256;
 
 pub(super) struct RenderPlan {
     pub(super) placement: Placement,
@@ -226,6 +229,9 @@ pub(super) fn rasterize_segments(
     let Some(padded_grid_w) = row_bytes.checked_add(x_pad * 2) else {
         return;
     };
+    let Some(accum_len) = padded_grid_w.checked_add(1) else {
+        return;
+    };
     let out_stride = pitch.unwrap_or(row_bytes).max(row_bytes);
     let x_scale = channels as f32;
     let x_pad_f = x_pad as f32;
@@ -237,10 +243,26 @@ pub(super) fn rasterize_segments(
     scan.bucket_heads.clear();
     scan.bucket_heads.resize(h, u32::MAX);
     scan.active.clear();
-    scan.row_accum.resize(padded_grid_w + 1, 0.0);
-    if subpixel {
-        scan.row_cov.resize(padded_grid_w, 0.0);
-    }
+    let mut accum_stack = [0.0f32; STACK_ROW_ACCUM];
+    let accum: &mut [f32] = if accum_len <= STACK_ROW_ACCUM {
+        &mut accum_stack[..accum_len]
+    } else {
+        if scan.row_accum.len() < accum_len {
+            scan.row_accum.resize(accum_len, 0.0);
+        }
+        &mut scan.row_accum[..accum_len]
+    };
+    let mut cov_stack = [0.0f32; STACK_ROW_ACCUM];
+    let row_cov: &mut [f32] = if !subpixel {
+        &mut []
+    } else if padded_grid_w <= STACK_ROW_ACCUM {
+        &mut cov_stack[..padded_grid_w]
+    } else {
+        if scan.row_cov.len() < padded_grid_w {
+            scan.row_cov.resize(padded_grid_w, 0.0);
+        }
+        &mut scan.row_cov[..padded_grid_w]
+    };
 
     for &[sx0, sy0, sx1, sy1] in segments {
         let x0 = (sx0 + plan.shift_x) * x_scale + x_pad_f;
@@ -311,7 +333,6 @@ pub(super) fn rasterize_segments(
         }
 
         if plan.cell_accumulation && !subpixel {
-            let accum = &mut scan.row_accum[..padded_grid_w + 1];
             accum.fill(0.0);
             for &idx in &scan.active {
                 let e = scan.edges[idx as usize];
@@ -415,7 +436,6 @@ pub(super) fn rasterize_segments(
             *last = row1_f;
         }
 
-        let accum = &mut scan.row_accum[..padded_grid_w + 1];
         accum.fill(0.0);
 
         for s in 0..scan.slab_ys.len().saturating_sub(1) {
@@ -485,14 +505,11 @@ pub(super) fn rasterize_segments(
             }
         } else {
             let mut cov = 0.0f32;
-            for (c, &delta) in scan.row_cov[..padded_grid_w]
-                .iter_mut()
-                .zip(&accum[..padded_grid_w])
-            {
+            for (c, &delta) in row_cov.iter_mut().zip(&accum[..padded_grid_w]) {
                 cov += delta;
                 *c = cov.clamp(0.0, 1.0);
             }
-            let raw = &scan.row_cov[..padded_grid_w];
+            let raw = &*row_cov;
             if plan.crisp_edges {
                 for (i, d) in dst.iter_mut().enumerate() {
                     let v = (raw[i]

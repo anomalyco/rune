@@ -16,6 +16,7 @@ use crate::path_stroke::{
     PathBuf, PathBuilder, PathStroker, Segment, Stroke, compute_resolution_scale,
 };
 
+use super::AaaFillScratch;
 use super::flatten::{BoundsAcc, flatten_commands, flatten_path_buf};
 use super::scan::{RenderPlan, ScanScratch, clear_surface, rasterize_segments};
 
@@ -83,6 +84,7 @@ pub struct Scratch {
     segments: Vec<[f32; 4]>,
     aux_segments: Vec<[f32; 4]>,
     scan: ScanScratch,
+    pub(super) aaa_fill: AaaFillScratch,
     aux_mask: Vec<u8>,
     builder: PathBuilder,
     path: PathBuf,
@@ -103,6 +105,7 @@ impl Scratch {
         self.segments.clear();
         self.aux_segments.clear();
         self.scan.clear();
+        self.aaa_fill.clear();
         self.aux_mask.clear();
         self.builder.clear();
         self.path.clear();
@@ -129,6 +132,7 @@ impl Scratch {
                     .saturating_mul(std::mem::size_of::<[f32; 4]>()),
             )
             .saturating_add(self.scan.heap_bytes())
+            .saturating_add(self.aaa_fill.heap_bytes())
             .saturating_add(self.aux_mask.capacity())
             .saturating_add(self.builder.heap_bytes())
             .saturating_add(self.path.heap_bytes())
@@ -639,11 +643,6 @@ fn build_stroked(
     }
 
     let use_dashed = if !dashes.is_empty() {
-        scratch.dash_intervals.clear();
-        scratch.dash_intervals.extend_from_slice(dashes);
-        if scratch.dash_intervals.len() % 2 == 1 {
-            scratch.dash_intervals.extend_from_within(..);
-        }
         let mut budget = 65_536usize;
         if measure_contours(
             &scratch.path,
@@ -653,9 +652,17 @@ fn build_stroked(
         )
         .is_some()
         {
+            let intervals = if dashes.len() % 2 == 0 {
+                dashes
+            } else {
+                scratch.dash_intervals.clear();
+                scratch.dash_intervals.extend_from_slice(dashes);
+                scratch.dash_intervals.extend_from_within(..);
+                &scratch.dash_intervals
+            };
             match emit_dashed(
                 &mut scratch.dash_scratch,
-                &scratch.dash_intervals,
+                intervals,
                 dash_offset,
                 65_536,
                 &mut scratch.dashed,
@@ -698,12 +705,14 @@ fn execute_plan(
         else {
             return;
         };
-        scratch.aux_mask.resize(aux_len, 0);
+        if scratch.aux_mask.len() < aux_len {
+            scratch.aux_mask.resize(aux_len, 0);
+        }
         rasterize_segments(
             &scratch.aux_segments,
             plan,
             &mut scratch.scan,
-            &mut scratch.aux_mask,
+            &mut scratch.aux_mask[..aux_len],
             None,
         );
         let stride = pitch.unwrap_or(row_bytes).max(row_bytes);

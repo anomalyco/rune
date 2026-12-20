@@ -159,6 +159,18 @@ impl PathBuf {
         self.bounds = Rect::default();
     }
 
+    /// Copies geometry and bounds from `src` while reusing this buffer's backing capacities.
+    #[cfg(any(feature = "svg", test))]
+    pub(crate) fn copy_from(&mut self, src: &Self) {
+        self.verbs.clear();
+        self.verbs.extend_from_slice(&src.verbs);
+        self.points.clear();
+        self.points.extend_from_slice(&src.points);
+        self.weights.clear();
+        self.weights.extend_from_slice(&src.weights);
+        self.bounds = src.bounds;
+    }
+
     /// Total heap bytes currently retained by this path buffer.
     pub fn heap_bytes(&self) -> usize {
         self.verbs

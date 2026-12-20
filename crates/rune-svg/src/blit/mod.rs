@@ -19,6 +19,7 @@ pub(super) mod exec {
     use crate::aaa::Scratch;
 use crate::geom::Transform;
 
+    use crate::blit::gradient::GradientLut;
     use crate::blit::layer::{apply_rect_clip, compute_layer_rect, draw_image};
     use crate::blit::mask::{apply_clip_plan, apply_rendered_mask};
     use crate::blit::paint::{composite_pattern_mask, run_fill_or_spawn, run_stroke_or_spawn};
@@ -30,7 +31,7 @@ use crate::geom::Transform;
     use crate::filter::{FilterExecState, FilterStep};
     use crate::limits::{CompileBudget, SvgError};
     use crate::path_stroke::dash::DashScratch;
-    use crate::path_stroke::{PathBuf, PathStroker};
+    use crate::path_stroke::{PathBuf, PathBuilder, PathStroker};
 
     pub(super) struct LayerFrame<'a> {
         pub(super) pixmap: Pixmap,
@@ -100,9 +101,13 @@ use crate::geom::Transform;
         pub(super) scratch: Scratch,
         pub(super) stroker: PathStroker,
         pub(super) dash_scratch: DashScratch,
+        pub(super) dash_intervals: Vec<f32>,
         pub(super) mask_buf: Vec<u8>,
+        pub(super) dev_path: PathBuf,
+        pub(super) path_builder: PathBuilder,
         pub(super) stroke_out: PathBuf,
         pub(super) dashed_out: PathBuf,
+        pub(super) grad_lut: Option<Box<GradientLut>>,
     }
 
     impl ScratchPools {
@@ -111,9 +116,13 @@ use crate::geom::Transform;
                 scratch: Scratch::new(),
                 stroker: PathStroker::new(),
                 dash_scratch: DashScratch::default(),
+                dash_intervals: Vec::new(),
                 mask_buf: Vec::new(),
+                dev_path: PathBuf::new(),
+                path_builder: PathBuilder::new(),
                 stroke_out: PathBuf::new(),
                 dashed_out: PathBuf::new(),
+                grad_lut: None,
             }
         }
     }
@@ -341,6 +350,8 @@ use crate::geom::Transform;
                             concat_tf(frame.layer_tf, rtf),
                             &mut pools.scratch,
                             &mut pools.mask_buf,
+                            &mut pools.path_builder,
+                            &mut pools.dev_path,
                         );
                     }
                     // Spec order (SVG 1.1 / Filter Effects): Filter -> ClipPath -> Mask -> Composite!
@@ -584,7 +595,15 @@ use crate::geom::Transform;
 
         // 2. ClipPath stage.
         if let Some(clip_plan) = pop.clip.take() {
-            apply_clip_plan(&mut pop.pm, clip_plan, pop.layer_tf, &mut pools.scratch, budget)?;
+            apply_clip_plan(
+                &mut pop.pm,
+                clip_plan,
+                pop.layer_tf,
+                &mut pools.scratch,
+                &mut pools.dev_path,
+                &mut pools.mask_buf,
+                budget,
+            )?;
         }
 
         // 3. Mask stage (iteratively spawns child RenderSession per mask level).
@@ -644,5 +663,7 @@ use crate::geom::Transform;
 #[cfg(feature = "svg")]
 pub(crate) use exec::render_compiled;
 
+#[cfg(all(test, feature = "svg"))]
+mod scratch_tests;
 #[cfg(all(test, feature = "svg"))]
 mod tests;
