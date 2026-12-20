@@ -33,6 +33,9 @@ use crate::types::{
     TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
 };
 
+#[path = "framebuffer_cache.rs"]
+pub(crate) mod framebuffer_cache;
+
 /// Tracked layout, stage, and access mask for one `(mip, layer)` image subresource (P1-1, P1-2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageAccessState {
@@ -116,6 +119,7 @@ pub struct VulkanDeviceShared {
     pub(crate) submit_lock: Mutex<()>,
     pub(crate) allocator: VulkanAllocator,
     pub(crate) render_pass_cache: Mutex<FxHashMap<RenderPassKey, vk::RenderPass>>,
+    pub(crate) framebuffers: framebuffer_cache::FramebufferCache,
     pub(crate) command_pools: CommandPoolRecycler,
     pub(crate) encoder_scratch: EncoderScratchPool,
     pub(crate) descriptor_arena: DescriptorArena,
@@ -175,9 +179,10 @@ impl Drop for VulkanDeviceShared {
         self.upload_ring.destroy_all(&self.raw, &self.allocator);
         self.descriptor_arena.destroy_all(&self.raw);
         self.command_pools.destroy_all(&self.raw);
+        self.framebuffers.destroy_all(&self.raw);
         let rps: Vec<vk::RenderPass> = lock_unpoison(&self.render_pass_cache).drain().map(|(_, rp)| rp).collect();
         for rp in rps {
-            // SAFETY: all pipelines and command pools are already destroyed.
+            // SAFETY: all pipelines, framebuffers, and command pools are already destroyed.
             unsafe { self.raw.destroy_render_pass(rp) };
         }
         self.allocator.destroy_all(&self.raw);
@@ -368,6 +373,7 @@ impl VulkanDevice {
             submit_lock: Mutex::new(()),
             allocator,
             render_pass_cache: Mutex::new(FxHashMap::default()),
+            framebuffers: framebuffer_cache::FramebufferCache::new(),
             command_pools: CommandPoolRecycler::default(),
             encoder_scratch: EncoderScratchPool::default(),
             descriptor_arena: DescriptorArena::new(),

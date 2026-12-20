@@ -428,9 +428,12 @@ pub(crate) fn binding_type_to_vk(ty: &BindingType) -> (vk::DescriptorType, bool)
         BindingType::StorageTexture { .. } => (vk::DescriptorType::STORAGE_IMAGE, false),
     }
 }
+static NEXT_VIEW_ID: AtomicU64 = AtomicU64::new(1);
+
 pub(crate) struct VulkanTextureViewInner {
     pub(crate) shared: Arc<VulkanDeviceShared>,
     pub(crate) raw: vk::ImageView,
+    pub(crate) view_id: u64,
     pub(crate) texture: Option<Arc<VulkanTextureInner>>,
     pub(crate) format: TextureFormat,
     pub(crate) usage: TextureUsages,
@@ -445,6 +448,11 @@ pub(crate) struct VulkanTextureViewInner {
 }
 
 impl VulkanTextureViewInner {
+    #[inline]
+    pub(crate) fn next_view_id() -> u64 {
+        NEXT_VIEW_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
     pub(crate) fn mark_used(&self, serial: u64) {
         self.last_used_serial.fetch_max(serial, Ordering::AcqRel);
         if let Some(ref tex) = self.texture {
@@ -456,7 +464,14 @@ impl VulkanTextureViewInner {
 impl Drop for VulkanTextureViewInner {
     fn drop(&mut self) {
         let used = self.last_used_serial.load(Ordering::Acquire);
-        self.shared.sync.retire_at(&self.shared, used, RetainedObject::ImageView(self.raw));
+        if self.usage.contains(TextureUsages::RENDER_ATTACHMENT) {
+            // Enqueue and flush dependent framebuffers before retiring the `VkImageView`
+            // (only `RENDER_ATTACHMENT` views can enter `FramebufferCache`).
+            self.shared.framebuffers.remove_view(&self.shared, self.view_id);
+            self.shared.sync.retire_image_view_at(&self.shared, used, self.raw);
+        } else {
+            self.shared.sync.retire_at(&self.shared, used, RetainedObject::ImageView(self.raw));
+        }
     }
 }
 
@@ -467,6 +482,7 @@ pub struct VulkanTextureView {
 
 impl VulkanTextureView {
     #[must_use] pub fn raw(&self) -> vk::ImageView { self.inner.raw }
+    #[must_use] pub(crate) fn id(&self) -> u64 { self.inner.view_id }
     #[must_use] pub fn format(&self) -> TextureFormat { self.inner.format }
     #[must_use] pub(crate) fn usage(&self) -> TextureUsages { self.inner.usage }
     #[must_use] pub fn extent(&self) -> Extent3d { self.inner.extent }

@@ -12,7 +12,7 @@ use super::vk_ffi as vk;
 use super::{VulkanError, check_same_device, copy_check::{BufferSpan, CopyTextureMeta, PendingTransferBatch, build_buf_img_copy_checked}, lock_unpoison, query::validate, state_for_layout, validate_buffer_span};
 use super::buffer::{UploadRef, VulkanBuffer};
 use super::descriptors::VulkanTextureView;
-use super::device::{ImageAccessState, VulkanDeviceShared, VulkanTexture};
+use super::device::{ImageAccessState, VulkanDeviceShared, VulkanTexture, framebuffer_cache::FramebufferKey};
 use super::pipeline::{ColorAttachmentKey, DepthStencilAttachmentKey, PoolTrimEffect, PoolTrimEvent, PoolTrimState,
     RenderPassKey, get_or_create_render_pass, load_op_code, store_op_code};
 use super::swapchain::VulkanSurfaceTexture;
@@ -35,7 +35,6 @@ pub struct VulkanCommandPool {
     pub(crate) free: Vec<vk::CommandBuffer>,
     pub(crate) discarded: Vec<vk::CommandBuffer>,
     pub(crate) submitted: Vec<vk::CommandBuffer>,
-    pub(crate) framebuffers: Vec<vk::Framebuffer>,
     pub(crate) pool_trim: PoolTrimState,
     pub(crate) current_submission_commands: u32,
 }
@@ -45,7 +44,7 @@ impl VulkanCommandPool {
         let info = vk::CommandPoolCreateInfo { queue_family_index: family_index, flags: vk::CommandPoolCreateFlags::TRANSIENT, ..Default::default() };
         // SAFETY: `family_index` is the validated graphics queue family on `raw_device`.
         let raw = unsafe { raw_device.create_command_pool(&info) }.map_err(|e| VulkanError::from_vk("vkCreateCommandPool", e))?;
-        Ok(Self { raw, family_index, free: Vec::new(), discarded: Vec::new(), submitted: Vec::new(), framebuffers: Vec::new(), pool_trim: PoolTrimState::Calm, current_submission_commands: 0 })
+        Ok(Self { raw, family_index, free: Vec::new(), discarded: Vec::new(), submitted: Vec::new(), pool_trim: PoolTrimState::Calm, current_submission_commands: 0 })
     }
 
     pub(crate) fn allocate_one(&mut self, raw_device: &vk::Device) -> Result<vk::CommandBuffer, VulkanError> {
@@ -60,8 +59,6 @@ impl VulkanCommandPool {
 
     pub(crate) fn reset_after_completion(&mut self, raw_device: &vk::Device) {
         self.reset_after_completion_with(
-            // SAFETY: submission referencing `fb` has finished on the GPU.
-            |fb| unsafe { raw_device.destroy_framebuffer(fb) },
             // SAFETY: creates a replacement `TRANSIENT` pool on `raw_device`.
             |info| unsafe { raw_device.create_command_pool(info) },
             // SAFETY: all buffers from `pool` are idle.
@@ -77,14 +74,12 @@ impl VulkanCommandPool {
 
     pub(crate) fn reset_after_completion_with(
         &mut self,
-        mut destroy_fb: impl FnMut(vk::Framebuffer),
         create_pool: impl FnOnce(&vk::CommandPoolCreateInfo) -> vk::VkResult<vk::CommandPool>,
         destroy_pool: impl FnOnce(vk::CommandPool),
         free_bufs: impl FnOnce(vk::CommandPool, &[vk::CommandBuffer]),
         reset_pool: impl FnOnce(vk::CommandPool) -> vk::VkResult<()>,
         trim_pool: impl FnOnce(vk::CommandPool),
     ) {
-        for fb in self.framebuffers.drain(..) { destroy_fb(fb); }
         let commands = core::mem::take(&mut self.current_submission_commands);
         let trim_effect = self.pool_trim.step(PoolTrimEvent::Reset { commands });
         self.free.append(&mut self.discarded);
@@ -113,11 +108,7 @@ impl VulkanCommandPool {
         if should_reclaim { trim_pool(self.raw); }
     }
 
-    pub(crate) fn destroy(mut self, raw_device: &vk::Device) {
-        for fb in self.framebuffers.drain(..) {
-            // SAFETY: pool is idle or device is shutting down.
-            unsafe { raw_device.destroy_framebuffer(fb) };
-        }
+    pub(crate) fn destroy(self, raw_device: &vk::Device) {
         // SAFETY: destroys pool and frees all its buffers.
         unsafe { raw_device.destroy_command_pool(self.raw) };
     }
@@ -587,6 +578,7 @@ impl VulkanCommandEncoder {
         color_keys.reserve(desc.color_attachments.len());
         let view_cap = desc.color_attachments.len() + 1;
         let mut fb_views: SmallVec<vk::ImageView, INLINE_PASS> = SmallVec::with_capacity(view_cap);
+        let mut fb_view_ids: SmallVec<u64, INLINE_PASS> = SmallVec::with_capacity(view_cap);
         let mut clears: SmallVec<vk::ClearValue, INLINE_PASS> = SmallVec::with_capacity(view_cap);
         let mut staged_transitions: SmallBuf<validate::StagedViewTransition, INLINE_PASS> = SmallBuf::new();
         let mut staged_transient: SmallBuf<validate::StagedTransient, INLINE_PASS> = SmallBuf::new();
@@ -614,6 +606,7 @@ impl VulkanCommandEncoder {
                 final_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             }));
             fb_views.push(att.view.raw());
+            fb_view_ids.push(att.view.id());
             staged_views.push(att.view);
             let c = match att.ops.load { LoadOp::Clear(color) => color, _ => Color::TRANSPARENT };
             clears.push(vk::ClearValue { color: vk::ClearColorValue { float32: [c.r as f32, c.g as f32, c.b as f32, c.a as f32] } });
@@ -624,6 +617,7 @@ impl VulkanCommandEncoder {
                     validate::stage_transient_view(res, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageAspectFlags::empty(), vk::ImageAspectFlags::COLOR, &mut staged_transient);
                 }
                 fb_views.push(res.raw());
+                fb_view_ids.push(res.id());
                 staged_views.push(res);
                 clears.push(vk::ClearValue::default());
             }
@@ -646,6 +640,7 @@ impl VulkanCommandEncoder {
             let ds_full_clear = depth_stencil_clears_all_aspects(format, depth_load, stencil_load);
             validate::stage_view_transition(ds.view, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, loads_prior, ds_full_clear, &mut staged_transitions);
             fb_views.push(ds.view.raw());
+            fb_view_ids.push(ds.view.id());
             staged_views.push(ds.view);
             let depth = match ds.depth_ops.as_ref().map(|o| o.load) { Some(LoadOp::Clear(v)) => v, _ => 1.0 };
             let stencil = match ds.stencil_ops.as_ref().map(|o| o.load) { Some(LoadOp::Clear(v)) => v, _ => 0 };
@@ -670,11 +665,9 @@ impl VulkanCommandEncoder {
             scratch::clear_and_cap_vec(&mut s.pass_color_keys);
         }
         let render_pass = rp_res?;
-        let fb_info = vk::FramebufferCreateInfo { render_pass, attachment_count: fb_views.len() as u32, p_attachments: fb_views.as_ptr(), width, height, layers: 1, ..Default::default() };
-        // SAFETY: `render_pass` and `fb_views` are verified on `self.shared.raw`.
-        let framebuffer = unsafe { self.shared.raw.create_framebuffer(&fb_info) }
-            .map_err(|e| VulkanError::from_vk("vkCreateFramebuffer", e))?;
-        if let Some(pool) = self.pool.as_mut() { pool.framebuffers.push(framebuffer); }
+        let fb_key = FramebufferKey { render_pass, width, height, layers: 1, views: fb_view_ids };
+        let framebuffer = self.shared.framebuffers.get_or_create(&self.shared, fb_key, &fb_views)?;
+        let fb_raw = framebuffer.raw();
 
         self.flush_pending_transfer_barrier();
         before_begin(self)?;
@@ -683,9 +676,10 @@ impl VulkanCommandEncoder {
             if tex.post_write_shader_layout().is_some() { self.pending_post_pass_transitions.push((tex, bm, mc, bl, lc)); }
         }
         for st in &staged_transient { self.record_transient_attachment(st); }
+        self.uses.framebuffers.push(framebuffer);
         self.uses.views.extend(staged_views.into_iter().cloned());
         self.pass_binds.reset();
-        let begin = vk::RenderPassBeginInfo { render_pass, framebuffer, render_area: sc, clear_value_count: clears.len() as u32, p_clear_values: clears.as_ptr(), ..Default::default() };
+        let begin = vk::RenderPassBeginInfo { render_pass, framebuffer: fb_raw, render_area: sc, clear_value_count: clears.len() as u32, p_clear_values: clears.as_ptr(), ..Default::default() };
         // SAFETY: `self.active` is recording outside a render pass; `framebuffer` outlives submit.
         unsafe {
             self.shared.raw.cmd_begin_render_pass(self.active, &begin, vk::SubpassContents::INLINE);
