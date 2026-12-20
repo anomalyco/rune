@@ -383,13 +383,13 @@ impl El {
         /// let snapped = el().key("label").frame_motion(Anim::INSTANT);
         /// # let _ = (eased, snapped);
         /// ```
-        [cold(frame_motion)] frame_motion(anim: impl Into<Anim>) => Some(Box::new(anim.into()));
+        [el(e)] frame_motion(anim: impl Into<Anim>) => { e.cold.set_frame_motion(anim.into()); };
         /// Override the curve this element's own opacity changes on, with an optional delay
         /// ([`AnimExt::delay`](crate::AnimExt::delay)). The first paint and explicit
         /// instant/settle transactions still land immediately. A new element's entrance runs on
         /// its [`transition`](Self::transition) and multiplies this opacity; hold all of it with
         /// [`enter_delay`](Self::enter_delay).
-        [cold(opacity_motion)] opacity_motion(anim: impl Into<Anim>) => { rune_core::render_used::mark_layer_isolation(); Some(Box::new(anim.into())) };
+        [el(e)] opacity_motion(anim: impl Into<Anim>) => { rune_core::render_used::mark_layer_isolation(); e.cold.set_opacity_motion(anim.into()); };
         /// When this element travels, its leading edge moves on `lead` and its trailing edge on `trail`
         /// (width leads).
         [cold(lead)] lead(lead: Spring, trail: Spring) => Some((lead, trail));

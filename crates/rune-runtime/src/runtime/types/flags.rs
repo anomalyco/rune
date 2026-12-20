@@ -3,7 +3,7 @@
 //! Packs single-byte booleans and tiny enums into one `u32` so `Node` stays packed at
 //! 160 bytes without extra heap indirection.
 
-use rune_motion::Transition;
+use rune_motion::{Anim, Transition};
 
 use super::RowLayout;
 use crate::OptionAsAlt;
@@ -177,10 +177,10 @@ impl NodeFlags {
     }
 }
 
-/// Bit-packed layout-axis metadata (bits `0..=1`) and inline zero-argument [`Transition`] preset
-/// tag (bits `2..=3`) captured at flatten time so retired nodes never dereference unmounted Taffy
-/// slots and common preset transitions (`none`, `identity`, `opacity`) allocate `0 B` of
-/// `NodeExtra` / `NodeCold` / `Box<Transition>`.
+/// Bit-packed layout-axis metadata (bits `0..=1`), inline zero-argument [`Transition`] preset tag
+/// (bits `2..=3`), and inline [`Anim::INSTANT`] `frame_motion` / `opacity_motion` flags (bits
+/// `4..=5`) captured at flatten time so retired nodes never dereference unmounted Taffy slots and
+/// common presets allocate `0 B` of `NodeExtra` / `NodeCold` / `NodeRare`.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 #[doc(hidden)] pub struct NodeLayoutFlags(u8);
 
@@ -193,6 +193,10 @@ impl NodeLayoutFlags {
     #[doc(hidden)] pub const TRANSITION_NONE: u8 = 1;
     #[doc(hidden)] pub const TRANSITION_IDENTITY: u8 = 2;
     #[doc(hidden)] pub const TRANSITION_OPACITY: u8 = 3;
+    #[doc(hidden)] pub const INSTANT_FRAME_MOTION: u8 = 1 << 4;
+    #[doc(hidden)] pub const INSTANT_OPACITY_MOTION: u8 = 1 << 5;
+    const INLINE_MOTION_MASK: u8 = Self::INSTANT_FRAME_MOTION | Self::INSTANT_OPACITY_MOTION;
+    const INLINE_COLD_MASK: u8 = Self::TRANSITION_MASK | Self::INLINE_MOTION_MASK;
 
     #[inline(always)]
     #[doc(hidden)] pub fn from_style(style: &rune_layout::CompactStyle) -> Self {
@@ -262,6 +266,69 @@ impl NodeLayoutFlags {
             Self::TRANSITION_OPACITY => Some(Transition::opacity()),
             _ => None,
         }
+    }
+
+    /// Returns `true` when `a` is bit-identical to [`Anim::INSTANT`] and can be stored inline.
+    #[inline]
+    #[doc(hidden)] pub const fn is_inline_instant_anim(a: &Anim) -> bool {
+        crate::el::ElColdSlot::anim_eq_instant_bits(a)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn with_inline_motion(self, instant_frame: bool, instant_opacity: bool) -> Self {
+        let bits = if instant_frame { Self::INSTANT_FRAME_MOTION } else { 0 }
+            | if instant_opacity { Self::INSTANT_OPACITY_MOTION } else { 0 };
+        Self((self.0 & !Self::INLINE_MOTION_MASK) | bits)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn with_inline_cold_bits(self, bits: u8) -> Self {
+        Self((self.0 & !Self::INLINE_COLD_MASK) | (bits & Self::INLINE_COLD_MASK))
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn without_inline_cold(self) -> Self {
+        Self(self.0 & !Self::INLINE_COLD_MASK)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn inline_cold_bits(self) -> u8 {
+        self.0 & Self::INLINE_COLD_MASK
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn has_inline_cold(self) -> bool {
+        (self.0 & Self::INLINE_COLD_MASK) != 0
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn has_inline_frame_motion(self) -> bool {
+        (self.0 & Self::INSTANT_FRAME_MOTION) != 0
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn has_inline_opacity_motion(self) -> bool {
+        (self.0 & Self::INSTANT_OPACITY_MOTION) != 0
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn inline_frame_motion(self) -> Option<Anim> {
+        if self.has_inline_frame_motion() { Some(Anim::INSTANT) } else { None }
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn inline_opacity_motion(self) -> Option<Anim> {
+        if self.has_inline_opacity_motion() { Some(Anim::INSTANT) } else { None }
+    }
+
+    /// Whether `self` carries no inline transition and its inline instant motion bits exactly
+    /// match a plain or cached instant-motion-only [`crate::el::ElColdSlot`].
+    #[inline(always)]
+    #[doc(hidden)] pub fn plain_motion_matches(self, cold: &crate::el::ElColdSlot) -> bool {
+        !self.has_inline_transition()
+            && cold.plain_instant_motion().is_some_and(|(frame, opacity)| {
+                self.has_inline_frame_motion() == frame && self.has_inline_opacity_motion() == opacity
+            })
     }
 }
 

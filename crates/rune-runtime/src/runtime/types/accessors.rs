@@ -251,7 +251,7 @@ impl Node {
             hover_within_idx: NodeTables::NO_HOVER_WITHIN,
             motion_idx: if old.motion_idx == NodeTables::OVERFLOW { NodeTables::DEFAULT_MOTION } else { old.motion_idx },
             geom_flags: old.geom_flags,
-            layout_flags: old.layout_flags.without_transition(),
+            layout_flags: old.layout_flags.without_inline_cold(),
             lang_idx: NodeTables::NO_LANG,
         }
     }
@@ -279,6 +279,55 @@ impl Node {
         self.layout_flags
             .inline_transition()
             .or_else(|| self.cold.get().and_then(|c| c.transition.as_deref().copied()))
+    }
+
+    /// Whether this node carries any inline transition preset or instant motion flag in
+    /// `layout_flags`.
+    #[inline(always)]
+    #[doc(hidden)] pub const fn has_inline_cold(&self) -> bool {
+        self.layout_flags.has_inline_cold()
+    }
+
+    /// Whether this node carries [`Anim::INSTANT`] `El::frame_motion` inline in `layout_flags`.
+    #[inline(always)]
+    #[doc(hidden)] pub const fn has_inline_frame_motion(&self) -> bool {
+        self.layout_flags.has_inline_frame_motion()
+    }
+
+    /// Whether this node carries [`Anim::INSTANT`] `El::opacity_motion` inline in `layout_flags`.
+    #[inline(always)]
+    #[doc(hidden)] pub const fn has_inline_opacity_motion(&self) -> bool {
+        self.layout_flags.has_inline_opacity_motion()
+    }
+
+    /// Explicit `El::frame_motion` attached to this node: reads the inline instant bit first,
+    /// falling back to `NodeRare::frame_motion` for non-instant curves.
+    #[inline(always)]
+    #[doc(hidden)] pub fn frame_motion(&self) -> Option<Anim> {
+        if self.layout_flags.has_inline_frame_motion() {
+            debug_assert!(
+                self.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.frame_motion.is_none()),
+                "Node::frame_motion cannot be both inline-instant and boxed in NodeRare",
+            );
+            Some(Anim::INSTANT)
+        } else {
+            self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.frame_motion.as_deref().copied())
+        }
+    }
+
+    /// Explicit `El::opacity_motion` attached to this node: reads the inline instant bit first,
+    /// falling back to `NodeRare::opacity_motion` for non-instant curves.
+    #[inline(always)]
+    #[doc(hidden)] pub fn opacity_motion(&self) -> Option<Anim> {
+        if self.layout_flags.has_inline_opacity_motion() {
+            debug_assert!(
+                self.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.opacity_motion.is_none()),
+                "Node::opacity_motion cannot be both inline-instant and boxed in NodeRare",
+            );
+            Some(Anim::INSTANT)
+        } else {
+            self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.opacity_motion.as_deref().copied())
+        }
     }
 
     /// Its hover track's curves: its own explicit `El::hover_motion`, else the inherited

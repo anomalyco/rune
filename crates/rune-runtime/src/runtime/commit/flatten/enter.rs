@@ -36,7 +36,7 @@ pub(super) struct NodeHeader {
     pub(super) selection_off: bool,
     pub(super) in_secure: bool,
     pub(super) lang_idx: u8,
-    pub(super) transition_tag: u8,
+    pub(super) inline_cold_bits: u8,
     pub(super) freeze_while_selected: bool,
     pub(super) inherited_whole_rows: bool,
     pub(super) pin: crate::el::Pin,
@@ -231,12 +231,18 @@ pub(super) fn enter_node_prefix(
     let instant_entrances = el_ref.cold.instant_entrances
         || portal_meta.is_some_and(crate::el::PortalMeta::owner_instant_entrances)
         || parent.is_some_and(|p| t.nodes[p].instant_entrances());
-    let transition_tag = el_ref
-        .cold
-        .get()
-        .and_then(|c| c.rare.get())
-        .and_then(|r| r.transition.as_deref())
-        .map_or(types::NodeLayoutFlags::TRANSITION_COLD, types::NodeLayoutFlags::encode_transition);
+    let inline_cold_bits = el_ref.cold.rare_get().map_or(0, |r| {
+        let mut flags = types::NodeLayoutFlags::default();
+        if let Some(tr) = r.transition.as_deref() {
+            flags = flags.with_transition_tag(types::NodeLayoutFlags::encode_transition(tr));
+        }
+        flags
+            .with_inline_motion(
+                r.frame_motion.as_deref().is_some_and(types::NodeLayoutFlags::is_inline_instant_anim),
+                r.opacity_motion.as_deref().is_some_and(types::NodeLayoutFlags::is_inline_instant_anim),
+            )
+            .inline_cold_bits()
+    });
     let trace_namespace = el_ref
         .cold
         .trace_namespace
@@ -334,7 +340,7 @@ pub(super) fn enter_node_prefix(
             selection_off,
             in_secure,
             lang_idx,
-            transition_tag,
+            inline_cold_bits,
             freeze_while_selected,
             inherited_whole_rows,
             pin,
@@ -393,7 +399,7 @@ pub(super) fn push_flattened_node(push: PushNode, t: &mut FlattenTarget<'_, '_>)
         selection_off,
         in_secure,
         lang_idx,
-        transition_tag,
+        inline_cold_bits,
         freeze_while_selected,
         inherited_whole_rows,
         pin,
@@ -402,7 +408,7 @@ pub(super) fn push_flattened_node(push: PushNode, t: &mut FlattenTarget<'_, '_>)
     let in_flow = !matches!(style.position(), Position::Absolute | Position::Fixed)
         && style.display() != Display::None;
     let in_whole_rows = inherited_whole_rows || style.whole_rows_column();
-    let layout_flags = types::NodeLayoutFlags::from_style(&style).with_transition_tag(transition_tag);
+    let layout_flags = types::NodeLayoutFlags::from_style(&style).with_inline_cold_bits(inline_cold_bits);
     let mut node_flags = types::NodeFlags::default();
     node_flags.set_in_row(in_row);
     node_flags.set(types::NodeFlags::WIDTH_LEADS, width_leads);
@@ -438,6 +444,16 @@ pub(super) fn push_flattened_node(push: PushNode, t: &mut FlattenTarget<'_, '_>)
         freeze_while_selected,
     );
     node_flags.set(types::NodeFlags::IN_SECURE, in_secure);
+    debug_assert!(
+        !layout_flags.has_inline_frame_motion()
+            || cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.frame_motion.is_none()),
+        "flattened Node must not store instant frame_motion in both layout_flags and NodeRare",
+    );
+    debug_assert!(
+        !layout_flags.has_inline_opacity_motion()
+            || cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.opacity_motion.is_none()),
+        "flattened Node must not store instant opacity_motion in both layout_flags and NodeRare",
+    );
     types::reserve_quarter_octave(t.nodes, 1);
     t.nodes.push(Node {
         id,

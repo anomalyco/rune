@@ -388,7 +388,7 @@ fn plan_hold_layout_collapses(
             LayoutAnim::INSTANT
         } else {
             let sib = hi.or(lo).map(|s| &nodes[s.new_idx]);
-            if let Some(&anim) = sib.and_then(|s| s.frame_motion.as_deref()) {
+            if let Some(anim) = sib.and_then(Node::frame_motion) {
                 LayoutAnim::new(anim)
             } else {
                 let anim_l = tx.motion.map_or_else(
