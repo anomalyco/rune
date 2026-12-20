@@ -13,7 +13,7 @@ use super::parity_tests::{
 };
 use super::shape::{Direction, ShapeBuffer, ShapePlan};
 use super::shaper::{ShapeOptions, ShaperData, ShaperInstance, TableView};
-use crate::be::{F2Dot14, GlyphId, tags};
+use crate::be::{F2Dot14, GlyphId, round_f32_to_i32, tags};
 use crate::sfnt::FontRef;
 
 const INTER_REGULAR: &[u8] = include_bytes!("../../../rune-text-fonts/assets/Inter-Regular.ttf");
@@ -402,7 +402,10 @@ fn real_font_fast_path_parity_and_lut_sizes() {
                 );
             }
 
-            // Default (empty) ShaperData must fail closed and match cached shaping.
+            // `ShaperData::default()` fails closed on `ascii_cmap` (falling back to `font.cmap()`
+            // instead of `.notdef`), while intentionally omitting optional `GDEF`/`GSUB`/`GPOS`/
+            // `HVAR`/`kern` ranges. Check `glyph_infos` parity against `dflt_data` and full
+            // `glyph_positions` parity against uncached `tables = None`.
             let mut ub_a = UnicodeBuffer::new();
             ub_a.set_direction(dir);
             ub_a.set_script(tags::LATN);
@@ -414,8 +417,43 @@ fn real_font_fast_path_parity_and_lut_sizes() {
                 .instance(inst)
                 .build()
                 .shape(ub_b, ShapeOptions::new().plan(Some(&plan_fast)));
-            assert_eq!(gb_a.glyph_infos(), gb_b.glyph_infos(), "{name} default ShaperData");
-            assert_eq!(gb_a.glyph_positions(), gb_b.glyph_positions(), "{name} default ShaperData");
+            assert!(
+                gb_a.glyph_infos().iter().all(|g| g.glyph_id != 0),
+                "{name} {dir:?}: expected non-notdef ASCII glyphs"
+            );
+            assert_eq!(gb_a.glyph_infos(), gb_b.glyph_infos(), "{name} default ShaperData infos");
+            assert_eq!(
+                gb_b.glyph_positions().len(),
+                gb_a.glyph_positions().len(),
+                "{name} default ShaperData positions len"
+            );
+            let chars: Vec<(char, u32)> =
+                "AV To Wa".char_indices().map(|(i, c)| (c, i as u32)).collect();
+            let mut uncached = ShapeBuffer::new();
+            plan_fast
+                .shape_unicode_into(
+                    font, None, coords, &chars, BufferClusterLevel::MonotoneGraphemes, &[], &[],
+                    &[], None, &mut uncached,
+                )
+                .unwrap();
+            let want_pos: Vec<(i32, i32, i32, i32)> = uncached
+                .raw_slots()
+                .iter()
+                .map(|g| {
+                    (
+                        round_f32_to_i32(g.x_advance),
+                        round_f32_to_i32(g.y_advance),
+                        round_f32_to_i32(g.x_offset),
+                        round_f32_to_i32(g.y_offset),
+                    )
+                })
+                .collect();
+            let got_pos: Vec<(i32, i32, i32, i32)> = gb_a
+                .glyph_positions()
+                .iter()
+                .map(|p| (p.x_advance, p.y_advance, p.x_offset, p.y_offset))
+                .collect();
+            assert_eq!(got_pos, want_pos, "{name} {dir:?}: uncached positions parity");
         }
 
         if name == "inter" {
