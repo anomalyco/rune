@@ -163,7 +163,7 @@ impl HalfEnv<'_, '_, '_> {
         let slice: &[(&str, bool)] = match self {
             Self::Slice(s) => s,
             Self::Lazy { ctx, tgt, resolved } => {
-                if !ctx.const_visiting.is_empty() || !ctx.locals.contains_key(name) {
+                if !ctx.const_visiting.is_empty() {
                     return None;
                 }
                 resolved
