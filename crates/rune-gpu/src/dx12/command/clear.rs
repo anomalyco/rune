@@ -5,8 +5,8 @@
 use std::ops::Range;
 
 use crate::dx12::upload::{
-    Dx12Buffer, Dx12Texture, Dx12TextureView, copy_prepared_zero_subresource,
-    prepare_zero_texture_subresource, zero_texture_aspects,
+    Dx12Buffer, Dx12Texture, Dx12TextureView, acquire_zero_buffer, copy_prepared_zero_subresource,
+    copy_zero_buffer_range, prepare_zero_texture_subresource, zero_texture_aspects,
 };
 use crate::dx12::{Dx12Error, map_texture_format, map_texture_format_srv};
 use crate::types;
@@ -611,13 +611,19 @@ impl Dx12CommandEncoder {
         }
     }
 
-    /// Zero-fills a subrange of `buffer` via the device upload ring.
+    /// Zero-fills a subrange of `buffer` via chunked copies from the shared `256 KiB` `DEFAULT`
+    /// zero buffer.
     pub fn clear_buffer(
         &mut self,
         buffer: &Dx12Buffer,
         offset: u64,
         size: Option<u64>,
     ) -> Result<(), Dx12Error> {
+        if buffer.heap_type == D3D12_HEAP_TYPE_UPLOAD {
+            return Err(Dx12Error::InvalidArgument(
+                "clear_buffer destination cannot reside on an UPLOAD heap".into(),
+            ));
+        }
         let len = size.unwrap_or_else(|| buffer.size().saturating_sub(offset));
         if len == 0 {
             return Ok(());
@@ -628,24 +634,13 @@ impl Dx12CommandEncoder {
         if end > buffer.size() {
             return Err(Dx12Error::InvalidArgument("clear_buffer range out of bounds".into()));
         }
-        let mut slice = self
-            .device
-            .sync
-            .upload_ring
-            .alloc_upload_slice(&self.device.raw, len, 4)?;
-        slice.as_mut_slice().fill(0);
-        let src_res = slice.upload_ref.resource.clone();
-        let src_offset = slice.upload_ref.offset;
-        // Retain `slice` (keeping its upload slab lease pinned) until GPU fence completion.
-        self.retained_mut().upload_slices.push(slice);
+        let zero = acquire_zero_buffer(&self.device.raw, &self.device.sync.upload_ring)?;
         self.queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST);
-        self.retained_mut().buffers.push(buffer.clone());
-        let list = self.ensure_list()?;
-        // SAFETY: validated zero-filled upload slice retained through submit completion.
-        unsafe {
-            list.CopyBufferRegion(&buffer.resource, offset, &src_res, src_offset, len);
-        }
-        self.stats.commands += 1;
+        let _ = self.ensure_list()?;
+        let list = self.list.as_deref().expect("list opened before buffer zero");
+        let retained = &mut self.scratch.as_deref_mut().expect("scratch live before finish").retained;
+        let count = copy_zero_buffer_range(list, buffer, offset, len, zero, retained);
+        self.stats.commands = self.stats.commands.saturating_add(count);
         Ok(())
     }
 
