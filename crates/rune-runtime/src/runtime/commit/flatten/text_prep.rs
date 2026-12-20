@@ -206,13 +206,13 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
         }
         return text_measure_key(Some(&**t), None, scale);
     }
+    if input.is_none() && t.flags.has_sealed_isolates() && (in_secure || t.redacted) {
+        t.strip_sealed_isolates();
+    }
     if in_secure && !t.redacted {
         // Inherited `.secure()` container descendants keep their visual text on screen while
         // setting `redacted = true` so layout, elision, shape keys, and raster caches stay
         // isolated (`Keep::Secret`) and external measurers are bypassed.
-        if input.is_none() && t.flags.has_sealed_isolates() {
-            t.strip_sealed_isolates();
-        }
         t.redacted = true;
         t.clear_shape();
         if let Some(inp) = input {
@@ -521,5 +521,36 @@ mod tests {
         assert!(sf.cold.get().is_none_or(|c| c.isolates.is_none()));
         assert!(!ss.flags.has_sealed_isolates());
         assert_eq!(cached.content, "run \u{2066}npm\u{2069} now");
+
+        // Bug #2: post-seal `.text_case(Uppercase)` inside `.secure()` matches unmemoized.
+        let (hi_built, _) =
+            crate::memo::Built::new(crate::text("hi").isolate(0..2, crate::Direction::Ltr), 1.0, false, None);
+        let mut cased_memo = hi_built.placeholder(None).text_case(crate::TextCase::Uppercase).text.take();
+        let mut cased_raw =
+            crate::text("hi").isolate(0..2, crate::Direction::Ltr).text_case(crate::TextCase::Uppercase).text.take();
+        prepare_text(&mut cased_memo, None, None, 1.0, None, None, true, false);
+        prepare_text(&mut cased_raw, None, None, 1.0, None, None, true, false);
+        let cm = cased_memo.as_deref().unwrap();
+        let cr = cased_raw.as_deref().unwrap();
+        assert_eq!(cm.content, "hi");
+        assert_eq!(cm.content, cr.content);
+        assert_eq!(cm.case(), None);
+        assert!(!cm.flags.has_sealed_isolates());
+        assert_eq!(hi_built.root.text.as_deref().unwrap().content, "\u{2066}hi\u{2069}");
+
+        // Bug #3: post-seal `.secure().revealed(true)` matches unmemoized and direct `redacted = true` strips.
+        let mut rev_memo = hi_built.placeholder(None).secure().revealed(true).text.take();
+        let mut rev_raw = crate::text("hi").isolate(0..2, crate::Direction::Ltr).secure().revealed(true).text.take();
+        prepare_text(&mut rev_memo, None, None, 1.0, None, None, false, false);
+        prepare_text(&mut rev_raw, None, None, 1.0, None, None, false, false);
+        assert_eq!(rev_memo.as_deref().unwrap().content, rev_raw.as_deref().unwrap().content);
+        assert!(!rev_memo.as_deref().unwrap().flags.has_sealed_isolates());
+
+        let mut direct_red = hi_built.placeholder(None).text.take();
+        direct_red.as_mut().unwrap().redacted = true;
+        direct_red.as_mut().unwrap().cold.secure_revealed = true;
+        prepare_text(&mut direct_red, None, None, 1.0, None, None, false, false);
+        assert_eq!(direct_red.as_deref().unwrap().content, "hi");
+        assert!(!direct_red.as_deref().unwrap().flags.has_sealed_isolates());
     }
 }

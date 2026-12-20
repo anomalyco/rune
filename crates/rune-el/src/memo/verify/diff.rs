@@ -360,8 +360,11 @@ fn diff_text(a: &El, b: &El, secure: bool, flow: Option<Flow>, path: &str) -> Op
         return Some(diff(path, "text spans", None));
     }
     let ignored_text_flags = TextFlags::SHAPE_KEYED | TextFlags::INPUT_PLAIN_CONTENT;
-    let (mut tfa, mut tfb) =
-        (ta.flags.without_sealed_isolates(), tb.flags.without_sealed_isolates());
+    let (mut tfa, mut tfb) = if norm_a.is_some() || norm_b.is_some() {
+        (ta.flags.without_sealed_isolates(), tb.flags.without_sealed_isolates())
+    } else {
+        (ta.flags, tb.flags)
+    };
     tfa.set(ignored_text_flags, false);
     tfb.set(ignored_text_flags, false);
     if let Some(f) = flow
@@ -816,9 +819,21 @@ mod tests {
             &col().secure().child(text("run npm now").isolate(4..7, Direction::Rtl)),
         ).is_some());
 
-        // Nested memo sealed outside `.secure()` matches fresh unsealed isolate inside `.secure()`.
+        // Bug #5: sealed `.isolate()` rejects a fresh node with identical literal marks + uncopied.
         let (inner_built, _) = Built::new(text("run npm now").isolate(4..7, Direction::Ltr), 1.0, false, None);
+        assert!(diff_el(&inner_built.placeholder(None), &literal).is_some());
+
+        // Nested memo sealed outside `.secure()` matches fresh unsealed isolate inside `.secure()`.
         let wrapped = col().secure().child(inner_built.placeholder(None));
         assert_eq!(diff_el(&wrapped, &sec_fresh()), None);
+
+        // Bug #6: OOB-only `cold.isolates` is left unsealed and does not false-positive in `diff_el`.
+        let make_oob = || {
+            let mut e = text("hi");
+            e.text.as_mut().unwrap().cold.isolates = Some(Box::new(vec![(0, 99, Direction::Ltr)]));
+            e
+        };
+        let (oob_built, _) = Built::new(make_oob(), 1.0, false, None);
+        assert_eq!(diff_el(&oob_built.placeholder(None), &make_oob()), None);
     }
 }

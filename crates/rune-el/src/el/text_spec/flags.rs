@@ -77,6 +77,7 @@ impl TextFlags {
 
     #[inline(always)]
     #[doc(hidden)] pub fn set_case(&mut self, case: Option<crate::TextCase>) {
+        debug_assert!(case.is_none() || !self.has_sealed_isolates(), "unseal isolates before setting TextCase");
         let bits = match case {
             None if self.has_sealed_isolates() => 3,
             None => 0,

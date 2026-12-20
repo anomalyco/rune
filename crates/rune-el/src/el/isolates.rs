@@ -42,6 +42,15 @@ impl El {
         t.clear_shape();
         self
     }
+
+    /// Restores eagerly sealed isolates back into `TextCold::isolates` before a post-seal `El`
+    /// builder mutates `self.text`. Single-bit check without `SharedBox` CoW on non-sealed text.
+    #[inline(always)]
+    pub(crate) fn unseal_text_isolates(&mut self) {
+        if let Some(t) = self.text.as_mut() {
+            TextSpec::ensure_unsealed_isolates(t);
+        }
+    }
 }
 
 fn collect_isolates(
@@ -161,6 +170,22 @@ fn shrink_vec<T>(v: &mut Vec<T>) {
     }
 }
 
+/// Returns `Some(Some(dir))` for a 3-byte `LRI`/`RLI`/`FSI` opening mark, `Some(None)` for a
+/// 3-byte `PDI` closing mark, or `None` for any other byte range.
+#[inline]
+fn isolate_mark_kind(content: &str, a: u32, b: u32) -> Option<Option<Direction>> {
+    if b != a.saturating_add(MARK) {
+        return None;
+    }
+    match content.get(a as usize..b as usize)? {
+        "\u{2066}" => Some(Some(Direction::Ltr)),
+        "\u{2067}" => Some(Some(Direction::Rtl)),
+        "\u{2068}" => Some(Some(Direction::Auto)),
+        "\u{2069}" => Some(None),
+        _ => None,
+    }
+}
+
 impl TextSpec {
     /// Whether this non-redacted static text carries raw isolates or non-bare pills that can fold
     /// a deferred direction update directly into [`Self::apply_isolates_shared`].
@@ -181,8 +206,22 @@ impl TextSpec {
             })
     }
 
+    /// Unseals eagerly folded isolates on a possibly shared `TextSpec` slot, invoking `DerefMut`
+    /// (CoW) only when `CASE_SEALED_ISOLATES` is set.
+    #[inline(always)]
+    pub(crate) fn ensure_unsealed_isolates(slot: &mut crate::cold::SharedBox<TextSpec>) {
+        if slot.flags.has_sealed_isolates() {
+            slot.unseal_isolates();
+        }
+    }
+
     /// Whether this non-input, non-secure text can have its pending raw `isolates` folded eagerly
-    /// at memo seal time without changing flatten semantics.
+    /// at memo seal time without changing flatten semantics or breaking lossless unsealing.
+    ///
+    /// Requires every entry in `cold.isolates` to be sorted, pairwise-disjoint (no overlapping,
+    /// nested, or crossing ranges), non-empty, in-bounds, and on UTF-8 char boundaries, and
+    /// requires `rare.uncopied` to carry no pre-existing 3-byte `U+2066..=U+2069` marks (such as
+    /// inline-code-in-link `LINK_OPEN`/`LINK_CLOSE`).
     #[inline]
     pub(crate) fn can_seal_isolates(&self) -> bool {
         if self.redacted || self.has_display_projection() {
@@ -191,10 +230,33 @@ impl TextSpec {
         let Some(cold) = self.cold.get() else {
             return false;
         };
-        if cold.isolates_slice().is_empty() {
+        let raw = cold.isolates_slice();
+        if raw.is_empty() {
             return false;
         }
-        cold.rare.get().and_then(|r| r.extra.get()).is_none_or(|e| {
+        let s = self.content.as_str();
+        let Ok(len) = u32::try_from(s.len()) else {
+            return false;
+        };
+        let mut end = 0u32;
+        for &(a, b, _) in raw {
+            if a < end
+                || a >= b
+                || b > len
+                || !s.is_char_boundary(a as usize)
+                || !s.is_char_boundary(b as usize)
+            {
+                return false;
+            }
+            end = b;
+        }
+        let Some(rare) = cold.rare.get() else {
+            return true;
+        };
+        if rare.uncopied.iter().any(|&(a, b)| isolate_mark_kind(s, a, b).is_some()) {
+            return false;
+        }
+        rare.extra.get().is_none_or(|e| {
             e.live.is_none()
                 && e.advance_in.is_none()
                 && e.positioned.is_none()
@@ -273,14 +335,26 @@ impl TextSpec {
     }
 
     /// Removes synthetic 3-byte UAX #9 isolate marks (`U+2066..=U+2069`) recorded in `uncopied`
-    /// when a memo-sealed text enters an inherited `.secure()` subtree (`in_secure` flipping
-    /// `redacted` from `false` to `true`), remapping byte-indexed ranges back onto the unmarked
-    /// string before `scrub_redacted_text_cold` runs.
+    /// when a memo-sealed text enters an inherited `.secure()` subtree or has `redacted = true`,
+    /// remapping byte-indexed ranges back onto the unmarked string before
+    /// `scrub_redacted_text_cold` runs.
     #[cold]
     #[inline(never)]
     #[doc(hidden)] pub fn strip_sealed_isolates(&mut self) {
+        self.strip_sealed_isolates_inner(false);
+    }
+
+    /// Losslessly reverses eager seal-time `apply_isolates`, restoring `content`, byte-indexed
+    /// ranges, and `TextCold::isolates` before a post-seal `El` mutation touches the text.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn unseal_isolates(&mut self) {
+        self.strip_sealed_isolates_inner(true);
+    }
+
+    fn strip_sealed_isolates_inner(&mut self, restore: bool) {
         self.flags.set_sealed_isolates(false);
-        let mut marks = rune_core::SmallVec::<(u32, u32), 8>::new();
+        let mut marks = rune_core::SmallVec::<(u32, u32, Option<Direction>), 8>::new();
         {
             let Some(rare) = self.cold.get().and_then(|c| c.rare.get()) else {
                 return;
@@ -289,12 +363,9 @@ impl TextSpec {
             let mut prev_end = 0u32;
             for &(a, b) in &rare.uncopied {
                 if a >= prev_end
-                    && b == a.saturating_add(MARK)
-                    && s.get(a as usize..b as usize).is_some_and(|m| {
-                        matches!(m, "\u{2066}" | "\u{2067}" | "\u{2068}" | "\u{2069}")
-                    })
+                    && let Some(kind) = isolate_mark_kind(s, a, b)
                 {
-                    marks.push((a, b));
+                    marks.push((a, b, kind));
                     prev_end = b;
                 }
             }
@@ -306,14 +377,33 @@ impl TextSpec {
         let src = self.content.as_str();
         let mut out = String::with_capacity(src.len() - slice.len() * MARK as usize);
         let mut at = 0usize;
-        for &(a, b) in slice {
+        for &(a, b, _) in slice {
             out.push_str(&src[at..a as usize]);
             at = b as usize;
         }
         out.push_str(&src[at..]);
+        let mut restored: Vec<(u32, u32, Direction)> = Vec::new();
+        if restore {
+            let mut stack = rune_core::SmallVec::<(u32, Direction), 4>::new();
+            let mut removed = 0u32;
+            for &(a, _, kind) in slice {
+                let orig = a - removed;
+                removed += MARK;
+                match kind {
+                    Some(dir) => stack.push((orig, dir)),
+                    None => {
+                        if let Some((start, dir)) = stack.pop() {
+                            restored.push((start, orig, dir));
+                        }
+                    }
+                }
+            }
+            debug_assert!(stack.is_empty(), "unbalanced sealed isolate marks");
+            restored.sort_by_key(|r| (r.0, r.1));
+        }
         let unmap = |p: u32| -> u32 {
             let mut drop_bytes = 0u32;
-            for &(a, b) in slice {
+            for &(a, b, _) in slice {
                 if p <= a {
                     break;
                 }
@@ -324,6 +414,22 @@ impl TextSpec {
         self.remap_byte_ranges(|s, e| (unmap(s), unmap(e)), unmap);
         if let Some(rare) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
             rare.uncopied.retain(|&(a, b)| a < b);
+            if let Some(extra) = rare.extra.get_mut_if_some()
+                && let Some(ce) = extra.copy_edit.as_deref_mut()
+            {
+                for r in &mut ce.isolate_marks {
+                    *r = (unmap(r.0), unmap(r.1));
+                }
+                ce.isolate_marks.retain(|&(a, b)| a < b);
+            }
+        }
+        if restore && !restored.is_empty() {
+            if let Some(existing) = self.cold.isolates.as_deref_mut() {
+                existing.extend(restored);
+                existing.sort_by_key(|r| (r.0, r.1));
+            } else {
+                self.cold.isolates = Some(Box::new(restored));
+            }
         }
         self.content = out.into();
         self.clear_shape();
@@ -784,5 +890,98 @@ mod tests {
         assert!(marked_shared.clone_with_isolates(None).is_none());
         TextSpec::apply_isolates_shared(&mut slot, None);
         assert!(SharedBox::ptr_eq(&slot, &marked_shared));
+    }
+
+    #[test]
+    fn can_seal_isolates_rejects_existing_marks_crossing_and_oob() {
+        // Pre-existing 3-byte isolate mark in `uncopied` (e.g. inline code inside a link).
+        let linked = text("see \u{2066}foo\u{2069} now")
+            .uncopied(4..7)
+            .uncopied(10..13)
+            .isolate(4..13, Direction::Ltr);
+        assert!(!linked.text.as_deref().unwrap().can_seal_isolates());
+
+        // 9-byte padded inline-code `uncopied` entry (`OPEN`) is still eligible.
+        let padded = text("see \u{202f}\u{202f}\u{2066}foo\u{2069}\u{202f}\u{202f} now")
+            .uncopied(4..13)
+            .uncopied(16..25)
+            .isolate(4..25, Direction::Ltr);
+        assert!(padded.text.as_deref().unwrap().can_seal_isolates());
+
+        // Crossing, nested, and OOB/invalid raw isolates are rejected.
+        let mut crossing = TextSpec::new(TextStr::from_static("abcdef"));
+        crossing.cold.isolates = Some(Box::new(vec![(0, 4, Direction::Ltr), (2, 6, Direction::Rtl)]));
+        assert!(!crossing.can_seal_isolates());
+
+        let mut nested = TextSpec::new(TextStr::from_static("abcdef"));
+        nested.cold.isolates = Some(Box::new(vec![(0, 6, Direction::Ltr), (1, 3, Direction::Rtl)]));
+        assert!(!nested.can_seal_isolates());
+
+        let mut oob = TextSpec::new(TextStr::from_static("hi"));
+        oob.cold.isolates = Some(Box::new(vec![(0, 99, Direction::Ltr)]));
+        assert!(!oob.can_seal_isolates());
+
+        // Adjacent disjoint isolates remain eligible and round-trip losslessly via unseal.
+        let adj = text("abcd").isolate(0..2, Direction::Ltr).isolate(2..4, Direction::Rtl);
+        let (built, _) = crate::memo::Built::new(adj, 1.0, false, None);
+        let mut cloned = built.placeholder(None);
+        cloned.unseal_text_isolates();
+        let u = cloned.text.as_deref().unwrap();
+        assert_eq!(u.content, "abcd");
+        assert_eq!(u.cold.isolates_slice(), &[(0, 2, Direction::Ltr), (2, 4, Direction::Rtl)]);
+        assert!(u.cold.uncopied.is_empty());
+        assert!(!u.flags.has_sealed_isolates());
+        assert!(u.shape().is_none());
+    }
+
+    #[test]
+    fn post_seal_el_mutations_unseal_losslessly_without_mutating_cached_built() {
+        use crate::memo::Built;
+
+        let (built, _) = Built::new(text("hello").isolate(0..5, Direction::Ltr), 1.0, false, None);
+        let cached = built.root.text.as_ref().unwrap();
+        assert_eq!(cached.content, "\u{2066}hello\u{2069}");
+        assert!(cached.flags.has_sealed_isolates());
+
+        // Bug #3: `.secure().revealed(true)` restores authored text and isolates.
+        let sec = built.placeholder(None).secure().revealed(true);
+        let ss = sec.text.as_deref().unwrap();
+        assert_eq!(ss.content, "hello");
+        assert_eq!(ss.cold.isolates_slice(), &[(0, 5, Direction::Ltr)]);
+        assert!(ss.cold.uncopied.is_empty());
+        assert!(ss.redacted && ss.cold.secure_revealed);
+        assert!(!ss.flags.has_sealed_isolates());
+
+        // Bug #4: `.strike(0..2, None)` and overlapping `.isolate(1..3, Rtl)` unseal cleanly.
+        let struck = built.placeholder(None).strike(0..2, None).isolate(1..3, Direction::Rtl);
+        let st = struck.text.as_deref().unwrap();
+        assert_eq!(st.content, "hello");
+        assert_eq!(st.cold.isolates_slice(), &[(0, 5, Direction::Ltr)]);
+        assert_eq!(st.cold.strikes, vec![(0, 2, None)]);
+        assert!(!st.flags.has_sealed_isolates());
+        assert!(st.shape().is_none());
+
+        // Non-overlapping post-seal `.isolate` preserves both isolates in authored coordinates.
+        let (b2, _) = Built::new(text("hello world").isolate(0..5, Direction::Ltr), 1.0, false, None);
+        let both = b2.placeholder(None).isolate(6..11, Direction::Rtl);
+        assert_eq!(
+            both.text.as_deref().unwrap().cold.isolates_slice(),
+            &[(0, 5, Direction::Ltr), (6, 11, Direction::Rtl)],
+        );
+
+        // Bug #2: `.text_case(Uppercase)` unseals before writing `CASE_MASK`.
+        let cased = built.placeholder(None).text_case(crate::TextCase::Uppercase);
+        let cs = cased.text.as_deref().unwrap();
+        assert_eq!(cs.content, "hello");
+        assert_eq!(cs.case(), Some(crate::TextCase::Uppercase));
+        assert_eq!(cs.cold.isolates_slice(), &[(0, 5, Direction::Ltr)]);
+        assert!(!cs.flags.has_sealed_isolates());
+
+        // Cached `Built.root` stays sealed and untouched across every mutation above.
+        assert_eq!(cached.content, "\u{2066}hello\u{2069}");
+        assert!(cached.flags.has_sealed_isolates());
+        assert!(cached.cold.strikes.is_empty());
+        assert!(!cached.redacted);
+        assert_eq!(cached.case(), None);
     }
 }

@@ -209,7 +209,12 @@ impl TextSpec {
     #[inline(always)]
     #[doc(hidden)] pub const fn case(&self) -> Option<crate::TextCase> { self.flags.case() }
     #[inline(always)]
-    #[doc(hidden)] pub fn set_case(&mut self, case: Option<crate::TextCase>) { self.flags.set_case(case); }
+    #[doc(hidden)] pub fn set_case(&mut self, case: Option<crate::TextCase>) {
+        if case.is_some() && self.flags.has_sealed_isolates() {
+            self.unseal_isolates();
+        }
+        self.flags.set_case(case);
+    }
 
     #[inline(always)]
     #[doc(hidden)] pub const fn dir(&self) -> TextDir { self.flags.dir() }

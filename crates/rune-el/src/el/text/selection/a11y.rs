@@ -7,6 +7,7 @@ impl El {
     /// characters Markdown pads inline code with. A double-click's word stops at them.
     pub fn uncopied(mut self, range: std::ops::Range<usize>) -> Self {
         if let Some(t) = &mut self.text && range.start < range.end {
+            crate::el::TextSpec::ensure_unsealed_isolates(t);
             let at = t.cold.uncopied.partition_point(|r| (r.0 as usize) < range.start);
             t.cold.uncopied.insert(at, (range.start as u32, range.end as u32));
         }
@@ -62,6 +63,7 @@ impl El {
 
     fn a11y_replace_inner(mut self, range: std::ops::Range<usize>, label: String) -> Self {
         if let Some(t) = &mut self.text {
+            crate::el::TextSpec::ensure_unsealed_isolates(t);
             let content = t.content_str();
             let len = content.len();
             if range.start >= len {

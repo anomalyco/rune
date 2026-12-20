@@ -87,7 +87,9 @@ impl El {
         if self.cold.input.is_some() {
             return None;
         }
-        self.text.as_mut()
+        let t = self.text.as_mut()?;
+        TextSpec::ensure_unsealed_isolates(t);
+        Some(t)
     }
 
     /// Text with shared, reference-counted styled byte ranges; wraps at its width.
@@ -478,8 +480,10 @@ impl El {
         /// style, instead of on its own rounded up to a device pixel. Neighbouring cells of one run
         /// then sit at its fractional, kerned advances and together take its width, and each draws
         /// the run's own glyphs for its grapheme (contextual forms included).
-        [text(t)] advance_in(run: &crate::text::Run, at: usize) =>
+        [text(t)] advance_in(run: &crate::text::Run, at: usize) => {
+            TextSpec::ensure_unsealed_isolates(t);
             t.cold.advance_in = Some((run.clone(), at));
+        };
     }
 
     #[cold]
