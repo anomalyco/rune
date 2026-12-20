@@ -998,3 +998,129 @@ fn fs_main() -> @location(0) vec4<f32> { return u.color; }
         "all pass_binds and pass resources must release VulkanDeviceShared refs on teardown",
     );
 }
+
+#[test]
+fn pass_bind_state_graphics_clean_fast_path_and_invalidations() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    struct TrackedLayout { sets: Vec<u32>, push_tag: u32, push_size: u32 }
+    #[derive(Clone)]
+    struct TrackedGroup {
+        id: u64,
+        tag: u32,
+        dyn_bindings: Vec<DynamicBufferBinding>,
+        compat_checks: Rc<Cell<usize>>,
+        offset_checks: Rc<Cell<usize>>,
+    }
+    impl BindGroupRef for TrackedGroup {
+        type SetId = u64;
+        type Layout = Arc<TrackedLayout>;
+        fn set_id(&self) -> u64 { self.id }
+        fn validate_dynamic_offsets(&self, offs: &[u32]) -> Result<(), super::VulkanError> {
+            self.offset_checks.set(self.offset_checks.get() + 1);
+            validate_dynamic_buffer_offsets(&self.dyn_bindings, offs, 256, 32)
+        }
+        fn is_compatible_with_slot(&self, layout: &Arc<TrackedLayout>, slot: usize) -> bool {
+            self.compat_checks.set(self.compat_checks.get() + 1);
+            layout.sets.get(slot).is_some_and(|&t| t == self.tag)
+        }
+    }
+    impl PipelineLayoutRef for Arc<TrackedLayout> {
+        type Group = TrackedGroup;
+        fn set_count(&self) -> usize { self.sets.len() }
+        fn compatible_through(&self, other: &Self, s: usize) -> bool {
+            self.push_tag == other.push_tag && s < self.sets.len() && s < other.sets.len()
+                && self.sets[..=s] == other.sets[..=s]
+        }
+        fn compatible_for_push_constants(&self, other: &Self) -> bool { self.push_tag == other.push_tag }
+        fn push_constant_size(&self) -> u32 { self.push_size }
+        fn same_layout(&self, other: &Self) -> bool { Arc::ptr_eq(self, other) }
+    }
+
+    let compat = Rc::new(Cell::new(0));
+    let offsets = Rc::new(Cell::new(0));
+    let dyn_b = DynamicBufferBinding { binding: 0, is_storage: false, base_offset: 0, bound_size: 64, buffer_size: 1024 };
+    let g0 = TrackedGroup { id: 1, tag: 10, dyn_bindings: vec![dyn_b], compat_checks: Rc::clone(&compat), offset_checks: Rc::clone(&offsets) };
+    let g_bad = TrackedGroup { id: 2, tag: 99, dyn_bindings: Vec::new(), compat_checks: Rc::clone(&compat), offset_checks: Rc::clone(&offsets) };
+    let l1 = Arc::new(TrackedLayout { sets: vec![10], push_tag: 1, push_size: 16 });
+    let l1_clone_alloc = Arc::new(TrackedLayout { sets: vec![10], push_tag: 1, push_size: 16 });
+    let mut state = PassBindState::<Arc<TrackedLayout>, TrackedGroup>::new();
+    let (mut checks, mut binds) = (0usize, 0usize);
+
+    // Failures never mark the pass clean.
+    assert!(!state.is_graphics_clean());
+    assert!(state.flush_graphics_for_test(|_| { checks += 1; Ok(()) }, |_, _, _, _| binds += 1).is_err());
+    state.set_graphics_pipeline(Arc::clone(&l1), 1);
+    assert!(state.flush_graphics_for_test(|_| { checks += 1; Ok(()) }, |_, _, _, _| binds += 1).is_err());
+    state.set_vertex_buffer(0);
+    assert!(state.flush_graphics_for_test(|_| { checks += 1; Ok(()) }, |_, _, _, _| binds += 1).is_err());
+    state.note_push_constants(&l1);
+    assert!(state.flush_graphics_for_test(|_| { checks += 1; Ok(()) }, |_, _, _, _| binds += 1).is_err());
+    state.set_bind_group(0, Some(&g_bad), &[]).unwrap();
+    assert!(state.flush_graphics_for_test(|_| { checks += 1; Ok(()) }, |_, _, _, _| binds += 1).is_err());
+    offsets.set(0);
+    state.set_bind_group(0, Some(&g0), &[0]).unwrap();
+    assert_eq!(offsets.get(), 1, "dynamic offsets validated once on staging");
+    assert!(state.flush_graphics_for_test(|_| Err(super::VulkanError::InvalidArgument("layout")), |_, _, _, _| binds += 1).is_err());
+    assert!(!state.is_graphics_clean() && binds == 0);
+
+    // First valid flush checks each slot once (no double validation or duplicate offset check).
+    compat.set(0);
+    state.flush_graphics_for_test(|_| { checks += 1; Ok(()) }, |_, _, _, _| binds += 1).unwrap();
+    assert!(state.is_graphics_clean());
+    assert_eq!((compat.get(), offsets.get(), checks, binds), (1, 1, 1, 1));
+
+    // Steady consecutive flush + `flush_with` skip validation and binding entirely.
+    state.flush_graphics_for_test(|_| { checks += 1; Ok(()) }, |_, _, _, _| binds += 1).unwrap();
+    state.flush_with(|_, _, _, _| binds += 1).unwrap();
+    assert_eq!((compat.get(), offsets.get(), checks, binds), (1, 1, 1, 1));
+
+    // Same `Arc` layout + same required vertex slots stays clean; clearing VBO still rejects on fast path.
+    state.set_graphics_pipeline(Arc::clone(&l1), 1);
+    assert!(state.is_graphics_clean());
+    state.clear_vertex_buffer(0);
+    assert!(state.flush_graphics_for_test(|_| { checks += 1; Ok(()) }, |_, _, _, _| binds += 1).is_err());
+    assert!(state.flush_with(|_, _, _, _| binds += 1).is_err());
+    state.set_vertex_buffer(0);
+    state.flush_graphics_for_test(|_| { checks += 1; Ok(()) }, |_, _, _, _| binds += 1).unwrap();
+    assert_eq!((compat.get(), checks, binds), (1, 1, 1));
+
+    // Distinct `Arc` allocation, changed required vertex slots, offset update, push constants, unbind, poison, clear, reset all invalidate.
+    state.set_graphics_pipeline(Arc::clone(&l1), 3);
+    assert!(!state.is_graphics_clean());
+    state.set_graphics_pipeline(Arc::clone(&l1), 1);
+    state.flush_graphics_for_test(|_| Ok(()), |_, _, _, _| {}).unwrap();
+    assert!(state.is_graphics_clean());
+    state.set_graphics_pipeline(l1_clone_alloc, 1);
+    assert!(!state.is_graphics_clean(), "distinct Arc must invalidate (Arc::ptr_eq)");
+    state.set_graphics_pipeline(Arc::clone(&l1), 1);
+    state.flush_graphics_for_test(|_| Ok(()), |_, _, _, _| {}).unwrap();
+    state.set_bind_group(0, Some(&g0), &[256]).unwrap();
+    assert!(!state.is_graphics_clean(), "dynamic offset update must invalidate");
+    state.flush_graphics_for_test(|_| Ok(()), |_, _, _, _| {}).unwrap();
+    state.note_push_constants(&l1);
+    assert!(!state.is_graphics_clean());
+    state.flush_graphics_for_test(|_| Ok(()), |_, _, _, _| {}).unwrap();
+    state.set_bind_group(0, None, &[]).unwrap();
+    assert!(!state.is_graphics_clean());
+    state.set_bind_group(0, Some(&g0), &[0]).unwrap();
+    state.flush_graphics_for_test(|_| Ok(()), |_, _, _, _| {}).unwrap();
+    state.poison_bind_group(0).unwrap();
+    assert!(!state.is_graphics_clean());
+    assert!(state.flush_graphics_for_test(|_| Ok(()), |_, _, _, _| {}).is_err());
+    assert!(!state.is_graphics_clean());
+    state.set_bind_group(0, Some(&g0), &[0]).unwrap();
+    state.flush_graphics_for_test(|_| Ok(()), |_, _, _, _| {}).unwrap();
+    state.set_pipeline_layout(Arc::clone(&l1));
+    assert!(!state.is_graphics_clean(), "set_pipeline_layout changes required_vertex_slots 1 -> 0");
+    state.flush_graphics_for_test(|_| Ok(()), |_, _, _, _| {}).unwrap();
+    state.clear_pipeline_layout();
+    assert!(!state.is_graphics_clean());
+    state.set_graphics_pipeline(Arc::clone(&l1), 1);
+    state.set_vertex_buffer(0);
+    state.flush_graphics_for_test(|_| Ok(()), |_, _, _, _| {}).unwrap();
+    state.reset();
+    assert!(!state.is_graphics_clean());
+}

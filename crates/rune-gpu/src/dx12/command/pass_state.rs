@@ -39,6 +39,9 @@ const INLINE_DYNAMIC_OFFSETS: usize = 8;
 /// D3D12 root signatures cap total root parameter storage at 64 32-bit DWORDs (256 bytes).
 const MAX_IMMEDIATE_DWORDS: usize = 64;
 
+/// Bitmask covering every bind group slot (`0..MAX_BIND_GROUPS`).
+const ALL_GROUPS_MASK: u32 = (1u32 << MAX_BIND_GROUPS) - 1;
+
 /// Dynamic buffer byte offsets stored inline for common counts (up to 8).
 #[derive(Clone, Debug)]
 enum DynamicOffsets {
@@ -105,6 +108,7 @@ pub(crate) trait Dx12PipelineRef: Clone {
     fn immediates_root(&self) -> Option<(u32, u32)>;
     fn sampler_heap_root(&self) -> Option<u32>;
     fn special_constants_root(&self) -> u32;
+    fn same_layout(&self, _other: &Self) -> bool { false }
 }
 
 /// Graphics-specific pipeline metadata required when flushing before a draw call.
@@ -166,6 +170,7 @@ macro_rules! impl_dx12_pipeline_ref {
             #[inline] fn immediates_root(&self) -> Option<(u32, u32)> { self.layout.immediates_root }
             #[inline] fn sampler_heap_root(&self) -> Option<u32> { self.layout.sampler_heap_root }
             #[inline] fn special_constants_root(&self) -> u32 { self.layout.special_constants_root }
+            #[inline] fn same_layout(&self, other: &Self) -> bool { Arc::ptr_eq(&self.layout, &other.layout) }
         }
     };
 }
@@ -254,7 +259,6 @@ fn validate_group_against_info<P: Dx12PipelineRef>(
     pipeline: &P,
     slot: usize,
     group: &P::Group,
-    dynamic_offsets: &[u32],
     info: BindGroupRootInfo,
 ) -> Result<(), Dx12Error> {
     if !pipeline.is_group_compatible(slot, group) {
@@ -267,8 +271,8 @@ fn validate_group_against_info<P: Dx12PipelineRef>(
             "bind group at slot {slot} is missing required descriptor table"
         )));
     }
+    // Dynamic offsets are already validated when staging in `set_bind_group`.
     let dyn_bufs = group.dynamic_buffers();
-    validate_dynamic_offsets(dyn_bufs, dynamic_offsets)?;
     let (mut ubo_count, mut storage_count) = (0u32, 0u32);
     for entry in dyn_bufs {
         match *entry {
@@ -294,30 +298,25 @@ fn validate_group_against_info<P: Dx12PipelineRef>(
 fn validate_state<P: Dx12PipelineRef>(
     pipeline: &P,
     groups: &[GroupSlot<P::Group>; MAX_BIND_GROUPS],
-) -> Result<(), Dx12Error> {
+    validated_groups: u32,
+) -> Result<u32, Dx12Error> {
+    let mut next = validated_groups;
     for (slot, entry) in groups.iter().enumerate() {
-        let Some(info) = pipeline.bind_group_info(slot) else { continue };
+        let bit = 1u32 << slot;
+        if (next & bit) != 0 { continue; }
+        let Some(info) = pipeline.bind_group_info(slot) else { next |= bit; continue; };
         match entry {
             GroupSlot::Empty => {
                 return Err(Dx12Error::InvalidArgument(format!("missing bind group for slot {slot}")));
             }
             GroupSlot::Invalid => {
-                return Err(Dx12Error::InvalidArgument(format!(
-                    "invalid bind group bound for slot {slot}"
-                )));
+                return Err(Dx12Error::InvalidArgument(format!("invalid bind group bound for slot {slot}")));
             }
-            GroupSlot::Bound(b) => {
-                validate_group_against_info(
-                    pipeline,
-                    slot,
-                    &b.group,
-                    b.dynamic_offsets.as_slice(),
-                    info,
-                )?;
-            }
+            GroupSlot::Bound(b) => validate_group_against_info(pipeline, slot, &b.group, info)?,
         }
+        next |= bit;
     }
-    Ok(())
+    Ok(next)
 }
 
 fn emit_bind_group<P, G, S>(group: &G, dynamic_offsets: &[u32], info: BindGroupRootInfo, sink: &mut S)
@@ -370,6 +369,7 @@ pub(crate) struct PassBindState<P, G> {
     applied_pso_ptr: usize,
     groups: [GroupSlot<G>; MAX_BIND_GROUPS],
     dirty_groups: u32,
+    validated_groups: u32,
     immediates: Vec<u32>,
     immediates_dirty: bool,
     immediates_flushed: bool,
@@ -397,6 +397,7 @@ impl<P, G> PassBindState<P, G> {
             applied_pso_ptr: 0,
             groups: core::array::from_fn(|_| GroupSlot::Empty),
             dirty_groups: 0,
+            validated_groups: 0,
             immediates: Vec::new(),
             immediates_dirty: false,
             immediates_flushed: false,
@@ -414,6 +415,7 @@ impl<P, G> PassBindState<P, G> {
             *slot = GroupSlot::Empty;
         }
         self.dirty_groups = 0;
+        self.validated_groups = 0;
         self.immediates.clear();
         self.immediates_dirty = false;
         if self.immediates_flushed {
@@ -424,17 +426,21 @@ impl<P, G> PassBindState<P, G> {
         self.special_dirty = false;
     }
 
-    pub(crate) fn set_pipeline(&mut self, pipeline: &P)
-    where
-        P: Clone,
-    {
+    pub(crate) fn set_pipeline(&mut self, pipeline: &P) where P: Dx12PipelineRef {
+        // Compare while `self.pipeline` still retains the prior `Arc<Dx12PipelineLayout>` (zero ABA).
+        if !self.pipeline.as_ref().is_some_and(|prev| prev.same_layout(pipeline)) {
+            self.validated_groups = 0;
+        }
         self.pipeline = Some(pipeline.clone());
     }
 
-    pub(crate) fn clear_pipeline(&mut self) { self.pipeline = None; }
+    pub(crate) fn clear_pipeline(&mut self) { self.pipeline = None; self.validated_groups = 0; }
 
     #[cfg(test)]
     pub(crate) fn active_pipeline(&self) -> Option<&P> { self.pipeline.as_ref() }
+
+    #[cfg(test)]
+    pub(crate) fn validated_groups(&self) -> u32 { self.validated_groups }
 
     pub(crate) fn set_bind_group(&mut self, index: u32, group: &G, dynamic_offsets: &[u32]) -> Result<(), Dx12Error>
     where
@@ -456,6 +462,7 @@ impl<P, G> PassBindState<P, G> {
             dynamic_offsets: DynamicOffsets::from_slice(dynamic_offsets),
         });
         self.dirty_groups |= 1u32 << slot;
+        self.validated_groups &= !(1u32 << slot);
         Ok(())
     }
 
@@ -468,6 +475,7 @@ impl<P, G> PassBindState<P, G> {
         }
         self.groups[slot] = GroupSlot::Empty;
         self.dirty_groups |= 1u32 << slot;
+        self.validated_groups &= !(1u32 << slot);
         Ok(())
     }
 
@@ -475,6 +483,7 @@ impl<P, G> PassBindState<P, G> {
         let slot = bind_group_slot(index)?;
         self.groups[slot] = GroupSlot::Invalid;
         self.dirty_groups |= 1u32 << slot;
+        self.validated_groups &= !(1u32 << slot);
         Ok(())
     }
 
@@ -517,7 +526,20 @@ impl<P, G> PassBindState<P, G> {
         let Some(pipeline) = self.pipeline.as_ref() else {
             return Err(Dx12Error::InvalidArgument("pipeline must be bound before draw or dispatch".into()));
         };
-        validate_state(pipeline, &self.groups)
+        if self.validated_groups != ALL_GROUPS_MASK {
+            validate_state(pipeline, &self.groups, self.validated_groups)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_validated(&mut self) -> Result<(), Dx12Error> where P: Dx12PipelineRef<Group = G>, G: Dx12GroupRef {
+        let Some(pipeline) = self.pipeline.as_ref() else {
+            return Err(Dx12Error::InvalidArgument("pipeline must be bound before draw or dispatch".into()));
+        };
+        if self.validated_groups != ALL_GROUPS_MASK {
+            self.validated_groups = validate_state(pipeline, &self.groups, self.validated_groups)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn flush_before_dispatch<S>(
@@ -530,10 +552,8 @@ impl<P, G> PassBindState<P, G> {
         G: Dx12GroupRef,
         S: RootCommandSink<P, G>,
     {
-        let Some(pipeline) = self.pipeline.as_ref() else {
-            return Err(Dx12Error::InvalidArgument("pipeline must be bound before draw or dispatch".into()));
-        };
-        validate_state(pipeline, &self.groups)?;
+        self.ensure_validated()?;
+        let pipeline = self.pipeline.as_ref().expect("validated above");
 
         let new_sig = pipeline.signature_ptr();
         if self.signature_ptr != new_sig {
@@ -724,6 +744,9 @@ impl<P: Dx12GraphicsPipelineRef<Group = G>, G: Dx12GroupRef> GraphicsPassState<P
         self.root.set_bind_group(index, group, dynamic_offsets)
     }
 
+    #[cfg(test)]
+    pub(crate) fn validated_groups(&self) -> u32 { self.root.validated_groups() }
+
     pub(crate) fn flush_before_draw<S>(
         &mut self,
         special: [u32; 3],
@@ -732,7 +755,7 @@ impl<P: Dx12GraphicsPipelineRef<Group = G>, G: Dx12GroupRef> GraphicsPassState<P
     where
         S: GraphicsCommandSink<P, G>,
     {
-        self.root.validate_ready()?;
+        self.root.ensure_validated()?;
         let pipeline = self.root.pipeline.as_ref().expect("validated above");
         let required = pipeline.required_vertex_slots();
         let missing = required & !self.bound_vertex_slots;
