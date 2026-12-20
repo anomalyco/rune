@@ -172,11 +172,13 @@ fn finish_exit_slots(
     let text_epoch = text.text_epoch();
     let old_geom = types::NodeGeom::prev(taffy, prev_overrides, exiting_boxes, hidden_boxes, old_origins);
     let new_geom = types::NodeGeom::curr(taffy, next_overrides, exiting_boxes, &[], next_origins);
-    let collapses = plan_hold_layout_collapses(
+    let mut exits = take_exits_scratch();
+    plan_hold_layout_collapses(
         node_index, tables, scene, taffy, virtuals, flying, reduced_motion,
         nodes, old_nodes, old_geom, new_geom, old_ids, old_present_len, present_len, tx, instant, drew_nothing, exit_parents,
+        &mut exits,
     );
-    let mut retiring_boxes: HashMap<NodeId, rune_layout::BoxLayout> = HashMap::default();
+    let ExitsScratch { plans: collapses, retiring_boxes, cut_unmounted, .. } = &mut *exits;
     for (oi, old) in old_nodes.iter().enumerate() {
         if !old.is_moved_stub() && !old.geom_flags.is_exiting() && !node_index.contains_key(&old.id) && scene.contains(old.id) {
             let r = old_geom.local(old_nodes, oi);
@@ -187,7 +189,6 @@ fn finish_exit_slots(
     let declared_cut_old = if landed.is_some() {
         crate::runtime::motion::landed::collect_cut_declared(old_nodes, old_ids, nodes, present_len, node_index)
     } else { HashSet::default() };
-    let mut cut_unmounted: HashSet<NodeId> = HashSet::default();
     let has_hover_prune =
         !hover_within.is_empty() || !hover_delays.is_empty() || link_hover_id.is_some() || text_hover_id.is_some();
     let mut drop_unmounted = |mut old: Node, park: bool, text: &mut TextSystem| {

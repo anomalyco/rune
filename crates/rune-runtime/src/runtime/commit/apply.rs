@@ -43,7 +43,7 @@ impl RuntimeCore {
         let in_place_info = if let Some(patch) = in_place_retained {
             debug_assert_eq!(self.tree.nodes.len(), patch.total_len);
             debug_assert_eq!(patch.old_interior.len(), patch.end - patch.start);
-            nodes = std::mem::replace(&mut self.tree.nodes, patch.old_interior); next_origins = std::mem::replace(&mut self.tree.root_origins, patch.old_interior_origins);
+            self.commit.memo_reuse.recycle_geom_scratch(next_origins, HashMap::default(), false); nodes = std::mem::replace(&mut self.tree.nodes, patch.old_interior); next_origins = std::mem::replace(&mut self.tree.root_origins, patch.old_interior_origins);
             Some(retained::InPlaceApplyInfo {
                 container_idx: patch.container_idx,
                 start: patch.start,
@@ -66,7 +66,7 @@ impl RuntimeCore {
         if let Some(read) = window_focused_read { self.host.window_focused_read = read; }
         if let Some(read) = primary_pointer_read { self.host.primary_pointer_read = read; }
         if let Some(read) = edr_headroom_read { self.host.edr_headroom_read = read; }
-        if let Some(reads) = shader_status_reads { self.host.shader_status_reads = reads; }
+        if let Some(reads) = shader_status_reads { measure::scratch::recycle_shader_status_reads(std::mem::replace(&mut self.host.shader_status_reads, reads)); }
         if let Some(read) = network_status_read { self.host.network_status_read = read; }
         if let Some(read) = shortcuts_inhibit_status_read { self.host.shortcuts_inhibit_status_read = read; }
         if let Some(read) = blur_allowed_read { self.host.blur_allowed_read = read; } if let Some(read) = system_screen_reader_read { self.host.system_screen_reader_read = read; }

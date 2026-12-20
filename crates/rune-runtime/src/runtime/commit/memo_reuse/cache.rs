@@ -67,6 +67,11 @@ struct InPlaceMemoIndex {
     #[doc(hidden)] pub remount_spine: Vec<bool>,
     #[doc(hidden)] pub remount_old_to_new: Vec<u32>,
     #[doc(hidden)] pub remount_clean_scrollport: Option<CleanScrollport>,
+    #[doc(hidden)] pub origins_scratch: Vec<[f32; 2]>,
+    #[doc(hidden)] pub overrides_scratch: HashMap<NodeId, MRect>,
+    #[doc(hidden)] pub retained_origins_scratch: Vec<[f32; 2]>,
+    #[doc(hidden)] pub windowed_scratch: HashMap<String, crate::runtime::commit::measure::Window>,
+    #[doc(hidden)] pub kept_lists_scratch: Vec<(String, Vec<bool>)>,
     #[doc(hidden)] pub path_scratch: String,
     pub(crate) defer_patch_undo: Vec<crate::runtime::commit::flatten::plain_reuse::DeferredTextUndo>,
     #[doc(hidden)] pub defer_patch_gen: u64,
@@ -111,6 +116,11 @@ impl Default for MemoReuseCache {
             remount_spine: Vec::new(),
             remount_old_to_new: Vec::new(),
             remount_clean_scrollport: None,
+            origins_scratch: Vec::new(),
+            overrides_scratch: HashMap::default(),
+            retained_origins_scratch: Vec::new(),
+            windowed_scratch: HashMap::default(),
+            kept_lists_scratch: Vec::new(),
             path_scratch: String::new(),
             defer_patch_undo: Vec::new(),
             defer_patch_gen: 0,
@@ -138,6 +148,78 @@ impl Default for MemoReuseCache {
 }
 
 impl MemoReuseCache {
+    /// Checks out cleared per-measurement geometry and virtual-windowing scratch buffers.
+    #[inline]
+    pub(crate) fn take_measure_scratch(
+        &mut self,
+    ) -> (
+        Vec<[f32; 2]>,
+        HashMap<NodeId, MRect>,
+        HashMap<String, crate::runtime::commit::measure::Window>,
+        Vec<(String, Vec<bool>)>,
+    ) {
+        let mut origins = std::mem::take(&mut self.origins_scratch);
+        origins.clear();
+        let mut overrides = std::mem::take(&mut self.overrides_scratch);
+        overrides.clear();
+        let mut windowed = std::mem::take(&mut self.windowed_scratch);
+        windowed.clear();
+        let mut kept_lists = std::mem::take(&mut self.kept_lists_scratch);
+        kept_lists.clear();
+        (origins, overrides, windowed, kept_lists)
+    }
+
+    /// Returns displaced `root_origins` / `local_overrides` buffers for reuse on the next commit.
+    #[inline]
+    pub(crate) fn recycle_geom_scratch(
+        &mut self,
+        mut origins: Vec<[f32; 2]>,
+        mut overrides: HashMap<NodeId, MRect>,
+        in_place_origins: bool,
+    ) {
+        if origins.capacity() == 0 && overrides.capacity() == 0 {
+            return;
+        }
+        origins.clear();
+        if in_place_origins {
+            if origins.capacity() > 4096 {
+                origins.shrink_to(4096);
+            }
+            if origins.capacity() > self.retained_origins_scratch.capacity() {
+                self.retained_origins_scratch = origins;
+            }
+        } else if origins.capacity() > self.origins_scratch.capacity() {
+            self.origins_scratch = origins;
+        }
+        overrides.clear();
+        if overrides.capacity() > self.overrides_scratch.capacity() {
+            self.overrides_scratch = overrides;
+        }
+        self.sync_tables_gauge();
+    }
+
+    /// Returns transient `windowed` and `kept_lists` staging buffers after `Measurement` completes.
+    #[inline]
+    pub(crate) fn recycle_windowed(
+        &mut self,
+        mut windowed: HashMap<String, crate::runtime::commit::measure::Window>,
+        mut kept_lists: Vec<(String, Vec<bool>)>,
+    ) {
+        if windowed.capacity() == 0 && kept_lists.capacity() == 0 {
+            return;
+        }
+        windowed.clear();
+        crate::runtime::rest::shrink_map(&mut windowed, 32);
+        if windowed.capacity() > self.windowed_scratch.capacity() {
+            self.windowed_scratch = windowed;
+        }
+        crate::runtime::rest::shrink_clear(&mut kept_lists, 32);
+        if kept_lists.capacity() > self.kept_lists_scratch.capacity() {
+            self.kept_lists_scratch = kept_lists;
+        }
+        self.sync_tables_gauge();
+    }
+
     #[inline]
     #[doc(hidden)] pub fn has_pending_defer_patches(&self) -> bool {
         !self.defer_patch_undo.is_empty()
@@ -157,6 +239,11 @@ impl MemoReuseCache {
         self.split_scratch = Vec::new();
         self.remount_spine = Vec::new();
         self.remount_old_to_new = Vec::new();
+        self.origins_scratch = Vec::new();
+        self.overrides_scratch = HashMap::default();
+        self.retained_origins_scratch = Vec::new();
+        self.windowed_scratch = HashMap::default();
+        self.kept_lists_scratch = Vec::new();
         self.path_scratch = String::new();
         if crate::runtime::commit::flatten::plain_reuse::commit_deferred_text_patches(&mut self.defer_patch_undo) {
             self.defer_patch_gen = self.defer_patch_gen.wrapping_add(1);
@@ -216,6 +303,11 @@ impl MemoReuseCache {
             .saturating_add(vec_cap_bytes(&self.split_scratch))
             .saturating_add(vec_cap_bytes(&self.remount_spine))
             .saturating_add(vec_cap_bytes(&self.remount_old_to_new))
+            .saturating_add(vec_cap_bytes(&self.origins_scratch))
+            .saturating_add(map_cap_bytes(&self.overrides_scratch))
+            .saturating_add(vec_cap_bytes(&self.retained_origins_scratch))
+            .saturating_add(map_cap_bytes(&self.windowed_scratch))
+            .saturating_add(vec_cap_bytes(&self.kept_lists_scratch))
             .saturating_add(self.path_scratch.capacity())
             .saturating_add(vec_cap_bytes(&self.defer_patch_undo))
             .saturating_add(set_cap_bytes(&self.live_ids_scratch))
@@ -598,6 +690,13 @@ impl MemoReuseCache {
         clear_vec(&mut self.split_scratch, 64);
         clear_vec(&mut self.remount_spine, 64);
         clear_vec(&mut self.remount_old_to_new, 64);
+        clear_vec(&mut self.origins_scratch, 64);
+        self.overrides_scratch.clear();
+        shrink_map(&mut self.overrides_scratch, 16);
+        clear_vec(&mut self.retained_origins_scratch, 32);
+        self.windowed_scratch.clear();
+        shrink_map(&mut self.windowed_scratch, 8);
+        clear_vec(&mut self.kept_lists_scratch, 8);
         if crate::runtime::commit::flatten::plain_reuse::commit_deferred_text_patches(&mut self.defer_patch_undo) {
             self.defer_patch_gen = self.defer_patch_gen.wrapping_add(1);
         }

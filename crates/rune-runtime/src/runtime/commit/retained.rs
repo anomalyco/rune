@@ -115,7 +115,7 @@ impl Measurement<'_> {
         if let Some(cp) = self.splice_undo.take() {
             cp.rollback_measurement(self);
         }
-        self.retained.note_fallback(reason);
+        self.recycle_all_scratch(); self.retained.note_fallback(reason);
         SpliceOutcome::Fallback
     }
 
@@ -140,7 +140,7 @@ impl Measurement<'_> {
         let has_global_fit = self.retained.has_non_reusable_global || !prev_above_fit.is_empty();
 
         let old_len = self.nodes.len();
-        let mut dirty_ids = HashSet::with_capacity_and_hasher(ingress_order.len(), Default::default());
+        let mut rs = plan::take_retained_splice_scratch(); let plan::RetainedSpliceScratch { dirty_ids, extra_shader_reads, extra_layout_reads, parked_prev, spine_nodes, spine_siblings } = &mut *rs; if dirty_ids.capacity() < ingress_order.len() { dirty_ids.reserve(ingress_order.len()); }
         let mut plans: Vec<SplicePlan> = Vec::with_capacity(ingress_order.len());
 
         for region_id in ingress_order {
@@ -175,7 +175,7 @@ impl Measurement<'_> {
         let emptied = self.panic.enabled().then(|| self.memo.emptied()); let boundaries = self.enter_boundaries(false);
         let memo_guard = crate::memo::enter_retained(
             std::mem::take(self.memo),
-            &dirty_ids,
+            &*dirty_ids,
             self.env,
             self.system_accent,
             self.system_reduced_motion,
@@ -205,10 +205,8 @@ impl Measurement<'_> {
         let mut extra_a11y_read = false;
         let mut extra_caret_read = false;
         let mut extra_edr_read = false;
-        let mut extra_shader_reads = Vec::new();
         let mut extra_network_read = false;
         let mut extra_shortcuts_inhibit_read = false;
-        let mut extra_layout_reads = layout_read::LayoutReads::new();
         #[cfg(any(test, feature = "test-helpers"))]
         let mut built_order = Vec::with_capacity(plans.len());
 
@@ -220,7 +218,7 @@ impl Measurement<'_> {
                 for (plan_idx, plan) in plans.iter_mut().enumerate() {
                     active_plan_idx.set(Some(plan_idx));
                     let mut sub_cx = template_cx.clone();
-                    sub_cx.keyboard_inset_read = std::rc::Rc::new(std::cell::Cell::new(false));
+                    sub_cx.keyboard_inset_read = measure::scratch::acquire_keyboard_inset_read();
                     sub_cx.a11y_active = base_a11y_active;
                     sub_cx.zoom = base_zoom;
                     sub_cx.reduced_motion = base_reduced_motion;
@@ -288,13 +286,13 @@ impl Measurement<'_> {
                     .merge(region_replayed);
                     extra_edr_read |= child_cx.edr_headroom_read.get();
                     for hash in child_cx.shader_status_reads.into_inner() {
-                        cx::shader_status::note_shader_read(&mut extra_shader_reads, hash);
+                        cx::shader_status::note_shader_read(extra_shader_reads, hash);
                     }
                     extra_network_read |= child_cx.network_status_read.get();
                     extra_shortcuts_inhibit_read |= child_cx.shortcuts_inhibit_status_read.get();
                     for read in child_cx.layout_reads.into_inner() {
                         layout_read::note_read_at(
-                            &mut extra_layout_reads,
+                            extra_layout_reads,
                             &read.key,
                             read.same,
                             read.at,
@@ -398,12 +396,12 @@ impl Measurement<'_> {
         extra_a11y_read |= replayed.a11y_active;
         self.caret_read |= extra_caret_read || replayed.caret;
         self.edr_headroom_read |= extra_edr_read || replayed.edr_headroom;
-        for hash in extra_shader_reads.into_iter().chain(replayed.shader_statuses) {
+        for hash in extra_shader_reads.drain(..).chain(replayed.shader_statuses) {
             cx::shader_status::note_shader_read(&mut self.shader_status_reads, hash);
         }
         self.network_status_read |= extra_network_read || replayed.network_status;
         self.shortcuts_inhibit_status_read |= extra_shortcuts_inhibit_read || replayed.shortcuts_inhibit_status;
-        for read in extra_layout_reads.into_iter().chain(replayed.layout) {
+        for read in extra_layout_reads.drain(..).chain(replayed.layout) {
             layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at);
         }
 
@@ -443,7 +441,7 @@ impl Measurement<'_> {
             if let Some(ready) = in_place_ready {
                 (taffy, Vec::new(), ready.pending, ready.reused, Vec::new(), false, Some(ready.patch))
             } else {
-        self.next_overrides = if self.prev_overrides.is_empty() { HashMap::default() } else { let mut m = self.prev_overrides.clone(); for plan in &plans { for old in &self.nodes[(plan.old_idx + 1)..plan.subtree_end] { if old.geom_flags.has_local_override() { m.remove(&old.id); } } } m };
+        self.next_overrides.clear(); if !self.prev_overrides.is_empty() { self.next_overrides.clone_from(self.prev_overrides); for plan in &plans { for old in &self.nodes[(plan.old_idx + 1)..plan.subtree_end] { if old.geom_flags.has_local_override() { self.next_overrides.remove(&old.id); } } } }
         let mut on_spine = std::mem::take(&mut self.memo_reuse.remount_spine);
         on_spine.clear();
         on_spine.resize(old_len, false);
@@ -473,9 +471,6 @@ impl Measurement<'_> {
         old_to_new.clear();
         old_to_new.resize(old_len, u32::MAX);
         let empty_committed = HashMap::default();
-        let mut parked_prev: Vec<(usize, Node)> = Vec::new();
-        let mut spine_nodes: Vec<(usize, usize)> = Vec::new();
-        let mut spine_siblings: Vec<(usize, usize)> = Vec::new();
         let mut too_many_siblings = false;
         let mut post_flatten_blocker: Option<RetainedFallbackReason> = None;
 
@@ -880,6 +875,7 @@ impl Measurement<'_> {
             .map(|p| (p.id, p.snapshot))
             .collect();
 
+        self.recycle_windowed_scratch();
         SpliceOutcome::Measured(Measured {
             kind: relayout::CommitKind::Retained,
             layout,

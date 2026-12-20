@@ -1,6 +1,13 @@
 //! Reusable scratch buffers for Taffy leaf measurement in [`super::leaf_measure`].
 
+use std::cell::RefCell;
+
 use super::*;
+use crate::runtime::commit::measure::scratch::{
+    ScratchBuf, ScratchGuard, ScratchSlot, clear_shrink_map, clear_shrink_set, rest_slot,
+    take_slot, trim_slot, vec_cap_bytes,
+};
+use crate::runtime::rest::shrink_clear;
 
 /// Reusable per-solve scratch maps and wrapped-width snapshot for `compute_layout_inner`.
 ///
@@ -103,7 +110,7 @@ impl MeasureScratch {
     /// Clears and shrinks scratch buffers to bounded floors during rest and periodic trim.
     #[doc(hidden)]
     pub fn rest(&mut self) {
-        use crate::runtime::rest::{shrink_clear, shrink_map, shrink_set};
+        use crate::runtime::rest::{shrink_map, shrink_set};
         self.min_content.clear();
         shrink_map(&mut self.min_content, 16);
         self.min_content_width.clear();
@@ -112,4 +119,115 @@ impl MeasureScratch {
         self.dropped_in_measure.clear();
         shrink_set(&mut self.dropped_in_measure, 16);
     }
+}
+
+impl ScratchBuf for MeasureScratch {
+    #[inline]
+    fn clear(&mut self) {
+        MeasureScratch::clear(self);
+    }
+    fn cap(&mut self) {
+        clear_shrink_map(&mut self.min_content, 256);
+        clear_shrink_map(&mut self.min_content_width, 256);
+        shrink_clear(&mut self.prev_widths, 512);
+        clear_shrink_set(&mut self.dropped_in_measure, 256);
+    }
+    fn trim(&mut self) {
+        MeasureScratch::rest(self);
+    }
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        MeasureScratch::retained_bytes(self)
+    }
+}
+
+rune_core::tls::thread_local! {
+    static MEASURE_SCRATCH: RefCell<ScratchSlot<MeasureScratch>> =
+        const { RefCell::new(ScratchSlot::new()) };
+}
+
+fn rest_measure_scratch() {
+    rest_slot(&MEASURE_SCRATCH);
+}
+
+fn trim_measure_scratch() {
+    trim_slot(&MEASURE_SCRATCH);
+}
+
+/// Checks out a cleared [`MeasureScratch`] from TLS for a single Taffy layout call.
+#[inline]
+pub(super) fn take_measure_scratch() -> ScratchGuard<MeasureScratch> {
+    take_slot(&MEASURE_SCRATCH, rest_measure_scratch, trim_measure_scratch)
+}
+
+impl ScratchBuf for ChangedParagraphs {
+    #[inline]
+    fn clear(&mut self) {
+        Vec::clear(self);
+    }
+    fn cap(&mut self) {
+        shrink_clear(self, 256);
+    }
+    fn trim(&mut self) {
+        shrink_clear(self, 32);
+    }
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        vec_cap_bytes(self)
+    }
+}
+
+rune_core::tls::thread_local! {
+    static CHANGED_PARAGRAPHS: RefCell<ScratchSlot<ChangedParagraphs>> =
+        const { RefCell::new(ScratchSlot::new()) };
+}
+
+fn rest_changed_paragraphs() {
+    rest_slot(&CHANGED_PARAGRAPHS);
+}
+
+fn trim_changed_paragraphs() {
+    trim_slot(&CHANGED_PARAGRAPHS);
+}
+
+/// Checks out a cleared [`ChangedParagraphs`] buffer from TLS for `solve_inner`.
+#[inline]
+pub(crate) fn take_changed_paragraphs() -> ScratchGuard<ChangedParagraphs> {
+    take_slot(&CHANGED_PARAGRAPHS, rest_changed_paragraphs, trim_changed_paragraphs)
+}
+
+impl ScratchBuf for Vec<(usize, usize, bool)> {
+    #[inline]
+    fn clear(&mut self) {
+        Vec::clear(self);
+    }
+    fn cap(&mut self) {
+        shrink_clear(self, 256);
+    }
+    fn trim(&mut self) {
+        shrink_clear(self, 32);
+    }
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        vec_cap_bytes(self)
+    }
+}
+
+rune_core::tls::thread_local! {
+    static SORTED_SPANS: RefCell<ScratchSlot<Vec<(usize, usize, bool)>>> =
+        const { RefCell::new(ScratchSlot::new()) };
+}
+
+fn rest_sorted_spans() {
+    rest_slot(&SORTED_SPANS);
+}
+
+fn trim_sorted_spans() {
+    trim_slot(&SORTED_SPANS);
+}
+
+/// Checks out a cleared `Vec<(usize, usize, bool)>` scratch buffer for sorted/clean text spans.
+#[inline]
+pub(crate) fn take_sorted_spans() -> ScratchGuard<Vec<(usize, usize, bool)>> {
+    take_slot(&SORTED_SPANS, rest_sorted_spans, trim_sorted_spans)
 }

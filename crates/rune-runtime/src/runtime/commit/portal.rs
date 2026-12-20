@@ -9,8 +9,15 @@
 //! and attaches each portal root once into its target (or the window's root layer with a
 //! deduplicated diagnostic warning when no matching target exists).
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
+
+use super::measure::scratch::{
+    ScratchBuf, ScratchGuard, ScratchSlot, clear_shrink_map, clear_shrink_string, map_cap_bytes,
+    rest_slot, take_slot, trim_slot, vec_cap_bytes,
+};
+use crate::runtime::rest::shrink_clear;
 
 use rune_motion::Spring;
 
@@ -516,10 +523,11 @@ fn finalize_portal_content(
     if let Some(w) = meas.portal_warnings.as_deref_mut() {
         w.scans = w.scans.saturating_add(1);
     }
-    let mut extracted = Vec::new();
-    let mut targets: HashMap<String, TargetHost> = HashMap::default();
-    let mut cursor = Vec::new();
-    let mut path_buf = String::with_capacity(128);
+    let mut scratch = take_portal_scratch();
+    let PortalScratch { extracted, targets, cursor, path_buf } = &mut *scratch;
+    if path_buf.capacity() < 128 {
+        path_buf.reserve(128);
+    }
     let mut any_target_seen = overlay_target_gen() != target_start || portal_gen() == portal_start;
     let mut any_nested_portal = true;
 
@@ -529,11 +537,11 @@ fn finalize_portal_content(
         let default_ctx = AuthorCtx::default();
         collect_portals(
             root,
-            &mut path_buf,
+            path_buf,
             0,
             &default_ctx,
             &mut meas.portal_warnings,
-            &mut extracted,
+            extracted,
         );
         if extracted.is_empty() {
             return;
@@ -544,8 +552,8 @@ fn finalize_portal_content(
             collect_targets(
                 root,
                 None,
-                &mut cursor,
-                &mut targets,
+                cursor,
+                targets,
                 &mut meas.portal_warnings,
             );
         }
@@ -616,7 +624,7 @@ fn finalize_portal_content(
         let default_ctx = AuthorCtx::default();
         collect_portals(
             root,
-            &mut path_buf,
+            path_buf,
             0,
             &default_ctx,
             &mut meas.portal_warnings,
@@ -628,10 +636,10 @@ fn finalize_portal_content(
         while let Some(mut item) = queue.pop_front() {
             if scan_portal_flags(&item.content).0 {
                 nested.clear();
-                path_buf = portal_prefix(&item.owner_path, item.slot);
+                *path_buf = portal_prefix(&item.owner_path, item.slot);
                 collect_portals(
                     &mut item.content,
-                    &mut path_buf,
+                    path_buf,
                     0,
                     &item.ctx,
                     &mut meas.portal_warnings,
@@ -653,6 +661,56 @@ fn finalize_portal_content(
             host_at_mut(root, fb).push_child(content);
         }
     }
+}
+
+#[derive(Default)]
+struct PortalScratch {
+    extracted: Vec<ExtractedPortal>,
+    targets: HashMap<String, TargetHost>,
+    cursor: Vec<usize>,
+    path_buf: String,
+}
+
+impl ScratchBuf for PortalScratch {
+    #[inline]
+    fn clear(&mut self) {
+        self.extracted.clear();
+        self.targets.clear();
+        self.cursor.clear();
+        self.path_buf.clear();
+    }
+    fn cap(&mut self) {
+        shrink_clear(&mut self.extracted, 32);
+        clear_shrink_map(&mut self.targets, 32);
+        shrink_clear(&mut self.cursor, 32);
+        clear_shrink_string(&mut self.path_buf, 512);
+    }
+    fn trim(&mut self) {
+        shrink_clear(&mut self.extracted, 8);
+        clear_shrink_map(&mut self.targets, 8);
+        shrink_clear(&mut self.cursor, 16);
+        clear_shrink_string(&mut self.path_buf, 128);
+    }
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        vec_cap_bytes(&self.extracted)
+            .saturating_add(map_cap_bytes(&self.targets))
+            .saturating_add(vec_cap_bytes(&self.cursor))
+            .saturating_add(self.path_buf.capacity())
+    }
+}
+
+rune_core::tls::thread_local! {
+    static PORTAL_SCRATCH: RefCell<ScratchSlot<PortalScratch>> =
+        const { RefCell::new(ScratchSlot::new()) };
+}
+
+fn rest_portal_scratch() { rest_slot(&PORTAL_SCRATCH); }
+fn trim_portal_scratch() { trim_slot(&PORTAL_SCRATCH); }
+
+#[inline]
+fn take_portal_scratch() -> ScratchGuard<PortalScratch> {
+    take_slot(&PORTAL_SCRATCH, rest_portal_scratch, trim_portal_scratch)
 }
 
 /// Effective explicit [`EscapeBand`] on node `i`: its own [`El::escape_band`](crate::El::escape_band),

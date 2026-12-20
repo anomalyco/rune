@@ -135,7 +135,7 @@ impl Measurement<'_> {
             self.memo_reuse.reused_scratch = reused;
             nodes.clear();
             *self.spare_nodes = nodes;
-            *self.layout = layout;
+            *self.layout = layout; self.recycle_all_scratch();
             return None;
         }
         // The mounted rows are the ones shown, so none was culled.
@@ -143,7 +143,7 @@ impl Measurement<'_> {
         if self.committing {
             self.stats.layout_commit_kind = Some("relayout");
         }
-        Some((Measured {
+        self.recycle_windowed_scratch(); Some((Measured {
             kind: CommitKind::Relayout,
             layout,
             owns_layout: true,
@@ -396,7 +396,7 @@ impl Measurement<'_> {
         let mut above_fit_styles = Vec::new();
         let mut carried_non_reused = false;
         let mut bumped_reused_epoch = false;
-        let mut para_changed = text_layout::ChangedParagraphs::new();
+        let mut para_changed = text_layout::scratch::take_changed_paragraphs();
         for attempt in 0..2 {
             carried_non_reused = false;
             para_changed.clear();
@@ -521,7 +521,7 @@ impl Measurement<'_> {
                 &[]
             };
             if para_changed.len() > 1 {
-                rune_core::sort::sort_by_u64_key_stable(&mut para_changed, |&(idx, _)| idx as u64);
+                rune_core::sort::sort_by_u64_key_stable(&mut *para_changed, |&(idx, _)| idx as u64);
                 para_changed.dedup_by_key(|(idx, _)| *idx);
             }
             let (mut clean_idx, mut span_idx, mut pc_idx, mut i) = (0usize, 0usize, 0usize, 0usize);

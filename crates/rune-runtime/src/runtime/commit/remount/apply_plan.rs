@@ -32,8 +32,9 @@ const EMPTY_ROLE_PORTAL: u8 = 1 << 2;
 /// virtual container, every interior descendant inside one, every ancestor on their spine to the
 /// root, and any portal/overlay node (plus its descendants). Only unmarked nodes are proven
 /// exterior and eligible for resting `live_width` / `live_height` admission.
-fn empty_remount_protected_roles(nodes: &[Node]) -> Vec<u8> {
-    let mut roles = vec![0u8; nodes.len()];
+fn empty_remount_protected_roles(nodes: &[Node], roles: &mut Vec<u8>) {
+    roles.clear();
+    roles.resize(nodes.len(), 0);
     for (i, n) in nodes.iter().enumerate() {
         let is_scope_root = n.scroll.is_some() || n.virtual_list() || n.virtual_items();
         if is_scope_root
@@ -59,7 +60,6 @@ fn empty_remount_protected_roles(nodes: &[Node]) -> Vec<u8> {
             }
         }
     }
-    roles
 }
 
 impl Measurement<'_> {
@@ -94,8 +94,9 @@ impl Measurement<'_> {
         }
 
         let mut any_kept = false;
-        let mut relayout_text: Vec<usize> = Vec::new();
-        let mut protected_roles: Option<Vec<u8>> = None;
+        let mut apply_scratch = super::take_remount_apply_scratch();
+        let super::RemountApplyScratch { relayout_text, protected_roles, .. } = &mut *apply_scratch;
+        let mut roles_built = false;
         if can_skip_solve {
             for (i, n) in self.nodes.iter().enumerate() {
                 if n.is_secure()
@@ -105,9 +106,11 @@ impl Measurement<'_> {
                     break;
                 }
                 if boundary::node_has_boundary_hazard(n) {
-                    let roles = protected_roles
-                        .get_or_insert_with(|| empty_remount_protected_roles(self.nodes));
-                    if roles[i] != 0
+                    if !roles_built {
+                        empty_remount_protected_roles(self.nodes, protected_roles);
+                        roles_built = true;
+                    }
+                    if protected_roles[i] != 0
                         || boundary::node_has_exterior_hazard(
                             n,
                             true,
@@ -195,7 +198,7 @@ impl Measurement<'_> {
             }
             let mut text_visited = 0usize;
             let mut span_idx = 0usize;
-            for &i in &relayout_text {
+            for &i in relayout_text.iter() {
                 if self.layout_remount_text_at(
                     &mut taffy,
                     text,
@@ -251,7 +254,7 @@ impl Measurement<'_> {
             self.memo_reuse.reused_scratch = reused;
             self.virtual_items.clear_staged();
             self.memo_reuse.remount_clean_scrollport = None;
-            *self.layout = layout;
+            *self.layout = layout; self.recycle_all_scratch();
             return RemountOutcome::Retry;
         }
         if self.committing {
@@ -262,7 +265,7 @@ impl Measurement<'_> {
                 self.stats.layout_commit_kind = Some("remount_full");
             }
         }
-        RemountOutcome::Measured(Measured {
+        self.recycle_windowed_scratch(); RemountOutcome::Measured(Measured {
             kind: relayout::CommitKind::Remount,
             layout,
             owns_layout: true,
@@ -311,7 +314,7 @@ impl Measurement<'_> {
         if plans.is_empty() {
             return self.finish_empty_remount(text, &boundary_env);
         }
-        let mut kept_rows = HashSet::default();
+        let mut apply_scratch = super::take_remount_apply_scratch(); let kept_rows = &mut apply_scratch.kept_rows;
         for plan in &plans {
             match plan {
                 Plan::List(plan) => {
@@ -349,7 +352,7 @@ impl Measurement<'_> {
         let emptied = self.panic.enabled().then(|| self.memo.emptied()); let boundaries = self.enter_boundaries(false);
         let memo = crate::memo::enter_partial(
             std::mem::take(self.memo),
-            &kept_rows,
+            &*kept_rows,
             self.env,
             self.system_accent,
             self.system_reduced_motion,
@@ -729,7 +732,7 @@ impl Measurement<'_> {
             self.memo_reuse.reused_scratch = reused;
             self.virtual_items.clear_staged();
             self.memo_reuse.remount_clean_scrollport = None;
-            *self.layout = layout;
+            *self.layout = layout; self.recycle_all_scratch();
             return RemountOutcome::Retry;
         }
         if self.committing {
@@ -746,7 +749,7 @@ impl Measurement<'_> {
                 self.stats.layout_commit_kind = Some("remount_full");
             }
         }
-        RemountOutcome::Measured(Measured {
+        self.recycle_windowed_scratch(); RemountOutcome::Measured(Measured {
             kind: relayout::CommitKind::Remount,
             layout,
             owns_layout: true,

@@ -705,15 +705,12 @@ fn set_deferred_tracked(n: &mut Node, on: bool, changed: &mut bool) {
     if plan.is_empty() {
         return Vec::new();
     }
-    let results: Vec<Option<rune_layout::ScrollCullResult>> = taffy
-        .scroll_cull_targets()
-        .iter()
-        .map(|t| t.result)
-        .collect();
+    let mut results = cache::take_cull_results();
+    results.extend(taffy.scroll_cull_targets().iter().map(|t| t.result));
     let mut out = Vec::new();
     let mut changed = false;
 
-    for (pl, target_result) in plan.lists.iter().zip(results) {
+    for (pl, &target_result) in plan.lists.iter().zip(results.iter()) {
         let vp_id = if nodes[pl.vp_idx].id != NodeId(0) {
             nodes[pl.vp_idx].id
         } else {

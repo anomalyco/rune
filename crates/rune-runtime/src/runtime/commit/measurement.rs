@@ -287,6 +287,28 @@ impl Measurement<'_> {
     }
 }
 
+impl Measurement<'_> {
+    /// Returns transient virtual-windowing staging buffers to `MemoReuseCache`.
+    #[inline]
+    pub(crate) fn recycle_windowed_scratch(&mut self) {
+        self.memo_reuse.recycle_windowed(
+            std::mem::take(&mut self.windowed),
+            std::mem::take(&mut self.kept_lists),
+        );
+    }
+
+    /// Returns all per-measurement scratch buffers before returning from an aborted pass.
+    #[inline]
+    pub(crate) fn recycle_all_scratch(&mut self) {
+        self.memo_reuse.recycle_geom_scratch(
+            std::mem::take(&mut self.next_origins),
+            std::mem::take(&mut self.next_overrides),
+            false,
+        );
+        self.recycle_windowed_scratch();
+    }
+}
+
 impl CommitState {
     /// Restores any nodes moved out of `old_nodes` and recycles `measured`'s buffers before a
     /// commit pass re-measures.
@@ -318,6 +340,7 @@ impl CommitState {
                 &mut measured.layout,
             );
             self.memo_reuse.retained_scratch = patch.old_interior;
+            self.memo_reuse.recycle_geom_scratch(patch.old_interior_origins, HashMap::default(), true);
         } else {
             crate::runtime::commit::flatten::plain_reuse::restore_moved_and_undo(
                 old_nodes,
@@ -333,6 +356,10 @@ impl CommitState {
             );
             measured.nodes.clear();
             *spare_nodes = measured.nodes;
+        }
+        self.memo_reuse.recycle_geom_scratch(measured.root_origins, measured.local_overrides, false);
+        if let Some(reads) = measured.shader_status_reads {
+            measure::scratch::recycle_shader_status_reads(reads);
         }
         if let Some(mut pending) = measured.memo_flattened {
             pending.clear();

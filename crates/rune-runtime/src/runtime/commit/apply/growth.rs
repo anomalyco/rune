@@ -125,7 +125,7 @@ impl RuntimeCore {
         let list = self.commit.virtuals.get(nodes[c].path.as_str());
         let is_virtual = list.is_some();
         let mut out_of_flow_single: Option<NodeId> = None;
-        let mut out_of_flow_extra: Vec<NodeId> = Vec::new();
+        let mut local_scratch = helpers::take_growth_local_scratch(); let helpers::GrowthLocalScratch { out_of_flow_extra, causal_deltas } = &mut *local_scratch;
         scratch.rows.clear();
         for (j, node) in nodes.iter().enumerate().skip(c + 1) {
             if node.parent().is_none_or(|p| p < c) { break; }
@@ -173,7 +173,6 @@ impl RuntimeCore {
         };
         let prev_gap = stack.prev_gap;
         let mut live_slot_count = stack.layout_slots.len();
-        let mut causal_deltas: Vec<(NodeId, f64)> = Vec::new();
         scratch.new_ids.clear();
         scratch.new_ids.extend(rows.iter().map(|&j| nodes[j].id));
         let new_ids = &scratch.new_ids;
@@ -725,7 +724,7 @@ impl RuntimeCore {
             stack.nested_deficits.retain(|id, _| new_set.contains(id));
         }
         if !causal_deltas.is_empty() {
-            apply_causal_pinned_deltas(&order, &causal_deltas, &mut stack.pinned_after, &mut local_spare, &mut local_avail);
+            apply_causal_pinned_deltas(&order, causal_deltas, &mut stack.pinned_after, &mut local_spare, &mut local_avail);
         }
         stack.layout_slots.retain(|id, _| new_set.contains(id));
         stack.prev_gap = stack.gap;

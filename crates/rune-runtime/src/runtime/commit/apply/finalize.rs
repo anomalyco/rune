@@ -457,7 +457,7 @@ impl RuntimeCore {
                 next_overrides.remove(&ex.id);
             }
         }
-        self.tree.local_overrides = next_overrides; self.tree.root_origins = next_origins;
+        self.commit.memo_reuse.recycle_geom_scratch(std::mem::replace(&mut self.tree.root_origins, next_origins), std::mem::replace(&mut self.tree.local_overrides, next_overrides), in_place.is_some());
         if !self.tree.hidden_boxes.is_empty() {
             self.tree.hidden_boxes = Vec::new();
         }
