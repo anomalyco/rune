@@ -139,48 +139,6 @@ fn has_rtl_or_bidi_controls(text: &str) -> bool {
     })
 }
 
-/// Whether `slice` is one of the parser's synthetic `Style::CodePad` delimiters (which only hold
-/// `U+200B`, `U+202F`, and paired `LRI`/`PDI` marks around inline code).
-fn is_code_pad_delimiter(slice: &str) -> bool {
-    matches!(
-        slice,
-        parser::OPEN
-            | parser::CLOSE
-            | parser::BREAK_OPEN
-            | parser::BREAK_CLOSE
-            | parser::LINK_OPEN
-            | parser::LINK_CLOSE
-    )
-}
-
-/// Like [`has_rtl_or_bidi_controls`], skipping the parser's own `Style::CodePad` delimiters so
-/// pure-LTR prose with inline code is not wrapped in a redundant outer `LRI`/`PDI` pair. Code
-/// contents (`Style::Code`) and any user-authored controls outside `Style::CodePad` are scanned.
-fn inline_has_rtl_or_bidi_controls(inl: &Inline) -> bool {
-    if inl.text.is_ascii() {
-        return false;
-    }
-    let mut at = 0;
-    for s in &inl.spans {
-        if s.2 != Style::CodePad {
-            continue;
-        }
-        let (a, b) = (s.0 as usize, s.1 as usize);
-        if a < at {
-            // Unsorted spans (not produced by the parser): keep isolates conservatively.
-            return true;
-        }
-        if !inl.text.get(a..b).is_some_and(is_code_pad_delimiter) {
-            continue;
-        }
-        if inl.text.get(at..a).is_some_and(has_rtl_or_bidi_controls) {
-            return true;
-        }
-        at = b;
-    }
-    inl.text.get(at..).is_some_and(has_rtl_or_bidi_controls)
-}
-
 /// The direction of `text`'s first strong character outside the sorted `runs`.
 fn dir_outside(text: &str, runs: &[Range<usize>]) -> Option<Direction> {
     let mut at = 0;
@@ -237,7 +195,9 @@ pub(super) fn apply_inline_bidi_with(
     dir: Option<Direction>,
     runs: Vec<Range<usize>>,
 ) -> El {
-    let e = if runs.is_empty() || (dir == Some(Direction::Ltr) && !inline_has_rtl_or_bidi_controls(inl)) {
+    // Keep `Style::CodePad` blocks isolated: `parser::CLOSE` ends in `\u{202f}\u{202f}`, relying
+    // on the outer `\u{2069}` so line wrapping preserves trailing pad width (already non-ASCII).
+    let e = if runs.is_empty() || (dir == Some(Direction::Ltr) && !has_rtl_or_bidi_controls(&inl.text)) {
         e
     } else {
         runs.into_iter().fold(e, |e, r| e.isolate(r, Direction::Ltr))
@@ -305,7 +265,6 @@ mod tests {
     #[test]
     fn skips_isolates_only_on_pure_ltr_inline_blocks() {
         for pure_ltr in [
-            "Run `foo` now",
             "Run src/app.ts --no-verify v2.14.0",
             "What's happening in half-open mode",
             "Visit https://example.com/a today",
@@ -324,6 +283,9 @@ mod tests {
         }
 
         for (src, expected_dir) in [
+            ("Run `foo` now", Direction::Ltr),
+            ("Run `test`", Direction::Ltr),
+            ("See [`foo`](https://example.com)", Direction::Ltr),
             ("\u{0645}\u{0631}\u{062D}\u{0628}\u{0627} `foo`", Direction::Rtl),
             ("Run `foo` \u{0645}\u{0631}\u{062D}\u{0628}\u{0627}", Direction::Ltr),
             ("\u{05E9}\u{05DC}\u{05D5}\u{05DD} `foo`", Direction::Rtl),
