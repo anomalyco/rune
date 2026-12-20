@@ -9,19 +9,164 @@ mod bvh;
 mod fallback;
 mod ring;
 
-use rune_core::fx::FxHashSet;
+use std::cell::{Cell, RefCell, RefMut};
+
+use rune_core::fx::{FxBuildHasher, FxHashSet};
+use rune_core::rest_hooks::{hash_usable_cap, register_thread_rest_hook, register_thread_trim_hook};
 
 use super::FillRule;
 use super::planar::{
     self, cross2, extract_boundary_loops, has_intersections_or_touches, is_filled, loop_area2,
     scale_eps, signed_area2, winding_number, winding_number_indexed,
 };
+pub(crate) use bvh::{clear_ear_ring_scratch, trim_ear_ring_scratch_active};
+#[cfg(test)]
+pub(crate) use bvh::ear_ring_scratch_bytes;
 use ring::{ear_clip_ring, insert_loop_edges, stitch_holes};
 
 const MAX_FAST_COORD: f32 = 1e14;
 const X_INDEX_MIN_N: usize = 20;
 const STACK_CAP: usize = 256;
 const REMOVED: u32 = u32::MAX;
+const NO_HOLE: u32 = u32::MAX;
+const MAX_RETAINED_CAP: usize = 4_096;
+const ACTIVE_TRIM_CAP: usize = 1_024;
+
+#[inline]
+fn trim_vec<T>(v: &mut Vec<T>, max_cap: usize) {
+    v.clear();
+    if v.capacity() > max_cap {
+        *v = Vec::new();
+    }
+}
+
+#[inline]
+fn trim_set<T>(s: &mut FxHashSet<T>, max_cap: usize) {
+    s.clear();
+    if s.capacity() > hash_usable_cap(max_cap) {
+        *s = FxHashSet::with_hasher(FxBuildHasher);
+    }
+}
+
+/// Reused scratch for hole-to-outer assignment and per-outer boundary-edge masks in
+/// [`triangulate_compound`]. Kept in its own TLS `RefCell` disjoint from `PLANAR_SCRATCH` and
+/// `EAR_RING_SCRATCH` so nested calls never trigger fallback allocations.
+struct TriangulateScratch {
+    outer_meta: Vec<(f64, [f64; 4])>,
+    hole_head: Vec<u32>,
+    hole_tail: Vec<u32>,
+    hole_next: Vec<u32>,
+    hole_indices: Vec<u32>,
+    boundary_edges: FxHashSet<(usize, usize)>,
+}
+
+impl TriangulateScratch {
+    const fn new() -> Self {
+        Self {
+            outer_meta: Vec::new(),
+            hole_head: Vec::new(),
+            hole_tail: Vec::new(),
+            hole_next: Vec::new(),
+            hole_indices: Vec::new(),
+            boundary_edges: FxHashSet::with_hasher(FxBuildHasher),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.outer_meta.clear();
+        self.hole_head.clear();
+        self.hole_tail.clear();
+        self.hole_next.clear();
+        self.hole_indices.clear();
+        self.boundary_edges.clear();
+    }
+
+    fn trim_to(&mut self, max_cap: usize) {
+        trim_vec(&mut self.outer_meta, max_cap);
+        trim_vec(&mut self.hole_head, max_cap);
+        trim_vec(&mut self.hole_tail, max_cap);
+        trim_vec(&mut self.hole_next, max_cap);
+        trim_vec(&mut self.hole_indices, max_cap);
+        trim_set(&mut self.boundary_edges, max_cap);
+    }
+
+    fn clear_all(&mut self) {
+        *self = Self::new();
+    }
+
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.outer_meta.capacity() * size_of::<(f64, [f64; 4])>()
+            + (self.hole_head.capacity()
+                + self.hole_tail.capacity()
+                + self.hole_next.capacity()
+                + self.hole_indices.capacity())
+                * size_of::<u32>()
+            + self.boundary_edges.capacity() * (size_of::<(usize, usize)>() + 1)
+    }
+}
+
+rune_core::tls::thread_local! {
+    static TRIANGULATE_SCRATCH: RefCell<TriangulateScratch> =
+        const { RefCell::new(TriangulateScratch::new()) };
+    static TRIANGULATE_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn clear_triangulate_scratch() {
+    TRIANGULATE_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                scratch.clear_all();
+            }
+        })
+        .ok();
+}
+
+pub(crate) fn trim_triangulate_scratch_active() {
+    TRIANGULATE_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                scratch.trim_to(ACTIVE_TRIM_CAP);
+            }
+        })
+        .ok();
+}
+
+#[cfg(test)]
+pub(crate) fn triangulate_scratch_bytes() -> usize {
+    TRIANGULATE_SCRATCH
+        .try_with(|cell| cell.try_borrow().map_or(0, |s| s.heap_bytes()))
+        .unwrap_or(0)
+}
+
+fn with_triangulate_scratch<R>(f: impl FnOnce(&mut TriangulateScratch) -> R) -> R {
+    struct ScratchGuard<'a>(RefMut<'a, TriangulateScratch>);
+    impl Drop for ScratchGuard<'_> {
+        fn drop(&mut self) {
+            self.0.trim_to(MAX_RETAINED_CAP);
+        }
+    }
+    if !TRIANGULATE_HOOKS_REGISTERED.try_with(|c| c.replace(true)).unwrap_or(true) {
+        register_thread_rest_hook(clear_triangulate_scratch);
+        register_thread_trim_hook(trim_triangulate_scratch_active);
+    }
+    let mut f = Some(f);
+    if let Ok(res) = TRIANGULATE_SCRATCH.try_with(|cell| {
+        let run = f.take().expect("triangulate scratch closure consumed once");
+        match cell.try_borrow_mut() {
+            Ok(guard) => {
+                let mut scoped = ScratchGuard(guard);
+                scoped.0.clear();
+                run(&mut scoped.0)
+            }
+            Err(_) => run(&mut TriangulateScratch::new()),
+        }
+    }) {
+        return res;
+    }
+    f.expect("triangulate scratch closure consumed once")(&mut TriangulateScratch::new())
+}
 
 /// Ear-clips a simple polygon. Each triangle is three vertex indices and a mask of which of its
 /// edges (a→b, b→c, c→a as bits 0, 1, 2) lie on the polygon's boundary.
@@ -227,52 +372,89 @@ pub fn triangulate_compound(contours: &[Vec<[f32; 2]>], rule: FillRule) -> Trian
         return (Vec::new(), Vec::new());
     }
 
-    // Attach each hole to its immediate enclosing outer loop (smallest positive area).
-    let outer_meta: Vec<(f64, [f64; 4])> = loops
-        .outers
-        .iter()
-        .map(|o| (loop_area2(&loops.vertices, o), loop_bbox(&loops.vertices, o)))
-        .collect();
-    let mut holes_of: Vec<Vec<Vec<usize>>> = vec![Vec::new(); loops.outers.len()];
+    let triangles = with_triangulate_scratch(|scratch| {
+        let has_any_holes = !loops.holes.is_empty();
+        if has_any_holes {
+            assert!(
+                u32::try_from(loops.holes.len()).is_ok(),
+                "hole count exceeds u32 index capacity"
+            );
+            // Attach each hole to its immediate enclosing outer loop (smallest positive area)
+            // using a FIFO intrusive list so tie-break order matches `loops.holes`.
+            scratch.outer_meta.extend(
+                loops
+                    .outers
+                    .iter()
+                    .map(|o| (loop_area2(&loops.vertices, o), loop_bbox(&loops.vertices, o))),
+            );
+            scratch.hole_head.resize(loops.outers.len(), NO_HOLE);
+            scratch.hole_tail.resize(loops.outers.len(), NO_HOLE);
+            scratch.hole_next.resize(loops.holes.len(), NO_HOLE);
 
-    for hole in loops.holes {
-        if hole.len() < 3 {
-            continue;
-        }
-        let (a, b) = (loops.vertices[hole[0]], loops.vertices[hole[1]]);
-        let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
-        let mut parent: Option<(usize, f64)> = None;
-        for (oi, outer) in loops.outers.iter().enumerate() {
-            let (area, bb) = outer_meta[oi];
-            if mid[0] < bb[0] - eps || mid[0] > bb[2] + eps || mid[1] < bb[1] - eps || mid[1] > bb[3] + eps {
-                continue;
-            }
-            if winding_number_indexed(&loops.vertices, outer, mid) != 0 {
-                if parent.is_none_or(|(_, best)| area < best) {
-                    parent = Some((oi, area));
+            for (hi, hole) in loops.holes.iter().enumerate() {
+                if hole.len() < 3 {
+                    continue;
+                }
+                let (a, b) = (loops.vertices[hole[0]], loops.vertices[hole[1]]);
+                let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+                let mut parent: Option<(usize, f64)> = None;
+                for (oi, outer) in loops.outers.iter().enumerate() {
+                    let (area, bb) = scratch.outer_meta[oi];
+                    if mid[0] < bb[0] - eps
+                        || mid[0] > bb[2] + eps
+                        || mid[1] < bb[1] - eps
+                        || mid[1] > bb[3] + eps
+                    {
+                        continue;
+                    }
+                    if winding_number_indexed(&loops.vertices, outer, mid) != 0 {
+                        if parent.is_none_or(|(_, best)| area < best) {
+                            parent = Some((oi, area));
+                        }
+                    }
+                }
+                if let Some((oi, _)) = parent {
+                    let hi_u32 = hi as u32;
+                    let tail = scratch.hole_tail[oi];
+                    if tail == NO_HOLE {
+                        scratch.hole_head[oi] = hi_u32;
+                    } else {
+                        scratch.hole_next[tail as usize] = hi_u32;
+                    }
+                    scratch.hole_tail[oi] = hi_u32;
                 }
             }
         }
-        if let Some((oi, _)) = parent {
-            holes_of[oi].push(hole);
-        }
-    }
 
-    let mut triangles = Vec::new();
-    for (oi, outer) in loops.outers.into_iter().enumerate() {
-        let mut boundary_edges = FxHashSet::default();
-        insert_loop_edges(&mut boundary_edges, &outer);
-        let holes = std::mem::take(&mut holes_of[oi]);
-        for h in &holes {
-            insert_loop_edges(&mut boundary_edges, h);
+        let mut triangles = Vec::new();
+        for (oi, outer) in loops.outers.into_iter().enumerate() {
+            scratch.boundary_edges.clear();
+            insert_loop_edges(&mut scratch.boundary_edges, &outer);
+            scratch.hole_indices.clear();
+            if has_any_holes {
+                let mut cur = scratch.hole_head[oi];
+                while cur != NO_HOLE {
+                    insert_loop_edges(&mut scratch.boundary_edges, &loops.holes[cur as usize]);
+                    scratch.hole_indices.push(cur);
+                    cur = scratch.hole_next[cur as usize];
+                }
+            }
+            let has_holes = !scratch.hole_indices.is_empty();
+            let mut ring = outer;
+            if has_holes {
+                stitch_holes(&loops.vertices, &mut ring, &loops.holes, &scratch.hole_indices, eps);
+            }
+            ear_clip_ring(
+                &loops.vertices,
+                ring,
+                &mut scratch.boundary_edges,
+                has_holes,
+                eps,
+                &mut triangles,
+            );
         }
-        let has_holes = !holes.is_empty();
-        let mut ring = outer;
-        if has_holes {
-            stitch_holes(&loops.vertices, &mut ring, holes, eps);
-        }
-        ear_clip_ring(&loops.vertices, ring, &mut boundary_edges, has_holes, eps, &mut triangles);
-    }
+        triangles
+    });
 
     let verts: Vec<[f32; 2]> = loops
         .vertices
