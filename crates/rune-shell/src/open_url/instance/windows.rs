@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use rune_win32::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use rune_win32::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
@@ -167,8 +167,8 @@ impl Drop for Listener {
     // The name is free, and the app holds nothing a next process needs: say so, so that one
     // claims now rather than once this process has ended (`released`). A manual-reset event,
     // set; its handle stays open, so it lasts as long as this process.
-    // SAFETY: the name is NUL-terminated and outlives the call.
-    unsafe { CreateEventW(std::ptr::null(), 1, 1, released_name(GetCurrentProcessId()).as_ptr()) };
+    // SAFETY: the name is NUL-terminated and outlives the call; `SetEvent` wakes pre-created waiters.
+    unsafe { let e = CreateEventW(std::ptr::null(), 1, 1, released_name(GetCurrentProcessId()).as_ptr()); if !e.is_null() { SetEvent(e); } }
 }
 
 /// The event a process sets once it has let go of the name itself ([`release`]), per session.
@@ -197,7 +197,7 @@ impl Drop for Listener {
 #[doc(hidden)] pub fn claim(id: &str) -> bool {
     // A launch a quitting process handed on (`relaunch::spawn_with`) waits for that process to
     // let go of the name (`release_instance`, or its end): sending to it would only come back.
-    let handed = crate::relaunch::handed_from().map(|pid| (pid, crate::time::now() + HANDED_WAIT));
+    let handed = crate::relaunch::handed_from().map(|pid| (pid, crate::time::now() + HANDED_WAIT, Process::open(pid)));
     // A name held by a process that doesn't answer (killed, and still being torn down: its
     // pipe stays until the last of its threads goes) is passed over for the next.
     for generation in 0..GENERATIONS {
@@ -213,12 +213,12 @@ impl Drop for Listener {
                 Err(_) => return true,
             }
             // Once it has let go itself, whoever holds the name now is asked.
-            if let Some((pid, until)) = handed
-                && crate::time::now() < until
-                && crate::relaunch::alive(pid)
-                && !released(pid)
+            if let Some((pid, until, process)) = handed.as_ref()
+                && crate::time::now() < *until
+                && !process.ended()
+                && !released(*pid)
             {
-                std::thread::sleep(Duration::from_millis(1));
+                process.wait_or_released(*pid, *until);
                 continue;
             }
             match send(&name, if slow.is_some() { ANSWER_LIVE } else { ANSWER_WITHIN }) {
@@ -267,7 +267,7 @@ impl Drop for Listener {
     let until = crate::time::now() + HANDED_WAIT;
     // One handle for the whole wait: once `server` is gone its pid can be another process's.
     let process = Process::open(server);
-    let mut gone_at = None;
+    let (mut gone_at, mut backoff) = (None, Duration::from_millis(1));
     while crate::time::now() < until {
         match create(name) {
             // Let go by `release`: it holds nothing this process needs. Freed by its teardown
@@ -275,7 +275,7 @@ impl Drop for Listener {
             // files): keep the name, but answer only once the process object is signalled.
             Ok(pipe) => {
                 if !released(server) {
-                    process.wait_until(until);
+                    process.wait_or_released(server, until);
                 }
                 return Free::Claimed(pipe);
             }
@@ -285,11 +285,12 @@ impl Drop for Listener {
             Err(ERROR_ACCESS_DENIED) => {}
             Err(_) => return Free::Ask,
         }
-        // Gone, yet its name is still held: not for long, or not by it.
-        if process.ended() && gone_at.get_or_insert_with(crate::time::now).elapsed() > ANSWER_WITHIN {
-            return Free::Ask;
-        }
-        std::thread::sleep(Duration::from_millis(1));
+        if !process.ended() { process.wait_or_released(server, until); continue; }
+        // Gone, yet its name is still held: wait briefly with bounded backoff before asking.
+        let left = ANSWER_WITHIN.saturating_sub(gone_at.get_or_insert_with(crate::time::now).elapsed());
+        if left.is_zero() { return Free::Ask; }
+        std::thread::sleep(backoff.min(left).min(until.saturating_duration_since(crate::time::now())));
+        backoff = (backoff * 2).min(Duration::from_millis(16));
     }
     if process.ended() { Free::Ask } else { Free::Held }
 }
@@ -316,6 +317,36 @@ impl Process {
         let left = until.saturating_duration_since(crate::time::now()).as_millis().min(u128::from(u32::MAX - 1)) as u32;
         // SAFETY: the handle is open until `drop`.
         unsafe { WaitForSingleObject(h, left) };
+    }
+
+    /// Blocks until `self` exits, `pid` signals its release event, or `until` elapses.
+    fn wait_or_released(&self, pid: u32, until: Instant) {
+        let Some(h) = self.0 else { return };
+        let rem = until.saturating_duration_since(crate::time::now());
+        if rem.is_zero() { return; }
+        let left = rem.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
+        let name = released_name(pid);
+        // SAFETY: `name` is NUL-terminated and outlives the call; closed below if non-null.
+        let ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+        if !ev.is_null() {
+            // SAFETY: `h` is open until `drop`; `ev` was returned above and is closed once.
+            let res = unsafe { let r = WaitForMultipleObjects(2, [h, ev].as_ptr(), 0, left); CloseHandle(ev); r };
+            if res == WAIT_FAILED { std::thread::sleep(rem.min(Duration::from_millis(10))); }
+            return;
+        }
+        let mut slice = 1u32;
+        while !released(pid) {
+            let rem = until.saturating_duration_since(crate::time::now());
+            if rem.is_zero() { return; }
+            let ms = rem.as_millis().clamp(1, u128::from(slice)) as u32;
+            // SAFETY: `h` is open until `drop`.
+            let res = unsafe { WaitForSingleObject(h, ms) };
+            if res != WAIT_TIMEOUT {
+                if res == WAIT_FAILED { std::thread::sleep(rem.min(Duration::from_millis(u64::from(slice)))); }
+                return;
+            }
+            slice = (slice * 2).min(50);
+        }
     }
 }
 
