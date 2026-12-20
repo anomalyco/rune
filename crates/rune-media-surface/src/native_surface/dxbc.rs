@@ -14,12 +14,27 @@
 
 include!("dxbc_hash.rs");
 
-const VERTEX: &[u8] = include_bytes!("../../shaders/dxbc/video.vs.dxbc");
-const FRAGMENT: &[u8] = include_bytes!("../../shaders/dxbc/video.fs.dxbc");
+static VERTEX: &[u8] = include_bytes!("../../shaders/dxbc/video.vs.dxbc");
+static FRAGMENT: &[u8] = include_bytes!("../../shaders/dxbc/video.fs.dxbc");
 
 /// `make`'s pipeline from the precompiled stages, or `None` (the caller compiles the WGSL) when this
 /// isn't a DX12 device that takes bytecode, the bytecode isn't this WGSL's, or the driver refuses it.
-pub(super) fn pipeline(device: &rune_gpu::Device, make: impl FnOnce(&rune_gpu::ShaderModule, &rune_gpu::ShaderModule) -> rune_gpu::RenderPipeline) -> Option<rune_gpu::RenderPipeline> {
+#[inline]
+pub(super) fn pipeline(
+    device: &rune_gpu::Device,
+    make: impl FnOnce(&rune_gpu::ShaderModule, &rune_gpu::ShaderModule) -> rune_gpu::RenderPipeline,
+) -> Option<rune_gpu::RenderPipeline> {
+    let mut make = Some(make);
+    pipeline_inner(device, &mut |vertex: &rune_gpu::ShaderModule, fragment: &rune_gpu::ShaderModule| {
+        make.take().map(|f| f(vertex, fragment))
+    })
+}
+
+#[inline(never)]
+fn pipeline_inner(
+    device: &rune_gpu::Device,
+    make: &mut dyn FnMut(&rune_gpu::ShaderModule, &rune_gpu::ShaderModule) -> Option<rune_gpu::RenderPipeline>,
+) -> Option<rune_gpu::RenderPipeline> {
     if device.adapter_info().backend != rune_gpu::Backend::Dx12 {
         return None;
     }
@@ -33,7 +48,7 @@ pub(super) fn pipeline(device: &rune_gpu::Device, make: impl FnOnce(&rune_gpu::S
         &device.create_shader_dxbc(Some("video"), FRAGMENT),
     );
     let refused = rune_core::task::block_on(internal.pop()).or(rune_core::task::block_on(validation.pop()));
-    let Some(error) = refused else { return Some(made) };
+    let Some(error) = refused else { return made };
     static SAID: std::sync::Once = std::sync::Once::new();
     let mut diag = None;
     SAID.call_once(|| {

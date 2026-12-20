@@ -278,7 +278,41 @@ fn pinned_fresh(at: usize, spec: super::variant::DxbcPinnedSpec) -> bool {
     }
     is_fresh
 }
+#[inline(never)]
+fn load_pair_inner(
+    device: &rune_gpu::Device,
+    (vertex, fragment): (&'static [u8], &'static [u8]),
+    entries: [&'static str; 2],
+    what: &str,
+    fresh: &mut dyn FnMut() -> bool,
+    otherwise: &str,
+    make_pipeline: &mut dyn FnMut(&Shaders),
+) -> Option<Shaders> {
+    let mut shaders_out = None;
+    let ok = load_modules_inner(
+        device,
+        &[(vertex, entries[0]), (fragment, entries[1])],
+        what,
+        fresh,
+        otherwise,
+        &mut |modules: &[rune_gpu::ShaderModule]| {
+            let [vs, fs] = modules else {
+                return;
+            };
+            let shaders = Shaders {
+                vertex: vs.clone(),
+                fragment: fs.clone(),
+                precompiled: true,
+            };
+            make_pipeline(&shaders);
+            shaders_out = Some(shaders);
+        },
+    );
+    if ok { shaders_out } else { None }
+}
+
 #[doc(hidden)]
+#[inline]
 pub fn load<T>(
     device: &rune_gpu::Device,
     (vertex, fragment): (&'static [u8], &'static [u8]),
@@ -287,21 +321,53 @@ pub fn load<T>(
     otherwise: &str,
     make_pipeline: impl FnOnce(&Shaders) -> T,
 ) -> Option<(Shaders, T)> {
-    load_modules(device, &[(vertex, "vs"), (fragment, "fs")], what, fresh, otherwise, |modules| {
-        let shaders = Shaders {
-            vertex: modules[0].clone(),
-            fragment: modules[1].clone(),
-            precompiled: true,
-        };
-        let pipeline = make_pipeline(&shaders);
-        (shaders, pipeline)
-    })
+    let mut fresh = Some(fresh);
+    let mut make_pipeline = Some(make_pipeline);
+    let mut pipeline_out = None;
+    let shaders = load_pair_inner(
+        device,
+        (vertex, fragment),
+        ["vs", "fs"],
+        what,
+        &mut || fresh.take().is_some_and(|f| f()),
+        otherwise,
+        &mut |shaders: &Shaders| {
+            if let Some(make) = make_pipeline.take() {
+                pipeline_out = Some(make(shaders));
+            }
+        },
+    )?;
+    Some((shaders, pipeline_out?))
+}
+
+#[inline(never)]
+fn load_modules_inner(
+    device: &rune_gpu::Device,
+    blobs: &[(&'static [u8], &'static str)],
+    what: &str,
+    fresh: &mut dyn FnMut() -> bool,
+    otherwise: &str,
+    make_pipelines: &mut dyn FnMut(&[rune_gpu::ShaderModule]),
+) -> bool {
+    if device.adapter_info().backend != rune_gpu::Backend::Dx12
+        || !enabled()
+        || blobs.iter().any(|&(blob, _)| blob.is_empty())
+        || !fresh()
+    {
+        return false;
+    }
+    let modules: Vec<rune_gpu::ShaderModule> = blobs
+        .iter()
+        .map(|&(blob, _entry)| device.create_shader_dxbc(Some(what), blob))
+        .collect();
+    checked_inner(device, what, otherwise, &mut || make_pipelines(&modules))
 }
 
 /// Makes a passthrough module from each `(bytecode, entry point)` and hands them to
 /// `make_pipelines`, when this is a DX12 device that takes bytecode and `fresh` says it's this
 /// build's; `None` (so the caller does `otherwise`, which a refusal names) when not, or when the driver refuses it.
 #[doc(hidden)]
+#[inline]
 pub fn load_modules<T>(
     device: &rune_gpu::Device,
     blobs: &[(&'static [u8], &'static str)],
@@ -310,38 +376,58 @@ pub fn load_modules<T>(
     otherwise: &str,
     make_pipelines: impl FnOnce(&[rune_gpu::ShaderModule]) -> T,
 ) -> Option<T> {
-    if device.adapter_info().backend != rune_gpu::Backend::Dx12
-        || !enabled()
-        || blobs.iter().any(|&(blob, _)| blob.is_empty())
-    {
-        return None;
-    }
-    if !fresh() {
-        return None;
-    }
-    let modules: Vec<rune_gpu::ShaderModule> = blobs
-        .iter()
-        .map(|&(blob, _entry)| device.create_shader_dxbc(Some(what), blob))
-        .collect();
-    checked(device, what, otherwise, || make_pipelines(&modules))
+    let mut fresh = Some(fresh);
+    let mut make_pipelines = Some(make_pipelines);
+    let mut out = None;
+    let ok = load_modules_inner(
+        device,
+        blobs,
+        what,
+        &mut || fresh.take().is_some_and(|f| f()),
+        otherwise,
+        &mut |modules: &[rune_gpu::ShaderModule]| {
+            if let Some(make) = make_pipelines.take() {
+                out = Some(make(modules));
+            }
+        },
+    );
+    if ok { out } else { None }
 }
 
-/// `make`'s pipelines from precompiled modules, or `None` (said once on stderr, with what the
-/// caller does `otherwise`) when the driver refuses them.
-pub fn checked<T>(device: &rune_gpu::Device, what: &str, otherwise: &str, make: impl FnOnce() -> T) -> Option<T> {
+#[inline(never)]
+fn checked_inner(
+    device: &rune_gpu::Device,
+    what: &str,
+    otherwise: &str,
+    make: &mut dyn FnMut(),
+) -> bool {
     let validation = device.push_error_scope(rune_gpu::ErrorFilter::Validation);
     let internal = device.push_error_scope(rune_gpu::ErrorFilter::Internal);
-    let made = make();
+    make();
     let refused = rune_core::task::block_on(internal.pop()).or(rune_core::task::block_on(validation.pop()));
     match refused {
-        None => Some(made),
+        None => true,
         Some(error) => {
             let msg = format!("the precompiled {what} shader was refused ({error}); {otherwise}");
             eprintln!("rune: {msg}");
             emit_precompiled_fallback(&msg);
-            None
+            false
         }
     }
+}
+
+/// `make`'s pipelines from precompiled modules, or `None` (said once on stderr, with what the
+/// caller does `otherwise`) when the driver refuses them.
+#[inline]
+pub fn checked<T>(device: &rune_gpu::Device, what: &str, otherwise: &str, make: impl FnOnce() -> T) -> Option<T> {
+    let mut make = Some(make);
+    let mut out = None;
+    let ok = checked_inner(device, what, otherwise, &mut || {
+        if let Some(make) = make.take() {
+            out = Some(make());
+        }
+    });
+    if ok { out } else { None }
 }
 /// Whether the uber bytecode matches this build's Windfoil WGSL and layout; says why once when not.
 fn uber_fresh() -> bool {

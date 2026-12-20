@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::{Shaders, WGSL, emit_precompiled_fallback, load, load_modules};
+use super::{Shaders, WGSL, emit_precompiled_fallback, load, load_pair_inner};
 
 // Core built-in passes besides the uber shader, compiled by regen_dxbc from their WGSL as wgpu
 // would, and the BLAKE3 of the WGSL each came from (`uber/pass_dxbc_hash.rs`).
@@ -149,7 +149,49 @@ fn stage_matches(blob: &[u8], recorded: &str, what: &str, stage: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn load_paired_pass_inner(
+    device: &rune_gpu::Device,
+    [vs, fs]: [&'static [u8]; 2],
+    entries: [&'static str; 2],
+    what: &str,
+    wgsl: &str,
+    abi_now: u64,
+    recorded_wgsl: &str,
+    recorded_vs: &str,
+    recorded_fs: &str,
+    recorded_abi: u64,
+    make_pipeline: &mut dyn FnMut(&Shaders),
+) -> Option<Shaders> {
+    if !glyph_compact_ready(vs, fs, recorded_wgsl, recorded_vs, recorded_fs, recorded_abi) {
+        return None;
+    }
+    load_pair_inner(
+        device,
+        (vs, fs),
+        entries,
+        what,
+        &mut || {
+            if abi_now != recorded_abi {
+                let msg = format!(
+                    "the precompiled DX12 {what} shader was built for another pipeline layout (abi {recorded_abi:#018x}, now {abi_now:#018x}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows"
+                );
+                eprintln!("rune: {msg}");
+                emit_precompiled_fallback(&msg);
+                return false;
+            }
+            compiled_from(wgsl, recorded_wgsl, what)
+                && stage_matches(vs, recorded_vs, what, "vertex")
+                && stage_matches(fs, recorded_fs, what, "fragment")
+        },
+        WGSL,
+        make_pipeline,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
+#[inline]
 pub fn load_paired_pass<T>(
     device: &rune_gpu::Device,
     blobs: [&'static [u8]; 2],
@@ -163,39 +205,26 @@ pub fn load_paired_pass<T>(
     recorded_abi: u64,
     make_pipeline: impl FnOnce(&Shaders) -> T,
 ) -> Option<(Shaders, T)> {
-    let [vs, fs] = blobs;
-    if !glyph_compact_ready(vs, fs, recorded_wgsl, recorded_vs, recorded_fs, recorded_abi) {
-        return None;
-    }
-    let fresh = || {
-        if abi_now != recorded_abi {
-            let msg = format!(
-                "the precompiled DX12 {what} shader was built for another pipeline layout (abi {recorded_abi:#018x}, now {abi_now:#018x}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows"
-            );
-            eprintln!("rune: {msg}");
-            emit_precompiled_fallback(&msg);
-            return false;
-        }
-        compiled_from(wgsl, recorded_wgsl, what)
-            && stage_matches(vs, recorded_vs, what, "vertex")
-            && stage_matches(fs, recorded_fs, what, "fragment")
-    };
-    load_modules(
+    let mut make_pipeline = Some(make_pipeline);
+    let mut pipeline_out = None;
+    let shaders = load_paired_pass_inner(
         device,
-        &[(vs, entries[0]), (fs, entries[1])],
+        blobs,
+        entries,
         what,
-        fresh,
-        WGSL,
-        |m| {
-            let shaders = Shaders {
-                vertex: m[0].clone(),
-                fragment: m[1].clone(),
-                precompiled: true,
-            };
-            let pipeline = make_pipeline(&shaders);
-            (shaders, pipeline)
+        wgsl,
+        abi_now,
+        recorded_wgsl,
+        recorded_vs,
+        recorded_fs,
+        recorded_abi,
+        &mut |shaders: &Shaders| {
+            if let Some(make) = make_pipeline.take() {
+                pipeline_out = Some(make(shaders));
+            }
         },
-    )
+    )?;
+    Some((shaders, pipeline_out?))
 }
 
 #[macro_export]
