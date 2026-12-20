@@ -918,10 +918,35 @@ fn lazy_luts_skip_single_glyph_and_mismatch_first_stays_0ulp() {
     let (fa, fb) = (FontRef::from_data(&ba).unwrap(), FontRef::from_data(&bb).unwrap());
     let (da, db) = (ShaperData::new(&fa), ShaperData::new(&fb));
     let pa = ShapePlan::for_shaper(&da.shaper(&fa).build(), Direction::Ltr, Some(tags::DFLT), None, &[]).unwrap();
-    assert!(pa.gsub_digests.len() == 0 && pa.gsub_lig_luts.get().is_none());
+    assert!(pa.gsub_digests.sig().is_some() && pa.gsub_lig_luts.get().is_none());
     let mut ub = UnicodeBuffer::new();
     ub.push_str("ab");
     let _ = db.shaper(&fb).build().shape(ub.clone(), ShapeOptions::new().plan(Some(&pa)));
+    assert!(pa.gsub_lig_luts.get().is_none(), "mismatched font_b must not poison plan_a");
     let ga = da.shaper(&fa).build().shape(ub, ShapeOptions::new().plan(Some(&pa)));
     assert_eq!(ga.glyph_infos().iter().map(|g| g.glyph_id).collect::<Vec<_>>(), vec![1, 2]);
+    assert!(pa.gsub_lig_luts.get().is_some());
+
+    // Saturated 513-gid coverage (`> DIGEST_MAX_COVERAGE_ENTRIES`) leaves `gsub_digests.sig()` as
+    // `None`; shaping mismatched font_b first must still leave `gsub_lig_luts` unpoisoned.
+    let make_sat = |comp1: u16, lig_gid: u16| {
+        let sub = lig_sub(&cov2(&[(1, 513, 0)]), &vec![vec![lig2(lig_gid, comp1)]; 513]);
+        let gsub = build_layout_langs(
+            tags::DFLT, &[0], &[], &[(tags::LIGA, &[0])], &[build_lookup(GSUB_LIGATURE, &[&sub])],
+        );
+        build_synth_font(600, &[('a', 1), ('b', 2)], Some(gsub), None, None)
+    };
+    let (sa, sb) = (make_sat(3, 4), make_sat(2, 5));
+    let (fsa, fsb) = (FontRef::from_data(&sa).unwrap(), FontRef::from_data(&sb).unwrap());
+    let (dsa, dsb) = (ShaperData::new(&fsa), ShaperData::new(&fsb));
+    let psa = ShapePlan::for_shaper(&dsa.shaper(&fsa).build(), Direction::Ltr, Some(tags::DFLT), None, &[]).unwrap();
+    assert!(psa.gsub_digests.sig().is_none() && psa.gsub_lig_luts.get().is_none());
+    let mut ub = UnicodeBuffer::new();
+    ub.push_str("ab");
+    let gsb = dsb.shaper(&fsb).build().shape(ub.clone(), ShapeOptions::new().plan(Some(&psa)));
+    assert_eq!(gsb.glyph_infos().iter().map(|g| g.glyph_id).collect::<Vec<_>>(), vec![5]);
+    assert!(psa.gsub_lig_luts.get().is_none(), "mismatched font_b must not poison plan with None digest sig");
+    let gsa = dsa.shaper(&fsa).build().shape(ub, ShapeOptions::new().plan(Some(&psa)));
+    assert_eq!(gsa.glyph_infos().iter().map(|g| g.glyph_id).collect::<Vec<_>>(), vec![1, 2]);
+    assert_eq!(psa.gsub_lig_luts.get().expect("plan_a LUT populated on font_a").len(), 1);
 }

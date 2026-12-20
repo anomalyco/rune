@@ -283,16 +283,14 @@ impl AsciiShapeTable {
     /// Lazily computes and caches `AdvanceBounds` using `font`, dropping its `BoundsSeed` once
     /// initialized and notifying the shaper heap-byte gauge epoch.
     pub(crate) fn advance_bounds_with(&self, font: &FontRef<'_>) -> Option<&AdvanceBounds> {
-        let mut did_init = false;
         let out = self
             .advance_bounds
             .get_or_init(|| {
-                did_init = true;
-                let seed = self
-                    .bounds_seed
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()?;
+                let (cmap_gids, gsub_active, gsub_nested, gpos_active) = {
+                    let guard = self.bounds_seed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let seed = guard.as_deref()?;
+                    (seed.cmap_gids, seed.gsub_active.to_vec(), seed.gsub_nested.to_vec(), seed.gpos_active.to_vec())
+                };
                 let gdef = Gdef::from_font(font).ok()?;
                 let mark_cd = gdef.and_then(|g| g.glyph_class_def());
                 let is_mark = |g: GlyphId| mark_cd.is_some_and(|cd| cd.get(g) == 3);
@@ -300,15 +298,15 @@ impl AsciiShapeTable {
                 let gpos = Gpos::from_font(font).ok()?;
                 let slot_gids = self.glyph_id.map(GlyphId::new);
                 let mut st = audit::AuditState::new();
-                st.gsub_active = seed.gsub_active.into_vec();
-                st.gsub_nested = seed.gsub_nested.into_vec();
-                st.gpos_active = seed.gpos_active.into_vec();
+                st.gsub_active = gsub_active;
+                st.gsub_nested = gsub_nested;
+                st.gpos_active = gpos_active;
                 bounds::compute_advance_bounds(
                     &bounds::BoundsInput {
                         font,
                         gsub: gsub.as_ref(),
                         gpos: gpos.as_ref(),
-                        cmap_gids: &seed.cmap_gids,
+                        cmap_gids: &cmap_gids,
                         slot_gids: &slot_gids,
                         base_x_advance: &self.base_x_advance,
                         eligible: self.eligible_mask,
@@ -322,7 +320,12 @@ impl AsciiShapeTable {
                 .map(Box::new)
             })
             .as_deref();
-        if did_init {
+        // Drop `bounds_seed` and bump the epoch under the same lock (single atomic fetch_add, no
+        // nested locks) so neither the initializer nor any concurrent waiter can return before
+        // `EXACT_MASKS_EPOCH` reflects the completed `advance_bounds` transition.
+        let mut guard = self.bounds_seed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(seed) = guard.take() {
+            drop(seed);
             crate::engine::shaper::note_ascii_exact_masks_init();
         }
         out
@@ -416,8 +419,10 @@ impl AsciiShapeTable {
             + std::mem::size_of_val(&*self.normalized_coords)
             + self.punct.get().and_then(Option::as_deref).map_or(0, punct::UiPunctTable::heap_bytes)
             + self.context_rules.as_deref().map_or(0, ContextRuleSet::heap_bytes)
-            + self.advance_bounds.get().and_then(Option::as_deref).map_or(0, AdvanceBounds::heap_bytes)
-            + self.bounds_seed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_deref().map_or(0, BoundsSeed::heap_bytes)
+            + match self.advance_bounds.get() {
+                Some(opt) => opt.as_deref().map_or(0, AdvanceBounds::heap_bytes),
+                None => self.bounds_seed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_deref().map_or(0, BoundsSeed::heap_bytes),
+            }
     }
 
     /// Returns a test-only clone with printable-ASCII base-advance and pair-delta overrides

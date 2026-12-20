@@ -1306,8 +1306,12 @@ fn audit_pair_subtable(
     Some(())
 }
 
+/// Collects sorted, deduplicated unconditional (`feat_mask == 0`) lookup indices.
+/// Callers guarantee global-only features matching the plan and a 1-glyph buffer with empty outer
+/// context, so `RangedPlan::apply_masks` leaves `GlyphInfo::feat_mask == 0` (ranged and automatic
+/// `U+2044` `numr`/`dnom`/`frac` lookups cannot fire on a single glyph).
 fn plan_lookup_indices(iter: impl Iterator<Item = (u16, u32, u32, u64, u16)>) -> Vec<u16> {
-    let mut out: Vec<u16> = iter.map(|e| e.0).collect();
+    let mut out: Vec<u16> = iter.filter(|e| e.3 == 0).map(|e| e.0).collect();
     rune_core::sort::small_sort_unstable_by(&mut out, |a, b| a < b);
     out.dedup();
     out

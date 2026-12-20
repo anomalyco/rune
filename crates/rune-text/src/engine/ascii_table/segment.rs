@@ -5,8 +5,8 @@
 use std::ops::Range;
 
 use rune_font::audit::{
-    ChainedSequenceContext, Coverage, Gpos, Gsub, SeqLookupArray, SequenceContext,
-    SubstitutionSubtables,
+    ChainedSequenceContext, Coverage, Gpos, Gsub, PairPos, PositionSubtables, SeqLookupArray,
+    SequenceContext, SubstitutionSubtables,
 };
 use rune_font::{FontError, GlyphId};
 
@@ -531,13 +531,33 @@ pub(super) fn closed_span_unsafe_masks(
         .unwrap_or((u128::MAX, u128::MAX))
 }
 
+fn gpos_has_ctx_or_pair_vf2(gpos: Option<&Gpos<'_>>, gpos_active: &[u16]) -> bool {
+    if gpos_active.is_empty() { return false; }
+    gpos.is_some_and(|g| {
+        let Ok(lookups) = g.lookup_list() else { return true; };
+        gpos_active.iter().any(|&i| {
+            let Ok(lk) = lookups.get(usize::from(i)) else { return true; };
+            match lk.subtables() {
+                Ok(PositionSubtables::Contextual(_) | PositionSubtables::ChainContextual(_)) => true,
+                Ok(PositionSubtables::Pair(subs)) => subs.iter().any(|s| match s {
+                    Ok(PairPos::Format1(f1)) => !f1.value_format2().is_empty(),
+                    Ok(PairPos::Format2(f2)) => !f2.value_format2().is_empty(),
+                    Err(_) => true,
+                }),
+                Ok(_) => false,
+                Err(_) => true,
+            }
+        })
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn closed_span_unsafe_masks_inner(
     gsub: Option<&Gsub<'_>>, gsub_active: &[u16], gpos: Option<&Gpos<'_>>, gpos_active: &[u16],
     reachable: &[Vec<GlyphId>], eligible: u128, raw_rule_count: usize, raw_ignore_count: usize,
 ) -> Option<(u128, u128)> {
     if raw_rule_count == 0 || raw_rule_count >= MAX_CONTEXT_RULES || raw_ignore_count >= MAX_IGNORE_RULES
-        || super::context::gpos_has_contextual(gpos, gpos_active)
+        || gpos_has_ctx_or_pair_vf2(gpos, gpos_active)
     {
         return None;
     }
@@ -566,13 +586,44 @@ fn closed_span_unsafe_masks_inner(
             SubstitutionSubtables::Ligature(_) => {}
             SubstitutionSubtables::Contextual(subs) => for sub in subs.iter() {
                 match sub.ok()? {
-                    SequenceContext::Format1(f) => { let m = gidx.covered_mask(&f.coverage(), eligible); if m != 0 { anchor_unsafe |= m; neighbor_unsafe |= m; lk_has_ctx = true; } }
-                    SequenceContext::Format2(f) => { let m = gidx.covered_mask(&f.coverage(), eligible); if m != 0 { anchor_unsafe |= m; neighbor_unsafe |= m; lk_has_ctx = true; } }
+                    SequenceContext::Format1(f) => {
+                        let m = gidx.covered_mask(&f.coverage(), eligible);
+                        if m != 0 || any_ctx {
+                            for rs in f.seq_rule_sets().iter() {
+                                let Some(rs) = rs.ok()? else { continue };
+                                for r in rs.seq_rules().iter() {
+                                    let r = r.ok()?;
+                                    if r.seq_lookup_records().is_empty() && !r.input_sequence().is_empty() { return None; }
+                                }
+                            }
+                        }
+                        if m != 0 { anchor_unsafe |= m; neighbor_unsafe |= m; lk_has_ctx = true; }
+                    }
+                    SequenceContext::Format2(f) => {
+                        let m = gidx.covered_mask(&f.coverage(), eligible);
+                        if m != 0 || any_ctx {
+                            for rs in f.class_seq_rule_sets().iter() {
+                                let Some(rs) = rs.ok()? else { continue };
+                                for r in rs.class_seq_rules().iter() {
+                                    let r = r.ok()?;
+                                    if r.seq_lookup_records().is_empty() && !r.input_sequence().is_empty() { return None; }
+                                }
+                            }
+                        }
+                        if m != 0 { anchor_unsafe |= m; neighbor_unsafe |= m; lk_has_ctx = true; }
+                    }
                     SequenceContext::Format3(f3) => {
                         let mut it = f3.coverages().iter();
                         let in0 = gidx.covered_mask(&it.next()?.ok()?, eligible);
+                        if f3.seq_lookup_records().is_empty() {
+                            if f3.coverages().len() >= 2 {
+                                let mut all_in = in0;
+                                for c in it { all_in |= gidx.covered_mask(&c.ok()?, eligible); }
+                                if all_in != 0 { anchor_unsafe |= all_in; neighbor_unsafe |= all_in; }
+                            } else { anchor_unsafe |= in0; }
+                            continue;
+                        }
                         if in0 == 0 { continue; }
-                        if f3.seq_lookup_records().is_empty() { anchor_unsafe |= in0; continue; }
                         if !all_covs_nonempty(it, &gidx, eligible)? { lk_non_ascii |= in0; continue; }
                         lk_has_ctx = true;
                         if !empty_flag || before_last || f3.coverages().len() - 1 > MAX_CTX_REST || has_nested_multi_gsub(&lookups, f3.seq_lookup_records()) {
@@ -585,7 +636,19 @@ fn closed_span_unsafe_masks_inner(
                 let mut dropped_ign = 0_u128;
                 for sub in subs.iter() {
                     match sub.ok()? {
-                        ChainedSequenceContext::Format1(f) => { let m = gidx.covered_mask(&f.coverage(), eligible); if m != 0 { anchor_unsafe |= m; neighbor_unsafe |= m; dropped_ign |= m; lk_has_ctx = true; } }
+                        ChainedSequenceContext::Format1(f) => {
+                            let m = gidx.covered_mask(&f.coverage(), eligible);
+                            if m != 0 || any_ctx {
+                                for rs in f.chained_seq_rule_sets().iter() {
+                                    let Some(rs) = rs.ok()? else { continue };
+                                    for r in rs.chained_seq_rules().iter() {
+                                        let r = r.ok()?;
+                                        if r.seq_lookup_records().is_empty() && !r.input_sequence().is_empty() { return None; }
+                                    }
+                                }
+                            }
+                            if m != 0 { anchor_unsafe |= m; neighbor_unsafe |= m; dropped_ign |= m; lk_has_ctx = true; }
+                        }
                         ChainedSequenceContext::Format2(f2) => {
                             let cov_m = gidx.covered_mask(&f2.coverage(), eligible);
                             if cov_m == 0 { continue; }
@@ -598,7 +661,14 @@ fn closed_span_unsafe_masks_inner(
                                 let Some(rs) = rs.ok()? else { continue };
                                 for rule in rs.chained_class_seq_rules().iter() {
                                     let rule = rule.ok()?;
-                                    if rule.seq_lookup_records().is_empty() { dropped_ign |= cm0; continue; }
+                                    if rule.seq_lookup_records().is_empty() {
+                                        if !rule.input_sequence().is_empty() {
+                                            let mut all_in = cm0;
+                                            for c in rule.input_sequence().iter() { all_in |= icm.mask(c, eligible); }
+                                            dropped_ign |= all_in; anchor_unsafe |= all_in; neighbor_unsafe |= all_in;
+                                        } else { dropped_ign |= cm0; }
+                                        continue;
+                                    }
                                     let ok = rule.backtrack_sequence().iter().all(|c| bcm.mask(c, ALL_AUDITED_MASK) != 0)
                                         && rule.input_sequence().iter().all(|c| icm.mask(c, eligible) != 0)
                                         && rule.lookahead_sequence().iter().all(|c| lcm.mask(c, ALL_AUDITED_MASK) != 0);
@@ -613,7 +683,11 @@ fn closed_span_unsafe_masks_inner(
                             let in0_cov = it.next()?.ok()?;
                             let in0 = gidx.covered_mask(&in0_cov, eligible);
                             if f3.seq_lookup_records().is_empty() {
-                                if in0 != 0 && !(empty_flag && ins.len() == 1 && backs.len() <= MAX_CTX_BACK && looks.len() <= MAX_CTX_LOOK && cov_exact(&in0_cov, &gidx, reachable, eligible) && all_covs_exact(backs.iter(), &gidx, reachable, eligible)? && all_covs_exact(looks.iter(), &gidx, reachable, eligible)?) {
+                                if ins.len() >= 2 {
+                                    let mut all_in = in0;
+                                    for c in it { all_in |= gidx.covered_mask(&c.ok()?, eligible); }
+                                    if all_in != 0 { dropped_ign |= all_in; anchor_unsafe |= all_in; neighbor_unsafe |= all_in; }
+                                } else if in0 != 0 && !(empty_flag && backs.len() <= MAX_CTX_BACK && looks.len() <= MAX_CTX_LOOK && cov_exact(&in0_cov, &gidx, reachable, eligible) && all_covs_exact(backs.iter(), &gidx, reachable, eligible)? && all_covs_exact(looks.iter(), &gidx, reachable, eligible)?) {
                                     dropped_ign |= in0;
                                 }
                                 continue;
