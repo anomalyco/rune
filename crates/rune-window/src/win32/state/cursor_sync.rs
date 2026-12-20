@@ -58,6 +58,17 @@ struct ClipOwnerState {
     rect: Option<RectTuple>,
 }
 
+struct ClipLockGuard<'a> {
+    prev: usize,
+    _guard: Option<MutexGuard<'a, ()>>,
+}
+
+impl Drop for ClipLockGuard<'_> {
+    fn drop(&mut self) {
+        HELD_CLIP_REGISTRY.with(|held| held.set(self.prev));
+    }
+}
+
 /// Serializes cross-thread `ClipCursor` ownership transitions while remaining safe against
 /// same-thread reentrancy.
 pub(crate) struct ClipOwnerRegistry {
@@ -104,16 +115,7 @@ impl ClipOwnerRegistry {
         }
     }
 
-    fn with_lock<R>(&self, f: impl FnOnce() -> R) -> R {
-        struct ResetHeld<'a> {
-            prev: usize,
-            _guard: Option<MutexGuard<'a, ()>>,
-        }
-        impl Drop for ResetHeld<'_> {
-            fn drop(&mut self) {
-                HELD_CLIP_REGISTRY.with(|held| held.set(self.prev));
-            }
-        }
+    fn lock_reentrant(&self) -> ClipLockGuard<'_> {
         let key = ptr::from_ref(self) as usize;
         let prev = HELD_CLIP_REGISTRY.with(Cell::get);
         let guard = if prev == key {
@@ -122,8 +124,7 @@ impl ClipOwnerRegistry {
             Some(self.op_lock.lock().unwrap_or_else(|e| e.into_inner()))
         };
         HELD_CLIP_REGISTRY.with(|held| held.set(key));
-        let _reset = ResetHeld { prev, _guard: guard };
-        f()
+        ClipLockGuard { prev, _guard: guard }
     }
 }
 
@@ -303,9 +304,9 @@ fn outcome_for_owner(active_owner: u64, owner_id: u64) -> ClipOutcome {
 ///
 /// If a restored clip is itself released during reentrancy, clears it only while the OS clip still
 /// matches `rect` and no newer owner has claimed it. Bounded by `MAX_RECONCILE_ITERS`.
-fn restore_superseded_clip<O: OsCursorOps>(
+fn restore_superseded_clip(
     registry: &ClipOwnerRegistry,
-    ops: &O,
+    ops: &dyn OsCursorOps,
     mut observed: ClipOwnerState,
 ) -> ClipOwnerState {
     for _ in 0..MAX_RECONCILE_ITERS {
@@ -335,84 +336,82 @@ fn restore_superseded_clip<O: OsCursorOps>(
     observed
 }
 
-fn execute_clip_plan<O: OsCursorOps>(
+fn execute_clip_plan(
     owner_id: u64,
     prior_clip: Option<RectTuple>,
     plan: OsCursorSyncPlan,
     is_destroy: bool,
     registry: &ClipOwnerRegistry,
-    ops: &O,
+    ops: &dyn OsCursorOps,
 ) -> (io::Result<()>, ClipOutcome) {
     if let Some(next) = plan.next_clip {
-        return registry.with_lock(|| {
-            let before = registry.snapshot();
-            if before.owner == owner_id && prior_clip == Some(next) {
-                let matches = ops.get_cursor_clip().ok() == Some(next);
-                let mid = registry.snapshot();
-                if matches && mid.owner == owner_id && mid.seq == before.seq {
-                    return (Ok(()), ClipOutcome::Unchanged);
-                }
-                if mid.seq != before.seq && mid.owner != 0 && mid.owner != owner_id {
-                    return (Ok(()), ClipOutcome::Released);
+        let _lock = registry.lock_reentrant();
+        let before = registry.snapshot();
+        if before.owner == owner_id && prior_clip == Some(next) {
+            let matches = ops.get_cursor_clip().ok() == Some(next);
+            let mid = registry.snapshot();
+            if matches && mid.owner == owner_id && mid.seq == before.seq {
+                return (Ok(()), ClipOutcome::Unchanged);
+            }
+            if mid.seq != before.seq && mid.owner != 0 && mid.owner != owner_id {
+                return (Ok(()), ClipOutcome::Released);
+            }
+        }
+        let seq_before = registry.snapshot().seq;
+        return match ops.set_cursor_clip(Some(next)) {
+            Ok(()) => {
+                let after = registry.snapshot();
+                if after.seq == seq_before || after.owner == 0 {
+                    registry.set_owner(owner_id, next);
+                    (Ok(()), ClipOutcome::Applied(next))
+                } else {
+                    let final_state = restore_superseded_clip(registry, ops, after);
+                    (Ok(()), outcome_for_owner(final_state.owner, owner_id))
                 }
             }
-            let seq_before = registry.snapshot().seq;
-            match ops.set_cursor_clip(Some(next)) {
-                Ok(()) => {
-                    let after = registry.snapshot();
-                    if after.seq == seq_before || after.owner == 0 {
-                        registry.set_owner(owner_id, next);
-                        (Ok(()), ClipOutcome::Applied(next))
-                    } else {
-                        let final_state = restore_superseded_clip(registry, ops, after);
-                        (Ok(()), outcome_for_owner(final_state.owner, owner_id))
-                    }
-                }
-                Err(err) => {
-                    let outcome = if prior_clip.is_some() && registry.owner() != owner_id {
-                        ClipOutcome::Released
-                    } else {
-                        ClipOutcome::Unchanged
-                    };
-                    (Err(err), outcome)
-                }
+            Err(err) => {
+                let outcome = if prior_clip.is_some() && registry.owner() != owner_id {
+                    ClipOutcome::Released
+                } else {
+                    ClipOutcome::Unchanged
+                };
+                (Err(err), outcome)
             }
-        });
+        };
     }
     let Some(prev) = plan.release_prior_clip else {
         return (Ok(()), ClipOutcome::Unchanged);
     };
-    registry.with_lock(|| {
-        let before = registry.snapshot();
-        if before.owner != owner_id {
-            return (Ok(()), ClipOutcome::Released);
+    let _lock = registry.lock_reentrant();
+    let before = registry.snapshot();
+    if before.owner != owner_id {
+        return (Ok(()), ClipOutcome::Released);
+    }
+    let actual = ops.get_cursor_clip();
+    let mid = registry.snapshot();
+    if mid.owner != owner_id || mid.seq != before.seq {
+        return (Ok(()), outcome_for_owner(mid.owner, owner_id));
+    }
+    if let Ok(actual) = actual
+        && actual != prev
+    {
+        registry.clear_if_matching(owner_id, before.seq);
+        return (Ok(()), ClipOutcome::Released);
+    }
+    match ops.set_cursor_clip(None) {
+        Ok(()) => {
+            if registry.clear_if_matching(owner_id, before.seq) {
+                return (Ok(()), ClipOutcome::Released);
+            }
+            let after = restore_superseded_clip(registry, ops, registry.snapshot());
+            (Ok(()), outcome_for_owner(after.owner, owner_id))
         }
-        let actual = ops.get_cursor_clip();
-        let mid = registry.snapshot();
-        if mid.owner != owner_id || mid.seq != before.seq {
-            return (Ok(()), outcome_for_owner(mid.owner, owner_id));
-        }
-        if let Ok(actual) = actual
-            && actual != prev
-        {
+        Err(err) if is_destroy => {
             registry.clear_if_matching(owner_id, before.seq);
-            return (Ok(()), ClipOutcome::Released);
+            (Err(err), outcome_for_owner(registry.owner(), owner_id))
         }
-        match ops.set_cursor_clip(None) {
-            Ok(()) => {
-                if registry.clear_if_matching(owner_id, before.seq) {
-                    return (Ok(()), ClipOutcome::Released);
-                }
-                let after = restore_superseded_clip(registry, ops, registry.snapshot());
-                (Ok(()), outcome_for_owner(after.owner, owner_id))
-            }
-            Err(err) if is_destroy => {
-                registry.clear_if_matching(owner_id, before.seq);
-                (Err(err), outcome_for_owner(registry.owner(), owner_id))
-            }
-            Err(err) => (Err(err), outcome_for_owner(registry.owner(), owner_id)),
-        }
-    })
+        Err(err) => (Err(err), outcome_for_owner(registry.owner(), owner_id)),
+    }
 }
 
 /// Applies cursor clip and visibility changes outside the `WindowState` mutex, then loops if
@@ -424,6 +423,15 @@ pub(crate) fn reconcile_os_cursor<O: OsCursorOps>(
     state: &Mutex<WindowState>,
     registry: &ClipOwnerRegistry,
     ops: &O,
+) -> io::Result<()> {
+    reconcile_os_cursor_dyn(state, registry, ops)
+}
+
+#[inline(never)]
+fn reconcile_os_cursor_dyn(
+    state: &Mutex<WindowState>,
+    registry: &ClipOwnerRegistry,
+    ops: &dyn OsCursorOps,
 ) -> io::Result<()> {
     let mut last_clip_res: io::Result<()> = Ok(());
     for _ in 0..MAX_RECONCILE_ITERS {
@@ -539,6 +547,21 @@ where
     F: FnOnce(&mut CursorFlags),
     O: OsCursorOps,
 {
+    let mut f = Some(f);
+    set_cursor_flags_with_ops_dyn(state, registry, ops, &mut |flags| {
+        if let Some(f) = f.take() {
+            f(flags);
+        }
+    })
+}
+
+#[inline(never)]
+fn set_cursor_flags_with_ops_dyn(
+    state: &Mutex<WindowState>,
+    registry: &ClipOwnerRegistry,
+    ops: &dyn OsCursorOps,
+    f: &mut dyn FnMut(&mut CursorFlags),
+) -> io::Result<()> {
     let (old, new, generation, needs_sync) = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         if guard.mouse.os_cursor_destroyed {
@@ -561,7 +584,7 @@ where
     if !needs_sync {
         return Ok(());
     }
-    if let Err(err) = reconcile_os_cursor(state, registry, ops) {
+    if let Err(err) = reconcile_os_cursor_dyn(state, registry, ops) {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.mouse.os_cursor_destroyed
             && guard.mouse.os_cursor_gen == generation
@@ -582,6 +605,15 @@ pub(crate) fn release_for_destroy_with_ops<O: OsCursorOps>(
     registry: &ClipOwnerRegistry,
     ops: &O,
 ) {
+    release_for_destroy_with_ops_dyn(state, registry, ops);
+}
+
+#[inline(never)]
+fn release_for_destroy_with_ops_dyn(
+    state: &Mutex<WindowState>,
+    registry: &ClipOwnerRegistry,
+    ops: &dyn OsCursorOps,
+) {
     let needs_sync = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         guard.mouse.os_cursor_destroyed = true;
@@ -590,6 +622,6 @@ pub(crate) fn release_for_destroy_with_ops<O: OsCursorOps>(
         guard.mouse.os_clip_rect.is_some() || guard.mouse.os_hidden_applied
     };
     if needs_sync {
-        crate::win32::ignore(reconcile_os_cursor(state, registry, ops));
+        crate::win32::ignore(reconcile_os_cursor_dyn(state, registry, ops));
     }
 }

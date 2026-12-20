@@ -20,7 +20,7 @@ use crate::backend::{
     ActiveLoopBackend, DisplayBackend, EventLoopBackend, ProxyBackend,
 };
 use crate::unix::{UnixActiveLoop, UnixDisplayHandle, UnixProxy, UnixWindow};
-use crate::event::{DeviceEvents, InnerSizeWriter, StartCause, WindowEvent};
+use crate::event::{DeviceEvent, DeviceEvents, DeviceId, InnerSizeWriter, StartCause, WindowEvent};
 use crate::event_loop::{
     ActiveEventLoop, ApplicationHandler, ControlFlow, EventLoopClosed, EventLoopError,
     EventLoopProxy, OsError, OwnedDisplayHandle,
@@ -30,7 +30,7 @@ use crate::platform::startup_notify;
 use crate::unix::QueuedEvent;
 use crate::unix::poll_loop::{WakePipe, poll_fds};
 use crate::unix::xkb;
-use crate::window::{ActivationToken, Theme, WindowAttributes};
+use crate::window::{ActivationToken, Theme, WindowAttributes, WindowId};
 
 use super::X11OwnedDisplay;
 use super::connection::XConnection;
@@ -204,8 +204,49 @@ impl ActiveLoopBackend for X11ActiveLoop {
     }
 }
 
-/// Direct native X11 [`PlatformEventLoop`] backed by `libxcb` + `libc::poll` + optional XIM.
-pub struct X11EventLoop<T: Send + 'static = ()> {
+trait X11AppSink {
+    fn new_events(&mut self, active: &ActiveEventLoop, cause: StartCause);
+    fn resumed(&mut self, active: &ActiveEventLoop);
+    fn window_event(&mut self, active: &ActiveEventLoop, window_id: WindowId, event: WindowEvent);
+    fn device_event(&mut self, active: &ActiveEventLoop, device_id: DeviceId, event: DeviceEvent);
+    fn about_to_wait(&mut self, active: &ActiveEventLoop);
+    fn exiting(&mut self, active: &ActiveEventLoop);
+    fn has_user_events(&self) -> bool;
+    fn drain_user_events(&mut self, active: &ActiveEventLoop);
+    fn close_proxy(&self);
+}
+
+struct TypedX11Sink<'a, T: Send + 'static> {
+    app: &'a mut dyn ApplicationHandler<T>,
+    proxy_shared: &'a ProxyShared<T>,
+    scratch: &'a mut Vec<T>,
+}
+
+impl<T: Send + 'static> X11AppSink for TypedX11Sink<'_, T> {
+    fn new_events(&mut self, active: &ActiveEventLoop, cause: StartCause) { self.app.new_events(active, cause); }
+    fn resumed(&mut self, active: &ActiveEventLoop) { self.app.resumed(active); }
+    fn window_event(&mut self, active: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
+        self.app.window_event(active, window_id, event);
+    }
+    fn device_event(&mut self, active: &ActiveEventLoop, device_id: DeviceId, event: DeviceEvent) {
+        self.app.device_event(active, device_id, event);
+    }
+    fn about_to_wait(&mut self, active: &ActiveEventLoop) { self.app.about_to_wait(active); }
+    fn exiting(&mut self, active: &ActiveEventLoop) { self.app.exiting(active); }
+    fn has_user_events(&self) -> bool { !self.proxy_shared.queue.lock().unwrap().is_empty() }
+    fn drain_user_events(&mut self, active: &ActiveEventLoop) {
+        let mut user_events = core::mem::take(self.scratch);
+        user_events.clear();
+        user_events.extend(self.proxy_shared.queue.lock().unwrap().drain(..));
+        for ev in user_events.drain(..) {
+            self.app.user_event(active, ev);
+        }
+        restore_scratch(self.scratch, user_events);
+    }
+    fn close_proxy(&self) { self.proxy_shared.closed.store(true, Ordering::Release); }
+}
+
+struct X11EventLoopCore {
     xconn: Arc<XConnection>,
     cursor_cache: Arc<X11CursorCache>,
     windows: Rc<RefCell<FxHashMap<u32, Weak<X11WindowInner>>>>,
@@ -217,19 +258,17 @@ pub struct X11EventLoop<T: Send + 'static = ()> {
     destroyed_tx: Sender<xproto::Window>,
     destroyed_rx: Receiver<xproto::Window>,
     wake_pipe: Arc<WakePipe>,
-    proxy_shared: Arc<ProxyShared<T>>,
     control_flow: Rc<Cell<ControlFlow>>,
     device_events: Rc<Cell<DeviceEvents>>,
     exiting: Rc<Cell<bool>>,
     owned_display: X11OwnedDisplay,
-    user_events_scratch: Vec<T>,
     redraws_scratch: Vec<u32>,
     events_scratch: Vec<QueuedEvent>,
 }
 
-impl<T: Send + 'static> X11EventLoop<T> {
-    /// Connects to the X11 server, verifies `libxkbcommon-x11`, and initializes optional XIM.
-    pub fn new() -> Result<Self, EventLoopError> {
+impl X11EventLoopCore {
+    #[inline(never)]
+    fn new() -> Result<Self, EventLoopError> {
         let xconn = Arc::new(XConnection::connect().map_err(EventLoopError::Os)?);
         let xkb = xkb::KeyboardContext::from_x11_xkb(xconn.xcb().get_raw_xcb_connection())
             .map_err(|err| EventLoopError::Os(OsError::new(err.message())))?;
@@ -258,11 +297,6 @@ impl<T: Send + 'static> X11EventLoop<T> {
         let wake_pipe = Arc::new(WakePipe::new().map_err(|e| {
             EventLoopError::Os(OsError::new(format!("failed to create X11 wake pipe: {e}")))
         })?);
-        let proxy_shared = Arc::new(ProxyShared {
-            queue: Mutex::new(VecDeque::new()),
-            closed: AtomicBool::new(false),
-            wake_pipe: Arc::clone(&wake_pipe),
-        });
         let processor = X11EventProcessor::new(Arc::clone(&xconn), xkb, xim, ime_rx);
         let owned_display = X11OwnedDisplay::new(Arc::clone(&xconn));
         super::ops::register_primary_xconn(&xconn);
@@ -279,12 +313,10 @@ impl<T: Send + 'static> X11EventLoop<T> {
             destroyed_tx,
             destroyed_rx,
             wake_pipe,
-            proxy_shared,
             control_flow: Rc::new(Cell::new(ControlFlow::Wait)),
             device_events: Rc::new(Cell::new(DeviceEvents::default())),
             exiting: Rc::new(Cell::new(false)),
             owned_display,
-            user_events_scratch: Vec::new(),
             redraws_scratch: Vec::new(),
             events_scratch: Vec::new(),
         })
@@ -338,9 +370,9 @@ impl<T: Send + 'static> X11EventLoop<T> {
         }
     }
 
-    fn has_pending_work(&self) -> bool {
+    fn has_pending_work(&self, app: &dyn X11AppSink) -> bool {
         !self.pending_xcb_events.is_empty()
-            || !self.proxy_shared.queue.lock().unwrap().is_empty()
+            || app.has_user_events()
             || self.processor.has_pending_ime_events()
             || !self.processor.events_sink.is_empty()
             || self.windows.borrow().values().any(|w| {
@@ -369,7 +401,7 @@ impl<T: Send + 'static> X11EventLoop<T> {
     fn drain_xcb_and_xim(
         &mut self,
         active: &ActiveEventLoop,
-        app: &mut dyn ApplicationHandler<T>,
+        app: &mut dyn X11AppSink,
     ) -> Result<(), EventLoopError> {
         self.sync_window_lifecycle();
         self.processor.device_events = self.device_events.get();
@@ -395,7 +427,7 @@ impl<T: Send + 'static> X11EventLoop<T> {
     fn flush_event_sink(
         &mut self,
         active: &ActiveEventLoop,
-        app: &mut dyn ApplicationHandler<T>,
+        app: &mut dyn X11AppSink,
     ) {
         let mut events = core::mem::take(&mut self.events_scratch);
         events.clear();
@@ -451,43 +483,9 @@ impl<T: Send + 'static> X11EventLoop<T> {
             win.finish_sync_turn();
         }
     }
-}
 
-impl<T: Send + 'static> Drop for X11EventLoop<T> {
-    fn drop(&mut self) {
-        self.proxy_shared.closed.store(true, Ordering::Release);
-    }
-}
-
-impl<T: Send + 'static> EventLoopBackend<T> for X11EventLoop<T> {
-    fn create_proxy(&self) -> EventLoopProxy<T> {
-        EventLoopProxy::from_inner(UnixProxy::X11(X11Proxy {
-            shared: Arc::clone(&self.proxy_shared),
-        }))
-    }
-
-    fn owned_display_handle(&self) -> OwnedDisplayHandle {
-        OwnedDisplayHandle::from_inner(UnixDisplayHandle::X11(X11OwnedDisplay::new(Arc::clone(
-            &self.xconn,
-        ))))
-    }
-
-    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
-        self.owned_display.display_handle()
-    }
-
-    fn listen_device_events(&self, allowed: DeviceEvents) {
-        self.device_events.set(allowed);
-    }
-
-    fn set_control_flow(&self, control_flow: ControlFlow) {
-        self.control_flow.set(control_flow);
-    }
-
-    fn run_app(
-        mut self,
-        app: &mut dyn ApplicationHandler<T>,
-    ) -> Result<(), EventLoopError> {
+    #[inline(never)]
+    fn run_app(&mut self, app: &mut dyn X11AppSink) -> Result<(), EventLoopError> {
         let active = self.make_active_loop();
         app.new_events(&active, StartCause::Init);
         app.resumed(&active);
@@ -510,7 +508,7 @@ impl<T: Send + 'static> EventLoopBackend<T> for X11EventLoop<T> {
                 let start = rune_core::time::now();
                 let control_flow = self.control_flow.get();
                 let sync_fallback = self.any_pending_sync_configure().then_some(Duration::from_millis(16));
-                let (timeout, requested_resume) = if self.has_pending_work() {
+                let (timeout, requested_resume) = if self.has_pending_work(app) {
                     (Some(Duration::ZERO), None)
                 } else {
                     match control_flow {
@@ -565,13 +563,7 @@ impl<T: Send + 'static> EventLoopBackend<T> for X11EventLoop<T> {
             self.flush_event_sink(&active, app);
 
             // Deliver user events outside the proxy mutex and `RefCell` borrows.
-            let mut user_events = core::mem::take(&mut self.user_events_scratch);
-            user_events.clear();
-            user_events.extend(self.proxy_shared.queue.lock().unwrap().drain(..));
-            for ev in user_events.drain(..) {
-                app.user_event(&active, ev);
-            }
-            restore_scratch(&mut self.user_events_scratch, user_events);
+            app.drain_user_events(&active);
 
             // Deliver RedrawRequested for every window that needs a redraw.
             let mut redraws = core::mem::take(&mut self.redraws_scratch);
@@ -606,8 +598,72 @@ impl<T: Send + 'static> EventLoopBackend<T> for X11EventLoop<T> {
             self.xconn.xcb().flush().ok();
         }
 
-        self.proxy_shared.closed.store(true, Ordering::Release);
+        app.close_proxy();
         app.exiting(&active);
         run_result
+    }
+}
+
+/// Direct native X11 [`PlatformEventLoop`] backed by `libxcb` + `libc::poll` + optional XIM.
+pub struct X11EventLoop<T: Send + 'static = ()> {
+    core: X11EventLoopCore,
+    proxy_shared: Arc<ProxyShared<T>>,
+    user_events_scratch: Vec<T>,
+}
+
+impl<T: Send + 'static> X11EventLoop<T> {
+    /// Connects to the X11 server, verifies `libxkbcommon-x11`, and initializes optional XIM.
+    pub fn new() -> Result<Self, EventLoopError> {
+        let core = X11EventLoopCore::new()?;
+        let proxy_shared = Arc::new(ProxyShared {
+            queue: Mutex::new(VecDeque::new()),
+            closed: AtomicBool::new(false),
+            wake_pipe: Arc::clone(&core.wake_pipe),
+        });
+        Ok(Self { core, proxy_shared, user_events_scratch: Vec::new() })
+    }
+}
+
+impl<T: Send + 'static> Drop for X11EventLoop<T> {
+    fn drop(&mut self) {
+        self.proxy_shared.closed.store(true, Ordering::Release);
+    }
+}
+
+impl<T: Send + 'static> EventLoopBackend<T> for X11EventLoop<T> {
+    fn create_proxy(&self) -> EventLoopProxy<T> {
+        EventLoopProxy::from_inner(UnixProxy::X11(X11Proxy {
+            shared: Arc::clone(&self.proxy_shared),
+        }))
+    }
+
+    fn owned_display_handle(&self) -> OwnedDisplayHandle {
+        OwnedDisplayHandle::from_inner(UnixDisplayHandle::X11(X11OwnedDisplay::new(Arc::clone(
+            &self.core.xconn,
+        ))))
+    }
+
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        self.core.owned_display.display_handle()
+    }
+
+    fn listen_device_events(&self, allowed: DeviceEvents) {
+        self.core.device_events.set(allowed);
+    }
+
+    fn set_control_flow(&self, control_flow: ControlFlow) {
+        self.core.control_flow.set(control_flow);
+    }
+
+    fn run_app(
+        mut self,
+        app: &mut dyn ApplicationHandler<T>,
+    ) -> Result<(), EventLoopError> {
+        let mut sink = TypedX11Sink {
+            app,
+            proxy_shared: &self.proxy_shared,
+            scratch: &mut self.user_events_scratch,
+        };
+        self.core.run_app(&mut sink)
     }
 }

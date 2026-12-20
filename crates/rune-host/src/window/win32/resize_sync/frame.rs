@@ -93,6 +93,17 @@ use crate::window::surface::damage::Damage;
     app.has_compositor() && (app.compositor_draws_own() || app.rt().paint.has_compositor_markers())
 }
 
+struct DragFrameHooks<'a> {
+    pre_present: &'a mut dyn FnMut(),
+    post_step: &'a mut dyn FnMut(&mut crate::runtime::RuntimeCore),
+}
+
+struct DragFrameRun {
+    size: (u32, u32),
+    phase: DragFramePhase,
+    frame_scope: crate::frame::stage::FrameStageScope,
+}
+
 /// Runs one drag-sync frame against `seam` and feeds every presented-frame consumer.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn run_drag_frame<S: DragSeam>(
@@ -105,20 +116,34 @@ use crate::window::surface::damage::Damage;
     phase: DragFramePhase,
     pre_present: impl FnOnce(),
 ) -> Result<DragFrameOutcome, String> {
-    run_drag_frame_with_post_step(sync, gpu, renderer, consumers, seam, size, phase, pre_present, |_| {})
+    let mut pre_present = Some(pre_present);
+    run_drag_frame_with_post_step(
+        sync,
+        gpu,
+        renderer,
+        consumers,
+        seam,
+        (size, phase),
+        &mut DragFrameHooks {
+            pre_present: &mut || {
+                if let Some(f) = pre_present.take() {
+                    f();
+                }
+            },
+            post_step: &mut |_| {},
+        },
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_drag_frame_with_post_step<S: DragSeam>(
+#[inline(never)]
+fn run_drag_frame_with_post_step(
     sync: &mut DragResizeSync,
     gpu: &Gpu,
     renderer: &mut Renderer,
     consumers: &mut DragFrameConsumers<'_>,
-    seam: &mut S,
-    size: (u32, u32),
-    phase: DragFramePhase,
-    pre_present: impl FnOnce(),
-    post_step: impl FnOnce(&mut crate::runtime::RuntimeCore),
+    seam: &mut dyn DragSeam,
+    (size, phase): ((u32, u32), DragFramePhase),
+    hooks: &mut DragFrameHooks<'_>,
 ) -> Result<DragFrameOutcome, String> {
     if gpu.is_lost() {
         return Err("GPU device lost during drag".into());
@@ -134,28 +159,22 @@ fn run_drag_frame_with_post_step<S: DragSeam>(
         renderer,
         consumers,
         seam,
-        size,
-        phase,
-        pre_present,
-        post_step,
-        frame_scope,
+        DragFrameRun { size, phase, frame_scope },
+        hooks,
     );
     consumers.frame_reports.end_attempt(saved_attempt);
     result
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_drag_frame_inner<S: DragSeam>(
+#[inline(never)]
+fn run_drag_frame_inner(
     sync: &mut DragResizeSync,
     gpu: &Gpu,
     renderer: &mut Renderer,
     consumers: &mut DragFrameConsumers<'_>,
-    seam: &mut S,
-    size: (u32, u32),
-    phase: DragFramePhase,
-    pre_present: impl FnOnce(),
-    post_step: impl FnOnce(&mut crate::runtime::RuntimeCore),
-    mut frame_scope: crate::frame::stage::FrameStageScope,
+    seam: &mut dyn DragSeam,
+    DragFrameRun { size, phase, mut frame_scope }: DragFrameRun,
+    hooks: &mut DragFrameHooks<'_>,
 ) -> Result<DragFrameOutcome, String> {
     let mut profile = FrameProfile::default();
     profile.mark_entry();
@@ -214,7 +233,7 @@ fn run_drag_frame_inner<S: DragSeam>(
 
     // Sync/detach the Win32 layered help tooltip slice after `clock_advance` and before upload so
     // drag-resize frames match the normal draw path and never double-paint the tooltip.
-    post_step(consumers.app.rt_mut());
+    (hooks.post_step)(consumers.app.rt_mut());
 
     {
         let _up = StageGuard::enter(FrameStage::Upload);
@@ -284,7 +303,7 @@ fn run_drag_frame_inner<S: DragSeam>(
     let release_value = {
         let _present = StageGuard::enter(FrameStage::Present);
         let _present_wd = crate::watchdog::enter_present();
-        pre_present();
+        (hooks.pre_present)();
         seam.present_shared(drag, target, size, ready_value, is_begin)?
     };
     let present_returned = consumers.frame_reports.stamp();
@@ -513,11 +532,12 @@ impl Host {
                 renderer,
                 &mut consumers,
                 &mut seam,
-                size,
-                phase,
-                || window.pre_present_notify(),
-                |rt| {
-                    tooltip_restored = sync_win32_help_tooltip(tooltip, &window, minimized, rt);
+                (size, phase),
+                &mut DragFrameHooks {
+                    pre_present: &mut || window.pre_present_notify(),
+                    post_step: &mut |rt| {
+                        tooltip_restored = sync_win32_help_tooltip(tooltip, &window, minimized, rt);
+                    },
                 },
             )
         };

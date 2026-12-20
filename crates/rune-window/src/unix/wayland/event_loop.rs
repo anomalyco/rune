@@ -19,6 +19,8 @@ use crate::backend::{
 };
 use crate::unix::{UnixActiveLoop, UnixDisplayHandle, UnixProxy, UnixWindow};
 use crate::dpi::LogicalSize;
+#[cfg(any(feature = "wayland-full", feature = "x11"))]
+use crate::event::{DeviceEvent, DeviceId};
 use crate::event::{DeviceEvents, InnerSizeWriter, StartCause, WindowEvent};
 use crate::event_loop::{
     ActiveEventLoop, ApplicationHandler, ControlFlow, EventLoopClosed, EventLoopError,
@@ -323,30 +325,70 @@ impl ActiveLoopBackend for WaylandActiveLoop {
     }
 }
 
-/// Direct native Wayland [`PlatformEventLoop`] backed by `libc::poll` and [`WakePipe`].
-pub struct WaylandEventLoop<T: Send + 'static = ()> {
-    pub(super) conn: Connection,
+trait WaylandAppSink {
+    fn new_events(&mut self, active: &ActiveEventLoop, cause: StartCause);
+    fn resumed(&mut self, active: &ActiveEventLoop);
+    fn window_event(&mut self, active: &ActiveEventLoop, window_id: WindowId, event: WindowEvent);
+    #[cfg(any(feature = "wayland-full", feature = "x11"))]
+    fn device_event(&mut self, active: &ActiveEventLoop, device_id: DeviceId, event: DeviceEvent);
+    fn about_to_wait(&mut self, active: &ActiveEventLoop);
+    fn exiting(&mut self, active: &ActiveEventLoop);
+    fn has_user_events(&self) -> bool;
+    fn drain_user_events(&mut self, active: &ActiveEventLoop);
+    fn close_proxy(&self);
+}
+
+struct TypedWaylandSink<'a, T: Send + 'static> {
+    app: &'a mut dyn ApplicationHandler<T>,
+    proxy_shared: &'a ProxyShared<T>,
+    scratch: &'a mut Vec<T>,
+}
+
+impl<T: Send + 'static> WaylandAppSink for TypedWaylandSink<'_, T> {
+    fn new_events(&mut self, active: &ActiveEventLoop, cause: StartCause) { self.app.new_events(active, cause); }
+    fn resumed(&mut self, active: &ActiveEventLoop) { self.app.resumed(active); }
+    fn window_event(&mut self, active: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
+        self.app.window_event(active, window_id, event);
+    }
+    #[cfg(any(feature = "wayland-full", feature = "x11"))]
+    fn device_event(&mut self, active: &ActiveEventLoop, device_id: DeviceId, event: DeviceEvent) {
+        self.app.device_event(active, device_id, event);
+    }
+    fn about_to_wait(&mut self, active: &ActiveEventLoop) { self.app.about_to_wait(active); }
+    fn exiting(&mut self, active: &ActiveEventLoop) { self.app.exiting(active); }
+    fn has_user_events(&self) -> bool { !self.proxy_shared.queue.lock().unwrap().is_empty() }
+    fn drain_user_events(&mut self, active: &ActiveEventLoop) {
+        let mut user_events = core::mem::take(self.scratch);
+        user_events.clear();
+        user_events.extend(self.proxy_shared.queue.lock().unwrap().drain(..));
+        for ev in user_events.drain(..) { self.app.user_event(active, ev); }
+        restore_scratch(self.scratch, user_events);
+    }
+    fn close_proxy(&self) { self.proxy_shared.closed.store(true, Ordering::Release); }
+}
+
+type WaylandLoopParts = (Connection, Rc<RefCell<WaylandState>>, WaylandEventLoopCore);
+
+struct WaylandEventLoopCore {
     event_queue: EventQueue<WaylandState>,
-    pub(super) state: Rc<RefCell<WaylandState>>,
     wake_pipe: Arc<WakePipe>,
-    proxy_shared: Arc<ProxyShared<T>>,
     control_flow: Rc<Cell<ControlFlow>>,
     exiting: Rc<Cell<bool>>,
     owned_display: WaylandOwnedDisplay,
-    user_events_scratch: Vec<T>,
     redraws_scratch: Vec<WindowId>,
     dirty_wins_scratch: Vec<(WindowId, Arc<Mutex<WaylandWindowState>>)>,
 }
 
-impl<T: Send + 'static> WaylandEventLoop<T> {
-    /// Connects to the Wayland compositor, binds globals, and performs initial roundtrips.
-    pub fn new() -> Result<Self, EventLoopError> {
+impl WaylandEventLoopCore {
+    #[inline(never)]
+    fn from_env() -> Result<WaylandLoopParts, EventLoopError> {
         let conn = Connection::connect_to_env()
             .map_err(|e| EventLoopError::Os(OsError::new(format!("Wayland connect failed: {e}"))))?;
         Self::from_connection(conn)
     }
 
-    pub(super) fn from_connection(conn: Connection) -> Result<Self, EventLoopError> {
+    #[inline(never)]
+    fn from_connection(conn: Connection) -> Result<WaylandLoopParts, EventLoopError> {
         let mut event_queue = conn.new_event_queue::<WaylandState>();
         let qh = event_queue.handle();
         let display = conn.display();
@@ -370,11 +412,6 @@ impl<T: Send + 'static> WaylandEventLoop<T> {
         let wake_pipe = Arc::new(WakePipe::new().map_err(|e| {
             EventLoopError::Os(OsError::new(format!("failed to create Wayland wake pipe: {e}")))
         })?);
-        let proxy_shared = Arc::new(ProxyShared {
-            queue: Mutex::new(VecDeque::new()),
-            closed: AtomicBool::new(false),
-            wake_pipe: Arc::clone(&wake_pipe),
-        });
         let owned_display = WaylandOwnedDisplay::new(conn.clone());
         let display_ptr = conn.backend().display_ptr() as usize;
         register_live_display(
@@ -384,45 +421,45 @@ impl<T: Send + 'static> WaylandEventLoop<T> {
             Arc::downgrade(&state.outputs_generation),
         );
 
-        Ok(Self {
-            conn,
+        let core = Self {
             event_queue,
-            state: Rc::new(RefCell::new(state)),
             wake_pipe,
-            proxy_shared,
             control_flow: Rc::new(Cell::new(ControlFlow::Wait)),
             exiting: Rc::new(Cell::new(false)),
             owned_display,
-            user_events_scratch: Vec::new(),
             redraws_scratch: Vec::new(),
             dirty_wins_scratch: Vec::new(),
-        })
+        };
+        Ok((conn, Rc::new(RefCell::new(state)), core))
     }
 
-    pub(super) fn make_active_loop(&self) -> ActiveEventLoop {
+    #[inline(never)]
+    fn make_active_loop(&self, conn: &Connection, state: &Rc<RefCell<WaylandState>>) -> ActiveEventLoop {
         ActiveEventLoop::from_inner(UnixActiveLoop::Wayland(WaylandActiveLoop {
-            conn: self.conn.clone(),
-            owned_display: WaylandOwnedDisplay::new(self.conn.clone()),
+            conn: conn.clone(),
+            owned_display: WaylandOwnedDisplay::new(conn.clone()),
             qh: self.event_queue.handle(),
-            state: Rc::clone(&self.state),
+            state: Rc::clone(state),
             wake_pipe: Arc::clone(&self.wake_pipe),
             control_flow: Rc::clone(&self.control_flow),
             exiting: Rc::clone(&self.exiting),
         }))
     }
 
-    fn has_user_events(&self) -> bool {
-        !self.proxy_shared.queue.lock().unwrap().is_empty()
-    }
-
-    fn sync_dirty_window_state(&mut self, qh: &QueueHandle<WaylandState>) {
+    fn sync_dirty_window_state(&mut self, state: &Rc<RefCell<WaylandState>>, qh: &QueueHandle<WaylandState>) {
         let mut dirty_wins = core::mem::take(&mut self.dirty_wins_scratch);
-        self.state.borrow_mut().sync_dirty_window_state_into(qh, &mut dirty_wins);
+        state.borrow_mut().sync_dirty_window_state_into(qh, &mut dirty_wins);
         restore_scratch(&mut self.dirty_wins_scratch, dirty_wins);
     }
 
-    pub(super) fn poll_once(&mut self, timeout: Option<Duration>) -> Result<(), EventLoopError> {
-        self.conn.flush().ok();
+    #[inline(never)]
+    fn poll_once(
+        &mut self,
+        conn: &Connection,
+        state: &Rc<RefCell<WaylandState>>,
+        timeout: Option<Duration>,
+    ) -> Result<(), EventLoopError> {
+        conn.flush().ok();
         if let Some(guard) = self.event_queue.prepare_read() {
             let display_fd = guard.connection_fd().as_raw_fd();
             let ready = poll_fds(display_fd, self.wake_pipe.read_fd(), None, timeout).map_err(|e| {
@@ -430,24 +467,20 @@ impl<T: Send + 'static> WaylandEventLoop<T> {
             })?;
             if ready.wake_readable {
                 self.wake_pipe.drain();
-                self.state.borrow_mut().dispatched_events = true;
+                state.borrow_mut().dispatched_events = true;
             }
             if ready.display_readable || ready.display_error {
-                let read_res = guard.read();
-                let read_ok = match read_res {
+                let read_ok = match guard.read() {
                     Ok(_) => true,
                     Err(rune_wayland::backend::WaylandError::Io(ref e))
-                        if e.kind() == std::io::ErrorKind::WouldBlock =>
-                    {
-                        false
-                    }
+                        if e.kind() == std::io::ErrorKind::WouldBlock => false,
                     Err(err) => {
                         return Err(EventLoopError::Os(OsError::new(format!(
                             "Wayland display read error: {err}"
                         ))));
                     }
                 };
-                let mut st = self.state.borrow_mut();
+                let mut st = state.borrow_mut();
                 let dispatch_ok = self.event_queue.dispatch_pending(&mut *st).is_ok();
                 if should_mark_dispatched(
                     read_ok && dispatch_ok,
@@ -459,7 +492,7 @@ impl<T: Send + 'static> WaylandEventLoop<T> {
                 }
             }
         } else {
-            let mut st = self.state.borrow_mut();
+            let mut st = state.borrow_mut();
             self.event_queue.dispatch_pending(&mut *st).ok();
             if !st.events_sink.is_empty() || st.has_pending_redraws() {
                 st.dispatched_events = true;
@@ -467,9 +500,9 @@ impl<T: Send + 'static> WaylandEventLoop<T> {
         }
 
         // Fire due key-repeat timers.
-        let due_timers = self.state.borrow_mut().timer_queue.pop_due(rune_core::time::now());
+        let due_timers = state.borrow_mut().timer_queue.pop_due(rune_core::time::now());
         if !due_timers.is_empty() {
-            let mut st = self.state.borrow_mut();
+            let mut st = state.borrow_mut();
             for tid in due_timers {
                 if let Some(seat_id) = st.repeat_timer_seats.remove(&tid) {
                     fire_repeat_timer(&mut st, &seat_id, tid);
@@ -478,52 +511,16 @@ impl<T: Send + 'static> WaylandEventLoop<T> {
         }
         Ok(())
     }
-}
 
-impl<T: Send + 'static> Drop for WaylandEventLoop<T> {
-    fn drop(&mut self) {
-        self.proxy_shared.closed.store(true, Ordering::Release);
-        unregister_live_display(self.conn.backend().display_ptr() as usize);
-    }
-}
-
-impl<T: Send + 'static> EventLoopBackend<T> for WaylandEventLoop<T> {
-    fn create_proxy(&self) -> EventLoopProxy<T> {
-        EventLoopProxy::from_inner(UnixProxy::Wayland(WaylandProxy {
-            shared: Arc::clone(&self.proxy_shared),
-        }))
-    }
-
-    fn owned_display_handle(&self) -> OwnedDisplayHandle {
-        OwnedDisplayHandle::from_inner(UnixDisplayHandle::Wayland(WaylandOwnedDisplay::new(
-            self.conn.clone(),
-        )))
-    }
-
-    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
-        self.owned_display.display_handle()
-    }
-
-    fn listen_device_events(&self, allowed: DeviceEvents) {
-        #[cfg(feature = "wayland-full")]
-        {
-            self.state.borrow_mut().device_events = allowed;
-        }
-        #[cfg(not(feature = "wayland-full"))]
-        let _ = allowed;
-    }
-
-    fn set_control_flow(&self, control_flow: ControlFlow) {
-        self.control_flow.set(control_flow);
-    }
-
+    #[inline(never)]
     fn run_app(
-        mut self,
-        app: &mut dyn ApplicationHandler<T>,
+        &mut self,
+        conn: &Connection,
+        state: &Rc<RefCell<WaylandState>>,
+        app: &mut dyn WaylandAppSink,
     ) -> Result<(), EventLoopError> {
-        let active = self.make_active_loop();
+        let active = self.make_active_loop(conn, state);
         let qh = self.event_queue.handle();
-
         app.new_events(&active, StartCause::Init);
         app.resumed(&active);
 
@@ -531,12 +528,11 @@ impl<T: Send + 'static> EventLoopBackend<T> for WaylandEventLoop<T> {
         let mut first_turn = true;
         while !self.exiting.get() {
             // Reap any windows dropped during the previous turn outside any borrow.
-            let removed = self.state.borrow_mut().take_closed_windows();
+            let removed = state.borrow_mut().take_closed_windows();
             drop(removed);
-
             // Sync cursor/IME changes queued by app methods.
-            self.sync_dirty_window_state(&qh);
-            self.conn.flush().ok();
+            self.sync_dirty_window_state(state, &qh);
+            conn.flush().ok();
 
             let cause = if first_turn {
                 first_turn = false;
@@ -544,85 +540,61 @@ impl<T: Send + 'static> EventLoopBackend<T> for WaylandEventLoop<T> {
             } else {
                 let start = rune_core::time::now();
                 let control_flow = self.control_flow.get();
-                let pending_work = self.has_user_events() || {
-                    let st = self.state.borrow();
+                let pending_work = app.has_user_events() || {
+                    let st = state.borrow();
                     !st.events_sink.is_empty() || st.has_pending_redraws()
                 };
-                let timer_deadline = self.state.borrow_mut().timer_queue.next_deadline();
+                let timer_deadline = state.borrow_mut().timer_queue.next_deadline();
                 let (wait_timeout, requested_resume) = if pending_work {
                     (Some(Duration::ZERO), None)
                 } else {
                     match control_flow {
                         ControlFlow::Poll => (Some(Duration::ZERO), None),
-                        ControlFlow::Wait => {
-                            let d = timer_deadline.map(|dl| dl.saturating_duration_since(start));
-                            (d, None)
-                        }
+                        ControlFlow::Wait => (timer_deadline.map(|dl| dl.saturating_duration_since(start)), None),
                         ControlFlow::WaitUntil(dl) => {
                             let effective = timer_deadline.map_or(dl, |t| t.min(dl));
                             (Some(effective.saturating_duration_since(start)), Some(dl))
                         }
                     }
                 };
-
-                self.state.borrow_mut().dispatched_events = false;
-                if let Err(err) = self.poll_once(wait_timeout) {
+                state.borrow_mut().dispatched_events = false;
+                if let Err(err) = self.poll_once(conn, state, wait_timeout) {
                     run_result = Err(err);
                     break;
                 }
-
                 let now = rune_core::time::now();
-                let dispatched =
-                    pending_work || self.state.borrow().dispatched_events || self.has_user_events();
-                if !dispatched && matches!(control_flow, ControlFlow::Wait) {
-                    continue;
-                }
+                let dispatched = pending_work || state.borrow().dispatched_events || app.has_user_events();
+                if !dispatched && matches!(control_flow, ControlFlow::Wait) { continue; }
                 match control_flow {
                     ControlFlow::Poll => Some(StartCause::Poll),
-                    ControlFlow::Wait => Some(StartCause::WaitCancelled {
-                        start,
-                        requested_resume: None,
-                    }),
-                    ControlFlow::WaitUntil(dl) => {
-                        if now >= dl {
-                            Some(StartCause::ResumeTimeReached { start, requested_resume: dl })
-                        } else {
-                            Some(StartCause::WaitCancelled { start, requested_resume })
-                        }
+                    ControlFlow::Wait => Some(StartCause::WaitCancelled { start, requested_resume: None }),
+                    ControlFlow::WaitUntil(dl) if now >= dl => {
+                        Some(StartCause::ResumeTimeReached { start, requested_resume: dl })
                     }
+                    ControlFlow::WaitUntil(_) => Some(StartCause::WaitCancelled { start, requested_resume }),
                 }
             };
 
-            if let Some(cause) = cause {
-                app.new_events(&active, cause);
-            }
+            if let Some(cause) = cause { app.new_events(&active, cause); }
 
             // Drain protocol window/device events outside RefCell borrows.
-            let events: Vec<QueuedEvent> = self.state.borrow_mut().events_sink.drain().collect();
+            let events: Vec<QueuedEvent> = state.borrow_mut().events_sink.drain().collect();
             for ev in events {
                 match ev {
-                    QueuedEvent::Window { window_id, event } => {
-                        app.window_event(&active, window_id, event);
-                    }
+                    QueuedEvent::Window { window_id, event } => app.window_event(&active, window_id, event),
                     #[cfg(any(feature = "wayland-full", feature = "x11"))]
-                    QueuedEvent::Device { device_id, event } => {
-                        app.device_event(&active, device_id, event);
-                    }
+                    QueuedEvent::Device { device_id, event } => app.device_event(&active, device_id, event),
                     QueuedEvent::ScaleFactorChanged { window_id, scale_factor, size_cell } => {
                         let initial = *size_cell.lock().unwrap();
                         let writer = InnerSizeWriter::new(Arc::downgrade(&size_cell));
                         app.window_event(
-                            &active,
-                            window_id,
-                            WindowEvent::ScaleFactorChanged {
-                                scale_factor,
-                                inner_size_writer: writer,
-                            },
+                            &active, window_id,
+                            WindowEvent::ScaleFactorChanged { scale_factor, inner_size_writer: writer },
                         );
                         let final_phys = *size_cell.lock().unwrap();
                         let mut accepted_phys = final_phys;
                         if final_phys != initial {
-                            if let Some(win) = self.state.borrow().windows.get(&window_id).cloned() {
+                            if let Some(win) = state.borrow().windows.get(&window_id).cloned() {
                                 let mut st = win.lock().unwrap();
                                 let logical = final_phys.to_logical::<u32>(scale_factor);
                                 let (floating_target, accepted) = accept_requested_inner_size(
@@ -650,38 +622,104 @@ impl<T: Send + 'static> EventLoopBackend<T> for WaylandEventLoop<T> {
             }
 
             // Drain user events into scratch outside the proxy mutex and `RefCell` borrows.
-            let mut user_events = core::mem::take(&mut self.user_events_scratch);
-            user_events.clear();
-            user_events.extend(self.proxy_shared.queue.lock().unwrap().drain(..));
-            for ev in user_events.drain(..) {
-                app.user_event(&active, ev);
-            }
-            restore_scratch(&mut self.user_events_scratch, user_events);
+            app.drain_user_events(&active);
 
             // Emit RedrawRequested only for configured windows without an in-flight frame callback.
             let mut redraws = core::mem::take(&mut self.redraws_scratch);
-            self.state.borrow().take_ready_redraws_into(&mut redraws);
-            for wid in redraws.drain(..) {
-                app.window_event(&active, wid, WindowEvent::RedrawRequested);
-            }
+            state.borrow().take_ready_redraws_into(&mut redraws);
+            for wid in redraws.drain(..) { app.window_event(&active, wid, WindowEvent::RedrawRequested); }
             restore_scratch(&mut self.redraws_scratch, redraws);
 
             // Reap windows dropped during callbacks before `about_to_wait`.
-            let removed = self.state.borrow_mut().take_closed_windows();
+            let removed = state.borrow_mut().take_closed_windows();
             drop(removed);
-            self.sync_dirty_window_state(&qh);
+            self.sync_dirty_window_state(state, &qh);
 
             app.about_to_wait(&active);
-            self.conn.flush().ok();
+            conn.flush().ok();
         }
 
-        self.proxy_shared.closed.store(true, Ordering::Release);
+        app.close_proxy();
         app.exiting(&active);
 
         // Flush destruction of all dropped Wayland windows before exit roundtrip.
-        let removed = self.state.borrow_mut().take_closed_windows();
+        let removed = state.borrow_mut().take_closed_windows();
         drop(removed);
-        self.event_queue.roundtrip(&mut *self.state.borrow_mut()).ok();
+        self.event_queue.roundtrip(&mut *state.borrow_mut()).ok();
         run_result
+    }
+}
+
+/// Direct native Wayland [`PlatformEventLoop`] backed by `libc::poll` and [`WakePipe`].
+pub struct WaylandEventLoop<T: Send + 'static = ()> {
+    pub(super) conn: Connection,
+    pub(super) state: Rc<RefCell<WaylandState>>,
+    core: WaylandEventLoopCore,
+    proxy_shared: Arc<ProxyShared<T>>,
+    user_events_scratch: Vec<T>,
+}
+
+impl<T: Send + 'static> WaylandEventLoop<T> {
+    fn from_parts((conn, state, core): WaylandLoopParts) -> Self {
+        let proxy_shared = Arc::new(ProxyShared {
+            queue: Mutex::new(VecDeque::new()),
+            closed: AtomicBool::new(false),
+            wake_pipe: Arc::clone(&core.wake_pipe),
+        });
+        Self { conn, state, core, proxy_shared, user_events_scratch: Vec::new() }
+    }
+
+    /// Connects to the Wayland compositor, binds globals, and performs initial roundtrips.
+    pub fn new() -> Result<Self, EventLoopError> {
+        WaylandEventLoopCore::from_env().map(Self::from_parts)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn from_connection(conn: Connection) -> Result<Self, EventLoopError> {
+        WaylandEventLoopCore::from_connection(conn).map(Self::from_parts)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn make_active_loop(&self) -> ActiveEventLoop {
+        self.core.make_active_loop(&self.conn, &self.state)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn poll_once(&mut self, timeout: Option<Duration>) -> Result<(), EventLoopError> {
+        self.core.poll_once(&self.conn, &self.state, timeout)
+    }
+}
+
+impl<T: Send + 'static> Drop for WaylandEventLoop<T> {
+    fn drop(&mut self) {
+        self.proxy_shared.closed.store(true, Ordering::Release);
+        unregister_live_display(self.conn.backend().display_ptr() as usize);
+    }
+}
+
+impl<T: Send + 'static> EventLoopBackend<T> for WaylandEventLoop<T> {
+    fn create_proxy(&self) -> EventLoopProxy<T> {
+        EventLoopProxy::from_inner(UnixProxy::Wayland(WaylandProxy { shared: Arc::clone(&self.proxy_shared) }))
+    }
+    fn owned_display_handle(&self) -> OwnedDisplayHandle {
+        OwnedDisplayHandle::from_inner(UnixDisplayHandle::Wayland(WaylandOwnedDisplay::new(self.conn.clone())))
+    }
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        self.core.owned_display.display_handle()
+    }
+    fn listen_device_events(&self, allowed: DeviceEvents) {
+        #[cfg(feature = "wayland-full")]
+        { self.state.borrow_mut().device_events = allowed; }
+        #[cfg(not(feature = "wayland-full"))]
+        let _ = allowed;
+    }
+    fn set_control_flow(&self, control_flow: ControlFlow) { self.core.control_flow.set(control_flow); }
+    fn run_app(mut self, app: &mut dyn ApplicationHandler<T>) -> Result<(), EventLoopError> {
+        let mut sink = TypedWaylandSink {
+            app,
+            proxy_shared: &self.proxy_shared,
+            scratch: &mut self.user_events_scratch,
+        };
+        self.core.run_app(&self.conn, &self.state, &mut sink)
     }
 }
