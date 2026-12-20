@@ -39,8 +39,12 @@ pub(super) struct MslHelperNames {
 }
 
 impl MslHelperNames {
-    pub(super) fn allocate(module: &ValidatedModule) -> Self {
-        let mut used = collect_module_names(module);
+    pub(super) fn allocate(
+        module: &ValidatedModule,
+        top_names: &HashSet<String>,
+        calls_sign: bool,
+    ) -> (Self, bool) {
+        let (mut used, calls_sign) = collect_module_names(module, top_names, calls_sign);
         let mat_mul_assign = alloc_helper_name(&mut used, "_rune_mat_mul_assign");
         let fmod_assign = alloc_helper_name(&mut used, "_rune_fmod_assign");
         let tex_dims2 = alloc_helper_name(&mut used, "_rune_tex_dims2");
@@ -54,10 +58,14 @@ impl MslHelperNames {
         let sample2d_clamp = alloc_helper_name(&mut used, "_rune_sample2d_clamp_to_edge");
         let sizes_struct = alloc_helper_name(&mut used, "_mslBufferSizes");
         let sizes_param = alloc_helper_name(&mut used, "_buffer_sizes");
-        Self {
-            used, mat_mul_assign, fmod_assign, tex_dims2, tex_dims3, ext_transfer, ext_params,
-            ext_convert, ext_dims, ext_sample, ext_load, sample2d_clamp, sizes_struct, sizes_param,
-        }
+        (
+            Self {
+                used, mat_mul_assign, fmod_assign, tex_dims2, tex_dims3, ext_transfer, ext_params,
+                ext_convert, ext_dims, ext_sample, ext_load, sample2d_clamp, sizes_struct,
+                sizes_param,
+            },
+            calls_sign,
+        )
     }
 
     pub(super) fn alloc(&mut self, base: &str) -> String {

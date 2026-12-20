@@ -473,7 +473,7 @@ fn visit_ast_calls<'a>(
 /// excluding type expressions, template arguments, attribute arguments, and `switch` case
 /// selectors.
 #[inline(never)]
-#[cfg_attr(not(any(feature = "hlsl", feature = "msl")), allow(dead_code))]
+#[cfg_attr(not(feature = "hlsl"), allow(dead_code))]
 pub(crate) fn visit_module_calls<'a>(
     module: &'a Module,
     on_call: &mut dyn FnMut(&'a str) -> bool,
@@ -530,7 +530,7 @@ pub(crate) fn visit_module_calls<'a>(
 
 /// Returns `true` if any expression in `module` (including template and attribute arguments)
 /// invokes a function named `callee`.
-#[cfg_attr(not(feature = "msl"), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn module_calls_builtin(module: &Module, callee: &str) -> bool {
     visit_module_calls(module, &mut |name| name == callee, None)
 }

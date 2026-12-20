@@ -27,8 +27,8 @@ mod ptr_ident;
 mod stage_in;
 mod texture;
 use bindings::{
-    FnScope, PrivateGlobal, ResolvedGlobals, collect_used_names, has_duplicate_group_binding,
-    resolve_globals, resolve_scoped_globals,
+    FnScope, PrivateGlobal, ResolvedGlobals, collect_fn_names, collect_top_level_names,
+    has_duplicate_group_binding, resolve_globals, resolve_scoped_globals,
 };
 use ext_sizes::{MslHelperNames, RtaAlias, scalar_of_type};
 use helper_scope::{Indent, ScopeLog, collect_helper_scopes};
@@ -148,6 +148,8 @@ pub(super) struct MslWriter<'a> {
     pub(super) local_ast_tys: HashMap<String, TypeExpr>,
     /// Emitted parameter, global-parameter, and top-level `threadgroup` names for the active fn.
     pub(super) param_names: HashSet<String>,
+    /// Module-level and emitted `module_idents` names reused to seed `used_names` per function.
+    top_used_names: HashSet<String>,
     /// All module-level and active-function identifier names (plus synthesized renames) to avoid.
     pub(super) used_names: HashSet<String>,
     /// Lexical rename map (`wgsl_name -> msl_name`) for locals that shadow `param_names`.
@@ -155,6 +157,7 @@ pub(super) struct MslWriter<'a> {
     pub(super) rename_counter: usize,
     /// Stack tracking loop/switch nesting for WGSL `continuing` block propagation on `continue`.
     continuing_stack: Vec<LoopFrame>,
+    calls_sign: bool,
     pub(super) need_mat_mul_assign: bool,
     pub(super) need_fmod_assign: bool,
     pub(super) need_tex_dims_helper: Cell<bool>,
@@ -200,11 +203,16 @@ impl<'a> MslWriter<'a> {
             array_len_fns,
         } = resolved;
         let (module_idents, module_ident_owners) = build_module_idents(module);
+        let mut top_used_names =
+            HashSet::with_capacity(module_idents.len() + module.ast.aliases.len());
+        let top_calls_sign = collect_top_level_names(module, &mut top_used_names);
         let f16_consts = collect_f16_consts(module);
-        let mut names = MslHelperNames::allocate(module);
+        let (mut names, calls_sign) =
+            MslHelperNames::allocate(module, &top_used_names, top_calls_sign);
         for emitted in module_idents.values() {
             names.reserve(emitted);
         }
+        top_used_names.extend(module_idents.values().cloned());
         let wg_ptr_names = workgroup_globals
             .iter()
             .map(|(n, _)| (n.clone(), names.alloc(&format!("_tg_{n}"))))
@@ -243,10 +251,12 @@ impl<'a> MslWriter<'a> {
             local_tys: HashMap::new(),
             local_ast_tys: HashMap::new(),
             param_names: HashSet::new(),
+            top_used_names,
             used_names: HashSet::new(),
             renames: HashMap::new(),
             rename_counter: 0,
             continuing_stack: Vec::new(),
+            calls_sign,
             need_mat_mul_assign: false,
             need_fmod_assign: false,
             need_tex_dims_helper: Cell::new(false),
@@ -268,7 +278,7 @@ impl<'a> MslWriter<'a> {
 
     fn write_module(&mut self) -> Result<(), WgslError> {
         self.out.push_str("#include <metal_stdlib>\nusing namespace metal;\n\n");
-        if module_calls_builtin(&self.module.ast, "sign") {
+        if self.calls_sign {
             self.out.push_str(MSL_SIGN_HELPERS);
         }
         let helper_insert = self.out.len();
@@ -377,8 +387,8 @@ impl<'a> MslWriter<'a> {
         self.ext_param_names.clear();
         self.rta_aliases.clear();
         self.param_names.clear();
-        self.used_names = collect_used_names(self.module, f);
-        self.used_names.extend(self.module_idents.values().cloned());
+        self.used_names.clone_from(&self.top_used_names);
+        collect_fn_names(f, &mut self.used_names);
         self.renames.clear();
         self.scope.clear();
         self.rename_counter = 0;
