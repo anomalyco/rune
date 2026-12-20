@@ -400,13 +400,15 @@ fn assert_skip_rec_and_inh_parity<S: 'static>(
             assert!(!cp.seen[j], "{label}: skipped node {j} marked seen");
             let (r1, r2) = (ck.recs[j], fk.recs[j]);
             assert_eq!(r1.inst_len, 0, "{label}: skipped PaintRec[{j}] must be empty");
+            assert_eq!(r1.epoch, copy.core().tree.nodes[j].epoch, "{label}: copy PaintRec[{j}].epoch");
+            assert_eq!(r2.epoch, fresh.core().tree.nodes[j].epoch, "{label}: fresh PaintRec[{j}].epoch");
             assert_eq!(
                 (
-                    r1.id, r1.own, r1.inh, r1.epoch, r1.up, r1.end, r1.inst_start,
+                    r1.id, r1.own, r1.inh, r1.up, r1.end, r1.inst_start,
                     r1.extra_base_and_slot, r1.inst_len, r1.range_mask, r1.flags,
                 ),
                 (
-                    r2.id, r2.own, r2.inh, r2.epoch, r2.up, r2.end, r2.inst_start,
+                    r2.id, r2.own, r2.inh, r2.up, r2.end, r2.inst_start,
                     r2.extra_base_and_slot, r2.inst_len, r2.range_mask, r2.flags,
                 ),
                 "{label}: PaintRec[{j}] mismatch",
