@@ -406,7 +406,13 @@ fn run(weak: Weak<Shared>, attempt: Attempt, path: PathBuf, opts: Options, comma
     let stop = || recorder.stop();
     let (mut meter, mut last, mut ticks, mut paused, mut recorded) = (Meter::default(), rune_core::time::now(), 0u32, false, 0f64);
     loop {
-        let command = commands.recv_timeout(Recorder::METER_INTERVAL);
+        let command = if paused {
+            // Block without polling until Resume/Stop/Cancel or final-handle drop; active
+            // metering and device-loss checks restart once recording resumes.
+            commands.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            commands.recv_timeout(Recorder::METER_INTERVAL)
+        };
         let done = autoreleasepool(|| match command {
             Ok(Command::Pause) => {
                 recorded = recorded.max(current_time());
@@ -432,7 +438,6 @@ fn run(weak: Weak<Shared>, attempt: Attempt, path: PathBuf, opts: Options, comma
                 reply.send(()).ok();
                 true
             }
-            Err(RecvTimeoutError::Timeout) if paused => false,
             Err(RecvTimeoutError::Timeout) => {
                 let Some(shared) = weak.upgrade() else {
                     stop();
