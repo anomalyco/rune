@@ -308,3 +308,128 @@ fn active_size_only_cascade_skips_new_resting_while_emitting_enter_and_animated_
         );
     }
 }
+
+#[test]
+fn active_parent_instant_shift_keeps_resting_descendants_unpromoted_with_eager_parity() {
+    let mut lazy = Scene::new();
+    let mut eager = Scene::new();
+    for s in [&mut lazy, &mut eager] {
+        s.set_pixel_scale(1.5);
+    }
+
+    let (root, a, b, a_c1, a_c2, a_g1) =
+        (NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5), NodeId(6));
+    let ids = [root, a, b, a_c1, a_c2, a_g1];
+    let root_r = Rect::new(0.0, 0.0, 500.0, 300.0);
+    let a0 = Rect::new(10.0, 10.0, 160.0, 80.0);
+    let b0 = Rect::new(200.0, 10.0, 160.0, 80.0);
+    let c1_0 = Rect::new(8.0, 8.0, 80.0, 20.0);
+    let c2_0 = Rect::new(8.0, 36.0, 80.0, 20.0);
+    let g1_0 = Rect::new(4.0, 4.0, 24.0, 12.0);
+
+    for s in [&mut lazy, &mut eager] {
+        s.insert(root, NodeSpec::new(root_r), Mount::Initial);
+        s.insert(a, NodeSpec::new(a0).parent(root), Mount::Initial);
+        s.insert(b, NodeSpec::new(b0).parent(root), Mount::Initial);
+    }
+    let c1_slot = lazy.insert_lazy_resting(
+        a_c1, Some(a), None, c1_0, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+    lazy.insert_lazy_resting(
+        a_c2, Some(a), None, c2_0, 1.0, Corners::all(2.0), Color::TRANSPARENT, None, false, 0.0,
+    );
+    lazy.insert_lazy_resting(
+        a_g1, Some(a_c1), Some(c1_slot), g1_0, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+    eager.insert(a_c1, NodeSpec::new(c1_0).parent(a), Mount::Initial);
+    eager.insert(a_c2, NodeSpec::new(c2_0).parent(a).radius(2.0), Mount::Initial);
+    eager.insert(a_g1, NodeSpec::new(g1_0).parent(a_c1), Mount::Initial);
+
+    let assert_parity = |lazy: &Scene, eager: &Scene, label: &str| {
+        assert_eq!(lazy.changed().len(), eager.changed().len(), "{label}: changed len");
+        for (lp, ep) in lazy.changed().iter().zip(eager.changed()) {
+            assert_presented_bits_eq(lp, ep, label);
+        }
+        assert_eq!(lazy.paint_changed(), eager.paint_changed(), "{label}: paint_changed");
+        for &id in &ids {
+            assert_presented_bits_eq(
+                &lazy.presented(id).expect("lazy presented"),
+                &eager.presented(id).expect("eager presented"),
+                &format!("{label}: node {}", id.0),
+            );
+            assert_eq!(lazy.exact_rect(id), eager.exact_rect(id), "{label}: exact_rect {}", id.0);
+            assert_eq!(
+                lazy.exact_x_f64(id).map(f64::to_bits),
+                eager.exact_x_f64(id).map(f64::to_bits),
+                "{label}: exact_x_f64 {}",
+                id.0
+            );
+            assert_eq!(
+                lazy.exact_y_f64(id).map(f64::to_bits),
+                eager.exact_y_f64(id).map(f64::to_bits),
+                "{label}: exact_y_f64 {}",
+                id.0
+            );
+            assert_eq!(lazy.rest(id), eager.rest(id), "{label}: rest {}", id.0);
+            assert_eq!(lazy.exact_rest(id), eager.exact_rest(id), "{label}: exact_rest {}", id.0);
+        }
+    };
+
+    lazy.frame_at(0.0);
+    eager.frame_at(0.0);
+    assert_eq!((lazy.materialized_len(), lazy.resting_len()), (3, 3));
+
+    // 1. Instant `land_frame` origin shift keeps all resting descendants unpromoted in BFS order.
+    let a1 = Rect::new(42.25, 10.0, 160.0, 80.0);
+    let b1 = Rect::new(230.0, 10.0, 160.0, 80.0);
+    for s in [&mut lazy, &mut eager] {
+        s.land_frame(a, a1);
+        s.land_frame(b, b1);
+        s.frame_at(1.0 / 60.0);
+    }
+    assert_eq!((lazy.materialized_len(), lazy.resting_len()), (3, 3));
+    let order: Vec<NodeId> = lazy.changed().iter().map(|p| p.node).collect();
+    assert_eq!(order, vec![a, b, a_c1, a_c2, a_g1]);
+    assert_eq!(lazy.paint_changed(), &[a, b, a_c1, a_c2, a_g1]);
+    assert_parity(&lazy, &eager, "land-frame-shift");
+
+    // 2. Counter-sliding active parent (+10) and resting child (-10) omits stationary grandchild.
+    for s in [&mut lazy, &mut eager] {
+        s.set_frame(a, Rect::new(52.25, 10.0, 160.0, 80.0), LayoutAnim::INSTANT);
+        s.set_frame(a_c1, Rect::new(-2.0, 8.0, 80.0, 20.0), LayoutAnim::INSTANT);
+        s.frame_at(2.0 / 60.0);
+    }
+    assert_eq!((lazy.materialized_len(), lazy.resting_len()), (3, 3));
+    assert!(!lazy.paint_changed().contains(&a_g1));
+    assert_eq!(lazy.paint_changed(), &[a, a_c1, a_c2]);
+    assert_parity(&lazy, &eager, "counter-slide");
+
+    // 3. Post-frame `land_frame` + `present()` preserves `ANCESTOR_ANIMATED` and opacity intent.
+    for s in [&mut lazy, &mut eager] {
+        s.animate(a, prop::OPACITY, 0.5, Spring::SMOOTH);
+        s.frame_at(3.0 / 60.0);
+        s.land_frame(a, Rect::new(60.0, 12.0, 160.0, 80.0));
+        s.present();
+    }
+    assert_eq!((lazy.materialized_len(), lazy.resting_len()), (3, 3));
+    let c1_flags = lazy.presented(a_c1).unwrap().flags;
+    assert_ne!(c1_flags & flags::ANCESTOR_ANIMATED, 0);
+    assert_ne!((c1_flags >> 16) & Intent::OPACITY, 0);
+    assert_parity(&lazy, &eager, "post-frame-present");
+
+    // 4. Child later starts an animated layout spring and promotes cleanly with its grandchild.
+    for s in [&mut lazy, &mut eager] {
+        s.set_frame(a_c1, Rect::new(30.0, 8.0, 80.0, 20.0), Spring::SMOOTH);
+        s.frame_at(4.0 / 60.0);
+    }
+    assert!(!lazy.is_resting(a_c1) && !lazy.is_resting(a_g1) && lazy.is_resting(a_c2));
+    assert_parity(&lazy, &eager, "child-spring-after-shift");
+
+    // 5. An `origin_moving` spring on the active parent still promotes its remaining resting child.
+    for s in [&mut lazy, &mut eager] {
+        s.set_frame(a, Rect::new(100.0, 10.0, 160.0, 80.0), Spring::SMOOTH);
+        s.frame_at(5.0 / 60.0);
+    }
+    assert!(!lazy.is_resting(a_c2));
+    assert_parity(&lazy, &eager, "parent-origin-spring");
+}

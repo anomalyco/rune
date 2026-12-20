@@ -183,6 +183,120 @@ pub(super) struct PresentedExtra {
     pub(super) exiting_gen: u32,
 }
 
+/// Compact snapshot of a node's previous presented pose captured before `Scene::compute` so
+/// unchanged cascaded descendants are detected without rebuilding a 160-byte [`Presented`].
+#[derive(Clone, Copy)]
+pub(super) struct PrevPaintPose {
+    pub(super) last: LastPose,
+    pub(super) extra: Option<PresentedExtra>,
+    pub(super) world: Rect,
+    pub(super) origin: Vec2,
+    pub(super) rest: Rest,
+    pub(super) scale: f32,
+}
+
+#[inline]
+fn rect_bits_eq(a: Rect, b: Rect) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.w.to_bits() == b.w.to_bits()
+        && a.h.to_bits() == b.h.to_bits()
+}
+
+#[inline]
+fn vec2_bits_eq(a: Vec2, b: Vec2) -> bool {
+    a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits()
+}
+
+/// Bit-exact equivalence of every `Scene` field read by paint for a child only visited through an
+/// ancestor cascade (`!own`), matching a full `presented_slot` comparison without reconstructing
+/// [`Presented`] or calling `snap_rect` when `(origin, world)` and `scale` are unchanged.
+/// Ignores transient `flags` except `ANIMATED | ANCESTOR_ANIMATED` when `cr.moving` is true.
+///
+/// Caller invariant: `cur.rect == snap_rect(Rect::new(co.x, co.y, cw.w, cw.h), cur_scale)`, and
+/// when `cur_matches_base` is `true`, `cur`'s `radius`, `fill`, `mask`, and `anchor` match
+/// `base_visual`, `Mask::default()`, and `(co, cw)` with `node_anchor` bitwise.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn same_paint_pose_compact(
+    prev: &PrevPaintPose,
+    cur: &Presented,
+    cw: Rect,
+    co: Vec2,
+    cr: Rest,
+    cur_scale: f32,
+    base_visual: (Corners, Color),
+    node_anchor: Vec2,
+    exiting_gen_fallback: u32,
+    cur_matches_base: bool,
+) -> bool {
+    const ANIM_MASK: u32 = flags::ANIMATED | flags::ANCESTOR_ANIMATED;
+    let pl = prev.last;
+    let pr = prev.rest;
+    if !(rect_bits_eq(prev.world, cw)
+        && vec2_bits_eq(prev.origin, co)
+        && pr.origin_x.to_bits() == cr.origin_x.to_bits()
+        && pr.origin_y.to_bits() == cr.origin_y.to_bits()
+        && pr.moving == cr.moving
+        && (!cr.moving
+            || (pr.w.to_bits() == cr.w.to_bits()
+                && pr.h.to_bits() == cr.h.to_bits()
+                && pr.rest_x.to_bits() == cr.rest_x.to_bits()
+                && pr.rest_y.to_bits() == cr.rest_y.to_bits()
+                && (pl.flags & ANIM_MASK != 0) == (cur.flags & ANIM_MASK != 0)))
+        && pl.opacity.to_bits() == cur.opacity.to_bits()
+        && cur.transform.translate.x.to_bits() == 0
+        && cur.transform.translate.y.to_bits() == 0
+        && pl.scale.to_bits() == cur.transform.scale.x.to_bits()
+        && pl.scale.to_bits() == cur.transform.scale.y.to_bits()
+        && pl.rotate.to_bits() == cur.transform.rotate.to_bits()
+        && pl.blur.to_bits() == cur.blur.to_bits()
+        && pl.in_flow() == cur.in_flow
+        && pl.draw.to_bits() == cur.draw.to_bits())
+    {
+        return false;
+    }
+    let phase_eq = match (pl.phase_tag(), cur.phase) {
+        (LAST_PHASE_PRESENT, Phase::Present) | (LAST_PHASE_ENTERING, Phase::Entering) => true,
+        (LAST_PHASE_EXITING, Phase::Exiting { generation }) => {
+            generation == prev.extra.map_or(exiting_gen_fallback, |e| e.exiting_gen)
+        }
+        _ => false,
+    };
+    if !phase_eq {
+        return false;
+    }
+    if cur_scale != prev.scale
+        && !rect_bits_eq(
+            snap_rect(Rect::new(prev.origin.x, prev.origin.y, prev.world.w, prev.world.h), prev.scale),
+            cur.rect,
+        )
+    {
+        return false;
+    }
+    match prev.extra {
+        Some(e) => {
+            vec2_bits_eq(e.anchor, cur.anchor)
+                && arr4_bits_eq(e.radius.0, cur.radius.0)
+                && color_bits_eq(e.fill, cur.fill)
+                && arr4_bits_eq(e.mask.inset.0, cur.mask.inset.0)
+                && arr4_bits_eq(e.mask.feather.0, cur.mask.feather.0)
+        }
+        None => {
+            cur_matches_base
+                || (vec2_bits_eq(
+                    Vec2::new(
+                        prev.origin.x + node_anchor.x * prev.world.w,
+                        prev.origin.y + node_anchor.y * prev.world.h,
+                    ),
+                    cur.anchor,
+                ) && arr4_bits_eq(base_visual.0.0, cur.radius.0)
+                    && color_bits_eq(base_visual.1, cur.fill)
+                    && mask_is_zero_bits(cur.mask))
+        }
+    }
+}
+
 #[inline]
 fn arr4_bits_eq(a: [f32; 4], b: [f32; 4]) -> bool {
     a[0].to_bits() == b[0].to_bits()
@@ -462,8 +576,57 @@ impl Scene {
         })
     }
 
-    pub(super) fn store_last_pose(&mut self, i: usize, p: &Presented, cascaded: bool) {
-        let (base_radius, base_fill) = self.node_visual(i);
+    #[inline]
+    pub(super) fn capture_prev_paint_pose(&self, i: usize) -> Option<PrevPaintPose> {
+        let n = &self.nodes[i];
+        n.last.is_presented().then(|| {
+            let extra = n
+                .last
+                .has_extra()
+                .then(|| self.presented_extras.get(&(i as u32)).copied())
+                .flatten();
+            PrevPaintPose {
+                last: n.last,
+                extra,
+                world: n.world,
+                origin: n.origin,
+                rest: self.rests[i],
+                scale: self.presented_scale,
+            }
+        })
+    }
+
+    #[inline]
+    pub(super) fn store_last_pose_plain(&mut self, i: usize, opacity: f32, flags: u32, cascaded: bool) {
+        let prev_last = self.nodes[i].last;
+        if prev_last.has_extra() {
+            self.presented_extras.remove(&(i as u32));
+        }
+        let cascaded_intent = if cascaded || !prev_last.is_presented() {
+            (((flags >> 8) & 0xff) | ((flags >> 16) & 0xff)) as u8
+        } else {
+            prev_last.cascaded_intent
+        };
+        self.nodes[i].last = LastPose {
+            opacity,
+            scale: 1.0,
+            rotate: 0.0,
+            blur: 0.0,
+            draw: 1.0,
+            flags,
+            bits: LAST_PHASE_PRESENT | LAST_IN_FLOW,
+            cascaded_intent,
+        };
+    }
+
+    pub(super) fn store_last_pose(
+        &mut self,
+        i: usize,
+        p: &Presented,
+        cascaded: bool,
+        base_visual: (Corners, Color),
+    ) {
+        let (base_radius, base_fill) = base_visual;
         let prev_last = self.nodes[i].last;
         let had_extra = prev_last.has_extra();
         let exiting_gen = match p.phase {
