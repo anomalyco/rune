@@ -228,7 +228,8 @@ fn is_x11_window(window: &Window) -> bool {
         .flatten();
     let event = match ime {
         WIme::Preedit(s, cur) => {
-            let clauses = crate::platform::ime::take_clauses(window, &s);
+            let (clauses, cursor_byte) = crate::platform::ime::take_composition(window, &s);
+            let cur = crate::platform::ime::windows_preedit_cursor(cur, &clauses, cursor_byte);
             Ime::Preedit(s, cur, clauses)
         }
         WIme::Commit(s) => Ime::Commit(s),
