@@ -17,12 +17,14 @@ fn immediate_cursor_set_checks_all_window_and_hit_guards() {
     let active = Some((4.0, 4.0, 792.0, 592.0));
     let inside = (120.0, 240.0);
 
-    assert!(should_set_cursor_immediately(true, false, true, inside, active, true));
-    assert!(!should_set_cursor_immediately(false, false, true, inside, active, true));
-    assert!(!should_set_cursor_immediately(true, true, true, inside, active, true));
-    assert!(!should_set_cursor_immediately(true, false, false, inside, active, true));
-    assert!(!should_set_cursor_immediately(true, false, true, inside, None, true));
-    assert!(!should_set_cursor_immediately(true, false, true, inside, active, false));
+    assert!(should_set_cursor_immediately(true, false, true, inside, active, true, true));
+    assert!(!should_set_cursor_immediately(false, false, true, inside, active, true, true));
+    assert!(!should_set_cursor_immediately(true, true, true, inside, active, true, true));
+    assert!(!should_set_cursor_immediately(true, false, false, inside, active, true, true));
+    assert!(!should_set_cursor_immediately(true, false, true, inside, None, true, true));
+    // Blocked when a non-key floating panel or always-on-top window covers the pointer.
+    assert!(!should_set_cursor_immediately(true, false, true, inside, active, false, true));
+    assert!(!should_set_cursor_immediately(true, false, true, inside, active, true, false));
 }
 
 #[test]
@@ -37,13 +39,14 @@ fn immediate_cursor_set_excludes_four_pt_resize_insets_and_far_edges() {
     let right = inset + active.size.width;
     let bottom = inset + active.size.height;
 
-    assert!(should_set_cursor_immediately(true, false, true, (inset, inset), r, true));
+    assert!(should_set_cursor_immediately(true, false, true, (inset, inset), r, true, true));
     assert!(should_set_cursor_immediately(
         true,
         false,
         true,
         (right - 0.001, bottom - 0.001),
         r,
+        true,
         true,
     ));
 
@@ -61,16 +64,16 @@ fn immediate_cursor_set_excludes_four_pt_resize_insets_and_far_edges() {
         (800.0, 300.0),
     ] {
         assert!(
-            !should_set_cursor_immediately(true, false, true, pt, r, true),
+            !should_set_cursor_immediately(true, false, true, pt, r, true, true),
             "expected {pt:?} to be excluded from {r:?}",
         );
     }
 
     let shifted = Some((10.0, 20.0, 100.0, 50.0));
-    assert!(should_set_cursor_immediately(true, false, true, (10.0, 20.0), shifted, true));
-    assert!(!should_set_cursor_immediately(true, false, true, (9.999, 20.0), shifted, true));
-    assert!(!should_set_cursor_immediately(true, false, true, (110.0, 20.0), shifted, true));
-    assert!(!should_set_cursor_immediately(true, false, true, (10.0, 70.0), shifted, true));
+    assert!(should_set_cursor_immediately(true, false, true, (10.0, 20.0), shifted, true, true));
+    assert!(!should_set_cursor_immediately(true, false, true, (9.999, 20.0), shifted, true, true));
+    assert!(!should_set_cursor_immediately(true, false, true, (110.0, 20.0), shifted, true, true));
+    assert!(!should_set_cursor_immediately(true, false, true, (10.0, 70.0), shifted, true, true));
 }
 
 #[test]
@@ -82,7 +85,7 @@ fn immediate_cursor_set_rejects_empty_and_non_finite_coordinates() {
         (f64::INFINITY, 10.0),
         (10.0, f64::NEG_INFINITY),
     ] {
-        assert!(!should_set_cursor_immediately(true, false, true, pt, active, true));
+        assert!(!should_set_cursor_immediately(true, false, true, pt, active, true, true));
     }
 
     for bad_rect in [
@@ -101,6 +104,7 @@ fn immediate_cursor_set_rejects_empty_and_non_finite_coordinates() {
             true,
             (5.0, 5.0),
             Some(bad_rect),
+            true,
             true,
         ));
     }

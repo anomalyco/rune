@@ -24,8 +24,8 @@ use rune_objc::foundation::{NSData, NSThread};
 #[cfg(feature = "apple-private-apis")]
 use rune_objc::{NSString, Sel};
 use rune_objc::{
-    BOOL, CGFloat, CGPoint, NSPoint, NSRect, NSSize, Retained, class, from_objc_bool, msg_send,
-    sel,
+    BOOL, CGFloat, CGPoint, NSInteger, NSPoint, NSRect, NSSize, Retained, class, from_objc_bool,
+    msg_send, sel,
 };
 
 use super::gestures::{CursorRectKind, cursor_rect_action, cursor_rect_inset_flags};
@@ -292,17 +292,25 @@ pub(crate) fn cursor_from_icon(icon: CursorIcon) -> Retained<NSCursor> {
 /// Requires a visible, non-miniaturized key window outside live resize with cursor rects enabled
 /// (preserving `disableCursorRects` custom image cursors), a finite, non-empty active cursor rect
 /// containing `view_pt` over `[rx, rx + rw) × [ry, ry + rh)` (so the 4 pt outer resize-edge inset
-/// stays excluded), and a root-view hit test resolving directly to `RuneView` (leaving native
-/// child subviews, titlebar buttons, and filtered-out overlay regions untouched).
+/// stays excluded), the window being the frontmost window at the pointer (so overlapping non-key
+/// floating panels or always-on-top windows keep their cursor), and a root-view hit test resolving
+/// directly to `RuneView` (leaving native child subviews, titlebar buttons, and filtered-out
+/// overlay regions untouched).
 pub(crate) fn should_set_cursor_immediately(
     is_key_window: bool,
     in_live_resize: bool,
     cursor_rects_enabled: bool,
     view_pt: (f64, f64),
     active_rect: Option<(f64, f64, f64, f64)>,
+    is_topmost_window: bool,
     hit_is_self: bool,
 ) -> bool {
-    if !is_key_window || in_live_resize || !cursor_rects_enabled || !hit_is_self {
+    if !is_key_window
+        || in_live_resize
+        || !cursor_rects_enabled
+        || !is_topmost_window
+        || !hit_is_self
+    {
         return false;
     }
     let Some((rx, ry, rw, rh)) = active_rect else {
@@ -334,6 +342,27 @@ fn view_cursor_rect_action(
         (false, false)
     };
     cursor_rect_action(visible, view.bounds(), inset_edges, inset_top)
+}
+
+fn is_topmost_window_at_point(win: &NSWindow, win_pt: NSPoint) -> bool {
+    let win_num = win.window_number();
+    if win_num <= 0 {
+        return false;
+    }
+    let screen_pt = win.convert_point_to_screen(win_pt);
+    if !screen_pt.x.is_finite() || !screen_pt.y.is_finite() {
+        return false;
+    }
+    // SAFETY: Main-thread AppKit call; `windowNumberAtPoint:belowWindowWithWindowNumber:` returns
+    // `NSInteger` (matching `NSWindow.windowNumber`, or `<= 0` when no window covers `screen_pt`).
+    let top: NSInteger = unsafe {
+        msg_send![
+            class!(NSWindow),
+            windowNumberAtPoint: screen_pt,
+            belowWindowWithWindowNumber: 0isize
+        ]
+    };
+    top == win_num
 }
 
 fn root_hit_test_is_view(view: &RuneView, win_pt: NSPoint) -> bool {
@@ -382,7 +411,8 @@ fn apply_cursor_immediately(win: &NSWindow, view: &RuneView) {
     let win_pt: NSPoint = unsafe { msg_send![win, mouseLocationOutsideOfEventStream] };
     let view_pt = view.convert_point_from_view(win_pt, None);
     let pt = (view_pt.x, view_pt.y);
-    // Short-circuit before `hitTest:` (which can invoke `RuneView`'s hit-test filter).
+    // Short-circuit before z-order query (`windowNumberAtPoint:`) and `hitTest:` (which can invoke
+    // `RuneView`'s hit-test filter).
     if !should_set_cursor_immediately(
         is_key_window,
         in_live_resize,
@@ -390,7 +420,12 @@ fn apply_cursor_immediately(win: &NSWindow, view: &RuneView) {
         pt,
         active_rect,
         true,
+        true,
     ) {
+        return;
+    }
+    let is_topmost_window = is_topmost_window_at_point(win, win_pt);
+    if !is_topmost_window {
         return;
     }
     let hit_is_self = root_hit_test_is_view(view, win_pt);
@@ -400,6 +435,7 @@ fn apply_cursor_immediately(win: &NSWindow, view: &RuneView) {
         cursor_rects_enabled,
         pt,
         active_rect,
+        is_topmost_window,
         hit_is_self,
     ) {
         if visible {
