@@ -72,21 +72,21 @@ fn same_rich_copy_spec(a: &crate::el::RichCopySpec, b: &crate::el::RichCopySpec)
         && a.edit.forced_dir() == b.edit.forced_dir()
 }
 
-fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::Cold<crate::el::TextRare>) -> bool {
+fn same_text_extra(a: &crate::cold::Cold<crate::el::TextExtra>, b: &crate::cold::Cold<crate::el::TextExtra>) -> bool {
     if crate::cold::Cold::ptr_eq(a, b) {
-        return a.live.is_none() && a.advance_in.is_none();
+        return a.get().is_none_or(|e| e.live.is_none() && e.advance_in.is_none());
     }
-    let crate::el::TextRare {
+    let crate::el::TextExtra {
         source, live, live_reflow,
         #[cfg(debug_assertions)]
         live_source: _,
-        positioned, links, link_cursor, helps, on_link, on_link_secondary, on_link_hover, on_link_focus, on_hover_offset, advance_in,
-        caret, caret_style, selection_style, uncopied, rings,
+        positioned, link_cursor, helps, on_link_hover, on_link_focus, on_hover_offset, advance_in,
+        caret, caret_style, selection_style, rings,
         hanging_indent, line_layouts, middle_truncate, middle_truncate_options, strikes, double_strikes,
-        double_underlines, overlines, text_decorations, span_boxes, no_wrap_ranges, case_ranges, concealed, replacements,
+        double_underlines, overlines, text_decorations, span_boxes, case_ranges, concealed, replacements,
         source_uncopied, a11y_replacements, source_a11y_replacements,
-        span_styles, font_features, line_height_mode, text_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
-        highlights, line_fills, blocks, soft_breaks, pills, isolates, pill_colors, rich_style,
+        font_features, line_height_mode, text_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
+        line_fills, blocks, soft_breaks, pills, isolates, pill_colors, rich_style,
         text_stroke, text_shadows, code_block_style, text_gradient, text_path, copy_edit, grid_cell_extras,
     } = &**b;
     // LiveText and run-measured cells never preserve epochs across rebuilds.
@@ -99,19 +99,15 @@ fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::C
             (Some(pa), Some(pb)) => pa.id() == pb.id() && pa.view_box_size() == pb.view_box_size(),
             _ => false,
         }
-        && a.links == *links
         && a.link_cursor == *link_cursor
         && a.helps.len() == helps.len()
         && a.helps.iter().zip(helps).all(|(x, y)| same_text_help(x, y))
-        && a.on_link.is_some() == on_link.is_some()
-        && a.on_link_secondary.is_some() == on_link_secondary.is_some()
         && a.on_link_hover.is_some() == on_link_hover.is_some()
         && a.on_link_focus.is_some() == on_link_focus.is_some()
         && a.on_hover_offset.is_some() == on_hover_offset.is_some()
         && a.caret == *caret
         && a.caret_style.map(crate::CaretStyle::bits) == caret_style.map(crate::CaretStyle::bits)
         && a.selection_style == *selection_style
-        && a.uncopied == *uncopied
         && a.rings == *rings
         && a.hanging_indent == *hanging_indent
         && a.line_layouts.len() == line_layouts.len()
@@ -124,14 +120,12 @@ fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::C
         && a.overlines == *overlines
         && a.text_decorations == *text_decorations
         && a.span_boxes == *span_boxes
-        && a.no_wrap_ranges == *no_wrap_ranges
         && a.case_ranges == *case_ranges
         && a.concealed == *concealed
         && a.replacements == *replacements
         && a.source_uncopied == *source_uncopied
         && a.a11y_replacements == *a11y_replacements
         && a.source_a11y_replacements == *source_a11y_replacements
-        && a.span_styles == *span_styles
         && a.font_features == *font_features
         && a.line_height_mode == *line_height_mode
         && a.text_columns.hash_bits() == text_columns.hash_bits()
@@ -139,7 +133,6 @@ fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::C
         && a.inline_anchors == *inline_anchors
         && a.trailing_last_line == *trailing_last_line
         && a.line_widgets == *line_widgets
-        && a.highlights == *highlights
         && a.line_fills == *line_fills
         && a.blocks == *blocks
         && a.soft_breaks == *soft_breaks
@@ -163,6 +156,30 @@ fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::C
             _ => false,
         }
         && a.grid_cell_extras == *grid_cell_extras
+}
+
+fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::Cold<crate::el::TextRare>) -> bool {
+    if crate::cold::Cold::ptr_eq(a, b) {
+        return a.get().and_then(|r| r.extra.get()).is_none_or(|e| e.live.is_none() && e.advance_in.is_none());
+    }
+    let crate::el::TextRare {
+        extra,
+        links,
+        on_link,
+        on_link_secondary,
+        uncopied,
+        no_wrap_ranges,
+        span_styles,
+        highlights,
+    } = &**b;
+    a.links == *links
+        && a.on_link.is_some() == on_link.is_some()
+        && a.on_link_secondary.is_some() == on_link_secondary.is_some()
+        && a.uncopied == *uncopied
+        && a.no_wrap_ranges == *no_wrap_ranges
+        && a.span_styles == *span_styles
+        && a.highlights == *highlights
+        && same_text_extra(&a.extra, extra)
 }
 
 fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::Cold<crate::el::TextCold>) -> bool {
@@ -219,4 +236,50 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         && a.content == *content
         && a.spans == *spans
         && same_text_cold(&a.cold, cold)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cold::SharedBox;
+    use crate::el::{LineFill, TextStr};
+
+    #[test]
+    fn same_text_spec_handles_split_text_rare_and_text_extra() {
+        let mut a = TextSpec::new(TextStr::from_static("hello"));
+        a.cold.uncopied.push((0, 1));
+        let mut b = TextSpec::new(TextStr::from_static("hello"));
+        b.cold.uncopied.push((0, 1));
+        let box_a = SharedBox::new(a.clone());
+        let box_b = SharedBox::new(b.clone());
+        assert!(same_text_spec(&box_a, &box_b));
+
+        b.cold.uncopied.push((2, 3));
+        assert!(!same_text_spec(&box_a, &SharedBox::new(b)));
+
+        let mut c = a.clone();
+        c.cold.line_fills.push(LineFill::new(0, 1).bg(crate::Color::WHITE));
+        let mut d = a.clone();
+        d.cold.line_fills.push(LineFill::new(0, 1).bg(crate::Color::WHITE));
+        assert!(!same_text_spec(&box_a, &SharedBox::new(c.clone())));
+        assert!(same_text_spec(&SharedBox::new(c.clone()), &SharedBox::new(d)));
+
+        c.cold.line_fills[0] = LineFill::new(0, 2).bg(crate::Color::WHITE);
+        let mut e = a;
+        e.cold.line_fills.push(LineFill::new(0, 1).bg(crate::Color::WHITE));
+        assert!(!same_text_spec(&SharedBox::new(c), &SharedBox::new(e)));
+
+        let mut live_a = TextSpec::new(TextStr::from_static("hello"));
+        live_a.cold.live = Some(crate::LiveText::new("hello"));
+        let live_box = SharedBox::new(live_a.clone());
+        assert!(!same_text_spec(&live_box, &live_box));
+        // Distinct TextCold sharing the same Rc<TextRare> -> hits same_text_rare ptr_eq branch.
+        let mut live_same_rare = TextSpec::new(TextStr::from_static("hello"));
+        live_same_rare.cold.rare = live_a.cold.rare.clone();
+        assert!(!same_text_spec(&live_box, &SharedBox::new(live_same_rare)));
+        // Distinct TextRare (equal fields) sharing the same Rc<TextExtra> -> hits same_text_extra ptr_eq branch.
+        let mut live_same_extra = TextSpec::new(TextStr::from_static("hello"));
+        live_same_extra.cold.rare.extra = live_a.cold.rare.extra.clone();
+        assert!(!same_text_spec(&live_box, &SharedBox::new(live_same_extra)));
+    }
 }

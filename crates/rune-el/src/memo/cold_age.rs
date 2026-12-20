@@ -189,7 +189,7 @@ impl super::MemoCache {
     /// Seeds `seen` with every shared `Rc` address already accounted inside this `MemoCache`'s
     /// entries (`entries` and `digest_entries`, both live and cold) — keys, `Handlers`,
     /// `HandlersRare`, captured handler closures, `VisualCold` / `VisualRare`, `TextSpec`
-    /// (including `TextCold` / `TextRare` / `copy_prefix`), and `ElCold::focus`.
+    /// (including `TextCold` / `TextRare` / `TextExtra` / `copy_prefix`), and `ElCold::focus`.
     ///
     /// Used by `TreeState::retained_bytes` and `ParkedSubtrees` snapshots so `Rc` boxes shared
     /// with any cached `memo(...)` / `region(...)` / digest `cached(...)` entry are never

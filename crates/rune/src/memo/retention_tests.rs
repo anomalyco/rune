@@ -662,6 +662,15 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
     );
 
     let plain_text = measure_cold(|| text("hello world"));
+    let inline_text = measure_cold(|| text("hello world").uncopied(0..1));
+    let min_inline_delta = (std::mem::size_of::<crate::el::TextCold>()
+        + std::mem::size_of::<crate::el::TextRare>()) as u64;
+    let max_inline_delta = min_inline_delta + std::mem::size_of::<crate::el::TextExtra>() as u64;
+    assert!(
+        inline_text - plain_text >= min_inline_delta && inline_text - plain_text < max_inline_delta,
+        "uncopied inline text must stay in TextRare without allocating TextExtra ({min_inline_delta} <= {} < {max_inline_delta})",
+        inline_text - plain_text,
+    );
     let rich_text = measure_cold(|| {
         let mut t = text("hello world");
         for _ in 0..32u32 {
@@ -672,10 +681,12 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
     });
     let min_rich_delta = (std::mem::size_of::<crate::el::TextCold>()
         + std::mem::size_of::<crate::el::TextRare>()
+        + 2 * std::mem::size_of::<usize>()
+        + std::mem::size_of::<crate::el::TextExtra>()
         + 32 * (std::mem::size_of::<crate::text::TextHighlight>() + std::mem::size_of::<crate::LineFill>())) as u64;
     assert!(
         rich_text - plain_text >= min_rich_delta,
-        "TextRare highlights + line_fills vec capacity must count ({} >= {min_rich_delta})",
+        "TextRare + TextExtra highlights + line_fills vec capacity must count ({} >= {min_rich_delta})",
         rich_text - plain_text,
     );
 

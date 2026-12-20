@@ -82,11 +82,13 @@ impl SealFlags {
 }
 
 fn text_rare_heap_bytes(tr: &crate::el::TextRare) -> usize {
-    let link_closures = usize::from(tr.on_link.is_some())
-        + usize::from(tr.on_link_secondary.is_some())
-        + usize::from(tr.on_link_hover.is_some())
-        + usize::from(tr.on_link_focus.is_some())
-        + usize::from(tr.on_hover_offset.is_some());
+    let mut link_closures = usize::from(tr.on_link.is_some())
+        + usize::from(tr.on_link_secondary.is_some());
+    if let Some(ex) = tr.extra.get() {
+        link_closures += usize::from(ex.on_link_hover.is_some())
+            + usize::from(ex.on_link_focus.is_some())
+            + usize::from(ex.on_hover_offset.is_some());
+    }
     tr.retained_bytes()
         .saturating_add(link_closures.saturating_mul(CLOSURE_BOX_BYTES))
 }

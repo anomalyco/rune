@@ -298,7 +298,14 @@ impl El {
         crate::el::used::mark_clipboard();
         crate::el::used::mark_drag_out();
         if inp.edit.is_plain() {
-            t.cold.pills.clear();
+            if let Some(extra) = t
+                .cold
+                .get_mut_if_some()
+                .and_then(|c| c.rare.get_mut_if_some())
+                .and_then(|r| r.extra.get_mut_if_some())
+            {
+                extra.pills.clear();
+            }
             return;
         }
         t.cold.pills = inp

@@ -24,7 +24,7 @@ pub use flags::{TextDir, TextDirEvent, TextFlags, step_text_dir};
 pub use shared_spans::{SealedSpanProof, SharedSpans};
 #[doc(hidden)] pub use shared_spans::spans_already_flat;
 pub use rich_copy::{RichCopySpec, wipe_rich_copy_spec};
-#[doc(hidden)] pub use storage::{InlineAnchor, TextCold, TextRare, TrailingLastLine};
+#[doc(hidden)] pub use storage::{InlineAnchor, TextCold, TextExtra, TextRare, TrailingLastLine};
 pub use style_ref::StyleBox;
 #[doc(hidden)] pub use style_ref::StyleRef;
 pub use text_str::{InlineTextStr, IntoTextStr, TextStr};
@@ -100,6 +100,8 @@ impl std::ops::Deref for TextSpec {
 const _: () = assert!(std::mem::size_of::<TextSpec>() == 112);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<TextCold>() <= 96);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<TextRare>() <= 160);
 
 impl TextSpec {
     /// A plain text showing `content`, in the body style.

@@ -103,35 +103,43 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
         if cold.rare.get().is_some() {
             let (strikes, highlights) = if keep_revealed_deco {
                 let rare = &mut *cold.rare;
-                (std::mem::take(&mut rare.strikes), std::mem::take(&mut rare.highlights))
+                let strikes = rare
+                    .extra
+                    .get_mut_if_some()
+                    .map_or_else(Vec::new, |e| std::mem::take(&mut e.strikes));
+                (strikes, std::mem::take(&mut rare.highlights))
             } else {
                 (Vec::new(), Vec::new())
             };
             let (span_styles, text_decorations) = if keep_revealed_input {
                 let rare = &mut *cold.rare;
-                (
-                    std::mem::take(&mut rare.span_styles)
-                        .into_iter()
-                        .filter_map(|s| s.for_text_input())
-                        .collect(),
-                    std::mem::take(&mut rare.text_decorations),
-                )
+                let span_styles = std::mem::take(&mut rare.span_styles)
+                    .into_iter()
+                    .filter_map(|s| s.for_text_input())
+                    .collect();
+                let text_decorations = rare
+                    .extra
+                    .get_mut_if_some()
+                    .map_or_else(Vec::new, |e| std::mem::take(&mut e.text_decorations));
+                (span_styles, text_decorations)
             } else {
                 (Vec::new(), Vec::new())
             };
             cold.clear_content_ranges(true);
             if let Some(rare) = cold.rare.get_mut_if_some() {
-                rare.strikes = strikes;
                 rare.highlights = highlights;
                 rare.span_styles = span_styles;
-                rare.text_decorations = text_decorations;
-                rare.trailing_last_line = None;
-                rare.hanging_indent = crate::text::HangingIndent::None;
-                rare.line_layouts.clear();
-                rare.advance_in = None;
-                rare.live = None;
-                rare.live_reflow = false;
-                rare.copy_edit = None;
+                if let Some(extra) = rare.extra.get_mut_if_some() {
+                    extra.strikes = strikes;
+                    extra.text_decorations = text_decorations;
+                    extra.trailing_last_line = None;
+                    extra.hanging_indent = crate::text::HangingIndent::None;
+                    extra.line_layouts.clear();
+                    extra.advance_in = None;
+                    extra.live = None;
+                    extra.live_reflow = false;
+                    extra.copy_edit = None;
+                }
             }
         }
     }
