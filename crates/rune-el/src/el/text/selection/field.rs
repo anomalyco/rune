@@ -162,7 +162,7 @@ impl El {
     pub fn on_edit<S: 'static>(mut self, f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static) -> Self {
         crate::el::used::mark_edit();
         if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            i.access = Some(Rc::new(edit_fn(move |s| Some(f(downcast::<S>(s))))));
+            i.access = Some(crate::el::handlers::zst_cache::cached_on_edit::<S, _>(f));
         }
         self
     }
@@ -177,7 +177,7 @@ impl El {
     ) -> Self {
         crate::el::used::mark_edit();
         if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            i.access = Some(Rc::new(edit_fn(move |s| f(downcast::<S>(s)))));
+            i.access = Some(crate::el::handlers::zst_cache::cached_on_edit_opt::<S, _>(f));
         }
         self
     }
@@ -187,7 +187,7 @@ impl El {
     /// [`El::default_button`] when the field has none.
     pub fn on_submit<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation(); if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            i.submit = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
+            i.submit = Some(crate::el::handlers::zst_cache::cached_on_submit::<S, _>(f));
         }
         self
     }
