@@ -25,8 +25,24 @@ const HEAD_MAC_STYLE_BOLD: u16 = 1 << 0;
 const HEAD_MAC_STYLE_ITALIC: u16 = 1 << 1;
 
 #[derive(Clone)]
+pub(crate) enum SvgFontData {
+    Static(&'static [u8]),
+    Shared(Arc<[u8]>),
+}
+
+impl SvgFontData {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Static(bytes) => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct LoadedFace {
-    pub(crate) data: Arc<[u8]>,
+    pub(crate) data: SvgFontData,
     pub(crate) index: u32,
     pub(crate) families: Vec<Box<str>>,
     pub(crate) weight: u16,
@@ -60,18 +76,28 @@ impl FontSet {
 
     /// Validates and adds an SFNT (`.ttf`/`.otf`) or TTC (`.ttc`/`.otc`) font blob.
     pub fn add_font_bytes(&mut self, bytes: impl Into<Arc<[u8]>>) -> Result<(), SvgError> {
-        let blob: Arc<[u8]> = bytes.into();
+        self.add_font_data(SvgFontData::Shared(bytes.into()))
+    }
+
+    /// Validates and adds a `'static` SFNT (`.ttf`/`.otf`) or TTC (`.ttc`/`.otc`) font blob
+    /// without copying its bytes onto the heap.
+    pub fn add_static_font_bytes(&mut self, bytes: &'static [u8]) -> Result<(), SvgError> {
+        self.add_font_data(SvgFontData::Static(bytes))
+    }
+
+    fn add_font_data(&mut self, blob: SvgFontData) -> Result<(), SvgError> {
+        let raw = blob.as_slice();
         if self.blob_count >= MAX_SVG_FONT_BLOBS {
             return Err(SvgError::new(format!(
                 "SVG exceeds maximum font count of {MAX_SVG_FONT_BLOBS}"
             )));
         }
-        if blob.is_empty() {
+        if raw.is_empty() {
             return Err(SvgError::new("SVG font data is empty"));
         }
         let next_total_bytes = self
             .total_bytes
-            .checked_add(blob.len())
+            .checked_add(raw.len())
             .filter(|&n| n <= MAX_SVG_FONT_BYTES)
             .ok_or_else(|| {
                 SvgError::new(format!(
@@ -79,13 +105,13 @@ impl FontSet {
                 ))
             })?;
 
-        let face_count = validate_font_blob(&blob).ok_or_else(|| {
+        let face_count = validate_font_blob(raw).ok_or_else(|| {
             SvgError::new("SVG font data contains incomplete or malformed font tables")
         })?;
 
         let mut pending_faces: Vec<LoadedFace> = Vec::new();
         for idx in 0..face_count {
-            let Ok(font) = FontRef::from_index(&blob, idx) else {
+            let Ok(font) = FontRef::from_index(raw, idx) else {
                 continue;
             };
             let mut families: Vec<Box<str>> = Vec::new();
@@ -121,7 +147,7 @@ impl FontSet {
             };
             let is_fixed_pitch = font.post().is_ok_and(|post| post.is_fixed_pitch);
             pending_faces.push(LoadedFace {
-                data: Arc::clone(&blob),
+                data: blob.clone(),
                 index: idx,
                 families,
                 weight,
@@ -320,7 +346,7 @@ pub(crate) fn shape_run_to_path(
     origin_x: f32,
     baseline_y: f32,
 ) -> Option<(Option<PathBuf>, f32, f32, f32)> {
-    let font = FontRef::from_index(&face.data, face.index).ok()?;
+    let font = FontRef::from_index(face.data.as_slice(), face.index).ok()?;
     let upem = f32::from(font.head().ok()?.units_per_em).max(1.0);
     let scale = font_size / upem;
     let (ascent, descent) = scaled_line_metrics(&font, scale);

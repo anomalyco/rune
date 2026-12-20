@@ -1,0 +1,1 @@
+- Backed `rune-svg` `FontSet` faces with zero-copy static or shared byte storage via `FontSet::add_static_font_bytes` and deferred `ImageCache::seed_default_svg_fonts_if_unset` (now accepting `&[&'static [u8]]`) until the first default SVG font snapshot, avoiding eager font-byte copies, page faults, SFNT parsing, and BLAKE3 hashing before Frame 1.
