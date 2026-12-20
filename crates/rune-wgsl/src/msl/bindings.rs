@@ -9,7 +9,7 @@ use super::helpers::{entry_stage, msl_ident};
 use super::{GlobalSlot, MslBindTarget, MslOptions};
 use crate::WgslError;
 use crate::ast::*;
-use crate::check::{Type, ValidatedModule};
+use crate::check::{GlobalBindingInfo, Type, ValidatedModule};
 
 /// Per-function resolved bindings used only when an entry-point-unfiltered module reuses
 /// `@group/@binding` coordinates across disjoint entry points.
@@ -39,68 +39,22 @@ pub(super) fn resolve_scoped_globals(
     module: &ValidatedModule,
     opts: &MslOptions,
 ) -> Result<(ResolvedGlobals, HashMap<String, FnScope>), WgslError> {
-    let mut all_globals = Vec::new();
-    let mut all_workgroups = Vec::new();
-    let mut all_privates = Vec::new();
-    let mut sized_bindings = Vec::new();
-    let mut sized_indices = HashMap::new();
-    for g in module.globals() {
-        match g.space {
-            AddressSpace::Workgroup => all_workgroups.push((g.name.clone(), g.ty.clone())),
-            AddressSpace::Private => {
-                let init = module
-                    .ast
-                    .globals
-                    .iter()
-                    .find(|ag| ag.name == g.name)
-                    .and_then(|ag| ag.init.clone());
-                all_privates.push(PrivateGlobal { name: g.name.clone(), ty: g.ty.clone(), init });
-            }
-            _ => {
-                if g.space == AddressSpace::Storage
-                    && type_is_runtime_sized(&g.ty, module)
-                    && let (Some(gr), Some(bi)) = (g.group, g.binding)
-                {
-                    sized_indices.insert(g.name.clone(), sized_bindings.len());
-                    sized_bindings.push((gr, bi));
-                }
-                all_globals.push(GlobalSlot {
-                    name: g.name.clone(),
-                    space: g.space,
-                    access: g.access,
-                    ty: g.ty.clone(),
-                    slot: MslBindTarget::default(),
-                });
-            }
-        }
+    let has_entry = module.ast.functions.iter().any(|f| entry_stage(&f.attrs).is_some());
+    let mut ctx = SharedContext::new(module, opts, has_entry);
+    let mut resolved = partition_globals(module, &ctx, false, |_| Ok(MslBindTarget::default()))?;
+    if !resolved.sized_bindings.is_empty() {
+        resolved.array_len_fns = collect_array_length_fns(module);
+        resolved.sizes_buffer = Some(0);
     }
-    let array_len_fns =
-        if sized_bindings.is_empty() { HashSet::new() } else { collect_array_length_fns(module) };
-    let sizes_buffer = (!sized_bindings.is_empty()).then_some(0);
-    let resolved = ResolvedGlobals {
-        globals: all_globals,
-        workgroup_globals: all_workgroups,
-        private_globals: all_privates,
-        reachable_fns: None,
-        sized_bindings,
-        sized_indices,
-        sizes_buffer,
-        array_len_fns,
-    };
-    let mut scopes = HashMap::new();
-    let mut helper_names = HashSet::new();
+    let (mut scopes, mut helper_names) = (HashMap::new(), HashSet::new());
     for f in &module.ast.functions {
         if entry_stage(&f.attrs).is_some() {
-            let mut ep_opts = opts.clone();
-            ep_opts.entry_point = Some(f.name.clone());
-            let res = resolve_globals(module, &ep_opts)?;
+            let r = resolve_globals_inner(module, opts, Some(f.name.as_str()), false, &mut ctx)?;
             scopes.insert(
                 f.name.clone(),
                 FnScope {
-                    globals: res.globals,
-                    workgroup_globals: res.workgroup_globals,
-                    private_globals: res.private_globals,
-                    sizes_buffer: res.sizes_buffer,
+                    globals: r.globals, workgroup_globals: r.workgroup_globals,
+                    private_globals: r.private_globals, sizes_buffer: r.sizes_buffer,
                 },
             );
         } else {
@@ -147,193 +101,235 @@ pub(super) fn resolve_globals(
     module: &ValidatedModule,
     opts: &MslOptions,
 ) -> Result<ResolvedGlobals, WgslError> {
-    let (reachable_fns, reachable_globals) = match opts.entry_point.as_deref() {
-        Some(ep_name) => {
-            let (fns, globals) = collect_reachable(module, ep_name);
-            (Some(fns), Some(globals))
-        }
-        None => (None, None),
-    };
-    let is_reachable = |name: &str| reachable_globals.as_ref().is_none_or(|rg| rg.contains(name));
+    let entry_point = opts.entry_point.as_deref();
+    let build_walker = entry_point.is_some_and(|name| {
+        module.ast.functions.iter().any(|f| f.name == name && entry_stage(&f.attrs).is_some())
+    });
+    let mut ctx = SharedContext::new(module, opts, build_walker);
+    resolve_globals_inner(module, opts, entry_point, true, &mut ctx)
+}
 
-    let has_imm = module
-        .globals()
-        .iter()
-        .any(|g| g.space == AddressSpace::Immediate && is_reachable(&g.name));
-
-    let mut occupied_buf = HashSet::new();
-    let mut occupied_tex = HashSet::new();
-    let mut occupied_smp = HashSet::new();
-    for target in opts.binding_map.values() {
-        if let Some(b) = target.buffer {
-            occupied_buf.insert(b);
-        }
-        if let Some(t) = target.texture {
-            occupied_tex.insert(t);
-        }
-        if let Some(s) = target.sampler {
-            occupied_smp.insert(s);
-        }
-        if let Some((planes, params)) = target.external_texture {
-            for t in planes {
-                occupied_tex.insert(t);
-            }
-            occupied_buf.insert(params);
-        }
+fn resolve_globals_inner(
+    module: &ValidatedModule,
+    opts: &MslOptions,
+    entry_point: Option<&str>,
+    need_array_len_fns: bool,
+    ctx: &mut SharedContext<'_>,
+) -> Result<ResolvedGlobals, WgslError> {
+    let has_ep = entry_point.is_some();
+    if let Some(ep_name) = entry_point && let Some(walker) = &mut ctx.walker {
+        walker.visited_fns.clear();
+        walker.reachable_globals.clear();
+        if let Some(&decl) = walker.fns.get(ep_name) { walker.visit_fn(decl); }
     }
-    if let Some(slot) = opts.sizes_buffer {
-        occupied_buf.insert(slot);
-    }
+    let has_imm = module.globals().iter().any(|g| {
+        g.space == AddressSpace::Immediate && ctx.is_reachable(has_ep, &g.name)
+    });
 
-    let mut next_buf = 0u8;
-    let mut next_tex = 0u8;
-    let mut next_smp = 0u8;
+    let mut slots = ctx.base_slots;
     let imm_slot = match opts.immediates_buffer {
         Some(slot) => {
-            if has_imm {
-                let collides = module.globals().iter().any(|g| {
-                    if !is_reachable(&g.name)
-                        || matches!(
-                            g.space,
-                            AddressSpace::Workgroup | AddressSpace::Private | AddressSpace::Immediate
-                        )
-                    {
-                        return false;
-                    }
-                    let (Some(gr), Some(bi)) = (g.group, g.binding) else {
-                        return false;
-                    };
-                    opts.binding_map.get(&(gr, bi)).is_some_and(|t| target_uses_buffer(t, slot))
-                });
-                if collides {
-                    return Err(WgslError::msg(format!(
-                        "immediates buffer slot [[buffer({slot})]] collides with an explicit binding_map entry"
-                    )));
-                }
+            let collides = has_imm && module.globals().iter().any(|g| {
+                ctx.is_reachable(has_ep, &g.name)
+                    && !matches!(
+                        g.space,
+                        AddressSpace::Workgroup | AddressSpace::Private | AddressSpace::Immediate
+                    )
+                    && g.group
+                        .zip(g.binding)
+                        .and_then(|k| opts.binding_map.get(&k))
+                        .is_some_and(|t| target_uses_buffer(t, slot))
+            });
+            if collides {
+                return Err(WgslError::msg(format!(
+                    "immediates buffer slot [[buffer({slot})]] collides with an explicit binding_map entry"
+                )));
             }
-            occupied_buf.insert(slot);
+            slots.buf.insert(slot);
             slot
         }
-        None if has_imm => alloc_slot(&mut next_buf, &mut occupied_buf, "buffer")?,
+        None if has_imm => slots.alloc_buf()?,
         None => 0,
     };
 
-    let mut globals = Vec::new();
-    let mut workgroup_globals = Vec::new();
-    let mut private_globals = Vec::new();
-    let mut sized_bindings = Vec::new();
-    let mut sized_indices = HashMap::new();
-
-    for g in module.globals() {
-        if !is_reachable(&g.name) {
-            continue;
-        }
-        if g.space == AddressSpace::Workgroup {
-            workgroup_globals.push((g.name.clone(), g.ty.clone()));
-            continue;
-        }
-        if g.space == AddressSpace::Private {
-            let init = module
-                .ast
-                .globals
-                .iter()
-                .find(|ag| ag.name == g.name)
-                .and_then(|ag| ag.init.clone());
-            private_globals.push(PrivateGlobal { name: g.name.clone(), ty: g.ty.clone(), init });
-            continue;
-        }
-        let slot = if g.space == AddressSpace::Immediate {
-            MslBindTarget { buffer: Some(imm_slot), ..Default::default() }
+    let mut resolved = partition_globals(module, ctx, has_ep, |g| {
+        if g.space == AddressSpace::Immediate {
+            Ok(MslBindTarget { buffer: Some(imm_slot), ..Default::default() })
         } else if let (Some(gr), Some(bi)) = (g.group, g.binding)
             && let Some(&explicit) = opts.binding_map.get(&(gr, bi))
         {
-            explicit
+            Ok(explicit)
         } else {
-            match &g.ty {
-                Type::Sampler | Type::SamplerComparison => MslBindTarget {
-                    sampler: Some(alloc_slot(&mut next_smp, &mut occupied_smp, "sampler")?),
-                    ..Default::default()
-                },
-                Type::TextureExternal => MslBindTarget {
-                    external_texture: Some((
-                        [
-                            alloc_slot(&mut next_tex, &mut occupied_tex, "texture")?,
-                            alloc_slot(&mut next_tex, &mut occupied_tex, "texture")?,
-                            alloc_slot(&mut next_tex, &mut occupied_tex, "texture")?,
-                        ],
-                        alloc_slot(&mut next_buf, &mut occupied_buf, "buffer")?,
-                    )),
-                    ..Default::default()
-                },
-                Type::Texture2d(_)
-                | Type::Texture3d(_)
-                | Type::Texture2dArray(_)
-                | Type::TextureCube(_)
-                | Type::TextureDepth2d
-                | Type::TextureStorage2d { .. } => MslBindTarget {
-                    texture: Some(alloc_slot(&mut next_tex, &mut occupied_tex, "texture")?),
-                    ..Default::default()
-                },
-                _ => {
-                    let mutable =
-                        g.space == AddressSpace::Storage && g.access != Some(AccessMode::Read);
-                    MslBindTarget {
-                        buffer: Some(alloc_slot(&mut next_buf, &mut occupied_buf, "buffer")?),
-                        mutable,
-                        ..Default::default()
-                    }
-                }
-            }
-        };
-        if g.space == AddressSpace::Storage
-            && type_is_runtime_sized(&g.ty, module)
-            && let (Some(gr), Some(bi)) = (g.group, g.binding)
-        {
-            let idx = sized_bindings.len();
-            sized_bindings.push((gr, bi));
-            sized_indices.insert(g.name.clone(), idx);
+            alloc_global_slot(g, &mut slots)
         }
-        globals.push(GlobalSlot {
-            name: g.name.clone(),
-            space: g.space,
-            access: g.access,
-            ty: g.ty.clone(),
-            slot,
-        });
-    }
+    })?;
 
-    let sizes_buffer = if sized_bindings.is_empty() {
-        None
-    } else {
-        match opts.sizes_buffer {
+    if !resolved.sized_bindings.is_empty() {
+        resolved.sizes_buffer = Some(match opts.sizes_buffer {
             Some(slot) => {
                 let collides = (has_imm && imm_slot == slot)
-                    || globals
-                        .iter()
-                        .any(|g| g.space != AddressSpace::Immediate && target_uses_buffer(&g.slot, slot));
+                    || resolved.globals.iter().any(|g| {
+                        g.space != AddressSpace::Immediate && target_uses_buffer(&g.slot, slot)
+                    });
                 if collides {
                     return Err(WgslError::msg(format!(
                         "sizes buffer slot [[buffer({slot})]] collides with an existing buffer binding"
                     )));
                 }
-                Some(slot)
+                slot
             }
-            None => Some(alloc_slot(&mut next_buf, &mut occupied_buf, "buffer")?),
-        }
-    };
-    let array_len_fns =
-        if sizes_buffer.is_some() { collect_array_length_fns(module) } else { HashSet::new() };
+            None => slots.alloc_buf()?,
+        });
+        if need_array_len_fns { resolved.array_len_fns = collect_array_length_fns(module); }
+    }
+    if has_ep {
+        resolved.reachable_fns = Some(ctx.walker.as_ref().map_or_default(|w| {
+            w.visited_fns.iter().copied().map(str::to_owned).collect::<HashSet<String>>()
+        }));
+    }
+    Ok(resolved)
+}
 
+fn partition_globals(
+    module: &ValidatedModule,
+    ctx: &SharedContext<'_>,
+    filter: bool,
+    mut slot_for: impl FnMut(&GlobalBindingInfo) -> Result<MslBindTarget, WgslError>,
+) -> Result<ResolvedGlobals, WgslError> {
+    let (mut globals, mut workgroup_globals, mut private_globals) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut sized_bindings, mut sized_indices) = (Vec::new(), HashMap::new());
+    for g in module.globals() {
+        if !ctx.is_reachable(filter, &g.name) { continue; }
+        match g.space {
+            AddressSpace::Workgroup => workgroup_globals.push((g.name.clone(), g.ty.clone())),
+            AddressSpace::Private => {
+                let init = ctx.private_inits.get(g.name.as_str()).copied().flatten().cloned();
+                private_globals.push(PrivateGlobal { name: g.name.clone(), ty: g.ty.clone(), init });
+            }
+            _ => {
+                let slot = slot_for(g)?;
+                if g.space == AddressSpace::Storage && type_is_runtime_sized(&g.ty, module)
+                    && let (Some(gr), Some(bi)) = (g.group, g.binding)
+                {
+                    sized_indices.insert(g.name.clone(), sized_bindings.len());
+                    sized_bindings.push((gr, bi));
+                }
+                globals.push(GlobalSlot {
+                    name: g.name.clone(), space: g.space, access: g.access, ty: g.ty.clone(), slot,
+                });
+            }
+        }
+    }
     Ok(ResolvedGlobals {
-        globals,
-        workgroup_globals,
-        private_globals,
-        reachable_fns,
-        sized_bindings,
-        sized_indices,
-        sizes_buffer,
-        array_len_fns,
+        globals, workgroup_globals, private_globals, reachable_fns: None,
+        sized_bindings, sized_indices, sizes_buffer: None, array_len_fns: HashSet::new(),
     })
+}
+
+/// Reusable per-module indices and stack-allocated base slot masks shared across entry points.
+struct SharedContext<'a> {
+    walker: Option<ReachabilityWalker<'a>>,
+    private_inits: HashMap<&'a str, Option<&'a Expr>>,
+    base_slots: SlotPools,
+}
+
+impl<'a> SharedContext<'a> {
+    fn new(module: &'a ValidatedModule, opts: &MslOptions, build_walker: bool) -> Self {
+        let walker = build_walker.then(|| ReachabilityWalker {
+            fns: module.ast.functions.iter().map(|f| (f.name.as_str(), f)).collect(),
+            known_globals: module.globals().iter().map(|g| g.name.as_str()).collect(),
+            visited_fns: HashSet::new(), reachable_globals: HashSet::new(),
+            direct_callees: Vec::new(), follow_calls: true,
+        });
+        let mut private_inits = HashMap::new();
+        if module.globals().iter().any(|g| g.space == AddressSpace::Private) {
+            private_inits.reserve(module.ast.globals.len());
+            for ag in &module.ast.globals {
+                // First match wins to match `module.ast.globals.iter().find(...)`.
+                private_inits.entry(ag.name.as_str()).or_insert(ag.init.as_ref());
+            }
+        }
+        Self { walker, private_inits, base_slots: SlotPools::from_opts(opts) }
+    }
+
+    fn is_reachable(&self, filter: bool, name: &str) -> bool {
+        !filter || self.walker.as_ref().is_some_and(|w| w.reachable_globals.contains(name))
+    }
+}
+
+/// 256-bit stack-allocated occupancy set covering Metal binding slots `0..=255`.
+#[derive(Clone, Copy, Default)]
+struct SlotSet([u64; 4]);
+
+impl SlotSet {
+    fn insert(&mut self, slot: u8) { self.0[(slot >> 6) as usize] |= 1u64 << (slot & 63); }
+
+    fn alloc(&mut self, cursor: &mut u8, kind: &str) -> Result<u8, WgslError> {
+        let (start, first_word) = (*cursor, (*cursor >> 6) as usize);
+        for word_idx in first_word..4 {
+            let mut free = !self.0[word_idx];
+            if word_idx == first_word { free &= u64::MAX << (start & 63); }
+            if free != 0 {
+                let bit = free.trailing_zeros();
+                self.0[word_idx] |= 1u64 << bit;
+                let slot = ((word_idx as u8) << 6) | (bit as u8);
+                *cursor = slot.saturating_add(1);
+                return Ok(slot);
+            }
+        }
+        Err(WgslError::msg(format!("exhausted all 256 MSL {kind} binding slots (0..=255)")))
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SlotPools {
+    buf: SlotSet,
+    tex: SlotSet,
+    smp: SlotSet,
+    next_buf: u8,
+    next_tex: u8,
+    next_smp: u8,
+}
+
+impl SlotPools {
+    fn from_opts(opts: &MslOptions) -> Self {
+        let mut s = Self::default();
+        for target in opts.binding_map.values() {
+            if let Some(b) = target.buffer { s.buf.insert(b); }
+            if let Some(t) = target.texture { s.tex.insert(t); }
+            if let Some(smp) = target.sampler { s.smp.insert(smp); }
+            if let Some((planes, params)) = target.external_texture {
+                for t in planes { s.tex.insert(t); }
+                s.buf.insert(params);
+            }
+        }
+        if let Some(slot) = opts.sizes_buffer { s.buf.insert(slot); }
+        s
+    }
+
+    fn alloc_buf(&mut self) -> Result<u8, WgslError> { self.buf.alloc(&mut self.next_buf, "buffer") }
+    fn alloc_tex(&mut self) -> Result<u8, WgslError> { self.tex.alloc(&mut self.next_tex, "texture") }
+    fn alloc_smp(&mut self) -> Result<u8, WgslError> { self.smp.alloc(&mut self.next_smp, "sampler") }
+}
+
+fn alloc_global_slot(g: &GlobalBindingInfo, slots: &mut SlotPools) -> Result<MslBindTarget, WgslError> {
+    let mut target = MslBindTarget::default();
+    match &g.ty {
+        Type::Sampler | Type::SamplerComparison => target.sampler = Some(slots.alloc_smp()?),
+        Type::TextureExternal => {
+            target.external_texture =
+                Some(([slots.alloc_tex()?, slots.alloc_tex()?, slots.alloc_tex()?], slots.alloc_buf()?));
+        }
+        Type::Texture2d(_) | Type::Texture3d(_) | Type::Texture2dArray(_)
+        | Type::TextureCube(_) | Type::TextureDepth2d | Type::TextureStorage2d { .. } => {
+            target.texture = Some(slots.alloc_tex()?);
+        }
+        _ => {
+            target.buffer = Some(slots.alloc_buf()?);
+            target.mutable = g.space == AddressSpace::Storage && g.access != Some(AccessMode::Read);
+        }
+    }
+    Ok(target)
 }
 
 fn target_uses_buffer(target: &MslBindTarget, slot: u8) -> bool {
@@ -355,83 +351,76 @@ fn type_is_runtime_sized(ty: &Type, module: &ValidatedModule) -> bool {
 
 /// Returns the set of helper function names that directly or transitively invoke `arrayLength`.
 fn collect_array_length_fns(module: &ValidatedModule) -> HashSet<String> {
-    let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut needs: HashSet<&str> = HashSet::new();
+    let mut fn_idx = HashMap::<&str, u32>::new();
+    let mut helpers = Vec::<&FnDecl>::new();
+    let mut visited = Vec::<bool>::new();
+    let (mut queue, mut calls) = (Vec::<u32>::new(), Vec::<&str>::new());
     for f in &module.ast.functions {
-        if entry_stage(&f.attrs).is_some() {
-            continue;
+        if entry_stage(&f.attrs).is_some() { continue; }
+        if let Some(&id) = fn_idx.get(f.name.as_str()) {
+            let i = id as usize;
+            // Preserve `needs` union on duplicate names before last-wins body overwrite.
+            if !visited[i] {
+                calls.clear();
+                collect_fn_calls(&helpers[i].body, &mut calls);
+                if calls.contains(&"arrayLength") { visited[i] = true; queue.push(id); }
+            }
+            helpers[i] = f;
+        } else {
+            fn_idx.insert(f.name.as_str(), helpers.len() as u32);
+            helpers.push(f);
+            visited.push(false);
         }
-        let mut calls = Vec::new();
-        collect_fn_calls(&f.body, &mut calls);
-        if calls.contains(&"arrayLength") {
-            needs.insert(f.name.as_str());
-        }
-        edges.insert(f.name.as_str(), calls);
     }
-    loop {
-        let mut changed = false;
-        for (&fname, calls) in &edges {
-            if !needs.contains(fname) && calls.iter().any(|c| needs.contains(c)) {
-                needs.insert(fname);
-                changed = true;
+    let n = helpers.len();
+    if n == 0 { return HashSet::new(); }
+    // `+ 2` sentinel lets in-place scatter write via `rev_offs[callee + 1]` and leave final ranges.
+    let (mut rev_offs, mut raw_edges) = (vec![0usize; n + 2], Vec::<(u32, u32)>::new());
+    for (caller, &f) in helpers.iter().enumerate() {
+        if visited[caller] { continue; }
+        calls.clear();
+        collect_fn_calls(&f.body, &mut calls);
+        if calls.contains(&"arrayLength") { visited[caller] = true; queue.push(caller as u32); continue; }
+        for &callee in &calls {
+            if let Some(&callee_id) = fn_idx.get(callee) && callee_id as usize != caller {
+                rev_offs[callee_id as usize + 2] += 1;
+                raw_edges.push((callee_id, caller as u32));
             }
         }
-        if !changed {
-            break;
+    }
+    if queue.is_empty() { return HashSet::new(); }
+    if !raw_edges.is_empty() {
+        for i in 1..=n { rev_offs[i + 1] += rev_offs[i]; }
+        let mut rev_callers = vec![0u32; raw_edges.len()];
+        for (callee_id, caller_id) in raw_edges {
+            let slot = &mut rev_offs[callee_id as usize + 1];
+            rev_callers[*slot] = caller_id;
+            *slot += 1;
+        }
+        let mut head = 0usize;
+        while head < queue.len() {
+            let cur = queue[head] as usize;
+            head += 1;
+            for &caller_id in &rev_callers[rev_offs[cur]..rev_offs[cur + 1]] {
+                let c = caller_id as usize;
+                if !visited[c] { visited[c] = true; queue.push(caller_id); }
+            }
         }
     }
-    needs.into_iter().map(str::to_owned).collect()
+    queue.into_iter().map(|id| helpers[id as usize].name.clone()).collect()
 }
 
+#[cfg(test)]
 pub(super) fn alloc_slot(
     cursor: &mut u8,
     occupied: &mut HashSet<u8>,
     kind: &str,
 ) -> Result<u8, WgslError> {
-    for slot in *cursor..=u8::MAX {
-        if occupied.insert(slot) {
-            *cursor = slot.saturating_add(1);
-            return Ok(slot);
-        }
-    }
-    Err(WgslError::msg(format!("exhausted all 256 MSL {kind} binding slots (0..=255)")))
-}
-
-fn collect_reachable_from_fn(
-    module: &ValidatedModule,
-    fn_name: &str,
-) -> (HashSet<String>, HashSet<String>) {
-    let fns: HashMap<&str, &FnDecl> =
-        module.ast.functions.iter().map(|f| (f.name.as_str(), f)).collect();
-    let known_globals: HashSet<&str> =
-        module.globals().iter().map(|g| g.name.as_str()).collect();
-    let mut walker = ReachabilityWalker {
-        fns,
-        known_globals,
-        visited_fns: HashSet::new(),
-        reachable_globals: HashSet::new(),
-        direct_callees: Vec::new(),
-        follow_calls: true,
-    };
-    if let Some(&decl) = walker.fns.get(fn_name) {
-        walker.visit_fn(decl);
-    }
-    (
-        walker.visited_fns.into_iter().map(str::to_owned).collect(),
-        walker.reachable_globals.into_iter().map(str::to_owned).collect(),
-    )
-}
-
-fn collect_reachable(
-    module: &ValidatedModule,
-    entry_name: &str,
-) -> (HashSet<String>, HashSet<String>) {
-    if module.ast.functions.iter().any(|f| f.name == entry_name && entry_stage(&f.attrs).is_some())
-    {
-        collect_reachable_from_fn(module, entry_name)
-    } else {
-        (HashSet::new(), HashSet::new())
-    }
+    let mut set = SlotSet::default();
+    for &slot in &*occupied { set.insert(slot); }
+    let slot = set.alloc(cursor, kind)?;
+    occupied.insert(slot);
+    Ok(slot)
 }
 
 pub(super) struct ReachabilityWalker<'a> {
