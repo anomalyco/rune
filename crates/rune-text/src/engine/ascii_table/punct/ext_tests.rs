@@ -886,11 +886,20 @@ fn check_punct_run_zero_copy_matches_tokenized_oracle() {
         }
     }
 
-    // Synthetic SFNT: hidden-ignorable bridging (`A\u{200b}V` rejects, `A\u{202f}V` admits).
-    let pv2 = build_pair_fmt1(ascii_gid(b'A'), ascii_gid(b'V'), 0x0004, 0x0004, &[-40], &[-40]);
+    // Synthetic SFNT: hidden-ignorable bridging via GSUB `liga` `A V -> LIG` (keeps `A`/`V`
+    // eligible in `pair_first_mask`/`fallback_next_mask`, unlike `PairPos` `vf2 != 0` which
+    // drops `A` from `eligible_mask`).
+    let mut lig = vec![0_u8, 1, 0, 8, 0, 1, 0, 14];
+    lig.extend_from_slice(&cov1(&[ascii_gid(b'A')]));
+    for v in [1_u16, 4, GID_LIG, 2, ascii_gid(b'V')] { pu16(&mut lig, v); }
     let mut ts = synth_base_tables(true, 500);
-    ts.push((tags::GPOS, build_ot_latn(tags::KERN, &[0], &[build_lookup(2, &[&pv2])])));
+    ts.push((tags::GSUB, build_ot_latn(Tag::new(*b"liga"), &[0], &[build_lookup(4, &[&lig])])));
     let t_pair = build_table(&build_sfnt(ts));
+    let p_pair = t_pair.punct_table().expect("punct");
+    assert!(has_byte(t_pair.eligible_mask, b'A') && has_byte(t_pair.eligible_mask, b'V'));
+    assert!(has_byte(t_pair.pair_first_mask, b'A') && has_byte(t_pair.pair_second_mask, b'V'));
+    assert!(p_pair.pair_first_mask == 0 && p_pair.context_rules.is_none() && !p_pair.has_contextual_gpos);
+    assert_ne!(p_pair.hidden_ignorable_mask() & (1 << 11), 0);
     for n in 1..=20 {
         let hid = "\u{200b}".repeat(n);
         assert!(!check("pair-hid", &t_pair, b"", &format!("A{hid}V"), b""));
@@ -948,6 +957,7 @@ fn check_punct_run_zero_copy_matches_tokenized_oracle() {
     let mut ts = synth_base_tables(true, 500);
     ts.push((tags::GSUB, build_ot_latn(tags::CALT, &[0], &[build_lookup(6, &[&chain_p]), build_lookup(1, &[&ssub_a])])));
     let t_pp = build_table(&build_sfnt(ts));
+    assert_ne!(t_pp.punct_table().expect("punct").pair_first_mask, 0);
     assert!(!check("punct-pair", &t_pp, b"", "\u{202f}A", b""));
     assert!(check("punct-pair-ok", &t_pp, b"", "A\u{202f}", b""));
 
@@ -959,6 +969,7 @@ fn check_punct_run_zero_copy_matches_tokenized_oracle() {
     let mut ts = synth_base_tables(true, 500);
     ts.push((tags::GSUB, build_ot_latn(tags::CALT, &[0], &[build_lookup(6, &[&chain_b3]), build_lookup(1, &[&ssub_a])])));
     let t_pc = build_table(&build_sfnt(ts));
+    assert!(t_pc.punct_table().expect("punct").context_rules.is_some());
     assert!(!check("punct-ctx", &t_pc, b"", " \u{202f} A", b""));
     assert!(check("punct-ctx-ok", &t_pc, b"", "x\u{202f} A", b""));
 
