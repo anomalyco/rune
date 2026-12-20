@@ -255,6 +255,38 @@ impl TextSpec {
         self.cold.positioned.as_ref().map_or(self.content.as_str(), crate::text::PositionedText::text)
     }
 
+    /// The text's content as UTF-8 bytes without re-validating inline [`TextStr`] storage:
+    /// `positioned.text().as_bytes()` when backed by `PositionedText`, else `self.content.as_bytes()`.
+    /// Callers that may see a plain `text_input` must use [`Self::display_str`].
+    #[inline(always)]
+    #[doc(hidden)] pub fn content_bytes(&self) -> &[u8] {
+        debug_assert!(!self.is_input_plain_content(), "INPUT_PLAIN_CONTENT TextSpec read without sibling InputSpec");
+        if self.cold.is_empty() {
+            return self.content.as_bytes();
+        }
+        self.positioned().map_or_else(|| self.content.as_bytes(), |p| p.text().as_bytes())
+    }
+
+    /// Returns whether `self` and `other` hold identical UTF-8 content without re-validating inline
+    /// [`TextStr`] storage, preserving [`TextStr`]'s pointer-equality fast paths when neither spec
+    /// is backed by `PositionedText`. Callers that may see a plain `text_input` must use
+    /// [`Self::display_str`].
+    #[inline(always)]
+    #[doc(hidden)] pub fn content_eq(&self, other: &Self) -> bool {
+        debug_assert!(!self.is_input_plain_content(), "INPUT_PLAIN_CONTENT TextSpec read without sibling InputSpec");
+        debug_assert!(!other.is_input_plain_content(), "INPUT_PLAIN_CONTENT TextSpec read without sibling InputSpec");
+        if self.cold.is_empty() && other.cold.is_empty() {
+            return self.content == other.content;
+        }
+        match (self.positioned(), other.positioned()) {
+            (None, None) => self.content == other.content,
+            (a, b) => {
+                a.map_or_else(|| self.content.as_bytes(), |p| p.text().as_bytes())
+                    == b.map_or_else(|| other.content.as_bytes(), |p| p.text().as_bytes())
+            }
+        }
+    }
+
     /// Drawn text slice: borrows `input.edit.text` directly when `INPUT_PLAIN_CONTENT` is set
     /// (plain, non-secure, un-transformed, non-composing `text_input`), else [`Self::content_str`].
     #[inline(always)]

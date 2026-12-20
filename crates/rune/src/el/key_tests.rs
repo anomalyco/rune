@@ -206,3 +206,27 @@ fn el_key_and_node_key_inline_boundaries_utf8_and_rc_sharing() {
         assert_eq!(node.key.is_shared(), key.len() > NodeKey::INLINE_CAP);
     }
 }
+
+#[test]
+fn el_key_as_bytes_matches_as_deref_across_variants() {
+    assert_eq!(ElKey::NONE.as_bytes(), None);
+    let cases = [
+        "",
+        "a",
+        "row-42",
+        "é🦀",
+        "0123456789abcde",
+        "0123456789012345678901",
+        "01234567890123456789012",
+        "ééééééé",
+    ];
+    for raw in cases {
+        let e = el().key(raw);
+        assert_eq!(e.key.as_bytes(), Some(raw.as_bytes()));
+        assert_eq!(e.key.as_bytes(), e.key.as_deref().map(str::as_bytes));
+    }
+    for raw in ["short-rc", "é🦀", "long-shared-rc-key-exceeding-twenty-two-bytes"] {
+        let e = el().key(Rc::<str>::from(raw));
+        assert_eq!(e.key.as_bytes(), Some(raw.as_bytes()));
+    }
+}

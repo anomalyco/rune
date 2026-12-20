@@ -287,7 +287,7 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
             && t.dir() == prev.dir()
             && t.wrap_anywhere() == prev.wrap_anywhere()
             && t.total_fit() == prev.total_fit()
-            && t.content_str() == prev.content_str()
+            && t.content_eq(prev)
         {
             debug_assert_eq!(prev_key, t.fresh_shape_key_for(t.content_str(), scale));
             t.set_shape(Some((prev_scale, prev_key)));

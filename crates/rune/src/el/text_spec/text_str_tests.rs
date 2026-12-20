@@ -848,3 +848,116 @@ fn text_str_from_args_and_text_fmt_cover_empty_inline_pooled_and_owned_tiers() {
         via_text.text.as_deref().unwrap().content,
     );
 }
+
+#[test]
+fn text_str_bytes_ord_hash_and_content_eq_across_variants() {
+    use std::borrow::{Borrow, Cow};
+    use std::cmp::Ordering;
+    use std::collections::HashMap;
+
+    use crate::PositionedText;
+
+    assert_eq!(TextStr::EMPTY.as_bytes(), b"");
+    assert_eq!(TextStr::EMPTY.len(), 0);
+    assert!(TextStr::EMPTY.is_empty());
+
+    // Multi-byte UTF-8 <= 10 B stays inline on both 32-bit and 64-bit targets.
+    let raw = "café🦀";
+    assert_eq!(raw.len(), 9);
+    let v_static = TextStr::from_static(raw);
+    let v_inline = TextStr::from(raw);
+    let v_shared = TextStr::from(Rc::<str>::from(raw));
+    let v_owned = TextStr::owned_from_str(raw);
+    assert!(v_static.is_static() && v_inline.is_inline() && v_shared.is_shared());
+    assert!(!v_owned.is_static() && !v_owned.is_inline() && !v_owned.is_shared());
+
+    let TextStr::Inline(inline) = &v_inline else {
+        panic!("expected Inline variant for {raw:?}");
+    };
+    assert_eq!(inline.as_bytes(), raw.as_bytes());
+    assert_eq!(inline.len(), raw.len());
+    assert!(!inline.is_empty());
+    assert_eq!(inline.as_str(), raw);
+
+    let owned_string = String::from(raw);
+    let other_string = String::from("other");
+    let cow_b: Cow<'_, str> = Cow::Borrowed(raw);
+    let cow_o: Cow<'_, str> = Cow::Owned(owned_string.clone());
+    let rc_eq: Rc<str> = Rc::from(raw);
+    let rc_ne: Rc<str> = Rc::from("other");
+    let all = [&v_static, &v_inline, &v_shared, &v_owned];
+
+    #[derive(Default)]
+    struct LogHasher(Vec<u8>);
+    impl Hasher for LogHasher {
+        fn finish(&self) -> u64 { 0 }
+        fn write(&mut self, bytes: &[u8]) { self.0.extend_from_slice(bytes); }
+    }
+    fn recorded_hash<T: Hash + ?Sized>(v: &T) -> Vec<u8> {
+        let mut h = LogHasher::default();
+        v.hash(&mut h);
+        h.0
+    }
+    let expected_str_bytes = recorded_hash(raw);
+    let slice_hash_bytes = recorded_hash(raw.as_bytes());
+    assert_ne!(expected_str_bytes, slice_hash_bytes);
+
+    for s in all {
+        assert_eq!(s.as_bytes(), raw.as_bytes());
+        assert_eq!(s.len(), raw.len());
+        assert!(!s.is_empty());
+        assert_eq!(AsRef::<[u8]>::as_ref(s), raw.as_bytes());
+
+        assert!(<TextStr as PartialEq<str>>::eq(s, raw));
+        assert!(<str as PartialEq<TextStr>>::eq(raw, s));
+        assert!(!<TextStr as PartialEq<str>>::eq(s, "other"));
+        assert!(*s == raw && raw == *s && *s != "other" && "other" != *s);
+        assert!(*s == owned_string && owned_string == *s && *s != other_string);
+        assert!(*s == cow_b && cow_b == *s && *s == cow_o && cow_o == *s);
+        assert!(*s == rc_eq && rc_eq == *s && *s != rc_ne);
+
+        let borrowed: &str = s.borrow();
+        assert_eq!(borrowed, raw);
+        assert_eq!(hash_val(s), hash_val(&raw));
+        assert_eq!(recorded_hash(s), expected_str_bytes, "TextStr::hash must preserve str::hash for Borrow<str>");
+
+        let mut map = HashMap::new();
+        map.insert(s.clone(), 42usize);
+        assert_eq!(map.get(raw), Some(&42));
+        for t in all {
+            assert_eq!(s, t);
+        }
+    }
+
+    let ordered: [TextStr; 9] = [
+        TextStr::EMPTY,
+        TextStr::from("R0C0"),
+        TextStr::from_static("R0C1"),
+        TextStr::from(Rc::<str>::from("a")),
+        TextStr::from("café"),
+        TextStr::owned_from_str("z"),
+        TextStr::from("é"),
+        TextStr::from("中"),
+        TextStr::from("🦀"),
+    ];
+    for a in &ordered {
+        for b in &ordered {
+            let expected: Ordering = a.as_str().cmp(b.as_str());
+            assert_eq!(a.cmp(b), expected);
+            assert_eq!(a.partial_cmp(b), Some(expected));
+        }
+    }
+
+    let sp_inline = TextSpec::new(TextStr::from("AB"));
+    let sp_static = TextSpec::new(TextStr::from_static("AB"));
+    let sp_diff = TextSpec::new(TextStr::from("AC"));
+    let mut sp_cold = TextSpec::new(TextStr::owned_from_str("AB"));
+    sp_cold.cold.text_indent = 4.0;
+    let sp_pos = TextSpec::new_positioned(PositionedText::new("AB", vec![[0.0, 0.0, 8.0, 12.0]; 2]));
+    for sp in [&sp_inline, &sp_static, &sp_cold, &sp_pos] {
+        assert_eq!(sp.content_bytes(), b"AB");
+        assert!(sp.content_eq(&sp_inline) && sp_inline.content_eq(sp));
+        assert!(!sp.content_eq(&sp_diff));
+    }
+    assert!(sp_cold.content_eq(&sp_pos) && sp_pos.content_eq(&sp_static));
+}
