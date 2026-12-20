@@ -934,3 +934,51 @@ fn windowed_gfm_table_append_under_bottom_pinned_growth_all_variants() {
         }
     }
 }
+
+#[test]
+fn streaming_row_estimates_reuse_cache_and_invalidate_on_style_change() {
+    struct State {
+        src: AppendableSource,
+        style: MarkdownStyle,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col().key("vp").size(360.0, 180.0).scroll(ScrollSpec { stick_bottom: false }).child(
+            Markdown::for_stream(s.src.stream_key())
+                .key("est-stream")
+                .windowed(true)
+                .render_str(&s.style, s.src.as_str()),
+        )
+    }
+    let style = MarkdownStyle::neutral(true).table_full_width(true).text_width(360.0);
+    let mut initial = make_table(60, "", false);
+    initial.push_str("| row-60 | a");
+    let mut rt = Runtime::new(
+        State { src: AppendableSource::with_text(101, initial), style },
+        view,
+        (360.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    // Growing the open trailing row bumps `est_epoch` without changing column widths:
+    // settled rows 0..60 hit `TableEstCache`, recomputing only the single open row.
+    for tok in [" b", " c", " d"] {
+        window::reset_estimate_computes();
+        rt.update(|s, _| s.src.append(tok));
+        settle(&mut rt);
+        assert!(
+            window::estimate_computes() <= 1,
+            "open-tail token {tok:?} recomputed {} rows",
+            window::estimate_computes()
+        );
+    }
+
+    // Changing padding invalidates `TableEstCache` and updates `vrows` total height.
+    let h_before = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("vrows")).unwrap().rect[3];
+    window::reset_estimate_computes();
+    rt.update(|s, _| s.style = s.style.clone().table_cell_padding(10.0, 14.0));
+    settle(&mut rt);
+    assert!(window::estimate_computes() >= 20, "style change must recompute unmounted rows");
+    let h_after = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("vrows")).unwrap().rect[3];
+    assert!(h_after > h_before + 400.0, "padded vrows must grow: before={h_before}, after={h_after}");
+}

@@ -17,6 +17,41 @@ const MIRROR_CHUNK: usize = 64;
 /// Per-runtime byte budget for cached [`MirroredTable`] snapshots.
 const MIRROR_CACHE_BYTES: usize = 2 << 20;
 
+/// Returns a thread-local empty `Rc<Vec<Source>>` so mounting a windowed table row avoids
+/// allocating a throwaway `Rc` wrapper per row.
+#[inline]
+fn empty_sources() -> Rc<Vec<Source>> {
+    rune_core::tls::thread_local! {
+        static EMPTY_SOURCES: Rc<Vec<Source>> = Rc::new(Vec::new());
+    }
+    EMPTY_SOURCES.try_with(Rc::clone).unwrap_or_else(|_| Rc::new(Vec::new()))
+}
+
+/// Returns a thread-local empty `Rc<Vec<Option<(TaskState, usize)>>>` so mounting a windowed table
+/// row avoids allocating a throwaway `Rc` wrapper per row.
+#[inline]
+fn empty_tasks() -> Rc<Vec<Option<(TaskState, usize)>>> {
+    rune_core::tls::thread_local! {
+        static EMPTY_TASKS: Rc<Vec<Option<(TaskState, usize)>>> = Rc::new(Vec::new());
+    }
+    EMPTY_TASKS.try_with(Rc::clone).unwrap_or_else(|_| Rc::new(Vec::new()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static ESTIMATE_COMPUTES: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_estimate_computes() {
+    ESTIMATE_COMPUTES.set(0);
+}
+
+#[cfg(test)]
+pub(super) fn estimate_computes() -> usize {
+    ESTIMATE_COMPUTES.get()
+}
+
 /// Stack-formats a windowed table body row key (`"r{i}"` in card mode, `"vr{i}"` otherwise) and
 /// passes it to `emit` without allocating (at most 22 UTF-8 bytes on 64-bit targets).
 #[inline]
@@ -109,6 +144,15 @@ impl MirroredRow {
     }
 }
 
+/// Persistent per-row height estimate cache for settled rows (`i < settled_rows`), keyed by the
+/// epoch-free style/geometry digest `ver_no_epoch`. Uncomputed sparse slots hold `f32::NAN` so
+/// out-of-order lookups never confuse an uninitialized gap with a legitimate `0.0` row height.
+#[derive(Default)]
+struct TableEstCache {
+    ver_no_epoch: (u64, u64),
+    values: Vec<f32>,
+}
+
 /// Chunked `Rc`-shared table body mirror decoupled from `cache::Parsed`.
 ///
 /// Virtual-row closures hold `Rc<MirroredTable>` instead of `Parsed`'s `Rc<Vec<Block>>` /
@@ -130,6 +174,12 @@ struct MirroredTable {
     /// Bumps whenever any existing row's content changes (same-width edit or open-tail growth),
     /// invalidating `virtual_row_estimates_version` while staying constant on pure row appends.
     est_epoch: u64,
+    /// Shared cache of estimated heights for settled rows (`0..settled_rows`).
+    est_cache: Rc<RefCell<TableEstCache>>,
+    /// Per-snapshot cached `(ver_no_epoch, height)` for the sole unsettled trailing open row
+    /// (`i == len - 1` when `settled_rows < len`), kept outside `est_cache` so an older snapshot
+    /// retained across a frame or sharing `slot_key` can never observe a newer snapshot's tail.
+    open_est: Cell<((u64, u64), f32)>,
     heap_bytes: usize,
 }
 
@@ -249,7 +299,15 @@ fn sync_mirrored_table(
     }
 
     // Fast path 2: O(delta) prefix-invariant streaming append / open-tail continuation.
-    type ReusedMirror = (usize, u64, u64, Vec<(Rc<[Rc<MirroredRow>]>, usize)>, Vec<Rc<MirroredRow>>, usize);
+    type ReusedMirror = (
+        usize,
+        u64,
+        u64,
+        Vec<(Rc<[Rc<MirroredRow>]>, usize)>,
+        Vec<Rc<MirroredRow>>,
+        usize,
+        Rc<RefCell<TableEstCache>>,
+    );
     let mut reused: Option<ReusedMirror> = None;
     if let Some(p) = &prev
         && p.head_digest == head_digest
@@ -275,17 +333,38 @@ fn sync_mirrored_table(
         }
         let prefix_epoch = if t.rows.len() >= p.len { p.prefix_epoch } else { p.prefix_epoch.wrapping_add(1) };
         let est_epoch = if full_prev_unchanged { p.est_epoch } else { p.est_epoch.wrapping_add(1) };
-        reused = Some((kept_chunk_rows + tail.len(), prefix_epoch, est_epoch, chunks, tail, bytes));
+        let est_cache = if settled_rows >= p.settled_rows {
+            // `est_cache` holds only settled indices `< m.settled_rows`; monotonic `settled_rows`
+            // plus a verified `0..p.settled_rows` prefix guarantees every snapshot sharing this
+            // `Rc` agrees on every slot it can read or write without copying or poisoning `prev`.
+            Rc::clone(&p.est_cache)
+        } else {
+            let old = p.est_cache.borrow();
+            let keep = settled_rows.min(old.values.len());
+            Rc::new(RefCell::new(TableEstCache {
+                ver_no_epoch: old.ver_no_epoch,
+                values: old.values[..keep].to_vec(),
+            }))
+        };
+        reused = Some((kept_chunk_rows + tail.len(), prefix_epoch, est_epoch, chunks, tail, bytes, est_cache));
     }
 
-    let (start_idx, prefix_epoch, est_epoch, mut chunks, mut tail, mut heap_bytes) = match reused {
+    let (start_idx, prefix_epoch, est_epoch, mut chunks, mut tail, mut heap_bytes, est_cache) = match reused {
         Some(r) => r,
         None => {
             let (pe, ee) = match &prev {
                 Some(p) => (p.prefix_epoch.wrapping_add(1), p.est_epoch.wrapping_add(1)),
                 None => (1, 1),
             };
-            (0, pe, ee, Vec::with_capacity(t.rows.len() / MIRROR_CHUNK), Vec::with_capacity(MIRROR_CHUNK), 128)
+            (
+                0,
+                pe,
+                ee,
+                Vec::with_capacity(t.rows.len() / MIRROR_CHUNK),
+                Vec::with_capacity(MIRROR_CHUNK),
+                128,
+                Rc::new(RefCell::new(TableEstCache::default())),
+            )
         }
     };
 
@@ -304,6 +383,7 @@ fn sync_mirrored_table(
         chunks.push((Rc::from(frozen_chunk.into_boxed_slice()), cbytes));
     }
 
+    heap_bytes += est_cache.borrow().values.len() * std::mem::size_of::<f32>();
     let mirrored = Rc::new(MirroredTable {
         align: t.align.clone().into_boxed_slice(),
         open: t.open,
@@ -317,6 +397,8 @@ fn sync_mirrored_table(
         full_prefix_hash,
         prefix_epoch,
         est_epoch,
+        est_cache,
+        open_est: Cell::new(((0, 0), f32::NAN)),
         heap_bytes,
     });
     if let (Some(k), Some(cache)) = (slot_key, cache) {
@@ -325,12 +407,46 @@ fn sync_mirrored_table(
     mirrored
 }
 
+/// Style- and geometry-only estimate digest (independent of `est_epoch`), covering every
+/// non-row-content input read by [`estimate_table_row_height`] so [`TableEstCache`] survives pure
+/// streaming appends and open-tail growth while invalidating immediately on style or width changes.
+fn style_estimates_version(
+    cfg: &Markdown,
+    style: &MarkdownStyle,
+    card: bool,
+    widths: &[f32],
+    natural: &[f32],
+) -> (u64, u64) {
+    let mut h = memo::PairHasher::new();
+    let font = style.table_font.unwrap_or(style.body);
+    (
+        card,
+        style.table_body.is_some(),
+        cfg.wrap_anywhere,
+        style.table_flush_left,
+        style.table_pad.map(f32::to_bits),
+        font.size.to_bits(),
+        font.line_px().to_bits(),
+    )
+        .hash(&mut h);
+    widths.len().hash(&mut h);
+    for &w in widths {
+        w.to_bits().hash(&mut h);
+    }
+    natural.len().hash(&mut h);
+    for &w in natural {
+        w.to_bits().hash(&mut h);
+    }
+    h.finish128()
+}
+
 struct WindowedTable {
     cfg: Markdown,
     style: MarkdownStyle,
     table: Rc<MirroredTable>,
     geom: Geometry,
     est_widths: Option<Box<[f32]>>,
+    est_style_ver: (u64, u64),
     flow: Flow,
     doc_id: Option<u64>,
     fence_doc: Option<u64>,
@@ -370,12 +486,15 @@ impl WindowedTable {
                     .into_boxed_slice()
             })
         };
+        let widths = geom.widths().or(est_widths.as_deref()).unwrap_or(&geom.cols.natural);
+        let est_style_ver = style_estimates_version(r.cfg, r.s, card, widths, &geom.cols.natural);
         Self {
             cfg: r.cfg.clone_for_virtual(),
             style: r.s.clone(),
             table,
             geom: geom.clone(),
             est_widths,
+            est_style_ver,
             flow: r.flow.get(),
             doc_id: r.doc_id,
             fence_doc: r.fence_doc,
@@ -388,7 +507,7 @@ impl WindowedTable {
     }
 
     fn renderer(&self) -> Renderer<'_> {
-        let mut r = self.cfg.renderer(&self.style, Rc::new(Vec::new()), Rc::new(Vec::new()));
+        let mut r = self.cfg.renderer(&self.style, empty_sources(), empty_tasks());
         r.current_top_block.set(self.block_idx);
         r.current_block_key.replace(Rc::clone(&self.block_key));
         r.doc_id = self.doc_id;
@@ -414,32 +533,31 @@ impl WindowedTable {
     /// immediately on same-width content edits or open-tail content mutations.
     fn estimates_version(&self) -> (u64, u64) {
         let mut h = memo::PairHasher::new();
-        let font = self.style.table_font.unwrap_or(self.style.body);
-        (
-            self.card,
-            self.table.est_epoch,
-            self.cfg.wrap_anywhere,
-            self.style.table_flush_left,
-            self.style.table_pad.map(f32::to_bits),
-            font.size.to_bits(),
-            font.line_px().to_bits(),
-        )
-            .hash(&mut h);
-        let widths = self.estimate_widths();
-        widths.len().hash(&mut h);
-        for &w in widths {
-            w.to_bits().hash(&mut h);
-        }
-        self.geom.cols.natural.len().hash(&mut h);
-        for &w in &self.geom.cols.natural {
-            w.to_bits().hash(&mut h);
-        }
+        (self.est_style_ver, self.table.est_epoch).hash(&mut h);
         h.finish128()
     }
 
     fn estimate_row(&self, i: usize) -> Option<f32> {
         let row = self.table.row(i)?;
-        Some(estimate_table_row_height(
+        let settled = i < self.table.settled_rows;
+        if settled {
+            let cache = self.table.est_cache.borrow();
+            if cache.ver_no_epoch == self.est_style_ver
+                && let Some(&cached) = cache.values.get(i)
+                && !cached.is_nan()
+            {
+                return Some(cached);
+            }
+        } else {
+            // `settled_rows` is `len` or `len - 1`, so only `i == len - 1` can be unsettled.
+            let (ver, cached) = self.table.open_est.get();
+            if ver == self.est_style_ver && !cached.is_nan() {
+                return Some(cached);
+            }
+        }
+        #[cfg(test)]
+        ESTIMATE_COMPUTES.set(ESTIMATE_COMPUTES.get() + 1);
+        let h = estimate_table_row_height(
             &row.cells,
             self.estimate_widths(),
             &self.geom.cols.natural,
@@ -447,7 +565,21 @@ impl WindowedTable {
             self.cfg.wrap_anywhere,
             i > 0,
             0.0,
-        ))
+        );
+        if settled {
+            let mut cache = self.table.est_cache.borrow_mut();
+            if cache.ver_no_epoch != self.est_style_ver {
+                cache.values.clear();
+                cache.ver_no_epoch = self.est_style_ver;
+            }
+            if cache.values.len() <= i {
+                cache.values.resize(i + 1, f32::NAN);
+            }
+            cache.values[i] = h;
+        } else {
+            self.table.open_est.set((self.est_style_ver, h));
+        }
+        Some(h)
     }
 
     fn build_row(&self, i: usize) -> El {
@@ -620,7 +752,71 @@ impl Renderer<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::with_table_row_key;
+    use std::fmt::Write as _;
+
+    use super::super::measure::Columns;
+    use super::*;
+
+    fn parse_table(src: &str, streaming: bool) -> (Table, Rc<memo::PreBlock>, Vec<Vec<SpanMap>>) {
+        let (blocks, _, _, _, _, maps) =
+            if streaming { parse_streaming_with(src, Dialect::default()) } else { parse_doc(src, false) };
+        let pre = memo::precompute_block(&blocks[0], maps.first());
+        let rows = match &maps[0] {
+            BlockMap::Table(tm) => tm.rows.clone(),
+            _ => Vec::new(),
+        };
+        let table = match blocks.into_iter().next().unwrap() {
+            Block::Table(t) => t,
+            _ => panic!("expected table"),
+        };
+        (table, pre, rows)
+    }
+
+    fn make_rows(rows: usize, open_tail: Option<&str>) -> String {
+        let mut s = String::from("| Key | Value | Score |\n| --- | --- | --- |\n");
+        for i in 0..rows {
+            writeln!(s, "| row-{i} | val-{i} | {i} |").unwrap();
+        }
+        if let Some(tail) = open_tail {
+            s.push_str(tail);
+        }
+        s
+    }
+
+    fn fixed_geom(widths: &[f32], natural: &[f32]) -> Geometry {
+        Geometry {
+            cols: Rc::new(Columns { natural: natural.to_vec(), min: vec![20.0; natural.len()], fit: natural.to_vec() }),
+            total: widths.iter().sum(),
+            center: false,
+            ring: None,
+            fill: None,
+            inset: 0.0,
+            fixed: Some((widths.to_vec(), false)),
+            dir: None,
+        }
+    }
+
+    fn make_windowed(cfg: Markdown, style: MarkdownStyle, table: Rc<MirroredTable>, geom: Geometry) -> WindowedTable {
+        let card = style.table_body.is_some();
+        let est_style_ver =
+            style_estimates_version(&cfg, &style, card, geom.widths().unwrap_or(&geom.cols.natural), &geom.cols.natural);
+        WindowedTable {
+            cfg,
+            style,
+            table,
+            geom,
+            est_widths: None,
+            est_style_ver,
+            flow: Flow::default(),
+            doc_id: None,
+            fence_doc: None,
+            block_idx: 0,
+            block_key: Rc::from("b0"),
+            tail_para_closed: false,
+            settled_greedy_tail: false,
+            card,
+        }
+    }
 
     #[test]
     fn table_row_keys_match_formatted_strings() {
@@ -632,6 +828,197 @@ mod tests {
             let mut got_row = String::new();
             with_table_row_key(false, i, &mut |k| got_row.push_str(k));
             assert_eq!(got_row, format!("vr{i}"));
+        }
+    }
+
+    #[test]
+    fn est_cache_streaming_append_open_tail_and_isolation() {
+        let slot = Some((0x7AB1_E001, 0x7AB1_E002));
+        let style = MarkdownStyle::neutral(true).table_full_width(true);
+        let geom = fixed_geom(&[80.0, 90.0, 50.0], &[80.0, 400.0, 50.0]);
+        let widths = geom.widths().unwrap();
+
+        // 1. Seed 40 settled rows and populate cache; out-of-bounds returns None without growing.
+        let src40 = make_rows(40, None);
+        let (t40, p40, m40_maps) = parse_table(&src40, true);
+        let mir40 = sync_mirrored_table(slot, &t40, Some(&p40), p40.table(), &m40_maps, true);
+        let wt40 = make_windowed(Markdown::new(&src40), style.clone(), Rc::clone(&mir40), geom.clone());
+        reset_estimate_computes();
+        for i in 0..40 {
+            let want = estimate_table_row_height(&t40.rows[i], widths, &geom.cols.natural, &style, false, i > 0, 0.0);
+            assert_eq!(wt40.estimate_row(i).unwrap().to_bits(), want.to_bits());
+        }
+        assert_eq!(estimate_computes(), 40);
+        assert!(wt40.estimate_row(40).is_none());
+        assert_eq!(mir40.est_cache.borrow().values.len(), 40);
+
+        // 2. Append 20 settled rows (40 -> 60): shares est_cache, recomputes only 40..60.
+        let src60 = make_rows(60, None);
+        let (t60, p60, m60_maps) = parse_table(&src60, true);
+        let mir60 = sync_mirrored_table(slot, &t60, Some(&p60), p60.table(), &m60_maps, true);
+        assert!(Rc::ptr_eq(&mir40.est_cache, &mir60.est_cache));
+        assert!(mir60.heap_bytes >= 40 * std::mem::size_of::<f32>());
+        let wt60 = make_windowed(Markdown::new(&src60), style.clone(), Rc::clone(&mir60), geom.clone());
+        assert_eq!(wt40.estimates_version(), wt60.estimates_version());
+        reset_estimate_computes();
+        for i in 0..60 {
+            let want = estimate_table_row_height(&t60.rows[i], widths, &geom.cols.natural, &style, false, i > 0, 0.0);
+            assert_eq!(wt60.estimate_row(i).unwrap().to_bits(), want.to_bits());
+        }
+        assert_eq!(estimate_computes(), 20);
+
+        // 3. Grow open trailing row 60 across two live snapshots: 0..60 hit est_cache and open rows
+        //    stay isolated in per-snapshot `open_est` without poisoning the older snapshot.
+        let open_short = make_rows(60, Some("| row-60 | short | 60 |"));
+        let (ts, ps, ms_maps) = parse_table(&open_short, true);
+        assert_eq!(ts.rows.len(), 61);
+        assert!(ts.open);
+        let mir_s = sync_mirrored_table(slot, &ts, Some(&ps), ps.table(), &ms_maps, true);
+        assert!(Rc::ptr_eq(&mir60.est_cache, &mir_s.est_cache));
+        let wt_s = make_windowed(Markdown::new(&open_short), style.clone(), Rc::clone(&mir_s), geom.clone());
+
+        let long_cell = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen";
+        let open_long = make_rows(60, Some(&format!("| row-60 | {long_cell} | 60 |")));
+        let (tl, pl, ml_maps) = parse_table(&open_long, true);
+        assert!(tl.open);
+        let mir_l = sync_mirrored_table(slot, &tl, Some(&pl), pl.table(), &ml_maps, true);
+        assert!(Rc::ptr_eq(&mir_s.est_cache, &mir_l.est_cache));
+        let wt_l = make_windowed(Markdown::new(&open_long), style.clone(), Rc::clone(&mir_l), geom.clone());
+        assert_ne!(wt_s.estimates_version(), wt_l.estimates_version());
+
+        reset_estimate_computes();
+        for i in 0..61 {
+            let want = estimate_table_row_height(&tl.rows[i], widths, &geom.cols.natural, &style, false, i > 0, 0.0);
+            assert_eq!(wt_l.estimate_row(i).unwrap().to_bits(), want.to_bits());
+        }
+        assert_eq!(estimate_computes(), 1);
+        assert_eq!(wt_l.estimate_row(60), wt_l.estimate_row(60));
+        assert_eq!(estimate_computes(), 1);
+
+        let want_short = estimate_table_row_height(&ts.rows[60], widths, &geom.cols.natural, &style, false, true, 0.0);
+        let want_long = estimate_table_row_height(&tl.rows[60], widths, &geom.cols.natural, &style, false, true, 0.0);
+        assert!(want_long > want_short);
+        assert_eq!(wt_s.estimate_row(60).unwrap().to_bits(), want_short.to_bits());
+        assert_eq!(wt_l.estimate_row(60).unwrap().to_bits(), want_long.to_bits());
+
+        // 4. Shrinking `settled_rows` (closed -> open trailing row on identical cells) forks
+        //    `est_cache` truncated to `settled_rows` so neither snapshot sees stale row 59.
+        let slot2 = Some((0x7AB1_E003, 0x7AB1_E004));
+        let mir_c = sync_mirrored_table(slot2, &t60, Some(&p60), p60.table(), &m60_maps, true);
+        let wt_c = make_windowed(Markdown::new(&src60), style.clone(), Rc::clone(&mir_c), geom.clone());
+        let want_c59 = estimate_table_row_height(&t60.rows[59], widths, &geom.cols.natural, &style, false, true, 0.0);
+        assert_eq!(wt_c.estimate_row(59).unwrap().to_bits(), want_c59.to_bits());
+
+        let src60_open = src60.trim_end_matches('\n');
+        let (to, po, mo_maps) = parse_table(src60_open, false);
+        assert!(to.open && !t60.open);
+        let mir_o = sync_mirrored_table(slot2, &to, Some(&po), po.table(), &mo_maps, true);
+        assert!(!Rc::ptr_eq(&mir_c.est_cache, &mir_o.est_cache));
+        assert_eq!(mir_o.est_cache.borrow().values.len(), 59);
+
+        let closed_long = make_rows(59, Some(&format!("| row-59 | {long_cell} | 59 |\n")));
+        let (tcl, pcl, mcl_maps) = parse_table(&closed_long, true);
+        let mir_cl = sync_mirrored_table(slot2, &tcl, Some(&pcl), pcl.table(), &mcl_maps, true);
+        let wt_cl = make_windowed(Markdown::new(&closed_long), style.clone(), Rc::clone(&mir_cl), geom.clone());
+        let want_cl59 = estimate_table_row_height(&tcl.rows[59], widths, &geom.cols.natural, &style, false, true, 0.0);
+        assert!(want_cl59 > want_c59);
+        assert_eq!(wt_cl.estimate_row(59).unwrap().to_bits(), want_cl59.to_bits());
+        assert_eq!(wt_c.estimate_row(59).unwrap().to_bits(), want_c59.to_bits());
+
+        // 5. Prefix edit replaces `est_cache` and returns the updated row height.
+        let edited = src60.replacen("| row-10 | val-10 | 10 |", &format!("| row-10 | {long_cell} | 10 |"), 1);
+        let (te, pe, me_maps) = parse_table(&edited, true);
+        let mir_e = sync_mirrored_table(slot2, &te, Some(&pe), pe.table(), &me_maps, true);
+        assert!(!Rc::ptr_eq(&mir_cl.est_cache, &mir_e.est_cache));
+        let wt_e = make_windowed(Markdown::new(&edited), style.clone(), mir_e, geom.clone());
+        let want_e = estimate_table_row_height(&te.rows[10], widths, &geom.cols.natural, &style, false, true, 0.0);
+        assert_eq!(wt_e.estimate_row(10).unwrap().to_bits(), want_e.to_bits());
+        mirror_cache_slot().borrow_mut().tables.rest();
+    }
+
+    #[test]
+    fn est_cache_out_of_order_uses_nan_sentinel_and_caches_zero_height() {
+        let src = make_rows(60, None);
+        let (t, pre, maps) = parse_table(&src, false);
+        let mir = sync_mirrored_table(None, &t, Some(&pre), pre.table(), &maps, false);
+        let style = MarkdownStyle::neutral(true).table_full_width(true);
+        let geom = fixed_geom(&[80.0, 90.0, 50.0], &[80.0, 400.0, 50.0]);
+        let wt = make_windowed(Markdown::new(&src), style.clone(), Rc::clone(&mir), geom.clone());
+        let widths = geom.widths().unwrap();
+
+        reset_estimate_computes();
+        let want50 = estimate_table_row_height(&t.rows[50], widths, &geom.cols.natural, &style, false, true, 0.0);
+        assert_eq!(wt.estimate_row(50).unwrap().to_bits(), want50.to_bits());
+        assert_eq!(estimate_computes(), 1);
+        {
+            let cache = mir.est_cache.borrow();
+            assert_eq!(cache.values.len(), 51);
+            assert!(cache.values[10].is_nan());
+            assert!(!cache.values[50].is_nan());
+        }
+        let want10 = estimate_table_row_height(&t.rows[10], widths, &geom.cols.natural, &style, false, true, 0.0);
+        assert!(want10 > 0.0);
+        assert_eq!(wt.estimate_row(10).unwrap().to_bits(), want10.to_bits());
+        assert_eq!(estimate_computes(), 2);
+        assert_eq!(wt.estimate_row(10).unwrap().to_bits(), want10.to_bits());
+        assert_eq!(estimate_computes(), 2);
+
+        // A legitimate `0.0` height (card row 0, zero padding, zero font size) is cached as a hit.
+        let kit = Kit::neutral(true);
+        let zero_font = TextStyle { size: 0.0, line_height: 0.0, ..style.body };
+        let zero_style =
+            MarkdownStyle::from_kit(&kit).table_card(&kit).table_font(zero_font).table_cell_padding(0.0, 0.0);
+        let wt_zero = make_windowed(Markdown::new(&src), zero_style, mir, geom);
+        reset_estimate_computes();
+        assert_eq!(wt_zero.estimate_row(0), Some(0.0));
+        assert_eq!(wt_zero.estimate_row(0), Some(0.0));
+        assert_eq!(estimate_computes(), 1);
+    }
+
+    #[test]
+    fn est_cache_invalidates_on_style_or_width_change_and_shares_renderer_vecs() {
+        let mut src = make_rows(4, None);
+        src.push_str("| row-4 | superlongunbreakabletoken and wrapping words | 4 |\n");
+        let (t, pre, maps) = parse_table(&src, false);
+        let mir = sync_mirrored_table(None, &t, Some(&pre), pre.table(), &maps, false);
+        let base_style = MarkdownStyle::neutral(true).table_cell_padding(6.0, 4.0);
+        let base_geom = fixed_geom(&[80.0, 60.0, 50.0], &[80.0, 400.0, 50.0]);
+
+        let wt0 = make_windowed(Markdown::new(&src), base_style.clone(), Rc::clone(&mir), base_geom.clone());
+        let r1 = wt0.renderer();
+        let r2 = wt0.renderer();
+        assert!(Rc::ptr_eq(&r1.sources, &r2.sources));
+        assert!(Rc::ptr_eq(&r1.tasks, &r2.tasks));
+        assert!(r1.sources.is_empty() && r1.tasks.is_empty());
+
+        let kit = Kit::neutral(true);
+        let bigger_font = TextStyle { size: base_style.body.size + 4.0, line_height: 0.0, ..base_style.body };
+        let taller_line = TextStyle { line_height: base_style.body.line_px() + 6.0, ..base_style.body };
+        let variants = [
+            (Markdown::new(&src), base_style.clone().table_cell_padding(6.0, 12.0), base_geom.clone()),
+            (Markdown::new(&src), base_style.clone().table_font(bigger_font), base_geom.clone()),
+            (Markdown::new(&src), base_style.clone().table_font(taller_line), base_geom.clone()),
+            (Markdown::new(&src), base_style.clone().table_flush_left(true), base_geom.clone()),
+            (Markdown::new(&src), base_style.clone().table_card(&kit), base_geom.clone()),
+            (Markdown::new(&src).wrap_anywhere(true), base_style.clone(), base_geom.clone()),
+            (Markdown::new(&src), base_style.clone(), fixed_geom(&[80.0, 30.0, 50.0], &[80.0, 400.0, 50.0])),
+            (Markdown::new(&src), base_style.clone(), fixed_geom(&[80.0, 60.0, 50.0], &[80.0, 40.0, 50.0])),
+        ];
+
+        for (cfg, st, g) in variants {
+            assert!(wt0.estimate_row(1).is_some());
+            assert!(wt0.estimate_row(4).is_some());
+            let wrap = cfg.wrap_anywhere;
+            let wv = make_windowed(cfg, st.clone(), Rc::clone(&mir), g.clone());
+            assert_ne!(wv.est_style_ver, wt0.est_style_ver);
+            let widths = g.widths().unwrap();
+            reset_estimate_computes();
+            let want4 = estimate_table_row_height(&t.rows[4], widths, &g.cols.natural, &st, wrap, true, 0.0);
+            assert_eq!(wv.estimate_row(4).unwrap().to_bits(), want4.to_bits());
+            assert!(mir.est_cache.borrow().values[1].is_nan());
+            let want1 = estimate_table_row_height(&t.rows[1], widths, &g.cols.natural, &st, wrap, true, 0.0);
+            assert_eq!(wv.estimate_row(1).unwrap().to_bits(), want1.to_bits());
+            assert_eq!(estimate_computes(), 2);
         }
     }
 }
