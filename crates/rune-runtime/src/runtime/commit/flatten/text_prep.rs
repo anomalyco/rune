@@ -22,7 +22,7 @@ fn live_text_conflict(t: &TextSpec, input: Option<&InputSpec>) -> Option<&'stati
         Some("it has `.text_help(..)` ranges")
     } else if !t.cold.pills.is_empty() {
         Some("it has inline `.pill(..)` chips")
-    } else if !t.cold.isolates.is_empty() {
+    } else if !t.cold.isolates_slice().is_empty() {
         Some("it has bidi `.isolate(..)` ranges")
     } else if !t.cold.rings.is_empty() {
         Some("it has span border rings")
@@ -100,6 +100,7 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
     if let Some(cold) = t.cold.get_mut_if_some() {
         cold.text_indent = 0.0;
         cold.lang = None;
+        cold.isolates = None;
         if cold.rare.get().is_some() {
             let (strikes, highlights) = if keep_revealed_deco {
                 let rare = &mut *cold.rare;
@@ -209,6 +210,9 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
         // Inherited `.secure()` container descendants keep their visual text on screen while
         // setting `redacted = true` so layout, elision, shape keys, and raster caches stay
         // isolated (`Keep::Secret`) and external measurers are bypassed.
+        if input.is_none() && t.flags.has_sealed_isolates() {
+            t.strip_sealed_isolates();
+        }
         t.redacted = true;
         t.clear_shape();
         if let Some(inp) = input {
@@ -236,7 +240,7 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
             #[cfg(debug_assertions)]
             if input.is_none()
                 && !t.redacted
-                && t.cold.get().is_none_or(|c| c.isolates.is_empty() && c.pills.is_empty())
+                && t.cold.get().is_none_or(|c| c.isolates_slice().is_empty() && c.pills.is_empty())
                 && let Some((scale_bits, key)) = t.shape()
             {
                 debug_assert_eq!(key, t.fresh_shape_key_for(t.content_str(), f32::from_bits(scale_bits)));
@@ -290,12 +294,17 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
         t.max_lines = 0;
         t.by_line = false;
     }
-    if let Some(extra) = t.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.extra.get()) {
-        if extra.positioned.is_some() {
+    if let Some(cold) = t.cold.get() {
+        let extra = cold.rare.get().and_then(|r| r.extra.get());
+        if extra.is_some_and(|e| e.positioned.is_some()) {
             debug_assert!(pending_dir.is_none());
             return text_measure_key(Some(&**t), input, scale);
         }
-        if input.is_none() && (pending_dir.is_some() || !extra.isolates.is_empty() || !extra.pills.is_empty()) {
+        if input.is_none()
+            && (pending_dir.is_some()
+                || !cold.isolates_slice().is_empty()
+                || extra.is_some_and(|e| !e.pills.is_empty()))
+        {
             TextSpec::apply_isolates_shared(t, pending_dir.take());
         }
     }
@@ -477,5 +486,40 @@ mod tests {
         );
         assert_eq!(s_plain.as_deref().unwrap().content, "HELLO");
         assert_eq!(s_plain.as_deref().unwrap().shape(), s_alloc.as_deref().unwrap().shape());
+    }
+
+    #[test]
+    fn prepare_text_keeps_sealed_isolates_shared_and_strips_on_inherited_secure() {
+        let make = || {
+            crate::el::rich("run npm now", vec![crate::text::Span::new(4, 7).bold()])
+                .isolate(4..7, crate::Direction::Ltr)
+        };
+        let (built, _) =
+            crate::memo::Built::new(crate::col().dir(crate::Direction::Ltr).child(make()), 1.0, false, None);
+        let cached = built.children.children[0].text.as_ref().unwrap();
+        let mut slot = Some(cached.clone());
+        let mut fresh = make().text.take();
+        let mk_sealed = prepare_text(&mut slot, None, None, 1.0, Some(Flow::Ltr), None, false, false);
+        let mk_fresh = prepare_text(&mut fresh, None, None, 1.0, Some(Flow::Ltr), None, false, false);
+        assert_eq!(mk_sealed, mk_fresh);
+        assert_eq!(cached.strong_count(), 2, "sealed isolated text must stay shared with zero CoW");
+        assert!(SharedBox::ptr_eq(slot.as_ref().unwrap(), cached));
+
+        // Mounting a sealed isolated memo inside an inherited `.secure()` container strips the
+        // sealed marks to match an unsealed sibling without mutating the cached `Built`.
+        let mut sec_sealed = Some(cached.clone());
+        let mut sec_fresh = make().text.take();
+        prepare_text(&mut sec_sealed, None, None, 1.0, Some(Flow::Ltr), None, true, false);
+        prepare_text(&mut sec_fresh, None, None, 1.0, Some(Flow::Ltr), None, true, false);
+        let ss = sec_sealed.as_deref().unwrap();
+        let sf = sec_fresh.as_deref().unwrap();
+        assert_eq!(ss.content, "run npm now");
+        assert_eq!(ss.content, sf.content);
+        assert_eq!(ss.spans, sf.spans);
+        assert!(ss.redacted && ss.cold.secure_revealed);
+        assert!(ss.cold.get().is_none_or(|c| c.isolates.is_none()));
+        assert!(sf.cold.get().is_none_or(|c| c.isolates.is_none()));
+        assert!(!ss.flags.has_sealed_isolates());
+        assert_eq!(cached.content, "run \u{2066}npm\u{2069} now");
     }
 }

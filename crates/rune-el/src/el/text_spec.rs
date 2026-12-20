@@ -98,7 +98,7 @@ impl std::ops::Deref for TextSpec {
 // 112 bytes on 64-bit so `Rc<TextSpec>` (+16-byte header) fits cleanly in two 64-byte cache lines.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<TextSpec>() == 112);
-#[cfg(target_pointer_width = "64")]
+#[cfg(any(target_pointer_width = "64", target_pointer_width = "32"))]
 const _: () = assert!(std::mem::size_of::<TextCold>() <= 96);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<TextRare>() <= 160);

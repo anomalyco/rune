@@ -91,7 +91,7 @@ fn same_text_extra(a: &crate::cold::Cold<crate::el::TextExtra>, b: &crate::cold:
         double_underlines, overlines, text_decorations, span_boxes, case_ranges, concealed, replacements,
         source_uncopied, a11y_replacements, source_a11y_replacements,
         font_features, line_height_mode, text_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
-        line_fills, blocks, soft_breaks, pills, isolates, pill_colors, rich_style,
+        line_fills, blocks, soft_breaks, pills, pill_colors, rich_style,
         text_stroke, text_shadows, code_block_style, text_gradient, text_path, copy_edit, grid_cell_extras,
     } = &**b;
     // LiveText and run-measured cells never preserve epochs across rebuilds.
@@ -143,7 +143,6 @@ fn same_text_extra(a: &crate::cold::Cold<crate::el::TextExtra>, b: &crate::cold:
         && a.soft_breaks == *soft_breaks
         && a.pills.len() == pills.len()
         && a.pills.iter().zip(pills).all(|(x, y)| same_pill(x, y))
-        && a.isolates == *isolates
         && a.pill_colors == *pill_colors
         && a.rich_style == *rich_style
         && a.text_stroke == *text_stroke
@@ -194,7 +193,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
     let crate::el::TextCold {
         rare, selection, copy_prefix, span_radius, text_indent, fade_em,
         copy_breaks, align_y, mono_tab_columns, secure_revealed, secure_concealed,
-        no_drag_selection, lang,
+        no_drag_selection, lang, isolates,
     } = &**b;
     a.selection == *selection
         && a.copy_prefix == *copy_prefix
@@ -208,6 +207,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         && a.secure_concealed == *secure_concealed
         && a.no_drag_selection == *no_drag_selection
         && a.lang == *lang
+        && a.isolates_slice() == isolates.as_deref().map_or(&[][..], Vec::as_slice)
         && same_text_rare(&a.rare, rare)
 }
 
@@ -221,7 +221,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         reveal_unit,
     } = &**b;
     let _ = style_ref;
-    a.flags == *flags
+    a.flags.without_sealed_isolates() == flags.without_sealed_isolates()
         && a.shape_scale == *shape_scale
         && a.shape_key == *shape_key
         && a.color == *color

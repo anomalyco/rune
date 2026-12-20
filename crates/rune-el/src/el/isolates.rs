@@ -33,11 +33,12 @@ impl El {
         let Some(t) = self.static_text_mut() else { return self };
         let ok = range.start < range.end && range.end <= t.content.len() && t.content.is_char_boundary(range.start) && t.content.is_char_boundary(range.end);
         let (a, b) = (range.start as u32, range.end as u32);
-        if !ok || t.cold.isolates.iter().any(|&(s, e, _)| s < b && a < e) {
+        if !ok || t.cold.isolates_slice().iter().any(|&(s, e, _)| s < b && a < e) {
             return self;
         }
-        let at = t.cold.isolates.partition_point(|r| r.0 < a);
-        t.cold.isolates.insert(at, (a, b, dir));
+        let isolates = t.cold.isolates.get_or_insert_with(|| Box::new(Vec::new()));
+        let at = isolates.partition_point(|r| r.0 < a);
+        isolates.insert(at, (a, b, dir));
         t.clear_shape();
         self
     }
@@ -153,119 +154,10 @@ fn merge_isolate_marks(target: &mut Vec<(u32, u32)>, isolates: &[(u32, u32, Dire
     }
 }
 
-fn clone_text_extra_without_isolates(
-    extra: &TextExtra,
-    copy_edit: Option<Box<RichCopySpec>>,
-) -> TextExtra {
-    let TextExtra {
-        source,
-        live,
-        live_reflow,
-        #[cfg(debug_assertions)]
-        live_source,
-        positioned,
-        link_cursor,
-        helps,
-        on_link_hover,
-        on_link_focus,
-        on_hover_offset,
-        advance_in,
-        caret,
-        caret_style,
-        selection_style,
-        rings,
-        hanging_indent,
-        line_layouts,
-        middle_truncate,
-        middle_truncate_options,
-        strikes,
-        double_strikes,
-        double_underlines,
-        overlines,
-        text_decorations,
-        span_boxes,
-        case_ranges,
-        concealed,
-        replacements,
-        source_uncopied,
-        a11y_replacements,
-        source_a11y_replacements,
-        font_features,
-        line_height_mode,
-        text_columns,
-        inline_boxes,
-        inline_anchors,
-        trailing_last_line,
-        line_widgets,
-        line_fills,
-        blocks,
-        soft_breaks,
-        pills,
-        isolates: _,
-        pill_colors,
-        rich_style,
-        text_stroke,
-        text_shadows,
-        code_block_style,
-        text_gradient,
-        text_path,
-        copy_edit: _,
-        grid_cell_extras,
-    } = extra;
-    TextExtra {
-        source: source.clone(),
-        live: live.clone(),
-        live_reflow: *live_reflow,
-        #[cfg(debug_assertions)]
-        live_source: *live_source,
-        positioned: positioned.clone(),
-        link_cursor: *link_cursor,
-        helps: helps.clone(),
-        on_link_hover: on_link_hover.clone(),
-        on_link_focus: on_link_focus.clone(),
-        on_hover_offset: on_hover_offset.clone(),
-        advance_in: advance_in.clone(),
-        caret: *caret,
-        caret_style: *caret_style,
-        selection_style: *selection_style,
-        rings: rings.clone(),
-        hanging_indent: *hanging_indent,
-        line_layouts: line_layouts.clone(),
-        middle_truncate: middle_truncate.clone(),
-        middle_truncate_options: middle_truncate_options.clone(),
-        strikes: strikes.clone(),
-        double_strikes: double_strikes.clone(),
-        double_underlines: double_underlines.clone(),
-        overlines: overlines.clone(),
-        text_decorations: text_decorations.clone(),
-        span_boxes: span_boxes.clone(),
-        case_ranges: case_ranges.clone(),
-        concealed: concealed.clone(),
-        replacements: replacements.clone(),
-        source_uncopied: source_uncopied.clone(),
-        a11y_replacements: a11y_replacements.clone(),
-        source_a11y_replacements: source_a11y_replacements.clone(),
-        font_features: font_features.clone(),
-        line_height_mode: *line_height_mode,
-        text_columns: *text_columns,
-        inline_boxes: inline_boxes.clone(),
-        inline_anchors: inline_anchors.clone(),
-        trailing_last_line: *trailing_last_line,
-        line_widgets: line_widgets.clone(),
-        line_fills: line_fills.clone(),
-        blocks: blocks.clone(),
-        soft_breaks: soft_breaks.clone(),
-        pills: pills.clone(),
-        isolates: Vec::new(),
-        pill_colors: *pill_colors,
-        rich_style: *rich_style,
-        text_stroke: *text_stroke,
-        text_shadows: text_shadows.clone(),
-        code_block_style: *code_block_style,
-        text_gradient: text_gradient.clone(),
-        text_path: text_path.clone(),
-        copy_edit,
-        grid_cell_extras: grid_cell_extras.clone(),
+#[inline]
+fn shrink_vec<T>(v: &mut Vec<T>) {
+    if v.capacity() > v.len() {
+        v.shrink_to_fit();
     }
 }
 
@@ -275,18 +167,166 @@ impl TextSpec {
     #[inline]
     #[doc(hidden)] pub fn has_pending_isolates(&self) -> bool {
         !self.redacted
-            && self
-                .cold
-                .get()
-                .and_then(|c| c.rare.get())
-                .and_then(|r| r.extra.get())
-                .is_some_and(|e| {
+            && self.cold.get().is_some_and(|c| {
+                let extra = c.rare.get().and_then(|r| r.extra.get());
+                let extra_ok = extra.is_none_or(|e| {
                     e.advance_in.is_none()
                         && e.positioned.is_none()
                         && e.live.is_none()
                         && e.text_path.is_none()
-                        && (!e.isolates.is_empty() || e.pills.iter().any(|p| p.bare.is_none()))
+                });
+                extra_ok
+                    && (!c.isolates_slice().is_empty()
+                        || extra.is_some_and(|e| e.pills.iter().any(|p| p.bare.is_none())))
+            })
+    }
+
+    /// Whether this non-input, non-secure text can have its pending raw `isolates` folded eagerly
+    /// at memo seal time without changing flatten semantics.
+    #[inline]
+    pub(crate) fn can_seal_isolates(&self) -> bool {
+        if self.redacted || self.has_display_projection() {
+            return false;
+        }
+        let Some(cold) = self.cold.get() else {
+            return false;
+        };
+        if cold.isolates_slice().is_empty() {
+            return false;
+        }
+        cold.rare.get().and_then(|r| r.extra.get()).is_none_or(|e| {
+            e.live.is_none()
+                && e.advance_in.is_none()
+                && e.positioned.is_none()
+                && e.text_path.is_none()
+                && e.rings.is_empty()
+                && e.pills.iter().all(|p| p.bare.is_some())
+                && e.copy_edit.is_none()
+        })
+    }
+
+    /// Normalizes and tightens a memo-owned `TextSpec` slot during `Built::new` sealing:
+    /// pre-applies explicit in-memo `Ltr`/`Rtl` direction, folds eligible pending `isolates`
+    /// while uniquely owned (before `key_shape` so isolated texts prekey too), prekeys plain text
+    /// at `scale`, and trims doubling slack on uniquely owned containers.
+    pub(crate) fn seal_for_memo(
+        slot: &mut crate::cold::SharedBox<TextSpec>,
+        scale: f32,
+        is_input: bool,
+        node_flow: Option<Flow>,
+        in_secure: bool,
+    ) {
+        let unique = slot.strong_count() == 1 && slot.weak_count() == 0;
+        if !is_input && !slot.redacted {
+            if unique
+                && let Some(flow) = node_flow
+                && slot.dir() == TextDir::Auto
+            {
+                slot.set_dir_preserving_shape(TextDir::Fixed(flow));
+            }
+            if unique && !in_secure && slot.can_seal_isolates() && slot.apply_isolates_inner() {
+                slot.flags.set_sealed_isolates(true);
+            }
+            if !slot.has_display_projection()
+                && slot.cold.get().is_none_or(|c| {
+                    c.rings.is_empty()
+                        && c.isolates_slice().is_empty()
+                        && c.pills.iter().all(|p| p.bare.is_some())
                 })
+                && slot.shape().is_none_or(|s| s.0 != scale.to_bits())
+            {
+                slot.key_shape(scale);
+            }
+        }
+        if unique {
+            let shrink_content = slot.content.capacity() > slot.content.len();
+            let shrink_spans = slot.spans.capacity() > slot.spans.len();
+            let shrink_rare = slot.cold.strong_count() == 1
+                && slot.cold.weak_count() == 0
+                && slot.cold.get().is_some_and(|c| {
+                    c.rare.strong_count() == 1
+                        && c.rare.weak_count() == 0
+                        && c.rare.get().is_some_and(|r| {
+                            r.span_styles.capacity() > r.span_styles.len()
+                                || r.uncopied.capacity() > r.uncopied.len()
+                                || r.no_wrap_ranges.capacity() > r.no_wrap_ranges.len()
+                        })
+                });
+            if shrink_content || shrink_spans || shrink_rare {
+                let inner: &mut TextSpec = slot;
+                if shrink_content {
+                    inner.content.shrink_to_fit();
+                }
+                if shrink_spans {
+                    inner.spans.shrink_to_fit();
+                }
+                if shrink_rare
+                    && let Some(r) =
+                        inner.cold.get_mut_unique().and_then(|c| c.rare.get_mut_unique())
+                {
+                    shrink_vec(&mut r.span_styles);
+                    shrink_vec(&mut r.uncopied);
+                    shrink_vec(&mut r.no_wrap_ranges);
+                }
+            }
+        }
+    }
+
+    /// Removes synthetic 3-byte UAX #9 isolate marks (`U+2066..=U+2069`) recorded in `uncopied`
+    /// when a memo-sealed text enters an inherited `.secure()` subtree (`in_secure` flipping
+    /// `redacted` from `false` to `true`), remapping byte-indexed ranges back onto the unmarked
+    /// string before `scrub_redacted_text_cold` runs.
+    #[cold]
+    #[inline(never)]
+    #[doc(hidden)] pub fn strip_sealed_isolates(&mut self) {
+        self.flags.set_sealed_isolates(false);
+        let mut marks = rune_core::SmallVec::<(u32, u32), 8>::new();
+        {
+            let Some(rare) = self.cold.get().and_then(|c| c.rare.get()) else {
+                return;
+            };
+            let s = self.content.as_str();
+            let mut prev_end = 0u32;
+            for &(a, b) in &rare.uncopied {
+                if a >= prev_end
+                    && b == a.saturating_add(MARK)
+                    && s.get(a as usize..b as usize).is_some_and(|m| {
+                        matches!(m, "\u{2066}" | "\u{2067}" | "\u{2068}" | "\u{2069}")
+                    })
+                {
+                    marks.push((a, b));
+                    prev_end = b;
+                }
+            }
+        }
+        if marks.is_empty() {
+            return;
+        }
+        let slice = marks.as_slice();
+        let src = self.content.as_str();
+        let mut out = String::with_capacity(src.len() - slice.len() * MARK as usize);
+        let mut at = 0usize;
+        for &(a, b) in slice {
+            out.push_str(&src[at..a as usize]);
+            at = b as usize;
+        }
+        out.push_str(&src[at..]);
+        let unmap = |p: u32| -> u32 {
+            let mut drop_bytes = 0u32;
+            for &(a, b) in slice {
+                if p <= a {
+                    break;
+                }
+                drop_bytes += p.min(b) - a;
+            }
+            p - drop_bytes
+        };
+        self.remap_byte_ranges(|s, e| (unmap(s), unmap(e)), unmap);
+        if let Some(rare) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+            rare.uncopied.retain(|&(a, b)| a < b);
+        }
+        self.content = out.into();
+        self.clear_shape();
     }
 
     /// Applies isolates to a possibly shared [`SharedBox<TextSpec>`](crate::cold::SharedBox),
@@ -314,56 +354,70 @@ impl TextSpec {
     }
 
     /// Builds a cloned [`TextSpec`] with valid isolate/pill marks inserted and optional `dir`
-    /// applied, without cloning `self.content` or `TextExtra::isolates` and with `uncopied`
+    /// applied, without cloning `self.content` or `TextCold::isolates` and with `uncopied`
     /// pre-sized for the merged marks. Returns `None` without cloning when nothing needs insertion.
     #[doc(hidden)] pub fn clone_with_isolates(&self, dir: Option<TextDir>) -> Option<TextSpec> {
         if self.redacted {
             return None;
         }
         let cold = self.cold.get()?;
-        let rare = cold.rare.get()?;
-        let extra = rare.extra.get()?;
-        if extra.advance_in.is_some()
-            || (extra.isolates.is_empty() && extra.pills.iter().all(|p| p.bare.is_some()))
-        {
+        let rare = cold.rare.get();
+        let extra = rare.and_then(|r| r.extra.get());
+        if extra.is_some_and(|e| e.advance_in.is_some()) {
             return None;
         }
-        let isolates = collect_isolates(self.content.as_str(), &extra.isolates, &extra.pills);
+        let raw_isolates = cold.isolates_slice();
+        let pills: &[crate::text::PillChip] = extra.map_or(&[], |e| e.pills.as_slice());
+        if raw_isolates.is_empty() && pills.iter().all(|p| p.bare.is_some()) {
+            return None;
+        }
+        let isolates = collect_isolates(self.content.as_str(), raw_isolates, pills);
         if isolates.is_empty() {
             return None;
         }
         let slice = isolates.as_slice();
         let content = build_marked_content(self.content.as_str(), slice);
         let marked = Marks(slice);
-        let mut next_copy_edit = extra.copy_edit.clone();
-        if let Some(ce) = next_copy_edit.as_deref_mut() {
-            for r in &mut ce.isolate_marks {
-                *r = marked.range(r.0, r.1);
+        let next_extra = if let Some(extra) = extra {
+            let mut ex = extra.clone();
+            if let Some(ce) = ex.copy_edit.as_deref_mut() {
+                for r in &mut ce.isolate_marks {
+                    *r = marked.range(r.0, r.1);
+                }
+                merge_isolate_marks(&mut ce.isolate_marks, slice);
             }
-            merge_isolate_marks(&mut ce.isolate_marks, slice);
-        }
-        let next_extra = clone_text_extra_without_isolates(extra, next_copy_edit);
-        let TextRare {
-            extra: _,
-            links,
-            on_link,
-            on_link_secondary,
-            uncopied,
-            no_wrap_ranges,
-            span_styles,
-            highlights,
-        } = rare;
-        let mut next_uncopied = Vec::with_capacity(uncopied.len() + slice.len() * 2);
-        next_uncopied.extend_from_slice(uncopied);
-        let next_rare = TextRare {
-            extra: crate::cold::Cold::from_owned(next_extra),
-            links: links.clone(),
-            on_link: on_link.clone(),
-            on_link_secondary: on_link_secondary.clone(),
-            uncopied: next_uncopied,
-            no_wrap_ranges: no_wrap_ranges.clone(),
-            span_styles: span_styles.clone(),
-            highlights: highlights.clone(),
+            crate::cold::Cold::from_owned(ex)
+        } else {
+            crate::cold::Cold::NONE
+        };
+        let next_rare = if let Some(rare) = rare {
+            let TextRare {
+                extra: _,
+                links,
+                on_link,
+                on_link_secondary,
+                uncopied,
+                no_wrap_ranges,
+                span_styles,
+                highlights,
+            } = rare;
+            let mut next_uncopied = Vec::with_capacity(uncopied.len() + slice.len() * 2);
+            next_uncopied.extend_from_slice(uncopied);
+            TextRare {
+                extra: next_extra,
+                links: links.clone(),
+                on_link: on_link.clone(),
+                on_link_secondary: on_link_secondary.clone(),
+                uncopied: next_uncopied,
+                no_wrap_ranges: no_wrap_ranges.clone(),
+                span_styles: span_styles.clone(),
+                highlights: highlights.clone(),
+            }
+        } else {
+            TextRare {
+                uncopied: Vec::with_capacity(slice.len() * 2),
+                ..<TextRare as crate::cold::Empty>::EMPTY.clone()
+            }
         };
         let TextCold {
             rare: _,
@@ -379,6 +433,7 @@ impl TextSpec {
             secure_concealed,
             no_drag_selection,
             lang,
+            isolates: _,
         } = cold;
         let next_cold = TextCold {
             rare: crate::cold::Cold::from_owned(next_rare),
@@ -394,6 +449,7 @@ impl TextSpec {
             secure_concealed: *secure_concealed,
             no_drag_selection: *no_drag_selection,
             lang: *lang,
+            isolates: None,
         };
         let Self {
             content: _,
@@ -458,29 +514,40 @@ impl TextSpec {
     /// every byte range onto the marked text, and leaves the marks out of copies. Pills without
     /// an isolate over them become `Auto` isolates. Once applied there are none left to apply.
     #[doc(hidden)] pub fn apply_isolates(&mut self) {
+        let _ = self.apply_isolates_inner();
+    }
+
+    fn apply_isolates_inner(&mut self) -> bool {
         if self.redacted {
-            return;
+            return false;
         }
-        let Some(extra) = self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.extra.get()) else {
-            return;
+        let Some(cold) = self.cold.get() else {
+            return false;
         };
-        if extra.advance_in.is_some()
-            || (extra.isolates.is_empty() && extra.pills.iter().all(|p| p.bare.is_some()))
-        {
-            return;
+        let extra = cold.rare.get().and_then(|r| r.extra.get());
+        if extra.is_some_and(|e| e.advance_in.is_some()) {
+            return false;
         }
-        let had_raw_isolates = !extra.isolates.is_empty();
-        let isolates = collect_isolates(self.content.as_str(), &extra.isolates, &extra.pills);
-        if isolates.is_empty() {
-            if had_raw_isolates {
-                self.cold.rare.extra.isolates = Vec::new();
+        let had_box = cold.isolates.is_some();
+        let raw_isolates = cold.isolates_slice();
+        let pills: &[crate::text::PillChip] = extra.map_or(&[], |e| e.pills.as_slice());
+        if raw_isolates.is_empty() && pills.iter().all(|p| p.bare.is_some()) {
+            if had_box {
+                self.cold.isolates = None;
             }
-            return;
+            return false;
+        }
+        let isolates = collect_isolates(self.content.as_str(), raw_isolates, pills);
+        if isolates.is_empty() {
+            if had_box {
+                self.cold.isolates = None;
+            }
+            return false;
         }
         let slice = isolates.as_slice();
         let content = build_marked_content(self.content.as_str(), slice);
-        if had_raw_isolates {
-            self.cold.rare.extra.isolates = Vec::new();
+        if had_box {
+            self.cold.isolates = None;
         }
         let marked = Marks(slice);
         self.remap_byte_ranges(
@@ -499,6 +566,7 @@ impl TextSpec {
         merge_isolate_marks(&mut rare.uncopied, slice);
         self.content = content.into();
         self.clear_shape();
+        true
     }
 }
 
@@ -665,7 +733,7 @@ mod tests {
 
         // Empty and out-of-range isolates return `None` without cloning a shared `SharedBox`.
         let mut oob = TextSpec::new(TextStr::from_static("hi"));
-        oob.cold.isolates.push((0, 99, Direction::Ltr));
+        oob.cold.isolates = Some(Box::new(vec![(0, 99, Direction::Ltr)]));
         assert!(oob.clone_with_isolates(None).is_none());
         let shared_oob = SharedBox::new(oob);
         let mut slot_oob = shared_oob.clone();
@@ -700,7 +768,7 @@ mod tests {
         assert_eq!(slot.content, expected.content);
         assert_eq!(slot.dir(), expected.dir());
         assert_eq!(slot.shape(), expected.shape());
-        assert!(slot.cold.isolates.is_empty());
+        assert!(slot.cold.isolates.is_none());
         assert_eq!(slot.cold.uncopied, expected.cold.uncopied);
         assert_eq!(
             slot.cold.pills.iter().map(|p| (p.start, p.end)).collect::<Vec<_>>(),

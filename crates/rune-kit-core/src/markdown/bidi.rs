@@ -743,7 +743,7 @@ mod tests {
         let dir = e.flags.dir();
         let spec = e.text.as_deref().expect("text spec");
         let has_cold = spec.cold.get().is_some();
-        let isolates = spec.cold.isolates.clone();
+        let isolates = spec.cold.isolates_slice().to_vec();
         (dir, isolates, has_cold)
     }
 

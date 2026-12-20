@@ -121,6 +121,7 @@ impl El {
                 }
             } else {
                 t.content = content;
+                t.flags.set_sealed_isolates(false);
                 t.clear_shape();
                 t.clear_source();
             }

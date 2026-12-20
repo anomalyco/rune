@@ -303,6 +303,24 @@ fn diff_text(a: &El, b: &El, secure: bool, flow: Option<Flow>, path: &str) -> Op
     if SharedBox::ptr_eq(ta, tb) && a.cold.input.is_none() && b.cold.input.is_none() {
         return None;
     }
+    // Cold path: align a memo-sealed text whose pending isolates were eagerly folded at
+    // `Built::new` time against a fresh unsealed `El` carrying those same pending isolates.
+    let can_norm = a.cold.input.is_none() && b.cold.input.is_none();
+    let norm_b = (can_norm
+        && ta.flags.has_sealed_isolates()
+        && ta.cold.get().is_none_or(|c| c.isolates_slice().is_empty())
+        && tb.can_seal_isolates())
+    .then(|| tb.clone_with_isolates(None))
+    .flatten();
+    let norm_a = (can_norm
+        && norm_b.is_none()
+        && tb.flags.has_sealed_isolates()
+        && tb.cold.get().is_none_or(|c| c.isolates_slice().is_empty())
+        && ta.can_seal_isolates())
+    .then(|| ta.clone_with_isolates(None))
+    .flatten();
+    let (ta, tb): (&TextSpec, &TextSpec) =
+        (norm_a.as_ref().unwrap_or(ta), norm_b.as_ref().unwrap_or(tb));
     let same_live = match (&ta.cold.live, &tb.cold.live) {
         (None, None) => false,
         (Some(la), Some(lb)) => {
@@ -342,7 +360,8 @@ fn diff_text(a: &El, b: &El, secure: bool, flow: Option<Flow>, path: &str) -> Op
         return Some(diff(path, "text spans", None));
     }
     let ignored_text_flags = TextFlags::SHAPE_KEYED | TextFlags::INPUT_PLAIN_CONTENT;
-    let (mut tfa, mut tfb) = (ta.flags, tb.flags);
+    let (mut tfa, mut tfb) =
+        (ta.flags.without_sealed_isolates(), tb.flags.without_sealed_isolates());
     tfa.set(ignored_text_flags, false);
     tfb.set(ignored_text_flags, false);
     if let Some(f) = flow
@@ -395,6 +414,7 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
         || a.secure_concealed != b.secure_concealed
         || a.no_drag_selection != b.no_drag_selection
         || a.lang != b.lang
+        || a.isolates_slice() != b.isolates_slice()
     {
         return false;
     }
@@ -446,7 +466,6 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
         && ra.line_fills == rb.line_fills
         && ra.soft_breaks == rb.soft_breaks
         && ra.pills.len() == rb.pills.len()
-        && ra.isolates == rb.isolates
         && ra.pill_colors == rb.pill_colors
         && ra.rich_style == rb.rich_style
         && ra.text_stroke == rb.text_stroke
@@ -719,5 +738,87 @@ mod tests {
             diff_el(&inp_a, &col().dir(Direction::Ltr).child(inp_b_leaf)).map(|d| d.kind),
             Some("text options"),
         );
+    }
+
+    #[test]
+    fn diff_el_accepts_sealed_isolates_and_rejects_real_changes() {
+        use crate::el::rich;
+        use crate::memo::{MemoVerifyMode, clear_verify_mode, set_verify_mode};
+        use crate::text::Span;
+
+        let build = || {
+            col().dir(Direction::Ltr).child(
+                rich("run npm now", vec![Span::new(4, 7).bold()])
+                    .isolate(4..7, Direction::Ltr)
+                    .key("cmd"),
+            )
+        };
+        let (built, _) = Built::new(build(), 1.0, false, None);
+        let reused = built.placeholder(Some(Rc::from("iso")));
+        let leaf = built.children.children[0].text.as_deref().unwrap();
+        assert!(leaf.flags.has_sealed_isolates());
+        assert!(leaf.cold.get().unwrap().isolates.is_none());
+
+        set_verify_mode(MemoVerifyMode::STRICT);
+        super::super::verify_memo_hit(
+            &reused,
+            &built,
+            "iso",
+            true,
+            std::panic::Location::caller(),
+            &mut || build(),
+        );
+        clear_verify_mode();
+        assert_eq!(diff_el(&reused, &build().key("iso")), None);
+
+        // Changed isolate range, direction, removal, addition, content, and span are rejected.
+        let wrong_range = col().dir(Direction::Ltr).child(
+            rich("run npm now", vec![Span::new(4, 7).bold()])
+                .isolate(0..3, Direction::Ltr)
+                .key("cmd"),
+        );
+        assert!(diff_el(&reused, &wrong_range.key("iso")).is_some());
+        let wrong_dir = col().dir(Direction::Ltr).child(
+            rich("run npm now", vec![Span::new(4, 7).bold()])
+                .isolate(4..7, Direction::Rtl)
+                .key("cmd"),
+        );
+        assert!(diff_el(&reused, &wrong_dir.key("iso")).is_some());
+        let removed = col().dir(Direction::Ltr).child(
+            rich("run npm now", vec![Span::new(4, 7).bold()]).key("cmd"),
+        );
+        assert!(diff_el(&reused, &removed.key("iso")).is_some());
+        let wrong_text = col().dir(Direction::Ltr).child(
+            rich("run npx now", vec![Span::new(4, 7).bold()])
+                .isolate(4..7, Direction::Ltr)
+                .key("cmd"),
+        );
+        assert!(diff_el(&reused, &wrong_text.key("iso")).is_some());
+        let wrong_span = col().dir(Direction::Ltr).child(
+            rich("run npm now", vec![Span::new(0, 3).bold()])
+                .isolate(4..7, Direction::Ltr)
+                .key("cmd"),
+        );
+        assert!(diff_el(&reused, &wrong_span.key("iso")).is_some());
+
+        // Plain sealed text rejects an added isolate, and literal unsealed marks are not equated.
+        let (plain_built, _) = Built::new(text("run npm now"), 1.0, false, None);
+        assert!(diff_el(&plain_built.placeholder(None), &text("run npm now").isolate(4..7, Direction::Ltr)).is_some());
+        let literal = text("run \u{2066}npm\u{2069} now").uncopied(4..7).uncopied(10..13);
+        assert!(diff_el(&literal, &text("run npm now").isolate(4..7, Direction::Ltr)).is_some());
+
+        // Unsealed isolate inside `.secure()` matches itself and rejects direction drift.
+        let sec_fresh = || col().secure().child(text("run npm now").isolate(4..7, Direction::Ltr));
+        let (sec_built, _) = Built::new(sec_fresh(), 1.0, false, None);
+        assert_eq!(diff_el(&sec_built.placeholder(None), &sec_fresh()), None);
+        assert!(diff_el(
+            &sec_built.placeholder(None),
+            &col().secure().child(text("run npm now").isolate(4..7, Direction::Rtl)),
+        ).is_some());
+
+        // Nested memo sealed outside `.secure()` matches fresh unsealed isolate inside `.secure()`.
+        let (inner_built, _) = Built::new(text("run npm now").isolate(4..7, Direction::Ltr), 1.0, false, None);
+        let wrapped = col().secure().child(inner_built.placeholder(None));
+        assert_eq!(diff_el(&wrapped, &sec_fresh()), None);
     }
 }
