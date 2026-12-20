@@ -860,6 +860,12 @@ fn shaped_paragraph_keeps_rare_none_on_plain_ascii_and_tracks_heap_bytes() {
     );
     assert!(var_plain.rare.is_none(), "variable-font plain ASCII label must leave rare as None");
 
+    let mut b_l1 = ShapedParagraphBuilder::new(0, BidiLevel::new(0), true);
+    b_l1.l1_resettable_clusters.push(0);
+    let l1_only = b_l1.finish(&[]);
+    assert!(l1_only.rare.is_none(), "l1_resettable_clusters alone stays inline without ShapedRare");
+    assert_eq!(l1_only.l1_resettable_clusters(), &[0]);
+
     let mut b = ShapedParagraphBuilder::new(0, BidiLevel::new(0), true);
     b.l1_resettable_clusters.reserve_exact(4);
     b.l1_resettable_clusters.push(0);
@@ -868,11 +874,11 @@ fn shaped_paragraph_keeps_rare_none_on_plain_ascii_and_tracks_heap_bytes() {
     let rare_shaped = b.finish(&[]);
     let rare_ref = rare_shaped.rare.as_deref().expect("non-empty rare tables must allocate Box");
     let rare_ptr = std::ptr::from_ref(rare_ref);
-    let l1_cap = rare_ref.l1_resettable_clusters.capacity();
-    let expected_rare_bytes = std::mem::size_of::<ShapedRare>()
+    let l1_cap = rare_shaped.l1_resettable_clusters.capacity();
+    let expected_extra_bytes = std::mem::size_of::<ShapedRare>()
         + l1_cap * std::mem::size_of::<u32>()
         + rare_ref.ligature_advances.capacity() * std::mem::size_of::<(u32, f32)>();
-    assert_eq!(rare_shaped.heap_bytes(), std::mem::size_of::<ShapedParagraph>() + expected_rare_bytes);
+    assert_eq!(rare_shaped.heap_bytes(), std::mem::size_of::<ShapedParagraph>() + expected_extra_bytes);
     assert_eq!(rare_shaped.l1_resettable_clusters(), &[0]);
     assert_eq!(rare_shaped.ligature_advances(), &[(0, 12.5)]);
     let arc_ptr = Arc::as_ptr(&rare_shaped);
@@ -881,13 +887,14 @@ fn shaped_paragraph_keeps_rare_none_on_plain_ascii_and_tracks_heap_bytes() {
         ShapedParagraphBuilder::from_recycled(0, BidiLevel::new(0), true, Some(rare_shaped));
     assert_eq!(b2.l1_resettable_clusters.capacity(), l1_cap);
     b2.l1_resettable_clusters.push(1);
+    b2.ligature_advances.push((1, 8.0));
     let mut reused_rare =
         b2.finish_with_graphemes_into("", &[], &[], rec_arc, rec_boxes, rec_items);
     assert_eq!(Arc::as_ptr(&reused_rare), arc_ptr);
     let reused_ref = reused_rare.rare.as_deref().expect("rare -> rare recycle must stay Some");
     assert_eq!(std::ptr::from_ref(reused_ref), rare_ptr);
     assert_eq!(reused_rare.l1_resettable_clusters(), &[1]);
-    assert!(reused_rare.ligature_advances().is_empty());
+    assert_eq!(reused_rare.ligature_advances(), &[(1, 8.0)]);
 
     let bytes_before_clear = reused_rare.heap_bytes();
     Arc::get_mut(&mut reused_rare).expect("unique Arc").clear();
@@ -900,7 +907,10 @@ fn shaped_paragraph_keeps_rare_none_on_plain_ascii_and_tracks_heap_bytes() {
         b3.finish_with_graphemes_into("", &[], &[], rec_arc3, rec_boxes3, rec_items3);
     assert_eq!(Arc::as_ptr(&reused_plain), arc_ptr);
     assert!(reused_plain.rare.is_none());
-    assert_eq!(reused_plain.heap_bytes(), std::mem::size_of::<ShapedParagraph>());
+    assert_eq!(
+        reused_plain.heap_bytes(),
+        std::mem::size_of::<ShapedParagraph>() + l1_cap * std::mem::size_of::<u32>(),
+    );
 }
 
 #[test]

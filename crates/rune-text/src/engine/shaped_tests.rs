@@ -104,7 +104,7 @@ fn expected_shaped_heap_bytes(s: &ShapedParagraph) -> usize {
             + vec_heap_bytes(&r.large_cluster_byte_lens)
             + vec_heap_bytes(&r.large_cluster_glyph_lens)
             + vec_heap_bytes(&r.large_run_coords)
-            + vec_heap_bytes(&r.l1_resettable_clusters)
+            + vec_heap_bytes(&r.logical_items)
     });
     size_of::<ShapedParagraph>()
         + vec_heap_bytes(&s.runs)
@@ -120,19 +120,18 @@ fn expected_shaped_heap_bytes(s: &ShapedParagraph) -> usize {
         + vec_heap_bytes(&s.para_base_levels)
         + vec_heap_bytes(&s.isolate_events)
         + vec_heap_bytes(&s.inline_boxes)
-        + vec_heap_bytes(&s.logical_items)
+        + vec_heap_bytes(&s.l1_resettable_clusters)
         + rare_bytes
 }
 
 fn expected_broken_heap_bytes(b: &BrokenParagraph) -> usize {
     size_of::<BrokenParagraph>()
         + b.lines.capacity() * size_of::<LineRecord>()
-        + b.line_byte_ranges.capacity() * size_of::<(u32, u32)>()
         + b.items.capacity() * size_of::<VisualItem>()
         + b.glyph_slices.capacity() * size_of::<GlyphSliceRecord>()
         + b.line_extras.capacity() * size_of::<LineExtra>()
         + b.large_line_item_lens.capacity() * size_of::<(u32, u32)>()
-        + b.inline_glyphs.borrow().heap_bytes()
+        + b.inline_glyphs.borrow().as_deref().map_or(0, |g| g.heap_bytes())
 }
 
 #[test]
@@ -155,19 +154,16 @@ fn fresh_multi_run_shaped_paragraph_presizes_and_recycled_keeps_headroom() {
         multi.run_style_indices.capacity(),
         multi.run_style_indices.len()
     );
-    assert_eq!(multi.logical_items.capacity(), multi.logical_items.len());
+    assert!(multi.logical_items().is_empty());
+    assert_eq!(multi.logical_item_count(), multi.runs.len());
+    assert!(multi.rare.is_none(), "inline-code multi-run para with no boxes must stay rare == None");
+    assert_eq!((multi.faces.len(), multi.faces.capacity()), (3, 3));
+    assert_eq!((multi.font_metrics.len(), multi.font_metrics.capacity()), (3, 3));
     assert_eq!(multi.inline_boxes.capacity(), 0);
     assert!(multi.cluster_style_indices().is_empty());
-    assert_eq!(
-        multi
-            .rare
-            .as_deref()
-            .map_or(0, |r| r.cluster_style_indices.capacity()),
-        0,
-    );
     assert_eq!(multi.heap_bytes(), expected_shaped_heap_bytes(&multi));
 
-    // 2. Fresh single-style ASCII paragraph: faces/font_metrics/runs/logical_items all cap == 1.
+    // 2. Fresh single-style ASCII paragraph: faces/font_metrics/runs all cap == 1; logical_items elided.
     let plain_text = "Plain single-run paragraph of 48 characters here";
     let single = shape_fresh(&mut scratch, &col, plain_text, &plain, &[], &[]);
     assert_eq!(single.clusters.len(), plain_text.len());
@@ -180,10 +176,8 @@ fn fresh_multi_run_shaped_paragraph_presizes_and_recycled_keeps_headroom() {
         ),
         (1, 1)
     );
-    assert_eq!(
-        (single.logical_items.len(), single.logical_items.capacity()),
-        (1, 1)
-    );
+    assert!(single.logical_items().is_empty());
+    assert_eq!(single.logical_item_count(), 1);
     assert_eq!((single.faces.len(), single.faces.capacity()), (1, 1));
     assert_eq!(
         (single.font_metrics.len(), single.font_metrics.capacity()),
@@ -240,60 +234,49 @@ fn fresh_multi_run_shaped_paragraph_presizes_and_recycled_keeps_headroom() {
     assert_eq!(empty.run_style_indices.capacity(), 0);
     assert_eq!(empty.faces.capacity(), 0);
     assert_eq!(empty.font_metrics.capacity(), 0);
-    assert_eq!(empty.logical_items.capacity(), 0);
+    assert!(empty.logical_items().is_empty());
+    assert_eq!(empty.logical_item_count(), 0);
     assert_eq!(empty.inline_boxes.capacity(), 0);
     assert!(empty.rare.is_none());
     assert_eq!(empty.heap_bytes(), expected_shaped_heap_bytes(&empty));
 
-    // 7. Inline boxes reserve exact capacity on fresh paragraphs.
+    // 7. Inline boxes reserve exact capacity on fresh paragraphs (stored in ShapedRare).
     let boxes = [
         InlineBox::new(1, 10, 16.0, 12.0),
         InlineBox::new(2, 14, 16.0, 12.0),
     ];
     let with_boxes = shape_fresh(&mut scratch, &col, &text, &plain, &overrides, &boxes);
-    assert_eq!(
-        (
-            with_boxes.inline_boxes.len(),
-            with_boxes.inline_boxes.capacity()
-        ),
-        (2, 2)
-    );
-    assert_eq!(with_boxes.logical_items.len(), with_boxes.runs.len() + 2);
-    assert_eq!(
-        with_boxes.logical_items.capacity(),
-        with_boxes.logical_items.len()
-    );
+    assert_eq!((with_boxes.inline_boxes.len(), with_boxes.inline_boxes.capacity()), (2, 2));
+    let wb_rare = with_boxes.rare.as_deref().expect("inline boxes populate ShapedRare");
+    assert_eq!(wb_rare.logical_items.len(), with_boxes.runs.len() + 2);
+    assert_eq!(wb_rare.logical_items.capacity(), wb_rare.logical_items.len());
     assert_eq!(with_boxes.runs.capacity(), with_boxes.runs.len());
-    assert_eq!(
-        with_boxes.heap_bytes(),
-        expected_shaped_heap_bytes(&with_boxes)
-    );
+    assert_eq!(with_boxes.heap_bytes(), expected_shaped_heap_bytes(&with_boxes));
 
-    // 8. Recycled unique Arc retains all prior larger capacities (including boxes & logical_items).
+    // 8. Recycled unique Arc keeps prior inline & rare capacities (rare -> rare, then rare -> plain).
     let big_ptr = Arc::as_ptr(&with_boxes);
     let big_clusters_cap = with_boxes.clusters.capacity();
     let big_runs_cap = with_boxes.runs.capacity();
     let big_run_styles_cap = with_boxes.run_style_indices.capacity();
-    let big_logical_cap = with_boxes.logical_items.capacity();
+    let big_logical_cap = wb_rare.logical_items.capacity();
     let big_boxes_cap = with_boxes.inline_boxes.capacity();
+    let one_box = [InlineBox::new(9, 1, 8.0, 8.0)];
+    let reused_box = scratch.shape_paragraph_with_recycled(
+        "hi", &plain, &[], &one_box, &[], BaseDirection::Ltr,
+        AnalysisMode::default(), LineBreakConfig::default(), true, &col, Some(with_boxes),
+    );
+    assert_eq!(Arc::as_ptr(&reused_box), big_ptr);
+    assert_eq!(reused_box.rare.as_deref().unwrap().logical_items.capacity(), big_logical_cap);
     let reused = scratch.shape_paragraph_with_recycled(
-        "hi",
-        &plain,
-        &[],
-        &[],
-        &[],
-        BaseDirection::Ltr,
-        AnalysisMode::default(),
-        LineBreakConfig::default(),
-        true,
-        &col,
-        Some(with_boxes),
+        "hi", &plain, &[], &[], &[], BaseDirection::Ltr,
+        AnalysisMode::default(), LineBreakConfig::default(), true, &col, Some(reused_box),
     );
     assert_eq!(Arc::as_ptr(&reused), big_ptr);
     assert_eq!(reused.clusters.capacity(), big_clusters_cap);
     assert_eq!(reused.runs.capacity(), big_runs_cap);
     assert_eq!(reused.run_style_indices.capacity(), big_run_styles_cap);
-    assert_eq!(reused.logical_items.capacity(), big_logical_cap);
+    assert!(reused.rare.is_none());
+    assert_eq!(reused.logical_item_count(), 1);
     assert_eq!(reused.inline_boxes.capacity(), big_boxes_cap);
     assert_eq!(reused.heap_bytes(), expected_shaped_heap_bytes(&reused));
 
@@ -349,7 +332,8 @@ fn fresh_multi_run_shaped_paragraph_presizes_and_recycled_keeps_headroom() {
     assert!(!Arc::ptr_eq(&shared_fallback, &reused));
     assert_eq!(shared_fallback.clusters.capacity(), 2);
     assert_eq!(shared_fallback.runs.capacity(), 1);
-    assert_eq!(shared_fallback.logical_items.capacity(), 1);
+    assert!(shared_fallback.logical_items().is_empty());
+    assert_eq!(shared_fallback.logical_item_count(), 1);
     assert_eq!(shared_fallback.inline_boxes.capacity(), 0);
 }
 
@@ -363,13 +347,7 @@ fn fresh_broken_paragraph_presizes_keeps_extras_lazy_and_tracks_heap_bytes() {
     // 1. Empty shaped paragraph: 1 exact line record, zero-capacity item/slice/extra vecs.
     let empty_bp = scratch.break_paragraph(ShapedParagraph::empty(), &unbounded);
     assert_eq!((empty_bp.lines.len(), empty_bp.lines.capacity()), (1, 1));
-    assert_eq!(
-        (
-            empty_bp.line_byte_ranges.len(),
-            empty_bp.line_byte_ranges.capacity()
-        ),
-        (1, 1)
-    );
+    assert_eq!((empty_bp.lines[0].byte_start, empty_bp.lines[0].byte_end), (0, 0));
     assert_eq!(empty_bp.items.capacity(), 0);
     assert_eq!(empty_bp.glyph_slices.capacity(), 0);
     assert_eq!(empty_bp.line_extras.capacity(), 0);
@@ -379,13 +357,7 @@ fn fresh_broken_paragraph_presizes_keeps_extras_lazy_and_tracks_heap_bytes() {
     let word = shape_fresh(&mut scratch, &col, "Status", &plain, &[], &[]);
     let word_bp = scratch.break_paragraph(Arc::clone(&word), &unbounded);
     assert_eq!((word_bp.lines.len(), word_bp.lines.capacity()), (1, 1));
-    assert_eq!(
-        (
-            word_bp.line_byte_ranges.len(),
-            word_bp.line_byte_ranges.capacity()
-        ),
-        (1, 1)
-    );
+    assert_eq!((word_bp.lines[0].byte_start, word_bp.lines[0].byte_end), (0, 6));
     assert_eq!((word_bp.items.len(), word_bp.items.capacity()), (1, 1));
     assert_eq!(
         (word_bp.glyph_slices.len(), word_bp.glyph_slices.capacity()),
@@ -410,7 +382,7 @@ fn fresh_broken_paragraph_presizes_keeps_extras_lazy_and_tracks_heap_bytes() {
     let prose = shape_fresh(&mut scratch, &col, &prose_text, &plain, &overrides, &[]);
     let prose_bp = scratch.break_paragraph(Arc::clone(&prose), &unbounded);
     assert_eq!((prose_bp.lines.len(), prose_bp.lines.capacity()), (1, 1));
-    assert_eq!(prose_bp.items.len(), prose.logical_items.len());
+    assert_eq!(prose_bp.items.len(), prose.logical_item_count());
     assert_eq!(prose_bp.items.capacity(), prose_bp.items.len());
     assert_eq!(prose_bp.glyph_slices.len(), prose.runs.len());
     assert_eq!(
@@ -473,7 +445,6 @@ fn fresh_broken_paragraph_presizes_keeps_extras_lazy_and_tracks_heap_bytes() {
     assert!(!reused.line_extras.is_empty());
     let caps = (
         reused.lines.capacity(),
-        reused.line_byte_ranges.capacity(),
         reused.items.capacity(),
         reused.glyph_slices.capacity(),
         reused.line_extras.capacity(),
@@ -485,7 +456,6 @@ fn fresh_broken_paragraph_presizes_keeps_extras_lazy_and_tracks_heap_bytes() {
     assert_eq!(
         (
             reused.lines.capacity(),
-            reused.line_byte_ranges.capacity(),
             reused.items.capacity(),
             reused.glyph_slices.capacity(),
             reused.line_extras.capacity(),
@@ -695,7 +665,6 @@ fn multi_span_paragraph_single_span_runs_match_slow_breaker() {
         let got = scratch.break_paragraph(Arc::clone(&fast_shaped), &params);
         let exp = scratch.break_paragraph(Arc::clone(&slow_shaped), &params);
         assert_eq!(got.lines, exp.lines, "max_width={max_width:?}: lines");
-        assert_eq!(got.line_byte_ranges, exp.line_byte_ranges, "max_width={max_width:?}: ranges");
         assert_eq!(got.items, exp.items, "max_width={max_width:?}: items");
         assert_eq!(got.glyph_slices, exp.glyph_slices, "max_width={max_width:?}: slices");
     }
@@ -795,9 +764,9 @@ fn fresh_inline_code_paragraph_has_exact_l1_isolate_and_run_capacities() {
             assert_eq!(shaped.run_style_indices.capacity(), shaped.run_style_indices.len(), "{label} run_style cap");
             assert_eq!(shaped.isolate_events.len(), expect_iso, "{label} iso len");
             assert_eq!(shaped.isolate_events.capacity(), expect_iso, "{label} iso cap");
-            let rare = shaped.rare.as_deref().expect("expected ShapedRare for L1 entries");
-            assert_eq!(rare.l1_resettable_clusters.len(), expect_l1, "{label} l1 len");
-            assert_eq!(rare.l1_resettable_clusters.capacity(), expect_l1, "{label} l1 cap");
+            assert!(shaped.rare.is_none(), "{label} L1 entries stay inline without ShapedRare");
+            assert_eq!(shaped.l1_resettable_clusters.len(), expect_l1, "{label} l1 len");
+            assert_eq!(shaped.l1_resettable_clusters.capacity(), expect_l1, "{label} l1 cap");
             assert_eq!(shaped.heap_bytes(), expected_shaped_heap_bytes(&shaped));
         }
     }
@@ -808,18 +777,19 @@ fn fresh_inline_code_paragraph_has_exact_l1_isolate_and_run_capacities() {
         let inner = Arc::get_mut(&mut big).expect("unique");
         inner.runs.reserve(32);
         inner.isolate_events.reserve(16);
-        inner.rare.as_mut().expect("rare").l1_resettable_clusters.reserve(16);
+        inner.l1_resettable_clusters.reserve(16);
     }
     let runs_cap = big.runs.capacity();
     let iso_cap = big.isolate_events.capacity();
-    let l1_cap = big.rare.as_deref().expect("rare").l1_resettable_clusters.capacity();
+    let l1_cap = big.l1_resettable_clusters.capacity();
     let reused = fast.shape_paragraph_with_recycled(
         "a\u{2066}b\u{2069}\u{200B}c", &plain, &[], &[], &[], BaseDirection::Ltr,
         AnalysisMode::default(), LineBreakConfig::default(), true, &col, Some(big),
     );
+    assert!(reused.rare.is_none());
     assert!(reused.runs.capacity() >= runs_cap);
     assert!(reused.isolate_events.capacity() >= iso_cap);
-    assert!(reused.rare.as_deref().expect("rare").l1_resettable_clusters.capacity() >= l1_cap);
+    assert!(reused.l1_resettable_clusters.capacity() >= l1_cap);
 
     // Multi-style alternating link + CRLF stays parity-matched under bulk style copy & CRLF path.
     for sample in ["alpha beta\ngamma delta", "alpha beta\r\ngamma delta", "a\u{202F}b\r\nc\u{202F}d"] {
@@ -916,4 +886,57 @@ fn lazy_cluster_style_indices_backfill_and_recycle() {
     );
     assert_eq!(regrown.cluster_style_indices(), [0, 0, 1, 1, 0, 0]);
     assert_eq!(regrown.heap_bytes(), expected_shaped_heap_bytes(&regrown));
+}
+
+#[test]
+fn swar_level_transitions_merged_line_ranges_and_need_box_parity() {
+    use super::super::{BidiLevel, LineHeight, LogicalItem, count_level_transitions};
+    // 1. SWAR level transition counter matches scalar windows(2) across lengths 0..=26 & 0->1 adjacency.
+    for len in 0..=26 {
+        let lvls: Vec<BidiLevel> = (0..len)
+            .map(|i| BidiLevel::new(match i % 7 { 0 | 1 => 0, 2 => 1, 3 | 4 => 2, 5 => 0, _ => 125 }))
+            .collect();
+        let expected = lvls.windows(2).filter(|w| w[0] != w[1]).count();
+        assert_eq!(count_level_transitions(&lvls), expected, "len={len}");
+    }
+    // 2. Merged LineRecord byte ranges match empty, single-line, multi-line, and CRLF paragraphs.
+    let (col, inter, mono) = make_collection();
+    let plain = SpanInput::plain(FamilyStack::from_slice(&[inter]), 14.0);
+    let mut scratch = EngineScratch::new();
+    let ranges = |bp: &BrokenParagraph| -> Vec<(u32, u32)> {
+        bp.lines.iter().map(|l| (l.byte_start, l.byte_end)).collect()
+    };
+    for (txt, exp) in [
+        ("", vec![(0, 0)]),
+        ("hello", vec![(0, 5)]),
+        ("a\nb\nc", vec![(0, 2), (2, 4), (4, 5)]),
+        ("ab\r\ncd\r\n", vec![(0, 4), (4, 8), (8, 8)]),
+    ] {
+        let s = shape_fresh(&mut scratch, &col, txt, &plain, &[], &[]);
+        let bp = scratch.break_paragraph(s, &BreakParams::default());
+        assert_eq!(ranges(&bp), exp, "txt={txt:?}");
+        for (i, &(bs, be)) in exp.iter().enumerate() {
+            assert_eq!(bp.get(i).unwrap().text_range(), bs as usize..be as usize);
+        }
+    }
+    // 3. need_box peel keeps taller-span line height off the prior line when wrapping before a new run,
+    //    and non-empty inline_boxes preserves logical_items ordering & parity with slow breaker.
+    let mut tall = SpanInput::plain(FamilyStack::from_slice(&[mono]), 28.0);
+    tall.line_height = LineHeight::Absolute(40.0);
+    let mut txt = String::from("hello ");
+    let mut ovs = Vec::new();
+    push_span(&mut txt, &mut ovs, "world", tall);
+    let boxes = [InlineBox::new(1, 0, 12.0, 12.0), InlineBox::new(2, txt.len(), 12.0, 12.0)];
+    let fast_s = shape_fresh(&mut scratch, &col, &txt, &plain, &ovs, &boxes);
+    assert!(matches!(fast_s.logical_item(0), LogicalItem::InlineBox(0)));
+    assert_eq!(fast_s.logical_item_count(), fast_s.logical_items().len());
+    let mut slow_s = shape_fresh(&mut scratch, &col, &txt, &plain, &ovs, &boxes);
+    for r in &mut Arc::get_mut(&mut slow_s).unwrap().runs { r.flags |= super::RUN_FLAG_HAS_MULTI_SPAN; }
+    for mw in [None, Some(50.0), Some(80.0), Some(140.0), Some(f32::NAN)] {
+        let p = BreakParams { max_width: mw, ..BreakParams::default() };
+        let g = scratch.break_paragraph(Arc::clone(&fast_s), &p);
+        let e = scratch.break_paragraph(Arc::clone(&slow_s), &p);
+        assert_eq!(g.lines, e.lines, "mw={mw:?}");
+        assert_eq!(g.items, e.items, "mw={mw:?}");
+    }
 }

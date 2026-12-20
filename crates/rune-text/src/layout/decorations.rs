@@ -989,7 +989,7 @@ mod deco_index_tests {
             para_base_levels: Vec::new(),
             isolate_events: Vec::new(),
             inline_boxes: Vec::new(),
-            logical_items: Vec::new(),
+            l1_resettable_clusters: Vec::new(),
             rare: None,
         };
         let mut layout = BrokenParagraph::default();
@@ -1003,8 +1003,7 @@ mod deco_index_tests {
             VisualItem::text_run(0.0, 16.0, 0, 0, rtl),
             VisualItem::text_run(16.0, 8.0, 1, 0, rtl),
         ];
-        layout.lines = vec![LineRecord::new(0, 2, BreakReason::None, 0.0, 12.0, 16.0, 24.0)];
-        layout.line_byte_ranges = vec![(0, 6)];
+        layout.lines = vec![LineRecord::new(0, 2, BreakReason::None, 0.0, 12.0, 16.0, 24.0).with_byte_range(0, 6)];
         layout.width = 24.0;
         layout.full_width = 24.0;
         layout.height = 16.0;

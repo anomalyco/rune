@@ -183,7 +183,7 @@ fn assert_layout_0ulp(label: &str, a: &BrokenParagraph, b: &BrokenParagraph, tex
     assert_eq!(a.width().to_bits(), b.width().to_bits(), "{label}: width");
     assert_eq!(a.full_width().to_bits(), b.full_width().to_bits(), "{label}: full_width");
     assert_eq!(a.height().to_bits(), b.height().to_bits(), "{label}: height");
-    assert_eq!(a.line_byte_ranges, b.line_byte_ranges, "{label}: line_byte_ranges");
+    assert_eq!(a.lines.iter().map(|l| (l.byte_start, l.byte_end)).collect::<Vec<_>>(), b.lines.iter().map(|l| (l.byte_start, l.byte_end)).collect::<Vec<_>>(), "{label}: line_byte_ranges");
     assert_eq!(a.shaped.runs.len(), b.shaped.runs.len(), "{label}: shaped.runs.len");
     for (ri, (ra, rb)) in a.shaped.runs.iter().zip(b.shaped.runs.iter()).enumerate() {
         assert_eq!(ra.advance.to_bits(), rb.advance.to_bits(), "{label}: shaped.runs[{ri}].advance");
@@ -461,8 +461,7 @@ fn scaling_2k_vs_32k_bounded_work_and_warm_mask_preservation() {
                 0,
             )
             .unwrap();
-            for s in &l0.inline_glyphs.borrow().glyph_masks { s.set(mask); }
-            l0.mask_stamp.set(stamp);
+            if let Some(g0) = l0.inline_glyphs.borrow().as_deref() { for s in &g0.glyph_masks { s.set(mask); } g0.mask_stamp.set(stamp); }
         }
         ts.end_commit();
 
@@ -484,8 +483,8 @@ fn scaling_2k_vs_32k_bounded_work_and_warm_mask_preservation() {
         assert!(d_harf <= 1_024, "len={target_len}: harf_bytes={d_harf} > 1024");
         assert!(last_rebuilt_lines() <= 6, "len={target_len}: rebuilt_lines={} > 6", last_rebuilt_lines());
         if l0.has_inline_glyphs() && l1.has_inline_glyphs() {
-            assert_eq!(l1.mask_stamp.get(), stamp);
-            let g1 = l1.inline_glyphs.borrow();
+            let g1 = l1.inline_glyphs.borrow(); let g1 = g1.as_deref().unwrap();
+            assert_eq!(g1.mask_stamp.get(), stamp);
             let pre_end = g1.line_glyph_ranges[0].1 as usize;
             let suf_start = g1.line_glyph_ranges.last().unwrap().0 as usize;
             assert!(g1.glyph_masks[..pre_end].iter().all(|m| m.get().state() == MASK_PLACED));

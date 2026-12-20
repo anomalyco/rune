@@ -188,10 +188,8 @@ fn reconstruct_pre_l1_items(broken: &BrokenParagraph, line_idx: usize) -> Vec<Pe
         if vi.is_inline_box() {
             let box_idx = vi.index;
             let sb = shaped.inline_boxes[box_idx as usize];
-            let pos = shaped
-                .logical_items
-                .iter()
-                .position(|&li| matches!(li, LogicalItem::InlineBox(bi) if bi == box_idx))
+            let pos = (0..shaped.logical_item_count())
+                .position(|i| matches!(shaped.logical_item(i), LogicalItem::InlineBox(bi) if bi == box_idx))
                 .expect("inline box present in logical_items");
             tagged.push((
                 pos,
@@ -206,10 +204,8 @@ fn reconstruct_pre_l1_items(broken: &BrokenParagraph, line_idx: usize) -> Vec<Pe
         } else {
             let sl = broken.glyph_slices[vi.index as usize];
             let run = &shaped.runs[sl.run_index as usize];
-            let pos = shaped
-                .logical_items
-                .iter()
-                .position(|&li| matches!(li, LogicalItem::TextRun(ri) if ri == sl.run_index))
+            let pos = (0..shaped.logical_item_count())
+                .position(|i| matches!(shaped.logical_item(i), LogicalItem::TextRun(ri) if ri == sl.run_index))
                 .expect("text run present in logical_items");
             tagged.push((
                 pos,
@@ -253,7 +249,7 @@ fn assert_broken_matches_oracle(case: &str, broken: &BrokenParagraph) {
     let mut cursor = IsolateCursor::default();
     for li in 0..broken.line_count() {
         let pre = reconstruct_pre_l1_items(broken, li);
-        let para_level = shaped.paragraph_level_at_byte(broken.line_byte_ranges[li].0);
+        let para_level = shaped.paragraph_level_at_byte(broken.lines[li].byte_start);
         let is_wrapped =
             matches!(broken.lines[li].break_reason(), BreakReason::Regular | BreakReason::Emergency);
 
@@ -554,9 +550,14 @@ fn synthetic_shaped(
         para_base_levels: Vec::new(),
         isolate_events: Vec::new(),
         inline_boxes,
-        logical_items,
-        rare: ShapedRare { cluster_style_indices, ligature_advances, ..ShapedRare::default() }
-            .into_non_empty_box(),
+        l1_resettable_clusters: Vec::new(),
+        rare: ShapedRare {
+            cluster_style_indices,
+            ligature_advances,
+            logical_items,
+            ..ShapedRare::default()
+        }
+        .into_non_empty_box(),
     };
     let advs: Vec<f32> = shaped
         .runs
@@ -885,7 +886,6 @@ fn uniform_multi_span_explicit_reuse_and_ltr_l1_isolate_cursor_parity() {
         fast_bp.rebreak_into(Arc::clone(&uniform), &params, &mut scratch);
         slow_bp.rebreak_into(Arc::clone(&forced_slow), &params, &mut scratch);
         assert_eq!(fast_bp.lines, slow_bp.lines, "max_width={max_width:?}: lines");
-        assert_eq!(fast_bp.line_byte_ranges, slow_bp.line_byte_ranges, "max_width={max_width:?}: ranges");
         assert_eq!(fast_bp.items, slow_bp.items, "max_width={max_width:?}: items");
         assert_eq!(fast_bp.glyph_slices, slow_bp.glyph_slices, "max_width={max_width:?}: slices");
         assert_eq!(fast_bp.line_extras, slow_bp.line_extras, "max_width={max_width:?}: extras");

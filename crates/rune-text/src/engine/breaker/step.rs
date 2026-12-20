@@ -103,8 +103,8 @@ impl KeepPrevCursor {
     fn scan(&mut self, shaped: &ShapedParagraph, item_idx: u32, cluster_idx: u32) -> bool {
         self.start = (item_idx, cluster_idx);
         let mut ii = item_idx as usize;
-        while ii < shaped.logical_items.len() {
-            match shaped.logical_items[ii] {
+        while ii < shaped.logical_item_count() {
+            match shaped.logical_item(ii) {
                 LogicalItem::InlineBox(bi) => {
                     let ib = shaped.inline_boxes[bi as usize].inline_box;
                     if ib.kind == InlineBoxKind::OutOfFlow
@@ -155,7 +155,7 @@ impl KeepPrevCursor {
                 }
             }
         }
-        self.end = (shaped.logical_items.len() as u32, 0);
+        self.end = (shaped.logical_item_count() as u32, 0);
         self.result = false;
         false
     }
@@ -172,8 +172,8 @@ fn next_break_at_index(
     box_byte: usize,
 ) -> (bool, bool, bool) {
     let mut ii = from_item as usize + 1;
-    while ii < shaped.logical_items.len() {
-        match shaped.logical_items[ii] {
+    while ii < shaped.logical_item_count() {
+        match shaped.logical_item(ii) {
             LogicalItem::InlineBox(nbi) => {
                 let nsb = shaped.inline_boxes[nbi as usize];
                 if nsb.inline_box.kind == InlineBoxKind::OutOfFlow
@@ -218,19 +218,19 @@ fn next_break_at_index(
 #[inline] #[allow(clippy::too_many_arguments)]
 pub(super) fn break_into_vecs<F: FnMut(usize, usize) -> LineConstraint>(
     shaped: &ShapedParagraph, params: &BreakParams<'_>, scratch: &mut BreakerScratch, lines: &mut Vec<LineRecord>,
-    line_byte_ranges: &mut Vec<(u32, u32)>, items: &mut Vec<VisualItem>, glyph_slices: &mut Vec<GlyphSliceRecord>,
+    items: &mut Vec<VisualItem>, glyph_slices: &mut Vec<GlyphSliceRecord>,
     line_extras: &mut Vec<LineExtra>, large_line_item_lens: &mut Vec<(u32, u32)>, out_width: &mut f32,
     out_full_width: &mut f32, out_height: &mut f64, mut constraint_for: Option<F>,
 ) {
     let cb = constraint_for.as_mut().map(|g| g as &mut dyn FnMut(usize, usize) -> LineConstraint);
-    break_into_vecs_dyn(shaped, params, scratch, lines, line_byte_ranges, items, glyph_slices,
+    break_into_vecs_dyn(shaped, params, scratch, lines, items, glyph_slices,
         line_extras, large_line_item_lens, out_width, out_full_width, out_height, cb);
 }
 
 #[inline(never)] #[allow(clippy::too_many_arguments)]
 fn break_into_vecs_dyn(
     shaped: &ShapedParagraph, params: &BreakParams<'_>, scratch: &mut BreakerScratch, lines: &mut Vec<LineRecord>,
-    line_byte_ranges: &mut Vec<(u32, u32)>, items: &mut Vec<VisualItem>, glyph_slices: &mut Vec<GlyphSliceRecord>,
+    items: &mut Vec<VisualItem>, glyph_slices: &mut Vec<GlyphSliceRecord>,
     line_extras: &mut Vec<LineExtra>, large_line_item_lens: &mut Vec<(u32, u32)>, out_width: &mut f32,
     out_full_width: &mut f32, out_height: &mut f64, mut constraint_for: Option<&mut dyn FnMut(usize, usize) -> LineConstraint>,
 ) {
@@ -249,25 +249,15 @@ fn break_into_vecs_dyn(
     });
 
     let mut sink = LineSink {
-        shaped,
-        lines,
-        line_byte_ranges,
-        items,
-        glyph_slices,
-        line_extras,
-        large_line_item_lens,
-        line_y: params.y_frac,
-        height_f64: 0.0,
-        gap_cursor: 0,
-        line_gaps: params.line_gaps,
-        isolate_cursor: align::IsolateCursor::default(),
-        overlay_cursor: 0,
+        shaped, lines, items, glyph_slices, line_extras, large_line_item_lens,
+        line_y: params.y_frac, height_f64: 0.0, gap_cursor: 0, line_gaps: params.line_gaps,
+        isolate_cursor: align::IsolateCursor::default(), overlay_cursor: 0,
     };
     let mut cur = BreakerCursor::default();
     cur.reset_for_line(shaped);
     let (mut start_item, mut start_cluster) = (0_u32, 0_u32);
     let (mut para_idx, mut line_in_para) = (0_usize, 0_usize);
-    let item_count = shaped.logical_items.len() as u32;
+    let item_count = shaped.logical_item_count() as u32;
     let is_empty_layout = shaped.text_len == 0 && shaped.inline_boxes.is_empty();
     let (mut soft_break, mut emerg_break) = (None::<BreakerCursor>, None::<BreakerCursor>);
     let mut keep_prev = KeepPrevCursor::new(shaped);
@@ -306,7 +296,7 @@ fn break_into_vecs_dyn(
     let mut line_chars = 0_u32;
 
     while cur.item_idx < item_count {
-        match shaped.logical_items[cur.item_idx as usize] {
+        match shaped.logical_item(cur.item_idx as usize) {
             LogicalItem::InlineBox(bi) => {
                 let sb = shaped.inline_boxes[bi as usize];
                 if sb.inline_box.kind == InlineBoxKind::OutOfFlow {
@@ -468,11 +458,22 @@ fn break_into_vecs_dyn(
                         while ci < run_end {
                             let c = clusters[ci];
                             debug_assert!(!c.is_ligature_cont());
-                            if (c.flags & CF_WS_OR_SOFT_WRAP) == 0 && !overflow_wrap && !need_box {
+                            if !overflow_wrap && (c.flags & CF_WS_OR_SOFT_WRAP) == 0 {
                                 let next_x = x + c.advance;
                                 if next_x <= avail || !has_break {
-                                    x = next_x; flags = (flags | BC_HAS_CONTENT) & !BC_NO_BREAK_AFTER;
-                                    prev_wrap = text_wrap; ci += 1; continue;
+                                    // Safe: `c` is non-WS/non-soft-wrap and fits, so no `soft_break` precedes it.
+                                    if need_box { cur.add_span_box(shaped, style_idx); cur.last_style_idx = style_idx; need_box = false; }
+                                    x = next_x; ci += 1;
+                                    if has_break {
+                                        while ci < run_end && (clusters[ci].flags & CF_WS_OR_SOFT_WRAP) == 0 {
+                                            let nx = x + clusters[ci].advance;
+                                            if nx <= avail { x = nx; ci += 1; } else { break; }
+                                        }
+                                    } else {
+                                        while ci < run_end && (clusters[ci].flags & CF_WS_OR_SOFT_WRAP) == 0 { x += clusters[ci].advance; ci += 1; }
+                                    }
+                                    flags = (flags | BC_HAS_CONTENT) & !BC_NO_BREAK_AFTER;
+                                    prev_wrap = text_wrap; continue;
                                 }
                             }
                             let ws = c.whitespace();
@@ -654,7 +655,7 @@ fn break_into_vecs_dyn(
     let mut align_opts = params.alignment_options;
     if fit_plan.is_some() { align_opts.last_line_alignment = Some(Alignment::Justify); }
     align::align_lines(
-        shaped, sink.lines, sink.line_byte_ranges, sink.line_extras,
+        shaped, sink.lines, sink.line_extras,
         params.max_width.unwrap_or(width), params.alignment, align_opts,
     );
     *out_width = width;
@@ -688,7 +689,7 @@ pub(super) fn break_range_until_converged(
     run_delta: isize,
 ) -> Option<IncrementalRangeResult> {
     let max_w = params.max_width?;
-    let item_count = shaped.logical_items.len() as u32;
+    let item_count = shaped.logical_item_count() as u32;
     let indent_for = |l_in_p: usize| if l_in_p == 0 { params.first_indent } else { params.hanging_indent };
 
     let mut cur = BreakerCursor::default();
@@ -702,7 +703,7 @@ pub(super) fn break_range_until_converged(
 
     let check_converged = |next_item: u32, next_cluster: u32, next_line_in_para: usize| -> Option<usize> {
         if next_line_in_para == 0 || next_item >= item_count { return None; }
-        let LogicalItem::TextRun(new_run) = shaped.logical_items[next_item as usize] else { return None; };
+        let LogicalItem::TextRun(new_run) = shaped.logical_item(next_item as usize) else { return None; };
         let run = &shaped.runs[new_run as usize];
         let next_ci = next_cluster.max(run.cluster_start) as usize;
         if next_ci >= shaped.clusters.len() { return None; }
@@ -710,9 +711,9 @@ pub(super) fn break_range_until_converged(
         if new_next_byte < diff_end_new_byte { return None; }
         let old_next_byte = usize::try_from(new_next_byte as isize - byte_delta).ok()?;
         if old_next_byte < diff_end_old_byte { return None; }
-        let old_tail_line = old.line_byte_ranges.partition_point(|&(s, _)| (s as usize) < old_next_byte);
+        let old_tail_line = old.lines.partition_point(|l| (l.byte_start as usize) < old_next_byte);
         if old_tail_line < 1 || old_tail_line >= old.lines.len()
-            || old.line_byte_ranges[old_tail_line].0 as usize != old_next_byte
+            || old.lines[old_tail_line].byte_start as usize != old_next_byte
             || old.lines[old_tail_line - 1].break_reason() == BreakReason::Explicit
         {
             return None;
@@ -734,7 +735,7 @@ pub(super) fn break_range_until_converged(
     };
 
     while cur.item_idx < item_count {
-        let LogicalItem::TextRun(ri) = shaped.logical_items[cur.item_idx as usize] else { return None; };
+        let LogicalItem::TextRun(ri) = shaped.logical_item(cur.item_idx as usize) else { return None; };
         let run = &shaped.runs[ri as usize];
         if cur.cluster_idx < run.cluster_start { cur.cluster_idx = run.cluster_start; }
         let mut broke = false;

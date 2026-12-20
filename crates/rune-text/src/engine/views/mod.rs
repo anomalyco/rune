@@ -182,11 +182,11 @@ impl BrokenParagraph {
         Some(LineView { broken: self, line_index: idx.min(self.lines.len() - 1) })
     }
 
-    /// True `O(log L)` line lookup for UTF-8 `byte_offset` via `line_byte_ranges` (zero item scans).
+    /// True `O(log L)` line lookup for UTF-8 `byte_offset` via `lines` (zero item scans).
     pub fn line_at_byte(&self, byte_offset: usize) -> Option<LineView<'_>> {
         if self.lines.is_empty() { return None; }
         let target = byte_offset as u32;
-        let idx = self.line_byte_ranges.partition_point(|&(_, end)| end <= target);
+        let idx = self.lines.partition_point(|l| l.byte_end <= target);
         Some(LineView { broken: self, line_index: idx.min(self.lines.len() - 1) })
     }
 
@@ -270,8 +270,8 @@ impl<'a> LineView<'a> {
 
     #[inline]
     pub fn text_range(self) -> Range<usize> {
-        let (s, e) = self.broken.line_byte_ranges[self.line_index];
-        s as usize..e as usize
+        let rec = self.broken.lines[self.line_index];
+        rec.byte_start as usize..rec.byte_end as usize
     }
 
     pub fn items(self) -> impl Iterator<Item = PositionedItem<'a>> + 'a {
