@@ -953,13 +953,22 @@ fn host_resumed_while_app_backgrounded_waits_for_foreground() {
     assert!(!s.active && s.visible && s.can_draw());
     assert_eq!(collect(&mut s, Event::BecomeActive), vec![Effect::SetActive(true)]);
 
-    // Pausing before WindowAttached (cold launch in background) suppresses initial visibility and link start.
+    // Pausing or backgrounding before attach/reattach keeps visible and active false for attach_layer.
     let mut cold = State::default();
     assert!(collect(&mut cold, Event::HostPaused).is_empty());
     let attached = collect(&mut cold, Event::WindowAttached { viewport: (393.0, 852.0), scale: 3.0, dark: true, safe_area: [0.0; 4] });
-    assert!(!attached.iter().any(|e| matches!(e, Effect::SetVisible(true) | Effect::StartDisplayLink)));
-    assert!(!cold.visible && !cold.can_draw());
+    assert!(!attached.iter().any(|e| matches!(e, Effect::SetVisible(_) | Effect::SetActive(_) | Effect::StartDisplayLink)));
+    assert!(!cold.visible && !cold.active && !cold.can_draw());
     assert_eq!(collect(&mut cold, Event::HostResumed), vec![Effect::SetVisible(true), Effect::SetActive(true), Effect::StartDisplayLink]);
+    let _ = collect(&mut cold, Event::HostPaused);
+    let _ = collect(&mut cold, Event::WindowDetached);
+    let reattached = collect(&mut cold, Event::WindowAttached { viewport: (393.0, 852.0), scale: 3.0, dark: true, safe_area: [0.0; 4] });
+    assert!(!reattached.iter().any(|e| matches!(e, Effect::SetVisible(_) | Effect::SetActive(_) | Effect::StartDisplayLink)));
+    assert!(!cold.visible && !cold.active && !cold.can_draw());
+    let mut bg_cold = State { foreground: false, ..State::default() };
+    let bg_attached = collect(&mut bg_cold, Event::WindowAttached { viewport: (393.0, 852.0), scale: 3.0, dark: true, safe_area: [0.0; 4] });
+    assert!(!bg_attached.iter().any(|e| matches!(e, Effect::SetVisible(_) | Effect::SetActive(_) | Effect::StartDisplayLink)));
+    assert!(!bg_cold.visible && !bg_cold.active && !bg_cold.can_draw());
 }
 
 #[test]

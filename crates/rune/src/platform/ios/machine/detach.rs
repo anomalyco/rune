@@ -170,6 +170,9 @@ pub(super) fn attach_surface(
         state.visible = true;
         effects.push(Effect::SetVisible(true));
         effects.push(Effect::SetActive(state.active));
+    } else {
+        state.visible = false;
+        state.active = false;
     }
     ensure_link_running(state, effects);
 }

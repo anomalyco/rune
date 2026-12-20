@@ -330,6 +330,8 @@ mod tests {
             _dark: bool,
             _safe_area: [f32; 4],
             _keyboard_inset: f32,
+            _visible: bool,
+            _active: bool,
             _wake: Waker,
         ) -> Result<(), String> {
             self.attach_calls.fetch_add(1, Ordering::SeqCst);

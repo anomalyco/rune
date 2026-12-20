@@ -451,6 +451,8 @@ unsafe fn run_event(
                             inner.state.dark,
                             inner.state.safe_area,
                             inner.state.keyboard_inset,
+                            inner.state.visible,
+                            inner.state.active,
                             wake,
                         )
                     } {
