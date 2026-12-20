@@ -4,10 +4,11 @@
 //! GPU-write or copy-source usages allocate as `MTLStorageMode::Shared` (CPU-zeroed on creation,
 //! updated in place via `replaceRegion` while idle, and staged through a blit while in flight).
 //!
-//! Intel/AMD GPUs (`!supportsFamily(Apple1)`) and Apple Virtualization paravirtual GPUs
+//! Intel/AMD GPUs (`!supportsFamily(Apple1)`), Apple Virtualization paravirtual GPUs
 //! (`Apple Paravirtual device`, which advertise `Apple1`..`Apple5` over a guest-to-host command
-//! proxy rather than direct Apple Silicon unified memory) keep `MTLStorageMode::Private` and
-//! staged GPU blits only, matching `wgpu-hal`.
+//! proxy rather than direct Apple Silicon unified memory), and Apple Simulator Metal devices
+//! (which run Metal behind a simulator proxy rather than native Apple Silicon unified memory)
+//! keep `MTLStorageMode::Private` and staged GPU blits only, matching `wgpu-hal`.
 
 /// Whether `name` identifies an Apple paravirtualized Metal GPU (`Apple Paravirtual device`,
 /// `Apple Paravirtual device GPU`, etc.).
@@ -18,10 +19,40 @@ pub(crate) fn is_paravirtual_device(name: &str) -> bool {
         .any(|window| window.eq_ignore_ascii_case(NEEDLE))
 }
 
+/// Whether `name` identifies an Apple Simulator Metal GPU (`Apple iOS simulator GPU`,
+/// `Apple tvOS simulator GPU`, etc.).
+pub(crate) fn is_simulator_device(name: &str) -> bool {
+    const NEEDLE: &[u8] = b"simulator";
+    name.as_bytes()
+        .windows(NEEDLE.len())
+        .any(|window| window.eq_ignore_ascii_case(NEEDLE))
+}
+
+/// Pure policy helper for [`device_supports_shared_textures`] taking an explicit
+/// `simulator_target` flag (`cfg!(target_abi = "sim")`) so host and simulator paths can both be
+/// unit-tested.
+///
+/// Apple Simulator devices run Metal behind a simulator proxy rather than native Apple Silicon
+/// unified memory. Excluding both simulator build targets (`simulator_target`, covering physical
+/// Apple Silicon hosts where the reported device name may match the host GPU) and
+/// [`is_simulator_device`] (`"simulator"`, matching paravirtual/CI hosts) keeps simulator sampled
+/// textures in `MTLStorageMode::Private` with GPU-ordered staged uploads, matching
+/// `Apple Paravirtual device` and pre-`#7994` behavior.
+pub(crate) fn device_supports_shared_textures_for(
+    apple_family: bool,
+    simulator_target: bool,
+    name: &str,
+) -> bool {
+    apple_family
+        && !simulator_target
+        && !is_paravirtual_device(name)
+        && !is_simulator_device(name)
+}
+
 /// Whether a Metal device reporting `apple_family` (`supportsFamily(Apple1)`) and `name`
 /// (`MTLDevice::name`) should allocate sampled textures as `MTLStorageMode::Shared`.
 pub(crate) fn device_supports_shared_textures(apple_family: bool, name: &str) -> bool {
-    apple_family && !is_paravirtual_device(name)
+    device_supports_shared_textures_for(apple_family, cfg!(target_abi = "sim"), name)
 }
 
 /// Whether `desc` should use `MTLStorageMode::Shared` on a Metal device where
