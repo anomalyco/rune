@@ -90,6 +90,7 @@ impl BidiResolver {
 
     /// Resolves UAX #9 embedding levels independently per paragraph separated by `B`
     /// (`ParagraphSeparator`). When `byte_order_ltr` is `true`, bypasses UAX #9 completely.
+    #[inline]
     pub fn resolve(
         &mut self,
         chars: impl Iterator<Item = (char, BidiClass, BidiMirroringGlyph)>,
@@ -99,6 +100,11 @@ impl BidiResolver {
         self.clear();
         if byte_order_ltr { return; }
         self.all_chars.extend(chars);
+        self.finish_resolve(base_direction);
+    }
+
+    #[inline(never)]
+    fn finish_resolve(&mut self, base_direction: BaseDirection) {
         let total = self.all_chars.len();
         if total == 0 {
             self.base_level = match base_direction {

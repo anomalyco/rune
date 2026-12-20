@@ -159,6 +159,15 @@ impl ShiftTable {
         paragraphs: &[Paragraph],
         mut pred: impl FnMut(&Paragraph, ShiftDelta) -> bool,
     ) -> usize {
+        self.partition_point_dyn(paragraphs, &mut pred)
+    }
+
+    #[inline(never)]
+    fn partition_point_dyn(
+        &self,
+        paragraphs: &[Paragraph],
+        pred: &mut dyn FnMut(&Paragraph, ShiftDelta) -> bool,
+    ) -> usize {
         let n = paragraphs.len();
         if n == 0 {
             return 0;

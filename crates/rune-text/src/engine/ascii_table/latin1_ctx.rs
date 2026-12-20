@@ -140,11 +140,12 @@ fn push_or_merge(rules: &mut Vec<Latin1CondRule>, rule: Latin1CondRule) -> bool 
 /// `None` if a visited element yields `FontError`. Past [`MAX_COND_BACK`] or [`MAX_COND_LOOK`], it
 /// keeps scanning remaining non-empty elements rather than dropping early so an unreachable
 /// trailing slot still skips (and a malformed trailing entry still fails closed with `None`).
+#[inline(never)]
 fn audit_cond_rule(
     in0: SlotMask,
-    back_it: impl Iterator<Item = Result<SlotMask, FontError>>,
-    rest_it: impl Iterator<Item = Result<SlotMask, FontError>>,
-    look_it: impl Iterator<Item = Result<SlotMask, FontError>>,
+    back_it: &mut dyn Iterator<Item = Result<SlotMask, FontError>>,
+    rest_it: &mut dyn Iterator<Item = Result<SlotMask, FontError>>,
+    look_it: &mut dyn Iterator<Item = Result<SlotMask, FontError>>,
     unflagged: bool,
     rules: &mut Vec<Latin1CondRule>,
 ) -> Option<CondOutcome> {
@@ -234,9 +235,9 @@ pub(super) fn audit_contextual(
                         }
                         if audit_cond_rule(
                             in0,
-                            std::iter::empty(),
-                            rule.input_sequence().iter().map(|c| Ok(gs.mask_gid(c))),
-                            std::iter::empty(),
+                            &mut std::iter::empty(),
+                            &mut rule.input_sequence().iter().map(|c| Ok(gs.mask_gid(c))),
+                            &mut std::iter::empty(),
                             unflagged,
                             cond_rules,
                         )? == CondOutcome::Drop
@@ -264,11 +265,12 @@ pub(super) fn audit_contextual(
                         }
                         if audit_cond_rule(
                             in0,
-                            std::iter::empty(),
-                            rule.input_sequence()
+                            &mut std::iter::empty(),
+                            &mut rule
+                                .input_sequence()
                                 .iter()
                                 .map(|c| Ok(gs.mask_class(&cd, c))),
-                            std::iter::empty(),
+                            &mut std::iter::empty(),
                             unflagged,
                             cond_rules,
                         )? == CondOutcome::Drop
@@ -287,9 +289,9 @@ pub(super) fn audit_contextual(
                 let in0 = gs.mask_cov(&it.next()?.ok()?);
                 if audit_cond_rule(
                     in0,
-                    std::iter::empty(),
-                    it.map(|c| c.map(|cov| gs.mask_cov(&cov))),
-                    std::iter::empty(),
+                    &mut std::iter::empty(),
+                    &mut it.map(|c| c.map(|cov| gs.mask_cov(&cov))),
+                    &mut std::iter::empty(),
                     unflagged,
                     cond_rules,
                 )? == CondOutcome::Drop
@@ -329,9 +331,9 @@ pub(super) fn audit_chain_contextual(
                         }
                         if audit_cond_rule(
                             in0,
-                            rule.backtrack_sequence().iter().map(|c| Ok(gs.mask_gid(c))),
-                            rule.input_sequence().iter().map(|c| Ok(gs.mask_gid(c))),
-                            rule.lookahead_sequence().iter().map(|c| Ok(gs.mask_gid(c))),
+                            &mut rule.backtrack_sequence().iter().map(|c| Ok(gs.mask_gid(c))),
+                            &mut rule.input_sequence().iter().map(|c| Ok(gs.mask_gid(c))),
+                            &mut rule.lookahead_sequence().iter().map(|c| Ok(gs.mask_gid(c))),
                             unflagged,
                             cond_rules,
                         )? == CondOutcome::Drop
@@ -365,13 +367,16 @@ pub(super) fn audit_chain_contextual(
                         }
                         if audit_cond_rule(
                             in0,
-                            rule.backtrack_sequence()
+                            &mut rule
+                                .backtrack_sequence()
                                 .iter()
                                 .map(|c| Ok(gs.mask_class(&bcd, c))),
-                            rule.input_sequence()
+                            &mut rule
+                                .input_sequence()
                                 .iter()
                                 .map(|c| Ok(gs.mask_class(&icd, c))),
-                            rule.lookahead_sequence()
+                            &mut rule
+                                .lookahead_sequence()
                                 .iter()
                                 .map(|c| Ok(gs.mask_class(&lcd, c))),
                             unflagged,
@@ -392,11 +397,13 @@ pub(super) fn audit_chain_contextual(
                 let in0 = gs.mask_cov(&it.next()?.ok()?);
                 if audit_cond_rule(
                     in0,
-                    f3.backtrack_coverages()
+                    &mut f3
+                        .backtrack_coverages()
                         .iter()
                         .map(|c| c.map(|cov| gs.mask_cov(&cov))),
-                    it.map(|c| c.map(|cov| gs.mask_cov(&cov))),
-                    f3.lookahead_coverages()
+                    &mut it.map(|c| c.map(|cov| gs.mask_cov(&cov))),
+                    &mut f3
+                        .lookahead_coverages()
                         .iter()
                         .map(|c| c.map(|cov| gs.mask_cov(&cov))),
                     unflagged,
@@ -664,9 +671,9 @@ mod tests {
         assert_eq!(
             audit_cond_rule(
                 asc(b'['),
-                ok_iter(&[asc(b' '), lat('é')]),
-                std::iter::empty(),
-                ok_iter(&[asc(b'D'), lat('à')]),
+                &mut ok_iter(&[asc(b' '), lat('é')]),
+                &mut std::iter::empty(),
+                &mut ok_iter(&[asc(b'D'), lat('à')]),
                 true,
                 &mut raw,
             ),
@@ -676,9 +683,9 @@ mod tests {
         assert_eq!(
             audit_cond_rule(
                 asc(b'['),
-                ok_iter(&[lat('é')]),
-                std::iter::empty(),
-                std::iter::empty(),
+                &mut ok_iter(&[lat('é')]),
+                &mut std::iter::empty(),
+                &mut std::iter::empty(),
                 true,
                 &mut raw,
             ),
@@ -687,9 +694,9 @@ mod tests {
         assert_eq!(
             audit_cond_rule(
                 asc(b']'),
-                std::iter::empty(),
-                std::iter::empty(),
-                ok_iter(&[lat('é')]),
+                &mut std::iter::empty(),
+                &mut std::iter::empty(),
+                &mut ok_iter(&[lat('é')]),
                 true,
                 &mut raw,
             ),
@@ -735,9 +742,9 @@ mod tests {
         assert_eq!(
             audit_cond_rule(
                 asc(b'['),
-                ok_iter(&[asc(b'A')]),
-                std::iter::empty(),
-                std::iter::empty(),
+                &mut ok_iter(&[asc(b'A')]),
+                &mut std::iter::empty(),
+                &mut std::iter::empty(),
                 false,
                 &mut raw,
             ),
@@ -746,9 +753,9 @@ mod tests {
         assert_eq!(
             audit_cond_rule(
                 asc(b'['),
-                ok_iter(&[asc(b'A')]),
-                ok_iter(&[asc(b'B')]),
-                std::iter::empty(),
+                &mut ok_iter(&[asc(b'A')]),
+                &mut ok_iter(&[asc(b'B')]),
+                &mut std::iter::empty(),
                 true,
                 &mut raw,
             ),
@@ -757,9 +764,9 @@ mod tests {
         assert_eq!(
             audit_cond_rule(
                 asc(b'['),
-                std::iter::empty(),
-                std::iter::empty(),
-                std::iter::empty(),
+                &mut std::iter::empty(),
+                &mut std::iter::empty(),
+                &mut std::iter::empty(),
                 true,
                 &mut raw,
             ),
@@ -768,9 +775,9 @@ mod tests {
         assert_eq!(
             audit_cond_rule(
                 asc(b'['),
-                std::iter::once(Err(FontError::UnexpectedEof)),
-                std::iter::empty(),
-                std::iter::empty(),
+                &mut std::iter::once(Err(FontError::UnexpectedEof)),
+                &mut std::iter::empty(),
+                &mut std::iter::empty(),
                 true,
                 &mut raw,
             ),
@@ -780,9 +787,9 @@ mod tests {
         assert_eq!(
             audit_cond_rule(
                 asc(b'['),
-                ok_iter(&seven),
-                std::iter::empty(),
-                std::iter::empty(),
+                &mut ok_iter(&seven),
+                &mut std::iter::empty(),
+                &mut std::iter::empty(),
                 true,
                 &mut raw,
             ),
@@ -793,9 +800,9 @@ mod tests {
         assert_eq!(
             audit_cond_rule(
                 asc(b'['),
-                ok_iter(&seven_unreach),
-                std::iter::empty(),
-                std::iter::empty(),
+                &mut ok_iter(&seven_unreach),
+                &mut std::iter::empty(),
+                &mut std::iter::empty(),
                 true,
                 &mut raw,
             ),
@@ -805,9 +812,9 @@ mod tests {
             assert_eq!(
                 audit_cond_rule(
                     asc(b'['),
-                    ok_iter(&[asc(b)]),
-                    std::iter::empty(),
-                    std::iter::empty(),
+                    &mut ok_iter(&[asc(b)]),
+                    &mut std::iter::empty(),
+                    &mut std::iter::empty(),
                     true,
                     &mut raw,
                 ),
@@ -818,9 +825,9 @@ mod tests {
         assert_eq!(
             audit_cond_rule(
                 asc(b']'),
-                ok_iter(&[asc(ASCII_START)]),
-                std::iter::empty(),
-                std::iter::empty(),
+                &mut ok_iter(&[asc(ASCII_START)]),
+                &mut std::iter::empty(),
+                &mut std::iter::empty(),
                 true,
                 &mut raw,
             ),
@@ -829,9 +836,9 @@ mod tests {
         assert_eq!(
             audit_cond_rule(
                 asc(b'['),
-                ok_iter(&[asc(ASCII_START + MAX_COND_RULES as u8)]),
-                std::iter::empty(),
-                std::iter::empty(),
+                &mut ok_iter(&[asc(ASCII_START + MAX_COND_RULES as u8)]),
+                &mut std::iter::empty(),
+                &mut std::iter::empty(),
                 true,
                 &mut raw,
             ),
@@ -843,9 +850,9 @@ mod tests {
         assert_eq!(
             audit_cond_rule(
                 asc(b'['),
-                ok_iter(&[asc(b'A')]),
-                std::iter::empty(),
-                std::iter::empty(),
+                &mut ok_iter(&[asc(b'A')]),
+                &mut std::iter::empty(),
+                &mut std::iter::empty(),
                 true,
                 &mut one,
             ),
