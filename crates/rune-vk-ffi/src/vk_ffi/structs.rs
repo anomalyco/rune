@@ -183,6 +183,10 @@ vk_plain_struct!(PhysicalDeviceProperties, {
 vk_out_struct!(PhysicalDeviceProperties2, PHYSICAL_DEVICE_PROPERTIES_2, {
     properties: PhysicalDeviceProperties,
 });
+vk_out_struct!(PhysicalDeviceIDProperties, PHYSICAL_DEVICE_ID_PROPERTIES, {
+    device_uuid: [u8; UUID_SIZE], driver_uuid: [u8; UUID_SIZE], device_luid: [u8; LUID_SIZE],
+    device_node_mask: u32, device_luid_valid: Bool32,
+});
 vk_out_struct!(PhysicalDeviceDrmPropertiesEXT, PHYSICAL_DEVICE_DRM_PROPERTIES_EXT, {
     has_primary: Bool32, has_render: Bool32, primary_major: i64, primary_minor: i64, render_major: i64,
     render_minor: i64,

@@ -832,13 +832,13 @@ pub use compute_module::{
 };
 #[cfg(feature = "full-runtime")]
 pub use rune_core::{
-    BackGestureEvent, BackSwipeEdge, BlendMode, ColorMatrix, DateFieldFormat, DateOrder, DateSep,
-    DecimalSymbols, Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity,
-    DiagnosticSubsystem, HourCycle, MAX_DIAGNOSTIC_MESSAGE_BYTES, NetworkKind, NetworkStatus,
-    Selector, SelectorInvalidator, Weekday, back_gesture, blend_mode, clear_diagnostic_hook, color,
-    color_matrix, diagnostic, dirs, env, gradient, growth, hour_cycle, latest, locale, machine,
-    marks, network, on_diagnostic, prefs, process, selector, sync, tap_diagnostics, theme, time,
-    tok, tracked,
+    AdapterInfo, BackGestureEvent, BackSwipeEdge, BlendMode, ColorMatrix, DateFieldFormat,
+    DateOrder, DateSep, DecimalSymbols, DeviceType, Diagnostic, DiagnosticCode, DiagnosticGuard,
+    DiagnosticSeverity, DiagnosticSubsystem, HourCycle, MAX_DIAGNOSTIC_MESSAGE_BYTES, NetworkKind,
+    NetworkStatus, Selector, SelectorInvalidator, Weekday, back_gesture, blend_mode,
+    clear_diagnostic_hook, color, color_matrix, diagnostic, dirs, env, gradient, growth, hour_cycle,
+    latest, locale, machine, marks, network, on_diagnostic, prefs, process, selector, sync,
+    tap_diagnostics, theme, time, tok, tracked,
 };
 #[cfg(feature = "full-runtime")]
 pub use rune_shape as shape;
