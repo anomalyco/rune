@@ -233,7 +233,12 @@ fn clicking_plain_content_and_tx_blur_do_not_refocus_input_and_keep_tab_position
                 .modal(true, |_: &mut S| {})
                 .child(field("top-input", &s.top, |s: &mut S| &mut s.top))
                 .child(button("middle").on_press(|_: &mut S| {}))
-                .child(el().key("plain").size(160.0, 28.0).on_press(|_: &mut S| {}))
+                .child(
+                    el().key("plain")
+                        .size(160.0, 28.0)
+                        .on_press(|_: &mut S| {})
+                        .focusable(false),
+                )
                 .child(button("after").on_press(|_: &mut S| {})),
         )
     }
@@ -420,4 +425,200 @@ fn newly_opened_web_focus_modal_still_autofocuses_input_with_select_all() {
     click(&mut rt, "opener");
     assert!(rt.state.second.focused);
     assert_eq!(rt.state.second.selected(), "target");
+}
+
+#[test]
+fn scoped_modal_blur_keeps_focus_on_container_without_stealing_outside_blur() {
+    struct S {
+        open: bool,
+        tick: u32,
+        top: TextEdit,
+    }
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        let _ = s.tick;
+        cx.web_focus();
+        let mut host = col()
+            .key("host")
+            .size(320.0, 280.0)
+            .gap(8.0)
+            .child(button("host-bg").on_press(|_: &mut S| {}));
+        if s.open {
+            host = host.child(
+                col().key("scoped-dlg")
+                    .size(280.0, 220.0)
+                    .gap(8.0)
+                    .role("dialog")
+                    .modal(true, |s: &mut S| s.open = false)
+                    .modal_scope("host")
+                    .child(field("top-input", &s.top, |s: &mut S| &mut s.top))
+                    .child(button("middle").on_press(|_: &mut S| {}))
+                    .child(
+                        el().key("plain-inside")
+                            .size(160.0, 28.0)
+                            .on_press(|_: &mut S| {})
+                            .focusable(false),
+                    )
+                    .child(button("after").on_press(|_: &mut S| {})),
+            );
+        }
+        col().key("root")
+            .size(400.0, 400.0)
+            .gap(8.0)
+            .child(button("outside").on_press(|_: &mut S| {}))
+            .child(
+                el().key("plain-outside")
+                    .size(160.0, 28.0)
+                    .on_press(|_: &mut S| {})
+                    .focusable(false),
+            )
+            .child(host)
+    }
+
+    let mut rt = Runtime::new(
+        S { open: true, tick: 0, top: TextEdit::new("scoped") },
+        view,
+        (400.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.016);
+    assert_eq!(focused_key(&rt).as_deref(), Some("top-input"));
+
+    // Pointer blur on non-focusable content inside the scoped modal stays on its container.
+    click(&mut rt, "plain-inside");
+    assert!(!rt.state.top.focused);
+    assert_eq!(focused_key(&rt).as_deref(), Some("scoped-dlg"));
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(0.016);
+    assert_eq!(focused_key(&rt).as_deref(), Some("scoped-dlg"));
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("after"));
+
+    // Explicit Tx::blur inside the scoped modal stays on its container and traps Tab.
+    rt.update(|_, tx| tx.focus("top-input", true));
+    rt.frame(0.016);
+    rt.update(|_, tx| tx.blur());
+    rt.frame(0.016);
+    assert!(!rt.state.top.focused);
+    assert_eq!(focused_key(&rt).as_deref(), Some("scoped-dlg"));
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(0.016);
+    assert_eq!(focused_key(&rt).as_deref(), Some("scoped-dlg"));
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("middle"));
+
+    // Pointer blur on non-focusable content outside the scoped modal's host does not rescue back in.
+    click(&mut rt, "plain-outside");
+    assert!(rt.state.open);
+    assert_eq!(focused_key(&rt), None);
+
+    // External host blur clears tab_start and does not rescue back into the scoped modal.
+    rt.update(|_, tx| tx.focus("top-input", true));
+    rt.frame(0.016);
+    assert!(rt.core_mut().web_canvas_blur());
+    rt.frame(0.016);
+    assert_eq!(rt.core().kbd.focus.tab_start(), None);
+    assert_eq!(focused_key(&rt), None);
+}
+
+#[test]
+fn scoped_modal_anchored_overlay_keeps_lost_focus_on_modal() {
+    use crate::{Align, Side};
+
+    struct S {
+        open: bool,
+        disabled: bool,
+        show_action: bool,
+        unmount_on_press: bool,
+        top: TextEdit,
+    }
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        cx.web_focus();
+        let mut host = col()
+            .key("host")
+            .size(300.0, 240.0)
+            .gap(8.0)
+            .child(button("host-bg").on_press(|_: &mut S| {}));
+        if s.open {
+            host = host.child(
+                col().key("scoped-dlg")
+                    .size(260.0, 160.0)
+                    .gap(8.0)
+                    .role("dialog")
+                    .modal(true, |s: &mut S| s.open = false)
+                    .modal_scope("host")
+                    .child(field("top-input", &s.top, |s: &mut S| &mut s.top))
+                    .child(button("pop-trigger").on_press(|_: &mut S| {}))
+                    .child(button("trailing").on_press(|_: &mut S| {})),
+            );
+        }
+        let mut root = col()
+            .key("root")
+            .size(600.0, 400.0)
+            .gap(8.0)
+            .child(button("outside").on_press(|_: &mut S| {}))
+            .child(host);
+        if s.open {
+            let mut pop = col()
+                .key("pop")
+                .size(160.0, 80.0)
+                .gap(4.0)
+                .anchored("pop-trigger", Side::Right, Align::Start, 160.0);
+            if s.show_action {
+                pop = pop.child(button("pop-action").disabled(s.disabled).on_press(|s: &mut S| {
+                    if s.unmount_on_press {
+                        s.show_action = false;
+                    } else {
+                        s.disabled = true;
+                    }
+                }));
+            }
+            pop = pop.child(button("pop-after").on_press(|_: &mut S| {}));
+            root = root.child(pop);
+        }
+        root
+    }
+
+    // Disabling a button in a sibling overlay anchored to a scoped modal rescues onto the modal.
+    let mut rt = Runtime::new(
+        S {
+            open: true,
+            disabled: false,
+            show_action: true,
+            unmount_on_press: false,
+            top: TextEdit::new("anchored"),
+        },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    for _ in 0..3 {
+        rt.frame(0.016);
+    }
+    click(&mut rt, "pop-action");
+    assert!(rt.state.open && rt.state.disabled);
+    assert!(!rt.state.top.focused);
+    assert_eq!(focused_key(&rt).as_deref(), Some("scoped-dlg"));
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("pop-after"));
+
+    // Unmounting that button while its anchored overlay remains mounted also rescues onto the modal.
+    let mut rt_unmount = Runtime::new(
+        S {
+            open: true,
+            disabled: false,
+            show_action: true,
+            unmount_on_press: true,
+            top: TextEdit::new("anchored"),
+        },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    for _ in 0..3 {
+        rt_unmount.frame(0.016);
+    }
+    click(&mut rt_unmount, "pop-action");
+    assert!(rt_unmount.state.open && !rt_unmount.state.show_action);
+    assert!(!rt_unmount.state.top.focused);
+    assert_eq!(focused_key(&rt_unmount).as_deref(), Some("scoped-dlg"));
 }

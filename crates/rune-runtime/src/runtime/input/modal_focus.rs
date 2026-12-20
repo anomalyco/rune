@@ -221,6 +221,33 @@ impl focus_machine::KeyboardState {
 }
 
 impl RuntimeCore {
+    /// Whether `path` lies inside modal `modal_idx` (`modal_path`), either as a path descendant
+    /// or via its nearest live ancestor (covering sibling anchored/portaled overlays whose
+    /// focusable child was disabled or unmounted).
+    pub(super) fn path_in_modal(&self, modal_idx: usize, modal_path: &str, path: &str) -> bool {
+        if focus::path_holds(modal_path, path) {
+            return true;
+        }
+        for anc in focus::ancestor_paths(path) {
+            if let Some(idx) = self.node_index(anc) {
+                return self.modal_own_member(modal_idx, idx);
+            }
+        }
+        false
+    }
+
+    fn scoped_modal_lost_focus(&self, modal_idx: usize, modal_path: &str) -> bool {
+        self.kbd
+            .focus_before_commit
+            .as_deref()
+            .is_some_and(|p| self.path_in_modal(modal_idx, modal_path, p))
+            || (self.commit.defaults.web_focus
+                && self.kbd.focus.path().is_none()
+                && self.kbd.focus.tab_start().is_some_and(|p| {
+                    p != modal_path && self.path_in_modal(modal_idx, modal_path, p)
+                }))
+    }
+
     fn share_modal_path(&self, path: &str) -> types::NodePath {
         self.tree
             .path_ids
@@ -325,13 +352,9 @@ impl RuntimeCore {
         };
         let has_deeper_lost_scoped = self.kbd.pending_focus_step.is_none()
             && self.focused_or_virtual_host_index().is_none()
-            && self.kbd.focus_before_commit.as_deref().is_some_and(|p| {
-                layers.iter().any(|&(idx, sc)| {
-                    sc && self.tree.get_node(idx).is_some_and(|n| {
-                        self.kbd.modal_holds(&n.path)
-                            && p.strip_prefix(n.path.as_str())
-                                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-                    })
+            && layers.iter().any(|&(idx, sc)| {
+                sc && self.tree.get_node(idx).is_some_and(|n| {
+                    self.kbd.modal_holds(&n.path) && self.scoped_modal_lost_focus(idx, &n.path)
                 })
             });
         for (i, scoped) in layers {
@@ -380,9 +403,7 @@ impl RuntimeCore {
                 });
                 let lost_inside = self.kbd.pending_focus_step.is_none()
                     && self.focused_or_virtual_host_index().is_none()
-                    && self.kbd.focus_before_commit.as_deref().is_some_and(|p| {
-                        p.strip_prefix(path.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-                    });
+                    && self.scoped_modal_lost_focus(i, &path);
                 if focused_disallowed || lost_inside {
                     cb_dirty |= self.modal_step(app, ModalEvent::FocusLost { path });
                 }
@@ -426,14 +447,10 @@ impl RuntimeCore {
                             .then(|| self.node_index(&path).or_else(|| self.active_modal()))
                             .flatten()
                             .and_then(|i| {
-                                self.kbd.focus.tab_start().filter(|f| {
-                                    *f != path.as_str()
-                                        && (focus::path_holds(&path, f)
-                                            || self
-                                                .tree
-                                                .find_path(f, |_| true)
-                                                .is_some_and(|idx| self.modal_own_member(i, idx)))
-                                })
+                                self.kbd
+                                    .focus
+                                    .tab_start()
+                                    .filter(|f| *f != path.as_str() && self.path_in_modal(i, &path, f))
                             })
                             .map(str::to_owned);
                         self.kbd.focus_lost_dirty = false;

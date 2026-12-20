@@ -682,7 +682,7 @@ pub(super) fn path_holds(ancestor: &str, descendant: &str) -> bool {
 }
 
 /// Yields `path` and each of its `/`-separated ancestor paths, innermost to outermost.
-fn ancestor_paths(mut path: &str) -> impl Iterator<Item = &str> {
+pub(super) fn ancestor_paths(mut path: &str) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         if path.is_empty() { return None; }
         let cur = path;

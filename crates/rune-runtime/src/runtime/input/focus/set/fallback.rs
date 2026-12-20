@@ -174,7 +174,7 @@ impl RuntimeCore {
                 scope.layers.iter().any(|l| {
                     self.tree
                         .get_node(l.index)
-                        .is_some_and(|n| path_holds(&n.path, gone))
+                        .is_some_and(|n| self.path_in_modal(l.index, &n.path, gone))
                 })
             })
         {
