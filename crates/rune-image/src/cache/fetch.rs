@@ -24,6 +24,13 @@ use crate::ImageError;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 type FetchFn = Box<dyn FnOnce(usize) -> Result<Arc<[u8]>, ImageError> + Send + 'static>;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+type FetchFn = Box<dyn FnOnce(usize) -> Result<Arc<[u8]>, ImageError> + 'static>;
+
+pub(super) enum FetchSlot {
+    Hit(Image),
+    Miss(Image),
+}
 
 /// Bounded background fetch workers for the process, kept strictly separate from `DECODING` so
 /// slow network or disk fetches never starve local image decodes.
@@ -373,10 +380,8 @@ fn run_fetch_job(job: FetchJob, live_guard: &mut LiveFetchGuard) {
     }
 }
 
-fn call_fetcher_caught<F>(fetcher: F, max_bytes: usize) -> Result<Arc<[u8]>, ImageError>
-where
-    F: FnOnce(usize) -> Result<Arc<[u8]>, ImageError>,
-{
+#[inline(never)]
+fn call_fetcher_caught(fetcher: FetchFn, max_bytes: usize) -> Result<Arc<[u8]>, ImageError> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetcher(max_bytes))).unwrap_or_else(
         |panic| {
             let why = panic
@@ -511,6 +516,19 @@ impl ImageCache {
         self.fetch_request(id, Some(max_px), limits, svg_fonts, fetcher)
     }
 
+    #[inline(never)]
+    pub(super) fn lookup_or_insert_pending(&self, id: ImageId) -> FetchSlot {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            state.touch_request_seq();
+            return FetchSlot::Hit(Image::new(state));
+        }
+        let image = Image::new(self.new_state(id, Pixels::from_url(None, None), None));
+        entries.insert(id, Arc::downgrade(image.state()));
+        FetchSlot::Miss(image)
+    }
+
     fn fetch_request<F>(
         &self,
         id: ImageId,
@@ -522,21 +540,28 @@ impl ImageCache {
     where
         F: FnOnce(usize) -> Result<Arc<[u8]>, ImageError> + Send + 'static,
     {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            state.touch_request_seq();
-            return Image::new(state);
-        }
-        let image = Image::new(self.new_state(id, Pixels::from_url(None, None), None));
-        entries.insert(id, Arc::downgrade(image.state()));
-        drop(entries);
+        let image = match self.lookup_or_insert_pending(id) {
+            FetchSlot::Hit(image) => return image,
+            FetchSlot::Miss(image) => image,
+        };
+        self.fetch_request_inner(image, max_px, limits, svg_fonts, Box::new(fetcher))
+    }
+
+    #[inline(never)]
+    fn fetch_request_inner(
+        &self,
+        image: Image,
+        max_px: Option<u32>,
+        limits: ImageLimits,
+        svg_fonts: SvgFontSnapshot,
+        fetcher: FetchFn,
+    ) -> Image {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
             if !fetch_later(FetchJob {
                 state: Arc::downgrade(image.state()),
                 work: FetchWork::Bytes {
-                    fetcher: Box::new(fetcher),
+                    fetcher,
                     max_px,
                     limits,
                     svg_fonts,
