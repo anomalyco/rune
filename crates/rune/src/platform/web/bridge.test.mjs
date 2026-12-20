@@ -15419,6 +15419,7 @@ test('shadow DOM activeElement resolves across select, copy, sync mirror focus, 
         h.field = h.textarea;
         h.base = 0;
         h.value = 'hello';
+        h.domValue = 'hello';
         h.textarea.value = 'hello';
         h.textarea.selectionStart = 1;
         h.textarea.selectionEnd = 4;
@@ -16925,5 +16926,238 @@ test('IME preedit tracks caret and selection moves inside uncommitted text and c
         assert.equal(events.length, 0);
     } finally {
         if (!h.disposed) bridge.destroy(h);
+    }
+});
+
+test('Gboard mid-word setComposingRegion recomposition preserves span and tracks caret', async () => {
+    const { doc, events, h } = setup();
+    try {
+        bridge.sync(h, 'field', 'hello world', 0, 2, 2, false);
+        bridge.activate(h);
+        events.length = 0;
+
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        assert.deepEqual(h.compRange, [2, 2]);
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'hello' });
+        await Promise.resolve();
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'hello world', start: 0, end: 5, text: 'hello', anchor: 2, focus: 2 },
+        ]);
+        assert.deepEqual(h.compRange, [0, 5]);
+        assert.equal(h.composing, true);
+
+        // Subsequent mid-word selectionchange stays inside [0, 5] without resetting IME.
+        events.length = 0;
+        h.textarea.selectionStart = 4;
+        h.textarea.selectionEnd = 4;
+        h.textarea.selectionDirection = 'none';
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'hello world', start: 0, end: 5, text: 'hello', anchor: 4, focus: 4 },
+        ]);
+        assert.deepEqual(h.compRange, [0, 5]);
+        assert.equal(h.composing, true);
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+
+        // Duplicate word picks the occurrence spanning the caret.
+        bridge.sync(h, 'field', 'hello hello', 0, 8, 8, false);
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'hello' });
+        await Promise.resolve();
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'hello hello', start: 6, end: 11, text: 'hello', anchor: 8, focus: 8 },
+        ]);
+        assert.deepEqual(h.compRange, [6, 11]);
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('collapsed selectionchange forwards space-bar cursor swipes and suppresses echoes and focusInput transitions', () => {
+    const { doc, canvas, events, h } = setup();
+    try {
+        bridge.sync(h, 'field', 'hello world', 0, 5, 5, false);
+        bridge.activate(h);
+        events.length = 0;
+
+        // Non-composing collapsed selectionchange (space-bar cursor swipe) emits selection.
+        h.textarea.selectionStart = 2;
+        h.textarea.selectionEnd = 2;
+        h.textarea.selectionDirection = 'none';
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(events, [
+            { kind: 'selection', key: 'field', base: 0, expected: 'hello world', anchor: 2, focus: 2 },
+        ]);
+
+        // Async echo at the same collapsed caret (even with different direction) is suppressed.
+        events.length = 0;
+        h.textarea.selectionDirection = 'backward';
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0);
+
+        // Post-compositionend collapsed selectionchange also emits once.
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.dispatchEvent({ type: 'compositionend', data: '' });
+        bridge.sync(h, 'field', 'hello world', 0, 2, 2, false);
+        events.length = 0;
+        h.textarea.selectionStart = 9;
+        h.textarea.selectionEnd = 9;
+        h.textarea.selectionDirection = 'none';
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(events, [
+            { kind: 'selection', key: 'field', base: 0, expected: 'hello world', anchor: 9, focus: 9 },
+        ]);
+
+        // Pre-preedit selectionchange after compositionstart updates compRange and emits selection.
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.selectionStart = 7;
+        h.textarea.selectionEnd = 7;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(h.compRange, [7, 7]);
+        assert.deepEqual(events, [
+            { kind: 'selection', key: 'field', base: 0, expected: 'hello world', anchor: 7, focus: 7 },
+        ]);
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+
+        // Synchronous selectionchange during focusInput (before reselect) and trailing echo are suppressed.
+        bridge.sync(h, 'field', 'hello world', 0, 9, 9, false);
+        canvas.focus();
+        events.length = 0;
+        h.textarea.onFocus = () => {
+            h.textarea.selectionStart = 0;
+            h.textarea.selectionEnd = 0;
+            h.textarea.selectionDirection = 'none';
+            doc.dispatchEvent({ type: 'selectionchange' });
+        };
+        bridge.activate(h);
+        h.textarea.onFocus = null;
+        assert.equal(h.textarea.selectionStart, 9);
+        assert.equal(h.textarea.selectionEnd, 9);
+        assert.equal(events.length, 0);
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('hard cancelIme resets DOM value without blur and drops stale compositionend while soft reset stays silent', () => {
+    const { doc, events, h } = setup();
+    try {
+        bridge.sync(h, 'prompt', 'hello', 0, 5, 5, false);
+        bridge.activate(h);
+
+        const valueDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(h.textarea), 'value');
+        const valueWrites = [];
+        Object.defineProperty(h.textarea, 'value', {
+            configurable: true,
+            get() { return valueDesc.get.call(this); },
+            set(next) {
+                valueWrites.push(String(next));
+                return valueDesc.set.call(this, next);
+            },
+        });
+        let blurCalls = 0;
+        const origBlur = h.textarea.blur.bind(h.textarea);
+        h.textarea.blur = () => { blurCalls += 1; return origBlur(); };
+
+        // Same-snapshot soft reset (SwiftKey invariant) performs zero DOM .value writes.
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        valueWrites.length = 0;
+        bridge.cancelIme(h);
+        bridge.sync(h, 'prompt', 'hello', 0, 5, 5, false);
+        assert.equal(h.imeSoftReset, true);
+        assert.deepEqual(valueWrites, []);
+        assert.equal(blurCalls, 0);
+
+        // Hard cancelIme + sync where text changed to match DOM value writes '' -> dom without blurring.
+        bridge.sync(h, 'prompt', 'hello world', 0, 11, 11, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.value = 'hello worldx';
+        h.textarea.selectionStart = 12;
+        h.textarea.selectionEnd = 12;
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'worldx' });
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'worldx', isComposing: true });
+        assert.equal(h.value, 'hello world');
+        assert.equal(h.composing, true);
+
+        events.length = 0;
+        valueWrites.length = 0;
+        bridge.cancelIme(h);
+        bridge.sync(h, 'prompt', 'hello worldx', 0, 2, 2, false);
+        assert.equal(h.imeSoftReset, false);
+        assert.deepEqual(valueWrites, ['', 'hello worldx']);
+        assert.equal(blurCalls, 0);
+        assert.equal(doc.activeElement, h.textarea);
+        assert.equal(h.textarea.selectionStart, 2);
+        assert.equal(h.textarea.selectionEnd, 2);
+
+        // Subsequent stale compositionend is ignored and reselects the synced caret.
+        h.textarea.selectionStart = 12;
+        h.textarea.selectionEnd = 12;
+        h.textarea.dispatchEvent({ type: 'compositionend', data: 'worldx' });
+        assert.equal(events.length, 0);
+        assert.equal(h.textarea.selectionStart, 2);
+        assert.equal(h.textarea.selectionEnd, 2);
+
+        // A later sync with no cancelIme does not re-trigger the DOM reset.
+        valueWrites.length = 0;
+        bridge.sync(h, 'prompt', 'hello worldx', 0, 4, 4, false);
+        assert.deepEqual(valueWrites, []);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('pointerdown on touch handle closes showMenu without refocusing textarea', () => {
+    const { doc, body, events, h } = setup({ coarse: true });
+    try {
+        const spec = JSON.stringify({ items: [{ id: 'copy', title: 'Copy' }] });
+        bridge.sync(h, 'editor', 'hello', 0, 5, 5, false);
+        bridge.activate(h);
+        bridge.syncTouchHandles(h, true, 10, 20, 40, true, 50, 20, 40, true);
+        const startHandle = h.touchHandles.start.el;
+        assert.equal(startHandle.getAttribute('data-rune-touch-handle'), 'start');
+
+        bridge.showMenu(h, spec, 20, 40, 160, false);
+        const menu = body.children.find(el => el.getAttribute('data-rune-menu') !== null);
+        assert.ok(menu);
+        assert.equal(doc.activeElement, menu);
+
+        let focusCalls = 0;
+        const origFocus = h.textarea.focus.bind(h.textarea);
+        h.textarea.focus = (...args) => { focusCalls += 1; return origFocus(...args); };
+        events.length = 0;
+
+        doc.dispatchEvent({ type: 'pointerdown', target: startHandle, pointerType: 'touch', pointerId: 1 });
+        assert.equal(body.children.find(el => el.getAttribute('data-rune-menu') !== null), undefined);
+        assert.deepEqual(events, [{ kind: 'menu', id: null }]);
+        assert.equal(focusCalls, 0);
+        assert.notEqual(doc.activeElement, h.textarea);
+
+        // Child element inside the touch handle (stem/dot) also skips refocus.
+        bridge.showMenu(h, spec, 20, 40, 160, false);
+        events.length = 0;
+        doc.dispatchEvent({ type: 'pointerdown', target: startHandle.children[0], pointerType: 'touch', pointerId: 2 });
+        assert.equal(body.children.find(el => el.getAttribute('data-rune-menu') !== null), undefined);
+        assert.deepEqual(events, [{ kind: 'menu', id: null }]);
+        assert.equal(focusCalls, 0);
+        assert.notEqual(doc.activeElement, h.textarea);
+
+        // Pointerdown outside both menu and touch handles still refocuses the active field.
+        bridge.showMenu(h, spec, 20, 40, 160, false);
+        events.length = 0;
+        doc.dispatchEvent({ type: 'pointerdown', target: body, pointerType: 'touch', pointerId: 3 });
+        assert.equal(body.children.find(el => el.getAttribute('data-rune-menu') !== null), undefined);
+        assert.deepEqual(events, [{ kind: 'menu', id: null }]);
+        assert.equal(focusCalls, 1);
+        assert.equal(doc.activeElement, h.textarea);
+    } finally {
+        bridge.destroy(h);
     }
 });
