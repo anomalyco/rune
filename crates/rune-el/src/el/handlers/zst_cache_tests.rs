@@ -325,7 +325,8 @@ fn extended_handlers_and_setters_share_rc_bypass_capturing_and_drain_on_rest() {
 
     use super::{
         A11yActionHandler, ActionHandler, AnyPressHandler, BackGestureHandler, BoolHandler,
-        ButtonHandler, DragEndHandler, FieldMenuBuildHandler, FieldMenuPickHandler,
+        ButtonHandler, DragEndHandler, DragHandler, EditLens, FieldMenuBuildHandler,
+        FieldMenuPickHandler,
         GestureArenaHandler, HoverOffsetHandler, InputCopyHandler, InputPasteHandler,
         InputPressHandler, KeyHandler, LinkFocusHandler, LinkHandler, LinkHoverHandler,
         LinkSecondaryHandler, MagicTapHandler, MagnifyHandler, PasteContentHandler, PasteHandler,
@@ -335,7 +336,7 @@ fn extended_handlers_and_setters_share_rc_bypass_capturing_and_drain_on_rest() {
         VisibleRowsDetailHandler, VisibleRowsHandler, WheelHandler,
     };
     use crate::edit::TextEdit;
-    use crate::el::{InputPress, VisibleRows, text_input};
+    use crate::el::{Drag, InputPress, VisibleRows, text_input};
     use crate::states::StateAccess;
     use crate::tok::TextStyle;
     use crate::{
@@ -443,6 +444,13 @@ fn extended_handlers_and_setters_share_rc_bypass_capturing_and_drain_on_rest() {
     assert!(Rc::ptr_eq(r_ae, &ae2.handlers.keymap.as_ref().unwrap().actions[0].handler));
     assert!(Rc::ptr_eq(r_aa, &aa2.handlers.keymap.as_ref().unwrap().actions[0].handler));
     assert_distinct(&[&mt.0, &ac_n.0, &ac_t.0, &ac_a.0, &ac_e.0, r_ae, r_aa]);
+    let dual = el().on_action_id("save", s_magic).on_action_id("save_as", s_magic);
+    let dual_actions = &dual.handlers.keymap.as_ref().unwrap().actions;
+    assert_eq!(dual_actions.len(), 2);
+    assert_eq!(dual_actions[0].id, "save");
+    assert_eq!(dual_actions[1].id, "save_as");
+    assert!(Rc::ptr_eq(&dual_actions[0].handler, r_ae));
+    assert!(Rc::ptr_eq(&dual_actions[1].handler, r_ae));
 
     // observers.rs handles + on_gesture_arena_handler setup
     assert!(VisibleRowsHandler::new(s_vis_rows).ptr_eq(&VisibleRowsHandler::new(s_vis_rows)));
@@ -472,7 +480,7 @@ fn extended_handlers_and_setters_share_rc_bypass_capturing_and_drain_on_rest() {
     let lf = LinkFocusHandler::new(s_link_hf);
     assert!(lh.ptr_eq(&LinkHoverHandler::new(s_link_hf)));
     assert!(lf.ptr_eq(&LinkFocusHandler::new(s_link_hf)));
-    assert!(!lh.ptr_eq(&lf));
+    assert!(!Rc::ptr_eq(&lh.0, &lf.0));
     assert!(HoverOffsetHandler::new(s_hover_off).ptr_eq(&HoverOffsetHandler::new(s_hover_off)));
     let ip_h = InputPasteHandler::new(s_paste);
     assert!(ip_h.ptr_eq(&InputPasteHandler::new(s_paste)));
@@ -660,8 +668,13 @@ fn extended_handlers_and_setters_share_rc_bypass_capturing_and_drain_on_rest() {
     }
     assert_eq!(ZST_DROPS.with(Cell::get), 6);
 
+    // Populate the remaining 3 original slots so rest() is verified against all 40/40 caches
+    fn a_edit(_: StateAccess<'_>) -> Option<&mut TextEdit> { None }
+    fn a_drag(_: &mut Drag, _: &mut Tx) {}
+    let _ = (make_drawn_layout_tx(), EditLens::from_erased_opt(a_edit), DragHandler::any(a_drag));
+
     // rest() drains all 40 caches (including overflow capacity) back to (0, 0)
-    assert!(all_slot_stats().iter().filter(|&&(len, _)| len > 0).count() >= 37);
+    assert!(all_slot_stats().iter().all(|&(len, _)| len > 0));
     run_thread_rest_hooks();
     assert!(all_slot_stats().iter().all(|&s| s == (0, 0)));
 }
