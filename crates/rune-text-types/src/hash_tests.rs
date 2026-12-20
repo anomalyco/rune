@@ -378,3 +378,54 @@ fn key_hasher_additive_lane_mixer_resists_k1_k2_k3_and_negated_constant_sweeps()
         }
     }
 }
+
+#[test]
+fn span_hash_layout_distinguishes_every_layout_field_and_ignores_paint_only_fields() {
+    use rune_core::color::Color;
+
+    use crate::Span;
+
+    let hash_span = |s: &Span| {
+        let mut h = KeyHasher::default();
+        s.hash_layout(&mut h);
+        h.finish()
+    };
+
+    let base = Span::new(2, 9);
+    let base_h = hash_span(&base);
+
+    // Paint-only fields and `bg_pad` when `bg` is `None` do not alter the hash.
+    assert_eq!(hash_span(&Span { color: Some(Color::WHITE), ..base.clone() }), base_h);
+    assert_eq!(hash_span(&Span { bg_pad: 7.5, ..base.clone() }), base_h);
+    assert_eq!(
+        hash_span(&Span { bg: Some(Color::WHITE), bg_pad: 2.0, ..base.clone() }),
+        hash_span(&Span { bg: Some(Color::BLACK), bg_pad: 2.0, ..base.clone() }),
+    );
+    assert_eq!(
+        hash_span(&Span { underline: Some(Color::WHITE), ..base.clone() }),
+        hash_span(&Span { underline: Some(Color::BLACK), ..base.clone() }),
+    );
+
+    // Every layout-affecting change (including None vs Some(0.0), bg None vs Some(pad=0), and -0.0)
+    // must stay distinct and agree with `layout_attr_key` parity.
+    let variants: [(&str, Span); 14] = [
+        ("base", base.clone()),
+        ("start", Span { start: 3, ..base.clone() }),
+        ("end", Span { end: 10, ..base.clone() }),
+        ("mono", Span { mono: true, ..base.clone() }),
+        ("italic", Span { italic: true, ..base.clone() }),
+        ("weight_zero", Span { weight: Some(0.0), ..base.clone() }),
+        ("weight_neg_zero", Span { weight: Some(-0.0), ..base.clone() }),
+        ("weight_600", Span { weight: Some(600.0), ..base.clone() }),
+        ("size_zero", Span { size: Some(0.0), ..base.clone() }),
+        ("size_neg_zero", Span { size: Some(-0.0), ..base.clone() }),
+        ("size_14", Span { size: Some(14.0), ..base.clone() }),
+        ("bg_pad_zero", Span { bg: Some(Color::WHITE), bg_pad: 0.0, ..base.clone() }),
+        ("bg_pad_two", Span { bg: Some(Color::WHITE), bg_pad: 2.0, ..base.clone() }),
+        ("underline", Span { underline: Some(Color::WHITE), ..base }),
+    ];
+    let mut seen = HashSet::with_capacity(variants.len());
+    for (label, sp) in &variants {
+        assert!(seen.insert(hash_span(sp)), "hash_layout collision for {label}");
+    }
+}

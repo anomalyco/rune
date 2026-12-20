@@ -3,7 +3,7 @@
 use super::window::default_block_key_cow;
 use super::{cap_prose_width, is_prose_block, list_container, list_item_gap, list_real_count};
 use crate::markdown::render::chunks::{BlockCursor, LEAF_SIZE, note_memo_lookup};
-use crate::markdown::render::{Flow, Lead, Renderer, collapsed};
+use crate::markdown::render::{Flow, Lead, Renderer, collapsed, fmt_prefixed_usize};
 use crate::markdown::{Block, BlockMap, MarkdownStyle, QuoteFrame, TaskState, bidi, memo, plain};
 use rune::{El, col, el, row};
 use std::borrow::Cow;
@@ -54,7 +54,7 @@ fn finish_block_el(
     dir: Option<rune::Direction>,
     prose_width: Option<f32>,
     prose_center: bool,
-    key: Cow<'static, str>,
+    key: &str,
     top: f32,
 ) -> El {
     let drawn = if child_el.key_ref().is_some() {
@@ -229,18 +229,61 @@ impl Renderer<'_> {
         task_state: Option<TaskState>,
         set_size: Option<usize>,
     ) -> Option<(u64, u64)> {
-        let body_digest = self.settled_item_digest(item, ipre, imap, srcs, tasks)?;
-        Some(rune::memo::digest(&(
-            4u8,
-            body_digest,
-            k,
-            gap_mt.to_bits(),
-            indent.to_bits(),
-            item_dir,
-            start,
-            task_state,
-            set_size,
-        )))
+        self.settled_item_digest(item, ipre, imap, srcs, tasks, |h| {
+            let dir_bits: u64 = match item_dir {
+                None => 0,
+                Some(rune::Direction::Ltr) => 1,
+                Some(rune::Direction::Rtl) => 2,
+                Some(rune::Direction::Auto) => 3,
+            };
+            let task_bits: u64 = match task_state {
+                None => 0,
+                Some(TaskState::Open) => 1,
+                Some(TaskState::Active) => 2,
+                Some(TaskState::Done) => 3,
+            };
+            let flags = 4u64
+                | (dir_bits << 3)
+                | (task_bits << 5)
+                | (u64::from(start.is_some()) << 7)
+                | (u64::from(set_size.is_some()) << 8);
+            let metrics = u64::from(gap_mt.to_bits()) | (u64::from(indent.to_bits()) << 32);
+            memo::write_u64s([flags, k as u64, metrics, start.unwrap_or(0), set_size.unwrap_or(0) as u64], h);
+        })
+    }
+
+    /// Renders a settled list item's body column, avoiding a heap-allocated frame stack when the
+    /// item holds a single leaf block (the common case for Markdown bullets and numbered items).
+    pub(super) fn render_settled_item_body(
+        &self,
+        item: &[Block],
+        ipre: Option<&memo::PreItem>,
+        imap: &[BlockMap],
+        dirs: &bidi::Dirs,
+        qpc: &mut plain::QuotePlainCache,
+    ) -> El {
+        const EMPTY: &BlockMap = &BlockMap::None;
+        if let [b] = item
+            && !matches!(b, Block::List { .. } | Block::Quote(_))
+            && !(self.streaming && matches!(b, Block::Code(c) if c.is_empty()))
+        {
+            let map = imap.first().unwrap_or(EMPTY);
+            let pb = ipre.and_then(|p| p.inner.first()).map(Rc::as_ref);
+            let own = pb.map_or_else(|| dirs.of(b), |p| p.dir);
+            let prose = !matches!(b, Block::Code(_) | Block::Diff(_) | Block::Mermaid(_) | Block::Image { .. } | Block::Rule);
+            let dir = prose.then_some(own).flatten();
+            let child_el = self.leaf_block(b, pb, map, false, false, "b0");
+            let drawn = finish_block_el(child_el, dir, None, self.s.prose_center, "b0", 0.0);
+            let mut body = col().w_full();
+            body.push_child(drawn);
+            return body;
+        }
+        self.run_frames(
+            vec![RenderFrame::blocks(item, ipre.map(|p| &*p.inner), imap, false, true, false, false, col().w_full())],
+            dirs,
+            qpc,
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -340,7 +383,7 @@ impl Renderer<'_> {
                             dir,
                             self.s.prose_width.filter(|_| cap_prose),
                             self.s.prose_center,
-                            key,
+                            &key,
                             top,
                         );
                         push_child_hinted(cur_col, drawn, blocks.len().saturating_sub(idx.saturating_sub(1)));
@@ -380,13 +423,14 @@ impl Renderer<'_> {
                         if *top_level {
                             self.current_top_block.set(abs_i);
                         }
+                        let mut key_buf = [0u8; 24];
                         let key = if names.is_empty() {
-                            default_block_key_cow(abs_i)
+                            fmt_prefixed_usize(&mut key_buf, b'b', abs_i)
                         } else {
-                            Cow::Owned(std::mem::take(&mut names[i]))
+                            names[i].as_str()
                         };
                         if *top_level && self.on_task.is_some() && !self.tasks_read_only {
-                            self.current_block_key.replace(Rc::from(&*key));
+                            self.current_block_key.replace(Rc::from(key));
                         }
                         if abs_i > 0 { self.flow.set(Flow { lead: None, ..self.flow.get() }); }
                         let map = maps_slice.get(i).unwrap_or(EMPTY);
@@ -413,7 +457,7 @@ impl Renderer<'_> {
                             let (src_at, src_n) = (self.next_source.get(), pb.map_or_else(|| memo::source_count(b), |p| p.src_n() as usize));
                             let (diff_at, diff_n) = (self.next_diff.get(), pb.map_or_else(|| memo::diff_count(b), |p| p.diff_n() as usize));
                             let (task_at, task_n) = (self.next_task.get(), pb.map_or_else(|| memo::task_count(b), |p| p.task_n() as usize));
-                            if let Some(digest) = self.settled_block_digest(b, pb, map, &key, top, dir, cap_prose, (src_at, src_n), (task_at, task_n)) {
+                            if let Some(digest) = self.settled_block_digest(b, pb, map, key, top, dir, cap_prose, (src_at, src_n), (task_at, task_n)) {
                                 note_memo_lookup();
                                 let cached_el = rune::memo::cached(digest, || {
                                     memo::note_block_build();
@@ -445,7 +489,12 @@ impl Renderer<'_> {
                         let am = *allow_memo;
                         match b {
                             Block::Quote(inner) => {
-                                *pending = Some((key, top, prose, cap_prose, own));
+                                let pending_key = if names.is_empty() {
+                                    default_block_key_cow(abs_i)
+                                } else {
+                                    Cow::Owned(std::mem::take(&mut names[i]))
+                                };
+                                *pending = Some((pending_key, top, prose, cap_prose, own));
                                 let inner_maps = match map { BlockMap::Quote(m) => m.as_slice(), _ => &[][..] };
                                 let q = self.s.quote;
                                 let saved = self.flow.get();
@@ -457,7 +506,12 @@ impl Renderer<'_> {
                                 break;
                             }
                             Block::List { start, items } => {
-                                *pending = Some((key, top, prose, cap_prose, own));
+                                let pending_key = if names.is_empty() {
+                                    default_block_key_cow(abs_i)
+                                } else {
+                                    Cow::Owned(std::mem::take(&mut names[i]))
+                                };
+                                *pending = Some((pending_key, top, prose, cap_prose, own));
                                 let item_maps = match map { BlockMap::List(m) => m.as_slice(), _ => &[][..] };
                                 let saved = self.flow.get();
                                 stack.push(RenderFrame::list(self.s, own, *start, items, pb.map(memo::PreBlock::items), item_maps, saved, child_open_tail, am));
@@ -465,7 +519,7 @@ impl Renderer<'_> {
                                 break;
                             }
                             _ => {
-                                let mut child_el = self.leaf_block(b, pb, map, *top_level, child_open_tail, &key);
+                                let mut child_el = self.leaf_block(b, pb, map, *top_level, child_open_tail, key);
                                 if let (true, Block::Para(_), Some(lines)) = (child_open_tail, b, self.reveal_lines) {
                                     child_el = self.revealing(child_el, lines);
                                 }
@@ -592,12 +646,7 @@ impl Renderer<'_> {
                                         self.next_diff.set(diff_at);
                                         self.next_task.set(task_at);
                                         let mut sub_qpc = plain::QuotePlainCache::default();
-                                        let body = self.run_frames(
-                                            vec![RenderFrame::blocks(item, ipre.map(|p| &*p.inner), imap, false, true, false, false, col().w_full())],
-                                            dirs,
-                                            &mut sub_qpc,
-                                            None,
-                                        );
+                                        let body = self.render_settled_item_body(item, ipre, imap, dirs, &mut sub_qpc);
                                         debug_assert_eq!(self.next_source.get(), src_at + src_n);
                                         debug_assert_eq!(self.next_diff.get(), diff_at + diff_n);
                                         debug_assert_eq!(self.next_task.get(), task_at + task_n);
@@ -755,5 +804,76 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn settled_list_item_digest_and_single_leaf_body_preserve_parity() {
+        use std::collections::HashSet;
+        use std::rc::Rc;
+
+        use rune::Direction;
+
+        use crate::markdown::parser::parse_doc_with;
+        use crate::markdown::{Block, BlockMap, Dialect, TaskState, bidi, memo, plain, render};
+
+        use super::RenderFrame;
+
+        let src = "- alpha `code`\n- beta\n";
+        let (blocks, sources, tasks, _, _, maps) = parse_doc_with(src, Dialect::default());
+        let Block::List { items, .. } = &blocks[0] else { panic!("expected list") };
+        let item_maps = match &maps[0] {
+            BlockMap::List(ms) => ms.as_slice(),
+            _ => &[],
+        };
+        let pb = memo::precompute_block(&blocks[0], maps.first());
+        let ipre = pb.items().first();
+        let imap = item_maps.first().map_or(&[][..], Vec::as_slice);
+        let md = Markdown::new(src);
+        let style = MarkdownStyle::neutral(true);
+        let r = render::test_renderer(&md, &style, Rc::new(sources), Rc::new(tasks));
+
+        let digest_of = |k: usize, gap: f32, indent: f32, dir: Option<Direction>, start: Option<u64>, task: Option<TaskState>, sz: Option<usize>| {
+            r.settled_list_item_digest(&items[0], ipre, imap, (0, 0), (1, 0), k, gap, indent, dir, start, task, sz)
+                .expect("settled list item digest")
+        };
+        let base_outside = digest_of(0, 4.0, 16.0, None, None, None, None);
+        memo::with_renderer(&r, || {
+            let base = digest_of(0, 4.0, 16.0, None, None, None, None);
+            assert_eq!(base, base_outside);
+            let variants = [
+                base,
+                digest_of(1, 4.0, 16.0, None, None, None, None),
+                digest_of(0, 6.0, 16.0, None, None, None, None),
+                digest_of(0, 4.0, 20.0, None, None, None, None),
+                digest_of(0, 4.0, 16.0, Some(Direction::Ltr), None, None, None),
+                digest_of(0, 4.0, 16.0, Some(Direction::Rtl), None, None, None),
+                digest_of(0, 4.0, 16.0, None, Some(0), None, None),
+                digest_of(0, 4.0, 16.0, None, Some(1), None, None),
+                digest_of(0, 4.0, 16.0, None, None, Some(TaskState::Open), None),
+                digest_of(0, 4.0, 16.0, None, None, Some(TaskState::Done), None),
+                digest_of(0, 4.0, 16.0, None, None, None, Some(0)),
+                digest_of(0, 4.0, 16.0, None, None, None, Some(2)),
+            ];
+            let unique: HashSet<_> = variants.into_iter().collect();
+            assert_eq!(unique.len(), 12);
+        });
+
+        let dirs = bidi::Dirs::new(&blocks);
+        let mut qpc_fast = plain::QuotePlainCache::default();
+        let mut qpc_slow = plain::QuotePlainCache::default();
+        let fast = r.render_settled_item_body(&items[0], ipre, imap, &dirs, &mut qpc_fast);
+        let slow = r.run_frames(
+            vec![RenderFrame::blocks(&items[0], ipre.map(|p| &*p.inner), imap, false, true, false, false, col().w_full())],
+            &dirs,
+            &mut qpc_slow,
+            None,
+        );
+        assert_eq!(fast.children.len(), slow.children.len());
+        assert_eq!(fast.children[0].key_ref(), slow.children[0].key_ref());
+        let ft = fast.children[0].text.as_deref().expect("fast item text");
+        let st = slow.children[0].text.as_deref().expect("slow item text");
+        assert_eq!(ft.content.as_str(), st.content.as_str());
+        assert_eq!(&*ft.spans, &*st.spans);
+        assert_eq!(ft.dir(), st.dir());
     }
 }

@@ -93,6 +93,7 @@ impl Markdown {
             flow: Cell::default(),
             settled_greedy_tail: false,
             pad_cache: Default::default(),
+            code_tpl_cache: Default::default(),
         }
     }
 }

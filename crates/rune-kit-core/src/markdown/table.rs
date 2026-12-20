@@ -19,13 +19,15 @@ mod rows;
 mod window;
 #[cfg(test)]
 mod window_tests;
-use measure::Geometry;
-pub(super) use measure::auto_layout;
+use std::cell::OnceCell;
+
+use measure::{CodeCellTpl, Geometry, single_padded_code_inner};
+pub(super) use measure::{CodeTplCache, auto_layout};
 #[cfg(test)]
 pub(super) use measure::widest_first_widths;
 pub use plan::TablePlan;
+use rows::{BodyRowCtx, Rows};
 pub(super) use window::{WINDOW_TABLE_MIN_ROWS, estimate_table_row_height};
-use rows::Rows;
 
 /// A GFM table. Rows may have fewer cells than there are columns.
 ///
@@ -442,6 +444,17 @@ impl Renderer<'_> {
         }
         let round = ring.is_some() || fill.is_some();
         let mut viewport_corners = if round { [s.table_radius; 4] } else { [0.0; 4] };
+        let eager_body = !windowed_body && visible_rows > 0;
+        let body_font = if eager_body { self.body_font() } else { s.body };
+        let body_prefix = (eager_body && (!self.streaming || !t.open || visible_rows > 1 || omitted_rows > 0))
+            .then(|| {
+                self.table_row_digest_prefix(
+                    &t.align, geom.dir, &geom.cols.natural, &geom.cols.min, geom.widths(), body_font, s.text, s.table_pad, "cell",
+                )
+            })
+            .flatten();
+        let body_tpl = OnceCell::new();
+        let body_ctx = BodyRowCtx { font: body_font, prefix: body_prefix.as_ref(), code_tpl: &body_tpl };
         if let Some(body) = &s.table_body {
             // The frame doesn't clip, so the card's shadow shows past it; the header row and
             // the card clip their own overflow instead.
@@ -467,8 +480,9 @@ impl Renderer<'_> {
                         .child_exit(rune::Transition::none())
                         .child(self.windowed_table_rows(t, pre_block, pre, row_maps, &geom, top_level));
                 } else {
+                    rows.reserve_children_pooled(visible_rows + usize::from(omitted_rows > 0));
                     for i in 0..visible_rows {
-                        rows = rows.child(data.body(self, &geom, i, false).row_index(i + 2));
+                        rows = rows.child(data.body(self, &geom, i, false, &body_ctx).row_index(i + 2));
                     }
                     if omitted_rows > 0 {
                         rows = rows.child(self.table_truncation_row(omitted_rows, false, 0.0));
@@ -506,6 +520,9 @@ impl Renderer<'_> {
             }
             // Keep the header row mounted at the top of the table frame above `vrows` (outside
             // the virtualized body) so it scrolls with the enclosing document.
+            if !windowed_body {
+                frame.reserve_children_pooled(1 + 2 * visible_rows + usize::from(omitted_rows > 0) * 2 + usize::from(ring.is_none()));
+            }
             let head = data.head(self, &geom, outline_clipped);
             frame = frame.child(head.row_index(1));
             if windowed_body {
@@ -516,7 +533,7 @@ impl Renderer<'_> {
                 for i in 0..visible_rows {
                     frame = frame
                         .child(self.table_rule(Some(i), false))
-                        .child(data.body(self, &geom, i, outline_clipped).row_index(i + 2));
+                        .child(data.body(self, &geom, i, outline_clipped, &body_ctx).row_index(i + 2));
                 }
                 if omitted_rows > 0 {
                     let radius = (s.table_radius - geom.inset).max(0.0);
@@ -611,6 +628,7 @@ impl Renderer<'_> {
         [pad_x, pad_y]: [f32; 2],
         cell_role: &'static str,
         keep_trailing: bool,
+        code_tpl: &OnceCell<Option<CodeCellTpl>>,
     ) -> El {
         let empty = Inline::default();
         let (cols, widths, total) = (&geom.cols, geom.widths(), geom.total);
@@ -638,87 +656,94 @@ impl Renderer<'_> {
                 .rposition(|c| !c.text.is_empty() || !c.spans.is_empty() || !c.links.is_empty())
                 .map_or_else(|| usize::from(col_count > 0), |i| i + 1)
         };
+        let cap = if widest_first && full { rendered_len * 2 } else { rendered_len } + usize::from(rendered_len < col_count);
+        if cap > 0 {
+            r.reserve_children_pooled(cap);
+        }
         let mut key_buf = [0u8; 24];
         for (j, (natural, min)) in cols.natural[..rendered_len].iter().zip(&cols.min[..rendered_len]).enumerate() {
             let inl = cells.get(j).unwrap_or(&empty);
             let col_align = if self.s.table_align { align.get(j).copied().unwrap_or_default() } else { Align::Start };
-            // A cell's words read their own way, and its column keeps the table's alignment: a
-            // path in an Arabic table still starts at the column's right.
-            let (dir, runs) = super::bidi::inline_dir_and_units(inl);
-            let align = match col_align {
-                Align::Start if dir.is_some() && dir != table_dir => Align::End,
-                Align::End if dir.is_some() && dir != table_dir => Align::Start,
-                a => a,
-            };
             let images = maps.get(j).map_or(&[][..], |m| &*m.1);
-            let child = if inl.spans.is_empty()
-                && inl.links.is_empty()
-                && images.is_empty()
-                && self.inline_text.is_none()
-                && self.highlights.is_empty()
-                && self.emoji.is_none()
-                && inl.text.is_ascii()
+            let no_hooks = images.is_empty() && self.inline_text.is_none() && self.highlights.is_empty() && self.emoji.is_none();
+            let child = if no_hooks
+                && self.code_link.is_none()
+                && let Some(inner) = single_padded_code_inner(inl)
+                && (!self.s.shortcut_keycaps || super::shortcuts::parse_shortcut_strokes(inner).is_none())
+                && let Some(tpl) = code_tpl.get_or_init(|| self.cached_code_cell_template(font)).as_ref()
             {
-                let mut cell_text = rich(inl.text.clone(), Vec::new()).font(font).color(color).align(align).wrap_greedy();
-                if self.wrap_anywhere {
-                    cell_text = cell_text.wrap_anywhere();
-                }
-                let content = col_motion(
-                    super::bidi::apply_inline_bidi_with(self.with_reveal(cell_text).w_full(), inl, dir, runs),
-                    live_cols,
-                );
-                let content = if live_cols && col_align == Align::Start && align == Align::Start {
-                    content.glide_wrap()
-                } else {
-                    content
-                };
-                self.select(content)
+                self.single_padded_code_cell(&inl.text, inner.len(), tpl, font, color, col_align, live_cols)
             } else {
-                let (resolved, code_ranges) = self.resolve_links_with_code(inl);
-                let shortcuts = self.shortcut_hits(&resolved);
-                let link_pills = self.resolve_link_pills(&resolved);
-                let mut highlights = self.linked_code_chip_highlights(&code_ranges, &link_pills);
-                highlights.extend(self.text_highlights_ranked(&inl.text, maps.get(j)));
-                let (mut spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &code_ranges, &shortcuts, &link_pills, font);
-                let kind =
-                    if cell_role == "columnheader" { InlineBlockKind::TableHeader } else { InlineBlockKind::TableCell };
-                let mut decor = self.inline_decorations(kind, &resolved, images, &shortcuts, font, color);
-                if let Some(d) = &mut decor {
-                    spans.append(&mut d.spans);
-                    highlights.extend(d.highlights.drain(..).map(|th| (th, 0u8)));
+                // A cell's words read their own way, and its column keeps the table's alignment: a
+                // path in an Arabic table still starts at the column's right.
+                let (dir, runs) = super::bidi::inline_dir_and_units(inl);
+                let align = match col_align {
+                    Align::Start if dir.is_some() && dir != table_dir => Align::End,
+                    Align::End if dir.is_some() && dir != table_dir => Align::Start,
+                    a => a,
+                };
+                if no_hooks && inl.spans.is_empty() && inl.links.is_empty() && inl.text.is_ascii() {
+                    let mut cell_text = rich(inl.text.clone(), Vec::new()).font(font).color(color).align(align).wrap_greedy();
+                    if self.wrap_anywhere {
+                        cell_text = cell_text.wrap_anywhere();
+                    }
+                    let content = col_motion(
+                        super::bidi::apply_inline_bidi_with(self.with_reveal(cell_text).w_full(), inl, dir, runs),
+                        live_cols,
+                    );
+                    let content = if live_cols && col_align == Align::Start && align == Align::Start {
+                        content.glide_wrap()
+                    } else {
+                        content
+                    };
+                    self.select(content)
+                } else {
+                    let (resolved, code_ranges) = self.resolve_links_with_code(inl);
+                    let shortcuts = self.shortcut_hits(&resolved);
+                    let link_pills = self.resolve_link_pills(&resolved);
+                    let mut highlights = self.linked_code_chip_highlights(&code_ranges, &link_pills);
+                    highlights.extend(self.text_highlights_ranked(&inl.text, maps.get(j)));
+                    let (mut spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &code_ranges, &shortcuts, &link_pills, font);
+                    let kind =
+                        if cell_role == "columnheader" { InlineBlockKind::TableHeader } else { InlineBlockKind::TableCell };
+                    let mut decor = self.inline_decorations(kind, &resolved, images, &shortcuts, font, color);
+                    if let Some(d) = &mut decor {
+                        spans.append(&mut d.spans);
+                        highlights.extend(d.highlights.drain(..).map(|th| (th, 0u8)));
+                    }
+                    // Only plain start-aligned labels can move independently of line boxes.
+                    let glide = live_cols && col_align == Align::Start && align == Align::Start
+                        && resolved.spans.is_empty() && resolved.links.is_empty() && images.is_empty()
+                        && shortcuts.is_empty() && decor.is_none() && highlights.is_empty();
+                    let mut cell_text = rich(inl.text.clone(), spans).font(font).color(color).align(align).wrap_greedy();
+                    if !span_styles.is_empty() {
+                        cell_text = cell_text.span_styles(span_styles);
+                    }
+                    if self.wrap_anywhere {
+                        cell_text = cell_text.wrap_anywhere();
+                    }
+                    let cell_text = links::apply_link_pills(cell_text, &link_pills);
+                    let content = self.with_shortcuts(
+                        self.with_emoji(self.with_math(cell_text, inl, font, color), inl, font),
+                        &shortcuts,
+                        &resolved,
+                        &highlights,
+                        font,
+                        color,
+                    );
+                    let content = self.with_inline_decorations(content, decor);
+                    let content = self.with_reveal(content).w_full();
+                    let content = super::bidi::apply_inline_bidi_with(content, inl, dir, runs);
+                    let content = col_motion(content, live_cols);
+                    let content = if glide { content.glide_wrap() } else { content };
+                    self.select_inline_resolved(
+                        content,
+                        &resolved,
+                        &code_ranges,
+                        &link_pills,
+                        highlights.into_iter().map(|(th, _)| th).collect(),
+                    )
                 }
-                // Only plain start-aligned labels can move independently of line boxes.
-                let glide = live_cols && col_align == Align::Start && align == Align::Start
-                    && resolved.spans.is_empty() && resolved.links.is_empty() && images.is_empty()
-                    && shortcuts.is_empty() && decor.is_none() && highlights.is_empty();
-                let mut cell_text = rich(inl.text.clone(), spans).font(font).color(color).align(align).wrap_greedy();
-                if !span_styles.is_empty() {
-                    cell_text = cell_text.span_styles(span_styles);
-                }
-                if self.wrap_anywhere {
-                    cell_text = cell_text.wrap_anywhere();
-                }
-                let cell_text = links::apply_link_pills(cell_text, &link_pills);
-                let content = self.with_shortcuts(
-                    self.with_emoji(self.with_math(cell_text, inl, font, color), inl, font),
-                    &shortcuts,
-                    &resolved,
-                    &highlights,
-                    font,
-                    color,
-                );
-                let content = self.with_inline_decorations(content, decor);
-                let content = self.with_reveal(content).w_full();
-                let content = super::bidi::apply_inline_bidi_with(content, inl, dir, runs);
-                let content = col_motion(content, live_cols);
-                let content = if glide { content.glide_wrap() } else { content };
-                self.select_inline_resolved(
-                    content,
-                    &resolved,
-                    &code_ranges,
-                    &link_pills,
-                    highlights.into_iter().map(|(th, _)| th).collect(),
-                )
             };
             // Full width: each column's share of the row is its share of the natural width, so
             // a wider row widens columns in proportion and a narrower one shrinks them as

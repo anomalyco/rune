@@ -4,6 +4,8 @@ use super::*;
 
 mod batch;
 use batch::RowReq;
+pub(super) use batch::{CodeCellTpl, single_padded_code_inner};
+pub(in crate::markdown) use batch::CodeTplCache;
 
 /// Estimated bytes of column widths kept beyond the tables on screen.
 const WIDTHS_BYTES: usize = 512 << 10;
@@ -93,9 +95,29 @@ pub(super) struct Columns {
 
 /// One row's unpadded `natural` and `fit` widths per column, cached so adding or editing a row
 /// measures only that row rather than every settled row in the table.
-struct RowWidths {
-    natural: Box<[f32]>,
-    fit: Box<[f32]>,
+#[derive(Clone)]
+struct RowWidths(Rc<[f32]>);
+
+impl RowWidths {
+    #[inline]
+    fn from_slice(data: &[f32]) -> Self {
+        Self(Rc::from(data))
+    }
+
+    #[inline]
+    fn cols(&self) -> usize {
+        self.0.len() / 2
+    }
+
+    #[inline]
+    fn natural(&self) -> &[f32] {
+        &self.0[..self.0.len() / 2]
+    }
+
+    #[inline]
+    fn fit(&self) -> &[f32] {
+        &self.0[self.0.len() / 2..]
+    }
 }
 
 /// Water-filling widths for [`TableShrink::WidestFirst`]: finds the common cap `t` so each column
@@ -194,7 +216,7 @@ struct PrefixWidths {
 
 struct TableMetricCaches {
     widths: Budget<(u64, u64), Rc<Columns>>,
-    row_widths: Budget<(u64, u64), Rc<RowWidths>>,
+    row_widths: Budget<(u64, u64), RowWidths>,
     prefix_widths: Budget<(u64, u64), PrefixWidths>,
 }
 
@@ -365,24 +387,20 @@ impl Renderer<'_> {
             LAST_SAMPLED_BODY_ROWS.with(|c| c.set(rows.len() - start_idx));
             let delta = rows.len() - start_idx;
             let mut reqs = Vec::with_capacity(delta + 1);
-            for i in start_idx..rows.len() {
-                let rkey = self.table_row_width_key(
-                    &rows[i],
-                    pt.rows.get(i),
-                    (n, false, self.s.text),
-                    body,
-                    inline_code_key,
-                    mk,
-                );
-                reqs.push(RowReq {
-                    rkey,
-                    cells: &rows[i],
-                    maps: row_maps.get(i).map_or(&[][..], Vec::as_slice),
-                    font: body,
-                    kind: InlineBlockKind::TableCell,
-                    color: self.s.text,
-                    store: !open_first,
-                });
+            if delta > 0 {
+                let body_prefix = self.table_row_width_prefix((n, false, self.s.text), body, inline_code_key, mk);
+                for i in start_idx..rows.len() {
+                    let rkey = self.finish_table_row_width_key(&body_prefix, &rows[i], pt.rows.get(i), n);
+                    reqs.push(RowReq {
+                        rkey,
+                        cells: &rows[i],
+                        maps: row_maps.get(i).map_or(&[][..], Vec::as_slice),
+                        font: body,
+                        kind: InlineBlockKind::TableCell,
+                        color: self.s.text,
+                        store: !open_first,
+                    });
+                }
             }
             reqs.push(RowReq {
                 rkey: head_rkey,
@@ -395,15 +413,16 @@ impl Renderer<'_> {
             });
             let measured = self.measure_rows_batched(&reqs, n, head, body, true, &caches, &mut is_settled);
             for rw in &measured[..delta] {
-                if rw.natural.len() == n && rw.fit.len() == n {
+                if rw.cols() == n {
+                    let (nat, fit) = (rw.natural(), rw.fit());
                     for j in 0..n {
-                        body_natural[j] = body_natural[j].max(rw.natural[j]);
-                        body_fit[j] = body_fit[j].max(rw.fit[j]);
+                        body_natural[j] = body_natural[j].max(nat[j]);
+                        body_fit[j] = body_fit[j].max(fit[j]);
                     }
                 }
             }
             let head_rw = &measured[delta];
-            let head_min: Vec<f32> = head_rw.fit.iter().map(|w| w.min(cap)).collect();
+            let head_min: Vec<f32> = head_rw.fit().iter().map(|w| w.min(cap)).collect();
             let body_min: Vec<f32> = body_fit.iter().map(|w| w.min(cap)).collect();
             let [head_x, body_x] = [self.head_pad()[0], self.s.table_pad[0]];
             let padded = |h: &[f32], b: &[f32]| -> Vec<f32> {
@@ -412,9 +431,9 @@ impl Renderer<'_> {
                     .collect()
             };
             let cols = Rc::new(Columns {
-                natural: padded(&head_rw.natural, &body_natural),
+                natural: padded(head_rw.natural(), &body_natural),
                 min: padded(&head_min, &body_min),
-                fit: padded(&head_rw.fit, &body_fit),
+                fit: padded(head_rw.fit(), &body_fit),
             });
             let prefix_hash = pt.prefix_hash(rows.len());
             if (prefix_hash.is_some() || fast_key.is_some()) && is_settled() {
@@ -445,19 +464,17 @@ impl Renderer<'_> {
                 inline_code_key,
                 mk,
             );
-            let row_key = |i: usize| {
-                self.table_row_width_key(
-                    &rows[i],
-                    pre.and_then(|p| p.rows.get(i)),
-                    (n, false, self.s.text),
-                    body,
-                    inline_code_key,
-                    mk,
-                )
-            };
-            let body_rkeys: Vec<(u64, u64)> = match &sample_indices {
-                Some(indices) => indices.iter().map(|&i| row_key(i)).collect(),
-                None => (0..rows.len()).map(row_key).collect(),
+            let body_rkeys: Vec<(u64, u64)> = if measured_body_len == 0 {
+                Vec::new()
+            } else {
+                let body_prefix = self.table_row_width_prefix((n, false, self.s.text), body, inline_code_key, mk);
+                let row_key = |i: usize| {
+                    self.finish_table_row_width_key(&body_prefix, &rows[i], pre.and_then(|p| p.rows.get(i)), n)
+                };
+                match &sample_indices {
+                    Some(indices) => indices.iter().map(|&i| row_key(i)).collect(),
+                    None => (0..rows.len()).map(row_key).collect(),
+                }
             };
             let key = if let Some(fk) = fast_key {
                 fk
@@ -522,17 +539,18 @@ impl Renderer<'_> {
         let measured = self.measure_rows_batched(&reqs, n, head, body, has_metrics, &caches, &mut is_settled);
         let head_rw = &measured[0];
         let (mut head_natural, mut head_fit) = (vec![0.0f32; n], vec![0.0f32; n]);
-        if head_rw.natural.len() == n && head_rw.fit.len() == n {
-            head_natural.copy_from_slice(&head_rw.natural);
-            head_fit.copy_from_slice(&head_rw.fit);
+        if head_rw.cols() == n {
+            head_natural.copy_from_slice(head_rw.natural());
+            head_fit.copy_from_slice(head_rw.fit());
         }
         let head_min: Vec<f32> = head_fit.iter().map(|w| w.min(cap)).collect();
         let (mut body_natural, mut body_fit) = (vec![0.0f32; n], vec![0.0f32; n]);
         for rw in &measured[1..] {
-            if rw.natural.len() == n && rw.fit.len() == n {
+            if rw.cols() == n {
+                let (nat, fit) = (rw.natural(), rw.fit());
                 for j in 0..n {
-                    body_natural[j] = body_natural[j].max(rw.natural[j]);
-                    body_fit[j] = body_fit[j].max(rw.fit[j]);
+                    body_natural[j] = body_natural[j].max(nat[j]);
+                    body_fit[j] = body_fit[j].max(fit[j]);
                 }
             }
         }

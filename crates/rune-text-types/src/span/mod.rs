@@ -108,9 +108,23 @@ impl Span {
 
     /// What [`Self::affects_layout`] depends on, hashed into a layout's key.
     #[doc(hidden)]
+    #[inline(always)]
     pub fn hash_layout(&self, h: &mut impl std::hash::Hasher) {
-        use std::hash::Hash;
-        (self.start, self.end, self.layout_attr_key()).hash(h);
+        // Compiler-checked destructuring: every new layout-affecting field must be packed below.
+        let Self { start, end, weight, mono, size, color: _, bg, bg_pad, underline, italic } = self;
+        let w0 = u64::from(*start) | (u64::from(*end) << 32);
+        let flags = u64::from(*mono)
+            | (u64::from(*italic) << 1)
+            | (u64::from(bg.is_some()) << 2)
+            | (u64::from(underline.is_some()) << 3)
+            | (u64::from(weight.is_some()) << 4)
+            | (u64::from(size.is_some()) << 5);
+        let w1 = flags | (u64::from(weight.map_or(0, f32::to_bits)) << 32);
+        let w2 = u64::from(size.map_or(0, f32::to_bits))
+            | (u64::from(bg.map_or(0, |_| bg_pad.to_bits())) << 32);
+        h.write_u64(w0);
+        h.write_u64(w1);
+        h.write_u64(w2);
     }
 
     /// Non-range fields that affect shaping, line metrics, or decorations.

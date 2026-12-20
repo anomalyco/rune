@@ -1,16 +1,46 @@
 //! Per-render memo base digest ([`Renderer`] and [`Markdown`] config hashed once per
 //! `with_renderer` scope) and the test-only block build counters.
 
+#[cfg(test)]
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::hash::Hash;
 
 use super::super::Markdown;
 use super::super::render::Renderer;
 use super::PairHasher;
 
+struct BaseEntry {
+    addr: usize,
+    digest: (u64, u64),
+    block: PairHasher,
+    item: PairHasher,
+    table_row: PairHasher,
+}
+
+#[inline]
+fn seeded_tag(tag: u8, digest: (u64, u64)) -> PairHasher {
+    let mut h = PairHasher::new();
+    (tag, digest).hash(&mut h);
+    h
+}
+
+impl BaseEntry {
+    fn new(r: &Renderer<'_>) -> Self {
+        let digest = compute_base(r);
+        Self {
+            addr: std::ptr::from_ref(r).addr(),
+            digest,
+            block: seeded_tag(1, digest),
+            item: seeded_tag(2, digest),
+            table_row: seeded_tag(4, digest),
+        }
+    }
+}
+
 rune_core::tls::thread_local! {
     // Scoped synchronous build cursor restored on `Drop` by `with_renderer`; never persists past a render.
-    static BASE: Cell<Option<(usize, (u64, u64))>> = const { Cell::new(None) };
+    static BASE: RefCell<Option<BaseEntry>> = const { RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -35,9 +65,14 @@ pub(in crate::markdown) fn note_block_builds(n: usize) {
 }
 
 pub(in crate::markdown) fn with_renderer<R>(r: &Renderer<'_>, f: impl FnOnce() -> R) -> R {
-    struct Reset(Option<(usize, (u64, u64))>);
-    impl Drop for Reset { fn drop(&mut self) { BASE.set(self.0); } }
-    let _reset = Reset(BASE.replace(Some((std::ptr::from_ref(r).addr(), compute_base(r)))));
+    struct Reset(Option<BaseEntry>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BASE.with_borrow_mut(|slot| *slot = self.0.take());
+        }
+    }
+    let entry = BaseEntry::new(r);
+    let _reset = Reset(BASE.with_borrow_mut(|slot| slot.replace(entry)));
     f()
 }
 
@@ -47,7 +82,7 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
     let Renderer {
         cfg, tail_para_closed: _, s, sources: _, source_base: _, next_source: _, next_diff: _, tasks: _, task_base: _, next_task: _,
         current_block_key: _, current_top_block: _, doc_id, fence_doc: _, verified_stream: _, code_frame: _, trailing_last_line: _, flow: _,
-        settled_greedy_tail: _, pad_cache: _,
+        settled_greedy_tail: _, pad_cache: _, code_tpl_cache: _,
     } = r;
     let Markdown {
         // Stable block paths change only the outer groups, never a cached block.
@@ -83,9 +118,28 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
 impl Renderer<'_> {
     pub(in crate::markdown) fn base_hash(&self) -> (u64, u64) {
         let addr = std::ptr::from_ref(self).addr();
-        match BASE.get() {
-            Some((a, d)) if a == addr => d,
-            _ => compute_base(self),
-        }
+        BASE.with_borrow(|slot| slot.as_ref().filter(|e| e.addr == addr).map(|e| e.digest))
+            .unwrap_or_else(|| compute_base(self))
+    }
+
+    #[inline]
+    pub(in crate::markdown) fn block_hasher(&self) -> PairHasher {
+        let addr = std::ptr::from_ref(self).addr();
+        BASE.with_borrow(|slot| slot.as_ref().filter(|e| e.addr == addr).map(|e| e.block.clone()))
+            .unwrap_or_else(|| seeded_tag(1, compute_base(self)))
+    }
+
+    #[inline]
+    pub(in crate::markdown) fn item_hasher(&self) -> PairHasher {
+        let addr = std::ptr::from_ref(self).addr();
+        BASE.with_borrow(|slot| slot.as_ref().filter(|e| e.addr == addr).map(|e| e.item.clone()))
+            .unwrap_or_else(|| seeded_tag(2, compute_base(self)))
+    }
+
+    #[inline]
+    pub(in crate::markdown) fn table_row_hasher(&self) -> PairHasher {
+        let addr = std::ptr::from_ref(self).addr();
+        BASE.with_borrow(|slot| slot.as_ref().filter(|e| e.addr == addr).map(|e| e.table_row.clone()))
+            .unwrap_or_else(|| seeded_tag(4, compute_base(self)))
     }
 }

@@ -20,6 +20,7 @@ mod hash_walk;
 #[cfg(test)]
 pub(super) use base::{block_builds, reset_block_builds};
 pub(super) use base::{note_block_build, note_block_builds, with_renderer};
+pub(super) use hash_walk::write_u64s;
 
 pub(super) struct HashFmt<'a, H>(pub(super) &'a mut H);
 
@@ -599,9 +600,70 @@ pub(super) fn rebuild_list_meta(start: Option<u64>, items: Box<[PreItem]>) -> Rc
     ))
 }
 
+fn precompute_table(t: &Table, map_opt: Option<&BlockMap>) -> Rc<PreBlock> {
+    let (head_maps, row_maps) = table_cell_maps(map_opt);
+    let head = precompute_row(&t.head, head_maps);
+    let rows = t
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| precompute_row(r, row_maps.get(i).map_or(&[][..], Vec::as_slice)))
+        .collect();
+    rebuild_table_meta(t, head, rows)
+}
+
+fn precompute_leaf(b: &Block, map: Option<&BlockMap>) -> Rc<PreBlock> {
+    let (mut h, mut flags, mut dir, mut links, mut src_n, mut diff_n) =
+        (PairHasher::new(), 0u8, None, Vec::new(), 0u32, 0u32);
+    match (b, map) {
+        (Block::Para(inl), Some(BlockMap::DeepTail { lines, .. })) => {
+            dir = bidi::inline_dir(inl);
+            (11u8, *lines as usize, &inl.text).hash(&mut h);
+        }
+        (Block::Para(inl), map_opt) => {
+            dir = bidi::inline_dir(inl);
+            1u8.hash(&mut h);
+            scan_inline(inl, inline_images(map_opt), &mut h, &mut flags, &mut links);
+        }
+        (Block::Heading(level, inl), map_opt) => {
+            dir = bidi::inline_dir(inl);
+            (2u8, *level).hash(&mut h);
+            scan_inline(inl, inline_images(map_opt), &mut h, &mut flags, &mut links);
+        }
+        (Block::Code(code), _) => {
+            flags |= HAS_CODE;
+            src_n = 1;
+            (3u8, code).hash(&mut h);
+        }
+        (Block::Diff(src), map_opt) => {
+            flags |= HAS_DIFF;
+            diff_n = 1;
+            let open = matches!(map_opt, Some(BlockMap::Diff { open: true, .. }));
+            (4u8, open, src).hash(&mut h);
+        }
+        (Block::Mermaid(src), _) => {
+            flags |= HAS_MERMAID;
+            src_n = 1;
+            (5u8, src).hash(&mut h);
+        }
+        (Block::Rule, _) => 6u8.hash(&mut h),
+        (Block::Image { src, alt, title }, _) => {
+            flags |= HAS_IMAGE;
+            (7u8, src, alt, title).hash(&mut h);
+        }
+        (Block::Table(_) | Block::Quote(_) | Block::List { .. }, _) => unreachable!(),
+    }
+    Rc::new(PreBlock::new(h.finish128(), flags, dir, links.into_boxed_slice(), (src_n, diff_n, 0), PreBlockExtra::None))
+}
+
 /// Precomputes `root_b`'s 128-bit digest tree iteratively (`O(1)` call stack at up to `511` nested
 /// container levels).
 pub(super) fn precompute_block(root_b: &Block, root_map: Option<&BlockMap>) -> Rc<PreBlock> {
+    match root_b {
+        Block::Quote(_) | Block::List { .. } => {}
+        Block::Table(t) => return precompute_table(t, root_map),
+        _ => return precompute_leaf(root_b, root_map),
+    }
     enum Step<'a> { Enter(&'a Block, Option<&'a BlockMap>), FinishQuote(usize), FinishItem(usize), FinishList(Option<u64>, usize) }
     let (mut vals, mut items_stack, mut stack) = (Vec::new(), Vec::new(), vec![Step::Enter(root_b, root_map)]);
     while let Some(step) = stack.pop() {
@@ -621,34 +683,8 @@ pub(super) fn precompute_block(root_b: &Block, root_map: Option<&BlockMap>) -> R
                         for (j, child) in item.iter().enumerate().rev() { stack.push(Step::Enter(child, imap.get(j))); }
                     }
                 }
-                (Block::Table(t), map_opt) => {
-                    let (head_maps, row_maps) = table_cell_maps(map_opt);
-                    let head = precompute_row(&t.head, head_maps);
-                    let rows = t.rows.iter().enumerate().map(|(i, r)| precompute_row(r, row_maps.get(i).map_or(&[][..], Vec::as_slice))).collect();
-                    vals.push(rebuild_table_meta(t, head, rows));
-                }
-                _ => {
-                    let (mut h, mut flags, mut dir, mut links, mut src_n, mut diff_n) = (PairHasher::new(), 0u8, None, Vec::new(), 0u32, 0u32);
-                    match (b, map) {
-                        (Block::Para(inl), Some(BlockMap::DeepTail { lines, .. })) => { dir = bidi::inline_dir(inl); (11u8, *lines as usize, &inl.text).hash(&mut h); }
-                        (Block::Para(inl), map_opt) => { dir = bidi::inline_dir(inl); 1u8.hash(&mut h); scan_inline(inl, inline_images(map_opt), &mut h, &mut flags, &mut links); }
-                        (Block::Heading(level, inl), map_opt) => { dir = bidi::inline_dir(inl); (2u8, *level).hash(&mut h); scan_inline(inl, inline_images(map_opt), &mut h, &mut flags, &mut links); }
-                        (Block::Code(code), _) => { flags |= HAS_CODE; src_n = 1; (3u8, code).hash(&mut h); }
-                        (Block::Diff(src), map_opt) => { flags |= HAS_DIFF; diff_n = 1; let open = matches!(map_opt, Some(BlockMap::Diff { open: true, .. })); (4u8, open, src).hash(&mut h); }
-                        (Block::Mermaid(src), _) => { flags |= HAS_MERMAID; src_n = 1; (5u8, src).hash(&mut h); }
-                        (Block::Rule, _) => 6u8.hash(&mut h),
-                        (Block::Image { src, alt, title }, _) => { flags |= HAS_IMAGE; (7u8, src, alt, title).hash(&mut h); }
-                        (Block::Table(_) | Block::Quote(_) | Block::List { .. }, _) => unreachable!(),
-                    }
-                    vals.push(Rc::new(PreBlock::new(
-                        h.finish128(),
-                        flags,
-                        dir,
-                        links.into_boxed_slice(),
-                        (src_n, diff_n, 0),
-                        PreBlockExtra::None,
-                    )));
-                }
+                (Block::Table(t), map_opt) => vals.push(precompute_table(t, map_opt)),
+                _ => vals.push(precompute_leaf(b, map)),
             },
             Step::FinishQuote(n) => { let inner = vals.split_off(vals.len() - n).into_boxed_slice(); vals.push(rebuild_quote_meta(inner)); }
             Step::FinishItem(n) => { let children = vals.split_off(vals.len() - n).into_boxed_slice(); items_stack.push(rebuild_item_meta(children)); }

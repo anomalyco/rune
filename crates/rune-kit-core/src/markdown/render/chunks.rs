@@ -497,7 +497,8 @@ impl Renderer<'_> {
                         self.next_task.set(task_at);
                         let mut sub = entry_cursor;
                         let mut sub_qpc = plain::QuotePlainCache::default();
-                        let mut g_col = col().key(format!("g{g}")).w_full();
+                        let mut key_buf = [0u8; 24];
+                        let mut g_col = col().key(super::fmt_prefixed_usize(&mut key_buf, b'g', g)).w_full();
                         for c in 0..GROUP_SIZE {
                             let l_start = g_start + c * LEAF_SIZE;
                             let l_end = l_start + LEAF_SIZE;
@@ -505,7 +506,7 @@ impl Renderer<'_> {
                                 blocks, pre, maps, dirs, &mut sub_qpc,
                                 l_start..l_end, false, false, &mut sub,
                             );
-                            g_col = g_col.child(leaf.key(format!("c{c}")));
+                            g_col = g_col.child(leaf.key(super::fmt_prefixed_usize(&mut key_buf, b'c', c)));
                         }
                         debug_assert_eq!(self.next_source.get(), src_at + summary.src_n as usize);
                         debug_assert_eq!(self.next_diff.get(), diff_at + summary.diff_n as usize);
@@ -522,7 +523,8 @@ impl Renderer<'_> {
             }
 
             let leaf_count = (g_end - g_start).div_ceil(LEAF_SIZE);
-            let mut g_col = col().key(format!("g{g}")).w_full();
+            let mut key_buf = [0u8; 24];
+            let mut g_col = col().key(super::fmt_prefixed_usize(&mut key_buf, b'g', g)).w_full();
             for c in 0..leaf_count {
                 let leaf_idx = g * GROUP_SIZE + c;
                 let l_start = g_start + c * LEAF_SIZE;
@@ -551,7 +553,8 @@ impl Renderer<'_> {
                             debug_assert_eq!(f32_bits(sub.prev_mb), f32_bits(collapsed_bottom(&blocks[l_end - 1], self.s, l_end - 1, false)));
                             debug_assert_eq!(sub.after_heading, summary.meta_flags & CHUNK_ENDS_HEADING != 0);
                             debug_assert_eq!(sub.last_dir, summary.last_dir.or(entry_cursor.last_dir));
-                            leaf.key(format!("c{c}"))
+                            let mut c_buf = [0u8; 24];
+                            leaf.key(super::fmt_prefixed_usize(&mut c_buf, b'c', c))
                         });
                         self.advance_chunk_state(blocks, l_end, summary, &mut cursor, src_at, diff_at, task_at);
                         g_col = g_col.child(leaf_el);
@@ -563,7 +566,7 @@ impl Renderer<'_> {
                     blocks, pre, maps, dirs, &mut quote_plain_cache,
                     l_start..l_end, true, is_final, &mut cursor,
                 );
-                g_col = g_col.child(leaf.key(format!("c{c}")));
+                g_col = g_col.child(leaf.key(super::fmt_prefixed_usize(&mut key_buf, b'c', c)));
             }
             root = root.child(g_col);
         }

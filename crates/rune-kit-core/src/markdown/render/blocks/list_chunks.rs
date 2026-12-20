@@ -237,21 +237,7 @@ impl Renderer<'_> {
                         self.next_task.set(task_at);
                         self.flow.set(flow);
                         let mut sub_qpc = plain::QuotePlainCache::default();
-                        let body = self.run_frames(
-                            vec![RenderFrame::blocks(
-                                item,
-                                ipre.map(|p| &*p.inner),
-                                imap,
-                                false,
-                                true,
-                                false,
-                                false,
-                                col().w_full(),
-                            )],
-                            dirs,
-                            &mut sub_qpc,
-                            None,
-                        );
+                        let body = self.render_settled_item_body(item, ipre, imap, dirs, &mut sub_qpc);
                         debug_assert_eq!(self.next_source.get(), src_at + src_n);
                         debug_assert_eq!(self.next_diff.get(), diff_at + diff_n);
                         debug_assert_eq!(self.next_task.get(), task_at + task_n);

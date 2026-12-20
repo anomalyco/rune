@@ -613,6 +613,7 @@ impl Renderer<'_> {
             if self.wrap_anywhere {
                 chunk_text = chunk_text.wrap_anywhere();
             }
+            let mut key_buf = [0u8; 24];
             let node = self
                 .select(
                     self.with_reveal(chunk_text)
@@ -620,7 +621,7 @@ impl Renderer<'_> {
                         .copy_prefix(pad.clone())
                         .copy_breaks(if chunk_idx == 0 { 2 } else { 1 }, if is_last { 2 } else { 1 }),
                 )
-                .key(format!("c{chunk_idx}"));
+                .key(super::fmt_prefixed_usize(&mut key_buf, b'c', chunk_idx));
             card = card.child(node);
             chunk_idx += 1;
             if is_last {

@@ -195,3 +195,79 @@ fn settled_code_and_diff_card_digests_match_pre_block_digest() {
         assert_eq!(r.settled_diff_card_digest(diff, Some(diff_pre.digest), true, diff_map), None);
     });
 }
+
+#[test]
+fn preseeded_hashers_and_table_prefixes_match_fresh_and_direct_digests() {
+    let src = "# Heading\n\nParagraph with `code`.\n\n| K | V |\n|---|---|\n| `a` | 1 |\n| `b` | 2 |\n";
+    let (blocks, sources, tasks, _, _, maps) = crate::markdown::parser::parse_doc_with(src, Dialect::default());
+    let md = Markdown::new(src);
+    let style = MarkdownStyle::neutral(true);
+    let r = render::test_renderer(&md, &style, Rc::new(sources), Rc::new(tasks));
+
+    let fresh_tag = |tag: u8, base: (u64, u64)| {
+        let mut h = PairHasher::new();
+        (tag, base, "probe").hash(&mut h);
+        h.finish128()
+    };
+    let finish_seeded = |mut h: PairHasher| {
+        "probe".hash(&mut h);
+        h.finish128()
+    };
+
+    let base_out = r.base_hash();
+    let outside = (finish_seeded(r.block_hasher()), finish_seeded(r.item_hasher()), finish_seeded(r.table_row_hasher()));
+    with_renderer(&r, || {
+        assert_eq!(r.base_hash(), base_out);
+        assert_eq!(finish_seeded(r.block_hasher()), fresh_tag(1, base_out));
+        assert_eq!(finish_seeded(r.item_hasher()), fresh_tag(2, base_out));
+        assert_eq!(finish_seeded(r.table_row_hasher()), fresh_tag(4, base_out));
+        assert_eq!((finish_seeded(r.block_hasher()), finish_seeded(r.item_hasher()), finish_seeded(r.table_row_hasher())), outside);
+
+        let pb_para = precompute_block(&blocks[1], maps.get(1));
+        let d_base = r.settled_block_digest(&blocks[1], Some(&pb_para), &maps[1], "b1", 0.0, None, false, (0, 0), (0, 0)).unwrap();
+        assert_ne!(d_base, r.settled_block_digest(&blocks[1], Some(&pb_para), &maps[1], "b2", 0.0, None, false, (0, 0), (0, 0)).unwrap());
+        assert_ne!(d_base, r.settled_block_digest(&blocks[1], Some(&pb_para), &maps[1], "b1", 8.0, None, false, (0, 0), (0, 0)).unwrap());
+        assert_ne!(d_base, r.settled_block_digest(&blocks[1], Some(&pb_para), &maps[1], "b1", 0.0, Some(rune::Direction::Ltr), false, (0, 0), (0, 0)).unwrap());
+        assert_ne!(d_base, r.settled_block_digest(&blocks[1], Some(&pb_para), &maps[1], "b1", 0.0, Some(rune::Direction::Rtl), false, (0, 0), (0, 0)).unwrap());
+        assert_ne!(d_base, r.settled_block_digest(&blocks[1], Some(&pb_para), &maps[1], "b1", 0.0, None, true, (0, 0), (0, 0)).unwrap());
+
+        let Block::Table(t) = &blocks[2] else { panic!("expected table") };
+        let pb_tbl = precompute_block(&blocks[2], maps.get(2));
+        let pt = pb_tbl.table().expect("pre table");
+        let natural = [40.0f32, 30.0];
+        let min = [20.0f32, 15.0];
+        let widths = [44.0f32, 36.0];
+        let font = r.body_font();
+        for w in [None, Some(&widths[..])] {
+            let prefix = r
+                .table_row_digest_prefix(&t.align, None, &natural, &min, w, font, style.text, style.table_pad, "cell")
+                .expect("prefix");
+            for (i, cells) in t.rows.iter().enumerate() {
+                let key = format!("r{i}");
+                let extra = 4u64 | ((i as u64) << 5);
+                let via_prefix = r.finish_table_row_digest(&prefix, cells, pt.rows.get(i), &[], &key, extra);
+                let direct = r.settled_table_row_digest(
+                    cells, pt.rows.get(i), &[], &t.align, None, &natural, &min, w, font, style.text, style.table_pad, "cell", &key, extra,
+                );
+                assert_eq!(via_prefix, direct);
+            }
+        }
+
+        let inline_code_key = (
+            style.inline_code_scale.to_bits(),
+            style.inline_code_weight.to_bits(),
+            style.inline_code_pad.to_bits(),
+            style.strong_weight.to_bits(),
+            style.shortcut_keycaps,
+            style.body.family,
+            style.code_block.features,
+        );
+        let mk = (1u64, (2u64, 3u64));
+        let wk_prefix = r.table_row_width_prefix((2, false, style.text), font, inline_code_key, mk);
+        for (i, cells) in t.rows.iter().enumerate() {
+            let via_prefix = r.finish_table_row_width_key(&wk_prefix, cells, pt.rows.get(i), 2);
+            let direct = r.table_row_width_key(cells, pt.rows.get(i), (2, false, style.text), font, inline_code_key, mk);
+            assert_eq!(via_prefix, direct);
+        }
+    });
+}

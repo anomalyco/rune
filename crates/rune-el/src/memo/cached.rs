@@ -693,6 +693,7 @@ static DIGEST_SEEDS: std::sync::LazyLock<(
 /// Shared with `rune-kit`'s Markdown memoising so a subtree digest hashes each input once in
 /// both crates.
 #[doc(hidden)]
+#[derive(Clone)]
 pub struct PairHasher {
     a: std::collections::hash_map::DefaultHasher,
     b: std::collections::hash_map::DefaultHasher,
@@ -703,10 +704,7 @@ impl PairHasher {
     pub fn new() -> Self {
         use std::hash::BuildHasher;
         let (sa, sb) = &*DIGEST_SEEDS;
-        Self {
-            a: sa.build_hasher(),
-            b: sb.build_hasher(),
-        }
+        Self { a: sa.build_hasher(), b: sb.build_hasher() }
     }
 
     #[inline]
@@ -917,5 +915,32 @@ mod pair_hasher_tests {
         bytes.extend_from_slice(&99usize.to_ne_bytes());
         raw.write(&bytes);
         assert_eq!(seq.finish128(), raw.finish128());
+    }
+
+    #[test]
+    fn clone_preserves_prefix_and_diverges_independently() {
+        let mut prefix = PairHasher::new();
+        prefix.write(b"shared-prefix");
+        prefix.write_u64(0x1234_5678_9abc_def0);
+
+        let mut left = prefix.clone();
+        left.write(b":left");
+        let mut right = prefix.clone();
+        right.write(b":right");
+
+        let mut fresh_left = PairHasher::new();
+        fresh_left.write(b"shared-prefix");
+        fresh_left.write_u64(0x1234_5678_9abc_def0);
+        fresh_left.write(b":left");
+
+        let mut fresh_right = PairHasher::new();
+        fresh_right.write(b"shared-prefix");
+        fresh_right.write_u64(0x1234_5678_9abc_def0);
+        fresh_right.write(b":right");
+
+        assert_eq!(left.finish128(), fresh_left.finish128());
+        assert_eq!(right.finish128(), fresh_right.finish128());
+        assert_ne!(left.finish128(), right.finish128());
+        assert_ne!(prefix.finish128(), left.finish128());
     }
 }

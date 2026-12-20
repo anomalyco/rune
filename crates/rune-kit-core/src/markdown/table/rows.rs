@@ -1,5 +1,30 @@
 //! The same row, including its memo key and selection wiring, in either a whole table or a window.
+use std::cell::OnceCell;
+
+use super::measure::CodeCellTpl;
 use super::*;
+pub(super) use crate::markdown::render::fmt_prefixed_usize;
+
+/// Table-constant state hoisted once per eager body-row loop in [`Renderer::table`].
+pub(super) struct BodyRowCtx<'a> {
+    pub(super) font: TextStyle,
+    pub(super) prefix: Option<&'a memo::PairHasher>,
+    pub(super) code_tpl: &'a OnceCell<Option<CodeCellTpl>>,
+}
+
+/// Packs a body row's styling discriminator bijectively into a single `u64` (zero collision risk
+/// across all three arms and all `radius.to_bits()` values).
+#[inline]
+fn pack_body_row_extra(card: bool, card_rule: bool, top_card_rule: bool, rounded: bool, radius: f32, live: bool) -> u64 {
+    let live_bit = u64::from(live) << 5;
+    if card {
+        2u64 | (u64::from(card_rule) << 3) | (u64::from(top_card_rule) << 4) | live_bit
+    } else if rounded {
+        4u64 | (1u64 << 3) | live_bit | (u64::from(radius.to_bits()) << 32)
+    } else {
+        4u64 | live_bit
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Rows<'a> {
@@ -59,13 +84,18 @@ impl Rows<'_> {
                     if clip { row.clip_corners([radius, radius, bottom, bottom]) } else { row }
                 }
             },
-            || renderer.table_row(&t.head, head_maps, &t.align, geom, font, s.table_head_text, pad, "columnheader", true).key("th"),
+            || {
+                let head_tpl = OnceCell::new();
+                renderer
+                    .table_row(&t.head, head_maps, &t.align, geom, font, s.table_head_text, pad, "columnheader", true, &head_tpl)
+                    .key("th")
+            },
         )
     }
 
-    pub(super) fn body(self, renderer: &Renderer<'_>, geom: &Geometry, i: usize, outline_clipped: bool) -> El {
+    pub(super) fn body(self, renderer: &Renderer<'_>, geom: &Geometry, i: usize, outline_clipped: bool, ctx: &BodyRowCtx<'_>) -> El {
         let Self { t, pre, row_maps, .. } = self;
-        renderer.body_row_el(
+        renderer.body_row_el_with(
             i,
             t.rows.len(),
             t.open,
@@ -76,6 +106,7 @@ impl Rows<'_> {
             geom,
             false,
             outline_clipped,
+            ctx,
         )
     }
 }
@@ -100,8 +131,45 @@ impl Renderer<'_> {
         top_card_rule: bool,
         outline_clipped: bool,
     ) -> El {
-        let s = self.s;
         let font = self.body_font();
+        let settled = !self.streaming || !open || i + 1 != row_count;
+        let prefix = settled
+            .then(|| {
+                self.table_row_digest_prefix(
+                    align,
+                    geom.dir,
+                    &geom.cols.natural,
+                    &geom.cols.min,
+                    geom.widths(),
+                    font,
+                    self.s.text,
+                    self.s.table_pad,
+                    "cell",
+                )
+            })
+            .flatten();
+        let code_tpl = OnceCell::new();
+        let ctx = BodyRowCtx { font, prefix: prefix.as_ref(), code_tpl: &code_tpl };
+        self.body_row_el_with(i, row_count, open, align, cells, maps, pre, geom, top_card_rule, outline_clipped, &ctx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn body_row_el_with(
+        &self,
+        i: usize,
+        row_count: usize,
+        open: bool,
+        align: &[Align],
+        cells: &[Inline],
+        maps: &[SpanMap],
+        pre: Option<&memo::PreRow>,
+        geom: &Geometry,
+        top_card_rule: bool,
+        outline_clipped: bool,
+        ctx: &BodyRowCtx<'_>,
+    ) -> El {
+        let s = self.s;
+        let font = ctx.font;
         let mut key_buf = [0u8; 24];
         let key = fmt_prefixed_usize(&mut key_buf, b'r', i);
         let live = self.has_streaming_motion();
@@ -110,33 +178,10 @@ impl Renderer<'_> {
         let card_rule = if top_card_rule { i > 0 } else { !last };
         let rounded = last && geom.ring.is_some() && s.table_row_hover.is_some() && !outline_clipped;
         let radius = (s.table_radius - geom.inset).max(0.0);
-        let extra = if card {
-            hash_of((2u8, card_rule, top_card_rule, live))
-        } else if rounded {
-            hash_of((4u8, true, radius.to_bits(), live))
-        } else {
-            hash_of((4u8, false, live))
-        };
+        let extra = pack_body_row_extra(card, card_rule, top_card_rule, rounded, radius, live);
         self.memoized_table_row(
             !self.streaming || !open || !last,
-            || {
-                self.settled_table_row_digest(
-                    cells,
-                    pre,
-                    maps,
-                    align,
-                    geom.dir,
-                    &geom.cols.natural,
-                    &geom.cols.min,
-                    geom.widths(),
-                    font,
-                    s.text,
-                    s.table_pad,
-                    "cell",
-                    key,
-                    extra,
-                )
-            },
+            || ctx.prefix.and_then(|prefix| self.finish_table_row_digest(prefix, cells, pre, maps, key, extra)),
             |row| {
                 if card && card_rule {
                     // The card's rule takes one snapped device pixel out of the row.
@@ -153,7 +198,7 @@ impl Renderer<'_> {
                 // trailing cell values animate smoothly from their existing key path.
                 let keep_trailing = self.streaming && open && last;
                 let row = self
-                    .table_row(cells, maps, align, geom, font, s.text, s.table_pad, "cell", keep_trailing)
+                    .table_row(cells, maps, align, geom, font, s.text, s.table_pad, "cell", keep_trailing, ctx.code_tpl)
                     .key(key);
                 let Some(color) = s.table_row_hover else { return row };
                 let row = row.hover(color);
@@ -164,22 +209,6 @@ impl Renderer<'_> {
             },
         )
     }
-}
-
-#[inline]
-pub(super) fn fmt_prefixed_usize(buf: &mut [u8; 24], prefix: u8, mut n: usize) -> &str {
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    i -= 1;
-    buf[i] = prefix;
-    std::str::from_utf8(&buf[i..]).expect("ASCII row key")
 }
 
 impl Renderer<'_> {
@@ -286,5 +315,130 @@ impl Renderer<'_> {
                     .child(rich(label, Vec::new()).font(self.body_font()).color(self.s.table_head_text)),
             );
         if rounded { r.clip_corners([0.0, 0.0, radius, radius]) } else { r }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::OnceCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    use super::{Rows, fmt_prefixed_usize, pack_body_row_extra};
+    use crate::markdown::parser::parse_doc_with;
+    use crate::markdown::{Block, BlockMap, Dialect, Markdown, MarkdownStyle, render};
+
+    #[test]
+    fn pack_body_row_extra_is_bijective_over_all_arms() {
+        let mut by_code: HashMap<u64, (u8, bool, bool, bool, u32)> = HashMap::new();
+        let mut by_key: HashMap<(u8, bool, bool, bool, u32), u64> = HashMap::new();
+        for card in [false, true] {
+            for card_rule in [false, true] {
+                for top_card_rule in [false, true] {
+                    for rounded in [false, true] {
+                        for radius in [0.0f32, -0.0, 1.0, 4.5, f32::MAX] {
+                            for live in [false, true] {
+                                let code = pack_body_row_extra(card, card_rule, top_card_rule, rounded, radius, live);
+                                let logical = if card {
+                                    (0, card_rule, top_card_rule, live, 0)
+                                } else if rounded {
+                                    (1, true, false, live, radius.to_bits())
+                                } else {
+                                    (1, false, false, live, 0)
+                                };
+                                if let Some(&prev) = by_code.get(&code) {
+                                    assert_eq!(prev, logical, "collision for {code:#x}");
+                                } else {
+                                    by_code.insert(code, logical);
+                                }
+                                if let Some(&prev) = by_key.get(&logical) {
+                                    assert_eq!(prev, code, "non-deterministic packing for {logical:?}");
+                                } else {
+                                    by_key.insert(logical, code);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(by_code.len(), by_key.len());
+        assert_eq!(by_code.len(), 8 + 10 + 2);
+    }
+
+    #[test]
+    fn fmt_prefixed_usize_matches_format_across_boundaries() {
+        let mut buf = [0u8; 24];
+        for prefix in [b'b', b'c', b'g', b'i', b'r', b's'] {
+            for n in [0usize, 1, 9, 10, 63, 64, 999, 9999, usize::MAX] {
+                assert_eq!(fmt_prefixed_usize(&mut buf, prefix, n), format!("{}{n}", prefix as char));
+            }
+        }
+    }
+
+    #[test]
+    fn table_row_single_padded_code_fast_path_matches_slow_path() {
+        let src = "| Code | Key | RTL | Plain |\n|:---|:---:|---:|---|\n| `key_1_0` | `Cmd+K` | `مرحبا` | ok |\n";
+        let (blocks, sources, tasks, _, _, maps) = parse_doc_with(src, Dialect::default());
+        let Block::Table(t) = &blocks[0] else { panic!("expected table") };
+        let (head_maps, row_maps) = match maps.first() {
+            Some(BlockMap::Table(tm)) => (tm.head.as_slice(), tm.rows.as_slice()),
+            _ => (&[][..], &[][..]),
+        };
+        let (sources, tasks) = (Rc::new(sources), Rc::new(tasks));
+        for selectable in [false, true] {
+            for shortcut_keycaps in [false, true] {
+                for features in ["", "'zero' 1"] {
+                    for pad in [3.5f32, 12.0] {
+                        let mut md = Markdown::new(src);
+                        md.selectable = selectable;
+                        let mut style = MarkdownStyle::neutral(true);
+                        style.shortcut_keycaps = shortcut_keycaps;
+                        style.code_block.features = features;
+                        style.inline_code_pad = pad;
+                        let r = render::test_renderer(&md, &style, sources.clone(), tasks.clone());
+                        let data = Rows { t, pre_block: None, pre: None, head_maps, row_maps };
+                        let geom = r.table_geometry(data, true);
+                        let font = r.body_font();
+                        let rmaps = row_maps.first().map_or(&[][..], Vec::as_slice);
+                        let fast_tpl = OnceCell::new();
+                        let slow_tpl = OnceCell::from(None);
+                        let fast = r.table_row(&t.rows[0], rmaps, &t.align, &geom, font, style.text, style.table_pad, "cell", false, &fast_tpl);
+                        let slow = r.table_row(&t.rows[0], rmaps, &t.align, &geom, font, style.text, style.table_pad, "cell", false, &slow_tpl);
+                        assert!(fast_tpl.get().is_some_and(Option::is_some), "expected code cell template fast path");
+                        assert_eq!(fast.children.len(), slow.children.len());
+                        let mut compared = 0usize;
+                        for j in 0..fast.children.len() {
+                            if fast.children[j].children.is_empty() {
+                                assert!(slow.children[j].children.is_empty());
+                                continue;
+                            }
+                            compared += 1;
+                            let ft = fast.children[j].children[0].text.as_deref().expect("fast cell text");
+                            let st = slow.children[j].children[0].text.as_deref().expect("slow cell text");
+                            let ctx = format!("col={j} selectable={selectable} shortcut={shortcut_keycaps} features={features:?} pad={pad}");
+                            assert_eq!(ft.content.as_str(), st.content.as_str(), "{ctx}");
+                            assert_eq!(&*ft.spans, &*st.spans, "{ctx}");
+                            assert_eq!(ft.style, st.style, "{ctx}");
+                            assert_eq!(ft.color, st.color, "{ctx}");
+                            assert_eq!(ft.align, st.align, "{ctx}");
+                            assert_eq!(ft.selectable, st.selectable, "{ctx}");
+                            assert_eq!(ft.wrap, st.wrap, "{ctx}");
+                            assert_eq!(ft.wrap_anywhere(), st.wrap_anywhere(), "{ctx}");
+                            assert_eq!(ft.dir(), st.dir(), "{ctx}");
+                            assert_eq!(ft.cold.selection, st.cold.selection, "{ctx}");
+                            assert_eq!(ft.cold.span_styles, st.cold.span_styles, "{ctx}");
+                            assert_eq!(ft.cold.isolates, st.cold.isolates, "{ctx}");
+                            assert_eq!(ft.cold.uncopied, st.cold.uncopied, "{ctx}");
+                            assert_eq!(ft.cold.inline_boxes.len(), st.cold.inline_boxes.len(), "{ctx}");
+                            assert_eq!(ft.cold.highlights.len(), st.cold.highlights.len(), "{ctx}");
+                            assert_eq!(ft.cold.links.len(), st.cold.links.len(), "{ctx}");
+                            assert_eq!(ft.cold.pills.len(), st.cold.pills.len(), "{ctx}");
+                        }
+                        assert_eq!(compared, 4);
+                    }
+                }
+            }
+        }
     }
 }

@@ -110,6 +110,26 @@ pub(super) struct Renderer<'a> {
     pub(super) settled_greedy_tail: bool,
     /// 4-slot per-draw cache of settled inline-code [`PadStyle`] keyed by `(font, MetricsKey)`.
     pub(super) pad_cache: PadCache,
+    /// 2-slot per-draw cache of settled single-inline-code table cell templates (header + body).
+    pub(super) code_tpl_cache: table::CodeTplCache,
+}
+
+/// Formats `"{prefix}{n}"` into a stack buffer with no heap allocation (`usize::MAX` takes at most
+/// 21 bytes on 64-bit targets).
+#[inline]
+pub(super) fn fmt_prefixed_usize(buf: &mut [u8; 24], prefix: u8, mut n: usize) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    i -= 1;
+    buf[i] = prefix;
+    std::str::from_utf8(&buf[i..]).expect("ASCII prefixed key")
 }
 
 /// A renderer reads every wire, flag and highlighter straight off the document it draws, so
@@ -406,5 +426,6 @@ pub(super) fn test_renderer<'a>(
         flow: Cell::default(),
         settled_greedy_tail: false,
         pad_cache: PadCache::default(),
+        code_tpl_cache: table::CodeTplCache::default(),
     }
 }

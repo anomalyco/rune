@@ -7,11 +7,32 @@ use super::super::link_icon;
 use super::super::parser::{BlockMap, Source, SpanMap};
 use super::super::render::{Flow, Lead, Renderer};
 use super::super::style::hash::f32_bits;
-use super::super::{Align, Block, Color, Family, Inline, Span, Style, TextStyle};
+use super::super::{Align, Block, Color, Family, Inline, Span, Style, TaskState, TextStyle};
 use super::{
     HAS_CODE, HAS_DIFF, HAS_IMAGE, HAS_INLINE_CODE, HAS_MATH, HAS_MERMAID, HAS_OPEN_TABLE, HAS_QUOTE, HashFmt,
     PairHasher, PreBlock, PreItem, PreRow, hash_align, list_item_maps, quote_child_maps,
 };
+
+/// Writes `N` (`<= 8`) packed `u64` words into `h` as a single contiguous `write` call.
+#[inline(always)]
+pub(in crate::markdown) fn write_u64s<const N: usize>(words: [u64; N], h: &mut PairHasher) {
+    const { assert!(N <= 8) };
+    let mut buf = [0u8; 64];
+    for (chunk, word) in buf.chunks_exact_mut(8).zip(words) {
+        chunk.copy_from_slice(&word.to_ne_bytes());
+    }
+    h.write(&buf[..N * 8]);
+}
+
+#[inline(always)]
+fn dir_bits(dir: Option<rune::Direction>) -> u64 {
+    match dir {
+        None => 0,
+        Some(rune::Direction::Ltr) => 1,
+        Some(rune::Direction::Rtl) => 2,
+        Some(rune::Direction::Auto) => 3,
+    }
+}
 
 /// Compiler-checked destructuring of every [`Span`] field.
 fn hash_span(sp: &Span, h: &mut impl Hasher) {
@@ -19,18 +40,27 @@ fn hash_span(sp: &Span, h: &mut impl Hasher) {
     (start, end, weight.map(f32::to_bits), mono, size.map(f32::to_bits), color, bg, bg_pad.to_bits(), underline, italic).hash(h);
 }
 
-fn hash_flow(f: Flow, h: &mut impl Hasher) {
+fn hash_flow(f: Flow, h: &mut PairHasher) {
     let Flow { lists, ink, inset, cols, lead, quoted } = f;
-    (lists, ink, inset.to_bits(), cols, quoted).hash(h);
-    match lead {
-        None => 0u8.hash(h),
-        Some((cols, lead, before)) => {
-            (1u8, cols, before).hash(h);
-            match lead {
-                Lead::Bullet => 0u8.hash(h),
-                Lead::Number(n) => (1u8, n).hash(h),
-                Lead::Task(state) => (2u8, state).hash(h),
-            }
+    let lead_tag: u64 = match lead {
+        None => 0,
+        Some((_, Lead::Bullet, _)) => 1,
+        Some((_, Lead::Number(_), _)) => 2,
+        Some((_, Lead::Task(TaskState::Open), _)) => 3,
+        Some((_, Lead::Task(TaskState::Active), _)) => 4,
+        Some((_, Lead::Task(TaskState::Done), _)) => 5,
+    };
+    let before: u64 = lead.map_or(0, |(_, _, b)| u64::from(b));
+    let w0 = u64::from(lists) | (u64::from(inset.to_bits()) << 32);
+    let w1 = u64::from(quoted) | (u64::from(ink.is_some()) << 1) | (lead_tag << 2) | (before << 5);
+    write_u64s([w0, w1, cols as u64], h);
+    if let Some(c) = ink {
+        c.hash(h);
+    }
+    if let Some((lead_cols, kind, _)) = lead {
+        match kind {
+            Lead::Number(n) => write_u64s([lead_cols as u64, n], h),
+            Lead::Bullet | Lead::Task(_) => h.write_u64(lead_cols as u64),
         }
     }
 }
@@ -300,12 +330,19 @@ impl Renderer<'_> {
         dir: Option<rune::Direction>, cap_prose: bool, (src_at, src_n): (usize, usize), (task_at, task_n): (usize, usize),
     ) -> Option<(u64, u64)> {
         self.settled_common_digest(
-            |h| (1u8, self.base_hash(), key, top.to_bits(), dir, cap_prose).hash(h),
+            || {
+                let mut h = self.block_hasher();
+                let header = u64::from(top.to_bits()) | (dir_bits(dir) << 32) | (u64::from(cap_prose) << 34);
+                h.write_u64(header);
+                key.hash(&mut h);
+                h
+            },
             |h| match pre.filter(|p| self.can_use_pre(p.flags, p.links())) {
                 Some(p) => self.hash_pre_content(p.digest, p.flags, p.has_table(), p.links(), h),
                 None => self.hash_block_direct(b, Some(map), h),
             },
             |h| if !self.highlights.is_empty() { hash_block_map(map, h); },
+            |_| {},
             (src_at, src_n),
             (task_at, task_n),
         )
@@ -314,9 +351,10 @@ impl Renderer<'_> {
     pub(in crate::markdown) fn settled_item_digest(
         &self, item: &[Block], pre: Option<&PreItem>, imap: &[BlockMap],
         (src_at, src_n): (usize, usize), (task_at, task_n): (usize, usize),
+        tail: impl FnOnce(&mut PairHasher),
     ) -> Option<(u64, u64)> {
         self.settled_common_digest(
-            |h| (2u8, self.base_hash()).hash(h),
+            || self.item_hasher(),
             |h| match pre.filter(|p| self.can_use_pre(p.flags, p.links())) {
                 Some(p) => self.hash_pre_content(p.digest, p.flags, p.has_table(), p.links(), h),
                 None => {
@@ -325,6 +363,7 @@ impl Renderer<'_> {
                 }
             },
             |h| if !self.highlights.is_empty() { imap.len().hash(h); for m in imap { hash_block_map(m, h); } },
+            tail,
             (src_at, src_n),
             (task_at, task_n),
         )
@@ -332,23 +371,23 @@ impl Renderer<'_> {
 
     /// Hashes everything a settled block and a settled list item share: source/task guards,
     /// seeded hasher, content, flow, source language/colour, math-fence invalidation, task
-    /// state, and highlights. The callers supply the two parts that differ.
-    fn settled_common_digest<Seed, Content, Highlights>(
-        &self, seed: Seed, content: Content, highlights: Highlights,
+    /// state, highlights, and an optional caller tail (so list items share one [`PairHasher`]).
+    fn settled_common_digest<Seed, Content, Highlights, Tail>(
+        &self, seed: Seed, content: Content, highlights: Highlights, tail: Tail,
         (src_at, src_n): (usize, usize), (task_at, task_n): (usize, usize),
     ) -> Option<(u64, u64)>
     where
-        Seed: FnOnce(&mut PairHasher),
+        Seed: FnOnce() -> PairHasher,
         Content: FnOnce(&mut PairHasher) -> bool,
         Highlights: FnOnce(&mut PairHasher),
+        Tail: FnOnce(&mut PairHasher),
     {
         if !self.can_memo_inline_text() { return None; }
         let srcs = self.sources_slice(src_at, src_n)?;
         if srcs.iter().any(|s| s.open) { return None; }
         let tasks = self.tasks_slice(task_at, task_n)?;
         if self.on_task.is_some() && !self.tasks_read_only && tasks.iter().any(Option::is_some) { return None; }
-        let mut h = PairHasher::new();
-        seed(&mut h);
+        let mut h = seed();
         if !content(&mut h) { return None; }
         hash_flow(self.flow.get(), &mut h);
         // Frame and wrap callbacks observe the fence's document-wide ordinal (`src_at`), so a
@@ -374,6 +413,7 @@ impl Renderer<'_> {
         }
         tasks.hash(&mut h);
         highlights(&mut h);
+        tail(&mut h);
         Some(h.finish128())
     }
 
@@ -421,18 +461,42 @@ impl Renderer<'_> {
         h.finish128()
     }
 
+    /// Pre-hashes the table-constant fields shared by every row with the same `(font, color, pad,
+    /// cell_role)` so callers clone one [`PairHasher`] prefix per row via
+    /// [`Self::finish_table_row_digest`].
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::markdown) fn settled_table_row_digest(
-        &self, cells: &[Inline], pre: Option<&PreRow>, maps: &[SpanMap], align: &[Align],
-        table_dir: Option<rune::Direction>, natural: &[f32], min: &[f32], widths: Option<&[f32]>,
-        font: TextStyle, color: Color, pad: [f32; 2], cell_role: &'static str, key: &str, extra: u64,
-    ) -> Option<(u64, u64)> {
+    pub(in crate::markdown) fn table_row_digest_prefix(
+        &self, align: &[Align], table_dir: Option<rune::Direction>, natural: &[f32], min: &[f32],
+        widths: Option<&[f32]>, font: TextStyle, color: Color, pad: [f32; 2], cell_role: &'static str,
+    ) -> Option<PairHasher> {
         if !self.can_memo_inline_text() { return None; }
-        let mut h = PairHasher::new();
-        (4u8, self.base_hash(), cell_role, key, extra, font, color, pad.map(f32::to_bits), table_dir).hash(&mut h);
+        let mut h = self.table_row_hasher();
+        (cell_role, font, color, pad.map(f32::to_bits), table_dir).hash(&mut h);
         if self.inline_text.is_some() {
             self.s.text_width.map(f32_bits).hash(&mut h);
         }
+        align.len().hash(&mut h);
+        for a in align { hash_align(*a, &mut h); }
+        natural.len().hash(&mut h);
+        for w in natural { w.to_bits().hash(&mut h); }
+        min.len().hash(&mut h);
+        for w in min { w.to_bits().hash(&mut h); }
+        match widths {
+            None => 0u8.hash(&mut h),
+            Some(ws) => {
+                (1u8, ws.len()).hash(&mut h);
+                for w in ws { w.to_bits().hash(&mut h); }
+            }
+        }
+        Some(h)
+    }
+
+    pub(in crate::markdown) fn finish_table_row_digest(
+        &self, prefix: &PairHasher, cells: &[Inline], pre: Option<&PreRow>, maps: &[SpanMap], key: &str, extra: u64,
+    ) -> Option<(u64, u64)> {
+        let mut h = prefix.clone();
+        h.write_u64(extra);
+        key.hash(&mut h);
         match pre.filter(|p| self.can_use_pre(p.flags, &p.links)) {
             Some(p) => {
                 if !self.can_memo_flags(p.flags) || !self.can_memo_links(!p.links.is_empty()) { return None; }
@@ -444,16 +508,18 @@ impl Renderer<'_> {
                 for c in cells { if !self.hash_inline_direct(c, &mut h) { return None; } }
             }
         }
-        align.len().hash(&mut h);
-        for a in align { hash_align(*a, &mut h); }
-        for w in natural { w.to_bits().hash(&mut h); }
-        for w in min { w.to_bits().hash(&mut h); }
-        match widths {
-            None => 0u8.hash(&mut h),
-            Some(ws) => { 1u8.hash(&mut h); for w in ws { w.to_bits().hash(&mut h); } }
-        }
         if !self.highlights.is_empty() { hash_span_maps(maps, &mut h); }
         Some(h.finish128())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::markdown) fn settled_table_row_digest(
+        &self, cells: &[Inline], pre: Option<&PreRow>, maps: &[SpanMap], align: &[Align],
+        table_dir: Option<rune::Direction>, natural: &[f32], min: &[f32], widths: Option<&[f32]>,
+        font: TextStyle, color: Color, pad: [f32; 2], cell_role: &'static str, key: &str, extra: u64,
+    ) -> Option<(u64, u64)> {
+        let prefix = self.table_row_digest_prefix(align, table_dir, natural, min, widths, font, color, pad, cell_role)?;
+        self.finish_table_row_digest(&prefix, cells, pre, maps, key, extra)
     }
 
     fn hash_link_look_width(&self, url: &str, h: &mut PairHasher) {
@@ -521,10 +587,12 @@ impl Renderer<'_> {
         Some(h.finish128())
     }
 
-    pub(in crate::markdown) fn table_row_width_key(
-        &self, cells: &[Inline], pre: Option<&PreRow>, (n, is_head, cell_color): (usize, bool, Color),
+    /// Pre-hashes the table-constant fields shared by [`Self::table_row_width_key`] calls across
+    /// one table's rows so each row clones the prefix via [`Self::finish_table_row_width_key`].
+    pub(in crate::markdown) fn table_row_width_prefix(
+        &self, (n, is_head, cell_color): (usize, bool, Color),
         fkey: TextStyle, inline_code_key: (u32, u32, u32, u32, bool, Family, &'static str), metrics: crate::MetricsKey,
-    ) -> (u64, u64) {
+    ) -> PairHasher {
         let mut h = PairHasher::new();
         (
             n,
@@ -532,7 +600,6 @@ impl Renderer<'_> {
             inline_code_key,
             self.s.linked_code_chip.is_some(),
             metrics,
-            cells.len().min(n),
             self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
         )
             .hash(&mut h);
@@ -541,6 +608,14 @@ impl Renderer<'_> {
             let tw = self.s.text_width.map(f32_bits);
             (self.base_hash(), tw, is_head, cell_color, flow.lists, flow.quoted).hash(&mut h);
         }
+        h
+    }
+
+    pub(in crate::markdown) fn finish_table_row_width_key(
+        &self, prefix: &PairHasher, cells: &[Inline], pre: Option<&PreRow>, n: usize,
+    ) -> (u64, u64) {
+        let mut h = prefix.clone();
+        cells.len().min(n).hash(&mut h);
         match pre.filter(|p| cells.len() <= n && self.can_use_pre(p.flags, &p.links)) {
             Some(p) => {
                 p.digest.hash(&mut h);
@@ -556,5 +631,13 @@ impl Renderer<'_> {
             }
         }
         h.finish128()
+    }
+
+    pub(in crate::markdown) fn table_row_width_key(
+        &self, cells: &[Inline], pre: Option<&PreRow>, meta: (usize, bool, Color),
+        fkey: TextStyle, inline_code_key: (u32, u32, u32, u32, bool, Family, &'static str), metrics: crate::MetricsKey,
+    ) -> (u64, u64) {
+        let prefix = self.table_row_width_prefix(meta, fkey, inline_code_key, metrics);
+        self.finish_table_row_width_key(&prefix, cells, pre, meta.0)
     }
 }

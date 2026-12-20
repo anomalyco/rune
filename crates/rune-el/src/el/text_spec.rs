@@ -586,15 +586,44 @@ impl TextSpec {
 
     fn mix_shape_attrs(&self, mut key: u64, content: &str) -> u64 {
         if let Some(cold) = self.cold.get() {
-            key = crate::text::mix_span_boxes(key, &cold.span_boxes);
-            key = crate::text::mix_inline_boxes(key, &cold.inline_boxes);
-            key = crate::text::mix_line_widgets(key, &cold.line_widgets);
-            key = crate::text::mix_no_wrap_ranges(key, &cold.no_wrap_ranges);
-            key = crate::text::mix_span_styles(key, &cold.span_styles);
-            key = crate::text::mix_element_features(key, &cold.font_features);
-            key = crate::text::mix_mono_tab_columns(key, cold.mono_tab_columns);
-            key = crate::text::mix_line_height_mode(key, cold.line_height_mode);
-            key = crate::text::mix_language(key, cold.lang);
+            if let Some(rare) = cold.rare.get() {
+                let extra = rare.extra.get();
+                if let Some(extra) = extra {
+                    if !extra.span_boxes.is_empty() {
+                        key = crate::text::mix_span_boxes(key, &extra.span_boxes);
+                    }
+                    if !extra.inline_boxes.is_empty() {
+                        key = crate::text::mix_inline_boxes(key, &extra.inline_boxes);
+                    }
+                    if !extra.line_widgets.is_empty() {
+                        key = crate::text::mix_line_widgets(key, &extra.line_widgets);
+                    }
+                }
+                if !rare.no_wrap_ranges.is_empty() {
+                    key = crate::text::mix_no_wrap_ranges(key, &rare.no_wrap_ranges);
+                }
+                if !rare.span_styles.is_empty() {
+                    key = crate::text::mix_span_styles(key, &rare.span_styles);
+                }
+                if let Some(extra) = extra
+                    && !extra.font_features.is_empty()
+                {
+                    key = crate::text::mix_element_features(key, &extra.font_features);
+                }
+                if cold.mono_tab_columns != crate::text::DEFAULT_MONO_TAB_COLUMNS {
+                    key = crate::text::mix_mono_tab_columns(key, cold.mono_tab_columns);
+                }
+                if let Some(extra) = extra
+                    && extra.line_height_mode != crate::text::LineHeightMode::Relative
+                {
+                    key = crate::text::mix_line_height_mode(key, extra.line_height_mode);
+                }
+            } else if cold.mono_tab_columns != crate::text::DEFAULT_MONO_TAB_COLUMNS {
+                key = crate::text::mix_mono_tab_columns(key, cold.mono_tab_columns);
+            }
+            if cold.lang.is_some() {
+                key = crate::text::mix_language(key, cold.lang);
+            }
         }
         if self.total_fit() {
             key ^= 0x7475_7466_6974_0001;
@@ -846,6 +875,77 @@ mod tests {
                     "dir={dir:?} total_fit={total_fit}",
                 );
             }
+        }
+    }
+
+    #[test]
+    fn mix_shape_attrs_guarded_matches_unguarded_across_all_fields() {
+        use std::num::NonZeroU8;
+
+        use crate::text::{
+            InlineBox, InlineBoxRun, Language, LineHeightMode, LineWidgetRun, SpanBox, SpanBoxRun, SpanStyle,
+        };
+
+        let unguarded = |spec: &TextSpec, mut key: u64, content: &str| {
+            key = crate::text::mix_span_boxes(key, &spec.cold.span_boxes);
+            key = crate::text::mix_inline_boxes(key, &spec.cold.inline_boxes);
+            key = crate::text::mix_line_widgets(key, &spec.cold.line_widgets);
+            key = crate::text::mix_no_wrap_ranges(key, &spec.cold.no_wrap_ranges);
+            key = crate::text::mix_span_styles(key, &spec.cold.span_styles);
+            key = crate::text::mix_element_features(key, &spec.cold.font_features);
+            key = crate::text::mix_mono_tab_columns(key, spec.cold.mono_tab_columns);
+            key = crate::text::mix_line_height_mode(key, spec.cold.line_height_mode);
+            key = crate::text::mix_language(key, spec.cold.lang);
+            crate::text::byte_ordered(crate::text::directed(key, spec.base_for(content)), spec.dir() == TextDir::ByteOrder)
+        };
+
+        let seed = 0xfeed_face_cafe_beefu64;
+        let content = "hello world";
+        let lang = Language::parse("ja").unwrap();
+        let tab2 = NonZeroU8::new(2).unwrap();
+        let sbox = SpanBoxRun { start: 0, end: 5, style: SpanBox::new().pad(2.0) };
+        let ibox = InlineBoxRun { at: 5, slot: InlineBox::new(12.0, 10.0), child: 0 };
+        let lwid = LineWidgetRun { at: 11, height: 16.0, child: 1, auto: false };
+        let sstyle = SpanStyle::new(0, 5).feature(*b"tnum", 1);
+
+        // Cold-only (rare = None) with mono_tab_columns and lang, plus rare/extra combinations.
+        let mut cases: Vec<(&str, TextSpec)> = Vec::new();
+        let mk = |f: fn(&mut TextSpec, Language, NonZeroU8, SpanBoxRun, InlineBoxRun, LineWidgetRun, &SpanStyle)| {
+            let mut s = TextSpec::new(TextStr::from_static(content));
+            f(&mut s, lang, tab2, sbox, ibox, lwid, &sstyle);
+            s
+        };
+        cases.push(("cold_tab_only", mk(|s, _, tab, _, _, _, _| s.cold.mono_tab_columns = tab)));
+        cases.push(("cold_lang_only", mk(|s, l, _, _, _, _, _| s.cold.lang = Some(l))));
+        cases.push(("rare_no_wrap", mk(|s, _, _, _, _, _, _| s.cold.no_wrap_ranges.push((0, 5)))));
+        cases.push(("rare_span_style", mk(|s, _, _, _, _, _, st| s.cold.span_styles.push(st.clone()))));
+        cases.push(("extra_span_box", mk(|s, _, _, sb, _, _, _| s.cold.span_boxes.push(sb))));
+        cases.push(("extra_inline_box", mk(|s, _, _, _, ib, _, _| s.cold.inline_boxes.push(ib))));
+        cases.push(("extra_line_widget", mk(|s, _, _, _, _, lw, _| s.cold.line_widgets.push(lw))));
+        cases.push(("extra_font_feat", mk(|s, _, _, _, _, _, _| s.cold.font_features.push((*b"zero", 1)))));
+        cases.push(("extra_lh_mode", mk(|s, _, _, _, _, _, _| s.cold.line_height_mode = LineHeightMode::Absolute)));
+        cases.push((
+            "all_nine",
+            mk(|s, l, tab, sb, ib, lw, st| {
+                s.cold.span_boxes.push(sb);
+                s.cold.inline_boxes.push(ib);
+                s.cold.line_widgets.push(lw);
+                s.cold.no_wrap_ranges.push((0, 5));
+                s.cold.span_styles.push(st.clone());
+                s.cold.font_features.push((*b"zero", 1));
+                s.cold.mono_tab_columns = tab;
+                s.cold.line_height_mode = LineHeightMode::FontMetrics;
+                s.cold.lang = Some(l);
+            }),
+        ));
+        // Empty cold/rare/extra allocated with all defaults.
+        let mut empty_extra = TextSpec::new(TextStr::from_static(content));
+        empty_extra.cold.isolates.clear();
+        assert!(empty_extra.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.extra.get()).is_some());
+        cases.push(("empty_extra", empty_extra));
+
+        for (label, spec) in &cases {
+            assert_eq!(spec.mix_shape_attrs(seed, content), unguarded(spec, seed, content), "{label}");
         }
     }
 }

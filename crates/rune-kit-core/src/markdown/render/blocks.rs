@@ -163,8 +163,9 @@ impl Renderer<'_> {
                 !checked,
             );
         }
+        let mut key_buf = [0u8; 24];
         let mut r = row()
-            .key(format!("i{k}"))
+            .key(super::fmt_prefixed_usize(&mut key_buf, b'i', k))
             .role("listitem")
             .w_full()
             .child(control)
