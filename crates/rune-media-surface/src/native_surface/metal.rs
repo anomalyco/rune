@@ -9,14 +9,14 @@
 pub(crate) mod table;
 
 #[cfg(target_os = "macos")]
-const LIBRARY: &[u8] = include_bytes!("../../shaders/metal/video_native.metallib");
+static LIBRARY: &[u8] = include_bytes!("../../shaders/metal/video_native.metallib");
 #[cfg(all(target_os = "ios", not(target_abi = "sim")))]
-const LIBRARY: &[u8] = include_bytes!("../../shaders/metal/video_native_ios.metallib");
+static LIBRARY: &[u8] = include_bytes!("../../shaders/metal/video_native_ios.metallib");
 #[cfg(all(target_os = "ios", target_abi = "sim"))]
-const LIBRARY: &[u8] = include_bytes!("../../shaders/metal/video_native_ios_sim.metallib");
+static LIBRARY: &[u8] = include_bytes!("../../shaders/metal/video_native_ios_sim.metallib");
 
 #[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
-pub(super) const fn active_library() -> &'static [u8] {
+pub(super) fn active_library() -> &'static [u8] {
     LIBRARY
 }
 

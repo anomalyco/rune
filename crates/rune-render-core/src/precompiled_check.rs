@@ -328,6 +328,23 @@ pub fn opt_presence_expr(root: &Path, rel: &str, on_path: &mut dyn FnMut(&str)) 
     (expr != "b\"\"", expr)
 }
 
+/// Appends a `#[cfg(target_os = "windows")]` byte-array `static` for a single DXBC stage blob
+/// (`[u8; 0] = []` when missing or empty) so downstream `const` slices borrow one canonical
+/// `.rodata` item instead of duplicating `include_bytes!` across uses.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn push_dxbc_static(decls: &mut String, root: &Path, rel: &str, name: &str, expr: &str) {
+    let len = if expr == "b\"\"" {
+        0
+    } else {
+        std::fs::metadata(root.join(rel)).map_or(0, |m| m.len())
+    };
+    if len == 0 {
+        decls.push_str(&format!("#[cfg(target_os = \"windows\")]\nstatic {name}: [u8; 0] = [];\n"));
+    } else {
+        decls.push_str(&format!("#[cfg(target_os = \"windows\")]\nstatic {name}: [u8; {len}] = *{expr};\n"));
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn expected_abi_for(expected_abis: &[(&str, u64)], name: &str) -> Option<u64> {
     expected_abis.iter().find_map(|&(k, v)| (k == name).then_some(v))
@@ -465,20 +482,18 @@ pub fn check_dxbc(
     // 3a. Standalone core pass: ALPHA.
     let alpha_h = blake3_hex(wgsl.surface_alpha.as_bytes());
     let mut stale_core_standalone = Vec::new();
-    let mut alpha_exprs = Vec::with_capacity(2);
     let mut all_present = true;
-    for blob in ["shaders/dxbc/alpha.vs.dxbc", "shaders/dxbc/alpha.fs.dxbc"] {
+    for (stage, blob) in [("VS", "shaders/dxbc/alpha.vs.dxbc"), ("FS", "shaders/dxbc/alpha.fs.dxbc")] {
         let (ok, expr) = opt_presence_expr(root, blob, on_path);
         all_present &= ok;
-        alpha_exprs.push(expr);
+        push_dxbc_static(&mut decls, root, blob, &format!("ALPHA_{stage}_DXBC"), &expr);
     }
     if !all_present || recorded_in(&core_pass_hashes, "ALPHA_DXBC_WGSL_BLAKE3") != alpha_h {
         stale_core_standalone.push("alpha");
     }
-    decls.push_str(&format!(
-        "#[cfg(target_os = \"windows\")]\npub(crate) const ALPHA_DXBC_BYTES: [&[u8]; 2] = [{}, {}];\n",
-        alpha_exprs[0], alpha_exprs[1],
-    ));
+    decls.push_str(
+        "#[cfg(target_os = \"windows\")]\npub(crate) const ALPHA_DXBC_BYTES: [&[u8]; 2] = [&ALPHA_VS_DXBC, &ALPHA_FS_DXBC];\n",
+    );
     if !stale_core_standalone.is_empty() {
         report.messages.push(format!(
             "The precompiled DX12 core standalone passes {stale_core_standalone:?} are missing or stale against src/uber/pass_dxbc_hash.rs, so Windows falls back to runtime WGSL compilation until `cargo run -p rune --example regen_dxbc` is run on Windows"
@@ -506,8 +521,10 @@ pub fn check_dxbc(
     let mut stale_core_paired = Vec::new();
     let mut glyph_compact_vs_hash = String::new();
     for (stem, ident, wgsl_hash, shared_abi) in &paired_specs {
-        let (vs_hash, vs_bytes) = opt_blob(root, &format!("shaders/dxbc/{stem}.vs.dxbc"), on_path);
-        let (fs_hash, fs_bytes) = opt_blob(root, &format!("shaders/dxbc/{stem}.fs.dxbc"), on_path);
+        let vs_rel = format!("shaders/dxbc/{stem}.vs.dxbc");
+        let fs_rel = format!("shaders/dxbc/{stem}.fs.dxbc");
+        let (vs_hash, vs_bytes) = opt_blob(root, &vs_rel, on_path);
+        let (fs_hash, fs_bytes) = opt_blob(root, &fs_rel, on_path);
         if *stem == "glyph_compact" {
             glyph_compact_vs_hash = vs_hash.clone();
         }
@@ -520,15 +537,17 @@ pub fn check_dxbc(
         {
             stale_core_paired.push(*stem);
         }
+        push_dxbc_static(&mut decls, root, &vs_rel, &format!("{ident}_VS_DXBC"), &vs_bytes);
+        push_dxbc_static(&mut decls, root, &fs_rel, &format!("{ident}_FS_DXBC"), &fs_bytes);
         decls.push_str(&format!(
-            "#[cfg(target_os = \"windows\")]\npub(crate) const {ident}_DXBC_BYTES: [&[u8]; 2] = [{vs_bytes}, {fs_bytes}];\n\
+            "#[cfg(target_os = \"windows\")]\npub(crate) const {ident}_DXBC_BYTES: [&[u8]; 2] = [&{ident}_VS_DXBC, &{ident}_FS_DXBC];\n\
              #[cfg(target_os = \"windows\")]\npub(crate) const {ident}_WGSL_BLAKE3: &str = \"{wgsl_hash}\";\n\
              #[cfg(target_os = \"windows\")]\npub(crate) const {ident}_VS_BLAKE3: &str = \"{vs_hash}\";\n\
              #[cfg(target_os = \"windows\")]\npub(crate) const {ident}_FS_BLAKE3: &str = \"{fs_hash}\";\n"
         ));
     }
-    let (lcd_gray_fs_hash, lcd_gray_fs_bytes) =
-        opt_blob(root, "shaders/dxbc/glyph_compact_lcd_gray.fs.dxbc", on_path);
+    let lcd_gray_fs_rel = "shaders/dxbc/glyph_compact_lcd_gray.fs.dxbc";
+    let (lcd_gray_fs_hash, lcd_gray_fs_bytes) = opt_blob(root, lcd_gray_fs_rel, on_path);
     if glyph_compact_vs_hash.is_empty()
         || lcd_gray_fs_hash.is_empty()
         || recorded_in(&core_pass_hashes, "GLYPH_COMPACT_LCD_GRAY_DXBC_WGSL_BLAKE3") != glyph_compact_h
@@ -538,8 +557,9 @@ pub fn check_dxbc(
     {
         stale_core_paired.push("glyph_compact_lcd_gray");
     }
+    push_dxbc_static(&mut decls, root, lcd_gray_fs_rel, "GLYPH_COMPACT_LCD_GRAY_FS_DXBC", &lcd_gray_fs_bytes);
     decls.push_str(&format!(
-        "#[cfg(target_os = \"windows\")]\npub(crate) const GLYPH_COMPACT_LCD_GRAY_FS_DXBC_BYTES: &[u8] = {lcd_gray_fs_bytes};\n\
+        "#[cfg(target_os = \"windows\")]\npub(crate) const GLYPH_COMPACT_LCD_GRAY_FS_DXBC_BYTES: &[u8] = &GLYPH_COMPACT_LCD_GRAY_FS_DXBC;\n\
          #[cfg(target_os = \"windows\")]\npub(crate) const GLYPH_COMPACT_LCD_GRAY_FS_BLAKE3: &str = \"{lcd_gray_fs_hash}\";\n"
     ));
     if !stale_core_paired.is_empty() {

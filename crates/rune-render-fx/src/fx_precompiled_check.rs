@@ -5,7 +5,7 @@ use std::path::Path;
 
 use rune_render_core::precompiled_check::{
     StaleReport, abi_matches, blake3_hex, expected_abi_for, extract_const, opt_blob,
-    opt_presence_expr, read_lf, recorded_in,
+    opt_presence_expr, push_dxbc_static, read_lf, recorded_in,
 };
 
 /// Normalized LF FX WGSL sources embedded by `fx_wgsl_gen.rs.inc`.
@@ -48,37 +48,40 @@ pub(crate) fn check_dxbc_fx(
     let backdrop_blur_h = blake3_hex(fx_wgsl.backdrop_blur.as_bytes());
     let backdrop_comp_h = blake3_hex(format!("{clip_wgsl}\n{}", fx_wgsl.backdrop_composite).as_bytes());
     let mut stale_fx_standalone = Vec::new();
-    let mut collect_blobs = |name: &'static str, const_name: &str, wgsl_hash: &str, blobs: &[&str]| -> Vec<String> {
-        let mut exprs = Vec::with_capacity(blobs.len());
+    let mut collect_blobs = |name: &'static str, const_name: &str, wgsl_hash: &str, blobs: &[(&str, &str)]| {
         let mut all_present = true;
-        for blob in blobs {
+        for &(static_name, blob) in blobs {
             let (ok, expr) = opt_presence_expr(fx_root, blob, on_path);
             all_present &= ok;
-            exprs.push(expr);
+            push_dxbc_static(&mut decls, fx_root, blob, static_name, &expr);
         }
         if !all_present || recorded_in(&fx_pass_hashes, const_name) != wgsl_hash {
             stale_fx_standalone.push(name);
         }
-        exprs
     };
-    let lblur_exprs = collect_blobs("layer_blur", "LAYER_BLUR_DXBC_WGSL_BLAKE3", &layer_blur_h, &[
-        "shaders/dxbc/layer_blur.vs.dxbc", "shaders/dxbc/layer_blur.fs0.dxbc", "shaders/dxbc/layer_blur.fs1.dxbc",
-        "shaders/dxbc/layer_blur.fs2.dxbc", "shaders/dxbc/layer_blur.fs3.dxbc", "shaders/dxbc/layer_blur.fs4.dxbc",
+    collect_blobs("layer_blur", "LAYER_BLUR_DXBC_WGSL_BLAKE3", &layer_blur_h, &[
+        ("LAYER_BLUR_VS_DXBC", "shaders/dxbc/layer_blur.vs.dxbc"),
+        ("LAYER_BLUR_FS0_DXBC", "shaders/dxbc/layer_blur.fs0.dxbc"),
+        ("LAYER_BLUR_FS1_DXBC", "shaders/dxbc/layer_blur.fs1.dxbc"),
+        ("LAYER_BLUR_FS2_DXBC", "shaders/dxbc/layer_blur.fs2.dxbc"),
+        ("LAYER_BLUR_FS3_DXBC", "shaders/dxbc/layer_blur.fs3.dxbc"),
+        ("LAYER_BLUR_FS4_DXBC", "shaders/dxbc/layer_blur.fs4.dxbc"),
     ]);
-    let bblur_exprs = collect_blobs("backdrop_blur", "BACKDROP_BLUR_DXBC_WGSL_BLAKE3", &backdrop_blur_h, &[
-        "shaders/dxbc/backdrop_blur.vs.dxbc", "shaders/dxbc/backdrop_blur.fs_down.dxbc", "shaders/dxbc/backdrop_blur.fs_up.dxbc",
+    collect_blobs("backdrop_blur", "BACKDROP_BLUR_DXBC_WGSL_BLAKE3", &backdrop_blur_h, &[
+        ("BACKDROP_BLUR_VS_DXBC", "shaders/dxbc/backdrop_blur.vs.dxbc"),
+        ("BACKDROP_BLUR_FS_DOWN_DXBC", "shaders/dxbc/backdrop_blur.fs_down.dxbc"),
+        ("BACKDROP_BLUR_FS_UP_DXBC", "shaders/dxbc/backdrop_blur.fs_up.dxbc"),
     ]);
-    let bcomp_exprs = collect_blobs("backdrop_composite", "BACKDROP_COMPOSITE_DXBC_WGSL_BLAKE3", &backdrop_comp_h, &[
-        "shaders/dxbc/backdrop_composite.vs.dxbc", "shaders/dxbc/backdrop_composite.fs.dxbc",
+    collect_blobs("backdrop_composite", "BACKDROP_COMPOSITE_DXBC_WGSL_BLAKE3", &backdrop_comp_h, &[
+        ("BACKDROP_COMPOSITE_VS_DXBC", "shaders/dxbc/backdrop_composite.vs.dxbc"),
+        ("BACKDROP_COMPOSITE_FS_DXBC", "shaders/dxbc/backdrop_composite.fs.dxbc"),
     ]);
-    decls.push_str(&format!(
-        "#[cfg(target_os = \"windows\")]\npub(crate) const LAYER_BLUR_VS_DXBC_BYTES: &[u8] = {};\n\
-         #[cfg(target_os = \"windows\")]\npub(crate) const LAYER_BLUR_FS_DXBC_BYTES: [&[u8]; 5] = [{}];\n\
-         #[cfg(target_os = \"windows\")]\npub(crate) const BACKDROP_BLUR_DXBC_BYTES: [&[u8]; 3] = [{}];\n\
-         #[cfg(target_os = \"windows\")]\npub(crate) const BACKDROP_COMPOSITE_DXBC_BYTES: [&[u8]; 2] = [{}];\n",
-        lblur_exprs[0], lblur_exprs[1..].join(", "),
-        bblur_exprs.join(", "), bcomp_exprs.join(", "),
-    ));
+    decls.push_str(
+        "#[cfg(target_os = \"windows\")]\npub(crate) const LAYER_BLUR_VS_DXBC_BYTES: &[u8] = &LAYER_BLUR_VS_DXBC;\n\
+         #[cfg(target_os = \"windows\")]\npub(crate) const LAYER_BLUR_FS_DXBC_BYTES: [&[u8]; 5] = [&LAYER_BLUR_FS0_DXBC, &LAYER_BLUR_FS1_DXBC, &LAYER_BLUR_FS2_DXBC, &LAYER_BLUR_FS3_DXBC, &LAYER_BLUR_FS4_DXBC];\n\
+         #[cfg(target_os = \"windows\")]\npub(crate) const BACKDROP_BLUR_DXBC_BYTES: [&[u8]; 3] = [&BACKDROP_BLUR_VS_DXBC, &BACKDROP_BLUR_FS_DOWN_DXBC, &BACKDROP_BLUR_FS_UP_DXBC];\n\
+         #[cfg(target_os = \"windows\")]\npub(crate) const BACKDROP_COMPOSITE_DXBC_BYTES: [&[u8]; 2] = [&BACKDROP_COMPOSITE_VS_DXBC, &BACKDROP_COMPOSITE_FS_DXBC];\n",
+    );
     if !stale_fx_standalone.is_empty() {
         report.messages.push(format!(
             "The precompiled DX12 FX standalone passes {stale_fx_standalone:?} are missing or stale against src/uber/fx_pass_dxbc_hash.rs, so Windows falls back to runtime WGSL compilation until `cargo run -p rune --example regen_dxbc` is run on Windows"
@@ -97,8 +100,10 @@ pub(crate) fn check_dxbc_fx(
     ];
     let mut stale_fx_paired = Vec::new();
     for (stem, ident, wgsl_hash, shared_abi) in &paired_specs {
-        let (vs_hash, vs_bytes) = opt_blob(fx_root, &format!("shaders/dxbc/{stem}.vs.dxbc"), on_path);
-        let (fs_hash, fs_bytes) = opt_blob(fx_root, &format!("shaders/dxbc/{stem}.fs.dxbc"), on_path);
+        let vs_rel = format!("shaders/dxbc/{stem}.vs.dxbc");
+        let fs_rel = format!("shaders/dxbc/{stem}.fs.dxbc");
+        let (vs_hash, vs_bytes) = opt_blob(fx_root, &vs_rel, on_path);
+        let (fs_hash, fs_bytes) = opt_blob(fx_root, &fs_rel, on_path);
         if vs_hash.is_empty()
             || fs_hash.is_empty()
             || recorded_in(&fx_pass_hashes, &format!("{ident}_DXBC_WGSL_BLAKE3")) != wgsl_hash.as_str()
@@ -108,8 +113,10 @@ pub(crate) fn check_dxbc_fx(
         {
             stale_fx_paired.push(*stem);
         }
+        push_dxbc_static(&mut decls, fx_root, &vs_rel, &format!("{ident}_VS_DXBC"), &vs_bytes);
+        push_dxbc_static(&mut decls, fx_root, &fs_rel, &format!("{ident}_FS_DXBC"), &fs_bytes);
         decls.push_str(&format!(
-            "#[cfg(target_os = \"windows\")]\npub(crate) const {ident}_DXBC_BYTES: [&[u8]; 2] = [{vs_bytes}, {fs_bytes}];\n\
+            "#[cfg(target_os = \"windows\")]\npub(crate) const {ident}_DXBC_BYTES: [&[u8]; 2] = [&{ident}_VS_DXBC, &{ident}_FS_DXBC];\n\
              #[cfg(target_os = \"windows\")]\npub(crate) const {ident}_WGSL_BLAKE3: &str = \"{wgsl_hash}\";\n\
              #[cfg(target_os = \"windows\")]\npub(crate) const {ident}_VS_BLAKE3: &str = \"{vs_hash}\";\n\
              #[cfg(target_os = \"windows\")]\npub(crate) const {ident}_FS_BLAKE3: &str = \"{fs_hash}\";\n"
@@ -144,8 +151,10 @@ pub(crate) fn check_dxbc_fx(
     ];
     let mut stale_inline = Vec::new();
     for (stem, ident, wgsl_hash, shared_abi) in &inline_specs {
-        let (vs_hash, vs_bytes) = opt_blob(fx_root, &format!("shaders/dxbc/{stem}.vs.dxbc"), on_path);
-        let (fs_hash, fs_bytes) = opt_blob(fx_root, &format!("shaders/dxbc/{stem}.fs.dxbc"), on_path);
+        let vs_rel = format!("shaders/dxbc/{stem}.vs.dxbc");
+        let fs_rel = format!("shaders/dxbc/{stem}.fs.dxbc");
+        let (vs_hash, vs_bytes) = opt_blob(fx_root, &vs_rel, on_path);
+        let (fs_hash, fs_bytes) = opt_blob(fx_root, &fs_rel, on_path);
         if vs_hash.is_empty()
             || fs_hash.is_empty()
             || recorded_in(&fx_pass_hashes, &format!("{ident}_DXBC_WGSL_BLAKE3")) != wgsl_hash.as_str()
@@ -155,8 +164,10 @@ pub(crate) fn check_dxbc_fx(
         {
             stale_inline.push(*stem);
         }
+        push_dxbc_static(&mut decls, fx_root, &vs_rel, &format!("{ident}_VS_DXBC"), &vs_bytes);
+        push_dxbc_static(&mut decls, fx_root, &fs_rel, &format!("{ident}_FS_DXBC"), &fs_bytes);
         decls.push_str(&format!(
-            "#[cfg(target_os = \"windows\")]\npub(crate) const {ident}_DXBC_BYTES: [&[u8]; 2] = [{vs_bytes}, {fs_bytes}];\n\
+            "#[cfg(target_os = \"windows\")]\npub(crate) const {ident}_DXBC_BYTES: [&[u8]; 2] = [&{ident}_VS_DXBC, &{ident}_FS_DXBC];\n\
              #[cfg(target_os = \"windows\")]\npub(crate) const {ident}_VS_BLAKE3: &str = \"{vs_hash}\";\n\
              #[cfg(target_os = \"windows\")]\npub(crate) const {ident}_FS_BLAKE3: &str = \"{fs_hash}\";\n"
         ));
