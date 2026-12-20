@@ -4,6 +4,7 @@ use super::super::layout::{
     ResolvedDragTarget, SortableLayout, find_item_rect, resolve_drag_target_allowed,
     resolve_drag_target_with_drop_onto_allowed,
 };
+use super::super::measure::DropOntoFlags;
 use super::super::types::SortableHitPolicy;
 
 /// Read-only geometry adapter shared by eager [`SortableLayout`] and virtualized row snapshots.
@@ -29,7 +30,7 @@ const _: Option<&dyn DragSource> = None;
 
 pub(crate) struct LayoutDragSource<'a> {
     pub layout: &'a SortableLayout,
-    pub drop_onto_flags: &'a [Vec<bool>],
+    pub drop_onto_flags: DropOntoFlags<'a>,
     pub allowed_groups: Option<&'a [bool]>,
 }
 
