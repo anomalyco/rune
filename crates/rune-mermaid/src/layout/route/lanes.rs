@@ -4,6 +4,53 @@ use super::curve::straddles;
 use super::{Ctx, LABEL_GAP};
 use crate::canvas::contains_polygon as inside;
 
+/// Inline capacity for deduplicated port-`x` candidates in [`Ctx::direct`].
+const INLINE_XS: usize = 16;
+/// Inline capacity for `(ord, a, b)` candidate pairs in [`Ctx::direct`] (covers up to `8 × 8`).
+const INLINE_PAIRS: usize = 64;
+
+/// Stack-backed list for up to [`INLINE_XS`] unique `f32` candidates, spilling to a `Vec` only
+/// when a long multi-rank edge produces more than `16` distinct clamped bend coordinates. Kept
+/// local so `tools/mermaid-wasm` compiles `layout/` directly without depending on `rune-core`.
+enum PortXs {
+    Inline([f32; INLINE_XS], usize),
+    Heap(Vec<f32>),
+}
+
+impl PortXs {
+    fn push_unique(&mut self, value: f32) {
+        let bits = value.to_bits();
+        match self {
+            Self::Inline(buf, len) => {
+                if buf[..*len].iter().any(|&v| v.to_bits() == bits) {
+                    return;
+                }
+                if *len < INLINE_XS {
+                    buf[*len] = value;
+                    *len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(INLINE_XS * 2);
+                    vec.extend_from_slice(buf);
+                    vec.push(value);
+                    *self = Self::Heap(vec);
+                }
+            }
+            Self::Heap(vec) => {
+                if !vec.iter().any(|&v| v.to_bits() == bits) {
+                    vec.push(value);
+                }
+            }
+        }
+    }
+
+    fn as_slice(&self) -> &[f32] {
+        match self {
+            Self::Inline(buf, len) => &buf[..*len],
+            Self::Heap(vec) => vec,
+        }
+    }
+}
+
 impl Ctx<'_> {
     /// Routes `a` → `b` along one rank-parallel lane `x`: either a straight extension from one
     /// port plus a single S-curve into the other, or balanced entry/exit S-curves into a level
@@ -30,14 +77,14 @@ impl Ctx<'_> {
         if (b[0] - a[0]).abs() >= 0.5 {
             let g0 = ramp(b, a[0], -s, span - 4.0).and_then(|d| {
                 let p = [a[0], b[1] - s * d];
-                self.clear(i, a, p, ends).then(|| (d, vec![a, p, b]))
+                self.clear(i, a, p, ends).then_some((d, [a, p, b]))
             });
             let g1 = ramp(a, b[0], s, span - 4.0).and_then(|d| {
                 let p = [b[0], a[1] + s * d];
-                self.clear(i, p, b, ends).then(|| (d, vec![a, p, b]))
+                self.clear(i, p, b, ends).then_some((d, [a, p, b]))
             });
             if let Some((_, best)) = [g0, g1].into_iter().flatten().max_by(|p, q| p.0.total_cmp(&q.0)) {
-                return Some(best);
+                return Some(best.to_vec());
             }
         }
 
@@ -82,47 +129,56 @@ impl Ctx<'_> {
         let (from, to) = self.ends[i];
         let (c0, c1) = (self.centers[from][0], self.centers[to][0]);
         let (r0, r1) = (self.port_reach(from), self.port_reach(to));
-        let mut xs: Vec<f32> = Vec::with_capacity(path.len().saturating_sub(2) + 6);
-        xs.extend(path[1..path.len() - 1].iter().map(|p| p[0]));
-        xs.extend([c0, c1, c0 - r0, c0 + r0, c1 - r1, c1 + r1]);
-        let mut xa: Vec<f32> = Vec::with_capacity(xs.len().min(16));
-        let mut xb: Vec<f32> = Vec::with_capacity(xs.len().min(16));
-        for &x in &xs {
-            let a = x.clamp(c0 - r0, c0 + r0);
-            if !xa.iter().any(|&v| v.to_bits() == a.to_bits()) {
-                xa.push(a);
-            }
-            let b = x.clamp(c1 - r1, c1 + r1);
-            if !xb.iter().any(|&v| v.to_bits() == b.to_bits()) {
-                xb.push(b);
-            }
+        let mut xa = PortXs::Inline([0.0; INLINE_XS], 0);
+        let mut xb = PortXs::Inline([0.0; INLINE_XS], 0);
+        for x in path[1..path.len() - 1].iter().map(|p| p[0]).chain([c0, c1, c0 - r0, c0 + r0, c1 - r1, c1 + r1]) {
+            xa.push_unique(x.clamp(c0 - r0, c0 + r0));
+            xb.push_unique(x.clamp(c1 - r1, c1 + r1));
         }
-        let mut pairs: Vec<(usize, f32, f32)> = Vec::with_capacity(xa.len() * xb.len());
-        for &a in &xa {
-            for &b in &xb {
-                let ord = pairs.len();
-                pairs.push((ord, a, b));
-            }
-        }
-        let cost = |&(_, a, b): &(usize, f32, f32)| (a - b).abs() * 4.0 + (a - c0).abs() + (b - c1).abs();
-        let best = |mut pairs: Vec<(usize, f32, f32)>| {
-            crate::sort::small_sort_unstable_by(&mut pairs, |p, q| cost(p).total_cmp(&cost(q)).then_with(|| p.0.cmp(&q.0)).is_lt());
-            pairs.dedup_by(|p, q| (p.1 - q.1).abs() < 0.5 && (p.2 - q.2).abs() < 0.5);
-            pairs.into_iter().take(TRIES).find_map(|(_, x0, x1)| {
-                let (a, b) = (self.port_within(from, x0, s0), self.port_within(to, x1, -s1));
-                self.clear(i, a, b, (from, to)).then_some([a, b])
-            })
+        let (xa, xb) = (xa.as_slice(), xb.as_slice());
+        let total = xa.len() * xb.len();
+        let mut pair_buf = [(0usize, 0.0f32, 0.0f32); INLINE_PAIRS];
+        let mut pair_heap = Vec::new();
+        let pairs: &mut [(usize, f32, f32)] = if total <= INLINE_PAIRS {
+            &mut pair_buf[..total]
+        } else {
+            pair_heap.resize(total, (0, 0.0, 0.0));
+            &mut pair_heap
         };
+        let mut ord = 0;
+        for &a in xa {
+            for &b in xb {
+                pairs[ord] = (ord, a, b);
+                ord += 1;
+            }
+        }
         // Keep fanned ends on their assigned slots; if a direct S-curve can't clear there, return
         // `None` so `anchors` falls through to lane/bend routing instead of snapping onto center.
         let slot = self.slot(i);
         if slot != [None, None] {
-            for pair in &mut pairs {
+            for pair in pairs.iter_mut() {
                 (pair.1, pair.2) = (slot[0].unwrap_or(pair.1), slot[1].unwrap_or(pair.2));
             }
-            return best(pairs);
         }
-        best(pairs)
+        let cost = |&(_, a, b): &(usize, f32, f32)| (a - b).abs() * 4.0 + (a - c0).abs() + (b - c1).abs();
+        crate::sort::small_sort_unstable_by(pairs, |p, q| cost(p).total_cmp(&cost(q)).then_with(|| p.0.cmp(&q.0)).is_lt());
+        let mut last: Option<(f32, f32)> = None;
+        let mut tried = 0;
+        for &(_, x0, x1) in pairs.iter() {
+            if last.is_some_and(|(lx, ly)| (x0 - lx).abs() < 0.5 && (x1 - ly).abs() < 0.5) {
+                continue;
+            }
+            last = Some((x0, x1));
+            let (a, b) = (self.port_within(from, x0, s0), self.port_within(to, x1, -s1));
+            if self.clear(i, a, b, (from, to)) {
+                return Some([a, b]);
+            }
+            tried += 1;
+            if tried == TRIES {
+                break;
+            }
+        }
+        None
     }
 
     /// Whether edge `i`'s label, centred at `p`, keeps clear of every node and other label.

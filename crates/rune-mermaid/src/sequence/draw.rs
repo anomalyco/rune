@@ -10,6 +10,43 @@ use crate::canvas::{Canvas, Measured, Scene, arrowhead, ellipse, measure, rounde
 use crate::{DiagramStyle, adapt_fill};
 
 const BAR: f32 = 10.0;
+const NO_BAR: u32 = u32::MAX;
+
+/// Per-lifeline activation stacks packed into one node pool instead of one `Vec<f32>` each.
+struct ActiveStacks {
+    /// `(head_node_index, depth)` per participant; `head == NO_BAR` when `depth == 0`.
+    heads: Vec<(u32, u32)>,
+    /// `(start_y, prev_node_index)` for each pushed activation.
+    nodes: Vec<(f32, u32)>,
+}
+
+impl ActiveStacks {
+    fn new(n: usize) -> Self {
+        Self { heads: vec![(NO_BAR, 0); n], nodes: Vec::new() }
+    }
+
+    fn depth(&self, i: usize) -> usize {
+        self.heads[i].1 as usize
+    }
+
+    fn push(&mut self, i: usize, top: f32) {
+        let idx = u32::try_from(self.nodes.len()).expect("activation count fits in u32");
+        assert_ne!(idx, NO_BAR, "activation count fits in u32");
+        let (head, depth) = self.heads[i];
+        self.nodes.push((top, head));
+        self.heads[i] = (idx, depth + 1);
+    }
+
+    fn pop(&mut self, i: usize) -> Option<(usize, f32)> {
+        let (head, depth) = self.heads[i];
+        if head == NO_BAR {
+            return None;
+        }
+        let (top, prev) = self.nodes[head as usize];
+        self.heads[i] = (prev, depth - 1);
+        Some((depth as usize, top))
+    }
+}
 
 struct Frame {
     kind: Option<Measured>,
@@ -37,16 +74,26 @@ pub(crate) fn draw(s: &Sequence, paint: &DiagramStyle) -> Option<Scene> {
     };
     let max_head_h = boxes.iter().map(|b| b[1]).fold(0.0, f32::max);
     let top_h = box_lead + max_head_h;
-    let texts: Vec<Option<Measured>> = s
-        .events
-        .iter()
-        .map(|e| match e {
-            Event::Message(m) => Some(measure(&m.text, small)),
-            Event::Note(_, t) => Some(measure(t, small)),
-            Event::Open { label: t, .. } | Event::Else(t) => Some(measure(&if t.is_empty() { String::new() } else { format!("[{t}]") }, small)),
-            _ => None,
-        })
-        .collect();
+    let mut texts: Vec<Option<Measured>> = {
+        let mut bracketed = String::new();
+        s.events
+            .iter()
+            .map(|e| match e {
+                Event::Message(m) => Some(measure(&m.text, small)),
+                Event::Note(_, t) => Some(measure(t, small)),
+                Event::Open { label: t, .. } | Event::Else(t) if t.is_empty() => Some(Measured::default()),
+                Event::Open { label: t, .. } | Event::Else(t) => {
+                    bracketed.clear();
+                    bracketed.reserve(t.len() + 2);
+                    bracketed.push('[');
+                    bracketed.push_str(t);
+                    bracketed.push(']');
+                    Some(measure(&bracketed, small))
+                }
+                _ => None,
+            })
+            .collect()
+    };
     let width_of = |i: usize| texts[i].as_ref().map_or(0.0, |m| m.size[0]);
 
     let number = if s.autonumber { 20.0 } else { 0.0 };
@@ -124,7 +171,7 @@ pub(crate) fn draw(s: &Sequence, paint: &DiagramStyle) -> Option<Scene> {
         Canvas::default(),
     );
     let mut tabs = Canvas::default();
-    let mut active: Vec<Vec<f32>> = vec![Vec::new(); n];
+    let mut active = ActiveStacks::new(n);
     let mut frames: Vec<Frame> = Vec::new();
     let mut y = top_h + 20.0;
     let mut number: Option<(u32, u32)> = None;
@@ -132,13 +179,12 @@ pub(crate) fn draw(s: &Sequence, paint: &DiagramStyle) -> Option<Scene> {
     let mut starts = vec![top_h; n];
     let mut ends: Vec<Option<f32>> = vec![None; n];
     let mut doomed: Vec<usize> = Vec::new();
-    let edge_x = |active: &[Vec<f32>], i: usize, right: bool| {
-        let d = active[i].len();
+    let edge_x = |active: &ActiveStacks, i: usize, right: bool| {
+        let d = active.depth(i);
         if d == 0 { cx[i] } else { cx[i] + (d - 1) as f32 * 4.0 + if right { BAR / 2.0 } else { -BAR / 2.0 } }
     };
-    let close_bar = |bars: &mut Canvas, active: &mut [Vec<f32>], i: usize, y: f32| {
-        let d = active[i].len();
-        if let Some(top) = active[i].pop() {
+    let close_bar = |bars: &mut Canvas, active: &mut ActiveStacks, i: usize, y: f32| {
+        if let Some((d, top)) = active.pop(i) {
             let x = cx[i] + (d - 1) as f32 * 4.0;
             let k = bars.marks.len();
             bars.part(Some(Part::Key(PartKind::Frame, format!("bar{k}"))));
@@ -157,7 +203,7 @@ pub(crate) fn draw(s: &Sequence, paint: &DiagramStyle) -> Option<Scene> {
                 front.part(Some(Part::Key(PartKind::Edge, format!("m{i}"))));
                 let t = texts[i].as_ref().expect("messages are measured");
                 if m.activate {
-                    active[m.to].push(y + t.size[1] + 6.0);
+                    active.push(m.to, y + t.size[1] + 6.0);
                 }
                 let (sx, line_y) = if m.from == m.to {
                     let x = edge_x(&active, m.from, true);
@@ -241,17 +287,17 @@ pub(crate) fn draw(s: &Sequence, paint: &DiagramStyle) -> Option<Scene> {
                 touch(&mut frames, x0, x1);
                 y += h + 14.0;
             }
-            Event::Activate(a) => active[*a].push(y - 8.0),
+            Event::Activate(a) => active.push(*a, y - 8.0),
             Event::Deactivate(a) => close_bar(&mut bars, &mut active, *a, y - 8.0),
             Event::Open { kind, fill, .. } => {
-                let label = texts[i].clone().expect("frames are measured");
+                let label = texts[i].take().expect("frames are measured");
                 let kind = kind.as_deref().map(|k| measure(k, bold));
                 let h = kind.as_ref().map_or(if fill.is_some() { 8.0 } else { 0.0 }, |k| k.size[1].max(label.size[1]) + 14.0);
                 frames.push(Frame { kind, label, fill: *fill, top: y, dividers: Vec::new(), x: [f32::MAX, f32::MIN] });
                 y += h;
             }
             Event::Else(_) => {
-                let label = texts[i].clone().expect("dividers are measured");
+                let label = texts[i].take().expect("dividers are measured");
                 let h = label.size[1] + 14.0;
                 if let Some(f) = frames.last_mut() {
                     f.dividers.push((y, label));
@@ -292,7 +338,7 @@ pub(crate) fn draw(s: &Sequence, paint: &DiagramStyle) -> Option<Scene> {
     }
     let end = y + 4.0;
     for a in 0..n {
-        while !active[a].is_empty() {
+        while active.depth(a) > 0 {
             close_bar(&mut bars, &mut active, a, end - 8.0);
         }
     }

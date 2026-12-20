@@ -9,6 +9,7 @@
 mod curve;
 mod lanes;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use super::draw::{NodeShape, boundary, outline, outline_with_radius};
@@ -66,9 +67,19 @@ pub(crate) struct Ctx<'a> {
     /// Anchors and label computed during [`Ctx::fanned`] for edges whose slots stayed unfanned.
     cached_flip: bool,
     cached: Vec<Option<CachedRoute>>,
+    /// Reusable obstacle-query scratch buffers for [`Ctx::clear_segment`].
+    scratch: RefCell<QueryScratch>,
 }
 
 type CachedRoute = (Vec<[f32; 2]>, Option<[f32; 2]>);
+
+/// Scratch buffers reused across [`Ctx::clear_segment`] probes within one routing pass.
+#[derive(Default)]
+struct QueryScratch {
+    nodes: Vec<usize>,
+    boxes: Vec<[f32; 4]>,
+    foreign: Vec<[f32; 4]>,
+}
 
 /// An edge drawn: its curve and the tips and directions of its heads, in screen points.
 pub(crate) struct Route {
@@ -113,7 +124,7 @@ impl<'a> Ctx<'a> {
             placed, sizes: sizes.to_vec(), shapes, labels, across, ends, centers, outlines,
             slots: Vec::new(), homes: Vec::new(), stops: Vec::new(), twins,
             node_boxes, node_grid, label_rects, label_grid, cluster_rects, cluster_grid,
-            cached_flip: false, cached: Vec::new(),
+            cached_flip: false, cached: Vec::new(), scratch: RefCell::default(),
         }
     }
 
@@ -344,17 +355,20 @@ impl<'a> Ctx<'a> {
         // Every point on a monotone Hermite / zero-slope cubic lies within the convex hull of its
         // control points, which is bounded by the segment's AABB.
         let q = [a[0].min(b[0]) - 1e-3, a[1].min(b[1]) - 1e-3, a[0].max(b[0]) + 1e-3, a[1].max(b[1]) + 1e-3];
-        let mut nodes: Vec<usize> = Vec::new();
+        let mut scratch = self.scratch.borrow_mut();
+        let QueryScratch { nodes, boxes, foreign } = &mut *scratch;
+        nodes.clear();
+        boxes.clear();
+        foreign.clear();
         self.node_grid.query(q, |v| {
             if v != ends.0 && v != ends.1 && overlaps(self.node_boxes[v], q) {
                 nodes.push(v);
             }
         });
         if nodes.len() > 1 {
-            crate::sort::sort_usize(&mut nodes);
+            crate::sort::sort_usize(nodes);
             nodes.dedup();
         }
-        let mut boxes: Vec<[f32; 4]> = Vec::new();
         self.label_grid.query(q, |idx| {
             let (j, r) = self.label_rects[idx];
             if j != edge && overlaps(r, q) && !boxes.contains(&r) {
@@ -362,7 +376,6 @@ impl<'a> Ctx<'a> {
             }
         });
         let (from, to) = self.ends[edge];
-        let mut foreign: Vec<[f32; 4]> = Vec::new();
         self.cluster_grid.query(q, |idx| {
             let (c, r) = self.cluster_rects[idx];
             if overlaps(r, q) && !self.in_home(from, c) && !self.in_home(to, c) && !foreign.contains(&r) {
@@ -508,21 +521,18 @@ impl<'a> Ctx<'a> {
         {
             return lane;
         }
-        let mut pts = path.to_vec();
-        pts[0] = start;
-        pts[n - 1] = end;
+        let pt = |j: usize| if j == 0 { start } else if j == n - 1 { end } else { path[j] };
 
         // Greedy: from each kept point, jump to the farthest point the curve reaches cleanly.
-        let mut kept = Vec::with_capacity(n);
-        kept.push(0);
+        let mut out = Vec::with_capacity(n);
+        out.push(start);
         let mut k = 0;
         while k < n - 1 {
             let stop = (k + 1..n).find(|&j| j == n - 1 || keep(j)).unwrap_or(n - 1);
-            let next = (k + 1..=stop).rfind(|&j| j == k + 1 || self.clear(i, pts[k], pts[j], ends)).unwrap_or(k + 1);
-            kept.push(next);
+            let next = (k + 1..=stop).rfind(|&j| j == k + 1 || self.clear(i, pt(k), pt(j), ends)).unwrap_or(k + 1);
+            out.push(pt(next));
             k = next;
         }
-        let mut out: Vec<[f32; 2]> = kept.iter().map(|&k| pts[k]).collect();
         let m = out.len();
         let near = |v: usize, toward: [f32; 2], s: f32, slotted: Option<f32>| {
             let (c, r) = (self.centers[v][0], self.port_reach(v));
