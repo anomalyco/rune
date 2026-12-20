@@ -70,14 +70,8 @@ fn noop_focus_and_tab_setters_preserve_cold_sharing() {
         .role("tab");
     assert!(!ElColdSlot::cold_ptr_eq(&selected.cold, &shifted.cold));
     assert!(Cold::ptr_eq(&selected.cold.focus, &shifted.cold.focus));
-    assert_eq!(
-        shifted.cold.a11y.more.as_deref().and_then(|m| m.set),
-        Some((2, 3)),
-    );
-    assert_eq!(
-        selected.cold.a11y.more.as_deref().and_then(|m| m.set),
-        Some((1, 3)),
-    );
+    assert_eq!(shifted.cold.a11y.set(), Some((2, 3)));
+    assert_eq!(selected.cold.a11y.set(), Some((1, 3)));
 }
 
 #[test]

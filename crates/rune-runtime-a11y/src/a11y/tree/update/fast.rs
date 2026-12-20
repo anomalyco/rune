@@ -418,7 +418,7 @@ pub(super) fn try_prepare_range_value_only(
                 || more.proxy.clip
                 || more.proxy.focused
                 || more.proxy.modal
-                || more.set.is_some()
+                || n.a11y.set().is_some()
                 || more.list_start.is_some()
             {
                 return RangeOutcome::Fallback;

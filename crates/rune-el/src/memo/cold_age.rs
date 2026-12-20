@@ -189,7 +189,8 @@ impl super::MemoCache {
     /// Seeds `seen` with every shared `Rc` address already accounted inside this `MemoCache`'s
     /// entries (`entries` and `digest_entries`, both live and cold) — keys, `Handlers`,
     /// `HandlersRare`, captured handler closures, `VisualCold` / `VisualRare` / `VisualRareExtra`, `TextSpec`
-    /// (including `TextCold` / `TextRare` / `TextExtra` / `copy_prefix`), and `ElCold::focus`.
+    /// (including `TextCold` / `TextRare` / `TextExtra` / `copy_prefix`), `ElCold::focus`, and
+    /// `ElCold::a11y.more`.
     ///
     /// Used by `TreeState::retained_bytes` and `ParkedSubtrees` snapshots so `Rc` boxes shared
     /// with any cached `memo(...)` / `region(...)` / digest `cached(...)` entry are never
@@ -253,10 +254,13 @@ fn seed_entry_rc_addrs(e: &super::Entry, seen: &mut rune_core::HashSet<usize>) {
         {
             let _ = spec.retained_bytes(seen);
         }
-        if let Some(c) = el.cold.get()
-            && let Some(f) = c.focus.get()
-        {
-            seen.insert(std::ptr::from_ref(f).addr());
+        if let Some(c) = el.cold.get() {
+            if let Some(f) = c.focus.get() {
+                seen.insert(std::ptr::from_ref(f).addr());
+            }
+            if let Some(m) = c.a11y.more.as_ref() {
+                seen.insert(m.rc_addr());
+            }
         }
         if let Some(shared) = el.memo_children()
             && seen.insert(std::ptr::from_ref(shared.as_ref()).addr())

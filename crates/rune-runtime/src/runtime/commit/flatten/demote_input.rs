@@ -111,7 +111,10 @@ fn build_rich_copy_spec(inp: &InputSpec) -> RichCopySpec {
 #[cold]
 #[inline(never)]
 #[doc(hidden)] pub fn clear_cold_read_only(cold: &mut Cold<NodeCold>) {
-    if let Some(nc) = cold.get_mut_if_some()
+    if cold
+        .get()
+        .is_some_and(|nc| nc.a11y.more.as_deref().is_some_and(A11yMore::read_only))
+        && let Some(nc) = cold.get_mut_if_some()
         && let Some(more) = nc.a11y.more.as_deref_mut()
     {
         more.set_read_only(false);

@@ -228,7 +228,9 @@ impl El {
         /// Item rows of `virtual_rows` and `virtualize` lists get it without this; non-item rows
         /// such as headings do not. On `virtual_rows` lists with non-item rows or unknown totals,
         /// prefer [`El::virtual_row_set_pos`] on the container so `memo` rows stay cached on prepend.
-        [a11y_more(set)] position_in_set(position: usize, size: usize) => Some((position, size));
+        [el(e)] position_in_set(position: usize, size: usize) => if e.cold.a11y.set() != Some((position, size)) {
+            e.cold_mut().a11y.set_position_in_set(position, size);
+        };
         /// Marks a `"list"` element as an ordered list starting at `start` (HTML `<ol start="…">`).
         ///
         /// On web, the accessibility mirror and static HTML export emit `<ol>` (with `start` when

@@ -196,12 +196,10 @@ fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
                 usize::from(f.on_group_move.is_some()).saturating_mul(CLOSURE_BOX_BYTES),
             );
     }
-    if let Some(lbl) = &c.label {
-        bytes = bytes.saturating_add(lbl.len());
-    }
-    if let Some(help) = &c.help {
-        bytes = bytes.saturating_add(help.len());
-    }
+    bytes = bytes
+        .saturating_add(c.a11y.heap_bytes())
+        .saturating_add(c.label.as_deref().map_or(0, str::len))
+        .saturating_add(c.help.as_deref().map_or(0, str::len));
     if let Some(inp) = c.input.as_deref() {
         bytes = bytes
             .saturating_add(std::mem::size_of_val(inp))
