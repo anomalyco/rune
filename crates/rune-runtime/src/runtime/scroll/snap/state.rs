@@ -38,6 +38,11 @@ use super::*;
     #[doc(hidden)] pub last_axis_x: bool,
     /// `None` before the first settled report; `Some(key)` holds the last reported child key.
     #[doc(hidden)] pub reported: Option<Option<Rc<str>>>,
+    /// Accumulated fractional wheel-detent ticks per axis (`0 = Y`, `1 = X`) in scroll-offset
+    /// direction while waiting for a full detent (`>= 1.0`).
+    #[doc(hidden)] pub wheel_ticks: [f64; 2],
+    /// Accumulated raw scroll-offset delta (points) paired with [`Self::wheel_ticks`].
+    #[doc(hidden)] pub wheel_delta: [f64; 2],
 }
 
 const _: () = assert!(
@@ -50,6 +55,8 @@ impl SnapState {
     #[doc(hidden)] pub fn clear_targets(&mut self) {
         self.axes = [AxisSnap::default(); 2];
         self.was_coasting = [false; 2];
+        self.wheel_ticks = [0.0; 2];
+        self.wheel_delta = [0.0; 2];
     }
 
     #[inline]
@@ -62,6 +69,70 @@ impl SnapState {
     #[doc(hidden)] pub fn clear_axis(&mut self, h: bool) {
         self.axes[usize::from(h)] = AxisSnap::default();
         self.was_coasting[usize::from(h)] = false;
+        self.clear_wheel_accum(h);
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn clear_wheel_accum(&mut self, h: bool) {
+        let a = usize::from(h);
+        self.wheel_ticks[a] = 0.0;
+        self.wheel_delta[a] = 0.0;
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_wheel_accum(&mut self, h: bool, ticks: f64, delta: f64) {
+        let a = usize::from(h);
+        self.wheel_ticks[a] = ticks;
+        self.wheel_delta[a] = delta;
+    }
+
+    /// Accumulates fractional sub-detent wheel packets (`0 < |ticks| < 1`) until a full logical
+    /// detent (`>= 1.0`) is reached so high-resolution wheels step scroll-snap containers once per
+    /// detent instead of once per sub-detent packet. Returns `Some((step_delta, rem_ticks,
+    /// rem_delta))` when a step should run, or `None` while still accumulating.
+    #[doc(hidden)] pub fn consume_wheel_delta(
+        &mut self,
+        h: bool,
+        delta: f64,
+        ticks: Option<f32>,
+    ) -> Option<(f64, f64, f64)> {
+        const EPS: f64 = 1e-4;
+        if !delta.is_finite() || delta == 0.0 {
+            return Some((0.0, 0.0, 0.0));
+        }
+        let Some(raw_t) = ticks.filter(|t| t.is_finite() && *t != 0.0) else {
+            self.clear_wheel_accum(h);
+            return Some((delta, 0.0, 0.0));
+        };
+        let mag = f64::from(raw_t).abs();
+        if mag + EPS >= 1.0 {
+            self.clear_wheel_accum(h);
+            return Some((delta, 0.0, 0.0));
+        }
+        let signed_t = delta.signum() * mag;
+        let a = usize::from(h);
+        let (mut acc_t, mut acc_d) = (self.wheel_ticks[a], self.wheel_delta[a]);
+        if acc_t != 0.0 && acc_t.signum() != signed_t.signum() {
+            acc_t = 0.0;
+            acc_d = 0.0;
+        }
+        acc_t += signed_t;
+        acc_d += delta;
+        let abs_t = acc_t.abs();
+        if abs_t + EPS >= 1.0 {
+            let whole = (abs_t + EPS).floor();
+            let rem_abs = (abs_t - whole).max(0.0);
+            let (rem_t, rem_d) = if rem_abs <= EPS {
+                (0.0, 0.0)
+            } else {
+                (acc_t.signum() * rem_abs, acc_d * (rem_abs / abs_t))
+            };
+            self.set_wheel_accum(h, rem_t, rem_d);
+            Some((acc_d - rem_d, rem_t, rem_d))
+        } else {
+            self.set_wheel_accum(h, acc_t, acc_d);
+            None
+        }
     }
 
     #[inline]
@@ -77,12 +148,14 @@ impl SnapState {
     #[inline]
     #[doc(hidden)] pub fn set_pending(&mut self, h: bool, p: PendingSnap) {
         self.axes[usize::from(h)].pending = p;
+        if p != PendingSnap::None { self.clear_wheel_accum(h); }
     }
 
     #[inline]
     #[doc(hidden)] pub fn record_hit(&mut self, h: bool, hit: Option<SnapHit>) {
         self.set_pending(h, PendingSnap::None);
         self.set_target(h, hit.map(|x| x.id), hit.map(|x| x.offset));
+        self.clear_wheel_accum(h);
     }
 
     #[inline]

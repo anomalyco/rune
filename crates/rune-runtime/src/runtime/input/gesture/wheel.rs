@@ -148,7 +148,9 @@ impl RuntimeCore {
     /// `(redraw, claimed)` so `bridge.js` leaves unclaimed sideways swipes and overscroll
     /// un-prevented for the browser.
     #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn web_wheel_event(&mut self, ev: WheelEvent) -> (bool, bool) {
+    #[doc(hidden)] pub fn web_wheel_event(&mut self, ev: WheelEvent) -> (bool, bool) { self.web_wheel_event_with_source(ev, false) }
+    #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
+    #[doc(hidden)] pub fn web_wheel_event_with_source(&mut self, ev: WheelEvent, source_known: bool) -> (bool, bool) {
         use crate::runtime::requests::WebWheelClaim;
 
         let (x, y) = self.locked_point(ev.x, ev.y);
@@ -210,11 +212,11 @@ impl RuntimeCore {
                         .horizontal()
                         .is_some_and(|h| if h { dx == 0.0 } else { dy == 0.0 });
                 if locked_axis_wobble {
-                    let _ = self.scroll.wheel_notched(now, false);
+                    let _ = self.scroll.wheel_notched(now, false, source_known);
                     self.finish_web_wheel_phase(ev, true);
                     return (false, true);
                 }
-                self.dispatch_claimed_web_wheel(gesture, ev, now, phased);
+                self.dispatch_claimed_web_wheel(gesture, ev, now, phased, source_known);
                 return (true, true);
             }
             Some(WebWheelClaim::Unclaimed { horizontal, positive }) => {
@@ -234,14 +236,14 @@ impl RuntimeCore {
 
         let start_node = self.chain_start(ev.x, ev.y);
         let start = WheelStart::At(start_node);
-        if self.should_claim_web_wheel(gesture, ev, dx, dy, now, phased, start_node) {
+        if self.should_claim_web_wheel(gesture, ev, dx, dy, now, phased, start_node, source_known) {
             self.scroll.set_web_wheel_claim(gesture, WebWheelClaim::Claimed);
-            self.dispatch_claimed_web_wheel(gesture, ev, now, phased);
+            self.dispatch_claimed_web_wheel(gesture, ev, now, phased, source_known);
             (true, true)
         } else {
             let horizontal = dx.abs() > dy.abs();
             if !horizontal && !ev.notch && self.scroll_at_axis_from(ev.x, ev.y, false, start).is_some() {
-                let _ = self.scroll.wheel_notched(now, false);
+                let _ = self.scroll.wheel_notched(now, false, source_known);
             }
             self.scroll.set_web_wheel_claim(
                 gesture,
@@ -265,12 +267,12 @@ impl RuntimeCore {
         dy: f32,
         now: f64,
         phased: bool,
-        start_node: Option<usize>,
+        start_node: Option<usize>, source_known: bool,
     ) -> bool {
         if self.pointer_locked() || self.active_modal().is_some() {
             return true;
         }
-        let would_notch = self.scroll.wheel_would_be_notched(now, ev.notch);
+        let would_notch = self.scroll.wheel_would_be_notched(now, ev.notch, source_known);
         let check_ev = if ev.notch && !would_notch {
             { let mut _ev = ev; _ev.notch = false; _ev.precise = true; _ev.ticks = None; _ev.ticks_x = None; _ev }
         } else {
@@ -314,10 +316,10 @@ impl RuntimeCore {
         gesture: Attempt,
         ev: WheelEvent,
         now: f64,
-        phased: bool,
+        phased: bool, source_known: bool,
     ) {
         self.dismiss_help_on_scroll();
-        let notched = self.scroll.wheel_notched(now, ev.notch);
+        let notched = self.scroll.wheel_notched(now, ev.notch, source_known);
         let ev = if ev.notch && !notched {
             { let mut _ev = ev; _ev.notch = false; _ev.precise = true; _ev.ticks = None; _ev.ticks_x = None; _ev }
         } else {

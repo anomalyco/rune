@@ -138,7 +138,7 @@ fn wayland_axis_value120_fractional_and_whole_detents_match_layer_shell() {
                     cancelled: false,
                     precise: false,
                     notch,
-                    pinch: true,
+                    pinch: true, source_known: true,
                 },
             ),
             WheelOutcome::Scrolled,
@@ -178,7 +178,7 @@ fn wayland_axis_value120_fractional_and_whole_detents_match_layer_shell() {
                 cancelled: false,
                 precise: false,
                 notch,
-                pinch: true,
+                pinch: true, source_known: true,
             },
         ),
         WheelOutcome::Scrolled,
@@ -220,6 +220,24 @@ fn wayland_v7_discrete_fallback_matches_value120_detent() {
     assert_eq!(line_delta_is_notch(delta, false, true), v7_wheel.notch);
     assert!(v7_wheel.notch && !v7_wheel.precise && v7_wheel.phase == GesturePhase::Moved);
     assert_eq!((v7_wheel.ticks.get(), v7_wheel.ticks_x.get()), (Some(-1.0), Some(0.0)));
+
+    // Defensive: a `Finger` source combined with `axis_discrete` stays un-eased.
+    assert!(ls_pointer::step(&mut ls, ls_pointer::Event::AxisSource(ls_pointer::AxisSource::Finger)).is_empty());
+    assert!(
+        ls_pointer::step(
+            &mut ls,
+            ls_pointer::Event::AxisDiscrete { axis: ls_pointer::Axis::Vertical, discrete: 1 },
+        )
+        .is_empty()
+    );
+    let ls_pointer::Effect::Wheel(finger_disc) = ls_pointer::step(
+        &mut ls,
+        ls_pointer::Event::Frame { mods: plain, framed: true },
+    )
+    .into_iter()
+    .next()
+    .expect("finger discrete effect");
+    assert!(!finger_disc.notch && finger_disc.source_known);
 }
 
 #[test]

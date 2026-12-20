@@ -467,11 +467,11 @@ impl RuntimeCore {
         };
         if horizontal {
             if dx != 0.0 {
-                self.wheel_x(gesture, x, y, dx, ev.notch, ev.momentum, phased, start);
+                self.wheel_x(gesture, x, y, dx, ev.notch, ev.momentum, phased, start, ev.ticks_x.filter(|&t| t != 0.0).or(ev.ticks));
             }
         } else if dy != 0.0 {
             if ev.notch {
-                self.wheel_notch_with(x, y, dy, ev.mods, phased, start, self.wheel_curve_for(gesture))
+                self.wheel_notch_with(x, y, dy, ev.mods, phased, start, self.wheel_curve_for(gesture), ev.ticks)
             } else {
                 self.wheel_from(x, y, dy, ev.mods, phased, ev.momentum, start)
             }
@@ -610,7 +610,7 @@ impl RuntimeCore {
         notch: bool,
         momentum: bool,
         phased: bool,
-        start: crate::runtime::gesture_dispatch::WheelStart,
+        start: crate::runtime::gesture_dispatch::WheelStart, ticks: Option<f32>,
     ) {
         if phased
             && !notch
@@ -657,7 +657,7 @@ impl RuntimeCore {
             let (base, delta) = (curve.target(), st.x.toward(f64::from(dx)));
             let raw_to = if (base + delta).is_finite() { (base + delta).clamp(0.0, max) } else { base.clamp(0.0, max) };
             let to = self.tree.node_index.get(&id).copied().map_or(raw_to, |vi| {
-                self.snap_step_target(vi, true, base, raw_to, max, delta.signum(), delta != 0.0)
+                self.snap_wheel_notch_target(vi, id, true, base, delta, max, ticks)
             });
             let Some(st) = self.scroll.scrolls.get_mut(&id) else {
                 self.wheel_input_begins();
@@ -683,7 +683,12 @@ impl RuntimeCore {
             }
             return;
         }
-        let delta = st.x.toward(f64::from(dx));
+        let raw_delta = st.x.toward(f64::from(dx));
+        let (delta, snap_rem) = if notch {
+            let Some((d, rt, rd)) = self.consume_wheel_snap_delta(id, true, raw_delta, ticks) else { self.wheel_input_begins(); return; };
+            (d, (rt, rd))
+        } else { (raw_delta, (0.0, 0.0)) };
+        let Some(st) = self.scroll.scrolls.get_mut(&id) else { self.wheel_input_begins(); return; };
         let next = st.x.offset + delta;
         st.x.offset = if next.is_finite() { next.clamp(0.0, max) } else if before.is_finite() { before.clamp(0.0, max) } else { 0.0 };
         let moved = st.x.offset != before;
@@ -704,6 +709,7 @@ impl RuntimeCore {
         }
         if moved || interrupted_motion {
             self.note_wheel_direct_snap(id, true, before, delta, phased);
+            self.restore_wheel_snap_accum(id, true, snap_rem);
         }
         if moved && notch {
             crate::runtime::hooks::paint::snap_rigid_x(&mut self.paint, id);

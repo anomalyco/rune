@@ -778,6 +778,7 @@ impl X11CapturedButtons {
                 precise: false,
                 notch: true,
                 pinch: true,
+                source_known: true,
             }))
         }
         8 => Some(X11ButtonAction::Pointer(PointerButton::Back)),

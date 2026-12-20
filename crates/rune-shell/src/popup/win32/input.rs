@@ -459,6 +459,7 @@ fn win32_wheel_input(wparam: WPARAM, horizontal: bool) -> WheelInput {
         precise: false,
         notch: raw_delta.fract() == 0.0,
         pinch: true,
+        source_known: false,
     }
 }
 

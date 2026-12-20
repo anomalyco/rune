@@ -35,7 +35,7 @@ fn is_pinch_wheel_mods(mods: crate::Mods) -> bool {
         Some((x, y)) if input.pinch && is_pinch_wheel_mods(input.mods) && rt.pinch_wheel(x, y, input.dy, input.ticks.get()) => WheelOutcome::Pinched,
         Some((x, y)) => {
             let zoom = rt.zoom();
-            rt.wheel_event(
+            rt.wheel_event_with_source(
                 crate::WheelEvent::new(input.dx / zoom, input.dy / zoom)
                     .at(x, y)
                     .mods(input.mods)
@@ -47,6 +47,7 @@ fn is_pinch_wheel_mods(mods: crate::Mods) -> bool {
                     .ticks_x(input.ticks_x.get())
                     .unrouted_dy(input.unrouted_dy.map(|dy| dy / zoom))
                     .page(input.page),
+                input.source_known,
             );
             WheelOutcome::Scrolled
         }
@@ -76,6 +77,7 @@ struct DeltaConfig {
     vertical_points: f32,
     #[doc(hidden)] pub page: bool,
     source: MouseScrollSource,
+    source_known: bool,
     is_macos: bool,
     is_win_or_linux: bool,
     #[doc(hidden)] pub pinch: bool,
@@ -120,6 +122,7 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
         precise,
         notch,
         pinch: cfg.pinch,
+        source_known: cfg.source_known,
     }
 }
 
@@ -170,6 +173,7 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
         precise: false,
         notch,
         pinch: false,
+        source_known: false,
     }
 }
 
@@ -230,6 +234,7 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
             vertical_points: points,
             page: false,
             source: MouseScrollSource::Unknown,
+            source_known: false,
             is_macos: is_mac,
             is_win_or_linux: !is_mac,
             pinch: false,
@@ -309,7 +314,7 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
         return (outcome != WheelOutcome::Ignored, None);
     }
     let zoom = rt.zoom();
-    let (redraw, claimed) = rt.web_wheel_event(
+    let (redraw, claimed) = rt.web_wheel_event_with_source(
         crate::WheelEvent::new(input.dx / zoom, input.dy / zoom)
             .at(x, y)
             .mods(input.mods)
@@ -321,6 +326,7 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
             .ticks_x(input.ticks_x.get())
             .unrouted_dy(input.unrouted_dy.map(|dy| dy / zoom))
             .page(input.page),
+        input.source_known,
     );
     (redraw, Some(claimed))
 }
@@ -429,6 +435,7 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
             vertical_points,
             page,
             source,
+            source_known: source != MouseScrollSource::Unknown || cfg!(target_os = "macos"),
             is_macos: cfg!(target_os = "macos"),
             is_win_or_linux: cfg!(any(
                 target_os = "windows",
@@ -471,6 +478,7 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
             vertical_points,
             page,
             source: MouseScrollSource::Unknown,
+            source_known: false,
             is_macos: false,
             is_win_or_linux: true,
             pinch: true,

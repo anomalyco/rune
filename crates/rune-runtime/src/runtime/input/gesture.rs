@@ -105,8 +105,9 @@ impl RuntimeCore {
     /// A wheel or trackpad scroll at window point (`ev.x`, `ev.y`), with its modifiers and
     /// phase. The innermost [`El::on_wheel`] handler there hears it first, bubbling through
     /// every ancestor past scroll views; what none takes scrolls as [`Self::wheel_xy`] does.
-    pub fn wheel_event(&mut self, ev: WheelEvent) { self.observe_pointer_scroll(ev.x, ev.y, |rt| rt.wheel_event_inner(ev)); }
-    fn wheel_event_inner(&mut self, ev: WheelEvent) {
+    pub fn wheel_event(&mut self, ev: WheelEvent) { self.wheel_event_with_source(ev, false); }
+    #[doc(hidden)] pub fn wheel_event_with_source(&mut self, ev: WheelEvent, source_known: bool) { self.observe_pointer_scroll(ev.x, ev.y, |rt| rt.wheel_event_inner(ev, source_known)); }
+    fn wheel_event_inner(&mut self, ev: WheelEvent, source_known: bool) {
         let (x, y) = self.locked_point(ev.x, ev.y);
         let time = ev.time.filter(|t| t.is_finite()).unwrap_or_else(|| self.event_time_for(ev.touch));
         let ev = { let mut _ev = ev; _ev.x = x; _ev.y = y; _ev.time = Some(time); _ev };
@@ -131,7 +132,7 @@ impl RuntimeCore {
         // so downstream routing (`wheel_x_from_vertical` / `El::scroll_x_wheel`) keeps treating it
         // as part of the trackpad run.
         let ev = if moved {
-            let notched = self.scroll.wheel_notched(self.now_clock(), ev.notch);
+            let notched = self.scroll.wheel_notched(self.now_clock(), ev.notch, source_known);
             if ev.notch && !notched {
                 { let mut _ev = ev; _ev.notch = false; _ev.precise = true; _ev.ticks = None; _ev.ticks_x = None; _ev }
             } else {

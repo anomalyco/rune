@@ -5,7 +5,10 @@ use crate::input::host_events::{
     CompactOptF32, WheelInput, WheelOutcome, line_delta_is_notch_for_source,
     to_wheel_scroll_delta, wheel_core,
 };
-use crate::{Cx, El, Env, GesturePhase, Mods, Runtime, col, el};
+use crate::{
+    Cx, El, Env, GesturePhase, Mods, Runtime, ScrollSnapAlign, ScrollSnapType, ScrollSpec, col, el,
+    row,
+};
 
 const DT: f64 = 1.0 / 60.0;
 const LINUX_LINE_POINTS: f32 = 120.0;
@@ -65,6 +68,7 @@ fn send_with_source(
                 precise,
                 notch,
                 pinch: true,
+                source_known: source != MouseScrollSource::Unknown,
             },
         ),
         WheelOutcome::Scrolled,
@@ -235,4 +239,169 @@ fn wheel_from_delta_with_source_preserves_notched_run_and_ticks() {
 
     let unk_whole = capture(&[(MouseScrollDelta::LineDelta(0.0, -1.0), MouseScrollSource::Unknown)]);
     assert!(unk_whole[0].notch && !unk_whole[0].precise);
+
+    let switched = capture(&[
+        (MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Touchpad),
+        (MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel),
+        (MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Touchpad),
+        (MouseScrollDelta::LineDelta(0.0, -1.0), MouseScrollSource::Unknown),
+    ]);
+    assert!(!switched[0].notch);
+    assert!(switched[1].notch && !switched[1].precise && switched[1].ticks == Some(-0.125));
+    assert!(!switched[2].notch);
+    assert!(!switched[3].notch && switched[3].precise && switched[3].ticks.is_none());
+}
+
+fn settle_frames(rt: &mut Runtime<()>, max_frames: usize) -> bool {
+    for _ in 0..max_frames {
+        if !rt.frame(DT) {
+            return true;
+        }
+    }
+    false
+}
+
+fn scroll_xy(rt: &Runtime<()>, key: &str) -> (f64, f64) {
+    let id = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some(key))
+        .expect("snap scroll viewport")
+        .id;
+    let st = rt.core().semantic_view().scroll_state(id).expect("scroll state");
+    (st.offset, st.x.offset)
+}
+
+#[test]
+fn eight_hires_wheel_fractions_advance_one_mandatory_snap_slide() {
+    fn snap_y_view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 200.0).child(
+            col()
+                .key("snap")
+                .size(200.0, 200.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .scroll_snap_type(ScrollSnapType::y_mandatory())
+                .child(col().w_full().children((0..10).map(|_| {
+                    el().w_full().h(200.0).scroll_snap_align(ScrollSnapAlign::Start)
+                }))),
+        )
+    }
+    fn new_snap_y() -> Runtime<()> {
+        let mut rt = Runtime::new((), snap_y_view, (200.0, 200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.pointer_move(100.0, 100.0);
+        rt
+    }
+
+    let mut rt_whole = new_snap_y();
+    send_with_source(&mut rt_whole, MouseScrollDelta::LineDelta(0.0, -1.0), MouseScrollSource::Wheel, false, true);
+    assert!(rt_whole.frame(DT));
+    assert!(settle_frames(&mut rt_whole, 60));
+    assert!((scroll_xy(&rt_whole, "snap").0 - 200.0).abs() < 1e-3);
+
+    // 8 x 0.125 detents advance 1 slide (200 pt), not 8 slides (1600 pt).
+    let mut rt_hires = new_snap_y();
+    for i in 1..=7 {
+        send_with_source(&mut rt_hires, MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel, false, true);
+        rt_hires.frame(DT);
+        assert_eq!(scroll_xy(&rt_hires, "snap").0, 0.0, "packet {i}/8 must not advance slide early");
+    }
+    send_with_source(&mut rt_hires, MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel, false, true);
+    assert!(rt_hires.frame(DT), "8th fractional packet must ease to next snap stop");
+    assert!(settle_frames(&mut rt_hires, 60));
+    assert!((scroll_xy(&rt_hires, "snap").0 - scroll_xy(&rt_whole, "snap").0).abs() < 1e-3);
+
+    // 8 more packets advance to slide 2 (400 pt).
+    for _ in 0..8 {
+        send_with_source(&mut rt_hires, MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel, false, true);
+        rt_hires.frame(DT);
+    }
+    assert!(settle_frames(&mut rt_hires, 60));
+    assert!((scroll_xy(&rt_hires, "snap").0 - 400.0).abs() < 1e-3);
+
+    // Direction reversal clears prior partial accumulation before stepping back to slide 1 (200 pt).
+    for _ in 0..3 {
+        send_with_source(&mut rt_hires, MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel, false, true);
+        rt_hires.frame(DT);
+    }
+    assert!((scroll_xy(&rt_hires, "snap").0 - 400.0).abs() < 1e-3);
+    for _ in 0..8 {
+        send_with_source(&mut rt_hires, MouseScrollDelta::LineDelta(0.0, 0.125), MouseScrollSource::Wheel, false, true);
+        rt_hires.frame(DT);
+    }
+    assert!(settle_frames(&mut rt_hires, 60));
+    assert!((scroll_xy(&rt_hires, "snap").0 - 200.0).abs() < 1e-3);
+
+    // Non-gliding mode (wheel_glide(false)) also advances 1 slide per 8 sub-detent packets.
+    let mut rt_noglide = new_snap_y();
+    rt_noglide.set_wheel_glide(false);
+    for _ in 0..7 {
+        send_with_source(&mut rt_noglide, MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel, false, true);
+        assert!(!rt_noglide.frame(DT));
+        assert_eq!(scroll_xy(&rt_noglide, "snap").0, 0.0);
+    }
+    send_with_source(&mut rt_noglide, MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel, false, true);
+    assert!(!rt_noglide.frame(DT));
+    assert!((scroll_xy(&rt_noglide, "snap").0 - 200.0).abs() < 1e-3);
+
+    // Horizontal mandatory snap (direct horizontal tilt wheel and vertical scroll_x_wheel).
+    fn snap_x_view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 200.0).child(
+            col()
+                .key("snap")
+                .size(200.0, 200.0)
+                .scroll_x()
+                .scroll_x_wheel(true)
+                .scroll_snap_type(ScrollSnapType::x_mandatory())
+                .child(row().h_full().children((0..10).map(|_| {
+                    el().w(200.0).h_full().scroll_snap_align(ScrollSnapAlign::Start)
+                }))),
+        )
+    }
+    let mut rt_x = Runtime::new((), snap_x_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_x.frame(0.0);
+    rt_x.pointer_move(100.0, 100.0);
+    for _ in 0..8 {
+        send_with_source(&mut rt_x, MouseScrollDelta::LineDelta(-0.125, 0.0), MouseScrollSource::Wheel, false, true);
+        rt_x.frame(DT);
+    }
+    assert!(settle_frames(&mut rt_x, 60));
+    assert!((scroll_xy(&rt_x, "snap").1 - 200.0).abs() < 1e-3);
+
+    for _ in 0..8 {
+        send_with_source(&mut rt_x, MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel, false, true);
+        rt_x.frame(DT);
+    }
+    assert!(settle_frames(&mut rt_x, 60));
+    assert!((scroll_xy(&rt_x, "snap").1 - 400.0).abs() < 1e-3);
+}
+
+#[test]
+fn known_source_overrides_wheel_lock_latch_while_unknown_stays_latched() {
+    let mut rt = new_board_rt();
+    send_with_source(&mut rt, MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Touchpad, false, true);
+    assert!(!rt.frame(DT));
+    assert!((scroll_y(&rt) - 15.0).abs() < 1e-3);
+
+    // 50 ms later (well within RUN_IDLE = 500 ms), a known Wheel packet must ease rather than stay latched Precise.
+    rt.frame(0.05);
+    send_with_source(&mut rt, MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel, false, true);
+    assert!(rt.frame(DT), "known Wheel must break Precise latch within 500 ms");
+    let mid = scroll_y(&rt);
+    assert!(mid > 15.0 && mid < 30.0, "expected mid-ease offset in (15, 30), got {mid}");
+    assert!(settle_frames(&mut rt, 60));
+    assert!((scroll_y(&rt) - 30.0).abs() < 1e-3);
+
+    // Switching back to a known Touchpad stays direct 1:1 immediately.
+    rt.frame(0.05);
+    send_with_source(&mut rt, MouseScrollDelta::LineDelta(0.0, -1.0), MouseScrollSource::Touchpad, false, true);
+    assert!(!rt.frame(DT), "known Touchpad must stay direct 1:1");
+    assert!((scroll_y(&rt) - 150.0).abs() < 1e-3);
+
+    // An Unknown whole-line delta within 500 ms of a Touchpad stays latched Precise (1:1).
+    rt.frame(0.05);
+    send_with_source(&mut rt, MouseScrollDelta::LineDelta(0.0, -1.0), MouseScrollSource::Unknown, false, true);
+    assert!(!rt.frame(DT), "unknown whole-line delta must stay latched Precise within 500 ms");
+    assert!((scroll_y(&rt) - 270.0).abs() < 1e-3);
 }

@@ -306,6 +306,50 @@ impl RuntimeCore {
         self.resolve_and_record(i, h, max, strategy, raw)
     }
 
+    /// Like [`Self::snap_step_target`], accumulating fractional sub-detent wheel packets
+    /// (`0 < |ticks| < 1`) until a full logical detent before stepping on snap-active axes.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)] pub fn snap_wheel_notch_target(
+        &mut self, vi: usize, id: NodeId, h: bool, base: f64, delta: f64, max: f64, ticks: Option<f32>,
+    ) -> f64 {
+        let max = clamp_max(max);
+        let base = clean_intended(base, max);
+        if !self.snap_axis_active(vi, h) {
+            return if (base + delta).is_finite() { (base + delta).clamp(0.0, max) } else { base };
+        }
+        let Some((step_d, rem_t, rem_d)) = self
+            .scroll
+            .scrolls
+            .get_mut(&id)
+            .and_then(|st| st.snap.consume_wheel_delta(h, delta, ticks))
+        else {
+            return base;
+        };
+        let raw_to = if (base + step_d).is_finite() { (base + step_d).clamp(0.0, max) } else { base };
+        let snapped = self.snap_step_target(vi, h, base, raw_to, max, step_d.signum(), step_d != 0.0);
+        self.restore_wheel_snap_accum(id, h, (rem_t, rem_d));
+        snapped
+    }
+
+    /// Applies fractional sub-detent wheel accumulation for non-gliding notched scrolls
+    /// (`wheel_glide(false)` / reduced motion) on snap-active axes.
+    #[doc(hidden)] pub fn consume_wheel_snap_delta(
+        &mut self, id: NodeId, h: bool, delta: f64, ticks: Option<f32>,
+    ) -> Option<(f64, f64, f64)> {
+        if !self.tree.node_index.get(&id).is_some_and(|&vi| self.snap_axis_active(vi, h)) {
+            return Some((delta, 0.0, 0.0));
+        }
+        self.scroll.scrolls.get_mut(&id)?.snap.consume_wheel_delta(h, delta, ticks)
+    }
+
+    /// Restores leftover fractional wheel-detent accumulation after a snap step records its hit.
+    #[inline]
+    #[doc(hidden)] pub fn restore_wheel_snap_accum(&mut self, id: NodeId, h: bool, rem: (f64, f64)) {
+        if (rem.0 != 0.0 || rem.1 != 0.0) && let Some(st) = self.scroll.scrolls.get_mut(&id) {
+            st.snap.set_wheel_accum(h, rem.0, rem.1);
+        }
+    }
+
     /// Predicts a momentum fling's natural coast destination (`offset_vel` in scroll-offset
     /// points/sec, positive increasing offset) and launches a single critically damped analytic
     /// spring glide (`tok::motion::GLIDE`, zero overshoot / double-bounce) directly onto the
@@ -377,6 +421,7 @@ impl RuntimeCore {
         let stick = self.tree.node(i).scroll.is_some_and(|s| s.stick_bottom);
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return false };
         st.snap.set_pending(h, PendingSnap::None);
+        st.snap.clear_wheel_accum(h);
         let Some(hit) = hit else { st.snap.set_target(h, None, None); return false; };
         st.snap.set_target(h, Some(hit.id), Some(hit.offset));
         let delta = (hit.offset - cur).abs();

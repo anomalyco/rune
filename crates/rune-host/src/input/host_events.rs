@@ -140,6 +140,9 @@ impl std::fmt::Debug for CompactOptF32 {
     pub notch: bool,
     /// Whether Ctrl+wheel (without Alt/Option) tries `pinch_wheel` before scrolling.
     pub pinch: bool,
+    /// Whether the backend identified the physical scroll device (so `WheelLock` updates
+    /// `DeltaKind` immediately instead of latching a prior run's classification).
+    pub source_known: bool,
 }
 
 const _: () = assert!(std::mem::size_of::<WheelInput>() <= 36);

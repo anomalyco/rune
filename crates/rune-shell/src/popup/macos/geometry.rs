@@ -381,5 +381,6 @@ impl MacScreenMetrics {
         precise,
         notch,
         pinch: false,
+        source_known: true,
     }
 }

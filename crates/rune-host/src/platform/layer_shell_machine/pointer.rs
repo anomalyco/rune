@@ -186,7 +186,7 @@ impl State {
             Some(-(h.discrete as f32)),
             Some(-(v.discrete as f32)),
             false,
-            true,
+            !matches!(frame.source, Some(AxisSource::Finger | AxisSource::Continuous)),
         )
     } else {
         let gain = match frame.source {
@@ -248,5 +248,6 @@ impl State {
         precise,
         notch,
         pinch: true,
+        source_known: has_value120 || has_discrete || frame.source.is_some(),
     }))
 }

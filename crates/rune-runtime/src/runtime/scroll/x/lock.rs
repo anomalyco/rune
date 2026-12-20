@@ -75,7 +75,8 @@ enum DeltaKind {
 
 impl DeltaKind {
     /// Read-only preview of [`Self::step`] without mutating the run's delta kind.
-    fn preview(self, now: f64, whole: bool) -> bool {
+    fn preview(self, now: f64, whole: bool, known: bool) -> bool {
+        if known { return whole; }
         match self {
             DeltaKind::Notched { at } | DeltaKind::Precise { at } if now - at > RUN_IDLE => whole,
             // A fraction ends a run of whole lines' easing: a touchpad swipe whose first delta was
@@ -87,8 +88,8 @@ impl DeltaKind {
     }
 
     /// A delta at `now`, whole lines (`whole`) or not: what the run it belongs to is.
-    fn step(&mut self, now: f64, whole: bool) -> bool {
-        let notched = self.preview(now, whole);
+    fn step(&mut self, now: f64, whole: bool, known: bool) -> bool {
+        let notched = self.preview(now, whole, known);
         *self = if notched {
             DeltaKind::Notched { at: now }
         } else {
@@ -310,14 +311,14 @@ impl WheelPhase {
 
 impl WheelLock {
     /// Whether a delta at `now` that is whole lines (`whole`) is a notch: the run it belongs to decides.
-    #[doc(hidden)] pub fn notched(&mut self, now: f64, whole: bool) -> bool {
-        self.kind.step(now, whole)
+    #[doc(hidden)] pub fn notched(&mut self, now: f64, whole: bool, known: bool) -> bool {
+        self.kind.step(now, whole, known)
     }
 
     /// Read-only preview of [`Self::notched`] so web wheel claim checks do not mutate `DeltaKind`.
     #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn would_be_notched(&self, now: f64, whole: bool) -> bool {
-        self.kind.preview(now, whole)
+    #[doc(hidden)] pub fn would_be_notched(&self, now: f64, whole: bool, known: bool) -> bool {
+        self.kind.preview(now, whole, known)
     }
 
     /// Who has the gesture arriving now: deltas of older gestures don't reach it.
