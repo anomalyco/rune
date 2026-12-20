@@ -185,16 +185,25 @@ pub(crate) fn cached_parallelism_or(fallback: usize) -> usize {
 pub(crate) fn cached_parallelism() -> usize { cached_parallelism_or(1) }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn fail_close_work(work: DecodeWork, msg: &str) {
-    match work {
-        DecodeWork::Job(job) => if let JobTarget::Image(weak) = job.target && let Some(state) = weak.upgrade() {
-            crate::image::fail_close_state(state, Some(&job.waker), msg);
-        },
-        DecodeWork::PublishTail(weak) => if let Some(state) = weak.upgrade() {
-            let waker = state.waker.clone();
-            crate::image::fail_close_state(state, waker.as_ref(), msg);
-        },
+fn fail_close_batch(items: Vec<queue::QueuedWork>, msg: &str) {
+    if items.is_empty() { return; }
+    let mut wakes = Vec::with_capacity(items.len());
+    for queued in items {
+        match queued.work {
+            DecodeWork::Job(job) => match job.target {
+                JobTarget::Image(weak) => if let Some(state) = weak.upgrade() {
+                    crate::image::fail_close_prepare(state, Some(job.waker), msg, &mut wakes);
+                },
+                JobTarget::Reload(handle) => handle.clear_reloading(),
+                JobTarget::Pixels { .. } => {}
+            },
+            DecodeWork::PublishTail(weak) => if let Some(state) = weak.upgrade() {
+                let waker = state.waker.clone();
+                crate::image::fail_close_prepare(state, waker, msg, &mut wakes);
+            },
+        }
     }
+    crate::image::fail_close_notify_all(wakes);
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -214,7 +223,7 @@ fn enqueue_work(work: DecodeWork) -> bool {
         d.workers -= 1;
         if d.workers > 0 { (true, Vec::new()) } else { (false, std::mem::take(&mut d.pending)) }
     };
-    for queued in dropped_work { fail_close_work(queued.work, "image worker stopped"); }
+    fail_close_batch(dropped_work, "image worker stopped");
     let severity = if has_worker {
         rune_core::diagnostic::DiagnosticSeverity::Degraded
     } else {
@@ -257,7 +266,7 @@ fn decode_jobs() {
                     d.workers -= 1;
                     if d.workers == 0 { std::mem::take(&mut d.pending) } else { Vec::new() }
                 };
-                for queued in stranded { fail_close_work(queued.work, "image worker stopped"); }
+                fail_close_batch(stranded, "image worker stopped");
                 rune_core::diagnostic::emit(
                     rune_core::diagnostic::DiagnosticSubsystem::Image,
                     rune_core::diagnostic::DiagnosticSeverity::Error,
@@ -702,6 +711,7 @@ pub(crate) fn decode_alive(
         if let Some(target) = resize
             && target.preserve_intrinsic
             && (limits.first_frame_only() || limits.stream_animations_over().is_none())
+            && may_be_animated(&bytes)
         {
             match animated::decode_first_frame_rgba(&bytes, src_limits) {
                 animated::AnimatedFirstFrame::Done(Ok((w, h, rgba, gamut))) => {
@@ -843,18 +853,43 @@ mod unwind_tests {
     }
 
     #[test]
-    fn fail_close_work_unblocks_waiter_and_animation_sniff_skips_stills() {
-        let img = Image::new(Arc::new(State::new([0xE9; 32], crate::Pixels::new())));
-        let job = Job {
-            target: JobTarget::Image(Arc::downgrade(img.state())),
-            input: Input::Encoded(Arc::from(b"".as_slice())),
-            svg_fonts: crate::cache::SvgFontSnapshot::empty(),
-            waker: Arc::new(|| {}),
-            ktx2_register: None,
+    fn fail_close_batch_is_two_phase_and_animation_sniff_skips_stills() {
+        let a = Image::new(Arc::new(State::new([0xE9; 32], crate::Pixels::new())));
+        let b = Image::new(Arc::new(State::new([0xEA; 32], crate::Pixels::new())));
+        let b_for_waker = b.clone();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let waker_a: rune_core::Waker = Arc::new(move || {
+            let same = b_for_waker.wait().map_err(|e| e.0.clone());
+            let b_ext = b_for_waker.clone();
+            let (etx, erx) = mpsc::channel();
+            let h = std::thread::spawn(move || { etx.send(b_ext.wait().map_err(|e| e.0.clone())).ok(); });
+            let ext = erx.recv_timeout(Duration::from_secs(5));
+            h.join().ok();
+            seen_tx.send((same, ext)).ok();
+        });
+        let b_woke = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let b_woke_c = Arc::clone(&b_woke);
+        let mk = |img: &Image, waker: rune_core::Waker, seq: u64| queue::QueuedWork {
+            work: DecodeWork::Job(Job {
+                target: JobTarget::Image(Arc::downgrade(img.state())),
+                input: Input::Encoded(Arc::from(b"".as_slice())),
+                svg_fonts: crate::cache::SvgFontSnapshot::empty(),
+                waker,
+                ktx2_register: None,
+            }),
+            enqueued_seq: seq,
         };
-        fail_close_work(DecodeWork::Job(job), "image worker stopped");
-        assert_eq!(img.wait(), Err(&ImageError("image worker stopped".into())));
-        assert_eq!(img.state().ready_wait.state.load(std::sync::atomic::Ordering::Acquire), crate::WAIT_READY);
+        fail_close_batch(vec![
+            mk(&a, waker_a, 1),
+            mk(&b, Arc::new(move || b_woke_c.store(true, std::sync::atomic::Ordering::Release)), 2),
+        ], "image worker stopped");
+        let (same, ext) = seen_rx.recv_timeout(Duration::from_secs(5)).expect("waker_a must run");
+        assert_eq!(same, Err("image worker stopped".into()));
+        assert_eq!(ext, Ok(Err("image worker stopped".into())));
+        assert!(b_woke.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(a.wait(), Err(&ImageError("image worker stopped".into())));
+        assert_eq!(a.state().ready_wait.state.load(std::sync::atomic::Ordering::Acquire), crate::WAIT_READY);
+        assert_eq!(b.state().ready_wait.state.load(std::sync::atomic::Ordering::Acquire), crate::WAIT_READY);
 
         assert!(!may_be_animated(b"\xff\xd8\xff\xe0"));
         assert!(!may_be_animated(b"RIFF\x10\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00"));

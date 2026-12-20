@@ -84,12 +84,7 @@ impl PendingDeferredFollowers {
         }
         for follower in self.failed {
             guards.push(follower.notify);
-            notify_pixels_caught(follower.pixels.as_ref(), first_panic);
-            drop(follower.pixels);
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                (follower.waker)();
-            }))
-            .ok();
+            notify_wake_caught(follower.pixels, Some(&follower.waker), first_panic);
         }
         guards
     }
@@ -282,11 +277,7 @@ impl PendingReady {
         } = self;
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         complete_followers(followers, &mut first_panic);
-        notify_pixels_caught(pixels.as_ref(), &mut first_panic);
-        drop(pixels);
-        if let Some(waker) = waker {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
-        }
+        notify_wake_caught(pixels, waker, &mut first_panic);
         drop(notify);
         if let Some(panic) = first_panic {
             std::panic::resume_unwind(panic);
@@ -294,15 +285,18 @@ impl PendingReady {
     }
 }
 
+fn notify_wake_caught(pixels: Option<PendingPixels>, waker: Option<&rune_core::Waker>, first_panic: &mut Option<PanicPayload>) {
+    notify_pixels_caught(pixels.as_ref(), first_panic);
+    drop(pixels);
+    if let Some(waker) = waker {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
+    }
+}
+
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn complete_followers(followers: Vec<PendingFollower>, first_panic: &mut Option<PanicPayload>) {
     for follower in followers {
-        notify_pixels_caught(follower.pixels.as_ref(), first_panic);
-        drop(follower.pixels);
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            (follower.waker)();
-        }))
-        .ok();
+        notify_wake_caught(follower.pixels, Some(&follower.waker), first_panic);
         drop(follower.notify);
     }
 }
@@ -311,10 +305,7 @@ fn complete_followers(followers: Vec<PendingFollower>, first_panic: &mut Option<
 fn set_decoded_err_if_unset(state: &State, msg: &str) {
     if state.decoded.get().is_none() {
         let _ = state.reload.lock().unwrap_or_else(|e| e.into_inner()).take();
-        state
-            .decoded
-            .set(Err(DecodeFailure::from(crate::ImageError(msg.into()))))
-            .ok();
+        state.decoded.set(Err(DecodeFailure::from(crate::ImageError(msg.into())))).ok();
     }
 }
 
@@ -326,13 +317,38 @@ fn fail_close_state_into(
 ) -> (Option<ReadyNotifyGuard>, Option<PendingPixels>) {
     set_decoded_err_if_unset(state, msg);
     let notify = state.begin_ready_notify();
-    let pixels =
-        matches!(state.decoded.get(), Some(Ok(_))).then(|| PendingPixels::from_state(state));
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        drain_followers_of(state, pending_followers);
-    }))
-    .ok();
+    let pixels = matches!(state.decoded.get(), Some(Ok(_))).then(|| PendingPixels::from_state(state));
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { drain_followers_of(state, pending_followers); })).ok();
     (notify, pixels)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) type FailCloseWake = (Option<PendingPixels>, Option<rune_core::Waker>);
+
+/// Phase 1 of batch fail-close: sets `decoded` if unset, advances `ready_wait` to `WAIT_READY`
+/// for `state` and transitive followers (dropping `state` and all guards), and queues callbacks.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn fail_close_prepare(state: Arc<State>, waker: Option<rune_core::Waker>, msg: &str, wakes: &mut Vec<FailCloseWake>) {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut followers = Vec::new();
+        let (notify, pixels) = fail_close_state_into(&state, &mut followers, msg);
+        drop(state);
+        for f in followers {
+            drop(f.notify);
+            wakes.push((f.pixels, Some(f.waker)));
+        }
+        if let Some(notify) = notify {
+            drop(notify);
+            if pixels.is_some() || waker.is_some() { wakes.push((pixels, waker)); }
+        }
+    })).ok();
+}
+
+/// Phase 2 of batch fail-close: invokes collected pixel notifications and wakers without unwinding.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn fail_close_notify_all(wakes: Vec<FailCloseWake>) {
+    let mut ignored = None;
+    for (pixels, waker) in wakes { notify_wake_caught(pixels, waker.as_ref(), &mut ignored); }
 }
 
 /// Fail-closes `state` without unwinding: sets `Err(msg)` if `decoded` is unset, advances
@@ -365,17 +381,10 @@ pub(crate) struct FailCloseGuard {
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl FailCloseGuard {
-    pub(crate) fn new(
-        state: Weak<State>,
-        waker: Option<rune_core::Waker>,
-        msg: &'static str,
-    ) -> Self {
+    pub(crate) fn new(state: Weak<State>, waker: Option<rune_core::Waker>, msg: &'static str) -> Self {
         Self { state: Some(state), waker, msg }
     }
-
-    pub(crate) fn disarm(mut self) {
-        self.state = None;
-    }
+    pub(crate) fn disarm(mut self) { self.state = None; }
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
