@@ -223,7 +223,7 @@ impl Drop for Player {
 static AUDIO: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 /// Some audio clip wants ticking. Written on the main thread.
 static AUDIO_BUSY: AtomicBool = AtomicBool::new(false);
-/// The tick thread is running.
+/// A delayed main-queue audio tick is currently scheduled or running.
 static TICKING: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn created(shared: &Arc<Shared>) {
@@ -557,41 +557,86 @@ fn step_audio(shared: &Arc<Shared>) -> bool {
     finish(shared, native, c, turn, asked, now)
 }
 
-/// Main thread: drive every audio clip that might be playing.
-fn tick() {
-    let mut busy = false;
-    for clip in &live_audio_clips() {
-        busy |= step_audio(clip);
-        clip.settle(true);
-    }
-    AUDIO_BUSY.store(busy, Ordering::SeqCst);
+const DISPATCH_TIME_NOW: u64 = 0;
+
+#[allow(unsafe_code)]
+#[link(name = "System", kind = "dylib")]
+// SAFETY: `_dispatch_main_q`, `dispatch_time`, and `dispatch_after_f` are public libdispatch C
+// ABI symbols exported by Darwin `libSystem` on macOS and iOS.
+unsafe extern "C" {
+    static _dispatch_main_q: std::ffi::c_void;
+    fn dispatch_time(when: u64, delta: i64) -> u64;
+    fn dispatch_after_f(
+        when: u64,
+        queue: *const std::ffi::c_void,
+        context: *mut std::ffi::c_void,
+        work: extern "C" fn(*mut std::ffi::c_void),
+    );
 }
 
-/// A thread that posts `tick` to the main queue every `AUDIO_TICK` while audio is busy.
-fn start_ticking() {
+/// Main thread: drive every audio clip that might be playing.
+fn tick() {
+    // Clear before snapshotting so a `drive()` invoked re-entrantly (for example from a `settle`
+    // waker starting a newly created clip) sets `AUDIO_BUSY` back to `true` and is not overwritten
+    // by a stale `false`.
+    AUDIO_BUSY.store(false, Ordering::SeqCst);
+    let mut any_busy = false;
+    for clip in &live_audio_clips() {
+        // Isolate each clip so a panicking waker in `settle` (or `step_audio`) cannot skip
+        // remaining clips or prevent `AUDIO_BUSY` from being republished.
+        let Ok(still_busy) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step_audio(clip)))
+        else {
+            any_busy = true;
+            continue;
+        };
+        let settled =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| clip.settle(true))).is_ok();
+        any_busy |= still_busy || !settled;
+    }
+    if any_busy {
+        AUDIO_BUSY.store(true, Ordering::SeqCst);
+    }
+}
+
+extern "C" fn tick_trampoline(_: *mut std::ffi::c_void) {
+    // Catch panics before returning across `extern "C"` into libdispatch (which would abort), and
+    // avoid `eprintln!` here because stderr writes can panic on a closed pipe.
+    std::panic::catch_unwind(tick).ok();
     // SeqCst throughout: each side stores one flag, then loads the other.
-    if TICKING.swap(true, Ordering::SeqCst) {
+    if AUDIO_BUSY.load(Ordering::SeqCst) {
+        schedule_tick();
         return;
     }
-    if std::thread::Builder::new()
-        .name("rune-audio-tick".into())
-        .spawn(|| {
-            loop {
-                std::thread::sleep(AUDIO_TICK);
-                if !AUDIO_BUSY.load(Ordering::SeqCst) {
-                    TICKING.store(false, Ordering::SeqCst);
-                    // Something started between the check and the store: keep going if no
-                    // other ticker took over.
-                    if !AUDIO_BUSY.load(Ordering::SeqCst) || TICKING.swap(true, Ordering::SeqCst) {
-                        return;
-                    }
-                }
-                on_main(tick);
-            }
-        })
-        .is_err()
-    {
-        TICKING.store(false, Ordering::SeqCst);
+    TICKING.store(false, Ordering::SeqCst);
+    // Something started between the check and the store: re-arm if no other caller took over.
+    if AUDIO_BUSY.load(Ordering::SeqCst) && !TICKING.swap(true, Ordering::SeqCst) {
+        schedule_tick();
+    }
+}
+
+#[allow(unsafe_code)]
+fn schedule_tick() {
+    let delta = i64::try_from(AUDIO_TICK.as_nanos()).unwrap_or(i64::MAX);
+    // SAFETY: `dispatch_time` accepts `DISPATCH_TIME_NOW` and any signed nanosecond delta;
+    // `_dispatch_main_q` is libdispatch's process-lifetime main queue; `tick_trampoline` ignores
+    // its null context pointer and catches panics before returning across the C ABI.
+    unsafe {
+        let when = dispatch_time(DISPATCH_TIME_NOW, delta);
+        dispatch_after_f(
+            when,
+            &raw const _dispatch_main_q,
+            std::ptr::null_mut(),
+            tick_trampoline,
+        );
+    }
+}
+
+/// Arms `tick` on the main dispatch queue after `AUDIO_TICK` if no tick is already scheduled.
+fn start_ticking() {
+    // SeqCst throughout: each side stores one flag, then loads the other.
+    if !TICKING.swap(true, Ordering::SeqCst) {
+        schedule_tick();
     }
 }
 

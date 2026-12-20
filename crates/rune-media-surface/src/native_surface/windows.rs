@@ -32,7 +32,9 @@ pub use rune_gpu::win_com::{
 pub use d3d11::D3d11FrameBridge;
 pub use device::{adapter_luid, on_adapter_luid, wait_adapter_luid};
 #[doc(hidden)]
-pub use device::{DecodedPlanes, VideoFences, device_generation, presenting_device};
+pub use device::{
+    DecodedPlanes, VideoFences, device_generation, presenting_device, wait_presenting_device,
+};
 pub(crate) use device::{PendingAdapterNotify, note_adapter, release_decoded, release_removed_device};
 pub use shared::SharedTexture;
 

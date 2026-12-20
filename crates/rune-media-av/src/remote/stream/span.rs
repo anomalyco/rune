@@ -3,7 +3,7 @@
 use super::super::RemoteError;
 use super::super::fetch::{FetchErrorKind, FetchMethod, StepError, fetch_following_redirects, is_retryable_status};
 use super::super::protocol::{ByteRange, ValidatedRangeBody, parse_retry_after_secs, validate_range_response};
-use super::super::state::ReconnectDecision;
+use super::super::state::{ReconnectDecision, sleep_with_cancel};
 use super::{FetchedSpan, HttpRangeStream, populate_cache_from_span};
 use crate::lock::lock;
 use std::time::Duration;
@@ -210,7 +210,11 @@ impl HttpRangeStream {
 
                 match decision {
                     ReconnectDecision::Retry { backoff, .. } => {
-                        if !self.inner.clock.sleep_cancellable(backoff, &self.inner.cancelled) {
+                        if !sleep_with_cancel(
+                            self.inner.clock.as_ref(),
+                            backoff,
+                            &self.inner.cancelled,
+                        ) {
                             return Err(RemoteError::Cancelled);
                         }
                     }

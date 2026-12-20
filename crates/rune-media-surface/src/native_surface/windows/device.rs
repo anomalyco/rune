@@ -1,6 +1,6 @@
 //! Process-wide D3D12 adapter/device registry (`adapter_luid`, `on_adapter_luid`,
-//! `wait_adapter_luid`, `presenting_device`) and internal Media Foundation decoded-frame handles
-//! (`DecodedPlanes`, `VideoFences`, `release_decoded`).
+//! `wait_adapter_luid`, `presenting_device`, `wait_presenting_device`) and internal Media
+//! Foundation decoded-frame handles (`DecodedPlanes`, `VideoFences`, `release_decoded`).
 
 #![allow(unsafe_code)]
 
@@ -36,6 +36,19 @@ static DEVICE: Mutex<Option<ID3D12Device>> = Mutex::new(None);
 #[doc(hidden)]
 pub fn presenting_device() -> Option<ID3D12Device> {
     crate::native_surface::lock::lock(&DEVICE).clone()
+}
+
+/// Blocks the calling thread until a presenting D3D12 device is registered or `timeout` elapses.
+///
+/// Returns immediately via [`presenting_device`] when a device is already registered, or `None`
+/// when none is registered and `timeout` is [`Duration::ZERO`]. Wakes whenever `note_adapter`
+/// transitions `DEVICE` from `None` to `Some`, including same-LUID TDR recovery.
+#[doc(hidden)]
+pub fn wait_presenting_device(timeout: Duration) -> Option<ID3D12Device> {
+    if let Some(device) = presenting_device() {
+        return Some(device);
+    }
+    ADAPTER_LUID.wait_until(timeout, |_| presenting_device())
 }
 
 /// Forgets the last window's device once it is removed. Decoders opening a clip then wait for
@@ -117,11 +130,7 @@ impl AdapterLuidSlot {
         unpack_luid(self.luid.load(Ordering::Acquire))
     }
 
-    /// Runs `on_lock`, publishes a distinct non-zero LUID (`Release`), runs `after_store`, stores
-    /// `committed` (`Release`), wakes blocked waiters, and clones listeners under
-    /// `NotifyState::inner`. Returns the retired value from `on_lock` and any listener snapshot
-    /// after dropping the lock so neither is dropped or invoked while `NotifyState::inner` is
-    /// held.
+    #[cfg(test)]
     fn commit<T>(
         &self,
         high: i32,
@@ -129,28 +138,45 @@ impl AdapterLuidSlot {
         on_lock: impl FnOnce() -> T,
         after_store: impl FnOnce(),
     ) -> (T, Option<PendingAdapterNotify>) {
+        self.commit_inner(high, low, || (on_lock(), false), after_store)
+    }
+
+    /// Runs `on_lock`, publishes a distinct non-zero LUID (`Release`), runs `after_store`, stores
+    /// `committed` (`Release`), wakes blocked waiters (also when `on_lock` reports a wake-worthy
+    /// transition such as same-LUID TDR device recovery), and clones listeners under
+    /// `NotifyState::inner`. Returns the retired value from `on_lock` and any listener snapshot
+    /// after dropping the lock so neither is dropped or invoked while `NotifyState::inner` is
+    /// held.
+    fn commit_inner<T>(
+        &self,
+        high: i32,
+        low: u32,
+        on_lock: impl FnOnce() -> (T, bool),
+        after_store: impl FnOnce(),
+    ) -> (T, Option<PendingAdapterNotify>) {
         let packed = pack_luid(high, low);
         let state = self.state();
         let mut inner = crate::native_surface::lock::lock(&state.inner);
-        let retired = on_lock();
+        let (retired, wake_waiters) = on_lock();
         let changed = packed != 0 && inner.last_published != packed;
         if changed {
             inner.last_published = packed;
             self.luid.store(packed, Ordering::Release);
         }
         after_store();
-        let pending = if changed {
+        if changed {
             self.committed.store(packed, Ordering::Release);
-            // Wake `wait_adapter_luid` waiters right away; `Condvar::notify_all` takes no caller
-            // locks. Callbacks stay deferred until the caller drops `GPU_INIT` and calls dispatch.
+        }
+        if changed || wake_waiters {
+            // Wake `wait_adapter_luid` and `wait_presenting_device` waiters right away while still
+            // holding `NotifyState::inner`; `Condvar::notify_all` takes no caller locks. Callbacks
+            // stay deferred until the caller drops `GPU_INIT` and calls dispatch.
             state.cv.notify_all();
-            (!inner.listeners.is_empty()).then(|| PendingAdapterNotify {
-                luid: (high, low),
-                listeners: inner.listeners.clone(),
-            })
-        } else {
-            None
-        };
+        }
+        let pending = (changed && !inner.listeners.is_empty()).then(|| PendingAdapterNotify {
+            luid: (high, low),
+            listeners: inner.listeners.clone(),
+        });
         drop(inner);
         (retired, pending)
     }
@@ -170,6 +196,14 @@ impl AdapterLuidSlot {
         if let Some(luid) = unpack_luid(self.committed.load(Ordering::Acquire)) {
             return Some(luid);
         }
+        self.wait_until(timeout, |inner| unpack_luid(inner.last_published))
+    }
+
+    fn wait_until<T>(
+        &self,
+        timeout: Duration,
+        mut ready: impl FnMut(&NotifyInner) -> Option<T>,
+    ) -> Option<T> {
         if timeout.is_zero() {
             return None;
         }
@@ -177,8 +211,8 @@ impl AdapterLuidSlot {
         let state = self.state();
         let mut inner = crate::native_surface::lock::lock(&state.inner);
         loop {
-            if let Some(luid) = unpack_luid(inner.last_published) {
-                return Some(luid);
+            if let Some(value) = ready(&inner) {
+                return Some(value);
             }
             inner = match deadline {
                 Some(deadline) => {
@@ -252,12 +286,13 @@ pub fn wait_adapter_luid(timeout: Duration) -> Option<(i32, u32)> {
     ADAPTER_LUID.wait(timeout)
 }
 
-/// Remembers `device`'s adapter for [`adapter_luid`], [`on_adapter_luid`], and
-/// [`wait_adapter_luid`]; nothing off D3D12.
+/// Remembers `device`'s adapter for [`adapter_luid`], [`on_adapter_luid`], [`wait_adapter_luid`],
+/// and [`wait_presenting_device`]; nothing off D3D12.
 ///
 /// Serializes `DEVICE` replacement, `ADAPTER_LUID` publication (`Release`), `GENERATION` bump
-/// (`AcqRel`), post-generation `committed` publication (`Release`), `Condvar::notify_all`, and
-/// listener snapshot cloning under `NotifyState::inner`
+/// (`AcqRel`), post-generation `committed` publication (`Release`), `Condvar::notify_all`
+/// (including `None -> Some` device transitions during same-LUID TDR recovery), and listener
+/// snapshot cloning under `NotifyState::inner`
 /// (lock order: `GPU_INIT` -> `NotifyState::inner` -> `DEVICE`), dropping the previous
 /// `ID3D12Device` outside both mutexes. Callers holding `GPU_INIT` must dispatch the returned
 /// [`PendingAdapterNotify`] only after dropping `GPU_INIT`.
@@ -265,12 +300,14 @@ pub(crate) fn note_adapter(device: &rune_gpu::Device) -> Option<PendingAdapterNo
     let (Some(raw_dev), Some(luid)) = (device.try_raw_d3d12_device(), device.try_adapter_luid()) else {
         return None;
     };
-    let (prev_device, pending) = ADAPTER_LUID.commit(
+    let (prev_device, pending) = ADAPTER_LUID.commit_inner(
         luid.HighPart,
         luid.LowPart,
         || {
             let mut slot = crate::native_surface::lock::lock(&DEVICE);
-            slot.replace(raw_dev.clone())
+            let prev = slot.replace(raw_dev.clone());
+            let became_some = prev.is_none();
+            (prev, became_some)
         },
         || {
             // Advance `GENERATION` after updating `DEVICE` and `ADAPTER_LUID` (still under
