@@ -7,7 +7,37 @@ use std::rc::Rc;
 
 use rune::{Family, TextStyle};
 
-use crate::markdown::{memo, render::hash_of};
+use crate::markdown::{Dialect, memo, render::hash_of};
+
+/// Exact append-only stream epoch identity when `StreamSourceKey::len` matched the presented
+/// source slice with no active `InputTransform`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::markdown) struct VerifiedStream {
+    pub(in crate::markdown) source_id: u64,
+    pub(in crate::markdown) epoch: u64,
+    pub(in crate::markdown) dialect: Dialect,
+    pub(in crate::markdown) streaming: bool,
+}
+
+impl VerifiedStream {
+    /// Binds this stream epoch to a top-level code block whose rendered bytes map 1:1 contiguously
+    /// from `src[src_start..src_start + code.len()]`.
+    #[inline]
+    pub(in crate::markdown) const fn at(self, src_start: u32) -> VerifiedCodeStream {
+        VerifiedCodeStream { stream: self, src_start }
+    }
+}
+
+/// Exact identity of one contiguous top-level code block inside a [`VerifiedStream`].
+///
+/// Keying on the block's source byte start rather than its document fence ordinal prevents stale
+/// overflow hits when an append removes an earlier block (for example a trailing `$$` display
+/// equation turning into prose once a character follows it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::markdown) struct VerifiedCodeStream {
+    stream: VerifiedStream,
+    src_start: u32,
+}
 
 type AsciiMetrics = Option<([f32; 95], f32, bool)>;
 
@@ -96,7 +126,7 @@ impl StreamPrefixHash {
 #[derive(Clone, Copy, Default)]
 struct StreamOverflowSlot {
     ctx: (u64, u32, u64),
-    stream: Option<u64>,
+    stream: Option<VerifiedCodeStream>,
     settled_nl_len: usize,
     last_len: usize,
     hash: StreamPrefixHash,
@@ -112,8 +142,8 @@ impl StreamOverflowSlot {
         let n = self.settled_nl_len.min(OVERFLOW_SENTINEL_LEN);
         prefix[..n] == self.head[..n] && prefix[self.settled_nl_len - n..] == self.tail[..n]
     }
-    fn matches_verified(&self, code: &[u8], ctx: (u64, u32, u64), id: u64) -> bool {
-        self.stream == Some(id) && code.len() >= self.last_len && self.sentinels_match(code, ctx)
+    fn matches_verified(&self, code: &[u8], ctx: (u64, u32, u64), key: VerifiedCodeStream) -> bool {
+        self.stream == Some(key) && code.len() >= self.last_len && self.sentinels_match(code, ctx)
     }
     fn matches(&self, code: &[u8], ctx: (u64, u32, u64)) -> bool {
         self.sentinels_match(code, ctx)
@@ -137,12 +167,12 @@ struct StreamOverflowMemo { slots: [StreamOverflowSlot; STREAM_OVERFLOW_SLOTS], 
 
 impl StreamOverflowMemo {
     fn clear(&mut self) { self.len = 0; }
-    fn find_and_promote(&mut self, code: &[u8], ctx: (u64, u32, u64), stream: Option<u64>) -> Option<StreamOverflowSlot> {
+    fn find_and_promote(&mut self, code: &[u8], ctx: (u64, u32, u64), stream: Option<VerifiedCodeStream>) -> Option<StreamOverflowSlot> {
         let n = self.len as usize;
         let idx = stream
-            .and_then(|id| {
+            .and_then(|key| {
                 self.slots[..n].iter().enumerate()
-                    .filter(|(_, s)| s.matches_verified(code, ctx, id))
+                    .filter(|(_, s)| s.matches_verified(code, ctx, key))
                     .max_by_key(|(_, s)| (s.prefix_overflows, s.settled_nl_len))
                     .map(|(i, _)| i)
             })
@@ -343,7 +373,7 @@ fn scan_overflow_slice(slice: &str, font: TextStyle, avail: f32, epoch: u64) -> 
 pub(in crate::markdown) fn code_overflows_at(
     code: &str,
     digest: Option<(u64, u64)>,
-    stream: Option<u64>,
+    stream: Option<VerifiedCodeStream>,
     font: TextStyle,
     text_width: Option<f32>,
     inset: f32,
@@ -416,6 +446,10 @@ pub(super) fn test_rest_code_caches() { rest_code_caches(&mut code_caches_slot()
 mod tests {
     use super::*;
 
+    fn stream_key(source_id: u64, epoch: u64, src_start: u32) -> VerifiedCodeStream {
+        VerifiedStream { source_id, epoch, dialect: Dialect::default(), streaming: true }.at(src_start)
+    }
+
     #[test]
     fn verified_stream_append_skips_prefix_rehash_and_unverified_rechecks() {
         test_rest_code_caches();
@@ -427,35 +461,98 @@ mod tests {
         let mid_wide = format!("{}\n", "a".repeat(109));
         assert_eq!(mid_short.len(), mid_wide.len());
 
+        let k_e1 = stream_key(10, 1, 8);
         let s1 = format!("{head}{mid_short}{tail}");
         let s2 = format!("{head}{mid_short}{tail}let d = 4;\n");
         let s3 = format!("{head}{mid_short}{tail}let d = 4;\nlet e = 5;");
-        assert!(!code_overflows_at(&s1, None, Some(10), font, width, inset, pad_x, scale));
+        assert!(!code_overflows_at(&s1, None, Some(k_e1), font, width, inset, pad_x, scale));
         STREAM_PREFIX_HASH_CALLS.set(0);
-        assert!(!code_overflows_at(&s2, None, Some(10), font, width, inset, pad_x, scale));
-        assert!(!code_overflows_at(&s3, None, Some(10), font, width, inset, pad_x, scale));
+        assert!(!code_overflows_at(&s2, None, Some(k_e1), font, width, inset, pad_x, scale));
+        assert!(!code_overflows_at(&s3, None, Some(k_e1), font, width, inset, pad_x, scale));
         assert_eq!(STREAM_PREFIX_HASH_CALLS.get(), 0, "verified appends must skip full-prefix rehash");
 
-        // Epoch bump after a same-length mid-prefix rewrite keeps sentinels intact, so it must
-        // fall back to `StreamPrefixHash::digest` and detect the new overflow.
+        // Different `src_start` on the same `(source_id, epoch)` must re-verify even when
+        // sentinels and length match.
         let edited = format!("{head}{mid_wide}{tail}let d = 4;\nlet e = 5;\n");
         STREAM_PREFIX_HASH_CALLS.set(0);
-        assert!(code_overflows_at(&edited, None, Some(11), font, width, inset, pad_x, scale));
+        assert!(code_overflows_at(&edited, None, Some(stream_key(10, 1, 200)), font, width, inset, pad_x, scale));
+        assert!(STREAM_PREFIX_HASH_CALLS.get() > 0, "shifted src_start must re-verify prefix hash");
+
+        // Epoch bump after a same-length mid-prefix rewrite also re-verifies and detects overflow.
+        test_rest_code_caches();
+        assert!(!code_overflows_at(&s2, None, Some(k_e1), font, width, inset, pad_x, scale));
+        STREAM_PREFIX_HASH_CALLS.set(0);
+        assert!(code_overflows_at(&edited, None, Some(stream_key(10, 2, 8)), font, width, inset, pad_x, scale));
         assert!(STREAM_PREFIX_HASH_CALLS.get() > 0, "epoch bump must re-verify prefix hash");
 
         // An unkeyed extension clears the slot's verified tag so a later call with the old stream
-        // id cannot skip verification over the unkeyed suffix.
+        // key cannot skip verification over the unkeyed suffix.
         test_rest_code_caches();
+        let k2 = stream_key(20, 1, 8);
         let base = format!("{head}let b = 2;\n{tail}");
-        assert!(!code_overflows_at(&base, None, Some(20), font, width, inset, pad_x, scale));
+        assert!(!code_overflows_at(&base, None, Some(k2), font, width, inset, pad_x, scale));
         let unkeyed = format!("{base}{mid_short}{tail}");
         STREAM_PREFIX_HASH_CALLS.set(0);
         assert!(!code_overflows_at(&unkeyed, None, None, font, width, inset, pad_x, scale));
         assert!(STREAM_PREFIX_HASH_CALLS.get() > 0, "unkeyed match must verify prefix hash");
         let mutated = format!("{base}{mid_wide}{tail}let z = 0;\n");
         STREAM_PREFIX_HASH_CALLS.set(0);
-        assert!(code_overflows_at(&mutated, None, Some(20), font, width, inset, pad_x, scale));
-        assert!(STREAM_PREFIX_HASH_CALLS.get() > 0, "old stream id must re-verify after unkeyed update");
+        assert!(code_overflows_at(&mutated, None, Some(k2), font, width, inset, pad_x, scale));
+        assert!(STREAM_PREFIX_HASH_CALLS.get() > 0, "old stream key must re-verify after unkeyed update");
+        test_rest_code_caches();
+    }
+
+    #[test]
+    fn display_math_eof_ordinal_shift_does_not_reuse_overflow_slot() {
+        use crate::markdown::{Markdown, MarkdownStyle, StreamSourceKey};
+
+        test_rest_code_caches();
+        let style = MarkdownStyle::neutral(true).text_width(260.0);
+        let head = "let head_mark = 1;\n";
+        let tail = "let tail_mark = 3;\n";
+        let mid_short = "0123456789\n".repeat(10);
+        let mid_wide = format!("{}\n", "a".repeat(109));
+        assert_eq!(mid_short.len(), mid_wide.len());
+
+        let measure = |src: &str, key: StreamSourceKey| -> Vec<(usize, bool)> {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let seen_cl = Rc::clone(&seen);
+            let _ = Markdown::for_stream(key)
+                .scroll_wide(true)
+                .code_frame(move |card, f| {
+                    seen_cl.borrow_mut().push((f.index, f.overflows()));
+                    card
+                })
+                .render_str(&style, src);
+            seen.take()
+        };
+
+        // Trailing `$$` display equation at EOF takes fence ordinal 0 and does not overflow.
+        let sid = 0x5EED_0F10_u64;
+        let s1 = format!("$$\n{head}{mid_short}{tail}let z = 0;\n$$");
+        assert_eq!(measure(&s1, StreamSourceKey::new(sid, 1, s1.len())), vec![(0, false)]);
+
+        // Appending `x` turns the `$$` block into prose so the following fence inherits ordinal 0
+        // with identical head/tail sentinels and byte length, yet wider middle content.
+        let s2 = format!("{s1}x\n\n```rust\n{head}{mid_wide}{tail}let z = 0;\n");
+        STREAM_PREFIX_HASH_CALLS.set(0);
+        assert_eq!(
+            measure(&s2, StreamSourceKey::new(sid, 1, s2.len())),
+            vec![(0, true)],
+            "fence inheriting ordinal 0 must detect overflow",
+        );
+        assert!(STREAM_PREFIX_HASH_CALLS.get() > 0, "ordinal shift must verify prefix hash");
+
+        // Contiguous top-level fenced code appends still skip full-prefix re-hashing.
+        test_rest_code_caches();
+        let f1 = format!("```rust\n{head}{mid_short}{tail}let d = 4;\n");
+        let f2 = format!("{f1}let e = 5;\n");
+        let f3 = format!("{f2}let g = 6;");
+        assert_eq!(measure(&f1, StreamSourceKey::new(sid, 2, f1.len())), vec![(0, false)]);
+        STREAM_PREFIX_HASH_CALLS.set(0);
+        assert_eq!(measure(&f2, StreamSourceKey::new(sid, 2, f2.len())), vec![(0, false)]);
+        assert_eq!(measure(&f3, StreamSourceKey::new(sid, 2, f3.len())), vec![(0, false)]);
+        assert_eq!(STREAM_PREFIX_HASH_CALLS.get(), 0, "contiguous top-level appends must skip full-prefix rehash");
         test_rest_code_caches();
     }
 }

@@ -45,7 +45,7 @@ pub struct CodeFrame<'a> {
     /// Whether this block currently wraps long lines instead of scrolling sideways.
     pub wrapped: bool,
     pub(super) digest: Option<(u64, u64)>,
-    pub(super) stream: Option<u64>,
+    pub(super) stream: Option<render::VerifiedCodeStream>,
     pub(super) font: TextStyle,
     pub(super) text_width: Option<f32>,
     pub(super) inset: f32,

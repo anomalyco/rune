@@ -537,7 +537,7 @@ struct WindowedBlocks {
     style_est_ver: (u64, u64),
     doc_id: Option<u64>,
     fence_doc: Option<u64>,
-    verified_stream: Option<u64>,
+    verified_stream: Option<super::super::VerifiedStream>,
     tail_para_closed: bool,
     settled_greedy_tail: bool,
     copy_src: Option<Rc<CopySourceOwner>>,

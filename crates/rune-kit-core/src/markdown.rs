@@ -440,7 +440,12 @@ impl Markdown {
         let verified_stream = self
             .stream_key
             .filter(|sk| sk.len == src_ref.len() && self.input_transform.is_none())
-            .map(|sk| hash_of((sk.source_id, sk.epoch, self.dialect, self.streaming)));
+            .map(|sk| render::VerifiedStream {
+                source_id: sk.source_id,
+                epoch: sk.epoch,
+                dialect: self.dialect,
+                streaming: self.streaming,
+            });
         let copy_src = if self.selectable && self.copy_source {
             let owned_src = std::mem::take(&mut self.src);
             Some(Rc::new(match (borrowed_src, copy_snap) {

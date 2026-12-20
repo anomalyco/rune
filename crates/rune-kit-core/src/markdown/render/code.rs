@@ -5,7 +5,7 @@ mod overflow;
 
 use super::super::*;
 use super::Renderer;
-pub(in crate::markdown) use overflow::code_overflows_at;
+pub(in crate::markdown) use overflow::{VerifiedCodeStream, VerifiedStream, code_overflows_at};
 #[cfg(test)]
 use overflow::{test_overflow_cache_counts, test_rest_code_caches};
 

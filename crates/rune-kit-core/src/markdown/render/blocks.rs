@@ -321,7 +321,25 @@ impl Renderer<'_> {
                             open: source.is_some_and(|s| s.open),
                             wrapped,
                             digest: pre.map(|p| p.digest),
-                            stream: self.verified_stream.filter(|_| source.is_some()).map(|s| super::hash_of((s, n))),
+                            stream: self
+                                .verified_stream
+                                .filter(|_| {
+                                    top_level
+                                        && self.flow.get().lists == 0
+                                        && !self.flow.get().quoted
+                                        && source.is_some()
+                                        && !code.is_empty()
+                                })
+                                .and_then(|stream| match code_map.map(|m| (m.0.as_slice(), m.1.is_empty())) {
+                                    Some(([e], true))
+                                        if e.out_start == 0
+                                            && e.out_end as usize == code.len()
+                                            && e.src_len() == e.out_len() =>
+                                    {
+                                        Some(stream.at(e.src_start))
+                                    }
+                                    _ => None,
+                                }),
                             font: self.s.code_block,
                             text_width: eff_w,
                             inset: self.flow.get().inset,

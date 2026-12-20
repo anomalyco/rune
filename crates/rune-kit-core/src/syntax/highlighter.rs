@@ -139,7 +139,7 @@ impl Highlighter {
         let theme_hash = hash_of(*theme);
         let cache_id = cache_id_with_web_gen(self.id);
         let key = hash_of((cache_id, lang, theme_hash, offset, code));
-        match lookup_shared_spans(key, cache_id, lang, theme_hash, offset, code) {
+        match lookup_shared_spans(key, cache_id, lang, theme_hash, theme, offset, code) {
             Some((_, CachedThemedSpans::Full { spans, .. } | CachedThemedSpans::Both { full: spans, .. })) => {
                 if self.is_builtin() {
                     clear_builtin_provisional();
@@ -157,6 +157,7 @@ impl Highlighter {
                         id: cache_id,
                         lang: lang.map(Into::into),
                         theme_hash,
+                        theme: *theme,
                         offset,
                         src,
                         spans: CachedThemedSpans::Both { color, full: Rc::clone(&full) },
@@ -178,6 +179,7 @@ impl Highlighter {
                 id: cache_id,
                 lang: lang.map(Into::into),
                 theme_hash,
+                theme: *theme,
                 offset,
                 src,
                 spans: CachedThemedSpans::Full { spans: Rc::clone(&spans), weighted },
@@ -211,7 +213,7 @@ impl Highlighter {
         let theme_hash = hash_of(*theme);
         let cache_id = cache_id_with_web_gen(self.id);
         let key = hash_of((cache_id, lang, theme_hash, offset, code));
-        match lookup_shared_spans(key, cache_id, lang, theme_hash, offset, code) {
+        match lookup_shared_spans(key, cache_id, lang, theme_hash, theme, offset, code) {
             Some((_, CachedThemedSpans::Color(spans) | CachedThemedSpans::Both { color: spans, .. })) => {
                 if self.is_builtin() {
                     clear_builtin_provisional();
@@ -238,6 +240,7 @@ impl Highlighter {
                         id: cache_id,
                         lang: lang.map(Into::into),
                         theme_hash,
+                        theme: *theme,
                         offset,
                         src,
                         spans: CachedThemedSpans::Both { color: Rc::clone(&color), full },
@@ -257,6 +260,7 @@ impl Highlighter {
                         id: cache_id,
                         lang: lang.map(Into::into),
                         theme_hash,
+                        theme: *theme,
                         offset,
                         src,
                         spans: CachedThemedSpans::Full { spans: Rc::clone(&spans), weighted: true },
@@ -273,6 +277,7 @@ impl Highlighter {
                     id: cache_id,
                     lang: lang.map(Into::into),
                     theme_hash,
+                    theme: *theme,
                     offset,
                     src,
                     spans: CachedThemedSpans::Color(Rc::clone(&spans)),
@@ -377,6 +382,7 @@ fn lookup_shared_spans(
     cache_id: u64,
     lang: Option<&str>,
     theme_hash: u64,
+    theme: &SyntaxTheme,
     offset: usize,
     code: &str,
 ) -> Option<(Rc<SharedSource>, CachedThemedSpans)> {
@@ -387,6 +393,7 @@ fn lookup_shared_spans(
                     && e.lang.as_deref() == lang
                     && e.theme_hash == theme_hash
                     && e.offset == offset
+                    && e.theme == *theme
                     && e.src.as_str() == code
             })
             .map(|e| (Rc::clone(&e.src), e.spans.clone()))
@@ -401,7 +408,9 @@ fn insert_shared_spans(key: u64, entry: ThemedSpanEntry) {
             color.len() * size_of::<rune::ColorSpan>() + full.len() * size_of::<rune::Span>()
         }
     };
-    let disjoint_bytes = entry.lang.as_deref().map_or(0, str::len) + span_bytes + 96;
+    // `SyntaxTheme` is a `Copy` inline struct with no heap fields; account for its size alongside
+    // the base entry overhead so `SHARED_SPAN_CACHE`'s retained budget reflects stored themes.
+    let disjoint_bytes = entry.lang.as_deref().map_or(0, str::len) + span_bytes + size_of::<SyntaxTheme>() + 96;
     let budget_bytes = entry.src.len() + disjoint_bytes;
     SHARED_SPAN_CACHE.with_borrow_mut(|c| {
         c.insert_with_weights(key, entry, budget_bytes, disjoint_bytes);

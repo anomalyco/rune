@@ -609,5 +609,58 @@ fn shared_span_cache_unifies_weighted_and_unweighted_lookups() {
     assert!(Rc::ptr_eq(&p_full, &hl.shared_spans(Some("rs"), "let y", &plain, 0)));
     assert_eq!(p_col[0].to_span(), p_full[0]);
 
+    // Distinct themes colliding on `theme_hash` and bucket key must never hit via hash alone.
+    let kw_bold = plain.with_weight(Syntax::Keyword, 700.0);
+    let cache_id = cache_id_with_web_gen(hl.id);
+    let collide_hash = hash_of(kw_bold);
+    let collide_key = hash_of((cache_id, Some("rs"), collide_hash, 0usize, "let z"));
+    let poisoned_color: Rc<[rune::ColorSpan]> = Rc::from([rune::ColorSpan::new(0, 3, Color::WHITE)]);
+    SHARED_SPAN_CACHE.with_borrow_mut(|c| {
+        c.insert_with_weights(
+            collide_key,
+            ThemedSpanEntry {
+                id: cache_id,
+                lang: Some("rs".into()),
+                theme_hash: collide_hash,
+                theme: plain,
+                offset: 0,
+                src: SharedSource::new("let z"),
+                spans: CachedThemedSpans::Color(poisoned_color),
+            },
+            512,
+            512,
+        );
+    });
+    assert!(
+        hl.shared_color_spans(Some("rs"), "let z", &kw_bold, 0).is_none(),
+        "colliding theme_hash for unweighted theme must not hit for weighted theme",
+    );
+    assert_eq!(calls.get(), 5);
+
+    let alt = plain.with(Syntax::Keyword, Color::WHITE);
+    let alt_hash = hash_of(alt);
+    let alt_key = hash_of((cache_id, Some("rs"), alt_hash, 0usize, "let w"));
+    let poisoned_full: Rc<[rune::Span]> = Rc::from(plain.spans(&[(0..3, Paint::Kind(Syntax::Keyword))], 0));
+    SHARED_SPAN_CACHE.with_borrow_mut(|c| {
+        c.insert_with_weights(
+            alt_key,
+            ThemedSpanEntry {
+                id: cache_id,
+                lang: Some("rs".into()),
+                theme_hash: alt_hash,
+                theme: plain,
+                offset: 0,
+                src: SharedSource::new("let w"),
+                spans: CachedThemedSpans::Full { spans: poisoned_full, weighted: false },
+            },
+            512,
+            512,
+        );
+    });
+    let real_alt = hl.shared_spans(Some("rs"), "let w", &alt, 0);
+    assert_eq!(real_alt[0].color, Some(Color::WHITE));
+    assert_eq!(calls.get(), 6);
+    assert!(SHARED_SPAN_CACHE.with_borrow(Budget::gauge_payload_bytes) >= size_of::<SyntaxTheme>());
+
     rest_syntax_cache();
 }
