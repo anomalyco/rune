@@ -25,10 +25,218 @@ pub(super) fn rect_contains(outer: [i32; 4], inner: [i32; 4]) -> bool {
         && inner[1].saturating_add(inner[3]) <= outer[1].saturating_add(outer[3])
 }
 
+const FLAG_SELF_OR_ANCESTOR_BAD: u8 = 1 << 0;
+const FLAG_BAD_DESCENDANT: u8 = 1 << 1;
+const FLAG_SCOPES_BLEND: u8 = 1 << 2;
+const FLAG_HAS_CHILD: u8 = 1 << 3;
+const FLAG_COUNTS_DEPTH: u8 = 1 << 4;
+
 enum FinalizeOutcome {
     Keep,
     Drop,
     Split,
+}
+
+#[inline]
+fn eligible_layer_rect(l: &Layer, atlas_max_dim: u32, has_additive: bool) -> Option<[i32; 4]> {
+    let blend_ok = l.blend == Blend::SourceOver
+        || (l.blend == Blend::PlusLighter && has_additive);
+    let turn_ok = l.turn.is_none() || axis_aligned_positive_scale(l.turn).is_some();
+    if l.planned != Planned::Inline
+        || !(l.blur > 0.0 && l.blur.is_finite())
+        || l.cache.is_some()
+        || l.shader.is_some()
+        || l.mask.is_some()
+        || l.motion_blur.is_some()
+        || l.scroll_fade_blur.is_some()
+        || l.drop_shadow.is_some()
+        || l.fade_stops.is_some()
+        || !blend_ok
+        || !l.blend_mode.is_normal()
+        || !l.filter.is_linear()
+        || l.mips
+        || !turn_ok
+        || l.inline_cutout != cutout::InlineCutout::None
+    {
+        return None;
+    }
+    let rect = rect_of(l.edges);
+    let width = rect[2] as u32;
+    let height = rect[3] as u32;
+    if width == 0 || height == 0 || width > atlas_max_dim || height > atlas_max_dim {
+        return None;
+    }
+    Some(rect_to_i32(rect))
+}
+
+/// Mirrors `Renderer::isolates` in `O(1)` using the precomputed `scopes_blend` flag so depth
+/// accumulation never rescans descendants per ancestor.
+#[inline]
+fn layer_isolates(plan: &[Layer], index: usize, scopes_blend: bool) -> bool {
+    let l = &plan[index];
+    if l.inline_cutout != cutout::InlineCutout::None {
+        return false;
+    }
+    let additive_parent = l.parent.is_some_and(|p| plan[p].blend == Blend::PlusLighter);
+    l.isolated
+        || scopes_blend
+        || !l.blend_mode.is_normal()
+        || spec_isolates(
+            l.cache.is_some(),
+            l.shader.is_some()
+                || l.mask.is_some()
+                || l.motion_blur.is_some()
+                || l.scroll_fade_blur.is_some()
+                || l.drop_shadow.is_some()
+                || l.fade_stops.is_some(),
+            l.opacity,
+            l.blend,
+            additive_parent,
+            l.blur,
+            l.fade,
+            l.clip,
+            l.turn.is_some(),
+            l.hole,
+        )
+}
+
+#[cfg(feature = "media")]
+#[inline]
+fn has_surface_in_span(sorted_before: &[u32], begin: u32, end: u32) -> bool {
+    if sorted_before.is_empty() {
+        return false;
+    }
+    let at = sorted_before.partition_point(|&b| b <= begin);
+    sorted_before.get(at).is_some_and(|&b| b <= end)
+}
+
+/// Populates `scratch.eligible`, `scratch.rects`, and the flat CSR depth buckets
+/// (`scratch.depth_offsets` / `scratch.depth_items`) in `O(N)` over preorder `plan`, preserving
+/// ascending `index` order within each depth. Returns the number of active depth levels.
+fn collect_eligible_by_depth(
+    plan: &[Layer],
+    effects: &[(u32, Instance)],
+    atlas_max_dim: u32,
+    has_additive: bool,
+    has_cohort: bool,
+    scratch: &mut BlurAtlasScratch,
+) -> usize {
+    let n = plan.len();
+    scratch.eligible.clear();
+    scratch.eligible.resize(n, false);
+    scratch.rects.clear();
+    scratch.rects.resize(n, [0i32; 4]);
+    scratch.plan_flags.clear();
+    scratch.plan_flags.resize(n, 0);
+    scratch.depths.clear();
+    scratch.depths.resize(n, 0);
+    scratch.depth_offsets.clear();
+    scratch.depth_items.clear();
+
+    // Bottom-up pass: propagate disqualifying descendants, direct non-normal blend children, and
+    // child presence along parent links (valid because `scan_layer_instance_impl` builds `plan` in
+    // DFS preorder with `pi < index`).
+    for index in (0..n).rev() {
+        let l = &plan[index];
+        let Some(pi) = l.parent else { continue };
+        debug_assert!(pi < index, "layer plan must be in preorder");
+        let cur = scratch.plan_flags[index];
+        let mut propagate = FLAG_HAS_CHILD;
+        if (cur & FLAG_BAD_DESCENDANT) != 0
+            || l.scroll_fade_blur.is_some()
+            || (l.cache.is_some() && l.planned == Planned::Hidden)
+        {
+            propagate |= FLAG_BAD_DESCENDANT;
+        }
+        if l.planned != Planned::Hidden
+            && !l.blend_mode.is_normal()
+            && l.begin < plan[pi].end
+        {
+            propagate |= FLAG_SCOPES_BLEND;
+        }
+        scratch.plan_flags[pi] |= propagate;
+    }
+
+    // Top-down pass: resolve ancestor disqualification, eligibility, isolation depth, and shifted
+    // CSR counts (`depth_offsets[d + 2]`) so the scatter pass fills `depth_offsets[0..=depths]`
+    // in place without a second offset vector.
+    let mut total_eligible = 0usize;
+    for index in 0..n {
+        let l = &plan[index];
+        let mut flags = scratch.plan_flags[index];
+        let (ancestor_bad, depth) = match l.parent {
+            Some(pi) => {
+                let pf = scratch.plan_flags[pi];
+                let bad = (pf & FLAG_SELF_OR_ANCESTOR_BAD) != 0;
+                let d = if bad {
+                    0
+                } else {
+                    scratch.depths[pi] + u32::from((pf & FLAG_COUNTS_DEPTH) != 0)
+                };
+                (bad, d)
+            }
+            None => (false, 0),
+        };
+        let mut is_eligible = false;
+        if !ancestor_bad
+            && (flags & FLAG_BAD_DESCENDANT) == 0
+            && let Some(rect) = eligible_layer_rect(l, atlas_max_dim, has_additive)
+        {
+            let eff_at = effects.partition_point(|(at, _)| *at <= l.begin);
+            let has_effect = effects.get(eff_at).is_some_and(|(at, _)| *at < l.end);
+            #[cfg(feature = "media")]
+            let blocked = has_effect || has_surface_in_span(&scratch.media_before, l.begin, l.end);
+            #[cfg(not(feature = "media"))]
+            let blocked = has_effect;
+            if !blocked {
+                is_eligible = true;
+                scratch.eligible[index] = true;
+                scratch.rects[index] = rect;
+                let d = depth as usize;
+                if scratch.depth_offsets.len() <= d + 2 {
+                    scratch.depth_offsets.resize(d + 3, 0);
+                }
+                scratch.depth_offsets[d + 2] += 1;
+                total_eligible += 1;
+            }
+        }
+        let self_bad_ancestor = l.planned != Planned::Inline
+            || l.scroll_fade_blur.is_some()
+            || l.blend == Blend::PlusLighter;
+        if ancestor_bad || self_bad_ancestor {
+            flags |= FLAG_SELF_OR_ANCESTOR_BAD;
+        } else if (flags & FLAG_HAS_CHILD) != 0
+            && (is_eligible || layer_isolates(plan, index, (flags & FLAG_SCOPES_BLEND) != 0))
+        {
+            flags |= FLAG_COUNTS_DEPTH;
+        }
+        scratch.plan_flags[index] = flags;
+        scratch.depths[index] = depth;
+    }
+
+    if total_eligible == 0 {
+        if has_cohort {
+            scratch.depth_offsets.resize(2, 0);
+            return 1;
+        }
+        return 0;
+    }
+
+    let active_depths = scratch.depth_offsets.len() - 2;
+    for d in 1..scratch.depth_offsets.len() {
+        scratch.depth_offsets[d] += scratch.depth_offsets[d - 1];
+    }
+    scratch.depth_items.resize(total_eligible, (0, [0; 4]));
+    for index in 0..n {
+        if scratch.eligible[index] {
+            let bucket = scratch.depths[index] as usize + 1;
+            let slot = scratch.depth_offsets[bucket];
+            scratch.depth_items[slot] = (index, scratch.rects[index]);
+            scratch.depth_offsets[bucket] = slot + 1;
+        }
+    }
+    scratch.depth_offsets.truncate(active_depths + 1);
+    active_depths
 }
 
 /// Fast-path gate for [`Renderer::plan_blur_atlas`]: returns `false` when there is neither a
@@ -201,155 +409,78 @@ impl LayersBlurAtlasPlanFxExt for crate::Renderer {
         if atlas_max_dim == 0 || !has_blur_atlas_candidate(&fx.plan, has_cohort) {
             return BlurAtlasPlan::default();
         }
-        let n = fx.plan.len();
         let has_additive = self.layers.additive.is_some();
         let mut scratch = std::mem::take(&mut fx.blur_atlas.scratch);
-        scratch.eligible.clear();
-        scratch.eligible.resize(n, false);
-        scratch.rects.clear();
-        scratch.rects.resize(n, [0i32; 4]);
-        let plan = &fx.plan;
-
-        for index in (0..n).rev() {
-            let l = plan[index];
-            let blend_ok = l.blend == Blend::SourceOver
-                || (l.blend == Blend::PlusLighter && has_additive);
-            let turn_ok = l.turn.is_none() || axis_aligned_positive_scale(l.turn).is_some();
-            if l.planned != Planned::Inline
-                || !(l.blur > 0.0 && l.blur.is_finite())
-                || l.cache.is_some()
-                || l.shader.is_some()
-                || l.mask.is_some()
-                || l.motion_blur.is_some()
-                || l.scroll_fade_blur.is_some()
-                || l.drop_shadow.is_some()
-                || l.fade_stops.is_some()
-                || !blend_ok
-                || !l.blend_mode.is_normal()
-                || !l.filter.is_linear()
-                || l.mips
-                || !turn_ok
-                || l.inline_cutout != cutout::InlineCutout::None
-            {
-                continue;
-            }
-            let rect = rect_of(l.edges);
-            let width = rect[2] as u32;
-            let height = rect[3] as u32;
-            if width == 0 || height == 0 || width > atlas_max_dim || height > atlas_max_dim {
-                continue;
-            }
-            let mut ancestor_ok = true;
-            let mut p = l.parent;
-            while let Some(pi) = p {
-                let pl = &plan[pi];
-                if pl.planned != Planned::Inline
-                    || pl.scroll_fade_blur.is_some()
-                    || pl.blend == Blend::PlusLighter
-                {
-                    ancestor_ok = false;
-                    break;
-                }
-                p = pl.parent;
-            }
-            if !ancestor_ok {
-                continue;
-            }
-            let mut children_ok = true;
-            let mut child = index + 1;
-            while child < n && plan[child].begin < l.end {
-                let cl = &plan[child];
-                if cl.scroll_fade_blur.is_some()
-                    || (cl.cache.is_some() && cl.planned == Planned::Hidden)
-                {
-                    children_ok = false;
-                    break;
-                }
-                child += 1;
-            }
-            if !children_ok {
-                continue;
-            }
-            let eff_at = self.effects.partition_point(|(at, _)| *at <= l.begin);
-            if self.effects.get(eff_at).is_some_and(|(at, _)| *at < l.end) {
-                continue;
-            }
-            #[cfg(feature = "media")]
+        #[cfg(feature = "media")]
+        {
+            // `SurfaceRenderer::prepare` preserves caller order without sorting, so collect into
+            // a pooled buffer and sort only when out of order before binary-searching per layer.
+            scratch.media_before.clear();
             if let Some(s) = &self.surfaces {
-                let has_surface = (0..s.len()).any(|si| {
+                let count = s.len();
+                scratch.media_before.reserve(count);
+                let mut sorted = true;
+                let mut prev = 0u32;
+                for si in 0..count {
                     let b = s.before_instance(si);
-                    b > l.begin && b <= l.end
-                });
-                if has_surface {
-                    continue;
+                    if si > 0 && b < prev {
+                        sorted = false;
+                    }
+                    prev = b;
+                    scratch.media_before.push(b);
+                }
+                if !sorted {
+                    rune_core::sort::sort_u32(&mut scratch.media_before);
                 }
             }
-            scratch.eligible[index] = true;
-            scratch.rects[index] = rect_to_i32(rect);
         }
-
-        for bucket in &mut scratch.by_depth {
-            bucket.clear();
-        }
-        let mut active_depths = 0usize;
-        for index in 0..n {
-            if !scratch.eligible[index] {
-                continue;
-            }
-            let mut depth = 0usize;
-            let mut p = self.layers.fx.layers_ref().unwrap().plan[index].parent;
-            while let Some(pi) = p {
-                if scratch.eligible[pi] || self.isolates(pi) {
-                    depth += 1;
-                }
-                p = self.layers.fx.layers_ref().unwrap().plan[pi].parent;
-            }
-            if scratch.by_depth.len() <= depth {
-                scratch.by_depth.resize_with(depth + 1, Vec::new);
-            }
-            scratch.by_depth[depth].push((index, scratch.rects[index]));
-            active_depths = active_depths.max(depth + 1);
-        }
-        if active_depths == 0 && has_cohort {
-            if scratch.by_depth.is_empty() {
-                scratch.by_depth.push(Vec::new());
-            }
-            active_depths = 1;
-        }
+        let active_depths = collect_eligible_by_depth(
+            &fx.plan,
+            &self.effects,
+            atlas_max_dim,
+            has_additive,
+            has_cohort,
+            &mut scratch,
+        );
 
         let mut pages = scratch.take_plan_vec();
         for depth in (0..active_depths).rev() {
+            let start = scratch.depth_offsets[depth];
+            let end = scratch.depth_offsets[depth + 1];
             if depth == 0 {
-                if scratch.by_depth[0].is_empty() && !has_cohort {
+                if start == end && !has_cohort {
                     continue;
                 }
-                let active = std::mem::take(&mut scratch.by_depth[0]);
+                let depth_items = std::mem::take(&mut scratch.depth_items);
+                let active = &depth_items[start..end];
                 let base = pages.len();
                 let reused = self.try_reuse_depth0_pages(
-                    &active,
+                    active,
                     atlas_max_dim,
                     &mut scratch,
                     &mut pages,
                 );
                 if !reused {
-                    self.pack_depth0_with_cohort(&active, atlas_max_dim, &mut scratch, &mut pages);
+                    self.pack_depth0_with_cohort(active, atlas_max_dim, &mut scratch, &mut pages);
                 }
-                scratch.by_depth[0] = active;
+                scratch.depth_items = depth_items;
                 finalize_packed_range(&mut self.layers.fx.layers_mut().unwrap().plan, &mut pages, base, atlas_max_dim, &mut scratch);
                 continue;
             }
-            if scratch.by_depth[depth].is_empty() {
+            if start == end {
                 continue;
             }
             let base = pages.len();
             scratch.pack_inputs.clear();
-            scratch
-                .pack_inputs
-                .extend(scratch.by_depth[depth].iter().map(|&(li, r)| PackInput {
-                    layer_index: li,
-                    width: r[2] as u32,
-                    height: r[3] as u32,
-                }));
+            scratch.pack_inputs.extend(
+                scratch.depth_items[start..end]
+                    .iter()
+                    .map(|&(li, r)| PackInput {
+                        layer_index: li,
+                        width: r[2] as u32,
+                        height: r[3] as u32,
+                    }),
+            );
             pack_depth_pages_into(
                 &scratch.pack_inputs,
                 depth as u16,
