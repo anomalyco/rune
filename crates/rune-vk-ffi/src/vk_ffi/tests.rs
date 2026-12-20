@@ -393,3 +393,47 @@ fn transient_attachment_and_lazy_memory_flags_match_vulkan_spec() {
         | MemoryPropertyFlags::HOST_CACHED;
     assert!(!other_mem.intersects(MemoryPropertyFlags::LAZILY_ALLOCATED));
 }
+
+#[test]
+fn entry_exposes_get_instance_proc_addr_and_external_fence_fd_name() {
+    use core::ffi::{CStr, c_char};
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    static CALLED: AtomicBool = AtomicBool::new(false);
+    unsafe extern "system" fn dummy_fn() {}
+    unsafe extern "system" fn fake_gipa(_inst: InstanceHandle, name: *const c_char) -> PFN_vkVoidFunction {
+        // SAFETY: caller passes a static NUL-terminated C string literal.
+        if unsafe { CStr::from_ptr(name) } == c"vkCreateInstance" {
+            CALLED.store(true, Ordering::SeqCst);
+            Some(dummy_fn)
+        } else {
+            None
+        }
+    }
+    unsafe extern "system" fn fake_enum_ext(
+        _layer: *const c_char,
+        _count: *mut u32,
+        _props: *mut ExtensionProperties,
+    ) -> Result {
+        Result::SUCCESS
+    }
+    unsafe extern "system" fn fake_create_inst(
+        _info: *const InstanceCreateInfo,
+        _alloc: *const c_void,
+        _out: *mut InstanceHandle,
+    ) -> Result {
+        Result::SUCCESS
+    }
+
+    assert_eq!(KHR_EXTERNAL_FENCE_FD_NAME, c"VK_KHR_external_fence_fd");
+
+    let lib = Arc::new(DynLib::open_self());
+    let entry = Entry::from_raw_for_test(lib, fake_gipa, fake_enum_ext, fake_create_inst);
+    let gipa: PFN_vkGetInstanceProcAddr = entry.get_instance_proc_addr();
+    CALLED.store(false, Ordering::SeqCst);
+    // SAFETY: invokes `fake_gipa` with null instance and a static C string literal.
+    let resolved = unsafe { gipa(InstanceHandle::null(), c"vkCreateInstance".as_ptr()) };
+    assert!(resolved.is_some());
+    assert!(CALLED.load(Ordering::SeqCst));
+}
