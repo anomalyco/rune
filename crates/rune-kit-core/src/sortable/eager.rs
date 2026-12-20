@@ -1,18 +1,19 @@
 //! Eager (flat and grouped) view assembly for [`SortableList`](super::SortableList).
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rune::{El, LayoutHandler, Live, Spring, Tx, col, el};
+use rune::{El, LayoutHandler, Live, Spring, StateAccess, Tx, col, el};
 
 use super::confinement::{
-    ActionMask, CanMoveFn, allowed_groups_for, collect_selected_ids_for_group, compute_can_move_actions,
-    group_locked_flags, static_allowed_groups,
+    ActionMask, CanMoveFn, Confinement, StateView, allowed_groups_for, collect_selected_ids_for_group,
+    compute_can_move_actions, group_locked_flags, static_allowed_groups,
 };
 use super::ghost::{GhostPayload, finalize_eager_ghost};
 use super::handlers::{
     CanDropOntoFn, DragHandlers, DragStartHandler, DropOntoHandler, ItemBindCtx, MoveHandler, MultiMoveHandler,
-    StateAccess, build_item_handle, wire_handle_slot_guard, wire_host_content_handlers, wire_item_handlers,
+    StateLens, build_item_handle, wire_handle_slot_guard, wire_host_content_handlers, wire_item_handlers,
     wire_scroll_resync_handler,
 };
 use super::items::{
@@ -36,7 +37,7 @@ pub(crate) enum EagerContent {
     Grouped(Vec<SortableGroup>),
 }
 
-pub(crate) struct EagerBuildArgs<S: 'static> {
+pub(crate) struct EagerBuildArgs {
     pub list_key: String,
     pub label: Option<String>,
     pub item_role: SortableItemRole,
@@ -51,13 +52,13 @@ pub(crate) struct EagerBuildArgs<S: 'static> {
     pub allow_drop_onto: bool,
     pub list_spring: Spring,
     pub snapshot: SortableState,
-    pub access: Option<StateAccess<S>>,
-    pub on_move: Option<MoveHandler<S>>,
-    pub on_move_multi: Option<MultiMoveHandler<S>>,
-    pub on_drop_onto: Option<DropOntoHandler<S>>,
-    pub can_drop_onto: Option<CanDropOntoFn<S>>,
-    pub can_move: Option<CanMoveFn<S>>,
-    pub on_drag_start: Option<DragStartHandler<S>>,
+    pub access: Option<StateLens>,
+    pub on_move: Option<MoveHandler>,
+    pub on_move_multi: Option<MultiMoveHandler>,
+    pub on_drop_onto: Option<DropOntoHandler>,
+    pub can_drop_onto: Option<CanDropOntoFn>,
+    pub can_move: Option<CanMoveFn>,
+    pub on_drag_start: Option<DragStartHandler>,
     pub labels: Option<LabelsFn>,
     pub measure: Rc<SortableMeasure>,
     pub active_scroll_key: Option<String>,
@@ -65,37 +66,31 @@ pub(crate) struct EagerBuildArgs<S: 'static> {
     pub content: EagerContent,
 }
 
-struct BuildCtx<'a, S> {
+#[derive(Clone, Copy)]
+struct BuildCtx<'a> {
     measure: &'a Rc<SortableMeasure>,
     scroll_key: &'a Option<String>,
     static_layout: &'a SortableLayout,
     group_locked: &'a [bool],
-    view_state: Option<&'a S>,
+    view_state: Option<&'a dyn Any>,
     built_actions: Option<&'a RefCell<ActionMask>>,
     list_spring: Spring,
     k: &'a Kit,
 }
 
-impl<S> Clone for BuildCtx<'_, S> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<S> Copy for BuildCtx<'_, S> {}
-
 /// Builds an eager (flat or grouped) [`SortableList`](super::SortableList) container and optional
 /// floating drag ghost.
-pub(crate) fn build_eager_list<S: 'static>(mut args: EagerBuildArgs<S>, view_state: Option<&S>, k: &Kit) -> (El, Option<El>) {
+#[inline(never)]
+pub(crate) fn build_eager_list(mut args: EagerBuildArgs, view_state: Option<&dyn Any>, k: &Kit) -> (El, Option<El>) {
     let content = std::mem::replace(&mut args.content, EagerContent::Flat(Vec::new()));
     let (group_cap, static_layout, group_locked, per_group_selected) = match &content {
         EagerContent::Flat(items) => {
-            (1, flat_static_layout(items), vec![false], vec![collect_selected_ids_from(items.iter())])
+            (1, flat_static_layout(items), vec![false], vec![collect_selected_ids_from(&mut items.iter())])
         }
         EagerContent::Grouped(groups) => {
             let locked = group_locked_flags(groups);
             let selected = if args.cross_group && !locked.iter().any(|&l| l) {
-                let all = collect_selected_ids_from(groups.iter().flat_map(|g| g.items.iter()));
+                let all = collect_selected_ids_from(&mut groups.iter().flat_map(|g| g.items.iter()));
                 vec![all; groups.len()]
             } else {
                 (0..groups.len()).map(|i| collect_selected_ids_for_group(groups, i, args.cross_group)).collect()
@@ -189,15 +184,17 @@ pub(crate) fn build_eager_list<S: 'static>(mut args: EagerBuildArgs<S>, view_sta
                 .opacity(0.0)
                 .absolute(0.0, 0.0)
                 .size(1.0, 1.0)
-                .on_layout_tx(move |s: &mut S, _, tx: &mut Tx| {
+                .on_layout_handler(LayoutHandler::from_erased(move |s: StateAccess<'_>, _, tx: &mut Tx| {
+                    let state_ref = s.as_state_ref();
                     let changed = probe_measure.with_confinement_snapshot(|layout, _, cross_group, group_locked| {
-                        let next = compute_can_move_actions(s, layout, cross_group, group_locked, &probe_can_move);
+                        let next =
+                            compute_can_move_actions(state_ref, layout, cross_group, group_locked, &probe_can_move);
                         probe_measure.apply_synced_can_move_actions(next)
                     });
                     if !changed {
                         tx.live_only();
                     }
-                });
+                }));
             list = list.child(probe);
         }
     }
@@ -234,11 +231,12 @@ pub(crate) fn build_eager_list<S: 'static>(mut args: EagerBuildArgs<S>, view_sta
     (list, ghost_el)
 }
 
-fn build_group<S: 'static>(
-    args: &EagerBuildArgs<S>,
+#[inline(never)]
+fn build_group(
+    args: &EagerBuildArgs,
     group: SortableGroup,
     selected_ids: &Option<Rc<[String]>>,
-    ctx: &BuildCtx<'_, S>,
+    ctx: &BuildCtx<'_>,
     ghost_payload: &mut Option<GhostPayload>,
 ) -> (El, MeasuredGroup) {
     let (k, gid, glabel, collapsed, locked) = (ctx.k, group.id, group.label, group.collapsed, group.locked);
@@ -308,13 +306,14 @@ fn build_group<S: 'static>(
     (group_col, mg)
 }
 
-fn build_items_column<S: 'static>(
-    args: &EagerBuildArgs<S>,
+#[inline(never)]
+fn build_items_column(
+    args: &EagerBuildArgs,
     group_id: Option<&str>,
     items: Vec<SortableItem>,
     selected_ids: &Option<Rc<[String]>>,
     body_rect: &Live<[f32; 4]>,
-    ctx: &BuildCtx<'_, S>,
+    ctx: &BuildCtx<'_>,
     ghost_payload: &mut Option<GhostPayload>,
 ) -> (El, Vec<MeasuredItem>) {
     let BuildCtx { measure, scroll_key, static_layout, group_locked, view_state, built_actions, list_spring, k } = *ctx;
@@ -367,14 +366,12 @@ fn build_items_column<S: 'static>(
             && args.snapshot.is_drop_onto_target(group_id, &item.id);
         let is_kbd_lifted = lifted_kbd_id == Some(item.id.as_str());
         let has_handle = item.content.has_handle();
-        let dynamic_allowed = if let (Some(s), Some(pred)) = (view_state, args.can_move.as_ref()) {
+        let dynamic_allowed = if let (Some(view), Some(pred)) = (view_state, args.can_move.as_ref()) {
             Some(allowed_groups_for(
-                s,
+                StateView::Direct(view),
                 static_layout,
-                group_id,
+                Confinement { from_group: group_id, cross_group: args.cross_group, group_locked },
                 std::slice::from_ref(&item.id),
-                args.cross_group,
-                group_locked,
                 Some(pred),
             ))
         } else {

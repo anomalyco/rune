@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::BuildHasherDefault;
 use std::ops::Range;
 
-use rune::{El, Live};
+use rune::{El, Live, StateRef};
 
 use super::super::layout::{
     DROP_ONTO_EDGE_FRACTION, DragIdSet, HitApproach, ResolvedDragTarget, gap_to_destination_index,
@@ -259,10 +259,8 @@ impl VirtualMeasure {
 
     /// Collects deduplicated `(index, id)` pairs of mounted rows marked `selected` and draggable
     /// in index order (fallback when no `.virtual_selected` predicate was supplied).
-    pub(crate) fn selected_mounted_where(
-        &self,
-        is_draggable: impl Fn(usize) -> bool,
-    ) -> (Vec<usize>, Vec<String>) {
+    #[inline(never)]
+    pub(crate) fn selected_mounted_where(&self, is_draggable: &dyn Fn(usize) -> bool) -> (Vec<usize>, Vec<String>) {
         let rows = self.rows.borrow();
         let mut indices = Vec::new();
         let mut id_refs: Vec<&str> = Vec::new();
@@ -467,12 +465,13 @@ pub(crate) fn multi_move_from_indices(indices: &[usize], gap: usize, count: usiz
 
 /// Recomputes exact `(post_removal_to_index, is_noop)` on `Phase::Up` against the live state `s`
 /// using `id_fn` so even mid-drag insertions or removals outside the viewport commit accurately.
-pub(crate) fn multi_move_from_ids<S>(
-    s: &S,
+#[inline(never)]
+pub(crate) fn multi_move_from_ids(
+    s: StateRef<'_>,
     count: usize,
     gap: usize,
     dragged_ids: &[String],
-    id_fn: &dyn for<'a> Fn(&'a S, usize) -> Cow<'a, str>,
+    id_fn: &dyn for<'a> Fn(StateRef<'a>, usize) -> Cow<'a, str>,
 ) -> (usize, bool) {
     if dragged_ids.is_empty() {
         return (gap.min(count), true);

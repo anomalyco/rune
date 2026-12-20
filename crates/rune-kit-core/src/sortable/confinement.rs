@@ -6,15 +6,45 @@
 //! `Option<Vec<bool>>` mask (`None` meaning every group is allowed) and filters multi-item
 //! selections so locked-out peer groups are never pulled into a drag.
 
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
+use rune::StateRef;
+
 use super::items::SortableGroup;
 use super::layout::{KeyboardStep, SortableLayout, can_step_from};
 
+/// Read-only view of application state supplied to [`CanMoveFn`], either as a live [`StateRef`]
+/// inside an event or virtual-row callback or as a direct `&dyn Any` reference during
+/// [`SortableList::build_for`](super::SortableList::build_for).
+#[derive(Clone, Copy)]
+pub(crate) enum StateView<'a> {
+    Erased(StateRef<'a>),
+    Direct(&'a dyn Any),
+}
+
+impl<'a> StateView<'a> {
+    #[inline]
+    pub(crate) fn get<S: 'static>(self) -> Option<&'a S> {
+        match self {
+            Self::Erased(state) => Some(state.downcast::<S>()),
+            Self::Direct(state) => state.downcast_ref::<S>(),
+        }
+    }
+}
+
+/// Static group-confinement context for a candidate move.
+#[derive(Clone, Copy)]
+pub(crate) struct Confinement<'a> {
+    pub from_group: Option<&'a str>,
+    pub cross_group: bool,
+    pub group_locked: &'a [bool],
+}
+
 /// Live predicate deciding whether `dragged_ids` may land in `to_group` (`None` in flat lists).
-pub(crate) type CanMoveFn<S> = Rc<dyn Fn(&S, &[String], Option<&str>) -> bool>;
+pub(crate) type CanMoveFn = Rc<dyn Fn(StateView<'_>, &[String], Option<&str>) -> bool>;
 
 /// Per-item `(can_move_up, can_move_down)` AccessKit action flags keyed by `(group_id, item_id)`.
 pub(crate) type ActionMask = HashMap<(Option<String>, String), (bool, bool), BuildHasherDefault<rune_motion::Fx>>;
@@ -70,20 +100,20 @@ pub(crate) fn static_allowed_groups(
 /// (`cross_group` and `SortableGroup::locked`) with an optional live `can_move` predicate.
 ///
 /// Returns `None` when every group is allowed.
-pub(crate) fn allowed_groups_for<S>(
-    s: &S,
+#[inline(never)]
+pub(crate) fn allowed_groups_for(
+    state: StateView<'_>,
     layout: &SortableLayout,
-    from_group: Option<&str>,
+    confinement: Confinement<'_>,
     dragged_ids: &[String],
-    cross_group: bool,
-    group_locked: &[bool],
-    can_move: Option<&CanMoveFn<S>>,
+    can_move: Option<&CanMoveFn>,
 ) -> Option<Vec<bool>> {
     let n = layout.groups.len();
     if n == 0 {
         return None;
     }
-    let static_mask = static_allowed_groups(layout, from_group, cross_group, group_locked);
+    let static_mask =
+        static_allowed_groups(layout, confinement.from_group, confinement.cross_group, confinement.group_locked);
     let Some(pred) = can_move else {
         return static_mask;
     };
@@ -93,7 +123,7 @@ pub(crate) fn allowed_groups_for<S>(
         .enumerate()
         .map(|(dst_idx, g)| {
             let statically_ok = static_mask.as_ref().is_none_or(|m| m[dst_idx]);
-            statically_ok && pred(s, dragged_ids, g.id.as_deref())
+            statically_ok && pred(state, dragged_ids, g.id.as_deref())
         })
         .collect();
     if mask.iter().all(|&allowed| allowed) { None } else { Some(mask) }
@@ -101,24 +131,24 @@ pub(crate) fn allowed_groups_for<S>(
 
 /// Evaluates `can_move` alongside static confinement for every item in `layout` to compute
 /// per-item `(can_move_up, can_move_down)` AccessKit action flags.
-pub(crate) fn compute_can_move_actions<S>(
-    s: &S,
+#[inline(never)]
+pub(crate) fn compute_can_move_actions(
+    state: StateRef<'_>,
     layout: &SortableLayout,
     cross_group: bool,
     group_locked: &[bool],
-    can_move: &CanMoveFn<S>,
+    can_move: &CanMoveFn,
 ) -> ActionMask {
     let mut map = ActionMask::default();
+    let view = StateView::Erased(state);
     for g in &layout.groups {
         let gid = g.id.as_deref();
         for (idx, it) in g.items.iter().enumerate() {
             let allowed = allowed_groups_for(
-                s,
+                view,
                 layout,
-                gid,
+                Confinement { from_group: gid, cross_group, group_locked },
                 std::slice::from_ref(&it.id),
-                cross_group,
-                group_locked,
                 Some(can_move),
             );
             let up = can_step_from(layout, gid, idx, KeyboardStep::Up, allowed.as_deref());

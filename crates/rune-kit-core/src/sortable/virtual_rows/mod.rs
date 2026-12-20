@@ -11,16 +11,16 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::{El, GrowthSpec, LayoutHandler, Spring, col, el};
+use rune::{El, GrowthSpec, LayoutHandler, Spring, StateAccess, StateRef, VisibleRowsHandler, col, el};
 
-use super::confinement::CanMoveFn;
+use super::confinement::{CanMoveFn, StateView};
 use super::ghost::{PendingGhost, build_ghost_el, fallback_ghost_size};
 use super::handlers::{
-    CanDropOntoFn, DragHandlers, DragStartHandler, DropOntoHandler, MoveHandler, MultiMoveHandler, StateAccess,
+    CanDropOntoFn, DragHandlers, DragStartHandler, DropOntoHandler, MoveHandler, MultiMoveHandler, StateLens,
 };
 use super::items::{ItemStyleCtx, SortableDragPresentation, SortableHandle, SortableItem, item_key};
 use super::labels::LabelsFn;
-use super::list::{ListContent, SortableList};
+use super::list::SortableList;
 use super::machine::{SortableKeyboardMode, SortablePhase, SortableState};
 use super::types::SortableLiftStyle;
 use super::measure::SortableMeasure;
@@ -30,58 +30,52 @@ use super::roles::{
 use crate::Kit;
 
 use handlers::{
-    VirtualCtx, build_virtual_item_handle, wire_virtual_container_handlers, wire_virtual_handle_slot_guard,
-    wire_virtual_host_content_handlers, wire_virtual_item_handlers, wire_virtual_slot_scroll_resync,
+    VirtualCtx, VirtualItemArgs, build_virtual_item_handle, wire_virtual_container_handlers,
+    wire_virtual_handle_slot_guard, wire_virtual_host_content_handlers, wire_virtual_item_handlers,
+    wire_virtual_slot_scroll_resync,
 };
 pub(crate) use measure::VirtualMeasure;
 
-pub(crate) type RowIdFn<S> = Rc<dyn for<'a> Fn(&'a S, usize) -> Cow<'a, str>>;
-pub(crate) type RowBuildFn<S> = Rc<dyn Fn(&S, usize) -> SortableItem>;
-pub(crate) type RowHeightFn<S> = Rc<dyn Fn(&S, usize) -> Option<f32>>;
-pub(crate) type RowSelectedFn<S> = Rc<dyn Fn(&S, usize) -> bool>;
-pub(crate) type RowDraggableFn<S> = Rc<dyn Fn(&S, usize) -> bool>;
-pub(crate) type VisibleRowsFn<S> = Rc<dyn Fn(&mut S, Range<usize>) -> bool>;
+pub(crate) type RowIdFn = Rc<dyn for<'a> Fn(StateRef<'a>, usize) -> Cow<'a, str>>;
+pub(crate) type RowBuildFn = Rc<dyn Fn(StateRef<'_>, usize) -> SortableItem>;
+pub(crate) type RowHeightFn = Rc<dyn Fn(StateRef<'_>, usize) -> Option<f32>>;
+pub(crate) type RowSelectedFn = Rc<dyn Fn(StateRef<'_>, usize) -> bool>;
+pub(crate) type RowDraggableFn = Rc<dyn Fn(StateRef<'_>, usize) -> bool>;
+pub(crate) type VisibleRowsFn = Rc<dyn Fn(StateAccess<'_>, Range<usize>) -> bool>;
+
+#[inline]
+fn pin_row_id<F: for<'a> Fn(StateRef<'a>, usize) -> Cow<'a, str> + 'static>(f: F) -> F {
+    f
+}
+
+#[inline]
+fn pin_row_build<F: Fn(StateRef<'_>, usize) -> El + 'static>(f: F) -> F {
+    f
+}
 
 /// Primary virtual-row source attached via [`SortableList::virtual_rows`](super::SortableList::virtual_rows).
-pub(crate) struct VirtualSpec<S: 'static> {
+pub(crate) struct VirtualSpec {
     pub count: usize,
     pub estimated_row_height: f32,
-    pub id_fn: RowIdFn<S>,
-    pub build_row: RowBuildFn<S>,
+    pub id_fn: RowIdFn,
+    pub build_row: RowBuildFn,
 }
 
 /// Optional virtual-row modifiers that may be configured before or after
 /// [`SortableList::virtual_rows`](super::SortableList::virtual_rows).
-pub(crate) struct VirtualOptions<S: 'static> {
-    pub heights: Option<RowHeightFn<S>>,
+#[derive(Default)]
+pub(crate) struct VirtualOptions {
+    pub heights: Option<RowHeightFn>,
     pub overscan: Option<(f32, f32)>,
     pub version: Option<u64>,
-    pub selected: Option<RowSelectedFn<S>>,
-    pub draggable: Option<RowDraggableFn<S>>,
+    pub selected: Option<RowSelectedFn>,
+    pub draggable: Option<RowDraggableFn>,
     pub reveal_selected: Option<bool>,
     pub selected_row: Option<Option<String>>,
     pub no_scroll_anchor: bool,
-    pub on_visible_rows: Option<VisibleRowsFn<S>>,
+    pub on_visible_rows: Option<VisibleRowsFn>,
     pub on_layout: Option<LayoutHandler>,
     pub decorate_body: Option<Box<dyn FnOnce(El) -> El>>,
-}
-
-impl<S: 'static> Default for VirtualOptions<S> {
-    fn default() -> Self {
-        Self {
-            heights: None,
-            overscan: None,
-            version: None,
-            selected: None,
-            draggable: None,
-            reveal_selected: None,
-            selected_row: None,
-            no_scroll_anchor: false,
-            on_visible_rows: None,
-            on_layout: None,
-            decorate_body: None,
-        }
-    }
 }
 
 impl<S: 'static> SortableList<S> {
@@ -109,11 +103,11 @@ impl<S: 'static> SortableList<S> {
         id_fn: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
         build_row: impl Fn(&S, usize) -> SortableItem + 'static,
     ) -> Self {
-        self.content = ListContent::Virtual(VirtualSpec {
+        self.inner.set_virtual_rows(VirtualSpec {
             count,
             estimated_row_height,
-            id_fn: Rc::new(id_fn),
-            build_row: Rc::new(build_row),
+            id_fn: Rc::new(pin_row_id(move |s, i| id_fn(s.downcast::<S>(), i))),
+            build_row: Rc::new(move |s: StateRef<'_>, i| build_row(s.downcast::<S>(), i)),
         });
         self
     }
@@ -123,7 +117,7 @@ impl<S: 'static> SortableList<S> {
     /// Return either an `f32` or `Option<f32>` (`None` falls back to `estimated_row_height`). May
     /// be called before or after [`Self::virtual_rows`].
     pub fn virtual_row_heights<H: Into<Option<f32>>>(mut self, height: impl Fn(&S, usize) -> H + 'static) -> Self {
-        self.virtual_opts.heights = Some(Rc::new(move |s, i| height(s, i).into()));
+        self.inner.virtual_opts.heights = Some(Rc::new(move |s: StateRef<'_>, i| height(s.downcast::<S>(), i).into()));
         self
     }
 
@@ -132,7 +126,7 @@ impl<S: 'static> SortableList<S> {
     /// [`Self::virtual_rows`].
     pub fn virtual_overscan(mut self, overscan: f32, edge: f32) -> Self {
         if overscan.is_finite() && edge.is_finite() {
-            self.virtual_opts.overscan = Some((overscan, edge));
+            self.inner.virtual_opts.overscan = Some((overscan, edge));
         }
         self
     }
@@ -143,7 +137,7 @@ impl<S: 'static> SortableList<S> {
     pub fn virtual_rows_version(mut self, version: impl Hash) -> Self {
         let mut h = DefaultHasher::new();
         version.hash(&mut h);
-        self.virtual_opts.version = Some(h.finish());
+        self.inner.virtual_opts.version = Some(h.finish());
         self
     }
 
@@ -154,7 +148,7 @@ impl<S: 'static> SortableList<S> {
     /// Evaluated on mounted rows and scanned once across `0..count` on pointer down when starting
     /// a drag from a selected row. May be called before or after [`Self::virtual_rows`].
     pub fn virtual_selected(mut self, selected: impl Fn(&S, usize) -> bool + 'static) -> Self {
-        self.virtual_opts.selected = Some(Rc::new(selected));
+        self.inner.virtual_opts.selected = Some(Rc::new(move |s: StateRef<'_>, i| selected(s.downcast::<S>(), i)));
         self
     }
 
@@ -165,7 +159,7 @@ impl<S: 'static> SortableList<S> {
     /// A row is draggable only when both its [`SortableItem::draggable`] flag and this predicate
     /// return `true`. May be called before or after [`Self::virtual_rows`].
     pub fn virtual_draggable(mut self, draggable: impl Fn(&S, usize) -> bool + 'static) -> Self {
-        self.virtual_opts.draggable = Some(Rc::new(draggable));
+        self.inner.virtual_opts.draggable = Some(Rc::new(move |s: StateRef<'_>, i| draggable(s.downcast::<S>(), i)));
         self
     }
 
@@ -173,7 +167,7 @@ impl<S: 'static> SortableList<S> {
     /// changing [`Self::virtual_selected_row`] scrolls that row into view automatically (except on
     /// hover-dispatching frames). May be called before or after [`Self::virtual_rows`].
     pub fn reveal_selected(mut self, enabled: bool) -> Self {
-        self.virtual_opts.reveal_selected = Some(enabled);
+        self.inner.virtual_opts.reveal_selected = Some(enabled);
         self
     }
 
@@ -184,7 +178,7 @@ impl<S: 'static> SortableList<S> {
     /// automatically. Pair with [`Self::reveal_selected`]. May be called before or after
     /// [`Self::virtual_rows`].
     pub fn virtual_selected_row(mut self, item_id: Option<&str>) -> Self {
-        self.virtual_opts.selected_row = Some(item_id.map(str::to_owned));
+        self.inner.virtual_opts.selected_row = Some(item_id.map(str::to_owned));
         self
     }
 
@@ -192,7 +186,8 @@ impl<S: 'static> SortableList<S> {
     /// internal visible-range tracking. Return `true` if state read by the view changed. May be
     /// called before or after [`Self::virtual_rows`].
     pub fn on_visible_rows(mut self, f: impl Fn(&mut S, Range<usize>) -> bool + 'static) -> Self {
-        self.virtual_opts.on_visible_rows = Some(Rc::new(f));
+        self.inner.virtual_opts.on_visible_rows =
+            Some(Rc::new(move |s: StateAccess<'_>, range| f(s.downcast::<S>(), range)));
         self
     }
 
@@ -204,13 +199,13 @@ impl<S: 'static> SortableList<S> {
     /// `f`, and prefer [`El::chain_on_layout_tx`] when combining with [`Self::on_layout_tx`].
     /// May be called before or after [`Self::virtual_rows`].
     pub fn decorate_virtual_body(mut self, f: impl FnOnce(El) -> El + 'static) -> Self {
-        self.virtual_opts.decorate_body = Some(Box::new(f));
+        self.inner.virtual_opts.decorate_body = Some(Box::new(f));
         self
     }
 }
 
 /// All non-content builder inputs needed to construct a virtualized [`SortableList`].
-pub(crate) struct VirtualBuildArgs<S: 'static> {
+pub(crate) struct VirtualBuildArgs {
     pub list_key: String,
     pub item_role: SortableItemRole,
     pub gap: f32,
@@ -221,19 +216,19 @@ pub(crate) struct VirtualBuildArgs<S: 'static> {
     pub allow_drop_onto: bool,
     pub list_spring: Spring,
     pub snapshot: SortableState,
-    pub access: Option<StateAccess<S>>,
-    pub on_move: Option<MoveHandler<S>>,
-    pub on_move_multi: Option<MultiMoveHandler<S>>,
-    pub on_drop_onto: Option<DropOntoHandler<S>>,
-    pub can_drop_onto: Option<CanDropOntoFn<S>>,
-    pub can_move: Option<CanMoveFn<S>>,
-    pub on_drag_start: Option<DragStartHandler<S>>,
+    pub access: Option<StateLens>,
+    pub on_move: Option<MoveHandler>,
+    pub on_move_multi: Option<MultiMoveHandler>,
+    pub on_drop_onto: Option<DropOntoHandler>,
+    pub can_drop_onto: Option<CanDropOntoFn>,
+    pub can_move: Option<CanMoveFn>,
+    pub on_drag_start: Option<DragStartHandler>,
     pub labels: Option<LabelsFn>,
     pub measure: Rc<SortableMeasure>,
     pub active_scroll_key: Option<String>,
     pub cache_detached: bool,
-    pub spec: VirtualSpec<S>,
-    pub opts: VirtualOptions<S>,
+    pub spec: VirtualSpec,
+    pub opts: VirtualOptions,
 }
 
 /// Result returned to [`SortableList::build`](super::SortableList::build): the virtual body column,
@@ -247,7 +242,8 @@ pub(crate) struct VirtualBuilt {
 
 /// Builds the [`El::virtual_rows`] body column, caches pressed/dragged content for ghost and
 /// offscreen-lift presentation, and wires container-level keyboard focus while lifted.
-pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit) -> VirtualBuilt {
+#[inline(never)]
+pub(crate) fn build_virtual_list(args: VirtualBuildArgs, k: &Kit) -> VirtualBuilt {
     let VirtualBuildArgs {
         list_key,
         item_role,
@@ -395,7 +391,7 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
         matches!(presentation, SortableDragPresentation::Ghost { .. } | SortableDragPresentation::Lift);
     let kbd_focusable = ctx.is_some() && keyboard_mode != SortableKeyboardMode::Disabled;
 
-    let row_builder = move |s: &S, index: usize| -> El {
+    let row_builder = pin_row_build(move |s, index| {
         let item_id = build_id_fn(s, index).into_owned();
         let item = build_row_fn(s, index);
         let allow_drop_onto = item.allow_drop_onto.unwrap_or(default_drop_onto);
@@ -415,19 +411,21 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
         let can_move_row = ctx
             .as_ref()
             .and_then(|c| c.core.can_move.as_ref())
-            .is_none_or(|pred| pred(s, std::slice::from_ref(&item_id), None));
+            .is_none_or(|pred| pred(StateView::Erased(s), std::slice::from_ref(&item_id), None));
         let has_handle = item.content.has_handle();
         let handle = if has_handle {
             if let Some(ref c) = ctx {
                 build_virtual_item_handle(
                     c,
-                    index,
-                    count,
-                    item_id.clone(),
-                    item.label.clone(),
-                    is_selected,
-                    is_draggable,
-                    can_move_row,
+                    VirtualItemArgs {
+                        index,
+                        count,
+                        item_id: item_id.clone(),
+                        item_label: item.label.clone(),
+                        selected: is_selected,
+                        draggable: is_draggable,
+                        can_move_row,
+                    },
                     row_tokens.border_focus,
                 )
             } else {
@@ -477,13 +475,15 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
                 content = wire_virtual_host_content_handlers(
                     content,
                     c,
-                    index,
-                    count,
-                    item_id.clone(),
-                    item.label,
-                    is_selected,
-                    is_draggable,
-                    can_move_row,
+                    VirtualItemArgs {
+                        index,
+                        count,
+                        item_id: item_id.clone(),
+                        item_label: item.label,
+                        selected: is_selected,
+                        draggable: is_draggable,
+                        can_move_row,
+                    },
                 );
             }
             let inner = super::items::style_item_inner_with(
@@ -606,20 +606,22 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
                 slot = wire_virtual_item_handlers(
                     slot,
                     c,
-                    index,
-                    count,
-                    item_id,
-                    item.label,
-                    is_selected,
-                    is_draggable,
+                    VirtualItemArgs {
+                        index,
+                        count,
+                        item_id,
+                        item_label: item.label,
+                        selected: is_selected,
+                        draggable: is_draggable,
+                        can_move_row,
+                    },
                     held,
                     is_pointer_dragging,
-                    can_move_row,
                 );
             }
         }
         slot
-    };
+    });
 
     let vis_measure = measure.clone();
     let user_visible_rows = opts.on_visible_rows;
@@ -630,15 +632,15 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
     .w_full()
     .gap(gap)
     .growth(GrowthSpec::default())
-    .virtual_rows(
+    .virtual_rows_erased(
         count,
         est_h,
-        move |s: &S, i| Cow::Owned(item_key(&key_list, &key_id_fn(s, i))),
+        pin_row_id(move |s, i| Cow::Owned(item_key(&key_list, &key_id_fn(s, i)))),
         row_builder,
     );
 
     if let Some(heights) = opts.heights {
-        body = body.virtual_row_heights(move |s: &S, i| heights(s, i));
+        body = body.virtual_row_heights_erased(move |s: StateRef<'_>, i| heights(s, i));
     }
     if let Some((overscan, edge)) = opts.overscan {
         body = body.virtual_overscan(overscan, edge);
@@ -662,10 +664,12 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
     if let Some(decorate) = opts.decorate_body {
         body = decorate(body);
     }
-    body = body.drawn_rect_into(measure.virtual_measure().body_rect()).on_visible_rows(move |s: &mut S, range| {
-        vis_measure.virtual_measure().set_visible_range(range.clone());
-        user_visible_rows.as_ref().is_some_and(|f| f(s, range))
-    });
+    body = body.drawn_rect_into(measure.virtual_measure().body_rect()).on_visible_rows_handler(
+        VisibleRowsHandler::from_erased(move |s: StateAccess<'_>, range| {
+            vis_measure.virtual_measure().set_visible_range(range.clone());
+            user_visible_rows.as_ref().is_some_and(|f| f(s, range))
+        }),
+    );
 
     VirtualBuilt { body, ghost, pending_ghost, wire_container }
 }
