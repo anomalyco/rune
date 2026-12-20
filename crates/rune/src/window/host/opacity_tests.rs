@@ -254,7 +254,7 @@ impl crate::frame::host_step::FrameHost for FakeOpacityHost {
             }
         }
         if std::mem::take(&mut self.mutate_in_quiet) {
-            self.rt.update(|n, _| *n += 1);
+            self.rt.update(|n, tx| { *n += 1; tx.instant(); });
         }
         let (core, mut app) = self.rt.split_mut();
         let (animating, dt) = self.clock.advance_core(core, &mut app, self.at, false);
