@@ -23,9 +23,9 @@ use crate::types::{
 };
 
 use super::bindings::{
-    GpuBindGroup, GpuCommandBuffer, GpuCommandEncoder, GpuComputePassEncoder,
-    GpuRenderPassEncoder, hot, js_obj, set_atom, set_bool,
-    set_f64, set_label, set_prop, set_u32,
+    GpuBindGroup, GpuCommandBuffer, GpuCommandEncoder, GpuComputePassEncoder, GpuComputePipeline,
+    GpuRenderPassEncoder, GpuRenderPipeline, hot, js_obj, set_atom, set_bool, set_f64, set_label,
+    set_prop, set_u32,
 };
 use super::cache::{
     Atom, index_format_atom, store_op_atom, texture_aspect_atom, with_atom, with_cached_str,
@@ -33,8 +33,8 @@ use super::cache::{
 use super::device::WebGpuDevice;
 use super::pipeline::{WebGpuBindGroup, WebGpuComputePipeline, WebGpuRenderPipeline};
 use super::resources::{
-    QueueInner, WebGpuBuffer, WebGpuBufferSlice, WebGpuQuerySet, WebGpuTexture, WebGpuTextureView,
-    clamp_buffer_range,
+    BufferInner, QueueInner, WebGpuBuffer, WebGpuBufferSlice, WebGpuQuerySet, WebGpuTexture,
+    WebGpuTextureView, clamp_buffer_range,
 };
 use super::{
     next_encoder_identity, release_unsubmitted_retained, retain_slice_stamped, retain_stamped,
@@ -267,6 +267,7 @@ impl WebGpuCommandEncoder {
             has_index_buffer: false,
             bound_bind_groups: 0,
             bound_vertex_buffers: 0,
+            cache: RenderPassCache::default(),
             _marker: PhantomData,
         }
     }
@@ -285,6 +286,7 @@ impl WebGpuCommandEncoder {
             raw: Some(self.raw.begin_compute_pass(&obj)),
             encoder_id: self.id,
             retained: Some(Rc::clone(&self.retained_buffers)),
+            cache: ComputePassCache::default(),
             _marker: PhantomData,
         }
     }
@@ -420,6 +422,43 @@ impl WebGpuCommandEncoder {
     }
 }
 
+const CACHED_SLOTS: usize = 4;
+
+// Retains `Rc` handles so allocator reuse cannot ABA-alias an active pass slot; `reset()` drops all.
+struct ComputePassCache<P, G> { pipeline: Option<Rc<P>>, bg: [Option<Rc<G>>; CACHED_SLOTS] }
+impl<P, G> Default for ComputePassCache<P, G> {
+    fn default() -> Self { Self { pipeline: None, bg: [const { None }; CACHED_SLOTS] } }
+}
+impl<P, G> ComputePassCache<P, G> {
+    #[inline] fn reset(&mut self) { *self = Self::default(); }
+    #[inline] fn same_pipeline(&self, p: &Rc<P>) -> bool { self.pipeline.as_ref().is_some_and(|c| Rc::ptr_eq(c, p)) }
+    #[inline] fn set_pipeline(&mut self, p: &Rc<P>) { self.pipeline = Some(Rc::clone(p)); }
+    #[inline] fn hit_bg(&self, slot: u32, g: Option<&Rc<G>>, dynamic: bool) -> bool { !dynamic && g.zip(self.bg.get(slot as usize).and_then(Option::as_ref)).is_some_and(|(a, b)| Rc::ptr_eq(a, b)) }
+    #[inline] fn set_bg(&mut self, slot: u32, g: Option<&Rc<G>>, dynamic: bool) { if let Some(e) = self.bg.get_mut(slot as usize) { *e = if dynamic { None } else { g.map(Rc::clone) }; } }
+}
+struct RenderPassCache<P, G, B> {
+    common: ComputePassCache<P, G>,
+    vb: [Option<(Rc<B>, u64, u64)>; CACHED_SLOTS],
+    ib: Option<(Rc<B>, IndexFormat, u64, u64)>,
+    scissor: Option<(u32, u32, u32, u32)>,
+}
+impl<P, G, B> Default for RenderPassCache<P, G, B> {
+    fn default() -> Self { Self { common: ComputePassCache::default(), vb: [const { None }; CACHED_SLOTS], ib: None, scissor: None } }
+}
+impl<P, G, B> RenderPassCache<P, G, B> {
+    #[inline] fn reset(&mut self) { *self = Self::default(); }
+    #[inline] fn same_vb(&self, s: u32, b: &Rc<B>, off: u64, len: u64) -> bool { self.vb.get(s as usize).and_then(Option::as_ref).is_some_and(|(c, o, l)| *o == off && *l == len && Rc::ptr_eq(c, b)) }
+    #[inline] fn set_vb(&mut self, s: u32, b: &Rc<B>, off: u64, len: u64) { if let Some(e) = self.vb.get_mut(s as usize) { *e = Some((Rc::clone(b), off, len)); } }
+    #[inline] fn same_ib(&self, b: &Rc<B>, fmt: IndexFormat, off: u64, len: u64) -> bool { self.ib.as_ref().is_some_and(|(c, f, o, l)| *f == fmt && *o == off && *l == len && Rc::ptr_eq(c, b)) }
+    #[inline] fn set_ib(&mut self, b: &Rc<B>, fmt: IndexFormat, off: u64, len: u64) { self.ib = Some((Rc::clone(b), fmt, off, len)); }
+}
+#[inline] fn retain_bind_group(id: NonZeroU64, retained: Option<&RetainedList>, bg: Option<&WebGpuBindGroup>) {
+    if let (Some(bg), Some(retained)) = (bg, retained) {
+        let buffers = bg.buffers();
+        if !buffers.is_empty() { retain_slice_stamped(id, retained, buffers); }
+    }
+}
+
 enum RawPass<'a> {
     Render(&'a GpuRenderPassEncoder),
     Compute(&'a GpuComputePassEncoder),
@@ -465,11 +504,12 @@ pub struct WebGpuRenderPass<'a> {
     has_index_buffer: bool,
     bound_bind_groups: u32,
     bound_vertex_buffers: u32,
+    cache: RenderPassCache<GpuRenderPipeline, GpuBindGroup, BufferInner>,
     _marker: PhantomData<&'a mut WebGpuCommandEncoder>,
 }
 
 impl fmt::Debug for WebGpuRenderPass<'_> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("WebGpuRenderPass").finish() } }
-impl Drop for WebGpuRenderPass<'_> { fn drop(&mut self) { if let Some(raw) = self.raw.take() { raw.end(); } } }
+impl Drop for WebGpuRenderPass<'_> { fn drop(&mut self) { if let Some(raw) = self.raw.take() { raw.end(); } self.cache.reset(); } }
 
 impl WebGpuRenderPass<'_> {
     #[inline] fn raw(&self) -> &GpuRenderPassEncoder {
@@ -495,6 +535,7 @@ impl WebGpuRenderPass<'_> {
     pub(crate) fn reset_bundle_state(&mut self) {
         self.has_pipeline = false;
         self.has_index_buffer = false;
+        self.cache.reset();
         let mut bgs = core::mem::take(&mut self.bound_bind_groups);
         let mut vbs = core::mem::take(&mut self.bound_vertex_buffers);
         let Some(raw) = self.raw.as_ref() else { return };
@@ -528,54 +569,47 @@ impl WebGpuRenderPass<'_> {
             has_index_buffer: self.has_index_buffer,
             bound_bind_groups: self.bound_bind_groups,
             bound_vertex_buffers: self.bound_vertex_buffers,
+            cache: core::mem::take(&mut self.cache),
             _marker: PhantomData,
         }
     }
 
     pub fn set_pipeline(&mut self, pipeline: &WebGpuRenderPipeline) {
+        if self.cache.common.same_pipeline(&pipeline.raw) { return; }
         self.has_pipeline = true;
         self.raw().set_pipeline(pipeline.raw());
+        self.cache.common.set_pipeline(&pipeline.raw);
     }
 
     pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b WebGpuBindGroup>>, offsets: &[DynamicOffset]) {
-        let bg_opt = bind_group.into();
-        if let (Some(bg), Some(retained)) = (bg_opt, self.retained.as_ref()) {
-            let buffers = bg.buffers();
-            if !buffers.is_empty() {
-                retain_slice_stamped(self.encoder_id, retained, buffers);
-            }
-        }
+        let (bg_opt, dynamic) = (bind_group.into(), !offsets.is_empty());
+        let raw_bg = bg_opt.map(|bg| &bg.raw);
+        if self.cache.common.hit_bg(index, raw_bg, dynamic) { return; }
+        retain_bind_group(self.encoder_id, self.retained.as_ref(), bg_opt);
         if index < 32 {
             let bit = 1u32 << index;
             if bg_opt.is_some() { self.bound_bind_groups |= bit; } else { self.bound_bind_groups &= !bit; }
         }
-        set_bind_group_raw(
-            RawPass::Render(self.raw()),
-            index,
-            bg_opt.map(WebGpuBindGroup::raw),
-            offsets,
-        );
+        set_bind_group_raw(RawPass::Render(self.raw()), index, bg_opt.map(WebGpuBindGroup::raw), offsets);
+        self.cache.common.set_bg(index, raw_bg, dynamic);
     }
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer_slice: WebGpuBufferSlice<'_>) {
-        if let Some(retained) = self.retained.as_ref() { retain_stamped(self.encoder_id, retained, buffer_slice.buffer()); }
+        let (buf, off, len) = (buffer_slice.buffer(), buffer_slice.offset(), buffer_slice.byte_len());
+        if self.cache.same_vb(slot, &buf.inner, off, len) { return; }
+        if let Some(retained) = self.retained.as_ref() { retain_stamped(self.encoder_id, retained, buf); }
         if slot < 32 { self.bound_vertex_buffers |= 1u32 << slot; }
-        self.raw().set_vertex_buffer(
-            slot, Some(buffer_slice.buffer().raw()), buffer_slice.offset() as f64, buffer_slice.byte_len() as f64,
-        );
+        self.raw().set_vertex_buffer(slot, Some(buf.raw()), off as f64, len as f64);
+        self.cache.set_vb(slot, &buf.inner, off, len);
     }
 
     pub fn set_index_buffer(&mut self, buffer_slice: WebGpuBufferSlice<'_>, index_format: IndexFormat) {
-        if let Some(retained) = self.retained.as_ref() { retain_stamped(self.encoder_id, retained, buffer_slice.buffer()); }
+        let (buf, off, len) = (buffer_slice.buffer(), buffer_slice.offset(), buffer_slice.byte_len());
+        if self.cache.same_ib(&buf.inner, index_format, off, len) { return; }
+        if let Some(retained) = self.retained.as_ref() { retain_stamped(self.encoder_id, retained, buf); }
         self.has_index_buffer = true;
-        with_atom(index_format_atom(index_format), |fmt| {
-            self.raw().set_index_buffer(
-                buffer_slice.buffer().raw(),
-                fmt,
-                buffer_slice.offset() as f64,
-                buffer_slice.byte_len() as f64,
-            );
-        });
+        with_atom(index_format_atom(index_format), |fmt| self.raw().set_index_buffer(buf.raw(), fmt, off as f64, len as f64));
+        self.cache.set_ib(&buf.inner, index_format, off, len);
     }
 
     pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
@@ -607,7 +641,11 @@ impl WebGpuRenderPass<'_> {
     pub fn set_viewport(&mut self, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) {
         self.raw().set_viewport(x, y, w, h, min_depth, max_depth);
     }
-    pub fn set_scissor_rect(&mut self, x: u32, y: u32, w: u32, h: u32) { self.raw().set_scissor_rect(x, y, w, h); }
+    pub fn set_scissor_rect(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        if self.cache.scissor == Some((x, y, w, h)) { return; }
+        self.raw().set_scissor_rect(x, y, w, h);
+        self.cache.scissor = Some((x, y, w, h));
+    }
     pub fn set_blend_constant(&mut self, color: Color) { self.raw().set_blend_constant(&build_color(color)); }
     pub fn set_stencil_reference(&mut self, reference: u32) { self.raw().set_stencil_reference(reference); }
     pub fn begin_occlusion_query(&mut self, query_index: u32) { self.raw().begin_occlusion_query(query_index); }
@@ -623,11 +661,12 @@ pub struct WebGpuComputePass<'a> {
     raw: Option<GpuComputePassEncoder>,
     encoder_id: NonZeroU64,
     retained: Option<RetainedList>,
+    cache: ComputePassCache<GpuComputePipeline, GpuBindGroup>,
     _marker: PhantomData<&'a mut WebGpuCommandEncoder>,
 }
 
 impl fmt::Debug for WebGpuComputePass<'_> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("WebGpuComputePass").finish() } }
-impl Drop for WebGpuComputePass<'_> { fn drop(&mut self) { if let Some(raw) = self.raw.take() { raw.end(); } } }
+impl Drop for WebGpuComputePass<'_> { fn drop(&mut self) { if let Some(raw) = self.raw.take() { raw.end(); } self.cache.reset(); } }
 
 impl WebGpuComputePass<'_> {
     #[inline] fn raw(&self) -> &GpuComputePassEncoder {
@@ -639,26 +678,24 @@ impl WebGpuComputePass<'_> {
             raw: self.raw.take(),
             encoder_id: self.encoder_id,
             retained: self.retained.take(),
+            cache: core::mem::take(&mut self.cache),
             _marker: PhantomData,
         }
     }
 
-    pub fn set_pipeline(&mut self, pipeline: &WebGpuComputePipeline) { self.raw().set_pipeline(pipeline.raw()); }
+    pub fn set_pipeline(&mut self, pipeline: &WebGpuComputePipeline) {
+        if self.cache.same_pipeline(&pipeline.raw) { return; }
+        self.raw().set_pipeline(pipeline.raw());
+        self.cache.set_pipeline(&pipeline.raw);
+    }
 
     pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b WebGpuBindGroup>>, offsets: &[DynamicOffset]) {
-        let bg_opt = bind_group.into();
-        if let (Some(bg), Some(retained)) = (bg_opt, self.retained.as_ref()) {
-            let buffers = bg.buffers();
-            if !buffers.is_empty() {
-                retain_slice_stamped(self.encoder_id, retained, buffers);
-            }
-        }
-        set_bind_group_raw(
-            RawPass::Compute(self.raw()),
-            index,
-            bg_opt.map(WebGpuBindGroup::raw),
-            offsets,
-        );
+        let (bg_opt, dynamic) = (bind_group.into(), !offsets.is_empty());
+        let raw_bg = bg_opt.map(|bg| &bg.raw);
+        if self.cache.hit_bg(index, raw_bg, dynamic) { return; }
+        retain_bind_group(self.encoder_id, self.retained.as_ref(), bg_opt);
+        set_bind_group_raw(RawPass::Compute(self.raw()), index, bg_opt.map(WebGpuBindGroup::raw), offsets);
+        self.cache.set_bg(index, raw_bg, dynamic);
     }
 
     /// Browser WebGPU does not support `Features::IMMEDIATES` (push constants).
@@ -757,4 +794,124 @@ fn build_depth_attachment(ds: &RenderPassDepthStencilAttachment<'_>) -> Object {
         set_bool(&obj, Atom::StencilReadOnly, true);
     }
     obj
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CACHED_SLOTS, ComputePassCache, IndexFormat, Rc, RenderPassCache};
+
+    fn bind_bg(cache: &mut ComputePassCache<u32, u32>, slot: u32, bg: Option<&Rc<u32>>, offsets: &[u32]) -> bool {
+        let dynamic = !offsets.is_empty();
+        if cache.hit_bg(slot, bg, dynamic) { return false; }
+        cache.set_bg(slot, bg, dynamic);
+        true
+    }
+
+    #[test]
+    fn compute_cache_dedups_pipeline_and_bind_groups_and_drops_refs() {
+        let (p1, p2) = (Rc::new(1u32), Rc::new(2u32));
+        let (g1, g2) = (Rc::new(10u32), Rc::new(20u32));
+        let mut c: ComputePassCache<u32, u32> = ComputePassCache::default();
+
+        assert!(!c.same_pipeline(&p1));
+        c.set_pipeline(&p1);
+        assert!(c.same_pipeline(&p1));
+        assert!(!c.same_pipeline(&p2));
+        assert_eq!(Rc::strong_count(&p1), 2);
+        c.set_pipeline(&p2);
+        assert_eq!(Rc::strong_count(&p1), 1);
+        assert_eq!(Rc::strong_count(&p2), 2);
+
+        // Bind group dedup, independent slots, dynamic-offset invalidation, and None clear.
+        assert!(bind_bg(&mut c, 0, Some(&g1), &[]));
+        assert!(!bind_bg(&mut c, 0, Some(&g1), &[]));
+        assert!(bind_bg(&mut c, 1, Some(&g1), &[]));
+        assert_eq!(Rc::strong_count(&g1), 3);
+
+        // Non-empty dynamic offsets (including [0]) always forward and invalidate that slot only.
+        assert!(bind_bg(&mut c, 0, Some(&g1), &[0]));
+        assert_eq!(Rc::strong_count(&g1), 2);
+        assert!(bind_bg(&mut c, 0, Some(&g1), &[]));
+        assert!(!bind_bg(&mut c, 1, Some(&g1), &[]));
+
+        // Switching bind group and clearing with None release prior Rc; None always forwards.
+        assert!(bind_bg(&mut c, 0, Some(&g2), &[]));
+        assert_eq!(Rc::strong_count(&g2), 2);
+        assert!(bind_bg(&mut c, 0, None, &[]));
+        assert_eq!(Rc::strong_count(&g2), 1);
+        assert!(bind_bg(&mut c, 0, None, &[]));
+
+        // Slots >= CACHED_SLOTS bypass cache without retaining or clobbering 0..CACHED_SLOTS.
+        for slot in [CACHED_SLOTS as u32, u32::MAX] {
+            assert!(bind_bg(&mut c, slot, Some(&g2), &[]));
+            assert!(!c.hit_bg(slot, Some(&g2), false));
+            assert_eq!(Rc::strong_count(&g2), 1);
+        }
+        assert!(!bind_bg(&mut c, 1, Some(&g1), &[]));
+
+        c.reset();
+        assert!(!c.same_pipeline(&p2));
+        assert!(!c.hit_bg(1, Some(&g1), false));
+        assert_eq!((Rc::strong_count(&p2), Rc::strong_count(&g1)), (1, 1));
+    }
+
+    #[test]
+    fn render_cache_dedups_vb_ib_scissor_transfers_and_resets() {
+        let (p, g) = (Rc::new(1u32), Rc::new(2u32));
+        let (b1, b2) = (Rc::new(100u32), Rc::new(200u32));
+        let mut c: RenderPassCache<u32, u32, u32> = RenderPassCache::default();
+
+        c.common.set_pipeline(&p);
+        c.common.set_bg(3, Some(&g), false);
+        assert!(c.common.hit_bg(3, Some(&g), false));
+
+        // Vertex buffer: exact (buffer, offset, len) match; slot >= 4 bypasses.
+        assert!(!c.same_vb(0, &b1, 0, 64));
+        c.set_vb(0, &b1, 0, 64);
+        assert!(c.same_vb(0, &b1, 0, 64));
+        assert!(!c.same_vb(0, &b1, 4, 64));
+        assert!(!c.same_vb(0, &b1, 0, 0));
+        assert!(!c.same_vb(0, &b2, 0, 64));
+        assert!(!c.same_vb(1, &b1, 0, 64));
+        c.set_vb(0, &b1, 0, 0);
+        assert!(c.same_vb(0, &b1, 0, 0));
+        c.set_vb(CACHED_SLOTS as u32, &b2, 0, 16);
+        c.set_vb(u32::MAX, &b2, 0, 16);
+        assert!(!c.same_vb(CACHED_SLOTS as u32, &b2, 0, 16));
+        assert_eq!(Rc::strong_count(&b2), 1);
+
+        // Index buffer: exact (buffer, format, offset, len) match.
+        assert!(!c.same_ib(&b1, IndexFormat::Uint16, 8, 32));
+        c.set_ib(&b1, IndexFormat::Uint16, 8, 32);
+        assert!(c.same_ib(&b1, IndexFormat::Uint16, 8, 32));
+        assert!(!c.same_ib(&b1, IndexFormat::Uint32, 8, 32));
+        assert!(!c.same_ib(&b1, IndexFormat::Uint16, 16, 32));
+        assert!(!c.same_ib(&b1, IndexFormat::Uint16, 8, 64));
+        assert!(!c.same_ib(&b2, IndexFormat::Uint16, 8, 32));
+        assert_eq!(Rc::strong_count(&b1), 3);
+
+        // Scissor starts None so the first set always forwards.
+        assert_eq!(c.scissor, None);
+        c.scissor = Some((1, 2, 3, 4));
+        assert_eq!(c.scissor, Some((1, 2, 3, 4)));
+        assert_ne!(c.scissor, Some((1, 2, 3, 5)));
+
+        // forget_lifetime moves via mem::take without bumping Rc counts.
+        let mut moved = core::mem::take(&mut c);
+        assert!(!c.common.same_pipeline(&p));
+        assert_eq!(c.scissor, None);
+        assert!(moved.common.same_pipeline(&p));
+        assert!(moved.same_vb(0, &b1, 0, 0));
+        assert!(moved.same_ib(&b1, IndexFormat::Uint16, 8, 32));
+        assert_eq!(moved.scissor, Some((1, 2, 3, 4)));
+        assert_eq!(Rc::strong_count(&b1), 3);
+
+        moved.reset();
+        assert_eq!(moved.scissor, None);
+        assert!(!moved.common.same_pipeline(&p));
+        assert!(!moved.common.hit_bg(3, Some(&g), false));
+        assert!(!moved.same_vb(0, &b1, 0, 0));
+        assert!(!moved.same_ib(&b1, IndexFormat::Uint16, 8, 32));
+        assert_eq!((Rc::strong_count(&p), Rc::strong_count(&g), Rc::strong_count(&b1)), (1, 1, 1));
+    }
 }
