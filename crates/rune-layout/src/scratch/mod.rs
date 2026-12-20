@@ -1,6 +1,8 @@
 //! Reusable stack-indexed scratch arenas for iterative layout passes.
 
+mod frames;
 mod helpers;
+pub(crate) use frames::{FlexFitMinState, FrameStacks};
 pub(crate) use helpers::*;
 
 use core::fmt;
@@ -13,7 +15,6 @@ use crate::geom::{Point, Rect, Size};
 use crate::length::Dimension;
 #[cfg(any(feature = "css-grid", test))]
 use crate::length::{CompactLength, GridPlacement, LengthPercentage, LengthPercentageAuto};
-use crate::solver::SolveFrame;
 #[cfg(any(feature = "block-layout", test))]
 use crate::solver::block::DeferredAlignChild;
 #[cfg(any(feature = "css-grid", test))]
@@ -262,12 +263,16 @@ impl GridItemState {
 
 /// Stack-indexed scratch arenas shared across iterative layout passes.
 pub(crate) struct SolverScratch {
-    pub(crate) work_stack: Vec<SolveFrame>,
+    pub(crate) frames: FrameStacks,
     pub(crate) hidden_stack: Vec<u32>,
     pub(crate) flex_items: Vec<FlexItem>,
     pub(crate) flex_lines: Vec<FlexLineRange>,
     pub(crate) flex_unfrozen: Vec<u32>,
     pub(crate) order_keys: Vec<(u64, u32)>,
+    /// Persistent memo for `subtree_height_monotonic` (`0 = unknown, 1 = monotonic, 2 = non-monotonic`),
+    /// invalidated on store mutations and cleared on clear/compaction/idle trim.
+    pub(crate) height_mono: Vec<u8>,
+    pub(crate) height_mono_stack: Vec<(u32, u32)>,
     #[cfg(any(feature = "css-grid", test))]
     pub(crate) grid_cols: Vec<GridTrackState>,
     #[cfg(any(feature = "css-grid", test))]
@@ -287,15 +292,17 @@ pub(crate) struct SolverScratch {
     pub(crate) oof_list: Vec<OofCandidate>,
     #[cfg(any(feature = "css-grid", test))]
     pub(crate) uniform_contribs: Vec<(u32, Rect<f32>)>,
+    #[cfg(any(feature = "css-grid", test))]
+    pub(crate) uniform_dirty_indices: Vec<u32>,
     #[cfg(any(feature = "block-layout", test))]
     pub(crate) block_deferred_align: Vec<DeferredAlignChild>,
     #[cfg(any(feature = "block-layout", test))]
     pub(crate) block_oof_indices: Vec<u32>,
-    peak_work: usize,
     peak_flex_items: usize,
     peak_flex_lines: usize,
     pub(crate) peak_flex_unfrozen: usize,
     pub(crate) peak_order_keys: usize,
+    pub(crate) peak_height_mono: usize,
     #[cfg(any(feature = "css-grid", test))]
     peak_grid_cols: usize,
     #[cfg(any(feature = "css-grid", test))]
@@ -332,7 +339,7 @@ impl Clone for SolverScratch {
 impl fmt::Debug for SolverScratch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut dbg = f.debug_struct("SolverScratch");
-        dbg.field("work_stack_cap", &self.work_stack.capacity())
+        dbg.field("work_stack_cap", &self.frames.work.capacity())
             .field("flex_items_cap", &self.flex_items.capacity())
             .field("flex_lines_cap", &self.flex_lines.capacity());
         #[cfg(any(feature = "css-grid", test))]
@@ -349,7 +356,7 @@ impl fmt::Debug for SolverScratch {
 }
 
 #[inline]
-fn shrink_scratch_vec<T>(vec: &mut Vec<T>, peak: &mut usize, active_floor: usize) {
+pub(super) fn shrink_scratch_vec<T>(vec: &mut Vec<T>, peak: &mut usize, active_floor: usize) {
     vec.clear();
     let keep = if *peak == 0 { 0 } else { peak.saturating_mul(2).max(active_floor) };
     if keep == 0 {
@@ -398,12 +405,14 @@ impl SolverScratch {
     #[inline]
     pub(crate) const fn new() -> Self {
         Self {
-            work_stack: Vec::new(),
+            frames: FrameStacks::new(),
             hidden_stack: Vec::new(),
             flex_items: Vec::new(),
             flex_lines: Vec::new(),
             flex_unfrozen: Vec::new(),
             order_keys: Vec::new(),
+            height_mono: Vec::new(),
+            height_mono_stack: Vec::new(),
             #[cfg(any(feature = "css-grid", test))]
             grid_cols: Vec::new(),
             #[cfg(any(feature = "css-grid", test))]
@@ -423,15 +432,17 @@ impl SolverScratch {
             oof_list: Vec::new(),
             #[cfg(any(feature = "css-grid", test))]
             uniform_contribs: Vec::new(),
+            #[cfg(any(feature = "css-grid", test))]
+            uniform_dirty_indices: Vec::new(),
             #[cfg(any(feature = "block-layout", test))]
             block_deferred_align: Vec::new(),
             #[cfg(any(feature = "block-layout", test))]
             block_oof_indices: Vec::new(),
-            peak_work: 0,
             peak_flex_items: 0,
             peak_flex_lines: 0,
             peak_flex_unfrozen: 0,
             peak_order_keys: 0,
+            peak_height_mono: 0,
             #[cfg(any(feature = "css-grid", test))]
             peak_grid_cols: 0,
             #[cfg(any(feature = "css-grid", test))]
@@ -454,12 +465,13 @@ impl SolverScratch {
 
     #[inline]
     pub(crate) fn clear_transient(&mut self) {
-        self.work_stack.clear();
+        self.frames.clear();
         self.hidden_stack.clear();
         self.flex_items.clear();
         self.flex_lines.clear();
         self.flex_unfrozen.clear();
         self.order_keys.clear();
+        self.height_mono_stack.clear();
         #[cfg(any(feature = "css-grid", test))]
         {
             self.grid_cols.clear();
@@ -471,6 +483,7 @@ impl SolverScratch {
             self.grid_baselines.clear();
             self.grid_frozen.clear();
             self.uniform_contribs.clear();
+            self.uniform_dirty_indices.clear();
         }
         self.oof_list.clear();
         #[cfg(any(feature = "block-layout", test))]
@@ -478,11 +491,6 @@ impl SolverScratch {
             self.block_deferred_align.clear();
             self.block_oof_indices.clear();
         }
-    }
-
-    #[cfg_attr(not(feature = "size-lean"), inline(always))]
-    pub(crate) fn note_work_peak(&mut self) {
-        self.peak_work = self.peak_work.max(self.work_stack.len());
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -530,7 +538,8 @@ impl SolverScratch {
             + self.grid_cursors.capacity() * size_of::<usize>()
             + self.grid_baselines.capacity() * size_of::<f32>()
             + self.grid_frozen.capacity() * size_of::<u8>()
-            + self.uniform_contribs.capacity() * size_of::<(u32, Rect<f32>)>();
+            + self.uniform_contribs.capacity() * size_of::<(u32, Rect<f32>)>()
+            + self.uniform_dirty_indices.capacity() * size_of::<u32>();
         #[cfg(not(any(feature = "css-grid", test)))]
         let grid_bytes = 0;
         #[cfg(any(feature = "block-layout", test))]
@@ -538,12 +547,14 @@ impl SolverScratch {
             + self.block_oof_indices.capacity() * size_of::<u32>();
         #[cfg(not(any(feature = "block-layout", test)))]
         let block_bytes = 0;
-        self.work_stack.capacity() * size_of::<SolveFrame>()
+        self.frames.heap_bytes()
             + self.hidden_stack.capacity() * size_of::<u32>()
             + self.flex_items.capacity() * size_of::<FlexItem>()
             + self.flex_lines.capacity() * size_of::<FlexLineRange>()
             + self.flex_unfrozen.capacity() * size_of::<u32>()
             + self.order_keys.capacity() * size_of::<(u64, u32)>()
+            + self.height_mono.capacity() * size_of::<u8>()
+            + self.height_mono_stack.capacity() * size_of::<(u32, u32)>()
             + grid_bytes
             + self.oof_list.capacity() * size_of::<OofCandidate>()
             + block_bytes
@@ -560,7 +571,7 @@ impl SolverScratch {
         if idle_rest {
             *self = Self::new();
         } else {
-            shrink_scratch_vec(&mut self.work_stack, &mut self.peak_work, 32);
+            self.frames.trim();
             self.hidden_stack.clear();
             if self.hidden_stack.capacity() > 64 {
                 self.hidden_stack.shrink_to(64);
@@ -569,6 +580,18 @@ impl SolverScratch {
             shrink_scratch_vec(&mut self.flex_lines, &mut self.peak_flex_lines, 16);
             shrink_scratch_vec(&mut self.flex_unfrozen, &mut self.peak_flex_unfrozen, 32);
             shrink_scratch_vec(&mut self.order_keys, &mut self.peak_order_keys, 16);
+            if self.height_mono.is_empty() {
+                shrink_scratch_vec(&mut self.height_mono, &mut self.peak_height_mono, 64);
+            } else {
+                let keep = self.height_mono.len().saturating_mul(2).max(64);
+                if self.height_mono.capacity() > keep {
+                    self.height_mono.shrink_to(keep);
+                }
+            }
+            self.height_mono_stack.clear();
+            if self.height_mono_stack.capacity() > 64 {
+                self.height_mono_stack.shrink_to(64);
+            }
             #[cfg(any(feature = "css-grid", test))]
             {
                 shrink_scratch_vec(&mut self.grid_cols, &mut self.peak_grid_cols, 32);
@@ -588,6 +611,10 @@ impl SolverScratch {
                 self.uniform_contribs.clear();
                 if self.uniform_contribs.capacity() > 64 {
                     self.uniform_contribs.shrink_to(64);
+                }
+                self.uniform_dirty_indices.clear();
+                if self.uniform_dirty_indices.capacity() > 64 {
+                    self.uniform_dirty_indices.shrink_to(64);
                 }
             }
             shrink_scratch_vec(&mut self.oof_list, &mut self.peak_oof, 16);
