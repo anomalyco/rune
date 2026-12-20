@@ -141,7 +141,7 @@ impl RuntimeCore {
             primary_pointer: self.host.primary_pointer,
             primary_pointer_read: false,
             edr_headroom_read: false,
-            shader_status_reads: Vec::new(),
+            shader_status_reads: Vec::new(), shader_reads_epoch: std::cell::Cell::new(None),
             network_status_read: false,
             shortcuts_inhibit_status_read: false,
             blur_allowed_read: false,

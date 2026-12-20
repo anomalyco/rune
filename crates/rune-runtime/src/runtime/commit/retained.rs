@@ -73,7 +73,7 @@ impl Measurement<'_> {
     /// bounds, focus/IME, window settings, parent presence, or subtree eligibility fail.
     #[inline]
     #[doc(hidden)] pub fn splice_retained(
-        self,
+        mut self,
         text: &mut TextSystem,
         tx: &Tx,
         prev_above_fit: &[(usize, CompactStyle)],
@@ -81,7 +81,7 @@ impl Measurement<'_> {
         allow_in_place: bool,
     ) -> SpliceOutcome {
         if !retained_region_active() {
-            return SpliceOutcome::Fallback;
+            self.recycle_all_scratch(); return SpliceOutcome::Fallback;
         }
         self.splice_retained_cold(text, tx, prev_above_fit, ingress_order, allow_in_place)
     }
@@ -115,8 +115,7 @@ impl Measurement<'_> {
         if let Some(cp) = self.splice_undo.take() {
             cp.rollback_measurement(self);
         }
-        self.recycle_all_scratch(); self.retained.note_fallback(reason);
-        SpliceOutcome::Fallback
+        self.splice_fallback(reason)
     }
 
     #[cold]
@@ -130,12 +129,10 @@ impl Measurement<'_> {
         allow_in_place: bool,
     ) -> SpliceOutcome {
         if ingress_order.is_empty() {
-            return SpliceOutcome::Fallback;
+            self.recycle_all_scratch(); return SpliceOutcome::Fallback;
         }
         if self.retained.has_redacted {
-            self.retained
-                .note_fallback(RetainedFallbackReason::UnsupportedSubtree);
-            return SpliceOutcome::Fallback;
+            return self.splice_fallback(RetainedFallbackReason::UnsupportedSubtree);
         }
         let has_global_fit = self.retained.has_non_reusable_global || !prev_above_fit.is_empty();
 
@@ -149,10 +146,7 @@ impl Measurement<'_> {
                     dirty_ids.insert(region_id);
                     plans.push(plan);
                 }
-                Err(reason) => {
-                    self.retained.note_fallback(reason);
-                    return SpliceOutcome::Fallback;
-                }
+                Err(reason) => return self.splice_fallback(reason),
             }
         }
         if has_global_fit
@@ -166,9 +160,7 @@ impl Measurement<'_> {
                         .all(|p| is_independent_subtree_container(layout, old_nodes, p.old_idx))
             }
         {
-            self.retained
-                .note_fallback(RetainedFallbackReason::UnsupportedSubtree);
-            return SpliceOutcome::Fallback;
+            return self.splice_fallback(RetainedFallbackReason::UnsupportedSubtree);
         }
 
         let capture_loc = self.panic.enabled() && self.panic.capture_location();
@@ -319,9 +311,7 @@ impl Measurement<'_> {
                 drop((memo_guard, view_time));
                 let el_ctx = active_plan_idx.get().and_then(|idx| plans.get(idx)).map(|p| p.path.as_str().to_owned());
                 self.note_remount_panic(emptied.take().expect("panic recovery emptied cache"), el_ctx.as_deref(), payload); boundaries.finish(self.panic);
-                self.retained
-                    .note_fallback(RetainedFallbackReason::BuilderPanicked);
-                return SpliceOutcome::Fallback;
+                return self.splice_fallback(RetainedFallbackReason::BuilderPanicked);
             }
         } else {
             run_builders();
@@ -330,8 +320,7 @@ impl Measurement<'_> {
             let (memo, _) = memo_guard.finish(); boundaries.finish(self.panic);
             drop(view_time);
             self.restore_memo(memo);
-            self.retained.note_fallback(reason);
-            return SpliceOutcome::Fallback;
+            return self.splice_fallback(reason);
         }
 
         // Builders ran in deterministic ingress order above; now sort plans by tree pre-order for
@@ -370,9 +359,7 @@ impl Measurement<'_> {
                             cp.rollback_measurement(&mut self);
                         }
                         self.note_remount_panic(emptied.take().expect("panic recovery emptied cache"), None, payload); boundaries.finish(self.panic);
-                        self.retained
-                            .note_fallback(RetainedFallbackReason::BuilderPanicked);
-                        return SpliceOutcome::Fallback;
+                        return self.splice_fallback(RetainedFallbackReason::BuilderPanicked);
                     }
                 }
             } else {
@@ -385,8 +372,7 @@ impl Measurement<'_> {
                 if let Some(cp) = self.splice_undo.take() {
                     cp.rollback_measurement(&mut self);
                 }
-                self.retained.note_fallback(reason);
-                return SpliceOutcome::Fallback;
+                return self.splice_fallback(reason);
             }
         }
 
@@ -430,8 +416,7 @@ impl Measurement<'_> {
                     if let Some(cp) = self.splice_undo.take() {
                         cp.rollback_measurement(&mut self);
                     }
-                    self.retained.note_fallback(reason);
-                    return SpliceOutcome::Fallback;
+                    return self.splice_fallback(reason);
                 }
             }
         } else {
@@ -892,7 +877,7 @@ impl Measurement<'_> {
             window_focused_read: None,
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
-            shader_status_reads: Some(self.shader_status_reads),
+            shader_status_reads: Some(self.shader_status_reads), shader_reads_epoch: self.shader_reads_epoch.get(),
             network_status_read: Some(self.network_status_read),
             shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read),
             blur_allowed_read: None,

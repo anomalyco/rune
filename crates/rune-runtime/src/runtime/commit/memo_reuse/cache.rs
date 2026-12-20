@@ -72,6 +72,7 @@ struct InPlaceMemoIndex {
     #[doc(hidden)] pub retained_origins_scratch: Vec<[f32; 2]>,
     #[doc(hidden)] pub windowed_scratch: HashMap<String, crate::runtime::commit::measure::Window>,
     #[doc(hidden)] pub kept_lists_scratch: Vec<(String, Vec<bool>)>,
+    pub(in crate::runtime::commit) host_shader_reads_epoch: Option<crate::runtime::commit::measure::scratch::ScratchEpoch>,
     #[doc(hidden)] pub path_scratch: String,
     pub(crate) defer_patch_undo: Vec<crate::runtime::commit::flatten::plain_reuse::DeferredTextUndo>,
     #[doc(hidden)] pub defer_patch_gen: u64,
@@ -121,6 +122,7 @@ impl Default for MemoReuseCache {
             retained_origins_scratch: Vec::new(),
             windowed_scratch: HashMap::default(),
             kept_lists_scratch: Vec::new(),
+            host_shader_reads_epoch: None,
             path_scratch: String::new(),
             defer_patch_undo: Vec::new(),
             defer_patch_gen: 0,
@@ -166,7 +168,17 @@ impl MemoReuseCache {
         windowed.clear();
         let mut kept_lists = std::mem::take(&mut self.kept_lists_scratch);
         kept_lists.clear();
+        self.sync_tables_gauge();
         (origins, overrides, windowed, kept_lists)
+    }
+
+    /// Checks out a cleared in-place retained-origins staging buffer and updates `tables_gauge`.
+    #[inline]
+    pub(crate) fn take_retained_origins_scratch(&mut self) -> Vec<[f32; 2]> {
+        let mut origins = std::mem::take(&mut self.retained_origins_scratch);
+        origins.clear();
+        self.sync_tables_gauge();
+        origins
     }
 
     /// Returns displaced `root_origins` / `local_overrides` buffers for reuse on the next commit.
@@ -244,6 +256,7 @@ impl MemoReuseCache {
         self.retained_origins_scratch = Vec::new();
         self.windowed_scratch = HashMap::default();
         self.kept_lists_scratch = Vec::new();
+        self.host_shader_reads_epoch = None;
         self.path_scratch = String::new();
         if crate::runtime::commit::flatten::plain_reuse::commit_deferred_text_patches(&mut self.defer_patch_undo) {
             self.defer_patch_gen = self.defer_patch_gen.wrapping_add(1);
@@ -715,3 +728,7 @@ impl MemoReuseCache {
         self.sync_tables_gauge();
     }
 }
+
+#[cfg(test)]
+#[path = "cache_tests.rs"]
+mod cache_tests;

@@ -863,8 +863,8 @@ impl Measurement<'_> {
             self.next_overrides.clone_from(self.prev_overrides);
             for old in &scratch[1..] { if old.geom_flags.has_local_override() { self.next_overrides.remove(&old.id); } }
         }
-        let mut old_interior_origins = std::mem::take(&mut self.memo_reuse.retained_origins_scratch);
-        old_interior_origins.clear(); old_interior_origins.extend_from_slice(&self.prev_origins[start..end]);
+        let mut old_interior_origins = self.memo_reuse.take_retained_origins_scratch();
+        old_interior_origins.extend_from_slice(&self.prev_origins[start..end]);
         place_spliced_subtree(taffy, self.nodes, &mut self.next_overrides, self.prev_origins, container_idx, end);
         let bumped_reused_epoch = layout_in_place_interior_text(
             taffy,

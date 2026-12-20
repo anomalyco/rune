@@ -429,29 +429,23 @@ fn trim_shader_reads_scratch() {
     trim_slot(&SHADER_READS_SCRATCH);
 }
 
-/// Takes a cleared `Vec<u64>` from TLS for `CxCore::shader_status_reads`.
-#[inline]
-pub(super) fn take_shader_status_reads() -> Vec<u64> {
-    let mut guard = take_slot(
-        &SHADER_READS_SCRATCH,
-        rest_shader_reads_scratch,
-        trim_shader_reads_scratch,
-    );
-    std::mem::take(&mut *guard)
+/// Opaque `(rest, trim)` generation token captured when a `shader_status_reads` buffer is
+/// checked out or cloned, so [`recycle_shader_status_reads`] honors intervening rest and trim
+/// hooks identically to [`ScratchGuard::drop`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScratchEpoch {
+    rest: u64,
+    trim: u64,
 }
 
-/// Returns a displaced `shader_status_reads` buffer to TLS after clearing and capping it.
+/// Returns the current `(rest, trim)` epoch for `SHADER_READS_SCRATCH`, registering its rest and
+/// trim hooks on first access so subsequent hooks advance the epoch.
 #[inline]
-pub(crate) fn recycle_shader_status_reads(mut reads: Vec<u64>) {
-    reads.clear();
-    if reads.capacity() == 0 {
-        return;
-    }
-    reads.cap();
-    let need_register = SHADER_READS_SCRATCH
+pub(crate) fn shader_status_reads_epoch() -> Option<ScratchEpoch> {
+    let (epoch, need_register) = SHADER_READS_SCRATCH
         .try_with(|cell| {
             let Ok(mut slot) = cell.try_borrow_mut() else {
-                return false;
+                return (None, false);
             };
             let reg = if slot.registered {
                 false
@@ -459,18 +453,45 @@ pub(crate) fn recycle_shader_status_reads(mut reads: Vec<u64>) {
                 slot.registered = true;
                 true
             };
-            let cur = slot.buf.as_ref().map_or(0, Vec::capacity);
-            if reads.capacity() > cur {
-                slot.buf = Some(reads);
-                slot.sync_gauge();
-            }
-            reg
+            (Some(ScratchEpoch { rest: slot.rest_gen, trim: slot.trim_gen }), reg)
         })
-        .unwrap_or(false);
+        .unwrap_or((None, false));
     if need_register {
         register_thread_rest_hook(rest_shader_reads_scratch);
         register_thread_trim_hook(trim_shader_reads_scratch);
     }
+    epoch
+}
+
+/// Takes a cleared `Vec<u64>` and its checkout epoch from TLS for `CxCore::shader_status_reads`.
+#[inline]
+pub(super) fn take_shader_status_reads() -> (Vec<u64>, Option<ScratchEpoch>) {
+    let mut guard = take_slot(
+        &SHADER_READS_SCRATCH,
+        rest_shader_reads_scratch,
+        trim_shader_reads_scratch,
+    );
+    let registered = SHADER_READS_SCRATCH
+        .try_with(|cell| cell.try_borrow().is_ok_and(|s| s.registered))
+        .unwrap_or(false);
+    let epoch = registered.then_some(ScratchEpoch { rest: guard.rest_gen, trim: guard.trim_gen });
+    (std::mem::take(&mut guard.buf), epoch)
+}
+
+/// Returns a `shader_status_reads` buffer to TLS if `epoch`'s rest generation still matches,
+/// shrinking to `SHADER_READS_TRIM` when the trim generation advanced or capping to
+/// `SHADER_READS_CAP` otherwise.
+#[inline]
+pub(crate) fn recycle_shader_status_reads(reads: Vec<u64>, epoch: ScratchEpoch) {
+    if reads.capacity() == 0 {
+        return;
+    }
+    drop(ScratchGuard {
+        buf: reads,
+        rest_gen: epoch.rest,
+        trim_gen: epoch.trim,
+        pool: &SHADER_READS_SCRATCH,
+    });
 }
 
 #[cfg(test)]

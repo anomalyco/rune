@@ -195,6 +195,7 @@ use super::*;
     #[doc(hidden)] pub primary_pointer_read: bool,
     #[doc(hidden)] pub edr_headroom_read: bool,
     #[doc(hidden)] pub shader_status_reads: Vec<u64>,
+    pub(super) shader_reads_epoch: std::cell::Cell<Option<measure::scratch::ScratchEpoch>>,
     #[doc(hidden)] pub network_status_read: bool,
     #[doc(hidden)] pub shortcuts_inhibit_status_read: bool,
     #[doc(hidden)] pub blur_allowed_read: bool,
@@ -297,6 +298,17 @@ impl Measurement<'_> {
         );
     }
 
+    /// Returns `shader_status_reads` using its recorded checkout epoch and clears the epoch.
+    #[inline]
+    pub(crate) fn recycle_shader_reads_scratch(&mut self) {
+        if let Some(ep) = self.shader_reads_epoch.take() {
+            measure::scratch::recycle_shader_status_reads(
+                std::mem::take(&mut self.shader_status_reads),
+                ep,
+            );
+        }
+    }
+
     /// Returns all per-measurement scratch buffers before returning from an aborted pass.
     #[inline]
     pub(crate) fn recycle_all_scratch(&mut self) {
@@ -306,6 +318,7 @@ impl Measurement<'_> {
             false,
         );
         self.recycle_windowed_scratch();
+        self.recycle_shader_reads_scratch();
     }
 }
 
@@ -358,8 +371,8 @@ impl CommitState {
             *spare_nodes = measured.nodes;
         }
         self.memo_reuse.recycle_geom_scratch(measured.root_origins, measured.local_overrides, false);
-        if let Some(reads) = measured.shader_status_reads {
-            measure::scratch::recycle_shader_status_reads(reads);
+        if let (Some(reads), Some(ep)) = (measured.shader_status_reads, measured.shader_reads_epoch) {
+            measure::scratch::recycle_shader_status_reads(reads, ep);
         }
         if let Some(mut pending) = measured.memo_flattened {
             pending.clear();

@@ -428,9 +428,7 @@ impl Measurement<'_> {
         }
         drop(plan_scratch);
         if plans.is_empty() && !had_eligible {
-            self.virtual_items.clear_staged();
-            self.recycle_all_scratch();
-            return RemountOutcome::Fallback;
+            return self.remount_fallback(RemountOutcome::Fallback);
         }
         rune_core::sort::small_sort_unstable_by(&mut plans, |a, b| a.old_idx() < b.old_idx());
 
@@ -454,14 +452,12 @@ impl Measurement<'_> {
                     break;
                 }
                 if !row_stays(child_idx) {
-                    self.virtual_items.clear_staged();
-                    return RemountOutcome::Fallback;
+                    return self.remount_fallback(RemountOutcome::Fallback);
                 }
             }
             for &child_idx in &skipped.indices {
                 if outer.old_list_idx < child_idx && child_idx < outer.list_subtree_end && !row_stays(child_idx) {
-                    self.virtual_items.clear_staged();
-                    return RemountOutcome::Fallback;
+                    return self.remount_fallback(RemountOutcome::Fallback);
                 }
             }
         }
@@ -498,8 +494,7 @@ impl Measurement<'_> {
                                 && plan.can_reuse_row(self.nodes, self.layout, key, row_i)
                         });
                         if !stays && range_has_portal(rs, re) {
-                            self.virtual_items.clear_staged();
-                            return RemountOutcome::Fallback;
+                            return self.remount_fallback(RemountOutcome::Fallback);
                         }
                     }
                 }
@@ -508,8 +503,7 @@ impl Measurement<'_> {
                         let stays = plan.next_mounted.contains(key)
                             && emit::can_reuse_item(self.nodes, self.layout, plan, key);
                         if !stays && range_has_portal(is, ie) {
-                            self.virtual_items.clear_staged();
-                            return RemountOutcome::Fallback;
+                            return self.remount_fallback(RemountOutcome::Fallback);
                         }
                     }
                 }
@@ -566,11 +560,10 @@ impl Measurement<'_> {
                 });
                 if !all_stay {
                     let blocked_path = plan_path.to_owned();
-                    self.virtual_items.clear_staged();
-                    return RemountOutcome::FallbackBlocked(
+                    return self.remount_fallback(RemountOutcome::FallbackBlocked(
                         blocked_path,
                         eligibility::RemountBlocker::ContainsRetained,
-                    );
+                    ));
                 }
             }
         }
@@ -678,6 +671,15 @@ fn take_remount_plan_scratch() -> ScratchGuard<RemountPlanScratch> {
 #[inline]
 pub(super) fn take_remount_apply_scratch() -> ScratchGuard<RemountApplyScratch> {
     take_slot(&REMOUNT_APPLY_SCRATCH, rest_remount_apply_scratch, trim_remount_apply_scratch)
+}
+
+impl Measurement<'_> {
+    #[inline]
+    pub(super) fn remount_fallback(&mut self, outcome: RemountOutcome) -> RemountOutcome {
+        self.virtual_items.clear_staged();
+        self.recycle_all_scratch();
+        outcome
+    }
 }
 
 #[cfg(any(test, feature = "test-helpers"))]

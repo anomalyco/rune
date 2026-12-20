@@ -80,6 +80,18 @@ pub(super) fn take_retained_splice_scratch() -> ScratchGuard<RetainedSpliceScrat
     take_slot(&RETAINED_SPLICE_SCRATCH, rest_retained_splice_scratch, trim_retained_splice_scratch)
 }
 
+impl Measurement<'_> {
+    #[inline]
+    pub(super) fn splice_fallback(
+        &mut self,
+        reason: crate::memo::retained::RetainedFallbackReason,
+    ) -> super::SpliceOutcome {
+        self.retained.note_fallback(reason);
+        self.recycle_all_scratch();
+        super::SpliceOutcome::Fallback
+    }
+}
+
 #[inline]
 fn has_return_to(n: &Node) -> bool {
     n.cold

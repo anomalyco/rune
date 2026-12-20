@@ -281,7 +281,7 @@ impl Measurement<'_> {
             window_focused_read: Some(self.window_focused_read),
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
-            shader_status_reads: Some(self.shader_status_reads),
+            shader_status_reads: Some(self.shader_status_reads), shader_reads_epoch: self.shader_reads_epoch.get(),
             network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read), blur_allowed_read: Some(self.blur_allowed_read), system_screen_reader_read: Some(self.system_screen_reader_read),
             clock_generation_read: Some(self.clock_generation_read), keyboard_inset_read: Some(self.keyboard_inset_read),
             view_wall_wake: Some(self.view_wall_wake),
@@ -508,24 +508,21 @@ impl Measurement<'_> {
                 drop((memo, view_time));
                 let el_ctx = active_plan_idx.get().and_then(|idx| plans.get(idx)).map(|p| p.path().to_owned());
                 self.note_remount_panic(emptied, el_ctx.as_deref(), payload); boundaries.finish(self.panic);
-                return RemountOutcome::Fallback;
+                return self.remount_fallback(RemountOutcome::Fallback);
             }
         } else { build_rows(); }
         let (memo, replayed) = memo.finish(); boundaries.finish(self.panic);
         drop(view_time);
         self.restore_memo(memo);
         if let Some(path) = retained_blocker {
-            self.virtual_items.clear_staged();
-            return RemountOutcome::FallbackBlocked(path, eligibility::RemountBlocker::ContainsRetained);
+            return self.remount_fallback(RemountOutcome::FallbackBlocked(path, eligibility::RemountBlocker::ContainsRetained));
         }
         if replayed.retained_seen {
             let path = plans.first().map(|p| p.path().to_owned()).unwrap_or_default();
-            self.virtual_items.clear_staged();
-            return RemountOutcome::FallbackBlocked(path, eligibility::RemountBlocker::ContainsRetained);
+            return self.remount_fallback(RemountOutcome::FallbackBlocked(path, eligibility::RemountBlocker::ContainsRetained));
         }
         if nested_virtual {
-            self.virtual_items.clear_staged();
-            return RemountOutcome::Fallback;
+            return self.remount_fallback(RemountOutcome::Fallback);
         }
         self.caret_read |= replayed.caret;
         self.window_size_read = self.window_size_read.merge(replayed.window_size);
@@ -765,7 +762,7 @@ impl Measurement<'_> {
             window_focused_read: Some(self.window_focused_read),
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
-            shader_status_reads: Some(self.shader_status_reads),
+            shader_status_reads: Some(self.shader_status_reads), shader_reads_epoch: self.shader_reads_epoch.get(),
             network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read), blur_allowed_read: Some(self.blur_allowed_read), system_screen_reader_read: Some(self.system_screen_reader_read),
             clock_generation_read: Some(self.clock_generation_read), keyboard_inset_read: Some(self.keyboard_inset_read),
             view_wall_wake: Some(self.view_wall_wake),

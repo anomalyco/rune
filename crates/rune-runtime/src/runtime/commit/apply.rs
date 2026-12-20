@@ -35,7 +35,7 @@ impl RuntimeCore {
             self.scroll.clear_scoped_anchor_skips();
         }
         let _apply_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Apply);
-        let Measured { kind, layout: taffy, mut nodes, root_origins: mut next_origins, local_overrides: next_overrides, reduced_motion, time_scale, defaults, titlebar, caret_read, window_size_read, wm_state_read, window_focused_read, primary_pointer_read, edr_headroom_read, shader_status_reads, network_status_read, shortcuts_inhibit_status_read, blur_allowed_read, system_screen_reader_read, clock_generation_read, keyboard_inset_read, view_wall_wake, app_drag_read, memo_flattened, memo_reused, above_fit_styles, root_authored_height, carried_non_reused, retained_rebuilt, retained_region_reads, eager_scroll_culls, in_place_retained, #[cfg(debug_assertions)] retained_snapshots, .. } = measured;
+        let Measured { kind, layout: taffy, mut nodes, root_origins: mut next_origins, local_overrides: next_overrides, reduced_motion, time_scale, defaults, titlebar, caret_read, window_size_read, wm_state_read, window_focused_read, primary_pointer_read, edr_headroom_read, shader_status_reads, shader_reads_epoch, network_status_read, shortcuts_inhibit_status_read, blur_allowed_read, system_screen_reader_read, clock_generation_read, keyboard_inset_read, view_wall_wake, app_drag_read, memo_flattened, memo_reused, above_fit_styles, root_authored_height, carried_non_reused, retained_rebuilt, retained_region_reads, eager_scroll_culls, in_place_retained, #[cfg(debug_assertions)] retained_snapshots, .. } = measured;
         let old_present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let prev_nodes_gen_before = self.tree.nodes_gen();
         let prev_nodes_len = self.tree.nodes.len();
@@ -66,7 +66,7 @@ impl RuntimeCore {
         if let Some(read) = window_focused_read { self.host.window_focused_read = read; }
         if let Some(read) = primary_pointer_read { self.host.primary_pointer_read = read; }
         if let Some(read) = edr_headroom_read { self.host.edr_headroom_read = read; }
-        if let Some(reads) = shader_status_reads { measure::scratch::recycle_shader_status_reads(std::mem::replace(&mut self.host.shader_status_reads, reads)); }
+        if let Some(reads) = shader_status_reads { let prev_ep = std::mem::replace(&mut self.commit.memo_reuse.host_shader_reads_epoch, shader_reads_epoch); let prev = std::mem::replace(&mut self.host.shader_status_reads, reads); if let Some(ep) = prev_ep { measure::scratch::recycle_shader_status_reads(prev, ep); } }
         if let Some(read) = network_status_read { self.host.network_status_read = read; }
         if let Some(read) = shortcuts_inhibit_status_read { self.host.shortcuts_inhibit_status_read = read; }
         if let Some(read) = blur_allowed_read { self.host.blur_allowed_read = read; } if let Some(read) = system_screen_reader_read { self.host.system_screen_reader_read = read; }

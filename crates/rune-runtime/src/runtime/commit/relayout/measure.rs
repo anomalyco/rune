@@ -159,7 +159,7 @@ impl Measurement<'_> {
             window_focused_read: None,
             primary_pointer_read: None,
             edr_headroom_read: None,
-            shader_status_reads: None,
+            shader_status_reads: None, shader_reads_epoch: None,
             network_status_read: None, shortcuts_inhibit_status_read: None, blur_allowed_read: None, system_screen_reader_read: None,
             clock_generation_read: None, keyboard_inset_read: None,
             view_wall_wake: None,

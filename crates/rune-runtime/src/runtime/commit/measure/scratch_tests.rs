@@ -7,8 +7,9 @@ use rune_core::rest_hooks::{run_thread_rest_hooks, run_thread_trim_hooks};
 
 use super::{
     KB_INSET_POOL, KB_INSET_POOL_CAP, KB_INSET_TRIM_KEEP, SHADER_READS_CAP, SHADER_READS_SCRATCH,
-    ScratchBuf, ScratchSlot, acquire_keyboard_inset_read, recycle_shader_status_reads, rest_slot,
-    take_shader_status_reads, take_slot, trim_slot, vec_cap_bytes,
+    SHADER_READS_TRIM, ScratchBuf, ScratchSlot, acquire_keyboard_inset_read,
+    recycle_shader_status_reads, rest_slot, shader_status_reads_epoch, take_shader_status_reads,
+    take_slot, trim_slot, vec_cap_bytes,
 };
 
 fn run_isolated(f: impl FnOnce() + Send + 'static) {
@@ -180,20 +181,27 @@ fn scratch_slot_reuses_caps_handles_reentrancy_unwind_and_hooks() {
     });
 }
 
+fn shader_slot_cap() -> usize {
+    SHADER_READS_SCRATCH.with(|c| c.borrow().buf.as_ref().map_or(0, Vec::capacity))
+}
+
 #[test]
 fn shader_status_reads_roundtrip_caps_and_rests() {
     run_isolated(|| {
-        recycle_shader_status_reads(Vec::new());
-        SHADER_READS_SCRATCH.with(|c| assert!(c.borrow().buf.is_none()));
+        let (empty, epoch) = take_shader_status_reads();
+        let epoch = epoch.expect("checkout epoch on live thread");
+        recycle_shader_status_reads(empty, epoch);
+        assert_eq!(shader_slot_cap(), 0);
 
         let mut v = Vec::with_capacity(SHADER_READS_CAP * 2);
         v.extend(1..=10);
-        recycle_shader_status_reads(v);
+        recycle_shader_status_reads(v, epoch);
 
-        let reused = take_shader_status_reads();
+        let (reused, epoch2) = take_shader_status_reads();
+        let epoch2 = epoch2.expect("checkout epoch on live thread");
         assert!(reused.is_empty());
         assert!(reused.capacity() > 0 && reused.capacity() <= SHADER_READS_CAP);
-        recycle_shader_status_reads(reused);
+        recycle_shader_status_reads(reused, epoch2);
 
         run_thread_rest_hooks();
         SHADER_READS_SCRATCH.with(|c| {
@@ -201,5 +209,52 @@ fn shader_status_reads_roundtrip_caps_and_rests() {
             assert!(slot.buf.is_none());
             assert_eq!(slot.lease.bytes(), 0);
         });
+    });
+}
+
+#[test]
+fn shader_status_reads_drops_when_rested_during_checkout() {
+    run_isolated(|| {
+        let (mut v, epoch) = take_shader_status_reads();
+        let epoch = epoch.expect("checkout epoch on live thread");
+        v.reserve(SHADER_READS_CAP);
+        v.push(42);
+        run_thread_rest_hooks();
+        recycle_shader_status_reads(v, epoch);
+        SHADER_READS_SCRATCH.with(|c| {
+            let slot = c.borrow();
+            assert!(slot.buf.is_none(), "rest-stale shader_status_reads must be dropped");
+            assert_eq!(slot.lease.bytes(), 0);
+        });
+    });
+}
+
+#[test]
+fn shader_status_reads_shrinks_when_trimmed_during_checkout() {
+    run_isolated(|| {
+        let (mut v, epoch) = take_shader_status_reads();
+        let epoch = epoch.expect("checkout epoch on live thread");
+        v.reserve(SHADER_READS_CAP * 2);
+        v.push(7);
+        run_thread_trim_hooks();
+        recycle_shader_status_reads(v, epoch);
+        let cap = shader_slot_cap();
+        assert!(
+            cap > 0 && cap <= SHADER_READS_TRIM,
+            "trim-stale shader_status_reads must shrink to warm floor (got {cap})",
+        );
+        run_thread_rest_hooks();
+        assert_eq!(shader_slot_cap(), 0);
+    });
+}
+
+#[test]
+fn shader_status_reads_epoch_registers_hooks_before_first_take() {
+    run_isolated(|| {
+        let epoch = shader_status_reads_epoch().expect("epoch on live thread");
+        let v = Vec::with_capacity(SHADER_READS_CAP);
+        run_thread_rest_hooks();
+        recycle_shader_status_reads(v, epoch);
+        assert_eq!(shader_slot_cap(), 0);
     });
 }
