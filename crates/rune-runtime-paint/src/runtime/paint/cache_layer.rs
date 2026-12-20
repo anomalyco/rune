@@ -259,6 +259,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             });
             let menu_held = self.menu_held_input();
             let store = self.scene.store();
+            let flying_set = FlyingSet::from_flying(&self.motion.flying);
             let mut rev = RevAllSlots::new(&self.tree);
             while let Some(i) = rev.next(&self.tree) {
                 if !self.paint.cache_inside_scratch[i] { continue; }
@@ -290,7 +291,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
                     || self.scroll.scrolls.get(&n.id).is_some_and(|st| st.slack.height() != 0.0)
                     || self.motion.reveal_fading(n.id)
                     || self.subtree_exiting(i)
-                    || (!self.motion.flying.is_empty() && self.motion.flying.iter().any(|f| f.0 == n.id))
+                    || flying_set.contains(n.id)
                     || (!self.motion.flights().is_empty() && self.motion.flights().iter().any(|f| f.departs(&n.path, n.key.as_deref()) || f.lands(&n.path, n.key.as_deref())))
                     || n.vis.effect.is_some()
                     // A publication or animation frame can replace texels without moving the
@@ -553,6 +554,59 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^= x >> 27;
     x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
+}
+
+const FLYING_INLINE_CAP: usize = 8;
+
+/// SipHash-backed membership index over active `motion.flying` node IDs.
+/// Stores up to 8 distinct IDs inline on the stack with zero heap allocation,
+/// spilling to `std::collections::HashSet` (SipHash) when more are present.
+pub(super) enum FlyingSet {
+    Empty,
+    Inline { len: u8, ids: [NodeId; FLYING_INLINE_CAP] },
+    Set(std::collections::HashSet<NodeId>),
+}
+
+impl FlyingSet {
+    #[inline]
+    pub(super) fn from_flying(flying: &[(NodeId, MRect)]) -> Self {
+        match flying.split_first() {
+            Some((&(first, _), rest)) => Self::from_non_empty(first, rest),
+            None => Self::Empty,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn from_non_empty(first: NodeId, rest: &[(NodeId, MRect)]) -> Self {
+        let mut ids = [first; FLYING_INLINE_CAP];
+        let mut len = 1usize;
+        for (idx, &(id, _)) in rest.iter().enumerate() {
+            if ids[..len].contains(&id) {
+                continue;
+            }
+            if len == FLYING_INLINE_CAP {
+                let mut set = std::collections::HashSet::with_capacity(
+                    FLYING_INLINE_CAP + (rest.len() - idx),
+                );
+                set.extend(ids);
+                set.extend(rest[idx..].iter().map(|&(n, _)| n));
+                return Self::Set(set);
+            }
+            ids[len] = id;
+            len += 1;
+        }
+        Self::Inline { len: len as u8, ids }
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, id: NodeId) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Inline { len, ids } => ids[..usize::from(*len)].contains(&id),
+            Self::Set(set) => set.contains(&id),
+        }
+    }
 }
 
 /// The device-pixel bounds a cached layer's contents `insts` need, grown from `bounds` (its
