@@ -390,12 +390,14 @@ impl RuntimeCore {
         let len = self.tree.nodes.len();
         let layer_scope = layer_scope.filter(|&l| l < len);
         let Some(start) = self.keymap_chain_start() else { return Vec::new() };
+        let modal = self.active_modal_boundary(start);
         let mut chain = Vec::new();
         let mut cur = Some(start);
         while let Some(j) = cur {
             if j >= len
                 || !self.allowed(j)
                 || self.subtree_exiting(j)
+                || !modal.is_none_or(|m| self.in_modal_boundary(m, j))
                 || !layer_scope.is_none_or(|l| self.node_inside_layer(j, l))
                 || chain.contains(&j)
             {
