@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::{El, Span, TextStyle, Tx};
+use rune::{El, Span, StateAccess, TextStyle, Tx};
 
 use super::render::HeaderCellFn;
 use super::tree::{NestingFn, TREE_CHROME_BASE, resolve_tree_column_index};
@@ -129,52 +129,96 @@ impl<S: 'static> FitDoubleClick<S> {
         (self.get_mut)(s).is_some() && (self.get)(s).is_some()
     }
 
+    #[inline]
     pub(super) fn run(self, s: &mut S, left: TableColumn, target: FitTarget, tx: &mut Tx) {
-        if !self.is_live(s) {
-            return;
-        }
-        let count = (self.len)(s);
-        if !self.is_live(s) {
-            return;
-        }
-        if count > FULL_SCAN_LIMIT
-            && let Some(rows_path) = target.rows_path.clone()
-        {
-            let scroll_y = Rc::new(std::cell::Cell::new(None::<f32>));
-            let sy_write = scroll_y.clone();
-            let scroll_get_mut = self.get_mut.clone();
-            let scroll_get = self.get.clone();
-            tx.live_only();
-            tx.read_scroll_offset(rows_path.as_ref(), move |s: &mut S, pos, tx: &mut Tx| {
-                if scroll_get_mut(s).is_none() || scroll_get(s).is_none() {
-                    return;
-                }
-                sy_write.set(pos.map(|p| p.offset[1]));
-                tx.live_only();
-            });
-            tx.read_anchor(rows_path.as_ref(), move |s: &mut S, anchor, tx: &mut Tx| {
-                if (self.get_mut)(s).is_none() || (self.get)(s).is_none() {
-                    return;
-                }
-                self.apply(s, &left, &target, anchor.as_ref().map(|(id, _)| id.as_str()), scroll_y.get(), tx);
-            });
-        } else {
-            self.apply(s, &left, &target, None, None, tx);
+        let rows_path = start_fit_double_click(&mut DirectFitApply { dc: &self, s }, &left, &target, tx);
+        if let Some(rows_path) = rows_path {
+            schedule_deferred_fit(Rc::new(self), rows_path.as_ref(), left, target, tx);
         }
     }
+}
 
+trait DeferredFitOps: 'static {
+    fn is_live(&self, s: StateAccess<'_>) -> bool;
     fn apply(
         &self,
-        s: &mut S,
+        s: StateAccess<'_>,
+        left: &TableColumn,
+        target: &FitTarget,
+        anchor_id: Option<&str>,
+        scroll_y: Option<f32>,
+        tx: &mut Tx,
+    );
+}
+
+const _: Option<&dyn DeferredFitOps> = None;
+
+impl<S: 'static> DeferredFitOps for FitDoubleClick<S> {
+    fn is_live(&self, s: StateAccess<'_>) -> bool {
+        s.cast::<S>().is_some_and(|st| FitDoubleClick::is_live(self, st))
+    }
+    fn apply(
+        &self,
+        s: StateAccess<'_>,
         left: &TableColumn,
         target: &FitTarget,
         anchor_id: Option<&str>,
         scroll_y: Option<f32>,
         tx: &mut Tx,
     ) {
-        let mut ops = DirectFitApply { dc: self, s };
-        apply_fit_double_click(&mut ops, left, target, anchor_id, scroll_y, tx);
+        if let Some(st) = s.cast::<S>()
+            && FitDoubleClick::is_live(self, st)
+        {
+            apply_fit_double_click(&mut DirectFitApply { dc: self, s: st }, left, target, anchor_id, scroll_y, tx);
+        }
     }
+}
+
+#[inline(never)]
+fn start_fit_double_click(
+    ops: &mut dyn FitApplyOps,
+    left: &TableColumn,
+    target: &FitTarget,
+    tx: &mut Tx,
+) -> Option<Rc<str>> {
+    if !ops.is_live() {
+        return None;
+    }
+    let count = ops.len();
+    if !ops.is_live() {
+        return None;
+    }
+    if count > FULL_SCAN_LIMIT
+        && let Some(rows_path) = target.rows_path.clone()
+    {
+        return Some(rows_path);
+    }
+    apply_fit_double_click(ops, left, target, None, None, tx);
+    None
+}
+
+#[inline(never)]
+fn schedule_deferred_fit(
+    ops: Rc<dyn DeferredFitOps>,
+    rows_path: &str,
+    left: TableColumn,
+    target: FitTarget,
+    tx: &mut Tx,
+) {
+    let scroll_y = Rc::new(std::cell::Cell::new(None::<f32>));
+    let sy_write = Rc::clone(&scroll_y);
+    let scroll_ops = Rc::clone(&ops);
+    tx.live_only();
+    tx.read_scroll_offset_erased(rows_path, move |s, pos, tx| {
+        if !scroll_ops.is_live(s) {
+            return;
+        }
+        sy_write.set(pos.map(|p| p.offset[1]));
+        tx.live_only();
+    });
+    tx.read_anchor_erased(rows_path, move |s, anchor, tx| {
+        ops.apply(s, &left, &target, anchor.as_ref().map(|(id, _)| id.as_str()), scroll_y.get(), tx);
+    });
 }
 
 trait TableFitOps {
@@ -413,13 +457,16 @@ fn estimate_viewport_top(
     raw.clamp(first, last)
 }
 
-fn probe_radial_from<'a>(
+pub(super) type RowIdAt<'a> = dyn Fn(usize) -> Cow<'a, str> + 'a;
+
+#[inline(never)]
+fn probe_radial_from(
     anchor_id: &str,
     center: usize,
     lo_bound: usize,
     hi_bound: usize,
     budget: usize,
-    row_id: &impl Fn(usize) -> Cow<'a, str>,
+    row_id: &RowIdAt<'_>,
 ) -> Option<usize> {
     if budget == 0 || lo_bound > hi_bound {
         return None;
@@ -472,7 +519,8 @@ fn scroll_row_from_offset(scroll_y: Option<f32>, row_h: f32, count: usize) -> Op
     Some(idx)
 }
 
-pub(super) fn resolve_anchor_index<'a>(
+#[inline(never)]
+pub(super) fn resolve_anchor_index(
     anchor_id: &str,
     built_window: Option<(usize, usize)>,
     count: usize,
@@ -480,7 +528,7 @@ pub(super) fn resolve_anchor_index<'a>(
     viewport_h: f32,
     row_h: f32,
     overscan: f32,
-    row_id: &impl Fn(usize) -> Cow<'a, str>,
+    row_id: &RowIdAt<'_>,
 ) -> Option<usize> {
     if count == 0 {
         return None;

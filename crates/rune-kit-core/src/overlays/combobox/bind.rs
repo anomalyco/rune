@@ -5,7 +5,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use rune::{
-    BoolHandler, Direction, El, KeyHandler, LiveRegion, StateAccess, StateRef, Tx, TxHandler,
+    BoolHandler, Direction, EditLens, El, KeyHandler, LiveRegion, StateAccess, StateRef, TextEdit,
+    Tx, TxHandler,
 };
 use rune_headless::{
     ComboboxChipKeyOutcome, ComboboxFilter, ComboboxLabels, ComboboxOption,
@@ -26,6 +27,10 @@ type ErasedAccess = Rc<dyn for<'a> Fn(StateAccess<'a>) -> &'a mut ComboboxState>
 type ErasedStrCb = Rc<dyn Fn(StateAccess<'_>, &str, &mut Tx)>;
 
 fn pin_access<F: for<'a> Fn(StateAccess<'a>) -> &'a mut ComboboxState + 'static>(f: F) -> F {
+    f
+}
+
+fn pin_edit<F: for<'a> Fn(StateAccess<'a>) -> &'a mut TextEdit + 'static>(f: F) -> F {
     f
 }
 
@@ -267,6 +272,55 @@ fn step_search_key(
 }
 
 #[inline(never)]
+fn bind_field_inner(
+    field: TextInput,
+    access: ErasedAccess,
+    choose: Option<ErasedStrCb>,
+    remove: Option<ErasedStrCb>,
+    search_change: Option<ErasedStrCb>,
+    spec: SearchKeySpec,
+) -> TextInput {
+    let (change_access, key_access) = (Rc::clone(&access), Rc::clone(&access));
+    let (change_options, change_filter, change_key) =
+        (Rc::clone(&spec.options), spec.filter.clone(), spec.key.clone());
+    field
+        .on_edit_lens(EditLens::from_erased(pin_edit(move |s| access(s).search_mut())))
+        .on_change_handler(TxHandler::from_erased(move |mut s, tx| {
+            let query = step_search_change(
+                change_access(s.reborrow()),
+                &change_options,
+                &change_filter,
+                &change_key,
+                search_change.is_some(),
+                tx,
+            );
+            if let (Some(cb), Some(query)) = (&search_change, query) {
+                cb(s, &query, tx);
+            }
+        }))
+        .on_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| {
+            let outcome =
+                step_search_key(key_access(s.reborrow()), &spec, remove.is_some(), ev, tx);
+            match outcome {
+                ComboboxSearchKeyOutcome::Ignored => false,
+                ComboboxSearchKeyOutcome::Handled => true,
+                ComboboxSearchKeyOutcome::Choose(selected) => {
+                    if let Some(choose) = &choose {
+                        choose(s, &selected, tx);
+                    }
+                    true
+                }
+                ComboboxSearchKeyOutcome::RemoveLast(id) => {
+                    if let Some(remove) = &remove {
+                        remove(s, &id, tx);
+                    }
+                    true
+                }
+            }
+        }))
+}
+
+#[inline(never)]
 fn bind_field_preview_inner(field: El, access: ErasedAccess, spec: FieldPreviewSpec) -> El {
     field.chain_on_key_preview_handler(KeyHandler::from_erased(move |s, ev, tx| {
         handle_combobox_search_preview_key(
@@ -351,54 +405,24 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
         backspace_remove: Option<String>,
         last_remove_announcement: Option<String>,
     ) -> TextInput {
-        let (edit_access, change_access, key_access) =
-            (Rc::clone(&self.access), Rc::clone(&self.access), Rc::clone(&self.access));
-        let (change_options, change_filter, change_key) =
-            (Rc::clone(&options), filter.clone(), key.clone());
-        let remove = self.remove.clone().or_else(|| self.choose.clone());
-        let (choose, search_change) = (self.choose.clone(), self.search_change.clone());
-        let spec = SearchKeySpec {
-            options,
-            filter,
-            key,
-            page,
-            close_on_choose,
-            backspace_remove,
-            last_remove_announcement,
-        };
-        field
-            .on_edit(move |s: &mut S| edit_access(s).search_mut())
-            .on_change(move |s: &mut S, tx| {
-                let query = step_search_change(
-                    change_access(s),
-                    &change_options,
-                    &change_filter,
-                    &change_key,
-                    search_change.is_some(),
-                    tx,
-                );
-                if let (Some(cb), Some(query)) = (&search_change, query) {
-                    cb(s, &query, tx);
-                }
-            })
-            .on_key(move |s: &mut S, ev, tx| {
-                match step_search_key(key_access(s), &spec, remove.is_some(), ev, tx) {
-                    ComboboxSearchKeyOutcome::Ignored => false,
-                    ComboboxSearchKeyOutcome::Handled => true,
-                    ComboboxSearchKeyOutcome::Choose(selected) => {
-                        if let Some(choose) = &choose {
-                            choose(s, &selected, tx);
-                        }
-                        true
-                    }
-                    ComboboxSearchKeyOutcome::RemoveLast(id) => {
-                        if let Some(remove) = &remove {
-                            remove(s, &id, tx);
-                        }
-                        true
-                    }
-                }
-            })
+        let choose = self.choose.as_ref().map(erase_str_cb);
+        let remove = self.remove.as_ref().map(erase_str_cb).or_else(|| choose.clone());
+        bind_field_inner(
+            field,
+            erase_access(&self.access),
+            choose,
+            remove,
+            self.search_change.as_ref().map(erase_str_cb),
+            SearchKeySpec {
+                options,
+                filter,
+                key,
+                page,
+                close_on_choose,
+                backspace_remove,
+                last_remove_announcement,
+            },
+        )
     }
 
     fn bind_field_preview(
