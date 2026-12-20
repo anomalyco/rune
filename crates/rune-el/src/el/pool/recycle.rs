@@ -483,6 +483,22 @@ fn strip_el_text(
     }
 }
 
+#[inline(always)]
+fn defer_or_harvest_vec(
+    buf: Vec<El>,
+    s: &mut RecycleScratch,
+    is_tls: bool,
+    sb: &mut usize,
+    nh: &mut bool,
+    b: &mut u8,
+) {
+    if !buf.is_empty() {
+        s.work.push(buf);
+    } else if children_cap_wanted(buf.capacity(), *b) {
+        push_harvested_buf(s, buf, is_tls, sb, nh, b);
+    }
+}
+
 /// Returns `true` if `RECYCLE_SCRATCH_BYTES` changed relative to the last `EL_POOL` gauge sync
 /// and the caller should refresh `rune.el.pool` once `RECYCLE_SCRATCH` is released.
 fn recycle_with_scratch(root: Vec<El>, scratch: &mut RecycleScratch, is_tls: bool) -> bool {
@@ -495,36 +511,52 @@ fn recycle_with_scratch(root: Vec<El>, scratch: &mut RecycleScratch, is_tls: boo
             synced_bytes: if is_tls { scratch_bytes() } else { 0 },
         };
         let mut cur = root;
-        loop {
-            for el in &mut cur {
-                let (s, sb, nh, b) = (&mut *guard.scratch, &mut guard.synced_bytes, &mut need_hooks, &mut bits);
-                strip_el_text(el, s, is_tls, sb, nh, b);
-                if el.children.capacity() != 0 {
-                    let mut nested = std::mem::take(&mut el.children);
-                    if !nested.is_empty() {
-                        for child in &mut nested {
+        'outer: loop {
+            let (s, sb, nh, b) = (&mut *guard.scratch, &mut guard.synced_bytes, &mut need_hooks, &mut bits);
+            let mut i = cur.len();
+            while i > 0 {
+                i -= 1;
+                let nested = {
+                    let el = &mut cur[i];
+                    strip_el_text(el, s, is_tls, sb, nh, b);
+                    (el.children.capacity() != 0).then(|| std::mem::take(&mut el.children))
+                };
+                if let Some(mut nested) = nested {
+                    let mut j = nested.len();
+                    while j > 0 {
+                        j -= 1;
+                        let gc = {
+                            let child = &mut nested[j];
                             strip_el_text(child, s, is_tls, sb, nh, b);
-                            if child.children.capacity() != 0 {
-                                let gc = std::mem::take(&mut child.children);
-                                if !gc.is_empty() {
-                                    s.work.push(gc);
-                                } else if children_cap_wanted(gc.capacity(), *b) {
-                                    push_harvested_buf(s, gc, is_tls, sb, nh, b);
-                                }
+                            (child.children.capacity() != 0).then(|| std::mem::take(&mut child.children))
+                        };
+                        if let Some(gc) = gc {
+                            if !gc.is_empty() {
+                                // `nested[j..]` and `cur[i..]` are already stripped; drop them and
+                                // descend immediately so `work` stays bounded by `O(depth)`.
+                                nested.truncate(j);
+                                cur.truncate(i);
+                                defer_or_harvest_vec(cur, s, is_tls, sb, nh, b);
+                                defer_or_harvest_vec(nested, s, is_tls, sb, nh, b);
+                                cur = gc;
+                                continue 'outer;
+                            }
+                            if children_cap_wanted(gc.capacity(), *b) {
+                                push_harvested_buf(s, gc, is_tls, sb, nh, b);
                             }
                         }
-                        nested.clear();
                     }
+                    nested.clear();
                     if children_cap_wanted(nested.capacity(), *b) {
                         push_harvested_buf(s, nested, is_tls, sb, nh, b);
                     }
                 }
             }
             cur.clear();
-            if children_cap_wanted(cur.capacity(), bits) {
-                push_harvested_buf(&mut *guard.scratch, cur, is_tls, &mut guard.synced_bytes, &mut need_hooks, &mut bits);
+            if children_cap_wanted(cur.capacity(), *b) {
+                push_harvested_buf(s, cur, is_tls, sb, nh, b);
             }
-            let Some(next) = guard.scratch.work.pop() else { break };
+            let Some(next) = s.work.pop() else { break };
             cur = next;
         }
         flush_harvested(&mut *guard.scratch, is_tls, &mut guard.synced_bytes, &mut need_hooks, &mut bits);
@@ -784,8 +816,8 @@ mod tests {
         trim_pool,
     };
     use super::{
-        RECYCLE_SCRATCH, harvest_text_spec_mode, pool_park_borrows, recycle_children,
-        recycle_text_spec_batch, recycle_text_spec_rc, reset_pool_park_borrows,
+        MAX_RETAINED_SCRATCH_CAP, RECYCLE_SCRATCH, harvest_text_spec_mode, pool_park_borrows,
+        recycle_children, recycle_text_spec_batch, recycle_text_spec_rc, reset_pool_park_borrows,
         scratch_heap_bytes,
     };
 
@@ -1124,6 +1156,38 @@ mod tests {
         drop(mixed);
         assert_eq!(text_spec_pool_len(), 1);
         assert_eq!(exact_str_pool_len(), 1);
+        clear_pool();
+    }
+
+    #[test]
+    fn recycle_with_scratch_keeps_work_stack_o_depth_on_wide_depth_three_tree() {
+        const WIDTH: usize = 2_048;
+
+        // 1 wrapper per row: `nested` empties on truncation and is harvested immediately.
+        clear_pool();
+        let one_wrap = col().children((0..WIDTH).map(|_| row().child(col().child(text("leaf")))));
+        drop(one_wrap);
+        assert_eq!(children_pool_len(), WIDTH * 2);
+        assert_eq!(large_children_pool_len(), 1);
+        assert_eq!(text_spec_pool_len(), WIDTH);
+        let cap_one = RECYCLE_SCRATCH.try_with(|c| c.borrow().work.capacity()).unwrap();
+        assert!(cap_one <= 16 && cap_one <= MAX_RETAINED_SCRATCH_CAP);
+        assert_eq!(RECYCLE_SCRATCH.try_with(|c| c.borrow().work.len()), Ok(0));
+        assert_eq!(pool_bytes(), recomputed_pool_bytes());
+
+        // 2 wrappers per row: both `cur` and non-empty `nested` tail defer to `work` (depth <= 2).
+        clear_pool();
+        let two_wrap = col().children(
+            (0..WIDTH).map(|_| row().child(col().child(text("a"))).child(col().child(text("b")))),
+        );
+        drop(two_wrap);
+        assert_eq!(children_pool_len(), WIDTH * 3);
+        assert_eq!(large_children_pool_len(), 1);
+        assert_eq!(text_spec_pool_len(), WIDTH * 2);
+        let cap_two = RECYCLE_SCRATCH.try_with(|c| c.borrow().work.capacity()).unwrap();
+        assert!(cap_two <= 16 && cap_two <= MAX_RETAINED_SCRATCH_CAP);
+        assert_eq!(RECYCLE_SCRATCH.try_with(|c| c.borrow().work.len()), Ok(0));
+        assert_eq!(pool_bytes(), recomputed_pool_bytes());
         clear_pool();
     }
 }
