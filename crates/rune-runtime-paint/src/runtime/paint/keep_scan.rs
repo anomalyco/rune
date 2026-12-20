@@ -156,6 +156,7 @@ impl InhBaseKey {
 /// touching empty maps, inactive modal scopes or cold `Node` fields.
 #[doc(hidden)] pub struct ScanCtx {
     has_dissolve: bool,
+    has_cache: bool,
     #[doc(hidden)] pub has_modal: bool,
     has_versioned_shape: bool,
     passive_shape_mode: crate::el::PassiveShapeMode,
@@ -173,8 +174,9 @@ impl InhBaseKey {
 
 /// Pre-marks sparse per-node dynamic exclusions (`SCAN_DYNAMIC_EXCL`) once in `O(K)` before
 /// `keep_begin`'s `0..n` walk — covering collapsed caret-browse focus, settling static scales,
-/// retreating shadows, sparse loops/reveals, held sticky headers, and fold headers — and builds
-/// [`ScanCtx`] for the remaining per-node checks.
+/// retreating shadows, sparse loops/reveals, held sticky headers, fold headers, active growth or
+/// rigid-glide roots, and sparse exiting subtrees — and builds [`ScanCtx`] for the remaining
+/// per-node checks.
 #[doc(hidden)] pub fn prepare_scan_ctx(rt: &mut RuntimeCore) -> ScanCtx {
     const SPARSE_DYNAMIC_LIMIT: usize = 64;
     let n = rt.tree.nodes.len();
@@ -251,15 +253,83 @@ impl InhBaseKey {
     }
 
     let has_dissolve = rt.tree.has_dissolve;
+    let has_cache = rt.tree.has_cache;
     let has_modal = rt.active_modal().is_some();
     let has_versioned_shape = rt.tree.has_versioned_shapes();
-    let has_active_growth = rt.motion.has_active_growth;
-    let has_active_rigid = rt.paint.pixel_snap.get().is_some_and(|snap| snap.has_any_active_rigid());
-    let has_exits = !rt.scene.exiting().is_empty();
+    let mut has_active_growth = rt.motion.has_active_growth;
+    if has_active_growth && rt.motion.stacks.len() <= SPARSE_DYNAMIC_LIMIT {
+        let tree = &rt.tree;
+        let flags = &mut rt.paint.keep.or_insert().scan_flags;
+        for (&id, stack) in &rt.motion.stacks {
+            if (stack.moving || stack.growing || stack.slides.shifts().next().is_some())
+                && let Some(&i) = tree.node_index.get(&id)
+                && i < n
+                && tree.node(i).growth.is_some()
+            {
+                flags[i] |= SCAN_DYNAMIC_EXCL;
+            }
+        }
+        has_active_growth = false;
+    }
+    let mut has_active_rigid = false;
+    if rt.paint.pixel_snap.get().is_some_and(|snap| snap.has_any_active_rigid()) {
+        let tree = &rt.tree;
+        let state::PaintState { pixel_snap, keep, .. } = &mut rt.paint;
+        if let Some(snap) = pixel_snap.get() {
+            let flags = &mut keep.or_insert().scan_flags;
+            let mut marked_rigid = 0usize;
+            snap.for_each_active_or_snapped_rigid(|id| {
+                if has_active_rigid {
+                    return;
+                }
+                if let Some(&i) = tree.node_index.get(&id)
+                    && i < n
+                    && tree.node(i).growth.is_some()
+                {
+                    if marked_rigid >= SPARSE_DYNAMIC_LIMIT {
+                        has_active_rigid = true;
+                    } else {
+                        flags[i] |= SCAN_DYNAMIC_EXCL;
+                        marked_rigid += 1;
+                    }
+                }
+            });
+        }
+    }
+    let mut has_exits = !rt.scene.exiting().is_empty();
+    if has_exits && rt.tree.topo_is_synced() {
+        let tree = &rt.tree;
+        let scene = &rt.scene;
+        let exiting = scene.exiting();
+        let limit = (n / 4).max(SPARSE_DYNAMIC_LIMIT);
+        let mut marked_exits = 0usize;
+        let flags = &mut rt.paint.keep.or_insert().scan_flags;
+        has_exits = false;
+        'exits: for &id in exiting {
+            let Some(&root) = tree.node_index.get(&id).filter(|&&i| i < n) else {
+                continue;
+            };
+            let mut cur = tree.walk_preorder_skip(root);
+            while let Some(s) = cur.next() {
+                if s != root
+                    && exiting.len() > 1
+                    && matches!(scene.phase(tree.node(s).id), Some(rune_motion::Phase::Exiting { .. }))
+                {
+                    cur.skip_subtree(s);
+                    continue;
+                }
+                if marked_exits >= limit {
+                    has_exits = true;
+                    break 'exits;
+                }
+                flags[s] |= SCAN_DYNAMIC_EXCL;
+                marked_exits += 1;
+            }
+        }
+    }
     let has_row_mask = !rt.paint.row_mask.is_empty();
     let has_row_pose = !rt.paint.row_dy_exact.is_empty() || !rt.paint.row_phase_pt.is_empty();
     let plain_own = (!has_dissolve
-        && !rt.tree.has_cache
         && rt.paint.row_dy.is_empty()
         && rt.paint.row_dy_exact.is_empty()
         && rt.paint.row_h.is_empty()
@@ -283,6 +353,7 @@ impl InhBaseKey {
         || has_exits;
     ScanCtx {
         has_dissolve,
+        has_cache,
         has_modal,
         has_versioned_shape,
         passive_shape_mode: rt.paint.passive_shape_mode,
@@ -302,7 +373,7 @@ impl InhBaseKey {
 /// Computes `ScanCtx::plain_own` on first-paint frames (`!k.on`) so the next `same_id_topo`
 /// commit knows whether Paint N used uniform `default_own`.
 #[doc(hidden)] pub fn compute_plain_own(rt: &RuntimeCore) -> Option<u64> {
-    (!rt.tree.has_dissolve && rt.active_modal().is_none() && !rt.tree.has_cache
+    (!rt.tree.has_dissolve && rt.active_modal().is_none()
         && rt.paint.row_dy.is_empty() && rt.paint.row_dy_exact.is_empty()
         && rt.paint.row_h.is_empty() && rt.paint.row_phase_pt.is_empty()
         && rt.paint.row_mask.is_empty())
@@ -438,6 +509,8 @@ impl PaintKeep {
     }
 }
 
+const FIT_MASK: u8 = SCAN_FITS | SCAN_RANGED | SCAN_LIFTED_EXCL | SCAN_DYNAMIC_EXCL;
+
 /// Bulk-fills `own_at` and updates `scan_flags` across a proven unchanged-epoch clean span
 /// `[s..e)` without reading `Node` or `PaintRec` memory.
 #[doc(hidden)] pub fn finish_clean_span_fast(rt: &mut RuntimeCore, ctx: &ScanCtx, s: usize, e: usize, default_own: u64) {
@@ -456,7 +529,7 @@ impl PaintKeep {
         }
         debug_assert_eq!(
             dbg_fit,
-            (flags & (SCAN_FITS | SCAN_LIFTED_EXCL | SCAN_DYNAMIC_EXCL)) == SCAN_FITS,
+            (flags & FIT_MASK) == SCAN_FITS,
             "clean span fit mismatch at node {idx}"
         );
     }
@@ -467,7 +540,7 @@ impl PaintKeep {
     for f in &mut k.scan_flags[s..e] {
         let flags = *f;
         let mut next = flags & !SCAN_LAYOUT_CAND;
-        if (flags & (SCAN_FITS | SCAN_LIFTED_EXCL | SCAN_DYNAMIC_EXCL)) == SCAN_FITS {
+        if (flags & FIT_MASK) == SCAN_FITS {
             next |= SCAN_KEEP;
             if (flags & SCAN_LAYOUT_CAND) == 0 {
                 next |= SCAN_LAYOUT_CAND;
@@ -639,12 +712,14 @@ fn own_key_with(
 
 #[inline]
 #[doc(hidden)] pub fn own_and_dynamic(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> (u64, bool) {
-    const FIT_MASK: u8 = SCAN_FITS | SCAN_RANGED | SCAN_LIFTED_EXCL | SCAN_DYNAMIC_EXCL;
     let is_versioned =
         ctx.has_versioned_shape && rt.tree.versioned_shape_nodes.binary_search(&i).is_ok();
+    let in_cached =
+        ctx.has_cache && rt.paint.cache_inside_scratch.get(i).copied().unwrap_or(false);
     let own = match ctx.plain_own {
         Some(default_own)
             if !is_versioned
+                && !in_cached
                 && !(ctx.has_modal && node_may_read_modal(rt, i))
                 && !rt.tree.node(i).virtual_list()
                 && !rt.tree.node(i).vis.screen_box() =>

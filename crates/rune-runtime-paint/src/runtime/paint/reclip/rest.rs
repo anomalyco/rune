@@ -197,6 +197,9 @@ impl PaintKeep {
         shrink_tight_clear(&mut self.cur_virtual_origins, 8);
         shrink_tight_clear(&mut self.prev_virtual_origins, 8);
         shrink_tight_clear(&mut self.stepped_virtual_origins, 8);
+        shrink_tight_clear(&mut self.prev_cache_spans, 8);
+        shrink_tight_clear(&mut self.cur_cache_spans, 8);
+        self.prev_cache_overflow = true;
         let cur_stamps_live = if self.cur_scene_stamps.is_empty() { 0 } else { live_nodes };
         let prev_stamps_live = if self.prev_scene_stamps.is_empty() { 0 } else { live_nodes };
         shrink_twin_clear(&mut self.cur_scene_stamps, cur_stamps_live, 64, idle_rest);
@@ -249,6 +252,7 @@ impl PaintKeep {
             + vb(&self.inh) + vb(&self.inh_clips) + vb(&self.inh_cold) + vb(&self.inh_mods) + self.sticky_frame.retained_bytes()
             + vb(&self.clip_remap) + vb(&self.cold_remap) + vb(&self.shifted_cold_remap) + vb(&self.mod_remap) + vb(&self.sticky_remap)
             + vb(&self.cur_virtual_origins) + vb(&self.prev_virtual_origins) + vb(&self.stepped_virtual_origins)
+            + vb(&self.prev_cache_spans) + vb(&self.cur_cache_spans)
             + vb(&self.cur_scene_stamps) + vb(&self.prev_scene_stamps)
             + vb(&self.pages) + vb(&self.prev_pages) + vb(&self.images) + vb(&self.prev_images)
             + vb(&self.dot_cycles) + vb(&self.prev_dot_cycles)

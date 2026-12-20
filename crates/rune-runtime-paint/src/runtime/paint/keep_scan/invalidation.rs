@@ -1,6 +1,6 @@
 //! Marks nodes affected by focus, link interaction, or lifted painting.
 
-use super::{NodeId, PaintKeep, RuntimeCore, SCAN_DYNAMIC_EXCL, SCAN_LIFTED_EXCL, SCAN_MOVED, state};
+use super::{NodeId, PaintKeep, RuntimeCore, SCAN_DYNAMIC_EXCL, SCAN_LAYOUT_CAND, SCAN_LIFTED_EXCL, SCAN_MOVED, state};
 use crate::runtime::paint::PaintSlotExt;
 
 /// Updates the stored focus stamp in place without reallocating `prev_focus` when possible.
@@ -44,7 +44,7 @@ use crate::runtime::paint::PaintSlotExt;
         if let Some(f) = tree.index_of_path(path) {
             let mut cur = Some(f);
             while let Some(a) = cur {
-                scan_flags[a] |= SCAN_MOVED;
+                scan_flags[a] |= SCAN_MOVED | SCAN_LAYOUT_CAND;
                 cur = tree.node(a).parent();
             }
             // `focus_ring_visible` walks up to the nearest `takes_focus` ancestor, so non-focusable
@@ -58,7 +58,7 @@ use crate::runtime::paint::PaintSlotExt;
                         fc.fill.is_some() || fc.border.is_some() || fc.ring.is_some()
                     })
                 {
-                    scan_flags[j] |= SCAN_MOVED;
+                    scan_flags[j] |= SCAN_MOVED | SCAN_LAYOUT_CAND;
                 }
             };
             if tree.topo_is_synced() {
@@ -91,7 +91,7 @@ use crate::runtime::paint::PaintSlotExt;
             if let Some(a) = tree.index_of_path(prefix) {
                 let mut cur = Some(a);
                 while let Some(p) = cur {
-                    scan_flags[p] |= SCAN_MOVED;
+                    scan_flags[p] |= SCAN_MOVED | SCAN_LAYOUT_CAND;
                     cur = tree.node(p).parent();
                 }
                 break;
@@ -113,7 +113,7 @@ use crate::runtime::paint::PaintSlotExt;
             if let Some(&i) = tree.node_index.get(&id)
                 && i < n
             {
-                k.scan_flags[i] |= SCAN_MOVED;
+                k.scan_flags[i] |= SCAN_MOVED | SCAN_LAYOUT_CAND;
             }
         }
     }
@@ -134,7 +134,7 @@ use crate::runtime::paint::PaintSlotExt;
                 let was = (fc.ring_always || old_kb) && old_seg.is_some_and(|s| crate::runtime::element_path::segment_matches_key(s, key));
                 let now = (fc.ring_always || new_kb) && new_seg.is_some_and(|s| crate::runtime::element_path::segment_matches_key(s, key));
                 if was != now {
-                    k.scan_flags[i] |= SCAN_MOVED;
+                    k.scan_flags[i] |= SCAN_MOVED | SCAN_LAYOUT_CAND;
                     continue;
                 }
             }
@@ -145,7 +145,7 @@ use crate::runtime::paint::PaintSlotExt;
                 && crate::runtime::motion::props::group_focused(old_kb, old_focus, node)
                     != crate::runtime::motion::props::group_focused(new_kb, cur_focus, node)
             {
-                k.scan_flags[i] |= SCAN_MOVED;
+                k.scan_flags[i] |= SCAN_MOVED | SCAN_LAYOUT_CAND;
             }
         }
     }
@@ -157,7 +157,7 @@ use crate::runtime::paint::PaintSlotExt;
 #[doc(hidden)] pub fn mark_links_dirty(tree: &crate::runtime::types::TreeState, k: &mut PaintKeep, cur_links: [Option<NodeId>; 2]) {
     let n = tree.nodes.len();
     for id in k.prev_link_nodes.into_iter().chain(cur_links).flatten() {
-        if let Some(&i) = tree.node_index.get(&id) && i < n { k.scan_flags[i] |= SCAN_MOVED; }
+        if let Some(&i) = tree.node_index.get(&id) && i < n { k.scan_flags[i] |= SCAN_MOVED | SCAN_LAYOUT_CAND; }
     }
     k.prev_link_nodes = cur_links;
 }

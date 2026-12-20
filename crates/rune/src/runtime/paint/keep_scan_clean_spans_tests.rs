@@ -6,8 +6,10 @@
 #![forbid(unsafe_code)]
 
 #[allow(unused_imports)]
+use super::super::{SCAN_DYNAMIC_EXCL, SCAN_RANGED};
 use crate::runtime::paint::PaintSlotExt as _;
-use crate::{Color, Cx, El, Env, RetainedRegion, Runtime, col, el, text};
+use crate::runtime::paint::state::BitVec;
+use crate::{Color, Cx, El, Env, RetainedRegion, Runtime, TextMark, col, el, text};
 #[allow(unused_imports)]
 use rune_runtime_paint::paint_ext::*;
 
@@ -495,4 +497,275 @@ fn retained_splice_clean_intervals_handle_text_cold_blur_and_lifted_siblings() {
             }
         }
     }
+}
+
+#[test]
+fn bitvec_collect_one_runs_handles_word_boundaries_and_limit() {
+    let mut bv = BitVec::new();
+    bv.clear_and_resize(130);
+    for i in [0, 1, 62, 63, 64, 65, 128, 129] {
+        bv.set(i, true);
+    }
+    let mut runs = vec![(9, 10)];
+    assert!(bv.collect_one_runs(130, 4, &mut runs));
+    assert_eq!(runs, vec![(0, 2), (62, 66), (128, 130)]);
+
+    assert!(bv.collect_one_runs(129, 3, &mut runs));
+    assert_eq!(runs, vec![(0, 2), (62, 66), (128, 129)]);
+
+    assert!(!bv.collect_one_runs(130, 2, &mut runs));
+    assert!(runs.is_empty());
+
+    assert!(bv.collect_one_runs(0, 0, &mut runs));
+    assert!(runs.is_empty());
+}
+
+#[test]
+fn fast_clean_own_runs_with_text_mark_and_cache_layer() {
+    struct State {
+        handle: RetainedRegion,
+        white: bool,
+        cached: bool,
+        mark: Option<String>,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        if let Some(path) = &s.mark {
+            cx.mark_texts([TextMark::new(path.clone(), 0..4, "mark")]);
+        }
+        let lamp = s
+            .handle
+            .view("host", |s: &State, _| {
+                el().size(16.0, 16.0).key("lamp").fill(if s.white {
+                    Color::WHITE
+                } else {
+                    Color::BLACK
+                })
+            })
+            .size(16.0, 16.0);
+        let mut cached = el()
+            .key("cached")
+            .size(24.0, 24.0)
+            .fill(Color::WHITE)
+            .child(el().key("cached-leaf").size(8.0, 8.0));
+        if s.cached {
+            cached = cached.cache();
+        }
+        col()
+            .w_full()
+            .h_full()
+            .children((0..4).map(|i| el().key(format!("pre-{i}")).size(8.0, 8.0)))
+            .child(
+                text("mark text")
+                    .key("marked")
+                    .size(120.0, 18.0)
+                    .selectable(true),
+            )
+            .child(el().key("plain").size(8.0, 8.0).fill(Color::BLACK))
+            .child(cached)
+            .child(lamp)
+            .children((0..4).map(|i| el().key(format!("post-{i}")).size(8.0, 8.0)))
+    }
+
+    let make = |force_copy: bool| {
+        let mut rt = Runtime::new(
+            State {
+                handle: RetainedRegion::new(),
+                white: false,
+                cached: true,
+                mark: None,
+            },
+            view,
+            (320.0, 240.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_paint_keep_strict(true);
+        if force_copy {
+            rt.set_paint_keep_copies(true);
+        }
+        rt.frame(0.0);
+        let path = rt.core().tree.nodes[node_idx(&rt, "marked")].path.to_string();
+        rt.update(|s, tx| {
+            s.mark = Some(path);
+            tx.instant();
+        });
+        rt
+    };
+
+    let mut rt_verify = make(false);
+    let mut rt_copy = make(true);
+    let mut rt_fresh = make(false);
+
+    // Frame 1: apply mark and warm `k.end` / cached spans.
+    rt_verify.frame(DT);
+    rt_copy.frame(DT);
+    rt_fresh.core_mut().paint.keep.or_insert().off_once = true;
+    rt_fresh.frame(DT);
+
+    // Frame 2: non-commit paint stays on `fast_clean_own` with both mark and `.cache()` active.
+    for rt in [&mut rt_verify, &mut rt_copy, &mut rt_fresh] {
+        rt.core_mut().clear_idle_stamp_for_test();
+    }
+    rt_verify.frame(DT);
+    rt_copy.frame(DT);
+    rt_fresh.core_mut().paint.keep.or_insert().off_once = true;
+    rt_fresh.frame(DT);
+
+    for (mode, rt) in [("verify", &rt_verify), ("copy", &rt_copy)] {
+        let marked = node_idx(rt, "marked");
+        let cached = node_idx(rt, "cached");
+        let plain = node_idx(rt, "plain");
+        let k = rt.core().paint.keep.or_init();
+        assert!(rt.core().tree.has_cache, "{mode}: has_cache");
+        assert!(!rt.core().mark_ranges().is_empty(), "{mode}: mark_ranges");
+        assert!(k.on && k.last_same_topo_fast && k.last_clean_span_fast, "{mode}: fast_clean_own");
+        assert_ne!(k.scan_flags[marked] & SCAN_RANGED, 0, "{mode}: marked SCAN_RANGED");
+        assert!(!k.recs[marked].keep(), "{mode}: marked not kept");
+        assert!(!k.recs[cached].keep(), "{mode}: cached root not kept");
+        assert!(k.recs[plain].keep(), "{mode}: plain sibling kept");
+        assert_eq!(rt.paint_keep_mismatches(), 0, "{mode}: mismatches");
+        assert_paint_parity(rt, &rt_fresh, false, &format!("non-commit {mode}"));
+    }
+
+    // Frame 3: retained splice commit keeps `fast_clean_own` across matching cached spans.
+    for rt in [&mut rt_verify, &mut rt_copy] {
+        rt.update_retained(|s, tx| {
+            s.white = true;
+            tx.instant();
+            assert!(s.handle.invalidate());
+        });
+        rt.frame(DT);
+    }
+    rt_fresh.update(|s, tx| {
+        s.white = true;
+        tx.instant();
+    });
+    rt_fresh.core_mut().paint.keep.or_insert().off_once = true;
+    rt_fresh.frame(DT);
+    for (mode, rt) in [("verify", &rt_verify), ("copy", &rt_copy)] {
+        let k = rt.core().paint.keep.or_init();
+        assert!(k.on && k.last_same_topo_fast && k.last_clean_span_fast, "splice {mode}");
+        assert_eq!(rt.paint_keep_mismatches(), 0, "splice {mode}: mismatches");
+        assert_paint_parity(rt, &rt_fresh, false, &format!("splice {mode}"));
+    }
+
+    // Frame 4: dropping `.cache()` fails closed for one frame so stale `prev.own` never matches.
+    for rt in [&mut rt_verify, &mut rt_copy, &mut rt_fresh] {
+        rt.update(|s, tx| {
+            s.cached = false;
+            tx.instant();
+        });
+    }
+    rt_verify.frame(DT);
+    rt_copy.frame(DT);
+    rt_fresh.core_mut().paint.keep.or_insert().off_once = true;
+    rt_fresh.frame(DT);
+    for (mode, rt) in [("verify", &rt_verify), ("copy", &rt_copy)] {
+        let k = rt.core().paint.keep.or_init();
+        assert!(!rt.core().tree.has_cache, "uncached {mode}: has_cache");
+        assert!(!k.last_clean_span_fast, "uncached {mode}: transition frame must fail closed");
+        assert_eq!(rt.paint_keep_mismatches(), 0, "uncached {mode}: mismatches");
+        assert_paint_parity(rt, &rt_fresh, false, &format!("uncached {mode}"));
+    }
+
+    // Frame 5: `fast_clean_own` resumes once uncached with the text mark still active.
+    for rt in [&mut rt_verify, &mut rt_copy, &mut rt_fresh] {
+        rt.core_mut().clear_idle_stamp_for_test();
+    }
+    rt_verify.frame(DT);
+    rt_copy.frame(DT);
+    rt_fresh.core_mut().paint.keep.or_insert().off_once = true;
+    rt_fresh.frame(DT);
+    for (mode, rt) in [("verify", &rt_verify), ("copy", &rt_copy)] {
+        let marked = node_idx(rt, "marked");
+        let k = rt.core().paint.keep.or_init();
+        assert!(k.last_clean_span_fast, "resumed {mode}: fast_clean_own");
+        assert_ne!(k.scan_flags[marked] & SCAN_RANGED, 0, "resumed {mode}: SCAN_RANGED");
+        assert_eq!(rt.paint_keep_mismatches(), 0, "resumed {mode}: mismatches");
+        assert_paint_parity(rt, &rt_fresh, false, &format!("resumed {mode}"));
+    }
+}
+
+#[test]
+fn fast_clean_own_runs_while_sibling_exits() {
+    struct State {
+        show_toast: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().w_full().h_full().children(
+            (0..8).map(|i| el().key(format!("row-{i}")).size(16.0, 8.0).fill(Color::BLACK)),
+        );
+        if s.show_toast {
+            root = root.child(el().key("toast").size(24.0, 24.0).fill(Color::WHITE));
+        }
+        root
+    }
+
+    let make = |force_copy: bool| {
+        let mut rt = Runtime::new(
+            State { show_toast: true },
+            view,
+            (200.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_system_reduced_motion(false);
+        rt.set_paint_keep_strict(true);
+        if force_copy {
+            rt.set_paint_keep_copies(true);
+        }
+        rt.frame(0.0);
+        rt.frame(DT);
+        rt
+    };
+
+    let mut rt_verify = make(false);
+    let mut rt_copy = make(true);
+    let mut rt_fresh = make(false);
+
+    for rt in [&mut rt_verify, &mut rt_copy, &mut rt_fresh] {
+        rt.update(|s, _| s.show_toast = false);
+    }
+    // Frame 1 starts the exit and moves `toast` into exiting slots.
+    rt_verify.frame(DT);
+    rt_copy.frame(DT);
+    rt_fresh.core_mut().paint.keep.or_insert().off_once = true;
+    rt_fresh.frame(DT);
+    assert!(!rt_verify.core().scene.exiting().is_empty(), "toast should animate its exit");
+
+    // Frame 2 steps the active exit with identical topology: `fast_clean_own` stays active.
+    for rt in [&mut rt_verify, &mut rt_copy, &mut rt_fresh] {
+        rt.core_mut().clear_idle_stamp_for_test();
+    }
+    rt_verify.frame(DT);
+    rt_copy.frame(DT);
+    rt_fresh.core_mut().paint.keep.or_insert().off_once = true;
+    rt_fresh.frame(DT);
+
+    for (mode, rt) in [("verify", &rt_verify), ("copy", &rt_copy)] {
+        let exit_idx = node_idx(rt, "toast");
+        let row_idx = node_idx(rt, "row-0");
+        let k = rt.core().paint.keep.or_init();
+        assert!(!rt.core().scene.exiting().is_empty(), "{mode}: still exiting");
+        assert!(k.on && k.last_same_topo_fast && k.last_clean_span_fast, "{mode}: fast_clean_own");
+        assert_ne!(k.scan_flags[exit_idx] & SCAN_DYNAMIC_EXCL, 0, "{mode}: exiting SCAN_DYNAMIC_EXCL");
+        assert!(!k.recs[exit_idx].keep(), "{mode}: exiting node not kept");
+        assert_eq!(k.scan_flags[row_idx] & SCAN_DYNAMIC_EXCL, 0, "{mode}: sibling unmarked");
+        assert!(k.recs[row_idx].keep(), "{mode}: sibling kept");
+        assert_eq!(rt.paint_keep_mismatches(), 0, "{mode}: mismatches");
+        assert_paint_parity(rt, &rt_fresh, false, &format!("exiting {mode}"));
+    }
+
+    for _ in 0..240 {
+        if rt_verify.core().scene.exiting().is_empty() {
+            break;
+        }
+        rt_verify.frame(DT);
+        rt_copy.frame(DT);
+        rt_fresh.core_mut().paint.keep.or_insert().off_once = true;
+        rt_fresh.frame(DT);
+    }
+    assert!(rt_verify.core().scene.exiting().is_empty(), "toast exit must settle");
+    assert_eq!(rt_verify.paint_keep_mismatches(), 0);
+    assert_eq!(rt_copy.paint_keep_mismatches(), 0);
 }

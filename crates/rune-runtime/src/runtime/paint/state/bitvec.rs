@@ -155,6 +155,50 @@ impl BitVec {
         BitVecOnes { words: &self.words, word_idx: 0, cur: 0 }
     }
 
+    /// Collects sorted, disjoint, half-open `[start, end)` runs of set bits strictly below
+    /// `max_end` into `out` (after clearing `out`). Returns `false` and clears `out` if more than
+    /// `max_runs` runs exist.
+    #[doc(hidden)] pub fn collect_one_runs(&self, max_end: usize, max_runs: usize, out: &mut Vec<(u32, u32)>) -> bool {
+        out.clear();
+        let limit = self.len.min(max_end);
+        if limit == 0 {
+            return true;
+        }
+        let n_words = limit.div_ceil(64);
+        let rem_bits = limit & 63;
+        for (wi, &word) in self.words[..n_words].iter().enumerate() {
+            let mut rem = if rem_bits != 0 && wi + 1 == n_words {
+                word & ((1u64 << rem_bits) - 1)
+            } else {
+                word
+            };
+            if rem == 0 {
+                continue;
+            }
+            let base = (wi << 6) as u32;
+            while rem != 0 {
+                let lo = rem.trailing_zeros();
+                let shifted = rem >> lo;
+                let run = shifted.trailing_ones();
+                let start = base + lo;
+                let end = start + run;
+                let next = lo + run;
+                rem = if next == 64 { 0 } else { (shifted >> run) << next };
+                if let Some(last) = out.last_mut()
+                    && last.1 == start
+                {
+                    last.1 = end;
+                } else if out.len() < max_runs {
+                    out.push((start, end));
+                } else {
+                    out.clear();
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     #[inline]
     #[doc(hidden)] pub fn extend_bools_into(&self, out: &mut Vec<bool>) {
         out.reserve(self.len);
