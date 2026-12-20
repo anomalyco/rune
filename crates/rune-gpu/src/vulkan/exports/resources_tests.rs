@@ -346,8 +346,9 @@ fn multi_entry_point_shader_module_splits_stages_and_caches() {
     use std::borrow::Cow;
 
     use crate::types::{
-        Color, ColorTargetState, ColorWrites, CommandEncoderDescriptor, LoadOp, MultisampleState,
-        Operations, ShaderModuleDescriptor, ShaderSource, StoreOp,
+        COPY_BYTES_PER_ROW_ALIGNMENT, Color, ColorTargetState, ColorWrites,
+        CommandEncoderDescriptor, LoadOp, MapMode, MultisampleState, Operations,
+        ShaderModuleDescriptor, ShaderSource, StoreOp, TexelCopyBufferInfo, TexelCopyBufferLayout,
     };
 
     use super::{
@@ -453,14 +454,23 @@ fn fs_b() -> @location(0) vec4<f32> { return u0.v + u1.v; }
             entries: &[BindGroupEntry { binding: 0, resource: buf.as_entire_binding() }],
         })
     };
-    let bg0 = mk_bg([0.0, 0.5, 0.0, 1.0]);
-    let bg1 = mk_bg([0.0, 0.5, 0.0, 0.0]);
+    let bg0 = mk_bg([1.0, 0.0, 0.0, 1.0]);
+    let bg1 = mk_bg([0.0, 1.0, 0.0, 0.0]);
+    let ext = Extent3d { width: 4, height: 2, depth_or_array_layers: 1 };
+    let row_bytes = COPY_BYTES_PER_ROW_ALIGNMENT;
     let rt = device.create_texture(&TextureDescriptor {
-        label: None, size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
-        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
-        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
+        label: None, size: ext, mip_level_count: 1, sample_count: 1,
+        dimension: TextureDimension::D2, format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC, view_formats: &[],
+    });
+    let rb = device.create_buffer(&BufferDescriptor {
+        label: Some("multi_ep_rb"),
+        size: u64::from(row_bytes) * u64::from(ext.height),
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
     });
     let view = rt.create_view(&TextureViewDescriptor::default());
+    let s_draw = device.push_error_scope(ErrorFilter::Validation);
     let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
     {
         let mut rp = enc.begin_render_pass(&RenderPassDescriptor {
@@ -471,16 +481,40 @@ fn fs_b() -> @location(0) vec4<f32> { return u0.v + u1.v; }
             })],
             ..Default::default()
         });
+        rp.set_scissor_rect(0, 0, 2, 2);
         rp.set_pipeline(&pipe_a);
         rp.set_bind_group(0, &bg0, &[]);
         rp.draw(0..3, 0..1);
+        rp.set_scissor_rect(2, 0, 2, 2);
         rp.set_pipeline(&pipe_b);
         rp.set_bind_group(0, &bg0, &[]);
         rp.set_bind_group(1, &bg1, &[]);
         rp.draw(0..3, 0..1);
     }
+    enc.copy_texture_to_buffer(
+        rt.as_image_copy(),
+        TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: TexelCopyBufferLayout {
+                offset: 0, bytes_per_row: Some(row_bytes), rows_per_image: Some(ext.height),
+            },
+        },
+        ext,
+    );
+    enc.map_buffer_on_submit(&rb, MapMode::Read, .., |r| assert!(r.is_ok()));
     queue.submit([enc.finish()]);
     device.poll(PollType::wait_indefinitely()).expect("poll multi-ep draw");
+    device.poll(PollType::Poll).expect("poll multi-ep map");
+    assert!(rune_core::task::block_on(s_draw.pop()).is_none());
+    {
+        let mapped = rb.slice(..).get_mapped_range().expect("multi-ep readback");
+        let stride = row_bytes as usize;
+        assert_eq!(&mapped[0..4], &[255, 0, 0, 255], "left half (pipeline A) must be red");
+        assert_eq!(&mapped[12..16], &[255, 255, 0, 255], "right half (pipeline B) must be yellow");
+        assert_eq!(&mapped[stride..stride + 4], &[255, 0, 0, 255], "row 1 left (pipeline A)");
+        assert_eq!(&mapped[stride + 12..stride + 16], &[255, 255, 0, 255], "row 1 right (pipeline B)");
+    }
+    rb.unmap();
 
     let bad_int = device.push_error_scope(ErrorFilter::Internal);
     let bad = device.create_shader_module(ShaderModuleDescriptor {

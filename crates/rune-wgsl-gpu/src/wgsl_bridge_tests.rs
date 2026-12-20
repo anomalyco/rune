@@ -129,8 +129,8 @@ fn install_wires_active_target_backend_and_rejects_inactive_hooks() {
         assert_eq!(f16_ok.words.first().copied(), Some(0x0723_0203));
         let multi = "@vertex fn va() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } @vertex fn vb() -> @builtin(position) vec4<f32> { return vec4<f32>(1.0); } @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
         let parsed_spv = (table.parse_spv)("multi", multi, false).expect("parse_spv valid WGSL");
-        assert!((table.parse_spv)("bad", "not wgsl", false).unwrap_err().starts_with("bad:"));
-        assert!((table.parse_spv)("f16", f16_wgsl, false).unwrap_err().contains("SHADER_F16"));
+        assert!((table.parse_spv)("bad", "not wgsl", false).err().expect("invalid WGSL").starts_with("bad:"));
+        assert!((table.parse_spv)("f16", f16_wgsl, false).err().expect("f16 rejected").contains("SHADER_F16"));
         assert!((table.parse_spv)("f16", f16_wgsl, true).is_ok());
         let va = (table.emit_spv_stage)(&parsed_spv, &SpvStageEmitRequest {
             stage: HookShaderStage::Vertex, entry_point: Some("va"), constants: &[], shader_f16: false,

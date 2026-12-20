@@ -37,7 +37,7 @@ const MISSING_BUILTIN_ERR: &str = "WGSL source not found in precompiled builtin_
 const MISSING_BUILTIN_ERR: &str = "WGSL source not found in precompiled builtin_spv archive (enable `rune-gpu/wgsl-compiler` for runtime compilation)";
 
 #[derive(Clone, PartialEq, Eq)]
-struct StageCacheKey {
+pub(crate) struct StageCacheKey {
     stage: HookShaderStage,
     entry_point: Option<Arc<str>>,
     constants: Box<[(Arc<str>, u64)]>,
@@ -45,8 +45,8 @@ struct StageCacheKey {
 
 impl StageCacheKey {
     fn new(stage: HookShaderStage, entry_point: Option<&str>, canonical: &[(&str, f64)]) -> Self {
-        let constants = if canonical.is_empty() {
-            Box::new([])
+        let constants: Box<[(Arc<str>, u64)]> = if canonical.is_empty() {
+            Vec::new().into_boxed_slice()
         } else {
             canonical.iter().map(|&(k, v)| (Arc::from(k), v.to_bits())).collect()
         };
@@ -71,7 +71,7 @@ impl StageCacheKey {
 }
 
 #[derive(Clone)]
-struct CachedStage {
+pub(crate) struct CachedStage {
     module: Arc<VulkanShaderModule>,
     entry_point: Arc<str>,
 }
@@ -126,7 +126,6 @@ impl ShaderModuleInner {
         match self {
             Self::RawSpv(_) => 0,
             Self::Builtin { variants, .. } => lock_unpoison(variants).len(),
-            #[cfg(feature = "wgsl-compiler")]
             Self::RuntimeWgsl { stages, .. } => lock_unpoison(stages).len(),
         }
     }

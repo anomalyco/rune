@@ -49,12 +49,12 @@ override GAIN: f32 = 1.0;
     let table = crate::wgsl_hooks::get().expect("test wgsl hooks installed");
 
     let parsed = (table.parse_spv)("multi", MULTI_WGSL, false).expect("parse valid WGSL");
-    let bad_labeled = (table.parse_spv)("my_shader", "not valid wgsl", false).unwrap_err();
+    let bad_labeled = (table.parse_spv)("my_shader", "not valid wgsl", false).err().expect("invalid WGSL");
     assert!(bad_labeled.starts_with("my_shader:"), "expected label prefix: {bad_labeled}");
-    let bad_unlabeled = (table.parse_spv)("", "not valid wgsl", false).unwrap_err();
+    let bad_unlabeled = (table.parse_spv)("", "not valid wgsl", false).err().expect("invalid WGSL");
     assert!(!bad_unlabeled.starts_with(':'), "unexpected leading colon: {bad_unlabeled}");
 
-    let f16_err = (table.parse_spv)("f16", F16_WGSL, false).unwrap_err();
+    let f16_err = (table.parse_spv)("f16", F16_WGSL, false).err().expect("f16 rejected");
     assert!(f16_err.contains("SHADER_F16"), "unexpected f16 error: {f16_err}");
     assert!((table.parse_spv)("f16", F16_WGSL, true).is_ok());
 
