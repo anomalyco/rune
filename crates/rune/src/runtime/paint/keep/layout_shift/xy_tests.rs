@@ -650,7 +650,7 @@ fn paint_contained_centered_hover_hidden_and_selectable_link_at_nonpow2() {
                         .child(text("X").font(TextStyle::new(11.0, 500.0)).color(Color::WHITE)),
                 )
         });
-        col().w(s.main_w).h(300.0).center().paint_contained([44.0, 36.0]).child(row_card)
+        col().size(1000.0, 400.0).child(col().w(s.main_w).h(300.0).center().paint_contained([44.0, 36.0]).child(row_card))
     }
     let scale = 1.0520834_f32;
     let grid = rune_motion::snap::grid;
@@ -736,6 +736,16 @@ fn fractional_nonpow2_shift_fails_closed_and_offscreen_contained_skips() {
     step_triple(&mut fr, 1.0 / 60.0);
     assert_contain_parity(&fr, "frac-3.7pt-nonpow2");
     assert_eq!(fr[1].paint.keep.or_init().stats.shifted_hits, 0, "fractional +3.7 pt shift must fail closed");
+
+    fn thin_view(st: &FracState, _: &mut Cx<FracState>) -> El {
+        let thin = memo("thin", (), || el().key("thin").size(0.25, 20.0).fill(Color::WHITE));
+        row().w_full().h_full().paint_contained([44.0, 36.0]).child(el().w(st.x).h(40.0)).child(thin)
+    }
+    let mut th = make_triple(FracState { x: rune_motion::snap::grid(27.0 / s, s) }, thin_view, (200.0, 80.0), s, false);
+    for r in &mut th { r.update(|st, tx| { tx.instant(); st.x = rune_motion::snap::grid(54.0 / s, s); }); }
+    step_triple(&mut th, 1.0 / 60.0);
+    assert_contain_parity(&th, "sub-half-px-ulp-bail");
+    assert_eq!(th[1].paint.keep.or_init().stats.shifted_hits, 0, "sub-half-px ULP wobble must fail closed");
 
     #[derive(Clone)]
     struct OffState { tick: u32 }

@@ -95,15 +95,18 @@ pub(super) fn edges_shifted_ok(
 pub(super) fn node_tolerates_ulp_r_exact(
     rt: &RuntimeCore,
     n: &Node,
-    prev_mask: u8,
+    (prev_mask, prev_extra_flags): (u8, u8),
     prev_rx: [f32; 2],
     prev_ry: [f32; 2],
     cur_rx: [f32; 2],
     cur_ry: [f32; 2],
 ) -> bool {
-    if n.text().is_some_and(|t| {
-        t.truncate || t.truncate_fade || t.cold.get().is_some_and(|tc| tc.live.is_some())
-    }) {
+    if (prev_extra_flags & shift::HAS_SUB_HALF_PX) != 0
+        || n.elided.is_some()
+        || n.text().is_some_and(|t| {
+            t.truncate || t.truncate_fade || t.cold.get().is_some_and(|tc| tc.live.is_some())
+        })
+    {
         return false;
     }
     let Some(vc) = n.vis.cold.get() else {

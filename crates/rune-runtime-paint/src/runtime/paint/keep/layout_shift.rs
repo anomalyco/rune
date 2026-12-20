@@ -332,9 +332,10 @@ fn plan_layout_shift(
     { return None; }
     let group_rect_moved = pcold.group_rect.map(f32::to_bits) != old_gr.map(f32::to_bits);
     if pcold.group_rect != [old_gr[0] + ddx, old_gr[1] + ddy, old_gr[2] + ddx, old_gr[3] + ddy] && (pcold.group_hidden || (sr.flags & shift::INNER_GROUP_HIDDEN) != 0) { return None; }
-    let ((prev_vp, cur_vp), is_visible, non_pow2_hits) = (if rt.paint.spatial.cur_sid() != 0 { let c = rt.paint.spatial.active_cull_vp(k.vp); (c, c) } else { (k.prev_vp, k.vp) }, (sr.flags & shift::ANY_SEEN) != 0, !pow2 && (r.range_mask & RANGE_HIT_ANY) != 0);
+    let cur_sid = rt.paint.spatial.cur_sid();
+    let ((prev_vp, cur_vp), is_visible, non_pow2_hits) = (if cur_sid != 0 { let c = rt.paint.spatial.active_cull_vp(k.vp); (c, c) } else { (k.prev_vp, k.vp) }, (sr.flags & shift::ANY_SEEN) != 0, !pow2 && (r.range_mask & RANGE_HIT_ANY) != 0);
     let vp_edges = reclip::changed_edges(prev_vp, cur_vp, prev_vp, cur_vp);
-    if (vp_edges != 0 && !pow2 && slack_text.is_none()) || (is_visible && !r.layout_vis())
+    if (vp_edges != 0 && !pow2 && slack_text.is_none()) || (is_visible && (!r.layout_vis() || (cur_sid != 0 && rt.paint.spatial.has_soft_fade(cur_sid))))
         || (non_pow2_hits && ((r.range_mask & RANGE_OVERLAY) != 0 || rt.tree.has_hover_scale || rt.tree.has_group_scale))
     { return None; }
 
@@ -415,7 +416,7 @@ fn plan_layout_shift(
             }
             if !drawn_exact || edges_ulp {
                 any_ulp = true;
-                if is_visible && seen_j && !node_tolerates_ulp_r_exact(rt, n, k.prev[old_j].range_mask, old_rx, old_ry, cur_r_x, cur_r_y) { return None; }
+                if is_visible && seen_j && !node_tolerates_ulp_r_exact(rt, n, (k.prev[old_j].range_mask, k.prev_shift[old_j].extra_flags), old_rx, old_ry, cur_r_x, cur_r_y) { return None; }
             }
             let mut out_sp = old_c.snap_parent;
             if is_visible {
@@ -511,7 +512,7 @@ fn plan_layout_shift(
         let (is_int, no_inner) = (shift_x == shift_x.trunc() && shift_y == shift_y.trunc(), (sr.flags & (shift::INNER_CLIP | shift::HAS_LAYER)) == 0);
         if ((sr.flags & shift::HAS_ATLAS_GLYPH) != 0 && !is_int) || ((sr.flags & shift::HAS_UNBOXED_SHAPE) != 0 && (!is_int || !pow2))
             || (!is_int && (sr.extra_flags & (shift::HAS_CLIPPED_SHADOW | shift::HAS_SUB_HALF_PX)) != 0)
-            || ((sr.extra_flags & shift::HAS_SUB_HALF_PX) != 0 && (shift_x != ddx_px || shift_y != ddy_px))
+            || ((sr.extra_flags & shift::HAS_SUB_HALF_PX) != 0 && (shift_x != ddx_px || shift_y != ddy_px || any_ulp))
             || ((sr.flags & shift::HAS_OUTLINE_GLYPH) != 0 && (ddy != 0.0 || !any_gliding || !rt.text.draws_outline_glides() || common_outline_rebase.is_none()))
             || ((sr.flags & shift::INNER_ROUND) != 0 && (sr.flags & shift::HAS_TEXT_FADE) != 0)
             || ((clip_changed || fade_changed) && (reclip::blocked_by_mask_or_fade(pcold, (old_outer_clip, pinh_clip), (old_outer_paint_clip, vis_clip), (old_fo, old_pfo), no_inner)
