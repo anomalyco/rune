@@ -118,7 +118,7 @@ impl InputSpec {
             .flatten()
     }
 
-    #[doc(hidden)] pub fn take_pooled(model_id: u64) -> Option<Box<Self>> {
+    pub(super) fn take_pooled(model_id: u64) -> Option<Box<Self>> {
         let taken = Self::take_pooled_raw(model_id);
         #[cfg(any(test, feature = "test-helpers"))]
         if taken.is_some() {

@@ -750,10 +750,10 @@ impl InputSpec {
     }
 
     /// Like [`Self::acquire_snapshot`], and certifies non-empty plain direct-display snapshots
-    /// during the copy (or reuses a matching parked certified hash), matching [`text_input`].
+    /// during the copy (or a fused read-only equality check on unchanged parked text).
     ///
     /// Callers must keep the returned [`InputSpec`] encapsulated and never mutate `edit.text`
-    /// directly before [`Self::into_text_input`] or dropping/recycling.
+    /// directly before [`Self::into_text_input`]; pool reset and refresh always re-hash live bytes.
     #[doc(hidden)]
     pub fn acquire_snapshot_certified(edit: &TextEdit) -> Box<Self> {
         Self::acquire_snapshot_inner(edit, true)
@@ -819,10 +819,20 @@ mod acquire_certified_tests {
             model.text.replace_range(0..1, "Z");
             let h1 = TextEdit::hash_bytes(model.text.as_bytes());
             assert_ne!(h1, h0);
-            let updated = InputSpec::acquire_snapshot_certified(&model);
+            let mut updated = InputSpec::acquire_snapshot_certified(&model);
             assert_eq!(updated.edit.text.as_ptr(), ptr);
             assert_eq!(updated.edit.certified_text_hash(), Some(h1));
+            updated.edit.text.replace_range(0..1, "Q");
             InputSpec::recycle_box(model.model_id(), updated);
+
+            // In-place mutation before recycling must never survive as a stale certified hash.
+            model.text.replace_range(0..1, "Q");
+            let h2 = TextEdit::hash_bytes(model.text.as_bytes());
+            assert_ne!(h2, h1);
+            let refreshed = InputSpec::acquire_snapshot_certified(&model);
+            assert_eq!(refreshed.edit.text.as_ptr(), ptr);
+            assert_eq!(refreshed.edit.certified_text_hash(), Some(h2));
+            InputSpec::recycle_box(model.model_id(), refreshed);
 
             model.set_secure(true);
             let sec = InputSpec::acquire_snapshot_certified(&model);

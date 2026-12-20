@@ -69,6 +69,27 @@ pub(crate) fn fx_hash_pair_from_prefix(
     (ha.finish(), hb.finish())
 }
 
+/// Returns `Some(fx_hash_bytes(a))` when `a == b`, interleaving 16 KiB equality checks and
+/// `TextHasher` updates above 32 KiB so equal large buffers stay L1-resident without a second
+/// read pass, bailing on the first differing chunk.
+pub(super) fn eq_and_hash_bytes(a: &[u8], b: &[u8]) -> Option<u64> {
+    const CHUNK_BYTES: usize = 16 * 1024;
+    if a.len() != b.len() {
+        return None;
+    }
+    if a.len() <= CHUNK_BYTES * 2 {
+        return (a == b).then(|| fx_hash_bytes(a));
+    }
+    let mut hasher = TextHasher::new();
+    for (ca, cb) in a.chunks(CHUNK_BYTES).zip(b.chunks(CHUNK_BYTES)) {
+        if ca != cb {
+            return None;
+        }
+        hasher.update(ca);
+    }
+    Some(hasher.finish())
+}
+
 /// Stable per-[`TextEdit`] model identity decoupled from `Arc<History>` so detached
 /// [`TextEdit::view_snapshot`] values preserve focus routing (`same_model` / `weak_history` /
 /// `matches_history`) without sharing or bumping strong/weak counts on the mutable undo stack.
@@ -322,11 +343,8 @@ impl EditRevision {
     }
 
     #[inline]
-    pub(super) fn reset_for_pool(&mut self, ptr: usize, cap: usize, len: usize, certified: Option<u64>) {
+    pub(super) fn reset_for_pool(&mut self) {
         self.reset();
-        if let Some(hash) = certified {
-            self.set_certified_hash(ptr, cap, len, hash);
-        }
         self.pooled = true;
     }
 }

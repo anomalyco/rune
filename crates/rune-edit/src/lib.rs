@@ -477,9 +477,9 @@ impl TextEdit {
     }
 
     /// Like [`Self::refresh_view_snapshot_into`], and when this field is a non-empty plain
-    /// direct-display field (and `dst` is non-secure), fingerprints the live copied bytes during
-    /// the copy (or keeps `dst`'s matching bytes and certified hash when `dst.text` already equals
-    /// `self.text`, assuming `dst.text` was not edited in place while certified).
+    /// direct-display field (and `dst` is non-secure), fingerprints the live bytes during the
+    /// copy (or during a fused read-only equality check when `dst.text` already equals
+    /// `self.text`, skipping clearing and rewriting) while catching out-of-band `text` writes.
     #[doc(hidden)]
     pub fn refresh_view_snapshot_certified_into(&self, dst: &mut TextEdit) {
         self.refresh_view_snapshot_inner(dst, true);
@@ -552,8 +552,10 @@ impl TextEdit {
                 dst.text = next;
                 hash
             }
-        } else if dst.text.len() == text.len() && dst.text.as_bytes() == text.as_bytes() {
-            if should_certify { Some(dst.certified_text_hash().unwrap_or_else(|| secure::fx_hash_bytes(text.as_bytes()))) } else { None }
+        } else if should_certify && let Some(hash) = secure::eq_and_hash_bytes(text.as_bytes(), dst.text.as_bytes()) {
+            Some(hash)
+        } else if !should_certify && dst.text.as_bytes() == text.as_bytes() {
+            None
         } else {
             dst.text.clear();
             if should_certify {
@@ -607,8 +609,8 @@ impl TextEdit {
         dst.drag_anchor.clear();
     }
 
-    /// Clears every non-text field of a non-secure detached snapshot for pooled reuse while
-    /// keeping `self.text` bytes, its heap capacity, any matching certified hash, and `identity`.
+    /// Clears every non-text field of a non-secure detached snapshot (including any cached or
+    /// certified hash) while keeping `self.text` bytes, heap capacity, and `self.identity`.
     /// Returns `false` unchanged if `self.secure` is set so the caller drops and zeroizes it.
     #[doc(hidden)]
     pub fn reset_for_non_secure_pool(&mut self) -> bool {
@@ -616,9 +618,8 @@ impl TextEdit {
             return false;
         }
         self.cancel_composition();
-        let certified = if self.text.is_empty() { None } else { self.certified_text_hash() };
         let Self {
-            text,
+            text: _,
             anchor,
             focus,
             secondary,
@@ -654,7 +655,7 @@ impl TextEdit {
             quote_style,
             drag_anchor,
         } = self;
-        // Keep `text` intact so matching refreshes skip copying/rehashing; drop/resize still wipe.
+        // Keep `text` intact so matching refreshes skip clear/copy; drop and resize still wipe.
         *anchor = 0;
         *focus = 0;
         *secondary = Vec::new();
@@ -675,7 +676,7 @@ impl TextEdit {
         *allowed_marks = None;
         *allowed_blocks = None;
         *edited_tag = EditedTag(false);
-        content_rev.reset_for_pool(text.as_ptr().addr(), text.capacity(), text.len(), certified);
+        content_rev.reset_for_pool();
         *column = Column::Free;
         *affinity = Affinity::Downstream;
         *dir = FieldDir::default();

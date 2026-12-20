@@ -82,7 +82,7 @@ fn refresh_view_snapshot_into_reuses_plain_capacity_and_never_reuses_secure() {
     assert!(dst.certified_text_hash().is_none(), "snapshot refresh must leave certified=false until certified");
 
     // `reset_for_non_secure_pool` retains text bytes and capacity for plain snapshots so matching
-    // refreshes skip copying and rehashing while clearing non-text metadata.
+    // refreshes skip clearing and copying while resetting non-text metadata and cached hashes.
     assert!(dst.reset_for_non_secure_pool());
     assert_eq!(dst.text, edit.text);
     assert_eq!(dst.text.as_ptr(), ptr);
@@ -329,8 +329,8 @@ fn certified_snapshot_hashes_match_xxh64_and_invalidate_on_mutation_or_reallocat
     assert_eq!(snap.certified_text_hash(), Some(h0));
     assert!(model.view_snapshot().certified_text_hash().is_none());
 
-    // Cloning, reassigning same-length buffer, reserving capacity, pushing, editing, or clearing
-    // must all invalidate the certified tag (non-secure pool reset retains matching text + tag).
+    // Cloning, reassigning same-length buffer, reserving capacity, pushing, editing, clearing, or
+    // resetting for pool reuse must all invalidate the certified tag.
     let cloned = snap.clone();
     assert!(
         cloned.certified_text_hash().is_none(),
@@ -914,11 +914,11 @@ fn parked_pool_reset_retains_text_and_refresh_reuses_unchanged_bytes() {
     assert_eq!(dst.certified_text_hash(), Some(h_abcd));
     assert!(!dst.content_rev.is_pooled());
 
-    // Non-secure pool reset keeps text bytes, capacity, and certified hash while clearing state.
+    // Non-secure pool reset keeps text bytes and capacity while clearing state and certified hash.
     assert!(dst.reset_for_non_secure_pool());
     assert!(dst.content_rev.is_pooled());
     assert_eq!((dst.text.as_str(), dst.text.as_ptr(), dst.text.capacity()), ("abcd", ptr, cap));
-    assert_eq!(dst.certified_text_hash(), Some(h_abcd));
+    assert_eq!(dst.certified_text_hash(), None);
     assert_eq!((dst.anchor, dst.focus, dst.focused, dst.content_revision()), (0, 0, false, 0));
     assert!(dst.last_edit().is_none() && dst.prev_edit().is_none());
 
@@ -948,6 +948,36 @@ fn parked_pool_reset_retains_text_and_refresh_reuses_unchanged_bytes() {
     edit.refresh_view_snapshot_certified_into(&mut dst);
     assert_eq!((dst.text.as_str(), dst.text.as_ptr(), dst.text.capacity()), ("abxd", ptr, cap));
     assert_eq!(dst.certified_text_hash(), Some(h_abxd));
+
+    // Same-length in-place mutation of a certified `dst` must never yield a stale hash, either on
+    // a direct refresh or after `reset_for_non_secure_pool` (when `edit` matches the new bytes).
+    dst.text.replace_range(2..3, "y");
+    edit.text.replace_range(2..3, "y");
+    let h_abyd = TextEdit::hash_bytes(b"abyd");
+    assert_ne!(h_abyd, h_abxd);
+    edit.refresh_view_snapshot_certified_into(&mut dst);
+    assert_eq!((dst.text.as_ptr(), dst.certified_text_hash()), (ptr, Some(h_abyd)));
+
+    dst.text.replace_range(2..3, "z");
+    assert!(dst.reset_for_non_secure_pool());
+    assert_eq!(dst.certified_text_hash(), None);
+    edit.text.replace_range(2..3, "z");
+    let h_abzd = TextEdit::hash_bytes(b"abzd");
+    assert_ne!(h_abzd, h_abyd);
+    edit.refresh_view_snapshot_certified_into(&mut dst);
+    assert_eq!((dst.text.as_ptr(), dst.certified_text_hash()), (ptr, Some(h_abzd)));
+
+    // Chunked (> 32 KiB) fused equality + hash matches full hash and catches a tail mismatch.
+    let mut big = TextEdit::new("m".repeat(40 * 1024));
+    let mut big_dst = big.view_snapshot_certified();
+    let big_ptr = big_dst.text.as_ptr();
+    assert!(big_dst.reset_for_non_secure_pool());
+    big.refresh_view_snapshot_certified_into(&mut big_dst);
+    assert_eq!((big_dst.text.as_ptr(), big_dst.certified_text_hash()), (big_ptr, Some(TextEdit::hash_bytes(big.text.as_bytes()))));
+    let tail = big.text.len() - 1;
+    big.text.replace_range(tail..=tail, "n");
+    big.refresh_view_snapshot_certified_into(&mut big_dst);
+    assert_eq!((big_dst.text.as_ptr(), big_dst.certified_text_hash()), (big_ptr, Some(TextEdit::hash_bytes(big.text.as_bytes()))));
 
     // Non-direct-display model with matching bytes keeps allocation but clears certification.
     edit.set_concealed(vec![0..1]);
