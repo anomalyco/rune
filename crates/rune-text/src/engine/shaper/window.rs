@@ -586,15 +586,15 @@ fn itemize_segments_by_runs(
     let (mut resolved_script, mut cjk_common_seen) = (UnicodeScript::Common, false);
     let (mut single_style, mut uniform_font, mut all_ascii_punct) = (true, true, true);
     macro_rules! flush {
-        ($eb:expr, $ec:expr) => {{
+        (@push $eb:expr, $ec:expr) => {
             out.push(ItemizedSegment {
                 byte_range: seg_start_b..$eb, char_range: seg_start_c..$ec,
                 style_index: start_si, bidi_level: start_lvl,
                 script: resolved_iso_script(resolved_script, cjk_common_seen),
                 single_style, uniform_font_query: uniform_font, all_ascii_or_ext_punct: all_ascii_punct,
-            });
-            has_seg = false;
-        }};
+            })
+        };
+        ($eb:expr, $ec:expr) => {{ flush!(@push $eb, $ec); has_seg = false; }};
     }
     macro_rules! absorb_ascii {
         ($slice:expr) => {{
@@ -703,7 +703,7 @@ fn itemize_segments_by_runs(
             }
         }
     }
-    if has_seg { flush!(text.len(), infos.len()); }
+    if has_seg { flush!(@push text.len(), infos.len()); }
 }
 
 fn itemize_segments_scalar(

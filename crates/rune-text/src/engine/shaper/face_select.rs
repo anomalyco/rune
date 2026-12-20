@@ -144,6 +144,7 @@ impl FirstFaceCache {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(in crate::engine) fn get_or_insert(&mut self, collection: &FontCollection, families: &[FamilyId], attrs: Attributes) -> Option<MatchedFace> {
         self.get_or_insert_ref(collection, families, attrs).map(Cow::into_owned)

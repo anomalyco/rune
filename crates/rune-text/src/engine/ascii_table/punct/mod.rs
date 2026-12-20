@@ -35,7 +35,7 @@ use super::audit::GposVar;
 use super::context::gpos_has_contextual;
 use super::face_cache::FaceAuditCache;
 use super::{
-    ALL_AUDITED_MASK, ASCII_COUNT, ASCII_END, ASCII_START, PRINTABLE_MASK, TOTAL_SLOTS, has_byte,
+    ALL_AUDITED_MASK, ASCII_COUNT, ASCII_START, PRINTABLE_MASK, TOTAL_SLOTS, has_byte,
     round_f32_to_i32, slot_to_byte,
 };
 

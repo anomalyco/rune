@@ -893,12 +893,11 @@ mod tests {
 
         // Split `synth` + `variations` hashes and matches identically, with zero materialization on hits.
         let _ = take_hot_owned();
-        let k_split = AsciiHotKeyRef::try_new(
-            7, 1, 14, true, &[(*b"wght", 600.0)], &[Variation::new(*b"opsz", 16.0)], &f6,
-        ).unwrap();
-        let k_flat = AsciiHotKeyRef::try_new(
-            7, 1, 14, true, &[], &[Variation::new(*b"wght", 600.0), Variation::new(*b"opsz", 16.0)], &f6,
-        ).unwrap();
+        let s1 = [(*b"wght", 600.0)];
+        let v1 = [Variation::new(*b"opsz", 16.0)];
+        let v2 = [Variation::new(*b"wght", 600.0), Variation::new(*b"opsz", 16.0)];
+        let k_split = AsciiHotKeyRef::try_new(7, 1, 14, true, &s1, &v1, &f6).unwrap();
+        let k_flat = AsciiHotKeyRef::try_new(7, 1, 14, true, &[], &v2, &f6).unwrap();
         hot.insert(&k_split, 2, 5);
         assert_eq!(take_hot_owned(), 1);
         for _ in 0..8 {
