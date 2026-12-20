@@ -44,7 +44,7 @@ serde_json = { workspace = true, optional = true }
 rune-fs-watch = { workspace = true, optional = true }
 
 [dev-dependencies]
-rune = { workspace = true, features = ["embedded-fonts", "text-full"] }
+rune = { workspace = true, features = ["a11y-tree", "embedded-fonts", "json", "text-full"] }
 
 [lints]
 workspace = true
