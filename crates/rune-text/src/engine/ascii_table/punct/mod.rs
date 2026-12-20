@@ -36,7 +36,7 @@ use super::context::gpos_has_contextual;
 use super::face_cache::FaceAuditCache;
 use super::index::SlotReach;
 use super::{
-    ALL_AUDITED_MASK, ASCII_COUNT, ASCII_END, ASCII_START, PRINTABLE_MASK, TOTAL_SLOTS, has_byte,
+    ALL_AUDITED_MASK, ASCII_COUNT, ASCII_START, PRINTABLE_MASK, TOTAL_SLOTS, has_byte,
     round_f32_to_i32, slot_to_byte,
 };
 
@@ -47,7 +47,7 @@ pub(crate) const UI_PUNCT_COUNT: usize = 10;
 /// Total number of scalars eligible for the extended ASCII shaping fast path (`0x10..=0x1D`).
 pub(super) const PUNCT_COUNT: usize = 14;
 /// Base virtual token byte inside `u128` masks (`0x10..=0x1D`), disjoint from `ALL_AUDITED_MASK`.
-pub(super) const PUNCT_BIT_BASE: u8 = 0x10;
+pub(in crate::engine) const PUNCT_BIT_BASE: u8 = 0x10;
 /// Low-14-bit mask covering every [`PUNCT_CHARS`] slot.
 pub(super) const PUNCT_ALL_MASK: u16 = (1_u16 << PUNCT_COUNT) - 1;
 /// Slot mask for default-ignorable zero-width format controls (`U+200B`, `U+2066`, `U+2069`).
@@ -184,18 +184,29 @@ fn scan_ascii_punct_with(
 ) -> Option<u128> {
     let mut all = 0_u128;
     let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b < 0x80 {
-            if matches!(b, ASCII_START..=ASCII_END | b'\r' | b'\n') {
-                all |= 1_u128 << b;
+    let len = bytes.len();
+    while i < len {
+        if bytes[i] < 0x80 {
+            let mut ascii = 0_u128;
+            while i + 4 <= len {
+                let (b0, b1, b2, b3) = (bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]);
+                if (b0 | b1 | b2 | b3) >= 0x80 {
+                    break;
+                }
+                ascii |= (1_u128 << b0) | (1_u128 << b1) | (1_u128 << b2) | (1_u128 << b3);
+                i += 4;
+            }
+            while i < len && bytes[i] < 0x80 {
+                ascii |= 1_u128 << bytes[i];
                 i += 1;
-            } else {
+            }
+            if (ascii & !ALL_AUDITED_MASK) != 0 {
                 return None;
             }
-        } else if let Some((slot, len)) = decode(bytes, i) {
+            all |= ascii;
+        } else if let Some((slot, nlen)) = decode(bytes, i) {
             all |= 1_u128 << (PUNCT_BIT_BASE + slot as u8);
-            i += len;
+            i += nlen;
         } else {
             return None;
         }
@@ -233,7 +244,7 @@ pub(crate) fn scan_run_ascii(bytes: &[u8], is_ascii_len: bool, allow_punct: bool
 
 /// Verified per-`ShapePlan` side table for [`PUNCT_CHARS`] attached to [`AsciiShapeTable`].
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
-pub(super) struct UiPunctTable {
+pub(in crate::engine) struct UiPunctTable {
     #[cfg(test)]
     pub(super) eligible_mask: u16,
     #[cfg(not(test))]
@@ -264,7 +275,7 @@ impl UiPunctTable {
     }
 
     #[inline]
-    pub(super) const fn hidden_ignorable_mask(&self) -> u16 {
+    pub(in crate::engine) const fn hidden_ignorable_mask(&self) -> u16 {
         self.hidden_ignorable_mask
     }
 
@@ -279,22 +290,22 @@ impl UiPunctTable {
     }
 
     #[inline]
-    pub(super) const fn glyph_id(&self, slot: usize) -> u16 {
+    pub(in crate::engine) const fn glyph_id(&self, slot: usize) -> u16 {
         self.glyph_id[slot]
     }
 
     #[inline]
-    pub(super) const fn base_x_advance(&self, slot: usize) -> i32 {
+    pub(in crate::engine) const fn base_x_advance(&self, slot: usize) -> i32 {
         self.base_x_advance[slot]
     }
 
     #[inline]
-    pub(super) const fn has_kerning_for(&self, used_mask: u128) -> bool {
+    pub(in crate::engine) const fn has_kerning_for(&self, used_mask: u128) -> bool {
         (used_mask & self.kern_first_mask) != 0 && (used_mask & self.kern_second_mask) != 0
     }
 
     #[inline]
-    pub(super) fn pair_delta(&self, t1: u8, t2: u8) -> i32 {
+    pub(in crate::engine) fn pair_delta(&self, t1: u8, t2: u8) -> i32 {
         if !has_byte(self.kern_first_mask, t1) || !has_byte(self.kern_second_mask, t2) {
             return 0;
         }
