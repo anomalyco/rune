@@ -589,39 +589,93 @@ impl std::fmt::Display for Summary {
 
     static LAYERS: Mutex<Vec<Hooked>> = Mutex::new(Vec::new());
 
+    /// Cached `(hooked_class, base_class)` for the first hooked `CAMetalLayer` class so the
+    /// unobserved `nextDrawable` fast path resolves `super` without locking `LAYERS` or walking
+    /// the superclass chain, while still routing KVO or distinct subclasses via `original_class`.
+    static FAST_BASE: OnceLock<(&'static Class, &'static Class)> = OnceLock::new();
+
+    #[inline]
+    fn fast_or_original_base(this: *mut AnyObject) -> Option<&'static Class> {
+        // SAFETY: `this` is a valid hooked Objective-C object pointer (or null).
+        let this_ref = unsafe { this.as_ref() };
+        let cls = this_ref.and_then(object_class)?;
+        if let Some(&(hooked, base)) = FAST_BASE.get()
+            && ptr::eq(cls, hooked)
+        {
+            return Some(base);
+        }
+        Some(original_class(cls))
+    }
+
     unsafe extern "C-unwind" fn next_drawable(this: *mut AnyObject, _: Sel) -> *mut AnyObject {
+        if super::metal_log::active_handlers() == 0 {
+            let Some(base) = fast_or_original_base(this) else { return ptr::null_mut(); };
+            // SAFETY: `base` is the layer's original CAMetalLayer class; the result is +0.
+            let drawable: *mut AnyObject = unsafe { msg_send_super![this, ptr::from_ref(base), nextDrawable] };
+            return drawable;
+        }
         let addr = this.addr();
-        let hooked = LAYERS.lock().unwrap().iter().find(|h| h.addr == addr).map(|h| (h.base, h.log.clone()));
-        let base = match hooked {
-            Some((base, _)) => base,
+        let hooked = {
+            let layers = LAYERS.lock().unwrap();
+            layers.iter().find(|h| h.addr == addr).map(|h| {
+                (h.base, h.log.needs_handler().then(|| Arc::clone(&h.log)))
+            })
+        };
+        let (base, log) = match hooked {
+            Some(entry) => entry,
             // The hook dropped while another subclass (key-value observing) sat on top of ours,
             // so the class stayed. Skip every hooked class, or `super` lands back here.
             None => {
-                // SAFETY: `this` is a valid hooked Objective-C object pointer.
-                let this_ref = unsafe { this.as_ref() };
-                let Some(cls) = this_ref.and_then(object_class) else { return ptr::null_mut(); };
-                original_class(cls)
+                let Some(base) = fast_or_original_base(this) else { return ptr::null_mut(); };
+                (base, None)
             }
         };
         // SAFETY: `base` is the layer's original CAMetalLayer class; the result is +0.
         let drawable: *mut AnyObject = unsafe { msg_send_super![this, ptr::from_ref(base), nextDrawable] };
-        if let (Some((_, log)), Some(raw)) = (hooked, NonNull::new(drawable)) {
+        if let (Some(log), Some(raw)) = (log, NonNull::new(drawable)) {
             let seq = log.claim_drawable();
-            // Captures only `Arc<Log>` (align 8) and `u64` (align 8), so closure align <= 16.
-            let handler: RcBlock<dyn Fn(NonNull<MTLDrawable>)> =
-                RcBlock::new(move |d: NonNull<MTLDrawable>| {
-                    // SAFETY: Metal passes the presented drawable for the handler's duration.
-                    let at = unsafe { d.as_ref() }.presented_time();
-                    if log.record_presented(seq, at) { wake_main(); }
-                });
-            // SAFETY: nextDrawable returns a CAMetalDrawable, which conforms to MTLDrawable;
-            // Metal copies the block, which is `'static` and captures only `Arc<Log>` and `u64`.
-            unsafe {
-                let drawable = raw.cast::<MTLDrawable>().as_ref();
-                drawable.add_presented_handler(handler.as_ptr());
-            }
+            // SAFETY: `nextDrawable` returns a live `CAMetalDrawable` (conforming to
+            // `MTLDrawable`) prior to presentation.
+            unsafe { install_presented_handler(log, seq, raw); }
         }
         drawable
+    }
+
+    /// Registers `addPresentedHandler:` for `seq` on `raw`.
+    ///
+    /// # Safety
+    /// `raw` must point to a live `CAMetalDrawable` (conforming to `MTLDrawable`) prior to
+    /// `presentDrawable:` or `present`.
+    unsafe fn install_presented_handler(log: Arc<Log>, seq: u64, raw: NonNull<AnyObject>) {
+        // Captures only `Arc<Log>` (align 8) and `u64` (align 8), so closure align <= 16.
+        let handler: RcBlock<dyn Fn(NonNull<MTLDrawable>)> =
+            RcBlock::new(move |d: NonNull<MTLDrawable>| {
+                // SAFETY: Metal passes the presented drawable for the handler's duration.
+                let at = unsafe { d.as_ref() }.presented_time();
+                if log.record_presented(seq, at) { wake_main(); }
+            });
+        // SAFETY: caller guarantees `raw` is a live `CAMetalDrawable` (conforming to
+        // `MTLDrawable`); Metal copies the `'static` block capturing only `Arc<Log>` and `u64`.
+        unsafe {
+            let drawable = raw.cast::<MTLDrawable>().as_ref();
+            drawable.add_presented_handler(handler.as_ptr());
+        }
+    }
+
+    /// Attaches `addPresentedHandler:` directly to an already-acquired, not-yet-presented
+    /// `SurfaceTexture` when a consumer (such as a late `Tx::after_presented` queued during
+    /// `step_runtime`) appears after an unobserved `nextDrawable` call.
+    #[doc(hidden)] pub fn attach_presented_handler(
+        texture: &rune_gpu::SurfaceTexture,
+        log: Arc<Log>,
+    ) -> Option<u64> {
+        crate::gpu::with_drawable(texture, |drawable| {
+            let seq = log.claim_drawable_seq();
+            // SAFETY: `with_drawable` borrows a live `CAMetalDrawable` (conforming to
+            // `MTLDrawable`) held by `texture` prior to presentation.
+            unsafe { install_presented_handler(log, seq, NonNull::from(drawable)); }
+            seq
+        })
     }
 
     const HOOKED_PREFIX: &str = "RunePresentTimed_";
@@ -667,6 +721,7 @@ impl std::fmt::Display for Summary {
         layer: Retained<AnyObject>,
         base: &'static Class,
         class: &'static Class,
+        log: Arc<Log>,
     }
 
     impl LayerHook {
@@ -689,10 +744,14 @@ impl std::fmt::Display for Summary {
             // SAFETY: `isKindOfClass:` takes any registered class pointer and returns `BOOL`.
             let is_metal: BOOL = unsafe { msg_send![&*layer, isKindOfClass: ptr::from_ref(metal)] };
             if !from_objc_bool(is_metal) { return None; }
-            Self::hook_instance(layer, log)
+            Self::hook_instance_inner(layer, log, true)
         }
 
         #[doc(hidden)] pub fn hook_instance(layer: Retained<AnyObject>, log: Arc<Log>) -> Option<Self> {
+            Self::hook_instance_inner(layer, log, false)
+        }
+
+        fn hook_instance_inner(layer: Retained<AnyObject>, log: Arc<Log>, cache_base: bool) -> Option<Self> {
             // SAFETY: `layer` is a live ObjC object; never place a subclass above KVO's.
             let observed = unsafe { crate::platform::macos::kvo_observed(&layer) };
             if observed { return None; }
@@ -702,12 +761,16 @@ impl std::fmt::Display for Summary {
             } else {
                 (current, hooked_class(current)?)
             };
-            LAYERS.lock().unwrap().push(Hooked { addr: layer.as_ptr().addr(), base, log });
+            if cache_base {
+                FAST_BASE.get_or_init(|| (class, base));
+            }
+            log.attach_hook();
+            LAYERS.lock().unwrap().push(Hooked { addr: layer.as_ptr().addr(), base, log: Arc::clone(&log) });
             if !ptr::eq(current, class) {
                 // SAFETY: the subclass adds no ivars, so the instance layout is unchanged.
                 unsafe { let _ = object_setClass(layer.as_ptr(), ptr::from_ref(class)); }
             }
-            Some(LayerHook { layer, base, class })
+            Some(LayerHook { layer, base, class, log })
         }
     }
 
@@ -720,6 +783,7 @@ impl std::fmt::Display for Summary {
             }
             let addr = self.layer.as_ptr().addr();
             LAYERS.lock().unwrap().retain(|h| h.addr != addr);
+            self.log.detach_hook();
         }
     }
 

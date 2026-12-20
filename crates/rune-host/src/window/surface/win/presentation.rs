@@ -449,8 +449,10 @@ impl Win {
     /// Stops a coasting macOS display link once its keep-alive budget hits zero (zero redraws).
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub fn stop_expired_pacing(&mut self) {
-        if let Some(pacing) = &mut self.native.pacing {
-            pacing.stop_expired();
+        if self.native.pacing.as_mut().is_some_and(|p| p.stop_expired())
+            && let Some(log) = self.native.present_log.as_ref()
+        {
+            log.note_fifo_acquire(None, None);
         }
     }
 
@@ -463,6 +465,10 @@ impl Win {
         #[cfg(target_os = "macos")]
         if let Some(pacing) = &mut self.native.pacing {
             pacing.stop();
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(log) = self.native.present_log.as_ref() {
+            log.note_fifo_acquire(None, None);
         }
         #[cfg(target_os = "macos")]
         self.native.slot_wake.clear_retry();

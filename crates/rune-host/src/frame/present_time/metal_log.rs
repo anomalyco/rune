@@ -5,7 +5,7 @@ use crate::frame::stage::CompletedPresentTime;
 use crate::time::Instant;
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::platform::present_drain::{PACING_RING_CAP, PacingRing};
@@ -17,6 +17,22 @@ const MAX_CADENCE_GAP: Duration = Duration::from_millis(500);
 const BUNCHED_THRESHOLD_SECS: f64 = 0.002;
 /// Fixed ring capacity for in-flight `(drawable_seq, frame_seq, target)` observation entries.
 const OBS_SUBMITTED_CAP: usize = 16;
+/// Sentinel stored in `Log::last_burst_target_ns` when no prior FIFO tick target is active.
+const NO_BURST_TARGET: i64 = i64::MIN;
+
+/// Hooked Metal layers whose [`Log`] currently requires `addPresentedHandler:`.
+/// Read lock-free on `nextDrawable`'s fast path; updated only under [`HANDLER_GATE`].
+static ACTIVE_HANDLERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Leaf lock serializing `needs_handler` and `hooked_count` transitions against
+/// [`ACTIVE_HANDLERS`]. Never locks `Log::pacing`, `Log::callback_presented`, or `LAYERS`.
+static HANDLER_GATE: Mutex<()> = Mutex::new(());
+
+/// Current count of hooked Metal layers requiring an `addPresentedHandler:` callback.
+#[inline]
+#[doc(hidden)] pub fn active_handlers() -> usize {
+    ACTIVE_HANDLERS.load(Ordering::Acquire)
+}
 
 /// Monotonic scanout cadence counters tracked per Metal layer with zero heap allocations.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -248,6 +264,17 @@ fn signed_us_diff(shown: Instant, target: Instant) -> i32 {
     /// Wake the main run loop when a drawable is reported skipped during launch
     /// (`LaunchDisplay`).
     watch_skip: AtomicBool,
+    /// True while consecutive display-synced FIFO acquires stay inside `PresentDrain`'s
+    /// `7/4 * hw_period` natural-gap window.
+    sustained_burst: AtomicBool,
+    /// Cached result of [`Self::compute_needs_handler`]; starts `true` until `on_screen > 0`.
+    needs_handler: AtomicBool,
+    /// Number of live `LayerHook` instances attached to this log (guarded by [`HANDLER_GATE`]).
+    hooked_count: AtomicUsize,
+    /// Reference instant for encoding `last_burst_target_ns` as signed nanoseconds.
+    burst_epoch: Instant,
+    /// Last FIFO display-link target relative to `burst_epoch`, or [`NO_BURST_TARGET`].
+    last_burst_target_ns: AtomicI64,
     /// Recent `(seq, presentedTime)` completions for display-link queue draining, scanout
     /// cadence counters, and gated `CompletedPresentTime` delivery.
     pacing: Mutex<PacingAndScanout>,
@@ -279,6 +306,11 @@ impl Log {
             skipped: AtomicU64::new(0),
             watch: AtomicBool::new(false),
             watch_skip: AtomicBool::new(false),
+            sustained_burst: AtomicBool::new(false),
+            needs_handler: AtomicBool::new(true),
+            hooked_count: AtomicUsize::new(0),
+            burst_epoch: crate::time::now(),
+            last_burst_target_ns: AtomicI64::new(NO_BURST_TARGET),
             pacing: Mutex::new(PacingAndScanout::default()),
         }
     }
@@ -289,10 +321,121 @@ impl Log {
         Self::new(false, false)
     }
 
+    /// Whether this log currently requires `addPresentedHandler:` on newly acquired drawables.
+    #[inline]
+    #[doc(hidden)] pub fn needs_handler(&self) -> bool {
+        self.needs_handler.load(Ordering::Acquire)
+    }
+
+    /// Whether temporary `Tx::after_presented` / retained-present callback buffering is active
+    /// (always `false` when `App::on_frame_presented` permanently owns this log).
+    #[inline]
+    #[doc(hidden)] pub fn has_temporary_callbacks(&self) -> bool {
+        !self.callbacks_permanent && self.callbacks.load(Ordering::Relaxed)
+    }
+
+    /// Registers a newly attached `LayerHook` with the process-wide active-handler count.
+    #[doc(hidden)] pub fn attach_hook(&self) {
+        let _gate = crate::sync::lock_unpoisoned(&HANDLER_GATE);
+        self.hooked_count.fetch_add(1, Ordering::Relaxed);
+        if self.needs_handler.load(Ordering::Relaxed) {
+            ACTIVE_HANDLERS.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Unregisters a dropped `LayerHook` from the process-wide active-handler count.
+    #[doc(hidden)] pub fn detach_hook(&self) {
+        let _gate = crate::sync::lock_unpoisoned(&HANDLER_GATE);
+        let prev = self.hooked_count.fetch_sub(1, Ordering::Relaxed);
+        debug_assert!(prev > 0);
+        if self.needs_handler.load(Ordering::Relaxed) {
+            let prev_active = ACTIVE_HANDLERS.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(prev_active > 0);
+        }
+    }
+
+    #[inline]
+    fn compute_needs_handler(&self) -> bool {
+        self.traced
+            || self.callbacks_permanent
+            || self.on_screen.load(Ordering::Acquire) == 0
+            || self.callbacks.load(Ordering::Acquire)
+            || self.obs_active.load(Ordering::Acquire)
+            || self.watch.load(Ordering::Acquire)
+            || self.watch_skip.load(Ordering::Acquire)
+            || self.sustained_burst.load(Ordering::Acquire)
+    }
+
+    fn recompute_needs_handler(&self) {
+        if self.traced || self.callbacks_permanent {
+            return;
+        }
+        let _gate = crate::sync::lock_unpoisoned(&HANDLER_GATE);
+        let want = self.compute_needs_handler();
+        if want == self.needs_handler.load(Ordering::Relaxed) {
+            return;
+        }
+        let hooked = self.hooked_count.load(Ordering::Relaxed);
+        if want {
+            if hooked > 0 {
+                ACTIVE_HANDLERS.fetch_add(hooked, Ordering::AcqRel);
+            }
+            self.needs_handler.store(true, Ordering::Release);
+        } else {
+            self.needs_handler.store(false, Ordering::Release);
+            if hooked > 0 {
+                let prev = ACTIVE_HANDLERS.fetch_sub(hooked, Ordering::AcqRel);
+                debug_assert!(prev >= hooked);
+            }
+        }
+    }
+
+    #[inline]
+    fn set_flag(&self, flag: &AtomicBool, on: bool) {
+        if flag.load(Ordering::Relaxed) != on && flag.swap(on, Ordering::AcqRel) != on {
+            self.recompute_needs_handler();
+        }
+    }
+
+    /// Updates the sustained-burst gate before a macOS drawable acquire using `PresentDrain`'s
+    /// `7/4 * hw_period` natural-gap threshold. Reacquires carrying the same display-link `target`
+    /// preserve the current burst state; non-tick, hidden, live-resize, transactional, or non-FIFO
+    /// acquires pass `None` to clear it immediately.
+    #[doc(hidden)] pub fn note_fifo_acquire(&self, target: Option<Instant>, hw_period: Option<Duration>) {
+        let Some((target, hw_period)) = target.zip(hw_period).filter(|(_, p)| !p.is_zero()) else {
+            if self.last_burst_target_ns.load(Ordering::Relaxed) != NO_BURST_TARGET {
+                self.last_burst_target_ns.store(NO_BURST_TARGET, Ordering::Relaxed);
+            }
+            self.set_flag(&self.sustained_burst, false);
+            return;
+        };
+        let target_ns = if target >= self.burst_epoch {
+            target.duration_since(self.burst_epoch).as_nanos().min(i64::MAX as u128) as i64
+        } else {
+            -(self.burst_epoch.duration_since(target).as_nanos().min(i64::MAX as u128) as i64)
+        };
+        let prev_ns = self.last_burst_target_ns.load(Ordering::Relaxed);
+        if prev_ns == target_ns {
+            return;
+        }
+        self.last_burst_target_ns.store(target_ns, Ordering::Relaxed);
+        let threshold_ns = hw_period.as_nanos().saturating_mul(7) / 4;
+        let is_burst = prev_ns != NO_BURST_TARGET
+            && target_ns > prev_ns
+            && u128::from(target_ns.abs_diff(prev_ns)) < threshold_ns;
+        self.set_flag(&self.sustained_burst, is_burst);
+    }
+
+    /// Allocates the next drawable sequence without updating the one-shot `acquired` slot
+    /// (used when attaching `addPresentedHandler:` directly to an already-acquired drawable).
+    #[doc(hidden)] pub fn claim_drawable_seq(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     /// Allocates and stores the next acquired drawable sequence number.
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub fn claim_drawable(&self) -> u64 {
-        let seq = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let seq = self.claim_drawable_seq();
         self.acquired.store(seq, Ordering::Release);
         seq
     }
@@ -353,7 +496,9 @@ impl Log {
                 let (now, media_now) = sample_clock();
                 instant_at(now, media_now, at)
             });
-            self.on_screen.fetch_max(seq, Ordering::AcqRel);
+            if self.on_screen.fetch_max(seq, Ordering::AcqRel) == 0 && seq > 0 {
+                self.recompute_needs_handler();
+            }
         } else {
             self.skipped.fetch_max(seq, Ordering::AcqRel);
             wake |= self.watch_skip.load(Ordering::Acquire);
@@ -383,10 +528,16 @@ impl Log {
         if self.obs_active.load(Ordering::Relaxed) == active {
             return;
         }
-        let mut pacing = crate::sync::lock_unpoisoned(&self.pacing);
-        self.obs_active.store(active, Ordering::Release);
-        if !active {
-            pacing.obs.clear();
+        let changed = {
+            let mut pacing = crate::sync::lock_unpoisoned(&self.pacing);
+            let was = self.obs_active.swap(active, Ordering::AcqRel);
+            if !active {
+                pacing.obs.clear();
+            }
+            was != active
+        };
+        if changed {
+            self.recompute_needs_handler();
         }
     }
 
@@ -537,10 +688,13 @@ impl Log {
 
     /// Discards unconsumed display-link pacing completions (e.g. after surface replacement).
     #[doc(hidden)] pub fn clear_pacing(&self) {
-        let mut pacing = crate::sync::lock_unpoisoned(&self.pacing);
-        pacing.ring.clear();
-        pacing.obs.clear();
-        pacing.scanout.last_presented_secs = None;
+        {
+            let mut pacing = crate::sync::lock_unpoisoned(&self.pacing);
+            pacing.ring.clear();
+            pacing.obs.clear();
+            pacing.scanout.last_presented_secs = None;
+        }
+        self.note_fifo_acquire(None, None);
     }
 
     /// Updates the callback watch flag directly.
@@ -561,13 +715,19 @@ impl Log {
         if self.callbacks_permanent {
             return;
         }
-        let mut buf = crate::sync::lock_unpoisoned(&self.callback_presented);
-        if active {
-            buf.watch = true;
-            self.callbacks.store(true, Ordering::Release);
-        } else {
-            self.callbacks.store(false, Ordering::Release);
-            buf.watch = false;
+        let changed = {
+            let mut buf = crate::sync::lock_unpoisoned(&self.callback_presented);
+            if active {
+                buf.watch = true;
+                !self.callbacks.swap(true, Ordering::AcqRel)
+            } else {
+                let was = self.callbacks.swap(false, Ordering::AcqRel);
+                buf.watch = false;
+                was
+            }
+        };
+        if changed {
+            self.recompute_needs_handler();
         }
     }
 
@@ -578,15 +738,24 @@ impl Log {
         if self.callbacks_permanent {
             return;
         }
-        let mut buf = crate::sync::lock_unpoisoned(&self.callback_presented);
-        self.callbacks.store(false, Ordering::Release);
-        buf.watch = false;
-        buf.entries.clear();
+        let changed = {
+            let mut buf = crate::sync::lock_unpoisoned(&self.callback_presented);
+            let was = self.callbacks.swap(false, Ordering::AcqRel);
+            buf.watch = false;
+            buf.entries.clear();
+            was
+        };
+        if changed {
+            self.recompute_needs_handler();
+        }
     }
 
     /// The drawable the last `nextDrawable` returned, once.
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub fn acquired(&self) -> Option<u64> {
+        if self.acquired.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         Some(self.acquired.swap(0, Ordering::AcqRel)).filter(|seq| *seq != 0)
     }
 
@@ -614,13 +783,13 @@ impl Log {
 
     /// While on, each drawable whose presented handler runs wakes the main run loop (`Shadow`).
     #[doc(hidden)] pub fn watch(&self, on: bool) {
-        self.watch.store(on, Ordering::Release);
+        self.set_flag(&self.watch, on);
     }
 
     /// While on, a skipped drawable (`presentedTime == 0.0`) wakes the main run loop so
     /// launch recovery can react without waiting for another event.
     #[doc(hidden)] pub fn watch_skip(&self, on: bool) {
-        self.watch_skip.store(on, Ordering::Release);
+        self.set_flag(&self.watch_skip, on);
     }
 
     #[cfg(any(test, feature = "test-hooks"))]

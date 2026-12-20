@@ -534,6 +534,7 @@ impl WindowFrame<'_> {
         };
         #[cfg(target_os = "macos")]
         if !self.state.hidden
+            && self.state.drawable.is_some()
             && (self.host.app.rt().has_pending_after_presented()
                 || self.host.app.rt().wants_present_feedback())
             && l.native.present.is_some()
