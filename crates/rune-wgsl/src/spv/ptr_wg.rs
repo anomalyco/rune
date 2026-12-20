@@ -192,8 +192,15 @@ fn push_scoped_block<'a>(work: &mut Vec<ReachWork<'a>>, stmts: &'a [Stmt]) {
     work.push(ReachWork::PushScope);
 }
 
-fn is_shadowed(scopes: &[HashSet<&str>], name: &str) -> bool {
-    scopes.iter().rev().any(|s| s.contains(name))
+fn bind_shadow<'a>(
+    locals: &mut Vec<&'a str>,
+    globals: &HashSet<&str>,
+    helpers: &HashMap<&str, &FnDecl>,
+    name: &'a str,
+) {
+    if (globals.contains(name) || helpers.contains_key(name)) && !locals.contains(&name) {
+        locals.push(name);
+    }
 }
 
 /// Returns `(reachable_fns, reachable_globals)` statically reachable from `entry_name`,
@@ -209,21 +216,28 @@ pub(super) fn collect_reachable<'a>(
     let (mut visited_fns, mut reachable_globals) = (HashSet::new(), HashSet::new());
     let mut fn_worklist: Vec<&'a FnDecl> = module.ast.functions.iter()
         .filter(|f| f.name == entry_name && entry_stage(&f.attrs).is_some()).collect();
-    let mut scopes: Vec<HashSet<&'a str>> = Vec::new();
+    let mut locals: Vec<&'a str> = Vec::new();
+    let mut marks: Vec<usize> = Vec::new();
     let mut work: Vec<ReachWork<'a>> = Vec::new();
     while let Some(decl) = fn_worklist.pop() {
         if !visited_fns.insert(decl.name.as_str()) {
             continue;
         }
-        scopes.clear();
-        scopes.push(decl.params.iter().map(|p| p.name.as_str()).collect());
-        scopes.push(HashSet::new());
+        locals.clear();
+        marks.clear();
+        for p in &decl.params {
+            bind_shadow(&mut locals, &globals, &helpers, p.name.as_str());
+        }
         work.extend(decl.body.iter().rev().map(ReachWork::Stmt));
         while let Some(item) = work.pop() {
             match item {
-                ReachWork::PushScope => scopes.push(HashSet::new()),
-                ReachWork::PopScope => { scopes.pop(); }
-                ReachWork::Bind(name) => { if let Some(top) = scopes.last_mut() { top.insert(name); } }
+                ReachWork::PushScope => marks.push(locals.len()),
+                ReachWork::PopScope => {
+                    if let Some(mark) = marks.pop() {
+                        locals.truncate(mark);
+                    }
+                }
+                ReachWork::Bind(name) => bind_shadow(&mut locals, &globals, &helpers, name),
                 ReachWork::Stmt(stmt) => match stmt {
                     Stmt::Block(stmts) => push_scoped_block(&mut work, stmts),
                     Stmt::Let { name, init, .. } | Stmt::Const { name, init, .. } => {
@@ -278,8 +292,9 @@ pub(super) fn collect_reachable<'a>(
                 ReachWork::Expr(expr) => match expr {
                     Expr::Lit(_) => {}
                     Expr::Ident(name) => {
-                        if !is_shadowed(&scopes, name) && globals.contains(name.as_str()) {
-                            reachable_globals.insert(name.as_str());
+                        let key = name.as_str();
+                        if globals.contains(key) && !locals.contains(&key) {
+                            reachable_globals.insert(key);
                         }
                     }
                     Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => {
@@ -290,9 +305,10 @@ pub(super) fn collect_reachable<'a>(
                         work.push(ReachWork::Expr(left));
                     }
                     Expr::Call { callee, template_args, args } => {
-                        if !is_shadowed(&scopes, callee)
-                            && let Some(&target) = helpers.get(callee.as_str())
+                        let key = callee.as_str();
+                        if let Some(&target) = helpers.get(key)
                             && !visited_fns.contains(target.name.as_str())
+                            && !locals.contains(&key)
                         {
                             fn_worklist.push(target);
                         }

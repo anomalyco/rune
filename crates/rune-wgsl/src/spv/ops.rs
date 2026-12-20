@@ -3,8 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
-
 use super::{GLSL_PACK_HALF_2X16, GLSL_UNPACK_HALF_2X16};
 use crate::WgslError;
 use crate::ast::{BinOp, Expr, FnDecl, Literal, Stmt, TemplateArg, TypeExpr, UnOp};
@@ -44,7 +42,7 @@ pub(in crate::spv) fn is_float(ty: &Type) -> bool {
 pub(in crate::spv) fn is_module_const_or_override_half(m: &ValidatedModule, name: &str) -> bool {
     if let Some(c) = m.ast.consts.iter().find(|c| c.name == name) {
         return c.ty.as_ref().map_or_else(
-            || expr_is_half(&c.init, &HashMap::new(), m, 0),
+            || expr_is_half(&c.init, &mut HalfEnv::Slice(&[]), m, 0),
             |t| type_expr_is_half(m, t),
         );
     }
@@ -65,12 +63,21 @@ fn is_half_val_ty(ty: &Type) -> bool {
     matches!(ty, Type::Scalar(Scalar::F16) | Type::Vec(_, Scalar::F16) | Type::Mat(_, _, Scalar::F16))
 }
 
+fn is_f32_val_ty(ty: &Type) -> bool {
+    matches!(ty, Type::Scalar(Scalar::F32) | Type::Vec(_, Scalar::F32) | Type::Mat(_, _, Scalar::F32))
+}
+
 fn type_is_half(ty: &Type) -> bool {
     is_half_val_ty(ty)
         || matches!(ty, Type::Array { elem, .. } | Type::Ptr { inner: elem, .. } if type_is_half(elem))
 }
 
 fn type_expr_is_half(module: &ValidatedModule, expr: &TypeExpr) -> bool {
+    if let TypeExpr::Named(n) = expr {
+        if let Some(a) = module.aliases.get(n) { return type_is_half(a); }
+        return matches!(n.as_str(), "f16" | "vec2h" | "vec3h" | "vec4h")
+            || matches!(parse_mat_alias(n), Some((_, _, Scalar::F16)));
+    }
     resolve_logical_type(module, expr).is_ok_and(|t| type_is_half(&t))
 }
 
@@ -142,34 +149,66 @@ fn expr_contains(expr: &Expr, target: &Expr, d: usize) -> bool {
     })
 }
 
-fn scan_stmts<'m>(stmts: &'m [Stmt], tgt: &Expr, m: &ValidatedModule, env: &mut HashMap<&'m str, bool>, d: usize) -> bool {
+enum HalfEnv<'a, 'b, 'c> {
+    Slice(&'c [(&'c str, bool)]),
+    Lazy {
+        ctx: &'c FnCtx<'a, 'b>,
+        tgt: &'c Expr,
+        resolved: &'c mut Option<Vec<(&'a str, bool)>>,
+    },
+}
+
+impl HalfEnv<'_, '_, '_> {
+    fn get(&mut self, name: &str) -> Option<bool> {
+        let slice: &[(&str, bool)] = match self {
+            Self::Slice(s) => s,
+            Self::Lazy { ctx, tgt, resolved } => {
+                if !ctx.const_visiting.is_empty() || !ctx.locals.contains_key(name) {
+                    return None;
+                }
+                resolved
+                    .get_or_insert_with(|| {
+                        let mut v = Vec::new();
+                        if !find_target_env(ctx.b.module, ctx.cur_fn, tgt, &mut v) {
+                            v.clear();
+                        }
+                        v
+                    })
+                    .as_slice()
+            }
+        };
+        slice.iter().rev().find_map(|&(k, h)| (k == name).then_some(h))
+    }
+}
+
+fn scan_stmts<'m>(stmts: &'m [Stmt], tgt: &Expr, m: &ValidatedModule, env: &mut Vec<(&'m str, bool)>, d: usize) -> bool {
     d < MAX_LOAD_DEPTH && stmts.iter().any(|s| scan_stmt(s, tgt, m, env, d + 1))
 }
 
-fn scan_scoped<'m>(stmts: &'m [Stmt], tgt: &Expr, m: &ValidatedModule, env: &mut HashMap<&'m str, bool>, d: usize) -> bool {
-    let mut inner = env.clone();
-    let hit = scan_stmts(stmts, tgt, m, &mut inner, d);
-    if hit { *env = inner; }
+fn scan_scoped<'m>(stmts: &'m [Stmt], tgt: &Expr, m: &ValidatedModule, env: &mut Vec<(&'m str, bool)>, d: usize) -> bool {
+    let mark = env.len();
+    let hit = scan_stmts(stmts, tgt, m, env, d);
+    if !hit { env.truncate(mark); }
     hit
 }
 
-fn bind_half(ty: Option<&TypeExpr>, init: Option<&Expr>, env: &HashMap<&str, bool>, m: &ValidatedModule) -> bool {
-    ty.map_or_else(|| init.is_some_and(|e| expr_is_half(e, env, m, 0)), |t| type_expr_is_half(m, t))
+fn bind_half(ty: Option<&TypeExpr>, init: Option<&Expr>, env: &[(&str, bool)], m: &ValidatedModule) -> bool {
+    ty.map_or_else(|| init.is_some_and(|e| expr_is_half(e, &mut HalfEnv::Slice(env), m, 0)), |t| type_expr_is_half(m, t))
 }
 
-fn scan_stmt<'m>(stmt: &'m Stmt, tgt: &Expr, m: &ValidatedModule, env: &mut HashMap<&'m str, bool>, d: usize) -> bool {
+fn scan_stmt<'m>(stmt: &'m Stmt, tgt: &Expr, m: &ValidatedModule, env: &mut Vec<(&'m str, bool)>, d: usize) -> bool {
     match stmt {
         Stmt::Block(s) => scan_scoped(s, tgt, m, env, d),
         Stmt::Let { name, ty, init, .. } | Stmt::Const { name, ty, init, .. } => {
             if expr_contains(init, tgt, 0) { return true; }
             let half = bind_half(ty.as_ref(), Some(init), env, m);
-            env.insert(name.as_str(), half);
+            env.push((name.as_str(), half));
             false
         }
         Stmt::Var { name, ty, init, .. } => {
             if init.as_ref().is_some_and(|e| expr_contains(e, tgt, 0)) { return true; }
             let half = bind_half(ty.as_ref(), init.as_ref(), env, m);
-            env.insert(name.as_str(), half);
+            env.push((name.as_str(), half));
             false
         }
         Stmt::Assign { lhs, rhs, .. } => expr_contains(lhs, tgt, 0) || expr_contains(rhs, tgt, 0),
@@ -180,20 +219,20 @@ fn scan_stmt<'m>(stmt: &'m Stmt, tgt: &Expr, m: &ValidatedModule, env: &mut Hash
             || scan_scoped(then_body, tgt, m, env, d)
             || else_body.as_deref().is_some_and(|b| scan_scoped(b, tgt, m, env, d)),
         Stmt::For { init, cond, update, body, .. } => {
-            let mut inner = env.clone();
-            let hit = init.as_deref().is_some_and(|s| scan_stmt(s, tgt, m, &mut inner, d))
+            let mark = env.len();
+            let hit = init.as_deref().is_some_and(|s| scan_stmt(s, tgt, m, env, d))
                 || cond.as_ref().is_some_and(|e| expr_contains(e, tgt, 0))
-                || scan_scoped(body, tgt, m, &mut inner, d)
-                || update.as_deref().is_some_and(|s| scan_stmt(s, tgt, m, &mut inner, d));
-            if hit { *env = inner; }
+                || scan_scoped(body, tgt, m, env, d)
+                || update.as_deref().is_some_and(|s| scan_stmt(s, tgt, m, env, d));
+            if !hit { env.truncate(mark); }
             hit
         }
         Stmt::While { cond, body, .. } => expr_contains(cond, tgt, 0) || scan_scoped(body, tgt, m, env, d),
         Stmt::Loop { body, continuing, .. } => {
-            let mut inner = env.clone();
-            let hit = scan_stmts(body, tgt, m, &mut inner, d)
-                || continuing.as_deref().is_some_and(|c| scan_stmts(c, tgt, m, &mut inner, d));
-            if hit { *env = inner; }
+            let mark = env.len();
+            let hit = scan_stmts(body, tgt, m, env, d)
+                || continuing.as_deref().is_some_and(|c| scan_stmts(c, tgt, m, env, d));
+            if !hit { env.truncate(mark); }
             hit
         }
         Stmt::Switch { selector, cases, .. } => expr_contains(selector, tgt, 0)
@@ -202,15 +241,15 @@ fn scan_stmt<'m>(stmt: &'m Stmt, tgt: &Expr, m: &ValidatedModule, env: &mut Hash
     }
 }
 
-fn expr_is_half(expr: &Expr, env: &HashMap<&str, bool>, m: &ValidatedModule, d: usize) -> bool {
+fn expr_is_half(expr: &Expr, env: &mut HalfEnv<'_, '_, '_>, m: &ValidatedModule, d: usize) -> bool {
     if d >= MAX_LOAD_DEPTH { return false; }
     match expr {
         Expr::Lit(Literal::Float(_, Some('h'))) => true,
         Expr::Lit(_) | Expr::Unary { op: UnOp::Not, .. } => false,
-        Expr::Ident(n) => env.get(n.as_str()).copied().unwrap_or_else(|| {
+        Expr::Ident(n) => env.get(n.as_str()).unwrap_or_else(|| {
             if let Some(c) = m.ast.consts.iter().find(|c| c.name == *n) {
                 return c.ty.as_ref().map_or_else(
-                    || expr_is_half(&c.init, &HashMap::new(), m, d + 1),
+                    || expr_is_half(&c.init, &mut HalfEnv::Slice(&[]), m, d + 1),
                     |t| type_expr_is_half(m, t),
                 );
             }
@@ -231,15 +270,18 @@ fn expr_is_half(expr: &Expr, env: &HashMap<&str, bool>, m: &ValidatedModule, d: 
     }
 }
 
-fn call_is_half(callee: &str, targs: &[TemplateArg], args: &[Expr], env: &HashMap<&str, bool>, m: &ValidatedModule, d: usize) -> bool {
-    let tpl_or_args = || match targs.first() {
+fn tpl_or_args_is_half(targs: &[TemplateArg], args: &[Expr], env: &mut HalfEnv<'_, '_, '_>, m: &ValidatedModule, d: usize) -> bool {
+    match targs.first() {
         Some(TemplateArg::Type(t)) => type_expr_is_half(m, t),
         _ => args.iter().any(|a| expr_is_half(a, env, m, d)),
-    };
+    }
+}
+
+fn call_is_half(callee: &str, targs: &[TemplateArg], args: &[Expr], env: &mut HalfEnv<'_, '_, '_>, m: &ValidatedModule, d: usize) -> bool {
     match callee {
         "f16" | "vec2h" | "vec3h" | "vec4h" => true,
         "bitcast" => matches!(targs.first(), Some(TemplateArg::Type(t)) if type_expr_is_half(m, t)),
-        "vec2" | "vec3" | "vec4" | "array" => tpl_or_args(),
+        "vec2" | "vec3" | "vec4" | "array" => tpl_or_args_is_half(targs, args, env, m, d),
         "select" => args.iter().take(2).any(|a| expr_is_half(a, env, m, d)),
         "abs" | "acos" | "acosh" | "asin" | "asinh" | "atan" | "atan2" | "atanh" | "ceil" | "clamp"
         | "cos" | "cosh" | "cross" | "degrees" | "determinant" | "distance" | "dot" | "exp" | "exp2"
@@ -249,7 +291,7 @@ fn call_is_half(callee: &str, targs: &[TemplateArg], args: &[Expr], env: &HashMa
         | "tanh" | "transpose" | "trunc" => args.iter().any(|a| expr_is_half(a, env, m, d)),
         other => match parse_mat_alias(other) {
             Some((_, _, s)) => s == Scalar::F16,
-            None if parse_mat_dims(other).is_some() => tpl_or_args(),
+            None if parse_mat_dims(other).is_some() => tpl_or_args_is_half(targs, args, env, m, d),
             None => m.aliases.get(other).map_or_else(
                 || m.ast.functions.iter().find(|f| f.name == other)
                     .is_some_and(|f| f.return_ty.as_ref().is_some_and(|t| type_expr_is_half(m, t))),
@@ -259,11 +301,12 @@ fn call_is_half(callee: &str, targs: &[TemplateArg], args: &[Expr], env: &HashMa
     }
 }
 
-/// Scans `f` (the cloned `FnDecl` currently being emitted, not `m.ast.functions`) so pointer
-/// identity resolves the exact lexical AST node even across shadowed bindings.
-fn find_target_env<'f>(m: &ValidatedModule, f: &'f FnDecl, tgt: &Expr) -> HashMap<&'f str, bool> {
-    let mut env = f.params.iter().map(|p| (p.name.as_str(), type_expr_is_half(m, &p.ty))).collect();
-    if scan_stmts(&f.body, tgt, m, &mut env, 0) { env } else { HashMap::new() }
+/// Scans `f` (the cloned `FnDecl` currently being emitted, not `m.ast.functions`) into `env` so
+/// pointer identity resolves the exact lexical AST node even across shadowed bindings.
+fn find_target_env<'f>(m: &ValidatedModule, f: &'f FnDecl, tgt: &Expr, env: &mut Vec<(&'f str, bool)>) -> bool {
+    env.clear();
+    env.extend(f.params.iter().map(|p| (p.name.as_str(), type_expr_is_half(m, &p.ty))));
+    scan_stmts(&f.body, tgt, m, env, 0)
 }
 
 fn is_32_bit_numeric(s: Scalar) -> bool {
@@ -279,23 +322,24 @@ fn bitcast_32_shape(ty: &Type) -> Option<(u8, Scalar)> {
 }
 
 impl<'a, 'b> FnCtx<'a, 'b> {
-    pub(in crate::spv) fn is_logical_half_expr(&self, expr: &Expr, val_ty: &Type) -> bool {
+    fn is_logical_half_with(&self, expr: &Expr, val_ty: &Type, resolved: &mut Option<Vec<(&'a str, bool)>>) -> bool {
         if is_half_val_ty(val_ty) { return true; }
-        if !matches!(val_ty, Type::Scalar(Scalar::F32) | Type::Vec(_, Scalar::F32) | Type::Mat(_, _, Scalar::F32)) {
-            return false;
-        }
+        if !is_f32_val_ty(val_ty) { return false; }
         match expr {
             Expr::Lit(Literal::Float(_, Some('h'))) => true,
             Expr::Lit(_) => false,
-            _ => {
-                let env = if self.const_visiting.is_empty() { find_target_env(self.b.module, self.cur_fn, expr) } else { HashMap::new() };
-                expr_is_half(expr, &env, self.b.module, 0)
-            }
+            _ => expr_is_half(expr, &mut HalfEnv::Lazy { ctx: self, tgt: expr, resolved }, self.b.module, 0),
         }
     }
 
+    pub(in crate::spv) fn is_logical_half_expr(&self, expr: &Expr, val_ty: &Type) -> bool {
+        self.is_logical_half_with(expr, val_ty, &mut None)
+    }
+
     pub(super) fn any_logical_half(&self, pairs: &[(&Expr, &Type)]) -> bool {
-        pairs.iter().any(|(e, t)| self.is_logical_half_expr(e, t))
+        if pairs.iter().any(|(_, t)| is_half_val_ty(t)) { return true; }
+        let mut resolved = None;
+        pairs.iter().any(|&(e, t)| self.is_logical_half_with(e, t, &mut resolved))
     }
 
     pub(super) fn emit_ext(&mut self, res_tid: u32, inst: u32, args: &[u32]) -> u32 {
