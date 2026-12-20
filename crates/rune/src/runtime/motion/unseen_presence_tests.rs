@@ -897,9 +897,12 @@ fn unskipped_clean_apply_span_under_unseen_parent_resolves_exact_old_indices_wit
         if s.mount_extra {
             root = root.child(el().key("new-before").size(10.0, 10.0).fill(Color::WHITE));
         }
+        // Place `hidden-parent` offscreen and unclipped so `after[hidden-parent]` stays false and
+        // its inherited clip stays non-empty, keeping `clean-inner` unskipped once revealed.
         root.child(
             col()
                 .key("hidden-parent")
+                .absolute(0.0, 300.0)
                 .w(120.0)
                 .h(80.0)
                 .opacity(if s.reveal_parent { 1.0 } else { 0.0 })
@@ -927,8 +930,8 @@ fn unskipped_clean_apply_span_under_unseen_parent_resolves_exact_old_indices_wit
     let leaf_id = rt.tree.nodes[leaf_old_idx].id;
 
     // Reveal `hidden-parent` AND mount `new-before` on the same commit:
-    // - `clean-inner` is a `CleanApplySpan`, but `hidden-parent` was unseen (`anc_seen_before == false`)
-    //   so `unseen_before_and_after` must walk inside `clean-inner` (not jump it).
+    // - `clean-inner` is a `CleanApplySpan`, and `hidden-parent` is unseen before and after,
+    //   opaque, and unclipped, so `unseen_before_and_after` must walk inside `clean-inner`.
     // - `new-before` triggers `Finder::find_skipping`'s partial map (skipping `clean-inner`).
     // - Walking `inner-leaf` must resolve `olds[i] == Some(leaf_old_idx)` via span arithmetic,
     //   NOT misclassify `inner-leaf` as newly mounted (`None`).
@@ -949,4 +952,47 @@ fn unskipped_clean_apply_span_under_unseen_parent_resolves_exact_old_indices_wit
         Some(leaf_old_idx),
         "unskipped CleanApplySpan interior node must resolve its exact old index even after partial Finder build"
     );
+}
+
+#[test]
+fn clean_apply_span_skips_under_hidden_empty_clip_and_visible_parent() {
+    fn bulk(tag: &'static str) -> El {
+        crate::memo(tag, 0u32, move || {
+            col().key(tag).absolute(0.0, 0.0).children(
+                (0..200).map(|i| el().key(format!("r{i}")).size(10.0, 10.0).fill(Color::WHITE)),
+            )
+        })
+    }
+    struct S { reveal: bool, tick: u32, with_above: bool }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let flip = if s.tick % 2 == 0 { Color::WHITE } else { Color::BLACK };
+        let mut root = col().w_full().h_full()
+            .child(el().key("anchor").size(20.0, 20.0).fill(Color::WHITE))
+            .child(col().key("zc").absolute(0.0, 300.0).w(100.0).h(40.0).clip_soft(0.0).child(bulk("zc-b")))
+            .child(el().key("pad").size(1.0, 1.0).fill(Color::WHITE))
+            .child(col().key("hid").w(100.0).h(40.0).opacity(0.0).fill(flip).child(bulk("hid-b")))
+            .child(col().key("rev").w(100.0).h(40.0).opacity(if s.reveal { 1.0 } else { 0.0 }).child(bulk("rev-b")));
+        if s.with_above {
+            root = root.child(el().key("tip").size(20.0, 20.0).fill(Color::WHITE).above("anchor", 4.0));
+        }
+        root
+    }
+    let mut rt = Runtime::new(S { reveal: false, tick: 0, with_above: false }, view, (320.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 120.0);
+    let (s0, v0) = (rt.commit.unseen_sweep_runs(), rt.commit.unseen_visited_nodes());
+    rt.update(|s, _| { s.reveal = true; s.tick += 1; });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.commit.unseen_sweep_runs(), s0 + 1, "sweep must run on animated commit");
+    let skipped = rt.commit.unseen_visited_nodes() - v0;
+    assert!(skipped <= 128, "empty-clip, hidden, and newly-visible spans must skip: visited {skipped}");
+
+    rt.update(|s, _| { s.with_above = true; s.tick += 1; });
+    rt.frame(1.0 / 120.0);
+    let (s1, v1) = (rt.commit.unseen_sweep_runs(), rt.commit.unseen_visited_nodes());
+    rt.update(|s, _| { s.tick += 1; });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.commit.unseen_sweep_runs(), s1 + 1, "sweep must run with above overlay");
+    let walked = rt.commit.unseen_visited_nodes() - v1;
+    assert!(walked >= 200, "empty-clip span must be walked when tree has above overlay: visited {walked}");
 }

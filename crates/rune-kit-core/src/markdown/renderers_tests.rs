@@ -262,3 +262,211 @@ fn scan_source_hints_matches_individual_checks_and_early_exits() {
     let all = renderers::scan_source_hints(&huge);
     assert!(all.has_fence() && all.may_have_math() && all.has_mermaid() && all.has_pipe());
 }
+
+fn scan_hints_oracle(src: &str, check_mermaid: bool) -> (bool, bool, bool, bool) {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let (mut fence, mut math, mut mermaid, mut pipe) = (false, false, false, false);
+    let (mut seen_bt, mut seen_tilde) = (false, false);
+    let mut i = 0;
+    while i < len {
+        match bytes[i] {
+            b'\n' => {
+                seen_bt = false;
+                seen_tilde = false;
+                i += 1;
+            }
+            b'$' => {
+                math = true;
+                i += 1;
+            }
+            b'\\' if i + 1 < len && matches!(bytes[i + 1], b'(' | b'[') => {
+                math = true;
+                i += 2;
+            }
+            b'|' => {
+                pipe = true;
+                i += 1;
+            }
+            b'm' if check_mermaid && bytes[i..].starts_with(b"mermaid") => {
+                mermaid = true;
+                i += b"mermaid".len();
+            }
+            b @ (b'`' | b'~') if i + 2 < len && bytes[i + 1] == b && bytes[i + 2] == b => {
+                fence = true;
+                let mut j = i + 3;
+                while j < len && bytes[j] == b {
+                    j += 1;
+                }
+                let seen = if b == b'`' { &mut seen_bt } else { &mut seen_tilde };
+                if !math && !*seen {
+                    *seen = true;
+                    let line_end = bytes[j..].iter().position(|&c| c == b'\n').map_or(len, |p| j + p);
+                    let word = src[j..line_end]
+                        .trim()
+                        .split(|c: char| c.is_whitespace() || c == ',')
+                        .next()
+                        .unwrap_or("");
+                    if word.contains(['&', '\\'])
+                        || word.eq_ignore_ascii_case("latex")
+                        || word.eq_ignore_ascii_case("math")
+                    {
+                        math = true;
+                    }
+                }
+                i = j;
+            }
+            _ => i += 1,
+        }
+    }
+    (fence, math, mermaid, pipe)
+}
+
+#[test]
+fn scan_source_hints_swar_matches_byte_oracle_across_alignments() {
+    let as_tuple = |h: renderers::SourceHints| (h.has_fence(), h.may_have_math(), h.has_mermaid(), h.has_pipe());
+    let markers = [
+        "",
+        "\n",
+        "```",
+        "~~~",
+        "``",
+        "~~",
+        "```rust\n",
+        "```math\n",
+        "~~~latex\n",
+        "```rust ~~~math\n",
+        "```rust ```math\n",
+        "|",
+        "|}",
+        "$",
+        "$%",
+        "\\",
+        "\\x",
+        "\\(",
+        "\\[",
+        "\\]",
+        "mermaid",
+        "mermermaid",
+        "ml",
+        "```é\n你好 $x | mermaid\n```",
+        "\u{0080}\u{00ff}🦀",
+    ];
+    for pad in 0..=31 {
+        let prefix = "a".repeat(pad);
+        for marker in markers {
+            let src = format!("{prefix}{marker}");
+            let with_m = renderers::scan_source_hints_with::<true>(&src);
+            let without_m = renderers::scan_source_hints_with::<false>(&src);
+            assert_eq!(as_tuple(with_m), scan_hints_oracle(&src, true), "with_mermaid mismatch pad={pad} {src:?}");
+            assert_eq!(
+                as_tuple(without_m),
+                scan_hints_oracle(&src, false),
+                "without_mermaid mismatch pad={pad} {src:?}"
+            );
+            assert_eq!(
+                renderers::scan_cache_source_hints(&src),
+                if cfg!(feature = "mermaid") { with_m } else { without_m }
+            );
+        }
+    }
+    for pad in 0..=10 {
+        let prefix = "é".repeat(pad);
+        for marker in ["```rust\n", "$x", "|", "mermaid", "你好"] {
+            let src = format!("{prefix}{marker}");
+            assert_eq!(
+                as_tuple(renderers::scan_source_hints_with::<true>(&src)),
+                scan_hints_oracle(&src, true)
+            );
+            assert_eq!(
+                as_tuple(renderers::scan_source_hints_with::<false>(&src)),
+                scan_hints_oracle(&src, false)
+            );
+        }
+    }
+}
+
+#[test]
+fn src_hints_cache_hit_eviction_large_parity_and_collision_safety() {
+    let mut c = cache::SrcHintsCache::default();
+    let sample = "```rust\nlet x = 1;\n```";
+    let hints = renderers::scan_cache_source_hints(sample);
+    let digest = cache::compute_src_digest(sample);
+    assert_eq!(digest, rune::memo::digest(sample));
+    assert_eq!(c.get(sample, 42), None);
+    c.insert(sample, 42, hints, digest);
+    assert_eq!(c.get(sample, 42), Some((hints, digest)));
+    assert_eq!(c.bytes(), sample.len());
+
+    // Distinct strings of the same length sharing the exact same 64-bit hash never alias.
+    let (a, b) = ("same-len-a", "same-len-b");
+    let (ha, hb) = (renderers::scan_cache_source_hints(a), renderers::scan_cache_source_hints(b));
+    let (da, db) = (cache::compute_src_digest(a), cache::compute_src_digest(b));
+    c.insert(a, 0x1234, ha, da);
+    c.insert(b, 0x1234, hb, db);
+    assert_eq!(c.get(a, 0x1234), Some((ha, da)));
+    assert_eq!(c.get(b, 0x1234), Some((hb, db)));
+    assert_eq!(c.get("same-len-c", 0x1234), None);
+
+    // 5-way set eviction on set 7: touching k0 keeps it and evicts k1 (LRU).
+    let keys: Vec<String> = (0..=cache::SRC_HINTS_WAYS).map(|i| format!("evict-key-{i}")).collect();
+    let hashes: Vec<u64> = (0..=cache::SRC_HINTS_WAYS).map(|i| 7 + (i as u64) * cache::SRC_HINTS_SETS as u64).collect();
+    let vals: Vec<_> = keys.iter().map(|k| (renderers::scan_cache_source_hints(k), cache::compute_src_digest(k))).collect();
+    for i in 0..cache::SRC_HINTS_WAYS {
+        c.insert(&keys[i], hashes[i], vals[i].0, vals[i].1);
+    }
+    assert_eq!(c.get(&keys[0], hashes[0]), Some(vals[0]));
+    c.insert(&keys[4], hashes[4], vals[4].0, vals[4].1);
+    assert_eq!(c.get(&keys[1], hashes[1]), None, "LRU entry k1 must be evicted");
+    for i in [0, 2, 3, 4] {
+        assert_eq!(c.get(&keys[i], hashes[i]), Some(vals[i]));
+    }
+    assert_eq!(cache::compute_src_digest(&keys[1]), vals[1].1, "evicted digest must stay identical");
+
+    // Re-inserting an existing key does not duplicate its byte count.
+    let before_dup = c.bytes();
+    c.insert(&keys[0], hashes[0], vals[0].0, vals[0].1);
+    assert_eq!(c.bytes(), before_dup);
+
+    c.clear();
+    assert_eq!(c.bytes(), 0);
+    assert_eq!(c.get(&keys[0], hashes[0]), None);
+
+    // Global byte cap (<= 2 MiB) holds when inserting many 64 KiB entries.
+    for i in 0..40usize {
+        let mut s = "x".repeat(cache::SRC_HINTS_MAX_LEN);
+        let tag = format!("{i:04}");
+        s.replace_range(0..4, &tag);
+        c.insert(&s, (i as u64) * 3, hints, digest);
+    }
+    assert!(c.bytes() <= 2 << 20, "cache bytes exceeded 2 MiB cap: {}", c.bytes());
+
+    // Strings > 64 KiB bypass caching and produce the exact same 128-bit digest.
+    let big = "a".repeat(cache::SRC_HINTS_MAX_LEN + 17);
+    assert_eq!(cache::lookup_src_hints(&big), (None, None));
+    assert_eq!(cache::compute_src_digest(&big), rune::memo::digest(big.as_str()));
+
+    // In-place `String` mutation at the same length and allocation invalidates the memo hit.
+    CACHE.with_borrow_mut(|cache| cache.rest());
+    fn view(src: &String, _: &mut Cx<String>) -> El {
+        let st = MarkdownStyle::neutral(false);
+        col().w(480.0).child(Markdown::borrowed().render_str(&st, src.as_str()).key("md"))
+    }
+    let mut rt = Runtime::new(String::from("note alpha 1"), view, (480.0, 200.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let r0 = RENDERS.with(Cell::get);
+    rt.update(|_, _| {});
+    rt.frame(1.0 / 60.0);
+    assert_eq!(RENDERS.with(Cell::get), r0, "unchanged borrowed source must hit memo");
+    rt.update(|s, _| {
+        let ptr = s.as_ptr();
+        s.replace_range(11..12, "2");
+        assert_eq!(s.as_ptr(), ptr);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(RENDERS.with(Cell::get) > r0, "in-place mutated source must miss memo");
+    assert!(rt.elements().iter().filter_map(|e| e.text.as_deref()).any(|t| t.contains("note alpha 2")));
+    assert!(cache::lookup_src_hints("note alpha 2").1.is_some());
+    CACHE.with_borrow_mut(|cache| cache.rest());
+    assert!(cache::lookup_src_hints("note alpha 2").1.is_none());
+}
