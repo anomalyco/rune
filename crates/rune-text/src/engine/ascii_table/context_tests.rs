@@ -770,4 +770,65 @@ fn dropped_ignore_sub_blocks_closed_span_and_preserves_cr_reachability() {
     assert!(has_byte(st.ignore_neighbor_unsafe, b'a'));
     assert!(has_byte(st.eligible, b'\r'));
     assert!(reachable[super::SLOT_CR].contains(&rune_font::GlyphId::new(101)));
+
+    // 3. At `MAX_IGNORE_RULES` (32) saturation (both full 32 kept and 31 kept + 1 dropped), an
+    // unrecordable 33rd guard must not set `seen` or steer a subsequent `sub x \r'` rule onto the
+    // `ContextRule` path (which would evict `\r` as a non-printable anchor before a later `Single`).
+    let ssub_cr_n = synth_single1(cr_gid, 100);
+    let ign_z = synth_chain3(&[], &[gid(b'z')], &[], &[]);
+    let sub_xcr = synth_chain3(&[gid(b'x')], &[cr_gid], &[], &[(0, 1)]);
+    let ign_32: Vec<Vec<u8>> = (0..super::context::MAX_IGNORE_RULES as u8)
+        .map(|k| synth_chain3(&[], &[gid(b'!' + k)], &[], &[]))
+        .collect();
+    let ign_32_refs: Vec<&[u8]> = ign_32.iter().map(Vec::as_slice).collect();
+    let sat_bytes = synth_layout(
+        tags::CALT,
+        &[0, 2, 3],
+        &[
+            synth_lookup(6, 0, &ign_32_refs),
+            synth_lookup(1, 0, &[&ssub_cr_n]),
+            synth_lookup(6, 0, &[&ign_z, &sub_xcr]),
+            synth_lookup(1, 0, &[&ssub_cr]),
+        ],
+    );
+    let sat_gsub = rune_font::audit::Gsub::parse(&sat_bytes).expect("sat gsub");
+    let mut sat_reach: Vec<Vec<rune_font::GlyphId>> =
+        (0..super::TOTAL_SLOTS).map(|s| vec![rune_font::GlyphId::new(s as u16 + 1)]).collect();
+    let mut sat_st = super::audit::AuditState::new();
+    sat_st.eligible = super::ALL_AUDITED_MASK;
+    super::audit::audit_gsub(&sat_gsub, &super::audit::active_feature_tags(&[]), false, &|_| false, &mut sat_reach, &mut sat_st)
+        .expect("sat audit_gsub");
+    assert_eq!(sat_st.ignore_rules.len(), super::context::MAX_IGNORE_RULES);
+    assert!(has_byte(sat_st.ignore_anchor_unsafe, b'z'));
+    assert!(has_byte(sat_st.fallback_next_mask[slot(b'x')], b'\r'));
+    assert!(has_byte(sat_st.eligible, b'\r'));
+    assert!(sat_reach[super::SLOT_CR].contains(&rune_font::GlyphId::new(101)));
+
+    // 4. Same when 31 raw guards are kept and 1 is dropped (`raw_ign` saturated at 32, `ignore_rules` 31).
+    let ign_aw = synth_chain3(&[gid(b'a')], &[gid(b'w')], &[], &[]);
+    let mut ign_mix_refs: Vec<&[u8]> = ign_32[..31].iter().map(Vec::as_slice).collect();
+    ign_mix_refs.push(&ign_aw);
+    let sub_xcr_m = synth_chain3(&[gid(b'x')], &[cr_gid], &[], &[(0, 2)]);
+    let mix_bytes = synth_layout(
+        tags::CALT,
+        &[0, 1, 3, 4],
+        &[
+            synth_lookup(4, 0, &[&lig]),
+            synth_lookup(6, 0, &ign_mix_refs),
+            synth_lookup(1, 0, &[&ssub_cr_n]),
+            synth_lookup(6, 0, &[&ign_z, &sub_xcr_m]),
+            synth_lookup(1, 0, &[&ssub_cr]),
+        ],
+    );
+    let mix_gsub = rune_font::audit::Gsub::parse(&mix_bytes).expect("mix gsub");
+    let mut mix_reach: Vec<Vec<rune_font::GlyphId>> =
+        (0..super::TOTAL_SLOTS).map(|s| vec![rune_font::GlyphId::new(s as u16 + 1)]).collect();
+    let mut mix_st = super::audit::AuditState::new();
+    mix_st.eligible = super::ALL_AUDITED_MASK;
+    super::audit::audit_gsub(&mix_gsub, &super::audit::active_feature_tags(&[]), false, &|_| false, &mut mix_reach, &mut mix_st)
+        .expect("mix audit_gsub");
+    assert_eq!(mix_st.ignore_rules.len(), super::context::MAX_IGNORE_RULES - 1);
+    assert!(has_byte(mix_st.ignore_anchor_unsafe, b'z'));
+    assert!(has_byte(mix_st.eligible, b'\r'));
+    assert!(mix_reach[super::SLOT_CR].contains(&rune_font::GlyphId::new(101)));
 }

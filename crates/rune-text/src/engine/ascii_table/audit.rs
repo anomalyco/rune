@@ -217,6 +217,7 @@ pub(super) fn audit_rule_masks(
     audit_rule_masks_inner(in0, &mut backtrack, &mut rest_inputs, &mut lookahead, skips, None, st)
 }
 
+#[cfg(test)]
 #[inline]
 pub(super) fn audit_rule_masks_with_ignore(
     in0: u128, mut backtrack: impl Iterator<Item = Result<u128, FontError>>,
@@ -362,7 +363,7 @@ fn audit_seq(
 }
 
 /// Forward/backtrack reachability for `ignore sub` recording within one `ChainContextual` lookup.
-struct IgnoreCtx<'a> { orig: &'a [Vec<GlyphId>], fwd: &'a [Vec<GlyphId>], back: &'a [Vec<GlyphId>], in_excl: u128, excl: u128, bits: u32, seen: bool }
+struct IgnoreCtx<'a> { orig: &'a [Vec<GlyphId>], fwd: &'a [Vec<GlyphId>], back: &'a [Vec<GlyphId>], in_excl: u128, excl: u128, raw_ign: &'a mut Vec<ContextRule>, bits: u32, seen: bool }
 fn exact_printable_mask(cov: &Coverage<'_>, sets: &[Vec<GlyphId>], elig: u128) -> u128 {
     if cov.is_empty() || elig == 0 { return 0; }
     let mut mask = 0_u128;
@@ -372,11 +373,11 @@ fn exact_printable_mask(cov: &Coverage<'_>, sets: &[Vec<GlyphId>], elig: u128) -
     }
     mask
 }
-fn fill_exact_masks<'a>(dst: &mut [u128], covs: impl Iterator<Item = Result<Coverage<'a>, FontError>>, ign: &IgnoreCtx<'_>, is_back: bool, base: u128, dropped: &mut u128) -> Option<bool> {
+fn fill_exact_masks<'a>(dst: &mut [u128], raw_dst: &mut [u128], covs: impl Iterator<Item = Result<Coverage<'a>, FontError>>, ign: &IgnoreCtx<'_>, is_back: bool, base: u128, dropped: &mut u128) -> Option<bool> {
     let (sets, elig, mut ok) = (if is_back { ign.back } else { ign.fwd }, base & !ign.excl, true);
-    for (d, c) in dst.iter_mut().zip(covs) {
-        let cov = c.ok()?; let raw = exact_printable_mask(&cov, ign.orig, base); if raw == 0 { return None; }
-        *d = exact_printable_mask(&cov, sets, elig); *dropped |= raw & !*d; ok &= *d != 0;
+    for ((d, rd), c) in dst.iter_mut().zip(raw_dst.iter_mut()).zip(covs) {
+        let cov = c.ok()?; *rd = exact_printable_mask(&cov, ign.orig, base); if *rd == 0 { return None; }
+        *d = exact_printable_mask(&cov, sets, elig); *dropped |= *rd & !*d; ok &= *d != 0;
     }
     Some(ok)
 }
@@ -385,14 +386,14 @@ fn record_chained_ignore(f3: &ChainedSequenceContextFormat3<'_>, ign: &mut Ignor
     if inputs.len() != 1 || backs.len() > MAX_CTX_BACK || looks.len() > MAX_CTX_LOOK { return; }
     let (base, Some(Ok(in_cov))) = (st.eligible & PRINTABLE_MASK, inputs.iter().next()) else { return };
     let raw_in = exact_printable_mask(&in_cov, ign.orig, base); if raw_in == 0 { return; }
-    let (in0, mut back, mut look, mut drop_nb) = (exact_printable_mask(&in_cov, ign.fwd, base & !ign.in_excl), [0_u128; MAX_CTX_BACK], [0_u128; MAX_CTX_LOOK], 0_u128);
-    let (Some(b_ok), Some(l_ok)) = (fill_exact_masks(&mut back, backs.iter(), ign, true, base, &mut drop_nb), fill_exact_masks(&mut look, looks.iter(), ign, false, base, &mut drop_nb)) else { return };
-    ign.seen = true; st.ignore_anchor_unsafe |= raw_in & !in0; if in0 == 0 { return; }
-    st.ignore_neighbor_unsafe |= drop_nb;
-    if b_ok && l_ok {
-        let rule = ContextRule { in0, adj_mask: 0, back_len: backs.len() as u8, rest_len: 0, look_len: looks.len() as u8, ignore_mask: 0, back, rest: [0; MAX_CTX_REST], look };
-        if let Some(bit) = push_ignore_rule(&mut st.ignore_rules, rule) { ign.bits |= bit; }
-    }
+    let (mut back, mut look, mut raw_b, mut raw_l, mut drop_nb) = ([0_u128; MAX_CTX_BACK], [0_u128; MAX_CTX_LOOK], [0_u128; MAX_CTX_BACK], [0_u128; MAX_CTX_LOOK], 0_u128);
+    let (Some(b_ok), Some(l_ok)) = (fill_exact_masks(&mut back, &mut raw_b, backs.iter(), ign, true, base, &mut drop_nb), fill_exact_masks(&mut look, &mut raw_l, looks.iter(), ign, false, base, &mut drop_nb)) else { return };
+    let raw_rule = ContextRule { in0: raw_in, adj_mask: 0, back_len: backs.len() as u8, rest_len: 0, look_len: looks.len() as u8, ignore_mask: 0, back: raw_b, rest: [0; MAX_CTX_REST], look: raw_l };
+    let (raw_ok, in0) = (push_ignore_rule(ign.raw_ign, raw_rule).is_some(), exact_printable_mask(&in_cov, ign.fwd, base & !ign.in_excl));
+    ign.seen |= raw_ok;
+    if !raw_ok || in0 == 0 { st.ignore_anchor_unsafe |= raw_in; return; }
+    st.ignore_anchor_unsafe |= raw_in & !in0; st.ignore_neighbor_unsafe |= drop_nb;
+    if b_ok && l_ok && let Some(bit) = push_ignore_rule(&mut st.ignore_rules, ContextRule { in0, back, look, ..raw_rule }) { ign.bits |= bit; }
 }
 
 fn audit_chained(
@@ -493,7 +494,7 @@ fn audit_chained(
             let in0 = idx.covered_mask(&it.next()?.ok()?, st.eligible);
             if in0 == 0 { return Some(()); }
             let elig = st.eligible;
-            audit_rule_masks_inner(in0, &mut f3.backtrack_coverages().iter().map(|c| c.map(|cov| idx.covered_mask(&cov, ALL_AUDITED_MASK))), &mut it.map(|c| c.map(|cov| idx.covered_mask(&cov, elig))), &mut f3.lookahead_coverages().iter().map(|c| c.map(|cov| idx.covered_mask(&cov, ALL_AUDITED_MASK))), skips, ignore.and_then(|ign| (ign.bits != 0 || ign.seen).then_some(ign.bits)), st)?;
+            audit_rule_masks_inner(in0, &mut f3.backtrack_coverages().iter().map(|c| c.map(|cov| idx.covered_mask(&cov, ALL_AUDITED_MASK))), &mut it.map(|c| c.map(|cov| idx.covered_mask(&cov, elig))), &mut f3.lookahead_coverages().iter().map(|c| c.map(|cov| idx.covered_mask(&cov, ALL_AUDITED_MASK))), skips, ignore.and_then(|ign| ign.seen.then_some(ign.bits)), st)?;
         }
     }
     Some(())
@@ -542,7 +543,7 @@ const MAX_IGN_NESTED: usize = 64;
 
 /// Local `ignore sub` reachability (tracks nested `Single` outputs) without altering `reachable`.
 #[derive(Default)]
-struct IgnoreTrack { reach: Option<Vec<Vec<GlyphId>>>, gidx: Option<GlyphIndex>, ns: u128, in_excl: u128, poison: bool }
+struct IgnoreTrack { reach: Option<Vec<Vec<GlyphId>>>, gidx: Option<GlyphIndex>, ns: u128, in_excl: u128, raw_ign: Vec<ContextRule>, poison: bool }
 impl IgnoreTrack {
     fn gidx_ref<'a>(&'a mut self, base: &'a [Vec<GlyphId>], bi: &'a GlyphIndex) -> (&'a [Vec<GlyphId>], &'a GlyphIndex) {
         match self.reach.as_deref() { Some(f) => (f, &*self.gidx.get_or_insert_with(|| GlyphIndex::from_sets(f, slot_to_byte))), None => (base, bi) }
@@ -713,7 +714,7 @@ fn audit_gsub_lookups_inner(
                     let (mut back, fwd) = (IgnoreTrack::default(), tr.reach.as_deref().unwrap_or(reachable));
                     let grew = track && !over && back.apply_nested(&lookups, &nested, fwd, is_mark)?;
                     let ok = track && !seq_gt0 && !over && !back.poison && back.ns == 0 && back.in_excl == 0;
-                    let mut ign = IgnoreCtx { orig: reachable, fwd, back: if ok { back.reach.as_deref().unwrap_or(fwd) } else { fwd }, in_excl: if ok { tr.in_excl } else { u128::MAX }, excl: tr.ns, bits: 0, seen: false };
+                    let mut ign = IgnoreCtx { orig: reachable, fwd, back: if ok { back.reach.as_deref().unwrap_or(fwd) } else { fwd }, in_excl: if ok { tr.in_excl } else { u128::MAX }, excl: tr.ns, raw_ign: &mut tr.raw_ign, bits: 0, seen: false };
                     for sub in subs.iter() { audit_chained(&sub.ok()?, GlyphSets::Multi(reachable), &gidx, skips, Some(&mut ign), &mut audit_nested, st)?; }
                     if ok && ign.seen { st.ignore_neighbor_unsafe |= tr.ns; }
                     if grew { tr.reach = back.reach; tr.gidx = None; }
