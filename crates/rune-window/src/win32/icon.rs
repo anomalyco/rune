@@ -333,8 +333,9 @@ pub(super) enum XorPlane<'a> {
 }
 
 /// Detects whether a Win32 cursor is strictly pure-XOR (`AND == 1` everywhere, zero alpha in any
-/// color plane, and at least one non-zero XOR pixel) and synthesizes a premultiplied 32-bpp BGRA
-/// replacement with a 1-pixel 8-connected contrasting halo for the active `dark` theme.
+/// color plane, and at least one non-zero XOR pixel), nearest-neighbor scales its core mask to
+/// `target` when dimensions differ, and synthesizes a premultiplied 32-bpp BGRA replacement with
+/// a 1-pixel 8-connected contrasting halo for the active `dark` theme.
 ///
 /// Returns `None` for any cursor containing an opaque pixel (`AND == 0`) or non-zero alpha so
 /// custom, black, inverted, and accessibility cursor schemes stay untouched.
@@ -344,19 +345,32 @@ pub(super) fn synthesize_outlined_from_pure_xor(
     and_mask: &[u8],
     and_stride: usize,
     xor_or_color: XorPlane<'_>,
+    target: (u32, u32),
     dark: bool,
 ) -> Option<Vec<u8>> {
-    if width == 0 || height == 0 || width > 512 || height > 512 {
+    let (tw_u32, th_u32) = target;
+    if width == 0
+        || height == 0
+        || width > 512
+        || height > 512
+        || tw_u32 == 0
+        || th_u32 == 0
+        || tw_u32 > 512
+        || th_u32 > 512
+    {
         return None;
     }
     let (w, h) = (width as usize, height as usize);
     let min_stride = w.div_ceil(32) * 4;
-    if and_stride < min_stride || and_mask.len() < and_stride.checked_mul(h)? {
+    if and_stride < min_stride
+        || and_stride % 4 != 0
+        || and_mask.len() < and_stride.checked_mul(h)?
+    {
         return None;
     }
     match xor_or_color {
         XorPlane::Mono { data, stride } => {
-            if stride < min_stride || data.len() < stride.checked_mul(h)? {
+            if stride < min_stride || stride % 4 != 0 || data.len() < stride.checked_mul(h)? {
                 return None;
             }
         }
@@ -397,29 +411,50 @@ pub(super) fn synthesize_outlined_from_pure_xor(
     if !has_core {
         return None;
     }
+    let (tw, th) = (tw_u32 as usize, th_u32 as usize);
+    let core = if (w, h) == (tw, th) {
+        core
+    } else {
+        let mut scaled = vec![false; tw * th];
+        let mut any_scaled = false;
+        for y in 0..th {
+            let sy = (y * h) / th;
+            for x in 0..tw {
+                let sx = (x * w) / tw;
+                if core[sy * w + sx] {
+                    scaled[y * tw + x] = true;
+                    any_scaled = true;
+                }
+            }
+        }
+        if !any_scaled {
+            return None;
+        }
+        scaled
+    };
 
     let (core_px, halo_px) = if dark {
         ([255u8, 255, 255, 255], [0u8, 0, 0, 216])
     } else {
         ([0u8, 0, 0, 255], [216u8, 216, 216, 216])
     };
-    let mut out = vec![0u8; w * h * 4];
-    for y in 0..h {
+    let mut out = vec![0u8; tw * th * 4];
+    for y in 0..th {
         let y0 = y.saturating_sub(1);
-        let y1 = (y + 1).min(h - 1);
-        for x in 0..w {
-            let idx = y * w + x;
+        let y1 = (y + 1).min(th - 1);
+        for x in 0..tw {
+            let idx = y * tw + x;
             let off = idx * 4;
             if core[idx] {
                 out[off..off + 4].copy_from_slice(&core_px);
                 continue;
             }
             let x0 = x.saturating_sub(1);
-            let x1 = (x + 1).min(w - 1);
+            let x1 = (x + 1).min(tw - 1);
             let mut has_neighbor = false;
             'nbr: for ny in y0..=y1 {
                 for nx in x0..=x1 {
-                    if core[ny * w + nx] {
+                    if core[ny * tw + nx] {
                         has_neighbor = true;
                         break 'nbr;
                     }
@@ -439,8 +474,10 @@ pub(super) fn synthesize_outlined_from_pure_xor(
 pub(super) fn materialize_non_xor_stock_cursor(
     hcursor: HCURSOR,
     dark: bool,
+    target: (u32, u32),
 ) -> Option<Arc<RaiiCursor>> {
-    if hcursor.is_null() {
+    let (tw, th) = target;
+    if hcursor.is_null() || tw == 0 || th == 0 || tw > 512 || th > 512 {
         return None;
     }
     let mut info = ICONINFO::default();
@@ -533,6 +570,7 @@ pub(super) fn materialize_non_xor_stock_cursor(
             and_mask,
             and_stride,
             XorPlane::Mono { data: xor_mask, stride: and_stride },
+            target,
             dark,
         )?
     } else {
@@ -571,9 +609,14 @@ pub(super) fn materialize_non_xor_stock_cursor(
             &mask_bytes,
             and_stride,
             XorPlane::Bgra32 { data: &color_bytes },
+            target,
             dark,
         )?
     };
     drop(hdc);
-    create_bgra_hcursor(&bgra, w as u32, h as u32, info.xHotspot, info.yHotspot).ok()
+    let hot_x =
+        ((u64::from(info.xHotspot) * u64::from(tw)) / (w as u64)).min(u64::from(tw - 1)) as u32;
+    let hot_y =
+        ((u64::from(info.yHotspot) * u64::from(th)) / (h as u64)).min(u64::from(th - 1)) as u32;
+    create_bgra_hcursor(&bgra, tw, th, hot_x, hot_y).ok()
 }

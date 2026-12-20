@@ -185,10 +185,10 @@ const MAX_STOCK_CURSOR_CACHE: usize = 24;
 thread_local! {
     static STOCK_CURSOR_CACHE: RefCell<FxHashMap<StockCursorKey, Option<Arc<RaiiCursor>>>> =
         const { RefCell::new(FxHashMap::with_hasher(FxBuildHasher)) };
-    /// Pins the most recently applied materialized stock cursor on this UI thread so cache
-    /// invalidation from another window or cache overflow never destroys an active `HCURSOR`
-    /// before a subsequent `SetCursor` call replaces it.
-    static LAST_APPLIED_STOCK: RefCell<Option<Arc<RaiiCursor>>> = const { RefCell::new(None) };
+    /// Pins the most recently applied owned cursor (synthesized stock or custom) on this UI thread
+    /// so cache invalidation, overflow, or `set_window_cursor` retiring a custom handle never
+    /// destroys an active `HCURSOR` before a subsequent `SetCursor` call replaces or hides it.
+    static LAST_APPLIED_CURSOR: RefCell<Option<Arc<RaiiCursor>>> = const { RefCell::new(None) };
 }
 
 /// Clears the UI-thread materialized stock-cursor cache and returns evicted handles so callers can
@@ -225,6 +225,9 @@ fn stock_cursor_size(hwnd: HWND) -> Option<(i32, i32)> {
 }
 
 fn load_stock_cursor_sized(id: PCWSTR, cx: i32, cy: i32) -> HCURSOR {
+    // Win32 requires `LR_SHARED` when loading OEM cursors with `hInst == NULL`; if Win32 returns
+    // a previously cached shared handle at a different DPI size, `materialize_non_xor_stock_cursor`
+    // rescales the core mask and hotspot to `(cx, cy)` before generating the 1 px halo.
     // SAFETY: loads a shared stock system cursor resource at the requested pixel dimensions.
     let h = unsafe { LoadImageW(ptr::null_mut(), id, IMAGE_CURSOR, cx, cy, LR_SHARED) };
     if !h.is_null() {
@@ -255,7 +258,7 @@ fn resolve_pure_xor_stock_cursor(
             if stock.is_null() {
                 return (None, None, evicted);
             }
-            let built = materialize_non_xor_stock_cursor(stock, dark);
+            let built = materialize_non_xor_stock_cursor(stock, dark, (cx as u32, cy as u32));
             STOCK_CURSOR_CACHE.with(|cache| {
                 let mut map = cache.borrow_mut();
                 if map.len() >= MAX_STOCK_CURSOR_CACHE {
@@ -275,7 +278,7 @@ unsafe fn apply_hcursor(hwnd: HWND, cursor: &SelectedCursor, hidden: bool, dark:
     if hidden {
         // SAFETY: `SetCursor(NULL)` hides the OS cursor image while `CursorFlags::HIDDEN` is set.
         let _ = unsafe { SetCursor(ptr::null_mut()) };
-        let prev = LAST_APPLIED_STOCK.with(|slot| slot.replace(None));
+        let prev = LAST_APPLIED_CURSOR.with(|slot| slot.replace(None));
         drop(prev);
         return;
     }
@@ -292,13 +295,15 @@ unsafe fn apply_hcursor(hwnd: HWND, cursor: &SelectedCursor, hidden: bool, dark:
                 ((!h.is_null()).then_some(h), None, Vec::new())
             }
         }
-        SelectedCursor::Custom(raii) => (Some(raii.as_raw_handle()), None, Vec::new()),
+        SelectedCursor::Custom(raii) => {
+            (Some(raii.as_raw_handle()), Some(Arc::clone(raii)), Vec::new())
+        }
     };
     if let Some(hc) = hcursor {
         // SAFETY: applies the loaded stock or live owned cursor handle on the UI thread while
-        // `pinned`, `evicted`, and `LAST_APPLIED_STOCK` keep any active handle alive across it.
+        // `pinned`, `evicted`, and `LAST_APPLIED_CURSOR` keep any active handle alive across it.
         let _ = unsafe { SetCursor(hc) };
-        let prev = LAST_APPLIED_STOCK.with(|slot| slot.replace(pinned));
+        let prev = LAST_APPLIED_CURSOR.with(|slot| slot.replace(pinned));
         drop(prev);
     }
     drop(evicted);
