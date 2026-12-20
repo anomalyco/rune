@@ -4,7 +4,7 @@
 ///
 /// Maps quantized integer floor amplitudes `0..=255` to linear amplitude multipliers in
 /// `[1.0649863e-7, 1.0]` via `exp((i - 255) * 0.11512925 * 0.546875)`.
-pub const FLOOR1_FROMDB_INVERSE_TABLE: [f32; 256] = [
+pub static FLOOR1_FROMDB_INVERSE_TABLE: [f32; 256] = [
     1.0649863e-7,
     1.1341951e-7,
     1.2079015e-7,

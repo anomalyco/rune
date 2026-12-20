@@ -89,7 +89,7 @@ pub(crate) const CAT_PROBS: [&[u8]; 6] = [
 
 /// Default keyframe 4x4 subblock mode probabilities indexed by `[above][left][node]`.
 #[rustfmt::skip]
-pub(crate) const KF_BMODE_PROBS: [[[u8; 9]; 10]; 10] = [
+pub(crate) static KF_BMODE_PROBS: [[[u8; 9]; 10]; 10] = [
     [
         [231,120,48,89,115,113,120,152,112], [152,179,64,126,170,118,46,70,95],
         [175,69,143,80,85,82,72,155,103], [56,58,10,171,218,189,17,13,152],
@@ -164,7 +164,7 @@ pub(crate) const KF_BMODE_PROBS: [[[u8; 9]; 10]; 10] = [
 
 /// Token probability update probabilities `[plane][band][ctx][node]`.
 #[rustfmt::skip]
-pub(crate) const COEFF_UPDATE_PROBS: [[[[u8; 11]; 3]; 8]; 4] = [
+pub(crate) static COEFF_UPDATE_PROBS: [[[[u8; 11]; 3]; 8]; 4] = [
     [
         [[255,255,255,255,255,255,255,255,255,255,255], [255,255,255,255,255,255,255,255,255,255,255], [255,255,255,255,255,255,255,255,255,255,255]],
         [[176,246,255,255,255,255,255,255,255,255,255], [223,241,252,255,255,255,255,255,255,255,255], [249,253,253,255,255,255,255,255,255,255,255]],
@@ -209,7 +209,7 @@ pub(crate) const COEFF_UPDATE_PROBS: [[[[u8; 11]; 3]; 8]; 4] = [
 
 /// Default token probabilities `[plane][band][ctx][node]`.
 #[rustfmt::skip]
-pub(crate) const DEFAULT_COEFF_PROBS: [[[[u8; 11]; 3]; 8]; 4] = [
+pub(crate) static DEFAULT_COEFF_PROBS: [[[[u8; 11]; 3]; 8]; 4] = [
     [
         [[128,128,128,128,128,128,128,128,128,128,128], [128,128,128,128,128,128,128,128,128,128,128], [128,128,128,128,128,128,128,128,128,128,128]],
         [[253,136,254,255,228,219,128,128,128,128,128], [189,129,242,255,227,213,255,219,128,128,128], [106,126,227,252,214,209,255,255,128,128,128]],
