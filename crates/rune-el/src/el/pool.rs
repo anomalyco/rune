@@ -529,6 +529,22 @@ fn take_children(min_cap: usize) -> Vec<El> {
     children.extend(iter);
 }
 
+impl El {
+    /// Ensures `self.children` can hold at least `additional` more elements, popping a
+    /// size-classed or large recycled buffer from `EL_POOL` when transitioning from an empty
+    /// unallocated `Vec::new()` (matching [`extend_children`]).
+    #[inline]
+    #[doc(hidden)] pub fn reserve_children_pooled(&mut self, additional: usize) {
+        if additional == 0 {
+            return;
+        }
+        if self.children.capacity() == 0 {
+            self.children = take_children(additional);
+        }
+        self.children.reserve(additional);
+    }
+}
+
 #[inline(always)]
 fn children_cap_poolable(cap: usize) -> bool {
     cap > 0
