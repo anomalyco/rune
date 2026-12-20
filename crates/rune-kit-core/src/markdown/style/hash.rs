@@ -24,12 +24,17 @@ impl<T: std::fmt::Debug> std::hash::Hash for HashFmt<T> {
 }
 
 #[inline]
-pub(in crate::markdown) fn hash_style(s: &MarkdownStyle, include_text_width: bool, state: &mut impl std::hash::Hasher) {
-    let &(d0, d1) = s.cached_digest.get_or_init(|| {
+pub(in crate::markdown) fn cached_digest(s: &MarkdownStyle) -> (u64, u64) {
+    *s.cached_digest.get_or_init(|| {
         let mut h = crate::markdown::memo::PairHasher::new();
         hash_style_dyn(s, false, &mut h);
         h.finish128()
-    });
+    })
+}
+
+#[inline]
+pub(in crate::markdown) fn hash_style(s: &MarkdownStyle, include_text_width: bool, state: &mut impl std::hash::Hasher) {
+    let (d0, d1) = cached_digest(s);
     state.write_u64(d0);
     state.write_u64(d1);
     if include_text_width {

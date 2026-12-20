@@ -733,6 +733,78 @@ impl Hasher for PairHasher {
         self.a.write(bytes);
         self.b.write(bytes);
     }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.a.write_u8(i);
+        self.b.write_u8(i);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.a.write_u16(i);
+        self.b.write_u16(i);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.a.write_u32(i);
+        self.b.write_u32(i);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.a.write_u64(i);
+        self.b.write_u64(i);
+    }
+
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        self.a.write_u128(i);
+        self.b.write_u128(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.a.write_usize(i);
+        self.b.write_usize(i);
+    }
+
+    #[inline]
+    fn write_i8(&mut self, i: i8) {
+        self.a.write_i8(i);
+        self.b.write_i8(i);
+    }
+
+    #[inline]
+    fn write_i16(&mut self, i: i16) {
+        self.a.write_i16(i);
+        self.b.write_i16(i);
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.a.write_i32(i);
+        self.b.write_i32(i);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.a.write_i64(i);
+        self.b.write_i64(i);
+    }
+
+    #[inline]
+    fn write_i128(&mut self, i: i128) {
+        self.a.write_i128(i);
+        self.b.write_i128(i);
+    }
+
+    #[inline]
+    fn write_isize(&mut self, i: isize) {
+        self.a.write_isize(i);
+        self.b.write_isize(i);
+    }
 }
 
 /// Returns `(scope_hash, virtual_row)` for the active non-verifying memo build scope,
@@ -796,3 +868,54 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
 #[cfg(test)]
 #[path = "lazy_vrow_tests.rs"]
 mod lazy_vrow_tests;
+
+#[cfg(test)]
+mod pair_hasher_tests {
+    use std::hash::Hasher;
+
+    use super::PairHasher;
+
+    #[test]
+    fn integer_writes_forward_to_both_lanes_matching_ne_bytes() {
+        macro_rules! check {
+            ($method:ident, $a:expr, $b:expr) => {{
+                let (va, vb) = ($a, $b);
+                let (mut ha, mut hb, mut hc) =
+                    (PairHasher::new(), PairHasher::default(), PairHasher::new());
+                ha.$method(va);
+                hb.write(&va.to_ne_bytes());
+                hc.$method(vb);
+                assert_eq!(ha.finish128(), hb.finish128(), stringify!($method));
+                assert_eq!(ha.finish(), ha.finish128().0, stringify!($method));
+                assert_ne!(ha.finish128(), hc.finish128(), stringify!($method));
+            }};
+        }
+        check!(write_u8, 0x5au8, 0xa5u8);
+        check!(write_u16, 0x1234u16, 0x4321u16);
+        check!(write_u32, 0x1234_5678u32, 0x8765_4321u32);
+        check!(write_u64, 0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64);
+        check!(write_u128, 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128, 1u128);
+        check!(write_usize, 0x1234usize, 0x5678usize);
+        check!(write_i8, -42i8, 42i8);
+        check!(write_i16, -1234i16, 1234i16);
+        check!(write_i32, -0x1234_5678i32, 0x1234_5678i32);
+        check!(write_i64, -0x0123_4567_89ab_cdefi64, 0x0123_4567_89ab_cdefi64);
+        check!(write_i128, -99i128, 99i128);
+        check!(write_isize, -777isize, 777isize);
+
+        let (mut seq, mut raw) = (PairHasher::new(), PairHasher::new());
+        seq.write_u8(7);
+        seq.write_u16(0x0203);
+        seq.write_i32(-19);
+        seq.write_u64(0xdead_beef_cafe_babe);
+        seq.write_usize(99);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&7u8.to_ne_bytes());
+        bytes.extend_from_slice(&0x0203u16.to_ne_bytes());
+        bytes.extend_from_slice(&(-19i32).to_ne_bytes());
+        bytes.extend_from_slice(&0xdead_beef_cafe_babeu64.to_ne_bytes());
+        bytes.extend_from_slice(&99usize.to_ne_bytes());
+        raw.write(&bytes);
+        assert_eq!(seq.finish128(), raw.finish128());
+    }
+}

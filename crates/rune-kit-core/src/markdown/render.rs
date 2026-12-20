@@ -300,11 +300,13 @@ fn unkeyed_fence_docs_slot() -> Rc<RefCell<UnkeyedFenceDocs>> {
     rune::runtime_slot(UnkeyedFenceDocs::default, Some(rest_unkeyed_fence_docs))
 }
 
-/// A document identity for a fence drawn by an unkeyed document: the mounted view, virtual row,
-/// and per-pass occurrence ordinal it draws at (stable frame to frame), so unkeyed sibling
-/// documents never share a `FenceId`. `None` outside a live view build, where a drawing could not
-/// be held between frames anyway.
-pub(super) fn view_doc_id() -> Option<u64> {
+/// Claims the `(scope, row, ord)` identity slot for an unkeyed document: the mounted view,
+/// virtual row, and per-pass occurrence ordinal it draws at (stable frame to frame), so unkeyed
+/// sibling documents never share a `FenceId` without hashing on memo hits. Call
+/// [`finish_view_doc_id`] only when a miss or uncached render needs the `u64` digest. Returns
+/// `None` outside a live view build, where a drawing could not be held between frames anyway.
+#[inline]
+pub(super) fn next_view_doc_slot() -> Option<(u64, u64, u32)> {
     if rune::current_runtime_id() == 0 {
         return None;
     }
@@ -323,7 +325,12 @@ pub(super) fn view_doc_id() -> Option<u64> {
         .entry((scope, row))
         .and_modify(|n| *n = n.saturating_add(1))
         .or_insert(0);
-    Some(hash_of((4u8, scope, row, ord)))
+    Some((scope, row, ord))
+}
+
+#[inline]
+pub(super) fn finish_view_doc_id((scope, row, ord): (u64, u64, u32)) -> u64 {
+    hash_of((4u8, scope, row, ord))
 }
 
 /// A renderer over `cfg` and `style` for tests: the per-draw state a real draw starts empty.

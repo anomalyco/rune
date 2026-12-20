@@ -11,6 +11,24 @@ use super::{HashMap, Node, NodeId};
 #[doc(hidden)] pub const SCAN_AUTO_LINE_WIDGETS: u8 = 1 << 3;
 #[doc(hidden)] pub const SCAN_SECURE: u8 = 1 << 4;
 
+#[inline(always)]
+fn resolve_slot_id(
+    old: &Node,
+    new_n: &mut Node,
+    resolve_id: &mut impl FnMut(&str) -> NodeId,
+) -> NodeId {
+    let id = if new_n.id != NodeId(0) {
+        new_n.id
+    } else if !old.is_moved_stub() && old.id != NodeId(0) && new_n.path == old.path {
+        debug_assert_eq!(resolve_id(new_n.path.as_str()), old.id);
+        old.id
+    } else {
+        resolve_id(new_n.path.as_str())
+    };
+    new_n.id = id;
+    id
+}
+
 #[derive(Default)]
 #[doc(hidden)] pub struct NodeIndex {
     slots: Vec<(NodeId, usize)>,
@@ -235,33 +253,26 @@ impl NodeIndex {
                 continue;
             }
             for j in cur..span.new_start {
-                let id = if nodes[j].id != NodeId(0) {
-                    nodes[j].id
-                } else {
-                    resolve_id(nodes[j].path.as_str())
-                };
-                nodes[j].id = id;
-                if id != old_nodes[j].id || self.get(&id).copied() != Some(j) {
+                let id = resolve_slot_id(&old_nodes[j], &mut nodes[j], &mut resolve_id);
+                if id == NodeId(0) || id != old_nodes[j].id {
                     return false;
                 }
+                debug_assert_eq!(self.get(&id).copied(), Some(j));
             }
             let r = span.new_start;
             let rid = nodes[r].id;
-            if rid == NodeId(0) || rid != old_nodes[r].id || self.get(&rid).copied() != Some(r) {
+            if rid == NodeId(0) || rid != old_nodes[r].id {
                 return false;
             }
+            debug_assert_eq!(self.get(&rid).copied(), Some(r));
             cur = r + span.len;
         }
         for j in cur..n {
-            let id = if nodes[j].id != NodeId(0) {
-                nodes[j].id
-            } else {
-                resolve_id(nodes[j].path.as_str())
-            };
-            nodes[j].id = id;
-            if id != old_nodes[j].id || self.get(&id).copied() != Some(j) {
+            let id = resolve_slot_id(&old_nodes[j], &mut nodes[j], &mut resolve_id);
+            if id == NodeId(0) || id != old_nodes[j].id {
                 return false;
             }
+            debug_assert_eq!(self.get(&id).copied(), Some(j));
         }
         #[cfg(debug_assertions)]
         for (j, (new_n, old_n)) in nodes.iter().zip(old_nodes).enumerate() {
@@ -419,5 +430,123 @@ mod tests {
         idx.mark_synced_unscanned(3);
         assert!(!idx.is_synced_len(3));
         assert!(!idx.is_synced_len(2));
+    }
+
+    fn bare_node(id: u64, path: &str) -> Node {
+        use super::super::{Visual, types};
+        Node {
+            id: NodeId(id),
+            path: types::NodePath::from(path),
+            key: types::NodeKey::NONE,
+            handlers: Default::default(),
+            cold: types::NodeColdSlot::NONE,
+            vis: Visual::default(),
+            taffy: rune_layout::SlotId::default(),
+            epoch: 1,
+            flags: types::NodeFlags::default(),
+            parent_idx: types::ParentIdx::from_option(None),
+            role_tag: crate::el::RoleTag::GROUP,
+            vis_flags: crate::el::VisualFlags::default(),
+            hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
+            motion_idx: types::NodeTables::DEFAULT_MOTION,
+            geom_flags: types::NodeGeomFlags::ZERO,
+            layout_flags: types::NodeLayoutFlags::default(),
+            lang_idx: types::NodeTables::NO_LANG,
+        }
+    }
+
+    #[test]
+    fn reuse_if_same_ids_fast_path_matches_paths_and_rejects_mismatches() {
+        let lookup = |p: &str| match p {
+            "root" => NodeId(10),
+            "root/card" => NodeId(11),
+            "root/card/t" => NodeId(12),
+            "root/tail" => NodeId(13),
+            "root/other" => NodeId(99),
+            "" => NodeId(77),
+            _ => NodeId(88),
+        };
+        let old_base = [
+            bare_node(10, "root"),
+            Node::moved_stub(&bare_node(11, "root/card")),
+            Node::moved_stub(&bare_node(12, "root/card/t")),
+            bare_node(13, "root/tail"),
+        ];
+        let mut idx = NodeIndex::default();
+        idx.rebuild(4);
+        for (i, n) in old_base.iter().enumerate() {
+            idx.insert(n.id, i);
+        }
+        idx.mark_synced(4);
+        let spans = [ReusedSpan { new_start: 1, old_start: 1, len: 2, same_path: true, moved: true }];
+
+        // Matching paths on unmemoized slots reuse `old.id` without calling `resolve_id` in release.
+        let mut nodes = vec![
+            bare_node(0, "root"),
+            bare_node(11, "root/card"),
+            bare_node(12, "root/card/t"),
+            bare_node(0, "root/tail"),
+        ];
+        let mut calls = 0usize;
+        assert!(idx.reuse_if_same_ids(&old_base, &mut nodes, &spans, |p| {
+            calls += 1;
+            lookup(p)
+        }));
+        assert_eq!((nodes[0].id, nodes[3].id), (NodeId(10), NodeId(13)));
+        #[cfg(not(debug_assertions))]
+        assert_eq!(calls, 0);
+        #[cfg(debug_assertions)]
+        assert_eq!(calls, 2);
+
+        // A moved stub at an unmemoized slot must never take the path fast path.
+        let mut stub_old = old_base.clone();
+        stub_old[0] = Node::moved_stub(&old_base[0]);
+        let mut stub_new = vec![
+            bare_node(0, ""),
+            bare_node(11, "root/card"),
+            bare_node(12, "root/card/t"),
+            bare_node(0, "root/tail"),
+        ];
+        calls = 0;
+        assert!(!idx.reuse_if_same_ids(&stub_old, &mut stub_new, &spans, |p| {
+            calls += 1;
+            lookup(p)
+        }));
+        assert_eq!(calls, 1);
+
+        // A zero `old.id` also bypasses the fast path and rejects the slot.
+        let mut zero_old = old_base.clone();
+        zero_old[0].id = NodeId(0);
+        let mut zero_new = vec![
+            bare_node(0, "root"),
+            bare_node(11, "root/card"),
+            bare_node(12, "root/card/t"),
+            bare_node(0, "root/tail"),
+        ];
+        calls = 0;
+        assert!(!idx.reuse_if_same_ids(&zero_old, &mut zero_new, &spans, |p| {
+            calls += 1;
+            lookup(p)
+        }));
+        assert_eq!(calls, 1);
+
+        // Trailing path mismatch and span-root id mismatch both reject.
+        let mut diff_tail = vec![
+            bare_node(0, "root"),
+            bare_node(11, "root/card"),
+            bare_node(12, "root/card/t"),
+            bare_node(0, "root/other"),
+        ];
+        assert!(!idx.reuse_if_same_ids(&old_base, &mut diff_tail, &spans, lookup));
+        assert_eq!(diff_tail[3].id, NodeId(99));
+
+        let mut diff_root = vec![
+            bare_node(10, "root"),
+            bare_node(99, "root/card"),
+            bare_node(12, "root/card/t"),
+            bare_node(13, "root/tail"),
+        ];
+        assert!(!idx.reuse_if_same_ids(&old_base, &mut diff_root, &spans, lookup));
+        assert!(!idx.reuse_if_same_ids(&old_base, &mut diff_root, &[], lookup));
     }
 }
