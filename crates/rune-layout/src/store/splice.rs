@@ -6,17 +6,70 @@ use super::commit::ReconcileMode;
 use super::slot::{COMMIT_DIRTY_BIT, SlotId, reserve_quarter_octave};
 use super::{CommitPhase, LayoutStore, PARKED, PARKED_STAGED, ParkedSlotLayout, UNMOUNTED, is_mounted};
 
+type RekeyItem = (u64, u64, SlotId, u32);
+
+trait SpliceNodes {
+    fn key_at(&self, index: usize) -> u64;
+    fn slot_at(&self, index: usize) -> SlotId;
+    fn set_slot_at(&mut self, index: usize, slot: SlotId);
+}
+
+struct SpliceNodesAdapter<'a, T, K, G, S> {
+    nodes: &'a mut [T],
+    key_of: &'a K,
+    slot_of: &'a G,
+    set_slot: &'a S,
+}
+
+impl<T, K, G, S> SpliceNodes for SpliceNodesAdapter<'_, T, K, G, S>
+where
+    K: Fn(&T) -> u64,
+    G: Fn(&T) -> SlotId,
+    S: Fn(&mut T, SlotId),
+{
+    fn key_at(&self, index: usize) -> u64 {
+        (self.key_of)(&self.nodes[index])
+    }
+
+    fn slot_at(&self, index: usize) -> SlotId {
+        (self.slot_of)(&self.nodes[index])
+    }
+
+    fn set_slot_at(&mut self, index: usize, slot: SlotId) {
+        (self.set_slot)(&mut self.nodes[index], slot);
+    }
+}
+
+struct SpliceSubtree<'a> {
+    node_idx_base: u32,
+    styles: &'a [LayoutStyle],
+    measures: &'a [(u32, u64)],
+    child_ends: &'a [u32],
+    children: &'a [u32],
+    warm_layouts: Option<&'a [ParkedSlotLayout]>,
+}
+
 impl LayoutStore {
+    #[inline]
     pub fn rekey_and_reuse_batch(
         &mut self,
-        items: impl ExactSizeIterator<Item = (u64, u64, SlotId, u32)> + Clone,
+        mut items: impl ExactSizeIterator<Item = (u64, u64, SlotId, u32)> + Clone,
     ) {
         debug_assert_ne!(
             self.phase,
             CommitPhase::PartialFlattening,
             "rekey_and_reuse_batch requires a full commit",
         );
-        for (old_key, _, slot, _) in items.clone() {
+        {
+            let mut old_items = items.clone();
+            self.rekey_remove_old_batch(&mut old_items);
+        }
+        self.rekey_insert_new_batch(&mut items);
+    }
+
+    #[inline(never)]
+    fn rekey_remove_old_batch(&mut self, items: &mut dyn Iterator<Item = RekeyItem>) {
+        for (old_key, _, slot, _) in items {
             let removed = self.key_remove(old_key);
             debug_assert_eq!(removed, Some(slot.0));
             self.slot_keys[slot.0 as usize] = 0;
@@ -24,6 +77,10 @@ impl LayoutStore {
                 self.zero_key_slot = None;
             }
         }
+    }
+
+    #[inline(never)]
+    fn rekey_insert_new_batch(&mut self, items: &mut dyn Iterator<Item = RekeyItem>) {
         for (_, new_key, slot, node_idx) in items {
             if let Some(stale) = self.key_remove(new_key) {
                 let si = stale as usize;
@@ -60,6 +117,7 @@ impl LayoutStore {
         }
     }
 
+    #[inline]
     pub fn splice_parked_subtree<T>(
         &mut self,
         nodes: &mut [T],
@@ -75,7 +133,31 @@ impl LayoutStore {
     ) -> (SlotId, bool) {
         self.clear_cull_column_caches();
         let len = nodes.len();
-        debug_assert!(len > 0 && styles.len() == len && child_ends.len() == len);
+        let mut adapter = SpliceNodesAdapter {
+            nodes,
+            key_of: &key_of,
+            slot_of: &slot_of,
+            set_slot: &set_slot,
+        };
+        let subtree = SpliceSubtree {
+            node_idx_base,
+            styles,
+            measures,
+            child_ends,
+            children,
+            warm_layouts,
+        };
+        self.splice_parked_subtree_inner(len, &mut adapter, &subtree)
+    }
+
+    #[inline(never)]
+    fn splice_parked_subtree_inner(
+        &mut self,
+        len: usize,
+        nodes: &mut dyn SpliceNodes,
+        subtree: &SpliceSubtree<'_>,
+    ) -> (SlotId, bool) {
+        debug_assert!(len > 0 && subtree.styles.len() == len && subtree.child_ends.len() == len);
         const STACK_DIRTY_WORDS: usize = 32;
         const STACK_DIRTY_NODES: usize = STACK_DIRTY_WORDS * 64;
         let mut dirty_stack = [0u64; STACK_DIRTY_WORDS];
@@ -83,41 +165,41 @@ impl LayoutStore {
             if len > STACK_DIRTY_NODES { vec![0u64; len.div_ceil(64)] } else { Vec::new() };
         let dirty_words: &mut [u64] =
             if len > STACK_DIRTY_NODES { &mut dirty_heap } else { &mut dirty_stack };
-        let mut m_cursor = measures.len();
+        let mut m_cursor = subtree.measures.len();
         for k in (0..len).rev() {
             let child_mark = self.begin_children();
-            let c_start = if k == 0 { 0 } else { child_ends[k - 1] as usize };
+            let c_start = if k == 0 { 0 } else { subtree.child_ends[k - 1] as usize };
             let mut children_dirty = false;
-            for &c in &children[c_start..child_ends[k] as usize] {
+            for &c in &subtree.children[c_start..subtree.child_ends[k] as usize] {
                 let ci = c as usize;
-                self.push_child(slot_of(&nodes[ci]));
+                self.push_child(nodes.slot_at(ci));
                 if (dirty_words[ci >> 6] & (1u64 << (ci & 63))) != 0 {
                     children_dirty = true;
                 }
             }
-            let measure = if m_cursor > 0 && measures[m_cursor - 1].0 as usize == k {
+            let measure = if m_cursor > 0 && subtree.measures[m_cursor - 1].0 as usize == k {
                 m_cursor -= 1;
-                Some(measures[m_cursor].1)
+                Some(subtree.measures[m_cursor].1)
             } else {
                 None
             };
-            let warm = warm_layouts.map(|w| &w[k]);
+            let warm = subtree.warm_layouts.map(|w| &w[k]);
             let (slot, dirty) = self.reconcile_node(
-                key_of(&nodes[k]),
+                nodes.key_at(k),
                 None,
-                node_idx_base + k as u32,
-                styles[k].clone(),
+                subtree.node_idx_base + k as u32,
+                subtree.styles[k].clone(),
                 measure,
                 child_mark,
                 children_dirty,
                 ReconcileMode::Parked(warm),
             );
-            set_slot(&mut nodes[k], slot);
+            nodes.set_slot_at(k, slot);
             if dirty {
                 dirty_words[k >> 6] |= 1u64 << (k & 63);
             }
         }
-        (slot_of(&nodes[0]), (dirty_words[0] & 1) != 0)
+        (nodes.slot_at(0), (dirty_words[0] & 1) != 0)
     }
 
     #[inline]
@@ -153,10 +235,11 @@ impl LayoutStore {
         cleared
     }
 
+    #[inline(never)]
     fn propagate_parked_cache_clears(
         &mut self,
         slots: &[SlotId],
-        is_root: &impl Fn(usize) -> bool,
+        is_root: &dyn Fn(usize) -> bool,
         target_state: u32,
     ) {
         for (k, &slot) in slots.iter().enumerate().rev() {
@@ -190,11 +273,22 @@ impl LayoutStore {
     /// Strips overflow measure entries, clears caches for slots where `clear_cache(k)` is true or
     /// that retain `grid_infos`, drops `uniform_grids` entries, clears `parents[s]` on detached
     /// subtree roots (`is_root(k)`), and enforces the warm-ancestor invariant within `slots`.
+    #[inline]
     pub fn stage_park_slots(
         &mut self,
         slots: &[SlotId],
         is_root: impl Fn(usize) -> bool,
         clear_cache: impl Fn(usize) -> bool,
+    ) {
+        self.stage_park_slots_inner(slots, &is_root, &clear_cache);
+    }
+
+    #[inline(never)]
+    fn stage_park_slots_inner(
+        &mut self,
+        slots: &[SlotId],
+        is_root: &dyn Fn(usize) -> bool,
+        clear_cache: &dyn Fn(usize) -> bool,
     ) {
         debug_assert_eq!(self.phase, CommitPhase::Flattening);
         let mut any_cleared = false;
@@ -207,7 +301,7 @@ impl LayoutStore {
             self.staged_parked_count += 1;
         }
         if any_cleared {
-            self.propagate_parked_cache_clears(slots, &is_root, PARKED_STAGED);
+            self.propagate_parked_cache_clears(slots, is_root, PARKED_STAGED);
         }
     }
 
@@ -255,12 +349,24 @@ impl LayoutStore {
     /// [`Self::stage_park_slots`] so artifacts populated by a discarded `solve` (overflow measure
     /// entries, `grid_infos`, `uniform_grids`, auto line-widget caches, or warm ancestors above
     /// cleared children) never linger on `PARKED` slots.
+    #[inline]
     pub fn repark_slots(
         &mut self,
         slots: &[SlotId],
         key_of: impl Fn(usize) -> u64,
         is_root: impl Fn(usize) -> bool,
         clear_cache: impl Fn(usize) -> bool,
+    ) {
+        self.repark_slots_inner(slots, &key_of, &is_root, &clear_cache);
+    }
+
+    #[inline(never)]
+    fn repark_slots_inner(
+        &mut self,
+        slots: &[SlotId],
+        key_of: &dyn Fn(usize) -> u64,
+        is_root: &dyn Fn(usize) -> bool,
+        clear_cache: &dyn Fn(usize) -> bool,
     ) {
         let mut any_cleared = false;
         for (k, &slot) in slots.iter().enumerate() {
@@ -273,24 +379,29 @@ impl LayoutStore {
             }
         }
         if any_cleared {
-            self.propagate_parked_cache_clears(slots, &is_root, PARKED);
+            self.propagate_parked_cache_clears(slots, is_root, PARKED);
         }
     }
 
     /// Frees resident `PARKED` slots whose owning key still matches `key`, returning their child
     /// spans to `child_free` and their slot indices to `free`.
+    #[inline]
     pub fn release_parked_slots(&mut self, items: impl IntoIterator<Item = (u64, SlotId)>) {
-        self.release_detached_slots(items, PARKED);
+        let mut items = items.into_iter();
+        self.release_detached_slots(&mut items, PARKED);
     }
 
     /// Frees resident `PARKED_STAGED` slots from a discarded or rejected staged entry.
+    #[inline]
     pub fn release_staged_park_slots(&mut self, items: impl IntoIterator<Item = (u64, SlotId)>) {
-        self.release_detached_slots(items, PARKED_STAGED);
+        let mut items = items.into_iter();
+        self.release_detached_slots(&mut items, PARKED_STAGED);
     }
 
+    #[inline(never)]
     fn release_detached_slots(
         &mut self,
-        items: impl IntoIterator<Item = (u64, SlotId)>,
+        items: &mut dyn Iterator<Item = (u64, SlotId)>,
         expected_state: u32,
     ) {
         for (key, slot) in items {

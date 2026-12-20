@@ -76,13 +76,14 @@ impl LayoutStore {
             || self.has_interior_holes(resident)
     }
 
+    #[inline(never)]
     fn compact_slots_inner(
         &mut self,
         idle_rest: bool,
         cap: usize,
         root: Option<&mut SlotId>,
-        mut remap: impl FnMut(u32, SlotId),
-        remap_parked: impl FnOnce(&[u32]),
+        remap: &mut dyn FnMut(u32, SlotId),
+        remap_parked: &mut dyn FnMut(&[u32]),
     ) {
         if self.dead_children > 0 {
             self.compact_children_arena();
@@ -345,8 +346,9 @@ impl LayoutStore {
     }
 
     #[inline]
-    pub fn compact_if_sparse(&mut self, remap: impl FnMut(u32, SlotId)) {
-        self.compact_if_sparse_with_parked(remap, |_| {
+    pub fn compact_if_sparse(&mut self, mut remap: impl FnMut(u32, SlotId)) {
+        let mut dummy = SlotId(UNMOUNTED);
+        self.compact_with_root_and_parked(&mut dummy, &mut remap, &mut |_: &[u32]| {
             debug_assert!(
                 false,
                 "compact_if_sparse called with resident parked slots; use compact_if_sparse_with_parked"
@@ -357,15 +359,25 @@ impl LayoutStore {
     #[inline]
     pub fn compact_if_sparse_with_parked(
         &mut self,
-        remap: impl FnMut(u32, SlotId),
+        mut remap: impl FnMut(u32, SlotId),
         remap_parked: impl FnOnce(&[u32]),
     ) {
         let mut dummy = SlotId(UNMOUNTED);
-        self.compact_with_root_and_parked(&mut dummy, remap, remap_parked);
+        let mut remap_parked = Some(remap_parked);
+        self.compact_with_root_and_parked(&mut dummy, &mut remap, &mut |table: &[u32]| {
+            if let Some(f) = remap_parked.take() {
+                f(table);
+            }
+        });
     }
 
-    pub(super) fn compact_with_root(&mut self, root: &mut SlotId, remap: impl FnMut(u32, SlotId)) {
-        self.compact_with_root_and_parked(root, remap, |_| {
+    #[inline]
+    pub(super) fn compact_with_root(
+        &mut self,
+        root: &mut SlotId,
+        mut remap: impl FnMut(u32, SlotId),
+    ) {
+        self.compact_with_root_and_parked(root, &mut remap, &mut |_: &[u32]| {
             debug_assert!(
                 false,
                 "compact_with_root called with resident parked slots; use compact_if_sparse_with_parked"
@@ -373,11 +385,12 @@ impl LayoutStore {
         });
     }
 
+    #[inline(never)]
     fn compact_with_root_and_parked(
         &mut self,
         root: &mut SlotId,
-        remap: impl FnMut(u32, SlotId),
-        remap_parked: impl FnOnce(&[u32]),
+        remap: &mut dyn FnMut(u32, SlotId),
+        remap_parked: &mut dyn FnMut(&[u32]),
     ) {
         self.drain_mutated_slots();
         let resident = self.resident_count();
@@ -393,13 +406,14 @@ impl LayoutStore {
         self.child_scratch.shrink_to(64);
     }
 
+    #[inline]
     pub fn trim(
         &mut self,
         idle_rest: bool,
         root: Option<&mut SlotId>,
-        remap: impl FnMut(u32, SlotId),
+        mut remap: impl FnMut(u32, SlotId),
     ) {
-        self.trim_with_parked(idle_rest, root, remap, |_| {
+        self.trim_with_parked_inner(idle_rest, root, &mut remap, &mut |_: &[u32]| {
             debug_assert!(
                 false,
                 "trim called with resident parked slots; use trim_with_parked"
@@ -407,12 +421,29 @@ impl LayoutStore {
         });
     }
 
+    #[inline]
     pub fn trim_with_parked(
         &mut self,
         idle_rest: bool,
         root: Option<&mut SlotId>,
-        remap: impl FnMut(u32, SlotId),
+        mut remap: impl FnMut(u32, SlotId),
         remap_parked: impl FnOnce(&[u32]),
+    ) {
+        let mut remap_parked = Some(remap_parked);
+        self.trim_with_parked_inner(idle_rest, root, &mut remap, &mut |table: &[u32]| {
+            if let Some(f) = remap_parked.take() {
+                f(table);
+            }
+        });
+    }
+
+    #[inline(never)]
+    fn trim_with_parked_inner(
+        &mut self,
+        idle_rest: bool,
+        root: Option<&mut SlotId>,
+        remap: &mut dyn FnMut(u32, SlotId),
+        remap_parked: &mut dyn FnMut(&[u32]),
     ) {
         if self.phase != CommitPhase::BetweenCommits {
             return;
