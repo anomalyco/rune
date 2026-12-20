@@ -441,7 +441,7 @@ pub(super) fn match_plain_text(
     scale_bits: u32,
     foreground: Option<Color>,
 ) -> TextMatch {
-    let same_content = new_t.content_str() == old_t.content_str();
+    let same_content = new_t.content_eq(old_t);
     if !same_content
         && (!allow_defer_patch
             || !old_deferred

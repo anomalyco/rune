@@ -423,14 +423,14 @@ fn match_plain_root(
     if !is_plain_reuse_parent(parent_node) {
         return None;
     }
-    let key = el.key.as_deref();
+    let key = el.key.as_bytes();
     let cursor_oi = t.memo_ctx.old_cursor;
-    let cursor_matches_key = |oi: usize, k: &str| -> bool {
+    let cursor_matches_key = |oi: usize, k: &[u8]| -> bool {
         if oi >= old_limit {
             return false;
         }
         let r = &t.memo_ctx.old_nodes[oi];
-        if r.is_moved_stub() || r.cold.get().is_some() || r.has_inline_transition() || r.key.as_deref() != Some(k) {
+        if r.is_moved_stub() || r.cold.get().is_some() || r.has_inline_transition() || r.key.as_deref().map(str::as_bytes) != Some(k) {
             return false;
         }
         r.parent()
@@ -444,7 +444,7 @@ fn match_plain_root(
             // `t.path_buf` scratch so shifted/swapped keyed rows still hit `plain_reuse` and
             // re-align `old_cursor` for all trailing siblings.
             let prev_len = t.path_buf.len();
-            push_segment(t.path_buf, Some(k), at.index);
+            push_segment(t.path_buf, el.key.as_deref(), at.index);
             let found = t
                 .memo_ctx
                 .path_ids
@@ -485,11 +485,11 @@ fn match_plain_root(
     debug_assert_eq!(old_parent.path.as_str(), t.path_buf.as_str());
     match key {
         Some(k) => {
-            if old_root.key.as_deref() != Some(k) {
+            if old_root.key.as_deref().map(str::as_bytes) != Some(k) {
                 return None;
             }
             #[cfg(debug_assertions)]
-            debug_assert!(keyed_path_matches(old_root.path.as_str(), t.path_buf, k));
+            debug_assert!(el.key.as_deref().is_some_and(|ks| keyed_path_matches(old_root.path.as_str(), t.path_buf, ks)));
         }
         None => {
             if old_root.key.is_some() {
@@ -658,12 +658,12 @@ fn match_plain_same_slot(
             if !child.children.is_empty()
                 || old_child.parent() != Some(oi)
                 || old_child.cold.get().is_some() || old_child.has_inline_transition()
-                || old_child.key.as_deref() != child.key.as_deref()
+                || old_child.key.as_deref().map(str::as_bytes) != child.key.as_bytes()
             {
                 return None;
             }
             if let (Some(nt), Some(ot)) = (child.text.as_deref(), old_child.text())
-                && nt.content_str() != ot.content_str()
+                && !nt.content_eq(ot)
             {
                 if !defer_patch::can_patch_child(
                     child, old_child, old_nodes[oi].taffy, matched.lang_idx, t.taffy,

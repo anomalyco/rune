@@ -130,7 +130,7 @@ impl RuntimeCore {
         let incoming = prefix || (label && frame.w < new_size.0 && spec.reveal >= 0.0
             && n.parent().is_some_and(|p| nodes[p].vis.clip.is_some() && compatible(n, &nodes[p]))
             && spec.cold.live.is_none() && spec.cold.links.is_empty() && !text_layout::needs_inline_placement(spec)
-            && old.filter(|o| o.input.is_none()).and_then(Node::text_spec).is_some_and(|s| s.content_str() != spec.content_str()));
+            && old.filter(|o| o.input.is_none()).and_then(Node::text_spec).is_some_and(|s| !s.content_eq(spec)));
         if joined && !incoming && (!n.vis.glide_wrap || was.is_some_and(|r| r.w == new_size.0)) { return; }
         let live = spec.cold.live.is_some() && n.cold.get().is_some_and(|c| c.live_text_seen.is_some());
         let state = tracks::ReflowState { width: new_size.0, live };

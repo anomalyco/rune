@@ -36,11 +36,28 @@ impl InlineTextStr {
         Self { len: s.len() as u8, buf }
     }
 
+    /// Borrows the inline UTF-8 bytes without re-validating UTF-8.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len()]
+    }
+
+    /// Returns the length of the inline string in UTF-8 bytes.
+    #[inline]
+    pub fn len(&self) -> usize {
+        (self.len as usize).min(INLINE_CAP)
+    }
+
+    /// Returns `true` if the inline string has a byte length of zero.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     /// Borrows the inline UTF-8 string slice.
     #[inline]
     pub fn as_str(&self) -> &str {
-        let len = (self.len as usize).min(INLINE_CAP);
-        std::str::from_utf8(&self.buf[..len]).unwrap_or("")
+        std::str::from_utf8(self.as_bytes()).unwrap_or("")
     }
 
     #[inline]
@@ -193,6 +210,34 @@ impl TextStr {
         }
     }
 
+    /// Borrows the underlying UTF-8 bytes without re-validating inline storage.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Static(s) => s.as_bytes(),
+            Self::Shared(rc) => rc.as_bytes(),
+            Self::Owned(b) => b.as_bytes(),
+            Self::Inline(inline) => inline.as_bytes(),
+        }
+    }
+
+    /// Returns the length of this string in UTF-8 bytes without re-validating inline storage.
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Static(s) => s.len(),
+            Self::Shared(rc) => rc.len(),
+            Self::Owned(b) => b.len(),
+            Self::Inline(inline) => inline.len(),
+        }
+    }
+
+    /// Returns `true` if this string has a byte length of zero.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Heap byte capacity uniquely owned by this `TextStr` (`0` for `Static`, `Inline`, or shared
     /// `Rc<str>` with `strong_count > 1`).
     #[inline]
@@ -327,7 +372,7 @@ impl AsRef<str> for TextStr {
 
 impl AsRef<[u8]> for TextStr {
     #[inline(always)]
-    fn as_ref(&self) -> &[u8] { self.as_str().as_bytes() }
+    fn as_ref(&self) -> &[u8] { self.as_bytes() }
 }
 
 impl Borrow<str> for TextStr {
@@ -341,7 +386,7 @@ impl PartialEq for TextStr {
         match (self, other) {
             (Self::Shared(a), Self::Shared(b)) if Rc::ptr_eq(a, b) => true,
             (Self::Static(a), Self::Static(b)) if std::ptr::eq(*a, *b) => true,
-            _ => self.as_str() == other.as_str(),
+            _ => self.as_bytes() == other.as_bytes(),
         }
     }
 }
@@ -355,10 +400,11 @@ impl PartialOrd for TextStr {
 
 impl Ord for TextStr {
     #[inline]
-    fn cmp(&self, other: &Self) -> Ordering { self.as_str().cmp(other.as_str()) }
+    fn cmp(&self, other: &Self) -> Ordering { self.as_bytes().cmp(other.as_bytes()) }
 }
 
 impl Hash for TextStr {
+    // Delegate to `str::hash` (not `[u8]::hash`) so `Borrow<str>` stays valid across all `Hasher`s.
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) { self.as_str().hash(state); }
 }
@@ -375,42 +421,42 @@ impl fmt::Debug for TextStr {
 
 impl PartialEq<str> for TextStr {
     #[inline]
-    fn eq(&self, other: &str) -> bool { self.as_str() == other }
+    fn eq(&self, other: &str) -> bool { self.as_bytes() == other.as_bytes() }
 }
 impl PartialEq<&str> for TextStr {
     #[inline]
-    fn eq(&self, other: &&str) -> bool { self.as_str() == *other }
+    fn eq(&self, other: &&str) -> bool { self.as_bytes() == other.as_bytes() }
 }
 impl PartialEq<TextStr> for str {
     #[inline]
-    fn eq(&self, other: &TextStr) -> bool { self == other.as_str() }
+    fn eq(&self, other: &TextStr) -> bool { self.as_bytes() == other.as_bytes() }
 }
 impl PartialEq<TextStr> for &str {
     #[inline]
-    fn eq(&self, other: &TextStr) -> bool { *self == other.as_str() }
+    fn eq(&self, other: &TextStr) -> bool { self.as_bytes() == other.as_bytes() }
 }
 impl PartialEq<String> for TextStr {
     #[inline]
-    fn eq(&self, other: &String) -> bool { self.as_str() == other.as_str() }
+    fn eq(&self, other: &String) -> bool { self.as_bytes() == other.as_bytes() }
 }
 impl PartialEq<TextStr> for String {
     #[inline]
-    fn eq(&self, other: &TextStr) -> bool { self.as_str() == other.as_str() }
+    fn eq(&self, other: &TextStr) -> bool { self.as_bytes() == other.as_bytes() }
 }
 impl PartialEq<Cow<'_, str>> for TextStr {
     #[inline]
-    fn eq(&self, other: &Cow<'_, str>) -> bool { self.as_str() == other.as_ref() }
+    fn eq(&self, other: &Cow<'_, str>) -> bool { self.as_bytes() == other.as_bytes() }
 }
 impl PartialEq<TextStr> for Cow<'_, str> {
     #[inline]
-    fn eq(&self, other: &TextStr) -> bool { self.as_ref() == other.as_str() }
+    fn eq(&self, other: &TextStr) -> bool { self.as_bytes() == other.as_bytes() }
 }
 impl PartialEq<Rc<str>> for TextStr {
     #[inline]
     fn eq(&self, other: &Rc<str>) -> bool {
         match self {
             Self::Shared(rc) if Rc::ptr_eq(rc, other) => true,
-            _ => self.as_str() == other.as_ref(),
+            _ => self.as_bytes() == other.as_bytes(),
         }
     }
 }

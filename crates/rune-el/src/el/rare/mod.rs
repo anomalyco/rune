@@ -944,6 +944,13 @@ impl ElKey {
         match &self.repr { ElKeyRepr::None => None, ElKeyRepr::Shared(rc) => Some(rc), ElKeyRepr::Inline { len, buf } => Some(el_key_inline_str(*len, buf)) }
     }
 
+    #[inline(always)]
+    #[doc(hidden)] pub fn as_bytes(&self) -> Option<&[u8]> {
+        #[cfg(debug_assertions)] { self.inner.as_deref().map(str::as_bytes) }
+        #[cfg(not(debug_assertions))]
+        match &self.repr { ElKeyRepr::None => None, ElKeyRepr::Shared(rc) => Some(rc.as_bytes()), ElKeyRepr::Inline { len, buf } => Some(&buf[..(*len as usize).min(EL_KEY_INLINE_CAP)]) }
+    }
+
     #[cfg(any(test, feature = "test-helpers"))]
     #[inline]
     #[doc(hidden)] pub fn shared_rc(&self) -> Option<Rc<str>> {
