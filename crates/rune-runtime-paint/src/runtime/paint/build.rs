@@ -422,8 +422,10 @@ impl PaintBuildCoreExt for RuntimeCore {
                 };
                 layers::record_presence_blur_cohort_tree(&mut self.paint.presence_blur_cohort, &self.tree, &self.scene, self.commit.memo.present_len, true, i, raw_edges, cohort_pinh_scale, pc_anchor, pc_anchor_to, clip, vp, s, p.blur);
             } else if cohort_ok {
-                let b = self.scene.active_presence_blur(node_id);
-                debug_assert!(!(b > 0.0 && b.is_finite()), "Presented.phase must stay synchronized with active_presence_blur during paint");
+                debug_assert!({
+                    let b = self.scene.active_presence_blur(node_id);
+                    !(b > 0.0 && b.is_finite())
+                }, "Presented.phase must stay synchronized with active_presence_blur during paint");
             }
             // A product of 1 (0.5 inside 2.0) can still move the box.
             let mut rect_pt = if let Some(dest) = flight_dest {
