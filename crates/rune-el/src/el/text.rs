@@ -235,11 +235,7 @@ impl El {
         [fn(e)] font / set_font(s: TextStyle) => {
             if e.text.as_deref().is_some_and(|t| !t.style_ref.matches_ref(&s)) {
                 if let Some(t) = &mut e.text {
-                    t.style_ref = if t.style_ref.is_none() {
-                        StyleRef::intern_non_body(&s)
-                    } else {
-                        StyleRef::from_style_ref(&s)
-                    };
+                    t.set_style_changed(&s);
                 }
                 if e.cold.input.is_some() {
                     e.sync_input_rich();

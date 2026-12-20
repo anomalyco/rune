@@ -136,15 +136,21 @@ impl TextSpec {
         StyleRef::ptr_eq(&a.style_ref, &b.style_ref)
     }
 
+    /// Replaces this text's style assuming the caller already proved `style` differs from it.
+    #[inline]
+    pub(crate) fn set_style_changed(&mut self, style: &TextStyle) {
+        self.style_ref = if self.style_ref.is_none() {
+            StyleRef::intern_non_body(style)
+        } else {
+            StyleRef::from_style_ref(style)
+        };
+    }
+
     /// Replaces this text's style, sharing repeated or default (`BODY`) styles via `StyleRef`.
     #[inline]
     #[doc(hidden)] pub fn set_style(&mut self, style: TextStyle) {
         if !self.style_ref.matches_ref(&style) {
-            self.style_ref = if self.style_ref.is_none() {
-                StyleRef::intern_non_body(&style)
-            } else {
-                StyleRef::from_style_ref(&style)
-            };
+            self.set_style_changed(&style);
         }
     }
 
