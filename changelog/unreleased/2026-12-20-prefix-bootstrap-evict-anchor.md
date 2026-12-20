@@ -1,0 +1,1 @@
+- Hydrate unhydrated prefix-bootstrap row extents before capturing the scroll anchor during evicted-front virtual-list appends and allow evictions wider than the loaded prefix when a captured probe survives (Closes #10567)
