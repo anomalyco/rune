@@ -568,7 +568,7 @@ fn capped_log_view_evict_append_anchoring_bulk_evict_and_collisions() {
     fn push_numbered(log: &mut AnsiLog, prefix: &str, range: std::ops::Range<usize>) {
         let mut chunk = String::new();
         for i in range {
-            let _ = writeln!(chunk, "{prefix}-{i}");
+            writeln!(chunk, "{prefix}-{i}").expect("format log line");
         }
         log.push(&chunk);
     }
