@@ -179,6 +179,8 @@ impl WebA11ySyncCoreExt for RuntimeCore {
         let moving = self.web_a11y_spatial_moving(mirror);
         let needs_sync = self.web_a11y_needs_sync_with_live(mirror, sd, pd, lsd, moving);
         if !needs_sync && patch_is_current(mirror) {
+            mirror.patch_json.clear();
+            trim_json_buf(&mut mirror.patch_json, 0);
             return None;
         }
         let root_dir = self.web_a11y_root_dir();
@@ -208,6 +210,8 @@ impl WebA11ySyncCoreExt for RuntimeCore {
         );
         mirror.tree_cache.release_oversized_prev();
         if !changed {
+            mirror.patch_json.clear();
+            trim_json_buf(&mut mirror.patch_json, 0);
             return None;
         }
         let patch_len = mirror.patch_json.len();
@@ -258,7 +262,9 @@ impl WebA11ySyncCoreExt for RuntimeCore {
                 std::mem::swap(&mut mirror.json, scratch);
             }
             scratch.clear();
-            trim_json_buf(scratch, mirror.json.len());
+            let json_len = mirror.json.len();
+            trim_json_buf(scratch, json_len);
+            trim_json_buf(&mut mirror.json, json_len);
             changed
         };
         mirror.snapshot_build_id = Some(cur_id);
