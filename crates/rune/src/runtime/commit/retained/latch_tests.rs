@@ -390,9 +390,11 @@ fn retained_splice_reuses_nested_memo_nodes_taffy_and_text_layout() {
     assert_eq!(memo_builds.get(), 1);
     assert_eq!(rt.retained_stats().splices, 1);
     assert_eq!(rt.retained_stats().fallbacks, 0);
+    // In-place retained splice leaves untouched exterior root + host in place without
+    // clearing their `REBUILT` flag; only the 3 moved nested memo nodes count as reused.
     assert!(
-        rt.core().commit.memo_reuse.last_reused_nodes >= 5,
-        "expected root + host + 3 nested memo nodes reused, got {}",
+        rt.core().commit.memo_reuse.last_reused_nodes >= 3,
+        "expected 3 nested memo nodes reused (root + host stay in place), got {}",
         rt.core().commit.memo_reuse.last_reused_nodes,
     );
     let (memo_id1, memo_slot1, memo_rebuilt1, _) = find(&rt, "cached-block");
