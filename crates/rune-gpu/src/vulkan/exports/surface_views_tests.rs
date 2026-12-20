@@ -19,15 +19,13 @@ use crate::vulkan::{VulkanError, lock_unpoison, state_for_layout, vk_ffi as vk};
 use super::super::{Surface, SurfaceTexture, peek_matching_active_surfaces};
 use super::{MAX_CACHED_VIEWS_PER_IMAGE, insert_view, new_swapchain_texture};
 
-fn try_open_device() -> Option<exports::Device> {
+fn try_open_device() -> Option<(exports::Device, exports::Queue)> {
     let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
     let adapter = rune_core::task::block_on(
         instance.request_adapter(&RequestAdapterOptions::default()),
     )
     .ok()?;
-    rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
-        .ok()
-        .map(|(dev, _)| dev)
+    rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default())).ok()
 }
 
 fn make_generation(
@@ -126,7 +124,7 @@ fn acquire_test_frame(
 
 #[test]
 fn stale_texture_and_cb_stay_invalid_after_reacquire_while_view_id_reuses() {
-    let Some(device) = try_open_device() else { return };
+    let Some((device, queue)) = try_open_device() else { return };
     let shared = &device.0.shared;
     let base_views = shared.counters.texture_views.load(Ordering::Relaxed);
     let fmt = TextureFormat::Rgba8Unorm;
@@ -172,32 +170,44 @@ fn stale_texture_and_cb_stay_invalid_after_reacquire_while_view_id_reuses() {
     assert_eq!(shared.counters.texture_views.load(Ordering::Relaxed), base_views + 2);
     let weak_owner = Arc::downgrade(&raw_none.inner);
 
-    // Record an unsubmitted command buffer referencing frame A's texture before presenting.
-    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    // Record unsubmitted command buffers referencing frame A's texture before presenting.
     let src_buf = device.create_buffer(&crate::types::BufferDescriptor {
         label: Some("stale_src"),
         size: 256,
         usage: crate::types::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
-    enc.copy_buffer_to_texture(
-        crate::types::TexelCopyBufferInfo {
-            buffer: &src_buf,
-            layout: crate::types::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(256),
-                rows_per_image: Some(1),
+    let dst_buf = device.create_buffer(&crate::types::BufferDescriptor {
+        label: Some("valid_dst"),
+        size: 256,
+        usage: crate::types::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let record_copy = |tex: &Texture| {
+        let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        enc.copy_buffer_to_texture(
+            crate::types::TexelCopyBufferInfo {
+                buffer: &src_buf,
+                layout: crate::types::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(1),
+                },
             },
-        },
-        crate::types::TexelCopyTextureInfo {
-            texture: &stale_tex,
-            mip_level: 0,
-            origin: crate::types::Origin3d::ZERO,
-            aspect: crate::types::TextureAspect::All,
-        },
-        Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-    );
-    let stale_cb = enc.finish().raw.expect("stale cb");
+            crate::types::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: crate::types::Origin3d::ZERO,
+                aspect: crate::types::TextureAspect::All,
+            },
+            Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+        enc.finish()
+    };
+    let stale_cb = record_copy(&stale_tex).raw.expect("stale cb");
+    let stale_alone = record_copy(&stale_tex);
+    let stale_mixed_a = record_copy(&stale_tex);
+    let stale_mixed_b = record_copy(&stale_tex);
 
     lock_unpoison(&stale_tex.raw_vulkan().expect("raw").inner.subresource_states)[0] =
         state_for_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
@@ -222,6 +232,23 @@ fn stale_texture_and_cb_stay_invalid_after_reacquire_while_view_id_reuses() {
         peek_matching_active_surfaces(&shared.active_surfaces, &[stale_cb]).is_empty(),
         "stale unsubmitted CB from frame A must not match frame B's active surface slot"
     );
+    // Reject stale CBs before `vkQueueSubmit` both alone and in mixed batches (without poisoning frame B).
+    let serial_before = shared.sync.last_submitted_serial();
+    let scope_alone = device.push_error_scope(ErrorFilter::Validation);
+    assert_eq!(queue.submit([stale_alone]).index, 0);
+    assert!(rune_core::task::block_on(scope_alone.pop()).is_some());
+    assert_eq!(shared.sync.last_submitted_serial(), serial_before);
+    let mut valid_enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    valid_enc.copy_buffer_to_buffer(&src_buf, 0, &dst_buf, 0, 16);
+    let scope_mixed_a = device.push_error_scope(ErrorFilter::Validation);
+    assert_eq!(queue.submit([stale_mixed_a, valid_enc.finish()]).index, 0);
+    assert!(rune_core::task::block_on(scope_mixed_a.pop()).is_some());
+    assert_eq!(shared.sync.last_submitted_serial(), serial_before);
+    let scope_mixed_b = device.push_error_scope(ErrorFilter::Validation);
+    assert_eq!(queue.submit([record_copy(&frame_b.texture), stale_mixed_b]).index, 0);
+    assert!(rune_core::task::block_on(scope_mixed_b.pop()).is_some());
+    assert_eq!(shared.sync.last_submitted_serial(), serial_before);
+    assert!(lock_unpoison(&frame_b.raw).as_ref().is_some_and(|st| !st.submit_failed));
 
     let raw_tex_b = frame_b.texture.raw_vulkan().expect("raw_b");
     assert_eq!(raw_tex_b.committed_layout(0, 0), vk::ImageLayout::PRESENT_SRC_KHR);
@@ -256,7 +283,7 @@ fn stale_texture_and_cb_stay_invalid_after_reacquire_while_view_id_reuses() {
     exp_surf.unconfigure();
     assert!(lock_unpoison(&exp_surf.inner.cached_views).is_none());
     assert!(weak_owner.upgrade().is_none());
-    drop((stale_tex, gen1, exp_surf, src_buf));
+    drop((stale_tex, gen1, exp_surf, src_buf, dst_buf));
     assert!(weak_gen1.upgrade().is_none());
     device.poll(PollType::wait_indefinitely()).expect("poll cleanup");
     assert_eq!(shared.counters.texture_views.load(Ordering::Relaxed), base_views);
@@ -265,7 +292,7 @@ fn stale_texture_and_cb_stay_invalid_after_reacquire_while_view_id_reuses() {
 
 #[test]
 fn double_release_frame_and_drop_after_reacquire_leave_successor_live() {
-    let Some(device) = try_open_device() else { return };
+    let Some((device, _queue)) = try_open_device() else { return };
     let shared = &device.0.shared;
     let fmt = TextureFormat::Rgba8Unorm;
     let usage = TextureUsages::RENDER_ATTACHMENT;
@@ -318,7 +345,7 @@ fn double_release_frame_and_drop_after_reacquire_leave_successor_live() {
 
 #[test]
 fn swapchain_view_cache_invalidates_on_discard_gen_swap_and_bounds_entries() {
-    let Some(device) = try_open_device() else { return };
+    let Some((device, _queue)) = try_open_device() else { return };
     let shared = &device.0.shared;
     let fmt = TextureFormat::Rgba8Unorm;
     let usage = TextureUsages::RENDER_ATTACHMENT;
@@ -473,4 +500,13 @@ fn concurrent_flush_waits_for_mid_flight_image_view_destroy() {
     assert!(entered);
     assert!(matches!(wait_res, Err(mpsc::RecvTimeoutError::Timeout)));
     assert_eq!(*lock_unpoison(&log), vec![1, 2, 3]);
+
+    // Hardware-loss flush (`None`, `is_lost = true`) drains uncompleted framebuffers before views.
+    let fb_lost = vk::Framebuffer::from_raw(903);
+    let iv_lost = vk::ImageView::from_raw(904);
+    assert!(!sync.enqueue_framebuffer_retire(42, fb_lost, || false));
+    sync.retire_image_view_at_with(42, iv_lost, || false, |_| panic!("early"), |_| panic!("early"));
+    let lost_log = Mutex::new(Vec::<u8>::new());
+    sync.flush_image_views_with(None, || true, |_| lock_unpoison(&lost_log).push(1), |_| lock_unpoison(&lost_log).push(2));
+    assert_eq!(*lock_unpoison(&lost_log), vec![1, 2]);
 }

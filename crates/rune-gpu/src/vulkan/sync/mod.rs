@@ -610,8 +610,18 @@ impl VulkanSync {
 
     /// Keeps `obj` queued without immediate destruction until a confirmed idle drain or device teardown.
     pub(crate) fn defer_retire(&self, shared: &VulkanDeviceShared, obj: RetainedObject) {
-        if shared.is_hardware_lost() { release_retained_one(shared, obj); return; }
-        lock_unpoison(&self.state).retained.push_deferred(obj);
+        let immediate = if shared.is_hardware_lost() {
+            Some(obj)
+        } else {
+            let mut state = lock_unpoison(&self.state);
+            if shared.is_hardware_lost() { Some(obj) } else { state.retained.push_deferred(obj); None }
+        };
+        if let Some(item) = immediate {
+            if matches!(item, RetainedObject::SwapchainGen(_)) {
+                self.flush_views_and_framebuffers(shared, None);
+            }
+            release_retained_one(shared, item);
+        }
     }
 
     /// Waits for pending GPU work (including queued `vkQueuePresentKHR`) and destroys every
@@ -801,6 +811,19 @@ fn take_or_drain<T: Copy>(
         }
         _ => queue.drain(..).map(|(_, handle)| handle).collect(),
     }
+}
+
+#[inline]
+pub(crate) fn is_stale_swapchain_inner(inner: &super::device::VulkanTextureInner) -> bool {
+    inner.swapchain_frame.as_ref().is_some_and(|(_, live)| !live.load(Ordering::Acquire))
+}
+
+pub(crate) fn has_stale_swapchain_ref(cb: &super::command::VulkanCommandBuffer) -> bool {
+    let stale_v = |v: &super::descriptors::VulkanTextureView| v.inner.texture.as_ref().is_some_and(|t| is_stale_swapchain_inner(t));
+    cb.uses.textures.iter().any(|t| is_stale_swapchain_inner(&t.inner))
+        || cb.uses.image_transitions.iter().any(|tr| is_stale_swapchain_inner(&tr.texture.inner))
+        || cb.uses.views.iter().any(stale_v)
+        || cb.uses.bind_groups.iter().any(|bg| bg.inner.bound_view_layouts.iter().any(|(v, _)| stale_v(v)))
 }
 
 /// Drops or recycles cycle-free `RetainedObject`s strictly outside any sync or pool mutex.

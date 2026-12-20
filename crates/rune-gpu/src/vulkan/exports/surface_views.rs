@@ -27,6 +27,7 @@ use crate::vulkan::device::{
 };
 use crate::vulkan::exports::resources::TextureView;
 use crate::vulkan::swapchain::SwapchainGeneration;
+use crate::vulkan::sync::is_stale_swapchain_inner;
 use crate::vulkan::{lock_unpoison, state_for_layout, vk_ffi as vk};
 
 use super::SurfaceTexture;
@@ -95,19 +96,16 @@ pub(super) fn is_stale_swapchain_texture(tex: &VulkanTexture) -> bool {
     is_stale_swapchain_inner(&tex.inner)
 }
 
-#[inline]
-fn is_stale_swapchain_inner(inner: &VulkanTextureInner) -> bool {
-    inner.swapchain_frame.as_ref().is_some_and(|(_, live)| !live.load(Ordering::Acquire))
-}
-
 /// Returns `true` when `cb` records any swapchain reference to `img` from an already-ended
 /// acquisition, preventing an unsubmitted stale command buffer from matching a re-acquired image.
 pub(super) fn is_stale_swapchain_image(cb: &VulkanCommandBuffer, img: vk::Image) -> bool {
+    let stale_v = |v: &VulkanTextureView| {
+        v.inner.texture.as_ref().is_some_and(|t| t.raw == img && is_stale_swapchain_inner(t))
+    };
     cb.uses.image_transitions.iter().any(|tr| tr.texture.raw() == img && is_stale_swapchain_texture(&tr.texture))
         || cb.uses.textures.iter().any(|t| t.raw() == img && is_stale_swapchain_texture(t))
-        || cb.uses.views.iter().any(|v| {
-            v.inner.texture.as_ref().is_some_and(|t| t.raw == img && is_stale_swapchain_inner(t))
-        })
+        || cb.uses.views.iter().any(stale_v)
+        || cb.uses.bind_groups.iter().any(|bg| bg.inner.bound_view_layouts.iter().any(|(v, _)| stale_v(v)))
 }
 
 fn owner_matches(owner: &VulkanTextureViewInner, raw_tex: &VulkanTexture) -> bool {

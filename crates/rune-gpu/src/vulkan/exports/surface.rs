@@ -103,7 +103,10 @@ impl Queue {
         // buffers) can retry and multi-submit frames share the slot until `present`, `Drop`, or
         // `invalidate_live_frame`; defer `PRESENT_SRC_KHR` and present-semaphore signaling to
         // `SurfaceTexture::present`.
-        let matched_slots = peek_matching_active_surfaces(&self.0.shared.active_surfaces, &cbs);
+        // Reject batches referencing ended swapchain acquisitions inside `submit_shared` (before
+        // `pending_writes` and `vkQueueSubmit`) without locking or poisoning live surface slots.
+        let has_stale = cbs.iter().any(super::super::sync::has_stale_swapchain_ref);
+        let matched_slots = if has_stale { SmallBuf::new() } else { peek_matching_active_surfaces(&self.0.shared.active_surfaces, &cbs) };
         let res = if matched_slots.is_empty() {
             self.0.submit(cbs)
         } else {
