@@ -8,8 +8,8 @@ use crate::frame::stage::PaintKeepMissReason;
 mod inh_remap;
 use inh_remap::{
     copy_and_remap_siblings_inh, copy_and_remap_subtree_inh, remap_kept_inh_range_in_place,
-    sync_own_inh_range,
 };
+pub(super) use inh_remap::{parent_inh_is_identity, sync_own_inh_range};
 
 #[cfg(debug_assertions)]
 #[doc(hidden)] pub fn should_panic_on_mismatch(strict_check: bool, is_test: bool, env: Option<&str>) -> bool {
@@ -525,8 +525,8 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         parent_inh.cold == 0 || self.paint.inh_cold_of(&parent_inh).first_fade >= 1.0
     }
 
-    fn remap_kept_inh_range(&mut self, i: usize, o: usize, len: usize) {
-        remap_kept_inh_range_in_place(&self.tree.nodes, &mut self.paint, i, o, len);
+    fn remap_kept_inh_range(&mut self, i: usize, o: usize, len: usize) -> bool {
+        remap_kept_inh_range_in_place(&self.tree.nodes, &mut self.paint, i, o, len)
     }
 
     /// Greedily extends an unshifted base-stream `same_topo` copy across immediately following
@@ -829,7 +829,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
     fn begin_kept_copy(&mut self, o: usize) -> (PaintRec, KeepBases);
     fn finish_kept_copy(&mut self, i: usize, o: usize, len: usize, r_inst0: u32, inst_at: usize, dot_shift: Option<[f32; 2]>);
     fn can_coalesce_keep_siblings(&self, i: usize, o: usize, r: PaintRec, inh: u64, layer: u32, vp_changed: bool, tree_order: bool) -> bool;
-    fn remap_kept_inh_range(&mut self, i: usize, o: usize, len: usize);
+    fn remap_kept_inh_range(&mut self, i: usize, o: usize, len: usize) -> bool;
     fn keep_copy_siblings(&mut self, i: usize, first_end: usize, inh: u64, glyph_count: &mut usize) -> usize;
     fn keep_copy(&mut self, i: usize, o: usize, end: usize, glyph_count: &mut usize);
 }

@@ -11,13 +11,13 @@ pub(super) fn remap_kept_inh_range_in_place(
     i: usize,
     o: usize,
     len: usize,
-) {
+) -> bool {
     let state::PaintState { inh_scratch, inh_clips, inh_cold, inh_mods, keep, .. } = paint;
     let k = keep.or_insert();
     let (has_cold, has_clips, has_mods) =
         (!k.inh_cold.is_empty(), !k.inh_clips.is_empty(), !k.inh_mods.is_empty());
     if len == 0 || (!has_cold && !has_clips && !has_mods) {
-        return;
+        return false;
     }
     let (mut last_cold, mut last_clip, mut last_mod) = if o == i
         && k.last_same_topo
@@ -29,6 +29,7 @@ pub(super) fn remap_kept_inh_range_in_place(
     } else {
         ((0u32, 0u32), (0u16, 0u16), (0u32, 0u32))
     };
+    let mut clip_overflow = false;
     assert!(i + len <= inh_scratch.len() && i + len <= nodes.len());
     for d in 0..len {
         let idx = i + d;
@@ -79,7 +80,7 @@ pub(super) fn remap_kept_inh_range_in_place(
                     last_clip = (old_cid, cached);
                 } else {
                     let mut h = inh_scratch[idx];
-                    remap_inh_clip_miss(nodes, inh_scratch, inh_clips, inh_cold, k, idx, old_cid, &mut h, &mut last_clip);
+                    clip_overflow |= remap_inh_clip_miss(nodes, inh_scratch, inh_clips, inh_cold, k, idx, old_cid, &mut h, &mut last_clip);
                     if h.clip_id != old_cid {
                         inh_scratch[idx].clip_id = h.clip_id;
                     }
@@ -90,6 +91,7 @@ pub(super) fn remap_kept_inh_range_in_place(
             }
         }
     }
+    clip_overflow
 }
 
 #[cold]
@@ -100,10 +102,18 @@ fn store_inh_cold_in(inh_cold: &mut Vec<InhCold>, parent_cold: u32, cold: InhCol
 
 #[cold]
 #[inline(never)]
-pub(super) fn sync_own_inh_range(nodes: &[Node], inh_scratch: &[Inh], shift: &mut [shift::ShiftRec], start: usize, end: usize) {
+pub(in crate::runtime::paint::keep) fn sync_own_inh_range(nodes: &[Node], inh_scratch: &[Inh], shift: &mut [shift::ShiftRec], start: usize, end: usize) {
     for idx in start..end {
         shift::sync_own_inh_handle(nodes, inh_scratch, shift, idx, start);
     }
+}
+
+#[inline(always)]
+pub(in crate::runtime::paint::keep) fn parent_inh_is_identity(paint: &state::PaintState, parent: usize) -> bool {
+    let k = paint.keep.or_init();
+    let (cur_p, prev_p) = (paint.inh_scratch[parent], k.inh[parent]);
+    let eq = parent_inh_handles_match(cur_p, prev_p, &paint.inh_cold, &paint.inh_clips, &paint.inh_mods, k);
+    parent_inh_identity(cur_p, prev_p, eq, &paint.inh_clips, k)
 }
 
 #[cfg(debug_assertions)]

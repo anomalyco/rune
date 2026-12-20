@@ -675,13 +675,17 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             .copy_from_slice(&self.paint.keep.or_init().drawn[run_start..valid_end]);
         self.paint.copy_kept_drawn_scale(run_start, run_start, len);
         self.paint.spatial.copy_kept_node_sids(run_start, run_start, len);
-        if same_parent_inh {
+        let need_sync_own_inh = if same_parent_inh {
+            // Checks `!prev_inh_mods_mutated`, handle/value equality, and `CLIP_OVERFLOW` headroom.
+            let identity = copy::parent_inh_is_identity(&self.paint, parent);
             self.paint.inh_scratch[run_start..valid_end]
                 .copy_from_slice(&self.paint.keep.or_init().inh[run_start..valid_end]);
-            self.remap_kept_inh_range(run_start, run_start, len);
+            let clip_overflow = self.remap_kept_inh_range(run_start, run_start, len);
+            clip_overflow || !identity
         } else {
             self.paint.inh_scratch[run_start..valid_end].fill(pinh);
-        }
+            false
+        };
         if has_sticky {
             let k = self.paint.keep.or_insert();
             self.scroll.sticky_frame.copy_range_from_cached(
@@ -692,7 +696,8 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 &mut k.sticky_remap,
             );
         }
-        let k = self.paint.keep.or_insert();
+        let state::PaintState { inh_scratch, keep, .. } = &mut self.paint;
+        let k = keep.or_insert();
         k.copy_scene_stamps(run_start, run_start, len);
         let origin_id = shift::intern_shift_origin(&mut k.shift_origins, origin);
         let nodes = &self.tree.nodes;
@@ -713,8 +718,16 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             if r.has_marker() {
                 k.recs[parent].set_has_marker(true);
             }
-            if nodes[j].parent() == Some(parent) {
+            if !need_sync_own_inh && nodes[j].parent() == Some(parent) {
                 fold_child_rec(nodes, k, j, parent);
+            }
+        }
+        if need_sync_own_inh {
+            copy::sync_own_inh_range(nodes, inh_scratch, &mut k.shift, run_start, valid_end);
+            for j in run_start..valid_end {
+                if nodes[j].parent() == Some(parent) {
+                    fold_child_rec(nodes, k, j, parent);
+                }
             }
         }
         k.hi = k.hi.max(valid_end);

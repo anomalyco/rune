@@ -374,3 +374,164 @@ fn fold_child_into_matches_fold_into_parent_bit_for_bit() {
     assert_ne!(acc_shift[vp].flags & shift::CLIP_HIT, 0);
     assert_ne!(acc_shift[vp].extra_flags & (shift::HAS_OWN_INH_HANDLE | shift::HAS_TRUE_OUTLINE), 0);
 }
+#[test]
+fn remap_kept_inh_range_returns_true_on_clip_overflow() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().key("root").size(60.0, 60.0).child(el().key("child").size(20.0, 20.0))
+    }
+    let mut rt = Runtime::new((), view, (60.0, 60.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let child_ix = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("child"))
+        .expect("child");
+    let max_inline = usize::from(inh::CLIP_OVERFLOW) - 1;
+    let filler = ([0.0_f32, 0.0, 10.0, 10.0], [0.0_f32, 0.0, 10.0, 10.0]);
+    let distinct = ([1.0_f32, 2.0, 30.0, 40.0], [1.0_f32, 2.0, 30.0, 40.0]);
+
+    let core = rt.core_mut();
+    // With inline capacity available, remapping returns `false`.
+    core.paint.inh_clips.clear();
+    core.paint.inh_scratch[child_ix].clip_id = 1;
+    {
+        let mut k = PaintKeep::default();
+        k.inh_clips = vec![distinct];
+        *core.paint.keep.or_insert() = k;
+    }
+    assert!(!core.remap_kept_inh_range(child_ix, child_ix, 1));
+    assert_ne!(core.paint.inh_scratch[child_ix].clip_id, inh::CLIP_OVERFLOW);
+
+    // When `inh_clips` is full, remapping a non-matching clip spills and returns `true`.
+    core.paint.inh_clips.clear();
+    core.paint.inh_clips.resize(max_inline, filler);
+    core.paint.inh_scratch[child_ix].clip_id = 1;
+    {
+        let mut k = PaintKeep::default();
+        k.inh_clips = vec![distinct];
+        *core.paint.keep.or_insert() = k;
+    }
+    assert!(core.remap_kept_inh_range(child_ix, child_ix, 1));
+    assert_eq!(core.paint.inh_scratch[child_ix].clip_id, inh::CLIP_OVERFLOW);
+}
+
+#[test]
+fn deferred_cull_run_syncs_own_inh_handle_after_anim_mod_mutation() {
+    use super::layout_shift::offscreen::take_deferred_cull_skip_ranges;
+    use crate::row;
+
+    #[derive(Clone)]
+    struct State {
+        tick: u32,
+        dirty_barrier: Option<usize>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let dirty = Color {
+            r: if s.tick % 2 == 0 { 0.20 } else { 0.28 },
+            g: 0.22,
+            b: 0.26,
+            a: 1.0,
+        };
+        let plain = Color { r: 0.10, g: 0.12, b: 0.16, a: 1.0 };
+        let rows = (0..100).map(|i| {
+            let fill = if i == 0 || s.dirty_barrier == Some(i) { dirty } else { plain };
+            row()
+                .key(format!("row-{i}"))
+                .w(240.0)
+                .h(34.0)
+                .fill(fill)
+                .child(el().key(format!("child-{i}")).size(40.0, 12.0).fill(Color::WHITE))
+        });
+        col()
+            .key("vp")
+            .w(240.0)
+            .h(240.0)
+            .clip_fade(0.0, 12.0, 0.0, 12.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children(rows)
+    }
+
+    let mut rt = Runtime::new(State { tick: 0, dirty_barrier: None }, view, (320.0, 240.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.set_paint_keep_strict(true);
+    rt.set_paint_keep_copies(true);
+    rt.frame(0.0);
+
+    // Frame 1: scroll so an unpinned deferred offscreen run exists below the viewport.
+    rt.update(|s, tx| {
+        s.tick = 1;
+        tx.scroll_to_instant("vp", 0.0, 68.0);
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+
+    let (list_idx, run_start, run_end) = {
+        let core = rt.core();
+        assert!(!core.commit.eager_scroll_cull.is_empty(), "expected eager scroll cull");
+        let vp = &core.commit.eager_scroll_cull.viewports()[0];
+        let li = vp.list_idx();
+        let (rs, re) = ((li + 1)..core.tree.nodes.len())
+            .find_map(|idx| {
+                (core.tree.nodes[idx].parent() == Some(li))
+                    .then(|| vp.unpinned_offscreen_run_at(&core.tree.nodes, idx))
+                    .flatten()
+                    .filter(|&(s, e)| e > s + 1)
+            })
+            .expect("expected deferred offscreen run");
+        (li, rs, re)
+    };
+    let run_row = rt.core().tree.nodes[run_start]
+        .key
+        .as_deref()
+        .and_then(|k| k.strip_prefix("row-"))
+        .and_then(|n| n.parse::<usize>().ok())
+        .expect("row key");
+    assert!(run_row > 1);
+    let child_idx = run_start + 1;
+    assert_eq!(rt.core().tree.nodes[child_idx].parent(), Some(run_start));
+    assert_eq!(rt.core().paint.keep.or_init().shift[run_start].extra_flags & shift::HAS_OWN_INH_HANDLE, 0);
+
+    // Simulate a post-build animation-only modifier mutation on `child_idx` before frame 2.
+    rt.core_mut().paint.update_inh_mod_at_anim(child_idx, |m| m.hit_opacity = 0.25);
+    assert_ne!(rt.core().paint.inh_scratch[child_idx].mod_id, 0);
+
+    // Frame 2: dirty the barrier row just before `run_start` so `try_skip_deferred_cull_run` runs
+    // with `same_parent_inh == true` and `prev_inh_mods_mutated == true`.
+    rt.update(|s, tx| {
+        s.tick = 2;
+        s.dirty_barrier = Some(run_row - 1);
+        tx.instant();
+    });
+    let _ = take_deferred_cull_skip_ranges();
+    rt.frame(2.0 / 60.0);
+    let skips = take_deferred_cull_skip_ranges();
+    assert!(
+        skips.iter().any(|&(s, e)| s == run_start && e == run_end),
+        "expected deferred cull skip for {run_start}..{run_end}, got {skips:?}",
+    );
+    {
+        let core = rt.core();
+        let k = core.paint.keep.or_init();
+        assert_ne!(core.paint.inh_scratch[child_idx].mod_id, 0);
+        assert_ne!(k.shift[child_idx].extra_flags & shift::HAS_OWN_INH_HANDLE, 0, "child missing flag");
+        assert_ne!(k.shift[run_start].extra_flags & shift::HAS_OWN_INH_HANDLE, 0, "row root missing flag");
+        assert_ne!(k.shift[list_idx].extra_flags & shift::HAS_OWN_INH_HANDLE, 0, "parent missing flag");
+    }
+    assert_own_inh_flag_invariant(&rt, "deferred-frame2");
+
+    // Frames 3-4: remove the barrier so `prev_inh_mods_mutated` clears and `keep_copy_siblings`
+    // can coalesce across `run_start` without tripping `HAS_OWN_INH_HANDLE` invariants.
+    for tick in [3u32, 4u32] {
+        rt.update(|s, tx| {
+            s.tick = tick;
+            s.dirty_barrier = None;
+            tx.instant();
+        });
+        rt.frame(f64::from(tick) / 60.0);
+        assert_ne!(rt.core().paint.inh_scratch[child_idx].mod_id, 0, "tick={tick}: mod_id lost");
+        assert_own_inh_flag_invariant(&rt, &format!("deferred-frame{tick}"));
+    }
+}
