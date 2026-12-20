@@ -549,6 +549,11 @@ impl<'a> NodeRef<'a> {
 
     #[inline] pub fn author_id(&self) -> Option<&'a str> { self.node.author_id() }
 
+    #[inline]
+    pub fn keyboard_shortcut(&self) -> Option<&'a str> {
+        self.node.keyboard_shortcut().map(str::trim).filter(|s| !s.is_empty())
+    }
+
     #[inline] pub fn raw_value(&self) -> Option<&'a str> { self.node.value() }
 
     #[inline]

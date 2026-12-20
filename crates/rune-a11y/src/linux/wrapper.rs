@@ -314,6 +314,9 @@ impl NodeWrapper<'_> {
         if let Some(current) = self.aria_current() {
             attributes.insert("current", current.to_string());
         }
+        if let Some(shortcut) = self.0.keyboard_shortcut() {
+            attributes.insert("keyshortcuts", shortcut.to_owned());
+        }
         if self.0.role() == Role::Heading {
             attributes.insert(
                 "level",
@@ -456,6 +459,14 @@ impl NodeWrapper<'_> {
             .get(custom_idx)
             .map(|a| a.description.clone())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn get_action_key_binding(&self, index: i32) -> String {
+        if index == 0 && self.0.is_clickable(&filter) {
+            self.0.keyboard_shortcut().unwrap_or_default().to_owned()
+        } else {
+            String::new()
+        }
     }
 
     fn raw_bounds_and_transform(&self) -> (Option<Rect>, Affine) {

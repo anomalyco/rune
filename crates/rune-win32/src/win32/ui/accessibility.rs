@@ -119,6 +119,7 @@ pub const ToggleState_Indeterminate: ToggleState = 2i32;
 pub const ToggleState_Off: ToggleState = 0i32;
 pub const ToggleState_On: ToggleState = 1i32;
 pub const TreeScope_Descendants: TreeScope = 4i32;
+pub const UIA_AcceleratorKeyPropertyId: UIA_PROPERTY_ID = 30006i32;
 pub const UIA_AnnotationTypesAttributeId: UIA_TEXTATTRIBUTE_ID = 40031i32;
 pub const UIA_AriaPropertiesPropertyId: UIA_PROPERTY_ID = 30102i32;
 pub const UIA_AriaRolePropertyId: UIA_PROPERTY_ID = 30101i32;

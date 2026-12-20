@@ -924,3 +924,32 @@ fn rune_a11y_macos_gates_click_selection_and_exposes_disclosure_relations() {
         );
     }
 }
+
+#[test]
+fn shortcut_hint_trims_skips_blank_and_wires_macos_ax_attributes() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(240.0, 120.0)
+            .child(el().key("save").role("menuitem").label("Save").shortcut_hint("  ⌘S  ").size(120.0, 24.0))
+            .child(el().key("blank").role("button").label("Blank").shortcut_hint("   \t ").size(120.0, 24.0))
+            .child(el().key("empty").role("button").label("Empty").shortcut_hint("").size(120.0, 24.0))
+            .child(el().key("plain").role("button").label("Plain").size(120.0, 24.0))
+    }
+    let mut rt = Runtime::new((), view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let tree = rt.accessibility_tree();
+    let by_key = |k: &str| tree.nodes.iter().find(|(_, n)| n.author_id() == Some(k)).map(|(_, n)| n).unwrap();
+    assert_eq!(by_key("save").keyboard_shortcut(), Some("⌘S"));
+    assert_eq!(by_key("blank").keyboard_shortcut(), None);
+    assert_eq!(by_key("empty").keyboard_shortcut(), None);
+    assert_eq!(by_key("plain").keyboard_shortcut(), None);
+    for snippet in [
+        "AX_MENU_ITEM_CMD_CHAR",
+        "AX_MENU_ITEM_CMD_MODIFIERS",
+        "AX_MENU_ITEM_CMD_GLYPH",
+        "AX_KEY_SHORTCUTS_VALUE",
+    ] {
+        assert!(MACOS_ROLES_RS.contains(snippet), "macos/roles.rs missing {snippet}");
+    }
+    assert!(MACOS_NODE_CLASS_RS.contains("sel!(accessibilityAttributeNames)"));
+    assert!(MACOS_NODE_ACTIONS_RS.contains("node.keyboard_shortcut().is_some()"));
+}

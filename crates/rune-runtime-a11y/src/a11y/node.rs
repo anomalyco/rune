@@ -578,7 +578,9 @@ fn role_with_text(
             node.set_max_numeric_value(r.max);
             if let Some(step) = r.step { node.set_numeric_value_step(step); }
         }
-        if let Some(keys) = m.shortcut.as_deref() { node.set_keyboard_shortcut(keys); }
+        if let Some(keys) = m.shortcut.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            node.set_keyboard_shortcut(keys);
+        }
         if let Some((pos, _)) = m.set { node.set_position_in_set(pos.saturating_sub(1)); }
         if let Some(rows) = m.row_count { node.set_row_count(rows as usize); }
         if let Some(cols) = m.column_count { node.set_column_count(cols as usize); }

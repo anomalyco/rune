@@ -332,3 +332,52 @@ pub(crate) fn can_be_selected_via_click(node: &NodeRef<'_>) -> bool {
         && node.is_selectable()
         && node.data().is_expanded().is_none()
 }
+
+pub(crate) const AX_MENU_ITEM_CMD_CHAR: &str = "AXMenuItemCmdChar";
+pub(crate) const AX_MENU_ITEM_CMD_MODIFIERS: &str = "AXMenuItemCmdModifiers";
+pub(crate) const AX_MENU_ITEM_CMD_GLYPH: &str = "AXMenuItemCmdGlyph";
+pub(crate) const AX_KEY_SHORTCUTS_VALUE: &str = "AXKeyShortcutsValue";
+
+pub(crate) fn is_menu_item_role(role: Role) -> bool {
+    matches!(
+        role,
+        Role::MenuItem | Role::MenuItemCheckBox | Role::MenuItemRadio | Role::MenuListOption
+    )
+}
+
+pub(crate) enum ShortcutAttr {
+    MenuCmd(crate::shortcut::MacMenuCmd),
+    KeyShortcuts(String),
+}
+
+pub(crate) fn shortcut_attr(node: &NodeRef<'_>) -> Option<ShortcutAttr> {
+    let raw = node.keyboard_shortcut()?;
+    if is_menu_item_role(node.role())
+        && let Some(cmd) = crate::shortcut::parse_mac_menu_cmd(raw)
+    {
+        return Some(ShortcutAttr::MenuCmd(cmd));
+    }
+    crate::shortcut::normalize_mac_key_shortcuts(raw).map(ShortcutAttr::KeyShortcuts)
+}
+
+pub(crate) fn custom_attribute_names(node: &NodeRef<'_>) -> Vec<*const AnyObject> {
+    let mut names = Vec::new();
+    if aria_current_str(node).is_some() {
+        names.push(ns_string!("AXARIACurrent"));
+    }
+    if node.language().is_some() {
+        names.push(ns_string!("AXLanguage"));
+    }
+    match shortcut_attr(node) {
+        Some(ShortcutAttr::MenuCmd(cmd)) => {
+            names.push(ns_string!(AX_MENU_ITEM_CMD_CHAR));
+            names.push(ns_string!(AX_MENU_ITEM_CMD_MODIFIERS));
+            if cmd.glyph.is_some() {
+                names.push(ns_string!(AX_MENU_ITEM_CMD_GLYPH));
+            }
+        }
+        Some(ShortcutAttr::KeyShortcuts(_)) => names.push(ns_string!(AX_KEY_SHORTCUTS_VALUE)),
+        None => {}
+    }
+    names
+}
