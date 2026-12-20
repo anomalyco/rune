@@ -543,3 +543,161 @@ fn versioned_line_highlights_update_across_stream_and_index_changes() {
     assert_single_highlight(&ev1, "bb", hl_red);
     assert!(line_highlight_rects(&ev1, "cc").is_empty());
 }
+
+#[test]
+fn capped_log_view_evict_append_anchoring_bulk_evict_and_collisions() {
+    use std::fmt::Write as _;
+
+    struct CappedApp {
+        log: AnsiLog,
+        stick_bottom: bool,
+    }
+
+    fn capped_view(s: &CappedApp, _: &mut Cx<CappedApp>) -> El {
+        let k = Kit::neutral(true);
+        col().size(360.0, 240.0).child(
+            LogView::new(|st: &CappedApp| &st.log)
+                .palette(test_palette())
+                .stick_bottom(s.stick_bottom)
+                .height(200.0)
+                .build(s, &k)
+                .key("vlog"),
+        )
+    }
+
+    fn push_numbered(log: &mut AnsiLog, prefix: &str, range: std::ops::Range<usize>) {
+        let mut chunk = String::new();
+        for i in range {
+            writeln!(chunk, "{prefix}-{i}").expect("format log line");
+        }
+        log.push(&chunk);
+    }
+
+    const CAP: usize = 400;
+    let mut log = AnsiLog::with_max_lines(CAP);
+    push_numbered(&mut log, "line", 0..CAP);
+    let mut rt = make_runtime(CappedApp { log, stick_bottom: false }, capped_view);
+
+    // (a) Stationary top-of-log (stick_bottom(false), offset == 0.0).
+    let snap0 = settle_and_snapshot(&mut rt);
+    assert_eq!(rt.scroll_offset_f64("vlog/scroll").expect("scroll").1, 0.0);
+    assert_eq!(painted_lines(&snap0).first().map(String::as_str), Some("line-0"));
+
+    rt.update(|s, _| push_numbered(&mut s.log, "line", 400..401));
+    let snap1 = settle_and_snapshot(&mut rt);
+    assert_eq!(rt.scroll_offset_f64("vlog/scroll").expect("scroll").1, 0.0);
+    assert_eq!(painted_lines(&snap1).first().map(String::as_str), Some("line-1"));
+
+    rt.update(|s, _| push_numbered(&mut s.log, "line", 401..406));
+    let snap2 = settle_and_snapshot(&mut rt);
+    assert_eq!(rt.scroll_offset_f64("vlog/scroll").expect("scroll").1, 0.0);
+    assert_eq!(painted_lines(&snap2).first().map(String::as_str), Some("line-6"));
+
+    // (b) Mid-log scroll anchoring (stick_bottom(false), offset > 0.0).
+    let max_y = rt.scroll_max_f64("vlog/scroll").expect("scroll max").1;
+    assert!(max_y > 1_000.0, "expected scrollable capped log, got max_y={max_y}");
+    rt.update(move |_, tx| tx.scroll_to_instant("vlog/scroll", 0.0, (max_y * 0.5) as f32));
+    let _ = settle_and_snapshot(&mut rt);
+    let y_before = rt.scroll_offset_f64("vlog/scroll").expect("mid scroll").1;
+    assert!(y_before > 100.0);
+    let (anchor_path, anchor_top) = rt
+        .elements()
+        .iter()
+        .filter(|e| {
+            e.visible[3] > 0.0
+                && e.path.rsplit_once("/scroll/rows/").is_some_and(|(_, rest)| !rest.contains('/'))
+        })
+        .min_by(|a, b| a.rect[1].total_cmp(&b.rect[1]))
+        .map(|e| (e.path.clone(), e.rect[1]))
+        .expect("visible mid-log anchor row");
+
+    rt.update(|s, _| push_numbered(&mut s.log, "line", 406..416));
+    let _ = settle_and_snapshot(&mut rt);
+    let y_after = rt.scroll_offset_f64("vlog/scroll").expect("mid scroll after").1;
+    assert!(y_after < y_before, "expected offset to decrease after front eviction: {y_before} -> {y_after}");
+    let after_top = rt
+        .elements()
+        .iter()
+        .find(|e| e.path == anchor_path)
+        .map(|e| e.rect[1])
+        .expect("anchor row stays mounted after front eviction");
+    assert!(
+        (after_top - anchor_top).abs() < 1.0,
+        "anchored row {anchor_path} shifted from {anchor_top} to {after_top}",
+    );
+
+    // (d) Distant scroll_to_instant jump after evicting appends.
+    let jump_max = rt.scroll_max_f64("vlog/scroll").expect("jump max").1;
+    rt.update(move |_, tx| tx.scroll_to_instant("vlog/scroll", 0.0, jump_max as f32));
+    let tail_snap = settle_and_snapshot(&mut rt);
+    assert_eq!(painted_lines(&tail_snap).last().map(String::as_str), Some("line-415"));
+
+    rt.update(|_, tx| tx.scroll_to_instant("vlog/scroll", 0.0, 0.0));
+    let top_snap = settle_and_snapshot(&mut rt);
+    assert_eq!(painted_lines(&top_snap).first().map(String::as_str), Some("line-16"));
+
+    // (e) set_max_lines bulk eviction (partial shrink and shrink to zero).
+    rt.update(|s, _| s.log.set_max_lines(Some(100)));
+    let bulk_snap = settle_and_snapshot(&mut rt);
+    assert_eq!(rt.state.log.line_count(), 100);
+    assert_eq!(rt.state.log.evicted_lines(), 316);
+    assert_eq!(painted_lines(&bulk_snap).first().map(String::as_str), Some("line-316"));
+    assert!(rt.scroll_max_f64("vlog/scroll").expect("bulk max").1 < jump_max);
+
+    rt.update(|s, _| s.log.set_max_lines(Some(0)));
+    assert!(painted_lines(&settle_and_snapshot(&mut rt)).is_empty());
+
+    // (c) Follow-tail (stick_bottom(true)).
+    let mut tail_log = AnsiLog::with_max_lines(CAP);
+    push_numbered(&mut tail_log, "t", 0..CAP);
+    let mut rt_tail = make_runtime(CappedApp { log: tail_log, stick_bottom: true }, capped_view);
+    assert_eq!(painted_lines(&settle_and_snapshot(&mut rt_tail)).last().map(String::as_str), Some("t-399"));
+
+    rt_tail.update(|s, _| push_numbered(&mut s.log, "t", 400..401));
+    assert_eq!(painted_lines(&settle_and_snapshot(&mut rt_tail)).last().map(String::as_str), Some("t-400"));
+
+    rt_tail.update(|s, _| push_numbered(&mut s.log, "t", 401..413));
+    assert_eq!(painted_lines(&settle_and_snapshot(&mut rt_tail)).last().map(String::as_str), Some("t-412"));
+    let tail_y = rt_tail.scroll_offset_f64("vlog/scroll").expect("tail scroll").1;
+    let tail_max = rt_tail.scroll_max_f64("vlog/scroll").expect("tail max").1;
+    assert!((tail_y - tail_max).abs() < 1.5, "follow-tail drifted: offset={tail_y} max={tail_max}");
+
+    // (f) Stream replacement, clear(), and clone_from with colliding evicted_lines().
+    let mut col_log = AnsiLog::with_max_lines(4);
+    push_numbered(&mut col_log, "a", 0..6);
+    let mut rt_col = make_runtime(CappedApp { log: col_log, stick_bottom: false }, capped_view);
+    assert_eq!(painted_lines(&settle_and_snapshot(&mut rt_col)), vec!["a-2", "a-3", "a-4", "a-5"]);
+
+    let mut repl = AnsiLog::with_max_lines(4);
+    push_numbered(&mut repl, "b", 0..6);
+    assert_eq!(repl.evicted_lines(), rt_col.state.log.evicted_lines());
+    assert_eq!(repl.structure_version(), rt_col.state.log.structure_version());
+    rt_col.update(|s, _| s.log = repl);
+    assert_eq!(painted_lines(&settle_and_snapshot(&mut rt_col)), vec!["b-2", "b-3", "b-4", "b-5"]);
+
+    rt_col.update(|s, _| {
+        s.log.clear();
+        push_numbered(&mut s.log, "c", 0..6);
+    });
+    assert_eq!(rt_col.state.log.evicted_lines(), 2);
+    assert_eq!(painted_lines(&settle_and_snapshot(&mut rt_col)), vec!["c-2", "c-3", "c-4", "c-5"]);
+
+    rt_col.update(|s, _| {
+        s.log.clear();
+        push_numbered(&mut s.log, "d", 0..7);
+    });
+    assert_eq!(rt_col.state.log.evicted_lines(), 3);
+    assert_eq!(painted_lines(&settle_and_snapshot(&mut rt_col)), vec!["d-3", "d-4", "d-5", "d-6"]);
+
+    let mut src = AnsiLog::with_max_lines(4);
+    push_numbered(&mut src, "e", 0..7);
+    assert_eq!(src.evicted_lines(), 3);
+    rt_col.update(|s, _| s.log.clone_from(&src));
+    assert_eq!(painted_lines(&settle_and_snapshot(&mut rt_col)), vec!["e-3", "e-4", "e-5", "e-6"]);
+
+    let mut src2 = AnsiLog::with_max_lines(4);
+    push_numbered(&mut src2, "f", 0..8);
+    assert_eq!(src2.evicted_lines(), 4);
+    rt_col.update(|s, _| s.log.clone_from(&src2));
+    assert_eq!(painted_lines(&settle_and_snapshot(&mut rt_col)), vec!["f-4", "f-5", "f-6", "f-7"]);
+}

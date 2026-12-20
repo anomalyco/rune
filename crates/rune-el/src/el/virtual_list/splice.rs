@@ -98,7 +98,7 @@ impl SpliceScratch {
 
 /// Releases excessive spare capacity after large deletions with 4×/2× hysteresis.
 #[inline]
-fn shrink_hysteresis<T>(v: &mut Vec<T>) {
+pub(super) fn shrink_hysteresis<T>(v: &mut Vec<T>) {
     let len = v.len();
     if v.capacity() > 256 && v.capacity() > len.saturating_mul(4) {
         v.shrink_to(len.saturating_mul(2).max(256));

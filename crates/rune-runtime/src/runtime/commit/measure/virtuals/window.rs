@@ -276,6 +276,13 @@ impl Measurement<'_> {
         let prev_version = v.keys_version;
         let prefix_version = el.cold.virtual_rows_prefix_version.filter(|_| source.is_some());
         let prev_prefix_version = v.keys_prefix_version;
+        let evicted = source.and_then(|r| r.evicted);
+        let prev_evicted = v.keys_evicted;
+        let evicted_unchanged = evicted == prev_evicted;
+        let evicted_delta = match (evicted, prev_evicted) {
+            (Some((s, c)), Some((ps, pc))) if s == ps && c > pc => usize::try_from(c - pc).ok(),
+            _ => None,
+        };
         let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
         let eager_fill = full_virtual_window || v.fill_mode() == crate::el::VirtualFill::Eager;
         let prev_prefix_total = v.prefix_bootstrap.as_ref().map(|p| p.total_items);
@@ -312,22 +319,25 @@ impl Measurement<'_> {
                     selected_row,
                 };
                 let f0 = prefix::frame0_prefix_cap(&ctx);
-                let keep = prefix::keep_prefix_target(&ctx, f0.is_some());
+                let keep = evicted_unchanged.then(|| prefix::keep_prefix_target(&ctx, f0.is_some())).flatten();
                 (f0, keep)
             }
             None => (None, None),
         };
         let prefix_target = frame0_prefix_cap.or(keep_prefix_target);
-        let keys_trusted = (!restored
-            && (self.state_unchanged
-                || (frame0_prefix_cap.is_some() && !self.pass.trusts_estimates())))
-            || (version.is_some() && version == prev_version);
+        let keys_trusted = evicted_unchanged
+            && ((!restored
+                && (self.state_unchanged
+                    || (frame0_prefix_cap.is_some() && !self.pass.trusts_estimates())))
+                || (version.is_some() && version == prev_version));
+        let can_evict_append = evicted_delta.is_some() && frame0_prefix_cap.is_none()
+            && el.cold.virtual_rows_append_only && v.grid_cols == 0 && !v.keys.is_empty();
         let mut probed_prefix: Option<usize> = None;
         let same = match source {
             Some(rows) => {
                 let target_count = prefix_target.unwrap_or(rows.count);
                 let logical_matches = prev_prefix_total.is_none_or(|total| total == rows.count);
-                if target_count != v.keys.len() || !logical_matches {
+                if target_count != v.keys.len() || !logical_matches || can_evict_append {
                     false
                 } else if keys_trusted {
                     true
@@ -345,11 +355,12 @@ impl Measurement<'_> {
         };
         v.keys_version = version;
         v.keys_prefix_version = prefix_version;
+        v.keys_evicted = evicted;
         let mut renamed_children = Vec::new();
         let prev_len = v.logical_item_count();
         let anchor_offset = (!held && !pinned && !v.passed() && can_anchor).then_some(offset);
         let prefix_extended = source
-            .filter(|rows| !same && !v.keys.is_empty() && v.has_unhydrated_prefix() && prev_prefix_total == Some(rows.count))
+            .filter(|rows| !same && evicted_unchanged && !v.keys.is_empty() && v.has_unhydrated_prefix() && prev_prefix_total == Some(rows.count))
             .and_then(|rows| {
                 let target = if keys_trusted {
                     prefix_target.filter(|&t| t > v.keys.len())?
@@ -380,8 +391,9 @@ impl Measurement<'_> {
                 Some(anchor)
             });
         let had_prefix_extended = prefix_extended.is_some();
-        let prefix_invariant = version == prev_version
-            || (prefix_version.is_some() && prefix_version == prev_prefix_version);
+        let prefix_invariant = evicted_unchanged
+            && (version == prev_version
+                || (prefix_version.is_some() && prefix_version == prev_prefix_version));
         let appended = source
             .filter(|_| {
                 frame0_prefix_cap.is_none()
@@ -397,6 +409,12 @@ impl Measurement<'_> {
                 }
                 v.try_append_rows(path, rows, state, self.commits, anchor_offset)
             });
+        let evicted_appended = source
+            .filter(|_| can_evict_append && prefix_extended.is_none() && appended.is_none())
+            .and_then(|rows| prefix::try_evict_append(
+                v, path, el, rows, state, evicted_delta?, self.commits, self.committing,
+                anchor_offset, &mut self.splice_undo, &mut *self.memo,
+            ));
         let appended_from = appended.as_ref().map(|_| prev_len);
         let mut prefetched_last: Option<crate::el::virtual_list::RowKey> = None;
         let mut prepended = 0usize;
@@ -404,6 +422,8 @@ impl Measurement<'_> {
             && frame0_prefix_cap.is_none()
             && prefix_extended.is_none()
             && appended.is_none()
+            && evicted_appended.is_none()
+            && !can_evict_append
             && !v.has_unhydrated_prefix()
             && v.grid_cols == 0
             && !v.keys.is_empty()
@@ -480,6 +500,8 @@ impl Measurement<'_> {
         } else if let Some(anchor) = prefix_extended {
             anchor
         } else if let Some(anchor) = appended {
+            anchor
+        } else if let Some(anchor) = evicted_appended {
             anchor
         } else if let Some(anchor) = spliced {
             anchor

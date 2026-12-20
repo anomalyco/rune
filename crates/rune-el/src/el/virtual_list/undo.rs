@@ -151,6 +151,7 @@ impl VirtualListUndo {
     anchor_offset: Option<f64>,
     keys_version: Option<u64>,
     keys_prefix_version: Option<u64>,
+    keys_evicted: Option<(u64, u64)>,
     visible_inset: (f32, f32),
     reported_visible: Option<Range<usize>>,
     reported_fully_visible: Option<Range<usize>>,
@@ -241,6 +242,7 @@ impl VirtualListDelta {
             anchor_offset: v.anchor_offset,
             keys_version: v.keys_version,
             keys_prefix_version: v.keys_prefix_version,
+            keys_evicted: v.keys_evicted,
             visible_inset: v.visible_inset,
             reported_visible: v.reported_visible.clone(),
             reported_fully_visible: v.reported_fully_visible.clone(),
@@ -399,6 +401,7 @@ impl VirtualListDelta {
         v.anchor_offset = self.anchor_offset;
         v.keys_version = self.keys_version;
         v.keys_prefix_version = self.keys_prefix_version;
+        v.keys_evicted = self.keys_evicted;
         v.visible_inset = self.visible_inset;
         v.reported_visible = self.reported_visible;
         v.reported_fully_visible = self.reported_fully_visible;
