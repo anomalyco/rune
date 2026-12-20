@@ -40,7 +40,9 @@ impl Default for FlushLog {
 }
 
 fn make_group(invalid: bool) -> Arc<GroupRaw> {
-    Arc::new(GroupRaw { invalid, ..Default::default() })
+    let mut group = GroupRaw::default();
+    group.invalid = invalid;
+    Arc::new(group)
 }
 
 fn make_layout(groups: usize, immediates: u32) -> Arc<LayoutRaw> {

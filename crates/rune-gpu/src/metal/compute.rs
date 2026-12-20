@@ -341,13 +341,17 @@ impl MetalComputePass {
 }
 
 impl MetalComputePass {
+    pub(super) fn clear_pipeline_direct(&mut self) {
+        self.pipeline = None;
+        self.compute_clean = false;
+    }
+
     pub(super) fn set_pipeline_direct(&mut self, pipeline: &ComputePipeline) {
         let Some(enc) = &self.raw else { return };
         let next = &pipeline.raw;
         if self.pipeline.as_ref().is_some_and(|p| Arc::ptr_eq(p, next)) { return }
         let Some(state) = &next.state else {
-            self.pipeline = None;
-            self.compute_clean = false;
+            self.clear_pipeline_direct();
             return;
         };
         let relayout = self.pipeline.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.layout, &next.layout));

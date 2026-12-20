@@ -751,9 +751,7 @@ impl ComputePass<'_> {
     }
 
     pub fn set_pipeline(&mut self, pipeline: &ComputePipeline) {
-        if let (Some(p), Some(pl)) = (&mut self.raw, &pipeline.raw) {
-            p.set_pipeline_direct(pl);
-        }
+        if let Some(p) = &mut self.raw { match &pipeline.raw { Some(pl) => p.set_pipeline_direct(pl), None => p.clear_pipeline_direct() } }
     }
     pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b BindGroup>>, offsets: &[DynamicOffset]) {
         let group = bind_group.into().and_then(|b| b.raw.as_ref());

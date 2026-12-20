@@ -308,6 +308,8 @@ impl MetalPass {
             raw.end_encoding();
         }
         self.pipeline = None;
+        self.index = None;
+        self.index_invalid = false;
         self.dynamic.reset();
         self.graphics_clean = false;
     }
