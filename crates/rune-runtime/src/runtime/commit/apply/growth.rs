@@ -805,6 +805,12 @@ impl RuntimeCore {
             first_place_touched = 0;
         }
         stack.settled_prefix = first_touched.min(order.len());
+        if stack.settled_prefix_h_len > stack.settled_prefix
+            || !stack.margins.is_empty()
+            || !stack.nested_deficits.is_empty()
+        {
+            stack.invalidate_settled_prefix_h();
+        }
         if first_place_touched < stack.place_prefix || stack.place_prefix > stack.settled_prefix {
             stack.invalidate_place_prefix();
         }

@@ -26,7 +26,7 @@ use crate::runtime::rect::{inset_edge, union};
 #[cfg(debug_assertions)]
 #[doc(hidden)] pub use verify::check_shifted;
 #[doc(hidden)] pub use replay::{intern_shift_origin, resolve_shift_origin};
-#[doc(hidden)] pub use replay::{ShiftedColdEntry, copy_kept_visible, copy_shifted, remap_kept_inh_cold_one};
+#[doc(hidden)] pub use replay::{ShiftedColdEntry, copy_kept_visible, copy_shifted, remap_kept_inh_cold_one, remap_kept_inh_cold_uncached};
 #[cfg(debug_assertions)]
 #[doc(hidden)] pub use replay::{shift_drawn, shift_hit, shift_scroll_y};
 /// Routes visible `rigid_glide_changed` plans straight to [`copy_shifted`] because
@@ -83,6 +83,9 @@ use super::reclip::{near_coord, near_rect};
 #[doc(hidden)] pub const HAS_CLIPPED_SHADOW: u8 = 1 << 0;
 #[doc(hidden)] pub const HAS_TRUE_OUTLINE: u8 = 1 << 1;
 #[doc(hidden)] pub const HAS_SUB_HALF_PX: u8 = 1 << 2;
+/// Set when this node or any descendant stores a `(cold, clip_id, mod_id)` handle tuple distinct
+/// from its parent's (propagated upward via `extra_flags` OR in `fold_child_into`).
+#[doc(hidden)] pub const HAS_OWN_INH_HANDLE: u8 = 1 << 3;
 
 const EMPTY_BOUNDS: [f32; 4] = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
 
@@ -206,29 +209,80 @@ impl Default for ShiftRec {
     q.damage_quad_bounds().map_or(padded, |(x0, y0, x1, y1)| union_bounds(padded, [x0, y0, x1, y1]))
 }
 
+const FOLD_CHILD_FLAGS: u16 = ANY_SEEN | INNER_CLIP | INNER_HOVER | CLIP_HIT | HAS_HIT | HAS_LAYER | INNER_ROUND | HAS_TEXT_FADE | INNER_GROUP_HIDDEN | HAS_UNBOXED_SHAPE | HAS_NON_UNIFORM_SCROLL_CHILD | HAS_ATLAS_GLYPH | HAS_OUTLINE_GLYPH;
+
+/// Returns whether `parent_node` clips descendant hit targets for `CLIP_HIT` propagation.
+#[inline(always)]
+#[doc(hidden)] pub fn node_clips_hits(parent_node: &Node) -> bool {
+    parent_node.vis.clip.is_some()
+        || parent_node.scroll.is_some()
+        || parent_node.vis.clip_radius.is_some()
+        || parent_node.vis.clip_corners.is_some()
+}
+
+/// Folds a closed `child`'s shift metadata into a local `acc` copy of `parent_node`'s
+/// `ShiftRec` with `p_clips = node_clips_hits(parent_node)` hoisted by the caller.
+#[inline(always)]
+#[doc(hidden)] pub fn fold_child_into(parent_node: &Node, p_clips: bool, acc: &mut ShiftRec, rec: PaintRec, child: &mut ShiftRec) {
+    if (rec.range_mask & super::RANGE_HIT_ANY) != 0 && (child.flags & HAS_HIT) == 0 {
+        child.flags |= HAS_HIT;
+    }
+    let child_flags = child.flags;
+    acc.bounds = union_bounds(acc.bounds, child.bounds);
+    acc.cull = union_bounds(acc.cull, child.cull);
+    acc.flags |= child_flags & FOLD_CHILD_FLAGS;
+    acc.extra_flags |= child.extra_flags;
+    if rec.sub_err() {
+        acc.flags |= HAS_NON_UNIFORM_SCROLL_CHILD;
+    }
+    if p_clips && (child_flags & HAS_HIT) != 0 {
+        acc.flags |= CLIP_HIT;
+    }
+    acc.flags &= child_flags | !(SHIFT_VIS | SHIFT_OFF);
+    acc.contain = contain::fold_contain(parent_node, acc.contain, child.contain);
+}
+
 /// Folds closed child `r`'s shift metadata into its parent `p`.
 #[doc(hidden)] pub fn fold_into_parent(nodes: &[Node], shift: &mut [ShiftRec], rec: PaintRec, r: usize, p: usize) {
-    if (rec.range_mask & super::RANGE_HIT_ANY) != 0 {
-        shift[r].flags |= HAS_HIT;
+    debug_assert_ne!(r, p);
+    let parent_node = &nodes[p];
+    let mut acc = shift[p];
+    fold_child_into(parent_node, node_clips_hits(parent_node), &mut acc, rec, &mut shift[r]);
+    shift[p] = acc;
+}
+
+/// Sets `HAS_OWN_INH_HANDLE` on `idx` and its ancestors within `floor..idx` whenever
+/// `inh_scratch[idx]`'s `(cold, clip_id, mod_id)` differs from its parent's (or root defaults).
+#[inline(always)]
+#[doc(hidden)] pub fn sync_own_inh_handle(nodes: &[Node], inh_scratch: &[Inh], shift: &mut [ShiftRec], idx: usize, floor: usize) {
+    if (shift[idx].extra_flags & HAS_OWN_INH_HANDLE) != 0 {
+        return;
     }
-    let child = shift[r];
-    let parent = &mut shift[p];
-    parent.bounds = union_bounds(parent.bounds, child.bounds);
-    parent.cull = union_bounds(parent.cull, child.cull);
-    parent.flags |= child.flags & (ANY_SEEN | INNER_CLIP | INNER_HOVER | CLIP_HIT | HAS_HIT | HAS_LAYER | INNER_ROUND | HAS_TEXT_FADE | INNER_GROUP_HIDDEN | HAS_UNBOXED_SHAPE | HAS_NON_UNIFORM_SCROLL_CHILD | HAS_ATLAS_GLYPH | HAS_OUTLINE_GLYPH);
-    parent.extra_flags |= child.extra_flags;
-    if rec.sub_err() {
-        parent.flags |= HAS_NON_UNIFORM_SCROLL_CHILD;
+    let h = inh_scratch[idx];
+    let own = match nodes[idx].parent() {
+        Some(p) => {
+            let ph = inh_scratch[p];
+            h.cold != ph.cold || h.clip_id != ph.clip_id || h.mod_id != ph.mod_id
+        }
+        None => h.cold != 0 || h.clip_id != inh::CLIP_DEFAULT || h.mod_id != 0,
+    };
+    if own {
+        mark_own_inh_handle_chain(nodes, shift, idx, floor);
     }
-    let p_clips = nodes[p].vis.clip.is_some()
-        || nodes[p].scroll.is_some()
-        || nodes[p].vis.clip_radius.is_some()
-        || nodes[p].vis.clip_corners.is_some();
-    if p_clips && (child.flags & HAS_HIT) != 0 {
-        parent.flags |= CLIP_HIT;
+}
+
+#[cold]
+#[inline(never)]
+fn mark_own_inh_handle_chain(nodes: &[Node], shift: &mut [ShiftRec], idx: usize, floor: usize) {
+    shift[idx].extra_flags |= HAS_OWN_INH_HANDLE;
+    let mut cur = nodes[idx].parent();
+    while let Some(p) = cur {
+        if p < floor || (shift[p].extra_flags & HAS_OWN_INH_HANDLE) != 0 {
+            break;
+        }
+        shift[p].extra_flags |= HAS_OWN_INH_HANDLE;
+        cur = nodes[p].parent();
     }
-    parent.flags &= child.flags | !(SHIFT_VIS | SHIFT_OFF);
-    parent.contain = contain::fold_contain(&nodes[p], parent.contain, child.contain);
 }
 
 /// Decides whether clean subtree `i` (previously at `o`) can be reused by shifting its last

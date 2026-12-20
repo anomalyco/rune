@@ -274,6 +274,23 @@ impl Scene {
         Some(self.build_presented_resting(rn, parent, pose.origin_x64, pose.origin_y64, pose.anc_parent_intent))
     }
 
+    #[inline]
+    pub(in crate::scene) fn resting_is_presented(&self, r: usize) -> bool {
+        let nodes = self.resting.nodes.as_slice();
+        let rn = &nodes[r];
+        if !self.resting.is_presented(rn) {
+            return false;
+        }
+        let mut parent = decode_slot(rn.parent);
+        while let Some(slot) = parent {
+            match slot {
+                SlotRef::Active(ap) => return self.nodes[ap].last.is_presented(),
+                SlotRef::Resting(pr) => parent = decode_slot(nodes[pr].parent),
+            }
+        }
+        true
+    }
+
     /// Whether every live node in this scene currently resides in the lazy resting tier (zero
     /// promoted active `Scene::nodes`).
     #[inline]

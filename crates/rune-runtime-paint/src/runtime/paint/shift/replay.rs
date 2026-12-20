@@ -73,6 +73,49 @@ fn remap_kept_inh_cold_with_parent(
     remap_kept_inh_cold_with_parent(nodes[idx].parent(), inh_scratch, inh_cold, &k.inh, &k.inh_cold, (i, o), old, last)
 }
 
+/// Remaps a non-zero prior-frame `InhCold` handle `old` after `PaintKeep::cold_remap` missed.
+///
+/// Because `cold_remap` missed and `k.inh_cold` was already deduplicated when recorded on the
+/// prior frame, each `old` slot enters here at most once per frame (so `inh_cold` stays bounded
+/// by `k.inh_cold.len()` plus freshly painted entries). Entries with `snap_parent.is_some()`
+/// (distinct per painted-visible snapped row) only compare against `parent_cold` and skip
+/// `inh::store_inh_cold_in`'s 8-entry tail scan.
+#[inline(always)]
+#[doc(hidden)] pub fn remap_kept_inh_cold_uncached(
+    nodes: &[Node],
+    inh_scratch: &[Inh],
+    inh_cold: &mut Vec<InhCold>,
+    k: &PaintKeep,
+    (i, o, idx): (usize, usize, usize),
+    old: u32,
+    last: &mut (u32, u32),
+) -> u32 {
+    let parent_idx = nodes[idx].parent();
+    if old == last.0 {
+        last.1
+    } else if let Some(p) = parent_idx && p >= i && k.inh[o + (p - i)].cold == old {
+        inh_scratch[p].cold
+    } else {
+        let val = &k.inh_cold[old as usize - 1];
+        let mapped = if val.snap_parent.is_some() {
+            debug_assert!(*val != InhCold::DEFAULT, "caller guaranteed non-default InhCold");
+            let parent_cold = parent_idx.map_or(0, |p| inh_scratch[p].cold);
+            if parent_cold != 0
+                && inh_cold.get(parent_cold as usize - 1).is_some_and(|p| val.may_eq(p) && p == val)
+            {
+                parent_cold
+            } else {
+                inh_cold.push(*val);
+                inh_cold.len() as u32
+            }
+        } else {
+            intern_inh_cold_with_parent(parent_idx, inh_scratch, inh_cold, val, false)
+        };
+        *last = (old, mapped);
+        mapped
+    }
+}
+
 #[inline(always)]
 #[doc(hidden)] pub fn resolve_shift_origin(table: &[[f32; 4]], id: u32) -> [f32; 4] {
     match id.checked_sub(1).and_then(|k| table.get(k as usize)) { Some(&o) => o, None => [0.0; 4] }
@@ -559,6 +602,7 @@ fn shifted_child_inh_keys(
         };
         ps.origin_id = new_origin_id;
         k.shift[idx] = ps;
+        sync_own_inh_handle(nodes, &paint.inh_scratch, &mut k.shift, idx, i);
         let up = if is_sib_root { root_parent.map_or(0, |pr| (idx - pr) as u32) } else { p.up };
         k.recs[idx] = p.rebase_with_deltas(deltas, &k.prev_rec_extras, &mut k.rec_extras, up, new_inh, false);
     }

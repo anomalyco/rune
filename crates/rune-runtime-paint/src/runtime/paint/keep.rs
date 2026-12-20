@@ -179,6 +179,9 @@ impl Default for PaintRec {
     /// `TreeState::has_sticky` from the previous frame read by the current paint (before
     /// `keep_begin` overwrites `prev_has_sticky` with the current frame's value).
     prev_frame_has_sticky: bool,
+    /// Whether the swapped-in previous frame ran post-build `update_inh_mod_at_anim` mutations
+    /// that may have changed `Inh::mod_id` without updating `ShiftRec::HAS_OWN_INH_HANDLE`.
+    pub(super) prev_inh_mods_mutated: bool,
     /// Blend space (`srgb_blend`) that the current `RuntimeCore::instances` stream was painted in.
     #[doc(hidden)] pub built_srgb_blend: Option<bool>,
     /// Frames stepped, and the one the last paint ran in: a second paint in a frame paints all.

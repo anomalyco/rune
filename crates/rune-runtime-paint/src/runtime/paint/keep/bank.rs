@@ -697,6 +697,7 @@ impl ParkedPaintFrame {
         k.origin_remap.resize(k.prev_shift_origins.len(), 0);
         k.sticky_remap.clear();
         k.sticky_remap.resize(k.sticky_frame.frames_len(), 0);
+        k.prev_inh_mods_mutated = true;
         k.prev_nodes_gen = None;
         k.fits_stamp = None;
         k.old_identity_len = None;

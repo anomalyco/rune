@@ -713,3 +713,134 @@ fn growth_place_prefix_invalidates_on_land_frame_instant_set_frame_and_live_rect
         assert_place_eq(&lrt, &lfull, lstack, &format!("scale={scale} live_rect"));
     }
 }
+
+#[test]
+fn growth_settled_prefix_h_cache_matches_full_sum_and_invalidates() {
+    use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, col, el};
+    use rune_runtime::runtime::types::RowMargin;
+
+    #[derive(Clone)]
+    struct State {
+        rows: Vec<(&'static str, f32)>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let stack = col().key("stack").w(240.0).gap(6.0).growth(GrowthSpec::default()).children(
+            s.rows.iter().map(|&(k, h)| el().key(k).w_full().h(h).fill(Color::WHITE)),
+        );
+        el().size(320.0, 480.0).child(stack)
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            rows: vec![
+                ("r0", 33.3),
+                ("r1", 17.7),
+                ("r2", 24.1),
+                ("r3", 41.9),
+                ("r4", 19.3),
+                ("r5", 28.6),
+            ],
+        },
+        view,
+        (320.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+    let stack_id = rt.tree.nodes.iter().find(|n| n.named("stack")).unwrap().id;
+
+    let assert_h_parity = |r: &Runtime<State>, label: &str| {
+        let st = &r.motion.stacks[&stack_id];
+        let cached = super::MotionState::stack_presented_h(st, &st.order, &r.motion.grows);
+        // Cloned `Vec` has a distinct pointer, forcing the uncached full sum.
+        let cloned_order = st.order.clone();
+        let full = super::MotionState::stack_presented_h(st, &cloned_order, &r.motion.grows);
+        assert_eq!(cached.to_bits(), full.to_bits(), "{label}: cached={cached} != full={full}");
+        assert!(st.settled_prefix_h_len <= st.settled_prefix, "{label}: len > settled_prefix");
+    };
+    let settle = |r: &mut Runtime<State>, label: &str| {
+        for i in 0..360 {
+            let m = r.frame(1.0 / 60.0);
+            assert_h_parity(r, &format!("{label}#{i}"));
+            if !m && !r.motion.growth_active() {
+                break;
+            }
+        }
+        assert!(!r.motion.growth_active(), "{label}: did not settle");
+    };
+
+    settle(&mut rt, "init");
+    assert_eq!(rt.motion.stacks[&stack_id].settled_prefix, 6);
+    assert_eq!(rt.motion.stacks[&stack_id].settled_prefix_h_len, 6);
+    let init_prefix_h = rt.motion.stacks[&stack_id].settled_prefix_h;
+
+    // 1. Append preserves cached prefix sum while the new tail row animates.
+    rt.update(|s, tx| { s.rows.push(("r6", 40.2)); tx.animated(); });
+    rt.frame(0.0);
+    assert_eq!(rt.motion.stacks[&stack_id].settled_prefix, 6);
+    assert_eq!(rt.motion.stacks[&stack_id].settled_prefix_h_len, 6);
+    assert_eq!(rt.motion.stacks[&stack_id].settled_prefix_h.to_bits(), init_prefix_h.to_bits());
+    assert_h_parity(&rt, "append-frame0");
+    settle(&mut rt, "append");
+    assert_eq!(rt.motion.stacks[&stack_id].settled_prefix_h_len, 7);
+
+    // 2. Middle re-target clamps settled prefix and rebuilds the shorter cached prefix sum.
+    rt.update(|s, tx| { s.rows[3].1 = 64.7; tx.animated(); });
+    rt.frame(0.0);
+    assert_eq!(rt.motion.stacks[&stack_id].settled_prefix, 3);
+    assert_eq!(rt.motion.stacks[&stack_id].settled_prefix_h_len, 3);
+    assert_h_parity(&rt, "mid-retarget");
+    settle(&mut rt, "mid");
+    assert_eq!(rt.motion.stacks[&stack_id].settled_prefix_h_len, 7);
+
+    // 3. Prepend clamps settled prefix to 0 and clears cached sum.
+    rt.update(|s, tx| { s.rows.insert(0, ("r_pre", 28.4)); tx.animated(); });
+    rt.frame(0.0);
+    assert_eq!(rt.motion.stacks[&stack_id].settled_prefix, 0);
+    assert_eq!(rt.motion.stacks[&stack_id].settled_prefix_h_len, 0);
+    assert_eq!(rt.motion.stacks[&stack_id].settled_prefix_h.to_bits(), 0.0_f64.to_bits());
+    assert_h_parity(&rt, "prepend");
+    settle(&mut rt, "prepend-settle");
+    assert_eq!(rt.motion.stacks[&stack_id].settled_prefix_h_len, 8);
+
+    // 4. Remove enters closing (bypasses cache), then settles back to a valid cached prefix.
+    rt.update(|s, tx| { s.rows.remove(5); tx.animated(); });
+    rt.frame(0.0);
+    assert!(!rt.motion.stacks[&stack_id].closing.is_empty());
+    assert_h_parity(&rt, "closing");
+    settle(&mut rt, "closing-settle");
+    assert!(rt.motion.stacks[&stack_id].closing.is_empty());
+    assert_eq!(rt.motion.stacks[&stack_id].settled_prefix_h_len, 7);
+
+    // 5. `mark_growth_active()` resets the cached prefix immediately, and stepping rebuilds it.
+    rt.motion.mark_growth_active();
+    assert_eq!(rt.motion.stacks[&stack_id].settled_prefix, 0);
+    assert_eq!(rt.motion.stacks[&stack_id].settled_prefix_h_len, 0);
+    assert_eq!(rt.motion.stacks[&stack_id].settled_prefix_h.to_bits(), 0.0_f64.to_bits());
+    assert_h_parity(&rt, "after-mark-active");
+    settle(&mut rt, "rebuild-after-mark-active");
+    assert_eq!(rt.motion.stacks[&stack_id].settled_prefix_h_len, 7);
+
+    // 6. Subslice order, non-empty margins, and non-empty nested_deficits bypass cache cleanly.
+    let mut probe = rt.motion.stacks[&stack_id].clone();
+    let sub_h = super::MotionState::stack_presented_h(&probe, &probe.order[..3], &rt.motion.grows);
+    let sub_clone = probe.order[..3].to_vec();
+    assert_eq!(
+        sub_h.to_bits(),
+        super::MotionState::stack_presented_h(&probe, &sub_clone, &rt.motion.grows).to_bits(),
+    );
+    let r0_id = probe.order[0];
+    probe.margins.insert(r0_id, RowMargin::settled(4.0, 2.0));
+    let m_order = probe.order.clone();
+    assert_eq!(
+        super::MotionState::stack_presented_h(&probe, &probe.order, &rt.motion.grows).to_bits(),
+        super::MotionState::stack_presented_h(&probe, &m_order, &rt.motion.grows).to_bits(),
+    );
+    probe.margins.clear();
+    probe.nested_deficits.insert(r0_id, 5.5);
+    assert_eq!(
+        super::MotionState::stack_presented_h(&probe, &probe.order, &rt.motion.grows).to_bits(),
+        super::MotionState::stack_presented_h(&probe, &m_order, &rt.motion.grows).to_bits(),
+    );
+}

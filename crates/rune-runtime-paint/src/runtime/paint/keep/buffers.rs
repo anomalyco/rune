@@ -349,6 +349,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         swap(&mut self.paint.inh_mods, &mut k.inh_mods); self.paint.inh_mods.clear();
         let mod_need = k.inh_mods.len().max(usize::from(!self.tree.nodes.is_empty()));
         reserve_twin_headroom(&mut self.paint.inh_mods, mod_need, 32);
+        k.prev_inh_mods_mutated = self.paint.inh_mods_anim_base.is_some();
         self.paint.inh_mods_anim_base = None;
         swap_twin(&mut k.shift_origins, &mut k.prev_shift_origins, true, 32);
         swap_twin(&mut k.pages, &mut k.prev_pages, true, 64);

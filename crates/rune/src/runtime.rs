@@ -2851,6 +2851,8 @@ pub mod paint {
             use crate::frame::stage::PaintKeepMissReason;
             #[allow(unused_imports)]
             pub use rune_runtime_paint::runtime::paint::keep::copy::*;
+            #[path = "paint/keep/copy_inh_tests.rs"]
+            mod copy_inh_tests;
             #[path = "paint/keep/copy_tests.rs"]
             mod copy_tests;
         }

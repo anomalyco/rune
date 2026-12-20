@@ -495,6 +495,11 @@ impl RowMargin {
     #[doc(hidden)] pub shut_exits: Vec<NodeId>,
     /// Contiguous leading rows in `order` verified fully idle for `step_growth_cold`.
     #[doc(hidden)] pub settled_prefix: usize,
+    /// Cached bit-exact `f64` sum of `f64::from(g.h).max(0.0)` across
+    /// `order[..settled_prefix_h_len]` when `margins` and `nested_deficits` are empty.
+    #[doc(hidden)] pub settled_prefix_h: f64,
+    /// Number of leading rows summed into `settled_prefix_h` (`<= settled_prefix`).
+    #[doc(hidden)] pub settled_prefix_h_len: usize,
     /// Cached exact-settled leading row count for `place_growth_rows_cold` (`<= settled_prefix`).
     #[doc(hidden)] pub place_prefix: usize,
     /// Cumulative `y` (points, shifted by `-scene_before`) right after `order[..place_prefix]`.
@@ -508,11 +513,20 @@ impl RowMargin {
 }
 
 impl Stack {
-    /// Resets cached settled-prefix cursors for `step_growth_cold` and `place_growth_rows_cold`.
+    /// Resets cached settled-prefix cursors for `step_growth_cold`, `stack_presented_h`, and
+    /// `place_growth_rows_cold`.
     #[inline]
     #[doc(hidden)] pub fn invalidate_prefixes(&mut self) {
         self.settled_prefix = 0;
+        self.invalidate_settled_prefix_h();
         self.invalidate_place_prefix();
+    }
+
+    /// Resets only the cached `stack_presented_h` settled prefix sum.
+    #[inline]
+    #[doc(hidden)] pub fn invalidate_settled_prefix_h(&mut self) {
+        self.settled_prefix_h = 0.0;
+        self.settled_prefix_h_len = 0;
     }
 
     /// Resets only the cached `place_growth_rows_cold` settled prefix.
