@@ -197,7 +197,8 @@ impl LayerCache {
         }
         let &mapped = self.by_key.get(&r.key)?;
         let idx = mapped as usize;
-        (self.entries[idx].generation == r.generation).then_some(idx)
+        let e = &self.entries[idx];
+        (e.key == r.key && e.generation == r.generation).then_some(idx)
     }
 
     /// Looks up the resident entry for `cache_ref`.
@@ -380,7 +381,7 @@ impl LayerCache {
                         self.hits += 1;
                     }
                     skip_until = l.end;
-                } else {
+                } else if self.entries[idx].last_used != stamp {
                     let _stale = self.remove_at(idx);
                 }
             }
@@ -740,8 +741,14 @@ mod tests {
         CacheEntry, CacheFlags, CacheKey, CacheRef, HashMap, LayerCache,
         RETAINED_TRIM_GRACE_FRAMES,
     };
+    use crate::Scene;
     use crate::bin::{Layer, Show};
+    use crate::image_stamps::ImageStamps;
+    use crate::raster::Spawn;
     use rune_core::BlendMode;
+    use rune_image::pixels::ImageAtlas;
+    use rune_paint::{Instance, KIND_RECT, LayerSpec, NO_CLIP};
+    use rune_text::Atlas;
 
     fn test_entry(key: CacheKey, generation: u64, last_used: u64) -> CacheEntry {
         CacheEntry {
@@ -771,22 +778,45 @@ mod tests {
         cache.push_entry(test_entry(key, cache.next_gen, last_used), slot)
     }
 
-    fn layer_with_ref(r: CacheRef) -> Layer {
+    fn cached_layer(begin: u32, key: CacheKey, size: i32) -> Layer {
+        let rect = [0, 0, size, size];
         Layer {
-            begin: 0,
-            end: 2,
+            begin,
+            end: begin + 2,
             show: Show::Render,
-            bounds: [0, 0, 4, 4],
-            vis: [0, 0, 4, 4],
-            edges: [0, 0, 4, 4],
+            bounds: rect,
+            vis: rect,
+            edges: rect,
             additive: false,
             blend_mode: BlendMode::Normal,
             hole: [0.0; 4],
             turn: None,
-            cache: Some(r.key),
-            cache_ref: Some(r),
+            cache: Some(key),
+            cache_ref: None,
             cpu_effect: false,
         }
+    }
+
+    fn layer_with_ref(r: CacheRef) -> Layer {
+        Layer { cache_ref: Some(r), ..cached_layer(0, r.key, 4) }
+    }
+
+    fn push_cached_scope(out: &mut Vec<Instance>, size: f32) {
+        let rect = [0.0, 0.0, size, size];
+        let mut begin = Instance::begin_layer(rect, NO_CLIP, LayerSpec::default());
+        begin.params[3] = 1.0;
+        out.push(begin);
+        out.push(Instance {
+            rect,
+            radii: [0.0; 4],
+            fill: [1.0, 0.0, 0.0, 1.0],
+            border: [0.0; 4],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            uv: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        });
+        out.push(Instance::end_layer());
     }
 
     fn assert_index_synced(cache: &LayerCache) {
@@ -878,6 +908,47 @@ mod tests {
         let r0_same_slot = CacheRef { slot: r0_new.slot, ..r0 };
         assert!(cache.get(r0_same_slot).is_none());
         assert_eq!(cache.get(r0_new).map(|e| e.generation), Some(r0_new.generation));
+        assert_index_synced(&cache);
+    }
+
+    #[test]
+    fn warm_duplicate_key_keeps_claimed_entry_and_falls_back_for_incompatible_sibling() {
+        let key: CacheKey = (7, 99);
+        let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+        let exec = Spawn(1);
+        let mut cache = LayerCache::default();
+        let mut stamps = ImageStamps::default();
+
+        // Frame 1: warm `key` at 16x16.
+        let mut frame1_instances = Vec::new();
+        push_cached_scope(&mut frame1_instances, 16.0);
+        let frame1 = Scene::new(&frame1_instances, &atlas, &images, (160, 160), [0.0; 4])
+            .srgb_blend(true);
+        let mut frame1_layers = [cached_layer(0, key, 16)];
+        cache.plan_and_rasterize(&frame1, &mut frame1_layers, &mut stamps, &exec);
+        let warm_ref = frame1_layers[0].cache_ref.expect("frame 1 caches 16x16 layer");
+        assert!(cache.contains(warm_ref));
+
+        // Frame 2: 16x16 claims `warm_ref` in Pass 1; 128x128 shares `key` (ratio 8.0 > 4.0) and
+        // must keep the claimed entry intact, returning `None` for per-tile fallback.
+        let mut frame2_instances = Vec::new();
+        push_cached_scope(&mut frame2_instances, 16.0);
+        push_cached_scope(&mut frame2_instances, 128.0);
+        let frame2 = Scene::new(&frame2_instances, &atlas, &images, (160, 160), [0.0; 4])
+            .srgb_blend(true);
+        let mut frame2_layers = [cached_layer(0, key, 16), cached_layer(3, key, 128)];
+        cache.plan_and_rasterize(&frame2, &mut frame2_layers, &mut stamps, &exec);
+
+        let ref_a = frame2_layers[0].cache_ref.expect("first layer keeps cached entry");
+        assert_eq!(ref_a, warm_ref);
+        assert_eq!(frame2_layers[1].cache_ref, None);
+        for l in &frame2_layers {
+            if let Some(r) = l.cache_ref {
+                assert!(cache.contains(r));
+                assert_eq!(cache.get(r).map(|e| (e.width, e.height)), Some((16, 16)));
+            }
+        }
+        assert_eq!(cache.entries.len(), 1);
         assert_index_synced(&cache);
     }
 }
