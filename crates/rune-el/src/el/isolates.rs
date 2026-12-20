@@ -79,6 +79,7 @@ fn collect_isolates(
     isolates
 }
 
+#[allow(clippy::single_char_add_str)]
 fn build_marked_content(src: &str, isolates: &[(u32, u32, Direction)]) -> String {
     let mut content = String::with_capacity(src.len() + (2 * MARK as usize) * isolates.len());
     let mut at = 0;
@@ -678,6 +679,7 @@ mod tests {
             .uncopied(0..3)
             .uncopied(16..19)
             .text
+            .take()
             .unwrap()
             .into_inner();
         base.cold.copy_edit = Some(Box::new(RichCopySpec {

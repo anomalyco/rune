@@ -452,7 +452,7 @@ mod tests {
         }
 
         // Shared isolated text with an outer direction change matches unique in-place prep.
-        let iso_spec = crate::text("run npm now").isolate(4..7, crate::Direction::Ltr).text.unwrap();
+        let iso_spec = crate::text("run npm now").isolate(4..7, crate::Direction::Ltr).text.take().unwrap();
         let mut unique_slot = Some(SharedBox::new((*iso_spec).clone()));
         let mut shared_slot = Some(iso_spec.clone());
         let mk_u = prepare_text(&mut unique_slot, None, None, 1.0, Some(Flow::Rtl), None, false, false);

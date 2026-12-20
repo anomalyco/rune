@@ -600,7 +600,7 @@ impl TextSpec {
     }
 
     #[inline(always)]
-    fn pills_with_cold<'a>(cold: Option<&'a TextCold>) -> &'a [crate::text::PillChip] {
+    fn pills_with_cold(cold: Option<&TextCold>) -> &[crate::text::PillChip] {
         cold.and_then(|c| c.rare.get())
             .and_then(|r| r.extra.get())
             .map_or(&[], |e| e.pills.as_slice())
