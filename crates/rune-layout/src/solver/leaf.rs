@@ -26,6 +26,60 @@ pub fn compute_leaf_layout<M>(
 where
     M: FnOnce(Size<Option<f32>>, Size<AvailableSpace>) -> Size<f32>,
 {
+    // Plain inline-only `ContentSize` leaves have zero border/margin/scrollbar, `BorderBox`,
+    // `Ltr`, and no `aspect_ratio`; call `measure_function` directly without `dyn FnMut` erasure.
+    if inputs.sizing_mode == SizingMode::ContentSize
+        && style.is_inline_only()
+        && !inputs.vertical_margins_are_collapsible.start
+        && !inputs.vertical_margins_are_collapsible.end
+        && let Some(raw_w) = finite_opt(inputs.known_dimensions.width)
+    {
+        let pad = style.padding();
+        let ov = style.overflow();
+        if pad.left.value() == 0.0
+            && pad.right.value() == 0.0
+            && pad.top.value() == 0.0
+            && pad.bottom.value() == 0.0
+            && !ov.x.is_scroll_container()
+            && !ov.y.is_scroll_container()
+        {
+            let w = raw_w.max(0.0);
+            let raw_kh = finite_opt(inputs.known_dimensions.height);
+            let kh = raw_kh.map(|h| h.max(0.0));
+            let known_for_measure = match inputs.run_mode {
+                RunMode::ComputeSize => {
+                    if let Some(h) = kh {
+                        return LayoutOutput::from_outer_size(Size { width: w, height: h });
+                    }
+                    if inputs.axis == RequestedAxis::Horizontal {
+                        return LayoutOutput::from_outer_size(Size { width: w, height: 0.0 });
+                    }
+                    Size { width: Some(raw_w), height: raw_kh }
+                }
+                RunMode::PerformLayout => Size::NONE,
+                RunMode::PerformHiddenLayout => return LayoutOutput::HIDDEN,
+            };
+            let avail_h = match kh {
+                Some(h) => AvailableSpace::Definite(h),
+                None => match inputs.available_space.height {
+                    AvailableSpace::Definite(v) if v.is_finite() => {
+                        AvailableSpace::Definite(v.max(0.0))
+                    }
+                    AvailableSpace::Definite(_) => AvailableSpace::MaxContent,
+                    other => other,
+                },
+            };
+            let measured = finite_size_non_neg(measure_function(
+                known_for_measure,
+                Size { width: AvailableSpace::Definite(w), height: avail_h },
+            ));
+            let resolved_h = kh.unwrap_or(measured.height);
+            return LayoutOutput::from_sizes(
+                Size { width: w, height: resolved_h },
+                Size { width: w.max(measured.width), height: resolved_h.max(measured.height) },
+            );
+        }
+    }
     let mut measure_opt = Some(measure_function);
     let mut erased = |known: Size<Option<f32>>, avail: Size<AvailableSpace>| -> Size<f32> {
         measure_opt.take().expect("measure_function called once")(known, avail)

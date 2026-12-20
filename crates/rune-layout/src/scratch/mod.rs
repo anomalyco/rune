@@ -9,6 +9,7 @@ use core::fmt;
 use core::mem::size_of;
 use std::sync::OnceLock;
 
+use crate::flex::FastChild;
 #[cfg(any(feature = "css-grid", test))]
 use crate::geom::{AbstractAxis, Line};
 use crate::geom::{Point, Rect, Size};
@@ -268,6 +269,8 @@ pub(crate) struct SolverScratch {
     pub(crate) flex_items: Vec<FlexItem>,
     pub(crate) flex_lines: Vec<FlexLineRange>,
     pub(crate) flex_unfrozen: Vec<u32>,
+    /// LIFO stack of validated `FastChild` records shared across nested `fast_col` / `fast_row` frames.
+    pub(crate) fast_children: Vec<FastChild>,
     pub(crate) order_keys: Vec<(u64, u32)>,
     /// Persistent memo for `subtree_height_monotonic` (`0 = unknown, 1 = monotonic, 2 = non-monotonic`),
     /// invalidated on store mutations and cleared on clear/compaction/idle trim.
@@ -301,6 +304,7 @@ pub(crate) struct SolverScratch {
     peak_flex_items: usize,
     peak_flex_lines: usize,
     pub(crate) peak_flex_unfrozen: usize,
+    peak_fast_children: usize,
     pub(crate) peak_order_keys: usize,
     pub(crate) peak_height_mono: usize,
     #[cfg(any(feature = "css-grid", test))]
@@ -410,6 +414,7 @@ impl SolverScratch {
             flex_items: Vec::new(),
             flex_lines: Vec::new(),
             flex_unfrozen: Vec::new(),
+            fast_children: Vec::new(),
             order_keys: Vec::new(),
             height_mono: Vec::new(),
             height_mono_stack: Vec::new(),
@@ -441,6 +446,7 @@ impl SolverScratch {
             peak_flex_items: 0,
             peak_flex_lines: 0,
             peak_flex_unfrozen: 0,
+            peak_fast_children: 0,
             peak_order_keys: 0,
             peak_height_mono: 0,
             #[cfg(any(feature = "css-grid", test))]
@@ -470,6 +476,7 @@ impl SolverScratch {
         self.flex_items.clear();
         self.flex_lines.clear();
         self.flex_unfrozen.clear();
+        self.fast_children.clear();
         self.order_keys.clear();
         self.height_mono_stack.clear();
         #[cfg(any(feature = "css-grid", test))]
@@ -499,6 +506,11 @@ impl SolverScratch {
         self.peak_flex_lines = self.peak_flex_lines.max(self.flex_lines.len());
         self.peak_flex_unfrozen = self.peak_flex_unfrozen.max(self.flex_unfrozen.len());
         self.peak_order_keys = self.peak_order_keys.max(self.order_keys.len());
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(crate) fn note_fast_children_peak(&mut self) {
+        self.peak_fast_children = self.peak_fast_children.max(self.fast_children.len());
     }
 
     #[cfg(any(feature = "css-grid", test))]
@@ -552,6 +564,7 @@ impl SolverScratch {
             + self.flex_items.capacity() * size_of::<FlexItem>()
             + self.flex_lines.capacity() * size_of::<FlexLineRange>()
             + self.flex_unfrozen.capacity() * size_of::<u32>()
+            + self.fast_children.capacity() * size_of::<FastChild>()
             + self.order_keys.capacity() * size_of::<(u64, u32)>()
             + self.height_mono.capacity() * size_of::<u8>()
             + self.height_mono_stack.capacity() * size_of::<(u32, u32)>()
@@ -579,6 +592,7 @@ impl SolverScratch {
             shrink_scratch_vec(&mut self.flex_items, &mut self.peak_flex_items, 64);
             shrink_scratch_vec(&mut self.flex_lines, &mut self.peak_flex_lines, 16);
             shrink_scratch_vec(&mut self.flex_unfrozen, &mut self.peak_flex_unfrozen, 32);
+            shrink_scratch_vec(&mut self.fast_children, &mut self.peak_fast_children, 64);
             shrink_scratch_vec(&mut self.order_keys, &mut self.peak_order_keys, 16);
             if self.height_mono.is_empty() {
                 shrink_scratch_vec(&mut self.height_mono, &mut self.peak_height_mono, 64);
