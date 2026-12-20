@@ -23,6 +23,14 @@ pub(super) fn prune_patched_track_moved(
     offset_plan: &offset::OffsetPlan,
     in_span: impl Fn(NodeId, usize, usize) -> bool,
 ) {
+    prune_patched_track_moved_dyn(keep, opacity_plan, offset_plan, &in_span);
+}
+
+#[inline(never)]
+fn prune_patched_track_moved_dyn(
+    keep: &mut PaintKeep, opacity_plan: &fast::OpacityPlan,
+    offset_plan: &offset::OffsetPlan, in_span: &dyn Fn(NodeId, usize, usize) -> bool,
+) {
     if keep.moved.is_empty() {
         return;
     }
