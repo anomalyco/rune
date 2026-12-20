@@ -144,7 +144,7 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
     let data_groups = coalesce_data_segments(module, plan, &indexed_data);
     for (out_idx, group) in data_groups.iter().enumerate() {
         let out_data = checked_dense_value(out_idx, "data segment index")?;
-        for &in_data_idx in &group.members {
+        for &in_data_idx in data_groups.members(group) {
             check_dense_index(in_data_idx, module.data_segments.len(), "data segment")?;
             maps.data_map.insert(in_data_idx, out_data);
         }
