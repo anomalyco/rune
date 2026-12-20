@@ -1,0 +1,1 @@
+- **Motion audit (`scripts/motion-audit/run.sh`):** quote built executable paths when launching recording scenarios so `CARGO_TARGET_DIR` values containing spaces are passed as a single argument instead of failing with exit status 127 (Closes #10729)
