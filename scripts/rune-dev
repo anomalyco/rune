@@ -1024,8 +1024,7 @@ def relay(argv):
     global EXTERNAL
     opts = parse(argv)
     host = opts.build_host
-    if opts.manifest_path:
-        EXTERNAL = external_layout(opts.manifest_path)
+    EXTERNAL = external_layout(opts.manifest_path) if opts.manifest_path else None
     key = str(ROOT) if not EXTERNAL else f"{ROOT}\0{EXTERNAL.base}\0{EXTERNAL.crate}"
     tag = hashlib.sha256(key.encode()).hexdigest()[:12]
     remote = os.environ.get("RUNE_DEV_REMOTE", f"scratch/rune-dev-{tag}")
@@ -1182,6 +1181,13 @@ def cache_dir():
     return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "rune-dev"
 
 
+def mirror_dir(crate, external=None, package=None, manifest_package=None):
+    key = f"{ROOT}\0{external.base}\0{crate}" if external else f"{ROOT}\0{crate}"
+    if package and package != manifest_package:
+        key += f"\0{package}"
+    return cache_dir() / hashlib.sha256(key.encode()).hexdigest()[:12]
+
+
 def build_env(opts):
     """Cargo's environment for the guard and app builds.
 
@@ -1200,113 +1206,118 @@ def build_env(opts):
 
 def run(args, handoff=None):
     global EXTERNAL
-    opts = parse(args)
-    if not opts.local and "studio" in socket.gethostname().lower():
-        raise SystemExit("rune-dev: compiler and renderer must stay on Pro; restart without RUNE_DEV_LEASE")
-    parser = opts.parser
-    # The build Mac's copy parks in desk mode, so it needs no app arguments. A local run's file
-    # flags are relative to where it was started.
-    app_args = app_argv(opts, Path.cwd() if opts.local else ROOT) if not opts.desk else (["--hot"] if opts.example else [])
-    env = build_env(opts)
-    env.pop("RUNE_HOT_PARK", None)
-    guard_root = ROOT / "tools/rune-dev-guard"
-    subprocess.run(["cargo", "build", "--manifest-path", str(guard_root / "Cargo.toml")], env=env, check=True)
-    guard = Path(env.get("CARGO_TARGET_DIR", str(guard_root / "target"))) / "debug/rune-dev-guard"
-    if opts.example:
-        mirror = ROOT / "target/rune-dev" / opts.example
-        allowed = EXAMPLES[opts.example].__contains__
-        package, crate, cargo_config = opts.example, None, []
-    else:
-        if (ROOT / ".rune-dev-files.json").exists():
-            # A relay staged the crate at its key.
-            crate = opts.manifest_path.parent.as_posix()
-            if crate != "external" and not crate.startswith("external/"): parser.error("a staged --manifest-path is external/…/Cargo.toml")
-        else:
-            EXTERNAL = external_layout(opts.manifest_path)
-            crate = EXTERNAL.crate
-        # Outside any checkout: Cargo would take an enclosing [workspace] for the app's.
-        mirror = cache_dir() / hashlib.sha256(f"{ROOT}\0{crate}".encode()).hexdigest()[:12]
-        name, has_profile = crate_settings(source(crate), source("external"))
-        package = opts.package or name
-        if package == name:
-            spec = package_spec(source(crate), source("external"))
-            env["PATH"] = cargo_shim(mirror / ".rune-dev-bin", name, spec, env.get("PATH", os.defpath))
-        cargo_config = [] if has_profile else PROFILE
-        allowed = patchable(crate, opts.patch)
-    cache = {}
-    baseline = inputs(cache)
-    if crate and not any(p.startswith(crate + "/") for p in baseline):
-        parser.error(f"no files staged for {crate}")
-    # Remove stale source files, but retain compiler artifacts between invocations.
-    old_manifest = mirror / ".inputs.json"
-    if old_manifest.exists():
-        for p in set(json.loads(old_manifest.read_text())) - set(baseline):
-            (mirror / p).unlink(missing_ok=True)
-    overrides = mirror_overrides(crate, baseline)
-    for p, data in baseline.items():
-        data = overrides.get(p, data)
-        dest = mirror / p
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if not dest.exists() or dest.read_bytes() != data: dest.write_bytes(data)
-    old_manifest.parent.mkdir(parents=True, exist_ok=True)
-    old_manifest.write_text(json.dumps(list(baseline)))
-    touch_bin_entries(mirror, crate or f"examples/{opts.example}", baseline, package=package, bin_name=opts.bin)
-    # Workspace excludes reference this independent tool; Cargo needn't see its source.
-    dx = Path(os.environ.get("RUNE_DX", str(Path.home() / ".cargo/bin/dx")))
-    if not dx.exists(): parser.error("install dioxus-cli 0.7.10 (the Deno dx command is unrelated)")
-    park = mirror / ".rune-hot-park"
-    park.unlink(missing_ok=True)
-    if opts.desk:
-        env["RUNE_HOT_PARK"] = str(park)
-    elif handoff:
-        env.update(handoff.env())
-    command = dx_command(dx, opts.port, package, opts.features, opts.bin, cargo_config, app_args)
-    process = subprocess.Popen(command, cwd=mirror / crate if crate else mirror, env=env, start_new_session=True)
-    reported = None
-    def report_base():
-        # Each build's parked copy names the binary the desk Mac must run.
-        nonlocal reported
-        try:
-            exe = park.read_text()
-            stamp = park.stat().st_mtime_ns
-        except FileNotFoundError:
-            return
-        if (exe, stamp) != reported:
-            reported = exe, stamp
-            print(BASE + json.dumps({"exe": exe, "sha256": sha256(exe), **platform_info()}), flush=True)
+    prev_external = EXTERNAL
+    EXTERNAL = None
     try:
-        with tempfile.TemporaryDirectory(prefix="rune-guard-") as tmp:
-            candidate = Path(tmp) / "candidate.rs"
-            def publish(current):
-                nonlocal baseline
-                changed = [p for p, data in current.items() if baseline.get(p) != data]
-                incompatible = (set(current) ^ set(baseline)) | {p for p in changed if not allowed(p)}
-                if incompatible:
-                    print("rune-dev: restart needed: " + ", ".join(sorted(incompatible)), flush=True)
-                    if opts.local:
-                        raise Restart()
-                    return
-                crate_dir = (mirror / crate) if crate else (mirror / "examples" / opts.example)
-                for p in changed:
-                    candidate.write_bytes(current[p])
-                    if not guarded(guard, mirror / p, candidate, p, opts.local, crate_dir=crate_dir):
+        opts = parse(args)
+        if not opts.local and "studio" in socket.gethostname().lower():
+            raise SystemExit("rune-dev: compiler and renderer must stay on Pro; restart without RUNE_DEV_LEASE")
+        parser = opts.parser
+        # The build Mac's copy parks in desk mode, so it needs no app arguments. A local run's file
+        # flags are relative to where it was started.
+        app_args = app_argv(opts, Path.cwd() if opts.local else ROOT) if not opts.desk else (["--hot"] if opts.example else [])
+        env = build_env(opts)
+        env.pop("RUNE_HOT_PARK", None)
+        guard_root = ROOT / "tools/rune-dev-guard"
+        subprocess.run(["cargo", "build", "--manifest-path", str(guard_root / "Cargo.toml")], env=env, check=True)
+        guard = Path(env.get("CARGO_TARGET_DIR", str(guard_root / "target"))) / "debug/rune-dev-guard"
+        if opts.example:
+            mirror = ROOT / "target/rune-dev" / opts.example
+            allowed = EXAMPLES[opts.example].__contains__
+            package, crate, cargo_config = opts.example, None, []
+        else:
+            if (ROOT / ".rune-dev-files.json").exists():
+                # A relay staged the crate at its key.
+                crate = opts.manifest_path.parent.as_posix()
+                if crate != "external" and not crate.startswith("external/"): parser.error("a staged --manifest-path is external/…/Cargo.toml")
+            else:
+                EXTERNAL = external_layout(opts.manifest_path)
+                crate = EXTERNAL.crate
+            name, has_profile = crate_settings(source(crate), source("external"))
+            package = opts.package or name
+            # Outside any checkout: Cargo would take an enclosing [workspace] for the app's.
+            mirror = mirror_dir(crate, EXTERNAL, package, name)
+            if package == name:
+                spec = package_spec(source(crate), source("external"))
+                env["PATH"] = cargo_shim(mirror / ".rune-dev-bin", name, spec, env.get("PATH", os.defpath))
+            cargo_config = [] if has_profile else PROFILE
+            allowed = patchable(crate, opts.patch)
+        cache = {}
+        baseline = inputs(cache)
+        if crate and not any(p.startswith(crate + "/") for p in baseline):
+            parser.error(f"no files staged for {crate}")
+        # Remove stale source files, but retain compiler artifacts between invocations.
+        old_manifest = mirror / ".inputs.json"
+        if old_manifest.exists():
+            for p in set(json.loads(old_manifest.read_text())) - set(baseline):
+                (mirror / p).unlink(missing_ok=True)
+        overrides = mirror_overrides(crate, baseline)
+        for p, data in baseline.items():
+            data = overrides.get(p, data)
+            dest = mirror / p
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if not dest.exists() or dest.read_bytes() != data: dest.write_bytes(data)
+        old_manifest.parent.mkdir(parents=True, exist_ok=True)
+        old_manifest.write_text(json.dumps(list(baseline)))
+        touch_bin_entries(mirror, crate or f"examples/{opts.example}", baseline, package=package, bin_name=opts.bin)
+        # Workspace excludes reference this independent tool; Cargo needn't see its source.
+        dx = Path(os.environ.get("RUNE_DX", str(Path.home() / ".cargo/bin/dx")))
+        if not dx.exists(): parser.error("install dioxus-cli 0.7.10 (the Deno dx command is unrelated)")
+        park = mirror / ".rune-hot-park"
+        park.unlink(missing_ok=True)
+        if opts.desk:
+            env["RUNE_HOT_PARK"] = str(park)
+        elif handoff:
+            env.update(handoff.env())
+        command = dx_command(dx, opts.port, package, opts.features, opts.bin, cargo_config, app_args)
+        process = subprocess.Popen(command, cwd=mirror / crate if crate else mirror, env=env, start_new_session=True)
+        reported = None
+        def report_base():
+            # Each build's parked copy names the binary the desk Mac must run.
+            nonlocal reported
+            try:
+                exe = park.read_text()
+                stamp = park.stat().st_mtime_ns
+            except FileNotFoundError:
+                return
+            if (exe, stamp) != reported:
+                reported = exe, stamp
+                print(BASE + json.dumps({"exe": exe, "sha256": sha256(exe), **platform_info()}), flush=True)
+        try:
+            with tempfile.TemporaryDirectory(prefix="rune-guard-") as tmp:
+                candidate = Path(tmp) / "candidate.rs"
+                def publish(current):
+                    nonlocal baseline
+                    changed = [p for p, data in current.items() if baseline.get(p) != data]
+                    incompatible = (set(current) ^ set(baseline)) | {p for p in changed if not allowed(p)}
+                    if incompatible:
+                        print("rune-dev: restart needed: " + ", ".join(sorted(incompatible)), flush=True)
+                        if opts.local:
+                            raise Restart()
                         return
-                # All files validated from immutable bytes before publishing any of them.
-                for p in changed:
-                    dest = mirror / p
-                    temp = dest.with_suffix(".rune-tmp")
-                    temp.write_bytes(current[p])
-                    temp.replace(dest)
-                baseline = current
-                print("rune-dev: accepted " + ", ".join(changed), flush=True)
-            watch(publish, process, baseline, cache, report_base if opts.desk else None)
-    except Restart:
-        if handoff:
-            handoff.request_save()
-        raise
+                    crate_dir = (mirror / crate) if crate else (mirror / "examples" / opts.example)
+                    for p in changed:
+                        candidate.write_bytes(current[p])
+                        if not guarded(guard, mirror / p, candidate, p, opts.local, crate_dir=crate_dir):
+                            return
+                    # All files validated from immutable bytes before publishing any of them.
+                    for p in changed:
+                        dest = mirror / p
+                        temp = dest.with_suffix(".rune-tmp")
+                        temp.write_bytes(current[p])
+                        temp.replace(dest)
+                    baseline = current
+                    print("rune-dev: accepted " + ", ".join(changed), flush=True)
+                watch(publish, process, baseline, cache, report_base if opts.desk else None)
+        except Restart:
+            if handoff:
+                handoff.request_save()
+            raise
+        finally:
+            stop(process)
+        return process.returncode
     finally:
-        stop(process)
-    return process.returncode
+        EXTERNAL = prev_external
 
 
 if __name__ == "__main__":
