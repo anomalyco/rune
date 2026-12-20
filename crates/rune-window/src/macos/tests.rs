@@ -182,20 +182,24 @@ fn swipe_button_maps_horizontal_discrete_and_ended_swipes() {
 #[test]
 fn cursor_rect_inset_and_visibility_rules() {
     let bounds = rect(0.0, 0.0, 800.0, 600.0);
-    assert_eq!(cursor_rect_action(true, true, bounds, true, true), None);
     assert_eq!(
-        cursor_rect_action(false, true, bounds, true, true),
+        cursor_rect_action(true, bounds, false, false),
+        Some((CursorRectKind::Custom, bounds)),
+    );
+    assert_eq!(
+        cursor_rect_action(false, bounds, true, true),
         Some((CursorRectKind::Invisible, bounds)),
     );
     assert_eq!(
-        cursor_rect_action(true, false, bounds, true, false),
+        cursor_rect_action(true, bounds, true, false),
         Some((CursorRectKind::Custom, rect(4.0, 0.0, 792.0, 596.0))),
     );
     assert_eq!(
-        cursor_rect_action(true, false, bounds, true, true),
+        cursor_rect_action(true, bounds, true, true),
         Some((CursorRectKind::Custom, rect(4.0, 4.0, 792.0, 592.0))),
     );
-    assert_eq!(cursor_rect_action(true, false, rect(0.0, 0.0, 8.0, 100.0), true, true), None);
+    assert_eq!(cursor_rect_action(true, rect(0.0, 0.0, 8.0, 100.0), true, true), None);
+    assert_eq!(cursor_rect_action(true, rect(0.0, 0.0, 8.0, 8.0), true, true), None);
 
     let titled_resizable = NSWindowStyleMask::Titled | NSWindowStyleMask::Resizable;
     assert_eq!(cursor_rect_inset_flags(titled_resizable), (true, false));

@@ -13,7 +13,7 @@ use std::slice;
 
 use rune_objc::app_kit::{
     NSApplication, NSBitmapImageRep, NSCursor, NSCursorFrameResizeDirections,
-    NSCursorFrameResizePosition, NSDeviceRGBColorSpace, NSImage,
+    NSCursorFrameResizePosition, NSDeviceRGBColorSpace, NSImage, NSView, NSWindow,
 };
 use rune_objc::core_graphics::{
     CGError, CGWarpMouseCursorPosition, associate_mouse_and_cursor,
@@ -23,11 +23,16 @@ use rune_objc::foundation::{NSDictionary, NSNumber};
 use rune_objc::foundation::{NSData, NSThread};
 #[cfg(feature = "apple-private-apis")]
 use rune_objc::{NSString, Sel};
-use rune_objc::{CGFloat, CGPoint, NSPoint, NSSize, Retained, class, msg_send, sel};
+use rune_objc::{
+    BOOL, CGFloat, CGPoint, NSInteger, NSPoint, NSRect, NSSize, Retained, class, from_objc_bool,
+    msg_send, sel,
+};
 
+use super::gestures::{CursorRectKind, cursor_rect_action, cursor_rect_inset_flags};
 #[cfg(feature = "apple-private-apis")]
 use super::objc::down_ref;
 use super::objc::{class_responds_to, retain_static_str};
+use super::view::RuneView;
 use super::window_delegate::RuneWindowDelegate;
 use crate::cursor::{Cursor, CursorIcon, CustomCursorSource};
 use crate::dpi::Position;
@@ -281,6 +286,201 @@ pub(crate) fn cursor_from_icon(icon: CursorIcon) -> Retained<NSCursor> {
     }
 }
 
+/// Returns whether `-[NSCursor set]` may be invoked immediately after invalidating `RuneView`'s
+/// cursor rects.
+///
+/// Requires a visible, non-miniaturized key window outside live resize with cursor rects enabled
+/// (preserving `disableCursorRects` custom image cursors), a finite, non-empty active cursor rect
+/// containing `view_pt` over `[rx, rx + rw) × [ry, ry + rh)` (so the 4 pt outer resize-edge inset
+/// stays excluded), the window being the frontmost window at the pointer (so overlapping non-key
+/// floating panels or always-on-top windows keep their cursor), and a root-view hit test resolving
+/// directly to `RuneView` (leaving native child subviews, titlebar buttons, and filtered-out
+/// overlay regions untouched).
+pub(crate) fn should_set_cursor_immediately(
+    is_key_window: bool,
+    in_live_resize: bool,
+    cursor_rects_enabled: bool,
+    view_pt: (f64, f64),
+    active_rect: Option<(f64, f64, f64, f64)>,
+    is_topmost_window: bool,
+    hit_is_self: bool,
+) -> bool {
+    if !is_key_window
+        || in_live_resize
+        || !cursor_rects_enabled
+        || !is_topmost_window
+        || !hit_is_self
+    {
+        return false;
+    }
+    let Some((rx, ry, rw, rh)) = active_rect else {
+        return false;
+    };
+    let (x, y) = view_pt;
+    if !(x.is_finite()
+        && y.is_finite()
+        && rx.is_finite()
+        && ry.is_finite()
+        && rw.is_finite()
+        && rh.is_finite())
+        || rw <= 0.0
+        || rh <= 0.0
+    {
+        return false;
+    }
+    x >= rx && x < rx + rw && y >= ry && y < ry + rh
+}
+
+fn view_cursor_rect_action(
+    view: &RuneView,
+    window: Option<&NSWindow>,
+    visible: bool,
+) -> Option<(CursorRectKind, NSRect)> {
+    let (inset_edges, inset_top) = if visible {
+        window.map_or((false, false), |w| cursor_rect_inset_flags(w.style_mask()))
+    } else {
+        (false, false)
+    };
+    cursor_rect_action(visible, view.bounds(), inset_edges, inset_top)
+}
+
+fn is_topmost_window_at_point(win: &NSWindow, win_pt: NSPoint) -> bool {
+    let win_num = win.window_number();
+    if win_num <= 0 {
+        return false;
+    }
+    let screen_pt = win.convert_point_to_screen(win_pt);
+    if !screen_pt.x.is_finite() || !screen_pt.y.is_finite() {
+        return false;
+    }
+    // SAFETY: Main-thread AppKit call; `windowNumberAtPoint:belowWindowWithWindowNumber:` returns
+    // `NSInteger` (matching `NSWindow.windowNumber`, or `<= 0` when no window covers `screen_pt`).
+    let top: NSInteger = unsafe {
+        msg_send![
+            class!(NSWindow),
+            windowNumberAtPoint: screen_pt,
+            belowWindowWithWindowNumber: 0isize
+        ]
+    };
+    top == win_num
+}
+
+fn root_hit_test_is_view(view: &RuneView, win_pt: NSPoint) -> bool {
+    let Some(mut root) = view.superview() else {
+        return false;
+    };
+    while let Some(parent) = root.superview() {
+        root = parent;
+    }
+    // SAFETY: `root` is the live root frame `NSView` (`superview == nil`) on the main thread, so
+    // `hitTest:` expects window coordinates (`win_pt`) and returns a nullable `+0` `NSView *`.
+    let hit: *mut NSView = unsafe { msg_send![&*root, hitTest: win_pt] };
+    ptr::eq(hit, view.as_ptr().cast::<NSView>())
+}
+
+fn apply_cursor_immediately(win: &NSWindow, view: &RuneView) {
+    let is_key_window = win.is_key_window() && win.is_visible() && !win.is_miniaturized();
+    if !is_key_window {
+        return;
+    }
+    let in_live_resize = win.in_live_resize();
+    if in_live_resize {
+        return;
+    }
+    // SAFETY: `win` is a live main-thread `NSWindow`; `areCursorRectsEnabled` returns `BOOL`.
+    let enabled: BOOL = unsafe { msg_send![win, areCursorRectsEnabled] };
+    let cursor_rects_enabled = from_objc_bool(enabled);
+    if !cursor_rects_enabled {
+        return;
+    }
+    let Some(host_win) = NSView::window(view) else {
+        return;
+    };
+    if !ptr::eq(host_win.as_objc_ptr(), win.as_objc_ptr()) {
+        return;
+    }
+    // Release the `cursor_state` borrow before querying AppKit or invoking `hitTest:` / `set`.
+    let (visible, cursor) = {
+        let state = view.ivars().cursor_state.borrow();
+        (state.visible, state.cursor.clone())
+    };
+    let active_rect = view_cursor_rect_action(view, Some(win), visible)
+        .map(|(_, r)| (r.origin.x, r.origin.y, r.size.width, r.size.height));
+    // SAFETY: `win` is a live `NSWindow` on the main thread responding to
+    // `mouseLocationOutsideOfEventStream`.
+    let win_pt: NSPoint = unsafe { msg_send![win, mouseLocationOutsideOfEventStream] };
+    let view_pt = view.convert_point_from_view(win_pt, None);
+    let pt = (view_pt.x, view_pt.y);
+    // Short-circuit before z-order query (`windowNumberAtPoint:`) and `hitTest:` (which can invoke
+    // `RuneView`'s hit-test filter).
+    if !should_set_cursor_immediately(
+        is_key_window,
+        in_live_resize,
+        cursor_rects_enabled,
+        pt,
+        active_rect,
+        true,
+        true,
+    ) {
+        return;
+    }
+    let is_topmost_window = is_topmost_window_at_point(win, win_pt);
+    if !is_topmost_window {
+        return;
+    }
+    let hit_is_self = root_hit_test_is_view(view, win_pt);
+    if should_set_cursor_immediately(
+        is_key_window,
+        in_live_resize,
+        cursor_rects_enabled,
+        pt,
+        active_rect,
+        is_topmost_window,
+        hit_is_self,
+    ) {
+        if visible {
+            cursor.set();
+        } else {
+            invisible_cursor().set();
+        }
+    }
+}
+
+fn refresh_cursor(win: &NSWindow, view: &RuneView) {
+    // SAFETY: Both `win` and `view` are live AppKit objects on the main thread.
+    unsafe {
+        let (): () = msg_send![win, invalidateCursorRectsForView: view.as_ptr()];
+    }
+    apply_cursor_immediately(win, view);
+}
+
+impl RuneView {
+    pub(crate) fn handle_reset_cursor_rects(&self) {
+        // Release the `cursor_state` borrow before invoking AppKit (`window` / `addCursorRect:`).
+        let (visible, cursor) = {
+            let state = self.ivars().cursor_state.borrow();
+            (state.visible, state.cursor.clone())
+        };
+        let window = NSView::window(self);
+        match view_cursor_rect_action(self, window.as_deref(), visible) {
+            None => {}
+            Some((CursorRectKind::Invisible, rect)) => {
+                let cursor = invisible_cursor();
+                // SAFETY: `self` and `cursor` are live main-thread AppKit objects.
+                unsafe {
+                    let (): () = msg_send![self, addCursorRect: rect, cursor: cursor.as_ptr()];
+                }
+            }
+            Some((CursorRectKind::Custom, rect)) => {
+                // SAFETY: `self` and `cursor` are live main-thread AppKit objects.
+                unsafe {
+                    let (): () = msg_send![self, addCursorRect: rect, cursor: cursor.as_ptr()];
+                }
+            }
+        }
+    }
+}
+
 impl RuneWindowDelegate {
     pub(crate) fn set_cursor(&self, cursor: Cursor) {
         let view = self.view();
@@ -293,20 +493,14 @@ impl RuneWindowDelegate {
         }
         view.set_cursor_icon(ns_cursor);
         let win = self.effective_window();
-        // SAFETY: Both `win` and `view` are live AppKit objects on the main thread.
-        unsafe {
-            let (): () = msg_send![&*win, invalidateCursorRectsForView: view.as_ptr()];
-        }
+        refresh_cursor(&win, &view);
     }
 
     pub(crate) fn set_cursor_visible(&self, visible: bool) {
         let view = self.view();
         if view.set_cursor_visible(visible) {
             let win = self.effective_window();
-            // SAFETY: Both `win` and `view` are live AppKit objects on the main thread.
-            unsafe {
-                let (): () = msg_send![&*win, invalidateCursorRectsForView: view.as_ptr()];
-            }
+            refresh_cursor(&win, &view);
         }
     }
 
