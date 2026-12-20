@@ -14,6 +14,11 @@ public final class RuneViewController: UIViewController {
     /// Handle for waking, pausing, resuming, or updating keyboard insets from Swift.
     public let handle: RuneViewHandle
 
+    /// Controlled by `RuneHostView` to reflect SwiftUI's `scenePhase != .background` state so
+    /// `viewWillAppear(_:)` does not resume rendering if the controller is mounted while
+    /// backgrounded. Standalone UIKit hosts leave this `true`.
+    internal var isSceneActive: Bool = true
+
     private let factory: ViewFactory
     private var systemChrome = RuneIosSystemChrome(
         orientation_mask: 0,
@@ -72,7 +77,9 @@ public final class RuneViewController: UIViewController {
 
     public override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        handle.resume()
+        if isSceneActive {
+            handle.resume()
+        }
     }
 
     public override func viewDidDisappear(_ animated: Bool) {

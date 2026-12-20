@@ -3,12 +3,15 @@ import Foundation
 import SwiftUI
 import UIKit
 
-/// SwiftUI view embedding a `CAMetalLayer`-backed `RuneView` created by an app-supplied Rust C
-/// factory (such as `ios_hello_create_view`).
+/// SwiftUI view embedding a `RuneViewController` (hosting a `CAMetalLayer`-backed `RuneView`
+/// created by an app-supplied Rust C factory such as `ios_hello_create_view`).
 ///
-/// Automatically pauses rendering when `scenePhase` moves to `.background` and resumes on `.active`.
-/// The underlying `RuneView` observes UIKit software-keyboard notifications directly to animate
-/// `Cx::keyboard_inset()`.
+/// Hosting `RuneViewController` via `UIViewControllerRepresentable` keeps UIKit memory-warning
+/// forwarding and per-screen system-chrome updates (`supportedInterfaceOrientations`, status bar,
+/// home indicator, deferred system-gesture edges) wired up. Rendering pauses when `scenePhase`
+/// transitions to `.background` and resumes when returning to the foreground, deduplicated across
+/// SwiftUI view updates. The underlying `RuneView` observes UIKit software-keyboard notifications
+/// directly to animate `Cx::keyboard_inset()`.
 public struct RuneHostView: View {
     public typealias ViewFactory = () -> UnsafeMutableRawPointer?
 
@@ -23,7 +26,7 @@ public struct RuneHostView: View {
     }
 
     public var body: some View {
-        RuneViewRepresentable(
+        RuneViewControllerRepresentable(
             factory: factory,
             handle: handle,
             isActive: scenePhase != .background
@@ -31,13 +34,14 @@ public struct RuneHostView: View {
     }
 }
 
-private struct RuneViewRepresentable: UIViewRepresentable {
+private struct RuneViewControllerRepresentable: UIViewControllerRepresentable {
     let factory: RuneHostView.ViewFactory
     let handle: RuneViewHandle
     let isActive: Bool
 
     final class Coordinator {
         let handle: RuneViewHandle
+        var activeState = RuneHostActiveStateTracker()
 
         init(handle: RuneViewHandle) {
             self.handle = handle
@@ -48,29 +52,35 @@ private struct RuneViewRepresentable: UIViewRepresentable {
         Coordinator(handle: handle)
     }
 
-    func makeUIView(context: Context) -> UIView {
-        guard let raw = factory() else {
-            assertionFailure("RuneHostView factory returned nil")
-            return UIView()
+    func makeUIViewController(context: Context) -> RuneViewController {
+        let controller = RuneViewController(factory: factory, handle: context.coordinator.handle)
+        controller.isSceneActive = isActive
+        controller.loadViewIfNeeded()
+        if context.coordinator.activeState.mount(isActive: isActive) == .some(.pause) {
+            controller.handle.pause()
         }
-        let runeView = Unmanaged<UIView>.fromOpaque(raw).takeRetainedValue()
-        handle.attach(runeView)
-        if !isActive {
-            handle.pause()
-        }
-        return runeView
+        return controller
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {
-        if isActive {
-            handle.resume()
-        } else {
-            handle.pause()
+    func updateUIViewController(_ uiViewController: RuneViewController, context: Context) {
+        uiViewController.isSceneActive = isActive
+        switch context.coordinator.activeState.update(isActive: isActive) {
+        case .some(.resume):
+            uiViewController.handle.resume()
+        case .some(.pause):
+            uiViewController.handle.pause()
+        case .none:
+            break
         }
     }
 
-    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
-        coordinator.handle.pause()
+    static func dismantleUIViewController(
+        _ uiViewController: RuneViewController,
+        coordinator: Coordinator
+    ) {
+        if coordinator.activeState.dismantle() == .some(.pause) {
+            coordinator.handle.pause()
+        }
         coordinator.handle.detach()
     }
 }

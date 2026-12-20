@@ -141,7 +141,7 @@ void *my_app_create_view(void);
 
 ### 3. Embed in SwiftUI (`RuneHostView`)
 
-`RuneHostView` automatically observes `scenePhase` (pausing Metal rendering in `.background` and resuming on `.active`); the hosted `RuneView` observes UIKit keyboard frame notifications directly to animate `Cx::keyboard_inset()`:
+`RuneHostView` hosts `RuneViewController` via `UIViewControllerRepresentable` (preserving UIKit memory-warning forwarding and per-screen system-chrome updates) and deduplicates `scenePhase` transitions (pausing Metal rendering when moving to `.background` and resuming on return to the foreground); the hosted `RuneView` observes UIKit keyboard frame notifications directly to animate `Cx::keyboard_inset()`:
 
 ```swift
 import RuneView
