@@ -78,11 +78,16 @@ impl Queue {
         );
     }
 
+    #[inline]
     pub fn submit<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex {
+        self.submit_dyn(&mut command_buffers.into_iter())
+    }
+
+    #[inline(never)]
+    fn submit_dyn(&self, iter: &mut dyn Iterator<Item = CommandBuffer>) -> SubmissionIndex {
         const MAPPED_ERR: &str =
             "Queue::submit: command buffer references a mapped or pending-map buffer";
 
-        let mut iter = command_buffers.into_iter();
         let Some(mut first) = iter.next() else {
             return SubmissionIndex::new(0);
         };

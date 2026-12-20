@@ -95,8 +95,11 @@ impl Queue {
         }
     }
 
-    pub fn submit<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex {
-        let cbs: Vec<_> = command_buffers.into_iter().filter_map(|cb| cb.raw).collect();
+    #[inline]
+    pub fn submit<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex { self.submit_dyn(&mut command_buffers.into_iter()) }
+    #[inline(never)]
+    fn submit_dyn(&self, iter: &mut dyn Iterator<Item = CommandBuffer>) -> SubmissionIndex {
+        let cbs: Vec<_> = iter.filter_map(|cb| cb.raw).collect();
         // P0-2: ONLY attach swapchain acquire sync when the submitted command buffers actually
         // touch that exact swapchain `VkImage` — intervening uploads or other windows' submits
         // never steal an acquired frame. Peek without removing so failed submits (such as mapped

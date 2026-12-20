@@ -511,11 +511,17 @@ impl NoopQueue {
         texture.texture.write_texels(texture.mip_level, texture.origin, data, data_layout, size);
     }
 
+    #[inline]
     pub fn submit<I: IntoIterator<Item = NoopCommandBuffer>>(
         &self,
         command_buffers: I,
     ) -> SubmissionIndex {
-        let batch: Vec<NoopCommandBuffer> = command_buffers.into_iter().collect();
+        self.submit_dyn(&mut command_buffers.into_iter())
+    }
+
+    #[inline(never)]
+    fn submit_dyn(&self, iter: &mut dyn Iterator<Item = NoopCommandBuffer>) -> SubmissionIndex {
+        let batch: Vec<NoopCommandBuffer> = iter.collect();
         if batch.is_empty() {
             return SubmissionIndex::new(self.inner.last_submission.load(Ordering::Acquire));
         }
