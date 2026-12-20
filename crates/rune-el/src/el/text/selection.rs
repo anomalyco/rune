@@ -264,7 +264,9 @@ impl El {
     ///   [`Runtime::step_selection_copy`](crate::Runtime::step_selection_copy)) still collect
     ///   unmounted rows.
     pub fn virtual_selection_skip_eager(mut self, skip: bool) -> Self {
-        self.cold_mut().virtual_selection_skip_eager = skip;
+        if self.cold.virtual_selection_skip_eager != skip {
+            self.cold_mut().virtual_selection_skip_eager = skip;
+        }
         self
     }
     /// Hears the [`El::selectable`] text selection change inside this element: when one starts
@@ -317,7 +319,12 @@ impl El {
     /// # ;
     /// ```
     pub fn copy_breaks(mut self, before: u8, after: u8) -> Self {
-        if let Some(t) = &mut self.text { t.cold.copy_breaks = [before, after]; }
+        let next = [before, after];
+        if self.text.as_deref().is_some_and(|t| t.cold.copy_breaks != next)
+            && let Some(t) = &mut self.text
+        {
+            t.cold.copy_breaks = next;
+        }
         self
     }
     /// Text copying puts before this [`El::selectable`] text when a selection takes it from its
@@ -344,7 +351,11 @@ impl El {
             i.selection = color;
             i.selection_inked = true;
         }
-        if let Some(t) = &mut self.text { t.cold.selection = color; }
+        if self.text.as_deref().is_some_and(|t| t.cold.selection != color)
+            && let Some(t) = &mut self.text
+        {
+            t.cold.selection = color;
+        }
         self
     }
 }
