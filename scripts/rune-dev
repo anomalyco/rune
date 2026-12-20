@@ -1024,8 +1024,7 @@ def relay(argv):
     global EXTERNAL
     opts = parse(argv)
     host = opts.build_host
-    if opts.manifest_path:
-        EXTERNAL = external_layout(opts.manifest_path)
+    EXTERNAL = external_layout(opts.manifest_path) if opts.manifest_path else None
     key = str(ROOT) if not EXTERNAL else f"{ROOT}\0{EXTERNAL.base}\0{EXTERNAL.crate}"
     tag = hashlib.sha256(key.encode()).hexdigest()[:12]
     remote = os.environ.get("RUNE_DEV_REMOTE", f"scratch/rune-dev-{tag}")
@@ -1182,6 +1181,12 @@ def cache_dir():
     return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "rune-dev"
 
 
+def mirror_dir(crate, external=None):
+    """Outside any checkout: Cargo would take an enclosing [workspace] for the app's."""
+    key = f"{ROOT}\0{external.base}\0{crate}" if external else f"{ROOT}\0{crate}"
+    return cache_dir() / hashlib.sha256(key.encode()).hexdigest()[:12]
+
+
 def build_env(opts):
     """Cargo's environment for the guard and app builds.
 
@@ -1212,6 +1217,7 @@ def run(args, handoff=None):
     guard_root = ROOT / "tools/rune-dev-guard"
     subprocess.run(["cargo", "build", "--manifest-path", str(guard_root / "Cargo.toml")], env=env, check=True)
     guard = Path(env.get("CARGO_TARGET_DIR", str(guard_root / "target"))) / "debug/rune-dev-guard"
+    EXTERNAL = None
     if opts.example:
         mirror = ROOT / "target/rune-dev" / opts.example
         allowed = EXAMPLES[opts.example].__contains__
@@ -1224,8 +1230,7 @@ def run(args, handoff=None):
         else:
             EXTERNAL = external_layout(opts.manifest_path)
             crate = EXTERNAL.crate
-        # Outside any checkout: Cargo would take an enclosing [workspace] for the app's.
-        mirror = cache_dir() / hashlib.sha256(f"{ROOT}\0{crate}".encode()).hexdigest()[:12]
+        mirror = mirror_dir(crate, EXTERNAL)
         name, has_profile = crate_settings(source(crate), source("external"))
         package = opts.package or name
         if package == name:

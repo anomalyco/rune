@@ -448,6 +448,79 @@ class ExternalTests(unittest.TestCase):
                                      ("**", ".", True), ("*", ".", False), ("**/**", ".", True)]:
             self.assertEqual(dev.glob_regex(glob).match(dev.posix_str(path)) is not None, expected, (glob, path))
 
+    def test_independent_external_apps_use_distinct_mirrors_and_staged_key_stays_stable(self):
+        self.write("alpha/Cargo.toml", '[package]\nname = "alpha"\nversion = "0.1.0"\n[features]\nhot = []\n')
+        self.write("alpha/src/main.rs", "fn main() {} // alpha\n")
+        self.write("alpha/src/only_alpha.rs", "pub const ALPHA: u32 = 1;\n")
+        self.write("beta/Cargo.toml", '[package]\nname = "beta"\nversion = "0.1.0"\n[features]\nhot = []\n')
+        self.write("beta/src/main.rs", "fn main() {} // beta\n")
+        for ws in ("ws1", "ws2"):
+            self.write(f"{ws}/Cargo.toml", '[workspace]\nmembers = ["app"]\n')
+            self.write(f"{ws}/app/Cargo.toml", f'[package]\nname = "{ws}-app"\nversion = "0.1.0"\n[features]\nhot = []\n')
+            self.write(f"{ws}/app/src/main.rs", f"fn main() {{}} // {ws}\n")
+
+        dx = self.root / "fake-dx"
+        dx.write_text("#!/bin/sh\nexit 0\n")
+        dx.chmod(0o755)
+        cache = self.root / "cache"
+        launched = []
+
+        real_run = dev.subprocess.run
+        real_popen = dev.subprocess.Popen
+
+        def fake_run(cmd, *args, **kwargs):
+            if cmd and cmd[0] == "cargo":
+                return Mock(returncode=0)
+            return real_run(cmd, *args, **kwargs)
+
+        def fake_popen(command, *args, **kwargs):
+            if command and str(command[0]) == str(dx):
+                launched.append(Path(kwargs["cwd"]))
+                proc = Mock(returncode=0)
+                proc.poll.return_value = 0
+                return proc
+            return real_popen(command, *args, **kwargs)
+
+        def run_local(manifest, port):
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": str(cache), "RUNE_DX": str(dx)}, clear=False), \
+                 patch.object(dev.subprocess, "run", side_effect=fake_run), \
+                 patch.object(dev.subprocess, "Popen", side_effect=fake_popen):
+                code = dev.run(["--local", "--manifest-path", str(manifest), "--patch", "src/main.rs", "--port", str(port)])
+            self.assertEqual(code, 0)
+            return launched[-1]
+
+        self.addCleanup(setattr, dev, "EXTERNAL", None)
+
+        alpha_dir = run_local(self.root / "alpha/Cargo.toml", 18744)
+        beta_dir = run_local(self.root / "beta/Cargo.toml", 18745)
+        self.assertNotEqual(alpha_dir, beta_dir)
+        self.assertEqual((alpha_dir / "src/main.rs").read_text(), "fn main() {} // alpha\n")
+        self.assertEqual((alpha_dir / "src/only_alpha.rs").read_text(), "pub const ALPHA: u32 = 1;\n")
+        self.assertEqual((beta_dir / "src/main.rs").read_text(), "fn main() {} // beta\n")
+
+        # Restarting alpha on another port reuses its mirror and keeps beta intact.
+        alpha_again = run_local(self.root / "alpha/Cargo.toml", 18746)
+        self.assertEqual(alpha_again, alpha_dir)
+        self.assertEqual((beta_dir / "src/main.rs").read_text(), "fn main() {} // beta\n")
+
+        # Separate workspaces whose app crates share the same relative key ("external/app") stay isolated.
+        ws1_dir = run_local(self.root / "ws1/app/Cargo.toml", 18747)
+        ws2_dir = run_local(self.root / "ws2/app/Cargo.toml", 18748)
+        self.assertNotEqual(ws1_dir, ws2_dir)
+        self.assertEqual((ws1_dir / "src/main.rs").read_text(), "fn main() {} // ws1\n")
+        self.assertEqual((ws2_dir / "src/main.rs").read_text(), "fn main() {} // ws2\n")
+
+        # A relay-staged checkout (EXTERNAL is None) preserves the legacy ROOT+crate mirror key.
+        staged_root = self.root / "staged"
+        self.write("staged/.rune-dev-files.json", json.dumps(["external/Cargo.toml", "external/src/main.rs"]))
+        self.write("staged/external/Cargo.toml", '[package]\nname = "staged"\nversion = "0.1.0"\n[features]\nhot = []\n')
+        self.write("staged/external/src/main.rs", "fn main() {} // staged\n")
+        with patch.object(dev, "ROOT", staged_root):
+            staged_dir = run_local(Path("external/Cargo.toml"), 18749)
+        expected_hash = dev.hashlib.sha256(f"{staged_root}\0external".encode()).hexdigest()[:12]
+        self.assertEqual(staged_dir, cache / "rune-dev" / expected_hash / "external")
+        self.assertEqual((staged_dir / "src/main.rs").read_text(), "fn main() {} // staged\n")
+
 
 def ws_frame(opcode, payload, fin=True):
     return dev.frame(opcode, payload, fin)
