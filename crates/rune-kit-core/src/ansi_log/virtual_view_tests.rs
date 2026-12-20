@@ -707,7 +707,7 @@ fn prefix_bootstrap_wheel_jump_and_eviction_anchor_parity() {
     use std::fmt::Write as _;
 
     const CAP: usize = 6_400;
-    const LIST_PATH: &str = "vlog/scroll/rows";
+    const LIST_PATH: &str = "#0/vlog/scroll/rows";
     const SCROLL_PATH: &str = "vlog/scroll";
 
     fn append_lines(log: &mut AnsiLog, range: std::ops::Range<usize>) {
