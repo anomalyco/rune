@@ -3,7 +3,6 @@
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
 
 use crate::platform::layer_shell_machine::connection;
 use crate::runtime::Waker;
@@ -75,11 +74,12 @@ impl Watch {
                         let before = *count.lock().unwrap_or_else(|e| e.into_inner());
                         if stopped.load(Ordering::Acquire) { break; }
                         wake();
-                        turned.wait_timeout_while(
-                            count.lock().unwrap_or_else(|e| e.into_inner()),
-                            Duration::from_millis(100),
-                            |n| *n == before && !stopped.load(Ordering::Acquire),
-                        ).ok();
+                        let guard = count.lock().unwrap_or_else(|e| e.into_inner());
+                        drop(
+                            turned
+                                .wait_while(guard, |n| *n == before && !stopped.load(Ordering::Acquire))
+                                .unwrap_or_else(|e| e.into_inner()),
+                        );
                     }
                 }
             }
@@ -124,3 +124,7 @@ impl Drop for Watch {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "watch_tests.rs"]
+mod tests;
