@@ -286,10 +286,13 @@ fn arm_window_part_damage(
             let spatial_active = !rt.spatial_nodes().is_empty();
             let spatial_hints = rt.damage_hints();
             #[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
+            let spatial_loop_ok = looped
+                .is_none_or(|_| rt.paint.spatial.is_chunks_valid_for(rt.instances_digest_key()));
+            #[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
             let spatial_hints_usable = had_spatial_nodes
                 && spatial_active
                 && renderer.has_active_spatial_nodes()
-                && looped.is_none()
+                && spatial_loop_ok
                 && !compositor_active
                 && rt.surfaces.is_empty()
                 && dirty_images.is_none()
@@ -427,6 +430,7 @@ fn arm_window_part_damage(
                 );
                 renderer.set_damage_copy_target(copy_target);
                 let loop_ok = !suppressed_unfocused
+                    && !spatial_hints_usable
                     && looped.is_none_or(|p| {
                         match l.damage.can_patch_loop(
                             renderer.last_instances(),
@@ -502,7 +506,7 @@ fn arm_window_part_damage(
                             allow_scroll,
                             scrolling,
                             most_pct,
-                            spatial_hints.filter(|_| spatial_active && looped.is_none()),
+                            spatial_hints.filter(|_| spatial_active && spatial_loop_ok),
                         )
                     };
                     #[cfg(not(any(feature = "partial-damage", test, feature = "test-hooks")))]
@@ -667,8 +671,8 @@ fn arm_window_part_damage(
 }
 
 /// Prepares default UI uploads through persistent GPU chunk slices when `rt` produced an eligible
-/// spatial chunk stream (no layers, effects, backdrop blurs, native surfaces, or post-build
-/// in-place patches), falling back to flat `prepare_ui` otherwise.
+/// spatial chunk stream (no layers, effects, backdrop blurs, native surfaces, or unstamped
+/// post-build in-place patches), falling back to flat `prepare_ui` otherwise.
 #[inline]
 fn prepare_ui_or_chunks(
     renderer: &mut crate::render::Renderer,

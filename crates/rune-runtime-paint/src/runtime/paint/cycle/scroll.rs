@@ -115,7 +115,7 @@ impl ScrollSlot {
 }
 
 #[doc(hidden)] pub struct ScrollStep {
-    slot_idx: usize,
+    pub(super) slot_idx: usize,
     next_offset: f64,
     next_mode: scroll_mode::ScrollMode,
     next_x: AxisScroll,

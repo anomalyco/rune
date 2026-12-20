@@ -65,12 +65,13 @@ impl FrameDamageHints {
     #[inline] #[allow(clippy::too_many_arguments)] const fn new(dirty: [[u32; 4]; MAX_HINT_RECTS], dirty_len: u8, scroll_blit: Option<SpatialScrollBlitHint>, full_reason: Option<&'static str>, size: (u32, u32), prev_generation: u64, generation: u64, stamp: DamageHintsStamp) -> Self { Self { dirty, dirty_len, scroll_blit, full_reason, size, prev_generation, generation, stamp } }
     #[inline] #[doc(hidden)] pub const fn full(prev: u64, frame: u64, size: (u32, u32), stamp: DamageHintsStamp, why: &'static str) -> Self { Self::new([[0; 4]; MAX_HINT_RECTS], 0, None, Some(why), size, prev, frame, stamp) }
     #[inline] #[doc(hidden)] pub const fn empty(prev: u64, frame: u64, size: (u32, u32), stamp: DamageHintsStamp) -> Self { Self::new([[0; 4]; MAX_HINT_RECTS], 0, None, None, size, prev, frame, stamp) }
+    #[inline] #[doc(hidden)] pub const fn from_rects(rects: &HintRects, prev: u64, frame: u64, size: (u32, u32), stamp: DamageHintsStamp) -> Self { Self::new(rects.items, rects.len, None, None, size, prev, frame, stamp) }
     #[inline] #[doc(hidden)] pub fn dirty_rects(&self) -> &[[u32; 4]] { &self.dirty[..usize::from(self.dirty_len)] }
     #[inline] #[doc(hidden)] pub const fn is_empty(&self) -> bool { self.full_reason.is_none() && self.scroll_blit.is_none() && self.dirty_len == 0 }
 }
 
 #[derive(Clone, Copy, Default)]
-struct HintRects { items: [[u32; 4]; MAX_HINT_RECTS], len: u8 }
+#[doc(hidden)] pub struct HintRects { items: [[u32; 4]; MAX_HINT_RECTS], len: u8 }
 
 impl HintRects {
     #[inline] fn push(&mut self, mut r: [u32; 4]) -> bool {
@@ -254,7 +255,7 @@ fn try_build_scroll_blit(
     (rects.total_area() < area_u32(dst_rect)).then_some((hint, rects))
 }
 
-fn push_world(rects: &mut HintRects, local: [i32; 4], node: &SpatialNode, size: (u32, u32)) -> Result<(), &'static str> {
+#[doc(hidden)] pub fn push_world(rects: &mut HintRects, local: [i32; 4], node: &SpatialNode, size: (u32, u32)) -> Result<(), &'static str> {
     let r = try_chunk_world_rect(local, node, size).ok_or("unbounded")?;
     rects.push_opt(r).then_some(()).ok_or("overflow")
 }
