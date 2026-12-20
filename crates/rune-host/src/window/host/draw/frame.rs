@@ -425,6 +425,7 @@ impl FrameHost for WindowFrame<'_> {
         if resolved.pre_polled {
             self.host.clipboard.flush_core(self.host.app.rt_mut());
         }
+        let (window_frame_pending, frame_moving) = (self.host.frame_move_pending(), self.host.frame_move_moving());
         let app_wake_pending = resolved.app_wake_pending;
         self.state.frame_decision = resolved.decision;
         if resolved.has_active_retained
@@ -436,7 +437,7 @@ impl FrameHost for WindowFrame<'_> {
                 wheel_only,
                 other_input,
                 resolved.runtime_pose,
-                loop_gate.live_resize || loop_gate.frame_moving,
+                loop_gate.live_resize || frame_moving,
                 compositor_draws_own || !srgb_matches,
             );
         }

@@ -125,6 +125,8 @@ struct FakeOpacityHost {
     quiet_will_draw: u32,
     last_pacing: Option<super::super::draw::quiet::UnchangedPacing>,
     mutate_in_quiet: bool,
+    pre_poll_pair: bool,
+    live_resize_surface_matches: bool,
     post_step_opacity: Option<crate::window::opacity::OpacityRequest>,
     post_step_frame: Option<crate::window::frame::FrameRequest>,
 }
@@ -153,6 +155,8 @@ impl FakeOpacityHost {
             quiet_will_draw: 0,
             last_pacing: None,
             mutate_in_quiet: false,
+            pre_poll_pair: false,
+            live_resize_surface_matches: true,
             post_step_opacity: None,
             post_step_frame: None,
         }
@@ -197,10 +201,24 @@ impl crate::frame::host_step::FrameHost for FakeOpacityHost {
             ..LoopGate::default()
         };
         let decision = decide_frame_path(loop_gate, PoseGate { touch: TouchKind::Untouched, ..PoseGate::default() });
+        if std::mem::take(&mut self.pre_poll_pair) {
+            self.rt.core_mut().host.window_frame = Some(crate::window::frame::FrameRequest {
+                size: Some((320.0, 220.0)),
+                ..Default::default()
+            });
+            self.rt.core_mut().host.window_opacity = Some(crate::window::opacity::OpacityRequest::new(
+                0.3,
+                Some(rune_motion::Spring::new(0.2, 0.0)),
+            ));
+        }
+        let (window_frame_pending, frame_moving) = (
+            super::frame_move_pending_core(self.rt.core()),
+            super::frame_move_moving_core(&self.frame_move),
+        );
         let opacity_active = self.opacity.is_animating()
             || super::opacity_pending_core(self.rt.core(), &self.opacity);
         let host_ready = !self.hidden
-            && !self.live_resize
+            && (!self.live_resize || self.live_resize_surface_matches)
             && Presented::has_shown(&self.presented)
             && !window_frame_pending
             && !frame_moving
@@ -268,7 +286,11 @@ impl crate::frame::host_step::FrameHost for FakeOpacityHost {
     }
 
     fn on_unchanged(&mut self, info: &crate::frame::host_step::StepInfo) {
-        let moving = super::motion_moving(&self.frame_move, &self.opacity);
+        let moving = super::window_motion_keeps_pacing(
+            self.hidden,
+            super::motion_moving(&self.frame_move, &self.opacity),
+            super::opacity_pending_core(self.rt.core(), &self.opacity),
+        );
         let (action, _) = super::super::draw::quiet::settle_unchanged_core(
             &mut self.presented,
             &mut self.idle,
@@ -344,7 +366,12 @@ impl crate::frame::host_step::FrameHost for FakeOpacityHost {
     }
 
     fn settle(&mut self, _submitted: crate::time::Instant, info: &crate::frame::host_step::StepInfo) {
-        let moving = info.animating || super::motion_moving(&self.frame_move, &self.opacity);
+        let moving = info.animating
+            || super::window_motion_keeps_pacing(
+                self.hidden,
+                super::motion_moving(&self.frame_move, &self.opacity),
+                super::opacity_pending_core(self.rt.core(), &self.opacity),
+            );
         self.idle = crate::window::surface::Presented::settle_with_policy(
             &mut self.presented,
             self.rt.core(),
@@ -691,4 +718,104 @@ fn quiet_changed_steps_opacity_once_and_post_step_latch_handles_pairing_and_time
     assert!(host.rt.core().host.window_frame.is_some());
     assert!(host.rt.core().host.window_opacity.is_some());
     assert_eq!((host.acquires, host.presents), (3, 3));
+}
+
+#[test]
+fn live_resize_pending_opacity_keeps_pacing_and_applies_on_end() {
+    use std::sync::Arc;
+    use super::super::draw::quiet::UnchangedPacing;
+    use crate::frame::host_step::Outcome;
+    use crate::live::{Bound, Live, Property, Wake};
+    use rune_motion::Spring;
+
+    // Hidden windows never keep pacing alive solely for pending opacity.
+    assert!(!super::window_motion_keeps_pacing(true, false, true));
+    assert!(super::window_motion_keeps_pacing(true, true, false));
+    assert!(super::window_motion_keeps_pacing(false, false, true));
+    assert!(!super::window_motion_keeps_pacing(false, false, false));
+
+    let mut host = FakeOpacityHost::new(crate::time::now());
+    assert_eq!(host.run_at(0.0), Outcome::Presented);
+
+    let live = Live::new(1.0_f32);
+    let wake = Wake::new(Arc::new(|| {}));
+    wake.visible(true);
+    let spring = Spring::new(0.2, 0.0);
+    host.opacity.bind(Bound::new(live.smooth(spring).rest(spring), Property::Opacity), 0.0, false, true, Some(wake));
+    let _ = host.opacity.take_native_dirty();
+    host.seam.calls.clear();
+
+    // During matching-surface live resize, `Live::snap` is deferred, does not acquire, and keeps pacing active.
+    host.live_resize = true;
+    assert!(live.snap(0.25));
+    assert!(host.opacity.take_wake());
+    assert_eq!(host.run_at(1.0 / 60.0), Outcome::Unchanged);
+    assert_eq!((host.acquires, host.presents), (1, 1));
+    assert_eq!(host.opacity.current(), 1.0);
+    assert!(host.opacity.has_pending_live());
+    assert_eq!(host.last_pacing, Some(UnchangedPacing::KeepActive { request_immediate_redraw: false }));
+
+    // Once live resize ends, the pending snap applies cleanly on `Gate::QuietTimer` and settles.
+    host.live_resize = false;
+    assert_eq!(host.run_at(2.0 / 60.0), Outcome::Unchanged);
+    assert_eq!((host.acquires, host.presents), (1, 1));
+    assert_eq!(host.opacity.current(), 0.25);
+    assert!(!host.opacity.has_pending_live());
+    assert_eq!(host.seam.calls, vec![Call::Alpha(0.25, false)]);
+    assert_eq!(host.last_pacing, Some(UnchangedPacing::CoastToIdle));
+}
+
+#[test]
+fn drawable_promotion_ignores_opacity_monotonic_step_clamps_and_prepoll_pair_draws() {
+    use super::super::draw::settle::frame_promotes_drawables_for_geometry;
+    use crate::frame::host_step::Outcome;
+    use crate::window::frame::FrameRequest;
+    use crate::window::opacity::{OpacityRequest, WindowOpacity};
+    use crate::window::surface::Presented;
+    use rune_motion::Spring;
+
+    let spring = Spring::new(0.25, 0.0);
+
+    // 1. Drawable promotion ignores both pending `window_opacity` and animating opacity.
+    let mut rt = sample_runtime(crate::time::now());
+    rt.frame(0.0);
+    rt.core_mut().host.window_opacity = Some(OpacityRequest::new(0.2, Some(spring)));
+    assert!(!Presented::runtime_idle(rt.core(), false, None), "pacing idle must still see pending opacity");
+    assert!(!frame_promotes_drawables_for_geometry(rt.core_mut(), false, false, false, None));
+    assert!(rt.core().host.window_opacity.is_some(), "window_opacity must be restored for post-frame latch");
+
+    rt.core_mut().host.window_opacity = None;
+    let mut op = WindowOpacity::new();
+    op.set(OpacityRequest::new(0.0, Some(spring)), 0.0, false, true);
+    assert!(op.is_animating());
+    assert!(!frame_promotes_drawables_for_geometry(rt.core_mut(), false, false, false, None));
+    assert!(frame_promotes_drawables_for_geometry(rt.core_mut(), true, false, true, None));
+    assert!(frame_promotes_drawables_for_geometry(rt.core_mut(), false, true, false, None));
+    rt.core_mut().host.window_frame = Some(FrameRequest { size: Some((320.0, 220.0)), ..Default::default() });
+    assert!(frame_promotes_drawables_for_geometry(rt.core_mut(), false, false, false, None));
+
+    // 2. `step_opacity_core` never samples backward when an immediate redraw follows a future target.
+    rt.core_mut().host.window_frame = None;
+    assert!(super::step_opacity_core(rt.core_mut(), &mut op, 0.08, true));
+    let at_08 = op.current();
+    assert!(at_08 < 1.0 && at_08 > 0.0);
+    assert!(!super::step_opacity_core(rt.core_mut(), &mut op, 0.02, true));
+    assert_eq!(op.current().to_bits(), at_08.to_bits());
+    assert!(super::step_opacity_core(rt.core_mut(), &mut op, 0.12, true));
+    let at_12 = op.current();
+    assert!(at_12 < at_08);
+    assert_eq!(op.clamp_step_time(f64::NAN), 0.12);
+    // Mid-flight retarget with a backward timestamp stays continuous at the 0.12 sample.
+    rt.core_mut().host.window_opacity = Some(OpacityRequest::new(0.9, Some(spring)));
+    let _ = super::step_opacity_core(rt.core_mut(), &mut op, 0.05, true);
+    assert!((op.current() - at_12).abs() < 1e-6);
+
+    // 3. Paired `window_frame` + `window_opacity` queued during pre-poll routes to `Gate::Draw`.
+    let mut host = FakeOpacityHost::new(crate::time::now());
+    assert_eq!(host.run_at(0.0), Outcome::Presented);
+    host.pre_poll_pair = true;
+    assert_eq!(host.run_at(1.0 / 60.0), Outcome::Presented);
+    assert_eq!(host.quiet_will_draw, 0, "paired pre-poll requests must select Gate::Draw directly");
+    assert_eq!((host.acquires, host.presents), (2, 2));
+    assert!(host.rt.core().host.window_frame.is_some());
 }

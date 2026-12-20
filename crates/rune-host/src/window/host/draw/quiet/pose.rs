@@ -146,6 +146,9 @@ thread_local! {
         let needs_full = app.driver(|rt, drv| rt.pre_poll_for_pose(drv));
         pre_polled = true;
         pre_poll_needs_full = needs_full;
+        if app.rt().host.window_frame.is_some() {
+            loop_gate.window_frame_pending = true;
+        }
         if !needs_full && !app.has_updates() && !app_woken.is_pending() {
             loop_gate.app_wake_pending = false;
         } else if can_drain_app_wake {

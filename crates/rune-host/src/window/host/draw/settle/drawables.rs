@@ -56,6 +56,26 @@ impl WindowFrame<'_> {
     true
 }
 
+/// Evaluates [`frame_promotes_drawables`] using geometry-only idle state, ignoring whole-window
+/// `window_opacity` so fades never promote macOS drawables (`Two -> Three`) while `Host::idle`
+/// stays on combined motion to keep pacing active.
+#[inline]
+#[doc(hidden)] pub fn frame_promotes_drawables_for_geometry(
+    rt: &mut RuntimeCore,
+    geometry_moving: bool,
+    trace_frames: bool,
+    external_moving: bool,
+    next_tick: Option<Instant>,
+) -> bool {
+    let saved_opacity = rt.host.window_opacity.take();
+    let drawable_idle = Presented::runtime_idle(rt, geometry_moving, next_tick);
+    let active = frame_promotes_drawables(rt, drawable_idle, trace_frames, external_moving, next_tick);
+    if saved_opacity.is_some() {
+        rt.host.window_opacity = saved_opacity;
+    }
+    active
+}
+
 /// Demote only on actual idle/unseen rest (`GiveBackUnused`/`GiveBackAll`), never on active memory warnings.
 #[inline]
 #[doc(hidden)] pub const fn can_demote_on_rest(rest: crate::window::Rest, memory_warning: bool) -> bool {

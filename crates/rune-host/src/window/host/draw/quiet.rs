@@ -465,7 +465,8 @@ impl WindowFrame<'_> {
         self.host.sync_wayland_drop();
         let now = self.state.now.unwrap_or_else(crate::time::now);
         let pacing_code = self.host.frame_reports.wanted().then(|| self.current_pacing_code());
-        let (window_moving, composed, trace_frames) = (self.host.window_motion_moving(), self.host.app.compositor_draws_own(), self.host.has_trace_frames());
+        let window_moving = super::super::opacity::window_motion_keeps_pacing(self.state.hidden, self.host.window_motion_moving(), self.host.opacity_pending());
+        let (composed, trace_frames) = (self.host.app.compositor_draws_own(), self.host.has_trace_frames());
         let async_pending = self.host.gpu.as_ref().is_some_and(|(_, r)| r.async_pipelines_pending());
         gpu_telemetry::drain_display_link_gate_skips(self.host);
         gpu_telemetry::drain_macos_present_time_if_observed(self.host);
@@ -647,7 +648,9 @@ impl WindowFrame<'_> {
 }
 
 /// Whether the wake source for an untouched, already-shown window frame admits entering
-/// `Gate::QuietTimer` (`quiet_tick`) before acquiring a drawable.
+/// `Gate::QuietTimer` (`quiet_tick`) before acquiring a drawable. `!async_pipelines_pending`
+/// gates `desktop_quiet_redraw` and `opacity_active`, leaving `from_display_tick` and
+/// `virtual_fill_sole_pending` on their existing behavior.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 #[doc(hidden)] pub const fn quiet_tick_wake_admitted(

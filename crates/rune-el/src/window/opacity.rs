@@ -161,6 +161,7 @@ impl Drop for OpacityBinding {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     live_dirty: bool,
     touched: bool,
+    last_step: Option<f64>,
 }
 
 impl Default for WindowOpacity { fn default() -> Self { Self::new() } }
@@ -168,7 +169,7 @@ impl Default for WindowOpacity { fn default() -> Self { Self::new() } }
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl WindowOpacity {
     #[doc(hidden)] pub const fn new() -> Self {
-        Self { current: 1.0, mode: OpacityMode::Idle, binding: None, dirty_native: false, live_dirty: false, touched: false }
+        Self { current: 1.0, mode: OpacityMode::Idle, binding: None, dirty_native: false, live_dirty: false, touched: false, last_step: None }
     }
     #[inline] #[doc(hidden)] pub const fn current(&self) -> f32 { self.current }
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -236,8 +237,19 @@ impl WindowOpacity {
         self.poll_binding(now, reduced_motion, painting);
         if first { self.dirty_native = true; }
     }
+    /// Clamps a candidate step timestamp so opacity never samples backward past the last stepped
+    /// instant (for example, when an immediate redraw follows a future display-link target).
+    #[inline]
+    #[doc(hidden)] pub fn clamp_step_time(&self, now: f64) -> f64 {
+        match self.last_step {
+            Some(last) if now.is_nan() || now < last => last,
+            _ => now,
+        }
+    }
     #[doc(hidden)] pub fn step(&mut self, now: f64, reduced_motion: bool, painting: bool) -> Option<f32> {
+        let now = self.clamp_step_time(now);
         if !self.touched { return None; }
+        self.last_step = Some(now);
         let prev = self.current;
         self.poll_binding(now, reduced_motion, painting);
         if let OpacityMode::Animating(track) = self.mode {

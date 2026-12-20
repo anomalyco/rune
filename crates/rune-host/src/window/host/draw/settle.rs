@@ -436,7 +436,7 @@ impl WindowFrame<'_> {
         {
             return;
         }
-        let window_moving = self.host.window_motion_moving();
+        let (window_moving, opacity_pending) = (self.host.window_motion_moving(), self.host.opacity_pending());
         let trace_frames = self.host.has_trace_frames();
         let record_moving = Presented::records_active_ticks(self.host.is_x11_window());
         let Some(l) = self.host.win.as_mut() else {
@@ -463,7 +463,8 @@ impl WindowFrame<'_> {
         );
         #[cfg(not(feature = "native-surface"))]
         let surfaces_advanced = false;
-        let moving = info.animating || window_moving
+        let moving = info.animating
+            || super::super::opacity::window_motion_keeps_pacing(self.state.hidden, window_moving, opacity_pending)
             || self.host.app.rt().retained_present_animating() || surfaces_advanced;
         self.host.idle = Presented::settle_with_policy(
             &mut l.presented, self.host.app.rt(), &l.config, surface, moving, next_tick,
@@ -497,10 +498,13 @@ impl WindowFrame<'_> {
         }
         #[cfg(target_os = "macos")]
         {
-            let scroll_active = scroll_promotes_drawables(self.host.app.rt(), self.host.app.rt().input_gesture_active() || gesture_active);
-            let ext = self.host.frame_move_moving() || surfaces_advanced
+            let (frame_moving, frame_pending) = (self.host.frame_move_moving(), self.host.frame_move_pending());
+            let ext = frame_moving || surfaces_advanced
                 || (info.animating && !info.runtime_animating) || self.host.app.compositor_animating();
-            let active = frame_promotes_drawables(self.host.app.rt(), self.host.idle, trace_frames, ext, next_tick);
+            let geometry_moving = info.animating || frame_moving || frame_pending
+                || self.host.app.rt().retained_present_animating() || surfaces_advanced;
+            let scroll_active = scroll_promotes_drawables(self.host.app.rt(), self.host.app.rt().input_gesture_active() || gesture_active);
+            let active = frame_promotes_drawables_for_geometry(self.host.app.rt_mut(), geometry_moving, trace_frames, ext, next_tick);
             self.settle_drawable_count(active, scroll_active);
         }
         let Some(l) = self.host.win.as_mut() else {
