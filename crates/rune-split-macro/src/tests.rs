@@ -405,3 +405,55 @@ fn cached_template_reuses_lexed_tokens_and_is_send_sync() {
     assert_eq!(format_toks(&a), "let x = 1 ;");
     assert_eq!(format_toks(&b), "let y = 2 ;");
 }
+
+#[test]
+fn preserves_inner_block_for_qualified_fn_and_macros_after_rebinds() {
+    let cases = [
+        (
+            "async fn f(mut x: i32) -> i32 { async unsafe fn x() -> i32 { 1 } unsafe { x().await } }",
+            "async move { let mut x = x ; { async unsafe fn x () -> i32 { 1 } unsafe { x () . await } } }",
+        ),
+        (
+            r#"async fn f(mut x: i32) -> i32 { async extern "Rust" fn x() -> i32 { 1 } x().await }"#,
+            r#"async move { let mut x = x ; { async extern "Rust" fn x () -> i32 { 1 } x () . await } }"#,
+        ),
+        (
+            r#"async fn f(mut x: i32) -> i32 { async unsafe extern "C" fn x() -> i32 { 1 } unsafe { x().await } }"#,
+            r#"async move { let mut x = x ; { async unsafe extern "C" fn x () -> i32 { 1 } unsafe { x () . await } } }"#,
+        ),
+        (
+            r#"async fn f(mut x: i32) -> i32 { const extern "C" fn x() -> i32 { 1 } x() }"#,
+            r#"async move { let mut x = x ; { const extern "C" fn x () -> i32 { 1 } x () } }"#,
+        ),
+        (
+            "async fn f(mut x: i32) -> i32 { define_x!(); x }",
+            "async move { let mut x = x ; { define_x ! () ; x } }",
+        ),
+        (
+            "async fn f(mut x: i32) -> i32 { ::pkg::define_x! {} x }",
+            "async move { let mut x = x ; { :: pkg :: define_x ! {} x } }",
+        ),
+        (
+            r#"async fn f((x, _): (i32, i32)) -> String { format!("{x}") }"#,
+            r#"async move { let (x , _) = __rune_split_arg_0 ; { format ! ("{x}") } }"#,
+        ),
+        (
+            "async fn f(mut x: i32) -> bool { x != 0 }",
+            "async move { let mut x = x ; x != 0 }",
+        ),
+    ];
+    for (item, expected) in cases {
+        let out = expand_str("", item).expect("expansion should succeed");
+        assert_eq!(out.matches(expected).count(), 2, "for item: {item}\n{out}");
+    }
+
+    let macro_no_rebind = expand_str("", r#"async fn f(id: u32) -> String { format!("{id}") }"#)
+        .expect("tail macro without rebind should succeed");
+    assert_eq!(
+        macro_no_rebind
+            .matches(r#"async move { format ! ("{id}") }"#)
+            .count(),
+        2
+    );
+    assert!(!macro_no_rebind.contains("async move { {"));
+}

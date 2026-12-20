@@ -4,7 +4,9 @@ use crate::parse::{
     find_impl_trait, is_self_receiver, is_single_punct, parse_item_fn, parse_split_attr,
     skip_outer_attrs, split_top_level_commas, validate_signature,
 };
-use crate::tokens::{CachedTemplate, Delim, MacroError, SpanId, Tok, format_canonical_type};
+use crate::tokens::{
+    CachedTemplate, Delim, MacroError, SpanId, Tok, format_canonical_type, parse_str_lit,
+};
 
 const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -266,8 +268,9 @@ pub(crate) fn expand_split(attr: &[Tok], item: &[Tok]) -> Result<Vec<Tok>, Macro
 /// so single-expression bodies do not trigger `unused_braces` while preserving `body_span`.
 ///
 /// When `arg_rebinds` precede the body, inner braces are retained if `block` starts with an inner
-/// attribute (`#![...]`, only legal before statements) or contains a top-level item that would
-/// hoist into scope ahead of the parameter rebindings (such as `fn x()` or `use ...::x;`).
+/// attribute (`#![...]`, only legal before statements), contains a top-level item (including
+/// qualified `fn` items such as `async unsafe extern "C" fn`), or has a statement-position macro
+/// invocation that could expand to a hoisting item ahead of the parameter rebindings.
 fn build_async_body(mut arg_rebinds: Vec<Tok>, block: &Tok) -> Tok {
     match block {
         Tok::Group(Delim::Brace, inner, body_span)
@@ -281,6 +284,73 @@ fn build_async_body(mut arg_rebinds: Vec<Tok>, block: &Tok) -> Tok {
             Tok::Group(Delim::Brace, arg_rebinds, SpanId::default())
         }
     }
+}
+
+fn starts_with_fn_item(tokens: &[Tok]) -> bool {
+    let mut i = 0;
+    if tokens.get(i).is_some_and(|t| t.is_ident("pub")) {
+        i += 1;
+        if matches!(tokens.get(i), Some(Tok::Group(Delim::Paren, _, _))) {
+            i += 1;
+        }
+    }
+    if tokens.get(i).is_some_and(|t| t.is_ident("default")) {
+        i += 1;
+    }
+    if tokens.get(i).is_some_and(|t| t.is_ident("const")) {
+        i += 1;
+    }
+    if tokens.get(i).is_some_and(|t| t.is_ident("async")) {
+        i += 1;
+    }
+    if tokens.get(i).is_some_and(|t| t.is_ident("gen")) {
+        i += 1;
+    }
+    if tokens
+        .get(i)
+        .is_some_and(|t| t.is_ident("unsafe") || t.is_ident("safe"))
+    {
+        i += 1;
+    }
+    if tokens.get(i).is_some_and(|t| t.is_ident("extern")) {
+        i += 1;
+        if matches!(tokens.get(i), Some(Tok::Str(_, _)))
+            || matches!(tokens.get(i), Some(Tok::Lit(raw, _)) if parse_str_lit(raw).is_some())
+        {
+            i += 1;
+        }
+    }
+    tokens.get(i).is_some_and(|t| t.is_ident("fn"))
+}
+
+fn starts_with_macro_call(tokens: &[Tok]) -> bool {
+    let mut i = 0;
+    if tokens.get(i).is_some_and(|t| t.is_punct(':'))
+        && tokens.get(i + 1).is_some_and(|t| t.is_punct(':'))
+    {
+        i += 2;
+    }
+    if !matches!(tokens.get(i), Some(Tok::Ident(_, _))) {
+        return false;
+    }
+    i += 1;
+    while tokens.get(i).is_some_and(|t| t.is_punct(':'))
+        && tokens.get(i + 1).is_some_and(|t| t.is_punct(':'))
+    {
+        if !matches!(tokens.get(i + 2), Some(Tok::Ident(_, _))) {
+            return false;
+        }
+        i += 3;
+    }
+    tokens.get(i).is_some_and(|t| t.is_punct('!'))
+        && matches!(
+            tokens.get(i + 1),
+            Some(Tok::Group(
+                Delim::Paren | Delim::Bracket | Delim::Brace,
+                _,
+                _
+            ))
+        )
 }
 
 fn needs_inner_block(inner: &[Tok]) -> bool {
@@ -305,12 +375,14 @@ fn needs_inner_block(inner: &[Tok]) -> bool {
                 i += 2;
                 continue;
             }
+            if starts_with_fn_item(&inner[i..]) || starts_with_macro_call(&inner[i..]) {
+                return true;
+            }
             if let Tok::Ident(kw, _) = &inner[i] {
                 let is_item = match kw.as_str() {
-                    "use" | "fn" | "static" | "struct" | "enum" | "trait" | "type" | "mod"
-                    | "extern" | "pub" => true,
+                    "use" | "static" | "struct" | "enum" | "trait" | "type" | "mod" | "extern"
+                    | "pub" => true,
                     "const" | "unsafe" => matches!(inner.get(i + 1), Some(Tok::Ident(_, _))),
-                    "async" => inner.get(i + 1).is_some_and(|t| t.is_ident("fn")),
                     "union" => matches!(inner.get(i + 1), Some(Tok::Ident(n, _)) if n != "as"),
                     "macro_rules" => inner.get(i + 1).is_some_and(|t| t.is_punct('!')),
                     _ => false,
