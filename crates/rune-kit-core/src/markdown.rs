@@ -124,6 +124,7 @@ pub use cache::{
     trim_unused,
 };
 pub use highlight::{Highlight, HighlightItem};
+use builder::VisibleBlocksWire;
 use links::{CodeLink, LinkHelp, LinkLook, LinkRing, LinkTargets, LinkWire};
 #[cfg(test)]
 use memo::{block_builds, reset_block_builds};
@@ -236,6 +237,8 @@ pub struct Markdown {
     streaming_motion: bool,
     stable_block_paths: bool,
     windowed: bool,
+    on_visible_blocks: Option<VisibleBlocksWire>,
+    on_visible_blocks_key: Option<u64>,
     on_link: Option<LinkWire>,
     on_link_secondary: Option<LinkWire>,
     on_link_hover: Option<LinkWire>,
@@ -311,6 +314,7 @@ impl Markdown {
         let view_doc_slot = if doc_id.is_none() { render::next_view_doc_slot() } else { None };
         let base_can_cache = !self.streaming
             && self.stream_key.is_none()
+            && self.on_visible_blocks.as_ref().is_none_or(|w| !w.captures || self.on_visible_blocks_key.is_some())
             && links::wire_memoable(self.on_link.as_ref(), self.link_keys.on_link)
             && links::wire_memoable(self.on_link_secondary.as_ref(), self.link_keys.on_link_secondary)
             && links::wire_memoable(self.on_link_hover.as_ref(), self.link_keys.on_link_hover)
@@ -369,7 +373,8 @@ impl Markdown {
             // built-in math (including entity/backslash-escaped fence labels), so only windowed
             // height estimates, GFM tables, and keyed `code_frame` (`CodeFrame::overflows`) read
             // `text_width` (`diagram_frame`, `code_wrap`, `link_help`, and `link_favicon` do not).
-            let include_text_width = self.windowed || hints.has_pipe() || self.code_frame.is_some();
+            let include_text_width =
+                self.windowed || self.on_visible_blocks.is_some() || hints.has_pipe() || self.code_frame.is_some();
             let h = self.memo_digest(
                 src_ref.len(),
                 src_digest,
@@ -405,7 +410,11 @@ impl Markdown {
         renderer_gen: u64,
     ) -> (u64, u64) {
         let style_digest = style::hash::cached_digest(style);
-        let opt_doc_id = if settled_greedy_tail || self.windowed { doc_id } else { None };
+        let opt_doc_id = if settled_greedy_tail || self.windowed || self.on_visible_blocks.is_some() {
+            doc_id
+        } else {
+            None
+        };
         let opt_reveal_lines = self.reveal_lines.map(f32::to_bits);
         let has_extras = include_text_width
             || root_key.is_some()
@@ -416,6 +425,7 @@ impl Markdown {
             || self.code_frame.is_some()
             || self.diagram_frame.is_some()
             || self.code_wrap.is_some()
+            || self.on_visible_blocks.is_some()
             || self.on_link.is_some()
             || self.on_link_secondary.is_some()
             || self.on_link_hover.is_some()
@@ -495,6 +505,7 @@ impl Markdown {
             );
             frame_keys.hash(&mut h);
             link_ident.hash(&mut h);
+            self.on_visible_blocks.as_ref().map(|w| (w.type_id, self.on_visible_blocks_key)).hash(&mut h);
         }
         h.finish128()
     }
@@ -553,8 +564,9 @@ impl Markdown {
             ..self.renderer(style, sources, tasks)
         };
         let windowed_blocks = self.windowed && blocks.len() > render::WINDOW_BLOCKS_MIN;
-        let stable = self.stable_block_paths && !self.windowed && !blocks.is_empty();
-        let chunked = !windowed_blocks && keys.is_empty()
+        let virtual_blocks = windowed_blocks || self.on_visible_blocks.is_some();
+        let stable = self.stable_block_paths && !self.windowed && !virtual_blocks && !blocks.is_empty();
+        let chunked = !virtual_blocks && keys.is_empty()
             && (stable || (blocks.len() > render::LEAF_SIZE && chunks.is_some()));
         // The settled parser needs no incremental summaries. An empty index renders the
         // same ranges without claiming any cached groups.
@@ -562,7 +574,7 @@ impl Markdown {
         let render_chunks = if chunked && chunks.is_none() {
             empty = render::ChunkIndex::default();
             Some(&empty)
-        } else if chunked || windowed_blocks {
+        } else if chunked || virtual_blocks {
             chunks.as_deref()
         } else {
             None
@@ -591,12 +603,12 @@ impl Markdown {
             (!copy_html && (!sel.text().is_empty() || sel.truncated())).then(|| sel.text().to_owned())
         };
         let root = if let Some(copy_src) = copy_src {
-            let names = if chunked || (windowed_blocks && keys.is_empty()) {
+            let names = if chunked || (virtual_blocks && keys.is_empty()) {
                 Vec::new()
             } else {
                 rendered_keys(blocks.len(), &keys)
             };
-            if windowed_blocks {
+            if virtual_blocks {
                 // Detach from `Parsed`'s `Rc<Vec<usize>>` so streaming appends keep strong count 1.
                 let starts_copy: Box<[usize]> = starts.as_slice().into();
                 root.selection_copy(move |sel| {
@@ -662,5 +674,7 @@ mod task_tests;
 mod tests;
 #[cfg(test)]
 mod trailing_tests;
+#[cfg(test)]
+mod visible_blocks_tests;
 #[cfg(test)]
 mod wrap_diff_tests;

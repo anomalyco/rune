@@ -581,6 +581,22 @@ fn packed_memo_digest_changes_for_every_field_and_defers_view_doc_hash() {
         m.link_favicon = Some((Rc::new(|_| None), TypeId::of::<i8>()));
         m.link_keys.link_favicon = Some(1);
     });
+    flip("on_visible_blocks.1", |m| {
+        m.on_visible_blocks = Some(VisibleBlocksWire {
+            handler: rune::VisibleRowsHandler::any(|_| false),
+            type_id: TypeId::of::<i16>(),
+            captures: false,
+        });
+        m.on_visible_blocks_key = Some(1);
+    });
+    flip("on_visible_blocks.2", |m| {
+        m.on_visible_blocks = Some(VisibleBlocksWire {
+            handler: rune::VisibleRowsHandler::any(|_| false),
+            type_id: TypeId::of::<i16>(),
+            captures: false,
+        });
+        m.on_visible_blocks_key = Some(2);
+    });
 
     // Deferred view_doc_id matches the original hash and preserves per-pass sibling ordinals.
     assert_eq!(render::next_view_doc_slot(), None);

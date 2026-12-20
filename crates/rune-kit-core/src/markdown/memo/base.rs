@@ -50,8 +50,8 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
         settled_greedy_tail: _, pad_cache: _,
     } = r;
     let Markdown {
-        // Stable block paths change only the outer groups, never a cached block.
-        stable_block_paths: _,
+        // Stable block paths and `on_visible_blocks` affect only outer containers, never a cached block.
+        stable_block_paths: _, on_visible_blocks: _, on_visible_blocks_key: _,
         src: _, key: _, stream_key: _, style: _, block_keys: _, highlights, dialect, input_transform: _, reveal, reveal_unit, reveal_caret: _, streaming, streaming_motion, windowed,
         on_link: _, on_link_secondary: _, on_link_hover: _, link_keys: _, link_menu, link_look: _, link_help: _,
         on_task: _, tasks_read_only, link_ring: _, link_targets: _, code_link: _, text_links: _, inline_text, inline_text_key: _, selectable, copy_source: _, copy_html: _, mono_tab_columns,
