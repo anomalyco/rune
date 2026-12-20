@@ -1,10 +1,10 @@
 //! Dmabufs from another process, read on Rune's Vulkan device.
 //!
-//! The producer renders frames into dmabufs on the GPU at [`import_target`]'s render node using
-//! one of the `(fourcc, modifier)` pairs returned by [`import_formats`] (always an **explicit**
-//! DRM modifier; [`DRM_FORMAT_MOD_INVALID`] is forbidden under
-//! `VK_EXT_image_drm_format_modifier`), and finishes writing a frame before it pushes it (or
-//! attaches a `sync_file` [`acquire_fence`](Dmabuf::acquire_fence)).
+//! The producer renders frames into dmabufs on the GPU identified by [`device_uuid`] (or
+//! [`import_target`]'s render node) using one of the `(fourcc, modifier)` pairs returned by
+//! [`import_formats`] (always an **explicit** DRM modifier; [`DRM_FORMAT_MOD_INVALID`] is
+//! forbidden under `VK_EXT_image_drm_format_modifier`), and finishes writing a frame before it
+//! pushes it (or attaches a `sync_file` [`acquire_fence`](Dmabuf::acquire_fence)).
 //!
 //! Rune selects the lowest-cost legal Vulkan import path per `(fourcc, modifier)`:
 //! - **Direct-sampled zero-copy:** single-plane RGB/f16 formats (`ARGB8888`, `ABGR8888`,
@@ -402,6 +402,7 @@ pub struct RenderGpuInfo {
 }
 
 static RENDER_GPU: Mutex<Option<RenderGpuInfo>> = Mutex::new(None);
+static DEVICE_UUID: Mutex<Option<[u8; 16]>> = Mutex::new(None);
 static TARGET: Mutex<Option<ImportTarget>> = Mutex::new(None);
 static FORMATS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
 
@@ -409,6 +410,14 @@ static FORMATS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
 #[doc(hidden)]
 pub fn render_gpu_info() -> Option<RenderGpuInfo> {
     crate::native_surface::lock::lock(&RENDER_GPU).clone()
+}
+
+/// The Vulkan `deviceUUID` (`VkPhysicalDeviceIDProperties.deviceUUID`) of the GPU the last window
+/// Rune made draws on, once it has made one with Vulkan 1.1+: a producer of dmabufs creates its
+/// Vulkan device on it so Rune can import frames without a cross-GPU copy. `None` before a window
+/// is made, or off Vulkan 1.1+.
+pub fn device_uuid() -> Option<[u8; 16]> {
+    *crate::native_surface::lock::lock(&DEVICE_UUID)
 }
 
 /// The GPU the last window Rune made draws on, once one has been made with a Vulkan device that
@@ -431,16 +440,18 @@ pub fn import_formats_for_device(device: &rune_gpu::Device) -> Vec<(u32, u64)> {
     vulkan::query_device_modifiers(device).pairs(device.features())
 }
 
-/// Remembers `device`'s GPU and importable DRM `(fourcc, modifier)` pairs for [`import_target`],
-/// [`import_formats`], and [`render_gpu_info`].
+/// Remembers `device`'s GPU, Vulkan UUID, and importable DRM `(fourcc, modifier)` pairs for
+/// [`device_uuid`], [`import_target`], [`import_formats`], and [`render_gpu_info`].
 pub(crate) fn note_device(device: &rune_gpu::Device) {
     let gpu = vulkan::render_gpu_info(device);
+    let uuid = vulkan::device_uuid(device);
     let supported = device.features().contains(rune_gpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
     let target = supported.then(|| ImportTarget {
         render_node: gpu.as_ref().and_then(|info| info.render_node.clone()),
     });
     let formats = if supported { import_formats_for_device(device) } else { Vec::new() };
     let old_gpu = std::mem::replace(&mut *crate::native_surface::lock::lock(&RENDER_GPU), gpu);
+    *crate::native_surface::lock::lock(&DEVICE_UUID) = uuid;
     let old_target = std::mem::replace(&mut *crate::native_surface::lock::lock(&TARGET), target);
     let old_formats = std::mem::replace(&mut *crate::native_surface::lock::lock(&FORMATS), formats);
     drop((old_gpu, old_target, old_formats));
@@ -615,6 +626,11 @@ mod tests {
             wait_sem: None,
             sampled,
         });
+    }
+
+    #[test]
+    fn device_uuid_is_none_before_note_device() {
+        assert_eq!(device_uuid(), None);
     }
 
     #[test]

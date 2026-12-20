@@ -281,6 +281,33 @@ pub(super) fn render_gpu_info(device: &rune_gpu::Device) -> Option<super::Render
     Some(super::RenderGpuInfo { vendor_id, render_node })
 }
 
+/// Returns `VkPhysicalDeviceIDProperties.deviceUUID` when `device` runs on a Vulkan 1.1+ instance
+/// and physical device and the driver reports a non-zero UUID.
+#[allow(unsafe_code)]
+pub(super) fn device_uuid(device: &rune_gpu::Device) -> Option<[u8; 16]> {
+    let instance = device.try_raw_vk_instance()?;
+    let physical = device.try_raw_physical_device()?;
+    if device.instance_api_version() < vk::API_VERSION_1_1 {
+        return None;
+    }
+    // SAFETY: plain Vulkan 1.0 read-only query on live instance and physical device handles.
+    let dev_api = unsafe { instance.get_physical_device_properties(physical).api_version };
+    if dev_api < vk::API_VERSION_1_1 {
+        return None;
+    }
+    let mut id = vk::PhysicalDeviceIDProperties::default();
+    let mut props = vk::PhysicalDeviceProperties2::default();
+    // SAFETY: both instance and physical device are Vulkan 1.1+, where
+    // `vkGetPhysicalDeviceProperties2` and `VkPhysicalDeviceIDProperties` are core (and
+    // `Instance::get_physical_device_properties2` is a no-op if the entry point is absent); both
+    // structs stay pinned on the stack for the duration of the call.
+    unsafe {
+        vk::push_next(&mut props, &mut id);
+        instance.get_physical_device_properties2(physical, &mut props);
+    }
+    (id.device_uuid != [0; vk::UUID_SIZE]).then_some(id.device_uuid)
+}
+
 #[allow(unsafe_code)]
 fn query_render_node(instance: &vk::Instance, physical: vk::PhysicalDevice) -> Option<String> {
     // SAFETY: plain queries on live handles; DRM properties are chained only when supported.

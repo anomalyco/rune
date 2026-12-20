@@ -157,11 +157,42 @@ fn window_handle_and_app_handle_gpu_adapter_info_track_attach_release_and_close(
 }
 
 #[test]
+fn adapter_info_and_device_type_are_reexported_at_crate_root() {
+    let cx_fn: fn(&crate::Cx<()>) -> Option<&crate::AdapterInfo> = crate::Cx::gpu_adapter_info;
+    let app_fn: fn(&crate::AppHandle<()>) -> Option<crate::AdapterInfo> =
+        crate::AppHandle::gpu_adapter_info;
+    let _ = (cx_fn, app_fn);
+
+    let variants = [
+        crate::DeviceType::Other,
+        crate::DeviceType::IntegratedGpu,
+        crate::DeviceType::DiscreteGpu,
+        crate::DeviceType::VirtualGpu,
+        crate::DeviceType::Cpu,
+    ];
+    assert_eq!(variants[0], rune_gpu::DeviceType::Other);
+    assert_eq!(variants[1], rune_gpu::DeviceType::IntegratedGpu);
+    assert_eq!(variants[2], rune_gpu::DeviceType::DiscreteGpu);
+    assert_eq!(variants[3], rune_gpu::DeviceType::VirtualGpu);
+    assert_eq!(variants[4], rune_gpu::DeviceType::Cpu);
+    let info: crate::AdapterInfo =
+        crate::AdapterInfo::new(crate::DeviceType::DiscreteGpu, rune_gpu::Backend::Vulkan);
+    assert_eq!(info.device_type, crate::DeviceType::DiscreteGpu);
+
+    #[cfg(all(target_os = "linux", feature = "native-surface"))]
+    {
+        let _: fn() -> Option<[u8; 16]> = crate::native_surface::linux::device_uuid;
+    }
+}
+
+#[test]
 #[ignore]
 fn gpu_adapter_selector_child() {
     let mode = crate::env::var("RUNE_TEST_GPU_ADAPTER_SELECTOR").expect("adapter selector test mode");
     match mode.as_str() {
         "set-clear-and-enumerate" => {
+            #[cfg(all(target_os = "linux", feature = "native-surface"))]
+            assert_eq!(crate::native_surface::linux::device_uuid(), None);
             assert!(!crate::gpu::selector::is_set());
             let adapters = crate::gpu_adapters();
 

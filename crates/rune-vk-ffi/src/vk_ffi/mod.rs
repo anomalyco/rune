@@ -34,6 +34,7 @@ pub const WHOLE_SIZE: u64 = !0;
 pub const MAX_EXTENSION_NAME_SIZE: usize = 256;
 pub const MAX_PHYSICAL_DEVICE_NAME_SIZE: usize = 256;
 pub const UUID_SIZE: usize = 16;
+pub const LUID_SIZE: usize = 8;
 pub const MAX_MEMORY_TYPES: usize = 32;
 pub const MAX_MEMORY_HEAPS: usize = 16;
 
