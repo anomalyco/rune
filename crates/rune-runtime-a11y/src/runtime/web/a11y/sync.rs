@@ -3,7 +3,7 @@
 
 mod events;
 
-use rune_json::Value;
+use rune_json::{JsonError, JsonWriter};
 
 use super::{A11yMirror, FrameStamp, RuntimeCore, schedule};
 #[allow(unused_imports)]
@@ -197,7 +197,9 @@ impl WebA11ySyncCoreExt for RuntimeCore {
             .then(|| self.a11y_modal_mask())
             .flatten()
             .map(|mask| collect_modal_masked_paths(self, &mask));
-        let patch = mirror.patch.diff_cached_with_mask(
+        mirror.patch_json.clear();
+        let changed = mirror.patch.write_diff_cached_with_mask(
+            &mut mirror.patch_json,
             &mirror.tree_cache,
             root_dir,
             lang_str.as_deref(),
@@ -205,8 +207,11 @@ impl WebA11ySyncCoreExt for RuntimeCore {
             masked_paths.as_ref(),
         );
         mirror.tree_cache.release_oversized_prev();
-        let patch = patch?;
-        mirror.patch_json = patch.to_string();
+        if !changed {
+            return None;
+        }
+        let patch_len = mirror.patch_json.len();
+        trim_json_buf(&mut mirror.patch_json, patch_len);
         Some(&mirror.patch_json)
     }
 
@@ -239,22 +244,31 @@ impl WebA11ySyncCoreExt for RuntimeCore {
             }
             return None;
         }
-        let values: Vec<Value> = mirror
-            .tree_cache
-            .items()
-            .iter()
-            .map(|ci| Value::Object(super::patch::item_json_fields(&ci.item, ci.parent)))
-            .collect();
+        let changed = {
+            let scratch = mirror.patch.json_scratch_mut();
+            scratch.clear();
+            let hint = mirror.json.len();
+            if scratch.capacity() < hint {
+                scratch.reserve(hint);
+            }
+            write_items_json(scratch, mirror.tree_cache.items()).expect("valid a11y mirror json");
+            let changed = mirror.json.len() != scratch.len()
+                || mirror.json.as_bytes() != scratch.as_bytes();
+            if changed {
+                std::mem::swap(&mut mirror.json, scratch);
+            }
+            scratch.clear();
+            trim_json_buf(scratch, mirror.json.len());
+            changed
+        };
         mirror.snapshot_build_id = Some(cur_id);
         mirror.json_content_id = Some(content_id);
         if mirror.patch.synced_build_id().is_none_or(|id| id == cur_id) {
             mirror.tree_cache.release_oversized_prev();
         }
-        let next = Value::Array(values).to_string();
-        if mirror.json == next {
+        if !changed {
             return None;
         }
-        mirror.json = next;
         Some(&mirror.json)
     }
 }
@@ -653,6 +667,31 @@ fn collect_modal_masked_paths<'a>(
         }
     });
     out
+}
+
+/// Minimum warmed capacity retained on `patch_json` and snapshot scratch buffers; larger buffers
+/// shrink back with 2x hysteresis once writes drop so initial full-tree spikes do not pin memory.
+const JSON_RETAIN_CAP: usize = 16 * 1024;
+
+#[inline]
+fn trim_json_buf(buf: &mut String, live_len: usize) {
+    let target = live_len.max(JSON_RETAIN_CAP);
+    if buf.capacity() > target.saturating_mul(2) {
+        buf.shrink_to(target);
+    }
+}
+
+fn write_items_json(
+    out: &mut String,
+    items: &[super::tree::cache::CachedItem],
+) -> Result<(), JsonError> {
+    let mut w = JsonWriter::compact(out);
+    w.begin_array()?;
+    for ci in items {
+        super::patch::write_item_json(&mut w, &ci.item, ci.parent)?;
+    }
+    w.end_array()?;
+    w.finish()
 }
 
 #[inline]
