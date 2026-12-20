@@ -33,7 +33,7 @@ pub(super) fn type_id_of<F: 'static>(_: &F) -> std::any::TypeId {
     std::any::TypeId::of::<F>()
 }
 
-fn fn_meta<F: 'static>(_: &F) -> (std::any::TypeId, bool) {
+pub(super) fn fn_meta<F: 'static>(_: &F) -> (std::any::TypeId, bool) {
     (std::any::TypeId::of::<F>(), std::mem::size_of::<F>() != 0)
 }
 

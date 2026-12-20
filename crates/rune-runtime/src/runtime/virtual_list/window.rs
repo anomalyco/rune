@@ -391,7 +391,11 @@ impl RuntimeCore {
                 continue;
             }
             if want_ov {
-                let range = v.visible_range(offset, pinned);
+                let range = if v.top > 0.0 && !raw_pinned && raw_scroll < v.top {
+                    v.visible_rows_with_inset(raw_scroll, raw_pinned, 0.0, 0.0).overlapping
+                } else {
+                    v.visible_range(offset, pinned)
+                };
                 if v.reported_visible.as_ref() != Some(&range) {
                     v.reported_visible = Some(range.clone());
                     self.frame.queue.retain(|a| !matches!(a, Action::VisibleRows(q, _) if *q == path));
