@@ -32,7 +32,7 @@ def init_repo(root, files):
     for rel in files:
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("", encoding="utf-8", newline="\n")
+        path.write_bytes(b"")
     subprocess.run(
         ["git", "init", "-q"],
         cwd=str(root),
@@ -213,6 +213,7 @@ class FolderShapeTests(unittest.TestCase):
             # Record exception via --update-exceptions --allow-raise.
             proc = run_folder_shape(root, quote_path=True, args=("--update-exceptions", "--allow-raise"))
             self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stderr, "")
             exc_path = root / "scripts" / "folder-shape-exceptions.txt"
             entries = [l for l in exc_path.read_text(encoding="utf-8").splitlines() if l and not l.startswith("#")]
             self.assertEqual(entries, ["crates/my crate/src/my widget_* 3"])
@@ -220,6 +221,7 @@ class FolderShapeTests(unittest.TestCase):
             # Subsequent check treats the violation as an exception warning.
             proc = run_folder_shape(root, quote_path=True)
             self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+            self.assertEqual(proc.stderr, "")
             self.assertIn(
                 "     3  warn   crates/my crate/src/my widget_* (move into my widget/; exception, ceiling 3)",
                 proc.stdout.splitlines(),
@@ -227,7 +229,7 @@ class FolderShapeTests(unittest.TestCase):
 
             # Growing the family above the ceiling errors and refresh without --allow-raise holds ceiling at 3.
             extra = root / "crates/my crate/src/my widget_d.rs"
-            extra.write_text("", encoding="utf-8", newline="\n")
+            extra.write_bytes(b"")
             subprocess.run(
                 ["git", "-c", "core.autocrlf=false", "add", "--", "crates/my crate/src/my widget_d.rs"],
                 cwd=str(root),
@@ -237,28 +239,32 @@ class FolderShapeTests(unittest.TestCase):
             )
             proc = run_folder_shape(root, quote_path=True, args=("--update-exceptions",))
             self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stderr, "")
             entries = [l for l in exc_path.read_text(encoding="utf-8").splitlines() if l and not l.startswith("#")]
             self.assertEqual(entries, ["crates/my crate/src/my widget_* 3"])
 
             proc = run_folder_shape(root, quote_path=True)
             self.assertEqual(proc.returncode, 1, proc.stdout)
+            self.assertEqual(proc.stderr, "")
             self.assertIn(
                 "     4  ERROR  crates/my crate/src/my widget_* (move into my widget/; limit 3)",
                 proc.stdout.splitlines(),
             )
 
             # Optional ceiling (no number) and tab-delimited ceiling both work for space-containing keys.
-            exc_path.write_text("crates/my crate/src/my widget_*\n", encoding="utf-8", newline="\n")
+            exc_path.write_bytes("crates/my crate/src/my widget_*\n".encode("utf-8"))
             proc = run_folder_shape(root, quote_path=True)
             self.assertEqual(proc.returncode, 0, proc.stdout)
+            self.assertEqual(proc.stderr, "")
             self.assertIn(
                 "     4  warn   crates/my crate/src/my widget_* (move into my widget/; exception, ceiling 1000000000)",
                 proc.stdout.splitlines(),
             )
 
-            exc_path.write_text("crates/my crate/src/my widget_*\t4\r\n", encoding="utf-8", newline="\n")
+            exc_path.write_bytes("crates/my crate/src/my widget_*\t4\r\n".encode("utf-8"))
             proc = run_folder_shape(root, quote_path=True)
             self.assertEqual(proc.returncode, 0, proc.stdout)
+            self.assertEqual(proc.stderr, "")
             self.assertIn(
                 "     4  warn   crates/my crate/src/my widget_* (move into my widget/; exception, ceiling 4)",
                 proc.stdout.splitlines(),

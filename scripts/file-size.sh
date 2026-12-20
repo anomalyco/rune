@@ -52,7 +52,7 @@ measure() {
     function flush() {
       if (name != "") {
         if (cur > maxtest) maxtest = cur
-        printf "%s\t%d\t%d\t%d\n", name, prod, test, maxtest
+        printf "%d\t%d\t%d\t%s\n", prod, test, maxtest, name
       }
     }
     FNR == 1 { flush(); reset(); name = FILENAME
@@ -105,7 +105,8 @@ out=$(mktemp); tmp=""; trap 'rm -f "$out" "${tmp:-}"' EXIT
 ann() { [ "${GITHUB_ACTIONS:-}" = true ] && echo "::$1 file=$2::$3" || true; }
 
 if [ -n "$rows" ]; then
-while IFS=$'\t' read -r p prod test maxtest; do
+while IFS=$'\t' read -r prod test maxtest p; do
+  p=${p%$'\r'}
   if [ "$prod" -eq 0 ] && [ "$test" -gt 0 ] && [ "$maxtest" -eq "$test" ] && [ "$test" -gt "$TESTCAP" ]; then
     # test-only file
     warns=$((warns + 1))
@@ -161,7 +162,8 @@ if [ "$update" -eq 1 ]; then
     echo "# <path> <ceiling>: non-test line ceilings for files above $HARD. Ceilings only go down."
     echo "# Refresh with scripts/file-size.sh --update-exceptions."
     if [ -n "$rows" ]; then
-      while IFS=$'\t' read -r p prod _ _; do
+      while IFS=$'\t' read -r prod _ _ p; do
+        p=${p%$'\r'}
         [ "$prod" -gt "$HARD" ] || continue
         old=$(ceil_of "$p")
         if [ -z "$old" ]; then

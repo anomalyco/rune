@@ -49,7 +49,7 @@ def init_repo(root, files, *, exceptions=None):
     for rel, content in files.items():
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8", newline="\n")
+        path.write_bytes(content.encode("utf-8"))
     subprocess.run(["git", "init", "-q"], cwd=str(root), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if files:
         subprocess.run(
@@ -312,7 +312,7 @@ class FileSizeTests(unittest.TestCase):
             self.assertIn(f"  1505  warn   {spaced} (exception, ceiling 1505)", lines)
 
             # Growing the spaced file keeps its ceiling at 1505 on refresh without --allow-raise.
-            (root / spaced).write_text(prod_block(1508), encoding="utf-8", newline="\n")
+            (root / spaced).write_bytes(prod_block(1508).encode("utf-8"))
             proc = run_file_size_in_repo(root, args=("--update-exceptions",))
             self.assertEqual(proc.returncode, 0, proc.stderr)
             entries = [l for l in exc_path.read_text(encoding="utf-8").splitlines() if l and not l.startswith("#")]
@@ -323,7 +323,7 @@ class FileSizeTests(unittest.TestCase):
             self.assertIn(f"  1508  ERROR  {spaced} (limit 1505)", proc.stdout.splitlines())
 
             # Shrinking the spaced file lowers its ceiling on refresh.
-            (root / spaced).write_text(prod_block(1502), encoding="utf-8", newline="\n")
+            (root / spaced).write_bytes(prod_block(1502).encode("utf-8"))
             proc = run_file_size_in_repo(root, args=("--update-exceptions",))
             self.assertEqual(proc.returncode, 0, proc.stderr)
             entries = [l for l in exc_path.read_text(encoding="utf-8").splitlines() if l and not l.startswith("#")]
@@ -341,6 +341,36 @@ class FileSizeTests(unittest.TestCase):
             f"over {SOFT_LIMIT}: 0, over {HARD_LIMIT}: 0, errors: 0, warnings: 0",
             proc.stdout.splitlines(),
         )
+
+    @unittest.skipIf(os.name == "nt", "Windows forbids literal tabs in filenames")
+    def test_oversized_file_with_literal_tab_in_path_errors(self):
+        if find_bash() is None:
+            self.skipTest("bash not available on this host")
+        rel = "crates/demo/src/big\tfile.rs"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_repo(root, {rel: prod_block(HARD_LIMIT + 1)})
+            proc = run_file_size_in_repo(root)
+            self.assertEqual(proc.returncode, 1, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+            self.assertEqual(proc.stderr, "")
+            lines = proc.stdout.splitlines()
+            self.assertIn(f"  {HARD_LIMIT + 1}  ERROR  {rel} (limit {HARD_LIMIT})", lines)
+            self.assertIn(f"over {SOFT_LIMIT}: 1, over {HARD_LIMIT}: 1, errors: 1, warnings: 0", lines)
+
+            proc = run_file_size_in_repo(root, args=("--update-exceptions", "--allow-raise"))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stderr, "")
+            exc_path = root / "scripts" / "file-size-exceptions.txt"
+            entries = [l for l in exc_path.read_text(encoding="utf-8").splitlines() if l and not l.startswith("#")]
+            self.assertEqual(entries, [f"{rel} {HARD_LIMIT + 1}"])
+
+            proc = run_file_size_in_repo(root)
+            self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+            self.assertEqual(proc.stderr, "")
+            self.assertIn(
+                f"  {HARD_LIMIT + 1}  warn   {rel} (exception, ceiling {HARD_LIMIT + 1})",
+                proc.stdout.splitlines(),
+            )
 
 
 if __name__ == "__main__":
