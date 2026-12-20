@@ -447,12 +447,18 @@ mod client {
         else {
             return;
         };
-        let start = rune_core::time::now();
-        while start.elapsed() < SPAWN_WAIT_BUDGET {
-            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(20));
+        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+            return;
+        }
+        // `rune-speech` forbids `unsafe` on Linux (no `libc`/`pidfd_open`), so block a one-shot
+        // reaper in `waitpid` instead of polling at 50 Hz; it also reaps past the budget.
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+        let spawned = thread::Builder::new().name("rune-speech-spawn-wait".into()).spawn(move || {
+            let _ok = child.wait().is_ok();
+            let _ok = done_tx.send(()).is_ok();
+        });
+        if spawned.is_ok() {
+            let _ok = done_rx.recv_timeout(SPAWN_WAIT_BUDGET).is_ok();
         }
     }
 

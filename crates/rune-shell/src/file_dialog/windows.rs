@@ -17,13 +17,12 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
 
 use std::ptr;
 
 use rune_core::com::{ComPtr, HResult, co_create};
 use rune_core::text::encode_wide_nul;
-use rune_win32::Win32::Foundation::{ERROR_CANCELLED, HWND, LPARAM};
+use rune_win32::Win32::Foundation::{ERROR_CANCELLED, HWND, LPARAM, LRESULT, WPARAM};
 use rune_win32::Win32::System::Com::CLSCTX_INPROC_SERVER;
 use rune_win32::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use rune_win32::Win32::UI::Shell::{
@@ -31,7 +30,8 @@ use rune_win32::Win32::UI::Shell::{
     FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use rune_win32::Win32::UI::WindowsAndMessaging::{
-    EnumThreadWindows, IsWindowVisible, PostMessageW, WM_CLOSE,
+    CallNextHookEx, EnumThreadWindows, HCBT_ACTIVATE, HHOOK, IsWindowVisible, PostMessageW,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_CBT, WM_CLOSE,
 };
 use rune_win32::core::BOOL;
 
@@ -201,6 +201,8 @@ use super::{
     #[doc(hidden)] pub worker_alive: bool,
     /// Win32 thread ID of the STA worker currently running `IFileDialog::Show`, or `0` when idle.
     #[doc(hidden)] pub thread_id: u32,
+    /// Address of the active top-level dialog `HWND` recorded by `WH_CBT`, or `0` when none.
+    #[doc(hidden)] pub dialog_hwnd: usize,
 }
 
 impl Slot {
@@ -211,6 +213,7 @@ impl Slot {
             cancelled: false,
             worker_alive: false,
             thread_id: 0,
+            dialog_hwnd: 0,
         }
     }
 }
@@ -219,6 +222,8 @@ thread_local! {
     /// Set by `close_thread_window_proc` during a synchronous `EnumThreadWindows` walk so we can
     /// detect whether a visible dialog window received `WM_CLOSE` without any `lParam` pointer cast.
     #[doc(hidden)] pub static POSTED_CLOSE: Cell<bool> = const { Cell::new(false) };
+    /// Active dialog slot pointer for the current STA worker's `WH_CBT` hook.
+    static ACTIVE_DIALOG_SLOT: Cell<*const Mutex<Slot>> = const { Cell::new(ptr::null()) };
 }
 
 #[doc(hidden)] pub unsafe extern "system" fn close_thread_window_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
@@ -246,14 +251,39 @@ thread_local! {
     POSTED_CLOSE.with(Cell::get)
 }
 
-/// Closes any open `IFileDialog` belonging to `slot`. Attempts synchronously first; if the STA
-/// worker is still inside `IFileDialog::Show` window creation (no visible HWND yet), retries
-/// briefly off the UI thread until the dialog closes or completes.
+#[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
+unsafe extern "system" fn cbt_dialog_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HCBT_ACTIVATE as i32 {
+        let slot_ptr = ACTIVE_DIALOG_SLOT.with(Cell::get);
+        let hwnd: HWND = ptr::without_provenance_mut(wparam);
+        if !slot_ptr.is_null() && !hwnd.is_null() {
+            // SAFETY: `ACTIVE_DIALOG_SLOT` holds a live `&Mutex<Slot>` installed by
+            // `ThreadIdGuard` on this thread and restored before the guard drops.
+            let slot = unsafe { &*slot_ptr };
+            let cancelled = {
+                let mut guard = crate::sync::lock_unpoisoned(slot);
+                guard.dialog_hwnd = wparam;
+                guard.cancelled
+            };
+            if cancelled {
+                // SAFETY: `hwnd` is the top-level window being activated on this STA dialog
+                // thread; `PostMessageW` posts `WM_CLOSE` asynchronously.
+                let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+            }
+        }
+    }
+    // SAFETY: forward unconditionally per the Win32 `CBTProc` contract (`hhk` is ignored).
+    unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+}
+
+/// Closes any open `IFileDialog` belonging to `slot`. If the STA worker has not yet entered
+/// `IFileDialog::Show`, setting `cancelled` makes it abort before `Show`; if `Show` is still
+/// creating the window, the worker's `WH_CBT` hook posts `WM_CLOSE` on `HCBT_ACTIVATE`.
 #[doc(hidden)] pub fn cancel_dialog_slot(slot: &Arc<Mutex<Slot>>) {
-    let (still_pending, worker_alive, tid) = {
+    let (still_pending, tid, hwnd_addr) = {
         let mut guard = crate::sync::lock_unpoisoned(slot);
         guard.cancelled = true;
-        (guard.result.is_none(), guard.worker_alive, guard.thread_id)
+        (guard.result.is_none(), guard.thread_id, guard.dialog_hwnd)
     };
     if !still_pending {
         return;
@@ -261,31 +291,12 @@ thread_local! {
     if tid != 0 && close_visible_thread_dialogs(tid) {
         return;
     }
-    if !worker_alive {
-        return;
+    if hwnd_addr != 0 {
+        let hwnd: HWND = ptr::without_provenance_mut(hwnd_addr);
+        // SAFETY: `hwnd` was recorded by the STA worker's `WH_CBT` hook while `Show` is
+        // active; `PostMessageW` is asynchronous and returns 0 if already destroyed.
+        let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
     }
-    // Worker is either still starting up or creating the COM dialog window; retry off the UI
-    // thread without blocking the event loop.
-    let slot = Arc::clone(slot);
-    drop(
-        std::thread::Builder::new()
-            .name("rune-file-dialog-cancel".into())
-            .spawn(move || {
-                for _ in 0..200 {
-                    let (pending, alive, tid) = {
-                        let guard = crate::sync::lock_unpoisoned(&slot);
-                        (guard.result.is_none(), guard.worker_alive, guard.thread_id)
-                    };
-                    if !pending || !alive {
-                        return;
-                    }
-                    if tid != 0 && close_visible_thread_dialogs(tid) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }),
-    );
 }
 
 /// Future resolved when the background STA dialog thread completes. Dropping the future while
@@ -331,6 +342,7 @@ impl Drop for DialogFuture {
         let mut guard = crate::sync::lock_unpoisoned(slot);
         guard.worker_alive = false;
         guard.thread_id = 0;
+        guard.dialog_hwnd = 0;
         guard.result = Some(outcome);
         guard.waker.take()
     };
@@ -436,13 +448,25 @@ impl ComApartment {
     FileDialogError(err.to_string())
 }
 
-/// Clears `slot.thread_id` on scope exit so cancellation never targets a recycled Win32 thread ID.
+/// Unhooks `WH_CBT` and clears `slot.thread_id` / `slot.dialog_hwnd` on scope exit so
+/// cancellation never targets a recycled Win32 thread ID or `HWND`.
 #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
-#[doc(hidden)] pub struct ThreadIdGuard<'a>(#[doc(hidden)] pub &'a Mutex<Slot>);
+#[doc(hidden)] pub struct ThreadIdGuard<'a>(
+    #[doc(hidden)] pub &'a Mutex<Slot>,
+    HHOOK,
+    *const Mutex<Slot>,
+);
 
 impl Drop for ThreadIdGuard<'_> {
     fn drop(&mut self) {
-        crate::sync::lock_unpoisoned(self.0).thread_id = 0;
+        if !self.1.is_null() {
+            // SAFETY: `self.1` was returned by `SetWindowsHookExW` on this thread.
+            let _ = unsafe { UnhookWindowsHookEx(self.1) };
+        }
+        ACTIVE_DIALOG_SLOT.with(|cell| cell.set(self.2));
+        let mut guard = crate::sync::lock_unpoisoned(self.0);
+        guard.thread_id = 0;
+        guard.dialog_hwnd = 0;
     }
 }
 
@@ -450,13 +474,26 @@ impl Drop for ThreadIdGuard<'_> {
 #[doc(hidden)] pub fn register_dialog_thread(slot: &Mutex<Slot>) -> Option<ThreadIdGuard<'_>> {
     // SAFETY: `GetCurrentThreadId` has no preconditions.
     let tid = unsafe { rune_win32::Win32::System::Threading::GetCurrentThreadId() };
-    let mut guard = crate::sync::lock_unpoisoned(slot);
-    if guard.cancelled {
+    {
+        let mut guard = crate::sync::lock_unpoisoned(slot);
+        if guard.cancelled {
+            return None;
+        }
+        guard.thread_id = tid;
+        guard.dialog_hwnd = 0;
+    }
+    let prev_slot = ACTIVE_DIALOG_SLOT.with(|cell| cell.replace(ptr::from_ref(slot)));
+    // SAFETY: `tid` is this thread, `cbt_dialog_proc` is a valid hook proc in this module,
+    // and `ThreadIdGuard::drop` unhooks and restores `ACTIVE_DIALOG_SLOT` before `slot` ends.
+    let hook = unsafe { SetWindowsHookExW(WH_CBT, Some(cbt_dialog_proc), ptr::null_mut(), tid) };
+    if hook.is_null() {
+        ACTIVE_DIALOG_SLOT.with(|cell| cell.set(prev_slot));
+    }
+    let tid_guard = ThreadIdGuard(slot, hook, prev_slot);
+    if crate::sync::lock_unpoisoned(slot).cancelled {
         return None;
     }
-    guard.thread_id = tid;
-    drop(guard);
-    Some(ThreadIdGuard(slot))
+    Some(tid_guard)
 }
 
 #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
@@ -484,11 +521,12 @@ impl Drop for ThreadIdGuard<'_> {
             let dialog: ComPtr<IFileDialog> = open_dialog.cast().map_err(com_error)?;
             // SAFETY: `dialog` is a live COM object created on this STA thread.
             let (_, checkboxes) = unsafe { configure_dialog(&dialog, kind, multiple, options)? };
-            let Some(_tid_guard) = register_dialog_thread(slot) else {
+            let Some(tid_guard) = register_dialog_thread(slot) else {
                 return Ok(cancelled_answer(kind, multiple));
             };
             // SAFETY: `owner` is either null or the parent window's HWND.
             let show_hr = unsafe { (dialog.vtbl().base.Show)(dialog.as_raw(), owner) };
+            drop(tid_guard);
             if show_hr == cancelled_hr {
                 return Ok(cancelled_answer(kind, multiple));
             }
@@ -538,11 +576,12 @@ impl Drop for ThreadIdGuard<'_> {
             // SAFETY: `dialog` is a live COM object created on this STA thread.
             let (original_indices, checkboxes) =
                 unsafe { configure_dialog(&dialog, kind, false, options)? };
-            let Some(_tid_guard) = register_dialog_thread(slot) else {
+            let Some(tid_guard) = register_dialog_thread(slot) else {
                 return Ok(cancelled_answer(kind, false));
             };
             // SAFETY: `owner` is either null or the parent window's HWND.
             let show_hr = unsafe { (dialog.vtbl().base.Show)(dialog.as_raw(), owner) };
+            drop(tid_guard);
             if show_hr == cancelled_hr {
                 return Ok(DialogAnswer::Saved(None));
             }
