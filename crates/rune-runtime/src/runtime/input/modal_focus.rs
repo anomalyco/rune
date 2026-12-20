@@ -343,47 +343,46 @@ impl RuntimeCore {
             let kept = self.kbd.focus.path().is_some_and(|f| !inside(f) && self.node_index(f).is_some_and(|i| self.can_focus(i)));
             cb_dirty |= self.modal_step(app, ModalEvent::Removed { path: gone, kept });
         }
-        let layers: rune_core::SmallVec<(usize, bool), INLINE_MODAL_LAYERS> = match self.kbd.modal_scope.as_ref() {
+        let layers: rune_core::SmallVec<(usize, bool, bool), INLINE_MODAL_LAYERS> = match self.kbd.modal_scope.as_ref() {
             Some(scope) => scope.layers.iter()
-                .filter(|l| l.index < self.tree.nodes.len())
-                .map(|l| (l.index, l.host.is_some()))
+                .filter_map(|l| {
+                    let n = self.tree.get_node(l.index)?;
+                    Some((l.index, l.host.is_some(), !self.kbd.modal_holds(&n.path)))
+                })
                 .collect(),
             None => return cb_dirty,
         };
-        let has_deeper_lost_scoped = self.kbd.pending_focus_step.is_none()
-            && self.focused_or_virtual_host_index().is_none()
-            && layers.iter().any(|&(idx, sc)| {
-                sc && self.tree.get_node(idx).is_some_and(|n| {
-                    self.kbd.modal_holds(&n.path) && self.scoped_modal_lost_focus(idx, &n.path)
-                })
-            });
-        for (i, scoped) in layers {
+        // Open newly mounted modals outermost-first so the modal stack stays innermost-last.
+        for &(i, _, was_new) in &layers {
+            if !was_new { continue; }
             let Some(node) = self.tree.get_node(i) else { continue };
             let path = node.path.clone();
-            let was_new = !self.kbd.modal_holds(&path);
             let inside = self.focused_or_virtual_host_index().is_some_and(|j| self.modal_own_member(i, j));
-            if was_new {
-                // A field in the modal that asked for focus took it earlier in this commit, or a
-                // closing menu handed focus back to its trigger as its pick opened this modal
-                // (`Tx::return_focus`): closing returns to what had focus before.
-                let restore = if inside || returned {
-                    self.kbd.focus_before_commit.as_deref()
-                } else {
-                    self.kbd.focus.path()
-                }
-                .map(|p| self.share_modal_path(p));
-                let is_menu = self.is_menu_or_listbox_modal(i);
-                let opened = if is_menu && !self.kbd.focus.keyboard() { Opened::PointerMenu } else { Opened::Dialog };
-                cb_dirty |= self.modal_step(app, ModalEvent::Opened { path: path.clone(), restore, opened });
-                if !inside {
-                    cb_dirty |= self.modal_step(app, ModalEvent::FocusOutside { path });
-                }
-            } else if !scoped {
+            // A field in the modal that asked for focus took it earlier in this commit, or a
+            // closing menu handed focus back to its trigger as its pick opened this modal
+            // (`Tx::return_focus`): closing returns to what had focus before.
+            let restore = if inside || returned {
+                self.kbd.focus_before_commit.as_deref()
+            } else {
+                self.kbd.focus.path()
+            }
+            .map(|p| self.share_modal_path(p));
+            let is_menu = self.is_menu_or_listbox_modal(i);
+            let opened = if is_menu && !self.kbd.focus.keyboard() { Opened::PointerMenu } else { Opened::Dialog };
+            cb_dirty |= self.modal_step(app, ModalEvent::Opened { path: path.clone(), restore, opened });
+            if !inside {
+                cb_dirty |= self.modal_step(app, ModalEvent::FocusOutside { path });
+            }
+        }
+        // Rescue already-open modals innermost-first so a nested scoped modal (or a scoped modal
+        // inside a window modal) claims lost/disallowed focus before any enclosing layer.
+        for &(i, scoped, was_new) in layers.iter().rev() {
+            if was_new { continue; }
+            let Some(node) = self.tree.get_node(i) else { continue };
+            let path = node.path.clone();
+            if !scoped {
                 let defer_step = self.kbd.pending_focus_step.is_some() && self.focused_or_virtual_host_index().is_none();
-                if !defer_step
-                    && !has_deeper_lost_scoped
-                    && !self.focused_or_virtual_host_index().is_some_and(|j| self.allowed(j))
-                {
+                if !defer_step && !self.focused_or_virtual_host_index().is_some_and(|j| self.allowed(j)) {
                     cb_dirty |= self.modal_step(app, ModalEvent::FocusLost { path });
                 }
             } else {

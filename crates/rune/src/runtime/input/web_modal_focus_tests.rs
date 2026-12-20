@@ -622,3 +622,80 @@ fn scoped_modal_anchored_overlay_keeps_lost_focus_on_modal() {
     assert!(!rt_unmount.state.top.focused);
     assert_eq!(focused_key(&rt_unmount).as_deref(), Some("scoped-dlg"));
 }
+
+#[test]
+fn nested_scoped_modal_rescues_lost_focus_to_inner_modal_first() {
+    struct S {
+        disabled: bool,
+        outer_input: TextEdit,
+        inner_input: TextEdit,
+    }
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        cx.web_focus();
+        let inner_host = col()
+            .key("inner-host")
+            .size(280.0, 200.0)
+            .gap(8.0)
+            .child(button("inner-bg").on_press(|_: &mut S| {}))
+            .child(
+                col().key("inner-dlg")
+                    .size(240.0, 140.0)
+                    .gap(8.0)
+                    .role("dialog")
+                    .modal(true, |_: &mut S| {})
+                    .modal_scope("inner-host")
+                    .child(field("inner-input", &s.inner_input, |s: &mut S| &mut s.inner_input))
+                    .child(
+                        button("inner-action")
+                            .disabled(s.disabled)
+                            .on_press(|s: &mut S| s.disabled = true),
+                    )
+                    .child(button("inner-trailing").on_press(|_: &mut S| {})),
+            );
+        let outer_host = col()
+            .key("outer-host")
+            .size(360.0, 340.0)
+            .gap(8.0)
+            .child(button("outer-bg").on_press(|_: &mut S| {}))
+            .child(
+                col().key("outer-dlg")
+                    .size(320.0, 280.0)
+                    .gap(8.0)
+                    .role("dialog")
+                    .modal(true, |_: &mut S| {})
+                    .modal_scope("outer-host")
+                    .child(field("outer-input", &s.outer_input, |s: &mut S| &mut s.outer_input))
+                    .child(inner_host),
+            );
+        col().key("root").size(400.0, 400.0).child(outer_host)
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            disabled: false,
+            outer_input: TextEdit::new("outer"),
+            inner_input: TextEdit::new("inner"),
+        },
+        view,
+        (400.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.016);
+    assert_eq!(focused_key(&rt).as_deref(), Some("inner-input"));
+
+    // Disabling a clicked button inside the inner scoped modal rescues onto inner-dlg, not outer-dlg.
+    click(&mut rt, "inner-action");
+    assert!(rt.state.disabled);
+    assert!(!rt.state.outer_input.focused && !rt.state.inner_input.focused);
+    assert_eq!(focused_key(&rt).as_deref(), Some("inner-dlg"));
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("inner-trailing"));
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("inner-input"));
+
+    // Explicit Tx::blur inside the inner scoped modal also rescues onto inner-dlg.
+    rt.update(|_, tx| tx.blur());
+    rt.frame(0.016);
+    assert!(!rt.state.outer_input.focused && !rt.state.inner_input.focused);
+    assert_eq!(focused_key(&rt).as_deref(), Some("inner-dlg"));
+}
