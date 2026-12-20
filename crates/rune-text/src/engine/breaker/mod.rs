@@ -360,6 +360,21 @@ impl BrokenParagraph {
         self.glyph_slices.clear();
         self.line_extras.clear();
         self.large_line_item_lens.clear();
+        if self.lines.capacity() == 0 {
+            let est_lines = params.max_width.filter(|&w| w > 1.0).map_or(1, |w| {
+                let run_adv: f32 = self.shaped.runs.iter().map(|r| r.advance).sum();
+                let box_adv: f32 = self.shaped.inline_boxes.iter()
+                    .filter(|b| b.inline_box.kind != InlineBoxKind::OutOfFlow)
+                    .map(|b| b.inline_box.width).sum();
+                (((run_adv + box_adv) / w).ceil() as usize).clamp(1, self.shaped.clusters.len().max(1))
+            });
+            let extra = est_lines.saturating_sub(1)
+                + self.shaped.runs.iter().filter(|r| r.has_multi_span()).count() * 2;
+            self.lines.reserve_exact(est_lines);
+            self.line_byte_ranges.reserve_exact(est_lines);
+            if self.items.capacity() == 0 { self.items.reserve_exact(self.shaped.logical_items.len() + extra); }
+            if self.glyph_slices.capacity() == 0 { self.glyph_slices.reserve_exact(self.shaped.runs.len() + extra); }
+        }
         step::break_into_vecs(
             &self.shaped, params, scratch, &mut self.lines, &mut self.line_byte_ranges,
             &mut self.items, &mut self.glyph_slices, &mut self.line_extras,
@@ -638,6 +653,10 @@ impl<'a> LineSink<'a> {
             || align_override.is_some() || (content_top - top).abs() > 0.0
             || (content_bottom - bottom).abs() > 0.0 || (line_height - (bottom - top)).abs() > 0.0;
         if need_extra {
+            if self.line_extras.capacity() == 0 {
+                let rem = self.lines.capacity().saturating_sub(self.lines.len()).max(1);
+                self.line_extras.reserve_exact(rem);
+            }
             let extra_idx = self.line_extras.len();
             self.line_extras.push(LineExtra {
                 line_index: line_idx as u32, offset: 0.0, indent: line_indent, hanging_advance: hanging_adv,

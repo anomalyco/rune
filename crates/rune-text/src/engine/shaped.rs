@@ -866,10 +866,22 @@ impl ShapedParagraphBuilder {
         mut shaped_boxes: Vec<ShapedInlineBox>,
         mut logical_items: Vec<LogicalItem>,
     ) -> Arc<ShapedParagraph> {
+        let box_len = ordered_boxes.len();
+        let item_len = self.runs.len() + box_len;
+        let is_fresh = recycled_arc.is_none();
         shaped_boxes.clear();
-        shaped_boxes.reserve(ordered_boxes.len());
         logical_items.clear();
-        logical_items.reserve(self.runs.len() + ordered_boxes.len());
+        if is_fresh {
+            if box_len > 0 {
+                shaped_boxes.reserve_exact(box_len);
+            }
+            if item_len > 0 {
+                logical_items.reserve_exact(item_len);
+            }
+        } else {
+            shaped_boxes.reserve(box_len);
+            logical_items.reserve(item_len);
+        }
 
         let has_runs = !self.runs.is_empty();
         let mut box_iter = ordered_boxes.enumerate().peekable();
@@ -900,6 +912,14 @@ impl ShapedParagraphBuilder {
             self.cluster_style_indices.clear();
             if self.cluster_style_indices.capacity() > 0 {
                 self.cluster_style_indices.shrink_to(0);
+            }
+        }
+        if is_fresh {
+            if self.runs.capacity() > self.runs.len() {
+                self.runs.shrink_to_fit();
+            }
+            if self.run_style_indices.capacity() > self.run_style_indices.len() {
+                self.run_style_indices.shrink_to_fit();
             }
         }
 
@@ -1022,3 +1042,7 @@ fn place_inline_box(
     let baseline_offset = if quantize { raw.round() } else { raw };
     ShapedInlineBox { inline_box: ib, bidi_level, span_id, ascent, descent, baseline_offset }
 }
+
+#[cfg(test)]
+#[path = "shaped_tests.rs"]
+mod tests;
