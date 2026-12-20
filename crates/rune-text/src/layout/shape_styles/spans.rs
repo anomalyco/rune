@@ -36,7 +36,7 @@ pub(crate) fn resized_span_ranges(
         .collect()
 }
 
-pub(super) fn layout_has_notdef(layout: &crate::BrokenParagraph) -> bool {
+pub(in crate::layout) fn layout_has_notdef(layout: &crate::BrokenParagraph) -> bool {
     if !layout.shaped.has_notdef {
         debug_assert!(
             !layout.shaped.glyphs.iter().any(|g| g.id == 0)
