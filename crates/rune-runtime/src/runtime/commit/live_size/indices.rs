@@ -68,6 +68,7 @@ impl IndexStamp {
     #[doc(hidden)] pub next_overrides: HashMap<NodeId, MRect>,
     #[doc(hidden)] pub next_origins: Vec<[f32; 2]>,
     #[doc(hidden)] pub place: crate::runtime::anchor::layout::PlaceScratch,
+    #[doc(hidden)] pub measure: text_layout::MeasureScratch,
     #[doc(hidden)] pub released_text: text_layout::ReleasedTextMap,
     #[doc(hidden)] pub saved_flags: Vec<types::NodeGeomFlags>,
     #[doc(hidden)] pub saved_origins: Vec<[f32; 2]>,
@@ -100,7 +101,7 @@ impl LiveSizeScratch {
     #[inline]
     fn clear_transient(&mut self) {
         self.trailing_sizes.clear(); self.rows.clear(); self.resolved.clear();
-        self.next_overrides.clear(); self.next_origins.clear(); self.place.clear(); self.released_text.clear(); self.saved_flags.clear(); self.saved_origins.clear();
+        self.next_overrides.clear(); self.next_origins.clear(); self.place.clear(); self.measure.clear(); self.released_text.clear(); self.saved_flags.clear(); self.saved_origins.clear();
     }
 
     /// Clears all cached and per-pass contents while keeping allocated capacity warm.
@@ -351,6 +352,7 @@ impl LiveSizeScratch {
             .saturating_add(self.next_overrides.capacity().saturating_mul(size_of::<(NodeId, MRect)>().saturating_add(1)))
             .saturating_add(self.released_text.capacity().saturating_mul(size_of::<(usize, text_layout::ReleasedText)>().saturating_add(1)))
             .saturating_add(self.place.retained_bytes())
+            .saturating_add(self.measure.retained_bytes())
     }
 
     /// Clears and shrinks scratch buffers to bounded floors during rest and periodic trim.
@@ -367,6 +369,7 @@ impl LiveSizeScratch {
         shrink_clear(&mut self.saved_origins, 64);
         self.next_overrides.clear(); shrink_map(&mut self.next_overrides, 16);
         self.place.rest();
+        self.measure.rest();
         self.released_text.clear();
         if self.released_text.capacity() > 64 { self.released_text.shrink_to(64); }
     }
@@ -580,15 +583,17 @@ fn nth_direct_child(nodes: &[Node], parent_idx: usize, ord: usize) -> Option<(us
     tables: &types::NodeTables,
     overrides: &HashMap<NodeId, MRect>,
     range: std::ops::Range<usize>,
+    text_nodes: Option<&[usize]>,
     text: &mut TextSystem,
     scale: f32,
     trailing_sizes: &[(usize, [f32; 2])],
     released: &mut text_layout::ReleasedTextMap,
+    measure: &mut text_layout::MeasureScratch,
     reuse_text: bool,
 ) {
     if reuse_text {
-        text_layout::compute_layout_with_trailing_live(
-            taffy, root, room, subtree, nodes, tables, overrides, range, text, scale, trailing_sizes, released,
+        text_layout::compute_layout_with_trailing_live_scratch(
+            taffy, root, room, subtree, nodes, tables, overrides, range, text_nodes, text, scale, trailing_sizes, released, measure,
         );
     } else if subtree {
         text_layout::compute_subtree_layout_with_trailing(

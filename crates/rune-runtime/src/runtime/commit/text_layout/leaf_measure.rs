@@ -40,7 +40,7 @@ use super::*;
 /// with [`El::trailing_on_last_line`](crate::El::trailing_on_last_line).
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn compute_layout_with_trailing(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &[Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
-    compute_layout_inner(taffy, root, room, false, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, false, true);
+    compute_layout_inner(taffy, root, room, false, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, false, true, None, &mut MeasureScratch::default());
 }
 
 /// Like [`compute_layout_with_trailing`], measuring every non-empty unmasked `.secure()` text leaf
@@ -49,14 +49,14 @@ use super::*;
 #[cfg_attr(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn compute_layout_with_trailing_masked(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &[Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
-    compute_layout_inner(taffy, root, room, false, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, true, true);
+    compute_layout_inner(taffy, root, room, false, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, true, true, None, &mut MeasureScratch::default());
 }
 
 /// Like [`compute_layout_with_trailing`], releasing preserved layouts on re-measured leaves so
 /// `TextSystem`'s cache holds the sole `Rc` reference and can re-break in place without cloning.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn compute_layout_with_trailing_mut(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &mut [Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], departing_glides: Option<&mut crate::runtime::motion::tracks::DepartingGlides>) {
-    compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None, None, departing_glides, None), tables, text, scale, trailing_sizes, false, true);
+    compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None, None, departing_glides, None), tables, text, scale, trailing_sizes, false, true, None, &mut MeasureScratch::default());
 }
 
 /// Like [`compute_layout_with_trailing_mut`], also storing freshly measured `Alignment::Start`
@@ -65,21 +65,28 @@ use super::*;
 /// and recording `reused` leaves whose `ParagraphLayout` changed during measurement.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn compute_layout_with_trailing_for_solve(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &mut [Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], reused: &[memo_reuse::ReusedSpan], departing_glides: &mut crate::runtime::motion::tracks::DepartingGlides, para_changed: &mut ChangedParagraphs, has_secure: bool) {
-    compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None, Some(reused), Some(departing_glides), Some(para_changed)), tables, text, scale, trailing_sizes, false, has_secure);
+    compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None, Some(reused), Some(departing_glides), Some(para_changed)), tables, text, scale, trailing_sizes, false, has_secure, None, &mut MeasureScratch::default());
 }
 
 /// Like [`compute_layout_with_trailing_mut`], recording each released leaf's prior layout identity
 /// and elision into `released` (only for stale or width-moved wrapped leaves) for in-place reflow.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn compute_layout_with_trailing_live(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, subtree: bool, nodes: &mut [Node], tables: &types::NodeTables, overrides: &HashMap<NodeId, MRect>, range: std::ops::Range<usize>, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], released: &mut ReleasedTextMap) {
-    compute_layout_inner(taffy, root, room, subtree, NodesRef::Mut(nodes, Some((released, range, overrides)), None, None, None), tables, text, scale, trailing_sizes, false, true);
+    compute_layout_with_trailing_live_scratch(taffy, root, room, subtree, nodes, tables, overrides, range, None, text, scale, trailing_sizes, released, &mut MeasureScratch::default());
+}
+
+/// Like [`compute_layout_with_trailing_live`], reusing caller-pooled `scratch` and optionally
+/// iterating pre-indexed ascending `text_nodes` when capturing wrapped-text `prev_widths`.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn compute_layout_with_trailing_live_scratch(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, subtree: bool, nodes: &mut [Node], tables: &types::NodeTables, overrides: &HashMap<NodeId, MRect>, range: std::ops::Range<usize>, text_nodes: Option<&[usize]>, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], released: &mut ReleasedTextMap, scratch: &mut MeasureScratch) {
+    compute_layout_inner(taffy, root, room, subtree, NodesRef::Mut(nodes, Some((released, range, overrides)), None, None, None), tables, text, scale, trailing_sizes, false, true, text_nodes, scratch);
 }
 
 /// Like [`compute_layout_with_trailing`], rooted at an interior definite-sized ancestor
 /// preserving its parent-space origin.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn compute_subtree_layout_with_trailing(taffy: &mut LayoutEngine, subroot: SlotId, room: Size<AvailableSpace>, nodes: &[Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
-    compute_layout_inner(taffy, subroot, room, true, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, false, true);
+    compute_layout_inner(taffy, subroot, room, true, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, false, true, None, &mut MeasureScratch::default());
 }
 
 #[inline]
@@ -244,18 +251,16 @@ fn compute_layout_inner(
     trailing_sizes: &[(usize, [f32; 2])],
     mask_unmasked_secure: bool,
     has_secure: bool,
+    text_nodes: Option<&[usize]>,
+    scratch: &mut MeasureScratch,
 ) {
     text.forget_diff();
-    let mut min_content_cache: HashMap<(usize, bool), (u64, f32, f32, Option<(f32, f32)>)> = HashMap::default();
-    let mut min_content_width_cache: HashMap<usize, (u64, f32)> = HashMap::default();
-    let prev_widths: Vec<(usize, f32)> = if let NodesRef::Mut(ref ns, Some((_, ref range, overrides)), ..) = nodes {
-        let g = types::NodeGeom { layout: taffy, overrides: Some(overrides), exiting: None, hidden: &[], origins: &[], prev: taffy.boxes_clean_since_apply() };
-        (range.start.min(ns.len())..range.end.min(ns.len())).filter_map(|i| {
-            let n = &ns[i];
-            (n.text_spec().is_some_and(|s| s.wrap) && n.text_layout().is_some_and(|l| matches!(l, TextLayout::Single(_) | TextLayout::Columns(_)))).then(|| (i, content_width(n, g)))
-        }).collect()
-    } else { Vec::new() };
-    let mut dropped_in_measure: HashSet<usize> = HashSet::default();
+    scratch.clear();
+    if let NodesRef::Mut(ref ns, Some((_, ref range, overrides)), ..) = nodes {
+        scratch.fill_prev_widths(taffy, ns, overrides, range, text_nodes);
+    }
+    let MeasureScratch { min_content: min_content_cache, min_content_width: min_content_width_cache, prev_widths, dropped_in_measure } = scratch;
+    let prev_widths = prev_widths.as_slice();
     let measure = |inputs: LayoutInput, ctx: Option<usize>, style: &CompactStyle| {
         let want_baseline = inputs.run_mode == RunMode::PerformLayout;
         let mut leaf_baseline: Option<(f32, f32)> = None;
@@ -272,7 +277,7 @@ fn compute_layout_inner(
             } else {
                 None
             };
-            if nodes.drop_kept_for_measure(i, avail.width, &prev_widths, text, scale, has_secure) {
+            if nodes.drop_kept_for_measure(i, avail.width, prev_widths, text, scale, has_secure) {
                 dropped_in_measure.insert(i);
             }
             let can_store = nodes.can_store_single_line(i) && !dropped_in_measure.contains(&i);
