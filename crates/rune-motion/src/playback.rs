@@ -21,8 +21,9 @@ pub enum AnimLoop {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum PlaybackMode {
-    /// Default clip behavior: indefinite clips run lockstep on the runtime clock; finite clips run
-    /// once from mount time; reduced motion holds the resting `t = 0` pose.
+    /// Default clip behavior: indefinite clips run lockstep on the runtime clock until paused or
+    /// switched to another playback mode (then resume continuously from the current position);
+    /// finite clips run once from mount time; reduced motion holds the resting `t = 0` pose.
     Auto,
     /// Clock-driven playback at `speed` under `loop_mode`.
     Play,
@@ -99,8 +100,9 @@ const fn norm_speed(speed: f32) -> f32 {
 }
 
 impl AnimPlayback {
-    /// Default automatic playback: indefinite clips run lockstep on the runtime clock, finite
-    /// clips run once from mount time, and reduced motion holds `t = 0`.
+    /// Default automatic playback: indefinite clips run lockstep on the runtime clock (resuming
+    /// continuously from the current position after pausing or switching modes), finite clips run
+    /// once from mount time, and reduced motion holds `t = 0`.
     pub const AUTO: Self = Self {
         mode: PlaybackMode::Auto,
         speed: 1.0,
@@ -116,7 +118,8 @@ impl AnimPlayback {
         Self { mode: PlaybackMode::Play, ..Self::AUTO }
     }
 
-    /// Pause playback, holding the current sample position (or `0.0` if newly mounted).
+    /// Pause playback, holding the current sample position (including the unwrapped timestamp of an
+    /// indefinite clip in [`Self::AUTO`], or `0.0` if newly mounted).
     #[inline]
     pub const fn paused() -> Self {
         Self { mode: PlaybackMode::Pause, ..Self::AUTO }
@@ -354,6 +357,12 @@ pub struct PlaybackSample {
 pub struct PlaybackClock {
     clip_t: f64,
     ping_reverse_leg: bool,
+    /// True while `clip_t` holds an unwrapped indefinite-`Auto` timestamp (not wrapped modulo
+    /// `duration`), so `Pause` preserves multi-track phases without setting `hold_end`.
+    unwrapped_auto: bool,
+    /// True after entering a non-`Auto` mode so returning to indefinite `Auto` resumes continuously
+    /// from `clip_t` instead of jumping back to the runtime clock.
+    auto_detached: bool,
     last_t: f64,
     last_restart: u64,
     last_playback: AnimPlayback,
@@ -367,6 +376,8 @@ impl PlaybackClock {
         Self {
             clip_t: 0.0,
             ping_reverse_leg: false,
+            unwrapped_auto: false,
+            auto_detached: false,
             last_t: 0.0,
             last_restart: 0,
             last_playback: AnimPlayback::AUTO,
@@ -426,6 +437,8 @@ impl PlaybackClock {
                 let sample_t = (p as f64) * dur;
                 self.clip_t = sample_t;
                 self.ping_reverse_leg = false;
+                self.unwrapped_auto = false;
+                self.auto_detached = true;
                 self.last_t = now;
                 self.last_restart = playback.restart_token;
                 self.last_playback = playback;
@@ -441,6 +454,8 @@ impl PlaybackClock {
                 let sample_t = s as f64;
                 self.clip_t = sample_t;
                 self.ping_reverse_leg = false;
+                self.unwrapped_auto = false;
+                self.auto_detached = true;
                 self.last_t = now;
                 self.last_restart = playback.restart_token;
                 self.last_playback = playback;
@@ -467,6 +482,7 @@ impl PlaybackClock {
             self.last_restart = playback.restart_token;
             self.last_t = now;
             self.ping_reverse_leg = false;
+            self.unwrapped_auto = false;
             self.clip_t = if playback.speed < 0.0 { dur } else { 0.0 };
         }
 
@@ -488,20 +504,35 @@ impl PlaybackClock {
                 if reduced_motion {
                     self.clip_t = 0.0;
                     self.ping_reverse_leg = false;
+                    self.unwrapped_auto = false;
+                    self.auto_detached = false;
                     self.last_t = now;
                     self.last_restart = playback.restart_token;
                     self.initialized = true;
                     return PlaybackSample { sample_t: 0.0, advancing: false, velocity: 0.0, hold_end: false };
                 }
                 if is_indefinite {
-                    let sample_t = now.max(0.0);
-                    self.clip_t = if dur > 0.0 { sample_t.rem_euclid(dur) } else { 0.0 };
+                    // Keep indefinite `Auto` timestamps unwrapped in `clip_t` because overall clip
+                    // `duration` need not be a common period of all tracks; resume continuously
+                    // from `clip_t` once a non-`Auto` mode has detached from the runtime clock.
+                    let sample_t = if self.initialized && self.auto_detached {
+                        let dt = (now - self.last_t).max(0.0);
+                        let next = self.clip_t + dt;
+                        if next.is_finite() { next.max(0.0) } else { self.clip_t.max(0.0) }
+                    } else {
+                        self.auto_detached = false;
+                        now.max(0.0)
+                    };
+                    self.clip_t = sample_t;
                     self.ping_reverse_leg = false;
+                    self.unwrapped_auto = true;
                     self.last_t = now;
                     self.last_restart = playback.restart_token;
                     self.initialized = true;
                     return PlaybackSample { sample_t, advancing: true, velocity: 1.0, hold_end: false };
                 }
+                self.unwrapped_auto = false;
+                self.auto_detached = false;
                 if !self.initialized {
                     self.clip_t = 0.0;
                     self.ping_reverse_leg = false;
@@ -526,20 +557,23 @@ impl PlaybackClock {
                 if !self.initialized {
                     self.clip_t = 0.0;
                     self.ping_reverse_leg = false;
+                    self.unwrapped_auto = false;
                     self.last_restart = playback.restart_token;
                     self.initialized = true;
                 }
+                self.auto_detached = true;
                 self.last_t = now;
                 PlaybackSample {
                     sample_t: self.clip_t,
                     advancing: false,
                     velocity: 0.0,
-                    hold_end: dur > 0.0 && (self.clip_t - dur).abs() <= 1e-9,
+                    hold_end: !self.unwrapped_auto && dur > 0.0 && (self.clip_t - dur).abs() <= 1e-9,
                 }
             }
             PlaybackMode::Play => {
                 let loop_mode = playback.resolve_loop(is_indefinite);
                 let speed = playback.speed as f64;
+                self.auto_detached = true;
                 if reduced_motion {
                     let sample_t = if playback.reduced_motion_snap && loop_mode == AnimLoop::Once && speed != 0.0 {
                         if speed > 0.0 { dur } else { 0.0 }
@@ -548,6 +582,7 @@ impl PlaybackClock {
                     };
                     self.clip_t = sample_t;
                     self.ping_reverse_leg = false;
+                    self.unwrapped_auto = false;
                     self.last_t = now;
                     self.last_restart = playback.restart_token;
                     self.initialized = true;
@@ -561,9 +596,13 @@ impl PlaybackClock {
                 if !self.initialized {
                     self.clip_t = if speed < 0.0 { dur } else { 0.0 };
                     self.ping_reverse_leg = false;
+                    self.unwrapped_auto = false;
                     self.last_t = now;
                     self.last_restart = playback.restart_token;
                     self.initialized = true;
+                } else if self.unwrapped_auto {
+                    self.clip_t = if dur > 0.0 { self.clip_t.rem_euclid(dur) } else { 0.0 };
+                    self.unwrapped_auto = false;
                 }
                 if speed == 0.0 || dur <= 0.0 {
                     self.last_t = now;
