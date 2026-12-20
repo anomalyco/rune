@@ -86,21 +86,41 @@ impl RuntimeCore {
         took
     }
 
+    #[inline]
+    fn element_key_parent(&self, j: usize) -> Option<usize> {
+        crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
+            .or_else(|| self.tree.get_node(j)?.parent())
+            .filter(|&p| p < self.tree.nodes.len())
+    }
+
+    /// Innermost active modal enclosing `start` (including `modal_exempt` descendants).
+    pub(crate) fn active_modal_boundary(&self, start: usize) -> Option<usize> {
+        self.kbd.modal_scope.as_ref()?;
+        if let Some(m) = self.modal_containing(start) { return Some(m); }
+        let len = self.tree.nodes.len();
+        if start >= len || !self.is_modal_exempt(start) { return None; }
+        std::iter::successors(self.element_key_parent(start), |&j| self.element_key_parent(j))
+            .take(len)
+            .find_map(|j| self.modal_containing(j).or_else(|| self.is_active_modal(j).then_some(j)))
+    }
+
+    #[inline]
+    pub(crate) fn in_modal_boundary(&self, modal: usize, j: usize) -> bool {
+        self.modal_own_member(modal, j)
+            || (self.is_modal_exempt(j) && self.active_modal_boundary(j) == Some(modal))
+    }
+
     // Step through a portal root's logical owner so element key dispatch aligns with `key_layer`
-    // and `focus_within`, stopping at modal (`allowed`/`modal_own_member`), exiting, or `layer_scope`.
+    // and `focus_within`, stopping at modal (`allowed`/`in_modal_boundary`), exiting, or `layer_scope`.
     pub(super) fn dispatch_element_keys(&self, app: &mut dyn AppDriver, i: usize, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>, preview: bool) -> bool {
         let len = self.tree.nodes.len();
-        let modal = self.modal_containing(i);
-        let mut handlers: Vec<_> = std::iter::successors(Some(i).filter(|&k| k < len), |&j| {
-            crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
-                .or_else(|| self.tree.get_node(j)?.parent())
-                .filter(|&p| p < len)
-        })
+        let modal = self.active_modal_boundary(i);
+        let mut handlers: Vec<_> = std::iter::successors(Some(i).filter(|&k| k < len), |&j| self.element_key_parent(j))
         .take(len)
         .take_while(|&j| {
             self.allowed(j)
                 && !self.subtree_exiting(j)
-                && modal.is_none_or(|m| self.modal_own_member(m, j))
+                && modal.is_none_or(|m| self.in_modal_boundary(m, j))
                 && layer_scope.is_none_or(|l| self.node_inside_layer(j, l))
         })
         .filter_map(|j| {

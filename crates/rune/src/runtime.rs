@@ -1960,6 +1960,8 @@ pub mod input {
         mod tests;
         #[path = "input/web_modal_focus_tests.rs"]
         mod web_tests;
+        #[path = "input/modal_boundary_tests.rs"]
+        mod boundary_tests;
     }
     #[doc(hidden)]
     #[path = "."]
