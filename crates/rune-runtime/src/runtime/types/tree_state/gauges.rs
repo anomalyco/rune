@@ -47,7 +47,15 @@ fn visual_cold_retained_bytes(
     {
         bytes = bytes
             .saturating_add(rc_hdr)
-            .saturating_add(vr.retained_bytes());
+            .saturating_add(vr.own_retained_bytes());
+        if let Some(ex) = vr.extra.get()
+            && (vr.extra.strong_count() == 1
+                || (!skip_shared && seen.insert(std::ptr::from_ref(ex).addr())))
+        {
+            bytes = bytes
+                .saturating_add(rc_hdr)
+                .saturating_add(ex.retained_bytes());
+        }
     }
     bytes
 }

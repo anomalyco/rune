@@ -150,7 +150,7 @@ pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested
 pub use virtual_list::{ScrollAnchor, VirtualFill};
 pub use virtual_rows::{GridSection, GridSectionItem};
 #[doc(hidden)] pub use visual::{ClipAxes, DEFAULT_PERSPECTIVE_PT, PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, Transform3d, VisualColdSlot, VisualFlags, shape_has_unquantized_op, shape_has_unshiftable_ops};
-pub use visual::{Visual, VisualCold, VisualRare};
+pub use visual::{Visual, VisualCold, VisualRare, VisualRareExtra};
 #[doc(hidden)] pub use visuals::{GradientGeometry, LinearMask, RadialGradient, ScreenUnitOverride};
 pub use visuals::{DotCycle, DotCycleDot, LayerFilter, Outline, RadialRadius, ScaleMode, ScreenScale, Shadow, lottie, lottie_fit, lottie_static};
 

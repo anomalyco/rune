@@ -17,11 +17,7 @@ impl El {
         /// with that spread.
         [fn(e)] border / set_border(width: f32, c: Color) => {
             e.vis.set_border(width, c);
-            if let Some(rare) = e.vis.cold.rare_get_mut_if_some() {
-                rare.border_bottom = None;
-                rare.border_linear = None;
-                rare.border_sides = None;
-            }
+            clear_border_overrides(&mut e.vis.cold);
         };
         [fn(e)] opacity / set_opacity(o: f32) => { if o < 1.0 { rune_core::render_used::mark_layer_isolation(); rune_core::render_used::mark_effect_warm(); } e.vis.opacity = o; };
         /// Clip children to this box with soft gradient edges (never a hard crop).
@@ -335,7 +331,7 @@ impl El {
             { rune_core::render_used::mark_layer_isolation(); e.set_clip_with_axes([left, top, right, bottom].map(Self::neg_clip_fade), crate::el::ClipAxes::Both); };
         /// Removes any linear alpha mask set by [`Self::mask_linear`], [`Self::mask_fade_x`], or
         /// [`Self::mask_fade_y`]. No-op without cold allocation when no mask is set.
-        [el(e)] clear_mask() => if let Some(rare) = e.vis.cold.rare_get_mut_if_some() { rare.mask = None; };
+        [el(e)] clear_mask() => if let Some(extra) = e.vis.cold.rare_extra_get_mut_if(|ex| ex.mask.is_some()) { extra.mask = None; };
     }
 
     /// A border with its own width on each side, `[top, right, bottom, left]` points, in one
@@ -351,11 +347,17 @@ impl El {
         self.vis
             .set_border(widths.into_iter().fold(0.0, f32::max), c);
         let uniform = widths.iter().all(|&w| w == widths[0]);
-        if !uniform || self.vis.cold.rare_get().is_some() {
-            let cold = self.vis.cold_mut();
-            cold.border_bottom = None;
-            cold.border_linear = None;
-            cold.border_sides = (!uniform).then_some(widths);
+        let next_sides = (!uniform).then_some(widths);
+        let clear_extra = has_extra_border_override(&self.vis.cold);
+        if clear_extra
+            || self.vis.cold.rare_get().map_or(next_sides.is_some(), |r| r.border_sides != next_sides)
+        {
+            let rare = &mut *self.vis.cold_mut().rare;
+            if clear_extra && let Some(extra) = rare.extra.get_mut_if_some() {
+                extra.border_bottom = None;
+                extra.border_linear = None;
+            }
+            rare.border_sides = next_sides;
         }
         self
     }
@@ -400,11 +402,7 @@ impl El {
             .flatten()
         else {
             self.vis.set_border(0.0, Color::TRANSPARENT);
-            if let Some(rare) = self.vis.cold.rare_get_mut_if_some() {
-                rare.border_bottom = None;
-                rare.border_sides = None;
-                rare.border_linear = None;
-            }
+            clear_border_overrides(&mut self.vis.cold);
             return self;
         };
         let first = rg.stops[0].1;
@@ -550,10 +548,20 @@ impl El {
     /// Filters run before this mask; nested masks intersect without moving corners (using a layer
     /// for complex intersections). Hit testing uses the rectangular clip bounds.
     pub fn clip_rounded(mut self, radius: f32) -> Self {
-        if let Some(rare) = self.vis.cold.rare_get_mut_if_some() {
-            rare.clip_corners = None;
+        if let Some(extra) = self.vis.cold.rare_extra_get_mut_if(|ex| ex.clip_corners.is_some()) {
+            extra.clip_corners = None;
         }
-        rune_core::render_used::mark_layer_isolation(); self.vis.cold_mut().clip_radius = Some(radius.max(0.0));
+        rune_core::render_used::mark_layer_isolation();
+        let next = radius.max(0.0);
+        if self
+            .vis
+            .cold
+            .get()
+            .and_then(|c| c.clip_radius)
+            .is_none_or(|cur| cur.to_bits() != next.to_bits())
+        {
+            self.vis.cold_mut().clip_radius = Some(next);
+        }
         self
     }
 
@@ -691,9 +699,30 @@ impl El {
     pub fn occludes(mut self, on: bool) -> Self {
         if !on {
             self.vis.cold_mut().no_occlude = true;
-        } else if let Some(r) = self.vis.cold.rare_get_mut_if_some() {
-            r.no_occlude = false;
+        } else if let Some(extra) = self.vis.cold.rare_extra_get_mut_if(|ex| ex.no_occlude) {
+            extra.no_occlude = false;
         }
         self
+    }
+}
+
+#[inline(always)]
+fn has_extra_border_override(cold: &crate::el::VisualColdSlot) -> bool {
+    cold.rare_extra_get()
+        .is_some_and(|ex| ex.border_bottom.is_some() || ex.border_linear.is_some())
+}
+
+#[inline]
+fn clear_border_overrides(cold: &mut crate::el::VisualColdSlot) {
+    let clear_sides = cold.rare_get().is_some_and(|r| r.border_sides.is_some());
+    let clear_extra = has_extra_border_override(cold);
+    if (clear_sides || clear_extra)
+        && let Some(rare) = cold.rare_get_mut_if_some()
+    {
+        rare.border_sides = None;
+        if clear_extra && let Some(extra) = rare.extra.get_mut_if_some() {
+            extra.border_bottom = None;
+            extra.border_linear = None;
+        }
     }
 }
