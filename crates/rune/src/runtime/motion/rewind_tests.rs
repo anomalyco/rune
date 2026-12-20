@@ -915,7 +915,8 @@ fn incremental_rewind_target_cache_carries_surviving_nodes_and_invalidates_on_br
         let core = rt.core_mut();
         let lists = core.node_lists();
         let ng = core.tree.nodes_gen().wrapping_add(1);
-        let without_last = &lists.rewind_targets[..lists.rewind_targets.len() - 1];
+        let targets = lists.rewind_targets(&core.tree.nodes);
+        let without_last = &targets[..targets.len() - 1];
         let mut c = core.motion.rewind_cache.borrow_mut();
         assert!(!c.rebuild_for_test(tape_id, &core.tree.nodes, ng, epoch, serial, delta_epoch, true, false, without_last, |_| None));
         assert!(!c.is_baseline_synced());
@@ -946,7 +947,7 @@ fn incremental_rewind_target_cache_carries_surviving_nodes_and_invalidates_on_br
             de + de_off,
             true,
             secure,
-            &lists.rewind_targets,
+            lists.rewind_targets(&core.tree.nodes),
             |_| None,
         ));
     }
@@ -966,7 +967,7 @@ fn incremental_rewind_target_cache_carries_surviving_nodes_and_invalidates_on_br
         let lists = core.node_lists();
         let ng = core.tree.nodes_gen();
         let mut c = core.motion.rewind_cache.borrow_mut();
-        assert!(!c.rebuild_for_test(tid, &core.tree.nodes, ng, ep, ser, de, true, false, &lists.rewind_targets, |_| None));
+        assert!(!c.rebuild_for_test(tid, &core.tree.nodes, ng, ep, ser, de, true, false, lists.rewind_targets(&core.tree.nodes), |_| None));
         assert!(!c.is_baseline_synced());
         core.tree.nodes[e_idx].path = orig_path;
         core.tree.nodes_changed();
