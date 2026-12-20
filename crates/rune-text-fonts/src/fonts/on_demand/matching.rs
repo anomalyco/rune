@@ -89,7 +89,7 @@ fn match_uncovered(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn collect_matching_urls(
+pub fn collect_matching_urls<S: AsRef<[FontFamilyName<'static>]>>(
     state: &mut OnDemandState,
     aliases: &FamilyAliases,
     fonts: &FontCollection,
@@ -99,8 +99,8 @@ pub fn collect_matching_urls(
     spans: &[Span],
     sans: &[FontFamilyName<'_>],
     mono: &[FontFamilyName<'_>],
-    span_families: &[(Range<usize>, Vec<FontFamilyName<'static>>)],
-    script_families: &[(Range<usize>, Vec<FontFamilyName<'static>>)],
+    span_families: &[(Range<usize>, S)],
+    script_families: &[(Range<usize>, S)],
     routes: &[(Range<usize>, Route)],
     preferred_emoji: Option<&str>,
 ) -> Vec<String> {
@@ -174,7 +174,7 @@ pub fn collect_matching_urls(
             let active_stack: &[FontFamilyName<'_>] = if let Some((_, sf)) =
                 span_families.iter().rfind(|(r, _)| r.start <= a && a < r.end)
             {
-                sf.as_slice()
+                sf.as_ref()
             } else if !mono.is_empty()
                 && spans
                     .iter()
@@ -187,7 +187,7 @@ pub fn collect_matching_urls(
             let script_stack = script_families
                 .iter()
                 .rfind(|(r, _)| r.start <= a && a < r.end)
-                .map(|(_, s)| s.as_slice());
+                .map(|(_, s)| s.as_ref());
             let seg_has_emoji = has_any_emoji_route
                 && routes
                     .iter()
