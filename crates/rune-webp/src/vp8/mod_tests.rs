@@ -3,12 +3,14 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use super::bool_dec::BoolDecoder;
+use super::transform::{yuv420_to_rgb, yuv420_to_rgb_vec};
 use super::tree::DC_PRED;
 use super::{
     B_PRED, COEFF_UPDATE_PROBS, DEFAULT_COEFF_PROBS, LoopFilterHeader, SegmentHeader,
     compute_mb_lf_level, decode_rgba8,
 };
-use crate::DecodeLimits;
+use crate::{DecodeLimits, WebpError};
 
 fn encode_bool_stream(ops: &[(u8, bool)]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -212,4 +214,262 @@ fn minimal_vp8_keyframe_default_seg_uses_abs_q0_and_zero_lf() {
     // With abs_mode=true (q=0): Y = 128 + 1 = 129, U = V = 128 -> RGB = 132 (NOT 255!).
     let expected = (((129 - 16) * 19077 + 8192) >> 14) as u8;
     assert_eq!(rgba, [expected, expected, expected, 255].repeat(256));
+}
+
+#[test]
+fn bool_decoder_eof_edge_probs_and_reference_parity() {
+    struct RefBool<'a> {
+        data: &'a [u8],
+        pos: usize,
+        value: u32,
+        range: u32,
+        count: u32,
+        overread: u32,
+    }
+    impl<'a> RefBool<'a> {
+        fn new(data: &'a [u8]) -> Result<Self, WebpError> {
+            if data.is_empty() {
+                return Err(WebpError::UnexpectedEof);
+            }
+            let (b1, pos, overread) =
+                if data.len() >= 2 { (u32::from(data[1]), 2, 0) } else { (0, 1, 1) };
+            Ok(Self {
+                data,
+                pos,
+                value: (u32::from(data[0]) << 8) | b1,
+                range: 255,
+                count: 0,
+                overread,
+            })
+        }
+        fn read_bit(&mut self, prob: u8) -> Result<bool, WebpError> {
+            let split = 1 + (((self.range - 1) * u32::from(prob)) >> 8);
+            let big_split = split << 8;
+            let bit = if self.value >= big_split {
+                self.range -= split;
+                self.value -= big_split;
+                true
+            } else {
+                self.range = split;
+                false
+            };
+            let shift = (self.range as u8).leading_zeros();
+            self.range <<= shift;
+            let next = self.count + shift;
+            if next >= 8 {
+                let rem = next - 8;
+                let byte = if self.pos < self.data.len() {
+                    let b = self.data[self.pos];
+                    self.pos += 1;
+                    u32::from(b)
+                } else {
+                    self.overread += 1;
+                    if self.overread > 4 {
+                        return Err(WebpError::UnexpectedEof);
+                    }
+                    0
+                };
+                self.value = (self.value << shift) | (byte << rem);
+                self.count = rem;
+            } else {
+                self.value <<= shift;
+                self.count = next;
+            }
+            Ok(bit)
+        }
+    }
+
+    assert_eq!(BoolDecoder::new(&[]).unwrap_err(), WebpError::UnexpectedEof);
+    for &(len, expected_ok) in &[(1usize, 32usize), (2, 40), (7, 80), (8, 88), (9, 96)] {
+        let buf = vec![0u8; len];
+        let mut bd = BoolDecoder::new(&buf).unwrap();
+        for _ in 0..expected_ok {
+            assert_eq!(bd.read_flag(), Ok(false), "len={len}");
+        }
+        assert_eq!(bd.read_flag(), Err(WebpError::UnexpectedEof), "len={len}");
+    }
+
+    let edge_probs = [0u8, 1, 128, 254, 255];
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u8 = || -> u8 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 24) as u8
+    };
+    for case in 0..200usize {
+        let len = (case % 32) + 1;
+        let mut buf = Vec::with_capacity(len);
+        // Valid RFC 6386 Section 7.3 partitions satisfy `data[0] < 255` (`0..=0xfe`).
+        buf.push(next_u8() % 255);
+        for _ in 1..len {
+            buf.push(next_u8());
+        }
+        let mut got = BoolDecoder::new(&buf).unwrap();
+        let mut rref = RefBool::new(&buf).unwrap();
+        for step in 0..(len * 10 + 64) {
+            let prob = match case % 3 {
+                0 => edge_probs[step % edge_probs.len()],
+                1 => edge_probs[(next_u8() as usize) % edge_probs.len()],
+                _ => next_u8(),
+            };
+            let g = got.read_bit(prob);
+            let r = rref.read_bit(prob);
+            assert_eq!(g, r, "case={case} len={len} step={step} prob={prob}");
+            if g.is_err() {
+                break;
+            }
+        }
+    }
+
+    // `data[0] == 0xff` is unencodable per RFC 6386 and must terminate cleanly without panicking.
+    for len in 1..=17usize {
+        let buf = vec![0xffu8; len];
+        let mut bd = BoolDecoder::new(&buf).unwrap();
+        let mut hit_eof = false;
+        for _ in 0..(len * 10 + 64) {
+            if bd.read_bit(127).is_err() {
+                hit_eof = true;
+                break;
+            }
+        }
+        assert!(hit_eof, "len={len}");
+    }
+
+    // Round-trip `read_literal` and `read_signed` across 8-byte refill and trailing-zero trimming.
+    let mut ops = Vec::new();
+    let push_lit = |ops: &mut Vec<(u8, bool)>, val: u32, n: u32| {
+        for i in (0..n).rev() {
+            ops.push((128, ((val >> i) & 1) != 0));
+        }
+    };
+    let push_signed = |ops: &mut Vec<(u8, bool)>, val: i32, n: u32| {
+        push_lit(ops, val.unsigned_abs(), n);
+        ops.push((128, val < 0));
+    };
+    for _ in 0..4 {
+        push_lit(&mut ops, 0, 0);
+        push_lit(&mut ops, 1, 1);
+        push_lit(&mut ops, 0x5a, 7);
+        push_lit(&mut ops, 0xff, 8);
+        push_lit(&mut ops, 0xbeef, 16);
+        push_signed(&mut ops, 0, 1);
+        push_signed(&mut ops, -1, 1);
+        push_signed(&mut ops, 7, 4);
+        push_signed(&mut ops, -8, 4);
+        push_signed(&mut ops, 127, 7);
+        push_signed(&mut ops, -127, 7);
+    }
+    let mut encoded = encode_bool_stream(&ops);
+    for _ in 0..2 {
+        if encoded.len() > 1 && encoded.last() == Some(&0) {
+            encoded.pop();
+        }
+    }
+    let mut bd = BoolDecoder::new(&encoded).unwrap();
+    for _ in 0..4 {
+        assert_eq!(bd.read_literal(0).unwrap(), 0);
+        assert_eq!(bd.read_literal(1).unwrap(), 1);
+        assert_eq!(bd.read_literal(7).unwrap(), 0x5a);
+        assert_eq!(bd.read_literal(8).unwrap(), 0xff);
+        assert_eq!(bd.read_literal(16).unwrap(), 0xbeef);
+        assert_eq!(bd.read_signed(1).unwrap(), 0);
+        assert_eq!(bd.read_signed(1).unwrap(), -1);
+        assert_eq!(bd.read_signed(4).unwrap(), 7);
+        assert_eq!(bd.read_signed(4).unwrap(), -8);
+        assert_eq!(bd.read_signed(7).unwrap(), 127);
+        assert_eq!(bd.read_signed(7).unwrap(), -127);
+    }
+}
+
+#[test]
+fn yuv420_to_rgb_matches_scalar_across_parities_extremes_and_wide_rows() {
+    fn scalar<const N: usize>(
+        w: usize,
+        h: usize,
+        yp: &[u8],
+        up: &[u8],
+        vp: &[u8],
+        ys: usize,
+        uvs: usize,
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(w * h * N);
+        for y in 0..h {
+            let yr = (y + 1) * ys + 1;
+            let uvr = ((y >> 1) + 1) * uvs + 1;
+            for x in 0..w {
+                let luma = (i32::from(yp[yr + x]) - 16) * 19077;
+                let u = i32::from(up[uvr + (x >> 1)]) - 128;
+                let v = i32::from(vp[uvr + (x >> 1)]) - 128;
+                out.push(((luma + 26149 * v + 8192) >> 14).clamp(0, 255) as u8);
+                out.push(((luma - 6419 * u - 13320 * v + 8192) >> 14).clamp(0, 255) as u8);
+                out.push(((luma + 33050 * u + 8192) >> 14).clamp(0, 255) as u8);
+                if N == 4 {
+                    out.push(255);
+                }
+            }
+        }
+        out
+    }
+
+    fn check_dims<const N: usize>(w: usize, h: usize, seed: &mut u64) {
+        let mut next = || -> u8 {
+            *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (*seed >> 33) as u8
+        };
+        let ys = w + 5;
+        let uvs = w.div_ceil(2) + 3;
+        let yp: Vec<u8> = (0..(h + 2) * ys).map(|_| next()).collect();
+        let up: Vec<u8> = (0..(h.div_ceil(2) + 2) * uvs).map(|_| next()).collect();
+        let vp: Vec<u8> = (0..(h.div_ceil(2) + 2) * uvs).map(|_| next()).collect();
+        let exp = scalar::<N>(w, h, &yp, &up, &vp, ys, uvs);
+
+        let mut slice_dst = vec![0xaau8; w * h * N];
+        yuv420_to_rgb::<N>(w, h, &yp, &up, &vp, ys, uvs, &mut slice_dst);
+        assert_eq!(slice_dst, exp, "slice N={N} {w}x{h}");
+
+        let mut vec_dst = Vec::with_capacity(w * h * N);
+        yuv420_to_rgb_vec::<N>(w, h, &yp, &up, &vp, ys, uvs, &mut vec_dst);
+        assert_eq!(vec_dst, exp, "vec N={N} {w}x{h}");
+        assert_eq!(vec_dst.capacity(), w * h * N);
+    }
+
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    for &(w, h) in &[
+        (0, 0),
+        (1, 1),
+        (1, 2),
+        (2, 1),
+        (2, 2),
+        (3, 3),
+        (4, 4),
+        (17, 19),
+        (1023, 3),
+        (1024, 3),
+        (1025, 3),
+        (1365, 3),
+        (1367, 3),
+    ] {
+        check_dims::<3>(w, h, &mut seed);
+        check_dims::<4>(w, h, &mut seed);
+    }
+
+    for &yv in &[0u8, 16, 128, 235, 240, 255] {
+        for &uv in &[0u8, 16, 128, 235, 240, 255] {
+            for &vv in &[0u8, 16, 128, 235, 240, 255] {
+                let yp = [yv; 4 * 4];
+                let up = [uv; 3 * 3];
+                let vp = [vv; 3 * 3];
+                let exp3 = scalar::<3>(3, 3, &yp, &up, &vp, 4, 3);
+                let mut got3 = [0x55u8; 3 * 3 * 3];
+                yuv420_to_rgb::<3>(3, 3, &yp, &up, &vp, 4, 3, &mut got3);
+                assert_eq!(got3.as_slice(), exp3.as_slice());
+
+                let exp4 = scalar::<4>(3, 3, &yp, &up, &vp, 4, 3);
+                let mut got4 = [0x55u8; 3 * 3 * 4];
+                yuv420_to_rgb::<4>(3, 3, &yp, &up, &vp, 4, 3, &mut got4);
+                assert_eq!(got4.as_slice(), exp4.as_slice());
+            }
+        }
+    }
 }

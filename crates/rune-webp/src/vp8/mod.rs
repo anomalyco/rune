@@ -8,11 +8,13 @@ mod tree;
 
 use alloc::vec::Vec;
 
-use crate::error::{DecodeLimits, WebpError, try_alloc_filled};
+use crate::error::{DecodeLimits, WebpError, try_alloc_filled, try_alloc_vec};
 use crate::vp8::bool_dec::BoolDecoder;
 use crate::vp8::loop_filter::{LoopFilterHeader, apply_loop_filter, pack_mb_lf};
 use crate::vp8::pred::{predict_4x4, predict_square};
-use crate::vp8::transform::{QuantFactors, idct4x4_add, idct4x4_add_dc, inverse_wht4x4, yuv420_to_rgb};
+use crate::vp8::transform::{
+    QuantFactors, idct4x4_add, idct4x4_add_dc, inverse_wht4x4, yuv420_to_rgb, yuv420_to_rgb_vec,
+};
 use crate::vp8::tree::{
     B_DC_PRED, B_PRED, BMODE_TREE, COEFF_UPDATE_PROBS, DEFAULT_COEFF_PROBS, KF_BMODE_PROBS,
     KF_UV_MODE_PROBS, KF_YMODE_PROBS, KF_YMODE_TREE, MB_SEGMENT_TREE, UV_MODE_TREE, decode_coeffs,
@@ -115,8 +117,8 @@ pub(crate) fn decode_rgba8_alloc(
     let hdr = parse_header(data, limits)?;
     let len = limits.check_image_bytes(hdr.width, hdr.height, 4)?;
     let planes = decode_planes(data, limits)?;
-    let mut dst = try_alloc_filled(len, 0u8, limits.max_bytes)?;
-    yuv420_to_rgb::<4>(planes.width, planes.height, &planes.y_plane, &planes.u_plane, &planes.v_plane, planes.y_stride, planes.uv_stride, &mut dst);
+    let mut dst = try_alloc_vec(len, limits.max_bytes)?;
+    yuv420_to_rgb_vec::<4>(planes.width, planes.height, &planes.y_plane, &planes.u_plane, &planes.v_plane, planes.y_stride, planes.uv_stride, &mut dst);
     Ok(dst)
 }
 
@@ -140,8 +142,8 @@ pub(crate) fn decode_rgb8_alloc(
     let hdr = parse_header(data, limits)?;
     let len = limits.check_image_bytes(hdr.width, hdr.height, 3)?;
     let planes = decode_planes(data, limits)?;
-    let mut dst = try_alloc_filled(len, 0u8, limits.max_bytes)?;
-    yuv420_to_rgb::<3>(planes.width, planes.height, &planes.y_plane, &planes.u_plane, &planes.v_plane, planes.y_stride, planes.uv_stride, &mut dst);
+    let mut dst = try_alloc_vec(len, limits.max_bytes)?;
+    yuv420_to_rgb_vec::<3>(planes.width, planes.height, &planes.y_plane, &planes.u_plane, &planes.v_plane, planes.y_stride, planes.uv_stride, &mut dst);
     Ok(dst)
 }
 

@@ -2,12 +2,14 @@
 
 use rune_webp::{
     AlphaMode, AnimDecoder, DecodeLimits, WebpError, decode_info, decode_premul_rgba8,
-    decode_rgb8, decode_rgb8_into, decode_rgba8,
+    decode_premul_rgba8_into, decode_rgb8, decode_rgb8_into, decode_rgba8, decode_rgba8_into,
+    premultiply_channel,
 };
 
 use super::{
     BitWriter, encode_vp8l_flat_rgba, encode_vp8l_solid_payload, make_anmf, make_vp8l_chunk,
-    make_vp8x, unhex, vectors::VEC_VP8_SOLID, wrap_riff, write_subimage_single,
+    make_vp8l_flat_payload_from_rgba, make_vp8x, unhex, vectors::VEC_VP8_SOLID, wrap_riff,
+    write_subimage_flat, write_subimage_single,
 };
 
 /// P1-3: `SubtractGreen` on `0xFFFF_FFFF` must wrap per channel without debug-mode `u32` overflow.
@@ -534,4 +536,218 @@ fn alph_rejects_reserved_and_invalid_preprocessing_bits() {
         let webp = wrap_riff(&[(b"VP8X", &vp8x), (b"ALPH", bad), (b"VP8 ", vp8_payload)]);
         assert_eq!(decode_rgba8(&webp, lim), Err(WebpError::InvalidAlpha));
     }
+}
+
+fn write_normal_2sym(bw: &mut BitWriter, alphabet_size: usize, s0: usize, s1: usize) {
+    bw.write_bit(false); // normal canonical prefix code
+    bw.write(0, 4); // num_cl = 4 (slots 17, 18, 0, 1)
+    bw.write(0, 3); // cl[17] = 0
+    bw.write(0, 3); // cl[18] = 0
+    bw.write(1, 3); // cl[0] = 1 -> code 0
+    bw.write(1, 3); // cl[1] = 1 -> code 1
+    bw.write_bit(false); // use_max_symbol = false
+    for sym in 0..alphabet_size {
+        bw.write_bit(sym == s0 || sym == s1);
+    }
+}
+
+/// Verifies direct-RGBA8 `VP8L` decoding across `ColorIndexing` (`bits = 0..=3`) with dirty output
+/// buffers, overlapping and non-overlapping LZ77 backward copies (with and without a color cache),
+/// `RGB8` chunk-boundary unpacking, in-place lossless `ALPH` green extraction, and error paths.
+#[test]
+fn vp8l_direct_rgba_color_indexing_dirty_dst_and_lz77_overlap() {
+    let lim = DecodeLimits::default();
+
+    // 1. ColorIndexing for all four bundling widths (bits = 3, 2, 1, 0), odd widths, multi-row,
+    //    semi-transparent alpha, and out-of-range palette indices (-> [0, 0, 0, 0]).
+    for &(w, h, table_size, width_bits) in
+        &[(9u32, 3u32, 2usize, 3u32), (7, 3, 3, 2), (5, 3, 5, 1), (5, 3, 17, 0)]
+    {
+        let mut pal = Vec::with_capacity(table_size);
+        for i in 0..table_size {
+            pal.push([
+                (i * 37 + 11) as u8,
+                (i * 73 + 29) as u8,
+                (i * 19 + 140) as u8,
+                if i == 0 { 0 } else if i == 1 { 255 } else { (i * 53 + 40) as u8 },
+            ]);
+        }
+        let mut delta = Vec::with_capacity(table_size * 4);
+        delta.extend_from_slice(&pal[0]);
+        for i in 1..table_size {
+            for c in 0..4 {
+                delta.push(pal[i][c].wrapping_sub(pal[i - 1][c]));
+            }
+        }
+        let wu = w as usize;
+        let hu = h as usize;
+        let packed_w = wu.div_ceil(1usize << width_bits);
+        let bpp = 8u32 >> width_bits;
+        let mut packed_rgba = Vec::with_capacity(packed_w * hu * 4);
+        let mut expected_rgba = Vec::with_capacity(wu * hu * 4);
+        let mut expected_rgb = Vec::with_capacity(wu * hu * 3);
+        let mut expected_premul = Vec::with_capacity(wu * hu * 4);
+        let modulus = if width_bits == 3 { table_size } else { table_size + 1 };
+        for y in 0..hu {
+            let mut row_bytes = vec![0u8; packed_w];
+            for x in 0..wu {
+                let idx = (y * wu + x * 3 + 1) % modulus;
+                let shift = ((x & ((1usize << width_bits) - 1)) as u32) * bpp;
+                row_bytes[x >> width_bits] |= (idx as u8) << shift;
+                let px = pal.get(idx).copied().unwrap_or([0; 4]);
+                expected_rgba.extend_from_slice(&px);
+                expected_rgb.extend_from_slice(&px[..3]);
+                expected_premul.extend_from_slice(&[
+                    premultiply_channel(px[0], px[3]),
+                    premultiply_channel(px[1], px[3]),
+                    premultiply_channel(px[2], px[3]),
+                    px[3],
+                ]);
+            }
+            for &g in &row_bytes {
+                // Non-zero decoy R/B/A confirm only the green channel supplies palette indices.
+                packed_rgba.extend_from_slice(&[0xfe, g, 0x01, 0x7f]);
+            }
+        }
+        let mut bw = BitWriter::default();
+        bw.write_bit(true); // transform present
+        bw.write(3, 2); // ColorIndexing
+        bw.write((table_size - 1) as u32, 8);
+        write_subimage_flat(&mut bw, &delta);
+        bw.write_bit(false); // end transforms
+        bw.write_bit(false); // no cache
+        bw.write_bit(false); // no meta
+        bw.write_flat_group(280);
+        for px in packed_rgba.chunks_exact(4) {
+            bw.write_rev_u8(px[1]);
+            bw.write_rev_u8(px[0]);
+            bw.write_rev_u8(px[2]);
+            bw.write_rev_u8(px[3]);
+        }
+        let webp = wrap_riff(&[(b"VP8L", &make_vp8l_chunk(w, h, true, &bw.finish()))]);
+
+        assert_eq!(decode_rgba8(&webp, lim).unwrap().pixels, expected_rgba, "bits={width_bits}");
+        let mut dirty_rgba = vec![0xaau8; wu * hu * 4];
+        decode_rgba8_into(&webp, &mut dirty_rgba, lim).unwrap();
+        assert_eq!(dirty_rgba, expected_rgba, "dirty bits={width_bits}");
+        let mut dirty_premul = vec![0xaau8; wu * hu * 4];
+        decode_premul_rgba8_into(&webp, &mut dirty_premul, lim).unwrap();
+        assert_eq!(dirty_premul, expected_premul, "premul bits={width_bits}");
+        assert_eq!(decode_rgb8(&webp, lim).unwrap().pixels, expected_rgb, "rgb bits={width_bits}");
+        let mut dirty_rgb = vec![0x55u8; wu * hu * 3];
+        decode_rgb8_into(&webp, &mut dirty_rgb, lim).unwrap();
+        assert_eq!(dirty_rgb, expected_rgb, "rgb_into bits={width_bits}");
+    }
+
+    // 2. RGB8 alloc unpacking across the 64-pixel stack-chunk boundary (70x2 = 140 pixels).
+    let mut wide_rgba = Vec::with_capacity(140 * 4);
+    let mut wide_rgb = Vec::with_capacity(140 * 3);
+    for i in 0..140u32 {
+        let px = [(i * 11) as u8, (i * 23 + 7) as u8, (i * 41 + 99) as u8, (i * 5) as u8];
+        wide_rgba.extend_from_slice(&px);
+        wide_rgb.extend_from_slice(&px[..3]);
+    }
+    let wide_webp = encode_vp8l_flat_rgba(70, 2, &wide_rgba);
+    assert_eq!(decode_rgb8(&wide_webp, lim).unwrap().pixels, wide_rgb);
+
+    // 3. LZ77 backward copies (dist = 1, 2, 3, 4, width - 1, width overlapping, plus non-overlapping)
+    //    with both `cache_bits = 0` and `cache_bits = 2` on a 6x4 (24-pixel) frame.
+    let lz_cases = [
+        (1u8, 0u32, 0u32, 1usize, 262usize, 2u32, 3u32, 12usize),
+        (4, 1, 1, 2, 262, 2, 3, 12),
+        (7, 2, 1, 3, 262, 2, 3, 12),
+        (8, 3, 7, 4, 262, 2, 3, 12),
+        (3, 0, 0, 5, 262, 2, 3, 12),
+        (0, 0, 0, 6, 262, 2, 3, 12),
+        (0, 0, 0, 6, 259, 0, 0, 4),
+    ];
+    for &cache_bits in &[0u32, 2] {
+        let green_size = 280 + if cache_bits > 0 { 1usize << cache_bits } else { 0 };
+        for &(dist_sym, dist_eb, dist_extra, dist, len_sym, len_eb, len_extra, length) in &lz_cases
+        {
+            let lit_count = 24 - length;
+            let mut expected = Vec::with_capacity(24);
+            for i in 0..lit_count {
+                expected.push([(i * 19 + 3) as u8, 10, (i * 29 + 5) as u8, (i * 17 + 200) as u8]);
+            }
+            for _ in 0..length {
+                let px = expected[expected.len() - dist];
+                expected.push(px);
+            }
+            let expected_bytes: Vec<u8> = expected.iter().copied().flatten().collect();
+
+            let mut bw = BitWriter::default();
+            bw.write_bit(false); // no transforms
+            if cache_bits > 0 {
+                bw.write_bit(true);
+                bw.write(cache_bits, 4);
+            } else {
+                bw.write_bit(false);
+            }
+            bw.write_bit(false); // no meta
+            write_normal_2sym(&mut bw, green_size, 10, len_sym);
+            bw.write_normal_flat_256(256); // red
+            bw.write_normal_flat_256(256); // blue
+            bw.write_normal_flat_256(256); // alpha
+            bw.write_simple_1(dist_sym);
+            for &px in &expected[..lit_count] {
+                bw.write_bit(false); // green literal 10
+                bw.write_rev_u8(px[0]);
+                bw.write_rev_u8(px[2]);
+                bw.write_rev_u8(px[3]);
+            }
+            bw.write_bit(true); // length symbol
+            if len_eb > 0 {
+                bw.write(len_extra, len_eb);
+            }
+            if dist_eb > 0 {
+                bw.write(dist_extra, dist_eb);
+            }
+            let webp = wrap_riff(&[(b"VP8L", &make_vp8l_chunk(6, 4, true, &bw.finish()))]);
+            assert_eq!(
+                decode_rgba8(&webp, lim).unwrap().pixels,
+                expected_bytes,
+                "cache={cache_bits} dist={dist} len={length}"
+            );
+            let mut dirty = vec![0x99u8; 24 * 4];
+            decode_rgba8_into(&webp, &mut dirty, lim).unwrap();
+            assert_eq!(dirty, expected_bytes, "dirty cache={cache_bits} dist={dist} len={length}");
+        }
+    }
+
+    // 4. Lossless `ALPH` (method = 1) in-place green-channel extraction with arbitrary values.
+    let solid_vp8 = unhex(VEC_VP8_SOLID);
+    let vp8_len = u32::from_le_bytes(solid_vp8[16..20].try_into().unwrap()) as usize;
+    let vp8_payload = &solid_vp8[20..20 + vp8_len];
+    let mut alpha_src = Vec::with_capacity(256 * 4);
+    let mut alpha_exp = Vec::with_capacity(256);
+    for i in 0..256usize {
+        let a = ((i * 59 + 13) & 0xff) as u8;
+        alpha_src.extend_from_slice(&[(i * 7) as u8, a, (i * 11) as u8, 255]);
+        alpha_exp.push(a);
+    }
+    let mut alph_chunk = vec![1u8]; // compression = 1 (VP8L), filter = 0
+    alph_chunk.extend_from_slice(&make_vp8l_flat_payload_from_rgba(&alpha_src));
+    let alph_webp = wrap_riff(&[
+        (b"VP8X", &make_vp8x(1 << 4, 16, 16)),
+        (b"ALPH", &alph_chunk),
+        (b"VP8 ", vp8_payload),
+    ]);
+    let alph_dec = decode_rgba8(&alph_webp, lim).unwrap();
+    let got_alpha: Vec<u8> = alph_dec.pixels.chunks_exact(4).map(|p| p[3]).collect();
+    assert_eq!(got_alpha, alpha_exp);
+
+    // 5. Error case: LZ77 back-reference distance exceeding decoded prefix (`dist = 1` at `pos = 0`).
+    let mut bw_oob = BitWriter::default();
+    bw_oob.write_bit(false);
+    bw_oob.write_bit(false);
+    bw_oob.write_bit(false);
+    write_normal_2sym(&mut bw_oob, 280, 10, 259);
+    bw_oob.write_simple_1(0);
+    bw_oob.write_simple_1(0);
+    bw_oob.write_simple_1(255);
+    bw_oob.write_simple_1(1); // dist = 1
+    bw_oob.write_bit(true); // backref at pos = 0
+    let oob_webp = wrap_riff(&[(b"VP8L", &make_vp8l_chunk(2, 2, false, &bw_oob.finish()))]);
+    assert_eq!(decode_rgba8(&oob_webp, lim), Err(WebpError::InvalidBitstream));
 }

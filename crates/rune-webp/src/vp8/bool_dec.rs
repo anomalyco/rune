@@ -9,13 +9,17 @@ use crate::error::WebpError;
 const MAX_OVERREAD_BYTES: u32 = 4;
 
 /// Stateful Boolean arithmetic decoder operating on one VP8 partition slice.
+///
+/// `value` is MSB-aligned in a 64-bit register: bits `63..=56` hold the active arithmetic window
+/// and bits `55..=0` hold prefetched lookahead bits, with all bits below the `count + 8` valid
+/// MSB-aligned bits kept zero. `count` stores the number of valid buffered bits below bit 56
+/// (`1..=56` between successful `read_bit` calls).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BoolDecoder<'a> {
     data: &'a [u8],
-    pos: usize,
-    value: u32,
+    value: u64,
     range: u32,
-    count: u32,
+    count: i32,
     overread: u32,
 }
 
@@ -25,20 +29,68 @@ impl<'a> BoolDecoder<'a> {
         if data.is_empty() {
             return Err(WebpError::UnexpectedEof);
         }
-        let b0 = u32::from(data[0]);
-        let (b1, pos, overread) = if data.len() >= 2 {
-            (u32::from(data[1]), 2, 0)
+        if let Some(chunk) = data.first_chunk::<8>() {
+            return Ok(Self {
+                data: &data[8..],
+                value: u64::from_be_bytes(*chunk),
+                range: 255,
+                count: 56,
+                overread: 0,
+            });
+        }
+        let mut dec = Self { data, value: 0, range: 255, count: -8, overread: 0 };
+        dec.refill_slow()?;
+        Ok(dec)
+    }
+
+    /// Refills 7 bytes (56 bits) via a single big-endian load when at least 8 bytes remain,
+    /// falling back to [`Self::refill_slow`] near the end of the partition.
+    ///
+    /// Invoked only when `self.count` is in `-6..=0` (`valid_bits` in `2..=8`).
+    #[inline]
+    fn refill(&mut self) -> Result<(), WebpError> {
+        if let Some(chunk) = self.data.first_chunk::<8>() {
+            let valid_bits = (self.count + 8) as u32;
+            let word = u64::from_be_bytes(*chunk) & !0xffu64;
+            self.value |= word >> valid_bits;
+            self.data = &self.data[7..];
+            self.count += 56;
+            Ok(())
         } else {
-            (0, 1, 1)
-        };
-        Ok(Self { data, pos, value: (b0 << 8) | b1, range: 255, count: 0, overread })
+            self.refill_slow()
+        }
+    }
+
+    /// Byte-by-byte refill near EOF, exposing at most one synthetic zero byte past the slice end
+    /// when `self.count <= 0` so EOF triggers on the exact same shift boundary as a 1-byte reader.
+    #[cold]
+    #[inline(never)]
+    fn refill_slow(&mut self) -> Result<(), WebpError> {
+        while self.count <= 48 {
+            let Some((&byte, rest)) = self.data.split_first() else {
+                break;
+            };
+            self.data = rest;
+            let shift = (48 - self.count) as u32;
+            self.value |= u64::from(byte) << shift;
+            self.count += 8;
+        }
+        while self.count <= 0 {
+            self.overread = self.overread.saturating_add(1);
+            if self.overread > MAX_OVERREAD_BYTES {
+                return Err(WebpError::UnexpectedEof);
+            }
+            // Low bits below `count + 8` are already zero; advancing `count` exposes 8 zero bits.
+            self.count += 8;
+        }
+        Ok(())
     }
 
     /// Decodes a single Boolean symbol whose probability of being `false` (`0`) is `prob / 256`.
     #[inline]
     pub(crate) fn read_bit(&mut self, prob: u8) -> Result<bool, WebpError> {
         let split = 1 + (((self.range - 1) * u32::from(prob)) >> 8);
-        let big_split = split << 8;
+        let big_split = u64::from(split) << 56;
         let bit = if self.value >= big_split {
             self.range -= split;
             self.value -= big_split;
@@ -51,25 +103,10 @@ impl<'a> BoolDecoder<'a> {
         // `self.range` is strictly in `1..=255`, so `leading_zeros` is in `0..=7`.
         let shift = (self.range as u8).leading_zeros();
         self.range <<= shift;
-        let next_count = self.count + shift;
-        if next_count >= 8 {
-            let rem = next_count - 8;
-            let byte = if self.pos < self.data.len() {
-                let b = self.data[self.pos];
-                self.pos += 1;
-                u32::from(b)
-            } else {
-                self.overread += 1;
-                if self.overread > MAX_OVERREAD_BYTES {
-                    return Err(WebpError::UnexpectedEof);
-                }
-                0
-            };
-            self.value = (self.value << shift) | (byte << rem);
-            self.count = rem;
-        } else {
-            self.value <<= shift;
-            self.count = next_count;
+        self.value <<= shift;
+        self.count -= shift as i32;
+        if self.count <= 0 {
+            self.refill()?;
         }
         Ok(bit)
     }

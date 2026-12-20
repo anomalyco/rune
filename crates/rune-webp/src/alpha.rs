@@ -33,12 +33,12 @@ pub(crate) fn decode_alpha(
             buf
         }
         1 => {
-            let argb = vp8l::decode_payload(payload, width, height, limits)?;
-            let mut buf = try_alloc_filled(count, 0u8, limits.max_bytes)?;
-            for (dst, &px) in buf.iter_mut().zip(argb.iter()) {
+            let mut buf = vp8l::decode_payload_rgba(payload, width, height, limits)?;
+            for i in 0..count {
                 // RFC 9649 Section 2.7.1.3: alpha samples are carried in the green channel.
-                *dst = ((px >> 8) & 0xff) as u8;
+                buf[i] = buf[i * 4 + 1];
             }
+            buf.truncate(count);
             buf
         }
         _ => return Err(WebpError::UnsupportedFormat),
