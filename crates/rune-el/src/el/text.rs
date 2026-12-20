@@ -55,17 +55,27 @@ fn rich_shared_inner(content: TextStr, spans: Rc<[Span]>) -> El {
     e
 }
 
-fn apply_hanging_indent(t: &mut TextSpec, next: crate::text::HangingIndent) {
-    if next.is_none() {
-        if let Some(rare) = t
-            .cold
-            .get_mut_if_some()
-            .and_then(|c| c.rare.get_mut_if_some())
-        {
-            rare.hanging_indent = next;
+fn apply_hanging_indent(
+    text: &mut Option<crate::cold::SharedBox<TextSpec>>,
+    next: crate::text::HangingIndent,
+) {
+    if text
+        .as_deref()
+        .is_some_and(|spec| spec.cold.hanging_indent != next)
+        && let Some(t) = text.as_mut()
+    {
+        if next.is_none() {
+            if let Some(extra) = t
+                .cold
+                .get_mut_if_some()
+                .and_then(|c| c.rare.get_mut_if_some())
+                .and_then(|r| r.extra.get_mut_if_some())
+            {
+                extra.hanging_indent = next;
+            }
+        } else {
+            t.cold.hanging_indent = next;
         }
-    } else if t.cold.hanging_indent != next {
-        t.cold.hanging_indent = next;
     }
 }
 
@@ -332,10 +342,8 @@ impl El {
         ///     .hanging_indent(64.0);
         /// ```
         [fn(e)] hanging_indent / set_hanging_indent(points: f32) => {
-            if let Some(next) = crate::text::HangingIndent::points(points)
-                && let Some(t) = &mut e.text
-            {
-                apply_hanging_indent(t, next);
+            if let Some(next) = crate::text::HangingIndent::points(points) {
+                apply_hanging_indent(&mut e.text, next);
             }
         };
         /// Indents every wrapped continuation line of each paragraph by the shaped advance of that
@@ -356,9 +364,7 @@ impl El {
         ///     .hanging_indent_chars(9);
         /// ```
         [fn(e)] hanging_indent_chars / set_hanging_indent_chars(chars: usize) => {
-            if let Some(t) = &mut e.text {
-                apply_hanging_indent(t, crate::text::HangingIndent::chars(chars));
-            }
+            apply_hanging_indent(&mut e.text, crate::text::HangingIndent::chars(chars));
         };
         /// Attaches optional per-source-line horizontal layout overrides to a [`text`](crate::text()),
         /// [`rich`], or [`text_input`] element.
@@ -385,8 +391,14 @@ impl El {
                 }
             } else if let Some(t) = &mut e.text {
                 if layouts.is_empty() {
-                    if let Some(rare) = t.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
-                        rare.line_layouts.clear();
+                    if !t.cold.line_layouts.is_empty()
+                        && let Some(extra) = t
+                            .cold
+                            .get_mut_if_some()
+                            .and_then(|c| c.rare.get_mut_if_some())
+                            .and_then(|r| r.extra.get_mut_if_some())
+                    {
+                        extra.line_layouts.clear();
                     }
                 } else if t.cold.line_layouts != layouts {
                     t.cold.line_layouts = layouts;
@@ -430,8 +442,13 @@ impl El {
         [fn(e)] line_height_mode / set_line_height_mode(mode: crate::text::LineHeightMode) => {
             if let Some(t) = &mut e.text && t.cold.line_height_mode != mode {
                 if mode == crate::text::LineHeightMode::Relative {
-                    if let Some(rare) = t.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
-                        rare.line_height_mode = mode;
+                    if let Some(extra) = t
+                        .cold
+                        .get_mut_if_some()
+                        .and_then(|c| c.rare.get_mut_if_some())
+                        .and_then(|r| r.extra.get_mut_if_some())
+                    {
+                        extra.line_height_mode = mode;
                     }
                 } else {
                     t.cold.line_height_mode = mode;
@@ -455,8 +472,14 @@ impl El {
                     if t.cold.text_stroke != next {
                         t.cold.text_stroke = next;
                     }
-                } else if let Some(rare) = t.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
-                    rare.text_stroke = None;
+                } else if t.cold.text_stroke.is_some()
+                    && let Some(extra) = t
+                        .cold
+                        .get_mut_if_some()
+                        .and_then(|c| c.rare.get_mut_if_some())
+                        .and_then(|r| r.extra.get_mut_if_some())
+                {
+                    extra.text_stroke = None;
                 }
             }
         };
@@ -500,5 +523,134 @@ impl El {
         /// the run's own glyphs for its grapheme (contextual forms included).
         [text(t)] advance_in(run: &crate::text::Run, at: usize) =>
             t.cold.advance_in = Some((run.clone(), at));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cold::{Cold, SharedBox};
+    use crate::edit::CodeBlockStyle;
+    use crate::text::{HangingIndent, LineHeightMode, LineLayout, SPAN_RADIUS};
+
+    #[test]
+    fn default_text_setters_skip_allocations_and_cow_and_clear_when_set() {
+        let base = text("hello world").uncopied(0..1);
+        let base_spec = base.text.as_deref().unwrap();
+        assert!(!base_spec.cold.rare.is_empty());
+        assert!(base_spec.cold.rare.extra.is_empty());
+
+        let unchanged = base
+            .clone()
+            .hanging_indent(0.0)
+            .hanging_indent(-0.0)
+            .hanging_indent(-4.0)
+            .hanging_indent(f32::NAN)
+            .hanging_indent(f32::INFINITY)
+            .hanging_indent_chars(0)
+            .line_layouts(Vec::new())
+            .line_layouts(vec![
+                LineLayout::default(),
+                LineLayout { first_line_x: -0.0, wrap_x: f32::NAN, nowrap: false },
+            ])
+            .line_height_mode(LineHeightMode::Relative)
+            .text_stroke(0.0, Color::WHITE)
+            .text_stroke(-0.0, Color::WHITE)
+            .text_stroke(-2.0, Color::WHITE)
+            .text_stroke(f32::NAN, Color::WHITE)
+            .text_stroke(2.0, Color::TRANSPARENT)
+            .code_block_style(CodeBlockStyle::DEFAULT)
+            .code_line_numbers(false)
+            .code_spacing(0.0)
+            .copy_breaks(1, 1)
+            .selection_color(DEFAULT_SELECTION)
+            .span_radius(SPAN_RADIUS)
+            .no_wrap_ranges(std::iter::empty())
+            .no_wrap_ranges([2..2, 99..120])
+            .no_wrap_range(0..0);
+        let unchanged_spec = unchanged.text.as_deref().unwrap();
+        assert!(unchanged_spec.cold.rare.extra.is_empty());
+        assert!(SharedBox::ptr_eq(base.text.as_ref().unwrap(), unchanged.text.as_ref().unwrap()));
+        assert!(Cold::ptr_eq(&base_spec.cold, &unchanged_spec.cold));
+        assert!(Cold::ptr_eq(&base_spec.cold.rare, &unchanged_spec.cold.rare));
+
+        let plain = text("hello world");
+        let plain_unchanged = plain
+            .clone()
+            .copy_breaks(1, 1)
+            .selection_color(DEFAULT_SELECTION)
+            .span_radius(SPAN_RADIUS)
+            .code_block_style(CodeBlockStyle::DEFAULT)
+            .code_line_numbers(false)
+            .code_spacing(0.0)
+            .no_wrap_ranges(std::iter::empty())
+            .no_wrap_ranges([3..3, 50..60])
+            .no_wrap_range(0..0);
+        assert!(plain_unchanged.text.as_deref().unwrap().cold.is_empty());
+        assert!(SharedBox::ptr_eq(plain.text.as_ref().unwrap(), plain_unchanged.text.as_ref().unwrap()));
+
+        let el = text("hello world").uncopied(0..1).hanging_indent(12.0);
+        assert_eq!(el.text.as_deref().unwrap().cold.hanging_indent, HangingIndent::Points(12.0));
+        let el = el.hanging_indent(f32::NAN);
+        assert_eq!(el.text.as_deref().unwrap().cold.hanging_indent, HangingIndent::Points(12.0));
+        let el = el.hanging_indent(0.0);
+        assert_eq!(el.text.as_deref().unwrap().cold.hanging_indent, HangingIndent::None);
+        let el = el.hanging_indent_chars(4);
+        assert_eq!(el.text.as_deref().unwrap().cold.hanging_indent, HangingIndent::Chars(4));
+        let el = el.hanging_indent_chars(0);
+        assert_eq!(el.text.as_deref().unwrap().cold.hanging_indent, HangingIndent::None);
+        let el = el.hanging_indent(8.0).hanging_indent(-0.0);
+        assert_eq!(el.text.as_deref().unwrap().cold.hanging_indent, HangingIndent::None);
+
+        let el = el.line_layouts(vec![LineLayout { first_line_x: 10.0, wrap_x: 0.0, nowrap: false }]);
+        assert_eq!(el.text.as_deref().unwrap().cold.line_layouts.len(), 1);
+        let el = el.line_layouts(Vec::new());
+        assert!(el.text.as_deref().unwrap().cold.line_layouts.is_empty());
+
+        let el = el.line_height_mode(LineHeightMode::Absolute);
+        assert_eq!(el.text.as_deref().unwrap().cold.line_height_mode, LineHeightMode::Absolute);
+        let el = el.line_height_mode(LineHeightMode::Relative);
+        assert_eq!(el.text.as_deref().unwrap().cold.line_height_mode, LineHeightMode::Relative);
+
+        let el = el.text_stroke(2.0, Color::WHITE);
+        assert!(el.text.as_deref().unwrap().cold.text_stroke.is_some());
+        let el = el.text_stroke(0.0, Color::WHITE);
+        assert!(el.text.as_deref().unwrap().cold.text_stroke.is_none());
+        let el = el.text_stroke(2.0, Color::WHITE).text_stroke(2.0, Color::TRANSPARENT);
+        assert!(el.text.as_deref().unwrap().cold.text_stroke.is_none());
+
+        let el = el.code_line_numbers(true);
+        assert_ne!(el.text.as_deref().unwrap().cold.code_block_style, CodeBlockStyle::DEFAULT);
+        let el = el.code_line_numbers(false);
+        assert_eq!(el.text.as_deref().unwrap().cold.code_block_style, CodeBlockStyle::DEFAULT);
+
+        let el = el.copy_breaks(2, 2);
+        assert_eq!(el.text.as_deref().unwrap().cold.copy_breaks, [2, 2]);
+        let el = el.copy_breaks(1, 1);
+        assert_eq!(el.text.as_deref().unwrap().cold.copy_breaks, [1, 1]);
+
+        let el = el.selection_color(Color::BLACK);
+        assert_eq!(el.text.as_deref().unwrap().cold.selection, Color::BLACK);
+        let el = el.selection_color(DEFAULT_SELECTION);
+        assert_eq!(el.text.as_deref().unwrap().cold.selection, DEFAULT_SELECTION);
+
+        let el = el.span_radius(2.0);
+        assert_eq!(el.text.as_deref().unwrap().cold.span_radius.to_bits(), 2.0_f32.to_bits());
+        let el = el.span_radius(-0.0);
+        assert_eq!(el.text.as_deref().unwrap().cold.span_radius.to_bits(), 0.0_f32.to_bits());
+        let el = el.span_radius(SPAN_RADIUS);
+        assert_eq!(el.text.as_deref().unwrap().cold.span_radius.to_bits(), SPAN_RADIUS.to_bits());
+
+        let wrapped = text("hello world").no_wrap_ranges([1..1, 0..3, 2..5, 9..11]);
+        let wrapped_spec = wrapped.text.as_deref().unwrap();
+        assert_eq!(wrapped_spec.cold.no_wrap_ranges, [(0, 5), (9, 11)]);
+        assert!(wrapped_spec.cold.rare.extra.is_empty());
+
+        let list = col().virtual_selection_skip_eager(false);
+        assert!(list.cold.is_empty());
+        let list = list.virtual_selection_skip_eager(true);
+        assert!(list.cold.virtual_selection_skip_eager);
+        let list = list.virtual_selection_skip_eager(false);
+        assert!(!list.cold.virtual_selection_skip_eager);
     }
 }

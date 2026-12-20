@@ -223,8 +223,16 @@ impl El {
     /// default), as a stylesheet's `border-radius` on one kind of span: a diff's changed words
     /// at 3, say, while inline code keeps 4.
     pub fn span_radius(mut self, radius: f32) -> Self {
-        if let Some(t) = &mut self.text && radius.is_finite() {
-            t.cold.span_radius = radius.max(0.0);
+        if radius.is_finite() {
+            let next = if radius > 0.0 { radius } else { 0.0 };
+            if self
+                .text
+                .as_deref()
+                .is_some_and(|t| t.cold.span_radius.to_bits() != next.to_bits())
+                && let Some(t) = &mut self.text
+            {
+                t.cold.span_radius = next;
+            }
         }
         self
     }
@@ -685,7 +693,11 @@ impl El {
             inp.code_block_style = f(inp.code_block_style);
             self.sync_input_rich();
         } else if let Some(t) = &mut self.text {
-            t.cold.code_block_style = f(t.cold.code_block_style);
+            let cur = t.cold.code_block_style;
+            let next = f(cur);
+            if cur != next {
+                t.cold.code_block_style = next;
+            }
         }
         self
     }

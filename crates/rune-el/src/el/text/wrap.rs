@@ -2,6 +2,14 @@
 
 use super::*;
 
+#[inline]
+fn valid_no_wrap_range(text: &str, len: usize, r: std::ops::Range<usize>) -> Option<(u32, u32)> {
+    let start = r.start.min(len);
+    let end = r.end.min(len);
+    (start < end && text.is_char_boundary(start) && text.is_char_boundary(end))
+        .then_some((start as u32, end as u32))
+}
+
 fn for_each_valid_no_wrap_range(
     text: &str,
     ranges: impl IntoIterator<Item = std::ops::Range<usize>>,
@@ -10,10 +18,8 @@ fn for_each_valid_no_wrap_range(
     let len = text.len().min(u32::MAX as usize);
     let mut added = false;
     for r in ranges {
-        let start = r.start.min(len);
-        let end = r.end.min(len);
-        if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
-            push((start as u32, end as u32));
+        if let Some(range) = valid_no_wrap_range(text, len, r) {
+            push(range);
             added = true;
         }
     }
@@ -240,13 +246,24 @@ impl El {
             }
             return self;
         }
-        if let Some(t) = &mut self.text {
+        let Some(len) = self.text.as_deref().map(|t| t.content.len().min(u32::MAX as usize)) else {
+            return self;
+        };
+        let mut iter = ranges.into_iter();
+        let first = self
+            .text
+            .as_deref()
+            .and_then(|t| iter.find_map(|r| valid_no_wrap_range(&t.content, len, r)));
+        if let Some(first) = first
+            && let Some(t) = &mut self.text
+        {
             let t: &mut TextSpec = t;
-            let cold = &mut t.cold;
-            if for_each_valid_no_wrap_range(&t.content, ranges, |r| cold.no_wrap_ranges.push(r)) {
-                merge_no_wrap_ranges(&mut cold.no_wrap_ranges);
-                t.clear_shape();
-            }
+            let content: &str = &t.content;
+            let dst = &mut t.cold.no_wrap_ranges;
+            dst.push(first);
+            dst.extend(iter.filter_map(|r| valid_no_wrap_range(content, len, r)));
+            merge_no_wrap_ranges(dst);
+            t.clear_shape();
         }
         self
     }
