@@ -5,7 +5,7 @@
 use std::mem;
 use std::ptr;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use rune_objc::app_kit::{NSColorSpace, NSWindow};
 use rune_objc::core_graphics::{CGColorSpace, CGColorSpaceRef};
@@ -230,22 +230,53 @@ fn has_raw_metal_device(defer_intel_macos: bool) -> bool {
     })
 }
 
-fn has_metal_device_with(defer_intel_macos: bool) -> bool {
-    if crate::gpu::backend::unavailable_reason().is_some() {
+const METAL_DEVICE_UNKNOWN: u8 = 0;
+const METAL_DEVICE_ABSENT: u8 = 1;
+const METAL_DEVICE_PRESENT: u8 = 2;
+
+static METAL_DEVICE_ANY: AtomicU8 = AtomicU8::new(METAL_DEVICE_UNKNOWN);
+static METAL_DEVICE_AUTO: AtomicU8 = AtomicU8::new(METAL_DEVICE_UNKNOWN);
+
+/// Resolves a cached Metal device probe in `slot` (`0 = unknown`, `1 = absent`, `2 = present`),
+/// bypassing and leaving `slot` untouched when `unavailable` is `true`.
+#[doc(hidden)] pub fn probe_cached_metal_device(
+    slot: &AtomicU8,
+    unavailable: bool,
+    probe: impl FnOnce() -> bool,
+) -> bool {
+    if unavailable {
         return false;
     }
-    #[cfg(feature = "metal-backend")]
-    {
-        if defer_intel_macos {
-            crate::gpu::metal::has_auto_shared_event_device()
-        } else {
-            crate::gpu::metal::has_shared_event_device()
+    match slot.load(Ordering::Acquire) {
+        METAL_DEVICE_ABSENT => false,
+        METAL_DEVICE_PRESENT => true,
+        _ => {
+            let present = probe();
+            slot.store(
+                if present { METAL_DEVICE_PRESENT } else { METAL_DEVICE_ABSENT },
+                Ordering::Release,
+            );
+            present
         }
     }
-    #[cfg(not(feature = "metal-backend"))]
-    {
-        has_raw_metal_device(defer_intel_macos)
-    }
+}
+
+fn has_metal_device_with(defer_intel_macos: bool) -> bool {
+    let slot = if defer_intel_macos { &METAL_DEVICE_AUTO } else { &METAL_DEVICE_ANY };
+    probe_cached_metal_device(slot, crate::gpu::backend::unavailable_reason().is_some(), || {
+        #[cfg(feature = "metal-backend")]
+        {
+            if defer_intel_macos {
+                crate::gpu::metal::has_auto_shared_event_device()
+            } else {
+                crate::gpu::metal::has_shared_event_device()
+            }
+        }
+        #[cfg(not(feature = "metal-backend"))]
+        {
+            has_raw_metal_device(defer_intel_macos)
+        }
+    })
 }
 
 /// Whether this Mac exposes at least one Metal device.
@@ -262,7 +293,8 @@ fn has_metal_device_with(defer_intel_macos: bool) -> bool {
 /// Under `CpuFirst::Auto`, Intel GPUs on `macOS >= 13` are excluded so Intel-only Macs fall back
 /// to `CpuPainter` while dual-GPU Macs with a non-Intel Metal GPU (such as AMD Radeon Pro) keep
 /// using Metal (`macOS < 13` stays unchanged). `CpuFirst::Gpu` (`prefer-gpu`) and other modes
-/// match [`has_metal_device`].
+/// match [`has_metal_device`]. The probe result is memoized per deferral mode (bypassed when Metal
+/// is latched unavailable) so the background prewarm probe seeds subsequent main-thread checks.
 #[doc(hidden)] pub fn has_metal_device_for(mode: crate::CpuFirst) -> bool {
     has_metal_device_with(crate::window::macos::defers_intel_macos(mode))
 }
