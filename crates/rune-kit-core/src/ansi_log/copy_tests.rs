@@ -4,16 +4,16 @@ use std::rc::Rc;
 
 use rune::clipboard::MemoryClipboard;
 use rune::memo::MemoVerifyMode;
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, VirtualSelectionEndpoint, col};
+use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, SelectedText, TextSelection, VirtualSelectionEndpoint, col};
 
 use super::{AnsiLog, LogView};
 use crate::Kit;
 
 const DT: f64 = 1.0 / 120.0;
-const SCROLL_PATH: &str = "log/scroll";
-const LIST_PATH: &str = "log/scroll/rows";
+const SCROLL_PATH: &str = "root/log/scroll";
+const LIST_PATH: &str = "root/log/scroll/rows";
 
-type RecordedPieces = Rc<RefCell<Vec<(String, Option<String>)>>>;
+type RecordedPieces = Rc<RefCell<Vec<SelectedText>>>;
 
 #[derive(Clone)]
 enum CopyHook {
@@ -53,8 +53,7 @@ fn view(s: &App, _: &mut Cx<App>) -> El {
         CopyHook::Record(slot) => {
             let slot = slot.clone();
             el = el.selection_copy(move |sel| {
-                *slot.borrow_mut() =
-                    sel.texts().iter().map(|t| (t.path().to_owned(), t.key().map(str::to_owned))).collect();
+                *slot.borrow_mut() = sel.texts().to_vec();
                 None
             });
         }
@@ -63,7 +62,7 @@ fn view(s: &App, _: &mut Cx<App>) -> El {
             el = el.virtual_document_copy(snap.revision(), move |r| snap.copy_virtual_range(r));
         }
     }
-    col().w_full().h_full().child(el)
+    col().key("root").w_full().h_full().child(el)
 }
 
 fn make_app(log: AnsiLog, builds: Option<Rc<Cell<usize>>>, hook: CopyHook) -> App {
@@ -110,6 +109,29 @@ fn copy_text(rt: &mut Runtime<App>, cb: &MemoryClipboard) -> String {
     rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } });
     settle(rt);
     cb.text().map(|s| s.to_string()).unwrap_or_default()
+}
+
+fn tx_selection(rt: &mut Runtime<App>) -> Option<TextSelection> {
+    let mut snap = None;
+    assert!(!rt.update_if(|_, tx| {
+        snap = tx.text_selection().cloned();
+        false
+    }));
+    snap
+}
+
+fn assert_pieces_match(actual: &[SelectedText], recorded: &[SelectedText], ctx: &str) {
+    assert_eq!(actual.len(), recorded.len(), "{ctx} piece count");
+    for (i, (got, want)) in actual.iter().zip(recorded).enumerate() {
+        let expected_path = format!("root/log/{}", want.path());
+        assert_eq!(got.path(), expected_path.as_str(), "{ctx} piece {i} path");
+        assert_eq!(got.key(), want.key(), "{ctx} piece {i} key");
+        assert_eq!(got.range(), want.range(), "{ctx} piece {i} range");
+        assert_eq!(got.len(), want.len(), "{ctx} piece {i} len");
+        assert_eq!(got.is_whole(), want.is_whole(), "{ctx} piece {i} whole");
+        assert_eq!(got.text(), want.text(), "{ctx} piece {i} text");
+        assert_eq!(got.content, want.content, "{ctx} piece {i} content");
+    }
 }
 
 fn scroll_frac(rt: &mut Runtime<App>, frac: f64) {
@@ -198,7 +220,19 @@ fn plain_copy_matches_built_baseline_skips_interior_builds_and_preserves_cap_and
 
         let recorded = pieces.borrow();
         assert_eq!(recorded.len(), expected_lines, "n={n} selection_copy pieces");
-        assert_eq!(recorded[0], ("scroll/rows/l-0/cell/text".to_owned(), Some("text".to_owned())));
+        assert_eq!((recorded[0].path(), recorded[0].key()), ("scroll/rows/l-0/cell/text", Some("text")));
+        let tx_snap = tx_selection(&mut fast_rt).expect("tx text_selection");
+        assert_eq!(fast_builds.get(), 0, "n={n} Tx::text_selection must not rebuild interior rows");
+        assert_eq!(tx_snap.texts().len(), expected_lines, "n={n} tx snapshot piece count");
+        assert_eq!(tx_snap.text(), fast_copied.as_str(), "n={n} tx snapshot text");
+        assert_eq!(tx_snap.truncated(), n >= 10_000, "n={n} tx snapshot truncated");
+        assert_pieces_match(tx_snap.texts(), &recorded, &format!("n={n} tx_selection"));
+        let rt_snap = fast_rt.selection().expect("runtime selection");
+        assert_eq!(fast_builds.get(), 0, "n={n} Runtime::selection must not rebuild interior rows");
+        assert_eq!(rt_snap.texts().len(), expected_lines, "n={n} runtime selection piece count");
+        assert_eq!(rt_snap.text(), fast_copied.as_str(), "n={n} runtime selection text");
+        assert_eq!(rt_snap.truncated(), n >= 10_000, "n={n} runtime selection truncated");
+        assert_pieces_match(rt_snap.texts(), &recorded, &format!("n={n} rt.selection"));
         drop(recorded);
 
         assert_eq!(Rc::strong_count(&fast_rt.state.log), 1, "n={n} after copy");
@@ -278,12 +312,18 @@ fn partial_endpoints_scrolled_middle_and_unhydrated_prefix_host_copy() {
     assert_eq!(builds.get(), 1, "only unmounted end row should build");
     assert!(base_builds.get() > 100);
     assert_eq!(pieces.borrow().len(), 241);
-    assert_eq!(pieces.borrow()[0].0, "scroll/rows/l-0/cell/text");
-    assert_eq!(pieces.borrow()[240].0, "scroll/rows/l-240/cell/text");
+    assert_eq!(pieces.borrow()[0].path(), "scroll/rows/l-0/cell/text");
+    assert_eq!(pieces.borrow()[240].path(), "scroll/rows/l-240/cell/text");
 
     builds.set(0);
     assert_eq!(rt.selected_text().as_deref(), Some(want_top.as_str()));
     assert_eq!(builds.get(), 1);
+    builds.set(0);
+    let host_snap = rt.selection().expect("host selection");
+    assert_eq!(builds.get(), 1, "only unmounted end row should build for Runtime::selection");
+    assert_eq!(host_snap.text(), want_top.as_str());
+    assert_eq!(host_snap.texts().len(), 241);
+    assert_pieces_match(host_snap.texts(), &pieces.borrow(), "host ep_0..ep_240 rt.selection");
     builds.set(0);
     assert_eq!(rt.virtual_selection_text(&ep_0, &ep_240).as_deref(), Some(want_top.as_str()));
     assert_eq!(builds.get(), 1);
@@ -325,13 +365,16 @@ fn empty_lines_ansi_osc8_line_numbers_and_wrap_match_baseline() {
     }
     raw.push_str("\n\n");
     let log = AnsiLog::parse(&raw);
+    let expected_non_empty = log.lines().filter(|l| !l.text().is_empty()).count();
+    assert_eq!(expected_non_empty, 200);
 
     for (line_numbers, wrap) in [(false, false), (true, false), (false, true), (true, true)] {
         let fast_builds = Rc::new(Cell::new(0usize));
         let base_builds = Rc::new(Cell::new(0usize));
+        let pieces: RecordedPieces = Rc::default();
         let mut fast_app = make_app(log.clone(), Some(fast_builds.clone()), CopyHook::None);
         (fast_app.line_numbers, fast_app.wrap) = (line_numbers, wrap);
-        let mut base_app = make_app(log.clone(), Some(base_builds.clone()), CopyHook::Record(Rc::default()));
+        let mut base_app = make_app(log.clone(), Some(base_builds.clone()), CopyHook::Record(pieces.clone()));
         (base_app.line_numbers, base_app.wrap) = (line_numbers, wrap);
 
         let (mut fast_rt, fast_cb) = spawn(fast_app, 1.0);
@@ -339,16 +382,31 @@ fn empty_lines_ansi_osc8_line_numbers_and_wrap_match_baseline() {
         select_all(&mut fast_rt);
         select_all(&mut base_rt);
 
+        let label = format!("line_numbers={line_numbers} wrap={wrap}");
         fast_builds.set(0);
         base_builds.set(0);
+        let tx_snap = tx_selection(&mut fast_rt).expect("tx text_selection");
+        assert_eq!(fast_builds.get(), 0, "{label} cold Tx::text_selection");
         let fast_copied = copy_text(&mut fast_rt, &fast_cb);
+        assert_eq!(fast_builds.get(), 0, "{label} Copy after Tx::text_selection");
+        let rt_snap = fast_rt.selection().expect("runtime selection");
+        assert_eq!(fast_builds.get(), 0, "{label} Runtime::selection");
         let base_copied = copy_text(&mut base_rt, &base_cb);
-        assert_eq!(fast_builds.get(), 0, "line_numbers={line_numbers} wrap={wrap}");
-        assert!(base_builds.get() > 100, "line_numbers={line_numbers} wrap={wrap}");
-        assert_eq!(fast_copied, base_copied, "line_numbers={line_numbers} wrap={wrap}");
+        assert!(base_builds.get() > 100, "{label}");
+        assert_eq!(fast_copied, base_copied, "{label}");
         assert!(!fast_copied.contains('\x1b') && !fast_copied.contains("https://example.com"));
         assert!(fast_copied.contains("link 1 tail") && fast_copied.contains("\n\n\n\n"));
         assert!(!fast_copied.starts_with('\n') && !fast_copied.ends_with('\n'));
+        let recorded = pieces.borrow();
+        assert_eq!(recorded.len(), expected_non_empty, "{label} recorded pieces");
+        assert_eq!(tx_snap.texts().len(), expected_non_empty, "{label} tx piece count");
+        assert_eq!(tx_snap.text(), fast_copied.as_str(), "{label} tx text");
+        assert!(!tx_snap.truncated(), "{label} tx truncated");
+        assert_pieces_match(tx_snap.texts(), &recorded, &format!("{label} tx_selection"));
+        assert_eq!(rt_snap.texts().len(), expected_non_empty, "{label} rt piece count");
+        assert_eq!(rt_snap.text(), fast_copied.as_str(), "{label} rt text");
+        assert!(!rt_snap.truncated(), "{label} rt truncated");
+        assert_pieces_match(rt_snap.texts(), &recorded, &format!("{label} rt.selection"));
     }
 }
 

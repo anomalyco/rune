@@ -1,0 +1,1 @@
+- Synthesize `SelectedText` pieces for strictly interior unmounted `LogView` rows from the plain-text `RowSource` reader (boxed behind `Option<Rc<PlainRowText>>`, shrinking `RowSource` from 96 to 88 bytes) and reuse the cached `Tx::text_selection` snapshot in `copy_virtual_content` so the first Copy after Select All builds zero offscreen rows (Closes #10682)

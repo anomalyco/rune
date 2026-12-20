@@ -71,7 +71,7 @@ impl crate::runtime::selection::caret::TextInputState {
         )
     }
 
-    fn cached_selection_snapshot(
+    pub(crate) fn cached_selection_snapshot(
         &self,
         commits: u64,
     ) -> Option<(Option<Rc<TextSelection>>, Option<Rc<LazyVirtualSelection>>)> {

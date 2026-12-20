@@ -217,7 +217,7 @@ impl<S: 'static> LogView<S> {
             .virtual_rows_append_only()
             .virtual_rows_evicted(stream_id, evicted);
         if let Some(text_get) = text_get {
-            list = list.virtual_rows_plain_text_erased(move |st, i| {
+            list = list.virtual_rows_plain_text_erased("cell/text", Some("text"), move |st, i| {
                 st.cast::<S>().and_then(|s| text_get(s).line(i)).map(AnsiLine::text)
             });
         }
