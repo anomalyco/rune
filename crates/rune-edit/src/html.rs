@@ -11,6 +11,8 @@
 //!   schemes (`javascript:`, `vbscript:`, `data:`) are rejected, and active-script image schemes
 //!   (`javascript:`, `vbscript:`) are rejected on export.
 
+use std::borrow::Cow;
+
 use super::Mark;
 
 pub(crate) mod color;
@@ -56,10 +58,11 @@ fn is_safe_href(url: &str) -> bool {
     saw_any
 }
 
-/// Decodes HTML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&nbsp;`, `&#123;`, `&#x1F600;`).
-pub(crate) fn decode_entities(input: &str) -> String {
+/// Decodes HTML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&nbsp;`, `&#123;`, `&#x1F600;`),
+/// borrowing `input` without allocating when it contains no `&`.
+fn decode_entities_cow(input: &str) -> Cow<'_, str> {
     if !input.contains('&') {
-        return input.to_owned();
+        return Cow::Borrowed(input);
     }
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
@@ -114,7 +117,7 @@ pub(crate) fn decode_entities(input: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
 /// Safe URL check for `<img src="...">` on export: rejects empty/whitespace-only sources and
@@ -185,7 +188,10 @@ fn escape_html_attr(s: &str, out: &mut String) {
 }
 
 /// Extracts an HTML attribute's value from a tag tail (`href="..."`, `style='...'`, `href=foo`).
-fn extract_attr(attrs: &str, name: &str) -> Option<String> {
+fn extract_attr<'a>(attrs: &'a str, name: &str) -> Option<Cow<'a, str>> {
+    if attrs.trim_ascii().is_empty() {
+        return None;
+    }
     let bytes = attrs.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -238,7 +244,7 @@ fn extract_attr(attrs: &str, name: &str) -> Option<String> {
             &attrs[val_start..i]
         };
         if key.eq_ignore_ascii_case(name) {
-            return Some(decode_entities(val));
+            return Some(decode_entities_cow(val));
         }
     }
     None
