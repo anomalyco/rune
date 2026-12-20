@@ -157,11 +157,9 @@ struct TreeRowConfig {
 
 trait TreeRowOps: 'static {
     fn assert_state(&self, s: StateAccess<'_>);
-    fn meta<'a>(&self, s: StateRef<'a>) -> &'a TreeState;
     fn meta_mut<'a>(&self, s: StateAccess<'a>) -> &'a mut TreeState;
     fn row_key<'a>(&self, s: StateRef<'a>, i: usize) -> Cow<'a, str>;
-    fn make_item(&self, s: StateRef<'_>, node_idx: usize, row: &TreeRow<'_>) -> TreeItem;
-    fn decorate_row(&self, s: StateRef<'_>, node_idx: usize, row: &TreeRow<'_>, e: El) -> El;
+    fn with_row(&self, s: StateRef<'_>, i: usize, finish: &dyn Fn(&TreeState, &TreeRow<'_>, TreeItem) -> El) -> El;
     fn has_checkboxes(&self) -> bool;
     fn checkbox_get(&self, s: StateRef<'_>, id: &str) -> Option<bool>;
     fn bind_checkbox_toggle(&self, cb: Checkbox, id: String) -> Checkbox;
@@ -193,20 +191,17 @@ struct TypedTreeRows<S, T> {
 
 impl<S: 'static, T: 'static> TreeRowOps for TypedTreeRows<S, T> {
     fn assert_state(&self, s: StateAccess<'_>) { s.downcast::<S>(); }
-    fn meta<'a>(&self, s: StateRef<'a>) -> &'a TreeState { &(self.get)(s.downcast::<S>()).meta }
     fn meta_mut<'a>(&self, s: StateAccess<'a>) -> &'a mut TreeState { &mut (self.get_mut)(s.downcast::<S>()).meta }
     fn row_key<'a>(&self, s: StateRef<'a>, i: usize) -> Cow<'a, str> {
         Cow::Borrowed((self.get)(s.downcast::<S>()).meta.visible_id(i).unwrap_or_default())
     }
-    fn make_item(&self, s: StateRef<'_>, node_idx: usize, row: &TreeRow<'_>) -> TreeItem {
-        let data = &(self.get)(s.downcast::<S>()).data[node_idx];
-        match &self.row { Some(f) => f(data, row), None => TreeItem::new((self.label)(data)) }
-    }
-    fn decorate_row(&self, s: StateRef<'_>, node_idx: usize, row: &TreeRow<'_>, e: El) -> El {
-        match &self.row_el {
-            Some(f) => { let st = s.downcast::<S>(); f(st, &(self.get)(st).data[node_idx], row, e) }
-            None => e,
-        }
+    fn with_row(&self, s: StateRef<'_>, i: usize, finish: &dyn Fn(&TreeState, &TreeRow<'_>, TreeItem) -> El) -> El {
+        let st = s.downcast::<S>();
+        let m = (self.get)(st);
+        let Some((data, r)) = m.row(i) else { return el() };
+        let item = match &self.row { Some(f) => f(data, &r), None => TreeItem::new((self.label)(data)) };
+        let e = finish(&m.meta, &r, item);
+        match &self.row_el { Some(f) => f(st, data, &r, e), None => e }
     }
     fn has_checkboxes(&self) -> bool { self.checkboxes.is_some() }
     fn checkbox_get(&self, s: StateRef<'_>, id: &str) -> Option<bool> {
@@ -278,10 +273,14 @@ fn handle_tree_row_press(
 }
 
 #[inline(never)]
-fn build_tree_row(ops: &Rc<dyn TreeRowOps>, s: StateRef<'_>, i: usize, cfg: &TreeRowConfig) -> El {
-    let m = ops.meta(s);
-    let Some((node_idx, r)) = m.row(i) else { return el() };
-    let mut item = ops.make_item(s, node_idx, &r);
+fn finish_tree_row(
+    ops: &Rc<dyn TreeRowOps>,
+    s: StateRef<'_>,
+    cfg: &TreeRowConfig,
+    m: &TreeState,
+    r: &TreeRow<'_>,
+    mut item: TreeItem,
+) -> El {
     let (id, openable, is_disabled) = (r.id.to_owned(), r.expanded.is_some(), r.is_disabled());
     let is_branch = m.is_branch(&id);
     let check_state = if ops.has_checkboxes() {
@@ -302,9 +301,9 @@ fn build_tree_row(ops: &Rc<dyn TreeRowOps>, s: StateRef<'_>, i: usize, cfg: &Tre
     let editing_editor = if r.is_editing() { m.editor() } else { None };
     let mut e = if let (Some(edit_snapshot), Some(kit)) = (editing_editor, cfg.edit_kit.as_deref()) {
         let editor_el = ops.build_editor(&id, edit_snapshot, item.label_str(), &cfg.style, kit);
-        item.build_editing_with_tokens(cfg.row_tokens, &r, &cfg.style, editor_el).key(r.id)
+        item.build_editing_with_tokens(cfg.row_tokens, r, &cfg.style, editor_el).key(r.id)
     } else {
-        item.build_with_tokens(cfg.row_tokens, &r, &cfg.style).key(r.id)
+        item.build_with_tokens(cfg.row_tokens, r, &cfg.style).key(r.id)
     };
     if let Some(state) = check_state {
         e = match state { Some(on) => e.checked(on), None => e.checked_mixed() };
@@ -346,7 +345,7 @@ fn build_tree_row(ops: &Rc<dyn TreeRowOps>, s: StateRef<'_>, i: usize, cfg: &Tre
             e = swallow_secondary(e, ops);
         }
     }
-    ops.decorate_row(s, node_idx, &r, e)
+    e
 }
 
 #[inline(never)]
@@ -357,14 +356,20 @@ fn bind_virtual_rows_inner(rows: El, count: usize, cfg: TreeRowConfig, ops: Rc<d
         count,
         row_height,
         pin_row_key(move |s, i| key_ops.row_key(s, i)),
-        move |s, i| build_tree_row(&ops, s, i, &cfg),
+        move |s, i| ops.with_row(s, i, &|m, r, item| finish_tree_row(&ops, s, &cfg, m, r, item)),
     )
+}
+
+struct KeyNavResult {
+    outcome: TreeKey,
+    moved: Option<String>,
+    toggled: Option<(String, bool)>,
 }
 
 trait TreeKeyOps: 'static {
     fn meta<'a>(&self, s: StateRef<'a>) -> &'a TreeState;
     fn meta_mut<'a>(&self, s: StateAccess<'a>) -> &'a mut TreeState;
-    fn handle_model_key(&self, s: StateAccess<'_>, ev: &KeyEvent, tx: &mut Tx) -> TreeKey;
+    fn handle_model_key(&self, s: StateAccess<'_>, rtl: bool, ev: &KeyEvent, tx: &mut Tx) -> KeyNavResult;
     fn has_checkboxes(&self) -> bool;
     fn toggle_checkbox(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx);
     fn on_rename_cancel(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx);
@@ -386,9 +391,10 @@ struct TypedTreeKey<S, T> {
 impl<S: 'static, T: 'static> TreeKeyOps for TypedTreeKey<S, T> {
     fn meta<'a>(&self, s: StateRef<'a>) -> &'a TreeState { &(self.get)(s.downcast::<S>()).meta }
     fn meta_mut<'a>(&self, s: StateAccess<'a>) -> &'a mut TreeState { &mut (self.get_mut)(s.downcast::<S>()).meta }
-    fn handle_model_key(&self, s: StateAccess<'_>, ev: &KeyEvent, tx: &mut Tx) -> TreeKey {
-        let label = &self.label;
-        (self.get_mut)(s.downcast::<S>()).handle_key(ev, |t| label(t), tx)
+    fn handle_model_key(&self, s: StateAccess<'_>, rtl: bool, ev: &KeyEvent, tx: &mut Tx) -> KeyNavResult {
+        let m = (self.get_mut)(s.downcast::<S>());
+        let (data, label) = (&m.data, &self.label);
+        apply_model_key(&mut m.meta, rtl, ev, &|i| label(&data[i]), tx)
     }
     fn has_checkboxes(&self) -> bool { self.checkboxes.is_some() }
     fn toggle_checkbox(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx) {
@@ -413,6 +419,26 @@ impl<S: 'static, T: 'static> TreeKeyOps for TypedTreeKey<S, T> {
     fn on_open(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx) {
         if let Some(f) = &self.on_open { f(s.downcast::<S>(), id, tx); }
     }
+}
+
+#[inline(never)]
+fn apply_model_key<'a>(
+    meta: &mut TreeState,
+    rtl: bool,
+    ev: &KeyEvent,
+    label: &dyn Fn(usize) -> &'a str,
+    tx: &mut Tx,
+) -> KeyNavResult {
+    meta.set_right_to_left(rtl);
+    let before = meta.cursor_index();
+    let before_open = before.map(|c| meta.open(c));
+    let outcome = meta.handle_key(ev, label, tx);
+    let moved = (before != meta.cursor_index()).then(|| meta.cursor().map(str::to_owned)).flatten();
+    let toggled = before.and_then(|c| {
+        let now = meta.open(c);
+        (before_open != Some(now)).then(|| (meta.id_of(c).to_owned(), now))
+    });
+    KeyNavResult { outcome, moved, toggled }
 }
 
 #[inline(never)]
@@ -446,30 +472,15 @@ fn handle_tree_root_key(ops: &dyn TreeKeyOps, mut s: StateAccess<'_>, rtl: bool,
         ops.toggle_checkbox(s, &id, tx);
         return true;
     }
-    let (before, before_open) = {
-        let m = ops.meta_mut(s.reborrow());
-        m.set_right_to_left(rtl);
-        let before = m.cursor_index();
-        (before, before.map(|c| m.open(c)))
-    };
-    let out = ops.handle_model_key(s.reborrow(), ev, tx);
-    let (moved, toggled) = {
-        let m = ops.meta(s.as_state_ref());
-        let moved = (before != m.cursor_index()).then(|| m.cursor().map(str::to_owned)).flatten();
-        let toggled = before.and_then(|c| {
-            let now = m.open(c);
-            (before_open != Some(now)).then(|| (m.id_of(c).to_owned(), now))
-        });
-        (moved, toggled)
-    };
-    match out {
+    let nav = ops.handle_model_key(s.reborrow(), rtl, ev, tx);
+    match nav.outcome {
         TreeKey::Ignored => false,
         TreeKey::Handled => {
-            if let Some(id) = moved.as_deref() {
+            if let Some(id) = nav.moved.as_deref() {
                 ops.on_select(s.reborrow(), id, tx);
                 ops.on_select_with(s.reborrow(), id, TreeSelectCause::Keyboard, tx);
             }
-            if let Some((id, open)) = toggled { ops.on_toggle(s, &id, open, tx); }
+            if let Some((id, open)) = nav.toggled { ops.on_toggle(s, &id, open, tx); }
             true
         }
         TreeKey::Open(id) => { ops.on_open(s, &id, tx); true }
