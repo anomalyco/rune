@@ -95,6 +95,209 @@ fn deadline_at(now: f64, deadline: Option<Duration>) -> Option<f64> {
     due.is_finite().then_some(due)
 }
 
+enum PollTimer {
+    None,
+    TimedOut { attempt: Attempt, retries_used: u32 },
+    Retry { retries_used: u32 },
+}
+
+enum RetryPlan {
+    Settle,
+    Immediate(u32),
+    Backoff { retry_at: f64, retries_used: u32 },
+}
+
+struct FailureCtx {
+    retries_used: u32,
+    had_timer: bool,
+    already_woken: bool,
+    allow_retry: bool,
+}
+
+impl Phase {
+    const fn active_attempt(self) -> Option<Attempt> {
+        match self {
+            Self::InFlight { attempt, .. } => Some(attempt),
+            Self::Settled | Self::Backoff { .. } => None,
+        }
+    }
+
+    const fn next_wake_at(self) -> Option<f64> {
+        match self {
+            Self::InFlight { deadline, .. } => deadline,
+            Self::Backoff { retry_at, .. } => Some(retry_at),
+            Self::Settled => None,
+        }
+    }
+
+    const fn retries_used(self) -> u32 {
+        match self {
+            Self::InFlight { retries_used, .. } | Self::Backoff { retries_used, .. } => retries_used,
+            Self::Settled => 0,
+        }
+    }
+
+    fn matches_in_flight(self, attempt: Attempt) -> bool {
+        attempt.0 != 0 && matches!(self, Self::InFlight { attempt: cur, .. } if cur == attempt)
+    }
+
+    fn match_outcome(self, attempt: Attempt) -> Option<(bool, u32)> {
+        if attempt.0 == 0 {
+            return None;
+        }
+        match self {
+            Self::InFlight { attempt: cur, deadline, retries_used } if cur == attempt => {
+                Some((deadline.is_some(), retries_used))
+            }
+            Self::Settled | Self::InFlight { .. } | Self::Backoff { .. } => None,
+        }
+    }
+
+    fn poll_probe(self, now: f64) -> (Option<Attempt>, bool) {
+        match self {
+            Self::InFlight { attempt, deadline: Some(due), .. } => {
+                (Some(attempt), now.is_finite() && now >= due)
+            }
+            Self::InFlight { attempt, deadline: None, .. } => (Some(attempt), false),
+            Self::Settled | Self::Backoff { .. } => (None, false),
+        }
+    }
+
+    fn poll_timer_action(self, now: f64, timed_out: bool) -> PollTimer {
+        if !now.is_finite() {
+            return PollTimer::None;
+        }
+        match self {
+            Self::InFlight { attempt, deadline: Some(_), retries_used } if timed_out => {
+                PollTimer::TimedOut { attempt, retries_used }
+            }
+            Self::Backoff { retry_at, retries_used } if now >= retry_at => {
+                PollTimer::Retry { retries_used }
+            }
+            Self::Settled | Self::InFlight { .. } | Self::Backoff { .. } => PollTimer::None,
+        }
+    }
+}
+
+#[inline(never)]
+fn try_claim_attempt(active: &AtomicU64, attempt: Attempt) -> bool {
+    active.compare_exchange(attempt.0, 0, Ordering::AcqRel, Ordering::Acquire).is_ok()
+}
+
+#[inline(never)]
+fn drop_quietly(drop_fn: &mut dyn FnMut()) {
+    catch_unwind(AssertUnwindSafe(drop_fn)).ok();
+}
+
+#[inline(never)]
+fn wake_quietly(waker: Option<Waker>) {
+    if let Some(wake) = waker {
+        catch_unwind(AssertUnwindSafe(|| wake())).ok();
+    }
+}
+
+#[inline(never)]
+fn finish_complete(was_rejected: bool, drop_rejected: &mut dyn FnMut(), waker: Option<Waker>) -> bool {
+    if was_rejected {
+        drop_quietly(drop_rejected);
+        return false;
+    }
+    wake_quietly(waker);
+    true
+}
+
+#[inline(never)]
+fn decide_poll_mailbox(
+    active: &AtomicU64,
+    has_pending: bool,
+    in_flight: Option<Attempt>,
+    deadline_due: bool,
+) -> (bool, bool) {
+    if has_pending {
+        if let Some(attempt) = in_flight {
+            try_claim_attempt(active, attempt);
+        }
+        (true, false)
+    } else if deadline_due {
+        (false, in_flight.is_some_and(|a| try_claim_attempt(active, a)))
+    } else {
+        (false, false)
+    }
+}
+
+#[inline(never)]
+fn settled_step(had_timer: bool) -> LazyStep {
+    let effects = if had_timer {
+        Effects::one(LazyEffect::CancelWake)
+    } else {
+        Effects::none()
+    };
+    LazyStep { changed: true, effects }
+}
+
+#[inline(never)]
+fn backoff_step(retry_at: f64) -> LazyStep {
+    LazyStep { changed: false, effects: Effects::one(LazyEffect::WakeAt(retry_at)) }
+}
+
+#[inline(never)]
+fn plan_start(next_gen: &mut u64, options: LazyOptions, phase: Phase, now: f64) -> (Attempt, Option<f64>, bool) {
+    (next_attempt(next_gen), deadline_at(now, options.deadline), phase.next_wake_at().is_some())
+}
+
+#[inline(never)]
+fn build_start_step(attempt: Attempt, deadline: Option<f64>, had_timer: bool, was_loading: bool) -> LazyStep {
+    let mut effects = Effects::one(LazyEffect::StartLoad(attempt));
+    if let Some(due) = deadline {
+        effects.push(LazyEffect::WakeAt(due));
+    } else if had_timer {
+        effects.push(LazyEffect::CancelWake);
+    }
+    LazyStep { changed: !was_loading, effects }
+}
+
+#[inline(never)]
+fn plan_retry(options: LazyOptions, retries_used: u32, now: f64, allow_retry: bool) -> RetryPlan {
+    if !allow_retry || retries_used >= options.max_retries {
+        return RetryPlan::Settle;
+    }
+    let next_retry = retries_used + 1;
+    let backoff = options.backoff_for(next_retry);
+    if !backoff.is_zero() && now.is_finite() {
+        let retry_at = now + backoff.as_secs_f64();
+        if retry_at.is_finite() {
+            return RetryPlan::Backoff { retry_at, retries_used: next_retry };
+        }
+    }
+    RetryPlan::Immediate(next_retry)
+}
+
+#[inline(never)]
+fn fmt_completer(attempt: Attempt, current: bool, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("LazyCompleter")
+        .field("attempt", &attempt)
+        .field("current", &current)
+        .finish()
+}
+
+#[inline(never)]
+fn fmt_slot(
+    options: &LazyOptions,
+    state: &dyn fmt::Debug,
+    phase: Phase,
+    settled_attempt: Option<Attempt>,
+    f: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
+    f.debug_struct("LazySlot")
+        .field("options", options)
+        .field("state", state)
+        .field("active_attempt", &phase.active_attempt())
+        .field("settled_attempt", &settled_attempt)
+        .field("next_wake_at", &phase.next_wake_at())
+        .field("retries_used", &phase.retries_used())
+        .finish()
+}
+
 /// One-shot, thread-safe completion handle bound to a single [`Attempt`] of a [`LazySlot`].
 ///
 /// Move this into a background task (`rune::task::spawn`, worker thread, or browser `fetch`) and
@@ -130,33 +333,22 @@ impl<T, E> LazyCompleter<T, E> {
     /// `result` without waking).
     pub fn complete(self, result: Result<T, E>) -> bool {
         if !self.armed || self.attempt.0 == 0 {
-            catch_unwind(AssertUnwindSafe(|| drop(result))).ok();
+            let mut rejected = Some(result);
+            drop_quietly(&mut || drop(rejected.take()));
             return false;
         }
-        let (waker, rejected) = {
+        let (waker, mut rejected) = {
             let mut mailbox = lock_unpoisoned(&self.shared.inner);
             // Atomically disarm the active attempt strictly before storing the reply or waking,
             // so a concurrent second completer for the same attempt never enters a gap.
-            if self
-                .shared
-                .active_attempt
-                .compare_exchange(self.attempt.0, 0, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
+            if try_claim_attempt(&self.shared.active_attempt, self.attempt) {
                 mailbox.pending = Some((self.attempt, result));
                 (mailbox.waker.clone(), None)
             } else {
                 (None, Some(result))
             }
         };
-        if let Some(rejected) = rejected {
-            catch_unwind(AssertUnwindSafe(|| drop(rejected))).ok();
-            return false;
-        }
-        if let Some(wake) = waker {
-            catch_unwind(AssertUnwindSafe(|| wake())).ok();
-        }
-        true
+        finish_complete(rejected.is_some(), &mut || drop(rejected.take()), waker)
     }
 
     /// Convenience for `self.complete(Ok(value))`.
@@ -172,10 +364,7 @@ impl<T, E> LazyCompleter<T, E> {
 
 impl<T, E> fmt::Debug for LazyCompleter<T, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LazyCompleter")
-            .field("attempt", &self.attempt)
-            .field("current", &self.is_current())
-            .finish()
+        fmt_completer(self.attempt, self.is_current(), f)
     }
 }
 
@@ -314,10 +503,7 @@ impl<T, E> LazySlot<T, E> {
     /// Returns the currently in-flight [`Attempt`], or `None` when idle, settled, or waiting out
     /// automatic retry backoff.
     pub const fn active_attempt(&self) -> Option<Attempt> {
-        match self.phase {
-            Phase::InFlight { attempt, .. } => Some(attempt),
-            Phase::Settled | Phase::Backoff { .. } => None,
-        }
+        self.phase.active_attempt()
     }
 
     /// Returns the [`Attempt`] that last settled this slot into [`LazyState::Ready`] or
@@ -330,21 +516,12 @@ impl<T, E> LazySlot<T, E> {
     /// Logical clock timestamp (`Tx::clock` seconds) of the next pending deadline or automatic
     /// retry backoff timer, if any.
     pub const fn next_wake_at(&self) -> Option<f64> {
-        match self.phase {
-            Phase::InFlight { deadline, .. } => deadline,
-            Phase::Backoff { retry_at, .. } => Some(retry_at),
-            Phase::Settled => None,
-        }
+        self.phase.next_wake_at()
     }
 
     /// Number of automatic retries already consumed in the current load cycle.
     pub const fn retries_used(&self) -> u32 {
-        match self.phase {
-            Phase::InFlight { retries_used, .. } | Phase::Backoff { retries_used, .. } => {
-                retries_used
-            }
-            Phase::Settled => 0,
-        }
+        self.phase.retries_used()
     }
 
     /// Returns `true` while waiting out exponential backoff before launching the next automatic
@@ -395,12 +572,7 @@ impl<T, E> LazySlot<T, E> {
         self.settled_attempt = None;
         let old_state = std::mem::replace(&mut self.state, LazyState::Idle);
         drop(old_state);
-        let effects = if had_timer {
-            Effects::one(LazyEffect::CancelWake)
-        } else {
-            Effects::none()
-        };
-        LazyStep { changed: true, effects }
+        settled_step(had_timer)
     }
 
     /// Creates a one-shot, thread-safe [`LazyCompleter`] bound to `attempt`.
@@ -410,8 +582,7 @@ impl<T, E> LazySlot<T, E> {
     /// [`LazyCompleter::is_current`] is `false` and whose completion methods return `false`
     /// without mutating state or waking.
     pub fn completer(&self, attempt: Attempt) -> LazyCompleter<T, E> {
-        let armed = attempt.0 != 0
-            && matches!(self.phase, Phase::InFlight { attempt: cur, .. } if cur == attempt)
+        let armed = self.phase.matches_in_flight(attempt)
             && self.shared.active_attempt.load(Ordering::Acquire) == attempt.0;
         LazyCompleter { attempt, armed, shared: Arc::clone(&self.shared) }
     }
@@ -442,119 +613,60 @@ impl<T, E> LazySlot<T, E> {
     /// 3. Checks whether an automatic retry backoff timer elapsed (`now >= retry_at`), launching
     ///    the next fenced [`Attempt`].
     pub fn poll(&mut self, now: f64) -> LazyStep {
-        let (in_flight_attempt, deadline_due) = match self.phase {
-            Phase::InFlight { attempt, deadline: Some(due), .. } => {
-                (Some(attempt), now.is_finite() && now >= due)
-            }
-            Phase::InFlight { attempt, deadline: None, .. } => (Some(attempt), false),
-            Phase::Settled | Phase::Backoff { .. } => (None, false),
-        };
-
+        let (in_flight_attempt, deadline_due) = self.phase.poll_probe(now);
         let (pending, timed_out) = {
             let mut mailbox = lock_unpoisoned(&self.shared.inner);
-            if mailbox.pending.is_some() {
-                if let Some(attempt) = in_flight_attempt {
-                    // Atomically disarm strictly before taking the reply so no concurrent
-                    // completer can ever enter the gap after the mailbox is emptied.
-                    self.shared
-                        .active_attempt
-                        .compare_exchange(attempt.0, 0, Ordering::AcqRel, Ordering::Acquire)
-                        .ok();
-                }
-                (mailbox.pending.take(), false)
-            } else if deadline_due {
-                let disarmed = in_flight_attempt.is_some_and(|attempt| {
-                    self.shared
-                        .active_attempt
-                        .compare_exchange(attempt.0, 0, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                });
-                (None, disarmed)
-            } else {
-                (None, false)
-            }
+            // Atomically disarm strictly before taking the reply so no concurrent
+            // completer can ever enter the gap after the mailbox is emptied.
+            let (take, timed_out) = decide_poll_mailbox(
+                &self.shared.active_attempt,
+                mailbox.pending.is_some(),
+                in_flight_attempt,
+                deadline_due,
+            );
+            (if take { mailbox.pending.take() } else { None }, timed_out)
         };
-
         if let Some((attempt, result)) = pending {
-            let matches_current = attempt.0 != 0
-                && matches!(
-                    self.phase,
-                    Phase::InFlight { attempt: cur_attempt, .. } if cur_attempt == attempt
-                );
-            if matches_current {
+            if self.phase.matches_in_flight(attempt) {
                 return self.apply_outcome(attempt, result, now, true);
             }
-            catch_unwind(AssertUnwindSafe(|| drop(result))).ok();
+            let mut stale = Some(result);
+            drop_quietly(&mut || drop(stale.take()));
         }
-        if !now.is_finite() {
-            return LazyStep::default();
-        }
-        match self.phase {
-            Phase::InFlight { attempt, deadline: Some(_), retries_used } if timed_out => {
-                self.settle_failure(attempt, LazyError::TimedOut, now, retries_used, true, false, true)
-            }
-            Phase::Backoff { retry_at, retries_used } if now >= retry_at => {
-                self.start_attempt(now, retries_used)
-            }
-            Phase::Settled | Phase::InFlight { .. } | Phase::Backoff { .. } => {
-                LazyStep::default()
-            }
+        match self.phase.poll_timer_action(now, timed_out) {
+            PollTimer::TimedOut { attempt, retries_used } => self.settle_failure(
+                attempt,
+                LazyError::TimedOut,
+                now,
+                FailureCtx { retries_used, had_timer: true, already_woken: false, allow_retry: true },
+            ),
+            PollTimer::Retry { retries_used } => self.start_attempt(now, retries_used),
+            PollTimer::None => LazyStep::default(),
         }
     }
 
+    #[inline(never)]
     fn start_attempt(&mut self, now: f64, retries_used: u32) -> LazyStep {
         let was_loading = self.state.is_loading();
-        let had_timer = self.next_wake_at().is_some();
-        let attempt = next_attempt(&mut self.next_gen);
-        let deadline = deadline_at(now, self.options.deadline);
-        let stale_pending = {
-            let mut mailbox = lock_unpoisoned(&self.shared.inner);
-            self.shared.active_attempt.store(attempt.0, Ordering::Release);
-            mailbox.pending.take()
-        };
-        if let Some(stale) = stale_pending {
-            catch_unwind(AssertUnwindSafe(|| drop(stale))).ok();
-        }
+        let (attempt, deadline, had_timer) = plan_start(&mut self.next_gen, self.options, self.phase, now);
+        self.set_active_and_drain(attempt.0);
         self.phase = Phase::InFlight { attempt, deadline, retries_used };
         self.settled_attempt = None;
         let old_state = std::mem::replace(&mut self.state, LazyState::Loading);
         drop(old_state);
-        let mut effects = Effects::one(LazyEffect::StartLoad(attempt));
-        if let Some(due) = deadline {
-            effects.push(LazyEffect::WakeAt(due));
-        } else if had_timer {
-            effects.push(LazyEffect::CancelWake);
-        }
-        LazyStep { changed: !was_loading, effects }
+        build_start_step(attempt, deadline, had_timer, was_loading)
     }
 
-    fn apply_outcome(
-        &mut self,
-        attempt: Attempt,
-        result: Result<T, E>,
-        now: f64,
-        already_woken: bool,
-    ) -> LazyStep {
-        if attempt.0 == 0 {
+    #[inline(never)]
+    fn apply_outcome(&mut self, attempt: Attempt, result: Result<T, E>, now: f64, already_woken: bool) -> LazyStep {
+        let Some((had_timer, retries_used)) = self.phase.match_outcome(attempt) else {
             drop(result);
             return LazyStep::default();
-        }
-        let (had_timer, retries_used) = match self.phase {
-            Phase::InFlight { attempt: cur, deadline, retries_used } if cur == attempt => {
-                (deadline.is_some(), retries_used)
-            }
-            Phase::Settled | Phase::InFlight { .. } | Phase::Backoff { .. } => {
-                drop(result);
-                return LazyStep::default();
-            }
         };
         if !already_woken {
             let claimed = {
                 let _mailbox = lock_unpoisoned(&self.shared.inner);
-                self.shared
-                    .active_attempt
-                    .compare_exchange(attempt.0, 0, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
+                try_claim_attempt(&self.shared.active_attempt, attempt)
             };
             if !claimed {
                 drop(result);
@@ -562,125 +674,94 @@ impl<T, E> LazySlot<T, E> {
             }
         }
         match result {
-            Ok(value) => {
-                self.disarm();
-                self.phase = Phase::Settled;
-                self.settled_attempt = Some(attempt);
-                let old_state = std::mem::replace(&mut self.state, LazyState::Ready(value));
-                drop(old_state);
-                if !already_woken {
-                    self.fire_waker();
-                }
-                let effects = if had_timer {
-                    Effects::one(LazyEffect::CancelWake)
-                } else {
-                    Effects::none()
-                };
-                LazyStep { changed: true, effects }
-            }
+            Ok(value) => self.settle_terminal(attempt, LazyState::Ready(value), had_timer, already_woken),
             Err(err) => {
                 let allow_retry = self.retry_if.is_none_or(|pred| pred(&err));
                 self.settle_failure(
                     attempt,
                     LazyError::Load(err),
                     now,
-                    retries_used,
-                    had_timer,
-                    already_woken,
-                    allow_retry,
+                    FailureCtx { retries_used, had_timer, already_woken, allow_retry },
                 )
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn settle_failure(
+    #[inline(never)]
+    fn settle_failure(&mut self, attempt: Attempt, err: LazyError<E>, now: f64, ctx: FailureCtx) -> LazyStep {
+        match plan_retry(self.options, ctx.retries_used, now, ctx.allow_retry) {
+            RetryPlan::Settle => {
+                self.settle_terminal(attempt, LazyState::Failed(err), ctx.had_timer, ctx.already_woken)
+            }
+            RetryPlan::Immediate(next_retry) => {
+                drop(err);
+                self.start_attempt(now, next_retry)
+            }
+            RetryPlan::Backoff { retry_at, retries_used } => {
+                drop(err);
+                self.disarm();
+                self.phase = Phase::Backoff { retry_at, retries_used };
+                self.settled_attempt = None;
+                backoff_step(retry_at)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn settle_terminal(
         &mut self,
         attempt: Attempt,
-        err: LazyError<E>,
-        now: f64,
-        retries_used: u32,
+        next: LazyState<T, LazyError<E>>,
         had_timer: bool,
         already_woken: bool,
-        allow_retry: bool,
     ) -> LazyStep {
-        if allow_retry && retries_used < self.options.max_retries {
-            let next_retry = retries_used + 1;
-            let backoff = self.options.backoff_for(next_retry);
-            drop(err);
-            if backoff.is_zero() || !now.is_finite() {
-                return self.start_attempt(now, next_retry);
-            }
-            let retry_at = now + backoff.as_secs_f64();
-            if retry_at.is_finite() {
-                self.disarm();
-                self.phase = Phase::Backoff { retry_at, retries_used: next_retry };
-                self.settled_attempt = None;
-                return LazyStep {
-                    changed: false,
-                    effects: Effects::one(LazyEffect::WakeAt(retry_at)),
-                };
-            }
-            return self.start_attempt(now, next_retry);
-        }
-
         self.disarm();
         self.phase = Phase::Settled;
         self.settled_attempt = Some(attempt);
-        let old_state = std::mem::replace(&mut self.state, LazyState::Failed(err));
+        let old_state = std::mem::replace(&mut self.state, next);
         drop(old_state);
         if !already_woken {
             self.fire_waker();
         }
-        let effects = if had_timer {
-            Effects::one(LazyEffect::CancelWake)
-        } else {
-            Effects::none()
+        settled_step(had_timer)
+    }
+
+    fn set_active_and_drain(&self, active: u64) {
+        let mut stale = {
+            let mut mailbox = lock_unpoisoned(&self.shared.inner);
+            self.shared.active_attempt.store(active, Ordering::Release);
+            mailbox.pending.take()
         };
-        LazyStep { changed: true, effects }
+        if stale.is_some() {
+            drop_quietly(&mut || drop(stale.take()));
+        }
     }
 
     fn disarm(&self) {
-        let stale = {
-            let mut mailbox = lock_unpoisoned(&self.shared.inner);
-            self.shared.active_attempt.store(0, Ordering::Release);
-            mailbox.pending.take()
-        };
-        if let Some(stale) = stale {
-            catch_unwind(AssertUnwindSafe(|| drop(stale))).ok();
-        }
+        self.set_active_and_drain(0);
     }
 
     fn fire_waker(&self) {
         let waker = lock_unpoisoned(&self.shared.inner).waker.clone();
-        if let Some(wake) = waker {
-            catch_unwind(AssertUnwindSafe(|| wake())).ok();
-        }
+        wake_quietly(waker);
     }
 }
 
 impl<T: fmt::Debug, E: fmt::Debug> fmt::Debug for LazySlot<T, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LazySlot")
-            .field("options", &self.options)
-            .field("state", &self.state)
-            .field("active_attempt", &self.active_attempt())
-            .field("settled_attempt", &self.settled_attempt)
-            .field("next_wake_at", &self.next_wake_at())
-            .field("retries_used", &self.retries_used())
-            .finish()
+        fmt_slot(&self.options, &self.state, self.phase, self.settled_attempt, f)
     }
 }
 
 impl<T, E> Drop for LazySlot<T, E> {
     fn drop(&mut self) {
-        let (stale, waker) = {
+        let (mut stale, waker) = {
             let mut mailbox = lock_unpoisoned(&self.shared.inner);
             self.shared.active_attempt.store(0, Ordering::Release);
             (mailbox.pending.take(), mailbox.waker.take())
         };
-        if let Some(stale) = stale {
-            catch_unwind(AssertUnwindSafe(|| drop(stale))).ok();
+        if stale.is_some() {
+            drop_quietly(&mut || drop(stale.take()));
         }
         drop(waker);
     }
