@@ -245,6 +245,7 @@ static NEXT_ROW_SOURCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
     #[doc(hidden)] pub deps: Option<crate::memo::deferred::Deferred>,
     pub provided: Option<Rc<crate::runtime::ScopeNode>>,
     tracked: bool,
+    #[doc(hidden)] pub evicted: Option<(u64, u64)>,
 }
 
 fn key_fn<F: for<'a> Fn(crate::states::StatesRef<'a>, usize) -> Cow<'a, str>>(f: F) -> F {
@@ -400,6 +401,7 @@ impl RowSource {
             deps: crate::memo::deferred::Deferred::capture(),
             provided: crate::runtime::capture_provided(),
             tracked: crate::tracked::is_recording(),
+            evicted: None,
         }
     }
 }

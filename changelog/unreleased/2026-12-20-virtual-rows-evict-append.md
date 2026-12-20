@@ -1,0 +1,1 @@
+- Shift evicted front rows in `O(drop_front + added + log N)` for capped append-only virtual lists and stack-format `LogView` row keys so post-eviction appends avoid rescanning every line key (Closes #10558)

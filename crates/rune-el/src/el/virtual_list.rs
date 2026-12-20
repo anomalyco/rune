@@ -238,6 +238,8 @@ pub enum VirtualFill {
     pub keys_version: Option<u64>,
     /// The `El::virtual_rows_prefix_version` that `keys` came with.
     pub keys_prefix_version: Option<u64>,
+    /// The `(stream_id, evicted_count)` cursor that `keys` came with.
+    #[doc(hidden)] pub keys_evicted: Option<(u64, u64)>,
     /// Explicit `(start, end)` occlusion inset in points (`El::visible_rows_inset`).
     #[doc(hidden)] pub visible_inset: (f32, f32),
     /// The visible row range last sent to `El::on_visible_rows`.

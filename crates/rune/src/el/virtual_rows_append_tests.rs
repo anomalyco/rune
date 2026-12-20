@@ -742,4 +742,174 @@ fn frame0_prefix_bootstrap_append_only_hydrates_cleanly_and_detects_middle_row_m
     }
 }
 
+#[test]
+fn evict_append_shifts_capped_list_in_sublinear_key_calls_and_fails_closed() {
+    use std::collections::VecDeque;
 
+    struct S {
+        list_key: &'static str,
+        keys: VecDeque<String>,
+        stream_id: u64,
+        evicted: u64,
+        version: u64,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().key("scroll").w_full().h_full().scroll(ScrollSpec { stick_bottom: true }).child(
+            col().key(s.list_key).w_full().growth(GrowthSpec::default())
+                .virtual_rows(
+                    s.keys.len(),
+                    20.0,
+                    |s: &S, i| {
+                        KEY_CALLS.set(KEY_CALLS.get() + 1);
+                        Cow::Borrowed(s.keys[i].as_str())
+                    },
+                    |s: &S, i| text(s.keys[i].clone()).h(20.0),
+                )
+                .virtual_rows_version(s.version)
+                .virtual_rows_append_only()
+                .virtual_rows_evicted(s.stream_id, s.evicted),
+        )
+    }
+
+    // 1. 65,536-line capped list: 1-line and multi-line evicting appends stay O(1) in release
+    //    (and O(mounted) in debug) instead of revisiting every surviving key.
+    const CAP: usize = 65_536;
+    const MULTI: usize = 4;
+    let keys = (0..CAP).map(|i| format!("r{i}")).collect();
+    let mut rt = Runtime::new(
+        S { list_key: "rows-evict-64k", keys, stream_id: 1, evicted: 0, version: 0 },
+        view,
+        (300.0, 400.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[cfg(debug_assertions)]
+    let mounted = rt.commit.virtuals()["scroll/rows-evict-64k"].range.len();
+    KEY_CALLS.set(0);
+    rt.update(|s, _| {
+        s.keys.pop_front();
+        s.keys.push_back(format!("r{CAP}"));
+        s.evicted += 1;
+        s.version += 1;
+    });
+    rt.frame(1.0 / 60.0);
+    let calls_1 = KEY_CALLS.get();
+    #[cfg(not(debug_assertions))]
+    assert!(calls_1 <= 8, "1-line evict-append must stay <= 8 key calls in release, got {calls_1}");
+    #[cfg(debug_assertions)]
+    assert!(
+        calls_1 <= mounted + 8,
+        "1-line evict-append must stay <= mounted ({mounted}) + 8 key calls in debug, got {calls_1}",
+    );
+    let v1 = &rt.commit.virtuals()["scroll/rows-evict-64k"];
+    assert_eq!(v1.keys.len(), CAP);
+    assert_eq!(v1.keys_evicted, Some((1, 1)));
+    assert_eq!(v1.index_of("r0"), None);
+    assert_eq!(v1.index_of("r1"), Some(0));
+    assert_eq!(v1.index_of(&format!("r{CAP}")), Some(CAP - 1));
+    assert!(rt.find(&format!("r{CAP}")).is_some());
+
+    #[cfg(debug_assertions)]
+    let mounted = rt.commit.virtuals()["scroll/rows-evict-64k"].range.len();
+    KEY_CALLS.set(0);
+    rt.update(|s, _| {
+        for k in 0..MULTI {
+            s.keys.pop_front();
+            s.keys.push_back(format!("r{}", CAP + 1 + k));
+        }
+        s.evicted += MULTI as u64;
+        s.version += 1;
+    });
+    rt.frame(1.0 / 60.0);
+    let calls_multi = KEY_CALLS.get();
+    #[cfg(not(debug_assertions))]
+    assert!(
+        calls_multi <= 8,
+        "{MULTI}-line evict-append must stay <= 8 key calls in release, got {calls_multi}",
+    );
+    #[cfg(debug_assertions)]
+    assert!(
+        calls_multi <= mounted + 8,
+        "{MULTI}-line evict-append must stay <= mounted ({mounted}) + 8 key calls in debug, got {calls_multi}",
+    );
+    let vm = &rt.commit.virtuals()["scroll/rows-evict-64k"];
+    assert_eq!(vm.keys.len(), CAP);
+    assert_eq!(vm.keys_evicted, Some((1, 1 + MULTI as u64)));
+    assert_eq!(vm.index_of(&format!("r{}", 1 + MULTI)), Some(0));
+    assert_eq!(vm.index_of(&format!("r{}", CAP + MULTI)), Some(CAP - 1));
+    assert!(rt.find(&format!("r{}", CAP + MULTI)).is_some());
+
+    // 2. Fail-closed paths on a smaller list: stream_id change with identical evicted count,
+    //    probe mismatch, duplicate tail key, and drop_front >= logical_len.
+    #[cfg(debug_assertions)]
+    crate::tooling::perf_warn::take_log();
+    const N: usize = 128;
+    let small_keys = (0..N).map(|i| format!("a{i}")).collect();
+    let mut small = Runtime::new(
+        S { list_key: "rows-evict-fail", keys: small_keys, stream_id: 1, evicted: 1, version: 0 },
+        view,
+        (300.0, 200.0),
+        Env::default(),
+    );
+    small.frame(0.0);
+    for _ in 0..4 {
+        small.frame(1.0 / 60.0);
+    }
+
+    // 2a. Changing stream_id while keeping evicted equal fails closed to full rekey.
+    KEY_CALLS.set(0);
+    small.update(|s, _| {
+        s.stream_id = 2;
+        s.version += 1;
+        s.keys = (0..N).map(|i| format!("b{i}")).collect();
+    });
+    small.frame(1.0 / 60.0);
+    assert!(KEY_CALLS.get() >= N, "stream_id change must trigger full rekey, got {}", KEY_CALLS.get());
+    assert_eq!(small.commit.virtuals()["scroll/rows-evict-fail"].index_of("b0"), Some(0));
+    assert_eq!(small.commit.virtuals()["scroll/rows-evict-fail"].keys_evicted, Some((2, 1)));
+
+    // 2b. Probe mismatch on a supposedly evicted append fails closed to full rekey.
+    KEY_CALLS.set(0);
+    small.update(|s, _| {
+        s.keys.pop_front();
+        s.keys.push_back(format!("b{N}"));
+        s.keys[0] = "corrupt-0".into();
+        s.evicted += 1;
+        s.version += 1;
+    });
+    small.frame(1.0 / 60.0);
+    assert!(KEY_CALLS.get() >= N, "probe mismatch must fail closed to full rekey, got {}", KEY_CALLS.get());
+    assert_eq!(small.commit.virtuals()["scroll/rows-evict-fail"].index_of("corrupt-0"), Some(0));
+    #[cfg(debug_assertions)]
+    let _ = crate::tooling::perf_warn::take_log();
+
+    // 2c. Duplicate tail key fails closed so #dupN renaming runs cleanly.
+    KEY_CALLS.set(0);
+    small.update(|s, _| {
+        s.keys.pop_front();
+        let dup = s.keys[10].clone();
+        s.keys.push_back(dup);
+        s.evicted += 1;
+        s.version += 1;
+    });
+    small.frame(1.0 / 60.0);
+    assert!(KEY_CALLS.get() >= N, "duplicate tail key must fail closed to full rekey, got {}", KEY_CALLS.get());
+    let vd = &small.commit.virtuals()["scroll/rows-evict-fail"];
+    assert_eq!(vd.keys.len(), N);
+    assert!(vd.keys.back().is_some_and(|k| k.as_str().ends_with("#dup1")));
+
+    // 2d. drop_front >= logical_len fails closed to full rekey.
+    KEY_CALLS.set(0);
+    small.update(|s, _| {
+        s.keys = (0..N).map(|i| format!("z{i}")).collect();
+        s.evicted += N as u64;
+        s.version += 1;
+    });
+    small.frame(1.0 / 60.0);
+    assert!(KEY_CALLS.get() >= N, "full eviction must fail closed to full rekey, got {}", KEY_CALLS.get());
+    assert_eq!(small.commit.virtuals()["scroll/rows-evict-fail"].index_of("z0"), Some(0));
+}

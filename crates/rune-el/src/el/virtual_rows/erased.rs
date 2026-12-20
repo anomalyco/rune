@@ -194,6 +194,20 @@ impl El {
         self.cold_mut().virtual_row_labels = Some(RowLabels::new_erased(label));
         self
     }
+
+    /// Attaches a `(stream_id, evicted_count)` cursor to this element's virtual row source so
+    /// capped append-only lists can shift evicted front rows in `O(drop_front + added + log N)`.
+    /// Must be called after `virtual_rows*` while the source is uniquely owned; otherwise this is
+    /// a no-op and layout falls back to full rekeying.
+    #[doc(hidden)]
+    pub fn virtual_rows_evicted(mut self, stream_id: u64, evicted: u64) -> Self {
+        if let Some(rc) = self.cold_mut().virtual_rows.as_mut()
+            && let Some(source) = Rc::get_mut(rc)
+        {
+            source.evicted = Some((stream_id, evicted));
+        }
+        self
+    }
 }
 
 impl RowHeights {

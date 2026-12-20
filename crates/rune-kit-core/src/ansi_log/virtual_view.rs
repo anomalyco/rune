@@ -1,6 +1,5 @@
 //! Virtualized streaming ANSI log view ([`LogView`]) backed by [`El::virtual_rows`].
 
-use std::borrow::Cow;
 use std::hash::Hash;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,6 +14,26 @@ use crate::{Kit, ScrollBar};
 type LogGetter<S> = Rc<dyn Fn(&S) -> &AnsiLog>;
 type LineHighlightsFn<S> = Rc<dyn Fn(&S, usize) -> Vec<TextHighlight>>;
 type AtBottomFn<S> = Rc<dyn Fn(&mut S, bool)>;
+
+/// Formats a monotonic log row key (`"l-{seq}"`) into a 22-byte stack buffer (`"l-"` plus up to
+/// 20 decimal digits of `u64::MAX`, zero heap allocation) and passes it to `emit`.
+#[inline]
+fn with_row_key(mut seq: u64, emit: &mut dyn FnMut(&str)) {
+    let mut buf = [0u8; 22];
+    let mut start = buf.len();
+    loop {
+        start -= 1;
+        buf[start] = b'0' + (seq % 10) as u8;
+        seq /= 10;
+        if seq == 0 {
+            break;
+        }
+    }
+    start -= 2;
+    buf[start] = b'l';
+    buf[start + 1] = b'-';
+    emit(std::str::from_utf8(&buf[start..]).expect("ascii row key"));
+}
 
 fn next_stream_id() -> u64 {
     static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
@@ -143,6 +162,7 @@ impl<S: 'static> LogView<S> {
         let count = log.line_count();
         let stream_id = log.stream_id();
         let structure_version = log.structure_version();
+        let evicted = log.evicted_lines();
         let r = self.opts.resolve(log, k);
         let look = Rc::new(self.opts.into_row_look(k, &r, self.active_match_at));
 
@@ -158,12 +178,12 @@ impl<S: 'static> LogView<S> {
             .py(self.opts.pad_y)
             .selection_group(self.opts.selectable)
             .growth(GrowthSpec::default())
-            .virtual_rows_erased(
+            .virtual_rows_erased_key_with(
                 count,
                 r.line_px,
-                move |st: StateRef<'_>, i| {
+                move |st: StateRef<'_>, i, emit| {
                     let seq = st.cast::<S>().and_then(|s| key_get(s).line(i)).map_or(i as u64, AnsiLine::seq);
-                    Cow::Owned(format_row_key(seq))
+                    with_row_key(seq, emit);
                 },
                 move |st: StateRef<'_>, i| {
                     let Some(st) = st.cast::<S>() else {
@@ -193,7 +213,8 @@ impl<S: 'static> LogView<S> {
                 },
             )
             .virtual_rows_version((stream_id, structure_version))
-            .virtual_rows_append_only();
+            .virtual_rows_append_only()
+            .virtual_rows_evicted(stream_id, evicted);
 
         let mut vp = col().key("scroll").w_full();
         let flex_root_grow = match (self.opts.height, self.opts.max_height, self.opts.rows) {

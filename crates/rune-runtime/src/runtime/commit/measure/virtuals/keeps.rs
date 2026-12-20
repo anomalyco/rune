@@ -380,7 +380,7 @@ fn precheck_nested(
         return None;
     }
     let rows = v.selection.pins.source().and_then(|s| s.rebuild())?;
-    if rows.count != v.keys.len() || rows.deps.is_none() || !rows.is_tracked() || !v.row_reads.hold() {
+    if rows.count != v.keys.len() || v.keys_evicted != rows.evicted || rows.deps.is_none() || !rows.is_tracked() || !v.row_reads.hold() {
         return None;
     }
     let mgeom = m.prev_geom(m.layout);
@@ -957,7 +957,7 @@ fn probe_parked_nested(
             || v.scroll_path.as_str() != meta.scroll_path.as_ref()
             || v.measured_env() != Some(env)
             || norm_f32_bits(v.last_measured_viewport) != nm.viewport_bits
-            || nm.rows.count != v.keys.len()
+            || nm.rows.count != v.keys.len() || v.keys_evicted != nm.rows.evicted
             || v.has_unhydrated_prefix()
             || v.is_restored_pending()
             || v.has_deferred_overscan_fill()
