@@ -279,7 +279,7 @@ impl<State, Value, Seg: FieldSegment> FieldCommon<State, Value, Seg> {
             }
         }
         let (container, off) = (self.container.take().unwrap_or_else(row), self.disabled);
-        let mut box_el = container.role("group").invalid(show_invalid).disabled(off);
+        let mut box_el = container.role("group").invalid(show_invalid).disabled(off).a11y_hit_box();
         if let Some(key) = self.key.take()
             && box_el.key_ref().is_none()
         {

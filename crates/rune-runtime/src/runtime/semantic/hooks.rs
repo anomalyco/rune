@@ -299,7 +299,7 @@ pub enum A11yAuditRule {
     SmallTarget,
     /// Visible `Image` node in the accessibility tree with no computed accessible name (WCAG 1.1.1).
     UnnamedImage,
-    /// Control whose explicit `.label()` does not start with its visible text (WCAG 2.5.3).
+    /// Control whose explicit `.label()` does not contain its visible label words (WCAG 2.5.3).
     LabelInNameMismatch,
     /// Duplicate computed accessible names among focusable siblings in a list or toolbar.
     DuplicateSiblingName,

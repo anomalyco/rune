@@ -109,4 +109,12 @@ impl El {
         self.cold_mut().a11y.more().proxy.modal = true;
         self
     }
+
+    /// Declare this element's drawn box as the pointer hit box checked by the accessibility audit's
+    /// `SmallTarget` rule for interactive descendants without their own press handler.
+    #[doc(hidden)]
+    pub fn a11y_hit_box(mut self) -> Self {
+        self.cold_mut().a11y.more().set_hit_box(true);
+        self
+    }
 }
