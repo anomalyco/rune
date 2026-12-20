@@ -269,48 +269,53 @@ pub fn encode_raw(
         write_chunk(&mut out, *b"eXIf", exif)?;
     }
 
-    // Filter all scanlines into a contiguous buffer and zlib-compress.
+    // Reserve the exact contiguous filtered buffer without pre-zeroing; each row is appended once.
     let stride = row_bytes.checked_add(1).ok_or(CodecError::OutOfMemory)?;
     let filtered_len = stride.checked_mul(height as usize).ok_or(CodecError::OutOfMemory)?;
-    let mut filtered = try_alloc_zeroed(filtered_len, isize::MAX as usize)?;
+    let mut filtered = try_alloc_vec(filtered_len, isize::MAX as usize)?;
     let bpp = (color_type.channels() * usize::from(bit_depth.bits())).div_ceil(8);
-    let mut candidate = if matches!(opts.filter, FilterStrategy::Adaptive) {
+    let mut best = if matches!(opts.filter, FilterStrategy::Adaptive) {
         try_alloc_zeroed(row_bytes, isize::MAX as usize)?
     } else {
         Vec::new()
+    };
+    let mut candidate = if matches!(opts.filter, FilterStrategy::None) {
+        Vec::new()
+    } else {
+        try_alloc_zeroed(row_bytes, isize::MAX as usize)?
     };
 
     for y in 0..(height as usize) {
         let src = &data[y * row_bytes..(y + 1) * row_bytes];
         let prev = if y == 0 { &[][..] } else { &data[(y - 1) * row_bytes..y * row_bytes] };
-        let dst = &mut filtered[y * stride..(y + 1) * stride];
-        let (tag, body) = dst.split_at_mut(1);
-        let chosen = match opts.filter {
-            FilterStrategy::Adaptive => filter_row_adaptive(bpp, prev, src, body, &mut candidate),
-            FilterStrategy::None => {
-                filter_row(RowFilter::None, bpp, prev, src, body);
-                RowFilter::None
+        let (chosen, row) = match opts.filter {
+            FilterStrategy::Adaptive => {
+                filter_row_adaptive(bpp, prev, src, &mut best, &mut candidate)
             }
+            FilterStrategy::None => (RowFilter::None, src),
             FilterStrategy::Sub => {
-                filter_row(RowFilter::Sub, bpp, prev, src, body);
-                RowFilter::Sub
+                filter_row(RowFilter::Sub, bpp, prev, src, &mut candidate);
+                (RowFilter::Sub, candidate.as_slice())
             }
             FilterStrategy::Up => {
-                filter_row(RowFilter::Up, bpp, prev, src, body);
-                RowFilter::Up
+                filter_row(RowFilter::Up, bpp, prev, src, &mut candidate);
+                (RowFilter::Up, candidate.as_slice())
             }
             FilterStrategy::Average => {
-                filter_row(RowFilter::Average, bpp, prev, src, body);
-                RowFilter::Average
+                filter_row(RowFilter::Average, bpp, prev, src, &mut candidate);
+                (RowFilter::Average, candidate.as_slice())
             }
             FilterStrategy::Paeth => {
-                filter_row(RowFilter::Paeth, bpp, prev, src, body);
-                RowFilter::Paeth
+                filter_row(RowFilter::Paeth, bpp, prev, src, &mut candidate);
+                (RowFilter::Paeth, candidate.as_slice())
             }
         };
-        tag[0] = chosen as u8;
+        filtered.push(chosen as u8);
+        filtered.extend_from_slice(row);
     }
+    debug_assert_eq!(filtered.len(), filtered_len);
     drop(candidate);
+    drop(best);
 
     let mut compressed = Vec::new();
     compress_zlib_with_scratch(&filtered, level, &mut compressed, &mut scratch);

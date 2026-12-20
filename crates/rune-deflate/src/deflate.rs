@@ -159,20 +159,14 @@ fn compress_raw_blocks(
                 maybe_flush(&mut bw, src, &mut block_start, pos, m_len, scratch);
                 push_match(scratch, m_len, m_dist);
                 // `pos` and `pos + 1` are already inserted.
-                let end = (pos + m_len).min(len.saturating_sub(MIN_MATCH - 1));
-                for p in (pos + 2)..end {
-                    insert_hash(scratch, src, p, base);
-                }
+                insert_match_hashes(scratch, src, pos, m_len, m_dist, pos + 2, base);
                 pos += m_len;
                 continue;
             }
 
             maybe_flush(&mut bw, src, &mut block_start, pos, m_len, scratch);
             push_match(scratch, m_len, m_dist);
-            let end = (pos + m_len).min(len.saturating_sub(MIN_MATCH - 1));
-            for p in (pos + 1)..end {
-                insert_hash(scratch, src, p, base);
-            }
+            insert_match_hashes(scratch, src, pos, m_len, m_dist, pos + 1, base);
             pos += m_len;
         } else {
             maybe_flush(&mut bw, src, &mut block_start, pos, 1, scratch);
@@ -223,9 +217,14 @@ fn push_match(scratch: &mut DeflateScratch, len: usize, dist: usize) {
 }
 
 #[inline(always)]
-fn hash3(src: &[u8], pos: usize) -> usize {
-    let v = u32::from_le_bytes([src[pos], src[pos + 1], src[pos + 2], 0]);
+fn hash3_bytes(b0: u8, b1: u8, b2: u8) -> usize {
+    let v = u32::from_le_bytes([b0, b1, b2, 0]);
     (v.wrapping_mul(0x1e35_a7bd) >> (32 - HASH_BITS)) as usize
+}
+
+#[inline(always)]
+fn hash3(src: &[u8], pos: usize) -> usize {
+    hash3_bytes(src[pos], src[pos + 1], src[pos + 2])
 }
 
 #[inline(always)]
@@ -235,6 +234,58 @@ fn insert_hash(scratch: &mut DeflateScratch, src: &[u8], pos: usize, base: usize
     scratch.prev[pos & WINDOW_MASK] = prev;
     scratch.head[h] = (pos - base) as u32;
     prev
+}
+
+/// Inserts all remaining 3-byte hash entries in `start..min(pos + m_len, src.len() - 2)` after
+/// emitting a match `(m_len, m_dist)` at `pos`.
+///
+/// For `m_dist == 1` runs, every byte in `(pos - 1)..(pos + m_len)` equals `src[pos - 1]`, so all
+/// interior positions in `start..pos + m_len - 2` share one hash bucket and form a contiguous
+/// ascending `prev` chain. Filling those slots across at most two wrap-around slices preserves the
+/// exact `head` and `prev` arrays of calling [`insert_hash`] in sequence.
+#[inline]
+fn insert_match_hashes(
+    scratch: &mut DeflateScratch,
+    src: &[u8],
+    pos: usize,
+    m_len: usize,
+    m_dist: usize,
+    start: usize,
+    base: usize,
+) {
+    let end = (pos + m_len).min(src.len().saturating_sub(MIN_MATCH - 1));
+    if m_dist == 1 && m_len >= 6 {
+        let rle_end = (pos + m_len - (MIN_MATCH - 1)).min(end);
+        if start < rle_end {
+            debug_assert!(pos >= 1);
+            debug_assert!(start >= base);
+            let b = src[pos - 1];
+            let h = hash3_bytes(b, b, b);
+            let ramp_start = start + 1;
+            let ramp_count = rle_end - ramp_start;
+            debug_assert!(ramp_count < WINDOW_SIZE);
+            scratch.prev[start & WINDOW_MASK] = scratch.head[h];
+            let first_idx = ramp_start & WINDOW_MASK;
+            let first_len = ramp_count.min(WINDOW_SIZE - first_idx);
+            let base_rel = (start - base) as u32;
+            let (lo, hi) = scratch.prev.split_at_mut(first_idx);
+            for (i, slot) in hi[..first_len].iter_mut().enumerate() {
+                *slot = base_rel.wrapping_add(i as u32);
+            }
+            let mid_rel = base_rel.wrapping_add(first_len as u32);
+            for (i, slot) in lo[..ramp_count - first_len].iter_mut().enumerate() {
+                *slot = mid_rel.wrapping_add(i as u32);
+            }
+            scratch.head[h] = (rle_end - 1 - base) as u32;
+            for p in rle_end..end {
+                insert_hash(scratch, src, p, base);
+            }
+            return;
+        }
+    }
+    for p in start..end {
+        insert_hash(scratch, src, p, base);
+    }
 }
 
 #[cold]
@@ -546,6 +597,96 @@ impl<'a> BitWriter<'a> {
             self.out.push((self.buf & 0xff) as u8);
             self.buf = 0;
             self.len = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use super::{
+        DeflateScratch, MAX_MATCH, MIN_MATCH, NONE, WINDOW_SIZE, hash3_bytes, insert_hash,
+        insert_match_hashes,
+    };
+
+    fn seed_scratch(scratch: &mut DeflateScratch) {
+        scratch.prepare_lz77();
+        for (i, slot) in scratch.head.iter_mut().enumerate() {
+            *slot = (i as u32).wrapping_mul(0x9e37_79b9);
+        }
+        for (i, slot) in scratch.prev.iter_mut().enumerate() {
+            *slot = (i as u32).wrapping_mul(0x85eb_ca6b);
+        }
+    }
+
+    #[test]
+    fn rle_insert_match_hashes_matches_scalar() {
+        let mut scalar = DeflateScratch::new();
+        let mut fast = DeflateScratch::new();
+        seed_scratch(&mut scalar);
+        let init_head = scalar.head.clone();
+        let init_prev = scalar.prev.clone();
+        fast.prepare_lz77();
+
+        let mut src = Vec::new();
+        let positions = [
+            1usize,
+            123,
+            WINDOW_SIZE - 10,
+            WINDOW_SIZE - 3,
+            WINDOW_SIZE - 2,
+            WINDOW_SIZE - 1,
+            WINDOW_SIZE,
+        ];
+        let lengths = [3usize, 4, 5, 6, 7, 8, 16, 257, MAX_MATCH];
+
+        for &pos in &positions {
+            let bases = [0usize, pos.saturating_sub(1), pos / 2];
+            for &m_len in &lengths {
+                for tail in 0usize..=3 {
+                    let run_byte = ((pos ^ m_len ^ tail) & 0xff) as u8;
+                    src.clear();
+                    src.resize(pos + m_len + tail, 0x11);
+                    for (i, slot) in src[..pos - 1].iter_mut().enumerate() {
+                        *slot = i.wrapping_mul(31) as u8;
+                    }
+                    src[pos - 1..pos + m_len].fill(run_byte);
+                    for t in 0..tail {
+                        src[pos + m_len + t] = run_byte.wrapping_add(1 + t as u8);
+                    }
+
+                    let h = hash3_bytes(run_byte, run_byte, run_byte);
+                    for &base in &bases {
+                        for skip in [1usize, 2] {
+                            let start = pos + skip;
+                            for seed_head in [NONE, (pos - base) as u32] {
+                                scalar.head.copy_from_slice(&init_head);
+                                scalar.prev.copy_from_slice(&init_prev);
+                                scalar.head[h] = seed_head;
+                                fast.head.copy_from_slice(&scalar.head);
+                                fast.prev.copy_from_slice(&scalar.prev);
+
+                                let end =
+                                    (pos + m_len).min(src.len().saturating_sub(MIN_MATCH - 1));
+                                for p in start..end {
+                                    insert_hash(&mut scalar, &src, p, base);
+                                }
+                                insert_match_hashes(&mut fast, &src, pos, m_len, 1, start, base);
+
+                                assert_eq!(
+                                    fast.head, scalar.head,
+                                    "head mismatch pos={pos} m_len={m_len} tail={tail} base={base} skip={skip}"
+                                );
+                                assert_eq!(
+                                    fast.prev, scalar.prev,
+                                    "prev mismatch pos={pos} m_len={m_len} tail={tail} base={base} skip={skip}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
