@@ -10,6 +10,8 @@ use std::io;
 use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
 #[cfg(all(
     target_pointer_width = "32",
@@ -380,4 +382,119 @@ pub(crate) fn try_flock(fd: BorrowedFd<'_>, exclusive: bool) -> bool {
         check_int(unsafe { libc::flock(fd.as_raw_fd(), op | libc::LOCK_NB) })
     })
     .is_ok()
+}
+
+/// Non-blocking, close-on-exec `inotify` watcher for a single directory.
+///
+/// The descriptor is closed automatically when dropped, even if `inotify_add_watch` fails during
+/// construction.
+#[cfg(target_os = "linux")]
+pub(super) struct InotifyDirWatch {
+    fd: OwnedFd,
+}
+
+#[cfg(target_os = "linux")]
+impl InotifyDirWatch {
+    /// Arms an `inotify` watch on `dir` covering entry creation, rename-in, write/close, metadata
+    /// updates, and deletion or relocation of `dir` itself.
+    ///
+    /// Returns `None` if `dir` contains an interior NUL byte, does not exist yet, or if
+    /// `inotify_init1`/`inotify_add_watch` fails (for example `EMFILE` or `ENOSPC`).
+    pub(super) fn new(dir: &Path) -> Option<Self> {
+        const WATCH_MASK: u32 = libc::IN_CREATE
+            | libc::IN_MOVED_TO
+            | libc::IN_CLOSE_WRITE
+            | libc::IN_MODIFY
+            | libc::IN_ATTRIB
+            | libc::IN_DELETE_SELF
+            | libc::IN_MOVE_SELF;
+        let cdir = path_to_cstring(dir).ok()?;
+        // SAFETY: `inotify_init1` takes only flags and returns a new descriptor or `-1`.
+        let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if raw < 0 {
+            return None;
+        }
+        // SAFETY: `raw >= 0` is a freshly opened, uniquely owned inotify descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        // SAFETY: `fd` is a live inotify descriptor and `cdir` is a valid NUL-terminated path.
+        let wd = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), cdir.as_ptr(), WATCH_MASK) };
+        (wd >= 0).then_some(Self { fd })
+    }
+
+    /// Waits up to `timeout` for a queued or new directory event, draining all pending events on
+    /// wakeup.
+    ///
+    /// Returns `true` when the watch remains usable (including timeout, `EINTR`, and normal
+    /// events), or `false` when the caller should drop the watch and fall back to sleeping (on
+    /// `POLLERR`/`POLLHUP`/`POLLNVAL`, a non-`POLLIN` readiness bit, unexpected `poll`/`read`
+    /// errors, EOF, or `IN_DELETE_SELF`/`IN_MOVE_SELF`/`IN_IGNORED`).
+    pub(super) fn wait(&self, timeout: Duration) -> bool {
+        if timeout.is_zero() {
+            return true;
+        }
+        let ms = timeout.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd: self.fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid 1-element `pollfd` referencing the live owned descriptor
+        // `self.fd`.
+        let rc = unsafe { libc::poll(&raw mut pfd, 1, ms) };
+        if rc < 0 {
+            return io::Error::last_os_error().raw_os_error() == Some(libc::EINTR);
+        }
+        if rc == 0 {
+            return true;
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+            || (pfd.revents & libc::POLLIN) == 0
+        {
+            return false;
+        }
+        self.drain()
+    }
+
+    fn drain(&self) -> bool {
+        const HEADER_SIZE: usize = std::mem::size_of::<libc::inotify_event>();
+        const INVALIDATED_MASK: u32 = libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED;
+        let mut buf = [0u8; 4096];
+        let mut still_valid = true;
+        loop {
+            // SAFETY: `self.fd` is a live non-blocking inotify descriptor and `buf` provides
+            // `buf.len()` writable bytes.
+            let n = unsafe { libc::read(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                match io::Error::last_os_error().raw_os_error() {
+                    Some(code) if code == libc::EINTR => continue,
+                    Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => {
+                        return still_valid;
+                    }
+                    _ => return false,
+                }
+            }
+            if n == 0 {
+                return false;
+            }
+            let len = (n as usize).min(buf.len());
+            let mut offset = 0usize;
+            while len.saturating_sub(offset) >= HEADER_SIZE {
+                // SAFETY: `offset + HEADER_SIZE <= len <= buf.len()` and `libc::inotify_event` is
+                // plain initialized data written by `read(2)`.
+                let raw = unsafe {
+                    std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<libc::inotify_event>())
+                };
+                if (raw.mask & INVALIDATED_MASK) != 0 {
+                    still_valid = false;
+                }
+                let Some(next) = offset
+                    .checked_add(HEADER_SIZE)
+                    .and_then(|end| end.checked_add(raw.len as usize))
+                else {
+                    break;
+                };
+                offset = next;
+            }
+        }
+    }
 }
