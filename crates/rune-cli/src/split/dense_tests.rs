@@ -1,18 +1,25 @@
 //! Unit tests for `DenseBitSet`, `DenseMap`, `FuncEdgeArena`, and split index bounds.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use wasmparser::{ExternalKind, RelocationEntry, RelocationType, SymbolFlags};
+use wasmparser::{
+    ExternalKind, KnownCustom, Name, Parser, Payload, RelocationEntry, RelocationType, SymbolFlags,
+    ValType,
+};
 
 use crate::split::abi::SplitPoint;
 use crate::split::dense::{
     DenseBitSet, DenseMap, FuncEdgeArena, check_dense_index, checked_dense_value,
 };
-use crate::split::graph::build_split_plan;
+use crate::split::graph::{Owner, build_split_plan};
+use crate::split::names::{
+    DenseNames, TRAMPOLINE_NAME_PREFIX, WRAPPER_NAME_PREFIX, emit_name_section,
+};
+use crate::split::patch::{write_custom_section, write_str, write_uleb128_u32};
+use crate::split::plan::{ModulePlan, PlannedExportWrapper, PlannedFuncImport};
 use crate::split::reloc::{
     BodyReloc, LinkingMetadata, LinkingSymbol, ParsedElement, ParsedElementKind, ParsedExport,
-    ParsedFuncBody, ParsedModule,
+    ParsedFuncBody, ParsedModule, parse_wasm_module,
 };
 
 fn empty_body() -> ParsedFuncBody {
@@ -40,6 +47,8 @@ fn minimal_split_module() -> ParsedModule {
         imports: Vec::new(),
         num_imported_funcs: 0,
         num_imported_globals: 0,
+        imported_funcs: Vec::new(),
+        imported_globals: Vec::new(),
         defined_func_types: Vec::new(),
         defined_tables: Vec::new(),
         defined_memories: Vec::new(),
@@ -60,8 +69,8 @@ fn minimal_split_module() -> ParsedModule {
             has_data_reloc_section: false,
         },
         preserved_customs: Vec::new(),
-        func_names: BTreeMap::new(),
-        global_names: BTreeMap::new(),
+        func_names: DenseNames::new(),
+        global_names: DenseNames::new(),
     }
 }
 
@@ -268,4 +277,180 @@ fn build_split_plan_shares_table_slots_via_arc() {
     let plan = build_split_plan(&module).unwrap();
     assert_eq!(plan.chunks.len(), 1);
     assert!(Arc::ptr_eq(&plan.main.all_table_slots, &plan.chunks[0].all_table_slots));
+}
+
+#[test]
+fn dense_names_lookup_overflow_overwrite_and_merge() {
+    let mut names = DenseNames::with_limit(4);
+    assert!(names.is_empty());
+    assert_eq!(names.len(), 0);
+    assert_eq!(names.get(0), None);
+    assert_eq!(names.get(u32::MAX), None);
+    assert!(!names.contains_key(0));
+
+    assert_eq!(names.insert(3, "f3".into()), None);
+    assert_eq!(names.insert(1, "f1".into()), None);
+    assert_eq!(names.insert(u32::MAX, "huge".into()), None);
+    assert_eq!(names.insert(4, "edge".into()), None);
+    assert_eq!(names.insert(1, "f1_new".into()), Some("f1".into()));
+    assert_eq!(names.insert(u32::MAX, "huge_new".into()), Some("huge".into()));
+    assert_eq!(names.len(), 4);
+    assert!(!names.is_empty());
+    assert_eq!(names.get(1), Some("f1_new"));
+    assert_eq!(names.get(2), None);
+    assert_eq!(names.get(4), Some("edge"));
+    assert_eq!(names.get(u32::MAX), Some("huge_new"));
+    assert!(names.contains_key(3));
+    assert_eq!(
+        names.iter().collect::<Vec<_>>(),
+        vec![(1, "f1_new"), (3, "f3"), (4, "edge"), (u32::MAX, "huge_new")],
+    );
+
+    names.or_insert_with(1, || panic!("existing dense entry must not be overwritten"));
+    names.or_insert_with(u32::MAX, || panic!("existing overflow entry must not be overwritten"));
+    names.or_insert_with(0, || "f0".into());
+    names.ensure_limit(6);
+
+    let mut extra = DenseNames::new();
+    extra.insert(3, "ignored".into());
+    extra.insert(2, "f2".into());
+    names.merge_missing(extra);
+    assert_eq!(
+        names.iter().collect::<Vec<_>>(),
+        vec![(0, "f0"), (1, "f1_new"), (2, "f2"), (3, "f3"), (4, "edge"), (u32::MAX, "huge_new")],
+    );
+
+    let mut plain = DenseNames::new();
+    for (k, v) in names.iter() {
+        plain.insert(k, v.to_string());
+    }
+    assert_eq!(names, plain);
+}
+
+#[test]
+fn parsed_module_indexes_interleaved_imports_and_sparse_names() {
+    let mut wasm = vec![
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        // Type section: () -> (), (i32) -> ()
+        0x01, 0x08, 0x02, 0x60, 0x00, 0x00, 0x60, 0x01, 0x7F, 0x00,
+        // Import section: func f0 (ty 1), global g0 (i32 const), mem, func f1 (ty 0), global g1 (i64 mut)
+        0x02, 0x28, 0x05,
+        0x01, b'm', 0x02, b'f', b'0', 0x00, 0x01,
+        0x01, b'm', 0x02, b'g', b'0', 0x03, 0x7F, 0x00,
+        0x01, b'm', 0x03, b'm', b'e', b'm', 0x02, 0x00, 0x01,
+        0x01, b'n', 0x02, b'f', b'1', 0x00, 0x00,
+        0x01, b'n', 0x02, b'g', b'1', 0x03, 0x7E, 0x01,
+    ];
+    let mut sub = Vec::new();
+    write_uleb128_u32(2, &mut sub);
+    write_uleb128_u32(0, &mut sub);
+    write_str("named_f0", &mut sub);
+    write_uleb128_u32(u32::MAX, &mut sub);
+    write_str("oob_fn", &mut sub);
+    let mut name_payload = vec![0x01];
+    write_uleb128_u32(sub.len() as u32, &mut name_payload);
+    name_payload.extend_from_slice(&sub);
+    write_custom_section("name", &name_payload, &mut wasm);
+
+    let parsed = parse_wasm_module(&wasm).expect("parse wasm");
+    assert_eq!(parsed.num_imported_funcs, 2);
+    assert_eq!(parsed.num_imported_globals, 2);
+    let (f0, ty0) = parsed.imported_func(0).expect("f0");
+    assert_eq!((f0.module.as_str(), f0.name.as_str(), ty0), ("m", "f0", 1));
+    let (f1, ty1) = parsed.imported_func(1).expect("f1");
+    assert_eq!((f1.module.as_str(), f1.name.as_str(), ty1), ("n", "f1", 0));
+    assert!(parsed.imported_func(2).is_none());
+    assert!(parsed.imported_func(u32::MAX).is_none());
+
+    let (g0, gt0) = parsed.imported_global(0).expect("g0");
+    assert_eq!((g0.module.as_str(), g0.name.as_str(), gt0.content_type, gt0.mutable), ("m", "g0", ValType::I32, false));
+    let (g1, gt1) = parsed.imported_global(1).expect("g1");
+    assert_eq!((g1.module.as_str(), g1.name.as_str(), gt1.content_type, gt1.mutable), ("n", "g1", ValType::I64, true));
+    assert!(parsed.imported_global(2).is_none());
+    assert_eq!(parsed.func_names.get(0), Some("named_f0"));
+    assert_eq!(parsed.func_names.get(u32::MAX), Some("oob_fn"));
+}
+
+#[test]
+fn emit_name_section_orders_dedups_and_streams_prefixes() {
+    let mut module = minimal_split_module();
+    module.func_names = DenseNames::with_limit(4);
+    module.func_names.insert(0, "imp_sym".into());
+    module.func_names.insert(2, "def_fn".into());
+    module.func_names.insert(3, "split_target".into());
+    module.global_names = DenseNames::with_limit(2);
+    module.global_names.insert(0, "g_sym".into());
+
+    let plan = ModulePlan {
+        name: "main".into(),
+        owner: Owner::Main,
+        imported_funcs: vec![
+            PlannedFuncImport { input_func_idx: 0, module: "m".into(), name: "raw0".into(), input_type_idx: 0 },
+            PlannedFuncImport { input_func_idx: 1, module: "m".into(), name: "raw1".into(), input_type_idx: 0 },
+        ],
+        imported_globals: Vec::new(),
+        import_memory: None,
+        define_memory: None,
+        import_table: None,
+        define_table: None,
+        defined_globals: vec![1, 0],
+        defined_funcs: vec![2],
+        trampolines: vec![(3, 7)],
+        export_wrappers: vec![PlannedExportWrapper { export_name: "w0".into(), target_input_func: 2 }],
+        exports: Vec::new(),
+        start_func: None,
+        active_elements: Vec::new(),
+        data_segments: Vec::new(),
+        manifest_imports: Vec::new(),
+        split_point_symbols: Vec::new(),
+        all_table_slots: Arc::new(DenseMap::new()),
+    };
+
+    let mut func_map = DenseMap::new();
+    func_map.insert(0, 2);
+    func_map.insert(1, 3);
+    func_map.insert(2, 1);
+    func_map.insert(3, 0);
+    let mut global_map = DenseMap::new();
+    global_map.insert(0, 4);
+    global_map.insert(1, 2);
+
+    let mut bytes = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+    // Wrapper overwrites `def_fn` at output index 1 (matching `BTreeMap::insert` last-wins).
+    emit_name_section(&module, &plan, &func_map, &[1], &global_map, &mut bytes);
+
+    let (mut funcs, mut globals) = (Vec::new(), Vec::new());
+    for payload in Parser::new(0).parse_all(&bytes) {
+        if let Payload::CustomSection(c) = payload.expect("payload")
+            && let KnownCustom::Name(reader) = c.as_known()
+        {
+            for sub in reader {
+                match sub.expect("name sub") {
+                    Name::Function(map) => {
+                        for n in map {
+                            let n = n.expect("fn name");
+                            funcs.push((n.index, n.name.to_string()));
+                        }
+                    }
+                    Name::Global(map) => {
+                        for n in map {
+                            let n = n.expect("global name");
+                            globals.push((n.index, n.name.to_string()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert_eq!(
+        funcs,
+        vec![
+            (0, format!("{TRAMPOLINE_NAME_PREFIX}split_target")),
+            (1, format!("{WRAPPER_NAME_PREFIX}w0")),
+            (2, "imp_sym".into()),
+            (3, "raw1".into()),
+        ],
+    );
+    assert_eq!(globals, vec![(4, "g_sym".into())]);
 }

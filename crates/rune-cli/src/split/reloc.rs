@@ -16,6 +16,7 @@ use crate::split::abi::{
     BUILD_ID_SECTION, SPLIT_POINTS_SECTION, SplitPoint, parse_split_point_sections,
 };
 pub use crate::split::dense::FuncEdgeArena;
+use crate::split::names::DenseNames;
 
 /// An imported item from the input module.
 #[derive(Debug, Clone)]
@@ -153,6 +154,8 @@ pub struct ParsedModule {
     pub imports: Vec<ParsedImport>,
     pub num_imported_funcs: u32,
     pub num_imported_globals: u32,
+    pub imported_funcs: Vec<(u32, u32)>,
+    pub imported_globals: Vec<(u32, GlobalType)>,
     pub defined_func_types: Vec<u32>,
     pub defined_tables: Vec<ParsedTable>,
     pub defined_memories: Vec<MemoryType>,
@@ -167,8 +170,8 @@ pub struct ParsedModule {
     pub has_split_points_section: bool,
     pub linking: LinkingMetadata,
     pub preserved_customs: Vec<PreservedCustomSection>,
-    pub func_names: BTreeMap<u32, String>,
-    pub global_names: BTreeMap<u32, String>,
+    pub func_names: DenseNames,
+    pub global_names: DenseNames,
 }
 
 impl ParsedModule {
@@ -192,29 +195,13 @@ impl ParsedModule {
     }
 
     pub fn imported_func(&self, func_idx: u32) -> Option<(&ParsedImport, u32)> {
-        if func_idx >= self.num_imported_funcs {
-            return None;
-        }
-        self.imports
-            .iter()
-            .filter_map(|imp| match imp.ty {
-                TypeRef::Func(ty) => Some((imp, ty)),
-                _ => None,
-            })
-            .nth(func_idx as usize)
+        let (import_idx, ty) = self.imported_funcs.get(func_idx as usize).copied()?;
+        self.imports.get(import_idx as usize).map(|imp| (imp, ty))
     }
 
     pub fn imported_global(&self, global_idx: u32) -> Option<(&ParsedImport, GlobalType)> {
-        if global_idx >= self.num_imported_globals {
-            return None;
-        }
-        self.imports
-            .iter()
-            .filter_map(|imp| match imp.ty {
-                TypeRef::Global(g) => Some((imp, g)),
-                _ => None,
-            })
-            .nth(global_idx as usize)
+        let (import_idx, g) = self.imported_globals.get(global_idx as usize).copied()?;
+        self.imports.get(import_idx as usize).map(|imp| (imp, g))
     }
 
     pub fn defined_func_offset(&self, func_idx: u32) -> Option<usize> {
@@ -309,12 +296,13 @@ impl ParsedModule {
 pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
     let (mut types, mut imports, mut exports) = (Vec::new(), Vec::new(), Vec::new());
     let (mut num_imported_funcs, mut num_imported_globals, mut start_func) = (0u32, 0u32, None);
+    let (mut imported_funcs, mut imported_globals) = (Vec::new(), Vec::new());
     let (mut defined_func_types, mut defined_tables, mut defined_memories, mut defined_globals) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut elements, mut bodies, mut data_segments) = (Vec::new(), Vec::new(), Vec::new());
     let (mut split_point_sections, mut preserved_customs): (Vec<Vec<u8>>, Vec<_>) = (Vec::new(), Vec::new());
     let (mut edges, mut linking) = (FuncEdgeArena::default(), LinkingMetadata::default());
-    let (mut name_sec_funcs, mut name_sec_globals) = (BTreeMap::new(), BTreeMap::new());
+    let (mut name_sec_funcs, mut name_sec_globals) = (DenseNames::new(), DenseNames::new());
 
     let mut section_ordinal = 0u32;
     let (mut code_ord, mut data_ord) = (None, None);
@@ -340,9 +328,10 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
                 section_ordinal += 1;
                 for imp in reader {
                     let imp = imp.map_err(|e| error_fmt(format_args!("invalid import: {e}")))?;
+                    let import_idx = imports.len() as u32;
                     match imp.ty {
-                        TypeRef::Func(_) => num_imported_funcs += 1,
-                        TypeRef::Global(_) => num_imported_globals += 1,
+                        TypeRef::Func(ty) => { num_imported_funcs += 1; imported_funcs.push((import_idx, ty)); }
+                        TypeRef::Global(g) => { num_imported_globals += 1; imported_globals.push((import_idx, g)); }
                         _ => {}
                     }
                     imports.push(ParsedImport {
@@ -478,9 +467,11 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
                 } else if name != BUILD_ID_SECTION {
                     match custom.as_known() {
                         KnownCustom::Linking(reader) => parse_linking(reader, &mut linking)?,
-                        KnownCustom::Name(reader) => crate::split::names::parse_names(
-                            reader, &mut name_sec_funcs, &mut name_sec_globals,
-                        )?,
+                        KnownCustom::Name(reader) => {
+                            name_sec_funcs.ensure_limit(num_imported_funcs as usize + defined_func_types.len());
+                            name_sec_globals.ensure_limit(num_imported_globals as usize + defined_globals.len());
+                            crate::split::names::parse_names(reader, &mut name_sec_funcs, &mut name_sec_globals)?;
+                        }
                         KnownCustom::Reloc(reader) => {
                             let target = reader.section_index();
                             let mut entries = Vec::new();
@@ -527,12 +518,17 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
         &mut bodies,
         &mut data_segments,
     )?;
-    let (mut func_names, mut global_names) = collect_symbol_names(&linking, &exports);
-    name_sec_funcs.into_iter().for_each(|(i, n)| { func_names.entry(i).or_insert(n); });
-    name_sec_globals.into_iter().for_each(|(i, n)| { global_names.entry(i).or_insert(n); });
+    let (mut func_names, mut global_names) = collect_symbol_names(
+        &linking, &exports,
+        num_imported_funcs as usize + defined_func_types.len(),
+        num_imported_globals as usize + defined_globals.len(),
+    );
+    func_names.merge_missing(name_sec_funcs);
+    global_names.merge_missing(name_sec_globals);
 
     Ok(ParsedModule {
         raw: bytes.to_vec(), types, imports, num_imported_funcs, num_imported_globals,
+        imported_funcs, imported_globals,
         defined_func_types, defined_tables, defined_memories, defined_globals, exports, start_func,
         elements, bodies, edges, data_segments, split_points, has_split_points_section, linking,
         preserved_customs, func_names, global_names,
@@ -643,25 +639,25 @@ fn unmapped_reloc(section: &str, entry: &RelocationEntry, target: &str) -> CliEr
 }
 
 fn collect_symbol_names(
-    linking: &LinkingMetadata,
-    exports: &[ParsedExport],
-) -> (BTreeMap<u32, String>, BTreeMap<u32, String>) {
-    let (mut func_names, mut global_names) = (BTreeMap::new(), BTreeMap::new());
+    linking: &LinkingMetadata, exports: &[ParsedExport], func_limit: usize, global_limit: usize,
+) -> (DenseNames, DenseNames) {
+    let (mut func_names, mut global_names) =
+        (DenseNames::with_limit(func_limit), DenseNames::with_limit(global_limit));
     for sym in &linking.symbols {
         match sym {
             LinkingSymbol::Func { index, name: Some(n), .. } => {
-                func_names.entry(*index).or_insert_with(|| n.clone());
+                func_names.or_insert_with(*index, || n.clone());
             }
             LinkingSymbol::Global { index, name: Some(n), .. } => {
-                global_names.entry(*index).or_insert_with(|| n.clone());
+                global_names.or_insert_with(*index, || n.clone());
             }
             _ => {}
         }
     }
     for exp in exports {
         match exp.kind {
-            ExternalKind::Func => { func_names.entry(exp.index).or_insert_with(|| exp.name.clone()); }
-            ExternalKind::Global => { global_names.entry(exp.index).or_insert_with(|| exp.name.clone()); }
+            ExternalKind::Func => func_names.or_insert_with(exp.index, || exp.name.clone()),
+            ExternalKind::Global => global_names.or_insert_with(exp.index, || exp.name.clone()),
             _ => {}
         }
     }

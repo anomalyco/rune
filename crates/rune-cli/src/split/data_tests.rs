@@ -1,11 +1,12 @@
 //! Unit tests for active data-segment coalescing in `rune split`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::split::data::{coalesce_data_segments, collect_indexed_data_segments, write_data_section};
 use crate::split::dense::DenseMap;
 use crate::split::graph::Owner;
+use crate::split::names::DenseNames;
 use crate::split::patch::PatchMaps;
 use crate::split::plan::ModulePlan;
 use crate::split::reloc::{FuncEdgeArena, LinkingMetadata, ParsedData, ParsedDataKind, ParsedFuncBody, ParsedModule};
@@ -47,6 +48,8 @@ fn empty_module(data_segments: Vec<ParsedData>) -> ParsedModule {
         imports: Vec::new(),
         num_imported_funcs: 0,
         num_imported_globals: 0,
+        imported_funcs: Vec::new(),
+        imported_globals: Vec::new(),
         defined_func_types: Vec::new(),
         defined_tables: Vec::new(),
         defined_memories: Vec::new(),
@@ -61,8 +64,8 @@ fn empty_module(data_segments: Vec<ParsedData>) -> ParsedModule {
         has_split_points_section: false,
         linking: LinkingMetadata::default(),
         preserved_customs: Vec::new(),
-        func_names: BTreeMap::new(),
-        global_names: BTreeMap::new(),
+        func_names: DenseNames::new(),
+        global_names: DenseNames::new(),
     }
 }
 
