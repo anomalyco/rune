@@ -4,11 +4,12 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
+use std::ops::{Index, IndexMut, Range};
 use std::rc::Rc;
 
 use super::copy::CopySide;
 use super::edit::Editing;
-use super::{DiffMode, FileDiff, LineRef, Side};
+use super::{DiffMode, FileDiff, Hunk, LineRef, Side};
 use crate::line_selection::{LinePoint, LineSelection, Lines};
 use crate::syntax::Highlighter;
 
@@ -37,7 +38,7 @@ use chunks::ChunkCache;
 pub(crate) use layout::CompactDiffKey;
 #[cfg(test)]
 use layout::DiffKeyKind;
-use layout::{BuiltLayout, gaps_with_len};
+use layout::{BuiltLayout, for_each_gap};
 pub(crate) use measure::mono_advance;
 use prepared::{AttachedText, FileMetrics, GapFold, is_file_monotonic};
 
@@ -200,10 +201,10 @@ pub struct DiffState {
     highlight_provider: Option<Rc<dyn DiffHighlightProvider>>,
     chunks: RefCell<ChunkCache>,
     attached_texts: HashMap<usize, AttachedText, BuildHasherDefault<rune_motion::Fx>>,
-    side_lines: Vec<Vec<[Vec<u32>; 2]>>,
+    side_lines: SideLinesCsr,
     hunks_ordered: Vec<[bool; 2]>,
     monotonic: Vec<bool>,
-    gaps: Vec<Vec<Gap>>,
+    gaps: GapsCsr,
     digits: Vec<u32>,
     file_widths: RefCell<Option<measure::MeasuredWidths>>,
     split_scroll_x: rune::Live<[f32; 2]>,
@@ -271,10 +272,10 @@ impl DiffState {
             highlight_provider: None,
             chunks: RefCell::new(ChunkCache::default()),
             attached_texts: HashMap::default(),
-            side_lines: Vec::new(),
+            side_lines: SideLinesCsr::default(),
             hunks_ordered: Vec::new(),
             monotonic: Vec::new(),
-            gaps: Vec::new(),
+            gaps: GapsCsr::default(),
             digits: Vec::new(),
             file_widths: RefCell::new(None),
             split_scroll_x: rune::Live::new([0.0, 0.0]),
@@ -407,25 +408,232 @@ impl DiffState {
     }
 }
 
-/// Per hunk, per side: the index in the hunk of each of its lines on that side.
-pub(super) fn side_lines(f: &FileDiff) -> Vec<[Vec<u32>; 2]> {
-    f.hunks
-        .iter()
-        .map(|h| {
-            let on = |side: Side| {
-                (0..h.lines.len() as u32).filter(|&i| h.lines[i as usize].number(side).is_some()).collect()
-            };
-            [on(Side::Old), on(Side::New)]
-        })
-        .collect()
+/// Flat CSR index of per-hunk, per-side line indices (3 `Vec`s regardless of file/hunk count).
+///
+/// `file_hunk_offs` is empty when there are zero files and has length `files + 1` otherwise.
+/// Single-file edits append to `line_indices` and compact once dead slots exceed half its length.
+#[derive(Clone, Debug, Default)]
+pub(super) struct SideLinesCsr {
+    line_indices: Vec<u32>,
+    hunk_ranges: Vec<[Range<u32>; 2]>,
+    file_hunk_offs: Vec<u32>,
+    dead: usize,
+}
+
+impl SideLinesCsr {
+    pub(super) fn from_files(files: &[FileDiff]) -> Self {
+        if files.is_empty() {
+            return Self::default();
+        }
+        let total_hunks = to_u32(files.iter().map(|f| f.hunks.len()).sum()) as usize;
+        let total_lines = to_u32(files.iter().map(file_side_line_count).sum()) as usize;
+        let mut hunk_ranges = Vec::with_capacity(total_hunks);
+        let mut line_indices = Vec::with_capacity(total_lines);
+        let mut file_hunk_offs = Vec::with_capacity(files.len() + 1);
+        file_hunk_offs.push(0);
+        for f in files {
+            for h in &f.hunks {
+                hunk_ranges.push(push_hunk_side_lines(h, &mut line_indices));
+            }
+            file_hunk_offs.push(hunk_ranges.len() as u32);
+        }
+        Self { line_indices, hunk_ranges, file_hunk_offs, dead: 0 }
+    }
+
+    pub(super) fn hunk(&self, file: usize, hunk: usize, side: usize) -> &[u32] {
+        let h_start = self.file_hunk_offs[file] as usize;
+        let h_end = self.file_hunk_offs[file + 1] as usize;
+        let r = &self.hunk_ranges[h_start..h_end][hunk][side];
+        &self.line_indices[r.start as usize..r.end as usize]
+    }
+
+    pub(super) fn replace_file(&mut self, file: usize, diff: &FileDiff) {
+        let h_start = self.file_hunk_offs[file] as usize;
+        let h_end = self.file_hunk_offs[file + 1] as usize;
+        let old_count = h_end - h_start;
+        let new_count = diff.hunks.len();
+        if old_count == 0 && new_count == 0 {
+            return;
+        }
+        let mut reclaimed = 0usize;
+        for pair in &self.hunk_ranges[h_start..h_end] {
+            reclaimed += (pair[0].end - pair[0].start) as usize + (pair[1].end - pair[1].start) as usize;
+        }
+        let next_dead = self.dead + reclaimed;
+        let live = self.line_indices.len() - next_dead;
+        let new_lines = file_side_line_count(diff);
+        assert!(new_lines <= u32::MAX as usize - live, "diff CSR index exceeds u32::MAX");
+        if new_count != old_count {
+            shift_offsets(&mut self.file_hunk_offs[file + 1..], old_count, new_count);
+        }
+        self.dead = next_dead;
+        if self.dead > self.line_indices.len() / 2 || new_lines > u32::MAX as usize - self.line_indices.len() {
+            self.compact(h_start..h_end, new_lines);
+        } else {
+            self.line_indices.reserve(new_lines);
+        }
+        let lines = &mut self.line_indices;
+        if new_count == old_count {
+            for (slot, h) in self.hunk_ranges[h_start..h_end].iter_mut().zip(&diff.hunks) {
+                *slot = push_hunk_side_lines(h, lines);
+            }
+        } else {
+            self.hunk_ranges.splice(h_start..h_end, diff.hunks.iter().map(|h| push_hunk_side_lines(h, lines)));
+            if self.hunk_ranges.capacity() > self.hunk_ranges.len().saturating_mul(2).max(64) {
+                self.hunk_ranges.shrink_to_fit();
+            }
+        }
+    }
+
+    fn compact(&mut self, skip: Range<usize>, extra: usize) {
+        let live = self.line_indices.len() - self.dead;
+        let total = live + extra;
+        if live == 0 {
+            let cap = self.line_indices.capacity();
+            if total == 0 {
+                self.line_indices = Vec::new();
+            } else if total <= cap && cap <= total.saturating_mul(2).max(64) {
+                self.line_indices.clear();
+            } else {
+                self.line_indices = Vec::with_capacity(total);
+            }
+            self.dead = 0;
+            return;
+        }
+        let mut next = Vec::with_capacity(total);
+        for (hi, pair) in self.hunk_ranges.iter_mut().enumerate() {
+            if skip.contains(&hi) {
+                continue;
+            }
+            for r in pair {
+                let start = next.len() as u32;
+                next.extend_from_slice(&self.line_indices[r.start as usize..r.end as usize]);
+                *r = start..next.len() as u32;
+            }
+        }
+        self.line_indices = next;
+        self.dead = 0;
+    }
+}
+
+/// Flat CSR storage for per-file unchanged gap slices (2 `Vec`s regardless of file count).
+///
+/// `file_offs` is empty when there are zero files and has length `files + 1` otherwise.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct GapsCsr {
+    gaps: Vec<Gap>,
+    file_offs: Vec<u32>,
+}
+
+impl GapsCsr {
+    pub(super) fn from_files(files: &[FileDiff]) -> Self {
+        if files.is_empty() {
+            return Self::default();
+        }
+        let total_gaps = to_u32(files.iter().map(|f| f.hunks.len() + 1).sum()) as usize;
+        let mut gaps = Vec::with_capacity(total_gaps);
+        let mut file_offs = Vec::with_capacity(files.len() + 1);
+        file_offs.push(0);
+        for f in files {
+            for_each_gap(f, None, |g| gaps.push(g));
+            file_offs.push(gaps.len() as u32);
+        }
+        Self { gaps, file_offs }
+    }
+
+    pub(super) fn get(&self, file: usize) -> Option<&[Gap]> {
+        let start = *self.file_offs.get(file)? as usize;
+        let end = *self.file_offs.get(file + 1)? as usize;
+        Some(&self.gaps[start..end])
+    }
+
+    pub(super) fn replace_file(&mut self, file: usize, diff: &FileDiff, ext_new_len: Option<u32>) {
+        let start = self.file_offs[file] as usize;
+        let end = self.file_offs[file + 1] as usize;
+        let old_count = end - start;
+        let new_count = diff.hunks.len() + 1;
+        if new_count != old_count {
+            shift_offsets(&mut self.file_offs[file + 1..], old_count, new_count);
+            self.gaps.splice(start..end, std::iter::repeat_n(Gap { old: 0, new: 0, len: None }, new_count));
+            if self.gaps.capacity() > self.gaps.len().saturating_mul(2).max(64) {
+                self.gaps.shrink_to_fit();
+            }
+        }
+        let dst = &mut self.gaps[start..start + new_count];
+        let mut i = 0;
+        for_each_gap(diff, ext_new_len, |g| {
+            dst[i] = g;
+            i += 1;
+        });
+        debug_assert_eq!(i, new_count);
+    }
+}
+
+impl Index<usize> for GapsCsr {
+    type Output = [Gap];
+
+    fn index(&self, file: usize) -> &[Gap] {
+        let start = self.file_offs[file] as usize;
+        let end = self.file_offs[file + 1] as usize;
+        &self.gaps[start..end]
+    }
+}
+
+impl IndexMut<usize> for GapsCsr {
+    fn index_mut(&mut self, file: usize) -> &mut [Gap] {
+        let start = self.file_offs[file] as usize;
+        let end = self.file_offs[file + 1] as usize;
+        &mut self.gaps[start..end]
+    }
+}
+
+fn file_side_line_count(f: &FileDiff) -> usize {
+    f.hunks.iter().flat_map(|h| &h.lines).map(|l| usize::from(l.old.is_some()) + usize::from(l.new.is_some())).sum()
+}
+
+fn push_hunk_side_lines(h: &Hunk, out: &mut Vec<u32>) -> [Range<u32>; 2] {
+    let old_start = to_u32(out.len());
+    for (i, line) in h.lines.iter().enumerate() {
+        if line.number(Side::Old).is_some() {
+            out.push(i as u32);
+        }
+    }
+    let new_start = to_u32(out.len());
+    for (i, line) in h.lines.iter().enumerate() {
+        if line.number(Side::New).is_some() {
+            out.push(i as u32);
+        }
+    }
+    [old_start..new_start, new_start..to_u32(out.len())]
+}
+
+fn shift_offsets(tail: &mut [u32], old_count: usize, new_count: usize) {
+    if new_count > old_count {
+        let grow = to_u32(new_count - old_count);
+        if let Some(&last) = tail.last() {
+            assert!(last.checked_add(grow).is_some(), "diff CSR index exceeds u32::MAX");
+        }
+        for off in tail {
+            *off += grow;
+        }
+    } else {
+        let shrink = to_u32(old_count - new_count);
+        for off in tail {
+            *off -= shrink;
+        }
+    }
+}
+
+fn to_u32(n: usize) -> u32 {
+    u32::try_from(n).expect("diff CSR index exceeds u32::MAX")
 }
 
 /// Per side: whether `f`'s hunks are sorted, disjoint, and match their line counts.
-pub(super) fn hunks_ordered(f: &FileDiff, sl: &[[Vec<u32>; 2]]) -> [bool; 2] {
+pub(super) fn hunks_ordered(f: &FileDiff, sl: &SideLinesCsr, file: usize) -> [bool; 2] {
     let ordered = |side: Side| {
-        let counts_match = f.hunks.iter().zip(sl).all(|(h, s)| {
+        let counts_match = f.hunks.iter().enumerate().all(|(hi, h)| {
             let count = if side == Side::Old { h.old_count } else { h.new_count };
-            s[side as usize].len() == count as usize
+            sl.hunk(file, hi, side as usize).len() == count as usize
         });
         counts_match && f.hunks.windows(2).all(|w| w[0].end_u64(side) <= w[1].first_u64(side))
     };
