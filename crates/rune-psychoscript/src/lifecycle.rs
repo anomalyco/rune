@@ -197,13 +197,15 @@ impl Inner {
                 Some(base) => base,
                 None => self.base()?,
             };
-            let (vm, loader) = Vm::new(base, &compiled, self.clock.get())?;
+            let (vm, loader) = Vm::new(base, &compiled, self.clock.get());
             let vm = Rc::new(vm);
             let staging = self.shared.begin_staging(vm.id);
 
             self.timed(&vm, |vm, session| -> Result<(), ScriptError> {
                 session
                     .with_ctx(|ctx| -> Result<(), ScriptError> {
+                        let root_require = loader.make_require(ctx, compiled.entry.clone());
+                        ctx.set_global("require", root_require);
                         let entry_val = loader.load_entry(ctx).map_err(|err_val| {
                             ScriptError::new(ErrorKind::Runtime, ctx.format_val(err_val))
                         })?;
@@ -262,7 +264,15 @@ impl Inner {
         if let Some(vm) = self.vm() {
             self.settle(&vm, None, true);
             if let Ok(mut session) = vm.session.try_borrow_mut() {
-                session.collect_garbage();
+                session.collect_pins();
+                // Fresh boots skip the full stop-the-world GC and shape sweep while live reachable
+                // heap stays below half the limit (`0` clamps to 1 byte in `vm::prelude_runtime`,
+                // not unlimited, so `0 / 2 == 0` still collects). Hot reloads (`old.is_some()`) and
+                // tight-budget boots collect immediately; `Script::trim_idle` and
+                // `Script::collect_garbage` remain unchanged for idle/rest teardown.
+                if old.is_some() || session.memory_bytes() >= self.options.memory_limit / 2 {
+                    session.collect_garbage();
+                }
             }
         }
         if let Some(old) = old {
