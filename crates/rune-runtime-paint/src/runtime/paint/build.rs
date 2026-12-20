@@ -61,6 +61,7 @@ impl PaintBuildCoreExt for RuntimeCore {
         let mut has_static_scales = self.paint.static_scales.get().is_some_and(|scales| !scales.is_empty());
         let (mut skip_to, mut slide_outer) = (0, None::<(usize, [f32; 4], [f32; 4])>);
         let mut origin_stack = pose::PresentedOriginStack::new();
+        let flying_set = if flying && n_nodes > 0 { super::cache_layer::FlyingSet::from_flying(&self.motion.flying) } else { super::cache_layer::FlyingSet::Empty };
         for paint_index in 0..n_nodes {
             if paint_index < skip_to { continue; }
             let i = if tree_order { self.paint.layer_paint_order[paint_index] as usize } else { paint_index };
@@ -71,7 +72,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             let node_parent = self.tree.node(i).parent();
             // A lifted flight paints outside every ancestor's layer, above the whole window.
             // `El::matched_in_place` keeps the flight in its destination's paint order and layers.
-            let is_flight = flying && self.motion.flying.iter().any(|f| f.0 == node_id);
+            let is_flight = flying_set.contains(node_id);
             let flight_in_place = is_flight && self.tree.node(i).vis.flight_in_place && !self.motion.launches().launched(node_id);
             let lift = is_flight && !flight_in_place;
             let raised = (self.tree.node(i).vis_flags.raise() || (tree_order && self.paint.is_lifted_anchor(i))) && !lift;

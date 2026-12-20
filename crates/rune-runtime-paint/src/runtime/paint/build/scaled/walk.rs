@@ -261,7 +261,6 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
     ) -> Result<([f32; 2], (u32, u32)), String> {
         let mode = pass.mode;
         let s = pass.scale;
-        let flying = !self.motion.flying.is_empty();
         let tree_order = pass.tree_order;
         let root_inh = self.root_inh();
         let base_root_inh = mode.base_root_inh(&mut self.paint.inh_mods, root_inh);
@@ -282,6 +281,11 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
         let mut pcold_buf: Option<InhCold>;
         let mut pos = 0usize;
         let (order_len, blur_allowed) = (order.len(), self.host.blur_allowed());
+        let flying_set = if order_len > 0 {
+            crate::runtime::paint::cache_layer::FlyingSet::from_flying(&self.motion.flying)
+        } else {
+            crate::runtime::paint::cache_layer::FlyingSet::Empty
+        };
         while pos < order_len {
             let i = order.at(pos, &self.paint.layer_paint_order);
             let is_sub_root = subtree_root == Some(i);
@@ -292,7 +296,7 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
                 || has_exiting
                 || self.tree.has_portal
                 || next.is_some_and(|j| self.tree.node(j).parent() == Some(i));
-            let is_flight = flying && self.motion.flying.iter().any(|f| f.0 == node_id);
+            let is_flight = flying_set.contains(node_id);
             let flight_in_place = is_flight
                 && self.tree.node(i).vis.flight_in_place
                 && !self.motion.launches().launched(node_id);
