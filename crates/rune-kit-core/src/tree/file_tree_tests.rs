@@ -332,3 +332,41 @@ fn large_flat_directory_and_siphash_promotion_boundary() {
     expected_top.sort_by(|a, b| natural_cmp(a, b));
     assert_eq!(visible_ids(&mixed), expected_top);
 }
+
+#[test]
+fn huge_payload_directory_only_iterator_does_not_overallocate() {
+    let mut m = FileTree::new().build_entries((0..524_288usize).map(|_| ("d", None::<[u8; 4096]>)));
+    assert_eq!(m.len(), 1);
+    assert_eq!(m.visible_len(), 1);
+    assert!(m.is_branch("d"));
+    assert!(!m.has_children("d"));
+    let node = m.get("d").unwrap();
+    assert!(node.dir);
+    assert_eq!(node.name, "d");
+    assert!(node.data.is_none());
+    m.expand_all();
+    assert_eq!(visible_ids(&m), ["d"]);
+}
+
+#[test]
+fn promoted_directory_with_only_subdirs_restores_all_names() {
+    let count = SMALL_DIR_LIMIT + 12;
+    let paths: Vec<String> = (0..count).rev().map(|i| format!("parent/sub_{i:02}")).collect();
+    let mut m = FileTree::new()
+        .dirs(paths.iter().map(String::as_str))
+        .build(std::iter::empty::<(&str, ())>());
+    assert!(m.is_branch("parent"));
+    assert_eq!(m.len(), 1 + count);
+    let mut expected: Vec<String> = (0..count).map(|i| format!("parent/sub_{i:02}")).collect();
+    expected.sort_by(|a, b| natural_cmp(a, b));
+    m.expand_all();
+    assert_eq!(m.children(Some("parent")).collect::<Vec<_>>(), expected);
+    for i in 0..count {
+        let name = format!("sub_{i:02}");
+        let id = format!("parent/{name}");
+        let node = m.get(&id).unwrap();
+        assert!(node.dir);
+        assert_eq!(node.name, name);
+        assert!(!m.has_children(&id));
+    }
+}

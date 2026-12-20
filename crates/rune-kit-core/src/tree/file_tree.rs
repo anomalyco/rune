@@ -9,8 +9,11 @@ use super::TreeModel;
 const NONE: usize = usize::MAX;
 /// Sibling-directory count above which a directory spills to a per-directory SipHash map.
 const SMALL_DIR_LIMIT: usize = 8;
-/// Upper bound on upfront capacity reserved from an iterator's `size_hint().0`.
+/// Upper bound on upfront element capacity reserved from a speculative count.
 const MAX_PREALLOC: usize = 1 << 20;
+/// Upper bound on upfront bytes reserved for speculative arena buffers (keeps huge `D` payloads
+/// safely below `isize::MAX` on `wasm32` and bounds peak memory).
+const MAX_PREALLOC_BYTES: usize = 4 * 1024 * 1024;
 
 /// A node of a file tree: a folder (`dir`) or a file carrying the app's data.
 #[derive(Clone, Debug, PartialEq)]
@@ -140,6 +143,7 @@ impl FileTree {
         for (path, data) in iter {
             match data {
                 None => {
+                    trie.file_hint = trie.file_hint.saturating_sub(1);
                     trie.dirs.ensure_dir_path(path.as_ref());
                 }
                 Some(data) => trie.insert_file_path(path.as_ref(), data),
@@ -222,7 +226,8 @@ struct DirArena {
 
 impl DirArena {
     fn with_capacity(dir_hint: usize) -> Self {
-        let mut nodes = Vec::with_capacity(dir_hint.min(MAX_PREALLOC).saturating_add(1));
+        let mut nodes = Vec::new();
+        speculative_reserve(&mut nodes, dir_hint.saturating_add(1));
         nodes.push(DirNode::new(String::new()));
         Self { nodes, indices: Vec::new(), last_dir_raw: String::new(), last_dir_idx: 0 }
     }
@@ -296,23 +301,34 @@ impl DirArena {
     }
 }
 
+fn speculative_reserve<T>(buf: &mut Vec<T>, hint: usize) {
+    let elem = std::mem::size_of::<T>().max(1);
+    let cap = hint.min(MAX_PREALLOC).min(MAX_PREALLOC_BYTES / elem);
+    if cap > 0 {
+        buf.try_reserve(cap).ok();
+    }
+}
+
 struct FileTrie<D> {
     dirs: DirArena,
     files: Vec<FileEntry<D>>,
+    /// Remaining speculative file count; reserved lazily on the first non-empty file entry.
+    file_hint: usize,
 }
 
 impl<D> FileTrie<D> {
     fn with_capacity(dir_hint: usize, file_hint: usize) -> Self {
-        Self {
-            dirs: DirArena::with_capacity(dir_hint),
-            files: Vec::with_capacity(file_hint.min(MAX_PREALLOC)),
-        }
+        Self { dirs: DirArena::with_capacity(dir_hint), files: Vec::new(), file_hint }
     }
 
     fn insert_file_path(&mut self, path: &str, data: D) {
         let trimmed = path.trim_matches('/');
         if trimmed.is_empty() {
             return;
+        }
+        if self.file_hint > 0 {
+            let hint = std::mem::take(&mut self.file_hint);
+            speculative_reserve(&mut self.files, hint);
         }
         let (dir_idx, file_name) = match trimmed.rsplit_once('/') {
             Some((dir_part, name)) => (self.dirs.ensure_dir_path(dir_part), name),
