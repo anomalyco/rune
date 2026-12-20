@@ -668,8 +668,9 @@ impl Shaper {
             text.as_bytes(), byte_range.clone(), used_mask, analysis.is_plain_ascii,
             analysis.is_plain_ascii_or_ui_punct, whole_text || require_ascii_table,
         ) { return false; }
-        let Some((metrics_key, &(metrics, upem), _)) = self.metrics_cache.entries.get(metrics_slot)
+        let Some((metrics_key, metrics_val, _)) = self.metrics_cache.entries.get(metrics_slot)
         else { return false };
+        let (metrics, upem) = *metrics_val;
         debug_assert!(
             ascii_key.instance.blob_id == hot_key.blob_id && ascii_key.instance.index == hot_key.face_index
                 && ascii_key.dir == 0 && ascii_key.script == *b"Latn" && ascii_key.lang.is_none()
