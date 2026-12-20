@@ -316,7 +316,11 @@ impl LottieCache {
         F: FnOnce(&str, usize) -> Result<Arc<[u8]>, LottieError> + Send + 'static,
     {
         let mut fetcher = Some(fetcher);
-        self.load_url_with_fetcher_inner(url, animation_id, policy, &mut |valid_url: String| {
+        self.load_url_with_fetcher_inner(url, animation_id, policy, &mut |valid_url: Option<String>| {
+            let Some(valid_url) = valid_url else {
+                drop(fetcher.take());
+                return None;
+            };
             fetcher.take().map(|f| LoadInput::FetchedUrl(valid_url, Box::new(f)))
         })
     }
@@ -326,7 +330,7 @@ impl LottieCache {
         url: &str,
         animation_id: Option<&str>,
         policy: &LottieUrlPolicy,
-        make_fetched: &mut dyn FnMut(String) -> Option<LoadInput>,
+        make_fetched: &mut dyn FnMut(Option<String>) -> Option<LoadInput>,
     ) -> Lottie {
         let target = match policy.validate(url) {
             Ok(t) => t,
@@ -344,12 +348,16 @@ impl LottieCache {
         self.dispatch_once(id, Some(source), animation_id, self.config.limits, &mut || {
             match target.take()? {
                 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-                LottieUrlTarget::LocalFile(path) => Some(LoadInput::File(path)),
+                LottieUrlTarget::LocalFile(path) => {
+                    // Drop the unused fetcher before dispatch's second lookup and spawn_load.
+                    drop(make_fetched(None));
+                    Some(LoadInput::File(path))
+                }
                 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
                 LottieUrlTarget::LocalFile(path) => {
-                    make_fetched(path.to_string_lossy().into_owned())
+                    make_fetched(Some(path.to_string_lossy().into_owned()))
                 }
-                LottieUrlTarget::RemoteUrl(valid_url) => make_fetched(valid_url),
+                LottieUrlTarget::RemoteUrl(valid_url) => make_fetched(Some(valid_url)),
             }
         })
     }
