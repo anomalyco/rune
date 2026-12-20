@@ -368,28 +368,56 @@ fn compose_clip_radii_inscribed_corners_never_leak_and_round_up() {
         assert_eq!(collapsed.fade[3], 0);
     }
 
-    // Partially overlapping tiny corner intersection tightens inward so zero pixels leak while
-    // keeping `(7.5, 7.5)` inside the arc.
-    let partial = flatten_rounded_child(outer, 20.0, ClipCurve::Circular, [0.0, 0.0, 8.0, 8.0]);
-    let pr = unpack_clip_radii(partial.fade[3]);
-    assert!(partial.clip[2] > partial.clip[0] && partial.clip[3] > partial.clip[1]);
-    assert!(
-        sd_rounded_corner([7.5, 7.5], partial.clip, pr) <= 0.0,
-        "expected (7.5, 7.5) kept in {:?} with {pr:?}",
-        partial.clip,
-    );
-    for yi in 0..=40 {
-        for xi in 0..=40 {
-            let p = [
-                partial.clip[0] + (partial.clip[2] - partial.clip[0]) * (xi as f32 / 40.0),
-                partial.clip[1] + (partial.clip[3] - partial.clip[1]) * (yi as f32 / 40.0),
-            ];
-            if sd_rounded_corner(p, partial.clip, pr) <= 0.0 {
-                let d_out = sd_rounded_corner(p, outer, [20.0; 4]);
-                assert!(d_out <= 1e-4, "partial corner leak at {p:?}: d_out={d_out}, clip={:?}, radii={pr:?}", partial.clip);
+    // Partially overlapping tiny corner intersections (both circular and continuous) tighten
+    // inward without collapsing, keeping `(7.5, 7.5)` and leaking zero pixels outside the outer SDF.
+    for (curve, signed_r) in [(ClipCurve::Circular, 20.0), (ClipCurve::Continuous, -20.0)] {
+        let partial = flatten_rounded_child(outer, 20.0, curve, [0.0, 0.0, 8.0, 8.0]);
+        let pr = unpack_clip_radii(partial.fade[3]);
+        assert!(partial.clip[2] > partial.clip[0] && partial.clip[3] > partial.clip[1], "curve={curve:?} collapsed");
+        assert!(
+            sd_rounded_corner([7.5, 7.5], partial.clip, pr) <= 0.0,
+            "curve={curve:?}: expected (7.5, 7.5) kept in {:?} with {pr:?}",
+            partial.clip,
+        );
+        for yi in 0..=40 {
+            for xi in 0..=40 {
+                let p = [
+                    partial.clip[0] + (partial.clip[2] - partial.clip[0]) * (xi as f32 / 40.0),
+                    partial.clip[1] + (partial.clip[3] - partial.clip[1]) * (yi as f32 / 40.0),
+                ];
+                if sd_rounded_corner(p, partial.clip, pr) <= 0.0 {
+                    let d_out = sd_rounded_corner(p, outer, [signed_r; 4]);
+                    assert!(d_out <= 1e-4, "curve={curve:?} leak at {p:?}: d_out={d_out}, clip={:?}, radii={pr:?}", partial.clip);
+                }
             }
         }
     }
+
+    // Large mixed radii (> 254 px `pack_clip_radii` cap) nudge inward instead of saturating and
+    // leaking; uniform insets stay exact without capping at 254 px.
+    let huge = [0.0, 0.0, 1000.0, 1000.0];
+    let huge_mixed = flatten_rounded_child(huge, 300.0, ClipCurve::Continuous, [0.0, 0.0, 990.0, 1000.0]);
+    let hm_r = unpack_clip_radii(huge_mixed.fade[3]);
+    assert!(huge_mixed.clip[2] > huge_mixed.clip[0] && huge_mixed.clip[3] > huge_mixed.clip[1]);
+    assert!(
+        sd_rounded_corner([80.5, 80.5], huge_mixed.clip, hm_r) > 0.0,
+        "expected (80.5, 80.5) clipped in {:?} with {hm_r:?}",
+        huge_mixed.clip,
+    );
+    for yi in 0..=100 {
+        for xi in 0..=100 {
+            let p = [
+                huge_mixed.clip[0] + (huge_mixed.clip[2] - huge_mixed.clip[0]) * (xi as f32 / 100.0),
+                huge_mixed.clip[1] + (huge_mixed.clip[3] - huge_mixed.clip[1]) * (yi as f32 / 100.0),
+            ];
+            if sd_rounded_corner(p, huge_mixed.clip, hm_r) <= 0.0 {
+                let d_out = sd_rounded_corner(p, huge, [-300.0; 4]);
+                assert!(d_out <= 1e-2, "huge mixed leak at {p:?}: d_out={d_out}, clip={:?}, radii={hm_r:?}", huge_mixed.clip);
+            }
+        }
+    }
+    let huge_unif = flatten_rounded_child(huge, 300.0, ClipCurve::Continuous, [10.0, 10.0, 990.0, 990.0]);
+    assert!(unpack_clip_radii(huge_unif.fade[3]).iter().all(|&r| r < -290.0));
 }
 
 #[test]
