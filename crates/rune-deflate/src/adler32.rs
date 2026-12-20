@@ -47,13 +47,45 @@ impl Adler32 {
         let mut a = self.a;
         let mut b = self.b;
         for block in bytes.chunks(NMAX) {
-            let chunks = block.chunks_exact(16);
-            let remainder = chunks.remainder();
-            for chunk in chunks {
-                for &byte in chunk {
-                    a += u32::from(byte);
-                    b += a;
-                }
+            let (chunks, remainder) = block.as_chunks::<16>();
+            for c in chunks {
+                // Closed-form 16-byte update removes the serial `b += a` dependency chain so LLVM
+                // can widen and sum each chunk in parallel. Starting from `a, b <= 65_520`, over
+                // `NMAX = 5_552` bytes `a <= 1_481_280` and `b <= 4_294_690_200 < u32::MAX`.
+                let sum = u32::from(c[0])
+                    + u32::from(c[1])
+                    + u32::from(c[2])
+                    + u32::from(c[3])
+                    + u32::from(c[4])
+                    + u32::from(c[5])
+                    + u32::from(c[6])
+                    + u32::from(c[7])
+                    + u32::from(c[8])
+                    + u32::from(c[9])
+                    + u32::from(c[10])
+                    + u32::from(c[11])
+                    + u32::from(c[12])
+                    + u32::from(c[13])
+                    + u32::from(c[14])
+                    + u32::from(c[15]);
+                let wsum = 16 * u32::from(c[0])
+                    + 15 * u32::from(c[1])
+                    + 14 * u32::from(c[2])
+                    + 13 * u32::from(c[3])
+                    + 12 * u32::from(c[4])
+                    + 11 * u32::from(c[5])
+                    + 10 * u32::from(c[6])
+                    + 9 * u32::from(c[7])
+                    + 8 * u32::from(c[8])
+                    + 7 * u32::from(c[9])
+                    + 6 * u32::from(c[10])
+                    + 5 * u32::from(c[11])
+                    + 4 * u32::from(c[12])
+                    + 3 * u32::from(c[13])
+                    + 2 * u32::from(c[14])
+                    + u32::from(c[15]);
+                b += 16 * a + wsum;
+                a += sum;
             }
             for &byte in remainder {
                 a += u32::from(byte);

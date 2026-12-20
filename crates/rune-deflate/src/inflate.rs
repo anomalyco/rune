@@ -487,6 +487,170 @@ fn inflate_stored(
     Ok(())
 }
 
+/// Minimum output headroom (`2` literals plus `258`-byte max match) required for one fast iteration.
+const FAST_OUT_MARGIN: usize = 260;
+/// Exclusive upper bound on direct-root literal entries (`(symbol << 8) | bit_length`).
+const LITERAL_LIMIT: u32 = (END_OF_BLOCK as u32) << 8;
+
+#[inline(always)]
+fn copy_match(out: &mut Vec<u8>, dist: usize, len: usize) {
+    let start = out.len() - dist;
+    if dist >= len {
+        out.extend_from_within(start..start + len);
+    } else if dist == 1 {
+        let byte = out[start];
+        out.resize(out.len() + len, byte);
+    } else {
+        // Overlapping match (`1 < dist < len`): exponential doubling turns it into `O(log len)` copies.
+        let mut avail = dist;
+        let mut remaining = len;
+        while remaining > avail {
+            out.extend_from_within(start..start + avail);
+            remaining -= avail;
+            avail <<= 1;
+        }
+        out.extend_from_within(start..start + remaining);
+    }
+}
+
+/// Runs the guarded Huffman decode fast path while at least 8 unread input bytes and
+/// `FAST_OUT_MARGIN` bytes of output headroom remain (at most 1 literal plus 1 `258`-byte match,
+/// or 2 literals, per iteration).
+///
+/// Returns `Ok(true)` when `END_OF_BLOCK` is consumed, or `Ok(false)` to hand off the next token
+/// to the general loop with `bits` restored to its exact zero-masked invariant.
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+fn inflate_huffman_fast(
+    bits: &mut BitReader<'_>,
+    lit: HuffmanView<'_>,
+    dist_table: HuffmanView<'_>,
+    out: &mut Vec<u8>,
+    out_base: usize,
+    max_window_bytes: usize,
+    fast_in_end: usize,
+    fast_out_end: usize,
+) -> Result<bool, DeflateError> {
+    let lit_tb = usize::from(lit.table_bits);
+    let dist_tb = usize::from(dist_table.table_bits);
+    if lit_tb == 0 || lit_tb > LITLEN_ROOT_BITS || dist_tb > DIST_ROOT_BITS || bits.len >= 64 {
+        return Ok(false);
+    }
+    let Some(lit_root) = lit.entries.get(..(1usize << lit_tb)) else {
+        return Ok(false);
+    };
+    let dist_root = if dist_tb == 0 {
+        &[]
+    } else {
+        let Some(slice) = dist_table.entries.get(..(1usize << dist_tb)) else {
+            return Ok(false);
+        };
+        slice
+    };
+    let lit_mask = (lit_root.len() as u64) - 1;
+    let dist_mask = (dist_root.len() as u64).saturating_sub(1);
+    let data = bits.data;
+    let mut pos = bits.pos;
+    // Inside the loop `buf` may retain already-loaded bits above `blen` from the overlapping
+    // 8-byte refill; because those bits come from the upcoming bytes of `data`, OR-ing the next
+    // load is idempotent, and we mask `buf` back to `0..blen` before returning.
+    let mut buf = bits.buf;
+    let mut blen = bits.len;
+    let mut eob = false;
+
+    while pos <= fast_in_end && out.len() <= fast_out_end {
+        // Branchless refill: for `blen in 0..=63`, loads 8 bytes, advances `pos` by `0..=7` whole
+        // bytes, and raises `blen` into `56..=63`.
+        let s = &data[pos..pos + 8];
+        let word = u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+        buf |= word << blen;
+        pos += ((63 - blen) >> 3) as usize;
+        blen |= 56;
+
+        // `FLAG_SUBTABLE` (`1 << 31`) exceeds `LITERAL_LIMIT`, so `entry < LITERAL_LIMIT` with
+        // `n != 0` matches exclusively valid direct-root literal leaves. Worst-case consumption
+        // without another refill: `10 + 10 = 20` bits (2 literals) or `10 + 10 + 5 + 8 + 13 = 46`
+        // bits (1 literal + 1 root-table match), both `<= 56`.
+        let mut entry = lit_root[(buf & lit_mask) as usize];
+        let mut n = entry & 0xff;
+        if entry < LITERAL_LIMIT && n != 0 {
+            let b0 = (entry >> 8) as u8;
+            buf >>= n;
+            blen -= n;
+
+            entry = lit_root[(buf & lit_mask) as usize];
+            n = entry & 0xff;
+            if entry < LITERAL_LIMIT && n != 0 {
+                let b1 = (entry >> 8) as u8;
+                buf >>= n;
+                blen -= n;
+                out.extend_from_slice(&[b0, b1]);
+                continue;
+            }
+            out.push(b0);
+        }
+
+        if entry & FLAG_SUBTABLE != 0 || n == 0 {
+            break;
+        }
+        let sym = (entry >> 8) as u16;
+        if sym == END_OF_BLOCK {
+            buf >>= n;
+            blen -= n;
+            eob = true;
+            break;
+        }
+        if sym > 285 {
+            return Err(DeflateError::InvalidSymbol);
+        }
+
+        let tok_buf = buf;
+        let tok_blen = blen;
+        buf >>= n;
+        blen -= n;
+
+        let lidx = usize::from(sym - 257);
+        let lextra = u32::from(LEN_EXTRA[lidx]);
+        let len = usize::from(LEN_BASE[lidx]) + (buf & ((1u64 << lextra) - 1)) as usize;
+        buf >>= lextra;
+        blen -= lextra;
+
+        if dist_root.is_empty() {
+            buf = tok_buf;
+            blen = tok_blen;
+            break;
+        }
+        let dentry = dist_root[(buf & dist_mask) as usize];
+        let dbits = dentry & 0xff;
+        if dentry & FLAG_SUBTABLE != 0 || dbits == 0 {
+            buf = tok_buf;
+            blen = tok_blen;
+            break;
+        }
+        let dsym = (dentry >> 8) as usize;
+        if dsym >= MAX_DIST_SYMS {
+            return Err(DeflateError::InvalidSymbol);
+        }
+        buf >>= dbits;
+        blen -= dbits;
+
+        let dextra = u32::from(DIST_EXTRA[dsym]);
+        let dist = usize::from(DIST_BASE[dsym]) + (buf & ((1u64 << dextra) - 1)) as usize;
+        buf >>= dextra;
+        blen -= dextra;
+
+        let max_dist = (out.len() - out_base).min(max_window_bytes);
+        if dist == 0 || dist > max_dist {
+            return Err(DeflateError::InvalidDistance);
+        }
+        copy_match(out, dist, len);
+    }
+
+    bits.pos = pos;
+    bits.buf = buf & ((1u64 << blen) - 1);
+    bits.len = blen;
+    Ok(eob)
+}
+
 fn inflate_huffman(
     bits: &mut BitReader<'_>,
     lit: HuffmanView<'_>,
@@ -497,7 +661,25 @@ fn inflate_huffman(
 ) -> Result<(), DeflateError> {
     let max_output_bytes = limits.max_output_bytes;
     let mut fast_limit = out.capacity().min(max_output_bytes);
+    let fast_in_end = bits.data.len().checked_sub(8);
     loop {
+        if let (Some(in_end), Some(out_end)) =
+            (fast_in_end, fast_limit.checked_sub(FAST_OUT_MARGIN))
+            && bits.pos <= in_end
+            && out.len() <= out_end
+            && inflate_huffman_fast(
+                bits,
+                lit,
+                dist_table,
+                out,
+                out_base,
+                limits.max_window_bytes,
+                in_end,
+                out_end,
+            )?
+        {
+            return Ok(());
+        }
         if bits.len < 48 {
             bits.refill();
         }
@@ -533,22 +715,10 @@ fn inflate_huffman(
         }
 
         ensure_space(out, len, max_output_bytes, &mut fast_limit)?;
-        let start = out.len() - dist;
-        if dist >= len {
-            out.extend_from_within(start..start + len);
-        } else if dist == 1 {
-            let byte = out[start];
-            out.resize(out.len() + len, byte);
-        } else {
-            // Overlapping match (`1 < dist < len`): exponential doubling turns it into `O(log len)` copies.
-            let mut avail = dist;
-            let mut remaining = len;
-            while remaining > avail {
-                out.extend_from_within(start..start + avail);
-                remaining -= avail;
-                avail <<= 1;
-            }
-            out.extend_from_within(start..start + remaining);
-        }
+        copy_match(out, dist, len);
     }
 }
+
+#[cfg(test)]
+#[path = "inflate_fast_tests.rs"]
+mod inflate_fast_tests;
