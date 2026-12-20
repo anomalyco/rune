@@ -427,39 +427,56 @@ fn bmp_rle8_and_rle4_delta_skip_runs_clipping_and_truncation() {
     let k = [0, 0, 0, 255]; // out-of-range palette fallback
     let z = [0, 0, 0, 0]; // unwritten RLE pixel (transparent black)
 
-    // 5x3 BI_RLE8 (bottom-up: y=0 bottom, y=1 middle, y=2 top):
+    // 5x4 BI_RLE8 (bottom-up: y=0 bottom .. y=3 top):
     // - y=0: run(2, 0) -> [r, r], delta(1, 0) -> skip x=2, run(4, 1) -> [g, g] (clipped past w=5)
-    // - EOL -> x=0, y=1: abs(3) [2, 9, 1] + pad 0x00 -> [b, k, g, z, z]
-    // - delta(1, 1) -> x=4, y=2: run(1, 0) -> [z, z, z, z, r]
+    // - EOL -> x=0, y=1: odd abs(3) [2, 9, 1] + pad 0x00 -> [b, k, g, z, z]
+    // - EOL -> x=0, y=2: even abs(4) [0, 1, 2, 0] (no pad byte) -> [r, g, b, r, z]
+    // - delta(0, 1) -> x=4, y=3: run(1, 0) -> [z, z, z, z, r]
     // - EOF
     let rle8 = [
         2, 0, 0, 2, 1, 0, 4, 1, 0, 0, // y=0
-        0, 3, 2, 9, 1, 0, // y=1
-        0, 2, 1, 1, 1, 0, // y=2
+        0, 3, 2, 9, 1, 0, 0, 0, // y=1 (odd abs run with 1-byte pad)
+        0, 4, 0, 1, 2, 0, // y=2 (even abs run, no pad)
+        0, 2, 0, 1, 1, 0, // y=3
         0, 1, // EOF
     ];
-    let mut dib8 = make_dib_header(40, 5, 3, 8, 1, 3);
+    let mut dib8 = make_dib_header(40, 5, 4, 8, 1, 3);
     dib8.extend_from_slice(&pal);
     let bmp8 = make_bmp(&dib8, 14 + dib8.len() as u32, &rle8);
-    let exp8: Vec<u8> = [z, z, z, z, r, b, k, g, z, z, r, r, z, g, g].into_iter().flatten().collect();
-    assert_eq!(decode_bmp(&bmp8, ImageLimits::new()).unwrap(), (5, 3, exp8));
+    let exp8: Vec<u8> = [z, z, z, z, r, r, g, b, r, z, b, k, g, z, z, r, r, z, g, g]
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(decode_bmp(&bmp8, ImageLimits::new()).unwrap(), (5, 4, exp8));
 
-    // 5x2 BI_RLE4 (bottom-up):
+    // 5x3 BI_RLE4 (bottom-up: y=0 bottom .. y=2 top):
     // - y=0: run(3, 0x01) -> [r, g, r], delta(1, 0) -> skip x=3, run(3, 0x20) -> [b] (clipped)
-    // - EOL -> x=0, y=1: abs(3) [0x12, 0x90] (2 bytes, no extra pad) -> [g, b, k, z, z]
+    // - EOL -> x=0, y=1: abs(5) [0x01, 0x20, 0x19] (3 bytes + 1 pad byte) -> [r, g, b, r, g]
+    // - EOL -> x=0, y=2: abs(4) [0x12, 0x90] (2 bytes, no pad byte) -> [g, b, k, r, z]
     // - EOF
-    let rle4 = [3, 0x01, 0, 2, 1, 0, 3, 0x20, 0, 0, 0, 3, 0x12, 0x90, 0, 1];
-    let mut dib4 = make_dib_header(40, 5, 2, 4, 2, 3);
+    let rle4 = [
+        3, 0x01, 0, 2, 1, 0, 3, 0x20, 0, 0, // y=0
+        0, 5, 0x01, 0x20, 0x19, 0x00, 0, 0, // y=1 (3 raw bytes -> 1 pad byte; low nibble ignored)
+        0, 4, 0x12, 0x90, // y=2 (2 raw bytes -> no pad byte)
+        0, 1, // EOF
+    ];
+    let mut dib4 = make_dib_header(40, 5, 3, 4, 2, 3);
     dib4.extend_from_slice(&pal);
     let bmp4 = make_bmp(&dib4, 14 + dib4.len() as u32, &rle4);
-    let exp4: Vec<u8> = [g, b, k, z, z, r, g, r, z, b].into_iter().flatten().collect();
-    assert_eq!(decode_bmp(&bmp4, ImageLimits::new()).unwrap(), (5, 2, exp4));
+    let exp4: Vec<u8> = [g, b, k, r, z, r, g, b, r, g, r, g, r, z, b]
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(decode_bmp(&bmp4, ImageLimits::new()).unwrap(), (5, 3, exp4));
 
     // Truncated delta, truncated absolute run, and top-down RLE are rejected.
     let mut bad_delta = make_dib_header(40, 2, 2, 8, 1, 3);
     bad_delta.extend_from_slice(&pal);
     assert!(decode_bmp(&make_bmp(&bad_delta, 14 + bad_delta.len() as u32, &[0, 2, 1]), ImageLimits::new()).is_err());
     assert!(decode_bmp(&make_bmp(&bad_delta, 14 + bad_delta.len() as u32, &[0, 3, 1, 2]), ImageLimits::new()).is_err());
-    let td_rle = make_dib_header(40, 2, -2, 8, 1, 3);
-    assert!(decode_bmp(&make_bmp(&td_rle, 54, &[0, 1]), ImageLimits::new()).is_err());
+    let mut td_rle = make_dib_header(40, 2, -2, 8, 1, 3);
+    td_rle.extend_from_slice(&pal);
+    let td_err = decode_bmp(&make_bmp(&td_rle, 14 + td_rle.len() as u32, &[0, 1]), ImageLimits::new())
+        .unwrap_err();
+    assert_eq!(td_err.0, "BMP: top-down RLE BMP is invalid");
 }

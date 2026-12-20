@@ -358,7 +358,10 @@ fn decode_dib_pixels(
     let w = hdr.width as usize;
     let h = hdr.height as usize;
     let px_count = w.checked_mul(h).ok_or_else(over_budget)?;
-    px_count.checked_mul(4).ok_or_else(over_budget)?;
+    px_count
+        .checked_mul(4)
+        .filter(|&len| len <= isize::MAX as usize)
+        .ok_or_else(over_budget)?;
 
     let data = &dib[pixel_rel..];
     if matches!(hdr.compression, BI_RLE8 | BI_RLE4) {
