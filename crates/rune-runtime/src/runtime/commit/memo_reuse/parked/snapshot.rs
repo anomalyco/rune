@@ -608,13 +608,13 @@ fn build_parked_subtree(
             // `0` is a valid initial `TextSystem::shaped_epoch`, so invalidate `n.epoch` directly
             // when dropping a waiting paragraph (or columns/custom layout) rather than zeroing
             // `text_epoch`, guaranteeing `splice_parked_nodes` allocates a fresh epoch.
-            let invalidate_epoch = matches!(
-                n.text_layout(),
-                Some(crate::text::TextLayout::Paragraphs(p)) if p.waiting()
-            ) || matches!(
-                n.text_layout(),
-                Some(crate::text::TextLayout::Columns(_) | crate::text::TextLayout::Custom(_))
-            );
+            let invalidate_epoch = (n.layout_released()
+                && n.text_spec().is_some_and(|s| s.by_line))
+                || matches!(n.text_layout(), Some(crate::text::TextLayout::Paragraphs(p)) if p.waiting())
+                || matches!(
+                    n.text_layout(),
+                    Some(crate::text::TextLayout::Columns(_) | crate::text::TextLayout::Custom(_))
+                );
             n.set_text_layout(None);
             if invalidate_epoch {
                 n.epoch = 0;

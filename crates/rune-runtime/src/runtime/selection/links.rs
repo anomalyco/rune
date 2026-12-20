@@ -689,10 +689,10 @@ impl RuntimeCore {
         if self.node_disabled(i) { return false; }
         let Some(k) = self.edit.link_focus().filter(|&k| k < link_count(self.tree.node(i))) else { return false };
         if self.tree.node(i).text().is_none_or(|t| t.cold.on_link_secondary.is_none()) { return false; }
+        self.ensure_text_layout(i);
         let Some((_, r)) = self.link_boxes_for(i, k, self.drawn_box(i)).into_iter().next() else { return false };
         let path = self.tree.node(i).path.clone();
-        let point = self.pointer_event(i, r[0], r[3]).with_mouse();
-        self.secondary_press_link(app, &path, k, point, tx)
+        self.secondary_press_link(app, &path, k, self.pointer_event(i, r[0], r[3]).with_mouse(), tx)
     }
 
     /// Enter or Space on a focused link presses it.

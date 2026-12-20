@@ -149,6 +149,8 @@ fn reserve_quarter_octave_slow<T>(v: &mut Vec<T>, additional: usize) {
     #[doc(hidden)] pub has_playground: bool,
     /// Whether any mounted or exiting node in `nodes` specifies explicit `ScrollFade::stops`.
     #[doc(hidden)] pub has_fade_stops: bool,
+    /// Conservative hint that at least one node in `nodes` may have `Node::layout_released()`.
+    #[doc(hidden)] pub has_released_text_layouts: bool,
     #[doc(hidden)] pub exit_mask: exit_mask::Mask,
     #[doc(hidden)] pub key_index: key_index::KeyIndex,
     /// Packed explicit piecewise-linear scroll-fade stops (`ScrollFade::stops`) for `Globals::flags[2..4]`.
@@ -166,6 +168,8 @@ fn reserve_quarter_octave_slow<T>(v: &mut Vec<T>, additional: usize) {
     #[doc(hidden)] pub hit_geom_meta: HitGeomMeta,
     /// Bumped whenever `text_fill` updates a node's lazy `TextLayout` in place without a commit.
     #[doc(hidden)] pub text_fill_gen: u64,
+    /// Bumped whenever idle rest releases or lazy rematerialization restores a node's `TextLayout`.
+    #[doc(hidden)] pub text_release_gen: u64,
     /// Cached observer-input gates for `report_layout`, `report_drawn`, and `report_visible`.
     #[doc(hidden)] pub report_gates: super::super::layout_read::reports::ReportGates,
     /// The nodes each frame's scans visit (`node_lists.rs`).
@@ -367,6 +371,7 @@ impl TreeState {
             built: false,
             has_playground: false,
             has_fade_stops: false,
+            has_released_text_layouts: false,
             node_index: NodeIndex::default(),
             path_ids: HashMap::default(),
             spare_nodes: Vec::new(),
@@ -385,6 +390,7 @@ impl TreeState {
             drag_hit_gen: 0,
             hit_geom_meta: HitGeomMeta::default(),
             text_fill_gen: 0,
+            text_release_gen: 0,
             report_gates: Default::default(),
             lists: Default::default(),
             versioned_shape_nodes: Vec::new(),

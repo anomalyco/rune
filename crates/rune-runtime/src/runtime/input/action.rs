@@ -365,7 +365,8 @@ impl RuntimeCore {
         // paragraphs only on the action's target subtree or focused node. Typing at the caret
         // needs none, and unrelated off-target `by_line` blocks stay on background `fill_text`.
         if reads_text_layout(&action)
-            && (!self.paint.text_rows.is_empty()
+            && (self.tree.has_released_text_layouts
+                || !self.paint.text_rows.is_empty()
                 || self
                     .tree
                     .fresh_input_indices()

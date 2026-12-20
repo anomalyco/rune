@@ -386,6 +386,7 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
             clip
         };
 
+        self.ensure_text_layout(i);
         if self.tree.node(i)
             .text_layout()
             .is_some_and(|l| matches!(l, crate::text::TextLayout::Paragraphs(p) if p.waiting()))

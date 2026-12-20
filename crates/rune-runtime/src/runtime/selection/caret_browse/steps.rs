@@ -284,7 +284,7 @@ impl RuntimeCore {
     /// One visual line Up or Down with sticky `goal_x`, crossing mounted or unmounted sibling texts.
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn step_vertical(
-        &self,
+        &mut self,
         host: usize,
         texts: &[usize],
         focus_pos: usize,
@@ -295,6 +295,7 @@ impl RuntimeCore {
         goal_x: f32,
     ) -> StepOut {
         let i = texts[focus_pos];
+        self.ensure_text_layout(i);
         let n = self.tree.node(i);
         let content = self.content_of(i);
         if let Some(pt) = n.text_spec().and_then(crate::el::TextSpec::positioned) {
@@ -322,12 +323,14 @@ impl RuntimeCore {
                 return StepOut::Seek(target);
             }
         }
+        let content_len = content.len();
         if let Some(adj) = adj {
+            self.ensure_text_layout(adj);
             let (byte, aff) = self.edge_hit_unscrolled(adj, goal_x, down);
             let pills = self.tree.node(adj).text_spec().map(pill_ranges).unwrap_or_default();
             return StepOut::Mounted(adj, snap_out_of_pill(&pills, byte, down), aff);
         }
-        StepOut::Mounted(i, if down { content.len() } else { 0 }, crate::text::Affinity::Downstream)
+        StepOut::Mounted(i, if down { content_len } else { 0 }, crate::text::Affinity::Downstream)
     }
 
     /// Paragraph jump (`Option+Up/Down` on macOS, `Ctrl+Up/Down` elsewhere) within the focused
@@ -403,7 +406,7 @@ impl RuntimeCore {
     /// Viewport-height PageUp or PageDown step with sticky `goal_x` across mounted texts.
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn step_page(
-        &self,
+        &mut self,
         host: usize,
         texts: &[usize],
         focus_pos: usize,
@@ -414,6 +417,7 @@ impl RuntimeCore {
         goal_x: f32,
     ) -> StepOut {
         let i = texts[focus_pos];
+        self.ensure_text_layout(i);
         let page_h = std::iter::successors(Some(i), |&p| self.tree.node(p).parent())
             .find(|&p| self.tree.node(p).scroll.is_some() && self.tree.node(p).scroll_axes.has(false))
             .map(|v| { let vt = self.node_target(v); (vt[3] - vt[1]).max(1.0) });
@@ -474,6 +478,7 @@ impl RuntimeCore {
             texts[0]
         };
 
+        self.ensure_text_layout(chosen);
         let r = self.node_target(chosen);
         let (byte, aff) = if target_y < r[1] {
             self.edge_hit_unscrolled(chosen, goal_x, true)

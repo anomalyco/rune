@@ -187,6 +187,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
             let k = keep_slot.or_insert();
             let guard = super::bank::StampGuard {
                 text_fill_gen: self.tree.text_fill_gen,
+                text_release_gen: self.tree.text_release_gen,
                 eager_cull_release_gen: self.commit.eager_scroll_cull.release_gen,
                 defer_patch_gen: self.commit.memo_reuse.defer_patch_gen,
                 defer_flag_gen: self.commit.memo_reuse.defer_flag_gen,
@@ -198,7 +199,9 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 has_sticky: self.tree.has_sticky,
             };
             let next_guard = (!scene_pending && !defer_pending && guard.key.is_some()).then_some(guard);
-            if k.cur_bank_stamps.len() == n {
+            if k.cur_bank_stamps.len() == n
+                && (!k.swapped_from_bank || k.bank_text_release_gen == self.tree.text_release_gen)
+            {
                 super::bank::mask_snap_off(&mut k.cur_bank_stamps, &self.tree.nodes, inh);
                 k.bank.finish_capture(next_guard, 0, n);
                 #[cfg(debug_assertions)]

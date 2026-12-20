@@ -94,6 +94,7 @@ impl RuntimeCore {
             self.edit.selectable.presses.clear();
             return;
         };
+        self.ensure_text_layout(i);
         let on_link = self.link_at(i, x, y).is_some();
         let Some(at) = self.text_index_at(i, x, y) else { return };
         let path = self.tree.node(i).path.clone();

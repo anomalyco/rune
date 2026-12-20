@@ -195,8 +195,13 @@ impl NodeLayoutFlags {
     #[doc(hidden)] pub const TRANSITION_OPACITY: u8 = 3;
     #[doc(hidden)] pub const INSTANT_FRAME_MOTION: u8 = 1 << 4;
     #[doc(hidden)] pub const INSTANT_OPACITY_MOTION: u8 = 1 << 5;
+    /// Off-screen text node whose `TextLayout` was released at idle rest while keeping its
+    /// committed `BoxLayout` geometry intact; cleared whenever `set_text_layout` or
+    /// `set_deferred_offscreen(true)` runs.
+    #[doc(hidden)] pub const LAYOUT_RELEASED: u8 = 1 << 6;
     const INLINE_MOTION_MASK: u8 = Self::INSTANT_FRAME_MOTION | Self::INSTANT_OPACITY_MOTION;
     const INLINE_COLD_MASK: u8 = Self::TRANSITION_MASK | Self::INLINE_MOTION_MASK;
+    const EPOCH_IGNORE: u8 = Self::LAYOUT_RELEASED;
 
     #[inline(always)]
     #[doc(hidden)] pub fn from_style(style: &rune_layout::CompactStyle) -> Self {
@@ -319,6 +324,25 @@ impl NodeLayoutFlags {
     #[inline(always)]
     #[doc(hidden)] pub const fn inline_opacity_motion(self) -> Option<Anim> {
         if self.has_inline_opacity_motion() { Some(Anim::INSTANT) } else { None }
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn same_for_epoch(self, other: Self) -> bool {
+        (self.0 & !Self::EPOCH_IGNORE) == (other.0 & !Self::EPOCH_IGNORE)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn layout_released(self) -> bool {
+        (self.0 & Self::LAYOUT_RELEASED) != 0
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn set_layout_released(&mut self, on: bool) {
+        if on {
+            self.0 |= Self::LAYOUT_RELEASED;
+        } else {
+            self.0 &= !Self::LAYOUT_RELEASED;
+        }
     }
 
     /// Whether `self` carries no inline transition and its inline instant motion bits exactly

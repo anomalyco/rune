@@ -58,6 +58,7 @@ impl PaintTextFillCoreExt for RuntimeCore {
     /// caret lookup): shapes waiting paragraphs within a window's height of the drawn rows only
     /// inside `target`'s subtree.
     fn fill_text_near_node(&mut self, target: usize) {
+        self.ensure_text_layout(target);
         if self.paint.text_rows.is_empty()
             && self
                 .tree
@@ -81,6 +82,11 @@ impl PaintTextFillCoreExt for RuntimeCore {
         let Some(scope) = self.text_fill_scope_for(action) else {
             return;
         };
+        if let TextFillScope::Subtrees(roots) = scope {
+            for target in roots.into_iter().flatten() {
+                self.ensure_text_layout(target);
+            }
+        }
         self.fill_text_within(std::time::Duration::MAX, Some(1.0), scope);
     }
 

@@ -411,6 +411,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
             contain_shift
         };
 
+        self.ensure_text_layout(i);
         self.fill_visible_by_line(
             i, r, exact_off, sc, cover, scale_motion, pc_still_0, moving_to_one, gliding, shown,
         );
