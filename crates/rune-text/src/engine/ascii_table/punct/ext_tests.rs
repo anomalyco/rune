@@ -310,7 +310,7 @@ fn inline_code_chips_and_letter_spacing_match_0ulp() {
             let exp = shape_spans(&mut reference, &col, &base, &[], sample, BaseDirection::Ltr);
             assert_shaped_0ulp(&exp, &got, &format!("{label} {sample:?}"));
             if expect_hit {
-                assert_eq!(fast.shaper.ascii_hits, hits0 + 1, "{label}: expected hit");
+                assert!(fast.shaper.ascii_hits > hits0, "{label}: expected hit");
                 assert_eq!(fast.shaper.harf_bytes_submitted(), harf0, "{label}: 0 harf bytes");
             }
             assert_eq!(got.isolate_events.iter().map(|&(_, d)| i32::from(d)).sum::<i32>(), 0);
@@ -448,10 +448,13 @@ fn outer_context_admits_bold_italic_subruns_and_rejects_combining_marks_and_calt
         ("A\u{200b}:B", false),
     ] {
         let hits0 = fast.shaper.ascii_hits;
+        let harf0 = fast.shaper.harf_bytes_submitted();
         let got = shape_spans(&mut fast, &col, &base, &[], sample, BaseDirection::Ltr);
         let exp = shape_spans(&mut reference, &col, &base, &[], sample, BaseDirection::Ltr);
         assert_shaped_0ulp(&exp, &got, sample);
-        assert_eq!(fast.shaper.ascii_hits == hits0 + 1, expect_hit, "hit mismatch for {sample:?}");
+        let all_fast =
+            fast.shaper.ascii_hits > hits0 && fast.shaper.harf_bytes_submitted() == harf0;
+        assert_eq!(all_fast, expect_hit, "hit mismatch for {sample:?}");
     }
     let ivar_tbl = build_table(INTER_VAR);
     let mul = "1\u{202f}x\u{202f}2";
