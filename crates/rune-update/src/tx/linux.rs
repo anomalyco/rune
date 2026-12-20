@@ -15,7 +15,7 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::model::UpdateError;
 
@@ -549,8 +549,17 @@ pub fn rollback(handle: &SwapHandle) -> Result<(), UpdateError> {
     Ok(())
 }
 
-/// Polls `$RUNE_READY_DIR/<bundle_id>.<pid>` until a valid JSON readiness receipt matching `pid`
-/// and `bundle_id` appears, returning its raw JSON payload or timing out after `timeout`.
+#[allow(clippy::disallowed_methods)] // `local-tx` does not depend on `rune-core`
+fn monotonic_now() -> Instant {
+    Instant::now()
+}
+
+/// Waits for `$RUNE_READY_DIR/<bundle_id>.<pid>` until a valid JSON readiness receipt matching
+/// `pid` and `bundle_id` appears, returning its raw JSON payload or timing out after `timeout`.
+///
+/// Uses a non-blocking `inotify` directory watch armed before the initial read when `ready_dir`
+/// can be watched, falling back to a bounded 10 ms sleep if `ready_dir` does not exist yet or
+/// `inotify` is unavailable or invalidated.
 pub fn verify_ready_receipt(
     ready_dir: &Path,
     bundle_id: &str,
@@ -559,8 +568,14 @@ pub fn verify_ready_receipt(
 ) -> Result<String, UpdateError> {
     let safe_id = bundle_id.replace(['/', '\\'], "_");
     let receipt_path = ready_dir.join(format!("{safe_id}.{pid}"));
-    let max_ms = timeout.as_millis().min(u64::MAX as u128) as u64;
-    let mut waited_ms: u64 = 0;
+    // Arm the watch before the first read so a receipt written between the read and
+    // `inotify_add_watch` cannot be missed.
+    let mut watch = if timeout.is_zero() {
+        None
+    } else {
+        sys::InotifyDirWatch::new(ready_dir)
+    };
+    let start = monotonic_now();
 
     loop {
         if let Ok(text) = fs::read_to_string(&receipt_path)
@@ -570,14 +585,169 @@ pub fn verify_ready_receipt(
         {
             return Ok(text.trim().to_owned());
         }
-        if waited_ms >= max_ms {
+        let rem = timeout.saturating_sub(monotonic_now().saturating_duration_since(start));
+        if rem.is_zero() {
             return Err(UpdateError::verification(format!(
                 "timed out waiting for readiness receipt {}",
                 receipt_path.display()
             )));
         }
-        let step = (max_ms - waited_ms).min(10);
-        std::thread::sleep(Duration::from_millis(step));
-        waited_ms = waited_ms.saturating_add(step);
+        if let Some(active) = watch.as_ref() {
+            if !active.wait(rem) {
+                watch = None;
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(10).min(rem));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    use super::{monotonic_now, sys, verify_ready_receipt};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_ready_dir(tag: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "rune-update-ready-{tag}-{}-{seq}",
+            std::process::id()
+        ))
+    }
+
+    fn receipt_json(pid: u32, bundle_id: &str) -> String {
+        format!(r#"{{"pid":{pid},"bundle_id":"{bundle_id}"}}"#)
+    }
+
+    #[test]
+    fn inotify_watch_rejects_nul_and_missing_dir() {
+        let nul_path = Path::new(OsStr::from_bytes(b"ready\0dir"));
+        assert!(sys::InotifyDirWatch::new(nul_path).is_none());
+        let missing = temp_ready_dir("missing-watch");
+        fs::remove_dir_all(&missing).ok();
+        assert!(sys::InotifyDirWatch::new(&missing).is_none());
+    }
+
+    #[test]
+    fn verify_ready_receipt_zero_timeout_checks_once() {
+        let dir = temp_ready_dir("zero");
+        fs::create_dir_all(&dir).unwrap();
+        let pid = std::process::id();
+        assert!(verify_ready_receipt(&dir, "app.test", pid, Duration::ZERO).is_err());
+
+        let payload = receipt_json(pid, "app.test");
+        fs::write(dir.join(format!("app.test.{pid}")), &payload).unwrap();
+        let got = verify_ready_receipt(&dir, "app.test", pid, Duration::ZERO).unwrap();
+        assert_eq!(got, payload);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verify_ready_receipt_wakes_on_delayed_atomic_rename() {
+        let dir = temp_ready_dir("rename");
+        fs::create_dir_all(&dir).unwrap();
+        let pid = std::process::id();
+        let payload = receipt_json(pid, "app.test");
+        let writer_dir = dir.clone();
+        let writer_payload = payload.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            let tmp = writer_dir.join(format!(".app.test.{pid}.tmp"));
+            fs::write(&tmp, writer_payload).unwrap();
+            fs::rename(&tmp, writer_dir.join(format!("app.test.{pid}"))).unwrap();
+        });
+
+        let got = verify_ready_receipt(&dir, "app.test", pid, Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+        assert_eq!(got, payload);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verify_ready_receipt_waits_for_valid_payload_after_partial_write() {
+        let dir = temp_ready_dir("partial");
+        fs::create_dir_all(&dir).unwrap();
+        let pid = std::process::id();
+        let path = dir.join(format!("app.test.{pid}"));
+        fs::write(&path, r#"{"pid":"#).unwrap();
+        let payload = receipt_json(pid, "app.test");
+        let writer_payload = payload.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            fs::write(&path, writer_payload).unwrap();
+        });
+
+        let got = verify_ready_receipt(&dir, "app.test", pid, Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+        assert_eq!(got, payload);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verify_ready_receipt_falls_back_when_dir_created_late() {
+        let dir = temp_ready_dir("late-dir");
+        fs::remove_dir_all(&dir).ok();
+        let pid = std::process::id();
+        let payload = receipt_json(pid, "app.test");
+        let writer_dir = dir.clone();
+        let writer_payload = payload.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            fs::create_dir_all(&writer_dir).unwrap();
+            fs::write(writer_dir.join(format!("app.test.{pid}")), writer_payload).unwrap();
+        });
+
+        let got = verify_ready_receipt(&dir, "app.test", pid, Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+        assert_eq!(got, payload);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verify_ready_receipt_handles_replaced_dir() {
+        let dir = temp_ready_dir("replaced");
+        fs::create_dir_all(&dir).unwrap();
+        let pid = std::process::id();
+        let payload = receipt_json(pid, "app.test");
+        let writer_dir = dir.clone();
+        let writer_payload = payload.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            fs::remove_dir_all(&writer_dir).unwrap();
+            fs::create_dir_all(&writer_dir).unwrap();
+            fs::write(writer_dir.join(format!("app.test.{pid}")), writer_payload).unwrap();
+        });
+
+        let got = verify_ready_receipt(&dir, "app.test", pid, Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+        assert_eq!(got, payload);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verify_ready_receipt_times_out_when_missing() {
+        let dir = temp_ready_dir("timeout");
+        fs::create_dir_all(&dir).unwrap();
+        let t0 = monotonic_now();
+        let err =
+            verify_ready_receipt(&dir, "app.test", std::process::id(), Duration::from_millis(30))
+                .unwrap_err();
+        let elapsed = monotonic_now().saturating_duration_since(t0);
+        assert!(
+            err.to_string()
+                .contains("timed out waiting for readiness receipt"),
+            "unexpected error: {err}"
+        );
+        assert!(elapsed >= Duration::from_millis(20), "elapsed: {elapsed:?}");
+        fs::remove_dir_all(&dir).ok();
     }
 }
