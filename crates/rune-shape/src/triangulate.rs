@@ -10,14 +10,15 @@ mod fallback;
 mod ring;
 
 use std::cell::{Cell, RefCell, RefMut};
+use std::ops::Range;
 
 use rune_core::fx::{FxBuildHasher, FxHashSet};
 use rune_core::rest_hooks::{hash_usable_cap, register_thread_rest_hook, register_thread_trim_hook};
 
 use super::FillRule;
 use super::planar::{
-    self, cross2, extract_boundary_loops, has_intersections_or_touches, is_filled, loop_area2,
-    scale_eps, signed_area2, winding_number, winding_number_indexed,
+    FlatLoops, cross2, extract_boundary_loops_into, has_intersections_or_touches, is_filled,
+    loop_area2, scale_eps, signed_area2, winding_number, winding_number_indexed,
 };
 pub(crate) use bvh::{clear_ear_ring_scratch, trim_ear_ring_scratch_active};
 #[cfg(test)]
@@ -48,10 +49,120 @@ fn trim_set<T>(s: &mut FxHashSet<T>, max_cap: usize) {
     }
 }
 
-/// Reused scratch for hole-to-outer assignment and per-outer boundary-edge masks in
-/// [`triangulate_compound`]. Kept in its own TLS `RefCell` disjoint from `PLANAR_SCRATCH` and
-/// `EAR_RING_SCRATCH` so nested calls never trigger fallback allocations.
+/// Flat CSR contour buffer storing concatenated `f64` points and one `Range<usize>` per contour.
+struct FlatContours {
+    pts: Vec<[f64; 2]>,
+    ranges: Vec<Range<usize>>,
+}
+
+impl FlatContours {
+    const fn new() -> Self {
+        Self { pts: Vec::new(), ranges: Vec::new() }
+    }
+
+    fn clear(&mut self) {
+        self.pts.clear();
+        self.ranges.clear();
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> &[[f64; 2]] {
+        &self.pts[self.ranges[idx].clone()]
+    }
+}
+
+/// Pooled flat scratch for contour sanitization, disjoint classification, CSR boundary loops, and
+/// per-outer hole slices passed into [`stitch_holes`]. Stored inside [`TriangulateScratch`] so it
+/// shares the existing TLS slot, re-entrancy fallback, rest/trim hooks, and stroke scratch cleanup.
+struct CompoundScratch {
+    clean: FlatContours,
+    loops: FlatLoops,
+    areas: Vec<f64>,
+    aabbs: Vec<[f64; 4]>,
+    hole_vecs: Vec<Vec<usize>>,
+}
+
+impl CompoundScratch {
+    const fn new() -> Self {
+        Self {
+            clean: FlatContours::new(),
+            loops: FlatLoops::new(),
+            areas: Vec::new(),
+            aabbs: Vec::new(),
+            hole_vecs: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.clean.clear();
+        self.loops.clear();
+        self.areas.clear();
+        self.aabbs.clear();
+        for v in &mut self.hole_vecs {
+            v.clear();
+        }
+    }
+
+    fn trim_to(&mut self, max_cap: usize) {
+        trim_vec(&mut self.clean.pts, max_cap);
+        trim_vec(&mut self.clean.ranges, max_cap);
+        trim_vec(&mut self.loops.vertices, max_cap);
+        trim_vec(&mut self.loops.indices, max_cap);
+        trim_vec(&mut self.loops.outer_ranges, max_cap);
+        trim_vec(&mut self.loops.hole_ranges, max_cap);
+        trim_vec(&mut self.areas, max_cap);
+        trim_vec(&mut self.aabbs, max_cap);
+        let max_holes = if max_cap == 0 { 0 } else { (max_cap / 64).clamp(8, 64) };
+        if self.hole_vecs.capacity() > max_holes {
+            self.hole_vecs = Vec::new();
+        } else {
+            let mut kept = 0usize;
+            for v in &mut self.hole_vecs {
+                v.clear();
+                let cap = v.capacity();
+                if kept.saturating_add(cap) > max_cap {
+                    *v = Vec::new();
+                } else {
+                    kept += cap;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let hole_inner: usize =
+            self.hole_vecs.iter().map(|v| v.capacity() * size_of::<usize>()).sum();
+        self.clean.pts.capacity() * size_of::<[f64; 2]>()
+            + self.clean.ranges.capacity() * size_of::<Range<usize>>()
+            + self.loops.vertices.capacity() * size_of::<[f64; 2]>()
+            + self.loops.indices.capacity() * size_of::<usize>()
+            + (self.loops.outer_ranges.capacity() + self.loops.hole_ranges.capacity())
+                * size_of::<Range<usize>>()
+            + self.areas.capacity() * size_of::<f64>()
+            + self.aabbs.capacity() * size_of::<[f64; 4]>()
+            + self.hole_vecs.capacity() * size_of::<Vec<usize>>()
+            + hole_inner
+    }
+}
+
+/// Reused scratch for compound contour sanitization, CSR boundary loops, hole-to-outer assignment,
+/// and per-outer boundary-edge masks in [`triangulate_compound`]. Kept in its own TLS `RefCell`
+/// disjoint from `PLANAR_SCRATCH` and `EAR_RING_SCRATCH` so nested calls never trigger fallback
+/// allocations.
 struct TriangulateScratch {
+    compound: CompoundScratch,
     outer_meta: Vec<(f64, [f64; 4])>,
     hole_head: Vec<u32>,
     hole_tail: Vec<u32>,
@@ -63,6 +174,7 @@ struct TriangulateScratch {
 impl TriangulateScratch {
     const fn new() -> Self {
         Self {
+            compound: CompoundScratch::new(),
             outer_meta: Vec::new(),
             hole_head: Vec::new(),
             hole_tail: Vec::new(),
@@ -73,6 +185,7 @@ impl TriangulateScratch {
     }
 
     fn clear(&mut self) {
+        self.compound.clear();
         self.outer_meta.clear();
         self.hole_head.clear();
         self.hole_tail.clear();
@@ -82,6 +195,7 @@ impl TriangulateScratch {
     }
 
     fn trim_to(&mut self, max_cap: usize) {
+        self.compound.trim_to(max_cap);
         trim_vec(&mut self.outer_meta, max_cap);
         trim_vec(&mut self.hole_head, max_cap);
         trim_vec(&mut self.hole_tail, max_cap);
@@ -97,7 +211,8 @@ impl TriangulateScratch {
     #[cfg(test)]
     fn heap_bytes(&self) -> usize {
         use std::mem::size_of;
-        self.outer_meta.capacity() * size_of::<(f64, [f64; 4])>()
+        self.compound.heap_bytes()
+            + self.outer_meta.capacity() * size_of::<(f64, [f64; 4])>()
             + (self.hole_head.capacity()
                 + self.hole_tail.capacity()
                 + self.hole_next.capacity()
@@ -347,59 +462,79 @@ type Triangles = (Vec<[f32; 2]>, Vec<([usize; 3], u32)>);
 /// diagonals are always unmarked (`0`) so adjacent triangles share hard edges without seams.
 #[doc(hidden)]
 pub fn triangulate_compound(contours: &[Vec<[f32; 2]>], rule: FillRule) -> Triangles {
-    let clean = sanitize_contours(contours);
-    if clean.is_empty() {
+    if contours.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let eps = scale_eps(&clean);
-    let eps2 = eps * eps;
-    let loops = if !has_intersections_or_touches(&clean, eps) {
-        // Fast path: single simple contour with no self-intersections.
-        if clean.len() == 1 {
-            if signed_area2(&clean[0]).abs() <= eps2 {
-                return (Vec::new(), Vec::new());
-            }
-            let pts: Vec<[f32; 2]> = clean[0].iter().map(|&[x, y]| [x as f32, y as f32]).collect();
-            let tris = triangulate(&pts);
-            return (pts, tris);
+    with_triangulate_scratch(|scratch| {
+        let TriangulateScratch {
+            compound,
+            outer_meta,
+            hole_head,
+            hole_tail,
+            hole_next,
+            hole_indices,
+            boundary_edges,
+        } = scratch;
+        sanitize_contours(contours, &mut compound.clean);
+        if compound.clean.is_empty() {
+            return (Vec::new(), Vec::new());
         }
-        classify_disjoint_contours(&clean, rule, eps2)
-    } else {
-        extract_boundary_loops(&clean, rule, eps)
-    };
+        let eps = scale_eps(&compound.clean.pts);
+        let eps2 = eps * eps;
+        if !has_intersections_or_touches(&compound.clean.pts, &compound.clean.ranges, eps) {
+            // Fast path: single simple contour with no self-intersections.
+            if compound.clean.len() == 1 {
+                let c = compound.clean.get(0);
+                if signed_area2(c).abs() <= eps2 {
+                    return (Vec::new(), Vec::new());
+                }
+                let pts: Vec<[f32; 2]> = c.iter().map(|&[x, y]| [x as f32, y as f32]).collect();
+                let tris = triangulate(&pts);
+                return (pts, tris);
+            }
+            classify_disjoint_contours(compound, rule, eps2);
+        } else {
+            extract_boundary_loops_into(
+                &compound.clean.pts,
+                &compound.clean.ranges,
+                rule,
+                eps,
+                &mut compound.loops,
+            );
+        }
 
-    if loops.outers.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
+        let loops = &compound.loops;
+        let hole_vecs = &mut compound.hole_vecs;
+        if loops.outer_ranges.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
 
-    let triangles = with_triangulate_scratch(|scratch| {
-        let has_any_holes = !loops.holes.is_empty();
+        let has_any_holes = !loops.hole_ranges.is_empty();
         if has_any_holes {
             assert!(
-                u32::try_from(loops.holes.len()).is_ok(),
+                u32::try_from(loops.hole_ranges.len()).is_ok(),
                 "hole count exceeds u32 index capacity"
             );
             // Attach each hole to its immediate enclosing outer loop (smallest positive area)
-            // using a FIFO intrusive list so tie-break order matches `loops.holes`.
-            scratch.outer_meta.extend(
-                loops
-                    .outers
-                    .iter()
-                    .map(|o| (loop_area2(&loops.vertices, o), loop_bbox(&loops.vertices, o))),
-            );
-            scratch.hole_head.resize(loops.outers.len(), NO_HOLE);
-            scratch.hole_tail.resize(loops.outers.len(), NO_HOLE);
-            scratch.hole_next.resize(loops.holes.len(), NO_HOLE);
+            // using a FIFO intrusive list so tie-break order matches `loops.hole_ranges`.
+            outer_meta.extend(loops.outer_ranges.iter().map(|r| {
+                let o = &loops.indices[r.clone()];
+                (loop_area2(&loops.vertices, o), loop_bbox(&loops.vertices, o))
+            }));
+            hole_head.resize(loops.outer_ranges.len(), NO_HOLE);
+            hole_tail.resize(loops.outer_ranges.len(), NO_HOLE);
+            hole_next.resize(loops.hole_ranges.len(), NO_HOLE);
 
-            for (hi, hole) in loops.holes.iter().enumerate() {
+            for (hi, hr) in loops.hole_ranges.iter().enumerate() {
+                let hole = &loops.indices[hr.clone()];
                 if hole.len() < 3 {
                     continue;
                 }
                 let (a, b) = (loops.vertices[hole[0]], loops.vertices[hole[1]]);
                 let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
                 let mut parent: Option<(usize, f64)> = None;
-                for (oi, outer) in loops.outers.iter().enumerate() {
-                    let (area, bb) = scratch.outer_meta[oi];
+                for (oi, or) in loops.outer_ranges.iter().enumerate() {
+                    let (area, bb) = outer_meta[oi];
                     if mid[0] < bb[0] - eps
                         || mid[0] > bb[2] + eps
                         || mid[1] < bb[1] - eps
@@ -407,89 +542,122 @@ pub fn triangulate_compound(contours: &[Vec<[f32; 2]>], rule: FillRule) -> Trian
                     {
                         continue;
                     }
-                    if winding_number_indexed(&loops.vertices, outer, mid) != 0 {
-                        if parent.is_none_or(|(_, best)| area < best) {
-                            parent = Some((oi, area));
-                        }
+                    if winding_number_indexed(&loops.vertices, &loops.indices[or.clone()], mid) != 0
+                        && parent.is_none_or(|(_, best)| area < best)
+                    {
+                        parent = Some((oi, area));
                     }
                 }
                 if let Some((oi, _)) = parent {
                     let hi_u32 = hi as u32;
-                    let tail = scratch.hole_tail[oi];
+                    let tail = hole_tail[oi];
                     if tail == NO_HOLE {
-                        scratch.hole_head[oi] = hi_u32;
+                        hole_head[oi] = hi_u32;
                     } else {
-                        scratch.hole_next[tail as usize] = hi_u32;
+                        hole_next[tail as usize] = hi_u32;
                     }
-                    scratch.hole_tail[oi] = hi_u32;
+                    hole_tail[oi] = hi_u32;
                 }
             }
         }
 
         let mut triangles = Vec::new();
-        for (oi, outer) in loops.outers.into_iter().enumerate() {
-            scratch.boundary_edges.clear();
-            insert_loop_edges(&mut scratch.boundary_edges, &outer);
-            scratch.hole_indices.clear();
+        for (oi, or) in loops.outer_ranges.iter().enumerate() {
+            let outer = &loops.indices[or.clone()];
+            boundary_edges.clear();
+            insert_loop_edges(boundary_edges, outer);
+            hole_indices.clear();
+            let mut hole_extra = 0usize;
             if has_any_holes {
-                let mut cur = scratch.hole_head[oi];
+                let mut cur = hole_head[oi];
                 while cur != NO_HOLE {
-                    insert_loop_edges(&mut scratch.boundary_edges, &loops.holes[cur as usize]);
-                    scratch.hole_indices.push(cur);
-                    cur = scratch.hole_next[cur as usize];
+                    let hole = &loops.indices[loops.hole_ranges[cur as usize].clone()];
+                    insert_loop_edges(boundary_edges, hole);
+                    let slot = hole_indices.len();
+                    if slot == hole_vecs.len() {
+                        hole_vecs.push(Vec::new());
+                    }
+                    let buf = &mut hole_vecs[slot];
+                    buf.clear();
+                    buf.extend_from_slice(hole);
+                    hole_indices.push(slot as u32);
+                    hole_extra = hole_extra.saturating_add(hole.len()).saturating_add(2);
+                    cur = hole_next[cur as usize];
                 }
             }
-            let has_holes = !scratch.hole_indices.is_empty();
-            let mut ring = outer;
+            let has_holes = !hole_indices.is_empty();
+            let mut ring = Vec::with_capacity(outer.len().saturating_add(hole_extra));
+            ring.extend_from_slice(outer);
             if has_holes {
-                stitch_holes(&loops.vertices, &mut ring, &loops.holes, &scratch.hole_indices, eps);
+                stitch_holes(&loops.vertices, &mut ring, hole_vecs, hole_indices, eps);
             }
             ear_clip_ring(
                 &loops.vertices,
                 ring,
-                &mut scratch.boundary_edges,
+                boundary_edges,
                 has_holes,
                 eps,
                 &mut triangles,
             );
         }
-        triangles
-    });
 
-    let verts: Vec<[f32; 2]> = loops
-        .vertices
-        .into_iter()
-        .map(|[x, y]| [x as f32, y as f32])
-        .collect();
-    (verts, triangles)
+        let verts: Vec<[f32; 2]> =
+            loops.vertices.iter().map(|&[x, y]| [x as f32, y as f32]).collect();
+        (verts, triangles)
+    })
 }
 
-/// Removes non-finite points, consecutive duplicates, closing duplicates, and geometrically
-/// degenerate (collinear or collapsed) contours while keeping self-intersecting zero-net-area
-/// contours such as bowties and figure-eights for planar splitting.
-fn sanitize_contours(contours: &[Vec<[f32; 2]>]) -> Vec<Vec<[f64; 2]>> {
-    let raw: Vec<Vec<[f64; 2]>> = contours
-        .iter()
-        .filter(|c| c.len() >= 3 && c.iter().all(|p| p[0].is_finite() && p[1].is_finite()))
-        .map(|c| c.iter().map(|&p| p.map(f64::from)).collect())
-        .collect();
-    if raw.is_empty() {
-        return Vec::new();
+/// Removes non-finite contours, consecutive duplicates, closing duplicates, and geometrically
+/// degenerate (collinear or collapsed) contours into `out` while keeping self-intersecting
+/// zero-net-area contours such as bowties and figure-eights for planar splitting.
+fn sanitize_contours(contours: &[Vec<[f32; 2]>], out: &mut FlatContours) {
+    out.clear();
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    let (mut valid_count, mut total_pts) = (0usize, 0usize);
+    for c in contours {
+        if c.len() >= 3 && c.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
+            valid_count += 1;
+            total_pts = total_pts.saturating_add(c.len());
+            for &[x, y] in c {
+                let (x, y) = (f64::from(x), f64::from(y));
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
     }
-    let eps = scale_eps(&raw);
+    if valid_count == 0 {
+        return;
+    }
+    let eps = (x1 - x0).max(y1 - y0).max(1.0) * 1e-6;
     let eps2 = eps * eps;
-    let mut out = Vec::with_capacity(raw.len());
-    for mut dedup in raw {
-        // Each point is compared with the last one kept.
-        dedup.dedup_by(|p, prev| dist2(*prev, *p) <= eps2);
-        while dedup.len() >= 2 && dist2(dedup[0], *dedup.last().unwrap()) <= eps2 {
-            dedup.pop();
+    out.pts.reserve(total_pts);
+    out.ranges.reserve(valid_count);
+    let all_valid = valid_count == contours.len();
+    for c in contours {
+        if !all_valid && (c.len() < 3 || c.iter().any(|p| !p[0].is_finite() || !p[1].is_finite())) {
+            continue;
         }
-        if dedup.len() >= 3 && !is_collinear(&dedup, eps) {
-            out.push(dedup);
+        let start = out.pts.len();
+        for &[x, y] in c {
+            let p = [f64::from(x), f64::from(y)];
+            // Each point is compared with the last one kept. All inputs are finite `f32` widened
+            // to `f64`, so `dist2` and `eps2` are always finite (`>` matches `!(<=)`).
+            if out.pts[start..].last().is_none_or(|&prev| dist2(prev, p) > eps2) {
+                out.pts.push(p);
+            }
+        }
+        while out.pts.len() - start >= 2 && dist2(out.pts[start], *out.pts.last().unwrap()) <= eps2
+        {
+            out.pts.pop();
+        }
+        if out.pts.len() - start >= 3 && !is_collinear(&out.pts[start..], eps) {
+            out.ranges.push(start..out.pts.len());
+        } else {
+            out.pts.truncate(start);
         }
     }
-    out
 }
 
 /// Returns true if every vertex lies within `eps` of a single line (including a collapsed point).
@@ -516,40 +684,69 @@ fn is_collinear(pts: &[[f64; 2]], eps: f64) -> bool {
     pts.iter().all(|&p| cross2(b, c, p).abs() <= tol)
 }
 
-/// Classifies non-intersecting contours into positive-area outers and negative-area holes under
-/// `rule`, dropping contours that have filled (or unfilled) regions on both sides.
-fn classify_disjoint_contours(contours: &[Vec<[f64; 2]>], rule: FillRule, eps2: f64) -> planar::Loops {
-    let areas: Vec<f64> = contours.iter().map(|c| signed_area2(c)).collect();
-    let (mut vertices, mut outers, mut holes) = (Vec::new(), Vec::new(), Vec::new());
-    for (i, c) in contours.iter().enumerate() {
+/// Classifies non-intersecting contours into positive-area outers and negative-area holes in
+/// `compound.loops` under `rule`, dropping contours with filled (or unfilled) regions on both sides.
+fn classify_disjoint_contours(compound: &mut CompoundScratch, rule: FillRule, eps2: f64) {
+    let CompoundScratch { clean, loops, areas, aabbs, .. } = compound;
+    loops.clear();
+    areas.clear();
+    aabbs.clear();
+    let count = clean.ranges.len();
+    areas.reserve(count);
+    aabbs.reserve(count);
+    for range in &clean.ranges {
+        let c = &clean.pts[range.clone()];
+        areas.push(signed_area2(c));
+        aabbs.push(contour_bbox(c));
+    }
+    for (i, ri) in clean.ranges.iter().enumerate() {
         if areas[i].abs() <= eps2 {
             continue;
         }
+        let c = &clean.pts[ri.clone()];
         let probe = c[0];
-        let w_out: i32 = contours
-            .iter()
-            .enumerate()
-            .filter(|&(j, _)| j != i)
-            .map(|(_, other)| winding_number(other, probe))
-            .sum();
+        let mut w_out = 0i32;
+        for (j, rj) in clean.ranges.iter().enumerate() {
+            if j == i {
+                continue;
+            }
+            let bb = aabbs[j];
+            // Strict `<` / `>` keeps exact boundary points (`== min`/`max`) and any `NaN` on the
+            // exact `winding_number` path.
+            if probe[0] < bb[0] || probe[0] > bb[2] || probe[1] < bb[1] || probe[1] > bb[3] {
+                continue;
+            }
+            w_out += winding_number(&clean.pts[rj.clone()], probe);
+        }
         let sign = if areas[i] > 0.0 { 1 } else { -1 };
         let f_out = is_filled(w_out, rule);
         let f_in = is_filled(w_out + sign, rule);
         if f_out == f_in {
             continue;
         }
-        let base = vertices.len();
-        vertices.extend_from_slice(c);
-        let mut ring: Vec<usize> = (base..base + c.len()).collect();
+        let base = loops.vertices.len();
+        loops.vertices.extend_from_slice(c);
+        let lo = loops.indices.len();
+        loops.indices.extend(base..base + c.len());
         // An outer boundary (`f_in`) gets positive signed area (interior on the left), a hole
         // negative signed area (filled exterior on the left).
         if (areas[i] > 0.0) != f_in {
-            ring.reverse();
+            loops.indices[lo..].reverse();
         }
-        let dst = if f_in { &mut outers } else { &mut holes };
-        dst.push(ring);
+        let dst = if f_in { &mut loops.outer_ranges } else { &mut loops.hole_ranges };
+        dst.push(lo..loops.indices.len());
     }
-    planar::Loops { vertices, outers, holes }
+}
+
+fn contour_bbox(pts: &[[f64; 2]]) -> [f64; 4] {
+    let mut bb = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    for &p in pts {
+        bb[0] = bb[0].min(p[0]);
+        bb[1] = bb[1].min(p[1]);
+        bb[2] = bb[2].max(p[0]);
+        bb[3] = bb[3].max(p[1]);
+    }
+    bb
 }
 
 fn loop_bbox(verts: &[[f64; 2]], ring: &[usize]) -> [f64; 4] {
