@@ -11,6 +11,7 @@
 //! prefix invariant) into `Scene::nodes` from its exact resting pose.
 
 pub(super) mod arena;
+mod batch;
 mod present;
 mod promote;
 mod query;
@@ -176,6 +177,8 @@ pub(super) struct RestingStore {
     pub(super) cascaded_active_gen: u32,
     /// Reusable BFS queue for `present_pending_resting` and `present_mixed_*`.
     pub(super) bfs_queue: VecDeque<present::RestingBfsItem>,
+    /// Reusable parent-batched BFS queue for `present_pending_resting` fast paths 1-2.
+    pub(super) batch_queue: Vec<batch::RestingBatch>,
     /// Reusable maximal pending-root buffer for `collect_maximal_pending_roots`.
     pub(super) pending_roots: Vec<u32>,
     /// Reusable `(depth, active_parent, resting_child)` seeds for `seed_marked_resting_bfs`.
@@ -209,6 +212,7 @@ impl RestingStore {
             cascaded_active_marks: Vec::new(),
             cascaded_active_gen: 0,
             bfs_queue: VecDeque::new(),
+            batch_queue: Vec::new(),
             pending_roots: Vec::new(),
             active_seeds: Vec::new(),
             promoted_active: VecDeque::new(),
@@ -322,6 +326,7 @@ impl RestingStore {
                     .capacity()
                     .saturating_mul(size_of::<present::RestingBfsItem>()),
             )
+            .saturating_add(self.batch_queue.capacity().saturating_mul(size_of::<batch::RestingBatch>()))
             .saturating_add(self.pending_roots.capacity().saturating_mul(size_of::<u32>()))
             .saturating_add(
                 self.active_seeds

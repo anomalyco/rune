@@ -452,6 +452,7 @@ pub(super) fn absorb_spatial_live_changes(
     offset_changed: &mut [bool; MAX_SPATIAL_NODES],
     evict_id: &mut Option<NodeId>,
 ) -> AbsorbResult {
+    if rt.scene.changed_snapshots_truncated() { return AbsorbResult::Reject; }
     let mut out = AbsorbedLiveChanges::EMPTY;
     let sp = &rt.paint.spatial;
     let live_len = sp.live_rects.len().min(MAX_PROMOTED_LIVE_RECTS);

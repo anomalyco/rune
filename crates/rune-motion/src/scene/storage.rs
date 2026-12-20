@@ -297,6 +297,42 @@ pub(super) fn same_paint_pose_compact(
     }
 }
 
+/// Bit-exact specialization of [`same_paint_pose_compact`] for plain active nodes when
+/// `prev.extra.is_none()` and `scale == prev.scale`, avoiding [`Presented`], `snap_rect`,
+/// `visuals.get`, and `anchor` construction after the snapshot limit is reached.
+#[inline]
+pub(super) fn same_paint_pose_plain(
+    prev: &PrevPaintPose,
+    cw: Rect,
+    co: Vec2,
+    cr: Rest,
+    opacity: f32,
+    fl: u32,
+) -> bool {
+    const ANIM_MASK: u32 = flags::ANIMATED | flags::ANCESTOR_ANIMATED;
+    let pl = prev.last;
+    let pr = prev.rest;
+    debug_assert!(prev.extra.is_none());
+    rect_bits_eq(prev.world, cw)
+        && vec2_bits_eq(prev.origin, co)
+        && pr.origin_x.to_bits() == cr.origin_x.to_bits()
+        && pr.origin_y.to_bits() == cr.origin_y.to_bits()
+        && pr.moving == cr.moving
+        && (!cr.moving
+            || (pr.w.to_bits() == cr.w.to_bits()
+                && pr.h.to_bits() == cr.h.to_bits()
+                && pr.rest_x.to_bits() == cr.rest_x.to_bits()
+                && pr.rest_y.to_bits() == cr.rest_y.to_bits()
+                && (pl.flags & ANIM_MASK != 0) == (fl & ANIM_MASK != 0)))
+        && pl.opacity.to_bits() == opacity.to_bits()
+        && pl.scale.to_bits() == 1.0f32.to_bits()
+        && pl.rotate.to_bits() == 0
+        && pl.blur.to_bits() == 0
+        && pl.in_flow()
+        && pl.draw.to_bits() == 1.0f32.to_bits()
+        && pl.phase_tag() == LAST_PHASE_PRESENT
+}
+
 #[inline]
 fn arr4_bits_eq(a: [f32; 4], b: [f32; 4]) -> bool {
     a[0].to_bits() == b[0].to_bits()

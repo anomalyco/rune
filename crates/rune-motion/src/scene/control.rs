@@ -81,6 +81,140 @@ impl Scene {
         self.mark_all_dirty();
     }
 
+    /// Caps how many full [`Presented`] snapshots [`Scene::changed`] retains per frame when no
+    /// motion trace is attached. `None` (default) retains every snapshot; `Some(limit)` records
+    /// every emitted [`NodeId`] in [`Scene::changed_ids`] in order and skips building further
+    /// [`Presented`] snapshots once `changed().len() >= limit` (setting
+    /// [`Scene::changed_snapshots_truncated`]). `Some(0)` skips all snapshots while still
+    /// populating [`Scene::changed_ids`]; `changed().is_empty()` only implies no changes when
+    /// `limit` is `None` or `Some(n)` with `n > 0`. Attaching a [`MotionTrace`] bypasses the cap
+    /// while still recording [`Scene::changed_ids`].
+    #[inline]
+    #[doc(hidden)]
+    pub fn set_changed_snapshot_limit(&mut self, limit: Option<usize>) {
+        if limit.is_none() {
+            if !self.changed_snapshots_truncated {
+                self.changed_ids.clear();
+            }
+        } else if self.changed_snapshot_limit.is_none()
+            && !self.changed_snapshots_truncated
+            && !self.out.is_empty()
+        {
+            self.changed_ids.clear();
+            self.changed_ids.extend(self.out.iter().map(|p| p.node));
+        }
+        self.changed_snapshot_limit = limit;
+    }
+
+    /// Whether [`Scene::changed`] omitted one or more [`Presented`] snapshots on the current frame
+    /// because [`Self::set_changed_snapshot_limit`] was reached.
+    #[inline]
+    #[doc(hidden)]
+    pub fn changed_snapshots_truncated(&self) -> bool {
+        self.changed_snapshots_truncated
+    }
+
+    /// Every [`NodeId`] emitted by [`Self::frame`] and any [`Self::present`] since, in emission
+    /// order. Populated while `changed_snapshot_limit` is `Some(_)` or while the current frame is
+    /// `changed_snapshots_truncated`; empty otherwise.
+    #[inline]
+    #[doc(hidden)]
+    pub fn changed_ids(&self) -> &[NodeId] {
+        &self.changed_ids
+    }
+
+    #[inline]
+    pub(super) fn wants_changed_snapshot(&self) -> bool {
+        self.trace.is_some()
+            || self.changed_snapshot_limit.is_none_or(|limit| self.out.len() < limit)
+    }
+
+    #[inline]
+    pub(super) fn reserve_changed(&mut self, additional: usize) {
+        if additional == 0 {
+            return;
+        }
+        if let Some(limit) = self.changed_snapshot_limit {
+            self.changed_ids.reserve(additional);
+            if self.trace.is_some() {
+                self.out.reserve(additional);
+            } else {
+                let need = additional.min(limit.saturating_sub(self.out.len()));
+                if need > 0 {
+                    let total = self.out.len().saturating_add(need);
+                    if self.out.capacity() < total {
+                        let target = total
+                            .checked_next_power_of_two()
+                            .map_or(limit, |pow2| pow2.min(limit))
+                            .max(total);
+                        self.out.reserve_exact(target - self.out.len());
+                    }
+                }
+            }
+        } else {
+            if self.changed_snapshots_truncated {
+                self.changed_ids.reserve(additional);
+            }
+            self.out.reserve(additional);
+        }
+    }
+
+    #[inline]
+    pub(super) fn push_changed_snapshot(&mut self, p: Presented) {
+        if self.changed_snapshot_limit.is_some() || self.changed_snapshots_truncated {
+            self.changed_ids.push(p.node);
+        }
+        if let Some(limit) = self.changed_snapshot_limit
+            && self.trace.is_none()
+        {
+            if self.out.len() >= limit {
+                self.changed_snapshots_truncated = true;
+                return;
+            }
+            if self.out.len() == self.out.capacity() {
+                let total = self.out.len() + 1;
+                let target = total.saturating_mul(2).max(4).min(limit).max(total);
+                self.out.reserve_exact(target - self.out.len());
+            }
+        }
+        self.out.push(p);
+    }
+
+    #[inline]
+    pub(super) fn record_changed_id_only(&mut self, id: NodeId) {
+        debug_assert!(self.trace.is_none() && self.changed_snapshot_limit.is_some());
+        self.changed_ids.push(id);
+        self.changed_snapshots_truncated = true;
+    }
+
+    pub(super) fn drain_late_into_out(&mut self) {
+        if self.late.is_empty() {
+            return;
+        }
+        self.paint_changed.extend(self.late.iter().map(|p| p.node));
+        if self.changed_snapshot_limit.is_some() || self.changed_snapshots_truncated {
+            self.changed_ids.extend(self.late.iter().map(|p| p.node));
+        }
+        if self.trace.is_none()
+            && let Some(limit) = self.changed_snapshot_limit
+        {
+            let keep = self.late.len().min(limit);
+            let truncated = self.late.len() > limit;
+            if self.out.capacity() < keep {
+                let extra = keep - self.out.len();
+                self.out.reserve_exact(extra);
+            }
+            if truncated {
+                self.out.extend(self.late.drain(..).take(limit));
+                self.changed_snapshots_truncated = true;
+            } else {
+                self.out.append(&mut self.late);
+            }
+        } else {
+            self.out.append(&mut self.late);
+        }
+    }
+
     /// Records every frame as motion-lint JSONL.
     pub fn set_trace(&mut self, trace: Option<MotionTrace>) {
         let enabling = trace.is_some();

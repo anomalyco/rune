@@ -341,11 +341,11 @@ impl RuntimeCore {
             // Bail before `idle_paint_eligible_with_moved` when custom shader/layer/backdrop draws
             // are present so we skip the O(N) owner scans in `cycle/quiet.rs` and `upload_prefix.rs`.
             if !self.paint.has_custom_layer_draws()
-                && self.scene.changed().iter().all(|p| {
+                && self.scene.changed_ids().iter().all(|&id| {
                     self.frame
                         .last_latch_direct_fills
                         .iter()
-                        .any(|&(_, id)| id == p.node)
+                        .any(|&(_, fid)| fid == id)
                 })
                 && self.idle_paint_eligible_with_moved(true)
             {

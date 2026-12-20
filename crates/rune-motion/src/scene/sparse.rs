@@ -27,14 +27,21 @@ pub(super) fn is_default_anchor(a: Vec2) -> bool {
     a.x.to_bits() == DEFAULT_ANCHOR.x.to_bits() && a.y.to_bits() == DEFAULT_ANCHOR.y.to_bits()
 }
 
+/// Computes `Rect::read_lanes(&r.edges())` once, returning `(display_frame, is_edge_frame)`.
+#[inline]
+pub(super) fn resolve_edge_frame(r: Rect) -> (Rect, bool) {
+    let rt = Rect::read_lanes(&r.edges());
+    let exact = rt.x.to_bits() == r.x.to_bits()
+        && rt.y.to_bits() == r.y.to_bits()
+        && rt.w.to_bits() == r.w.to_bits()
+        && rt.h.to_bits() == r.h.to_bits();
+    if exact { (r, false) } else { (rt, true) }
+}
+
 /// True when `r` survives `Rect::edges()` -> `Rect::read_lanes()` without any ULP loss in `w`/`h`.
 #[inline]
 pub(super) fn rect_edges_roundtrip_exact(r: Rect) -> bool {
-    let rt = Rect::read_lanes(&r.edges());
-    rt.x.to_bits() == r.x.to_bits()
-        && rt.y.to_bits() == r.y.to_bits()
-        && rt.w.to_bits() == r.w.to_bits()
-        && rt.h.to_bits() == r.h.to_bits()
+    !resolve_edge_frame(r).1
 }
 
 impl Node {

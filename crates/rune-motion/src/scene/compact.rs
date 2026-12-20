@@ -75,12 +75,17 @@ impl Scene {
             if self.out.capacity() > out_target {
                 self.out.shrink_to(out_target);
             }
+            let ids_target = self.changed_ids.len().max(out_floor);
+            if self.changed_ids.capacity() > ids_target {
+                self.changed_ids.shrink_to(ids_target);
+            }
             let paint_target = self.paint_changed.len().max(out_floor);
             if self.paint_changed.capacity() > paint_target {
                 self.paint_changed.shrink_to(paint_target);
             }
         } else {
             shrink_vec(&mut self.out, out_floor);
+            shrink_vec(&mut self.changed_ids, out_floor);
             shrink_vec(&mut self.paint_changed, out_floor);
         }
         shrink_vec(&mut self.late, 16);
@@ -486,6 +491,7 @@ impl Scene {
             self.order_pos.capacity().saturating_mul(size_of::<u32>()),
             self.dirty_slots.capacity().saturating_mul(size_of::<u32>()),
             self.out.capacity().saturating_mul(size_of::<Presented>()),
+            self.changed_ids.capacity().saturating_mul(size_of::<NodeId>()),
             self.paint_changed.capacity().saturating_mul(size_of::<NodeId>()),
             self.late.capacity().saturating_mul(size_of::<Presented>()),
             self.exiting.capacity().saturating_mul(size_of::<NodeId>()),

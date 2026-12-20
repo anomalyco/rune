@@ -274,9 +274,9 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             return self.scene.changed().is_empty() && keep.moved.is_empty();
         }
         self.scene
-            .changed()
+            .changed_ids()
             .iter()
-            .all(|p| quiet_slot_owns_node(self, keep, p.node))
+            .all(|&id| quiet_slot_owns_node(self, keep, id))
             && keep
                 .moved
                 .iter()
