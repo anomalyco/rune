@@ -887,12 +887,19 @@ fn present_mixed_sparse_tail_batching_matches_eager_and_capped_bfs() {
         s.land_frame(NodeId(3), Rect::new(330.0, 10.0, 300.0, 500.0));
         s.frame_at(1.0 / 60.0);
     }
-    assert!(mix_u.is_resting(NodeId(10)) && mix_u.is_resting(NodeId(12)));
-    assert_eq!(mix_u.changed().len(), eager.changed().len());
-    for (lp, ep) in mix_u.changed().iter().zip(eager.changed()) {
+    assert!(mix_u.is_resting(NodeId(10)) && mix_u.is_resting(NodeId(12)) && mix_u.is_resting(new_id));
+    assert!(mix_u.resting.batch_queue.capacity() > 0, "expected mixed tail batch handoff");
+    // `insert_lazy_resting` skips emitting newly mounted (unpresented) nodes on their first frame,
+    // adopting them in O(1) via `mark_all_presented` (whereas `eager.insert` emits `new_id`).
+    assert!(!mix_u.changed().iter().any(|p| p.node == new_id));
+    assert!(!mix_u.paint_changed().contains(&new_id));
+    let exp_changed: Vec<&Presented> = eager.changed().iter().filter(|p| p.node != new_id).collect();
+    let exp_paint: Vec<NodeId> = eager.paint_changed().iter().copied().filter(|&id| id != new_id).collect();
+    assert_eq!((eager.changed().len(), exp_changed.len(), mix_u.changed().len()), (83, 82, 82));
+    for (lp, &ep) in mix_u.changed().iter().zip(&exp_changed) {
         assert_presented_bits_eq(lp, ep, "mixed-tail-unbounded");
     }
-    assert_eq!(mix_u.paint_changed(), eager.paint_changed());
+    assert_eq!(mix_u.paint_changed(), exp_paint.as_slice());
     // Deep grandchild under `a1` must retain `Intent::OPACITY`; grandchild under `a2` must not.
     let a1_deep = mix_u.changed().iter().find(|p| p.node == NodeId(12)).expect("a1 deep");
     assert_ne!((a1_deep.flags >> 16) & Intent::OPACITY, 0);
@@ -902,12 +909,12 @@ fn present_mixed_sparse_tail_batching_matches_eager_and_capped_bfs() {
     // Truncated (`Some(4)`) matches exact `changed_ids`, `paint_changed`, and first 4 snapshots.
     assert_eq!(mix_c.changed().len(), 4);
     assert!(mix_c.changed_snapshots_truncated());
-    for (cp, ep) in mix_c.changed().iter().zip(eager.changed().iter().take(4)) {
+    for (cp, &ep) in mix_c.changed().iter().zip(exp_changed.iter().take(4)) {
         assert_presented_bits_eq(cp, ep, "mixed-tail-cap4");
     }
-    let exp_ids: Vec<NodeId> = eager.changed().iter().map(|p| p.node).collect();
+    let exp_ids: Vec<NodeId> = exp_changed.iter().map(|p| p.node).collect();
     assert_eq!(mix_c.changed_ids(), exp_ids.as_slice());
-    assert_eq!(mix_c.paint_changed(), eager.paint_changed());
+    assert_eq!(mix_c.paint_changed(), exp_paint.as_slice());
 
     // Newly mounted child is adopted on the frame and matches eager pose (including intent).
     for &id in ids.iter().chain(core::iter::once(&new_id)) {

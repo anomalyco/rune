@@ -931,15 +931,18 @@ fn origin_stack_truncate_on_offscreen_bailout_and_fast_rect_parity() {
     use super::layout_shift::offscreen::{offscreen_edges_rect_px, offscreen_node_rect_px};
 
     let s = 1.052_083_4_f32;
-    let mut rt = Runtime::new((), |_, _| {
+    let mut rt = Runtime::new(0u8, |tick, _| {
         col().key("root").size(200.0, 200.0)
-            .child(el().key("vis").size(200.0, 260.0).shrink_by(0.0))
+            .child(el().key("vis").size(200.0, 260.0).shrink_by(0.0).fill(rgb(0.1, 0.1, 0.1 + 0.1 * f32::from(*tick))))
             .child(col().key("off").size(100.0, 40.0).shrink_by(0.0)
                 .child(col().key("ok-child").size(40.0, 10.0).child(el().key("ok-grand").size(10.0, 5.0)))
                 .child(el().key("bad-child").size(40.0, 10.0).opacity(0.5)))
     }, (200.0, 200.0), Env::new(true, s));
     rt.set_paint_keep_copies(true);
     rt.frame(0.0);
+    // Frame 1: run `keep_begin` with `k.on == true` so `k.end` is populated for `same_topo`.
+    rt.update(|tick, tx| { tx.instant(); *tick = 1; });
+    rt.frame(1.0 / 60.0);
     let (root_i, off_i, grand_i) = (key_idx(&rt, "root"), key_idx(&rt, "off"), key_idx(&rt, "ok-grand"));
     let core = rt.core_mut();
     let (root_id, off_id, grand_id) = (core.tree.node(root_i).id, core.tree.node(off_i).id, core.tree.node(grand_i).id);
