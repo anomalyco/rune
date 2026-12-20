@@ -351,7 +351,9 @@ fn type_is_runtime_sized(ty: &Type, module: &ValidatedModule) -> bool {
 
 /// Returns the set of helper function names that directly or transitively invoke `arrayLength`.
 fn collect_array_length_fns(module: &ValidatedModule) -> HashSet<String> {
-    let (mut fn_idx, mut helpers, mut visited) = (HashMap::<&str, u32>::new(), Vec::new(), Vec::new());
+    let mut fn_idx = HashMap::<&str, u32>::new();
+    let mut helpers = Vec::<&FnDecl>::new();
+    let mut visited = Vec::<bool>::new();
     let (mut queue, mut calls) = (Vec::<u32>::new(), Vec::<&str>::new());
     for f in &module.ast.functions {
         if entry_stage(&f.attrs).is_some() { continue; }
