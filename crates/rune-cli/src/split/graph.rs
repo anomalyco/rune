@@ -62,7 +62,15 @@ struct Reachable {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum OwnerSlot { Unassigned, Main, Shared, Chunk(u32) }
+pub(super) enum OwnerSlot { Unassigned, Main, Shared, Chunk(u32) }
+
+#[inline]
+pub(super) fn func_slot(num_imported_funcs: u32, slots: &[OwnerSlot], func_idx: u32) -> OwnerSlot {
+    func_idx
+        .checked_sub(num_imported_funcs)
+        .and_then(|off| slots.get(off as usize).copied())
+        .unwrap_or(OwnerSlot::Unassigned)
+}
 
 /// Builds the whole-module reachability graph and partitions functions, data, and table slots.
 pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
@@ -121,14 +129,11 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
     sort_data_canonical(module, &mut shared_data);
     chunk_data.values_mut().for_each(|v| sort_data_canonical(module, v));
 
-    let func_owner = owners_to_map(&chunk_list, module.num_imported_funcs, &func_slots);
-    let data_owner = owners_to_map(&chunk_list, 0, &data_slots);
-
     let export_maps = plan_cross_module_exports(
         module,
         &split_func_set,
         &wbg,
-        &func_owner,
+        &func_slots,
         &shared_funcs,
         &chunk_funcs,
     )?;
@@ -141,19 +146,34 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
         &wbg,
         &existing_slots,
         &all_table_slots,
-        &func_owner,
+        &func_slots,
         &dispatch_slots,
         table_type,
     )?;
 
+    let shared_indirect_types = if shared_funcs.is_empty() {
+        DenseBitSet::new()
+    } else {
+        let mut types = DenseBitSet::with_capacity_bits(module.types.len());
+        for &target_fn in existing_slots.values() {
+            if func_slot(module.num_imported_funcs, &func_slots, target_fn) == OwnerSlot::Shared
+                && let Ok(ty_idx) = module.func_type_index(target_fn)
+            {
+                check_dense_index(ty_idx, module.types.len(), "function type")?;
+                types.insert(ty_idx);
+            }
+        }
+        types
+    };
     let empty_shared = BTreeMap::new();
     let shared_ctx = ChunkBuildCtx {
         module,
         wbg: &wbg,
         existing_slots: &existing_slots,
+        shared_indirect_types: &shared_indirect_types,
         all_table_slots: &all_table_slots,
-        func_owner: &func_owner,
-        data_owner: &data_owner,
+        func_slots: &func_slots,
+        data_slots: &data_slots,
         dispatch_slots: &dispatch_slots,
         main_func_exports: &export_maps.main_func_names,
         main_global_exports: &export_maps.main_global_names,
@@ -165,7 +185,7 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
             build_chunk_plan(
                 &shared_ctx,
                 SHARED_CHUNK_NAME,
-                Owner::Shared,
+                OwnerSlot::Shared,
                 &shared_funcs,
                 &shared_data,
                 export_maps.shared_exports,
@@ -179,7 +199,7 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
         ..shared_ctx
     };
     let mut chunks = Vec::new();
-    for (logical, entries) in &logical_entries {
+    for (chunk_idx, (logical, entries)) in logical_entries.iter().enumerate() {
         let mut exports: Vec<PlannedExport> = entries
             .iter()
             .map(|f| PlannedExport {
@@ -194,7 +214,7 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
         chunks.push(build_chunk_plan(
             &chunk_ctx,
             logical,
-            Owner::Chunk(logical.clone()),
+            OwnerSlot::Chunk(chunk_idx as u32),
             funcs,
             segs,
             exports,
@@ -624,22 +644,6 @@ fn group_by_owner(chunks: &[(&str, &Reachable)], base_idx: u32, slots: &[OwnerSl
         .map(|(&(name, _), items)| (name.to_string(), items))
         .collect();
     (main_v, shared_v, chunk_v)
-}
-
-fn owners_to_map(chunks: &[(&str, &Reachable)], base_idx: u32, slots: &[OwnerSlot]) -> BTreeMap<u32, Owner> {
-    slots
-        .iter()
-        .enumerate()
-        .filter_map(|(off, &slot)| {
-            let owner = match slot {
-                OwnerSlot::Unassigned => return None,
-                OwnerSlot::Main => Owner::Main,
-                OwnerSlot::Shared => Owner::Shared,
-                OwnerSlot::Chunk(c) => Owner::Chunk(chunks[c as usize].0.to_string()),
-            };
-            Some((base_idx + off as u32, owner))
-        })
-        .collect()
 }
 
 fn traverse_reachable(

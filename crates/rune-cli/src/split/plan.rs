@@ -11,7 +11,7 @@ use crate::split::abi::{
     MAIN_IMPORT_MODULE, MAIN_MODULE_NAME, SHARED_CHUNK_NAME, SHARED_IMPORT_MODULE,
 };
 use crate::split::dense::{DenseBitSet, DenseMap, check_dense_index};
-use crate::split::graph::{Owner, WbindgenDescriptors};
+use crate::split::graph::{Owner, OwnerSlot, WbindgenDescriptors, func_slot};
 use crate::split::reloc::{LinkingSymbol, ParsedDataKind, ParsedModule, ParsedTable};
 
 const SPLIT_GUARD_PREFIX: &str = "__rune_split_guard_";
@@ -101,13 +101,14 @@ pub(crate) struct ExportMaps {
     pub shared_func_names: BTreeMap<u32, String>,
 }
 
-pub(crate) struct ChunkBuildCtx<'a> {
+pub(super) struct ChunkBuildCtx<'a> {
     pub module: &'a ParsedModule,
     pub wbg: &'a WbindgenDescriptors,
     pub existing_slots: &'a BTreeMap<u32, u32>,
+    pub shared_indirect_types: &'a DenseBitSet,
     pub all_table_slots: &'a Arc<DenseMap>,
-    pub func_owner: &'a BTreeMap<u32, Owner>,
-    pub data_owner: &'a BTreeMap<u32, Owner>,
+    pub func_slots: &'a [OwnerSlot],
+    pub data_slots: &'a [OwnerSlot],
     pub dispatch_slots: &'a DenseMap,
     pub main_func_exports: &'a BTreeMap<u32, String>,
     pub main_global_exports: &'a BTreeMap<u32, String>,
@@ -115,11 +116,11 @@ pub(crate) struct ChunkBuildCtx<'a> {
     pub table_type: TableType,
 }
 
-pub(crate) fn plan_cross_module_exports(
+pub(super) fn plan_cross_module_exports(
     module: &ParsedModule,
     split_func_set: &DenseBitSet,
     wbg: &WbindgenDescriptors,
-    func_owner: &BTreeMap<u32, Owner>,
+    func_slots: &[OwnerSlot],
     shared_funcs: &[u32],
     chunk_funcs: &BTreeMap<String, Vec<u32>>,
 ) -> Result<ExportMaps, CliError> {
@@ -129,6 +130,7 @@ pub(crate) fn plan_cross_module_exports(
     for &f in shared_funcs.iter().chain(chunk_funcs.values().flat_map(|v| v.iter())) {
         if let Some(off) = module.defined_func_offset(f) {
             let body = &module.bodies[off];
+            let caller_slot = func_slot(module.num_imported_funcs, func_slots, f);
             for &callee in module.edges.direct_funcs(&body.direct_funcs) {
                 if callee < module.num_imported_funcs {
                     if wbg.marker_imports.contains(callee) {
@@ -140,9 +142,9 @@ pub(crate) fn plan_cross_module_exports(
                     }
                     main_needed_hosts.insert(callee);
                 } else if !wbg.pure_describe_funcs.contains(callee) {
-                    match func_owner.get(&callee) {
-                        Some(Owner::Main) => { main_needed_funcs.insert(callee); }
-                        Some(Owner::Shared) if func_owner.get(&f) != Some(&Owner::Shared) => {
+                    match func_slot(module.num_imported_funcs, func_slots, callee) {
+                        OwnerSlot::Main => { main_needed_funcs.insert(callee); }
+                        OwnerSlot::Shared if caller_slot != OwnerSlot::Shared => {
                             shared_needed_funcs.insert(callee);
                         }
                         _ => {}
@@ -257,7 +259,7 @@ pub(crate) fn plan_cross_module_exports(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_main_plan(
+pub(super) fn build_main_plan(
     module: &ParsedModule,
     main_funcs: &[u32],
     main_data: &[u32],
@@ -266,7 +268,7 @@ pub(crate) fn build_main_plan(
     wbg: &WbindgenDescriptors,
     existing_slots: &BTreeMap<u32, u32>,
     all_table_slots: &Arc<DenseMap>,
-    func_owner: &BTreeMap<u32, Owner>,
+    func_slots: &[OwnerSlot],
     dispatch_slots: &DenseMap,
     table_type: TableType,
 ) -> Result<ModulePlan, CliError> {
@@ -335,7 +337,7 @@ pub(crate) fn build_main_plan(
         if wbg.is_compile_time_descriptor(func_idx) || wbg.marker_imports.contains(func_idx) {
             continue;
         }
-        if func_owner.get(&func_idx) == Some(&Owner::Main) || func_idx < module.num_imported_funcs {
+        if func_idx < module.num_imported_funcs || func_slot(module.num_imported_funcs, func_slots, func_idx) == OwnerSlot::Main {
             if func_idx < module.num_imported_funcs {
                 host_funcs.insert(func_idx);
             }
@@ -386,7 +388,7 @@ pub(crate) fn build_main_plan(
         trampolines: trampolines.into_iter().collect(),
         export_wrappers,
         exports,
-        start_func: module.start_func.filter(|f| func_owner.get(f) == Some(&Owner::Main)),
+        start_func: module.start_func.filter(|&f| func_slot(module.num_imported_funcs, func_slots, f) == OwnerSlot::Main),
         active_elements,
         data_segments: main_data.to_vec(),
         manifest_imports: manifest_imports.into_iter().collect(),
@@ -395,16 +397,21 @@ pub(crate) fn build_main_plan(
     })
 }
 
-pub(crate) fn build_chunk_plan(
+pub(super) fn build_chunk_plan(
     ctx: &ChunkBuildCtx<'_>,
     name: &str,
-    owner: Owner,
+    owner_slot: OwnerSlot,
     owned_funcs: &[u32],
     owned_data: &[u32],
     exports: Vec<PlannedExport>,
     split_point_symbols: Vec<String>,
 ) -> Result<ModulePlan, CliError> {
-    let module = ctx.module;
+    let owner = match owner_slot {
+        OwnerSlot::Shared => Owner::Shared,
+        OwnerSlot::Chunk(_) => Owner::Chunk(name.into()),
+        _ => return Err(error_fmt(format_args!("invalid chunk owner for `{name}`"))),
+    };
+    let (module, imported) = (ctx.module, ctx.module.num_imported_funcs);
     let (mut main_funcs, mut shared_funcs) = (DenseBitSet::new(), DenseBitSet::new());
     let (mut trampolines, mut needed_globals) = (BTreeSet::new(), DenseBitSet::new());
     let mut needs_memory = owned_data
@@ -423,33 +430,29 @@ pub(crate) fn build_chunk_plan(
                 if ctx.wbg.pure_describe_funcs.contains(callee) {
                     continue;
                 }
-                if callee < module.num_imported_funcs {
+                if callee < imported {
                     // Route host imports through `main` exports (`_h*` / `__rune_host_<idx>`).
                     main_funcs.insert(callee);
-                } else if ctx.func_owner.get(&callee) == Some(&owner) {
-                } else if ctx.func_owner.get(&callee) == Some(&Owner::Main) {
-                    main_funcs.insert(callee);
-                } else if ctx.func_owner.get(&callee) == Some(&Owner::Shared) {
-                    shared_funcs.insert(callee);
-                } else if let Some(slot) = ctx.dispatch_slots.get(callee) {
-                    trampolines.insert((callee, slot));
-                    needs_table = true;
+                } else {
+                    match func_slot(imported, ctx.func_slots, callee) {
+                        s if s == owner_slot => {}
+                        OwnerSlot::Main => { main_funcs.insert(callee); }
+                        OwnerSlot::Shared => { shared_funcs.insert(callee); }
+                        _ => {
+                            if let Some(slot) = ctx.dispatch_slots.get(callee) {
+                                trampolines.insert((callee, slot));
+                                needs_table = true;
+                            }
+                        }
+                    }
                 }
             }
-            if owner != Owner::Shared {
-                for &d in module.edges.used_data(&body.used_data) {
-                    if ctx.data_owner.get(&d) == Some(&Owner::Shared) {
-                        refs_shared_symbol = true;
-                    }
-                }
-                for &ty_idx in module.edges.indirect_call_types(&body.indirect_call_types) {
-                    if ctx.existing_slots.values().any(|&target_fn| {
-                        ctx.func_owner.get(&target_fn) == Some(&Owner::Shared)
-                            && module.func_type_index(target_fn).ok() == Some(ty_idx)
-                    }) {
-                        refs_shared_symbol = true;
-                    }
-                }
+            if owner_slot != OwnerSlot::Shared && !refs_shared_symbol {
+                refs_shared_symbol = module.edges.used_data(&body.used_data).iter()
+                    .any(|&d| ctx.data_slots.get(d as usize) == Some(&OwnerSlot::Shared))
+                    || module.edges.indirect_call_types(&body.indirect_call_types).iter()
+                        .any(|&ty_idx| ctx.shared_indirect_types.contains(ty_idx));
+                if refs_shared_symbol { continue; }
                 for reloc in &body.relocs {
                     if !matches!(
                         reloc.entry.ty,
@@ -459,12 +462,12 @@ pub(crate) fn build_chunk_plan(
                     ) {
                         match module.linking.symbols.get(reloc.entry.index as usize) {
                             Some(LinkingSymbol::Data { symbol: Some(def), .. })
-                                if ctx.data_owner.get(&def.index) == Some(&Owner::Shared) =>
+                                if ctx.data_slots.get(def.index as usize) == Some(&OwnerSlot::Shared) =>
                             {
                                 refs_shared_symbol = true;
                             }
                             Some(LinkingSymbol::Func { index, .. })
-                                if ctx.func_owner.get(index) == Some(&Owner::Shared) =>
+                                if func_slot(imported, ctx.func_slots, *index) == OwnerSlot::Shared =>
                             {
                                 refs_shared_symbol = true;
                             }
@@ -475,17 +478,17 @@ pub(crate) fn build_chunk_plan(
             }
         }
     }
-    if owner != Owner::Shared {
+    if owner_slot != OwnerSlot::Shared && !refs_shared_symbol {
         for &d in owned_data {
             for reloc in &module.data_segments[d as usize].relocs {
                 match module.linking.symbols.get(reloc.entry.index as usize) {
                     Some(LinkingSymbol::Data { symbol: Some(def), .. })
-                        if ctx.data_owner.get(&def.index) == Some(&Owner::Shared) =>
+                        if ctx.data_slots.get(def.index as usize) == Some(&OwnerSlot::Shared) =>
                     {
                         refs_shared_symbol = true;
                     }
                     Some(LinkingSymbol::Func { index, .. })
-                        if ctx.func_owner.get(index) == Some(&Owner::Shared) =>
+                        if func_slot(imported, ctx.func_slots, *index) == OwnerSlot::Shared =>
                     {
                         refs_shared_symbol = true;
                     }
@@ -500,12 +503,12 @@ pub(crate) fn build_chunk_plan(
         if ctx.wbg.is_compile_time_descriptor(func_idx) {
             continue;
         }
-        if ctx.func_owner.get(&func_idx) == Some(&owner) {
+        if func_slot(imported, ctx.func_slots, func_idx) == owner_slot {
             active_map.insert(slot, func_idx);
         }
     }
     for (func_idx, slot) in ctx.dispatch_slots.iter() {
-        if ctx.func_owner.get(&func_idx) == Some(&owner) {
+        if func_slot(imported, ctx.func_slots, func_idx) == owner_slot {
             active_map.insert(slot, func_idx);
         }
     }
