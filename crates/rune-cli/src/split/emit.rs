@@ -547,14 +547,15 @@ fn rewrite_body_ops(
     let remapped_deferred = &mut scratch.remapped_deferred;
 
     let locals_len = ops_range.start - body_start_in_file;
-    if let Some(d) = deferred.first()
-        && d.offset < locals_len
-    {
-        return Err(error_fmt(format_args!(
-            "deferred FunctionOffset relocation at body offset {} falls inside locals header (length {locals_len})",
-            d.offset
-        )));
+    for d in deferred {
+        if d.offset < locals_len {
+            return Err(error_fmt(format_args!(
+                "deferred FunctionOffset relocation at body offset {} falls inside locals header (length {locals_len})",
+                d.offset
+            )));
+        }
     }
+    let deferred_sorted = deferred.is_sorted_by_key(|d| d.offset);
     remapped_deferred.clear();
     remapped_deferred.reserve(deferred.len());
 
@@ -579,6 +580,7 @@ fn rewrite_body_ops(
         if !deferred.is_empty() {
             remap_deferred_in_op(
                 deferred,
+                deferred_sorted,
                 &mut def_cur,
                 rel_start..rel_end,
                 out_pos,

@@ -44,9 +44,10 @@ pub(super) struct BodyEmitScratch {
 }
 
 /// Copies `raw_body` into `scratch.patched_body`, patches all `reloc.CODE` entries in place,
-/// and populates `scratch.patched_ranges` and `scratch.deferred` sorted ascending by start offset.
+/// sorts `scratch.patched_ranges` ascending by start offset when unsorted, and populates
+/// `scratch.deferred` in original relocation order.
 ///
-/// Clears scratch outputs on entry while keeping their existing heap capacities across bodies.
+/// Clears all `BodyEmitScratch` buffers on entry while keeping their existing heap capacities.
 pub(super) fn patch_code_relocs_into(
     module: &ParsedModule,
     raw_body: &[u8],
@@ -59,6 +60,8 @@ pub(super) fn patch_code_relocs_into(
     scratch.patched_ranges.clear();
     scratch.patched_ranges.reserve(relocs.len());
     scratch.deferred.clear();
+    scratch.final_body.clear();
+    scratch.remapped_deferred.clear();
     patch_code_relocs_slices(
         module,
         relocs,
@@ -69,9 +72,6 @@ pub(super) fn patch_code_relocs_into(
     )?;
     if !scratch.patched_ranges.is_sorted_by_key(|r| r.start) {
         scratch.patched_ranges.sort_unstable_by_key(|r| (r.start, r.end));
-    }
-    if !scratch.deferred.is_sorted_by_key(|d| d.offset) {
-        scratch.deferred.sort_by_key(|d| d.offset);
     }
     Ok(())
 }
@@ -98,15 +98,28 @@ pub(super) fn has_overlapping_range(
     false
 }
 
-/// Appends remapped `FunctionOffset*` patches from `deferred` (sorted ascending by `offset`)
-/// that lie completely inside `rel_range`, advancing `cur` past entries before `rel_range.start`.
+/// Appends remapped `FunctionOffset*` patches from `deferred` that lie completely inside
+/// `rel_range`, using `cur` when `sorted` is true and scanning linearly in original order
+/// otherwise so overlapping unsorted patches keep their sequential write order.
 pub(super) fn remap_deferred_in_op(
     deferred: &[DeferredFuncOffsetPatch],
+    sorted: bool,
     cur: &mut usize,
     rel_range: Range<usize>,
     out_pos: usize,
     remapped: &mut Vec<DeferredFuncOffsetPatch>,
 ) -> Result<(), CliError> {
+    if !sorted {
+        for &d in deferred {
+            let width = if d.is_64 { 8usize } else { 4usize };
+            if rel_range.start <= d.offset
+                && d.offset.checked_add(width).is_some_and(|e| e <= rel_range.end)
+            {
+                push_remapped_deferred(d, rel_range.start, out_pos, remapped)?;
+            }
+        }
+        return Ok(());
+    }
     while *cur < deferred.len() && deferred[*cur].offset < rel_range.start {
         *cur += 1;
     }
@@ -115,15 +128,25 @@ pub(super) fn remap_deferred_in_op(
         let d = deferred[j];
         let width = if d.is_64 { 8usize } else { 4usize };
         if d.offset.checked_add(width).is_some_and(|e| e <= rel_range.end) {
-            let offset = out_pos.checked_add(d.offset - rel_range.start).ok_or_else(|| {
-                error_fmt(format_args!(
-                    "remapped deferred FunctionOffset offset overflows usize at {out_pos}"
-                ))
-            })?;
-            remapped.push(DeferredFuncOffsetPatch { offset, ..d });
+            push_remapped_deferred(d, rel_range.start, out_pos, remapped)?;
         }
         j += 1;
     }
+    Ok(())
+}
+
+fn push_remapped_deferred(
+    d: DeferredFuncOffsetPatch,
+    rel_start: usize,
+    out_pos: usize,
+    remapped: &mut Vec<DeferredFuncOffsetPatch>,
+) -> Result<(), CliError> {
+    let offset = out_pos.checked_add(d.offset - rel_start).ok_or_else(|| {
+        error_fmt(format_args!(
+            "remapped deferred FunctionOffset offset overflows usize at {out_pos}"
+        ))
+    })?;
+    remapped.push(DeferredFuncOffsetPatch { offset, ..d });
     Ok(())
 }
 

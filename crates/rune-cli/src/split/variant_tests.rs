@@ -491,6 +491,15 @@ fn patch_relocs_and_deferred_offsets_reject_overflow_and_oob() {
 }
 
 fn build_deferred_func_offset_wasm(reloc_off: usize) -> Vec<u8> {
+    // 5-byte locals header followed by `nop; nop; nop; i32.const 0; end`.
+    let body = [0x02, 0x01, 0x7F, 0x01, 0x7E, 0x01, 0x01, 0x01, 0x41, 0x00, 0x0B];
+    build_deferred_func_offset_wasm_with(&body, &[(8, reloc_off, 0, Some(0))])
+}
+
+fn build_deferred_func_offset_wasm_with(
+    body: &[u8],
+    local_relocs: &[(u8, usize, u32, Option<i32>)],
+) -> Vec<u8> {
     let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
     let mut section_ord = 0u32;
 
@@ -518,9 +527,7 @@ fn build_deferred_func_offset_wasm(reloc_off: usize) -> Vec<u8> {
     let mut sec_code = Vec::new();
     let mut code_relocs = Vec::new();
     write_uleb128_u32(2, &mut sec_code);
-    // 5-byte locals header followed by `nop; nop; nop; i32.const 0; end`.
-    let body = [0x02, 0x01, 0x7F, 0x01, 0x7E, 0x01, 0x01, 0x01, 0x41, 0x00, 0x0B];
-    push_body(&mut sec_code, &mut code_relocs, &body, &[(8, reloc_off, 0, Some(0))]);
+    push_body(&mut sec_code, &mut code_relocs, body, local_relocs);
     push_body(&mut sec_code, &mut code_relocs, &[0x00, 0x41, 0x01, 0x0B], &[]);
     write_section(10, &sec_code, &mut wasm);
 
@@ -556,6 +563,33 @@ fn emit_rejects_func_offset_in_locals_header_or_straddling_ops() {
         "unexpected: {}",
         straddle_err.message
     );
+}
+
+#[test]
+fn overlapping_unsorted_deferred_patches_keep_write_order() {
+    // `f64.const 0.0` (opcode at 1, 8-byte payload at 2..10); `drop`; `i32.const 0`; `end`.
+    let body = [0x00, 0x44, 0, 0, 0, 0, 0, 0, 0, 0, 0x1A, 0x41, 0x00, 0x0B];
+    let (addend_hi, addend_lo) = (0x1122_3300i32, 0x5566_7700i32);
+    // Reverse order: offset 4 (4..8) first, then offset 2 (2..6) overwrites bytes 4..6.
+    let wasm = build_deferred_func_offset_wasm_with(
+        &body,
+        &[(8, 4, 0, Some(addend_hi)), (8, 2, 0, Some(addend_lo))],
+    );
+    let out = split_wasm_bytes(&wasm, false).unwrap();
+    let parsed = parse_wasm_module(&out.files["main.wasm"]).unwrap();
+    let emitted = &parsed.raw[parsed.bodies[0].body_range.clone()];
+    // Code section starts with 1-byte func count (`1`) + 1-byte body length (`14`), so base = 2.
+    let mut expected = [0u8; 8];
+    expected[2..6].copy_from_slice(&(addend_hi as u32 + 2).to_le_bytes());
+    expected[0..4].copy_from_slice(&(addend_lo as u32 + 2).to_le_bytes());
+    assert_eq!(&emitted[2..10], &expected);
+
+    let unsorted_locals = build_deferred_func_offset_wasm_with(
+        &body,
+        &[(8, 4, 0, Some(0)), (8, 0, 0, Some(0))],
+    );
+    let err = split_wasm_bytes(&unsorted_locals, false).unwrap_err();
+    assert!(err.message.contains("locals header"), "unexpected: {}", err.message);
 }
 
 #[test]
