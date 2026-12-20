@@ -85,6 +85,21 @@ die() {
   exit 1
 }
 
+reject_crlf() {
+  case "$1" in
+    *$'\n'*|*$'\r'*) die "$2 must not contain CR or LF characters" ;;
+  esac
+}
+
+resolve_dir() {
+  local out nl=$'\n'
+  out="$(CDPATH= cd "$1" && pwd && printf x)"
+  out="${out%x}"
+  out="${out%"$nl"}"
+  reject_crlf "$out" "crate path"
+  printf '%s' "$out"
+}
+
 xml_escape() {
   printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' -e "s/'/\&apos;/g"
 }
@@ -299,6 +314,7 @@ while [ "$#" -gt 0 ]; do
       shift
       [ "$#" -gt 0 ] || die "--manifest-path requires a value"
       [ -n "$1" ] || die "--manifest-path must not be empty"
+      reject_crlf "$1" "--manifest-path"
       MANIFEST_PATH="$1"
       MANIFEST_PATH_SET=1
       ;;
@@ -425,10 +441,11 @@ while [ "$#" -gt 0 ]; do
       die "unknown option: $1 (pass --help for usage)"
       ;;
     *)
+      reject_crlf "$1" "positional path"
       if [ -d "$1" ] && [ -f "$1/Cargo.toml" ]; then
-        CRATE_DIR="$(cd "$1" && pwd)"
+        CRATE_DIR="$(resolve_dir "$1")"
       elif [ -d "$ROOT/$1" ] && [ -f "$ROOT/$1/Cargo.toml" ]; then
-        CRATE_DIR="$(cd "$ROOT/$1" && pwd)"
+        CRATE_DIR="$(resolve_dir "$ROOT/$1")"
       else
         PKG="$1"
         PKG_SET=1
@@ -471,18 +488,17 @@ fi
 CARGO_BIN="${CARGO:-cargo}"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 
+reject_crlf "$CRATE_DIR" "crate path"
 if [ -n "$CRATE_DIR" ] && [ "$MANIFEST_PATH_SET" -eq 0 ]; then
   MANIFEST_PATH="$CRATE_DIR/Cargo.toml"
 fi
+reject_crlf "$MANIFEST_PATH" "--manifest-path"
 
 if [ "$PKG_SET" -eq 0 ] && [ "$MANIFEST_PATH_SET" -eq 0 ] && [ -z "$CRATE_DIR" ] && [ -n "$PREBUILT_BIN" ] && { [ "$APP_VERSION_SET" -eq 1 ] || [ -n "$CUSTOM_INFO_PLIST" ]; }; then
   PKG="ios-hello"
   CRATE_DIR="$ROOT/examples/ios-hello"
   [ -n "$APP_VERSION" ] || APP_VERSION="0.1.0"
 else
-  if [ "$PKG_SET" -eq 0 ] && [ "$MANIFEST_PATH_SET" -eq 0 ] && [ -z "$CRATE_DIR" ]; then
-    PKG="ios-hello"
-  fi
   META_OUT="$(resolve_app_cargo_metadata)"
   {
     IFS= read -r PKG

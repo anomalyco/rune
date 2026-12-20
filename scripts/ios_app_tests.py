@@ -697,5 +697,133 @@ class IosAppTests(unittest.TestCase):
             self.assertEqual(read_plist(app_dir2)["CFBundleShortVersionString"], "1.9.0")
 
 
+    def test_rejects_crlf_in_positional_and_manifest_paths(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rune-ios-app-") as tmp:
+            root = Path(tmp)
+            sibling = root / "app"
+            sibling_manifest = write_crate(sibling, "app", "1.0.0")
+            binary = make_prebuilt(root)
+            out = root / "out"
+
+            newline_dir = root / "app\n"
+            created_newline_dir = False
+            try:
+                write_crate(newline_dir, "evil", "9.9.9")
+                created_newline_dir = True
+            except OSError:
+                pass
+
+            cases: list[tuple[str, list[str], Path]] = [
+                ("pos-cr", ["app\r"], root),
+                ("manifest-lf", ["--manifest-path", f"{sibling_manifest}\n"], root),
+                ("manifest-cr", ["--manifest-path", f"{sibling_manifest}\r"], root),
+            ]
+            if created_newline_dir:
+                cases.extend([
+                    ("pos-abs-lf", [str(newline_dir)], root),
+                    ("pos-rel-lf", ["app\n"], root),
+                    ("pos-dot-in-lf-cwd", ["."], newline_dir),
+                ])
+
+            for label, extra_args, cwd in cases:
+                with self.subTest(label=label):
+                    proc, calls = run_ios_app(
+                        root,
+                        *extra_args,
+                        "--binary",
+                        str(binary),
+                        "--no-sign",
+                        "--out",
+                        str(out),
+                        cwd=cwd,
+                        extra_env={"CARGO": "/nonexistent/cargo"},
+                    )
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    self.assertIn("CR or LF", proc.stderr)
+                    self.assertEqual(calls, [])
+                    self.assertFalse(out.exists())
+
+            if not created_newline_dir:
+                self.skipTest("filesystem does not allow newline characters in directory names")
+
+    def test_implicit_root_selection_priority(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rune-ios-app-") as tmp:
+            root = Path(tmp)
+            binary = make_prebuilt(root)
+
+            def install_script(repo_dir: Path) -> Path:
+                script = repo_dir / "scripts" / "ios-app"
+                script.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(IOS_APP, script)
+                script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                return script
+
+            # 1. Single-package root manifest (no ios-hello) selects that package.
+            r1 = root / "single-root"
+            s1 = install_script(r1)
+            m1 = write_crate(r1, "solo-app", "3.2.1")
+            meta1 = make_metadata([pkg_entry("solo-app", "3.2.1", m1)], r1 / "target")
+            out1 = root / "out1"
+            p1, _ = run_ios_app(
+                root, "--binary", str(binary), "--no-sign", "--out", str(out1),
+                script=s1, metadata_map={m1: meta1},
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            pl1 = read_plist(out1 / "solo-app.app")
+            self.assertEqual(pl1["CFBundleShortVersionString"], "3.2.1")
+            self.assertEqual(pl1["CFBundleIdentifier"], "dev.rune.solo-app")
+
+            # 2. Single workspace_default_members entry wins over ios-hello fallback.
+            r2 = root / "single-default"
+            s2 = install_script(r2)
+            m2 = r2 / "Cargo.toml"
+            write_text(
+                m2,
+                '[workspace]\nresolver = "2"\n'
+                'members = ["examples/ios-hello", "examples/primary"]\n'
+                'default-members = ["examples/primary"]\n',
+            )
+            mh2 = write_crate(r2 / "examples" / "ios-hello", "ios-hello", "0.0.1", standalone=False)
+            mp2 = write_crate(r2 / "examples" / "primary", "primary", "4.4.4", standalone=False)
+            ph2, pp2 = pkg_entry("ios-hello", "0.0.1", mh2), pkg_entry("primary", "4.4.4", mp2)
+            meta2 = make_metadata([ph2, pp2], r2 / "target", default_members=[str(pp2["id"])])
+            out2 = root / "out2"
+            p2, _ = run_ios_app(
+                root, "--binary", str(binary), "--no-sign", "--out", str(out2),
+                script=s2, metadata_map={m2: meta2},
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            pl2 = read_plist(out2 / "primary.app")
+            self.assertEqual(pl2["CFBundleShortVersionString"], "4.4.4")
+            self.assertEqual(pl2["CFBundleIdentifier"], "dev.rune.primary")
+
+            # 3. Multiple default-members excluding ios-hello still falls back to ios-hello.
+            r3 = root / "multi-default"
+            s3 = install_script(r3)
+            m3 = r3 / "Cargo.toml"
+            write_text(
+                m3,
+                '[workspace]\nresolver = "2"\n'
+                'members = ["examples/a", "examples/b", "examples/ios-hello"]\n'
+                'default-members = ["examples/a", "examples/b"]\n',
+            )
+            ma3 = write_crate(r3 / "examples" / "a", "a", "1.0.0", standalone=False)
+            mb3 = write_crate(r3 / "examples" / "b", "b", "2.0.0", standalone=False)
+            mh3 = write_crate(r3 / "examples" / "ios-hello", "ios-hello", "0.0.1", standalone=False)
+            pa3 = pkg_entry("a", "1.0.0", ma3)
+            pb3 = pkg_entry("b", "2.0.0", mb3)
+            ph3 = pkg_entry("ios-hello", "0.0.1", mh3)
+            meta3 = make_metadata([pa3, pb3, ph3], r3 / "target", default_members=[str(pa3["id"]), str(pb3["id"])])
+            out3 = root / "out3"
+            p3, _ = run_ios_app(
+                root, "--binary", str(binary), "--no-sign", "--out", str(out3),
+                script=s3, metadata_map={m3: meta3},
+            )
+            self.assertEqual(p3.returncode, 0, p3.stderr)
+            pl3 = read_plist(out3 / "ios-hello.app")
+            self.assertEqual(pl3["CFBundleShortVersionString"], "0.0.1")
+            self.assertEqual(pl3["CFBundleIdentifier"], "dev.rune.ios-hello")
+
+
 if __name__ == "__main__":
     unittest.main()
