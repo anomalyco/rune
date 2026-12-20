@@ -446,17 +446,15 @@ fn compute_layout_inner(
                 && !node_secure && !nodes[i].has_unmasked_secret() && !spec.redacted
                 && live_ph.is_none() && spec.cold.live.is_none() && !clamped_wrap
                 && !spec.truncate && !spec.truncate_fade && spec.max_lines == 0
-                && spec.spans.is_empty() && !spec.cold.text_columns.is_active()
+                && (spec.spans.is_empty() || spec.spans.proof().is_paint_only()) && !spec.cold.text_columns.is_active()
                 && spec.cold.trailing_last_line.is_none()
                 && CoreStyle::aspect_ratio(style).is_none() && !text.has_measurer();
             if width_only_min {
                 let h = known.height.unwrap_or(0.0);
-                if let Some(&(ep, cw)) = min_content_width_cache.get(&i) && ep == epoch_before {
-                    return Size { width: cw, height: h };
-                }
-                let input = spec.as_text_input_with(nodes[i].input.as_deref(), scale);
-                let mw = text.try_measure_min_content_width_only(&input, scale, prev_def_width);
-                if let Some(min_w_px) = mw {
+                if let Some(&(ep, cw)) = min_content_width_cache.get(&i) && ep == epoch_before { return Size { width: cw, height: h }; }
+                let mut input = spec.as_text_input_with(nodes[i].input.as_deref(), scale);
+                input.spans = &[];
+                if let Some(min_w_px) = text.try_measure_min_content_width_only(&input, scale, prev_def_width) {
                     let lw = text_width(min_w_px) / scale;
                     min_content_width_cache.insert(i, (text.text_epoch(), lw));
                     return Size { width: lw, height: h };
@@ -796,5 +794,134 @@ fn picture_size(known: Size<Option<f32>>, avail: Size<AvailableSpace>, ratio: f3
         h + 2.0 * placeholder_vgap(spec, scale)
     } else {
         h
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::text::{CertifiedSpans, FontConfig, TextSystem, text_width};
+    use crate::{Color, Cx, El, Env, GridTrack, Runtime, SharedSpans, Span, TextStyle, el, text};
+
+    const INTER: &[u8] = include_bytes!("../../../../../rune/assets/Inter-Regular.ttf");
+    const INTER_SEMI: &[u8] = include_bytes!("../../../../../rune/assets/Inter-SemiBold.ttf");
+
+    struct Case {
+        sample: String,
+        spans: CertifiedSpans,
+        overlapping: bool,
+        wide: bool,
+    }
+
+    fn make_ts() -> TextSystem {
+        TextSystem::with_config(
+            FontConfig::new()
+                .families("Inter", "Inter")
+                .system_fonts(false)
+                .fonts(&[INTER, INTER_SEMI]),
+        )
+    }
+
+    fn view(s: &Case, _: &mut Cx<Case>) -> El {
+        let mut cell = text(s.sample.as_str())
+            .key("cell")
+            .font(TextStyle::new(10.0, 400.0))
+            .wrap()
+            .wrap_greedy();
+        if s.overlapping {
+            cell.text.as_deref_mut().unwrap().spans = SharedSpans::from_certified(s.spans.clone());
+        } else {
+            cell = cell.spans_certified(s.spans.clone());
+        }
+        if s.wide {
+            el().w(4000.0)
+                .grid_columns(&[
+                    GridTrack::minmax(GridTrack::min_content(), GridTrack::fr(1.0)),
+                    GridTrack::fixed(40.0),
+                ])
+                .child(cell)
+                .child(el().h(20.0))
+        } else {
+            el().w(600.0)
+                .grid_columns(&[GridTrack::min_content(), GridTrack::fr(1.0)])
+                .child(cell)
+                .child(el().h(20.0))
+        }
+    }
+
+    fn measure_cell(sample: &str, spans: &CertifiedSpans, overlapping: bool, wide: bool) -> (f32, u32, u32) {
+        let mut rt = Runtime::with_text(
+            Case {
+                sample: sample.to_owned(),
+                spans: spans.clone(),
+                overlapping,
+                wide,
+            },
+            view,
+            if wide { (4000.0, 200.0) } else { (600.0, 200.0) },
+            Env::new(true, 1.0),
+            make_ts(),
+        );
+        rt.frame(0.0);
+        let width = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("cell"))
+            .expect("cell element")
+            .rect[2];
+        (width, rt.core().text.shaped, rt.core().text.rebroken)
+    }
+
+    #[test]
+    fn paint_only_spans_use_width_only_min_content_and_match_width_zero_break() {
+        let sample = format!("{}end", "alpha beta figure gamma delta epsilon zeta ".repeat(7));
+        assert!(sample.len() >= 256);
+        let style = TextStyle::new(10.0, 400.0);
+
+        // Disjoint color-only spans, including a boundary splitting the `fi` ligature in `figure`.
+        let disjoint_raw = vec![
+            Span::new(0, 5).color(Color::WHITE),
+            Span::new(11, 12).color(Color::BLACK),
+            Span::new(12, 17).color(Color::WHITE),
+        ];
+        let disjoint = CertifiedSpans::from_spans(disjoint_raw.clone());
+        assert!(disjoint.is_paint_only_and_disjoint());
+
+        // Overlapping color-only spans (paint-only, not sorted-disjoint).
+        let overlap_raw = vec![
+            Span::new(0, 12).color(Color::WHITE),
+            Span::new(6, 18).color(Color::BLACK),
+        ];
+        let overlap = CertifiedSpans::from_spans(overlap_raw.clone());
+        assert!(overlap.is_paint_only() && !overlap.is_sorted_disjoint());
+
+        let mut ref_ts = make_ts();
+        let ref_plain = ref_ts.layout_rich(&sample, &[], style, 1.0, Some(0.0));
+        let expected_w = text_width(ref_plain.width());
+        let mut ref_span_ts = make_ts();
+        let ref_disjoint = ref_span_ts.layout_rich(&sample, &disjoint_raw, style, 1.0, Some(0.0));
+        assert_eq!(text_width(ref_disjoint.width()), expected_w);
+
+        let (disjoint_min_w, _, _) = measure_cell(&sample, &disjoint, false, false);
+        assert_eq!(disjoint_min_w, expected_w);
+        let (overlap_min_w, _, _) = measure_cell(&sample, &overlap, true, false);
+        assert_eq!(overlap_min_w, expected_w);
+
+        // On a wide minmax(min-content, 1fr) track where the full line fits, width-only min-content
+        // shapes once unconstrained and avoids materializing a width-0 rebreak.
+        let (_, d_shaped, d_rebroken) = measure_cell(&sample, &disjoint, false, true);
+        assert_eq!((d_shaped, d_rebroken), (1, 0), "disjoint paint-only spans must skip width-0 break");
+        let (_, o_shaped, o_rebroken) = measure_cell(&sample, &overlap, true, true);
+        assert_eq!((o_shaped, o_rebroken), (1, 0), "overlapping paint-only spans must skip width-0 break");
+
+        // Layout-affecting spans must remain excluded from width-only min-content.
+        let bold_raw = vec![Span::new(0, 5).bold()];
+        let bold = CertifiedSpans::from_spans(bold_raw.clone());
+        assert!(!bold.is_paint_only());
+        let mut ref_bold_ts = make_ts();
+        let expected_bold_w = text_width(ref_bold_ts.layout_rich(&sample, &bold_raw, style, 1.0, Some(0.0)).width());
+        let (bold_min_w, _, _) = measure_cell(&sample, &bold, false, false);
+        assert_eq!(bold_min_w, expected_bold_w);
+        let (_, _, b_rebroken) = measure_cell(&sample, &bold, false, true);
+        assert!(b_rebroken >= 1, "bold span must fall back to full width-0 break");
     }
 }
