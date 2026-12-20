@@ -1092,12 +1092,12 @@ mod tests {
         );
 
         // Growth turns `Free` child row layout into `Snaps` and disables coalescing.
-        target.nodes[0].cold_mut().growth = Some(Box::new(GrowthSpec::default()));
+        target.nodes[0].cold_mut().rare_mut().growth = Some(Box::new(GrowthSpec::default()));
         let growth_ctx =
             PlainParentCtx::new(0, custom, RowLayout::Free, &target).expect("growth parent");
         assert_eq!(growth_ctx.child_base_flags.in_row(), RowLayout::Snaps);
         assert_eq!(growth_ctx.can_coalesce_keyed, Some(false));
-        target.nodes[0].cold_mut().growth = None;
+        target.nodes[0].cold_mut().rare_mut().growth = None;
 
         // `INERT`, `INSTANT_CHANGES`, and `IN_WHOLE_ROWS` propagate into hoisted flags.
         target.nodes[0].flags.set(types::NodeFlags::INERT, true);
