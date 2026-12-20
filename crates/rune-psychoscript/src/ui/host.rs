@@ -137,6 +137,12 @@ impl HostTemplates {
             HostTemplate { entries, budget_used, _pinned: pinned },
         );
     }
+
+    #[cfg(test)]
+    #[cfg(feature = "compiler")]
+    pub(crate) fn stats(&self) -> (usize, u64, u64) {
+        (self.entries.len(), self.stats.0, self.stats.1)
+    }
 }
 
 enum HostEntries {
