@@ -405,7 +405,7 @@ impl tracks::MotionState {
                             tape.delta_epoch(),
                             tape_synced,
                             false,
-                            &lists.rewind_targets,
+                            lists.rewind_targets(nodes),
                             |key| tape.lookup_slot(key),
                         );
                     } else {
@@ -497,7 +497,7 @@ impl tracks::MotionState {
                             tape.delta_epoch(),
                             false,
                             false,
-                            &lists.rewind_targets,
+                            lists.rewind_targets(nodes),
                             |key| tape.lookup_slot(key),
                         );
                     }
@@ -649,7 +649,7 @@ impl tracks::MotionState {
                         tape.delta_epoch(),
                         true,
                         self.has_secure_nodes,
-                        &lists.rewind_targets,
+                        lists.rewind_targets(nodes),
                         |key| tape.lookup_slot(key),
                     );
                 }

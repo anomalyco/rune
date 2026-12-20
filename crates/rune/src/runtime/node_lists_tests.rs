@@ -113,7 +113,7 @@ fn a_tree_with_no_observers_lists_none_and_reports_nothing() {
     }
     let lists = rt.core_mut().node_lists();
     assert_eq!(*lists, NodeLists::of(&rt.tree.nodes));
-    assert_eq!(lists.rewind_targets, keyed(&rt, "a"));
+    assert_eq!(lists.rewind_targets(&rt.tree.nodes), keyed(&rt, "a").as_slice());
     assert!(lists.scrolls.is_empty() && lists.on_layout.is_empty() && lists.on_screen_layout.is_empty());
     assert!(lists.on_drawn_layout.is_empty() && lists.on_visible.is_empty() && lists.live.is_empty());
     assert!(!rt.core_mut().report_drawn());
@@ -219,4 +219,88 @@ fn live_sources_tracks_pixels_live_text_and_bindings_across_memo_reuse_and_wakes
         wakes.load(Ordering::SeqCst) > before,
         "reused memo Pixels must stay subscribed via NodeLists::live_sources"
     );
+}
+
+#[test]
+fn rewind_targets_is_lazy_matches_predicate_invalidates_and_ignores_cache_in_eq() {
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _: &mut crate::Cx<()>| {
+            col()
+                .w_full()
+                .h_full()
+                .child(el().key("k0").h(10.0))
+                .child(el().h(10.0))
+                .child(el().trace_name("traced").h(10.0))
+                .child(el().key("both").trace_name("both_trace").h(10.0))
+        },
+        (300.0, 200.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+
+    let lists = rt.core_mut().node_lists();
+    let unqueried = NodeLists::of(&rt.tree.nodes);
+    assert_eq!(lists.estimated_bytes(), 0, "rewind_targets must stay unallocated until queried");
+    assert_eq!(unqueried.estimated_bytes(), 0);
+    assert_eq!(*lists, unqueried);
+
+    let expected: Vec<usize> = rt
+        .tree
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| (n.key.is_some() || n.trace_name.is_some()).then_some(i))
+        .collect();
+    assert_eq!(expected.len(), 3);
+
+    let got = lists.rewind_targets(&rt.tree.nodes);
+    assert_eq!(got, expected.as_slice());
+    assert!(got.windows(2).all(|w| w[0] < w[1]), "rewind_targets must stay strictly ascending");
+    assert!(std::ptr::eq(got.as_ptr(), lists.rewind_targets(&rt.tree.nodes).as_ptr()));
+    assert!(lists.estimated_bytes() >= expected.len() * size_of::<usize>());
+
+    // `PartialEq` compares only the 16 eager lists, without populating the lazy cache.
+    assert_eq!(*lists, unqueried);
+    assert_eq!(unqueried, *lists);
+    assert_eq!(unqueried.estimated_bytes(), 0);
+
+    // Every mutating method resets the cached buffer back to 0 B.
+    let mut scratch = NodeLists::of(&rt.tree.nodes);
+    for reset in [
+        NodeLists::clear as fn(&mut NodeLists),
+        NodeLists::rest,
+        NodeLists::rest_clear,
+    ] {
+        assert_eq!(scratch.rewind_targets(&rt.tree.nodes), expected.as_slice());
+        assert!(scratch.estimated_bytes() > 0);
+        reset(&mut scratch);
+        assert_eq!(scratch.estimated_bytes(), 0);
+    }
+
+    // `copy_from` drops the destination cache and does not copy the source's populated cache.
+    assert_eq!(scratch.rewind_targets(&rt.tree.nodes), expected.as_slice());
+    scratch.copy_from(&lists);
+    assert_eq!(scratch.estimated_bytes(), 0);
+
+    // `push_node` and `carry_range` also clear a populated cache.
+    assert_eq!(scratch.rewind_targets(&rt.tree.nodes), expected.as_slice());
+    scratch.push_node(0, &rt.tree.nodes[0]);
+    assert_eq!(scratch.estimated_bytes(), 0);
+
+    assert_eq!(scratch.rewind_targets(&rt.tree.nodes), expected.as_slice());
+    scratch.carry_range(&unqueried, 0, rt.tree.nodes.len(), 0);
+    assert_eq!(scratch.estimated_bytes(), 0);
+
+    // After invalidation, querying an unkeyed, unnamed tree returns empty with 0 B retained.
+    let mut plain = Runtime::new(
+        (),
+        |_: &(), _: &mut crate::Cx<()>| col().w_full().h_full().child(el().h(10.0)),
+        (300.0, 200.0),
+        Env::default(),
+    );
+    plain.frame(0.0);
+    scratch.copy_from(&NodeLists::of(&plain.tree.nodes));
+    assert!(scratch.rewind_targets(&plain.tree.nodes).is_empty());
+    assert_eq!(scratch.estimated_bytes(), 0);
 }
