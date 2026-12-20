@@ -2,14 +2,18 @@
 //!
 //! Outlined out of generic `enter_node<E: FlattenEl>` so both `El` and `&El` monomorphizations
 //! share one compiled copy of memo and virtual-list reuse, portal path resolution, inherited flag
-//! resolution, `NodeFlags` packing, and `Node` / `NodeExit` construction.
+//! and element-metadata resolution, `on_path` binding, `ColdMeta` gating, `NodeFlags` packing, and
+//! `Node` / `NodeExit` construction.
 
 #![forbid(unsafe_code)]
 
 use crate::el::ElFlags;
 
 use super::node_prep::{inherit_lang, resolve_path_and_id};
+use super::source::merge_path_handlers;
 use super::*;
+
+pub(super) type FrozenLiveState = (Option<Box<types::LivePlaceholder>>, Option<u128>);
 
 /// Inherited and path-resolution state computed before touching `FlattenEl` scratch storage and
 /// forwarded unchanged into [`push_flattened_node`].
@@ -41,18 +45,31 @@ pub(super) struct NodeHeader {
     pub(super) inherited_whole_rows: bool,
     pub(super) pin: crate::el::Pin,
     pub(super) frozen_before: usize,
+    pub(super) trace_namespace: Option<(&'static str, &'static str)>,
+    pub(super) memo: Option<(Rc<str>, u64)>,
+    pub(super) lang_overflow: Option<crate::text::Language>,
+    pub(super) mirror: bool,
+    pub(super) mirror_shadows: bool,
+    pub(super) role: crate::el::RoleTag,
+    pub(super) custom_role: Option<&'static str>,
+    pub(super) vis_flags: crate::el::VisualFlags,
+    pub(super) static_scale: f32,
+    pub(super) time_scale: f32,
+    pub(super) option_as_alt: crate::el::OptionAsAlt,
+    pub(super) ime_purpose: crate::ImePurpose,
+    pub(super) window_drag: crate::el::WindowDrag,
+    pub(super) virtual_list: bool,
+    pub(super) virtual_items: bool,
+    pub(super) focus: crate::cold::Cold<crate::el::FocusSpec>,
+    pub(super) on_path: Option<Rc<dyn Fn(&str, &mut crate::el::PathBind)>>,
+    pub(super) child_count: usize,
 }
 
 /// Output of [`enter_node_prefix`] when the node did not hit memo or virtual-list reuse.
 pub(super) struct PrefixState {
     pub(super) memo_record: Option<MemoRecord>,
     pub(super) old_idx: Option<usize>,
-    pub(super) trace_namespace: Option<(&'static str, &'static str)>,
-    pub(super) memo: Option<(Rc<str>, u64)>,
-    pub(super) lang_overflow: Option<crate::text::Language>,
     pub(super) lang: Option<crate::text::Language>,
-    pub(super) mirror: bool,
-    pub(super) mirror_shadows: bool,
     pub(super) header: NodeHeader,
 }
 
@@ -64,21 +81,18 @@ pub(super) struct PushNode {
     pub(super) handlers: crate::cold::Cold<crate::el::Handlers>,
     pub(super) text: Option<crate::cold::SharedBox<TextSpec>>,
     pub(super) vis: Visual,
-    pub(super) cold: crate::cold::Cold<NodeCold>,
+    pub(super) cold_is_empty: bool,
     pub(super) style: CompactStyle,
-    pub(super) role_tag: crate::el::RoleTag,
-    pub(super) vis_flags: crate::el::VisualFlags,
-    pub(super) option_as_alt: crate::el::OptionAsAlt,
-    pub(super) virtual_list: bool,
-    pub(super) virtual_items: bool,
+    pub(super) demoted: bool,
+    pub(super) input: Option<Box<InputSpec>>,
+    pub(super) pixel_aspect: Option<f32>,
+    pub(super) aspect_fit: Option<Box<(f32, CompactStyle)>>,
     pub(super) hover_within_idx: u8,
-    pub(super) motion_idx: u8,
+    pub(super) hover_within_overflow: Option<Box<(Anim, Anim)>>,
     pub(super) measure: Option<u64>,
     pub(super) secure_measure: bool,
-    pub(super) frozen_live_state: Option<(Option<Box<types::LivePlaceholder>>, Option<u128>)>,
+    pub(super) frozen_live_state: Option<FrozenLiveState>,
     pub(super) child_sx: Option<ScrollXChild>,
-    pub(super) child_count: usize,
-    pub(super) extra_children: Vec<El>,
 }
 
 /// Runs memo/virtual-list reuse, portal/path resolution, and inherited-flag derivation for
@@ -308,15 +322,36 @@ pub(super) fn enter_node_prefix(
     let pin = crate::el::Pin::of(el_ref);
     let mirror_shadows = mirror && pin == crate::el::Pin::Flowing;
     let frozen_before = t.memo_ctx.frozen_applied;
+    let role = el_ref.role;
+    let custom_role = (role == crate::el::RoleTag::CUSTOM).then(|| el_ref.role_name());
+    let vis_flags = el_ref.vis_flags;
+    let static_scale = el_ref.scale;
+    let time_scale = el_ref.cold.time_scale;
+    let option_as_alt = el_ref.cold.option_as_alt;
+    let ime_purpose = el_ref.cold.ime_purpose;
+    let window_drag = el_ref.window_drag_mode();
+    let virtual_list = el_ref.cold.virtual_estimate.is_some();
+    let virtual_items = el_ref.cold.virtual_items.is_some();
+    let mut focus = el_ref.cold.focus.clone();
+    if (focus.disabled || focus.opt_out) && (focus.enabled || !focus.opt_out) {
+        let f = &mut *focus;
+        f.enabled = false;
+        f.opt_out = true;
+    }
+    let on_path = el_ref.cold.get().and_then(|c| c.on_path.clone());
+    let child_count = if on_path.is_some() {
+        el_ref
+            .cold
+            .memo_ref()
+            .map_or(0, |b| b.children.children.len())
+            + el_ref.children.len()
+    } else {
+        0
+    };
     Ok(PrefixState {
         memo_record,
         old_idx,
-        trace_namespace,
-        memo,
-        lang_overflow,
         lang,
-        mirror,
-        mirror_shadows,
         header: NodeHeader {
             prev_len,
             saved_path,
@@ -345,36 +380,57 @@ pub(super) fn enter_node_prefix(
             inherited_whole_rows,
             pin,
             frozen_before,
+            trace_namespace,
+            memo,
+            lang_overflow,
+            mirror,
+            mirror_shadows,
+            role,
+            custom_role,
+            vis_flags,
+            static_scale,
+            time_scale,
+            option_as_alt,
+            ime_purpose,
+            window_drag,
+            virtual_list,
+            virtual_items,
+            focus,
+            on_path,
+            child_count,
         },
     })
 }
 
-/// Packs `NodeFlags`, appends the flattened [`Node`], applies frozen live-text state and caret
-/// browsing focus activation, opens its Taffy child span, and returns its [`NodeExit`].
+/// Runs `selection_off` scrubbing, `on_path` binding, cold-metadata gating (invoking `pack_cold`
+/// at most once when non-empty), packs `NodeFlags`, appends the flattened [`Node`], applies frozen
+/// live-text state and caret browsing focus activation, opens its Taffy child span, and returns its
+/// [`NodeExit`].
 #[inline(never)]
-pub(super) fn push_flattened_node(push: PushNode, t: &mut FlattenTarget<'_, '_>) -> NodeExit {
+pub(super) fn push_flattened_node(
+    push: PushNode,
+    pack_cold: &mut dyn FnMut(ColdMeta, bool) -> crate::cold::Cold<NodeCold>,
+    t: &mut FlattenTarget<'_, '_>,
+) -> NodeExit {
     let PushNode {
         header,
         parent,
         key,
-        handlers,
-        text,
+        mut handlers,
+        mut text,
         vis,
-        cold,
+        cold_is_empty,
         style,
-        role_tag,
-        vis_flags,
-        option_as_alt,
-        virtual_list,
-        virtual_items,
+        demoted,
+        input,
+        pixel_aspect,
+        aspect_fit,
         hover_within_idx,
-        motion_idx,
+        hover_within_overflow,
         measure,
         secure_measure,
         frozen_live_state,
         child_sx,
-        child_count,
-        extra_children,
     } = push;
     let NodeHeader {
         prev_len,
@@ -404,7 +460,93 @@ pub(super) fn push_flattened_node(push: PushNode, t: &mut FlattenTarget<'_, '_>)
         inherited_whole_rows,
         pin,
         frozen_before,
+        trace_namespace,
+        memo,
+        lang_overflow,
+        mirror,
+        mirror_shadows,
+        role,
+        custom_role,
+        vis_flags,
+        static_scale,
+        time_scale,
+        option_as_alt,
+        ime_purpose,
+        window_drag,
+        virtual_list,
+        virtual_items,
+        focus,
+        on_path,
+        child_count,
     } = header;
+    let (role_tag, clear_ro) = demote_input::demoted_role(role, demoted);
+    if selection_off {
+        crate::el::apply_selection_off(&mut text, &mut handlers);
+    }
+    let (mut extra_children, scroll_chrome) = if let Some(bind) = on_path {
+        let mut patch = crate::el::PathBind::default();
+        bind(&path, &mut patch);
+        merge_path_handlers(&mut handlers, &mut patch);
+        (patch.children, patch.scroll_chrome)
+    } else {
+        (Vec::new(), None)
+    };
+    if extra_children.len() > 1 {
+        extra_children.reverse();
+    }
+    let (motion_idx, motion_overflow) = t.memo_ctx.tables.intern_motion(motion);
+    let mut cold = if cold_is_empty
+        && custom_role.is_none()
+        && trace_namespace.is_none()
+        && memo.is_none()
+        && window_drag == crate::el::WindowDrag::None
+        && ime_purpose == crate::ImePurpose::Normal
+        && motion_overflow.is_none()
+        && hover_within_overflow.is_none()
+        && lang_overflow.is_none()
+        && pixel_aspect.is_none()
+        && aspect_fit.is_none()
+        && input.is_none()
+        && scroll_chrome.is_none()
+        && focus.is_empty()
+        && static_scale.to_bits() == 1.0f32.to_bits()
+        && time_scale.to_bits() == 1.0f32.to_bits()
+    {
+        crate::cold::Cold::default()
+    } else {
+        let allow_cold_recycle = !in_secure
+            && input
+                .as_deref()
+                .is_none_or(|i| !i.secure && !i.edit.is_secure())
+            && text
+                .as_deref()
+                .is_none_or(|t| !types::node_pack::text_is_secure(t));
+        pack_cold(
+            ColdMeta {
+                custom_role,
+                trace_namespace,
+                memo,
+                window_drag,
+                ime_purpose,
+                motion_overflow,
+                hover_within_overflow,
+                lang_overflow,
+                mirror,
+                mirror_shadows,
+                pixel_aspect,
+                aspect_fit,
+                input,
+                focus,
+                static_scale,
+                time_scale,
+                scroll_chrome,
+            },
+            allow_cold_recycle,
+        )
+    };
+    if clear_ro {
+        demote_input::clear_cold_read_only(&mut cold);
+    }
     let in_flow = !matches!(style.position(), Position::Absolute | Position::Fixed)
         && style.display() != Display::None;
     let in_whole_rows = inherited_whole_rows || style.whole_rows_column();
