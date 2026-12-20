@@ -2,6 +2,7 @@
 
 use rune_json::json;
 
+use crate::app::SharedCore;
 use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{
     Acquire, FrameHost, Gate, PostStepCheck, ReacquireReason, RenderPrep, StepInfo,
@@ -9,25 +10,117 @@ use crate::frame::host_step::{
 };
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
-use crate::tooling::{FrameTiming, crop, tree_json_core};
+use crate::tooling::{FrameTiming, Shot, crop, tree_json_core};
 
-use super::super::app::HeadlessRenderArgs;
+use super::super::app::{HeadlessApp, HeadlessRenderArgs};
 use super::super::report_traffic_light_overlaps;
 #[cfg(feature = "frame-profile")]
 use super::frame_cpu_ms;
 use super::{
-    FrameShot, HeadlessFrame, PreparedCpuFrame, PreparedGpuFrame, PreparedHeadlessFrame,
-    SETTLE_PASSES, should_skip_raster_frame, step_window_frame, take_window_frame,
+    FrameShot, HeadlessFrame, HeadlessLoop, PreparedCpuFrame, PreparedGpuFrame,
+    PreparedHeadlessFrame, SETTLE_PASSES, should_skip_raster_frame, step_window_frame,
+    take_window_frame,
 };
 
-impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), String>> FrameHost for HeadlessFrame<'_, '_, F> {
-    type Drawable = ();
-    type Prepared = PreparedHeadlessFrame;
+type FrameDeliver<'a> =
+    dyn FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), String> + 'a;
 
-    #[inline]
-    fn gate(&mut self) -> Gate { Gate::Draw }
+enum RenderPrepAction {
+    Ready(PreparedHeadlessFrame),
+    Settle { shot: Shot, want_pixels: bool, first_pixels: bool },
+}
 
+/// Stack-borrowed, type-erased view of [`HeadlessFrame`] so heavy [`FrameHost`] stages compile
+/// once instead of monomorphizing per delivery closure `F`.
+struct ErasedFrame<'a, 'b, 'app> {
+    state: &'a mut HeadlessLoop<'b>,
+    app: &'a mut (dyn HeadlessApp + 'app),
+    shared_core: &'a SharedCore,
+    shortcuts: &'a rune_host::app::shell_hooks::ShortcutsGuard,
+    menus: &'a mut rune_host::app::shell_hooks::MenuGuard,
+    deliver: &'a mut FrameDeliver<'a>,
+    k: usize,
+    first_frame: bool,
+    real_t: f64,
+    frame_start: Instant,
+    script_had_events: bool,
+    requested_place: &'a mut Option<crate::windows::PlaceRequest>,
+    want_pixels: &'a mut bool,
+    first_pixels: &'a mut bool,
+    encoded_stamp: &'a mut Option<Instant>,
+    pending_cpu_frame: &'a mut Option<(FrameShot, crate::tooling::record::DecodedFrame)>,
+    frame_scope: &'a mut crate::frame::stage::FrameStageScope,
+    #[cfg(feature = "frame-profile")]
+    fp_alloc0: u64,
+    #[cfg(feature = "frame-profile")]
+    fp_commits0: u64,
+    #[cfg(feature = "frame-profile")]
+    fp_cpu0: Option<crate::frame::profile::ThreadCpuMark>,
+    #[cfg(feature = "frame-profile")]
+    fp_events: usize,
+}
+
+impl<'a, 'b, F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), String>>
+    HeadlessFrame<'a, 'b, F>
+{
     #[inline]
+    fn as_erased(&mut self) -> ErasedFrame<'_, 'b, 'a> {
+        ErasedFrame {
+            state: self.state,
+            app: self.app,
+            shared_core: self.shared_core,
+            shortcuts: self.shortcuts,
+            menus: self.menus,
+            deliver: self.deliver,
+            k: self.k,
+            first_frame: self.first_frame,
+            real_t: self.real_t,
+            frame_start: self.frame_start,
+            script_had_events: self.script_had_events,
+            requested_place: &mut self.requested_place,
+            want_pixels: &mut self.want_pixels,
+            first_pixels: &mut self.first_pixels,
+            encoded_stamp: &mut self.encoded_stamp,
+            pending_cpu_frame: &mut self.pending_cpu_frame,
+            frame_scope: &mut self.frame_scope,
+            #[cfg(feature = "frame-profile")]
+            fp_alloc0: self.fp_alloc0,
+            #[cfg(feature = "frame-profile")]
+            fp_commits0: self.fp_commits0,
+            #[cfg(feature = "frame-profile")]
+            fp_cpu0: self.fp_cpu0,
+            #[cfg(feature = "frame-profile")]
+            fp_events: self.fp_events,
+        }
+    }
+}
+
+fn lock_clip_crop(s: &mut HeadlessLoop<'_>, rt: &RuntimeCore, k: usize) {
+    if s.crop_locked || k < s.start_frame {
+        return;
+    }
+    match crop::clip_rect_for(rt, s.args, s.scale, (s.wp, s.hp), s.has_sink) {
+        Ok(rect) => {
+            s.clip_crop.set(rect);
+            if let Some(trace) = &mut s.trace { trace.crop(rect, s.scale); }
+        }
+        Err(err) => s.record_error(err),
+    }
+    s.crop_locked = true;
+}
+
+fn update_snap_crop(s: &mut HeadlessLoop<'_>, rt: &RuntimeCore, snap: bool) {
+    if !snap {
+        return;
+    }
+    match crop::snap_rect(rt, s.args, s.scale, (s.wp, s.hp)) {
+        Ok(rect) => s.snap_crop.set(rect),
+        Err(err) => s.record_error(err),
+    }
+}
+
+impl ErasedFrame<'_, '_, '_> {
+    #[inline(never)]
     fn before_acquire(&mut self) {
         let s = &mut *self.state;
         take_window_frame(self.app.rt_mut(), &mut s.frame_anim, self.real_t, &mut s.limits);
@@ -42,21 +135,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
         if let Some(g) = s.gate.as_mut() { self.app.gate_before(g); }
     }
 
-    #[inline]
-    fn needs_reblend(&self) -> bool {
-        self.state.gpu.as_ref().is_some_and(|g| g.renderer.srgb_blend() != self.app.rt().srgb_blend())
-    }
-
-    #[inline]
-    fn reblend(&mut self) -> bool {
-        self.state.reblend_offscreen(self.app.rt_mut());
-        true
-    }
-
-    #[inline]
-    fn acquire(&mut self) -> Acquire<()> { Acquire::Ready(()) }
-
-    #[inline]
+    #[inline(never)]
     fn step_runtime(&mut self) -> StepInfo {
         let _runtime = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Runtime);
         let _ = self.app.rt_mut().paint.take_video_decode_ms();
@@ -102,17 +181,8 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
         }
     }
 
-    #[inline]
-    fn post_step_check(&mut self, _info: &mut StepInfo) -> PostStepCheck {
-        if self.state.gpu.as_ref().is_some_and(|g| g.renderer.srgb_blend() != self.app.rt().srgb_blend()) {
-            PostStepCheck::Reacquire(ReacquireReason::Reblend)
-        } else {
-            PostStepCheck::Keep
-        }
-    }
-
-    #[inline]
-    fn prepare_reacquire(&mut self, reason: ReacquireReason, _info: &mut StepInfo) -> bool {
+    #[inline(never)]
+    fn prepare_reacquire(&mut self, reason: ReacquireReason) -> bool {
         match reason {
             ReacquireReason::Reblend => {
                 // `Tx::set_srgb_blend`: the same bytes (sRGB-encoded) reach the readback either way.
@@ -130,7 +200,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
         }
     }
 
-    #[inline]
+    #[inline(never)]
     fn sync_after_step(&mut self, info: &mut StepInfo) {
         let s = &mut *self.state;
         self.app.open_popup_headless();
@@ -159,8 +229,8 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
         }
     }
 
-    #[inline]
-    fn prepare_render(&mut self, _drawable: (), info: &mut StepInfo) -> RenderPrep<PreparedHeadlessFrame> {
+    #[inline(never)]
+    fn prepare_render(&mut self, info: &StepInfo) -> RenderPrepAction {
         let shot = self.state.frame_shot(self.k);
         let first_pixels = self.state.args.first_pixels && self.k == 0;
         let want_pixels = shot.dump || shot.video || shot.sink || shot.snap || first_pixels;
@@ -188,9 +258,9 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             } else if let Some(c) = self.state.cpu.as_mut() {
                 c.tick_overlay_only(self.app.rt(), self.real_t, info.dt, self.state.dark);
             }
-            self.want_pixels = false;
-            self.first_pixels = false;
-            return RenderPrep::Ready(PreparedHeadlessFrame::NoGpu);
+            *self.want_pixels = false;
+            *self.first_pixels = false;
+            return RenderPrepAction::Ready(PreparedHeadlessFrame::NoGpu);
         }
         if self.state.gpu.is_none() && self.state.cpu.is_none() {
             let res = if self.state.has_comp && !self.app.compositor_supports_cpu() {
@@ -202,9 +272,9 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             };
             if let Err(err) = res {
                 self.state.record_error(err);
-                self.want_pixels = false;
-                self.first_pixels = false;
-                return RenderPrep::Ready(PreparedHeadlessFrame::NoGpu);
+                *self.want_pixels = false;
+                *self.first_pixels = false;
+                return RenderPrepAction::Ready(PreparedHeadlessFrame::NoGpu);
             }
         }
         let blocker = self.state.cpu.as_mut().and_then(|c| c.prepare_and_check_blocker(self.app.rt_mut()));
@@ -215,19 +285,19 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                 "CPU renderer cannot draw {} and GPU promotion failed: {err}",
                 hard.name()
             ));
-            self.want_pixels = false;
-            self.first_pixels = false;
-            return RenderPrep::Ready(PreparedHeadlessFrame::NoGpu);
+            *self.want_pixels = false;
+            *self.first_pixels = false;
+            return RenderPrepAction::Ready(PreparedHeadlessFrame::NoGpu);
         }
         if self.state.args.settle && self.state.is_settle_frame(self.k) && self.state.has_comp {
-            return self.prepare_settled_compositor_frame(shot, want_pixels, first_pixels, info);
+            return RenderPrepAction::Settle { shot, want_pixels, first_pixels };
         }
         if self.state.cpu.is_some() {
             let s = &*self.state;
             let chrome = (want_pixels && s.args.chrome_overlay).then(|| self.app.rt().headless_chrome_current());
-            self.want_pixels = want_pixels;
-            self.first_pixels = first_pixels;
-            return RenderPrep::Ready(PreparedHeadlessFrame::Cpu(PreparedCpuFrame {
+            *self.want_pixels = want_pixels;
+            *self.first_pixels = first_pixels;
+            return RenderPrepAction::Ready(PreparedHeadlessFrame::Cpu(PreparedCpuFrame {
                 shot: FrameShot { shot, chrome, size: s.size, wp: s.wp, hp: s.hp, time_s: self.real_t },
                 prerendered_comp_animating: None,
             }));
@@ -243,9 +313,9 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
         };
         let (gpu_frame, copy_for_implicit_snap) = s.acquire_gpu_frame(self.k, self.real_t, want_pixels);
         let chrome = (want_pixels && s.args.chrome_overlay).then(|| self.app.rt().headless_chrome_current());
-        self.want_pixels = want_pixels;
-        self.first_pixels = first_pixels;
-        RenderPrep::Ready(PreparedHeadlessFrame::Gpu(PreparedGpuFrame {
+        *self.want_pixels = want_pixels;
+        *self.first_pixels = first_pixels;
+        RenderPrepAction::Ready(PreparedHeadlessFrame::Gpu(PreparedGpuFrame {
             encoder,
             shot: FrameShot { shot, chrome, size: s.size, wp, hp, time_s: self.real_t },
             capture: None,
@@ -255,7 +325,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
         }))
     }
 
-    #[inline]
+    #[inline(never)]
     fn render(&mut self, prepared: &mut PreparedHeadlessFrame, info: &StepInfo) -> bool {
         let s = &mut *self.state;
         if s.error.is_some() {
@@ -263,16 +333,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
         }
         let prepared = match prepared {
             PreparedHeadlessFrame::NoGpu => {
-                if !s.crop_locked && self.k >= s.start_frame {
-                    match crop::clip_rect_for(self.app.rt(), s.args, s.scale, (s.wp, s.hp), s.has_sink) {
-                        Ok(rect) => {
-                            s.clip_crop.set(rect);
-                            if let Some(trace) = &mut s.trace { trace.crop(rect, s.scale); }
-                        }
-                        Err(err) => s.record_error(err),
-                    }
-                    s.crop_locked = true;
-                }
+                lock_clip_crop(s, self.app.rt(), self.k);
                 return false;
             }
             PreparedHeadlessFrame::Cpu(prepared) => {
@@ -296,22 +357,8 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                     let c = s.cpu.as_ref().unwrap();
                     c.answer_captures(self.app.rt_mut(), s.scale);
                 }
-                if !s.crop_locked && self.k >= s.start_frame {
-                    match crop::clip_rect_for(self.app.rt(), s.args, s.scale, (s.wp, s.hp), s.has_sink) {
-                        Ok(rect) => {
-                            s.clip_crop.set(rect);
-                            if let Some(trace) = &mut s.trace { trace.crop(rect, s.scale); }
-                        }
-                        Err(err) => s.record_error(err),
-                    }
-                    s.crop_locked = true;
-                }
-                if prepared.shot.shot.snap {
-                    match crop::snap_rect(self.app.rt(), s.args, s.scale, (s.wp, s.hp)) {
-                        Ok(rect) => s.snap_crop.set(rect),
-                        Err(err) => s.record_error(err),
-                    }
-                }
+                lock_clip_crop(s, self.app.rt(), self.k);
+                update_snap_crop(s, self.app.rt(), prepared.shot.shot.snap);
                 return comp_animating;
             }
             PreparedHeadlessFrame::Gpu(prepared) => prepared,
@@ -402,24 +449,10 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             }
             comp_animating
         };
-        if !s.crop_locked && self.k >= s.start_frame {
-            match crop::clip_rect_for(self.app.rt(), s.args, s.scale, (s.wp, s.hp), s.has_sink) {
-                Ok(rect) => {
-                    s.clip_crop.set(rect);
-                    if let Some(trace) = &mut s.trace { trace.crop(rect, s.scale); }
-                }
-                Err(err) => s.record_error(err),
-            }
-            s.crop_locked = true;
-        }
-        if prepared.shot.shot.snap {
-            match crop::snap_rect(self.app.rt(), s.args, s.scale, (s.wp, s.hp)) {
-                Ok(rect) => s.snap_crop.set(rect),
-                Err(err) => s.record_error(err),
-            }
-        }
-        if self.want_pixels {
-            s.make_readback_room(self.deliver);
+        lock_clip_crop(s, self.app.rt(), self.k);
+        update_snap_crop(s, self.app.rt(), prepared.shot.shot.snap);
+        if *self.want_pixels {
+            s.make_readback_room(&mut self.deliver);
             if s.error.is_none()
                 && let Some(g) = s.gpu.as_mut()
             {
@@ -436,7 +469,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
         comp_animating
     }
 
-    #[inline]
+    #[inline(never)]
     fn submit_and_present(&mut self, prepared: PreparedHeadlessFrame, info: &StepInfo) -> Instant {
         let s = &mut *self.state;
         if s.error.is_some() {
@@ -444,11 +477,11 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
         }
         match prepared {
             PreparedHeadlessFrame::NoGpu => {
-                self.encoded_stamp = s.reports.stamp();
+                *self.encoded_stamp = s.reports.stamp();
             }
             PreparedHeadlessFrame::Cpu(prepared) => {
-                self.encoded_stamp = s.reports.stamp();
-                if self.want_pixels {
+                *self.encoded_stamp = s.reports.stamp();
+                if *self.want_pixels {
                     let opacity = self.app.overlay_opacity();
                     let rgba = {
                         let c = s.cpu.as_mut().unwrap();
@@ -459,7 +492,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                         rgba16le: None,
                         color: crate::image::ColorInfo::default(),
                     };
-                    self.pending_cpu_frame = Some((prepared.shot, frame));
+                    *self.pending_cpu_frame = Some((prepared.shot, frame));
                 }
             }
             PreparedHeadlessFrame::Gpu(mut prepared) => {
@@ -476,10 +509,10 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                         ui.note_first_frame_submitted();
                     }
                     g.in_flight.push(submission);
-                    self.encoded_stamp = crate::frame::encoded::stamp_encoded(&mut s.reports, &g.renderer);
+                    *self.encoded_stamp = crate::frame::encoded::stamp_encoded(&mut s.reports, &g.renderer);
                 }
                 s.finish_gpu_submit(prepared.gpu_frame, prepared.shot.shot);
-                if self.want_pixels
+                if *self.want_pixels
                     && let Some(g) = s.gpu.as_mut()
                     && let Some(rb) = g.readback.as_mut()
                 {
@@ -504,17 +537,12 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
         crate::time::now()
     }
 
-    #[inline]
-    fn present_targets(&mut self) -> (Option<&mut FrameClock>, &mut RuntimeCore) {
-        (None, self.app.rt_mut())
-    }
-
-    #[inline]
-    fn settle(&mut self, _submitted: Instant, info: &StepInfo) {
+    #[inline(never)]
+    fn settle(&mut self, info: &StepInfo) {
         let s = &mut *self.state;
         self.frame_scope.end();
         s.reports.set_cache_counts(self.app.rt().cache_counts());
-        s.reports.drawn(self.encoded_stamp, None, self.frame_start, info.update_ms);
+        s.reports.drawn(*self.encoded_stamp, None, self.frame_start, info.update_ms);
         let ms = self.frame_start.elapsed().as_secs_f64() * 1000.0;
         #[cfg(feature = "frame-profile")]
         {
@@ -560,7 +588,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             return;
         }
         if let Some((shot, frame)) = self.pending_cpu_frame.take() {
-            if self.first_pixels {
+            if *self.first_pixels {
                 use std::io::Write as _;
                 let marker = json!({
                     "headless_ms": s.launched.elapsed().as_secs_f64() * 1000.0,
@@ -577,10 +605,10 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             if let Err(err) = (self.deliver)(shot, frame) {
                 s.record_error(err);
             }
-        } else if self.first_pixels {
-            s.finish_first_pixels_readback(ms, self.deliver);
-        } else if self.want_pixels {
-            s.poll_ready_readbacks(self.deliver);
+        } else if *self.first_pixels {
+            s.finish_first_pixels_readback(ms, &mut self.deliver);
+        } else if *self.want_pixels {
+            s.poll_ready_readbacks(&mut self.deliver);
         }
         if let Some(g) = s.gpu.as_mut() {
             g.in_flight.pace(&g.gpu.device);
@@ -617,4 +645,77 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             }
         }
     }
+}
+
+impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), String>> FrameHost for HeadlessFrame<'_, '_, F> {
+    type Drawable = ();
+    type Prepared = PreparedHeadlessFrame;
+
+    #[inline]
+    fn gate(&mut self) -> Gate { Gate::Draw }
+
+    #[inline]
+    fn before_acquire(&mut self) { self.as_erased().before_acquire(); }
+
+    #[inline]
+    fn needs_reblend(&self) -> bool {
+        self.state.gpu.as_ref().is_some_and(|g| g.renderer.srgb_blend() != self.app.rt().srgb_blend())
+    }
+
+    #[inline]
+    fn reblend(&mut self) -> bool {
+        self.state.reblend_offscreen(self.app.rt_mut());
+        true
+    }
+
+    #[inline]
+    fn acquire(&mut self) -> Acquire<()> { Acquire::Ready(()) }
+
+    #[inline]
+    fn step_runtime(&mut self) -> StepInfo { self.as_erased().step_runtime() }
+
+    #[inline]
+    fn post_step_check(&mut self, _info: &mut StepInfo) -> PostStepCheck {
+        if self.needs_reblend() {
+            PostStepCheck::Reacquire(ReacquireReason::Reblend)
+        } else {
+            PostStepCheck::Keep
+        }
+    }
+
+    #[inline]
+    fn prepare_reacquire(&mut self, reason: ReacquireReason, _info: &mut StepInfo) -> bool {
+        self.as_erased().prepare_reacquire(reason)
+    }
+
+    #[inline]
+    fn sync_after_step(&mut self, info: &mut StepInfo) { self.as_erased().sync_after_step(info); }
+
+    #[inline]
+    fn prepare_render(&mut self, _drawable: (), info: &mut StepInfo) -> RenderPrep<PreparedHeadlessFrame> {
+        match self.as_erased().prepare_render(info) {
+            RenderPrepAction::Ready(prepared) => RenderPrep::Ready(prepared),
+            RenderPrepAction::Settle { shot, want_pixels, first_pixels } => {
+                self.prepare_settled_compositor_frame(shot, want_pixels, first_pixels, info)
+            }
+        }
+    }
+
+    #[inline]
+    fn render(&mut self, prepared: &mut PreparedHeadlessFrame, info: &StepInfo) -> bool {
+        self.as_erased().render(prepared, info)
+    }
+
+    #[inline]
+    fn submit_and_present(&mut self, prepared: PreparedHeadlessFrame, info: &StepInfo) -> Instant {
+        self.as_erased().submit_and_present(prepared, info)
+    }
+
+    #[inline]
+    fn present_targets(&mut self) -> (Option<&mut FrameClock>, &mut RuntimeCore) {
+        (None, self.app.rt_mut())
+    }
+
+    #[inline]
+    fn settle(&mut self, _submitted: Instant, info: &StepInfo) { self.as_erased().settle(info); }
 }
