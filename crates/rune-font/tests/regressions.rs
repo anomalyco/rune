@@ -543,29 +543,31 @@ fn p2_validation_and_fallback_regressions() {
         FontError::InvalidTable(tags::GVAR)
     );
 
-    // P2 #3: `avar` rejects non-monotonic or duplicate `fromCoordinate`.
+    // P2 #3: `avar` accepts duplicate/non-monotonic `fromCoordinate` without panicking or NaN;
+    // truncated tables still return `InvalidTable(AVAR)`.
     let make_avar = |pairs: &[(i16, i16)]| {
         let mut a = Vec::new();
-        push_u16(&mut a, 1);
-        push_u16(&mut a, 0);
-        push_u16(&mut a, 0);
-        push_u16(&mut a, 1);
-        push_u16(&mut a, pairs.len() as u16);
+        for v in [1u16, 0, 0, 1, pairs.len() as u16] {
+            push_u16(&mut a, v);
+        }
         for &(f, t) in pairs {
             push_i16(&mut a, f);
             push_i16(&mut a, t);
         }
         a
     };
-    assert_eq!(
-        Avar::parse(&make_avar(&[(-16384, -16384), (8192, 8192), (8192, 16384)])).unwrap_err(),
-        FontError::InvalidTable(tags::AVAR)
-    );
-    assert_eq!(
-        Avar::parse(&make_avar(&[(-16384, -16384), (8192, 8192), (0, 0)])).unwrap_err(),
-        FontError::InvalidTable(tags::AVAR)
-    );
-    assert!(Avar::parse(&make_avar(&[(-16384, -16384), (0, 0), (16384, 16384)])).is_ok());
+    for pairs in [
+        [(-16384, -16384), (8192, 8192), (8192, 16384)],
+        [(-16384, -16384), (8192, 8192), (0, 0)],
+        [(-16384, -16384), (0, 0), (16384, 16384)],
+    ] {
+        let bytes = make_avar(&pairs);
+        let avar = Avar::parse(&bytes).expect("duplicate/non-monotonic avar should parse");
+        assert!([-1.0_f32, -0.5, 0.0, 0.5, 0.75, 1.0, f32::NAN].into_iter().all(|v| avar.map_axis(0, v).is_finite()));
+    }
+    let mut trunc_avar = make_avar(&[(-16384, -16384), (0, 0), (16384, 16384)]);
+    trunc_avar.pop();
+    assert_eq!(Avar::parse(&trunc_avar).unwrap_err(), FontError::InvalidTable(tags::AVAR));
 
     // P2 #4: `gvar` packed point numbers reject u16 overflow and out-of-range point indices.
     let make_gvar_raw_pts = |raw_pts: &[u8]| {

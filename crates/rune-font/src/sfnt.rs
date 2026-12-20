@@ -534,7 +534,7 @@ impl<'a> FontRef<'a> {
         let Some(fvar) = self.fvar()? else {
             return Ok(());
         };
-        let avar = self.avar()?;
+        let avar = self.avar().ok().flatten();
         normalize_coords(&fvar, avar.as_ref(), settings, out)
     }
 
@@ -551,7 +551,7 @@ impl<'a> FontRef<'a> {
         let Some(fvar) = self.fvar()? else {
             return Ok(0);
         };
-        let avar = self.avar()?;
+        let avar = self.avar().ok().flatten();
         try_normalize_coords_into_slice(&fvar, avar.as_ref(), settings, out)
     }
 

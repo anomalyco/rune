@@ -95,9 +95,7 @@ impl NormalizedCoords {
         if axis_count == 0 {
             return out;
         }
-        let Ok(avar) = font.avar() else {
-            return out;
-        };
+        let avar = font.avar().ok().flatten();
         let mut inline_settings = [(Tag::new([0; 4]), 0.0_f32); INLINE_VAR_SETTINGS];
         let mut heap_settings = Vec::new();
         let settings: &[(Tag, f32)] = if total <= INLINE_VAR_SETTINGS {

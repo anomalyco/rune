@@ -669,3 +669,97 @@ fn hint_mode_auto_fallback_lcd_resolves_smooth_lcd_or_auto_light() {
     outline_glyph_hinted(&inter, &lcd, gid, &mut scratch, &mut s_lcd).unwrap();
     assert_eq!(s_fb.cmds, s_lcd.cmds);
 }
+
+#[test]
+fn pingfang_avar_segment_maps_and_malformed_avar_fallback() {
+    let build_avar1 = |maps: &[&[(i16, i16)]]| {
+        let mut out = Vec::new();
+        for v in [1u16, 0, 0, maps.len() as u16] {
+            pu16(&mut out, v);
+        }
+        for &pairs in maps {
+            pu16(&mut out, pairs.len() as u16);
+            for &(from, to) in pairs {
+                pi16(&mut out, from);
+                pi16(&mut out, to);
+            }
+        }
+        out
+    };
+    let make_font = |def_wght: i16, max_wght: i16, avar: Vec<u8>| {
+        let fvar = build_fvar(&[
+            (Tag::new(*b"WDTH"), 1, 500, 1000),
+            (tags::WGHT, 100, def_wght, max_wght),
+            (Tag::new(*b"HGHT"), 1, 500, 1000),
+        ]);
+        build_sfnt(SFNT_TRUETYPE, vec![(tags::FVAR, fvar), (tags::AVAR, avar)])
+    };
+    let id: &[(i16, i16)] = &[(-16384, -16384), (0, 0), (16384, 16384)];
+    // Exact macOS 15+ `PingFangUI.ttc` axis 1 (`wght`) segment maps (faces 0, 5, 20, 24).
+    let text: &[(i16, i16)] = &[
+        (-16384, -16384), (-16384, -16252), (-12288, -13697), (-8192, -8388), (-4096, -4358),
+        (0, -1114), (0, 0), (40, 0), (4096, 655), (8192, 4096), (12288, 8290), (16384, 11403),
+        (16384, 16384),
+    ];
+    let display: &[(i16, i16)] = &[
+        (-16384, -16384), (-16384, -16056), (-12288, -13434), (-8192, -7897), (-4096, -3735),
+        (0, -393), (-40, 0), (0, 0), (4096, 1310), (8192, 4751), (12288, 8945), (16384, 12058),
+        (16384, 16384),
+    ];
+    let visible: &[(i16, i16)] = &[
+        (-16384, -16384), (-12288, -13107), (-8192, -9830), (-4096, -4915), (0, 0),
+        (16384, 3276), (16384, 16384),
+    ];
+    let hidden: &[(i16, i16)] = &[
+        (-16384, -16384), (-12288, -13107), (-8192, -9830), (-4096, -4915), (0, 0),
+        (4096, 3276), (8192, 6553), (12288, 9830), (16384, 13107), (16384, 16384),
+    ];
+    let weights = [400.0_f32, 440.0, 500.0, 501.0, 600.0, 670.0, 700.0, 800.0, 900.0];
+    let mut out = Vec::new();
+    let mut sample = |bytes: &[u8]| -> Vec<i16> {
+        let font = FontRef::from_data(bytes).unwrap();
+        let avar = font.avar().unwrap().expect("PingFang avar parsed");
+        assert!(
+            [-1.0_f32, -0.0025, 0.0, 0.0025, 1.0, f32::NAN]
+                .into_iter()
+                .all(|v| avar.map_axis(1, v).is_finite())
+        );
+        weights
+            .iter()
+            .map(|&w| {
+                font.normalize_coords(&[(tags::WGHT, w)], &mut out).unwrap();
+                assert_eq!((out[0], out[2]), (F2Dot14::ZERO, F2Dot14::ZERO));
+                out[1].to_raw()
+            })
+            .collect()
+    };
+
+    for (label, def_wght, seg) in [("text", 501, text), ("display", 499, display)] {
+        let got = sample(&make_font(def_wght, 900, build_avar1(&[id, seg, id])));
+        assert!(got.iter().all(|&r| r != 0), "{label}: expected non-zero coords, got {got:?}");
+        assert!(got.windows(2).all(|p| p[1] > p[0]), "{label}: expected strict increase, got {got:?}");
+    }
+    let mut slice = [F2Dot14::ZERO; 3];
+    let disp_bytes = make_font(499, 900, build_avar1(&[id, display, id]));
+    let disp = FontRef::from_data(&disp_bytes).unwrap();
+    assert_eq!(disp.normalize_coords_into_slice(&[(tags::WGHT, 499.0)], &mut slice).unwrap(), 3);
+    assert_eq!(slice[1].to_raw(), -393);
+
+    let vis = sample(&make_font(500, 600, build_avar1(&[id, visible, id])));
+    let hid_avar = build_avar1(&[id, hidden, id]);
+    let hid = sample(&make_font(500, 900, hid_avar.clone()));
+    assert_eq!(vis, [-4915, -2949, 0, 33, 3276, 3276, 3276, 3276, 3276]);
+    assert_eq!(hid, [-4915, -2949, 0, 33, 3276, 5570, 6553, 9830, 13107]);
+
+    // Truncated `avar` still errors from `FontRef::avar()`, while normalization degrades to linear
+    // `fvar` (`(700 - 500) / (900 - 500) = 0.5 -> 8192`) instead of failing.
+    let mut trunc = hid_avar;
+    trunc.pop();
+    let trunc_bytes = make_font(500, 900, trunc);
+    let trunc_font = FontRef::from_data(&trunc_bytes).unwrap();
+    assert_eq!(trunc_font.avar().unwrap_err(), FontError::InvalidTable(tags::AVAR));
+    trunc_font.normalize_coords(&[(tags::WGHT, 700.0)], &mut out).unwrap();
+    assert_eq!(out[1].to_raw(), 8192);
+    assert_eq!(trunc_font.normalize_coords_into_slice(&[(tags::WGHT, 700.0)], &mut slice).unwrap(), 3);
+    assert_eq!(slice[1].to_raw(), 8192);
+}

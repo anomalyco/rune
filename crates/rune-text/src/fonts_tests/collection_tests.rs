@@ -148,3 +148,118 @@ fn zero_alloc_face_walk_nfd_direct_ranking_and_mixed_script_shaping_zero_ulp_par
         }
     }
 }
+
+fn build_var_sfnt(family: &str, localized: Option<&str>, max_wght: i16) -> Vec<u8> {
+    let mut os2 = vec![0u8; 78];
+    os2[4..6].copy_from_slice(&500u16.to_be_bytes());
+    os2[6..8].copy_from_slice(&5u16.to_be_bytes());
+    os2[62..64].copy_from_slice(&0x0040u16.to_be_bytes());
+
+    let mut entries = vec![(0x0409u16, 1u16, family), (0x0409, 2, "Medium"), (0x0409, 4, family)];
+    if let Some(loc) = localized {
+        entries.push((0x0404, 1, loc));
+    }
+    entries.sort_by_key(|&(lang, id, _)| (lang, id));
+    let (mut string_buf, mut rec_buf) = (Vec::new(), Vec::new());
+    for (lang, name_id, text) in &entries {
+        let offset = string_buf.len() as u16;
+        for u in text.encode_utf16() { string_buf.extend_from_slice(&u.to_be_bytes()); }
+        let len = (string_buf.len() as u16) - offset;
+        for v in [3u16, 1, *lang, *name_id, len, offset] { rec_buf.extend_from_slice(&v.to_be_bytes()); }
+    }
+    let mut name = Vec::new();
+    for v in [0u16, entries.len() as u16, 6 + rec_buf.len() as u16] { name.extend_from_slice(&v.to_be_bytes()); }
+    name.extend_from_slice(&rec_buf);
+    name.extend_from_slice(&string_buf);
+
+    let mut cmap = Vec::new();
+    for v in [0u16, 1, 3, 10] { cmap.extend_from_slice(&v.to_be_bytes()); }
+    cmap.extend_from_slice(&12u32.to_be_bytes());
+    for v in [12u16, 0] { cmap.extend_from_slice(&v.to_be_bytes()); }
+    for v in [28u32, 0, 1, 0x4E00, 0x9FFF, 1] { cmap.extend_from_slice(&v.to_be_bytes()); }
+
+    let mut fvar = Vec::new();
+    for v in [1u16, 0, 16, 2, 1, 20, 0, 8] { fvar.extend_from_slice(&v.to_be_bytes()); }
+    fvar.extend_from_slice(b"wght");
+    for v in [100i32, 500, i32::from(max_wght)] { fvar.extend_from_slice(&(v << 16).to_be_bytes()); }
+    for v in [0u16, 256] { fvar.extend_from_slice(&v.to_be_bytes()); }
+
+    let mut tables = vec![(*b"OS/2", os2), (*b"cmap", cmap), (*b"fvar", fvar), (*b"name", name)];
+    tables.sort_by_key(|(tag, _)| *tag);
+    let mut sfnt = vec![0u8, 1, 0, 0];
+    for v in [tables.len() as u16, 0, 0, 0] { sfnt.extend_from_slice(&v.to_be_bytes()); }
+    let mut offset = 12 + tables.len() * 16;
+    for (tag, data) in &tables {
+        sfnt.extend_from_slice(tag);
+        for v in [0u32, offset as u32, data.len() as u32] { sfnt.extend_from_slice(&v.to_be_bytes()); }
+        offset += (data.len() + 3) & !3;
+    }
+    for (_, data) in tables {
+        sfnt.extend_from_slice(&data);
+        while sfnt.len() % 4 != 0 { sfnt.push(0); }
+    }
+    sfnt
+}
+
+fn pack_ttc(fonts: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"ttcf");
+    for v in [1u16, 0] { out.extend_from_slice(&v.to_be_bytes()); }
+    out.extend_from_slice(&(fonts.len() as u32).to_be_bytes());
+    out.resize(12 + fonts.len() * 4, 0);
+    for (idx, font) in fonts.iter().enumerate() {
+        while out.len() % 4 != 0 { out.push(0); }
+        let face_off = out.len() as u32;
+        out[12 + idx * 4..16 + idx * 4].copy_from_slice(&face_off.to_be_bytes());
+        out.extend_from_slice(font);
+        let num_tables = u16::from_be_bytes([font[4], font[5]]) as usize;
+        for t in 0..num_tables {
+            let pos = face_off as usize + 12 + t * 16 + 8;
+            let orig = u32::from_be_bytes([out[pos], out[pos + 1], out[pos + 2], out[pos + 3]]);
+            out[pos..pos + 4].copy_from_slice(&(orig + face_off).to_be_bytes());
+        }
+    }
+    out
+}
+
+#[test]
+fn hidden_pingfang_variable_face_merges_into_public_family_for_bold_weights() {
+    use crate::fonts::aliases::FamilyAliases;
+    use crate::fonts::collection::FontInfoOverride;
+    use crate::fonts::locale::{FontStyle, FontWeight, FontWidth};
+
+    let f0 = build_var_sfnt("PingFang TC", Some("\u{860B}\u{65B9}-\u{7E41}"), 600);
+    let f1 = build_var_sfnt(".PingFang TC", Some(".\u{860B}\u{65B9}-\u{7E41}"), 900);
+    let f2 = build_var_sfnt(".PingFang UI TC", None, 900);
+    let f3 = build_var_sfnt(".PingFang Watch TC", None, 900);
+    let ttc = pack_ttc(&[&f0, &f1, &f2, &f3]);
+
+    let mut col = FontCollection::new();
+    let registered = col.register_fonts(FontBlob::from_vec(ttc.clone()), None);
+    let mut aliases = FamilyAliases::default();
+    aliases.record_faces(&col, &ttc, &registered);
+
+    let tc = col.family_id("PingFang TC").expect("PingFang TC registered");
+    assert_eq!(col.family_id(".PingFang TC"), None);
+    let ui = col.family_id(".PingFang UI TC").expect(".PingFang UI TC kept distinct");
+    let watch = col.family_id(".PingFang Watch TC").expect(".PingFang Watch TC kept distinct");
+    assert_ne!(tc, ui);
+    assert_ne!(tc, watch);
+    assert_ne!(ui, watch);
+    for alias in [".PingFang TC", "\u{860B}\u{65B9}-\u{7E41}", ".\u{860B}\u{65B9}-\u{7E41}"] {
+        assert_eq!(aliases.resolve_id(&col, alias), Some(tc), "alias {alias:?}");
+    }
+
+    let at = |w| Attributes::new(FontWidth::NORMAL, FontStyle::Normal, FontWeight::new(w));
+    for w in [400.0, 440.0, 600.0] {
+        assert_eq!(col.first_matching_face(&[tc], at(w)).unwrap().face.index(), 0, "wght {w}");
+    }
+    for w in [670.0, 700.0, 800.0, 900.0] {
+        assert_eq!(col.first_matching_face(&[tc], at(w)).unwrap().face.index(), 1, "wght {w}");
+    }
+
+    // Explicit `override_name` bypasses `.PingFang *` remapping.
+    let ov = FontInfoOverride { family_name: Some(".PingFang TC".into()), ..Default::default() };
+    col.register_fonts(FontBlob::from_vec(f1), Some(ov));
+    assert_ne!(col.family_id(".PingFang TC").unwrap(), tc);
+}
