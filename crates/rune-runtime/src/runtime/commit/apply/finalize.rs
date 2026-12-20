@@ -695,12 +695,10 @@ impl RuntimeCore {
         #[cfg(debug_assertions)]
         let viewport_resized =
             !first && self.commit.reuse.window_size != self.cx_window_size();
+        let relayout_stamp = matches!(kind, relayout::CommitKind::Relayout).then_some((self.commit.commits, self.tree.nodes_gen(), self.tree.nodes.len()));
         self.commit.reuse.built(
-            self.env.scale,
-            self.cx_window_size(),
-            self.paint.srgb_blend(),
-            above_fit_styles,
-            root_authored_height,
+            self.env.scale, self.cx_window_size(), self.paint.srgb_blend(),
+            above_fit_styles, root_authored_height, relayout_stamp,
         );
         if (had_reused
             && self.stats.layout_commit_kind != Some("remount_bounded")

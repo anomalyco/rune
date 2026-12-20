@@ -92,6 +92,7 @@ impl Reuse {
         srgb: bool,
         above_fit_styles: Vec<(usize, CompactStyle)>,
         root_authored_height: Option<Dimension>,
+        relayout_stamp: Option<(u64, u64, usize)>,
     ) {
         self.scale = scale;
         self.window_size = window_size;
@@ -101,7 +102,11 @@ impl Reuse {
         if root_authored_height.is_some() {
             self.root_authored_height = root_authored_height;
         }
-        self.layout_scan = self.pending_relayout_scan.take();
+        self.layout_scan = self.pending_relayout_scan.take().zip(relayout_stamp).and_then(
+            |(s, (commit, nodes_gen, node_count))| {
+                (s.commit == commit && s.node_count == node_count).then_some(RelayoutScanCache { nodes_gen, ..s })
+            },
+        );
     }
 }
 
@@ -389,14 +394,12 @@ impl RuntimeCore {
             m.no_above_or_span_y = no_above_or_span_y;
             let state_unchanged = m.state_unchanged;
             let relayout_out = m.relayout(text, &prev_above_fit, prev_root_height, committed_text_epoch, has_secure_nodes, has_inputs, prev_scan, tx);
-            let nodes_gen_after_measure = self.tree.nodes_gen();
             return match relayout_out {
                 Some((measured, scan)) => {
+                    // `Reuse::built` stamps the post-apply `nodes_gen` after `sync_requested_focus`
+                    // and `nodes_changed()` complete.
                     self.commit.reuse.pending_relayout_scan = Some(RelayoutScanCache {
-                        commit: commit.wrapping_add(1),
-                        nodes_gen: nodes_gen_after_measure.wrapping_add(1),
-                        node_count,
-                        ..scan
+                        commit: commit.wrapping_add(1), nodes_gen: 0, node_count, ..scan
                     });
                     Measured { selection, ..measured }
                 }

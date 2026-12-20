@@ -419,16 +419,14 @@ fn relayout_has_inputs_guard_and_all_moved_spans_parity() {
     unculled.frame(0.0);
     assert!(culled.core().commit.apply_scratch.prev_summary.flags.inputs.is_empty());
 
-    let mut t = DT;
     for (w, invalidate) in [(760.0f32, false), (520.0, false), (680.0, true)] {
         if invalidate {
             culled.core_mut().commit.apply_scratch.prev_summary.invalidate();
         }
         culled.set_viewport((w, 240.0), 1.0);
         unculled.set_viewport((w, 240.0), 1.0);
-        culled.frame(t);
-        unculled.frame(t);
-        t += DT;
+        culled.frame(DT);
+        unculled.frame(DT);
         assert_eq!(culled.stats.layout_commit_kind, Some("relayout"));
         assert_eq!(culled.paint_keep_mismatches(), 0);
         let r50 = culled.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("r50")).unwrap();
@@ -467,12 +465,14 @@ fn relayout_has_inputs_guard_and_all_moved_spans_parity() {
     check_spans(&shallow);
 
     // Adding a text input sets `has_inputs == true` (and fails closed when `prev_summary` is invalid).
-    culled.update(|s, _| s.with_input = true);
-    unculled.update(|s, _| s.with_input = true);
-    culled.frame(t);
-    unculled.frame(t);
-    t += DT;
+    // Use `tx.instant()` so row 6's replaced text nodes unmount immediately instead of lingering as
+    // exiting nodes (`live_count != nodes.len()`), which forces `Rebuild` on the next resize.
+    culled.update(|s, tx| { s.with_input = true; tx.instant(); });
+    unculled.update(|s, tx| { s.with_input = true; tx.instant(); });
+    culled.frame(DT);
+    unculled.frame(DT);
     assert!(!culled.core().commit.apply_scratch.prev_summary.flags.inputs.is_empty());
+    assert_eq!(culled.core().commit.layout.live_count(), culled.core().tree.nodes.len());
     let field_i = culled.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("field")).unwrap();
     let w0 = culled.node_local(field_i).w;
     for (w, invalidate) in [(780.0f32, false), (620.0, true)] {
@@ -481,9 +481,8 @@ fn relayout_has_inputs_guard_and_all_moved_spans_parity() {
         }
         culled.set_viewport((w, 240.0), 1.0);
         unculled.set_viewport((w, 240.0), 1.0);
-        culled.frame(t);
-        unculled.frame(t);
-        t += DT;
+        culled.frame(DT);
+        unculled.frame(DT);
         assert_eq!(culled.stats.layout_commit_kind, Some("relayout"));
         assert_eq!(culled.paint_keep_mismatches(), 0);
         let f = node_of(&culled, "field");
