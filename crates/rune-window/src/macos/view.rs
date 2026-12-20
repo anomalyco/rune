@@ -47,7 +47,7 @@ use super::objc::{
 use super::view_ime::{LazyInputContext, MacosIme};
 use super::window::RuneWindow;
 use crate::dpi::{LogicalPosition, LogicalSize};
-use crate::event::{DeviceEvent, ElementState, Modifiers, MouseScrollDelta, WindowEvent};
+use crate::event::{DeviceEvent, ElementState, Modifiers, MouseScrollDelta, MouseScrollSource, WindowEvent};
 use crate::platform::macos::{
     MacosA11yViewHandler, MacosDragDestination, MacosImeDocument, OptionAsAlt,
 };
@@ -813,7 +813,7 @@ impl RuneView {
         if self.ivars().app_delegate.allows_device_events() {
             self.ivars().app_delegate.maybe_queue_device_event(DeviceEvent::MouseWheel { delta });
         }
-        self.queue_event(WindowEvent::MouseWheel { device_id: DEVICE_ID, delta, phase });
+        self.queue_event(WindowEvent::MouseWheel { device_id: DEVICE_ID, delta, phase, source: MouseScrollSource::Unknown });
     }
 
     fn handle_swipe(&self, event: &NSEvent) {

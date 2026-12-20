@@ -52,14 +52,14 @@ fn pointer_wheel_value120_and_discrete_match_wayland_window_units_and_signs() {
         cancelled: false, precise: false, notch: true, pinch: true,
     })]);
 
-    // High-resolution wheel (quarter detent = 30/120): -30 pt, not a whole notch.
+    // High-resolution wheel (quarter detent = 30/120): -30 pt, eases as a wheel notch.
     step(&mut state, Event::AxisSource(AxisSource::Wheel));
     step(&mut state, Event::AxisValue120 { axis: Axis::Vertical, value120: 30 });
     step(&mut state, Event::Axis { axis: Axis::Vertical, value: 3.75 });
     let got: Vec<_> = step(&mut state, Event::Frame { mods: plain, framed: true }).into_iter().collect();
     assert_eq!(got, [Effect::Wheel(WheelInput {
         dx: 0.0, dy: -30.0, ticks: CompactOptF32::some(-0.25), ticks_x: CompactOptF32::some(0.0), unrouted_dy: None, page: false, mods: plain, phase: GesturePhase::Moved,
-        cancelled: false, precise: false, notch: false, pinch: true,
+        cancelled: false, precise: false, notch: true, pinch: true,
     })]);
 
     // Pre-v8 axis_discrete: 1 detent matches value120 = 120.
@@ -483,7 +483,7 @@ fn pointer_horizontal_value120_and_discrete_populate_ticks_x_and_preserve_under_
     for (v120, want_dx, want_ticks_x, want_notch) in [
         (120, -WHEEL_LINE_POINTS, -1.0_f32, true),
         (-120, WHEEL_LINE_POINTS, 1.0_f32, true),
-        (30, -30.0_f32, -0.25_f32, false),
+        (30, -30.0_f32, -0.25_f32, true),
     ] {
         step(&mut state, Event::AxisSource(AxisSource::WheelTilt));
         step(&mut state, Event::AxisValue120 { axis: Axis::Horizontal, value120: v120 });

@@ -177,7 +177,7 @@ impl State {
             Some(-(h.value120 as f32) / 120.0),
             Some(-(v.value120 as f32) / 120.0),
             false,
-            h.value120 % 120 == 0 && v.value120 % 120 == 0,
+            !matches!(frame.source, Some(AxisSource::Finger | AxisSource::Continuous)),
         )
     } else if has_discrete {
         (

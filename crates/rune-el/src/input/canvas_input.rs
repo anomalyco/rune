@@ -96,8 +96,8 @@ pub struct WheelEvent {
     /// Point-precise deltas (a trackpad or a free-spinning wheel), rather than the line steps of
     /// a notched mouse wheel, which an app may want to smooth.
     pub precise: bool,
-    /// Whole notches of a mouse wheel on a platform whose browsers ease them (macOS, Windows,
-    /// and Linux): an unclaimed delta eases there as Chromium's does (`Runtime::set_wheel_glide`).
+    /// Mouse-wheel notch (including fractional steps from high-resolution or OS-accelerated wheels
+    /// when identified) on platforms whose browsers ease them (`Runtime::set_wheel_glide`).
     pub notch: bool,
     /// It came from a two-finger touchscreen pan rather than a mouse wheel or trackpad scroll.
     /// Touch pan deltas reach [`El::on_wheel`] handlers only (locked to the `Began` owner) and

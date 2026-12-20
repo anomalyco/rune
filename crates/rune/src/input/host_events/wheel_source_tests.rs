@@ -1,0 +1,238 @@
+use winit::dpi::PhysicalPosition;
+use winit::event::{MouseScrollDelta, MouseScrollSource};
+
+use crate::input::host_events::{
+    CompactOptF32, WheelInput, WheelOutcome, line_delta_is_notch_for_source,
+    to_wheel_scroll_delta, wheel_core,
+};
+use crate::{Cx, El, Env, GesturePhase, Mods, Runtime, col, el};
+
+const DT: f64 = 1.0 / 60.0;
+const LINUX_LINE_POINTS: f32 = 120.0;
+
+fn board_view(_: &(), _: &mut Cx<()>) -> El {
+    col().size(200.0, 200.0).child(
+        col().key("board").size(200.0, 200.0).scroll_xy().child(el().size(2000.0, 2000.0)),
+    )
+}
+
+fn new_board_rt() -> Runtime<()> {
+    let mut rt = Runtime::new((), board_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 100.0);
+    rt
+}
+
+fn scroll_y(rt: &Runtime<()>) -> f64 {
+    let id = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("board"))
+        .expect("board scroll viewport")
+        .id;
+    rt.core().semantic_view().scroll_state(id).expect("scroll state").offset
+}
+
+fn send_with_source(
+    rt: &mut Runtime<()>,
+    delta: MouseScrollDelta,
+    source: MouseScrollSource,
+    is_macos: bool,
+    is_win_or_linux: bool,
+) {
+    let (dx, dy) =
+        crate::runtime::wheel_delta(to_wheel_scroll_delta(delta), 1.0, false, LINUX_LINE_POINTS);
+    let precise = matches!(delta, MouseScrollDelta::PixelDelta(_));
+    let (ticks_x, ticks) = match delta {
+        MouseScrollDelta::LineDelta(x, y) => (CompactOptF32::some(x), CompactOptF32::some(y)),
+        MouseScrollDelta::PixelDelta(_) => (CompactOptF32::NONE, CompactOptF32::NONE),
+    };
+    let notch = line_delta_is_notch_for_source(delta, source, is_macos, is_win_or_linux);
+    assert_eq!(
+        wheel_core(
+            rt.core_mut(),
+            WheelInput {
+                dx,
+                dy,
+                ticks,
+                ticks_x,
+                unrouted_dy: None,
+                page: false,
+                mods: Mods::default(),
+                phase: GesturePhase::Moved,
+                cancelled: false,
+                precise,
+                notch,
+                pinch: true,
+            },
+        ),
+        WheelOutcome::Scrolled,
+    );
+}
+
+#[test]
+fn line_delta_is_notch_for_source_respects_device_source_and_units() {
+    let frac = MouseScrollDelta::LineDelta(0.0, -0.125);
+    let whole = MouseScrollDelta::LineDelta(0.0, -1.0);
+    let px = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -15.0));
+
+    // Windows / Linux: Wheel eases fractional and whole lines; Touchpad stays 1:1 even on whole lines.
+    assert!(line_delta_is_notch_for_source(frac, MouseScrollSource::Wheel, false, true));
+    assert!(line_delta_is_notch_for_source(whole, MouseScrollSource::Wheel, false, true));
+    assert!(!line_delta_is_notch_for_source(frac, MouseScrollSource::Touchpad, false, true));
+    assert!(!line_delta_is_notch_for_source(whole, MouseScrollSource::Touchpad, false, true));
+
+    // Windows / Linux: Unknown preserves the integrality fallback.
+    assert!(!line_delta_is_notch_for_source(frac, MouseScrollSource::Unknown, false, true));
+    assert!(line_delta_is_notch_for_source(whole, MouseScrollSource::Unknown, false, true));
+
+    // PixelDelta never eases as a notch, even from a Wheel source.
+    assert!(!line_delta_is_notch_for_source(px, MouseScrollSource::Wheel, false, true));
+
+    // macOS keeps easing every LineDelta regardless of source.
+    assert!(line_delta_is_notch_for_source(
+        MouseScrollDelta::LineDelta(0.0, -0.3),
+        MouseScrollSource::Unknown,
+        true,
+        false,
+    ));
+}
+
+#[test]
+fn eight_hires_wheel_fractions_ease_to_same_target_while_touchpad_stays_direct() {
+    let mut rt_hires = new_board_rt();
+    for i in 1..=8 {
+        send_with_source(
+            &mut rt_hires,
+            MouseScrollDelta::LineDelta(0.0, -0.125),
+            MouseScrollSource::Wheel,
+            false,
+            true,
+        );
+        assert!(rt_hires.frame(DT), "packet {i}/8 must keep easing on WheelCurve");
+        let y = scroll_y(&rt_hires);
+        let expected_target = f64::from(i) * 15.0;
+        assert!(y > 0.0 && y < expected_target, "packet {i}/8 offset {y} not in (0, {expected_target})");
+    }
+    let mut hires_settled = false;
+    for _ in 0..60 {
+        if !rt_hires.frame(DT) {
+            hires_settled = true;
+            break;
+        }
+    }
+    assert!(hires_settled, "high-res wheel ease must settle idle");
+
+    let mut rt_whole = new_board_rt();
+    send_with_source(
+        &mut rt_whole,
+        MouseScrollDelta::LineDelta(0.0, -1.0),
+        MouseScrollSource::Wheel,
+        false,
+        true,
+    );
+    assert!(rt_whole.frame(DT), "whole wheel notch must ease on WheelCurve");
+    let mut whole_settled = false;
+    for _ in 0..60 {
+        if !rt_whole.frame(DT) {
+            whole_settled = true;
+            break;
+        }
+    }
+    assert!(whole_settled, "whole wheel ease must settle idle");
+    assert!((scroll_y(&rt_hires) - 120.0).abs() < 1e-3, "got {}", scroll_y(&rt_hires));
+    assert!(
+        (scroll_y(&rt_hires) - scroll_y(&rt_whole)).abs() < 1e-3,
+        "hires={} whole={}",
+        scroll_y(&rt_hires),
+        scroll_y(&rt_whole),
+    );
+
+    // Touchpad LineDelta stays 1:1 (preserving line units, not converted to PixelDelta) even on whole lines.
+    let mut rt_pad = new_board_rt();
+    send_with_source(
+        &mut rt_pad,
+        MouseScrollDelta::LineDelta(0.0, -0.125),
+        MouseScrollSource::Touchpad,
+        false,
+        true,
+    );
+    assert!(!rt_pad.frame(DT), "fractional touchpad line delta must land 1:1");
+    assert!((scroll_y(&rt_pad) - 15.0).abs() < 1e-3, "got {}", scroll_y(&rt_pad));
+
+    send_with_source(
+        &mut rt_pad,
+        MouseScrollDelta::LineDelta(0.0, -1.0),
+        MouseScrollSource::Touchpad,
+        false,
+        true,
+    );
+    assert!(!rt_pad.frame(DT), "whole-line touchpad delta must land 1:1");
+    assert!((scroll_y(&rt_pad) - 135.0).abs() < 1e-3, "got {}", scroll_y(&rt_pad));
+}
+
+#[cfg(any(
+    target_os = "windows",
+    all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))),
+))]
+#[test]
+fn wheel_from_delta_with_source_preserves_notched_run_and_ticks() {
+    use crate::WheelEvent;
+    use crate::input::host_events::wheel_from_delta_with_source;
+
+    fn capture(deltas: &[(MouseScrollDelta, MouseScrollSource)]) -> Vec<WheelEvent> {
+        fn view(_: &Vec<WheelEvent>, _: &mut Cx<Vec<WheelEvent>>) -> El {
+            el().size(200.0, 200.0).hit().on_wheel(|seen: &mut Vec<WheelEvent>, ev, _| {
+                seen.push(ev);
+                true
+            })
+        }
+        let mut rt = Runtime::new(Vec::new(), view, (200.0, 200.0), Env::new(true, 1.0));
+        rt.core_mut().set_wheel_line(Some(LINUX_LINE_POINTS));
+        rt.frame(0.0);
+        rt.pointer_move(100.0, 100.0);
+        for &(delta, source) in deltas {
+            assert_eq!(
+                wheel_from_delta_with_source(
+                    rt.core_mut(),
+                    delta,
+                    source,
+                    GesturePhase::Moved,
+                    false,
+                    1.0,
+                    Mods::default(),
+                ),
+                WheelOutcome::Scrolled,
+            );
+            rt.frame(DT);
+        }
+        rt.state
+    }
+
+    let wheel_events = capture(&[
+        (MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel),
+        (MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel),
+    ]);
+    assert_eq!(wheel_events.len(), 2);
+    for ev in wheel_events {
+        assert!(ev.notch && !ev.precise);
+        assert_eq!(ev.ticks, Some(-0.125));
+        assert!((ev.dy - (-15.0)).abs() < 1e-3, "got {}", ev.dy);
+    }
+
+    let pad_frac = capture(&[(MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Touchpad)]);
+    assert!(!pad_frac[0].notch && !pad_frac[0].precise);
+    assert_eq!(pad_frac[0].ticks, Some(-0.125));
+    assert!((pad_frac[0].dy - (-15.0)).abs() < 1e-3, "got {}", pad_frac[0].dy);
+
+    let pad_whole = capture(&[(MouseScrollDelta::LineDelta(0.0, -1.0), MouseScrollSource::Touchpad)]);
+    assert!(!pad_whole[0].notch && !pad_whole[0].precise);
+    assert_eq!(pad_whole[0].ticks, Some(-1.0));
+
+    let unk_frac = capture(&[(MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Unknown)]);
+    assert!(!unk_frac[0].notch && !unk_frac[0].precise);
+
+    let unk_whole = capture(&[(MouseScrollDelta::LineDelta(0.0, -1.0), MouseScrollSource::Unknown)]);
+    assert!(unk_whole[0].notch && !unk_whole[0].precise);
+}

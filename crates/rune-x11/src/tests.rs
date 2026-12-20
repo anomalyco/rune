@@ -687,3 +687,29 @@ fn xkb_select_events_header_and_mapping_notify_decode_correctly() {
         Event::XkbMapNotify(xkb::MapNotifyEvent { sequence: 7, time: 99, device_id: 3 }),
     );
 }
+
+#[test]
+fn parse_xi_list_properties_valid_empty_and_truncated() {
+    let mut buf = vec![0u8; 32 + 12];
+    wr_u16(&mut buf, 8, 3);
+    wr_u32(&mut buf, 32, 101);
+    wr_u32(&mut buf, 36, 202);
+    wr_u32(&mut buf, 40, 303);
+    assert_eq!(
+        xinput::parse_xi_list_properties(&buf).expect("parse XIListProperties"),
+        xinput::XIListPropertiesReply { properties: vec![101, 202, 303] },
+    );
+
+    let empty = [0u8; 32];
+    assert_eq!(
+        xinput::parse_xi_list_properties(&empty).expect("empty XIListProperties"),
+        xinput::XIListPropertiesReply { properties: Vec::new() },
+    );
+
+    assert_eq!(xinput::parse_xi_list_properties(&[0u8; 31]), Err(ParseError::InsufficientData));
+    assert_eq!(xinput::parse_xi_list_properties(&buf[..43]), Err(ParseError::InsufficientData));
+
+    let mut overflow = [0u8; 32];
+    wr_u16(&mut overflow, 8, u16::MAX);
+    assert_eq!(xinput::parse_xi_list_properties(&overflow), Err(ParseError::InsufficientData));
+}

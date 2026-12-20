@@ -5,7 +5,7 @@
 //! natively.
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-use winit::event::{ElementState, MouseScrollDelta, TouchPhase};
+use winit::event::{ElementState, MouseScrollDelta, MouseScrollSource, TouchPhase};
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use winit::keyboard::{ModifiersState, PhysicalKey};
 

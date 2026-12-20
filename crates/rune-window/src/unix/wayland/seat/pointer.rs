@@ -177,10 +177,11 @@ fn flush_axis_frame(state: &mut WaylandState, seat_id: &rune_wayland::backend::O
     };
     let scale = win.lock().unwrap().scale_factor;
     let framed = ptr.pointer.version() >= 5;
-    if let Some((delta, phase)) = translate_axis_frame(frame, scale, framed, &mut ptr.scroll_phase)
+    if let Some((delta, phase, source)) =
+        translate_axis_frame(frame, scale, framed, &mut ptr.scroll_phase)
     {
         state.events_sink.push_window_event(
-            WindowEvent::MouseWheel { device_id: WAYLAND_DEVICE_ID, delta, phase },
+            WindowEvent::MouseWheel { device_id: WAYLAND_DEVICE_ID, delta, phase, source },
             window_id,
         );
     }

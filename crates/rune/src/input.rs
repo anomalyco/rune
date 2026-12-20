@@ -168,6 +168,9 @@ pub mod host_events {
         #[cfg(test)]
         #[path = "host_events/wheel_web_claim_tests.rs"]
         mod web_claim_tests;
+        #[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
+        #[path = "host_events/wheel_source_tests.rs"]
+        mod source_tests;
     }
 }
 #[cfg(test)]

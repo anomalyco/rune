@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{
-    DeviceId, ElementState, Ime as WIme, Modifiers, MouseButton, MouseScrollDelta, Touch,
+    DeviceId, ElementState, Ime as WIme, Modifiers, MouseButton, MouseScrollDelta,
+    MouseScrollSource, Touch,
     TouchPhase as WTouchPhase, WindowEvent as WEvent,
 };
 use winit::keyboard::ModifiersState;
@@ -181,6 +182,7 @@ fn from_winit_translates_pointer_wheel_touch_gestures_ime_and_lifecycle() {
             device_id,
             delta: MouseScrollDelta::LineDelta(-2.5, 3.0),
             phase: WTouchPhase::Moved,
+            source: MouseScrollSource::Unknown,
         },
         mods,
         2.0,
@@ -200,6 +202,7 @@ fn from_winit_translates_pointer_wheel_touch_gestures_ime_and_lifecycle() {
             device_id,
             delta: MouseScrollDelta::PixelDelta(PhysicalPosition::new(30.0, -50.0)),
             phase: WTouchPhase::Started,
+            source: MouseScrollSource::Unknown,
         },
         ModifiersState::empty(),
         2.0,

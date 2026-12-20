@@ -2,10 +2,68 @@
 
 use rune_core::FxHashMap;
 use rune_x11::xinput::{self, NotifyDetail, NotifyMode};
+use rune_x11::{NONE, ReplyCookie, xproto};
 
-use crate::event::MouseButton;
+use crate::event::{MouseButton, MouseScrollSource};
 
 use super::connection::XConnection;
+
+/// XI2 `XITouchClass` identifier (`XI2.h`).
+const XI_TOUCH_CLASS: u16 = 8;
+/// XI2 `XISlavePointer` device type (`XI2.h`).
+const XI_SLAVE_POINTER: u16 = 3;
+/// XI2 `XIFloatingSlave` device type (`XI2.h`).
+const XI_FLOATING_SLAVE: u16 = 5;
+
+const TOUCHPAD_PROP_NAMES: [&[u8]; 9] = [
+    b"libinput Tapping Enabled",
+    b"libinput Tapping Enabled Default",
+    b"libinput Click Method Enabled",
+    b"libinput Disable While Typing Enabled",
+    b"libinput Tap-and-Drag Enabled",
+    b"Synaptics Off",
+    b"Synaptics Two-Finger Scrolling",
+    b"Synaptics Edge Scrolling",
+    b"Synaptics Tap Action",
+];
+
+const WHEEL_PROP_NAMES: [&[u8]; 3] = [
+    b"libinput High Resolution Wheel Scroll Enabled",
+    b"libinput Button Scrolling Button",
+    b"libinput Button Scrolling Button Default",
+];
+
+/// X11 device-property atoms used to distinguish touchpads from mouse wheels.
+///
+/// Interned with `only_if_exists = true` (mapping `NONE` to `None`) so absent atoms never match
+/// `0` and never pollute the X server atom table.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScrollPropertyAtoms {
+    pub(crate) touchpad: [Option<u32>; TOUCHPAD_PROP_NAMES.len()],
+    pub(crate) wheel: [Option<u32>; WHEEL_PROP_NAMES.len()],
+}
+
+fn resolve_existing_atom(cookie: Option<ReplyCookie<'_, xproto::InternAtomReply>>) -> Option<u32> {
+    let atom = cookie?.reply().ok()?.atom;
+    (atom != NONE).then_some(atom)
+}
+
+/// Classifies an X11 XI2 scrolling device's physical source from `XITouchClass` presence and its
+/// `XIListProperties` atoms. Touchpad indicators are checked before mouse-wheel indicators so
+/// touchpads stay direct 1:1.
+pub(crate) fn classify_scroll_source(
+    has_touch_class: bool,
+    props: &[u32],
+    atoms: &ScrollPropertyAtoms,
+) -> MouseScrollSource {
+    if has_touch_class || atoms.touchpad.iter().flatten().any(|atom| props.contains(atom)) {
+        MouseScrollSource::Touchpad
+    } else if atoms.wheel.iter().flatten().any(|atom| props.contains(atom)) {
+        MouseScrollSource::Wheel
+    } else {
+        MouseScrollSource::Unknown
+    }
+}
 
 /// Filters spurious XI2 `FocusIn`/`FocusOut` notifications caused by active or passive grabs or
 /// pointer crossings while preserving `Normal` and `WhileGrabbed` transitions.
@@ -60,27 +118,38 @@ pub(crate) struct ValuatorInfo {
     pub(crate) last_value: Option<f64>,
 }
 
-/// Per-device XI2 scroll valuator map keyed by `(source_device_id, valuator_number)`.
+/// Per-device XI2 scroll valuator map keyed by `(source_device_id, valuator_number)` and
+/// classified physical scroll-device source per slave device ID.
 #[derive(Debug, Default)]
 pub(crate) struct DeviceValuators {
     pub(crate) scroll: FxHashMap<(u16, u16), ValuatorInfo>,
+    pub(crate) sources: FxHashMap<u16, MouseScrollSource>,
 }
 
 impl DeviceValuators {
-    /// Queries XI2 device classes to discover horizontal/vertical scroll valuators.
+    /// Queries XI2 device classes to discover horizontal/vertical scroll valuators and classify
+    /// each scrolling slave pointer as a wheel, touchpad, or unknown source.
     pub(crate) fn refresh(&mut self, xconn: &XConnection) {
         self.scroll.clear();
+        self.sources.clear();
         if xconn.xi2_opcode().is_none() {
             return;
         }
-        let Ok(cookie) = xconn.xcb().xinput_xi_query_device(0u16 /* XIAllDevices */) else {
+        let xcb = xconn.xcb();
+        let Ok(cookie) = xcb.xinput_xi_query_device(0u16 /* XIAllDevices */) else {
             return;
         };
         let Ok(reply) = cookie.reply() else {
             return;
         };
+        let mut candidates = Vec::new();
         for info in reply.infos {
+            let mut has_scroll = false;
+            let mut has_touch_class = false;
             for class in info.classes {
+                if class.type_ == XI_TOUCH_CLASS {
+                    has_touch_class = true;
+                }
                 if let Some(scroll) = class.data.as_scroll() {
                     let axis = match scroll.scroll_type {
                         xinput::ScrollType::HORIZONTAL => ScrollAxis::Horizontal,
@@ -89,6 +158,7 @@ impl DeviceValuators {
                     };
                     let inc = fp3232_to_f64(scroll.increment);
                     if inc.is_finite() && inc != 0.0 {
+                        has_scroll = true;
                         self.scroll.insert(
                             (info.deviceid, scroll.number),
                             ValuatorInfo { axis, increment: inc, last_value: None },
@@ -96,7 +166,37 @@ impl DeviceValuators {
                     }
                 }
             }
+            if has_scroll && matches!(info.type_, XI_SLAVE_POINTER | XI_FLOATING_SLAVE) {
+                candidates.push((info.deviceid, has_touch_class));
+            }
         }
+        if candidates.is_empty() {
+            return;
+        }
+        // Pipeline atom lookups and `XIListProperties` calls into a single X11 round trip.
+        let touchpad_cookies = TOUCHPAD_PROP_NAMES.map(|name| xcb.intern_atom(true, name).ok());
+        let wheel_cookies = WHEEL_PROP_NAMES.map(|name| xcb.intern_atom(true, name).ok());
+        let prop_cookies: Vec<_> = candidates
+            .into_iter()
+            .map(|(id, has_touch)| (id, has_touch, xcb.xinput_xi_list_properties(id).ok()))
+            .collect();
+        let atoms = ScrollPropertyAtoms {
+            touchpad: touchpad_cookies.map(resolve_existing_atom),
+            wheel: wheel_cookies.map(resolve_existing_atom),
+        };
+        for (id, has_touch, cookie) in prop_cookies {
+            let reply = cookie.and_then(|c| c.reply().ok());
+            let props = reply.as_ref().map_or(&[][..], |r| r.properties.as_slice());
+            let source = classify_scroll_source(has_touch, props, &atoms);
+            if source != MouseScrollSource::Unknown {
+                self.sources.insert(id, source);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn source_of(&self, sourceid: u16) -> MouseScrollSource {
+        self.sources.get(&sourceid).copied().unwrap_or(MouseScrollSource::Unknown)
     }
 
     pub(crate) fn reset_device(&mut self, device_id: u16) {
@@ -105,5 +205,38 @@ impl DeviceValuators {
                 val.last_value = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_scroll_source_distinguishes_touchpad_wheel_and_unknown() {
+        let mut atoms = ScrollPropertyAtoms::default();
+        atoms.touchpad[0] = Some(10); // libinput Tapping Enabled
+        atoms.touchpad[6] = Some(16); // Synaptics Two-Finger Scrolling
+        atoms.wheel[0] = Some(20); // libinput High Resolution Wheel Scroll Enabled
+        atoms.wheel[1] = Some(21); // libinput Button Scrolling Button
+
+        assert_eq!(classify_scroll_source(false, &[10], &atoms), MouseScrollSource::Touchpad);
+        assert_eq!(classify_scroll_source(false, &[10, 21], &atoms), MouseScrollSource::Touchpad);
+        assert_eq!(classify_scroll_source(true, &[], &atoms), MouseScrollSource::Touchpad);
+        assert_eq!(classify_scroll_source(true, &[20], &atoms), MouseScrollSource::Touchpad);
+        assert_eq!(classify_scroll_source(false, &[16], &atoms), MouseScrollSource::Touchpad);
+        assert_eq!(classify_scroll_source(false, &[21], &atoms), MouseScrollSource::Wheel);
+        assert_eq!(classify_scroll_source(false, &[20], &atoms), MouseScrollSource::Wheel);
+        assert_eq!(classify_scroll_source(false, &[999], &atoms), MouseScrollSource::Unknown);
+        assert_eq!(classify_scroll_source(false, &[NONE], &atoms), MouseScrollSource::Unknown);
+        assert_eq!(
+            classify_scroll_source(false, &[10, 20], &ScrollPropertyAtoms::default()),
+            MouseScrollSource::Unknown,
+        );
+        assert_eq!(
+            classify_scroll_source(true, &[], &ScrollPropertyAtoms::default()),
+            MouseScrollSource::Touchpad,
+        );
+        assert_eq!(DeviceValuators::default().source_of(7), MouseScrollSource::Unknown);
     }
 }

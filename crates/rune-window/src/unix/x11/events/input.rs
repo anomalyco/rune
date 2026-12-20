@@ -7,7 +7,8 @@ use rune_x11::{xinput, xproto};
 
 use crate::dpi::PhysicalPosition;
 use crate::event::{
-    DeviceEvent, DeviceId, ElementState, Modifiers, MouseScrollDelta, Touch, TouchPhase,
+    DeviceEvent, DeviceId, ElementState, Modifiers, MouseScrollDelta, MouseScrollSource, Touch,
+    TouchPhase,
     WindowEvent,
 };
 use crate::keyboard::ModifiersState;
@@ -84,6 +85,7 @@ impl X11EventProcessor {
                     device_id: DeviceId(u64::from(ev.deviceid)),
                     delta: MouseScrollDelta::LineDelta(dx, dy),
                     phase: TouchPhase::Moved,
+                    source: MouseScrollSource::Wheel,
                 },
                 make_window_id(ev.event),
             );
@@ -124,6 +126,7 @@ impl X11EventProcessor {
                     device_id,
                     delta: MouseScrollDelta::LineDelta(scroll_x, scroll_y),
                     phase: TouchPhase::Moved,
+                    source: self.valuators.source_of(ev.sourceid),
                 },
                 wid,
             );

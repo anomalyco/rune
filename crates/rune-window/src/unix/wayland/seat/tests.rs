@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 use rune_wayland::protocol::wl_pointer::AxisSource;
 
 use crate::dpi::PhysicalPosition;
-use crate::event::{MouseButton, MouseScrollDelta, TouchPhase};
+use crate::event::{MouseButton, MouseScrollDelta, MouseScrollSource, TouchPhase};
 use crate::window::WindowId;
 
 use super::super::shm::checked_shm_layout;
@@ -128,11 +128,45 @@ fn axis_frame_saturates_drops_non_finite_and_sanitizes_scale_factor() {
     for bad_scale in [0.0, -2.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MIN_POSITIVE / 2.0]
     {
         let mut s_phase = TouchPhase::Ended;
-        let (delta, out_phase) =
+        let (delta, out_phase, source) =
             translate_axis_frame(scale_overflow, bad_scale, true, &mut s_phase).unwrap();
         assert_eq!(delta, MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -2.0)));
         assert_eq!(out_phase, TouchPhase::Started);
+        assert_eq!(source, MouseScrollSource::Unknown);
     }
+
+    let mut tilt_phase = TouchPhase::Ended;
+    let tilt = PendingAxisFrame {
+        horizontal: AxisFrame { value120: 15, ..AxisFrame::default() },
+        vertical: AxisFrame::default(),
+        source: Some(AxisSource::WheelTilt),
+    };
+    let (tilt_delta, _, tilt_src) =
+        translate_axis_frame(tilt, 1.0, true, &mut tilt_phase).unwrap();
+    assert_eq!(tilt_delta, MouseScrollDelta::LineDelta(-0.125, 0.0));
+    assert_eq!(tilt_src, MouseScrollSource::Wheel);
+
+    let mut cont_phase = TouchPhase::Ended;
+    let cont = PendingAxisFrame {
+        horizontal: AxisFrame::default(),
+        vertical: AxisFrame { absolute: 1.0, ..AxisFrame::default() },
+        source: Some(AxisSource::Continuous),
+    };
+    assert_eq!(
+        translate_axis_frame(cont, 1.0, true, &mut cont_phase).unwrap().2,
+        MouseScrollSource::Touchpad,
+    );
+
+    let mut finger_v120_phase = TouchPhase::Ended;
+    let finger_v120 = PendingAxisFrame {
+        horizontal: AxisFrame::default(),
+        vertical: AxisFrame { value120: 15, ..AxisFrame::default() },
+        source: Some(AxisSource::Finger),
+    };
+    assert_eq!(
+        translate_axis_frame(finger_v120, 1.0, true, &mut finger_v120_phase).unwrap().2,
+        MouseScrollSource::Touchpad,
+    );
 }
 
 #[test]

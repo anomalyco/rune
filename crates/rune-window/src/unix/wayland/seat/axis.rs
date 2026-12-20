@@ -3,7 +3,7 @@
 use rune_wayland::protocol::wl_pointer::AxisSource;
 
 use crate::dpi::{LogicalPosition, validate_scale_factor};
-use crate::event::{MouseScrollDelta, TouchPhase};
+use crate::event::{MouseScrollDelta, MouseScrollSource, TouchPhase};
 
 /// Per-axis accumulated data for a single `wl_pointer` frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -49,8 +49,8 @@ pub(crate) struct PendingAxisFrame {
 /// Converts a Wayland `wl_pointer::axis_value120` delta into `LineDelta` detents.
 ///
 /// Wayland's sign convention is inverted (positive scrolls down/right). Multiples of `120` divide
-/// exactly so whole notches satisfy `delta.fract() == 0.0`, while fractional detents (`15`, `30`,
-/// `60`) preserve exact proportional scaling.
+/// exactly without rounding error, while fractional detents (`15`, `30`, `60`) preserve exact
+/// proportional scaling; wheel easing is determined separately from [`MouseScrollSource`].
 #[inline]
 pub(crate) fn value120_to_lines(value120: i32) -> f32 {
     if value120 == 0 {
@@ -62,8 +62,8 @@ pub(crate) fn value120_to_lines(value120: i32) -> f32 {
     }
 }
 
-/// Translates one Wayland `wl_pointer` axis frame into `(MouseScrollDelta, TouchPhase)`, updating
-/// `stored_phase` in place.
+/// Translates one Wayland `wl_pointer` axis frame into
+/// `(MouseScrollDelta, TouchPhase, MouseScrollSource)`, updating `stored_phase` in place.
 ///
 /// Returns `None` when the frame carries no motion and does not terminate an active phased scroll.
 pub(crate) fn translate_axis_frame(
@@ -71,7 +71,7 @@ pub(crate) fn translate_axis_frame(
     scale_factor: f64,
     framed: bool,
     stored_phase: &mut TouchPhase,
-) -> Option<(MouseScrollDelta, TouchPhase)> {
+) -> Option<(MouseScrollDelta, TouchPhase, MouseScrollSource)> {
     // Chromium 152 (`wayland_pointer.cc`): finger and continuous sources apply a 12.0 gain.
     const FINGER_POINTS_PER_AXIS_UNIT: f64 = 120.0 / 10.0;
 
@@ -151,5 +151,16 @@ pub(crate) fn translate_axis_frame(
         TouchPhase::Started
     };
 
-    Some((delta, phase))
+    let source = if matches!(frame.source, Some(AxisSource::Finger | AxisSource::Continuous)) {
+        MouseScrollSource::Touchpad
+    } else if has_value120
+        || has_discrete
+        || matches!(frame.source, Some(AxisSource::Wheel | AxisSource::WheelTilt))
+    {
+        MouseScrollSource::Wheel
+    } else {
+        MouseScrollSource::Unknown
+    };
+
+    Some((delta, phase, source))
 }
