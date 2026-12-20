@@ -1,6 +1,9 @@
 //! Builds and triangulates stroke contours when a direct ribbon cannot be used.
 
+use std::cell::{Cell, RefCell, RefMut};
 use std::f64::consts::PI;
+
+use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
 
 use crate::{FillRule, triangulate_compound};
 
@@ -8,7 +11,164 @@ use super::joins::{
     collapse_collinear_vertices, expand_dot, extract_snapped_boundary_loops, offset_pt,
     push_ccw_arc, push_inner_join, push_outer_join,
 };
+use super::ribbon::{
+    ACTIVE_TRIM_PTS, ACTIVE_TRIM_TRIS, MAX_RETAINED_PTS, MAX_RETAINED_TRIS, trim_vec,
+};
 use super::{GEOM_EPS, LineCap, LineJoin, dist2_sq, tri_area2_f64};
+
+/// Reused scratch buffers for snapped contour triangulation and fallback piece contour assembly.
+///
+/// Kept in a sibling TLS `RefCell` rather than inside `RibbonScratch` so callers invoked while
+/// `STROKE_SCRATCH` is mutably borrowed (`expand.rs`, `hybrid.rs`) still hit the pool without
+/// triggering `BorrowMutError` fallback allocations.
+struct PlanarContourScratch {
+    loops: Vec<Vec<[f32; 2]>>,
+    boxes: Vec<([f64; 4], usize)>,
+    clean: Vec<[f64; 2]>,
+    starts: Vec<[f64; 2]>,
+    dirs: Vec<[f64; 2]>,
+    left_n: Vec<[f64; 2]>,
+    right_n: Vec<[f64; 2]>,
+    lens: Vec<f64>,
+}
+
+impl PlanarContourScratch {
+    const fn new() -> Self {
+        Self {
+            loops: Vec::new(),
+            boxes: Vec::new(),
+            clean: Vec::new(),
+            starts: Vec::new(),
+            dirs: Vec::new(),
+            left_n: Vec::new(),
+            right_n: Vec::new(),
+            lens: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        for v in &mut self.loops {
+            v.clear();
+        }
+        self.boxes.clear();
+        self.clean.clear();
+        self.starts.clear();
+        self.dirs.clear();
+        self.left_n.clear();
+        self.right_n.clear();
+        self.lens.clear();
+    }
+
+    fn trim_to(&mut self, max_pts: usize, max_tris: usize) {
+        let max_loops = if max_pts == 0 { 0 } else { (max_pts / 64).clamp(8, 64) };
+        if self.loops.capacity() > max_loops {
+            self.loops = Vec::new();
+        } else {
+            let mut kept_pts = 0usize;
+            for v in &mut self.loops {
+                v.clear();
+                let cap = v.capacity();
+                if kept_pts.saturating_add(cap) > max_pts {
+                    *v = Vec::new();
+                } else {
+                    kept_pts += cap;
+                }
+            }
+        }
+        trim_vec(&mut self.boxes, max_tris);
+        trim_vec(&mut self.clean, max_pts);
+        trim_vec(&mut self.starts, max_pts);
+        trim_vec(&mut self.dirs, max_pts);
+        trim_vec(&mut self.left_n, max_pts);
+        trim_vec(&mut self.right_n, max_pts);
+        trim_vec(&mut self.lens, max_pts);
+    }
+
+    fn clear_all(&mut self) {
+        *self = Self::new();
+    }
+
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let loop_inner: usize = self.loops.iter().map(|v| v.capacity() * size_of::<[f32; 2]>()).sum();
+        self.loops.capacity() * size_of::<Vec<[f32; 2]>>()
+            + loop_inner
+            + self.boxes.capacity() * size_of::<([f64; 4], usize)>()
+            + (self.clean.capacity()
+                + self.starts.capacity()
+                + self.dirs.capacity()
+                + self.left_n.capacity()
+                + self.right_n.capacity())
+                * size_of::<[f64; 2]>()
+            + self.lens.capacity() * size_of::<f64>()
+    }
+}
+
+rune_core::tls::thread_local! {
+    static CONTOUR_SCRATCH: RefCell<PlanarContourScratch> =
+        const { RefCell::new(PlanarContourScratch::new()) };
+    static CONTOUR_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn ensure_contour_hooks_registered() {
+    if !CONTOUR_HOOKS_REGISTERED.try_with(|c| c.replace(true)).unwrap_or(true) {
+        register_thread_rest_hook(clear_contour_scratch);
+        register_thread_trim_hook(trim_contour_scratch_active);
+    }
+}
+
+pub(super) fn clear_contour_scratch() {
+    CONTOUR_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                scratch.clear_all();
+            }
+        })
+        .ok();
+}
+
+pub(super) fn trim_contour_scratch_active() {
+    CONTOUR_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                scratch.trim_to(ACTIVE_TRIM_PTS, ACTIVE_TRIM_TRIS);
+            }
+        })
+        .ok();
+}
+
+#[cfg(test)]
+pub(super) fn contour_scratch_bytes() -> usize {
+    CONTOUR_SCRATCH
+        .try_with(|cell| cell.try_borrow().map_or(0, |s| s.heap_bytes()))
+        .unwrap_or(0)
+}
+
+fn with_contour_scratch<R>(f: impl FnOnce(&mut PlanarContourScratch) -> R) -> R {
+    struct ScratchGuard<'a>(RefMut<'a, PlanarContourScratch>);
+    impl Drop for ScratchGuard<'_> {
+        fn drop(&mut self) {
+            self.0.trim_to(MAX_RETAINED_PTS, MAX_RETAINED_TRIS);
+        }
+    }
+    ensure_contour_hooks_registered();
+    let mut f = Some(f);
+    if let Ok(res) = CONTOUR_SCRATCH.try_with(|cell| {
+        let run = f.take().expect("contour scratch closure consumed once");
+        match cell.try_borrow_mut() {
+            Ok(guard) => {
+                let mut scoped = ScratchGuard(guard);
+                scoped.0.clear();
+                run(&mut scoped.0)
+            }
+            Err(_) => run(&mut PlanarContourScratch::new()),
+        }
+    }) {
+        return res;
+    }
+    f.expect("contour scratch closure consumed once")(&mut PlanarContourScratch::new())
+}
 
 /// Snaps anchor-relative `f64` fallback contours directly to exact world `f32` coordinates
 /// recentered around a lossless integer `snap_anchor`, deduplicates consecutive identical snapped
@@ -33,8 +193,19 @@ pub(super) fn triangulate_snapped_contours(
     if raw_contours.is_empty() {
         return true;
     }
+    with_contour_scratch(|scratch| {
+        triangulate_snapped_contours_with_scratch(raw_contours, anchor, out_verts, out_tris, scratch)
+    })
+}
 
-    let mut world_loops: Vec<Vec<[f32; 2]>> = Vec::with_capacity(raw_contours.len());
+fn triangulate_snapped_contours_with_scratch(
+    raw_contours: &[Vec<[f64; 2]>],
+    anchor: [f64; 2],
+    out_verts: &mut Vec<[f32; 2]>,
+    out_tris: &mut Vec<([usize; 3], u32)>,
+    scratch: &mut PlanarContourScratch,
+) -> bool {
+    let mut loop_count = 0usize;
     let (rx, ry) = (anchor[0].round(), anchor[1].round());
     let (mut can_snap_x, mut can_snap_y) = (rx.is_finite() && rx != 0.0, ry.is_finite() && ry != 0.0);
 
@@ -42,7 +213,12 @@ pub(super) fn triangulate_snapped_contours(
         if loop_pts.len() < 3 {
             continue;
         }
-        let mut world_loop = Vec::with_capacity(loop_pts.len());
+        if loop_count == scratch.loops.len() {
+            scratch.loops.push(Vec::new());
+        }
+        let world_loop = &mut scratch.loops[loop_count];
+        world_loop.clear();
+        world_loop.reserve(loop_pts.len());
         for &[lx, ly] in loop_pts {
             if !lx.is_finite() || !ly.is_finite() {
                 out_verts.clear();
@@ -82,34 +258,34 @@ pub(super) fn triangulate_snapped_contours(
             world_loop.pop();
         }
         if world_loop.len() >= 3 {
-            world_loops.push(world_loop);
+            loop_count += 1;
+        } else {
+            world_loop.clear();
         }
     }
 
-    if world_loops.is_empty() {
+    if loop_count == 0 {
         return true;
     }
 
     let snap_anchor = [if can_snap_x { rx } else { 0.0 }, if can_snap_y { ry } else { 0.0 }];
-    let mut cur_loops: Vec<Vec<[f32; 2]>> = world_loops
-        .into_iter()
-        .map(|loop_pts| {
-            loop_pts
-                .into_iter()
-                .map(|[wx, wy]| [
-                    (f64::from(wx) - snap_anchor[0]) as f32,
-                    (f64::from(wy) - snap_anchor[1]) as f32,
-                ])
-                .collect()
-        })
-        .collect();
+    // Subtracting +0.0 is a bit-exact identity for every finite f32 (including -0.0) in IEEE-754.
+    if snap_anchor != [0.0, 0.0] {
+        for loop_pts in &mut scratch.loops[..loop_count] {
+            for p in loop_pts {
+                p[0] = (f64::from(p[0]) - snap_anchor[0]) as f32;
+                p[1] = (f64::from(p[1]) - snap_anchor[1]) as f32;
+            }
+        }
+    }
 
     let base = out_verts.len();
     for pass in 0..3 {
-        if cur_loops.is_empty() {
+        if loop_count == 0 {
             return true;
         }
-        let (re_verts, re_tris) = triangulate_compound(&cur_loops, FillRule::NonZero);
+        let (re_verts, re_tris) =
+            triangulate_compound(&scratch.loops[..loop_count], FillRule::NonZero);
         if re_tris.is_empty() {
             return true;
         }
@@ -150,7 +326,9 @@ pub(super) fn triangulate_snapped_contours(
             for &([a, b, c], aa) in &re_tris {
                 out_tris.push(([a + base, b + base, c + base], aa));
             }
-            if !any_shifted || positive_tris_are_disjoint(out_verts, &out_tris[tris_before..]) {
+            if !any_shifted
+                || positive_tris_are_disjoint(out_verts, &out_tris[tris_before..], &mut scratch.boxes)
+            {
                 return true;
             }
             if pass == 2 {
@@ -169,7 +347,11 @@ pub(super) fn triangulate_snapped_contours(
                 }
             }
             if (any_shifted || any_flipped)
-                && !positive_tris_are_disjoint(out_verts, &out_tris[tris_before..])
+                && !positive_tris_are_disjoint(
+                    out_verts,
+                    &out_tris[tris_before..],
+                    &mut scratch.boxes,
+                )
             {
                 out_verts.clear();
                 out_tris.clear();
@@ -180,7 +362,8 @@ pub(super) fn triangulate_snapped_contours(
             }
             return true;
         }
-        cur_loops = extract_snapped_boundary_loops(re_world, &re_tris, snap_anchor);
+        scratch.loops = extract_snapped_boundary_loops(re_world, &re_tris, snap_anchor);
+        loop_count = scratch.loops.len();
         out_verts.truncate(base);
     }
     true
@@ -189,7 +372,12 @@ pub(super) fn triangulate_snapped_contours(
 /// Verifies via a bounded X-sweep and conservative Separating Axis Theorem (SAT) test that no two
 /// emitted positive-area CCW triangles overlap in positive area. Fails closed (`false`) on any
 /// overlap, uncertain separation, non-finite coordinate, or probe-budget overflow.
-fn positive_tris_are_disjoint(verts: &[[f32; 2]], tris: &[([usize; 3], u32)]) -> bool {
+fn positive_tris_are_disjoint(
+    verts: &[[f32; 2]],
+    tris: &[([usize; 3], u32)],
+    boxes: &mut Vec<([f64; 4], usize)>,
+) -> bool {
+    boxes.clear();
     if tris.len() <= 1 {
         return true;
     }
@@ -197,7 +385,7 @@ fn positive_tris_are_disjoint(verts: &[[f32; 2]], tris: &[([usize; 3], u32)]) ->
         let p = verts[idx];
         [f64::from(p[0]), f64::from(p[1])]
     };
-    let mut boxes: Vec<([f64; 4], usize)> = Vec::with_capacity(tris.len());
+    boxes.reserve(tris.len());
     for (ti, &([a, b, c], _)) in tris.iter().enumerate() {
         let (pa, pb, pc) = (to64(a), to64(b), to64(c));
         let min_x = pa[0].min(pb[0]).min(pc[0]);
@@ -209,7 +397,7 @@ fn positive_tris_are_disjoint(verts: &[[f32; 2]], tris: &[([usize; 3], u32)]) ->
         }
         boxes.push(([min_x, max_x, min_y, max_y], ti));
     }
-    rune_core::sort::small_sort_unstable_by(&mut boxes, |a, b| {
+    rune_core::sort::small_sort_unstable_by(boxes, |a, b| {
         a.0[0].total_cmp(&b.0[0]).then(a.1.cmp(&b.1)).is_lt()
     });
 
@@ -293,124 +481,151 @@ pub(super) fn expand_piece_contours_capped(
     join: LineJoin,
     miter_limit: f64,
 ) -> Vec<Vec<[f64; 2]>> {
-    let mut clean: Vec<[f64; 2]> = Vec::with_capacity(points.len());
-    for &p in points {
-        if clean.last().is_none_or(|&prev| dist2_sq(prev, p) > GEOM_EPS * GEOM_EPS) {
-            clean.push(p);
-        }
-    }
-    if closed {
-        while clean.len() > 1 && dist2_sq(clean[0], clean[clean.len() - 1]) <= GEOM_EPS * GEOM_EPS {
-            clean.pop();
-        }
-    }
-    collapse_collinear_vertices(&mut clean, closed);
-    if clean.is_empty() {
+    if points.is_empty() {
         return Vec::new();
     }
-    if clean.len() == 1 {
-        return expand_dot(clean[0], dot_dir, hw, start_cap);
-    }
-
-    let n_pts = clean.len();
-    let m = if closed { n_pts } else { n_pts - 1 };
-    let (mut starts, mut dirs, mut left_n, mut right_n, mut lens) = (
-        Vec::with_capacity(m),
-        Vec::with_capacity(m),
-        Vec::with_capacity(m),
-        Vec::with_capacity(m),
-        Vec::with_capacity(m),
-    );
-    for i in 0..m {
-        let (a, b) = (clean[i], clean[(i + 1) % n_pts]);
-        let l = (b[0] - a[0]).hypot(b[1] - a[1]);
-        if l <= GEOM_EPS {
-            continue;
-        }
-        let d = [(b[0] - a[0]) / l, (b[1] - a[1]) / l];
-        starts.push(a);
-        dirs.push(d);
-        left_n.push([-d[1], d[0]]);
-        right_n.push([d[1], -d[0]]);
-        lens.push(l);
-    }
-    let m = dirs.len();
-    if m == 0 {
-        return expand_dot(clean[0], dot_dir, hw, start_cap);
-    }
-
-    let push_right = |out: &mut Vec<[f64; 2]>, prev: usize, cur: usize, p: [f64; 2]| {
-        let cross = dirs[prev][0] * dirs[cur][1] - dirs[prev][1] * dirs[cur][0];
-        let dot = dirs[prev][0] * dirs[cur][0] + dirs[prev][1] * dirs[cur][1];
-        if cross > GEOM_EPS {
-            push_outer_join(out, p, right_n[prev], right_n[cur], dot, hw, join, miter_limit);
-        } else if cross < -GEOM_EPS {
-            push_inner_join(out, p, right_n[prev], right_n[cur], -cross, dot, lens[prev], lens[cur], hw);
-        } else if dot < 0.0 {
-            out.push(offset_pt(p, right_n[prev], hw));
-            if join == LineJoin::Round {
-                push_ccw_arc(out, p, right_n[prev], PI, hw);
+    with_contour_scratch(|scratch| {
+        let clean = &mut scratch.clean;
+        clean.clear();
+        clean.reserve(points.len());
+        for &p in points {
+            if clean.last().is_none_or(|&prev| dist2_sq(prev, p) > GEOM_EPS * GEOM_EPS) {
+                clean.push(p);
             }
-            out.push(offset_pt(p, right_n[cur], hw));
         }
-    };
-    let push_left = |out: &mut Vec<[f64; 2]>, prev: usize, cur: usize, p: [f64; 2]| {
-        let cross = dirs[prev][0] * dirs[cur][1] - dirs[prev][1] * dirs[cur][0];
-        let dot = dirs[prev][0] * dirs[cur][0] + dirs[prev][1] * dirs[cur][1];
-        if cross < -GEOM_EPS {
-            push_outer_join(out, p, left_n[cur], left_n[prev], dot, hw, join, miter_limit);
-        } else if cross > GEOM_EPS {
-            push_inner_join(out, p, left_n[cur], left_n[prev], cross, dot, lens[prev], lens[cur], hw);
-        } else if dot < 0.0 {
-            out.push(offset_pt(p, left_n[cur], hw));
-            out.push(p);
-            out.push(offset_pt(p, left_n[prev], hw));
+        if closed {
+            while clean.len() > 1
+                && dist2_sq(clean[0], clean[clean.len() - 1]) <= GEOM_EPS * GEOM_EPS
+            {
+                clean.pop();
+            }
         }
-    };
+        collapse_collinear_vertices(clean, closed);
+        if clean.is_empty() {
+            return Vec::new();
+        }
+        if clean.len() == 1 {
+            return expand_dot(clean[0], dot_dir, hw, start_cap);
+        }
 
-    if closed {
-        let (mut right, mut left) = (Vec::with_capacity(m * 2), Vec::with_capacity(m * 2));
-        for (i, &start) in starts.iter().enumerate() {
-            push_right(&mut right, (i + m - 1) % m, i, start);
+        let clean = scratch.clean.as_slice();
+        let n_pts = clean.len();
+        let m = if closed { n_pts } else { n_pts - 1 };
+        let (starts, dirs, left_n, right_n, lens) = (
+            &mut scratch.starts,
+            &mut scratch.dirs,
+            &mut scratch.left_n,
+            &mut scratch.right_n,
+            &mut scratch.lens,
+        );
+        starts.clear();
+        dirs.clear();
+        left_n.clear();
+        right_n.clear();
+        lens.clear();
+        starts.reserve(m);
+        dirs.reserve(m);
+        left_n.reserve(m);
+        right_n.reserve(m);
+        lens.reserve(m);
+        for i in 0..m {
+            let (a, b) = (clean[i], clean[(i + 1) % n_pts]);
+            let l = (b[0] - a[0]).hypot(b[1] - a[1]);
+            if l <= GEOM_EPS {
+                continue;
+            }
+            let d = [(b[0] - a[0]) / l, (b[1] - a[1]) / l];
+            starts.push(a);
+            dirs.push(d);
+            left_n.push([-d[1], d[0]]);
+            right_n.push([d[1], -d[0]]);
+            lens.push(l);
         }
-        for i in (0..m).rev() {
-            push_left(&mut left, (i + m - 1) % m, i, starts[i]);
+        let (starts, dirs, left_n, right_n, lens) = (
+            scratch.starts.as_slice(),
+            scratch.dirs.as_slice(),
+            scratch.left_n.as_slice(),
+            scratch.right_n.as_slice(),
+            scratch.lens.as_slice(),
+        );
+        let m = dirs.len();
+        if m == 0 {
+            return expand_dot(clean[0], dot_dir, hw, start_cap);
         }
-        vec![right, left]
-    } else {
-        let mut poly = Vec::with_capacity(m * 4 + 8);
-        let (p0, pm, last) = (clean[0], clean[n_pts - 1], m - 1);
-        let ext = |n: [f64; 2], d: [f64; 2], s: f64, c: LineCap| {
-            if c == LineCap::Square { [n[0] + d[0] * s, n[1] + d[1] * s] } else { n }
+
+        let push_right = |out: &mut Vec<[f64; 2]>, prev: usize, cur: usize, p: [f64; 2]| {
+            let cross = dirs[prev][0] * dirs[cur][1] - dirs[prev][1] * dirs[cur][0];
+            let dot = dirs[prev][0] * dirs[cur][0] + dirs[prev][1] * dirs[cur][1];
+            if cross > GEOM_EPS {
+                push_outer_join(out, p, right_n[prev], right_n[cur], dot, hw, join, miter_limit);
+            } else if cross < -GEOM_EPS {
+                push_inner_join(out, p, right_n[prev], right_n[cur], -cross, dot, lens[prev], lens[cur], hw);
+            } else if dot < 0.0 {
+                out.push(offset_pt(p, right_n[prev], hw));
+                if join == LineJoin::Round {
+                    push_ccw_arc(out, p, right_n[prev], PI, hw);
+                }
+                out.push(offset_pt(p, right_n[cur], hw));
+            }
         };
-        let (r0, l0) = start_cut_rl.unwrap_or_else(|| {
-            (
-                offset_pt(p0, ext(right_n[0], dirs[0], -1.0, start_cap), hw),
-                offset_pt(p0, ext(left_n[0], dirs[0], -1.0, start_cap), hw),
-            )
-        });
-        let (r1, l1) = end_cut_rl.unwrap_or_else(|| {
-            (
-                offset_pt(pm, ext(right_n[last], dirs[last], 1.0, end_cap), hw),
-                offset_pt(pm, ext(left_n[last], dirs[last], 1.0, end_cap), hw),
-            )
-        });
-        poly.push(r0);
-        for (i, &start) in starts.iter().enumerate().skip(1) {
-            push_right(&mut poly, i - 1, i, start);
+        let push_left = |out: &mut Vec<[f64; 2]>, prev: usize, cur: usize, p: [f64; 2]| {
+            let cross = dirs[prev][0] * dirs[cur][1] - dirs[prev][1] * dirs[cur][0];
+            let dot = dirs[prev][0] * dirs[cur][0] + dirs[prev][1] * dirs[cur][1];
+            if cross < -GEOM_EPS {
+                push_outer_join(out, p, left_n[cur], left_n[prev], dot, hw, join, miter_limit);
+            } else if cross > GEOM_EPS {
+                push_inner_join(out, p, left_n[cur], left_n[prev], cross, dot, lens[prev], lens[cur], hw);
+            } else if dot < 0.0 {
+                out.push(offset_pt(p, left_n[cur], hw));
+                out.push(p);
+                out.push(offset_pt(p, left_n[prev], hw));
+            }
+        };
+
+        if closed {
+            let (mut right, mut left) = (Vec::with_capacity(m * 2), Vec::with_capacity(m * 2));
+            for (i, &start) in starts.iter().enumerate() {
+                push_right(&mut right, (i + m - 1) % m, i, start);
+            }
+            for i in (0..m).rev() {
+                push_left(&mut left, (i + m - 1) % m, i, starts[i]);
+            }
+            vec![right, left]
+        } else {
+            let mut poly = Vec::with_capacity(m * 4 + 8);
+            let (p0, pm, last) = (clean[0], clean[n_pts - 1], m - 1);
+            let ext = |n: [f64; 2], d: [f64; 2], s: f64, c: LineCap| {
+                if c == LineCap::Square { [n[0] + d[0] * s, n[1] + d[1] * s] } else { n }
+            };
+            let (r0, l0) = start_cut_rl.unwrap_or_else(|| {
+                (
+                    offset_pt(p0, ext(right_n[0], dirs[0], -1.0, start_cap), hw),
+                    offset_pt(p0, ext(left_n[0], dirs[0], -1.0, start_cap), hw),
+                )
+            });
+            let (r1, l1) = end_cut_rl.unwrap_or_else(|| {
+                (
+                    offset_pt(pm, ext(right_n[last], dirs[last], 1.0, end_cap), hw),
+                    offset_pt(pm, ext(left_n[last], dirs[last], 1.0, end_cap), hw),
+                )
+            });
+            poly.push(r0);
+            for (i, &start) in starts.iter().enumerate().skip(1) {
+                push_right(&mut poly, i - 1, i, start);
+            }
+            poly.push(r1);
+            if end_cap == LineCap::Round && end_cut_rl.is_none() {
+                push_ccw_arc(&mut poly, pm, right_n[last], PI, hw);
+            }
+            poly.push(l1);
+            for i in (1..m).rev() {
+                push_left(&mut poly, i - 1, i, starts[i]);
+            }
+            poly.push(l0);
+            if start_cap == LineCap::Round && start_cut_rl.is_none() {
+                push_ccw_arc(&mut poly, p0, left_n[0], PI, hw);
+            }
+            vec![poly]
         }
-        poly.push(r1);
-        if end_cap == LineCap::Round && end_cut_rl.is_none() {
-            push_ccw_arc(&mut poly, pm, right_n[last], PI, hw);
-        }
-        poly.push(l1);
-        for i in (1..m).rev() {
-            push_left(&mut poly, i - 1, i, starts[i]);
-        }
-        poly.push(l0);
-        if start_cap == LineCap::Round && start_cut_rl.is_none() {
-            push_ccw_arc(&mut poly, p0, left_n[0], PI, hw);
-        }
-        vec![poly]
-    }
+    })
 }

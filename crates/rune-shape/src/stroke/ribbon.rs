@@ -15,13 +15,13 @@ use super::joins::{arc_steps, collapse_collinear_vertices, offset_pt};
 use super::simple::{SimpleScratch, boundary_is_simple};
 use super::{GEOM_EPS, LineCap, LineJoin, dist2_sq};
 
-const MAX_RETAINED_PTS: usize = 4_096;
+pub(super) const MAX_RETAINED_PTS: usize = 4_096;
 const MAX_RETAINED_VERTS: usize = 16_384;
-const MAX_RETAINED_TRIS: usize = 24_576;
+pub(super) const MAX_RETAINED_TRIS: usize = 24_576;
 
-const ACTIVE_TRIM_PTS: usize = 1_024;
+pub(super) const ACTIVE_TRIM_PTS: usize = 1_024;
 const ACTIVE_TRIM_VERTS: usize = 4_096;
-const ACTIVE_TRIM_TRIS: usize = 6_144;
+pub(super) const ACTIVE_TRIM_TRIS: usize = 6_144;
 
 /// Minimum segment count at which localized hybrid direct-ribbon + local-patch decomposition
 /// beats full-polyline planar fallback.
@@ -184,7 +184,7 @@ impl StrokeScratch {
 }
 
 #[inline]
-fn trim_vec<T>(v: &mut Vec<T>, max_cap: usize) {
+pub(super) fn trim_vec<T>(v: &mut Vec<T>, max_cap: usize) {
     v.clear();
     if v.capacity() > max_cap {
         *v = Vec::new();
@@ -201,6 +201,8 @@ pub(super) fn clear_stroke_scratch() {
             scratch.clear_all();
         }
     });
+    super::contours::clear_contour_scratch();
+    crate::planar::clear_planar_scratch();
 }
 
 pub(super) fn trim_stroke_scratch() {
@@ -209,11 +211,15 @@ pub(super) fn trim_stroke_scratch() {
             scratch.trim_active();
         }
     });
+    super::contours::trim_contour_scratch_active();
+    crate::planar::trim_planar_scratch(ACTIVE_TRIM_PTS);
 }
 
 #[cfg(test)]
 pub(crate) fn stroke_scratch_bytes() -> usize {
     STROKE_SCRATCH.with(|cell| cell.borrow().heap_bytes())
+        + super::contours::contour_scratch_bytes()
+        + crate::planar::planar_scratch_bytes()
 }
 
 pub(super) fn with_stroke_scratch<R>(f: impl FnOnce(&mut StrokeScratch) -> R) -> R {
