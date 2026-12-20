@@ -457,7 +457,7 @@ fn classify_rigid(rt: &RuntimeCore, ctx: &RecordCtx, inst_range: &Range<usize>, 
             // `keep_scan::static_ok` always excludes `!n.live.is_empty()`, so validate the
             // moving root's own keep invariants directly (matching `content/live_fill.rs`).
             let flags = k.scan_flags.get(j).copied().unwrap_or(0);
-            static_ok_ignoring_live(m) && dynamic_ok(rt, j, flags) && (flags & SCAN_DYNAMIC_EXCL) == 0
+            static_ok_ignoring_live(m) && dynamic_ok(rt, j, flags) && (flags & SCAN_DYNAMIC_EXCL) == 0 && !rt.subtree_exiting(j)
                 && !rec.has_marker() && rec.layout_vis()
                 && (m.vis.icon.is_none() || !rt.text.has_animated_icons())
                 && ((m.text().is_none() && m.vis.icon.is_none()) || rt.text.atlas.missed() == 0)
