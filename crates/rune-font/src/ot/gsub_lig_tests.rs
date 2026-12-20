@@ -601,7 +601,7 @@ fn gsub_lig_lut_mutation_refreshes_run_mask_and_gdef() {
     let cmap = [
         ('a', 1), ('b', 2), ('m', 3), ('d', 5), ('e', 6), ('c', 7), ('x', 9), ('y', 10),
     ];
-    let sfnt = build_synth_font(12, &cmap, Some(gsub_raw), Some(gpos_raw), Some(gdef_raw));
+    let sfnt = build_synth_font(12, &cmap, Some(gsub_raw), Some(gpos_raw), Some(gdef_raw.clone()));
     let font = FontRef::from_data(&sfnt).unwrap();
     let data = ShaperData::new(&font);
     let shaper = data.shaper(&font).build();
