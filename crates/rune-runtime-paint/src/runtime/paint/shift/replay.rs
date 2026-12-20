@@ -53,11 +53,26 @@ fn shifted_cold_remap_miss(h: &mut Inh, old_cold: u32, parent_idx: Option<usize>
     }
 }
 
-#[inline(never)]
-fn set_shifted_group_rect(old_cold: u32, new_gr: [f32; 4], parent_idx: Option<usize>, inh_scratch: &[Inh], inh_cold: &mut Vec<InhCold>, prev_cold: &[InhCold]) -> u32 {
-    let mut cold = if old_cold == 0 { InhCold::DEFAULT } else { prev_cold[old_cold as usize - 1] };
+#[cold] #[inline(never)]
+fn set_shifted_group_rect_slow(src: &InhCold, new_gr: [f32; 4], parent_cold: u32, inh_cold: &mut Vec<InhCold>) -> u32 {
+    let mut cold = *src;
     cold.group_rect = new_gr;
-    intern_inh_cold_with_parent(parent_idx, inh_scratch, inh_cold, &cold, true)
+    inh::store_inh_cold_in(inh_cold, parent_cold, &cold, true)
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+fn set_shifted_group_rect(old_cold: u32, new_gr: [f32; 4], parent_idx: Option<usize>, inh_scratch: &[Inh], inh_cold: &mut Vec<InhCold>, prev_cold: &[InhCold]) -> u32 {
+    let (parent_cold, slot) = (parent_idx.map_or(0, |p| inh_scratch[p].cold), inh_cold.len());
+    let src = if old_cold == 0 { &InhCold::DEFAULT } else { &prev_cold[old_cold as usize - 1] };
+    let start = slot.saturating_sub(8);
+    let ne = |r: [f32; 4]| r[1] != new_gr[1] || r != new_gr;
+    if ne(InhCold::DEFAULT.group_rect) && (parent_cold == 0 || inh_cold.get(parent_cold as usize - 1).is_none_or(|p| ne(p.group_rect))) && inh_cold[start..].iter().all(|e| ne(e.group_rect)) {
+        inh_cold.push(*src);
+        inh_cold[slot].group_rect = new_gr;
+        debug_assert!(inh_cold[slot] != InhCold::DEFAULT && (parent_cold == 0 || inh_cold.get(parent_cold as usize - 1).is_none_or(|p| *p != inh_cold[slot])) && inh_cold[start..slot].iter().all(|e| *e != inh_cold[slot]));
+        return (slot + 1) as u32;
+    }
+    set_shifted_group_rect_slow(src, new_gr, parent_cold, inh_cold)
 }
 
 #[inline(always)]
