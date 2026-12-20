@@ -13,10 +13,11 @@ use crate::split::data::{coalesce_data_segments, collect_indexed_data_segments, 
 use crate::split::dense::{DenseBitSet, DenseMap, check_dense_index, checked_dense_value};
 use crate::split::graph::Owner;
 use crate::split::patch::{
-    DeferredFuncOffsetPatch, PatchMaps, apply_deferred_func_offsets, encode_func_type,
-    encode_global_type, encode_memory_type, encode_table_type, patch_code_relocs,
-    read_uleb128_u32, write_custom_section, write_section, write_sleb128_i64,
-    write_str, write_uleb128_u32,
+    BodyEmitScratch, DeferredFuncOffsetPatch, PatchMaps, apply_deferred_func_offsets,
+    encode_func_type, encode_global_type, encode_memory_type, encode_table_type,
+    find_func_index_reloc_symbol, has_overlapping_range, patch_code_relocs_into, read_uleb128_u32,
+    remap_deferred_in_op, write_custom_section, write_section, write_sleb128_i64, write_str,
+    write_uleb128_u32,
 };
 use crate::split::plan::{ModulePlan, PlannedElemTarget, PlannedExportTarget};
 use crate::split::reloc::{LinkingSymbol, ParsedModule};
@@ -367,37 +368,40 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
         let mut sec = Vec::new();
         write_uleb128_u32(def_func_types.len() as u32, &mut sec);
         let mut deferred_code_patches: Vec<(usize, DeferredFuncOffsetPatch)> = Vec::new();
+        let mut scratch = BodyEmitScratch::default();
 
         for &f in &plan.defined_funcs {
             let off = module.defined_func_offset(f).ok_or_else(|| {
                 error_fmt(format_args!("missing body for defined function {f}"))
             })?;
             let body = &module.bodies[off];
-            let mut patched_body = module.raw[body.body_range.clone()].to_vec();
-            let (patched_ranges, body_deferred) =
-                patch_code_relocs(module, &body.relocs, &patch_maps, &mut patched_body)?;
-
-            let mut final_body = Vec::with_capacity(patched_body.len());
-            let locals_len = body.ops_start - body.body_range.start;
-            final_body.extend_from_slice(&patched_body[..locals_len]);
-            let remapped_deferred = rewrite_body_ops(
-                &module.raw,
-                &patched_body,
-                body.body_range.start,
-                body.ops_start..body.body_range.end,
-                &patched_ranges,
-                &body_deferred,
-                &maps,
-                &mut final_body,
+            patch_code_relocs_into(
+                module,
+                &module.raw[body.body_range.clone()],
+                &body.relocs,
+                &patch_maps,
+                &mut scratch,
             )?;
 
-            write_uleb128_u32(final_body.len() as u32, &mut sec);
+            scratch.final_body.clear();
+            scratch.final_body.reserve(scratch.patched_body.len());
+            let locals_len = body.ops_start - body.body_range.start;
+            scratch.final_body.extend_from_slice(&scratch.patched_body[..locals_len]);
+            rewrite_body_ops(
+                &module.raw,
+                body.body_range.start,
+                body.ops_start..body.body_range.end,
+                &maps,
+                &mut scratch,
+            )?;
+
+            write_uleb128_u32(scratch.final_body.len() as u32, &mut sec);
             let body_sec_base = sec.len();
             func_code_offsets.insert(f, checked_dense_value(body_sec_base, "function code offset")?);
-            for d in remapped_deferred {
+            for &d in &scratch.remapped_deferred {
                 deferred_code_patches.push((body_sec_base, d));
             }
-            sec.extend_from_slice(&final_body);
+            sec.extend_from_slice(&scratch.final_body);
         }
         for (&(split_f, slot), &out_ty) in plan.trampolines.iter().zip(&trampoline_types) {
             let func_ty = &maps.types[out_ty as usize];
@@ -531,19 +535,17 @@ fn emit_trampoline_body(param_count: u32, table_slot: u32, type_idx: u32) -> Vec
 
 fn rewrite_body_ops(
     raw: &[u8],
-    patched_body: &[u8],
     body_start_in_file: usize,
     ops_range: Range<usize>,
-    patched_ranges: &[Range<usize>],
-    deferred: &[DeferredFuncOffsetPatch],
     maps: &IndexMaps,
-    out: &mut Vec<u8>,
-) -> Result<Vec<DeferredFuncOffsetPatch>, CliError> {
-    let reader = BinaryReader::new(&raw[ops_range.clone()], ops_range.start);
-    let ops: Vec<(Operator<'_>, usize)> = OperatorsReader::new(reader)
-        .into_iter_with_offsets()
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| error_fmt(format_args!("failed to decode operators: {err}")))?;
+    scratch: &mut BodyEmitScratch,
+) -> Result<(), CliError> {
+    let patched_body = scratch.patched_body.as_slice();
+    let patched_ranges = scratch.patched_ranges.as_slice();
+    let deferred = scratch.deferred.as_slice();
+    let out = &mut scratch.final_body;
+    let remapped_deferred = &mut scratch.remapped_deferred;
+
     let locals_len = ops_range.start - body_start_in_file;
     for d in deferred {
         if d.offset < locals_len {
@@ -553,35 +555,44 @@ fn rewrite_body_ops(
             )));
         }
     }
-    let mut remapped_deferred = Vec::with_capacity(deferred.len());
+    let deferred_sorted = deferred.is_sorted_by_key(|d| d.offset);
+    remapped_deferred.clear();
+    remapped_deferred.reserve(deferred.len());
 
-    for idx in 0..ops.len() {
-        let (op, start) = &ops[idx];
-        let end = ops.get(idx + 1).map(|(_, next)| *next).unwrap_or(ops_range.end);
+    let reader = BinaryReader::new(&raw[ops_range.clone()], ops_range.start);
+    let mut ops = OperatorsReader::new(reader).into_iter_with_offsets().peekable();
+    let (mut def_cur, mut range_cur) = (0usize, 0usize);
+
+    while let Some(item) = ops.next() {
+        let (op, start) =
+            item.map_err(|err| error_fmt(format_args!("failed to decode operators: {err}")))?;
+        let end = match ops.peek() {
+            Some(Ok((_, next))) => *next,
+            Some(Err(err)) => {
+                return Err(error_fmt(format_args!("failed to decode operators: {err}")));
+            }
+            None => ops_range.end,
+        };
         let rel_start = start - body_start_in_file;
         let rel_end = end - body_start_in_file;
         let out_pos = out.len();
 
-        for d in deferred {
-            let width = if d.is_64 { 8usize } else { 4usize };
-            if rel_start <= d.offset && d.offset.checked_add(width).is_some_and(|e| e <= rel_end) {
-                let offset = out_pos.checked_add(d.offset - rel_start).ok_or_else(|| {
-                    error_fmt(format_args!(
-                        "remapped deferred FunctionOffset offset overflows usize at {out_pos}"
-                    ))
-                })?;
-                remapped_deferred.push(DeferredFuncOffsetPatch { offset, ..*d });
-            }
+        if !deferred.is_empty() {
+            remap_deferred_in_op(
+                deferred,
+                deferred_sorted,
+                &mut def_cur,
+                rel_start..rel_end,
+                out_pos,
+                remapped_deferred,
+            )?;
         }
 
         // If any `reloc.CODE` patched inside this instruction, preserve the exact patched width!
-        let has_reloc = patched_ranges
-            .iter()
-            .any(|r| r.start < rel_end && rel_start < r.end);
-        if has_reloc {
+        if has_overlapping_range(patched_ranges, &mut range_cur, rel_start, rel_end) {
             out.extend_from_slice(&patched_body[rel_start..rel_end]);
         } else {
-            emit_remapped_or_raw_op(op, &patched_body[rel_start..rel_end], maps, out)?;
+            emit_remapped_or_raw_op(&op, &patched_body[rel_start..rel_end], maps, out)?;
         }
     }
     if remapped_deferred.len() != deferred.len() {
@@ -591,7 +602,7 @@ fn rewrite_body_ops(
             deferred.len()
         )));
     }
-    Ok(remapped_deferred)
+    Ok(())
 }
 
 fn rewrite_unrelocated_ops(
@@ -601,14 +612,18 @@ fn rewrite_unrelocated_ops(
     out: &mut Vec<u8>,
 ) -> Result<(), CliError> {
     let reader = BinaryReader::new(&raw[range.clone()], range.start);
-    let ops: Vec<(Operator<'_>, usize)> = OperatorsReader::new(reader)
-        .into_iter_with_offsets()
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| error_fmt(format_args!("failed to decode const expr: {err}")))?;
-    for idx in 0..ops.len() {
-        let (op, start) = &ops[idx];
-        let end = ops.get(idx + 1).map(|(_, next)| *next).unwrap_or(range.end);
-        emit_remapped_or_raw_op(op, &raw[*start..end], maps, out)?;
+    let mut ops = OperatorsReader::new(reader).into_iter_with_offsets().peekable();
+    while let Some(item) = ops.next() {
+        let (op, start) =
+            item.map_err(|err| error_fmt(format_args!("failed to decode const expr: {err}")))?;
+        let end = match ops.peek() {
+            Some(Ok((_, next))) => *next,
+            Some(Err(err)) => {
+                return Err(error_fmt(format_args!("failed to decode const expr: {err}")));
+            }
+            None => range.end,
+        };
+        emit_remapped_or_raw_op(&op, &raw[start..end], maps, out)?;
     }
     Ok(())
 }
@@ -733,27 +748,32 @@ fn collect_declared_ref_funcs(
             continue;
         }
         let reader = BinaryReader::new(&module.raw[body.ops_start..body.body_range.end], body.ops_start);
-        let ops: Vec<(Operator<'_>, usize)> = OperatorsReader::new(reader)
-            .into_iter_with_offsets()
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| error_fmt(format_args!("failed to decode operators: {e}")))?;
-        for (idx, (op, start)) in ops.iter().enumerate() {
+        let mut ops = OperatorsReader::new(reader).into_iter_with_offsets().peekable();
+        let relocs_sorted = body.relocs.is_sorted_by_key(|r| r.body_offset);
+        let mut reloc_cur = 0usize;
+        while let Some(item) = ops.next() {
+            let (op, start) =
+                item.map_err(|e| error_fmt(format_args!("failed to decode operators: {e}")))?;
             let Operator::RefFunc { function_index } = op else { continue };
-            let end = ops.get(idx + 1).map_or(body.body_range.end, |&(_, n)| n);
+            let end = match ops.peek() {
+                Some(Ok((_, next))) => *next,
+                Some(Err(e)) => {
+                    return Err(error_fmt(format_args!("failed to decode operators: {e}")));
+                }
+                None => body.body_range.end,
+            };
             let (rel_start, rel_end) = (start - body.body_range.start, end - body.body_range.start);
-            let target_in = body
-                .relocs
-                .iter()
-                .find(|r| {
-                    r.entry.ty == RelocationType::FunctionIndexLeb
-                        && rel_start <= r.body_offset
-                        && r.body_offset < rel_end
-                })
-                .and_then(|r| match module.linking.symbols.get(r.entry.index as usize) {
-                    Some(LinkingSymbol::Func { index, .. }) => Some(*index),
-                    _ => None,
-                })
-                .unwrap_or(*function_index);
+            let target_in = find_func_index_reloc_symbol(
+                &body.relocs,
+                relocs_sorted,
+                &mut reloc_cur,
+                rel_start..rel_end,
+            )
+            .and_then(|sym_idx| match module.linking.symbols.get(sym_idx as usize) {
+                Some(LinkingSymbol::Func { index, .. }) => Some(*index),
+                _ => None,
+            })
+            .unwrap_or(function_index);
             let out_idx = lookup_index(func_map, target_in, "ref.func", &plan.name)?;
             if !active_out.contains(out_idx) {
                 declared.insert(out_idx);
