@@ -328,8 +328,16 @@ impl Renderer {
             self.arm_damage_target(device, queue, rects, target, gate_pixels, kind);
             return;
         }
+        let spatial_active = self.uploads.has_active_spatial_nodes();
+        // Chunk-arena frames already cull per-chunk/sub-block inside `draw_chunks_inner` while
+        // preserving full-span pipeline selection; skip arm-time `O(N)` spatial culling there.
+        let chunk_spatial = spatial_active
+            && cfg!(any(feature = "uber-shaders", test))
+            && self.uploads.is_chunk_mode_active();
+        let spatial_viewport_ok =
+            !spatial_active || self.target_frame(None) == ([0.0, 0.0], [size.0, size.1]);
         let (mut draw, mut armed_count) = ([[0u32; 4]; MAX_RECTS], 0usize);
-        let culled = (is_current && !self.uploads.has_active_spatial_nodes())
+        let culled = (is_current && !chunk_spatial && spatial_viewport_ok)
             .then(|| {
                 let rect_count = rects.len().min(MAX_RECTS);
                 let mut i32_rects = [[0i32; 4]; MAX_RECTS];
@@ -338,10 +346,23 @@ impl Renderer {
                     (i32_rects[k], draw[k]) = (r, rect_to_u32(&r));
                 }
                 armed_count = rect_count;
+                let spatial_nodes = self.uploads.active_spatial_nodes();
+                let is_flat_core = matches!(self.uber, crate::variant::Uber::FlatCore);
+                let spatial_mode = cull::SpatialCullMode {
+                    flatten_layers: spatial_active
+                        && (is_flat_core || !crate::layers_core::fx_hooks::has_fx_renderer_hooks()),
+                    clip_ancestors: !is_flat_core,
+                };
                 let mut guard = lock(&self.damage);
                 let d = &mut *guard;
-                d.scratch
-                    .cull_instances(&mut d.runs, instances, size, &i32_rects[..rect_count])
+                d.scratch.cull_instances_spatial(
+                    &mut d.runs,
+                    instances,
+                    size,
+                    &i32_rects[..rect_count],
+                    spatial_nodes,
+                    spatial_mode,
+                )
             })
             .flatten();
         let armed_rects = if culled.is_some() {
