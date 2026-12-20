@@ -91,8 +91,9 @@ impl<K: Eq> SyntaxSessionPool<K> {
         self.entries.iter_mut().find_map(|(k, s)| (k == key).then_some(s))
     }
 
-    /// Inserts or replaces the session for `key`, marks it most-recently-used, evicts older
-    /// sessions over budget, and returns a mutable borrow of the active session.
+    /// Inserts or replaces the session for `key`, marks it most-recently-used, freezes settled
+    /// non-MRU sessions into compact storage, evicts older sessions over budget, and returns a
+    /// mutable borrow of the active session.
     pub fn open(&mut self, key: K, lang: Option<&str>, src: &str) -> &mut SyntaxSession {
         self.open_with_config(key, lang, src, SessionConfig::default())
     }
@@ -106,16 +107,18 @@ impl<K: Eq> SyntaxSessionPool<K> {
         config: SessionConfig,
     ) -> &mut SyntaxSession {
         if let Some(back) = self.promote_to_back(&key) {
+            // Freeze settled non-MRU sessions before resetting `key` so demoted live `Wasm`
+            // arenas (and browser `WebAssembly.Instance`s on `wasm32`) compact before allocation.
+            self.freeze_settled_prefix(back);
             let session = &mut self.entries[back].1;
             session.set_config(config);
             session.reset_with_lang(lang, src);
         } else {
-            // On browser `wasm32`, freeze settled older sessions before opening a new one so their
-            // live `WebAssembly.Instance`s drop immediately and stay within the 3 MiB budget.
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            for (_, existing) in &mut self.entries {
-                let _ = existing.freeze_if_ready();
-            }
+            // Freeze settled older sessions before opening a new one so their live `Wasm`
+            // linear-memory arenas (and isolated `WebAssembly.Instance`s on browser `wasm32`)
+            // drop immediately into compact storage instead of waiting for `trim_unused`.
+            let len = self.entries.len();
+            self.freeze_settled_prefix(len);
             let session = SyntaxSession::with_config(lang, src, config);
             self.evict_lru_with(Some(session.memory_bytes()), false, |_, _| {});
             self.entries.push_back((key, session));
@@ -323,6 +326,12 @@ impl<K: Eq> SyntaxSessionPool<K> {
         }
     }
 
+    fn freeze_settled_prefix(&mut self, count: usize) {
+        for (_, existing) in self.entries.iter_mut().take(count) {
+            let _ = existing.freeze_if_ready();
+        }
+    }
+
     fn promote_to_back(&mut self, key: &K) -> Option<usize> {
         let pos = self.entries.iter().position(|(k, _)| k == key)?;
         let back = self.entries.len() - 1;
@@ -387,5 +396,81 @@ impl<K: Eq> SyntaxSessionPool<K> {
 impl<K: Eq> Default for SyntaxSessionPool<K> {
     fn default() -> Self {
         Self::new(Self::DEFAULT_MAX_SESSIONS, Self::DEFAULT_MAX_BYTES)
+    }
+}
+
+#[cfg(test)]
+mod freeze_tests {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[test]
+    fn open_freezes_settled_non_mru_while_preserving_highlights_and_edit_rehydration() {
+        use super::super::{SyntaxSession, SyntaxSessionPool};
+
+        let mut src_a = String::new();
+        let mut src_b = String::new();
+        let mut src_c = String::new();
+        for i in 0..32 {
+            src_a.push_str(&format!("fn alpha_{i}(x: usize) -> usize {{ x + {i} }}\n"));
+            src_b.push_str(&format!("fn beta_{i}(x: usize) -> usize {{ x * {i} }}\n"));
+            src_c.push_str(&format!("fn gamma_{i}(x: usize) -> usize {{ x ^ {i} }}\n"));
+        }
+
+        let mut pool = SyntaxSessionPool::new(4, 16 << 20);
+        let a = pool.open("a.rs", Some("rust"), &src_a);
+        a.flush();
+        let want_a0 = a.line_highlights(0).unwrap();
+        let live_a_bytes = a.memory_bytes();
+        assert!(!a.is_compact(), "active MRU session stays live");
+
+        // Opening a new session freezes settled non-MRU `a.rs` and keeps `b.rs` live.
+        let b = pool.open("b.rs", Some("rust"), &src_b);
+        assert!(!b.is_compact() && b.is_pending());
+        let frozen_a = pool.peek(&"a.rs").unwrap();
+        let compact_a_bytes = frozen_a.memory_bytes();
+        assert!(frozen_a.is_compact(), "open must freeze settled non-MRU session");
+        assert!(compact_a_bytes * 5 < live_a_bytes);
+        assert_eq!(frozen_a.leased_bytes(), compact_a_bytes);
+
+        // Opening `c.rs` while `b.rs` is still pending leaves unsettled `b.rs` untouched.
+        pool.open("c.rs", Some("rust"), &src_c).flush();
+        let pending_b = pool.peek(&"b.rs").unwrap();
+        assert!(!pending_b.is_compact() && pending_b.is_pending());
+        assert!(!pool.peek(&"c.rs").unwrap().is_compact(), "flushed MRU session stays live");
+
+        // Re-opening an existing non-MRU key freezes the demoted settled MRU session `c.rs`.
+        pool.open("b.rs", Some("rust"), &src_b).flush();
+        assert!(pool.peek(&"c.rs").unwrap().is_compact(), "re-opening must freeze demoted settled MRU");
+        assert!(!pool.peek(&"b.rs").unwrap().is_compact());
+
+        // Reading a frozen session via `line_highlights_into` returns identical highlights without re-hydrating.
+        let mut buf = Vec::new();
+        let status = pool.peek_mut(&"a.rs").unwrap().line_highlights_into(0, &mut buf).unwrap();
+        assert_eq!(status, want_a0.status);
+        assert_eq!(buf, want_a0.highlights);
+        assert!(pool.peek(&"a.rs").unwrap().is_compact());
+
+        // Editing a frozen session transparently re-hydrates with identical tokens while leaving
+        // active `b.rs` warm across `with_session` until `trim_unused`.
+        let edited_a0 = pool
+            .with_session(&"a.rs", |s| {
+                s.apply_byte_edit(0..2, "pub fn").unwrap();
+                s.flush();
+                s.line_highlights(0).unwrap()
+            })
+            .unwrap();
+        assert!(!pool.peek(&"a.rs").unwrap().is_compact());
+        assert!(!pool.peek(&"b.rs").unwrap().is_compact());
+        let mut fresh = SyntaxSession::new(Some("rust"), &src_a.replacen("fn", "pub fn", 1));
+        fresh.flush();
+        assert_eq!(edited_a0.highlights, fresh.line_highlights(0).unwrap().highlights);
+
+        // Compaction before budget check retains settled `a.rs` under a tight byte budget.
+        let live_b_unflushed = SyntaxSession::new(Some("rust"), &src_b).memory_bytes();
+        let mut tight = SyntaxSessionPool::new(4, (live_a_bytes / 2) + live_b_unflushed);
+        tight.open("a.rs", Some("rust"), &src_a).flush();
+        let _ = tight.open("b.rs", Some("rust"), &src_b);
+        assert_eq!(tight.len(), 2);
+        assert!(tight.peek(&"a.rs").unwrap().is_compact());
+        assert!(!tight.peek(&"b.rs").unwrap().is_compact());
     }
 }
