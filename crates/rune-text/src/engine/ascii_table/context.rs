@@ -761,10 +761,29 @@ impl AsciiShapeTable {
             if whole_text {
                 self.can_shape(run_bytes, used_mask, text_is_plain_ascii, true)
             } else {
-                self.can_shape_in_context(full_bytes, run_range.clone(), used_mask, text_is_plain_ascii)
-                    || self.punct.get().and_then(Option::as_deref).is_some_and(|p| {
-                        punct::can_shape_with_punct_in_context(self, p, full_bytes, run_range, used_mask)
+                let adj_non_ascii = !text_is_plain_ascii
+                    && !run_bytes.is_empty()
+                    && (used_mask
+                        & (self.edge_context_unsafe_mask | self.non_ascii_context_unsafe_mask))
+                        != 0
+                    && ((run_range.start > 0 && full_bytes[run_range.start - 1] >= 0x80)
+                        || (run_range.end < full_bytes.len() && full_bytes[run_range.end] >= 0x80));
+                if !adj_non_ascii
+                    && self.can_shape_in_context(
+                        full_bytes,
+                        run_range.clone(),
+                        used_mask,
+                        text_is_plain_ascii,
+                    )
+                {
+                    true
+                } else {
+                    self.punct.get().and_then(Option::as_deref).is_some_and(|p| {
+                        punct::can_shape_with_punct_in_context(
+                            self, p, full_bytes, run_range, used_mask,
+                        )
                     })
+                }
             }
         } else {
             self.punct.get().and_then(Option::as_deref).is_some_and(|p| {

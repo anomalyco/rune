@@ -5,10 +5,14 @@
 use rune_unicode::Script as UnicodeScript;
 
 use super::super::ascii_table::{PUNCT_CHARS, UI_PUNCT_COUNT};
+use super::super::break_table::chromium_break_override;
 use super::super::unicode::{EmojiSegmentationCategory, Whitespace};
+use super::punct::{FLB_COUNT, chromium_break_override_ascii, fast_ext_lb};
 use super::{
-    Analysis, AnalysisMode, Analyzer, BaseDirection, BidiLevel, CharInfo, LineBreakConfig,
-    LineBreakStrictness, WordBreakMode,
+    ASCII_BASE_INFO, Analysis, AnalysisMode, Analyzer, BaseDirection, BidiLevel, CharInfo,
+    F_GRAPHEME_START, F_SOFT_WRAP, F_WORD_BOUNDARY, LATIN_ASCII_INFO, LineBreakConfig,
+    LineBreakStrictness, WordBreakMode, ascii_base_info, compute_ascii_base_info,
+    is_plain_ascii_bytes,
 };
 
 type InfoTuple = (UnicodeScript, Whitespace, EmojiSegmentationCategory, u16);
@@ -414,6 +418,199 @@ fn deterministic_prng_fuzz_matches_full_oracle() {
             cfg,
             &[],
             expect_hit,
+        );
+    }
+}
+
+#[test]
+fn single_pass_rollback_leaves_zero_stale_state_on_reused_analysis() {
+    let mut fast = Analyzer::new();
+    let mut oracle = Analyzer::new();
+    let mut got = Analysis::default();
+
+    let long_reject = format!("{}\u{2066}{}\u{4e2d}tail", "word ".repeat(20), "code ".repeat(20));
+    let rejected: &[&str] = &[
+        "\u{202f}abc\u{4e2d}def",
+        "\u{2066}abc\u{4e2d}def",
+        "\u{2066}abc\tdef",
+        "\u{2066}abc\u{007f}def",
+        "\u{2066}abc\x0bdef",
+        "\u{2066}a\u{2069}\n\u{4e2d}",
+        "\u{2014}abc\u{00e9}",
+        "a\tb",
+        "abc\0\u{202f}",
+        &long_reject,
+    ];
+
+    for &text in rejected {
+        for base_dir in [BaseDirection::Ltr, BaseDirection::Auto, BaseDirection::Rtl] {
+            for no_wrap in [false, true] {
+                let mode = AnalysisMode { byte_order_ltr: false, no_wrap };
+                // Dirty `got` with an RTL/LRI multi-paragraph result before each rejected call.
+                fast.analyze(
+                    "\u{2066}dirty\u{2069}\n\u{0645}\u{0631}\u{062d}\u{0628}\u{0627}",
+                    BaseDirection::Rtl,
+                    AnalysisMode::default(),
+                    LineBreakConfig::default(),
+                    &[],
+                    &mut got,
+                );
+                let hits_before = fast.fast_punct_hits;
+                fast.analyze(text, base_dir, mode, LineBreakConfig::default(), &[], &mut got);
+                assert_eq!(fast.fast_punct_hits, hits_before, "must not hit for {text:?}");
+
+                let mut want = Analysis::default();
+                if no_wrap {
+                    oracle.analyze_no_wrap(text, base_dir, false, None, &mut want);
+                } else {
+                    oracle.analyze_full_with(
+                        text,
+                        0,
+                        base_dir,
+                        false,
+                        LineBreakConfig::default(),
+                        &[],
+                        &mut want,
+                        &mut |_, _, _| false,
+                    );
+                }
+                assert!(!got.is_plain_ascii, "is_plain_ascii for {text:?}");
+                assert!(!got.is_plain_ascii_or_ui_punct, "is_plain_ascii_or_ui_punct for {text:?}");
+                assert_eq!(got.analyzed_text_len(), Some(text.len()));
+                assert_eq!(info_tuples(&got.info), info_tuples(&want.info), "info for {text:?}");
+                assert_eq!(got.levels, want.levels, "levels for {text:?}");
+                assert_eq!(got.paragraph_level, want.paragraph_level, "para_lvl for {text:?}");
+                assert_eq!(got.para_levels, want.para_levels, "para_levels for {text:?}");
+                assert_eq!(got.para_byte_levels, want.para_byte_levels, "para_bytes for {text:?}");
+            }
+        }
+    }
+
+    // Non-default line-break/word-break modes must preserve `is_plain_ascii_or_ui_punct`.
+    for cfg in [
+        LineBreakConfig { strictness: LineBreakStrictness::Anywhere, ..LineBreakConfig::default() },
+        LineBreakConfig { word_break: WordBreakMode::BreakAll, ..LineBreakConfig::default() },
+        LineBreakConfig { word_break: WordBreakMode::KeepAll, ..LineBreakConfig::default() },
+    ] {
+        for text in ["a \u{2014} b", "a \u{202f} b", "\u{202f}abc\u{4e2d}", "a\tb"] {
+            assert_parity(&mut fast, &mut oracle, text, BaseDirection::Ltr, AnalysisMode::default(), cfg, &[], false);
+        }
+    }
+}
+
+#[test]
+fn lookup_tables_and_plain_ascii_scanner_match_reference() {
+    let mut oracle = Analyzer::new();
+    let dyn_mask = F_GRAPHEME_START | F_WORD_BOUNDARY | F_SOFT_WRAP;
+    for b in 0_u8..128 {
+        let got = info_tuples(&[ascii_base_info(b)])[0];
+        let tbl = info_tuples(&[ASCII_BASE_INFO[usize::from(b)]])[0];
+        let computed = info_tuples(&[compute_ascii_base_info(b)])[0];
+        assert_eq!(got, tbl, "table entry mismatch for {b:#04x}");
+        assert_eq!(got, computed, "compute mismatch for {b:#04x}");
+
+        let buf = [b];
+        let s = std::str::from_utf8(&buf).unwrap();
+        let mut full = Analysis::default();
+        oracle.analyze_full_with(
+            s,
+            0,
+            BaseDirection::Ltr,
+            false,
+            LineBreakConfig::default(),
+            &[],
+            &mut full,
+            &mut |_, _, _| false,
+        );
+        let ref_t = info_tuples(&full.info)[0];
+        assert_eq!(
+            (got.0, got.1, got.2, got.3),
+            (ref_t.0, ref_t.1, ref_t.2, ref_t.3 & !dyn_mask),
+            "full-analyzer mismatch for {b:#04x}",
+        );
+        if b.is_ascii_alphabetic() {
+            let lat = info_tuples(&[LATIN_ASCII_INFO])[0];
+            assert_eq!(lat, (got.0, got.1, got.2, got.3 | F_GRAPHEME_START), "latin for {b:#04x}");
+        }
+    }
+
+    for b in 0x20_u8..=0x7E {
+        for a in 0x20_u8..=0x7E {
+            for pp in [None, Some('a'), Some('9'), Some(' '), Some('-'), Some('\u{2066}')] {
+                let want = chromium_break_override(pp, char::from(b), char::from(a));
+                if b != b' ' && a != b' ' {
+                    assert!(want.is_some(), "missing override for ({b:#04x}, {a:#04x})");
+                }
+                let got = chromium_break_override_ascii(
+                    pp.is_some_and(|c| c.is_ascii_alphanumeric()),
+                    b,
+                    a,
+                );
+                assert_eq!(got, want.unwrap_or(false), "mismatch for ({pp:?}, {b:#04x}, {a:#04x})");
+            }
+        }
+    }
+
+    let ref_fast_ext_lb = |eff_lb: u8, cur_lb: u8, is_loose: bool| -> Option<bool> {
+        match cur_lb {
+            2 => Some(false),
+            _ if eff_lb == 2 => Some(true),
+            11 => Some(false),
+            _ if matches!(eff_lb, 3 | 5 | 6) => Some(false),
+            3 => Some(eff_lb == 7),
+            6 | 10 | 7 => Some(false),
+            8 => Some(is_loose && eff_lb == 8),
+            9 => Some(eff_lb != 9),
+            _ if eff_lb == 4 => Some(false),
+            _ => None,
+        }
+    };
+    for e in 0..FLB_COUNT as u8 {
+        for c in 0..FLB_COUNT as u8 {
+            for is_loose in [false, true] {
+                assert_eq!(
+                    fast_ext_lb(e, c, is_loose),
+                    ref_fast_ext_lb(e, c, is_loose),
+                    "FAST_EXT_LB mismatch for ({e}, {c}, {is_loose})",
+                );
+            }
+        }
+    }
+
+    assert!(is_plain_ascii_bytes(&[]));
+    for len in 1..=25_usize {
+        for fill in [0x20_u8, b'a', 0x7E] {
+            let mut buf = vec![fill; len];
+            assert!(is_plain_ascii_bytes(&buf));
+            for pos in [0, len / 2, len - 1] {
+                for b in 0..=255_u8 {
+                    buf[pos] = b;
+                    let want = matches!(b, 0x20..=0x7E | b'\r' | b'\n');
+                    assert_eq!(is_plain_ascii_bytes(&buf), want, "len={len} pos={pos} b={b:#04x}");
+                }
+                buf[pos] = fill;
+            }
+        }
+    }
+
+    // Pure-ASCII fast path parity across newlines, hyphens, digits, and punctuation.
+    let mut fast = Analyzer::new();
+    for text in [
+        "hello world",
+        "a-1 -1  -1 9-0",
+        "line1\r\nline2\nline3\r",
+        "Section 123: Subsystem (Design) & [Invariants]?",
+        "a.b, c:d; e'f \"g\" 1,234.56",
+    ] {
+        assert_parity(
+            &mut fast,
+            &mut oracle,
+            text,
+            BaseDirection::Ltr,
+            AnalysisMode::default(),
+            LineBreakConfig::default(),
+            &[],
+            false,
         );
     }
 }

@@ -2,18 +2,72 @@
 
 #![forbid(unsafe_code)]
 
-use rune_unicode::line_break_boundaries;
+use std::iter::Peekable;
 
-use super::super::ascii_table::{PUNCT_CHARS, decode_punct_at, punct_tok};
+use rune_unicode::{LineBreakBoundaries, line_break_boundaries};
+
+use super::super::ascii_table::{PUNCT_CHARS, UI_PUNCT_COUNT, decode_punct_at, punct_tok};
 use super::super::break_table::chromium_break_override;
 use super::super::unicode::{EmojiSegmentationCategory, Whitespace};
 use super::super::{BaseDirection, BidiLevel};
 use super::{
     ASCII_WB, Analysis, Analyzer, CharInfo, F_CONTRIBUTES, F_GRAPHEME_START, F_L1_RESETTABLE,
-    F_L1_X9_TRANSPARENT, F_SOFT_WRAP, F_WORD_BOUNDARY, LineBreakConfig, LineBreakStrictness,
-    UnicodeScript, WB_CR, WB_EXTENDNUMLET, WB_LF, WB_MIDLETTER, WB_MIDNUM, WB_MIDNUMLET, WB_OTHER,
-    WB_SINGLE_QUOTE, WB_WSEGSPACE, ascii_base_info, ascii_is_word_boundary, line_break_options,
+    F_L1_X9_TRANSPARENT, F_SOFT_WRAP, F_WORD_BOUNDARY, LATIN_ASCII_INFO, LineBreakConfig,
+    LineBreakStrictness, UnicodeScript, WB_ALETTER, WB_CR, WB_EXTENDNUMLET, WB_LF, WB_MIDLETTER,
+    WB_MIDNUM, WB_MIDNUMLET, WB_OTHER, WB_SINGLE_QUOTE, WB_WSEGSPACE, ascii_base_info,
+    ascii_is_word_boundary, line_break_options,
 };
+
+struct AsciiBreakTable {
+    row_of: [u8; 95],
+    rows: [u128; 5],
+}
+
+static ASCII_BREAK_TABLE: AsciiBreakTable = {
+    let mut row_of = [0_u8; 95];
+    let mut rows = [0_u128; 5];
+    rows[0] = ((1_u128 << 94) - 1) << 0x21; // `' '` breaks before `0x21..=0x7E`, not `' '`.
+    let mut len = 1_usize;
+    let mut b = 0x21_u8;
+    while b <= 0x7E {
+        let mut row = 0_u128;
+        let mut a = 0x21_u8;
+        while a <= 0x7E {
+            match chromium_break_override(None, b as char, a as char) {
+                Some(true) => row |= 1_u128 << a,
+                Some(false) => {}
+                None => panic!("chromium_break_override must cover 0x21..=0x7E"),
+            }
+            a += 1;
+        }
+        let mut idx = 0_usize;
+        while idx < len && rows[idx] != row {
+            idx += 1;
+        }
+        if idx == len {
+            assert!(len < rows.len(), "AsciiBreakTable row overflow");
+            rows[len] = row;
+            len += 1;
+        }
+        row_of[(b - 0x20) as usize] = idx as u8;
+        b += 1;
+    }
+    assert!(len == rows.len(), "unused AsciiBreakTable rows");
+    AsciiBreakTable { row_of, rows }
+};
+
+/// Returns Chromium/Blink's break override for printable ASCII `before` and `after` (`0x20..=0x7E`),
+/// returning `false` when `after == b' '` (UAX #14 LB7).
+#[inline]
+pub(super) fn chromium_break_override_ascii(pp_alnum: bool, before: u8, after: u8) -> bool {
+    debug_assert!((0x20..=0x7E).contains(&before) && (0x20..=0x7E).contains(&after));
+    if before == b'-' && after.is_ascii_digit() {
+        return pp_alnum;
+    }
+    let row = ASCII_BREAK_TABLE.rows
+        [usize::from(ASCII_BREAK_TABLE.row_of[usize::from(before - 0x20)])];
+    (row & (1_u128 << after)) != 0
+}
 
 const SLOT_NNBSP: usize = 10;
 const SLOT_ZWSP: usize = 11;
@@ -104,6 +158,12 @@ const FLB_B2: u8 = 9;
 const FLB_CLOSE: u8 = 10;
 const FLB_CM: u8 = 11;
 const FLB_PR_PO: u8 = 12;
+pub(super) const FLB_COUNT: usize = 13;
+
+const FLB_RES_NO: u8 = 0;
+const FLB_RES_YES: u8 = 1;
+const FLB_RES_LOOSE: u8 = 2;
+const FLB_RES_FALLBACK: u8 = 3;
 
 const ASCII_FLB: [u8; 128] = {
     let mut t = [FLB_AL_NU; 128];
@@ -149,23 +209,67 @@ const fn punct_flb(slot: usize) -> u8 {
     }
 }
 
+const fn compute_fast_ext_lb(eff_lb: u8, cur_lb: u8) -> u8 {
+    match cur_lb {
+        FLB_ZW => FLB_RES_NO,                                          // LB7
+        _ if eff_lb == FLB_ZW => FLB_RES_YES,                          // LB8 (ZW ÷)
+        FLB_CM => FLB_RES_NO,                                          // LB9 (absorbed)
+        _ if matches!(eff_lb, FLB_GL | FLB_OP | FLB_QU) => FLB_RES_NO, // LB12, LB14, LB19/19a (!is_ea)
+        FLB_GL if eff_lb == FLB_BA_HY => FLB_RES_YES,                  // LB12a (BA|HY|HH ÷ GL)
+        FLB_GL | FLB_QU | FLB_CLOSE | FLB_BA_HY => FLB_RES_NO,         // LB12a, LB13, LB15d, LB19/19a, LB21
+        FLB_IN if eff_lb == FLB_IN => FLB_RES_LOOSE,                   // LB22 + CSS Loose relax_in
+        FLB_IN => FLB_RES_NO,                                          // LB22
+        FLB_B2 if eff_lb != FLB_B2 => FLB_RES_YES,                     // LB31
+        FLB_B2 => FLB_RES_NO,                                          // LB17
+        _ if eff_lb == FLB_AL_NU => FLB_RES_NO,                        // LB23/24/25/28/30 (!is_ea)
+        _ => FLB_RES_FALLBACK,                                         // rare contextual -> lazy lb_iter
+    }
+}
+
+static FAST_EXT_LB: [[u8; FLB_COUNT]; FLB_COUNT] = {
+    let mut t = [[FLB_RES_FALLBACK; FLB_COUNT]; FLB_COUNT];
+    let mut e = 0_usize;
+    while e < FLB_COUNT {
+        let mut c = 0_usize;
+        while c < FLB_COUNT {
+            t[e][c] = compute_fast_ext_lb(e as u8, c as u8);
+            c += 1;
+        }
+        e += 1;
+    }
+    t
+};
+
 /// Resolves context-free UAX #14 pairs for the extended ASCII+punct alphabet when
 /// `chromium_break_override` returned `None`, `ch != ' '`, `!cur_mand`, `!prev_mand`, and
 /// `p_ch.is_some()` (so `eff_lb` is never `FLB_NONE`, `FLB_BARRIER`, or `FLB_CM`).
 #[inline]
-const fn fast_ext_lb(eff_lb: u8, cur_lb: u8, is_loose: bool) -> Option<bool> {
-    match cur_lb {
-        FLB_ZW => Some(false),                                          // LB7
-        _ if eff_lb == FLB_ZW => Some(true),                            // LB8 (ZW ÷)
-        FLB_CM => Some(false),                                          // LB9 (absorbed)
-        _ if matches!(eff_lb, FLB_GL | FLB_OP | FLB_QU) => Some(false), // LB12, LB14, LB19/19a (!is_ea)
-        FLB_GL => Some(eff_lb == FLB_BA_HY),                            // LB12a (BA|HY|HH ÷ GL)
-        FLB_QU | FLB_CLOSE | FLB_BA_HY => Some(false),                  // LB13, LB15d, LB19/19a, LB21
-        FLB_IN => Some(is_loose && eff_lb == FLB_IN),                   // LB22 + CSS Loose relax_in
-        FLB_B2 => Some(eff_lb != FLB_B2),                               // LB17 / LB31
-        _ if eff_lb == FLB_AL_NU => Some(false),                        // LB23/24/25/28/30 (!is_ea)
-        _ => None,                                                      // rare contextual -> lazy lb_iter
+pub(super) fn fast_ext_lb(eff_lb: u8, cur_lb: u8, is_loose: bool) -> Option<bool> {
+    match FAST_EXT_LB[usize::from(eff_lb)][usize::from(cur_lb)] {
+        FLB_RES_NO => Some(false),
+        FLB_RES_YES => Some(true),
+        FLB_RES_LOOSE => Some(is_loose),
+        _ => None,
     }
+}
+
+type LazyLbIter<'a> = Option<Box<Peekable<LineBreakBoundaries<'a>>>>;
+
+#[cold]
+#[inline(never)]
+fn query_lb_fallback<'a>(
+    lb_iter: &mut LazyLbIter<'a>,
+    text: &'a str,
+    line_break: LineBreakConfig,
+    byte_pos: usize,
+) -> bool {
+    let iter = lb_iter.get_or_insert_with(|| {
+        Box::new(line_break_boundaries(text, line_break_options(line_break)).peekable())
+    });
+    while iter.peek().is_some_and(|&p| p < byte_pos) {
+        iter.next();
+    }
+    iter.peek() == Some(&byte_pos)
 }
 
 const LRI_VIRTUAL_BIT: u128 = 1_u128 << punct_tok(SLOT_LRI);
@@ -186,14 +290,19 @@ impl LtrIsolateState {
     }
 
     #[inline]
+    fn push_newline(&mut self, levels: &mut Vec<BidiLevel>, info: &[CharInfo]) {
+        let ci = levels.len();
+        levels.push(BidiLevel::new(0));
+        reset_trailing_l1(levels, info, self.para_start, ci);
+        self.depth = 0;
+        self.overflow_iso = 0;
+        self.para_start = ci + 1;
+    }
+
+    #[inline]
     fn push_ascii(&mut self, b: u8, levels: &mut Vec<BidiLevel>, info: &[CharInfo]) {
         if b == b'\r' || b == b'\n' {
-            let ci = levels.len();
-            levels.push(BidiLevel::new(0));
-            reset_trailing_l1(levels, info, self.para_start, ci);
-            self.depth = 0;
-            self.overflow_iso = 0;
-            self.para_start = ci + 1;
+            self.push_newline(levels, info);
         } else {
             levels.push(BidiLevel::new(self.depth * 2));
         }
@@ -323,58 +432,28 @@ impl Analyzer {
         byte_order_ltr: bool,
         line_break: LineBreakConfig,
         no_wrap_ranges: &[(usize, usize)],
-        punct_mask: u128,
         out: &mut Analysis,
     ) -> bool {
         let bytes = text.as_bytes();
         self.reserve_ascii_info(out, bytes.len());
-        let has_lri = (punct_mask & LRI_VIRTUAL_BIT) != 0;
         let is_loose = line_break.strictness == LineBreakStrictness::Loose;
-        let mut iso_state = (!byte_order_ltr && has_lri && base_dir != BaseDirection::Rtl)
-            .then(|| LtrIsolateState::new(&mut out.levels, bytes.len()));
-        let (mut pp_ch, mut p_ch) = (None, None);
+        let track_iso = !byte_order_ltr && base_dir != BaseDirection::Rtl;
+        let mut iso_state: Option<LtrIsolateState> = None;
+        let (mut saw_lri, mut saw_ext_punct) = (false, false);
+        let mut p_ch: Option<char> = None;
         let (mut pp_wb, mut p_wb) = (WB_OTHER, WB_OTHER);
         let (mut prev_cr, mut prev_mand, mut wseg_clean) = (false, false, false);
         let (mut eff_lb, mut i) = (FLB_NONE, 0_usize);
-        let mut lb_iter = None;
+        let mut lb_iter: LazyLbIter<'_> = None;
         while i < bytes.len() {
             let b = bytes[i];
-            let (slot, ch, len, cur_wb, cur_lb, cur_mand, mut info) = if b < 0x80 {
-                (
-                    0,
-                    char::from(b),
-                    1,
-                    ASCII_WB[usize::from(b)],
-                    ASCII_FLB[usize::from(b)],
-                    b == b'\n' || b == b'\r',
-                    ascii_base_info(b),
-                )
-            } else if let Some((slot, len)) = decode_punct_at(bytes, i) {
-                (
-                    slot,
-                    PUNCT_CHARS[slot],
-                    len,
-                    punct_wb(slot),
-                    punct_flb(slot),
-                    false,
-                    punct_base_info(slot),
-                )
-            } else {
-                out.clear();
-                return false;
-            };
-            let is_g = !(prev_cr && ch == '\n');
-            let is_w = if cur_wb == WB_FORMAT {
-                wseg_clean = false;
-                if i == 0 || p_wb == WB_CR || p_wb == WB_LF {
-                    pp_wb = WB_OTHER;
-                    p_wb = WB_OTHER;
-                    true
-                } else {
-                    false
+            if b.wrapping_sub(0x20) < 0x5F {
+                let mut run_end = i + 1;
+                while run_end < bytes.len() && bytes[run_end].wrapping_sub(0x20) < 0x5F {
+                    run_end += 1;
                 }
-            } else {
-                let boundary = if i == 0
+                let cur_wb = ASCII_WB[usize::from(b)];
+                let is_w = if i == 0
                     || (p_wb == WB_WSEGSPACE && cur_wb == WB_WSEGSPACE && !wseg_clean)
                 {
                     true
@@ -383,7 +462,11 @@ impl Analyzer {
                         cur_wb,
                         WB_MIDLETTER | WB_MIDNUMLET | WB_MIDNUM | WB_SINGLE_QUOTE
                     ) {
-                        next_non_format_wb(bytes, i + len)
+                        if i + 1 < run_end {
+                            ASCII_WB[usize::from(bytes[i + 1])]
+                        } else {
+                            next_non_format_wb(bytes, run_end)
+                        }
                     } else {
                         WB_OTHER
                     };
@@ -391,68 +474,207 @@ impl Analyzer {
                 };
                 pp_wb = p_wb;
                 p_wb = cur_wb;
-                wseg_clean = cur_wb == WB_WSEGSPACE;
-                boundary
-            };
-            let is_sw = if cur_mand || prev_mand {
-                false
-            } else if let Some(prev) = p_ch {
-                match chromium_break_override(pp_ch, prev, ch) {
-                    Some(v) => v,
-                    None if ch == ' ' => false,
-                    None => match fast_ext_lb(eff_lb, cur_lb, is_loose) {
+                // Because printable-ASCII spans are maximal, `prev` when `!prev_mand` is non-ASCII,
+                // so `chromium_break_override` always returns `None` here.
+                let is_sw = if prev_mand || b == b' ' {
+                    false
+                } else if let Some(prev) = p_ch {
+                    debug_assert!(!prev.is_ascii());
+                    match fast_ext_lb(eff_lb, ASCII_FLB[usize::from(b)], is_loose) {
                         Some(v) => v,
                         None => {
                             #[cfg(test)]
                             {
                                 self.fast_punct_lb_fallbacks += 1;
                             }
-                            let iter = lb_iter.get_or_insert_with(|| {
-                                line_break_boundaries(text, line_break_options(line_break))
-                                    .peekable()
-                            });
-                            while iter.peek().is_some_and(|&p| p < i) {
-                                iter.next();
-                            }
-                            iter.peek() == Some(&i)
+                            query_lb_fallback(&mut lb_iter, text, line_break, i)
                         }
-                    },
-                }
-            } else {
-                false
-            };
-            if is_g {
-                info.flags |= F_GRAPHEME_START;
-            }
-            if is_w {
-                info.flags |= F_WORD_BOUNDARY;
-            }
-            if is_sw {
-                info.flags |= F_SOFT_WRAP;
-            }
-            out.info.push(info);
-            if let Some(iso) = &mut iso_state {
-                if b < 0x80 {
-                    iso.push_ascii(b, &mut out.levels, &out.info);
+                    }
                 } else {
+                    false
+                };
+                let mut info = ascii_base_info(b);
+                info.flags |= F_GRAPHEME_START;
+                if is_w {
+                    info.flags |= F_WORD_BOUNDARY;
+                }
+                if is_sw {
+                    info.flags |= F_SOFT_WRAP;
+                }
+                out.info.push(info);
+                if i + 1 < run_end {
+                    let mut pp_alnum = p_ch.is_some_and(|c| c.is_ascii_alphanumeric());
+                    let mut p_b = b;
+                    let tail = &bytes[i + 1..run_end];
+                    out.info.extend(tail.iter().enumerate().map(|(off, &tb)| {
+                        if p_b.is_ascii_alphabetic() && tb.is_ascii_alphabetic() {
+                            (pp_alnum, p_b, pp_wb, p_wb) = (true, tb, WB_ALETTER, WB_ALETTER);
+                            return LATIN_ASCII_INFO;
+                        }
+                        let twb = ASCII_WB[usize::from(tb)];
+                        let next_wb = if matches!(
+                            twb,
+                            WB_MIDLETTER | WB_MIDNUMLET | WB_MIDNUM | WB_SINGLE_QUOTE
+                        ) {
+                            if off + 1 < tail.len() {
+                                ASCII_WB[usize::from(tail[off + 1])]
+                            } else {
+                                next_non_format_wb(bytes, run_end)
+                            }
+                        } else {
+                            WB_OTHER
+                        };
+                        let tw = ascii_is_word_boundary(pp_wb, p_wb, twb, next_wb);
+                        let tsw = chromium_break_override_ascii(pp_alnum, p_b, tb);
+                        let mut tinfo = ascii_base_info(tb);
+                        tinfo.flags |= F_GRAPHEME_START;
+                        if tw {
+                            tinfo.flags |= F_WORD_BOUNDARY;
+                        }
+                        if tsw {
+                            tinfo.flags |= F_SOFT_WRAP;
+                        }
+                        (pp_alnum, p_b, pp_wb, p_wb) = (p_b.is_ascii_alphanumeric(), tb, p_wb, twb);
+                        tinfo
+                    }));
+                }
+                if let Some(iso) = &mut iso_state {
+                    let lvl = BidiLevel::new(iso.depth * 2);
+                    out.levels.resize(out.levels.len() + (run_end - i), lvl);
+                }
+                let last_b = bytes[run_end - 1];
+                p_ch = Some(char::from(last_b));
+                eff_lb = ASCII_FLB[usize::from(last_b)];
+                wseg_clean = p_wb == WB_WSEGSPACE;
+                prev_cr = false;
+                prev_mand = false;
+                i = run_end;
+            } else if b == b'\r' || b == b'\n' {
+                let cur_wb = if b == b'\r' { WB_CR } else { WB_LF };
+                let is_g = !(prev_cr && b == b'\n');
+                let is_w = !(p_wb == WB_CR && b == b'\n');
+                pp_wb = p_wb;
+                p_wb = cur_wb;
+                wseg_clean = false;
+                let mut info = ascii_base_info(b);
+                if is_g {
+                    info.flags |= F_GRAPHEME_START;
+                }
+                if is_w {
+                    info.flags |= F_WORD_BOUNDARY;
+                }
+                out.info.push(info);
+                if let Some(iso) = &mut iso_state {
+                    iso.push_newline(&mut out.levels, &out.info);
+                }
+                eff_lb = FLB_BARRIER;
+                (p_ch, prev_cr, prev_mand) = (Some(char::from(b)), b == b'\r', true);
+                i += 1;
+            } else if b < 0x80 {
+                out.clear();
+                return false;
+            } else if let Some((slot, len)) = decode_punct_at(bytes, i) {
+                let ch = PUNCT_CHARS[slot];
+                let cur_wb = punct_wb(slot);
+                let cur_lb = punct_flb(slot);
+                let mut info = punct_base_info(slot);
+                info.flags |= F_GRAPHEME_START;
+                if slot >= UI_PUNCT_COUNT {
+                    saw_ext_punct = true;
+                    if slot == SLOT_LRI {
+                        saw_lri = true;
+                        if track_iso && iso_state.is_none() {
+                            let cur_len = out.info.len();
+                            out.levels.reserve(bytes.len());
+                            out.levels.resize(cur_len, BidiLevel::new(0));
+                            iso_state = Some(LtrIsolateState {
+                                depth: 0,
+                                overflow_iso: 0,
+                                para_start: cur_len,
+                            });
+                        }
+                    }
+                }
+                wseg_clean = false;
+                let is_w = if cur_wb == WB_FORMAT {
+                    if i == 0 || p_wb == WB_CR || p_wb == WB_LF {
+                        pp_wb = WB_OTHER;
+                        p_wb = WB_OTHER;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    let boundary = if i == 0 {
+                        true
+                    } else {
+                        let next_wb = if matches!(
+                            cur_wb,
+                            WB_MIDLETTER | WB_MIDNUMLET | WB_MIDNUM | WB_SINGLE_QUOTE
+                        ) {
+                            next_non_format_wb(bytes, i + len)
+                        } else {
+                            WB_OTHER
+                        };
+                        ascii_is_word_boundary(pp_wb, p_wb, cur_wb, next_wb)
+                    };
+                    pp_wb = p_wb;
+                    p_wb = cur_wb;
+                    boundary
+                };
+                // `ch` is non-ASCII, so `chromium_break_override` yields `Some(true)` only for
+                // `prev == ' '` and `None` otherwise.
+                let is_sw = if prev_mand {
+                    false
+                } else if let Some(prev) = p_ch {
+                    if prev == ' ' {
+                        true
+                    } else {
+                        match fast_ext_lb(eff_lb, cur_lb, is_loose) {
+                            Some(v) => v,
+                            None => {
+                                #[cfg(test)]
+                                {
+                                    self.fast_punct_lb_fallbacks += 1;
+                                }
+                                query_lb_fallback(&mut lb_iter, text, line_break, i)
+                            }
+                        }
+                    }
+                } else {
+                    false
+                };
+                if is_w {
+                    info.flags |= F_WORD_BOUNDARY;
+                }
+                if is_sw {
+                    info.flags |= F_SOFT_WRAP;
+                }
+                out.info.push(info);
+                if let Some(iso) = &mut iso_state {
                     iso.push_punct(slot, &mut out.levels);
                 }
-            }
-            if cur_lb == FLB_CM {
-                if matches!(eff_lb, FLB_NONE | FLB_BARRIER | FLB_ZW) {
-                    eff_lb = FLB_AL_NU; // LB10
+                if cur_lb == FLB_CM {
+                    if matches!(eff_lb, FLB_NONE | FLB_BARRIER | FLB_ZW) {
+                        eff_lb = FLB_AL_NU; // LB10
+                    }
+                } else {
+                    eff_lb = cur_lb;
                 }
+                (p_ch, prev_cr, prev_mand) = (Some(ch), false, false);
+                i += len;
             } else {
-                eff_lb = cur_lb;
+                out.clear();
+                return false;
             }
-            (pp_ch, p_ch, prev_cr, prev_mand) = (p_ch, Some(ch), ch == '\r', cur_mand);
-            i += len;
         }
+        out.is_plain_ascii = false;
+        out.is_plain_ascii_or_ui_punct = !saw_ext_punct;
         self.apply_no_wrap_ranges(text, win_offset, false, no_wrap_ranges, &mut out.info);
         if let Some(iso) = iso_state {
             iso.finish(&mut out.levels, &out.info);
         } else if !byte_order_ltr && base_dir == BaseDirection::Rtl {
-            self.resolve_bidi(text, base_dir, byte_order_ltr, has_lri, out);
+            self.resolve_bidi(text, base_dir, byte_order_ltr, saw_lri, out);
         }
         #[cfg(test)]
         {
