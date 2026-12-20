@@ -203,9 +203,14 @@ impl Dx12ShaderModule {
     /// Creates a shader module from WGSL source (compiled via [`Dx12WgslCompilerHooks`] during
     /// pipeline creation).
     pub fn from_wgsl(label: Option<&str>, wgsl: &str) -> Self {
+        Self::from_wgsl_cow(label, std::borrow::Cow::Borrowed(wgsl))
+    }
+
+    /// Creates a shader module from borrowed or owned WGSL source without cloning `Cow::Owned`.
+    pub(crate) fn from_wgsl_cow(label: Option<&str>, wgsl: std::borrow::Cow<'_, str>) -> Self {
         Self {
             label: label.map(str::to_owned),
-            binary: Dx12ShaderBinary::Wgsl(wgsl.to_owned()),
+            binary: Dx12ShaderBinary::Wgsl(wgsl.into_owned()),
         }
     }
 
@@ -661,6 +666,19 @@ mod tests {
         assert!(matches!(
             wgsl_mod.resolve_bytecode_with_precompiled("fs", ShaderStageKind::Fragment, &bindings, &[], Some(&windfoil)),
             Ok(std::borrow::Cow::Borrowed(b)) if b == windfoil.as_slice(),
+        ));
+    }
+
+    #[test]
+    fn from_wgsl_cow_moves_owned_source_without_cloning() {
+        let owned = String::from("@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }");
+        let ptr = owned.as_ptr();
+        let len = owned.len();
+        let module = Dx12ShaderModule::from_wgsl_cow(Some("owned"), std::borrow::Cow::Owned(owned));
+        assert_eq!(module.label.as_deref(), Some("owned"));
+        assert!(matches!(
+            module.binary,
+            Dx12ShaderBinary::Wgsl(ref src) if src.as_ptr() == ptr && src.len() == len
         ));
     }
 }
