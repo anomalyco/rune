@@ -11,6 +11,7 @@ use std::cell::{RefCell, RefMut};
 use std::f64::consts::{PI, TAU};
 
 use super::dash::DashScratch;
+use super::hybrid::HybridScratch;
 use super::joins::{arc_steps, collapse_collinear_vertices, offset_pt};
 use super::simple::{SimpleScratch, boundary_is_simple};
 use super::{GEOM_EPS, LineCap, LineJoin, dist2_sq};
@@ -72,6 +73,7 @@ pub(super) struct RibbonScratch {
     bnd_a: Vec<usize>,
     bnd_b: Vec<usize>,
     pub(super) simple: SimpleScratch,
+    pub(super) hybrid: HybridScratch,
     pub(super) verts: Vec<[f32; 2]>,
     pub(super) tris: Vec<([usize; 3], u32)>,
 }
@@ -95,6 +97,7 @@ impl RibbonScratch {
             bnd_a: Vec::new(),
             bnd_b: Vec::new(),
             simple: SimpleScratch::new(),
+            hybrid: HybridScratch::new(),
             verts: Vec::new(),
             tris: Vec::new(),
         }
@@ -117,6 +120,7 @@ impl RibbonScratch {
         trim_vec(&mut self.bnd_a, max_verts);
         trim_vec(&mut self.bnd_b, max_verts);
         self.simple.trim_retained(max_verts);
+        self.hybrid.trim_to(max_pts, max_verts, max_tris);
         trim_vec(&mut self.verts, max_verts);
         trim_vec(&mut self.tris, max_tris);
     }
@@ -124,6 +128,7 @@ impl RibbonScratch {
     fn clear_all(&mut self) {
         *self = Self::new();
         self.simple.clear_all();
+        self.hybrid.clear_all();
     }
 
     #[cfg(test)]
@@ -141,6 +146,7 @@ impl RibbonScratch {
             + self.verts.capacity() * std::mem::size_of::<[f32; 2]>()
             + self.tris.capacity() * std::mem::size_of::<([usize; 3], u32)>()
             + self.simple.heap_bytes()
+            + self.hybrid.heap_bytes()
     }
 }
 
