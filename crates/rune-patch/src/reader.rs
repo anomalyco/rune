@@ -55,17 +55,13 @@ enum ReaderState {
     Failed,
 }
 
-/// Streaming `bipatch` 1.0.0 reader implementing [`Read`] over any `Read` patch stream and
-/// `Read + Seek` base input using a bounded 8 KiB scratch buffer (two 4 KiB staging halves).
-///
-/// [`io::ErrorKind::Interrupted`] is retried internally for both reads and absolute
-/// [`SeekFrom::Start`] seeks. [`io::ErrorKind::WouldBlock`] preserves partial varint, payload,
-/// and seek progress without poisoning the reader. If bytes were already written before a fatal
-/// error is encountered, [`Read::read`] returns `Ok(n)` first and reports the deferred error on
-/// the following call before entering the terminal failed state.
-pub struct Reader<R, RS> {
-    patch: R,
-    old: RS,
+trait ReadSeek: Read + Seek {}
+
+impl<T: Read + Seek> ReadSeek for T {}
+
+const _: Option<&dyn ReadSeek> = None;
+
+struct ReaderCore {
     old_pos: u64,
     old_len: u64,
     written: u64,
@@ -74,21 +70,20 @@ pub struct Reader<R, RS> {
     scratch: Vec<u8>,
 }
 
-impl<R: Read, RS: Read + Seek> Reader<R, RS> {
-    /// Reads and validates the 8-byte header with no explicit output byte cap.
-    pub fn new(patch: R, old: RS) -> io::Result<Self> {
-        Self::with_limit(patch, old, u64::MAX)
-    }
-
-    /// Reads and validates the 8-byte header, capping total emitted bytes at `max_output_bytes`.
-    pub fn with_limit(mut patch: R, mut old: RS, max_output_bytes: u64) -> io::Result<Self> {
+impl ReaderCore {
+    #[inline(never)]
+    fn with_limit(
+        patch: &mut dyn Read,
+        old: &mut dyn Seek,
+        max_output_bytes: u64,
+    ) -> io::Result<Self> {
         let mut header = [0u8; HEADER_LEN];
-        read_exact_retry(&mut patch, &mut header, PatchError::UnexpectedEof)?;
+        read_exact_retry(patch, &mut header, PatchError::UnexpectedEof)?;
         parse_header(header)?;
 
-        let old_pos = seek_retry(&mut old, SeekFrom::Current(0))?;
-        let old_len = seek_retry(&mut old, SeekFrom::End(0))?;
-        seek_retry(&mut old, SeekFrom::Start(old_pos))?;
+        let old_pos = seek_retry(old, SeekFrom::Current(0))?;
+        let old_len = seek_retry(old, SeekFrom::End(0))?;
+        seek_retry(old, SeekFrom::Start(old_pos))?;
         if old_pos > old_len {
             return Err(PatchError::OldOutOfBounds.into());
         }
@@ -100,8 +95,6 @@ impl<R: Read, RS: Read + Seek> Reader<R, RS> {
         scratch.resize(SCRATCH_LEN, 0);
 
         Ok(Self {
-            patch,
-            old,
             old_pos,
             old_len,
             written: 0,
@@ -114,23 +107,17 @@ impl<R: Read, RS: Read + Seek> Reader<R, RS> {
         })
     }
 
-    /// Returns the total number of reconstructed bytes emitted so far.
-    #[inline]
-    pub fn bytes_written(&self) -> u64 {
-        self.written
-    }
-
-    /// Consumes the reader and returns the underlying `(patch, old)` streams.
-    #[inline]
-    pub fn into_inner(self) -> (R, RS) {
-        (self.patch, self.old)
-    }
-
-    fn read_inner(&mut self, mut buf: &mut [u8], total: &mut usize) -> io::Result<()> {
+    fn read_inner(
+        &mut self,
+        patch: &mut dyn Read,
+        old: &mut dyn ReadSeek,
+        mut buf: &mut [u8],
+        total: &mut usize,
+    ) -> io::Result<()> {
         while !buf.is_empty() {
             match &mut self.state {
                 ReaderState::ReadAddLen { decoder, started } => {
-                    let Some(add_raw) = step_varint(&mut self.patch, decoder, started, true)?
+                    let Some(add_raw) = step_varint(patch, decoder, started, true)?
                     else {
                         self.state = ReaderState::Done;
                         break;
@@ -169,7 +156,7 @@ impl<R: Read, RS: Read + Seek> Reader<R, RS> {
                     let target = *chunk_len;
                     while *filled < target {
                         let got = read_some_retry(
-                            &mut self.patch,
+                            patch,
                             &mut self.scratch[*filled..target],
                             PatchError::UnexpectedEof,
                         )?;
@@ -192,7 +179,7 @@ impl<R: Read, RS: Read + Seek> Reader<R, RS> {
                         let start = CHUNK_BUF_LEN + *filled;
                         let end = CHUNK_BUF_LEN + target;
                         let got = read_some_retry(
-                            &mut self.old,
+                            old,
                             &mut self.scratch[start..end],
                             PatchError::OldOutOfBounds,
                         )?;
@@ -259,7 +246,7 @@ impl<R: Read, RS: Read + Seek> Reader<R, RS> {
                 ReaderState::ReadCopyLen { decoder } => {
                     let mut started = true;
                     let Some(copy_raw) =
-                        step_varint(&mut self.patch, decoder, &mut started, false)?
+                        step_varint(patch, decoder, &mut started, false)?
                     else {
                         return Err(PatchError::UnexpectedEof.into());
                     };
@@ -283,7 +270,7 @@ impl<R: Read, RS: Read + Seek> Reader<R, RS> {
                     }
                     let n = (*remaining).min(buf.len() as u64) as usize;
                     let got =
-                        read_some_retry(&mut self.patch, &mut buf[..n], PatchError::UnexpectedEof)?;
+                        read_some_retry(patch, &mut buf[..n], PatchError::UnexpectedEof)?;
                     self.written += got as u64;
                     *total += got;
                     buf = &mut buf[got..];
@@ -297,7 +284,7 @@ impl<R: Read, RS: Read + Seek> Reader<R, RS> {
                 ReaderState::ReadSeek { decoder } => {
                     let mut started = true;
                     let Some(seek_raw) =
-                        step_varint(&mut self.patch, decoder, &mut started, false)?
+                        step_varint(patch, decoder, &mut started, false)?
                     else {
                         return Err(PatchError::UnexpectedEof.into());
                     };
@@ -314,7 +301,7 @@ impl<R: Read, RS: Read + Seek> Reader<R, RS> {
                 }
                 ReaderState::SeekOld { dest } => {
                     let dest = *dest;
-                    seek_retry(&mut self.old, SeekFrom::Start(dest))?;
+                    seek_retry(old, SeekFrom::Start(dest))?;
                     self.old_pos = dest;
                     self.state = ReaderState::ReadAddLen {
                         decoder: VarintDecoder::new(),
@@ -329,10 +316,14 @@ impl<R: Read, RS: Read + Seek> Reader<R, RS> {
         }
         Ok(())
     }
-}
 
-impl<R: Read, RS: Read + Seek> Read for Reader<R, RS> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    #[inline(never)]
+    fn read_dyn(
+        &mut self,
+        patch: &mut dyn Read,
+        old: &mut dyn ReadSeek,
+        buf: &mut [u8],
+    ) -> io::Result<usize> {
         match self.state {
             ReaderState::Failed => return Err(PatchError::ReaderFailed.into()),
             ReaderState::Done => return Ok(0),
@@ -347,7 +338,7 @@ impl<R: Read, RS: Read + Seek> Read for Reader<R, RS> {
             _ => {}
         }
         let mut total = 0usize;
-        match self.read_inner(buf, &mut total) {
+        match self.read_inner(patch, old, buf, &mut total) {
             Ok(()) => Ok(total),
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 if total > 0 {
@@ -369,8 +360,53 @@ impl<R: Read, RS: Read + Seek> Read for Reader<R, RS> {
     }
 }
 
-fn read_some_retry<R: Read>(
-    reader: &mut R,
+/// Streaming `bipatch` 1.0.0 reader implementing [`Read`] over any `Read` patch stream and
+/// `Read + Seek` base input using a bounded 8 KiB scratch buffer (two 4 KiB staging halves).
+///
+/// [`io::ErrorKind::Interrupted`] is retried internally for both reads and absolute
+/// [`SeekFrom::Start`] seeks. [`io::ErrorKind::WouldBlock`] preserves partial varint, payload,
+/// and seek progress without poisoning the reader. If bytes were already written before a fatal
+/// error is encountered, [`Read::read`] returns `Ok(n)` first and reports the deferred error on
+/// the following call before entering the terminal failed state.
+pub struct Reader<R, RS> {
+    patch: R,
+    old: RS,
+    core: ReaderCore,
+}
+
+impl<R: Read, RS: Read + Seek> Reader<R, RS> {
+    /// Reads and validates the 8-byte header with no explicit output byte cap.
+    pub fn new(patch: R, old: RS) -> io::Result<Self> {
+        Self::with_limit(patch, old, u64::MAX)
+    }
+
+    /// Reads and validates the 8-byte header, capping total emitted bytes at `max_output_bytes`.
+    pub fn with_limit(mut patch: R, mut old: RS, max_output_bytes: u64) -> io::Result<Self> {
+        let core = ReaderCore::with_limit(&mut patch, &mut old, max_output_bytes)?;
+        Ok(Self { patch, old, core })
+    }
+
+    /// Returns the total number of reconstructed bytes emitted so far.
+    #[inline]
+    pub fn bytes_written(&self) -> u64 {
+        self.core.written
+    }
+
+    /// Consumes the reader and returns the underlying `(patch, old)` streams.
+    #[inline]
+    pub fn into_inner(self) -> (R, RS) {
+        (self.patch, self.old)
+    }
+}
+
+impl<R: Read, RS: Read + Seek> Read for Reader<R, RS> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.core.read_dyn(&mut self.patch, &mut self.old, buf)
+    }
+}
+
+fn read_some_retry(
+    reader: &mut dyn Read,
     buf: &mut [u8],
     eof_err: PatchError,
 ) -> io::Result<usize> {
@@ -384,8 +420,8 @@ fn read_some_retry<R: Read>(
     }
 }
 
-fn read_exact_retry<R: Read>(
-    reader: &mut R,
+fn read_exact_retry(
+    reader: &mut dyn Read,
     mut buf: &mut [u8],
     eof_err: PatchError,
 ) -> io::Result<()> {
@@ -396,7 +432,7 @@ fn read_exact_retry<R: Read>(
     Ok(())
 }
 
-fn seek_retry<S: Seek>(seeker: &mut S, pos: SeekFrom) -> io::Result<u64> {
+fn seek_retry(seeker: &mut dyn Seek, pos: SeekFrom) -> io::Result<u64> {
     loop {
         match seeker.seek(pos) {
             Ok(offset) => return Ok(offset),
@@ -406,8 +442,8 @@ fn seek_retry<S: Seek>(seeker: &mut S, pos: SeekFrom) -> io::Result<u64> {
     }
 }
 
-fn step_varint<R: Read>(
-    reader: &mut R,
+fn step_varint(
+    reader: &mut dyn Read,
     decoder: &mut VarintDecoder,
     started: &mut bool,
     allow_eof: bool,
