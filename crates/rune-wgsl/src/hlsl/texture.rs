@@ -6,7 +6,8 @@
 use std::fmt::Write as _;
 
 use super::HlslWriter;
-use crate::ast::{Expr, TypeExpr, module_calls_builtin};
+use super::builtins::{HlslBuiltinMask, scan_hlsl_builtins};
+use crate::ast::{Expr, TypeExpr};
 use crate::check::{Scalar, Type};
 
 const TEX_ELEMS: &[&str] = &["float4", "uint4", "int4", "float"];
@@ -105,11 +106,11 @@ fn fmt_hlsl_tex_op(
 
 impl<'a> HlslWriter<'a> {
     pub(super) fn write_texture_dim_helpers(&mut self) {
-        let ast = &self.module.ast;
-        let dims = module_calls_builtin(ast, "textureDimensions");
-        let layers = module_calls_builtin(ast, "textureNumLayers");
-        let levels = module_calls_builtin(ast, "textureNumLevels");
-        let samples = module_calls_builtin(ast, "textureNumSamples");
+        let mask = scan_hlsl_builtins(&self.module.ast, HlslBuiltinMask::TEXTURE_DIM_CALLS);
+        let dims = mask.contains(HlslBuiltinMask::TEXTURE_DIMENSIONS);
+        let layers = mask.contains(HlslBuiltinMask::TEXTURE_NUM_LAYERS);
+        let levels = mask.contains(HlslBuiltinMask::TEXTURE_NUM_LEVELS);
+        let samples = mask.contains(HlslBuiltinMask::TEXTURE_NUM_SAMPLES);
         if !(dims || layers || levels || samples) {
             return;
         }
