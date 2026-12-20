@@ -3,14 +3,14 @@
 
 use std::rc::Rc;
 
-use rune_json::{Value, json};
+use rune_json::{JsonError, JsonWriter, Value};
 
 use super::super::tree::cache::{CachedBuf, CachedItem, MirrorTreeCache, ReusedItemSpan};
 use super::origins::{
     ScrollOrigin, base_of, cached_gap_direct_children, coord_pair_in_range, effective_origin_f64,
     evaluate_scroller, prune_scroll_origins, validate_reused_span,
 };
-use super::{DiffScratch, OrderEntry, PatchState, SentEntry, SentItem, build_patch_value};
+use super::{DiffScratch, OrderEntry, PatchState, SentEntry, SentItem, write_item_json};
 use crate::runtime::{HashMap, HashSet};
 
 #[inline]
@@ -90,6 +90,71 @@ fn for_each_old_gap(len: usize, spans: &[(usize, usize)], mut f: impl FnMut(usiz
     true
 }
 
+#[derive(Clone, Copy)]
+struct RootMeta<'a> { dir: &'static str, lang: Option<&'a str>, field_labels: (&'a str, &'a str) }
+
+struct PatchPayload<'a> {
+    items: &'a [CachedItem], removed: &'a [String], upserts: &'a [usize],
+    order_parents: &'a [Rc<str>], changed_orders: &'a [usize], masked_roots: Option<&'a [String]>,
+}
+
+impl PatchPayload<'static> {
+    const EMPTY: Self = Self { items: &[], removed: &[], upserts: &[], order_parents: &[], changed_orders: &[], masked_roots: None };
+}
+
+fn write_str_array(w: &mut JsonWriter<'_, String>, items: &[String]) -> Result<(), JsonError> {
+    w.begin_array()?;
+    for s in items { w.str(s)?; }
+    w.end_array()
+}
+
+fn write_patch_json(
+    out: &mut String, sent: &HashMap<String, SentEntry>, orders: &HashMap<String, OrderEntry>,
+    root: RootMeta<'_>, changed: (bool, bool, bool), payload: PatchPayload<'_>,
+) -> bool {
+    if payload.removed.is_empty() && payload.upserts.is_empty() && payload.changed_orders.is_empty()
+        && !changed.0 && !changed.1 && !changed.2 && payload.masked_roots.is_none()
+    {
+        return false;
+    }
+    write_patch_body(out, sent, orders, root, changed, payload).expect("valid a11y patch json");
+    true
+}
+
+fn write_patch_body(
+    out: &mut String, sent: &HashMap<String, SentEntry>, orders: &HashMap<String, OrderEntry>,
+    root: RootMeta<'_>, (dir_changed, lang_changed, fl_changed): (bool, bool, bool), payload: PatchPayload<'_>,
+) -> Result<(), JsonError> {
+    let mut w = JsonWriter::compact(out);
+    w.begin_object()?;
+    w.field_i64("p", 1)?;
+    if dir_changed { w.field_str("dir", root.dir)?; }
+    if lang_changed { w.field_str("lang", root.lang.unwrap_or(""))?; }
+    if fl_changed {
+        w.key("fl")?; w.begin_array()?; w.str(root.field_labels.0)?; w.str(root.field_labels.1)?; w.end_array()?;
+    }
+    if !payload.removed.is_empty() { w.key("d")?; write_str_array(&mut w, payload.removed)?; }
+    if !payload.upserts.is_empty() {
+        w.key("u")?; w.begin_array()?;
+        for &idx in payload.upserts {
+            let ks: &str = &payload.items[idx].key;
+            if let Some(entry) = sent.get(ks) { write_item_json(&mut w, entry.item.as_item(), None)?; }
+        }
+        w.end_array()?;
+    }
+    if !payload.changed_orders.is_empty() {
+        w.key("o")?; w.begin_object()?;
+        for &slot in payload.changed_orders {
+            let pk: &str = &payload.order_parents[slot];
+            if let Some(entry) = orders.get(pk) { w.key(pk)?; write_str_array(&mut w, &entry.children)?; }
+        }
+        w.end_object()?;
+    }
+    if let Some(masked) = payload.masked_roots { w.key("m")?; write_str_array(&mut w, masked)?; }
+    w.end_object()?;
+    w.finish()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn upsert_one(
     sent: &mut HashMap<String, SentEntry>,
@@ -97,7 +162,7 @@ fn upsert_one(
     items: &[CachedItem],
     idx: usize,
     pk_rc: &Rc<str>,
-    upserts: &mut Vec<Value>,
+    upserts: &mut Vec<usize>,
     #[cfg(any(test, feature = "test-helpers"))] sent_compared: &mut usize,
 ) {
     let ci = &items[idx];
@@ -112,11 +177,11 @@ fn upsert_one(
         }
         if !entry.item.matches_ref(&ci.item, origin, parent_base, scroll_base) {
             entry.item = SentItem::from_owned((*ci.item).clone(), origin, parent_base, scroll_base);
-            upserts.push(entry.item.to_patch_json());
+            upserts.push(idx);
         }
     } else {
         let normalized = SentItem::from_owned((*ci.item).clone(), origin, parent_base, scroll_base);
-        upserts.push(normalized.to_patch_json());
+        upserts.push(idx);
         sent.insert(key.to_owned(), SentEntry { item: normalized, parent_key: Rc::clone(pk_rc), seen_epoch: 0, dirty_epoch: 0, drop_epoch: 0, masked: false });
     }
 }
@@ -127,8 +192,7 @@ fn sync_order_entry(
     next_indices: &[usize],
     items: &[CachedItem],
     epoch: u64,
-    changed_orders: &mut Vec<(String, Value)>,
-) {
+) -> bool {
     let same = orders.get_mut(parent_key).is_some_and(|existing| {
         existing.seen_epoch = epoch;
         existing.children.len() == next_indices.len()
@@ -137,24 +201,23 @@ fn sync_order_entry(
                 old_k.as_str() == ck
             })
     });
-    if !same {
-        let entry = if let Some(existing) = orders.get_mut(parent_key) {
-            existing.children.clear();
-            existing.seen_epoch = epoch;
-            existing
-        } else {
-            orders.entry(parent_key.to_owned()).or_insert_with(|| OrderEntry {
-                children: Vec::with_capacity(next_indices.len()),
-                seen_epoch: epoch,
-            })
-        };
-        entry.children.reserve(next_indices.len());
-        for &ci in next_indices {
-            let ck: &str = &items[ci].key;
-            entry.children.push(ck.to_owned());
-        }
-        changed_orders.push((parent_key.to_owned(), json!(&entry.children)));
+    if same { return false; }
+    let entry = if let Some(existing) = orders.get_mut(parent_key) {
+        existing.children.clear();
+        existing.seen_epoch = epoch;
+        existing
+    } else {
+        orders.entry(parent_key.to_owned()).or_insert_with(|| OrderEntry {
+            children: Vec::with_capacity(next_indices.len()),
+            seen_epoch: epoch,
+        })
+    };
+    entry.children.reserve(next_indices.len());
+    for &ci in next_indices {
+        let ck: &str = &items[ci].key;
+        entry.children.push(ck.to_owned());
     }
+    true
 }
 
 impl PatchState {
@@ -176,29 +239,33 @@ impl PatchState {
     /// Like [`Self::diff_cached`], retaining live entries whose path is in `masked_paths` and
     /// emitting sorted top-most masked root keys under `m` when they change.
     #[doc(hidden)] pub fn diff_cached_with_mask(
-        &mut self,
-        cache: &MirrorTreeCache,
-        root_dir: &'static str,
-        root_lang: Option<&str>,
-        field_labels: (&str, &str),
-        masked_paths: Option<&HashSet<&str>>,
+        &mut self, cache: &MirrorTreeCache, root_dir: &'static str,
+        root_lang: Option<&str>, field_labels: (&str, &str), masked_paths: Option<&HashSet<&str>>,
     ) -> Option<Value> {
-        let next_id = cache.cur_buf().build_id;
-        #[cfg(any(test, feature = "test-helpers"))] { self.last_stats = super::PatchDiffStats::default(); }
-        let out = self.diff_cached_inner(cache, root_dir, root_lang, field_labels, masked_paths);
-        // Always advance `synced_build_id` before returning, including on `None` returns.
-        self.synced_build_id = Some(next_id);
-        out
+        let mut json = String::new();
+        self.write_diff_cached_with_mask(&mut json, cache, root_dir, root_lang, field_labels, masked_paths)
+            .then(|| rune_json::parse_owned(&json).expect("valid a11y patch json"))
     }
 
-    fn diff_cached_inner(
-        &mut self,
-        cache: &MirrorTreeCache,
-        root_dir: &'static str,
-        root_lang: Option<&str>,
-        field_labels: (&str, &str),
-        masked_paths: Option<&HashSet<&str>>,
-    ) -> Option<Value> {
+    /// Streams [`Self::diff_cached_with_mask`] directly into `out`, returning `false` when nothing
+    /// changed (leaving `out` empty with capacity preserved).
+    #[doc(hidden)] pub fn write_diff_cached_with_mask(
+        &mut self, out: &mut String, cache: &MirrorTreeCache, root_dir: &'static str,
+        root_lang: Option<&str>, field_labels: (&str, &str), masked_paths: Option<&HashSet<&str>>,
+    ) -> bool {
+        out.clear();
+        let next_id = cache.cur_buf().build_id;
+        #[cfg(any(test, feature = "test-helpers"))] { self.last_stats = super::PatchDiffStats::default(); }
+        let root = RootMeta { dir: root_dir, lang: root_lang, field_labels };
+        let wrote = self.write_diff_cached_inner(out, cache, root, masked_paths);
+        // Always advance `synced_build_id` before returning, including on unchanged (`false`) returns.
+        self.synced_build_id = Some(next_id);
+        wrote
+    }
+
+    fn write_diff_cached_inner(
+        &mut self, out: &mut String, cache: &MirrorTreeCache, root: RootMeta<'_>, masked_paths: Option<&HashSet<&str>>,
+    ) -> bool {
         let (prev, next, spans) = (cache.prev_meta(), cache.cur_buf(), cache.reused_spans());
         let can_delta = self.synced_build_id == Some(prev.build_id) && prev.build_id != 0;
         if !can_delta
@@ -209,12 +276,12 @@ impl PatchState {
             || masked_paths.is_some()
             || !self.masked_roots.is_empty()
         {
-            return self.diff_cached_full(next, root_dir, root_lang, field_labels, true, masked_paths);
+            return self.write_diff_cached_full(out, next, root, true, masked_paths);
         }
         if cache.last_sync_unchanged() {
             #[cfg(any(test, feature = "test-helpers"))] { self.last_stats.tier = 1; }
-            let meta = self.update_root_meta(Some(root_dir), Some(root_lang), Some(field_labels));
-            return build_patch_value(Vec::new(), Vec::new(), Vec::new(), Some(root_dir), Some(root_lang), Some(field_labels), meta, None);
+            let meta = self.update_root_meta(Some(root.dir), Some(root.lang), Some(root.field_labels));
+            return write_patch_json(out, &self.sent, &self.orders, root, meta, PatchPayload::EMPTY);
         }
         let prev_gaps = cache.prev_gaps();
         if !self.sent.is_empty() {
@@ -280,7 +347,7 @@ impl PatchState {
                 }
             }
             if origins_changed {
-                return self.diff_cached_full(next, root_dir, root_lang, field_labels, false, None);
+                return self.write_diff_cached_full(out, next, root, false, None);
             }
         }
         // Tier 2: same length, identical span offsets and parents, and matching `(key, parent_key)`
@@ -300,27 +367,22 @@ impl PatchState {
             }
         {
             let empty = self.scratch.empty_key();
-            let mut upserts = Vec::new();
+            self.scratch.upsert_order.clear();
             #[cfg(any(test, feature = "test-helpers"))] let mut sent_compared = 0usize;
             for_each_new_gap(next.items.len(), spans, |idx| {
                 let pk = parent_rc(&next.items, idx, &empty);
-                upsert_one(&mut self.sent, &self.scroll_origins, &next.items, idx, pk, &mut upserts, #[cfg(any(test, feature = "test-helpers"))] &mut sent_compared);
+                upsert_one(&mut self.sent, &self.scroll_origins, &next.items, idx, pk, &mut self.scratch.upsert_order, #[cfg(any(test, feature = "test-helpers"))] &mut sent_compared);
                 true
             });
             #[cfg(any(test, feature = "test-helpers"))] { self.last_stats = super::PatchDiffStats { tier: 2, sent_compared, orders_rebuilt: 0, origin_children_probed: self.last_stats.origin_children_probed }; }
-            let meta = self.update_root_meta(Some(root_dir), Some(root_lang), Some(field_labels));
-            return build_patch_value(Vec::new(), upserts, Vec::new(), Some(root_dir), Some(root_lang), Some(field_labels), meta, None);
+            let meta = self.update_root_meta(Some(root.dir), Some(root.lang), Some(root.field_labels));
+            let payload = PatchPayload { items: &next.items, removed: &[], upserts: &self.scratch.upsert_order, order_parents: &[], changed_orders: &[], masked_roots: None };
+            return write_patch_json(out, &self.sent, &self.orders, root, meta, payload);
         }
-        self.diff_cached_tier3(cache, root_dir, root_lang, field_labels)
+        self.write_diff_cached_tier3(out, cache, root)
     }
 
-    fn diff_cached_tier3(
-        &mut self,
-        cache: &MirrorTreeCache,
-        root_dir: &'static str,
-        root_lang: Option<&str>,
-        field_labels: (&str, &str),
-    ) -> Option<Value> {
+    fn write_diff_cached_tier3(&mut self, out: &mut String, cache: &MirrorTreeCache, root: RootMeta<'_>) -> bool {
         let (prev, next, spans, prev_gaps) = (cache.prev_meta(), cache.cur_buf(), cache.reused_spans(), cache.prev_gaps());
         let drop_epoch = self.bump_epoch();
         self.scratch.old_spans.clear();
@@ -337,7 +399,7 @@ impl PatchState {
         let mut check_end = 0usize;
         for &(s, l) in &self.scratch.old_spans {
             if s < check_end || s + l > prev.items_len {
-                return self.diff_cached_full(next, root_dir, root_lang, field_labels, false, None);
+                return self.write_diff_cached_full(out, next, root, false, None);
             }
             check_end = s + l;
         }
@@ -353,10 +415,10 @@ impl PatchState {
             true
         }) && gc == prev_gaps.len();
         if !gaps_ok {
-            return self.diff_cached_full(next, root_dir, root_lang, field_labels, false, None);
+            return self.write_diff_cached_full(out, next, root, false, None);
         }
         if !spans.iter().all(|sp| sp.old_outer_parent.is_none_or(|p| cache.prev_item_meta(p).is_some())) {
-            return self.diff_cached_full(next, root_dir, root_lang, field_labels, false, None);
+            return self.write_diff_cached_full(out, next, root, false, None);
         }
         self.scratch.key_seen.clear();
         let unique = for_each_new_gap(next.items.len(), spans, |ni| {
@@ -371,17 +433,17 @@ impl PatchState {
         });
         if !unique {
             self.scratch.key_seen.clear();
-            return self.diff_cached_full(next, root_dir, root_lang, field_labels, false, None);
+            return self.write_diff_cached_full(out, next, root, false, None);
         }
 
         let empty = self.scratch.empty_key();
-        let mut upserts = Vec::new();
+        self.scratch.upsert_order.clear();
         #[cfg(any(test, feature = "test-helpers"))] let mut sent_compared = 0usize;
         let mut cur = 0usize;
         for sp in spans {
             for ni in cur..sp.new_start {
                 let pk = parent_rc(&next.items, ni, &empty);
-                upsert_one(&mut self.sent, &self.scroll_origins, &next.items, ni, pk, &mut upserts, #[cfg(any(test, feature = "test-helpers"))] &mut sent_compared);
+                upsert_one(&mut self.sent, &self.scroll_origins, &next.items, ni, pk, &mut self.scratch.upsert_order, #[cfg(any(test, feature = "test-helpers"))] &mut sent_compared);
             }
             if !sp.parent_same {
                 let new_pk = opt_parent_rc(&next.items, sp.new_outer_parent, &empty);
@@ -389,7 +451,7 @@ impl PatchState {
                 for ni in sp.new_start..sp.new_start + sp.len {
                     if next.items[ni].parent == sp.new_outer_parent {
                         if need_upsert {
-                            upsert_one(&mut self.sent, &self.scroll_origins, &next.items, ni, new_pk, &mut upserts, #[cfg(any(test, feature = "test-helpers"))] &mut sent_compared);
+                            upsert_one(&mut self.sent, &self.scroll_origins, &next.items, ni, new_pk, &mut self.scratch.upsert_order, #[cfg(any(test, feature = "test-helpers"))] &mut sent_compared);
                         } else if let Some(entry) = self.sent.get_mut(&*next.items[ni].key)
                             && entry.parent_key != *new_pk
                         {
@@ -402,11 +464,12 @@ impl PatchState {
         }
         for ni in cur..next.items.len() {
             let pk = parent_rc(&next.items, ni, &empty);
-            upsert_one(&mut self.sent, &self.scroll_origins, &next.items, ni, pk, &mut upserts, #[cfg(any(test, feature = "test-helpers"))] &mut sent_compared);
+            upsert_one(&mut self.sent, &self.scroll_origins, &next.items, ni, pk, &mut self.scratch.upsert_order, #[cfg(any(test, feature = "test-helpers"))] &mut sent_compared);
         }
-        let DiffScratch { key_seen, parent_slot, order_parents_rc, order_lists, .. } = &mut self.scratch;
+        let DiffScratch { key_seen, parent_slot, order_parents_rc, order_lists, changed_orders, .. } = &mut self.scratch;
         parent_slot.clear();
         order_parents_rc.clear();
+        changed_orders.clear();
         let mark = |parent_slot: &mut HashMap<Rc<str>, usize>, pk: &Rc<str>| {
             let ps: &str = pk;
             if !parent_slot.contains_key(ps) { parent_slot.insert(Rc::clone(pk), usize::MAX); }
@@ -441,7 +504,6 @@ impl PatchState {
             prev_ne = sp.new_start + sp.len;
         }
 
-        let mut changed_orders = Vec::new();
         if !parent_slot.is_empty() {
             let (mut k, mut s_idx) = (0usize, 0usize);
             while k < next.items.len() {
@@ -479,7 +541,7 @@ impl PatchState {
                 k += 1;
             }
             for (slot, pk_rc) in order_parents_rc.iter().enumerate() {
-                sync_order_entry(&mut self.orders, pk_rc, &order_lists[slot], &next.items, 0, &mut changed_orders);
+                if sync_order_entry(&mut self.orders, pk_rc, &order_lists[slot], &next.items, 0) { changed_orders.push(slot); }
             }
             for (pk_rc, &slot) in parent_slot.iter() {
                 if slot == usize::MAX {
@@ -489,28 +551,26 @@ impl PatchState {
             }
         }
         #[cfg(any(test, feature = "test-helpers"))] { self.last_stats = super::PatchDiffStats { tier: 3, sent_compared, orders_rebuilt: order_parents_rc.len(), origin_children_probed: self.last_stats.origin_children_probed }; }
-        self.scratch.clear_rc_maps();
         self.sent_has_dup_keys = false;
-        let meta = self.update_root_meta(Some(root_dir), Some(root_lang), Some(field_labels));
-        build_patch_value(removed, upserts, changed_orders, Some(root_dir), Some(root_lang), Some(field_labels), meta, None)
+        let meta = self.update_root_meta(Some(root.dir), Some(root.lang), Some(root.field_labels));
+        let payload = PatchPayload { items: &next.items, removed: &removed, upserts: &self.scratch.upsert_order, order_parents: &self.scratch.order_parents_rc, changed_orders: &self.scratch.changed_orders, masked_roots: None };
+        let wrote = write_patch_json(out, &self.sent, &self.orders, root, meta, payload);
+        self.scratch.clear_rc_maps();
+        wrote
     }
 
-    fn diff_cached_full(
-        &mut self,
-        next: &CachedBuf,
-        root_dir: &'static str,
-        root_lang: Option<&str>,
-        field_labels: (&str, &str),
-        update_origins: bool,
-        masked_paths: Option<&HashSet<&str>>,
-    ) -> Option<Value> {
+    fn write_diff_cached_full(
+        &mut self, out: &mut String, next: &CachedBuf, root: RootMeta<'_>,
+        update_origins: bool, masked_paths: Option<&HashSet<&str>>,
+    ) -> bool {
         let items = &next.items;
         let epoch = self.bump_epoch();
         let empty = self.scratch.empty_key();
-        let DiffScratch { is_final, order_parents_rc, order_lists, upsert_order, parent_slot, key_seen, .. } = &mut self.scratch;
+        let DiffScratch { is_final, order_parents_rc, order_lists, upsert_order, changed_orders, parent_slot, key_seen, .. } = &mut self.scratch;
         is_final.clear(); is_final.resize(items.len(), true);
         order_parents_rc.clear();
         upsert_order.clear();
+        changed_orders.clear();
         parent_slot.clear();
         key_seen.clear();
         for idx in 0..items.len() {
@@ -629,17 +689,11 @@ impl PatchState {
         }
         prune_scroll_origins(&mut self.scroll_origins, &self.sent);
         rune_core::sort::small_sort_unstable_by(&mut removed, |a, b| a < b);
-        let mut upserts = Vec::new();
-        for &idx in upsert_order.iter() {
-            let ks: &str = &items[idx].key;
-            if let Some(entry) = self.sent.get(ks) && entry.dirty_epoch == epoch {
-                upserts.push(entry.item.to_patch_json());
-            }
-        }
-        let mut changed_orders = Vec::new();
+        let sent = &self.sent;
+        upsert_order.retain(|&idx| sent.get(&*items[idx].key).is_some_and(|entry| entry.dirty_epoch == epoch));
         if !has_masked {
             for (slot, pk_rc) in order_parents_rc.iter().enumerate() {
-                sync_order_entry(&mut self.orders, pk_rc, &order_lists[slot], items, epoch, &mut changed_orders);
+                if sync_order_entry(&mut self.orders, pk_rc, &order_lists[slot], items, epoch) { changed_orders.push(slot); }
             }
         } else {
             for (slot, pk_rc) in order_parents_rc.iter().enumerate() {
@@ -657,7 +711,7 @@ impl PatchState {
                     })
                     .unwrap_or_default();
                 if desired.is_empty() {
-                    sync_order_entry(&mut self.orders, pks, &order_lists[slot], items, epoch, &mut changed_orders);
+                    if sync_order_entry(&mut self.orders, pks, &order_lists[slot], items, epoch) { changed_orders.push(slot); }
                     continue;
                 }
                 let next_indices = &order_lists[slot];
@@ -669,7 +723,7 @@ impl PatchState {
                     entry.seen_epoch = epoch;
                     if entry.children != desired {
                         entry.children = desired;
-                        changed_orders.push((pks.to_owned(), json!(&entry.children)));
+                        changed_orders.push(slot);
                     }
                 }
             }
@@ -690,10 +744,9 @@ impl PatchState {
         }
         self.orders.retain(|_, entry| entry.seen_epoch == epoch);
         #[cfg(any(test, feature = "test-helpers"))] { self.last_stats = super::PatchDiffStats { tier: 0, sent_compared, orders_rebuilt: order_parents_rc.len(), origin_children_probed: self.last_stats.origin_children_probed }; }
-        self.scratch.clear_rc_maps();
         self.sent_has_dup_keys = has_dup;
-        let meta = self.update_root_meta(Some(root_dir), Some(root_lang), Some(field_labels));
-        let masked_out = if has_masked {
+        let meta = self.update_root_meta(Some(root.dir), Some(root.lang), Some(root.field_labels));
+        let masked_changed = if has_masked {
             let mut next_masked = Vec::new();
             for (k, entry) in &self.sent {
                 if entry.masked
@@ -704,18 +757,16 @@ impl PatchState {
                 }
             }
             rune_core::sort::small_sort_unstable_by(&mut next_masked, |a, b| a < b);
-            if next_masked != self.masked_roots {
-                self.masked_roots = next_masked;
-                Some(self.masked_roots.as_slice())
-            } else {
-                None
-            }
+            if next_masked != self.masked_roots { self.masked_roots = next_masked; true } else { false }
         } else if !self.masked_roots.is_empty() {
             self.masked_roots.clear();
-            Some(self.masked_roots.as_slice())
+            true
         } else {
-            None
+            false
         };
-        build_patch_value(removed, upserts, changed_orders, Some(root_dir), Some(root_lang), Some(field_labels), meta, masked_out)
+        let payload = PatchPayload { items, removed: &removed, upserts: &self.scratch.upsert_order, order_parents: &self.scratch.order_parents_rc, changed_orders: &self.scratch.changed_orders, masked_roots: masked_changed.then_some(self.masked_roots.as_slice()) };
+        let wrote = write_patch_json(out, &self.sent, &self.orders, root, meta, payload);
+        self.scratch.clear_rc_maps();
+        wrote
     }
 }
