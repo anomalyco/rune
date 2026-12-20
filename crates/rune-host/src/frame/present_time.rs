@@ -327,6 +327,16 @@ impl std::fmt::Display for Summary {
     allow(dead_code)
 )]
 #[doc(hidden)] pub const SETTLE: Duration = Duration::from_millis(150);
+/// Leaf generation counter and condvar signaled after each traced present sample is stored.
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "json", test, feature = "test-hooks", target_os = "macos")))]
+static PRESENT_WAKE: (crate::sync::Mutex<u64>, crate::sync::Condvar) = (crate::sync::Mutex::new(0), crate::sync::Condvar::new());
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-hooks", target_os = "macos")))]
+fn notify_present_waiters() {
+    { let mut seq = PRESENT_WAKE.0.lock(); *seq = seq.wrapping_add(1); }
+    PRESENT_WAKE.1.notify_all();
+}
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "json", test, feature = "test-hooks")))]
+#[doc(hidden)] pub fn present_wake() -> &'static (crate::sync::Mutex<u64>, crate::sync::Condvar) { &PRESENT_WAKE }
 
 /// The instant of host time `media` (`CACurrentMediaTime` seconds), given both clocks now.
 #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "macos")), allow(dead_code))]
@@ -794,4 +804,26 @@ impl std::fmt::Display for Summary {
         assert_eq!(instant_at(now, 100.0, 100.008), now + std::time::Duration::from_millis(8));
         assert_eq!(instant_at(now, 100.0, 99.992), now - std::time::Duration::from_millis(8));
     }
+}
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn traced_record_presented_wakes_present_waiter() {
+    let (lock, cv) = present_wake();
+    let before = *lock.lock();
+    let handle = std::thread::spawn(|| {
+        let now = crate::time::now();
+        assert!(!metal_log::Log::new(true, false).record_presented_with(1, 100.016, || (now, 100.0)));
+    });
+    let until = crate::time::now() + Duration::from_secs(2);
+    let mut guard = lock.lock();
+    while *guard == before {
+        let Some(rem) = until.checked_duration_since(crate::time::now()).filter(|d| !d.is_zero()) else { break; };
+        let (next, _) = cv.wait_timeout(guard, rem);
+        guard = next;
+    }
+    let after = *guard;
+    drop(guard);
+    handle.join().unwrap();
+    assert_ne!(after, before);
 }

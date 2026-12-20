@@ -223,10 +223,28 @@ impl Trace {
         let _ = wait;
         if let Some(presents) = self.presents.as_mut() {
             #[cfg(not(target_arch = "wasm32"))]
-            {
+            if !wait.is_zero() {
+                let (lock, cv) = crate::frame::present_time::present_wake();
                 let until = crate::time::now() + wait;
-                while presents.waiting() && crate::time::now() < until {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                loop {
+                    // Snapshot the generation before checking `waiting()` so a sample stored
+                    // before `wait_timeout()` cannot be missed, and never nest `PRESENT_WAKE`
+                    // with `Log::presented`.
+                    let seen = *lock.lock();
+                    if !presents.waiting() {
+                        break;
+                    }
+                    let Some(remaining) = until
+                        .checked_duration_since(crate::time::now())
+                        .filter(|d| !d.is_zero())
+                    else {
+                        break;
+                    };
+                    let guard = lock.lock();
+                    if *guard == seen {
+                        let (next, _) = cv.wait_timeout(guard, remaining);
+                        drop(next);
+                    }
                 }
             }
             presents.flush(&mut self.out);

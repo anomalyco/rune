@@ -469,6 +469,7 @@ impl Log {
         };
         if self.traced {
             crate::sync::lock_unpoisoned(&self.presented).push((seq, at));
+            super::notify_present_waiters();
         }
         {
             let mut pacing = crate::sync::lock_unpoisoned(&self.pacing);
