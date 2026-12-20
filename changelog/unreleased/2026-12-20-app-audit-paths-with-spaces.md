@@ -1,0 +1,1 @@
+- `scripts/app-audit`: pass NUL-delimited `./`-prefixed paths through `rg --files -0`, `LC_ALL=C sort -z`, and `xargs -0 awk` so Rust files with spaces, quotes, backslashes, leading dashes, or `=` are audited instead of silently skipped (Closes #10727)

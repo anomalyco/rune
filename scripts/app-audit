@@ -15,10 +15,10 @@ if [ -z "$root" ] || [ ! -d "$root" ]; then
 fi
 command -v rg >/dev/null || { echo "app-audit: needs ripgrep (rg)" >&2; exit 2; }
 
-cd "$root"
-out=$(rg --files -g '*.rs' -g '!target' -g '!**/tests/**' -g '!tests.rs' -g '!*_tests.rs' -g '!**/benches/**' 2>/dev/null \
-  | LC_ALL=C sort \
-  | xargs awk '
+cd -- "$root"
+out=$(rg --files -0 -g '*.rs' -g '!target' -g '!**/tests/**' -g '!tests.rs' -g '!*_tests.rs' -g '!**/benches/**' . 2>/dev/null \
+  | LC_ALL=C sort -z \
+  | xargs -0 awk '
 function trim(s) { sub(/^[ \t]+/, "", s); if (length(s) > 70) s = substr(s, 1, 70) "..."; return s }
 function near(i, before, after, re,   j) {
   for (j = i - before; j <= i + after; j++) if (j >= 1 && j <= N && L[j] ~ re) return 1
@@ -72,7 +72,7 @@ function flush(   i, j, n, v, only, uses, win, cond, ms, evicts, entry) {
     if (L[i] ~ /scroll_to_instant\(/ && near(i, 10, 10, "wake_after\\(")) hit("instant scroll stepped by wake_after", i)
   }
 }
-FNR == 1 { flush(); file = FILENAME; N = 0; stop = 0 }
+FNR == 1 { flush(); file = FILENAME; if (substr(file, 1, 2) == "./" || substr(file, 1, 2) == ".\\") file = substr(file, 3); N = 0; stop = 0 }
 { if (!stop) { if ($0 ~ /#\[cfg\(test\)\]/) stop = 1; else L[++N] = $0 } }
 END { flush() }
 ' 2>/dev/null || true)
