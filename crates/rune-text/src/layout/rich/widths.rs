@@ -1,6 +1,7 @@
 //! Zero-ULP ASCII and sentinel-verified padded inline-code fast paths for
 //! [`TextSystem::content_widths_styled`].
 
+use crate::engine::ascii_table::AsciiShapeTable;
 use crate::engine::break_table::chromium_break_override;
 use crate::engine::shaped::{LogicalItem, ShapedParagraph};
 use crate::engine::unicode::Whitespace;
@@ -278,6 +279,70 @@ fn build_padded_spans(inner_len: usize, p: &PaddedCodeParams<'_>) -> ([Span; 3],
     ([lead, trail, code], ss)
 }
 
+#[inline]
+const fn norm_zero(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+fn verify_sample_clusters(
+    shaped: &ShapedParagraph,
+    cluster_base: usize,
+    byte_base: usize,
+    sb: &[u8],
+    table: &AsciiShapeTable,
+    px_scale: f32,
+    ls: f32,
+    ws: f32,
+    has_kern: bool,
+) -> bool {
+    for (i, &b) in sb.iter().enumerate() {
+        let c = shaped.clusters[cluster_base + i];
+        let mut x_adv = table.base_x_advance(b);
+        if has_kern && let Some(&nb) = sb.get(i + 1) {
+            x_adv += table.pair_delta(b, nb);
+        }
+        let extra = if ws != 0.0 && b == b' ' { ls + ws } else { ls };
+        let expected = (x_adv as f32) * px_scale + extra;
+        if c.byte_start as usize != byte_base + i
+            || c.byte_len != 1
+            || c.is_ligature_cont()
+            || c.advance.to_bits() != expected.to_bits()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn run_matches_sample(
+    shaped: &ShapedParagraph,
+    ri: usize,
+    s_shaped: &ShapedParagraph,
+    ls_bits: u32,
+    ws_bits: u32,
+) -> bool {
+    let (r, sr) = (&shaped.runs[ri], &s_shaped.runs[0]);
+    let (Some(f), Some(sf)) = (
+        shaped.faces.get(r.face_id as usize),
+        s_shaped.faces.get(sr.face_id as usize),
+    ) else {
+        return false;
+    };
+    let si = shaped.run_style_indices.get(ri).copied().unwrap_or(0);
+    let Some(sm) = shaped.span_metrics.get(si as usize) else {
+        return false;
+    };
+    shaped.span_preserve_ws(si)
+        && f.blob.id() == sf.blob.id()
+        && f.index == sf.index
+        && f.synthesis == sf.synthesis
+        && r.synth_bold == sr.synth_bold
+        && r.font_size.to_bits() == sr.font_size.to_bits()
+        && shaped.run_coords(ri) == s_shaped.run_coords(0)
+        && norm_zero(sm.letter_spacing).to_bits() == ls_bits
+        && norm_zero(sm.word_spacing).to_bits() == ws_bits
+}
+
 fn extract_padded_edges(
     shaped: &ShapedParagraph,
     inner_len: usize,
@@ -292,10 +357,7 @@ fn extract_padded_edges(
             .iter()
             .enumerate()
             .all(|(i, it)| *it == LogicalItem::TextRun(i as u32))
-        || shaped
-            .runs
-            .iter()
-            .any(|r| r.bidi_level != shaped.base_level)
+        || shaped.runs.iter().any(|r| r.bidi_level.is_rtl())
     {
         return None;
     }
@@ -303,6 +365,13 @@ fn extract_padded_edges(
     let mid_ri = shaped.runs.iter().position(|r| {
         r.byte_start as usize == PADDED_CODE_OPEN_LEN && r.byte_end as usize == end
     })?;
+    // Trailing `CLOSE` runs must stay at `base_level` so `compute_hanging_whitespace` scans them.
+    if shaped.runs[(mid_ri + 1)..]
+        .iter()
+        .any(|r| r.bidi_level != shaped.base_level)
+    {
+        return None;
+    }
     let mid = &shaped.runs[mid_ri];
     if mid.has_multi_span() || mid.cluster_start != 3 || mid.cluster_end as usize != 3 + inner_len {
         return None;
@@ -334,7 +403,6 @@ fn extract_padded_edges(
     }
     Some((mid_ri, open_advs, close_advs))
 }
-
 impl TextSystem {
     #[inline]
     pub(crate) fn can_fast_plain_ascii_widths(
@@ -496,47 +564,130 @@ impl TextSystem {
         eval_padded_ascii_code(text, bytes, mask, &metrics?)
     }
 
+    #[inline]
+    fn probe_layout(
+        &mut self,
+        input: &TextInput<'_>,
+        max_width: Option<f32>,
+        align: Alignment,
+    ) -> Rc<BrokenParagraph> {
+        self.layout_input_mode(
+            input,
+            1.0,
+            max_width,
+            align,
+            Keep::Owned,
+            false,
+            false,
+            true,
+        )
+    }
+
     fn probe_padded_ascii_code(&mut self, p: &PaddedCodeParams<'_>) -> Option<PaddedCodeMetrics> {
-        let mut sentinel = String::with_capacity(PADDED_CODE_OPEN_LEN + 1 + PADDED_CODE_CLOSE_LEN);
-        sentinel.push_str(PADDED_CODE_OPEN);
-        sentinel.push('a');
-        sentinel.push_str(PADDED_CODE_CLOSE);
-        let (spans, ss) = build_padded_spans(1, p);
         let opts = p.options;
-        let input = TextInput {
-            span_styles: &ss,
+        // 1. Capture `AsciiShapeTable` and `px_scale` from a standalone 187-byte ASCII sample
+        //    (`>= ASCII_WARMUP_BYTES = 64`, so it builds on run 1 even on a cold `TextSystem`)
+        //    with no trailing `CLOSE` run to overwrite `last_ascii_table`.
+        let mut sample = String::with_capacity(94 * 2 - 1);
+        for b in 0x21u8..0x7f {
+            if b > 0x21 {
+                sample.push(' ');
+            }
+            sample.push(char::from(b));
+        }
+        let inner_len = sample.len();
+        let mut code_span = Span::new(0, inner_len).mono();
+        code_span.weight = p.code_weight;
+        code_span.size = p.code_size;
+        let sample_spans = [code_span];
+        let sample_ss_buf;
+        let sample_ss: &[SpanStyle] = if p.code_features.is_empty() {
+            &[]
+        } else {
+            sample_ss_buf =
+                [SpanStyle::new(0, inner_len).features(p.code_features.iter().copied())];
+            &sample_ss_buf
+        };
+        let sample_input = TextInput {
+            span_styles: sample_ss,
             mono_tab_columns: opts.mono_tab_columns,
             line_height_mode: opts.line_height_mode,
             wrap_anywhere: false,
             dir: opts.text_dir(),
             language: opts.language,
-            ..TextInput::plain(&sentinel, &spans, p.style)
+            ..TextInput::plain(&sample, &sample_spans, p.style)
         };
         self.engine_scratch.shaper.clear_last_ascii_table();
-        let mut l_min = self.layout_input_mode(
-            &input,
-            1.0,
-            Some(0.0),
-            opts.align,
-            Keep::Owned,
-            false,
-            false,
-            true,
-        );
+        let l_sample = self.probe_layout(&sample_input, None, opts.align);
         let (table, px_scale) = self
             .engine_scratch
             .shaper
             .take_last_ascii_table()
             .filter(|(_, s)| s.is_finite() && *s > 0.0)?;
+        let s_shaped = &l_sample.shaped;
+        if s_shaped.runs.len() != 1
+            || s_shaped.base_level.is_rtl()
+            || !s_shaped.inline_boxes.is_empty()
+            || !s_shaped.ligature_advances().is_empty()
+            || s_shaped.clusters.len() != inner_len
+        {
+            return None;
+        }
+        let s_run = &s_shaped.runs[0];
+        if s_run.has_multi_span()
+            || s_run.bidi_level.is_rtl()
+            || s_run.byte_start != 0
+            || s_run.byte_end as usize != inner_len
+            || s_run.cluster_start != 0
+            || s_run.cluster_end as usize != inner_len
+        {
+            return None;
+        }
+        let s_si = s_shaped.run_style_indices.first().copied().unwrap_or(0);
+        let s_sm = s_shaped.span_metrics.get(s_si as usize)?;
+        if !s_shaped.span_preserve_ws(s_si)
+            || !s_sm.letter_spacing.is_finite()
+            || !s_sm.word_spacing.is_finite()
+        {
+            return None;
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+        if crate::fonts::platform_face::is_blob(
+            s_shaped.faces.get(s_run.face_id as usize)?.blob.id(),
+        ) {
+            return None;
+        }
+        let ls = norm_zero(s_sm.letter_spacing);
+        let ws = norm_zero(s_sm.word_spacing);
+        let has_kern = table.has_any_kerning();
+        let sb = sample.as_bytes();
+        if !verify_sample_clusters(s_shaped, 0, 0, sb, &table, px_scale, ls, ws, has_kern) {
+            return None;
+        }
+        // 2. Probe `OPEN + "a" + CLOSE` at `Some(0.0)` (then rebreak to `None`) to verify edge
+        //    clusters, trailing `U+202F` hanging whitespace, and exact `mid_run` identity.
+        let mut sentinel = String::with_capacity(PADDED_CODE_OPEN_LEN + 1 + PADDED_CODE_CLOSE_LEN);
+        sentinel.push_str(PADDED_CODE_OPEN);
+        sentinel.push('a');
+        sentinel.push_str(PADDED_CODE_CLOSE);
+        let (spans, ss) = build_padded_spans(1, p);
+        let input = TextInput {
+            content: &sentinel,
+            spans: &spans,
+            span_styles: &ss,
+            ..sample_input
+        };
+        let mut l_min = self.probe_layout(&input, Some(0.0), opts.align);
         if l_min.lines().count() != 1 {
             return None;
         }
         let min_w = l_min.width();
-        let (open_advs, close_advs, close_hang, ls, ws, has_kern, face_key, sent_acc) = {
+        let (open_advs, close_advs, close_hang, sent_acc) = {
             let shaped = &l_min.shaped;
             let (mid_ri, open_advs, close_advs) = extract_padded_edges(shaped, 1)?;
             if shaped.clusters[1..].iter().any(|c| c.is_soft_wrap_before())
                 || is_hanging_ws(shaped.clusters[4].whitespace())
+                || !run_matches_sample(shaped, mid_ri, s_shaped, ls.to_bits(), ws.to_bits())
             {
                 return None;
             }
@@ -556,40 +707,15 @@ impl TextSystem {
                 }
                 close_hang += c.advance;
             }
-            if !(close_hang.is_finite() && close_hang >= 0.0) {
-                return None;
-            }
-            let mid_run = &shaped.runs[mid_ri];
-            let mid_si = shaped.run_style_indices.get(mid_ri).copied().unwrap_or(0);
-            let sm = shaped.span_metrics.get(mid_si as usize)?;
-            if !shaped.span_preserve_ws(mid_si)
-                || !sm.letter_spacing.is_finite()
-                || !sm.word_spacing.is_finite()
-            {
-                return None;
-            }
-            let face = shaped.faces.get(mid_run.face_id as usize)?;
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
-            if crate::fonts::platform_face::is_blob(face.blob.id()) {
-                return None;
-            }
-            let ls = if sm.letter_spacing == 0.0 {
-                0.0
-            } else {
-                sm.letter_spacing
-            };
             let a_adv = (table.base_x_advance(b'a') as f32) * px_scale + ls;
-            if !(a_adv.is_finite() && a_adv > 0.0)
+            if !(close_hang.is_finite() && close_hang >= 0.0)
+                || !(a_adv.is_finite() && a_adv > 0.0)
                 || a_adv.to_bits() != shaped.clusters[3].advance.to_bits()
             {
                 return None;
             }
             let mut acc = 0.0_f32;
-            for a in open_advs {
-                acc += a;
-            }
-            acc += a_adv;
-            for a in close_advs {
+            for a in open_advs.into_iter().chain([a_adv]).chain(close_advs) {
                 acc += a;
             }
             if !(acc.is_finite() && acc < f32::MAX) {
@@ -601,16 +727,7 @@ impl TextSystem {
             if sent_min.to_bits() != min_w.to_bits() {
                 return None;
             }
-            (
-                open_advs,
-                close_advs,
-                close_hang,
-                ls,
-                sm.word_spacing,
-                table.has_any_kerning(),
-                (face.blob.id(), face.index, face.synthesis),
-                acc,
-            )
+            (open_advs, close_advs, close_hang, acc)
         };
         let layout = Rc::get_mut(&mut l_min)?;
         let shaped = std::sync::Arc::clone(&layout.shaped);
@@ -624,80 +741,39 @@ impl TextSystem {
         if sent_acc.to_bits() != layout.width().to_bits() {
             return None;
         }
-        // Verify all 94 non-space printable ASCII chars map to the exact same face, spacing, and
-        // table advances inside the padded inline-code run.
-        let mut sample =
-            String::with_capacity(PADDED_CODE_OPEN_LEN + 94 * 2 - 1 + PADDED_CODE_CLOSE_LEN);
-        sample.push_str(PADDED_CODE_OPEN);
-        for b in 0x21u8..0x7f {
-            if b > 0x21 {
-                sample.push(' ');
-            }
-            sample.push(char::from(b));
-        }
-        let inner_len = sample.len() - PADDED_CODE_OPEN_LEN;
-        sample.push_str(PADDED_CODE_CLOSE);
+        // 3. Probe `OPEN + sample + CLOSE` so lazy `ensure_punct` populates `table.punct` for any
+        //    context-unsafe ASCII byte (such as `i`/`j`) and confirm edges/clusters match 0-ULP.
+        let mut padded =
+            String::with_capacity(PADDED_CODE_OPEN_LEN + inner_len + PADDED_CODE_CLOSE_LEN);
+        padded.push_str(PADDED_CODE_OPEN);
+        padded.push_str(&sample);
+        padded.push_str(PADDED_CODE_CLOSE);
         let (spans2, ss2) = build_padded_spans(inner_len, p);
         let input2 = TextInput {
-            content: &sample,
+            content: &padded,
             spans: &spans2,
             span_styles: &ss2,
-            ..input
+            ..sample_input
         };
-        let l2 = self.layout_input_mode(
-            &input2,
-            1.0,
-            None,
-            opts.align,
-            Keep::Owned,
-            false,
-            false,
-            true,
-        );
+        let l2 = self.probe_layout(&input2, None, opts.align);
         let s2 = &l2.shaped;
         let (mid2_ri, open2, close2) = extract_padded_edges(s2, inner_len)?;
         if open2.map(f32::to_bits) != open_advs.map(f32::to_bits)
             || close2.map(f32::to_bits) != close_advs.map(f32::to_bits)
+            || !run_matches_sample(s2, mid2_ri, s_shaped, ls.to_bits(), ws.to_bits())
+            || !verify_sample_clusters(
+                s2,
+                3,
+                PADDED_CODE_OPEN_LEN,
+                sb,
+                &table,
+                px_scale,
+                ls,
+                ws,
+                has_kern,
+            )
         {
             return None;
-        }
-        let mid2 = &s2.runs[mid2_ri];
-        let mid2_si = s2.run_style_indices.get(mid2_ri).copied().unwrap_or(0);
-        let sm2 = s2.span_metrics.get(mid2_si as usize)?;
-        let ls2 = if sm2.letter_spacing == 0.0 {
-            0.0
-        } else {
-            sm2.letter_spacing
-        };
-        let face2 = s2.faces.get(mid2.face_id as usize)?;
-        if !s2.span_preserve_ws(mid2_si)
-            || (face2.blob.id(), face2.index, face2.synthesis) != face_key
-            || ls2.to_bits() != ls.to_bits()
-            || sm2.word_spacing.to_bits() != ws.to_bits()
-        {
-            return None;
-        }
-        let sb = sample.as_bytes();
-        for i in 0..inner_len {
-            let c = s2.clusters[3 + i];
-            let b = sb[PADDED_CODE_OPEN_LEN + i];
-            let next = (i + 1 < inner_len).then(|| sb[PADDED_CODE_OPEN_LEN + i + 1]);
-            let mut x_adv = table.base_x_advance(b);
-            if has_kern && let Some(nb) = next {
-                x_adv += table.pair_delta(b, nb);
-            }
-            let mut extra = ls;
-            if ws != 0.0 && b == b' ' {
-                extra += ws;
-            }
-            let expected = (x_adv as f32) * px_scale + extra;
-            if c.byte_start as usize != PADDED_CODE_OPEN_LEN + i
-                || c.byte_len != 1
-                || c.is_ligature_cont()
-                || c.advance.to_bits() != expected.to_bits()
-            {
-                return None;
-            }
         }
         Some(PaddedCodeMetrics {
             open_advs,

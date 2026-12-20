@@ -352,84 +352,55 @@ struct LastMeasure {
 }
 
 const MAX_PADDED_CODE: usize = 32;
+const MAX_PADDED_CODE_BYTES: usize = 8 << 10;
+const PADDED_SLOT_BYTES: usize = size_of::<(PaddedCodeKey, Option<PaddedCodeMetrics>)>();
 
-/// Borrowed lookup key for sentinel-verified padded inline-code width metrics.
-pub(crate) struct PaddedCodeKeyRef<'a> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PaddedCodeMeta {
     style: StyleKey,
     pad_size_bits: Option<u32>,
     pad_ls_bits: Option<u32>,
     code_weight_bits: Option<u32>,
     code_size_bits: Option<u32>,
-    code_features: &'a [([u8; 4], u16)],
     options_bits: u32,
     language: Option<crate::Language>,
 }
 
+/// Borrowed lookup key for sentinel-verified padded inline-code width metrics.
+pub(crate) struct PaddedCodeKeyRef<'a> { meta: PaddedCodeMeta, code_features: &'a [([u8; 4], u16)] }
+
 impl<'a> PaddedCodeKeyRef<'a> {
     #[inline]
     pub(crate) fn new(
-        style: TextStyle,
-        pad_size_bits: Option<u32>,
-        pad_ls_bits: Option<u32>,
-        code_weight_bits: Option<u32>,
-        code_size_bits: Option<u32>,
-        code_features: &'a [([u8; 4], u16)],
-        options: RichLayoutOptions,
+        style: TextStyle, pad_size_bits: Option<u32>, pad_ls_bits: Option<u32>,
+        code_weight_bits: Option<u32>, code_size_bits: Option<u32>,
+        code_features: &'a [([u8; 4], u16)], options: RichLayoutOptions,
     ) -> Self {
         Self {
-            style: StyleKey::from(style),
-            pad_size_bits,
-            pad_ls_bits,
-            code_weight_bits,
-            code_size_bits,
+            meta: PaddedCodeMeta {
+                style: StyleKey::from(style), pad_size_bits, pad_ls_bits, code_weight_bits,
+                code_size_bits, options_bits: encode_options(options), language: options.language_value(),
+            },
             code_features,
-            options_bits: encode_options(options),
-            language: options.language_value(),
         }
     }
 
     #[inline]
     pub(crate) fn to_owned(&self) -> PaddedCodeKey {
-        PaddedCodeKey {
-            style: self.style,
-            pad_size_bits: self.pad_size_bits,
-            pad_ls_bits: self.pad_ls_bits,
-            code_weight_bits: self.code_weight_bits,
-            code_size_bits: self.code_size_bits,
-            code_features: Box::from(self.code_features),
-            options_bits: self.options_bits,
-            language: self.language,
-        }
+        PaddedCodeKey { meta: self.meta, code_features: Box::from(self.code_features) }
     }
 }
 
 /// Owned cache key for sentinel-verified padded inline-code width metrics.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct PaddedCodeKey {
-    style: StyleKey,
-    pad_size_bits: Option<u32>,
-    pad_ls_bits: Option<u32>,
-    code_weight_bits: Option<u32>,
-    code_size_bits: Option<u32>,
-    code_features: Box<[([u8; 4], u16)]>,
-    options_bits: u32,
-    language: Option<crate::Language>,
-}
+pub(crate) struct PaddedCodeKey { meta: PaddedCodeMeta, code_features: Box<[([u8; 4], u16)]> }
 
 impl PaddedCodeKey {
     #[inline]
     pub(crate) fn matches(&self, other: &PaddedCodeKeyRef<'_>) -> bool {
-        self.style == other.style
-            && self.pad_size_bits == other.pad_size_bits
-            && self.pad_ls_bits == other.pad_ls_bits
-            && self.code_weight_bits == other.code_weight_bits
-            && self.code_size_bits == other.code_size_bits
-            && self.options_bits == other.options_bits
-            && self.language == other.language
-            && self.code_features.as_ref() == other.code_features
+        self.meta == other.meta && self.code_features.as_ref() == other.code_features
     }
 }
-
 /// Sentinel-verified 0-ULP advances for a single `OPEN + ascii + CLOSE` inline-code span.
 #[derive(Clone)]
 pub(crate) struct PaddedCodeMetrics {
@@ -464,27 +435,33 @@ impl MeasureCache {
     }
 
     #[inline]
+    fn padded_code_bytes(&self) -> usize {
+        let feats: usize = self.padded_code.iter().map(|(k, _)| k.code_features.len() * size_of::<([u8; 4], u16)>()).sum();
+        self.padded_code.capacity().saturating_mul(PADDED_SLOT_BYTES).saturating_add(feats)
+    }
+
+    fn trim_padded_code(&mut self, max_bytes: usize) {
+        if self.padded_code.capacity() > self.padded_code.len() && self.padded_code_bytes() > max_bytes {
+            self.padded_code.shrink_to_fit();
+        }
+        while self.padded_code.len() > MAX_PADDED_CODE || self.padded_code_bytes() > max_bytes {
+            if self.padded_code.is_empty() { break; }
+            self.padded_code.remove(0);
+            self.padded_code.shrink_to_fit();
+        }
+        if self.padded_code.is_empty() && self.padded_code.capacity() > 0 { self.padded_code = Vec::new(); }
+    }
+    #[inline]
     fn heap_bytes(&self) -> usize {
         let front = self.last.as_ref().map_or(0, |l| l.text.capacity());
         let map_bytes = hashbrown_map_bytes(self.entries.capacity(), SLOT_BYTES);
         let order_bytes = self.order.capacity().saturating_mul(size_of::<u64>());
-        let padded_bytes = self
-            .padded_code
-            .capacity()
-            .saturating_mul(size_of::<(PaddedCodeKey, Option<PaddedCodeMetrics>)>())
-            .saturating_add(
-                self.padded_code
-                    .iter()
-                    .map(|(k, _)| k.code_features.len().saturating_mul(size_of::<([u8; 4], u16)>()))
-                    .sum::<usize>(),
-            );
         self.text_bytes
             .saturating_add(front)
             .saturating_add(map_bytes)
             .saturating_add(order_bytes)
-            .saturating_add(padded_bytes)
+            .saturating_add(self.padded_code_bytes())
     }
-
     #[inline]
     fn sync_gauge(&mut self) {
         self.lease.set(self.heap_bytes());
@@ -561,6 +538,9 @@ impl MeasureCache {
 
     fn enforce_budget(&mut self, keep_hash: u64) -> bool {
         let mut evicted_self = false;
+        if self.padded_code.len() > MAX_PADDED_CODE || self.padded_code_bytes() > MAX_PADDED_CODE_BYTES {
+            self.trim_padded_code(MAX_PADDED_CODE_BYTES);
+        }
         let max_cap = max_map_cap();
         // Prior removals leave `hashbrown` tombstones that can exhaust `growth_left` and double
         // the table even while `len < capacity`. Compact back inside `MAX_MAP_BYTES` before
@@ -599,6 +579,9 @@ impl MeasureCache {
                 if self.heap_bytes() > MAX_BYTES {
                     self.last = None;
                 }
+                if self.heap_bytes() > MAX_BYTES {
+                    self.padded_code = Vec::new();
+                }
                 if self.heap_bytes() < before {
                     continue;
                 }
@@ -617,7 +600,7 @@ impl MeasureCache {
         if self.heap_bytes() > MAX_BYTES {
             self.last = None;
         }
-        if self.heap_bytes() > MAX_BYTES && !self.padded_code.is_empty() {
+        if self.heap_bytes() > MAX_BYTES && self.padded_code.capacity() > 0 {
             self.padded_code = Vec::new();
         }
         if evicted_self && self.last.as_ref().is_some_and(|l| l.hash == keep_hash) {
@@ -715,9 +698,14 @@ pub(crate) fn padded_code_insert(
     key: PaddedCodeKey,
     val: Option<PaddedCodeMetrics>,
 ) {
+    let entry_bytes =
+        PADDED_SLOT_BYTES.saturating_add(key.code_features.len().saturating_mul(size_of::<([u8; 4], u16)>()));
     CACHE.with_borrow_mut(|c| {
         if c.scope != Some(scope) {
             c.reset(Some(scope));
+        }
+        if entry_bytes > MAX_PADDED_CODE_BYTES {
+            return;
         }
         if let Some(slot) = c.padded_code.iter_mut().find(|(k, _)| *k == key) {
             slot.1 = val;
@@ -725,12 +713,19 @@ pub(crate) fn padded_code_insert(
             if c.padded_code.len() >= MAX_PADDED_CODE {
                 c.padded_code.remove(0);
             }
+            if c.padded_code.len() == c.padded_code.capacity() {
+                c.padded_code.reserve_exact(1);
+            }
             c.padded_code.push((key, val));
+        }
+        c.trim_padded_code(MAX_PADDED_CODE_BYTES);
+        if c.heap_bytes() > MAX_BYTES {
+            let keep = c.last.as_ref().map_or(0, |l| l.hash);
+            c.enforce_budget(keep);
         }
         c.sync_gauge();
     });
 }
-
 pub(super) fn get_or_measure(
     t: &mut TextSystem,
     kind: MeasureKind,
