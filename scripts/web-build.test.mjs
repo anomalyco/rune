@@ -4634,3 +4634,183 @@ test('web-chunk-loader.mjs scopes __runeBuildId ownership to the active __runeSp
         a.destroy();
     }
 });
+
+test('--watch excludes Cargo target_directory from cargo metadata while keeping target/, --out, and source watches (#10622)', async () => {
+    const scratch = mkdtempSync(join(tmpdir(), 'rune-web-watch-target-test-'));
+    const bin = join(scratch, 'bin');
+    const buildLog = join(scratch, 'builds.log');
+    const wsDir = join(scratch, 'ws');
+    const srcDir = join(wsDir, 'src');
+    const customTarget = join(wsDir, 'build-cache');
+    const defaultTarget = join(wsDir, 'target');
+    const outDir = join(wsDir, 'dist');
+    let child = null;
+
+    const readBuildCount = () => {
+        if (!existsSync(buildLog)) return 0;
+        return readFileSync(buildLog, 'utf8').split('\n').filter(Boolean).length;
+    };
+
+    try {
+        mkdirSync(bin, { recursive: true });
+        mkdirSync(srcDir, { recursive: true });
+        mkdirSync(defaultTarget, { recursive: true });
+
+        writeFileSync(
+            join(wsDir, 'Cargo.lock'),
+            '[[package]]\nname = "wasm-bindgen"\nversion = "0.2.129"\n',
+        );
+        writeFileSync(
+            join(wsDir, 'Cargo.toml'),
+            '[package]\nname = "demo"\nversion = "0.1.0"\n',
+        );
+        writeFileSync(join(srcDir, 'lib.rs'), 'pub fn answer() -> u32 { 1 }\n');
+
+        const meta = JSON.stringify({
+            workspace_root: wsDir,
+            target_directory: customTarget,
+            packages: [
+                {
+                    name: 'demo',
+                    manifest_path: join(wsDir, 'Cargo.toml'),
+                    dependencies: [],
+                    targets: [
+                        {
+                            name: 'demo',
+                            kind: ['cdylib'],
+                            crate_types: ['cdylib'],
+                        },
+                    ],
+                },
+            ],
+        });
+
+        const cargoPath = join(bin, 'cargo');
+        writeFileSync(
+            cargoPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "metadata" ]]; then
+    cat <<'JSON'
+${meta}
+JSON
+    exit 0
+fi
+if [[ "\${1:-}" == "build" ]]; then
+    echo "build" >> "${toPosix(buildLog)}"
+    profile=release
+    for ((i = 1; i <= $#; i++)); do
+        if [[ "\${!i}" == "--profile" ]]; then
+            next=$((i + 1))
+            profile="\${!next}"
+        fi
+    done
+    artifact_dir="${toPosix(customTarget)}/wasm32-unknown-unknown/\${profile}"
+    mkdir -p "$artifact_dir"
+    printf '\\0asm\\1\\0\\0\\0' > "$artifact_dir/demo.wasm"
+    : > "$artifact_dir/demo.d"
+    exit 0
+fi
+echo "unexpected cargo args: $*" >&2
+exit 1
+`,
+        );
+        chmodSync(cargoPath, 0o755);
+
+        const bindgenPath = join(bin, 'wasm-bindgen');
+        writeFileSync(
+            bindgenPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--version" ]]; then
+    echo "wasm-bindgen 0.2.129"
+    exit 0
+fi
+out_dir=
+out_name=
+while (($#)); do
+    case "$1" in
+        --out-dir) out_dir=$2; shift 2 ;;
+        --out-name) out_name=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$out_dir"
+printf 'export default async function init() {}\\n' > "$out_dir/\${out_name}.js"
+printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
+`,
+        );
+        chmodSync(bindgenPath, 0o755);
+
+        const env = {
+            ...process.env,
+            CARGO: cargoPath,
+            CARGO_TARGET_DIR: customTarget,
+            PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
+        };
+
+        child = spawn('bash', [SCRIPT, 'demo', '--dev', '--watch', '--out', outDir], {
+            cwd: wsDir,
+            env,
+            detached: true,
+            stdio: 'pipe',
+        });
+
+        const stampPath = join(outDir, '.stamp');
+        const firstDeadline = Date.now() + 10_000;
+        while (!existsSync(stampPath)) {
+            if (child.exitCode !== null) {
+                throw new Error(`web-build.sh --watch exited early with code ${child.exitCode}`);
+            }
+            if (Date.now() > firstDeadline) {
+                throw new Error('timed out waiting for first --watch build');
+            }
+            await new Promise((r) => setTimeout(r, 25));
+        }
+
+        // Let several 0.3s watch polls run; artifacts written into customTarget during build #1 must not retrigger.
+        await new Promise((r) => setTimeout(r, 900));
+        assert.equal(readBuildCount(), 1, 'initial build artifacts inside custom target_directory must not trigger a rebuild');
+
+        // Further writes in customTarget, default target/, and --out must all remain ignored.
+        writeFileSync(join(customTarget, 'extra-artifact.tmp'), 'artifact\n');
+        writeFileSync(join(defaultTarget, 'ignored.tmp'), 'default-target\n');
+        writeFileSync(join(outDir, 'ignored.tmp'), 'web-out\n');
+        await new Promise((r) => setTimeout(r, 900));
+        assert.equal(readBuildCount(), 1, 'writes to custom target_directory, default target/, and --out must be ignored');
+
+        // Editing an actual source file must still trigger a rebuild.
+        const firstStamp = readFileSync(stampPath, 'utf8');
+        writeFileSync(join(srcDir, 'lib.rs'), 'pub fn answer() -> u32 { 2 }\n');
+        const secondDeadline = Date.now() + 10_000;
+        while (readBuildCount() < 2 || readFileSync(stampPath, 'utf8') === firstStamp) {
+            if (child.exitCode !== null) {
+                throw new Error(`web-build.sh --watch exited early with code ${child.exitCode}`);
+            }
+            if (Date.now() > secondDeadline) {
+                throw new Error(`timed out waiting for source edit to trigger rebuild (count=${readBuildCount()})`);
+            }
+            await new Promise((r) => setTimeout(r, 25));
+        }
+        await new Promise((r) => setTimeout(r, 900));
+        assert.equal(readBuildCount(), 2, 'editing a source file must trigger exactly one rebuild');
+    } finally {
+        if (child && child.pid) {
+            if (process.platform === 'win32') {
+                try { execFileSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], { stdio: 'ignore' }); } catch {}
+            } else {
+                try { process.kill(-child.pid, 'SIGTERM'); } catch {}
+            }
+            await new Promise((r) => {
+                if (child.exitCode !== null) return r();
+                const timer = setTimeout(r, 1000);
+                timer.unref();
+                child.once('exit', () => {
+                    clearTimeout(timer);
+                    r();
+                });
+            });
+        }
+        rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+});

@@ -3097,9 +3097,14 @@ echo "Watching. Serve the folder with: python3 -m http.server 8000 -d $out (then
 wait_for_change() {
     META=$meta python3 - "$out" "$1" <<'PY'
 import json, os, sys, time
-out, since = os.path.realpath(sys.argv[1]), float(sys.argv[2])
+def norm(path):
+    return os.path.normcase(os.path.realpath(path))
+since = float(sys.argv[2])
 m = json.loads(os.environ["META"])
 root = m["workspace_root"]
+skip = {norm(sys.argv[1])}
+if m.get("target_directory"):
+    skip.add(norm(m["target_directory"]))
 dirs = {os.path.dirname(p["manifest_path"]) for p in m["packages"]}
 def scan():
     seen = {}
@@ -3107,7 +3112,7 @@ def scan():
     for top in dirs:
         for here, subdirs, files in os.walk(top):
             subdirs[:] = [d for d in subdirs if d not in ("target", "node_modules") and not d.startswith(".")
-                          and os.path.realpath(os.path.join(here, d)) != out]
+                          and norm(os.path.join(here, d)) not in skip]
             paths += [os.path.join(here, f) for f in files]
     for path in paths:
         try: seen[path] = os.stat(path).st_mtime
