@@ -10,8 +10,8 @@ use std::sync::{Arc, Weak};
 use super::ReloadSpec;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
 use super::fetch::decode_input_web;
-use super::fetch::{build_fetched_input, keyed_id, keyed_scaled_id};
-use super::{Image, ImageCache, ImageError, ImageId, ImageLimits, Pixels, State, SvgFontSnapshot};
+use super::fetch::{FetchSlot, build_fetched_input, keyed_id, keyed_scaled_id};
+use super::{Image, ImageCache, ImageError, ImageId, ImageLimits, State, SvgFontSnapshot};
 use crate::decode::scaled_pixels;
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
 use crate::decode::wanted;
@@ -19,10 +19,28 @@ use crate::persistent::{
     CachedMeta, ConditionalRequest, FetchResponse, PersistentCache, now_unix_secs,
 };
 
-fn call_cond_fetcher<F>(fetcher: F, req: ConditionalRequest) -> Result<FetchResponse, ImageError>
-where
-    F: FnOnce(ConditionalRequest) -> Result<FetchResponse, ImageError>,
-{
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+type CondFetcher =
+    Box<dyn FnOnce(ConditionalRequest) -> Result<FetchResponse, ImageError> + Send + 'static>;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+type CondFetcher =
+    Box<dyn FnOnce(ConditionalRequest) -> Result<FetchResponse, ImageError> + 'static>;
+
+struct PersistentJob {
+    weak: Weak<State>,
+    key: ImageId,
+    max_px: Option<u32>,
+    limits: ImageLimits,
+    svg_fonts: SvgFontSnapshot,
+    persistent: Option<PersistentCache>,
+    waker: rune_core::Waker,
+}
+
+#[inline(never)]
+fn call_cond_fetcher(
+    fetcher: CondFetcher,
+    req: ConditionalRequest,
+) -> Result<FetchResponse, ImageError> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetcher(req))).unwrap_or_else(
         |panic| {
             let why = panic
@@ -122,38 +140,42 @@ impl ImageCache {
     where
         F: FnOnce(ConditionalRequest) -> Result<FetchResponse, ImageError> + Send + 'static,
     {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            state.touch_request_seq();
-            return Image::new(state);
-        }
-        let image = Image::new(self.new_state(id, Pixels::from_url(None, None), None));
-        entries.insert(id, Arc::downgrade(image.state()));
-        drop(entries);
+        let image = match self.lookup_or_insert_pending(id) {
+            FetchSlot::Hit(image) => return image,
+            FetchSlot::Miss(image) => image,
+        };
+        self.dispatch_persistent(image, key, max_px, limits, svg_fonts, Box::new(fetcher))
+    }
 
-        let persistent = self.persistent.clone();
-        let waker = self.waker.clone();
-        let weak = Arc::downgrade(image.state());
-
+    #[inline(never)]
+    fn dispatch_persistent(
+        &self,
+        image: Image,
+        key: ImageId,
+        max_px: Option<u32>,
+        limits: ImageLimits,
+        svg_fonts: SvgFontSnapshot,
+        fetcher: CondFetcher,
+    ) -> Image {
+        let job = PersistentJob {
+            weak: Arc::downgrade(image.state()),
+            key,
+            max_px,
+            limits,
+            svg_fonts,
+            persistent: self.persistent.clone(),
+            waker: self.waker.clone(),
+        };
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        {
-            if !super::fetch::fetch_custom_later(weak.clone(), waker.clone(), move || {
-                run_native(weak, key, max_px, limits, svg_fonts, persistent, waker, fetcher);
-            }) {
-                image.finish(Err(ImageError("image fetch worker stopped".into())));
-            }
+        if !super::fetch::fetch_custom_later(job.weak.clone(), job.waker.clone(), move || {
+            run_native(job, fetcher);
+        }) {
+            image.finish(Err(ImageError("image fetch worker stopped".into())));
         }
         #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
-        {
-            rune_core::web_promise::spawn_local(async move {
-                run_web(weak, key, max_px, limits, svg_fonts, persistent, waker, fetcher).await;
-            });
-        }
+        rune_core::web_promise::spawn_local(run_web(job, fetcher));
         #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-browser")))]
-        {
-            run_sync_no_browser(weak, key, max_px, limits, svg_fonts, persistent, waker, fetcher);
-        }
+        run_sync_no_browser(job, fetcher);
         image
     }
 }
@@ -230,18 +252,9 @@ fn decode_and_finish_native(
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn run_native<F>(
-    weak: Weak<State>,
-    key: ImageId,
-    max_px: Option<u32>,
-    limits: ImageLimits,
-    svg_fonts: SvgFontSnapshot,
-    persistent: Option<PersistentCache>,
-    waker: rune_core::Waker,
-    fetcher: F,
-) where
-    F: FnOnce(ConditionalRequest) -> Result<FetchResponse, ImageError> + Send + 'static,
-{
+#[inline(never)]
+fn run_native(job: PersistentJob, fetcher: CondFetcher) {
+    let PersistentJob { weak, key, max_px, limits, svg_fonts, persistent, waker } = job;
     let alive = || wanted(&weak);
     if !alive() {
         super::fetch::drop_caught(fetcher);
@@ -440,18 +453,9 @@ async fn decode_and_finish_web(
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
-async fn run_web<F>(
-    weak: Weak<State>,
-    key: ImageId,
-    max_px: Option<u32>,
-    limits: ImageLimits,
-    svg_fonts: SvgFontSnapshot,
-    persistent: Option<PersistentCache>,
-    waker: rune_core::Waker,
-    fetcher: F,
-) where
-    F: FnOnce(ConditionalRequest) -> Result<FetchResponse, ImageError> + Send + 'static,
-{
+#[inline(never)]
+async fn run_web(job: PersistentJob, fetcher: CondFetcher) {
+    let PersistentJob { weak, key, max_px, limits, svg_fonts, persistent, waker } = job;
     let alive = || wanted(&weak);
     if !alive() {
         return;
@@ -615,18 +619,9 @@ async fn run_web<F>(
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-browser")))]
-fn run_sync_no_browser<F>(
-    weak: Weak<State>,
-    key: ImageId,
-    max_px: Option<u32>,
-    limits: ImageLimits,
-    svg_fonts: SvgFontSnapshot,
-    persistent: Option<PersistentCache>,
-    waker: rune_core::Waker,
-    fetcher: F,
-) where
-    F: FnOnce(ConditionalRequest) -> Result<FetchResponse, ImageError> + Send + 'static,
-{
+#[inline(never)]
+fn run_sync_no_browser(job: PersistentJob, fetcher: CondFetcher) {
+    let PersistentJob { weak, key, max_px, limits, svg_fonts, persistent, waker } = job;
     let Some(strong) = weak.upgrade() else { return };
     let max_bytes = usize::try_from(limits.max_encoded_bytes()).unwrap_or(usize::MAX);
     if let Some(entry) = persistent.as_ref().and_then(|p| p.get(key))
