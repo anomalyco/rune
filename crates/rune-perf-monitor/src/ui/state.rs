@@ -4,6 +4,7 @@
 //! Zero idle overhead invariant: when hidden or dropped, [`PerfPanelState`] holds zero
 //! [`SamplingLease`] handles, disables its [`FrameGate`], and schedules zero redraw wakes.
 
+use std::any::TypeId;
 use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -72,12 +73,27 @@ impl<S: 'static, F: Fn(&mut S, PerfAction, &mut Tx) + 'static> ActionCallbackOps
     }
 }
 
+fn assert_state_is<S: 'static>(state: StateAccess<'_>) {
+    state.downcast::<S>();
+}
+
+#[derive(Clone, Copy)]
+struct StateGuard {
+    type_id: TypeId,
+    assert_state: fn(StateAccess<'_>),
+}
+
+struct ActionEntry {
+    guard: StateGuard,
+    callback: Rc<dyn ActionCallbackOps>,
+}
+
 /// Type-erased indirection slot owned by [`PerfPanelState`] holding the latest `on_action`
 /// callback passed to [`super::PerfPanel::view`], so memoized column and dock buttons always
 /// invoke the current closure without invalidating cached subtrees.
 #[derive(Clone, Default)]
 pub(crate) struct ActionSink {
-    slot: Rc<RefCell<Option<Rc<dyn ActionCallbackOps>>>>,
+    slot: Rc<RefCell<Option<ActionEntry>>>,
 }
 
 impl ActionSink {
@@ -86,27 +102,45 @@ impl ActionSink {
         &self,
         on_action: impl Fn(&mut S, PerfAction, &mut Tx) + 'static,
     ) {
-        self.set_erased(Rc::new(TypedActionCallback::<S, _> {
-            callback: on_action,
-            _state: PhantomData,
-        }));
+        self.set_erased(ActionEntry {
+            guard: StateGuard {
+                type_id: TypeId::of::<S>(),
+                assert_state: assert_state_is::<S>,
+            },
+            callback: Rc::new(TypedActionCallback::<S, _> {
+                callback: on_action,
+                _state: PhantomData,
+            }),
+        });
     }
 
     #[inline(never)]
-    fn set_erased(&self, cb: Rc<dyn ActionCallbackOps>) {
-        *self.slot.borrow_mut() = Some(cb);
+    fn set_erased(&self, entry: ActionEntry) {
+        let old = self.slot.borrow_mut().replace(entry);
+        drop(old);
     }
 
     #[inline]
     pub(crate) fn clear(&self) {
-        if let Ok(mut slot) = self.slot.try_borrow_mut() {
-            *slot = None;
-        }
+        let old = self.slot.try_borrow_mut().ok().and_then(|mut slot| slot.take());
+        drop(old);
     }
 
     #[inline(never)]
-    fn dispatch(&self, state: StateAccess<'_>, action: PerfAction, tx: &mut Tx) {
-        let cb = self.slot.borrow().as_ref().map(Rc::clone);
+    fn dispatch(
+        &self,
+        expected: Option<StateGuard>,
+        mut state: StateAccess<'_>,
+        action: PerfAction,
+        tx: &mut Tx,
+    ) {
+        let Some(expected) = expected else {
+            return;
+        };
+        (expected.assert_state)(state.reborrow());
+        let cb = self.slot.borrow().as_ref().and_then(|entry| {
+            (entry.guard.type_id == expected.type_id).then(|| Rc::clone(&entry.callback))
+        });
         if let Some(cb) = cb {
             cb.call(state, action, tx);
         }
@@ -115,8 +149,9 @@ impl ActionSink {
     #[inline(never)]
     pub(crate) fn press_handler(&self, action: PerfAction) -> TxHandler {
         let sink = self.clone();
+        let expected = self.slot.borrow().as_ref().map(|entry| entry.guard);
         TxHandler::from_erased(move |state: StateAccess<'_>, tx: &mut Tx| {
-            sink.dispatch(state, action, tx);
+            sink.dispatch(expected, state, action, tx);
         })
     }
 
@@ -574,3 +609,7 @@ impl PerfPanelState {
         )
     }
 }
+
+#[cfg(test)]
+#[path = "state_tests.rs"]
+mod tests;
