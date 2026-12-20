@@ -381,16 +381,23 @@ impl Scene {
         } else {
             None
         };
-        let prev = if own {
-            None
+        let prev = (!own).then(|| self.capture_prev_paint_pose(i)).flatten();
+        let (p, base_visual, node_anchor, cur_matches_base) = if let Some(local) = self.plain_active_frame(i) {
+            let (p, base_visual) = self.compute_plain(i, local, scale, own, parent_dirty);
+            self.store_last_pose_plain(i, p.opacity, p.flags, cascades);
+            (p, base_visual, Vec2::new(0.5, 0.5), true)
         } else {
-            self.presented_slot(i).map(|last| (last, self.nodes[i].world, self.nodes[i].origin, self.rests[i]))
+            let (p, base_visual, node_anchor) = self.compute(i, scale, reduced, own, parent_dirty);
+            self.store_last_pose(i, &p, cascades, base_visual);
+            (p, base_visual, node_anchor, !self.nodes[i].last.has_extra())
         };
-        let p = self.compute(i, scale, reduced, own, parent_dirty);
-        self.store_last_pose(i, &p, cascades);
         self.out.push(p);
-        let unchanged = prev.is_some_and(|(last, pw, po, pr)| {
-            same_paint_pose(&last, &p, pw, self.nodes[i].world, po, self.nodes[i].origin, pr, self.rests[i])
+        let unchanged = prev.as_ref().is_some_and(|prev_pose| {
+            let n = &self.nodes[i];
+            storage::same_paint_pose_compact(
+                prev_pose, &p, n.world, n.origin, self.rests[i], scale, base_visual, node_anchor, n.generation,
+                cur_matches_base,
+            )
         });
         if !unchanged {
             self.paint_changed.push(p.node);
@@ -399,10 +406,7 @@ impl Scene {
             let r = &self.rests[i];
             let origin_moving = r.origin_x.to_bits() != r.rest_x.to_bits()
                 || r.origin_y.to_bits() != r.rest_y.to_bits();
-            let needs_promote = (prev_pose.presented
-                && (prev_pose.origin_x.to_bits() != r.origin_x.to_bits()
-                    || prev_pose.origin_y.to_bits() != r.origin_y.to_bits()
-                    || prev_pose.origin_moving))
+            let needs_promote = (prev_pose.presented && prev_pose.origin_moving)
                 || origin_moving
                 || !self.presence_resting(i);
             (prev_pose, needs_promote)
@@ -503,7 +507,98 @@ impl Scene {
         (Rect::new(rest_x64 as f32, rest_y64 as f32, world.w, world.h), rest_x64, rest_y64)
     }
 
-    fn compute(&mut self, i: usize, scale: f32, reduced: bool, own_dirty: bool, parent_dirty: bool) -> Presented {
+    #[inline]
+    fn plain_active_frame(&self, i: usize) -> Option<Rect> {
+        let n = &self.nodes[i];
+        if n.track_mask != 0
+            || n.has_path()
+            || n.has_reveal()
+            || n.has_anchor()
+            || n.ride_trailing()
+            || n.has_ride_vertical()
+            || matches!(n.presence, PresenceSlot::Active(_))
+            || !self.presence_opacity_tracks.is_empty()
+        {
+            return None;
+        }
+        let local = n.display_frame();
+        (local.w.is_finite() && local.h.is_finite()).then_some(local)
+    }
+
+    #[inline]
+    fn compute_plain(
+        &mut self, i: usize, local: Rect, scale: f32, own_dirty: bool, parent_dirty: bool,
+    ) -> (Presented, (Corners, Color)) {
+        let n = &self.nodes[i];
+        debug_assert_eq!(n.hot_slot, NONE);
+        let id = n.id;
+        let parent = n.parent;
+        let opacity = n.opacity.clamp(0.0, 1.0);
+        let (radius, fill) = self.visuals.get(n.visual, id);
+        let (parent_id, parent_ox64, parent_oy64, parent_rx64, parent_ry64) = if parent == NONE {
+            (None, 0.0, 0.0, 0.0, 0.0)
+        } else {
+            let pr = &self.rests[parent as usize];
+            (Some(self.nodes[parent as usize].id), pr.origin_x, pr.origin_y, pr.rest_x, pr.rest_y)
+        };
+        let wx64 = parent_ox64 + f64::from(local.x);
+        let wy64 = parent_oy64 + f64::from(local.y);
+        // Match `compute`'s `+ 0.0 + (0.0 + 0.0 * w)` normalization (`-0.0` -> `+0.0`).
+        let shown_x64 = wx64 + 0.0;
+        let shown_y64 = wy64 + 0.0;
+        let shown = Rect::new(shown_x64 as f32, shown_y64 as f32, local.w, local.h);
+        let anchor = Vec2::new(shown.x + 0.5 * shown.w, shown.y + 0.5 * shown.h);
+        let mut fl = 0u32;
+        if own_dirty && !parent_dirty {
+            fl |= flags::ANIMATED;
+        }
+        if parent_dirty {
+            fl |= flags::ANCESTOR_ANIMATED | (self.nodes[parent as usize].last.parent_intent_bits() << 16);
+        }
+        let still = parent_rx64.to_bits() == parent_ox64.to_bits()
+            && parent_ry64.to_bits() == parent_oy64.to_bits();
+        let (rest_x64, rest_y64, moving) = if still {
+            (shown_x64, shown_y64, shown.x.is_nan() || shown.y.is_nan())
+        } else {
+            let rx64 = parent_rx64 + f64::from(local.x) + 0.0;
+            let ry64 = parent_ry64 + f64::from(local.y) + 0.0;
+            let rest = Rect::new(rx64 as f32, ry64 as f32, local.w, local.h);
+            (rx64, ry64, rest != shown)
+        };
+        let n = &mut self.nodes[i];
+        n.world = Rect::new(wx64 as f32, wy64 as f32, local.w, local.h);
+        n.origin = Vec2::new(shown.x, shown.y);
+        self.rests[i] = Rest {
+            origin_x: shown_x64,
+            origin_y: shown_y64,
+            rest_x: rest_x64,
+            rest_y: rest_y64,
+            w: local.w,
+            h: local.h,
+            moving,
+        };
+        let out = Presented {
+            node: id,
+            parent: parent_id,
+            rect: snap_rect(shown, scale),
+            opacity,
+            transform: Transform { translate: Vec2::ZERO, scale: Vec2::new(1.0, 1.0), rotate: 0.0 },
+            anchor,
+            blur: 0.0,
+            radius,
+            fill,
+            mask: Mask::default(),
+            phase: Phase::Present,
+            in_flow: true,
+            flags: fl,
+            draw: 1.0,
+        };
+        (out, (radius, fill))
+    }
+
+    fn compute(
+        &mut self, i: usize, scale: f32, reduced: bool, own_dirty: bool, parent_dirty: bool,
+    ) -> (Presented, (Corners, Color), Vec2) {
         let parent = self.nodes[i].parent;
         let (parent_origin_x64, parent_origin_y64) = if parent == NONE {
             (0.0, 0.0)
@@ -659,75 +754,8 @@ impl Scene {
             h: rest.h,
             moving: rest != shown,
         };
-        out
+        (out, (base_radius, base_fill), node_anchor)
     }
-}
-
-#[inline]
-fn rect_bits_eq(a: Rect, b: Rect) -> bool {
-    a.x.to_bits() == b.x.to_bits()
-        && a.y.to_bits() == b.y.to_bits()
-        && a.w.to_bits() == b.w.to_bits()
-        && a.h.to_bits() == b.h.to_bits()
-}
-
-#[inline]
-fn vec2_bits_eq(a: Vec2, b: Vec2) -> bool {
-    a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits()
-}
-
-#[inline]
-fn arr4_bits_eq(a: [f32; 4], b: [f32; 4]) -> bool {
-    a[0].to_bits() == b[0].to_bits()
-        && a[1].to_bits() == b[1].to_bits()
-        && a[2].to_bits() == b[2].to_bits()
-        && a[3].to_bits() == b[3].to_bits()
-}
-
-/// Bit-exact equivalence of every `Scene` field read by paint for a child only visited through an
-/// ancestor cascade (`!own`). Ignores transient `flags` except `ANIMATED | ANCESTOR_ANIMATED` when
-/// `rest.moving` is true (the only flag gate paint checks before reading `Scene::rest`).
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn same_paint_pose(
-    prev: &Presented,
-    cur: &Presented,
-    pw: Rect,
-    cw: Rect,
-    po: Vec2,
-    co: Vec2,
-    pr: Rest,
-    cr: Rest,
-) -> bool {
-    const ANIM_MASK: u32 = flags::ANIMATED | flags::ANCESTOR_ANIMATED;
-    rect_bits_eq(prev.rect, cur.rect)
-        && rect_bits_eq(pw, cw)
-        && vec2_bits_eq(po, co)
-        && pr.origin_x.to_bits() == cr.origin_x.to_bits()
-        && pr.origin_y.to_bits() == cr.origin_y.to_bits()
-        && pr.moving == cr.moving
-        && (!cr.moving
-            || (pr.w.to_bits() == cr.w.to_bits()
-                && pr.h.to_bits() == cr.h.to_bits()
-                && pr.rest_x.to_bits() == cr.rest_x.to_bits()
-                && pr.rest_y.to_bits() == cr.rest_y.to_bits()
-                && (prev.flags & ANIM_MASK != 0) == (cur.flags & ANIM_MASK != 0)))
-        && prev.opacity.to_bits() == cur.opacity.to_bits()
-        && vec2_bits_eq(prev.transform.translate, cur.transform.translate)
-        && vec2_bits_eq(prev.transform.scale, cur.transform.scale)
-        && prev.transform.rotate.to_bits() == cur.transform.rotate.to_bits()
-        && vec2_bits_eq(prev.anchor, cur.anchor)
-        && prev.blur.to_bits() == cur.blur.to_bits()
-        && arr4_bits_eq(prev.radius.0, cur.radius.0)
-        && prev.fill.r.to_bits() == cur.fill.r.to_bits()
-        && prev.fill.g.to_bits() == cur.fill.g.to_bits()
-        && prev.fill.b.to_bits() == cur.fill.b.to_bits()
-        && prev.fill.a.to_bits() == cur.fill.a.to_bits()
-        && arr4_bits_eq(prev.mask.inset.0, cur.mask.inset.0)
-        && arr4_bits_eq(prev.mask.feather.0, cur.mask.feather.0)
-        && prev.phase == cur.phase
-        && prev.in_flow == cur.in_flow
-        && prev.draw.to_bits() == cur.draw.to_bits()
 }
 
 #[cfg(test)]

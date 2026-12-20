@@ -498,3 +498,278 @@ fn rest_uses_last_presented_pixel_scale_and_snaps_fractional_targets() {
     assert_eq!(scene.rest(frac_id), Some(snapped_target));
     assert_eq!(scene.exact_rest(frac_id), Some(exact_target));
 }
+
+#[test]
+fn custom_prop_ticks_stay_self_only_without_cascading_active_or_resting_descendants() {
+    const CUSTOM_MIN: Prop<f32> = Prop::custom(64, crate::PropClass::Other);
+    const CUSTOM_W: Prop<f32> = Prop::custom(103, crate::PropClass::Shape);
+
+    let mut scene = Scene::new();
+    let (root, active_child, active_grand, resting_child, resting_grand) =
+        (NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5));
+    scene.insert(root, NodeSpec::new(Rect::new(0.0, 0.0, 200.0, 120.0)), Mount::Initial);
+    scene.insert(active_child, NodeSpec::new(Rect::new(10.0, 12.0, 80.0, 30.0)).parent(root), Mount::Initial);
+    scene.insert(active_grand, NodeSpec::new(Rect::new(4.0, 6.0, 24.0, 12.0)).parent(active_child), Mount::Initial);
+    let rc_slot = scene.insert_lazy_resting(
+        resting_child,
+        Some(root),
+        None,
+        Rect::new(10.0, 50.0, 80.0, 30.0),
+        1.0,
+        Corners::ZERO,
+        Color::TRANSPARENT,
+        None,
+        false,
+        0.0,
+    );
+    scene.insert_lazy_resting(
+        resting_grand,
+        Some(resting_child),
+        Some(rc_slot),
+        Rect::new(6.0, 4.0, 20.0, 10.0),
+        1.0,
+        Corners::ZERO,
+        Color::TRANSPARENT,
+        None,
+        false,
+        0.0,
+    );
+    scene.frame_at(0.0);
+    assert_eq!((scene.materialized_len(), scene.resting_len()), (3, 2));
+    let desc = [active_child, active_grand, resting_child, resting_grand];
+    let before: Vec<Presented> = desc.iter().map(|&id| scene.presented(id).unwrap()).collect();
+
+    scene.set(root, CUSTOM_MIN, 0.0);
+    scene.animate(root, CUSTOM_MIN, 1.0, Spring::SMOOTH);
+    scene.set(root, CUSTOM_W, 200.0);
+    scene.animate(root, CUSTOM_W, 320.0, Spring::SMOOTH);
+    let ri = scene.slot(root).unwrap();
+    assert!(!scene.nodes[ri].is_dirty() && scene.nodes[ri].is_paint_dirty());
+
+    assert!(scene.frame_at(1.0 / 60.0).animating);
+    assert_eq!(scene.changed().len(), 1);
+    assert_eq!(scene.changed()[0].node, root);
+    assert_eq!(scene.paint_changed(), &[root]);
+    assert_eq!((scene.materialized_len(), scene.resting_len()), (3, 2));
+    let w1 = scene.store().get(root, CUSTOM_W).unwrap();
+    assert!(w1 > 200.0 && w1 < 320.0, "w1={w1}");
+    assert_eq!(scene.get(root, CUSTOM_W), Some(w1));
+
+    // Subsequent tick arrives strictly via `store.touched_tracks()`.
+    assert!(scene.frame_at(2.0 / 60.0).animating);
+    assert_eq!(scene.changed().len(), 1);
+    assert_eq!(scene.changed()[0].node, root);
+    assert_eq!(scene.paint_changed(), &[root]);
+    assert!(scene.is_resting(resting_child) && scene.is_resting(resting_grand));
+    let w2 = scene.store().get(root, CUSTOM_W).unwrap();
+    assert!(w2 > w1 && w2 < 320.0, "w1={w1} w2={w2}");
+    for (&id, expected) in desc.iter().zip(&before) {
+        assert_eq!(scene.presented(id).unwrap(), *expected);
+    }
+
+    // Settling custom tracks remains self-only; an explicit `land_frame` still updates descendants.
+    assert!(!scene.frame_at(10.0).animating);
+    assert_eq!(scene.changed().len(), 1);
+    assert_eq!(scene.changed()[0].node, root);
+    assert_eq!(scene.store().get(root, CUSTOM_W), Some(320.0));
+    assert_eq!(scene.store().get(root, CUSTOM_MIN), Some(1.0));
+    assert_eq!((scene.materialized_len(), scene.resting_len()), (3, 2));
+
+    scene.land_frame(root, Rect::new(20.0, 0.0, 320.0, 120.0));
+    scene.present();
+    assert_eq!(scene.presented(active_child).unwrap().rect.x, 30.0);
+    assert_eq!(scene.presented(resting_child).unwrap().rect.x, 30.0);
+    assert_eq!((scene.materialized_len(), scene.resting_len()), (3, 2));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ref_same_paint_pose(
+    prev: &Presented,
+    cur: &Presented,
+    pw: Rect,
+    cw: Rect,
+    po: Vec2,
+    co: Vec2,
+    pr: Rest,
+    cr: Rest,
+) -> bool {
+    const ANIM_MASK: u32 = flags::ANIMATED | flags::ANCESTOR_ANIMATED;
+    let r_eq = |a: Rect, b: Rect| {
+        a.x.to_bits() == b.x.to_bits()
+            && a.y.to_bits() == b.y.to_bits()
+            && a.w.to_bits() == b.w.to_bits()
+            && a.h.to_bits() == b.h.to_bits()
+    };
+    let v_eq = |a: Vec2, b: Vec2| a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits();
+    r_eq(prev.rect, cur.rect)
+        && r_eq(pw, cw)
+        && v_eq(po, co)
+        && pr.origin_x.to_bits() == cr.origin_x.to_bits()
+        && pr.origin_y.to_bits() == cr.origin_y.to_bits()
+        && pr.moving == cr.moving
+        && (!cr.moving
+            || (pr.w.to_bits() == cr.w.to_bits()
+                && pr.h.to_bits() == cr.h.to_bits()
+                && pr.rest_x.to_bits() == cr.rest_x.to_bits()
+                && pr.rest_y.to_bits() == cr.rest_y.to_bits()
+                && (prev.flags & ANIM_MASK != 0) == (cur.flags & ANIM_MASK != 0)))
+        && prev.opacity.to_bits() == cur.opacity.to_bits()
+        && v_eq(prev.transform.translate, cur.transform.translate)
+        && v_eq(prev.transform.scale, cur.transform.scale)
+        && prev.transform.rotate.to_bits() == cur.transform.rotate.to_bits()
+        && v_eq(prev.anchor, cur.anchor)
+        && prev.blur.to_bits() == cur.blur.to_bits()
+        && prev.radius.0.map(f32::to_bits) == cur.radius.0.map(f32::to_bits)
+        && [prev.fill.r, prev.fill.g, prev.fill.b, prev.fill.a].map(f32::to_bits)
+            == [cur.fill.r, cur.fill.g, cur.fill.b, cur.fill.a].map(f32::to_bits)
+        && prev.mask.inset.0.map(f32::to_bits) == cur.mask.inset.0.map(f32::to_bits)
+        && prev.mask.feather.0.map(f32::to_bits) == cur.mask.feather.0.map(f32::to_bits)
+        && prev.phase == cur.phase
+        && prev.in_flow == cur.in_flow
+        && prev.draw.to_bits() == cur.draw.to_bits()
+}
+
+#[test]
+fn same_paint_pose_compact_matches_reference_and_plain_active_fast_path() {
+    let capture = |s: &Scene, i: usize| -> (storage::PrevPaintPose, Presented) {
+        let n = &s.nodes[i];
+        let extra = n.last.has_extra().then(|| s.presented_extras.get(&(i as u32)).copied()).flatten();
+        let prev = storage::PrevPaintPose {
+            last: n.last,
+            extra,
+            world: n.world,
+            origin: n.origin,
+            rest: s.rests[i],
+            scale: s.presented_scale,
+        };
+        (prev, s.presented_slot(i).expect("presented"))
+    };
+
+    let mut s = Scene::new();
+    s.set_pixel_scale(1.0);
+    let n = NodeId(1);
+    let exact = NodeId(2);
+    s.insert(n, NodeSpec::new(Rect::new(0.01, 0.0, 20.0, 10.0)).transition(Transition::opacity()), Mount::Initial);
+    s.insert(exact, NodeSpec::new(Rect::new(1.0, 0.0, 20.0, 10.0)), Mount::Initial);
+    s.frame_at(0.0);
+    let ni = s.slot(n).unwrap();
+    let ei = s.slot(exact).unwrap();
+
+    // Scale change: fractional edge diverges between 1x and 2x; integer edge matches at 4x.
+    let (prev_n, pres_n) = capture(&s, ni);
+    let cur_2x = Presented { rect: snap_rect(Rect::new(0.01, 0.0, 20.0, 10.0), 2.0), ..pres_n };
+    let vis_n = s.node_visual(ni);
+    let anc_n = s.node_anchor(ni);
+    let got_2x = storage::same_paint_pose_compact(
+        &prev_n, &cur_2x, prev_n.world, prev_n.origin, prev_n.rest, 2.0, vis_n, anc_n, 0, true,
+    );
+    assert!(!got_2x);
+    assert_eq!(got_2x, ref_same_paint_pose(&pres_n, &cur_2x, prev_n.world, prev_n.world, prev_n.origin, prev_n.origin, prev_n.rest, prev_n.rest));
+
+    let (prev_e, pres_e) = capture(&s, ei);
+    let cur_4x = Presented { rect: snap_rect(Rect::new(1.0, 0.0, 20.0, 10.0), 4.0), ..pres_e };
+    assert!(storage::same_paint_pose_compact(
+        &prev_e, &cur_4x, prev_e.world, prev_e.origin, prev_e.rest, 4.0, s.node_visual(ei), s.node_anchor(ei), 0, false,
+    ));
+
+    // Non-base visual difference with `prev.extra == None` (`cur_matches_base = false`).
+    let mut diff_fill = pres_n;
+    diff_fill.fill = Color::rgba(0.5, 0.2, 0.1, 1.0);
+    assert!(!storage::same_paint_pose_compact(
+        &prev_n, &diff_fill, prev_n.world, prev_n.origin, prev_n.rest, 1.0, vis_n, anc_n, 0, false,
+    ));
+
+    // `rest.moving` gates rest-rect and `ANIMATED | ANCESTOR_ANIMATED` comparisons.
+    let mut p_mov = prev_n;
+    let mut r_mov = prev_n.rest;
+    p_mov.rest.moving = true;
+    r_mov.moving = true;
+    p_mov.last.flags = flags::ANIMATED;
+    let mut c_mov = Presented { flags: 0, ..pres_n };
+    let pres_mov = Presented { flags: flags::ANIMATED, ..pres_n };
+    assert_eq!(
+        storage::same_paint_pose_compact(&p_mov, &c_mov, p_mov.world, p_mov.origin, r_mov, 1.0, vis_n, anc_n, 0, true),
+        ref_same_paint_pose(&pres_mov, &c_mov, p_mov.world, p_mov.world, p_mov.origin, p_mov.origin, p_mov.rest, r_mov),
+    );
+    assert!(!storage::same_paint_pose_compact(
+        &p_mov, &c_mov, p_mov.world, p_mov.origin, r_mov, 1.0, vis_n, anc_n, 0, true,
+    ));
+    c_mov.flags = flags::ANIMATED;
+    r_mov.rest_x += 1.0;
+    assert!(!storage::same_paint_pose_compact(
+        &p_mov, &c_mov, p_mov.world, p_mov.origin, r_mov, 1.0, vis_n, anc_n, 0, true,
+    ));
+    p_mov.rest.moving = false;
+    r_mov.moving = false;
+    c_mov.flags = 0;
+    assert!(storage::same_paint_pose_compact(
+        &p_mov, &c_mov, p_mov.world, p_mov.origin, r_mov, 1.0, vis_n, anc_n, 0, true,
+    ));
+    assert!(ref_same_paint_pose(&pres_mov, &c_mov, p_mov.world, p_mov.world, p_mov.origin, p_mov.origin, p_mov.rest, r_mov));
+
+    // `has_extra` via non-base fill and anchor snapshot, then `Phase::Exiting { generation }`.
+    let next_anc = Vec2::new(0.2, 0.8);
+    s.snapshot_anchor_before_change(ei, next_anc);
+    s.set_node_anchor(ei, next_anc);
+    let (prev_anc, pres_anc) = capture(&s, ei);
+    assert!(prev_anc.extra.is_some());
+    let shifted_anc = Presented { anchor: Vec2::new(1.0 + 0.2 * 20.0, 0.8 * 10.0), ..pres_anc };
+    assert!(!storage::same_paint_pose_compact(
+        &prev_anc, &shifted_anc, prev_anc.world, prev_anc.origin, prev_anc.rest, 1.0, s.node_visual(ei), next_anc, 0, false,
+    ));
+
+    s.set(n, prop::FILL, Color::rgba(0.9, 0.2, 0.1, 1.0));
+    s.frame_at(0.01);
+    s.remove(n);
+    s.frame_at(0.02);
+    let (prev_ex, pres_ex) = capture(&s, ni);
+    assert!(prev_ex.extra.is_some());
+    let Phase::Exiting { generation } = pres_ex.phase else { panic!("expected exiting phase") };
+    assert!(storage::same_paint_pose_compact(
+        &prev_ex, &pres_ex, prev_ex.world, prev_ex.origin, prev_ex.rest, 1.0, s.node_visual(ni), anc_n, 0, false,
+    ));
+    let mut bad_gen = pres_ex;
+    bad_gen.phase = Phase::Exiting { generation: generation + 1 };
+    assert!(!storage::same_paint_pose_compact(
+        &prev_ex, &bad_gen, prev_ex.world, prev_ex.origin, prev_ex.rest, 1.0, s.node_visual(ni), anc_n, 0, false,
+    ));
+    let mut bad_mask = pres_ex;
+    bad_mask.mask = Mask { inset: Sides([1.0; 4]), feather: Sides::ZERO };
+    assert!(!storage::same_paint_pose_compact(
+        &prev_ex, &bad_mask, prev_ex.world, prev_ex.origin, prev_ex.rest, 1.0, s.node_visual(ni), anc_n, 0, false,
+    ));
+
+    // Plain-active fast path matches full `compute` bit-for-bit (including `edge_frame` and moving parent).
+    let (mut fast, mut ref_s) = (Scene::new(), Scene::new());
+    let (parent, child) = (NodeId(10), NodeId(11));
+    let edge_rect = Rect::new(1000.0, 0.0, 1e-4, 10.0);
+    for sc in [&mut fast, &mut ref_s] {
+        sc.set_pixel_scale(1.5);
+        sc.insert(parent, NodeSpec::new(Rect::new(5.0, 8.0, 200.0, 100.0)), Mount::Initial);
+        sc.insert(child, NodeSpec::new(Rect::new(0.0, 0.0, 10.0, 10.0)).parent(parent).opacity(0.75).radius(4.0), Mount::Initial);
+        sc.frame_at(0.0);
+        sc.land_frame(child, edge_rect);
+        sc.set_frame(parent, Rect::new(60.0, 20.0, 200.0, 100.0), Spring::SMOOTH);
+        sc.set_time(0.02);
+        sc.store.tick();
+    }
+    let pi = fast.slot(parent).unwrap();
+    let ci = fast.slot(child).unwrap();
+    assert!(fast.nodes[ci].edge_frame());
+    assert!(fast.plain_active_frame(pi).is_none());
+    let (fp_p, fp_v, _) = fast.compute(pi, 1.5, false, true, false);
+    fast.store_last_pose(pi, &fp_p, true, fp_v);
+    let (rp_p, rp_v, _) = ref_s.compute(pi, 1.5, false, true, false);
+    ref_s.store_last_pose(pi, &rp_p, true, rp_v);
+    let local = fast.plain_active_frame(ci).expect("plain active child");
+    let (fp, fv) = fast.compute_plain(ci, local, 1.5, false, true);
+    let (rp, rv, _) = ref_s.compute(ci, 1.5, false, false, true);
+    assert_eq!(fp, rp);
+    assert_eq!(fv, rv);
+    assert_eq!(fast.rests[ci].origin_x.to_bits(), ref_s.rests[ci].origin_x.to_bits());
+    assert_eq!(fast.rests[ci].origin_y.to_bits(), ref_s.rests[ci].origin_y.to_bits());
+    assert_eq!(fast.rests[ci].rest_x.to_bits(), ref_s.rests[ci].rest_x.to_bits());
+    assert_eq!(fast.rests[ci].rest_y.to_bits(), ref_s.rests[ci].rest_y.to_bits());
+    assert_eq!(fast.rests[ci].moving, ref_s.rests[ci].moving);
+    assert!(fast.rests[ci].moving);
+}

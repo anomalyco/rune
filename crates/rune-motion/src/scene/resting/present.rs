@@ -411,10 +411,11 @@ impl Scene {
             let Some(&(first, _)) = self.resting.active_children.get(&(i as u32)) else {
                 return;
             };
+            let old_origin = (prev_pose.origin_x, prev_pose.origin_y);
             let origin = (self.rests[i].origin_x, self.rests[i].origin_y);
             let anc_intent = self.nodes[i].last.cascaded_intent_bits();
             self.enqueue_presented_children(
-                first, depth + 1, key, true, true, origin, origin, anc_intent, resting_queue, next_seq,
+                first, depth + 1, key, true, true, old_origin, origin, anc_intent, resting_queue, next_seq,
             );
         }
     }

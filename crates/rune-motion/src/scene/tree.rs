@@ -2,11 +2,12 @@
 
 use super::*;
 
-/// A change to `p` shows on its node alone: the fill and corner radius a node draws are read
-/// by no descendant. (The renderer clips children to a rounded parent through its own
-/// inherited state, not through the children's presented values.)
+/// A change to `p` shows on its node alone: the fill, corner radius, and custom properties
+/// (`id >= 64`, never read by `Scene::compute` or `Scene`'s built-in intent/coordinate cascade)
+/// are read by no descendant through `Scene`'s presented values. (The renderer clips children to
+/// a rounded parent and applies custom props through its own inherited state and `scene.get`.)
 fn self_only(p: PropId) -> bool {
-    p == prop::FILL.id || p == prop::RADIUS.id
+    p == prop::FILL.id || p == prop::RADIUS.id || p.0 >= 64
 }
 
 impl Scene {
