@@ -322,32 +322,43 @@ pub(crate) fn snapshot_default_svg_fonts() -> Option<DefaultSvgFonts> {
 #[cfg(feature = "svg-text")]
 #[cold]
 #[inline(never)]
-fn resolve_pending_default_svg_fonts(pending: Arc<PendingSvgFonts>) -> Option<DefaultSvgFonts> {
-    let built = build_default_from_slices(&pending.fonts, pending.fallback_family.as_deref());
-    let (result, retired_state, retired_built) = {
-        let mut guard = default_svg_fonts_lock()
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if matches!(&*guard, DefaultSvgFontsState::Pending(current) if Arc::ptr_eq(current, &pending))
-        {
-            let next = match &built {
-                Some(fonts) => DefaultSvgFontsState::Resolved(fonts.clone()),
-                None => DefaultSvgFontsState::Unset,
-            };
-            let old = std::mem::replace(&mut *guard, next);
-            HAS_DEFAULT_SVG_FONTS.store(built.is_some(), Ordering::Release);
-            (built, Some(old), None)
-        } else {
-            match &*guard {
-                DefaultSvgFontsState::Resolved(fonts) => (Some(fonts.clone()), None, built),
-                DefaultSvgFontsState::Unset => (None, None, built),
-                DefaultSvgFontsState::Pending(_) => (built, None, None),
+fn resolve_pending_default_svg_fonts(
+    mut pending: Arc<PendingSvgFonts>,
+) -> Option<DefaultSvgFonts> {
+    loop {
+        let built = build_default_from_slices(&pending.fonts, pending.fallback_family.as_deref());
+        let (outcome, retired_state, retired_built) = {
+            let mut guard = default_svg_fonts_lock()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if matches!(
+                &*guard,
+                DefaultSvgFontsState::Pending(current) if Arc::ptr_eq(current, &pending)
+            ) {
+                let next = match &built {
+                    Some(fonts) => DefaultSvgFontsState::Resolved(fonts.clone()),
+                    None => DefaultSvgFontsState::Unset,
+                };
+                let old = std::mem::replace(&mut *guard, next);
+                HAS_DEFAULT_SVG_FONTS.store(built.is_some(), Ordering::Release);
+                (Ok(built), Some(old), None)
+            } else {
+                match &*guard {
+                    DefaultSvgFontsState::Resolved(fonts) => (Ok(Some(fonts.clone())), None, built),
+                    DefaultSvgFontsState::Unset => (Ok(None), None, built),
+                    DefaultSvgFontsState::Pending(current) => {
+                        (Err(Arc::clone(current)), None, built)
+                    }
+                }
             }
+        };
+        drop(retired_state);
+        drop(retired_built);
+        match outcome {
+            Ok(result) => return result,
+            Err(next_pending) => pending = next_pending,
         }
-    };
-    drop(retired_state);
-    drop(retired_built);
-    result
+    }
 }
 
 #[cfg(feature = "svg-text")]
