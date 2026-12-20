@@ -87,6 +87,8 @@ struct InPlaceMemoIndex {
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub in_place_memo_index_hits: u64,
     #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub in_place_scroll_overflow_skips: u64,
+    #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub last_skip_spans_len: usize,
 }
 
@@ -127,6 +129,8 @@ impl Default for MemoReuseCache {
             in_place_retained_splices: 0,
             #[cfg(any(test, feature = "test-helpers"))]
             in_place_memo_index_hits: 0,
+            #[cfg(any(test, feature = "test-helpers"))]
+            in_place_scroll_overflow_skips: 0,
             #[cfg(any(test, feature = "test-helpers"))]
             last_skip_spans_len: 0,
         }
@@ -358,6 +362,28 @@ impl MemoReuseCache {
             self.prune_against(memo, layout);
         }
         self.shrink_sparse();
+    }
+
+    /// Advances cached in-place generation stamps across an identity-only `nodes_gen` bump from
+    /// `RuntimeCore::measurement` (`advance_measure_nodes_gen`), leaving stale stamps untouched
+    /// and advancing `scroll_overflow_gen` only when `live_layout_gen` also matches.
+    #[inline]
+    pub(crate) fn on_identity_nodes_gen(
+        &mut self,
+        before_gen: u64,
+        after_gen: u64,
+        live_layout_gen: Option<u64>,
+    ) {
+        if let Some(idx) = self.in_place_memo_index.as_mut()
+            && idx.nodes_gen == before_gen
+        {
+            idx.nodes_gen = after_gen;
+        }
+        if let Some(live_gen) = live_layout_gen
+            && self.scroll_overflow_gen == Some((before_gen, live_gen))
+        {
+            self.scroll_overflow_gen = Some((after_gen, live_gen));
+        }
     }
 
     /// Commits flattened memo spans for a same-size in-place `RetainedRegion` splice where

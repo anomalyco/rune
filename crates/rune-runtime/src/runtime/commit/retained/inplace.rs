@@ -354,16 +354,24 @@ impl RuntimeCore {
         if !self.commit.virtual_items.is_empty() {
             let focused = self.kbd.focus.path();
             if self.commit.virtual_items.iter().any(|(path, c)| {
-                path_eq_or_under(path, &entry.path)
-                    || (!self
-                        .tree
-                        .id_of_path(path)
-                        .and_then(|id| self.tree.index_of_id(id))
-                        .is_some_and(|i| {
-                            let n = &self.tree.nodes[i];
-                            n.path == path.as_str() && n.virtual_items() && n.hidden()
-                        })
-                        && c.wants_window(path, focused))
+                if path_eq_or_under(path, &entry.path) || path_eq_or_under(&entry.path, path) {
+                    return true;
+                }
+                let node_idx = self
+                    .tree
+                    .id_of_path(path)
+                    .and_then(|id| self.tree.index_of_id(id))
+                    .filter(|&i| {
+                        let n = &self.tree.nodes[i];
+                        n.path == path.as_str() && n.virtual_items()
+                    });
+                if node_idx.is_some_and(|i| {
+                    i < start && crate::runtime::anchor::in_subtree(&self.tree.nodes, old_idx, i)
+                }) {
+                    return true;
+                }
+                !node_idx.is_some_and(|i| self.tree.nodes[i].hidden())
+                    && c.wants_window(path, focused)
             }) {
                 return false;
             }

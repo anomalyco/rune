@@ -582,6 +582,12 @@ impl RuntimeCore {
             {
                 if let Some(ip) = skip_ext_scroll_overflow
                     && (si < ip.start || si >= ip.end)
+                    && !(si < ip.start
+                        && crate::runtime::anchor::in_subtree(
+                            &self.tree.nodes,
+                            ip.container_idx,
+                            si,
+                        ))
                     && let Some(prev_ov) = self
                         .scroll
                         .scrolls
@@ -593,6 +599,14 @@ impl RuntimeCore {
                         self.scroll_layout_overflow(si).to_bits(),
                         "in-place retained splice exterior scroll_layout_overflow drifted at {si}",
                     );
+                    #[cfg(any(test, feature = "test-helpers"))]
+                    {
+                        self.commit.memo_reuse.in_place_scroll_overflow_skips = self
+                            .commit
+                            .memo_reuse
+                            .in_place_scroll_overflow_skips
+                            .saturating_add(1);
+                    }
                     continue;
                 }
                 let ov = self.scroll_layout_overflow(si);

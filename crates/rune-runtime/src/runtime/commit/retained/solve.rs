@@ -767,18 +767,16 @@ fn collect_external_dep_keys<'a>(
             continue;
         };
         if let Some(a) = rare.above.as_ref() {
+            // `Anchor::key` uses `""` as the no-key sentinel (`anchor_index_in`), whereas
+            // `above_boundary` and `span_y_of` are `Option`s and match `Some("")` literally.
             if a.rect.is_none() && !a.key.is_empty() {
                 push_key(a.key.as_str());
             }
-            if let Some(b) = rare.above_boundary.as_deref()
-                && !b.is_empty()
-            {
+            if let Some(b) = rare.above_boundary.as_deref() {
                 push_key(b);
             }
         }
-        if let Some(s) = rare.span_y_of.as_deref()
-            && !s.is_empty()
-        {
+        if let Some(s) = rare.span_y_of.as_deref() {
             push_key(s);
         }
     }
