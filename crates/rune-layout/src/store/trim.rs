@@ -217,7 +217,7 @@ impl LayoutStore {
         }
         self.box_written_slots.clear();
         self.prev_boxes.get_mut().clear();
-        *self.prev_boxes_sorted.get_mut() = true;
+        *self.prev_boxes_sorted_len.get_mut() = 0;
         self.retired_boxes.get_mut().clear();
         *self.retired_boxes_sorted.get_mut() = true;
         if had_uncommitted_free {
@@ -299,7 +299,7 @@ impl LayoutStore {
             self.oof_only_slots = Vec::new();
             self.box_written_slots = Vec::new();
             *self.prev_boxes.get_mut() = Vec::new();
-            *self.prev_boxes_sorted.get_mut() = true;
+            *self.prev_boxes_sorted_len.get_mut() = 0;
             *self.retired_boxes.get_mut() = Vec::new();
             *self.retired_boxes_sorted.get_mut() = true;
         }
@@ -328,7 +328,7 @@ impl LayoutStore {
                 if self.box_written_slots.iter().any(|&w| w != 0) {
                     self.boxes_clean_since_apply = false;
                     self.prev_boxes.get_mut().clear();
-                    *self.prev_boxes_sorted.get_mut() = true;
+                    *self.prev_boxes_sorted_len.get_mut() = 0;
                     self.retired_boxes.get_mut().clear();
                     *self.retired_boxes_sorted.get_mut() = true;
                 }
@@ -439,7 +439,7 @@ impl LayoutStore {
             self.prev_live_slots.clear();
             self.box_written_slots.clear();
             self.prev_boxes.get_mut().clear();
-            *self.prev_boxes_sorted.get_mut() = true;
+            *self.prev_boxes_sorted_len.get_mut() = 0;
             self.retired_boxes.get_mut().clear();
             *self.retired_boxes_sorted.get_mut() = true;
             self.curr_children.clear();
@@ -551,10 +551,10 @@ impl LayoutStore {
             self.boxes.truncate(n);
             let prev = self.prev_boxes.get_mut();
             if !prev.is_empty() {
+                let sorted_len = self.prev_boxes_sorted_len.get_mut();
+                let was_sorted = *sorted_len == prev.len();
                 prev.retain(|&(slot, _)| (slot as usize) < n);
-                if prev.len() <= 1 {
-                    *self.prev_boxes_sorted.get_mut() = true;
-                }
+                *sorted_len = if was_sorted || prev.len() <= 1 { prev.len() } else { 0 };
             }
             let keep_words = n.div_ceil(64);
             if self.box_written_slots.len() > keep_words {
