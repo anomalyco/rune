@@ -113,6 +113,8 @@ pub(super) struct Renderer<'a> {
     pub(super) allow_inner_memo: bool,
     /// 4-slot per-draw cache of settled inline-code [`PadStyle`] keyed by `(font, MetricsKey)`.
     pub(super) pad_cache: PadCache,
+    /// 2-slot per-draw cache of settled table single-code-cell span templates (header and body).
+    pub(super) code_cell_tpl: table::CodeCellTplCache,
 }
 
 /// A renderer reads every wire, flag and highlighter straight off the document it draws, so
@@ -427,5 +429,6 @@ pub(super) fn test_renderer<'a>(
         settled_greedy_tail: false,
         allow_inner_memo: true,
         pad_cache: PadCache::default(),
+        code_cell_tpl: Default::default(),
     }
 }

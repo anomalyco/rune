@@ -428,8 +428,14 @@ impl Renderer<'_> {
         let single_meta = pending_link.as_ref().map(|l| (l.start, l.end, l.size, l.color.is_some()));
         let mut strong_colors = Vec::new();
         let mut rest = Vec::with_capacity(inl.spans.len());
-        // Code keeps its own weight in bold text, as `markdown.css`'s `:not(pre) > code` sets it, so
-        // its spans go after the rest: of overlapping spans, the later one's weight wins.
+        // Code keeps its own weight/ink in bold text, so defer it only when a later non-link span
+        // starts before a code span ends; disjoint code stays in `rest` so `spans_already_flat` hits.
+        let mut code_end = 0u32;
+        let defer_code = inl.spans.iter().any(|&(a, b, st)| match st {
+            Style::Code => { code_end = code_end.max(b); false }
+            Style::Strong | Style::Em | Style::CodePad => a < code_end,
+            Style::Strike | Style::Link | Style::Math => false,
+        });
         let mut code = Vec::new();
         let mut span_styles = Vec::new();
         let mut cached_pad: Option<PadStyle> = None;
@@ -473,8 +479,7 @@ impl Renderer<'_> {
                         let ss = rune::SpanStyle::new(a, b).features_css(s.code_block.features);
                         if !ss.span_features().is_empty() { span_styles.push(ss); }
                     }
-                    code.push(sp);
-                    continue;
+                    if defer_code { code.push(sp); continue; }
                 }
                 Style::CodePad => {
                     if in_link.is_none() {
@@ -1054,6 +1059,11 @@ mod tests {
                 "[**bold link**](https://example.com)",
                 "[a](https://a.example) and [b](https://b.example)",
                 "[a](https://a.example), `bar`, and [b](https://b.example)",
+                "**`bar`**",
+                "**bold `bar`** and `baz`",
+                "*em `bar`*",
+                "[a `bar`](https://a.example) and `baz`",
+                "**bold** and `bar` and *em*",
             ] {
                 let Some(Block::Para(inl)) = parse(src).into_iter().next() else {
                     panic!("expected paragraph for {src:?}");
@@ -1063,7 +1073,12 @@ mod tests {
                 let link_pills = r.resolve_link_pills(&resolved);
                 let got = r.spans_resolved_with_shortcuts(&resolved, &code_ranges, &[], &link_pills, font);
                 let want = reference_spans(&r, &resolved, &code_ranges, &link_pills, font);
-                assert_eq!(got, want, "src={src:?} strong_color={strong_color:?}");
+                assert_eq!(
+                    rune::text::flatten_spans(&got.0),
+                    rune::text::flatten_spans(&want.0),
+                    "spans src={src:?} strong_color={strong_color:?}",
+                );
+                assert_eq!(got.1, want.1, "span_styles src={src:?} strong_color={strong_color:?}");
             }
 
             let dangling_link = Inline {
@@ -1076,5 +1091,38 @@ mod tests {
                 reference_spans(&r, &dangling_link, &[], &[], font),
             );
         }
+    }
+
+    #[test]
+    fn disjoint_inline_code_emits_flat_spans_and_overlap_preserves_order() {
+        let md = Markdown::new("");
+        let style = MarkdownStyle::neutral(true).strong_color(Color::WHITE).inline_code_text(Color::BLACK);
+        let r = super::super::test_renderer(&md, &style, Rc::new(Vec::new()), Rc::new(Vec::new()));
+        for src in [
+            "`only`",
+            "Use `foo` and `bar`.",
+            "**bold** and `foo` and *em*",
+            "See [docs](https://example.com) and `foo`.",
+            "[a](https://a.example), `bar`, and [b](https://b.example)",
+        ] {
+            let Some(Block::Para(inl)) = parse(src).into_iter().next() else { panic!("{src:?}") };
+            let spans = r.spans(&inl, style.body);
+            assert!(rune::el::spans_already_flat(&spans), "expected flat spans for {src:?}: {spans:?}");
+        }
+        for src in ["**`foo`**", "[`foo`](https://example.com)", "**bold `foo`** and `bar`", "*em `foo`*"] {
+            let Some(Block::Para(inl)) = parse(src).into_iter().next() else { panic!("{src:?}") };
+            let (resolved, code_ranges) = r.resolve_links_with_code(&inl);
+            let got = r.spans_resolved_with_shortcuts(&resolved, &code_ranges, &[], &[], style.body).0;
+            let want = reference_spans(&r, &resolved, &code_ranges, &[], style.body).0;
+            assert_eq!(rune::text::flatten_spans(&got), rune::text::flatten_spans(&want), "src={src:?}");
+        }
+        let synth = Inline {
+            text: "abcdef".to_owned(),
+            spans: vec![(0, 4, Style::Code), (2, 6, Style::Strong)],
+            links: Vec::new(),
+        };
+        let got = r.spans_resolved_with_shortcuts(&synth, &[], &[], &[], style.body).0;
+        let want = reference_spans(&r, &synth, &[], &[], style.body).0;
+        assert_eq!(rune::text::flatten_spans(&got), rune::text::flatten_spans(&want));
     }
 }

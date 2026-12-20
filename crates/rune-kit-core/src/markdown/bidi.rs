@@ -391,10 +391,11 @@ fn scan_ascii_words(bytes: &[u8], lo: usize, hi: usize, split_ps: bool, mut on_w
     false
 }
 
-fn push_ascii_ltr_units(text: &str, base: usize, split_ps: bool, out: &mut Vec<Range<usize>>) {
+fn push_ascii_ltr_units(text: &str, base: usize, split_ps: bool, out: &mut Vec<Range<usize>>, has_alpha: &mut bool) {
     let bytes = text.as_bytes();
     scan_ascii_words(bytes, 0, bytes.len(), split_ps, |s, e| {
         if let Some(r) = ascii_unit(&bytes[s..e]) { out.push((base + s + r.start)..(base + s + r.end)); }
+        else if !*has_alpha && bytes[s..e].iter().any(u8::is_ascii_alphabetic) { *has_alpha = true; }
         false
     });
 }
@@ -471,7 +472,7 @@ fn is_split_at(text: &str, pos: usize, split_ps: bool) -> bool {
 /// splitting on isolate controls and paragraph separators when `split_ps` is set.
 fn push_ltr_units_seg(seg: &str, base: usize, split_ps: bool, out: &mut Vec<Range<usize>>) {
     if seg.is_empty() { return; }
-    if seg.is_ascii() { push_ascii_ltr_units(seg, base, split_ps, out); return; }
+    if seg.is_ascii() { push_ascii_ltr_units(seg, base, split_ps, out, &mut false); return; }
     if !split_ps {
         out.extend(rune::text::ltr_units(seg).into_iter().map(|r| (base + r.start)..(base + r.end)));
         return;
@@ -504,34 +505,42 @@ pub fn prose_dir(text: &str) -> Option<Direction> {
     dir_outside(text, &ltr_units_preserving_isolates(text))
 }
 
-/// Computes `inl`'s direction and its isolated runs in a single [`units`] pass. Pure-ASCII LTR
-/// inlines return `(Some(Direction::Ltr), Vec::new())` because [`apply_inline_bidi_with`] drops
-/// their runs.
+/// Computes `inl`'s direction and the isolated runs to apply in a single pass. Pure-LTR inlines
+/// without RTL or bidi controls drop their runs; `Style::CodePad` stays isolated via `has_iso`.
 pub(super) fn inline_dir_and_units(inl: &Inline) -> (Option<Direction>, Vec<Range<usize>>) {
-    if inl.text.is_ascii() && has_ascii_prose_word(inl) { return (Some(Direction::Ltr), Vec::new()); }
-    let runs = units(inl);
-    let dir = if has_dir_candidate(&inl.text) { dir_outside(&inl.text, &runs) } else { None };
+    let is_ascii = inl.text.is_ascii();
+    if is_ascii && has_ascii_prose_word(inl) { return (Some(Direction::Ltr), Vec::new()); }
+    let (mut runs, all_ascii_gaps, has_alpha, has_iso) = units_with_meta(inl, is_ascii);
+    let dir = if all_ascii_gaps { has_alpha.then_some(Direction::Ltr) } else { score_outside(&inl.text, &runs).dir() };
+    if dir == Some(Direction::Ltr) && !runs.is_empty() && !has_iso && (is_ascii || !has_rtl_or_bidi_controls(&inl.text)) { runs.clear(); }
     (dir, runs)
 }
 
 /// Resolves `inl`'s prose direction outside its isolated runs.
 pub fn inline_dir(inl: &Inline) -> Option<Direction> {
     if !has_dir_candidate(&inl.text) { return None; }
-    if inl.text.is_ascii() && has_ascii_prose_word(inl) { return Some(Direction::Ltr); }
-    dir_outside(&inl.text, &units(inl))
+    let is_ascii = inl.text.is_ascii();
+    if is_ascii {
+        if has_ascii_prose_word(inl) { return Some(Direction::Ltr); }
+    } else if let Some((has_ltr, has_alpha)) = ascii_gaps_outside_code(inl, true) {
+        if has_ltr || !has_alpha { return has_ltr.then_some(Direction::Ltr); }
+    }
+    let (runs, all_ascii_gaps, has_alpha, _) = units_with_meta(inl, is_ascii);
+    if all_ascii_gaps { has_alpha.then_some(Direction::Ltr) } else { score_outside(&inl.text, &runs).dir() }
 }
 
-/// Returns `Some(has_ltr)` when every gap outside sorted `Code`/`CodePad`/`Math` spans is ASCII
-/// (so `cell` cannot score RTL), setting `has_ltr` only when `need_ltr` holds and a delimited gap
-/// proves `Direction::Ltr`. Returns `None` on non-ASCII gaps or unsorted spans.
-fn ascii_gaps_outside_code(cell: &Inline, need_ltr: bool) -> Option<bool> {
+/// Returns `Some((has_ltr, has_alpha))` when every gap outside sorted `Code`/`CodePad`/`Math` spans
+/// is ASCII (so `cell` cannot score RTL), evaluating both flags only while `need_ltr` holds.
+/// Returns `None` on non-ASCII gaps or unsorted spans.
+fn ascii_gaps_outside_code(cell: &Inline, need_ltr: bool) -> Option<(bool, bool)> {
     let (text, bytes) = (cell.text.as_str(), cell.text.as_bytes());
-    let (mut at, mut prev_start, mut has_ltr, mut split_ps) = (0usize, 0usize, false, None);
+    let (mut at, mut prev_start, mut has_ltr, mut has_alpha, mut split_ps) = (0usize, 0usize, false, false, None);
     let mut check_gap = |lo: usize, hi: usize| -> Option<()> {
         let seg = text.get(lo..hi)?;
         if seg.is_empty() { return Some(()); }
         if !seg.is_ascii() { return None; }
-        if need_ltr && !has_ltr {
+        if need_ltr && !has_ltr && seg.bytes().any(|b| b.is_ascii_alphabetic()) {
+            has_alpha = true;
             let split = *split_ps.get_or_insert_with(|| has_isolate_control(text));
             if is_split_at(text, lo, split) && is_split_at(text, hi, split) {
                 has_ltr = has_ascii_prose_word_in(bytes, lo, hi, split, |ws, we| !overlaps_addr_link(cell, ws, we));
@@ -548,50 +557,40 @@ fn ascii_gaps_outside_code(cell: &Inline, need_ltr: bool) -> Option<bool> {
         at = at.max(b);
     }
     check_gap(at, text.len())?;
-    Some(has_ltr)
+    Some((has_ltr, has_alpha))
 }
 
 /// Resolves a table's direction (which side its first column sits on) by majority of directed
 /// cells across its header and body rows, breaking ties by total strong-character count.
 pub fn table_dir(t: &Table) -> Option<Direction> {
-    let (mut saw_ltr, mut all_ascii_gaps) = (false, true);
+    let (mut saw_ltr, mut saw_alpha, mut all_ascii_gaps) = (false, false, true);
     for cell in t.head.iter().chain(t.rows.iter().flatten()) {
         if cell.text.is_ascii() {
-            if !saw_ltr { saw_ltr = has_ascii_prose_word(cell); }
-        } else if let Some(has_ltr) = ascii_gaps_outside_code(cell, !saw_ltr) {
-            saw_ltr |= has_ltr;
-        } else {
-            all_ascii_gaps = false;
-            break;
-        }
+            if !saw_ltr {
+                saw_ltr = has_ascii_prose_word(cell);
+                saw_alpha |= saw_ltr || cell.text.bytes().any(|b| b.is_ascii_alphabetic());
+            }
+        } else if let Some((has_ltr, has_alpha)) = ascii_gaps_outside_code(cell, !saw_ltr) {
+            saw_ltr |= has_ltr; saw_alpha |= has_alpha;
+        } else { all_ascii_gaps = false; break; }
     }
     if all_ascii_gaps && saw_ltr { return Some(Direction::Ltr); }
-    let (mut ltr_cells, mut rtl_cells) = (0usize, 0usize);
-    let (mut total_ltr_chars, mut total_rtl_chars) = (0usize, 0usize);
+    if all_ascii_gaps && !saw_alpha { return None; }
+    let (mut ltr_cells, mut rtl_cells, mut total_ltr, mut total_rtl) = (0usize, 0usize, 0usize, 0usize);
     for cell in t.head.iter().chain(t.rows.iter().flatten()) {
-        if !has_dir_candidate(&cell.text) {
-            continue;
-        }
-        let score = score_outside(&cell.text, &units(cell));
+        if !has_dir_candidate(&cell.text) { continue; }
+        let score = score_outside(&cell.text, &units_with_meta(cell, cell.text.is_ascii()).0);
         match score.dir() {
             Some(Direction::Rtl) => rtl_cells += 1,
             Some(Direction::Ltr) => ltr_cells += 1,
             _ => continue,
         }
-        total_ltr_chars += score.ltr_chars;
-        total_rtl_chars += score.rtl_chars;
+        total_ltr += score.ltr_chars;
+        total_rtl += score.rtl_chars;
     }
-    if rtl_cells == 0 && ltr_cells == 0 {
-        None
-    } else if rtl_cells > ltr_cells {
-        Some(Direction::Rtl)
-    } else if ltr_cells > rtl_cells {
-        Some(Direction::Ltr)
-    } else if total_rtl_chars >= total_ltr_chars {
-        Some(Direction::Rtl)
-    } else {
-        Some(Direction::Ltr)
-    }
+    if rtl_cells == 0 && ltr_cells == 0 { None }
+    else if rtl_cells > ltr_cells || (rtl_cells == ltr_cells && total_rtl >= total_ltr) { Some(Direction::Rtl) }
+    else { Some(Direction::Ltr) }
 }
 
 /// Resolves `b`'s prose direction via an iterative pre-order walk, returning the first descendant
@@ -630,32 +629,17 @@ pub(super) fn directed(e: El, dir: Option<Direction>) -> El {
     }
 }
 
-/// Applies `dir` to `e` and isolates precomputed `runs` as LTR only when the block is not already
-/// strictly LTR (explicit `Direction::Ltr` with no RTL or bidirectional control characters).
-///
-/// Skipping redundant isolates on pure-LTR blocks avoids injecting `LRI`/`PDI` marks and keeps
-/// plain-ASCII Markdown on the fast ASCII text-shaping path, while neutral (`dir == None`), RTL,
-/// mixed-direction, and control-bearing blocks stay isolated.
-pub(super) fn apply_inline_bidi_with(
-    e: El,
-    inl: &Inline,
-    dir: Option<Direction>,
-    runs: Vec<Range<usize>>,
-) -> El {
-    // Keep `Style::CodePad` blocks isolated: `parser::CLOSE` ends in `\u{202f}\u{202f}`, relying
-    // on the outer `\u{2069}` so line wrapping preserves trailing pad width (already non-ASCII).
-    let e = if runs.is_empty() || (dir == Some(Direction::Ltr) && !has_rtl_or_bidi_controls(&inl.text)) {
-        e
-    } else {
-        runs.into_iter().fold(e, |e, r| e.isolate(r, Direction::Ltr))
-    };
-    directed(e, dir)
+/// Applies `dir` to `e` and isolates precomputed `runs` as LTR (already filtered by
+/// [`inline_dir_and_units`] to drop redundant isolates on strictly LTR blocks while preserving
+/// `Style::CodePad`'s outer `\u{2069}` around trailing `\u{202f}\u{202f}`).
+pub(super) fn apply_inline_bidi_with(e: El, dir: Option<Direction>, runs: Vec<Range<usize>>) -> El {
+    directed(runs.into_iter().fold(e, |e, r| e.isolate(r, Direction::Ltr)), dir)
 }
 
-/// Computes `inl`'s direction and applies isolation when needed in a single [`units`] pass.
+/// Computes `inl`'s direction and applies isolation when needed in a single pass.
 pub(super) fn apply_inline_bidi(e: El, inl: &Inline) -> El {
     let (dir, runs) = inline_dir_and_units(inl);
-    apply_inline_bidi_with(e, inl, dir, runs)
+    apply_inline_bidi_with(e, dir, runs)
 }
 
 /// Whether the link over bytes `a..b` of `inl`, to `url`, shows its own address (a bare or
@@ -665,9 +649,9 @@ pub(super) fn shows_address(inl: &Inline, a: usize, b: usize, url: &str) -> bool
     shown == url || ["http://", "https://", "www.", "file://", "mailto:"].iter().any(|p| shown.starts_with(p))
 }
 
-/// The runs of `inl` that keep their own order: each inline code chip with its padding, and each
-/// link whose text is its address.
-fn units(inl: &Inline) -> Vec<Range<usize>> {
+/// Returns `(runs, all_ascii_gaps, has_alpha, has_iso)` for `inl`: isolated code/address/prose
+/// runs plus whether every gap outside `runs` is ASCII, contains an ASCII letter, and has `LRI`..`PDI`.
+fn units_with_meta(inl: &Inline, is_ascii: bool) -> (Vec<Range<usize>>, bool, bool, bool) {
     let mut out: Vec<Range<usize>> = Vec::new();
     let mut sorted = true;
     for &(a32, b32, st) in &inl.spans {
@@ -699,8 +683,13 @@ fn units(inl: &Inline) -> Vec<Range<usize>> {
     if !out_sorted { rune_core::sort::small_sort_unstable_by(&mut out, |a, b| a.start < b.start); }
     // Unmarked paths, calls, flags, file names, references and signed numbers in the prose.
     let text = inl.text.as_str();
-    let split_ps = !text.is_ascii() && has_isolate_control(text);
-    if out.is_empty() { push_ltr_units_seg(text, 0, split_ps, &mut out); return out; }
+    let split_ps = !is_ascii && has_isolate_control(text);
+    let (mut all_ascii_gaps, mut has_alpha) = (true, false);
+    if out.is_empty() {
+        if is_ascii { push_ascii_ltr_units(text, 0, false, &mut out, &mut has_alpha); }
+        else { all_ascii_gaps = false; push_ltr_units_seg(text, 0, split_ps, &mut out); }
+        return (out, all_ascii_gaps, has_alpha, split_ps);
+    }
     let (base_len, mut at) = (out.len(), 0usize);
     let delimited = out[..base_len].iter().all(|r| {
         let ok = r.start <= r.end && r.end <= text.len()
@@ -711,13 +700,20 @@ fn units(inl: &Inline) -> Vec<Range<usize>> {
     }) && (at >= text.len() || is_split_at(text, at, split_ps));
     if delimited {
         let mut at = 0usize;
+        let mut scan_gap = |lo: usize, hi: usize, out: &mut Vec<Range<usize>>| {
+            if hi <= lo { return; }
+            let seg = &text[lo..hi];
+            if all_ascii_gaps && seg.is_ascii() { push_ascii_ltr_units(seg, lo, split_ps, out, &mut has_alpha); }
+            else { all_ascii_gaps = false; push_ltr_units_seg(seg, lo, split_ps, out); }
+        };
         for i in 0..base_len {
             let (start, end) = (out[i].start, out[i].end);
-            if start > at { push_ltr_units_seg(&text[at..start], at, split_ps, &mut out); }
+            scan_gap(at, start, &mut out);
             at = at.max(end);
         }
-        if at < text.len() { push_ltr_units_seg(&text[at..], at, split_ps, &mut out); }
+        scan_gap(at, text.len(), &mut out);
     } else {
+        all_ascii_gaps = false;
         let mut prose = Vec::new();
         push_ltr_units_seg(text, 0, split_ps, &mut prose);
         for r in prose {
@@ -725,7 +721,7 @@ fn units(inl: &Inline) -> Vec<Range<usize>> {
         }
     }
     if out.len() > base_len { rune_core::sort::small_sort_unstable_by(&mut out, |a, b| a.start < b.start); }
-    out
+    (out, all_ascii_gaps, has_alpha, split_ps)
 }
 
 #[cfg(test)]
@@ -905,6 +901,8 @@ mod tests {
         out
     }
 
+    fn units(inl: &Inline) -> Vec<Range<usize>> { units_with_meta(inl, inl.text.is_ascii()).0 }
+
     fn ref_units(inl: &Inline) -> Vec<Range<usize>> {
         let mut out: Vec<Range<usize>> = Vec::new();
         let mut code: Vec<Range<usize>> = inl
@@ -993,7 +991,7 @@ mod tests {
             "a(b a)b () [] {}",
         ] {
             let mut got = Vec::new();
-            push_ascii_ltr_units(s, 0, false, &mut got);
+            push_ascii_ltr_units(s, 0, false, &mut got, &mut false);
             assert_eq!(got, rune::text::ltr_units(s), "ascii ltr_units mismatch for {s:?}");
             let ref_runs = rune::text::ltr_units(s);
             let want_dir = if has_dir_candidate(s) {
@@ -1023,8 +1021,13 @@ mod tests {
             assert_eq!(inline_dir(inl), want_dir, "inline_dir mismatch: {label}");
             let (got_dir, got_runs) = inline_dir_and_units(inl);
             assert_eq!(got_dir, want_dir, "inline_dir_and_units dir mismatch: {label}");
-            let got_el = apply_inline_bidi_with(rune::text(inl.text.as_str()), inl, got_dir, got_runs);
-            let want_el = apply_inline_bidi_with(rune::text(inl.text.as_str()), inl, want_dir, want_runs);
+            let got_el = apply_inline_bidi_with(rune::text(inl.text.as_str()), got_dir, got_runs);
+            let want_iso = if want_dir == Some(Direction::Ltr) && !has_rtl_or_bidi_controls(&inl.text) {
+                Vec::new()
+            } else {
+                want_runs
+            };
+            let want_el = apply_inline_bidi_with(rune::text(inl.text.as_str()), want_dir, want_iso);
             assert_eq!(got_el.flags.dir(), want_el.flags.dir(), "applied dir mismatch: {label}");
             assert_eq!(
                 got_el.text.as_deref().unwrap().cold.isolates,
@@ -1058,12 +1061,34 @@ mod tests {
             "Run src/app.ts \u{200F}now",
             "Run \u{2066}bar\u{2069} now",
             "\u{2066}abc\u{2069} مرحبا",
+            "123 `foo` !?!",
+            "`مرحبا`: 42",
+            "--flag `foo`",
+            "**`foo`**",
+            "**`مرحبا`**",
+            "**bold `مرحبا`**",
+            "[`foo`](https://example.com)",
+            "[`مرحبا`](https://example.com)",
+            "[**`foo`**](https://example.com)",
+            "**bold `foo`** and [`bar`](https://example.com)",
+            "\u{2067}foo\u{2069} `bar`",
+            "\u{2068}foo\u{2069} `bar`",
+            "\u{200F}Run `foo`",
+            "Run `foo` \u{2067}x\u{2069}",
+            "Run `foo` \u{202E}x",
         ] {
             let Some(Block::Para(inl)) = parse(src).into_iter().next() else {
                 panic!("expected paragraph for {src:?}");
             };
             check_inline(&inl, src);
         }
+        for neutral in ["123 `foo` !?!", "`مرحبا`: 42", "(`foo`)", "--flag `foo`", "**`foo`**", "[`foo`](https://example.com)"] {
+            let Some(Block::Para(inl)) = parse(neutral).into_iter().next() else { panic!("{neutral:?}") };
+            assert_eq!(inline_dir(&inl), None, "neutral {neutral:?}");
+            assert_eq!(inline_dir_and_units(&inl).0, None, "neutral_and_units {neutral:?}");
+        }
+        check_inline(&Inline { text: "Run مرحبا now".into(), spans: vec![(4, 14, Style::Code)], links: Vec::new() }, "rtl code no pad");
+        check_inline(&Inline { text: "Run café now".into(), spans: vec![(4, 9, Style::Code)], links: Vec::new() }, "latin1 code no pad");
 
         // Synthetic edge cases: unsorted/overlapping spans, split across ASCII word, FS/GS/RS
         // paragraph separators alongside `CodePad` isolate, and `BREAK_OPEN` without space.

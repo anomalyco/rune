@@ -95,6 +95,7 @@ impl Markdown {
             settled_greedy_tail: false,
             allow_inner_memo: true,
             pad_cache: Default::default(),
+            code_cell_tpl: Default::default(),
         }
     }
 }

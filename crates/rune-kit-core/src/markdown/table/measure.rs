@@ -3,6 +3,7 @@
 use super::*;
 
 mod batch;
+pub(in crate::markdown) use batch::CodeCellTplCache;
 use batch::RowReq;
 
 /// Estimated bytes of column widths kept beyond the tables on screen.
@@ -36,6 +37,16 @@ pub(super) fn reset_last_sampled_body_rows() {
 #[cfg(test)]
 pub(super) fn last_tail_scanned() -> bool {
     LAST_TAIL_SCANNED.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(super) fn row_widths_count() -> usize {
+    table_caches_slot().borrow().row_widths.keys().count()
+}
+
+#[cfg(test)]
+pub(super) fn reset_table_caches() {
+    *table_caches_slot().borrow_mut() = TableMetricCaches::new();
 }
 
 /// Picks deduplicated, ascending body row indices for large settled tables: the first
@@ -253,6 +264,14 @@ impl Renderer<'_> {
         let sampled = !self.streaming && rows.len() > SAMPLE_ROW_THRESHOLD;
         let cap = self.s.table_min_column;
         let head_pad = self.head_pad();
+        if !self.streaming && !self.allow_inner_memo && !sampled && self.s.text_width.is_none() {
+            #[cfg(test)]
+            {
+                LAST_TAIL_SCANNED.with(|c| c.set(false));
+                LAST_SAMPLED_BODY_ROWS.with(|c| c.set(rows.len()));
+            }
+            return self.measure_columns_direct(&t.head, head_maps, rows, row_maps, n, head, body, cap, head_pad[0]);
+        }
         let can_cache = self.can_memo_inline_text();
         let caches = table_caches_slot();
         let pre_epoch = rune::text::font_epoch();

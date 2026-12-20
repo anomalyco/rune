@@ -15,6 +15,40 @@ struct CodeCellTpl {
     code_features: Option<rune::SpanStyle>,
 }
 
+#[derive(Default)]
+struct CodeCellTplSlots {
+    slots: [Option<(TextStyle, crate::MetricsKey, Rc<CodeCellTpl>)>; 2],
+    next: u8,
+}
+
+/// 2-slot per-[`Renderer`] cache of settled [`CodeCellTpl`] templates keyed by
+/// `(font, MetricsKey)` (typically table header and body fonts).
+#[derive(Default)]
+pub(in crate::markdown) struct CodeCellTplCache(RefCell<CodeCellTplSlots>);
+
+impl CodeCellTplCache {
+    fn get(&self, font: TextStyle, key: crate::MetricsKey) -> Option<Rc<CodeCellTpl>> {
+        let inner = self.0.borrow();
+        for slot in &inner.slots {
+            if let Some((f, mk, tpl)) = slot && *mk == key && *f == font {
+                return Some(Rc::clone(tpl));
+            }
+        }
+        None
+    }
+
+    fn insert(&self, font: TextStyle, key: crate::MetricsKey, tpl: Rc<CodeCellTpl>) {
+        let mut inner = self.0.borrow_mut();
+        let pos = inner.slots.iter().position(|s| s.as_ref().is_none_or(|(_, mk, _)| *mk != key));
+        let idx = pos.unwrap_or_else(|| {
+            let i = usize::from(inner.next) & 1;
+            inner.next = (i as u8 + 1) & 1;
+            i
+        });
+        inner.slots[idx] = Some((font, key, tpl));
+    }
+}
+
 pub(super) struct RowReq<'a> {
     pub(super) rkey: (u64, u64),
     pub(super) cells: &'a [Inline],
@@ -64,9 +98,11 @@ impl Renderer<'_> {
             links: Vec::new(),
         };
         let (spans, span_styles) = self.spans_resolved_with_shortcuts(&sentinel, &[], &[], &[], font);
-        let [lead, trail, code_span]: [Span; 3] = spans.try_into().ok()?;
+        let [lead, code_span, trail]: [Span; 3] = spans.try_into().ok()?;
         if lead.start != 0
             || lead.end as usize != OPEN_LEN
+            || code_span.start as usize != OPEN_LEN
+            || code_span.end as usize != OPEN_LEN + 1
             || trail.start as usize != OPEN_LEN + 1
             || trail.end as usize != OPEN_LEN + 1 + CLOSE_LEN
             || lead.size.map(f32::to_bits) != trail.size.map(f32::to_bits)
@@ -78,6 +114,75 @@ impl Renderer<'_> {
         let code_features =
             span_styles.into_iter().find(|ss| ss.start() as usize == OPEN_LEN && !ss.span_features().is_empty());
         Some(CodeCellTpl { pad_size: lead.size, pad_ls, code_span, code_features })
+    }
+
+    fn cached_code_cell_template(&self, font: TextStyle) -> Option<Rc<CodeCellTpl>> {
+        let mk = crate::metrics_key();
+        if let Some(mk) = mk && let Some(hit) = self.code_cell_tpl.get(font, mk) {
+            return Some(hit);
+        }
+        let tpl = Rc::new(self.code_cell_template(font)?);
+        if let Some(mk) = mk.filter(|mk| crate::settled_metrics_key(mk.0) == Some(*mk)) {
+            self.code_cell_tpl.insert(font, mk, Rc::clone(&tpl));
+        }
+        Some(tpl)
+    }
+
+    #[inline]
+    fn measure_cell_fast(
+        &self,
+        batch: &mut rune::text::ContentWidthsBatch<'_>,
+        ss_buf: &mut Vec<rune::SpanStyle>,
+        inl: &Inline,
+        font: TextStyle,
+        tpl: Option<&CodeCellTpl>,
+        opts: rune::text::RichLayoutOptions,
+    ) -> Option<(f32, f32)> {
+        if inl.spans.is_empty() && inl.links.is_empty() {
+            let (min, max) = batch.content_widths(&inl.text, &[], &[], font, opts);
+            return Some((max + 0.01, min + 0.01));
+        }
+        let tpl = tpl?;
+        let inner = single_padded_code_inner(inl)?;
+        if self.s.shortcut_keycaps && parse_shortcut_strokes(inner).is_some() {
+            return None;
+        }
+        let feats = tpl.code_features.as_ref().map_or(&[][..], |ss| ss.span_features());
+        let (min, max) = batch
+            .content_widths_padded_ascii_code(
+                &inl.text,
+                font,
+                tpl.pad_size,
+                tpl.pad_ls,
+                tpl.code_span.weight,
+                tpl.code_span.size,
+                feats,
+                opts,
+            )
+            .unwrap_or_else(|| {
+                let end = OPEN_LEN + inner.len();
+                let total = end + CLOSE_LEN;
+                let mut lead = Span::new(0, OPEN_LEN);
+                lead.size = tpl.pad_size;
+                let mut trail = Span::new(end, total);
+                trail.size = tpl.pad_size;
+                let mut code = tpl.code_span.clone();
+                code.start = OPEN_LEN as u32;
+                code.end = end as u32;
+                let spans = [lead, code, trail];
+                ss_buf.clear();
+                if let Some(ls) = tpl.pad_ls {
+                    ss_buf.push(rune::SpanStyle::new(0, PAD_LEN).letter_spacing(ls));
+                }
+                if let Some(cf) = &tpl.code_features {
+                    ss_buf.push(cf.with_range(OPEN_LEN as u32, end as u32));
+                }
+                if let Some(ls) = tpl.pad_ls {
+                    ss_buf.push(rune::SpanStyle::new(total - PAD_LEN, total).letter_spacing(ls));
+                }
+                batch.content_widths(&inl.text, &spans, &ss_buf, font, opts)
+            });
+        Some((max + 0.01, min + 0.01))
     }
 
     fn measure_cell_slow(
@@ -191,8 +296,8 @@ impl Renderer<'_> {
                     }
                 }
             }
-            let head_tpl = need_head_tpl.then(|| self.code_cell_template(head_font)).flatten();
-            let body_tpl = need_body_tpl.then(|| self.code_cell_template(body_font)).flatten();
+            let head_tpl = need_head_tpl.then(|| self.cached_code_cell_template(head_font)).flatten();
+            let body_tpl = need_body_tpl.then(|| self.cached_code_cell_template(body_font)).flatten();
             let mut pending: Vec<(usize, Vec<f32>, Vec<f32>)> =
                 misses.iter().map(|&idx| (idx, vec![0.0f32; n], vec![0.0f32; n])).collect();
             let mut slow: Vec<(usize, usize)> = Vec::new();
@@ -203,60 +308,19 @@ impl Renderer<'_> {
                     for (mp, (req_idx, natural, fit)) in pending.iter_mut().enumerate() {
                         let req = &reqs[*req_idx];
                         let tpl = if req.kind == InlineBlockKind::TableHeader {
-                            head_tpl.as_ref()
+                            head_tpl.as_deref()
                         } else {
-                            body_tpl.as_ref()
+                            body_tpl.as_deref()
                         };
                         for (j, inl) in req.cells.iter().take(n).enumerate() {
                             if inl.text.is_empty() {
                                 continue;
                             }
-                            if inl.spans.is_empty() && inl.links.is_empty() {
-                                let (min, max) = batch.content_widths(&inl.text, &[], &[], req.font, opts);
-                                natural[j] = max + 0.01;
-                                fit[j] = min + 0.01;
-                            } else if let Some(tpl) = tpl
-                                && let Some(inner) = single_padded_code_inner(inl)
-                                && (!self.s.shortcut_keycaps || parse_shortcut_strokes(inner).is_none())
+                            if let Some((nat, f)) =
+                                self.measure_cell_fast(batch, &mut ss_buf, inl, req.font, tpl, opts)
                             {
-                                let feats = tpl.code_features.as_ref().map_or(&[][..], |ss| ss.span_features());
-                                let (min, max) = batch
-                                    .content_widths_padded_ascii_code(
-                                        &inl.text,
-                                        req.font,
-                                        tpl.pad_size,
-                                        tpl.pad_ls,
-                                        tpl.code_span.weight,
-                                        tpl.code_span.size,
-                                        feats,
-                                        opts,
-                                    )
-                                    .unwrap_or_else(|| {
-                                        let end = OPEN_LEN + inner.len();
-                                        let total = end + CLOSE_LEN;
-                                        let mut lead = Span::new(0, OPEN_LEN);
-                                        lead.size = tpl.pad_size;
-                                        let mut trail = Span::new(end, total);
-                                        trail.size = tpl.pad_size;
-                                        let mut code = tpl.code_span.clone();
-                                        code.start = OPEN_LEN as u32;
-                                        code.end = end as u32;
-                                        let spans = [lead, trail, code];
-                                        ss_buf.clear();
-                                        if let Some(ls) = tpl.pad_ls {
-                                            ss_buf.push(rune::SpanStyle::new(0, PAD_LEN).letter_spacing(ls));
-                                        }
-                                        if let Some(cf) = &tpl.code_features {
-                                            ss_buf.push(cf.with_range(OPEN_LEN as u32, end as u32));
-                                        }
-                                        if let Some(ls) = tpl.pad_ls {
-                                            ss_buf
-                                                .push(rune::SpanStyle::new(total - PAD_LEN, total).letter_spacing(ls));
-                                        }
-                                        batch.content_widths(&inl.text, &spans, &ss_buf, req.font, opts)
-                                    });
-                                natural[j] = max + 0.01;
-                                fit[j] = min + 0.01;
+                                natural[j] = nat;
+                                fit[j] = f;
                             } else {
                                 slow.push((mp, j));
                             }
@@ -293,5 +357,129 @@ impl Renderer<'_> {
             }
         }
         out.into_iter().map(|rw| rw.expect("measured or cached")).collect()
+    }
+
+    /// Direct uncached column measurement for root-memoized static tables: accumulates header and
+    /// body maxima into one scratch buffer without hashing rows or touching `TableMetricCaches`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn measure_columns_direct(
+        &self,
+        head_cells: &[Inline],
+        head_maps: &[SpanMap],
+        rows: &[Vec<Inline>],
+        row_maps: &[Vec<SpanMap>],
+        n: usize,
+        head_font: TextStyle,
+        body_font: TextStyle,
+        cap: f32,
+        head_x: f32,
+    ) -> Rc<Columns> {
+        let mut buf = vec![0.0f32; 4 * n];
+        let (head_nat, rest) = buf.split_at_mut(n);
+        let (head_fit, rest) = rest.split_at_mut(n);
+        let (body_nat, body_fit) = rest.split_at_mut(n);
+        let can_fast_plain = self.inline_text.is_none() && self.emoji.is_none();
+        let can_fast_code = can_fast_plain && self.code_link.is_none();
+        let need_head_tpl = can_fast_code && head_cells.iter().take(n).any(|inl| single_padded_code_inner(inl).is_some());
+        let need_body_tpl =
+            can_fast_code && rows.iter().any(|r| r.iter().take(n).any(|inl| single_padded_code_inner(inl).is_some()));
+        let head_tpl = need_head_tpl.then(|| self.cached_code_cell_template(head_font)).flatten();
+        let body_tpl = need_body_tpl.then(|| self.cached_code_cell_template(body_font)).flatten();
+        if can_fast_plain {
+            // `row_idx == 0` is the header; `row_idx >= 1` is body row `row_idx - 1`.
+            let mut slow: Vec<(usize, usize)> = Vec::new();
+            let opts = rune::text::RichLayoutOptions::default();
+            rune::text::with_content_widths(|batch| {
+                let mut ss_buf: Vec<rune::SpanStyle> = Vec::new();
+                for (j, inl) in head_cells.iter().take(n).enumerate() {
+                    if inl.text.is_empty() { continue; }
+                    if let Some((nat, f)) =
+                        self.measure_cell_fast(batch, &mut ss_buf, inl, head_font, head_tpl.as_deref(), opts)
+                    {
+                        head_nat[j] = nat;
+                        head_fit[j] = f;
+                    } else {
+                        slow.push((0, j));
+                    }
+                }
+                for (i, cells) in rows.iter().enumerate() {
+                    for (j, inl) in cells.iter().take(n).enumerate() {
+                        if inl.text.is_empty() { continue; }
+                        if let Some((nat, f)) =
+                            self.measure_cell_fast(batch, &mut ss_buf, inl, body_font, body_tpl.as_deref(), opts)
+                        {
+                            body_nat[j] = body_nat[j].max(nat);
+                            body_fit[j] = body_fit[j].max(f);
+                        } else {
+                            slow.push((i + 1, j));
+                        }
+                    }
+                }
+            });
+            for (row_idx, j) in slow {
+                if row_idx == 0 {
+                    let images = head_maps.get(j).map_or(&[][..], |m| &*m.1);
+                    let (nat, f) = self.measure_cell_slow(
+                        &head_cells[j],
+                        images,
+                        head_font,
+                        InlineBlockKind::TableHeader,
+                        self.s.table_head_text,
+                    );
+                    head_nat[j] = nat;
+                    head_fit[j] = f;
+                } else {
+                    let i = row_idx - 1;
+                    let images = row_maps.get(i).and_then(|rm| rm.get(j)).map_or(&[][..], |m| &*m.1);
+                    let (nat, f) =
+                        self.measure_cell_slow(&rows[i][j], images, body_font, InlineBlockKind::TableCell, self.s.text);
+                    body_nat[j] = body_nat[j].max(nat);
+                    body_fit[j] = body_fit[j].max(f);
+                }
+            }
+        } else {
+            let allow_empty = self.inline_text.is_some();
+            for (j, inl) in head_cells.iter().take(n).enumerate() {
+                if !inl.text.is_empty() || allow_empty {
+                    let images = head_maps.get(j).map_or(&[][..], |m| &*m.1);
+                    let (nat, f) =
+                        self.measure_cell_slow(inl, images, head_font, InlineBlockKind::TableHeader, self.s.table_head_text);
+                    head_nat[j] = nat;
+                    head_fit[j] = f;
+                }
+            }
+            for (i, cells) in rows.iter().enumerate() {
+                let maps = row_maps.get(i).map_or(&[][..], Vec::as_slice);
+                for (j, inl) in cells.iter().take(n).enumerate() {
+                    if !inl.text.is_empty() || allow_empty {
+                        let images = maps.get(j).map_or(&[][..], |m| &*m.1);
+                        let (nat, f) =
+                            self.measure_cell_slow(inl, images, body_font, InlineBlockKind::TableCell, self.s.text);
+                        body_nat[j] = body_nat[j].max(nat);
+                        body_fit[j] = body_fit[j].max(f);
+                    }
+                }
+            }
+        }
+        let has_body = !rows.is_empty();
+        let body_x = self.s.table_pad[0];
+        let (mut natural, mut min, mut fit) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+        for j in 0..n {
+            let h_left = self.pad_left(j, head_x);
+            let hn = head_nat[j] + h_left + head_x;
+            let hm = head_fit[j].min(cap) + h_left + head_x;
+            let hf = head_fit[j] + h_left + head_x;
+            if has_body {
+                let b_left = self.pad_left(j, body_x);
+                natural.push(hn.max(body_nat[j] + b_left + body_x));
+                min.push(hm.max(body_fit[j].min(cap) + b_left + body_x));
+                fit.push(hf.max(body_fit[j] + b_left + body_x));
+            } else {
+                natural.push(hn);
+                min.push(hm);
+                fit.push(hf);
+            }
+        }
+        Rc::new(Columns { natural, min, fit })
     }
 }

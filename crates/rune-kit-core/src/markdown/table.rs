@@ -20,7 +20,7 @@ mod window;
 #[cfg(test)]
 mod window_tests;
 use measure::Geometry;
-pub(super) use measure::auto_layout;
+pub(super) use measure::{CodeCellTplCache, auto_layout};
 #[cfg(test)]
 pub(super) use measure::widest_first_widths;
 pub use plan::TablePlan;
@@ -467,8 +467,10 @@ impl Renderer<'_> {
                         .child_exit(rune::Transition::none())
                         .child(self.windowed_table_rows(t, pre_block, pre, row_maps, &geom, top_level));
                 } else {
+                    rows.reserve_children_pooled(visible_rows + usize::from(omitted_rows > 0));
+                    let body_font = self.body_font();
                     for i in 0..visible_rows {
-                        rows = rows.child(data.body(self, &geom, i, false).row_index(i + 2));
+                        rows = rows.child(data.body_with_font(self, &geom, i, body_font, false).row_index(i + 2));
                     }
                     if omitted_rows > 0 {
                         rows = rows.child(self.table_truncation_row(omitted_rows, false, 0.0));
@@ -506,6 +508,8 @@ impl Renderer<'_> {
             }
             // Keep the header row mounted at the top of the table frame above `vrows` (outside
             // the virtualized body) so it scrolls with the enclosing document.
+            let extra_rows = if windowed_body { 1 } else { (visible_rows + usize::from(omitted_rows > 0)) * 2 };
+            frame.reserve_children_pooled(1 + extra_rows + usize::from(ring.is_none()));
             let head = data.head(self, &geom, outline_clipped);
             frame = frame.child(head.row_index(1));
             if windowed_body {
@@ -513,10 +517,11 @@ impl Renderer<'_> {
                     .child_exit(rune::Transition::none())
                     .child(self.windowed_table_rows(t, pre_block, pre, row_maps, &geom, top_level));
             } else {
+                let body_font = self.body_font();
                 for i in 0..visible_rows {
                     frame = frame
                         .child(self.table_rule(Some(i), false))
-                        .child(data.body(self, &geom, i, outline_clipped).row_index(i + 2));
+                        .child(data.body_with_font(self, &geom, i, body_font, outline_clipped).row_index(i + 2));
                 }
                 if omitted_rows > 0 {
                     let radius = (s.table_radius - geom.inset).max(0.0);
@@ -638,6 +643,9 @@ impl Renderer<'_> {
                 .rposition(|c| !c.text.is_empty() || !c.spans.is_empty() || !c.links.is_empty())
                 .map_or_else(|| usize::from(col_count > 0), |i| i + 1)
         };
+        if !(widest_first && full) {
+            r.reserve_children_pooled(rendered_len + usize::from(rendered_len < col_count));
+        }
         let mut key_buf = [0u8; 24];
         for (j, (natural, min)) in cols.natural[..rendered_len].iter().zip(&cols.min[..rendered_len]).enumerate() {
             let inl = cells.get(j).unwrap_or(&empty);
@@ -659,12 +667,12 @@ impl Renderer<'_> {
                 && self.emoji.is_none()
                 && inl.text.is_ascii()
             {
-                let mut cell_text = rich(inl.text.clone(), Vec::new()).font(font).color(color).align(align).wrap_greedy();
+                let mut cell_text = text(inl.text.clone()).wrap().font(font).color(color).align(align).wrap_greedy();
                 if self.wrap_anywhere {
                     cell_text = cell_text.wrap_anywhere();
                 }
                 let content = col_motion(
-                    super::bidi::apply_inline_bidi_with(self.with_reveal(cell_text).w_full(), inl, dir, runs),
+                    super::bidi::apply_inline_bidi_with(self.with_reveal(cell_text).w_full(), dir, runs),
                     live_cols,
                 );
                 let content = if live_cols && col_align == Align::Start && align == Align::Start {
@@ -709,7 +717,7 @@ impl Renderer<'_> {
                 );
                 let content = self.with_inline_decorations(content, decor);
                 let content = self.with_reveal(content).w_full();
-                let content = super::bidi::apply_inline_bidi_with(content, inl, dir, runs);
+                let content = super::bidi::apply_inline_bidi_with(content, dir, runs);
                 let content = col_motion(content, live_cols);
                 let content = if glide { content.glide_wrap() } else { content };
                 self.select_inline_resolved(
