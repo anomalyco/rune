@@ -170,10 +170,8 @@ impl LiveSlot {
         }
         fence(Ordering::Release);
         self.write_value_relaxed(bits);
-        if cur_kind != KIND_SET {
-            self.op_seq
-                .store(Self::next_op_seq(cur_op, KIND_SET), Ordering::Relaxed);
-        }
+        self.op_seq
+            .store(Self::next_op_seq(cur_op, KIND_SET), Ordering::Relaxed);
         self.seq.store(odd.wrapping_add(1), Ordering::Release);
         true
     }

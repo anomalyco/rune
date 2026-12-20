@@ -250,3 +250,79 @@ fn declarative_bound_sanitizes_and_matches_by_value() {
     assert_eq!(open_mut.mode(), Bound::MODE_AUTO_OPEN);
     assert!(open_mut.is_auto_open());
 }
+
+#[test]
+fn publish_set_advances_op_seq_on_every_value_change() {
+    let set_f32 = |op: Option<LatchOp>| match op {
+        Some(LatchOp::Set(bits)) => Some(f32::decode(bits)),
+        None => None,
+        Some(_) => panic!("expected LatchOp::Set"),
+    };
+
+    let clock = Arc::new(());
+    let live = Live::new(0.0_f32);
+    let mut bound = Bound::new(&live, Property::Width);
+
+    let (initial, active) = bound.read(&clock, 0.0);
+    assert!(matches!(initial, Some(LatchOp::Snap(bits)) if f32::decode(bits) == 0.0));
+    assert!(!active);
+
+    let seq0 = live.source.snapshot().op_seq;
+    assert!(live.set(10.0_f32));
+    let snap_a = live.source.snapshot();
+    assert_eq!(snap_a.kind(), KIND_SET);
+    assert_ne!(snap_a.op_seq, seq0);
+    let (op, active) = bound.read(&clock, 1.0);
+    assert_eq!(set_f32(op), Some(10.0));
+    assert!(!active);
+
+    // Redundant `set(A)` when already `KIND_SET` at `A` returns `false` and keeps `op_seq`.
+    assert!(!live.set(10.0_f32));
+    assert_eq!(live.source.snapshot().op_seq, snap_a.op_seq);
+    let (op, active) = bound.read(&clock, 2.0);
+    assert_eq!(set_f32(op), None);
+    assert!(!active);
+
+    // Redundant `set(A)` when already `KIND_SNAP` at `A` also returns `false` and keeps `op_seq`.
+    assert!(live.snap(10.0_f32));
+    let snap_snapped = live.source.snapshot();
+    assert_eq!(snap_snapped.kind(), KIND_SNAP);
+    let (op, active) = bound.read(&clock, 3.0);
+    assert!(matches!(op, Some(LatchOp::Snap(bits)) if f32::decode(bits) == 10.0));
+    assert!(!active);
+    assert!(!live.set(10.0_f32));
+    assert_eq!(live.source.snapshot().op_seq, snap_snapped.op_seq);
+    let (op, active) = bound.read(&clock, 4.0);
+    assert_eq!(set_f32(op), None);
+    assert!(!active);
+
+    // Value-changing `A -> B -> A` before reading advances `op_seq` on each publish so `Bound`
+    // observes `LatchOp::Set(A)` instead of coalescing back to the previously seen `(A, op_seq)`.
+    assert!(live.set(20.0_f32));
+    let snap_b0 = live.source.snapshot();
+    assert_eq!(snap_b0.kind(), KIND_SET);
+    let (op, active) = bound.read(&clock, 5.0);
+    assert_eq!(set_f32(op), Some(20.0));
+    assert!(!active);
+
+    assert!(live.set(10.0_f32));
+    let snap_mid = live.source.snapshot();
+    assert_eq!(snap_mid.kind(), KIND_SET);
+    assert_ne!(snap_mid.op_seq, snap_b0.op_seq);
+    assert!(live.set(20.0_f32));
+    let snap_b1 = live.source.snapshot();
+    assert_eq!(snap_b1.kind(), KIND_SET);
+    assert_ne!(snap_b1.op_seq, snap_mid.op_seq);
+    assert_ne!(snap_b1.op_seq, snap_b0.op_seq);
+
+    let (peek_op, peek_active) = bound.peek_read(&clock, 6.0);
+    assert_eq!(set_f32(peek_op), Some(20.0));
+    assert!(!peek_active);
+    let (op, active) = bound.read(&clock, 6.0);
+    assert_eq!(set_f32(op), Some(20.0));
+    assert!(!active);
+
+    let (op, active) = bound.read(&clock, 7.0);
+    assert_eq!(set_f32(op), None);
+    assert!(!active);
+}

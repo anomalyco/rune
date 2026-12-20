@@ -1,0 +1,1 @@
+- Advance `LiveSlot::publish_set`'s `op_seq` generation on every value-changing `Live::set` (matching `publish_snap`) so same-frame `A -> B -> A` updates before `Bound::read` remain observable while redundant same-value `set` calls still return `false` without waking subscribers (Refs anomalyco/opencode#73781)
