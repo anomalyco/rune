@@ -941,6 +941,9 @@ impl Measurement<'_> {
         for span in &mut inner_reused {
             span.new_start += container_idx;
         }
+        // Keep `moved: false` on exterior spans because `old_nodes` holds only `old_interior`,
+        // not `Node::moved_stub` slots (`clear_old_nodes` contract). `finalize_apply` passes an
+        // exterior-only `moved: true` slice to `PaintKeep::note_same_id_topo`.
         inner_reused.insert(
             0,
             memo_reuse::ReusedSpan {
