@@ -4,7 +4,9 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use rune::{BoolHandler, Direction, El, KeyHandler, LiveRegion, StateAccess, Tx, TxHandler};
+use rune::{
+    BoolHandler, Direction, El, KeyHandler, LiveRegion, StateAccess, StateRef, Tx, TxHandler,
+};
 use rune_headless::{
     ComboboxChipKeyOutcome, ComboboxFilter, ComboboxLabels, ComboboxOption,
     ComboboxSearchKeyConfig, ComboboxSearchKeyOutcome, ComboboxState,
@@ -35,6 +37,10 @@ fn erase_access<S: 'static>(f: &Access<S>) -> ErasedAccess {
 fn erase_str_cb<S: 'static>(f: &Choose<S>) -> ErasedStrCb {
     let f = Rc::clone(f);
     Rc::new(move |s: StateAccess<'_>, val: &str, tx: &mut Tx| f(s.downcast::<S>(), val, tx))
+}
+
+fn assert_state<S: 'static>(s: StateRef<'_>) {
+    s.downcast::<S>();
 }
 
 pub(super) trait ComboboxBind {
@@ -171,6 +177,7 @@ fn bind_chip_inner(
     chip: El,
     access: ErasedAccess,
     remove: Option<ErasedStrCb>,
+    check_state: fn(StateRef<'_>),
     spec: ChipBindSpec,
 ) -> El {
     let focus_access = Rc::clone(&access);
@@ -179,6 +186,7 @@ fn bind_chip_inner(
         focus_access(s).sync_focused_chip(&focus_id, focused);
     }))
     .chain_on_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| {
+        check_state(s.as_state_ref());
         if is_copy_key(ev, tx) && !label.is_empty() {
             tx.copy(label.as_str());
             return true;
@@ -322,6 +330,7 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
             chip,
             erase_access(&self.access),
             remove,
+            assert_state::<S>,
             ChipBindSpec { key, selected, index, id, label, labels, read_only },
         )
     }

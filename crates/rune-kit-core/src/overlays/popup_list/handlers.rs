@@ -185,12 +185,56 @@ fn erase_row_heights<S: 'static>(f: &RowHeightFn<S>) -> ErasedRowHeightFn {
     Rc::new(move |s: StateRef<'_>, idx: usize| f(s.downcast::<S>(), idx))
 }
 
+fn assert_state<S: 'static>(s: StateRef<'_>) {
+    s.downcast::<S>();
+}
+
+fn has_state<S: 'static>(s: StateRef<'_>) -> bool {
+    s.cast::<S>().is_some()
+}
+
+fn noop_press<S: 'static>() -> TxHandler {
+    TxHandler::new(|_: &mut S, _| {})
+}
+
+#[derive(Clone, Copy)]
+struct StateCheck {
+    assert: fn(StateRef<'_>),
+    has: fn(StateRef<'_>) -> bool,
+    noop_press: fn() -> TxHandler,
+}
+
+impl StateCheck {
+    fn of<S: 'static>() -> Self {
+        Self { assert: assert_state::<S>, has: has_state::<S>, noop_press: noop_press::<S> }
+    }
+
+    fn assert_state(self, s: StateRef<'_>) {
+        (self.assert)(s);
+    }
+
+    fn has_state(self, s: StateRef<'_>) -> bool {
+        (self.has)(s)
+    }
+
+    fn noop_press(self) -> TxHandler {
+        (self.noop_press)()
+    }
+}
+
 #[derive(Clone)]
 struct ErasedPopupBind {
     on_active: Option<ErasedActiveFn>,
     on_hover_change: Option<ErasedHoverChangeFn>,
     on_choose: Option<ErasedChooseFn>,
     gate: HoverGate,
+    state: StateCheck,
+}
+
+impl ErasedPopupBind {
+    fn assert_state(&self, s: StateRef<'_>) {
+        self.state.assert_state(s);
+    }
 }
 
 struct VirtualRowsSpec<'a> {
@@ -209,12 +253,18 @@ fn default_non_option_height(items: &dyn PopupRows, i: usize, row_h: f32) -> Opt
 }
 
 #[inline(never)]
-fn bind_disabled_item_inner(item: El, on_hover_change: ErasedHoverChangeFn, gate: &HoverGate) -> El {
+fn bind_disabled_item_inner(
+    item: El,
+    on_hover_change: ErasedHoverChangeFn,
+    gate: &HoverGate,
+    state: StateCheck,
+) -> El {
     let gate = gate.clone();
     // Use `on_hover_change_handler` rather than `on_hover_handler` so disabled rows do not
     // claim `primary_target` and blur outside inputs on press while still reporting `None`
     // when moving off an active hovered row.
     item.on_hover_change_handler(BoolHandler::from_erased(move |s, inside, tx| {
+        state.assert_state(s.as_state_ref());
         if !inside || !gate.take() || gate.hovered.replace(None).is_none() {
             tx.live_only();
             return;
@@ -231,10 +281,12 @@ fn bind_item_inner(
     on_hover_change: Option<ErasedHoverChangeFn>,
     on_choose: Option<TxHandler>,
     gate: &HoverGate,
+    state: StateCheck,
 ) -> El {
     if on_active.is_some() || on_hover_change.is_some() {
         let gate = gate.clone();
         item = item.on_hover_handler(TxHandler::from_erased(move |mut s: StateAccess<'_>, tx: &mut Tx| {
+            state.assert_state(s.as_state_ref());
             if !gate.take() {
                 tx.live_only();
                 return;
@@ -248,7 +300,7 @@ fn bind_item_inner(
             }
         }));
     }
-    item.on_press(on_choose.unwrap_or_else(|| TxHandler::any(|_| {})))
+    item.on_press(on_choose.unwrap_or_else(|| state.noop_press()))
 }
 
 #[inline(never)]
@@ -258,6 +310,7 @@ fn bind_viewport_inner(
     on_hover_change: Option<ErasedHoverChangeFn>,
     on_scroll_offset: Option<&ScrollOffsetFn>,
     gate: &HoverGate,
+    state: StateCheck,
 ) -> El {
     // Leave scroll offset observation completely unset when neither hover gating nor a
     // caller `on_scroll_offset` callback is configured so `PoseOnly` stays armed.
@@ -270,6 +323,7 @@ fn bind_viewport_inner(
             })
             .chain_scroll_offset(move |_| scroll_gate.on_scroll())
             .on_hover_change_handler(BoolHandler::from_erased(move |s, inside, tx| {
+                state.assert_state(s.as_state_ref());
                 if inside {
                     tx.live_only();
                     return;
@@ -291,12 +345,17 @@ fn bind_viewport_inner(
 #[inline(never)]
 fn virtual_rows_inner(list: El, bind: ErasedPopupBind, spec: VirtualRowsSpec<'_>) -> El {
     let VirtualRowsSpec { count, row_h, items, key, build, row_heights, row_heights_version } = spec;
+    let state = bind.state;
     let row_heights_build = row_heights.clone();
     let mut rows = list.virtual_rows_erased(
         count,
         row_h,
-        move |_, i| Cow::Owned(key(i)),
+        move |s, i| {
+            state.assert_state(s);
+            Cow::Owned(key(i))
+        },
         move |s: StateRef<'_>, i| {
+            bind.assert_state(s);
             let callback_h = || row_heights_build.as_ref().map(|f| f(s, i));
             build(i, &callback_h, &bind)
         },
@@ -306,6 +365,7 @@ fn virtual_rows_inner(list: El, bind: ErasedPopupBind, spec: VirtualRowsSpec<'_>
         if has_known {
             let items = Rc::clone(items);
             rows = rows.virtual_row_heights_erased(move |s: StateRef<'_>, i| {
+                state.assert_state(s);
                 items
                     .known_height(i)
                     .or_else(|| heights(s, i))
@@ -331,7 +391,7 @@ fn virtual_rows_inner(list: El, bind: ErasedPopupBind, spec: VirtualRowsSpec<'_>
 impl PopupBind for ErasedPopupBind {
     fn bind_disabled_item(&self, item: El) -> El {
         match &self.on_hover_change {
-            Some(f) => bind_disabled_item_inner(item, Rc::clone(f), &self.gate),
+            Some(f) => bind_disabled_item_inner(item, Rc::clone(f), &self.gate, self.state),
             None => item,
         }
     }
@@ -348,6 +408,7 @@ impl PopupBind for ErasedPopupBind {
             self.on_hover_change.clone(),
             on_choose,
             &self.gate,
+            self.state,
         )
     }
 
@@ -358,6 +419,7 @@ impl PopupBind for ErasedPopupBind {
             self.on_hover_change.clone(),
             None,
             &self.gate,
+            self.state,
         )
     }
 
@@ -366,7 +428,7 @@ impl PopupBind for ErasedPopupBind {
     }
 
     fn bind_content(&self, content: El) -> El {
-        content.on_press(TxHandler::any(|_| {}))
+        content.on_press(self.state.noop_press())
     }
 
     fn has_row_heights(&self) -> bool {
@@ -401,7 +463,7 @@ impl PopupBind for ErasedPopupBind {
 impl<S: 'static> PopupBind for PopupHandlers<S> {
     fn bind_disabled_item(&self, item: El) -> El {
         match &self.on_hover_change {
-            Some(f) => bind_disabled_item_inner(item, erase_hover(f), &self.gate),
+            Some(f) => bind_disabled_item_inner(item, erase_hover(f), &self.gate, StateCheck::of::<S>()),
             None => item,
         }
     }
@@ -418,6 +480,7 @@ impl<S: 'static> PopupBind for PopupHandlers<S> {
             self.on_hover_change.as_ref().map(erase_hover),
             on_choose,
             &self.gate,
+            StateCheck::of::<S>(),
         )
     }
 
@@ -428,6 +491,7 @@ impl<S: 'static> PopupBind for PopupHandlers<S> {
             self.on_hover_change.as_ref().map(erase_hover),
             self.on_scroll_offset.as_ref(),
             &self.gate,
+            StateCheck::of::<S>(),
         )
     }
 
@@ -437,7 +501,7 @@ impl<S: 'static> PopupBind for PopupHandlers<S> {
     }
 
     fn bind_content(&self, content: El) -> El {
-        content.on_press(TxHandler::any(|_| {}))
+        content.on_press(StateCheck::of::<S>().noop_press())
     }
 
     fn has_row_heights(&self) -> bool {
@@ -458,6 +522,7 @@ impl<S: 'static> PopupBind for PopupHandlers<S> {
             on_hover_change: self.on_hover_change.as_ref().map(erase_hover),
             on_choose: self.on_choose.as_ref().map(erase_choose),
             gate: self.gate.clone(),
+            state: StateCheck::of::<S>(),
         };
         virtual_rows_inner(
             list,
@@ -500,6 +565,7 @@ fn outside_press_observer_inner(
     on_outside_press: Option<AnyPressHandler>,
     on_close: Option<TxHandler>,
     excluded: Vec<String>,
+    state: StateCheck,
 ) -> El {
     let host = el()
         .key("dismiss-observer")
@@ -507,19 +573,24 @@ fn outside_press_observer_inner(
         .a11y_hidden();
     if excluded.is_empty() {
         return host.on_any_press_handler(AnyPressHandler::from_erased(move |s, btn, p, tx| {
+            state.assert_state(s.as_state_ref());
             if is_outside(p) {
                 fire_outside_press(s, btn, p, tx, on_outside_press.as_ref(), on_close.as_ref());
             }
         }));
     }
     let excluded: Rc<[String]> = excluded.into();
-    host.on_any_press_handler(AnyPressHandler::any(move |btn, p, tx| {
+    host.on_any_press_handler(AnyPressHandler::from_erased(move |s, btn, p, tx| {
+        state.assert_state(s.as_state_ref());
         tx.live_only();
         if is_outside(p) {
             let excluded = Rc::clone(&excluded);
             let on_outside_press = on_outside_press.clone();
             let on_close = on_close.clone();
             tx.elements_at_erased(p.window_x, p.window_y, move |s, stack, tx| {
+                if !state.has_state(s.as_state_ref()) {
+                    return;
+                }
                 if picked_matches_excluded(&stack, &excluded) {
                     tx.live_only();
                     return;
@@ -546,24 +617,8 @@ pub(super) fn outside_press_observer<S: 'static>(
     if on_outside_press.is_none() && on_close.is_none() {
         return None;
     }
-    let checked = !excluded.is_empty();
-    let on_outside_press = on_outside_press.map(|f| {
-        if checked {
-            AnyPressHandler::from_erased(move |s: StateAccess<'_>, btn, p, tx| {
-                if let Some(s) = s.cast::<S>() {
-                    f(s, btn, p, tx);
-                }
-            })
-        } else {
-            AnyPressHandler::new(move |s: &mut S, btn, p, tx| f(s, btn, p, tx))
-        }
-    });
-    let on_close = on_close.map(|f| {
-        if checked {
-            TxHandler::try_new(move |s: &mut S, _| f(s))
-        } else {
-            TxHandler::new(move |s: &mut S, _| f(s))
-        }
-    });
-    Some(outside_press_observer_inner(on_outside_press, on_close, excluded))
+    let on_outside_press =
+        on_outside_press.map(|f| AnyPressHandler::new(move |s: &mut S, btn, p, tx| f(s, btn, p, tx)));
+    let on_close = on_close.map(|f| TxHandler::new(move |s: &mut S, _| f(s)));
+    Some(outside_press_observer_inner(on_outside_press, on_close, excluded, StateCheck::of::<S>()))
 }
