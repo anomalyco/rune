@@ -1,6 +1,7 @@
 //! Unit tests for the bounded thread-local `Rc<(Anim, Anim)>` motion pair cache and outlined
 //! motion setter shims in [`super`].
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use rune_core::rest_hooks::run_thread_rest_hooks;
@@ -308,4 +309,57 @@ fn rest_hook_drains_cache_and_reentrancy_falls_back_cleanly() {
         assert!(!Rc::ptr_eq(&r1, &r2));
     });
     assert_eq!(motion_pair_cache_counts(), (0, 0));
+}
+
+#[test]
+fn token_motion_setters_skip_into_conversion_when_ignored() {
+    struct CountedAnim {
+        anim: Anim,
+        calls: Rc<Cell<usize>>,
+    }
+
+    impl From<CountedAnim> for Anim {
+        fn from(value: CountedAnim) -> Self {
+            value.calls.set(value.calls.get() + 1);
+            value.anim
+        }
+    }
+
+    clear_motion_pair_cache();
+    let fast = Anim::INSTANT;
+    let slow = Anim::new(Curve::linear(0.4));
+    let mid = Anim::new(Curve::linear(0.2));
+    let calls = Rc::new(Cell::new(0));
+    let counted = |anim| CountedAnim { anim, calls: Rc::clone(&calls) };
+
+    // Ignored `token_hover_motion` after explicit `hover_motion` skips `Into::into`.
+    let h_ignored = el().hover_motion(fast, fast).token_hover_motion(counted(slow), counted(slow));
+    assert_eq!(h_ignored.hover_motion_curves(), Some((fast, fast)));
+    assert_eq!(calls.get(), 0);
+    assert_eq!(motion_pair_cache_counts(), (1, 0));
+
+    // Applied `token_hover_motion` on unset element calls `Into::into` once per argument.
+    let h = el().token_hover_motion(counted(slow), counted(slow));
+    assert_eq!(calls.get(), 2);
+    assert_eq!(h.hover_motion_curves(), Some((slow, slow)));
+
+    // Applied `token_hover_motion` overwriting an earlier token default calls `Into::into` twice.
+    let h2 = h.token_hover_motion(counted(mid), counted(mid));
+    assert_eq!(calls.get(), 4);
+    assert_eq!(h2.hover_motion_curves(), Some((mid, mid)));
+
+    // Ignored `token_press_motion` after explicit or earlier token `press_motion` skips `Into::into`.
+    calls.set(0);
+    let p_ignored_explicit =
+        el().press_motion(fast, fast).token_press_motion(counted(slow), counted(slow));
+    assert_eq!(p_ignored_explicit.press_motion_curves(), Some((fast, fast)));
+    let p_ignored_token =
+        el().token_press_motion(fast, fast).token_press_motion(counted(slow), counted(slow));
+    assert_eq!(p_ignored_token.press_motion_curves(), Some((fast, fast)));
+    assert_eq!(calls.get(), 0);
+
+    // Applied `token_press_motion` on unset element calls `Into::into` once per argument.
+    let p = el().token_press_motion(counted(slow), counted(slow));
+    assert_eq!(calls.get(), 2);
+    assert_eq!(p.press_motion_curves(), Some((slow, slow)));
 }

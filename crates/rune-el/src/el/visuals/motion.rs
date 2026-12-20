@@ -402,6 +402,9 @@ impl El {
     /// [`Self::hover_motion_within`] overrides it.
     #[inline]
     pub fn token_hover_motion(self, enter: impl Into<Anim>, exit: impl Into<Anim>) -> Self {
+        if !self.accepts_token_hover_motion() {
+            return self;
+        }
         self.token_hover_motion_inner(enter.into(), exit.into())
     }
 
@@ -441,6 +444,9 @@ impl El {
     /// explicit [`Self::press_motion`] on this element (before or after) overrides it.
     #[inline]
     pub fn token_press_motion(self, down: impl Into<Anim>, up: impl Into<Anim>) -> Self {
+        if !self.accepts_token_press_motion() {
+            return self;
+        }
         self.token_press_motion_inner(down.into(), up.into())
     }
 
@@ -515,13 +521,15 @@ impl El {
         self
     }
 
+    fn accepts_token_hover_motion(&self) -> bool {
+        self.vis.hover_motion.is_none() || self.vis.hover_motion_default
+    }
+
     #[inline(never)]
     fn token_hover_motion_inner(mut self, enter: Anim, exit: Anim) -> Self {
-        if self.vis.hover_motion.is_none() || self.vis.hover_motion_default {
-            let c = self.vis.cold_mut();
-            c.hover_motion = Some(cached_motion_pair(enter, exit));
-            c.hover_motion_default = true;
-        }
+        let c = self.vis.cold_mut();
+        c.hover_motion = Some(cached_motion_pair(enter, exit));
+        c.hover_motion_default = true;
         self
     }
 
@@ -531,11 +539,13 @@ impl El {
         self
     }
 
+    fn accepts_token_press_motion(&self) -> bool {
+        self.vis.press_motion.is_none()
+    }
+
     #[inline(never)]
     fn token_press_motion_inner(mut self, down: Anim, up: Anim) -> Self {
-        if self.vis.press_motion.is_none() {
-            self.vis.cold_mut().press_motion = Some(cached_motion_pair(down, up));
-        }
+        self.vis.cold_mut().press_motion = Some(cached_motion_pair(down, up));
         self
     }
 
