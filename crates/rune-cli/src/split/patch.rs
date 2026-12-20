@@ -500,6 +500,9 @@ fn resolve_table_slot(
             if flags.contains(SymbolFlags::UNDEFINED) && flags.contains(SymbolFlags::BINDING_WEAK) {
                 return Ok(0);
             }
+            if let Some(slot) = module.linking.sym_table_slots.get(sym_idx) {
+                return Ok(slot);
+            }
             lookup(maps.table_slots, *index, "TableIndex", maps.module_name)
         }
         _ => Err(error_fmt(format_args!(

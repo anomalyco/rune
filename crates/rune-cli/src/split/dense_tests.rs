@@ -67,10 +67,12 @@ fn minimal_split_module() -> ParsedModule {
             init_funcs: Vec::new(),
             has_code_reloc_section: true,
             has_data_reloc_section: false,
+            sym_table_slots: DenseMap::new(),
         },
         preserved_customs: Vec::new(),
         func_names: DenseNames::new(),
         global_names: DenseNames::new(),
+        icf_redirects: Vec::new(),
     }
 }
 

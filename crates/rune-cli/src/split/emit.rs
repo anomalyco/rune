@@ -114,6 +114,9 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
         trampoline_types.push(out_ty);
         next_func_idx += 1;
     }
+    for &(dup, canon) in &module.icf_redirects {
+        if let Some(out_fn) = maps.func_map.get(canon) { maps.func_map.insert(dup, out_fn); }
+    }
     let mut wrapper_func_indices = Vec::with_capacity(plan.export_wrappers.len());
     let mut wrapper_types = Vec::with_capacity(plan.export_wrappers.len());
     for wrapper in &plan.export_wrappers {

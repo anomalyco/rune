@@ -13,6 +13,7 @@ mod data;
 pub mod dense;
 pub mod emit;
 pub mod graph;
+mod icf;
 pub mod manifest;
 pub mod names;
 pub mod patch;
@@ -23,6 +24,8 @@ pub mod reloc;
 mod data_tests;
 #[cfg(test)]
 mod dense_tests;
+#[cfg(test)]
+mod icf_tests;
 #[cfg(test)]
 mod reachability_tests;
 #[cfg(test)]
@@ -195,7 +198,8 @@ pub fn split_wasm_bytes_with_tag(
     if let Some(tag) = chunk_tag {
         validate_chunk_tag(tag)?;
     }
-    let parsed = parse_wasm_module(bytes)?;
+    let mut parsed = parse_wasm_module(bytes)?;
+    icf::fold_identical_funcs(&mut parsed)?;
     let plan = build_split_plan(&parsed)?;
 
     // 1. Emit content-determined, validated WASM modules.
