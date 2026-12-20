@@ -203,7 +203,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn caret_browse_focus_in(&self, nodes: &[Node]) -> Option<(usize, usize, crate::text::Affinity)> {
         let focus_path = self.kbd.focus.path()?;
         let committed = std::ptr::eq(nodes, self.tree.nodes.as_slice());
-        // Reuse the committed index when `nodes` is `tree.nodes`; probe with fallback otherwise.
+        // Reuse the committed index when `nodes` is `tree.nodes`; separate slices fall back to scanning.
         let host = if committed {
             self.tree.find_path(focus_path, |_| true)?
         } else {
