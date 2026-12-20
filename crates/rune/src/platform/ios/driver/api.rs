@@ -40,6 +40,8 @@ pub(in crate::platform::ios) trait IosApp {
         dark: bool,
         safe_area: [f32; 4],
         keyboard_inset: f32,
+        visible: bool,
+        active: bool,
         wake: Waker,
     ) -> Result<(), String>;
     fn detach_layer(&mut self);

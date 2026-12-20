@@ -155,7 +155,7 @@ unsafe fn deliver_notification(view: &Retained<AnyObject>, kind: LifecycleNotifi
                 step_view_retained(view, Event::WillTerminate);
             }
             LifecycleNotification::DidReceiveMemoryWarning => {
-                step_view_retained(view, Event::MemoryWarning);
+                super::dispatch_memory_warning_once(&**view);
             }
             LifecycleNotification::ReduceMotionChanged => {
                 step_view_retained(view, Event::ReduceMotionChanged(read_reduce_motion()));

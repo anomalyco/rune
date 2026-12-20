@@ -292,6 +292,8 @@ impl IosApp for BoxedApp {
         dark: bool,
         safe_area: [f32; 4],
         keyboard_inset: f32,
+        visible: bool,
+        active: bool,
         wake: Waker,
     ) -> Result<(), String> {
         self.system_dark = dark;
@@ -304,9 +306,9 @@ impl IosApp for BoxedApp {
                 res = unsafe { host.attach_core_animation_layer(rt, layer, viewport, scale) };
             });
             res?;
-            self.state.set_live_visible(true);
-            self.state.window_focus(true);
-            self.state.shared_set_visible(true);
+            self.state.set_live_visible(visible);
+            self.state.window_focus(active);
+            self.state.shared_set_visible(visible);
             self.apply_env(scale);
             return Ok(());
         }
@@ -354,10 +356,10 @@ impl IosApp for BoxedApp {
             picker::enable_host_file_dialogs(rt);
             rt.host.share_sheets = true;
         }
-        self.state.set_live_visible(true);
-        self.state.window_focus(true);
+        self.state.set_live_visible(visible);
+        self.state.window_focus(active);
         self.host = Some(host);
-        self.state.shared_set_visible(true);
+        self.state.shared_set_visible(visible);
         self.apply_env(scale);
         self.announce_created();
         if let Some(menus) = &mut self.menus {

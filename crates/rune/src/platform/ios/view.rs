@@ -101,6 +101,7 @@ struct ViewCell {
     slot: Arc<WakeSlot>,
     pump: EventPump,
     system_chrome: std::sync::atomic::AtomicU16,
+    memory_warning_coalesced: std::sync::atomic::AtomicBool,
     inner: RefCell<Option<ViewInner>>,
     text_host: RefCell<TextInputHost>,
     selection_host: RefCell<selection::SelectionUiHost>,
@@ -407,6 +408,7 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
         slot,
         pump: EventPump::new(),
         system_chrome: std::sync::atomic::AtomicU16::new(initial_chrome),
+        memory_warning_coalesced: std::sync::atomic::AtomicBool::new(false),
         inner: RefCell::new(Some(ViewInner {
             state,
             app,
@@ -508,7 +510,7 @@ pub(super) unsafe fn dispatch_pause(view: *mut c_void) {
         return;
     }
     // SAFETY: main-thread call on a live `RuneView`.
-    unsafe { step::step_view(view.cast::<AnyObject>(), Event::Backgrounded) };
+    unsafe { step::step_view(view.cast::<AnyObject>(), Event::HostPaused) };
 }
 
 /// Resumes frame rendering on a `RuneView` (must be called on the main thread).
@@ -517,7 +519,7 @@ pub(super) unsafe fn dispatch_resume(view: *mut c_void) {
         return;
     }
     // SAFETY: main-thread call on a live `RuneView`.
-    unsafe { step::step_view(view.cast::<AnyObject>(), Event::Foregrounded) };
+    unsafe { step::step_view(view.cast::<AnyObject>(), Event::HostResumed) };
 }
 
 /// Forwards foldable display features (in logical points, window coordinates) into
@@ -549,13 +551,59 @@ pub(super) unsafe fn dispatch_keyboard_inset(view: *mut c_void, points: f32) {
     unsafe { step::step_view(view.cast::<AnyObject>(), Event::KeyboardInsetChanged(points)) };
 }
 
+/// Dispatches [`Event::MemoryWarning`] at most once per main-queue turn for `view`, coalescing
+/// `UIApplicationDidReceiveMemoryWarningNotification` and `UIViewController.didReceiveMemoryWarning`.
+///
+/// # Safety
+/// Caller must run on UIKit's main thread and pass a live `RuneView`.
+pub(super) unsafe fn dispatch_memory_warning_once(view: &AnyObject) {
+    // SAFETY: caller guarantees `view` is a live `RuneView` on the main thread.
+    let Some(keep_alive) = (unsafe { retain_live_view(ptr::from_ref(view).cast_mut()) }) else {
+        return;
+    };
+    // SAFETY: `keep_alive` is a strongly retained, initialized `RuneView` on the main thread.
+    let cell = unsafe { cell_ptr(&*keep_alive) };
+    if cell.is_null() {
+        return;
+    }
+    // SAFETY: `cell` stays live while `keep_alive` is retained, and `slot` is an immutable `Arc`.
+    let slot = unsafe { Arc::clone(&*(&raw const (*cell).slot)) };
+    if !slot.is_alive() {
+        return;
+    }
+    // SAFETY: `memory_warning_coalesced` is an immutable-address atomic on the live `ViewCell`.
+    if unsafe {
+        (*(&raw const (*cell).memory_warning_coalesced))
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+    } {
+        return;
+    }
+    // `main_queue::on_main` always calls `dispatch_async_f`, so the reset runs on a subsequent
+    // main-queue turn even when scheduled from the main thread.
+    main_queue::on_main(move || {
+        if let Some(view) = slot.upgrade() {
+            // SAFETY: main-queue execution with a strongly retained live `RuneView`.
+            let cell = unsafe { cell_ptr(&*view) };
+            if !cell.is_null() {
+                // SAFETY: `memory_warning_coalesced` is an immutable-address atomic on `ViewCell`.
+                unsafe {
+                    (*(&raw const (*cell).memory_warning_coalesced))
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+    });
+    // SAFETY: `keep_alive` is a strongly retained live `RuneView` on the main thread.
+    unsafe { step_view_retained(&keep_alive, Event::MemoryWarning) };
+}
+
 /// Forwards a memory warning into a `RuneView` (must be called on the main thread).
 pub(super) unsafe fn dispatch_memory_warning(view: *mut c_void) {
     if view.is_null() || !NSThread::is_main_thread() {
         return;
     }
     // SAFETY: main-thread call on a live `RuneView`.
-    unsafe { step::step_view(view.cast::<AnyObject>(), Event::MemoryWarning) };
+    unsafe { dispatch_memory_warning_once(&*view.cast::<AnyObject>()) };
 }
 
 /// Triggers a status-bar-style scroll-to-top on a `RuneView` (must be called on the main thread).
