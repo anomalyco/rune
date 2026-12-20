@@ -125,6 +125,32 @@ impl<'a> Coverage<'a> {
         self.count == 0
     }
 
+    /// Number of glyph entries (format 1) or validated ranges (format 2).
+    #[doc(hidden)]
+    #[inline]
+    pub const fn record_count(&self) -> usize {
+        self.count
+    }
+
+    /// Returns the `index`-th glyph ID of a format 1 `Coverage` table.
+    #[doc(hidden)]
+    #[inline]
+    pub fn format1_glyph(&self, index: usize) -> Option<u16> {
+        (self.format == 1 && index < self.count).then(|| u16_at(self.data, 4 + index * 2)).flatten()
+    }
+
+    /// Returns the `index`-th inclusive `(start, end)` range of a format 2 `Coverage` table
+    /// (validated strictly ascending by [`Self::parse`]).
+    #[doc(hidden)]
+    #[inline]
+    pub fn format2_range(&self, index: usize) -> Option<(u16, u16)> {
+        if self.format != 2 || index >= self.count {
+            return None;
+        }
+        let base = 4 + index * 6;
+        Some((u16_at(self.data, base)?, u16_at(self.data, base + 2)?))
+    }
+
     /// Inclusive `(min, max)` glyph IDs when `parse` verified monotonic order (Format 2, or
     /// single-entry Format 1). Returns `None` when empty or unsorted cannot be ruled out.
     #[inline]
@@ -224,6 +250,51 @@ impl<'a> ClassDef<'a> {
     #[inline]
     pub const fn format(&self) -> u16 {
         self.format
+    }
+
+    /// Inclusive `(start, end)` glyph range of a non-empty format 1 `ClassDef` table.
+    #[doc(hidden)]
+    #[inline]
+    pub fn format1_bounds(&self) -> Option<(u16, u16)> {
+        if self.format != 1 {
+            return None;
+        }
+        let start = u16_at(self.data, 2)?;
+        let count = u16_at(self.data, 4)?;
+        (count > 0).then(|| (start, start.saturating_add(count - 1)))
+    }
+
+    /// Direct class lookup inside a format 1 `ClassDef` table (`offset = gid - start`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn format1_at(&self, offset: usize) -> u16 {
+        if self.format != 1 {
+            return 0;
+        }
+        let Some(count) = u16_at(self.data, 4).map(usize::from) else { return 0 };
+        if offset >= count {
+            return 0;
+        }
+        u16_at(self.data, 6 + offset * 2).unwrap_or(0)
+    }
+
+    /// Number of validated ranges in a format 2 `ClassDef` table.
+    #[doc(hidden)]
+    #[inline]
+    pub fn format2_count(&self) -> Option<usize> {
+        (self.format == 2).then(|| u16_at(self.data, 2).map(usize::from)).flatten()
+    }
+
+    /// Returns the `index`-th inclusive `(start, end, class)` record of a format 2 `ClassDef` table
+    /// (validated strictly ascending by [`Self::parse`]).
+    #[doc(hidden)]
+    #[inline]
+    pub fn format2_range(&self, index: usize) -> Option<(u16, u16, u16)> {
+        if index >= self.format2_count()? {
+            return None;
+        }
+        let base = 4 + index * 6;
+        Some((u16_at(self.data, base)?, u16_at(self.data, base + 2)?, u16_at(self.data, base + 4)?))
     }
 
     /// Returns the class assigned to `gid` (`0` when unassigned).
