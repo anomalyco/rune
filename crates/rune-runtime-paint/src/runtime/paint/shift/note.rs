@@ -390,6 +390,14 @@ fn bump_atlas_page(
     if has_clipped_shadow { extra_flags |= HAS_CLIPPED_SHADOW; }
     if has_outlines { extra_flags |= HAS_TRUE_OUTLINE; }
     if sub_half_px_box { extra_flags |= HAS_SUB_HALF_PX; }
+    let has_own_inh = match n.parent() {
+        Some(p) => {
+            let ph = rt.paint.inh_scratch[p];
+            inh_i.cold != ph.cold || inh_i.clip_id != ph.clip_id || inh_i.mod_id != ph.mod_id
+        }
+        None => inh_i.cold != 0 || inh_i.clip_id != inh::CLIP_DEFAULT || inh_i.mod_id != 0,
+    };
+    if has_own_inh { extra_flags |= HAS_OWN_INH_HANDLE; }
 
     let c = rt.paint.inh_cold_of(&rt.paint.inh_scratch[i]);
     let contain = contain::classify_node(rt, i, info, c);

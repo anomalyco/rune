@@ -60,6 +60,17 @@ impl Scene {
             SlotRef::Resting(r) => self.presented_resting(r),
         }
     }
+    /// Whether `id` currently has a presented snapshot, matching `self.presented(id).is_some()`
+    /// without constructing a `Presented` struct or accumulating world coordinates.
+    #[inline]
+    #[doc(hidden)]
+    pub fn is_presented(&self, id: NodeId) -> bool {
+        match self.slot_ref(id) {
+            Some(SlotRef::Active(i)) => self.nodes[i].last.is_presented(),
+            Some(SlotRef::Resting(r)) => self.resting_is_presented(r),
+            None => false,
+        }
+    }
     /// The last presented rect in root-space points before 1/64 device-px snapping
     /// (for subtrees opting out of pixel snapping). Returns `None` before the first present.
     pub fn exact_rect(&self, id: NodeId) -> Option<Rect> {

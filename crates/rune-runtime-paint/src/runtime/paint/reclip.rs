@@ -666,14 +666,29 @@ impl RebaseDeltas {
 
 impl super::PaintKeep {
     /// Remaps `ShiftRec::origin_id` across `self.shift[i..i + len]` from `prev_shift_origins`
-    /// into `shift_origins` using `origin_remap` (O(1) skip when `prev_shift_origins` is empty).
+    /// into `shift_origins` using `origin_remap`, skipping the scan when `prev_shift_origins` is
+    /// empty or already matches the leading prefix of `shift_origins` bit-for-bit, and skipping
+    /// stores when `mapped == old`.
     #[inline]
     #[doc(hidden)] pub fn remap_shift_origins_range(&mut self, i: usize, len: usize) {
-        if self.prev_shift_origins.is_empty() { return; }
+        let prev_len = self.prev_shift_origins.len();
+        if prev_len == 0 || len == 0 { return; }
+        let shared = prev_len.min(self.shift_origins.len());
+        let id_prefix = if shared > 0 && (shared <= 64 || shared < len) {
+            self.prev_shift_origins[..shared]
+                .iter()
+                .zip(&self.shift_origins[..shared])
+                .take_while(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits))
+                .count()
+        } else {
+            0
+        };
+        if id_prefix == prev_len { return; }
+        let id_prefix = id_prefix as u32;
         let mut last = (0u32, 0u32);
         for ps in &mut self.shift[i..i + len] {
             let old = ps.origin_id;
-            if old == 0 { continue; }
+            if old <= id_prefix { continue; }
             let mapped = if old == last.0 {
                 last.1
             } else if let Some(&cached) = self.origin_remap.get(old as usize - 1) && cached != 0 {
@@ -685,7 +700,9 @@ impl super::PaintKeep {
                 last = (old, m);
                 m
             };
-            ps.origin_id = mapped;
+            if mapped != old {
+                ps.origin_id = mapped;
+            }
         }
     }
 

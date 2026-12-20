@@ -766,6 +766,7 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
                 }
             };
             k.shift[idx] = ps;
+            shift::sync_own_inh_handle(&self.tree.nodes, &self.paint.inh_scratch, &mut k.shift, idx, i);
             k.recs[idx] = p.rebase_with_deltas(&deltas, &k.prev_rec_extras, &mut k.rec_extras, if d == 0 { root_up } else { p.up }, new_inh, false);
         }
         self.finish_kept_copy(i, o, len, r.inst_start, bases[0], (sp.mode == shift::ShiftMode::Visible).then_some([sp.shift_x, sp.shift_y]));

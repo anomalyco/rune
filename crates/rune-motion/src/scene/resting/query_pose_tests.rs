@@ -187,3 +187,70 @@ fn offscreen_and_rigid_pose_match_presented_and_rest_bit_for_bit() {
         assert!(s.rigid_child_pose_with_parent_origin(NodeId(3), Some(NodeId(2)), [0.0; 2], 0, false).is_none());
     }
 }
+
+#[test]
+fn is_presented_matches_presented_is_some_across_states() {
+    let mut s = Scene::new();
+    let count = 70u64; // exceeds 64-entry resting pose stack
+    let mut prev = None;
+    let c = Color { r: 0.1, g: 0.2, b: 0.3, a: 1.0 };
+    for k in 1..=count {
+        let id = NodeId(k);
+        let parent = (k > 1).then_some(NodeId(k - 1));
+        prev = Some(s.insert_lazy_resting(id, parent, prev, Rect::new(1.0, 2.0, 30.0, 12.0), 1.0, Corners::ZERO, c, None, false, 0.0));
+    }
+    let active_child = NodeId(200);
+    s.insert(active_child, NodeSpec::new(Rect::new(0.0, 0.0, 10.0, 10.0)).parent(NodeId(1)), Mount::Initial);
+    let check_all = |scene: &Scene, tag: &str| {
+        assert!(!scene.is_presented(NodeId(99_999)), "{tag}: missing node");
+        for k in 1..=count {
+            let id = NodeId(k);
+            assert_eq!(scene.is_presented(id), scene.presented(id).is_some(), "{tag}: resting {k}");
+        }
+        assert_eq!(scene.is_presented(active_child), scene.presented(active_child).is_some(), "{tag}: active");
+        assert_eq!(scene.is_presented(NodeId(201)), scene.presented(NodeId(201)).is_some(), "{tag}: late resting");
+    };
+
+    check_all(&s, "before-frame");
+    assert!(!s.is_presented(NodeId(1)));
+    assert!(!s.is_presented(active_child));
+
+    s.frame_at(0.0);
+    check_all(&s, "after-frame");
+    assert!(s.is_presented(NodeId(count)));
+    assert!(s.is_presented(active_child));
+
+    // Pending frame on a presented resting node keeps it presented.
+    s.land_frame(NodeId(7), Rect::new(5.0, 6.0, 20.0, 10.0));
+    check_all(&s, "pending-frame");
+    assert!(s.is_presented(NodeId(7)));
+
+    // Newly inserted resting child before next frame is unpresented while parent stays presented.
+    s.insert_lazy_resting(NodeId(201), Some(NodeId(1)), None, Rect::new(0.0, 0.0, 8.0, 8.0), 1.0, Corners::ZERO, c, None, false, 0.0);
+    check_all(&s, "late-resting");
+    assert!(!s.is_presented(NodeId(201)));
+    assert!(s.is_presented(NodeId(1)));
+
+    // Promote NodeId(2) active; unpresenting it hides direct and deep resting descendants.
+    let a2 = s.active_or_promote(NodeId(2)).expect("active");
+    s.nodes[a2].last = LastPose::NONE;
+    check_all(&s, "unpresented-active-ancestor");
+    assert!(s.is_presented(NodeId(1)));
+    assert!(!s.is_presented(NodeId(2)));
+    assert!(!s.is_presented(NodeId(3)));
+    assert!(!s.is_presented(NodeId(count)));
+
+    // Restoring NodeId(2) and toggling `ancestor_presented` on a resting node still matches.
+    s.nodes[a2].last = LastPose::from_presented_resting(1.0, 0);
+    if let Some(SlotRef::Resting(r5)) = s.slot_ref(NodeId(5)) {
+        s.resting.nodes[r5].set_ancestor_presented(false);
+    }
+    check_all(&s, "restored-active-ancestor");
+
+    // Unmounting removes presentation.
+    s.unmount(NodeId(count));
+    s.unmount(active_child);
+    check_all(&s, "unmounted");
+    assert!(!s.is_presented(NodeId(count)));
+    assert!(!s.is_presented(active_child));
+}

@@ -43,21 +43,55 @@ impl MotionState {
         order: &[NodeId],
         grows: &HashMap<NodeId, GrowTrack>,
     ) -> f64 {
-        let mut count = 0usize;
-        let rows: f64 = order
-            .iter()
-            .filter_map(|id| {
-                let g = grows.get(id)?;
-                count += 1;
-                let (mt, mb) = stack.row_margin(id, g.h);
-                let nested = if stack.nested_deficits.is_empty() {
-                    0.0
-                } else {
-                    stack.nested_deficits.get(id).copied().unwrap_or(0.0)
-                };
-                Some(f64::from(mt) + (f64::from(g.h) - nested).max(0.0) + f64::from(mb))
-            })
-            .sum();
+        let p = stack.settled_prefix_h_len;
+        let use_cached = p > 0
+            && p == stack.settled_prefix
+            && p <= order.len()
+            && order.len() == stack.order.len()
+            && std::ptr::eq(order.as_ptr(), stack.order.as_ptr())
+            && stack.margins.is_empty()
+            && stack.nested_deficits.is_empty()
+            && stack.closing.is_empty()
+            && stack.pending_heights.is_empty()
+            && stack.runs.is_empty();
+        let (mut count, mut rows, tail) = if use_cached {
+            (p, stack.settled_prefix_h, &order[p..])
+        } else {
+            (0usize, 0.0_f64, order)
+        };
+        for id in tail {
+            let Some(g) = grows.get(id) else {
+                continue;
+            };
+            count += 1;
+            let (mt, mb) = stack.row_margin(id, g.h);
+            let nested = if stack.nested_deficits.is_empty() {
+                0.0
+            } else {
+                stack.nested_deficits.get(id).copied().unwrap_or(0.0)
+            };
+            rows += f64::from(mt) + (f64::from(g.h) - nested).max(0.0) + f64::from(mb);
+        }
+        #[cfg(debug_assertions)]
+        if use_cached {
+            let mut ref_count = 0usize;
+            let ref_rows: f64 = order
+                .iter()
+                .filter_map(|id| {
+                    let g = grows.get(id)?;
+                    ref_count += 1;
+                    let (mt, mb) = stack.row_margin(id, g.h);
+                    let nested = if stack.nested_deficits.is_empty() {
+                        0.0
+                    } else {
+                        stack.nested_deficits.get(id).copied().unwrap_or(0.0)
+                    };
+                    Some(f64::from(mt) + (f64::from(g.h) - nested).max(0.0) + f64::from(mb))
+                })
+                .sum();
+            debug_assert_eq!(count, ref_count, "settled_prefix_h count mismatch");
+            debug_assert_eq!(rows.to_bits(), ref_rows.to_bits(), "settled_prefix_h sum mismatch");
+        }
         let gaps = f64::from(stack.gap) * count.saturating_sub(1) as f64;
         f64::from(stack.pad_top) + rows + gaps + f64::from(stack.pad_bottom)
     }
@@ -147,6 +181,23 @@ impl RuntimeCore {
                             && stack.margins.get(&rid).is_none_or(|m| m.scale_ref_h <= 1e-4)),
                     "settled_prefix row margin unsettled",
                 );
+            }
+            let mut prefix_h_ok = can_skip_prefix && stack.margins.is_empty();
+            let (mut prefix_h, mut prefix_h_len) = if prefix_h_ok && stack.settled_prefix_h_len <= prefix {
+                (stack.settled_prefix_h, stack.settled_prefix_h_len)
+            } else {
+                (0.0_f64, 0usize)
+            };
+            if prefix_h_ok && prefix_h_len < prefix {
+                for rid in &stack.order[prefix_h_len..prefix] {
+                    if let Some(g) = self.motion.grows.get(rid) {
+                        prefix_h += f64::from(g.h).max(0.0);
+                        prefix_h_len += 1;
+                    } else {
+                        prefix_h_ok = false;
+                        break;
+                    }
+                }
             }
             let mut next_prefix = prefix;
             // A signed spring coordinate can belong to an already visible
@@ -353,6 +404,10 @@ impl RuntimeCore {
                     && g.give.is_none()
                     && (g.h > 1e-4 || g.target <= 0.0)
                 {
+                    if prefix_h_ok && k == prefix_h_len {
+                        prefix_h += f64::from(g.h).max(0.0);
+                        prefix_h_len += 1;
+                    }
                     next_prefix += 1;
                 }
                 if !stay_active {
@@ -475,7 +530,19 @@ impl RuntimeCore {
                 next_prefix = 0;
                 stack.invalidate_place_prefix();
             }
-            stack.settled_prefix = next_prefix.min(stack.order.len());
+            let new_settled = next_prefix.min(stack.order.len());
+            stack.settled_prefix = new_settled;
+            if prefix_h_ok
+                && new_settled > 0
+                && prefix_h_len == new_settled
+                && stack.margins.is_empty()
+                && stack.nested_deficits.is_empty()
+            {
+                stack.settled_prefix_h = prefix_h;
+                stack.settled_prefix_h_len = new_settled;
+            } else {
+                stack.invalidate_settled_prefix_h();
+            }
             if stack.place_prefix > stack.settled_prefix {
                 stack.invalidate_place_prefix();
             }
