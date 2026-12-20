@@ -41,6 +41,48 @@ impl MonoQuant {
     }
 }
 
+/// Whether `mono_cell_quantization` can possibly emit an override for `text`.
+///
+/// `ext_zw_fmt_mask` must cover only the standalone zero-width format-control bits of
+/// `PUNCT_CHARS` (`U+200B`, `U+2066`, `U+2069`). Non-char-boundary mono span endpoints fail closed
+/// to `true`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn needs_quantization(
+    text: &str,
+    spans: &[Span],
+    flat_styles: &[SpanStyle],
+    mono_style: bool,
+    has_mono_span: bool,
+    is_ascii: bool,
+    is_ascii_or_ext_punct: bool,
+    ext_punct_mask: u16,
+    ext_zw_fmt_mask: u16,
+) -> bool {
+    if is_ascii {
+        return false;
+    }
+    let has_mono_family_style =
+        flat_styles.iter().any(|s| s.span_family().is_some_and(SpanFamily::is_mono));
+    if !(mono_style || has_mono_span || has_mono_family_style) {
+        return false;
+    }
+    if is_ascii_or_ext_punct && (ext_punct_mask & !ext_zw_fmt_mask) == 0 {
+        return false;
+    }
+    if mono_style || has_mono_family_style || !is_ascii_or_ext_punct {
+        return true;
+    }
+    let len = text.len();
+    spans.iter().any(|s| {
+        s.mono
+            && s.start < s.end
+            && !text
+                .get((s.start as usize).min(len)..(s.end as usize).min(len))
+                .is_some_and(str::is_ascii)
+    })
+}
+
 /// Decodes the horizontal centering shift in device pixels for a glyph run with `brush` and
 /// `font_size_px`. Non-quantized runs fast-path to `0.0` in a single mask test.
 #[doc(hidden)]
@@ -384,6 +426,9 @@ impl TextSystem {
                     continue;
                 }
                 let run_range = run.text_range();
+                if !mono_style && family_map.is_none() && !mono_spans.overlaps(run_range.clone()) {
+                    continue;
+                }
                 let Some(run_text) = text.get(run_range) else { continue };
                 if run_text.is_ascii() {
                     continue;
@@ -397,14 +442,17 @@ impl TextSystem {
                         continue;
                     }
                     let range = cl.text_range();
+                    if range.is_empty() {
+                        continue;
+                    }
+                    let at = range.start;
+                    let Some(mono_family) = mono_family_at(at) else { continue };
                     let Some(cluster_str) = text.get(range.clone()) else { continue };
                     let Some(cells) = cluster_cell_count(cluster_str) else { continue };
                     let actual_px = cl.advance();
                     if !(actual_px.is_finite() && actual_px > 0.0) {
                         continue;
                     }
-                    let at = range.start;
-                    let Some(mono_family) = mono_family_at(at) else { continue };
                     let weight = if has_span_weight {
                         let map = weight_map.get_or_insert_with(|| {
                             SpanMap::new(spans.iter().filter_map(|s| {

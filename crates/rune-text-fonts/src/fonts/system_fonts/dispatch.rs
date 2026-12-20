@@ -349,6 +349,7 @@ impl FontState {
         names.retain(|name| self.family_aliases.resolve_id(&self.fonts, name).is_some());
         let changed = !names.is_empty();
         self.system_mono = Some(names);
+        self.system_mono_epoch = self.system_mono_epoch.wrapping_add(1);
         self.fallbacks.async_load.mark_loaded(FallbackSlot::SystemMono);
         changed
     }
@@ -660,6 +661,7 @@ impl FontState {
         if self.system_mono.is_some() { return self.system_mono.as_deref().unwrap_or_default(); }
         if !self.allows_system_fonts() {
             self.system_mono = Some(Vec::new());
+            self.system_mono_epoch = self.system_mono_epoch.wrapping_add(1);
             return self.system_mono.as_deref().unwrap_or_default();
         }
         if !self.resolve_three_tier_with_unresolved(
@@ -710,6 +712,7 @@ impl FontState {
                 }
                 if !names.is_empty() {
                     self.system_mono = Some(names);
+                    self.system_mono_epoch = self.system_mono_epoch.wrapping_add(1);
                     return self.system_mono.as_deref().unwrap_or_default();
                 }
             }

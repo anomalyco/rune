@@ -164,12 +164,14 @@ impl TextSystem {
             text
         };
         if !scan.is_ascii_or_ext_punct || (scan.ext_punct_mask & EXT_ZW_FMT_MASK) != 0 {
-            zero_spacing_ranges_into(text, &mut scratch.zero_spacing);
+            zero_spacing_ranges_into(text, scan.is_ascii_or_ext_punct, &mut scratch.zero_spacing);
             if !scratch.zero_spacing.is_empty() {
                 scratch.dirty |= crate::layout::shape_styles::DIRTY_ZERO_SPACING;
             }
         }
-        let script_runs = if scan.is_ascii && !self.font_state.script_fallbacks.contains_key(b"Latn") {
+        let script_runs = if self.font_state.script_fallbacks.is_empty()
+            || (scan.is_ascii && !self.font_state.script_fallbacks.contains_key(b"Latn"))
+        {
             Vec::new()
         } else {
             crate::fonts::script_fonts::script_runs(text, &self.font_state.script_fallbacks)
@@ -192,28 +194,23 @@ impl TextSystem {
             Some(explicit) => Some(explicit),
             None => prepare::resolve_paragraph_languages(text, self.font_state.language, scan, scratch),
         };
-        let mono_spans = if has_mono_span
-            && (!scan.is_ascii || !flat_styles.is_empty() || !self.font_state.family_features.is_empty())
-        {
+        let has_resolved = !flat_styles.is_empty()
+            || !script_runs.is_empty()
+            || self.font_state.script_fallbacks.contains_key(b"Zmth");
+        let needs_mono_quant = crate::layout::mono_cells::needs_quantization(
+            text, spans, &flat_styles, mono_style, has_mono_span,
+            scan.is_ascii, scan.is_ascii_or_ext_punct, scan.ext_punct_mask, EXT_ZW_FMT_MASK,
+        );
+        let skip_fallbacks = self.should_skip_fallbacks(
+            scan, only_ext_fmt, EXT_NNBSP_BIT, &flat_styles, style, has_mono_span,
+        );
+        let built_mono_spans = has_mono_span
+            && (!skip_fallbacks || !only_ext_fmt || has_resolved
+                || !self.font_state.family_features.is_empty() || needs_mono_quant);
+        let mut mono_spans = if built_mono_spans {
             SpanMap::new(spans.iter().filter(|s| s.mono).map(|s| (s.start as usize..s.end as usize, ())))
-        } else {
-            SpanMap::empty()
-        };
-        if !scan.is_ascii
-            && !(only_ext_fmt
-                && ((scan.ext_punct_mask & EXT_NNBSP_BIT) == 0
-                    || (self.font_state.script_fallbacks.is_empty()
-                        && flat_styles.iter().all(|s| s.span_family().is_none())
-                        && !self.font_state.needs_segoe_upgrade_check()
-                        && self.font_state.active_covers_nnbsp_cached(
-                            (&self.sans, &self.mono), style.family, style.weight, style.italic, false,
-                        )
-                        && (!has_mono_span
-                            || style.family == Family::Mono
-                            || self.font_state.active_covers_nnbsp_cached(
-                                (&self.sans, &self.mono), style.family, style.weight, style.italic, true,
-                            )))))
-        {
+        } else { SpanMap::empty() };
+        if !skip_fallbacks {
             self.load_fallbacks(text, style, spans, &mono_spans, &flat_styles, &scratch.routes, language);
             if !scratch.lang_overrides.is_empty() {
                 self.load_cjk_overrides(text, style, &scratch.lang_overrides);
@@ -249,15 +246,13 @@ impl TextSystem {
             style, spans, predicted_tracked, explicit_trak, trak_spacing, scratch,
         );
         let base_axes = self.primary_axes(style.family, style.weight, style.italic);
-        let strut = has_mono_span
-            .then(|| self.primary_extents(style.family, style.weight, style.italic))
-            .flatten();
+        let strut = (has_mono_span && spec.line_height_mode == LineHeightMode::Relative
+            && style.size > 0.0 && scale > 0.0
+            && spans.iter().any(|s| !s.mono && s.size.is_some_and(|z| z < style.size)))
+            .then(|| self.primary_extents(style.family, style.weight, style.italic)).flatten();
         self.prepare_inline(spec, scale, strut, scratch);
         let (preferred_emoji, selected_emoji_sans, selected_emoji_mono, keyboard_families) =
             self.resolve_route_families(scratch, style.family, has_mono_span);
-        let has_resolved = !flat_styles.is_empty()
-            || !script_runs.is_empty()
-            || self.font_state.script_fallbacks.contains_key(b"Zmth");
         let unligated: std::borrow::Cow<'_, [crate::engine::Feature]> = if mono_style && !features.is_empty() {
             std::borrow::Cow::Owned(
                 features.iter().chain(&crate::layout::span::LIGATURES_OFF).copied().collect(),
@@ -281,7 +276,7 @@ impl TextSystem {
             scratch, &mono_spans, sans, sans_stack.tail_len(), mono, mono_tail_len,
             &preferred_emoji, &selected_emoji_mono, &selected_emoji_sans, &keyboard_families,
         );
-        let (pua_ranges, pua_families) = if scan.is_ascii {
+        let (pua_ranges, pua_families) = if scan.is_ascii_or_ext_punct {
             (Vec::new(), Vec::new())
         } else {
             self.lazy_pua_families_for(text)
@@ -306,8 +301,8 @@ impl TextSystem {
             mono_style, features, explicit_trak, unligated.as_ref(), predicted_family_feats.as_deref(),
         );
 
-        let sans_ids = resolve_family_stack_split(&self.font_state.fonts, &self.font_state.family_aliases, sans, sans_stack.primary_len());
-        let mono_ids = mono_stack.as_ref().map(|m| resolve_family_stack_split(&self.font_state.fonts, &self.font_state.family_aliases, m.as_slice(), m.primary_len()));
+        let sans_ids = self.resolve_cached_family_ids(style.family, &sans_stack);
+        let mono_ids = mono_stack.as_ref().map(|m| self.resolve_cached_family_ids(Family::Mono, m));
         let engine_lang = language;
         let default_vars = resolve_engine_variations(style, style.size, &base_axes);
         let analysis_mode = AnalysisMode { byte_order_ltr: byte_order, no_wrap: no_wrap_analysis };
@@ -561,13 +556,14 @@ impl TextSystem {
         if keep != Keep::Secret && text.len() > crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES {
             self.engine_scratch.note_oversized_shape();
         }
-        let pre_fits = if line_height_mode == LineHeightMode::Relative {
-            strut.map_or_else(Vec::new, |strut| {
-                predict_mono_fits(text, spans, &flat_styles, &scratch.pills, style, scale, strut)
-            })
-        } else {
-            Vec::new()
-        };
+        let (pre_fits, fit_rooms, pre_fits_exact_empty) =
+            if line_height_mode == LineHeightMode::Relative && let Some(strut) = strut {
+                inline_fit::predict_mono_fits(
+                    text, spans, &flat_styles, &scratch.pills, style, scale, strut, has_mono_span,
+                )
+            } else {
+                (Vec::new(), inline_fit::FitRooms::empty(), true)
+            };
         let is_secret = keep == Keep::Secret || spec.redacted;
         let (mut layout_rc, recycled_cap, _) = if is_secret {
             (Rc::new(BrokenParagraph::default()), 0, false)
@@ -604,7 +600,12 @@ impl TextSystem {
             && script_runs.is_empty() && !system && base_trak == 0.0 && style.size > 0.0
             && self.plain_ascii_single_face_clean(layout, predicted_family_feats.as_deref(), scan.has_ctrl);
         if !plain_ascii_clean {
-            let font_scales = self.optical_scale_corrections(layout, text, scale, style.family, &flat_styles, &mono_spans, &script_runs);
+            let font_scales = if crate::fonts::optical_scale::has_any() {
+                if has_mono_span && !built_mono_spans {
+                    mono_spans = SpanMap::new(spans.iter().filter(|s| s.mono).map(|s| (s.start as usize..s.end as usize, ())));
+                }
+                self.optical_scale_corrections(layout, text, scale, style.family, &flat_styles, &mono_spans, &script_runs)
+            } else { Vec::new() };
             let family_overrides = self.family_feature_overrides(
                 layout, text, mono_style, &mono_spans, &flat_styles, features, explicit_trak,
                 &scratch.resolved_styles.features, predicted_family_feats.as_deref(),
@@ -619,18 +620,25 @@ impl TextSystem {
                     BuildPass { exact: &[], weights: &weights, fits: &pre_fits, font_scales: &font_scales, bold: &pre_bold, family_overrides: &family_overrides, mono_quant: &no_quant },
                 );
             }
-            let mut fits = if line_height_mode == LineHeightMode::Relative {
-                strut.map_or_else(Vec::new, |strut| inline_fit::mono_fits(layout, text, spans, style, scale, strut))
+            let mut fits = if (!pre_fits_exact_empty || !font_scales.is_empty())
+                && !fit_rooms.is_empty()
+                && let Some(strut) = strut
+            {
+                #[cfg(test)]
+                { self.family_stacks.mono_fits_post_calls += 1; }
+                inline_fit::mono_fits(layout, &fit_rooms, style, scale, strut)
             } else {
                 Vec::new()
             };
-            fits.retain(|(r, _)| {
-                !flat_styles.iter().any(|s| {
-                    s.span_line_height_mode().is_some_and(|m| m != LineHeightMode::Relative)
-                        && (s.start() as usize) < r.end
-                        && r.start < (s.end() as usize)
-                })
-            });
+            if !fits.is_empty() && !flat_styles.is_empty() {
+                fits.retain(|(r, _)| {
+                    !flat_styles.iter().any(|s| {
+                        s.span_line_height_mode().is_some_and(|m| m != LineHeightMode::Relative)
+                            && (s.start() as usize) < r.end
+                            && r.start < (s.end() as usize)
+                    })
+                });
+            }
             let bolds = system && (style.weight >= 600.0 || spans.iter().any(|s| s.weight.is_some_and(|w| w >= 600.0)));
             let bold = if bolds {
                 system_weight::synthetic_bold(&mut self.font_state.system_faces, &self.font_state.fonts, &self.font_state.font_files, layout, wanted)
@@ -700,8 +708,9 @@ impl TextSystem {
                     BuildPass { exact: &exact, weights: &weights, fits: &fits, font_scales: &font_scales, bold: &bold, family_overrides: &family_overrides, mono_quant: &no_quant },
                 );
             }
-            let has_mono_range = mono_style || has_mono_span || flat_styles.iter().any(|s| s.span_family().is_some_and(crate::SpanFamily::is_mono));
-            if has_mono_range && !scan.is_ascii {
+            if needs_mono_quant {
+                #[cfg(test)]
+                { self.family_stacks.mono_quant_calls += 1; }
                 let mono_quant = self.mono_cell_quantization(
                     layout, text, spans, &flat_styles, style, scale, mono_style, &mono_spans,
                     base_spacing, &given_map, &span_ls, &exact, &bold,
@@ -901,5 +910,184 @@ mod fallback_skip_tests {
         ts.font_state.fonts = col2;
         let _ = ts.layout_rich("q\u{202F}r", &[], style, 1.0, None);
         assert_eq!(ts.font_state.active_ids.load_fallbacks_calls(), 5);
+    }
+    #[test]
+    fn zero_spacing_ranges_fast_path_matches_char_indices() {
+        use crate::engine::ascii_table::PUNCT_CHARS;
+
+        for (slot, &ch) in PUNCT_CHARS.iter().enumerate() {
+            assert_eq!(
+                super::super::is_zero_width_format_control(ch),
+                slot >= 11,
+                "PUNCT_CHARS[{slot}] = {ch:?}",
+            );
+        }
+        let mut all_punct = String::new();
+        for &ch in &PUNCT_CHARS {
+            all_punct.push('x');
+            all_punct.push(ch);
+        }
+        let cases = [
+            "",
+            "plain ascii 123",
+            "\u{200B}",
+            "\u{2066}",
+            "\u{2069}",
+            "\u{200B}\u{2066}\u{2069}",
+            "a\u{202F}\u{202F}\u{2066}code\u{2069}\u{202F}\u{202F}\u{200B}b",
+            "·•×–—…‘’“”\u{202F}",
+            all_punct.as_str(),
+        ];
+        let (mut fast, mut slow) = (Vec::new(), Vec::new());
+        for s in cases {
+            super::super::zero_spacing_ranges_into(s, true, &mut fast);
+            super::super::zero_spacing_ranges_into(s, false, &mut slow);
+            assert_eq!(fast, slow, "mismatch for {s:?}");
+        }
+        // Non-ext-punct controls use the general `char_indices` path.
+        let general = "a\u{00AD}\u{061C}b\u{200E}\u{200F}\u{202A}\u{202E}\u{2060}\u{2064}\u{2066}\u{2069}\u{FEFF}c";
+        let mut expected: Vec<std::ops::Range<usize>> = Vec::new();
+        for (i, c) in general.char_indices() {
+            if super::super::is_zero_width_format_control(c) {
+                let end = i + c.len_utf8();
+                match expected.last_mut() {
+                    Some(last) if last.end == i => last.end = end,
+                    _ => expected.push(i..end),
+                }
+            }
+        }
+        super::super::zero_spacing_ranges_into(general, false, &mut slow);
+        assert_eq!(slow, expected);
+    }
+
+    #[test]
+    fn predict_and_post_mono_fits_parity_and_skip_gates() {
+        use crate::engine::ascii_table::PUNCT_CHARS;
+        use crate::layout::inline_fit::{is_pad_char, is_pad_str, mono_fits, predict_mono_fits};
+        use crate::layout::shape_styles::ShapedPill;
+        use crate::LineHeightMode;
+
+        // `is_pad_str` must match `char::is_whitespace || is_zero_width_format_control` across all ASCII (incl. VT).
+        assert!(!is_pad_str(""));
+        for b in 0u8..128 {
+            let ch = char::from(b);
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            assert_eq!(is_pad_str(s), is_pad_char(ch), "ASCII byte {b:#04x}");
+        }
+        for &ch in &PUNCT_CHARS {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            assert_eq!(is_pad_str(s), is_pad_char(ch), "punct {ch:?}");
+        }
+        for s in ["\u{00A0}", "\u{2000}", "\u{00AD}", "\u{FEFF}", "\u{3000}", " \u{000B}\u{202F}\u{2066}", "\u{202F}x", "é"] {
+            assert_eq!(is_pad_str(s), s.chars().all(is_pad_char), "str {s:?}");
+        }
+
+        const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
+        const PLEX: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
+        let mut ts = TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+        let strut = ts.primary_extents(Family::Sans, 400.0, false).unwrap();
+
+        // Standard Markdown inline code (14/22.4, 9.634 pt pad) fits inside strut and skips post-pass.
+        let relaxed = TextStyle::new(14.0, 400.0).lh(22.4);
+        let s = "say \u{202f}\u{202f}\u{2066}ok\u{2069}\u{202f}\u{202f} now";
+        let open = "say ".len();
+        let code_start = s.find("ok").unwrap();
+        let code_end = code_start + 2;
+        let close_end = s.find(" now").unwrap();
+        let relaxed_spans = [
+            Span::new(open, code_start).size(9.634),
+            Span::new(code_start, code_end).mono().size(12.25),
+            Span::new(code_end, close_end).size(9.634),
+        ];
+        let (pre, rooms, exact_empty) = predict_mono_fits(s, &relaxed_spans, &[], &[], relaxed, 1.0, strut, true);
+        assert!(pre.is_empty() && exact_empty);
+        let post0 = ts.family_stacks.mono_fits_post_calls;
+        let laid = ts.layout_rich(s, &relaxed_spans, relaxed, 1.0, None);
+        assert_eq!(ts.family_stacks.mono_fits_post_calls, post0);
+        assert_eq!(mono_fits(&laid, &rooms, relaxed, 1.0, strut), pre);
+
+        // Tight strut (14/15, 13.5 pt pad) overflows: runs post-pass and matches `predict_mono_fits`.
+        let tight = TextStyle::new(14.0, 400.0).lh(15.0);
+        let tight_spans = [
+            Span::new(open, code_start).size(13.5),
+            Span::new(code_start, code_end).mono().size(9.0),
+            Span::new(code_end, close_end).size(13.5),
+        ];
+        let (pre_t, rooms_t, exact_empty_t) = predict_mono_fits(s, &tight_spans, &[], &[], tight, 1.0, strut, true);
+        assert!(!pre_t.is_empty() && !exact_empty_t);
+        let laid_t = ts.layout_rich(s, &tight_spans, tight, 1.0, None);
+        assert_eq!(ts.family_stacks.mono_fits_post_calls, post0 + 1);
+        assert_eq!(mono_fits(&laid_t, &rooms_t, tight, 1.0, strut), pre_t);
+
+        // Replacement pill (`stands.is_some()`) and overlapping non-room sized span both force `exact_empty = false`.
+        let pill = [ShapedPill { idx: 0, range: 0..1, lead: 0.0, trail: 0.0, stands: Some((10.0, 8.0)), bare_icon: false }];
+        assert!(!predict_mono_fits(s, &relaxed_spans, &[], &pill, relaxed, 1.0, strut, true).2);
+        let overlap_spans = [
+            Span::new(open, code_start).size(9.634),
+            Span::new(open, open + 3).size(15.0),
+            Span::new(code_start, code_end).mono(),
+        ];
+        assert!(!predict_mono_fits(s, &overlap_spans, &[], &[], relaxed, 1.0, strut, true).2);
+
+        // Non-`Relative` `SpanStyle` masking a coalesced overflowing entry must still leave `exact_empty = false`.
+        let masked_text = "  a";
+        let masked_spans = [Span::new(0, 1).size(13.5), Span::new(1, 2).size(13.5), Span::new(2, 3).mono()];
+        let masked_styles = [SpanStyle::new(0, 1).line_height_mode(LineHeightMode::Absolute)];
+        let (masked_pre, _, masked_exact_empty) =
+            predict_mono_fits(masked_text, &masked_spans, &masked_styles, &[], tight, 1.0, strut, true);
+        assert!(masked_pre.is_empty() && !masked_exact_empty);
+
+        // `> 8` disjoint rooms spill to `SpanMap` and overlapping rooms resolve identically to `mono_fits`.
+        let mut many_text = String::new();
+        let mut many_spans = Vec::new();
+        for i in 0..10 {
+            let a = many_text.len();
+            many_text.push(' ');
+            many_spans.push(Span::new(a, a + 1).size(if i % 2 == 0 { 13.5 } else { 9.634 }));
+            many_text.push('x');
+        }
+        many_spans.push(Span::new(1, 2).mono());
+        let (many_pre, many_rooms, _) = predict_mono_fits(&many_text, &many_spans, &[], &[], tight, 1.0, strut, true);
+        let many_laid = ts.layout_rich(&many_text, &many_spans, tight, 1.0, None);
+        assert_eq!(mono_fits(&many_laid, &many_rooms, tight, 1.0, strut), many_pre);
+    }
+
+    #[test]
+    fn primary_extents_stays_bounded_and_trims_at_rest() {
+        const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
+        let mut text = TextSystem::new_local(&[INTER], ("Inter", "Inter"));
+        for i in 0..12 {
+            let _ = text.primary_extents(Family::Sans, 300.0 + i as f32 * 25.0, false);
+        }
+        assert_eq!(text.font_state.primary_extents.len(), 12);
+        text.rest();
+        assert_eq!(text.font_state.primary_extents.len(), 12);
+
+        for i in 0..300 {
+            let _ = text.primary_extents(Family::Sans, 300.0 + i as f32 * 1.1, false);
+            assert!(text.font_state.primary_extents.len() <= 256);
+        }
+        for i in 0..100 {
+            let _ = text.primary_extents(Family::Sans, 100.0 + i as f32 * 2.5, true);
+        }
+        assert!(text.font_state.primary_extents.len() > 64);
+        text.rest();
+        assert_eq!(text.font_state.primary_extents.len(), 0);
+        assert!(text.font_state.primary_extents.capacity() <= 64);
+        text.release_hidden();
+        assert_eq!(text.font_state.primary_extents.capacity(), 0);
+    }
+
+    #[test]
+    fn runs_need_exact_spacing_checks_zero_size_only_when_base_spacing_significant() {
+        const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
+        let mut ts = TextSystem::new_local(&[INTER], ("Inter", "Inter"));
+        let layout = ts.layout_rich("ab", &[Span::new(0, 1).size(0.0)], TextStyle::new(14.0, 400.0), 1.0, None);
+        assert!(ts.runs_need_exact_spacing(&layout, 0.5, 1.0));
+        assert!(ts.runs_need_exact_spacing(&layout, -0.5, 1.0));
+        assert!(!ts.runs_need_exact_spacing(&layout, 0.0, 1.0));
+        assert!(!ts.runs_need_exact_spacing(&layout, 1e-5, 1.0));
     }
 }

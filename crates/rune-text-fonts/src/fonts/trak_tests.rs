@@ -95,3 +95,52 @@ fn malformed_tables_track_nothing_without_panicking() {
         sane(Trak::parse(&t, 2048));
     }
 }
+#[test]
+fn traks_mru_caches_four_faces_keys_by_index_and_clears() {
+    use super::Traks;
+    use crate::fonts::blob::FontBlob;
+
+    let blobs: [FontBlob; 5] = [
+        FontBlob::from_static(b"font-a"),
+        FontBlob::from_static(b"font-b"),
+        FontBlob::from_static(b"font-c"),
+        FontBlob::from_static(b"font-d"),
+        FontBlob::from_static(b"font-e"),
+    ];
+    let mut traks = Traks::new();
+    assert_eq!(traks.retained_bytes(), 0);
+
+    // Populate 4 distinct slots: all misses.
+    for b in &blobs[..4] {
+        assert!(!traks.has_trak(b, 0));
+    }
+    assert_eq!((traks.mru_hits(), traks.mru_misses()), (0, 4));
+    assert!(traks.retained_bytes() > 0);
+
+    // Alternating across all 4 slots hits the inline MRU without map lookups.
+    for b in [&blobs[0], &blobs[2], &blobs[1], &blobs[3], &blobs[0], &blobs[1]] {
+        assert!(!traks.has_trak(b, 0));
+    }
+    assert_eq!((traks.mru_hits(), traks.mru_misses()), (6, 4));
+
+    // Different face index on the same blob is a distinct key and evicts the LRU slot (`blobs[2]`).
+    assert!(!traks.has_trak(&blobs[0], 1));
+    assert_eq!((traks.mru_hits(), traks.mru_misses()), (6, 5));
+    // `blobs[3]`, `blobs[0]` (index 0), `blobs[1]` stay resident.
+    assert!(!traks.has_trak(&blobs[3], 0));
+    assert!(!traks.has_trak(&blobs[0], 0));
+    assert!(!traks.has_trak(&blobs[1], 0));
+    assert_eq!((traks.mru_hits(), traks.mru_misses()), (9, 5));
+
+    // 5th distinct blob evicts `(blobs[0], 1)` (now LRU).
+    assert!(!traks.has_trak(&blobs[4], 0));
+    assert_eq!((traks.mru_hits(), traks.mru_misses()), (9, 6));
+    assert!(!traks.has_trak(&blobs[0], 1));
+    assert_eq!((traks.mru_hits(), traks.mru_misses()), (9, 7));
+
+    // `clear()` drops both map storage and MRU entries.
+    traks.clear();
+    assert_eq!(traks.retained_bytes(), 0);
+    assert!(!traks.has_trak(&blobs[4], 0));
+    assert_eq!(traks.mru_misses(), 8);
+}

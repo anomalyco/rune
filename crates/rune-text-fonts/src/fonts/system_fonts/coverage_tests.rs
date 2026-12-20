@@ -224,3 +224,104 @@ fn active_covers_nnbsp_cached_invalidates_ids_on_equal_family_count_swap() {
     assert!(state2.active_covers_nnbsp_cached(("B", "B"), Family::Sans, 400.0, false, false));
     assert_eq!(&*state2.active_family_ids(("B", "B"), Family::Sans, false), &[b_ba2][..]);
 }
+#[test]
+fn primary_extents_cache_hits_invalidates_and_guards_toctou() {
+    use crate::fonts::collection::FontInfoOverride;
+
+    const INTER: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../assets/IBMPlexMono-Regular.ttf");
+    let inter = FontBlob::from_static(INTER);
+    let plex = FontBlob::from_static(PLEX);
+    let named = |s: &str| Some(FontInfoOverride { family_name: Some(s.into()), ..Default::default() });
+
+    let mut state = FontState::empty();
+    state.system_fonts = Some(false);
+    state.isolated = true;
+    state.fonts.register_fonts(inter.clone(), None);
+    state.fonts.register_fonts(plex.clone(), None);
+
+    let inter_ext = state.primary_extents(("Inter", "IBM Plex Mono"), Family::Sans, 400.0, false);
+    let plex_ext = state.primary_extents(("Inter", "IBM Plex Mono"), Family::Mono, 400.0, false);
+    assert!(inter_ext.is_some() && plex_ext.is_some());
+    assert_ne!(inter_ext, plex_ext);
+    assert_eq!((state.primary_extents_hits, state.primary_extents_misses), (0, 2));
+
+    // Repeated query hits cache.
+    assert_eq!(state.primary_extents(("Inter", "IBM Plex Mono"), Family::Sans, 400.0, false), inter_ext);
+    assert_eq!((state.primary_extents_hits, state.primary_extents_misses), (1, 2));
+
+    // `-0.0` and `0.0` normalize to the same cache key; italic is distinct.
+    let neg_zero = state.primary_extents(("Inter", "IBM Plex Mono"), Family::Sans, -0.0, false);
+    let misses_before = state.primary_extents_misses;
+    assert_eq!(state.primary_extents(("Inter", "IBM Plex Mono"), Family::Sans, 0.0, false), neg_zero);
+    assert_eq!(state.primary_extents_misses, misses_before);
+    let _ = state.primary_extents(("Inter", "IBM Plex Mono"), Family::Sans, 0.0, true);
+    assert_eq!(state.primary_extents_misses, misses_before + 1);
+
+    // Slot (`ui_font` / `code_font`) change invalidates without `drop_shaped()`.
+    let misses_before = state.primary_extents_misses;
+    assert_eq!(state.primary_extents(("IBM Plex Mono", "Inter"), Family::Sans, 400.0, false), plex_ext);
+    assert_eq!(state.primary_extents_misses, misses_before + 1);
+    assert_eq!(state.primary_extents.len(), 1);
+
+    // `system_mono` updates (both epoch-bumped like sync-primary fallback and direct writes) invalidate.
+    assert_eq!(state.primary_extents(("Inter", "Inter"), Family::SystemMono, 400.0, false), inter_ext);
+    let misses_before = state.primary_extents_misses;
+    assert_eq!(state.primary_extents(("Inter", "Inter"), Family::SystemMono, 400.0, false), inter_ext);
+    assert_eq!(state.primary_extents_misses, misses_before);
+    state.system_mono = Some(vec!["IBM Plex Mono".to_owned()]);
+    state.system_mono_epoch = state.system_mono_epoch.wrapping_add(1);
+    assert_eq!(state.primary_extents(("Inter", "Inter"), Family::SystemMono, 400.0, false), plex_ext);
+    assert_eq!(state.primary_extents_misses, misses_before + 1);
+    state.system_mono = Some(vec!["Inter".to_owned()]);
+    assert_eq!(state.primary_extents(("Inter", "Inter"), Family::SystemMono, 400.0, false), inter_ext);
+    assert_eq!(state.primary_extents_misses, misses_before + 2);
+
+    // Equal-`family_count` `FontCollection` swap with reversed family IDs invalidates.
+    let mut col_ab = FontCollection::new();
+    let a_ab = col_ab.register_fonts(inter.clone(), named("A"))[0].0;
+    let b_ab = col_ab.register_fonts(plex.clone(), named("B"))[0].0;
+    let mut col_ba = FontCollection::new();
+    let b_ba = col_ba.register_fonts(inter.clone(), named("B"))[0].0;
+    let a_ba = col_ba.register_fonts(plex.clone(), named("A"))[0].0;
+    assert_eq!((a_ab, b_ab, col_ab.family_count()), (b_ba, a_ba, col_ba.family_count()));
+    state.fonts = col_ab;
+    assert_eq!(state.primary_extents(("A", "B"), Family::Sans, 400.0, false), inter_ext);
+    state.fonts = col_ba;
+    let misses_before = state.primary_extents_misses;
+    assert_eq!(state.primary_extents(("A", "B"), Family::Sans, 400.0, false), plex_ext);
+    assert_eq!(state.primary_extents_misses, misses_before + 1);
+    state.invalidation_epoch = state.invalidation_epoch.wrapping_add(1);
+    assert_eq!(state.primary_extents(("A", "B"), Family::Sans, 400.0, false), plex_ext);
+    assert_eq!(state.primary_extents_misses, misses_before + 2);
+
+    // In-flight `pending_installed` prevents caching `Family::Named`.
+    state.pending_installed.insert("missing".to_owned());
+    let _ = state.primary_extents(("A", "B"), Family::Named("Missing"), 400.0, false);
+    assert!(!state.primary_extents.contains_key(&(Family::Named("Missing"), 400.0_f32.to_bits(), false)));
+    state.pending_installed.clear();
+
+    // `drop_shaped()` / `clear_primary_caches()` / `release_primary_caches()` clear cached entries.
+    assert!(!state.primary_extents.is_empty());
+    state.drop_shaped();
+    assert!(state.primary_extents.is_empty());
+    let _ = state.primary_extents(("A", "B"), Family::Sans, 400.0, false);
+    state.clear_primary_caches();
+    assert!(state.primary_extents.is_empty());
+    let _ = state.primary_extents(("A", "B"), Family::Sans, 400.0, false);
+    state.release_primary_caches();
+    assert_eq!(state.primary_extents.capacity(), 0);
+
+    // Shared-`FontCollection` TOCTOU: concurrent mutation during probe prevents caching stale result.
+    let mut shared = FontCollection::new();
+    shared.make_shared();
+    let mut peer = shared.clone();
+    state.fonts = shared;
+    let stale = state.primary_extents_with_probe_hook(("Inter", "Inter"), Family::Sans, 400.0, false, || {
+        peer.register_fonts(inter.clone(), None);
+    });
+    assert_eq!(stale, None);
+    assert!(state.primary_extents.is_empty(), "TOCTOU mutation must suppress stale insert");
+    assert_eq!(state.primary_extents(("Inter", "Inter"), Family::Sans, 400.0, false), inter_ext);
+    assert_eq!(state.primary_extents.len(), 1);
+}
