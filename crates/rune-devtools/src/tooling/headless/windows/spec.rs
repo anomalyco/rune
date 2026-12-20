@@ -394,7 +394,7 @@
             let size = args.size.unwrap_or_else(|| source.spec_size());
             let scale = args.scale.unwrap_or(2.0);
             let dark = args.theme.as_deref() != Some("light");
-            let (wake, sleep) = std::sync::mpsc::channel();
+            let (wake, sleep) = std::sync::mpsc::sync_channel(1);
             let mut built = source.build(
                 HostedBuildRequest {
                     scene: args.scene.as_deref(),
@@ -403,7 +403,7 @@
                     dark,
                     font_smoothing: args.font_smoothing,
                     waker: Arc::new(move || {
-                        wake.send(()).ok();
+                        wake.try_send(()).ok();
                     }),
                     connect_shared: false,
                     attach_guards: false,

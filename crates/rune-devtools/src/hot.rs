@@ -317,8 +317,8 @@ pub fn enabled() -> bool {
     if let Some(mode) = args.font_smoothing { runtime.font_smoothing = mode; }
     let size = args.size.unwrap_or(spec.size);
     let scale = args.scale.unwrap_or(2.0);
-    let (wake, sleep) = std::sync::mpsc::channel();
-    let mut rt = runtime_for_configured(spec, state, size, Env { system_dark: args.theme.as_deref() != Some("light"), scale }, Arc::new(move || { wake.send(()).ok(); }), Some(runtime));
+    let (wake, sleep) = std::sync::mpsc::sync_channel(1);
+    let mut rt = runtime_for_configured(spec, state, size, Env { system_dark: args.theme.as_deref() != Some("light"), scale }, Arc::new(move || { wake.try_send(()).ok(); }), Some(runtime));
     let state_addr = format!("{:p}", crate::runtime::handler_state_ref(&rt.state) as *const dyn Any as *const ());
     let (core, mut app) = rt.split_mut();
     headless_core(core, &mut app, state_addr, size, scale, args, sleep);
@@ -336,9 +336,16 @@ enum HotWake {
     Disconnected,
 }
 
+/// Bound on queued wake tokens drained per iteration so a sustained producer cannot starve the
+/// hot-reload loop (including when a caller passes an unbounded `Receiver<()>` to `headless_core`).
+const MAX_DRAIN_WAKES: usize = 64;
+
 fn drain_wakes(sleep: &Receiver<()>) -> bool {
     let mut woken = false;
-    while sleep.try_recv().is_ok() {
+    for _ in 0..MAX_DRAIN_WAKES {
+        if sleep.try_recv().is_err() {
+            break;
+        }
         woken = true;
     }
     woken
