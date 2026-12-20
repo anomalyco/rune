@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use super::bindings::{alloc_helper_name, collect_module_names};
+use super::helper_scope::Indent;
 use super::helpers::{bin_op_str, format_msl_float, infer_msl_elem_type, msl_ident, msl_scalar};
 use super::ptr_ident::{emit_angle_conv, emit_fmod_binary};
 use super::MslWriter;
@@ -214,7 +215,7 @@ impl<'a> MslWriter<'a> {
     }
 
     fn write_zero_init_target(&mut self, target: &str, ty: &Type, indent: usize) {
-        let pad = "    ".repeat(indent);
+        let pad = Indent(indent);
         match ty {
             Type::Atomic(s) => {
                 let z = if *s == Scalar::I32 { "0" } else { "0u" };
@@ -261,11 +262,7 @@ impl<'a> MslWriter<'a> {
     }
 
     pub(super) fn record_rta_alias(&mut self, name: &str, alias: Option<RtaAlias>) {
-        if let Some(a) = alias {
-            self.rta_aliases.insert(name.to_owned(), a);
-        } else {
-            self.rta_aliases.remove(name);
-        }
+        self.set_rta_alias(name, alias);
     }
 
     pub(super) fn resolve_rta_ptr(&self, expr: &Expr) -> Option<RtaAlias> {
