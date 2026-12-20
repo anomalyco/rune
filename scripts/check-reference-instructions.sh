@@ -42,6 +42,11 @@ set_mode() {
 
 set_filter() {
   local next="$1"
+  if [ -z "$next" ] || [[ "$next" == -* ]]; then
+    echo 'error: --filter requires a non-empty pattern not starting with -' >&2
+    usage >&2
+    exit 2
+  fi
   if [ -n "$filter" ]; then
     printf 'error: unexpected extra filter: %s\n' "$next" >&2
     usage >&2
@@ -93,7 +98,7 @@ while [ "$#" -gt 0 ]; do
     --filter)
       shift
       if [ "$#" -eq 0 ]; then
-        echo 'error: --filter requires a pattern' >&2
+        echo 'error: --filter requires a non-empty pattern not starting with -' >&2
         usage >&2
         exit 2
       fi
