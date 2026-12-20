@@ -4635,9 +4635,69 @@ test('web-chunk-loader.mjs scopes __runeBuildId ownership to the active __runeSp
     }
 });
 
-test('--split strips internal split-bridge declarations from .d.ts and _bg.wasm.d.ts while preserving public exports and non-split builds', () => {
+test('--split strips internal split-bridge declarations using exact generated names while preserving colliding public exports and non-split builds', () => {
     const ws = makeStubWorkspace();
     try {
+        const uleb = (n) => {
+            const out = [];
+            do {
+                let b = n & 0x7f;
+                n >>>= 7;
+                if (n) b |= 0x80;
+                out.push(b);
+            } while (n);
+            return out;
+        };
+        const encodeSec = (id, payload) => [id, ...uleb(payload.length), ...payload];
+        const encodeStr = (s) => {
+            const b = [...Buffer.from(s, 'utf8')];
+            return [...uleb(b.length), ...b];
+        };
+        const buildExportWasm = (exports) => {
+            const expPayload = [...uleb(exports.length)];
+            for (const [name, kind, idx] of exports) {
+                expPayload.push(...encodeStr(name), kind, ...uleb(idx));
+            }
+            return Buffer.from([
+                0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+                ...encodeSec(1, [0x01, 0x60, 0x00, 0x00]),
+                ...encodeSec(3, [0x02, 0x00, 0x00]),
+                ...encodeSec(4, [0x01, 0x70, 0x00, 0x01]),
+                ...encodeSec(5, [0x01, 0x00, 0x01]),
+                ...encodeSec(6, [0x02, 0x7f, 0x01, 0x41, 0x00, 0x0b, 0x7f, 0x00, 0x41, 0x01, 0x0b]),
+                ...encodeSec(7, expPayload),
+                ...encodeSec(10, [0x02, 0x02, 0x00, 0x0b, 0x02, 0x00, 0x0b]),
+            ]);
+        };
+        const preWasm = join(ws.dir, 'pre-split.wasm');
+        const mainWasm = join(ws.dir, 'main-split.wasm');
+        const publicExports = [
+            ['memory', 2, 0],
+            ['start', 0, 0],
+            ['_mHsiBWzYr', 0, 0],
+            ['_myHandler', 0, 0],
+            ['_getStatus', 0, 0],
+            ['_s9Z8y7X6w', 0, 0],
+        ];
+        writeFileSync(
+            preWasm,
+            buildExportWasm([...publicExports, ['__rune_split_guard_alpha_deadbeef', 3, 1]]),
+        );
+        writeFileSync(
+            mainWasm,
+            buildExportWasm([
+                ...publicExports,
+                ['_mHsiBWzYr_1', 0, 1],
+                ['_m0A1b2C3d', 0, 1],
+                ['_g1a2B3c4D', 3, 1],
+                ['__indirect_function_table', 1, 0],
+                ['__stack_pointer', 3, 0],
+                ['__rune_host_0', 0, 0],
+                ['__rune_gen_5', 0, 0],
+                ['__rune_main_fn_4', 0, 0],
+            ]),
+        );
+
         const cargoPath = join(ws.dir, 'bin', 'cargo');
         const origCargo = readFileSync(cargoPath, 'utf8');
         const splitBranch = `if [[ "\${1:-}" == "run" ]]; then
@@ -4654,7 +4714,7 @@ test('--split strips internal split-bridge declarations from .d.ts and _bg.wasm.
         esac
     done
     mkdir -p "$out_dir"
-    printf '\\0asm\\1\\0\\0\\0' > "$out_dir/main.wasm"
+    cp "${toPosix(mainWasm)}" "$out_dir/main.wasm"
     cat > "$out_dir/split-manifest.json" <<'MANIFEST'
 {
   "build_id": "0123456789abcdef",
@@ -4666,10 +4726,14 @@ MANIFEST
     exit 0
 fi
 if [[ "\${1:-}" == "build" ]]; then`;
-        writeFileSync(
-            cargoPath,
-            origCargo.replace('if [[ "${1:-}" == "build" ]]; then', splitBranch),
-        );
+        const patchedCargo = origCargo
+            .replace('if [[ "${1:-}" == "build" ]]; then', splitBranch)
+            .replace(
+                "printf '\\0asm\\1\\0\\0\\0' > \"$artifact_dir/demo.wasm\"",
+                `cp "${toPosix(preWasm)}" "$artifact_dir/demo.wasm"`,
+            );
+        assert.ok(patchedCargo.includes(toPosix(preWasm)), 'cargo stub must copy pre-split wasm');
+        writeFileSync(cargoPath, patchedCargo);
         chmodSync(cargoPath, 0o755);
 
         const bindgenPath = join(ws.dir, 'bin', 'wasm-bindgen');
@@ -4690,13 +4754,19 @@ mkdir -p "$out_dir"
 printf 'let wasm;\nexport default async function init() { return wasm; }\n' > "$out_dir/\${out_name}.js"
 printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
 cat <<'DTS' > "$out_dir/\${out_name}.d.ts"
+export class Widget {
+  readonly __stack_pointer: number;
+}
 export interface InitOutput {
   readonly memory: WebAssembly.Memory;
   readonly __indirect_function_table: WebAssembly.Table;
   readonly __stack_pointer: WebAssembly.Global;
-  readonly _m0A1b2C3d: (a: number) => number;
-  readonly _m0A1b2C3d_1: () => void;
+  readonly _mHsiBWzYr: () => void;
+  readonly _mHsiBWzYr_1: () => void;
+  readonly _myHandler: () => void;
+  readonly _getStatus: () => void;
   readonly _s9Z8y7X6w: () => void;
+  readonly _m0A1b2C3d: (a: number) => number;
   readonly _g1a2B3c4D: WebAssembly.Global;
   readonly __rune_main_legacy: () => void;
   readonly "__rune_main_core::ptr": () => void;
@@ -4706,7 +4776,6 @@ export interface InitOutput {
   readonly __rune_split_guard_alpha_deadbeef: WebAssembly.Global;
   readonly start: () => void;
   readonly _myHelper: () => void;
-  readonly _myLongUserExport: () => void;
 }
 export default function init(): Promise<InitOutput>;
 DTS
@@ -4714,15 +4783,18 @@ cat <<'BGDTS' > "$out_dir/\${out_name}_bg.wasm.d.ts"
 export const memory: WebAssembly.Memory;
 export const __indirect_function_table: WebAssembly.Table;
 export const __stack_pointer: WebAssembly.Global;
+export function _mHsiBWzYr(): void;
+export function _mHsiBWzYr_1(): void;
+export function _myHandler(): void;
+export function _getStatus(): void;
+export function _s9Z8y7X6w(): void;
 export function _m0A1b2C3d(a: number): number;
-export function _m0A1b2C3d_1(): void;
 export const _g1a2B3c4D: WebAssembly.Global;
 export function __rune_host_0(): void;
 export function __rune_gen_5(): void;
 export function __rune_main_fn_4(): void;
 export function start(): void;
 export function _myHelper(): void;
-export function _myLongUserExport(): void;
 BGDTS
 `,
         );
@@ -4734,17 +4806,20 @@ BGDTS
         });
         const dts = readFileSync(join(ws.out, 'app.d.ts'), 'utf8');
         const bgDts = readFileSync(join(ws.out, 'app_bg.wasm.d.ts'), 'utf8');
+        const initOutput = dts.slice(dts.indexOf('export interface InitOutput'));
         for (const forbidden of [
-            '_m0A1b2C3d', '_s9Z8y7X6w', '_g1a2B3c4D',
+            '_mHsiBWzYr_1', '_m0A1b2C3d', '_g1a2B3c4D',
             '__rune_main_', '__rune_shared_', '__rune_host_', '__rune_gen_', '__rune_split_guard_',
             '__indirect_function_table', '__stack_pointer',
         ]) {
-            assert.ok(!dts.includes(forbidden), `app.d.ts must strip ${forbidden}:\n${dts}`);
+            assert.ok(!initOutput.includes(forbidden), `InitOutput must strip ${forbidden}:\n${dts}`);
             assert.ok(!bgDts.includes(forbidden), `app_bg.wasm.d.ts must strip ${forbidden}:\n${bgDts}`);
         }
-        for (const kept of ['memory', 'start', '_myHelper', '_myLongUserExport']) {
-            assert.ok(dts.includes(kept), `app.d.ts must keep ${kept}:\n${dts}`);
-            assert.ok(bgDts.includes(kept), `app_bg.wasm.d.ts must keep ${kept}:\n${bgDts}`);
+        assert.ok(dts.includes('readonly __stack_pointer: number;'), 'class fields outside InitOutput must stay untouched');
+        for (const kept of ['memory', 'start', '_mHsiBWzYr', '_myHandler', '_getStatus', '_s9Z8y7X6w', '_myHelper']) {
+            const re = new RegExp(`\\b${kept}\\b`);
+            assert.match(initOutput, re, `InitOutput must keep ${kept}:\n${dts}`);
+            assert.match(bgDts, re, `app_bg.wasm.d.ts must keep ${kept}:\n${bgDts}`);
         }
         assert.ok(dts.includes('export function releaseInstance(): void;'));
         assert.ok(!bgDts.includes('releaseInstance'));
@@ -4757,6 +4832,7 @@ BGDTS
         });
         const singleDts = readFileSync(join(singleOut, 'app.d.ts'), 'utf8');
         assert.ok(singleDts.includes('__indirect_function_table'));
+        assert.ok(singleDts.includes('_mHsiBWzYr_1'));
         assert.ok(singleDts.includes('memory'));
         assert.ok(singleDts.includes('export function releaseInstance(): void;'));
     } finally {
