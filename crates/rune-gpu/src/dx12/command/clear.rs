@@ -635,11 +635,12 @@ impl Dx12CommandEncoder {
             return Err(Dx12Error::InvalidArgument("clear_buffer range out of bounds".into()));
         }
         let zero = acquire_zero_buffer(&self.device.raw, &self.device.sync.upload_ring)?;
-        self.queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST);
+        self.queue_buffer_overwrite_transition(buffer);
         let _ = self.ensure_list()?;
         let list = self.list.as_deref().expect("list opened before buffer zero");
         let retained = &mut self.scratch.as_deref_mut().expect("scratch live before finish").retained;
         let count = copy_zero_buffer_range(list, buffer, offset, len, zero, retained);
+        self.record_buffer_overwrite(buffer, offset, len);
         self.stats.commands = self.stats.commands.saturating_add(count);
         Ok(())
     }

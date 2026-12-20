@@ -5,6 +5,7 @@
 
 #![allow(unsafe_code)]
 
+mod buf_init;
 mod clear;
 mod copy;
 mod init;
@@ -30,7 +31,7 @@ pub(crate) use init::{
 };
 pub use pass::{Dx12ComputePass, Dx12RenderPass};
 pub(crate) use scratch::{Dx12EncoderScratch, RetainedResources};
-use scratch::{RecordedBufferState, RecordedTextureStates, SubStates};
+use scratch::{RecordedTextureStates, SubStates};
 pub use state::{
     AllocatorPeak, AllocatorTrimEffect, AllocatorTrimEvent, AllocatorTrimState, EncodingEffect,
     EncodingEvent, EncodingState, ListState, SubmissionStats,
@@ -40,7 +41,6 @@ use std::mem::ManuallyDrop;
 use std::ops::Range;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use rune_alloc::{SmallBuf, SmallVec};
 use rune_win32::Win32::Foundation::RECT;
@@ -228,7 +228,7 @@ impl EncoderRecorder<'_> {
         &mut self.scratch.retained
     }
 
-    fn accept_resource_state(&self, target: D3D12_RESOURCE_STATES) -> bool {
+    pub(super) fn accept_resource_state(&self, target: D3D12_RESOURCE_STATES) -> bool {
         let Err(err) = validate::validate_resource_state(target) else { return true };
         self.device.error_hub.report_validation(err.to_string());
         false
@@ -342,70 +342,6 @@ impl EncoderRecorder<'_> {
                     );
                 }
             }
-        }
-    }
-
-    pub(super) fn queue_buffer_transition(
-        &mut self,
-        buffer: &Dx12Buffer,
-        target: D3D12_RESOURCE_STATES,
-    ) {
-        if !self.accept_resource_state(target) {
-            return;
-        }
-        if buffer.heap_type != D3D12_HEAP_TYPE_DEFAULT {
-            return;
-        }
-        let id = buffer.identity();
-        let scratch = &mut *self.scratch;
-        if let Some(rec) = scratch.local_buf_states.get_mut(&id) {
-            let prev = rec.final_state;
-            let next = combine_buffer_state(prev, target);
-            if prev == next {
-                if target == D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
-                    scratch.pending_barriers.push(PendingBarrier {
-                        resource: buffer.resource.clone(),
-                        subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        before: target,
-                        after: target,
-                        is_uav: true,
-                    });
-                    let _ = self.encoding.step(EncodingEvent::QueueBarrier);
-                }
-                return;
-            }
-            rec.final_state = next;
-            if clear::coalesce_transition_entry(
-                &mut scratch.pending_barriers,
-                &buffer.resource,
-                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                prev,
-                next,
-            ) {
-                let _ = self.encoding.step(EncodingEvent::QueueBarrier);
-            }
-        } else {
-            let first = if !self.device.sync.upload_ring.has_staged()
-                && !buffer.needs_zero_init.load(Ordering::Acquire)
-            {
-                buffer.committed_state()
-            } else {
-                target
-            };
-            scratch.local_buf_states.insert(
-                id,
-                RecordedBufferState { buffer: buffer.clone(), first_needed: first, final_state: target },
-            );
-            if first != target {
-                clear::coalesce_transition_entry(
-                    &mut scratch.pending_barriers,
-                    &buffer.resource,
-                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    first,
-                    target,
-                );
-            }
-            let _ = self.encoding.step(EncodingEvent::QueueBarrier);
         }
     }
 

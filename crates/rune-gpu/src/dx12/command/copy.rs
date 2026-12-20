@@ -217,12 +217,13 @@ impl Dx12CommandEncoder {
             return Err(Dx12Error::InvalidArgument("copy_buffer_to_buffer out of bounds".into()));
         }
         self.queue_buffer_transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        self.queue_buffer_transition(dst, D3D12_RESOURCE_STATE_COPY_DEST);
+        self.queue_buffer_overwrite_transition(dst);
         self.retained_mut().buffers.push(src.clone());
         self.retained_mut().buffers.push(dst.clone());
         let list = self.ensure_list()?;
         // SAFETY: validated buffer copy region on open command list.
         unsafe { list.CopyBufferRegion(&dst.resource, dst_offset, &src.resource, src_offset, size) };
+        self.record_buffer_overwrite(dst, dst_offset, size);
         self.stats.commands += 1;
         Ok(())
     }

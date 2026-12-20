@@ -283,6 +283,15 @@ pub(crate) fn copy_zero_buffer_range(
     commands
 }
 
+/// Returns `(prefix_len, covered_end, suffix_len)` of `0..aligned_size` left uncovered by
+/// `dst_offset..dst_offset + size` (clamped to `aligned_size` without overflowing `u64`).
+#[inline]
+fn uncovered_buffer_spans(aligned_size: u64, dst_offset: u64, size: u64) -> (u64, u64, u64) {
+    let prefix = dst_offset.min(aligned_size);
+    let covered_end = dst_offset.saturating_add(size).min(aligned_size);
+    (prefix, covered_end, aligned_size.saturating_sub(covered_end))
+}
+
 /// Zero-fills the uncovered prefix `0..dst_offset` and suffix `(dst_offset + size)..aligned_size`
 /// of a `COPY_DEST` buffer `dst`, returning the number of `CopyBufferRegion` commands emitted
 /// (including the one-time zero-buffer initialization copy when triggered).
@@ -296,9 +305,7 @@ pub(crate) fn zero_buffer_uncovered(
     shadow: &mut LazyInitShadow,
     retained: &mut RetainedResources,
 ) -> Result<u32, Dx12Error> {
-    let prefix = dst_offset.min(dst.aligned_size);
-    let covered_end = dst_offset.saturating_add(size).min(dst.aligned_size);
-    let suffix = dst.aligned_size.saturating_sub(covered_end);
+    let (prefix, covered_end, suffix) = uncovered_buffer_spans(dst.aligned_size, dst_offset, size);
     if prefix == 0 && suffix == 0 {
         return Ok(0);
     }
@@ -312,22 +319,29 @@ pub(crate) fn zero_buffer_uncovered(
     Ok(commands)
 }
 
-/// Transitions and zero-fills the full `aligned_size` of each recycled buffer in `bufs` on `list`,
-/// acquiring and retaining the shared `DEFAULT` zero buffer at most once per batch. Returns the
-/// number of `CopyBufferRegion` commands emitted (including the one-time zero-buffer
-/// initialization copy when triggered).
+/// Transitions and zero-fills the uncovered prefix and suffix of each recycled buffer's
+/// `aligned_size` in `bufs` on `list` (treating `None` as no leading coverage and skipping buffers
+/// already covered over `0..aligned_size`), acquiring and retaining the shared `DEFAULT` zero
+/// buffer at most once per batch. Returns the number of `CopyBufferRegion` commands emitted
+/// (including the one-time zero-buffer initialization copy when triggered).
 pub(crate) fn zero_buffers_direct<'a>(
     device: &ID3D12Device,
     ring: &UploadRing,
     list: &ID3D12GraphicsCommandList,
-    bufs: impl IntoIterator<Item = &'a Dx12Buffer>,
+    bufs: impl IntoIterator<Item = (&'a Dx12Buffer, Option<(u64, u64)>)>,
     shadow: &mut LazyInitShadow,
     retained: &mut RetainedResources,
 ) -> Result<u32, Dx12Error> {
     let mut commands = 0u32;
     let mut zero: Option<ID3D12Resource> = None;
-    for buf in bufs {
-        if buf.aligned_size > 0 && zero.is_none() {
+    for (buf, covered) in bufs {
+        let (cov_start, cov_len) = covered.map_or((0, 0), |(s, e)| (s, e.saturating_sub(s)));
+        let (prefix, covered_end, suffix) =
+            uncovered_buffer_spans(buf.aligned_size, cov_start, cov_len);
+        if prefix == 0 && suffix == 0 {
+            continue;
+        }
+        if zero.is_none() {
             let (res, needs_init) = ring.get_or_create_zero_buffer(device)?;
             commands = commands.saturating_add(init_zero_buffer_if_needed(
                 device, ring, list, &res, &needs_init, shadow, retained,
@@ -336,12 +350,11 @@ pub(crate) fn zero_buffers_direct<'a>(
         }
         shadow.save_buf_state(buf);
         buf.transition_on(list, D3D12_RESOURCE_STATE_COPY_DEST);
-        if buf.aligned_size > 0 {
-            if let Some(src) = &zero {
-                commands = commands.saturating_add(copy_zero_range(
-                    list, &buf.resource, 0, buf.aligned_size, src,
-                ));
-            }
+        if let Some(src) = &zero {
+            commands = commands.saturating_add(copy_zero_range(list, &buf.resource, 0, prefix, src));
+            commands = commands.saturating_add(copy_zero_range(
+                list, &buf.resource, covered_end, suffix, src,
+            ));
         }
         retained.buffers.push(buf.clone());
     }
@@ -628,7 +641,10 @@ mod tests {
 
     use crate::dx12::command::LazyInitShadow;
 
-    use super::{ZERO_BUFFER_CHUNK, ZeroStrip, ZeroStripPlan, for_each_zero_chunk, plan_zero_strips};
+    use super::{
+        ZERO_BUFFER_CHUNK, ZeroStrip, ZeroStripPlan, for_each_zero_chunk, plan_zero_strips,
+        uncovered_buffer_spans,
+    };
 
     fn collect_strips(plan: ZeroStripPlan, height_blocks: u32, bh: u32, depth: u32) -> Vec<ZeroStrip> {
         let mut out = Vec::new();
@@ -818,5 +834,18 @@ mod tests {
         assert_eq!(chunks[0], (4096, ZERO_BUFFER_CHUNK));
         assert_eq!(chunks[511], (4096 + 511 * ZERO_BUFFER_CHUNK, ZERO_BUFFER_CHUNK));
         assert!(chunks.iter().all(|&(_, n)| n == ZERO_BUFFER_CHUNK));
+    }
+
+    #[test]
+    fn uncovered_buffer_spans_clamp_full_partial_and_overflow() {
+        assert_eq!(uncovered_buffer_spans(0, 0, 0), (0, 0, 0));
+        assert_eq!(uncovered_buffer_spans(256, 0, 0), (0, 0, 256));
+        assert_eq!(uncovered_buffer_spans(256, 0, 256), (0, 256, 0));
+        assert_eq!(uncovered_buffer_spans(256, 0, 512), (0, 256, 0));
+        assert_eq!(uncovered_buffer_spans(256, 0, 64), (0, 64, 192));
+        assert_eq!(uncovered_buffer_spans(2048, 64, 960), (64, 1024, 1024));
+        assert_eq!(uncovered_buffer_spans(256, 512, 64), (256, 256, 0));
+        assert_eq!(uncovered_buffer_spans(256, u64::MAX, 16), (256, 256, 0));
+        assert_eq!(uncovered_buffer_spans(u64::MAX, 0, u64::MAX), (0, u64::MAX, 0));
     }
 }

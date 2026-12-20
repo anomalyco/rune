@@ -182,11 +182,14 @@ pub(crate) struct RecordedTextureStates {
     pub subs: SubStates,
 }
 
-/// First-required and final local state of a `DEFAULT` buffer recorded by one encoder.
+/// First-required and final local state of a `DEFAULT` buffer recorded by one encoder, paired
+/// with the leading contiguous overwrite span preceding any non-overwrite use.
 pub(crate) struct RecordedBufferState {
     pub buffer: Dx12Buffer,
     pub first_needed: D3D12_RESOURCE_STATES,
     pub final_state: D3D12_RESOURCE_STATES,
+    pub(super) first_overwrite: Option<(u64, u64)>,
+    pub(super) sealed_before_write: bool,
 }
 
 /// Boxed, pooled per-encoder tracking and retention buffers.
