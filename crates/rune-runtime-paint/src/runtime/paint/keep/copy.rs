@@ -358,15 +358,13 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             }
         }
         let layer = pcold.snap_layer;
-        let vp_changed = r.capture_slot() == 0 && k.vp_changed();
+        let vp_changed = r.capture_slot() == 0 && (self.paint.spatial.cur_sid() == 0 || self.paint.spatial.current_is_leaf()) && k.vp_changed();
         let plan = if r.inh == inh {
             if layer != 0
                 && (pinh.scale_motion != ScaleMotion::Still
                     || !self.paint.pixel_snap.or_init().layer_steady(layer))
             {
-                if self.paint.keep.or_init().track_reasons {
-                    self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::MotionActive);
-                }
+                if k.track_reasons { self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::MotionActive); }
                 return None;
             }
             if (k.prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0 && !(self.paint.spatial.cur_outline_glide() && self.text.draws_outline_glides()) {
@@ -377,29 +375,26 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
                 let subpx = (pcold.rigid_gliding[0] && (ex - ex.round()).abs() >= 1.0 / 256.0)
                     || (pcold.rigid_gliding[1] && (ey - ey.round()).abs() >= 1.0 / 256.0);
                 if !self.text.draws_outline_glides() || !subpx || !shift::rigid_corr_shift_safe(pcold, pcold, pcold) {
-                    if self.paint.keep.or_init().track_reasons {
-                        self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::SubpixelShift);
-                    }
+                    if k.track_reasons { self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::SubpixelShift); }
                     return None;
                 }
             }
             if vp_changed && !shift::vp_change_unshifted_ok(self, i, o, pinh_clips, pcold) {
-                if self.paint.keep.or_init().track_reasons {
-                    self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::ClipChanged);
-                }
+                if k.track_reasons { self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::ClipChanged); }
                 return None;
             }
             None
-        } else if self.paint.keep.or_init().swapped_from_bank || self.paint.spatial.active_rigid_sid().is_some() {
-            if self.paint.keep.or_init().track_reasons {
-                let reason = if self.paint.keep.or_init().swapped_from_bank { PaintKeepMissReason::ParentDirty } else { self.classify_shift_plan_miss(o, pinh, pinh_clips, inh_base) }; self.paint.keep.or_insert().bump_pass_miss_reason(reason);
+        } else if k.swapped_from_bank || self.paint.spatial.active_rigid_sid().is_some() {
+            if k.track_reasons {
+                let reason = if k.swapped_from_bank { PaintKeepMissReason::ParentDirty } else { self.classify_shift_plan_miss(o, pinh, pinh_clips, inh_base) };
+                self.paint.keep.or_insert().bump_pass_miss_reason(reason);
             }
             return None;
         } else {
             match shift::plan(self, i, o, pinh, pinh_clips, pcold, inh, inh_base) {
                 Some(p) => Some(p),
                 None => {
-                    if self.paint.keep.or_init().track_reasons {
+                    if k.track_reasons {
                         let reason = self.classify_shift_plan_miss(o, pinh, pinh_clips, inh_base);
                         self.paint.keep.or_insert().bump_pass_miss_reason(reason);
                     }
@@ -408,60 +403,45 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             }
         };
         if r.capture_slot() != 0 {
-            if self.paint.keep.or_init().vp_changed()
-                && !self.paint.keep.or_init().prev_dot_cycles.is_empty()
-                && self.paint.keep.or_init().prev_dot_cycles.iter().any(|kd| kd.node >= o && kd.node < o + (end - i))
-            {
-                if self.paint.keep.or_init().track_reasons {
-                    self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::ClipChanged);
-                }
+            if k.vp_changed() && !k.prev_dot_cycles.is_empty() && k.prev_dot_cycles.iter().any(|kd| kd.node >= o && kd.node < o + (end - i)) {
+                if k.track_reasons { self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::ClipChanged); }
                 return None;
             }
-            let sr = self.paint.keep.or_init().prev_shift[o];
+            let sr = k.prev_shift[o];
             let shift_px = plan.map_or([0.0; 2], |p| [p.ddx_px, p.ddy_px]);
             if !self.retained_keep_can_copy(r, (i, o, end), ((sr.flags & shift::ANY_SEEN) != 0, sr.bounds, sr.cull, shift_px)) {
-                if self.paint.keep.or_init().track_reasons {
-                    self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::EffectOrLayer);
-                }
+                if k.track_reasons { self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::EffectOrLayer); }
                 return None;
             }
         }
-        let r_imgs = r.images(&self.paint.keep.or_init().prev_rec_extras);
-        let needs_images = r_imgs[1] > r_imgs[0] && plan.is_none_or(|p| p.mode == shift::ShiftMode::Visible);
-        let imgs = r_imgs[0] as usize..r_imgs[1] as usize;
-        #[cfg(debug_assertions)]
-        if !force_copy {
-            if needs_images && !self.paint.keep.or_init().prev_images[imgs].iter().all(|h| self.images.can_hold(h)) {
-                if self.paint.keep.or_init().track_reasons {
-                    self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::ImageOrMedia);
-                }
+        let r_imgs = r.images(&k.prev_rec_extras);
+        if r_imgs[1] > r_imgs[0] && plan.is_none_or(|p| p.mode == shift::ShiftMode::Visible) {
+            let imgs = &k.prev_images[r_imgs[0] as usize..r_imgs[1] as usize];
+            #[cfg(debug_assertions)]
+            let ok = if !force_copy { imgs.iter().all(|h| self.images.can_hold(h)) } else { self.images.hold_all(imgs) };
+            #[cfg(not(debug_assertions))]
+            let ok = self.images.hold_all(imgs);
+            if !ok {
+                if k.track_reasons { self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::ImageOrMedia); }
                 return None;
             }
+        }
+        let has_unboxed = (k.prev_shift[o].flags & shift::HAS_UNBOXED_SHAPE) != 0;
+        #[cfg(debug_assertions)]
+        if !force_copy {
             // Checked as one: what it holds paints as it does, inside it.
-            let (a, b) = self.paint.keep.or_init().verify_span;
-            if !(a..b).contains(&i) {
-                self.paint.keep.or_insert().verify[i] = o as u32;
-                self.paint.keep.or_insert().verify_shift[i] = plan;
-                let k = self.paint.keep.or_insert();
-                k.verify_span = (i, end);
+            let k = self.paint.keep.or_insert();
+            if !(k.verify_span.0..k.verify_span.1).contains(&i) {
+                (k.verify[i], k.verify_shift[i], k.verify_span) = (o as u32, plan, (i, end));
                 k.kept += end - i;
                 if plan.is_none() {
                     k.unshifted_kept += end - i;
-                    k.pass_unshifted_hits =
-                        k.pass_unshifted_hits.saturating_add((end - i) as u64);
+                    k.pass_unshifted_hits = k.pass_unshifted_hits.saturating_add((end - i) as u64);
                 }
             }
             return None;
         }
-        if needs_images && !self.images.hold_all(&self.paint.keep.or_init().prev_images[imgs]) {
-            if self.paint.keep.or_init().track_reasons {
-                self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::ImageOrMedia);
-            }
-            return None;
-        }
-        if (self.paint.keep.or_init().prev_shift[o].flags & shift::HAS_UNBOXED_SHAPE) != 0
-            && self.paint.has_open_retained_capture()
-        {
+        if has_unboxed && self.paint.has_open_retained_capture() {
             self.paint.fast.or_insert().retained_unshiftable_shape = true;
         }
         let copied_end = match plan {
@@ -669,25 +649,18 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             k.images.extend_from_slice(&k.prev_images[img_lo as usize..img_hi as usize]);
         }
         *glyph_count += total_glyphs;
-        let paint = &mut self.paint;
-        paint.drawn[i..end].copy_from_slice(&paint.keep.or_init().drawn[i..end]);
-        paint.copy_kept_drawn_scale(i, i, len);
-        paint.copy_kept_seen(i, i, len);
-        let need_sync_own_inh = copy_and_remap_siblings_inh(
-            &self.tree.nodes,
-            paint,
-            parent,
-            i,
-            end,
-            own_inh_lo,
-            own_inh_hi,
-        );
-        if has_sticky {
-            let k = self.paint.keep.or_insert();
-            self.scroll.sticky_frame.copy_range_from_cached(i, i, len, &k.sticky_frame, &mut k.sticky_remap);
+        {
+            let state::PaintState { drawn, drawn_scale, seen, spatial, keep, .. } = &mut self.paint;
+            copy_kept_node_meta(drawn, drawn_scale, seen, spatial, keep.or_insert(), (i, i, len));
         }
+        let need_sync_own_inh = copy_and_remap_siblings_inh(
+            &self.tree.nodes, &mut self.paint, parent, i, end, own_inh_lo, own_inh_hi,
+        );
         let state::PaintState { inh_scratch, keep, .. } = &mut self.paint;
         let k = keep.or_insert();
+        if has_sticky {
+            self.scroll.sticky_frame.copy_range_from_cached(i, i, len, &k.sticky_frame, &mut k.sticky_remap);
+        }
         k.shift[i..end].copy_from_slice(&k.prev_shift[i..end]);
         if need_sync_own_inh {
             sync_own_inh_range(&self.tree.nodes, inh_scratch, &mut k.shift, i, end);
@@ -741,26 +714,26 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         let len = end - i;
         let (r, bases) = self.begin_kept_copy(o);
         shift::copy_kept_visible(self, r, bases, glyph_count, None);
-        if (self.paint.keep.or_init().prev_shift[o].extra_flags & shift::HAS_TRUE_OUTLINE) != 0 {
-            for j in i..end {
-                if self.tree.node(j).text().is_some() {
-                    self.text.keep_outline_moving(self.tree.node(j).id.0);
+        {
+            let state::PaintState { drawn, drawn_scale, seen, spatial, keep, .. } = &mut self.paint;
+            let k = keep.or_insert();
+            if (k.prev_shift[o].extra_flags & shift::HAS_TRUE_OUTLINE) != 0 {
+                for j in i..end {
+                    if self.tree.node(j).text().is_some() {
+                        self.text.keep_outline_moving(self.tree.node(j).id.0);
+                    }
                 }
+                k.has_outlines = true;
             }
-            self.paint.keep.or_insert().has_outlines = true;
+            copy_kept_node_meta(drawn, drawn_scale, seen, spatial, k, (i, o, len));
         }
-        let paint = &mut self.paint;
-        paint.drawn[i..end].copy_from_slice(&paint.keep.or_init().drawn[o..o + len]);
-        paint.copy_kept_drawn_scale(i, o, len);
-        paint.copy_kept_seen(i, o, len);
-        let need_sync_own_inh = copy_and_remap_subtree_inh(&self.tree.nodes, paint, i, o, len);
-        if self.tree.has_sticky {
-            let k = self.paint.keep.or_insert();
-            self.scroll.sticky_frame.copy_range_from_cached(i, o, len, &k.sticky_frame, &mut k.sticky_remap);
-        }
+        let need_sync_own_inh = copy_and_remap_subtree_inh(&self.tree.nodes, &mut self.paint, i, o, len);
         // Records for the next paint, as if it had painted them here.
         let state::PaintState { inh_scratch, keep, .. } = &mut self.paint;
         let k = keep.or_insert();
+        if self.tree.has_sticky {
+            self.scroll.sticky_frame.copy_range_from_cached(i, o, len, &k.sticky_frame, &mut k.sticky_remap);
+        }
         k.shift[i..end].copy_from_slice(&k.prev_shift[o..o + len]);
         if need_sync_own_inh {
             sync_own_inh_range(&self.tree.nodes, inh_scratch, &mut k.shift, i, end);
@@ -885,6 +858,31 @@ fn try_extend_keep_sibling(
         rem &= rem - 1;
     }
     Some((r_next, sr_next, next_end, r_next_inst[1], cand))
+}
+
+#[inline(always)]
+fn copy_kept_node_meta(
+    drawn: &mut [[f32; 4]],
+    drawn_scale: &mut Vec<f32>,
+    seen: &mut state::BitVec,
+    spatial: &mut crate::runtime::paint::spatial::SpatialTree,
+    k: &mut PaintKeep,
+    (i, o, len): (usize, usize, usize),
+) {
+    if len == 0 { return; }
+    drawn[i..i + len].copy_from_slice(&k.drawn[o..o + len]);
+    spatial.copy_kept_node_sids(i, o, len);
+    if k.drawn_scale.is_empty() {
+        if !drawn_scale.is_empty() { drawn_scale[i..i + len].fill(1.0); }
+    } else {
+        let src = &k.drawn_scale[o..o + len];
+        if !drawn_scale.is_empty() || src.iter().any(|&v| v.to_bits() != 1.0_f32.to_bits()) {
+            if drawn_scale.is_empty() { drawn_scale.resize(drawn.len(), 1.0); }
+            drawn_scale[i..i + len].copy_from_slice(src);
+        }
+    }
+    seen.copy_range_from(i, &k.seen, o, len);
+    k.copy_scene_stamps(i, o, len);
 }
 
 #[inline(always)]

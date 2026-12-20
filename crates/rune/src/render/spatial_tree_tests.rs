@@ -928,3 +928,68 @@ fn drag_preview_and_carry_paint_ignore_stale_spatial_scope() {
     assert!(glyphs.iter().all(|q| q.spatial_id() == 0), "drag-preview glyphs leaked spatial_id: {:?}", glyphs.iter().map(|q| q.spatial_id()).collect::<Vec<_>>());
     rt.pointer_up(80.0, 60.0);
 }
+
+#[test]
+fn spatial_scroll_vp_resize_coalesces_siblings_and_parity() {
+    use rune_paint::Instance;
+    use rune_runtime::runtime::paint::spatial::{SpatialEntry, SpatialKind, SpatialTree};
+    use rune_runtime_paint::runtime::paint::keep::copy::{reset_sibling_bulk_copy_stats, sibling_bulk_copy_stats};
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let rows = col().key("list").w_full().children((0..40).map(|i| {
+            col().key(format!("r-{i}")).size(200.0, 40.0).shrink_by(0.0).fill(palette(i))
+                .child(el().key(format!("b-{i}")).size(120.0, 20.0).shrink_by(0.0).fill(palette(i + 2)))
+        }));
+        col().w_full().h_full().child(col().key("vp").w_full().h_full().scroll(ScrollSpec::default()).child(rows))
+    }
+    let mk = |en: bool| with_spatial_nodes_enabled(en, || new_rt(view, (480.0, 200.0), 1.0));
+    let (mut strict, mut copy, mut fresh, mut ref_off) = (mk(true), mk(true), mk(true), mk(false));
+    strict.set_paint_keep_strict(true);
+    copy.set_paint_keep_strict(true);
+    copy.set_paint_keep_copies(true);
+    for (step, w) in [640.0_f32, 480.0, 640.0].into_iter().enumerate() {
+        let (t, pw) = (f64::from(step as u32 + 2) / 60.0, w as u32);
+        let (calls, absorbed) = with_spatial_nodes_enabled(true, || {
+            strict.set_viewport((w, 200.0), 1.0); strict.frame(t);
+            reset_sibling_bulk_copy_stats();
+            copy.set_viewport((w, 200.0), 1.0); copy.frame(t);
+            let stats = sibling_bulk_copy_stats();
+            fresh.core_mut().paint.keep.or_insert().off_once = true;
+            fresh.set_viewport((w, 200.0), 1.0); fresh.frame(t);
+            stats
+        });
+        with_spatial_nodes_enabled(false, || { ref_off.set_viewport((w, 200.0), 1.0); ref_off.frame(t); });
+        assert_eq!(copy.spatial_nodes().len(), 2, "w={w}: scrollport stays on sid=1");
+        assert_eq!(copy.core().paint.spatial.entries[1].kind, SpatialKind::Scroll);
+        assert!(copy.core().paint.keep.or_init().vp_changed(), "w={w}: expected vp_changed");
+        assert!(calls > 0 && absorbed >= 20, "w={w}: expected coalescing, got ({calls}, {absorbed})");
+        assert_eq!((strict.paint_keep_mismatches(), copy.paint_keep_mismatches()), (0, 0), "w={w}");
+        assert_eq!(bytemuck::cast_slice::<Instance, u8>(&copy.core().instances), bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances), "w={w}: instances");
+        assert_eq!(copy.core().paint.seen, fresh.core().paint.seen, "w={w}: seen");
+        let px = render_cpu(&copy, pw, 200);
+        assert_eq!(max_channel_diff(&px, &render_cpu(&fresh, pw, 200)), 0, "w={w}: fresh px");
+        assert_eq!(max_channel_diff(&px, &render_cpu(&ref_off, pw, 200)), 0, "w={w}: non-spatial px");
+    }
+    let mut sp = SpatialTree::default();
+    sp.entries.extend([SpatialEntry::IDENTITY, SpatialEntry::IDENTITY]);
+    sp.active_stack.push((1, 1));
+    for (kind, leaf) in [(SpatialKind::Scroll, false), (SpatialKind::RigidTranslate, false), (SpatialKind::Sticky, true), (SpatialKind::LiveRect, true)] {
+        sp.entries[1].kind = kind;
+        assert_eq!(sp.current_is_leaf(), leaf, "{kind:?}");
+    }
+}
+
+#[test]
+fn copy_kept_node_sids_handles_full_partial_and_oob() {
+    use rune_runtime::runtime::paint::spatial::SpatialTree;
+    let mut sp = SpatialTree::default();
+    sp.copy_kept_node_sids(2, 0, 3); assert!(sp.cur_node_sid.is_empty());
+    sp.prev_had_spatial = true;
+    sp.prev_node_sid = vec![10, 20, 30, 40];
+    sp.copy_kept_node_sids(1, 0, 0); assert!(sp.cur_node_sid.is_empty());
+    sp.copy_kept_node_sids(1, 1, 3); assert_eq!(sp.cur_node_sid, vec![0, 20, 30, 40]);
+    sp.cur_node_sid = vec![9; 5];
+    sp.copy_kept_node_sids(1, 2, 4); assert_eq!(sp.cur_node_sid, vec![9, 30, 40, 0, 0]);
+    sp.cur_node_sid = vec![7; 4];
+    sp.copy_kept_node_sids(1, 4, 2); assert_eq!(sp.cur_node_sid, vec![7, 0, 0, 7]);
+    sp.copy_kept_node_sids(2, 99, 3); assert_eq!(sp.cur_node_sid, vec![7, 0, 0, 0, 0]);
+}
