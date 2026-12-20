@@ -349,7 +349,7 @@ const ASCII_WS_MASK: u128 = ascii_mask(b" \t\n\x0b\x0c\r");
 
 #[inline(always)] const fn has_ascii(mask: u128, b: u8) -> bool { b < 128 && (mask & (1u128 << b)) != 0 }
 #[inline(always)] const fn is_ascii_ws(b: u8) -> bool { has_ascii(ASCII_WS_MASK, b) }
-#[inline(always)] const fn is_ascii_sep(b: u8, split_ps: bool) -> bool { is_ascii_ws(b) || (split_ps && (0x1c..=0x1e).contains(&b)) }
+#[inline(always)] const fn is_ascii_sep(b: u8, split_ps: bool) -> bool { is_ascii_ws(b) || (split_ps && matches!(b, 0x1c..=0x1e)) }
 #[inline(always)] fn is_isolated_style(st: Style) -> bool { matches!(st, Style::Code | Style::CodePad | Style::Math) }
 #[inline(always)] fn is_isolate_control(c: char) -> bool { matches!(c, '\u{2066}'..='\u{2069}') }
 
