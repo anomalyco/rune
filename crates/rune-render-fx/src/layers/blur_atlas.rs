@@ -464,7 +464,12 @@ fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
 pub(super) struct BlurAtlasScratch {
     pub(super) eligible: Vec<bool>,
     pub(super) rects: Vec<[i32; 4]>,
-    pub(super) by_depth: Vec<Vec<(usize, [i32; 4])>>,
+    pub(super) plan_flags: Vec<u8>,
+    pub(super) depths: Vec<u32>,
+    pub(super) depth_offsets: Vec<usize>,
+    pub(super) depth_items: Vec<(usize, [i32; 4])>,
+    #[cfg(feature = "media")]
+    pub(super) media_before: Vec<u32>,
     pub(super) pack_inputs: Vec<PackInput>,
     pub(super) pack_sort: Vec<PackInput>,
     pub(super) pack_keep: Vec<PackInput>,
@@ -504,7 +509,10 @@ impl BlurAtlasScratch {
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        let by_depth_inner: usize = self.by_depth.iter().map(vec_cap_bytes).sum();
+        #[cfg(feature = "media")]
+        let media_before = vec_cap_bytes(&self.media_before);
+        #[cfg(not(feature = "media"))]
+        let media_before = 0;
         let pages_inner: usize = self
             .plan_pages_pool
             .iter()
@@ -518,7 +526,9 @@ impl BlurAtlasScratch {
             .sum();
         [
             vec_cap_bytes(&self.eligible), vec_cap_bytes(&self.rects),
-            vec_cap_bytes(&self.by_depth), by_depth_inner,
+            vec_cap_bytes(&self.plan_flags), vec_cap_bytes(&self.depths),
+            vec_cap_bytes(&self.depth_offsets), vec_cap_bytes(&self.depth_items),
+            media_before,
             vec_cap_bytes(&self.pack_inputs), vec_cap_bytes(&self.pack_sort),
             vec_cap_bytes(&self.pack_keep), vec_cap_bytes(&self.pack_tiles),
             vec_cap_bytes(&self.depth0_page_indices), vec_cap_bytes(&self.flat_matched),
