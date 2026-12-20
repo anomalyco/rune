@@ -164,6 +164,12 @@ pub(crate) fn take_pick(rt: &mut RuntimeCore) -> PickStep {
     PickStep::Start(build_request(id, kind, multiple, &options))
 }
 
+fn sanitize_photo_uri(raw: &str) -> Option<String> {
+    let clean = sanitize_shared_uri(raw)?;
+    let authority = clean.get(10..)?.split(['/', '?', '#']).next().unwrap_or("");
+    (!authority.is_empty()).then_some(clean)
+}
+
 /// Delivers a picker outcome back to `rt`, wrapping each picked URI in a [`FileHandle`] backed by
 /// `make_provider`. Ignores stale answers whose `id` does not match the currently pending dialog.
 pub(crate) fn deliver_pick<P: FileHandleProvider + 'static>(
@@ -192,7 +198,7 @@ pub(crate) fn deliver_pick<P: FileHandleProvider + 'static>(
                     break;
                 }
                 let uri = if is_photo {
-                    let Some(clean) = sanitize_shared_uri(&doc.uri) else {
+                    let Some(clean) = sanitize_photo_uri(&doc.uri) else {
                         continue;
                     };
                     if !seen_uris.insert(clean.clone()) {

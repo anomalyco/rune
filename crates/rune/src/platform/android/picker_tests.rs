@@ -519,7 +519,7 @@ fn pick_photos_delivers_ordered_read_only_handles_with_metadata_and_clamping() {
     {
         let mut docs = store.docs.lock().unwrap();
         docs.insert("content://media/picker/3".into(), b"third".to_vec());
-        docs.insert("content://media/picker/1".into(), b"first".to_vec());
+        docs.insert("content://media/picker/1?foo=bar".into(), b"first".to_vec());
         docs.insert("content://media/picker/2".into(), b"second".to_vec());
     }
     let mut rt = make_rt();
@@ -536,9 +536,11 @@ fn pick_photos_delivers_ordered_read_only_handles_with_metadata_and_clamping() {
         PickAnswer::Picked(vec![
             PickedDocument { uri: "file:///data/local/tmp/secret.jpg".into(), name: "secret.jpg".into(), ..Default::default() },
             PickedDocument { uri: "content:///missing-authority".into(), name: "bad.png".into(), ..Default::default() },
+            PickedDocument { uri: "content://?query".into(), name: "q.png".into(), ..Default::default() },
+            PickedDocument { uri: "content://#fragment".into(), name: "f.png".into(), ..Default::default() },
             PickedDocument { uri: "content://media/picker/3".into(), name: "clip.mp4".into(), mime: "video/mp4".into(), size: Some(5) },
             PickedDocument { uri: "content://media/picker/3".into(), name: "dup.mp4".into(), mime: "video/mp4".into(), size: Some(5) },
-            PickedDocument { uri: "content://media/picker/1".into(), name: "IMG_001.HEIC".into(), mime: String::new(), size: Some(5) },
+            PickedDocument { uri: "content://media/picker/1?foo=bar".into(), name: "IMG_001.HEIC".into(), mime: String::new(), size: Some(5) },
             PickedDocument { uri: "content://media/picker/2".into(), name: "extra.png".into(), mime: "image/png".into(), size: Some(6) },
         ]),
         mem_provider(&store),

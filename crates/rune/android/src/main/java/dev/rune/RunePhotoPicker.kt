@@ -120,7 +120,12 @@ internal object RunePhotoPicker {
         val limit = sanitizePhotoSelectionLimit(selectionLimit)
         val began = synchronized(lock) { tracker.tryBegin(requestId, view, limit) }
         if (!began) {
-            deliverOnMain(view, requestId, PhotoPickOutcome.Error("a file or photo picker is already open"))
+            runOnMain {
+                view.dispatchPhotoPickResult(
+                    requestId,
+                    PhotoPickOutcome.Error("a file or photo picker is already open"),
+                )
+            }
             return
         }
         try {
@@ -146,21 +151,24 @@ internal object RunePhotoPicker {
         return true
     }
 
-    /** Completes [requestId] from a host launcher or direct embedder delivery helper. */
+    /**
+     * Completes [requestId] from a host launcher or direct embedder delivery helper.
+     *
+     * Runs session completion and dispatch together on the main looper so a configuration-change
+     * detach cannot interleave between removing the tracked entry and delivering to [RuneView].
+     */
     fun complete(view: RuneView, requestId: Long, outcome: PhotoPickOutcome) {
-        val limit = synchronized(lock) { tracker.selectionLimit(requestId) }
-        val normalized = when (outcome) {
-            is PhotoPickOutcome.Picked -> {
-                val uris = normalizePickedPhotoUris(outcome.uris, limit ?: 0)
-                if (uris.isEmpty()) PhotoPickOutcome.Cancelled else PhotoPickOutcome.Picked(uris)
+        runOnMain {
+            val delivery = synchronized(lock) {
+                val limit = tracker.selectionLimit(requestId)
+                val normalized = normalizeOutcome(outcome, limit ?: 0)
+                if (tracker.hasPending(requestId)) {
+                    tracker.finish(requestId, normalized)
+                } else {
+                    PhotoPickDelivery(requestId, view, normalized)
+                }
             }
-            else -> outcome
-        }
-        val hasSession = synchronized(lock) { tracker.hasPending(requestId) }
-        if (hasSession) {
-            finishAndDeliver(requestId, normalized)
-        } else {
-            deliverOnMain(view, requestId, normalized)
+            delivery?.let { d -> d.view.dispatchPhotoPickResult(d.requestId, d.outcome) }
         }
     }
 
@@ -180,7 +188,8 @@ internal object RunePhotoPicker {
             is PhotoPickRebindResult.Done -> false
             is PhotoPickRebindResult.Active -> true
             is PhotoPickRebindResult.Flush -> {
-                deliverOnMain(result.delivery.view, result.delivery.requestId, result.delivery.outcome)
+                val d = result.delivery
+                runOnMain { d.view.dispatchPhotoPickResult(d.requestId, d.outcome) }
                 true
             }
         }
@@ -188,9 +197,11 @@ internal object RunePhotoPicker {
 
     /** Cancels and delivers [PhotoPickOutcome.Cancelled] for every session bound to [view]. */
     fun cancelForView(view: RuneView) {
-        val deliveries = synchronized(lock) { tracker.cancelForView(view) }
-        for (d in deliveries) {
-            deliverOnMain(d.view, d.requestId, d.outcome)
+        runOnMain {
+            val deliveries = synchronized(lock) { tracker.cancelForView(view) }
+            for (d in deliveries) {
+                d.view.dispatchPhotoPickResult(d.requestId, d.outcome)
+            }
         }
     }
 
@@ -201,20 +212,30 @@ internal object RunePhotoPicker {
         }
     }
 
-    private fun finishAndDeliver(requestId: Long, outcome: PhotoPickOutcome) {
-        val delivery = synchronized(lock) {
-            if (!tracker.hasPending(requestId)) null else tracker.finish(requestId, outcome)
+    private fun normalizeOutcome(outcome: PhotoPickOutcome, limit: Int): PhotoPickOutcome {
+        return when (outcome) {
+            is PhotoPickOutcome.Picked -> {
+                val uris = normalizePickedPhotoUris(outcome.uris, limit)
+                if (uris.isEmpty()) PhotoPickOutcome.Cancelled else PhotoPickOutcome.Picked(uris)
+            }
+            else -> outcome
         }
-        delivery?.let { d -> deliverOnMain(d.view, d.requestId, d.outcome) }
     }
 
-    private fun deliverOnMain(view: RuneView, requestId: Long, outcome: PhotoPickOutcome) {
-        if (Looper.myLooper() === Looper.getMainLooper()) {
-            view.dispatchPhotoPickResult(requestId, outcome)
-        } else {
-            mainHandler.post {
-                view.dispatchPhotoPickResult(requestId, outcome)
+    private fun finishAndDeliver(requestId: Long, outcome: PhotoPickOutcome) {
+        runOnMain {
+            val delivery = synchronized(lock) {
+                if (!tracker.hasPending(requestId)) null else tracker.finish(requestId, outcome)
             }
+            delivery?.let { d -> d.view.dispatchPhotoPickResult(d.requestId, d.outcome) }
+        }
+    }
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() === Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post { block() }
         }
     }
 }

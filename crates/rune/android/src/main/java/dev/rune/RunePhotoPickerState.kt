@@ -58,7 +58,7 @@ internal fun sanitizePhotoSelectionLimit(selectionLimit: Int): Int {
  * `n` (`Some(n)`). Negative values are sanitized to `1`.
  *
  * On `ACTION_PICK_IMAGES`, AOSP `PhotoPickerActivity` rejects `EXTRA_PICK_IMAGES_MAX <= 1`,
- * `EXTRA_ALLOW_MULTIPLE`, and `setType("*/*")` / `EXTRA_MIME_TYPES`, so single-select omits
+ * `EXTRA_ALLOW_MULTIPLE`, and wildcard MIME type / `EXTRA_MIME_TYPES`, so single-select omits
  * `pickImagesMax` and mixed image+video selection leaves `mimeType` as `null`.
  */
 internal fun planPhotoPickIntent(

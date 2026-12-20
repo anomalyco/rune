@@ -100,12 +100,13 @@ private fun testOpenDocumentFallbackRules() {
 
 private fun testUriValidationAndNormalization() {
     assertTrue(isValidContentUri("content://media/picker/0/1")) { "standard content URI" }
+    assertTrue(isValidContentUri("content://media/picker/1?foo=bar")) { "content URI with query" }
     assertTrue(isValidContentUri("CONTENT://com.example.provider/a")) { "uppercase scheme" }
     assertTrue(!isValidContentUri("")) { "empty" }
     assertTrue(!isValidContentUri("content://")) { "missing authority" }
     assertTrue(!isValidContentUri("content:///no-auth")) { "empty authority slash" }
     assertTrue(!isValidContentUri("content://?query")) { "empty authority query" }
-    assertTrue(!isValidContentUri("content://#frag")) { "empty authority frag" }
+    assertTrue(!isValidContentUri("content://#fragment")) { "empty authority fragment" }
     assertTrue(!isValidContentUri("file:///etc/passwd")) { "file scheme rejected" }
     assertTrue(!isValidContentUri("https://example.com/a.png")) { "https scheme rejected" }
     assertTrue(!isValidContentUri("content://media/a b")) { "whitespace rejected" }
