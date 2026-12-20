@@ -188,7 +188,7 @@ impl super::MemoCache {
 
     /// Seeds `seen` with every shared `Rc` address already accounted inside this `MemoCache`'s
     /// entries (`entries` and `digest_entries`, both live and cold) — keys, `Handlers`,
-    /// `HandlersRare`, captured handler closures, `VisualCold` / `VisualRare`, `TextSpec`
+    /// `HandlersRare`, captured handler closures, `VisualCold` / `VisualRare` / `VisualRareExtra`, `TextSpec`
     /// (including `TextCold` / `TextRare` / `TextExtra` / `copy_prefix`), and `ElCold::focus`.
     ///
     /// Used by `TreeState::retained_bytes` and `ParkedSubtrees` snapshots so `Rc` boxes shared
@@ -243,8 +243,10 @@ fn seed_entry_rc_addrs(e: &super::Entry, seen: &mut rune_core::HashSet<usize>) {
             && let Some(vc) = ex.cold.get()
             && seen.insert(std::ptr::from_ref(vc).addr())
             && let Some(vr) = vc.rare.get()
+            && seen.insert(std::ptr::from_ref(vr).addr())
+            && let Some(vre) = vr.extra.get()
         {
-            seen.insert(std::ptr::from_ref(vr).addr());
+            seen.insert(std::ptr::from_ref(vre).addr());
         }
         if let Some(spec) = el.text.as_deref()
             && seen.insert(std::ptr::from_ref(spec).addr())

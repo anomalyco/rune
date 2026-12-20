@@ -1,10 +1,11 @@
-//! Semantic comparison and first-differing field details for [`VisualCold`] and [`VisualRare`].
+//! Semantic comparison and first-differing field details for [`VisualCold`], [`VisualRare`], and
+//! [`VisualRareExtra`].
 
 use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::cold::Cold;
-use crate::el::{VisualCold, VisualRare};
+use crate::el::{VisualCold, VisualRare, VisualRareExtra};
 
 use super::{field_opt_changed, field_opt_dbg, field_opt_dbg_redacted, opt_rc_eq};
 
@@ -73,18 +74,68 @@ pub(super) fn diff_visual_cold(
 
 fn diff_visual_rare(a: &VisualRare, b: &VisualRare, is_secure: bool) -> Option<String> {
     let VisualRare {
+        extra,
+        shadows,
+        hover_motion,
+        press_motion,
+        offset_motion,
+        radial,
+        border_sides,
+        group_color,
+        origin,
+        offset,
+        layer_opacity,
+        icon_turn,
+        alpha_cast,
+        motion_intent,
+        paint_order,
+        hover_motion_default,
+        border_layout,
+        shadow_outside,
+        hover_pointer_only,
+        no_offset_snap,
+        instant_motion,
+    } = b;
+    cmp_opt_eq!(a.border_sides, border_sides, "border_sides");
+    cmp_eq!(a.border_layout, border_layout, "border_layout");
+    cmp_eq!(a.shadows, shadows, "shadows");
+    cmp_eq!(a.alpha_cast, alpha_cast, "alpha_cast");
+    cmp_eq!(a.shadow_outside, shadow_outside, "shadow_outside");
+    cmp_opt_box!(a.radial, radial, "radial");
+    cmp_opt_rc_eq!(a.hover_motion, hover_motion, "hover_motion");
+    cmp_eq!(a.hover_motion_default, hover_motion_default, "hover_motion_default");
+    cmp_opt_rc_eq!(a.press_motion, press_motion, "press_motion");
+    cmp_opt_eq!(a.group_color, group_color, "group_color");
+    cmp_eq!(a.hover_pointer_only, hover_pointer_only, "hover_pointer_only");
+    cmp_opt_box!(a.offset_motion, offset_motion, "offset_motion");
+    cmp_opt_eq!(a.origin, origin, "origin");
+    cmp_eq!(a.motion_intent, motion_intent, "motion_intent");
+    cmp_eq!(a.instant_motion, instant_motion, "instant_motion");
+    cmp_eq!(a.no_offset_snap, no_offset_snap, "no_offset_snap");
+    cmp_eq!(a.offset, offset, "offset");
+    cmp_f32!(a.layer_opacity, layer_opacity, "layer_opacity");
+    cmp_f32!(a.icon_turn, icon_turn, "icon_turn");
+    cmp_eq!(a.paint_order, paint_order, "paint_order");
+    if Cold::ptr_eq(&a.extra, extra) {
+        None
+    } else {
+        diff_visual_rare_extra(&a.extra, extra, is_secure)
+    }
+}
+
+fn diff_visual_rare_extra(
+    a: &VisualRareExtra,
+    b: &VisualRareExtra,
+    is_secure: bool,
+) -> Option<String> {
+    let VisualRareExtra {
         #[cfg(feature = "media")]
         surface,
         surface_place,
         border_bottom,
         border_linear,
-        border_sides,
-        border_layout,
         border_dash,
         border_dash_phase,
-        shadows,
-        alpha_cast,
-        shadow_outside,
         blur_motion,
         clip_corners,
         cutouts,
@@ -92,7 +143,6 @@ fn diff_visual_rare(a: &VisualRare, b: &VisualRare, is_secure: bool) -> Option<S
         icon_anim_rate,
         icon_playback,
         gradient,
-        radial,
         outline,
         shape,
         shape_builder,
@@ -111,22 +161,14 @@ fn diff_visual_rare(a: &VisualRare, b: &VisualRare, is_secure: bool) -> Option<S
         shader,
         backdrop_blur,
         backdrop_color_matrix,
-        hover_motion,
-        hover_motion_default,
         hover_within,
-        press_motion,
-        group_color,
         group_fill,
         group_border,
         hover_share,
-        hover_pointer_only,
         group_focus,
         group_motion,
-        icon_turn,
         cache_key,
-        offset_motion,
         scale_motion,
-        origin,
         rotate_motion,
         rotate_y_motion,
         rotate_x_motion,
@@ -135,8 +177,6 @@ fn diff_visual_rare(a: &VisualRare, b: &VisualRare, is_secure: bool) -> Option<S
         child_exit_opacity_motion,
         enter_delay,
         exit_delay,
-        motion_intent,
-        instant_motion,
         flight_fit,
         flight_in_place,
         launch_fill,
@@ -165,11 +205,8 @@ fn diff_visual_rare(a: &VisualRare, b: &VisualRare, is_secure: bool) -> Option<S
         reflow_turn,
         glide_wrap,
         hairline,
-        no_offset_snap,
         growth_card,
-        offset,
         paint_alpha,
-        layer_opacity,
         blur,
         rotate,
         rotate_y,
@@ -181,7 +218,6 @@ fn diff_visual_rare(a: &VisualRare, b: &VisualRare, is_secure: bool) -> Option<S
         mask,
         motion_blur,
         mark,
-        paint_order,
         screen_units,
         screen_box,
         no_occlude,
@@ -200,13 +236,8 @@ fn diff_visual_rare(a: &VisualRare, b: &VisualRare, is_secure: bool) -> Option<S
     cmp_eq!(a.surface_place, surface_place, "surface_place");
     cmp_opt_eq!(a.border_bottom, border_bottom, "border_bottom");
     cmp_opt_box!(a.border_linear, border_linear, "border_linear");
-    cmp_opt_eq!(a.border_sides, border_sides, "border_sides");
-    cmp_eq!(a.border_layout, border_layout, "border_layout");
     cmp_opt_eq!(a.border_dash, border_dash, "border_dash");
     cmp_f32!(a.border_dash_phase, border_dash_phase, "border_dash_phase");
-    cmp_eq!(a.shadows, shadows, "shadows");
-    cmp_eq!(a.alpha_cast, alpha_cast, "alpha_cast");
-    cmp_eq!(a.shadow_outside, shadow_outside, "shadow_outside");
     cmp_opt_box!(a.blur_motion, blur_motion, "blur_motion");
     cmp_opt_eq!(a.clip_corners, clip_corners, "clip_corners");
     cmp_eq!(a.cutouts, cutouts, "cutouts");
@@ -214,7 +245,6 @@ fn diff_visual_rare(a: &VisualRare, b: &VisualRare, is_secure: bool) -> Option<S
     cmp_eq!(a.icon_anim_rate, icon_anim_rate, "icon_anim_rate");
     cmp_eq!(a.icon_playback, icon_playback, "icon_playback");
     cmp_opt_box!(a.gradient, gradient, "gradient");
-    cmp_opt_box!(a.radial, radial, "radial");
     cmp_opt_eq!(a.outline, outline, "outline");
     if a.shape != *shape {
         return Some(field_opt_changed("shape", a.shape.is_some(), shape.is_some()));
@@ -260,22 +290,14 @@ fn diff_visual_rare(a: &VisualRare, b: &VisualRare, is_secure: bool) -> Option<S
     }
     cmp_f32!(a.backdrop_blur, backdrop_blur, "backdrop_blur");
     cmp_opt_box!(a.backdrop_color_matrix, backdrop_color_matrix, "backdrop_color_matrix");
-    cmp_opt_rc_eq!(a.hover_motion, hover_motion, "hover_motion");
-    cmp_eq!(a.hover_motion_default, hover_motion_default, "hover_motion_default");
     cmp_opt_rc_eq!(a.hover_within, hover_within, "hover_within");
-    cmp_opt_rc_eq!(a.press_motion, press_motion, "press_motion");
-    cmp_opt_eq!(a.group_color, group_color, "group_color");
     cmp_opt_eq!(a.group_fill, group_fill, "group_fill");
     cmp_opt_eq!(a.group_border, group_border, "group_border");
     cmp_opt_str!(a.hover_share, hover_share, "hover_share", is_secure);
-    cmp_eq!(a.hover_pointer_only, hover_pointer_only, "hover_pointer_only");
     cmp_opt_str!(a.group_focus, group_focus, "group_focus", is_secure);
     cmp_opt_rc_eq!(a.group_motion, group_motion, "group_motion");
-    cmp_f32!(a.icon_turn, icon_turn, "icon_turn");
     cmp_opt_eq!(a.cache_key, cache_key, "cache_key", is_secure);
-    cmp_opt_box!(a.offset_motion, offset_motion, "offset_motion");
     cmp_opt_box!(a.scale_motion, scale_motion, "scale_motion");
-    cmp_opt_eq!(a.origin, origin, "origin");
     cmp_opt_box!(a.rotate_motion, rotate_motion, "rotate_motion");
     cmp_opt_box!(a.rotate_y_motion, rotate_y_motion, "rotate_y_motion");
     cmp_opt_box!(a.rotate_x_motion, rotate_x_motion, "rotate_x_motion");
@@ -288,8 +310,6 @@ fn diff_visual_rare(a: &VisualRare, b: &VisualRare, is_secure: bool) -> Option<S
     );
     cmp_f32!(a.enter_delay, enter_delay, "enter_delay");
     cmp_f32!(a.exit_delay, exit_delay, "exit_delay");
-    cmp_eq!(a.motion_intent, motion_intent, "motion_intent");
-    cmp_eq!(a.instant_motion, instant_motion, "instant_motion");
     cmp_eq!(a.flight_fit, flight_fit, "flight_fit");
     cmp_eq!(a.flight_in_place, flight_in_place, "flight_in_place");
     cmp_opt_eq!(a.launch_fill, launch_fill, "launch_fill");
@@ -318,11 +338,8 @@ fn diff_visual_rare(a: &VisualRare, b: &VisualRare, is_secure: bool) -> Option<S
     cmp_opt_box!(a.reflow_turn, reflow_turn, "reflow_turn");
     cmp_eq!(a.glide_wrap, glide_wrap, "glide_wrap");
     cmp_eq!(a.hairline, hairline, "hairline");
-    cmp_eq!(a.no_offset_snap, no_offset_snap, "no_offset_snap");
     cmp_opt_eq!(a.growth_card, growth_card, "growth_card");
-    cmp_eq!(a.offset, offset, "offset");
     cmp_f32!(a.paint_alpha, paint_alpha, "paint_alpha");
-    cmp_f32!(a.layer_opacity, layer_opacity, "layer_opacity");
     cmp_f32!(a.blur, blur, "blur");
     cmp_f32!(a.rotate, rotate, "rotate");
     cmp_f32!(a.rotate_y, rotate_y, "rotate_y");
@@ -334,7 +351,6 @@ fn diff_visual_rare(a: &VisualRare, b: &VisualRare, is_secure: bool) -> Option<S
     cmp_opt_box!(a.mask, mask, "mask");
     cmp_opt_box!(a.motion_blur, motion_blur, "motion_blur");
     cmp_eq!(a.mark, mark, "mark");
-    cmp_eq!(a.paint_order, paint_order, "paint_order");
     cmp_eq!(a.screen_units, screen_units, "screen_units");
     cmp_eq!(a.screen_box, screen_box, "screen_box");
     cmp_eq!(a.no_occlude, no_occlude, "no_occlude");
