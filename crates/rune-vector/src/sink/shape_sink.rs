@@ -1,7 +1,10 @@
 //! [`VectorSink`] lowering for [`ShapeSink`]: evaluated vector primitives become GPU
 //! [`Shape`](rune_shape::Shape) ops.
 
-use super::{ALPHA_EPS, ResolvedPaint, ShapeSink, VectorMatteMode, VectorSink, clamp_alpha};
+use super::{
+    ALPHA_EPS, ResolvedPaint, ShapeSink, VectorMatteMode, VectorSink, clamp_alpha,
+    clip_polyline_into, transform_points,
+};
 use rune_core::color::Color;
 use rune_shape::{
     Area, FillRule, LineCap, LineJoin, Op, Path, StrokeStyle, StyledStrokeOp, rounded_rect_points,
@@ -65,23 +68,17 @@ impl VectorSink for ShapeSink<'_> {
         if paint.is_invisible() {
             return;
         }
-        let identity = world_transform.is_identity();
+        let transform = (!world_transform.is_identity()).then_some(world_transform);
         let clipped = self.has_active_clip();
         let contours: Vec<Vec<[f32; 2]>> = path
             .subpaths
             .iter()
             .filter(|sub| sub.points.len() >= 3)
             .filter_map(|sub| {
-                let pts = if identity {
-                    sub.points.clone()
-                } else {
-                    sub.points.iter().map(|&p| world_transform.transform_point(p)).collect()
-                };
                 if clipped {
-                    let c = self.clip_polygon(pts);
-                    (c.len() >= 3).then_some(c)
+                    self.clip_polygon(&sub.points, transform)
                 } else {
-                    Some(pts)
+                    Some(transform_points(&sub.points, transform))
                 }
             })
             .collect();
@@ -113,20 +110,12 @@ impl VectorSink for ShapeSink<'_> {
             return;
         }
         if self.has_active_clip() {
-            let identity = world_transform.is_identity();
+            let transform = (!world_transform.is_identity()).then_some(world_transform);
             let contours: Vec<Vec<[f32; 2]>> = area
                 .contours()
                 .iter()
                 .filter(|c| c.len() >= 3)
-                .filter_map(|c| {
-                    let pts = if identity {
-                        c.clone()
-                    } else {
-                        c.iter().map(|&p| world_transform.transform_point(p)).collect()
-                    };
-                    let clipped = self.clip_polygon(pts);
-                    (clipped.len() >= 3).then_some(clipped)
-                })
+                .filter_map(|c| self.clip_polygon(c, transform))
                 .collect();
             self.emit_contours(contours, area.rule(), anti_alias, paint, world_transform);
             return;
@@ -214,14 +203,14 @@ impl VectorSink for ShapeSink<'_> {
         if pts.len() < 3 {
             return;
         }
-        let mut points: Vec<[f32; 2]> =
-            pts.into_iter().map(|p| world_transform.transform_point(p)).collect();
-        if self.has_active_clip() {
-            points = self.clip_polygon(points);
-            if points.len() < 3 {
+        let points: Vec<[f32; 2]> = if self.has_active_clip() {
+            let Some(clipped) = self.clip_polygon(&pts, Some(world_transform)) else {
                 return;
-            }
-        }
+            };
+            clipped
+        } else {
+            pts.into_iter().map(|p| world_transform.transform_point(p)).collect()
+        };
         match paint {
             ResolvedPaint::Solid(color) => {
                 self.out.ops.push(Op::Fill { points, color, anti_alias });
@@ -263,30 +252,33 @@ impl VectorSink for ShapeSink<'_> {
             return;
         }
         let eff_color = Color { a: eff_alpha, ..color };
-        let identity = world_transform.is_identity();
+        let transform = (!world_transform.is_identity()).then_some(world_transform);
         let clipped = self.has_active_clip();
         for sub in &path.subpaths {
             if sub.points.len() < 2 {
                 continue;
             }
-            let points: Vec<[f32; 2]> = if identity {
-                sub.points.clone()
-            } else {
-                sub.points.iter().map(|&p| world_transform.transform_point(p)).collect()
-            };
             if clipped {
-                for piece in self.clip_polyline(&points, sub.closed) {
-                    self.out.ops.push(Op::Stroke {
-                        points: piece,
-                        closed: false,
-                        width: eff_width,
-                        cap,
-                        color: eff_color,
-                    });
-                }
+                let out_ops = &mut self.out.ops;
+                clip_polyline_into(
+                    &self.clips,
+                    &sub.points,
+                    sub.closed,
+                    transform,
+                    &mut self.run_scratch,
+                    |run| {
+                        out_ops.push(Op::Stroke {
+                            points: run.to_vec(),
+                            closed: false,
+                            width: eff_width,
+                            cap,
+                            color: eff_color,
+                        });
+                    },
+                );
             } else {
                 self.out.ops.push(Op::Stroke {
-                    points,
+                    points: transform_points(&sub.points, transform),
                     closed: sub.closed,
                     width: eff_width,
                     cap,
@@ -340,30 +332,33 @@ impl VectorSink for ShapeSink<'_> {
                 .with_dash_array(scaled_dashes)
                 .with_dash_offset(style.dash_offset() * scale);
         }
-        let identity = world_transform.is_identity();
+        let transform = (!world_transform.is_identity()).then_some(world_transform);
         let clipped = self.has_active_clip();
         for sub in &path.subpaths {
             if sub.points.len() < 2 {
                 continue;
             }
-            let points: Vec<[f32; 2]> = if identity {
-                sub.points.clone()
-            } else {
-                sub.points.iter().map(|&p| world_transform.transform_point(p)).collect()
-            };
             if clipped {
-                for piece in self.clip_polyline(&points, sub.closed) {
-                    self.out.ops.push(Op::StrokeStyled(Box::new(StyledStrokeOp {
-                        points: piece,
-                        closed: false,
-                        width: eff_width,
-                        style: scaled_style.clone(),
-                        color: eff_color,
-                    })));
-                }
+                let out_ops = &mut self.out.ops;
+                clip_polyline_into(
+                    &self.clips,
+                    &sub.points,
+                    sub.closed,
+                    transform,
+                    &mut self.run_scratch,
+                    |run| {
+                        out_ops.push(Op::StrokeStyled(Box::new(StyledStrokeOp {
+                            points: run.to_vec(),
+                            closed: false,
+                            width: eff_width,
+                            style: scaled_style.clone(),
+                            color: eff_color,
+                        })));
+                    },
+                );
             } else {
                 self.out.ops.push(Op::StrokeStyled(Box::new(StyledStrokeOp {
-                    points,
+                    points: transform_points(&sub.points, transform),
                     closed: sub.closed,
                     width: eff_width,
                     style: scaled_style.clone(),
