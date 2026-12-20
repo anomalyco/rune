@@ -374,7 +374,7 @@ impl FixedWrapCfg {
         let mut full_width = 0.0f32;
         let mut lines = 0u32;
         let (w_lo, w_hi) =
-            self.for_each_visual_line_inner::<true>(ascii, bytes, has_tab, pairs, &mut |vl| {
+            self.for_each_visual_line_inner(ascii, bytes, has_tab, pairs, true, &mut |vl| {
                 width = width.max(vl.advance - vl.hanging);
                 full_width = full_width.max(vl.advance);
                 lines = lines.saturating_add(1);
@@ -397,7 +397,7 @@ impl FixedWrapCfg {
         mut f: impl FnMut(FixedVisualLine) -> ControlFlow<R>,
     ) -> ControlFlow<R> {
         let mut out = None;
-        self.for_each_visual_line_inner::<false>(ascii, bytes, has_tab, pairs, &mut |vl| {
+        self.for_each_visual_line_inner(ascii, bytes, has_tab, pairs, false, &mut |vl| {
             match f(vl) {
                 ControlFlow::Continue(()) => true,
                 ControlFlow::Break(r) => {
@@ -413,12 +413,13 @@ impl FixedWrapCfg {
     }
 
     #[inline(never)]
-    fn for_each_visual_line_inner<const TRACK_BOUNDS: bool>(
+    fn for_each_visual_line_inner(
         self,
         ascii: &AsciiLine,
         bytes: &[u8],
         has_tab: bool,
         pairs: Option<&AsciiPairCache>,
+        track_bounds: bool,
         f: &mut dyn FnMut(FixedVisualLine) -> bool,
     ) -> (f32, f32) {
         if bytes.is_empty() {
@@ -437,7 +438,7 @@ impl FixedWrapCfg {
             return (f32::INFINITY, 0.0);
         }
         let avail = self.max_width;
-        if !TRACK_BOUNDS && !self.proportional && !has_tab && bytes.len() as f32 * ascii.widest <= avail {
+        if !track_bounds && !self.proportional && !has_tab && bytes.len() as f32 * ascii.widest <= avail {
             let mut adv = 0.0f32;
             for &b in bytes {
                 adv += ascii.advance[(b - 0x20) as usize];
@@ -495,7 +496,7 @@ impl FixedWrapCfg {
         };
         let mut w_lo = 0.0_f32;
         let mut w_hi = f32::INFINITY;
-        let mut valid = TRACK_BOUNDS && ascii.all_positive && avail.is_finite() && avail > 0.0;
+        let mut valid = track_bounds && ascii.all_positive && avail.is_finite() && avail > 0.0;
         let mut has_break_opp = false;
         let mut cur_fit_req = 0.0_f32;
         let mut soft_break: Option<BreakPoint> = None;
@@ -514,12 +515,12 @@ impl FixedWrapCfg {
             let mut next_col = column;
             let adv = step_byte(i, &mut next_col);
             let next_x = cur_x + adv;
-            if TRACK_BOUNDS && !next_x.is_finite() {
+            if track_bounds && !next_x.is_finite() {
                 valid = false;
             }
             let hangs_full = b == b' ' || b == b'\t';
             if next_x <= avail || hangs_full {
-                if TRACK_BOUNDS && !hangs_full && has_break_opp {
+                if track_bounds && !hangs_full && has_break_opp {
                     cur_fit_req = cur_fit_req.max(next_x);
                 }
                 cur_x = next_x;
@@ -534,7 +535,7 @@ impl FixedWrapCfg {
                 }
                 i += 1;
             } else if let Some(bp) = soft_break.take() {
-                if TRACK_BOUNDS {
+                if track_bounds {
                     w_lo = w_lo.max(bp.fit_req_before);
                     let mut look_x = next_x;
                     let mut look_col = next_col;
@@ -577,7 +578,7 @@ impl FixedWrapCfg {
                 has_break_opp = false;
                 cur_fit_req = 0.0;
             } else if let Some(bp) = emerg_break.take() {
-                if TRACK_BOUNDS {
+                if track_bounds {
                     w_lo = w_lo.max(bp.fit_req_before);
                     w_hi = w_hi.min(next_x);
                 }
@@ -624,7 +625,7 @@ impl FixedWrapCfg {
             } else {
                 Some(sum_ws_rev(ws_start, bytes.len()))
             };
-            if TRACK_BOUNDS {
+            if track_bounds {
                 w_lo = w_lo.max(cur_fit_req);
                 if ws_start < bytes.len() {
                     if cur_x <= avail {
@@ -646,7 +647,7 @@ impl FixedWrapCfg {
                 return (f32::INFINITY, 0.0);
             }
         }
-        if TRACK_BOUNDS && valid && avail >= w_lo && avail < w_hi {
+        if track_bounds && valid && avail >= w_lo && avail < w_hi {
             (w_lo, w_hi)
         } else {
             (f32::INFINITY, 0.0)

@@ -785,7 +785,7 @@ impl ShapedParagraphBuilder {
             || (inline_boxes.iter().all(|b| snap_box_index(b.index) == b.index)
                 && inline_boxes.windows(2).all(|w| w[0].index <= w[1].index))
         {
-            self.finish_ordered_into(inline_boxes.iter().copied(), None, Vec::new(), Vec::new())
+            self.finish_ordered_into(inline_boxes, None, Vec::new(), Vec::new())
         } else {
             let mut v: Vec<InlineBox> = inline_boxes
                 .iter()
@@ -796,7 +796,7 @@ impl ShapedParagraphBuilder {
                 })
                 .collect();
             rune_core::sort::sort_by_u64_key_stable(&mut v, |b| b.index as u64);
-            self.finish_ordered_into(v.into_iter(), None, Vec::new(), Vec::new())
+            self.finish_ordered_into(&v, None, Vec::new(), Vec::new())
         }
     }
 
@@ -815,60 +815,49 @@ impl ShapedParagraphBuilder {
         debug_assert_eq!(self.text_len as usize, text.len());
         if inline_boxes.is_empty() {
             return self.finish_ordered_into(
-                inline_boxes.iter().copied(),
-                recycled_arc,
-                shaped_boxes,
-                logical_items,
+                inline_boxes, recycled_arc, shaped_boxes, logical_items,
             );
         }
         let sorted = inline_boxes.windows(2).all(|w| w[0].index <= w[1].index);
         if sorted
             && snap_sorted_offsets(
-                text,
-                0,
-                infos,
-                inline_boxes,
-                |b| b.index,
-                |b, snapped| b.index == snapped,
+                text, 0, infos, inline_boxes, |b| b.index, |b, snapped| b.index == snapped,
             )
         {
             return self.finish_ordered_into(
-                inline_boxes.iter().copied(),
-                recycled_arc,
-                shaped_boxes,
-                logical_items,
+                inline_boxes, recycled_arc, shaped_boxes, logical_items,
             );
         }
-        let mut indexed: Vec<(usize, InlineBox)> =
-            inline_boxes.iter().copied().enumerate().collect();
+        assert!(u32::try_from(inline_boxes.len()).is_ok(), "inline_boxes length exceeds u32::MAX");
+        let mut order: Vec<(u64, u32)> =
+            inline_boxes.iter().enumerate().map(|(i, b)| (b.index as u64, i as u32)).collect();
         if !sorted {
-            rune_core::sort::small_sort_unstable_by(&mut indexed, |&(_, a), &(_, b)| a.index < b.index);
+            rune_core::sort::sort_u64_u32_pairs(&mut order);
         }
-        snap_sorted_offsets(
-            text,
-            0,
-            infos,
-            indexed.iter_mut(),
-            |(_, b)| b.index,
-            |(_, b), snapped| {
-                b.index = snapped;
-                true
-            },
-        );
+        snap_sorted_offsets(text, 0, infos, order.iter_mut(), |p| p.0 as usize, |p, snapped| {
+            p.0 = snapped as u64;
+            true
+        });
+        // Re-sort by `(snapped, orig_index)` so inverted raw offsets collapsing into one grapheme
+        // cluster keep caller order (matching `finish`).
         if !sorted {
-            rune_core::sort::small_sort_unstable_by(&mut indexed, |&(oa, a), &(ob, b)| (a.index, oa) < (b.index, ob));
+            rune_core::sort::sort_u64_u32_pairs(&mut order);
         }
-        self.finish_ordered_into(
-            indexed.into_iter().map(|(_, b)| b),
-            recycled_arc,
-            shaped_boxes,
-            logical_items,
-        )
+        let boxes: Vec<InlineBox> = order
+            .into_iter()
+            .map(|(snapped, i)| {
+                let mut b = inline_boxes[i as usize];
+                b.index = snapped as usize;
+                b
+            })
+            .collect();
+        self.finish_ordered_into(&boxes, recycled_arc, shaped_boxes, logical_items)
     }
 
+    #[inline(never)]
     fn finish_ordered_into(
         mut self,
-        ordered_boxes: impl ExactSizeIterator<Item = InlineBox>,
+        ordered_boxes: &[InlineBox],
         mut recycled_arc: Option<Arc<ShapedParagraph>>,
         mut shaped_boxes: Vec<ShapedInlineBox>,
         mut logical_items: Vec<LogicalItem>,
@@ -891,7 +880,7 @@ impl ShapedParagraphBuilder {
         }
 
         let has_runs = !self.runs.is_empty();
-        let mut box_iter = ordered_boxes.enumerate().peekable();
+        let mut box_iter = ordered_boxes.iter().copied().enumerate().peekable();
         for (run_idx, run) in self.runs.iter().enumerate() {
             let prev_lvl = if run_idx > 0 { self.runs[run_idx - 1].bidi_level } else { self.base_level };
             while let Some(&(bi, ib)) = box_iter.peek() {
