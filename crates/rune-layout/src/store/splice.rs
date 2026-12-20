@@ -16,9 +16,9 @@ trait SpliceNodes {
 
 struct SpliceNodesAdapter<'a, T, K, G, S> {
     nodes: &'a mut [T],
-    key_of: K,
-    slot_of: G,
-    set_slot: S,
+    key_of: &'a K,
+    slot_of: &'a G,
+    set_slot: &'a S,
 }
 
 impl<T, K, G, S> SpliceNodes for SpliceNodesAdapter<'_, T, K, G, S>
@@ -132,7 +132,12 @@ impl LayoutStore {
         set_slot: impl Fn(&mut T, SlotId),
     ) -> (SlotId, bool) {
         let len = nodes.len();
-        let mut adapter = SpliceNodesAdapter { nodes, key_of, slot_of, set_slot };
+        let mut adapter = SpliceNodesAdapter {
+            nodes,
+            key_of: &key_of,
+            slot_of: &slot_of,
+            set_slot: &set_slot,
+        };
         let subtree = SpliceSubtree {
             node_idx_base,
             styles,
