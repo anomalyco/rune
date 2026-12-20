@@ -713,9 +713,19 @@ impl FontState {
             crate::fonts::css::FontFamilyName::Generic(_) => None,
         }).collect();
         let mut changed = false;
+        let mut skipped_deferred = false;
         for name in names {
             if self.family_aliases.resolve_id(&self.fonts, &name).is_some()
-                || crate::fonts::aliases::with_lowercase(&name, |lower| self.installed.contains(lower))
+                || crate::fonts::aliases::with_lowercase(&name, |lower| {
+                    if self.installed.contains(lower) {
+                        true
+                    } else if self.matches_deferred_lazy_pua_family(lower) {
+                        skipped_deferred = true;
+                        true
+                    } else {
+                        false
+                    }
+                })
             {
                 continue;
             }
@@ -732,7 +742,9 @@ impl FontState {
             let files = super::installed_family_files(&name);
             changed |= self.finish_installed_family(&name, FontSource::Paths(files)).1;
         }
-        if !emoji_mode && self.installed_lists.len() < 512 { self.installed_lists.insert(list.to_owned()); }
+        if !emoji_mode && !skipped_deferred && self.installed_lists.len() < 512 {
+            self.installed_lists.insert(list.to_owned());
+        }
         if changed {
             self.sync_cjk_fallbacks(slot);
             self.drop_shaped_if_unresolved();
