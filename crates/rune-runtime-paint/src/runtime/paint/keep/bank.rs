@@ -707,6 +707,8 @@ impl ParkedPaintFrame {
         k.cur_layer_order_gen = None;
         k.same_layer_order = false;
         k.lifted_stamp = None;
+        k.prev_cache_spans.clear();
+        k.prev_cache_overflow = true;
         k.deferred_recs.clear();
         k.deferred_recs_all = false;
         k.deferred_recs_stamp = None;

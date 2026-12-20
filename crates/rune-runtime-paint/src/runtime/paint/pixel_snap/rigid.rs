@@ -678,6 +678,22 @@ impl Glides {
         })
     }
 
+    /// Visits every node id with an active moving/settling rigid-glide track or a pending
+    /// `snap_rigid` / `snap_rigid_x` / `snap_rigid_y` handoff.
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    #[inline]
+    pub(crate) fn for_each_active_or_snapped_rigid(&self, mut f: impl FnMut(NodeId)) {
+        for (&id, tr) in &self.rigid_tracks {
+            if tr.snapped[0]
+                || tr.snapped[1]
+                || tr.phase[0] != RigidPhase::Rest
+                || tr.phase[1] != RigidPhase::Rest
+            {
+                f(id);
+            }
+        }
+    }
+
     /// Seeds a released moving track at `raw` when handing off an already-gliding retained layer
     /// into fresh fallback paint so it continues at exact continuous coordinates without jumping.
     #[inline]

@@ -20,6 +20,7 @@ use super::*;
 #[doc(hidden)] pub use super::state::{current_epoch, next_epoch, shrink_live_vec};
 
 #[doc(hidden)] pub const NONE: u32 = u32::MAX;
+const MAX_CACHE_SPANS: usize = 64;
 
 /// Per-node bitflags packed into `PaintKeep::scan_flags` (`7 Vec<bool> -> 1 Vec<u8>`).
 #[doc(hidden)] pub const SCAN_MOVED: u8 = 1 << 0;
@@ -239,6 +240,9 @@ impl Default for PaintRec {
     #[doc(hidden)] pub same_layer_order: bool,
     lifted_stamp: Option<(u64, usize, bool)>,
     virtual_list_nodes: Vec<u32>,
+    prev_cache_spans: Vec<(u32, u32)>,
+    cur_cache_spans: Vec<(u32, u32)>,
+    prev_cache_overflow: bool,
     deferred_recs: Vec<u32>,
     deferred_recs_all: bool,
     deferred_recs_stamp: Option<(u64, usize)>,
@@ -432,6 +436,8 @@ impl PaintKeepCoreExt for RuntimeCore {
         }
         if !k.recording {
             k.prev_plain_own = None;
+            k.prev_cache_spans.clear();
+            k.prev_cache_overflow = true;
             k.prev_has_sticky = false;
             k.prev_lifted_gen = None;
             k.prev_paint_epoch = None;
@@ -519,8 +525,7 @@ impl PaintKeepCoreExt for RuntimeCore {
             k.scan_flags.clear(); reserve_twin_headroom(&mut k.scan_flags, n, 64); k.scan_flags.resize(n, 0);
             k.fits_stamp = None;
         }
-        let has_ranged = !sel.is_empty() || !marks.is_empty();
-        if has_ranged {
+        if !sel.is_empty() || !marks.is_empty() {
             for r in sel.iter().chain(marks) {
                 if let Some(at) = k.scan_flags.get_mut(r.0) { *at |= SCAN_RANGED; }
             }
@@ -577,8 +582,16 @@ impl PaintKeepCoreExt for RuntimeCore {
         self.prepare_virtual_origins(n);
         if !self.paint.keep.or_init().on {
             let first_plain_own = scan::compute_plain_own(self);
-            let k = self.paint.keep.or_insert();
+            let has_cache = self.tree.has_cache;
+            let state::PaintState { cache_inside_scratch, keep, .. } = &mut self.paint;
+            let k = keep.or_insert();
             k.prev_plain_own = first_plain_own;
+            if has_cache {
+                k.prev_cache_overflow = !cache_inside_scratch.collect_one_runs(n, MAX_CACHE_SPANS, &mut k.prev_cache_spans);
+            } else {
+                k.prev_cache_spans.clear();
+                k.prev_cache_overflow = false;
+            }
             k.prev_has_sticky = has_sticky;
             k.prev_lifted_gen = has_lifted.then_some(layer_order_gen);
             k.prev_paint_epoch = Some(cur_epoch);
@@ -604,11 +617,12 @@ impl PaintKeepCoreExt for RuntimeCore {
                 if node.handlers.get().is_some_and(|h| h.modal.is_some())
                     || (self.tree.has_portal && node.portal_meta().is_some())
                 {
-                    k.scan_flags[i] |= SCAN_MOVED;
+                    k.scan_flags[i] |= SCAN_MOVED | SCAN_LAYOUT_CAND;
                 }
             }
         }
-        for f in &mut k.scan_flags { if (*f & SCAN_MOVED) != 0 { *f |= SCAN_LAYOUT_CAND; } }
+        // `mark_focus_dirty`, `mark_links_dirty`, and the `has_sticky` branch above already set
+        // `SCAN_LAYOUT_CAND` alongside `SCAN_MOVED`, so no extra `0..n` scan is needed here.
         k.cur_bank_stamps.clear();
         if k.swapped_from_bank {
             // `k.moved` tracks deltas against the outgoing frame (including parked subtrees
@@ -634,6 +648,25 @@ impl PaintKeepCoreExt for RuntimeCore {
         }
         k.own_at.clear(); reserve_twin_headroom(&mut k.own_at, n, 64);
         let scan_ctx = scan::prepare_scan_ctx(self);
+        let has_cache = self.tree.has_cache;
+        let (cache_ok, cur_cache_overflow, swap_cache_spans) = {
+            let state::PaintState { cache_inside_scratch, keep, .. } = &mut self.paint;
+            let k = keep.or_insert();
+            if !has_cache {
+                (!k.prev_cache_overflow && k.prev_cache_spans.is_empty(), false, false)
+            } else if non_commit_clean && !k.prev_cache_overflow {
+                #[cfg(debug_assertions)]
+                {
+                    let fit = cache_inside_scratch.collect_one_runs(n, MAX_CACHE_SPANS, &mut k.cur_cache_spans);
+                    debug_assert!(fit && k.prev_cache_spans == k.cur_cache_spans, "cached node spans diverged on non-commit frame");
+                }
+                (true, false, false)
+            } else {
+                let fit = cache_inside_scratch.collect_one_runs(n, MAX_CACHE_SPANS, &mut k.cur_cache_spans);
+                let ok = fit && !k.prev_cache_overflow && k.prev_cache_spans == k.cur_cache_spans;
+                (ok, !fit, true)
+            }
+        };
         let lifted_ok = prev_lifted_gen.is_none() || (has_lifted && prev_lifted_gen == Some(layer_order_gen));
         let any_screen_box = prev_any_screen_box || self.paint.keep.or_init().prev_any_screen_box;
         let fast_clean_own = (same_topo
@@ -642,15 +675,17 @@ impl PaintKeepCoreExt for RuntimeCore {
             && evicted_pages == 0
             && !logging()
             && !scan_ctx.any_per_node_dynamic
+            // `own_key_with` flips the modal bit non-uniformly across non-member nodes via
+            // `node_may_read_modal`, so keep modal frames fail-closed.
             && !scan_ctx.has_modal
-            && !has_ranged
+            && cache_ok
             && lifted_ok
             && !any_screen_box
             && prev_plain_own.is_some()
             && prev_plain_own == scan_ctx.plain_own)
             .then_some(scan_ctx.plain_own)
             .flatten();
-        let (mut clean_idx, mut vs_idx, mut vl_idx, mut i) = (0usize, 0usize, 0usize, 0usize);
+        let (mut clean_idx, mut vs_idx, mut vl_idx, mut cache_idx, mut i) = (0usize, 0usize, 0usize, 0usize, 0usize);
         while i < n {
             if let Some(default_own) = fast_clean_own {
                 let span_end = if non_commit_clean {
@@ -681,6 +716,16 @@ impl PaintKeepCoreExt for RuntimeCore {
                         }
                         if let Some(&v) = vl.get(vl_idx) {
                             chunk_end = chunk_end.min(v as usize);
+                        }
+                    }
+                    if has_cache {
+                        // `cache_ok` guarantees `prev_cache_spans` matches the current frame's cached runs.
+                        let cs = &self.paint.keep.or_init().prev_cache_spans;
+                        while cache_idx < cs.len() && (cs[cache_idx].1 as usize) <= i {
+                            cache_idx += 1;
+                        }
+                        if let Some(&(es, _)) = cs.get(cache_idx) {
+                            chunk_end = chunk_end.min(es as usize);
                         }
                     }
                     if chunk_end > i {
@@ -742,6 +787,13 @@ impl PaintKeepCoreExt for RuntimeCore {
         if !reuse_end { k.open.clear(); }
         k.end_nodes_gen = Some(nodes_gen);
         k.prev_plain_own = (!scan_ctx.has_modal).then_some(scan_ctx.plain_own).flatten();
+        if !has_cache {
+            k.prev_cache_spans.clear();
+            k.prev_cache_overflow = false;
+        } else if swap_cache_spans {
+            std::mem::swap(&mut k.prev_cache_spans, &mut k.cur_cache_spans);
+            k.prev_cache_overflow = cur_cache_overflow;
+        }
         k.prev_has_sticky = has_sticky;
         k.prev_lifted_gen = has_lifted.then_some(layer_order_gen);
         k.prev_paint_epoch = Some(cur_epoch);
