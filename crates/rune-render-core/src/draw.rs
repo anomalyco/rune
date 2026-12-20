@@ -520,13 +520,13 @@ impl Renderer {
                 let mut is_split = false;
                 let mut coalescer = runs::hoist::ContiguousDrawCoalescer::new();
                 let mut emit_gpu = |payload: runs::ScheduledDrawPayload,
-                                    full_run: Option<std::ops::Range<u32>>,
+                                    resolved_pipeline: Option<&rune_gpu::RenderPipeline>,
                                     local_glyph_pack: &mut Option<GlyphPackStats>| match payload {
                     runs::ScheduledDrawPayload::Wide { start, end, slot } => {
                         let run = start..end;
                         #[cfg(not(any(feature = "uber-shaders", test)))]
                         {
-                            let _ = (slot, pinned_slice, full_run);
+                            let _ = (slot, pinned_slice, resolved_pipeline);
                             flat_shadows::draw_wide_flat_run(
                                 raw_pass,
                                 state,
@@ -549,37 +549,20 @@ impl Renderer {
                                     stats.vertex_buffer_binds += 1;
                                 }
                             }
-                            let resolve_lcd = |r: &std::ops::Range<u32>| {
-                                if let Some(atlas_pipe) = lcd_atlas_pipeline
-                                    && self
-                                        .kinds
-                                        .get(r.start as usize..r.end as usize)
-                                        .is_some_and(|ks| {
-                                            !ks.is_empty() && ks.iter().all(|&k| k == RunKind::LcdGlyph)
-                                        })
-                                {
-                                    atlas_pipe
-                                } else {
-                                    lcd_pipeline.unwrap_or(frame_pipeline)
-                                }
-                            };
-                            let classify = full_run.as_ref().unwrap_or(&run);
-                            let slot = self.uploads.resolve_spatial_pipeline(slot, shadow_all, classify.clone(), sp_blocks, pinned_slice);
-                            let pipeline = match (pinned_slice, slot) {
-                                (None, RunPipeline::General) if is_lcd_pass => &self.pipeline,
-                                (None, RunPipeline::Lcd) => resolve_lcd(classify),
-                                (None, _) => frame_pipeline,
-                                (Some(p), RunPipeline::PinnedRect) => p.get(variant::PINNED_SLOT_RECT).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                                (Some(p), RunPipeline::PinnedRectFast) => p.get(variant::PINNED_SLOT_RECT_FAST).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                                (Some(p), RunPipeline::PinnedRectOpaque) => p.get(variant::PINNED_SLOT_RECT_OPAQUE).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                                (Some(p), RunPipeline::PinnedShadow) => p.get(variant::PINNED_SLOT_SHADOW).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                                (Some(p), RunPipeline::PinnedGlyph) => p.get(variant::PINNED_SLOT_GLYPH).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                                (Some(p), RunPipeline::PinnedGlyphAtlas) => p.get(variant::PINNED_SLOT_GLYPH_ATLAS).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                                (Some(p), RunPipeline::PinnedImage) => p.get(variant::PINNED_SLOT_IMAGE).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                                (Some(p), RunPipeline::PinnedImageFast) => p.get(variant::PINNED_SLOT_IMAGE_FAST).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                                (Some(p), RunPipeline::PinnedTriangle) => p.get(variant::PINNED_SLOT_TRIANGLE).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                                (Some(_), RunPipeline::General) => &self.pipeline,
-                                (Some(_), RunPipeline::Lcd) => resolve_lcd(classify),
+                            let pipeline = match resolved_pipeline {
+                                Some(pipeline) => pipeline,
+                                None => resolve_flat_wide_pipeline(
+                                    self,
+                                    frame_pipeline,
+                                    lcd_pipeline,
+                                    lcd_atlas_pipeline,
+                                    pinned_slice,
+                                    shadow_all,
+                                    sp_blocks,
+                                    is_lcd_pass,
+                                    &run,
+                                    slot,
+                                ),
                             };
                             if set_pipeline_preserving_style_block(state, renderer_id, std::ptr::from_ref(pipeline).addr()) {
                                 raw_pass.set_pipeline(pipeline);
@@ -625,7 +608,7 @@ impl Renderer {
                         raw_pass.draw(0..4, compact_start..compact_end);
                     }
                 };
-                let mut emit_scheduled = |payload: runs::ScheduledDrawPayload, full_run: Option<std::ops::Range<u32>>| {
+                let mut emit_scheduled = |payload: runs::ScheduledDrawPayload, resolved_pipeline: Option<&rune_gpu::RenderPipeline>| {
                     if let Some(stats) = &mut local_glyph_pack {
                         match payload {
                             runs::ScheduledDrawPayload::Wide { start, end, slot } => {
@@ -647,11 +630,11 @@ impl Renderer {
                             }
                         }
                     }
-                    if full_run.is_some() || visible_runs.is_some() {
+                    if resolved_pipeline.is_some() || visible_runs.is_some() {
                         if let Some(ready) = coalescer.finish() {
                             emit_gpu(ready, None, &mut local_glyph_pack);
                         }
-                        emit_gpu(payload, full_run, &mut local_glyph_pack);
+                        emit_gpu(payload, resolved_pipeline, &mut local_glyph_pack);
                     } else if let Some(ready) = coalescer.push(payload) {
                         emit_gpu(ready, None, &mut local_glyph_pack);
                     }
@@ -694,14 +677,47 @@ impl Renderer {
                             // A span whose pipelines alternate (a chip behind each token, a terminal's cell backgrounds
                             // between its glyphs) draws in one call with `frame_pipeline`: a draw and a pipeline switch
                             // per run cost more than the smaller shader saves.
-                            let wide_split = emit_culled_wide_runs(&self.kinds, safe_sub, pinned_ready, is_lcd_pass, force_split, self.span_run_policy, visible_runs, |run, full_run, slot| {
-                                let payload = runs::ScheduledDrawPayload::Wide { start: run.start, end: run.end, slot };
-                                if hoist_active {
-                                    scheduler.push_lazy(payload, &mut resolve_scheduled, &mut |p| emit_scheduled(p, None));
-                                } else {
-                                    emit_scheduled(payload, visible_runs.map(|_| full_run));
-                                }
-                            });
+                            let wide_split = emit_culled_wide_runs(
+                                &self.kinds,
+                                safe_sub,
+                                pinned_ready,
+                                is_lcd_pass,
+                                force_split,
+                                self.span_run_policy,
+                                visible_runs,
+                                |full_run, slot| {
+                                    #[cfg(any(feature = "uber-shaders", test))]
+                                    {
+                                        visible_runs.map(|_| {
+                                            resolve_flat_wide_pipeline(
+                                                self,
+                                                frame_pipeline,
+                                                lcd_pipeline,
+                                                lcd_atlas_pipeline,
+                                                pinned_slice,
+                                                shadow_all,
+                                                sp_blocks,
+                                                is_lcd_pass,
+                                                full_run,
+                                                slot,
+                                            )
+                                        })
+                                    }
+                                    #[cfg(not(any(feature = "uber-shaders", test)))]
+                                    {
+                                        let _ = (full_run, slot);
+                                        None::<&rune_gpu::RenderPipeline>
+                                    }
+                                },
+                                |run, slot, resolved_pipeline| {
+                                    let payload = runs::ScheduledDrawPayload::Wide { start: run.start, end: run.end, slot };
+                                    if hoist_active {
+                                        scheduler.push_lazy(payload, &mut resolve_scheduled, &mut |p| emit_scheduled(p, None));
+                                    } else {
+                                        emit_scheduled(payload, resolved_pipeline);
+                                    }
+                                },
+                            );
                             is_split |= wide_split;
                         });
                     }
@@ -948,10 +964,63 @@ pub(crate) fn for_each_range_overlap(
     }
 }
 
+#[cfg(any(feature = "uber-shaders", test))]
+fn resolve_flat_wide_pipeline<'a>(
+    renderer: &'a Renderer,
+    frame_pipeline: &'a rune_gpu::RenderPipeline,
+    lcd_pipeline: Option<&'a rune_gpu::RenderPipeline>,
+    lcd_atlas_pipeline: Option<&'a rune_gpu::RenderPipeline>,
+    pinned_slice: Option<&'a [Option<rune_gpu::RenderPipeline>]>,
+    shadow_all: Option<&[Instance]>,
+    sp_blocks: (bool, bool, bool),
+    is_lcd_pass: bool,
+    classify: &std::ops::Range<u32>,
+    slot: RunPipeline,
+) -> &'a rune_gpu::RenderPipeline {
+    let resolve_lcd = || {
+        if let Some(atlas_pipe) = lcd_atlas_pipeline
+            && renderer
+                .kinds
+                .get(classify.start as usize..classify.end as usize)
+                .is_some_and(|ks| !ks.is_empty() && ks.iter().all(|&k| k == RunKind::LcdGlyph))
+        {
+            atlas_pipe
+        } else {
+            lcd_pipeline.unwrap_or(frame_pipeline)
+        }
+    };
+    let slot = renderer.uploads.resolve_spatial_pipeline(
+        slot,
+        shadow_all,
+        classify.clone(),
+        sp_blocks,
+        pinned_slice,
+    );
+    match (pinned_slice, slot) {
+        (None, RunPipeline::General) if is_lcd_pass => &renderer.pipeline,
+        (None, RunPipeline::Lcd) => resolve_lcd(),
+        (None, _) => frame_pipeline,
+        (Some(p), RunPipeline::PinnedRect) => p.get(variant::PINNED_SLOT_RECT).and_then(Option::as_ref).unwrap_or(&renderer.pipeline),
+        (Some(p), RunPipeline::PinnedRectFast) => p.get(variant::PINNED_SLOT_RECT_FAST).and_then(Option::as_ref).unwrap_or(&renderer.pipeline),
+        (Some(p), RunPipeline::PinnedRectOpaque) => p.get(variant::PINNED_SLOT_RECT_OPAQUE).and_then(Option::as_ref).unwrap_or(&renderer.pipeline),
+        (Some(p), RunPipeline::PinnedShadow) => p.get(variant::PINNED_SLOT_SHADOW).and_then(Option::as_ref).unwrap_or(&renderer.pipeline),
+        (Some(p), RunPipeline::PinnedGlyph) => p.get(variant::PINNED_SLOT_GLYPH).and_then(Option::as_ref).unwrap_or(&renderer.pipeline),
+        (Some(p), RunPipeline::PinnedGlyphAtlas) => p.get(variant::PINNED_SLOT_GLYPH_ATLAS).and_then(Option::as_ref).unwrap_or(&renderer.pipeline),
+        (Some(p), RunPipeline::PinnedImage) => p.get(variant::PINNED_SLOT_IMAGE).and_then(Option::as_ref).unwrap_or(&renderer.pipeline),
+        (Some(p), RunPipeline::PinnedImageFast) => p.get(variant::PINNED_SLOT_IMAGE_FAST).and_then(Option::as_ref).unwrap_or(&renderer.pipeline),
+        (Some(p), RunPipeline::PinnedTriangle) => p.get(variant::PINNED_SLOT_TRIANGLE).and_then(Option::as_ref).unwrap_or(&renderer.pipeline),
+        (Some(_), RunPipeline::General) => &renderer.pipeline,
+        (Some(_), RunPipeline::Lcd) => resolve_lcd(),
+    }
+}
+
 /// Runs [`emit_span_draws`] on the full unculled `span` first so run-length and hybrid pipeline
 /// heuristics choose the exact same `(full_run, slot)` as an unculled draw, then intersects each
 /// emitted `full_run` with ascending `visible_runs`.
-pub(crate) fn emit_culled_wide_runs(
+///
+/// Invokes `resolve(&full_run, slot)` lazily at most once per `full_run` (zero times when no
+/// entry in `visible_runs` overlaps `full_run`, and once across all disjoint intersections).
+pub(crate) fn emit_culled_wide_runs<P: Copy>(
     kinds: &[RunKind],
     span: std::ops::Range<u32>,
     pinned_ready: Option<[bool; variant::PINNED_SLOTS]>,
@@ -959,11 +1028,21 @@ pub(crate) fn emit_culled_wide_runs(
     force_split: bool,
     policy: SpanRunPolicy,
     visible_runs: Option<&[std::ops::Range<u32>]>,
-    mut emit: impl FnMut(std::ops::Range<u32>, std::ops::Range<u32>, RunPipeline),
+    mut resolve: impl FnMut(&std::ops::Range<u32>, RunPipeline) -> P,
+    mut emit: impl FnMut(std::ops::Range<u32>, RunPipeline, P),
 ) -> bool {
     emit_span_draws(kinds, span, pinned_ready, is_lcd_pass, force_split, policy, |full_run, slot| match visible_runs {
-        None => emit(full_run.clone(), full_run, slot),
-        Some(vr) => for_each_range_overlap(full_run.clone(), vr, |sub_run| emit(sub_run, full_run.clone(), slot)),
+        None => {
+            let resolved = resolve(&full_run, slot);
+            emit(full_run, slot, resolved);
+        }
+        Some(vr) => {
+            let mut resolved: Option<P> = None;
+            for_each_range_overlap(full_run.clone(), vr, |sub_run| {
+                let r = *resolved.get_or_insert_with(|| resolve(&full_run, slot));
+                emit(sub_run, slot, r);
+            });
+        }
     })
 }
 

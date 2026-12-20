@@ -800,6 +800,7 @@ fn culled_wide_runs_preserve_full_span_pipeline_and_lcd_classification() {
     assert_eq!(collect_raw(64..66), vec![(64..66, RunPipeline::General)]);
 
     let mut culled = Vec::new();
+    let mut resolve_calls = 0usize;
     emit_culled_wide_runs(
         &kinds,
         0..66,
@@ -808,8 +809,13 @@ fn culled_wide_runs_preserve_full_span_pipeline_and_lcd_classification() {
         false,
         SpanRunPolicy::Standard,
         Some(&runs[0]),
-        |sub_run, full_run, slot| culled.push((sub_run, full_run, slot)),
+        |full_run, _| {
+            resolve_calls += 1;
+            (full_run.start, full_run.end)
+        },
+        |sub_run, slot, full_run| culled.push((sub_run, full_run.0..full_run.1, slot)),
     );
+    assert_eq!(resolve_calls, 2);
     assert_eq!(
         culled,
         vec![
@@ -830,7 +836,83 @@ fn culled_wide_runs_preserve_full_span_pipeline_and_lcd_classification() {
         false,
         SpanRunPolicy::Standard,
         Some(&[0..32, 32..64]),
-        |sub_run, full_run, slot| lcd_out.push((sub_run, full_run, slot)),
+        |full_run, _| (full_run.start, full_run.end),
+        |sub_run, slot, full_run| lcd_out.push((sub_run, full_run.0..full_run.1, slot)),
     );
     assert_eq!(lcd_out, vec![(0..64, 0..65, RunPipeline::Lcd)]);
+}
+
+#[test]
+fn culled_wide_runs_resolves_pipeline_lazily_once_per_full_run() {
+    let mut kinds = vec![RunKind::RectFast; 1024];
+    kinds.push(RunKind::Other);
+    kinds.extend(std::iter::repeat_n(RunKind::RectFast, 1024));
+    let mut ready = [false; variant::PINNED_SLOTS];
+    ready[variant::PINNED_SLOT_RECT_FAST] = true;
+
+    // 50 disjoint visible ranges inside `0..1024`, none in `1024..2049`.
+    let mut visible: Vec<std::ops::Range<u32>> = (0..50u32).map(|k| (k * 4)..(k * 4 + 2)).collect();
+    let mut resolves = Vec::new();
+    let mut emitted = Vec::new();
+    emit_culled_wide_runs(
+        &kinds,
+        0..2049,
+        Some(ready),
+        false,
+        false,
+        SpanRunPolicy::Standard,
+        Some(&visible),
+        |full_run, slot| {
+            let token = resolves.len();
+            resolves.push((full_run.clone(), slot));
+            token
+        },
+        |sub_run, slot, token| emitted.push((sub_run, slot, token)),
+    );
+    assert_eq!(resolves, vec![(0..1024, RunPipeline::PinnedRectFast)]);
+    assert_eq!(emitted.len(), 50);
+    assert!(emitted.iter().all(|(_, slot, token)| *slot == RunPipeline::PinnedRectFast && *token == 0));
+
+    // Empty `visible_runs` resolves zero pipelines.
+    let mut empty_resolves = 0usize;
+    emit_culled_wide_runs(
+        &kinds,
+        0..2049,
+        Some(ready),
+        false,
+        false,
+        SpanRunPolicy::Standard,
+        Some(&[]),
+        |_, _| empty_resolves += 1,
+        |_, _, _| unreachable!("no visible ranges"),
+    );
+    assert_eq!(empty_resolves, 0);
+
+    // Adding one visible range in `1025..2049` resolves that second full run once too.
+    visible.push(1500..1504);
+    resolves.clear();
+    emitted.clear();
+    emit_culled_wide_runs(
+        &kinds,
+        0..2049,
+        Some(ready),
+        false,
+        false,
+        SpanRunPolicy::Standard,
+        Some(&visible),
+        |full_run, slot| {
+            let token = resolves.len();
+            resolves.push((full_run.clone(), slot));
+            token
+        },
+        |sub_run, slot, token| emitted.push((sub_run, slot, token)),
+    );
+    assert_eq!(
+        resolves,
+        vec![
+            (0..1024, RunPipeline::PinnedRectFast),
+            (1025..2049, RunPipeline::PinnedRectFast),
+        ]
+    );
+    assert_eq!(emitted.last(), Some(&(1500..1504, RunPipeline::PinnedRectFast, 1)));
 }
