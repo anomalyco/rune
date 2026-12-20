@@ -30,6 +30,7 @@ pub(super) struct FastChild {
     pub(super) cross: f32,
     pub(super) cross_avail: f32,
     pub(super) cross_clamped_to_pb: bool,
+    pub(super) unmeasured_auto_cross: bool,
     pub(super) margin: Rect<f32>,
     pub(super) border: Rect<f32>,
     pub(super) padding: Rect<f32>,
@@ -275,20 +276,20 @@ pub(super) fn resolve_fast_child(
     let (cmin_cross, cmax_cross) = (min_cross_s.maybe_resolve(inner_cross), max_cross_s.maybe_resolve(inner_cross));
     if !opt_is_finite(cmin_cross) || !opt_is_finite(cmax_cross) { return None; }
     let cross_avail = inner_cross.map_or(0.0, |ic| (ic - margin_cross).max(0.0).maybe_clamp(cmin_cross, cmax_cross));
-    let (cross, cross_clamped_to_pb) = if let Some(cv) = sz_cross.maybe_resolve(inner_cross) {
+    let (cross, cross_clamped_to_pb, unmeasured_auto_cross) = if let Some(cv) = sz_cross.maybe_resolve(inner_cross) {
         if !cv.is_finite() { return None; }
         let clamped = cv.maybe_clamp(cmin_cross, cmax_cross);
-        (clamped.max(cpb_cross), clamped < cpb_cross)
+        (clamped.max(cpb_cross), clamped < cpb_cross, false)
     } else if sz_cross.is_auto() && aself.keyword == AlignItemsKeyword::Stretch {
         if let Some(target) = stretch_target {
             let clamped = (target - margin_cross).max(0.0).maybe_clamp(cmin_cross, cmax_cross);
-            (clamped.max(cpb_cross), clamped < cpb_cross)
+            (clamped.max(cpb_cross), clamped < cpb_cross, false)
         } else {
             let cross_gutter_ov = if is_col { overflow.y } else { overflow.x };
             if is_grow || meta.has_context() || meta.child_len() != 0 || (cross_gutter_ov == Overflow::Scroll && scrollbar_width != 0.0) {
                 return None;
             }
-            (cpb_cross.maybe_clamp(cmin_cross, cmax_cross).max(cpb_cross), false)
+            (cpb_cross.maybe_clamp(cmin_cross, cmax_cross).max(cpb_cross), false, true)
         }
     } else {
         return None;
@@ -301,7 +302,7 @@ pub(super) fn resolve_fast_child(
     }
     Some(FastChild {
         main, main_clamped, is_auto_main, flex_grow: if is_grow { fg } else { 0.0 }, cpb_main,
-        cross, cross_avail, cross_clamped_to_pb, margin, border, padding, aself, overflow, contain, scrollbar_width,
+        cross, cross_avail, cross_clamped_to_pb, unmeasured_auto_cross, margin, border, padding, aself, overflow, contain, scrollbar_width,
     })
 }
 
@@ -459,6 +460,7 @@ pub(super) fn try_enter_fast_row(
     let allow_grow = main_pct.is_some();
     let mut total_w = 0.0f32;
     let mut total_grow = 0.0f32;
+    let mut has_auto_cross_leaf = false;
     let mut max_h = 0.0f32;
     let mut extreme = inset.left > EXTREME_LAYOUT_COORD
         || inset.top > EXTREME_LAYOUT_COORD
@@ -489,6 +491,7 @@ pub(super) fn try_enter_fast_row(
         if fc.flex_grow > 0.0 {
             total_grow += fc.flex_grow;
         }
+        has_auto_cross_leaf |= fc.unmeasured_auto_cross;
         if inner_h.is_none() {
             max_h = max_h.max(fc.cross + mv);
         }
@@ -509,7 +512,7 @@ pub(super) fn try_enter_fast_row(
     let total_gap = sum_axis_gaps(gap, active_count);
     total_w += total_gap;
     if !total_w.is_finite() || !max_h.is_finite()
-        || (total_grow > 0.0 && (!total_grow.is_finite() || inner_w.is_none_or(|iw| total_w > iw)
+        || (total_grow > 0.0 && (has_auto_cross_leaf || !total_grow.is_finite() || inner_w.is_none_or(|iw| total_w > iw)
             || (known.height.is_none() && inputs.sizing_mode != SizingMode::InherentSize
                 && (raw_min.height.is_some() || raw_max.height.is_some()))))
     {
@@ -517,7 +520,7 @@ pub(super) fn try_enter_fast_row(
     }
 
     let outer_w = match known.width {
-        Some(w) => w,
+        Some(w) => if total_grow > 0.0 { inner_w.unwrap_or(w) + inset_sum.width } else { w },
         None => (total_w + inset_sum.width).maybe_clamp(min_sz.width, max_sz.width).max(pb_sum.width),
     };
     let outer_h = match known.height {
@@ -534,7 +537,7 @@ pub(super) fn try_enter_fast_row(
         ));
     }
 
-    let eff_inner_w = (outer_w - inset_sum.width).max(0.0);
+    let eff_inner_w = inner_w.unwrap_or_else(|| (outer_w - inset_sum.width).max(0.0));
     let eff_inner_h = (outer_h - inset_sum.height).max(0.0);
     if !eff_inner_w.is_finite() || !eff_inner_h.is_finite() {
         return None;

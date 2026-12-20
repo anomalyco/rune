@@ -171,10 +171,17 @@ fn auto_height_child_safe(
                 return false;
             }
         }
-        // Reject non-leaf grandchildren inside `Row`/`RowReverse` because generic `FinalPass`
-        // passes definite `available_space.height` (which switches nested auto-height columns
-        // from `step_container_main_size` to `longest_line_basis`).
-        if is_row && (!gc.ignores_parent_height() || store.meta[gc_idx].child_len() != 0) {
+        // Inside `Row`/`RowReverse`, generic `FinalPass` supplies definite height availability;
+        // admit only explicit finite `Length`-height leaves so neither nested containers nor
+        // height-sensitive leaf callbacks observe `MaxContent` vs definite height.
+        if is_row {
+            let h_raw = gc.size().height.into_raw();
+            if !gc.ignores_parent_height() || store.meta[gc_idx].child_len() != 0
+                || !h_raw.is_length() || !h_raw.value().is_finite()
+            {
+                return false;
+            }
+        } else if gc.flex_grow() != 0.0 {
             return false;
         }
     }
@@ -353,6 +360,7 @@ pub(super) fn try_enter_fast_col(
     let mut has_auto_main = false;
     let mut total_h = 0.0f32;
     let mut total_grow = 0.0f32;
+    let mut has_auto_cross_leaf = false;
     let mut max_w = inner_w.unwrap_or(0.0);
     let mut extreme = inset.left > EXTREME_LAYOUT_COORD
         || inset.top > EXTREME_LAYOUT_COORD
@@ -405,6 +413,7 @@ pub(super) fn try_enter_fast_col(
         if fc.flex_grow > 0.0 {
             total_grow += fc.flex_grow;
         }
+        has_auto_cross_leaf |= fc.unmeasured_auto_cross;
         if inner_w.is_none() {
             max_w = max_w.max(fc.cross + mh);
         }
@@ -446,7 +455,8 @@ pub(super) fn try_enter_fast_col(
     if !total_h.is_finite()
         || !max_w.is_finite()
         || (total_grow > 0.0
-            && (!total_grow.is_finite()
+            && (has_auto_cross_leaf
+                || !total_grow.is_finite()
                 || inner_h.is_none_or(|ih| total_h > ih)
                 || (known.width.is_none()
                     && inputs.sizing_mode != SizingMode::InherentSize
@@ -460,10 +470,8 @@ pub(super) fn try_enter_fast_col(
         None => (max_w + inset_sum.width).maybe_clamp(min_sz.width, max_sz.width).max(pb_sum.width),
     };
     let outer_h = match known.height {
-        Some(h) => h,
-        None => {
-            (total_h + inset_sum.height).maybe_clamp(min_sz.height, max_sz.height).max(pb_sum.height)
-        }
+        Some(h) => if total_grow > 0.0 { inner_h.unwrap_or(h) + inset_sum.height } else { h },
+        None => (total_h + inset_sum.height).maybe_clamp(min_sz.height, max_sz.height).max(pb_sum.height),
     };
     if !outer_w.is_finite() || !outer_h.is_finite() || outer_w < inset_sum.width {
         return None;
@@ -476,7 +484,7 @@ pub(super) fn try_enter_fast_col(
     }
 
     let eff_inner_w = (outer_w - inset_sum.width).max(0.0);
-    let eff_inner_h = (outer_h - inset_sum.height).max(0.0);
+    let eff_inner_h = inner_h.unwrap_or_else(|| (outer_h - inset_sum.height).max(0.0));
     if !eff_inner_w.is_finite() || !eff_inner_h.is_finite() {
         return None;
     }

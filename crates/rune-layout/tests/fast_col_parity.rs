@@ -153,7 +153,7 @@ fn auto_height_nested_columns_rows_and_percent_grandchild_parity() {
 
         let icon = add_node(&mut st, 12, 12, fixed(FlexDirection::Row, 20.0, 20.0), None, &[]);
         let mut rtxt_s = LayoutStyle::rune_base(FlexDirection::Row);
-        rtxt_s.set_width(length(180.0));
+        rtxt_s.set_size(Size::new(length(180.0), length(24.0)));
         let rtxt = add_node(&mut st, 13, 2, rtxt_s, Some(1), &[]);
         let mut row_kids = vec![icon, rtxt];
         let mut slots = vec![inner_col, n0, n1, icon, rtxt];
@@ -865,4 +865,100 @@ fn grow_contextless_leaf_with_nonzero_measure_parity() {
             assert_tree_parity(&fast, &slow, &fslots, &sslots, &format!("ctxless {dir:?} {kind}"));
         }
     }
+}
+
+#[test]
+fn grow_auto_cross_contextless_sibling_and_fractional_rounding_parity() {
+    let nonzero = |inp: LayoutInput, _ctx: Option<usize>, s: &LayoutStyle| {
+        compute_leaf_layout(inp, s, |_, _| Size::new(60.0, 60.0))
+    };
+    let zero = |inp: LayoutInput, _ctx: Option<usize>, s: &LayoutStyle| {
+        compute_leaf_layout(inp, s, |_, _| Size::ZERO)
+    };
+    for dir in [FlexDirection::Row, FlexDirection::Column] {
+        let is_row = dir == FlexDirection::Row;
+        // 100px auto-cross container with 10px-cross grow child + fixed-main auto-cross contextless sibling (60px).
+        let build = |fb: bool| {
+            let mut st = LayoutStore::new();
+            st.begin_commit();
+            let mut g = LayoutStyle::rune_base(FlexDirection::Row);
+            g.set_grow(1.0);
+            set_min_main(&mut g, is_row, length(0.0));
+            if is_row { g.set_height(length(10.0)); } else { g.set_width(length(10.0)); }
+            let mut sib = LayoutStyle::rune_base(FlexDirection::Row);
+            set_main(&mut sib, is_row, length(20.0));
+            let cg = add_node(&mut st, 2, 1, maybe_fallback(g, fb), None, &[]);
+            let cs = add_node(&mut st, 3, 2, maybe_fallback(sib, fb), None, &[]);
+            let mut rs = LayoutStyle::rune_base(dir);
+            set_main(&mut rs, is_row, length(100.0));
+            let r = add_node(&mut st, 1, 0, rs, None, &[cg, cs]);
+            st.finish_flatten();
+            (st, r, [r, cg, cs])
+        };
+        let (mut fast, fr, fslots) = build(false);
+        let (mut slow, sr, sslots) = build(true);
+        fast.compute_layout(fr, Size::MAX_CONTENT, nonzero);
+        slow.compute_layout(sr, Size::MAX_CONTENT, nonzero);
+        let rc = if is_row { fast.box_layout(fr).h } else { fast.box_layout(fr).w };
+        assert_eq!(rc.to_bits(), 60.0f32.to_bits(), "{dir:?} contextless sibling height/width");
+        assert_tree_parity(&fast, &slow, &fslots, &sslots, &format!("ctxless_sib {dir:?}"));
+
+        // Fractional main size (100.1) + start padding (30.2) matches `(w - inset) + inset` bit-for-bit.
+        let build_frac = |fb: bool| {
+            let mut st = LayoutStore::new();
+            st.begin_commit();
+            let mut g = LayoutStyle::rune_base(FlexDirection::Row);
+            g.set_grow(1.0);
+            set_min_main(&mut g, is_row, length(0.0));
+            let cg = add_node(&mut st, 2, 1, maybe_fallback(g, fb), None, &[]);
+            let mut rs = if is_row { fixed(dir, 100.1, 40.0) } else { fixed(dir, 40.0, 100.1) };
+            if is_row { rs.set_pad_left(30.2); } else { rs.set_pad_top(30.2); }
+            let r = add_node(&mut st, 1, 0, rs, None, &[cg]);
+            st.finish_flatten();
+            (st, r, [r, cg])
+        };
+        let (mut fast, fr, fslots) = build_frac(false);
+        let (mut slow, sr, sslots) = build_frac(true);
+        fast.compute_layout(fr, Size::MAX_CONTENT, zero);
+        slow.compute_layout(sr, Size::MAX_CONTENT, zero);
+        let rm = if is_row { fast.box_layout(fr).w } else { fast.box_layout(fr).h };
+        assert_eq!(rm.to_bits(), 0x42c8_3332u32, "{dir:?} fractional main reconstruction");
+        assert_tree_parity(&fast, &slow, &fslots, &sslots, &format!("frac_main {dir:?}"));
+    }
+}
+
+#[test]
+fn auto_height_row_height_sensitive_leaf_parity() {
+    let build = |fb: bool| {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let tall = add_node(&mut st, 3, 2, fixed(FlexDirection::Row, 20.0, 80.0), None, &[]);
+        let mut sens_s = LayoutStyle::rune_base(FlexDirection::Row);
+        sens_s.set_width(length(40.0));
+        let sens = add_node(&mut st, 4, 3, sens_s, Some(1), &[]);
+        let mut row_s = LayoutStyle::rune_base(FlexDirection::Row);
+        row_s.set_align_items(AlignItems::START);
+        let row = add_node(&mut st, 2, 1, maybe_fallback(row_s, fb), None, &[tall, sens]);
+        let mut outer_s = LayoutStyle::rune_base(FlexDirection::Column);
+        outer_s.set_width(length(200.0));
+        let outer = add_node(&mut st, 1, 0, outer_s, None, &[row]);
+        st.finish_flatten();
+        (st, outer, [outer, row, tall, sens])
+    };
+    let meas = |inp: LayoutInput, ctx: Option<usize>, s: &LayoutStyle| {
+        compute_leaf_layout(inp, s, |_, avail| {
+            if ctx != Some(3) { return Size::ZERO; }
+            let h = match avail.height {
+                AvailableSpace::Definite(h) => h,
+                _ => 20.0,
+            };
+            Size::new(40.0, h)
+        })
+    };
+    let (mut fast, fr, fslots) = build(false);
+    let (mut slow, sr, sslots) = build(true);
+    fast.compute_layout(fr, Size::MAX_CONTENT, meas);
+    slow.compute_layout(sr, Size::MAX_CONTENT, meas);
+    assert_eq!(fast.box_layout(fslots[3]).h.to_bits(), 80.0f32.to_bits());
+    assert_tree_parity(&fast, &slow, &fslots, &sslots, "row_height_sens_leaf");
 }
