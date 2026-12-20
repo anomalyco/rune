@@ -334,7 +334,8 @@ impl Tabs {
     }
 
     /// Builds the `tablist` and active `tabpanel` separately so callers can arrange them in any
-    /// layout.
+    /// layout. Only the selected tab gets the default `{key}-panel-{index}` `aria-controls` target
+    /// matching the mounted panel (unless overridden via [`TabItem::controls`]).
     pub fn build_parts(self) -> (El, Option<El>) {
         self.build_inner(true)
     }
@@ -389,7 +390,7 @@ impl Tabs {
                 return_acts.push(tab.return_activates);
             }
 
-            let panel_key = emit_panels.then(|| format!("{}-panel-{i}", self.key));
+            let panel_key = (emit_panels && is_selected).then(|| format!("{}-panel-{i}", self.key));
             trigger = aria_tab(trigger, i, count, is_selected, !tab.disabled).checked(is_selected);
             trigger = if tab.disabled {
                 trigger.disabled(true)
@@ -417,7 +418,7 @@ impl Tabs {
             }
             list = list.child(trigger);
 
-            if is_selected && let Some(panel_key) = panel_key {
+            if let Some(panel_key) = panel_key {
                 let mut panel = tab
                     .panel
                     .unwrap_or_else(el)

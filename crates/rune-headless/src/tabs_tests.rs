@@ -1,4 +1,7 @@
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Orientation, Runtime, col, el, row, text};
+use rune::{
+    A11yAuditOptions, A11yAuditRule, Cx, El, Env, Key, KeyEvent, Mods, Orientation, Runtime, col,
+    el, row, text,
+};
 
 use super::{TabActivation, TabItem, Tabs};
 
@@ -390,4 +393,130 @@ fn tabs_press_on_return_false_blocks_enter_and_keeps_space_in_manual_mode() {
     assert_eq!(rt.state.default_hits, 2);
     press_key(&mut rt, Key::Text(" ".into()));
     assert_eq!(rt.state.manual_hits, vec![1]);
+}
+
+#[test]
+fn tabs_controls_only_targets_mounted_panel_and_passes_dangling_controls_audit() {
+    #[derive(Default)]
+    struct App {
+        selected: usize,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let stacked = Tabs::new("tab")
+            .label("Sections")
+            .selected(s.selected)
+            .tab(TabItem::new("first", "First").panel(el().size(80.0, 24.0).child(text("One"))))
+            .tab(TabItem::new("second", "Second").panel(el().size(80.0, 24.0).child(text("Two"))))
+            .render_tab(|st| row().size(64.0, 24.0).child(text(st.label)))
+            .on_select(|a: &mut App, i, _| a.selected = i)
+            .build();
+
+        let (parts_list, parts_panel) = Tabs::new("parts")
+            .label("Parts")
+            .selected(s.selected)
+            .tab(TabItem::new("a", "A").panel(el().size(80.0, 24.0).child(text("PA"))))
+            .tab(TabItem::new("b", "B").panel(el().size(80.0, 24.0).child(text("PB"))))
+            .render_tab(|st| row().size(64.0, 24.0).child(text(st.label)))
+            .build_parts();
+
+        let none_selected = Tabs::new("none")
+            .label("None")
+            .selected_opt(None)
+            .tab(TabItem::new("x", "X").panel(el().size(80.0, 24.0)))
+            .tab(TabItem::new("y", "Y").panel(el().size(80.0, 24.0)))
+            .render_tab(|st| row().size(64.0, 24.0).child(text(st.label)))
+            .build();
+
+        let explicit = Tabs::new("exp")
+            .label("Explicit")
+            .selected(0)
+            .tab(
+                TabItem::new("e0", "E0")
+                    .controls("shared-panel")
+                    .trigger(row().size(48.0, 24.0)),
+            )
+            .tab(
+                TabItem::new("e1", "E1")
+                    .controls("shared-panel")
+                    .trigger(row().size(48.0, 24.0)),
+            )
+            .build();
+
+        let mut root = col()
+            .gap(4.0)
+            .child(stacked)
+            .child(parts_list)
+            .child(none_selected)
+            .child(explicit)
+            .child(el().key("shared-panel").role("tabpanel").label("Shared").size(80.0, 24.0));
+        if let Some(p) = parts_panel {
+            root = root.child(p);
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (320.0, 320.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let audit_opts = A11yAuditOptions::new().with_dangling_controls(true);
+    let dangling = |rt: &Runtime<App>| -> Vec<_> {
+        rt.a11y_audit_with(&audit_opts)
+            .into_iter()
+            .filter(|issue| issue.rule == A11yAuditRule::DanglingControls)
+            .collect()
+    };
+
+    assert!(
+        dangling(&rt).is_empty(),
+        "expected no DanglingControls issues: {:?}",
+        dangling(&rt)
+    );
+
+    let tree = rt.accessibility_json();
+    assert_eq!(
+        find_a11y(&tree, "tab-tab-0").unwrap()["controls"],
+        rune::rune_json::json!(["tab-panel-0"])
+    );
+    assert!(
+        find_a11y(&tree, "tab-tab-1").unwrap()["controls"].is_null(),
+        "unselected tab must omit default controls for unmounted panel"
+    );
+    assert_eq!(
+        find_a11y(&tree, "parts-tab-0").unwrap()["controls"],
+        rune::rune_json::json!(["parts-panel-0"])
+    );
+    assert!(find_a11y(&tree, "parts-tab-1").unwrap()["controls"].is_null());
+    assert!(find_a11y(&tree, "none-tab-0").unwrap()["controls"].is_null());
+    assert!(find_a11y(&tree, "none-tab-1").unwrap()["controls"].is_null());
+    assert_eq!(
+        find_a11y(&tree, "exp-tab-0").unwrap()["controls"],
+        rune::rune_json::json!(["shared-panel"])
+    );
+    assert_eq!(
+        find_a11y(&tree, "exp-tab-1").unwrap()["controls"],
+        rune::rune_json::json!(["shared-panel"])
+    );
+
+    // Selecting the second tab moves controls to tab 1 and clears tab 0.
+    rt.update(|_, tx| tx.focus("tab-tab-0", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Right);
+    assert_eq!(rt.state.selected, 1);
+    assert!(
+        dangling(&rt).is_empty(),
+        "expected no DanglingControls issues after switching tabs: {:?}",
+        dangling(&rt)
+    );
+    let tree2 = rt.accessibility_json();
+    assert!(find_a11y(&tree2, "tab-tab-0").unwrap()["controls"].is_null());
+    assert_eq!(
+        find_a11y(&tree2, "tab-tab-1").unwrap()["controls"],
+        rune::rune_json::json!(["tab-panel-1"])
+    );
+    assert!(find_a11y(&tree2, "parts-tab-0").unwrap()["controls"].is_null());
+    assert_eq!(
+        find_a11y(&tree2, "parts-tab-1").unwrap()["controls"],
+        rune::rune_json::json!(["parts-panel-1"])
+    );
 }
