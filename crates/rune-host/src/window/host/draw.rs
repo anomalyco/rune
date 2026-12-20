@@ -554,15 +554,35 @@ impl WindowFrame<'_> {
     #[cfg(target_os = "macos")]
     fn prepare_macos_acquire(&mut self) -> bool {
         let may_restore = self.host.life.shown() && self.host.life.uncovered() || self.host.launcher();
+        let rt = self.host.app.rt();
+        let want_after = !self.state.hidden
+            && (rt.has_pending_after_presented() || rt.wants_present_feedback());
+        let keep_after = want_after
+            || self.host.after_presented.has_pending_drawable()
+            || rt.has_pending_present_confirmations()
+            || self.host.has_metal_pose_lease_or_undrained();
+        let obs_on = self.host.frame_reports.obs_fast_path_target().is_some();
         if let Some(l) = self.host.win.as_mut() {
             if may_restore {
                 let _ = l.restore_hidden_drawable_internal();
             }
-            if !self.state.hidden
-                && (self.host.app.rt().has_pending_after_presented()
-                    || self.host.app.rt().wants_present_feedback())
-            {
+            if want_after {
                 l.ensure_after_presented_hook();
+            }
+            if let Some(log) = l.native.present_log.as_ref() {
+                if !keep_after && log.has_temporary_callbacks() {
+                    log.set_after_presented_active(false);
+                }
+                let hw_period = l.native.pacing.as_ref().map(|p| p.hw_period());
+                if obs_on && let Some(period) = hw_period {
+                    log.set_expected_period(period);
+                }
+                log.set_obs_active(obs_on);
+                let tracks_fifo = !self.state.hidden
+                    && !self.state.live_resize
+                    && !l.native.materials.presents_with_transaction()
+                    && crate::window::surface::present_mode_tracks_fifo_drain(l.config.present_mode);
+                log.note_fifo_acquire(if tracks_fifo { self.state.target } else { None }, hw_period);
             }
         }
         let (Some(l), Some((gpu, _))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else {
