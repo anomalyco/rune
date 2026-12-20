@@ -1,7 +1,7 @@
 //! Portable polling filesystem watcher backed by [`crate::WalkDir`].
 //!
 //! Used directly via [`PollWatcher`] / [`crate::Watcher::new_polling`] and as the default backend
-//! on platforms without a native watcher (macOS, BSDs, and other targets).
+//! on platforms without a native watcher (BSDs, Android, iOS, and other targets).
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;

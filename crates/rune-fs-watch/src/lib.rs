@@ -6,12 +6,18 @@
 //! - Windows (`target_os = "windows"`): overlapped `ReadDirectoryChangesW` with a manual-reset
 //!   stop event, `WaitForMultipleObjects`, and `CancelIoEx` + `GetOverlappedResult` before
 //!   releasing the notification buffer.
-//! - Other targets (macOS, BSDs, Android, iOS, and explicit [`PollWatcher`] /
+//! - macOS (`target_os = "macos"`): `CoreServices` `FSEvents` (`FSEventStream` with
+//!   `kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer |
+//!   kFSEventStreamCreateFlagWatchRoot`) on a shared serial `libdispatch` queue with
+//!   synchronous barrier teardown.
+//! - Other targets (BSDs, Android, iOS, and explicit [`PollWatcher`] /
 //!   [`Watcher::new_polling`]): portable interval scanner backed by [`WalkDir`].
 
 mod event;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 mod poll;
 mod walk;
 #[cfg(target_os = "windows")]
@@ -71,6 +77,8 @@ pub(crate) fn normalize_path(path: &Path) -> PathBuf {
 enum Backend {
     #[cfg(target_os = "linux")]
     Linux(linux::LinuxWatcher),
+    #[cfg(target_os = "macos")]
+    Macos(macos::MacosWatcher),
     #[cfg(target_os = "windows")]
     Win32(win32::Win32Watcher),
     Poll(PollWatcher),
@@ -94,8 +102,8 @@ impl WatchConfig {
 
     /// Controls whether recursive watches descend into symlinked directories with cycle detection.
     ///
-    /// Applies to Linux `inotify` and [`PollWatcher`] backends; Windows `ReadDirectoryChangesW`
-    /// does not traverse directory symlinks. Defaults to `false`.
+    /// Applies to Linux `inotify` and [`PollWatcher`] backends; macOS `FSEvents` and Windows
+    /// `ReadDirectoryChangesW` do not traverse directory symlinks. Defaults to `false`.
     #[inline]
     #[must_use]
     pub const fn follow_symlinks(mut self, yes: bool) -> Self {
@@ -114,8 +122,8 @@ impl WatchConfig {
 /// Cross-platform filesystem watcher using the native OS backend when available and falling back
 /// to [`PollWatcher`] elsewhere.
 ///
-/// Dropping a `Watcher` signals its background thread to exit immediately and joins it before
-/// returning.
+/// Dropping a `Watcher` stops delivery, signals its background thread (or drains its OS
+/// dispatch queue on macOS), and waits for shutdown to complete before returning.
 pub struct Watcher {
     backend: Backend,
 }
@@ -133,8 +141,8 @@ where
 }
 
 impl Watcher {
-    /// Creates a watcher using `inotify` on Linux, `ReadDirectoryChangesW` on Windows, and
-    /// [`PollWatcher`] with [`DEFAULT_POLL_INTERVAL`] on other platforms.
+    /// Creates a watcher using `inotify` on Linux, `FSEvents` on macOS, `ReadDirectoryChangesW` on
+    /// Windows, and [`PollWatcher`] with [`DEFAULT_POLL_INTERVAL`] on other platforms.
     pub fn new<F>(handler: F) -> Result<Self>
     where
         F: FnMut(Result<WatchEvent>) + Send + 'static,
@@ -159,14 +167,16 @@ impl Watcher {
         Self::new_polling_inner(Box::new(handler), interval, false)
     }
 
-    /// Returns `true` when backed by a native OS event watcher (`inotify` on Linux or
-    /// `ReadDirectoryChangesW` on Windows) rather than [`PollWatcher`].
+    /// Returns `true` when backed by a native OS event watcher (`inotify` on Linux, `FSEvents` on
+    /// macOS, or `ReadDirectoryChangesW` on Windows) rather than [`PollWatcher`].
     #[inline]
     #[must_use]
     pub fn is_event_driven(&self) -> bool {
         match &self.backend {
             #[cfg(target_os = "linux")]
             Backend::Linux(_) => true,
+            #[cfg(target_os = "macos")]
+            Backend::Macos(_) => true,
             #[cfg(target_os = "windows")]
             Backend::Win32(_) => true,
             Backend::Poll(_) => false,
@@ -180,6 +190,13 @@ impl Watcher {
                 backend: Backend::Linux(linux::LinuxWatcher::new(handler, config.follow_symlinks)?),
             })
         }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = config;
+            Ok(Self {
+                backend: Backend::Macos(macos::MacosWatcher::new(handler)?),
+            })
+        }
         #[cfg(target_os = "windows")]
         {
             let _ = config;
@@ -187,7 +204,7 @@ impl Watcher {
                 backend: Backend::Win32(win32::Win32Watcher::new(handler)),
             })
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             Self::new_polling_inner(handler, DEFAULT_POLL_INTERVAL, config.follow_symlinks)
         }
@@ -211,6 +228,8 @@ impl Watcher {
         match &mut self.backend {
             #[cfg(target_os = "linux")]
             Backend::Linux(inner) => inner.watch(path, mode),
+            #[cfg(target_os = "macos")]
+            Backend::Macos(inner) => inner.watch(path, mode),
             #[cfg(target_os = "windows")]
             Backend::Win32(inner) => inner.watch(path, mode),
             Backend::Poll(inner) => inner.watch(path, mode),
@@ -224,6 +243,8 @@ impl Watcher {
         match &mut self.backend {
             #[cfg(target_os = "linux")]
             Backend::Linux(inner) => inner.unwatch(path),
+            #[cfg(target_os = "macos")]
+            Backend::Macos(inner) => inner.unwatch(path),
             #[cfg(target_os = "windows")]
             Backend::Win32(inner) => inner.unwatch(path),
             Backend::Poll(inner) => inner.unwatch(path),
@@ -236,6 +257,8 @@ impl fmt::Debug for Watcher {
         let kind = match &self.backend {
             #[cfg(target_os = "linux")]
             Backend::Linux(_) => "linux-inotify",
+            #[cfg(target_os = "macos")]
+            Backend::Macos(_) => "macos-fsevents",
             #[cfg(target_os = "windows")]
             Backend::Win32(_) => "win32-rdcw",
             Backend::Poll(_) => "poll",

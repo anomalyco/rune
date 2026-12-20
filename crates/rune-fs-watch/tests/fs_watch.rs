@@ -651,3 +651,63 @@ fn linux_follow_symlinks_dual_aliases_survive_first_symlink_removal() {
         has_file_name(ev, "sentinel.txt")
     });
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_fsevents_is_event_driven_and_filters_non_recursive_and_single_file() {
+    let tmp = TempDir::new("macos-fsevents");
+    let root = tmp.path();
+    let sub = root.join("sub");
+    fs::create_dir(&sub).expect("mkdir sub");
+
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = Watcher::new(move |event| {
+        tx.send(event).ok();
+    })
+    .expect("create macos watcher");
+    assert!(watcher.is_event_driven());
+
+    watcher
+        .watch(root, RecursiveMode::NonRecursive)
+        .expect("watch root non-recursively");
+    std::thread::sleep(Duration::from_millis(50));
+    while rx.try_recv().is_ok() {}
+
+    fs::write(sub.join("ignored.txt"), "deep").expect("write grandchild");
+    fs::write(root.join("direct.txt"), "top").expect("write direct child");
+    wait_for(&rx, Duration::from_secs(5), |ev| {
+        assert!(
+            !has_file_name(ev, "ignored.txt"),
+            "non-recursive watch delivered grandchild event: {ev:?}"
+        );
+        has_file_name(ev, "direct.txt")
+    });
+    watcher.unwatch(root).expect("unwatch root");
+
+    let target = root.join("target.txt");
+    let sibling = root.join("sibling.txt");
+    fs::write(&target, "v1").expect("create target");
+    fs::write(&sibling, "s1").expect("create sibling");
+    watcher
+        .watch(&target, RecursiveMode::NonRecursive)
+        .expect("watch single file");
+    std::thread::sleep(Duration::from_millis(50));
+    while rx.try_recv().is_ok() {}
+
+    fs::write(&sibling, "s2").expect("modify sibling");
+    fs::write(&target, "v2").expect("modify target");
+    wait_for(&rx, Duration::from_secs(5), |ev| {
+        assert!(
+            !has_file_name(ev, "sibling.txt"),
+            "single-file watch delivered sibling event: {ev:?}"
+        );
+        has_file_name(ev, "target.txt")
+    });
+
+    fs::remove_file(&target).expect("remove target");
+    watcher.unwatch(&target).expect("unwatch removed target");
+    assert!(matches!(watcher.unwatch(&target), Err(Error::WatchNotFound(_))));
+
+    drop(watcher);
+    assert_disconnected(&rx, Duration::from_millis(500));
+}
