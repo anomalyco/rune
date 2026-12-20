@@ -12,7 +12,7 @@ mod lanes;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use super::draw::{NodeShape, boundary, outline, outline_with_radius};
+use super::draw::{ClusterChains, NodeShape, boundary, outline, outline_with_radius};
 use super::fan::{FanEnd, departure, spread};
 use super::grid::{Grid, overlaps};
 use super::layered::Placed;
@@ -43,14 +43,15 @@ pub(crate) struct Ctx<'a> {
     pub ends: Vec<(usize, usize)>,
     /// Centres in layout axes, in the order of `sizes`.
     centers: Vec<[f32; 2]>,
-    /// Node outlines in layout axes.
-    outlines: Vec<Vec<[f32; 2]>>,
+    /// Node and cluster-stop outlines in layout axes, stored flat in CSR layout.
+    outlines: Outlines,
     /// Port offsets `[start, end]` per edge, across the rank axis, for ends moved apart from
     /// others on the same side of a node ([`Ctx::fanned`]).
     slots: Vec<[Option<f32>; 2]>,
-    /// The subgraphs each of `sizes` sits in, innermost last ([`Ctx::homes`]); an edge keeps out
-    /// of every other subgraph's box.
-    homes: Vec<Vec<usize>>,
+    /// Flat CSR offsets and entries for the subgraphs each of `sizes` sits in, innermost last
+    /// ([`Ctx::homes`]); an edge keeps out of every other subgraph's box.
+    home_off: Vec<usize>,
+    home_items: Vec<usize>,
     /// The subgraph each of `sizes` past the nodes is.
     stops: Vec<usize>,
     /// Whether edge `i` shares its unordered endpoints with another edge.
@@ -72,6 +73,47 @@ pub(crate) struct Ctx<'a> {
 }
 
 type CachedRoute = (Vec<[f32; 2]>, Option<[f32; 2]>);
+
+/// Flat CSR storage for node and cluster-stop outlines in layout axes.
+///
+/// Implements [`std::ops::Index`] so the child module `lanes` keeps reading `self.outlines[v]`
+/// directly as `&[[f32; 2]]`.
+struct Outlines {
+    off: Vec<usize>,
+    pts: Vec<[f32; 2]>,
+}
+
+impl Outlines {
+    fn with_capacity(rows: usize) -> Self {
+        if rows == 0 {
+            return Self { off: Vec::new(), pts: Vec::new() };
+        }
+        let mut off = Vec::with_capacity(rows + 1);
+        off.push(0);
+        Self { off, pts: Vec::with_capacity(rows * 4) }
+    }
+
+    fn push(&mut self, pts: &[[f32; 2]], across: bool) {
+        if self.off.is_empty() {
+            self.off.push(0);
+        }
+        if across {
+            self.pts.extend(pts.iter().map(|&p| [p[1], p[0]]));
+        } else {
+            self.pts.extend_from_slice(pts);
+        }
+        self.off.push(self.pts.len());
+    }
+}
+
+impl std::ops::Index<usize> for Outlines {
+    type Output = [[f32; 2]];
+
+    #[inline]
+    fn index(&self, i: usize) -> &Self::Output {
+        &self.pts[self.off[i]..self.off[i + 1]]
+    }
+}
 
 /// Scratch buffers reused across [`Ctx::clear_segment`] probes within one routing pass.
 #[derive(Default)]
@@ -95,7 +137,11 @@ pub(crate) struct Route {
 impl<'a> Ctx<'a> {
     pub(crate) fn new(placed: &'a Placed, sizes: &[[f32; 2]], shapes: Vec<NodeShape>, labels: Vec<Option<[f32; 2]>>, across: bool, ends: Vec<(usize, usize)>, rect_radius: f32) -> Self {
         let swap = |p: [f32; 2]| if across { [p[1], p[0]] } else { p };
-        let outlines = (0..sizes.len()).map(|v| outline_with_radius(shapes[v], swap(placed.centers[v]), sizes[v], rect_radius).into_iter().map(swap).collect()).collect();
+        let mut outlines = Outlines::with_capacity(sizes.len());
+        for v in 0..sizes.len() {
+            let pts = outline_with_radius(shapes[v], swap(placed.centers[v]), sizes[v], rect_radius);
+            outlines.push(&pts, across);
+        }
         let centers = placed.centers.clone();
         let twins = compute_twins(&ends);
         let node_boxes: Vec<[f32; 4]> = (0..sizes.len())
@@ -122,23 +168,55 @@ impl<'a> Ctx<'a> {
         let cluster_grid = Grid::new_mapped(&cluster_rects, |x| x.1);
         Ctx {
             placed, sizes: sizes.to_vec(), shapes, labels, across, ends, centers, outlines,
-            slots: Vec::new(), homes: Vec::new(), stops: Vec::new(), twins,
+            slots: Vec::new(), home_off: Vec::new(), home_items: Vec::new(), stops: Vec::new(), twins,
             node_boxes, node_grid, label_rects, label_grid, cluster_rects, cluster_grid,
             cached_flip: false, cached: Vec::new(), scratch: RefCell::default(),
         }
     }
 
-    /// The subgraphs each node sits in, innermost last, given per subgraph as its chain from the
-    /// outermost. Call after [`Ctx::cluster_ends`]: a subgraph an edge stops on is its end's home.
-    pub(crate) fn homes(mut self, nodes: impl IntoIterator<Item = Vec<usize>>, chains: &[Vec<usize>]) -> Self {
-        self.homes = nodes.into_iter().collect();
-        self.homes.extend(self.stops.iter().map(|&c| chains[c].clone()));
+    /// The subgraphs each node sits in, innermost last, given each node's innermost cluster and
+    /// `chains` (each subgraph's chain from the outermost). Call after [`Ctx::cluster_ends`]: a
+    /// subgraph an edge stops on is its end's home.
+    pub(crate) fn homes(mut self, node_clusters: &[Option<usize>], chains: &ClusterChains) -> Self {
+        self.home_off.clear();
+        self.home_items.clear();
+        let rows = node_clusters.len() + self.stops.len();
+        if rows == 0 || chains.is_empty() {
+            return self;
+        }
+        let total: usize = node_clusters.iter().flatten().chain(&self.stops).map(|&c| chains.of(c).len()).sum();
+        if total == 0 {
+            return self;
+        }
+        self.home_off.reserve(rows + 1);
+        self.home_items.reserve(total);
+        self.home_off.push(0);
+        for &c in node_clusters {
+            if let Some(c) = c {
+                self.home_items.extend_from_slice(chains.of(c));
+            }
+            self.home_off.push(self.home_items.len());
+        }
+        for &c in &self.stops {
+            self.home_items.extend_from_slice(chains.of(c));
+            self.home_off.push(self.home_items.len());
+        }
         self
+    }
+
+    /// Node or cluster-stop `i`'s outline in layout axes.
+    fn outline(&self, i: usize) -> &[[f32; 2]] {
+        &self.outlines[i]
+    }
+
+    /// The subgraphs enclosing node or cluster-stop `i`, innermost last.
+    fn home(&self, i: usize) -> &[usize] {
+        &self.home_items[self.home_off[i]..self.home_off[i + 1]]
     }
 
     /// Whether node or cluster-stop `v` sits inside cluster `c`.
     fn in_home(&self, v: usize, c: usize) -> bool {
-        self.homes.get(v).is_some_and(|h| h.contains(&c))
+        v < self.home_off.len().saturating_sub(1) && self.home(v).contains(&c)
     }
 
     /// Stops edge ends on subgraph borders, `[start, end]` per edge: each subgraph named joins as
@@ -154,7 +232,8 @@ impl<'a> Ctx<'a> {
                         let [x0, y0, x1, y1] = b.1;
                         let (c, size) = ([(x0 + x1) / 2.0, (y0 + y1) / 2.0], self.screen([x1 - x0, y1 - y0]));
                         let shape = NodeShape::Rect;
-                        self.outlines.push(outline(shape, self.screen(c), size).into_iter().map(|p| self.screen(p)).collect());
+                        let pts = outline(shape, self.screen(c), size);
+                        self.outlines.push(&pts, self.across);
                         self.centers.push(c);
                         self.sizes.push(size);
                         self.shapes.push(shape);
@@ -299,7 +378,7 @@ impl<'a> Ctx<'a> {
     fn port_within(&self, v: usize, x: f32, s: f32) -> [f32; 2] {
         let c = self.centers[v];
         let x = x.clamp(c[0] - self.fan_reach(v), c[0] + self.fan_reach(v));
-        let poly = &self.outlines[v];
+        let poly = self.outline(v);
         let mut best: Option<f32> = None;
         for i in 0..poly.len() {
             let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
@@ -323,7 +402,7 @@ impl<'a> Ctx<'a> {
     /// Right-most `x` on node `v`'s screen-space outline at screen coordinate `y`,
     /// falling back to its bounding-box right edge if no segment crosses `y`.
     pub(crate) fn right_outline_x(&self, v: usize, y: f32) -> f32 {
-        let poly = &self.outlines[v];
+        let poly = self.outline(v);
         let mut best: Option<f32> = None;
         for i in 0..poly.len() {
             let a = self.screen(poly[i]);
@@ -345,7 +424,7 @@ impl<'a> Ctx<'a> {
         if (p[0] - c[0]).abs() > s[0] / 2.0 + gap || (p[1] - c[1]).abs() > s[1] / 2.0 + gap {
             return true;
         }
-        let poly = &self.outlines[v];
+        let poly = self.outline(v);
         !inside(poly, p) && (0..poly.len()).all(|i| seg_dist(p, poly[i], poly[(i + 1) % poly.len()]) > gap)
     }
 
