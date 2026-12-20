@@ -188,6 +188,14 @@ impl PaintKeep {
         &self.same_topo.clean_spans
     }
 
+    /// Tests: returns `true` when the last `keep_begin` observed the same global `EPOCH` that
+    /// `note_same_id_topo` recorded after `apply` (no concurrent `next_epoch` between them).
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)] pub fn same_topo_epoch_matched_last_paint(&self) -> bool {
+        self.prev_paint_epoch == Some(self.same_topo.epoch_after_apply)
+    }
+
     #[inline]
     #[doc(hidden)] pub fn is_recording(&self) -> bool {
         self.recording
