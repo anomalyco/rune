@@ -720,7 +720,7 @@ fn clamped_percent_max_w_recomputes_when_other_parent_width_percent_fields_exist
             "min-width > max-width",
             LayoutStyle::from(&Style {
                 min_size: Size {
-                    width: LengthPercentageAuto::length(700.0),
+                    width: LengthPercentageAuto::length(760.0),
                     height: LengthPercentageAuto::AUTO,
                 },
                 ..base.clone()
