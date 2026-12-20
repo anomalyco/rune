@@ -302,36 +302,33 @@ impl<S: 'static> SharedIslandRuntime<S> {
         if self.hooks.as_ref().is_none_or(|h| h.turn_scope.is_none() || h.turn_scope_open) {
             return f(self);
         }
-        self.in_turn_scope_cold(f)
+        let mut f = Some(f);
+        let mut out = None;
+        self.in_turn_scope_cold_dyn(&mut |rt| {
+            out = Some(f.take().expect("turn scope invoked once")(rt));
+        });
+        out.expect("turn scope produced result")
     }
 
     #[cold]
-    fn in_turn_scope_cold<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+    #[inline(never)]
+    fn in_turn_scope_cold_dyn(&mut self, f: &mut dyn FnMut(&mut Self)) {
         let Some(scope) = self.hooks.as_ref().and_then(|h| h.turn_scope) else {
-            return f(self);
+            f(self);
+            return;
         };
-        let key = self.core.as_ref().and_then(RuntimeCore::window_key_rc);
-        self.run_turn_scope_hook(scope, key.as_deref(), true);
-        struct Guard<'a, S: 'static> {
-            rt: &'a mut SharedIslandRuntime<S>,
-            scope: crate::app::TurnScope<S>,
-            key: Option<Rc<str>>,
-        }
-        impl<S: 'static> Drop for Guard<'_, S> {
-            fn drop(&mut self) {
-                if let Some(h) = self.rt.hooks.as_mut() {
-                    h.turn_scope_open = false;
-                }
-                self.rt.run_turn_scope_hook(self.scope, self.key.as_deref(), false);
-            }
-        }
-        if let Some(h) = self.hooks.as_mut() {
-            h.turn_scope_open = true;
-        }
-        let guard = Guard { rt: self, scope, key };
-        f(guard.rt)
+        run_in_turn_scope_cold(&mut IslandTurnScope { rt: self, scope, f });
     }
 
+    #[inline]
+    fn note_mutated(&mut self, mutated: bool) {
+        if mutated {
+            self.seen_version = self.state.bump();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
     fn run_turn_scope_hook(&mut self, scope: crate::app::TurnScope<S>, key: Option<&str>, enter: bool) {
         let (mut payload, _loc) = erased::run_caught_if_enabled(&self.core, &mut || {
             let state = &mut *self.state.borrow_mut();
@@ -352,6 +349,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
         self.in_turn_scope(|rt| rt.with_driver_unscoped(f));
     }
 
+    #[inline(never)]
     fn with_driver_unscoped(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
         let mut mutated = false;
         {
@@ -372,9 +370,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
                 self.last_redraw_key = Some(key_fn(&state));
             }
         }
-        if mutated {
-            self.seen_version = self.state.bump();
-        }
+        self.note_mutated(mutated);
     }
 
     #[inline(never)]
@@ -414,6 +410,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
     }
 
     /// Drains `AppHandle::update` / `update_if` closures and returns `(had_updates, any_stale)`.
+    #[inline(never)]
     #[doc(hidden)] pub fn drain_updates_checked(&mut self) -> (bool, bool) {
         if !self.is_primary {
             return (false, false);
@@ -422,7 +419,15 @@ impl<S: 'static> SharedIslandRuntime<S> {
         let updates = shared.take_updates();
         let had_updates = !updates.is_empty();
         let mut any_stale = if had_updates {
-            self.in_turn_scope(|rt| rt.drain_updates_unscoped(updates))
+            self.in_turn_scope(|rt| {
+                let mut iter = updates.into_iter();
+                let summary = drain_update_steps(iter.len(), None, &mut || {}, &mut || {
+                    iter.next().map(|update| rt.run_single_update_unscoped(update))
+                });
+                drop(iter);
+                rt.note_mutated(summary.any_changed);
+                summary.any_stale
+            })
         } else {
             false
         };
@@ -453,46 +458,22 @@ impl<S: 'static> SharedIslandRuntime<S> {
             return (false, false);
         }
         self.in_turn_scope(|rt| {
-            let mut had_updates = false;
-            let mut any_changed = false;
-            let mut any_stale = false;
-            for _ in 0..budget {
-                if !is_alive() || shared.core.is_closed() {
-                    shared.purge_island_updates(island_id);
-                    break;
-                }
-                let Some(update) = shared.pop_island_update(island_id) else {
-                    break;
-                };
-                had_updates = true;
-                let (stale, changed) = rt.run_single_update_unscoped(update);
-                any_stale |= stale;
-                any_changed |= changed;
-            }
-            if !is_alive() || shared.core.is_closed() {
-                shared.purge_island_updates(island_id);
-            }
-            if any_changed {
-                rt.seen_version = rt.state.bump();
-            }
-            (had_updates, any_stale)
+            let summary = drain_update_steps(
+                budget,
+                Some((&shared.core, is_alive)),
+                &mut || shared.purge_island_updates(island_id),
+                &mut || {
+                    shared
+                        .pop_island_update(island_id)
+                        .map(|update| rt.run_single_update_unscoped(update))
+                },
+            );
+            rt.note_mutated(summary.any_changed);
+            (summary.had_updates, summary.any_stale)
         })
     }
 
-    fn drain_updates_unscoped(&mut self, updates: Vec<crate::app::Update<S>>) -> bool {
-        let mut any_changed = false;
-        let mut any_stale = false;
-        for update in updates {
-            let (stale, changed) = self.run_single_update_unscoped(update);
-            any_stale |= stale;
-            any_changed |= changed;
-        }
-        if any_changed {
-            self.seen_version = self.state.bump();
-        }
-        any_stale
-    }
-
+    #[inline(never)]
     fn run_single_update_unscoped(&mut self, update: crate::app::Update<S>) -> (bool, bool) {
         let mut update = Some(update);
         self.run_update_unscoped(erased::UpdateKind::Queued, true, &mut |state, tx| {
@@ -569,48 +550,52 @@ impl<S: 'static> SharedIslandRuntime<S> {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[doc(hidden)] pub fn run_on_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse> {
         let hook = self.on_quit_request?;
-        Some(self.in_turn_scope(|rt| rt.run_on_quit_request_unscoped(hook, reason)))
+        let mut resp = crate::QuitResponse::Quit;
+        self.run_quit_hook(
+            crate::quit::ScopedQuit::Request(reason),
+            "an `on_quit_request` hook",
+            &mut |state, tx| {
+                resp = hook.call(state, reason, tx);
+                true
+            },
+        );
+        Some(resp)
     }
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] #[doc(hidden)] pub fn with_on_rest(mut self, f: Option<fn(&mut S, &mut Tx) -> bool>) -> Self { self.on_rest = f; self }
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] #[doc(hidden)] pub fn with_on_active_trim(mut self, f: Option<fn(&mut S, &mut Tx) -> bool>) -> Self { self.on_active_trim = f; self }
     #[doc(hidden)] pub fn with_redraw_key(mut self, f: Option<RedrawKey<S>>) -> Self { self.redraw_key = f; self }
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] #[doc(hidden)] pub fn run_on_rest(&mut self) -> bool { self.on_rest.is_some_and(|f| self.in_turn_scope(|rt| rt.run_update_if_hook("an `on_rest` hook", f))) }
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] #[doc(hidden)] pub fn run_on_active_trim(&mut self) -> bool { self.on_active_trim.is_some_and(|f| self.in_turn_scope(|rt| rt.run_update_if_hook("an `on_active_trim` hook", f))) }
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] #[doc(hidden)] pub fn run_on_rest(&mut self) -> bool { self.run_update_if_hook("an `on_rest` hook", self.on_rest) }
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] #[doc(hidden)] pub fn run_on_active_trim(&mut self) -> bool { self.run_update_if_hook("an `on_active_trim` hook", self.on_active_trim) }
 
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    fn run_update_if_hook(&mut self, name: &'static str, mut f: fn(&mut S, &mut Tx) -> bool) -> bool {
-        let (stale, mutated) = self.run_update_unscoped(erased::UpdateKind::Hook(name), false, &mut f);
-        if mutated { self.seen_version = self.state.bump(); }
-        stale || mutated
+    #[inline(never)]
+    fn run_update_if_hook(&mut self, name: &'static str, hook: Option<fn(&mut S, &mut Tx) -> bool>) -> bool {
+        let Some(mut f) = hook else { return false };
+        self.in_turn_scope(|rt| {
+            let (stale, mutated) = rt.run_update_unscoped(erased::UpdateKind::Hook(name), false, &mut f);
+            rt.note_mutated(mutated);
+            stale || mutated
+        })
     }
 
-    /// Runs the primary app's [`App::on_quit`](crate::App::on_quit) hook synchronously under a
-    /// scoped quitting state so `rune::quitting()` is true during the callback and clears on
-    /// return (safe if the page is later restored from bfcache).
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    fn run_on_quit_request_unscoped(
+    /// Runs a quit-lifecycle hook synchronously under a scoped quitting state so `rune::quitting()`
+    /// reflects `scope` during the callback and clears on return (safe across bfcache restore).
+    #[inline(never)]
+    fn run_quit_hook(
         &mut self,
-        hook: crate::app::QuitRequestHook<S>,
-        reason: crate::QuitReason,
-    ) -> crate::QuitResponse {
-        let mut resp = crate::QuitResponse::Quit;
-        let mut mutated = false;
-        erased::run_in_quit_scope(crate::quit::ScopedQuit::Request(reason), &mut || {
-            mutated = self
-                .run_update_unscoped(
-                    erased::UpdateKind::AlwaysChanged("an `on_quit_request` hook"),
-                    false,
-                    &mut |state, tx| {
-                        resp = hook.call(state, reason, tx);
-                        true
-                    },
-                )
-                .1;
+        scope: crate::quit::ScopedQuit,
+        name: &'static str,
+        invoke: &mut dyn FnMut(&mut S, &mut Tx) -> bool,
+    ) {
+        self.in_turn_scope(|rt| {
+            let mut mutated = false;
+            erased::run_in_quit_scope(scope, &mut || {
+                mutated = rt
+                    .run_update_unscoped(erased::UpdateKind::AlwaysChanged(name), false, invoke)
+                    .1;
+            });
+            rt.note_mutated(mutated);
         });
-        if mutated {
-            self.seen_version = self.state.bump();
-        }
-        resp
     }
 
     #[doc(hidden)] pub fn run_on_quit(&mut self) -> bool {
@@ -620,26 +605,14 @@ impl<S: 'static> SharedIslandRuntime<S> {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[doc(hidden)] pub fn run_on_quit_with_reason(&mut self, reason: crate::QuitReason) -> bool {
         let Some(f) = self.on_quit else { return false };
-        self.in_turn_scope(|rt| rt.run_on_quit_unscoped(f, reason))
-    }
-
-    fn run_on_quit_unscoped(&mut self, f: fn(&mut S, &mut Tx), reason: crate::QuitReason) -> bool {
-        let mut mutated = false;
-        erased::run_in_quit_scope(crate::quit::ScopedQuit::Quitting(reason), &mut || {
-            mutated = self
-                .run_update_unscoped(
-                    erased::UpdateKind::AlwaysChanged("an `on_quit` hook"),
-                    false,
-                    &mut |state, tx| {
-                        f(state, tx);
-                        true
-                    },
-                )
-                .1;
-        });
-        if mutated {
-            self.seen_version = self.state.bump();
-        }
+        self.run_quit_hook(
+            crate::quit::ScopedQuit::Quitting(reason),
+            "an `on_quit` hook",
+            &mut |state, tx| {
+                f(state, tx);
+                true
+            },
+        );
         true
     }
 
@@ -660,4 +633,95 @@ impl<S: 'static> SharedIslandRuntime<S> {
             rt.dev_state.as_ref().map(|ds| ds.save(&*state))
         })
     }
+}
+
+trait IslandTurnScopeHost {
+    fn window_key_rc(&self) -> Option<Rc<str>>;
+    fn set_open(&mut self, open: bool);
+    fn run_hook(&mut self, key: Option<&str>, enter: bool);
+    fn run_body(&mut self);
+}
+
+const _: Option<&dyn IslandTurnScopeHost> = None;
+
+struct IslandTurnScope<'a, 'f, S: 'static> {
+    rt: &'a mut SharedIslandRuntime<S>,
+    scope: crate::app::TurnScope<S>,
+    f: &'a mut (dyn FnMut(&mut SharedIslandRuntime<S>) + 'f),
+}
+
+impl<S: 'static> IslandTurnScopeHost for IslandTurnScope<'_, '_, S> {
+    fn window_key_rc(&self) -> Option<Rc<str>> {
+        self.rt.core.as_ref().and_then(RuntimeCore::window_key_rc)
+    }
+
+    fn set_open(&mut self, open: bool) {
+        if let Some(h) = self.rt.hooks.as_mut() {
+            h.turn_scope_open = open;
+        }
+    }
+
+    fn run_hook(&mut self, key: Option<&str>, enter: bool) {
+        self.rt.run_turn_scope_hook(self.scope, key, enter);
+    }
+
+    fn run_body(&mut self) {
+        (self.f)(self.rt);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn run_in_turn_scope_cold(host: &mut dyn IslandTurnScopeHost) {
+    let key = host.window_key_rc();
+    host.run_hook(key.as_deref(), true);
+    struct Guard<'a> {
+        host: &'a mut dyn IslandTurnScopeHost,
+        key: Option<Rc<str>>,
+    }
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.host.set_open(false);
+            self.host.run_hook(self.key.as_deref(), false);
+        }
+    }
+    host.set_open(true);
+    let guard = Guard { host, key };
+    guard.host.run_body();
+}
+
+struct DrainSummary {
+    had_updates: bool,
+    any_stale: bool,
+    any_changed: bool,
+}
+
+#[inline(never)]
+fn drain_update_steps(
+    budget: usize,
+    alive: Option<(&crate::app::SharedCore, &dyn Fn() -> bool)>,
+    purge: &mut dyn FnMut(),
+    step: &mut dyn FnMut() -> Option<(bool, bool)>,
+) -> DrainSummary {
+    let mut summary = DrainSummary {
+        had_updates: false,
+        any_stale: false,
+        any_changed: false,
+    };
+    for _ in 0..budget {
+        if let Some((core, is_alive)) = alive && (!is_alive() || core.is_closed()) {
+            purge();
+            break;
+        }
+        let Some((stale, changed)) = step() else {
+            break;
+        };
+        summary.had_updates = true;
+        summary.any_stale |= stale;
+        summary.any_changed |= changed;
+    }
+    if let Some((core, is_alive)) = alive && (!is_alive() || core.is_closed()) {
+        purge();
+    }
+    summary
 }
