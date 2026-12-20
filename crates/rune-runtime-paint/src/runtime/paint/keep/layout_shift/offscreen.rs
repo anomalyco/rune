@@ -149,8 +149,8 @@ fn inh_cold_allows_offscreen_skip(pcold: &InhCold) -> bool {
         && !pcold.screen_units.any()
         && pcold.rigid_corr == [0.0; 2]
         && pcold.rigid_gliding == [false; 2]
-        && pcold.snap_steady == [0.0; 2]
-        && pcold.snap_contain == [0.0; 2]
+        && pcold.snap_steady.iter().all(|v| v.is_finite())
+        && pcold.snap_contain.iter().all(|v| v.is_finite())
         && pcold.clip_spill.is_none()
         && pcold.scroll_dy_err.is_finite()
         && pcold.scroll_rigid_err.is_finite()
