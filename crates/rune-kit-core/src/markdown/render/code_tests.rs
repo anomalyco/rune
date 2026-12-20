@@ -956,8 +956,8 @@ fn fenced_code_blocks_wrap_trimmed_language_in_named_group_without_labeling_code
         |style: &MarkdownStyle, _: &mut Cx<MarkdownStyle>| {
             let md = Markdown::new("");
             let r = test_renderer(&md, style, Rc::new(Vec::new()), Rc::new(Vec::new()));
-            let padded = Source { lang: Some("  py  ".into()), len: 1, coloured: 1, open: false };
-            let blank = Source { lang: Some("   ".into()), len: 1, coloured: 1, open: false };
+            let padded = Source { lang: Some("  py  ".into()), len: 1, coloured: 1, open: false, verbatim: false };
+            let blank = Source { lang: Some("   ".into()), len: 1, coloured: 1, open: false, verbatim: false };
             col()
                 .w(360.0)
                 .child(r.code("x", Some(&padded), None, false))

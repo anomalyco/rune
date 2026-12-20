@@ -660,7 +660,14 @@ fn shared_span_cache_unifies_weighted_and_unweighted_lookups() {
     let real_alt = hl.shared_spans(Some("rs"), "let w", &alt, 0);
     assert_eq!(real_alt[0].color, Some(Color::WHITE));
     assert_eq!(calls.get(), 6);
-    assert!(SHARED_SPAN_CACHE.with_borrow(Budget::gauge_payload_bytes) >= size_of::<SyntaxTheme>());
+    // `SyntaxTheme` counts toward the eviction budget without double-counting in `gauge_payload_bytes`
+    // (inline `Slot<ThemedSpanEntry>` storage is already tracked by `table_bytes()`).
+    rest_syntax_cache();
+    let _ = hl.shared_color_spans(Some("rs"), "let x", &plain, 0).unwrap();
+    let (budget, gauge_payload, table_bytes) =
+        SHARED_SPAN_CACHE.with_borrow(|c| (c.bytes(), c.gauge_payload_bytes(), c.table_bytes()));
+    assert_eq!(budget, gauge_payload + "let x".len() + size_of::<SyntaxTheme>());
+    assert!(table_bytes >= size_of::<SyntaxTheme>());
 
     rest_syntax_cache();
 }

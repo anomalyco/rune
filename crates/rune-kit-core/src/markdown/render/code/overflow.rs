@@ -555,4 +555,30 @@ mod tests {
         assert_eq!(STREAM_PREFIX_HASH_CALLS.get(), 0, "contiguous top-level appends must skip full-prefix rehash");
         test_rest_code_caches();
     }
+
+    #[test]
+    fn normalized_or_tab_expanded_fences_are_not_marked_verbatim() {
+        let (_, plain_src, _, _, _, _) =
+            crate::markdown::parser::parse_doc_with("```rust\nabc\nz\n```\n", Dialect::default());
+        assert!(plain_src[0].verbatim);
+
+        // Tab expansion (+1) + CRLF normalization (-1) cancel in length, so `verbatim` must be false.
+        let (_, tab_crlf, _, _, _, _) =
+            crate::markdown::parser::parse_doc_with("   ~~~\n\tabc\r\nz\n", Dialect::default());
+        assert!(!tab_crlf[0].verbatim);
+
+        // Bare CR and NUL replacement rewrite bytes, so `verbatim` must be false.
+        let (_, bare_cr, _, _, _, _) =
+            crate::markdown::parser::parse_doc_with("```\nabc\rz\n", Dialect::default());
+        assert!(!bare_cr[0].verbatim);
+
+        let (_, with_nul, _, _, _, _) =
+            crate::markdown::parser::parse_doc_with("```\nab\0c\nz\n", Dialect::default());
+        assert!(!with_nul[0].verbatim);
+
+        // Display math synthesizes line breaks rather than slicing verbatim `Event::Text`.
+        let (_, math_src, _, _, _, _) =
+            crate::markdown::parser::parse_doc_with("$$\na\nb\n$$\n", Dialect::default());
+        assert!(!math_src[0].verbatim);
+    }
 }

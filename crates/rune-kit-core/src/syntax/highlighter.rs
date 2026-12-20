@@ -408,10 +408,10 @@ fn insert_shared_spans(key: u64, entry: ThemedSpanEntry) {
             color.len() * size_of::<rune::ColorSpan>() + full.len() * size_of::<rune::Span>()
         }
     };
-    // `SyntaxTheme` is a `Copy` inline struct with no heap fields; account for its size alongside
-    // the base entry overhead so `SHARED_SPAN_CACHE`'s retained budget reflects stored themes.
-    let disjoint_bytes = entry.lang.as_deref().map_or(0, str::len) + span_bytes + size_of::<SyntaxTheme>() + 96;
-    let budget_bytes = entry.src.len() + disjoint_bytes;
+    let disjoint_bytes = entry.lang.as_deref().map_or(0, str::len) + span_bytes + 96;
+    // `table_bytes()` already counts inline `SyntaxTheme` inside `Slot<ThemedSpanEntry>`, so keep
+    // it out of `disjoint_bytes` (the gauge payload) while still charging it to `budget_bytes`.
+    let budget_bytes = entry.src.len() + size_of::<SyntaxTheme>() + disjoint_bytes;
     SHARED_SPAN_CACHE.with_borrow_mut(|c| {
         c.insert_with_weights(key, entry, budget_bytes, disjoint_bytes);
     });

@@ -109,7 +109,7 @@ pub(super) struct Builder {
     pub(super) list_slots: Vec<ListSlot>,
     pub(super) past_bound_items: usize,
     pub(super) inline: Option<(InlineKind, Inline, Vec<Open>, SpanMap)>,
-    pub(super) code: Option<(String, Fence, SpanMap)>,
+    pub(super) code: Option<(String, Fence, SpanMap, bool)>,
     /// The source range of the last paragraph started at the root.
     pub(super) last_root_para: Option<Range<usize>>,
     pub(super) sources: Vec<Source>,
@@ -270,7 +270,7 @@ impl Builder {
 
     /// Pushes a code block's text: without its final newline, or at the end of input without
     /// any trailing newlines.
-    pub(super) fn push_code(&mut self, mut text: String, fence: Fence, mut map: SpanMap, eof: bool) {
+    pub(super) fn push_code(&mut self, mut text: String, fence: Fence, mut map: SpanMap, eof: bool, verbatim: bool) {
         let line_ended = text.ends_with('\n');
         if eof {
             text.truncate(text.trim_end_matches(['\n', '\r']).len());
@@ -290,7 +290,7 @@ impl Builder {
                     Fence::Diff(_) => unreachable!(),
                 };
                 let coloured = if closed || line_ended { code.len() } else { code.rfind('\n').map_or(0, |i| i + 1) };
-                self.sources.push(Source { lang, len: code.len(), coloured, open: !closed });
+                self.sources.push(Source { lang, len: code.len(), coloured, open: !closed, verbatim });
                 BlockMap::Code(map)
             }
             Block::Diff(_) => BlockMap::Diff { open: !matches!(fence, Fence::Diff(true)), map },

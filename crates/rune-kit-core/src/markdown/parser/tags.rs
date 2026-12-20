@@ -52,7 +52,7 @@ pub(super) fn start(
                 }
                 CodeBlockKind::Indented => Fence::Plain(None, true),
             };
-            b.code = Some((String::new(), fence, SpanMap::default()));
+            b.code = Some((String::new(), fence, SpanMap::default(), true));
         }
         Tag::BlockQuote(_) => {
             b.flush_inline();
@@ -176,8 +176,8 @@ pub(super) fn end(b: &mut Builder, tag: TagEnd, dialect: Dialect) {
         TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::TableCell => b.flush_inline(),
         TagEnd::HtmlBlock if dialect.html_as_text => b.flush_inline(),
         TagEnd::CodeBlock => {
-            if let Some((text, fence, map)) = b.code.take() {
-                b.push_code(text, fence, map, false);
+            if let Some((text, fence, map, verbatim)) = b.code.take() {
+                b.push_code(text, fence, map, false, verbatim);
             }
         }
         TagEnd::TableHead => b.finish_table_head(),

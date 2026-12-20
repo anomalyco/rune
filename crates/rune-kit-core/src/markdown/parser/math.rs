@@ -370,7 +370,7 @@ fn push_block(b: &mut Builder, src: &str, lines: &[Range<usize>]) {
         text.push_str(&src[l.clone()]);
         map.push(l.clone(), start..text.len());
     }
-    b.push_code(text, Fence::Plain(Some("math".into()), true), map, false);
+    b.push_code(text, Fence::Plain(Some("math".into()), true), map, false, false);
 }
 
 /// The TeX source lines of a paragraph that is one display equation: `$$` (or `$`, `\[`) alone

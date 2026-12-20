@@ -327,7 +327,7 @@ impl Renderer<'_> {
                                     top_level
                                         && self.flow.get().lists == 0
                                         && !self.flow.get().quoted
-                                        && source.is_some()
+                                        && source.is_some_and(|s| s.verbatim)
                                         && !code.is_empty()
                                 })
                                 .and_then(|stream| match code_map.map(|m| (m.0.as_slice(), m.1.is_empty())) {

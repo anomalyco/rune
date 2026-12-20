@@ -131,6 +131,9 @@ pub(super) struct Source {
     pub(super) coloured: usize,
     /// The fence's closing line hasn't arrived.
     pub(super) open: bool,
+    /// Whether every text chunk appended to this block matched `&src[range]` byte-for-byte
+    /// (no tab expansion, CRLF/CR normalization, or NUL replacement).
+    pub(super) verbatim: bool,
 }
 
 pub(super) const PAD: &str = "\u{202f}\u{202f}";
@@ -402,8 +405,13 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                     Some(0) => (range, &*t),
                     Some(cut) => (range.start + cut..range.end, &t[cut..]),
                 };
-                if let Some((code, _, map)) = &mut b.code {
+                if let Some((code, _, map, verbatim)) = &mut b.code {
                     let start = code.len();
+                    if *verbatim {
+                        *verbatim = src.get(range.clone()).is_some_and(|s| {
+                            s.len() == t.len() && (std::ptr::eq(s.as_ptr(), t.as_ptr()) || s == t)
+                        });
+                    }
                     code.push_str(t);
                     map.push_checked(range, start..code.len(), src.as_bytes(), code.as_bytes());
                 } else {
@@ -481,8 +489,8 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
         b.emit_deep_tail(src, start..src.len());
     }
     b.flush_inline();
-    if let Some((text, fence, map)) = b.code.take() {
-        b.push_code(text, fence, map, true);
+    if let Some((text, fence, map, verbatim)) = b.code.take() {
+        b.push_code(text, fence, map, true, verbatim);
     }
     // Unwind containers left open by a partial stream.
     while b.stack.len() > 1 {
