@@ -9,11 +9,11 @@ use std::sync::Arc;
 use crate::app::{IslandHandle, RedrawKey, Shared, WebIsland};
 use crate::edit::KeyEvent;
 use crate::el::Tx;
-use crate::runtime::shared_state::CoreSlot;
-use crate::runtime::{AppDriver, AppRefMut, Runtime, RuntimeCore, RuntimeHooks};
-use crate::text::TextSystem;
+use crate::runtime::shared_state::{CoreSlot, report_caught_update_panic};
+use crate::runtime::{AppDriver, AppRefMut, Runtime, RuntimeCore, RuntimeHooks, ViewDriver};
 use crate::{Env, Waker};
 
+mod erased;
 mod registry;
 mod state;
 
@@ -40,6 +40,32 @@ mod state;
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] #[doc(hidden)] pub whole_frames: bool,
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[doc(hidden)] pub prewarm_effects: crate::PrewarmEffects,
+}
+
+struct IslandUpdate<'a, 'b, 'c, S: 'static> {
+    app: AppRefMut<'a, S>,
+    invoke: &'b mut (dyn FnMut(&mut S, &mut Tx) -> bool + 'c),
+    redraw_key: Option<&'a (dyn Fn(&S) -> u64 + Send + 'static)>,
+    last_redraw_key: Option<u64>,
+}
+
+impl<S: 'static> erased::IslandUpdateHost for IslandUpdate<'_, '_, '_, S> {
+    fn view_driver(&self) -> &dyn ViewDriver {
+        &self.app
+    }
+
+    fn app_driver_mut(&mut self) -> &mut dyn AppDriver {
+        &mut self.app
+    }
+
+    fn invoke(&mut self, tx: &mut Tx) -> bool {
+        (self.invoke)(self.app.state, tx)
+    }
+
+    fn redraw_key_unchanged(&self) -> Option<bool> {
+        let key_fn = self.redraw_key?;
+        Some(self.last_redraw_key.is_some_and(|prev| key_fn(self.app.state) == prev))
+    }
 }
 
 /// One web island's retained `RuntimeCore` coupled to a shared `Rc<SharedStateCell<S>>`.
@@ -132,28 +158,21 @@ impl<S: 'static> SharedIslandRuntime<S> {
         env: Env,
         live_wake: Waker,
     ) -> Self {
-        let text = TextSystem::for_window(defaults.fonts, defaults.families);
-        crate::app::runtime_init::seed_default_svg_fonts(defaults.fonts, defaults.families);
-        let mut core = RuntimeCore::new(viewport, env, text);
-        core.enable_motion_needs_cause();
-        core.set_live_waker(live_wake);
-        core.enable_view_reads();
-        core.set_window_key(Some(&island.canvas_id));
-        if let Some(cb) = island.window_pointer_hook() {
-            core.set_window_pointer_hook(Some(crate::window::spec::options::wrap_send_window_pointer(cb)));
-        }
-        core.set_srgb_blend(defaults.srgb_blend);
-        core.host.test_id_attribute = defaults.test_id_attribute.clone();
-        core.set_subtree_capture_hosted(true);
-        core.set_touch_hold_policy(crate::runtime::TouchHoldPolicy::ConfirmingTimer);
-        core.transparent = island.transparent;
-        core.set_preserve_host_focus(island.preserve_host_focus);
-        core.host.keep_awake = defaults.keep_awake;
-        core.host.inhibit_shortcuts = defaults.inhibit_shortcuts;
-        core.host.web_automation = defaults.web_automation;
-        core.host.set_fit_height(island.fit_content_height);
-        core.set_panic_recovery_enabled(state.recover_panics.get());
-        core.set_panic_location_capture_enabled(state.capture_panic_location.get());
+        let core = erased::init_sibling_core(
+            &defaults,
+            erased::SiblingCoreOpts {
+                canvas_id: &island.canvas_id,
+                pointer_hook: island.window_pointer_hook(),
+                transparent: island.transparent,
+                preserve_host_focus: island.preserve_host_focus,
+                fit_content_height: island.fit_content_height,
+                recover_panics: state.recover_panics.get(),
+                capture_panic_location: state.capture_panic_location.get(),
+            },
+            viewport,
+            env,
+            live_wake,
+        );
         let mut hooks = RuntimeHooks::new(island.view);
         hooks.on_focus = island.on_focus;
         hooks.on_focus_exit = island.on_focus_exit;
@@ -162,7 +181,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
         hooks.on_panic = state.on_panic.borrow().clone();
         let seen_version = state.version();
         Self {
-            core: CoreSlot::new(core),
+            core,
             state,
             seen_version,
             poll: None,
@@ -230,16 +249,12 @@ impl<S: 'static> SharedIslandRuntime<S> {
     }
 
     #[doc(hidden)] pub fn rt(&self) -> &RuntimeCore {
-        self.core
-            .as_ref()
-            .expect("shared island core is lent to a temporary Runtime<S>")
+        erased::expect_core_ref(&self.core)
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[doc(hidden)] pub fn rt_mut(&mut self) -> &mut RuntimeCore {
-        self.core
-            .as_mut()
-            .expect("shared island core is lent to a temporary Runtime<S>")
+        erased::expect_core_mut(&mut self.core)
     }
 
     /// Temporarily reassembles a `Runtime<S>` for APIs that require `&Runtime<S>`
@@ -318,32 +333,18 @@ impl<S: 'static> SharedIslandRuntime<S> {
     }
 
     fn run_turn_scope_hook(&mut self, scope: crate::app::TurnScope<S>, key: Option<&str>, enter: bool) {
-        let invoke = |state: &mut S| {
+        let mut payload = erased::run_caught_if_enabled(&self.core, &mut || {
+            let state = &mut *self.state.borrow_mut();
             if enter {
                 scope.enter(state, key);
             } else {
                 scope.leave(state, key);
             }
-        };
-        let (recover, capture_loc) = self
-            .core
-            .as_ref()
-            .map_or((false, false), |c| (c.panic_recovery_enabled(), c.panic_location_capture_enabled()));
-        if recover {
-            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(capture_loc);
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                invoke(&mut self.state.borrow_mut());
-            }));
-            if let Err(payload) = res {
-                let mut payload = Some(payload);
-                self.with_driver_unscoped(&mut |core, driver| {
-                    if let Some(p) = payload.take() {
-                        core.handle_caught_panic(driver, crate::PanicPhase::Update, p);
-                    }
-                });
-            }
-        } else {
-            invoke(&mut self.state.borrow_mut());
+        });
+        if payload.is_some() {
+            self.with_driver_unscoped(&mut |core, driver| {
+                report_caught_update_panic(core, driver, &mut payload);
+            });
         }
     }
 
@@ -354,17 +355,10 @@ impl<S: 'static> SharedIslandRuntime<S> {
     fn with_driver_unscoped(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
         let mut mutated = false;
         {
-            let core = self
-                .core
-                .as_mut()
-                .expect("shared island core is lent to a temporary Runtime<S>");
-            let hooks = self
-                .hooks
-                .as_mut()
-                .expect("shared island hooks are lent to a temporary Runtime<S>");
-            let rebuilds_before = core.stats.rebuilds;
+            let core = erased::expect_core_mut(&mut self.core);
+            let Some(hooks) = self.hooks.as_mut() else { erased::expect_hooks_lent() };
             let mut state = self.state.borrow_mut();
-            {
+            let rebuilt = {
                 let mut driver = AppRefMut {
                     state: &mut *state,
                     poll: self.poll,
@@ -372,17 +366,44 @@ impl<S: 'static> SharedIslandRuntime<S> {
                     hooks,
                     state_mutated: Some(&mut mutated),
                 };
-                f(core, &mut driver);
-            }
-            if core.stats.rebuilds != rebuilds_before
-                && let Some(key_fn) = self.redraw_key.as_deref()
-            {
+                erased::run_with_driver(core, &mut driver, f)
+            };
+            if rebuilt && let Some(key_fn) = self.redraw_key.as_deref() {
                 self.last_redraw_key = Some(key_fn(&state));
             }
         }
         if mutated {
             self.seen_version = self.state.bump();
         }
+    }
+
+    #[inline(never)]
+    fn run_update_unscoped(
+        &mut self,
+        kind: erased::UpdateKind,
+        check_redraw: bool,
+        invoke: &mut dyn FnMut(&mut S, &mut Tx) -> bool,
+    ) -> (bool, bool) {
+        let mut mutated = false;
+        let outcome = {
+            let core = erased::expect_core_mut(&mut self.core);
+            let Some(hooks) = self.hooks.as_mut() else { erased::expect_hooks_lent() };
+            let mut state = self.state.borrow_mut();
+            let mut host = IslandUpdate {
+                app: AppRefMut {
+                    state: &mut *state,
+                    poll: self.poll,
+                    on_key: self.on_key,
+                    hooks,
+                    state_mutated: Some(&mut mutated),
+                },
+                invoke,
+                redraw_key: if check_redraw { self.redraw_key.as_deref() } else { None },
+                last_redraw_key: self.last_redraw_key,
+            };
+            erased::run_island_update(core, &mut host, kind)
+        };
+        (outcome.stale, mutated || outcome.extra_mutated)
     }
 
     /// Drains `AppHandle::update` / `update_if` closures against the shared state `S`.
@@ -473,68 +494,10 @@ impl<S: 'static> SharedIslandRuntime<S> {
     }
 
     fn run_single_update_unscoped(&mut self, update: crate::app::Update<S>) -> (bool, bool) {
-        let core = self
-            .core
-            .as_mut()
-            .expect("shared island core is lent to a temporary Runtime<S>");
-        let hooks = self
-            .hooks
-            .as_mut()
-            .expect("shared island hooks are lent to a temporary Runtime<S>");
-        let redraw_key = self.redraw_key.as_deref();
-        let last_redraw_key = self.last_redraw_key;
-        let mut state = self.state.borrow_mut();
-        let mut mutated = false;
-        let mut app = AppRefMut {
-            state: &mut *state,
-            poll: self.poll,
-            on_key: self.on_key,
-            hooks: &mut *hooks,
-            state_mutated: Some(&mut mutated),
-        };
-        let (mut one, stall) = core.begin_update(&app);
-        let mut suppressed_primary = false;
-        let stale = if core.panic_recovery_enabled() {
-            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(core.panic_location_capture_enabled());
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| update(app.state, &mut one))) {
-                Ok(changed) => {
-                    let unchanged_for_primary = if let Some(key_fn) = redraw_key {
-                        last_redraw_key.is_some_and(|prev| key_fn(app.state) == prev)
-                    } else {
-                        core.view_reads_unchanged()
-                    };
-                    let primary_changed = if changed && !one.stays_local() && unchanged_for_primary {
-                        suppressed_primary = true;
-                        false
-                    } else {
-                        changed
-                    };
-                    core.finish_update(&mut app, stall, one, primary_changed, false).0
-                }
-                Err(payload) => {
-                    drop(one);
-                    stall.end_named("an `update` closure");
-                    core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
-                    mutated = true;
-                    true
-                }
-            }
-        } else {
-            let changed = update(app.state, &mut one);
-            let unchanged_for_primary = if let Some(key_fn) = redraw_key {
-                last_redraw_key.is_some_and(|prev| key_fn(app.state) == prev)
-            } else {
-                core.view_reads_unchanged()
-            };
-            let primary_changed = if changed && !one.stays_local() && unchanged_for_primary {
-                suppressed_primary = true;
-                false
-            } else {
-                changed
-            };
-            core.finish_update(&mut app, stall, one, primary_changed, false).0
-        };
-        (stale, mutated || suppressed_primary)
+        let mut update = Some(update);
+        self.run_update_unscoped(erased::UpdateKind::Queued, true, &mut |state, tx| {
+            update.take().expect("update invoked once")(state, tx)
+        })
     }
 
     /// Invokes `App::on_panic` with `&mut S` and a fresh `Tx` when configured and when `S` is
@@ -615,26 +578,8 @@ impl<S: 'static> SharedIslandRuntime<S> {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] #[doc(hidden)] pub fn run_on_active_trim(&mut self) -> bool { self.on_active_trim.is_some_and(|f| self.in_turn_scope(|rt| rt.run_update_if_hook("an `on_active_trim` hook", f))) }
 
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    fn run_update_if_hook(&mut self, name: &'static str, f: fn(&mut S, &mut Tx) -> bool) -> bool {
-        let mut mutated = false;
-        let stale = {
-            let core = self.core.as_mut().expect("shared island core is lent to a temporary Runtime<S>");
-            let hooks = self.hooks.as_mut().expect("shared island hooks are lent to a temporary Runtime<S>");
-            let mut state = self.state.borrow_mut();
-            let mut app = AppRefMut { state: &mut *state, poll: self.poll, on_key: self.on_key, hooks, state_mutated: Some(&mut mutated) };
-            let (mut one, stall) = core.begin_update(&app);
-            if core.panic_recovery_enabled() {
-                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(core.panic_location_capture_enabled());
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app.state, &mut one))) {
-                    Ok(changed) => { core.finish_update(&mut app, stall, one, changed, false); changed }
-                    Err(payload) => { drop(one); stall.end_named(name); core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload); mutated = true; true }
-                }
-            } else {
-                let changed = f(app.state, &mut one);
-                core.finish_update(&mut app, stall, one, changed, false);
-                changed
-            }
-        };
+    fn run_update_if_hook(&mut self, name: &'static str, mut f: fn(&mut S, &mut Tx) -> bool) -> bool {
+        let (stale, mutated) = self.run_update_unscoped(erased::UpdateKind::Hook(name), false, &mut f);
         if mutated { self.seen_version = self.state.bump(); }
         stale || mutated
     }
@@ -648,47 +593,20 @@ impl<S: 'static> SharedIslandRuntime<S> {
         hook: crate::app::QuitRequestHook<S>,
         reason: crate::QuitReason,
     ) -> crate::QuitResponse {
-        let mut mutated = false;
         let mut resp = crate::QuitResponse::Quit;
-        {
-            let core = self
-                .core
-                .as_mut()
-                .expect("shared island core is lent to a temporary Runtime<S>");
-            let hooks = self
-                .hooks
-                .as_mut()
-                .expect("shared island hooks are lent to a temporary Runtime<S>");
-            let state_cell = &self.state;
-            let poll = self.poll;
-            let on_key = self.on_key;
-            crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Request(reason), || {
-                let mut state = state_cell.borrow_mut();
-                let mut app = AppRefMut {
-                    state: &mut *state,
-                    poll,
-                    on_key,
-                    hooks,
-                    state_mutated: Some(&mut mutated),
-                };
-                let (mut one, stall) = core.begin_update(&app);
-                if core.panic_recovery_enabled() {
-                    let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(core.panic_location_capture_enabled());
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook.call(app.state, reason, &mut one))) {
-                        Ok(r) => { resp = r; core.finish_update(&mut app, stall, one, true, false); }
-                        Err(payload) => {
-                            drop(one);
-                            stall.end_named("an `on_quit_request` hook");
-                            core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
-                            mutated = true;
-                        }
-                    }
-                } else {
-                    resp = hook.call(app.state, reason, &mut one);
-                    core.finish_update(&mut app, stall, one, true, false);
-                }
-            });
-        }
+        let mut mutated = false;
+        erased::run_in_quit_scope(crate::quit::ScopedQuit::Request(reason), &mut || {
+            mutated = self
+                .run_update_unscoped(
+                    erased::UpdateKind::AlwaysChanged("an `on_quit_request` hook"),
+                    false,
+                    &mut |state, tx| {
+                        resp = hook.call(state, reason, tx);
+                        true
+                    },
+                )
+                .1;
+        });
         if mutated {
             self.seen_version = self.state.bump();
         }
@@ -707,45 +625,18 @@ impl<S: 'static> SharedIslandRuntime<S> {
 
     fn run_on_quit_unscoped(&mut self, f: fn(&mut S, &mut Tx), reason: crate::QuitReason) -> bool {
         let mut mutated = false;
-        {
-            let core = self
-                .core
-                .as_mut()
-                .expect("shared island core is lent to a temporary Runtime<S>");
-            let hooks = self
-                .hooks
-                .as_mut()
-                .expect("shared island hooks are lent to a temporary Runtime<S>");
-            let state_cell = &self.state;
-            let poll = self.poll;
-            let on_key = self.on_key;
-            crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Quitting(reason), || {
-                let mut state = state_cell.borrow_mut();
-                let mut app = AppRefMut {
-                    state: &mut *state,
-                    poll,
-                    on_key,
-                    hooks,
-                    state_mutated: Some(&mut mutated),
-                };
-                let (mut one, stall) = core.begin_update(&app);
-                if core.panic_recovery_enabled() {
-                    let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(core.panic_location_capture_enabled());
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app.state, &mut one))) {
-                        Ok(()) => { core.finish_update(&mut app, stall, one, true, false); }
-                        Err(payload) => {
-                            drop(one);
-                            stall.end_named("an `on_quit` hook");
-                            core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
-                            mutated = true;
-                        }
-                    }
-                } else {
-                    f(app.state, &mut one);
-                    core.finish_update(&mut app, stall, one, true, false);
-                }
-            });
-        }
+        erased::run_in_quit_scope(crate::quit::ScopedQuit::Quitting(reason), &mut || {
+            mutated = self
+                .run_update_unscoped(
+                    erased::UpdateKind::AlwaysChanged("an `on_quit` hook"),
+                    false,
+                    &mut |state, tx| {
+                        f(state, tx);
+                        true
+                    },
+                )
+                .1;
+        });
         if mutated {
             self.seen_version = self.state.bump();
         }
