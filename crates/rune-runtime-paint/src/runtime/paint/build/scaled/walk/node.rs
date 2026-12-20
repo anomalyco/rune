@@ -199,8 +199,8 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
         let n = self.tree.node(i);
         let text_bleed = n.text_spec().map_or(0.0, TextSpec::paint_bleed_pt);
         let shadow_margin = self.shadow_bleed_px(n.id, &n.vis.shadows, 1.5, false, sc * s);
-        let mb_margin = if self.reduced_motion || (n.vis.cold.get().is_none() && n.cold.get().is_none()) {
-            0.0
+        let mb_margin = if self.reduced_motion { 0.0 } else if n.vis.cold.get().is_none() && n.cold.get().is_none() {
+            (0.0_f32 * sc * s).min(crate::el::motion::MAX_MOTION_BLUR_RADIUS) * 0.5
         } else {
             super::cold::isolated_motion_blur_margin_cold(n, sc, s)
         };
