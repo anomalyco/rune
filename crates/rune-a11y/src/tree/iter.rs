@@ -8,10 +8,9 @@ use crate::model::NodeId;
 use super::NodeRef;
 use super::TreeView;
 
-// Lazy double-ended filtered child and sibling iterators.
-pub(super) struct FilteredChildren<'a, F> {
+// Lazy double-ended filtered child and sibling iterators backed by non-generic traversal cores.
+struct FilteredChildrenCore<'a> {
     tree: TreeView<'a>,
-    filter: F,
     front_stack: Vec<(NodeId, &'a [NodeId], usize)>,
     back_stack: Vec<(NodeId, &'a [NodeId], usize)>,
     done: bool,
@@ -19,12 +18,12 @@ pub(super) struct FilteredChildren<'a, F> {
     back_anchor: Option<(NodeId, usize)>,
 }
 
-impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> FilteredChildren<'a, F> {
-    pub(super) fn new(parent: NodeRef<'a>, filter: F) -> Self {
+impl<'a> FilteredChildrenCore<'a> {
+    #[inline(never)]
+    fn new(parent: NodeRef<'a>) -> Self {
         let kids = parent.node.children();
         Self {
             tree: parent.tree,
-            filter,
             front_stack: vec![(parent.id, kids, 0)],
             back_stack: vec![(parent.id, kids, kids.len())],
             done: kids.is_empty(),
@@ -32,12 +31,9 @@ impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> FilteredChildren<'a, F> {
             back_anchor: None,
         }
     }
-}
 
-impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> Iterator for FilteredChildren<'a, F> {
-    type Item = NodeRef<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+    #[inline(never)]
+    fn next_front(&mut self, filter: &dyn Fn(&NodeRef<'_>) -> FilterResult) -> Option<NodeRef<'a>> {
         if self.done {
             return None;
         }
@@ -61,7 +57,7 @@ impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> Iterator for FilteredChildren<'a, 
             if node.parent != edge {
                 continue;
             }
-            match (self.filter)(&node) {
+            match filter(&node) {
                 FilterResult::Include => {
                     self.front_anchor = edge;
                     return Some(node);
@@ -78,10 +74,9 @@ impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> Iterator for FilteredChildren<'a, 
         self.done = true;
         None
     }
-}
 
-impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> DoubleEndedIterator for FilteredChildren<'a, F> {
-    fn next_back(&mut self) -> Option<Self::Item> {
+    #[inline(never)]
+    fn next_back(&mut self, filter: &dyn Fn(&NodeRef<'_>) -> FilterResult) -> Option<NodeRef<'a>> {
         if self.done {
             return None;
         }
@@ -105,7 +100,7 @@ impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> DoubleEndedIterator for FilteredCh
             if node.parent != edge {
                 continue;
             }
-            match (self.filter)(&node) {
+            match filter(&node) {
                 FilterResult::Include => {
                     self.back_anchor = edge;
                     return Some(node);
@@ -124,43 +119,68 @@ impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> DoubleEndedIterator for FilteredCh
     }
 }
 
-pub(super) struct FilteredSiblings<'a, F> {
-    tree: TreeView<'a>,
+pub(super) struct FilteredChildren<'a, F> {
+    core: FilteredChildrenCore<'a>,
     filter: F,
+}
+
+impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> FilteredChildren<'a, F> {
+    #[inline]
+    pub(super) fn new(parent: NodeRef<'a>, filter: F) -> Self {
+        Self {
+            core: FilteredChildrenCore::new(parent),
+            filter,
+        }
+    }
+}
+
+impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> Iterator for FilteredChildren<'a, F> {
+    type Item = NodeRef<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.core.next_front(&self.filter)
+    }
+}
+
+impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> DoubleEndedIterator for FilteredChildren<'a, F> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.core.next_back(&self.filter)
+    }
+}
+
+struct FilteredSiblingsCore<'a> {
+    tree: TreeView<'a>,
     forward: bool,
     stack: Vec<(NodeId, &'a [NodeId], usize, usize)>,
     ancestors: Vec<NodeRef<'a>>,
     collected_back: Option<VecDeque<NodeRef<'a>>>,
 }
 
-impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> FilteredSiblings<'a, F> {
-    pub(super) fn following(node: NodeRef<'a>, filter: F) -> Self {
+impl<'a> FilteredSiblingsCore<'a> {
+    #[inline(never)]
+    fn new(
+        start: NodeRef<'a>,
+        forward: bool,
+        filter: &dyn Fn(&NodeRef<'_>) -> FilterResult,
+    ) -> Self {
         let mut this = Self {
-            tree: node.tree,
-            filter,
-            forward: true,
+            tree: start.tree,
+            forward,
             stack: Vec::new(),
             ancestors: Vec::new(),
             collected_back: None,
         };
-        this.push_parent_slices(node);
+        this.push_parent_slices(start, filter);
         this
     }
 
-    pub(super) fn preceding(node: NodeRef<'a>, filter: F) -> Self {
-        let mut this = Self {
-            tree: node.tree,
-            filter,
-            forward: false,
-            stack: Vec::new(),
-            ancestors: Vec::new(),
-            collected_back: None,
-        };
-        this.push_parent_slices(node);
-        this
-    }
-
-    fn push_parent_slices(&mut self, start: NodeRef<'a>) {
+    fn push_parent_slices(
+        &mut self,
+        start: NodeRef<'a>,
+        filter: &dyn Fn(&NodeRef<'_>) -> FilterResult,
+    ) {
         let mut cur = start;
         while let Some((parent, idx)) = cur.parent_and_index() {
             let kids = parent.node.children();
@@ -180,7 +200,7 @@ impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> FilteredSiblings<'a, F> {
                     self.stack.push((parent.id, head, 0, head.len()));
                 }
             }
-            if (self.filter)(&parent) == FilterResult::Include {
+            if filter(&parent) == FilterResult::Include {
                 break;
             }
             cur = parent;
@@ -188,7 +208,7 @@ impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> FilteredSiblings<'a, F> {
         self.stack.reverse();
     }
 
-    fn step(&mut self) -> Option<NodeRef<'a>> {
+    fn step(&mut self, filter: &dyn Fn(&NodeRef<'_>) -> FilterResult) -> Option<NodeRef<'a>> {
         while let Some((frame_parent_id, slice, base_idx, idx)) = self.stack.last_mut() {
             let local_idx = if self.forward {
                 if *idx >= slice.len() {
@@ -215,7 +235,7 @@ impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> FilteredSiblings<'a, F> {
             if node.parent != Some((frame_parent_id, slot_idx)) {
                 continue;
             }
-            match (self.filter)(&node) {
+            match filter(&node) {
                 FilterResult::Include => return Some(node),
                 FilterResult::ExcludeNode => {
                     let kids = node.node.children();
@@ -229,29 +249,60 @@ impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> FilteredSiblings<'a, F> {
         }
         None
     }
-}
 
-impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> Iterator for FilteredSiblings<'a, F> {
-    type Item = NodeRef<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+    #[inline(never)]
+    fn next_front(&mut self, filter: &dyn Fn(&NodeRef<'_>) -> FilterResult) -> Option<NodeRef<'a>> {
         if let Some(buf) = self.collected_back.as_mut() {
             return buf.pop_front();
         }
-        self.step()
+        self.step(filter)
     }
-}
 
-impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> DoubleEndedIterator for FilteredSiblings<'a, F> {
-    fn next_back(&mut self) -> Option<Self::Item> {
+    #[inline(never)]
+    fn next_back(&mut self, filter: &dyn Fn(&NodeRef<'_>) -> FilterResult) -> Option<NodeRef<'a>> {
         if self.collected_back.is_none() {
             let mut rest = VecDeque::new();
-            while let Some(item) = self.step() {
+            while let Some(item) = self.step(filter) {
                 rest.push_back(item);
             }
             self.collected_back = Some(rest);
         }
         self.collected_back.as_mut()?.pop_back()
+    }
+}
+
+pub(super) struct FilteredSiblings<'a, F> {
+    core: FilteredSiblingsCore<'a>,
+    filter: F,
+}
+
+impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> FilteredSiblings<'a, F> {
+    #[inline]
+    pub(super) fn following(node: NodeRef<'a>, filter: F) -> Self {
+        let core = FilteredSiblingsCore::new(node, true, &filter);
+        Self { core, filter }
+    }
+
+    #[inline]
+    pub(super) fn preceding(node: NodeRef<'a>, filter: F) -> Self {
+        let core = FilteredSiblingsCore::new(node, false, &filter);
+        Self { core, filter }
+    }
+}
+
+impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> Iterator for FilteredSiblings<'a, F> {
+    type Item = NodeRef<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.core.next_front(&self.filter)
+    }
+}
+
+impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> DoubleEndedIterator for FilteredSiblings<'a, F> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.core.next_back(&self.filter)
     }
 }
 

@@ -535,29 +535,23 @@ impl A11yTree {
         self.nodes.contains_key(&id).then_some((id, self.tree_id))
     }
 
-    /// Populates `self` from a full set of `(id, node, print)` entries in place with zero diff
-    /// callbacks and zero per-parent `Box<[NodeId]>` allocations.
-    pub fn reset_full_with_prints(
+    fn populate_nodes_with_prints(
         &mut self,
         tree_info: TreeInfo,
         tree_id: TreeId,
         focus: NodeId,
         pass: u32,
-        nodes: impl IntoIterator<Item = (NodeId, Node, u64)>,
+        nodes: &mut dyn Iterator<Item = (NodeId, Node, u64)>,
     ) {
-        self.tx.clear();
-        self.nodes.clear();
-        self.stats = NodeStats::default();
         self.root_id = tree_info.root;
         self.focus_id = focus;
         self.tree_info = tree_info;
         self.tree_id = tree_id;
-        let iter = nodes.into_iter();
-        let (lower, _) = iter.size_hint();
+        let (lower, _) = nodes.size_hint();
         if lower > self.nodes.capacity() {
             self.nodes.reserve(lower);
         }
-        for (id, node, print) in iter {
+        for (id, node, print) in nodes {
             let delta = NodeStats::of(&node);
             if let Some(prev) = self.nodes.insert(id, NodeEntry::new(node, print, pass)) {
                 self.stats.sub(NodeStats::of(&prev.node));
@@ -567,8 +561,39 @@ impl A11yTree {
         tx::link_parents(&mut self.nodes, self.root_id, &mut self.tx);
     }
 
+    /// Populates `self` from a full set of `(id, node, print)` entries in place with zero diff
+    /// callbacks and zero per-parent `Box<[NodeId]>` allocations.
+    #[inline]
+    pub fn reset_full_with_prints(
+        &mut self,
+        tree_info: TreeInfo,
+        tree_id: TreeId,
+        focus: NodeId,
+        pass: u32,
+        nodes: impl IntoIterator<Item = (NodeId, Node, u64)>,
+    ) {
+        let mut iter = nodes.into_iter();
+        self.reset_full_with_prints_inner(tree_info, tree_id, focus, pass, &mut iter);
+    }
+
+    #[inline(never)]
+    fn reset_full_with_prints_inner(
+        &mut self,
+        tree_info: TreeInfo,
+        tree_id: TreeId,
+        focus: NodeId,
+        pass: u32,
+        nodes: &mut dyn Iterator<Item = (NodeId, Node, u64)>,
+    ) {
+        self.tx.clear();
+        self.nodes.clear();
+        self.stats = NodeStats::default();
+        self.populate_nodes_with_prints(tree_info, tree_id, focus, pass, nodes);
+    }
+
     /// Replaces `self` with a full set of `(id, node, print)` entries and notifies `handler` of
     /// additions, updates, removals, and focus changes against the prior contents.
+    #[inline]
     pub fn apply_full_with_prints<H: BridgeChangeHandler + ?Sized>(
         &mut self,
         tree_info: TreeInfo,
@@ -578,6 +603,22 @@ impl A11yTree {
         nodes: impl IntoIterator<Item = (NodeId, Node, u64)>,
         handler: &mut H,
     ) {
+        let old_tree = {
+            let mut iter = nodes.into_iter();
+            self.swap_full_with_prints(tree_info, tree_id, focus, pass, &mut iter)
+        };
+        self.apply_full_notify(old_tree, &mut HandlerRef(handler));
+    }
+
+    #[inline(never)]
+    fn swap_full_with_prints(
+        &mut self,
+        tree_info: TreeInfo,
+        tree_id: TreeId,
+        focus: NodeId,
+        pass: u32,
+        nodes: &mut dyn Iterator<Item = (NodeId, Node, u64)>,
+    ) -> Self {
         self.tx.clear();
         let old_tree = Self {
             nodes: core::mem::take(&mut self.nodes),
@@ -589,22 +630,12 @@ impl A11yTree {
             tree_id: self.tree_id,
             tx: tx::TxScratch::default(),
         };
-        self.root_id = tree_info.root;
-        self.focus_id = focus;
-        self.tree_info = tree_info;
-        self.tree_id = tree_id;
-        let iter = nodes.into_iter();
-        let (lower, _) = iter.size_hint();
-        self.nodes.reserve(lower);
-        for (id, node, print) in iter {
-            let delta = NodeStats::of(&node);
-            if let Some(prev) = self.nodes.insert(id, NodeEntry::new(node, print, pass)) {
-                self.stats.sub(NodeStats::of(&prev.node));
-            }
-            self.stats.add(delta);
-        }
-        tx::link_parents(&mut self.nodes, self.root_id, &mut self.tx);
+        self.populate_nodes_with_prints(tree_info, tree_id, focus, pass, nodes);
+        old_tree
+    }
 
+    #[inline(never)]
+    fn apply_full_notify(&self, old_tree: Self, handler: &mut dyn BridgeChangeHandler) {
         let old_view = TreeView::Live(&old_tree);
         let new_view = TreeView::Live(self);
         let mut updated_ids: FxHashSet<NodeId> = FxHashSet::default();
@@ -663,54 +694,59 @@ impl A11yTree {
         );
     }
 
-    /// `O(1)` focus-only swap with zero heap allocations.
-    pub fn apply_focus_only<H: BridgeChangeHandler + ?Sized>(
+    #[inline(never)]
+    fn emit_delta_focus_change(
         &mut self,
-        focus: NodeId,
-        handler: &mut H,
+        old_focus_id: NodeId,
+        old_host_focused: bool,
+        handler: &mut dyn BridgeChangeHandler,
     ) {
-        let old_focus_id = self.focus_id;
-        if old_focus_id == focus {
-            return;
-        }
         self.tx.clear();
-        self.focus_id = focus;
         let old_view = TreeView::Delta {
             live: self,
             overrides: &self.tx.old_overrides,
             parent_overrides: &self.tx.old_parent_overrides,
             root_id: self.root_id,
             focus_id: old_focus_id,
-            is_host_focused: self.is_host_focused,
+            is_host_focused: old_host_focused,
         };
         tx::emit_focus_change(old_view, TreeView::Live(self), |_| false, handler);
     }
 
+    /// `O(1)` focus-only swap with zero heap allocations.
+    #[inline]
+    pub fn apply_focus_only<H: BridgeChangeHandler + ?Sized>(&mut self, focus: NodeId, handler: &mut H) {
+        if self.focus_id != focus {
+            let old = core::mem::replace(&mut self.focus_id, focus);
+            self.emit_delta_focus_change(old, self.is_host_focused, &mut HandlerRef(handler));
+        }
+    }
+
     /// Applies `update` in place and notifies `handler` of additions, updates, removals, and focus
     /// changes without cloning unchanged nodes.
-    pub fn apply_update<H: BridgeChangeHandler + ?Sized>(
-        &mut self,
-        update: TreeUpdate,
-        handler: &mut H,
-    ) {
+    #[inline]
+    pub fn apply_update<H: BridgeChangeHandler + ?Sized>(&mut self, update: TreeUpdate, handler: &mut H) {
+        self.apply_update_inner(update, &mut HandlerRef(handler));
+    }
+
+    #[inline(never)]
+    fn apply_update_inner(&mut self, update: TreeUpdate, handler: &mut dyn BridgeChangeHandler) {
         if let Some(tree_info) = update.tree {
-            self.apply_full_with_prints(
-                tree_info,
-                update.tree_id,
-                update.focus,
-                0,
-                update.nodes.into_iter().map(|(id, node)| (id, node, 0)),
-                handler,
-            );
+            let old_tree = {
+                let mut iter = update.nodes.into_iter().map(|(id, node)| (id, node, 0));
+                self.swap_full_with_prints(tree_info, update.tree_id, update.focus, 0, &mut iter)
+            };
+            self.apply_full_notify(old_tree, handler);
             return;
         }
         if update.kind == UpdateKind::FocusOnly || update.nodes.is_empty() {
-            self.apply_focus_only(update.focus, handler);
+            if self.focus_id != update.focus {
+                let old = core::mem::replace(&mut self.focus_id, update.focus);
+                self.emit_delta_focus_change(old, self.is_host_focused, handler);
+            }
             return;
         }
-        let kind = update.kind;
-        let focus = update.focus;
-        let nodes = update.nodes;
+        let (kind, focus, nodes) = (update.kind, update.focus, update.nodes);
         self.transact(
             kind,
             DetachMode::Auto,
@@ -726,27 +762,21 @@ impl A11yTree {
 
     /// Updates whether the host window holds keyboard focus and fires `focus_moved` if effective
     /// focus changed.
-    pub fn update_host_focus<H: BridgeChangeHandler + ?Sized>(
-        &mut self,
-        is_focused: bool,
-        handler: &mut H,
-    ) {
-        let old_host_focused = self.is_host_focused;
-        if old_host_focused == is_focused {
-            return;
+    #[inline]
+    pub fn update_host_focus<H: BridgeChangeHandler + ?Sized>(&mut self, is_focused: bool, handler: &mut H) {
+        if self.is_host_focused != is_focused {
+            let old = core::mem::replace(&mut self.is_host_focused, is_focused);
+            self.emit_delta_focus_change(self.focus_id, old, &mut HandlerRef(handler));
         }
-        self.tx.clear();
-        self.is_host_focused = is_focused;
-        let old_view = TreeView::Delta {
-            live: self,
-            overrides: &self.tx.old_overrides,
-            parent_overrides: &self.tx.old_parent_overrides,
-            root_id: self.root_id,
-            focus_id: self.focus_id,
-            is_host_focused: old_host_focused,
-        };
-        tx::emit_focus_change(old_view, TreeView::Live(self), |_| false, handler);
     }
+}
+
+struct HandlerRef<'a, H: ?Sized>(&'a mut H);
+impl<H: BridgeChangeHandler + ?Sized> BridgeChangeHandler for HandlerRef<'_, H> {
+    fn node_added(&mut self, n: &NodeRef<'_>) { self.0.node_added(n); }
+    fn node_updated(&mut self, o: &NodeRef<'_>, n: &NodeRef<'_>, f: ChangeFlags) { self.0.node_updated(o, n, f); }
+    fn focus_moved(&mut self, o: Option<&NodeRef<'_>>, n: Option<&NodeRef<'_>>) { self.0.focus_moved(o, n); }
+    fn node_removed(&mut self, n: &NodeRef<'_>) { self.0.node_removed(n); }
 }
 
 mod iter;
