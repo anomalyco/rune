@@ -3,15 +3,87 @@
 use crate::error::{JsonError, JsonErrorKind};
 use crate::tape::Tape;
 
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+
+/// Sets bit 7 of each byte lane iff that lane differs from `b` (no cross-lane carry).
 #[inline]
-pub(crate) fn skip_ws(bytes: &[u8], pos: &mut usize) {
-    while let Some(&b) = bytes.get(*pos) {
-        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-            *pos += 1;
-        } else {
-            break;
+const fn neq_byte(w: u64, b: u8) -> u64 {
+    let x = w ^ ((b as u64) * SWAR_LO);
+    ((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+/// Sets bit 7 of each byte lane iff that lane equals `b` (no cross-lane carry).
+#[inline]
+const fn eq_byte(w: u64, b: u8) -> u64 {
+    !neq_byte(w, b) & SWAR_HI
+}
+
+/// Sets bit 7 of each byte lane iff that lane is `< 0x20` (no cross-lane carry).
+#[inline]
+const fn lt_0x20(w: u64) -> u64 {
+    !w & !(w & SWAR_LO7).wrapping_add(SWAR_LO * 0x60) & SWAR_HI
+}
+
+#[inline]
+const fn is_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+/// Returns the offset of the first byte in `bytes` that terminates or requires
+/// escaping in an RFC 8259 string (`< 0x20`, `'"'`, or `'\\'`), or `bytes.len()`
+/// when the entire slice is clean.
+#[inline]
+pub(crate) fn find_string_special(bytes: &[u8]) -> usize {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
+        let mask = lt_0x20(w) | eq_byte(w, b'"') | eq_byte(w, b'\\');
+        if mask != 0 {
+            return idx * 8 + (mask.trailing_zeros() >> 3) as usize;
         }
     }
+    let base = chunks.len() * 8;
+    for (idx, &b) in tail.iter().enumerate() {
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            return base + idx;
+        }
+    }
+    bytes.len()
+}
+
+/// Returns the offset of the first non-RFC-8259-whitespace byte in `bytes`, or
+/// `bytes.len()` when every byte is whitespace.
+#[inline]
+fn find_non_ws(bytes: &[u8]) -> usize {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
+        let mask =
+            neq_byte(w, b' ') & neq_byte(w, b'\n') & neq_byte(w, b'\r') & neq_byte(w, b'\t');
+        if mask != 0 {
+            return idx * 8 + (mask.trailing_zeros() >> 3) as usize;
+        }
+    }
+    let base = chunks.len() * 8;
+    for (idx, &b) in tail.iter().enumerate() {
+        if !is_ws(b) {
+            return base + idx;
+        }
+    }
+    bytes.len()
+}
+
+#[inline]
+pub(crate) fn skip_ws(bytes: &[u8], pos: &mut usize) {
+    let Some(rest) = bytes.get(*pos..) else {
+        return;
+    };
+    if rest.first().is_none_or(|&b| !is_ws(b)) {
+        return;
+    }
+    *pos += find_non_ws(rest);
 }
 
 pub(crate) fn parse_literal(
@@ -44,30 +116,26 @@ pub(crate) fn parse_string(
     debug_assert_eq!(bytes[*pos], b'"');
     *pos += 1;
     let start = *pos;
-    while let Some(&b) = bytes.get(*pos) {
-        if b == b'"' {
+    *pos += find_string_special(&bytes[start..]);
+    match bytes.get(*pos).copied() {
+        Some(b'"') => {
             let len = *pos - start;
             *pos += 1;
             tape.push_str_borrowed(start, len);
-            return Ok(());
+            Ok(())
         }
-        if b == b'\\' {
-            return parse_string_escaped(input, bytes, pos, start, tape);
-        }
-        if b < 0x20 {
-            return Err(JsonError::at(
-                JsonErrorKind::UnescapedControlChar,
-                input,
-                *pos,
-            ));
-        }
-        *pos += 1;
+        Some(b'\\') => parse_string_escaped(input, bytes, pos, start, tape),
+        Some(_) => Err(JsonError::at(
+            JsonErrorKind::UnescapedControlChar,
+            input,
+            *pos,
+        )),
+        None => Err(JsonError::at(
+            JsonErrorKind::UnterminatedString,
+            input,
+            bytes.len(),
+        )),
     }
-    Err(JsonError::at(
-        JsonErrorKind::UnterminatedString,
-        input,
-        bytes.len(),
-    ))
 }
 
 fn parse_string_escaped(
@@ -107,33 +175,32 @@ fn parse_string_escaped(
         }
 
         let chunk_start = *pos;
-        while let Some(&b) = bytes.get(*pos) {
-            if b == b'"' {
+        *pos += find_string_special(&bytes[chunk_start..]);
+        match bytes.get(*pos).copied() {
+            Some(b'"') => {
                 tape.arena.push_str(&input[chunk_start..*pos]);
                 let len = tape.arena.len() - arena_start;
                 *pos += 1;
                 tape.push_str_escaped(arena_start, len);
                 return Ok(());
             }
-            if b == b'\\' {
+            Some(b'\\') => {
                 tape.arena.push_str(&input[chunk_start..*pos]);
-                break;
             }
-            if b < 0x20 {
+            Some(_) => {
                 return Err(JsonError::at(
                     JsonErrorKind::UnescapedControlChar,
                     input,
                     *pos,
                 ));
             }
-            *pos += 1;
-        }
-        if *pos >= bytes.len() {
-            return Err(JsonError::at(
-                JsonErrorKind::UnterminatedString,
-                input,
-                bytes.len(),
-            ));
+            None => {
+                return Err(JsonError::at(
+                    JsonErrorKind::UnterminatedString,
+                    input,
+                    bytes.len(),
+                ));
+            }
         }
     }
 }
@@ -289,4 +356,112 @@ pub(crate) fn parse_number(
     }
     tape.push_f64(value);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::format;
+    use alloc::vec;
+
+    use crate::{JsonErrorKind, parse};
+
+    use super::{find_non_ws, find_string_special, skip_ws};
+
+    #[test]
+    fn swar_find_string_special_lengths_and_bytes() {
+        for len in 0..=64 {
+            let clean = vec![b'a'; len];
+            assert_eq!(find_string_special(&clean), len);
+            for pos in 0..len {
+                for special in [0x00, 0x01, 0x08, 0x09, 0x0a, 0x0c, 0x0d, 0x1f, b'"', b'\\'] {
+                    let mut buf = vec![b'x'; len];
+                    buf[pos] = special;
+                    assert_eq!(find_string_special(&buf), pos);
+                }
+            }
+        }
+        for lane in 0..8 {
+            for b in 0u8..=255 {
+                let mut buf = [b' '; 8];
+                buf[lane] = b;
+                let expected = if b < 0x20 || b == b'"' || b == b'\\' {
+                    lane
+                } else {
+                    8
+                };
+                assert_eq!(find_string_special(&buf), expected);
+            }
+        }
+        assert_eq!(find_string_special(b"\x1f\"\\     "), 0);
+        assert_eq!(
+            find_string_special(b"\x80\x9f\xa2\xdc\x80\x9f\xa2\xdc"),
+            8
+        );
+    }
+
+    #[test]
+    fn swar_skip_ws_boundaries_and_non_ws() {
+        assert_eq!(find_non_ws(b" !      "), 1);
+        assert_eq!(find_non_ws(b"!       "), 0);
+        let ws = [b' ', b'\t', b'\r', b'\n'];
+        for len in 0..=64 {
+            let mut buf = vec![b' '; len];
+            for (i, slot) in buf.iter_mut().enumerate() {
+                *slot = ws[i % ws.len()];
+            }
+            let mut pos = 0;
+            skip_ws(&buf, &mut pos);
+            assert_eq!(pos, len);
+
+            buf.push(b'!');
+            buf.extend_from_slice(b"        ");
+            pos = 0;
+            skip_ws(&buf, &mut pos);
+            assert_eq!(pos, len);
+        }
+        let mut past_end = 10;
+        skip_ws(b"   ", &mut past_end);
+        assert_eq!(past_end, 10);
+
+        for lane in 0..8 {
+            for b in 0u8..=255 {
+                let mut buf = [b' '; 8];
+                buf[lane] = b;
+                let expected = if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                    8
+                } else {
+                    lane
+                };
+                assert_eq!(find_non_ws(&buf), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn swar_parse_strings_escaped_utf8_and_controls() {
+        let utf8 = "\"prefix_01234567_caf\u{00e9}_\u{1f680}_\u{2028}_\u{2029}_\x7f_tail\"";
+        let doc = parse(utf8).unwrap();
+        assert!(doc.root().is_borrowed_str());
+        assert_eq!(doc.root().as_str(), Some(&utf8[1..utf8.len() - 1]));
+
+        let escaped = "\"0123456789\\n\\\"\\\\abcdefghij\\tklmnopqr\"";
+        let doc = parse(escaped).unwrap();
+        assert!(!doc.root().is_borrowed_str());
+        assert_eq!(
+            doc.root().as_str(),
+            Some("0123456789\n\"\\abcdefghij\tklmnopqr")
+        );
+
+        for ctrl in 0x00u8..=0x1f {
+            let input = format!("\"01234567{}tail\"", char::from(ctrl));
+            let err = parse(&input).err().unwrap();
+            assert_eq!(err.kind, JsonErrorKind::UnescapedControlChar);
+            assert_eq!(err.offset, 9);
+
+            let input_esc = format!("\"a\\n01234567{}tail\"", char::from(ctrl));
+            let err_esc = parse(&input_esc).err().unwrap();
+            assert_eq!(err_esc.kind, JsonErrorKind::UnescapedControlChar);
+            assert_eq!(err_esc.offset, 12);
+        }
+    }
 }
