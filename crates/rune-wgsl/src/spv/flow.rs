@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
+
 use crate::ast::{
     AttrArg, Attribute, BinOp, Expr, Literal, Stmt, SwitchCase, TemplateArg, UnOp,
 };
@@ -40,6 +42,72 @@ pub(in crate::spv) const DEC_NO_PERSPECTIVE: u32 = 13;
 pub(in crate::spv) const DEC_CENTROID: u32 = 16;
 /// SPIR-V `Invariant` decoration (18).
 pub(in crate::spv) const DEC_INVARIANT: u32 = 18;
+
+struct UndoLog<V> {
+    entries: Vec<(String, Option<V>)>,
+    depth: usize,
+}
+
+impl<V> Default for UndoLog<V> {
+    fn default() -> Self {
+        Self { entries: Vec::new(), depth: 0 }
+    }
+}
+
+impl<V> UndoLog<V> {
+    fn enter(&mut self) -> usize {
+        self.depth += 1;
+        self.entries.len()
+    }
+
+    fn leave(&mut self, map: &mut HashMap<String, V>, mark: usize) {
+        self.depth -= 1;
+        while self.entries.len() > mark {
+            let Some((key, prev)) = self.entries.pop() else { break };
+            if let Some(val) = prev {
+                map.insert(key, val);
+            } else {
+                map.remove(&key);
+            }
+        }
+    }
+
+    fn commit(&mut self, mark: usize) {
+        self.depth -= 1;
+        if self.depth == 0 {
+            self.entries.truncate(mark);
+        }
+    }
+
+    fn insert(&mut self, map: &mut HashMap<String, V>, key: &str, val: V) {
+        if let Some(existing) = map.get_mut(key) {
+            let prev = std::mem::replace(existing, val);
+            if self.depth > 0 {
+                self.entries.push((key.to_owned(), Some(prev)));
+            }
+        } else {
+            map.insert(key.to_owned(), val);
+            if self.depth > 0 {
+                self.entries.push((key.to_owned(), None));
+            }
+        }
+    }
+
+    fn clear(&mut self, map: &mut HashMap<String, V>) {
+        if self.depth > 0 {
+            self.entries.extend(map.drain().map(|(k, v)| (k, Some(v))));
+        } else {
+            map.clear();
+        }
+    }
+}
+
+/// LIFO undo logs for scoped `FnCtx::locals` bindings and speculative `FnCtx::const_memo` probes.
+#[derive(Default)]
+pub(super) struct ScopeLogs {
+    locals: UndoLog<LocalSlot>,
+    const_memo: UndoLog<Val>,
+}
 
 /// Validated `@interpolate` and `@invariant` attributes for an entry-point I/O variable.
 #[derive(Clone, Copy, Default)]
@@ -88,21 +156,52 @@ pub(super) fn decorate_io_attrs(
 }
 
 impl<'a, 'b> FnCtx<'a, 'b> {
+    fn enter_local_scope(&mut self) -> usize {
+        self.scope.locals.enter()
+    }
+
+    fn leave_local_scope(&mut self, mark: usize) {
+        self.scope.locals.leave(&mut self.locals, mark);
+    }
+
+    /// Emits `stmts` inside a nested lexical scope, unwinding local bindings on both `Ok` and
+    /// `Err`.
+    pub(super) fn emit_scoped_block(&mut self, stmts: &[Stmt]) -> Result<(), WgslError> {
+        let mark = self.enter_local_scope();
+        let res = self.emit_block(stmts);
+        self.leave_local_scope(mark);
+        res
+    }
+
+    /// Binds a function-local symbol, recording an undo entry when inside a nested lexical scope.
+    pub(super) fn bind_local(&mut self, name: &str, slot: LocalSlot) {
+        self.scope.locals.insert(&mut self.locals, name, slot);
+    }
+
+    /// Caches a module-level constant SSA value for the current block, recording an undo entry
+    /// while a speculative body snapshot is active.
+    pub(in crate::spv) fn record_const_memo(&mut self, name: &str, val: Val) {
+        self.scope.const_memo.insert(&mut self.const_memo, name, val);
+    }
+
     /// Emits `OpLabel`, updates `cur_label`, and clears the block-scoped composite-const cache so
     /// cached SSA IDs always dominate their uses.
     pub(in crate::spv) fn emit_label(&mut self, lbl: u32) {
         self.cur_label = lbl;
-        self.const_memo.clear();
+        self.scope.const_memo.clear(&mut self.const_memo);
         push_inst(&mut self.body, OP_LABEL, &[lbl]);
     }
 
     /// Captures function-body emission state before a speculative `emit_lvalue` probe.
-    pub(in crate::spv) fn snapshot_body(&self) -> BodySnapshot {
+    ///
+    /// Every snapshot must be paired with either [`Self::restore_body`] or [`Self::commit_body`].
+    #[must_use]
+    pub(in crate::spv) fn snapshot_body(&mut self) -> BodySnapshot {
         BodySnapshot {
             vars_len: self.vars.len(),
             body_len: self.body.len(),
             cur_label: self.cur_label,
-            const_memo: self.const_memo.clone(),
+            const_memo_mark: self.scope.const_memo.enter(),
         }
     }
 
@@ -111,7 +210,13 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         self.vars.truncate(snap.vars_len);
         self.body.truncate(snap.body_len);
         self.cur_label = snap.cur_label;
-        self.const_memo = snap.const_memo;
+        self.scope.const_memo.leave(&mut self.const_memo, snap.const_memo_mark);
+    }
+
+    /// Accepts a speculative `emit_lvalue` probe and drops its undo entries once no outer snapshot
+    /// remains active.
+    pub(in crate::spv) fn commit_body(&mut self, snap: BodySnapshot) {
+        self.scope.const_memo.commit(snap.const_memo_mark);
     }
 
     /// Walks `expr` iteratively from root to leaf without emitting instructions or evaluating
@@ -269,10 +374,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
         self.emit_label(then_lbl);
         self.terminated = false;
-        let saved = self.locals.clone();
-        let then_res = self.emit_block(then_body);
-        self.locals = saved;
-        then_res?;
+        self.emit_scoped_block(then_body)?;
         let then_term = self.terminated;
         if !then_term {
             push_inst(&mut self.body, OP_BRANCH, &[merge_lbl]);
@@ -281,10 +383,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         let else_term = if let Some(eb) = else_body {
             self.emit_label(else_lbl);
             self.terminated = false;
-            let saved_e = self.locals.clone();
-            let else_res = self.emit_block(eb);
-            self.locals = saved_e;
-            else_res?;
+            self.emit_scoped_block(eb)?;
             let et = self.terminated;
             if !et {
                 push_inst(&mut self.body, OP_BRANCH, &[merge_lbl]);
@@ -310,7 +409,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         update: Option<&Stmt>,
         body: &[Stmt],
     ) -> Result<(), WgslError> {
-        let saved = self.locals.clone();
+        let mark = self.enter_local_scope();
         let res = (|| -> Result<(), WgslError> {
             if let Some(init_s) = init {
                 self.emit_stmt(init_s)?;
@@ -334,11 +433,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
             self.emit_label(body_lbl);
             self.terminated = false;
-            let saved_body = self.locals.clone();
             self.loop_stack.push((merge_lbl, cont_lbl));
-            let body_res = self.emit_block(body);
+            let body_res = self.emit_scoped_block(body);
             self.loop_stack.pop();
-            self.locals = saved_body;
             body_res?;
             if !self.terminated {
                 push_inst(&mut self.body, OP_BRANCH, &[cont_lbl]);
@@ -353,7 +450,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             self.terminated = false;
             Ok(())
         })();
-        self.locals = saved;
+        self.leave_local_scope(mark);
         res
     }
 
@@ -362,7 +459,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         body: &[Stmt],
         continuing: Option<&[Stmt]>,
     ) -> Result<(), WgslError> {
-        let saved = self.locals.clone();
+        let mark = self.enter_local_scope();
         let res = (|| -> Result<(), WgslError> {
             let header_lbl = self.b.alloc_id();
             let body_lbl = self.b.alloc_id();
@@ -414,7 +511,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             self.terminated = false;
             Ok(())
         })();
-        self.locals = saved;
+        self.leave_local_scope(mark);
         res
     }
 
@@ -460,10 +557,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             for (c, &lbl) in cases.iter().zip(&case_lbls) {
                 self.emit_label(lbl);
                 self.terminated = false;
-                let saved = self.locals.clone();
-                let r = self.emit_block(&c.body);
-                self.locals = saved;
-                r?;
+                self.emit_scoped_block(&c.body)?;
                 if !self.terminated {
                     push_inst(&mut self.body, OP_BRANCH, &[merge_lbl]);
                 }

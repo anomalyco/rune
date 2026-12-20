@@ -383,6 +383,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             self.restore_body(snap);
             return Ok(None);
         };
+        self.commit_body(snap);
         let spv_idx = spv_struct_member_index(&sl, idx, true);
         if let Type::Mat(c, r, s) = fl.ty && is_split_uniform_mat(r, s) {
             return Ok(Some(self.load_split_uniform_mat(base_ptr, spv_idx, c, r, s)?));
@@ -428,7 +429,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         }
         self.const_visiting.remove(name);
         let val = res?;
-        self.const_memo.insert(name.to_owned(), val.clone());
+        self.record_const_memo(name, val.clone());
         Ok(Some(val))
     }
 }

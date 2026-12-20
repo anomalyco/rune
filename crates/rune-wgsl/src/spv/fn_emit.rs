@@ -31,7 +31,7 @@ pub(super) struct BodySnapshot {
     vars_len: usize,
     body_len: usize,
     cur_label: u32,
-    const_memo: HashMap<String, Val>,
+    const_memo_mark: usize,
 }
 
 #[derive(Clone)]
@@ -61,6 +61,7 @@ pub(super) struct FnCtx<'a, 'b> {
     pub(super) vars: Vec<u32>,
     pub(super) body: Vec<u32>,
     pub(super) locals: HashMap<String, LocalSlot>,
+    scope: flow::ScopeLogs,
     pub(super) param_ptr_roots: HashSet<u32>,
     pub(super) const_visiting: HashSet<String>,
     pub(super) const_memo: HashMap<String, Val>,
@@ -128,6 +129,7 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
         vars: Vec::new(),
         body: Vec::new(),
         locals,
+        scope: flow::ScopeLogs::default(),
         param_ptr_roots,
         const_visiting: HashSet::new(),
         const_memo: HashMap::new(),
@@ -316,6 +318,7 @@ pub(crate) fn emit_entry_point(
         vars: Vec::new(),
         body: preload,
         locals,
+        scope: flow::ScopeLogs::default(),
         param_ptr_roots: HashSet::new(),
         const_visiting: HashSet::new(),
         const_memo: HashMap::new(),
@@ -388,12 +391,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
     fn emit_stmt_inner(&mut self, stmt: &Stmt) -> Result<(), WgslError> {
         match stmt {
-            Stmt::Block(s) => {
-                let saved = self.locals.clone();
-                let res = self.emit_block(s);
-                self.locals = saved;
-                res
-            }
+            Stmt::Block(s) => self.emit_scoped_block(s),
             Stmt::Let { name, ty, init, .. } | Stmt::Const { name, ty, init, .. } => {
                 let hint = ty.as_ref().map(|t| self.b.resolve_type(t)).transpose()?;
                 let is_const = matches!(stmt, Stmt::Const { .. });
@@ -420,7 +418,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     let v = self.coerce_native_f16(v, hint.as_ref())?;
                     if is_const { LocalSlot::Const { val: v, cval, ival } } else { LocalSlot::Value(v) }
                 };
-                self.locals.insert(name.clone(), slot);
+                self.bind_local(name, slot);
                 Ok(())
             }
             Stmt::Var { name, ty, init, .. } => {
@@ -441,7 +439,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     None => self.zero_value(&var_ty)?.id,
                 };
                 push_inst(&mut self.body, OP_STORE, &[ptr_id, init_id]);
-                self.locals.insert(name.clone(), LocalSlot::Var { ptr_id, ty: var_ty });
+                self.bind_local(name, LocalSlot::Var { ptr_id, ty: var_ty });
                 Ok(())
             }
             Stmt::Assign { lhs, op, rhs, .. } => {
