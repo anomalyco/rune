@@ -617,7 +617,7 @@ impl Renderer<'_> {
             let col_align = if self.s.table_align { align.get(j).copied().unwrap_or_default() } else { Align::Start };
             // A cell's words read their own way, and its column keeps the table's alignment: a
             // path in an Arabic table still starts at the column's right.
-            let dir = super::bidi::inline_dir(inl);
+            let (dir, runs) = super::bidi::inline_dir_and_units(inl);
             let align = match col_align {
                 Align::Start if dir.is_some() && dir != table_dir => Align::End,
                 Align::End if dir.is_some() && dir != table_dir => Align::Start,
@@ -658,7 +658,7 @@ impl Renderer<'_> {
             );
             let content = self.with_inline_decorations(content, decor);
             let content = self.with_reveal(content).w_full();
-            let content = super::bidi::directed(super::bidi::isolated(content, inl), dir);
+            let content = super::bidi::apply_inline_bidi_with(content, inl, dir, runs);
             let content = col_motion(content, live_cols);
             let content = if glide { content.glide_wrap() } else { content };
             // Full width: each column's share of the row is its share of the natural width, so

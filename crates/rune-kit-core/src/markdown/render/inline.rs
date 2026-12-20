@@ -798,7 +798,7 @@ impl Renderer<'_> {
         let e = self.with_shortcuts(self.with_emoji(self.with_math(e, inl, style, color), inl, style), &shortcuts, &resolved, &highlights, style, color);
         let e = self.with_inline_decorations(e, decor);
         let e = self.with_reveal(e).w_full();
-        let e = bidi::directed(bidi::isolated(e, inl), bidi::inline_dir(inl));
+        let e = bidi::apply_inline_bidi(e, inl);
         // A copy puts a blank line around a paragraph, one newline around a list item's first
         // with its marker before it.
         let e = match self.flow.get().lead {

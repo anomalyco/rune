@@ -130,12 +130,13 @@ impl Marks<'_> {
     /// isolate's start without ending inside it starts before the opening mark.
     fn range(&self, start: u32, end: u32) -> (u32, u32) {
         let shift = |p: u32, open_at_p: bool, close_at_p: bool| {
-            let opens = self.0.iter().filter(|r| r.0 < p || (open_at_p && r.0 == p)).count() as u32;
-            let closes = self.0.iter().filter(|r| r.1 < p || (close_at_p && r.1 == p)).count() as u32;
+            let opens = self.0.partition_point(|r| r.0 < p || (open_at_p && r.0 == p)) as u32;
+            let closes = self.0.partition_point(|r| r.1 < p || (close_at_p && r.1 == p)) as u32;
             p + MARK * (opens + closes)
         };
-        let inside = |r: &&(u32, u32, Direction)| r.0 <= start && end <= r.1;
-        let within = self.0.iter().find(inside);
+        // `self.0` is sorted non-decreasing in both `r.0` and `r.1`, so the first isolate with
+        // `r.1 >= end` is the first (and only earliest) candidate with `r.0 <= start && end <= r.1`.
+        let within = self.0.get(self.0.partition_point(|r| r.1 < end)).filter(|r| r.0 <= start);
         // A start at an isolate's start is inside it only when the range ends inside it; a
         // start at an isolate's end is past its PDI.
         let s = shift(start, within.is_some_and(|r| r.0 == start), true);
@@ -143,5 +144,45 @@ impl Marks<'_> {
         // end at an isolate's start stops before its opening mark.
         let e = shift(end, false, within.is_none_or(|r| r.1 != end));
         (s, e.max(s))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_range(isolates: &[(u32, u32, Direction)], start: u32, end: u32) -> (u32, u32) {
+        let shift = |p: u32, open_at_p: bool, close_at_p: bool| {
+            let opens = isolates.iter().filter(|r| r.0 < p || (open_at_p && r.0 == p)).count() as u32;
+            let closes = isolates.iter().filter(|r| r.1 < p || (close_at_p && r.1 == p)).count() as u32;
+            p + MARK * (opens + closes)
+        };
+        let within = isolates.iter().find(|r| r.0 <= start && end <= r.1);
+        let s = shift(start, within.is_some_and(|r| r.0 == start), true);
+        let e = shift(end, false, within.is_none_or(|r| r.1 != end));
+        (s, e.max(s))
+    }
+
+    #[test]
+    fn marks_range_matches_linear_scan() {
+        let cases: &[&[(u32, u32, Direction)]] = &[
+            &[],
+            &[(2, 5, Direction::Ltr)],
+            &[(0, 3, Direction::Ltr), (3, 6, Direction::Rtl)],
+            &[(1, 3, Direction::Ltr), (5, 7, Direction::Auto), (8, 10, Direction::Rtl)],
+            &[(0, 0, Direction::Auto), (0, 4, Direction::Ltr), (4, 4, Direction::Auto)],
+        ];
+        for &isolates in cases {
+            let marks = Marks(isolates);
+            for start in 0..=11 {
+                for end in 0..=11 {
+                    assert_eq!(
+                        marks.range(start, end),
+                        reference_range(isolates, start, end),
+                        "isolates={isolates:?} range={start}..{end}",
+                    );
+                }
+            }
+        }
     }
 }
