@@ -52,15 +52,7 @@ use crate::el::virtual_list::RowKey;
     fn cow_key<'a>(&self, state: crate::states::StatesRef<'a>, index: usize) -> Cow<'a, str>;
 }
 
-#[inline(always)]
-fn cow_eq_row_key(key: Cow<'_, str>, expected: &RowKey) -> bool {
-    match key {
-        Cow::Borrowed(s) => expected.eq_str(s),
-        Cow::Owned(s) => expected.eq_str(s.as_str()),
-    }
-}
-
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn common_prefix_slice(
     slice: &[RowKey],
     base_idx: usize,
@@ -74,7 +66,7 @@ fn common_prefix_slice(
     slice.len()
 }
 
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn common_suffix_slice(
     slice: &[RowKey],
     new_end_idx: usize,
@@ -88,7 +80,7 @@ fn common_suffix_slice(
     slice.len()
 }
 
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn common_prefix_deque(
     existing: &VecDeque<RowKey>,
     limit: usize,
@@ -105,7 +97,7 @@ fn common_prefix_deque(
     f_lim + common_prefix_slice(&back[..b_lim], f_lim, &matches)
 }
 
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn common_suffix_deque(
     existing: &VecDeque<RowKey>,
     prefix: usize,
@@ -138,23 +130,7 @@ enum CommonScan {
     Suffix { prefix: usize, count: usize },
 }
 
-#[inline]
-fn scan_cow_deque<'a, T: Copy>(
-    st: T,
-    key: &impl Fn(T, usize) -> Cow<'a, str>,
-    existing: &VecDeque<RowKey>,
-    scan: CommonScan,
-) -> usize {
-    let matches = |i: usize, exp: &RowKey| cow_eq_row_key(key(st, i), exp);
-    match scan {
-        CommonScan::Prefix { limit } => common_prefix_deque(existing, limit, matches),
-        CommonScan::Suffix { prefix, count } => {
-            common_suffix_deque(existing, prefix, count, matches)
-        }
-    }
-}
-
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)]
 pub fn cow_common_prefix_deque<'a, T: Copy>(
     st: T,
@@ -162,10 +138,22 @@ pub fn cow_common_prefix_deque<'a, T: Copy>(
     existing: &VecDeque<RowKey>,
     limit: usize,
 ) -> usize {
-    scan_cow_deque(st, key, existing, CommonScan::Prefix { limit })
+    let limit = limit.min(existing.len());
+    let (front, back) = existing.as_slices();
+    let f_lim = limit.min(front.len());
+    let mut matched = 0usize;
+    for slice in [&front[..f_lim], &back[..limit - f_lim]] {
+        for exp in slice {
+            if !exp.eq_str(key(st, matched).as_ref()) {
+                return matched;
+            }
+            matched += 1;
+        }
+    }
+    matched
 }
 
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)]
 pub fn cow_common_suffix_deque<'a, T: Copy>(
     st: T,
@@ -174,10 +162,29 @@ pub fn cow_common_suffix_deque<'a, T: Copy>(
     prefix: usize,
     count: usize,
 ) -> usize {
-    scan_cow_deque(st, key, existing, CommonScan::Suffix { prefix, count })
+    let max_suf = existing
+        .len()
+        .saturating_sub(prefix)
+        .min(count.saturating_sub(prefix));
+    if max_suf == 0 {
+        return 0;
+    }
+    let (front, back) = existing.as_slices();
+    let b_take = max_suf.min(back.len());
+    let f_take = max_suf - b_take;
+    let mut matched = 0usize;
+    for slice in [&back[back.len() - b_take..], &front[front.len() - f_take..]] {
+        for exp in slice.iter().rev() {
+            if !exp.eq_str(key(st, count - 1 - matched).as_ref()) {
+                return matched;
+            }
+            matched += 1;
+        }
+    }
+    matched
 }
 
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn scan_with_key_deque<T: Copy>(
     st: T,
     key: &impl Fn(T, usize, &mut dyn FnMut(&str)),
@@ -197,7 +204,7 @@ fn scan_with_key_deque<T: Copy>(
     }
 }
 
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn with_key_common_prefix_deque<T: Copy>(
     st: T,
     key: &impl Fn(T, usize, &mut dyn FnMut(&str)),
@@ -207,7 +214,7 @@ pub(super) fn with_key_common_prefix_deque<T: Copy>(
     scan_with_key_deque(st, key, existing, CommonScan::Prefix { limit })
 }
 
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn with_key_common_suffix_deque<T: Copy>(
     st: T,
     key: &impl Fn(T, usize, &mut dyn FnMut(&str)),
@@ -687,5 +694,94 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn cow_wrapped_and_contiguous_limits_and_cold_key_boundaries() {
+        let keys: Vec<String> = vec![
+            "".to_owned(),
+            "a".to_owned(),
+            "0123456".to_owned(),
+            "01234567".to_owned(),
+            "0123456789abcdef".to_owned(),
+            "0123456789abcdefg".to_owned(),
+            "k".repeat(22),
+            "s".repeat(23),
+            "x".repeat(64),
+            "tail".to_owned(),
+        ];
+        let wrapped = wrapped_deque(&keys);
+        let (front, back) = wrapped.as_slices();
+        assert_eq!((front.len(), back.len()), (5, 5));
+
+        let calls = Cell::new(0usize);
+        for (limit, expected) in [(0, 0), (3, 3), (5, 5), (7, 7), (99, 10)] {
+            calls.set(0);
+            assert_eq!(
+                cow_common_prefix_deque((keys.as_slice(), &calls), &borrowed_key, &wrapped, limit),
+                expected
+            );
+            assert_eq!(calls.get(), expected);
+        }
+
+        // Mismatch in the middle of `front` returns immediately without reading `back`.
+        for pos in [2usize, 4, 5, 8] {
+            let mut mutated = keys.clone();
+            mutated[pos] = format!("diff-{pos}");
+            calls.set(0);
+            assert_eq!(
+                cow_common_prefix_deque(
+                    (mutated.as_slice(), &calls),
+                    &borrowed_key,
+                    &wrapped,
+                    mutated.len(),
+                ),
+                pos
+            );
+            assert_eq!(calls.get(), pos + 1);
+
+            calls.set(0);
+            let want_suf = keys.len() - 1 - pos;
+            assert_eq!(
+                cow_common_suffix_deque(
+                    (mutated.as_slice(), &calls),
+                    &borrowed_key,
+                    &wrapped,
+                    0,
+                    mutated.len(),
+                ),
+                want_suf
+            );
+            assert_eq!(calls.get(), want_suf + 1);
+        }
+
+        // Contiguous deque (`back.is_empty()`).
+        let contiguous: VecDeque<RowKey> = keys.iter().map(|k| RowKey::new(k)).collect();
+        assert!(contiguous.as_slices().1.is_empty());
+        let mut mutated = keys.clone();
+        mutated[6] = "k".repeat(21) + "z";
+        calls.set(0);
+        assert_eq!(
+            cow_common_prefix_deque(
+                (mutated.as_slice(), &calls),
+                &borrowed_key,
+                &contiguous,
+                mutated.len(),
+            ),
+            6
+        );
+        assert_eq!(calls.get(), 7);
+        calls.set(0);
+        assert_eq!(
+            cow_common_suffix_deque(
+                (mutated.as_slice(), &calls),
+                &borrowed_key,
+                &contiguous,
+                6,
+                mutated.len(),
+            ),
+            3
+        );
+        assert_eq!(calls.get(), 4);
     }
 }

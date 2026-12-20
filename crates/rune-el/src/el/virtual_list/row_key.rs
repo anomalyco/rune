@@ -75,21 +75,30 @@ impl RowKey {
     }
 
     /// Compares this key's UTF-8 bytes against `other` using inline word-wise fixed-chunk loads
-    /// for short keys (`<= 16` bytes) to avoid per-row `memcmp` calls across large list scans.
+    /// for short keys (`<= 16` bytes), outlining `17..=INLINE_CAP` and spilled comparisons.
     #[inline(always)]
     #[doc(hidden)] pub fn eq_str(&self, other: &str) -> bool {
-        let b = other.as_bytes();
-        let a = match &self.0 {
-            RowKeyRepr::Inline { len, bytes } => {
-                let n = usize::from(*len);
-                if n != b.len() {
-                    return false;
-                }
-                &bytes[..n.min(INLINE_CAP)]
+        self.eq_bytes(other.as_bytes())
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn eq_bytes(&self, b: &[u8]) -> bool {
+        if let RowKeyRepr::Inline { len, bytes } = &self.0 {
+            let n = usize::from(*len);
+            if n != b.len() {
+                return false;
             }
-            RowKeyRepr::Spilled(s) => s.as_bytes(),
-        };
-        eq_bytes_fast(a, b)
+            if n <= 16 {
+                return eq_bytes_short(&bytes[..n], b);
+            }
+        }
+        self.eq_bytes_cold(b)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn eq_bytes_cold(&self, other: &[u8]) -> bool {
+        self.as_bytes() == other
     }
 
     /// Borrows this key as a `&str`.
@@ -180,49 +189,45 @@ impl Borrow<str> for RowKey {
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-fn eq_bytes_fast(a: &[u8], b: &[u8]) -> bool {
+fn eq_bytes_short(a: &[u8], b: &[u8]) -> bool {
+    debug_assert_eq!(a.len(), b.len());
     let len = a.len();
-    if len != b.len() {
-        return false;
-    }
-    if len <= 16 {
-        if len >= 8 {
-            return match (
-                a.first_chunk::<8>(),
-                b.first_chunk::<8>(),
-                a.last_chunk::<8>(),
-                b.last_chunk::<8>(),
-            ) {
-                (Some(a0), Some(b0), Some(a1), Some(b1)) => {
-                    u64::from_ne_bytes(*a0) == u64::from_ne_bytes(*b0)
-                        && u64::from_ne_bytes(*a1) == u64::from_ne_bytes(*b1)
-                }
-                _ => false,
-            };
-        }
-        if len >= 4 {
-            return match (
-                a.first_chunk::<4>(),
-                b.first_chunk::<4>(),
-                a.last_chunk::<4>(),
-                b.last_chunk::<4>(),
-            ) {
-                (Some(a0), Some(b0), Some(a1), Some(b1)) => {
-                    u32::from_ne_bytes(*a0) == u32::from_ne_bytes(*b0)
-                        && u32::from_ne_bytes(*a1) == u32::from_ne_bytes(*b1)
-                }
-                _ => false,
-            };
-        }
-        return match len {
-            0 => true,
-            1 => a[0] == b[0],
-            2 => a[0] == b[0] && a[1] == b[1],
-            3 => a[0] == b[0] && a[1] == b[1] && a[2] == b[2],
-            _ => unreachable!(),
+    debug_assert!(len <= 16);
+    if len >= 8 {
+        return match (
+            a.first_chunk::<8>(),
+            b.first_chunk::<8>(),
+            a.last_chunk::<8>(),
+            b.last_chunk::<8>(),
+        ) {
+            (Some(a0), Some(b0), Some(a1), Some(b1)) => {
+                u64::from_ne_bytes(*a0) == u64::from_ne_bytes(*b0)
+                    && u64::from_ne_bytes(*a1) == u64::from_ne_bytes(*b1)
+            }
+            _ => false,
         };
     }
-    a == b
+    if len >= 4 {
+        return match (
+            a.first_chunk::<4>(),
+            b.first_chunk::<4>(),
+            a.last_chunk::<4>(),
+            b.last_chunk::<4>(),
+        ) {
+            (Some(a0), Some(b0), Some(a1), Some(b1)) => {
+                u32::from_ne_bytes(*a0) == u32::from_ne_bytes(*b0)
+                    && u32::from_ne_bytes(*a1) == u32::from_ne_bytes(*b1)
+            }
+            _ => false,
+        };
+    }
+    match len {
+        0 => true,
+        1 => a[0] == b[0],
+        2 => a[0] == b[0] && a[1] == b[1],
+        3 => a[0] == b[0] && a[1] == b[1] && a[2] == b[2],
+        _ => unreachable!(),
+    }
 }
 
 impl PartialEq for RowKey {
@@ -233,7 +238,7 @@ impl PartialEq for RowKey {
         {
             return true;
         }
-        eq_bytes_fast(self.as_bytes(), other.as_bytes())
+        self.eq_bytes(other.as_bytes())
     }
 }
 
@@ -431,5 +436,40 @@ impl IntoIterator for RowKeySet {
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eq_str_and_eq_cover_short_inline_cold_and_spilled_lengths() {
+        for len in [0usize, 1, 7, 8, 16, 17, INLINE_CAP, INLINE_CAP + 1, 64] {
+            let s: String = (0..len).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+            let rk = RowKey::new(&s);
+            assert_eq!(rk.is_inline(), len <= INLINE_CAP);
+            assert!(rk.eq_str(&s));
+            assert_eq!(rk, RowKey::new(&s));
+            assert_eq!(rk, rk.clone());
+            assert_eq!(rk.ptr_eq(&rk.clone()), len > INLINE_CAP);
+            assert!(!rk.ptr_eq(&RowKey::new(&s)));
+
+            let longer = format!("{s}!");
+            assert!(!rk.eq_str(&longer));
+            assert_ne!(rk, RowKey::new(&longer));
+            if len > 0 {
+                let shorter = &s[..len - 1];
+                assert!(!rk.eq_str(shorter));
+                assert_ne!(rk, RowKey::new(shorter));
+                for pos in [0, len / 2, len - 1] {
+                    let mut bytes = s.as_bytes().to_vec();
+                    bytes[pos] ^= 0x01;
+                    let diff = std::str::from_utf8(&bytes).unwrap();
+                    assert!(!rk.eq_str(diff));
+                    assert_ne!(rk, RowKey::new(diff));
+                }
+            }
+        }
     }
 }
