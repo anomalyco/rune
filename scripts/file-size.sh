@@ -24,11 +24,30 @@ done
 measure() {
   git ls-files -z 'crates/*.rs' 'examples/*.rs' | xargs -0 awk '
     function reset() { prod = 0; test = 0; st = 0; depth = 0; maxtest = 0; cur = 0 }
-    function braces(s,   t, o, c) {
+    function clean(s) {
       gsub(/\\./, "", s); gsub(/"[^"]*"/, "", s); gsub(/\047.\047/, "", s)
       sub(/\/\/.*/, "", s)
+      return s
+    }
+    function braces(s,   t, o, c) {
       t = s; o = gsub(/\{/, "", t); t = s; c = gsub(/\}/, "", t)
       return o - c
+    }
+    function strip_attrs(s,   i, n, ch, bd) {
+      while (1) {
+        sub(/^[ \t]+/, "", s)
+        n = length(s)
+        if (n < 2 || substr(s, 1, 2) != "#[") break
+        bd = 1
+        for (i = 3; i <= n && bd > 0; i++) {
+          ch = substr(s, i, 1)
+          if (ch == "[") bd++
+          else if (ch == "]") bd--
+        }
+        if (bd > 0 || i > n) return ""
+        s = substr(s, i)
+      }
+      return s
     }
     function flush() {
       if (name != "") {
@@ -41,19 +60,20 @@ measure() {
     {
       if (testfile) { test++; cur++; next }
       if (st == 0) {
-        if ($0 ~ /^[ \t]*#\[cfg\(test\)\]/) { st = 1; cur = 1; test++; next }
-        prod++; next
+        if ($0 ~ /^[ \t]*#\[cfg\(test\)\]/) { st = 1; cur = 0 }
+        else { prod++; next }
       }
       test++; cur++
       if (st == 1) {                      # attribute seen, find the item head
-        if ($0 ~ /^[ \t]*#\[/) next
-        d = braces($0)
-        if (d > 0 || $0 ~ /\{/) { depth = d; st = (depth > 0) ? 2 : 0 }
-        else if ($0 ~ /;[ \t]*$/) st = 0
+        rest = strip_attrs(clean($0))
+        if (rest == "") next
+        d = braces(rest)
+        if (d > 0 || rest ~ /\{/) { depth = d; st = (depth > 0) ? 2 : 0 }
+        else if (rest ~ /;[ \t]*$/) st = 0
         if (st == 0) { if (cur > maxtest) maxtest = cur; cur = 0 }
         next
       }
-      depth += braces($0)
+      depth += braces(clean($0))
       if (depth <= 0) { st = 0; if (cur > maxtest) maxtest = cur; cur = 0 }
     }
     END { flush() }'
