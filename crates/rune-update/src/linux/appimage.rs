@@ -15,7 +15,7 @@ use std::os::unix::fs::{
 };
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -273,24 +273,29 @@ pub(super) fn pgid_gone(pgid: libc::pid_t) -> bool {
     rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
+pub(super) fn wait_pgid_gone(pgid: libc::pid_t, deadline: Instant) -> bool {
+    loop {
+        if pgid_gone(pgid) {
+            return true;
+        }
+        let rem = deadline.saturating_duration_since(now());
+        if rem.is_zero() {
+            return false;
+        }
+        std::thread::sleep(rem.min(Duration::from_millis(5)));
+    }
+}
+
 /// Forcefully terminates the child's entire process group (`-pgid`) and waits (strictly bounded)
-/// for both leader `try_wait` reap and `kill(-pgid, 0) == ESRCH`.
+/// for both leader reap (via `pidfd_open`) and `kill(-pgid, 0) == ESRCH`.
 fn kill_and_drain_pgrp(child: &mut Child, pgid: libc::pid_t) {
     if pgid > 0 {
         // SAFETY: `child` was spawned with `.process_group(0)`, so `-pgid` is its isolated pgrp.
         unsafe { libc::kill(-pgid, libc::SIGKILL) };
     }
     let deadline = now() + PGID_WAIT_BUDGET;
-    let mut leader_reaped = child.try_wait().ok().flatten().is_some();
-    while (!leader_reaped || !pgid_gone(pgid)) && now() < deadline {
-        if !leader_reaped && child.try_wait().ok().flatten().is_some() {
-            leader_reaped = true;
-        }
-        if leader_reaped && pgid_gone(pgid) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_child_timeout(child, PGID_WAIT_BUDGET).ok();
+    wait_pgid_gone(pgid, deadline);
 }
 
 /// Best-effort bounded warm-up for an optional bundled companion binary (from
@@ -316,25 +321,9 @@ pub(super) fn warm_optional_binary(
         return;
     };
     let pgid = child.id() as libc::pid_t;
-    let deadline = now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                if !pgid_gone(pgid) {
-                    kill_and_drain_pgrp(&mut child, pgid);
-                }
-                return;
-            }
-            Ok(None) if now() >= deadline => {
-                kill_and_drain_pgrp(&mut child, pgid);
-                return;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(_) => {
-                kill_and_drain_pgrp(&mut child, pgid);
-                return;
-            }
-        }
+    let exited = matches!(wait_child_timeout(&mut child, timeout), Ok(Some(_)));
+    if !exited || !pgid_gone(pgid) {
+        kill_and_drain_pgrp(&mut child, pgid);
     }
 }
 
@@ -595,49 +584,31 @@ pub fn verify_version(
 pub(super) fn reap_or_kill_child(child: &mut Child, prefix: &str) -> String {
     let pgid = child.id() as libc::pid_t;
     let mut leader_status = child.try_wait().ok().flatten();
+    let format_status = |status: Option<ExitStatus>| match status {
+        Some(st) => format!("{prefix} ({st})"),
+        None => prefix.to_owned(),
+    };
     if leader_status.is_some() && pgid_gone(pgid) {
-        return match leader_status {
-            Some(st) => format!("{prefix} ({st})"),
-            None => prefix.to_owned(),
-        };
+        return format_status(leader_status);
     }
     if pgid > 0 {
         // SAFETY: `child` was spawned with `setsid()`, so `-pgid` is its isolated process group.
         unsafe { libc::kill(-pgid, libc::SIGTERM) };
         let deadline = now() + REAP_GRACE;
-        while now() < deadline {
-            if leader_status.is_none() {
-                leader_status = child.try_wait().ok().flatten();
-            }
-            if leader_status.is_some() && pgid_gone(pgid) {
-                return match leader_status {
-                    Some(st) => format!("{prefix} ({st})"),
-                    None => prefix.to_owned(),
-                };
-            }
-            std::thread::sleep(Duration::from_millis(5));
+        if leader_status.is_none() {
+            leader_status = wait_child_timeout(child, REAP_GRACE).ok().flatten();
+        }
+        if leader_status.is_some() && wait_pgid_gone(pgid, deadline) {
+            return format_status(leader_status);
         }
         // SAFETY: forceful kill of unresponsive replacement process group.
         unsafe { libc::kill(-pgid, libc::SIGKILL) };
         if leader_status.is_none() {
-            let kill_deadline = now() + REAP_KILL_WAIT;
-            while now() < kill_deadline {
-                if let Some(st) = child.try_wait().ok().flatten() {
-                    leader_status = Some(st);
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            leader_status = wait_child_timeout(child, REAP_KILL_WAIT).ok().flatten();
         }
-        let pg_deadline = now() + PGID_WAIT_BUDGET;
-        while !pgid_gone(pgid) && now() < pg_deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_pgid_gone(pgid, now() + PGID_WAIT_BUDGET);
     }
-    match leader_status {
-        Some(st) => format!("{prefix} ({st})"),
-        None => prefix.to_owned(),
-    }
+    format_status(leader_status)
 }
 
 pub(super) enum PidfdOpen {
@@ -656,6 +627,67 @@ pub(super) fn pidfd_open(pid: u32) -> PidfdOpen {
     match io::Error::last_os_error().raw_os_error() {
         Some(libc::ESRCH) => PidfdOpen::AlreadyGone,
         _ => PidfdOpen::Unsupported,
+    }
+}
+
+/// Waits up to `timeout` for a direct `child` to exit via `pidfd_open` + `poll(POLLIN)` (retrying
+/// `EINTR`), falling back to bounded `try_wait` polling only when `pidfd_open` is unavailable
+/// (e.g. `ENOSYS`, `EPERM`, `EMFILE`, `ENFILE`) or `poll` fails.
+pub(super) fn wait_child_timeout(
+    child: &mut Child,
+    timeout: Duration,
+) -> io::Result<Option<ExitStatus>> {
+    if let Some(status) = child.try_wait()? {
+        return Ok(Some(status));
+    }
+    if timeout.is_zero() {
+        return Ok(None);
+    }
+    let start = now();
+    let pfd = match pidfd_open(child.id()) {
+        PidfdOpen::Opened(fd) => fd,
+        PidfdOpen::AlreadyGone => return child.try_wait(),
+        PidfdOpen::Unsupported => return wait_child_poll(child, start, timeout),
+    };
+    let mut pollfd = libc::pollfd {
+        fd: pfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let rem = timeout.saturating_sub(now().saturating_duration_since(start));
+        if rem.is_zero() {
+            return child.try_wait();
+        }
+        let ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        // SAFETY: `pollfd` is a valid 1-element `pollfd` referencing open `pfd`.
+        let n = unsafe { libc::poll(&raw mut pollfd, 1, ms) };
+        if n > 0 {
+            if let Some(status) = child.try_wait()? {
+                return Ok(Some(status));
+            }
+            return wait_child_poll(child, start, timeout);
+        }
+        if n < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return wait_child_poll(child, start, timeout);
+        }
+    }
+}
+
+fn wait_child_poll(
+    child: &mut Child,
+    start: Instant,
+    timeout: Duration,
+) -> io::Result<Option<ExitStatus>> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let rem = timeout.saturating_sub(now().saturating_duration_since(start));
+        if rem.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(rem.min(Duration::from_millis(5)));
     }
 }
 
