@@ -629,15 +629,18 @@ impl NodeWrapper<'_> {
 
     fn notify_children_changes(&self, adapter: &TreeAdapter, old: &NodeWrapper<'_>) {
         const LINEAR_DIFF_LIMIT: usize = 16;
-        let old_filtered_children: Vec<NodeId> = old.filtered_child_ids().collect();
-        let new_filtered_children: Vec<NodeId> = self.filtered_child_ids().collect();
-        let prefix = old_filtered_children
-            .iter()
-            .zip(&new_filtered_children)
-            .take_while(|(a, b)| a == b)
-            .count();
-        let old_tail = &old_filtered_children[prefix..];
-        let new_tail = &new_filtered_children[prefix..];
+        let mut old_iter = old.filtered_child_ids();
+        let mut new_iter = self.filtered_child_ids();
+        let mut prefix = 0;
+        let (first_old, first_new) = loop {
+            match (old_iter.next(), new_iter.next()) {
+                (Some(a), Some(b)) if a == b => prefix += 1,
+                (None, None) => return,
+                pair => break pair,
+            }
+        };
+        let old_tail: Vec<NodeId> = first_old.into_iter().chain(old_iter).collect();
+        let new_tail: Vec<NodeId> = first_new.into_iter().chain(new_iter).collect();
         let suffix = old_tail
             .iter()
             .rev()
@@ -646,11 +649,11 @@ impl NodeWrapper<'_> {
             .count();
         let old_mid = &old_tail[..old_tail.len() - suffix];
         let new_mid = &new_tail[..new_tail.len() - suffix];
-        if old_mid.is_empty() && new_mid.is_empty() {
-            return;
-        }
         let id = self.id();
-        if old_mid.len() <= LINEAR_DIFF_LIMIT || new_mid.len() <= LINEAR_DIFF_LIMIT {
+        if old_mid.is_empty()
+            || new_mid.is_empty()
+            || (old_mid.len() <= LINEAR_DIFF_LIMIT && new_mid.len() <= LINEAR_DIFF_LIMIT)
+        {
             for (offset, &child) in new_mid.iter().enumerate() {
                 if !old_mid.contains(&child) {
                     adapter.emit_object_event(id, ObjectEvent::ChildAdded(prefix + offset, child));
