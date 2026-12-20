@@ -1,12 +1,18 @@
 //! Zero-initialization helpers for recycled DX12 placed `DEFAULT` buffers and non-RT/DS textures,
 //! plus copy-backed full-subresource texture clears when no RTV/DSV descriptor exists.
 //!
-//! Copies source from the shared, immutable, OS-zeroed `256 KiB` `DEFAULT` VRAM buffer owned by
-//! [`UploadRing`] (eliminating CPU write-combined `memset(0)` and `UploadRing` slab churn), with
-//! an `UploadRing` fallback only for pathological rows wider than `256 KiB` or oversized
+//! Copies source from the shared `256 KiB` `DEFAULT` VRAM buffer owned by [`UploadRing`], which is
+//! explicitly zero-initialized once via an `UPLOAD -> DEFAULT` `CopyBufferRegion` and
+//! `COPY_DEST -> COPY_SOURCE` barrier before its first GPU read and then used read-only
+//! (eliminating steady-state CPU write-combined `memset(0)` and `UploadRing` slab churn). An
+//! `UploadRing` fallback is used only for pathological rows wider than `256 KiB` or oversized
 //! depth/stencil planes that D3D12 requires copying as a single full subresource.
 
 #![allow(unsafe_code)]
+
+use std::mem::ManuallyDrop;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::dx12::command::{LazyInitShadow, RetainedResources};
 use crate::dx12::{Dx12Error, borrow_interface_temporarily};
@@ -19,7 +25,7 @@ use super::{
     resolve_dx12_texture_copy, resolve_texture_copy_plane, subsampled_mip_extent,
 };
 
-/// Size in bytes of the shared immutable OS-zeroed `DEFAULT` zero buffer (`256 KiB`).
+/// Size in bytes of the shared once-zero-initialized `DEFAULT` zero buffer (`256 KiB`).
 pub(super) const ZERO_BUFFER_CHUNK: u64 = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +52,8 @@ impl ZeroStripPlan {
         block_height: u32,
         depth: u32,
         mut emit: impl FnMut(ZeroStrip),
-    ) {
+    ) -> u32 {
+        let mut emitted = 0u32;
         let mut z = 0;
         while z < depth {
             let z_count = (depth - z).min(self.strip_depth);
@@ -60,9 +67,11 @@ impl ZeroStripPlan {
                     depth: z_count,
                 });
                 y_block += rows;
+                emitted = emitted.saturating_add(1);
             }
             z += z_count;
         }
+        emitted
     }
 }
 
@@ -124,7 +133,7 @@ fn plan_zero_strips(
 }
 
 enum ZeroCopySource {
-    Shared(ID3D12Resource),
+    Shared(ID3D12Resource, Arc<AtomicBool>),
     Upload(UploadSlice),
 }
 
@@ -148,27 +157,90 @@ fn retain_zero_buffer(retained: &mut RetainedResources, resource: ID3D12Resource
     }
 }
 
+/// Emits the one-time `256 KiB` `UPLOAD -> DEFAULT` `CopyBufferRegion` and
+/// `COPY_DEST -> COPY_SOURCE` barrier for `zero` on `list` when `needs_init` is still set and has
+/// not already been staged in `shadow`.
+///
+/// Must be called on a preamble list preceding the first GPU read of `zero` under `submit_lock`.
+/// `needs_init` is cleared only when `shadow` commits after `ExecuteCommandLists` succeeds, so an
+/// aborted submission leaves `zero` uninitialized for the next submit. Returns `1` when a copy was
+/// emitted and `0` otherwise.
+pub(crate) fn init_zero_buffer_if_needed(
+    device: &ID3D12Device,
+    ring: &UploadRing,
+    list: &ID3D12GraphicsCommandList,
+    zero: &ID3D12Resource,
+    needs_init: &Arc<AtomicBool>,
+    shadow: &mut LazyInitShadow,
+    retained: &mut RetainedResources,
+) -> Result<u32, Dx12Error> {
+    if !needs_init.load(Ordering::Acquire) || shadow.has_pending_zero_init(needs_init) {
+        return Ok(0);
+    }
+    let mut slice = ring.alloc_upload_slice(device, ZERO_BUFFER_CHUNK, 4)?;
+    slice.as_mut_slice().fill(0);
+    // SAFETY: `zero` is a newly created `ZERO_BUFFER_CHUNK`-byte `DEFAULT` buffer in `COMMON`
+    // state (implicitly promoted to `COPY_DEST` by this copy), and `slice` is a zero-filled
+    // `UPLOAD` slice retained below until GPU fence completion.
+    unsafe {
+        list.CopyBufferRegion(
+            zero,
+            0,
+            &slice.upload_ref.resource,
+            slice.upload_ref.offset,
+            ZERO_BUFFER_CHUNK,
+        );
+    }
+    let barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: `zero` outlives this synchronous `ResourceBarrier` call and is retained
+                // below until GPU fence completion.
+                pResource: unsafe { borrow_interface_temporarily(zero) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+            }),
+        },
+    };
+    // SAFETY: `zero` is in `COPY_DEST` from the copy above; transitioning to `COPY_SOURCE` makes
+    // the zero bytes visible to subsequent copies on this list and later lists in the same
+    // `ExecuteCommandLists` call, after which D3D12 decays all buffer resources back to `COMMON`.
+    unsafe { list.ResourceBarrier(&[barrier]) };
+    retained.upload_slices.push(slice);
+    retain_zero_buffer(retained, zero.clone());
+    shadow.mark_zero_buffer_initialized(Arc::clone(needs_init));
+    Ok(1)
+}
+
 fn copy_zero_range(
     list: &ID3D12GraphicsCommandList,
     dst: &ID3D12Resource,
     mut dst_offset: u64,
     mut remaining: u64,
     src: &ID3D12Resource,
-) {
+) -> u32 {
+    let mut commands = 0u32;
     while remaining > 0 {
         let n = remaining.min(ZERO_BUFFER_CHUNK);
         // SAFETY: `dst_offset..dst_offset + n` lies within `dst` (in `COPY_DEST`), and `src` is
-        // the immutable OS-zeroed `ZERO_BUFFER_CHUNK`-byte `DEFAULT` buffer in `COMMON` state
-        // (implicitly promoted to `COPY_SOURCE` on read and decayed back to `COMMON` at
-        // `ExecuteCommandLists`) retained until GPU fence completion.
+        // the once-zero-initialized `ZERO_BUFFER_CHUNK`-byte `DEFAULT` buffer (either in
+        // `COPY_SOURCE` after this submission's init barrier or in `COMMON` and implicitly
+        // promoted to `COPY_SOURCE`, decaying back to `COMMON` at `ExecuteCommandLists`), retained
+        // until GPU fence completion.
         unsafe { list.CopyBufferRegion(dst, dst_offset, src, 0, n) };
         dst_offset += n;
         remaining -= n;
+        commands = commands.saturating_add(1);
     }
+    commands
 }
 
 /// Zero-fills the uncovered prefix `0..dst_offset` and suffix `(dst_offset + size)..aligned_size`
-/// of a `COPY_DEST` buffer `dst`, emitting no copy when `dst_offset == 0 && size == dst.aligned_size`.
+/// of a `COPY_DEST` buffer `dst`, returning the number of `CopyBufferRegion` commands emitted
+/// (including the one-time zero-buffer initialization copy when triggered).
 pub(crate) fn zero_buffer_uncovered(
     device: &ID3D12Device,
     ring: &UploadRing,
@@ -176,23 +248,29 @@ pub(crate) fn zero_buffer_uncovered(
     dst: &Dx12Buffer,
     dst_offset: u64,
     size: u64,
+    shadow: &mut LazyInitShadow,
     retained: &mut RetainedResources,
-) -> Result<(), Dx12Error> {
+) -> Result<u32, Dx12Error> {
     let prefix = dst_offset.min(dst.aligned_size);
     let covered_end = dst_offset.saturating_add(size).min(dst.aligned_size);
     let suffix = dst.aligned_size.saturating_sub(covered_end);
     if prefix == 0 && suffix == 0 {
-        return Ok(());
+        return Ok(0);
     }
-    let zero = ring.get_or_create_zero_buffer(device)?;
-    copy_zero_range(list, &dst.resource, 0, prefix, &zero);
-    copy_zero_range(list, &dst.resource, covered_end, suffix, &zero);
+    let (zero, needs_init) = ring.get_or_create_zero_buffer(device)?;
+    let mut commands =
+        init_zero_buffer_if_needed(device, ring, list, &zero, &needs_init, shadow, retained)?;
+    commands = commands.saturating_add(copy_zero_range(list, &dst.resource, 0, prefix, &zero));
+    commands =
+        commands.saturating_add(copy_zero_range(list, &dst.resource, covered_end, suffix, &zero));
     retain_zero_buffer(retained, zero);
-    Ok(())
+    Ok(commands)
 }
 
 /// Transitions and zero-fills the full `aligned_size` of each recycled buffer in `bufs` on `list`,
-/// acquiring and retaining the shared `DEFAULT` zero buffer at most once per batch.
+/// acquiring and retaining the shared `DEFAULT` zero buffer at most once per batch. Returns the
+/// number of `CopyBufferRegion` commands emitted (including the one-time zero-buffer
+/// initialization copy when triggered).
 pub(crate) fn zero_buffers_direct<'a>(
     device: &ID3D12Device,
     ring: &UploadRing,
@@ -200,17 +278,24 @@ pub(crate) fn zero_buffers_direct<'a>(
     bufs: impl IntoIterator<Item = &'a Dx12Buffer>,
     shadow: &mut LazyInitShadow,
     retained: &mut RetainedResources,
-) -> Result<(), Dx12Error> {
+) -> Result<u32, Dx12Error> {
+    let mut commands = 0u32;
     let mut zero: Option<ID3D12Resource> = None;
     for buf in bufs {
         if buf.aligned_size > 0 && zero.is_none() {
-            zero = Some(ring.get_or_create_zero_buffer(device)?);
+            let (res, needs_init) = ring.get_or_create_zero_buffer(device)?;
+            commands = commands.saturating_add(init_zero_buffer_if_needed(
+                device, ring, list, &res, &needs_init, shadow, retained,
+            )?);
+            zero = Some(res);
         }
         shadow.save_buf_state(buf);
         buf.transition_on(list, D3D12_RESOURCE_STATE_COPY_DEST);
         if buf.aligned_size > 0 {
             if let Some(src) = &zero {
-                copy_zero_range(list, &buf.resource, 0, buf.aligned_size, src);
+                commands = commands.saturating_add(copy_zero_range(
+                    list, &buf.resource, 0, buf.aligned_size, src,
+                ));
             }
         }
         retained.buffers.push(buf.clone());
@@ -218,7 +303,7 @@ pub(crate) fn zero_buffers_direct<'a>(
     if let Some(src) = zero {
         retain_zero_buffer(retained, src);
     }
-    Ok(())
+    Ok(commands)
 }
 
 /// Expands `TextureAspect::All` into per-plane copy aspects for multi-planar and combined
@@ -330,7 +415,8 @@ pub(crate) fn prepare_zero_texture_subresource(
         });
     };
     let source = if plan.upload_bytes == 0 {
-        ZeroCopySource::Shared(ring.get_or_create_zero_buffer(device)?)
+        let (res, needs_init) = ring.get_or_create_zero_buffer(device)?;
+        ZeroCopySource::Shared(res, needs_init)
     } else {
         let mut slice = ring.alloc_upload_slice(
             device,
@@ -354,18 +440,19 @@ pub(crate) fn prepare_zero_texture_subresource(
 }
 
 /// Emits full-subresource `CopyTextureRegion` strip(s) from `prepared` into `texture` (already in
-/// `COPY_DEST`) and retains both the zero source and `texture` until GPU completion.
+/// `COPY_DEST`), retains both the zero source and `texture` until GPU completion, and returns the
+/// number of `CopyTextureRegion` commands emitted.
 pub(crate) fn copy_prepared_zero_subresource(
     list: &ID3D12GraphicsCommandList,
     texture: &Dx12Texture,
     prepared: PreparedZeroSubresource,
     retained: &mut RetainedResources,
-) {
+) -> u32 {
     let Some(source) = prepared.source else {
-        return;
+        return 0;
     };
     let (src_res, src_offset) = match &source {
-        ZeroCopySource::Shared(res) => (res, 0),
+        ZeroCopySource::Shared(res, _) => (res, 0),
         ZeroCopySource::Upload(slice) => (&slice.upload_ref.resource, slice.upload_ref.offset),
     };
     let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
@@ -374,41 +461,51 @@ pub(crate) fn copy_prepared_zero_subresource(
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: prepared.subresource },
     };
-    prepared.plan.for_each_strip(prepared.height_blocks, prepared.block_height, prepared.depth, |strip| {
-        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: `src_res` stays owned by `source` across this loop and is retained below
-            // until GPU fence completion.
-            pResource: unsafe { borrow_interface_temporarily(src_res) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: src_offset,
-                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                        Format: prepared.format,
-                        Width: prepared.fp_width,
-                        Height: strip.height,
-                        Depth: strip.depth,
-                        RowPitch: prepared.row_pitch,
+    let emitted = prepared.plan.for_each_strip(
+        prepared.height_blocks,
+        prepared.block_height,
+        prepared.depth,
+        |strip| {
+            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: `src_res` stays owned by `source` across this loop and is retained below
+                // until GPU fence completion.
+                pResource: unsafe { borrow_interface_temporarily(src_res) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: src_offset,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: prepared.format,
+                            Width: prepared.fp_width,
+                            Height: strip.height,
+                            Depth: strip.depth,
+                            RowPitch: prepared.row_pitch,
+                        },
                     },
                 },
-            },
-        };
-        // SAFETY: validated 256-byte-row-pitched copy from a 512-byte-aligned zeroed source
-        // (either offset `0` of the immutable OS-zeroed `DEFAULT` buffer in `COMMON` state,
-        // implicitly promoted to `COPY_SOURCE`, or a zero-filled `UPLOAD` slice) into `COPY_DEST`.
-        // `strip.dst_y` and `strip.height` cannot overflow `u32` because `height_blocks * bh` was
-        // checked in `prepare_zero_texture_subresource`.
-        unsafe { list.CopyTextureRegion(&dst_loc, 0, strip.dst_y, strip.dst_z, &src_loc, None) };
-    });
+            };
+            // SAFETY: validated 256-byte-row-pitched copy from a 512-byte-aligned zeroed source
+            // (either offset `0` of the once-zero-initialized `DEFAULT` buffer, in `COPY_SOURCE`
+            // after this submission's init barrier or in `COMMON` and implicitly promoted to
+            // `COPY_SOURCE`, or a zero-filled `UPLOAD` slice) into `COPY_DEST`. `strip.dst_y` and
+            // `strip.height` cannot overflow `u32` because `height_blocks * bh` was checked in
+            // `prepare_zero_texture_subresource`.
+            unsafe {
+                list.CopyTextureRegion(&dst_loc, 0, strip.dst_y, strip.dst_z, &src_loc, None);
+            }
+        },
+    );
     match source {
-        ZeroCopySource::Shared(res) => retain_zero_buffer(retained, res),
+        ZeroCopySource::Shared(res, _) => retain_zero_buffer(retained, res),
         ZeroCopySource::Upload(slice) => retained.upload_slices.push(slice),
     }
     retained.textures.push(texture.clone());
+    emitted
 }
 
 /// Transitions and zero-fills the uninitialized plane(s) of `(mip, layer)` on a texture without
-/// an RTV/DSV clear view using `CopyTextureRegion` copies.
+/// an RTV/DSV clear view using `CopyTextureRegion` copies, returning the total number of copy
+/// commands emitted (including the one-time zero-buffer initialization copy when triggered).
 pub(crate) fn emit_non_rtds_zero_subresource(
     device: &ID3D12Device,
     ring: &UploadRing,
@@ -419,7 +516,7 @@ pub(crate) fn emit_non_rtds_zero_subresource(
     dsv_flags: D3D12_CLEAR_FLAGS,
     shadow: &mut LazyInitShadow,
     retained: &mut RetainedResources,
-) -> Result<(), Dx12Error> {
+) -> Result<u32, Dx12Error> {
     use types::TextureAspect as Ta;
     let (aspects, len) = if texture.format.is_multi_planar_format() {
         ([Ta::Plane0, Ta::Plane1], 2)
@@ -439,18 +536,27 @@ pub(crate) fn emit_non_rtds_zero_subresource(
         ([Ta::All, Ta::All], 1)
     };
     if len == 0 {
-        return Ok(());
+        return Ok(0);
     }
     let mut prepared: [Option<PreparedZeroSubresource>; 2] = [None, None];
     for (slot, &aspect) in prepared.iter_mut().zip(&aspects[..len]) {
         *slot = Some(prepare_zero_texture_subresource(device, ring, texture, mip, layer, aspect)?);
     }
+    let mut commands = 0u32;
+    for item in prepared.iter().flatten() {
+        if let Some(ZeroCopySource::Shared(zero, needs_init)) = &item.source {
+            commands = commands.saturating_add(init_zero_buffer_if_needed(
+                device, ring, list, zero, needs_init, shadow, retained,
+            )?);
+        }
+    }
     shadow.save_tex_state(texture);
     for item in prepared.into_iter().flatten() {
         texture.transition_subresource_on(list, item.subresource, D3D12_RESOURCE_STATE_COPY_DEST);
-        copy_prepared_zero_subresource(list, texture, item, retained);
+        commands =
+            commands.saturating_add(copy_prepared_zero_subresource(list, texture, item, retained));
     }
-    Ok(())
+    Ok(commands)
 }
 
 /// Returns `true` when overwriting `(origin, size)` of `mip_ext` on a non-RT/DS color texture
@@ -472,11 +578,17 @@ pub(crate) fn can_skip_non_rtds_init(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::dx12::command::LazyInitShadow;
+
     use super::{ZERO_BUFFER_CHUNK, ZeroStrip, ZeroStripPlan, plan_zero_strips};
 
     fn collect_strips(plan: ZeroStripPlan, height_blocks: u32, bh: u32, depth: u32) -> Vec<ZeroStrip> {
         let mut out = Vec::new();
-        plan.for_each_strip(height_blocks, bh, depth, |s| out.push(s));
+        let emitted = plan.for_each_strip(height_blocks, bh, depth, |s| out.push(s));
+        assert_eq!(emitted as usize, out.len());
         out
     }
 
@@ -597,9 +709,37 @@ mod tests {
         assert_eq!(wide, ZeroStripPlan { strip_block_rows: 1, strip_depth: 1, upload_bytes: 327_680 });
         assert_eq!(collect_strips(wide, 3, 1, 2).len(), 6);
 
+        // 8192x8192 RGBA8 (row_pitch = 32768): 8 rows per 256 KiB strip -> 1024 emitted copies.
+        let huge = plan(32_768, 8192, 1, 1, false).expect("8k");
+        assert_eq!(huge, ZeroStripPlan { strip_block_rows: 8, strip_depth: 1, upload_bytes: 0 });
+        assert_eq!(huge.for_each_strip(8192, 1, 1, |_| {}), 1024);
+
         // Empty subresources produce no strips.
         assert_eq!(plan(0, 4, 1, 1, false), None);
         assert_eq!(plan(256, 0, 1, 1, false), None);
         assert_eq!(plan(256, 4, 0, 1, false), None);
+    }
+
+    #[test]
+    fn zero_buffer_init_shadow_commits_and_rolls_back() {
+        let flag = Arc::new(AtomicBool::new(true));
+        let other = Arc::new(AtomicBool::new(true));
+        let mut owner = LazyInitShadow::default();
+        {
+            let mut shadow = owner.begin();
+            assert!(!shadow.has_pending_zero_init(&flag));
+            shadow.mark_zero_buffer_initialized(Arc::clone(&flag));
+            assert!(shadow.has_pending_zero_init(&flag));
+            assert!(!shadow.has_pending_zero_init(&other));
+        }
+        assert!(flag.load(Ordering::Acquire), "uncommitted drop must preserve needs_init");
+
+        let mut shadow = owner.begin();
+        shadow.mark_zero_buffer_initialized(Arc::clone(&flag));
+        let committed = shadow.commit().expect("committed flag");
+        assert!(Arc::ptr_eq(&committed, &flag));
+        assert!(!flag.load(Ordering::Acquire), "commit must clear needs_init");
+        assert!(other.load(Ordering::Acquire), "commit must not touch distinct slot flag");
+        drop(owner.begin());
     }
 }

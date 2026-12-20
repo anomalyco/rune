@@ -344,13 +344,22 @@ struct UploadRingInner {
     total_uploads: u64,
 }
 
+struct ZeroBufferSlot {
+    resource: ID3D12Resource,
+    /// `true` until the submission that records the one-time `256 KiB` zero-fill copy and
+    /// `COPY_DEST -> COPY_SOURCE` barrier succeeds through `ExecuteCommandLists`.
+    needs_init: Arc<AtomicBool>,
+}
+
 /// Persistently mapped `D3D12_HEAP_TYPE_UPLOAD` slab ring recycled by completed `u64` serial.
 pub struct UploadRing {
     inner: Mutex<UploadRingInner>,
-    /// Lazily created immutable OS-zeroed `ZERO_BUFFER_CHUNK`-byte `DEFAULT` buffer in `COMMON`
-    /// state (implicitly promoted to `COPY_SOURCE` on read and decayed back to `COMMON` at
-    /// `ExecuteCommandLists`) shared by buffer and texture zero-initialization.
-    zero_buffer: Mutex<Option<ID3D12Resource>>,
+    /// Lazily created `ZERO_BUFFER_CHUNK`-byte `DEFAULT` buffer explicitly zero-filled once before
+    /// its first GPU read and then used read-only for buffer and texture zero-initialization.
+    zero_buffer: Mutex<Option<ZeroBufferSlot>>,
+    /// Fast-path mirror indicating a cached `zero_buffer` still needs its one-time zero-fill
+    /// (updated strictly under `zero_buffer` so steady-state submits avoid locking).
+    zero_buffer_uninit: AtomicBool,
     /// Mirrors `!inner.staged.is_empty()` (updated strictly under `inner`).
     has_staged: AtomicBool,
     /// Mirrors `!inner.active.is_empty() || !inner.in_flight.is_empty()` (updated strictly under
@@ -374,6 +383,7 @@ impl UploadRing {
                 total_uploads: 0,
             }),
             zero_buffer: Mutex::new(None),
+            zero_buffer_uninit: AtomicBool::new(false),
             has_staged: AtomicBool::new(false),
             has_active_or_in_flight: AtomicBool::new(false),
             #[cfg(test)]
@@ -383,15 +393,15 @@ impl UploadRing {
         })
     }
 
-    /// Returns a cloned handle to the shared, immutable, OS-zeroed `ZERO_BUFFER_CHUNK`-byte
-    /// `DEFAULT` buffer in `COMMON` state, lazily creating it once per ring.
+    /// Returns a cloned handle to the shared `ZERO_BUFFER_CHUNK`-byte `DEFAULT` buffer and its
+    /// per-allocation `needs_init` flag, lazily creating it once per ring.
     pub(super) fn get_or_create_zero_buffer(
         &self,
         device: &ID3D12Device,
-    ) -> Result<ID3D12Resource, Dx12Error> {
+    ) -> Result<(ID3D12Resource, Arc<AtomicBool>), Dx12Error> {
         let mut guard = self.zero_buffer.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(resource) = guard.as_ref() {
-            return Ok(resource.clone());
+        if let Some(slot) = guard.as_ref() {
+            return Ok((slot.resource.clone(), Arc::clone(&slot.needs_init)));
         }
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
@@ -407,11 +417,12 @@ impl UploadRing {
             Flags: D3D12_RESOURCE_FLAG_NONE,
         };
         let mut raw: Option<ID3D12Resource> = None;
-        // SAFETY: committed `DEFAULT` buffer with `D3D12_HEAP_FLAG_NONE` (omitting
-        // `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`), so WDDM guarantees zero-initialized backing pages
-        // before first GPU access. Buffers start in `D3D12_RESOURCE_STATE_COMMON` (avoiding
-        // `CREATERESOURCE_STATE_IGNORED` #1328) and implicitly promote to `COPY_SOURCE` and decay
-        // back to `COMMON` at `ExecuteCommandLists` across Direct, Compute, and Copy queues.
+        // SAFETY: committed `DEFAULT` buffer created with `D3D12_HEAP_FLAG_NONE` (D3D12 notes
+        // omitting `CREATE_NOT_ZEROED` is only "almost always" zeroed, so callers still explicitly
+        // zero-fill via `init_zero_buffer_if_needed` + `COPY_DEST -> COPY_SOURCE` barrier before
+        // the first GPU read). Initial state `D3D12_RESOURCE_STATE_COMMON` avoids
+        // `CREATERESOURCE_STATE_IGNORED` (#1328), and buffers decay back to `COMMON` at the end of
+        // every `ExecuteCommandLists` call.
         unsafe {
             device.CreateCommittedResource(
                 &heap,
@@ -424,13 +435,55 @@ impl UploadRing {
         }
         .map_err(|e| Dx12Error::from_win("CreateCommittedResource(ZeroBuffer)", &e))?;
         let resource = raw.ok_or_else(|| Dx12Error::OutOfMemory("null ZeroBuffer".into()))?;
-        *guard = Some(resource.clone());
-        Ok(resource)
+        let needs_init = Arc::new(AtomicBool::new(true));
+        *guard = Some(ZeroBufferSlot {
+            resource: resource.clone(),
+            needs_init: Arc::clone(&needs_init),
+        });
+        self.zero_buffer_uninit.store(true, Ordering::Release);
+        Ok((resource, needs_init))
+    }
+
+    /// Returns `(resource, needs_init)` when a cached `DEFAULT` zero buffer exists and still
+    /// needs its one-time zero-fill (neither committed nor already staged in `shadow`).
+    pub(crate) fn uninit_zero_buffer(
+        &self,
+        shadow: &LazyInitShadow,
+    ) -> Option<(ID3D12Resource, Arc<AtomicBool>)> {
+        if !self.zero_buffer_uninit.load(Ordering::Acquire) {
+            return None;
+        }
+        let guard = self.zero_buffer.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = guard.as_ref() else {
+            self.zero_buffer_uninit.store(false, Ordering::Release);
+            return None;
+        };
+        if !slot.needs_init.load(Ordering::Acquire) {
+            self.zero_buffer_uninit.store(false, Ordering::Release);
+            return None;
+        }
+        if shadow.has_pending_zero_init(&slot.needs_init) {
+            return None;
+        }
+        Some((slot.resource.clone(), Arc::clone(&slot.needs_init)))
+    }
+
+    /// Clears the fast-path uninitialized flag after `LazyInitShadowGuard::commit` when `flag`
+    /// still identifies the cached zero buffer.
+    pub(crate) fn clear_zero_buffer_uninit_if_matches(&self, flag: &Arc<AtomicBool>) {
+        let guard = self.zero_buffer.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_none_or(|slot| Arc::ptr_eq(&slot.needs_init, flag)) {
+            self.zero_buffer_uninit.store(false, Ordering::Release);
+        }
     }
 
     /// Drops the cached `DEFAULT` zero buffer outside its mutex (used on device loss).
     pub(crate) fn release_zero_buffer(&self) {
-        let dropped = self.zero_buffer.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let dropped = {
+            let mut guard = self.zero_buffer.lock().unwrap_or_else(|e| e.into_inner());
+            self.zero_buffer_uninit.store(false, Ordering::Release);
+            guard.take()
+        };
         drop(dropped);
     }
 
@@ -721,6 +774,7 @@ impl UploadRing {
             "CreateCommandAllocator(upload)",
             "CreateCommandList(upload)",
         )?;
+        let mut zero_commands = 0u32;
         // Run texture lazy-init clears first (they emit their own direct transitions on `list`) so
         // every remaining `COPY_DEST` transition can be collected and emitted in one batch.
         for copy in &staged_guard.copies {
@@ -735,9 +789,9 @@ impl UploadRing {
                 origin.z..origin.z.saturating_add(size.depth_or_array_layers).min(dst.array_layer_count)
             };
             for layer in layers {
-                ensure_subresource_initialized_direct(
+                zero_commands = zero_commands.saturating_add(ensure_subresource_initialized_direct(
                     device, self, list, dst, mip_level, layer, skip_clear, lazy_shadow, &mut scratch.retained,
-                )?;
+                )?);
             }
         }
         scratch.raw_barriers.clear();
@@ -787,7 +841,9 @@ impl UploadRing {
                 StagedCopy::Buffer { slice, dst, dst_offset, size } => {
                     let (dst_offset, size) = (*dst_offset, *size);
                     if lazy_shadow.buffer_needs_zero(dst) {
-                        zero_buffer_uncovered(device, self, list, dst, dst_offset, size, &mut scratch.retained)?;
+                        zero_commands = zero_commands.saturating_add(zero_buffer_uncovered(
+                            device, self, list, dst, dst_offset, size, lazy_shadow, &mut scratch.retained,
+                        )?);
                         lazy_shadow.mark_buffer_zeroed(dst);
                     }
                     let (src, src_offset) = (&slice.upload_ref.resource, slice.upload_ref.offset);
@@ -869,7 +925,7 @@ impl UploadRing {
                 }
             }
         }
-        preamble.add_commands(staged_guard.copies.len() as u32);
+        preamble.add_commands(zero_commands.saturating_add(staged_guard.copies.len() as u32));
         Ok(Some(staged_guard))
     }
 

@@ -19,8 +19,8 @@ pub use ring::{UploadRef, UploadRing, UploadRingStats, UploadSlice};
 pub use texture::{Dx12Sampler, Dx12Texture, Dx12TextureView};
 pub(crate) use zero::{
     can_skip_non_rtds_init, can_zero_via_copy, copy_prepared_zero_subresource,
-    emit_non_rtds_zero_subresource, prepare_zero_texture_subresource, zero_buffer_uncovered,
-    zero_buffers_direct, zero_texture_aspects,
+    emit_non_rtds_zero_subresource, init_zero_buffer_if_needed, prepare_zero_texture_subresource,
+    zero_buffer_uncovered, zero_buffers_direct, zero_texture_aspects,
 };
 
 use std::ops::Range;
