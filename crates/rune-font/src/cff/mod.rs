@@ -5,15 +5,17 @@ mod index;
 
 use alloc::vec::Vec;
 
-use crate::be::{F2Dot14, GlyphId, slice_at, tags, tail_at, u8_at, u16_at};
+use rune_alloc::hash_bytes_with_seed;
+
+use crate::be::{F2Dot14, GlyphId, slice_at, tags, tail_at, u8_at, u16_at, vec_bytes};
 use crate::cff::charstring::{CharStringCtx, evaluate};
-use crate::cff::charset::Charset;
+use crate::cff::charset::{Charset, CharsetSpan};
 use crate::cff::dict::{PrivateDict, TopDict, parse_private_dict, parse_top_dict};
-use crate::cff::index::{FdSelect, Index};
+use crate::cff::index::{FdSelect, FdSelectSpan, Index, IndexSpan};
 use crate::error::FontError;
 use crate::hvar::ItemVariationStore;
 use crate::outline::{BboxSink, GlyphMetrics, OutlineSink};
-use crate::sfnt::FontRef;
+use crate::sfnt::{FontRef, TableRecord};
 use crate::var::has_non_zero_coords;
 
 pub(crate) use charstring::CffScratch;
@@ -132,7 +134,31 @@ impl<'a> Cff<'a> {
             .charstrings
             .get(gid.0 as u32)
             .ok_or(FontError::InvalidGlyphId)?;
-        let (local_subrs, _priv_dict) = self.resolve_subfont(gid, &mut scratch.scalars)?;
+        let local_subrs = self.resolve_subfont(gid, &mut scratch.scalars)?;
+        self.outline_program(program, local_subrs, scratch, sink)
+    }
+
+    fn outline_with_local_subrs<S: OutlineSink + ?Sized>(
+        &self,
+        gid: GlyphId,
+        local_subrs: Index<'a>,
+        scratch: &mut CffScratch,
+        sink: &mut S,
+    ) -> Result<(), FontError> {
+        let program = self
+            .charstrings
+            .get(gid.0 as u32)
+            .ok_or(FontError::InvalidGlyphId)?;
+        self.outline_program(program, local_subrs, scratch, sink)
+    }
+
+    fn outline_program<S: OutlineSink + ?Sized>(
+        &self,
+        program: &'a [u8],
+        local_subrs: Index<'a>,
+        scratch: &mut CffScratch,
+        sink: &mut S,
+    ) -> Result<(), FontError> {
         let ctx = CharStringCtx {
             is_cff2: false,
             global_subrs: self.global_subrs,
@@ -176,18 +202,26 @@ impl<'a> Cff<'a> {
         &self,
         gid: GlyphId,
         scalars: &mut Vec<f32>,
-    ) -> Result<(Index<'a>, PrivateDict), FontError> {
+    ) -> Result<Index<'a>, FontError> {
         if let (Some(fda), Some(fds)) = (self.fd_array, self.fd_select) {
-            let err = FontError::InvalidTable(tags::CFF);
             let fd_idx = fds.fd_index(gid.0 as u32).ok_or(FontError::InvalidGlyphId)?;
-            let fd_bytes = fda.get(fd_idx as u32).ok_or(err)?;
-            let fd = parse_top_dict(fd_bytes, false)?;
-            if let Some((sz, off)) = fd.private {
-                return load_local_subrs(self.data, sz, off, false, None, &[], scalars);
-            }
-            return Ok((Index::empty(), PrivateDict::default()));
+            return Self::resolve_fd_local_subrs(self.data, fda, fd_idx as u32, scalars);
         }
-        Ok((self.local_subrs, PrivateDict::default()))
+        Ok(self.local_subrs)
+    }
+
+    fn resolve_fd_local_subrs(
+        data: &'a [u8],
+        fda: Index<'a>,
+        fd_idx: u32,
+        scalars: &mut Vec<f32>,
+    ) -> Result<Index<'a>, FontError> {
+        let fd_bytes = fda.get(fd_idx).ok_or(FontError::InvalidTable(tags::CFF))?;
+        let fd = parse_top_dict(fd_bytes, false)?;
+        if let Some((sz, off)) = fd.private {
+            return Ok(load_local_subrs(data, sz, off, false, None, &[], scalars)?.0);
+        }
+        Ok(Index::empty())
     }
 }
 
@@ -402,6 +436,193 @@ fn resolve_h_metrics(
     Ok((advance, lsb))
 }
 
+const CFF_CACHE_CAP: usize = 4;
+const MAX_CACHED_FDS: usize = 256;
+const CFF_SIG_FULL_MAX: usize = 4096;
+const CFF_SIG_SEED_LO: u64 = 0x9E37_79B9_7F4A_7C15;
+const CFF_SIG_SEED_HI: u64 = 0xBF58_476D_1CE4_E5B9;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CffCacheKey {
+    table_addr: usize,
+    table_len: usize,
+    table_offset: u32,
+    checksum: u32,
+    sig_lo: u64,
+    sig_hi: u64,
+}
+
+impl CffCacheKey {
+    #[inline]
+    fn new(record: TableRecord, data: &[u8]) -> Self {
+        let (sig_lo, sig_hi) = if data.len() <= CFF_SIG_FULL_MAX {
+            (
+                hash_bytes_with_seed(data, CFF_SIG_SEED_LO),
+                hash_bytes_with_seed(data, CFF_SIG_SEED_HI),
+            )
+        } else {
+            let len = data.len();
+            let q = len / 4;
+            let mut sample = [0u8; 80];
+            sample[0..16].copy_from_slice(&data[0..16]);
+            sample[16..32].copy_from_slice(&data[q..q + 16]);
+            sample[32..48].copy_from_slice(&data[len / 2..len / 2 + 16]);
+            sample[48..64].copy_from_slice(&data[3 * q..3 * q + 16]);
+            sample[64..80].copy_from_slice(&data[len - 16..len]);
+            (
+                hash_bytes_with_seed(&sample, CFF_SIG_SEED_LO),
+                hash_bytes_with_seed(&sample, CFF_SIG_SEED_HI),
+            )
+        };
+        Self {
+            table_addr: data.as_ptr() as usize,
+            table_len: data.len(),
+            table_offset: record.offset,
+            checksum: record.checksum,
+            sig_lo,
+            sig_hi,
+        }
+    }
+}
+
+/// Validated, lifetime-free `CFF ` v1 descriptor cached on [`CffScratch`].
+#[derive(Clone, Debug)]
+pub(crate) struct CachedCff {
+    key: CffCacheKey,
+    top_dict: TopDict,
+    global_subrs: IndexSpan,
+    charstrings: IndexSpan,
+    local_subrs: IndexSpan,
+    charset: CharsetSpan,
+    fd_array: Option<IndexSpan>,
+    fd_select: Option<FdSelectSpan>,
+    fd_subrs: Vec<IndexSpan>,
+}
+
+impl CachedCff {
+    fn try_from_parsed(
+        key: CffCacheKey,
+        table: &[u8],
+        cff: &Cff<'_>,
+        scalars: &mut Vec<f32>,
+    ) -> Option<Self> {
+        let global_subrs = cff.global_subrs.to_span(table)?;
+        let charstrings = cff.charstrings.to_span(table)?;
+        let local_subrs = cff.local_subrs.to_span(table)?;
+        let charset = cff.charset.to_span(table)?;
+        let fd_array = match cff.fd_array {
+            Some(fda) => Some(fda.to_span(table)?),
+            None => None,
+        };
+        let fd_select = match cff.fd_select {
+            Some(fds) => Some(fds.to_span(table)?),
+            None => None,
+        };
+
+        let mut fd_subrs = Vec::new();
+        if let (Some(fda), Some(_)) = (cff.fd_array, cff.fd_select) {
+            let count = fda.count() as usize;
+            if count > MAX_CACHED_FDS {
+                return None;
+            }
+            fd_subrs.try_reserve_exact(count).ok()?;
+            for fd in 0..fda.count() {
+                let subrs = Cff::resolve_fd_local_subrs(table, fda, fd, scalars).ok()?;
+                fd_subrs.push(subrs.to_span(table)?);
+            }
+        }
+
+        Some(Self {
+            key,
+            top_dict: cff.top_dict,
+            global_subrs,
+            charstrings,
+            local_subrs,
+            charset,
+            fd_array,
+            fd_select,
+            fd_subrs,
+        })
+    }
+
+    fn rehydrate<'a>(&self, table: &'a [u8]) -> Option<Cff<'a>> {
+        Some(Cff {
+            data: table,
+            top_dict: self.top_dict,
+            global_subrs: self.global_subrs.rehydrate(table)?,
+            charstrings: self.charstrings.rehydrate(table)?,
+            local_subrs: self.local_subrs.rehydrate(table)?,
+            charset: self.charset.rehydrate(table)?,
+            fd_array: match self.fd_array {
+                Some(span) => Some(span.rehydrate(table)?),
+                None => None,
+            },
+            fd_select: match self.fd_select {
+                Some(span) => Some(span.rehydrate(table)?),
+                None => None,
+            },
+        })
+    }
+
+    fn cached_local_subrs<'a>(
+        &self,
+        cff: &Cff<'a>,
+        table: &'a [u8],
+        gid: GlyphId,
+    ) -> Option<Index<'a>> {
+        if let (Some(_), Some(fds)) = (cff.fd_array, cff.fd_select) {
+            // Return `None` on out-of-range `gid` or FD mismatch so `outline_cff_from_font` runs
+            // `resolve_h_metrics` first and delegates error ordering to `outline_with_scratch`.
+            fds.fd_index(gid.0 as u32)
+                .and_then(|fd| self.fd_subrs.get(fd as usize).copied())
+                .and_then(|span| span.rehydrate(table))
+        } else {
+            Some(cff.local_subrs)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        vec_bytes(&self.fd_subrs)
+    }
+}
+
+fn lookup_cached_cff<'a>(
+    scratch: &mut CffScratch,
+    key: CffCacheKey,
+    cff_data: &'a [u8],
+    gid: GlyphId,
+) -> Option<(Cff<'a>, Option<Index<'a>>)> {
+    let idx = scratch.cache.iter().position(|e| e.key == key)?;
+    scratch.cache[..=idx].rotate_right(1);
+    let Some(cff) = scratch.cache[0].rehydrate(cff_data) else {
+        scratch.cache.remove(0);
+        return None;
+    };
+    let local_subrs = scratch.cache[0].cached_local_subrs(&cff, cff_data, gid);
+    Some((cff, local_subrs))
+}
+
+fn insert_cached_cff<'a>(
+    scratch: &mut CffScratch,
+    key: CffCacheKey,
+    cff_data: &'a [u8],
+    cff: &Cff<'a>,
+    gid: GlyphId,
+) -> Option<Index<'a>> {
+    let entry = CachedCff::try_from_parsed(key, cff_data, cff, &mut scratch.scalars)?;
+    let local_subrs = entry.cached_local_subrs(cff, cff_data, gid);
+    if scratch.cache.len() < CFF_CACHE_CAP {
+        if scratch.cache.try_reserve(1).is_err() {
+            return local_subrs;
+        }
+    } else {
+        scratch.cache.pop();
+    }
+    scratch.cache.insert(0, entry);
+    local_subrs
+}
+
 pub(crate) fn outline_cff_from_font<S: OutlineSink + ?Sized>(
     font: &FontRef<'_>,
     gid: GlyphId,
@@ -409,10 +630,30 @@ pub(crate) fn outline_cff_from_font<S: OutlineSink + ?Sized>(
     scratch: &mut CffScratch,
     sink: &mut S,
 ) -> Result<GlyphMetrics, FontError> {
-    let cff = Cff::parse(font.expect_table(tags::CFF)?)?;
+    let record = font
+        .table_record(tags::CFF)
+        .ok_or(FontError::MissingTable(tags::CFF))?;
+    let cff_data = slice_at(font.data(), record.offset as usize, record.length as usize)
+        .ok_or(FontError::InvalidTable(tags::CFF))?;
+    let key = CffCacheKey::new(record, cff_data);
+
+    let (cff, cached_local_subrs) = if let Some(hit) = lookup_cached_cff(scratch, key, cff_data, gid)
+    {
+        hit
+    } else {
+        let cff = Cff::parse(cff_data)?;
+        let cached_subrs = insert_cached_cff(scratch, key, cff_data, &cff, gid);
+        (cff, cached_subrs)
+    };
+
     let (advance_width, lsb) = resolve_h_metrics(font, gid, coords)?;
     let mut bbox_sink = BboxSink::new(sink);
-    cff.outline_with_scratch(gid, scratch, &mut bbox_sink)?;
+    match cached_local_subrs {
+        Some(local_subrs) => {
+            cff.outline_with_local_subrs(gid, local_subrs, scratch, &mut bbox_sink)?;
+        }
+        None => cff.outline_with_scratch(gid, scratch, &mut bbox_sink)?,
+    }
     Ok(GlyphMetrics {
         advance_width,
         lsb,

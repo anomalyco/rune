@@ -112,6 +112,24 @@ impl<'a> Index<'a> {
         self.data.get((start - 1) as usize..(end - 1) as usize)
     }
 
+    /// Encodes this INDEX's `offsets` and `data` slices as byte spans relative to `table`.
+    #[inline]
+    pub(crate) fn to_span(&self, table: &[u8]) -> Option<IndexSpan> {
+        if self.count == 0 {
+            return Some(IndexSpan::empty());
+        }
+        let (offsets_start, offsets_len) = subslice_span(table, self.offsets)?;
+        let (data_start, data_len) = subslice_span(table, self.data)?;
+        Some(IndexSpan {
+            offsets_start,
+            offsets_len,
+            data_start,
+            data_len,
+            count: self.count,
+            off_size: self.off_size,
+        })
+    }
+
     /// Returns the Type 2 / CFF2 subroutine index bias defined by the CFF specification.
     #[inline]
     pub const fn subr_bias(&self) -> i32 {
@@ -263,4 +281,118 @@ impl<'a> FdSelect<'a> {
             }
         }
     }
+
+    /// Encodes a CFF v1 `FDSelect` (format 0 or 3) as byte spans relative to `table`.
+    ///
+    /// Returns `None` for CFF2-only format 4 or when the backing slice lies outside `table`.
+    #[inline]
+    pub(crate) fn to_span(&self, table: &[u8]) -> Option<FdSelectSpan> {
+        match *self {
+            Self::Format0(fds) => {
+                let (start, len) = subslice_span(table, fds)?;
+                Some(FdSelectSpan::Format0 { start, len })
+            }
+            Self::Format3 { ranges, count, sentinel } => {
+                let (start, len) = subslice_span(table, ranges)?;
+                Some(FdSelectSpan::Format3 {
+                    start,
+                    len,
+                    count: u16::try_from(count).ok()?,
+                    sentinel,
+                })
+            }
+            Self::Format4 { .. } => None,
+        }
+    }
+}
+
+/// Table-relative byte-span descriptor for a validated [`Index`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IndexSpan {
+    offsets_start: u32,
+    offsets_len: u32,
+    data_start: u32,
+    data_len: u32,
+    count: u32,
+    off_size: u8,
+}
+
+impl IndexSpan {
+    /// Returns a descriptor for an empty INDEX.
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+        Self {
+            offsets_start: 0,
+            offsets_len: 0,
+            data_start: 0,
+            data_len: 0,
+            count: 0,
+            off_size: 1,
+        }
+    }
+
+    /// Rehydrates the [`Index`] from `table`, checking that both spans remain in bounds.
+    ///
+    /// [`Index::get`] still bounds-checks every lookup and rejects `start == 0` or `end < start`,
+    /// so rehydrated access stays panic-free even if a caller mutates backing bytes between calls.
+    #[inline]
+    pub(crate) fn rehydrate(self, table: &[u8]) -> Option<Index<'_>> {
+        if self.count == 0 {
+            return Some(Index::empty());
+        }
+        let offsets = span_slice(table, self.offsets_start, self.offsets_len)?;
+        let data = span_slice(table, self.data_start, self.data_len)?;
+        Some(Index {
+            offsets,
+            data,
+            count: self.count,
+            off_size: self.off_size,
+        })
+    }
+}
+
+/// Table-relative byte-span descriptor for a validated CFF v1 [`FdSelect`] (format 0 or 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FdSelectSpan {
+    Format0 { start: u32, len: u32 },
+    Format3 { start: u32, len: u32, count: u16, sentinel: u16 },
+}
+
+impl FdSelectSpan {
+    /// Rehydrates the [`FdSelect`] from `table`, checking that its slice remains in bounds.
+    #[inline]
+    pub(crate) fn rehydrate(self, table: &[u8]) -> Option<FdSelect<'_>> {
+        match self {
+            Self::Format0 { start, len } => Some(FdSelect::Format0(span_slice(table, start, len)?)),
+            Self::Format3 { start, len, count, sentinel } => Some(FdSelect::Format3 {
+                ranges: span_slice(table, start, len)?,
+                count: count as usize,
+                sentinel,
+            }),
+        }
+    }
+}
+
+/// Expresses `sub` as a checked `(start, len)` byte range inside `table`.
+///
+/// Empty slices map to `(0, 0)` because Rust allows them to carry a dangling non-null pointer
+/// outside `table`'s address range.
+#[inline]
+pub(super) fn subslice_span(table: &[u8], sub: &[u8]) -> Option<(u32, u32)> {
+    if sub.is_empty() {
+        return Some((0, 0));
+    }
+    let base = table.as_ptr() as usize;
+    let ptr = sub.as_ptr() as usize;
+    let start = ptr.checked_sub(base)?;
+    let end = start.checked_add(sub.len())?;
+    if end > table.len() {
+        return None;
+    }
+    Some((u32::try_from(start).ok()?, u32::try_from(sub.len()).ok()?))
+}
+
+#[inline]
+pub(super) fn span_slice(table: &[u8], start: u32, len: u32) -> Option<&[u8]> {
+    slice_at(table, start as usize, len as usize)
 }

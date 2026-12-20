@@ -449,3 +449,263 @@ fn vhea_vmtx_cpal_colr_and_fuzz() {
     }
     assert!(ok_count >= 8);
 }
+
+fn wrap_cff_sfnt(cff: Vec<u8>, num_glyphs: u16, advances: &[u16]) -> Vec<u8> {
+    let mut tables = base_tables(num_glyphs, &[], advances);
+    tables.push((tags::CFF, cff));
+    build_sfnt(SFNT_OPENTYPE, tables)
+}
+
+fn cff_hline_subr(dx: i32) -> Vec<u8> {
+    let mut s = Vec::new();
+    cs_int(&mut s, dx);
+    s.extend_from_slice(&[6, 11]);
+    s
+}
+
+fn cff_call_subr0() -> Vec<u8> {
+    let mut g = Vec::new();
+    cs_int(&mut g, 0);
+    g.push(22);
+    cs_int(&mut g, -107);
+    g.extend_from_slice(&[10, 14]);
+    g
+}
+
+fn cff_line_glyph(dx: i32, dy: i32) -> Vec<u8> {
+    let mut g = Vec::new();
+    cs_int(&mut g, dx);
+    cs_int(&mut g, dy);
+    g.push(21);
+    cs_int(&mut g, 30);
+    g.extend_from_slice(&[6, 14]);
+    g
+}
+
+#[test]
+fn cff_scratch_cache_matches_fresh_scratch_across_interleaved_and_evicted_faces() {
+    let call = cff_call_subr0();
+    let g_empty = vec![14u8];
+    let g_a = cff_line_glyph(10, 20);
+    let g_b = cff_line_glyph(0, 5);
+    let g_c = cff_line_glyph(42, -7);
+
+    // Face 0: simple CFF1 with local and global subrs (predefined ISOAdobe charset).
+    let ls_simple = cff_hline_subr(33);
+    let gs_simple = cff_hline_subr(55);
+    let mut g_call_global = Vec::new();
+    cs_int(&mut g_call_global, 5);
+    g_call_global.push(22);
+    cs_int(&mut g_call_global, -107);
+    g_call_global.extend_from_slice(&[29, 14]);
+    let face0 = wrap_cff_sfnt(
+        build_cff1_simple(&[&g_empty, &call, &g_call_global], &[&gs_simple], &[&ls_simple]),
+        3,
+        &[400, 510, 620],
+    );
+
+    // Face 1: simple CFF1 with seac composite and Charset format 0 (GID 1='e', GID 2=acute).
+    let mut g_seac = Vec::new();
+    for v in [100, 200, 101, 194] {
+        cs_int(&mut g_seac, v);
+    }
+    g_seac.push(14);
+    let cs_idx = cff_index(&[&g_empty, &g_a, &g_b, &g_seac], false);
+    let mut charset = vec![0u8];
+    for sid in [70u16, 125, 34] {
+        pu16(&mut charset, sid);
+    }
+    let name_idx = cff_index(&[b"Seac"], false);
+    let empty = cff_index(&[], false);
+    let top_idx_len = cff_index(&[&[0u8; 12]], false).len();
+    let cs_off = 4 + name_idx.len() + top_idx_len + empty.len() + empty.len();
+    let charset_off = cs_off + cs_idx.len();
+    let mut top = Vec::new();
+    emit_dict_i32(&mut top, cs_off as i32);
+    top.push(17);
+    emit_dict_i32(&mut top, charset_off as i32);
+    top.push(15);
+    assert_eq!(top.len(), 12);
+    let mut seac_cff = vec![1, 0, 4, 4];
+    for s in [name_idx.as_slice(), &cff_index(&[&top], false), &empty, &empty, &cs_idx, &charset] {
+        seac_cff.extend_from_slice(s);
+    }
+    let face1 = wrap_cff_sfnt(seac_cff, 4, &[400, 520, 300, 540]);
+
+    // Face 2: CID CFF1 with FDSelect format 0.
+    let s0 = cff_hline_subr(11);
+    let s1 = cff_hline_subr(77);
+    let face2 = wrap_cff_sfnt(
+        build_cff1_cid(&[&call, &call, &call], &[&s0], &[&s1], &[0, 0, 1, 1]),
+        3,
+        &[410, 515, 615],
+    );
+
+    // Face 3: CID CFF1 with FDSelect format 3.
+    let s2 = cff_hline_subr(23);
+    let s3 = cff_hline_subr(89);
+    let fds3 = [3, 0, 2, 0, 0, 0, 0, 2, 1, 0, 3];
+    let face3 = wrap_cff_sfnt(
+        build_cff1_cid(&[&call, &call, &call], &[&s2], &[&s3], &fds3),
+        3,
+        &[430, 535, 635],
+    );
+
+    // Face 4: fifth distinct simple CFF1 to trigger eviction from the 4-slot LRU cache.
+    let face4 = wrap_cff_sfnt(
+        build_cff1_simple(&[&g_empty, &g_c], &[], &[]),
+        2,
+        &[440, 545],
+    );
+
+    let faces = [face0, face1, face2, face3, face4];
+    let schedule = [
+        (0, 1), (1, 3), (2, 0), (3, 2), // fill 4 slots
+        (4, 1),                         // evict face 0
+        (2, 2), (3, 0), (1, 1),         // warm hits across remaining slots
+        (0, 2),                         // evict oldest and re-cache face 0
+        (0, 1), (1, 3), (2, 1), (3, 1), (4, 0),
+    ];
+
+    let mut shared = GlyphScratch::new();
+    let mut cached_sink = Sink::default();
+    for (face_idx, gid) in schedule {
+        let font = FontRef::from_data(&faces[face_idx]).unwrap();
+        cached_sink.cmds.clear();
+        let cached_metrics =
+            outline_glyph(&font, GlyphId(gid), &[], &mut shared, &mut cached_sink).unwrap();
+
+        let mut fresh = GlyphScratch::new();
+        let mut fresh_sink = Sink::default();
+        let fresh_metrics =
+            outline_glyph(&font, GlyphId(gid), &[], &mut fresh, &mut fresh_sink).unwrap();
+
+        assert_eq!(cached_metrics, fresh_metrics, "face {face_idx} gid {gid}");
+        assert_eq!(cached_sink.cmds, fresh_sink.cmds, "face {face_idx} gid {gid}");
+    }
+}
+
+#[test]
+fn cff_scratch_cache_does_not_cache_partial_fd_corruption() {
+    let call = cff_call_subr0();
+    let s0 = cff_hline_subr(11);
+    let s1 = cff_hline_subr(77);
+
+    let good_sfnt = wrap_cff_sfnt(
+        build_cff1_cid(&[&call, &call], &[&s0], &[&s1], &[0, 0, 1]),
+        2,
+        &[500, 500],
+    );
+
+    let ls1 = cff_index(&[&s1, &s1, &s1], false);
+    let mut bad_cff = build_cff1_cid(&[&call, &call], &[&s0], &[&s1, &s1, &s1], &[0, 0, 1]);
+    let ls1_start = bad_cff.len() - ls1.len();
+    let off1 = 1 + s1.len() as u32;
+    let off2 = off1 + s1.len() as u32;
+    assert_eq!(&bad_cff[ls1_start + 7..ls1_start + 11], &off1.to_be_bytes());
+    assert_eq!(&bad_cff[ls1_start + 11..ls1_start + 15], &off2.to_be_bytes());
+    // Swap off[1] and off[2] so FD 1's Local Subrs offsets become non-monotonic.
+    let (left, right) = bad_cff[ls1_start + 7..ls1_start + 15].split_at_mut(4);
+    left.swap_with_slice(right);
+    let bad_sfnt = wrap_cff_sfnt(bad_cff, 2, &[500, 500]);
+
+    let good_font = FontRef::from_data(&good_sfnt).unwrap();
+    let bad_font = FontRef::from_data(&bad_sfnt).unwrap();
+    let mut scratch = GlyphScratch::new();
+    let mut sink = Sink::default();
+
+    outline_glyph(&good_font, GlyphId(1), &[], &mut scratch, &mut sink).unwrap();
+    assert_eq!(sink.cmds[1], Cmd::Line(77.0, 0.0));
+
+    sink.cmds.clear();
+    outline_glyph(&bad_font, GlyphId(0), &[], &mut scratch, &mut sink).unwrap();
+    assert_eq!(sink.cmds[1], Cmd::Line(11.0, 0.0));
+
+    sink.cmds.clear();
+    assert_eq!(
+        outline_glyph(&bad_font, GlyphId(1), &[], &mut scratch, &mut sink).unwrap_err(),
+        FontError::InvalidTable(tags::CFF)
+    );
+}
+
+#[test]
+fn cff_scratch_cache_rejects_same_length_zero_checksum_mutation() {
+    let g0 = vec![14u8];
+    let g1 = cff_line_glyph(10, 0);
+    let g2 = cff_line_glyph(20, 0);
+    let cff = build_cff1_simple(&[&g0, &g1, &g2], &[], &[]);
+    let sfnt = wrap_cff_sfnt(cff, 3, &[500, 500, 500]);
+
+    let rec = FontRef::from_data(&sfnt).unwrap().table_record(tags::CFF).unwrap();
+    assert_eq!(rec.checksum, 0);
+
+    let cs_off = 4
+        + cff_index(&[b"Test"], false).len()
+        + cff_index(&[&[0u8; 17]], false).len()
+        + cff_index(&[], false).len() * 2;
+    let off1_pos = rec.offset as usize + cs_off + 7;
+
+    let mut mutated = sfnt.clone();
+    assert_eq!(&mutated[off1_pos..off1_pos + 4], &2u32.to_be_bytes());
+    assert_eq!(&mutated[off1_pos + 4..off1_pos + 8], &(2 + g1.len() as u32).to_be_bytes());
+    // Swap CharStrings off[1] and off[2]: GID 0 would still read bytes 0..7 on a stale cache hit.
+    let (left, right) = mutated[off1_pos..off1_pos + 8].split_at_mut(4);
+    left.swap_with_slice(right);
+    assert_eq!(mutated.len(), sfnt.len());
+
+    let mut scratch = GlyphScratch::new();
+    let mut sink = Sink::default();
+    let mut buf = sfnt.clone();
+    let addr = buf.as_ptr() as usize;
+    outline_glyph(&FontRef::from_data(&buf).unwrap(), GlyphId(0), &[], &mut scratch, &mut sink)
+        .unwrap();
+
+    // Mutate in place at the exact same address, length, offset, and zero checksum.
+    buf.copy_from_slice(&mutated);
+    assert_eq!(buf.as_ptr() as usize, addr);
+    assert_eq!(
+        outline_glyph(&FontRef::from_data(&buf).unwrap(), GlyphId(0), &[], &mut scratch, &mut sink)
+            .unwrap_err(),
+        FontError::InvalidTable(tags::CFF)
+    );
+    assert_eq!(
+        outline_glyph(
+            &FontRef::from_data(&mutated).unwrap(),
+            GlyphId(0),
+            &[],
+            &mut scratch,
+            &mut sink,
+        )
+        .unwrap_err(),
+        FontError::InvalidTable(tags::CFF)
+    );
+}
+
+#[test]
+fn cff_scratch_cache_zero_initial_and_steady_state_allocated_bytes() {
+    let mut scratch = GlyphScratch::new();
+    assert_eq!(scratch.allocated_bytes(), 0);
+
+    let call = cff_call_subr0();
+    let s0 = cff_hline_subr(15);
+    let s1 = cff_hline_subr(45);
+    let sfnt = wrap_cff_sfnt(
+        build_cff1_cid(&[&call, &call, &call], &[&s0], &[&s1], &[0, 0, 0, 1]),
+        3,
+        &[500, 500, 500],
+    );
+    let font = FontRef::from_data(&sfnt).unwrap();
+    let mut sink = Sink::default();
+
+    outline_glyph(&font, GlyphId(0), &[], &mut scratch, &mut sink).unwrap();
+    assert_eq!(sink.cmds[1], Cmd::Line(15.0, 0.0));
+    let steady = scratch.allocated_bytes();
+    assert!(steady > 0);
+
+    for (gid, expected_x) in [(1, 15.0), (2, 45.0), (0, 15.0), (2, 45.0)] {
+        sink.cmds.clear();
+        outline_glyph(&font, GlyphId(gid), &[], &mut scratch, &mut sink).unwrap();
+        assert_eq!(sink.cmds[1], Cmd::Line(expected_x, 0.0));
+        assert_eq!(scratch.allocated_bytes(), steady);
+    }
+}

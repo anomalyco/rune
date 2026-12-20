@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 
 use crate::be::{F2Dot14, round_f32, round_f32_to_i32, try_reserve, vec_bytes};
+use crate::cff::CachedCff;
 use crate::cff::index::Index;
 use crate::error::FontError;
 use crate::hvar::ItemVariationStore;
@@ -19,6 +20,7 @@ const CFF2_MAX_STACK: usize = 513;
 pub(crate) struct CffScratch {
     pub stack: Vec<f32>,
     pub scalars: Vec<f32>,
+    pub(crate) cache: Vec<CachedCff>,
 }
 
 impl CffScratch {
@@ -27,13 +29,19 @@ impl CffScratch {
         Self {
             stack: Vec::new(),
             scalars: Vec::new(),
+            cache: Vec::new(),
         }
     }
 
     #[inline]
     pub(crate) fn allocated_bytes(&self) -> usize {
-        let Self { stack, scalars } = self;
-        vec_bytes(stack).saturating_add(vec_bytes(scalars))
+        let Self { stack, scalars, cache } = self;
+        let cache_bytes = cache
+            .iter()
+            .fold(vec_bytes(cache), |acc, entry| acc.saturating_add(entry.allocated_bytes()));
+        vec_bytes(stack)
+            .saturating_add(vec_bytes(scalars))
+            .saturating_add(cache_bytes)
     }
 }
 

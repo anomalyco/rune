@@ -1,5 +1,7 @@
 use alloc::vec::Vec;
 
+use rune_alloc::SmallVec;
+
 use crate::be::{Cursor, F2Dot14, Tag, tags};
 use crate::error::FontError;
 use crate::hvar::ItemVariationStore;
@@ -30,6 +32,13 @@ pub(crate) struct PrivateDict {
 enum Operand {
     Int(i32),
     Real(f64),
+}
+
+impl Default for Operand {
+    #[inline]
+    fn default() -> Self {
+        Self::Int(0)
+    }
 }
 
 impl Operand {
@@ -134,7 +143,7 @@ pub(crate) fn parse_private_dict(
     let tag = if is_cff2 { tags::CFF2 } else { tags::CFF };
     let err = FontError::InvalidTable(tag);
     let mut cur = Cursor::new(data);
-    let mut stack: Vec<Operand> = Vec::new();
+    let mut stack: SmallVec<Operand, 48> = SmallVec::new();
     let mut out = PrivateDict::default();
     let mut region_count = 0usize;
     let mut scalars_loaded = false;
@@ -190,7 +199,11 @@ pub(crate) fn parse_private_dict(
             if stack.len() >= MAX_DICT_STACK {
                 return Err(err);
             }
-            stack.push(read_dict_operand(b0, &mut cur, tag)?);
+            let val = read_dict_operand(b0, &mut cur, tag)?;
+            if stack.len() == stack.capacity() {
+                stack.try_reserve(1).map_err(|_| FontError::OutOfMemory)?;
+            }
+            stack.push(val);
         }
     }
     Ok(out)
