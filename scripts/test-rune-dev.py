@@ -448,6 +448,144 @@ class ExternalTests(unittest.TestCase):
                                      ("**", ".", True), ("*", ".", False), ("**/**", ".", True)]:
             self.assertEqual(dev.glob_regex(glob).match(dev.posix_str(path)) is not None, expected, (glob, path))
 
+    def test_mirror_dir_isolates_external_apps_and_packages(self):
+        for rel, body in (
+            ("alpha/Cargo.toml", '[package]\nname = "alpha"\n'),
+            ("beta/Cargo.toml", '[package]\nname = "beta"\n'),
+            ("same_a/Cargo.toml", '[package]\nname = "app"\n'),
+            ("same_b/Cargo.toml", '[package]\nname = "app"\n'),
+            ("ws_a/Cargo.toml", '[workspace]\nmembers = ["app"]\n'),
+            ("ws_a/app/Cargo.toml", '[package]\nname = "app"\n'),
+            ("ws_b/Cargo.toml", '[workspace]\nmembers = ["app"]\n'),
+            ("ws_b/app/Cargo.toml", '[package]\nname = "app"\n'),
+            ("virtual/Cargo.toml", '[workspace]\nmembers = ["a", "b"]\n'),
+        ):
+            self.write(rel, body)
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        fake_root = self.root / "rune"
+        cache = self.root / "cache"
+        with patch.object(dev, "ROOT", fake_root), patch.dict(os.environ, {"XDG_CACHE_HOME": str(cache)}, clear=False):
+            alpha = dev.external_layout(self.root / "alpha/Cargo.toml")
+            beta = dev.external_layout(self.root / "beta/Cargo.toml")
+            self.assertEqual((alpha.crate, beta.crate), ("external", "external"))
+            alpha_mirror = dev.mirror_dir(alpha.crate, alpha, "alpha", "alpha")
+            self.assertNotEqual(alpha_mirror, dev.mirror_dir(beta.crate, beta, "beta", "beta"))
+
+            same_a = dev.external_layout(self.root / "same_a/Cargo.toml")
+            same_b = dev.external_layout(self.root / "same_b/Cargo.toml")
+            self.assertNotEqual(
+                dev.mirror_dir(same_a.crate, same_a, "app", "app"),
+                dev.mirror_dir(same_b.crate, same_b, "app", "app"),
+            )
+
+            ws_a = dev.external_layout(self.root / "ws_a/app/Cargo.toml")
+            ws_b = dev.external_layout(self.root / "ws_b/app/Cargo.toml")
+            self.assertEqual((ws_a.crate, ws_b.crate), ("external/app", "external/app"))
+            self.assertNotEqual(
+                dev.mirror_dir(ws_a.crate, ws_a, "app", "app"),
+                dev.mirror_dir(ws_b.crate, ws_b, "app", "app"),
+            )
+
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(elsewhere)
+                alpha_rel = dev.external_layout(Path("../alpha/Cargo.toml"))
+            finally:
+                os.chdir(prev_cwd)
+            self.assertEqual(dev.mirror_dir(alpha_rel.crate, alpha_rel, "alpha", "alpha"), alpha_mirror)
+
+            link = self.root / "alpha-link"
+            try:
+                os.symlink(self.root / "alpha", link, target_is_directory=True)
+            except OSError:
+                pass
+            else:
+                alpha_link = dev.external_layout(link / "Cargo.toml")
+                self.assertEqual(dev.mirror_dir(alpha_link.crate, alpha_link, "alpha", "alpha"), alpha_mirror)
+
+            self.assertEqual(dev.mirror_dir(alpha.crate, alpha, None, "alpha"), alpha_mirror)
+            self.assertNotEqual(dev.mirror_dir(alpha.crate, alpha, "other", "alpha"), alpha_mirror)
+
+            virt = dev.external_layout(self.root / "virtual/Cargo.toml")
+            self.assertNotEqual(
+                dev.mirror_dir(virt.crate, virt, "pkg-a", None),
+                dev.mirror_dir(virt.crate, virt, "pkg-b", None),
+            )
+
+            expected_staged = cache / "rune-dev" / dev.hashlib.sha256(f"{fake_root}\0external/app".encode()).hexdigest()[:12]
+            self.assertEqual(dev.mirror_dir("external/app", None, "app", "app"), expected_staged)
+            self.assertEqual(dev.mirror_dir("external/app", None, None, "app"), expected_staged)
+
+    def test_local_run_isolates_and_reuses_external_mirrors(self):
+        self.write("alpha/Cargo.toml", '[package]\nname = "alpha"\nversion = "0.1.0"\n[features]\nhot = []\n')
+        self.write("alpha/src/main.rs", "fn main() {} // alpha\n")
+        self.write("alpha/src/alpha_only.rs", "pub fn only() {}\n")
+        self.write("beta/Cargo.toml", '[package]\nname = "beta"\nversion = "0.1.0"\n[features]\nhot = []\n')
+        self.write("beta/src/main.rs", "fn main() {} // beta\n")
+        self.write("dx", "")
+        cache = self.root / "cache"
+        dx = self.root / "dx"
+        fake_root = self.root / "rune"
+        launched = []
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:2] == ["cargo", "build"]:
+                return Mock(returncode=0)
+            if cmd[:2] == ["git", "ls-files"]:
+                raise dev.subprocess.CalledProcessError(128, cmd)
+            raise AssertionError(f"unexpected subprocess.run: {cmd!r}")
+
+        def fake_popen(cmd, **kwargs):
+            launched.append((cmd, kwargs))
+            return Mock(poll=Mock(return_value=0), returncode=0)
+
+        with patch.object(dev, "ROOT", fake_root), patch.object(dev, "EXTERNAL", None), \
+             patch.dict(os.environ, {"XDG_CACHE_HOME": str(cache), "RUNE_DX": str(dx), "PATH": ""}, clear=False), \
+             patch.object(dev.subprocess, "run", side_effect=fake_run), \
+             patch.object(dev.subprocess, "Popen", side_effect=fake_popen):
+            for key in ("RUNE_DEV_TARGET_DIR", "RUNE_DEV_WRAP", "RUNE_DEV_STATE_FILE", "RUNE_DEV_LOCAL"):
+                os.environ.pop(key, None)
+            self.assertEqual(dev.run(["--local", "--manifest-path", str(self.root / "alpha/Cargo.toml"), "--patch", "src/main.rs", "--port", "18744"]), 0)
+            self.assertIsNone(dev.EXTERNAL)
+            self.assertEqual(dev.run(["--local", "--manifest-path", str(self.root / "beta/Cargo.toml"), "--patch", "src/main.rs", "--port", "18745"]), 0)
+            self.assertIsNone(dev.EXTERNAL)
+
+            alpha_cwd = Path(launched[0][1]["cwd"])
+            beta_cwd = Path(launched[1][1]["cwd"])
+            self.assertNotEqual(alpha_cwd, beta_cwd)
+            self.assertEqual(alpha_cwd.parent.parent, cache / "rune-dev")
+            self.assertEqual(beta_cwd.parent.parent, cache / "rune-dev")
+            self.assertEqual((alpha_cwd / "src/main.rs").read_text(), "fn main() {} // alpha\n")
+            self.assertEqual((alpha_cwd / "src/alpha_only.rs").read_text(), "pub fn only() {}\n")
+            self.assertEqual((beta_cwd / "src/main.rs").read_text(), "fn main() {} // beta\n")
+
+            (self.root / "alpha/src/alpha_only.rs").unlink()
+            self.assertEqual(dev.run(["--local", "--manifest-path", str(self.root / "alpha/Cargo.toml"), "--patch", "src/main.rs", "--port", "18746"]), 0)
+            self.assertEqual(Path(launched[2][1]["cwd"]), alpha_cwd)
+            self.assertFalse((alpha_cwd / "src/alpha_only.rs").exists())
+            self.assertEqual((alpha_cwd / "src/main.rs").read_text(), "fn main() {} // alpha\n")
+            self.assertEqual((beta_cwd / "src/main.rs").read_text(), "fn main() {} // beta\n")
+
+        # Staged run ignores and restores any pre-existing EXTERNAL state.
+        staged_root = self.root / "staged"
+        self.write("staged/.rune-dev-files.json", json.dumps(["external/Cargo.toml", "external/src/main.rs"]))
+        self.write("staged/external/Cargo.toml", '[package]\nname = "staged"\n[features]\nhot = []\n')
+        self.write("staged/external/src/main.rs", "fn main() {} // staged\n")
+        stale = dev.external_layout(self.root / "alpha/Cargo.toml")
+        with patch.object(dev, "ROOT", staged_root), patch.object(dev, "EXTERNAL", stale), \
+             patch.dict(os.environ, {"XDG_CACHE_HOME": str(cache), "RUNE_DX": str(dx), "PATH": ""}, clear=False), \
+             patch.object(dev.subprocess, "run", side_effect=fake_run), \
+             patch.object(dev.subprocess, "Popen", side_effect=fake_popen):
+            for key in ("RUNE_DEV_TARGET_DIR", "RUNE_DEV_WRAP", "RUNE_DEV_STATE_FILE", "RUNE_DEV_LOCAL"):
+                os.environ.pop(key, None)
+            self.assertEqual(dev.run(["--local", "--manifest-path", "external/Cargo.toml", "--patch", "src/main.rs"]), 0)
+            self.assertIs(dev.EXTERNAL, stale)
+        staged_cwd = Path(launched[3][1]["cwd"])
+        expected_staged = cache / "rune-dev" / dev.hashlib.sha256(f"{staged_root}\0external".encode()).hexdigest()[:12]
+        self.assertEqual(staged_cwd, expected_staged / "external")
+        self.assertEqual((staged_cwd / "src/main.rs").read_text(), "fn main() {} // staged\n")
+
 
 def ws_frame(opcode, payload, fin=True):
     return dev.frame(opcode, payload, fin)
