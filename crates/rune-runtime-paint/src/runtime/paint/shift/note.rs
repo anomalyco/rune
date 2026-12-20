@@ -1,7 +1,8 @@
 //! Per-node `ShiftRec` and `PaintKeep` instance classification recorded after painting a node
 //! (`note_painted`).
 
-use crate::render::Kind;
+use rune_paint::{Instance, Kind, pack_kind_spatial};
+
 use crate::runtime::paint::PaintSlotExt;
 
 use super::*;
@@ -26,6 +27,41 @@ impl NotePainted {
     };
 }
 
+#[inline(always)]
+fn atlas_glyph_texels(q: &Instance) -> u32 {
+    (q.rect[2] * if q.radii[0] == 1.0 { 3.0 } else { 1.0 } * q.rect[3]) as u32
+}
+
+#[cold]
+#[inline(never)]
+fn flush_atlas_page(pages: &mut Vec<(u16, u32)>, pages_from: usize, page: u16, texels: u32) {
+    match pages[pages_from..].iter_mut().find(|p| p.0 == page) {
+        Some(p) => p.1 += texels,
+        None => pages.push((page, texels)),
+    }
+}
+
+#[inline(always)]
+fn bump_atlas_page(
+    pages: &mut Vec<(u16, u32)>,
+    pages_from: usize,
+    last_page: &mut u32,
+    last_texels: &mut u32,
+    page: u16,
+    texels: u32,
+) {
+    let page_key = u32::from(page);
+    if page_key == *last_page {
+        *last_texels += texels;
+        return;
+    }
+    if *last_page != u32::MAX {
+        flush_atlas_page(pages, pages_from, *last_page as u16, *last_texels);
+    }
+    *last_page = page_key;
+    *last_texels = texels;
+}
+
 /// Populates `ShiftRec` and classifies emitted instances for node `i` in a single pass.
 #[doc(hidden)] pub fn note_painted(
     rt: &mut RuntimeCore,
@@ -33,6 +69,8 @@ impl NotePainted {
     info: ShiftNode,
     shape_flags: crate::runtime::paint::shape::ShapeEmitFlags,
     pages_from: usize,
+    start: usize,
+    capture_slot: u8,
 ) -> NotePainted {
     let s = rt.env.scale;
     let n = &rt.tree.nodes[i];
@@ -149,9 +187,6 @@ impl NotePainted {
     // Unboxed `Op::Rect` / `Op::RectGradient` shapes, expanded strokes, gradient meshes, and
     // off-grid local shape coordinates are classified in `push_shape` before adding world origin;
     // clean grid-quantized `Segment`/`Triangle` and grid-aligned view-boxed shapes shift rigidly.
-    let rec = rt.paint.keep.or_init().recs[i];
-    let start = rec.inst_start as usize;
-    let capture_slot = rec.capture_slot();
     let unboxed_shape = shape_flags.unshiftable && rt.instances.len() > start;
     let inh_i = rt.paint.inh_scratch[i];
     let linear_gliding_icon = shift_vis
@@ -180,80 +215,125 @@ impl NotePainted {
         && n.vis.icon.as_ref().is_some_and(|(ic, _)| {
             rt.text.icon_kind_source(ic) == crate::text::IconKind::Mono
         });
-    for q in &rt.instances[start..] {
-        let kind = q.kind();
-        if kind == Some(Kind::LayerEnd) {
-            continue;
-        }
-        if kind == Some(Kind::Layer) {
-            self_layer = true;
-            if !layers::shift_layer_ok(q) {
-                shift_vis = false;
-                layout_vis = false;
-            }
-        } else if kind == Some(Kind::Image) {
-            img_insts += 1;
-        } else if kind == Some(Kind::Effect) {
-            has_marker = true;
-            if capture_slot != 0 {
-                inst_keep_ok = false;
-            }
-        } else if kind == Some(Kind::BackdropBlur) {
-            inst_keep_ok = false;
-        } else if (kind == Some(Kind::Shadow)
-            || (has_outer_shadow
-                && kind == Some(Kind::Rect)
+    let insts = &rt.instances[start..];
+    if !insts.is_empty() {
+        let glyph_bits = pack_kind_spatial(Kind::Glyph, rt.paint.spatial.cur_sid()).to_bits();
+        let pages = &mut rt.paint.keep.or_insert().pages;
+        let mut last_page = u32::MAX;
+        let mut last_texels = 0u32;
+        // `NaN` is the exact identity for IEEE 754 `f32::min`/`f32::max`, preserving any `NaN`
+        // lane already in `bounds` when no finite unturned glyph is seen.
+        let mut glyph_bounds = [f32::NAN; 4];
+        for q in insts {
+            if q.params[1].to_bits() == glyph_bits
+                && q.radii[3] == 0.0
                 && q.params[0] == 0.0
-                && q.border == [0.0; 4]))
-            && q.fade == [0; 4]
-            && q.uv[2] <= 0.0
-            && (q.uv[2] < 0.0
-                || ((info.r[2] - info.r[0]) >= 96.0 && (info.r[3] - info.r[1]) >= 96.0))
-            && (q.clip[0] > info.r[0] - 1.0
-                || q.clip[1] > info.r[1] - 1.0
-                || q.clip[2] < info.r[2] + 1.0
-                || q.clip[3] < info.r[3] + 1.0)
-        {
-            has_clipped_shadow = true;
-        } else if kind == Some(Kind::Glyph) {
-            if q.radii[3] > 0.0 {
-                has_outline_glyph = true;
-                if q.radii[3] == 1.0 {
-                    has_outlines = true;
-                } else {
+                && !linear_gliding_icon
+            {
+                has_atlas_glyph = true;
+                bump_atlas_page(
+                    pages,
+                    pages_from,
+                    &mut last_page,
+                    &mut last_texels,
+                    q.params[2] as u16,
+                    atlas_glyph_texels(q),
+                );
+                let r = q.rect;
+                glyph_bounds = union_bounds(glyph_bounds, [r[0], r[1], r[0] + r[2], r[1] + r[3]]);
+                continue;
+            }
+            let kind = q.kind();
+            if kind == Some(Kind::LayerEnd) {
+                continue;
+            }
+            if kind == Some(Kind::Layer) {
+                self_layer = true;
+                if !layers::shift_layer_ok(q) {
+                    shift_vis = false;
+                    layout_vis = false;
+                }
+            } else if kind == Some(Kind::Image) {
+                img_insts += 1;
+            } else if kind == Some(Kind::Effect) {
+                has_marker = true;
+                if capture_slot != 0 {
                     inst_keep_ok = false;
                 }
-            } else {
-                // Resting static monochrome SVG icons (`paint_leaf_icon` -> `icon_on_grid`) add
-                // `eff_shift` linearly without baking sub-pixel phase into their atlas entry.
-                // Once `icon_inst` emits the 1-texel filtered apron (`uv[2] > 0.0`), record them
-                // under `HAS_OUTLINE_GLYPH` (leaving `has_outlines` false) so fractional
-                // `rigid_gliding` shifts reuse the subtree while whole-pixel transitions
-                // (`!next_subpx`) still repaint cleanly onto the unfiltered quad.
-                if linear_gliding_icon
+            } else if kind == Some(Kind::BackdropBlur) {
+                inst_keep_ok = false;
+            } else if (kind == Some(Kind::Shadow)
+                || (has_outer_shadow
+                    && kind == Some(Kind::Rect)
                     && q.params[0] == 0.0
-                    && q.uv[2] > 0.0
-                    && q.rect[2] == q.uv[2]
-                    && q.rect[3] == q.uv[3]
-                    && pixel_snap::quantize_px(q.rect[0]) == q.rect[0]
-                    && pixel_snap::quantize_px(q.rect[1]) == q.rect[1]
-                {
+                    && q.border == [0.0; 4]))
+                && q.fade == [0; 4]
+                && q.uv[2] <= 0.0
+                && (q.uv[2] < 0.0
+                    || ((info.r[2] - info.r[0]) >= 96.0 && (info.r[3] - info.r[1]) >= 96.0))
+                && (q.clip[0] > info.r[0] - 1.0
+                    || q.clip[1] > info.r[1] - 1.0
+                    || q.clip[2] < info.r[2] + 1.0
+                    || q.clip[3] < info.r[3] + 1.0)
+            {
+                has_clipped_shadow = true;
+            } else if kind == Some(Kind::Glyph) {
+                if q.radii[3] > 0.0 {
                     has_outline_glyph = true;
+                    if q.radii[3] == 1.0 {
+                        has_outlines = true;
+                    } else {
+                        inst_keep_ok = false;
+                    }
                 } else {
-                    has_atlas_glyph = true;
+                    // Resting static monochrome SVG icons (`paint_leaf_icon` -> `icon_on_grid`) add
+                    // `eff_shift` linearly without baking sub-pixel phase into their atlas entry.
+                    // Once `icon_inst` emits the 1-texel filtered apron (`uv[2] > 0.0`), record them
+                    // under `HAS_OUTLINE_GLYPH` (leaving `has_outlines` false) so fractional
+                    // `rigid_gliding` shifts reuse the subtree while whole-pixel transitions
+                    // (`!next_subpx`) still repaint cleanly onto the unfiltered quad.
+                    if linear_gliding_icon
+                        && q.params[0] == 0.0
+                        && q.uv[2] > 0.0
+                        && q.rect[2] == q.uv[2]
+                        && q.rect[3] == q.uv[3]
+                        && pixel_snap::quantize_px(q.rect[0]) == q.rect[0]
+                        && pixel_snap::quantize_px(q.rect[1]) == q.rect[1]
+                    {
+                        has_outline_glyph = true;
+                    } else {
+                        has_atlas_glyph = true;
+                    }
+                    bump_atlas_page(
+                        pages,
+                        pages_from,
+                        &mut last_page,
+                        &mut last_texels,
+                        q.params[2] as u16,
+                        atlas_glyph_texels(q),
+                    );
                 }
-                let (page, texels) = (
-                    q.params[2] as u16,
-                    (q.rect[2] * if q.radii[0] == 1.0 { 3.0 } else { 1.0 } * q.rect[3]) as u32,
-                );
-                let pages = &mut rt.paint.keep.or_insert().pages;
-                match pages[pages_from..].iter_mut().find(|p| p.0 == page) {
-                    Some(p) => p.1 += texels,
-                    None => pages.push((page, texels)),
+                if q.params[0] == 0.0 {
+                    let r = q.rect;
+                    glyph_bounds =
+                        union_bounds(glyph_bounds, [r[0], r[1], r[0] + r[2], r[1] + r[3]]);
+                    continue;
                 }
             }
+            bounds = union_bounds(bounds, reach(q));
         }
-        bounds = union_bounds(bounds, reach(q));
+        if last_page != u32::MAX {
+            flush_atlas_page(pages, pages_from, last_page as u16, last_texels);
+        }
+        bounds = union_bounds(
+            bounds,
+            [
+                glyph_bounds[0] - 2.0,
+                glyph_bounds[1] - 2.0,
+                glyph_bounds[2] + 2.0,
+                glyph_bounds[3] + 2.0,
+            ],
+        );
     }
     if !has_marker
         && rt.track_marks
@@ -313,8 +393,9 @@ impl NotePainted {
 
     let c = rt.paint.inh_cold_of(&rt.paint.inh_scratch[i]);
     let contain = contain::classify_node(rt, i, info, c);
-    rt.paint.keep.or_insert().recs[i].set_sub_err(has_virtual_sub_err);
-    let sr = &mut rt.paint.keep.or_insert().shift[i];
+    let k = rt.paint.keep.or_insert();
+    k.recs[i].set_sub_err(has_virtual_sub_err);
+    let sr = &mut k.shift[i];
     sr.bounds = bounds;
     sr.cull = cull;
     sr.flags = flags;
