@@ -6,7 +6,7 @@ use crate::render::NO_CLIP;
 use crate::runtime::motion::props::P_HOVER;
 use crate::runtime::paint::PaintSlotExt as _;
 use crate::runtime::paint::inh::{
-    Inh, InhCold, InhMod, StickyFrameTable, inh_base_key, mix_eff_opacity,
+    CLIP_DEFAULT, Inh, InhCold, InhMod, StickyFrameTable, inh_base_key, mix_eff_opacity,
 };
 use crate::runtime::paint::pixel_snap::Glides;
 use crate::{
@@ -589,5 +589,204 @@ fn mix_eff_opacity_xor_invariance() {
             &InhCold::DEFAULT, true,
         );
         assert_eq!(ba ^ mix_eff_opacity(0.14, 1.0) ^ mix_eff_opacity(0.8, 0.3), bb);
+    }
+}
+
+fn assert_own_inh_handle_invariant<S: 'static>(rt: &Runtime<S>, label: &str) {
+    let k = rt.paint.keep.or_init();
+    for (idx, n) in rt.tree.nodes.iter().enumerate() {
+        let h = rt.paint.inh_scratch[idx];
+        let differs = match n.parent() {
+            Some(p) => {
+                let ph = rt.paint.inh_scratch[p];
+                h.cold != ph.cold || h.clip_id != ph.clip_id || h.mod_id != ph.mod_id
+            }
+            None => h.cold != 0 || h.clip_id != CLIP_DEFAULT || h.mod_id != 0,
+        };
+        if differs {
+            let mut cur = Some(idx);
+            while let Some(c) = cur {
+                if k.recs[c].keep() {
+                    assert_ne!(
+                        k.shift[c].extra_flags & HAS_OWN_INH_HANDLE,
+                        0,
+                        "{label}: keepable node {c} (ancestor of {idx}) missing HAS_OWN_INH_HANDLE",
+                    );
+                }
+                cur = rt.tree.nodes[c].parent();
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_card_scroll_and_fade_rebase_parity() {
+    let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+    #[derive(Clone, Copy)]
+    struct State {
+        alpha: f32,
+        tick: u32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let list = col().key("list").w(280.0).gap(4.0).children((0..20).map(|i| {
+            let bg = if i == 0 && s.tick % 2 == 1 { rgb(0.22, 0.18, 0.24) } else { rgb(0.14, 0.16, 0.20) };
+            let chips = row().key(format!("chips-{i}")).h(18.0).gap(4.0).children((0..2).map(|c| {
+                row()
+                    .key(format!("chip-{i}-{c}"))
+                    .size(56.0, 18.0)
+                    .fill(rgb(0.20, 0.22, 0.28))
+                    .hover(rgb(0.32, 0.36, 0.48))
+                    .on_press(|_: &mut State| {})
+                    .child(el().size(8.0, 8.0).fill(Color::WHITE))
+            }));
+            let code = col()
+                .key(format!("code-{i}"))
+                .size(240.0, 22.0)
+                .clip_rounded(6.0)
+                .fill(rgb(0.10, 0.12, 0.16))
+                .child(text(format!("let x = {i};")).font(TextStyle::new(11.0, 400.0)).color(Color::WHITE));
+            let plain = col()
+                .key(format!("plain-{i}"))
+                .size(240.0, 18.0)
+                .child(
+                    row()
+                        .key(format!("plain-inner-{i}"))
+                        .size(240.0, 18.0)
+                        .gap(4.0)
+                        .child(el().size(10.0, 10.0).fill(rgb(0.4, 0.5, 0.6)))
+                        .child(el().size(10.0, 10.0).fill(rgb(0.6, 0.5, 0.4)))
+                        .child(text(format!("note {i}")).font(TextStyle::new(11.0, 400.0)).color(Color::WHITE)),
+                );
+            col()
+                .key(format!("card-{i}"))
+                .size(280.0, 80.0)
+                .padding(6.0)
+                .gap(4.0)
+                .radius(6.0)
+                .fill(bg)
+                .border(1.0, Color::WHITE.alpha(0.1))
+                .child(chips)
+                .child(code)
+                .child(plain)
+        }));
+        col().size(320.0, 340.0).child(
+            col().key("fade").size(300.0, 320.0).opacity(s.alpha).child(
+                col()
+                    .key("vp")
+                    .size(300.0, 320.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .clip_fade(0.0, 8.0, 0.0, 8.0)
+                    .child(list),
+            ),
+        )
+    }
+
+    let (mut strict, mut copy, mut fresh) =
+        new_triple(State { alpha: 0.25, tick: 0 }, view, (320.0, 340.0));
+    step_triple(&mut strict, &mut copy, &mut fresh, 0.0);
+    step_triple(&mut strict, &mut copy, &mut fresh, DT);
+    assert!(!strict.tree.has_sticky, "plain subtree test must not enable sticky");
+
+    #[cfg(debug_assertions)]
+    let (mut prev_y, mut prev_alpha) = (0.0_f32, 0.25_f32);
+    let card_flags = INNER_HOVER | INNER_ROUND | INNER_CLIP;
+    let plain_forbidden = INNER_CLIP | INNER_HOVER | HAS_LAYER | INNER_ROUND;
+    for (step, (scroll_y, alpha, mutate_mods)) in [
+        (24.0_f32, 0.25_f32, false),
+        (48.0, 0.55, false),
+        (24.0, 0.85, false),
+        (48.0, 0.40, false),
+        (48.0, 0.70, false),
+        (24.0, 0.70, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if mutate_mods {
+            let p1_s = node_idx_by_key(&strict, "plain-1");
+            let p1_c = node_idx_by_key(&copy, "plain-1");
+            strict.core_mut().paint.update_inh_mod_at_anim(p1_s, |_| {});
+            copy.core_mut().paint.update_inh_mod_at_anim(p1_c, |_| {});
+        }
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update(|st, tx| {
+                st.tick += 1;
+                st.alpha = alpha;
+                tx.scroll_to_instant("vp", 0.0, scroll_y);
+                tx.instant();
+            });
+        }
+        step_triple(&mut strict, &mut copy, &mut fresh, DT);
+        let label = format!("step={step} y={scroll_y} alpha={alpha} mut={mutate_mods}");
+        assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict mismatch");
+        let card1 = node_idx_by_key(&copy, "card-1");
+        let card10 = node_idx_by_key(&copy, "card-10");
+        let plain1 = node_idx_by_key(&copy, "plain-1");
+        let plain_inner1 = node_idx_by_key(&copy, "plain-inner-1");
+        let plain10 = node_idx_by_key(&copy, "plain-10");
+        let plain_inner10 = node_idx_by_key(&copy, "plain-inner-10");
+        #[cfg(debug_assertions)]
+        {
+            let sk = strict.paint.keep.or_init();
+            let p_vis = sk.verify_shift[node_idx_by_key(&strict, "card-1")]
+                .unwrap_or_else(|| panic!("{label}: expected card-1 shift"));
+            let p_off = sk.verify_shift[node_idx_by_key(&strict, "card-10")]
+                .unwrap_or_else(|| panic!("{label}: expected card-10 shift"));
+            assert!(p_vis.mode == ShiftMode::Visible, "{label}: card-1 not visible shift");
+            if prev_y != scroll_y {
+                assert!(p_off.mode == ShiftMode::Offscreen, "{label}: card-10 not offscreen shift");
+            }
+            if prev_alpha.to_bits() != alpha.to_bits() {
+                assert_ne!(p_vis.eff_opacity_base_xor, 0, "{label}: card-1 missing fade xor");
+                assert_ne!(p_off.eff_opacity_base_xor, 0, "{label}: card-10 missing fade xor");
+            }
+        }
+        let list_range = subtree_range(&copy, "list");
+        // Visible framed `card-1` records `snap_parent`; unframed `plain-1` clears it to `None`
+        // (`finish.rs`), so `plain-1` legitimately sets `HAS_OWN_INH_HANDLE` while `plain-inner-1`
+        // (and offscreen `plain-10` / `plain-inner-10`) inherit their parent handles verbatim.
+        assert!(copy.paint.inh_cold_of(&copy.paint.inh_scratch[card1]).snap_parent.is_some(), "{label}: card-1 snap_parent");
+        assert!(copy.paint.inh_cold_of(&copy.paint.inh_scratch[plain1]).snap_parent.is_none(), "{label}: plain-1 snap_parent");
+        assert_eq!(copy.paint.inh_scratch[plain_inner1].cold, copy.paint.inh_scratch[plain1].cold, "{label}: plain-inner-1 cold");
+        {
+            let (ck, fk) = (copy.paint.keep.or_init(), fresh.paint.keep.or_init());
+            assert!(ck.last_kept > ck.unshifted_kept, "{label}: expected shifted copies");
+            assert_eq!(ck.shift[card1].flags & card_flags, card_flags, "{label}: card-1 flags");
+            assert_eq!(ck.shift[card10].flags & card_flags, card_flags, "{label}: card-10 flags");
+            assert_eq!(ck.shift[plain1].extra_flags & HAS_OWN_INH_HANDLE, fk.shift[plain1].extra_flags & HAS_OWN_INH_HANDLE, "{label}: plain-1 own inh");
+            assert_eq!(ck.shift[plain1].flags & plain_forbidden, 0, "{label}: plain-1 flags");
+            assert_eq!(ck.shift[plain_inner1].extra_flags & HAS_OWN_INH_HANDLE, 0, "{label}: plain-inner-1 own inh");
+            assert_eq!(ck.shift[plain_inner1].flags & plain_forbidden, 0, "{label}: plain-inner-1 flags");
+            assert_eq!(ck.shift[plain10].extra_flags & HAS_OWN_INH_HANDLE, 0, "{label}: plain-10 own inh");
+            assert_eq!(ck.shift[plain_inner10].extra_flags & HAS_OWN_INH_HANDLE, 0, "{label}: plain-inner-10 own inh");
+            assert_eq!(ck.shift[plain_inner10].flags & plain_forbidden, 0, "{label}: plain-inner-10 flags");
+        }
+        assert_fade_parity(
+            &mut copy,
+            &mut fresh,
+            Some(list_range),
+            &["card-1", "plain-1", "code-1", "chip-1-0"],
+            &label,
+        );
+        for idx in list_range.0..list_range.1 {
+            let ch = copy.paint.inh_scratch[idx];
+            let fh = fresh.paint.inh_scratch[idx];
+            assert!(
+                copy.paint.inh_cold_of(&ch).eq_sans_clip_spill(fresh.paint.inh_cold_of(&fh)),
+                "{label}: node {idx} inh_cold mismatch",
+            );
+            let (cc, cpc) = copy.paint.inh_clips_of(&ch);
+            let (fc, fpc) = fresh.paint.inh_clips_of(&fh);
+            assert_eq!(
+                (cc.map(f32::to_bits), cpc.map(f32::to_bits)),
+                (fc.map(f32::to_bits), fpc.map(f32::to_bits)),
+                "{label}: node {idx} inh_clips mismatch",
+            );
+        }
+        assert_own_inh_handle_invariant(&copy, &label);
+        #[cfg(debug_assertions)]
+        {
+            (prev_y, prev_alpha) = (scroll_y, alpha);
+        }
     }
 }
