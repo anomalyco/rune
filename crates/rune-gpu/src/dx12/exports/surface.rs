@@ -89,12 +89,11 @@ impl Queue {
 
     #[inline]
     pub fn submit<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex {
-        self.submit_dyn(&mut command_buffers.into_iter())
+        self.submit_batch(command_buffers.into_iter().filter_map(|cb| cb.raw).collect())
     }
 
     #[inline(never)]
-    fn submit_dyn(&self, iter: &mut dyn Iterator<Item = CommandBuffer>) -> SubmissionIndex {
-        let cbs: SmallBuf<Dx12CommandBuffer, 4> = iter.filter_map(|cb| cb.raw).collect();
+    fn submit_batch(&self, cbs: SmallBuf<Dx12CommandBuffer, 4>) -> SubmissionIndex {
         match self.0.submit(cbs) {
             Ok(index) => index,
             Err(err) => {
