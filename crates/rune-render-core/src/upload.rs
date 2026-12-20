@@ -16,6 +16,7 @@ use super::*;
 pub mod block_hash;
 pub mod chunks;
 mod compressed;
+mod flat_layers;
 mod head_control;
 pub mod hooks;
 pub mod image_fast;
@@ -620,27 +621,31 @@ impl Renderer {
         self.write_globals_if_needed(device, &staging, viewport, mode, byte_source);
         self.flush_spatial_if_needed(&staging);
         self.count = instances.len() as u32;
-        self.ground = draw::ground::ground_of(instances.first(), viewport, self.srgb_blend);
+        let flat_buf = (self.uploads.flat_layers_active
+            && self.uploads.flat_layers.len() == instances.len())
+        .then(|| std::mem::take(&mut self.uploads.flat_layers));
+        let eff = flat_buf.as_deref().unwrap_or(instances);
+        self.ground = draw::ground::ground_of(eff.first(), viewport, self.srgb_blend);
         {
             let _occlude = StageGuard::enter(FrameStage::Occlude);
             let was_batched = self.uploads.batched;
             if !was_batched {
                 if let Some((fc, prev_len)) = write_out.batch_resume {
-                    self.batch_from(fc, prev_len, instances);
+                    self.batch_from(fc, prev_len, eff);
                 } else {
-                    self.batch(instances);
+                    self.batch(eff);
                 }
             } else {
                 // Same batches: only the effects' copies of their instances can be out of date.
                 for (at, effect) in &mut self.effects {
-                    *effect = instances[*at as usize];
+                    *effect = eff[*at as usize];
                 }
             }
             let rb_cap_before = self.uploads.run_bounds.capacity();
             sync_run_bounds(
                 &mut self.uploads,
                 &self.kinds,
-                instances,
+                eff,
                 was_batched,
                 write_out.uploaded_any,
                 write_out.first_changed,
@@ -649,9 +654,12 @@ impl Renderer {
             #[cfg(feature = "media")]
             self.uploads
                 .occlusion
-                .ensure(instances, self.surfaces.as_deref());
+                .ensure(eff, self.surfaces.as_deref());
             #[cfg(not(feature = "media"))]
-            self.uploads.occlusion.ensure(instances);
+            self.uploads.occlusion.ensure(eff);
+            if let Some(buf) = flat_buf {
+                self.uploads.flat_layers = buf;
+            }
             if self.uploads.occlusion.heap_bytes() != occ_before
                 || self.uploads.run_bounds.capacity() != rb_cap_before
             {

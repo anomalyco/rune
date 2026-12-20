@@ -136,8 +136,15 @@ impl Renderer {
         let layer_scopes = self.layers.top_scopes_for(instances.len());
         let has_layer_scopes = layer_scopes.is_some();
         let compact_allowed = allow_compact && self.compact_glyphs_allowed();
+        let was_flat = self.uploads.flat_layers_active;
+        let flatten_active = flat_layers::should_flatten_layers(
+            matches!(self.uber, variant::Uber::FlatCore),
+            instances,
+        );
 
-        if let Some((paint, true, _)) = &next
+        if !flatten_active
+            && !was_flat
+            && let Some((paint, true, _)) = &next
             && self
                 .uploads
                 .patched_loop_stream_matches(next_prefix.as_ref())
@@ -365,6 +372,8 @@ impl Renderer {
             self.uploads.promoted.capacity(),
             self.uploads.dirty_spans.capacity(),
             self.uploads.block_flags.capacity(),
+            self.uploads.flat_layers.capacity(),
+            self.uploads.flat_layer_scopes.capacity(),
         );
         let mut shadow_prev_len = None;
         let mut occ_empty_valid = false;
@@ -380,7 +389,7 @@ impl Renderer {
         let mut frame_flags = None;
         let mut shadow_tracked = block_hash::ConsumerFirstDirty::default();
 
-        let (diff, diff_compared) = match (&mut self.uploads.baseline, keep_ui_shadow) {
+        let (mut diff, diff_compared) = match (&mut self.uploads.baseline, keep_ui_shadow) {
             (
                 Baseline::Shadow {
                     instances: held,
@@ -555,11 +564,28 @@ impl Renderer {
             }
         };
 
+        flat_layers::sync_flattened_uploads(
+            &mut self.uploads,
+            instances,
+            self.fade_stops,
+            was_flat,
+            flatten_active,
+            has_prev_compact,
+            compact_synced,
+            &mut dirty_spans,
+            &mut needs_compact_sync,
+            &mut compact_first_dirty,
+            &mut diff,
+            &mut shadow_prev_len,
+        );
+        let gen_before = self.uploads.buffer_gen;
+        let flat_buf = flatten_active.then(|| std::mem::take(&mut self.uploads.flat_layers));
+        let eff = flat_buf.as_deref().unwrap_or(instances);
         let (compact_glyphs, compact_style_bytes) = if needs_compact_sync {
             self.sync_compact_and_flush_wide(
                 device,
                 staging,
-                instances,
+                eff,
                 &dirty_spans,
                 allow_compact,
                 compact_first_dirty,
@@ -569,13 +595,18 @@ impl Renderer {
         } else {
             self.flush_wide_dirty_spans(
                 staging,
-                instances,
+                eff,
                 &dirty_spans,
                 track_pack,
                 &mut wide_writes,
             );
             (0, 0)
         };
+        if let Some(buf) = flat_buf
+            && self.uploads.buffer_gen == gen_before
+        {
+            self.uploads.flat_layers = buf;
+        }
         dirty_spans.clear();
         self.uploads.dirty_spans = dirty_spans;
         if !self.uploads.orphaned_wide_skipped.is_empty() {
@@ -612,15 +643,24 @@ impl Renderer {
             self.uploads.promoted.capacity(),
             self.uploads.dirty_spans.capacity(),
             self.uploads.block_flags.capacity(),
+            self.uploads.flat_layers.capacity(),
+            self.uploads.flat_layer_scopes.capacity(),
         );
         if !shadow_shrunk && now_bytes != prev_bytes {
             self.uploads.sync_gauge();
         }
         if let Some(before) = before_staging {
+            let eff = if self.uploads.flat_layers_active
+                && self.uploads.flat_layers.len() == instances.len()
+            {
+                self.uploads.flat_layers.as_slice()
+            } else {
+                instances
+            };
             self.uploads.glyph_pack.record_upload(
                 before,
                 staging.stats(),
-                instances,
+                eff,
                 wide_writes.spans,
                 wide_writes.instances(),
                 self.uploads.baseline.heap_bytes() as u64,

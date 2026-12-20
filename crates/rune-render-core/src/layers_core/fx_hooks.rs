@@ -545,12 +545,53 @@ pub fn register_fx_renderer_hooks(hooks: RendererFxHooks) {
     FX_RENDERER_HOOKS.set(hooks).ok();
 }
 
+#[cfg(test)]
+rune_core::tls::thread_local! {
+    static REFUSE_FX_RENDERER_HOOKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests: forces [`has_fx_renderer_hooks`] to return `false` (and [`renderer_hooks`] to return
+/// [`DEFAULT_RENDERER_FX_HOOKS`]) on the current thread, restoring the prior state on unwind.
+#[cfg(test)]
+pub(crate) fn with_fx_renderer_hooks_refused<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            REFUSE_FX_RENDERER_HOOKS.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Guard(REFUSE_FX_RENDERER_HOOKS.with(|c| c.replace(true)));
+    f()
+}
+
+/// Returns whether concrete [`RendererFxHooks`] are installed, lazily invoking
+/// [`crate::ensure_fx_bootstrap`] on a miss without poisoning the `OnceLock`.
+#[inline]
+pub(crate) fn has_fx_renderer_hooks() -> bool {
+    #[cfg(test)]
+    if REFUSE_FX_RENDERER_HOOKS.with(std::cell::Cell::get) {
+        return false;
+    }
+    FX_RENDERER_HOOKS.get().is_some() || has_fx_renderer_hooks_cold()
+}
+
+#[cold]
+#[inline(never)]
+fn has_fx_renderer_hooks_cold() -> bool {
+    crate::ensure_fx_bootstrap();
+    FX_RENDERER_HOOKS.get().is_some()
+}
+
 /// Returns the registered [`RendererFxHooks`] table, lazily invoking
 /// [`crate::ensure_fx_bootstrap`] on the cold path without poisoning the `OnceLock` on a miss,
 /// and falling back to [`DEFAULT_RENDERER_FX_HOOKS`] when unregistered (or `layer-effects` is off).
 #[doc(hidden)]
 #[inline(always)]
 pub fn renderer_hooks() -> &'static RendererFxHooks {
+    #[cfg(test)]
+    if REFUSE_FX_RENDERER_HOOKS.with(std::cell::Cell::get) {
+        return &defaults::DEFAULT_RENDERER_FX_HOOKS_REF;
+    }
     if let Some(h) = FX_RENDERER_HOOKS.get() {
         return h;
     }

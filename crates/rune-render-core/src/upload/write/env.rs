@@ -103,6 +103,7 @@ impl Renderer {
         let baseline_layer_free = effect_slice.is_some()
             && shadow_view.is_some_and(|(held, _)| self.count as usize == held.len())
             && !self.uploads.has_layers
+            && !self.uploads.flat_layers_active
             && self.layers.plan_is_empty();
         let ctx = PrefixScopeContext {
             custom_ranges: custom_ranges.as_exact_slice(),
