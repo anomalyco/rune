@@ -14,7 +14,12 @@ use rune_objc::metal::{MTLCommandBuffer, MTLComputeCommandEncoder, MTLComputePas
 use rune_core::sync::Mutex;
 
 
-use super::binding::{BoundGroup, GROUPS, SmallU32, StageSlots, StoreCache, bind_group_raw, recycle_pass_keep, set_immediates};
+#[cfg(test)]
+use super::binding::{clear_bind_group_slot, commit_bind_group_slot};
+use super::binding::{
+    BoundGroup, GROUPS, SmallU32, StageSlots, StoreCache, active_group_mask, bind_group_raw,
+    recycle_pass_keep, run_clean_check, set_immediates,
+};
 use super::encode::Rec;
 use super::layout::{COMPUTE, Counts, GroupRaw, LayoutRaw};
 use super::resource::MetalBuffer;
@@ -78,6 +83,8 @@ pub(super) struct PassBindings {
     store_cache: StoreCache,
     /// Groups to apply at the next draw or dispatch, a bit each.
     dirty: u32,
+    /// Bit `i` is set while `groups[i]` holds an invalid [`GroupRaw`].
+    invalid_mask: u8,
     sizes_dirty: bool,
     sizes_scratch: SmallU32,
     immediates: Vec<u8>,
@@ -92,6 +99,7 @@ impl PassBindings {
             groups: Default::default(),
             store_cache: StoreCache::default(),
             dirty: 0,
+            invalid_mask: 0,
             sizes_dirty: false,
             sizes_scratch: SmallU32::default(),
             immediates: Vec::new(),
@@ -126,21 +134,24 @@ impl PassBindings {
         for g in &mut self.groups { g.clear(); }
         self.store_cache.clear();
         self.dirty = 0;
+        self.invalid_mask = 0;
         self.sizes_dirty = false;
         self.immediates.clear();
         self.immediates_dirty = false;
     }
-    pub(super) fn set_bind_group_raw(&mut self, rec: &Mutex<Rec>, keep: &mut Keep, index: u32, group: Option<&Arc<GroupRaw>>, offsets: &[crate::types::DynamicOffset]) {
-        bind_group_raw(rec, &mut self.groups, keep, &mut self.dirty, index, group, offsets);
+    pub(super) fn set_bind_group_raw(&mut self, rec: &Mutex<Rec>, keep: &mut Keep, index: u32, group: Option<&Arc<GroupRaw>>, offsets: &[crate::types::DynamicOffset]) -> bool {
+        bind_group_raw(rec, &mut self.groups, keep, &mut self.dirty, &mut self.invalid_mask, index, group, offsets)
     }
-    pub(super) fn set_immediates(&mut self, offset: u32, data: &[u8]) { set_immediates(&mut self.immediates, &mut self.immediates_dirty, offset, data); }
+    pub(super) fn set_immediates(&mut self, offset: u32, data: &[u8]) -> bool {
+        set_immediates(&mut self.immediates, &mut self.immediates_dirty, offset, data)
+    }
     pub(super) fn flush<S>(
         &mut self, layout: &LayoutRaw, keep: &mut Keep, state: &mut S,
         mut apply_group: impl FnMut(&mut BoundGroup, &mut StoreCache, &[Counts; 3], &mut Keep, &mut S) -> bool,
         upload_sizes: impl FnOnce(&[BoundGroup], &mut SmallU32, &mut Keep, &mut S) -> bool,
         upload_immediates: impl FnOnce(&[u8], &mut S),
     ) -> bool {
-        if (0..layout.bases.len().min(GROUPS)).any(|i| self.groups[i].group.as_ref().is_some_and(|g| g.invalid)) { return false }
+        if (self.invalid_mask & active_group_mask(layout.bases.len())) != 0 { return false }
         while self.dirty != 0 {
             let index = self.dirty.trailing_zeros() as usize;
             let bit = 1u32 << index;
@@ -150,10 +161,39 @@ impl PassBindings {
             self.dirty &= !bit;
             self.sizes_dirty = true;
         }
-        if std::mem::take(&mut self.sizes_dirty) && !upload_sizes(&self.groups, &mut self.sizes_scratch, keep, state) { return false }
-        // No more than the layout declares, whatever `set_immediates` wrote past it.
-        let immediates = &self.immediates[..self.immediates.len().min(layout.immediates as usize)];
-        if std::mem::take(&mut self.immediates_dirty) && !immediates.is_empty() { upload_immediates(immediates, state); }
+        if self.sizes_dirty {
+            if !upload_sizes(&self.groups, &mut self.sizes_scratch, keep, state) { return false }
+            self.sizes_dirty = false;
+        }
+        if self.immediates_dirty {
+            self.immediates_dirty = false;
+            // No more than the layout declares, whatever `set_immediates` wrote past it.
+            let immediates = &self.immediates[..self.immediates.len().min(layout.immediates as usize)];
+            if !immediates.is_empty() { upload_immediates(immediates, state); }
+        }
+        true
+    }
+    #[cfg(test)]
+    pub(super) fn invalid_mask(&self) -> u8 { self.invalid_mask }
+    #[cfg(test)]
+    pub(super) fn bump_swaps_for_test(&mut self) { self.swaps = self.swaps.wrapping_sub(1); }
+    #[cfg(test)]
+    pub(super) fn stage_group_for_test(
+        &mut self,
+        keep: &mut Keep,
+        index: u32,
+        group: Option<&Arc<GroupRaw>>,
+        offsets: &[crate::types::DynamicOffset],
+    ) -> bool {
+        let index = index as usize;
+        if index >= GROUPS { return false }
+        let Some(group) = group else {
+            return clear_bind_group_slot(&mut self.groups, &mut self.dirty, &mut self.invalid_mask, index);
+        };
+        debug_assert!(group.lazy_views.is_empty(), "GPU-free test groups must not carry lazy views");
+        let same_group = self.groups[index].group.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, group));
+        if same_group && self.groups[index].offsets.as_slice() == offsets { return false }
+        commit_bind_group_slot(&mut self.groups, keep, &mut self.dirty, &mut self.invalid_mask, index, same_group, group, offsets);
         true
     }
 }
@@ -166,13 +206,31 @@ pub(crate) struct MetalComputePass {
     pipeline: Option<Arc<ComputeRaw>>,
     bindings: PassBindings,
     slots: StageSlots,
+    /// `true` once the active pipeline and bindings were validated and flushed with no subsequent
+    /// pass-state mutation (callers still check `bindings.swaps_unchanged()` before skipping).
+    compute_clean: bool,
 }
 send_sync!(MetalComputePass);
 super::shader::debug_stub!(ComputePipeline, ComputeRaw, MetalComputePass);
 
 impl MetalComputePass {
     fn new(rec: Arc<Mutex<Rec>>, raw: Option<Obj<MTLComputeCommandEncoder>>, keep: Keep) -> Self {
-        MetalComputePass { rec, raw, keep, pipeline: None, bindings: PassBindings::new(), slots: StageSlots::default() }
+        MetalComputePass {
+            rec, raw, keep, pipeline: None, bindings: PassBindings::new(),
+            slots: StageSlots::default(), compute_clean: false,
+        }
+    }
+
+    #[inline]
+    fn ensure_dispatch_ready(&mut self) -> bool {
+        let mut clean = self.compute_clean;
+        let swaps_unchanged = self.bindings.swaps_unchanged();
+        if !clean || !swaps_unchanged {
+            self.compute_clean = false;
+        }
+        let ok = run_clean_check(&mut clean, swaps_unchanged, || self.flush());
+        self.compute_clean = clean;
+        ok
     }
 
     pub(super) fn begin_direct(
@@ -203,6 +261,7 @@ impl MetalComputePass {
 
     /// Applies what changed since the last dispatch against the bound pipeline. Returns `false`
     /// when the pass or any bound group required by the pipeline is invalid.
+    #[inline(never)]
     fn flush(&mut self) -> bool {
         self.bindings.sync_swaps();
         let (Some(enc), Some(pipeline)) = (&self.raw, &self.pipeline) else { return false };
@@ -288,6 +347,7 @@ impl MetalComputePass {
         if self.pipeline.as_ref().is_some_and(|p| Arc::ptr_eq(p, next)) { return }
         let Some(state) = &next.state else {
             self.pipeline = None;
+            self.compute_clean = false;
             return;
         };
         let relayout = self.pipeline.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.layout, &next.layout));
@@ -299,20 +359,25 @@ impl MetalComputePass {
         self.bindings.on_pipeline_change(relayout, next.layout.immediates);
         self.keep.retain(next);
         self.pipeline = Some(Arc::clone(next));
+        self.compute_clean = false;
     }
 
     pub(super) fn set_bind_group_direct(&mut self, index: u32, group: Option<&Arc<GroupRaw>>, offsets: &[crate::types::DynamicOffset]) {
-        if self.raw.is_some() {
-            self.bindings.set_bind_group_raw(&self.rec, &mut self.keep, index, group, offsets);
+        if self.raw.is_some()
+            && self.bindings.set_bind_group_raw(&self.rec, &mut self.keep, index, group, offsets)
+        {
+            self.compute_clean = false;
         }
     }
 
     pub(super) fn set_immediates_direct(&mut self, offset: u32, data: &[u8]) {
-        if self.raw.is_some() { self.bindings.set_immediates(offset, data); }
+        if self.raw.is_some() && self.bindings.set_immediates(offset, data) {
+            self.compute_clean = false;
+        }
     }
 
     pub(super) fn dispatch_workgroups_direct(&mut self, x: u32, y: u32, z: u32) {
-        if x == 0 || y == 0 || z == 0 || !self.flush() { return }
+        if x == 0 || y == 0 || z == 0 || !self.ensure_dispatch_ready() { return }
         let (Some(enc), Some(pipeline)) = (&self.raw, &self.pipeline) else { return };
         let groups = MTLSize { width: x as usize, height: y as usize, depth: z as usize };
         enc.dispatch_threadgroups(groups, pipeline.workgroup);
@@ -332,7 +397,7 @@ impl MetalComputePass {
             Ok(None) => return,
             Err(error) => return shared.report(crate::types::ErrorFilter::Validation, error),
         };
-        if !self.flush() { return }
+        if !self.ensure_dispatch_ready() { return }
         let (Some(enc), Some(workgroup)) = (&self.raw, self.pipeline.as_ref().map(|p| p.workgroup)) else { return };
         // SAFETY: `offset` is 4-byte aligned and `offset..offset + 12` fits within `raw.size`.
         unsafe { enc.dispatch_threadgroups_indirect(&raw.raw, offset, workgroup) };

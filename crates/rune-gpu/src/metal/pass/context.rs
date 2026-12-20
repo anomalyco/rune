@@ -65,6 +65,56 @@ impl PassContext {
     }
 }
 
+/// Cached dynamic render-encoder state (`None` until explicitly programmed on this encoder).
+///
+/// Floating-point inputs are compared via [`f32::to_bits`] on the exact `f32` values forwarded to
+/// Metal so `-0.0` remains distinct from `+0.0` and equal casts deduplicate.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DynamicState {
+    viewport: Option<[u32; 6]>,
+    scissor: Option<[u32; 4]>,
+    blend_color: Option<[u32; 4]>,
+    stencil_ref: Option<u32>,
+}
+
+impl DynamicState {
+    #[inline]
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    #[inline]
+    pub(super) fn set_viewport(&mut self, x: f32, y: f32, width: f32, height: f32, min_depth: f32, max_depth: f32) -> bool {
+        let next = [x.to_bits(), y.to_bits(), width.to_bits(), height.to_bits(), min_depth.to_bits(), max_depth.to_bits()];
+        if self.viewport == Some(next) { return false }
+        self.viewport = Some(next);
+        true
+    }
+
+    #[inline]
+    pub(super) fn set_scissor(&mut self, x: u32, y: u32, width: u32, height: u32) -> bool {
+        let next = [x, y, width, height];
+        if self.scissor == Some(next) { return false }
+        self.scissor = Some(next);
+        true
+    }
+
+    #[inline]
+    pub(super) fn set_blend_color(&mut self, r: f32, g: f32, b: f32, a: f32) -> bool {
+        let next = [r.to_bits(), g.to_bits(), b.to_bits(), a.to_bits()];
+        if self.blend_color == Some(next) { return false }
+        self.blend_color = Some(next);
+        true
+    }
+
+    #[inline]
+    pub(super) fn set_stencil_ref(&mut self, reference: u32) -> bool {
+        if self.stencil_ref == Some(reference) { return false }
+        self.stencil_ref = Some(reference);
+        true
+    }
+}
+
 /// First Metal vertex buffer slot reserved for WebGPU vertex buffers (matching `metal/pass.rs`).
 const VERTEX_BUFFER_BASE: usize = 30;
 
