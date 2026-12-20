@@ -1,9 +1,9 @@
 //! Pure-Rust WebAssembly binary section emitter, relocation-preserving body rewriter,
 //! `rune_build_id` stamper, and `wasmparser::Validator` verifier.
 
-use std::collections::BTreeMap;
 use std::ops::Range;
 
+use rune_core::fx::FxHashMap;
 use wasmparser::{BinaryReader, BlockType, FuncType, Operator, OperatorsReader, RelocationType, Validator};
 
 use crate::CliError;
@@ -25,22 +25,21 @@ use crate::split::reloc::{LinkingSymbol, ParsedModule};
 const WASM_HEADER: [u8; 8] = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
 
 /// Index remapping tables for emitting one split output module.
-struct IndexMaps {
-    type_by_bytes: BTreeMap<Vec<u8>, u32>,
-    encode_buf: Vec<u8>,
-    types: Vec<FuncType>,
+struct IndexMaps<'a> {
+    // Only queried for deduplication; `types` preserves deterministic insertion order.
+    type_by_sig: FxHashMap<&'a FuncType, u32>,
+    types: Vec<&'a FuncType>,
     type_map: DenseMap,
     func_map: DenseMap,
     global_map: DenseMap,
     data_map: DenseMap,
 }
 
-impl IndexMaps {
+impl<'a> IndexMaps<'a> {
     fn new(module: &ParsedModule) -> Self {
         let total_globals = module.num_imported_globals as usize + module.defined_globals.len();
         Self {
-            type_by_bytes: BTreeMap::new(),
-            encode_buf: Vec::new(),
+            type_by_sig: FxHashMap::default(),
             types: Vec::new(),
             type_map: DenseMap::with_capacity(module.types.len()),
             func_map: DenseMap::with_capacity(module.total_funcs() as usize),
@@ -49,7 +48,7 @@ impl IndexMaps {
         }
     }
 
-    fn intern_type(&mut self, module: &ParsedModule, input_ty_idx: u32) -> Result<u32, CliError> {
+    fn intern_type(&mut self, module: &'a ParsedModule, input_ty_idx: u32) -> Result<u32, CliError> {
         if let Some(out_idx) = self.type_map.get(input_ty_idx) {
             return Ok(out_idx);
         }
@@ -59,14 +58,12 @@ impl IndexMaps {
                 module.types.len()
             ))
         })?;
-        self.encode_buf.clear();
-        encode_func_type(ty, &mut self.encode_buf)?;
-        let out_idx = if let Some(&existing) = self.type_by_bytes.get(&self.encode_buf) {
+        let out_idx = if let Some(&existing) = self.type_by_sig.get(ty) {
             existing
         } else {
             let idx = checked_dense_value(self.types.len(), "type index")?;
-            self.type_by_bytes.insert(self.encode_buf.clone(), idx);
-            self.types.push(ty.clone());
+            self.type_by_sig.insert(ty, idx);
+            self.types.push(ty);
             idx
         };
         self.type_map.insert(input_ty_idx, out_idx);
@@ -178,12 +175,12 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
     };
 
     let mut out = Vec::from(WASM_HEADER);
+    let mut sec = Vec::new();
 
     // Section 1: Type
     if !maps.types.is_empty() {
-        let mut sec = Vec::new();
         write_uleb128_u32(maps.types.len() as u32, &mut sec);
-        for ty in &maps.types {
+        for &ty in &maps.types {
             encode_func_type(ty, &mut sec)?;
         }
         write_section(1, &sec, &mut out);
@@ -195,7 +192,7 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
         + usize::from(plan.import_memory.is_some())
         + usize::from(plan.import_table.is_some());
     if total_imports > 0 {
-        let mut sec = Vec::new();
+        sec.clear();
         write_uleb128_u32(total_imports as u32, &mut sec);
         for (imp, &out_ty) in plan.imported_funcs.iter().zip(&import_func_types) {
             write_str(&imp.module, &mut sec);
@@ -226,7 +223,7 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
 
     // Section 3: Function
     if !def_func_types.is_empty() {
-        let mut sec = Vec::new();
+        sec.clear();
         write_uleb128_u32(def_func_types.len() as u32, &mut sec);
         for &ty_idx in &def_func_types {
             write_uleb128_u32(ty_idx, &mut sec);
@@ -236,7 +233,7 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
 
     // Section 4: Table
     if let Some(tab) = &plan.define_table {
-        let mut sec = Vec::new();
+        sec.clear();
         write_uleb128_u32(1, &mut sec);
         if let Some(init) = &tab.init_expr {
             sec.push(0x40);
@@ -251,7 +248,7 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
 
     // Section 5: Memory
     if let Some(mem) = &plan.define_memory {
-        let mut sec = Vec::new();
+        sec.clear();
         write_uleb128_u32(1, &mut sec);
         encode_memory_type(mem, &mut sec);
         write_section(5, &sec, &mut out);
@@ -259,7 +256,7 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
 
     // Section 6: Global
     if !plan.defined_globals.is_empty() {
-        let mut sec = Vec::new();
+        sec.clear();
         write_uleb128_u32(plan.defined_globals.len() as u32, &mut sec);
         for &g_idx in &plan.defined_globals {
             let def_idx = (g_idx - module.num_imported_globals) as usize;
@@ -272,7 +269,7 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
 
     // Section 7: Export
     if !plan.exports.is_empty() {
-        let mut sec = Vec::new();
+        sec.clear();
         write_uleb128_u32(plan.exports.len() as u32, &mut sec);
         for exp in &plan.exports {
             write_str(&exp.name, &mut sec);
@@ -311,7 +308,7 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
     // Section 8: Start
     if let Some(start) = plan.start_func {
         let mapped = lookup_index(&maps.func_map, start, "start function", &plan.name)?;
-        let mut sec = Vec::new();
+        sec.clear();
         write_uleb128_u32(mapped, &mut sec);
         write_section(8, &sec, &mut out);
     }
@@ -332,15 +329,15 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
     let declared = collect_declared_ref_funcs(module, plan, &maps.func_map, &active_out)?;
     if !mapped_active.is_empty() || !declared.is_empty() {
         let runs = coalesce_element_runs(&mapped_active);
-        let mut sec = Vec::new();
+        sec.clear();
         write_uleb128_u32((runs.len() + usize::from(!declared.is_empty())) as u32, &mut sec);
-        for (start_slot, funcs) in runs {
+        for (start_slot, range) in runs {
             sec.push(0x00);
             sec.push(0x41);
             write_sleb128_i64(start_slot as i64, &mut sec);
             sec.push(0x0B);
-            write_uleb128_u32(funcs.len() as u32, &mut sec);
-            for mapped in funcs {
+            write_uleb128_u32(range.len() as u32, &mut sec);
+            for &(_, mapped) in &mapped_active[range] {
                 write_uleb128_u32(mapped, &mut sec);
             }
         }
@@ -357,7 +354,7 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
 
     // Section 12: DataCount
     if needs_data_count {
-        let mut sec = Vec::new();
+        sec.clear();
         write_uleb128_u32(data_groups.len() as u32, &mut sec);
         write_section(12, &sec, &mut out);
     }
@@ -365,7 +362,7 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
     // Section 10: Code (with exact `reloc.CODE` width-preserving patching + un-relocated fallback)
     let mut func_code_offsets = DenseMap::with_capacity(module.total_funcs() as usize);
     if !def_func_types.is_empty() {
-        let mut sec = Vec::new();
+        sec.clear();
         write_uleb128_u32(def_func_types.len() as u32, &mut sec);
         let mut deferred_code_patches: Vec<(usize, DeferredFuncOffsetPatch)> = Vec::new();
         let mut scratch = BodyEmitScratch::default();
@@ -375,36 +372,47 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
                 error_fmt(format_args!("missing body for defined function {f}"))
             })?;
             let body = &module.bodies[off];
-            patch_code_relocs_into(
-                module,
-                &module.raw[body.body_range.clone()],
-                &body.relocs,
-                &patch_maps,
-                &mut scratch,
-            )?;
+            let raw_body = &module.raw[body.body_range.clone()];
+            // `emit_remapped_or_raw_op` only rewrites calls/ref.func, call_indirect/block func
+            // types, global.get/set, and memory.init/data.drop; skip decoding when none exist.
+            let identity = body.direct_funcs.is_empty()
+                && body.used_types.is_empty()
+                && body.used_globals.is_empty()
+                && !body.uses_bulk_data;
+            let (body_bytes, has_deferred) = if body.relocs.is_empty() && identity {
+                (raw_body, false)
+            } else {
+                patch_code_relocs_into(module, raw_body, &body.relocs, &patch_maps, &mut scratch)?;
+                if identity && scratch.deferred.is_empty() {
+                    (scratch.patched_body.as_slice(), false)
+                } else {
+                    scratch.final_body.clear();
+                    scratch.final_body.reserve(scratch.patched_body.len());
+                    let locals_len = body.ops_start - body.body_range.start;
+                    scratch.final_body.extend_from_slice(&scratch.patched_body[..locals_len]);
+                    rewrite_body_ops(
+                        &module.raw,
+                        body.body_range.start,
+                        body.ops_start..body.body_range.end,
+                        &maps,
+                        &mut scratch,
+                    )?;
+                    (scratch.final_body.as_slice(), true)
+                }
+            };
 
-            scratch.final_body.clear();
-            scratch.final_body.reserve(scratch.patched_body.len());
-            let locals_len = body.ops_start - body.body_range.start;
-            scratch.final_body.extend_from_slice(&scratch.patched_body[..locals_len]);
-            rewrite_body_ops(
-                &module.raw,
-                body.body_range.start,
-                body.ops_start..body.body_range.end,
-                &maps,
-                &mut scratch,
-            )?;
-
-            write_uleb128_u32(scratch.final_body.len() as u32, &mut sec);
+            write_uleb128_u32(body_bytes.len() as u32, &mut sec);
             let body_sec_base = sec.len();
             func_code_offsets.insert(f, checked_dense_value(body_sec_base, "function code offset")?);
-            for &d in &scratch.remapped_deferred {
-                deferred_code_patches.push((body_sec_base, d));
+            if has_deferred {
+                for &d in &scratch.remapped_deferred {
+                    deferred_code_patches.push((body_sec_base, d));
+                }
             }
-            sec.extend_from_slice(&scratch.final_body);
+            sec.extend_from_slice(body_bytes);
         }
         for (&(split_f, slot), &out_ty) in plan.trampolines.iter().zip(&trampoline_types) {
-            let func_ty = &maps.types[out_ty as usize];
+            let func_ty = maps.types[out_ty as usize];
             emit_trampoline_body(func_ty.params().len() as u32, slot, out_ty, &mut scratch.final_body);
             write_uleb128_u32(scratch.final_body.len() as u32, &mut sec);
             func_code_offsets.insert(split_f, checked_dense_value(sec.len(), "trampoline code offset")?);
@@ -420,6 +428,7 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
         apply_deferred_func_offsets(&mut sec, &deferred_code_patches, &func_code_offsets, &plan.name)?;
         write_section(10, &sec, &mut out);
     }
+    drop(sec);
 
     // Section 11: Data (with exact `reloc.DATA` patching + contiguous active-segment coalescing)
     write_data_section(module, &data_groups, &patch_maps, &func_code_offsets, &mut out)?;
@@ -538,7 +547,7 @@ fn rewrite_body_ops(
     raw: &[u8],
     body_start_in_file: usize,
     ops_range: Range<usize>,
-    maps: &IndexMaps,
+    maps: &IndexMaps<'_>,
     scratch: &mut BodyEmitScratch,
 ) -> Result<(), CliError> {
     let patched_body = scratch.patched_body.as_slice();
@@ -609,7 +618,7 @@ fn rewrite_body_ops(
 fn rewrite_unrelocated_ops(
     raw: &[u8],
     range: Range<usize>,
-    maps: &IndexMaps,
+    maps: &IndexMaps<'_>,
     out: &mut Vec<u8>,
 ) -> Result<(), CliError> {
     let reader = BinaryReader::new(&raw[range.clone()], range.start);
@@ -632,7 +641,7 @@ fn rewrite_unrelocated_ops(
 fn emit_remapped_or_raw_op(
     op: &Operator<'_>,
     raw_op: &[u8],
-    maps: &IndexMaps,
+    maps: &IndexMaps<'_>,
     out: &mut Vec<u8>,
 ) -> Result<(), CliError> {
     match op {
@@ -707,16 +716,16 @@ fn emit_remapped_or_raw_op(
     Ok(())
 }
 
-fn coalesce_element_runs(entries: &[(u32, u32)]) -> Vec<(u32, Vec<u32>)> {
-    let mut runs: Vec<(u32, Vec<u32>)> = Vec::new();
-    for &(slot, func_idx) in entries {
-        if let Some((start, funcs)) = runs.last_mut() {
-            if *start + funcs.len() as u32 == slot {
-                funcs.push(func_idx);
+fn coalesce_element_runs(entries: &[(u32, u32)]) -> Vec<(u32, Range<usize>)> {
+    let mut runs: Vec<(u32, Range<usize>)> = Vec::new();
+    for (idx, &(slot, _)) in entries.iter().enumerate() {
+        if let Some((start, range)) = runs.last_mut() {
+            if *start + range.len() as u32 == slot {
+                range.end = idx + 1;
                 continue;
             }
         }
-        runs.push((slot, vec![func_idx]));
+        runs.push((slot, idx..idx + 1));
     }
     runs
 }
