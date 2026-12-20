@@ -163,7 +163,6 @@ impl FrameStacks {
         }
     }
 
-    #[cfg(debug_assertions)]
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         #[cfg(any(feature = "css-grid", test))]
