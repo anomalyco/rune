@@ -182,7 +182,7 @@ fn validate_inline_style_budget_matches_parse_inline_style() {
     let mut buf = String::new();
     for raw in cases {
         let got = validate_inline_style_budget(raw, &mut sb, &mut buf);
-        let want = parse_inline_style(raw).map(Vec::len);
+        let want = parse_inline_style(raw).map(|decls| decls.len());
         assert_eq!(got, want, "mismatch for input len={}", raw.len());
     }
 
@@ -199,10 +199,17 @@ fn validate_inline_style_budget_matches_parse_inline_style() {
 #[test]
 fn selector_match_stack_and_rule_buffer_overflow() {
     // 20 `.x` siblings before `#target` force `SmallMatchStack` (> 16) to spill and unwind back
-    // to the very first pushed frame (`sib[19]`, preceded by `#first`).
+    // to the very first pushed frame (`sib[19]`, preceded by `#first`). Distinct properties on the
+    // 1st (`i == 0`), 16th (`i == 15`), and 17th (`i == 16`) `.r` rules ensure the inline-to-`Vec`
+    // rule spill preserves both ends of the inline buffer and the first overflowing rule.
     let mut svg = String::from(r##"<svg xmlns="http://www.w3.org/2000/svg"><style>"##);
     for i in 0..20 {
-        write!(svg, ".r {{ fill: #{i:02x}0000; }} ").unwrap();
+        match i {
+            0 => svg.push_str(".r { fill: #000000; stroke-width: 3; } "),
+            15 => svg.push_str(".r { fill: #0f0000; stroke-linejoin: bevel; } "),
+            16 => svg.push_str(".r { fill: #100000; stroke-linecap: round; } "),
+            _ => write!(svg, ".r {{ fill: #{i:02x}0000; }} ").unwrap(),
+        }
     }
     svg.push_str("#first + .x ~ #target { stroke: #00ff00; }");
     svg.push_str("#target { opacity: 0.75; }");
@@ -221,6 +228,9 @@ fn selector_match_stack_and_rule_buffer_overflow() {
     let sheet = Stylesheet::from_doc(&doc, &mut budget).unwrap();
     let anc = ancestor_chain(&doc, find_by_id(&doc, "target"));
     let props = sheet.resolve_props(&doc, &anc, &mut budget).unwrap();
+    assert_eq!(props.get(PropId::StrokeWidth), Some("3"));
+    assert_eq!(props.get(PropId::StrokeLinejoin), Some("bevel"));
+    assert_eq!(props.get(PropId::StrokeLinecap), Some("round"));
     assert_eq!(props.get(PropId::Fill), Some("#130000"));
     assert_eq!(props.get(PropId::Stroke), Some("#00ff00"));
     assert_eq!(props.get(PropId::Opacity), Some("0.75"));
