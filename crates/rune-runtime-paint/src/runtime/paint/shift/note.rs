@@ -390,14 +390,38 @@ fn bump_atlas_page(
     if has_clipped_shadow { extra_flags |= HAS_CLIPPED_SHADOW; }
     if has_outlines { extra_flags |= HAS_TRUE_OUTLINE; }
     if sub_half_px_box { extra_flags |= HAS_SUB_HALF_PX; }
-    let has_own_inh = match n.parent() {
+    let (has_own_inh, own_opacity_or_mod) = match n.parent() {
         Some(p) => {
             let ph = rt.paint.inh_scratch[p];
-            inh_i.cold != ph.cold || inh_i.clip_id != ph.clip_id || inh_i.mod_id != ph.mod_id
+            let own_mod = inh_i.mod_id != ph.mod_id;
+            (
+                inh_i.cold != ph.cold || inh_i.clip_id != ph.clip_id || own_mod,
+                inh_i.opacity.to_bits() != ph.opacity.to_bits() || own_mod,
+            )
         }
-        None => inh_i.cold != 0 || inh_i.clip_id != inh::CLIP_DEFAULT || inh_i.mod_id != 0,
+        None => {
+            let own_mod = inh_i.mod_id != 0;
+            (
+                inh_i.cold != 0 || inh_i.clip_id != inh::CLIP_DEFAULT || own_mod,
+                inh_i.opacity.to_bits() != 1.0_f32.to_bits() || own_mod,
+            )
+        }
     };
     if has_own_inh { extra_flags |= HAS_OWN_INH_HANDLE; }
+    let eff_opacity_sensitive = own_opacity_or_mod
+        || info.group_hidden
+        || n.group_fade()
+        || n.vis.cold.get().is_some_and(|vc| {
+            vc.layer_opacity.to_bits() != 1.0_f32.to_bits()
+                || vc.paint_alpha.to_bits() != 1.0_f32.to_bits()
+                || vc.group_opacity.is_some()
+                || vc.dot_cycle.is_some()
+                || vc.effect.is_some()
+        })
+        || (rt.tree.has_dissolve
+            && (rt.paint.dissolve_scratch.get(i).copied().unwrap_or(false)
+                || n.parent().is_some_and(|p| rt.paint.dissolve_scratch.get(p).copied().unwrap_or(false))));
+    if eff_opacity_sensitive { extra_flags |= HAS_EFF_OPACITY_SENSITIVE; }
 
     let c = rt.paint.inh_cold_of(&rt.paint.inh_scratch[i]);
     let contain = contain::classify_node(rt, i, info, c);

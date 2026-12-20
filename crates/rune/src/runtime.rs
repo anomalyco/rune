@@ -2987,6 +2987,8 @@ pub mod paint {
             use std::hash::Hasher;
             #[path = "paint/shift/contain_tests.rs"]
             mod contain_tests;
+            #[path = "paint/shift/fade_tests.rs"]
+            mod fade_tests;
             #[path = "paint/shift/fling_virtual_tests.rs"]
             mod fling_virtual_tests;
             #[path = "paint/shift_reach_tests.rs"]
