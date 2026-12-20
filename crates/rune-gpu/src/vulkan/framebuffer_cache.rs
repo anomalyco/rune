@@ -6,8 +6,11 @@
 //! strong reference to `VulkanFramebufferInner`) so LRU eviction cannot retire a framebuffer that
 //! is still waiting to be submitted.
 //!
-//! Lock ordering: `FramebufferCache::state` is a strict leaf lock. It is never held across
-//! `vkCreateFramebuffer`, `vkDestroyFramebuffer`, `VulkanSync::retire_at`, or any other mutex.
+//! Lock ordering: `FramebufferCache::state` -> `VulkanSync::state` (and never held across
+//! `vkCreateFramebuffer`, `vkDestroyFramebuffer`, `VulkanSync::fb_destroy_lock`, `submit_lock`,
+//! or `queue_lock`). Enqueuing into `VulkanSync::retired_framebuffers` while still holding
+//! `FramebufferCache::state` ensures a concurrent final `VulkanTextureViewInner::drop` cannot
+//! enqueue or destroy its `VkImageView` before a removed framebuffer is registered for retirement.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::hash_map::Entry;
@@ -18,7 +21,7 @@ use rune_core::FxHashMap;
 
 use crate::vulkan::device::VulkanDeviceShared;
 use crate::vulkan::query::validate::INLINE_PASS_ATTACHMENTS;
-use crate::vulkan::sync::RetainedObject;
+use crate::vulkan::sync::VulkanSync;
 use crate::vulkan::vk_ffi as vk;
 use crate::vulkan::{VulkanError, lock_unpoison};
 
@@ -97,17 +100,24 @@ impl VulkanFramebuffer {
 impl Drop for VulkanFramebuffer {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
-            retire_if_last(&self.shared, inner);
+            if let Some(serial) =
+                enqueue_if_last(&self.shared.sync, inner, || self.shared.is_hardware_lost())
+            {
+                self.shared.sync.flush_framebuffers(&self.shared, Some(serial));
+            }
         }
     }
 }
 
 #[inline]
-fn retire_if_last(shared: &VulkanDeviceShared, fb: Arc<VulkanFramebufferInner>) {
-    if let Some(inner) = Arc::into_inner(fb) {
-        let used = inner.last_used_serial();
-        shared.sync.retire_at(shared, used, RetainedObject::Framebuffer(inner.raw));
-    }
+fn enqueue_if_last(
+    sync: &VulkanSync,
+    fb: Arc<VulkanFramebufferInner>,
+    is_lost: impl FnOnce() -> bool,
+) -> Option<u64> {
+    let inner = Arc::into_inner(fb)?;
+    let used = inner.last_used_serial();
+    sync.enqueue_framebuffer_retire(used, inner.raw, is_lost).then_some(used)
 }
 
 struct CachedFramebuffer {
@@ -117,6 +127,11 @@ struct CachedFramebuffer {
 
 enum InsertOutcome {
     Inserted { inner: Arc<VulkanFramebufferInner>, evicted: Option<Arc<VulkanFramebufferInner>> },
+    Duplicate { existing: Arc<VulkanFramebufferInner>, unused: vk::Framebuffer },
+}
+
+enum InsertResult {
+    Inserted { inner: Arc<VulkanFramebufferInner>, flush_serial: Option<u64> },
     Duplicate { existing: Arc<VulkanFramebufferInner>, unused: vk::Framebuffer },
 }
 
@@ -257,16 +272,20 @@ impl FramebufferCache {
         let created = unsafe { shared.raw.create_framebuffer(&fb_info) }
             .map_err(|e| VulkanError::from_vk("vkCreateFramebuffer", e))?;
 
-        let outcome =
-            lock_unpoison(&self.state).insert_or_get(key, created, MAX_CACHED_FRAMEBUFFERS);
-        match outcome {
-            InsertOutcome::Inserted { inner, evicted } => {
-                if let Some(evicted) = evicted {
-                    retire_if_last(shared, evicted);
+        match self.insert_and_enqueue(
+            &shared.sync,
+            key,
+            created,
+            MAX_CACHED_FRAMEBUFFERS,
+            || shared.is_hardware_lost(),
+        ) {
+            InsertResult::Inserted { inner, flush_serial } => {
+                if let Some(serial) = flush_serial {
+                    shared.sync.flush_framebuffers(shared, Some(serial));
                 }
                 Ok(VulkanFramebuffer::new(shared, inner))
             }
-            InsertOutcome::Duplicate { existing, unused } => {
+            InsertResult::Duplicate { existing, unused } => {
                 // SAFETY: `unused` was never inserted or returned, so no command buffer references it.
                 unsafe { shared.raw.destroy_framebuffer(unused) };
                 Ok(VulkanFramebuffer::new(shared, existing))
@@ -274,13 +293,51 @@ impl FramebufferCache {
         }
     }
 
-    /// Removes every cached framebuffer referencing `view_id` and retires any handle no longer
-    /// retained by an active encoder or unsubmitted command buffer strictly outside the cache lock.
-    pub(crate) fn remove_view(&self, shared: &VulkanDeviceShared, view_id: u64) {
-        let removed = lock_unpoison(&self.state).remove_view(view_id);
-        for fb in removed {
-            retire_if_last(shared, fb);
+    fn insert_and_enqueue(
+        &self,
+        sync: &VulkanSync,
+        key: FramebufferKey,
+        created: vk::Framebuffer,
+        capacity: usize,
+        is_lost: impl FnOnce() -> bool,
+    ) -> InsertResult {
+        let mut state = lock_unpoison(&self.state);
+        match state.insert_or_get(key, created, capacity) {
+            InsertOutcome::Inserted { inner, evicted } => {
+                let flush_serial = evicted.and_then(|fb| enqueue_if_last(sync, fb, is_lost));
+                InsertResult::Inserted { inner, flush_serial }
+            }
+            InsertOutcome::Duplicate { existing, unused } => {
+                InsertResult::Duplicate { existing, unused }
+            }
         }
+    }
+
+    /// Removes every cached framebuffer referencing `view_id`, enqueuing any unreferenced handle
+    /// into `VulkanSync` before releasing the cache lock, then flushes ready entries outside it.
+    pub(crate) fn remove_view(&self, shared: &VulkanDeviceShared, view_id: u64) {
+        if let Some(serial) =
+            self.remove_view_and_enqueue(&shared.sync, view_id, || shared.is_hardware_lost())
+        {
+            shared.sync.flush_framebuffers(shared, Some(serial));
+        }
+    }
+
+    fn remove_view_and_enqueue(
+        &self,
+        sync: &VulkanSync,
+        view_id: u64,
+        is_lost: impl Fn() -> bool,
+    ) -> Option<u64> {
+        let mut state = lock_unpoison(&self.state);
+        let removed = state.remove_view(view_id);
+        let mut max_ready: Option<u64> = None;
+        for fb in removed {
+            if let Some(serial) = enqueue_if_last(sync, fb, &is_lost) {
+                max_ready = Some(max_ready.map_or(serial, |prev| prev.max(serial)));
+            }
+        }
+        max_ready
     }
 
     /// Destroys all remaining cached `VkFramebuffer` handles during device teardown.
@@ -298,16 +355,25 @@ impl FramebufferCache {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::thread;
 
     use rune_alloc::SmallVec;
 
     use super::{
-        FramebufferCache, FramebufferCacheState, FramebufferKey, InsertOutcome,
-        MAX_CACHED_FRAMEBUFFERS, VulkanFramebuffer,
+        FramebufferCache, FramebufferCacheState, FramebufferKey, InsertOutcome, InsertResult,
+        MAX_CACHED_FRAMEBUFFERS, VulkanFramebuffer, enqueue_if_last,
     };
     use crate::vulkan::descriptors::VulkanTextureViewInner;
+    use crate::vulkan::sync::VulkanSync;
     use crate::vulkan::vk_ffi as vk;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum DestroyEvent {
+        Fb(vk::Framebuffer),
+        View(vk::ImageView),
+    }
 
     fn make_key(rp: u64, width: u32, height: u32, layers: u32, views: &[u64]) -> FramebufferKey {
         let mut ids = SmallVec::with_capacity(views.len());
@@ -487,5 +553,149 @@ mod tests {
         assert!(drained.contains(&fb_b) && drained.contains(&fb_c));
         assert!(cache.entries.is_empty());
         assert!(cache.by_view.is_empty());
+    }
+
+    #[test]
+    fn eviction_paused_before_flush_destroys_fb_before_view_once() {
+        let cache = FramebufferCache::new();
+        let sync = VulkanSync::new_fence_ring();
+        let (v1, v2) = (11, 22);
+        let fb_a = vk::Framebuffer::from_raw(501);
+        let fb_b = vk::Framebuffer::from_raw(502);
+        let iv1 = vk::ImageView::from_raw(601);
+        let log = Mutex::new(Vec::new());
+
+        // Populate entry for `v1` and drop the caller Arc so `strong_count == 1`.
+        assert!(matches!(
+            cache.insert_and_enqueue(&sync, make_key(1, 64, 64, 1, &[v1]), fb_a, 1, || false),
+            InsertResult::Inserted { flush_serial: None, .. }
+        ));
+
+        // Step A: evict `fb_a` and pause BEFORE calling `flush_framebuffers_with`.
+        let InsertResult::Inserted { flush_serial: Some(0), .. } =
+            cache.insert_and_enqueue(&sync, make_key(1, 64, 64, 1, &[v2]), fb_b, 1, || false)
+        else {
+            panic!("evicting unused fb_a must report immediate flush at serial 0");
+        };
+
+        // Step B: final drop of `v1` sees `v1` already removed from `by_view`, then retires `iv1`.
+        assert_eq!(cache.remove_view_and_enqueue(&sync, v1, || false), None);
+        sync.retire_image_view_at_with(
+            0,
+            iv1,
+            || false,
+            |fb| log.lock().unwrap().push(DestroyEvent::Fb(fb)),
+            |iv| log.lock().unwrap().push(DestroyEvent::View(iv)),
+        );
+        assert_eq!(*log.lock().unwrap(), vec![DestroyEvent::Fb(fb_a), DestroyEvent::View(iv1)]);
+
+        // Step A resumes: flushing must be a no-op (zero double-destroy).
+        sync.flush_framebuffers_with(
+            Some(0),
+            || false,
+            |fb| log.lock().unwrap().push(DestroyEvent::Fb(fb)),
+        );
+        assert_eq!(*log.lock().unwrap(), vec![DestroyEvent::Fb(fb_a), DestroyEvent::View(iv1)]);
+    }
+
+    #[test]
+    fn in_flight_eviction_and_unsubmitted_cb_drain_fb_before_view() {
+        let cache = FramebufferCache::new();
+        let sync = VulkanSync::new_fence_ring();
+        let fb_a = vk::Framebuffer::from_raw(701);
+        let fb_b = vk::Framebuffer::from_raw(702);
+        let iv1 = vk::ImageView::from_raw(801);
+        let log = Mutex::new(Vec::new());
+
+        // Evict while an unsubmitted CB still holds `cb_fb` (`strong_count == 2`).
+        let InsertResult::Inserted { inner: cb_fb, flush_serial: None } =
+            cache.insert_and_enqueue(&sync, make_key(1, 64, 64, 1, &[1]), fb_a, 1, || false)
+        else {
+            panic!("expected fresh insert");
+        };
+        assert!(matches!(
+            cache.insert_and_enqueue(&sync, make_key(1, 64, 64, 1, &[2]), fb_b, 1, || false),
+            InsertResult::Inserted { flush_serial: None, .. }
+        ));
+
+        // CB submits at serial 10, drops `cb_fb` before `v1`, and neither destroys early.
+        cb_fb.mark_used(10);
+        assert_eq!(enqueue_if_last(&sync, cb_fb, || false), None);
+        assert_eq!(cache.remove_view_and_enqueue(&sync, 1, || false), None);
+        sync.retire_image_view_at_with(
+            10,
+            iv1,
+            || false,
+            |fb| log.lock().unwrap().push(DestroyEvent::Fb(fb)),
+            |iv| log.lock().unwrap().push(DestroyEvent::View(iv)),
+        );
+        sync.drain_completed_for_test(
+            9,
+            |fb| log.lock().unwrap().push(DestroyEvent::Fb(fb)),
+            |iv| log.lock().unwrap().push(DestroyEvent::View(iv)),
+        );
+        assert!(log.lock().unwrap().is_empty());
+
+        sync.drain_completed_for_test(
+            10,
+            |fb| log.lock().unwrap().push(DestroyEvent::Fb(fb)),
+            |iv| log.lock().unwrap().push(DestroyEvent::View(iv)),
+        );
+        assert_eq!(*log.lock().unwrap(), vec![DestroyEvent::Fb(fb_a), DestroyEvent::View(iv1)]);
+    }
+
+    #[test]
+    fn concurrent_view_retire_waits_for_mid_flight_fb_destroy() {
+        let cache = FramebufferCache::new();
+        let sync = VulkanSync::new_fence_ring();
+        let fb_a = vk::Framebuffer::from_raw(901);
+        let fb_b = vk::Framebuffer::from_raw(902);
+        let iv1 = vk::ImageView::from_raw(903);
+        let log = Mutex::new(Vec::new());
+        let entered_fb = Barrier::new(2);
+        let b_started = Barrier::new(2);
+        let release_fb = Barrier::new(2);
+        let b_done = AtomicBool::new(false);
+
+        assert!(matches!(
+            cache.insert_and_enqueue(&sync, make_key(1, 32, 32, 1, &[1]), fb_a, 1, || false),
+            InsertResult::Inserted { flush_serial: None, .. }
+        ));
+        assert!(matches!(
+            cache.insert_and_enqueue(&sync, make_key(1, 32, 32, 1, &[2]), fb_b, 1, || false),
+            InsertResult::Inserted { flush_serial: Some(0), .. }
+        ));
+
+        thread::scope(|s| {
+            s.spawn(|| {
+                sync.flush_framebuffers_with(Some(0), || false, |fb| {
+                    entered_fb.wait();
+                    release_fb.wait();
+                    log.lock().unwrap().push(DestroyEvent::Fb(fb));
+                });
+            });
+            entered_fb.wait();
+
+            s.spawn(|| {
+                b_started.wait();
+                assert_eq!(cache.remove_view_and_enqueue(&sync, 1, || false), None);
+                sync.retire_image_view_at_with(
+                    0,
+                    iv1,
+                    || false,
+                    |fb| log.lock().unwrap().push(DestroyEvent::Fb(fb)),
+                    |iv| log.lock().unwrap().push(DestroyEvent::View(iv)),
+                );
+                b_done.store(true, Ordering::Release);
+            });
+            b_started.wait();
+            for _ in 0..8 {
+                thread::yield_now();
+            }
+            assert!(!b_done.load(Ordering::Acquire), "view destroy must wait for mid-flight fb destroy");
+            release_fb.wait();
+        });
+
+        assert_eq!(*log.lock().unwrap(), vec![DestroyEvent::Fb(fb_a), DestroyEvent::View(iv1)]);
     }
 }

@@ -2,7 +2,7 @@
 //! cycle-free `RetainedObject` retirement (P1-4), submission-ordered layout reconciliation (P1-1),
 //! mapped-buffer submit rejection (P0-2), and frame-bound swapchain submission (P1-3).
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -45,7 +45,6 @@ pub enum RetainedObject {
     Buffer { raw: vk::Buffer, allocation: Option<VulkanAllocation> },
     Image { raw: vk::Image, allocation: Option<VulkanAllocation> },
     ImageView(vk::ImageView),
-    Framebuffer(vk::Framebuffer),
     Sampler(vk::Sampler),
     DescriptorSet { pool_id: u64, set: vk::DescriptorSet },
     Pipeline(vk::Pipeline),
@@ -172,6 +171,7 @@ enum SyncBackend {
 
 struct SyncState {
     backend: SyncBackend,
+    retired_framebuffers: Vec<(u64, vk::Framebuffer)>,
     retained: RetainedResources,
 }
 
@@ -186,6 +186,13 @@ pub(crate) enum SubmitSignal {
 pub struct VulkanSync {
     last_submitted: AtomicU64,
     last_completed: AtomicU64,
+    // Count of retired framebuffers currently queued in `state.retired_framebuffers` or mid-destroy
+    // under `fb_destroy_lock`, letting steady-state polls and view drops skip `fb_destroy_lock`.
+    retired_fb_in_flight: AtomicUsize,
+    // Serializes draining + `vkDestroyFramebuffer` outside `state` so concurrent `VkImageView`
+    // retirement waits for any already-dequeued framebuffer destruction to finish.
+    // Lock order: `fb_destroy_lock` -> `state` (never nested with `FramebufferCache::state`).
+    fb_destroy_lock: Mutex<()>,
     state: Mutex<SyncState>,
     callback_retires: CallbackRetireTracker,
 }
@@ -195,7 +202,7 @@ impl VulkanSync {
     #[must_use]
     pub fn new_fence_ring() -> Self {
         let backend = SyncBackend::FenceRing { free_fences: Vec::new(), in_flight: VecDeque::new() };
-        Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), state: Mutex::new(SyncState { backend, retained: RetainedResources::default() }), callback_retires: CallbackRetireTracker::default() }
+        Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), retired_fb_in_flight: AtomicUsize::new(0), fb_destroy_lock: Mutex::new(()), state: Mutex::new(SyncState { backend, retired_framebuffers: Vec::new(), retained: RetainedResources::default() }), callback_retires: CallbackRetireTracker::default() }
     }
 
     /// # Safety
@@ -208,7 +215,7 @@ impl VulkanSync {
         // SAFETY: both structs have Vulkan headers; timeline semaphores are verified enabled on `raw`.
         let semaphore = unsafe { vk::push_next(&mut info, &mut type_info); raw.create_semaphore(&info) }
             .map_err(|e| VulkanError::from_vk("vkCreateSemaphore(timeline)", e))?;
-        Ok(Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), state: Mutex::new(SyncState { backend: SyncBackend::Timeline { semaphore }, retained: RetainedResources::default() }), callback_retires: CallbackRetireTracker::default() })
+        Ok(Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), retired_fb_in_flight: AtomicUsize::new(0), fb_destroy_lock: Mutex::new(()), state: Mutex::new(SyncState { backend: SyncBackend::Timeline { semaphore }, retired_framebuffers: Vec::new(), retained: RetainedResources::default() }), callback_retires: CallbackRetireTracker::default() })
     }
 
     #[must_use] pub fn uses_timeline_semaphore(&self) -> bool {
@@ -295,14 +302,138 @@ impl VulkanSync {
         }
     }
 
+    /// Enqueues a retired `VkFramebuffer` without invoking `vkDestroyFramebuffer` (safe to call
+    /// while holding `FramebufferCache::state`). Returns `true` when `fb` is already eligible for
+    /// immediate destruction via [`Self::flush_framebuffers`] once the caller releases its lock.
+    pub(crate) fn enqueue_framebuffer_retire(
+        &self,
+        serial: u64,
+        fb: vk::Framebuffer,
+        is_lost: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut state = lock_unpoison(&self.state);
+        state.retired_framebuffers.push((serial, fb));
+        self.retired_fb_in_flight.fetch_add(1, Ordering::Release);
+        serial == 0 || is_lost() || self.last_completed.load(Ordering::Acquire) >= serial
+    }
+
+    /// Destroys queued `VkFramebuffer`s eligible at or before `max_serial` (or all queued entries
+    /// when `max_serial` is `None` or the device is hardware-lost). Must not be called while
+    /// holding `FramebufferCache::state` or `self.state`.
+    pub(crate) fn flush_framebuffers(&self, shared: &VulkanDeviceShared, max_serial: Option<u64>) {
+        self.flush_framebuffers_with(max_serial, || shared.is_hardware_lost(), |fb| {
+            // SAFETY: submission referencing `fb` has completed (or queue is idle / device is lost).
+            unsafe { shared.raw.destroy_framebuffer(fb) };
+        });
+    }
+
+    pub(crate) fn flush_framebuffers_with(
+        &self,
+        max_serial: Option<u64>,
+        is_lost: impl Fn() -> bool,
+        mut destroy_fb: impl FnMut(vk::Framebuffer),
+    ) {
+        if self.retired_fb_in_flight.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let _destroy_guard = lock_unpoison(&self.fb_destroy_lock);
+        let ready = {
+            let mut state = lock_unpoison(&self.state);
+            match max_serial {
+                Some(cap) if !is_lost() => {
+                    let ceiling = cap.min(self.last_completed.load(Ordering::Acquire));
+                    take_completed_framebuffers(&mut state.retired_framebuffers, ceiling)
+                }
+                _ => drain_all_framebuffers(&mut state.retired_framebuffers),
+            }
+        };
+        if !ready.is_empty() {
+            let count = ready.len();
+            for fb in ready {
+                destroy_fb(fb);
+            }
+            self.retired_fb_in_flight.fetch_sub(count, Ordering::Release);
+        }
+    }
+
+    /// Retires a `RENDER_ATTACHMENT` `VkImageView`, guaranteeing every queued `VkFramebuffer`
+    /// eligible at or before `serial` completes `vkDestroyFramebuffer` before `vkDestroyImageView`.
+    pub(crate) fn retire_image_view_at(
+        &self,
+        shared: &VulkanDeviceShared,
+        serial: u64,
+        view: vk::ImageView,
+    ) {
+        self.retire_image_view_at_with(
+            serial,
+            view,
+            || shared.is_hardware_lost(),
+            |fb| {
+                // SAFETY: submission referencing `fb` has completed (or device is lost).
+                unsafe { shared.raw.destroy_framebuffer(fb) };
+            },
+            |iv| {
+                // SAFETY: submission using `iv` has completed (or device is lost) and every
+                // dependent framebuffer queued at `<= serial` has already been destroyed.
+                unsafe { shared.raw.destroy_image_view(iv) };
+            },
+        );
+    }
+
+    pub(crate) fn retire_image_view_at_with(
+        &self,
+        serial: u64,
+        view: vk::ImageView,
+        is_lost: impl Fn() -> bool,
+        destroy_fb: impl FnMut(vk::Framebuffer),
+        destroy_view: impl FnOnce(vk::ImageView),
+    ) {
+        let immediate = if serial == 0 || is_lost() {
+            true
+        } else {
+            let mut state = lock_unpoison(&self.state);
+            if self.last_completed.load(Ordering::Acquire) >= serial || is_lost() {
+                true
+            } else {
+                state.retained.push(serial, vec![RetainedObject::ImageView(view)]);
+                false
+            }
+        };
+        if immediate {
+            self.flush_framebuffers_with(Some(serial), is_lost, destroy_fb);
+            destroy_view(view);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_completed_for_test(
+        &self,
+        completed: u64,
+        destroy_fb: impl FnMut(vk::Framebuffer),
+        mut destroy_view: impl FnMut(vk::ImageView),
+    ) {
+        let batches = {
+            let mut state = lock_unpoison(&self.state);
+            self.advance_completed(completed);
+            state.retained.take_completed_batches(completed)
+        };
+        self.flush_framebuffers_with(Some(completed), || false, destroy_fb);
+        for (_, batch) in batches {
+            for item in batch {
+                if let RetainedObject::ImageView(view) = item {
+                    destroy_view(view);
+                }
+            }
+        }
+    }
+
     pub fn poll_completed(&self, shared: &VulkanDeviceShared) -> Result<u64, VulkanError> {
         self.poll_completed_up_to(shared, u64::MAX)
     }
 
     pub fn poll_completed_up_to(&self, shared: &VulkanDeviceShared, max_serial: u64) -> Result<u64, VulkanError> {
         if shared.is_hardware_lost() {
-            let drained = lock_unpoison(&self.state).retained.drain_all();
-            release_retained(shared, drained);
+            self.drain_hardware_lost(shared);
             return Err(VulkanError::DeviceLost);
         }
 
@@ -364,11 +495,13 @@ impl VulkanSync {
         let (completed, to_release, retire_guard) = match poll_res {
             Ok(triple) => triple,
             Err((err, drained)) => {
+                if matches!(err, VulkanError::DeviceLost) { self.flush_framebuffers(shared, None); }
                 if !drained.is_empty() { release_retained(shared, drained); }
                 if matches!(err, VulkanError::DeviceLost) { shared.notify_hardware_lost(); }
                 return Err(err);
             }
         };
+        self.flush_framebuffers(shared, Some(completed));
         run_sorted_batches(retire_guard, to_release, |b| b.iter().any(|o| matches!(o, RetainedObject::Callback(_))), |b| release_retained(shared, b));
         Ok(completed)
     }
@@ -484,7 +617,10 @@ impl VulkanSync {
                 matches!(obj, RetainedObject::SwapchainGen(r) if r.surface_raw() == surface)
             })
         };
-        release_retained(shared, matching);
+        if !matching.is_empty() {
+            self.flush_framebuffers(shared, Some(max_serial.unwrap_or(0)));
+            release_retained(shared, matching);
+        }
     }
 
     /// Drains GPU work and destroys retained objects and sync primitives. Returns `true` when the
@@ -494,9 +630,12 @@ impl VulkanSync {
     pub(crate) fn shutdown(&self, shared: &VulkanDeviceShared) -> bool {
         if !super::surface::wait_graphics_queue_idle(shared) {
             // Non-device-loss idle wait failure: leak pending retained objects (including deferred
-            // swapchains + `Arc<VulkanSurfaceHandle>`), semaphores, and fences so neither child
-            // handles nor `VkDevice` are destroyed while presentation/GPU work may still run.
-            core::mem::forget(lock_unpoison(&self.state).retained.drain_all());
+            // swapchains + `Arc<VulkanSurfaceHandle>`), framebuffers, semaphores, and fences so
+            // neither child handles nor `VkDevice` are destroyed while work may still run.
+            let mut state = lock_unpoison(&self.state);
+            core::mem::forget(state.retained.drain_all());
+            state.retired_framebuffers.clear();
+            self.retired_fb_in_flight.store(0, Ordering::Release);
             return false;
         }
         if !shared.is_hardware_lost() {
@@ -521,6 +660,7 @@ impl VulkanSync {
             }
             (drained, sem, fences)
         };
+        self.flush_framebuffers(shared, None);
         release_retained(shared, drained);
         if let Some(sem) = sem_to_destroy {
             // SAFETY: queue is idle or device lost.
@@ -535,6 +675,7 @@ impl VulkanSync {
 
     fn drain_hardware_lost(&self, shared: &VulkanDeviceShared) {
         let drained = lock_unpoison(&self.state).retained.drain_all();
+        self.flush_framebuffers(shared, None);
         if !drained.is_empty() { release_retained(shared, drained); }
     }
 
@@ -544,6 +685,7 @@ impl VulkanSync {
             shared.mark_hardware_lost_locked();
             state.retained.drain_all()
         };
+        self.flush_framebuffers(shared, None);
         if !drained.is_empty() { release_retained(shared, drained); }
         shared.notify_hardware_lost();
     }
@@ -585,10 +727,6 @@ pub(crate) fn release_retained_one(shared: &VulkanDeviceShared, item: RetainedOb
             // SAFETY: submission using `view` has completed.
             unsafe { shared.raw.destroy_image_view(view) };
         }
-        RetainedObject::Framebuffer(fb) => {
-            // SAFETY: submission using `fb` has completed (or device is lost).
-            unsafe { shared.raw.destroy_framebuffer(fb) };
-        }
         RetainedObject::Sampler(sampler) => {
             // SAFETY: submission using `sampler` has completed.
             unsafe { shared.raw.destroy_sampler(sampler) };
@@ -611,6 +749,27 @@ pub(crate) fn release_retained_one(shared: &VulkanDeviceShared, item: RetainedOb
         RetainedObject::SwapchainGen(retired) => retired.destroy(shared),
         RetainedObject::Callback(cb) => cb(),
     }
+}
+
+fn take_completed_framebuffers(
+    queue: &mut Vec<(u64, vk::Framebuffer)>,
+    completed_serial: u64,
+) -> Vec<vk::Framebuffer> {
+    if queue.is_empty() { return Vec::new(); }
+    let mut ready = Vec::new();
+    queue.retain(|&(serial, fb)| {
+        if serial <= completed_serial {
+            ready.push(fb);
+            false
+        } else {
+            true
+        }
+    });
+    ready
+}
+
+fn drain_all_framebuffers(queue: &mut Vec<(u64, vk::Framebuffer)>) -> Vec<vk::Framebuffer> {
+    queue.drain(..).map(|(_, fb)| fb).collect()
 }
 
 /// Drops or recycles cycle-free `RetainedObject`s strictly outside any sync or pool mutex.

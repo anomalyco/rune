@@ -463,13 +463,15 @@ impl VulkanTextureViewInner {
 
 impl Drop for VulkanTextureViewInner {
     fn drop(&mut self) {
-        // Retire dependent framebuffers ahead of the `VkImageView` (only `RENDER_ATTACHMENT`
-        // views can enter `FramebufferCache`).
-        if self.usage.contains(TextureUsages::RENDER_ATTACHMENT) {
-            self.shared.framebuffers.remove_view(&self.shared, self.view_id);
-        }
         let used = self.last_used_serial.load(Ordering::Acquire);
-        self.shared.sync.retire_at(&self.shared, used, RetainedObject::ImageView(self.raw));
+        if self.usage.contains(TextureUsages::RENDER_ATTACHMENT) {
+            // Enqueue and flush dependent framebuffers before retiring the `VkImageView`
+            // (only `RENDER_ATTACHMENT` views can enter `FramebufferCache`).
+            self.shared.framebuffers.remove_view(&self.shared, self.view_id);
+            self.shared.sync.retire_image_view_at(&self.shared, used, self.raw);
+        } else {
+            self.shared.sync.retire_at(&self.shared, used, RetainedObject::ImageView(self.raw));
+        }
     }
 }
 
