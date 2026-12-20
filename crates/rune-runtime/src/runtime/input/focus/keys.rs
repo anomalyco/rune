@@ -39,13 +39,22 @@ impl RuntimeCore {
         p == root || root.is_empty() || (p.len() > root.len() && p.starts_with(root) && p.as_bytes()[root.len()] == b'/')
     }
 
+    #[inline]
+    fn can_receive_element_keys(&self, i: usize) -> bool {
+        self.can_focus(i)
+            || (self.is_active_modal(i)
+                && self.reachable(i)
+                && !self.tree.node(i).focus.disabled
+                && !ancestor_disabled(&self.tree.nodes, i))
+    }
+
     /// `El::on_key_preview` handlers on the focused element's allowed ancestors and the focused
     /// element itself, outermost first (DOM capture-phase `keydown` / WPF `PreviewKeyDown`).
     /// Runs for focused text fields too (including one scrolled out of a virtual list), stops at
     /// an active modal or inert boundary, and never runs on key-up.
     #[doc(hidden)] pub fn element_key_preview(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
         let i = match self.focused_index() {
-            Some(i) if self.can_focus(i) || (self.is_active_modal(i) && self.reachable(i)) => i,
+            Some(i) if self.can_receive_element_keys(i) => i,
             None if self.focused_input().is_some() => {
                 let Some(path) = self.kbd.focus.path() else { return false };
                 let Some(anc) = std::iter::successors(path.rsplit_once('/').map(|(head, _)| head), |p| p.rsplit_once('/').map(|(head, _)| head))
@@ -70,7 +79,7 @@ impl RuntimeCore {
         let Some(i) = self.focused_index() else {
             return self.virtual_element_key(app, ev, tx, layer_scope);
         };
-        if !self.can_focus(i) || self.focused_input().is_some() { return false; }
+        if !self.can_receive_element_keys(i) || self.focused_input().is_some() { return false; }
         let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.node(i).flow() == crate::el::Flow::Rtl);
         let took = self.dispatch_element_keys(app, i, ev, tx, layer_scope, false);
         tx.key_rtl = rtl;
@@ -78,16 +87,22 @@ impl RuntimeCore {
     }
 
     // Step through a portal root's logical owner so element key dispatch aligns with `key_layer`
-    // and `focus_within`, stopping at modal (`allowed`), exiting, or `layer_scope` boundaries.
+    // and `focus_within`, stopping at modal (`allowed`/`modal_own_member`), exiting, or `layer_scope`.
     pub(super) fn dispatch_element_keys(&self, app: &mut dyn AppDriver, i: usize, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>, preview: bool) -> bool {
         let len = self.tree.nodes.len();
+        let modal = self.modal_containing(i);
         let mut handlers: Vec<_> = std::iter::successors(Some(i).filter(|&k| k < len), |&j| {
             crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
                 .or_else(|| self.tree.get_node(j)?.parent())
                 .filter(|&p| p < len)
         })
         .take(len)
-        .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
+        .take_while(|&j| {
+            self.allowed(j)
+                && !self.subtree_exiting(j)
+                && modal.is_none_or(|m| self.modal_own_member(m, j))
+                && layer_scope.is_none_or(|l| self.node_inside_layer(j, l))
+        })
         .filter_map(|j| {
             let f = if preview { &self.tree.node(j).focus.key_preview } else { &self.tree.node(j).focus.key };
             Some((j, f.clone()?))
