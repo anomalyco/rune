@@ -333,6 +333,7 @@ impl PaintNativeViewCoreExt for RuntimeCore {
             self.instances[at] = noop;
             self.instances[at + 1] = noop;
             self.instances[at + 2] = noop;
+            if let Some(k) = self.paint.keep.get_mut() { k.invalidate_clean_inst_spans_from(at); }
         }
         let punch_at = (placement == NativeViewPlacement::Under && !self.paint.suppress_under_punch()).then(|| {
             self.push_native_view_under_punch([r[0], r[1], w, h], radii, content_clip, fade, fade_origin)

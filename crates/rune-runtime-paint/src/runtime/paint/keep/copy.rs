@@ -753,18 +753,15 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         while sib < end {
             let closed = k.recs[sib];
             if !closed.keep() { k.recs[parent].set_keep(false); }
-            if !closed.layout_vis() {
-                k.recs[parent].set_layout_vis(false);
-            }
-            if closed.has_marker() {
-                k.recs[parent].set_has_marker(true);
-            }
+            if !closed.layout_vis() { k.recs[parent].set_layout_vis(false); }
+            if closed.has_marker() { k.recs[parent].set_has_marker(true); }
             shift::fold_into_parent(&self.tree.nodes, &mut k.shift, closed, sib, parent);
             sib = k.end[sib] as usize;
         }
         if bank::ENABLED && !k.swapped_from_bank && !k.has_lifted && k.bank.has_prev_guard() && end > i {
             k.bank.record_kept_span(i as u32, end as u32, i as u32, &self.tree.nodes);
         }
+        if slot == 0 && ihi > ilo { k.record_clean_inst_span(bases[0], ilo, ihi - ilo); }
         k.kept += len;
         k.unshifted_kept += len;
         k.pass_unshifted_hits = k.pass_unshifted_hits.saturating_add(len as u64);

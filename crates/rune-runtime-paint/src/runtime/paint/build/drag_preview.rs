@@ -537,6 +537,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
         if wrap_layer {
             let before = self.instances.len();
             crate::render::end_layer(&mut self.instances, &mut self.surfaces, &mut self.marks, outer_start, outer_surfaces);
+            if let Some(k) = self.paint.keep.get_mut() { k.invalidate_clean_inst_spans_from(outer_start); }
             if self.instances.len() < before {
                 self.paint.shift_selection_rect_indices_signed(outer_start + 1, -1);
                 crate::runtime::paint::slots::shift_effect_backdrops_folded(&mut self.paint.effect_backdrops, outer_start);
@@ -721,6 +722,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
                 })
             } else { (None, None, [0.0; 4]) };
             let (eff_brightness, smart_invert_exempt, eff_color_matrix) = self.node_eff_color_filters(i, &pcold);
+            if first_instance < self.instances.len() && let Some(k) = self.paint.keep.get_mut() { k.invalidate_clean_inst_spans_from(first_instance); }
             if (eff_brightness - 1.0).abs() > 1e-6 { blend::apply_instances_brightness(&mut self.instances[first_instance..], eff_brightness, self.paint.srgb_blend); }
             if let Some(matrix) = eff_color_matrix { blend::apply_instances_color_matrix(&mut self.instances[first_instance..], matrix, self.paint.srgb_blend); }
             let packed_fade = crate::render::pack_fade(fade, fade_origin, clip);

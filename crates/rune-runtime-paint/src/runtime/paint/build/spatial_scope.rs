@@ -232,6 +232,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         if unsupported { self.spill_active_spatial(); return; }
         if rigid::node_spills_active_rigid(self, i) { self.paint.spatial.mark_active_rigid_spilled(); self.disable_keep_for_spatial_retry(); return; }
         self.paint.spatial.record_node_sid(i, self.tree.nodes.len(), cur_sid);
+        if first_instance < self.instances.len() && let Some(k) = self.paint.keep.get_mut() { k.invalidate_clean_inst_spans_from(first_instance); }
         for inst in &mut self.instances[first_instance..] {
             match inst.kind() {
                 Some(Kind::Layer | Kind::LayerEnd | Kind::BackdropBlur | Kind::Effect) => {

@@ -272,6 +272,7 @@ impl PaintContentClipCoreExt for RuntimeCore {
                 inherit_fade(&mut widths, &mut origins, text_clip, bounds, own);
             }
             let packed = crate::render::pack_fade(widths, origins, text_clip);
+            if text_start < self.instances.len() && let Some(k) = self.paint.keep.get_mut() { k.invalidate_clean_inst_spans_from(text_start); }
             for instance in &mut self.instances[text_start..] {
                 instance.clip = text_clip;
                 instance.fade = packed;

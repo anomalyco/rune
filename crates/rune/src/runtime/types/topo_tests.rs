@@ -462,3 +462,42 @@ fn skip_subtree_before_first_next_rejects_descendant() {
     let mut cur = tree.walk_preorder_skip(1);
     cur.skip_subtree(2);
 }
+
+#[test]
+fn subtree_end_preorder_fast_path_matches_is_descendant() {
+    let reference = |tree: &TreeState, root: usize| {
+        (root + 1..tree.nodes.len())
+            .take_while(|&j| tree.is_descendant(j, root))
+            .last()
+            .unwrap_or(root)
+    };
+    let cases: &[(&[Option<usize>], usize, bool)] = &[
+        (&[], 0, true),
+        (&[None], 1, true),
+        (&[None, Some(0), Some(1), Some(2), Some(1), Some(0), Some(5)], 7, true),
+        // Exiting nodes trailing after `present_len` with parents inside and outside a subtree.
+        (&[None, Some(0), Some(1), Some(1), Some(0)], 3, true),
+        // Non-contiguous preorder slices (multiple roots and BFS order).
+        (&[None, None, Some(0)], 3, true),
+        (&[None, Some(0), Some(0), Some(1)], 4, true),
+        // Non-preorder (`F_NON_PREORDER`) falls back to `is_descendant`.
+        (&[None, Some(2), Some(0)], 3, false),
+    ];
+    for &(parents, present_len, preorder) in cases {
+        let mut tree = tree_from_parents(parents, present_len);
+        tree.input_indices.forget();
+        for root in 0..=parents.len() {
+            assert_eq!(tree.subtree_end(root), reference(&tree, root));
+        }
+        tree.input_indices.preorder = preorder;
+        let nodes_gen = tree.nodes_gen();
+        tree.input_indices.mark_fresh(nodes_gen, &tree.nodes);
+        for root in 0..=parents.len() {
+            assert_eq!(
+                tree.subtree_end(root),
+                reference(&tree, root),
+                "preorder={preorder} root={root} parents={parents:?}"
+            );
+        }
+    }
+}

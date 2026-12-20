@@ -149,12 +149,16 @@ impl PaintStateBuildLayersExt for paint_state::PaintState {
                 sink.nodes, sink.instances, sink.surfaces, sink.marks, sink.track_marks, sink.text,
                 sink.commit_gen, ac, start, surface_start, sink.glyph_count,
             );
-            if sink.instances.len() != before + 1 { self.invalidate_retained_stationary_after(start); }
+            if sink.instances.len() != before + 1 {
+                self.invalidate_retained_stationary_after(start);
+                if let Some(k) = self.keep.get_mut() { k.invalidate_clean_inst_spans_from(start); }
+            }
         } else if self.retained_drained_after(start) {
             sink.instances.push(Instance::end_layer());
             if let Some(&mark) = sink.marks.get(start) { sink.marks.push(mark); }
         } else if self.end_paint_layer(sink.nodes, sink.instances, sink.surfaces, sink.marks, start, surface_start) {
             self.invalidate_retained_stationary_after(start);
+            if let Some(k) = self.keep.get_mut() { k.invalidate_clean_inst_spans_from(start); }
         }
     }
 
@@ -414,6 +418,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         let surface_start = self.surfaces.len();
         // Include native surface geometry, which lives beside the primitive stream.
         if !skip_paint && self.tree.node(i).vis.has_surface() {
+            if let Some(&(_, at, _)) = layers.first() && let Some(k) = self.paint.keep.get_mut() { k.invalidate_clean_inst_spans_from(at); }
             for &(_, at, _) in layers.iter() {
                 let b = &mut self.instances[at].rect;
                 let hi = [(b[0] + b[2]).max(r[2].min(clip[2])), (b[1] + b[3]).max(r[3].min(clip[3]))];

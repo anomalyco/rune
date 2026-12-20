@@ -89,11 +89,15 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 if folded {
                     self.paint.invalidate_retained_stationary_after(start);
                     let owner_slot = self.retained_unmark_owner_slot(owner);
-                    scan::unmark_after(self.paint.keep.or_insert(), owner, start, owner_slot, layer_opacity);
+                    let k = self.paint.keep.or_insert();
+                    k.invalidate_clean_inst_spans_from(start);
+                    scan::unmark_after(k, owner, start, owner_slot, layer_opacity);
                 } else if self.instances.len() != before + 1 {
                     // A cached scope elided or replaced what it drew.
                     self.paint.invalidate_retained_stationary_after(start);
-                    self.paint.keep.or_insert().recs[owner].set_keep(false);
+                    let k = self.paint.keep.or_insert();
+                    k.invalidate_clean_inst_spans_from(start);
+                    k.recs[owner].set_keep(false);
                 }
             }
             self.paint.keep.or_insert().open.pop();

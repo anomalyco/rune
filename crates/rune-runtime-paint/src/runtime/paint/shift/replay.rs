@@ -109,6 +109,10 @@ fn remap_kept_inh_cold_with_parent(
         }
     }
     let k = rt.paint.keep.or_insert();
+    if plan.is_none() && r.capture_slot() == crate::runtime::paint::retained::keep::BASE_CAPTURE_SLOT {
+        let [ilo, ihi] = r.inst(&k.prev_rec_extras);
+        k.record_clean_inst_span(b[0], ilo as usize, (ihi - ilo) as usize);
+    }
     let r_pages = r.pages(&k.prev_rec_extras);
     if r_pages[1] > r_pages[0] {
         let pages = r_pages[0] as usize..r_pages[1] as usize;
