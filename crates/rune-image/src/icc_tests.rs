@@ -231,6 +231,14 @@ fn display_p3_png_preserves_gamut_and_converts_on_readback_while_adobe_rgb_conve
     assert_eq!(cicp_dec.mips[0].pixels.as_ref(), p3_raw);
     assert_eq!(decoded_to_rgba(&cicp_dec), Some((8, 1, expected_raw.clone())));
     assert_eq!(png_rgba8(&cicp_p3_png).unwrap().into_raw(), expected_raw);
+    assert_eq!(
+        png_rgba8_with_limits(&cicp_p3_png, ImageLimits::new().with_max_side(8)).unwrap().into_raw(),
+        expected_raw
+    );
+    assert_eq!(
+        png_rgba8_with_limits(&p3_png, ImageLimits::new().with_max_side(8)).unwrap().into_raw(),
+        png_srgb
+    );
 
     // ICNS wrapping a Display P3 PNG also preserves Display P3.
     let mut icns = b"icns".to_vec();
@@ -251,6 +259,10 @@ fn display_p3_png_preserves_gamut_and_converts_on_readback_while_adobe_rgb_conve
     // Exact continuous Adobe RGB (gamma 563/256) -> sRGB for [10, 10, 10] is 2.66 -> 3.
     assert_eq!(adobe_decoded.mips[0].pixels.as_ref(), vec![224, 121, 53, 255, 3, 3, 3, 255]);
     assert_eq!(png_rgba8(&adobe_png).unwrap().into_raw(), vec![224, 121, 53, 255, 3, 3, 3, 255]);
+    assert_eq!(
+        png_rgba8_with_limits(&adobe_png, ImageLimits::new().with_max_side(2)).unwrap().into_raw(),
+        vec![224, 121, 53, 255, 3, 3, 3, 255]
+    );
 }
 
 #[test]
