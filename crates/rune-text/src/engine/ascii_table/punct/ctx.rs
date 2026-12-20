@@ -465,7 +465,7 @@ fn check_punct_run(
 /// Returns whether a UTF-8 slice containing plain ASCII plus admitted punctuation scalars can be
 /// shaped bit-for-bit identically to `rune-font` directly.
 #[cfg(test)]
-pub(super) fn can_shape_with_punct(
+pub(in super::super) fn can_shape_with_punct(
     table: &AsciiShapeTable,
     punct: &UiPunctTable,
     bytes: &[u8],
@@ -488,7 +488,7 @@ pub(super) fn can_shape_with_punct(
 
 /// Like [`can_shape_with_punct`], inspecting up to [`rune_font::MAX_CONTEXT_CODEPOINTS`] UTF-8
 /// scalars on each side of `run_range` when `run_range` touches context-unsafe scalars.
-pub(super) fn can_shape_with_punct_in_context(
+pub(in super::super) fn can_shape_with_punct_in_context(
     table: &AsciiShapeTable,
     punct: &UiPunctTable,
     full_bytes: &[u8],
