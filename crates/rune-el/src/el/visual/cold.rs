@@ -358,8 +358,9 @@ impl VisualCold {
         { false }
     }
 
-    /// True when only finite, non-negative `clip_radius` and/or `clip_corners` are populated and
-    /// every other field across `VisualCold`, `VisualRare`, and `VisualRareExtra` holds its default.
+    /// True when only finite, non-negative `clip_radius` and/or `clip_corners` are populated (plus
+    /// optional layout-only `border_layout`, which paint ignores) and every other field across
+    /// `VisualCold`, `VisualRare`, and `VisualRareExtra` holds its default.
     #[inline]
     #[doc(hidden)] pub fn is_clip_only(&self) -> bool {
         let Self {
@@ -406,7 +407,7 @@ impl VisualRare {
         let Self {
             extra, shadows, hover_motion, press_motion, offset_motion, radial, border_sides,
             group_color, origin, offset, layer_opacity, icon_turn, alpha_cast, motion_intent,
-            paint_order, hover_motion_default, border_layout, shadow_outside, hover_pointer_only,
+            paint_order, hover_motion_default, border_layout: _, shadow_outside, hover_pointer_only,
             no_offset_snap, instant_motion,
         } = self;
         let ok = shadows.is_empty() && hover_motion.is_none() && press_motion.is_none()
@@ -414,7 +415,7 @@ impl VisualRare {
             && group_color.is_none() && origin.is_none() && *offset == [0.0; 2]
             && *layer_opacity == 1.0 && *icon_turn == 0.0 && *alpha_cast == 0
             && *motion_intent == crate::el::motion::MotionIntent::NONE && *paint_order == 0
-            && !*hover_motion_default && !*border_layout && !*shadow_outside
+            && !*hover_motion_default && !*shadow_outside
             && !*hover_pointer_only && !*no_offset_snap && !*instant_motion;
         if !ok { return (false, false); }
         extra.get().map_or((true, false), VisualRareExtra::is_clip_only)
@@ -1037,6 +1038,8 @@ mod pool_tests {
         assert!(crate::el::el().clip_rounded(6.0).vis.cold.get().unwrap().is_clip_only());
         assert!(crate::el::el().clip_rounded(0.0).vis.cold.get().unwrap().is_clip_only());
         assert!(crate::el::el().border(1.0, Color::WHITE).clip_rounded(6.0).vis.cold.get().unwrap().is_clip_only());
+        assert!(crate::el::el().border(0.5, Color::WHITE).border_layout().clip_rounded(6.0).vis.cold.get().unwrap().is_clip_only());
+        assert!(!crate::el::el().border(0.5, Color::WHITE).border_layout().vis.cold.get().unwrap().is_clip_only());
         assert!(crate::el::el().clip_corners([5.5, 5.5, 0.0, 0.0]).vis.cold.get().unwrap().is_clip_only());
 
         let base = || {
@@ -1072,7 +1075,6 @@ mod pool_tests {
         reject("alpha_cast", |c| c.alpha_cast = 1);
         reject("paint_order", |c| c.paint_order = 1);
         reject("border_sides", |c| c.border_sides = Some([1.0; 4]));
-        reject("border_layout", |c| c.border_layout = true);
         reject("shadow_outside", |c| c.shadow_outside = true);
         reject("hover_pointer_only", |c| c.hover_pointer_only = true);
         reject("no_offset_snap", |c| c.no_offset_snap = true);
