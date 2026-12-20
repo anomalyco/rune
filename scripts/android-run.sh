@@ -302,7 +302,13 @@ else
   cargo build --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" -p "$PKG" ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
 fi
 
-SO_PATH="$ROOT/target/$TARGET/$PROFILE/lib${LIB_STEM}.so"
+# Cargo resolves a relative CARGO_TARGET_DIR against the invocation cwd, not --manifest-path.
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+case "$TARGET_DIR" in
+  /*) ;;
+  *) TARGET_DIR="${PWD%/}/$TARGET_DIR" ;;
+esac
+SO_PATH="$TARGET_DIR/$TARGET/$PROFILE/lib${LIB_STEM}.so"
 if [ ! -f "$SO_PATH" ]; then
   echo "expected shared library not found: $SO_PATH" >&2
   exit 1
