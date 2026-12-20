@@ -67,6 +67,10 @@ use super::*;
     #[doc(hidden)] pub force_full_remount_solve: bool,
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub inject_mid_pass_epoch_bump: bool,
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub layout_scan_hits: u64,
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub layout_scan_seeds: u64,
 }
 
 impl CommitState {
@@ -88,6 +92,7 @@ impl Reuse {
         srgb: bool,
         above_fit_styles: Vec<(usize, CompactStyle)>,
         root_authored_height: Option<Dimension>,
+        relayout_stamp: Option<(u64, u64, usize)>,
     ) {
         self.scale = scale;
         self.window_size = window_size;
@@ -97,7 +102,11 @@ impl Reuse {
         if root_authored_height.is_some() {
             self.root_authored_height = root_authored_height;
         }
-        self.layout_scan = self.pending_relayout_scan.take();
+        self.layout_scan = self.pending_relayout_scan.take().zip(relayout_stamp).and_then(
+            |(s, (commit, nodes_gen, node_count))| {
+                (s.commit == commit && s.node_count == node_count).then_some(RelayoutScanCache { nodes_gen, ..s })
+            },
+        );
     }
 }
 
@@ -379,28 +388,18 @@ impl RuntimeCore {
             let has_secure_nodes = self.tree.has_secure_nodes;
             let (commit, nodes_gen_before, node_count) =
                 (self.commit.commits, self.tree.nodes_gen(), self.tree.nodes.len());
-            let prev_scan = self.commit.reuse.layout_scan.filter(|c| {
-                c.commit == commit && c.nodes_gen == nodes_gen_before && c.node_count == node_count
-            });
-            let (m, text) = self.reused_measurement(app, false);
+            let (prev_scan, has_inputs, no_above_or_span_y) =
+                spans::relayout_scan_and_flags(self, commit, nodes_gen_before, node_count);
+            let (mut m, text) = self.reused_measurement(app, false);
+            m.no_above_or_span_y = no_above_or_span_y;
             let state_unchanged = m.state_unchanged;
-            let relayout_out = m.relayout(
-                text,
-                &prev_above_fit,
-                prev_root_height,
-                committed_text_epoch,
-                has_secure_nodes,
-                prev_scan,
-                tx,
-            );
-            let nodes_gen_after_measure = self.tree.nodes_gen();
+            let relayout_out = m.relayout(text, &prev_above_fit, prev_root_height, committed_text_epoch, has_secure_nodes, has_inputs, prev_scan, tx);
             return match relayout_out {
                 Some((measured, scan)) => {
+                    // `Reuse::built` stamps the post-apply `nodes_gen` after `sync_requested_focus`
+                    // and `nodes_changed()` complete.
                     self.commit.reuse.pending_relayout_scan = Some(RelayoutScanCache {
-                        commit: commit.wrapping_add(1),
-                        nodes_gen: nodes_gen_after_measure.wrapping_add(1),
-                        node_count,
-                        ..scan
+                        commit: commit.wrapping_add(1), nodes_gen: 0, node_count, ..scan
                     });
                     Measured { selection, ..measured }
                 }

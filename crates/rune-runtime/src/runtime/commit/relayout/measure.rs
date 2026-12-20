@@ -13,7 +13,7 @@ impl Measurement<'_> {
         prev_above_fit: &[(usize, CompactStyle)],
         prev_root_height: Option<Dimension>,
         committed_text_epoch: u64,
-        has_secure_nodes: bool,
+        has_secure_nodes: bool, has_inputs: bool,
         prev_scan: Option<RelayoutScanCache>,
         tx: &Tx,
     ) -> Option<(Measured, RelayoutScanCache)> {
@@ -23,9 +23,12 @@ impl Measurement<'_> {
         let mut nodes = std::mem::take(self.spare_nodes);
         nodes.clear();
         nodes.reserve(len);
+        let mut all_moved = true;
         for slot in self.nodes.iter_mut() {
+            debug_assert!(has_inputs || slot.input.is_none());
             debug_assert!(has_secure_nodes || !slot.is_secure());
-            if slot.input.is_some() || (has_secure_nodes && slot.is_secure()) {
+            if (has_inputs && slot.input.is_some()) || (has_secure_nodes && slot.is_secure()) {
+                all_moved = false;
                 // The new nodes lay their text out again; the cache then holds the only reference.
                 // A by-paragraph field's goes with it, to re-break its paragraphs from.
                 let kept = slot.take_text_layout().filter(|l| matches!(l, TextLayout::Paragraphs(_)));
@@ -39,6 +42,7 @@ impl Measurement<'_> {
                 copy.clear_tabular_layout();
                 nodes.push(copy);
             } else if slot.has_table_overflow() {
+                all_moved = false;
                 let mut n = Node::clone_moved(slot);
                 // Overflow slots are excluded from `ReusedSpan`, so `leaf_measure` skips recording
                 // their pre-measure paragraph id; bump to a fresh epoch so `preserve_unchanged_epochs`
@@ -59,7 +63,7 @@ impl Measurement<'_> {
         self.mark_quiet_rows(&mut nodes);
         let mut reused = std::mem::take(&mut self.memo_reuse.reused_scratch);
         let mut split = std::mem::take(&mut self.memo_reuse.split_scratch);
-        build_relayout_spans(self.nodes, &nodes, self.virtuals, self.path_ids, self.node_index, self.prev_eager_culls, &mut split, &mut reused);
+        build_relayout_spans(self.nodes, &nodes, self.virtuals, self.path_ids, self.node_index, self.prev_eager_culls, all_moved, &mut split, &mut reused);
         self.memo_reuse.split_scratch = split;
         let root = nodes[0].taffy;
         let mut style = taffy.style(root).clone();
@@ -338,7 +342,7 @@ impl Measurement<'_> {
             has_trailing = Some((discovered & crate::runtime::node_index::SCAN_TRAILING) != 0);
             has_auto_line_widgets = Some((discovered & crate::runtime::node_index::SCAN_AUTO_LINE_WIDGETS) != 0);
             has_secure_nodes = Some((discovered & crate::runtime::node_index::SCAN_SECURE) != 0);
-            self.node_index.set_pending_scan_flags(discovered);
+            if self.committing { self.node_index.set_pending_scan_flags(discovered); }
             #[cfg(debug_assertions)]
             {
                 let mut exact = 0u8;
@@ -356,7 +360,7 @@ impl Measurement<'_> {
             if has_trailing == Some(true) { flags |= crate::runtime::node_index::SCAN_TRAILING; }
             if has_auto_line_widgets == Some(true) { flags |= crate::runtime::node_index::SCAN_AUTO_LINE_WIDGETS; }
             if has_secure_nodes == Some(true) { flags |= crate::runtime::node_index::SCAN_SECURE; }
-            self.node_index.set_pending_scan_flags(flags);
+            if self.committing { self.node_index.set_pending_scan_flags(flags); }
         }
         let has_secure = has_secure_nodes.unwrap_or(true);
         let room = Size {
@@ -730,12 +734,11 @@ fn restore_fit_styles_with_scan(
     }
     let full_scan = cached.is_none();
     let mut out = cached.unwrap_or_default();
-    if !full_scan && !out.has_aspect_fit {
-        return out;
-    }
+    if !full_scan && !out.has_aspect_fit { return out; }
     let mut has_aspect_fit = false;
     for n in nodes {
-        if let Some(fit) = n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.aspect_fit.as_deref()) {
+        let Some(extra) = n.cold.extra() else { continue };
+        if let Some(fit) = extra.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.aspect_fit.as_deref()) {
             let parent_row = n.parent().is_some_and(|p| {
                 matches!(taffy.style(nodes[p].taffy).flex_direction(), FlexDirection::Row | FlexDirection::RowReverse)
             });
@@ -743,15 +746,11 @@ fn restore_fit_styles_with_scan(
             has_aspect_fit = true;
         }
         if full_scan
-            && let Some(spec) = n.text_spec()
-            && let Some(rare) = spec.cold.get().and_then(|c| c.rare.get())
+            && let Some(tn) = extra.text.as_ref()
+            && let Some(rare) = tn.spec.cold.get().and_then(|c| c.rare.get())
         {
-            if rare.trailing_last_line.is_some() {
-                out.has_trailing = true;
-            }
-            if !out.has_auto_line_widgets && rare.line_widgets.iter().any(|w| w.auto) {
-                out.has_auto_line_widgets = true;
-            }
+            if rare.trailing_last_line.is_some() { out.has_trailing = true; }
+            if !out.has_auto_line_widgets && rare.line_widgets.iter().any(|w| w.auto) { out.has_auto_line_widgets = true; }
         }
     }
     out.has_aspect_fit = has_aspect_fit;

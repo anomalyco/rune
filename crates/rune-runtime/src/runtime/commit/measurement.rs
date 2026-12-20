@@ -54,6 +54,9 @@ use super::*;
     #[doc(hidden)] pub eager_scroll_cull_disabled: bool,
     #[doc(hidden)] pub prev_eager_culls: &'a [eager_scroll_cull::EagerCullViewport],
     #[doc(hidden)] pub eager_scroll_culls: Option<Vec<eager_scroll_cull::EagerCullViewport>>,
+    /// True on `Relayout` passes whose validated `prev_summary` proves `nodes` contains no `above`
+    /// overlay or `span_y_of` node, letting deferred-span placement skip `Box<NodeExtra>` reads.
+    #[doc(hidden)] pub no_above_or_span_y: bool,
     #[doc(hidden)] pub a11y_view: Option<&'a mut Option<bool>>,
     #[doc(hidden)] pub view_reads: Option<&'a mut Option<crate::memo::Reads>>,
     #[doc(hidden)] pub env: Env,
