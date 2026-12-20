@@ -160,6 +160,9 @@ impl<'a> BitReader<'a> {
             if self.bits < bits {
                 self.refill();
                 if self.bits < bits {
+                    self.buf = 0;
+                    self.bits = 0;
+                    self.byte_pos = self.byte_pos.max(self.data.len());
                     return Err(AudioError::UnexpectedEof);
                 }
             }
@@ -169,6 +172,9 @@ impl<'a> BitReader<'a> {
             return Ok(val);
         }
         if self.remaining_bits() < u64::from(bits) {
+            self.buf = 0;
+            self.bits = 0;
+            self.byte_pos = self.byte_pos.max(self.data.len());
             return Err(AudioError::UnexpectedEof);
         }
         let hi = self.read_bits(32)?;
@@ -347,6 +353,17 @@ mod tests {
         assert_eq!(past.remaining_bits(), 0);
         assert_eq!(past.byte_pos(), data.len() + 4);
         assert_eq!(past.read_bits(1), Err(AudioError::UnexpectedEof));
+        assert_eq!(past.byte_pos(), data.len() + 4);
+
+        let mut trunc = BitReader::new(&[0xFF; 9], 0);
+        assert_eq!(trunc.read_bits(12), Ok(0xFFF));
+        assert_eq!(trunc.read_bits(64), Err(AudioError::UnexpectedEof));
+        assert_eq!((trunc.remaining_bits(), trunc.is_at_end()), (0, true));
+
+        let mut trunc_sm = BitReader::new(&[0xFF; 2], 0);
+        assert_eq!(trunc_sm.read_bits(11), Ok(0x7FF));
+        assert_eq!(trunc_sm.read_bits(8), Err(AudioError::UnexpectedEof));
+        assert_eq!((trunc_sm.remaining_bits(), trunc_sm.is_at_end()), (0, true));
     }
 
     #[test]

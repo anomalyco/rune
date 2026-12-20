@@ -75,7 +75,8 @@ impl<'a> BitReader<'a> {
         self.read_bit_or_eof().ok_or(VorbisError::UnexpectedEof)
     }
 
-    /// Reads `count` bits (`0..=32`) packed least-significant-bit first.
+    /// Reads `count` bits (`0..=32`) packed least-significant-bit first, consuming any remaining
+    /// trailing bits on `UnexpectedEof`.
     #[inline]
     pub fn read_bits(&mut self, count: u32) -> Result<u32, VorbisError> {
         if count == 0 {
@@ -87,6 +88,9 @@ impl<'a> BitReader<'a> {
         if self.bits < count {
             self.refill();
             if self.bits < count {
+                self.buf = 0;
+                self.bits = 0;
+                self.byte_pos = self.byte_pos.max(self.data.len());
                 return Err(VorbisError::UnexpectedEof);
             }
         }
@@ -280,5 +284,29 @@ mod tests {
         let mut past = BitReader::new(&data, data.len() + 5);
         assert_eq!(past.read_bit_or_eof(), None);
         assert_eq!(past.peek_u8(), None);
+    }
+
+    #[test]
+    fn read_bits_drains_tail_on_eof_while_peek_preserves_it() {
+        let data = [0xFEu8, 0xFF, 0xFF];
+        let mut br = BitReader::new(&data, 0);
+        assert_eq!(br.read_bits(19), Ok(0x7_FFFE));
+        assert_eq!(br.bits, 5);
+        assert_eq!(br.read_bits(33), Err(VorbisError::InvalidPacket));
+        assert_eq!(br.bits, 5);
+        assert_eq!(br.peek_u8(), None);
+        assert_eq!(br.bits, 5);
+        let mut probe = br;
+        assert_eq!(probe.read_bits(5), Ok(0b1_1111));
+        assert_eq!(br.read_bits(8), Err(VorbisError::UnexpectedEof));
+        assert_eq!((br.buf, br.bits, br.byte_pos), (0, 0, data.len()));
+        assert_eq!(br.read_bit_or_eof(), None);
+        assert_eq!(br.read_bits(1), Err(VorbisError::UnexpectedEof));
+        assert_eq!(br.read_bits(0), Ok(0));
+
+        let mut short = BitReader::new(&[0xAA, 0x55], 0);
+        assert_eq!(short.read_bits(20), Err(VorbisError::UnexpectedEof));
+        assert_eq!((short.buf, short.bits, short.byte_pos), (0, 0, 2));
+        assert_eq!(short.read_bit_or_eof(), None);
     }
 }
