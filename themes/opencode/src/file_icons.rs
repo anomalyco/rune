@@ -61,6 +61,10 @@ struct ParsedFilePack<'a> {
     folder_names: HashMap<Box<str>, (Cow<'a, str>, Cow<'a, str>)>,
 }
 
+const STACK_NAME_BYTES: usize = 128;
+const STACK_VARIANT_BYTES: usize = STACK_NAME_BYTES + 4;
+const FOLDER_WRAPS: [(&str, &str); 3] = [(".", ""), ("_", ""), ("__", "__")];
+
 static HAS_DYNAMIC: AtomicBool = AtomicBool::new(false);
 static DYNAMIC: OnceLock<RwLock<DynamicFileIcons>> = OnceLock::new();
 
@@ -68,7 +72,8 @@ static DYNAMIC: OnceLock<RwLock<DynamicFileIcons>> = OnceLock::new();
 /// (`package.json`, `Dockerfile`), then its dotted suffixes longest first (`d.ts` before `ts`), else
 /// the plain document.
 pub fn file(path: &str) -> &'static Icon {
-    let name = lower_name(basename(path));
+    let mut stack = [0u8; STACK_NAME_BYTES];
+    let name = lower_name(basename(path), &mut stack);
     if let Some(icon) = catalog::by_file_name(&name) {
         return icon;
     }
@@ -95,7 +100,8 @@ pub fn file(path: &str) -> &'static Icon {
 /// The icon for a folder at `path`, open or closed: by its name as written, or with a leading
 /// `.` or `_`, or wrapped in `__` (`src`, `.github`, `__tests__`), else the plain folder.
 pub fn folder(path: &str, expanded: bool) -> &'static Icon {
-    let name = lower_name(basename(path));
+    let mut stack = [0u8; STACK_NAME_BYTES];
+    let name = lower_name(basename(path), &mut stack);
     let pair = if !HAS_DYNAMIC.load(Ordering::Acquire) {
         lookup_folder_variants(&name, catalog::by_folder_name)
     } else {
@@ -112,13 +118,28 @@ fn lookup_folder_variants(
     name: &str,
     mut lookup: impl FnMut(&str) -> Option<(&'static Icon, &'static Icon)>,
 ) -> Option<(&'static Icon, &'static Icon)> {
-    lookup(name).or_else(|| {
-        let mut buf = String::with_capacity(name.len() + 4);
-        [(".", ""), ("_", ""), ("__", "__")].into_iter().find_map(|(pre, post)| {
-            buf.clear();
-            buf.extend([pre, name, post]);
-            lookup(&buf)
-        })
+    if let Some(pair) = lookup(name) {
+        return Some(pair);
+    }
+    if name.len() <= STACK_NAME_BYTES {
+        let mut stack = [0u8; STACK_VARIANT_BYTES];
+        let bytes = name.as_bytes();
+        return FOLDER_WRAPS.into_iter().find_map(|(pre, post)| {
+            let pre = pre.as_bytes();
+            let post = post.as_bytes();
+            let mid = pre.len() + bytes.len();
+            let end = mid + post.len();
+            stack[..pre.len()].copy_from_slice(pre);
+            stack[pre.len()..mid].copy_from_slice(bytes);
+            stack[mid..end].copy_from_slice(post);
+            core::str::from_utf8(&stack[..end]).ok().and_then(&mut lookup)
+        });
+    }
+    let mut buf = String::with_capacity(name.len() + 4);
+    FOLDER_WRAPS.into_iter().find_map(|(pre, post)| {
+        buf.clear();
+        buf.extend([pre, name, post]);
+        lookup(&buf)
     })
 }
 
@@ -486,16 +507,122 @@ fn basename(path: &str) -> &str {
     path.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or("")
 }
 
-fn lower_name(raw: &str) -> Cow<'_, str> {
+fn lower_name<'a>(raw: &'a str, stack: &'a mut [u8; STACK_NAME_BYTES]) -> Cow<'a, str> {
     if raw.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
-        Cow::Borrowed(raw)
-    } else if raw.is_ascii() {
-        // Same result as `to_lowercase` on ASCII, without the per-char Unicode case table walk.
-        Cow::Owned(raw.to_ascii_lowercase())
-    } else {
-        Cow::Owned(raw.to_lowercase())
+        return Cow::Borrowed(raw);
     }
+    if raw.is_ascii() {
+        // Same result as `to_lowercase` on ASCII, without the per-char Unicode case table walk.
+        let len = raw.len();
+        if len <= stack.len() {
+            stack[..len].copy_from_slice(raw.as_bytes());
+            stack[..len].make_ascii_lowercase();
+            if let Ok(lower) = core::str::from_utf8(&stack[..len]) {
+                return Cow::Borrowed(lower);
+            }
+        }
+        return Cow::Owned(raw.to_ascii_lowercase());
+    }
+    Cow::Owned(raw.to_lowercase())
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod stack_fold_tests {
+    use std::borrow::Cow;
+
+    use super::{STACK_NAME_BYTES, catalog, lookup_folder_variants, lower_name};
+
+    #[test]
+    fn lower_name_folds_ascii_on_stack_and_falls_back_for_long_or_unicode() {
+        let mut stack = [0u8; STACK_NAME_BYTES];
+        let stack_ptr = stack.as_ptr();
+        let plain = "readme.md";
+        assert!(matches!(lower_name(plain, &mut stack), Cow::Borrowed(s) if std::ptr::eq(s.as_ptr(), plain.as_ptr())));
+        assert!(matches!(lower_name("", &mut stack), Cow::Borrowed("")));
+
+        assert!(matches!(
+            lower_name("README.MD", &mut stack),
+            Cow::Borrowed("readme.md")
+        ));
+        assert!(matches!(
+            lower_name("Dockerfile", &mut stack),
+            Cow::Borrowed(s) if s == "dockerfile" && std::ptr::eq(s.as_ptr(), stack_ptr)
+        ));
+
+        let exact = format!("{}Z", "a".repeat(STACK_NAME_BYTES - 1));
+        let exact_low = exact.to_ascii_lowercase();
+        assert!(matches!(
+            lower_name(&exact, &mut stack),
+            Cow::Borrowed(s) if s == exact_low && std::ptr::eq(s.as_ptr(), stack_ptr)
+        ));
+
+        let over = format!("{}Z", "a".repeat(STACK_NAME_BYTES));
+        let over_low = over.to_ascii_lowercase();
+        let got_over = lower_name(&over, &mut stack);
+        assert!(matches!(got_over, Cow::Owned(_)));
+        assert_eq!(got_over.as_ref(), over_low);
+
+        for raw in ["CAFÉ.TXT", "Über.rs", "İ.txt"] {
+            let got = lower_name(raw, &mut stack);
+            assert!(matches!(got, Cow::Owned(_)));
+            assert_eq!(got.as_ref(), raw.to_lowercase());
+        }
+    }
+
+    #[test]
+    fn lookup_folder_variants_probes_exact_order_and_handles_boundaries() {
+        let pair = (&catalog::FOLDER, &catalog::FOLDER_OPEN);
+        let mut seen = Vec::new();
+        assert!(lookup_folder_variants("plain", |k| {
+            seen.push(k.to_owned());
+            None
+        })
+        .is_none());
+        assert_eq!(seen, ["plain", ".plain", "_plain", "__plain__"]);
+
+        for (target, expected_probes) in [("plain", 1), (".plain", 2), ("_plain", 3), ("__plain__", 4)] {
+            let mut probes = 0usize;
+            let got = lookup_folder_variants("plain", |k| {
+                probes += 1;
+                (k == target).then_some(pair)
+            });
+            assert!(got.is_some());
+            assert_eq!(probes, expected_probes);
+        }
+
+        for name in [
+            "a".repeat(STACK_NAME_BYTES),
+            "a".repeat(STACK_NAME_BYTES + 1),
+            "café".to_owned(),
+            "İ".repeat(45).to_lowercase(),
+        ] {
+            let mut probes = Vec::new();
+            assert!(lookup_folder_variants(&name, |k| {
+                probes.push(k.to_owned());
+                None
+            })
+            .is_none());
+            assert_eq!(probes, [name.clone(), format!(".{name}"), format!("_{name}"), format!("__{name}__")]);
+        }
+    }
+
+    #[cfg(not(feature = "slim-web-icons"))]
+    #[test]
+    fn mixed_case_long_and_unicode_paths_match_lowercase_catalog() {
+        use super::{file, folder};
+        assert_eq!(file("SRC/MAIN.RS").name, file("src/main.rs").name);
+        assert_eq!(file("a/b/TYPES.D.TS").name, file("a/b/types.d.ts").name);
+        assert_eq!(file("SRC/README.MD").name, file("src/readme.md").name);
+        assert_eq!(file("DOCKERFILE").name, file("dockerfile").name);
+        assert_eq!(file("CAFÉ.RS").name, file("café.rs").name);
+        let long = format!("{}.RS", "A".repeat(STACK_NAME_BYTES + 12));
+        assert_eq!(file(&long).name, file("a.rs").name);
+        assert_eq!(folder("SRC", false).name, folder("src", false).name);
+        assert_eq!(folder("GITHUB", false).name, folder(".github", false).name);
+        assert_eq!(folder("GITHUB", true).name, folder(".github", true).name);
+        assert_eq!(folder("TESTS", false).name, folder("__tests__", false).name);
+    }
+}
