@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use crate::search::{FoldScratch, FoldSearcher};
 
-use super::{Block, BlockMap, Dialect, InputTransform, Markdown, Source, SpanMap, doc_cached_with_transform};
+use super::{Block, BlockMap, Dialect, InputTransform, Markdown, Source, SpanMap, doc_cached_for_render};
 
 mod ranges;
 #[cfg(feature = "mermaid")]
@@ -102,7 +102,7 @@ fn find_impl(
     if src.is_empty() || query.is_empty() {
         return Vec::new();
     }
-    let ((blocks, sources, _, _, maps), _) = doc_cached_with_transform(src, dialect, transform);
+    let ((blocks, sources, _, _, maps), _) = doc_cached_for_render(src, dialect, transform, false);
     let needle = Needle::new(query, case);
     let mut out = Vec::new();
     find_in_blocks(src, &blocks, &sources, &maps, &needle, &mut out);
@@ -341,7 +341,7 @@ impl Rendered {
     fn new_impl(src: &str, dialect: Dialect, transform: Option<&InputTransform>) -> Self {
         #[cfg(feature = "mermaid")]
         let mermaid_gen = crate::mermaid::web_ready_generation();
-        let ((blocks, sources, _, _, maps), _) = doc_cached_with_transform(src, dialect, transform);
+        let ((blocks, sources, _, _, maps), _) = doc_cached_for_render(src, dialect, transform, false);
         let mut out = Vec::new();
         let mut next_source = 0usize;
         each_text(&blocks, &sources, &mut next_source, &maps, &mut |text, map, is_mermaid| {

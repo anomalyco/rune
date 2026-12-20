@@ -1,5 +1,6 @@
 //! The same row, including its memo key and selection wiring, in either a whole table or a window.
 use super::*;
+use crate::markdown::render::fmt_prefixed_usize;
 
 #[derive(Clone, Copy)]
 pub(super) struct Rows<'a> {
@@ -164,22 +165,6 @@ impl Renderer<'_> {
             },
         )
     }
-}
-
-#[inline]
-pub(super) fn fmt_prefixed_usize(buf: &mut [u8; 24], prefix: u8, mut n: usize) -> &str {
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    i -= 1;
-    buf[i] = prefix;
-    std::str::from_utf8(&buf[i..]).expect("ASCII row key")
 }
 
 impl Renderer<'_> {

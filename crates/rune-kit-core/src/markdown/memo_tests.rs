@@ -195,3 +195,176 @@ fn settled_code_and_diff_card_digests_match_pre_block_digest() {
         assert_eq!(r.settled_diff_card_digest(diff, Some(diff_pre.digest), true, diff_map), None);
     });
 }
+
+#[test]
+fn root_cached_static_skips_inner_memo_matches_uncached_and_keeps_windowed_and_stable() {
+    type ElemSnap = (String, Option<String>, &'static str, Option<String>, [u32; 4], [u32; 4], [u32; 4]);
+
+    fn snapshot<S: 'static>(rt: &rune::Runtime<S>) -> Vec<ElemSnap> {
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .map(|e| {
+                (
+                    e.path,
+                    e.key,
+                    e.role,
+                    e.text,
+                    e.rect.map(f32::to_bits),
+                    e.inset.map(f32::to_bits),
+                    e.margin.map(f32::to_bits),
+                )
+            })
+            .collect()
+    }
+
+    std::thread::spawn(|| {
+        let mut src = String::from("# Heading\n\n> Quoted line\n>\n> - [x] Done task\n> - [ ] Open task\n\n");
+        src.push_str("```rust\nfn alpha() -> i32 { 1 }\n```\n\n");
+        src.push_str("```diff\n-old\n+new\n```\n\n");
+        src.push_str("| Col A | Col B |\n|---|---|\n| one | two |\n| three | four |\n\n");
+        src.push_str("> \u{0645}\u{0631}\u{062d}\u{0628}\u{0627} \u{0628}\u{0627}\u{0644}\u{0639}\u{0627}\u{0644}\u{0645}\n\n");
+        for i in 0..70 {
+            src.push_str(&format!("Paragraph number {i} with **emphasis** and `code_{i}`.\n\n"));
+        }
+
+        let style = MarkdownStyle::neutral(true).text_width(600.0);
+        let dialect = Dialect::default();
+
+        // 1. Root-cached static doc skips inner memos and defers `PreBlock` metadata.
+        let src_cached = src.clone();
+        let style_cached = style.clone();
+        super::super::RENDERS.with(|n| n.set(0));
+        reset_block_builds();
+        render::reset_memo_lookups();
+        let mut cached_rt = rune::Runtime::new(
+            0u32,
+            move |tick: &u32, _: &mut rune::Cx<u32>| {
+                let _ = tick;
+                col().w(600.0).child(Markdown::new(src_cached.as_str()).render(&style_cached).key("md"))
+            },
+            (640.0, 4000.0),
+            rune::Env::new(true, 1.0),
+        );
+        cached_rt.frame(0.0);
+        assert_eq!(super::super::RENDERS.with(std::cell::Cell::get), 1);
+        assert_eq!(block_builds(), 0, "root-cached static doc must skip inner memo::cached builds");
+        assert_eq!(render::memo_lookups(), 0, "root-cached static doc must skip inner memo lookups");
+        cache::CACHE.with_borrow(|c| {
+            let entry = c.peek(&src, dialect).expect("static doc cached");
+            assert!(entry.meta.is_empty(), "static root-cached doc must defer PreBlock metadata");
+            assert_eq!(entry.meta_bytes, 0);
+        });
+        assert!(cached_rt.elements().iter().any(|e| e.key.as_deref() == Some("b70")));
+        let cached_snap = snapshot(&cached_rt);
+
+        // Unchanged rebuild hits the outer root memo without re-rendering.
+        cached_rt.update(|tick, _| *tick += 1);
+        cached_rt.frame(1.0 / 60.0);
+        assert_eq!(
+            super::super::RENDERS.with(std::cell::Cell::get),
+            1,
+            "unchanged static rebuild must hit root memo",
+        );
+
+        // 2. Same doc rendered uncached (no-op `quote_frame` disables `base_can_cache`, keeping
+        // `allow_inner_memo = true` and `need_meta = true`) yields an identical element tree.
+        let src_uncached = src.clone();
+        let style_uncached = style.clone();
+        reset_block_builds();
+        render::reset_memo_lookups();
+        let mut uncached_rt = rune::Runtime::new(
+            (),
+            move |_: &(), _: &mut rune::Cx<()>| {
+                col().w(600.0).child(
+                    Markdown::new(src_uncached.as_str()).quote_frame(|q, _| q).render(&style_uncached).key("md"),
+                )
+            },
+            (640.0, 4000.0),
+            rune::Env::new(true, 1.0),
+        );
+        uncached_rt.frame(0.0);
+        assert!(block_builds() > 0 && render::memo_lookups() > 0);
+        assert_eq!(cached_snap, snapshot(&uncached_rt));
+
+        // 3. Direct renderer parity for keys (`b0..b75`), `next_source`, `next_diff`, `next_task`.
+        let ((blocks, sources, tasks, _, maps), meta) = cache::doc_cached_with_meta(&src, dialect);
+        let md = Markdown::new(src.as_str());
+        let mut r_off = render::test_renderer(&md, &style, Rc::clone(&sources), Rc::clone(&tasks));
+        r_off.allow_inner_memo = false;
+        let r_on = render::test_renderer(&md, &style, sources, tasks);
+        let dirs_off = bidi::Dirs::new(&blocks);
+        let dirs_on = bidi::Dirs::default();
+        let el_off = with_renderer(&r_off, || r_off.blocks_with_dirs(&blocks, None, &maps, &[], true, &dirs_off));
+        let el_on = with_renderer(&r_on, || r_on.blocks_with_dirs(&blocks, Some(&meta), &maps, &[], true, &dirs_on));
+        assert_eq!(el_off.children.len(), blocks.len());
+        assert_eq!(el_on.children.len(), blocks.len());
+        assert_eq!(r_off.next_source.get(), r_on.next_source.get());
+        assert_eq!(r_off.next_diff.get(), r_on.next_diff.get());
+        assert_eq!(r_off.next_task.get(), r_on.next_task.get());
+        for i in 0..blocks.len() {
+            let want = format!("b{i}");
+            assert_eq!(el_off.children[i].key_ref(), Some(want.as_str()));
+            assert_eq!(el_on.children[i].key_ref(), Some(want.as_str()));
+        }
+
+        // 4. `windowed`, `stable_block_paths`, and `streaming` keep `allow_inner_memo = true`.
+        let src_win = src.clone();
+        let style_win = style.clone();
+        reset_block_builds();
+        let mut win_rt = rune::Runtime::new(
+            (),
+            move |_: &(), _: &mut rune::Cx<()>| {
+                col()
+                    .key("vp")
+                    .size(600.0, 240.0)
+                    .scroll(rune::ScrollSpec { stick_bottom: false })
+                    .child(Markdown::new(src_win.as_str()).windowed(true).render(&style_win).key("md"))
+            },
+            (640.0, 280.0),
+            rune::Env::new(true, 1.0),
+        );
+        win_rt.frame(0.0);
+        for _ in 0..8 {
+            if !win_rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert!(block_builds() > 0, "windowed static markdown must keep inner per-block memos");
+
+        let src_stable = src.clone();
+        let style_stable = style.clone();
+        reset_block_builds();
+        render::reset_memo_lookups();
+        let mut stable_rt = rune::Runtime::new(
+            (),
+            move |_: &(), _: &mut rune::Cx<()>| {
+                col().w(600.0).child(
+                    Markdown::new(src_stable.as_str()).stable_block_paths(true).render(&style_stable).key("md"),
+                )
+            },
+            (640.0, 4000.0),
+            rune::Env::new(true, 1.0),
+        );
+        stable_rt.frame(0.0);
+        assert!(block_builds() > 0 && render::memo_lookups() > 0, "stable_block_paths must keep inner memos");
+
+        let mut stream_rt = rune::Runtime::new(
+            format!("{src}tail "),
+            move |s: &String, _: &mut rune::Cx<String>| {
+                col().w(600.0).child(Markdown::new(s.as_str()).streaming(true).render(&style).key("md"))
+            },
+            (640.0, 4000.0),
+            rune::Env::new(true, 1.0),
+        );
+        stream_rt.frame(0.0);
+        reset_block_builds();
+        render::reset_memo_lookups();
+        stream_rt.update(|s, _| s.push_str("token"));
+        stream_rt.frame(1.0 / 60.0);
+        assert_eq!(block_builds(), 0, "streaming tail append must reuse settled inner memos");
+        assert!(render::memo_lookups() > 0, "streaming tail append must query settled inner memos");
+    })
+    .join()
+    .unwrap();
+}
