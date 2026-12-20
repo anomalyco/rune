@@ -45,6 +45,7 @@ pub enum RetainedObject {
     Buffer { raw: vk::Buffer, allocation: Option<VulkanAllocation> },
     Image { raw: vk::Image, allocation: Option<VulkanAllocation> },
     ImageView(vk::ImageView),
+    Framebuffer(vk::Framebuffer),
     Sampler(vk::Sampler),
     DescriptorSet { pool_id: u64, set: vk::DescriptorSet },
     Pipeline(vk::Pipeline),
@@ -583,6 +584,10 @@ pub(crate) fn release_retained_one(shared: &VulkanDeviceShared, item: RetainedOb
         RetainedObject::ImageView(view) => {
             // SAFETY: submission using `view` has completed.
             unsafe { shared.raw.destroy_image_view(view) };
+        }
+        RetainedObject::Framebuffer(fb) => {
+            // SAFETY: submission using `fb` has completed (or device is lost).
+            unsafe { shared.raw.destroy_framebuffer(fb) };
         }
         RetainedObject::Sampler(sampler) => {
             // SAFETY: submission using `sampler` has completed.

@@ -7,6 +7,7 @@ use rune_core::FxHashMap;
 
 use crate::vulkan::buffer::{UploadSlab, VulkanBuffer};
 use crate::vulkan::descriptors::{VulkanBindGroup, VulkanTextureView};
+use crate::vulkan::device::framebuffer_cache::VulkanFramebuffer;
 use crate::vulkan::device::{ImageAccessState, VulkanTexture};
 use crate::vulkan::lock_unpoison;
 use crate::vulkan::pipeline::{ColorAttachmentKey, VulkanComputePipeline, VulkanRenderPipeline};
@@ -90,6 +91,8 @@ pub(crate) type PostPassTransition = (VulkanTexture, u32, u32, u32, u32);
 pub(crate) struct EncoderUses {
     pub(crate) buffers: Vec<VulkanBuffer>,
     pub(crate) textures: Vec<VulkanTexture>,
+    // Declared and cleared before `views` so framebuffers drop before their attachment views.
+    pub(crate) framebuffers: Vec<VulkanFramebuffer>,
     pub(crate) views: Vec<VulkanTextureView>,
     pub(crate) bind_groups: Vec<VulkanBindGroup>,
     pub(crate) render_pipelines: Vec<VulkanRenderPipeline>,
@@ -125,6 +128,9 @@ impl EncoderUses {
         for t in &self.textures {
             t.inner.mark_used(serial);
         }
+        for fb in &self.framebuffers {
+            fb.mark_used(serial);
+        }
         for v in &self.views {
             v.inner.mark_used(serial);
         }
@@ -148,6 +154,7 @@ impl EncoderUses {
         let Self {
             buffers,
             textures,
+            framebuffers,
             views,
             bind_groups,
             render_pipelines,
@@ -163,6 +170,7 @@ impl EncoderUses {
         } = self;
         clear_and_cap_vec(buffers);
         clear_and_cap_vec(textures);
+        clear_and_cap_vec(framebuffers);
         clear_and_cap_vec(views);
         clear_and_cap_vec(bind_groups);
         clear_and_cap_vec(render_pipelines);
@@ -181,6 +189,7 @@ impl EncoderUses {
     pub(crate) fn is_empty(&self) -> bool {
         self.buffers.is_empty()
             && self.textures.is_empty()
+            && self.framebuffers.is_empty()
             && self.views.is_empty()
             && self.bind_groups.is_empty()
             && self.render_pipelines.is_empty()

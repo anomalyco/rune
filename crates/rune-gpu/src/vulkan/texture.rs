@@ -659,6 +659,7 @@ impl VulkanTexture {
             inner: Arc::new(VulkanTextureViewInner {
                 shared: Arc::clone(&self.inner.shared),
                 raw,
+                view_id: VulkanTextureViewInner::next_view_id(),
                 texture: Some(Arc::clone(&self.inner)),
                 format,
                 usage: view_usage,
