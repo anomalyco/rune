@@ -14,9 +14,9 @@ use super::super::{Layers, LayersFxSlotExt as _, MAX_RETAINED_TARGETS, Target, s
 use super::resize::{layer_can_inline_on_resize, layer_is_plain_tileable};
 use super::{
     ActiveTile, ActiveTiledLayer, MAX_VISIBLE_TILES_PER_LAYER, ResidentTileEntry, RetainedTile,
-    RetainedTileInfo, TileAdmission, TileGrid, TileKey, TilePlacement, TiledCandidate,
-    TiledFramePlan, evaluate_tile_admission, pack_tile_coord, push_run_index, target_is_reusable,
-    visit_dirty_tile_instances,
+    TileAdmission, TileAdmissionQuery, TileGrid, TileKey, TilePlacement, TiledCandidate,
+    TiledFramePlan, evaluate_tile_admission_slots, pack_tile_coord, push_run_index,
+    retained_has_node, target_is_reusable, visit_dirty_tile_instances,
 };
 use crate::layers::LayersPrivFxExt as _;
 use crate::layers::fx_ext::LayersFxExt as _;
@@ -302,21 +302,9 @@ impl LayersTilesGpuFxExt for crate::Renderer {
                 }
             }
         }
-        let retained_info: Vec<RetainedTileInfo> = fx.tiled
-            .retained
-            .iter()
-            .filter(|rt| rt.is_confirmed())
-            .map(|rt| RetainedTileInfo {
-                key: rt.key,
-                tile_size: rt.tile_size,
-                layer_size: rt.layer_size,
-                content_size: [
-                    rt.target.content_size[0] as u32,
-                    rt.target.content_size[1] as u32,
-                ],
-                bytes: Self::target_bytes(&rt.target),
-            })
-            .collect();
+        fx.tiled.fill_retained_info(true);
+        let retained_info = &fx.tiled.retained_info;
+        let resize = &mut fx.tiled.resize;
         for (index, l) in fx.plan.iter().enumerate() {
             if l.planned != Planned::Inline {
                 continue;
@@ -345,20 +333,14 @@ impl LayersTilesGpuFxExt for crate::Renderer {
             let rem_bytes = budget.saturating_sub(used_bytes);
             let rem_targets = MAX_RETAINED_TARGETS.saturating_sub(used_count);
             let allow_inline = has_contents && layer_can_inline_on_resize(l, &fx.plan);
-            match evaluate_tile_admission(
-                node,
-                sig,
-                &grid,
-                has_contents,
-                bpp,
-                &retained_info,
-                rem_bytes,
-                rem_targets,
-            ) {
+            let query = TileAdmissionQuery {
+                node, sig, grid: &grid, has_contents, bpp, remaining_bytes: rem_bytes, remaining_targets: rem_targets,
+            };
+            match evaluate_tile_admission_slots(&query, retained_info) {
                 TileAdmission::Admit { .. }
-                    if fx.tiled.resize.should_inline(node, grid.layer_size, allow_inline) =>
+                    if resize.should_inline(node, grid.layer_size, allow_inline) =>
                 {
-                    if retained_info.iter().any(|r| r.key.node == node) {
+                    if retained_has_node(retained_info, node) {
                         out.rejected_nodes.push(node);
                     }
                 }
@@ -447,6 +429,7 @@ impl LayersTilesGpuFxExt for crate::Renderer {
                 mono_active_count += 1;
             }
         }
+        let retained_indexed = !tiled_plan.accepted.is_empty() && fx.tiled.prepare_retained_lookup();
         struct StagedTiled {
             cand: TiledCandidate,
             tiles: Vec<ActiveTile>,
@@ -477,15 +460,9 @@ impl LayersTilesGpuFxExt for crate::Renderer {
                     row: tp.row,
                 };
                 let want = [tp.rect[2], tp.rect[3]];
-                let hit = self.layers.fx.layers_ref().unwrap().tiled.retained.iter().position(|rt| {
-                    rt.is_confirmed()
-                        && rt.key == key
-                        && rt.tile_size == cand.grid.tile_size
-                        && rt.layer_size == cand.grid.layer_size
-                        && rt.target.content_size == want
-                });
-                if let Some(pos) = hit {
-                    let mut t = self.layers.fx.layers_mut().unwrap().tiled.retained.swap_remove(pos).target;
+                if let Some(mut t) = self.layers.fx.layers_mut().unwrap().tiled.take_retained_tile(
+                    retained_indexed, key, cand.grid.tile_size, cand.grid.layer_size, want,
+                ) {
                     self.rebind_if_stale(device, &mut t);
                     t.cache = Some((cand.node, cand.sig));
                     t.last_used = stamp;
