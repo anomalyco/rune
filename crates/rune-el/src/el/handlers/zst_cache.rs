@@ -1,9 +1,8 @@
 //! Bounded, 100%-safe thread-local cache for stateless (zero-sized, non-drop) handler closures.
 //!
 //! Repeatedly constructing elements with non-capturing closures such as
-//! `.on_press(|_: &mut S| ...)`, `.on_edit(|s: &mut S| &mut s.draft)`, `.on_submit(...)`, or
-//! erased handle constructors (`TxHandler`, `EditLens`, `SecretEditLens`, `BoolHandler`,
-//! `KeyHandler`, `DragHandler`, `LayoutHandler`, `PointerHandler`, `WheelHandler`) otherwise
+//! `.on_press(|_: &mut S| ...)`, `.on_hover(...)`, `.on_key(...)`, `.on_edit(|s: &mut S| &mut s.draft)`,
+//! `.on_submit(...)`, modal/scroll/canvas setters, or erased handle constructors otherwise
 //! allocates a fresh `Rc<dyn Fn(...)>` control block every build even though the closure carries
 //! zero runtime state. Caching those `Rc`s by `(Marker, S, F)` eliminates the repeated heap
 //! allocation and makes `Rc::ptr_eq` hold across identical builds while keeping every distinct
@@ -27,8 +26,19 @@ use rune_core::fx::{FxBuildHasher, FxHashMap};
 use rune_core::tls::LocalKey;
 
 use crate::edit::TextEdit;
-use crate::el::{DragFn, EditFn, InputKeyFn, LayoutTxFn, PointerFn, PressFn, Tx, WindowFocusFn};
-use crate::input::canvas_input::WheelFn;
+use crate::el::{
+    A11yActionFn, AnyPressFn, AtBottomFn, BackGestureFn, DragEndFn, DragFn, EditFn,
+    FieldMenuBuildFn, FieldMenuPickFn, HoverOffsetHandlerFn, InputCopyFn, InputKeyFn, InputPasteFn,
+    InputPressFn, LanguagesFn, LayoutTxFn, LinkHandlerFn, LinkHoverHandlerFn,
+    LinkSecondaryHandlerFn, MagicTapFn, PillPressFn, PointerEvent, PointerFn, PointerMotionFn,
+    PointerPress, PressFn, ScrollSnapFn, SelectionChangeFn, SetValueFn, StepFn, Tx,
+    VisibleRowsDetailFn, VisibleRowsFn, WindowFocusFn,
+};
+use crate::input::canvas_input::{
+    ButtonFn, GestureArenaFn, GestureArenaSetupFn, MagnifyFn, RotateFn, SmartMagnifyFn, TouchFn,
+    WheelFn,
+};
+use crate::input::physical_input::Handler as PhysicalInputFn;
 use crate::states::{downcast, edit_fn};
 
 /// Inline MRU slots checked by [`TypeId`] equality before consulting the overflow map.
@@ -56,8 +66,17 @@ pub(crate) struct HandleNew;
 /// Constructor marker for erased handle `any` constructors (paired with the concrete handle type).
 pub(crate) struct HandleAny;
 
+/// Constructor marker for erased handle `try_new` constructors (paired with the handle type).
+pub(crate) struct HandleTryNew;
+
 /// Constructor marker for erased handle `from_erased` constructors (paired with the handle type).
 pub(crate) struct HandleFromErased;
+
+/// Wrapper marker for [`El::on_action_id`](crate::El::on_action_id).
+pub(crate) struct OnActionId;
+
+/// Wrapper marker for [`El::on_action_any`](crate::El::on_action_any).
+pub(crate) struct OnActionAny;
 
 /// Wrapper marker for [`EditLens::new`](super::EditLens::new).
 pub(crate) struct EditNew;
@@ -98,6 +117,31 @@ struct OnDrawnLayout;
 struct ChainOnDrawnLayoutTx;
 struct OnVisible;
 struct OnVisibleAny;
+struct OnPointerMove;
+struct OnPointerMoveLocal;
+struct OnPointerMoveAny;
+struct OnHover;
+struct OnHoverChange;
+struct OnHoverChangeAny;
+struct OnPressingChange;
+struct OnPressingChangeAny;
+struct ModalDismiss;
+struct ModalDismissTx;
+struct OnEscape;
+struct ChainOnEscape;
+struct KeyLayer;
+struct KeyLayerUp;
+struct OnAtBottom;
+struct OnGrowthSettled;
+struct OnFarFromBottom;
+struct OnScrollTailGap;
+struct OnNearTop;
+struct OnSmartMagnify;
+struct OnGestureArena;
+struct OnGestureArenaAny;
+struct OnKeyUp;
+struct CanvasGestureSetup;
+struct HandlerGestureSetup;
 
 /// Two-tier MRU + bounded overflow map whose key sets stay strictly disjoint.
 struct ZstCache<V> {
@@ -182,16 +226,97 @@ impl<V: Clone> ZstCache<V> {
     }
 }
 
-rune_core::tls::thread_local! {
-    static PRESS_CACHE: RefCell<ZstCache<PressFn>> = const { RefCell::new(ZstCache::new()) };
-    static LAYOUT_TX_CACHE: RefCell<ZstCache<LayoutTxFn>> = const { RefCell::new(ZstCache::new()) };
-    static EDIT_CACHE: RefCell<ZstCache<EditFn>> = const { RefCell::new(ZstCache::new()) };
-    static INPUT_KEY_CACHE: RefCell<ZstCache<InputKeyFn>> = const { RefCell::new(ZstCache::new()) };
-    static WINDOW_FOCUS_CACHE: RefCell<ZstCache<WindowFocusFn>> = const { RefCell::new(ZstCache::new()) };
-    static DRAG_CACHE: RefCell<ZstCache<DragFn>> = const { RefCell::new(ZstCache::new()) };
-    static POINTER_CACHE: RefCell<ZstCache<PointerFn>> = const { RefCell::new(ZstCache::new()) };
-    static WHEEL_CACHE: RefCell<ZstCache<WheelFn>> = const { RefCell::new(ZstCache::new()) };
-    static REST_HOOK_REGISTERED: Cell<bool> = const { Cell::new(false) };
+/// Maps a cached erased handler `Rc` type to its bounded thread-local cache.
+pub(crate) trait CachedHandler: Clone + 'static {
+    fn get_or_init<Tag: 'static, S: 'static, F: 'static>(
+        f: F,
+        init: impl FnOnce(F) -> Self,
+    ) -> Self;
+
+    #[cfg(test)]
+    fn cache_stats() -> (usize, usize);
+}
+
+macro_rules! define_cached_handlers {
+    ($($Slot:ident : $Ty:ty),* $(,)?) => {
+        rune_core::tls::thread_local! {
+            $(static $Slot: RefCell<ZstCache<$Ty>> = const { RefCell::new(ZstCache::new()) };)*
+            static REST_HOOK_REGISTERED: Cell<bool> = const { Cell::new(false) };
+        }
+
+        /// Drains all thread-local ZST handler caches and frees overflow map capacity back to `0 B`.
+        pub(crate) fn clear_caches() {
+            $(clear_slot(&$Slot);)*
+        }
+
+        #[cfg(test)]
+        pub(super) fn all_slot_stats() -> Vec<(usize, usize)> {
+            vec![$(slot_stats(&$Slot)),*]
+        }
+
+        $(
+            impl CachedHandler for $Ty {
+                #[inline]
+                fn get_or_init<Tag: 'static, S: 'static, F: 'static>(
+                    f: F,
+                    init: impl FnOnce(F) -> Self,
+                ) -> Self {
+                    cached_in::<Tag, S, F, Self>(&$Slot, f, init)
+                }
+
+                #[cfg(test)]
+                fn cache_stats() -> (usize, usize) {
+                    slot_stats(&$Slot)
+                }
+            }
+        )*
+    };
+}
+
+// Each entry must be a distinct underlying Rust `Rc<dyn Fn(...)>` type (identical aliases such as
+// `ActionFn` = `MagicTapFn`, `StepLimitFn` = `WindowFocusFn`, and `LinkFocusHandlerFn` =
+// `LinkHoverHandlerFn` share one slot and stay disjoint via their `Tag`).
+define_cached_handlers! {
+    PRESS_CACHE: PressFn,
+    LAYOUT_TX_CACHE: LayoutTxFn,
+    EDIT_CACHE: EditFn,
+    INPUT_KEY_CACHE: InputKeyFn,
+    WINDOW_FOCUS_CACHE: WindowFocusFn,
+    DRAG_CACHE: DragFn,
+    POINTER_CACHE: PointerFn,
+    WHEEL_CACHE: WheelFn,
+    STEP_CACHE: StepFn,
+    SET_VALUE_CACHE: SetValueFn,
+    MAGNIFY_CACHE: MagnifyFn,
+    A11Y_ACTION_CACHE: A11yActionFn,
+    MAGIC_TAP_CACHE: MagicTapFn,
+    BACK_GESTURE_CACHE: BackGestureFn,
+    POINTER_MOTION_CACHE: PointerMotionFn,
+    PHYSICAL_INPUT_CACHE: PhysicalInputFn,
+    VISIBLE_ROWS_CACHE: VisibleRowsFn,
+    VISIBLE_ROWS_DETAIL_CACHE: VisibleRowsDetailFn,
+    AT_BOTTOM_CACHE: AtBottomFn,
+    SCROLL_SNAP_CACHE: ScrollSnapFn,
+    SELECTION_CHANGE_CACHE: SelectionChangeFn,
+    ROTATE_CACHE: RotateFn,
+    SMART_MAGNIFY_CACHE: SmartMagnifyFn,
+    BUTTON_CACHE: ButtonFn,
+    DRAG_END_CACHE: DragEndFn,
+    ANY_PRESS_CACHE: AnyPressFn,
+    LANGUAGES_CACHE: LanguagesFn,
+    TOUCH_CACHE: TouchFn,
+    GESTURE_ARENA_CACHE: GestureArenaFn,
+    GESTURE_ARENA_SETUP_CACHE: GestureArenaSetupFn,
+    INPUT_PASTE_CACHE: InputPasteFn,
+    INPUT_COPY_CACHE: InputCopyFn,
+    INPUT_PRESS_CACHE: InputPressFn,
+    LINK_CACHE: LinkHandlerFn,
+    LINK_SECONDARY_CACHE: LinkSecondaryHandlerFn,
+    LINK_HOVER_CACHE: LinkHoverHandlerFn,
+    HOVER_OFFSET_CACHE: HoverOffsetHandlerFn,
+    PILL_PRESS_CACHE: PillPressFn,
+    FIELD_MENU_BUILD_CACHE: FieldMenuBuildFn,
+    FIELD_MENU_PICK_CACHE: FieldMenuPickFn,
 }
 
 #[inline(never)]
@@ -249,18 +374,6 @@ fn clear_slot<V: Clone + 'static>(slot: &'static LocalKey<RefCell<ZstCache<V>>>)
     drop(drained);
 }
 
-/// Drains all thread-local ZST handler caches and frees overflow map capacity back to `0 B`.
-pub(crate) fn clear_caches() {
-    clear_slot(&PRESS_CACHE);
-    clear_slot(&LAYOUT_TX_CACHE);
-    clear_slot(&EDIT_CACHE);
-    clear_slot(&INPUT_KEY_CACHE);
-    clear_slot(&WINDOW_FOCUS_CACHE);
-    clear_slot(&DRAG_CACHE);
-    clear_slot(&POINTER_CACHE);
-    clear_slot(&WHEEL_CACHE);
-}
-
 #[inline]
 fn cached_in<Tag: 'static, S: 'static, F: 'static, V: Clone + 'static>(
     slot: &'static LocalKey<RefCell<ZstCache<V>>>,
@@ -278,49 +391,6 @@ fn cached_in<Tag: 'static, S: 'static, F: 'static, V: Clone + 'static>(
     } else {
         init(f)
     }
-}
-
-/// Maps a cached erased handler `Rc` type to its bounded thread-local cache.
-pub(crate) trait CachedHandler: Clone + 'static {
-    fn get_or_init<Tag: 'static, S: 'static, F: 'static>(
-        f: F,
-        init: impl FnOnce(F) -> Self,
-    ) -> Self;
-
-    #[cfg(test)]
-    fn cache_stats() -> (usize, usize);
-}
-
-macro_rules! impl_cached_handler {
-    ($($Ty:ty => $Slot:ident),* $(,)?) => {
-        $(
-            impl CachedHandler for $Ty {
-                #[inline]
-                fn get_or_init<Tag: 'static, S: 'static, F: 'static>(
-                    f: F,
-                    init: impl FnOnce(F) -> Self,
-                ) -> Self {
-                    cached_in::<Tag, S, F, Self>(&$Slot, f, init)
-                }
-
-                #[cfg(test)]
-                fn cache_stats() -> (usize, usize) {
-                    slot_stats(&$Slot)
-                }
-            }
-        )*
-    };
-}
-
-impl_cached_handler! {
-    PressFn => PRESS_CACHE,
-    LayoutTxFn => LAYOUT_TX_CACHE,
-    EditFn => EDIT_CACHE,
-    InputKeyFn => INPUT_KEY_CACHE,
-    WindowFocusFn => WINDOW_FOCUS_CACHE,
-    DragFn => DRAG_CACHE,
-    PointerFn => POINTER_CACHE,
-    WheelFn => WHEEL_CACHE,
 }
 
 /// Returns a cached [`PressFn`] when `F` is a zero-sized, non-drop type keyed by `(Tag, S, F)`,
@@ -507,27 +577,185 @@ pub(crate) fn cached_chain_drawn_layout_tx<
     cached_layout_state_tx::<ChainOnDrawnLayoutTx, S, F>(f)
 }
 
-/// Builds (and caches when stateless) the [`WindowFocusFn`] for
-/// [`El::on_visible`](crate::El::on_visible).
 #[inline]
-pub(crate) fn cached_on_visible<S: 'static, F: Fn(&mut S, bool, &mut Tx) + 'static>(
+fn cached_press_state<Tag: 'static, S: 'static, F: Fn(&mut S) + 'static>(f: F) -> PressFn {
+    cached_press::<Tag, S, F>(f, |f| -> PressFn { Rc::new(move |s, _| f(downcast::<S>(s))) })
+}
+
+#[inline]
+fn cached_bool_state<Tag: 'static, S: 'static, F: Fn(&mut S, bool, &mut Tx) + 'static>(
     f: F,
 ) -> WindowFocusFn {
-    cached_in::<OnVisible, S, F, WindowFocusFn>(&WINDOW_FOCUS_CACHE, f, |f| -> WindowFocusFn {
+    cached_in::<Tag, S, F, WindowFocusFn>(&WINDOW_FOCUS_CACHE, f, |f| -> WindowFocusFn {
         Rc::new(move |s, on, tx| f(downcast::<S>(s), on, tx))
     })
 }
 
-/// Builds (and caches when stateless) the [`WindowFocusFn`] for
-/// [`El::on_visible_any`](crate::El::on_visible_any).
 #[inline]
-pub(crate) fn cached_on_visible_any<F: Fn(bool, &mut Tx) + 'static>(f: F) -> WindowFocusFn {
-    cached_in::<OnVisibleAny, (), F, WindowFocusFn>(
-        &WINDOW_FOCUS_CACHE,
-        f,
-        |f| -> WindowFocusFn { Rc::new(move |_, on, tx| f(on, tx)) },
+fn cached_bool_any<Tag: 'static, F: Fn(bool, &mut Tx) + 'static>(f: F) -> WindowFocusFn {
+    cached_in::<Tag, (), F, WindowFocusFn>(&WINDOW_FOCUS_CACHE, f, |f| -> WindowFocusFn {
+        Rc::new(move |_, on, tx| f(on, tx))
+    })
+}
+
+#[inline]
+fn cached_key_state<
+    Tag: 'static,
+    S: 'static,
+    F: Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static,
+>(
+    f: F,
+) -> InputKeyFn {
+    cached_in::<Tag, S, F, InputKeyFn>(&INPUT_KEY_CACHE, f, |f| -> InputKeyFn {
+        Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx))
+    })
+}
+
+#[inline]
+fn cached_at_bottom_state<Tag: 'static, S: 'static, F: Fn(&mut S, bool) -> bool + 'static>(
+    f: F,
+) -> AtBottomFn {
+    cached_in::<Tag, S, F, AtBottomFn>(&AT_BOTTOM_CACHE, f, |f| -> AtBottomFn {
+        Rc::new(move |s, v| f(downcast::<S>(s), v))
+    })
+}
+
+#[inline]
+fn cached_gesture_setup<Tag: 'static, F: Fn(&mut crate::GestureArena) + 'static>(
+    setup: F,
+) -> GestureArenaSetupFn {
+    cached_in::<Tag, (), F, GestureArenaSetupFn>(
+        &GESTURE_ARENA_SETUP_CACHE,
+        setup,
+        |setup| -> GestureArenaSetupFn { Rc::new(move |arena, _, _| setup(arena)) },
     )
 }
+
+/// Builds (and caches when stateless) the [`WindowFocusFn`] for [`El::on_visible`](crate::El::on_visible).
+#[inline]
+pub(crate) fn cached_on_visible<S: 'static, F: Fn(&mut S, bool, &mut Tx) + 'static>(f: F) -> WindowFocusFn {
+    cached_bool_state::<OnVisible, S, F>(f)
+}
+
+/// Builds (and caches when stateless) the [`WindowFocusFn`] for [`El::on_visible_any`](crate::El::on_visible_any).
+#[inline]
+pub(crate) fn cached_on_visible_any<F: Fn(bool, &mut Tx) + 'static>(f: F) -> WindowFocusFn {
+    cached_bool_any::<OnVisibleAny, F>(f)
+}
+
+#[inline]
+pub(crate) fn cached_on_pointer_move<S: 'static, F: Fn(&mut S, PointerPress) + 'static>(f: F) -> PointerFn {
+    cached_in::<OnPointerMove, S, F, PointerFn>(&POINTER_CACHE, f, |f| -> PointerFn {
+        Rc::new(move |s, p, _| f(downcast::<S>(s), p.window()))
+    })
+}
+
+#[inline]
+pub(crate) fn cached_on_pointer_move_local<S: 'static, F: Fn(&mut S, PointerEvent, &mut Tx) + 'static>(f: F) -> PointerFn {
+    cached_in::<OnPointerMoveLocal, S, F, PointerFn>(&POINTER_CACHE, f, |f| -> PointerFn {
+        Rc::new(move |s, p, tx| f(downcast::<S>(s), p, tx))
+    })
+}
+
+#[inline]
+pub(crate) fn cached_on_pointer_move_any<F: Fn(PointerEvent, &mut Tx) + 'static>(f: F) -> PointerFn {
+    cached_in::<OnPointerMoveAny, (), F, PointerFn>(&POINTER_CACHE, f, |f| -> PointerFn {
+        Rc::new(move |_, p, tx| f(p, tx))
+    })
+}
+
+#[inline]
+pub(crate) fn cached_on_hover<S: 'static, F: Fn(&mut S) + 'static>(f: F) -> PressFn { cached_press_state::<OnHover, S, F>(f) }
+#[inline]
+pub(crate) fn cached_on_hover_change<S: 'static, F: Fn(&mut S, bool, &mut Tx) + 'static>(f: F) -> WindowFocusFn { cached_bool_state::<OnHoverChange, S, F>(f) }
+#[inline]
+pub(crate) fn cached_on_hover_change_any<F: Fn(bool, &mut Tx) + 'static>(f: F) -> WindowFocusFn { cached_bool_any::<OnHoverChangeAny, F>(f) }
+#[inline]
+pub(crate) fn cached_on_pressing_change<S: 'static, F: Fn(&mut S, bool, &mut Tx) + 'static>(f: F) -> WindowFocusFn { cached_bool_state::<OnPressingChange, S, F>(f) }
+#[inline]
+pub(crate) fn cached_on_pressing_change_any<F: Fn(bool, &mut Tx) + 'static>(f: F) -> WindowFocusFn { cached_bool_any::<OnPressingChangeAny, F>(f) }
+
+#[inline]
+pub(crate) fn cached_modal<S: 'static, F: Fn(&mut S) + 'static>(f: F) -> PressFn { cached_press_state::<ModalDismiss, S, F>(f) }
+#[inline]
+pub(crate) fn cached_modal_tx<S: 'static, F: Fn(&mut S, &mut Tx) + 'static>(f: F) -> PressFn { cached_press_tx::<ModalDismissTx, S, F>(f) }
+#[inline]
+pub(crate) fn cached_on_escape<S: 'static, F: Fn(&mut S, &mut Tx) + 'static>(f: F) -> PressFn { cached_press_tx::<OnEscape, S, F>(f) }
+#[inline]
+pub(crate) fn cached_chain_on_escape<S: 'static, F: Fn(&mut S, &mut Tx) + 'static>(f: F) -> PressFn { cached_press_tx::<ChainOnEscape, S, F>(f) }
+#[inline]
+pub(crate) fn cached_key_layer<S: 'static, F: Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static>(f: F) -> InputKeyFn { cached_key_state::<KeyLayer, S, F>(f) }
+#[inline]
+pub(crate) fn cached_key_layer_up<S: 'static, F: Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static>(f: F) -> InputKeyFn { cached_key_state::<KeyLayerUp, S, F>(f) }
+
+#[inline]
+pub(crate) fn cached_on_at_bottom<S: 'static, F: Fn(&mut S, bool) -> bool + 'static>(f: F) -> AtBottomFn { cached_at_bottom_state::<OnAtBottom, S, F>(f) }
+#[inline]
+pub(crate) fn cached_on_growth_settled<S: 'static, F: Fn(&mut S, &mut Tx) + 'static>(f: F) -> PressFn { cached_press_tx::<OnGrowthSettled, S, F>(f) }
+#[inline]
+pub(crate) fn cached_on_far_from_bottom<S: 'static, F: Fn(&mut S, bool) -> bool + 'static>(f: F) -> AtBottomFn { cached_at_bottom_state::<OnFarFromBottom, S, F>(f) }
+#[inline]
+pub(crate) fn cached_on_scroll_tail_gap<S: 'static, F: Fn(&mut S, bool) -> bool + 'static>(f: F) -> AtBottomFn { cached_at_bottom_state::<OnScrollTailGap, S, F>(f) }
+#[inline]
+pub(crate) fn cached_on_near_top<S: 'static, F: Fn(&mut S, bool) -> bool + 'static>(f: F) -> AtBottomFn { cached_at_bottom_state::<OnNearTop, S, F>(f) }
+
+#[inline]
+pub(crate) fn cached_canvas_state<Tag, S, E, F>(f: F) -> Rc<dyn Fn(crate::states::States<'_>, E, &mut Tx) -> bool>
+where
+    Tag: 'static,
+    S: 'static,
+    E: 'static,
+    F: Fn(&mut S, E, &mut Tx) -> bool + 'static,
+    Rc<dyn Fn(crate::states::States<'_>, E, &mut Tx) -> bool>: CachedHandler,
+{
+    <Rc<dyn Fn(crate::states::States<'_>, E, &mut Tx) -> bool> as CachedHandler>::get_or_init::<Tag, S, F>(
+        f,
+        |f| -> Rc<dyn Fn(crate::states::States<'_>, E, &mut Tx) -> bool> {
+            Rc::new(move |s, e, tx| f(downcast::<S>(s), e, tx))
+        },
+    )
+}
+
+#[inline]
+pub(crate) fn cached_canvas_any<Tag, E, F>(f: F) -> Rc<dyn Fn(crate::states::States<'_>, E, &mut Tx) -> bool>
+where
+    Tag: 'static,
+    E: 'static,
+    F: Fn(E, &mut Tx) -> bool + 'static,
+    Rc<dyn Fn(crate::states::States<'_>, E, &mut Tx) -> bool>: CachedHandler,
+{
+    <Rc<dyn Fn(crate::states::States<'_>, E, &mut Tx) -> bool> as CachedHandler>::get_or_init::<Tag, (), F>(
+        f,
+        |f| -> Rc<dyn Fn(crate::states::States<'_>, E, &mut Tx) -> bool> {
+            Rc::new(move |_, e, tx| f(e, tx))
+        },
+    )
+}
+
+#[inline]
+pub(crate) fn cached_canvas_gesture_setup<F: Fn(&mut crate::GestureArena) + 'static>(setup: F) -> GestureArenaSetupFn { cached_gesture_setup::<CanvasGestureSetup, F>(setup) }
+#[inline]
+pub(crate) fn cached_handler_gesture_setup<F: Fn(&mut crate::GestureArena) + 'static>(setup: F) -> GestureArenaSetupFn { cached_gesture_setup::<HandlerGestureSetup, F>(setup) }
+#[inline]
+pub(crate) fn cached_on_smart_magnify<S: 'static, F: Fn(&mut S, f32, f32, &mut Tx) -> bool + 'static>(f: F) -> SmartMagnifyFn {
+    cached_in::<OnSmartMagnify, S, F, SmartMagnifyFn>(&SMART_MAGNIFY_CACHE, f, |f| -> SmartMagnifyFn {
+        Rc::new(move |s, x, y, tx| f(downcast::<S>(s), x, y, tx))
+    })
+}
+#[inline]
+pub(crate) fn cached_on_gesture_arena<S: 'static, F: Fn(&mut S, crate::ArenaOutput, &mut Tx) + 'static>(f: F) -> GestureArenaFn {
+    cached_in::<OnGestureArena, S, F, GestureArenaFn>(&GESTURE_ARENA_CACHE, f, |f| -> GestureArenaFn {
+        Rc::new(move |s, out, tx| f(downcast::<S>(s), out, tx))
+    })
+}
+#[inline]
+pub(crate) fn cached_on_gesture_arena_any<F: Fn(crate::ArenaOutput, &mut Tx) + 'static>(f: F) -> GestureArenaFn {
+    cached_in::<OnGestureArenaAny, (), F, GestureArenaFn>(&GESTURE_ARENA_CACHE, f, |f| -> GestureArenaFn {
+        Rc::new(move |_, out, tx| f(out, tx))
+    })
+}
+#[inline]
+pub(crate) fn cached_on_key_up<S: 'static, F: Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static>(f: F) -> InputKeyFn { cached_key_state::<OnKeyUp, S, F>(f) }
 
 #[cfg(test)]
 fn slot_stats<V: Clone + 'static>(slot: &'static LocalKey<RefCell<ZstCache<V>>>) -> (usize, usize) {

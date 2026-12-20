@@ -203,7 +203,7 @@ impl El {
     #[track_caller]
     pub fn on_pointer_move<S: 'static>(mut self, f: impl Fn(&mut S, PointerPress) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_pointer_move = Some(Rc::new(move |s, p, _| f(downcast::<S>(s), p.window())));
+        self.handlers.on_pointer_move = Some(crate::el::handlers::zst_cache::cached_on_pointer_move::<S, _>(f));
         #[cfg(debug_assertions)]
         { self.handlers.sites.pointer_move = Some(std::panic::Location::caller()); }
         self
@@ -226,7 +226,7 @@ impl El {
     #[track_caller]
     pub fn on_pointer_move_local<S: 'static>(mut self, f: impl Fn(&mut S, PointerEvent, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_pointer_move = Some(Rc::new(move |s, p, tx| f(downcast::<S>(s), p, tx)));
+        self.handlers.on_pointer_move = Some(crate::el::handlers::zst_cache::cached_on_pointer_move_local::<S, _>(f));
         #[cfg(debug_assertions)]
         { self.handlers.sites.pointer_move = Some(std::panic::Location::caller()); }
         self
@@ -236,7 +236,7 @@ impl El {
     #[track_caller]
     pub fn on_pointer_move_any(mut self, f: impl Fn(PointerEvent, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_pointer_move = Some(Rc::new(move |_, p, tx| f(p, tx)));
+        self.handlers.on_pointer_move = Some(crate::el::handlers::zst_cache::cached_on_pointer_move_any(f));
         #[cfg(debug_assertions)]
         { self.handlers.sites.pointer_move = Some(std::panic::Location::caller()); }
         self
@@ -252,7 +252,7 @@ impl El {
     #[track_caller]
     pub fn on_hover<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_hover = Some(Rc::new(move |s, _| f(downcast::<S>(s))));
+        self.handlers.on_hover = Some(crate::el::handlers::zst_cache::cached_on_hover::<S, _>(f));
         #[cfg(debug_assertions)]
         { self.handlers.sites.hover = Some(std::panic::Location::caller()); }
         self
@@ -265,7 +265,7 @@ impl El {
     #[track_caller]
     pub fn on_hover_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_hover_change = Some(Rc::new(move |s, inside, tx| f(downcast::<S>(s), inside, tx)));
+        self.handlers.on_hover_change = Some(crate::el::handlers::zst_cache::cached_on_hover_change::<S, _>(f));
         #[cfg(debug_assertions)]
         { self.handlers.sites.hover_change = Some(std::panic::Location::caller()); }
         self
@@ -274,7 +274,7 @@ impl El {
     #[track_caller]
     pub fn on_hover_change_any(mut self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_hover_change = Some(Rc::new(move |_, inside, tx| f(inside, tx)));
+        self.handlers.on_hover_change = Some(crate::el::handlers::zst_cache::cached_on_hover_change_any(f));
         #[cfg(debug_assertions)]
         { self.handlers.sites.hover_change = Some(std::panic::Location::caller()); }
         self
@@ -289,13 +289,13 @@ impl El {
     /// press.
     pub fn on_pressing_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_pressing_change = Some(Rc::new(move |s, pressing, tx| f(downcast::<S>(s), pressing, tx)));
+        self.handlers.on_pressing_change = Some(crate::el::handlers::zst_cache::cached_on_pressing_change::<S, _>(f));
         self
     }
     /// [`El::on_pressing_change`] for a component that doesn't read the app's state.
     pub fn on_pressing_change_any(mut self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_pressing_change = Some(Rc::new(move |_, pressing, tx| f(pressing, tx)));
+        self.handlers.on_pressing_change = Some(crate::el::handlers::zst_cache::cached_on_pressing_change_any(f));
         self
     }
     /// Delay [`Self::on_hover_change`]: `true` arrives once the pointer has rested inside for

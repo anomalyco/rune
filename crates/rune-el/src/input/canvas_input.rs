@@ -32,14 +32,16 @@ macro_rules! canvas_handlers {
     (@state $(#[$meta:meta])* $name:ident -> $field:ident: $ev:ty) => {
         $(#[$meta])*
         pub fn $name<S: 'static>(mut self, f: impl Fn(&mut S, $ev, &mut Tx) -> bool + 'static) -> Self {
-            self.canvas_input().$field = Some(Rc::new(move |s, e, tx| f(state::<S>(s), e, tx)));
+            struct Tag;
+            self.canvas_input().$field = Some(crate::el::handlers::zst_cache::cached_canvas_state::<Tag, S, $ev, _>(f));
             self
         }
     };
     (@any $(#[$meta:meta])* $name:ident -> $field:ident: $ev:ty) => {
         $(#[$meta])*
         pub fn $name(mut self, f: impl Fn($ev, &mut Tx) -> bool + 'static) -> Self {
-            self.canvas_input().$field = Some(Rc::new(move |_, e, tx| f(e, tx)));
+            struct Tag;
+            self.canvas_input().$field = Some(crate::el::handlers::zst_cache::cached_canvas_any::<Tag, $ev, _>(f));
             self
         }
     };
@@ -466,15 +468,11 @@ impl CanvasInput {
     }
 }
 
-fn state<S: 'static>(s: crate::states::States<'_>) -> &mut S {
-    s.cast::<S>().expect("handler registered for a different state type than the app's")
-}
-
 impl El {
     fn canvas_input(&mut self) -> &mut CanvasInput { rune_core::render_used::mark_layer_isolation(); self.handlers.gestures.get_or_insert_with(Default::default) }
 
     fn set_gesture_arena(mut self, setup: impl Fn(&mut crate::GestureArena) + 'static, handler: GestureArenaFn) -> Self {
-        self.canvas_input().gesture_arena = Some(Box::new(GestureArenaSpec { setup: Rc::new(move |arena, _, _| setup(arena)), handler }));
+        self.canvas_input().gesture_arena = Some(Box::new(GestureArenaSpec { setup: crate::el::handlers::zst_cache::cached_canvas_gesture_setup(setup), handler }));
         self
     }
 
@@ -638,7 +636,7 @@ impl El {
     /// A two-finger double tap over this element (macOS smart magnify), with the pointer in
     /// its own layout points (as [`WheelEvent::x`] and `y`): return true to take it.
     pub fn on_smart_magnify<S: 'static>(mut self, f: impl Fn(&mut S, f32, f32, &mut Tx) -> bool + 'static) -> Self {
-        self.canvas_input().smart_magnify = Some(Rc::new(move |s, x, y, tx| f(state::<S>(s), x, y, tx)));
+        self.canvas_input().smart_magnify = Some(crate::el::handlers::zst_cache::cached_on_smart_magnify::<S, _>(f));
         self
     }
 
@@ -764,7 +762,7 @@ impl El {
         setup: impl Fn(&mut crate::GestureArena) + 'static,
         f: impl Fn(&mut S, crate::ArenaOutput, &mut Tx) + 'static,
     ) -> Self {
-        self.set_gesture_arena(setup, Rc::new(move |s, out, tx| f(state::<S>(s), out, tx)))
+        self.set_gesture_arena(setup, crate::el::handlers::zst_cache::cached_on_gesture_arena::<S, _>(f))
     }
 
     /// [`El::on_gesture_arena`] for a component that doesn't read the app's state, so it works in
@@ -774,7 +772,7 @@ impl El {
         setup: impl Fn(&mut crate::GestureArena) + 'static,
         f: impl Fn(crate::ArenaOutput, &mut Tx) + 'static,
     ) -> Self {
-        self.set_gesture_arena(setup, Rc::new(move |_, out, tx| f(out, tx)))
+        self.set_gesture_arena(setup, crate::el::handlers::zst_cache::cached_on_gesture_arena_any(f))
     }
 
     /// Key releases. A release goes to the focused element's handler, then each ancestor's up
@@ -783,7 +781,7 @@ impl El {
     /// logical, as `on_key` sees it: Space is `Key::Text(" ")`. A canvas that pans while Space
     /// is held starts on Space's press in `on_key` and stops here.
     pub fn on_key_up<S: 'static>(mut self, f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static) -> Self {
-        rune_core::render_used::mark_layer_isolation(); self.cold_mut().focus.key_up = Some(Rc::new(move |s, e, tx| f(state::<S>(s), e, tx)));
+        rune_core::render_used::mark_layer_isolation(); self.cold_mut().focus.key_up = Some(crate::el::handlers::zst_cache::cached_on_key_up::<S, _>(f));
         self
     }
 }

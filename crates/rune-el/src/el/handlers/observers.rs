@@ -21,10 +21,10 @@ use crate::{
     ArenaOutput, DragOutcome, GestureArena, PointerButton, RotateEvent, SelectionChange, TouchEvent,
 };
 
-use super::handles::define_erased_handler;
+use super::handles::define_erased_cached_handler;
 use super::setters::{chain_menu_bar_key_fn, chain_touch_fn, el_handler_setters};
 
-define_erased_handler! {
+define_erased_cached_handler! {
     // ── Scroll & viewport observation handles ────────────────────────────────────────────────────
 
     /// Opaque, cheaply cloneable single-`Rc` handler with signature
@@ -363,7 +363,7 @@ impl El {
         rune_core::render_used::mark_layer_isolation();
         self.handlers.gestures.get_or_insert_default().gesture_arena =
             Some(Box::new(GestureArenaSpec {
-                setup: Rc::new(move |arena, _, _| setup(arena)),
+                setup: super::zst_cache::cached_handler_gesture_setup(setup),
                 handler: handler.0,
             }));
         self

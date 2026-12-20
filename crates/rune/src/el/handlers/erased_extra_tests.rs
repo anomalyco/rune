@@ -192,6 +192,13 @@ fn extra_setters_and_empty_chains_move_single_rc_and_noop_on_non_targets() {
     let ls = LinkSecondaryHandler::any(|_, _, _| {});
     let lh = LinkHoverHandler::any(|_, _, _| {});
     let lf = LinkFocusHandler::any(|_, _, _| {});
+    // Non-capturing `*::any` closures share a cached TLS `Rc` (drained on idle `rest()`),
+    // so measure retention relative to each handle's initial strong count.
+    let ip_base = Rc::strong_count(&ip.0);
+    let lk_base = Rc::strong_count(&lk.0);
+    let ls_base = Rc::strong_count(&ls.0);
+    let lh_base = Rc::strong_count(&lh.0);
+    let lf_base = Rc::strong_count(&lf.0);
 
     // Plain `el()` is neither text nor input: all five setters are no-ops and do not retain the Rc.
     let mut plain = el()
@@ -202,11 +209,11 @@ fn extra_setters_and_empty_chains_move_single_rc_and_noop_on_non_targets() {
         .on_link_focus_handler(lf.clone());
     assert!(plain.text.is_none());
     assert!(plain.cold.get_mut_if_some().is_none());
-    assert_eq!(Rc::strong_count(&ip.0), 1);
-    assert_eq!(Rc::strong_count(&lk.0), 1);
-    assert_eq!(Rc::strong_count(&ls.0), 1);
-    assert_eq!(Rc::strong_count(&lh.0), 1);
-    assert_eq!(Rc::strong_count(&lf.0), 1);
+    assert_eq!(Rc::strong_count(&ip.0), ip_base);
+    assert_eq!(Rc::strong_count(&lk.0), lk_base);
+    assert_eq!(Rc::strong_count(&ls.0), ls_base);
+    assert_eq!(Rc::strong_count(&lh.0), lh_base);
+    assert_eq!(Rc::strong_count(&lf.0), lf_base);
 
     // `text(...)` ignores `on_input_press_handler` and moves link handler Rcs directly.
     let t = text("hello")
@@ -215,7 +222,7 @@ fn extra_setters_and_empty_chains_move_single_rc_and_noop_on_non_targets() {
         .on_link_secondary_handler(ls.clone())
         .on_link_hover_handler(lh.clone())
         .on_link_focus_handler(lf.clone());
-    assert_eq!(Rc::strong_count(&ip.0), 1);
+    assert_eq!(Rc::strong_count(&ip.0), ip_base);
     let tc = &t.text.as_ref().expect("text spec").cold;
     assert!(Rc::ptr_eq(&tc.on_link.as_ref().expect("on_link").0, &lk.0));
     assert!(Rc::ptr_eq(&tc.on_link_secondary.as_ref().expect("on_link_secondary").0, &ls.0));
@@ -227,7 +234,7 @@ fn extra_setters_and_empty_chains_move_single_rc_and_noop_on_non_targets() {
     let field = text_input(&edit, TextStyle::new(14.0, 400.0)).on_input_press_handler(ip.clone());
     let inp = field.cold.input.as_deref().expect("input spec");
     assert!(Rc::ptr_eq(inp.on_input_press.as_ref().expect("on_input_press"), &ip.0));
-    assert_eq!(Rc::strong_count(&ip.0), 2);
+    assert_eq!(Rc::strong_count(&ip.0), ip_base + 1);
 
     // Empty-slot `chain_on_*_handler` calls move the caller's Rc directly with zero allocation.
     let ptr = PointerHandler::any(|_, _| {});

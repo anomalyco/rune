@@ -177,12 +177,19 @@ macro_rules! el_cold_setters {
             self
         }
     };
+    (@cb_ty key) => { $crate::el::InputKeyFn }; (@cb_ty key_preview) => { $crate::el::InputKeyFn };
+    (@cb_ty step_limit) => { $crate::el::WindowFocusFn }; (@cb_ty set_value) => { $crate::el::SetValueFn };
+    (@cb_ty on_focus_change) => { $crate::el::WindowFocusFn }; (@cb_ty on_focus_within_change) => { $crate::el::WindowFocusFn };
+    (@cb_ty on_spellcheck_languages) => { $crate::el::LanguagesFn };
+    (@cb_ty change) => { $crate::el::PressFn }; (@cb_ty selection_change) => { $crate::el::PressFn };
+    (@cb_ty paste) => { $crate::el::InputPasteFn }; (@cb_ty copy) => { $crate::el::InputCopyFn };
     (@one $(#[$m:meta])* [focus_cb1($slot:ident)] $f:ident <$S:ident> ($cb:ident : $CbTy:ty)) => {
         $(#[$m])*
         pub fn $f<$S: 'static>(mut self, $cb: $CbTy) -> Self {
+            struct Tag; type Slot = $crate::el::layout::el_cold_setters!(@cb_ty $slot);
             rune_core::render_used::mark_layer_isolation();
-            self.cold_mut().focus.$slot = Some(std::rc::Rc::new(move |s, a, tx| {
-                $cb($crate::states::downcast::<$S>(s), a, tx)
+            self.cold_mut().focus.$slot = Some(<Slot as $crate::el::handlers::zst_cache::CachedHandler>::get_or_init::<Tag, $S, _>($cb, |f| -> Slot {
+                std::rc::Rc::new(move |s, a, tx| f($crate::states::downcast::<$S>(s), a, tx))
             }));
             self
         }
@@ -190,9 +197,10 @@ macro_rules! el_cold_setters {
     (@one $(#[$m:meta])* [handlers_cb1($slot:ident)] $f:ident <$S:ident> ($cb:ident : $CbTy:ty)) => {
         $(#[$m])*
         pub fn $f<$S: 'static>(mut self, $cb: $CbTy) -> Self {
+            struct Tag; type Slot = $crate::el::layout::el_cold_setters!(@cb_ty $slot);
             rune_core::render_used::mark_layer_isolation();
-            self.handlers.$slot = Some(std::rc::Rc::new(move |s, a, tx| {
-                $cb($crate::states::downcast::<$S>(s), a, tx)
+            self.handlers.$slot = Some(<Slot as $crate::el::handlers::zst_cache::CachedHandler>::get_or_init::<Tag, $S, _>($cb, |f| -> Slot {
+                std::rc::Rc::new(move |s, a, tx| f($crate::states::downcast::<$S>(s), a, tx))
             }));
             self
         }
@@ -200,8 +208,11 @@ macro_rules! el_cold_setters {
     (@one $(#[$m:meta])* [handlers_any1($slot:ident)] $f:ident ($cb:ident : $CbTy:ty)) => {
         $(#[$m])*
         pub fn $f(mut self, $cb: $CbTy) -> Self {
+            struct Tag; type Slot = $crate::el::layout::el_cold_setters!(@cb_ty $slot);
             rune_core::render_used::mark_layer_isolation();
-            self.handlers.$slot = Some(std::rc::Rc::new(move |_, a, tx| $cb(a, tx)));
+            self.handlers.$slot = Some(<Slot as $crate::el::handlers::zst_cache::CachedHandler>::get_or_init::<Tag, (), _>($cb, |f| -> Slot {
+                std::rc::Rc::new(move |_, a, tx| f(a, tx))
+            }));
             self
         }
     };
@@ -217,10 +228,11 @@ macro_rules! el_cold_setters {
     (@one $(#[$m:meta])* [input_cb0($slot:ident)] $f:ident <$S:ident> ($cb:ident : $CbTy:ty)) => {
         $(#[$m])*
         pub fn $f<$S: 'static>(mut self, $cb: $CbTy) -> Self {
+            struct Tag; type Slot = $crate::el::layout::el_cold_setters!(@cb_ty $slot);
             rune_core::render_used::mark_layer_isolation();
             if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-                input.$slot = Some(std::rc::Rc::new(move |s, tx| {
-                    $cb($crate::states::downcast::<$S>(s), tx)
+                input.$slot = Some(<Slot as $crate::el::handlers::zst_cache::CachedHandler>::get_or_init::<Tag, $S, _>($cb, |f| -> Slot {
+                    std::rc::Rc::new(move |s, tx| f($crate::states::downcast::<$S>(s), tx))
                 }));
             }
             self
@@ -229,10 +241,11 @@ macro_rules! el_cold_setters {
     (@one $(#[$m:meta])* [input_cb1($slot:ident)] $f:ident <$S:ident> ($cb:ident : $CbTy:ty)) => {
         $(#[$m])*
         pub fn $f<$S: 'static>(mut self, $cb: $CbTy) -> Self {
+            struct Tag; type Slot = $crate::el::layout::el_cold_setters!(@cb_ty $slot);
             rune_core::render_used::mark_layer_isolation();
             if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-                input.$slot = Some(std::rc::Rc::new(move |s, a, tx| {
-                    $cb($crate::states::downcast::<$S>(s), a, tx)
+                input.$slot = Some(<Slot as $crate::el::handlers::zst_cache::CachedHandler>::get_or_init::<Tag, $S, _>($cb, |f| -> Slot {
+                    std::rc::Rc::new(move |s, a, tx| f($crate::states::downcast::<$S>(s), a, tx))
                 }));
             }
             self
