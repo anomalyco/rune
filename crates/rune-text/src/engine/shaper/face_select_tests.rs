@@ -803,3 +803,67 @@ fn first_face_cache_prefix_match_epoch_invalidation_clear_and_finalize_metrics()
     assert_eq!(eng.shaper.face_buckets.first_face_len(), 0);
     assert_eq!(eng.shaper.retained_bytes(), 0);
 }
+
+#[test]
+fn first_face_cache_isolates_distinct_collections_and_cow_clones_at_same_epoch() {
+    let mut c1 = FontCollection::new();
+    let f1 = c1.register_fonts(FontBlob::from_static(INTER_REG), None)[0].0;
+    let mut c2 = FontCollection::new();
+    let f2 = c2.register_fonts(FontBlob::from_static(IBM_MONO), None)[0].0;
+    assert_eq!(f1, f2);
+    assert_eq!(c1.mutation_epoch(), c2.mutation_epoch());
+    assert_ne!(c1.cache_identity().0, c2.cache_identity().0);
+
+    let span = SpanInput::plain(FamilyStack::from_slice(&[f1]), 14.0);
+    let mut eng = EngineScratch::new();
+    let s1 = shape_with(&mut eng, &c1, "hello", &span, &[], BaseDirection::Ltr);
+    let s2 = shape_with(&mut eng, &c2, "hello", &span, &[], BaseDirection::Ltr);
+    let b1 = s1.faces[s1.runs[0].face_id as usize].blob.id();
+    let b2 = s2.faces[s2.runs[0].face_id as usize].blob.id();
+    assert_ne!(b1, b2, "distinct collections sharing FamilyId and epoch must not alias");
+
+    // Diverged COW clones brought back to the same mutation_epoch must stay isolated (including None).
+    let mut base_col = FontCollection::new();
+    let base_fam = base_col.register_fonts(FontBlob::from_static(INTER_REG), None)[0].0;
+    let mut fork_a = base_col.clone();
+    assert_eq!(base_col.cache_identity(), fork_a.cache_identity());
+    let attrs = Attributes::default();
+    let bold_attrs = Attributes::new(FontWidth::NORMAL, FontStyle::Normal, FontWeight::new(600.0));
+    let mut cache = super::face_select::FirstFaceCache::default();
+    let _ = cache.get_or_insert(&base_col, &[base_fam], attrs);
+    assert_eq!(cache.misses(), 1);
+    // Un-diverged COW clone shares the same immutable identity and hits.
+    let _ = cache.get_or_insert(&fork_a, &[base_fam], attrs);
+    assert_eq!(cache.misses(), 1);
+
+    // Mutate both to the same mutation_epoch with different faces (regular vs SemiBold).
+    let _ = fork_a.register_fonts(FontBlob::from_static(INTER_SEMI), None);
+    let mono_fam = base_col.register_fonts(FontBlob::from_static(IBM_MONO), None)[0].0;
+    assert_eq!(base_col.mutation_epoch(), fork_a.mutation_epoch());
+    assert_ne!(base_col.cache_identity().0, fork_a.cache_identity().0);
+
+    let orig_bold = cache.get_or_insert(&base_col, &[base_fam], bold_attrs).unwrap().face.blob().id();
+    let fork_bold = cache.get_or_insert(&fork_a, &[base_fam], bold_attrs).unwrap().face.blob().id();
+    assert_ne!(orig_bold, fork_bold, "diverged COW clones at matching epoch must not alias");
+
+    // A cached None for `mono_fam` on `fork_a` must not shadow `mono_fam` on `base_col`.
+    assert!(cache.get_or_insert(&fork_a, &[mono_fam], attrs).is_none());
+    let found_mono = cache.get_or_insert(&base_col, &[mono_fam], attrs).expect("mono present on base_col");
+    assert_eq!(found_mono.family, mono_fam);
+
+    // Distinct empty collections also avoid stale None shadowing after matching-epoch mutation.
+    let mut empty_a = FontCollection::new();
+    let mut empty_b = empty_a.clone();
+    let fid = empty_b.register_fonts(FontBlob::from_static(INTER_REG), None)[0].0;
+    empty_a.set_generic_families(GenericFamily::SansSerif, [fid]);
+    assert_eq!(empty_a.mutation_epoch(), empty_b.mutation_epoch());
+    assert!(cache.get_or_insert(&empty_a, &[fid], attrs).is_none());
+    assert!(cache.get_or_insert(&empty_b, &[fid], attrs).is_some());
+
+    // `make_shared()` forks a fresh collection_id away from any retained private sibling.
+    let mut shared_col = base_col.clone();
+    shared_col.make_shared();
+    assert_ne!(shared_col.cache_identity().0, base_col.cache_identity().0);
+    let shared_twin = shared_col.clone();
+    assert_eq!(shared_col.cache_identity(), shared_twin.cache_identity());
+}

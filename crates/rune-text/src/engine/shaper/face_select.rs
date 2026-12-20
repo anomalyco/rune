@@ -22,6 +22,8 @@ use super::{Shaper, window};
 
 pub(super) const FIRST_FACE_CACHE_SLOTS: usize = 16;
 const FIRST_FACE_MAX_PREFIX: usize = 4;
+/// Unallocated `(collection_id, mutation_epoch)` sentinel (`collection_id` starts at `1`).
+const EMPTY_CACHE_IDENTITY: (u64, u64) = (0, u64::MAX);
 
 struct FirstFaceEntry {
     attrs: Attributes,
@@ -31,12 +33,13 @@ struct FirstFaceEntry {
 }
 
 /// Inline MRU cache of [`FontCollection::first_matching_face`] results keyed by sanitized
-/// [`Attributes`] and the winning family prefix (up to 4 [`FamilyId`]s), cleared on epoch change
-/// or [`Shaper::clear_caches`] (zero TLS, zero heap `Vec`s).
+/// [`Attributes`] and the winning family prefix (up to 4 [`FamilyId`]s), validated against
+/// `(collection_id, mutation_epoch)` and cleared on mismatch or [`Shaper::clear_caches`]
+/// (zero TLS, zero heap `Vec`s).
 pub(in crate::engine) struct FirstFaceCache {
     entries: [Option<FirstFaceEntry>; FIRST_FACE_CACHE_SLOTS],
     len: u8,
-    epoch: Option<u64>,
+    identity: (u64, u64),
     #[cfg(test)]
     misses: usize,
 }
@@ -47,7 +50,7 @@ impl Default for FirstFaceCache {
         Self {
             entries: [const { None }; FIRST_FACE_CACHE_SLOTS],
             len: 0,
-            epoch: None,
+            identity: EMPTY_CACHE_IDENTITY,
             #[cfg(test)]
             misses: 0,
         }
@@ -59,15 +62,15 @@ impl FirstFaceCache {
     fn clear(&mut self) {
         for slot in &mut self.entries[..usize::from(self.len)] { *slot = None; }
         self.len = 0;
-        self.epoch = None;
+        self.identity = EMPTY_CACHE_IDENTITY;
     }
 
     #[inline]
-    fn sync_epoch(&mut self, epoch: u64) {
-        if self.epoch != Some(epoch) {
+    fn sync_identity(&mut self, identity: (u64, u64)) {
+        if self.identity != identity {
             for slot in &mut self.entries[..usize::from(self.len)] { *slot = None; }
             self.len = 0;
-            self.epoch = Some(epoch);
+            self.identity = identity;
         }
     }
 
@@ -79,8 +82,8 @@ impl FirstFaceCache {
         attrs: Attributes,
     ) -> Option<MatchedFace> {
         if families.is_empty() { return None; }
-        let epoch = collection.mutation_epoch();
-        self.sync_epoch(epoch);
+        let identity = collection.cache_identity();
+        self.sync_identity(identity);
         let attrs = matching::sanitize_attributes(attrs);
         for i in 0..usize::from(self.len) {
             let Some(entry) = self.entries[i].as_ref() else { continue };
@@ -97,17 +100,17 @@ impl FirstFaceCache {
                 return matched;
             }
         }
-        self.insert_slow(collection, epoch, families, attrs)
+        self.insert_slow(collection, identity, families, attrs)
     }
 
     #[cold]
     fn insert_slow(
-        &mut self, collection: &FontCollection, epoch: u64, families: &[FamilyId], attrs: Attributes,
+        &mut self, collection: &FontCollection, identity: (u64, u64), families: &[FamilyId], attrs: Attributes,
     ) -> Option<MatchedFace> {
         #[cfg(test)]
         { self.misses = self.misses.saturating_add(1); }
         let matched = collection.first_matching_face(families, attrs);
-        if collection.mutation_epoch() != epoch { return matched; }
+        if collection.cache_identity() != identity { return matched; }
         let prefix_len = match &matched {
             Some(m) => {
                 let Some(pos) = families.iter().position(|&id| id == m.family) else {
