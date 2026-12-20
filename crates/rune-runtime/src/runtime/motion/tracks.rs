@@ -1090,7 +1090,12 @@ impl MotionState {
             }
             if running && let Some(start) = track.pending_start(lnow) {
                 let window_start = now + (start - lnow) / node_k;
-                paint.note_cycle_other_deadline();
+                // Non-moving sequences preserve their pending start wake in `rearm_loop_wake`,
+                // fail closed at `start` in `sequence::plan_opacities_into`, and still block
+                // `PoseOnly` deferral in `can_defer_ambient_loop_wake`.
+                if !matches!(track.spec().kind, rune_motion::LoopKind::Sequence(seq) if !seq.moves()) {
+                    paint.note_cycle_other_deadline();
+                }
                 let wake = clock + (window_start - now) / time_scale as f64;
                 self.arm_loop_wake(wake, window_start);
             }

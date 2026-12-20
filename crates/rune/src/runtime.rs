@@ -2871,6 +2871,8 @@ pub mod paint {
             mod dot_cycle_tests;
             #[path = "paint/cycle_fast_tests.rs"]
             mod fast_tests;
+            #[path = "paint/cycle/sequence_tests.rs"]
+            mod sequence_tests;
             #[path = "paint/cycle_tests.rs"]
             mod tests;
             #[doc(hidden)]

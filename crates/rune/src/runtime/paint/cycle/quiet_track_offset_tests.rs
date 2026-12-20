@@ -626,14 +626,25 @@ fn unsupported_sequences_fail_closed_to_full_build() {
     mv.frame(DT);
     assert_eq!(mv.core().tree.build_gen, mb0 + 1, "moving sequence must rebuild");
 
-    // 3. Finite (one-shot) opacity-only sequence declines recording and rebuilds.
+    // 3. Finite (one-shot) opacity-only sequence steps while active, then fails closed and
+    //    rebuilds once it expires at `t >= 0.5`.
     let mut fin = seq_rt(LoopSpec::sequence(Sequence::new(ONESHOT_SEQ)));
-    assert!(fin.core().paint.keep.or_init().cycles.sequences.is_empty());
-    fin.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.0 + DT);
-    assert_eq!(fin.core_mut().loop_step(DT), Err("a finite sequence"));
+    assert_eq!(fin.core().paint.keep.or_init().cycles.sequences.len(), 1);
+    let step = 0.0625;
+    for k in 1..=7u32 {
+        fin.core_mut()
+            .frame
+            .test_clock_mut()
+            .expect("manual clock")
+            .seek(1.0 + f64::from(k) * step);
+        assert!(fin.core_mut().loop_step(step).is_ok(), "finite sequence steps while active (k={k})");
+    }
+    fin.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.5);
+    assert_eq!(fin.core_mut().loop_step(step), Err("a sequence stopped"));
     let fb0 = fin.core().tree.build_gen;
-    fin.frame(DT);
-    assert_eq!(fin.core().tree.build_gen, fb0 + 1, "finite sequence must rebuild");
+    assert!(!fin.frame(step), "expired finite sequence must stop animating");
+    assert_eq!(fin.core().tree.build_gen, fb0 + 1, "expired finite sequence must rebuild");
+    assert!(fin.core().paint.keep.or_init().cycles.sequences.is_empty());
 }
 
 fn assert_rewind_parity(actual: &Rewind, expected: &Rewind, label: &str) {

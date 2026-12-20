@@ -80,10 +80,29 @@ pub fn can_defer_ambient_loop_wake(rt: &RuntimeCore, now_clock: f64) -> bool {
     {
         return false;
     }
-    rt.paint
-        .keep
-        .get()
-        .is_some_and(|k| k.cycles.has_deferrable_ambient_loops())
+    let Some(keep) = rt.paint.keep.get() else {
+        return false;
+    };
+    if !keep.cycles.has_deferrable_ambient_loops() {
+        return false;
+    }
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    if rt.time_scale > 0.0 {
+        let store = rt.scene.store();
+        if keep.cycles.drawn_loops.iter().any(|&i| {
+            rt.tree.get_node(i).is_some_and(|n| {
+                store.node_time_scale(n.id) > 0.0
+                    && rt.motion.loop_track(n.id).is_some_and(|tr| {
+                        matches!(tr.spec().kind, rune_motion::LoopKind::Sequence(_))
+                            && !tr.held(rt.reduced_motion)
+                            && tr.pending_start(store.node_time(n.id)).is_some()
+                    })
+            })
+        }) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Returns the active `AnimSource` bitmask that vetoes a `PoseOnly` frame at `now_clock`.
