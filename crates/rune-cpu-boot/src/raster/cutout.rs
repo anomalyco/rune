@@ -18,6 +18,7 @@ fn holes_alpha(p: [f32; 2], holes: &[[f32; 4]]) -> f32 {
 impl Painter<'_, '_> {
     /// Rasterizes a single-leaf `Kind::Rect` or `Kind::Image` cutout scope directly into the
     /// active target (window surface or enclosing parent layer) without opening a scratch tile.
+    #[inline(never)]
     pub(super) fn inline_cutout(&mut self, plan: usize, r: [u32; 4]) {
         let l = self.bins.layers[plan];
         let Show::InlineCutout(slot) = l.show else {

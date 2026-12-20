@@ -12,6 +12,7 @@ use rune_paint::Instance;
 
 impl Painter<'_, '_> {
     /// A `KIND_IMAGE` from its image page.
+    #[inline(never)]
     pub(super) fn image(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
         let scene = self.scene;
         let Some(page) = scene.images.get(i.params[0] as usize) else {

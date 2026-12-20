@@ -112,6 +112,7 @@ fn shifted(i: &Instance, d: [f32; 2]) -> Instance {
 impl Painter<'_, '_> {
     /// A turned layer's end: its contents' buffer over pixels `r`, each pixel turned back into
     /// it and sampled bilinearly (nothing outside it), by the layer's opacity, clip and hole.
+    #[inline(never)]
     pub(super) fn turned(&mut self, plan: usize, r: [u32; 4]) {
         let Some(Some(t)) = self.turned.get(plan) else { return };
         let l = self.bins.layers[plan];
