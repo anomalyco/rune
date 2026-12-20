@@ -290,13 +290,12 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             let end = k.recs[v].end as usize;
             if end <= v + 1 || end > self.tree.nodes.len() { continue; }
             if self.tree.has_above {
-                let deps = above_deps.get_or_insert_with(|| self.collect_above_dep_targets());
-                if deps.iter().any(|&dep| dep >= v && dep < end) { continue; }
+                let deps = above_deps.get_or_insert_with(|| { let mut d = self.collect_above_dep_targets(); rune_core::sort::sort_usize(&mut d); d });
+                if sorted_has_in_range(deps, v, end) { continue; }
             }
             if k.cycles.track_slots.iter().any(|ts| ts.node >= v && ts.node < end) { continue; }
-            let range_hit = |slice: &[usize]| slice.iter().any(|&idx| idx >= v && idx < end);
-            if lists.on_scroll_offset.contains(&v) || lists.on_scroll_offset_tx.contains(&v) || lists.at_bottom.contains(&v)
-                || range_hit(&lists.on_visible) || range_hit(&lists.on_drawn_layout) || range_hit(&lists.on_visible_rows)
+            if lists.on_scroll_offset.binary_search(&v).is_ok() || lists.on_scroll_offset_tx.binary_search(&v).is_ok() || lists.at_bottom.binary_search(&v).is_ok()
+                || sorted_has_in_range(&lists.on_visible, v, end) || sorted_has_in_range(&lists.on_drawn_layout, v, end) || sorted_has_in_range(&lists.on_visible_rows, v, end)
             {
                 continue;
             }
@@ -548,7 +547,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             if st.nudge.due().is_some() || st.slack.height() != 0.0 || st.coast_elastic != [false, false] { return Err("motion: a scroll"); }
             let (axes_x, axes_y) = (vn.scroll_axes.x(), vn.scroll_axes.y());
             if !is_scroll_moving(st, axes_x, axes_y) { continue; }
-            let slot_idx = slots.iter().position(|sl| sl.node == v && sl.node_id == vn.id).ok_or("motion: a scroll")?;
+            let slot_idx = slots.binary_search_by_key(&v, |sl| sl.node).ok().filter(|&i| slots[i].node_id == vn.id).ok_or("motion: a scroll")?;
             let sl = &slots[slot_idx];
             if track_slots.iter().any(|ts| ts.node >= sl.node && ts.node < sl.end)
                 || fill_slots.iter().any(|fs| fs.node >= sl.node && fs.node < sl.end)
@@ -811,7 +810,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
                         let mut cold = if src_cold == 0 { InhCold::DEFAULT } else { self.paint.inh_cold[src_cold as usize - 1] };
                         if has_hover {
                             if m.vis.tracks_hover_paint() || m.vis_flags.hover_group() {
-                                let br = base.as_ref().and_then(|b| b.group_rects.iter().find(|&&(idx, _)| idx == j)).map_or(cold.group_rect, |&(_, r)| r);
+                                let br = base.as_ref().and_then(|b| b.group_rects.binary_search_by_key(&j, |&(idx, _)| idx).ok().map(|k| b.group_rects[k].1)).unwrap_or(cold.group_rect);
                                 cold.group_rect = shift_rect(br, step.total_ddx, step.total_ddy);
                             } else {
                                 cold.group_rect = if parent_cold == 0 { inh::DEFAULT_GROUP_RECT } else { self.paint.inh_cold[parent_cold as usize - 1].group_rect };
