@@ -275,7 +275,7 @@ impl Drop for Listener {
             // files): keep the name, but answer only once the process object is signalled.
             Ok(pipe) => {
                 if !released(server) {
-                    process.wait_until(until);
+                    process.wait_or_released(server, until);
                 }
                 return Free::Claimed(pipe);
             }
@@ -326,13 +326,27 @@ impl Process {
         if rem.is_zero() { return; }
         let left = rem.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
         let name = released_name(pid);
-        // SAFETY: `h` is open until `drop`; `name` is NUL-terminated and `ev` is closed once.
-        let res = unsafe {
-            let ev = CreateEventW(std::ptr::null(), 1, 0, name.as_ptr());
-            if ev.is_null() { WaitForSingleObject(h, left) }
-            else { let r = WaitForMultipleObjects(2, [h, ev].as_ptr(), 0, left); CloseHandle(ev); r }
-        };
-        if res == WAIT_FAILED { std::thread::sleep(rem.min(Duration::from_millis(10))); }
+        // SAFETY: `name` is NUL-terminated and outlives the call; closed below if non-null.
+        let ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+        if !ev.is_null() {
+            // SAFETY: `h` is open until `drop`; `ev` was returned above and is closed once.
+            let res = unsafe { let r = WaitForMultipleObjects(2, [h, ev].as_ptr(), 0, left); CloseHandle(ev); r };
+            if res == WAIT_FAILED { std::thread::sleep(rem.min(Duration::from_millis(10))); }
+            return;
+        }
+        let mut slice = 1u32;
+        while !released(pid) {
+            let rem = until.saturating_duration_since(crate::time::now());
+            if rem.is_zero() { return; }
+            let ms = rem.as_millis().clamp(1, u128::from(slice)) as u32;
+            // SAFETY: `h` is open until `drop`.
+            let res = unsafe { WaitForSingleObject(h, ms) };
+            if res != WAIT_TIMEOUT {
+                if res == WAIT_FAILED { std::thread::sleep(rem.min(Duration::from_millis(u64::from(slice)))); }
+                return;
+            }
+            slice = (slice * 2).min(50);
+        }
     }
 }
 

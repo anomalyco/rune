@@ -8,15 +8,16 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 #[cfg(feature = "native-file-dialog")]
 use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use std::ptr;
 
@@ -203,18 +204,13 @@ use super::{
     #[doc(hidden)] pub thread_id: u32,
     /// Address of the active top-level dialog `HWND` recorded by `WH_CBT`, or `0` when none.
     #[doc(hidden)] pub dialog_hwnd: usize,
+    /// Set only if `SetWindowsHookExW(WH_CBT)` returned null so cancel falls back to polling.
+    #[doc(hidden)] pub hook_failed: bool,
 }
 
 impl Slot {
     #[doc(hidden)] pub fn new() -> Self {
-        Self {
-            result: None,
-            waker: None,
-            cancelled: false,
-            worker_alive: false,
-            thread_id: 0,
-            dialog_hwnd: 0,
-        }
+        Self { result: None, waker: None, cancelled: false, worker_alive: false, thread_id: 0, dialog_hwnd: 0, hook_failed: false }
     }
 }
 
@@ -222,8 +218,9 @@ thread_local! {
     /// Set by `close_thread_window_proc` during a synchronous `EnumThreadWindows` walk so we can
     /// detect whether a visible dialog window received `WM_CLOSE` without any `lParam` pointer cast.
     #[doc(hidden)] pub static POSTED_CLOSE: Cell<bool> = const { Cell::new(false) };
-    /// Active dialog slot pointer for the current STA worker's `WH_CBT` hook.
-    static ACTIVE_DIALOG_SLOT: Cell<*const Mutex<Slot>> = const { Cell::new(ptr::null()) };
+    /// Weak handle to the active dialog slot for the current STA worker's `WH_CBT` hook.
+    #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
+    static ACTIVE_DIALOG_SLOT: RefCell<Option<Weak<Mutex<Slot>>>> = const { RefCell::new(None) };
 }
 
 #[doc(hidden)] pub unsafe extern "system" fn close_thread_window_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
@@ -251,52 +248,65 @@ thread_local! {
     POSTED_CLOSE.with(Cell::get)
 }
 
+/// Win32 `WinUser.h` `HCBT_DESTROYWND` hook code (omitted from `rune-win32`).
+#[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
+const HCBT_DESTROYWND: i32 = 4;
+
 #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
 unsafe extern "system" fn cbt_dialog_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HCBT_ACTIVATE as i32 {
-        let slot_ptr = ACTIVE_DIALOG_SLOT.with(Cell::get);
-        let hwnd: HWND = ptr::without_provenance_mut(wparam);
-        if !slot_ptr.is_null() && !hwnd.is_null() {
-            // SAFETY: `ACTIVE_DIALOG_SLOT` holds a live `&Mutex<Slot>` installed by
-            // `ThreadIdGuard` on this thread and restored before the guard drops.
-            let slot = unsafe { &*slot_ptr };
-            let cancelled = {
-                let mut guard = crate::sync::lock_unpoisoned(slot);
-                guard.dialog_hwnd = wparam;
-                guard.cancelled
-            };
-            if cancelled {
-                // SAFETY: `hwnd` is the top-level window being activated on this STA dialog
-                // thread; `PostMessageW` posts `WM_CLOSE` asynchronously.
-                let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+    if code == HCBT_ACTIVATE as i32 || code == HCBT_DESTROYWND {
+        let _ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let slot = ACTIVE_DIALOG_SLOT
+                .try_with(|c| c.try_borrow().ok().and_then(|w| w.as_ref().and_then(Weak::upgrade)))
+                .ok().flatten();
+            let Some(slot) = slot else { return };
+            let mut guard = crate::sync::lock_unpoisoned(&slot);
+            if code == HCBT_DESTROYWND {
+                if wparam != 0 && guard.dialog_hwnd == wparam { guard.dialog_hwnd = 0; }
+                return;
             }
-        }
+            if guard.dialog_hwnd == 0 && wparam != 0 { guard.dialog_hwnd = wparam; }
+            if guard.cancelled && wparam != 0 {
+                // SAFETY: `wparam` is the top-level `HWND` activating on this STA thread;
+                // `PostMessageW` is asynchronous and never blocks or re-enters.
+                let _ = unsafe { PostMessageW(ptr::without_provenance_mut(wparam), WM_CLOSE, 0, 0) };
+            }
+        })).is_ok();
     }
     // SAFETY: forward unconditionally per the Win32 `CBTProc` contract (`hhk` is ignored).
     unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
 }
 
-/// Closes any open `IFileDialog` belonging to `slot`. If the STA worker has not yet entered
-/// `IFileDialog::Show`, setting `cancelled` makes it abort before `Show`; if `Show` is still
-/// creating the window, the worker's `WH_CBT` hook posts `WM_CLOSE` on `HCBT_ACTIVATE`.
+/// Closes any open `IFileDialog` belonging to `slot`. Aborts before `Show` when not yet shown,
+/// posts `WM_CLOSE` asynchronously via the recorded `WH_CBT` `HWND` (or visible thread windows),
+/// and spawns a bounded retry thread only if `SetWindowsHookExW(WH_CBT)` failed.
 #[doc(hidden)] pub fn cancel_dialog_slot(slot: &Arc<Mutex<Slot>>) {
-    let (still_pending, tid, hwnd_addr) = {
+    let (pending, alive, hook_failed, tid, posted) = {
         let mut guard = crate::sync::lock_unpoisoned(slot);
         guard.cancelled = true;
-        (guard.result.is_none(), guard.thread_id, guard.dialog_hwnd)
+        let pending = guard.result.is_none();
+        let posted = if pending && guard.dialog_hwnd != 0 {
+            let hwnd: HWND = ptr::without_provenance_mut(guard.dialog_hwnd);
+            // SAFETY: holding `guard` serializes against `HCBT_DESTROYWND` and
+            // `ThreadIdGuard::drop`, preventing `HWND` recycling; `PostMessageW` is async.
+            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 }
+        } else { false };
+        (pending, guard.worker_alive, guard.hook_failed, guard.thread_id, posted)
     };
-    if !still_pending {
+    if !pending || posted || (tid != 0 && close_visible_thread_dialogs(tid)) || !alive || !hook_failed {
         return;
     }
-    if tid != 0 && close_visible_thread_dialogs(tid) {
-        return;
-    }
-    if hwnd_addr != 0 {
-        let hwnd: HWND = ptr::without_provenance_mut(hwnd_addr);
-        // SAFETY: `hwnd` was recorded by the STA worker's `WH_CBT` hook while `Show` is
-        // active; `PostMessageW` is asynchronous and returns 0 if already destroyed.
-        let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
-    }
+    let slot = Arc::clone(slot);
+    drop(std::thread::Builder::new().name("rune-file-dialog-cancel".into()).spawn(move || {
+        for _ in 0..200 {
+            let (p, a, t) = {
+                let g = crate::sync::lock_unpoisoned(&slot);
+                (g.result.is_none(), g.worker_alive, g.thread_id)
+            };
+            if !p || !a || (t != 0 && close_visible_thread_dialogs(t)) { return; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }));
 }
 
 /// Future resolved when the background STA dialog thread completes. Dropping the future while
@@ -343,6 +353,7 @@ impl Drop for DialogFuture {
         guard.worker_alive = false;
         guard.thread_id = 0;
         guard.dialog_hwnd = 0;
+        guard.hook_failed = false;
         guard.result = Some(outcome);
         guard.waker.take()
     };
@@ -448,52 +459,54 @@ impl ComApartment {
     FileDialogError(err.to_string())
 }
 
-/// Unhooks `WH_CBT` and clears `slot.thread_id` / `slot.dialog_hwnd` on scope exit so
-/// cancellation never targets a recycled Win32 thread ID or `HWND`.
 #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
-#[doc(hidden)] pub struct ThreadIdGuard<'a>(
-    #[doc(hidden)] pub &'a Mutex<Slot>,
-    HHOOK,
-    *const Mutex<Slot>,
-);
+fn restore_active_slot(prev: Option<Weak<Mutex<Slot>>>) {
+    let _ok = ACTIVE_DIALOG_SLOT.try_with(|c| if let Ok(mut cur) = c.try_borrow_mut() { *cur = prev; }).is_ok();
+}
 
-impl Drop for ThreadIdGuard<'_> {
+/// Unhooks `WH_CBT`, restores TLS `Weak` slot, and clears `slot` thread/HWND tracking on drop.
+#[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
+struct ThreadIdGuard { slot: Arc<Mutex<Slot>>, hook: HHOOK, prev_slot: Option<Weak<Mutex<Slot>>> }
+
+impl Drop for ThreadIdGuard {
     fn drop(&mut self) {
-        if !self.1.is_null() {
-            // SAFETY: `self.1` was returned by `SetWindowsHookExW` on this thread.
-            let _ = unsafe { UnhookWindowsHookEx(self.1) };
+        if !self.hook.is_null() {
+            // SAFETY: `self.hook` was returned by `SetWindowsHookExW` on this thread (`!Send`).
+            let _ = unsafe { UnhookWindowsHookEx(self.hook) };
+            restore_active_slot(self.prev_slot.take());
         }
-        ACTIVE_DIALOG_SLOT.with(|cell| cell.set(self.2));
-        let mut guard = crate::sync::lock_unpoisoned(self.0);
+        let mut guard = crate::sync::lock_unpoisoned(&self.slot);
         guard.thread_id = 0;
         guard.dialog_hwnd = 0;
+        guard.hook_failed = false;
     }
 }
 
 #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
-#[doc(hidden)] pub fn register_dialog_thread(slot: &Mutex<Slot>) -> Option<ThreadIdGuard<'_>> {
+fn register_dialog_thread(slot: &Arc<Mutex<Slot>>) -> Option<ThreadIdGuard> {
+    if crate::sync::lock_unpoisoned(slot).cancelled { return None; }
     // SAFETY: `GetCurrentThreadId` has no preconditions.
     let tid = unsafe { rune_win32::Win32::System::Threading::GetCurrentThreadId() };
-    {
-        let mut guard = crate::sync::lock_unpoisoned(slot);
-        if guard.cancelled {
-            return None;
+    let installed = ACTIVE_DIALOG_SLOT
+        .try_with(|c| c.try_borrow_mut().ok().map(|mut cur| cur.replace(Arc::downgrade(slot))))
+        .ok().flatten();
+    let (hook, prev_slot) = match installed {
+        Some(prev) => {
+            // SAFETY: `tid` is this thread and `cbt_dialog_proc` is a valid hook proc in this
+            // module; TLS holds only a `Weak<Mutex<Slot>>` (safe even if forgotten) and `Drop`
+            // unhooks and restores `prev`.
+            let h = unsafe { SetWindowsHookExW(WH_CBT, Some(cbt_dialog_proc), ptr::null_mut(), tid) };
+            if h.is_null() { restore_active_slot(prev); (ptr::null_mut(), None) } else { (h, prev) }
         }
-        guard.thread_id = tid;
-        guard.dialog_hwnd = 0;
-    }
-    let prev_slot = ACTIVE_DIALOG_SLOT.with(|cell| cell.replace(ptr::from_ref(slot)));
-    // SAFETY: `tid` is this thread, `cbt_dialog_proc` is a valid hook proc in this module,
-    // and `ThreadIdGuard::drop` unhooks and restores `ACTIVE_DIALOG_SLOT` before `slot` ends.
-    let hook = unsafe { SetWindowsHookExW(WH_CBT, Some(cbt_dialog_proc), ptr::null_mut(), tid) };
-    if hook.is_null() {
-        ACTIVE_DIALOG_SLOT.with(|cell| cell.set(prev_slot));
-    }
-    let tid_guard = ThreadIdGuard(slot, hook, prev_slot);
-    if crate::sync::lock_unpoisoned(slot).cancelled {
-        return None;
-    }
-    Some(tid_guard)
+        None => (ptr::null_mut(), None),
+    };
+    let tid_guard = ThreadIdGuard { slot: Arc::clone(slot), hook, prev_slot };
+    let cancelled = {
+        let mut guard = crate::sync::lock_unpoisoned(slot);
+        if !guard.cancelled { guard.thread_id = tid; guard.dialog_hwnd = 0; guard.hook_failed = hook.is_null(); }
+        guard.cancelled
+    };
+    (!cancelled).then_some(tid_guard)
 }
 
 #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
@@ -502,7 +515,7 @@ impl Drop for ThreadIdGuard<'_> {
     multiple: bool,
     options: &FileDialogOptions,
     owner_addr: usize,
-    slot: &Mutex<Slot>,
+    slot: &Arc<Mutex<Slot>>,
 ) -> DialogOutcome {
     if crate::sync::lock_unpoisoned(slot).cancelled {
         return Ok(cancelled_answer(kind, multiple));
