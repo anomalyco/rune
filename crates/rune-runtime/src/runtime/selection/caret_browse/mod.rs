@@ -164,6 +164,8 @@ impl RuntimeCore {
         let (Some(ai), Some(fi)) = (self.live(&anchor_path), self.live(&focus_path)) else {
             return false;
         };
+        self.ensure_text_layout(ai);
+        self.ensure_text_layout(fi);
         let a_content = self.content_of(ai).to_owned();
         let a = a_content.floor_char_boundary(anchor.min(a_content.len()));
         let f_content = self.content_of(fi).to_owned();
@@ -632,6 +634,7 @@ impl RuntimeCore {
             _ => return false,
         };
         let affinity = self.edit.selectable.affinity;
+        self.ensure_text_layout(focus_node);
 
         let (dest_node, dest_byte, dest_aff, next_goal_x) = match mov {
             CaretMove::Left | CaretMove::Right if !shift && has_selection => {

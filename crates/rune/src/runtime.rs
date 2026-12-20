@@ -3417,6 +3417,8 @@ pub mod rest {
     mod glyph_trim_tests;
     #[path = "rest/paragraph_trim_tests.rs"]
     mod paragraph_trim_tests;
+    #[path = "rest/text_release_tests.rs"]
+    mod text_release_tests;
     #[path = "rest_tests.rs"]
     mod tests;
     #[doc(hidden)]

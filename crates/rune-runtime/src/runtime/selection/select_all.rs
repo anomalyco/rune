@@ -90,6 +90,7 @@ impl RuntimeCore {
             }
         }
         let Some(u) = self.select_all_target() else { return false };
+        self.ensure_text_layouts_in_subtree(u);
         if self.tree.node(u).selection_group()
             && let Some((first, last)) = self.virtual_span_under(app, u)
         {

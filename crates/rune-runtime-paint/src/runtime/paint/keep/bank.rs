@@ -88,7 +88,7 @@ impl BankStamp {
         origin: [f64; 2],
         exact_size: [f32; 2],
     ) -> Self {
-        if n.input.is_some() || n.is_secure() || n.has_table_overflow() {
+        if n.input.is_some() || n.is_secure() || n.has_table_overflow() || n.layout_released() {
             return Self::NONE;
         }
         let layout_tag: (u8, u64) = match n.text_layout() {

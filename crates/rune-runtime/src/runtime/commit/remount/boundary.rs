@@ -266,7 +266,7 @@ impl EmitBoundary {
             let can_keep = if spec.cold.live.is_some() {
                 n.text_layout().is_some()
             } else {
-                n.text_layout().is_some()
+                (n.text_layout().is_some() || n.layout_released())
                     && !spec.redacted
                     && spec.cold.advance_in.is_none()
                     && spec.shape().is_some_and(|(sb, _)| sb == self.scale_bits)

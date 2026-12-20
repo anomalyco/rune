@@ -43,6 +43,7 @@ impl PaintContentCoreExt for RuntimeCore {
         mark_ranges: &[(usize, usize, usize)],
         glyph_count: &mut usize,
     ) -> Option<usize> {
+        self.ensure_text_layout(i);
         let s = self.env.scale;
         let link_fx = self.tree.node(i).text().is_some().then(|| self.link_fx(i));
         let node_id = self.tree.node(i).id;

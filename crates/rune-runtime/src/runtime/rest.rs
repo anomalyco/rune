@@ -5,6 +5,7 @@ use super::*;
 #[doc(hidden)] pub mod companion;
 #[doc(hidden)] pub mod overscan;
 #[doc(hidden)] pub mod residency;
+#[doc(hidden)] pub mod text_release;
 #[doc(hidden)] pub use companion::CompanionStore;
 pub use companion::{
     is_live_commit, runtime_commit_generation, runtime_slot, runtime_slot_with_trim,
@@ -271,6 +272,7 @@ impl RuntimeCore {
         self.tree.nodes_changed();
         self.tree.on_identity_nodes_gen(before_gen, self.tree.nodes_gen());
         self.tree.built = false;
+        self.tree.has_released_text_layouts = false;
         self.instances = Vec::new();
         self.marks = Vec::new();
         self.surfaces = Vec::new();
@@ -544,6 +546,7 @@ impl RuntimeCore {
         self.tree.rest(true, Some(&self.commit.memo));
         self.defer_idle_eager_scroll_overscan();
         self.evict_offscreen_text(paint_state::REST_EVICT_VIEWPORTS, std::time::Duration::MAX);
+        self.release_offscreen_text_layouts();
         if self.text.rest_held_only() {
             hooks::paint::invalidate_keep_and_idle(&mut self.paint, true);
             self.invalidate();

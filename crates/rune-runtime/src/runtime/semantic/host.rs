@@ -38,6 +38,7 @@ impl<'a> SemanticHost<'a> {
     #[inline(always)]
     #[doc(hidden)] pub fn materialize_eager_scroll_culls(&mut self) {
         self.core.materialize_all_eager_scroll_culls();
+        self.core.ensure_all_released_text_layouts();
     }
 
     #[inline(always)]

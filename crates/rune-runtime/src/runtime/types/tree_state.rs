@@ -149,6 +149,8 @@ fn reserve_quarter_octave_slow<T>(v: &mut Vec<T>, additional: usize) {
     #[doc(hidden)] pub has_playground: bool,
     /// Whether any mounted or exiting node in `nodes` specifies explicit `ScrollFade::stops`.
     #[doc(hidden)] pub has_fade_stops: bool,
+    /// Conservative hint that at least one node in `nodes` may have `Node::layout_released()`.
+    #[doc(hidden)] pub has_released_text_layouts: bool,
     #[doc(hidden)] pub exit_mask: exit_mask::Mask,
     #[doc(hidden)] pub key_index: key_index::KeyIndex,
     /// Packed explicit piecewise-linear scroll-fade stops (`ScrollFade::stops`) for `Globals::flags[2..4]`.
@@ -367,6 +369,7 @@ impl TreeState {
             built: false,
             has_playground: false,
             has_fade_stops: false,
+            has_released_text_layouts: false,
             node_index: NodeIndex::default(),
             path_ids: HashMap::default(),
             spare_nodes: Vec::new(),

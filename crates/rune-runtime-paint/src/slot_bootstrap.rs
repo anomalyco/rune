@@ -276,6 +276,22 @@ fn keep_built_srgb_blend(ps: &PaintState) -> Option<bool> {
     ps.keep.get().and_then(|keep| keep.built_srgb_blend)
 }
 
+fn keep_rec_has_instances(ps: &PaintState, i: usize, nodes_len: usize) -> bool {
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    {
+        ps.keep
+            .get()
+            .filter(|keep| keep.key.is_some() && keep.recs.len() == nodes_len)
+            .and_then(|keep| keep.recs.get(i))
+            .is_some_and(|r| !r.inst_empty())
+    }
+    #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+    {
+        let _ = (ps, i, nodes_len);
+        false
+    }
+}
+
 fn keep_retained_bytes(ps: &PaintState) -> usize {
     ps.keep.get().map_or(0, |keep| {
         std::mem::size_of_val(keep).saturating_add(keep.retained_bytes())
@@ -467,6 +483,7 @@ static IN_CRATE_SLOT_HOOKS: PaintSlotHooks = PaintSlotHooks {
     keep_subtree_end_for_gen,
     on_animated_images_paused_changed,
     keep_built_srgb_blend,
+    keep_rec_has_instances,
     keep_retained_bytes,
     snap_rigid,
     snap_rigid_x,

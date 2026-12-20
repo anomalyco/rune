@@ -36,8 +36,8 @@ fn node_text_clean_for_skip(n: &Node, text_epoch: u64, scale_bits: u32) -> bool 
     if n.deferred_offscreen() { return true; }
     let Some(tn) = n.cold.text_ref() else { return true };
     let spec = &tn.spec;
-    let Some(layout) = tn.layout.as_ref() else { return false };
-    !matches!(layout, crate::text::TextLayout::Paragraphs(p) if p.waiting())
+    let layout_ok = tn.layout.as_ref().map_or(n.layout_released(), |l| !matches!(l, crate::text::TextLayout::Paragraphs(p) if p.waiting()));
+    layout_ok
         && tn.epoch == text_epoch && !n.is_secure() && !n.in_secure()
         && n.input.is_none() && !spec.redacted && spec.cold.live.is_none()
         && spec.cold.advance_in.is_none() && spec.shape().is_some_and(|(sb, _)| sb == scale_bits)

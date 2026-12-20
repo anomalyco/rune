@@ -46,7 +46,7 @@ pub use slot_ops::{
     has_node_caches, headless_geom_only, idle_fast_base_eligible, idle_fast_snapshot, idle_stamp,
     image_resume_pending, invalidate_idle, invalidate_idle_and_can_reuse_keep_same_frame,
     invalidate_keep_and_idle, invalidate_resident_cache_idle, invalidate_upload_prefix,
-    keep_built_srgb_blend, keep_retained_bytes, keep_subtree_end_for_gen, last_frame_exec_path,
+    keep_built_srgb_blend, keep_rec_has_instances, keep_retained_bytes, keep_subtree_end_for_gen, last_frame_exec_path,
     last_frame_paint_passes, note_atlas_miss_glyphs, note_same_id_topo,
     on_animated_images_paused_changed, on_identity_nodes_gen, paint_keep_stats,
     record_pixels_build_skip, record_quiet_idle_skip, record_quiet_loop_skip,

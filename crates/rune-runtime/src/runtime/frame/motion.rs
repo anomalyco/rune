@@ -576,7 +576,7 @@ impl RuntimeCore {
         let caret_pulsing = source(self.edit.caret_blink.is_pulsing(), AnimSource::CARET_PULSE);
         animating |= shader_clocks | caret_pulsing;
         other_anim |= shader_clocks | caret_pulsing;
-        let had_flights = !self.motion.flights().is_empty();
+        let had_flights = self.ensure_released_text_for_flights();
         let before_flights_len = self.instances.len();
         let flights_active = hooks::paint::draw_text_flights(
             &mut self.paint,
