@@ -1,10 +1,14 @@
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
 use rune::clipboard::MemoryClipboard;
 use rune::memo::MemoVerifyMode;
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, SelectedText, TextSelection, VirtualSelectionEndpoint, col};
+use rune::{
+    Cx, El, Env, GrowthSpec, Key, KeyEvent, Mods, Runtime, ScrollSpec, SelectedText, StateRef, TextSelection,
+    VirtualSelectionEndpoint, col, row, text,
+};
 
 use super::{AnsiLog, LogView};
 use crate::Kit;
@@ -87,7 +91,7 @@ fn spawn(app: App, scale: f32) -> (Runtime<App>, MemoryClipboard) {
     (rt, cb)
 }
 
-fn settle(rt: &mut Runtime<App>) {
+fn settle<S: 'static>(rt: &mut Runtime<S>) {
     let mut frames = 0usize;
     while rt.frame(DT) {
         frames += 1;
@@ -100,18 +104,18 @@ fn select_all(rt: &mut Runtime<App>) {
     settle(rt);
 }
 
-fn set_host_selection(rt: &mut Runtime<App>, a: VirtualSelectionEndpoint, b: VirtualSelectionEndpoint) {
+fn set_host_selection<S: 'static>(rt: &mut Runtime<S>, a: VirtualSelectionEndpoint, b: VirtualSelectionEndpoint) {
     assert!(rt.set_virtual_selection(a, b));
     settle(rt);
 }
 
-fn copy_text(rt: &mut Runtime<App>, cb: &MemoryClipboard) -> String {
+fn copy_text<S: 'static>(rt: &mut Runtime<S>, cb: &MemoryClipboard) -> String {
     rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } });
     settle(rt);
     cb.text().map(|s| s.to_string()).unwrap_or_default()
 }
 
-fn tx_selection(rt: &mut Runtime<App>) -> Option<TextSelection> {
+fn tx_selection<S: 'static>(rt: &mut Runtime<S>) -> Option<TextSelection> {
     let mut snap = None;
     assert!(!rt.update_if(|_, tx| {
         snap = tx.text_selection().cloned();
@@ -434,4 +438,129 @@ fn virtual_document_copy_overrides_fast_path_and_strict_memo_path_holds() {
     settle(&mut memo_rt);
     memo_cb.set_text("marker");
     assert_eq!(copy_text(&mut memo_rt, &memo_cb), "marker");
+}
+
+#[test]
+fn cached_partial_snapshot_is_not_reused_after_host_to_ordinary_or_skip_eager_toggle() {
+    struct StickyApp {
+        lines: Vec<String>,
+        builds: Rc<Cell<usize>>,
+    }
+
+    fn sticky_view(s: &StickyApp, _: &mut Cx<StickyApp>) -> El {
+        let builds = s.builds.clone();
+        let list = col()
+            .key("rows")
+            .w_full()
+            .selection_group(true)
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                s.lines.len(),
+                20.0,
+                |_: &StickyApp, i| Cow::Owned(format!("l-{i}")),
+                move |st: &StickyApp, i| {
+                    builds.set(builds.get() + 1);
+                    let mut r = row().w_full().h(20.0).child(
+                        col()
+                            .key("cell")
+                            .child(text(st.lines[i].clone()).key("text").selectable(true).min_h(20.0)),
+                    );
+                    if i == 0 {
+                        r = r.sticky_top(0.0);
+                    }
+                    r
+                },
+            )
+            .virtual_sticky_headers([0])
+            .virtual_rows_version(0u32)
+            .virtual_rows_plain_text_erased("cell/text", Some("text"), |st: StateRef<'_>, i| {
+                st.cast::<StickyApp>().and_then(|a| a.lines.get(i)).map(String::as_str)
+            });
+        col().key("root").w_full().h_full().child(
+            col().key("log").w_full().child(
+                col()
+                    .key("scroll")
+                    .size(420.0, 200.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(list),
+            ),
+        )
+    }
+
+    let n = 200usize;
+    let lines: Vec<String> = (0..n).map(|i| format!("line {i:08} hello")).collect();
+    let expected = lines.join("\n");
+    let last_len = lines[n - 1].len();
+    let builds = Rc::new(Cell::new(0usize));
+    let mut rt = Runtime::new(StickyApp { lines, builds: builds.clone() }, sticky_view, (420.0, 320.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(true);
+    rt.set_wheel_glide(false);
+    rt.verify_memos(MemoVerifyMode::STRICT);
+    let cb = rune::clipboard::memory();
+    rt.use_clipboard(&cb);
+    settle(&mut rt);
+
+    let max_y = rt.scroll_max_f64(SCROLL_PATH).expect("scroll max").1;
+    rt.update(move |_, tx| {
+        tx.scroll_to(SCROLL_PATH, 0.0, max_y as f32);
+        tx.instant();
+    });
+    settle(&mut rt);
+
+    {
+        let v = rt.core().commit.virtuals.get(LIST_PATH).expect("virtual list");
+        assert!(v.is_mounted(0) && v.is_mounted(n - 1) && v.range.start > 1);
+    }
+
+    set_host_selection(&mut rt, ep(0, 0), ep(n - 1, last_len));
+    let commits = rt.core().commit.commits;
+    assert!(rt.core().is_host_selection());
+    let partial = tx_selection(&mut rt).expect("partial host snapshot");
+    assert!(partial.truncated(), "host snapshot must omit unmounted interior rows");
+    assert!(partial.texts().len() < n, "got {} pieces", partial.texts().len());
+    assert_eq!(rt.core().commit.commits, commits);
+
+    builds.set(0);
+    rt.key(KeyEvent { key: Key::Command('a'), mods: Mods { cmd: true, ..Mods::default() } });
+    settle(&mut rt);
+    assert_eq!(rt.core().commit.commits, commits, "Cmd+A must not trigger a commit");
+    assert!(!rt.core().is_host_selection(), "Cmd+A must replace host selection");
+    assert_eq!(copy_text(&mut rt, &cb), expected, "Copy must not reuse stale host partial snapshot");
+    assert_eq!(builds.get(), 0, "Copy must stay on plain-text fast path");
+    let full = tx_selection(&mut rt).expect("full tx snapshot");
+    assert_eq!(full.text(), expected.as_str());
+    assert_eq!(full.texts().len(), n);
+    assert!(!full.truncated());
+    assert_eq!(builds.get(), 0);
+
+    // Toggling skip_eager_selection true -> false (and back) without a commit must not reuse the mismatched snapshot.
+    let log = make_numbered_log(256);
+    let log_expected = log.plain_text();
+    let log_expected = log_expected.trim_end();
+    let log_builds = Rc::new(Cell::new(0usize));
+    let (mut log_rt, log_cb) = spawn(make_app(log, Some(log_builds.clone()), CopyHook::None), 1.0);
+    select_all(&mut log_rt);
+    let log_commits = log_rt.core().commit.commits;
+
+    log_rt.core_mut().commit.virtuals.get_mut(LIST_PATH).expect("virtual list").selection.skip_eager_selection = true;
+    let skip_partial = tx_selection(&mut log_rt).expect("skip_eager partial snapshot");
+    assert!(skip_partial.truncated(), "skip_eager snapshot must omit unmounted interior rows");
+    assert!(skip_partial.texts().len() < 256);
+
+    log_rt.core_mut().commit.virtuals.get_mut(LIST_PATH).expect("virtual list").selection.skip_eager_selection = false;
+    assert_eq!(log_rt.core().commit.commits, log_commits);
+    log_builds.set(0);
+    assert_eq!(copy_text(&mut log_rt, &log_cb), log_expected, "Copy must not reuse stale partial snapshot");
+    assert_eq!(log_builds.get(), 0);
+    let log_full = tx_selection(&mut log_rt).expect("full log snapshot");
+    assert_eq!(log_full.text(), log_expected);
+    assert_eq!(log_full.texts().len(), 256);
+    assert!(!log_full.truncated());
+    assert_eq!(log_builds.get(), 0);
+
+    log_rt.core_mut().commit.virtuals.get_mut(LIST_PATH).expect("virtual list").selection.skip_eager_selection = true;
+    let skip_partial_again = tx_selection(&mut log_rt).expect("skip_eager partial snapshot again");
+    assert!(skip_partial_again.truncated());
+    assert!(skip_partial_again.texts().len() < 256);
+    assert_eq!(log_rt.core().commit.commits, log_commits);
 }

@@ -138,7 +138,7 @@ impl RuntimeCore {
         }
         if !self.selection_skips_eager_collection()
             && !self.prefix_hydration_state_untrusted()
-            && let Some((Some(sel), _)) = self.edit.cached_selection_snapshot(self.commit.commits)
+            && let Some(sel) = self.edit.cached_full_selection_snapshot(self.commit.commits)
         {
             return Some((sel.text().to_owned(), self.copy_html()));
         }
