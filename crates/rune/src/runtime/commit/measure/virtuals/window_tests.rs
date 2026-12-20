@@ -914,3 +914,6 @@ fn frame0_prefix_bootstrap_above_keep_mounted_cap_mounts_only_visible_rows() {
     assert_eq!(v.logical_item_count(), COUNT);
     assert_eq!(v.range, 0..10);
 }
+
+#[path = "prefix_scoped_reveal_tests.rs"]
+mod prefix_scoped_reveal;

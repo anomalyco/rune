@@ -37,8 +37,115 @@ pub(super) struct PrefixContext<'a> {
     pub selected_row: Option<&'a str>,
 }
 
+/// Returns `true` when `slot` and every ancestor in `m.nodes[..present_len]` are live, mounted,
+/// non-hidden, non-exiting nodes matching `m.layout`'s mounted slot mapping (without cycles).
+fn is_live_mounted_node(m: &Measurement<'_>, present_len: usize, mut slot: usize) -> bool {
+    for _ in 0..present_len {
+        if slot >= present_len {
+            return false;
+        }
+        let node = &m.nodes[slot];
+        if node.is_moved_stub()
+            || node.hidden()
+            || node.geom_flags.is_exiting()
+            || m.exiting_boxes.contains_key(&node.id)
+            || m.layout.mounted_node_index(node.id.0) != Some(slot)
+        {
+            return false;
+        }
+        match node.parent() {
+            Some(parent) => slot = parent,
+            None => return true,
+        }
+    }
+    false
+}
+
+/// Returns `true` when unescaped single-segment `scope` and `key` each resolve uniquely inside
+/// `m.nodes[..present_len]`, with `key` strictly descending from `scope`, both live/mounted, and
+/// no unhydrated horizontal or column-windowed virtual list in `scope` reachable via
+/// `reveal_row_x`'s fallback when `key` lacks an in-scope horizontal scrollport ancestor.
+fn is_live_scoped_short_key_target(
+    m: &Measurement<'_>,
+    present_len: usize,
+    scope: &str,
+    key: &str,
+) -> bool {
+    use crate::runtime::element_path;
+
+    if element_path::key_needs_escape(scope) || element_path::key_needs_escape(key) {
+        return false;
+    }
+    let mut scope_idx: Option<usize> = None;
+    let mut target_idx: Option<usize> = None;
+    for (idx, n) in m.nodes[..present_len].iter().enumerate() {
+        if n.is_moved_stub() {
+            return false;
+        }
+        let node_key = n.key.as_deref();
+        if node_key == Some(scope) && scope_idx.replace(idx).is_some() {
+            return false;
+        }
+        if node_key == Some(key) {
+            // `live_named` uses `is_none_or` on `parent()`, so a root matching `key` would win
+            // over descendants; count it here so it fails closed as duplicate or non-descendant.
+            let in_scope_match = n.parent().is_none_or(|p| {
+                p < present_len
+                    && element_path::in_scope(m.nodes[p].path.as_str(), Some(scope))
+            });
+            if in_scope_match && target_idx.replace(idx).is_some() {
+                return false;
+            }
+        }
+    }
+    let (Some(scope_idx), Some(target_idx)) = (scope_idx, target_idx) else {
+        return false;
+    };
+    if !is_live_mounted_node(m, present_len, scope_idx)
+        || !is_live_mounted_node(m, present_len, target_idx)
+    {
+        return false;
+    }
+    // Confirm `scope_idx` is a strict in-scope ancestor of `target_idx` (ruling out relocated
+    // portals whose path mentions `scope`) and mirror `reveal_row_x`'s `take_while` walk.
+    let mut cur = m.nodes[target_idx].parent();
+    let mut descends_from_scope = false;
+    let mut has_in_scope_scroll_x = false;
+    for _ in 0..present_len {
+        let Some(p) = cur.filter(|&p| p < present_len) else {
+            break;
+        };
+        let pn = &m.nodes[p];
+        if !element_path::in_scope(pn.path.as_str(), Some(scope)) {
+            break;
+        }
+        if p == scope_idx {
+            descends_from_scope = true;
+        }
+        if pn.scroll.is_some() && pn.scroll_axes.x() {
+            has_in_scope_scroll_x = true;
+        }
+        cur = pn.parent();
+    }
+    if !descends_from_scope {
+        return false;
+    }
+    if !has_in_scope_scroll_x
+        && m.virtuals.iter().any(|(lp, v)| {
+            element_path::in_scope(lp.as_str(), Some(scope))
+                && element_path::in_scope(v.scroll_path.as_str(), Some(scope))
+                && v.has_unhydrated_prefix()
+                && (v.horizontal || v.is_col_windowed())
+        })
+    {
+        return false;
+    }
+    true
+}
+
 /// Returns `true` when `key` (within optional ancestor `scope` and without a subtree highlight)
-/// names a live, mounted committed node in `m`'s previous tree.
+/// names a live, mounted committed node in `m`'s previous tree—either by exact full path or by an
+/// unambiguous scoped single-segment short key.
 fn is_live_committed_reveal_target(
     m: &Measurement<'_>,
     scope: Option<&str>,
@@ -48,34 +155,30 @@ fn is_live_committed_reveal_target(
     if key.is_empty() || highlight.is_some() {
         return false;
     }
-    let Some(idx) = m
-        .committed_node(key)
-        .filter(|&i| i < m.present_len.min(m.nodes.len()))
-    else {
+    let present_len = m.present_len.min(m.nodes.len());
+    if present_len == 0 {
+        return false;
+    }
+    if let Some(idx) = m.committed_node(key).filter(|&i| i < present_len) {
+        let n = &m.nodes[idx];
+        return n.path.as_str() == key
+            && is_live_mounted_node(m, present_len, idx)
+            && (scope.is_none()
+                || n.parent().is_some_and(|p| {
+                    p < present_len
+                        && crate::runtime::element_path::in_scope(m.nodes[p].path.as_str(), scope)
+                }));
+    }
+    let Some(scope) = scope.filter(|s| !s.is_empty()) else {
         return false;
     };
-    let n = &m.nodes[idx];
-    if n.path.as_str() != key
-        || n.is_moved_stub()
-        || n.hidden()
-        || m.exiting_boxes.contains_key(&n.id)
-        || m.layout.mounted_node_index(n.id.0) != Some(idx)
-    {
-        return false;
-    }
-    if scope.is_some()
-        && !n.parent().is_some_and(|p| {
-            crate::runtime::element_path::in_scope(&m.nodes[p].path, scope)
-        })
-    {
-        return false;
-    }
-    true
+    is_live_scoped_short_key_target(m, present_len, scope, key)
 }
 
 /// Returns `true` when `scroll_requests` or `tx` holds a pending scroll request that may require
-/// hydrating `scroll_path`, ignoring non-`at_end` placed reveals and full-path `scroll_to` reveals
-/// whose target is already a live, mounted committed node (inside or outside `scroll_path`).
+/// hydrating `scroll_path`, ignoring non-`at_end` placed reveals and full-path or unambiguous
+/// scoped short-key `scroll_to` reveals whose target is already a live, mounted committed node
+/// (inside or outside `scroll_path`).
 ///
 /// Even if that node unmounts during this commit, `finish_scroll_requests` calls `reveal_row` and
 /// `hydrate_virtual_prefixes_for_reveal` against the newly committed tree afterward; if a list is
