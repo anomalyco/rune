@@ -76,7 +76,7 @@ fn prepare_code_spans<'a>(
     Vec<TextHighlight>,
     Vec<(usize, usize)>,
 ) {
-    if !code.contains('\t') || matches!(style.family, Family::Mono | Family::SystemMono) {
+    if matches!(style.family, Family::Mono | Family::SystemMono) || !code.contains('\t') {
         return (std::borrow::Cow::Borrowed(code), spans, highlights, Vec::new());
     }
     let mut shown = String::with_capacity(code.len() + code.len() / 8);
@@ -169,10 +169,11 @@ impl Renderer<'_> {
             None if plain => (s.code_block_fill, s.code_block_border, s.plain_code_text.or(s.code_text).unwrap_or(s.text)),
             None => (s.code_block_fill, s.code_block_border, s.code_text.unwrap_or(s.text)),
         };
-        let needs_tab_pad = code.contains('\t') && !matches!(s.code_block.family, Family::Mono | Family::SystemMono);
+        let verified = self.verified_syntax_stream(code, source, map);
+        let needs_tab_pad = !matches!(s.code_block.family, Family::Mono | Family::SystemMono) && code.contains('\t');
         let body = if shell.is_some() {
             tabbed(code, rune::text::CertifiedSpans::new(), highlights, s.code_block)
-        } else if !needs_tab_pad && let Some(themed) = self.themed_syntax_spans(code, source) {
+        } else if !needs_tab_pad && let Some(themed) = self.themed_syntax_spans(code, source, verified) {
             match themed {
                 crate::syntax::ThemedSpans::Color(cspans) if cspans.is_empty() => rich(code, Vec::new()),
                 crate::syntax::ThemedSpans::Color(cspans) => rich(code, Vec::new()).color_spans_shared(cspans),
@@ -181,7 +182,7 @@ impl Renderer<'_> {
             }
             .text_highlights(highlights)
         } else {
-            let spans = self.certified_syntax_spans(code, source);
+            let spans = self.certified_syntax_spans_with(code, source, verified);
             tabbed(code, spans, highlights, s.code_block)
         }
         .font(s.code_block)
@@ -244,11 +245,53 @@ impl Renderer<'_> {
         frame.px(s.code_block_pad[0]).py(s.code_block_pad[1]).child(self.select(body.w_full()))
     }
 
+    /// Returns a verified append-only syntax stream key when `code` is a contiguous verbatim slice
+    /// of a top-level code block within `self.verified_stream` (matching `VerifiedCodeStream`).
+    fn verified_syntax_stream(
+        &self,
+        code: &str,
+        source: Option<&Source>,
+        map: Option<&SpanMap>,
+    ) -> Option<crate::syntax::VerifiedSyntaxStream> {
+        let flow = self.flow.get();
+        let stream = self.verified_stream.filter(|_| {
+            self.streaming
+                && self.highlighter.is_builtin()
+                && flow.lists == 0
+                && !flow.quoted
+                && source.is_some_and(|s| s.open && s.verbatim)
+                && !code.is_empty()
+        })?;
+        let ([e], true) = map.map(|m| (m.0.as_slice(), m.1.is_empty()))? else {
+            return None;
+        };
+        if e.out_start != 0 || e.out_end as usize != code.len() || e.src_len() != e.out_len() {
+            return None;
+        }
+        let Dialect { autolink, autolink_code, hard_breaks, html_as_text, math_allow_suffix } = stream.dialect;
+        let flags = u8::from(autolink)
+            | (u8::from(autolink_code) << 1)
+            | (u8::from(hard_breaks) << 2)
+            | (u8::from(html_as_text) << 3)
+            | (u8::from(math_allow_suffix) << 4)
+            | (u8::from(stream.streaming) << 5);
+        Some(crate::syntax::VerifiedSyntaxStream {
+            source_id: stream.source_id,
+            epoch: stream.epoch,
+            src_start: e.src_start,
+            flags,
+        })
+    }
+
     /// Cached themed spans for `code` in a single `SHARED_SPAN_CACHE` lookup for settled fences,
-    /// or compact streaming [`ColorSpan`](rune::ColorSpan)s while an open streaming fence grows
-    /// (returning `None` when a streaming fence emits a weighted token and must fall through to
-    /// [`Self::certified_syntax_spans`]).
-    fn themed_syntax_spans(&self, code: &str, source: Option<&Source>) -> Option<crate::syntax::ThemedSpans> {
+    /// or a single incremental streaming lookup returning compact [`ColorSpan`](rune::ColorSpan)s
+    /// when unweighted and cached shared full [`Span`](rune::Span)s when a weighted token appears.
+    fn themed_syntax_spans(
+        &self,
+        code: &str,
+        source: Option<&Source>,
+        verified: Option<crate::syntax::VerifiedSyntaxStream>,
+    ) -> Option<crate::syntax::ThemedSpans> {
         let src = source.filter(|_| self.s.highlight)?;
         let lang = src.lang.as_deref();
         #[cfg(feature = "syntax")]
@@ -264,9 +307,7 @@ impl Renderer<'_> {
             return Some(crate::syntax::ThemedSpans::Color(std::rc::Rc::from([])));
         }
         if self.streaming && src.open {
-            self.highlighter
-                .color_spans_streaming(lang, prefix, &self.s.syntax, 0)
-                .map(crate::syntax::ThemedSpans::Color)
+            Some(self.highlighter.themed_spans_streaming(lang, prefix, &self.s.syntax, 0, verified))
         } else {
             Some(self.highlighter.shared_themed_spans(lang, prefix, &self.s.syntax, 0))
         }
@@ -280,7 +321,7 @@ impl Renderer<'_> {
         code: &str,
         source: Option<&Source>,
     ) -> Option<std::rc::Rc<[rune::ColorSpan]>> {
-        match self.themed_syntax_spans(code, source)? {
+        match self.themed_syntax_spans(code, source, None)? {
             crate::syntax::ThemedSpans::Color(spans) => Some(spans),
             crate::syntax::ThemedSpans::Full(_) => None,
         }
@@ -289,10 +330,20 @@ impl Renderer<'_> {
     /// Syntax [`CertifiedSpans`](rune::text::CertifiedSpans) for `code`, classifying actual
     /// emitted token spans under `self.s.syntax` (including any theme weights) and reusing the
     /// streaming highlighter's settled frontier while an open fence grows.
+    #[cfg(test)]
     pub(in crate::markdown) fn certified_syntax_spans(
         &self,
         code: &str,
         source: Option<&Source>,
+    ) -> rune::text::CertifiedSpans {
+        self.certified_syntax_spans_with(code, source, None)
+    }
+
+    fn certified_syntax_spans_with(
+        &self,
+        code: &str,
+        source: Option<&Source>,
+        verified: Option<crate::syntax::VerifiedSyntaxStream>,
     ) -> rune::text::CertifiedSpans {
         let Some(src) = source.filter(|_| self.s.highlight) else {
             return rune::text::CertifiedSpans::new();
@@ -316,7 +367,7 @@ impl Renderer<'_> {
         }
         if self.streaming && src.open {
             self.highlighter
-                .certified_spans_streaming(lang, prefix, &self.s.syntax, 0)
+                .certified_spans_streaming_verified(lang, prefix, &self.s.syntax, 0, verified)
         } else {
             self.highlighter
                 .certified_spans(lang, prefix, &self.s.syntax, 0)
@@ -580,6 +631,10 @@ impl Renderer<'_> {
         card
     }
 }
+
+#[cfg(all(test, feature = "syntax"))]
+#[path = "code/stream_syntax_tests.rs"]
+mod stream_syntax_tests;
 
 #[cfg(test)]
 #[path = "code_tests.rs"]

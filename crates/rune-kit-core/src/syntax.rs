@@ -384,6 +384,17 @@ pub(crate) enum ThemedSpans {
     Color(Rc<[rune::ColorSpan]>),
 }
 
+/// Verified append-only identity for a contiguous verbatim code slice inside a streaming source,
+/// letting the streaming lexer skip full-prefix hashing across monotonic appends.
+#[cfg_attr(not(all(feature = "syntax", any(feature = "markdown", test))), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedSyntaxStream {
+    pub(crate) source_id: u64,
+    pub(crate) epoch: u64,
+    pub(crate) src_start: u32,
+    pub(crate) flags: u8,
+}
+
 #[derive(Clone)]
 enum CachedThemedSpans {
     Full { spans: Rc<[rune::Span]>, weighted: bool },
@@ -482,6 +493,11 @@ pub(crate) fn cache_stats() -> (usize, usize) {
 #[cfg(all(test, feature = "syntax"))]
 pub(crate) fn shared_span_cache_stats() -> (usize, usize, usize) {
     SHARED_SPAN_CACHE.with_borrow(|c| (c.keys().count(), c.bytes(), c.gauge_bytes()))
+}
+
+#[cfg(all(test, feature = "syntax"))]
+pub(crate) fn reset_stream_prefix_hash_calls() -> usize {
+    stream::PREFIX_HASH_CALLS.with(|c| c.replace(0))
 }
 
 #[cfg(all(test, feature = "syntax"))]

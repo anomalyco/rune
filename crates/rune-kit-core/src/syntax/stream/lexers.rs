@@ -9,7 +9,9 @@ use rune_highlights::{Lang, Token};
 use super::{
     CachedStream, MAX_LAST, MAX_STREAMS, STREAM_BUFFER_MIN_CAP, STREAM_CACHE_BYTES, push_highlights,
 };
-use crate::syntax::{Highlight, MAX_TOKENS, SYNTAX_GAUGE, SyntaxTheme, rest_syntax_cache};
+#[cfg(any(feature = "markdown", test))]
+use crate::syntax::ThemedSpans;
+use crate::syntax::{Highlight, MAX_TOKENS, SYNTAX_GAUGE, SyntaxTheme, VerifiedSyntaxStream, rest_syntax_cache};
 
 /// Commits an idle streaming session stays cached during sustained drawing before active eviction
 /// once retained stream state exceeds half of [`STREAM_CACHE_BYTES`].
@@ -102,13 +104,25 @@ impl Lexers {
         }
     }
 
-    fn find_stream(&mut self, lang: Lang, code: &str) -> Option<usize> {
+    fn find_stream(&mut self, lang: Lang, code: &str, verified: Option<VerifiedSyntaxStream>) -> Option<usize> {
         let mut best: Option<(usize, usize)> = None;
-        for (i, s) in self.streams.iter_mut().enumerate() {
-            if s.session.inner().lang() == lang && s.continues(code) {
-                let len = s.settled_bytes;
-                if best.is_none_or(|(bi, bl)| (len, i) > (bl, bi)) {
-                    best = Some((i, len));
+        if let Some(key) = verified {
+            for (i, s) in self.streams.iter_mut().enumerate() {
+                if s.session.inner().lang() == lang && s.continues_verified(code, key) {
+                    let len = s.settled_bytes;
+                    if best.is_none_or(|(bi, bl)| (len, i) > (bl, bi)) {
+                        best = Some((i, len));
+                    }
+                }
+            }
+        }
+        if best.is_none() {
+            for (i, s) in self.streams.iter_mut().enumerate() {
+                if s.session.inner().lang() == lang && s.continues(code) {
+                    let len = s.settled_bytes;
+                    if best.is_none_or(|(bi, bl)| (len, i) > (bl, bi)) {
+                        best = Some((i, len));
+                    }
                 }
             }
         }
@@ -211,7 +225,7 @@ impl Lexers {
         self.sync_web_generation();
         self.last_provisional = false;
         // 1. Existing stream that continues `code` (longest settled prefix wins; ties go to MRU).
-        if let Some(i) = self.find_stream(lang, code) {
+        if let Some(i) = self.find_stream(lang, code, None) {
             self.streams[i].update_continuing(code);
             let faulted = self.streams[i].is_faulted();
             self.last_provisional = faulted;
@@ -261,7 +275,7 @@ impl Lexers {
     pub(in crate::syntax) fn highlights_streaming_rc(&mut self, lang: Lang, code: &str) -> Rc<[Highlight]> {
         self.sync_web_generation();
         self.last_provisional = false;
-        if let Some(i) = self.find_stream(lang, code) {
+        if let Some(i) = self.find_stream(lang, code, None) {
             self.streams[i].update_continuing(code);
             let faulted = self.streams[i].is_faulted();
             self.last_provisional = faulted;
@@ -338,11 +352,18 @@ impl Lexers {
         out
     }
 
-    fn with_multiline_stream<T>(&mut self, lang: Lang, code: &str, f: impl FnOnce(&mut CachedStream) -> T) -> Option<T> {
+    fn with_multiline_stream<T>(
+        &mut self,
+        lang: Lang,
+        code: &str,
+        verified: Option<VerifiedSyntaxStream>,
+        f: impl FnOnce(&mut CachedStream) -> T,
+    ) -> Option<T> {
         self.sync_web_generation();
         self.last_provisional = false;
-        if let Some(i) = self.find_stream(lang, code) {
+        if let Some(i) = self.find_stream(lang, code, verified) {
             self.streams[i].update_continuing(code);
+            self.streams[i].verified = verified;
             let faulted = self.streams[i].is_faulted();
             self.last_provisional = faulted;
             let out = f(&mut self.streams[i]);
@@ -368,6 +389,7 @@ impl Lexers {
                 self.streams[i..].rotate_left(1);
             }
             self.streams[back].reset(code);
+            self.streams[back].verified = verified;
             let faulted = self.streams[back].is_faulted();
             self.last_provisional = faulted;
             let out = f(&mut self.streams[back]);
@@ -377,6 +399,7 @@ impl Lexers {
             out
         } else {
             let mut cs = CachedStream::from_code(lang, code);
+            cs.verified = verified;
             let faulted = cs.is_faulted();
             self.last_provisional = faulted;
             let out = f(&mut cs);
@@ -398,8 +421,9 @@ impl Lexers {
         code: &str,
         theme: &SyntaxTheme,
         offset: usize,
+        verified: Option<VerifiedSyntaxStream>,
     ) -> rune::text::CertifiedSpans {
-        if let Some(out) = self.with_multiline_stream(lang, code, |s| s.certified_spans(theme, offset)) {
+        if let Some(out) = self.with_multiline_stream(lang, code, verified, |s| s.certified_spans(theme, offset)) {
             return out;
         }
         let hl = self.highlights_streaming_rc(lang, code);
@@ -417,11 +441,34 @@ impl Lexers {
         theme: &SyntaxTheme,
         offset: usize,
     ) -> Option<Rc<[rune::ColorSpan]>> {
-        if let Some(out) = self.with_multiline_stream(lang, code, |s| s.color_spans(theme, offset)) {
+        if let Some(out) = self.with_multiline_stream(lang, code, None, |s| s.color_spans(theme, offset)) {
             return out;
         }
         let hl = self.highlights_streaming_rc(lang, code);
         theme.color_spans_shared(&hl, offset)
+    }
+
+    /// Converts a live, still-growing code prefix into [`ThemedSpans`] in a single lookup,
+    /// returning compact `Color` spans when no emitted token sets a font weight and shared `Full`
+    /// spans otherwise without cloning `Vec<Span>` across unchanged mid-line tokens.
+    #[cfg(any(feature = "markdown", test))]
+    pub(in crate::syntax) fn themed_spans_streaming(
+        &mut self,
+        lang: Lang,
+        code: &str,
+        theme: &SyntaxTheme,
+        offset: usize,
+        verified: Option<VerifiedSyntaxStream>,
+    ) -> ThemedSpans {
+        if let Some(out) = self.with_multiline_stream(lang, code, verified, |s| s.themed_spans(theme, offset)) {
+            return out;
+        }
+        let hl = self.highlights_streaming_rc(lang, code);
+        if theme.has_weights_in(&hl) {
+            ThemedSpans::Full(theme.spans(&hl, offset).into())
+        } else {
+            ThemedSpans::Color(theme.color_spans(&hl, offset).into())
+        }
     }
 
     pub(in crate::syntax) fn trim_unused(&mut self) {

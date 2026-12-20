@@ -10,8 +10,8 @@ use rune_highlights::Lang;
 
 use super::{
     CACHE, CachedThemedSpans, Entry, Highlight, Highlighter, MAX_TOKENS, SHARED_SPAN_CACHE,
-    SharedSource, SyntaxTheme, ThemedSpanEntry, ThemedSpans, builtin_rc, cache_id_with_web_gen,
-    coloured_prefix, hash_of, known,
+    SharedSource, SyntaxTheme, ThemedSpanEntry, ThemedSpans, VerifiedSyntaxStream, builtin_rc,
+    cache_id_with_web_gen, coloured_prefix, hash_of, known,
 };
 #[cfg(feature = "syntax")]
 use super::stream::LEXERS;
@@ -325,6 +325,29 @@ impl Highlighter {
         theme.certified_spans(&highlights, offset)
     }
 
+    /// Themed [`ThemedSpans`] for a still-growing streaming code prefix in a single streaming
+    /// lookup, returning compact `Color` spans when unweighted and cached shared `Full` spans when
+    /// any emitted token sets a font weight in `theme`.
+    #[cfg(any(feature = "markdown", test))]
+    pub(crate) fn themed_spans_streaming(
+        &self,
+        lang: Option<&str>,
+        code: &str,
+        theme: &SyntaxTheme,
+        offset: usize,
+        verified: Option<VerifiedSyntaxStream>,
+    ) -> ThemedSpans {
+        if self.f.is_some() {
+            return self.shared_themed_spans(lang, code, theme, offset);
+        }
+        let code = coloured_prefix(code);
+        if code.is_empty() {
+            clear_builtin_provisional();
+            return ThemedSpans::Color(Rc::from([]));
+        }
+        builtin_streaming_themed_spans(lang, code, theme, offset, verified)
+    }
+
     /// Themed [`CertifiedSpans`](rune::text::CertifiedSpans) for a still-growing streaming code
     /// prefix, reusing [`Highlighter::builtin`]'s incremental settled-line frontier when unchanged
     /// without inserting superseded prefixes into the settled highlight cache.
@@ -335,6 +358,17 @@ impl Highlighter {
         theme: &SyntaxTheme,
         offset: usize,
     ) -> rune::text::CertifiedSpans {
+        self.certified_spans_streaming_verified(lang, code, theme, offset, None)
+    }
+
+    pub(crate) fn certified_spans_streaming_verified(
+        &self,
+        lang: Option<&str>,
+        code: &str,
+        theme: &SyntaxTheme,
+        offset: usize,
+        verified: Option<VerifiedSyntaxStream>,
+    ) -> rune::text::CertifiedSpans {
         if self.f.is_some() {
             return self.certified_spans(lang, code, theme, offset);
         }
@@ -343,7 +377,7 @@ impl Highlighter {
             clear_builtin_provisional();
             return rune::text::CertifiedSpans::new();
         }
-        builtin_streaming_certified_spans(lang, code, theme, offset)
+        builtin_streaming_certified_spans(lang, code, theme, offset, verified)
     }
 
     /// Whether this is [`Highlighter::builtin`], which leaves languages [`known`] doesn't list plain.
@@ -485,11 +519,39 @@ fn builtin_streaming_rc(lang: Option<&str>, code: &str) -> Rc<[Highlight]> {
     }
 }
 
+#[cfg(any(feature = "markdown", test))]
+fn builtin_streaming_themed_spans(
+    lang: Option<&str>,
+    code: &str,
+    theme: &SyntaxTheme,
+    offset: usize,
+    verified: Option<VerifiedSyntaxStream>,
+) -> ThemedSpans {
+    #[cfg(feature = "syntax")]
+    {
+        let Some(lang) = lang.map(Lang::from_name_or_auto).filter(|&l| l != Lang::PLAIN) else {
+            clear_builtin_provisional();
+            return ThemedSpans::Color(Rc::from([]));
+        };
+        if code.is_empty() {
+            clear_builtin_provisional();
+            return ThemedSpans::Color(Rc::from([]));
+        }
+        LEXERS.with_borrow_mut(|l| l.themed_spans_streaming(lang, code, theme, offset, verified))
+    }
+    #[cfg(not(feature = "syntax"))]
+    {
+        let _ = (lang, code, theme, offset, verified);
+        ThemedSpans::Color(Rc::from([]))
+    }
+}
+
 fn builtin_streaming_certified_spans(
     lang: Option<&str>,
     code: &str,
     theme: &SyntaxTheme,
     offset: usize,
+    verified: Option<VerifiedSyntaxStream>,
 ) -> rune::text::CertifiedSpans {
     #[cfg(feature = "syntax")]
     {
@@ -501,11 +563,11 @@ fn builtin_streaming_certified_spans(
             clear_builtin_provisional();
             return rune::text::CertifiedSpans::new();
         }
-        LEXERS.with_borrow_mut(|l| l.certified_spans_streaming(lang, code, theme, offset))
+        LEXERS.with_borrow_mut(|l| l.certified_spans_streaming(lang, code, theme, offset, verified))
     }
     #[cfg(not(feature = "syntax"))]
     {
-        let _ = (lang, code, theme, offset);
+        let _ = (lang, code, theme, offset, verified);
         rune::text::CertifiedSpans::new()
     }
 }

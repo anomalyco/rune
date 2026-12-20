@@ -671,3 +671,190 @@ fn shared_span_cache_unifies_weighted_and_unweighted_lookups() {
 
     rest_syntax_cache();
 }
+
+#[cfg(feature = "syntax")]
+#[test]
+fn verified_themed_spans_streaming_skips_prefix_rehash_reuses_full_rc_and_rechecks_on_invalidation() {
+    let key = |source_id, epoch, src_start, flags| VerifiedSyntaxStream {
+        source_id,
+        epoch,
+        src_start,
+        flags,
+    };
+    let expect_full = |t: ThemedSpans| -> Rc<[rune::Span]> {
+        match t {
+            ThemedSpans::Full(r) => r,
+            ThemedSpans::Color(_) => panic!("expected Full spans"),
+        }
+    };
+    let expect_color = |t: ThemedSpans| -> Rc<[rune::ColorSpan]> {
+        match t {
+            ThemedSpans::Color(r) => r,
+            ThemedSpans::Full(_) => panic!("expected Color spans"),
+        }
+    };
+    let fresh_spans = |lang: &str, code: &str, theme: &SyntaxTheme| -> Vec<rune::Span> {
+        let raw = lex_builtin_uncached(Some(lang), code);
+        let mut hl = Vec::new();
+        let mut capped = false;
+        push_highlights(&mut hl, &mut capped, &raw);
+        theme.spans(&hl, 0)
+    };
+
+    let hl = Highlighter::builtin();
+    let plain = SyntaxTheme::neutral(true);
+    let kw_bold = plain.with_weight(Syntax::Keyword, 700.0);
+    let heading_bold = plain.with_weight(Syntax::Heading, 700.0);
+
+    // 1. Weighted Rust stream with multiline comment, multiline string, and raw string:
+    //    exact parity with fresh uncached highlight, zero prefix re-hashes on verified appends,
+    //    Rc::ptr_eq reuse on unchanged prefixes, and delta-only span conversion on new lines.
+    rest_syntax_cache();
+    let k1 = key(101, 1, 8, 1);
+    let rust_chunks = [
+        "/* open block\n   comment */\nlet s = \"multi\nline\";\n",
+        "let r = r#\"raw\n",
+        "string\"#;\nlet x = ",
+        "42;\n",
+    ];
+    let mut live = String::new();
+    let mut prev_full: Option<Rc<[rune::Span]>> = None;
+    for (idx, chunk) in rust_chunks.iter().enumerate() {
+        live.push_str(chunk);
+        reset_stream_prefix_hash_calls();
+        let got = expect_full(hl.themed_spans_streaming(Some("rust"), &live, &kw_bold, 0, Some(k1)));
+        if idx > 0 {
+            assert_eq!(reset_stream_prefix_hash_calls(), 0, "verified append {idx} must skip prefix rehash");
+        }
+        assert_eq!(got.as_ref(), fresh_spans("rust", &live, &kw_bold).as_slice(), "parity at chunk {idx}");
+
+        // Unchanged prefix (mid-line steady `coloured`) hits Rc::ptr_eq with 0 conversions & 0 hashes.
+        reset_span_proof_stats();
+        reset_stream_prefix_hash_calls();
+        let again = expect_full(hl.themed_spans_streaming(Some("rust"), &live, &kw_bold, 0, Some(k1)));
+        assert!(Rc::ptr_eq(&got, &again), "unchanged weighted prefix must reuse Rc<[Span]>");
+        assert_eq!(reset_span_proof_stats().converted, 0);
+        assert_eq!(reset_stream_prefix_hash_calls(), 0);
+        prev_full = Some(got);
+    }
+    let before_new_line = prev_full.unwrap();
+    live.push_str("let y = x + 1;\n");
+    reset_span_proof_stats();
+    reset_stream_prefix_hash_calls();
+    let after_new_line = expect_full(hl.themed_spans_streaming(Some("rust"), &live, &kw_bold, 0, Some(k1)));
+    assert_eq!(reset_stream_prefix_hash_calls(), 0);
+    assert_eq!(
+        reset_span_proof_stats().converted as usize,
+        after_new_line.len() - before_new_line.len(),
+        "new line must convert only delta weighted spans",
+    );
+    // Gauge accounts for cached Full Rc<[Span]> bytes immediately, before `fresh_spans` re-syncs it.
+    LEXERS.with_borrow(|l| {
+        if procwatch::gauges_enabled() {
+            let expected: usize = l.whole.heap_bytes()
+                + l.streams.iter().map(CachedStream::extra_bytes).sum::<usize>()
+                + l.last.iter().map(|(_, s)| s.capacity()).sum::<usize>()
+                + l.single_line_bytes();
+            assert_eq!(l.gauge.bytes(), expected);
+        }
+    });
+    assert_eq!(after_new_line.as_ref(), fresh_spans("rust", &live, &kw_bold).as_slice());
+
+    // 2. Unused weight stays ColorSpan; adding a weighted tail switches to Full; replacing it reverts.
+    rest_syntax_cache();
+    let km = key(102, 1, 12, 1);
+    let c0 = expect_color(hl.themed_spans_streaming(Some("markdown"), "plain text\n", &heading_bold, 0, Some(km)));
+    reset_stream_prefix_hash_calls();
+    let c0_again = expect_color(hl.themed_spans_streaming(Some("markdown"), "plain text\n", &heading_bold, 0, Some(km)));
+    assert!(Rc::ptr_eq(&c0, &c0_again));
+    assert_eq!(reset_stream_prefix_hash_calls(), 0);
+
+    let f_head = expect_full(hl.themed_spans_streaming(Some("markdown"), "plain text\n# Title", &heading_bold, 0, Some(km)));
+    assert!(f_head.iter().any(|sp| sp.weight == Some(700.0)));
+    assert_eq!(reset_stream_prefix_hash_calls(), 0);
+    let f_head_again = expect_full(hl.themed_spans_streaming(Some("markdown"), "plain text\n# Title", &heading_bold, 0, Some(km)));
+    assert!(Rc::ptr_eq(&f_head, &f_head_again));
+    assert_eq!(reset_stream_prefix_hash_calls(), 0);
+
+    // Reverting to a shorter/unweighted tail re-checks via full prefix hash and returns ColorSpan.
+    let c_reverted = expect_color(hl.themed_spans_streaming(Some("markdown"), "plain text\nok", &heading_bold, 0, Some(km)));
+    assert!(reset_stream_prefix_hash_calls() > 0, "shorter tail must fall back to prefix hash");
+    assert_eq!(
+        c_reverted.iter().copied().map(rune::ColorSpan::to_span).collect::<Vec<_>>(),
+        fresh_spans("markdown", "plain text\nok", &heading_bold),
+    );
+
+    // 3. Same-length mid-prefix rewrite (beyond 64-byte head/tail sentinels) is caught on src_start,
+    //    epoch, flags change, or after an unverified interleaved extension.
+    let head = "// head_segment ".repeat(6);
+    let tail = "// tail_segment ".repeat(6);
+    let mid_a = "let val = 1111;\n".repeat(6);
+    let mid_b = "//  val = 1111;\n".repeat(6);
+    assert_eq!(mid_a.len(), mid_b.len());
+    let base_a = format!("{head}\n{mid_a}{tail}\n");
+    let grown_a = format!("{base_a}let tail_a = 1;\n");
+    let edited_b = format!("{head}\n{mid_b}{tail}\nlet tail_a = 1;\n");
+    let want_a = fresh_spans("rust", &grown_a, &kw_bold);
+    let want_b = fresh_spans("rust", &edited_b, &kw_bold);
+    assert_ne!(want_a, want_b);
+
+    for (label, next_key) in [
+        ("src_start", key(200, 1, 99, 1)),
+        ("epoch", key(200, 2, 8, 1)),
+        ("flags", key(200, 1, 8, 2)),
+    ] {
+        rest_syntax_cache();
+        let seed_key = key(200, 1, 8, 1);
+        drop(hl.themed_spans_streaming(Some("rust"), &base_a, &kw_bold, 0, Some(seed_key)));
+        reset_stream_prefix_hash_calls();
+        let got_a = expect_full(hl.themed_spans_streaming(Some("rust"), &grown_a, &kw_bold, 0, Some(seed_key)));
+        assert_eq!(reset_stream_prefix_hash_calls(), 0);
+        assert_eq!(got_a.as_ref(), want_a.as_slice());
+
+        reset_stream_prefix_hash_calls();
+        let got_b = expect_full(hl.themed_spans_streaming(Some("rust"), &edited_b, &kw_bold, 0, Some(next_key)));
+        assert!(reset_stream_prefix_hash_calls() > 0, "{label} change must re-verify prefix hash");
+        assert_eq!(got_b.as_ref(), want_b.as_slice(), "{label} change must re-highlight edited prefix");
+    }
+
+    // Unverified continuation clears `verified` so a later call with the old key re-hashes.
+    rest_syntax_cache();
+    let k_u = key(300, 1, 8, 1);
+    let seed_short = format!("{head}\n");
+    drop(hl.themed_spans_streaming(Some("rust"), &seed_short, &kw_bold, 0, Some(k_u)));
+    reset_stream_prefix_hash_calls();
+    drop(hl.themed_spans_streaming(Some("rust"), &grown_a, &kw_bold, 0, None));
+    assert!(reset_stream_prefix_hash_calls() > 0, "unverified extension must hash prefix");
+    reset_stream_prefix_hash_calls();
+    let mutated = format!("{edited_b}let extra = 2;\n");
+    let got_mut = expect_full(hl.themed_spans_streaming(Some("rust"), &mutated, &kw_bold, 0, Some(k_u)));
+    assert!(reset_stream_prefix_hash_calls() > 0, "old key after unverified update must re-verify");
+    assert_eq!(got_mut.as_ref(), fresh_spans("rust", &mutated, &kw_bold).as_slice());
+
+    // 4. CRLF parity across verified appends, bounded LRU, and rest_syntax_cache() cleanup.
+    rest_syntax_cache();
+    let k_crlf = key(400, 1, 0, 1);
+    let crlf1 = format!("{head}\r\nlet a = 1;\r\n");
+    let crlf2 = format!("{crlf1}let b = \"hi\";\r\n");
+    drop(hl.themed_spans_streaming(Some("rust"), &crlf1, &plain, 0, Some(k_crlf)));
+    reset_stream_prefix_hash_calls();
+    let crlf_got = expect_color(hl.themed_spans_streaming(Some("rust"), &crlf2, &plain, 0, Some(k_crlf)));
+    assert_eq!(reset_stream_prefix_hash_calls(), 0);
+    assert_eq!(
+        crlf_got.iter().copied().map(rune::ColorSpan::to_span).collect::<Vec<_>>(),
+        fresh_spans("rust", &crlf2, &plain),
+    );
+
+    for i in 0..(MAX_STREAMS + 2) {
+        let src = format!("// distinct stream {i}\nlet v = {i};\n");
+        drop(hl.themed_spans_streaming(Some("rust"), &src, &plain, 0, Some(key(500 + i as u64, 1, 0, 1))));
+    }
+    LEXERS.with_borrow(|l| assert!(l.streams.len() <= MAX_STREAMS));
+    rest_syntax_cache();
+    LEXERS.with_borrow(|l| {
+        assert!(l.streams.is_empty());
+        if procwatch::gauges_enabled() {
+            assert_eq!(l.gauge.bytes(), 0);
+        }
+    });
+}
