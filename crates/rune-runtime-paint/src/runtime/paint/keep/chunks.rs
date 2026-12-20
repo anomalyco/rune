@@ -606,7 +606,19 @@ impl LoopSpatialPatch {
             }
         }
         sp.draw_chunks_stamp = post_stamp;
-        let (frame_gen, prev_gen) = (next_generation(), sp.last_damage_gen);
+        let prev_gen = sp.last_damage_gen;
+        // Preserve `last_damage_gen` on clean empty-`patched` ticks: the host leaves
+        // `state.looped = None` and `quiet.rs` may skip presenting the tick, so advancing the
+        // generation here would leave `Damage::last_spatial_frame_id` behind and cause a
+        // `"spatial gap"` bailout on the next changed frame. When a clean empty tick is presented,
+        // `plan_from_spatial_hints` takes its `same_frame` branch if `prev_gen` matches and still
+        // fails closed with `"spatial gap"` otherwise. Non-empty `patched` (even when clipped)
+        // sets `state.looped = Some(_)` so `quiet.rs` does not skip presenting it.
+        let frame_gen = if patched.is_empty() && fail.is_none() && self.size.is_some() && prev_gen != 0 {
+            prev_gen
+        } else {
+            next_generation()
+        };
         let stamp = DamageHintsStamp {
             instances: post_stamp,
             spatial_hash: sp.content_hash(),
