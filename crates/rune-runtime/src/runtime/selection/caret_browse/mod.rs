@@ -164,8 +164,11 @@ impl RuntimeCore {
         let (Some(ai), Some(fi)) = (self.live(&anchor_path), self.live(&focus_path)) else {
             return false;
         };
-        self.ensure_text_layout(ai);
-        self.ensure_text_layout(fi);
+        if self.tree.has_released_text_layouts {
+            for idx in ai.min(fi)..=ai.max(fi) {
+                self.ensure_text_layout(idx);
+            }
+        }
         let a_content = self.content_of(ai).to_owned();
         let a = a_content.floor_char_boundary(anchor.min(a_content.len()));
         let f_content = self.content_of(fi).to_owned();
@@ -194,6 +197,7 @@ impl RuntimeCore {
         }
         let texts = self.caret_browsing_texts(host);
         let Some(&first) = texts.first() else { return };
+        self.ensure_text_layout(first);
         let path = self.tree.node(first).path.clone();
         let content = self.content_of(first).to_owned();
         self.select_step(phase::Event::Select(phase::Selection::new(path.to_string(), content, (0, 0), (0, 0))));
@@ -743,6 +747,7 @@ impl RuntimeCore {
     /// affinity `dest_aff` and goal `goal_x`, extending from `extend_from` when given (Shift) and
     /// replacing the selection otherwise; then it follows the caret.
     #[doc(hidden)] pub fn land_caret(&mut self, dest_node: usize, dest_byte: usize, dest_aff: crate::text::Affinity, goal_x: Option<f32>, extend_from: Option<EndRef>) {
+        self.ensure_text_layout(dest_node);
         let dest_path = self.tree.node(dest_node).path.clone();
         let dest_content = self.content_of(dest_node).to_owned();
         let dest_byte = dest_content.floor_char_boundary(dest_byte.min(dest_content.len()));

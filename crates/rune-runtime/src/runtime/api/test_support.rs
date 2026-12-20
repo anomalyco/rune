@@ -51,6 +51,7 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     #[doc(hidden)] pub fn capture_text_flight(&mut self, source: String, target: String) {
         let c = self.core_mut();
+        c.ensure_released_text_for_selector(&source, false);
         c.motion.capture_text_flight(&c.tree, c.tree.geom(&c.commit.layout), &mut c.paint, &mut c.text, c.env.scale, c.viewport, c.t, source, target);
     }
 

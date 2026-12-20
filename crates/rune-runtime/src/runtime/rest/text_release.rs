@@ -121,13 +121,13 @@ fn ensure_node_text_layout(
     tables: &types::NodeTables,
     geom: types::NodeGeom<'_>,
     scale: f32,
-) {
+) -> bool {
     if !n.layout_released() {
-        return;
+        return false;
     }
     if !n.has_text() || n.deferred_offscreen() || n.text_layout().is_some() {
         n.set_layout_released(false);
-        return;
+        return false;
     }
     let prev_epoch = n.text_epoch();
     let ins = geom.inset(n);
@@ -135,6 +135,7 @@ fn ensure_node_text_layout(
     relayout::lay_out_text(text, n, tables, geom, w, scale);
     n.set_layout_released(false);
     n.set_text_epoch(prev_epoch);
+    true
 }
 
 impl RuntimeCore {
@@ -231,6 +232,13 @@ impl RuntimeCore {
                 }
                 let id = n.id;
                 if self.paint.inh_scratch.get(i).is_some_and(|h| h.in_cache())
+                    || (self.tree.has_cache
+                        && self
+                            .paint
+                            .cache_inside_scratch
+                            .get(i)
+                            .copied()
+                            .unwrap_or(false))
                     || (has_keep && hooks::paint::keep_rec_has_instances(&self.paint, i, total_len))
                     || !self.tree.is_present(i)
                     || self.subtree_exiting(i)
@@ -264,6 +272,7 @@ impl RuntimeCore {
         }
         if released_any {
             self.tree.has_released_text_layouts = true;
+            self.tree.text_release_gen = self.tree.text_release_gen.wrapping_add(1);
         } else if !any_already_released {
             self.tree.has_released_text_layouts = false;
         }
@@ -296,7 +305,9 @@ impl RuntimeCore {
             &tree.hidden_boxes,
             &tree.root_origins,
         );
-        ensure_node_text_layout(text, &mut tree.nodes[i], &tree.tables, geom, env.scale);
+        if ensure_node_text_layout(text, &mut tree.nodes[i], &tree.tables, geom, env.scale) {
+            tree.text_release_gen = tree.text_release_gen.wrapping_add(1);
+        }
     }
 
     /// Lazily rematerializes any released text layouts inside the present subtree rooted at `root`.
@@ -384,10 +395,86 @@ impl RuntimeCore {
         if self.tree.has_released_text_layouts {
             let geom =
                 types::NodeGeom::curr(layout, overrides, &self.tree.exiting_boxes, &[], origins);
+            let mut restored = false;
             for n in nodes.iter_mut() {
-                ensure_node_text_layout(&mut self.text, n, &self.tree.tables, geom, self.env.scale);
+                restored |= ensure_node_text_layout(
+                    &mut self.text,
+                    n,
+                    &self.tree.tables,
+                    geom,
+                    self.env.scale,
+                );
+            }
+            if restored {
+                self.tree.text_release_gen = self.tree.text_release_gen.wrapping_add(1);
             }
         }
         true
+    }
+
+    /// Ensures released text layouts for the first node matching flight selector `selector` (and
+    /// its subtree when `subtree` is `true`, as used by `Tx::launch`).
+    #[inline]
+    #[doc(hidden)]
+    pub fn ensure_released_text_for_selector(&mut self, selector: &str, subtree: bool) {
+        if !self.tree.has_released_text_layouts {
+            return;
+        }
+        let Some(i) = self
+            .tree
+            .nodes
+            .iter()
+            .position(|n| crate::flight::selects(selector, &n.path, n.key.as_deref()))
+        else {
+            return;
+        };
+        if subtree {
+            let end = eager_scroll_cull::subtree_end(&self.tree.nodes, i);
+            for j in i..end {
+                self.ensure_text_layout(j);
+            }
+        } else {
+            self.ensure_text_layout(i);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_released_text_for_tx_flights_cold(&mut self, tx: &crate::el::Tx) {
+        let Some(cold) = tx.cold() else {
+            return;
+        };
+        for (source, _) in &cold.text_flights {
+            self.ensure_released_text_for_selector(source, false);
+        }
+        for req in &cold.launches {
+            self.ensure_released_text_for_selector(&req.source, true);
+        }
+    }
+
+    /// Ensures released text layouts for any `Tx::fly_text` or `Tx::launch` sources, then captures
+    /// pending flights into `self.motion`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn capture_flights_from_tx(&mut self, tx: &mut crate::el::Tx) {
+        if self.tree.has_released_text_layouts
+            && tx
+                .cold()
+                .is_some_and(|c| !c.text_flights.is_empty() || !c.launches.is_empty())
+        {
+            self.ensure_released_text_for_tx_flights_cold(tx);
+        }
+        let tracing = self.tracing();
+        self.motion.capture_flights(
+            &self.tree,
+            self.tree.geom(&self.commit.layout),
+            &mut self.paint,
+            &mut self.text,
+            self.env.scale,
+            self.viewport,
+            self.t,
+            tracing,
+            tx,
+        );
     }
 }

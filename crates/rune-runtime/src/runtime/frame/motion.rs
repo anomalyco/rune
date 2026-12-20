@@ -711,17 +711,7 @@ impl RuntimeCore {
             };
             self.commit
                 .set_state_unchanged(!self.commit.dirty && !self.scroll_tell_pending() && self.commit.commits > 0);
-            let tracing = self.tracing();
-            self.motion.capture_flights(
-                &self.tree, self.tree.geom(&self.commit.layout),
-                &mut self.paint,
-                &mut self.text,
-                self.env.scale,
-                self.viewport,
-                self.t,
-                tracing,
-                &mut tx,
-            );
+            self.capture_flights_from_tx(&mut tx);
             self.capture_highlight_read_anchors(&mut tx);
             self.capture_keeps(&mut tx);
             tx.unprompted = self.motion.motion_needs_cause();

@@ -583,6 +583,11 @@ impl RuntimeCore {
             self.reveal_row(app, &ScrollReveal::into_view(None, path), true, &[]);
             self.step_scroll(0.0);
         }
+        if self.tree.has_released_text_layouts
+            && let Some((fi, _, _)) = self.caret_browse_focus_in(&self.tree.nodes).or_else(|| self.selectable_focus_mounted())
+        {
+            self.ensure_text_layout(fi);
+        }
         let follow_target = |rt: &Self| -> Option<(usize, [f32; 4])> {
             if let Some((fi, byte, affinity)) = rt.caret_browse_focus_in(&rt.tree.nodes) {
                 return rt.caret_browse_node_rect(&rt.tree.nodes, fi, byte, affinity).map(|r| (fi, r));

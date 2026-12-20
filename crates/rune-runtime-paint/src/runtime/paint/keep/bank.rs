@@ -217,7 +217,7 @@ fn resolve_resting_top_down(
 /// epoch changes, or shared paint-key / sticky-state transitions).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct StampGuard {
-    pub(super) text_fill_gen: u64,
+    pub(super) text_fill_gen: u64, pub(super) text_release_gen: u64,
     pub(super) eager_cull_release_gen: u64,
     pub(super) defer_patch_gen: u64,
     pub(super) defer_flag_gen: u64,

@@ -5,8 +5,8 @@ use std::collections::HashSet;
 
 use crate::text::{PositionedText, TextLayout};
 use crate::{
-    Color, Cx, El, Env, Runtime, ScrollSpec, TextEdit, TextHighlight, TextPath, TextStyle, col, el,
-    memo, positioned_text, text, text_input,
+    Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, ScrollSpec, TextEdit, TextHighlight,
+    TextPath, TextStyle, col, el, memo, positioned_text, text, text_input,
 };
 
 fn body_style() -> TextStyle {
@@ -513,4 +513,257 @@ fn rest_release_preserved_across_update_and_reused_without_losing_text() {
         bytemuck::cast_slice::<_, u8>(&rt.instances),
         bytemuck::cast_slice::<_, u8>(&control.instances),
     );
+}
+
+#[test]
+fn rest_release_bank_stamp_incremental_capture_stays_in_sync() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+
+    fn view(lit: &bool, _: &mut Cx<bool>) -> El {
+        let body = memo("body", 1u32, || {
+            col().key("body").w_full().children((0..140).map(|i| {
+                text(format!(
+                    "Bank stamp row {i:03}: offscreen text layout tracked across incremental builds."
+                ))
+                .key(format!("p-{i}"))
+                .font(body_style())
+                .color(Color::WHITE)
+                .wrap()
+                .w_full()
+            }))
+        });
+        col()
+            .key("root")
+            .size(320.0, 212.0)
+            .child(el().key("dot").size(8.0, 8.0).fill(if *lit {
+                Color::WHITE
+            } else {
+                Color::BLACK
+            }))
+            .child(
+                col()
+                    .key("scroll")
+                    .h(200.0)
+                    .w_full()
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(body),
+            )
+    }
+
+    let mut rt = Runtime::new(false, view, (320.0, 212.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let gen0 = rt.core().tree.text_release_gen;
+
+    rt.rest();
+    let gen1 = rt.core().tree.text_release_gen;
+    assert!(
+        gen1 > gen0,
+        "releasing layouts must advance text_release_gen"
+    );
+
+    // Repeated rest is a no-op and must not bump text_release_gen.
+    rt.rest();
+    assert_eq!(rt.core().tree.text_release_gen, gen1);
+
+    // Full build with released offscreen node populates prev_bank_stamps + prev_stamp_guard.
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let p120 = node_idx(&rt, "p-120");
+    assert!(rt.core().tree.nodes[p120].layout_released());
+
+    // Rematerialize offscreen node without bumping its epoch; incremental BankStamp capture must
+    // see the bumped text_release_gen and fall back to capture_all without diverging.
+    rt.core_mut().ensure_text_layout(p120);
+    let gen2 = rt.core().tree.text_release_gen;
+    assert!(
+        gen2 > gen1,
+        "ensure_text_layout must advance text_release_gen"
+    );
+    rt.core_mut().ensure_text_layout(p120);
+    assert_eq!(rt.core().tree.text_release_gen, gen2);
+
+    rt.update(|lit, tx| {
+        tx.instant();
+        *lit = true;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.core().tree.nodes[node_idx(&rt, "p-120")]
+            .text_layout()
+            .is_some()
+    );
+}
+
+#[test]
+fn rest_release_caret_browse_doc_end_scrolls_to_released_node() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("scroll")
+            .size(320.0, 200.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .caret_browsing(true)
+            .children((0..140).map(|i| {
+                text(format!(
+                    "Caret row {i:03}: document body line for caret-browse DocEnd navigation."
+                ))
+                .key(format!("p-{i}"))
+                .font(body_style())
+                .color(Color::WHITE)
+                .wrap()
+                .w_full()
+                .selectable(true)
+            }))
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.key(KeyEvent {
+        key: Key::Tab,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    let scroll_id = rt.core().tree.nodes[node_idx(&rt, "scroll")].id;
+    assert_eq!(
+        rt.core()
+            .scroll
+            .scrolls
+            .get(&scroll_id)
+            .map_or(0.0, |s| s.offset),
+        0.0
+    );
+
+    rt.rest();
+    let last = node_idx(&rt, "p-139");
+    assert!(rt.core().tree.nodes[last].layout_released());
+    assert!(rt.core().tree.nodes[last].text_layout().is_none());
+
+    let doc_end = if cfg!(target_os = "macos") {
+        KeyEvent {
+            key: Key::Down,
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        }
+    } else {
+        KeyEvent {
+            key: Key::End,
+            mods: Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        }
+    };
+    rt.key(doc_end);
+    rt.frame(1.0 / 60.0);
+
+    assert!(rt.core().tree.nodes[last].text_layout().is_some());
+    assert!(!rt.core().tree.nodes[last].layout_released());
+    let offset = rt
+        .core()
+        .scroll
+        .scrolls
+        .get(&scroll_id)
+        .map_or(0.0, |s| s.offset);
+    assert!(
+        offset > 0.0,
+        "DocEnd must scroll toward the released target node (offset={offset})"
+    );
+}
+
+#[test]
+fn rest_release_apply_select_request_populates_selection_boxes() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("scroll")
+            .size(320.0, 200.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .selection_group(true)
+            .children((0..140).map(|i| {
+                text(format!(
+                    "Select request row {i:03}: programmatic selection rematerializes layout."
+                ))
+                .key(format!("p-{i}"))
+                .font(body_style())
+                .color(Color::WHITE)
+                .wrap()
+                .w_full()
+                .selectable(true)
+            }))
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.rest();
+    let p120 = node_idx(&rt, "p-120");
+    assert!(rt.core().tree.nodes[p120].layout_released());
+    assert!(rt.core().tree.nodes[p120].text_layout().is_none());
+
+    rt.update(|_, tx| tx.select_text("p-120", 0..14));
+    rt.frame(1.0 / 60.0);
+
+    assert!(
+        rt.core().tree.nodes[node_idx(&rt, "p-120")]
+            .text_layout()
+            .is_some()
+    );
+    assert_eq!(rt.selected_text().as_deref(), Some("Select request"));
+    assert!(
+        !rt.core().selection_boxes().is_empty(),
+        "Tx::select_text on a released range must populate selection_boxes()",
+    );
+}
+
+#[test]
+fn rest_release_keeps_cached_layer_descendants_warm() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mut items: Vec<El> = (0..140)
+            .map(|i| {
+                text(format!("Cache filler row {i:03} for offscreen padding."))
+                    .key(format!("p-{i}"))
+                    .font(body_style())
+                    .color(Color::WHITE)
+                    .wrap()
+                    .w_full()
+            })
+            .collect();
+        items.push(
+            el().key("cached-box").cache().child(
+                text("inside cache layer")
+                    .key("cached-text")
+                    .font(body_style())
+                    .color(Color::WHITE),
+            ),
+        );
+        col()
+            .key("scroll")
+            .size(320.0, 200.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .children(items)
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let cached_i = node_idx(&rt, "cached-text");
+    assert!(rt.core().tree.has_cache);
+    assert!(!rt.core().paint.was_seen(cached_i, false));
+    assert_eq!(
+        rt.core().paint.cache_inside_scratch.get(cached_i).copied(),
+        Some(true)
+    );
+
+    rt.rest();
+    let filler = node_idx(&rt, "p-80");
+    assert!(rt.core().tree.nodes[filler].text_layout().is_none());
+    assert!(rt.core().tree.nodes[filler].layout_released());
+    assert!(rt.core().tree.nodes[cached_i].text_layout().is_some());
+    assert!(!rt.core().tree.nodes[cached_i].layout_released());
 }
