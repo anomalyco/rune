@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use rune::{Color, El, TextHighlight, Transition, canvas, col, el, text};
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -187,9 +189,22 @@ impl Scene {
         let scale = self.scale;
         // A straight interpolation puts the label over both ports halfway through
         // a right-angle turn. Open the new ranks before closing the old ones.
-        let nodes: std::collections::HashMap<_, _> = self.pieces.iter()
-            .filter(|p| card && p.kind == Some(Kind::Node))
-            .map(|p| (p.key.as_str(), p)).collect();
+        // Keys embed user-authored Mermaid node IDs (and `edge::*` expects SipHash maps), so keep
+        // `std::collections::HashMap` for HashDoS resistance and pre-size to avoid rehashes.
+        let node_cap = if card {
+            self.pieces.iter().filter(|p| p.kind == Some(Kind::Node)).count()
+        } else {
+            0
+        };
+        let mut nodes: HashMap<&str, &Piece> = HashMap::with_capacity(node_cap);
+        if node_cap > 0 {
+            nodes.extend(
+                self.pieces
+                    .iter()
+                    .filter(|p| p.kind == Some(Kind::Node))
+                    .map(|p| (p.key.as_str(), p)),
+            );
+        }
         let rank = self.rank_motion();
         let fitted = |e: El, frame| {
             if !streaming { return e; }
@@ -209,10 +224,26 @@ impl Scene {
                 .origin(0.0, 0.0).scale(scale).transition(Transition::none()).a11y_hidden();
             body = body.child(fitted(unit, rank));
         }
-        let mut tags: std::collections::HashMap<_, _> = self.label_keys.iter().zip(&self.labels)
-            .filter(|((_, kind), _)| card && *kind == Some(Kind::Edge))
-            .filter_map(|((key, _), label)| Some((key.strip_suffix(".t0")?, edge::Tag::new(label))))
-            .collect();
+        // Edge-label keys also embed user-authored Mermaid IDs, so keep SipHash and pre-size.
+        let tag_cap = if card {
+            self.label_keys
+                .iter()
+                .take(self.labels.len())
+                .filter(|(key, kind)| *kind == Some(Kind::Edge) && key.ends_with(".t0"))
+                .count()
+        } else {
+            0
+        };
+        let mut tags = HashMap::with_capacity(tag_cap);
+        if tag_cap > 0 {
+            tags.extend(
+                self.label_keys
+                    .iter()
+                    .zip(&self.labels)
+                    .filter(|((_, kind), _)| *kind == Some(Kind::Edge))
+                    .filter_map(|((key, _), label)| Some((key.strip_suffix(".t0")?, edge::Tag::new(label)))),
+            );
+        }
         for p in &self.pieces {
             // Shapes and lines draw what the labels and the figure's description say.
             let mut piece = p.el(streaming, scale);
