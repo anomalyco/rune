@@ -173,11 +173,9 @@ fn run_style_for_span(base: crate::TextStyle, span: Option<&crate::text::Span>, 
 ) {
     let piece_start = piece.map_or(0, |p| if p.is_whole() { 0 } else { p.start });
     let is_whole = piece.is_none_or(crate::text::Piece::is_whole);
-    let layout_spans: Vec<&crate::text::Span> = spans
-        .iter()
-        .filter(|s| s.start < s.end && (s.weight.is_some() || s.mono || s.size.is_some() || s.italic || s.bg.is_some() || s.underline.is_some()))
-        .collect();
+    let layout_spans: Vec<_> = spans.iter().filter(|s| s.start < s.end && s.affects_shaping()).collect();
     let has_color_spans = spans.iter().any(|s| s.start < s.end && s.color.is_some());
+    let has_underline_spans = spans.iter().any(|s| s.start < s.end && s.underline.is_some_and(|c| c.a > 0.0));
     let in_clip = |x: f32, adv: f32| !(x + adv < clip[0] || x > clip[2]);
     let mut group_runs: Vec<crate::text::GlyphRunView<'_>> = Vec::new();
     let mut slice_clusters: Vec<(crate::text::ClusterView<'_>, f32, usize, bool)> = Vec::new();
@@ -243,24 +241,23 @@ fn run_style_for_span(base: crate::TextStyle, span: Option<&crate::text::Span>, 
             // decorations, or reveal).
             let mut cur_style: Option<(usize, Color, RunDeco)> = None;
             let mut cur_link: Option<Arc<str>> = None;
-            let mut cur_x_px: f32 = 0.0;
-            let mut cur_start: usize = usize::MAX;
-            let mut cur_end: usize = 0;
+            let mut cur_x: (f32, f32) = (0.0, 0.0);
+            let (mut cur_start, mut cur_end) = (usize::MAX, 0usize);
             let mut clusters: Vec<PaintCluster> = Vec::new();
 
             let flush = |rec: &mut SnapshotRecorder,
                          cur_style: &mut Option<(usize, Color, RunDeco)>,
                          cur_link: &mut Option<Arc<str>>,
-                         cur_x_px: f32,
+                         cur_x: (f32, f32),
                          cur_start: &mut usize,
                          cur_end: &mut usize,
                          clusters: &mut Vec<PaintCluster>| {
-                let Some((ink_idx, c, deco)) = cur_style.take() else {
-                    *cur_link = None;
-                    return;
-                };
+                let Some((ink_idx, c, deco)) = cur_style.take() else { *cur_link = None; return; };
                 let link_url = cur_link.take();
-                if clusters.is_empty() {
+                let (cur_x_px, cur_x1_px) = cur_x;
+                if clusters.is_empty() || !in_clip(cur_x_px, cur_x1_px - cur_x_px) {
+                    clusters.clear();
+                    (*cur_start, *cur_end) = (usize::MAX, 0);
                     return;
                 }
                 let span = ink_idx.checked_sub(1).and_then(|idx| layout_spans.get(idx).copied());
@@ -317,69 +314,52 @@ fn run_style_for_span(base: crate::TextStyle, span: Option<&crate::text::Span>, 
                     continue;
                 }
                 if !atom_clusters.iter().any(|c| c.3) {
-                    flush(rec, &mut cur_style, &mut cur_link, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
+                    flush(rec, &mut cur_style, &mut cur_link, cur_x, &mut cur_start, &mut cur_end, &mut clusters);
                     continue;
                 }
                 let atom_byte = slice_clusters[atom_head].0.text_range().start;
                 let atom_ink = slice_clusters[atom_head].2;
-                let span = atom_ink.checked_sub(1).and_then(|idx| layout_spans.get(idx).copied());
-                let span_color = span.and_then(|sp| sp.color);
-                let span_underline = span.is_some_and(|sp| sp.underline.is_some_and(|c| c.a > 0.0));
+                let b = atom_byte as u32;
+                let span_underline = has_underline_spans
+                    && spans.iter().rev().find(|s| s.start <= b && b < s.end && s.affects_layout())
+                        .is_some_and(|s| s.underline.is_some_and(|c| c.a > 0.0));
                 let cbyte = piece.map_or(atom_byte, |p| p.content(atom_byte));
-                let span_c = if has_color_spans {
-                    let b = atom_byte as u32;
-                    spans
-                        .iter()
-                        .rev()
-                        .find_map(|s| (s.start <= b && b < s.end).then_some(s.color).flatten())
-                } else {
-                    None
-                };
-                let resolved = color_at_byte(cbyte, span_c.or(span_color).or(Some(base_color)))
-                    .map(|c| scale_color_alpha(c, o));
+                let span_c = has_color_spans.then(|| {
+                    spans.iter().rev().find_map(|s| (s.start <= b && b < s.end).then_some(s.color).flatten())
+                }).flatten();
+                let resolved = color_at_byte(cbyte, span_c.or(Some(base_color))).map(|c| scale_color_alpha(c, o));
                 let Some(cl_color) = resolved else {
-                    // Hidden by streaming reveal (`alpha <= 0.0`).
-                    flush(rec, &mut cur_style, &mut cur_link, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
+                    flush(rec, &mut cur_style, &mut cur_link, cur_x, &mut cur_start, &mut cur_end, &mut clusters);
                     continue;
                 };
                 let cl_deco = deco_at_byte(cbyte, span_underline);
                 let cl_link = link_at_byte(cbyte);
                 if cur_style.is_some_and(|prev| prev != (atom_ink, cl_color, cl_deco) || cur_link != cl_link) {
-                    flush(rec, &mut cur_style, &mut cur_link, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
+                    flush(rec, &mut cur_style, &mut cur_link, cur_x, &mut cur_start, &mut cur_end, &mut clusters);
                 }
                 if cur_style.is_none() {
                     cur_style = Some((atom_ink, cl_color, cl_deco));
                     cur_link = cl_link;
-                    cur_x_px = atom_clusters
-                        .iter()
-                        .find(|(cl, ..)| !cl.is_hard_line_break())
-                        .map_or(atom_clusters[0].1, |&(_, x_px, ..)| x_px);
+                    let sx = atom_clusters.iter().find(|(cl, ..)| !cl.is_hard_line_break()).map_or(atom_clusters[0].1, |&(_, x_px, ..)| x_px);
+                    cur_x = (sx, sx);
                 }
                 for &(cl, x_px, ..) in atom_clusters {
                     let adv_px = cl.advance() * tk;
-                    if cl.is_hard_line_break() {
-                        continue;
-                    }
+                    if cl.is_hard_line_break() { continue; }
                     let shaped_r = cl.text_range();
                     let disp_r = if is_whole {
                         clamp_utf8_range(display, shaped_r.start, shaped_r.end)
                     } else {
                         let p = piece.unwrap();
-                        let a = p.content(shaped_r.start).saturating_sub(piece_start);
-                        let b = p.content(shaped_r.end).saturating_sub(piece_start);
-                        clamp_utf8_range(display, a, b)
+                        clamp_utf8_range(display, p.content(shaped_r.start).saturating_sub(piece_start), p.content(shaped_r.end).saturating_sub(piece_start))
                     };
-                    let rel_x_pt = (x_px - cur_x_px) * inv_s;
+                    cur_x.1 = cur_x.1.max(x_px + adv_px);
                     cur_start = cur_start.min(disp_r.start);
                     cur_end = cur_end.max(disp_r.end);
-                    clusters.push(PaintCluster {
-                        bytes: disp_r,
-                        x: rel_x_pt,
-                        advance: adv_px * inv_s,
-                    });
+                    clusters.push(PaintCluster { bytes: disp_r, x: (x_px - cur_x.0) * inv_s, advance: adv_px * inv_s });
                 }
             }
-            flush(rec, &mut cur_style, &mut cur_link, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
+            flush(rec, &mut cur_style, &mut cur_link, cur_x, &mut cur_start, &mut cur_end, &mut clusters);
         }
     }
 }

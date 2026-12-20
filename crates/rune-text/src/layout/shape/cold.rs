@@ -8,9 +8,9 @@ use crate::engine::{
 };
 use crate::fonts::locale::{FontStyle, FontWeight};
 use super::compose::{
-    ComposeScratch, InlineFeatures, Prop, SpanArena, push_inline_boxes, push_no_wrap_props,
-    push_span_line_height_modes, push_span_props, resolve_default_features,
-    resolve_engine_variations, resolve_family_stack, resolve_family_stack_split,
+    ComposeScratch, InlineFeatures, Prop, SpanArena, push_inline_boxes, push_span_props,
+    resolve_default_features, resolve_engine_variations, resolve_family_stack,
+    resolve_family_stack_split,
 };
 use super::*;
 
@@ -163,12 +163,7 @@ impl TextSystem {
         } else {
             text
         };
-        if !scan.is_ascii_or_ext_punct || (scan.ext_punct_mask & EXT_ZW_FMT_MASK) != 0 {
-            zero_spacing_ranges_into(text, scan.is_ascii_or_ext_punct, &mut scratch.zero_spacing);
-            if !scratch.zero_spacing.is_empty() {
-                scratch.dirty |= crate::layout::shape_styles::DIRTY_ZERO_SPACING;
-            }
-        }
+        let mut zero_spacing_ready = scan.is_ascii_or_ext_punct && (scan.ext_punct_mask & EXT_ZW_FMT_MASK) == 0;
         let script_runs = if self.font_state.script_fallbacks.is_empty()
             || (scan.is_ascii && !self.font_state.script_fallbacks.contains_key(b"Latn"))
         {
@@ -353,6 +348,45 @@ impl TextSystem {
         let mut arena = std::mem::take(&mut scratch.arena);
         let mut compose = std::mem::take(&mut scratch.compose);
         let mut engine_boxes = std::mem::take(&mut scratch.engine_boxes);
+        if keep != Keep::Secret && text.len() > crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES {
+            self.engine_scratch.note_oversized_shape();
+        }
+        let (pre_fits, fit_rooms, pre_fits_exact_empty) =
+            if line_height_mode == LineHeightMode::Relative && let Some(strut) = strut {
+                inline_fit::predict_mono_fits(
+                    text, spans, &flat_styles, &scratch.pills, style, scale, strut, has_mono_span,
+                )
+            } else {
+                (Vec::new(), inline_fit::FitRooms::empty(), true)
+            };
+        let is_secret = keep == Keep::Secret || spec.redacted;
+        let (mut layout_rc, recycled_cap, _) = if is_secret {
+            (Rc::new(BrokenParagraph::default()), 0, false)
+        } else {
+            self.layouts.take_recycled(text.len(), keep == Keep::Owned)
+        };
+        let recycled_shaped = (!is_secret)
+            .then(|| self.layouts.take_recycled_shaped(text.len()))
+            .flatten();
+        let layout = Rc::get_mut(&mut layout_rc).expect("exclusive BrokenParagraph");
+        layout.redacted.set(is_secret);
+        let no_quant = crate::layout::mono_cells::MonoQuant::EMPTY;
+        self.engine_scratch.analyze_paragraph(
+            text,
+            &scratch.no_wrap,
+            base,
+            analysis_mode,
+            LINE_BREAK_CONFIG,
+        );
+        prepare::ensure_pre_trak_zero_spacing(scan, text, is_secret, first_tab, spans, &flat_styles, no_inline_extras, inline_boxes, system, mono_style, base_trak, &mut scratch.zero_spacing, &mut zero_spacing_ready);
+        let (pre_trak_eligible, pre_exact) = self.prepare_pre_trak(
+            scan, text, is_secret, first_tab, spans, &flat_styles, no_inline_extras, inline_boxes,
+            system, mono_style, base_trak, base_spacing, style, scale, fit, wrap_anywhere,
+            engine_lang, predicted_tracked, &sans_ids, &pua_stacks, &pua_routed, &span_ls,
+            &given_map, scratch, &mut arena, &trak_spacing,
+        );
+        let mut applied_pre_exact = !pre_exact.is_empty();
+        let mut zero_spacing = std::mem::take(&mut scratch.zero_spacing);
         let mut build_into = |target: &mut BrokenParagraph,
                               engine_scratch: &mut crate::engine::EngineScratch,
                               fonts: &Collection,
@@ -360,6 +394,7 @@ impl TextSystem {
                               arena: &mut SpanArena,
                               compose: &mut ComposeScratch,
                               engine_boxes: &mut Vec<crate::engine::InlineBox>,
+                              zs: (&mut Vec<Range<usize>>, &mut bool),
                               recycled_shaped: Option<std::sync::Arc<crate::ShapedParagraph>>,
                               p: BuildPass<'_>| {
             let BuildPass { exact, weights, fits, font_scales, bold, family_overrides, mono_quant } = p;
@@ -403,7 +438,7 @@ impl TextSystem {
             for (range, lang) in &scratch.lang_overrides {
                 arena.push(range.clone(), Prop::Locale(*lang));
             }
-            push_no_wrap_props(arena, text, &scratch.no_wrap);
+            prepare::push_no_wrap_props(arena, text, &scratch.no_wrap);
             let mono_stack_idx = mono_ids.as_ref().map(|m| arena.intern_families(m.clone()));
             let mono_feats_idx = has_mono_span
                 .then(|| arena.intern_features(InlineFeatures::from_slice(mono_span_feats.as_ref())));
@@ -419,7 +454,7 @@ impl TextSystem {
                 ));
                 arena.push(ov.range.clone(), Prop::Features(fi));
             }
-            push_span_line_height_modes(
+            prepare::push_span_line_height_modes(
                 arena, text, &flat_styles, &resized_ranges, line_height_mode, line_px, rel_ratio, scale,
             );
             for (i, (range, stack)) in scratch.resolved_styles.scripts.iter().enumerate() {
@@ -480,20 +515,20 @@ impl TextSystem {
             for (range, shift_px) in &mono_quant.shifts {
                 arena.push(range.clone(), Prop::MonoShiftPx(*shift_px));
             }
-            if !scratch.zero_spacing.is_empty()
-                && (base_spacing != 0.0
-                    || scratch.span_spacing.iter().any(|v| v.is_some_and(|(s, _)| s != base_spacing))
-                    || !span_ls.is_empty()
-                    || exact.iter().any(|&(_, v)| v != 0.0)
-                    || !bold.is_empty()
-                    || !mono_quant.spacings.is_empty())
+            if base_spacing != 0.0
+                || scratch.span_spacing.iter().any(|v| v.is_some_and(|(s, _)| s != base_spacing))
+                || !span_ls.is_empty()
+                || exact.iter().any(|&(_, v)| v != 0.0)
+                || !bold.is_empty()
+                || !mono_quant.spacings.is_empty()
             {
-                for range in &scratch.zero_spacing {
+                prepare::ensure_zero_spacing(text, scan, zs.0, zs.1);
+                for range in zs.0.iter() {
                     arena.push(range.clone(), Prop::LetterSpacing(0.0));
                 }
             }
             push_inline_boxes(arena, scratch, engine_boxes);
-            let override_spans = arena.compose_with_scratch(compose, text, &default_span);
+            arena.with_composed(compose, text, scan.is_ascii, &default_span, |override_spans| {
             if can_record_incr {
                 final_default_span = if override_spans.is_empty() {
                     Some(incremental::OwnedDefaultSpan::from_span_input(&default_span, 0, None))
@@ -522,7 +557,7 @@ impl TextSystem {
                     engine_scratch.shape_analyzed_paragraph_with_recycled(
                         text,
                         &default_span,
-                        &override_spans,
+                        override_spans,
                         engine_boxes,
                         true,
                         fonts,
@@ -551,48 +586,11 @@ impl TextSystem {
                 fit.then_some(-justify::BASE_EM * style.size * scale),
                 align,
             );
+            });
         };
-
-        if keep != Keep::Secret && text.len() > crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES {
-            self.engine_scratch.note_oversized_shape();
-        }
-        let (pre_fits, fit_rooms, pre_fits_exact_empty) =
-            if line_height_mode == LineHeightMode::Relative && let Some(strut) = strut {
-                inline_fit::predict_mono_fits(
-                    text, spans, &flat_styles, &scratch.pills, style, scale, strut, has_mono_span,
-                )
-            } else {
-                (Vec::new(), inline_fit::FitRooms::empty(), true)
-            };
-        let is_secret = keep == Keep::Secret || spec.redacted;
-        let (mut layout_rc, recycled_cap, _) = if is_secret {
-            (Rc::new(BrokenParagraph::default()), 0, false)
-        } else {
-            self.layouts.take_recycled(text.len(), keep == Keep::Owned)
-        };
-        let recycled_shaped = (!is_secret)
-            .then(|| self.layouts.take_recycled_shaped(text.len()))
-            .flatten();
-        let layout = Rc::get_mut(&mut layout_rc).expect("exclusive BrokenParagraph");
-        layout.redacted.set(is_secret);
-        let no_quant = crate::layout::mono_cells::MonoQuant::EMPTY;
-        self.engine_scratch.analyze_paragraph(
-            text,
-            &scratch.no_wrap,
-            base,
-            analysis_mode,
-            LINE_BREAK_CONFIG,
-        );
-        let (pre_trak_eligible, pre_exact) = self.prepare_pre_trak(
-            scan, text, is_secret, first_tab, spans, &flat_styles, no_inline_extras, inline_boxes,
-            system, mono_style, base_trak, base_spacing, style, scale, fit, wrap_anywhere,
-            engine_lang, predicted_tracked, &sans_ids, &pua_stacks, &pua_routed, &span_ls,
-            &given_map, scratch, &mut arena, &trak_spacing,
-        );
-        let mut applied_pre_exact = !pre_exact.is_empty();
         build_into(
             layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
-            &mut arena, &mut compose, &mut engine_boxes, recycled_shaped,
+            &mut arena, &mut compose, &mut engine_boxes, (&mut zero_spacing, &mut zero_spacing_ready), recycled_shaped,
             BuildPass { exact: &pre_exact, weights: &weights, fits: &pre_fits, font_scales: &[], bold: &pre_bold, family_overrides: &[], mono_quant: &no_quant },
         );
         let plain_ascii_clean = scan.is_ascii
@@ -616,7 +614,7 @@ impl TextSystem {
                 weights.extend(weight_corr);
                 build_into(
                     layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
-                    &mut arena, &mut compose, &mut engine_boxes, None,
+                    &mut arena, &mut compose, &mut engine_boxes, (&mut zero_spacing, &mut zero_spacing_ready), None,
                     BuildPass { exact: &[], weights: &weights, fits: &pre_fits, font_scales: &font_scales, bold: &pre_bold, family_overrides: &family_overrides, mono_quant: &no_quant },
                 );
             }
@@ -649,12 +647,13 @@ impl TextSystem {
                 applied_pre_exact = false;
                 build_into(
                     layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
-                    &mut arena, &mut compose, &mut engine_boxes, None,
+                    &mut arena, &mut compose, &mut engine_boxes, (&mut zero_spacing, &mut zero_spacing_ready), None,
                     BuildPass { exact: &[], weights: &weights, fits: &fits, font_scales: &font_scales, bold: &bold, family_overrides: &family_overrides, mono_quant: &no_quant },
                 );
             }
+            self.ensure_exact_zero_spacing(layout, text, scan, applied_pre_exact, given_map.is_empty(), base_trak, base_spacing, style.size, scale, &mut zero_spacing, &mut zero_spacing_ready);
             let (mut exact, rebuild_exact) = self.resolve_exact_spacings(
-                layout, text.len(), &scratch.zero_spacing, style, base_trak, base_spacing, scale,
+                layout, text.len(), &zero_spacing, style, base_trak, base_spacing, scale,
                 predicted_tracked, explicit_trak, &span_ls, &given_map, pre_trak_eligible,
                 applied_pre_exact, !font_scales.is_empty(), &pre_exact, &trak_spacing,
             );
@@ -704,7 +703,7 @@ impl TextSystem {
             if !exact.is_empty() || rebuild_exact {
                 build_into(
                     layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
-                    &mut arena, &mut compose, &mut engine_boxes, None,
+                    &mut arena, &mut compose, &mut engine_boxes, (&mut zero_spacing, &mut zero_spacing_ready), None,
                     BuildPass { exact: &exact, weights: &weights, fits: &fits, font_scales: &font_scales, bold: &bold, family_overrides: &family_overrides, mono_quant: &no_quant },
                 );
             }
@@ -718,7 +717,7 @@ impl TextSystem {
                 if !mono_quant.is_empty() {
                     build_into(
                         layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
-                        &mut arena, &mut compose, &mut engine_boxes, None,
+                        &mut arena, &mut compose, &mut engine_boxes, (&mut zero_spacing, &mut zero_spacing_ready), None,
                         BuildPass { exact: &exact, weights: &weights, fits: &fits, font_scales: &font_scales, bold: &bold, family_overrides: &family_overrides, mono_quant: &mono_quant },
                     );
                 }
@@ -739,6 +738,8 @@ impl TextSystem {
         scratch.arena = arena;
         scratch.compose = compose;
         scratch.engine_boxes = engine_boxes;
+        if !zero_spacing.is_empty() { scratch.dirty |= crate::layout::shape_styles::DIRTY_ZERO_SPACING; }
+        scratch.zero_spacing = zero_spacing;
         scratch.dirty |= crate::layout::shape_styles::DIRTY_ARENA;
         let finished = self.finish_cold_layout(
             layout_rc, recycled_cap, text, max_width, keep, stamp_id,
@@ -1089,5 +1090,115 @@ mod fallback_skip_tests {
         assert!(ts.runs_need_exact_spacing(&layout, -0.5, 1.0));
         assert!(!ts.runs_need_exact_spacing(&layout, 0.0, 1.0));
         assert!(!ts.runs_need_exact_spacing(&layout, 1e-5, 1.0));
+    }
+
+    #[test]
+    fn text_scan_flags_swar_matches_scalar_reference() {
+        fn scan_scalar(text: &str) -> TextScanFlags {
+            let bytes = text.as_bytes();
+            let (mut non_ascii, mut has_ctrl, mut first_tab) = (0u8, false, None);
+            let (mut has_newline, mut has_para_sep) = (false, false);
+            let (mut may_have_cjk_lang, mut may_have_guarded_symbol) = (false, false);
+            let (mut non_ui_punct, mut non_ext_punct) = (false, false);
+            let (mut ui_punct_mask, mut ext_punct_mask) = (0u16, 0u16);
+            let mut i = 0;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b < 0x80 {
+                    if b < 0x20 || b == 0x7F {
+                        match b {
+                            b'\t' => { let _ = first_tab.get_or_insert(i); }
+                            b'\n' | b'\r' => has_newline = true,
+                            _ => has_ctrl = true,
+                        }
+                    }
+                    i += 1;
+                } else {
+                    non_ascii = 0x80;
+                    if let Some((slot, len)) = crate::engine::ascii_table::decode_punct_at(bytes, i) {
+                        let bit = 1u16 << slot;
+                        ext_punct_mask |= bit;
+                        if slot < crate::engine::ascii_table::UI_PUNCT_COUNT {
+                            ui_punct_mask |= bit;
+                        } else {
+                            non_ui_punct = true;
+                        }
+                        i += len;
+                        continue;
+                    }
+                    non_ui_punct = true;
+                    non_ext_punct = true;
+                    if b >= 0xE1 {
+                        if b == 0xE2 {
+                            if let Some(&b1) = bytes.get(i + 1) {
+                                if b1 == 0x83 || (0x86..=0xAB).contains(&b1) {
+                                    may_have_guarded_symbol = true;
+                                } else if b1 == 0x80 && bytes.get(i + 2) == Some(&0xA9) {
+                                    has_para_sep = true;
+                                }
+                            }
+                        } else if b <= 0xEF || (b == 0xF0 && bytes.get(i + 1).is_some_and(|&b1| b1 >= 0xA0)) {
+                            may_have_cjk_lang = true;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            TextScanFlags {
+                is_ascii: non_ascii == 0,
+                is_ascii_or_ui_punct: !non_ui_punct,
+                is_ascii_or_ext_punct: !non_ext_punct,
+                ui_punct_mask,
+                ext_punct_mask,
+                has_ctrl,
+                first_tab,
+                has_newline,
+                has_para_break: has_newline || has_para_sep,
+                may_have_cjk_lang,
+                may_have_guarded_symbol,
+            }
+        }
+
+        // Verify the SWAR printable-ASCII predicate on every single byte 0x00..=0xFF in every lane.
+        const LO: u64 = 0x0101_0101_0101_0101;
+        const HI: u64 = 0x8080_8080_8080_8080;
+        for fill in [0x20u8, b'A', 0x7E] {
+            for lane in 0..8usize {
+                for b in 0u8..=255 {
+                    let mut buf = [fill; 8];
+                    buf[lane] = b;
+                    let w = u64::from_ne_bytes(buf);
+                    let fast_ok = ((w | w.wrapping_add(LO) | w.wrapping_sub(LO * 0x20)) & HI) == 0;
+                    let exact_ok = (0x20..=0x7E).contains(&b);
+                    assert_eq!(fast_ok, exact_ok, "fill={fill:#x} lane={lane} b={b:#x}");
+                }
+            }
+        }
+
+        // Verify all ASCII bytes and representative UTF-8 punct/bidi/CJK/symbol scalars at offsets 0..8.
+        let mut samples: Vec<String> = (0u8..=0x7F).map(|b| (b as char).to_string()).collect();
+        for ch in [
+            '\u{0080}', '\u{00B7}', '\u{00D7}', '\u{00E9}', '\u{1000}', '\u{200B}',
+            '\u{2013}', '\u{2014}', '\u{2022}', '\u{2026}', '\u{2028}', '\u{2029}',
+            '\u{202F}', '\u{2066}', '\u{2069}', '\u{20D0}', '\u{2190}', '\u{2713}',
+            '\u{2B50}', '\u{4E2D}', '\u{FFFD}', '\u{10000}', '\u{1F680}', '\u{20000}',
+        ] {
+            samples.push(ch.to_string());
+        }
+        for s in &samples {
+            for off in 0..8usize {
+                for tail in [0usize, 1, 7, 8, 9] {
+                    let mut text = "a".repeat(off);
+                    text.push_str(s);
+                    text.push_str(&"~".repeat(tail));
+                    assert_eq!(TextScanFlags::scan(&text), scan_scalar(&text), "off={off} tail={tail} s={s:?}");
+                }
+            }
+        }
+        assert_eq!(TextScanFlags::scan(""), scan_scalar(""));
+        for len in 0..24usize {
+            let s = "0123456789abcdefghijklm"[..len].to_string();
+            assert_eq!(TextScanFlags::scan(&s), scan_scalar(&s));
+        }
     }
 }
