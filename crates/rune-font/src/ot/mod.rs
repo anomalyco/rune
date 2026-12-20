@@ -24,6 +24,8 @@ mod aat_tests;
 #[cfg(test)]
 mod context_digest_tests;
 #[cfg(test)]
+mod fast_path_tests;
+#[cfg(test)]
 mod gpos_pair_tests;
 #[cfg(test)]
 mod lazy_context_tests;

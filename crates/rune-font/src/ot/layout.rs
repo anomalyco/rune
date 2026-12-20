@@ -52,6 +52,7 @@ pub(crate) struct GlyphInfo {
     pub substituted: bool,
     pub hidden_ignorable: bool,
     pub attach_type: u8,
+    pub gdef_class: u8,
     pub attach_chain: i32,
 }
 
@@ -599,32 +600,52 @@ impl<'a> LookupHeader<'a> {
         }
     }
 
+    /// Returns `true` when this lookup cannot skip any glyph given `has_gdef` and `has_marks`.
+    #[inline]
+    pub const fn skips_none(&self, has_gdef: bool, has_marks: bool) -> bool {
+        const NON_MARK: u16 = lookup_flag::IGNORE_BASE_GLYPHS | lookup_flag::IGNORE_LIGATURES;
+        const MARK: u16 = lookup_flag::IGNORE_MARKS
+            | lookup_flag::USE_MARK_FILTERING_SET
+            | lookup_flag::MARK_ATTACHMENT_TYPE_MASK;
+        !has_gdef || ((self.flag & NON_MARK) == 0 && (!has_marks || (self.flag & MARK) == 0))
+    }
+
     /// Returns `true` when `gid` should be ignored under this lookup's `LookupFlag`.
     #[inline]
     pub fn should_skip(&self, gdef: Option<&Gdef<'_>>, gid: GlyphId) -> bool {
-        let Some(gdef) = gdef else {
-            return false;
-        };
-        if self.flag & (0x001E | lookup_flag::MARK_ATTACHMENT_TYPE_MASK) == 0 {
+        let Some(gd) = gdef else { return false };
+        !self.skips_none(true, true) && self.should_skip_class(Some(gd), gid, gd.glyph_class(gid), true)
+    }
+
+    /// Like [`Self::should_skip`], reusing a pre-cached `GDEF` [`GlyphClass`] and run mark flag.
+    #[inline]
+    pub fn should_skip_class(
+        &self,
+        gdef: Option<&Gdef<'_>>,
+        gid: GlyphId,
+        cls: GlyphClass,
+        has_marks: bool,
+    ) -> bool {
+        let Some(gdef) = gdef else { return false };
+        debug_assert_eq!(cls, gdef.glyph_class(gid));
+        debug_assert!(has_marks || cls != GlyphClass::Mark);
+        if self.skips_none(true, has_marks) {
             return false;
         }
-        match gdef.glyph_class(gid) {
+        match cls {
             GlyphClass::Base => (self.flag & lookup_flag::IGNORE_BASE_GLYPHS) != 0,
             GlyphClass::Ligature => (self.flag & lookup_flag::IGNORE_LIGATURES) != 0,
             GlyphClass::Mark => {
                 if (self.flag & lookup_flag::IGNORE_MARKS) != 0 {
                     return true;
                 }
-                if (self.flag & lookup_flag::USE_MARK_FILTERING_SET) != 0 {
-                    if let Some(set_idx) = self.mark_filtering_set {
-                        return !gdef.mark_glyph_set_contains(set_idx, gid);
-                    }
+                if (self.flag & lookup_flag::USE_MARK_FILTERING_SET) != 0
+                    && let Some(set_idx) = self.mark_filtering_set
+                {
+                    return !gdef.mark_glyph_set_contains(set_idx, gid);
                 }
                 let mac = (self.flag & lookup_flag::MARK_ATTACHMENT_TYPE_MASK) >> 8;
-                if mac != 0 && gdef.mark_attach_class(gid) != mac {
-                    return true;
-                }
-                false
+                mac != 0 && gdef.mark_attach_class(gid) != mac
             }
             GlyphClass::Unclassified | GlyphClass::Component => false,
         }

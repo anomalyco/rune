@@ -546,6 +546,7 @@ pub(crate) struct LazyContext<'a> {
     pre_rev: &'a [u32],
     post_fwd: &'a [u32],
     cmap: &'a Cmap<'a>,
+    ascii_cmap: Option<&'a [u16; 128]>,
     pre_gids: OnceCell<[GlyphId; MAX_CONTEXT_CODEPOINTS]>,
     post_gids: OnceCell<[GlyphId; MAX_CONTEXT_CODEPOINTS]>,
     is_rtl: bool,
@@ -564,6 +565,7 @@ impl<'a> LazyContext<'a> {
             pre_rev: &pre_rev[..pre_len],
             post_fwd: &post_fwd[..post_len],
             cmap,
+            ascii_cmap: None,
             pre_gids: OnceCell::new(),
             post_gids: OnceCell::new(),
             is_rtl,
@@ -572,6 +574,12 @@ impl<'a> LazyContext<'a> {
             #[cfg(test)]
             char_decodes: Cell::new(0),
         }
+    }
+
+    #[inline]
+    pub fn with_ascii_cmap(mut self, ascii_cmap: Option<&'a [u16; 128]>) -> Self {
+        self.ascii_cmap = ascii_cmap;
+        self
     }
 
     #[inline]
@@ -623,7 +631,7 @@ impl<'a> LazyContext<'a> {
         self.pre_gids.get_or_init(|| {
             let mut out = [GlyphId::NOTDEF; MAX_CONTEXT_CODEPOINTS];
             for (dst, &cp) in out.iter_mut().zip(self.pre_rev.iter().rev()) {
-                *dst = map_ctx_gid(cp, self.cmap, self.is_rtl);
+                *dst = map_ctx_gid(cp, self.cmap, self.ascii_cmap, self.is_rtl);
             }
             #[cfg(test)]
             self.mapped_codepoints
@@ -638,7 +646,7 @@ impl<'a> LazyContext<'a> {
         self.post_gids.get_or_init(|| {
             let mut out = [GlyphId::NOTDEF; MAX_CONTEXT_CODEPOINTS];
             for (dst, &cp) in out.iter_mut().zip(self.post_fwd.iter()) {
-                *dst = map_ctx_gid(cp, self.cmap, self.is_rtl);
+                *dst = map_ctx_gid(cp, self.cmap, self.ascii_cmap, self.is_rtl);
             }
             #[cfg(test)]
             self.mapped_codepoints
@@ -680,7 +688,18 @@ impl<'a> LazyContext<'a> {
 }
 
 #[inline]
-fn map_ctx_gid(cp: u32, cmap: &Cmap<'_>, is_rtl: bool) -> GlyphId {
+fn map_ctx_gid(
+    cp: u32,
+    cmap: &Cmap<'_>,
+    ascii_cmap: Option<&[u16; 128]>,
+    is_rtl: bool,
+) -> GlyphId {
+    if !is_rtl
+        && cp < 128
+        && let Some(lut) = ascii_cmap
+    {
+        return GlyphId(lut[cp as usize]);
+    }
     let Some(ch) = char::from_u32(cp) else {
         return cmap.map_codepoint(cp).unwrap_or(GlyphId::NOTDEF);
     };
@@ -702,24 +721,40 @@ fn map_ctx_gid(cp: u32, cmap: &Cmap<'_>, is_rtl: bool) -> GlyphId {
 pub(crate) fn populate_glyphs(
     chars: impl Iterator<Item = (u32, char)>,
     cmap: &Cmap<'_>,
+    ascii_cmap: Option<&[u16; 128]>,
     is_rtl: bool,
     out: &mut Vec<Slot>,
 ) -> Result<(), FontError> {
+    let hint = chars.size_hint().0;
+    if hint > 0 {
+        try_reserve(out, hint)?;
+    }
     let mut iter = chars.peekable();
     while let Some((cluster, ch)) = iter.next() {
-        // Match HarfBuzz `rotate_chars`: skip `rtlm` on glyphs already mirrored via cmap.
-        let (mapped_ch, allow_rtlm) = if is_rtl {
-            match rune_unicode::bidi_mirroring_glyph(ch)
-                .mirroring_glyph
-                .filter(|&m| cmap.map(m).is_some())
-            {
-                Some(m) => (m, false),
-                None => (ch, true),
-            }
+        let (mapped_ch, allow_rtlm, mut gid) = if !is_rtl
+            && (ch as u32) < 128
+            && let Some(lut) = ascii_cmap
+        {
+            (ch, false, GlyphId(lut[ch as usize]))
         } else {
-            (ch, false)
+            // Match HarfBuzz `rotate_chars`: skip `rtlm` on glyphs already mirrored via cmap.
+            let (mapped_ch, allow_rtlm) = if is_rtl {
+                match rune_unicode::bidi_mirroring_glyph(ch)
+                    .mirroring_glyph
+                    .filter(|&m| cmap.map(m).is_some())
+                {
+                    Some(m) => (m, false),
+                    None => (ch, true),
+                }
+            } else {
+                (ch, false)
+            };
+            (
+                mapped_ch,
+                allow_rtlm,
+                cmap.map(mapped_ch).unwrap_or(GlyphId::NOTDEF),
+            )
         };
-        let mut gid = cmap.map(mapped_ch).unwrap_or(GlyphId::NOTDEF);
         if !is_variation_selector(mapped_ch)
             && let Some(&(_, next_ch)) = iter.peek()
             && is_variation_selector(next_ch)
