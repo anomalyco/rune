@@ -598,11 +598,17 @@ fn itemize_segments_by_runs(
     }
     macro_rules! absorb_ascii {
         ($slice:expr) => {{
-            let sl = $slice;
-            if is_neutral_script(resolved_script) && sl.iter().any(u8::is_ascii_alphabetic) {
+            let (sl, need_alpha) = ($slice, is_neutral_script(resolved_script));
+            if need_audit && all_ascii_punct {
+                if let Some(mask) = scan_plain_ascii(sl) {
+                    if need_alpha && (mask & super::fast_ltr::ASCII_ALPHA_MASK) != 0 { resolved_script = UnicodeScript::Latin; }
+                } else {
+                    all_ascii_punct = false;
+                    if need_alpha && sl.iter().any(u8::is_ascii_alphabetic) { resolved_script = UnicodeScript::Latin; }
+                }
+            } else if need_alpha && sl.iter().any(u8::is_ascii_alphabetic) {
                 resolved_script = UnicodeScript::Latin;
             }
-            if need_audit && all_ascii_punct { all_ascii_punct = sl.iter().all(|&x| is_audited_ascii(x)); }
         }};
     }
 
@@ -644,7 +650,7 @@ fn itemize_segments_by_runs(
                 && (is_neutral_script(resolved_script) || resolved_script == UnicodeScript::Latin);
             if is_ascii && !check_style && can_latin && infos[ci].is_grapheme_start() {
                 let seg_end_c = if !has_levels { run_c_end } else {
-                    match levels[ci..run_c_end].iter().position(|&l| l != start_lvl) {
+                    match super::fast_ltr::find_level_change(&levels[ci..run_c_end], start_lvl) {
                         Some(0) => { flush!(bi, ci); continue; }
                         Some(rel) => ci + rel,
                         None => run_c_end,
@@ -670,7 +676,7 @@ fn itemize_segments_by_runs(
             if b < 0x80 {
                 if can_latin {
                     let max_c = if !has_levels { run_c_end } else {
-                        levels[ci..run_c_end].iter().position(|&l| l != start_lvl).map_or(run_c_end, |r| ci + r)
+                        super::fast_ltr::find_level_change(&levels[ci..run_c_end], start_lvl).map_or(run_c_end, |r| ci + r)
                     };
                     let max_k = (max_c - ci).min(run_b_end - bi);
                     let mut k = 1;

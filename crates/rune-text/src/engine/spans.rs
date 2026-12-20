@@ -450,6 +450,67 @@ pub fn finalize_span_metrics(
     finalize_span_metrics_cached(flattened, collection, builder, quantize, None);
 }
 
+const SEEN_METRICS_BIT: u32 = 1 << 31;
+
+#[derive(Clone, Copy)]
+struct VertCacheEntry {
+    metrics_id: u32,
+    size_bits: u32,
+    line_height: LineHeight,
+    vertical_align: VerticalAlign,
+    ascent: f32,
+    descent: f32,
+    over: f32,
+    under: f32,
+    baseline_offset: f32,
+}
+
+#[inline(always)]
+fn same_line_height_bits(a: LineHeight, b: LineHeight) -> bool {
+    match (a, b) {
+        (LineHeight::FontSizeRelative(x), LineHeight::FontSizeRelative(y))
+        | (LineHeight::Absolute(x), LineHeight::Absolute(y))
+        | (LineHeight::MetricsRelative(x), LineHeight::MetricsRelative(y)) => {
+            x.to_bits() == y.to_bits()
+        }
+        _ => false,
+    }
+}
+
+#[inline(always)]
+fn same_vertical_align_bits(a: VerticalAlign, b: VerticalAlign) -> bool {
+    a.alignment == b.alignment
+        && match (a.shift, b.shift) {
+            (BaselineShift::Zero, BaselineShift::Zero)
+            | (BaselineShift::Sub, BaselineShift::Sub)
+            | (BaselineShift::Super, BaselineShift::Super)
+            | (BaselineShift::Top, BaselineShift::Top)
+            | (BaselineShift::Bottom, BaselineShift::Bottom) => true,
+            (BaselineShift::Length(x), BaselineShift::Length(y)) => x.to_bits() == y.to_bits(),
+            _ => false,
+        }
+}
+
+#[inline(always)]
+fn span_flags_for(style: &SpanInput<'_>) -> u8 {
+    let mut flags = 0_u8;
+    if style.text_wrap {
+        flags |= SPAN_FLAG_TEXT_WRAP;
+    }
+    if style.overflow_wrap {
+        flags |= SPAN_FLAG_OVERFLOW_WRAP;
+    }
+    if style.preserve_whitespace {
+        flags |= SPAN_FLAG_PRESERVE_WS;
+    }
+    match style.vertical_align.shift {
+        BaselineShift::Top => flags |= SPAN_FLAG_VA_TOP,
+        BaselineShift::Bottom => flags |= SPAN_FLAG_VA_BOTTOM,
+        _ => {}
+    }
+    flags
+}
+
 /// Like [`finalize_span_metrics`], reusing `first_face` across styles when provided and using
 /// `reserve_exact` when the builder's output buffers start empty.
 pub(super) fn finalize_span_metrics_cached(
@@ -476,47 +537,42 @@ pub(super) fn finalize_span_metrics_cached(
     } else {
         out_flags.reserve(style_count);
     }
-    if out_span_ids.capacity() == 0 {
-        out_span_ids.reserve_exact(style_count);
-    } else {
-        out_span_ids.reserve(style_count);
+    let elide_span_ids = flattened.styles.iter().enumerate().all(|(i, s)| s.span_id as usize == i);
+    if !elide_span_ids {
+        if out_span_ids.capacity() == 0 {
+            out_span_ids.reserve_exact(style_count);
+        } else {
+            out_span_ids.reserve(style_count);
+        }
     }
 
-    let mut root_x_height = 0.0_f32;
-    let mut root_ascent = 0.0_f32;
-    let mut root_descent = 0.0_f32;
-    let mut root_font_size = 0.0_f32;
-    let mut seen = [(0_usize, FontMetrics::default()); 8];
-    let mut seen_len = 0_usize;
+    let identity = first_face.as_ref().map(|_| collection.cache_identity());
+    let hint_buf = match (first_face.as_deref_mut(), identity) {
+        (Some(ff), Some(id)) => ff.style_metrics.take(id, style_count, builder),
+        _ => None,
+    };
+    let hint = hint_buf.as_deref();
 
-    for (idx, style) in flattened.styles.iter().enumerate() {
-        let size_bits = style.font_size.to_bits();
-        let cached = seen[..seen_len].iter().find_map(|&(prev_idx, m)| {
-            let prev = &flattened.styles[prev_idx];
-            (prev.font_size.to_bits() == size_bits
-                && prev.same_font_query_as(style)
-                && prev.variations == style.variations)
-                .then_some(m)
-        });
-        let font_metrics = match cached {
-            Some(m) => m,
-            None => {
-                let m = first_available_font_metrics(
-                    idx as u32,
+    if style_count == 1 {
+        let style = &flattened.styles[0];
+        let font_metrics = hint
+            .and_then(|h| h.first().copied())
+            .filter(|&mi| {
+                mi != u32::MAX && (mi as usize) < builder.font_metrics.len()
+            })
+            .map(|mi| builder.font_metrics[mi as usize])
+            .or_else(|| {
+                first_available_font_metrics(
+                    0,
                     style,
                     flattened,
                     collection,
                     builder,
                     first_face.as_deref_mut(),
+                    identity,
                 )
-                .unwrap_or_else(|| FontMetrics::fallback(style.font_size));
-                if seen_len < seen.len() && idx + 1 < style_count {
-                    seen[seen_len] = (idx, m);
-                    seen_len += 1;
-                }
-                m
-            }
-        };
+            })
+            .unwrap_or_else(|| FontMetrics::fallback(style.font_size));
         let line_height = style.line_height.resolve(style.font_size, &font_metrics, quantize);
         let (ascent, descent) = if quantize {
             (font_metrics.ascent.round(), font_metrics.descent.round())
@@ -525,62 +581,159 @@ pub(super) fn finalize_span_metrics_cached(
         };
         let half_leading = (line_height - (ascent + descent)) / 2.0;
         let over = if quantize { ascent + half_leading.floor() } else { ascent + half_leading };
-        let under = line_height - over;
-        let x_height = font_metrics.x_height.unwrap_or(ascent * 0.56);
-        let x_height = if quantize { x_height.round() } else { x_height };
-
-        let baseline_offset = if idx == 0 {
-            root_x_height = x_height;
-            root_ascent = ascent;
-            root_descent = descent;
-            root_font_size = style.font_size;
-            0.0
-        } else if style.vertical_align.is_line_relative() {
-            0.0
-        } else {
-            let align_shift = match style.vertical_align.alignment {
-                AlignmentBaseline::Baseline => 0.0,
-                AlignmentBaseline::TextTop => root_ascent - over,
-                AlignmentBaseline::TextBottom => under - root_descent,
-                AlignmentBaseline::Middle => root_x_height / 2.0 - (over - under) / 2.0,
-            };
-            let base_shift = match style.vertical_align.shift {
-                BaselineShift::Zero | BaselineShift::Top | BaselineShift::Bottom => 0.0,
-                BaselineShift::Length(len) => len,
-                BaselineShift::Sub => -(root_font_size / 5.0),
-                BaselineShift::Super => root_font_size / 3.0,
-            };
-            let raw = align_shift + base_shift;
-            if quantize { raw.round() } else { raw }
-        };
-
         out_metrics.push(SpanStyleMetrics {
             ascent,
             descent,
             over,
-            under,
-            baseline_offset,
+            under: line_height - over,
+            baseline_offset: 0.0,
             letter_spacing: style.letter_spacing,
             word_spacing: style.word_spacing,
         });
+        out_flags.push(span_flags_for(style));
+        if !elide_span_ids {
+            out_span_ids.push(style.span_id);
+        }
+    } else {
+        let mut root_x_height = 0.0_f32;
+        let mut root_ascent = 0.0_f32;
+        let mut root_descent = 0.0_f32;
+        let mut root_font_size = 0.0_f32;
+        let mut seen: Option<[(usize, FontMetrics); 8]> = None;
+        let mut seen_len = 0_usize;
+        let mut vert_cache: Option<[VertCacheEntry; 4]> = None;
+        let mut vert_len = 0_usize;
 
-        let mut flags = 0_u8;
-        if style.text_wrap {
-            flags |= SPAN_FLAG_TEXT_WRAP;
+        for (idx, style) in flattened.styles.iter().enumerate() {
+            let size_bits = style.font_size.to_bits();
+            let hint_mi = hint.and_then(|h| h.get(idx).copied()).filter(|&mi| {
+                mi != u32::MAX && (mi as usize) < builder.font_metrics.len()
+            });
+            let (font_metrics, metrics_id) = if let Some(mi) = hint_mi {
+                (builder.font_metrics[mi as usize], (mi < SEEN_METRICS_BIT).then_some(mi))
+            } else if let Some((slot, m)) = seen.as_ref().and_then(|arr| {
+                arr[..seen_len].iter().enumerate().find_map(|(slot, &(prev_idx, m))| {
+                    let prev = &flattened.styles[prev_idx];
+                    (prev.font_size.to_bits() == size_bits
+                        && prev.same_font_query_as(style)
+                        && prev.variations == style.variations)
+                        .then_some((slot, m))
+                })
+            }) {
+                (m, Some(SEEN_METRICS_BIT | slot as u32))
+            } else {
+                let m = first_available_font_metrics(
+                    idx as u32,
+                    style,
+                    flattened,
+                    collection,
+                    builder,
+                    first_face.as_deref_mut(),
+                    identity,
+                )
+                .unwrap_or_else(|| FontMetrics::fallback(style.font_size));
+                let mid = if seen_len < 8 && idx + 1 < style_count {
+                    let arr = seen.get_or_insert_with(|| [(idx, m); 8]);
+                    let slot = seen_len;
+                    arr[slot] = (idx, m);
+                    seen_len += 1;
+                    Some(SEEN_METRICS_BIT | slot as u32)
+                } else {
+                    None
+                };
+                (m, mid)
+            };
+            let cached_vert = if idx > 0
+                && let (Some(mid), Some(vc)) = (metrics_id, vert_cache.as_ref())
+            {
+                vc[..vert_len].iter().find_map(|e| {
+                    (e.metrics_id == mid
+                        && e.size_bits == size_bits
+                        && same_line_height_bits(e.line_height, style.line_height)
+                        && same_vertical_align_bits(e.vertical_align, style.vertical_align))
+                    .then_some((e.ascent, e.descent, e.over, e.under, e.baseline_offset))
+                })
+            } else {
+                None
+            };
+            let (ascent, descent, over, under, baseline_offset) = if let Some(v) = cached_vert {
+                v
+            } else {
+                let line_height = style.line_height.resolve(style.font_size, &font_metrics, quantize);
+                let (ascent, descent) = if quantize {
+                    (font_metrics.ascent.round(), font_metrics.descent.round())
+                } else {
+                    (font_metrics.ascent, font_metrics.descent)
+                };
+                let half_leading = (line_height - (ascent + descent)) / 2.0;
+                let over =
+                    if quantize { ascent + half_leading.floor() } else { ascent + half_leading };
+                let under = line_height - over;
+                let baseline_offset = if idx == 0 {
+                    let x_height = font_metrics.x_height.unwrap_or(ascent * 0.56);
+                    root_x_height = if quantize { x_height.round() } else { x_height };
+                    root_ascent = ascent;
+                    root_descent = descent;
+                    root_font_size = style.font_size;
+                    0.0
+                } else if style.vertical_align.is_line_relative() {
+                    0.0
+                } else {
+                    let align_shift = match style.vertical_align.alignment {
+                        AlignmentBaseline::Baseline => 0.0,
+                        AlignmentBaseline::TextTop => root_ascent - over,
+                        AlignmentBaseline::TextBottom => under - root_descent,
+                        AlignmentBaseline::Middle => root_x_height / 2.0 - (over - under) / 2.0,
+                    };
+                    let base_shift = match style.vertical_align.shift {
+                        BaselineShift::Zero | BaselineShift::Top | BaselineShift::Bottom => 0.0,
+                        BaselineShift::Length(len) => len,
+                        BaselineShift::Sub => -(root_font_size / 5.0),
+                        BaselineShift::Super => root_font_size / 3.0,
+                    };
+                    let raw = align_shift + base_shift;
+                    if quantize { raw.round() } else { raw }
+                };
+                if idx > 0
+                    && vert_len < 4
+                    && idx + 1 < style_count
+                    && let Some(mid) = metrics_id
+                {
+                    let entry = VertCacheEntry {
+                        metrics_id: mid,
+                        size_bits,
+                        line_height: style.line_height,
+                        vertical_align: style.vertical_align,
+                        ascent,
+                        descent,
+                        over,
+                        under,
+                        baseline_offset,
+                    };
+                    let vc = vert_cache.get_or_insert_with(|| [entry; 4]);
+                    vc[vert_len] = entry;
+                    vert_len += 1;
+                }
+                (ascent, descent, over, under, baseline_offset)
+            };
+
+            out_metrics.push(SpanStyleMetrics {
+                ascent,
+                descent,
+                over,
+                under,
+                baseline_offset,
+                letter_spacing: style.letter_spacing,
+                word_spacing: style.word_spacing,
+            });
+            out_flags.push(span_flags_for(style));
+            if !elide_span_ids {
+                out_span_ids.push(style.span_id);
+            }
         }
-        if style.overflow_wrap {
-            flags |= SPAN_FLAG_OVERFLOW_WRAP;
-        }
-        if style.preserve_whitespace {
-            flags |= SPAN_FLAG_PRESERVE_WS;
-        }
-        match style.vertical_align.shift {
-            BaselineShift::Top => flags |= SPAN_FLAG_VA_TOP,
-            BaselineShift::Bottom => flags |= SPAN_FLAG_VA_BOTTOM,
-            _ => {}
-        }
-        out_flags.push(flags);
-        out_span_ids.push(style.span_id);
+    }
+    if let (Some(ff), Some(buf)) = (first_face, hint_buf) {
+        ff.style_metrics.restore(buf);
     }
     builder.span_metrics = out_metrics;
     builder.span_flags = out_flags;
@@ -594,10 +747,14 @@ fn first_available_font_metrics(
     collection: &FontCollection,
     builder: &ShapedParagraphBuilder,
     first_face: Option<&mut FirstFaceCache>,
+    identity: Option<(u64, u64)>,
 ) -> Option<FontMetrics> {
-    let matched = match first_face {
-        Some(cache) => cache.get_or_insert_ref(collection, &style.families, style.attributes())?,
-        None => Cow::Owned(collection.first_matching_face(&style.families, style.attributes())?),
+    let matched = match (first_face, identity) {
+        (Some(cache), Some(id)) => {
+            cache.get_or_insert_ref_with_identity(collection, id, &style.families, style.attributes())?
+        }
+        (Some(cache), None) => cache.get_or_insert_ref(collection, &style.families, style.attributes())?,
+        (None, _) => Cow::Owned(collection.first_matching_face(&style.families, style.attributes())?),
     };
     let matched_blob_id = matched.face.blob().id();
     let matched_index = matched.face.index();

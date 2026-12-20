@@ -4,8 +4,8 @@
 
 use super::super::analyze::CharInfo;
 use super::super::ascii_table::{
-    ASCII_COUNT, ASCII_START, AsciiShapeTable, PUNCT_BIT_BASE, PUNCT_CHARS, UI_PUNCT_COUNT,
-    UiPunctTable, decode_punct_at, is_format_ignorable_punct, punct_tok,
+    ASCII_COUNT, ASCII_START, AsciiShapeTable, PUNCT_BIT_BASE, PUNCT_CHARS, PUNCT_VIRTUAL_MASK,
+    UI_PUNCT_COUNT, UiPunctTable, decode_punct_at, is_format_ignorable_punct, punct_tok,
 };
 use super::super::shaped::{
     L1_ENTRY_INDEX_MASK, L1_ENTRY_X9_BIT, ShapedCluster, ShapedParagraphBuilder,
@@ -18,6 +18,38 @@ const SLOT_ZWSP: usize = 11;
 const SLOT_LRI: usize = 12;
 const SLOT_PDI: usize = 13;
 
+#[inline(always)]
+const fn punct_utf8_len(slot: usize) -> usize {
+    if slot == 0 || slot == 2 { 2 } else { 3 }
+}
+
+#[inline(always)]
+fn record_punct_l1(builder: &mut ShapedParagraphBuilder, slot: usize, info: CharInfo) {
+    if slot > SLOT_NNBSP {
+        let idx = builder.clusters.len() as u32;
+        let masked = idx & L1_ENTRY_INDEX_MASK;
+        match slot {
+            SLOT_ZWSP => builder
+                .l1_resettable_clusters
+                .push(masked | L1_ENTRY_X9_BIT),
+            SLOT_LRI => {
+                builder.l1_resettable_clusters.push(masked);
+                builder.isolate_events.push((idx, 1));
+            }
+            SLOT_PDI => {
+                builder.l1_resettable_clusters.push(masked);
+                builder.isolate_events.push((idx, -1));
+            }
+            _ => {}
+        }
+    } else {
+        debug_assert!(
+            slot != SLOT_NNBSP || (!info.is_l1_resettable() && !info.is_l1_x9_transparent()),
+            "NNBSP must not carry L1 resettable or X9 flags",
+        );
+    }
+}
+
 /// Base `ShapedCluster::flags` for a printable inline single-glyph ASCII grapheme start.
 const ASCII_CLUSTER_BASE_FLAGS: u16 = (1 << 3) | (1 << 7) | (1 << 8);
 
@@ -28,6 +60,11 @@ const _: () = {
     assert!(PUNCT_CHARS[SLOT_ZWSP] == '\u{200B}');
     assert!(PUNCT_CHARS[SLOT_LRI] == '\u{2066}');
     assert!(PUNCT_CHARS[SLOT_PDI] == '\u{2069}');
+    let mut i = 0;
+    while i < PUNCT_CHARS.len() {
+        assert!(PUNCT_CHARS[i].len_utf8() == punct_utf8_len(i));
+        i += 1;
+    }
     assert!(
         ShapedCluster::new(
             0,
@@ -218,30 +255,45 @@ pub(super) fn emit_printable_ascii_fast(
         );
     } else if let Some(dense) = kern_dense {
         let last = n - 1;
-        clusters.extend(
-            sub_bytes
-                .iter()
-                .zip(sub_infos)
-                .enumerate()
-                .map(|(i, (&b, &info))| {
-                    let s = usize::from(b.wrapping_sub(ASCII_START));
-                    assert!(s < ASCII_COUNT);
-                    let mut x_adv = advs[s];
-                    if let Some(nb) = if i < last {
-                        Some(sub_bytes[i + 1])
-                    } else {
-                        tail_byte
-                    } {
+        let mut s = usize::from(sub_bytes[0].wrapping_sub(ASCII_START));
+        assert!(s < ASCII_COUNT);
+        clusters.reserve(n);
+        if last > 0 {
+            clusters.extend(
+                sub_bytes[..last]
+                    .iter()
+                    .zip(&sub_bytes[1..])
+                    .zip(&sub_infos[..last])
+                    .enumerate()
+                    .map(|(i, ((&b, &nb), &info))| {
                         let ns = usize::from(nb.wrapping_sub(ASCII_START));
-                        if ns < ASCII_COUNT {
-                            x_adv += i32::from(dense[s * ASCII_COUNT + ns]);
-                        }
-                    }
-                    let adv = (x_adv as f32) * scale;
-                    adv_acc += adv;
-                    ascii_cluster(base_u32 + i as u32, adv, gids[s], b, info)
-                }),
-        );
+                        assert!(ns < ASCII_COUNT);
+                        let x_adv = advs[s] + i32::from(dense[s * ASCII_COUNT + ns]);
+                        let gid = gids[s];
+                        s = ns;
+                        let adv = (x_adv as f32) * scale;
+                        adv_acc += adv;
+                        ascii_cluster(base_u32 + i as u32, adv, gid, b, info)
+                    }),
+            );
+        }
+        let b = sub_bytes[last];
+        let mut x_adv = advs[s];
+        if let Some(nb) = tail_byte {
+            let ns = usize::from(nb.wrapping_sub(ASCII_START));
+            if ns < ASCII_COUNT {
+                x_adv += i32::from(dense[s * ASCII_COUNT + ns]);
+            }
+        }
+        let adv = (x_adv as f32) * scale;
+        adv_acc += adv;
+        clusters.push(ascii_cluster(
+            base_u32 + last as u32,
+            adv,
+            gids[s],
+            b,
+            sub_infos[last],
+        ));
     } else {
         let last = n - 1;
         clusters.extend(
@@ -451,6 +503,46 @@ pub(super) fn emit_clean_ascii_punct_slice(
         single_style,
         &mut multi,
     );
+    let pbits = used_mask & PUNCT_VIRTUAL_MASK;
+    let single_slot = pbits
+        .is_power_of_two()
+        .then(|| (pbits.trailing_zeros() as usize) - usize::from(PUNCT_BIT_BASE));
+    if bytes.len() <= 3
+        && char_len == 1
+        && !has_cr
+        && let Some(slot) = single_slot
+    {
+        let len = punct_utf8_len(slot);
+        if len == bytes.len() {
+            debug_assert_eq!(decode_punct_at(bytes, 0), Some((slot, len)));
+            let info = infos[0];
+            record_punct_l1(builder, slot, info);
+            let mut extra = 0.0_f32;
+            if has_ls && !is_format_ignorable_punct(slot) {
+                extra += letter_spacing;
+            }
+            let adv = (punct.base_x_advance(slot) as f32) * scale + extra;
+            *run_advance = adv_acc + adv;
+            builder.clusters.push(ShapedCluster::new(
+                byte_base as u32,
+                len as u16,
+                adv,
+                u32::from(punct.glyph_id(slot)),
+                1,
+                true,
+                info.whitespace,
+                info.is_soft_wrap_before(),
+                info.is_word_boundary(),
+                false,
+                true,
+            ));
+            if multi {
+                *run_multi_span = true;
+                builder.has_multi_span_cluster = true;
+            }
+            return;
+        }
+    }
     let glyph_len = builder.glyphs.len() as u32;
     let mut i = 0_usize;
     let mut ci = 0_usize;
@@ -458,11 +550,20 @@ pub(super) fn emit_clean_ascii_punct_slice(
         let b = bytes[i];
         if can_fast_ascii && b < 0x80 {
             let mut a_end = i + 1;
+            while a_end + 4 <= bytes.len()
+                && (bytes[a_end] | bytes[a_end + 1] | bytes[a_end + 2] | bytes[a_end + 3]) < 0x80
+            {
+                a_end += 4;
+            }
             while a_end < bytes.len() && bytes[a_end] < 0x80 {
                 a_end += 1;
             }
-            // Stop 1 byte before `>= 0x80` when kerning so hidden-ignorable lookahead runs on it.
-            let (fast_end, tail_byte) = if a_end == bytes.len() || !has_kern {
+            // Stop 1 byte before `>= 0x80` when kerning so hidden-ignorable lookahead runs on it,
+            // except when the only remaining byte sequence is a single trailing hidden-ignorable.
+            let trailing_hidden = single_slot.is_some_and(|s| {
+                (hidden_ign_mask & (1_u16 << s)) != 0 && a_end + punct_utf8_len(s) == bytes.len()
+            });
+            let (fast_end, tail_byte) = if a_end == bytes.len() || !has_kern || trailing_hidden {
                 (a_end, None)
             } else {
                 (a_end - 1, Some(bytes[a_end - 1]))
@@ -522,31 +623,15 @@ pub(super) fn emit_clean_ascii_punct_slice(
             let s = usize::from(b - ASCII_START);
             (b, 1_usize, u32::from(gids[s]), advs[s], false, false)
         } else {
-            let (slot, len) = decode_punct_at(bytes, i).expect("verified UI punctuation");
-            if slot > SLOT_NNBSP {
-                let idx = builder.clusters.len() as u32;
-                let masked = idx & L1_ENTRY_INDEX_MASK;
-                match slot {
-                    SLOT_ZWSP => builder
-                        .l1_resettable_clusters
-                        .push(masked | L1_ENTRY_X9_BIT),
-                    SLOT_LRI => {
-                        builder.l1_resettable_clusters.push(masked);
-                        builder.isolate_events.push((idx, 1));
-                    }
-                    SLOT_PDI => {
-                        builder.l1_resettable_clusters.push(masked);
-                        builder.isolate_events.push((idx, -1));
-                    }
-                    _ => {}
+            let (slot, len) = match single_slot {
+                Some(s) => {
+                    let l = punct_utf8_len(s);
+                    debug_assert_eq!(decode_punct_at(bytes, i), Some((s, l)));
+                    (s, l)
                 }
-            } else {
-                debug_assert!(
-                    slot != SLOT_NNBSP
-                        || (!info.is_l1_resettable() && !info.is_l1_x9_transparent()),
-                    "NNBSP must not carry L1 resettable or X9 flags",
-                );
-            }
+                None => decode_punct_at(bytes, i).expect("verified UI punctuation"),
+            };
+            record_punct_l1(builder, slot, info);
             (
                 punct_tok(slot),
                 len,
@@ -574,8 +659,21 @@ pub(super) fn emit_clean_ascii_punct_slice(
                         next_tok = pb;
                         break;
                     }
-                    let Some((ns, nlen)) = decode_punct_at(bytes, probe_i) else {
-                        break;
+                    let (ns, nlen) = match single_slot {
+                        Some(s) => {
+                            let l = punct_utf8_len(s);
+                            if probe_i + l > bytes.len() {
+                                break;
+                            }
+                            debug_assert_eq!(decode_punct_at(bytes, probe_i), Some((s, l)));
+                            (s, l)
+                        }
+                        None => {
+                            let Some(pair) = decode_punct_at(bytes, probe_i) else {
+                                break;
+                            };
+                            pair
+                        }
                     };
                     if (hidden_ign_mask & (1_u16 << ns)) != 0 {
                         probe_i += nlen;
@@ -833,5 +931,72 @@ mod tests {
         let got_m = shape(&mut fast, merge_txt, &base, &[w410]);
         assert_bit_eq(&exp_m, &got_m, "weight 400 + 410 merge");
         assert_eq!(got_m.runs.len(), 1);
+    }
+
+    #[test]
+    fn single_punct_tzcnt_trailing_hidden_and_peeled_dense_kern_0ulp() {
+        let mut col = FontCollection::new();
+        col.register_fonts(FontBlob::from_static(INTER_REG), None);
+        let inter = col.family_id("Inter").expect("Inter");
+        col.set_generic_families(GenericFamily::SansSerif, [inter]);
+
+        let mut ref_eng = EngineScratch::new();
+        ref_eng.shaper.ascii_fast_path = false;
+        let mut fast = EngineScratch::new();
+        let shape = |e: &mut EngineScratch, t: &str, span: &SpanInput<'_>| {
+            e.shape_paragraph(
+                t,
+                span,
+                &[],
+                &[],
+                &[],
+                BaseDirection::Ltr,
+                AnalysisMode::default(),
+                LineBreakConfig::default(),
+                true,
+                &col,
+            )
+        };
+        let base = SpanInput::plain(FamilyStack::from_slice(&[inter]), 14.0);
+        let mut ls = base.clone();
+        ls.letter_spacing = 0.75;
+        let mut ws = base.clone();
+        ws.word_spacing = 2.0;
+        let zero = SpanInput::plain(FamilyStack::from_slice(&[inter]), 0.0);
+        let warm = "Amber lantern orchard quiet harbor, copper meadow signal drift under breeze.";
+        for span in [&base, &ls, &ws] {
+            let _ = shape(&mut fast, warm, span);
+            let _ = shape(&mut fast, "a\u{202F}\u{200B}\u{2066}\u{2069}b", span);
+        }
+        let samples = [
+            "A",
+            "AV",
+            "WAVE To Ty AVA VAV.",
+            "\u{2066}",
+            "\u{2069}",
+            "\u{200B}",
+            "\u{202F}",
+            "\u{00B7}",
+            "\u{00D7}",
+            "\u{2014}",
+            "A\u{2066}",
+            "AV\u{2066}",
+            "To\u{2069}",
+            "hello\u{200B}",
+            "\u{2069}hello\u{2066}",
+            "A\u{2066}V",
+            "T\u{2066}o",
+            "a\u{200B}v",
+            "A\u{200B}V",
+            "A\u{2066}\u{2066}V",
+            "A\u{202F}V",
+        ];
+        for (name, span) in [("base", &base), ("ls", &ls), ("ws", &ws), ("zero", &zero)] {
+            for t in samples {
+                let exp = shape(&mut ref_eng, t, span);
+                let got = shape(&mut fast, t, span);
+                assert_bit_eq(&exp, &got, &format!("{name}:{t:?}"));
+            }
+        }
     }
 }

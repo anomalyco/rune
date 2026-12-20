@@ -787,7 +787,8 @@ fn first_face_cache_prefix_match_epoch_invalidation_clear_and_finalize_metrics()
     assert_eq!(b_cached.style_span_ids, b_ref.style_span_ids);
     assert_eq!(b_cached.span_metrics.capacity(), flat.styles.len());
     assert_eq!(b_cached.span_flags.capacity(), flat.styles.len());
-    assert_eq!(b_cached.style_span_ids.capacity(), flat.styles.len());
+    assert!(b_cached.style_span_ids.is_empty());
+    assert_eq!(b_cached.style_span_ids.capacity(), 0);
     let ff_m = ff.misses();
     finalize_span_metrics_cached(&flat, &col, &mut b_cached, true, Some(&mut ff));
     assert_eq!(ff.misses(), ff_m);
@@ -958,4 +959,5 @@ fn first_face_ref_and_finalize_span_metrics_dedup_isolation() {
     assert_ne!(b_cached.span_flags[1], b_cached.span_flags[0]);
     assert_ne!(b_cached.span_flags[2], b_cached.span_flags[0]);
     assert_eq!(b_cached.style_span_ids, [0, 10, 11, 12, 13, 14, 15, 16]);
+    assert_eq!(b_cached.style_span_ids.capacity(), flat.styles.len());
 }
