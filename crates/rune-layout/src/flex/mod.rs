@@ -3,6 +3,7 @@
 mod align;
 mod basis;
 pub(crate) mod cull;
+mod cull_cache;
 mod fast_col;
 mod fast_row;
 mod flexible;

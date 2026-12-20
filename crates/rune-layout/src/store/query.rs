@@ -430,12 +430,7 @@ impl LayoutStore {
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn set_box_layout(&mut self, idx: usize, l: &Layout) {
-        let next = BoxLayout::from_layout(l);
-        if !self.boxes[idx].bit_eq(&next) {
-            self.mark_box_written(idx);
-            self.boxes[idx] = next;
-            self.clear_hidden_cleared(idx);
-        }
+        self.set_box_layout_precomputed(idx, BoxLayout::from_layout(l));
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -626,6 +621,7 @@ impl LayoutStore {
         }
         let is_oof = style.position().is_out_of_flow();
         self.styles[idx] = style;
+        self.invalidate_cull_column_slot(id.0);
         self.clear_hidden_cleared(idx);
         if !self.grid_infos.is_empty() && self.styles[idx].display() != Display::Grid {
             self.grid_infos.remove(&(id.0 as u64));
@@ -658,6 +654,7 @@ impl LayoutStore {
     pub fn restore_style_after_subtree(&mut self, id: SlotId, style: LayoutStyle) {
         let idx = id.0 as usize;
         self.styles[idx] = style;
+        self.invalidate_cull_column_slot(id.0);
         self.clear_hidden_cleared(idx);
         if !self.grid_infos.is_empty() && self.styles[idx].display() != Display::Grid {
             self.grid_infos.remove(&(id.0 as u64));
@@ -786,6 +783,7 @@ impl LayoutStore {
     #[inline]
     pub fn clear_scroll_cull_targets(&mut self) {
         self.scroll_cull_targets.clear();
+        self.clear_cull_materializing();
     }
 
     pub fn mark_all_dirty(&mut self) {

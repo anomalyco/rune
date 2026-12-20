@@ -73,6 +73,7 @@ impl LayoutStore {
         slot_of: impl Fn(&T) -> SlotId,
         set_slot: impl Fn(&mut T, SlotId),
     ) -> (SlotId, bool) {
+        self.clear_cull_column_caches();
         let len = nodes.len();
         debug_assert!(len > 0 && styles.len() == len && child_ends.len() == len);
         const STACK_DIRTY_WORDS: usize = 32;
@@ -137,6 +138,7 @@ impl LayoutStore {
         if !self.uniform_grids.is_empty() {
             self.uniform_grids.remove(&(slot.0 as u64));
         }
+        self.invalidate_cull_column_slot(slot.0);
         let cleared = if clear_cache || had_grid_info || self.caches[idx].is_empty() {
             self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
             true
