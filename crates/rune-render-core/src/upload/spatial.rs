@@ -552,7 +552,9 @@ mod tests {
         // `SyncedIdle` (released CPU payload), truncated, and inverted ranges fail safe.
         assert!(!uploads.resolve_compact_unfaded(true, true, &[], 0..8));
         assert!(!uploads.resolve_compact_unfaded(true, true, &all_safe, 0..10));
-        assert!(!uploads.resolve_compact_unfaded(true, true, &all_safe, 4..2));
+        #[allow(clippy::reversed_empty_ranges)]
+        let inverted = 4..2;
+        assert!(!uploads.resolve_compact_unfaded(true, true, &all_safe, inverted));
         // Live CPU payload permits unfaded only when every glyph in range uses a safe slot.
         assert!(uploads.resolve_compact_unfaded(true, true, &all_safe, 0..4));
         assert!(!uploads.resolve_compact_unfaded(true, true, &mixed_fade, 0..4));
