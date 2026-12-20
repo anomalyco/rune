@@ -1954,6 +1954,8 @@ pub mod input {
         mod scope_tests;
         #[path = "input/modal_focus_tests.rs"]
         mod tests;
+        #[path = "input/web_modal_focus_tests.rs"]
+        mod web_tests;
     }
     #[doc(hidden)]
     #[path = "."]
