@@ -17305,17 +17305,118 @@ test('pointerdown on touch handle closes showMenu without refocusing textarea', 
 });
 
 test('automation mode hides native ::placeholder and browser input chrome inside [data-rune-a11y] across all mount modes (#10918)', () => {
+    const parseRules = css => String(css)
+        .split('}')
+        .map(chunk => chunk.trim())
+        .filter(Boolean)
+        .map(chunk => {
+            const idx = chunk.indexOf('{');
+            return {
+                selector: idx >= 0 ? chunk.slice(0, idx).trim() : chunk,
+                body: idx >= 0 ? chunk.slice(idx + 1).trim() : '',
+            };
+        });
+
+    const assertAutoTextboxRules = (css, label) => {
+        const rules = parseRules(css);
+        const baseRule = rules.find(r => r.selector === '[data-rune-a11y] input,[data-rune-a11y] textarea');
+        assert.ok(baseRule, `${label}: includes base input/textarea rule`);
+        assert.ok(baseRule.body.includes('color:transparent!important'), `${label}: base sets color:transparent!important`);
+        assert.ok(baseRule.body.includes('-webkit-text-fill-color:transparent!important'), `${label}: base sets -webkit-text-fill-color:transparent!important`);
+        assert.ok(baseRule.body.includes('caret-color:transparent!important'), `${label}: base sets caret-color:transparent!important`);
+
+        const phRule = rules.find(r => r.selector === '[data-rune-a11y] input::placeholder,[data-rune-a11y] textarea::placeholder');
+        assert.ok(phRule, `${label}: includes isolated standard ::placeholder rule`);
+        assert.doesNotMatch(phRule.selector, /::-webkit-|::-ms-|::-moz-/, `${label}: ::placeholder stays standard-only`);
+        assert.ok(phRule.body.includes('color:transparent!important'), `${label}: ::placeholder sets color:transparent!important`);
+        assert.ok(phRule.body.includes('-webkit-text-fill-color:transparent!important'), `${label}: ::placeholder sets -webkit-text-fill-color:transparent!important`);
+        assert.ok(phRule.body.includes('opacity:0!important'), `${label}: ::placeholder sets opacity:0!important`);
+
+        const webkitPhRule = rules.find(r => r.selector === '[data-rune-a11y] input::-webkit-input-placeholder,[data-rune-a11y] textarea::-webkit-input-placeholder');
+        assert.ok(webkitPhRule, `${label}: includes isolated ::-webkit-input-placeholder rule`);
+        assert.notEqual(webkitPhRule, phRule, `${label}: ::-webkit-input-placeholder is separate from ::placeholder`);
+        assert.ok(webkitPhRule.body.includes('color:transparent!important'), `${label}: ::-webkit-input-placeholder sets color:transparent!important`);
+        assert.ok(webkitPhRule.body.includes('-webkit-text-fill-color:transparent!important'), `${label}: ::-webkit-input-placeholder sets -webkit-text-fill-color:transparent!important`);
+        assert.ok(webkitPhRule.body.includes('opacity:0!important'), `${label}: ::-webkit-input-placeholder sets opacity:0!important`);
+
+        assert.ok(rules.some(r => r.selector === '[data-rune-a11y] input::selection,[data-rune-a11y] textarea::selection' && r.body.includes('background:transparent')), `${label}: hides native input selection highlight`);
+
+        const searchRule = rules.find(r => r.selector.includes('::-webkit-search-cancel-button'));
+        assert.ok(searchRule, `${label}: includes separate ::-webkit-search-* rule`);
+        assert.doesNotMatch(searchRule.selector, /::-ms-/, `${label}: ::-webkit-search-* does not share selector with ::-ms-*`);
+        assert.ok(searchRule.body.includes('display:none!important'), `${label}: hides ::-webkit-search-* controls`);
+
+        const msClearRule = rules.find(r => r.selector.includes('::-ms-clear'));
+        const msRevealRule = rules.find(r => r.selector.includes('::-ms-reveal'));
+        assert.ok(msClearRule, `${label}: includes separate ::-ms-clear rule`);
+        assert.ok(msRevealRule, `${label}: includes separate ::-ms-reveal rule`);
+        assert.notEqual(msClearRule, msRevealRule, `${label}: ::-ms-clear and ::-ms-reveal are in distinct rule blocks`);
+        assert.equal(msClearRule.selector, '[data-rune-a11y] input::-ms-clear', `${label}: ::-ms-clear selector is standalone`);
+        assert.equal(msRevealRule.selector, '[data-rune-a11y] input::-ms-reveal', `${label}: ::-ms-reveal selector is standalone`);
+        assert.ok(msClearRule.body.includes('display:none!important'), `${label}: ::-ms-clear sets display:none!important`);
+        assert.ok(msRevealRule.body.includes('display:none!important'), `${label}: ::-ms-reveal sets display:none!important`);
+
+        assert.ok(rules.some(r => r.selector === '[data-rune-a11y] input::-webkit-credentials-auto-fill-button' && r.body.includes('display:none!important')), `${label}: separates WebKit autofill button rule`);
+    };
+
+    const makeShadow = host => {
+        const sr = {
+            nodeType: 11,
+            host,
+            children: [],
+            append(...nodes) {
+                for (const n of nodes) {
+                    n.parentElement = null;
+                    n.parentNode = sr;
+                    n.getRootNode = () => sr;
+                    n.remove = () => {
+                        const i = sr.children.indexOf(n);
+                        if (i >= 0) sr.children.splice(i, 1);
+                        n.parentNode = null;
+                        n.parentElement = null;
+                    };
+                    sr.children.push(n);
+                }
+            },
+            insertBefore(node, ref) {
+                node.parentElement = null;
+                node.parentNode = sr;
+                node.getRootNode = () => sr;
+                node.remove = () => {
+                    const i = sr.children.indexOf(node);
+                    if (i >= 0) sr.children.splice(i, 1);
+                    node.parentNode = null;
+                    node.parentElement = null;
+                };
+                const idx = ref ? sr.children.indexOf(ref) : -1;
+                if (idx >= 0) sr.children.splice(idx, 0, node);
+                else sr.children.push(node);
+                return node;
+            },
+        };
+        return sr;
+    };
+
+    const snapshot = JSON.stringify([
+        { k: 'textbox', g: 'input', p: '#0/title', r: [10, 10, 200, 32], o: 'textbox', t: 'Title', v: '', ph: 'Enter title' },
+        { k: 'textbox', g: 'input', p: '#0/search', r: [10, 50, 200, 32], o: 'searchbox', t: 'Search', v: '', ph: 'Search inbox' },
+        { k: 'textbox', g: 'input', p: '#0/pw', r: [10, 90, 200, 32], o: 'textbox', t: 'Password', sec: true, ph: 'Enter password' },
+        { k: 'textbox', g: 'textarea', p: '#0/notes', r: [10, 130, 200, 80], o: 'textbox', t: 'Notes', v: '', ml: true, ph: 'Write notes' },
+    ]);
+
     const prevAuto = globalThis.RUNE_AUTOMATION;
     delete globalThis.RUNE_AUTOMATION;
     try {
-        // 1. Default non-automation full-window mode injects no mirror <style>.
+        // 1. Default non-automation full-window mode injects no mirror or head <style data-rune-a11y-style>.
         {
             const { doc, body } = installDom();
             const canvas = doc.createElement('canvas');
             body.append(canvas);
             const h = bridge.mount(canvas, () => {}, false, false, false);
             try {
+                assert.equal(h.a11yStyle, null);
                 assert.equal(h.a11y.children.filter(c => c.tagName === 'STYLE').length, 0);
+                assert.equal(doc.head.children.filter(c => c.hasAttribute('data-rune-a11y-style')).length, 0);
             } finally {
                 bridge.destroy(h);
             }
@@ -17330,8 +17431,10 @@ test('automation mode hides native ::placeholder and browser input chrome inside
             try {
                 const styles = h.a11y.children.filter(c => c.tagName === 'STYLE');
                 assert.equal(styles.length, 1);
+                assert.equal(h.a11yStyle, null);
                 assert.match(styles[0].textContent, /\[data-rune-a11y\] :focus-visible/);
                 assert.doesNotMatch(styles[0].textContent, /::placeholder/);
+                assert.equal(doc.head.children.filter(c => c.hasAttribute('data-rune-a11y-style')).length, 0);
             } finally {
                 bridge.destroy(h);
             }
@@ -17353,28 +17456,8 @@ test('automation mode hides native ::placeholder and browser input chrome inside
             if (c.shadow) {
                 const host = doc.createElement('div');
                 body.append(host);
-                shadowRoot = {
-                    nodeType: 11,
-                    host,
-                    children: [],
-                    append(...nodes) {
-                        for (const n of nodes) {
-                            n.parentElement = null;
-                            n.parentNode = shadowRoot;
-                            n.getRootNode = () => shadowRoot;
-                            this.children.push(n);
-                        }
-                    },
-                    insertBefore(node, ref) {
-                        node.parentElement = null;
-                        node.parentNode = shadowRoot;
-                        node.getRootNode = () => shadowRoot;
-                        const idx = ref ? this.children.indexOf(ref) : -1;
-                        if (idx >= 0) this.children.splice(idx, 0, node);
-                        else this.children.push(node);
-                        return node;
-                    },
-                };
+                shadowRoot = makeShadow(host);
+                host.shadowRoot = shadowRoot;
                 shadowRoot.append(canvas);
             } else if (c.embedded) {
                 const host = doc.createElement('div');
@@ -17385,48 +17468,123 @@ test('automation mode hides native ::placeholder and browser input chrome inside
             }
             const h = bridge.mount(canvas, () => {}, c.embedded, false, c.page, 'data-testid', !c.viaGlobal);
             try {
-                const styles = h.a11y.children.filter(n => n.tagName === 'STYLE');
-                assert.equal(styles.length, 1, `${c.label}: one mirror <style> inside [data-rune-a11y]`);
-                const css = styles[0].textContent;
-                const rules = css.split('\n').map(s => s.trim()).filter(Boolean);
-                const phRule = rules.find(r => r.includes('::placeholder'));
-                assert.ok(phRule, `${c.label}: includes ::placeholder rule`);
-                assert.match(phRule, /\[data-rune-a11y\] input::placeholder,\[data-rune-a11y\] textarea::placeholder\{[^}]*color:transparent[^}]*opacity:0[^}]*-webkit-text-fill-color:transparent/);
-                // Standard ::placeholder rule must not share a selector list with vendor pseudo-elements.
-                assert.doesNotMatch(phRule.split('{')[0], /::-webkit-|::-ms-|::-moz-/, `${c.label}: ::placeholder selector stays standard-only`);
-                assert.ok(rules.some(r => r.includes('input::selection') && r.includes('textarea::selection') && r.includes('background:transparent')), `${c.label}: hides native input selection highlight`);
-                assert.ok(rules.some(r => r.includes('::-webkit-search-cancel-button') && !r.includes('::-ms-')), `${c.label}: separates WebKit search decoration rule`);
-                assert.ok(rules.some(r => r.includes('::-ms-clear') && r.includes('::-ms-reveal') && !r.includes('::-webkit-')), `${c.label}: separates MS clear/reveal rule`);
-                assert.ok(rules.some(r => r.includes('::-webkit-credentials-auto-fill-button') && !r.includes('::-ms-')), `${c.label}: separates WebKit autofill button rule`);
-                if (c.page) {
-                    const pageSelIdx = css.indexOf('[data-rune-a11y] ::selection');
-                    const inputSelIdx = css.indexOf('[data-rune-a11y] input::selection');
-                    assert.ok(pageSelIdx >= 0 && inputSelIdx > pageSelIdx, `${c.label}: input::selection overrides page ::selection`);
-                }
-                if (c.shadow) {
-                    assert.ok(shadowRoot.children.includes(h.a11y), `${c.label}: a11y + <style> stay scoped in ShadowRoot`);
+                if (!c.page) {
+                    // Non-textbox sync stays lazy and keeps h.a11y.children free of <style>.
+                    bridge.syncA11y(h, JSON.stringify([{ k: 'text', p: '#0/lbl', r: [0, 0, 100, 20], t: 'Label' }]));
+                    assert.equal(h.a11yStyle, null, `${c.label}: no style before auto textbox exists`);
+                    assert.equal(h.a11y.children.filter(n => n.tagName === 'STYLE').length, 0);
                 }
 
-                // Full syncA11y + incremental patch preserve <style> at index 0 and keep placeholder attrs intact.
-                bridge.syncA11y(h, JSON.stringify([
-                    { k: 'textbox', g: 'input', p: '#0/title', r: [10, 10, 200, 32], o: 'textbox', t: 'Title', v: '', ph: 'Enter title' },
-                    { k: 'textbox', g: 'input', p: '#0/search', r: [10, 50, 200, 32], o: 'searchbox', t: 'Search', v: '', ph: 'Search inbox' },
-                    { k: 'textbox', g: 'input', p: '#0/pw', r: [10, 90, 200, 32], o: 'textbox', t: 'Password', sec: true, ph: 'Enter password' },
-                    { k: 'textbox', g: 'textarea', p: '#0/notes', r: [10, 130, 200, 80], o: 'textbox', t: 'Notes', v: '', ml: true, ph: 'Write notes' },
-                ]));
-                assert.equal(h.a11y.children[0], styles[0], `${c.label}: <style> stays first child after snapshot`);
-                assert.equal(h.a11yNodes.get('input:#0/title').getAttribute('placeholder'), 'Enter title');
-                assert.equal(h.a11yNodes.get('input:#0/search').getAttribute('placeholder'), 'Search inbox');
-                assert.equal(h.a11yNodes.get('input:#0/pw').getAttribute('placeholder'), 'Enter password');
-                assert.equal(h.a11yNodes.get('textarea:#0/notes').getAttribute('placeholder'), 'Write notes');
+                // Full syncA11y installs the textbox style lazily in !page mode and keeps placeholders intact.
+                bridge.syncA11y(h, snapshot);
+                let styleEl;
+                if (c.page) {
+                    const styles = h.a11y.children.filter(n => n.tagName === 'STYLE');
+                    assert.equal(styles.length, 1, `${c.label}: single PAGE_CSS <style> inside [data-rune-a11y]`);
+                    assert.equal(h.a11yStyle, null, `${c.label}: page mode does not allocate h.a11yStyle`);
+                    assert.equal(doc.head.children.filter(n => n.hasAttribute('data-rune-a11y-style')).length, 0, `${c.label}: no duplicate head style in page mode`);
+                    assert.equal(h.a11y.children.filter(n => n.hasAttribute('data-rune-a11y-style')).length, 0, `${c.label}: no duplicate data-rune-a11y-style in page mode`);
+                    assert.equal(h.a11y.children[0], styles[0], `${c.label}: <style> stays first child in page mode`);
+                    styleEl = styles[0];
+                    const pageSelIdx = styleEl.textContent.indexOf('[data-rune-a11y] ::selection');
+                    const inputSelIdx = styleEl.textContent.indexOf('[data-rune-a11y] input::selection');
+                    assert.ok(pageSelIdx >= 0 && inputSelIdx > pageSelIdx, `${c.label}: input::selection overrides page ::selection`);
+                } else {
+                    const expectedRoot = c.shadow ? shadowRoot : doc.head;
+                    assert.ok(h.a11yStyle, `${c.label}: installs h.a11yStyle on first auto textbox`);
+                    assert.equal(h.a11yStyle.tagName, 'STYLE');
+                    assert.equal(h.a11yStyle.getAttribute('data-rune-a11y-style'), '');
+                    assert.ok(expectedRoot.children.includes(h.a11yStyle), `${c.label}: attaches <style data-rune-a11y-style> to ${c.shadow ? 'ShadowRoot' : 'document.head'}`);
+                    if (c.shadow) {
+                        assert.equal(doc.head.children.includes(h.a11yStyle), false, `${c.label}: does not leak style into document.head`);
+                    }
+                    assert.equal(expectedRoot.children.filter(n => n.hasAttribute('data-rune-a11y-style')).length, 1, `${c.label}: installs only one style per handle`);
+                    assert.equal(h.a11y.children.filter(n => n.tagName === 'STYLE').length, 0, `${c.label}: h.a11y.children does not contain <style>`);
+                    assert.equal(h.a11y.children.length, 4, `${c.label}: h.a11y.children holds only mirror controls`);
+                    styleEl = h.a11yStyle;
+                }
+
+                assertAutoTextboxRules(styleEl.textContent, c.label);
+
+                const title = h.a11yNodes.get('input:#0/title');
+                const search = h.a11yNodes.get('input:#0/search');
+                const pw = h.a11yNodes.get('input:#0/pw');
+                const notes = h.a11yNodes.get('textarea:#0/notes');
+                assert.equal(title.getAttribute('placeholder'), 'Enter title');
+                assert.equal(search.getAttribute('placeholder'), 'Search inbox');
+                assert.equal(pw.type, 'password');
+                assert.equal(pw.value, '');
+                assert.equal(pw.getAttribute('placeholder'), 'Enter password');
+                assert.equal(notes.getAttribute('placeholder'), 'Write notes');
+                assert.ok(title.style.cssText.includes('-webkit-text-fill-color:transparent'), `${c.label}: input inline style includes -webkit-text-fill-color:transparent`);
+                assert.ok(notes.style.cssText.includes('-webkit-text-fill-color:transparent'), `${c.label}: textarea inline style includes -webkit-text-fill-color:transparent`);
 
                 bridge.syncA11y(h, JSON.stringify({
                     p: 1,
                     u: [{ k: 'textbox', g: 'input', p: '#0/title', r: [10, 10, 200, 32], o: 'textbox', t: 'Title', v: '', ph: 'Updated title' }],
                     o: { '': ['input:#0/title', 'input:#0/search', 'input:#0/pw', 'textarea:#0/notes'] },
                 }));
-                assert.equal(h.a11y.children[0], styles[0], `${c.label}: <style> stays first child after incremental patch`);
                 assert.equal(h.a11yNodes.get('input:#0/title').getAttribute('placeholder'), 'Updated title');
+                if (c.page) {
+                    assert.equal(h.a11y.children[0], styleEl, `${c.label}: <style> stays first child after incremental patch`);
+                } else {
+                    assert.equal(h.a11y.children.filter(n => n.tagName === 'STYLE').length, 0, `${c.label}: incremental patch does not inject <style> into h.a11y`);
+                    assert.equal(h.a11y.children.length, 4);
+                }
+            } finally {
+                const prevStyle = h.a11yStyle;
+                bridge.destroy(h);
+                assert.equal(h.a11yStyle, null, `${c.label}: destroy clears h.a11yStyle`);
+                if (prevStyle) {
+                    const expectedRoot = c.shadow ? shadowRoot : doc.head;
+                    assert.equal(expectedRoot.children.includes(prevStyle), false, `${c.label}: destroy removes h.a11yStyle from root`);
+                }
+            }
+        }
+
+        // 4. Two handles sharing document.head keep independent <style data-rune-a11y-style> elements.
+        delete globalThis.RUNE_AUTOMATION;
+        {
+            const { doc, body } = installDom();
+            const c1 = doc.createElement('canvas');
+            const c2 = doc.createElement('canvas');
+            body.append(c1, c2);
+            const h1 = bridge.mount(c1, () => {}, false, false, false, 'data-testid', true);
+            const h2 = bridge.mount(c2, () => {}, false, false, false, 'data-testid', true);
+            try {
+                bridge.syncA11y(h1, snapshot);
+                bridge.syncA11y(h2, snapshot);
+                assert.ok(h1.a11yStyle && h2.a11yStyle && h1.a11yStyle !== h2.a11yStyle);
+                assert.equal(doc.head.children.filter(n => n.hasAttribute('data-rune-a11y-style')).length, 2);
+
+                const s1 = h1.a11yStyle;
+                bridge.destroy(h1);
+                assert.equal(h1.a11yStyle, null);
+                assert.equal(doc.head.children.includes(s1), false, 'destroying first handle removes its style');
+                assert.ok(doc.head.children.includes(h2.a11yStyle), 'destroying first handle keeps surviving handle style');
+
+                const s2 = h2.a11yStyle;
+                bridge.destroy(h2);
+                assert.equal(h2.a11yStyle, null);
+                assert.equal(doc.head.children.includes(s2), false, 'destroying second handle removes its style');
+                assert.equal(doc.head.children.filter(n => n.hasAttribute('data-rune-a11y-style')).length, 0);
+            } finally {
+                if (!h1.disposed) bridge.destroy(h1);
+                if (!h2.disposed) bridge.destroy(h2);
+            }
+        }
+
+        // 5. Minimal DOM missing document.head does not throw when creating an automation textbox.
+        {
+            const { doc, body } = installDom();
+            const canvas = doc.createElement('canvas');
+            body.append(canvas);
+            const h = bridge.mount(canvas, () => {}, true, false, false, 'data-testid', true);
+            doc.head = null;
+            try {
+                bridge.syncA11y(h, snapshot);
+                assert.equal(h.a11yStyle, null);
+                assert.equal(h.a11y.children.length, 4);
             } finally {
                 bridge.destroy(h);
             }
