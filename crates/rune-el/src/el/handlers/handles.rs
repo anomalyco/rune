@@ -36,10 +36,10 @@ macro_rules! impl_erased_handler_tail {
         rune_core::render_used::mark_layer_isolation();
     };
     (@reg readonly) => {};
-    (@new [plain $Inner:ty] $Name:ident $S:ty $cast:ident $f:ident ($($arg:ident),*)) => {
+    (@new [plain $Inner:ty] $Name:ident $S:ident $cast:ident $f:ident ($($arg:ident),*)) => {
         std::rc::Rc::new(move |s $(, $arg)*| $f(crate::states::$cast::<$S>(s) $(, $arg)*))
     };
-    (@new [cached $Inner:ty] $Name:ident $S:ty $cast:ident $f:ident ($($arg:ident),*)) => {
+    (@new [cached $Inner:ty] $Name:ident $S:ident $cast:ident $f:ident ($($arg:ident),*)) => {
         <$Inner as crate::el::handlers::zst_cache::CachedHandler>::get_or_init::<
             ($Name, crate::el::handlers::zst_cache::HandleNew),
             $S,

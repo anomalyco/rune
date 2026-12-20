@@ -32,18 +32,20 @@ fn free_state_tx(s: &mut Counter, tx: &mut Tx) {
 #[test]
 fn prebuilt_tx_handler_preserves_rc_identity_with_zero_extra_allocation() {
     let h = TxHandler::any(|tx| tx.live_only());
-    assert_eq!(Rc::strong_count(&h.0), 1);
+    // Non-capturing `TxHandler::any` closures share a cached TLS `Rc` (drained on idle `rest()`),
+    // so measure clones relative to the handle's initial strong count.
+    let base = Rc::strong_count(&h.0);
 
     let converted = h.clone().into_tx_handler();
     assert!(h.ptr_eq(&converted));
-    assert_eq!(Rc::strong_count(&h.0), 2);
+    assert_eq!(Rc::strong_count(&h.0), base + 1);
     drop(converted);
 
     let node = el()
         .on_press(h.clone())
         .on_double_press(h.clone())
         .on_middle_press(h.clone());
-    assert_eq!(Rc::strong_count(&h.0), 4);
+    assert_eq!(Rc::strong_count(&h.0), base + 3);
     let slots = node.handlers.get().expect("handlers allocated");
     assert!(Rc::ptr_eq(slots.on_press.as_ref().unwrap(), &h.0));
     assert!(Rc::ptr_eq(slots.on_double_press.as_ref().unwrap(), &h.0));
