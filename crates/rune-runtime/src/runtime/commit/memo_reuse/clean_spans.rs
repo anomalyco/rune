@@ -180,7 +180,6 @@ fn push_clean_span(out: &mut Vec<CleanApplySpan>, new_start: usize, old_start: u
     }
 }
 
-#[derive(Clone, Copy)]
 struct CleanCtx<'a> {
     tree: &'a types::TreeState,
     scene: &'a Scene,
@@ -234,29 +233,38 @@ fn old_local_non_deferred(
 }
 
 impl CommitState {
-    /// Whether `ni` (mapped from `oi`) is an unpinned offscreen `DEFERRED_OFFSCREEN` row root
-    /// whose vertical geometry `(x, y, h)` stayed bit-identical while only width changed.
-    /// `materialize_row_in_place` lands the row's exact `Scene` frame when it enters view, so
-    /// skipping width-only offscreen row updates keeps `apply` and `PaintKeep` `O(visible)`.
-    #[inline]
+    /// Returns `Some(new_local)` when `ni` (from `oi`) is an unpinned offscreen
+    /// `DEFERRED_OFFSCREEN` row root whose `(x, y, h)` stayed bit-identical while only width
+    /// changed; `materialize_row_in_place` lands the exact `Scene` frame when it enters view.
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn deferred_offscreen_width_only_row(
         offscreen_run: Option<(usize, usize)>,
-        ctx: CleanCtx<'_>,
+        ctx: &CleanCtx<'_>,
         prev_cursor: &mut Option<rune_layout::PrevBoxesCursor<'_>>,
         ni: usize,
         oi: usize,
-    ) -> bool {
-        let Some((rs, re)) = offscreen_run else {
-            return false;
-        };
+        cached_new_local: Option<MRect>,
+    ) -> Option<MRect> {
+        let (rs, re) = offscreen_run?;
         if ni < rs || ni >= re {
-            return false;
+            return None;
         }
         let (new_n, old_n) = (&ctx.nodes[ni], &ctx.tree.nodes[oi]);
-        if ((new_n.flags.0 | old_n.flags.0) & types::NodeFlags::DEFERRED_OFFSCREEN) != 0 {
-            return false;
+        if ((new_n.flags.0 | old_n.flags.0) & types::NodeFlags::DEFERRED_OFFSCREEN) != 0
+            || new_n.id != old_n.id
+            || !ctx
+                .nodes
+                .get(ni + 1)
+                .is_some_and(|c| c.parent() == Some(ni) && c.deferred_offscreen())
+            || !ctx
+                .tree
+                .nodes
+                .get(oi + 1)
+                .is_some_and(|c| c.parent() == Some(oi) && c.deferred_offscreen())
+        {
+            return None;
         }
-        let nl = ctx.new_geom.local(ctx.nodes, ni);
+        let nl = cached_new_local.unwrap_or_else(|| ctx.new_geom.local(ctx.nodes, ni));
         let ol = old_local_non_deferred(
             ctx.old_geom,
             &ctx.tree.nodes,
@@ -265,23 +273,42 @@ impl CommitState {
             ctx.old_has_retired,
             prev_cursor,
         );
-        nl.x.to_bits() == ol.x.to_bits()
+        (nl.x.to_bits() == ol.x.to_bits()
             && nl.y.to_bits() == ol.y.to_bits()
-            && nl.h.to_bits() == ol.h.to_bits()
-            && ctx
-                .nodes
-                .get(ni + 1)
-                .is_some_and(|c| c.parent() == Some(ni) && c.deferred_offscreen())
-            && ctx
-                .tree
-                .nodes
-                .get(oi + 1)
-                .is_some_and(|c| c.parent() == Some(oi) && c.deferred_offscreen())
+            && nl.h.to_bits() == ol.h.to_bits())
+        .then_some(nl)
+    }
+
+    /// Verifies a deferred width-only row root is not animating `prop::FRAME` and matches
+    /// `(x, y, h)` in `Scene`; skips probing only when known `Present` and absent from sparse sets.
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn deferred_row_frame_ok(
+        &self,
+        ctx: &CleanCtx<'_>,
+        parent: Option<usize>,
+        id: NodeId,
+        local: MRect,
+        clean_no_scene_probe: bool,
+    ) -> bool {
+        let matches = || {
+            let rect = parent.map_or(local, |p| self.growth_scene_rect(ctx.nodes, p, local));
+            !ctx.scene.store().is_animating(id, prop::FRAME)
+                && ctx
+                    .scene
+                    .get(id, prop::FRAME)
+                    .is_some_and(|r| r.x == rect.x && r.y == rect.y && r.h == rect.h)
+        };
+        if clean_no_scene_probe {
+            debug_assert!(matches());
+            true
+        } else {
+            matches()
+        }
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn node_clean_for_apply(
-        ctx: CleanCtx<'_>,
+        ctx: &CleanCtx<'_>,
         prev_cursor: &mut Option<rune_layout::PrevBoxesCursor<'_>>,
         ni: usize,
         oi: usize,
@@ -719,20 +746,18 @@ impl CommitState {
                 summary.is_none_or(|s| s.has_any_in_matched_or_loop(span.new_start, span_end));
             ctx.span_has_reveal_text =
                 summary.is_none_or(|s| s.has_any_in_reveal_text(span.new_start, span_end));
-            let r_local = new_geom.local(nodes, span.new_start);
-            let scene_rect = r_new.parent().map_or(r_local, |p| {
-                self.growth_scene_rect(nodes, p, r_local)
-            });
+            let clean_no_scene_probe =
+                span_assume_present && (!any_animating || !probe_dirty) && !span_probe_entering;
+            let span_parent = r_new.parent();
+            let old_span_parent = r_old.parent();
             let parent_top_clean = r_new.in_row() != RowLayout::Snaps
-                || r_new.parent().is_none_or(|p| {
+                || span_parent.is_none_or(|p| {
                     nodes.get(p + 1).is_none_or(|first_sib| {
                         first_sib.has_live_rect()
                             || scene.get(first_sib.id, prop::FRAME)
                                 == Some(self.growth_scene_rect(nodes, p, new_geom.local(nodes, p + 1)))
                     })
                 });
-            let span_parent = r_new.parent();
-            let old_span_parent = r_old.parent();
             let root_parent_same =
                 span_parent.map(|p| nodes[p].id) == old_span_parent.map(|p| tree.nodes[p].id);
             let parent_replaced_view = !self.virtuals.is_empty()
@@ -740,61 +765,69 @@ impl CommitState {
                     .filter(|&p| nodes[p].virtual_list())
                     .and_then(|p| self.virtuals.get(nodes[p].path.as_str()))
                     .is_some_and(crate::el::virtual_list::VirtualList::replaced_view);
-            if has_culls
-                && offscreen_run.is_none_or(|(rs, re)| span.new_start < rs || span.new_start >= re)
-            {
-                offscreen_run = eager_culls
-                    .iter()
-                    .find_map(|c| c.unpinned_offscreen_run_at(nodes, span.new_start));
-            }
-            let root_deferred_width_only = Self::deferred_offscreen_width_only_row(
-                offscreen_run,
-                ctx,
-                &mut prev_cursor,
-                span.new_start,
-                span.old_start,
-            );
-            let root_resting = if root_deferred_width_only {
-                if !any_animating && span_assume_present && !has_entering {
-                    debug_assert!(scene.get(r_new.id, prop::FRAME).is_some_and(|r| {
-                        r.x == scene_rect.x && r.y == scene_rect.y && r.h == scene_rect.h
-                    }));
-                    true
-                } else {
-                    !scene.store().is_animating(r_new.id, prop::FRAME)
-                        && scene.get(r_new.id, prop::FRAME).is_some_and(|r| {
-                            r.x == scene_rect.x && r.y == scene_rect.y && r.h == scene_rect.h
-                        })
-                }
-            } else {
-                scene.is_resting_at(r_new.id, scene_rect)
-            };
+            let span_sib_meta_ok = !parent_replaced_view && parent_top_clean && root_parent_same;
             #[cfg(debug_assertions)]
-            {
-                let id = r_new.id;
+            let assert_sparse = |ni: usize| {
+                let id = nodes[ni].id;
                 if let Some(d) = sparse_dirty {
                     let expected = (any_animating && scene.store().is_node_animating(id))
                         || (has_live_rows && live_rows.contains_key(&id))
                         || (has_retreating && motion.has_retreating_shadows(id))
                         || (has_aspect_snap && tree.aspect_snap.contains(&id));
-                    debug_assert_eq!(d.binary_search(&span.new_start).is_ok(), expected);
+                    debug_assert_eq!(d.binary_search(&ni).is_ok(), expected);
                 }
                 if let Some(e) = sparse_entering
                     && span_assume_present
                 {
-                    debug_assert_eq!(e.binary_search(&span.new_start).is_ok(), entering_ids.contains(&id));
+                    debug_assert_eq!(e.binary_search(&ni).is_ok(), entering_ids.contains(&id));
                 }
-            }
+            };
+            #[cfg(debug_assertions)]
+            assert_sparse(span.new_start);
             let root_sparse_dirty = (!span_dirty_slice.is_empty()
                 && cursor_hits(span_dirty_slice, &mut dirty_cur, span.new_start))
                 || (!span_entering_slice.is_empty()
                     && cursor_hits(span_entering_slice, &mut entering_cur, span.new_start));
-            let root_clean = !root_sparse_dirty
-                && !parent_replaced_view
-                && parent_top_clean
-                && root_parent_same
+            let (root_deferred_width_only, root_resting) = if !root_sparse_dirty && span_sib_meta_ok
+            {
+                if has_culls
+                    && offscreen_run
+                        .is_none_or(|(rs, re)| span.new_start < rs || span.new_start >= re)
+                {
+                    offscreen_run = eager_culls
+                        .iter()
+                        .find_map(|c| c.unpinned_offscreen_run_at(nodes, span.new_start));
+                }
+                let r_local = new_geom.local(nodes, span.new_start);
+                let deferred = Self::deferred_offscreen_width_only_row(
+                    offscreen_run,
+                    &ctx,
+                    &mut prev_cursor,
+                    span.new_start,
+                    span.old_start,
+                    Some(r_local),
+                )
+                .is_some();
+                let resting = if deferred {
+                    self.deferred_row_frame_ok(
+                        &ctx,
+                        span_parent,
+                        r_new.id,
+                        r_local,
+                        clean_no_scene_probe,
+                    )
+                } else {
+                    let scene_rect =
+                        span_parent.map_or(r_local, |p| self.growth_scene_rect(nodes, p, r_local));
+                    scene.is_resting_at(r_new.id, scene_rect)
+                };
+                (deferred, resting)
+            } else {
+                (false, false)
+            };
+            let root_clean = root_resting
                 && Self::node_clean_for_apply(
-                    ctx,
+                    &ctx,
                     &mut prev_cursor,
                     span.new_start,
                     span.old_start,
@@ -803,7 +836,6 @@ impl CommitState {
                 && (self.virtuals.is_empty()
                     || !r_new.virtual_list()
                     || !self.virtuals.contains_key(r_new.path.as_str()))
-                && root_resting
                 && (motion.stacks.is_empty() || reorder_jump(span.new_start) == 0.0);
             // While any matched flight is active, avoid skipping ancestors of a flying node so
             // `slid[parent] -> slid[child]` propagation in `apply` stays intact.
@@ -835,98 +867,62 @@ impl CommitState {
                 let ni = span.new_start + k;
                 let oi = span.old_start + k;
                 #[cfg(debug_assertions)]
-                {
-                    let id = nodes[ni].id;
-                    if let Some(d) = sparse_dirty {
-                        let expected = (any_animating && scene.store().is_node_animating(id))
-                            || (has_live_rows && live_rows.contains_key(&id))
-                            || (has_retreating && motion.has_retreating_shadows(id))
-                            || (has_aspect_snap && tree.aspect_snap.contains(&id));
-                        debug_assert_eq!(d.binary_search(&ni).is_ok(), expected);
-                    }
-                    if let Some(e) = sparse_entering
-                        && span_assume_present
-                    {
-                        debug_assert_eq!(e.binary_search(&ni).is_ok(), entering_ids.contains(&id));
-                    }
-                }
+                assert_sparse(ni);
                 let node_sparse_dirty = (!span_dirty_slice.is_empty()
                     && cursor_hits(span_dirty_slice, &mut dirty_cur, ni))
                     || (!span_entering_slice.is_empty()
                         && cursor_hits(span_entering_slice, &mut entering_cur, ni));
-                let is_sib_root = nodes[ni].parent() == span_parent;
-                if has_culls
-                    && is_sib_root
-                    && offscreen_run.is_none_or(|(rs, re)| ni < rs || ni >= re)
-                {
-                    offscreen_run = eager_culls
-                        .iter()
-                        .find_map(|c| c.unpinned_offscreen_run_at(nodes, ni));
-                }
-                let sib_deferred_width_only = is_sib_root
-                    && Self::deferred_offscreen_width_only_row(
-                        offscreen_run,
-                        ctx,
-                        &mut prev_cursor,
-                        ni,
-                        oi,
-                    );
-                // Coalesced multi-sibling spans have additional top-level sibling roots sharing
-                // `span_parent`; validate them with the same resting/replaced_view root guards.
-                let sib_root_ok = if is_sib_root {
-                    !parent_replaced_view
-                        && parent_top_clean
-                        && root_parent_same
-                        && tree.nodes[oi].parent() == old_span_parent
-                        && (self.virtuals.is_empty()
+                let node_clean = if node_sparse_dirty {
+                    false
+                } else if nodes[ni].parent() == span_parent {
+                    // Coalesced multi-sibling spans have additional top-level sibling roots sharing
+                    // `span_parent`; validate them with the same resting/replaced_view root guards.
+                    if span_sib_meta_ok && tree.nodes[oi].parent() == old_span_parent {
+                        if has_culls && offscreen_run.is_none_or(|(rs, re)| ni < rs || ni >= re) {
+                            offscreen_run = eager_culls
+                                .iter()
+                                .find_map(|c| c.unpinned_offscreen_run_at(nodes, ni));
+                        }
+                        let deferred_nl = Self::deferred_offscreen_width_only_row(
+                            offscreen_run,
+                            &ctx,
+                            &mut prev_cursor,
+                            ni,
+                            oi,
+                            None,
+                        );
+                        (self.virtuals.is_empty()
                             || !nodes[ni].virtual_list()
                             || !self.virtuals.contains_key(nodes[ni].path.as_str()))
-                        && if sib_deferred_width_only
-                            && !any_animating
-                            && span_assume_present
-                            && !has_entering
-                        {
-                            #[cfg(debug_assertions)]
-                            {
-                                let n_local = new_geom.local(nodes, ni);
-                                let sib_rect = span_parent.map_or(n_local, |p| {
-                                    self.growth_scene_rect(nodes, p, n_local)
-                                });
-                                debug_assert!(scene.get(nodes[ni].id, prop::FRAME).is_some_and(
-                                    |r| r.x == sib_rect.x && r.y == sib_rect.y && r.h == sib_rect.h
-                                ));
-                            }
-                            true
-                        } else {
-                            let n_local = new_geom.local(nodes, ni);
-                            let sib_rect = span_parent.map_or(n_local, |p| {
-                                self.growth_scene_rect(nodes, p, n_local)
-                            });
-                            if sib_deferred_width_only {
-                                !scene.store().is_animating(nodes[ni].id, prop::FRAME)
-                                    && scene.get(nodes[ni].id, prop::FRAME).is_some_and(|r| {
-                                        r.x == sib_rect.x
-                                            && r.y == sib_rect.y
-                                            && r.h == sib_rect.h
-                                    })
+                            && if let Some(nl) = deferred_nl {
+                                self.deferred_row_frame_ok(
+                                    &ctx,
+                                    span_parent,
+                                    nodes[ni].id,
+                                    nl,
+                                    clean_no_scene_probe,
+                                )
                             } else {
+                                let nl = new_geom.local(nodes, ni);
+                                let sib_rect = span_parent
+                                    .map_or(nl, |p| self.growth_scene_rect(nodes, p, nl));
                                 scene.is_resting_at(nodes[ni].id, sib_rect)
                             }
-                        }
-                        && (motion.stacks.is_empty() || reorder_jump(ni) == 0.0)
+                            && (motion.stacks.is_empty() || reorder_jump(ni) == 0.0)
+                            && Self::node_clean_for_apply(
+                                &ctx,
+                                &mut prev_cursor,
+                                ni,
+                                oi,
+                                deferred_nl.is_some(),
+                            )
+                    } else {
+                        false
+                    }
                 } else {
-                    true
+                    Self::node_clean_for_apply(&ctx, &mut prev_cursor, ni, oi, false)
                 };
-                if !node_sparse_dirty
-                    && sib_root_ok
-                    && Self::node_clean_for_apply(
-                        ctx,
-                        &mut prev_cursor,
-                        ni,
-                        oi,
-                        sib_deferred_width_only,
-                    )
-                {
+                if node_clean {
                     run_start.get_or_insert(k);
                 } else {
                     if let Some(start) = run_start.take() {
