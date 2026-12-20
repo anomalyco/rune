@@ -12,10 +12,11 @@
 //! respawn, and automatic main-thread fallback if `Worker`/`Blob` is blocked by CSP.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use js_sys::{Uint8Array, WebAssembly};
+use rune_core::fx::{FxHashMap, FxHashSet};
 use wasm_bindgen::{JsCast, closure::Closure};
 
 use crate::FenceId;
@@ -57,12 +58,12 @@ struct BridgeState {
     zero_import: bool,
     live: Option<LiveWorker>,
     init_timer: Option<ActiveTimer>,
-    req_timers: HashMap<u32, ActiveTimer>,
-    forgotten_reqs: HashSet<u32>,
+    req_timers: FxHashMap<u32, ActiveTimer>,
+    forgotten_reqs: FxHashSet<u32>,
     coalescer: LatestCoalescer<PendingJob>,
-    last_guest_good_src: HashMap<FenceId, String>,
+    last_guest_good_src: FxHashMap<FenceId, String>,
     pending_measures: Vec<PendingMeasureTask>,
-    completed_inbox: Vec<CompletedJob>,
+    completed_inbox: VecDeque<CompletedJob>,
     aux_req_id: u32,
     had_interrupted_on_hide: bool,
     lifecycle_cbs: Option<(Closure<dyn FnMut()>, Closure<dyn FnMut()>)>,
@@ -82,9 +83,9 @@ impl BridgeState {
 
     fn push_completed(&mut self, item: CompletedJob) {
         if self.completed_inbox.len() >= MAX_INBOX_ITEMS {
-            self.completed_inbox.remove(0);
+            self.completed_inbox.pop_front();
         }
-        self.completed_inbox.push(item);
+        self.completed_inbox.push_back(item);
     }
 }
 

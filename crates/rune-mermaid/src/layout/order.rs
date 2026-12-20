@@ -3,9 +3,73 @@
 //! layers, and order preservation while a diagram streams in.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use super::layered::LNode;
 use super::steady::Memo;
+
+const NO_CLUSTER: u32 = u32::MAX;
+const FX_MUL: u64 = 0xf135_7aea_2e62_a9c5;
+
+/// Fast non-cryptographic hasher for internal `(cluster_a, cluster_b)` index pairs in
+/// `0..parents.len()`. Kept local so `tools/mermaid-wasm` can compile `layout/` directly without
+/// depending on `rune-core`.
+#[derive(Default)]
+struct PairHasher(u64);
+
+impl Hasher for PairHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_add(u64::from(b)).wrapping_mul(FX_MUL);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = self.0.wrapping_add(u64::from(i)).wrapping_mul(FX_MUL);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Group {
+    key: f32,
+    ord: u32,
+    cluster: u32,
+    start: u32,
+    len: u32,
+}
+
+#[derive(Clone, Copy)]
+struct HeldGroup {
+    ord: u32,
+    cluster: u32,
+    start: u32,
+    len: u32,
+}
+
+/// Scratch buffers reused across every layer, sweep, and [`align_clusters`] call in one
+/// [`order_layers`] pass so grouping and alignment avoid per-layer allocations and SipHash builds.
+struct OrderScratch {
+    items: Vec<(usize, f32)>,
+    work: Vec<(usize, f32)>,
+    item_group: Vec<u32>,
+    groups: Vec<Group>,
+    cluster_slot: Vec<u32>,
+    slots: Vec<u32>,
+    held: Vec<HeldGroup>,
+    lead: HashMap<(u32, u32), i32, BuildHasherDefault<PairHasher>>,
+    mean: Vec<(f32, usize)>,
+    present: Vec<bool>,
+    seen_layer: Vec<usize>,
+    behind: Vec<i32>,
+    rank: Vec<f32>,
+}
 
 /// Orders `nodes` within their `ranks` layers, keeping subgraphs contiguous and minimising edge
 /// crossings, then holds previously placed nodes to their prior order when streaming (`held`).
@@ -39,11 +103,12 @@ pub(super) fn order_layers(
             layers[nodes[v].rank].push(v);
         }
     }
+    let max_layer = layers.iter().map(Vec::len).max().unwrap_or(0);
+    let mut scratch = OrderScratch::new(max_layer, parents.len());
     for layer in &mut layers {
-        let keys: Vec<f32> = (0..layer.len()).map(|i| i as f32).collect();
-        *layer = grouped_order(layer, &keys, node_chains);
+        scratch.grouped_by_index(layer, node_chains, false);
     }
-    align_clusters(&mut layers, node_chains, parents);
+    align_clusters(&mut layers, node_chains, parents, &mut scratch);
     let mut best = layers.clone();
     // One set of scratch buffers for every crossing count and sweep below.
     let mut pos = vec![0usize; nodes.len()];
@@ -57,21 +122,25 @@ pub(super) fn order_layers(
         fill_positions(&layers, &mut pos);
         for step in 0..ranks.saturating_sub(1) {
             let r = if down { step + 1 } else { ranks - 2 - step };
-            let layer = &layers[r];
-            let keys: Vec<f32> = layer
-                .iter()
-                .enumerate()
-                .map(|(i, &v)| {
-                    let nb = if down { &nodes[v].preds } else { &nodes[v].succs };
-                    if nb.is_empty() { i as f32 } else { nb.iter().map(|&u| pos[u] as f32).sum::<f32>() / nb.len() as f32 }
-                })
-                .collect();
-            layers[r] = grouped_order(layer, &keys, node_chains);
+            if layers[r].len() <= 1 {
+                continue;
+            }
+            scratch.items.clear();
+            scratch.items.extend(layers[r].iter().enumerate().map(|(i, &v)| {
+                let nb = if down { &nodes[v].preds } else { &nodes[v].succs };
+                let key = if nb.is_empty() {
+                    i as f32
+                } else {
+                    nb.iter().map(|&u| pos[u] as f32).sum::<f32>() / nb.len() as f32
+                };
+                (v, key)
+            }));
+            scratch.sort_layer(&mut layers[r], node_chains, false);
             for (i, &v) in layers[r].iter().enumerate() {
                 pos[v] = i;
             }
         }
-        align_clusters(&mut layers, node_chains, parents);
+        align_clusters(&mut layers, node_chains, parents, &mut scratch);
         let x = crossings_with(&layers, nodes, &mut pos, &mut edges, &mut bit);
         if x < best_x {
             best_x = x;
@@ -91,19 +160,29 @@ pub(super) fn order_layers(
         }
     }
     if let Some(m) = held {
-        hold_order(&mut layers, m, n, node_chains);
-        align_clusters(&mut layers, node_chains, parents);
+        hold_order(&mut layers, m, n, node_chains, &mut scratch);
+        align_clusters(&mut layers, node_chains, parents, &mut scratch);
     }
     layers
 }
 
 /// While a diagram streams in, the nodes laid out last time keep their order along each rank;
 /// the rest keep the places the sweeps gave them.
-fn hold_order(layers: &mut [Vec<usize>], m: &Memo, n: usize, chains: &[&[usize]]) {
+fn hold_order(
+    layers: &mut [Vec<usize>],
+    m: &Memo,
+    n: usize,
+    chains: &[&[usize]],
+    scratch: &mut OrderScratch,
+) {
     let along = |v: usize| m.along.get(v).copied().flatten().filter(|_| v < n);
+    let mut slots = Vec::new();
+    let mut kept = Vec::new();
     for layer in layers {
-        let slots: Vec<usize> = (0..layer.len()).filter(|&i| along(layer[i]).is_some()).collect();
-        let mut kept: Vec<(usize, usize)> = slots.iter().enumerate().map(|(ord, &i)| (ord, layer[i])).collect();
+        slots.clear();
+        slots.extend((0..layer.len()).filter(|&i| along(layer[i]).is_some()));
+        kept.clear();
+        kept.extend(slots.iter().enumerate().map(|(ord, &i)| (ord, layer[i])));
         crate::sort::small_sort_unstable_by(&mut kept, |a, b| {
             along(a.1)
                 .unwrap_or(0.0)
@@ -111,11 +190,10 @@ fn hold_order(layers: &mut [Vec<usize>], m: &Memo, n: usize, chains: &[&[usize]]
                 .then_with(|| a.0.cmp(&b.0))
                 .is_lt()
         });
-        for (&i, (_, v)) in slots.iter().zip(kept) {
+        for (&i, &(_, v)) in slots.iter().zip(&kept) {
             layer[i] = v;
         }
-        let keys: Vec<f32> = (0..layer.len()).map(|i| i as f32).collect();
-        *layer = grouped_order(layer, &keys, chains);
+        scratch.grouped_by_index(layer, chains, false);
     }
 }
 
@@ -135,112 +213,263 @@ pub(super) fn positions(layers: &[Vec<usize>], len: usize) -> Vec<usize> {
     pos
 }
 
-/// Sorts a layer by `keys`, keeping each cluster's members together: clusters sort as one item
-/// at their members' mean key, recursively.
-fn grouped_order(layer: &[usize], keys: &[f32], chains: &[&[usize]]) -> Vec<usize> {
-    grouped(layer, keys, chains, None)
-}
+impl OrderScratch {
+    fn new(max_layer: usize, clusters: usize) -> Self {
+        debug_assert!(max_layer < NO_CLUSTER as usize);
+        debug_assert!(clusters < NO_CLUSTER as usize);
+        let cap = if max_layer > 1 { max_layer } else { 0 };
+        let cluster_cap = if clusters > 0 { cap } else { 0 };
+        Self {
+            items: Vec::with_capacity(cap),
+            work: Vec::with_capacity(cluster_cap),
+            item_group: Vec::with_capacity(cluster_cap),
+            groups: Vec::with_capacity(cap),
+            cluster_slot: vec![NO_CLUSTER; clusters],
+            slots: Vec::new(),
+            held: Vec::new(),
+            lead: HashMap::default(),
+            mean: Vec::new(),
+            present: Vec::new(),
+            seen_layer: Vec::new(),
+            behind: Vec::new(),
+            rank: Vec::new(),
+        }
+    }
 
-/// [`grouped_order`]; with `rank`, the clusters among each group's items then trade places so
-/// they come in `rank` order, while loose nodes keep theirs.
-fn grouped(layer: &[usize], keys: &[f32], chains: &[&[usize]], rank: Option<&[f32]>) -> Vec<usize> {
-    type Items = Vec<(usize, f32)>;
-    fn go(items: Items, depth: usize, chains: &[&[usize]], rank: Option<&[f32]>) -> Items {
-        let mut groups: Vec<(Option<usize>, Items)> = Vec::with_capacity(items.len());
-        let mut index: HashMap<usize, usize> = HashMap::new();
-        for it in items {
-            if let Some(c) = chains[it.0].get(depth).copied() {
-                if let Some(&gi) = index.get(&c) {
-                    groups[gi].1.push(it);
+    fn grouped_by_index(&mut self, layer: &mut [usize], chains: &[&[usize]], use_rank: bool) {
+        if layer.len() <= 1 || (!use_rank && self.cluster_slot.is_empty()) {
+            return;
+        }
+        self.items.clear();
+        self.items.extend(layer.iter().enumerate().map(|(i, &v)| (v, i as f32)));
+        self.sort_layer(layer, chains, use_rank);
+    }
+
+    /// Sorts `layer` in place by the `(node, key)` pairs in `self.items`, keeping each cluster's
+    /// members together at their members' mean key, recursively. When `use_rank` is true, the
+    /// clusters among each group's items then trade places into `self.rank` order while loose
+    /// nodes keep theirs.
+    fn sort_layer(&mut self, layer: &mut [usize], chains: &[&[usize]], use_rank: bool) {
+        let len = layer.len();
+        debug_assert_eq!(self.items.len(), len);
+        if len <= 1 {
+            return;
+        }
+        if self.cluster_slot.is_empty() {
+            self.groups.clear();
+            self.groups.extend(self.items[..len].iter().enumerate().map(|(i, &(_, key))| Group {
+                key,
+                ord: i as u32,
+                cluster: NO_CLUSTER,
+                start: i as u32,
+                len: 1,
+            }));
+            crate::sort::small_sort_unstable_by(&mut self.groups, |a, b| {
+                a.key.total_cmp(&b.key).then_with(|| a.ord.cmp(&b.ord)).is_lt()
+            });
+            for (dst, g) in layer.iter_mut().zip(&self.groups) {
+                *dst = self.items[g.start as usize].0;
+            }
+            return;
+        }
+        self.work.resize(len, (0, 0.0));
+        self.item_group.resize(len, 0);
+        self.groups.clear();
+        self.sort_grouped_range(0, len, 0, chains, use_rank);
+        for (dst, &(v, _)) in layer.iter_mut().zip(&self.items[..len]) {
+            *dst = v;
+        }
+    }
+
+    fn sort_grouped_range(
+        &mut self,
+        start: usize,
+        end: usize,
+        depth: usize,
+        chains: &[&[usize]],
+        use_rank: bool,
+    ) {
+        if end - start <= 1 {
+            return;
+        }
+        let g_base = self.groups.len();
+        for i in start..end {
+            let v = self.items[i].0;
+            let local = if let Some(&c) = chains[v].get(depth) {
+                let slot = self.cluster_slot[c];
+                if slot == NO_CLUSTER {
+                    let idx = (self.groups.len() - g_base) as u32;
+                    self.cluster_slot[c] = idx;
+                    self.groups.push(Group {
+                        key: 0.0,
+                        ord: idx,
+                        cluster: c as u32,
+                        start: 0,
+                        len: 1,
+                    });
+                    idx
                 } else {
-                    index.insert(c, groups.len());
-                    groups.push((Some(c), vec![it]));
+                    self.groups[g_base + slot as usize].len += 1;
+                    slot
                 }
             } else {
-                groups.push((None, vec![it]));
+                let idx = (self.groups.len() - g_base) as u32;
+                self.groups.push(Group {
+                    key: 0.0,
+                    ord: idx,
+                    cluster: NO_CLUSTER,
+                    start: 0,
+                    len: 1,
+                });
+                idx
+            };
+            self.item_group[i] = local;
+        }
+        let g_end = self.groups.len();
+        // Reset touched cluster slots before recursing so nested levels (even in a cyclic chain)
+        // observe an empty table, and convert member counts into contiguous slice offsets.
+        let mut cursor = start as u32;
+        for g in &mut self.groups[g_base..g_end] {
+            if g.cluster != NO_CLUSTER {
+                self.cluster_slot[g.cluster as usize] = NO_CLUSTER;
+            }
+            g.start = cursor;
+            cursor += g.len;
+            g.len = 0;
+        }
+        for i in start..end {
+            let it = self.items[i];
+            let g = &mut self.groups[g_base + self.item_group[i] as usize];
+            self.work[(g.start + g.len) as usize] = it;
+            g.len += 1;
+            g.key += it.1;
+        }
+        self.items[start..end].copy_from_slice(&self.work[start..end]);
+        for gi in g_base..g_end {
+            let g = self.groups[gi];
+            self.groups[gi].key = g.key / g.len as f32;
+            if g.cluster != NO_CLUSTER && g.len > 1 {
+                let gs = g.start as usize;
+                self.sort_grouped_range(gs, gs + g.len as usize, depth + 1, chains, use_rank);
             }
         }
-        let mut keyed: Vec<(f32, usize, Option<usize>, Items)> = groups
-            .into_iter()
-            .enumerate()
-            .map(|(ord, (c, members))| {
-                let key = members.iter().map(|m| m.1).sum::<f32>() / members.len() as f32;
-                let members = if c.is_some() { go(members, depth + 1, chains, rank) } else { members };
-                (key, ord, c, members)
-            })
-            .collect();
-        crate::sort::small_sort_unstable_by(&mut keyed, |a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)).is_lt());
-        if let Some(rank) = rank {
-            let slots: Vec<usize> = (0..keyed.len()).filter(|&i| keyed[i].2.is_some()).collect();
-            let mut held: Vec<(usize, usize, Items)> =
-                slots.iter().enumerate().map(|(ord, &i)| (ord, keyed[i].2.unwrap_or(0), std::mem::take(&mut keyed[i].3))).collect();
-            crate::sort::small_sort_unstable_by(&mut held, |a, b| rank[a.1].total_cmp(&rank[b.1]).then_with(|| a.0.cmp(&b.0)).is_lt());
-            for (&i, (_, c, members)) in slots.iter().zip(held) {
-                (keyed[i].2, keyed[i].3) = (Some(c), members);
+        crate::sort::small_sort_unstable_by(&mut self.groups[g_base..g_end], |a, b| {
+            a.key.total_cmp(&b.key).then_with(|| a.ord.cmp(&b.ord)).is_lt()
+        });
+        if use_rank {
+            self.slots.clear();
+            self.held.clear();
+            for i in g_base..g_end {
+                let g = self.groups[i];
+                if g.cluster != NO_CLUSTER {
+                    let ord = self.slots.len() as u32;
+                    self.slots.push(i as u32);
+                    self.held.push(HeldGroup {
+                        ord,
+                        cluster: g.cluster,
+                        start: g.start,
+                        len: g.len,
+                    });
+                }
+            }
+            if self.held.len() > 1 {
+                let rank = &self.rank;
+                crate::sort::small_sort_unstable_by(&mut self.held, |a, b| {
+                    rank[a.cluster as usize]
+                        .total_cmp(&rank[b.cluster as usize])
+                        .then_with(|| a.ord.cmp(&b.ord))
+                        .is_lt()
+                });
+                for (&slot, &h) in self.slots.iter().zip(&self.held) {
+                    let g = &mut self.groups[slot as usize];
+                    g.cluster = h.cluster;
+                    g.start = h.start;
+                    g.len = h.len;
+                }
             }
         }
-        keyed.into_iter().flat_map(|(_, _, _, m)| m).collect()
+        let mut out = start;
+        for g in &self.groups[g_base..g_end] {
+            let gs = g.start as usize;
+            let gl = g.len as usize;
+            self.work[out..out + gl].copy_from_slice(&self.items[gs..gs + gl]);
+            out += gl;
+        }
+        self.items[start..end].copy_from_slice(&self.work[start..end]);
+        self.groups.truncate(g_base);
     }
-    let items = layer.iter().copied().zip(keys.iter().copied()).collect();
-    go(items, 0, chains, rank).into_iter().map(|(v, _)| v).collect()
 }
 
 /// Puts sibling clusters in one order on every layer, the one most layers already agree on.
 /// Sweeps order each layer alone, so two subgraphs could swap from one layer to the next and
 /// their boxes, each spanning all its layers, would overlap whatever positions follow.
-fn align_clusters(layers: &mut [Vec<usize>], chains: &[&[usize]], parents: &[Option<usize>]) {
+fn align_clusters(
+    layers: &mut [Vec<usize>],
+    chains: &[&[usize]],
+    parents: &[Option<usize>],
+    scratch: &mut OrderScratch,
+) {
     let k = parents.len();
     if k < 2 {
         return;
     }
     // Sparse lead[(a, b)] for a < b: layers where a precedes b minus those where b precedes a.
-    let mut lead: HashMap<(usize, usize), i32> = HashMap::new();
-    let mut mean = vec![(0.0f32, 0usize); k];
-    let mut present = vec![false; k];
-    let mut seen_layer: Vec<usize> = Vec::with_capacity(k);
+    scratch.lead.clear();
+    scratch.mean.clear();
+    scratch.mean.resize(k, (0.0, 0));
+    scratch.present.resize(k, false);
+    scratch.seen_layer.clear();
+    scratch.seen_layer.reserve(k);
     for layer in layers.iter() {
         let denom = layer.len().max(1) as f32;
         for (i, &v) in layer.iter().enumerate() {
             for &c in chains[v] {
-                if !present[c] {
-                    present[c] = true;
-                    seen_layer.push(c);
+                if !scratch.present[c] {
+                    scratch.present[c] = true;
+                    scratch.seen_layer.push(c);
                 }
-                mean[c].0 += i as f32 / denom;
-                mean[c].1 += 1;
+                scratch.mean[c].0 += i as f32 / denom;
+                scratch.mean[c].1 += 1;
             }
         }
-        for (idx, &a) in seen_layer.iter().enumerate() {
+        for (idx, &a) in scratch.seen_layer.iter().enumerate() {
             let pa = parents[a];
-            for &b in &seen_layer[idx + 1..] {
+            for &b in &scratch.seen_layer[idx + 1..] {
                 if parents[b] == pa {
-                    let (key, delta) = if a < b { ((a, b), 1) } else { ((b, a), -1) };
-                    *lead.entry(key).or_insert(0) += delta;
+                    let (key, delta) = if a < b {
+                        ((a as u32, b as u32), 1)
+                    } else {
+                        ((b as u32, a as u32), -1)
+                    };
+                    *scratch.lead.entry(key).or_insert(0) += delta;
                 }
             }
         }
-        for &c in &seen_layer {
-            present[c] = false;
+        for &c in &scratch.seen_layer {
+            scratch.present[c] = false;
         }
-        seen_layer.clear();
+        scratch.seen_layer.clear();
     }
-    let mut behind = vec![0i32; k];
-    for (&(a, b), &v) in &lead {
+    scratch.behind.clear();
+    scratch.behind.resize(k, 0);
+    for (&(a, b), &v) in &scratch.lead {
         if v > 0 {
-            behind[a] -= 1;
-            behind[b] += 1;
+            scratch.behind[a as usize] -= 1;
+            scratch.behind[b as usize] += 1;
         } else if v < 0 {
-            behind[a] += 1;
-            behind[b] -= 1;
+            scratch.behind[a as usize] += 1;
+            scratch.behind[b as usize] -= 1;
         }
     }
     // Siblings that come after more of the others sort later; where layers tie, mean place decides.
-    let rank: Vec<f32> = (0..k)
-        .map(|c| behind[c] as f32 + 0.5 * mean[c].0 / mean[c].1.max(1) as f32)
-        .collect();
+    let behind = &scratch.behind;
+    let mean = &scratch.mean;
+    scratch.rank.clear();
+    scratch.rank.extend((0..k).map(|c| {
+        behind[c] as f32 + 0.5 * mean[c].0 / mean[c].1.max(1) as f32
+    }));
     for layer in layers.iter_mut() {
-        let keys: Vec<f32> = (0..layer.len()).map(|i| i as f32).collect();
-        *layer = grouped(layer, &keys, chains, Some(&rank));
+        scratch.grouped_by_index(layer, chains, true);
     }
 }
 
