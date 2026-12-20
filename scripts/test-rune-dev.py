@@ -6,7 +6,9 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -720,6 +722,41 @@ class DevStateHandoffTests(unittest.TestCase):
         self.assertIsNotNone(seen_handoffs[0])
         self.assertIs(seen_handoffs[0], seen_handoffs[1])
         self.assertFalse(seen_handoffs[0].state_file.parent.exists())
+
+
+@unittest.skipUnless(shutil.which("bash"), "bash is required to invoke scripts/rune-hot")
+class RuneHotTests(unittest.TestCase):
+    SCRIPT = str(Path(__file__).with_name("rune-hot"))
+
+    def run_hot(self, *args):
+        return subprocess.run(
+            ["bash", self.SCRIPT, *args],
+            capture_output=True,
+            text=True,
+        )
+
+    def test_missing_option_value_exits_two_without_unbound_variable(self):
+        cases = [
+            ("--manifest", ("--manifest",)),
+            ("--patch", ("--patch",)),
+            ("--port", ("--port",)),
+            ("--patch", ("--manifest", "app/Cargo.toml", "--patch")),
+            ("--port", ("--manifest", "app/Cargo.toml", "--port")),
+        ]
+        for flag, args in cases:
+            with self.subTest(args=args):
+                res = self.run_hot(*args)
+                self.assertEqual(res.returncode, 2)
+                self.assertEqual(res.stdout, "")
+                self.assertEqual(res.stderr.strip(), f"rune-hot: {flag} requires a value")
+                self.assertNotIn("unbound variable", res.stderr)
+
+    def test_empty_manifest_still_reports_required(self):
+        res = self.run_hot("--manifest", "")
+        self.assertEqual(res.returncode, 2)
+        self.assertEqual(res.stdout, "")
+        self.assertEqual(res.stderr.strip(), "rune-hot: --manifest is required")
+        self.assertNotIn("unbound variable", res.stderr)
 
 
 if __name__ == "__main__":
