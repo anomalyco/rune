@@ -4,7 +4,151 @@
 use super::cache;
 use crate::{Globals, Renderer, SPATIAL_TABLE_BYTES, dxbc, metallib};
 
+/// Whether a layer-composite pipeline should use shipped `PINNED_SLOT_LAYER` (`uber.fs-k8.dxbc`)
+/// instead of the monolithic Windfoil uber fragment shader.
+///
+/// On Windows D3D12 WARP, monolithic Windfoil `uber.fs.dxbc` hits an LLVM JIT register clobber
+/// across `clip_alpha_stops` in `fragment_kind == 8.0`. Non-Windows targets, hardware GPUs (or
+/// renderers with `is_software_adapter == false`), non-WARP software backends (such as Vulkan
+/// Lavapipe), Classic or runtime-compiled shaders, synthetic `Rgba8Snorm` breaker probes, and
+/// explicit `RUNE_PINNED=off` overrides return `false`.
+#[doc(hidden)]
+#[inline]
+pub const fn should_use_warp_pinned_layer_composite(
+    is_windows: bool,
+    is_software_adapter: bool,
+    is_dx12_warp: bool,
+    is_precompiled_windfoil: bool,
+    format: rune_gpu::TextureFormat,
+    pinned_forced: Option<bool>,
+) -> bool {
+    is_windows
+        && is_software_adapter
+        && is_dx12_warp
+        && is_precompiled_windfoil
+        && !matches!(format, rune_gpu::TextureFormat::Rgba8Snorm)
+        && !matches!(pinned_forced, Some(false))
+}
+
+#[cfg(target_os = "windows")]
+#[inline]
+fn warp_pinned_layer_composite_enabled(
+    device: &rune_gpu::Device,
+    uber_key: cache::UberKey,
+    is_software_adapter: bool,
+    format: rune_gpu::TextureFormat,
+) -> bool {
+    #[cfg(feature = "frame-profile")]
+    let pinned_forced = crate::pinned_forced();
+    #[cfg(not(feature = "frame-profile"))]
+    let pinned_forced = None;
+    should_use_warp_pinned_layer_composite(
+        true,
+        is_software_adapter,
+        rune_gpu::present_policy::is_dx12_warp(&device.adapter_info()),
+        matches!(uber_key, cache::UberKey::Windfoil { precompiled: true }),
+        format,
+        pinned_forced,
+    )
+}
+
+/// Builds (or retrieves from `DevicePipelineCache`'s dedicated WARP composite family) a `"vs"` +
+/// `PINNED_SLOT_LAYER` (`uber.fs-k8.dxbc`) layer-composite pipeline for `(format, blend)` on
+/// Windows D3D12 WARP with precompiled Windfoil.
+///
+/// Returns `None` outside Windows DX12 WARP, when `is_software_adapter` is `false`, for
+/// `Rgba8Snorm`, when DXBC is disabled, or when the driver refuses the passthrough module.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+pub fn warp_pinned_layer_composite(
+    device: &rune_gpu::Device,
+    layout: &rune_gpu::PipelineLayout,
+    uber_key: cache::UberKey,
+    is_software_adapter: bool,
+    format: rune_gpu::TextureFormat,
+    label: &str,
+    blend: rune_gpu::BlendState,
+) -> Option<rune_gpu::RenderPipeline> {
+    #[cfg(target_os = "windows")]
+    {
+        if !warp_pinned_layer_composite_enabled(device, uber_key, is_software_adapter, format)
+            || !dxbc::enabled()
+        {
+            return None;
+        }
+        let device_cache = cache::for_device(device);
+        if let Some(cached) = device_cache
+            .as_ref()
+            .and_then(|c| c.get_warp_layer_composite(format, blend))
+        {
+            return Some(cached);
+        }
+        let (_, pipeline) = dxbc::uber_pinned_slot(
+            device,
+            crate::variant::PINNED_SLOT_LAYER,
+            |shader| Renderer::pipeline_with(device, layout, shader, format, "vs", label, blend),
+        )?;
+        if let Some(c) = &device_cache {
+            c.put_warp_layer_composite(format, blend, pipeline.clone());
+        }
+        Some(pipeline)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 impl Renderer {
+    /// Builds or retrieves the Windows DX12 WARP `PINNED_SLOT_LAYER` layer-composite pipeline for
+    /// `(format, blend)` using this renderer's layout, uber key, and adapter flag.
+    #[doc(hidden)]
+    #[inline]
+    pub fn warp_pinned_layer_composite(
+        &self,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
+        label: &str,
+        blend: rune_gpu::BlendState,
+    ) -> Option<rune_gpu::RenderPipeline> {
+        warp_pinned_layer_composite(
+            device,
+            &self.layout,
+            self.uber_key,
+            self.is_software_adapter,
+            format,
+            label,
+            blend,
+        )
+    }
+
+    /// Whether this renderer routes layer composites for `format` through
+    /// [`Self::warp_pinned_layer_composite`], used to keep pinned-layer PSOs out of
+    /// `DevicePipelineCache`'s full-uber `uber_pipelines` family.
+    #[doc(hidden)]
+    #[inline]
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+    pub fn uses_warp_pinned_layer_composite(
+        &self,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
+    ) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            warp_pinned_layer_composite_enabled(
+                device,
+                self.uber_key,
+                self.is_software_adapter,
+                format,
+            )
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
     pub fn pipeline_with(
         device: &rune_gpu::Device,
         layout: &rune_gpu::PipelineLayout,

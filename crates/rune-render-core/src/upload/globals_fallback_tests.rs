@@ -26,6 +26,36 @@ fn globals_fallback_offset_targets_trailing_projection_slot() {
     assert_eq!(globals_fallback_offset(528), 512);
 }
 
+#[test]
+fn should_use_warp_pinned_layer_composite_gates_adapter_shader_and_format() {
+    use crate::layers_core::LayersCore;
+    use crate::pipelines::should_use_warp_pinned_layer_composite as should_use;
+    use rune_gpu::TextureFormat;
+
+    assert!(LayersCore::default().core_composites.is_empty());
+
+    for format in [
+        TextureFormat::Bgra8Unorm,
+        TextureFormat::Rgba8Unorm,
+        TextureFormat::Rgba16Float,
+    ] {
+        for forced in [None, Some(true)] {
+            assert!(
+                should_use(true, true, true, true, format, forced),
+                "expected WARP pinned layer composite for ({format:?}, {forced:?})",
+            );
+        }
+    }
+
+    assert!(!should_use(false, true, true, true, TextureFormat::Bgra8Unorm, None));
+    assert!(!should_use(true, false, true, true, TextureFormat::Bgra8Unorm, None));
+    assert!(!should_use(true, true, false, true, TextureFormat::Bgra8Unorm, None));
+    assert!(!should_use(true, true, true, false, TextureFormat::Bgra8Unorm, None));
+    assert!(!should_use(true, true, true, true, TextureFormat::Rgba8Snorm, None));
+    assert!(!should_use(true, true, true, true, TextureFormat::Bgra8Unorm, Some(false)));
+    assert!(!should_use(true, true, true, true, TextureFormat::Rgba16Float, Some(false)));
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu {
     use std::sync::atomic::Ordering;
@@ -529,5 +559,72 @@ mod gpu {
         renderer.submit_uploads();
         assert!(!renderer.uploads.unsubmitted_flush.load(Ordering::Acquire));
         assert!(!renderer.uploads.globals_fallback_sync.has_unsubmitted());
+    }
+
+    #[test]
+    fn core_composites_lookup_and_clear_paths() {
+        let Some((device, _queue)) = test_gpu() else { return };
+        let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+        let source_over = crate::blend_state(crate::Blend::SourceOver);
+
+        assert!(
+            renderer
+                .warp_pinned_layer_composite(
+                    &device,
+                    rune_gpu::TextureFormat::Rgba8Snorm,
+                    "test",
+                    source_over,
+                )
+                .is_none(),
+            "Rgba8Snorm must bypass WARP pinned layer composite",
+        );
+
+        let was_software = renderer.is_software_adapter;
+        renderer.is_software_adapter = false;
+        assert!(
+            renderer
+                .warp_pinned_layer_composite(&device, OFFSCREEN_FORMAT, "test", source_over)
+                .is_none(),
+            "hardware/non-software adapter flag must bypass WARP pinned layer composite",
+        );
+        renderer.is_software_adapter = was_software;
+
+        let hdr = rune_gpu::TextureFormat::Rgba16Float;
+        renderer.add_layer_format(&device, hdr);
+        #[cfg(target_os = "windows")]
+        let expect_warp = renderer.uses_warp_pinned_layer_composite(&device, hdr) && crate::dxbc::enabled();
+        #[cfg(not(target_os = "windows"))]
+        let expect_warp = false;
+        if expect_warp {
+            assert_eq!(renderer.layers.core_composites.len(), 1);
+            assert_eq!(renderer.layers.core_composites[0].0, hdr);
+            renderer.add_layer_format(&device, hdr);
+            assert_eq!(renderer.layers.core_composites.len(), 1, "duplicate add_layer_format is a no-op");
+        } else {
+            assert!(renderer.layers.core_composites.is_empty());
+            renderer.layers.core_composites.push((hdr, renderer.pipeline.clone()));
+        }
+
+        let stored = std::ptr::from_ref(&renderer.layers.core_composites[0].1);
+        assert!(std::ptr::eq(renderer.layer_composite_pipeline(hdr), stored));
+
+        renderer.layers.clear_blend_and_affine();
+        assert!(renderer.layers.core_composites.is_empty());
+        assert!(std::ptr::eq(renderer.layer_composite_pipeline(hdr), &renderer.pipeline));
+
+        renderer.layers.core_composites.push((hdr, renderer.pipeline.clone()));
+        renderer.drop_layer_pipelines(false);
+        assert!(renderer.layers.core_composites.is_empty());
+
+        renderer.layers.core_composites.push((hdr, renderer.pipeline.clone()));
+        renderer.invalidate_layer_format(hdr);
+        assert!(renderer.layers.core_composites.is_empty());
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            renderer.layers.core_composites.push((hdr, renderer.pipeline.clone()));
+            renderer.layers.clear_all();
+            assert!(renderer.layers.core_composites.is_empty());
+        }
     }
 }

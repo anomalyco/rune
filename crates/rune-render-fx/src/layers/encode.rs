@@ -10,6 +10,7 @@ use std::sync::Arc;
 use super::plan::{Disposition, Planned};
 use super::*;
 
+mod blend;
 mod cull;
 pub(super) mod mip_guard;
 use cull::{compute_node_depths, inline_clip_scissor, layer_encode_mask, layers_have_dirty_offscreen_work};
@@ -583,60 +584,12 @@ impl LayersEncodeFxExt for crate::Renderer {
         self.draw_plain(pass, format, cursor..range.end, target, include_end, hook);
     }
 
-    /// Ensures lazy fixed-function composite pipelines exist for every non-`Normal` [`BlendMode`]
-    /// used by visible standard layers this frame, across all active target formats.
     fn ensure_blend_mode_pipelines(&mut self, device: &rune_gpu::Device) {
-        const _: () = assert!(BlendMode::COUNT <= 16);
-        let mut mode_bits = 0u16;
-        let Some(fx) = self.layers.fx.layers_ref() else { return };
-        for l in &fx.plan {
-            if l.planned == Planned::Hidden || l.blend_mode.is_normal() {
-                continue;
-            }
-            if l.mask.is_some() || l.motion_blur.is_some() || l.uses_filtered_composite() || matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
-                continue;
-            }
-            mode_bits |= 1u16 << l.blend_mode.as_u8();
-        }
-        if mode_bits == 0 {
-            return;
-        }
-        let mut formats: Vec<rune_gpu::TextureFormat> =
-            Vec::with_capacity(2 + self.layers.explicit_formats.len() + self.extra.len());
-        for fmt in [self.format, self.layer_format()]
-            .into_iter()
-            .chain(self.layers.explicit_formats.iter().copied())
-            .chain(self.extra.iter().map(|&(f, _)| f))
-        {
-            if !formats.contains(&fmt) {
-                formats.push(fmt);
-            }
-        }
-        for mode in BlendMode::ALL {
-            if (mode_bits & (1u16 << mode.as_u8())) == 0 {
-                continue;
-            }
-            for &fmt in &formats {
-                self.ensure_blend_mode_pipeline(device, fmt, mode);
-            }
-        }
+        blend::ensure_blend_mode_pipelines(self, device);
     }
 
-    /// Ensures any already-compiled [`BlendMode`] composite pipelines also exist for `format`.
     fn ensure_blend_modes_for_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
-        let mut mode_bits = 0u16;
-        let Some(fx) = self.layers.fx.layers_ref() else { return };
-        for &(_, mode, _) in &fx.blend_pipelines {
-            mode_bits |= 1u16 << mode.as_u8();
-        }
-        if mode_bits == 0 {
-            return;
-        }
-        for mode in BlendMode::ALL {
-            if (mode_bits & (1u16 << mode.as_u8())) != 0 {
-                self.ensure_blend_mode_pipeline(device, format, mode);
-            }
-        }
+        blend::ensure_blend_modes_for_format(self, device, format);
     }
 
     fn validate_layer_range(&self, range: &Range<u32>) {
@@ -755,43 +708,6 @@ pub(crate) trait LayersEncodeFxExt {
     fn validate_layer_range(&self, p0: &Range<u32>);
     fn draw_culled_layer_runs(&self, p0: &mut ActivePass<'_, '_>, p1: rune_gpu::TextureFormat, p2: &[Range<u32>], p3: &mut EffectBackdropHook<'_>, p4: &mut Vec<usize>);
     fn draw_culled_layer_runs_impl(&self, p0: &mut ActivePass<'_, '_>, p1: rune_gpu::TextureFormat, p2: &[Range<u32>], p3: &mut EffectBackdropHook<'_>, p4: &mut Vec<usize>);
-}
-
-impl LayersEncodePrivFxExt for crate::Renderer {
-
-    fn ensure_blend_mode_pipeline(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat, mode: BlendMode) {
-        if self.layers.fx.layers_ref().is_some_and(|fx| fx.blend_pipelines.iter().any(|(f, m, _)| *f == format && *m == mode)) {
-            return;
-        }
-        let blend = blend_mode_state(mode);
-        let layout = &self.layout;
-        let make = |s: &dxbc::Shaders| Self::pipeline_with(device, layout, s, format, "vs", "layer blend", blend);
-        let pipeline = if let Some(s) = self.shader.as_ref() {
-            make(s)
-        } else {
-            let device_cache = (format != rune_gpu::TextureFormat::Rgba8Snorm)
-                .then(|| super::super::pipelines::cache::for_device(device))
-                .flatten();
-            if let Some(s) = device_cache.as_ref().and_then(|c| c.get_uber(self.uber_key)).and_then(|u| u.shader) {
-                let p = make(&s);
-                self.shader = Some(s);
-                p
-            } else {
-                let (rebuilt, p) = Self::compile_uber_for_key(device, self.uber_key, make);
-                if let Some(c) = &device_cache {
-                    c.set_uber_shader(self.uber_key, rebuilt.clone());
-                }
-                self.shader = Some(rebuilt);
-                p
-            }
-        };
-        self.layers.fx.layers_or_init().blend_pipelines.push((format, mode, pipeline));
-    }
-}
-
-#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
-trait LayersEncodePrivFxExt {
-    fn ensure_blend_mode_pipeline(&mut self, p0: &rune_gpu::Device, p1: rune_gpu::TextureFormat, p2: BlendMode);
 }
 
 #[cfg(test)]

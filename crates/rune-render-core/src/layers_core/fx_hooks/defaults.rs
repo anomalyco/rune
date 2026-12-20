@@ -142,7 +142,7 @@ pub const DEFAULT_RENDERER_FX_HOOKS: RendererFxHooks = RendererFxHooks {
         crate::host::calibrate_cpu_clock();
     },
     isolates: |_, _| false,
-    add_layer_format: |_, _, _| {},
+    add_layer_format,
     blur_passes: |_| 0,
     layer_parent_key: |_, _| None,
     layer_blend: |_, _| Blend::SourceOver,
@@ -172,7 +172,7 @@ pub const DEFAULT_RENDERER_FX_HOOKS: RendererFxHooks = RendererFxHooks {
     draw_layer_range,
     validate_layer_range,
     draw_culled_layer_runs,
-    drop_layer_pipelines: |_, _| {},
+    drop_layer_pipelines: |r, _| r.layers.core_composites.clear(),
     drop_layer_blur: |_| {},
     prepare_frame_layers,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -331,17 +331,39 @@ fn bench_trigger_effect_warm(r: &mut Renderer, device: &rune_gpu::Device) {
     warm_effects(r, device);
 }
 
+fn add_layer_format(r: &mut Renderer, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
+    if r.layers.core_composites.iter().any(|(f, _)| *f == format) {
+        return;
+    }
+    if let Some(pipe) = r.warp_pinned_layer_composite(
+        device,
+        format,
+        "layer composite",
+        crate::blend_state(Blend::SourceOver),
+    ) {
+        r.layers.core_composites.push((format, pipe));
+    }
+}
+
 fn layer_composite_pipeline(
     r: &Renderer,
     format: rune_gpu::TextureFormat,
 ) -> &rune_gpu::RenderPipeline {
-    if format == r.format
+    #[cfg(feature = "frame-profile")]
+    let allowed = crate::pinned_forced() != Some(false);
+    #[cfg(not(feature = "frame-profile"))]
+    let allowed = true;
+    if allowed
+        && format == r.format
         && let Some(p) = r
             .pinned
             .as_deref()
             .and_then(|p| p.get(variant::PINNED_SLOT_LAYER))
             .and_then(Option::as_ref)
     {
+        return p;
+    }
+    if let Some((_, p)) = r.layers.core_composites.iter().find(|(f, _)| *f == format) {
         return p;
     }
     r.extra
@@ -462,6 +484,7 @@ fn cache_budget(r: &Renderer) -> u64 {
 
 fn invalidate_layer_format(r: &mut Renderer, old_layer_fmt: rune_gpu::TextureFormat) {
     r.disarm_pose();
+    r.layers.core_composites.clear();
     r.layers.element_shaders = None;
     r.element_shader_worker.cancel_pending();
     if !r.layers.is_explicit_format(old_layer_fmt) {

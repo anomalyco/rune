@@ -4,6 +4,8 @@
 pub mod cache;
 #[doc(hidden)]
 pub mod descriptors;
+#[doc(hidden)]
+pub use descriptors::{should_use_warp_pinned_layer_composite, warp_pinned_layer_composite};
 pub mod fullscreen;
 #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 pub mod vulkan_cache;
