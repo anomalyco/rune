@@ -385,6 +385,31 @@ impl PaintCycleStepCoreExt for RuntimeCore {
             return Err("checked against an ordinary frame");
         }
         let stamp_snap = self.idle_stamp_loop_snapshot();
+        let spatial_patch = {
+            let pre_stamp = self.instances_digest_key();
+            let vp = [0.0, 0.0, self.viewport.0 * self.env.scale, self.viewport.1 * self.env.scale];
+            let mut patch = crate::runtime::paint::keep::chunks::LoopSpatialPatch::begin(self, pre_stamp, vp);
+            if patch.wants_pre_bounds() {
+                let (instances, sp) = (&self.instances, &self.paint.spatial);
+                if let Some(keep) = self.paint.keep.get() {
+                    let c = &keep.cycles;
+                    for (r, &turn) in c.rotations.iter().zip(&turns) {
+                        if instances.get(r.at).is_some_and(|q| q.params[0].to_bits() != turn.to_bits()) {
+                            patch.record_pre_range(instances, sp, r.at..r.at + 1);
+                        }
+                    }
+                    for sl in &c.slides { patch.record_pre_range(instances, sp, sl.instances.clone()); }
+                    for step in offset_plan.track_updates.iter().chain(&offset_plan.live_updates) {
+                        patch.record_pre_range(instances, sp, c.offsets[step.slot_idx].inst.clone());
+                    }
+                    for step in &scroll_steps { patch.record_pre_range(instances, sp, c.scrolls[step.slot_idx].inst.clone()); }
+                }
+                if let Some(plan) = shape_plan.as_ref() {
+                    plan.for_each_range(|range| patch.record_pre_range(instances, sp, range));
+                }
+            }
+            patch
+        };
         let has_offset_updates = !offset_plan.is_empty();
         let has_track_or_offset = !opacity_plan.track_updates.is_empty()
             || !opacity_plan.live_updates.is_empty()
@@ -433,6 +458,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
             let fast = self.paint.fast.or_insert();
             fast.loop_steps = fast.loop_steps.wrapping_add(1);
         }
+        spatial_patch.finish(self, patched);
         self.sync_loop_step_upload_prefix(patched, None);
         if !scroll_steps.is_empty() {
             if !self.animating {

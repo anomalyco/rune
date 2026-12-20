@@ -946,3 +946,14 @@ struct LoopShapePatch {
     patches: Vec<LoopShapePatch>,
     scratch: Vec<Instance>,
 }
+
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+impl LoopShapePlan {
+    /// Invokes `f` for each validated in-place splice instance range planned for this step.
+    #[inline]
+    #[doc(hidden)] pub fn for_each_range(&self, mut f: impl FnMut(std::ops::Range<usize>)) {
+        for p in &self.patches {
+            f(p.abs_start..p.abs_end);
+        }
+    }
+}

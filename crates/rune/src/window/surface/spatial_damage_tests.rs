@@ -676,3 +676,266 @@ fn ineligible_frame_resets_prev_chunks_and_failed_pure_scroll_restores_node() {
         assert_eq!(rt.core().paint.spatial.nodes[1], before);
     });
 }
+
+#[test]
+fn loop_step_preserves_spatial_chunks_and_damage_continuity() {
+    const DT: f64 = 1.0 / 60.0;
+    fn view(op: &f32, _: &mut Cx<f32>) -> El {
+        col()
+            .size(200.0, 200.0)
+            .child(rows_el(200.0, 140.0, 24))
+            .child(
+                el().key("badge")
+                    .size(20.0, 20.0)
+                    .shrink_by(0.0)
+                    .opacity(*op)
+                    .fill(rgb(0.9, 0.2, 0.2)),
+            )
+    }
+    with_spatial_nodes_enabled(true, || {
+        let mut rt = Runtime::new(0.25f32, view, (200.0, 200.0), Env::new(true, 1.0));
+        rt.set_system_reduced_motion(false);
+        rt.core_mut().wall_start = Some(crate::time::now());
+        rt.frame(0.0);
+        let tween = rune_motion::Curve::tween(0.4, rune_motion::Easing::LINEAR);
+        rt.update(|op, tx| {
+            *op = 0.9;
+            tx.motion_curve(tween);
+        });
+        rt.frame(DT);
+        rt.frame(DT);
+        assert!(rt.core().paint.spatial.is_active());
+        let mut damage = Damage::default();
+        let _ = plan_rt(&mut damage, &rt, 200, 200, true);
+        let mut prev_px = render_cpu(&rt, 200, 200);
+        let mut prev_gen = rt.damage_hints().expect("initial hints").generation;
+        let initial_scroll_rev = rt
+            .draw_chunks()
+            .iter()
+            .find(|c| c.spatial_id == 1)
+            .expect("scroll chunk")
+            .revision;
+        let mut prev_revs: Vec<(u64, u64)> =
+            rt.draw_chunks().iter().map(|c| (c.chunk_id, c.revision)).collect();
+        let (mut hits, mut last_err) = (0usize, None);
+        for step in 0..10 {
+            let patched = match rt.core_mut().loop_step(DT) {
+                Ok(p) => p,
+                Err(why) => {
+                    last_err = Some(why);
+                    rt.frame(DT);
+                    prev_px = render_cpu(&rt, 200, 200);
+                    let _ = plan_rt(&mut damage, &rt, 200, 200, true);
+                    prev_gen = rt.damage_hints().expect("frame hints").generation;
+                    prev_revs = rt.draw_chunks().iter().map(|c| (c.chunk_id, c.revision)).collect();
+                    continue;
+                }
+            };
+            assert!(!patched.is_empty(), "step {step}: expected patched opacity slot");
+            let chunks = rt.draw_chunks();
+            assert!(!chunks.is_empty(), "step {step}: draw_chunks must stay valid");
+            let scroll_rev = chunks
+                .iter()
+                .find(|c| c.spatial_id == 1)
+                .expect("scroll chunk after loop_step")
+                .revision;
+            assert_eq!(scroll_rev, initial_scroll_rev, "step {step}: scroll chunk rev changed");
+            let touched = chunks
+                .iter()
+                .find(|c| c.range.contains(&(patched[0] as usize)))
+                .expect("touched chunk");
+            let old_rev = prev_revs
+                .iter()
+                .find_map(|&(id, rev)| (id == touched.chunk_id).then_some(rev))
+                .expect("prior touched chunk");
+            assert_ne!(touched.revision, old_rev, "step {step}: touched chunk rev must bump");
+            let hints = *rt.damage_hints().expect("loop_step hints");
+            assert_eq!(hints.prev_generation, prev_gen, "step {step}: generation chain broke");
+            assert_eq!(hints.full_reason, None, "step {step}: unexpected full_reason");
+            let fresh_px = render_cpu(&rt, 200, 200);
+            assert_hints_oracle(&prev_px, &fresh_px, 200, 200, &hints, "loop_step badge");
+            let plan = plan_rt(&mut damage, &rt, 200, 200, true);
+            match &plan {
+                Plan::Part { draw, .. } => {
+                    let area: u32 = draw.iter().map(|r| r[2] * r[3]).sum();
+                    assert!(area <= 32 * 32, "step {step}: dirty area too large: {area}");
+                }
+                other => panic!("step {step}: expected Plan::Part, got {other:?}"),
+            }
+            assert_eq!(damage.last_spatial_frame_id, Some(hints.generation));
+            prev_px = fresh_px;
+            prev_gen = hints.generation;
+            prev_revs = chunks.iter().map(|c| (c.chunk_id, c.revision)).collect();
+            hits += 1;
+        }
+        assert!(hits >= 5, "expected loop_step hits, got {hits} (last_err={last_err:?})");
+
+        // Next full build preserves generation continuity and untouched scrollport revision.
+        rt.update(|op, tx| {
+            *op = 0.25;
+            tx.instant();
+        });
+        rt.frame(DT);
+        let hints = *rt.damage_hints().expect("post-loop full hints");
+        assert_eq!(hints.prev_generation, prev_gen);
+        let fresh_px = render_cpu(&rt, 200, 200);
+        assert_hints_oracle(&prev_px, &fresh_px, 200, 200, &hints, "post-loop full");
+        assert_ne!(plan_rt(&mut damage, &rt, 200, 200, true), Plan::All("spatial gap"));
+        let scroll_rev = rt
+            .draw_chunks()
+            .iter()
+            .find(|c| c.spatial_id == 1)
+            .expect("scroll chunk after full build")
+            .revision;
+        assert_eq!(scroll_rev, initial_scroll_rev);
+    });
+}
+
+#[test]
+fn loop_spatial_patch_handles_scrolled_empty_revert_and_fail_closed() {
+    use rune_runtime_paint::runtime::paint::keep::chunks::LoopSpatialPatch;
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .size(200.0, 200.0)
+            .child(rows_el(200.0, 140.0, 24))
+            .child(el().size(200.0, 60.0).shrink_by(0.0).fill(rgb(0.12, 0.14, 0.18)))
+    }
+    with_spatial_nodes_enabled(true, || {
+        let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        set_scroll_y(&mut rt, "vp", 40.0);
+        let _ = rt.build();
+        let vp = [0.0, 0.0, 200.0, 200.0];
+        let mut damage = Damage::default();
+        let _ = plan_rt(&mut damage, &rt, 200, 200, true);
+        let mut prev_px = render_cpu(&rt, 200, 200);
+        let mut prev_gen = rt.damage_hints().expect("scrolled hints").generation;
+        let scroll_chunk = rt
+            .draw_chunks()
+            .iter()
+            .find(|c| c.spatial_id == 1)
+            .expect("scrolled chunk")
+            .clone();
+        let off_y = rt.spatial_nodes()[1].offset[1];
+        let offscreen_slot = scroll_chunk
+            .range
+            .clone()
+            .find(|&i| {
+                let r = rt.instances[i].rect;
+                r[2] > 0.0 && r[3] > 0.0 && r[1] + r[3] + off_y <= 0.0
+            })
+            .expect("clipped slot above scrollport");
+        let vis_slot = scroll_chunk
+            .range
+            .clone()
+            .find(|&i| {
+                let r = rt.instances[i].rect;
+                r[2] > 0.0 && r[3] > 0.0 && r[1] + off_y >= 0.0 && r[1] + off_y + r[3] <= 140.0
+            })
+            .expect("visible slot in scrollport");
+
+        // Skipped empty patch (simulating `quiet.rs` skipping presentation without calling
+        // `plan_rt`) must keep stamp, revisions, and `last_damage_gen` unchanged so the next
+        // visible mutation stays `Plan::Part` with no "spatial gap".
+        let p_skip = LoopSpatialPatch::begin(rt.core(), rt.core().instances_digest_key(), vp);
+        p_skip.finish(rt.core_mut(), &[]);
+        let h_skip = *rt.damage_hints().expect("skipped empty hints");
+        assert!(h_skip.is_empty());
+        assert_eq!(h_skip.prev_generation, prev_gen);
+        assert_eq!(h_skip.generation, prev_gen);
+        assert_eq!(rt.core().paint.spatial.last_damage_gen, prev_gen);
+        assert_eq!(
+            rt.draw_chunks().iter().find(|c| c.spatial_id == 1).unwrap().revision,
+            scroll_chunk.revision,
+        );
+
+        // Visible scrolled slot after a skipped empty tick stays `Plan::Part` (no "spatial gap").
+        let old_vis_r = rt.instances[vis_slot].fill[0];
+        let p_vis = LoopSpatialPatch::begin(rt.core(), rt.core().instances_digest_key(), vp);
+        rt.core_mut().instances[vis_slot].fill[0] = if old_vis_r > 0.5 { 0.1 } else { 0.9 };
+        p_vis.finish(rt.core_mut(), &[vis_slot as u32]);
+        let h_vis = *rt.damage_hints().expect("visible hints");
+        assert_eq!(h_vis.prev_generation, prev_gen);
+        assert_ne!(h_vis.generation, prev_gen);
+        assert_eq!(h_vis.full_reason, None);
+        let fresh_px = render_cpu(&rt, 200, 200);
+        assert_hints_oracle(&prev_px, &fresh_px, 200, 200, &h_vis, "scrolled vis slot");
+        match plan_rt(&mut damage, &rt, 200, 200, true) {
+            Plan::Part { draw, .. } => {
+                let area: u32 = draw.iter().map(|r| r[2] * r[3]).sum();
+                assert!(area <= 204 * 28, "expected single-row rect, got area {area}");
+            }
+            other => panic!("expected Plan::Part for scrolled slot, got {other:?}"),
+        }
+        prev_px = fresh_px;
+        prev_gen = h_vis.generation;
+
+        // Consumed empty patch still preserves `last_damage_gen` and plans synthetic `Plan::Part`.
+        let rev_before_empty = rt.draw_chunks().iter().find(|c| c.spatial_id == 1).unwrap().revision;
+        let p_empty = LoopSpatialPatch::begin(rt.core(), rt.core().instances_digest_key(), vp);
+        p_empty.finish(rt.core_mut(), &[]);
+        let h_empty = *rt.damage_hints().expect("empty hints");
+        assert!(h_empty.is_empty());
+        assert_eq!(h_empty.prev_generation, prev_gen);
+        assert_eq!(h_empty.generation, prev_gen);
+        assert_eq!(
+            rt.draw_chunks().iter().find(|c| c.spatial_id == 1).unwrap().revision,
+            rev_before_empty,
+        );
+        match plan_rt(&mut damage, &rt, 200, 200, true) {
+            Plan::Part { draw, .. } => assert_eq!(draw, vec![[0, 0, 1, 1]]),
+            other => panic!("expected synthetic Plan::Part for consumed empty tick, got {other:?}"),
+        }
+        assert_eq!(damage.last_spatial_frame_id, Some(prev_gen));
+
+        // Off-screen scrolled slot is not skipped by `quiet.rs` (`state.looped = Some(_)`):
+        // it bumps chunk revision and advances generation while clipping to empty hints.
+        let old_off_r = rt.instances[offscreen_slot].fill[0];
+        let p_off = LoopSpatialPatch::begin(rt.core(), rt.core().instances_digest_key(), vp);
+        rt.core_mut().instances[offscreen_slot].fill[0] = if old_off_r > 0.5 { 0.1 } else { 0.9 };
+        p_off.finish(rt.core_mut(), &[offscreen_slot as u32]);
+        let h_off = *rt.damage_hints().expect("offscreen hints");
+        assert!(h_off.is_empty());
+        assert_eq!(h_off.prev_generation, prev_gen);
+        assert_ne!(h_off.generation, prev_gen);
+        let rev_after_off = rt.draw_chunks().iter().find(|c| c.spatial_id == 1).unwrap().revision;
+        assert_ne!(rev_after_off, rev_before_empty);
+        assert!(matches!(plan_rt(&mut damage, &rt, 200, 200, true), Plan::Part { .. }));
+        prev_gen = h_off.generation;
+
+        // Reverting to exact pre-loop bytes on the next full build must not skip damage via a
+        // stale prev_draw_chunks digest match.
+        rt.core_mut().instances[offscreen_slot].fill[0] = old_off_r;
+        rt.core_mut().instances[vis_slot].fill[0] = old_vis_r;
+        rt.core_mut().paint.spatial.pure_scroll_stamp = None;
+        let _ = rt.build();
+        let h_rev = *rt.damage_hints().expect("revert hints");
+        assert_eq!(h_rev.prev_generation, prev_gen);
+        let fresh_px = render_cpu(&rt, 200, 200);
+        assert_hints_oracle(&prev_px, &fresh_px, 200, 200, &h_rev, "exact-byte revert");
+        assert_ne!(plan_rt(&mut damage, &rt, 200, 200, true), Plan::All("spatial gap"));
+
+        // Kind::Layer patched slot fails closed and marks has_layer_effects_in_chunks.
+        let old_p1 = rt.instances[vis_slot].params[1];
+        let p_layer = LoopSpatialPatch::begin(rt.core(), rt.core().instances_digest_key(), vp);
+        rt.core_mut().instances[vis_slot].params[1] = rune_paint::Kind::Layer.as_f32();
+        p_layer.finish(rt.core_mut(), &[vis_slot as u32]);
+        assert!(rt.draw_chunks().is_empty());
+        assert!(rt.damage_hints().is_none());
+        assert!(rt.has_layer_effects_in_chunks());
+        assert_eq!(rt.core().paint.spatial.last_damage_gen, 0);
+
+        // Out-of-range patched slot fails closed cleanly.
+        rt.core_mut().instances[vis_slot].params[1] = old_p1;
+        rt.core_mut().paint.spatial.pure_scroll_stamp = None;
+        let _ = rt.build();
+        let p_oob = LoopSpatialPatch::begin(rt.core(), rt.core().instances_digest_key(), vp);
+        let oob = rt.instances.len() as u32;
+        p_oob.finish(rt.core_mut(), &[oob]);
+        assert!(rt.draw_chunks().is_empty());
+        assert!(rt.damage_hints().is_none());
+        assert!(!rt.has_layer_effects_in_chunks());
+        assert_eq!(rt.core().paint.spatial.last_damage_gen, 0);
+    });
+}

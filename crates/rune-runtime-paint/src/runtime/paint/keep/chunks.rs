@@ -11,10 +11,16 @@
 
 use rune_paint::{Instance, Kind, MAX_SPATIAL_NODES, SpatialNode};
 use rune_runtime::runtime::RuntimeCore;
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+use rune_runtime::runtime::paint::damage_emit::{
+    DamageHintsStamp, FrameDamageHints, HintRects, next_generation, push_world,
+};
 use rune_runtime::runtime::paint::damage_emit::{
     EMPTY_LOCAL_BOUNDS, UNBOUNDED_LOCAL_BOUNDS, bg_safe_set, exact_int_clip,
     try_chunk_world_rect, union_local_bounds, union_local_bounds_exact, vp_to_size,
 };
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+use rune_runtime::runtime::paint::spatial::SpatialTree;
 use rune_runtime::runtime::paint::spatial::{DrawChunk, PrevDrawChunk, SpatialEntry};
 
 #[allow(unused_imports)]
@@ -24,6 +30,14 @@ const FX_K: u64 = 0x517c_c1b7_2722_0a95;
 const ORD_K: u64 = 0x9e37_79b9_7f4a_7c15;
 const OPEN_EDGE: f32 = 1e6 - 1.0;
 const MAX_BG_INSPECT_INSTANCES: usize = 1024;
+
+#[inline]
+const fn is_chunk_ineligible_kind(kind: Option<Kind>) -> bool {
+    matches!(
+        kind,
+        Some(Kind::Layer | Kind::LayerEnd | Kind::BackdropBlur | Kind::Effect)
+    )
+}
 
 #[inline]
 const fn chunk_id_for(owner_node_id: u64, kind: u8, ordinal: u32) -> u64 {
@@ -68,10 +82,7 @@ pub fn rebuild_spatial_draw_chunks(rt: &mut RuntimeCore) {
     let mut start = 0usize;
     while start < instances.len() {
         let first = &instances[start];
-        if matches!(
-            first.kind(),
-            Some(Kind::Layer | Kind::LayerEnd | Kind::BackdropBlur | Kind::Effect)
-        ) {
+        if is_chunk_ineligible_kind(first.kind()) {
             sp.draw_chunks.clear();
             sp.draw_chunks_stamp = (0, 0, 0, 0);
             sp.has_layer_effects_in_chunks = true;
@@ -96,10 +107,7 @@ pub fn rebuild_spatial_draw_chunks(rt: &mut RuntimeCore) {
         let mut end = start + 1;
         while end < instances.len() {
             let inst = &instances[end];
-            if matches!(
-                inst.kind(),
-                Some(Kind::Layer | Kind::LayerEnd | Kind::BackdropBlur | Kind::Effect)
-            ) {
+            if is_chunk_ineligible_kind(inst.kind()) {
                 sp.draw_chunks.clear();
                 sp.draw_chunks_stamp = (0, 0, 0, 0);
                 sp.has_layer_effects_in_chunks = true;
@@ -319,4 +327,325 @@ fn compute_scroll_bg_safe_mask(
         }
     }
     mask
+}
+
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+#[inline]
+fn find_draw_chunk(chunks: &[DrawChunk], slot: usize, hint: Option<usize>) -> Option<usize> {
+    if let Some(ci) = hint && chunks.get(ci).is_some_and(|c| c.range.contains(&slot)) {
+        return Some(ci);
+    }
+    let idx = chunks.partition_point(|c| c.range.end <= slot);
+    chunks.get(idx).filter(|c| slot >= c.range.start).map(|_| idx)
+}
+
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+#[inline]
+fn union_i32_bounds(acc: [i32; 4], add: [i32; 4]) -> [i32; 4] {
+    if acc == UNBOUNDED_LOCAL_BOUNDS || add == UNBOUNDED_LOCAL_BOUNDS {
+        return UNBOUNDED_LOCAL_BOUNDS;
+    }
+    if add[2] <= add[0] || add[3] <= add[1] {
+        return acc;
+    }
+    if acc[2] <= acc[0] || acc[3] <= acc[1] {
+        return add;
+    }
+    [
+        acc[0].min(add[0]),
+        acc[1].min(add[1]),
+        acc[2].max(add[2]),
+        acc[3].max(add[3]),
+    ]
+}
+
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+#[inline]
+fn invalidate_spatial_chunks_for_loop(sp: &mut SpatialTree, has_layer_effect: bool) {
+    sp.clear_draw_chunks(true);
+    sp.has_layer_effects_in_chunks = has_layer_effect;
+    (sp.last_damage_gen, sp.prev_vp_size) = (0, None);
+}
+
+/// Stack-only accumulator keeping [`SpatialTree::draw_chunks`] and [`FrameDamageHints`] valid
+/// across an in-place `loop_step_with_check_into` tick (`0 B` heap).
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+#[derive(Clone, Copy)]
+#[doc(hidden)] pub struct LoopSpatialPatch {
+    active: bool,
+    size: Option<(u32, u32)>,
+    pre_rects: HintRects,
+    pre_fail: Option<&'static str>,
+}
+
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+impl LoopSpatialPatch {
+    /// Captures whether `rt`'s spatial draw chunks match `pre_stamp` and latches pre-step
+    /// viewport/generation gating for [`Self::record_pre_range`] and [`Self::finish`].
+    #[inline]
+    #[doc(hidden)] pub fn begin(
+        rt: &RuntimeCore,
+        pre_stamp: (u64, u64, u64, usize),
+        vp: [f32; 4],
+    ) -> Self {
+        let sp = &rt.paint.spatial;
+        let eligible = !sp.has_layer_effects_in_chunks
+            && sp.is_chunks_valid_for(pre_stamp)
+            && rt.surfaces.is_empty()
+            && !rt.paint.is_snapshot()
+            && !rt.paint.is_masked_snapshot_pass();
+        if !eligible {
+            return Self {
+                active: false,
+                size: None,
+                pre_rects: HintRects::default(),
+                pre_fail: None,
+            };
+        }
+        let size = vp_to_size(vp);
+        let len = sp.entries.len();
+        let pre_fail = if size.is_none() {
+            Some("spatial viewport")
+        } else if sp.last_damage_gen == 0
+            || sp.prev_vp_size != size
+            || len <= 1
+            || len > MAX_SPATIAL_NODES
+            || sp.nodes.len() != len
+        {
+            Some("spatial ineligible")
+        } else {
+            None
+        };
+        Self {
+            active: true,
+            size,
+            pre_rects: HintRects::default(),
+            pre_fail,
+        }
+    }
+
+    /// True when recording pre-mutation bounds for geometry-changing slots can still yield tight
+    /// partial-damage hints (false when inactive or already latched to fail-closed full hints).
+    #[inline(always)]
+    #[doc(hidden)] pub const fn wants_pre_bounds(&self) -> bool {
+        self.active && self.pre_fail.is_none()
+    }
+
+    /// Records the pre-mutation screen-space bounds of `range` (merged per touched chunk) before
+    /// an in-place rotation, slide, offset, scroll, or shape splice mutates those instances.
+    #[inline]
+    #[doc(hidden)] pub fn record_pre_range(
+        &mut self,
+        instances: &[Instance],
+        sp: &SpatialTree,
+        range: std::ops::Range<usize>,
+    ) {
+        if !self.wants_pre_bounds() || range.is_empty() {
+            return;
+        }
+        let Some(size) = self.size else {
+            return;
+        };
+        let mut cur: Option<(usize, u16, [i32; 4])> = None;
+        for slot in range {
+            let Some(inst) = instances.get(slot) else {
+                self.pre_fail = Some("spatial chunks");
+                return;
+            };
+            if is_chunk_ineligible_kind(inst.kind()) || inst.kind().is_none() {
+                self.pre_fail = Some("spatial layer");
+                return;
+            }
+            let Some(ci) = find_draw_chunk(&sp.draw_chunks, slot, cur.map(|(ci, _, _)| ci)) else {
+                self.pre_fail = Some("spatial chunks");
+                return;
+            };
+            let sid = sp.draw_chunks[ci].spatial_id;
+            if inst.spatial_id() != sid || usize::from(sid) >= sp.nodes.len() {
+                self.pre_fail = Some("spatial topology");
+                return;
+            }
+            let mut local = EMPTY_LOCAL_BOUNDS;
+            accumulate_inst_local_bounds(&mut local, inst);
+            if local == UNBOUNDED_LOCAL_BOUNDS {
+                self.pre_fail = Some("unbounded");
+                return;
+            }
+            match &mut cur {
+                Some((prev_ci, _, acc)) if *prev_ci == ci => {
+                    *acc = union_i32_bounds(*acc, local);
+                }
+                _ => {
+                    if let Some((_, prev_sid, acc)) = cur.replace((ci, sid, local))
+                        && let Err(why) = push_world(
+                            &mut self.pre_rects,
+                            acc,
+                            &sp.nodes[usize::from(prev_sid)],
+                            size,
+                        )
+                    {
+                        self.pre_fail = Some(why);
+                        return;
+                    }
+                }
+            }
+        }
+        if let Some((_, prev_sid, acc)) = cur
+            && let Err(why) = push_world(
+                &mut self.pre_rects,
+                acc,
+                &sp.nodes[usize::from(prev_sid)],
+                size,
+            )
+        {
+            self.pre_fail = Some(why);
+        }
+    }
+
+    /// Bumps touched [`DrawChunk`] revisions, updates `local_bounds` / `prev_draw_chunks` /
+    /// `draw_chunks_stamp`, and emits [`FrameDamageHints`] for sorted, deduplicated `patched`
+    /// slots (failing closed on ineligible kinds, chunk mismatches, or bounds overflow).
+    #[doc(hidden)] pub fn finish(self, rt: &mut RuntimeCore, patched: &[u32]) {
+        if !self.active {
+            return;
+        }
+        let post_stamp = rt.instances_digest_key();
+        let drawn_gen = rt.paint.drawn_gen();
+        let instances = &rt.instances;
+        let sp = &mut rt.paint.spatial;
+        if !rt.surfaces.is_empty() {
+            invalidate_spatial_chunks_for_loop(sp, false);
+            return;
+        }
+        let mut rects = if patched.is_empty() {
+            HintRects::default()
+        } else {
+            self.pre_rects
+        };
+        let mut fail = self.pre_fail;
+        let mut last_ci: Option<usize> = None;
+        let mut min_touched_ci: Option<usize> = None;
+        for &slot_u32 in patched {
+            let slot = slot_u32 as usize;
+            let Some(inst) = instances.get(slot) else {
+                invalidate_spatial_chunks_for_loop(sp, false);
+                return;
+            };
+            let kind = inst.kind();
+            if is_chunk_ineligible_kind(kind) {
+                invalidate_spatial_chunks_for_loop(sp, true);
+                return;
+            }
+            if kind.is_none() {
+                invalidate_spatial_chunks_for_loop(sp, false);
+                return;
+            }
+            let Some(ci) = find_draw_chunk(&sp.draw_chunks, slot, last_ci) else {
+                invalidate_spatial_chunks_for_loop(sp, false);
+                return;
+            };
+            let (chunk_id, sid) = (sp.draw_chunks[ci].chunk_id, sp.draw_chunks[ci].spatial_id);
+            let sid_idx = usize::from(sid);
+            if inst.spatial_id() != sid || sid_idx >= sp.nodes.len() {
+                invalidate_spatial_chunks_for_loop(sp, false);
+                return;
+            }
+            if last_ci != Some(ci) {
+                sp.next_chunk_rev = sp.next_chunk_rev.wrapping_add(1).max(1);
+                let rev = sp.next_chunk_rev;
+                sp.draw_chunks[ci].revision = rev;
+                if sp.prev_draw_chunks.len() == sp.draw_chunks.len()
+                    && sp.prev_draw_chunks[ci].chunk_id == chunk_id
+                    && sp.prev_draw_chunks[ci].spatial_id == sid
+                {
+                    let prev = &mut sp.prev_draw_chunks[ci];
+                    prev.revision = rev;
+                    // Invalidate cached BLAKE3 length so the next full build allocates a fresh
+                    // revision instead of matching pre-loop bytes after a revert.
+                    prev.len = usize::MAX;
+                } else {
+                    sp.prev_draw_chunks.clear();
+                }
+                min_touched_ci = Some(min_touched_ci.map_or(ci, |m| m.min(ci)));
+                last_ci = Some(ci);
+            }
+            let mut local = EMPTY_LOCAL_BOUNDS;
+            accumulate_inst_local_bounds(&mut local, inst);
+            let next_bounds = union_i32_bounds(sp.draw_chunks[ci].local_bounds, local);
+            if next_bounds != sp.draw_chunks[ci].local_bounds {
+                sp.draw_chunks[ci].local_bounds = next_bounds;
+                if let Some(prev) = sp.prev_draw_chunks.get_mut(ci) {
+                    prev.local_bounds = next_bounds;
+                }
+            }
+            if fail.is_none()
+                && let Some(size) = self.size
+                && let Err(why) = push_world(&mut rects, local, &sp.nodes[sid_idx], size)
+            {
+                fail = Some(why);
+            }
+        }
+        if let Some(min_ci) = min_touched_ci && sp.scroll_bg_safe_mask != [0; 4] {
+            let len = sp.entries.len().min(MAX_SPATIAL_NODES);
+            for sid in 1..len {
+                if !sp.entries[sid].is_scroll() || sp.entries[sid].parent != 0 {
+                    continue;
+                }
+                let sid_u16 = sid as u16;
+                let first_own = sp.draw_chunks.iter().position(|ch| {
+                    ch.spatial_id == sid_u16
+                        || (ch.spatial_id != 0
+                            && sp
+                                .entries
+                                .get(usize::from(ch.spatial_id))
+                                .is_some_and(|e| e.is_sticky() && e.parent == sid_u16))
+                });
+                if first_own.is_some_and(|pos| pos > min_ci) {
+                    sp.scroll_bg_safe_mask[sid / 64] &= !(1u64 << (sid % 64));
+                }
+            }
+        }
+        sp.draw_chunks_stamp = post_stamp;
+        let prev_gen = sp.last_damage_gen;
+        // Preserve `last_damage_gen` on clean empty-`patched` ticks: the host leaves
+        // `state.looped = None` and `quiet.rs` may skip presenting the tick, so advancing the
+        // generation here would leave `Damage::last_spatial_frame_id` behind and cause a
+        // `"spatial gap"` bailout on the next changed frame. When a clean empty tick is presented,
+        // `plan_from_spatial_hints` takes its `same_frame` branch if `prev_gen` matches and still
+        // fails closed with `"spatial gap"` otherwise. Non-empty `patched` (even when clipped)
+        // sets `state.looped = Some(_)` so `quiet.rs` does not skip presenting it.
+        let frame_gen = if patched.is_empty() && fail.is_none() && self.size.is_some() && prev_gen != 0 {
+            prev_gen
+        } else {
+            next_generation()
+        };
+        let stamp = DamageHintsStamp {
+            instances: post_stamp,
+            spatial_hash: sp.content_hash(),
+            drawn_gen,
+        };
+        let (hints, next_vp) = match (self.size, fail) {
+            (Some(size), None) => (
+                FrameDamageHints::from_rects(&rects, prev_gen, frame_gen, size, stamp),
+                Some(size),
+            ),
+            (Some(size), Some(why)) => (
+                FrameDamageHints::full(prev_gen, frame_gen, size, stamp, why),
+                Some(size),
+            ),
+            (None, why) => (
+                FrameDamageHints::full(
+                    prev_gen,
+                    frame_gen,
+                    (0, 0),
+                    stamp,
+                    why.unwrap_or("spatial viewport"),
+                ),
+                None,
+            ),
+        };
+        sp.last_damage_gen = hints.generation;
+        sp.prev_vp_size = next_vp;
+        sp.damage_hints = Some(hints);
+    }
 }
