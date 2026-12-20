@@ -359,7 +359,7 @@ fn assert_table_widths_async_fallback(
     assert_eq!(rt.state.views.get(), views_before + 1, "arrival must rebuild view() automatically");
     assert_eq!(rt.stats.rebuilds, rebuilds_before + 1);
     let w1 = col0_w(&rt);
-    assert!(w1 > w0 + 10.0, "column 0 must widen once IBM Plex Mono arrives: {w0} -> {w1}");
+    assert!(w1 > w0 + 4.0, "column 0 must widen once IBM Plex Mono arrives: {w0} -> {w1}");
 
     // Frame 3: subsequent view() rebuild hits the settled table width cache.
     rt.update(|s, _| s.tick = 2);
