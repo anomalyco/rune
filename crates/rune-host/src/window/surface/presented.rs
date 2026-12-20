@@ -345,29 +345,18 @@ impl Presented {
     /// Whether `rt` has no active motion, pending dirty/input/live/async-fallback/capture/host-frame
     /// work, active video/icon/shader clocks, or display-rate timer demanding another frame.
     #[cfg(not(target_arch = "wasm32"))]
-    #[inline]
-    #[doc(hidden)] pub fn runtime_idle(
-        rt: &RuntimeCore,
-        moving: bool,
-        next_tick: Option<crate::time::Instant>,
-    ) -> bool {
-        !(moving
-            || rt.stale()
-            || rt.has_pending_input()
-            || rt.keys_queued()
-            || rt.drag_ends_pending()
-            || rt.live_pending()
-            || rt.text.async_fallbacks_ready()
-            || rt.host.window_frame.is_some()
-            || rt.host.window_opacity.is_some()
-            || rt.has_pending_frame_captures()
-            || rt.has_pending_subtree_captures()
-            || rt.has_pending_after_presented()
-            || rt.paint.shader_clocks_active()
-            || rt.paint.videos_active()
-            || rt.paint.animated_icons()
-            || rt.tooltip_fading()
-            || super::pacing::timer_wants_frame_core(rt, next_tick))
+    #[inline] #[doc(hidden)] pub fn runtime_idle(rt: &RuntimeCore, moving: bool, next_tick: Option<crate::time::Instant>) -> bool {
+        Self::runtime_idle_with_opacity(rt, moving, next_tick, true)
+    }
+    /// Like [`Self::runtime_idle`], optionally ignoring `rt.host.window_opacity`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline] #[doc(hidden)] pub fn runtime_idle_with_opacity(rt: &RuntimeCore, moving: bool, next_tick: Option<crate::time::Instant>, include_opacity: bool) -> bool {
+        !(moving || rt.stale() || rt.has_pending_input() || rt.keys_queued() || rt.drag_ends_pending()
+            || rt.live_pending() || rt.text.async_fallbacks_ready() || rt.host.window_frame.is_some()
+            || (include_opacity && rt.host.window_opacity.is_some()) || rt.has_pending_frame_captures()
+            || rt.has_pending_subtree_captures() || rt.has_pending_after_presented()
+            || rt.paint.shader_clocks_active() || rt.paint.videos_active() || rt.paint.animated_icons()
+            || rt.tooltip_fading() || super::pacing::timer_wants_frame_core(rt, next_tick))
     }
 
     #[inline]

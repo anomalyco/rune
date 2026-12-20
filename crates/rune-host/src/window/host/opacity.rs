@@ -72,11 +72,14 @@ impl OpacitySeam for NativeOpacitySeam<'_> {
     took || stepped
 }
 
-/// Latches a standalone post-step `Tx::set_window_opacity` at `frame_secs_at - RESUME_STEP`,
-/// deferring when paired with a pending `window_frame` so both share one spring start timestamp.
+/// Latches a standalone post-step `Tx::set_window_opacity` at `frame_secs_at - RESUME_STEP` from
+/// rest, or at `opacity.clamp_step_time(frame_secs_at)` when retargeting an in-flight fade so the
+/// prior track is never rewound. Defers when paired with a pending `window_frame`.
 #[doc(hidden)] pub fn latch_post_frame_opacity_core(rt: &mut crate::runtime::RuntimeCore, opacity: &mut crate::window::opacity::WindowOpacity, frame_secs_at: f64, animate: bool) -> bool {
     if rt.host.window_frame.is_some() || rt.host.window_opacity.is_none() { return false; }
-    take_opacity_request_core(rt, opacity, frame_secs_at - crate::frame::clock::RESUME_STEP, animate)
+    let now = opacity.clamp_step_time(frame_secs_at);
+    let start = if opacity.is_animating() { now } else { now - crate::frame::clock::RESUME_STEP };
+    take_opacity_request_core(rt, opacity, start, animate)
 }
 
 impl Host {

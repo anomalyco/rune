@@ -52,7 +52,7 @@ impl WindowFrame<'_> {
     if idle { return false; }
     if rt.anim_sources() == crate::runtime::AnimSource::VIRTUAL_FILL
         && !external_moving && !rt.retained_present_animating() && !scroll_promotes_drawables(rt, false)
-    { return !Presented::runtime_idle(rt, false, next_tick); }
+    { return !Presented::runtime_idle_with_opacity(rt, false, next_tick, false); }
     true
 }
 
@@ -61,19 +61,14 @@ impl WindowFrame<'_> {
 /// stays on combined motion to keep pacing active.
 #[inline]
 #[doc(hidden)] pub fn frame_promotes_drawables_for_geometry(
-    rt: &mut RuntimeCore,
+    rt: &RuntimeCore,
     geometry_moving: bool,
     trace_frames: bool,
     external_moving: bool,
     next_tick: Option<Instant>,
 ) -> bool {
-    let saved_opacity = rt.host.window_opacity.take();
-    let drawable_idle = Presented::runtime_idle(rt, geometry_moving, next_tick);
-    let active = frame_promotes_drawables(rt, drawable_idle, trace_frames, external_moving, next_tick);
-    if saved_opacity.is_some() {
-        rt.host.window_opacity = saved_opacity;
-    }
-    active
+    let drawable_idle = Presented::runtime_idle_with_opacity(rt, geometry_moving, next_tick, false);
+    frame_promotes_drawables(rt, drawable_idle, trace_frames, external_moving, next_tick)
 }
 
 /// Demote only on actual idle/unseen rest (`GiveBackUnused`/`GiveBackAll`), never on active memory warnings.

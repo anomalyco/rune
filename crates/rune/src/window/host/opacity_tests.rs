@@ -781,18 +781,18 @@ fn drawable_promotion_ignores_opacity_monotonic_step_clamps_and_prepoll_pair_dra
     rt.frame(0.0);
     rt.core_mut().host.window_opacity = Some(OpacityRequest::new(0.2, Some(spring)));
     assert!(!Presented::runtime_idle(rt.core(), false, None), "pacing idle must still see pending opacity");
-    assert!(!frame_promotes_drawables_for_geometry(rt.core_mut(), false, false, false, None));
+    assert!(!frame_promotes_drawables_for_geometry(rt.core(), false, false, false, None));
     assert!(rt.core().host.window_opacity.is_some(), "window_opacity must be restored for post-frame latch");
 
     rt.core_mut().host.window_opacity = None;
     let mut op = WindowOpacity::new();
     op.set(OpacityRequest::new(0.0, Some(spring)), 0.0, false, true);
     assert!(op.is_animating());
-    assert!(!frame_promotes_drawables_for_geometry(rt.core_mut(), false, false, false, None));
-    assert!(frame_promotes_drawables_for_geometry(rt.core_mut(), true, false, true, None));
-    assert!(frame_promotes_drawables_for_geometry(rt.core_mut(), false, true, false, None));
+    assert!(!frame_promotes_drawables_for_geometry(rt.core(), false, false, false, None));
+    assert!(frame_promotes_drawables_for_geometry(rt.core(), true, false, true, None));
+    assert!(frame_promotes_drawables_for_geometry(rt.core(), false, true, false, None));
     rt.core_mut().host.window_frame = Some(FrameRequest { size: Some((320.0, 220.0)), ..Default::default() });
-    assert!(frame_promotes_drawables_for_geometry(rt.core_mut(), false, false, false, None));
+    assert!(frame_promotes_drawables_for_geometry(rt.core(), false, false, false, None));
 
     // 2. `step_opacity_core` never samples backward when an immediate redraw follows a future target.
     rt.core_mut().host.window_frame = None;
@@ -818,4 +818,65 @@ fn drawable_promotion_ignores_opacity_monotonic_step_clamps_and_prepoll_pair_dra
     assert_eq!(host.quiet_will_draw, 0, "paired pre-poll requests must select Gate::Draw directly");
     assert_eq!((host.acquires, host.presents), (2, 2));
     assert!(host.rt.core().host.window_frame.is_some());
+}
+
+#[test]
+fn post_step_latch_retarget_does_not_rewind_while_fresh_fade_backdates() {
+    use crate::frame::clock::RESUME_STEP;
+    use crate::window::opacity::{OpacityRequest, WindowOpacity};
+    use rune_motion::Spring;
+
+    let spring = Spring::new(0.4, 0.0);
+    let mut rt = sample_runtime(crate::time::now());
+
+    // 1. In-flight fade stepped at 0.08 and retargeted via post-step latch at 0.08 must not rewind.
+    let mut op = WindowOpacity::new();
+    let mut reference = WindowOpacity::new();
+    let mut rewound = WindowOpacity::new();
+    for state in [&mut op, &mut reference, &mut rewound] {
+        state.set(OpacityRequest::new(0.0, Some(spring)), 0.0, false, true);
+        let _ = state.take_native_dirty();
+        let _ = state.step(0.08, false, true);
+    }
+    let at_08 = op.current();
+    assert!(at_08 > 0.2 && at_08 < 0.95);
+
+    rt.core_mut().host.window_opacity = Some(OpacityRequest::new(0.9, Some(spring)));
+    let dirty = super::latch_post_frame_opacity_core(rt.core_mut(), &mut op, 0.08, true);
+    assert!(!dirty, "retargeting at current sampled time must stay continuous without flushing a rewind");
+    assert_eq!(op.current().to_bits(), at_08.to_bits());
+
+    reference.set(OpacityRequest::new(0.9, Some(spring)), 0.08, false, true);
+    rewound.set(OpacityRequest::new(0.9, Some(spring)), 0.08 - RESUME_STEP, false, true);
+    let mut saw_rewound_gap = false;
+    for t in [0.09, 0.15] {
+        let _ = super::step_opacity_core(rt.core_mut(), &mut op, t, true);
+        let _ = reference.step(t, false, true);
+        let _ = rewound.step(t, false, true);
+        assert!((op.current() - reference.current()).abs() < 1e-6, "t={t}: must match non-rewound track");
+        if (op.current() - rewound.current()).abs() > 1e-4 {
+            saw_rewound_gap = true;
+        }
+    }
+    assert!(saw_rewound_gap, "backdated start must diverge from non-rewound retarget");
+
+    // 2. Retargeting at a backward timestamp (after a future display target) also clamps forward.
+    let at_15 = op.current();
+    rt.core_mut().host.window_opacity = Some(OpacityRequest::new(0.1, Some(spring)));
+    assert!(!super::latch_post_frame_opacity_core(rt.core_mut(), &mut op, 0.10, true));
+    assert_eq!(op.current().to_bits(), at_15.to_bits());
+
+    // 3. Brand-new fade from rest still backdates to `t - RESUME_STEP` even when `last_step == Some(t)`.
+    let _ = super::step_opacity_core(rt.core_mut(), &mut op, 2.0, true);
+    assert!(!op.is_animating());
+    let rest_val = op.current();
+    rt.core_mut().host.window_opacity = Some(OpacityRequest::new(0.85, Some(spring)));
+    let _ = super::latch_post_frame_opacity_core(rt.core_mut(), &mut op, 2.0, true);
+    assert!(op.is_animating());
+    let mut fresh_ref = WindowOpacity::new();
+    fresh_ref.set(OpacityRequest::new(rest_val, None), 1.9, false, false);
+    fresh_ref.set(OpacityRequest::new(0.85, Some(spring)), 2.0 - RESUME_STEP, false, true);
+    let _ = super::step_opacity_core(rt.core_mut(), &mut op, 2.02, true);
+    let _ = fresh_ref.step(2.02, false, true);
+    assert!((op.current() - fresh_ref.current()).abs() < 1e-6);
 }

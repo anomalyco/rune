@@ -504,7 +504,7 @@ impl WindowFrame<'_> {
             let geometry_moving = info.animating || frame_moving || frame_pending
                 || self.host.app.rt().retained_present_animating() || surfaces_advanced;
             let scroll_active = scroll_promotes_drawables(self.host.app.rt(), self.host.app.rt().input_gesture_active() || gesture_active);
-            let active = frame_promotes_drawables_for_geometry(self.host.app.rt_mut(), geometry_moving, trace_frames, ext, next_tick);
+            let active = frame_promotes_drawables_for_geometry(self.host.app.rt(), geometry_moving, trace_frames, ext, next_tick);
             self.settle_drawable_count(active, scroll_active);
         }
         let Some(l) = self.host.win.as_mut() else {

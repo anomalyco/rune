@@ -212,7 +212,7 @@ impl WindowOpacity {
         let first = !std::mem::replace(&mut self.touched, true);
         let target = clamp_opacity(request.target);
         let prev = self.current;
-        let (from, vel) = self.raw_state(now);
+        let (from, vel) = self.raw_state(self.clamp_step_time(now));
         let spring = request.spring.filter(|s| painting && !reduced_motion && *s != Spring::NONE);
         if let Some(s) = spring && let Some(track) = OpacityTrack::from_spring(s, now, from, vel, target, OPACITY_EPSILON) {
             self.mode = OpacityMode::Animating(track);
