@@ -194,6 +194,7 @@ impl A11yMoreFlags {
     pub const DISABLED_PRESSABLE: u8 = 1 << 3;
     #[doc(hidden)] pub const BUSY: u8 = 1 << 4;
     pub const READ_ONLY: u8 = 1 << 5;
+    #[doc(hidden)] pub const HIT_BOX: u8 = 1 << 6;
 
     #[inline]
     #[doc(hidden)] pub const fn has(self, bit: u8) -> bool {
@@ -223,7 +224,7 @@ impl A11yMoreFlags {
     pub shortcut: Option<String>,
     /// `El::active_descendant`'s key.
     pub active: Option<String>,
-    /// Packed boolean flags (`invalid`, `multiselectable`, `required`, `disabled_pressable`, `busy`, `read_only`).
+    /// Packed boolean flags (`invalid`, `multiselectable`, `required`, `disabled_pressable`, `busy`, `read_only`, `hit_box`).
     pub flags: A11yMoreFlags,
     /// `El::sorted`: ascending or descending.
     pub sorted: Option<bool>,
@@ -327,6 +328,16 @@ impl A11yMore {
     #[doc(hidden)] pub fn set_read_only(&mut self, on: bool) {
         self.flags.set(A11yMoreFlags::READ_ONLY, on);
     }
+
+    #[inline]
+    #[doc(hidden)] pub const fn is_hit_box(&self) -> bool {
+        self.flags.has(A11yMoreFlags::HIT_BOX)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_hit_box(&mut self, on: bool) {
+        self.flags.set(A11yMoreFlags::HIT_BOX, on);
+    }
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -368,6 +379,11 @@ impl A11y {
     #[inline]
     #[doc(hidden)] pub fn disabled_pressable(&self) -> bool {
         self.more.as_deref().is_some_and(A11yMore::disabled_pressable)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn is_hit_box(&self) -> bool {
+        self.more.as_deref().is_some_and(A11yMore::is_hit_box)
     }
 }
 

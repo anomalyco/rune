@@ -95,6 +95,7 @@ fn diff_a11y_more(a: &A11yMore, b: &A11yMore, is_secure: bool) -> Option<String>
         cmp_eq!(a.disabled_pressable(), &b.disabled_pressable(), "disabled_pressable");
         cmp_eq!(a.busy(), &b.busy(), "busy");
         cmp_eq!(a.read_only(), &b.read_only(), "read_only");
+        cmp_eq!(a.is_hit_box(), &b.is_hit_box(), "hit_box");
         return Some(field_dbg("flags", &a.flags, flags));
     }
     cmp_opt_eq!(a.sorted, sorted, "sorted");

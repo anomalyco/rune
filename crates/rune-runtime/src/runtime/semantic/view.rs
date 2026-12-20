@@ -442,6 +442,11 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
+    #[doc(hidden)] pub fn textbox_input(self, i: usize) -> Option<usize> {
+        self.core.textbox_input(i)
+    }
+
+    #[inline(always)]
     #[doc(hidden)] pub fn takes_focus(self, n: &Node) -> bool {
         self.core.takes_focus(n)
     }
