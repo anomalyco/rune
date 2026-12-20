@@ -131,16 +131,16 @@ enum WriterState {
 /// Streaming RFC 8259 JSON writer over any [`JsonSink`], delegating string escaping to
 /// [`rune_json::write_escaped_str`] while formatting `f32` with `serde_json` (`zmij`)'s
 /// `-6..=12` fixed-notation exponent range (since `rune_json::JsonWriter::f64` uses `1e-4..1e20`).
-struct Writer<'a, S: JsonSink + ?Sized> {
-    out: &'a mut S,
+struct Writer<'a> {
+    out: &'a mut dyn JsonSink,
     pretty: bool,
     state: WriterState,
     stack: [Container; MAX_WRITER_DEPTH],
     depth: usize,
 }
 
-impl<'a, S: JsonSink + ?Sized> Writer<'a, S> {
-    fn new(out: &'a mut S, pretty: bool) -> Self {
+impl<'a> Writer<'a> {
+    fn new(out: &'a mut dyn JsonSink, pretty: bool) -> Self {
         Self {
             out,
             pretty,
@@ -166,7 +166,7 @@ impl<'a, S: JsonSink + ?Sized> Writer<'a, S> {
 
     fn u64(&mut self, value: u64) -> Result<(), Error> {
         self.before_value()?;
-        write_u64(self.out, value);
+        self.write_u64(value);
         self.finish_value();
         Ok(())
     }
@@ -178,7 +178,7 @@ impl<'a, S: JsonSink + ?Sized> Writer<'a, S> {
             ));
         }
         self.before_value()?;
-        write_finite_f32(self.out, value);
+        self.write_finite_f32(value);
         self.finish_value();
         Ok(())
     }
@@ -310,96 +310,97 @@ impl<'a, S: JsonSink + ?Sized> Writer<'a, S> {
             }
         }
     }
-}
 
-fn write_u64<S: JsonSink + ?Sized>(out: &mut S, mut value: u64) {
-    if value == 0 {
-        out.push_char('0');
-        return;
-    }
-    let mut buf = [0u8; 20];
-    let mut idx = buf.len();
-    while value > 0 {
-        idx -= 1;
-        buf[idx] = b'0' + (value % 10) as u8;
-        value /= 10;
-    }
-    out.push_str(std::str::from_utf8(&buf[idx..]).expect("ASCII decimal digits"));
-}
-
-/// Formats a finite `f32` using Rust's shortest round-trip decimal digits and `serde_json`
-/// (`zmij`)'s `f32` fixed-notation exponent range (`-6..=12`): `0.0` / `-0.0` for zeros, fixed
-/// decimal with trailing `.0` on whole numbers when `-6 <= exp <= 12`, and `e+` / `e-` scientific
-/// notation outside that range.
-fn write_finite_f32<S: JsonSink + ?Sized>(out: &mut S, value: f32) {
-    if value == 0.0 {
-        out.push_str(if value.is_sign_negative() { "-0.0" } else { "0.0" });
-        return;
-    }
-    if value.is_sign_negative() {
-        out.push_char('-');
-    }
-    let abs = value.abs();
-    let mut raw = [0u8; 24];
-    let mut cursor = Cursor::new(&mut raw[..]);
-    write!(cursor, "{abs:e}").expect("finite positive f32 scientific notation fits in 24 bytes");
-    let len = cursor.position() as usize;
-    let sci = std::str::from_utf8(&raw[..len]).expect("ASCII float digits");
-    let (mantissa, exp_str) = sci.split_once('e').expect("LowerExp always emits 'e'");
-    let exp: i32 = exp_str.parse().expect("LowerExp emits a signed integer exponent");
-
-    if !(-6..=12).contains(&exp) {
-        if exp > 0 {
-            out.push_str(mantissa);
-            out.push_str("e+");
-            out.push_str(exp_str);
-        } else {
-            out.push_str(sci);
+    fn write_u64(&mut self, mut value: u64) {
+        if value == 0 {
+            self.out.push_char('0');
+            return;
         }
-        return;
+        let mut buf = [0u8; 20];
+        let mut idx = buf.len();
+        while value > 0 {
+            idx -= 1;
+            buf[idx] = b'0' + (value % 10) as u8;
+            value /= 10;
+        }
+        self.out
+            .push_str(std::str::from_utf8(&buf[idx..]).expect("ASCII decimal digits"));
     }
 
-    let (lead, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let mut digits = [0u8; 16];
-    let lead_bytes = lead.as_bytes();
-    let frac_bytes = frac.as_bytes();
-    let digit_len = lead_bytes.len() + frac_bytes.len();
-    digits[..lead_bytes.len()].copy_from_slice(lead_bytes);
-    digits[lead_bytes.len()..digit_len].copy_from_slice(frac_bytes);
-    let digits_str = std::str::from_utf8(&digits[..digit_len]).expect("ASCII decimal digits");
+    /// Formats a finite `f32` using Rust's shortest round-trip decimal digits and `serde_json`
+    /// (`zmij`)'s `f32` fixed-notation exponent range (`-6..=12`): `0.0` / `-0.0` for zeros, fixed
+    /// decimal with trailing `.0` on whole numbers when `-6 <= exp <= 12`, and `e+` / `e-` scientific
+    /// notation outside that range.
+    fn write_finite_f32(&mut self, value: f32) {
+        if value == 0.0 {
+            self.out
+                .push_str(if value.is_sign_negative() { "-0.0" } else { "0.0" });
+            return;
+        }
+        if value.is_sign_negative() {
+            self.out.push_char('-');
+        }
+        let abs = value.abs();
+        let mut raw = [0u8; 24];
+        let mut cursor = Cursor::new(&mut raw[..]);
+        write!(cursor, "{abs:e}")
+            .expect("finite positive f32 scientific notation fits in 24 bytes");
+        let len = cursor.position() as usize;
+        let sci = std::str::from_utf8(&raw[..len]).expect("ASCII float digits");
+        let (mantissa, exp_str) = sci.split_once('e').expect("LowerExp always emits 'e'");
+        let exp: i32 = exp_str
+            .parse()
+            .expect("LowerExp emits a signed integer exponent");
 
-    if exp < 0 {
-        let zeros = (-exp - 1) as usize;
-        out.push_str("0.");
-        out.push_str(&FIXED_ZEROS[..zeros]);
-        out.push_str(digits_str);
-    } else {
-        let int_digits = (exp + 1) as usize;
-        if digit_len <= int_digits {
-            out.push_str(digits_str);
-            out.push_str(&FIXED_ZEROS[..int_digits - digit_len]);
-            out.push_str(".0");
+        if !(-6..=12).contains(&exp) {
+            if exp > 0 {
+                self.out.push_str(mantissa);
+                self.out.push_str("e+");
+                self.out.push_str(exp_str);
+            } else {
+                self.out.push_str(sci);
+            }
+            return;
+        }
+
+        let (lead, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let mut digits = [0u8; 16];
+        let lead_bytes = lead.as_bytes();
+        let frac_bytes = frac.as_bytes();
+        let digit_len = lead_bytes.len() + frac_bytes.len();
+        digits[..lead_bytes.len()].copy_from_slice(lead_bytes);
+        digits[lead_bytes.len()..digit_len].copy_from_slice(frac_bytes);
+        let digits_str = std::str::from_utf8(&digits[..digit_len]).expect("ASCII decimal digits");
+
+        if exp < 0 {
+            let zeros = (-exp - 1) as usize;
+            self.out.push_str("0.");
+            self.out.push_str(&FIXED_ZEROS[..zeros]);
+            self.out.push_str(digits_str);
         } else {
-            out.push_str(&digits_str[..int_digits]);
-            out.push_char('.');
-            out.push_str(&digits_str[int_digits..]);
+            let int_digits = (exp + 1) as usize;
+            if digit_len <= int_digits {
+                self.out.push_str(digits_str);
+                self.out.push_str(&FIXED_ZEROS[..int_digits - digit_len]);
+                self.out.push_str(".0");
+            } else {
+                self.out.push_str(&digits_str[..int_digits]);
+                self.out.push_char('.');
+                self.out.push_str(&digits_str[int_digits..]);
+            }
         }
     }
 }
 
 trait Encode {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut Writer<'_, S>) -> Result<(), Error>;
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), Error>;
 }
 
 trait Decode: Sized {
     fn decode(node: Node<'_>) -> Result<Self, Error>;
 }
 
-fn encode_sink<T: Encode, S: JsonSink + ?Sized>(
-    value: &T,
-    sink: &mut S,
-    pretty: bool,
-) -> Result<(), Error> {
+fn encode_sink(value: &dyn Encode, sink: &mut dyn JsonSink, pretty: bool) -> Result<(), Error> {
     let mut writer = Writer::new(sink, pretty);
     value.encode(&mut writer)?;
     writer.finish()
@@ -415,43 +416,43 @@ fn decode_str<T: Decode>(input: &str) -> Result<T, Error> {
 }
 
 impl Encode for bool {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut Writer<'_, S>) -> Result<(), Error> {
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), Error> {
         w.bool(*self)
     }
 }
 
 impl Encode for u8 {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut Writer<'_, S>) -> Result<(), Error> {
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), Error> {
         w.u64(u64::from(*self))
     }
 }
 
 impl Encode for u32 {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut Writer<'_, S>) -> Result<(), Error> {
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), Error> {
         w.u64(u64::from(*self))
     }
 }
 
 impl Encode for usize {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut Writer<'_, S>) -> Result<(), Error> {
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), Error> {
         w.u64(*self as u64)
     }
 }
 
 impl Encode for f32 {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut Writer<'_, S>) -> Result<(), Error> {
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), Error> {
         w.f32(*self)
     }
 }
 
 impl Encode for String {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut Writer<'_, S>) -> Result<(), Error> {
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), Error> {
         w.str(self)
     }
 }
 
 impl<T: Encode, const N: usize> Encode for [T; N] {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut Writer<'_, S>) -> Result<(), Error> {
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), Error> {
         w.begin_array()?;
         for item in self {
             item.encode(w)?;
@@ -461,7 +462,7 @@ impl<T: Encode, const N: usize> Encode for [T; N] {
 }
 
 impl<T: Encode> Encode for Vec<T> {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut Writer<'_, S>) -> Result<(), Error> {
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), Error> {
         w.begin_array()?;
         for item in self {
             item.encode(w)?;
@@ -471,7 +472,7 @@ impl<T: Encode> Encode for Vec<T> {
 }
 
 impl<T: Encode> Encode for Option<T> {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut Writer<'_, S>) -> Result<(), Error> {
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), Error> {
         match self {
             Some(value) => value.encode(w),
             None => w.null(),
@@ -571,7 +572,7 @@ macro_rules! impl_encode_struct {
         }
 
         impl Encode for $ty {
-            fn encode<S: JsonSink + ?Sized>(&self, w: &mut Writer<'_, S>) -> Result<(), Error> {
+            fn encode(&self, w: &mut Writer<'_>) -> Result<(), Error> {
                 w.begin_object()?;
                 $(
                     w.key(stringify!($field))?;
@@ -718,7 +719,7 @@ impl ToJson for UnsupportedReason {
 }
 
 impl Encode for UnsupportedReason {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut Writer<'_, S>) -> Result<(), Error> {
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), Error> {
         let name = match self {
             Self::Image => "image",
             Self::BackdropBlur => "backdrop_blur",
