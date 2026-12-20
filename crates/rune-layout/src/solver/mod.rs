@@ -225,6 +225,7 @@ pub(crate) struct LayoutSolver<'s, 'm> {
 impl Drop for LayoutSolver<'_, '_> {
     #[inline]
     fn drop(&mut self) {
+        self.store.clear_cull_materializing();
         if !self.completed {
             self.store.scratch.clear_transient();
         }
@@ -379,6 +380,7 @@ impl LayoutSolver<'_, '_> {
             iw,
             ih,
         );
+        self.store.invalidate_cull_cleared_for_slot(slot.0);
     }
 
     /// Evaluates `slot` synchronously when it is hidden, cached, or a leaf node.

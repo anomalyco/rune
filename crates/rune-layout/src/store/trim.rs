@@ -13,6 +13,7 @@ use super::tables::{
     KeyMap, PtrSet, detailed_grid_info_bytes, hash_set_bytes, key_map_bytes, key_map_usable_cap,
     remap_key_map, shrink_key_map,
 };
+use super::cull::CulledColumnCache;
 use super::uniform::UniformGridCache;
 use super::{CommitPhase, LayoutStore, StorageStats, UNMOUNTED, child_span_cap, is_mounted};
 
@@ -190,6 +191,8 @@ impl LayoutStore {
         remap_key_map(&mut self.grid_infos, &remap_table, idle_rest, 8);
         self.uniform_grids.clear();
         shrink_key_map(&mut self.uniform_grids, idle_rest, 4);
+        self.cull_column_caches.clear();
+        shrink_vec(&mut self.cull_column_caches, idle_rest, 4);
         for (cache, ov) in new_caches.iter_mut().zip(new_ov.iter_mut()) {
             if *ov != NO_OVERFLOW {
                 cache.remap_oof_candidates(ov, &mut self.cache_overflows, &remap_table, UNMOUNTED);
@@ -262,8 +265,10 @@ impl LayoutStore {
             shrink_key_map(&mut self.grid_infos, idle_rest, 8);
             if idle_rest {
                 self.uniform_grids.clear();
+                self.cull_column_caches.clear();
             }
             shrink_key_map(&mut self.uniform_grids, idle_rest, 4);
+            shrink_vec(&mut self.cull_column_caches, idle_rest, 4);
             if idle_rest {
                 let Self { caches, cache_overflow, dense_by_key, sparse_by_key, cache_overflows, .. } = self;
                 for &s in dense_by_key.iter().filter(|&&s| s != UNMOUNTED) {
@@ -435,6 +440,7 @@ impl LayoutStore {
             self.oof_only_slots.clear();
             self.dirty_child_positions.clear();
             self.uniform_grids.clear();
+            self.cull_column_caches.clear();
             self.curr_live_slots.clear();
             self.prev_live_slots.clear();
             self.box_written_slots.clear();
@@ -530,6 +536,7 @@ impl LayoutStore {
             copy_slot(s);
         }
         self.curr_children = next;
+        self.cull_column_caches.clear();
         for free in &mut self.child_free {
             free.clear();
         }
@@ -712,6 +719,7 @@ impl LayoutStore {
             + grid_payload
             + key_map_bytes(&self.uniform_grids)
             + ug_payload
+            + self.cull_column_caches.capacity() * size_of::<CulledColumnCache>()
             + seen_scratch_bytes
             + scratch_bytes;
         StorageStats {

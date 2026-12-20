@@ -488,6 +488,7 @@ impl LayoutStore {
         *self.prev_boxes_sorted_len.get_mut() = self.partial.saved_prev_boxes_sorted_len;
         self.retired_boxes.get_mut().truncate(self.partial.saved_retired_boxes_len);
         *self.retired_boxes_sorted.get_mut() = self.partial.saved_retired_boxes_sorted;
+        self.clear_cull_column_caches();
         self.clear_commit_dirty_slots();
         self.child_scratch.clear();
         self.partial.clear();
