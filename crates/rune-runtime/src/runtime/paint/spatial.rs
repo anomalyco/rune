@@ -406,8 +406,11 @@ impl SpatialTree {
     /// Propagates prior-frame node `spatial_id`s across a `PaintKeep` subtree/sibling copy.
     #[inline(always)] #[doc(hidden)] pub fn copy_kept_node_sids(&mut self, i: usize, o: usize, len: usize) {
         if len == 0 || (!self.prev_had_spatial && self.cur_node_sid.is_empty()) { return; }
-        if self.cur_node_sid.len() < i + len { self.cur_node_sid.resize(i + len, 0); }
-        for d in 0..len { self.cur_node_sid[i + d] = self.prev_node_sid.get(o + d).copied().unwrap_or(0); }
+        let end = i + len;
+        if self.cur_node_sid.len() < end { self.cur_node_sid.resize(end, 0); }
+        let copy_len = len.min(self.prev_node_sid.len().saturating_sub(o));
+        if copy_len > 0 { self.cur_node_sid[i..i + copy_len].copy_from_slice(&self.prev_node_sid[o..o + copy_len]); }
+        if copy_len < len { self.cur_node_sid[i + copy_len..end].fill(0); }
     }
 
     /// Whether `PaintKeep` may reuse old node `o` at `node_idx` under the current spatial scope
