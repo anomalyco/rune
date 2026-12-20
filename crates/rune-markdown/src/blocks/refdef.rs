@@ -2,7 +2,6 @@
 
 use alloc::borrow::Cow;
 use alloc::string::String;
-use alloc::vec::Vec;
 
 use crate::event::{LinkDef, ReferenceDefinitions};
 use crate::util::{
@@ -10,6 +9,7 @@ use crate::util::{
 };
 
 use super::SpanLine;
+use super::tree::SpanLines;
 
 /// Monotonic per-paragraph retry state for CommonMark §4.7 link reference definition
 /// extraction, avoiding repeated `O(N^2)` re-scans across appended table-delimiter lines.
@@ -85,7 +85,7 @@ pub(crate) fn can_retry_refdefs(src: &str, lines: &[SpanLine], state: &mut RefDe
 /// to `title: None`.
 pub(crate) fn extract_refdefs<'a>(
     src: &'a str,
-    lines: &mut Vec<SpanLine>,
+    lines: &mut SpanLines,
     refdefs: &mut ReferenceDefinitions<'a>,
     state: &mut RefDefState,
     at_close: bool,
@@ -115,7 +115,7 @@ pub(crate) fn extract_refdefs<'a>(
         }
     }
     if consumed_total > 0 {
-        lines.drain(..consumed_total);
+        lines.drain_prefix(consumed_total);
     }
     if let RefDefState::WaitByte { scanned_lines, .. } = &mut next_state {
         *scanned_lines = lines.len();

@@ -5,8 +5,11 @@ pub(crate) mod html;
 mod line;
 mod refdef;
 pub(crate) mod table;
+#[cfg(test)]
+mod tests;
 mod tree;
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::mem;
@@ -21,8 +24,8 @@ use line::{
     match_code_fence_open, match_footnote_def, match_list_marker, match_setext_underline,
     match_thematic_break,
 };
-use table::{parse_delimiter_row, split_table_row, split_table_row_counted};
-use tree::{BlockParser, CodeLine, NodeId, NodeKind, OpenKind};
+use table::{parse_delimiter_row, split_table_row_into};
+use tree::{BlockParser, CodeLine, NodeId, NodeKind, OpenKind, SpanLines, TableNode, TableRow};
 
 pub(crate) use line::split_lines;
 pub(crate) use tree::SpanLine;
@@ -39,12 +42,12 @@ pub(crate) use tree::SpanLine;
 pub fn root_table_rows(text: &str, options: Options, max_block_depth: usize) -> Vec<Range<usize>> {
     let mut result = Vec::new();
     if options.contains(Options::ENABLE_TABLES) {
-        let bp = scan_blocks(text, options, max_block_depth);
+        let bp = scan_blocks(text, options, max_block_depth, false);
         let mut next = bp.arena[0].first_child;
         while let Some(id) = next {
             let block = &bp.arena[id];
-            if let NodeKind::Table { rows, .. } = &block.kind {
-                result.extend(rows.iter().map(|(range, _)| range.clone()));
+            if let NodeKind::Table(table) = &block.kind {
+                result.extend(table.rows.iter().map(|row| row.range.clone()));
             }
             next = block.next_sibling;
         }
@@ -52,8 +55,13 @@ pub fn root_table_rows(text: &str, options: Options, max_block_depth: usize) -> 
     result
 }
 
-fn scan_blocks(src: &str, options: Options, max_block_depth: usize) -> BlockParser<'_> {
-    let mut bp = BlockParser::new(src, options, max_block_depth);
+fn scan_blocks(
+    src: &str,
+    options: Options,
+    max_block_depth: usize,
+    collect_cells: bool,
+) -> BlockParser<'_> {
+    let mut bp = BlockParser::new(src, options, max_block_depth, collect_cells);
     for raw in split_lines(src) {
         process_line(&mut bp, raw);
     }
@@ -67,7 +75,7 @@ pub(crate) fn parse(
     options: Options,
     max_block_depth: usize,
 ) -> (Vec<(Event<'_>, Range<usize>)>, ReferenceDefinitions<'_>) {
-    let mut bp = scan_blocks(src, options, max_block_depth);
+    let mut bp = scan_blocks(src, options, max_block_depth, true);
     bp.finish_all();
     let events = emit::emit(src, bp.arena, options, &bp.refdefs, &bp.footnotes);
     (events, bp.refdefs)
@@ -202,7 +210,7 @@ fn process_line(bp: &mut BlockParser<'_>, raw: RawLine) {
     let mut tip = bp.open[bp.open.len() - 1];
     let tip_is_leaf = matches!(
         bp.arena[tip].kind,
-        NodeKind::Paragraph { .. } | NodeKind::Table { .. }
+        NodeKind::Paragraph { .. } | NodeKind::Table(_)
     );
     let mut all_matched = last_matched + 1 == bp.open.len() - usize::from(tip_is_leaf);
     let mut maybe_lazy = !all_matched && matches!(bp.arena[tip].kind, NodeKind::Paragraph { .. });
@@ -211,7 +219,7 @@ fn process_line(bp: &mut BlockParser<'_>, raw: RawLine) {
     // Phase 2: open new container or leaf blocks while non-blank.
     while !cursor.is_blank(bytes) {
         let in_para = matches!(bp.arena[tip].kind, NodeKind::Paragraph { .. });
-        let in_table = matches!(bp.arena[tip].kind, NodeKind::Table { .. });
+        let in_table = matches!(bp.arena[tip].kind, NodeKind::Table(_));
         let indent = cursor.indent(bytes);
 
         if indent >= 4 {
@@ -250,7 +258,7 @@ fn process_line(bp: &mut BlockParser<'_>, raw: RawLine) {
                 parent,
                 NodeKind::Heading {
                     level,
-                    lines: vec![sl],
+                    lines: SpanLines::One(sl),
                 },
                 hash_start,
                 raw.end,
@@ -299,7 +307,7 @@ fn process_line(bp: &mut BlockParser<'_>, raw: RawLine) {
                 parent,
                 NodeKind::HtmlBlock {
                     kind,
-                    lines: vec![sl],
+                    lines: SpanLines::One(sl),
                 },
                 cursor.pos,
                 raw.end,
@@ -450,10 +458,11 @@ fn process_line(bp: &mut BlockParser<'_>, raw: RawLine) {
             || (all_matched
                 && matches!(
                     bp.arena[tip].kind,
-                    NodeKind::Paragraph { .. } | NodeKind::Table { .. }
+                    NodeKind::Paragraph { .. } | NodeKind::Table(_)
                 )));
     if continue_leaf {
         let can_be_table_header = all_matched && cursor.indent(bytes) < 4;
+        let collect_cells = bp.collect_cells;
         cursor.skip_all_spaces(bytes);
         let node = &mut bp.arena[tip];
         match &mut node.kind {
@@ -465,10 +474,25 @@ fn process_line(bp: &mut BlockParser<'_>, raw: RawLine) {
                 });
                 node.last_line_table_header = can_be_table_header;
             }
-            NodeKind::Table { rows, .. } => {
+            NodeKind::Table(table) => {
                 let row_range = cursor.pos..raw.content_end;
-                let cells = split_table_row(src, cursor.pos, raw.content_end);
-                rows.push((row_range, cells));
+                let cell_end = if collect_cells {
+                    let ncols = table.alignments.len();
+                    split_table_row_into(
+                        src,
+                        cursor.pos,
+                        raw.content_end,
+                        ncols,
+                        Some(&mut table.cells),
+                    );
+                    table.cells.len()
+                } else {
+                    0
+                };
+                table.rows.push(TableRow {
+                    range: row_range,
+                    cell_end,
+                });
             }
             _ => {}
         }
@@ -480,11 +504,11 @@ fn process_line(bp: &mut BlockParser<'_>, raw: RawLine) {
     bp.close_unmatched(last_matched, false);
     let top = bp.open[bp.open.len() - 1];
     cursor.skip_all_spaces(bytes);
-    let lines = vec![SpanLine {
+    let lines = SpanLines::One(SpanLine {
         start: cursor.pos,
         end: raw.content_end,
         nl_end: raw.end,
-    }];
+    });
     let id = bp.add_child(top, NodeKind::Paragraph { lines }, cursor.pos, raw.end);
     bp.open.push(id);
     bp.clear_open_blank();
@@ -559,16 +583,10 @@ fn try_upgrade_table<'a>(
     ) {
         if lines.len() == 1 {
             let hdr_line = lines[0];
-            let (header, header_cols) = split_table_row_counted(src, hdr_line.start, hdr_line.end);
-            if header_cols == alignments.len() {
+            if let Some(table) = try_build_table(src, hdr_line, alignments, bp.collect_cells) {
                 bp.arena[tip].start = hdr_line.start;
                 bp.arena[tip].end = raw_end;
-                bp.arena[tip].kind = NodeKind::Table {
-                    alignments,
-                    header,
-                    header_range: hdr_line.start..hdr_line.end,
-                    rows: Vec::new(),
-                };
+                bp.arena[tip].kind = NodeKind::Table(table);
                 bp.clear_open_blank();
                 bp.extend_open_ends(raw_end);
                 return TableUpgrade::Upgraded;
@@ -586,10 +604,8 @@ fn try_upgrade_table<'a>(
                 .enumerate()
                 .any(|(i, &b)| b == b'|' && (i == 0 || hdr_bytes[i - 1] != b'\\'));
             if has_pipe {
-                let (header, header_cols) =
-                    split_table_row_counted(src, hdr_line.start, hdr_line.end);
-                if header_cols == alignments.len() {
-                    lines.truncate(lines.len() - 1);
+                if let Some(table) = try_build_table(src, hdr_line, alignments, bp.collect_cells) {
+                    lines.pop();
                     bp.arena[tip].start = lines[0].start;
                     bp.arena[tip].end = lines[lines.len() - 1].end;
                     bp.arena[tip].kind = NodeKind::Paragraph { lines };
@@ -597,12 +613,7 @@ fn try_upgrade_table<'a>(
                     let parent = bp.open[bp.open.len() - 1];
                     let table_id = bp.add_child(
                         parent,
-                        NodeKind::Table {
-                            alignments,
-                            header,
-                            header_range: hdr_line.start..hdr_line.end,
-                            rows: Vec::new(),
-                        },
+                        NodeKind::Table(table),
                         hdr_line.start,
                         raw_end,
                     );
@@ -620,6 +631,38 @@ fn try_upgrade_table<'a>(
     bp.arena[tip].start = lines[0].start;
     bp.arena[tip].kind = NodeKind::Paragraph { lines };
     TableUpgrade::Unchanged
+}
+
+fn try_build_table(
+    src: &str,
+    hdr_line: SpanLine,
+    alignments: Vec<crate::event::Alignment>,
+    collect_cells: bool,
+) -> Option<Box<TableNode>> {
+    let ncols = alignments.len();
+    let mut cells = if collect_cells {
+        Vec::with_capacity(ncols.min(16))
+    } else {
+        Vec::new()
+    };
+    let header_cols = split_table_row_into(
+        src,
+        hdr_line.start,
+        hdr_line.end,
+        ncols,
+        collect_cells.then_some(&mut cells),
+    );
+    if header_cols != ncols {
+        return None;
+    }
+    let header_end = cells.len();
+    Some(Box::new(TableNode {
+        alignments,
+        header_range: hdr_line.start..hdr_line.end,
+        header_end,
+        cells,
+        rows: Vec::new(),
+    }))
 }
 
 fn try_open_list_item(
