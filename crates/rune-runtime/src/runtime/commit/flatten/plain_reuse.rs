@@ -11,9 +11,14 @@
 
 use super::*;
 
+mod cold;
 #[doc(hidden)] pub mod container;
+mod ctx;
 mod defer_patch;
 
+#[doc(hidden)] pub use cold::{is_plain_virtual_container, unkeyed_path_matches};
+#[doc(hidden)] pub use ctx::{can_coalesce_keyed_parent, is_plain_reuse_parent};
+use ctx::PlainParentCtx;
 #[doc(hidden)] pub use container::{PlainContainerFrame, begin_plain_container_owned, begin_plain_container_ref};
 pub(crate) use defer_patch::{
     DeferTextPatchGuard, DeferredTextUndo, commit_deferred_text_patches, restore_moved_and_undo,
@@ -43,28 +48,12 @@ fn has_modal_handler(handlers: &crate::cold::Cold<crate::el::Handlers>) -> bool 
         .is_some_and(|h| h.rare_get().is_some_and(|r| r.modal.is_some()))
 }
 
-#[inline]
+#[inline(always)]
 fn plain_handlers_match(
     el: &crate::cold::Cold<crate::el::Handlers>,
     old: &crate::cold::Cold<crate::el::Handlers>,
 ) -> bool {
-    if el.is_empty() && old.is_empty() {
-        return true;
-    }
-    // Check `modal` before `Cold::ptr_eq` / `same_handlers`: `same_handlers` short-circuits on
-    // pointer equality for `Handlers`, `HandlersMid`, and `HandlersRare`, so a cloned `El`
-    // template carrying `modal: Some(...)` must stay excluded explicitly.
-    if has_modal_handler(el) {
-        return false;
-    }
-    if crate::cold::Cold::ptr_eq(el, old) {
-        return true;
-    }
-    if has_modal_handler(old) {
-        return false;
-    }
-    el.press_scale.map(f32::to_bits) == old.press_scale.map(f32::to_bits)
-        && memo_reuse::same::same_handlers(el, old)
+    (el.is_empty() && old.is_empty()) || cold::plain_handlers_match_slow(el, old)
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -102,56 +91,6 @@ fn record_defer_patch_hit() {
     PLAIN_SLOT_DEFER_PATCH_HITS.with(|c| c.set(c.get().wrapping_add(1)));
 }
 
-#[inline]
-fn path_tail<'a>(old_path: &'a str, parent_path: &str) -> Option<&'a str> {
-    if old_path.is_empty() {
-        return None;
-    }
-    if parent_path.is_empty() {
-        Some(old_path)
-    } else {
-        old_path
-            .strip_prefix(parent_path)
-            .and_then(|r| r.strip_prefix('/'))
-    }
-}
-
-#[cfg(any(debug_assertions, any(test, feature = "test-helpers")))]
-#[inline]
-fn keyed_path_matches(old_path: &str, parent_path: &str, key: &str) -> bool {
-    let Some(tail) = path_tail(old_path, parent_path) else {
-        return false;
-    };
-    !tail.contains('/') && super::segment_matches_key(tail, key)
-}
-
-#[inline]
-#[doc(hidden)] pub fn unkeyed_path_matches(old_path: &str, parent_path: &str, index: usize) -> bool {
-    let Some(digits) = path_tail(old_path, parent_path).and_then(|t| t.strip_prefix('#')) else {
-        return false;
-    };
-    let b = digits.as_bytes();
-    if index < 10 {
-        return b.len() == 1 && b[0] == b'0' + index as u8;
-    }
-    if b.is_empty() || b[0] == b'0' {
-        return false;
-    }
-    let mut parsed = 0usize;
-    for &c in b {
-        if !c.is_ascii_digit() {
-            return false;
-        }
-        let Some(next) = parsed
-            .checked_mul(10)
-            .and_then(|v| v.checked_add((c - b'0') as usize))
-        else {
-            return false;
-        };
-        parsed = next;
-    }
-    parsed == index
-}
 
 #[inline(always)]
 fn color_bits_eq(a: Color, b: Color) -> bool {
@@ -168,136 +107,45 @@ fn plain_vis_eq(a: &Visual, b: &Visual) -> bool {
         && a.opacity.to_bits() == b.opacity.to_bits()
         && a.cold.is_empty()
         && b.cold.is_empty()
-        && (crate::el::VisualColdSlot::extra_ptr_eq(&a.cold, &b.cold) || {
-            let (ab, bb) = (a.box_paint(), b.box_paint());
-            color_bits_eq(ab.border, bb.border)
-                && color_bits_eq(ab.hover, bb.hover)
-                && color_bits_eq(ab.press, bb.press)
-                && ab.corners.map(f32::to_bits) == bb.corners.map(f32::to_bits)
-                && ab.border_width.to_bits() == bb.border_width.to_bits()
-        })
+        && (crate::el::VisualColdSlot::extra_ptr_eq(&a.cold, &b.cold)
+            || cold::plain_vis_box_paint_eq_slow(a, b))
 }
 
-/// Returns `true` when `el` is a post-windowed virtual list/grid container whose `ElCold`
-/// carries only virtualization metadata (no `NodeCold`/`NodeRare` fields, memos, portals, live
-/// bindings, scroll, growth, or `on_path` hooks), so [`begin_plain_container_owned`] can reuse
-/// unchanged mounted children in bulk.
-#[inline]
-#[doc(hidden)]
-pub fn is_plain_virtual_container(el: &El) -> bool {
-    if el.cold.has_memo() {
-        return false;
-    }
-    let Some(c) = el.cold.get() else {
-        return false;
-    };
-    if !c.focus.is_empty()
-        || c.input.is_some()
-        || c.a11y != crate::el::A11y::default()
-        || c.label.is_some()
-        || c.help.is_some()
-        || c.trace_name.is_some()
-        || c.trace_namespace.is_some()
-        || c.time_scale.to_bits() != 1.0f32.to_bits()
-        || c.scroll.is_some()
-        || c.scroll_axes != crate::el::ScrollAxes::Y
-        || c.help_cut
-        || c.help_open
-        || c.help_side.is_some()
-        || c.selection_enabled.is_some()
-        || c.trailing_space_on_double_click.is_some()
-        || c.freeze_while_selected.is_some()
-    {
-        return false;
-    }
-    let Some(r) = c.rare.get() else {
-        return false;
-    };
-    let base = r.virtual_estimate.is_some()
-        && r.virtual_items.is_none()
-        && r.virtual_rows.is_none()
-        && r.virtual_flat == crate::el::VirtualFlat::None
-        && r.expanded_memo.is_none()
-        && r.memo_identity.is_none()
-        && r.retained.is_none()
-        && r.retained_layer.is_none()
-        && r.looping.is_none()
-        && r.loop_times.is_none()
-        && r.transition.is_none()
-        && r.motion.is_none()
-        && r.ride_bottom.is_none()
-        && r.live.is_empty()
-        && r.above.is_none()
-        && r.above_boundary.is_none()
-        && r.portal.is_none()
-        && r.span_y_of.is_none()
-        && r.frame_motion.is_none()
-        && r.opacity_motion.is_none()
-        && r.lead.is_none()
-        && !r.animated_changes
-        && !r.unmirrored
-        && r.lang.is_none()
-        && !r.width_leads
-        && !r.instant_entrances
-        && !r.mount_whole
-        && !r.modal_exempt
-        && r.option_as_alt == crate::el::OptionAsAlt::None
-        && r.ime_purpose == crate::ImePurpose::Normal
-        && r.window_drag_cold == crate::el::WindowDrag::None
-        && r.transition_motion.is_none()
-        && r.transition_opacity_motion.is_none()
-        && !r.enter_in_instant
-        && r.matched.is_none()
-        && r.matched_motion.is_none()
-        && r.wheel_scrolls.is_none()
-        && r.stick_bottom_stop.is_none()
-        && r.scroll_snap.is_none()
-        && r.on_path.is_none()
-        && r.sticky.is_none()
-        && r.scroll_edges == crate::el::ScrollEdges::default()
-        && r.growth.is_none()
-        && r.glide.is_none()
-        && r.help_icons.is_empty()
-        && r.help_cut_target.is_none()
-        && r.help_cut_rest == 0
-        && r.help_delay.is_none()
-        && r.help_anchor.is_none()
-        && r.large_content.is_none()
-        && r.material.is_none()
-        && r.native_view.is_none()
-        && r.aspect_fit.to_bits() == 0.0f32.to_bits()
-        && r.list_disc.is_none()
-        && r.data.is_empty();
-    #[cfg(debug_assertions)]
-    let base = base && r.scroll_source.is_none();
-    base
+const PLAIN_OLD_FLAGS_IGNORE: u32 = types::NodeFlags::EPOCH_IGNORE
+    | types::NodeFlags::SCALE_TRACK
+    | types::NodeFlags::GROUP_FADE
+    | types::NodeFlags::DEFERRED_OFFSCREEN;
+
+#[derive(Clone, Copy)]
+enum PrecheckedText<'a> {
+    Unchecked,
+    None,
+    Same(&'a TextSpec, &'a TextSpec),
+    Defer(&'a TextSpec, &'a TextSpec),
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline]
 fn plain_node_matches(
     el: &El,
     old: &Node,
-    is_root: bool,
-    is_virtual: bool,
-    content: ContentCheck,
+    ctx: &PlainParentCtx,
     expected_flags: types::NodeFlags,
-    motion: Spring,
-    parent_hover_within_idx: u8,
-    parent_lang_idx: u8,
-    scale_bits: u32,
-    foreground: Option<Color>,
+    prechecked_text: PrecheckedText<'_>,
+    is_root: bool,
     taffy: &LayoutEngine,
-    tables: &types::NodeTables,
 ) -> bool {
-    if is_root {
-        debug_assert!(!old.is_moved_stub() && old.cold.get().is_none() && !el.cold.has_memo());
-    } else if old.is_moved_stub() || old.cold.get().is_some() || el.cold.has_memo() {
-        return false;
-    }
-    if old.has_table_overflow()
-        || (is_virtual && old.has_inline_cold())
-        || (!is_virtual && !old.layout_flags.plain_motion_matches(&el.cold))
+    debug_assert!(!old.is_moved_stub() && old.cold.get().is_none());
+    debug_assert!(!is_root || !el.cold.has_memo());
+    debug_assert_ne!(ctx.hw_idx, types::NodeTables::OVERFLOW);
+    debug_assert_ne!(ctx.lang_idx, types::NodeTables::OVERFLOW);
+    debug_assert_ne!(ctx.motion_idx, types::NodeTables::OVERFLOW);
+    let is_virtual = is_root && expected_flags.has(types::NodeFlags::VIRTUAL_LIST);
+    let cold_ok = if el.cold.0.is_none() || is_virtual {
+        !old.layout_flags.has_inline_cold()
+    } else {
+        cold::plain_motion_matches_slow(old.layout_flags, &el.cold)
+    };
+    if !cold_ok
         || !plain_handlers_match(&el.handlers, &old.handlers)
         || el.role == crate::el::RoleTag::CUSTOM
         || el.role != old.role_tag
@@ -316,42 +164,65 @@ fn plain_node_matches(
             el_flags.set(crate::el::ElFlags::HAS_VIRTUAL, false);
         }
     }
-    if el_flags != crate::el::ElFlags::default() {
-        return false;
-    }
-    let mut old_flags = old.flags;
-    old_flags.clear_commit_marks();
-    old_flags.set(types::NodeFlags::SCALE_TRACK, false);
-    old_flags.set(types::NodeFlags::GROUP_FADE, false);
-    old_flags.set(types::NodeFlags::VIRTUAL_MOUNT, false);
-    old_flags.set(types::NodeFlags::DEFERRED_OFFSCREEN, false);
-    if old_flags != expected_flags
-        || old.hover_within_idx != parent_hover_within_idx
-        || old.lang_idx != parent_lang_idx
-        || tables.node_motion(old) != motion
+    if el_flags != crate::el::ElFlags::default()
+        || (old.flags.0 & !PLAIN_OLD_FLAGS_IGNORE) != expected_flags.0
+        || ((old.hover_within_idx ^ ctx.hw_idx)
+            | (old.lang_idx ^ ctx.lang_idx)
+            | (old.motion_idx ^ ctx.motion_idx))
+            != 0
         || !plain_vis_eq(&el.vis, &old.vis)
     {
         return false;
     }
-    match (el.text.as_deref(), old.text()) {
-        (None, None) => {}
-        (Some(new_t), Some(old_t)) => match defer_patch::match_plain_text(
-            new_t,
-            old_t,
-            old.deferred_offscreen(),
-            content,
-            scale_bits,
-            foreground,
-        ) {
-            TextMatch::Equal => {}
-            TextMatch::DeferPatch if content == ContentCheck::KnownDifferDefer => {}
-            TextMatch::DeferPatch | TextMatch::Mismatch => return false,
+    match prechecked_text {
+        PrecheckedText::None => {}
+        PrecheckedText::Unchecked => match (el.text.as_deref(), old.text()) {
+            (None, None) => {}
+            (Some(new_t), Some(old_t)) => {
+                if defer_patch::match_plain_text(
+                    new_t,
+                    old_t,
+                    old.deferred_offscreen(),
+                    ContentCheck::Unchecked,
+                    ctx.scale_bits,
+                    ctx.foreground,
+                ) != TextMatch::Equal
+                {
+                    return false;
+                }
+            }
+            _ => return false,
         },
-        _ => return false,
+        PrecheckedText::Same(new_t, old_t) => {
+            if defer_patch::match_plain_text(
+                new_t,
+                old_t,
+                old.deferred_offscreen(),
+                ContentCheck::KnownEqual,
+                ctx.scale_bits,
+                ctx.foreground,
+            ) != TextMatch::Equal
+            {
+                return false;
+            }
+        }
+        PrecheckedText::Defer(new_t, old_t) => {
+            if defer_patch::match_plain_text(
+                new_t,
+                old_t,
+                old.deferred_offscreen(),
+                ContentCheck::KnownDifferDefer,
+                ctx.scale_bits,
+                ctx.foreground,
+            ) != TextMatch::DeferPatch
+            {
+                return false;
+            }
+        }
     }
     taffy.can_reuse(old.id.0, old.taffy) && {
         let old_style = taffy.style(old.taffy);
-        el.style.bits_eq(old_style) || el.style == *old_style
+        el.style.bits_eq(old_style) || cold::layout_style_eq_slow(&el.style, old_style)
     }
 }
 
@@ -368,37 +239,27 @@ struct MatchedPlainRoot {
     lang_idx: u8,
 }
 
-/// Whether `parent_node` meets the plain-reuse parent preconditions required before matching or
-/// coalescing plain keyed children under it.
-#[inline]
-#[doc(hidden)] pub fn is_plain_reuse_parent(parent_node: &Node) -> bool {
-    parent_node.id != NodeId(0)
-        && !parent_node.hidden()
-        && !parent_node.in_secure()
-        && !parent_node.is_secure()
-        && !parent_node.directed()
-        && parent_node.flow() == crate::el::Flow::Ltr
-        && parent_node.trace_namespace.is_none()
-        && parent_node.text().is_none()
-        && parent_node.hover_within_idx != types::NodeTables::OVERFLOW
-        && parent_node.lang_idx != types::NodeTables::OVERFLOW
-}
-
-/// Whether `parent_node` permits coalescing contiguous keyed plain siblings into one
-/// multi-sibling [`memo_reuse::ReusedSpan`] (non-growth, non-virtual-mount parents, plus 2D
-/// grids and horizontal virtual lists where `VirtualList::uses_growth_rows()` is false).
-#[inline]
-#[doc(hidden)] pub fn can_coalesce_keyed_parent(parent_node: &Node, taffy: &LayoutEngine) -> bool {
-    !parent_node.virtual_mount()
-        && parent_node.growth.is_none()
-        && (!parent_node.virtual_list() || {
-            let pst = taffy.style(parent_node.taffy);
-            pst.display() == Display::Grid
-                || matches!(
-                    pst.flex_direction(),
-                    FlexDirection::Row | FlexDirection::RowReverse
-                )
-        })
+#[inline(always)]
+fn cursor_matches_key(
+    old_nodes: &[Node],
+    oi: usize,
+    key: &[u8],
+    parent_id: NodeId,
+) -> Option<(usize, usize)> {
+    let r = old_nodes.get(oi)?;
+    if r.is_moved_stub()
+        || r.cold.get().is_some()
+        || r.has_inline_transition()
+        || !r
+            .key
+            .as_deref()
+            .is_some_and(|rk| short_bytes_eq(rk.as_bytes(), key))
+    {
+        return None;
+    }
+    let pi = r.parent()?;
+    let p = old_nodes.get(pi)?;
+    (!p.is_moved_stub() && p.text().is_none() && p.id == parent_id).then_some((oi, pi))
 }
 
 /// Validates that `el` at `at` matches `t.memo_ctx.old_nodes[old_cursor]` using a pointer-free
@@ -412,127 +273,75 @@ fn match_plain_root(
     is_virtual: bool,
     t: &mut FlattenTarget<'_, '_>,
 ) -> Option<MatchedPlainRoot> {
-    let parent_idx = at.parent?;
-    if at.parent_sx.is_some()
-        || !t.memo_ctx.committing
-        || (!is_virtual && el.cold.plain_instant_motion().is_none())
-        || el.cold.has_memo()
-        || t.memo_ctx.frozen_texts.is_some_and(|m| !m.is_empty())
-    {
+    if (!is_virtual && el.cold.plain_instant_motion().is_none()) || el.cold.has_memo() {
         return None;
     }
-    let old_limit = t.memo_ctx.old_present_len.min(t.memo_ctx.old_nodes.len());
-    if old_limit == 0 {
-        return None;
-    }
-    let parent_node = &t.nodes[parent_idx];
-    if !is_plain_reuse_parent(parent_node) {
-        return None;
-    }
+    let ctx = PlainParentCtx::from_place(at, t)?;
+    match_plain_root_with_ctx(el, at.index, is_virtual, &ctx, t)
+}
+
+#[inline]
+fn match_plain_root_with_ctx(
+    el: &El,
+    index: usize,
+    is_virtual: bool,
+    ctx: &PlainParentCtx,
+    t: &mut FlattenTarget<'_, '_>,
+) -> Option<MatchedPlainRoot> {
+    debug_assert!((is_virtual || el.cold.plain_instant_motion().is_some()) && !el.cold.has_memo());
+    let old_limit = ctx.old_limit;
     let key = el.key.as_bytes();
     let cursor_oi = t.memo_ctx.old_cursor;
-    let parent_id = parent_node.id;
-    let cursor_matches_key = |oi: usize, k: &[u8]| -> Option<(usize, usize)> {
-        let old_nodes = &t.memo_ctx.old_nodes[..old_limit];
-        let r = old_nodes.get(oi)?;
-        if r.is_moved_stub() || r.cold.get().is_some() || r.has_inline_transition()
-            || !r.key.as_deref().is_some_and(|rk| short_bytes_eq(rk.as_bytes(), k))
-        {
-            return None;
-        }
-        let pi = r.parent()?;
-        let p = old_nodes.get(pi)?;
-        (!p.is_moved_stub() && p.text().is_none() && p.id == parent_id).then_some((oi, pi))
-    };
     let (oi, old_parent_idx) = match key {
         Some(k) => {
-            let matched = if let Some(pair) = cursor_matches_key(cursor_oi, k) {
+            let matched = if let Some(pair) =
+                cursor_matches_key(&t.memo_ctx.old_nodes[..old_limit], cursor_oi, k, ctx.parent_id)
+            {
                 pair
             } else {
-                // Re-sync `oi` via `path_ids` + `old_node_index` with zero heap allocation using
-                // `t.path_buf` scratch so shifted/swapped keyed rows still hit `plain_reuse` and
-                // re-align `old_cursor` for all trailing siblings.
-                let prev_len = t.path_buf.len();
-                push_segment(t.path_buf, el.key.as_deref(), at.index);
-                let found = t
-                    .memo_ctx
-                    .path_ids
-                    .get(t.path_buf.as_str())
-                    .and_then(|id| t.memo_ctx.old_node_index.get(id).copied())
-                    .filter(|&idx| idx < old_limit);
-                t.path_buf.truncate(prev_len);
-                cursor_matches_key(found?, k)?
+                cold::resync_keyed_root_slow(
+                    el.key.as_deref(),
+                    k,
+                    index,
+                    old_limit,
+                    ctx.parent_id,
+                    t,
+                )?
             };
             #[cfg(debug_assertions)]
             {
                 let old_nodes = &t.memo_ctx.old_nodes[..old_limit];
                 debug_assert_eq!(old_nodes[matched.1].path.as_str(), t.path_buf.as_str());
-                debug_assert!(el.key.as_deref().is_some_and(|ks| keyed_path_matches(old_nodes[matched.0].path.as_str(), t.path_buf, ks)));
+                debug_assert!(el.key.as_deref().is_some_and(|ks| {
+                    cold::keyed_path_matches(old_nodes[matched.0].path.as_str(), t.path_buf, ks)
+                }));
             }
             matched
         }
-        None => {
-            let old_nodes = &t.memo_ctx.old_nodes[..old_limit];
-            let old_root = old_nodes.get(cursor_oi)?;
-            // `!old_root.cold.get().is_some()` also proves `old_root` was not a relocated portal
-            // root (every portal root populates `NodeRare::portal.meta`), so its path is strictly
-            // `node_path(old_parent.path, old_root.key, ordinal)`.
-            if old_root.is_moved_stub() || old_root.cold.get().is_some() || old_root.has_inline_transition() || old_root.key.is_some() {
-                return None;
-            }
-            // Reject reuse if the old parent was a text node (e.g. `line_widgets`), already moved,
-            // or a different parent `NodeId` (whose path bijection proves `old_parent.path == t.path_buf`).
-            let pi = old_root.parent()?;
-            let old_parent = old_nodes.get(pi)?;
-            if old_parent.is_moved_stub() || old_parent.text().is_some() || old_parent.id != parent_id {
-                return None;
-            }
-            debug_assert_eq!(old_parent.path.as_str(), t.path_buf.as_str());
-            let fast_first_unkeyed = at.index == 0 && cursor_oi == pi + 1 && !parent_node.virtual_list() && !parent_node.virtual_items();
-            if !fast_first_unkeyed && !unkeyed_path_matches(old_root.path.as_str(), t.path_buf, at.index) {
-                return None;
-            }
-            debug_assert!(unkeyed_path_matches(old_root.path.as_str(), t.path_buf, at.index));
-            (cursor_oi, pi)
-        }
+        None => cold::match_unkeyed_root_slow(
+            &t.memo_ctx.old_nodes[..old_limit],
+            cursor_oi,
+            t.path_buf.as_str(),
+            ctx.parent_id,
+            ctx.parent_is_virtual,
+            index,
+        )?,
     };
     let old_root = &t.memo_ctx.old_nodes[oi];
-    let mut root_flags = types::NodeFlags::default();
-    root_flags.set_in_row(at.in_row);
-    root_flags.set(
-        types::NodeFlags::INSTANT_CHANGES,
-        parent_node.instant_changes(),
-    );
-    root_flags.set(
-        types::NodeFlags::INSTANT_ENTRANCES,
-        parent_node.instant_entrances(),
-    );
-    root_flags.set(types::NodeFlags::INERT, parent_node.inert());
-    root_flags.set(types::NodeFlags::SELECTION_OFF, parent_node.selection_off());
-    root_flags.set(types::NodeFlags::IN_FLOW, true);
-    root_flags.set(
-        types::NodeFlags::FREEZE_WHILE_SELECTED,
-        parent_node.freeze_while_selected(),
-    );
-    let root_in_whole_rows = parent_node.in_whole_rows() || el.style.whole_rows_column();
+    let root_in_whole_rows = ctx.parent_in_whole_rows || el.style.whole_rows_column();
+    let mut root_flags = ctx.root_base_flags;
     root_flags.set(types::NodeFlags::IN_WHOLE_ROWS, root_in_whole_rows);
-    root_flags.set(types::NodeFlags::VIRTUAL_LIST, is_virtual);
-    let hw_idx = parent_node.hover_within_idx;
-    let lang_idx = parent_node.lang_idx;
+    if is_virtual {
+        root_flags.set(types::NodeFlags::VIRTUAL_LIST, true);
+    }
     if !plain_node_matches(
         el,
         old_root,
-        true,
-        is_virtual,
-        ContentCheck::Unchecked,
+        ctx,
         root_flags,
-        at.motion,
-        hw_idx,
-        lang_idx,
-        t.scale.to_bits(),
-        t.memo_ctx.foreground,
+        PrecheckedText::Unchecked,
+        true,
         t.taffy,
-        t.memo_ctx.tables,
     ) {
         return None;
     }
@@ -543,10 +352,11 @@ fn match_plain_root(
     // instead of O(cells). Keep unkeyed siblings uncoalesced so every unkeyed `ReusedSpan` root
     // stays individually visible at `span.new_start` to `apply/unkeyed.rs`.
     let can_coalesce_parent = key.is_some()
-        && at.in_row == RowLayout::Free
-        && can_coalesce_keyed_parent(parent_node, t.taffy);
+        && ctx.can_coalesce_keyed.unwrap_or_else(|| {
+            can_coalesce_keyed_parent(&t.nodes[ctx.parent_idx], t.taffy)
+        });
     Some(MatchedPlainRoot {
-        parent_idx,
+        parent_idx: ctx.parent_idx,
         oi,
         old_root_parent: Some(old_parent_idx),
         root_flags,
@@ -554,8 +364,8 @@ fn match_plain_root(
         is_virtual,
         root_in_whole_rows,
         can_coalesce_parent,
-        hw_idx,
-        lang_idx,
+        hw_idx: ctx.hw_idx,
+        lang_idx: ctx.lang_idx,
     })
 }
 
@@ -610,82 +420,134 @@ fn record_reused_span(
     PLAIN_SLOT_REUSE_HITS.with(|c| c.set(c.get().wrapping_add(1)));
 }
 
+#[inline(always)]
+fn child_slot_matches_identity(child: &El, old_child: &Node, oi: usize) -> bool {
+    child.children.is_empty()
+        && !old_child.is_moved_stub()
+        && old_child.parent() == Some(oi)
+        && old_child.cold.get().is_none()
+        && !old_child.has_inline_transition()
+        && opt_bytes_eq(old_child.key.as_deref().map(str::as_bytes), child.key.as_bytes())
+}
+
+#[inline(always)]
+fn precheck_child_text<'a>(
+    child: &'a El,
+    old_child: &'a Node,
+    old_root_taffy: SlotId,
+    lang_idx: u8,
+    taffy: &LayoutEngine,
+    allow_defer_patch: &mut Option<bool>,
+) -> Option<(PrecheckedText<'a>, bool)> {
+    match (child.text.as_deref(), old_child.text()) {
+        (None, None) => Some((PrecheckedText::None, false)),
+        (Some(nt), Some(ot)) => {
+            if nt.content_eq(ot) {
+                Some((PrecheckedText::Same(nt, ot), false))
+            } else if defer_patch::can_patch_child(
+                child,
+                old_child,
+                old_root_taffy,
+                lang_idx,
+                taffy,
+                allow_defer_patch,
+            ) {
+                Some((PrecheckedText::Defer(nt, ot), true))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 #[inline]
 fn match_plain_same_slot(
     el: &El,
-    at: Place,
+    index: usize,
+    ctx: &PlainParentCtx,
+    mut allow_defer_patch: Option<bool>,
     t: &mut FlattenTarget<'_, '_>,
 ) -> Option<(MatchedPlainRoot, u8)> {
     let child_len = el.children.len();
     if child_len > MAX_PLAIN_REUSE_CHILDREN || (child_len > 0 && el.text.is_some()) {
         return None;
     }
-    let old_limit = t.memo_ctx.old_present_len.min(t.memo_ctx.old_nodes.len());
-    let span_len = 1 + child_len;
-    let matched = match_plain_root(el, at, false, t)?;
+    let matched = match_plain_root_with_ctx(el, index, false, ctx, t)?;
     let oi = matched.oi;
-    let end = oi.checked_add(span_len)?;
-    if end > old_limit {
+    let end = oi.checked_add(1 + child_len)?;
+    if end > ctx.old_limit {
         return None;
     }
-    let old_nodes = &t.memo_ctx.old_nodes[..old_limit];
-    if end < old_limit && old_nodes[end].parent().is_some_and(|p| p >= oi) {
+    let old_nodes = &t.memo_ctx.old_nodes[..ctx.old_limit];
+    if end < ctx.old_limit && old_nodes[end].parent().is_some_and(|p| p >= oi) {
         return None;
     }
     let mut patch_mask: u8 = 0;
-    if child_len > 0 {
-        let parent_node = &t.nodes[matched.parent_idx];
+    if child_len == 1 {
+        let child = &el.children[0];
+        let old_child = &old_nodes[oi + 1];
+        if !child_slot_matches_identity(child, old_child, oi) {
+            return None;
+        }
+        let (prechecked, is_defer) = precheck_child_text(
+            child,
+            old_child,
+            old_nodes[oi].taffy,
+            ctx.lang_idx,
+            t.taffy,
+            &mut allow_defer_patch,
+        )?;
+        patch_mask = u8::from(is_defer);
+        let mut child_flags = ctx.child_base_flags;
+        child_flags.set(
+            types::NodeFlags::IN_WHOLE_ROWS,
+            matched.root_in_whole_rows || child.style.whole_rows_column(),
+        );
+        if !plain_node_matches(child, old_child, ctx, child_flags, prechecked, false, t.taffy) {
+            return None;
+        }
+        debug_assert_eq!(
+            old_child.path.as_str(),
+            node_path(old_nodes[oi].path.as_str(), child.key.as_deref(), 0).as_str()
+        );
+    } else if child_len > 1 {
+        let mut prechecked = [PrecheckedText::None; MAX_PLAIN_REUSE_CHILDREN];
         // Fast pre-check over child identity and text content so 1-dirty-leaf rows (e.g. steady
         // child 0 + mutated child 1) bail before comparing styles on unchanged earlier children.
         for (k, child) in el.children.iter().enumerate() {
             let old_child = &old_nodes[oi + 1 + k];
-            if !child.children.is_empty()
-                || old_child.parent() != Some(oi)
-                || old_child.cold.get().is_some() || old_child.has_inline_transition()
-                || !opt_bytes_eq(old_child.key.as_deref().map(str::as_bytes), child.key.as_bytes())
-            {
+            if !child_slot_matches_identity(child, old_child, oi) {
                 return None;
             }
-            if let (Some(nt), Some(ot)) = (child.text.as_deref(), old_child.text())
-                && !nt.content_eq(ot)
-            {
-                if !defer_patch::can_patch_child(
-                    child, old_child, old_nodes[oi].taffy, matched.lang_idx, t.taffy,
-                    patch_mask != 0,
-                ) {
-                    return None;
-                }
+            let (text_state, is_defer) = precheck_child_text(
+                child,
+                old_child,
+                old_nodes[oi].taffy,
+                ctx.lang_idx,
+                t.taffy,
+                &mut allow_defer_patch,
+            )?;
+            prechecked[k] = text_state;
+            if is_defer {
                 patch_mask |= 1u8 << k;
             }
         }
-        let child_in_row = match at.in_row {
-            RowLayout::Free if parent_node.growth.is_some() => RowLayout::Snaps,
-            r => r,
-        };
-        let mut child_flags = matched.root_flags;
-        child_flags.set_in_row(child_in_row);
-        let (scale_bits, fg) = (t.scale.to_bits(), t.memo_ctx.foreground);
+        let mut child_flags = ctx.child_base_flags;
         for (k, child) in el.children.iter().enumerate() {
             child_flags.set(
                 types::NodeFlags::IN_WHOLE_ROWS,
                 matched.root_in_whole_rows || child.style.whole_rows_column(),
             );
             let old_child = &old_nodes[oi + 1 + k];
-            let content = if (patch_mask & (1u8 << k)) != 0 { ContentCheck::KnownDifferDefer } else { ContentCheck::KnownEqual };
             if !plain_node_matches(
                 child,
                 old_child,
-                false,
-                false,
-                content,
+                ctx,
                 child_flags,
-                at.motion,
-                matched.hw_idx,
-                matched.lang_idx,
-                scale_bits,
-                fg,
+                prechecked[k],
+                false,
                 t.taffy,
-                t.memo_ctx.tables,
             ) {
                 return None;
             }
@@ -743,21 +605,91 @@ fn move_plain_same_slot(
 /// text content on `DEFERRED_OFFSCREEN` children is also reused by patching the moved
 /// [`types::NodeText`] in place.
 #[inline]
+fn commit_plain_same_slot(
+    matched: MatchedPlainRoot,
+    span_len: usize,
+    patch_mask: u8,
+    ctx: &PlainParentCtx,
+    t: &mut FlattenTarget<'_, '_>,
+    take_spec: impl FnMut(usize) -> Option<crate::cold::SharedBox<TextSpec>>,
+) -> (SlotId, bool) {
+    let old_start = matched.oi;
+    let (new_start, root_taffy) = move_plain_same_slot(matched, span_len, t);
+    if patch_mask != 0 {
+        defer_patch::apply_patch_mask(
+            t.nodes, t.memo_ctx.old_nodes, t.taffy, old_start, new_start, patch_mask,
+            ctx.scale_bits, ctx.foreground, take_spec,
+        );
+    }
+    (root_taffy, false)
+}
+
+#[inline]
+fn standalone_plain_ctx(el: &El, at: Place, t: &FlattenTarget<'_, '_>) -> Option<PlainParentCtx> {
+    if el.children.len() > MAX_PLAIN_REUSE_CHILDREN
+        || (!el.children.is_empty() && el.text.is_some())
+        || el.cold.plain_instant_motion().is_none()
+        || el.cold.has_memo()
+    {
+        return None;
+    }
+    PlainParentCtx::from_place(at, t)
+}
+
+#[inline]
+pub(super) fn try_reuse_plain_same_slot_with_ctx(
+    el: &El,
+    index: usize,
+    ctx: &PlainParentCtx,
+    allow_defer_patch: bool,
+    t: &mut FlattenTarget<'_, '_>,
+) -> Option<(SlotId, bool)> {
+    let (matched, patch_mask) = match_plain_same_slot(el, index, ctx, Some(allow_defer_patch), t)?;
+    Some(commit_plain_same_slot(
+        matched,
+        1 + el.children.len(),
+        patch_mask,
+        ctx,
+        t,
+        |k| el.children[k].text.clone(),
+    ))
+}
+
+#[inline]
+pub(super) fn try_reuse_plain_same_slot_owned_with_ctx(
+    el: &mut El,
+    index: usize,
+    ctx: &PlainParentCtx,
+    allow_defer_patch: bool,
+    t: &mut FlattenTarget<'_, '_>,
+) -> Option<(SlotId, bool)> {
+    let (matched, patch_mask) = match_plain_same_slot(el, index, ctx, Some(allow_defer_patch), t)?;
+    Some(commit_plain_same_slot(
+        matched,
+        1 + el.children.len(),
+        patch_mask,
+        ctx,
+        t,
+        |k| el.children[k].text.take(),
+    ))
+}
+
+#[inline]
 #[doc(hidden)] pub fn try_reuse_plain_same_slot(
     el: &El,
     at: Place,
     t: &mut FlattenTarget<'_, '_>,
 ) -> Option<(SlotId, bool)> {
-    let (matched, patch_mask) = match_plain_same_slot(el, at, t)?;
-    let old_start = matched.oi;
-    let (new_start, root_taffy) = move_plain_same_slot(matched, 1 + el.children.len(), t);
-    if patch_mask != 0 {
-        defer_patch::apply_patch_mask(
-            t.nodes, t.memo_ctx.old_nodes, t.taffy, old_start, new_start, patch_mask,
-            t.scale.to_bits(), t.memo_ctx.foreground, |k| el.children[k].text.clone(),
-        );
-    }
-    Some((root_taffy, false))
+    let ctx = standalone_plain_ctx(el, at, t)?;
+    let (matched, patch_mask) = match_plain_same_slot(el, at.index, &ctx, None, t)?;
+    Some(commit_plain_same_slot(
+        matched,
+        1 + el.children.len(),
+        patch_mask,
+        &ctx,
+        t,
+        |k| el.children[k].text.clone(),
+    ))
 }
 
 /// Owned counterpart of [`try_reuse_plain_same_slot`] that moves [`crate::cold::SharedBox<TextSpec>`]
@@ -769,16 +701,16 @@ pub(super) fn try_reuse_plain_same_slot_owned(
     at: Place,
     t: &mut FlattenTarget<'_, '_>,
 ) -> Option<(SlotId, bool)> {
-    let (matched, patch_mask) = match_plain_same_slot(el, at, t)?;
-    let old_start = matched.oi;
-    let (new_start, root_taffy) = move_plain_same_slot(matched, 1 + el.children.len(), t);
-    if patch_mask != 0 {
-        defer_patch::apply_patch_mask(
-            t.nodes, t.memo_ctx.old_nodes, t.taffy, old_start, new_start, patch_mask,
-            t.scale.to_bits(), t.memo_ctx.foreground, |k| el.children[k].text.take(),
-        );
-    }
-    Some((root_taffy, false))
+    let ctx = standalone_plain_ctx(el, at, t)?;
+    let (matched, patch_mask) = match_plain_same_slot(el, at.index, &ctx, None, t)?;
+    Some(commit_plain_same_slot(
+        matched,
+        1 + el.children.len(),
+        patch_mask,
+        &ctx,
+        t,
+        |k| el.children[k].text.take(),
+    ))
 }
 
 #[cfg(test)]
@@ -888,5 +820,429 @@ mod tests {
         let cold_b = cold_a.clone();
         assert!(!cold_a.bits_eq(&cold_b));
         assert!(cold_a.bits_eq(&cold_b) || cold_a == cold_b);
+    }
+
+    #[test]
+    fn flatten_none_text_dir_matches_step_text_dir() {
+        use crate::el::{Flow, TextDir, TextDirEvent, step_text_dir};
+        let all = [
+            TextDir::Auto,
+            TextDir::Fixed(Flow::Ltr),
+            TextDir::Fixed(Flow::Rtl),
+            TextDir::Plaintext(None),
+            TextDir::Plaintext(Some(Flow::Ltr)),
+            TextDir::Plaintext(Some(Flow::Rtl)),
+            TextDir::ByteOrder,
+        ];
+        for dir in all {
+            assert_eq!(
+                defer_patch::flatten_none_text_dir(dir),
+                step_text_dir(dir, TextDirEvent::Flatten(None)),
+                "dir={dir:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn match_plain_text_display_projection_style_ref_reveal_and_tail_fields() {
+        use crate::el::{Align, Flow, RevealUnit, TextDir};
+        use crate::tok::TextStyle;
+        use crate::{Color, TextCase};
+
+        let scale_bits = 1.0f32.to_bits();
+        let make_old = || {
+            let mut s = TextSpec::new(TextStr::from_static("hello"));
+            s.set_shape(Some((scale_bits, 7)));
+            s
+        };
+        let old = make_old();
+        let base = TextSpec::new(TextStr::from_static("hello"));
+        let check = |new_t: &TextSpec, old_t: &TextSpec, fg: Option<Color>| {
+            defer_patch::match_plain_text(new_t, old_t, false, ContentCheck::KnownEqual, scale_bits, fg)
+        };
+        assert_eq!(check(&base, &old, None), TextMatch::Equal);
+
+        // `has_display_projection` via inline `TextFlags::case` and via `TextCold::case_ranges`.
+        let mut upper = base.clone();
+        upper.set_case(Some(TextCase::Uppercase));
+        assert_eq!(check(&upper, &old, None), TextMatch::Mismatch);
+        let mut upper_old = make_old();
+        upper_old.set_case(Some(TextCase::Uppercase));
+        assert_eq!(check(&base, &upper_old, None), TextMatch::Mismatch);
+        let mut cold_proj = base.clone();
+        cold_proj.cold.case_ranges.push((0, 2, TextCase::Uppercase));
+        assert_eq!(check(&cold_proj, &old, None), TextMatch::Mismatch);
+
+        // `INPUT_PLAIN_CONTENT` rejects plain text match.
+        let mut input_plain = base.clone();
+        input_plain.set_input_plain_content(true);
+        assert_eq!(check(&input_plain, &old, None), TextMatch::Mismatch);
+        let mut input_plain_old = make_old();
+        input_plain_old.set_input_plain_content(true);
+        assert_eq!(check(&base, &input_plain_old, None), TextMatch::Mismatch);
+
+        // `style_ref` mismatch hits `style_matches_ref_slow` and fails closed.
+        let mut styled_new = base.clone();
+        styled_new.set_style(TextStyle::new(15.0, 600.0));
+        assert_eq!(check(&styled_new, &old, None), TextMatch::Mismatch);
+
+        // `reveal` fast path (`-1.0`) and cold fallback (`-2.0`, `±0.0`, positive, `NaN`).
+        for (nr, or, expect) in [
+            (-2.0f32, -2.0f32, TextMatch::Equal),
+            (-2.0, -1.0, TextMatch::Mismatch),
+            (-0.0, -0.0, TextMatch::Mismatch),
+            (0.0, 0.0, TextMatch::Mismatch),
+            (0.25, 0.25, TextMatch::Mismatch),
+            (f32::NAN, f32::NAN, TextMatch::Equal),
+        ] {
+            let mut n = base.clone();
+            let mut o = make_old();
+            n.reveal = nr;
+            o.reveal = or;
+            assert_eq!(check(&n, &o, None), expect, "nr={nr:?} or={or:?}");
+        }
+
+        // Direction flattening (`Fixed` -> `Auto`, `Plaintext(Some(_))` -> `Plaintext(None)`).
+        let mut fixed_rtl = base.clone();
+        fixed_rtl.set_dir(TextDir::Fixed(Flow::Rtl));
+        assert_eq!(check(&fixed_rtl, &old, None), TextMatch::Equal);
+        let mut pt_new = base.clone();
+        pt_new.set_dir(TextDir::Plaintext(Some(Flow::Rtl)));
+        assert_eq!(check(&pt_new, &old, None), TextMatch::Mismatch);
+        let mut pt_old = make_old();
+        pt_old.set_dir(TextDir::Plaintext(None));
+        assert_eq!(check(&pt_new, &pt_old, None), TextMatch::Equal);
+
+        // Inherited foreground applies only when not inked.
+        let fg = Color::BLACK;
+        assert_eq!(check(&base, &old, Some(fg)), TextMatch::Mismatch);
+        let mut old_fg = make_old();
+        old_fg.color = fg;
+        assert_eq!(check(&base, &old_fg, Some(fg)), TextMatch::Equal);
+
+        // Every branchless tail field rejects mismatches (and `redacted`/`selectable` reject `true`).
+        let mutations: [fn(&mut TextSpec); 11] = [
+            |t| t.max_lines = 2,
+            |t| t.redacted = true,
+            |t| t.selectable = true,
+            |t| t.align = Align::Center,
+            |t| t.wrap = true,
+            |t| t.truncate = true,
+            |t| t.truncate_fade = true,
+            |t| t.justify = true,
+            |t| t.exact_lines = true,
+            |t| t.by_line = true,
+            |t| t.reveal_unit = RevealUnit::Grapheme,
+        ];
+        for mutate in mutations {
+            let mut n = base.clone();
+            mutate(&mut n);
+            assert_eq!(check(&n, &old, None), TextMatch::Mismatch);
+        }
+        let mut both_redacted_n = base.clone();
+        let mut both_redacted_o = make_old();
+        both_redacted_n.redacted = true;
+        both_redacted_o.redacted = true;
+        assert_eq!(check(&both_redacted_n, &both_redacted_o, None), TextMatch::Mismatch);
+    }
+
+    fn flatten_frame(
+        tree: super::El,
+        taffy: &mut super::LayoutEngine,
+        tables: &mut super::types::NodeTables,
+        path_ids: &mut super::HashMap<super::types::NodePath, super::NodeId>,
+        next_id: &mut u64,
+    ) -> Vec<super::Node> {
+        taffy.begin_commit();
+        let mut nodes = Vec::new();
+        let mut path_buf = String::new();
+        let mut old_nodes = Vec::new();
+        let old_index = super::NodeIndex::default();
+        let committed = super::HashMap::default();
+        let mut memo_ctx = super::memo_reuse::MemoFlattenCtx {
+            old_nodes: &mut old_nodes,
+            old_present_len: 0,
+            old_node_index: &old_index,
+            old_cursor: 0,
+            committing: true,
+            committed: &committed,
+            committed_lists: &committed,
+            committed_siblings: None,
+            parked: None,
+            retained: None,
+            pending: Vec::new(),
+            reused: Vec::new(),
+            path_ids,
+            next_id,
+            tables,
+            prev_overrides: None,
+            hidden_boxes: &[],
+            foreground: None,
+            live_clock: None,
+            lands: false,
+            missed_virtual_memo: false,
+            frozen_texts: None,
+            frozen_applied: 0,
+        };
+        let mut target = super::FlattenTarget {
+            path_buf: &mut path_buf,
+            taffy,
+            nodes: &mut nodes,
+            scale: 1.0,
+            memo_ctx: &mut memo_ctx,
+        };
+        let _ = super::super::flatten_with_buf(tree, super::Place::root(), &mut target);
+        taffy.finish_flatten();
+        taffy.compact_if_sparse(|idx, slot| {
+            nodes[idx as usize].taffy = slot;
+        });
+        nodes
+    }
+
+    fn clone_parent_shell(src: &super::Node) -> super::Node {
+        super::Node {
+            id: src.id,
+            path: src.path.clone(),
+            key: src.key.clone(),
+            handlers: src.handlers.clone(),
+            cold: super::types::NodeColdSlot::default(),
+            vis: src.vis.clone(),
+            taffy: src.taffy,
+            epoch: src.epoch,
+            flags: src.flags,
+            parent_idx: src.parent_idx,
+            role_tag: src.role_tag,
+            vis_flags: src.vis_flags,
+            hover_within_idx: src.hover_within_idx,
+            motion_idx: src.motion_idx,
+            geom_flags: src.geom_flags,
+            layout_flags: src.layout_flags,
+            lang_idx: src.lang_idx,
+        }
+    }
+
+    #[test]
+    fn plain_parent_ctx_reflects_parent_state_and_motion_lookup() {
+        use super::{
+            FlattenTarget, HashMap, LayoutEngine, NodeId, NodeIndex, Place, PlainParentCtx,
+            RowLayout, SlotId, Spring, memo_reuse, types,
+        };
+        use crate::GrowthSpec;
+        use crate::el::{col, el};
+
+        let mut taffy = LayoutEngine::with_capacity(16);
+        let mut tables = types::NodeTables::default();
+        let mut path_ids = HashMap::default();
+        let mut next_id = 1u64;
+        let tree = col().key("root").child(el().key("a"));
+        let mut old_nodes = flatten_frame(tree, &mut taffy, &mut tables, &mut path_ids, &mut next_id);
+        let mut nodes = vec![clone_parent_shell(&old_nodes[0])];
+        let mut path_buf = old_nodes[0].path.as_str().to_owned();
+        let old_index = NodeIndex::default();
+        let committed = HashMap::default();
+        let old_len = old_nodes.len();
+        taffy.begin_commit();
+
+        let custom = Spring::new(0.45, 0.1);
+        let (custom_idx, _) = tables.intern_motion(custom);
+        let uninterned = Spring::new(0.46, 0.1);
+
+        let mut memo_ctx = memo_reuse::MemoFlattenCtx {
+            old_nodes: &mut old_nodes,
+            old_present_len: old_len,
+            old_node_index: &old_index,
+            old_cursor: 1,
+            committing: true,
+            committed: &committed,
+            committed_lists: &committed,
+            committed_siblings: None,
+            parked: None,
+            retained: None,
+            pending: Vec::new(),
+            reused: Vec::new(),
+            path_ids: &mut path_ids,
+            next_id: &mut next_id,
+            tables: &mut tables,
+            prev_overrides: None,
+            hidden_boxes: &[],
+            foreground: None,
+            live_clock: None,
+            lands: false,
+            missed_virtual_memo: false,
+            frozen_texts: None,
+            frozen_applied: 0,
+        };
+        let mut target = FlattenTarget {
+            path_buf: &mut path_buf,
+            taffy: &mut taffy,
+            nodes: &mut nodes,
+            scale: 1.0,
+            memo_ctx: &mut memo_ctx,
+        };
+
+        let ctx = PlainParentCtx::new(0, custom, RowLayout::Free, &target).expect("valid parent");
+        assert_eq!(ctx.motion_idx, custom_idx);
+        assert_eq!(ctx.can_coalesce_keyed, Some(true));
+        assert_eq!(ctx.child_base_flags.in_row(), RowLayout::Free);
+
+        assert!(PlainParentCtx::new(0, uninterned, RowLayout::Free, &target).is_none());
+        assert!(
+            PlainParentCtx::new(0, Spring { duration: f32::NAN, bounce: 0.0 }, RowLayout::Free, &target)
+                .is_none()
+        );
+
+        // Growth turns `Free` child row layout into `Snaps` and disables coalescing.
+        target.nodes[0].cold_mut().growth = Some(Box::new(GrowthSpec::default()));
+        let growth_ctx =
+            PlainParentCtx::new(0, custom, RowLayout::Free, &target).expect("growth parent");
+        assert_eq!(growth_ctx.child_base_flags.in_row(), RowLayout::Snaps);
+        assert_eq!(growth_ctx.can_coalesce_keyed, Some(false));
+        target.nodes[0].cold_mut().growth = None;
+
+        // `INERT`, `INSTANT_CHANGES`, and `IN_WHOLE_ROWS` propagate into hoisted flags.
+        target.nodes[0].flags.set(types::NodeFlags::INERT, true);
+        target.nodes[0].flags.set(types::NodeFlags::INSTANT_CHANGES, true);
+        target.nodes[0].flags.set(types::NodeFlags::IN_WHOLE_ROWS, true);
+        let flagged = PlainParentCtx::new(0, custom, RowLayout::Free, &target).expect("flagged");
+        assert!(flagged.root_base_flags.has(types::NodeFlags::INERT));
+        assert!(flagged.root_base_flags.has(types::NodeFlags::INSTANT_CHANGES));
+        assert!(flagged.parent_in_whole_rows);
+
+        // Standalone `from_place` defers `can_coalesce_keyed` (no `taffy.style` read on `SlotId`).
+        let saved_taffy = target.nodes[0].taffy;
+        target.nodes[0].flags.set(types::NodeFlags::VIRTUAL_LIST, true);
+        target.nodes[0].taffy = SlotId(999);
+        let place = Place::child(0, 0, custom, RowLayout::Free, false);
+        let lazy = PlainParentCtx::from_place(place, &target).expect("lazy virtual parent");
+        assert_eq!(lazy.can_coalesce_keyed, None);
+        assert!(lazy.parent_is_virtual);
+        target.nodes[0].flags.set(types::NodeFlags::VIRTUAL_LIST, false);
+        target.nodes[0].taffy = saved_taffy;
+
+        // Precondition rejections: `committing`, `old_present_len`, `HIDDEN`, `OVERFLOW`, `NodeId(0)`.
+        target.memo_ctx.committing = false;
+        assert!(PlainParentCtx::new(0, custom, RowLayout::Free, &target).is_none());
+        target.memo_ctx.committing = true;
+        target.memo_ctx.old_present_len = 0;
+        assert!(PlainParentCtx::new(0, custom, RowLayout::Free, &target).is_none());
+        target.memo_ctx.old_present_len = old_len;
+        target.nodes[0].flags.set(types::NodeFlags::HIDDEN, true);
+        assert!(PlainParentCtx::new(0, custom, RowLayout::Free, &target).is_none());
+        target.nodes[0].flags.set(types::NodeFlags::HIDDEN, false);
+        target.nodes[0].hover_within_idx = types::NodeTables::OVERFLOW;
+        assert!(PlainParentCtx::new(0, custom, RowLayout::Free, &target).is_none());
+        target.nodes[0].hover_within_idx = types::NodeTables::NO_HOVER_WITHIN;
+        target.nodes[0].id = NodeId(0);
+        assert!(PlainParentCtx::new(0, custom, RowLayout::Free, &target).is_none());
+    }
+
+    #[test]
+    fn match_plain_same_slot_single_and_multi_child_prechecked_text() {
+        use super::{
+            FlattenTarget, HashMap, LayoutEngine, Node, NodeIndex, PlainParentCtx, RowLayout,
+            match_plain_same_slot, memo_reuse, types,
+        };
+        use crate::el::{col, el, text};
+
+        let scale_bits = 1.0f32.to_bits();
+        let mut taffy = LayoutEngine::with_capacity(32);
+        let mut tables = types::NodeTables::default();
+        let mut path_ids = HashMap::default();
+        let mut next_id = 1u64;
+        let tree = col()
+            .key("root")
+            .child(col().key("one_txt").child(text("alpha").key("t")))
+            .child(col().key("one_box").child(el().key("b")))
+            .child(
+                col()
+                    .key("two_txt")
+                    .child(text("keep").key("a"))
+                    .child(text("old").key("b")),
+            );
+        let mut old_nodes =
+            flatten_frame(tree, &mut taffy, &mut tables, &mut path_ids, &mut next_id);
+        // Indices: 0=root, 1=one_txt, 2=t, 3=one_box, 4=b, 5=two_txt, 6=a, 7=b.
+        for &idx in &[2usize, 6, 7] {
+            old_nodes[idx]
+                .cold
+                .text_mut()
+                .unwrap()
+                .spec
+                .defer_shape_at_scale(scale_bits);
+            old_nodes[idx].set_deferred_offscreen(true);
+        }
+        let mut nodes = vec![clone_parent_shell(&old_nodes[0])];
+        let mut path_buf = old_nodes[0].path.as_str().to_owned();
+        let old_index = NodeIndex::default();
+        let committed = HashMap::default();
+        let old_len = old_nodes.len();
+        taffy.begin_commit();
+
+        let mut memo_ctx = memo_reuse::MemoFlattenCtx {
+            old_nodes: &mut old_nodes,
+            old_present_len: old_len,
+            old_node_index: &old_index,
+            old_cursor: 1,
+            committing: true,
+            committed: &committed,
+            committed_lists: &committed,
+            committed_siblings: None,
+            parked: None,
+            retained: None,
+            pending: Vec::new(),
+            reused: Vec::new(),
+            path_ids: &mut path_ids,
+            next_id: &mut next_id,
+            tables: &mut tables,
+            prev_overrides: None,
+            hidden_boxes: &[],
+            foreground: None,
+            live_clock: None,
+            lands: false,
+            missed_virtual_memo: false,
+            frozen_texts: None,
+            frozen_applied: 0,
+        };
+        let mut target = FlattenTarget {
+            path_buf: &mut path_buf,
+            taffy: &mut taffy,
+            nodes: &mut nodes,
+            scale: 1.0,
+            memo_ctx: &mut memo_ctx,
+        };
+        let ctx = PlainParentCtx::new(0, crate::tok::motion::DEFAULT, RowLayout::Free, &target)
+            .expect("valid root ctx");
+
+        // `child_len == 1`: `PrecheckedText::Same`.
+        let one_same = col().key("one_txt").child(text("alpha").key("t"));
+        assert_eq!(match_plain_same_slot(&one_same, 0, &ctx, Some(false), &mut target).map(|r| r.1), Some(0));
+
+        // `child_len == 1`: `PrecheckedText::Defer` gated by `allow_defer_patch`.
+        let one_diff = col().key("one_txt").child(text("beta").key("t"));
+        assert!(match_plain_same_slot(&one_diff, 0, &ctx, Some(false), &mut target).is_none());
+        assert_eq!(match_plain_same_slot(&one_diff, 0, &ctx, Some(true), &mut target).map(|r| r.1), Some(1));
+
+        // `child_len == 1`: text-vs-non-text mismatch rejects.
+        let one_wrong = col().key("one_txt").child(el().key("t"));
+        assert!(match_plain_same_slot(&one_wrong, 0, &ctx, Some(true), &mut target).is_none());
+
+        // `child_len == 1`: moved child stub rejects.
+        let moved = Node::take_moved_inner(&mut target.memo_ctx.old_nodes[2], false);
+        assert!(match_plain_same_slot(&one_same, 0, &ctx, Some(true), &mut target).is_none());
+        target.memo_ctx.old_nodes[2] = moved;
+
+        // `child_len == 1`: `PrecheckedText::None`.
+        target.memo_ctx.old_cursor = 3;
+        let one_box = col().key("one_box").child(el().key("b"));
+        assert_eq!(match_plain_same_slot(&one_box, 1, &ctx, Some(false), &mut target).map(|r| r.1), Some(0));
+
+        // `child_len == 2`: `PrecheckedText::Same` + `PrecheckedText::Defer` sets bit 1.
+        target.memo_ctx.old_cursor = 5;
+        let two_diff = col()
+            .key("two_txt")
+            .child(text("keep").key("a"))
+            .child(text("new").key("b"));
+        assert!(match_plain_same_slot(&two_diff, 2, &ctx, Some(false), &mut target).is_none());
+        assert_eq!(match_plain_same_slot(&two_diff, 2, &ctx, Some(true), &mut target).map(|r| r.1), Some(0b10));
     }
 }

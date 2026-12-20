@@ -417,7 +417,34 @@ pub(super) enum TextMatch {
     Mismatch,
 }
 
-#[inline]
+/// Inline fast path matching `crate::el::step_text_dir(dir, TextDirEvent::Flatten(None))`,
+/// avoiding a cross-crate call into `rune-el` on every plain text match and deferred patch while
+/// keeping this change strictly inside `crates/rune-runtime`.
+#[inline(always)]
+pub(super) const fn flatten_none_text_dir(dir: crate::el::TextDir) -> crate::el::TextDir {
+    match dir {
+        crate::el::TextDir::ByteOrder => crate::el::TextDir::ByteOrder,
+        crate::el::TextDir::Plaintext(_) => crate::el::TextDir::Plaintext(None),
+        crate::el::TextDir::Auto | crate::el::TextDir::Fixed(_) => crate::el::TextDir::Auto,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn style_matches_ref_slow(old_t: &TextSpec, new_t: &TextSpec) -> bool {
+    old_t.style_ref.matches_ref(&new_t.style)
+}
+
+#[cold]
+#[inline(never)]
+fn reveal_negative_bits_eq_slow(new_reveal: f32, old_reveal: f32) -> bool {
+    if new_reveal >= 0.0 || old_reveal >= 0.0 {
+        return false;
+    }
+    new_reveal.to_bits() == old_reveal.to_bits()
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn plain_text_style_eq(
     new_t: &TextSpec,
     old_t: &TextSpec,
@@ -425,6 +452,7 @@ fn plain_text_style_eq(
     scale_bits: u32,
     foreground: Option<Color>,
 ) -> bool {
+    const NO_REVEAL_BITS: u32 = (-1.0f32).to_bits();
     let TextSpec {
         content: _,
         spans,
@@ -447,52 +475,59 @@ fn plain_text_style_eq(
         by_line,
         reveal_unit,
     } = new_t;
+    // Both `cold` slots are already verified empty here, so checking `TextFlags::case` directly
+    // skips the duplicate `cold.get()` reads inside `TextSpec::has_display_projection`.
     if cold.get().is_some()
         || old_t.cold.get().is_some()
         || !spans.is_empty()
         || !old_t.spans.is_empty()
-        || *redacted
-        || old_t.redacted
-        || *selectable
-        || old_t.selectable
-        || *reveal >= 0.0
-        || old_t.reveal >= 0.0
-        || new_t.has_display_projection()
-        || old_t.has_display_projection()
-        || new_t.is_input_plain_content()
-        || old_t.is_input_plain_content()
+        || flags.case().is_some()
+        || old_t.flags.case().is_some()
+        || flags.has(crate::el::TextFlags::INPUT_PLAIN_CONTENT)
+        || old_t.flags.has(crate::el::TextFlags::INPUT_PLAIN_CONTENT)
         || old_t.shape_scale != scale_bits
     {
         return false;
     }
-    let expected_dir =
-        crate::el::step_text_dir(new_t.dir(), crate::el::TextDirEvent::Flatten(None));
+    let tail_diff = (*max_lines ^ old_t.max_lines)
+        | u32::from(
+            u8::from(*redacted)
+                | u8::from(old_t.redacted)
+                | u8::from(*selectable)
+                | u8::from(old_t.selectable)
+                | (*align as u8 ^ old_t.align as u8)
+                | (u8::from(*wrap) ^ u8::from(old_t.wrap))
+                | (u8::from(*truncate) ^ u8::from(old_t.truncate))
+                | (u8::from(*truncate_fade) ^ u8::from(old_t.truncate_fade))
+                | (u8::from(*justify) ^ u8::from(old_t.justify))
+                | (u8::from(*exact_lines) ^ u8::from(old_t.exact_lines))
+                | (u8::from(*by_line) ^ u8::from(old_t.by_line))
+                | (*reveal_unit as u8 ^ old_t.reveal_unit as u8),
+        );
+    if tail_diff != 0 {
+        return false;
+    }
+    let reveal_diff =
+        (reveal.to_bits() ^ NO_REVEAL_BITS) | (old_t.reveal.to_bits() ^ NO_REVEAL_BITS);
+    if reveal_diff != 0 && !reveal_negative_bits_eq_slow(*reveal, old_t.reveal) {
+        return false;
+    }
     let mut expected_flags = *flags;
     // Offscreen deferred text leaves may omit `SHAPE_KEYED` while preserving
     // `shape_scale == scale_bits`; active/visible leaves always require `SHAPE_KEYED == true`.
     let expect_keyed = !old_deferred || old_t.flags.has(crate::el::TextFlags::SHAPE_KEYED);
     expected_flags.set(crate::el::TextFlags::SHAPE_KEYED, expect_keyed);
-    expected_flags.set_dir(expected_dir);
+    expected_flags.set_dir(flatten_none_text_dir(flags.dir()));
     let expected_color = match foreground {
-        Some(fg) if !new_t.inked() => fg,
+        Some(fg) if !flags.has(crate::el::TextFlags::INKED) => fg,
         _ => *color,
     };
     expected_flags == old_t.flags
         && super::color_bits_eq(old_t.color, expected_color)
-        && (TextSpec::style_ptr_eq(new_t, old_t) || old_t.style_ref.matches_ref(&new_t.style))
-        && *max_lines == old_t.max_lines
-        && reveal.to_bits() == old_t.reveal.to_bits()
-        && *align == old_t.align
-        && *wrap == old_t.wrap
-        && *truncate == old_t.truncate
-        && *truncate_fade == old_t.truncate_fade
-        && *justify == old_t.justify
-        && *exact_lines == old_t.exact_lines
-        && *by_line == old_t.by_line
-        && *reveal_unit == old_t.reveal_unit
+        && (TextSpec::style_ptr_eq(new_t, old_t) || style_matches_ref_slow(old_t, new_t))
 }
 
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn match_plain_text(
     new_t: &TextSpec,
     old_t: &TextSpec,
@@ -544,8 +579,11 @@ pub(super) fn can_patch_child(
     old_root_taffy: SlotId,
     lang_idx: u8,
     taffy: &LayoutEngine,
-    already_allowed: bool,
+    allow_defer_patch: &mut Option<bool>,
 ) -> bool {
+    if matches!(*allow_defer_patch, Some(false)) {
+        return false;
+    }
     old_child.deferred_offscreen()
         && old_child.id != NodeId(0)
         && old_child.text_layout().is_none()
@@ -554,7 +592,7 @@ pub(super) fn can_patch_child(
         && lang_idx == types::NodeTables::NO_LANG
         && !taffy.has_cached_layout(old_child.taffy)
         && !taffy.has_cached_layout(old_root_taffy)
-        && (already_allowed || is_allowed())
+        && *allow_defer_patch.get_or_insert_with(is_allowed)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -585,7 +623,7 @@ fn apply_deferred_text_patch(
     scale_bits: u32,
     foreground: Option<Color>,
 ) {
-    let dir = crate::el::step_text_dir(spec.dir(), crate::el::TextDirEvent::Flatten(None));
+    let dir = flatten_none_text_dir(spec.dir());
     if spec.dir() != dir {
         spec.set_dir(dir);
     }

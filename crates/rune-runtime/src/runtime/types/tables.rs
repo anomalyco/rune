@@ -113,6 +113,34 @@ impl NodeTables {
         (Self::OVERFLOW, Some(spring))
     }
 
+    /// Returns the non-overflow table index for `spring` if it is a built-in sentinel or already
+    /// interned in `self.springs`.
+    ///
+    /// Returns `None` when either component is `NaN` (matching `Spring`'s `PartialEq`, where
+    /// `NaN != NaN`) or when `spring` is not interned (including overflowed springs). Because
+    /// `NodeTables` is append-only during commits, for any node with
+    /// `n.motion_idx != Self::OVERFLOW`, `n.motion_idx == idx` matches `self.node_motion(n) == spring`.
+    #[inline]
+    #[doc(hidden)] pub fn lookup_motion_idx(&self, spring: Spring) -> Option<u8> {
+        if spring.duration.is_nan() || spring.bounce.is_nan() {
+            return None;
+        }
+        let key = spring_bits(spring);
+        if key == spring_bits(crate::tok::motion::DEFAULT) {
+            return Some(Self::DEFAULT_MOTION);
+        }
+        if key == spring_bits(Spring::NONE) {
+            return Some(Self::NONE_MOTION);
+        }
+        if key == self.last_motion.0 {
+            return Some(self.last_motion.1);
+        }
+        self.springs
+            .iter()
+            .position(|&s| spring_bits(s) == key)
+            .map(|pos| (pos + 2) as u8)
+    }
+
     /// Interns `hw` into `self.hover_withins`, returning `(idx, overflow)`.
     #[inline]
     #[doc(hidden)] pub fn intern_hover_within(
@@ -308,5 +336,67 @@ impl NodeTables {
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub fn table_lens(&self) -> (usize, usize) {
         (self.springs.len(), self.hover_withins.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NodeTables, Spring};
+
+    #[test]
+    fn lookup_motion_idx_parity_sentinels_signed_zero_nan_and_overflow() {
+        let mut tables = NodeTables::default();
+        let default_sp = crate::tok::motion::DEFAULT;
+        assert_eq!(tables.lookup_motion_idx(default_sp), Some(NodeTables::DEFAULT_MOTION));
+        assert_eq!(
+            tables.lookup_motion_idx(Spring { duration: default_sp.duration, bounce: -0.0 }),
+            Some(NodeTables::DEFAULT_MOTION)
+        );
+        assert_eq!(tables.lookup_motion_idx(Spring::NONE), Some(NodeTables::NONE_MOTION));
+        assert_eq!(
+            tables.lookup_motion_idx(Spring { duration: Spring::NONE.duration, bounce: -0.0 }),
+            Some(NodeTables::NONE_MOTION)
+        );
+
+        let custom_a = Spring::new(0.42, 0.0);
+        let custom_a_neg_zero = Spring { duration: 0.42, bounce: -0.0 };
+        let custom_b = Spring::new(0.43, 0.25);
+        assert_eq!(tables.lookup_motion_idx(custom_a), None);
+
+        let (idx_a, ov_a) = tables.intern_motion(custom_a);
+        assert_eq!((idx_a, ov_a), (2, None));
+        assert_eq!(tables.lookup_motion_idx(custom_a), Some(2));
+        assert_eq!(tables.lookup_motion_idx(custom_a_neg_zero), Some(2));
+
+        let (idx_b, ov_b) = tables.intern_motion(custom_b);
+        assert_eq!((idx_b, ov_b), (3, None));
+        // `custom_b` hits `last_motion`; `custom_a` falls back to scanning `springs`.
+        assert_eq!(tables.lookup_motion_idx(custom_b), Some(3));
+        assert_eq!(tables.lookup_motion_idx(custom_a), Some(2));
+        assert_eq!(tables.lookup_motion_idx(custom_a_neg_zero), Some(2));
+
+        // `NaN` springs never compare equal under `Spring`'s `PartialEq`, even after interning.
+        let nan_dur = Spring { duration: f32::NAN, bounce: 0.0 };
+        let nan_bounce = Spring { duration: 0.44, bounce: f32::NAN };
+        let _ = tables.intern_motion(nan_dur);
+        let _ = tables.intern_motion(nan_bounce);
+        assert_eq!(tables.lookup_motion_idx(nan_dur), None);
+        assert_eq!(tables.lookup_motion_idx(nan_bounce), None);
+
+        // Fill all 253 table slots and verify overflow returns `None`.
+        let mut tables = NodeTables::default();
+        let mut interned = Vec::new();
+        for i in 0..256u32 {
+            let sp = Spring::new(0.5 + i as f32 * 0.01, 0.0);
+            let (idx, ov) = tables.intern_motion(sp);
+            interned.push((sp, idx, ov));
+        }
+        assert_eq!(interned[0].1, 2);
+        assert_eq!(interned[252].1, 254);
+        assert_eq!(interned[253].1, NodeTables::OVERFLOW);
+        for &(sp, idx, _) in &interned {
+            let expected = (idx != NodeTables::OVERFLOW).then_some(idx);
+            assert_eq!(tables.lookup_motion_idx(sp), expected);
+        }
     }
 }

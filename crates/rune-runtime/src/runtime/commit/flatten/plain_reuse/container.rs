@@ -12,8 +12,9 @@
 use super::super::iter::FlattenInput;
 use super::super::*;
 use super::{
-    MatchedPlainRoot, is_plain_container, match_plain_root, record_reused_span, take_reused_node,
-    try_reuse_plain_same_slot, try_reuse_plain_same_slot_owned,
+    MatchedPlainRoot, PlainParentCtx, defer_patch, is_plain_container, match_plain_root,
+    record_reused_span, take_reused_node, try_reuse_plain_same_slot_owned_with_ctx,
+    try_reuse_plain_same_slot_with_ctx,
 };
 
 #[inline]
@@ -56,6 +57,7 @@ enum ChildPoll<'e> {
 
 #[doc(hidden)] pub struct PlainContainerFrame<'e> {
     matched: MatchedPlainRoot,
+    parent_ctx: Option<PlainParentCtx>,
     old_id: NodeId,
     old_taffy: SlotId,
     me: usize,
@@ -137,10 +139,12 @@ fn begin_plain_container_body<'e>(
         sx: None,
         attach_taffy: false,
     };
+    let parent_ctx = PlainParentCtx::new(me, env.motion, env.in_row, t);
     let reused_before = t.memo_ctx.reused.len();
     let frozen_before = t.memo_ctx.frozen_applied;
     PlainContainerFrame {
         matched,
+        parent_ctx,
         old_id,
         old_taffy,
         me,
@@ -197,6 +201,32 @@ impl<'e> PlainContainerFrame<'e> {
         plain_kids: &mut Vec<SlotId>,
     ) -> Option<(FlattenInput<'e>, Place, bool)> {
         let total = self.children.len();
+        if self.j >= total {
+            return None;
+        }
+        let Some(ctx) = self.parent_ctx else {
+            let j = self.j;
+            let (child_node_idx, child_oi) = (t.nodes.len(), t.memo_ctx.old_cursor);
+            let expected_kid_taffy = (self.all_reused && child_oi < self.old_limit)
+                .then(|| {
+                    let oc = &t.memo_ctx.old_nodes[child_oi];
+                    (!oc.is_moved_stub() && oc.parent() == Some(self.matched.oi)).then_some(oc.taffy)
+                })
+                .flatten();
+            let place = self.env.place(j);
+            let input = match &mut self.children {
+                PlainContainerChildren::Owned(children) => {
+                    FlattenInput::Owned(std::mem::replace(&mut children[j], crate::el()))
+                }
+                PlainContainerChildren::Borrowed(children) => {
+                    let slice = *children;
+                    FlattenInput::Borrowed(&slice[j])
+                }
+            };
+            self.in_flight = (child_node_idx, child_oi, expected_kid_taffy);
+            return Some((input, place, false));
+        };
+        let allow_defer_patch = defer_patch::is_allowed();
         while self.j < total {
             let j = self.j;
             let (child_node_idx, child_oi) = (t.nodes.len(), t.memo_ctx.old_cursor);
@@ -214,7 +244,13 @@ impl<'e> PlainContainerFrame<'e> {
                         && child.cold.plain_instant_motion().is_some()
                         && !child.cold.has_memo()
                     {
-                        if let Some(reused) = try_reuse_plain_same_slot_owned(child, place, t) {
+                        if let Some(reused) = try_reuse_plain_same_slot_owned_with_ctx(
+                            child,
+                            j,
+                            &ctx,
+                            allow_defer_patch,
+                            t,
+                        ) {
                             ChildPoll::Reused(reused)
                         } else {
                             let owned = std::mem::replace(child, crate::el());
@@ -232,7 +268,13 @@ impl<'e> PlainContainerFrame<'e> {
                         && child_ref.cold.plain_instant_motion().is_some()
                         && !child_ref.cold.has_memo()
                     {
-                        if let Some(reused) = try_reuse_plain_same_slot(child_ref, place, t) {
+                        if let Some(reused) = try_reuse_plain_same_slot_with_ctx(
+                            child_ref,
+                            j,
+                            &ctx,
+                            allow_defer_patch,
+                            t,
+                        ) {
                             ChildPoll::Reused(reused)
                         } else {
                             ChildPoll::Yield(FlattenInput::Borrowed(child_ref), false)
