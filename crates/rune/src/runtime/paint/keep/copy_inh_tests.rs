@@ -90,18 +90,14 @@ fn has_own_inh_handle_and_keep_copy_siblings_remap_parity() {
         "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7",
         "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
     ];
-    const WRAP_KEYS: [&str; 16] = [
-        "w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7",
-        "w8", "w9", "w10", "w11", "w12", "w13", "w14", "w15",
-    ];
 
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let font = TextStyle::new(12.0, 400.0);
         let tf = if s.tick % 2 == 0 { Color::WHITE } else { Color::BLACK };
         let mut stack = col().key("stack").w_full();
-        for (idx, (&rk, &wk)) in ROW_KEYS.iter().zip(&WRAP_KEYS).enumerate() {
+        for (idx, &rk) in ROW_KEYS.iter().enumerate() {
             let child = match idx {
-                0 | 2 | 6 => crate::memo(wk, (), move || {
+                0 | 2 | 6 => crate::memo(rk, (), move || {
                     col()
                         .key(rk)
                         .w_full()
@@ -109,7 +105,7 @@ fn has_own_inh_handle_and_keep_copy_siblings_remap_parity() {
                         .hover(Color::WHITE.alpha(0.08))
                         .child(text("Row").font(font).color(Color::WHITE))
                 }),
-                3 => crate::memo(wk, (), move || {
+                3 => crate::memo(rk, (), move || {
                     col()
                         .key(rk)
                         .w_full()
@@ -117,7 +113,7 @@ fn has_own_inh_handle_and_keep_copy_siblings_remap_parity() {
                         .opacity(0.6)
                         .child(el().w_full().h(20.0).fill(Color::WHITE))
                 }),
-                4 => crate::memo(wk, (), move || {
+                4 => crate::memo(rk, (), move || {
                     col()
                         .key(rk)
                         .w_full()
@@ -125,7 +121,7 @@ fn has_own_inh_handle_and_keep_copy_siblings_remap_parity() {
                         .clip_rounded(6.0)
                         .child(el().w_full().h(20.0).fill(Color::WHITE))
                 }),
-                _ => crate::memo(wk, (), move || {
+                _ => crate::memo(rk, (), move || {
                     el().key(rk).w_full().h(20.0).fill(Color::WHITE)
                 }),
             };
@@ -490,9 +486,14 @@ fn deferred_cull_run_syncs_own_inh_handle_after_anim_mod_mutation() {
         .and_then(|n| n.parse::<usize>().ok())
         .expect("row key");
     assert!(run_row > 1);
-    let child_idx = run_start + 1;
-    assert_eq!(rt.core().tree.nodes[child_idx].parent(), Some(run_start));
-    assert_eq!(rt.core().paint.keep.or_init().shift[run_start].extra_flags & shift::HAS_OWN_INH_HANDLE, 0);
+    // Pick a row strictly inside the deferred run (past any leading barrier/overscan rows).
+    let mid = run_start + (run_end - run_start) / 2;
+    let target_ix = (mid..run_end)
+        .find(|&idx| rt.core().tree.nodes[idx].parent() == Some(list_idx))
+        .expect("row root inside deferred run");
+    let child_idx = target_ix + 1;
+    assert_eq!(rt.core().tree.nodes[child_idx].parent(), Some(target_ix));
+    assert_eq!(rt.core().paint.keep.or_init().shift[target_ix].extra_flags & shift::HAS_OWN_INH_HANDLE, 0);
 
     // Simulate a post-build animation-only modifier mutation on `child_idx` before frame 2.
     rt.core_mut().paint.update_inh_mod_at_anim(child_idx, |m| m.hit_opacity = 0.25);
@@ -509,15 +510,15 @@ fn deferred_cull_run_syncs_own_inh_handle_after_anim_mod_mutation() {
     rt.frame(2.0 / 60.0);
     let skips = take_deferred_cull_skip_ranges();
     assert!(
-        skips.iter().any(|&(s, e)| s == run_start && e == run_end),
-        "expected deferred cull skip for {run_start}..{run_end}, got {skips:?}",
+        skips.iter().any(|&(s, e)| s <= target_ix && child_idx < e),
+        "expected deferred cull skip covering {target_ix}..={child_idx}, got {skips:?}",
     );
     {
         let core = rt.core();
         let k = core.paint.keep.or_init();
         assert_ne!(core.paint.inh_scratch[child_idx].mod_id, 0);
         assert_ne!(k.shift[child_idx].extra_flags & shift::HAS_OWN_INH_HANDLE, 0, "child missing flag");
-        assert_ne!(k.shift[run_start].extra_flags & shift::HAS_OWN_INH_HANDLE, 0, "row root missing flag");
+        assert_ne!(k.shift[target_ix].extra_flags & shift::HAS_OWN_INH_HANDLE, 0, "row root missing flag");
         assert_ne!(k.shift[list_idx].extra_flags & shift::HAS_OWN_INH_HANDLE, 0, "parent missing flag");
     }
     assert_own_inh_flag_invariant(&rt, "deferred-frame2");
