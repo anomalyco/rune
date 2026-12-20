@@ -26,7 +26,7 @@ mod vrow;
 #[cfg(any(test, feature = "test-helpers"))]
 use vrow::LAZY_VROW_HASHES;
 pub(super) use vrow::current_virtual_row;
-#[doc(hidden)] pub use vrow::{in_virtual_row_lazy, virtual_list_seed};
+#[doc(hidden)] pub use vrow::{in_virtual_row_lazy, in_virtual_row_lazy_bytes, virtual_list_seed};
 pub use vrow::{
     VirtualRowResetGuard, VirtualRowScope, in_virtual_row_eager, restore_active_virtual_row,
 };

@@ -336,18 +336,20 @@ impl Measurement<'_> {
                     let splice_undo = &mut self.splice_undo;
                     let mut repair_path = String::new();
                     let list_seed = crate::memo::virtual_list_seed(path);
-                    let mut build = |i: usize, key: &str| {
-                        let mut row = crate::memo::in_virtual_row_lazy(list_seed, key, || rows.build_row(state, i));
+                    let mut build = |i: usize, rk: &crate::el::virtual_list::RowKey| {
+                        let key_bytes = rk.as_bytes();
+                        let mut row = crate::memo::in_virtual_row_lazy_bytes(list_seed, key_bytes, || rows.build_row(state, i));
                         // Memo rows already carry their key. Keep that allocation when it agrees
                         // with the source; the source still wins over any different builder key.
-                        if row.key.as_deref() != Some(key) { row.set_key(key); }
+                        if row.key.as_bytes() != Some(key_bytes) { row.key.set_from_row_key(rk); }
                         // The view's key repair ran before these rows existed.
                         let plain_clean = !row.cold.has_memo() && match row.children.as_slice() {
                             [] => true,
                             [only] => only.children.is_empty() && !only.cold.has_memo(),
-                            kids => kids.iter().all(|c| c.key.as_deref().is_none() && c.children.is_empty() && !c.cold.has_memo()),
+                            kids => kids.iter().all(|c| c.key.as_bytes().is_none() && c.children.is_empty() && !c.cold.has_memo()),
                         };
                         if plain_clean || crate::input::key_diagnostics::clean(&row) { return row; }
+                        let key = rk.as_str();
                         repair_path.clear();
                         repair_path.reserve(path.len() + 1 + key.len());
                         repair_path.push_str(path);
@@ -362,7 +364,7 @@ impl Measurement<'_> {
                         .and_then(|key| v.index_of(key)).filter(|&i| !v.is_mounted(i));
                     let pinned = unmounted_pinned_indices(v);
                     if let Some(i) = focused {
-                        let row = build(i, v.keys[i].as_str());
+                        let row = build(i, &v.keys[i]);
                         collect_virtual_inputs(&row, path, i, inert || disabled, in_secure, self.virtual_inputs);
                         if let Some(fp) = self.focused {
                             let ctx = crate::runtime::input::focus::virtual_focus::CollectVirtualFocusCtx { list_path: path, row_index: i, focused_path: fp, inert, disabled, in_secure, flow };
@@ -374,7 +376,7 @@ impl Measurement<'_> {
                     }
                     for i in pinned {
                         if Some(i) == focused { continue; }
-                        let row = build(i, v.keys[i].as_str());
+                        let row = build(i, &v.keys[i]);
                         collect_offscreen_pin(&mut v.selection.pins, &row, path, &v.keys[i], i, list_group.as_deref(), inert, selection_off, freeze_while_selected, in_secure, frozen_texts, state);
                     }
                     let commits = self.commits;
@@ -385,7 +387,7 @@ impl Measurement<'_> {
                     let mounted = v.mounted_indices();
                     crate::el::pool::extend_children(&mut el.children, mounted.map(|i| {
                         let quiet = v.mounts_quietly(i, commits);
-                        let mut row = build(i, v.keys[i].as_str());
+                        let mut row = build(i, &v.keys[i]);
                         row_flags.propagate_from(row.flags);
                         if has_special_rows {
                             let sticky_depth = sticky_headers.as_deref().and_then(|hs| hs.binary_search_by_key(&i, |&(h, _)| h).ok().map(|p| hs[p].1));

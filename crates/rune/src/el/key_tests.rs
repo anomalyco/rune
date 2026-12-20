@@ -230,3 +230,52 @@ fn el_key_as_bytes_matches_as_deref_across_variants() {
         assert_eq!(e.key.as_bytes(), Some(raw.as_bytes()));
     }
 }
+
+#[test]
+fn el_key_set_from_row_key_matches_el_key() {
+    use super::virtual_list::RowKey;
+
+    let s15 = "a".repeat(15);
+    let s16 = "b".repeat(16);
+    let s22 = "c".repeat(22);
+    let s23 = "d".repeat(23);
+    let s40 = "e".repeat(40);
+    let cases = [
+        "",
+        "a",
+        "row-42",
+        "0123456789",
+        "0123456789a",
+        s15.as_str(),
+        s16.as_str(),
+        s22.as_str(),
+        s23.as_str(),
+        s40.as_str(),
+        "é🦀",
+        "ééééééé",
+        "🦀🦀🦀🦀",
+        "ééééééééééé",
+        "éééééééééééé",
+        "café-spilled-row-key-with-π-and-🦀",
+    ];
+    for raw in cases {
+        let rk = RowKey::new(raw);
+        let expected = el().key(rk.as_str());
+        let mut actual = ElKey::NONE;
+        actual.set_from_row_key(&rk);
+        assert_eq!(actual.as_deref(), expected.key.as_deref(), "as_deref mismatch for {raw:?}");
+        assert_eq!(actual.as_bytes(), expected.key.as_bytes(), "as_bytes mismatch for {raw:?}");
+        assert_eq!(actual.is_inline(), expected.key.is_inline(), "is_inline mismatch for {raw:?}");
+        assert_eq!(actual.shared_str(), expected.key.shared_str(), "shared_str mismatch for {raw:?}");
+    }
+
+    let mut slot = ElKey::NONE;
+    let spilled = RowKey::new(&s40);
+    let short = RowKey::new("cell-7");
+    slot.set_from_row_key(&spilled);
+    assert_eq!(slot.as_deref(), Some(s40.as_str()));
+    assert!(!slot.is_inline());
+    slot.set_from_row_key(&short);
+    assert_eq!(slot.as_deref(), Some("cell-7"));
+    assert_eq!(slot.is_inline(), "cell-7".len() <= ElKey::INLINE_CAP);
+}

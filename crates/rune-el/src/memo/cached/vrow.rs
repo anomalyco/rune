@@ -85,11 +85,18 @@ impl Drop for VirtualRowResetGuard {
 }
 
 #[inline]
-fn finish_virtual_row_tag(list_seed: usize, row_key: &str) -> u64 {
+pub(super) fn hash_str_bytes(h: &mut impl Hasher, bytes: &[u8]) {
+    // Matches `impl Hash for str` (via default `Hasher::write_str`): raw bytes plus `0xff`.
+    h.write(bytes);
+    h.write_u8(0xff);
+}
+
+#[inline]
+fn finish_virtual_row_tag_bytes(list_seed: usize, row_key: &[u8]) -> u64 {
     #[cfg(any(test, feature = "test-helpers"))]
     LAZY_VROW_HASHES.with(|c| c.set(c.get().wrapping_add(1)));
     let mut h = rune_core::fx::FxHasher::with_seed(list_seed);
-    row_key.hash(&mut h);
+    hash_str_bytes(&mut h, row_key);
     h.finish().max(1)
 }
 
@@ -103,8 +110,8 @@ fn finish_virtual_row_tag(list_seed: usize, row_key: &str) -> u64 {
             key_len,
             key_buf,
         } => {
-            let key = std::str::from_utf8(&key_buf[..usize::from(key_len)]).expect("valid UTF-8");
-            let tag = finish_virtual_row_tag(list_seed, key);
+            let len = usize::from(key_len).min(INLINE_VROW_KEY_MAX);
+            let tag = finish_virtual_row_tag_bytes(list_seed, &key_buf[..len]);
             cell.set(VirtualRowScope::Tag(tag));
             tag
         }
@@ -122,19 +129,26 @@ fn finish_virtual_row_tag(list_seed: usize, row_key: &str) -> u64 {
     f()
 }
 
+/// Like [`in_virtual_row_lazy`], accepting UTF-8 key bytes directly to avoid `from_utf8` on inline
+/// row keys.
 #[inline]
-#[doc(hidden)] pub fn in_virtual_row_lazy<R>(list_seed: usize, row_key: &str, f: impl FnOnce() -> R) -> R {
+#[doc(hidden)] pub fn in_virtual_row_lazy_bytes<R>(list_seed: usize, row_key: &[u8], f: impl FnOnce() -> R) -> R {
     let next = if row_key.len() <= INLINE_VROW_KEY_MAX {
         let mut key_buf = [0u8; INLINE_VROW_KEY_MAX];
-        key_buf[..row_key.len()].copy_from_slice(row_key.as_bytes());
+        key_buf[..row_key.len()].copy_from_slice(row_key);
         VirtualRowScope::Lazy {
             list_seed,
             key_len: row_key.len() as u8,
             key_buf,
         }
     } else {
-        VirtualRowScope::Tag(finish_virtual_row_tag(list_seed, row_key))
+        VirtualRowScope::Tag(finish_virtual_row_tag_bytes(list_seed, row_key))
     };
     let _reset = VirtualRowGuard(ACTIVE_VIRTUAL_ROW.with(|c| c.replace(next)));
     f()
+}
+
+#[inline]
+#[doc(hidden)] pub fn in_virtual_row_lazy<R>(list_seed: usize, row_key: &str, f: impl FnOnce() -> R) -> R {
+    in_virtual_row_lazy_bytes(list_seed, row_key.as_bytes(), f)
 }

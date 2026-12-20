@@ -326,3 +326,50 @@ fn as_next_build_clears_pure_counts_for_cached_reuse() {
     assert_eq!(builds.get(), 1);
     assert_eq!(cache.digest_entries.len(), 1);
 }
+
+#[test]
+fn in_virtual_row_lazy_bytes_matches_str_hash_and_lazy_tags() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let list_path = "root/grid/13k";
+    let seed = virtual_list_seed(list_path);
+    let keys = [
+        "",
+        "0",
+        "r0-c0",
+        "0123456789abcdef",
+        "0123456789012345678901",
+        "01234567890123456789012",
+        "exact-24-byte-key-012345",
+        "exact-25-byte-key-0123456",
+        "café-row-π-🦀",
+        "a-very-long-row-key-exceeding-24-bytes-with-unicode-é🦀-tail",
+    ];
+
+    for &k in &keys {
+        let mut fx_str = rune_core::fx::FxHasher::with_seed(seed);
+        k.hash(&mut fx_str);
+        let mut fx_bytes = rune_core::fx::FxHasher::with_seed(seed);
+        vrow::hash_str_bytes(&mut fx_bytes, k.as_bytes());
+        assert_eq!(fx_bytes.finish(), fx_str.finish(), "FxHasher mismatch for {k:?}");
+
+        let mut def_str = DefaultHasher::new();
+        k.hash(&mut def_str);
+        let mut def_bytes = DefaultHasher::new();
+        vrow::hash_str_bytes(&mut def_bytes, k.as_bytes());
+        assert_eq!(def_bytes.finish(), def_str.finish(), "DefaultHasher mismatch for {k:?}");
+    }
+
+    let guard = enter_test_scope(MemoCache::default());
+    for &k in &keys {
+        let expected = virtual_row_tag(list_path, k);
+        let from_str = in_virtual_row_lazy(seed, k, || build_scope_pass().expect("active scope").2);
+        let from_bytes = in_virtual_row_lazy_bytes(seed, k.as_bytes(), || {
+            build_scope_pass().expect("active scope").2
+        });
+        assert_eq!(from_str, expected, "str lazy tag mismatch for {k:?}");
+        assert_eq!(from_bytes, expected, "bytes lazy tag mismatch for {k:?}");
+    }
+    let _ = guard.finish();
+}
