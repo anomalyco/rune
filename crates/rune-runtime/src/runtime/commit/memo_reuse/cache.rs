@@ -33,6 +33,19 @@ pub(super) fn set_cap_bytes<T>(s: &HashSet<T>) -> usize {
         .saturating_mul(std::mem::size_of::<T>().saturating_add(1))
 }
 
+/// Cached index of [`MemoReuseCache::flattened`] keys overlapping one same-size in-place
+/// `RetainedRegion` slice, letting repeated splices update only interior entries instead of
+/// scanning every exterior memo in the window.
+struct InPlaceMemoIndex {
+    nodes_gen: u64,
+    container_idx: usize,
+    end: usize,
+    flattened_len: usize,
+    flattened_lists_len: usize,
+    flattened_siblings_len: usize,
+    interior_memos: Vec<u64>,
+}
+
 /// One window's flattened-span index, parked detached subtrees, and reusable commit scratch.
 ///
 /// Paired with [`crate::memo::MemoCache`] on `CommitState` so `crate::memo` carries no dependency
@@ -59,6 +72,8 @@ pub(super) fn set_cap_bytes<T>(s: &HashSet<T>) -> usize {
     #[doc(hidden)] pub defer_patch_gen: u64,
     #[doc(hidden)] pub defer_flag_gen: u64,
     live_ids_scratch: HashSet<u64>,
+    in_place_memo_index: Option<InPlaceMemoIndex>,
+    pub(crate) scroll_overflow_gen: Option<(u64, u64)>,
     /// Separate lease on `rune.runtime.memo.live` for reuse map and scratch capacities.
     tables_gauge: procwatch::Lease,
     #[cfg(any(test, feature = "test-helpers"))]
@@ -69,6 +84,8 @@ pub(super) fn set_cap_bytes<T>(s: &HashSet<T>) -> usize {
     #[doc(hidden)] pub remount_last_interior_visited: usize,
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub in_place_retained_splices: u64,
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub in_place_memo_index_hits: u64,
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub last_skip_spans_len: usize,
 }
@@ -97,6 +114,8 @@ impl Default for MemoReuseCache {
             defer_patch_gen: 0,
             defer_flag_gen: 0,
             live_ids_scratch: HashSet::default(),
+            in_place_memo_index: None,
+            scroll_overflow_gen: None,
             tables_gauge: procwatch::Lease::empty(crate::memo::live_gauge()),
             #[cfg(any(test, feature = "test-helpers"))]
             last_reused_nodes: 0,
@@ -106,6 +125,8 @@ impl Default for MemoReuseCache {
             remount_last_interior_visited: 0,
             #[cfg(any(test, feature = "test-helpers"))]
             in_place_retained_splices: 0,
+            #[cfg(any(test, feature = "test-helpers"))]
+            in_place_memo_index_hits: 0,
             #[cfg(any(test, feature = "test-helpers"))]
             last_skip_spans_len: 0,
         }
@@ -138,6 +159,8 @@ impl MemoReuseCache {
         }
         self.defer_patch_undo = Vec::new();
         self.live_ids_scratch = HashSet::default();
+        self.in_place_memo_index = None;
+        self.scroll_overflow_gen = None;
         self.remount_clean_scrollport = None;
         self.sync_tables_gauge();
     }
@@ -192,6 +215,11 @@ impl MemoReuseCache {
             .saturating_add(self.path_scratch.capacity())
             .saturating_add(vec_cap_bytes(&self.defer_patch_undo))
             .saturating_add(set_cap_bytes(&self.live_ids_scratch))
+            .saturating_add(
+                self.in_place_memo_index
+                    .as_ref()
+                    .map_or(0, |idx| vec_cap_bytes(&idx.interior_memos)),
+            )
             .saturating_add(vec_cap_bytes(&self.park_staging))
             .saturating_add(self.park_scratch.capacity_bytes())
     }
@@ -225,11 +253,24 @@ impl MemoReuseCache {
         {
             return;
         }
+        let prev_fl = self.flattened.len();
+        let prev_fls = self.flattened_siblings.len();
         for &id in dead {
             self.flattened.remove(&id);
         }
         if !self.flattened_siblings.is_empty() {
             self.flattened_siblings.retain(|k, _| !dead.contains(&k.built_id));
+        }
+        if let Some(idx) = self.in_place_memo_index.as_mut() {
+            if idx.flattened_len == prev_fl && idx.flattened_siblings_len == prev_fls {
+                if !idx.interior_memos.is_empty() {
+                    idx.interior_memos.retain(|id| !dead.contains(id));
+                }
+                idx.flattened_len = self.flattened.len();
+                idx.flattened_siblings_len = self.flattened_siblings.len();
+            } else {
+                self.in_place_memo_index = None;
+            }
         }
         self.parked.retain_built_ids(|id| !dead.contains(&id), layout.as_deref_mut());
         if !self.park_staging.is_empty() {
@@ -261,6 +302,7 @@ impl MemoReuseCache {
         {
             return;
         }
+        self.in_place_memo_index = None;
         self.live_ids_scratch.clear();
         memo.for_each_built_id(|id| {
             self.live_ids_scratch.insert(id);
@@ -283,6 +325,7 @@ impl MemoReuseCache {
     ) {
         self.prune_against(memo, layout);
         self.flattened_lists.clear();
+        self.in_place_memo_index = None;
     }
 
     /// Expires parked subtrees aged past [`crate::memo::MemoCache::COLD_MAX_AGE_SECS`], prunes
@@ -315,6 +358,191 @@ impl MemoReuseCache {
             self.prune_against(memo, layout);
         }
         self.shrink_sparse();
+    }
+
+    /// Commits flattened memo spans for a same-size in-place `RetainedRegion` splice where
+    /// `[0..start)` and `[end..present_len)` kept their indices and `frozen_texts` is empty.
+    /// When the cached [`InPlaceMemoIndex`] matches `(prev_nodes_gen, container_idx, end)` and
+    /// map lengths, only entries overlapping `start..end` are checked and inserted, avoiding an
+    /// `O(M)` scan over untouched exterior memos.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_in_place_flattened(
+        &mut self,
+        nodes: &[Node],
+        present_len: usize,
+        prev_nodes_gen: u64,
+        cur_nodes_gen: u64,
+        container_idx: usize,
+        start: usize,
+        end: usize,
+        pending: Option<Vec<PendingFlat>>,
+        mut reused: Vec<ReusedSpan>,
+    ) {
+        let cache_hit = self.in_place_memo_index.as_ref().is_some_and(|idx| {
+            idx.nodes_gen == prev_nodes_gen
+                && idx.container_idx == container_idx
+                && idx.end == end
+                && idx.flattened_len == self.flattened.len()
+                && idx.flattened_lists_len == self.flattened_lists.len()
+                && idx.flattened_siblings_len == self.flattened_siblings.len()
+        });
+        if cache_hit && let Some(mut pending) = pending {
+            if crate::runtime::commit::flatten::plain_reuse::commit_deferred_text_patches(
+                &mut self.defer_patch_undo,
+            ) {
+                self.defer_patch_gen = self.defer_patch_gen.wrapping_add(1);
+            }
+            self.parked.clear_pending_targets();
+            #[cfg(any(test, feature = "test-helpers"))]
+            {
+                self.in_place_memo_index_hits = self.in_place_memo_index_hits.saturating_add(1);
+                self.last_reused_spans = reused.len();
+                self.last_reused_nodes = reused
+                    .iter()
+                    .map(|s| {
+                        nodes
+                            .get(s.new_start..s.new_start + s.len)
+                            .map_or(0, |slice| slice.iter().filter(|n| !n.rebuilt()).count())
+                    })
+                    .sum();
+            }
+            let Some(mut idx) = self.in_place_memo_index.take() else {
+                unreachable!("in_place_memo_index verified present");
+            };
+            if reused.iter().any(|s| s.len == 0) {
+                reused.retain(|s| s.len > 0);
+            }
+            if !reused
+                .windows(2)
+                .all(|w| w[0].old_start + w[0].len <= w[1].old_start)
+            {
+                rune_core::sort::small_sort_unstable_by(&mut reused, |a, b| {
+                    a.old_start < b.old_start
+                });
+            }
+            let present_nodes = &nodes[..present_len.min(nodes.len())];
+            idx.interior_memos.retain(|id| {
+                let keep = self.flattened.get(id).is_some_and(|flat| {
+                    let pos = reused.partition_point(|s| s.old_start <= flat.start);
+                    if pos == 0 {
+                        return false;
+                    }
+                    let span = &reused[pos - 1];
+                    let flat_end = flat.start.saturating_add(flat.len);
+                    if !span.same_path
+                        || span.new_start != span.old_start
+                        || flat_end > span.old_start.saturating_add(span.len)
+                        || flat_end > present_nodes.len()
+                    {
+                        return false;
+                    }
+                    !(flat_end < present_nodes.len()
+                        && present_nodes[flat_end]
+                            .parent()
+                            .is_some_and(|p| p >= flat.start))
+                });
+                if !keep {
+                    self.flattened.remove(id);
+                }
+                keep
+            });
+            let mut keep_index = true;
+            for p in pending.drain(..) {
+                if p.len == 0 || p.start + p.len > present_len {
+                    continue;
+                }
+                let slice = &nodes[p.start..p.start + p.len];
+                let flat = FlattenedMemo {
+                    start: p.start,
+                    len: p.len,
+                    root_id: slice[0].id,
+                    last_id: slice[p.len - 1].id,
+                    inherited: p.inherited,
+                    hover_within: p.hover_within,
+                    flags: FlattenedMemo::slice_flags(slice),
+                };
+                self.parked.note_pending_target(p.target);
+                match p.target {
+                    FlatTarget::Memo(id) => {
+                        let prev = self.flattened.insert(id, flat);
+                        if p.start >= start && p.start + p.len <= end {
+                            if prev.is_none() || !idx.interior_memos.contains(&id) {
+                                idx.interior_memos.push(id);
+                            }
+                        } else {
+                            keep_index = false;
+                        }
+                    }
+                    FlatTarget::List(id) => {
+                        self.flattened_lists.insert(id, flat);
+                        keep_index = false;
+                    }
+                    FlatTarget::Sibling(key) => {
+                        self.flattened_siblings.insert(key, flat);
+                        keep_index = false;
+                    }
+                }
+            }
+            if keep_index {
+                idx.nodes_gen = cur_nodes_gen;
+                idx.flattened_len = self.flattened.len();
+                idx.flattened_lists_len = self.flattened_lists.len();
+                idx.flattened_siblings_len = self.flattened_siblings.len();
+                #[cfg(debug_assertions)]
+                {
+                    let overlaps = |f: &FlattenedMemo| {
+                        f.start < end && f.start.saturating_add(f.len) > container_idx
+                    };
+                    debug_assert!(!self.flattened_lists.values().any(overlaps));
+                    debug_assert!(!self.flattened_siblings.values().any(overlaps));
+                    for (&id, f) in &self.flattened {
+                        if overlaps(f) {
+                            debug_assert!(f.start >= start && f.start + f.len <= end);
+                            debug_assert!(idx.interior_memos.contains(&id));
+                        }
+                    }
+                }
+                self.in_place_memo_index = Some(idx);
+            }
+            reused.clear();
+            self.pending_scratch = pending;
+            self.reused_scratch = reused;
+            return;
+        }
+        self.in_place_memo_index = None;
+        self.commit_flattened_with_frozen(nodes, present_len, pending, reused, None);
+        if self.flattened.is_empty()
+            && self.flattened_lists.is_empty()
+            && self.flattened_siblings.is_empty()
+        {
+            return;
+        }
+        let overlaps = |f: &FlattenedMemo| {
+            f.start < end && f.start.saturating_add(f.len) > container_idx
+        };
+        if self.flattened_lists.values().any(overlaps)
+            || self.flattened_siblings.values().any(overlaps)
+        {
+            return;
+        }
+        let mut interior_memos = Vec::new();
+        for (&id, f) in &self.flattened {
+            if overlaps(f) {
+                if f.start < start || f.start.saturating_add(f.len) > end {
+                    return;
+                }
+                interior_memos.push(id);
+            }
+        }
+        self.in_place_memo_index = Some(InPlaceMemoIndex {
+            nodes_gen: cur_nodes_gen,
+            container_idx,
+            end,
+            flattened_len: self.flattened.len(),
+            flattened_lists_len: self.flattened_lists.len(),
+            flattened_siblings_len: self.flattened_siblings.len(),
+            interior_memos,
+        });
     }
 
     fn shrink_sparse(&mut self) {
@@ -357,6 +585,7 @@ impl MemoReuseCache {
         if self.live_ids_scratch.capacity() > 64 {
             self.live_ids_scratch.shrink_to(64);
         }
+        self.in_place_memo_index = None;
         self.park_scratch.shrink_sparse();
         self.sync_tables_gauge();
     }

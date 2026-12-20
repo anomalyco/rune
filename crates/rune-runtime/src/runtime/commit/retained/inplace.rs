@@ -12,10 +12,10 @@
 use crate::memo::retained::RetainedFallbackReason;
 
 use super::bounds::{SubtreeMode, subtree_solve_mode};
-use super::eligibility::{arr_close, rect_close};
+use super::eligibility::{arr_close, path_eq_or_under, rect_close};
 use super::solve::{
-    layout_in_place_interior_text, mark_plans_dirty_to_root, place_spliced_subtree,
-    solve_retained_plan_layout, style_has_height_dep,
+    external_deps_touch_range, layout_in_place_interior_text, mark_plans_dirty_to_root,
+    place_spliced_subtree, solve_retained_plan_layout, style_has_height_dep,
 };
 use super::*;
 
@@ -73,22 +73,30 @@ pub(super) enum InPlaceAttempt {
     Fallback(RetainedFallbackReason),
 }
 
-#[allow(clippy::too_many_arguments)]
-fn el_matches_inplace_topology(
-    el: &El,
-    expected_parent: usize,
-    old_nodes: &[Node],
+#[derive(Clone, Copy)]
+struct InPlaceTopoCtx<'a> {
+    old_nodes: &'a [Node],
+    flattened: &'a HashMap<u64, memo_reuse::FlattenedMemo>,
+    start: usize,
     end: usize,
-    cursor: &mut usize,
     check_fixed: bool,
     host_cb: bool,
     check_auto_height: bool,
     parent_height_definite: bool,
+}
+
+fn el_matches_inplace_topology(
+    ctx: &InPlaceTopoCtx<'_>,
+    el: &El,
+    expected_parent: usize,
+    child_idx: usize,
+    cursor: &mut usize,
 ) -> bool {
-    if *cursor >= end {
+    if *cursor >= ctx.end {
         return false;
     }
-    let old = &old_nodes[*cursor];
+    let me = *cursor;
+    let old = &ctx.old_nodes[me];
     let el_in_flow = !matches!(el.style.position(), Position::Absolute | Position::Fixed)
         && el.style.display() != Display::None;
     if old.parent() != Some(expected_parent)
@@ -100,7 +108,24 @@ fn el_matches_inplace_topology(
             .get()
             .and_then(|c| c.focus.get())
             .is_some_and(|f| f.return_to.is_some())
-        || el.cold.has_memo()
+        || !memo_reuse::path_matches(
+            old.path.as_str(),
+            ctx.old_nodes[expected_parent].path.as_str(),
+            el.key.as_deref(),
+            child_idx,
+        )
+    {
+        return false;
+    }
+    // `CommitPhase::PartialFlattening` does not support `rekey_and_reuse_batch`. Any committed
+    // flattened memo overlapping `start..end` must stay anchored at `me` (whose path matched
+    // above) so `try_reuse_memo` takes `same_path` reuse rather than rebasing; strictly exterior
+    // spans remain mounted in `LayoutEngine` and are rejected by `taffy.can_reuse`.
+    if let Some(built) = el.memo_built()
+        && let Some(flat) = ctx.flattened.get(&built.id)
+        && flat.start < ctx.end
+        && flat.start.saturating_add(flat.len) > ctx.start
+        && (flat.start != me || flat.start.saturating_add(flat.len) > ctx.end)
     {
         return false;
     }
@@ -138,10 +163,10 @@ fn el_matches_inplace_topology(
     }) {
         return false;
     }
-    if check_fixed && !host_cb && el.style.position() == Position::Fixed {
+    if ctx.check_fixed && !ctx.host_cb && el.style.position() == Position::Fixed {
         return false;
     }
-    if check_auto_height {
+    if ctx.check_auto_height {
         if matches!(
             el.style.flex_direction(),
             FlexDirection::Column | FlexDirection::ColumnReverse
@@ -149,24 +174,29 @@ fn el_matches_inplace_topology(
         {
             return false;
         }
-        if !parent_height_definite && style_has_height_dep(&el.style) {
+        if !ctx.parent_height_definite && style_has_height_dep(&el.style) {
             return false;
         }
     }
-    let me = *cursor;
     *cursor += 1;
-    for child in &el.children {
-        if !el_matches_inplace_topology(
-            child,
-            me,
-            old_nodes,
-            end,
-            cursor,
-            check_fixed,
-            host_cb,
-            check_auto_height,
-            parent_height_definite,
-        ) {
+    let mut shared_len = 0usize;
+    if let Some(shared) = el.memo_children() {
+        if shared.has_retained
+            || shared.has_portal
+            || shared.has_overlay_target
+            || shared.has_virtual
+        {
+            return false;
+        }
+        shared_len = shared.children.len();
+        for (idx, child) in shared.children.iter().enumerate() {
+            if !el_matches_inplace_topology(ctx, child, me, idx, cursor) {
+                return false;
+            }
+        }
+    }
+    for (idx, child) in el.children.iter().enumerate() {
+        if !el_matches_inplace_topology(ctx, child, me, shared_len + idx, cursor) {
             return false;
         }
     }
@@ -239,7 +269,6 @@ impl RuntimeCore {
             || self.commit.layout.needs_children_compact()
             || self.commit.layout.has_any_box_written()
             || self.tree.has_secure_nodes
-            || self.tree.has_above
             || self.tree.has_pixel_aspect
             || self.tree.has_portal
             || self.commit.retained.has_non_reusable_global
@@ -254,15 +283,12 @@ impl RuntimeCore {
             || !self.motion.stacks.is_empty()
             || self.motion.time_scaled()
             || !self.commit.virtuals.is_empty()
-            || !self.commit.virtual_items.is_empty()
-            || !self.commit.virtual_culled.is_empty()
             || !self.commit.virtual_inputs.is_empty() || self.commit.virtual_focus.is_some()
             || !self.commit.eager_scroll_cull.viewports().is_empty()
             || !self.commit.layout_seen.reads.is_empty()
             || !self.edit.selectable.frozen_texts.is_empty()
             || self.kbd.focus_owed.is_some()
             || self.kbd.pending_focus_step.is_some()
-            || self.commit.defaults.focus_into_popovers
             || (self.kbd.focus.path().is_none() && self.kbd.focus.handoff())
             || self.edit.link_focus_reported().is_some()
             || self.edit.link_focus().is_some()
@@ -287,14 +313,9 @@ impl RuntimeCore {
             self.tree.nodes.as_ptr() as usize,
         ) || !prev_summary.growth.is_empty()
             || !prev_summary.time_scale.is_empty()
-            || !prev_summary.hold_landing.is_empty()
             || !prev_summary.matched_or_loop.is_empty()
-            || !prev_summary.reveal_text.is_empty()
             || !prev_summary.virtual_list.is_empty()
             || !prev_summary.revealed.is_empty()
-            || !prev_summary.flags.span_y_nodes.is_empty()
-            || !prev_summary.flags.above_overlays.is_empty()
-            || !prev_summary.flags.above_backdrops.is_empty()
             || prev_summary.flags.has_non_preorder()
         {
             return false;
@@ -328,6 +349,70 @@ impl RuntimeCore {
             end += 1;
         }
         if end == start {
+            return false;
+        }
+        if !self.commit.virtual_items.is_empty() {
+            let focused = self.kbd.focus.path();
+            if self.commit.virtual_items.iter().any(|(path, c)| {
+                path_eq_or_under(path, &entry.path)
+                    || (!self
+                        .tree
+                        .id_of_path(path)
+                        .and_then(|id| self.tree.index_of_id(id))
+                        .is_some_and(|i| {
+                            let n = &self.tree.nodes[i];
+                            n.path == path.as_str() && n.virtual_items() && n.hidden()
+                        })
+                        && c.wants_window(path, focused))
+            }) {
+                return false;
+            }
+        }
+        let flags = &prev_summary.flags;
+        if self.tree.has_above
+            || !flags.above_overlays.is_empty()
+            || !flags.above_backdrops.is_empty()
+            || !flags.span_y_nodes.is_empty()
+        {
+            let dep_indices = || {
+                flags
+                    .above_overlays
+                    .iter()
+                    .chain(&flags.above_backdrops)
+                    .chain(&flags.span_y_nodes)
+                    .copied()
+            };
+            if dep_indices().any(|i| i >= old_idx && i < end)
+                || external_deps_touch_range(dep_indices(), &self.tree.nodes, start..end)
+            {
+                return false;
+            }
+        }
+        if !prev_summary.hold_landing.is_empty()
+            && (prev_summary.hold_landing.iter().any(|&i| i >= old_idx && i < end)
+                || (!tx.commit.snaps()
+                    && !self.reduced_motion
+                    && apply::scan::any_landing_hold_changing(
+                        &self.tree.nodes,
+                        self.tree.geom(&self.commit.layout),
+                        &self.scene,
+                        prev_summary,
+                        true,
+                        false,
+                    )))
+        {
+            return false;
+        }
+        if !prev_summary.reveal_text.iter().all(|&ri| {
+            (ri < old_idx || ri >= end)
+                && self.tree.nodes[ri].text().is_none_or(|t| {
+                    t.reveal < 0.0
+                        || self.motion.reveal_caught_up_content(
+                            self.tree.nodes[ri].id,
+                            t.display_str(self.tree.nodes[ri].input.as_deref()),
+                        )
+                })
+        }) {
             return false;
         }
         let in_body = |id: NodeId| {
@@ -544,18 +629,19 @@ impl Measurement<'_> {
         let Some(child_ref) = plans[0].child.as_ref() else {
             return InPlaceAttempt::Skip;
         };
-        let mut cursor = start;
-        if !el_matches_inplace_topology(
-            child_ref,
-            container_idx,
-            self.nodes,
+        let topo_ctx = InPlaceTopoCtx {
+            old_nodes: self.nodes,
+            flattened: &self.memo_reuse.flattened,
+            start,
             end,
-            &mut cursor,
             check_fixed,
             host_cb,
             check_auto_height,
             parent_height_definite,
-        ) || cursor != end
+        };
+        let mut cursor = start;
+        if !el_matches_inplace_topology(&topo_ctx, child_ref, container_idx, 0, &mut cursor)
+            || cursor != end
         {
             return InPlaceAttempt::Skip;
         }
@@ -597,7 +683,7 @@ impl Measurement<'_> {
                 old_node_index: self.node_index,
                 old_cursor: start,
                 committing: self.committing,
-                committed: &empty_committed,
+                committed: &self.memo_reuse.flattened,
                 committed_lists: &empty_committed,
                 committed_siblings: None,
                 parked: None,
@@ -634,6 +720,17 @@ impl Measurement<'_> {
             inner_reused = memo_ctx.reused;
             res
         };
+        #[cfg(debug_assertions)]
+        for span in &inner_reused {
+            debug_assert!(
+                span.same_path && span.old_start >= start && span.old_start + span.len <= end,
+                "in-place retained splice reused span {}..{} outside {}..{}",
+                span.old_start,
+                span.old_start + span.len,
+                start,
+                end,
+            );
+        }
         path_buf.clear();
         self.memo_reuse.path_scratch = path_buf;
 
