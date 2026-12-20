@@ -25,7 +25,7 @@ use crate::split::dense::DenseMap;
 use crate::split::graph::Owner;
 use crate::split::patch::{PatchMaps, patch_data_relocs, write_section, write_sleb128_i64, write_uleb128_u32};
 use crate::split::plan::ModulePlan;
-use crate::split::reloc::{ParsedDataKind, ParsedModule};
+use crate::split::reloc::{ParsedData, ParsedDataKind, ParsedModule};
 
 /// Maximum empty alignment gap (in bytes) bridged with zero bytes between two `main` active
 /// segments. Matches typical 16-byte SIMD/struct alignment without inflating sparse `.rodata`.
@@ -134,7 +134,21 @@ pub(super) fn write_data_section(
     if groups.is_empty() {
         return Ok(());
     }
-    let mut sec = Vec::new();
+    let mut cap = 5usize;
+    for group in groups {
+        let first = &module.data_segments[group.members[0] as usize];
+        let header = match &first.kind {
+            ParsedDataKind::Passive => 1,
+            ParsedDataKind::Active { memory_index, offset_expr, offset_const } => {
+                let mem = if *memory_index == 0 { 1 } else { 6 };
+                let off = if offset_const.is_some() { 7 } else { offset_expr.len() };
+                mem + off
+            }
+        };
+        let payload = if group.members.len() == 1 { first.data.len() } else { group.total_len };
+        cap = cap.saturating_add(header).saturating_add(5).saturating_add(payload);
+    }
+    let mut sec = Vec::with_capacity(cap);
     write_uleb128_u32(groups.len() as u32, &mut sec);
     for group in groups {
         let first = &module.data_segments[group.members[0] as usize];
@@ -157,32 +171,56 @@ pub(super) fn write_data_section(
             }
         }
         if group.members.len() == 1 {
-            let mut data_buf = first.data.clone();
-            patch_data_relocs(module, &first.relocs, patch_maps, func_code_offsets, &mut data_buf)?;
-            write_uleb128_u32(data_buf.len() as u32, &mut sec);
-            sec.extend_from_slice(&data_buf);
+            write_uleb128_u32(first.data.len() as u32, &mut sec);
+            append_patched_segment(module, first, patch_maps, func_code_offsets, &mut sec)?;
             continue;
         }
-        let mut merged = Vec::with_capacity(group.total_len);
+        let mut total_len = 0usize;
         let mut cursor = group.base_offset;
         for &d_idx in &group.members {
             let seg = &module.data_segments[d_idx as usize];
-            let off = match seg.kind {
-                ParsedDataKind::Active { offset_const: Some(o), .. } => o,
-                _ => return Err(CliError::new("non-constant active segment in coalesced data group")),
-            };
+            let off = active_const_offset(&seg.kind)?;
             if off > cursor {
-                merged.resize(merged.len() + (off - cursor) as usize, 0);
+                total_len += (off - cursor) as usize;
             }
-            let mut data_buf = seg.data.clone();
-            patch_data_relocs(module, &seg.relocs, patch_maps, func_code_offsets, &mut data_buf)?;
-            merged.extend_from_slice(&data_buf);
+            total_len += seg.data.len();
             cursor = off.wrapping_add(seg.data.len() as u32);
         }
-        write_uleb128_u32(merged.len() as u32, &mut sec);
-        sec.extend_from_slice(&merged);
+        write_uleb128_u32(total_len as u32, &mut sec);
+        let mut cursor = group.base_offset;
+        for &d_idx in &group.members {
+            let seg = &module.data_segments[d_idx as usize];
+            let off = active_const_offset(&seg.kind)?;
+            if off > cursor {
+                sec.resize(sec.len() + (off - cursor) as usize, 0);
+            }
+            append_patched_segment(module, seg, patch_maps, func_code_offsets, &mut sec)?;
+            cursor = off.wrapping_add(seg.data.len() as u32);
+        }
     }
     write_section(11, &sec, out);
+    Ok(())
+}
+
+fn active_const_offset(kind: &ParsedDataKind) -> Result<u32, CliError> {
+    match kind {
+        ParsedDataKind::Active { offset_const: Some(off), .. } => Ok(*off),
+        _ => Err(CliError::new("non-constant active segment in coalesced data group")),
+    }
+}
+
+fn append_patched_segment(
+    module: &ParsedModule,
+    seg: &ParsedData,
+    patch_maps: &PatchMaps<'_>,
+    func_code_offsets: &DenseMap,
+    sec: &mut Vec<u8>,
+) -> Result<(), CliError> {
+    let seg_start = sec.len();
+    sec.extend_from_slice(&seg.data);
+    if !seg.relocs.is_empty() {
+        patch_data_relocs(module, &seg.relocs, patch_maps, func_code_offsets, &mut sec[seg_start..])?;
+    }
     Ok(())
 }
 
