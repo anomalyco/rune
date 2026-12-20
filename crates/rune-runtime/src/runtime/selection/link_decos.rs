@@ -15,6 +15,85 @@ use line_metrics::{LineMetricsCache, collect_shifted_baselines, dominant_baselin
     crate::text::range_boxes(layout, a, b, false)
 }
 
+const INLINE_LINK_FX: usize = 8;
+const INLINE_UL_LINES: usize = 8;
+const INLINE_REGULAR_SPANS: usize = 16;
+const INLINE_PILL_SPANS: usize = 8;
+
+type LinkFxItem = (u32, u32, LinkPaint, f32, bool);
+type LinkBoxRow = (u32, u32, LinkPaint, f32, bool, Vec<(crate::text::BoundingBox, usize)>);
+
+struct UnderlineLineEntry {
+    line: usize,
+    end: f32,
+    shifted: Vec<(f32, f32, f32)>,
+}
+
+/// Per-line underline cache combining `line_end` and shifted-baseline runs: stores up to
+/// `INLINE_UL_LINES` distinct lines inline on the stack before spilling once to a single `HashMap`.
+enum UnderlineLineCache {
+    Inline { buf: [Option<UnderlineLineEntry>; INLINE_UL_LINES], len: usize },
+    Heap(HashMap<usize, (f32, Vec<(f32, f32, f32)>)>),
+}
+
+impl UnderlineLineCache {
+    const fn new() -> Self {
+        Self::Inline { buf: [const { None }; INLINE_UL_LINES], len: 0 }
+    }
+
+    fn line_underline_geom(
+        &mut self,
+        line: usize,
+        l: &crate::text::LineView<'_>,
+        line_base: f32,
+        bx: (f32, f32),
+    ) -> (f32, f32) {
+        match self {
+            Self::Inline { buf, len } => {
+                for entry in buf[..*len].iter().flatten() {
+                    if entry.line == line {
+                        return (dominant_baseline(&entry.shifted, line_base, bx.0, bx.1), entry.end);
+                    }
+                }
+                let (end, shifted) = compute_underline_line(l, line_base);
+                let run_base = dominant_baseline(&shifted, line_base, bx.0, bx.1);
+                if *len < INLINE_UL_LINES {
+                    buf[*len] = Some(UnderlineLineEntry { line, end, shifted });
+                    *len += 1;
+                } else {
+                    self.spill_insert(line, end, shifted);
+                }
+                (run_base, end)
+            }
+            Self::Heap(map) => {
+                let (end, shifted) = map.entry(line).or_insert_with(|| compute_underline_line(l, line_base));
+                (dominant_baseline(shifted, line_base, bx.0, bx.1), *end)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_insert(&mut self, line: usize, end: f32, shifted: Vec<(f32, f32, f32)>) {
+        let mut map = HashMap::default();
+        if let Self::Inline { buf, len } = self {
+            map.reserve(INLINE_UL_LINES * 2);
+            for entry in buf[..*len].iter_mut().filter_map(Option::take) {
+                map.insert(entry.line, (entry.end, entry.shifted));
+            }
+        }
+        map.insert(line, (end, shifted));
+        *self = Self::Heap(map);
+    }
+}
+
+fn compute_underline_line(l: &crate::text::LineView<'_>, line_base: f32) -> (f32, Vec<(f32, f32, f32)>) {
+    let shifted = collect_shifted_baselines(l, line_base);
+    #[cfg(any(test, feature = "test-helpers"))]
+    count_link_line_end_visits(l);
+    (crate::text::line_end(l), shifted)
+}
+
 /// The link paints to draw this frame, by byte range, with the resting span's `bg_pad`.
 #[doc(hidden)] pub struct LinkFx(#[doc(hidden)] pub Vec<(u32, u32, LinkPaint, f32, bool)>);
 
@@ -33,41 +112,53 @@ impl LinkFx {
     #[doc(hidden)] pub fn decos_piece(&self, piece: &crate::text::Piece<'_>, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
         if self.is_empty() { return; }
         let lines = piece.line_range();
-        if piece.is_whole() { return self.decos_in_lines(piece.layout, lines, len, s, origin, out); }
-        let clipped: Vec<_> = self.0.iter().filter_map(|&(a, b, p, pad, rings)| {
-            let (sa, sb) = piece.clip((a as usize).min(len), (b as usize).min(len))?;
-            Some((sa as u32, sb as u32, p, pad, rings))
-        }).collect();
-        if !clipped.is_empty() { LinkFx(clipped).decos_in_lines(piece.layout, lines, piece.shaped(piece.end), s, origin, out); }
+        if piece.is_whole() { return Self::decos_in_lines(&self.0, piece.layout, lines, len, s, origin, out); }
+        let mut clipped: rune_core::SmallVec<LinkFxItem, INLINE_LINK_FX> = rune_core::SmallVec::new();
+        for &(a, b, p, pad, rings) in &self.0 {
+            if let Some((sa, sb)) = piece.clip((a as usize).min(len), (b as usize).min(len)) {
+                clipped.push((sa as u32, sb as u32, p, pad, rings));
+            }
+        }
+        if !clipped.is_empty() {
+            Self::decos_in_lines(&clipped, piece.layout, lines, piece.shaped(piece.end), s, origin, out);
+        }
     }
 
     /// Backgrounds and underlines (device px, layout top-left at `origin`).
     #[allow(dead_code)]
     #[doc(hidden)] pub fn decos(&self, layout: &BrokenParagraph, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
-        self.decos_in_lines(layout, 0..layout.len(), len, s, origin, out);
+        Self::decos_in_lines(&self.0, layout, 0..layout.len(), len, s, origin, out);
     }
 
-    fn decos_in_lines(&self, layout: &BrokenParagraph, lines: std::ops::Range<usize>, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
-        if lines.is_empty() {
+    #[inline(never)]
+    fn decos_in_lines(items: &[LinkFxItem], layout: &BrokenParagraph, lines: std::ops::Range<usize>, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
+        if lines.is_empty() || items.is_empty() {
             return;
         }
         let mut total_bg = 0usize;
         let mut total_ul = 0usize;
-        let link_boxes: Vec<_> = self.0.iter().filter_map(|&(a, b, p, bg_pad, has_rings)| {
+        let filter_lines = lines.start > 0 || lines.end < layout.len();
+        let mut link_boxes: rune_core::SmallBuf<LinkBoxRow, INLINE_LINK_FX> = rune_core::SmallBuf::new();
+        for &(a, b, p, bg_pad, has_rings) in items {
             let has_bg = p.bg.is_some() || p.ring.is_some();
             if !has_bg && p.underline.is_none() {
-                return None;
+                continue;
             }
-            let bs: Vec<_> = boxes(layout, len, a, b).into_iter().filter(|&(_, li)| lines.contains(&li)).collect();
+            let mut bs = boxes(layout, len, a, b);
+            if filter_lines {
+                bs.retain(|&(_, li)| lines.contains(&li));
+            }
+            if bs.is_empty() {
+                continue;
+            }
             if has_bg { total_bg += bs.len(); }
             if p.underline.is_some() { total_ul += bs.len(); }
-            Some((a, b, p, bg_pad, has_rings, bs))
-        }).collect();
+            link_boxes.push((a, b, p, bg_pad, has_rings, bs));
+        }
         if total_bg == 0 && total_ul == 0 {
             return;
         }
-        let mut line_ends: HashMap<usize, f32> = HashMap::default();
-        let mut shifted_baselines: HashMap<usize, Vec<(f32, f32, f32)>> = HashMap::default();
+        let mut ul_lines: Option<UnderlineLineCache> = None;
         let mut line_metrics = (total_bg > 1).then(LineMetricsCache::default);
         let mut bg_index: Option<BgIndex> = None;
         let mut ul_index = (total_ul > 1).then(|| UnderlineIndex::build(out));
@@ -140,14 +231,10 @@ impl LinkFx {
                 }
                 if let (Some(c), Some(l)) = (p.underline, &l) {
                     let line_base = l.metrics().baseline;
-                    let shifted = shifted_baselines.entry(line).or_insert_with(|| collect_shifted_baselines(l, line_base));
-                    let run_base = dominant_baseline(shifted, line_base, bx0, bx1);
+                    let (run_base, end) = ul_lines
+                        .get_or_insert_with(UnderlineLineCache::new)
+                        .line_underline_geom(line, l, line_base, (bx0, bx1));
                     let y = (origin[1] + run_base + 2.0 * s).round();
-                    let end = *line_ends.entry(line).or_insert_with(|| {
-                        #[cfg(any(test, feature = "test-helpers"))]
-                        count_link_line_end_visits(l);
-                        crate::text::line_end(l)
-                    });
                     let (x0, x1) = crate::text::underline_edges_with_end(end, origin[0], bb.x0, bb.x1);
                     let w = x1 - x0;
                     let found = match ul_index.as_ref() {
@@ -181,6 +268,7 @@ impl RuntimeCore {
     /// Like [`Self::span_boxes_indexed`], substituting the drawn pill chip rect(s) (including
     /// leading image/icon and horizontal padding, excluding outer margin) for any span whose
     /// `(start, end)` matches a non-bare [`PillChip`](crate::text::PillChip) on `n`.
+    #[inline]
     #[doc(hidden)] pub fn link_boxes_with_pills(
         &self,
         n: &Node,
@@ -188,18 +276,28 @@ impl RuntimeCore {
         z: f32,
         spans: impl IntoIterator<Item = (usize, u32, u32)>,
     ) -> Vec<(usize, [f32; 4])> {
+        self.link_boxes_with_pills_dyn(n, rect, z, &mut spans.into_iter())
+    }
+
+    #[inline(never)]
+    pub(super) fn link_boxes_with_pills_dyn(
+        &self,
+        n: &Node,
+        rect: [f32; 4],
+        z: f32,
+        spans: &mut dyn Iterator<Item = (usize, u32, u32)>,
+    ) -> Vec<(usize, [f32; 4])> {
         let Some(spec) = n.text_spec() else { return Vec::new() };
         if spec.positioned().is_some() {
-            return self.span_boxes_indexed(n, rect, z, spans);
+            return self.span_boxes_indexed_dyn(n, rect, z, false, spans);
         }
         let Some(laid) = n.text_layout() else { return Vec::new() };
         let flow = laid.view();
         let s = self.env.scale;
         let [ox, oy] = super::links::origin(self.node_inset(n), spec, flow, rect, s, z);
         let px = s / z.max(1e-4);
-        let mut out = Vec::new();
-        let mut regular = Vec::new();
-        let mut pill_spans = Vec::new();
+        let mut regular: rune_core::SmallVec<(usize, u32, u32), INLINE_REGULAR_SPANS> = rune_core::SmallVec::new();
+        let mut pill_spans: rune_core::SmallVec<(usize, usize), INLINE_PILL_SPANS> = rune_core::SmallVec::new();
         for (k, start, end) in spans {
             if let Some(orig_pi) = spec.cold.pills.iter().position(|p| p.bare.is_none() && p.start == start && p.end == end) {
                 pill_spans.push((k, orig_pi));
@@ -208,18 +306,29 @@ impl RuntimeCore {
             }
         }
         let had_regular = !regular.is_empty();
-        if had_regular {
-            out.extend(self.span_boxes_indexed(n, rect, z, regular));
-        }
+        let mut out = if had_regular {
+            self.span_boxes_indexed_dyn(n, rect, z, false, &mut regular.iter().copied())
+        } else {
+            Vec::new()
+        };
         if !pill_spans.is_empty() {
             let mut found = Vec::new();
+            let mut piece_pills = Vec::new();
+            let mut drawn_pills = Vec::new();
             for piece in flow.pieces() {
-                let pills_here = piece.pills(&spec.cold.pills);
-                let drawn_pills = n.elided.map(|e| e.pills(&pills_here));
-                let pills = drawn_pills.as_deref().unwrap_or(&pills_here);
-                if pills.iter().all(|p| p.bare.is_some()) {
+                let pills_here = piece.pills_into(&spec.cold.pills, &mut piece_pills);
+                if pills_here.iter().all(|p| p.bare.is_some()) {
                     continue;
                 }
+                let pills = if let Some(e) = n.elided {
+                    e.pills_into(pills_here, &mut drawn_pills);
+                    if drawn_pills.iter().all(|p| p.bare.is_some()) {
+                        continue;
+                    }
+                    drawn_pills.as_slice()
+                } else {
+                    pills_here
+                };
                 found.clear();
                 crate::text::pill_chip_boxes(piece.layout, piece.line_range(), pills, spec.style.size, s, [piece.x, piece.y], &mut found);
                 for &(local_pi, r) in &found {
@@ -276,11 +385,17 @@ impl RuntimeCore {
             (x0, (rect[2] - ins[2] * z).max(x0))
         });
         let px = s / z.max(1e-4);
-        let (mut out, mut found) = (Vec::new(), Vec::new());
+        let (mut out, mut found, mut piece_pills, mut drawn_pills) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for piece in flow.pieces() {
-            let pills_here = piece.pills(&spec.cold.pills);
-            let drawn_pills = n.elided.map(|e| e.pills(&pills_here));
-            let pills = drawn_pills.as_deref().unwrap_or(&pills_here);
+            let pills_here = piece.pills_into(&spec.cold.pills, &mut piece_pills);
+            if !pills_here.iter().any(said) { continue; }
+            let pills = if let Some(e) = n.elided {
+                e.pills_into(pills_here, &mut drawn_pills);
+                if !drawn_pills.iter().any(said) { continue; }
+                drawn_pills.as_slice()
+            } else {
+                pills_here
+            };
             found.clear();
             crate::text::bare_icons_in_lines(piece.layout, piece.line_range(), pills, s, [piece.x, piece.y], &mut found);
             for &(k, at, size) in &found {
@@ -333,11 +448,17 @@ impl RuntimeCore {
         if !(px > 0.0 && px.is_finite() && ox.is_finite() && oy.is_finite()) { return None; }
         let py = (uy - oy) * px;
         let margin = (spec.style.line_px() * s * 4.0).max(128.0);
-        let mut found = Vec::new();
+        let (mut found, mut piece_pills, mut drawn_pills) = (Vec::new(), Vec::new(), Vec::new());
         for piece in flow.pieces_in(py - margin, py + margin) {
-            let pills_here = piece.pills(&spec.cold.pills);
-            let drawn_pills = n.elided.map(|e| e.pills(&pills_here));
-            let pills = drawn_pills.as_deref().unwrap_or(&pills_here);
+            let pills_here = piece.pills_into(&spec.cold.pills, &mut piece_pills);
+            if !pills_here.iter().any(is_replaced) { continue; }
+            let pills = if let Some(e) = n.elided {
+                e.pills_into(pills_here, &mut drawn_pills);
+                if !drawn_pills.iter().any(is_replaced) { continue; }
+                drawn_pills.as_slice()
+            } else {
+                pills_here
+            };
             found.clear();
             crate::text::bare_icons_in_lines(piece.layout, piece.line_range(), pills, s, [piece.x, piece.y], &mut found);
             for &(k, at, size) in &found {
