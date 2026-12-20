@@ -1,7 +1,7 @@
 //! Application-owned graph state, configuration, and node/edge CRUD.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 
 use rune::{Live, LiveShape, Path, Shape};
@@ -673,9 +673,62 @@ impl NodeGraphState {
 
     /// Removes every edge whose ID appears in `ids`, returning the IDs actually removed.
     pub fn remove_edges(&mut self, ids: &[GraphEdgeId]) -> Vec<GraphEdgeId> {
-        let mut out = Vec::with_capacity(ids.len());
+        const SMALL_REMOVE_LIMIT: usize = 8;
+        if ids.is_empty() || self.edges.is_empty() {
+            return Vec::new();
+        }
+        if ids.len() < SMALL_REMOVE_LIMIT {
+            let mut matched = [false; SMALL_REMOVE_LIMIT];
+            let mut any_removed = false;
+            self.edges.retain(|e| {
+                let Some(pos) = ids.iter().position(|id| id == &e.id) else {
+                    return true;
+                };
+                matched[pos] = true;
+                any_removed = true;
+                self.edge_strokes.remove(&e.id);
+                self.edge_markers.remove(&e.id);
+                self.selected_edges.remove(&e.id);
+                if self.hovered_edge.as_ref() == Some(&e.id) {
+                    self.hovered_edge = None;
+                }
+                false
+            });
+            if !any_removed {
+                return Vec::new();
+            }
+            self.sync_live_shapes();
+            return ids
+                .iter()
+                .enumerate()
+                .filter_map(|(i, id)| matched[i].then(|| id.clone()))
+                .collect();
+        }
+        // SipHash set: edge IDs may originate from untrusted app or serialized graph payloads.
+        let mut wanted: HashSet<&GraphEdgeId> = ids.iter().collect();
+        let initial_len = wanted.len();
+        self.edges.retain(|e| {
+            if !wanted.remove(&e.id) {
+                return true;
+            }
+            self.edge_strokes.remove(&e.id);
+            self.edge_markers.remove(&e.id);
+            self.selected_edges.remove(&e.id);
+            if self.hovered_edge.as_ref() == Some(&e.id) {
+                self.hovered_edge = None;
+            }
+            false
+        });
+        let removed_count = initial_len - wanted.len();
+        if removed_count == 0 {
+            return Vec::new();
+        }
+        self.sync_live_shapes();
+        // `wanted` holds only requested IDs absent from `self.edges`; re-inserting emits each
+        // removed ID once in first-seen `ids` order.
+        let mut out = Vec::with_capacity(removed_count);
         for id in ids {
-            if self.remove_edge(id).is_some() {
+            if wanted.insert(id) {
                 out.push(id.clone());
             }
         }
@@ -689,16 +742,15 @@ impl NodeGraphState {
         if self.selected_nodes.is_empty() && self.selected_edges.is_empty() {
             return changes;
         }
-        let node_ids: Vec<GraphNodeId> = self.selected_nodes.iter().cloned().collect();
-        let mut edge_ids: Vec<GraphEdgeId> = self.selected_edges.iter().cloned().collect();
-        if !node_ids.is_empty() {
+        if !self.selected_nodes.is_empty() {
+            let node_ids: Vec<GraphNodeId> = self.selected_nodes.iter().cloned().collect();
             let (ids, removed_edges) = self.remove_nodes(&node_ids);
             if !ids.is_empty() {
                 changes.push(NodeGraphChange::RemoveNodes { ids, removed_edges });
             }
         }
-        edge_ids.retain(|id| self.edges.iter().any(|e| &e.id == id));
-        if !edge_ids.is_empty() {
+        if !self.selected_edges.is_empty() {
+            let edge_ids: Vec<GraphEdgeId> = self.selected_edges.iter().cloned().collect();
             let ids = self.remove_edges(&edge_ids);
             if !ids.is_empty() {
                 changes.push(NodeGraphChange::RemoveEdges { ids });
