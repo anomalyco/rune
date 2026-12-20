@@ -1,10 +1,13 @@
 //! SVG `<text>`, `<tspan>`, `<tref>`, and `<foreignObject>` plain-text layout & outline emission.
 
+use std::ops::Range;
+use std::rc::Rc;
+
 use crate::geom::Transform;
 
 use crate::compile::defs::DefsTable;
 use crate::compile::style::{DominantBaseline, InheritedStyle, TextAnchor};
-use crate::css::{ResolvedProps, Stylesheet};
+use crate::css::{PropId, ResolvedProps, Stylesheet};
 use crate::limits::{CompileBudget, SvgError};
 use crate::path_stroke::PathBuf;
 use crate::xml::{Length, NodeId, NodeKind, NsKind, XmlDoc};
@@ -19,7 +22,7 @@ pub(crate) struct StyledGlyphPath {
 
 pub(crate) struct TextSpanRun {
     pub(crate) text: String,
-    pub(crate) style: InheritedStyle,
+    pub(crate) style: Rc<InheritedStyle>,
     pub(crate) new_x: Option<f32>,
     pub(crate) new_y: Option<f32>,
     pub(crate) dx: f32,
@@ -88,9 +91,9 @@ pub(crate) fn compile_text_element(
     }
 
     // Group runs into positioned chunks (each explicit `x` or `y` starts a new SVG text chunk
-    // anchored independently by `text-anchor`).
-    let mut chunks: Vec<(f32, f32, TextAnchor, Vec<(Option<PathBuf>, InheritedStyle, f32, f32, f32)>)> =
-        Vec::new();
+    // anchored independently by `text-anchor`), stored contiguously in CSR order via `chunk.range`.
+    let mut chunk_items: Vec<ChunkItem> = Vec::new();
+    let mut chunks: Vec<TextChunk> = Vec::new();
     let mut cur_x = base_x + base_dx;
     let mut cur_y = base_y + base_dy;
 
@@ -106,7 +109,12 @@ pub(crate) fn compile_text_element(
         cur_y += run.dy;
 
         if starts_chunk {
-            chunks.push((cur_x, cur_y, run.style.text_anchor, Vec::new()));
+            let start = chunk_items.len();
+            chunks.push(TextChunk {
+                anchor: run.style.text_anchor,
+                total_adv: 0.0,
+                range: start..start,
+            });
         }
 
         let Some(face) = fonts.select_face(&run.style.font_family, run.style.font_weight, run.style.font_italic) else {
@@ -121,33 +129,56 @@ pub(crate) fn compile_text_element(
             cur_x,
             cur_y,
         ) {
-            let baseline_shift = dominant_baseline_offset(run.style.dominant_baseline, ascent, descent, run.style.font_size);
             if let Some(chunk) = chunks.last_mut() {
-                chunk.3.push((path_opt, run.style, adv, baseline_shift, cur_x));
+                chunk.total_adv += adv;
+                if let Some(path) = path_opt {
+                    let baseline_dy = dominant_baseline_offset(
+                        run.style.dominant_baseline,
+                        ascent,
+                        descent,
+                        run.style.font_size,
+                    );
+                    chunk_items.push(ChunkItem {
+                        path,
+                        style: run.style,
+                        baseline_dy,
+                    });
+                    chunk.range.end = chunk_items.len();
+                }
             }
             cur_x += adv;
         }
     }
 
-    let mut out = Vec::new();
-    for (_cx, _cy, anchor, items) in chunks {
-        let total_adv: f32 = items.iter().map(|i| i.2).sum();
-        let anchor_dx = match anchor {
+    if chunk_items.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut out = Vec::with_capacity(chunk_items.len());
+    let mut items = chunk_items.into_iter();
+    for chunk in chunks {
+        if chunk.range.is_empty() {
+            continue;
+        }
+        let anchor_dx = match chunk.anchor {
             TextAnchor::Start => 0.0,
-            TextAnchor::Middle => -total_adv * 0.5,
-            TextAnchor::End => -total_adv,
+            TextAnchor::Middle => -chunk.total_adv * 0.5,
+            TextAnchor::End => -chunk.total_adv,
         };
-        for (path_opt, style, _adv, baseline_dy, _) in items {
-            let Some(mut path) = path_opt else { continue };
-            if anchor_dx.abs() > 1e-4 || baseline_dy.abs() > 1e-4 {
-                let shift = Transform::new(1.0, 0.0, 0.0, 1.0, anchor_dx, baseline_dy);
-                if !path.transform_in_place(shift) {
+        for mut item in items.by_ref().take(chunk.range.len()) {
+            if anchor_dx.abs() > 1e-4 || item.baseline_dy.abs() > 1e-4 {
+                let shift = Transform::new(1.0, 0.0, 0.0, 1.0, anchor_dx, item.baseline_dy);
+                if !item.path.transform_in_place(shift) {
                     continue;
                 }
             }
-            out.push(StyledGlyphPath { path, style });
+            out.push(StyledGlyphPath {
+                path: item.path,
+                style: Rc::unwrap_or_clone(item.style),
+            });
         }
     }
+    debug_assert!(items.as_slice().is_empty());
     Ok(out)
 }
 
@@ -165,6 +196,90 @@ struct PendingPos {
     dy: f32,
 }
 
+struct TextChunk {
+    anchor: TextAnchor,
+    total_adv: f32,
+    range: Range<usize>,
+}
+
+struct ChunkItem {
+    path: PathBuf,
+    style: Rc<InheritedStyle>,
+    baseline_dy: f32,
+}
+
+enum Frame {
+    Child(NodeId, Rc<InheritedStyle>),
+    PopElement {
+        saved_pending: PendingPos,
+        runs_before: usize,
+    },
+}
+
+/// Bitmask of [`PropId`] variants that never mutate [`InheritedStyle`].
+///
+/// Mirrors `LOCAL_MASK | IGNORED_MASK` in `InheritedStyle::apply_props_cow`
+/// (which is `pub(super)` to `crate::compile`). Any newly added inherited
+/// property stays outside this mask and therefore conservatively triggers CoW.
+const NON_INHERITED_PROP_MASK: u64 = PropId::Opacity.bit()
+    | PropId::MixBlendMode.bit()
+    | PropId::Display.bit()
+    | PropId::VectorEffect.bit()
+    | PropId::ClipPath.bit()
+    | PropId::Mask.bit()
+    | PropId::Filter.bit()
+    | PropId::Isolation.bit()
+    | PropId::MaskType.bit()
+    | PropId::StopColor.bit()
+    | PropId::StopOpacity.bit()
+    | PropId::FloodColor.bit()
+    | PropId::FloodOpacity.bit()
+    | PropId::WordSpacing.bit()
+    | PropId::ColorInterpolationFilters.bit()
+    | PropId::Overflow.bit();
+
+/// Applies `xml:space` and resolved `props` to `style` copy-on-write, returning
+/// `true` while the element remains rendered (`display != none` and `visible`).
+fn apply_text_style_cow(
+    style: &mut Rc<InheritedStyle>,
+    props: &ResolvedProps<'_>,
+    xml_space: Option<&str>,
+    vp: [f32; 2],
+) -> bool {
+    if props
+        .get(PropId::Display)
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
+    {
+        return false;
+    }
+    if let Some(sp) = xml_space {
+        let preserve = sp == "preserve";
+        if preserve != style.xml_space_preserve {
+            Rc::make_mut(style).xml_space_preserve = preserve;
+        }
+    }
+    if props.mask() & !NON_INHERITED_PROP_MASK != 0 {
+        Rc::make_mut(style).apply_props(props, None, vp);
+    }
+    style.visible
+}
+
+/// Pushes a sibling chain ending at `cid` (a container's `last_child`) onto `stack` in reverse
+/// document order,
+/// sharing `style` via `Rc::clone` for preceding pushes and moving it into the final push.
+fn push_children_rev(
+    doc: &XmlDoc,
+    mut cid: NodeId,
+    style: Rc<InheritedStyle>,
+    stack: &mut Vec<Frame>,
+) {
+    while let Some(prev) = doc.node(cid).prev_sibling {
+        stack.push(Frame::Child(cid, Rc::clone(&style)));
+        cid = prev;
+    }
+    stack.push(Frame::Child(cid, style));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_text_runs(
     doc: &XmlDoc,
@@ -177,20 +292,14 @@ pub(crate) fn collect_text_runs(
     budget: &mut CompileBudget,
     runs: &mut Vec<TextSpanRun>,
 ) -> Result<(), SvgError> {
-    enum Frame {
-        Child(NodeId, InheritedStyle),
-        PopElement {
-            saved_pending: PendingPos,
-            runs_before: usize,
-        },
-    }
+    let Some(root_last_child) = doc.node(root).last_child else {
+        trim_trailing_default_ws(runs);
+        return Ok(());
+    };
 
     let mut ancestors: Vec<NodeId> = base_ancestors.to_vec();
     let mut stack: Vec<Frame> = Vec::new();
-    let children: Vec<NodeId> = doc.children(root).collect();
-    for cid in children.into_iter().rev() {
-        stack.push(Frame::Child(cid, base_style.clone()));
-    }
+    push_children_rev(doc, root_last_child, Rc::new(base_style.clone()), &mut stack);
 
     let mut ws_state = WsStreamState::default();
     let mut pending = PendingPos::default();
@@ -229,12 +338,16 @@ pub(crate) fn collect_text_runs(
                             continue;
                         }
                         ancestors.push(nid);
-                        if let Some(sp) = doc.xml_attr(nid, "space") {
-                            style.xml_space_preserve = sp == "preserve";
-                        }
                         sheet.resolve_props_into(doc, &ancestors, budget, &mut props)?;
-                        let local = style.apply_props(&props, None, vp);
-                        if local.display_none || !style.visible {
+                        let last_child = doc.node(nid).last_child;
+                        if (t != "tref" && last_child.is_none())
+                            || !apply_text_style_cow(
+                                &mut style,
+                                &props,
+                                doc.xml_attr(nid, "space"),
+                                vp,
+                            )
+                        {
                             ancestors.pop();
                             continue;
                         }
@@ -266,6 +379,10 @@ pub(crate) fn collect_text_runs(
                             continue;
                         }
 
+                        let Some(last_child) = last_child else {
+                            ancestors.pop();
+                            continue;
+                        };
                         let saved_pending = pending;
                         let runs_before = runs.len();
                         if let Some(x) = ex {
@@ -281,10 +398,7 @@ pub(crate) fn collect_text_runs(
                             saved_pending,
                             runs_before,
                         });
-                        let sub: Vec<NodeId> = doc.children(nid).collect();
-                        for cid in sub.into_iter().rev() {
-                            stack.push(Frame::Child(cid, style.clone()));
-                        }
+                        push_children_rev(doc, last_child, style, &mut stack);
                     }
                     NodeKind::Element { .. } => {}
                 }
