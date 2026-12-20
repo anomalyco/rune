@@ -379,7 +379,8 @@ fn rest_release_skips_protected_node_kinds() {
     let focus_i = node_idx(&rt, "off-focused");
     let focus_path = rt.core().tree.nodes[focus_i].path.to_string();
     rt.core_mut().select_span(sel_i, sel_i);
-    assert!(rt.set_focus(Some(focus_path), false));
+    rt.set_focus(Some(focus_path), false);
+    assert_eq!(rt.core().focused_index(), Some(focus_i));
     assert!(!rt.core().paint.was_seen(sel_i, false));
     assert!(!rt.core().paint.was_seen(focus_i, false));
     assert!(
