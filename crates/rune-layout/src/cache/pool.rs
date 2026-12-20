@@ -716,10 +716,8 @@ mod tests {
         assert_eq!(pool.heap_bytes(), slab_bytes(&pool));
 
         let mut oof = OofCandidates::new();
-        let mut ref_vec = Vec::new();
         for cand in [c1, c2, c3] {
             oof.push(cand);
-            ref_vec.push(cand);
         }
         let mut out = LayoutOutput::from_outer_size(Size::new(50.0, 20.0));
         out.oof_candidates = oof;
@@ -727,7 +725,8 @@ mod tests {
         assert!(is_cold_only(ov));
 
         let expected_slab = slab_bytes(&pool);
-        let expected_oof = ref_vec.capacity() * core::mem::size_of::<OofCandidate>();
+        // `store_masked` borrows `&LayoutOutput` and clones the 3-item `Vec` with exact capacity 3.
+        let expected_oof = 3 * core::mem::size_of::<OofCandidate>();
         assert_eq!(
             pool.cold_final(ov)
                 .expect("cold final")

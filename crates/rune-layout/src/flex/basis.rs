@@ -13,6 +13,7 @@ use crate::types::{
     AlignItemsKeyword, AlignSelf, BoxSizing, Display, FlexWrap, LayoutOutput, SizingMode,
 };
 
+use super::setup::subtree_height_monotonic;
 use super::{AlgoConstants, BaseWait, FlexResumeState, FlexStep, measure_input};
 
 #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -210,7 +211,8 @@ pub(super) fn step_flex_base_size(
                                         cs.display() == Display::Flex
                                             && cs.flex_wrap() == FlexWrap::NoWrap
                                             && cs.aspect_ratio().is_none()
-                                    })))) =>
+                                    }
+                                    && subtree_height_monotonic(solver.store, slot))))) =>
                 {
                     f32::NAN
                 }

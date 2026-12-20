@@ -777,3 +777,91 @@ fn nested_uniform_grid_incremental_dirty_and_rescan_parity() {
     });
     assert_tree_parity(&st, &cold3, &slots3, &cs3, "nested_uniform_frame3");
 }
+
+#[test]
+fn deferred_min_content_stays_eager_for_non_monotonic_wrapped_descendants() {
+    let build = |wrap_in_col: bool| {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let g0 = add_node(
+            &mut st,
+            10,
+            10,
+            fixed(FlexDirection::Row, 80.0, 20.0),
+            None,
+            &[],
+        );
+        let g1 = add_node(
+            &mut st,
+            11,
+            11,
+            fixed(FlexDirection::Row, 80.0, 20.0),
+            None,
+            &[],
+        );
+        let mut g_s = LayoutStyle::rune_base(FlexDirection::Column);
+        g_s.set_flex_wrap(FlexWrap::Wrap);
+        g_s.set_flex_shrink(0.0);
+        let g = add_node(&mut st, 12, 12, g_s, None, &[g0, g1]);
+
+        let mut t_kids = Vec::new();
+        for i in 0..4u64 {
+            t_kids.push(add_node(
+                &mut st,
+                20 + i,
+                (20 + i) as u32,
+                fixed(FlexDirection::Row, 40.0, 30.0),
+                None,
+                &[],
+            ));
+        }
+        let mut t_s = LayoutStyle::rune_base(FlexDirection::Row);
+        t_s.set_flex_wrap(FlexWrap::Wrap);
+        t_s.set_flex_shrink(1.0);
+        t_s.set_min_width(length(0.0));
+        let t = add_node(&mut st, 25, 25, t_s, None, &t_kids);
+
+        let mut c_s = LayoutStyle::rune_base(FlexDirection::Row);
+        c_s.set_flex_wrap(FlexWrap::NoWrap);
+        c_s.set_overflow(Overflow::Visible, Overflow::Visible);
+        c_s.set_flex_grow(0.0);
+        c_s.set_flex_shrink(1.0);
+        let c = add_node(&mut st, 30, 30, c_s, None, &[g, t]);
+
+        let top_child = if wrap_in_col {
+            let mut w_s = LayoutStyle::rune_base(FlexDirection::Column);
+            w_s.set_flex_wrap(FlexWrap::NoWrap);
+            w_s.set_flex_shrink(1.0);
+            add_node(&mut st, 31, 31, w_s, None, &[c])
+        } else {
+            c
+        };
+        let p = add_node(
+            &mut st,
+            1,
+            0,
+            fixed(FlexDirection::Column, 200.0, 500.0),
+            None,
+            &[top_child],
+        );
+        st.finish_flatten();
+        (st, p, top_child, c)
+    };
+
+    for wrap_in_col in [false, true] {
+        let (mut st, p, top_child, c) = build(wrap_in_col);
+        st.compute_layout(p, Size::MAX_CONTENT, |inp, _, s| {
+            compute_leaf_layout(inp, s, |_, _| Size::ZERO)
+        });
+        assert_eq!(
+            st.box_layout(c).h,
+            120.0,
+            "wrap_in_col={wrap_in_col}: C height"
+        );
+        assert_eq!(
+            st.box_layout(top_child).h,
+            120.0,
+            "wrap_in_col={wrap_in_col}: top_child height"
+        );
+    }
+}

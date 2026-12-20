@@ -269,6 +269,9 @@ pub(crate) struct SolverScratch {
     pub(crate) flex_lines: Vec<FlexLineRange>,
     pub(crate) flex_unfrozen: Vec<u32>,
     pub(crate) order_keys: Vec<(u64, u32)>,
+    /// Per-solve memo for `subtree_height_monotonic`: `0 = unknown, 1 = monotonic, 2 = non-monotonic`.
+    pub(crate) height_mono: Vec<u8>,
+    pub(crate) height_mono_stack: Vec<(u32, u32)>,
     #[cfg(any(feature = "css-grid", test))]
     pub(crate) grid_cols: Vec<GridTrackState>,
     #[cfg(any(feature = "css-grid", test))]
@@ -298,6 +301,7 @@ pub(crate) struct SolverScratch {
     peak_flex_lines: usize,
     pub(crate) peak_flex_unfrozen: usize,
     pub(crate) peak_order_keys: usize,
+    pub(crate) peak_height_mono: usize,
     #[cfg(any(feature = "css-grid", test))]
     peak_grid_cols: usize,
     #[cfg(any(feature = "css-grid", test))]
@@ -406,6 +410,8 @@ impl SolverScratch {
             flex_lines: Vec::new(),
             flex_unfrozen: Vec::new(),
             order_keys: Vec::new(),
+            height_mono: Vec::new(),
+            height_mono_stack: Vec::new(),
             #[cfg(any(feature = "css-grid", test))]
             grid_cols: Vec::new(),
             #[cfg(any(feature = "css-grid", test))]
@@ -435,6 +441,7 @@ impl SolverScratch {
             peak_flex_lines: 0,
             peak_flex_unfrozen: 0,
             peak_order_keys: 0,
+            peak_height_mono: 0,
             #[cfg(any(feature = "css-grid", test))]
             peak_grid_cols: 0,
             #[cfg(any(feature = "css-grid", test))]
@@ -463,6 +470,8 @@ impl SolverScratch {
         self.flex_lines.clear();
         self.flex_unfrozen.clear();
         self.order_keys.clear();
+        self.height_mono.clear();
+        self.height_mono_stack.clear();
         #[cfg(any(feature = "css-grid", test))]
         {
             self.grid_cols.clear();
@@ -544,6 +553,8 @@ impl SolverScratch {
             + self.flex_lines.capacity() * size_of::<FlexLineRange>()
             + self.flex_unfrozen.capacity() * size_of::<u32>()
             + self.order_keys.capacity() * size_of::<(u64, u32)>()
+            + self.height_mono.capacity() * size_of::<u8>()
+            + self.height_mono_stack.capacity() * size_of::<(u32, u32)>()
             + grid_bytes
             + self.oof_list.capacity() * size_of::<OofCandidate>()
             + block_bytes
@@ -569,6 +580,11 @@ impl SolverScratch {
             shrink_scratch_vec(&mut self.flex_lines, &mut self.peak_flex_lines, 16);
             shrink_scratch_vec(&mut self.flex_unfrozen, &mut self.peak_flex_unfrozen, 32);
             shrink_scratch_vec(&mut self.order_keys, &mut self.peak_order_keys, 16);
+            shrink_scratch_vec(&mut self.height_mono, &mut self.peak_height_mono, 64);
+            self.height_mono_stack.clear();
+            if self.height_mono_stack.capacity() > 64 {
+                self.height_mono_stack.shrink_to(64);
+            }
             #[cfg(any(feature = "css-grid", test))]
             {
                 shrink_scratch_vec(&mut self.grid_cols, &mut self.peak_grid_cols, 32);
