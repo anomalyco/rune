@@ -386,7 +386,7 @@ impl<S> HotViewSlot<S> {
     pub fn poll(&self, state: &mut S, clock: f64, tx: &mut crate::Tx) -> bool {
         let Some(poll) = self.table.poll else { return false };
         let fb = (self.table.generation != self.fallback.generation).then_some(self.fallback.poll).flatten();
-        call_hook_with_fallback("poll", fb.is_some(), &mut |use_fb: bool| {
+        call_hook_with_fallback("poll", fb.is_some(), false, &mut |use_fb: bool| {
             if use_fb { fb.is_some_and(|f| f(state, clock, tx)) } else { poll(state, clock, tx) }
         })
     }
@@ -397,7 +397,7 @@ impl<S> HotViewSlot<S> {
         let Some(on_key) = self.table.on_key else { return false };
         let fb = (self.table.generation != self.fallback.generation).then_some(self.fallback.on_key).flatten();
         let mut event = Some(event);
-        call_hook_with_fallback("on_key", fb.is_some(), &mut |use_fb: bool| {
+        call_hook_with_fallback("on_key", fb.is_some(), false, &mut |use_fb: bool| {
             if use_fb {
                 fb.zip(event.take()).is_some_and(|(f, ev)| f(state, ev, tx))
             } else {
@@ -412,7 +412,7 @@ impl<S> HotViewSlot<S> {
         let Some(setup) = self.table.setup else { return };
         let fb = (self.table.generation != self.fallback.generation).then_some(self.fallback.setup).flatten();
         let mut waker = Some(waker);
-        call_hook_with_fallback("setup", fb.is_some(), &mut |use_fb: bool| {
+        call_hook_with_fallback("setup", fb.is_some(), true, &mut |use_fb: bool| {
             if use_fb {
                 if let (Some(f), Some(w)) = (fb, waker.take()) { f(state, w); }
             } else if let Some(w) = waker.as_ref() {
@@ -596,11 +596,13 @@ fn call_view_with_fallback(run: &mut dyn FnMut(bool) -> crate::El) -> crate::El 
 fn call_hook_with_fallback(
     name: &str,
     has_fallback: bool,
+    drop_payload_first: bool,
     run: &mut dyn FnMut(bool) -> bool,
 ) -> bool {
     match catch_unwind(AssertUnwindSafe(|| run(false))) {
         Ok(result) => result,
-        Err(_) => {
+        Err(payload) => {
+            let _payload = if drop_payload_first { drop(payload); None } else { Some(payload) };
             eprintln!("rune-hot: reloaded cdylib {name} panicked; falling back to startup {name}");
             has_fallback && catch_unwind(AssertUnwindSafe(|| run(true))).unwrap_or(false)
         }
