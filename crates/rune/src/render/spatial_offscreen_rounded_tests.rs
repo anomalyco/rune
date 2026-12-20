@@ -8,7 +8,7 @@ use rune_motion::NodeId;
 use rune_paint::{Instance, NO_CLIP};
 use rune_runtime::runtime::paint::inh;
 use rune_runtime::runtime::paint::spatial::{
-    PrevSpatialScope, SpatialEntry, SpatialKeepReuse, SpatialKind, SpatialTree,
+    PrevSpatialScope, SpatialEntry, SpatialKind, SpatialTree,
     rect_disjoint_from_cull, with_spatial_nodes_enabled,
 };
 use rune_runtime_paint::runtime::paint::keep::layout_shift::offscreen::take_offscreen_subtree_skip_ranges;
@@ -356,7 +356,8 @@ fn cull_shift_reuse_rejects_intersecting_and_unbounded_cull() {
     sp.active_stack.push((1, 1));
 
     assert_eq!(sp.active_cull_local_rect(), Some(cur));
-    assert_eq!(sp.keep_reuse_mode(2, 2), SpatialKeepReuse::CullShifted(prev, cur));
+    assert!(!sp.can_reuse_keep_node(2, 2));
+    assert_eq!(sp.keep_cull_shifted_rects(2, 2), Some((prev, cur)));
     assert!(!rect_disjoint_from_cull([0.0, 400.0, 400.0, 460.0], cur, 3.0));
     assert!(!rect_disjoint_from_cull([0.0, 782.0, 400.0, 840.0], cur, 3.0));
     assert!(rect_disjoint_from_cull([0.0, 784.0, 400.0, 840.0], cur, 3.0));
@@ -366,15 +367,18 @@ fn cull_shift_reuse_rejects_intersecting_and_unbounded_cull() {
     for bad in [NO_CLIP, [0.0; 4], [0.0, f32::NAN, 400.0, 780.0], [0.0, f32::NEG_INFINITY, 400.0, 780.0]] {
         sp.entries[1].cull_local_rect = bad;
         assert_eq!(sp.active_cull_local_rect(), None, "bad={bad:?}");
-        assert_eq!(sp.keep_reuse_mode(2, 2), SpatialKeepReuse::None, "bad={bad:?}");
+        assert!(!sp.can_reuse_keep_node(2, 2), "bad={bad:?}");
+        assert_eq!(sp.keep_cull_shifted_rects(2, 2), None, "bad={bad:?}");
     }
     sp.entries[1].cull_local_rect = cur;
     sp.entries[1].kind = SpatialKind::Sticky;
     sp.prev_scopes[1].kind = SpatialKind::Sticky;
-    assert_eq!(sp.keep_reuse_mode(2, 2), SpatialKeepReuse::None);
+    assert!(!sp.can_reuse_keep_node(2, 2));
+    assert_eq!(sp.keep_cull_shifted_rects(2, 2), None);
 
     sp.entries[1].kind = SpatialKind::Scroll;
     sp.prev_scopes[1].kind = SpatialKind::Scroll;
     sp.entries[1].cull_local_rect = prev;
-    assert_eq!(sp.keep_reuse_mode(2, 2), SpatialKeepReuse::Exact);
+    assert!(sp.can_reuse_keep_node(2, 2));
+    assert_eq!(sp.keep_cull_shifted_rects(2, 2), None);
 }

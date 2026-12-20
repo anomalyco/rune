@@ -296,11 +296,12 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
             // Under `SpatialNode`, `clip == NO_CLIP` in content-local space, so `intersect(clip, mask)`
             // stays non-empty offscreen. Drop `rounded` (keeping the rectangular `cut`) when strictly
             // disjoint from the active bounded `cull_local_rect` so descendants inherit `rounded = None`.
-            if let Some(cull) = self.paint.spatial.active_cull_local_rect()
-                && !visible && !in_cache && !open_cache
+            if !visible && self.paint.spatial.has_open()
+                && !in_cache && !open_cache
                 && node_turn.is_none() && own_turn.is_none() && pmod.turn == 0
                 && !is_flight && layers.is_empty() && (sc - 1.0).abs() <= 1e-5
                 && self.paint.retained_capture_cull_px().is_none()
+                && let Some(cull) = self.paint.spatial.active_cull_local_rect()
             {
                 let n = self.tree.node(i);
                 if n.above.is_none() && !n.vis_flags.raise() && !n.vis.has_surface()

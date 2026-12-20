@@ -36,10 +36,6 @@ const PROMOTE_INITIAL_TTL: u16 = 60;
 /// inside `MAX_SPATIAL_NODES = 256` for scrollports and sticky headers).
 #[doc(hidden)] pub const MAX_PROMOTED_LIVE_RECTS: usize = 16;
 
-/// `PaintKeep` reuse mode under the active spatial scope: exact, cull-shifted, or disallowed.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[doc(hidden)] pub enum SpatialKeepReuse { Exact, CullShifted([f32; 4], [f32; 4]), None }
-
 /// Role of a non-identity [`SpatialEntry`] in the per-frame CPU spatial tree.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -414,24 +410,25 @@ impl SpatialTree {
         for d in 0..len { self.cur_node_sid[i + d] = self.prev_node_sid.get(o + d).copied().unwrap_or(0); }
     }
 
-    /// Classifies whether `PaintKeep` may reuse old node `o` at `node_idx` under the active scope.
-    #[inline(always)] #[doc(hidden)] pub fn keep_reuse_mode(&self, node_idx: usize, o: usize) -> SpatialKeepReuse {
-        let cur_sid = self.cur_sid();
-        if cur_sid == 0 && !self.prev_had_spatial { return SpatialKeepReuse::Exact; }
-        if self.needs_retry || self.is_owner_of_top(node_idx) || self.prev_sid_of(o) != cur_sid { return SpatialKeepReuse::None; }
-        if cur_sid == 0 { return SpatialKeepReuse::Exact; }
-        match (self.entries.get(usize::from(cur_sid)), self.prev_scopes.get(usize::from(cur_sid))) {
-            (Some(e), Some(ps)) if ps.node_id == e.node_id && ps.parent == e.parent && ps.kind == e.kind && ps.outline_glide == e.outline_glide => {
-                if ps.cull_local_rect.map(f32::to_bits) == e.cull_local_rect.map(f32::to_bits) { SpatialKeepReuse::Exact }
-                else if e.is_scroll() && bounded_non_empty_cull(ps.cull_local_rect) && bounded_non_empty_cull(e.cull_local_rect) { SpatialKeepReuse::CullShifted(ps.cull_local_rect, e.cull_local_rect) }
-                else { SpatialKeepReuse::None }
-            }
-            _ => SpatialKeepReuse::None,
-        }
-    }
     /// Whether `PaintKeep` may reuse old node `o` at `node_idx` under the current spatial scope
     /// without stale `spatial_id` tags or missing children after a shifted local cull window.
-    #[inline(always)] #[doc(hidden)] pub fn can_reuse_keep_node(&self, node_idx: usize, o: usize) -> bool { matches!(self.keep_reuse_mode(node_idx, o), SpatialKeepReuse::Exact) }
+    #[inline(always)] #[doc(hidden)] pub fn can_reuse_keep_node(&self, node_idx: usize, o: usize) -> bool {
+        let cur_sid = self.cur_sid();
+        if cur_sid == 0 && !self.prev_had_spatial { return true; }
+        if self.needs_retry || self.is_owner_of_top(node_idx) || self.prev_sid_of(o) != cur_sid { return false; }
+        if cur_sid == 0 { return true; }
+        match (self.entries.get(usize::from(cur_sid)), self.prev_scopes.get(usize::from(cur_sid))) {
+            (Some(e), Some(ps)) => ps.node_id == e.node_id && ps.parent == e.parent && ps.kind == e.kind && ps.outline_glide == e.outline_glide && ps.cull_local_rect.map(f32::to_bits) == e.cull_local_rect.map(f32::to_bits),
+            _ => false,
+        }
+    }
+    /// Returns `(prev_cull, cur_cull)` when a matching `Scroll` scope changed only its bounded cull rect.
+    #[cold] #[inline(never)] #[doc(hidden)] pub fn keep_cull_shifted_rects(&self, node_idx: usize, o: usize) -> Option<([f32; 4], [f32; 4])> {
+        let cur_sid = self.cur_sid();
+        if cur_sid == 0 || self.needs_retry || self.is_owner_of_top(node_idx) || self.prev_sid_of(o) != cur_sid { return None; }
+        let (e, ps) = (self.entries.get(usize::from(cur_sid))?, self.prev_scopes.get(usize::from(cur_sid))?);
+        (e.is_scroll() && ps.node_id == e.node_id && ps.parent == e.parent && ps.kind == e.kind && ps.outline_glide == e.outline_glide && ps.cull_local_rect.map(f32::to_bits) != e.cull_local_rect.map(f32::to_bits) && bounded_non_empty_cull(ps.cull_local_rect) && bounded_non_empty_cull(e.cull_local_rect)).then_some((ps.cull_local_rect, e.cull_local_rect))
+    }
 
     /// Enables horizontal cull padding for widening vertical-only scrollports during live-size motion.
     #[inline] #[doc(hidden)] pub fn sync_live_resize_x(&mut self, springs: bool, live_layout_gen: u64) {
