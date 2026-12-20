@@ -22,6 +22,17 @@ const MAX_DIM: usize = 64;
 /// Upper entry count guaranteeing `len * MAX_CELLS_PER_RECT <= u32::MAX` for CSR offsets.
 pub(super) const MAX_INDEXED_LEN: usize = (u32::MAX as usize) / MAX_CELLS_PER_RECT;
 
+/// Stack-borrowed callback returning the screen- or local-space rect `[x0, y0, x1, y1]` for `idx`.
+pub(super) type RectAt<'a> = &'a mut dyn FnMut(usize) -> [f32; 4];
+
+/// Stack-borrowed predicate invoked per candidate index; returns `true` to stop traversal early.
+pub(super) type IndexPred<'a> = &'a mut dyn FnMut(usize) -> bool;
+
+/// Stack-borrowed visitor invoked per candidate `(NodeId, [f32; 4])` hit entry.
+pub(super) type HitVisit<'a> = &'a mut dyn FnMut(NodeId, [f32; 4]);
+
+type IndexVisit<'a> = &'a mut dyn FnMut(usize);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)] pub struct GridStamp {
     #[doc(hidden)] pub seq: u64,
@@ -218,14 +229,26 @@ impl SpatialGrid {
         self.stamp = None;
     }
 
-    #[doc(hidden)] pub fn rebuild(&mut self, stamp: GridStamp, vw: f32, vh: f32, len: usize, rect_of: impl FnMut(usize) -> [f32; 4]) {
-        self.rebuild_raw(vw, vh, len, rect_of);
+    #[inline]
+    #[doc(hidden)] pub fn rebuild(&mut self, stamp: GridStamp, vw: f32, vh: f32, len: usize, mut rect_of: impl FnMut(usize) -> [f32; 4]) {
+        self.rebuild_dyn(stamp, vw, vh, len, &mut rect_of);
+    }
+
+    #[inline(never)]
+    pub(super) fn rebuild_dyn(&mut self, stamp: GridStamp, vw: f32, vh: f32, len: usize, rect_of: RectAt<'_>) {
+        self.rebuild_raw_dyn(vw, vh, len, rect_of);
         self.stamp = Some(stamp);
         #[cfg(any(test, feature = "test-helpers"))]
         { self.rebuilds += 1; }
     }
 
+    #[inline]
     #[doc(hidden)] pub fn rebuild_raw(&mut self, vw: f32, vh: f32, len: usize, mut rect_of: impl FnMut(usize) -> [f32; 4]) {
+        self.rebuild_raw_dyn(vw, vh, len, &mut rect_of);
+    }
+
+    #[inline(never)]
+    pub(super) fn rebuild_raw_dyn(&mut self, vw: f32, vh: f32, len: usize, rect_of: RectAt<'_>) {
         let (cols, rows) = grid_dims(len, vw, vh);
         let num_cells = cols * rows;
         let inv_vw = 1.0 / vw;
@@ -403,64 +426,107 @@ impl SpatialGrid {
             }
             None
         }
+        GridQuery::Multi(slices) => {
+            let mut out = None;
+            find_rev_query_multi_dyn(slices, &mut |idx| {
+                out = f(idx);
+                out.is_some()
+            });
+            out
+        }
+    }
+}
+
+/// Non-generic descending [`GridQuery`] walk stopping on the first `visit(idx) == true`.
+#[inline(never)]
+pub(super) fn find_rev_query_dyn(query: GridQuery<'_>, visit: IndexPred<'_>) -> bool {
+    match query {
+        GridQuery::Single(indices) => {
+            for &idx in indices.iter().rev() {
+                if visit(idx as usize) {
+                    return true;
+                }
+            }
+            false
+        }
+        GridQuery::Multi(slices) => find_rev_query_multi_dyn(slices, visit),
+    }
+}
+
+#[inline(never)]
+fn find_rev_query_multi_dyn(mut slices: [&[u32]; 4], visit: IndexPred<'_>) -> bool {
+    let [cell, y_band, x_band, overflow] = slices;
+    let cell_top = cell.last().copied();
+    let y_top = y_band.last().copied();
+    let x_top = x_band.last().copied();
+    let ov_top = overflow.last().copied();
+    let x_ov_max = match (x_top, ov_top) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let cell_floor = match (y_top, x_ov_max) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    if let Some(ct) = cell_top
+        && cell_floor.is_none_or(|fl| ct > fl)
+    {
+        let mut cutoff = cell.len();
+        while cutoff > 0 {
+            let idx = cell[cutoff - 1];
+            if cell_floor.is_some_and(|fl| idx <= fl) {
+                break;
+            }
+            cutoff -= 1;
+            if visit(idx as usize) {
+                return true;
+            }
+        }
+        slices[0] = &cell[..cutoff];
+    } else {
+        let y_floor = match (cell_top, x_ov_max) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(yt) = y_top
+            && y_floor.is_none_or(|fl| yt > fl)
+        {
+            let mut cutoff = y_band.len();
+            while cutoff > 0 {
+                let idx = y_band[cutoff - 1];
+                if y_floor.is_some_and(|fl| idx <= fl) {
+                    break;
+                }
+                cutoff -= 1;
+                if visit(idx as usize) {
+                    return true;
+                }
+            }
+            slices[1] = &y_band[..cutoff];
+        }
+    }
+    let mut cur = RevCursor::Grid(slices);
+    while let Some(idx) = cur.next() {
+        if visit(idx) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Non-generic ascending [`GridQuery`] walk visiting every candidate index in order.
+#[inline(never)]
+pub(super) fn for_each_fwd_query_dyn(query: GridQuery<'_>, visit: IndexVisit<'_>) {
+    match query {
+        GridQuery::Single(indices) => {
+            for &idx in indices {
+                visit(idx as usize);
+            }
+        }
         GridQuery::Multi(mut slices) => {
-            let [cell, y_band, x_band, overflow] = slices;
-            let cell_top = cell.last().copied();
-            let y_top = y_band.last().copied();
-            let x_top = x_band.last().copied();
-            let ov_top = overflow.last().copied();
-            let x_ov_max = match (x_top, ov_top) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            let cell_floor = match (y_top, x_ov_max) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            if let Some(ct) = cell_top
-                && cell_floor.is_none_or(|fl| ct > fl)
-            {
-                let mut cutoff = cell.len();
-                while cutoff > 0 {
-                    let idx = cell[cutoff - 1];
-                    if cell_floor.is_some_and(|fl| idx <= fl) {
-                        break;
-                    }
-                    cutoff -= 1;
-                    if let Some(out) = f(idx as usize) {
-                        return Some(out);
-                    }
-                }
-                slices[0] = &cell[..cutoff];
-            } else {
-                let y_floor = match (cell_top, x_ov_max) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (a, b) => a.or(b),
-                };
-                if let Some(yt) = y_top
-                    && y_floor.is_none_or(|fl| yt > fl)
-                {
-                    let mut cutoff = y_band.len();
-                    while cutoff > 0 {
-                        let idx = y_band[cutoff - 1];
-                        if y_floor.is_some_and(|fl| idx <= fl) {
-                            break;
-                        }
-                        cutoff -= 1;
-                        if let Some(out) = f(idx as usize) {
-                            return Some(out);
-                        }
-                    }
-                    slices[1] = &y_band[..cutoff];
-                }
+            while let Some(idx) = pop_min(&mut slices) {
+                visit(idx);
             }
-            let mut cur = RevCursor::Grid(slices);
-            while let Some(idx) = cur.next() {
-                if let Some(out) = f(idx) {
-                    return Some(out);
-                }
-            }
-            None
         }
     }
 }
@@ -566,6 +632,169 @@ impl HitGrids {
             GridKind::Wheel => &mut self.wheel,
             GridKind::Help => &mut self.help,
             GridKind::Drops => &mut self.drops,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit_rect(r: [f32; 4], x: f32, y: f32) -> bool {
+        x >= r[0] && y >= r[1] && x < r[2] && y < r[3]
+    }
+
+    fn make_stamp(seq: u64, len: usize, ptr: *const ()) -> GridStamp {
+        GridStamp {
+            seq,
+            len,
+            ptr,
+            viewport: [640.0f32.to_bits(), 480.0f32.to_bits()],
+            scale_bits: 1.0f32.to_bits(),
+            turn_len: 0,
+            nodes_gen: 1,
+        }
+    }
+
+    #[test]
+    fn empty_and_deactivated_grids_return_none_without_visiting() {
+        let mut grid = SpatialGrid::default();
+        assert!(grid.query_fast(10.0, 10.0).is_none());
+        assert!(grid.query_slices(10.0, 10.0).is_none());
+
+        grid.rebuild_raw(200.0, 200.0, 0, |_| [0.0; 4]);
+        assert!(matches!(grid.query_fast(10.0, 10.0), Some(GridQuery::Single(s)) if s.is_empty()));
+        assert!(grid.query_fast(-1.0, 10.0).is_none());
+        assert!(grid.query_fast(200.0, 10.0).is_none());
+        assert!(grid.query_fast(f32::NAN, 10.0).is_none());
+
+        let mut calls = 0usize;
+        assert_eq!(find_rev_query(GridQuery::Single(&[]), |_| { calls += 1; Some(1usize) }), None);
+        assert_eq!(find_rev_query(GridQuery::Multi([&[]; 4]), |_| { calls += 1; Some(1usize) }), None);
+        assert!(!find_rev_query_dyn(GridQuery::Multi([&[]; 4]), &mut |_| { calls += 1; true }));
+        for_each_fwd_query_dyn(GridQuery::Single(&[]), &mut |_| calls += 1);
+        for_each_fwd_query_dyn(GridQuery::Multi([&[]; 4]), &mut |_| calls += 1);
+        assert_eq!(calls, 0);
+
+        let stamp = make_stamp(1, 0, std::ptr::null());
+        grid.rebuild(stamp, 200.0, 200.0, 0, |_| [0.0; 4]);
+        assert!(grid.is_fresh(stamp));
+        grid.deactivate();
+        assert!(!grid.is_fresh(stamp));
+        assert!(grid.query_fast(10.0, 10.0).is_none());
+    }
+
+    #[test]
+    fn rev_and_fwd_query_parity_across_all_four_buckets() {
+        let (vw, vh) = (640.0f32, 480.0f32);
+        let mut rects = vec![[0.0, 0.0, vw, vh]];
+        for row in 0..20 {
+            let y0 = (row as f32) * 24.0;
+            rects.push([0.0, y0, vw, y0 + 20.0]);
+        }
+        for col in 0..6 {
+            let x0 = (col as f32) * 100.0;
+            rects.push([x0, 0.0, x0 + 150.0, vh]);
+        }
+        for idx in 0..40 {
+            let x0 = ((idx % 8) as f32) * 76.0 + 4.0;
+            let y0 = ((idx / 8) as f32) * 90.0 + 4.0;
+            rects.push([x0, y0, x0 + 28.0, y0 + 20.0]);
+        }
+        let stamp = make_stamp(1, rects.len(), rects.as_ptr().cast());
+        let mut grid = SpatialGrid::default();
+        grid.rebuild(stamp, vw, vh, rects.len(), |i| rects[i]);
+        assert_eq!(grid.rebuilds, 1);
+        assert!(grid.is_fresh(stamp));
+        assert!(!grid.is_fresh(make_stamp(2, rects.len(), rects.as_ptr().cast())));
+        assert!(!grid.is_fresh(make_stamp(1, rects.len() + 1, rects.as_ptr().cast())));
+        assert!(!grid.is_fresh(make_stamp(1, rects.len(), std::ptr::null())));
+
+        let mut saw_multi = false;
+        for iy in 0..12 {
+            for ix in 0..16 {
+                let (x, y) = ((ix as f32) * 40.0 + 8.0, (iy as f32) * 40.0 + 8.0);
+                let q = grid.query_fast(x, y).expect("in-viewport point must query");
+                if matches!(q, GridQuery::Multi(_)) {
+                    saw_multi = true;
+                }
+                let mut rev_all = Vec::new();
+                assert!(!find_rev_query_dyn(q, &mut |i| { rev_all.push(i); false }));
+                assert!(rev_all.windows(2).all(|w| w[0] > w[1]));
+
+                let mut fwd_all = Vec::new();
+                for_each_fwd_query_dyn(
+                    grid.query_fast(x, y).expect("in-viewport point must query"),
+                    &mut |i| fwd_all.push(i),
+                );
+                let mut fwd_rev = fwd_all.clone();
+                fwd_rev.reverse();
+                assert_eq!(rev_all, fwd_rev);
+
+                let rev_hits: Vec<usize> = rev_all.into_iter().filter(|&i| hit_rect(rects[i], x, y)).collect();
+                let want_rev: Vec<usize> = (0..rects.len()).rev().filter(|&i| hit_rect(rects[i], x, y)).collect();
+                assert_eq!(rev_hits, want_rev);
+
+                let fwd_hits: Vec<usize> = fwd_all.into_iter().filter(|&i| hit_rect(rects[i], x, y)).collect();
+                let want_fwd: Vec<usize> = (0..rects.len()).filter(|&i| hit_rect(rects[i], x, y)).collect();
+                assert_eq!(fwd_hits, want_fwd);
+            }
+        }
+        assert!(saw_multi);
+    }
+
+    #[test]
+    fn find_rev_query_early_exits_on_first_match() {
+        let mut visited = Vec::new();
+        let got = find_rev_query(GridQuery::Single(&[2, 5, 9, 14]), |idx| {
+            visited.push(idx);
+            (idx == 9).then(|| "hit".to_string())
+        });
+        assert_eq!(got.as_deref(), Some("hit"));
+        assert_eq!(visited, [14, 9]);
+
+        let cell_top = [&[1u32, 12, 15][..], &[3, 10][..], &[4, 8][..], &[2, 6][..]];
+        visited.clear();
+        assert_eq!(find_rev_query(GridQuery::Multi(cell_top), |i| { visited.push(i); (i == 12).then_some(i) }), Some(12));
+        assert_eq!(visited, [15, 12]);
+        visited.clear();
+        assert_eq!(find_rev_query(GridQuery::Multi(cell_top), |i| { visited.push(i); (i == 8).then_some(i) }), Some(8));
+        assert_eq!(visited, [15, 12, 10, 8]);
+
+        let y_top = [&[1u32, 5][..], &[3, 11, 14][..], &[4, 8][..], &[2, 6][..]];
+        visited.clear();
+        assert_eq!(find_rev_query(GridQuery::Multi(y_top), |i| { visited.push(i); (i == 11).then_some(i) }), Some(11));
+        assert_eq!(visited, [14, 11]);
+        visited.clear();
+        assert_eq!(find_rev_query(GridQuery::Multi(y_top), |i| { visited.push(i); (i == 99).then_some(i) }), None);
+        assert_eq!(visited, [14, 11, 8, 6, 5, 4, 3, 2, 1]);
+        visited.clear();
+        assert!(find_rev_query_dyn(GridQuery::Multi(y_top), &mut |i| { visited.push(i); i == 6 }));
+        assert_eq!(visited, [14, 11, 8, 6]);
+    }
+
+    #[test]
+    fn grid_threshold_and_dim_boundaries() {
+        assert_eq!(GRID_THRESHOLD, 16);
+        assert_eq!(grid_dims(63, 800.0, 600.0), (MIN_DIM, MIN_DIM * 2));
+        let (cols, rows) = grid_dims(64, 800.0, 600.0);
+        assert!(cols >= MIN_DIM && rows >= MIN_DIM);
+
+        for len in [GRID_THRESHOLD - 1, GRID_THRESHOLD, GRID_THRESHOLD + 1, 63, 64] {
+            let rects: Vec<[f32; 4]> = (0..len)
+                .map(|i| [0.0, 0.0, 100.0, 20.0 + (i as f32)])
+                .collect();
+            let mut grid = SpatialGrid::default();
+            let stamp = make_stamp(len as u64, len, rects.as_ptr().cast());
+            grid.rebuild_dyn(stamp, 200.0, 200.0, len, &mut |i| rects[i]);
+            assert!(grid.is_fresh(stamp));
+            let top = find_rev_query(grid.query_fast(50.0, 10.0).expect("query hit"), |i| {
+                hit_rect(rects[i], 50.0, 10.0).then_some(i)
+            });
+            assert_eq!(top, Some(len - 1));
+            let mut fwd = Vec::new();
+            for_each_fwd_query_dyn(grid.query_fast(50.0, 10.0).expect("query hit"), &mut |i| fwd.push(i));
+            assert_eq!(fwd, (0..len).collect::<Vec<_>>());
         }
     }
 }
