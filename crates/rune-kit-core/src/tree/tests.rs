@@ -261,12 +261,14 @@ fn tree_scroll_bar_renders_drags_wheels_pages_reveals_with_zero_commits() {
     assert!(thumb.rect[3] >= 20.0 && bar.opacity > 0.5, "thumb={:?} opacity={}", thumb.rect, bar.opacity);
     assert!(bar.rect[0] > 200.0, "LTR bar sits on the right edge: {:?}", bar.rect);
 
-    // Drain Frame-1 budgeted virtual overscan fills before measuring zero-commit scrolling.
-    for _ in 0..20 {
-        if !rt.frame(1.0 / 60.0) {
+    // Drain budgeted virtual overscan fills (including the deferred idle tail wake) before
+    // measuring zero-commit scrolling.
+    for _ in 0..30 {
+        if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() {
             break;
         }
     }
+    assert_eq!(rt.wake_deadline(), None, "initial virtual overscan fill must settle before scroll checks");
 
     // Wheel scroll within the mounted virtual window commits zero views and zero virtual refills.
     rt.check_live_only(false);
