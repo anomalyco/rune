@@ -13,7 +13,7 @@ use std::rc::Rc;
 use rune::TextStyle;
 use rune_core::FxHashMap;
 
-use super::tokens::{self, Kind, Magnitude};
+use super::tokens::{self, Kind, Magnitude, RoleIdentity, RoleKey, Token};
 use super::wheel::{self, Cascade};
 
 /// Labels remembered per thread; the least recently built go first. A label that was evicted
@@ -25,6 +25,10 @@ pub(crate) const MAX_BYTES: usize = 256 * 1024;
 const LCS_BUDGET: usize = 48 * 48;
 /// Maximum face index span (`hi - lo`) emitted for a single wheel reel so builds stay O(1).
 const MAX_WHEEL_SPAN: i64 = 64;
+/// Labels at or below this column count use stack buffers and linear scans instead of heap maps.
+const SMALL_LABEL_COLS: usize = 32;
+
+type LiteralSeg = Rc<[(String, u64)]>;
 
 /// A wheel keeps one offset track for its entire lifetime. Rune owns
 /// velocity. Read its last painted travel, never a list of inputs:
@@ -197,8 +201,8 @@ impl Wheel {
 pub(crate) struct Col {
     /// The token's key within the label (`n0d1`, `l7`).
     pub token: String,
-    /// The role a replacement shares (`n0s` for a sign).
-    pub identity: String,
+    /// Compact role key matching `token` for zero-alloc lookup and replacement matching.
+    pub role: RoleKey,
     /// The element key's suffix: new for each column that mounts, so a leaving column is never
     /// revived by one that comes back.
     pub id: u64,
@@ -244,7 +248,7 @@ struct Memory {
     font: Option<TextStyle>,
     cols: Rc<[Col]>,
     steady_plan: Rc<Plan>,
-    literals: Vec<Vec<(String, u64)>>,
+    literals: Rc<[LiteralSeg]>,
     numbers: Vec<Magnitude>,
     total: f32,
     next: u64,
@@ -260,7 +264,7 @@ impl Default for Memory {
             font: None,
             cols,
             steady_plan,
-            literals: Vec::new(),
+            literals: Rc::from([]),
             numbers: Vec::new(),
             total: 0.0,
             next: 0,
@@ -366,9 +370,9 @@ fn plan_for_entry(
     let mut next = Memory {
         text: text.to_owned(),
         font: Some(font),
-        cols: Rc::from([]),
+        cols: Rc::clone(&prev_mem.cols),
         steady_plan: Rc::clone(&prev_mem.steady_plan),
-        literals: Vec::new(),
+        literals: Rc::clone(&prev_mem.literals),
         numbers: Vec::new(),
         total: prev_mem.total,
         next: prev_mem.next,
@@ -376,13 +380,13 @@ fn plan_for_entry(
     };
     let plan = Rc::new(change(prev_mem, &mut next, text, font, o));
     // The last roll stays (a smear keeps playing through rebuilds); entrances are spent.
-    let steady_cols: Rc<[Col]> = Rc::from(
-        plan.cols
-            .iter()
-            .map(|c| Col { enters: false, dx: 0.0, delay: 0.0, replaces: false, ..c.clone() })
-            .collect::<Vec<_>>(),
-    );
-    next.steady_plan = Rc::new(Plan { cols: Rc::clone(&steady_cols), kiss: false });
+    let has_entrance = plan.cols.iter().any(|c| c.enters || c.dx.to_bits() != 0 || c.delay.to_bits() != 0 || c.replaces);
+    let steady_cols: Rc<[Col]> = if has_entrance {
+        Rc::from_iter(plan.cols.iter().map(|c| Col { enters: false, dx: 0.0, delay: 0.0, replaces: false, ..c.clone() }))
+    } else {
+        Rc::clone(&plan.cols)
+    };
+    next.steady_plan = if !has_entrance && !plan.kiss { Rc::clone(&plan) } else { Rc::new(Plan { cols: Rc::clone(&steady_cols), kiss: false }) };
     next.cols = steady_cols;
     entry.bytes = next.bytes(key);
     entry.mem = Rc::new(next);
@@ -408,147 +412,199 @@ pub(crate) fn plan(key: &str, text: &str, font: TextStyle, o: Opts) -> Rc<Plan> 
     plan
 }
 
+enum SmallBuf<T, const N: usize> {
+    Stack { buf: [T; N], len: usize },
+    Heap(Vec<T>),
+}
+
+impl<T: Copy, const N: usize> SmallBuf<T, N> {
+    fn from_exact(iter: impl ExactSizeIterator<Item = T>, default: T) -> Self {
+        let len = iter.len();
+        if len > N {
+            return Self::Heap(iter.collect());
+        }
+        let mut buf = [default; N];
+        for (slot, item) in buf.iter_mut().zip(iter) {
+            *slot = item;
+        }
+        Self::Stack { buf, len }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        match self { Self::Stack { buf, len } => &buf[..*len], Self::Heap(vec) => vec }
+    }
+}
+
+#[inline]
+fn next_literal_index(toks: &[Token<'_>], cursor: &mut usize) -> usize {
+    while !matches!(toks[*cursor].kind, Kind::Literal { .. }) {
+        *cursor += 1;
+    }
+    let idx = *cursor;
+    *cursor += 1;
+    idx
+}
+
+#[inline]
+fn segments_equal(old: &[(String, u64)], seg: &[(usize, &str)]) -> bool {
+    old.len() == seg.len() && old.iter().zip(seg).all(|((og, _), (_, ng))| og.as_str() == *ng)
+}
+
+fn reuse_literal_ids(old: &[(String, u64)], toks: &mut [Token<'_>], cursor: &mut usize) {
+    for (_, id) in old {
+        let idx = next_literal_index(toks, cursor);
+        toks[idx].role = RoleKey::Literal(*id);
+    }
+}
+
 fn change(previous: &Memory, next: &mut Memory, text: &str, font: TextStyle, o: Opts) -> Plan {
-    let split = tokens::split(text);
+    let split = tokens::split_borrowed(text);
     let mut toks = split.tokens;
     // Literal graphemes keep the ids they had in the same segment; a new one that takes a
     // removed one's place crossfades in for it.
     let mut paired: FxHashMap<usize, u64> = FxHashMap::default();
-    let mut literals = Vec::with_capacity(split.segments.len());
-    let lit_total: usize = split.segments.iter().map(Vec::len).sum();
-    let mut lit_index: Vec<usize> = Vec::with_capacity(lit_total);
-    for (i, t) in toks.iter().enumerate() {
-        if matches!(t.kind, Kind::Literal { .. }) {
-            lit_index.push(i);
+    let all_literals_same = previous.literals.len() == split.segments.len()
+        && previous.literals.iter().zip(&split.segments).all(|(old, seg)| segments_equal(old, seg));
+    let mut tok_cursor = 0;
+    if all_literals_same {
+        for old in previous.literals.iter() {
+            reuse_literal_ids(old, &mut toks, &mut tok_cursor);
         }
-    }
-    let mut o_str: Vec<&str> = Vec::new();
-    let mut n_str: Vec<&str> = Vec::new();
-    let mut cursor = 0;
-    for (s, seg) in split.segments.iter().enumerate() {
-        let old: &[(String, u64)] = previous.literals.get(s).map_or(&[], Vec::as_slice);
-        o_str.clear();
-        o_str.extend(old.iter().map(|(g, _)| g.as_str()));
-        n_str.clear();
-        n_str.extend(seg.iter().map(|(_, g)| g.as_str()));
-        let matched = diff(&o_str, &n_str, o.trailing);
-        let pairs = pair_runs(old.len(), &matched, o.trailing);
-        let mut ids = Vec::with_capacity(seg.len());
-        for (j, (_, g)) in seg.iter().enumerate() {
-            let id = match matched[j] {
-                Some(i) => old[i].1,
-                None => {
-                    next.next += 1;
-                    next.next
-                }
-            };
-            ids.push((g.clone(), id));
-            let t = &mut toks[lit_index[cursor + j]];
-            t.key = format!("l{id}");
-            if let Some(oi) = pairs[j] {
-                paired.insert(lit_index[cursor + j], old[oi].1);
+        next.literals = Rc::clone(&previous.literals);
+    } else {
+        let (mut o_str, mut n_str, mut next_id) = (Vec::new(), Vec::new(), next.next);
+        let literals: Rc<[LiteralSeg]> = Rc::from_iter(split.segments.iter().enumerate().map(|(s, seg)| {
+            if let Some(old_rc) = previous.literals.get(s)
+                && segments_equal(old_rc, seg)
+            {
+                reuse_literal_ids(old_rc, &mut toks, &mut tok_cursor);
+                return Rc::clone(old_rc);
             }
-        }
-        cursor += seg.len();
-        literals.push(ids);
+            let old: &[(String, u64)] = previous.literals.get(s).map_or(&[], Rc::as_ref);
+            o_str.clear();
+            o_str.extend(old.iter().map(|(g, _)| g.as_str()));
+            n_str.clear();
+            n_str.extend(seg.iter().map(|&(_, g)| g));
+            let matched = diff(&o_str, &n_str, o.trailing);
+            let pairs = pair_runs(old.len(), &matched, o.trailing);
+            Rc::<[(String, u64)]>::from_iter(seg.iter().enumerate().map(|(j, &(_, g))| {
+                let id = match matched[j] {
+                    Some(i) => old[i].1,
+                    None => { next_id += 1; next_id }
+                };
+                let idx = next_literal_index(&toks, &mut tok_cursor);
+                toks[idx].role = RoleKey::Literal(id);
+                if let Some(oi) = pairs[j] {
+                    paired.insert(idx, old[oi].1);
+                }
+                (g.to_owned(), id)
+            }))
+        }));
+        next.literals = literals;
+        next.next = next_id;
     }
-    next.literals = literals;
     next.numbers = split.numbers;
 
     // Where each column lands, near enough to slide from: the columns themselves take their
     // slice of the whole label shaped once (`El::advance_in`), kerning included.
-    let mut xs = Vec::with_capacity(toks.len());
     let mut total = 0.0;
-    for t in &toks {
-        xs.push(total);
-        total += advance(&t.text, font);
-    }
+    let xs_buf = SmallBuf::<f32, SMALL_LABEL_COLS>::from_exact(toks.iter().map(|t| { let x = total; total += advance(t.text, font); x }), 0.0);
+    let xs = xs_buf.as_slice();
     let anchor = |x: f32, total: f32| if o.trailing { x - total } else { x };
     next.total = total;
 
-    let prev: HashMap<&str, &Col> = previous.cols.iter().map(|c| (c.token.as_str(), c)).collect();
-    let by_identity: HashMap<&str, &Col> = previous.cols.iter().filter(|c| c.kind == Kind::Symbol).map(|c| (c.identity.as_str(), c)).collect();
-    let fresh_label = !previous.seen;
-    let trends: Vec<i32> = next.numbers.iter().enumerate().map(|(n, m)| previous.numbers.get(n).map_or(0, |p| p.trend(m)) * if o.flip { -1 } else { 1 }).collect();
+    let small_prev = previous.cols.len() <= SMALL_LABEL_COLS;
+    let prev_map: Option<FxHashMap<RoleKey, &Col>> = (!small_prev).then(|| previous.cols.iter().map(|c| (c.role, c)).collect());
+    let prev_get = |role: RoleKey| match &prev_map {
+        Some(m) => m.get(&role).copied(),
+        None => previous.cols.iter().rfind(|c| c.role == role),
+    };
+    let mut has_entering = false;
+    let matched_buf = SmallBuf::<Option<&Col>, SMALL_LABEL_COLS>::from_exact(
+        toks.iter().map(|t| { let hit = prev_get(t.role); has_entering |= hit.is_none(); hit }),
+        None,
+    );
+    let matched_prev = matched_buf.as_slice();
+    let flip = if o.flip { -1 } else { 1 };
+    let trends_buf = SmallBuf::<i32, 8>::from_exact(
+        next.numbers.iter().enumerate().map(|(n, m)| previous.numbers.get(n).map_or(0, |p| p.trend(m)) * flip),
+        0,
+    );
+    let trends = trends_buf.as_slice();
     let sweep = matches!(o.cascade, Cascade::Start | Cascade::End);
-    let moving: Vec<bool> = toks.iter().map(|t| match prev.get(t.key.as_str()) {
-        None => true,
-        Some(c) => sweep && t.kind.digit().is_some() && c.text != t.text,
-    }).collect();
-    let anchors: Vec<bool> = toks.iter().zip(&moving).map(|(t, m)| t.kind.digit().is_some() && !m).collect();
-    let ranks = wheel::entry_ranks(&anchors, o.cascade);
-    let span = toks.iter().enumerate().filter(|(i, _)| moving[*i]).map(|(i, _)| ranks[i].saturating_sub(1)).max().unwrap_or(0);
-    let d = o.duration;
-    let step = if o.reduced { 0.0 } else { o.stagger.unwrap_or(d * 0.045).min(d * 0.3 / span.max(1) as f32) };
-    let keys: Vec<&str> = toks.iter().map(|t| t.key.as_str()).collect();
-    let edge = anchor(0.0, previous.total);
-    let starts = wheel::collapse(&keys, &|k| prev.get(k).map(|c| (c.x, c.w)), edge);
+    let (ranks, step) = if sweep || has_entering {
+        let is_moving = |i: usize, t: &Token<'_>| match matched_prev[i] {
+            None => true,
+            Some(c) => sweep && t.kind.digit().is_some() && c.text != t.text,
+        };
+        let anchors = SmallBuf::<bool, SMALL_LABEL_COLS>::from_exact(
+            toks.iter().enumerate().map(|(i, t)| t.kind.digit().is_some() && !is_moving(i, t)),
+            false,
+        );
+        let ranks = wheel::entry_ranks(anchors.as_slice(), o.cascade);
+        let span = toks.iter().enumerate().filter(|&(i, t)| is_moving(i, t)).map(|(i, _)| ranks[i].saturating_sub(1)).max().unwrap_or(0);
+        let d = o.duration;
+        let step = if o.reduced { 0.0 } else { o.stagger.unwrap_or(d * 0.045).min(d * 0.3 / span.max(1) as f32) };
+        (Some(ranks), step)
+    } else {
+        (None, 0.0)
+    };
+    let starts: Option<Vec<Option<f32>>> = has_entering.then(|| {
+        let keys: Vec<&str> = matched_prev.iter().map(|hit| hit.map_or("", |c| c.token.as_str())).collect();
+        let edge = anchor(0.0, previous.total);
+        if small_prev {
+            wheel::collapse(&keys, &|k: &str| if k.is_empty() { None } else { previous.cols.iter().rfind(|c| c.token == k).map(|c| (c.x, c.w)) }, edge)
+        } else {
+            let by_token: FxHashMap<&str, &Col> = previous.cols.iter().map(|c| (c.token.as_str(), c)).collect();
+            wheel::collapse(&keys, &|k: &str| by_token.get(k).map(|c| (c.x, c.w)), edge)
+        }
+    });
 
-    let mut cols = Vec::with_capacity(toks.len());
+    let fresh_label = !previous.seen;
+    let mut by_identity: Option<FxHashMap<RoleIdentity, &Col>> = None;
     let mut kiss = false;
-    for (i, t) in toks.iter().enumerate() {
+    let cols: Rc<[Col]> = Rc::from_iter(toks.iter().enumerate().map(|(i, t)| {
         let x = anchor(xs[i], total);
         let w = xs.get(i + 1).copied().unwrap_or(total) - xs[i];
-        let delay = ranks[i].saturating_sub(1) as f32 * step;
-        let trend = match t.key.strip_prefix('n').and_then(|k| k.split(|c: char| !c.is_ascii_digit()).next()) {
-            Some(n) => n.parse::<usize>().ok().and_then(|n| trends.get(n).copied()).unwrap_or(0),
-            None => 0,
-        };
-        let col = match prev.get(t.key.as_str()) {
+        let delay = ranks.as_ref().map_or(0.0, |r| r[i].saturating_sub(1) as f32 * step);
+        let trend = t.role.number_index().and_then(|n| trends.get(n).copied()).unwrap_or(0);
+        match matched_prev[i] {
             Some(c) => {
                 let wheel = match (t.kind.digit(), &c.wheel) {
                     (Some(digit), Some(w)) => Some(w.retarget(digit, trend, if sweep { delay } else { 0.0 }, o.reduced)),
                     _ => None,
                 };
-                Col { x, w, text: t.text.clone(), at: t.at, enters: false, dx: 0.0, delay: 0.0, replaces: false, wheel, ..(*c).clone() }
+                Col {
+                    token: c.token.clone(), role: c.role, id: c.id, text: t.text.to_owned(), kind: c.kind, at: t.at,
+                    x, w, enters: false, dx: 0.0, delay: 0.0, replaces: false, wheel,
+                }
             }
             None => {
                 next.next += 1;
-                let mut key_buf = [0u8; 24];
-                let replaced = paired
-                    .get(&i)
-                    .and_then(|&old_id| prev.get(fmt_lit_key(old_id, &mut key_buf)).copied())
-                    .or_else(|| (t.kind == Kind::Symbol).then(|| by_identity.get(t.identity.as_str()).copied()).flatten());
+                let replaced = paired.get(&i).and_then(|&old_id| prev_get(RoleKey::Literal(old_id))).or_else(|| {
+                    let id = t.role.symbol_identity()?;
+                    if small_prev {
+                        previous.cols.iter().rfind(|c| c.role.symbol_identity() == Some(id))
+                    } else {
+                        by_identity
+                            .get_or_insert_with(|| previous.cols.iter().filter_map(|c| c.role.symbol_identity().map(|k| (k, c))).collect())
+                            .get(&id)
+                            .copied()
+                    }
+                });
                 kiss |= replaced.is_some();
-                let from = replaced.map(|c| c.x).or(starts[i]).unwrap_or(x);
-                let wheel = t.kind.digit().map(Wheel::new);
+                let from = replaced.map(|c| c.x).or_else(|| starts.as_ref().and_then(|s| s[i])).unwrap_or(x);
                 Col {
-                    token: t.key.clone(),
-                    identity: t.identity.clone(),
-                    id: next.next,
-                    text: t.text.clone(),
-                    kind: t.kind,
-                    at: t.at,
-                    x,
-                    w,
-                    enters: !fresh_label,
-                    dx: if o.reduced { 0.0 } else { from - x },
-                    delay,
-                    replaces: replaced.is_some(),
-                    wheel,
+                    token: t.role.to_string_key(), role: t.role, id: next.next, text: t.text.to_owned(), kind: t.kind, at: t.at,
+                    x, w, enters: !fresh_label, dx: if o.reduced { 0.0 } else { from - x }, delay, replaces: replaced.is_some(),
+                    wheel: t.kind.digit().map(Wheel::new),
                 }
             }
-        };
-        cols.push(col);
-    }
-    let leaving_digit = previous.cols.iter().any(|c| c.wheel.is_some() && !cols.iter().any(|n| n.token == c.token));
-    Plan { cols: Rc::from(cols), kiss: kiss && !leaving_digit }
-}
-
-fn fmt_lit_key(id: u64, buf: &mut [u8; 24]) -> &str {
-    let mut i = buf.len();
-    let mut n = id;
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
         }
-    }
-    i -= 1;
-    buf[i] = b'l';
-    std::str::from_utf8(&buf[i..]).expect("ASCII literal key")
+    }));
+    let kiss = kiss && !previous.cols.iter().any(|c| c.wheel.is_some() && !cols.iter().any(|n| n.role == c.role));
+    Plan { cols, kiss }
 }
 
 #[derive(Default)]
