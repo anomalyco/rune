@@ -146,7 +146,9 @@ fn can_shape_in_context_admits_safe_slices_and_rejects_sensitive_boundaries() {
     assert!(!inter.can_shape_in_context(b"\t:bar", 1..5, scan_plain_ascii(b":bar").unwrap(), true));
 
     // Malformed / out-of-bounds ranges must return false without panicking.
-    assert!(!inter.can_shape_in_context(b"abc", 2..1, 0, true));
+    #[allow(clippy::reversed_empty_ranges)]
+    let reversed = 2..1;
+    assert!(!inter.can_shape_in_context(b"abc", reversed, 0, true));
     assert!(!inter.can_shape_in_context(b"abc", 0..4, 0, true));
 
     // InterVariable puts 'x' in edge_context_unsafe_mask (multiplication context between digits).
