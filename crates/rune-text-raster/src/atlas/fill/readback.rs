@@ -418,32 +418,29 @@ impl crate::raster::RasterState {
                 return false;
             }
             let (ux, uy) = (ux_u32 as u16, uy_u32 as u16);
-            let page_data_len = atlas.page_data(page).map_or(0, <[u8]>::len);
+            let allow_apron = inst.uv[2] > 0.0 || inst.params[0] != 0.0;
+            let cpu_backed = if let Some(data) = atlas.page_data(page).filter(|d| !d.is_empty()) {
+                let max_rows = data.len() / ATLAS_SIZE as usize;
+                atlas
+                    .sparse(page)
+                    .is_some_and(|s| s.contains_cpu_slot(ux, uy, allow_apron, max_rows))
+            } else {
+                gpu_backing
+                    && atlas
+                        .sparse(page)
+                        .is_some_and(|s| s.contains_mask(ux, uy, allow_apron))
+            };
+            if cpu_backed {
+                continue;
+            }
             let page_has_gpu_only =
                 check_bitmap && !(page < MAX_OVERFLOW_PAGES && atlas.gpu_only_counts[page] == 0);
-            if page_data_len == 0 {
-                let allow_apron = inst.uv[2] > 0.0 || inst.params[0] != 0.0;
-                if gpu_backing
-                    && atlas.sparse(page).is_some_and(|s| s.contains_mask(ux, uy, allow_apron))
-                {
-                    continue;
-                }
-                if !page_has_gpu_only {
-                    return false;
-                }
-                missing_slots
-                    .get_or_insert_with(FxHashSet::default)
-                    .insert((page, ux, uy));
-            } else if page_has_gpu_only {
-                missing_slots
-                    .get_or_insert_with(FxHashSet::default)
-                    .insert((page, ux, uy));
-            } else {
-                let need_end = (usize::from(uy) + 1) * ATLAS_SIZE as usize;
-                if page_data_len < need_end {
-                    return false;
-                }
+            if !page_has_gpu_only {
+                return false;
             }
+            missing_slots
+                .get_or_insert_with(FxHashSet::default)
+                .insert((page, ux, uy));
         }
 
         let to_write = if let Some(mut missing) = missing_slots {
@@ -524,13 +521,8 @@ impl crate::raster::RasterState {
                 break;
             }
         }
-        // Any remaining slot was not GPU-only in `atlas.map`; it is readable only when backed by a
-        // live flat CPU `page_data` buffer covering its row (an `Uploaded` glyph or icon).
-        for &(page, _ux, uy) in missing.iter() {
-            let need_end = (usize::from(uy) + 1) * ATLAS_SIZE as usize;
-            if atlas.page_data(page).is_none_or(|d| d.len() < need_end) {
-                return None;
-            }
+        if !missing.is_empty() {
+            return None;
         }
         Some(to_write)
     }

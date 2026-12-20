@@ -179,6 +179,39 @@ impl SparsePage {
             })
     }
 
+    /// Whether `(x, y)` names a live CPU-written slot recorded in `cpu_slots` (for a flat CPU
+    /// `page_data` buffer of `max_rows` rows), allowing the 1-texel outer apron `(s.x, s.y)` of a
+    /// `bordered` icon slot when `allow_apron` is true.
+    #[doc(hidden)] pub fn contains_cpu_slot(
+        &self,
+        x: u16,
+        y: u16,
+        allow_apron: bool,
+        max_rows: usize,
+    ) -> bool {
+        self.cpu_slots.iter().any(|s| {
+            if s.w == 0 || s.h == 0 {
+                return false;
+            }
+            if s.bordered {
+                let (ix, iy) = (s.x.saturating_add(1), s.y.saturating_add(1));
+                let inner_hit = ix == x && iy == y;
+                let apron_hit = allow_apron && s.x == x && s.y == y;
+                if !inner_hit && !apron_hit {
+                    return false;
+                }
+                usize::from(iy)
+                    .saturating_add(usize::from(s.h))
+                    .saturating_add(usize::from(apron_hit))
+                    <= max_rows
+            } else {
+                s.x == x
+                    && s.y == y
+                    && usize::from(s.y).saturating_add(usize::from(s.h)) <= max_rows
+            }
+        })
+    }
+
     #[inline]
     #[doc(hidden)] pub fn has_pending_work(&self) -> bool {
         self.full_resend || !self.pending.is_empty()

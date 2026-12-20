@@ -694,13 +694,14 @@ fn materialize_cpu_glyphs_propagates_failures_atomically_and_handles_edge_quads(
     assert!(ts_clean.materialize_cpu_glyphs(&mut [empty_glyph], &mut scratch));
     assert!(!ts_clean.materialize_cpu_glyphs(&mut [orphan_inst], &mut scratch));
 
-    // 5. CPU-backed page accepts already-`Uploaded` glyphs alongside `Filled` glyphs, and rejects
-    //    rows past `page_data.len()`.
+    // 5. CPU-backed page validates live `cpu_slots` membership (including bordered icon inner and
+    //    filtered apron origins) and rejects both in-bounds unallocated UVs and out-of-bounds rows.
     let mut ts_cpu = TextSystem::default();
     let _ = ts_cpu.set_respect_user_font_smoothing(false);
     ts_cpu.set_font_smoothing(FontSmoothing::WindfoilChromium);
     ts_cpu.atlas.outlines.set_support(outline::Support::Drawn);
     let uploaded_g = ts_cpu.atlas.put(4, 4, &[255u8; 16], 0, 0).expect("cpu put");
+    let (cpu_icon_g, _) = ts_cpu.atlas.put_bordered(8, &icon_cov).expect("cpu put_bordered");
     let cpu_filled = emit_line(&mut ts_cpu, 15.0, "A");
     let _ = ts_cpu.atlas.take_fills();
     let uploaded_inst = rune_paint::Instance {
@@ -713,12 +714,56 @@ fn materialize_cpu_glyphs_propagates_failures_atomically_and_handles_edge_quads(
         clip: rune_paint::NO_CLIP,
         fade: [0; 4],
     };
-    let mut cpu_insts = [uploaded_inst, quad_to_instance(&cpu_filled[0], 1.0)];
-    assert!(ts_cpu.materialize_cpu_glyphs(&mut cpu_insts, &mut scratch));
+    let cpu_icon_inner = rune_paint::Instance {
+        rect: [0.0, 0.0, 8.0, 8.0],
+        radii: [0.0; 4],
+        fill: [1.0; 4],
+        border: [0.0; 4],
+        params: [0.0, rune_paint::KIND_GLYPH, f32::from(cpu_icon_g.page), 1.0],
+        uv: [f32::from(cpu_icon_g.x + 1), f32::from(cpu_icon_g.y + 1), 0.0, 0.0],
+        clip: rune_paint::NO_CLIP,
+        fade: [0; 4],
+    };
+    let cpu_icon_apron = rune_paint::Instance {
+        uv: [f32::from(cpu_icon_g.x), f32::from(cpu_icon_g.y), 10.0, 10.0],
+        ..cpu_icon_inner
+    };
+    let mut unalloc_in_bounds = uploaded_inst;
+    unalloc_in_bounds.uv = [1024.0, 1.0, 0.0, 0.0];
+    assert!(ts_cpu.atlas.page_data(0).is_some_and(|d| d.len() >= 2 * crate::ATLAS_SIZE as usize));
+    let filled_inst = quad_to_instance(&cpu_filled[0], 1.0);
+    let cpu_gpu_only_before = ts_cpu.atlas.gpu_only_count(0);
+    assert!(cpu_gpu_only_before > 0);
+    assert!(!ts_cpu.materialize_cpu_glyphs(&mut [uploaded_inst, filled_inst, unalloc_in_bounds], &mut scratch));
+    assert_eq!(ts_cpu.atlas.gpu_only_count(0), cpu_gpu_only_before);
+    assert!(ts_cpu.materialize_cpu_glyphs(
+        &mut [uploaded_inst, cpu_icon_inner, cpu_icon_apron, filled_inst],
+        &mut scratch,
+    ));
+    assert_eq!(ts_cpu.atlas.gpu_only_count(0), 0);
+    // With `gpu_only_count(0) == 0`, valid slots (including the newly filled glyph) succeed while
+    // in-bounds unallocated UVs, unfiltered aprons, non-bordered aprons, and OOB rows all fail.
+    assert!(ts_cpu.materialize_cpu_glyphs(
+        &mut [uploaded_inst, cpu_icon_inner, cpu_icon_apron, filled_inst],
+        &mut scratch,
+    ));
+    assert!(!ts_cpu.materialize_cpu_glyphs(&mut [unalloc_in_bounds], &mut scratch));
+    let mut unfilt_apron = cpu_icon_apron;
+    unfilt_apron.uv[2] = 0.0;
+    assert!(!ts_cpu.materialize_cpu_glyphs(&mut [unfilt_apron], &mut scratch));
+    let mut non_bordered_apron = uploaded_inst;
+    non_bordered_apron.uv = [f32::from(uploaded_g.x - 1), f32::from(uploaded_g.y - 1), 4.0, 4.0];
+    assert!(!ts_cpu.materialize_cpu_glyphs(&mut [non_bordered_apron], &mut scratch));
     assert!(ts_cpu.atlas.page_data(0).is_some_and(|d| d.len() < 2001 * crate::ATLAS_SIZE as usize));
     let mut oob_inst = uploaded_inst;
     oob_inst.uv[1] = 2000.0;
     assert!(!ts_cpu.materialize_cpu_glyphs(&mut [oob_inst], &mut scratch));
+    // Even after a widened `take_dirty_rect` latches `external_data`, unallocated UVs still fail.
+    let wide = vec![1u8; 2040 * 10];
+    let _ = ts_cpu.atlas.put(2040, 10, &wide, 0, 0);
+    let _ = ts_cpu.atlas.take_dirty_rect(0);
+    assert!(ts_cpu.materialize_cpu_glyphs(&mut [uploaded_inst, cpu_icon_inner], &mut scratch));
+    assert!(!ts_cpu.materialize_cpu_glyphs(&mut [unalloc_in_bounds], &mut scratch));
 }
 
 #[test]
