@@ -1,0 +1,1 @@
+- `scripts/rune-hot`: exit `2` with `rune-hot: <flag> requires a value` instead of failing with an `unbound variable` error when `--manifest`, `--patch`, or `--port` is passed without a value (Closes #10607)
