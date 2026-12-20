@@ -8,6 +8,7 @@ use crate::error::{ZstdError, try_vec_elem};
 
 /// Maximum FSE accuracy log permitted in RFC 8878 Zstandard streams.
 pub(crate) const MAX_FSE_LOG: u8 = 9;
+const MAX_FSE_SIZE: usize = 1 << MAX_FSE_LOG;
 pub(crate) const PREDEF_LL_LOG: u8 = 6;
 pub(crate) const PREDEF_OF_LOG: u8 = 5;
 pub(crate) const PREDEF_ML_LOG: u8 = 6;
@@ -85,22 +86,32 @@ pub(crate) fn of_code_and_extra(of_val: usize) -> (u8, u32, u8) {
 }
 
 /// Single state entry in an FSE decoding table.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FseEntry {
     pub(crate) symbol: u8,
     pub(crate) nb_bits: u8,
     pub(crate) baseline: u16,
 }
 
-/// Spreads symbols across `1 << accuracy_log` slots using the RFC 8878 section 4.1.2 permutation.
-fn spread_symbols(probs: &[i16], accuracy_log: u8) -> Result<Vec<u8>, ZstdError> {
+const EMPTY_FSE_ENTRY: FseEntry = FseEntry {
+    symbol: 0,
+    nb_bits: 0,
+    baseline: 0,
+};
+
+/// Spreads symbols across `1 << accuracy_log` slots of `symbols` using the RFC 8878 section 4.1.2
+/// permutation, returning the populated slot count without heap allocation.
+fn spread_symbols(
+    probs: &[i16],
+    accuracy_log: u8,
+    symbols: &mut [u8; MAX_FSE_SIZE],
+) -> Result<usize, ZstdError> {
     if accuracy_log > MAX_FSE_LOG || probs.len() > 256 {
         return Err(ZstdError::InvalidFseTable);
     }
     let size = 1usize << accuracy_log;
     let mask = size - 1;
     let step = (size >> 1) + (size >> 3) + 3;
-    let mut symbols = try_vec_elem(0u8, size)?;
     let mut high = size;
     let mut total = 0usize;
     for (sym, &p) in probs.iter().enumerate() {
@@ -136,7 +147,7 @@ fn spread_symbols(probs: &[i16], accuracy_log: u8) -> Result<Vec<u8>, ZstdError>
     if pos != 0 {
         return Err(ZstdError::InvalidFseTable);
     }
-    Ok(symbols)
+    Ok(size)
 }
 
 /// Decoded FSE state-transition table.
@@ -147,11 +158,16 @@ pub(crate) struct FseTable {
 }
 
 impl FseTable {
-    /// Builds an FSE decoding table from normalized counts summing (with `-1` as `1`) to
-    /// `1 << accuracy_log`.
-    pub(crate) fn from_probs(probs: &[i16], accuracy_log: u8) -> Result<Self, ZstdError> {
-        let size = 1usize << accuracy_log.min(MAX_FSE_LOG);
-        let symbols = spread_symbols(probs, accuracy_log)?;
+    fn fill_from_probs(
+        probs: &[i16],
+        accuracy_log: u8,
+        out: &mut [FseEntry],
+    ) -> Result<(), ZstdError> {
+        let mut symbols = [0u8; MAX_FSE_SIZE];
+        let size = spread_symbols(probs, accuracy_log, &mut symbols)?;
+        if out.len() < size {
+            return Err(ZstdError::InvalidFseTable);
+        }
         let mut next_state = [0u16; 256];
         for (sym, &p) in probs.iter().enumerate() {
             if p == -1 {
@@ -160,8 +176,7 @@ impl FseTable {
                 next_state[sym] = p as u16;
             }
         }
-        let mut entries = try_vec_elem(FseEntry::default(), size)?;
-        for (slot, &sym) in entries.iter_mut().zip(symbols.iter()) {
+        for (slot, &sym) in out[..size].iter_mut().zip(symbols[..size].iter()) {
             let state = usize::from(next_state[usize::from(sym)]);
             if state == 0 {
                 return Err(ZstdError::InvalidFseTable);
@@ -176,10 +191,37 @@ impl FseTable {
                 baseline,
             };
         }
+        Ok(())
+    }
+
+    /// Builds an FSE decoding table from normalized counts summing (with `-1` as `1`) to
+    /// `1 << accuracy_log`.
+    pub(crate) fn from_probs(probs: &[i16], accuracy_log: u8) -> Result<Self, ZstdError> {
+        if accuracy_log > MAX_FSE_LOG || probs.len() > 256 {
+            return Err(ZstdError::InvalidFseTable);
+        }
+        let size = 1usize << accuracy_log;
+        let mut entries = try_vec_elem(FseEntry::default(), size)?;
+        Self::fill_from_probs(probs, accuracy_log, &mut entries)?;
         Ok(Self {
             accuracy_log,
             entries,
         })
+    }
+
+    /// Reads an RFC 8878 section 4.1.1 FSE normalized-count header into `out` without allocating,
+    /// returning `(accuracy_log, consumed_bytes)`.
+    pub(crate) fn read_into(
+        input: &[u8],
+        max_symbol: usize,
+        max_log: u8,
+        out: &mut [FseEntry],
+    ) -> Result<(u8, usize), ZstdError> {
+        let mut probs = [0i16; 256];
+        let (accuracy_log, count, consumed) =
+            Self::read_probs(input, max_symbol, max_log, &mut probs)?;
+        Self::fill_from_probs(&probs[..count], accuracy_log, out)?;
+        Ok((accuracy_log, consumed))
     }
 
     /// Reads an RFC 8878 section 4.1.1 FSE normalized-count header and returns the decoded table
@@ -189,6 +231,18 @@ impl FseTable {
         max_symbol: usize,
         max_log: u8,
     ) -> Result<(Self, usize), ZstdError> {
+        let mut probs = [0i16; 256];
+        let (accuracy_log, count, consumed) =
+            Self::read_probs(input, max_symbol, max_log, &mut probs)?;
+        Ok((Self::from_probs(&probs[..count], accuracy_log)?, consumed))
+    }
+
+    fn read_probs(
+        input: &[u8],
+        max_symbol: usize,
+        max_log: u8,
+        probs: &mut [i16; 256],
+    ) -> Result<(u8, usize, usize), ZstdError> {
         let total_bits = input.len().saturating_mul(8);
         let peek = |bp: usize, n: u8| -> u32 {
             if n == 0 {
@@ -215,7 +269,6 @@ impl FseTable {
         let mut remaining = (1i32 << accuracy_log) + 1;
         let mut threshold = 1i32 << accuracy_log;
         let mut nb_bits = accuracy_log + 1;
-        let mut probs = [0i16; 256];
         let mut count = 0usize;
         let mut prev_zero = false;
         while remaining > 1 && count <= max_symbol {
@@ -278,26 +331,104 @@ impl FseTable {
         if consumed > input.len() {
             return Err(ZstdError::InvalidFseTable);
         }
-        Ok((Self::from_probs(&probs[..count], accuracy_log)?, consumed))
+        Ok((accuracy_log, count, consumed))
     }
 }
 
-/// Cached predefined decoding tables for LL, OF, and ML sequence codes.
-#[derive(Clone, Debug)]
-pub(crate) struct PredefDecTables {
-    pub(crate) ll: FseTable,
-    pub(crate) of: FseTable,
-    pub(crate) ml: FseTable,
+const fn build_predef_table<const N: usize>(probs: &[i16], accuracy_log: u8) -> [FseEntry; N] {
+    let size = 1usize << accuracy_log;
+    assert!(N == size);
+    assert!(accuracy_log <= MAX_FSE_LOG);
+    assert!(probs.len() <= 256);
+    let mask = size - 1;
+    let step = (size >> 1) + (size >> 3) + 3;
+    let mut symbols = [0u8; N];
+    let mut high = size;
+    let mut total = 0usize;
+    let mut sym = 0usize;
+    while sym < probs.len() {
+        let p = probs[sym];
+        if p == -1 {
+            assert!(high > 0);
+            high -= 1;
+            symbols[high] = sym as u8;
+            total += 1;
+        } else if p > 0 {
+            total += p as usize;
+        } else {
+            assert!(p == 0);
+        }
+        sym += 1;
+    }
+    assert!(total == size);
+    let mut pos = 0usize;
+    sym = 0;
+    while sym < probs.len() {
+        let p = probs[sym];
+        if p > 0 {
+            let mut k = 0i16;
+            while k < p {
+                symbols[pos] = sym as u8;
+                pos = (pos + step) & mask;
+                while pos >= high {
+                    pos = (pos + step) & mask;
+                }
+                k += 1;
+            }
+        }
+        sym += 1;
+    }
+    assert!(pos == 0);
+
+    let mut next_state = [0u16; 256];
+    sym = 0;
+    while sym < probs.len() {
+        let p = probs[sym];
+        if p == -1 {
+            next_state[sym] = 1;
+        } else if p > 0 {
+            next_state[sym] = p as u16;
+        }
+        sym += 1;
+    }
+
+    let mut entries = [EMPTY_FSE_ENTRY; N];
+    let mut i = 0usize;
+    while i < size {
+        let s = symbols[i];
+        let state = next_state[s as usize] as usize;
+        assert!(state != 0);
+        next_state[s as usize] = (state + 1) as u16;
+        let high_bit = (usize::BITS - 1 - state.leading_zeros()) as u8;
+        let nb_bits = accuracy_log.saturating_sub(high_bit);
+        let baseline = ((state << nb_bits) - size) as u16;
+        entries[i] = FseEntry {
+            symbol: s,
+            nb_bits,
+            baseline,
+        };
+        i += 1;
+    }
+    entries
 }
+
+const PREDEF_LL_ENTRIES: [FseEntry; 1 << PREDEF_LL_LOG] =
+    build_predef_table(&PREDEF_LL, PREDEF_LL_LOG);
+const PREDEF_OF_ENTRIES: [FseEntry; 1 << PREDEF_OF_LOG] =
+    build_predef_table(&PREDEF_OF, PREDEF_OF_LOG);
+const PREDEF_ML_ENTRIES: [FseEntry; 1 << PREDEF_ML_LOG] =
+    build_predef_table(&PREDEF_ML, PREDEF_ML_LOG);
+
+/// Compile-time predefined FSE decoding tables for LL, OF, and ML sequence codes (zero heap
+/// allocation). Kept as a zero-sized marker in [`crate::DecodeScratch`] so internal callers keep
+/// their existing signature.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PredefDecTables;
 
 impl PredefDecTables {
-    pub(crate) fn new() -> Result<Self, ZstdError> {
-        Ok(Self {
-            ll: FseTable::from_probs(&PREDEF_LL, PREDEF_LL_LOG)?,
-            of: FseTable::from_probs(&PREDEF_OF, PREDEF_OF_LOG)?,
-            ml: FseTable::from_probs(&PREDEF_ML, PREDEF_ML_LOG)?,
-        })
-    }
+    pub(crate) const LL: &'static [FseEntry] = &PREDEF_LL_ENTRIES;
+    pub(crate) const OF: &'static [FseEntry] = &PREDEF_OF_ENTRIES;
+    pub(crate) const ML: &'static [FseEntry] = &PREDEF_ML_ENTRIES;
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -320,8 +451,9 @@ pub(crate) struct FseEncTable {
 impl FseEncTable {
     /// Builds an FSE encoding table matching [`FseTable::from_probs`] for `probs`.
     pub(crate) fn from_probs(probs: &[i16], accuracy_log: u8) -> Result<Self, ZstdError> {
-        let size = 1usize << accuracy_log.min(MAX_FSE_LOG);
-        let symbols = spread_symbols(probs, accuracy_log)?;
+        let mut symbols_buf = [0u8; MAX_FSE_SIZE];
+        let size = spread_symbols(probs, accuracy_log, &mut symbols_buf)?;
+        let symbols = &symbols_buf[..size];
         let mut syms = vec![FseEncSym::default(); probs.len()];
         let mut cursor = vec![0usize; probs.len()];
         let mut cumul = 0u16;
@@ -401,10 +533,15 @@ impl PredefEncTables {
 }
 
 /// Reads an RFC 8878 backwards-encoded bitstream starting just below the highest `1` sentinel bit
-/// of the final byte.
+/// of the final byte, backed by an MSB-aligned 64-bit buffer.
 pub(crate) struct RevBitReader<'a> {
     data: &'a [u8],
-    bit_pos: usize,
+    /// Exclusive upper index of unread bytes in `data` not yet loaded into `buf`.
+    byte_pos: usize,
+    /// Buffered unread bits aligned to the MSB (`64 - bits_in_buf..64`); lower bits are zero.
+    buf: u64,
+    /// Number of valid unread bits currently in `buf` (`0..=64`).
+    bits_in_buf: u32,
 }
 
 impl<'a> RevBitReader<'a> {
@@ -415,59 +552,150 @@ impl<'a> RevBitReader<'a> {
         if last == 0 {
             return Err(ZstdError::MalformedBitstream);
         }
-        let sentinel = 7 - last.leading_zeros() as usize;
-        Ok(Self {
+        let sentinel = 7 - last.leading_zeros();
+        let buf = if sentinel == 0 {
+            0
+        } else {
+            u64::from(last) << (64 - sentinel)
+        };
+        let mut reader = Self {
             data,
-            bit_pos: (data.len() - 1) * 8 + sentinel,
-        })
+            byte_pos: data.len() - 1,
+            buf,
+            bits_in_buf: sentinel,
+        };
+        reader.refill();
+        Ok(reader)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn remaining(&self) -> usize {
-        self.bit_pos
+        self.byte_pos
+            .saturating_mul(8)
+            .saturating_add(self.bits_in_buf as usize)
     }
 
-    #[inline]
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.byte_pos == 0 && self.bits_in_buf == 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn can_fast_refill(&self) -> bool {
+        self.byte_pos >= 8
+    }
+
+    #[inline(always)]
+    pub(crate) fn refill_fast(&mut self) {
+        if self.bits_in_buf <= 32 {
+            self.refill_8();
+        }
+    }
+
+    #[inline(always)]
+    fn refill_8(&mut self) {
+        let chunk = &self.data[self.byte_pos - 8..self.byte_pos];
+        let raw = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let take = (64 - self.bits_in_buf) >> 3;
+        let added = take << 3;
+        self.buf |= (raw >> (64 - added)) << (64 - self.bits_in_buf - added);
+        self.byte_pos -= take as usize;
+        self.bits_in_buf += added;
+    }
+
+    #[inline(never)]
+    fn refill_slow(&mut self) {
+        while self.bits_in_buf <= 56 && self.byte_pos > 0 {
+            self.byte_pos -= 1;
+            self.bits_in_buf += 8;
+            self.buf |= u64::from(self.data[self.byte_pos]) << (64 - self.bits_in_buf);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn refill(&mut self) {
+        if self.bits_in_buf <= 32 {
+            if self.byte_pos >= 8 {
+                self.refill_8();
+            } else {
+                self.refill_slow();
+            }
+        }
+    }
+
+    #[inline(always)]
     pub(crate) fn read_bits(&mut self, n: u8) -> Result<u32, ZstdError> {
-        let n_usize = usize::from(n);
-        if n_usize == 0 {
+        if n == 0 {
             return Ok(0);
         }
-        if n_usize > self.bit_pos {
+        let n_u32 = u32::from(n);
+        if n_u32 > 32 {
             return Err(ZstdError::MalformedBitstream);
         }
-        let lo = self.bit_pos - n_usize;
-        self.bit_pos = lo;
-        Ok(self.extract(lo, n))
-    }
-
-    #[inline]
-    pub(crate) fn peek_padded(&self, n: u8) -> u32 {
-        let n_usize = usize::from(n);
-        if self.bit_pos >= n_usize {
-            self.extract(self.bit_pos - n_usize, n)
-        } else {
-            let rem = self.bit_pos as u8;
-            let v = if rem == 0 { 0 } else { self.extract(0, rem) };
-            v << (n - rem)
+        if self.bits_in_buf < n_u32 {
+            self.refill();
+            if self.bits_in_buf < n_u32 {
+                return Err(ZstdError::MalformedBitstream);
+            }
         }
+        let val = (self.buf >> (64 - n_u32)) as u32;
+        self.buf <<= n_u32;
+        self.bits_in_buf -= n_u32;
+        Ok(val)
     }
 
-    #[inline]
-    pub(crate) fn consume(&mut self, n: u8) {
-        self.bit_pos -= usize::from(n);
-    }
-
-    #[inline]
-    fn extract(&self, lo: usize, n: u8) -> u32 {
-        let byte = lo / 8;
-        let shift = lo % 8;
-        let mut v = 0u64;
-        let take = (self.data.len() - byte).min(8);
-        for i in 0..take {
-            v |= u64::from(self.data[byte + i]) << (i * 8);
+    /// Peeks the next `n` (`0..=32`) bits already guaranteed to be buffered.
+    #[inline(always)]
+    pub(crate) fn peek_buffered(&self, n: u8) -> u32 {
+        if n == 0 {
+            return 0;
         }
-        ((v >> shift) & ((1u64 << n) - 1)) as u32
+        (self.buf >> (64 - u32::from(n))) as u32
+    }
+
+    /// Peeks the next `n` (`0..=32`) bits, refilling if needed and zero-padding on the right past
+    /// end-of-stream.
+    #[inline(always)]
+    pub(crate) fn peek_padded(&mut self, n: u8) -> u32 {
+        if n == 0 {
+            return 0;
+        }
+        let n_u32 = u32::from(n);
+        if self.bits_in_buf < n_u32 {
+            self.refill();
+        }
+        (self.buf >> (64 - n_u32)) as u32
+    }
+
+    /// Consumes `n` (`0..=32`) bits already guaranteed to be buffered (`n <= self.bits_in_buf`).
+    #[inline(always)]
+    pub(crate) fn consume_buffered(&mut self, n: u8) {
+        let n_u32 = u32::from(n);
+        self.buf <<= n_u32;
+        self.bits_in_buf -= n_u32;
+    }
+
+    /// Consumes `n` (`0..=32`) bits, refilling if needed and rejecting overshoot past end-of-stream.
+    #[inline(always)]
+    pub(crate) fn consume(&mut self, n: u8) -> Result<(), ZstdError> {
+        if n == 0 {
+            return Ok(());
+        }
+        let n_u32 = u32::from(n);
+        if n_u32 > 32 {
+            return Err(ZstdError::MalformedBitstream);
+        }
+        if n_u32 > self.bits_in_buf {
+            self.refill();
+            if n_u32 > self.bits_in_buf {
+                return Err(ZstdError::MalformedBitstream);
+            }
+        }
+        self.buf <<= n_u32;
+        self.bits_in_buf -= n_u32;
+        Ok(())
     }
 }
 
@@ -512,5 +740,115 @@ impl<'a> RevBitWriter<'a> {
         if self.bits > 0 {
             self.out.push(self.acc as u8);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn extract_ref(data: &[u8], lo: usize, n: u8) -> u32 {
+        let byte = lo / 8;
+        let shift = lo % 8;
+        let mut v = 0u64;
+        let take = (data.len() - byte).min(8);
+        for i in 0..take {
+            v |= u64::from(data[byte + i]) << (i * 8);
+        }
+        ((v >> shift) & ((1u64 << n) - 1)) as u32
+    }
+
+    #[test]
+    fn rev_bit_reader_rejects_empty_and_zero_sentinel() {
+        let cases: &[&[u8]] = &[&[], &[0x00], &[0xFF, 0x00], &[1, 2, 3, 4, 5, 6, 7, 8, 0]];
+        for bad in cases {
+            assert_eq!(RevBitReader::new(bad).err(), Some(ZstdError::MalformedBitstream));
+        }
+    }
+
+    #[test]
+    fn rev_bit_reader_all_sentinels_and_refill_boundaries() {
+        let widths: [u8; 10] = [0, 1, 2, 5, 8, 11, 16, 24, 31, 32];
+        for len in 1..=24usize {
+            for shift in 0..8u8 {
+                let mut data = vec![0u8; len];
+                for (i, b) in data[..len - 1].iter_mut().enumerate() {
+                    *b = (i as u8).wrapping_mul(53).wrapping_add(shift.wrapping_mul(17));
+                }
+                let sentinel = 1u8 << shift;
+                data[len - 1] = sentinel | ((len as u8).wrapping_mul(29) & (sentinel - 1));
+                let mut br = RevBitReader::new(&data).unwrap();
+                let mut pos = (len - 1) * 8 + usize::from(shift);
+                assert_eq!(br.remaining(), pos);
+                assert_eq!(br.is_empty(), pos == 0);
+                assert_eq!(br.peek_padded(0), 0);
+                assert_eq!(br.read_bits(0), Ok(0));
+                assert_eq!(br.consume(0), Ok(()));
+                for &w in widths.iter().cycle().take(48) {
+                    let w_usize = usize::from(w);
+                    if w_usize == 0 {
+                        assert_eq!(br.read_bits(0), Ok(0));
+                        continue;
+                    }
+                    let expected_peek = if pos >= w_usize {
+                        extract_ref(&data, pos - w_usize, w)
+                    } else if pos == 0 {
+                        0
+                    } else {
+                        extract_ref(&data, 0, pos as u8) << (w - pos as u8)
+                    };
+                    assert_eq!(br.peek_padded(w), expected_peek);
+                    if w_usize <= pos {
+                        pos -= w_usize;
+                        assert_eq!(br.read_bits(w), Ok(extract_ref(&data, pos, w)));
+                    } else {
+                        assert_eq!(br.read_bits(w), Err(ZstdError::MalformedBitstream));
+                        assert_eq!(br.consume(w), Err(ZstdError::MalformedBitstream));
+                    }
+                    assert_eq!(br.remaining(), pos);
+                }
+                while pos > 0 {
+                    let step = pos.min(32) as u8;
+                    pos -= usize::from(step);
+                    assert_eq!(br.read_bits(step), Ok(extract_ref(&data, pos, step)));
+                }
+                assert!(br.is_empty());
+                assert_eq!(br.peek_padded(11), 0);
+                assert_eq!(br.read_bits(1), Err(ZstdError::MalformedBitstream));
+                assert_eq!(br.consume(1), Err(ZstdError::MalformedBitstream));
+            }
+        }
+    }
+
+    #[test]
+    fn predef_dec_tables_and_read_into_match_runtime() {
+        assert_eq!(
+            PredefDecTables::LL,
+            FseTable::from_probs(&PREDEF_LL, PREDEF_LL_LOG)
+                .unwrap()
+                .entries
+                .as_slice()
+        );
+        assert_eq!(
+            PredefDecTables::OF,
+            FseTable::from_probs(&PREDEF_OF, PREDEF_OF_LOG)
+                .unwrap()
+                .entries
+                .as_slice()
+        );
+        assert_eq!(
+            PredefDecTables::ML,
+            FseTable::from_probs(&PREDEF_ML, PREDEF_ML_LOG)
+                .unwrap()
+                .entries
+                .as_slice()
+        );
+        let hdr = [0x10u8, 0x3F];
+        let (owned, used_owned) = FseTable::read(&hdr, 12, 6).unwrap();
+        let mut stack = [FseEntry::default(); 64];
+        let (log, used_stack) = FseTable::read_into(&hdr, 12, 6, &mut stack).unwrap();
+        assert_eq!(log, owned.accuracy_log);
+        assert_eq!(used_stack, used_owned);
+        assert_eq!(&stack[..1usize << log], owned.entries.as_slice());
     }
 }
