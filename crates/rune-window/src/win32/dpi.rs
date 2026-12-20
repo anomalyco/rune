@@ -291,6 +291,9 @@ pub(crate) unsafe fn handle_dpichanged(
             swp,
         )
     });
+    if !userdata.destroyed.load(std::sync::atomic::Ordering::Acquire) {
+        super::cursor::reapply_window_cursor(window, &userdata.window_state);
+    }
 }
 
 /// Snaps a `WM_SIZING` outer `rect` to `inc` client steps (clamped by `min_size`/`max_size`) in

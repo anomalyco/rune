@@ -4,23 +4,30 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::io;
+use std::mem;
 use std::ptr;
 use std::rc::Rc;
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
 use rune_win32::Win32::Foundation::{LPARAM, WPARAM};
+use rune_win32::Win32::Graphics::Gdi::{BITMAP, DeleteObject, GetObjectW};
 use rune_win32::Win32::System::SystemServices::{
     MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, MK_XBUTTON1, MK_XBUTTON2,
 };
 use rune_win32::Win32::UI::WindowsAndMessaging::{
-    HTCAPTION, HTCLIENT, HTLEFT, HTTOP, WM_MOUSEMOVE,
+    GetIconInfo, HTCAPTION, HTCLIENT, HTLEFT, HTTOP, ICONINFO, IDC_IBEAM, LoadCursorW,
+    WM_MOUSEMOVE,
 };
 
 use crate::event::{MouseButton, WindowEvent};
 use crate::window::{Theme, WindowAttributes};
 
-use super::cursor::{handle_set_cursor, should_handle_set_cursor};
+use super::cursor::{clear_stock_cursor_cache, handle_set_cursor, should_handle_set_cursor};
+use super::icon::{
+    XorPlane, build_icon_and_mask, create_bgra_hcursor, materialize_non_xor_stock_cursor,
+    synthesize_outlined_from_pure_xor,
+};
 use super::pointer::{
     drain_capture_lost_buttons, drain_released_move_buttons, pressed_button_bit,
     should_release_capture,
@@ -820,4 +827,153 @@ fn os_cursor_sync_thread_hide_refcount_is_independent_across_threads() {
 
     assert_ne!(t1.join().unwrap(), t2.join().unwrap());
     assert_eq!(*log.lock().unwrap(), vec![(1, true), (2, true), (1, false), (2, false)]);
+}
+
+fn set_mono_bit(buf: &mut [u8], stride: usize, x: usize, y: usize, one: bool) {
+    let bit = 0x80u8 >> (x & 7);
+    let slot = &mut buf[y * stride + (x >> 3)];
+    if one { *slot |= bit; } else { *slot &= !bit; }
+}
+
+#[test]
+fn pure_xor_1bpp_cursor_synthesizes_light_and_dark_halos() {
+    let (w, h, stride) = (32usize, 32usize, 4usize);
+    let and_mask = vec![0xffu8; stride * h];
+    let mut xor_mask = vec![0u8; stride * h];
+    for y in 4..=27 { set_mono_bit(&mut xor_mask, stride, 16, y, true); }
+    for x in 13..=19 {
+        set_mono_bit(&mut xor_mask, stride, x, 4, true);
+        set_mono_bit(&mut xor_mask, stride, x, 27, true);
+    }
+    let plane = XorPlane::Mono { data: &xor_mask, stride };
+    let light = synthesize_outlined_from_pure_xor(32, 32, &and_mask, stride, plane, (32, 32), false)
+        .expect("light 1-bpp pure-XOR synthesis");
+    let dark = synthesize_outlined_from_pure_xor(32, 32, &and_mask, stride, plane, (32, 32), true)
+        .expect("dark 1-bpp pure-XOR synthesis");
+    assert_eq!((light.len(), dark.len()), (w * h * 4, w * h * 4));
+
+    let px = |buf: &[u8], rw: usize, x: usize, y: usize| -> [u8; 4] {
+        buf[(y * rw + x) * 4..(y * rw + x) * 4 + 4].try_into().unwrap()
+    };
+    assert_eq!(px(&light, w, 16, 16), [0, 0, 0, 255]);
+    assert_eq!(px(&light, w, 15, 16), [216, 216, 216, 216]);
+    assert_eq!(px(&light, w, 12, 3), [216, 216, 216, 216]);
+    assert_eq!(px(&light, w, 0, 0), [0, 0, 0, 0]);
+    assert_eq!(px(&dark, w, 16, 16), [255, 255, 255, 255]);
+    assert_eq!(px(&dark, w, 15, 16), [0, 0, 0, 216]);
+    assert_eq!(px(&dark, w, 12, 3), [0, 0, 0, 216]);
+    assert_eq!(px(&dark, w, 0, 0), [0, 0, 0, 0]);
+
+    let rebuilt_and = build_icon_and_mask(&light, 32, 32);
+    for y in 0..h {
+        for x in 0..w {
+            let and_one = ((rebuilt_and[y * stride + (x >> 3)] >> (7 - (x & 7))) & 1) == 1;
+            let opaque = px(&light, w, x, y)[3] > 0;
+            assert_eq!(and_one, !opaque, "AND mask mismatch at ({x}, {y})");
+        }
+    }
+
+    let created = create_bgra_hcursor(&light, 32, 32, 16, 15).expect("create_bgra_hcursor");
+    assert!(!created.as_raw_handle().is_null());
+    let mut info = ICONINFO::default();
+    // SAFETY: `created` holds a live `HCURSOR` and `&mut info` is writable.
+    assert_ne!(unsafe { GetIconInfo(created.as_raw_handle(), &mut info) }, 0);
+    let mut bm = BITMAP::default();
+    // SAFETY: `info.hbmColor` is non-null for a 32-bpp cursor and `&raw mut bm` is writable.
+    let got = unsafe {
+        GetObjectW(info.hbmColor, mem::size_of::<BITMAP>() as i32, (&raw mut bm).cast::<c_void>())
+    };
+    // SAFETY: delete the bitmaps returned by `GetIconInfo`.
+    unsafe {
+        if !info.hbmColor.is_null() { crate::win32::ignore(DeleteObject(info.hbmColor)); }
+        if !info.hbmMask.is_null() { crate::win32::ignore(DeleteObject(info.hbmMask)); }
+    }
+    assert_ne!(got, 0);
+    assert_eq!((info.fIcon, info.xHotspot, info.yHotspot, bm.bmWidth, bm.bmHeight), (0, 16, 15, 32, 32));
+
+    // Nearest-neighbor scaling of the core grid before halo generation: 4x4 pixel (2, 2) maps to
+    // 6x6 block (3..=4, 3..=4) with a crisp 1 px 8-connected halo around the scaled block.
+    let sm_and = vec![0xffu8; 4 * 4];
+    let mut sm_xor = vec![0u8; 4 * 4];
+    set_mono_bit(&mut sm_xor, 4, 2, 2, true);
+    let scaled = synthesize_outlined_from_pure_xor(
+        4, 4, &sm_and, 4, XorPlane::Mono { data: &sm_xor, stride: 4 }, (6, 6), false,
+    )
+    .expect("scaled 4x4 -> 6x6 synthesis");
+    assert_eq!(scaled.len(), 6 * 6 * 4);
+    assert_eq!(px(&scaled, 6, 3, 3), [0, 0, 0, 255]);
+    assert_eq!(px(&scaled, 6, 4, 4), [0, 0, 0, 255]);
+    assert_eq!(px(&scaled, 6, 2, 2), [216, 216, 216, 216]);
+    assert_eq!(px(&scaled, 6, 5, 5), [216, 216, 216, 216]);
+    assert_eq!(px(&scaled, 6, 1, 1), [0, 0, 0, 0]);
+}
+
+#[test]
+fn pure_xor_4bpp_expanded_bgra_cursor_is_synthesized() {
+    let (w, h, stride) = (48usize, 48usize, 48usize.div_ceil(32) * 4);
+    let and_mask = vec![0xffu8; stride * h];
+    let mut color = vec![0u8; w * h * 4];
+    for y in 10..=38 {
+        color[(y * w + 24) * 4..(y * w + 24) * 4 + 4].copy_from_slice(&[255, 255, 255, 0]);
+    }
+    for x in 20..=28 {
+        color[(10 * w + x) * 4..(10 * w + x) * 4 + 4].copy_from_slice(&[255, 255, 255, 0]);
+        color[(38 * w + x) * 4..(38 * w + x) * 4 + 4].copy_from_slice(&[255, 255, 255, 0]);
+    }
+    let light = synthesize_outlined_from_pure_xor(
+        48, 48, &and_mask, stride, XorPlane::Bgra32 { data: &color }, (48, 48), false,
+    )
+    .expect("48x48 expanded pure-XOR synthesis");
+    assert_eq!(&light[(24 * w + 24) * 4..(24 * w + 24) * 4 + 4], &[0, 0, 0, 255]);
+    assert_eq!(&light[(23 * w + 23) * 4..(23 * w + 23) * 4 + 4], &[216, 216, 216, 216]);
+    assert_eq!(&light[0..4], &[0, 0, 0, 0]);
+}
+
+#[test]
+fn opaque_black_inverted_and_argb_cursors_return_none() {
+    let (w, h, stride) = (16usize, 16usize, 4usize);
+    let opaque_and = vec![0u8; stride * h];
+    let empty_xor = vec![0u8; stride * h];
+    let all_and = vec![0xffu8; stride * h];
+    let empty_mono = XorPlane::Mono { data: &empty_xor, stride };
+    assert!(synthesize_outlined_from_pure_xor(16, 16, &opaque_and, stride, empty_mono, (16, 16), false).is_none());
+
+    let mut inv_and = all_and.clone();
+    let mut inv_xor = empty_xor.clone();
+    set_mono_bit(&mut inv_and, stride, 7, 8, false);
+    set_mono_bit(&mut inv_xor, stride, 8, 8, true);
+    let inv_mono = XorPlane::Mono { data: &inv_xor, stride };
+    assert!(synthesize_outlined_from_pure_xor(16, 16, &inv_and, stride, inv_mono, (16, 16), false).is_none());
+
+    let mut argb = vec![0u8; w * h * 4];
+    argb[(8 * w + 8) * 4..(8 * w + 8) * 4 + 4].copy_from_slice(&[0x12, 0x34, 0x56, 0x80]);
+    assert!(synthesize_outlined_from_pure_xor(16, 16, &all_and, stride, XorPlane::Bgra32 { data: &argb }, (16, 16), false).is_none());
+
+    assert!(synthesize_outlined_from_pure_xor(16, 16, &all_and, stride, empty_mono, (16, 16), true).is_none());
+    let zero_bgra = vec![0u8; w * h * 4];
+    assert!(synthesize_outlined_from_pure_xor(16, 16, &all_and, stride, XorPlane::Bgra32 { data: &zero_bgra }, (16, 16), true).is_none());
+    let lit_mono = XorPlane::Mono { data: &all_and, stride };
+    assert!(synthesize_outlined_from_pure_xor(0, 16, &all_and, stride, lit_mono, (16, 16), false).is_none());
+    assert!(synthesize_outlined_from_pure_xor(16, 16, &all_and, stride, lit_mono, (0, 16), false).is_none());
+    assert!(synthesize_outlined_from_pure_xor(16, 16, &all_and, stride, lit_mono, (513, 16), false).is_none());
+    assert!(synthesize_outlined_from_pure_xor(16, 16, &all_and, 2, lit_mono, (16, 16), false).is_none());
+    let bad_buf = vec![0xffu8; 5 * h];
+    assert!(synthesize_outlined_from_pure_xor(16, 16, &bad_buf, 5, lit_mono, (16, 16), false).is_none());
+    assert!(synthesize_outlined_from_pure_xor(16, 16, &all_and, stride, XorPlane::Mono { data: &bad_buf, stride: 5 }, (16, 16), false).is_none());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn live_win32_ibeam_materialization_does_not_leak_or_panic() {
+    assert!(materialize_non_xor_stock_cursor(ptr::null_mut(), false, (32, 32)).is_none());
+    // SAFETY: reads the shared stock `IDC_IBEAM` cursor handle without mutating global cursor state.
+    let ibeam = unsafe { LoadCursorW(ptr::null_mut(), IDC_IBEAM) };
+    assert!(!ibeam.is_null());
+    for dark in [false, true] {
+        if let Some(raii) = materialize_non_xor_stock_cursor(ibeam, dark, (32, 32)) {
+            assert!(!raii.as_raw_handle().is_null());
+            drop(raii);
+        }
+    }
+    drop(clear_stock_cursor_cache());
 }
