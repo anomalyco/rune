@@ -20,10 +20,10 @@ use crate::{
     TextLayout, TextStyle, TextSystem,
 };
 
-use super::audit::{AuditState, audit_rule_masks};
+use super::audit::{AuditState, audit_rule_masks, audit_rule_masks_with_ignore};
 use super::context::{
     ContextRule, ContextRuleSet, MAX_CONTEXT_RULES, MAX_CTX_BACK, MAX_CTX_LOOK, MAX_CTX_REST,
-    push_or_merge_rule,
+    MAX_IGNORE_RULES, push_ignore_rule, push_or_merge_rule,
 };
 use super::segment::{MIN_SEGMENT_CLEAN_BYTES, MIN_SINGLE_SEGMENT_CLEAN_BYTES};
 use super::{
@@ -61,6 +61,7 @@ fn make_rule(in0: u128, back: &[u128], rest: &[u128], look: &[u128]) -> ContextR
         back_len: back.len() as u8,
         rest_len: rest.len() as u8,
         look_len: look.len() as u8,
+        ignore_mask: 0,
         back: b,
         rest: r,
         look: l,
@@ -243,6 +244,7 @@ fn inter_context_rules_admit_false_positive_space_punct_and_reject_real_triggers
     let table = &ascii.shape_plan.as_ref().expect("Inter AsciiShapePlan").table;
     let ctx = table.context_rules.as_deref().expect("Inter must populate context_rules");
     assert!(ctx.rule_count() > 0 && ctx.rule_count() <= MAX_CONTEXT_RULES);
+    assert!(ctx.ignore_count() > 0 && ctx.ignore_count() <= MAX_IGNORE_RULES);
     assert!(table.heap_bytes() >= std::mem::size_of::<AsciiShapeTable>() + ctx.heap_bytes());
     let max_adv = table.max_x_advance().expect("Inter must expose static max_x_advance bounds");
     assert!(max_adv[usize::from(b'*' - ASCII_START)] >= 1321, "asterisk bound must cover asterisk.case");
@@ -282,6 +284,8 @@ fn inter_context_rules_admit_false_positive_space_punct_and_reject_real_triggers
         "a -- b",
         "a <= b",
         "cargo check --workspace --target debug",
+        "A-b", "a-B", "A- b", "slot-0 #1", "row-12", "utf-8", "pr-42", "v2-beta", "line:42",
+        "x=1", "foo(1) bar",
     ];
     for s in admitted {
         let mask = scan_plain_ascii(s.as_bytes()).expect("plain ascii");
@@ -295,7 +299,8 @@ fn inter_context_rules_admit_false_positive_space_punct_and_reject_real_triggers
 
     let rejected = [
         ":-)", "A - B", "A  -  B", "A -B", "A- B", "A = B", "A  =  B", "((A", "[[0", "1:",
-        "a->b", "a=>b", "a <- b", "a --> b", "a ==> b", "a <=> b", "A-b", "a-B", "[0]", "0001 - 2",
+        "a->b", "a=>b", "a <- b", "a --> b", "a ==> b", "a <=> b", "12:30", "[0]", "arr[0]",
+        "0001 - 2",
     ];
     for s in rejected {
         let mask = scan_plain_ascii(s.as_bytes()).expect("plain ascii");
@@ -304,6 +309,20 @@ fn inter_context_rules_admit_false_positive_space_punct_and_reject_real_triggers
         let got = shape_plain(&mut fast, &col, inter, s);
         assert_shaped_0ulp(&exp, &got, s);
     }
+
+    // Tab must never match a literal-space `ignore sub` slot (`A-\tb` cannot suppress `A-`).
+    assert!(scan_plain_ascii(b"A-\tb").is_none());
+    let tab_mask = bit(b'A') | bit(b'-') | bit(b'\t') | bit(b'b');
+    let (tab_act, _) = ctx.active_for(tab_mask);
+    assert!(!ctx.matches_any_at(b"A- b", 1, tab_act), "literal space must suppress A-");
+    assert!(ctx.matches_any_at(b"A-\tb", 1, tab_act), "tab must not suppress A-");
+    assert_eq!(ctx.max_match_input_len_at(b"A-\tb", 1, tab_act), 2);
+    assert!(!table.can_shape(b"A-\tb", tab_mask, true, true), "A-\\tb must reject");
+    let space_mask = bit(b'A') | bit(b'-') | bit(b' ') | bit(b'b');
+    assert!(
+        !table.can_shape(b"A-\tb", space_mask, true, true),
+        "raw tab must reject even when caller sets space bit",
+    );
 
     let slice = b"  - alpha item";
     let slice_mask = scan_plain_ascii(slice).expect("plain ascii");
@@ -435,7 +454,8 @@ fn context_rule_overflow_and_edge_flags_fail_closed() {
 
     // `adj_mask` picks `rest[0]` (not `look[0]`) when `rest_len > 0`, and tab/non-ASCII/bounds are safe.
     let r_rest_look = make_rule(bit(b'a'), &[bit(b' ')], &[bit(b'b')], &[bit(b'c')]);
-    let set = ContextRuleSet::from_audited(vec![r_rest_look], PRINTABLE_MASK).expect("rule set");
+    let set = ContextRuleSet::from_audited(vec![r_rest_look], Vec::new(), PRINTABLE_MASK)
+        .expect("rule set");
     assert_eq!(set.adj_union_mask, bit(b' ') | bit(b'b'));
     let (act, in0) = set.active_for(bit(b'\t') | bit(b'a') | bit(b'b') | bit(b'c'));
     assert_eq!((act, in0), (1, bit(b'a')));
@@ -448,11 +468,15 @@ fn context_rule_overflow_and_edge_flags_fail_closed() {
     assert!(!set.matches_any_at(b" abc", usize::MAX, act));
 
     let r_in3 = make_rule(bit(b'a'), &[], &[bit(b'b'), bit(b'c')], &[]);
-    let set3 = ContextRuleSet::from_audited(vec![r_in3], PRINTABLE_MASK).expect("set3");
+    let set3 =
+        ContextRuleSet::from_audited(vec![r_in3], Vec::new(), PRINTABLE_MASK).expect("set3");
     let (act3, _) = set3.active_for(bit(b'a') | bit(b'b') | bit(b'c'));
     assert_eq!(set3.max_match_input_len_at(b"abc", 0, act3), 3);
     assert_eq!(set3.max_match_input_len_at(b"abx", 0, act3), 0);
-    assert!(ContextRuleSet::from_audited(vec![r_in3], PRINTABLE_MASK & !bit(b'c')).is_none());
+    assert!(
+        ContextRuleSet::from_audited(vec![r_in3], Vec::new(), PRINTABLE_MASK & !bit(b'c'))
+            .is_none()
+    );
 }
 
 #[test]
@@ -703,7 +727,8 @@ fn padded_edit_window_matches_full_can_shape_for_max_17_byte_rule() {
         &[bit(b'1'), bit(b'2'), bit(b'3'), bit(b'4')],
         &[bit(b'U'), bit(b'V'), bit(b'W'), bit(b'X'), bit(b'Y'), bit(b'Z')],
     );
-    let context_rules = ContextRuleSet::from_audited(vec![rule], PRINTABLE_MASK).expect("rule set");
+    let context_rules =
+        ContextRuleSet::from_audited(vec![rule], Vec::new(), PRINTABLE_MASK).expect("rule set");
     let (anchor_mask, adj_union_mask) = (context_rules.anchor_mask, context_rules.adj_union_mask);
     let mut fallback_next_mask = [0_u128; ASCII_COUNT];
     fallback_next_mask[slot(b'-')] |= bit(b'>');
@@ -886,4 +911,77 @@ fn plan_segments_single_span_and_multi_span_clean_byte_thresholds() {
         .expect("multi plan");
     assert_eq!(plan.dirty_spans(), [(0, 4), (20, 24)].as_slice());
     assert_eq!(plan.dirty_bytes(), 8);
+}
+
+#[test]
+fn context_ignore_rules_merge_cap_remap_and_exact_matching() {
+    let mut r0 = make_rule(bit(b'-'), &[bit(b'A')], &[], &[]);
+    let mut r1 = make_rule(bit(b'+'), &[bit(b'A')], &[], &[]);
+    let mut r2 = make_rule(bit(b'='), &[bit(b'A')], &[], &[]);
+    (r0.ignore_mask, r1.ignore_mask, r2.ignore_mask) = (1, 2, 1);
+    let mut merged = Vec::new();
+    assert!(push_or_merge_rule(&mut merged, r0) && push_or_merge_rule(&mut merged, r1));
+    assert_eq!(merged.len(), 2, "distinct ignore_mask must not merge");
+    assert!(push_or_merge_rule(&mut merged, r2) && merged.len() == 2);
+    assert_eq!(merged[0].in0, bit(b'-') | bit(b'='));
+
+    let mut ignores = Vec::new();
+    assert!(push_ignore_rule(&mut ignores, make_rule(0, &[], &[], &[])).is_none());
+    assert!(push_ignore_rule(&mut ignores, make_rule(bit(b'-'), &[], &[bit(b'a')], &[])).is_none());
+    for k in 0..MAX_IGNORE_RULES {
+        let ign = make_rule(bit(b'!' + k as u8), &[bit(b'a')], &[], &[bit(b'c')]);
+        assert_eq!(push_ignore_rule(&mut ignores, ign), Some(1_u32 << k));
+    }
+    assert_eq!(
+        push_ignore_rule(&mut ignores, make_rule(bit(b'!'), &[bit(b'a')], &[], &[bit(b'c')])),
+        Some(1),
+    );
+    assert!(
+        push_ignore_rule(&mut ignores, make_rule(bit(b'Z'), &[bit(b'a')], &[], &[bit(b'c')]))
+            .is_none(),
+    );
+
+    let mut st = AuditState::new();
+    st.eligible = PRINTABLE_MASK;
+    audit_rule_masks_with_ignore(bit(b'-'), ok_masks(&[bit(b'A')]), ok_masks(&[]), ok_masks(&[]), false, 1, &mut st)
+        .expect("guarded 2-byte rule");
+    assert_eq!((st.context_rules.len(), st.fallback_next_mask[slot(b'A')]), (1, 0));
+    assert!(has_byte(st.edge_unsafe, b'-'));
+    for k in 1..MAX_CONTEXT_RULES {
+        audit_rule_masks(bit(b'b'), ok_masks(&[bit(b'a')]), ok_masks(&[]), ok_masks(&[bit(b'!' + k as u8)]), false, &mut st)
+            .expect("fill rules");
+    }
+    assert_eq!(st.context_rules.len(), MAX_CONTEXT_RULES);
+    audit_rule_masks_with_ignore(bit(b'+'), ok_masks(&[bit(b'Q')]), ok_masks(&[]), ok_masks(&[]), false, 1, &mut st)
+        .expect("overflow fallback");
+    assert!(st.context_rules.len() == MAX_CONTEXT_RULES && has_byte(st.fallback_next_mask[slot(b'Q')], b'+'));
+
+    let ign_unused = make_rule(bit(b'-'), &[bit(b'x')], &[], &[bit(b'y')]);
+    let ign_dropped = make_rule(bit(b'-'), &[bit(b'A')], &[], &[bit(b'z')]);
+    let ign_kept = make_rule(bit(b'-'), &[bit(b'A')], &[], &[bit(b' '), bit(b'b')]);
+    let ign_space = make_rule(bit(b' '), &[bit(b'A')], &[], &[bit(b'b')]);
+    let mut guarded = make_rule(bit(b'-'), &[bit(b'A')], &[], &[]);
+    guarded.ignore_mask = (1 << 1) | (1 << 2);
+    let mut space_rule = make_rule(bit(b' '), &[bit(b'A')], &[], &[]);
+    space_rule.ignore_mask = 1 << 3;
+    let elig = PRINTABLE_MASK & !bit(b'z');
+    let set = ContextRuleSet::from_audited(
+        vec![guarded, space_rule],
+        vec![ign_unused, ign_dropped, ign_kept, ign_space],
+        elig,
+    )
+    .expect("rule set");
+    assert_eq!(set.ignore_count(), 2);
+    assert_eq!(set.heap_bytes(), std::mem::size_of::<ContextRuleSet>() + 4 * std::mem::size_of::<ContextRule>());
+    let (act, _) = set.active_for(PRINTABLE_MASK | bit(b'\t'));
+    assert!(!set.matches_any_at(b"A- b", 1, act) && !set.matches_any_at(b"A b", 1, act));
+    for s in [b"A-z".as_slice(), b"A-\tb", b"A-\x10b", b"A-\x80b", b"A- ", b"A\tb"] {
+        assert!(set.matches_any_at(s, 1, act), "must not suppress {s:?}");
+    }
+
+    let unguarded = make_rule(bit(b'-'), &[bit(b'A')], &[bit(b' '), bit(b'b')], &[]);
+    let set2 = ContextRuleSet::from_audited(vec![guarded, unguarded], vec![ign_unused, ign_dropped, ign_kept], elig)
+        .expect("set2");
+    let (act2, _) = set2.active_for(PRINTABLE_MASK);
+    assert!(set2.matches_any_at(b"A- b", 1, act2) && set2.max_match_input_len_at(b"A- b", 1, act2) == 3);
 }

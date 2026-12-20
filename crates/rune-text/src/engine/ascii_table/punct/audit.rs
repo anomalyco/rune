@@ -236,6 +236,7 @@ fn audit_punct_rule(
             back_len: back_len as u8,
             rest_len: rest_len as u8,
             look_len: look_len as u8,
+            ignore_mask: 0,
             back,
             rest,
             look,

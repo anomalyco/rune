@@ -64,7 +64,7 @@ fn cow_eq_row_key(key: Cow<'_, str>, expected: &RowKey) -> bool {
 fn common_prefix_slice(
     slice: &[RowKey],
     base_idx: usize,
-    matches: &dyn Fn(usize, &RowKey) -> bool,
+    matches: &impl Fn(usize, &RowKey) -> bool,
 ) -> usize {
     for (i, exp) in slice.iter().enumerate() {
         if !matches(base_idx + i, exp) {
@@ -78,7 +78,7 @@ fn common_prefix_slice(
 fn common_suffix_slice(
     slice: &[RowKey],
     new_end_idx: usize,
-    matches: &dyn Fn(usize, &RowKey) -> bool,
+    matches: &impl Fn(usize, &RowKey) -> bool,
 ) -> usize {
     for (k, exp) in slice.iter().rev().enumerate() {
         if !matches(new_end_idx - 1 - k, exp) {
@@ -88,29 +88,29 @@ fn common_suffix_slice(
     slice.len()
 }
 
-#[inline(never)]
+#[inline]
 fn common_prefix_deque(
     existing: &VecDeque<RowKey>,
     limit: usize,
-    matches: &dyn Fn(usize, &RowKey) -> bool,
+    matches: impl Fn(usize, &RowKey) -> bool,
 ) -> usize {
     let limit = limit.min(existing.len());
     let (front, back) = existing.as_slices();
     let f_lim = limit.min(front.len());
-    let matched_front = common_prefix_slice(&front[..f_lim], 0, matches);
+    let matched_front = common_prefix_slice(&front[..f_lim], 0, &matches);
     if matched_front < f_lim || f_lim == limit {
         return matched_front;
     }
     let b_lim = limit - f_lim;
-    f_lim + common_prefix_slice(&back[..b_lim], f_lim, matches)
+    f_lim + common_prefix_slice(&back[..b_lim], f_lim, &matches)
 }
 
-#[inline(never)]
+#[inline]
 fn common_suffix_deque(
     existing: &VecDeque<RowKey>,
     prefix: usize,
     count: usize,
-    matches: &dyn Fn(usize, &RowKey) -> bool,
+    matches: impl Fn(usize, &RowKey) -> bool,
 ) -> usize {
     let max_suf = existing
         .len()
@@ -123,14 +123,14 @@ fn common_suffix_deque(
     let b_take = max_suf.min(back.len());
     if b_take > 0 {
         let b_slice = &back[back.len() - b_take..];
-        let matched_back = common_suffix_slice(b_slice, count, matches);
+        let matched_back = common_suffix_slice(b_slice, count, &matches);
         if matched_back < b_take || b_take == max_suf {
             return matched_back;
         }
     }
     let f_take = max_suf - b_take;
     let f_slice = &front[front.len() - f_take..];
-    b_take + common_suffix_slice(f_slice, count - b_take, matches)
+    b_take + common_suffix_slice(f_slice, count - b_take, &matches)
 }
 
 enum CommonScan {
@@ -147,9 +147,9 @@ fn scan_cow_deque<'a, T: Copy>(
 ) -> usize {
     let matches = |i: usize, exp: &RowKey| cow_eq_row_key(key(st, i), exp);
     match scan {
-        CommonScan::Prefix { limit } => common_prefix_deque(existing, limit, &matches),
+        CommonScan::Prefix { limit } => common_prefix_deque(existing, limit, matches),
         CommonScan::Suffix { prefix, count } => {
-            common_suffix_deque(existing, prefix, count, &matches)
+            common_suffix_deque(existing, prefix, count, matches)
         }
     }
 }
@@ -190,9 +190,9 @@ fn scan_with_key_deque<T: Copy>(
         matched
     };
     match scan {
-        CommonScan::Prefix { limit } => common_prefix_deque(existing, limit, &matches),
+        CommonScan::Prefix { limit } => common_prefix_deque(existing, limit, matches),
         CommonScan::Suffix { prefix, count } => {
-            common_suffix_deque(existing, prefix, count, &matches)
+            common_suffix_deque(existing, prefix, count, matches)
         }
     }
 }

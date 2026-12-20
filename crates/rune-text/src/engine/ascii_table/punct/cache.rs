@@ -817,6 +817,7 @@ pub(in super::super) fn audit_gpos_for_test(
             back_len: 1,
             rest_len: 0,
             look_len: 0,
+            ignore_mask: 0,
             back,
             rest: [0; super::super::context::MAX_CTX_REST],
             look: [0; super::super::context::MAX_CTX_LOOK],
