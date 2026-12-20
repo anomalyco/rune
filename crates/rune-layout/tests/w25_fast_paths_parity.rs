@@ -822,21 +822,15 @@ fn fast_children_unwind_clears_scratch_and_recovers() {
     let c0 = add_node(&mut st, 20, 0, c0s, None, &[l0, l1]);
     let mut c1s = LayoutStyle::rune_base(FlexDirection::Column);
     c1s.set_width(length(100.0));
-    let c1 = add_node(
+    let c1_leaf = add_node(
         &mut st,
-        21,
-        0,
-        c1s,
-        None,
-        &[add_node(
-            &mut st,
-            12,
-            3,
-            LayoutStyle::rune_base(FlexDirection::Row),
-            Some(1),
-            &[],
-        )],
+        12,
+        3,
+        LayoutStyle::rune_base(FlexDirection::Row),
+        Some(1),
+        &[],
     );
+    let c1 = add_node(&mut st, 21, 0, c1s, None, &[c1_leaf]);
     let row = add_node(
         &mut st,
         30,
@@ -900,20 +894,21 @@ fn fast_children_unwind_clears_scratch_and_recovers() {
     );
     let mut fc1s = LayoutStyle::rune_base(FlexDirection::Column);
     fc1s.set_width(length(100.0));
+    let fc1_leaf = add_node(
+        &mut fresh,
+        12,
+        3,
+        force_generic(LayoutStyle::rune_base(FlexDirection::Row), true),
+        Some(1),
+        &[],
+    );
     let fc1 = add_node(
         &mut fresh,
         21,
         0,
         force_generic(fc1s, true),
         None,
-        &[add_node(
-            &mut fresh,
-            12,
-            3,
-            force_generic(LayoutStyle::rune_base(FlexDirection::Row), true),
-            Some(1),
-            &[],
-        )],
+        &[fc1_leaf],
     );
     let frow = add_node(
         &mut fresh,
