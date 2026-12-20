@@ -1,7 +1,7 @@
 //! [`Area`]: a [`Path`]'s subpaths filled together under a [`FillRule`], triangulated once when it
 //! is made, and hit-tested under the same rule.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::planar::{is_filled, winding_number};
 use super::{FillRule, Path, rounded_rect_points, triangulate, triangulate_compound};
@@ -31,9 +31,133 @@ pub struct Area(Arc<Inner>);
 /// Three vertex indices and the mask of which edges (bits 0, 1, 2) are antialiased.
 type Triangle = ([usize; 3], u32);
 
+/// Contour vertices stored without per-subpath heap allocations.
+#[derive(Debug)]
+enum Contours {
+    /// Zero contours (kept distinct from [`Self::SameAsVerts`] so empty areas never alias `verts`).
+    Empty,
+    /// Single contour bit-identical to `Inner::verts`, avoiding a duplicate vertex buffer and
+    /// duplicate transform pass.
+    SameAsVerts,
+    /// One or more contours in flat CSR layout: `pts` concatenates every contour's points and
+    /// `ends[i]` is the exclusive end offset of contour `i` in `pts`.
+    Flat {
+        pts: Box<[[f32; 2]]>,
+        ends: Arc<[u32]>,
+        /// Lazily materialized only if a caller invokes [`Area::contours`].
+        cached: OnceLock<Box<[Vec<[f32; 2]>]>>,
+    },
+}
+
+impl Contours {
+    fn from_single(points: &[[f32; 2]]) -> Self {
+        let end = checked_contour_end(points.len());
+        Self::Flat { pts: Box::from(points), ends: Arc::from([end]), cached: OnceLock::new() }
+    }
+
+    fn from_nested(contours: &[Vec<[f32; 2]>]) -> Self {
+        if contours.is_empty() {
+            return Self::Empty;
+        }
+        let total = contours
+            .iter()
+            .map(Vec::len)
+            .try_fold(0usize, usize::checked_add)
+            .expect("Area contour point count exceeds u32::MAX");
+        assert!(u32::try_from(total).is_ok(), "Area contour point count exceeds u32::MAX");
+        let mut pts = Vec::with_capacity(total);
+        let mut ends = Vec::with_capacity(contours.len());
+        for contour in contours {
+            pts.extend_from_slice(contour);
+            ends.push(checked_contour_end(pts.len()));
+        }
+        Self::Flat { pts: pts.into_boxed_slice(), ends: Arc::from(ends), cached: OnceLock::new() }
+    }
+
+    #[inline]
+    fn count(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::SameAsVerts => 1,
+            Self::Flat { ends, .. } => ends.len(),
+        }
+    }
+
+    #[inline]
+    fn all_points<'a>(&'a self, verts: &'a [[f32; 2]]) -> &'a [[f32; 2]] {
+        match self {
+            Self::Empty => &[],
+            Self::SameAsVerts => verts,
+            Self::Flat { pts, .. } => pts,
+        }
+    }
+
+    #[inline]
+    fn slice<'a>(&'a self, verts: &'a [[f32; 2]], index: usize) -> &'a [[f32; 2]] {
+        match self {
+            Self::Empty => &[],
+            Self::SameAsVerts => verts,
+            Self::Flat { pts, ends, .. } => {
+                let start = if index == 0 { 0 } else { ends[index - 1] as usize };
+                let end = ends[index] as usize;
+                &pts[start..end]
+            }
+        }
+    }
+
+    fn for_each(&self, verts: &[[f32; 2]], mut f: impl FnMut(&[[f32; 2]])) {
+        match self {
+            Self::Empty => {}
+            Self::SameAsVerts => f(verts),
+            Self::Flat { pts, ends, .. } => {
+                let mut start = 0usize;
+                for &end in ends.iter() {
+                    let end = end as usize;
+                    f(&pts[start..end]);
+                    start = end;
+                }
+            }
+        }
+    }
+
+    fn map_points(&self, f: impl FnMut([f32; 2]) -> [f32; 2]) -> Self {
+        match self {
+            Self::Empty => Self::Empty,
+            Self::SameAsVerts => Self::SameAsVerts,
+            Self::Flat { pts, ends, .. } => Self::Flat {
+                pts: pts.iter().copied().map(f).collect(),
+                ends: Arc::clone(ends),
+                cached: OnceLock::new(),
+            },
+        }
+    }
+
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Empty | Self::SameAsVerts => 0,
+            Self::Flat { pts, ends, cached } => {
+                let nested = cached.get().map_or(0, |slices| {
+                    let inner = slices
+                        .iter()
+                        .map(|c| c.capacity().saturating_mul(std::mem::size_of::<[f32; 2]>()))
+                        .fold(0usize, usize::saturating_add);
+                    slices
+                        .len()
+                        .saturating_mul(std::mem::size_of::<Vec<[f32; 2]>>())
+                        .saturating_add(inner)
+                });
+                pts.len()
+                    .saturating_mul(std::mem::size_of::<[f32; 2]>())
+                    .saturating_add(ends.len().saturating_mul(std::mem::size_of::<u32>()))
+                    .saturating_add(nested)
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Inner {
-    contours: Vec<Vec<[f32; 2]>>,
+    contours: Contours,
     rule: FillRule,
     /// `[min_x, min_y, max_x, max_y]` of the contours, if any.
     bounds: Option<[f32; 4]>,
@@ -44,10 +168,34 @@ struct Inner {
     rect: Option<([f32; 4], [f32; 4])>,
 }
 
-fn contour_bounds(contours: &[Vec<[f32; 2]>]) -> Option<[f32; 4]> {
-    contours
-        .iter()
-        .flatten()
+#[inline]
+fn checked_contour_end(len: usize) -> u32 {
+    u32::try_from(len).expect("Area contour point count exceeds u32::MAX")
+}
+
+#[inline]
+fn same_points(a: &[[f32; 2]], b: &[[f32; 2]]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(p, q)| p[0].to_bits() == q[0].to_bits() && p[1].to_bits() == q[1].to_bits())
+}
+
+#[cold]
+#[inline(never)]
+fn materialize_nested(pts: &[[f32; 2]], ends: &[u32]) -> Box<[Vec<[f32; 2]>]> {
+    let mut out = Vec::with_capacity(ends.len());
+    let mut start = 0usize;
+    for &end in ends {
+        let end = end as usize;
+        out.push(pts[start..end].to_vec());
+        start = end;
+    }
+    out.into_boxed_slice()
+}
+
+fn contour_bounds(pts: &[[f32; 2]]) -> Option<[f32; 4]> {
+    pts.iter()
         .filter(|p| p[0].is_finite() && p[1].is_finite())
         .fold(None, |b: Option<[f32; 4]>, p| {
             let [x0, y0, x1, y1] = b.unwrap_or([p[0], p[1], p[0], p[1]]);
@@ -58,7 +206,7 @@ fn contour_bounds(contours: &[Vec<[f32; 2]>]) -> Option<[f32; 4]> {
 impl Area {
     fn empty(rule: FillRule) -> Area {
         Area(Arc::new(Inner {
-            contours: Vec::new(),
+            contours: Contours::Empty,
             rule,
             bounds: None,
             verts: Vec::new(),
@@ -70,14 +218,35 @@ impl Area {
     /// Triangulates the closed and open subpaths of `path` (open ones close back to their start)
     /// together under `rule`. Subpaths of fewer than three points add nothing.
     pub fn new(path: &Path, rule: FillRule) -> Area {
-        let contours: Vec<Vec<[f32; 2]>> = path
-            .subpaths
-            .iter()
-            .filter(|sub| sub.points.len() >= 3)
+        let mut valid = path.subpaths.iter().filter(|sub| sub.points.len() >= 3);
+        let Some(first) = valid.next() else {
+            return Self::empty(rule);
+        };
+        let Some(second) = valid.next() else {
+            let (verts, tris) = triangulate_compound(std::slice::from_ref(&first.points), rule);
+            let bounds = contour_bounds(&first.points);
+            let contours = if same_points(&first.points, &verts) {
+                Contours::SameAsVerts
+            } else {
+                Contours::from_single(&first.points)
+            };
+            return Area(Arc::new(Inner {
+                contours,
+                rule,
+                bounds,
+                verts,
+                tris: Arc::from(tris),
+                rect: None,
+            }));
+        };
+        let raw: Vec<Vec<[f32; 2]>> = [first, second]
+            .into_iter()
+            .chain(valid)
             .map(|sub| sub.points.clone())
             .collect();
-        let (verts, tris) = if contours.is_empty() { (Vec::new(), Vec::new()) } else { triangulate_compound(&contours, rule) };
-        let bounds = contour_bounds(&contours);
+        let (verts, tris) = triangulate_compound(&raw, rule);
+        let contours = Contours::from_nested(&raw);
+        let bounds = contour_bounds(contours.all_points(&verts));
         Area(Arc::new(Inner { contours, rule, bounds, verts, tris: Arc::from(tris), rect: None }))
     }
 
@@ -126,9 +295,9 @@ impl Area {
         if tris.is_empty() {
             return Self::empty(rule);
         }
-        let bounds = contour_bounds(std::slice::from_ref(&pts));
+        let bounds = contour_bounds(&pts);
         Area(Arc::new(Inner {
-            contours: vec![pts.clone()],
+            contours: Contours::SameAsVerts,
             rule,
             bounds,
             verts: pts,
@@ -144,12 +313,7 @@ impl Area {
 
     #[doc(hidden)]
     pub fn vertex_count(&self) -> usize {
-        self.0
-            .contours
-            .iter()
-            .map(Vec::len)
-            .fold(0usize, usize::saturating_add)
-            .max(self.0.verts.len())
+        self.0.contours.all_points(&self.0.verts).len().max(self.0.verts.len())
     }
 
     #[doc(hidden)]
@@ -170,14 +334,8 @@ impl Area {
     #[doc(hidden)]
     pub fn retained_bytes(&self) -> usize {
         let inner = &*self.0;
-        let contours_inner: usize = inner
-            .contours
-            .iter()
-            .map(|c| c.capacity().saturating_mul(std::mem::size_of::<[f32; 2]>()))
-            .sum();
         std::mem::size_of::<Inner>()
-            .saturating_add(inner.contours.capacity().saturating_mul(std::mem::size_of::<Vec<[f32; 2]>>()))
-            .saturating_add(contours_inner)
+            .saturating_add(inner.contours.retained_bytes())
             .saturating_add(inner.verts.capacity().saturating_mul(std::mem::size_of::<[f32; 2]>()))
             .saturating_add(inner.tris.len().saturating_mul(std::mem::size_of::<Triangle>()))
     }
@@ -196,22 +354,30 @@ impl Area {
             return false;
         }
         let q = [p[0] as f64, p[1] as f64];
-        let wn: i32 = self
-            .0
-            .contours
-            .iter()
-            .map(|c| {
-                let poly: Vec<[f64; 2]> = c.iter().filter(|p| p[0].is_finite() && p[1].is_finite()).map(|p| [p[0] as f64, p[1] as f64]).collect();
-                winding_number(&poly, q)
-            })
-            .sum();
+        let mut poly = Vec::new();
+        let mut wn = 0i32;
+        self.0.contours.for_each(&self.0.verts, |c| {
+            poly.clear();
+            poly.extend(
+                c.iter()
+                    .filter(|pt| pt[0].is_finite() && pt[1].is_finite())
+                    .map(|pt| [pt[0] as f64, pt[1] as f64]),
+            );
+            wn += winding_number(&poly, q);
+        });
         is_filled(wn, self.0.rule)
     }
 
     /// The contours it was made from, each closed back to its start.
     #[doc(hidden)]
     pub fn contours(&self) -> &[Vec<[f32; 2]>] {
-        &self.0.contours
+        match &self.0.contours {
+            Contours::Empty => &[],
+            Contours::SameAsVerts => std::slice::from_ref(&self.0.verts),
+            Contours::Flat { pts, ends, cached } => {
+                cached.get_or_init(|| materialize_nested(pts, ends))
+            }
+        }
     }
 
     /// The triangulation: vertices, and triangles of three vertex indices with a mask of which
@@ -234,9 +400,9 @@ impl Area {
         }
         let (sin, cos) = radians.sin_cos();
         let rot = |p: [f32; 2]| super::gradient::rotate_point(p, pivot, sin, cos);
-        let contours: Vec<Vec<[f32; 2]>> = self.0.contours.iter().map(|c| c.iter().copied().map(rot).collect()).collect();
         let verts: Vec<[f32; 2]> = self.0.verts.iter().copied().map(rot).collect();
-        let bounds = contour_bounds(&contours);
+        let contours = self.0.contours.map_points(rot);
+        let bounds = contour_bounds(contours.all_points(&verts));
         Area(Arc::new(Inner {
             contours,
             rule: self.0.rule,
@@ -273,10 +439,9 @@ impl Area {
             return Self::empty(self.0.rule);
         }
         let xform = |p: [f32; 2]| [a * p[0] + c * p[1] + tx, b * p[0] + d * p[1] + ty];
-        let contours: Vec<Vec<[f32; 2]>> =
-            self.0.contours.iter().map(|ctr| ctr.iter().copied().map(xform).collect()).collect();
         let verts: Vec<[f32; 2]> = self.0.verts.iter().copied().map(xform).collect();
-        let bounds = contour_bounds(&contours);
+        let contours = self.0.contours.map_points(xform);
+        let bounds = contour_bounds(contours.all_points(&verts));
         let tris: Arc<[Triangle]> = if det < 0.0 {
             self.0
                 .tris
@@ -301,7 +466,18 @@ impl Area {
 
 impl PartialEq for Area {
     fn eq(&self, other: &Area) -> bool {
-        self.shares(other) || (self.0.rule == other.0.rule && self.0.contours == other.0.contours)
+        if self.shares(other) {
+            return true;
+        }
+        if self.0.rule != other.0.rule {
+            return false;
+        }
+        let count = self.0.contours.count();
+        count == other.0.contours.count()
+            && (0..count).all(|i| {
+                self.0.contours.slice(&self.0.verts, i)
+                    == other.0.contours.slice(&other.0.verts, i)
+            })
     }
 }
 
