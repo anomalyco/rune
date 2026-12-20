@@ -11,7 +11,11 @@ pub(super) struct Rows<'a> {
 }
 
 impl Rows<'_> {
-    pub(super) fn head(self, renderer: &Renderer<'_>, geom: &Geometry) -> El {
+    /// Builds the header row. When `outline_clipped` is `true`, the enclosing outlined frame already
+    /// clips children to the snapped padding box inside its `border(0.5, ring)`, so `th` omits a
+    /// redundant nested `clip_corners` mask that would otherwise allocate a `Kind::Layer` and spill
+    /// an enclosing scrollport's `SpatialNode` at `< 2x` scale.
+    pub(super) fn head(self, renderer: &Renderer<'_>, geom: &Geometry, outline_clipped: bool) -> El {
         let Self { t, pre, head_maps, .. } = self;
         let s = renderer.s;
         let live = renderer.has_streaming_motion();
@@ -21,11 +25,11 @@ impl Rows<'_> {
         let round = geom.ring.is_some();
         let radius = if card && !round { 0.0 } else { (s.table_radius - geom.inset).max(0.0) };
         let bottom = if t.rows.is_empty() { radius } else { 0.0 };
-        let clip = round && !(card && geom.fixed.is_some());
+        let clip = round && if card { geom.fixed.is_none() } else { !outline_clipped };
         let extra = if card {
             hash_of((1u8, clip, radius.to_bits(), live))
         } else {
-            hash_of((3u8, round, radius.to_bits(), bottom.to_bits(), live))
+            hash_of((3u8, clip, radius.to_bits(), bottom.to_bits(), live))
         };
         renderer.memoized_table_row(
             true,
@@ -52,14 +56,14 @@ impl Rows<'_> {
                     if clip { row.clip_corners([radius, radius, 0.0, 0.0]) } else { row.clip_soft(0.0) }
                 } else {
                     let row = row.fill(s.table_head_fill);
-                    if round { row.clip_corners([radius, radius, bottom, bottom]) } else { row }
+                    if clip { row.clip_corners([radius, radius, bottom, bottom]) } else { row }
                 }
             },
             || renderer.table_row(&t.head, head_maps, &t.align, geom, font, s.table_head_text, pad, "columnheader", true).key("th"),
         )
     }
 
-    pub(super) fn body(self, renderer: &Renderer<'_>, geom: &Geometry, i: usize) -> El {
+    pub(super) fn body(self, renderer: &Renderer<'_>, geom: &Geometry, i: usize, outline_clipped: bool) -> El {
         let Self { t, pre, row_maps, .. } = self;
         renderer.body_row_el(
             i,
@@ -71,6 +75,7 @@ impl Rows<'_> {
             pre.and_then(|p| p.rows.get(i)),
             geom,
             false,
+            outline_clipped,
         )
     }
 }
@@ -93,6 +98,7 @@ impl Renderer<'_> {
         pre: Option<&memo::PreRow>,
         geom: &Geometry,
         top_card_rule: bool,
+        outline_clipped: bool,
     ) -> El {
         let s = self.s;
         let font = self.body_font();
@@ -102,7 +108,7 @@ impl Renderer<'_> {
         let last = i + 1 == row_count;
         let card = s.table_body.is_some();
         let card_rule = if top_card_rule { i > 0 } else { !last };
-        let rounded = last && geom.ring.is_some() && s.table_row_hover.is_some();
+        let rounded = last && geom.ring.is_some() && s.table_row_hover.is_some() && !outline_clipped;
         let radius = (s.table_radius - geom.inset).max(0.0);
         let extra = if card {
             hash_of((2u8, card_rule, top_card_rule, live))

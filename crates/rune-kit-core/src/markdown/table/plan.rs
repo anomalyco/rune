@@ -180,6 +180,7 @@ impl TablePlan {
         if let Some(fill) = g.fill {
             frame = frame.fill(fill);
         }
+        let mut outline_clipped = false;
         if let Some(ring) = g.ring {
             let radii = corners(p.style.table_radius);
             frame = frame.corners(radii);
@@ -198,15 +199,16 @@ impl TablePlan {
                 frame = frame.border_sides([t, 0.5, b, 0.5], ring);
                 if !p.cfg.scroll_wide {
                     frame = frame.clip_corners(radii);
+                    outline_clipped = p.style.table_body.is_none();
                 }
             }
         } else if !p.cfg.scroll_wide {
             frame = frame.clip_soft(0.0);
         }
         let row = match index {
-            None => data.head(&r, g).row_index(1),
+            None => data.head(&r, g, outline_clipped).row_index(1),
             Some(i) => {
-                let row = data.body(&r, g, i).row_index(ordinal + 1);
+                let row = data.body(&r, g, i, outline_clipped).row_index(ordinal + 1);
                 if let Some(card) = &p.style.table_body {
                     let top = if i == 0 { card.radius } else { 0.0 };
                     let bottom = if last { card.radius } else { 0.0 };

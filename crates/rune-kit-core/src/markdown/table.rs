@@ -456,7 +456,7 @@ impl Renderer<'_> {
             let r = if round { (s.table_radius - inset).max(0.0) } else { 0.0 };
             // Keep the header row mounted at the top of the table frame above `vrows` (outside
             // the virtualized body) so it scrolls with the enclosing document.
-            let head = data.head(self, &geom);
+            let head = data.head(self, &geom, false);
             frame = frame.child(head.row_index(1));
             let bot_r = if t.rows.is_empty() { r } else { body.radius };
             viewport_corners = [r, r, bot_r, bot_r];
@@ -468,7 +468,7 @@ impl Renderer<'_> {
                         .child(self.windowed_table_rows(t, pre_block, pre, row_maps, &geom, top_level));
                 } else {
                     for i in 0..visible_rows {
-                        rows = rows.child(data.body(self, &geom, i).row_index(i + 2));
+                        rows = rows.child(data.body(self, &geom, i, false).row_index(i + 2));
                     }
                     if omitted_rows > 0 {
                         rows = rows.child(self.table_truncation_row(omitted_rows, false, 0.0));
@@ -497,6 +497,7 @@ impl Renderer<'_> {
                 }
             }
         } else {
+            let outline_clipped = ring.is_some() && !framed && fixed.is_none();
             match (ring, fixed.is_some()) {
                 (Some(ring), true) => decor = ringed(decor.radius(s.table_radius), ring),
                 (Some(ring), false) => frame = ringed(frame.radius(s.table_radius), ring).clip_rounded(s.table_radius),
@@ -505,7 +506,7 @@ impl Renderer<'_> {
             }
             // Keep the header row mounted at the top of the table frame above `vrows` (outside
             // the virtualized body) so it scrolls with the enclosing document.
-            let head = data.head(self, &geom);
+            let head = data.head(self, &geom, outline_clipped);
             frame = frame.child(head.row_index(1));
             if windowed_body {
                 frame = frame
@@ -513,13 +514,15 @@ impl Renderer<'_> {
                     .child(self.windowed_table_rows(t, pre_block, pre, row_maps, &geom, top_level));
             } else {
                 for i in 0..visible_rows {
-                    frame = frame.child(self.table_rule(Some(i), false)).child(data.body(self, &geom, i).row_index(i + 2));
+                    frame = frame
+                        .child(self.table_rule(Some(i), false))
+                        .child(data.body(self, &geom, i, outline_clipped).row_index(i + 2));
                 }
                 if omitted_rows > 0 {
                     let radius = (s.table_radius - geom.inset).max(0.0);
-                    frame = frame
-                        .child(self.table_rule(Some(visible_rows), false))
-                        .child(self.table_truncation_row(omitted_rows, geom.ring.is_some(), radius));
+                    frame = frame.child(self.table_rule(Some(visible_rows), false)).child(
+                        self.table_truncation_row(omitted_rows, geom.ring.is_some() && !outline_clipped, radius),
+                    );
                 }
             }
             if ring.is_none() {

@@ -588,6 +588,8 @@ impl WindowedTable {
         };
         let r = self.renderer();
         memo::with_renderer(&r, || {
+            let outline_clipped =
+                !self.card && self.geom.ring.is_some() && r.s.table_frame.is_none() && self.geom.fixed.is_none();
             let row = r
                 .body_row_el(
                     i,
@@ -599,6 +601,7 @@ impl WindowedTable {
                     row_data.pre.as_ref(),
                     &self.geom,
                     true,
+                    outline_clipped,
                 )
                 .row_index(i + 2);
             if self.card {
