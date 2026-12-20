@@ -295,6 +295,7 @@ fn assert_table_widths_async_fallback(
     struct State {
         style: MarkdownStyle,
         tick: u32,
+        probe_widths: Cell<bool>,
         views: Cell<usize>,
         last_epoch: Cell<u64>,
         last_stamp: Cell<Option<(u64, u64)>>,
@@ -304,6 +305,12 @@ fn assert_table_widths_async_fallback(
         s.views.set(s.views.get() + 1);
         let _ = s.tick;
         let out = col().w(600.0).child(Markdown::new(DOC).render(&s.style).key("md"));
+        // Bypass `Markdown::render`'s whole-doc memo inside the lent `TextSystem` scope so
+        // `TableMetricCaches::widths` hit/miss behavior is observed directly while `"md"` stays
+        // mounted and memoized.
+        if s.probe_widths.replace(false) {
+            assert!(Markdown::new(DOC).table_plan(0, &s.style).is_some());
+        }
         s.last_epoch.set(font_epoch());
         s.last_stamp.set(metrics_stamp());
         out
@@ -320,7 +327,14 @@ fn assert_table_widths_async_fallback(
     let table_font = TextStyle { family: Family::Named(family), ..TextStyle::new(14.0, 400.0) };
     let style = MarkdownStyle::neutral(true).table_font(table_font).table_header_weight(400.0);
     let mut rt = Runtime::with_text(
-        State { style, tick: 0, views: Cell::new(0), last_epoch: Cell::new(0), last_stamp: Cell::new(None) },
+        State {
+            style,
+            tick: 0,
+            probe_widths: Cell::new(false),
+            views: Cell::new(0),
+            last_epoch: Cell::new(0),
+            last_stamp: Cell::new(None),
+        },
         view,
         (600.0, 400.0),
         Env::new(true, 1.0),
@@ -329,22 +343,32 @@ fn assert_table_widths_async_fallback(
     rt.set_live_waker(Arc::new(|| {}));
     rt.core_mut().enable_async_system_fallbacks();
     rt.text.set_defer_async_fallbacks_for_test(true);
+    let renders = || super::super::RENDERS.with(Cell::get);
 
     // Frame 0: initial build while family is held pending measures rows without caching.
+    measure::reset_last_sampled_body_rows();
     rt.frame(0.0);
     let w0 = col0_w(&rt);
     let epoch_before = rt.state.last_epoch.get();
+    let renders_before = renders();
     assert_eq!(measure::last_sampled_body_rows(), 2);
     assert_eq!(rt.state.last_stamp.get(), None, "metrics_stamp must be None while family is pending");
 
-    // Frame 1: repeat build while still pending must miss the table width cache.
-    rt.update(|s, _| s.tick = 1);
+    // Frame 1: repeat build while still pending keeps `"md"` memoized; probing `table_plan`
+    // directly verifies `TableMetricCaches::widths` misses instead of caching unresolved widths.
+    measure::reset_last_sampled_body_rows();
+    rt.update(|s, _| {
+        s.tick = 1;
+        s.probe_widths.set(true);
+    });
     rt.frame(1.0 / 60.0);
+    assert_eq!(renders(), renders_before, "pending render stays memoized before arrival");
     assert_eq!(measure::last_sampled_body_rows(), 2, "unresolved table widths must not be cached");
     assert!((col0_w(&rt) - w0).abs() <= 0.5);
 
-    // Frame 2: arrival with zero user input rebuilds view(), drops placeholder widths, and widens.
+    // Frame 2: arrival with zero user input clears memo, rebuilds view(), and widens.
     let (views_before, rebuilds_before) = (rt.state.views.get(), rt.stats.rebuilds);
+    measure::reset_last_sampled_body_rows();
     rt.text.push_installed_family_for_test(
         family.to_owned(),
         vec![(PathBuf::from(fake_path), FontBlob::from_static(ASYNC_TEST_PLEX))],
@@ -358,12 +382,21 @@ fn assert_table_widths_async_fallback(
     assert!(rt.state.last_stamp.get().is_some(), "metrics_stamp must settle once family arrives");
     assert_eq!(rt.state.views.get(), views_before + 1, "arrival must rebuild view() automatically");
     assert_eq!(rt.stats.rebuilds, rebuilds_before + 1);
+    assert_eq!(renders(), renders_before + 1, "arrival must clear whole-doc memo and rebuild");
+    assert_eq!(measure::last_sampled_body_rows(), 2, "arrival must re-measure table widths");
     let w1 = col0_w(&rt);
     assert!(w1 > w0 + 4.0, "column 0 must widen once IBM Plex Mono arrives: {w0} -> {w1}");
 
-    // Frame 3: subsequent view() rebuild hits the settled table width cache.
-    rt.update(|s, _| s.tick = 2);
+    // Frame 3: subsequent rebuild hits `"md"`'s whole-doc memo; probing `table_plan` inside
+    // the lent `TextSystem` scope hits `TableMetricCaches::widths` populated on Frame 2.
+    let renders_settled = renders();
+    measure::reset_last_sampled_body_rows();
+    rt.update(|s, _| {
+        s.tick = 2;
+        s.probe_widths.set(true);
+    });
     rt.frame(3.0 / 60.0);
+    assert_eq!(renders(), renders_settled, "settled render hits whole-doc memo");
     assert_eq!(measure::last_sampled_body_rows(), 0, "settled table widths must hit cache");
     assert!((col0_w(&rt) - w1).abs() <= 0.5);
 }

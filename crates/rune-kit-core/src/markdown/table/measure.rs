@@ -25,6 +25,11 @@ pub(super) fn last_sampled_body_rows() -> usize {
     LAST_SAMPLED_BODY_ROWS.with(std::cell::Cell::get)
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn reset_last_sampled_body_rows() {
+    LAST_SAMPLED_BODY_ROWS.with(|c| c.set(usize::MAX));
+}
+
 #[cfg(test)]
 pub(super) fn last_tail_scanned() -> bool {
     LAST_TAIL_SCANNED.with(std::cell::Cell::get)
