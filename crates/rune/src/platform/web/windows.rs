@@ -435,12 +435,8 @@ impl WebWindows {
             };
             let bw = bounds[2].saturating_sub(bounds[0]);
             let bh = bounds[3].saturating_sub(bounds[1]);
-            if bw == 0 || bh == 0 {
-                return;
-            }
-            if cpu_slots.len() <= idx {
-                cpu_slots.resize_with(idx + 1, || None);
-            }
+            if bw == 0 || bh == 0 { return; }
+            if cpu_slots.len() <= idx { cpu_slots.resize_with(idx + 1, || None); }
             let slot_cpu = cpu_slots[idx].get_or_insert_with(SlotCpu::new);
             if rt.renderer_kind() != crate::RendererKind::Cpu {
                 crate::window::cpu_takes_atlases_back(rt);
@@ -461,12 +457,16 @@ impl WebWindows {
             style.content[1] -= oy_pt;
             slot_cpu.painter.fill_masks(&mut rt.text.atlas);
             build_window_instances(&rt.instances, style, staged);
-            let scene = Scene::new(staged, &rt.text.atlas, &rt.images, (bw, bh), [0.0; 4])
+            let mut scene = Scene::new(staged, &rt.text.atlas, &rt.images, (bw, bh), [0.0; 4])
                 .srgb_blend(rt.srgb_blend())
                 .fade_stops(rt.fade_stops())
                 .backdrop_filters(rt.backdrop_filters())
                 .lcd(false)
                 .font_smoothing(rt.font_smoothing());
+            // `build_window_instances` retains `spatial_id`; EG1-PR9 must shift `SpatialNode::clip`
+            // by `content_px` and guard `clamp_instance_clip` (and wire `draw_gpu_over`).
+            let spatial_nodes = rt.spatial_nodes();
+            if !spatial_nodes.is_empty() { scene = scene.spatial_nodes(spatial_nodes); }
             let painted_ok = slot_cpu.painter.paint(&scene, &mut Target::new(&mut slot_cpu.buffer, bw, bh)).is_ok()
                 || slot_cpu.painter.paint(&scene.degraded(true), &mut Target::new(&mut slot_cpu.buffer, bw, bh)).is_ok();
             if painted_ok {
