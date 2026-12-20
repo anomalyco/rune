@@ -216,17 +216,23 @@ impl GridEditState {
     /// Begins inline editing on `cell` with `initial` value (or replacing with `replace_with` for
     /// printable-character activation). Seeds the single shared [`TextEdit`] buffer and, when `tx`
     /// is provided, reveals the row/cell and focuses the inline editor via [`Tx::focus_in`].
+    #[inline]
     pub fn begin_edit(
         &mut self,
         cell: CellCoord,
         initial: impl Into<String>,
         replace_with: Option<String>,
         row_id: Option<&str>,
-        mut tx: Option<&mut Tx>,
+        tx: Option<&mut Tx>,
     ) -> bool {
+        self.begin_edit_inner(cell, initial.into(), replace_with, row_id, tx)
+    }
+
+    #[inline(never)]
+    fn begin_edit_inner(&mut self, cell: CellCoord, initial: String, replace_with: Option<String>, row_id: Option<&str>, mut tx: Option<&mut Tx>) -> bool {
         let effects = step_grid_edit(
             &mut self.phase,
-            GridEditEvent::Begin { cell, initial: initial.into(), replace_with },
+            GridEditEvent::Begin { cell, initial, replace_with },
         );
         let mut started = false;
         for effect in effects {
@@ -256,10 +262,17 @@ impl GridEditState {
 
     /// Runs `validator` against the active draft text and updates the phase's `invalid` error.
     /// Returns `true` when valid (or not editing).
+    #[inline]
     pub fn validate_draft(
         &mut self,
         validator: impl FnOnce(CellCoord, &str) -> Option<String>,
     ) -> bool {
+        let mut validator = Some(validator);
+        self.validate_draft_inner(&mut |cell, text: &str| validator.take().and_then(|f| f(cell, text)))
+    }
+
+    #[inline(never)]
+    fn validate_draft_inner(&mut self, validator: &mut dyn FnMut(CellCoord, &str) -> Option<String>) -> bool {
         let Some(cell) = self.editing_cell() else {
             return true;
         };
@@ -277,6 +290,7 @@ impl GridEditState {
     /// [`GridEditPhase::Editing`] with the error preserved). On success, clears the shared
     /// [`TextEdit`] buffer, updates the active cell, reveals the destination cell via
     /// [`Tx::scroll_into_view_in`], and optionally restores focus to the grid container.
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn commit_edit(
         &mut self,
@@ -286,8 +300,14 @@ impl GridEditState {
         focus_grid: bool,
         validator: Option<&dyn Fn(CellCoord, &str) -> Option<String>>,
         row_id: impl Fn(usize) -> String,
-        mut tx: Option<&mut Tx>,
+        tx: Option<&mut Tx>,
     ) -> Option<GridCommitOutcome> {
+        self.commit_edit_inner(GridCommitArgs { rows, cols, after, focus_grid, validator, row_id: &row_id }, tx)
+    }
+
+    #[inline(never)]
+    fn commit_edit_inner(&mut self, args: GridCommitArgs<'_>, mut tx: Option<&mut Tx>) -> Option<GridCommitOutcome> {
+        let GridCommitArgs { rows, cols, after, focus_grid, validator, row_id } = args;
         let cell = self.editing_cell()?;
         if let Some(v) = validator {
             let err = v(cell, &self.editor.text);
@@ -361,6 +381,7 @@ impl GridEditState {
     /// - While an IME composition is active (`TextEdit::is_composing`), all keys return
     ///   [`GridEditorKeyOutcome::PassToEditor`].
     /// - All other keys return [`GridEditorKeyOutcome::PassToEditor`].
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn handle_editor_key_preview(
         &mut self,
@@ -371,6 +392,11 @@ impl GridEditState {
         row_id: impl Fn(usize) -> String,
         tx: &mut Tx,
     ) -> GridEditorKeyOutcome {
+        self.handle_editor_key_preview_inner(ev, rows, cols, validator, &row_id, tx)
+    }
+
+    #[inline(never)]
+    fn handle_editor_key_preview_inner(&mut self, ev: &KeyEvent, rows: usize, cols: usize, validator: Option<&dyn Fn(CellCoord, &str) -> Option<String>>, row_id: &dyn Fn(usize) -> String, tx: &mut Tx) -> GridEditorKeyOutcome {
         if !self.is_editing() || self.editor.is_composing() {
             return GridEditorKeyOutcome::PassToEditor;
         }
@@ -378,31 +404,27 @@ impl GridEditState {
         if !plain_mods {
             return GridEditorKeyOutcome::PassToEditor;
         }
-        match ev.key {
+        let after = match ev.key {
             Key::Escape if !ev.mods.shift => {
                 self.cancel_edit(true, Some(tx));
-                GridEditorKeyOutcome::Consumed
+                return GridEditorKeyOutcome::Consumed;
             }
-            Key::Enter => {
-                let after = if ev.mods.shift { GridMove::PrevRow } else { GridMove::NextRow };
-                match self.commit_edit(rows, cols, after, true, validator, row_id, Some(tx)) {
-                    Some(outcome) => GridEditorKeyOutcome::Committed(outcome),
-                    None => GridEditorKeyOutcome::Consumed,
-                }
-            }
-            Key::Tab => {
-                let after = if ev.mods.shift { GridMove::PrevCell } else { GridMove::NextCell };
-                match self.commit_edit(rows, cols, after, true, validator, row_id, Some(tx)) {
-                    Some(outcome) => GridEditorKeyOutcome::Committed(outcome),
-                    None => GridEditorKeyOutcome::Consumed,
-                }
-            }
-            _ => GridEditorKeyOutcome::PassToEditor,
+            Key::Enter if ev.mods.shift => GridMove::PrevRow,
+            Key::Enter => GridMove::NextRow,
+            Key::Tab if ev.mods.shift => GridMove::PrevCell,
+            Key::Tab => GridMove::NextCell,
+            _ => return GridEditorKeyOutcome::PassToEditor,
+        };
+        let args = GridCommitArgs { rows, cols, after, focus_grid: true, validator, row_id };
+        match self.commit_edit_inner(args, Some(tx)) {
+            Some(outcome) => GridEditorKeyOutcome::Committed(outcome),
+            None => GridEditorKeyOutcome::Consumed,
         }
     }
 
     /// Handles navigation, activation, clipboard, and clear keys when the grid container holds
     /// focus in [`GridEditPhase::Navigating`].
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn handle_navigation_key(
         &mut self,
@@ -416,6 +438,13 @@ impl GridEditState {
         row_id: impl Fn(usize) -> String,
         tx: &mut Tx,
     ) -> GridEditKeyAction {
+        let args = GridNavArgs { dir, rows, cols, page_rows, editable: &editable, value_at: &value_at, row_id: &row_id };
+        self.handle_navigation_key_inner(ev, args, tx)
+    }
+
+    #[inline(never)]
+    fn handle_navigation_key_inner(&mut self, ev: &KeyEvent, args: GridNavArgs<'_>, tx: &mut Tx) -> GridEditKeyAction {
+        let GridNavArgs { dir, rows, cols, page_rows, editable, value_at, row_id } = args;
         if self.is_editing() || rows == 0 || cols == 0 {
             return GridEditKeyAction::Ignored;
         }
@@ -471,7 +500,7 @@ impl GridEditState {
             if editable(cur) {
                 let initial = value_at(cur);
                 let id = row_id(cur.row);
-                if self.begin_edit(cur, initial, None, Some(&id), Some(tx)) {
+                if self.begin_edit_inner(cur, initial, None, Some(&id), Some(tx)) {
                     return GridEditKeyAction::StartedEdit(cur);
                 }
             } else if ev.key == Key::Enter
@@ -537,7 +566,7 @@ impl GridEditState {
         {
             let initial = value_at(cur);
             let id = row_id(cur.row);
-            if self.begin_edit(cur, initial, Some(typed.clone()), Some(&id), Some(tx)) {
+            if self.begin_edit_inner(cur, initial, Some(typed.clone()), Some(&id), Some(tx)) {
                 return GridEditKeyAction::StartedEdit(cur);
             }
         }
@@ -548,41 +577,46 @@ impl GridEditState {
     /// Serializes the active selection range intersected with `0..rows × 0..cols` into 2D TSV text
     /// using `cell_text`. Returns `None` when no selection exists or the selected rows/columns lie
     /// completely outside the current grid bounds.
+    #[inline]
     pub fn copy_selection_tsv(
         &self,
         rows: usize,
         cols: usize,
-        cell_text: impl FnMut(CellCoord) -> String,
+        mut cell_text: impl FnMut(CellCoord) -> String,
     ) -> Option<String> {
+        self.copy_selection_tsv_inner(rows, cols, &mut cell_text)
+    }
+
+    #[inline(never)]
+    fn copy_selection_tsv_inner(&self, rows: usize, cols: usize, cell_text: &mut dyn FnMut(CellCoord) -> String) -> Option<String> {
         let (lo, hi) = self.clamped_selection_range(rows, cols)?;
         Some(format_tsv_range(lo, hi, cell_text))
     }
 
     /// Computes atomic [`GridCellEdit`] updates for pasting `tsv` into the current selection
     /// intersected with `0..rows × 0..cols` (filtering out non-editable cells and unchanged values).
+    #[inline]
     pub fn plan_paste_edits(
         &self,
         rows: usize,
         cols: usize,
         tsv: &str,
         editable: impl Fn(CellCoord) -> bool,
-        current_value: impl FnMut(CellCoord) -> String,
+        mut current_value: impl FnMut(CellCoord) -> String,
     ) -> Vec<GridCellEdit> {
+        self.plan_paste_edits_inner(rows, cols, tsv, &editable, &mut current_value)
+    }
+
+    #[inline(never)]
+    fn plan_paste_edits_inner(&self, rows: usize, cols: usize, tsv: &str, editable: &dyn Fn(CellCoord) -> bool, current_value: &mut dyn FnMut(CellCoord) -> String) -> Vec<GridCellEdit> {
         let origin = self.active_cell().unwrap_or(CellCoord::new(0, 0));
-        Self::plan_paste_edits_at(
-            origin,
-            self.selection_range(),
-            rows,
-            cols,
-            tsv,
-            editable,
-            current_value,
-        )
+        Self::plan_paste_edits_at_inner(origin, self.selection_range(), rows, cols, tsv, editable, current_value)
     }
 
     /// Computes atomic [`GridCellEdit`] updates for pasting `tsv` at explicit captured `origin`
     /// and optional inclusive `range` coordinates intersected with `0..rows × 0..cols`, discarding
     /// the paste as a no-op when the target rows/columns have been deleted.
+    #[inline]
     pub fn plan_paste_edits_at(
         origin: CellCoord,
         range: Option<(CellCoord, CellCoord)>,
@@ -592,6 +626,11 @@ impl GridEditState {
         editable: impl Fn(CellCoord) -> bool,
         mut current_value: impl FnMut(CellCoord) -> String,
     ) -> Vec<GridCellEdit> {
+        Self::plan_paste_edits_at_inner(origin, range, rows, cols, tsv, &editable, &mut current_value)
+    }
+
+    #[inline(never)]
+    fn plan_paste_edits_at_inner(origin: CellCoord, range: Option<(CellCoord, CellCoord)>, rows: usize, cols: usize, tsv: &str, editable: &dyn Fn(CellCoord) -> bool, current_value: &mut dyn FnMut(CellCoord) -> String) -> Vec<GridCellEdit> {
         if rows == 0 || cols == 0 {
             return Vec::new();
         }
@@ -621,6 +660,7 @@ impl GridEditState {
 
     /// Computes atomic [`GridCellEdit`] updates that clear every non-empty editable cell in the
     /// intersection of `(lo, hi)` with `0..rows × 0..cols` (returning empty when disjoint).
+    #[inline]
     pub fn plan_clear_edits(
         lo: CellCoord,
         hi: CellCoord,
@@ -629,6 +669,11 @@ impl GridEditState {
         editable: impl Fn(CellCoord) -> bool,
         mut current_value: impl FnMut(CellCoord) -> String,
     ) -> Vec<GridCellEdit> {
+        Self::plan_clear_edits_inner(lo, hi, rows, cols, &editable, &mut current_value)
+    }
+
+    #[inline(never)]
+    fn plan_clear_edits_inner(lo: CellCoord, hi: CellCoord, rows: usize, cols: usize, editable: &dyn Fn(CellCoord) -> bool, current_value: &mut dyn FnMut(CellCoord) -> String) -> Vec<GridCellEdit> {
         let Some((lo, hi)) = intersect_cell_range(lo, hi, rows, cols) else {
             return Vec::new();
         };
@@ -647,6 +692,25 @@ impl GridEditState {
         }
         out
     }
+}
+
+struct GridCommitArgs<'a> {
+    rows: usize,
+    cols: usize,
+    after: GridMove,
+    focus_grid: bool,
+    validator: Option<&'a dyn Fn(CellCoord, &str) -> Option<String>>,
+    row_id: &'a dyn Fn(usize) -> String,
+}
+
+struct GridNavArgs<'a> {
+    dir: Direction,
+    rows: usize,
+    cols: usize,
+    page_rows: usize,
+    editable: &'a dyn Fn(CellCoord) -> bool,
+    value_at: &'a dyn Fn(CellCoord) -> String,
+    row_id: &'a dyn Fn(usize) -> String,
 }
 
 /// Intersects inclusive cell rectangle `a..=b` with `0..rows × 0..cols`, returning `None` when
