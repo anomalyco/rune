@@ -748,3 +748,144 @@ fn combobox_trigger_and_search_expose_aria_popup_and_controls_including_empty() 
         assert_eq!(find_a11y(&empty, "viewport").expect("empty listbox")["role"], "list-box");
     }
 }
+
+#[test]
+fn multi_combobox_chips_expose_button_or_listitem_roles_and_copy_on_activate() {
+    use rune::a11y::Role;
+    use rune::{A11yAuditOptions, A11yAuditRule};
+
+    struct App {
+        combo: ComboboxState,
+        selected: Vec<String>,
+        read_only: bool,
+        disabled: bool,
+        chip_tab_stops: bool,
+        custom_with: bool,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let opts = [ComboboxOption::new("alpha", "Alpha"), ComboboxOption::new("beta", "Beta")];
+        let mut layer = Vec::new();
+        let mut cb = Combobox::new("tags", &s.combo, &opts, |s: &mut App| &mut s.combo)
+            .label("Tags")
+            .multiple(true)
+            .read_only(s.read_only)
+            .disabled(s.disabled)
+            .chip_tab_stops(s.chip_tab_stops)
+            .selected(&s.selected);
+        if s.custom_with {
+            cb = cb.render_chip_with(|st, remove| {
+                row()
+                    .h(24.0)
+                    .center_y()
+                    .child(text(st.label).a11y_hidden())
+                    .child(remove.bind(el().size(16.0, 16.0).child(text("x").a11y_hidden())))
+            });
+        }
+        let picker = cb.build(&k, &mut layer);
+        root(col().w_full().h_full().padding(16.0).child(picker), layer)
+    }
+
+    fn has_nested_button(node: &rune::rune_json::Value, in_button: bool) -> bool {
+        let is_button = matches!(node["role"].as_str(), Some("button" | "default-button"));
+        if in_button && is_button {
+            return true;
+        }
+        node["children"]
+            .as_array()
+            .is_some_and(|kids| kids.iter().any(|c| has_nested_button(c, in_button || is_button)))
+    }
+
+    fn assert_no_focus_role_mismatch(rt: &Runtime<App>, label: &str) {
+        let issues: Vec<_> = rt
+            .a11y_audit_with(&A11yAuditOptions::all())
+            .into_iter()
+            .filter(|i| i.rule == A11yAuditRule::FocusRoleMismatch)
+            .collect();
+        assert!(issues.is_empty(), "{label}: unexpected FocusRoleMismatch: {issues:?}");
+    }
+
+    let app = App {
+        combo: ComboboxState::default(),
+        selected: vec!["alpha".into(), "beta".into()],
+        read_only: true,
+        disabled: false,
+        chip_tab_stops: true,
+        custom_with: false,
+    };
+    let mut rt = Runtime::new(app, view, (480.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Read-only default chips expose Role::Button (not Role::List), zero FocusRoleMismatch, and copy on Enter/Space/click.
+    let tree = rt.accessibility_tree();
+    let role_of = |t: &rune::a11y::TreeUpdate, key: &str| {
+        t.nodes.iter().find(|(_, n)| n.author_id() == Some(key)).map(|(_, n)| n.role())
+    };
+    assert_eq!(role_of(&tree, "tags-chip-alpha"), Some(Role::Button));
+    assert_eq!(role_of(&tree, "tags-chip-beta"), Some(Role::Button));
+    assert_ne!(role_of(&tree, "chips"), Some(Role::List));
+    assert!(!has_nested_button(&rt.accessibility_json(), false));
+    assert_no_focus_role_mismatch(&rt, "read-only");
+
+    rt.update(|_, tx| tx.focus("tags-chip-alpha", true));
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.take_copy_request().expect("enter copies label").content().text(), "Alpha");
+    assert!(!rt.state.combo.is_open());
+
+    rt.update(|_, tx| tx.focus("tags-chip-beta", true));
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Text(" ".into()), mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.take_copy_request().expect("space copies label").content().text(), "Beta");
+    assert!(!rt.state.combo.is_open());
+
+    let r = find_el(&rt, "tags-chip-alpha").rect;
+    rt.pointer_down(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    rt.pointer_up(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.take_copy_request().expect("click copies label").content().text(), "Alpha");
+    assert!(!rt.state.combo.is_open());
+    let focused = rt.elements().into_iter().find(|e| e.focused && !e.exiting).and_then(|e| e.key);
+    assert_ne!(focused.as_deref(), Some("tags-chip-alpha"));
+
+    // Editable, read-only render_chip_with, editable render_chip_with, and disabled read-only (which
+    // keeps its disabled remove button) all expose Role::ListItem inside Role::List with no nested buttons.
+    for (label, read_only, disabled, custom_with) in [
+        ("editable", false, false, false),
+        ("read-only custom", true, false, true),
+        ("editable custom", false, false, true),
+        ("disabled read-only", true, true, false),
+    ] {
+        rt.update(|s, _| {
+            s.read_only = read_only;
+            s.disabled = disabled;
+            s.custom_with = custom_with;
+            s.combo.close();
+        });
+        rt.frame(0.0);
+        let tree = rt.accessibility_tree();
+        assert_eq!(role_of(&tree, "chips"), Some(Role::List), "{label}");
+        assert_eq!(role_of(&tree, "tags-chip-alpha"), Some(Role::ListItem), "{label}");
+        assert_eq!(role_of(&tree, "tags-chip-beta"), Some(Role::ListItem), "{label}");
+        let json = rt.accessibility_json();
+        let kids = find_a11y(&json, "chips").expect("chips")["children"].as_array().expect("children");
+        assert_eq!(kids.len(), 2, "{label}");
+        assert!(kids.iter().all(|c| c["role"] == "list-item"), "{label}: {kids:?}");
+        assert!(!has_nested_button(&json, false), "{label}: nested button in {json}");
+        assert_no_focus_role_mismatch(&rt, label);
+    }
+
+    // Empty selection does not mark the placeholder container as Role::List.
+    rt.update(|s, _| {
+        s.read_only = false;
+        s.disabled = false;
+        s.custom_with = false;
+        s.selected.clear();
+    });
+    rt.frame(0.0);
+    assert_ne!(role_of(&rt.accessibility_tree(), "chips"), Some(Role::List));
+    assert_no_focus_role_mismatch(&rt, "empty");
+}

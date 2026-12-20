@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use rune::{El, Icon, el, icon, row, text};
+use rune::{El, Icon, TxHandler, el, icon, row, text};
 use rune_headless::{
     ComboboxChipRemove, ComboboxChipState, ComboboxLabels, ComboboxOption, combobox_chip_key,
     resolve_combobox_multi_trigger_value, resolve_combobox_selected_labels,
@@ -44,6 +44,9 @@ pub(super) fn build_multi_trigger(
     let m = k.field_metrics();
     let show_invalid = spec.invalid && !spec.disabled;
     let read_only = spec.read_only && !spec.disabled;
+    // Use effective `read_only` (not raw `spec.read_only`): `disabled` overrides `read_only` and
+    // keeps the disabled remove `button` mounted inside the chip, so never nest `button` in it.
+    let copy_button_role = read_only && spec.render_chip_with.is_none();
     let open = spec.open && !spec.disabled && !spec.read_only;
     let name = spec.label.unwrap_or(spec.placeholder);
     let trigger_value = resolve_combobox_multi_trigger_value(
@@ -74,6 +77,9 @@ pub(super) fn build_multi_trigger(
                 .a11y_hidden(),
         );
     } else {
+        if !copy_button_role {
+            chips = chips.role("list");
+        }
         let base_chip_h = k.text_size(20.0);
         let chip_h = if touch { 38.0_f32.max(base_chip_h) } else { base_chip_h };
         let btn_s = k.text_size(16.0);
@@ -161,7 +167,7 @@ pub(super) fn build_multi_trigger(
             };
             chip = chip
                 .key(combobox_chip_key(spec.key, id))
-                .role("group")
+                .role(if copy_button_role { "button" } else { "listitem" })
                 .label(label)
                 .disabled(spec.disabled)
                 .focusable(!spec.disabled)
@@ -170,7 +176,14 @@ pub(super) fn build_multi_trigger(
                 .keyboard_focus_only();
             if !spec.disabled {
                 chip = chip.focus_ring(1.5, 0.0, c.border_focus).focus_ring_always();
-                if !spec.read_only {
+                if copy_button_role {
+                    let copy_label = label.to_owned();
+                    chip = chip.press_on_return().chain_on_press(TxHandler::any(move |tx| {
+                        if !copy_label.is_empty() {
+                            tx.copy(copy_label.as_str());
+                        }
+                    }));
+                } else if !spec.read_only {
                     chip = bind.bind_trigger(chip, spec.selected.first().cloned(), spec.key.to_owned());
                 }
                 chip = bind.bind_chip(
