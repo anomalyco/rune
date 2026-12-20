@@ -1,6 +1,6 @@
 //! Windfoil's atlas masks filled on the CPU, across threads, before any renderer exists: the
 //! fills the text system queued for the GPU (`text::atlas_fill`), each mask the bytes the fill's
-//! shader writes for it (`outline.wgsl`'s `outline_glyph`, through `text::outline::fill_shared`,
+//! shader writes for it (`outline.wgsl`'s `outline_glyph`, through `text::outline::fill_shared_arena`,
 //! its CPU form).
 //!
 //! A filled mask becomes one the CPU drew (`Residency::Uploaded`) and its rectangle is marked for
@@ -41,13 +41,13 @@ pub fn fill_masks(atlas: &mut Atlas, threads: usize) -> FillReport {
 /// thread wakes in a few µs; one made for the job costs tens).
 pub(super) const TEXELS_PER_THREAD: u64 = 1_500;
 
-/// Upper byte capacity kept per retained glyph mask buffer across periodic active trims.
+/// Per-mask byte budget used to cap each group's flat mask buffer across periodic active trims.
 #[cfg_attr(
     not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
     allow(dead_code)
 )]
 const MAX_RETAINED_MASK_BYTES: usize = 4096;
-/// Upper mask-buffer count kept per group across periodic active trims.
+/// Upper mask count kept per group across periodic active trims.
 #[cfg_attr(
     not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
     allow(dead_code)
@@ -66,7 +66,10 @@ enum GroupState {
 #[derive(Default)]
 struct GroupBuf {
     state: GroupState,
-    masks: Vec<Vec<u8>>,
+    /// Contiguous filled mask texels for one row-sharing group.
+    bytes: Vec<u8>,
+    /// CSR byte bounds (`group.len() + 1`) indexing `bytes` for each mask in the group.
+    offsets: Vec<usize>,
 }
 
 /// Reusable scratch buffers for [`fill_with_scratch`], retained on
@@ -103,9 +106,8 @@ impl FillScratch {
         for slot in &mut self.done {
             let buf = slot.get_mut().unwrap_or_else(|e| e.into_inner());
             buf.state = GroupState::Pending;
-            for mask in &mut buf.masks {
-                mask.clear();
-            }
+            buf.bytes.clear();
+            buf.offsets.clear();
         }
     }
 
@@ -129,19 +131,16 @@ impl FillScratch {
         if self.done.capacity() > peak_groups.saturating_mul(2) {
             self.done.shrink_to(peak_groups);
         }
+        let max_bytes = MAX_RETAINED_GROUP_MASKS * MAX_RETAINED_MASK_BYTES;
+        let max_offsets = MAX_RETAINED_GROUP_MASKS + 1;
         for slot in &mut self.done {
             let buf = slot.get_mut().unwrap_or_else(|e| e.into_inner());
             buf.state = GroupState::Pending;
-            buf.masks.truncate(MAX_RETAINED_GROUP_MASKS);
-            if buf.masks.capacity() > MAX_RETAINED_GROUP_MASKS.saturating_mul(2) {
-                buf.masks.shrink_to(MAX_RETAINED_GROUP_MASKS);
+            buf.bytes.clear();
+            if buf.bytes.capacity() > max_bytes {
+                buf.bytes.shrink_to(max_bytes);
             }
-            for mask in &mut buf.masks {
-                mask.clear();
-                if mask.capacity() > MAX_RETAINED_MASK_BYTES {
-                    mask.shrink_to(MAX_RETAINED_MASK_BYTES);
-                }
-            }
+            super::shrink_hysteresis(&mut buf.offsets, max_offsets);
         }
         self.peak_fills = 0;
         self.peak_groups = 0;
@@ -167,8 +166,7 @@ impl FillScratch {
         let mut done_inner = 0usize;
         for slot in &mut self.done {
             let buf = slot.get_mut().unwrap_or_else(|e| e.into_inner());
-            done_inner += buf.masks.capacity() * std::mem::size_of::<Vec<u8>>();
-            done_inner += buf.masks.iter().map(Vec::capacity).sum::<usize>();
+            done_inner += buf.bytes.capacity() + buf.offsets.capacity() * std::mem::size_of::<usize>();
         }
         self.fills.capacity() * std::mem::size_of::<(usize, QueuedFill)>()
             + self.queued.capacity() * std::mem::size_of::<QueuedFill>()
@@ -240,17 +238,23 @@ pub(super) fn fill_with_scratch<E: super::raster::Exec>(
     let worker = || loop {
         let k = next.fetch_add(1, Ordering::Relaxed);
         let Some(group) = groups.get(k) else { break };
-        let mut buf = done[k].lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = done[k].lock().unwrap_or_else(|e| e.into_inner());
+        let buf = &mut *guard;
         buf.state = GroupState::Pending;
-        if buf.masks.len() < group.len() {
-            buf.masks.resize_with(group.len(), Vec::new);
+        buf.bytes.clear();
+        buf.offsets.clear();
+        if !group.is_empty() {
+            // `fill_shared_arena` appends to `bytes`, replaces `offsets` with `group.len() + 1`
+            // bounds, and reserves the checked `w * h` byte sum once per group.
+            outline::fill_shared_arena::<outline::F8>(
+                store,
+                queued,
+                group,
+                &mut buf.bytes,
+                &mut buf.offsets,
+                None,
+            );
         }
-        for (&i, out) in group.iter().zip(buf.masks.iter_mut()) {
-            let need = (queued[i as usize].rect[2] * queued[i as usize].rect[3]) as usize;
-            out.clear();
-            out.reserve(need);
-        }
-        outline::fill_shared::<outline::F8>(store, queued, group, &mut buf.masks[..group.len()], None);
         buf.state = GroupState::Ready;
     };
     let exec = exec(texels.div_ceil(TEXELS_PER_THREAD).max(1) as usize);
@@ -264,9 +268,9 @@ pub(super) fn fill_with_scratch<E: super::raster::Exec>(
         if buf.state != GroupState::Ready {
             continue;
         }
-        for (&i, mask) in group.iter().zip(buf.masks.iter()) {
+        for (m, &i) in group.iter().enumerate() {
             let (page, q) = &scratch.fills[i as usize];
-            atlas.write_cpu_fill(*page, q.rect, mask);
+            atlas.write_cpu_fill(*page, q.rect, &buf.bytes[buf.offsets[m]..buf.offsets[m + 1]]);
         }
     }
     let end = rune_core::time::now();

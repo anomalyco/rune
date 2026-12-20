@@ -219,6 +219,18 @@ pub fn fill_shared<L: Lanes>(
     _census: Option<&mut Census>,
 ) {}
 
+pub fn fill_shared_arena<L: Lanes>(
+    _store: &OutlineStore,
+    _fills: &[QueuedFill],
+    group: &[u32],
+    bytes: &mut Vec<u8>,
+    offsets: &mut Vec<usize>,
+    _census: Option<&mut Census>,
+) {
+    offsets.clear();
+    offsets.resize(group.len().saturating_add(1), bytes.len());
+}
+
 pub fn coverage(
     _store: &OutlineStore,
     _rec: u32,
