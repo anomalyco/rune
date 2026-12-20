@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::ast::*;
 use super::check::{Scalar, Type, ValidatedModule, round_up};
@@ -320,6 +320,7 @@ pub(crate) struct SpvBuilder<'a> {
     pub(crate) const_bool: HashMap<bool, u32>,
     pub(crate) globals: HashMap<String, GlobalHandle>,
     pub(crate) helper_fns: HashMap<String, (u32, Type, Vec<Type>)>,
+    pub(crate) reachable_globals: Option<HashSet<&'a str>>,
 }
 
 pub(crate) fn push_inst(buf: &mut Vec<u32>, op: u16, words: &[u32]) {
@@ -366,6 +367,7 @@ impl<'a> SpvBuilder<'a> {
             const_bool: HashMap::new(),
             globals: HashMap::new(),
             helper_fns: HashMap::new(),
+            reachable_globals: None,
         }
     }
 
@@ -615,11 +617,11 @@ impl<'a> SpvBuilder<'a> {
     fn build(&mut self) -> Result<(), WgslError> {
         // 1. Emit global variables (Uniform, StorageBuffer, PushConstant, UniformConstant, Private).
         let module = self.module;
-        let reachable = self.opts.entry_point.as_deref().map(|ep| ptr_wg::collect_reachable(module, ep));
-        let globals = module.globals().to_vec();
+        let (rf, rg) = self.opts.entry_point.as_deref().map(|ep| ptr_wg::collect_reachable(module, ep)).unzip();
+        self.reachable_globals = rg;
         let mut priv_consts = PrivConstCtx::default();
-        for g in &globals {
-            let mut decorate_non_writable = false;
+        for g in module.globals() {
+            let (mut decorate_non_writable, mut arrayed, mut ms) = (false, false, false);
             let mut init_id = None;
             let (sc, block_ty, wrapped) = match g.space {
                 AddressSpace::Uniform => {
@@ -679,7 +681,8 @@ impl<'a> SpvBuilder<'a> {
                             }
                         }
                     }
-                    let inner = self.handle_spv_type(&g.ty, self.global_is_depth_array_2d(&g.name), self.global_is_ms_2d(&g.name))?;
+                    (arrayed, ms) = (self.global_is_depth_array_2d(&g.name), self.global_is_ms_2d(&g.name));
+                    let inner = self.handle_spv_type(&g.ty, arrayed, ms)?;
                     (SC_UNIFORM_CONSTANT, inner, false)
                 }
                 AddressSpace::Private => {
@@ -697,7 +700,7 @@ impl<'a> SpvBuilder<'a> {
                     (SC_PRIVATE, inner, false)
                 }
                 AddressSpace::Workgroup => {
-                    if reachable.as_ref().is_some_and(|(_, rg)| !rg.contains(g.name.as_str())) { continue; }
+                    if self.reachable_globals.as_ref().is_some_and(|rg| !rg.contains(g.name.as_str())) { continue; }
                     reject_runtime_array(module, &g.ty)?;
                     (SC_WORKGROUP, self.spv_type_for(&g.ty, false)?, false)
                 }
@@ -730,8 +733,6 @@ impl<'a> SpvBuilder<'a> {
                     AccessMode::ReadWrite => {}
                 }
             }
-            let arrayed = sc == SC_UNIFORM_CONSTANT && self.global_is_depth_array_2d(&g.name);
-            let ms = sc == SC_UNIFORM_CONSTANT && self.global_is_ms_2d(&g.name);
             self.globals.insert(
                 g.name.clone(),
                 GlobalHandle { var_id, storage_class: sc, ty: g.ty.clone(), wrapped_block: wrapped, arrayed, ms },
@@ -739,14 +740,13 @@ impl<'a> SpvBuilder<'a> {
         }
 
         // 2. Emit helper functions first so entry points can call them.
-        let funcs = self.module.ast.functions.clone();
-        for f in topo_sorted_helpers(&funcs) {
-            if reachable.as_ref().is_some_and(|(rf, _)| !rf.contains(f.name.as_str())) { continue; }
+        for f in topo_sorted_helpers(&module.ast.functions) {
+            if rf.as_ref().is_some_and(|fns| !fns.contains(f.name.as_str())) { continue; }
             expr::emit_helper_fn(self, f)?;
         }
 
         // 3. Emit entry points.
-        for f in &funcs {
+        for f in &module.ast.functions {
             if let Some(stage) = entry_stage(&f.attrs) {
                 if self.opts.entry_point.as_deref().is_some_and(|n| n != f.name) {
                     continue;
