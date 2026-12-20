@@ -161,7 +161,7 @@ pub(super) const TF_SELECT_TABLE: [[i8; 8]; 4] = [
 ];
 
 /// Pulse-cache row offsets indexed by `(lm + 1) * 21 + band` (`-1` denotes an empty half-band).
-pub(super) const CACHE_INDEX: [i16; 105] = [
+pub(super) static CACHE_INDEX: [i16; 105] = [
     -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 41, 41, 41, 82, 82, 123, 164, 200, 222, 0, 0, 0, 0,
     0, 0, 0, 0, 41, 41, 41, 41, 123, 123, 123, 164, 164, 240, 266, 283, 295, 41, 41, 41, 41, 41,
     41, 41, 41, 123, 123, 123, 123, 240, 240, 240, 266, 266, 305, 318, 328, 336, 123, 123, 123,
@@ -194,7 +194,7 @@ pub(super) static CACHE_BITS: [u8; 392] = [
 ];
 
 /// Per-band maximum usable allocation caps indexed by `21 * (2 * lm + channels - 1) + band`.
-pub(super) const CACHE_CAPS: [u8; 168] = [
+pub(super) static CACHE_CAPS: [u8; 168] = [
     224, 224, 224, 224, 224, 224, 224, 224, 160, 160, 160, 160, 185, 185, 185, 178, 178, 168, 134,
     61, 37, 224, 224, 224, 224, 224, 224, 224, 224, 240, 240, 240, 240, 207, 207, 207, 198, 198,
     183, 144, 66, 40, 160, 160, 160, 160, 160, 160, 160, 160, 185, 185, 185, 185, 193, 193, 193,

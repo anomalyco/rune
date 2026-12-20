@@ -248,8 +248,8 @@ const fn build_fixed_table<const N: usize, const S: usize>(lengths: &[u8; S], ma
     table
 }
 
-const FIXED_LITLEN_TABLE: [u32; 512] = build_fixed_table(&FIXED_LITLEN_LENGTHS, 9);
-const FIXED_DIST_TABLE: [u32; 32] = build_fixed_table(&FIXED_DIST_LENGTHS, 5);
+static FIXED_LITLEN_TABLE: [u32; 512] = build_fixed_table(&FIXED_LITLEN_LENGTHS, 9);
+static FIXED_DIST_TABLE: [u32; 32] = build_fixed_table(&FIXED_DIST_LENGTHS, 5);
 
 pub(crate) const FIXED_LITLEN_VIEW: HuffmanView<'static> = HuffmanView {
     entries: &FIXED_LITLEN_TABLE,
@@ -293,7 +293,7 @@ const fn build_fixed_enc<const S: usize, const OUT: usize>(
     out
 }
 
-pub(crate) const FIXED_ENC_LITLEN: [u16; MAX_LITLEN_SYMS] =
+pub(crate) static FIXED_ENC_LITLEN: [u16; MAX_LITLEN_SYMS] =
     build_fixed_enc(&FIXED_LITLEN_LENGTHS, 9);
 pub(crate) const FIXED_ENC_DIST: [u16; MAX_DIST_SYMS] = build_fixed_enc(&FIXED_DIST_LENGTHS, 5);
 

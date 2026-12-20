@@ -15,7 +15,7 @@ pub(crate) const NUM_INSERT_AND_COPY_CODES: usize = 704;
 pub(crate) const INITIAL_DIST_RB: [u64; 4] = [16, 15, 11, 4];
 
 /// Ring-buffer slot offset (modulo 4) for each of the 16 distance short codes.
-pub(crate) const SHORT_DIST_INDEX_OFFSET: [usize; NUM_DISTANCE_SHORT_CODES] =
+pub(crate) static SHORT_DIST_INDEX_OFFSET: [usize; NUM_DISTANCE_SHORT_CODES] =
     [3, 2, 1, 0, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2];
 
 /// Signed delta applied to the selected ring-buffer distance for each of the 16 short codes.
@@ -73,7 +73,7 @@ pub(crate) struct CmdLutEntry {
     pub(crate) dist_context: u8,
 }
 
-pub(crate) const CMD_LUT: [CmdLutEntry; NUM_INSERT_AND_COPY_CODES] = build_cmd_lut();
+pub(crate) static CMD_LUT: [CmdLutEntry; NUM_INSERT_AND_COPY_CODES] = build_cmd_lut();
 
 const fn build_cmd_lut() -> [CmdLutEntry; NUM_INSERT_AND_COPY_CODES] {
     const INS_BASE: [u16; 24] = [

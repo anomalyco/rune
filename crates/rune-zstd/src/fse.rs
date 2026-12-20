@@ -37,7 +37,7 @@ pub(crate) const PREDEF_ML: [i16; 53] = [
 ];
 
 /// RFC 8878 Appendix A.1 literal-length baselines (`0..=65536`).
-pub(crate) const LL_BASE: [u32; 36] = [
+pub(crate) static LL_BASE: [u32; 36] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64,
     128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
 ];
@@ -49,7 +49,7 @@ pub(crate) const LL_BITS: [u8; 36] = [
 ];
 
 /// RFC 8878 Appendix A.2 match-length baselines (`3..=65539`).
-pub(crate) const ML_BASE: [u32; 53] = [
+pub(crate) static ML_BASE: [u32; 53] = [
     3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
     28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027,
     2051, 4099, 8195, 16387, 32771, 65539,
@@ -412,11 +412,11 @@ const fn build_predef_table<const N: usize>(probs: &[i16], accuracy_log: u8) -> 
     entries
 }
 
-const PREDEF_LL_ENTRIES: [FseEntry; 1 << PREDEF_LL_LOG] =
+static PREDEF_LL_ENTRIES: [FseEntry; 1 << PREDEF_LL_LOG] =
     build_predef_table(&PREDEF_LL, PREDEF_LL_LOG);
-const PREDEF_OF_ENTRIES: [FseEntry; 1 << PREDEF_OF_LOG] =
+static PREDEF_OF_ENTRIES: [FseEntry; 1 << PREDEF_OF_LOG] =
     build_predef_table(&PREDEF_OF, PREDEF_OF_LOG);
-const PREDEF_ML_ENTRIES: [FseEntry; 1 << PREDEF_ML_LOG] =
+static PREDEF_ML_ENTRIES: [FseEntry; 1 << PREDEF_ML_LOG] =
     build_predef_table(&PREDEF_ML, PREDEF_ML_LOG);
 
 /// Compile-time predefined FSE decoding tables for LL, OF, and ML sequence codes (zero heap

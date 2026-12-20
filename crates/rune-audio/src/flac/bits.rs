@@ -2,8 +2,8 @@
 
 use crate::error::AudioError;
 
-const CRC8_TABLE: [u8; 256] = make_crc8_table();
-const CRC16_TABLE: [u16; 256] = make_crc16_table();
+static CRC8_TABLE: [u8; 256] = make_crc8_table();
+static CRC16_TABLE: [u16; 256] = make_crc16_table();
 
 const fn make_crc8_table() -> [u8; 256] {
     let mut table = [0u8; 256];

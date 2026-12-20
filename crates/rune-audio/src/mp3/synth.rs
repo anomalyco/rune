@@ -124,11 +124,11 @@ const WINDOW_HALF_Q16: [i32; 257] = [
     73415, 73908, 74313, 74630, 74856, 74992, 75038,
 ];
 
-const WINDOW_D: [f32; 512] = build_window_d();
+static WINDOW_D: [f32; 512] = build_window_d();
 const WIN_LONG: [f32; 36] = build_win_long();
-const WIN_START: [f32; 36] = build_win_start();
+static WIN_START: [f32; 36] = build_win_start();
 const WIN_SHORT: [f32; 12] = build_win_short();
-const WIN_STOP: [f32; 36] = build_win_stop();
+static WIN_STOP: [f32; 36] = build_win_stop();
 
 #[inline]
 const fn cos_pi_72(m: i32) -> f32 {

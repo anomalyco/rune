@@ -23,7 +23,7 @@ const MAX_COLOR_CACHE_BITS: u32 = 11;
 const MIN_HUFFMAN_GROUP_BITS: u64 = 20;
 
 /// RFC 9649 Section 3.4.1 2D backward-reference distance map (`(dx, dy)` offsets).
-const DISTANCE_MAP: [(i8, i8); 120] = [
+static DISTANCE_MAP: [(i8, i8); 120] = [
     (0, 1), (1, 0), (1, 1), (-1, 1), (0, 2), (2, 0), (1, 2), (-1, 2),
     (2, 1), (-2, 1), (2, 2), (-2, 2), (0, 3), (3, 0), (1, 3), (-1, 3),
     (3, 1), (-3, 1), (2, 3), (-2, 3), (3, 2), (-3, 2), (0, 4), (4, 0),

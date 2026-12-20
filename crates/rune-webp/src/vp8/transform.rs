@@ -7,7 +7,7 @@ const C2: i32 = 35468; // floor(65536 * (sqrt(2) * sin(pi / 8)))
 
 /// RFC 6386 Section 14.1 DC dequantization lookup table.
 #[rustfmt::skip]
-const DC_QLOOKUP: [i32; 128] = [
+static DC_QLOOKUP: [i32; 128] = [
     4,5,6,7,8,9,10,10,11,12,13,14,15,16,17,17,
     18,19,20,20,21,21,22,22,23,23,24,25,25,26,27,28,
     29,30,31,32,33,34,35,36,37,37,38,39,40,41,42,43,
@@ -20,7 +20,7 @@ const DC_QLOOKUP: [i32; 128] = [
 
 /// RFC 6386 Section 14.1 AC dequantization lookup table.
 #[rustfmt::skip]
-const AC_QLOOKUP: [i32; 128] = [
+static AC_QLOOKUP: [i32; 128] = [
     4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,
     20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,
     36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,
