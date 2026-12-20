@@ -99,6 +99,8 @@ fn gaps_and_the_outside_clamp_to_the_group() {
     drag(&mut rt, before(a[5]), (a[5].0, item.rect[1] - 4.0));
     assert_eq!(rt.selected_text().as_deref(), Some("paragraph here"));
     wait(&mut rt);
+    rt.update(|_, tx| tx.clear_text_selection());
+    tick(&mut rt);
     // Past the group into a text outside it: the group's end, not the outside text.
     let out = glyphs(&rt, "out");
     drag(&mut rt, before(a[5]), out[3]);
@@ -309,6 +311,8 @@ fn an_inner_group_is_its_own() {
     assert_eq!(find(&rt, "i1").selected, None);
     // A drag across it skips it too.
     wait(&mut rt);
+    rt.update(|_, tx| tx.clear_text_selection());
+    tick(&mut rt);
     let outro = glyphs(&rt, "outro");
     drag(&mut rt, (intro[0].0 - 1.5, intro[0].1), before(outro[5]));
     assert_eq!(rt.selected_text().as_deref(), Some(format!("intro words\n{TABLE}\noutro ").as_str()));
@@ -346,6 +350,8 @@ fn elided_texts_select_through_their_ellipsis_and_copy_whole() {
     assert_eq!(rt.selected_text().as_deref(), Some(format!("top\n{CUT}").as_str()));
     // Across both: each whole, as copying an elided text gives.
     wait(&mut rt);
+    rt.update(|_, tx| tx.clear_text_selection());
+    tick(&mut rt);
     let end = glyphs(&rt, "end");
     drag(&mut rt, (top[0].0 - 1.5, top[0].1), (end[2].0 + 3.0, end[2].1));
     assert_eq!(rt.selected_text().as_deref(), Some(format!("top\n{CUT}\n{CLAMPED}\nend").as_str()));
