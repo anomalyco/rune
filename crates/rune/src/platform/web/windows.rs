@@ -11,6 +11,7 @@ use crate::runtime::web_ext::*;
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
 
+use rune_paint::SpatialNode;
 use rune_window::event::{ElementState, MouseScrollDelta, WindowEvent};
 use rune_window::event_loop::EventLoopProxy;
 use rune_window::window::Window;
@@ -23,7 +24,7 @@ use crate::Waker;
 use super::gpu::GpuSide;
 use super::web_math::in_canvas::{
     InCanvasManager, PendingWebOverlay, WebOverlayDefaults,
-    compose::{build_window_instances, composite_bgra_over, padded_shadow_bounds_px},
+    compose::{self, build_window_instances, composite_bgra_over, padded_shadow_bounds_px},
     machine::InCanvasRestOutcome,
 };
 use super::{Running, Wake, input, web_math};
@@ -112,6 +113,7 @@ pub(super) struct WebWindows {
     gpu: Vec<Option<SlotGpu>>,
     cpu: Vec<Option<SlotCpu>>,
     staged: Vec<Instance>,
+    spatial_scratch: Vec<SpatialNode>,
     /// True when the last `step_all` reported animating or pending redraw work.
     last_wants_redraw: bool,
     last_live_pending: bool,
@@ -148,6 +150,7 @@ impl WebWindows {
             gpu: Vec::new(),
             cpu: Vec::new(),
             staged: Vec::new(),
+            spatial_scratch: Vec::new(),
             last_wants_redraw: false,
             last_live_pending: false,
             last_deadline: None,
@@ -158,12 +161,8 @@ impl WebWindows {
 
     pub(super) fn drop_slot_caches(&mut self, removed: &[usize]) {
         for &idx in removed {
-            if let Some(slot) = self.gpu.get_mut(idx) {
-                *slot = None;
-            }
-            if let Some(slot) = self.cpu.get_mut(idx) {
-                *slot = None;
-            }
+            if let Some(slot) = self.gpu.get_mut(idx) { *slot = None; }
+            if let Some(slot) = self.cpu.get_mut(idx) { *slot = None; }
         }
     }
 
@@ -182,6 +181,7 @@ impl WebWindows {
                 rt.invalidate();
             });
         }
+        self.spatial_scratch = Vec::new();
     }
 
     fn give_back_slot_renderers(&mut self, idx: usize, all: bool) -> bool {
@@ -275,6 +275,7 @@ impl WebWindows {
             });
         }
         self.staged = Vec::new();
+        self.spatial_scratch = Vec::new();
     }
 
     pub(super) fn poll_gpu_checks(&mut self, gpu: &crate::render::Gpu) -> bool {
@@ -306,6 +307,7 @@ impl WebWindows {
         self.gpu.clear();
         self.cpu.clear();
         self.staged.clear();
+        self.spatial_scratch.clear();
         self.manager.shutdown();
     }
 
@@ -351,7 +353,7 @@ impl WebWindows {
         if !self.manager.has_visible() || canvas_px.0 == 0 || canvas_px.1 == 0 { return; }
         let (format, srgb_blend) = (side.renderer.format(), side.renderer.srgb_blend());
         let adapter_info = Arc::new(side.gpu.adapter.get_info());
-        let (gpu_slots, staged) = (&mut self.gpu, &mut self.staged);
+        let (gpu_slots, staged, spatial) = (&mut self.gpu, &mut self.staged, &mut self.spatial_scratch);
         self.manager.for_each_visible_draw(srgb_blend, |idx, style, rt| {
             if gpu_slots.len() <= idx { gpu_slots.resize_with(idx + 1, || None); }
             let needs_new = gpu_slots[idx]
@@ -396,9 +398,7 @@ impl WebWindows {
             }
             slot_gpu.renderer.upload_images(&side.gpu.device, &side.gpu.queue, &mut rt.images);
             slot_gpu.renderer.set_frame_wake(rt.live_wake());
-            for spec in rt.take_prewarm_shaders() {
-                slot_gpu.renderer.prewarm_shader(&side.gpu.device, &spec);
-            }
+            for spec in rt.take_prewarm_shaders() { slot_gpu.renderer.prewarm_shader(&side.gpu.device, &spec); }
             crate::frame::host_step::watch_element_shaders(&mut slot_gpu.renderer, &side.gpu, rt);
             build_window_instances(&rt.instances, style, staged);
             if staged.is_empty() { return; }
@@ -410,6 +410,8 @@ impl WebWindows {
             slot_gpu.renderer.set_layer_drop_shadows(rt.layer_drop_shadows());
             slot_gpu.renderer.set_backdrop_filters(rt.backdrop_filters());
             slot_gpu.renderer.set_effect_backdrops(rt.effect_backdrops());
+            compose::shift_window_spatial_nodes(rt.spatial_nodes(), compose::content_rect_px(style), spatial);
+            slot_gpu.renderer.set_spatial_nodes(spatial);
             slot_gpu.renderer.prepare_ui(&side.gpu.device, &side.gpu.queue, &mut rt.text.atlas, staged, canvas_px);
             slot_gpu.renderer.draw_over(encoder, target);
         });
@@ -427,7 +429,7 @@ impl WebWindows {
     ) -> bool {
         dirty_out.clear();
         if !self.manager.has_visible() || canvas_px.0 == 0 || canvas_px.1 == 0 { return false; }
-        let (cpu_slots, staged, cpu_tier) = (&mut self.cpu, &mut self.staged, self.cpu_render_tier);
+        let (cpu_slots, staged, spatial, cpu_tier) = (&mut self.cpu, &mut self.staged, &mut self.spatial_scratch, self.cpu_render_tier);
         let (mut any, mut tier_changed) = (false, false);
         self.manager.for_each_visible_draw(true, |idx, mut style, rt| {
             let Some(bounds) = padded_shadow_bounds_px(style.outer, style.shadow, style.focused, style.scale, canvas_px) else {
@@ -457,16 +459,14 @@ impl WebWindows {
             style.content[1] -= oy_pt;
             slot_cpu.painter.fill_masks(&mut rt.text.atlas);
             build_window_instances(&rt.instances, style, staged);
+            compose::shift_window_spatial_nodes(rt.spatial_nodes(), compose::content_rect_px(style), spatial);
             let mut scene = Scene::new(staged, &rt.text.atlas, &rt.images, (bw, bh), [0.0; 4])
                 .srgb_blend(rt.srgb_blend())
                 .fade_stops(rt.fade_stops())
                 .backdrop_filters(rt.backdrop_filters())
                 .lcd(false)
                 .font_smoothing(rt.font_smoothing());
-            // `build_window_instances` retains `spatial_id`; EG1-PR9 must shift `SpatialNode::clip`
-            // by `content_px` and guard `clamp_instance_clip` (and wire `draw_gpu_over`).
-            let spatial_nodes = rt.spatial_nodes();
-            if !spatial_nodes.is_empty() { scene = scene.spatial_nodes(spatial_nodes); }
+            if !spatial.is_empty() { scene = scene.spatial_nodes(spatial); }
             let painted_ok = slot_cpu.painter.paint(&scene, &mut Target::new(&mut slot_cpu.buffer, bw, bh)).is_ok()
                 || slot_cpu.painter.paint(&scene.degraded(true), &mut Target::new(&mut slot_cpu.buffer, bw, bh)).is_ok();
             if painted_ok {
