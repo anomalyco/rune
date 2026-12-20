@@ -188,7 +188,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                 );
             }
             if self.paint.spatial.has_open() {
-                if self.paint.spatial.active_rigid_sid().is_some() && (off_d_rest != [0.0; 2] || pcold_buf.as_ref().unwrap_or_else(|| self.paint.inh_cold_of(pinh)).in_scroll) {
+                if self.paint.spatial.active_rigid_sid().is_some() && (off_d_rest != [0.0; 2] || pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)).in_scroll) {
                     self.paint.spatial.mark_active_rigid_spilled();
                     self.disable_keep_for_spatial_retry();
                 } else {
