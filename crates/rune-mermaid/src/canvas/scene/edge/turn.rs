@@ -255,17 +255,18 @@ impl Span {
                 |points| out.ops.push(Op::Stroke { points, closed: false, width: *width, cap: *cap, color: *color });
             if let Some((rect, _, scratch)) = &mut cut {
                 let rect = *rect;
+                let safe_bound = f32::MAX * 0.25;
                 let mut bounds = [points[0][0], points[0][1], points[0][0], points[0][1]];
-                let mut finite = true;
+                let mut safe = rect.iter().all(|v| v.abs() <= safe_bound);
                 for &[x, y] in points.iter() {
-                    finite &= x.is_finite() && y.is_finite();
+                    safe &= x.abs() <= safe_bound && y.abs() <= safe_bound;
                     bounds[0] = bounds[0].min(x);
                     bounds[1] = bounds[1].min(y);
                     bounds[2] = bounds[2].max(x);
                     bounds[3] = bounds[3].max(y);
                 }
                 let miss = bounds[2] < rect[0] || bounds[0] > rect[2] || bounds[3] < rect[1] || bounds[1] > rect[3];
-                if finite && miss {
+                if safe && miss {
                     stroke(points.to_vec());
                 } else {
                     scratch.cut_single(points, rect);

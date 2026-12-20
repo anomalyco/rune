@@ -105,7 +105,10 @@ pub(crate) fn outside_into(
 }
 
 /// The runs of `curve` outside `rect` (`[x0, y0, x1, y1]`), cut where they cross its edge.
-#[cfg_attr(not(test), allow(dead_code, reason = "tests call via connector::outside"))]
+#[cfg_attr(
+    any(not(test), all(target_arch = "wasm32", target_os = "unknown")),
+    allow(dead_code, reason = "tests call via connector::outside; layout is gated off in host wasm32")
+)]
 pub(crate) fn outside(curve: &[[f32; 2]], rect: [f32; 4]) -> Vec<Vec<[f32; 2]>> {
     let mut pts = Vec::new();
     let mut ranges = Vec::new();

@@ -180,6 +180,7 @@ pub(crate) fn edges(c: &mut Canvas, ctx: &Ctx, edges: &[Edge], labels: &[Option<
     c.part(None);
 }
 
+#[cfg(test)]
 pub(crate) use crate::canvas::model::cut::outside;
 
 /// Draws `e` along `runs` (its curve, broken where a label sits) with its heads at `tips`
