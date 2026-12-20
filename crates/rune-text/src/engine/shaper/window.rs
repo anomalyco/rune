@@ -83,6 +83,7 @@ fn reset_window_builder(
         text_len: dst_text_len,
         base_level: dst_base_level,
         quantize: dst_quantize,
+        has_notdef,
         runs,
         run_style_indices,
         clusters,
@@ -106,6 +107,7 @@ fn reset_window_builder(
     *dst_text_len = text_len;
     *dst_base_level = base_level;
     *dst_quantize = quantize;
+    *has_notdef = false;
     *has_multi_span_cluster = false;
     reset_window_vec(runs);
     reset_window_vec(run_style_indices);
@@ -138,6 +140,7 @@ impl Shaper {
             text_len: _,
             base_level: _,
             quantize: _,
+            has_notdef: _,
             runs,
             run_style_indices,
             clusters,

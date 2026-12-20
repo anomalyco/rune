@@ -282,6 +282,11 @@ impl FaceBucketCache {
         self.first_face.get_or_insert(collection, families, attrs)
     }
 
+    #[inline]
+    pub(super) fn first_face_mut(&mut self) -> &mut FirstFaceCache {
+        &mut self.first_face
+    }
+
     #[cfg(test)]
     #[inline]
     pub(super) fn first_face_misses(&self) -> usize { self.first_face.misses() }

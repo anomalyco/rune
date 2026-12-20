@@ -76,7 +76,7 @@ pub(crate) fn resolve_family_stack_split(
         push_resolved_family(fonts, aliases, fam, &mut out);
     }
     out.set_explicit_len(explicit);
-    out
+    out.into_shared()
 }
 
 
@@ -176,6 +176,9 @@ impl SpanArena {
             .map(|f| match f {
                 FamilyStack::Inline { .. } => 0,
                 FamilyStack::Heap { items, .. } => vec_heap_bytes(items),
+                FamilyStack::Shared { items, .. } => {
+                    items.len() * std::mem::size_of::<crate::fonts::collection::FamilyId>()
+                }
             })
             .sum();
         let feature_heap: usize = self.features.iter().map(InlineFeatures::heap_bytes).sum();
@@ -251,13 +254,17 @@ impl SpanArena {
         let active = &mut scratch.active;
         cuts.reserve(2 + self.props.len() * 2);
         cuts.push(0);
-        cuts.push(len);
+        let (mut cuts_sorted, mut prev_cut) = (true, 0usize);
+        let (mut events_sorted, mut prev_start) = (true, 0usize);
         // Pre-snap and sort `(start, end, prop_idx)` by `start` so the sweep advances linearly.
         events.reserve(self.props.len());
         for (idx, (r, _)) in self.props.iter().enumerate() {
             let s = snap_boundary(text, r.start.min(len));
             let e = snap_boundary(text, r.end.min(len));
             if s < e {
+                cuts_sorted &= s >= prev_cut;
+                events_sorted &= s >= prev_start;
+                (prev_cut, prev_start) = (e, s);
                 cuts.push(s);
                 cuts.push(e);
                 events.push((s, e, idx));
@@ -266,9 +273,14 @@ impl SpanArena {
         if events.is_empty() {
             return Vec::new();
         }
-        rune_core::sort::sort_usize(cuts);
+        cuts.push(len);
+        if !cuts_sorted {
+            rune_core::sort::sort_usize(cuts);
+        }
         cuts.dedup();
-        rune_core::sort::small_sort_unstable_by(events, |&(sa, _, ia), &(sb, _, ib)| (sa, ia) < (sb, ib));
+        if !events_sorted {
+            rune_core::sort::small_sort_unstable_by(events, |&(sa, _, ia), &(sb, _, ib)| (sa, ia) < (sb, ib));
+        }
 
         let mut ev_cursor = 0usize;
         let mut out: Vec<SpanInput<'a>> = Vec::with_capacity(cuts.len().saturating_sub(1));
@@ -289,12 +301,12 @@ impl SpanArena {
             if active.is_empty() {
                 continue;
             }
-            let mut cur = default_span.clone();
-            cur.range = a..b;
+            let mut cur = SpanInput { range: a..b, families: FamilyStack::new(), ..*default_span };
+            let mut fam_override = None;
             for &(idx, _) in active.iter() {
                 match self.props[idx].1 {
                     Prop::SpanId(id) => cur.span_id = id,
-                    Prop::Families(i) => cur.families = self.families[i].clone(),
+                    Prop::Families(i) => fam_override = Some(i),
                     Prop::FontSize(sz) => cur.font_size = sz,
                     Prop::Weight(w) => cur.weight = w,
                     Prop::FontStyle(st) => cur.font_style = st,
@@ -310,6 +322,8 @@ impl SpanArena {
                     Prop::TextWrap(v) => cur.text_wrap = v,
                 }
             }
+            cur.families = fam_override
+                .map_or_else(|| default_span.families.clone(), |i| self.families[i].clone());
             if let Some(prev) = out.last_mut()
                 && prev.range.end == a
                 && same_span_fields(prev, &cur)

@@ -303,6 +303,8 @@ pub struct ShapedParagraph {
     pub text_len: u32,
     pub base_level: BidiLevel,
     pub quantize: bool,
+    /// Conservative flag: `true` if shaping may have emitted a `.notdef` (glyph ID `0`).
+    pub has_notdef: bool,
     pub runs: Vec<ShapedRun>,
     pub clusters: Vec<ShapedCluster>,
     pub glyphs: Vec<Glyph>,
@@ -342,6 +344,7 @@ impl ShapedParagraph {
                 text_len: 0,
                 base_level: BidiLevel::new(0),
                 quantize: true,
+                has_notdef: false,
                 runs: Vec::new(),
                 clusters: Vec::new(),
                 glyphs: Vec::new(),
@@ -366,6 +369,7 @@ impl ShapedParagraph {
         self.text_len = 0;
         self.base_level = BidiLevel::new(0);
         self.quantize = true;
+        self.has_notdef = false;
         self.runs.clear();
         self.clusters.clear();
         self.glyphs.clear();
@@ -596,6 +600,7 @@ pub struct ShapedParagraphBuilder {
     pub text_len: u32,
     pub base_level: BidiLevel,
     pub quantize: bool,
+    pub has_notdef: bool,
     pub runs: Vec<ShapedRun>,
     pub run_style_indices: Vec<u32>,
     pub clusters: Vec<ShapedCluster>,
@@ -623,6 +628,7 @@ impl ShapedParagraphBuilder {
             text_len,
             base_level,
             quantize,
+            has_notdef: false,
             runs: Vec::new(),
             run_style_indices: Vec::new(),
             clusters: Vec::new(),
@@ -684,6 +690,7 @@ impl ShapedParagraphBuilder {
             text_len,
             base_level,
             quantize,
+            has_notdef: false,
             runs: std::mem::take(&mut inner.runs),
             run_style_indices: std::mem::take(&mut inner.run_style_indices),
             clusters: std::mem::take(&mut inner.clusters),
@@ -946,6 +953,7 @@ impl ShapedParagraphBuilder {
             text_len: self.text_len,
             base_level: self.base_level,
             quantize: self.quantize,
+            has_notdef: self.has_notdef,
             runs: self.runs,
             clusters: self.clusters,
             glyphs: self.glyphs,

@@ -533,6 +533,7 @@ fn synthetic_shaped(
         text_len,
         base_level,
         quantize: true,
+        has_notdef: false,
         runs,
         clusters,
         glyphs: Vec::new(),

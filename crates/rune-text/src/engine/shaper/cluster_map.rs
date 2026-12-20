@@ -352,11 +352,13 @@ fn emit_shaped_slice(
             let g0_x = (glyph_positions[vis_start].x_offset as f32) * scale;
             let g0_y = -(glyph_positions[vis_start].y_offset as f32) * scale;
             if tg_len == 1 && g0_x == 0.0 && g0_y == 0.0 {
+                builder.has_notdef |= glyph_infos[vis_start].glyph_id == 0;
                 inline_glyph = Some(glyph_infos[vis_start].glyph_id);
             } else {
                 for vi in vis_start..vis_end {
                     let gi = &glyph_infos[vi];
                     let gp = &glyph_positions[vi];
+                    builder.has_notdef |= gi.glyph_id == 0;
                     builder.glyphs.push(Glyph {
                         id: gi.glyph_id,
                         x: (gp.x_offset as f32) * scale,
@@ -572,6 +574,7 @@ pub fn emit_ascii_run(
     let run_idx = builder.runs.len() as u32;
     let (coords_start, coords_len) = builder.push_coords(run_idx, table.normalized_coords());
     let scale = style.font_size / units_per_em;
+    builder.has_notdef |= table.has_notdef_for(used_mask);
     let has_kern = table.has_kerning_for_or_punct(used_mask);
     let cluster_start = builder.clusters.len() as u32;
     let glyph_start = builder.glyphs.len() as u32;
@@ -721,6 +724,7 @@ pub fn emit_segmented_ascii_run(
     let run_idx = builder.runs.len() as u32;
     let (coords_start, coords_len) = builder.push_coords(run_idx, table.normalized_coords());
     let scale = style.font_size / units_per_em;
+    builder.has_notdef |= table.has_notdef_for(used_mask);
     let has_kern = table.has_kerning_for(used_mask);
     let cluster_start = builder.clusters.len() as u32;
     let glyph_start = builder.glyphs.len() as u32;
