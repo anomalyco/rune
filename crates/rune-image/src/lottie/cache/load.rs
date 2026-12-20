@@ -88,7 +88,39 @@ impl LottieCache {
         self.load_keyed_with_limits(key, animation_id, bytes, self.config.limits)
     }
 
+    fn dispatch_once(
+        &self,
+        id: LottieId,
+        source_url: Option<Arc<str>>,
+        animation_id: Option<&str>,
+        limits: DotLottieLimits,
+        make_input: &mut dyn FnMut() -> Option<LoadInput>,
+    ) -> Lottie {
+        self.dispatch(id, source_url, animation_id.map(str::to_owned), limits, || {
+            make_input().expect("LottieCache::dispatch invokes make_input at most once")
+        })
+    }
+
+    fn dispatch_keyed(
+        &self,
+        domain: &[u8],
+        key: &LottieId,
+        animation_id: Option<&str>,
+        limits: DotLottieLimits,
+        make_input: &mut dyn FnMut() -> Option<LoadInput>,
+    ) -> Lottie {
+        let mut hash = rune_core::blake3::Hasher::new();
+        hash.update(domain);
+        hash.update(key);
+        hash_opt_str(&mut hash, animation_id);
+        hash_dotlottie_limits(&mut hash, &limits);
+        hash_limits(&mut hash, self.config.image_limits);
+        let id = *hash.finalize().as_bytes();
+        self.dispatch_once(id, None, animation_id, limits, make_input)
+    }
+
     /// Like [`Self::load_keyed_animation`], with explicit [`DotLottieLimits`].
+    #[inline]
     pub fn load_keyed_with_limits(
         &self,
         key: LottieId,
@@ -96,20 +128,10 @@ impl LottieCache {
         bytes: impl Into<Arc<[u8]>>,
         limits: DotLottieLimits,
     ) -> Lottie {
-        let mut hash = rune_core::blake3::Hasher::new();
-        hash.update(b"rune-lottie-keyed\0");
-        hash.update(&key);
-        hash_opt_str(&mut hash, animation_id);
-        hash_dotlottie_limits(&mut hash, &limits);
-        hash_limits(&mut hash, self.config.image_limits);
-        let id = *hash.finalize().as_bytes();
-        self.dispatch(
-            id,
-            None,
-            animation_id.map(str::to_owned),
-            limits,
-            || LoadInput::Bytes(bytes.into()),
-        )
+        let mut bytes = Some(bytes);
+        self.dispatch_keyed(b"rune-lottie-keyed\0", &key, animation_id, limits, &mut || {
+            bytes.take().map(|b| LoadInput::Bytes(b.into()))
+        })
     }
 
     /// Convenience loader for embedded compile-time or app-bundle assets (such as `include_bytes!`)
@@ -119,32 +141,39 @@ impl LottieCache {
     }
 
     /// Like [`Self::load_asset`], selecting a specific animation id inside a `.lottie` bundle.
+    #[inline]
     pub fn load_asset_animation(
         &self,
         asset_id: &str,
         animation_id: Option<&str>,
         bytes: impl Into<Arc<[u8]>>,
     ) -> Lottie {
+        let mut bytes = Some(bytes);
+        self.load_asset_inner(asset_id, animation_id, &mut || {
+            bytes.take().map(|b| LoadInput::Bytes(b.into()))
+        })
+    }
+
+    fn load_asset_inner(
+        &self,
+        asset_id: &str,
+        animation_id: Option<&str>,
+        make_input: &mut dyn FnMut() -> Option<LoadInput>,
+    ) -> Lottie {
         let key = rune_core::blake3::hash(asset_id.as_bytes());
-        let mut hash = rune_core::blake3::Hasher::new();
-        hash.update(b"rune-lottie-asset\0");
-        hash.update(key.as_bytes());
-        hash_opt_str(&mut hash, animation_id);
-        hash_dotlottie_limits(&mut hash, &self.config.limits);
-        hash_limits(&mut hash, self.config.image_limits);
-        let id = *hash.finalize().as_bytes();
-        self.dispatch(
-            id,
-            None,
-            animation_id.map(str::to_owned),
+        self.dispatch_keyed(
+            b"rune-lottie-asset\0",
+            key.as_bytes(),
+            animation_id,
             self.config.limits,
-            || LoadInput::Bytes(bytes.into()),
+            make_input,
         )
     }
 
     /// Loads `.json` or `.lottie` bytes keyed by `key`, invoking `resolver` on the background
     /// worker to supply bytes for external (`u + p`) image assets and decoding them through
     /// [`ImageCache`](crate::ImageCache).
+    #[inline]
     pub fn load_with_resolver<F>(
         &self,
         key: LottieId,
@@ -155,19 +184,19 @@ impl LottieCache {
     where
         F: FnMut(&LottieImageAsset) -> Option<Arc<[u8]>> + Send + 'static,
     {
-        let mut hash = rune_core::blake3::Hasher::new();
-        hash.update(b"rune-lottie-resolved\0");
-        hash.update(&key);
-        hash_opt_str(&mut hash, animation_id);
-        hash_dotlottie_limits(&mut hash, &self.config.limits);
-        hash_limits(&mut hash, self.config.image_limits);
-        let id = *hash.finalize().as_bytes();
-        self.dispatch(
-            id,
-            None,
-            animation_id.map(str::to_owned),
+        let mut bytes = Some(bytes);
+        let mut resolver = Some(resolver);
+        self.dispatch_keyed(
+            b"rune-lottie-resolved\0",
+            &key,
+            animation_id,
             self.config.limits,
-            || LoadInput::BytesWithResolver(bytes.into(), Box::new(resolver)),
+            &mut || {
+                Some(LoadInput::BytesWithResolver(
+                    bytes.take()?.into(),
+                    Box::new(resolver.take()?),
+                ))
+            },
         )
     }
 
@@ -275,6 +304,7 @@ impl LottieCache {
     /// `file://` and relative paths are rejected. On native targets, `fetcher` should disable
     /// automatic HTTP redirects (or re-validate every redirect target) and reject private/loopback
     /// DNS-resolved peer IP addresses before connecting.
+    #[inline]
     pub fn load_url_with_fetcher<F>(
         &self,
         url: &str,
@@ -285,6 +315,19 @@ impl LottieCache {
     where
         F: FnOnce(&str, usize) -> Result<Arc<[u8]>, LottieError> + Send + 'static,
     {
+        let mut fetcher = Some(fetcher);
+        self.load_url_with_fetcher_inner(url, animation_id, policy, &mut |valid_url: String| {
+            fetcher.take().map(|f| LoadInput::FetchedUrl(valid_url, Box::new(f)))
+        })
+    }
+
+    fn load_url_with_fetcher_inner(
+        &self,
+        url: &str,
+        animation_id: Option<&str>,
+        policy: &LottieUrlPolicy,
+        make_fetched: &mut dyn FnMut(String) -> Option<LoadInput>,
+    ) -> Lottie {
         let target = match policy.validate(url) {
             Ok(t) => t,
             Err(err) => {
@@ -297,28 +340,24 @@ impl LottieCache {
             LottieUrlTarget::LocalFile(_) => Arc::from(url),
         };
         let id = url_cache_id(&source, animation_id, &self.config.limits, self.config.image_limits);
-        self.dispatch(
-            id,
-            Some(source),
-            animation_id.map(str::to_owned),
-            self.config.limits,
-            move || match target {
+        let mut target = Some(target);
+        self.dispatch_once(id, Some(source), animation_id, self.config.limits, &mut || {
+            match target.take()? {
                 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-                LottieUrlTarget::LocalFile(path) => LoadInput::File(path),
+                LottieUrlTarget::LocalFile(path) => Some(LoadInput::File(path)),
                 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
                 LottieUrlTarget::LocalFile(path) => {
-                    LoadInput::FetchedUrl(path.to_string_lossy().into_owned(), Box::new(fetcher))
+                    make_fetched(path.to_string_lossy().into_owned())
                 }
-                LottieUrlTarget::RemoteUrl(valid_url) => {
-                    LoadInput::FetchedUrl(valid_url, Box::new(fetcher))
-                }
-            },
-        )
+                LottieUrlTarget::RemoteUrl(valid_url) => make_fetched(valid_url),
+            }
+        })
     }
 
     /// Loads `.json` or `.lottie` bytes produced by an arbitrary caller-supplied background
     /// closure (for example an HTTP client, asset pack reader, or async bridge), deduplicated by
     /// `key`. On a cache hit, `loader` is never invoked.
+    #[inline]
     pub fn load_async<F>(
         &self,
         key: LottieId,
@@ -328,19 +367,13 @@ impl LottieCache {
     where
         F: FnOnce() -> Result<Arc<[u8]>, LottieError> + Send + 'static,
     {
-        let mut hash = rune_core::blake3::Hasher::new();
-        hash.update(b"rune-lottie-async\0");
-        hash.update(&key);
-        hash_opt_str(&mut hash, animation_id);
-        hash_dotlottie_limits(&mut hash, &self.config.limits);
-        hash_limits(&mut hash, self.config.image_limits);
-        let id = *hash.finalize().as_bytes();
-        self.dispatch(
-            id,
-            None,
-            animation_id.map(str::to_owned),
+        let mut loader = Some(loader);
+        self.dispatch_keyed(
+            b"rune-lottie-async\0",
+            &key,
+            animation_id,
             self.config.limits,
-            || LoadInput::Loader(Box::new(loader)),
+            &mut || loader.take().map(|l| LoadInput::Loader(Box::new(l))),
         )
     }
 
@@ -351,16 +384,23 @@ impl LottieCache {
         bytes: impl Into<Arc<[u8]>>,
         release: std::sync::mpsc::Receiver<()>,
     ) -> Lottie {
+        let mut bytes = Some(bytes);
+        let mut release = Some(release);
+        self.load_gated_inner(&key, &mut || {
+            Some(LoadInput::Gated(Box::new(LoadInput::Bytes(bytes.take()?.into())), release.take()?))
+        })
+    }
+
+    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    fn load_gated_inner(
+        &self,
+        key: &LottieId,
+        make_input: &mut dyn FnMut() -> Option<LoadInput>,
+    ) -> Lottie {
         let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-lottie-gated\0");
-        hash.update(&key);
+        hash.update(key);
         let id = *hash.finalize().as_bytes();
-        self.dispatch(
-            id,
-            None,
-            None,
-            self.config.limits,
-            || LoadInput::Gated(Box::new(LoadInput::Bytes(bytes.into())), release),
-        )
+        self.dispatch_once(id, None, None, self.config.limits, make_input)
     }
 }
