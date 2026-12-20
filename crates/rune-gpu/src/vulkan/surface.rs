@@ -618,6 +618,12 @@ impl VulkanSurface {
         lock_unpoison(&self.state).as_active().is_some_and(|sc| sc.presents_rects())
     }
 
+    /// Returns `true` while this surface holds a live configured swapchain generation.
+    #[must_use]
+    pub(crate) fn has_active_swapchain(&self) -> bool {
+        lock_unpoison(&self.state).as_active().is_some()
+    }
+
     /// Sets a one-shot timeout cap on the next `acquire_next_texture` call.
     pub fn set_next_acquire_timeout(&self, timeout: Option<Duration>) -> bool {
         if let Some(sc) = lock_unpoison(&self.state).as_active() {
@@ -751,6 +757,8 @@ impl Drop for VulkanSurface {
         // dropping `self.surface_handle` afterward synchronously invokes `vkDestroySurfaceKHR`.
         let raw = self.surface_handle.raw;
         for dev in idle_devices {
+            // Reap completed `ImageView`s before draining any deferred `SwapchainGen`.
+            dev.sync.poll_completed(&dev).ok();
             dev.sync.drain_surface_swapchains(&dev, raw);
         }
     }
