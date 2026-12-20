@@ -3092,22 +3092,29 @@ if ! $watch; then
     exit
 fi
 echo "Watching. Serve the folder with: python3 -m http.server 8000 -d $out (then open http://localhost:8000)"
-# Poll the workspace members' files, skipping build output, and return once one changed after
-# the build started (so an edit made during a build is not lost) or one appeared or went away.
+# Poll the workspace members' files, skipping build output and Cargo's target directory, and
+# return once one changed after the build started (so an edit made during a build is not lost)
+# or one appeared or went away.
 wait_for_change() {
     META=$meta python3 - "$out" "$1" <<'PY'
 import json, os, sys, time
-out, since = os.path.realpath(sys.argv[1]), float(sys.argv[2])
+def canon(path):
+    return os.path.normcase(os.path.realpath(path))
+out, since = sys.argv[1], float(sys.argv[2])
 m = json.loads(os.environ["META"])
 root = m["workspace_root"]
+target = m.get("target_directory")
 dirs = {os.path.dirname(p["manifest_path"]) for p in m["packages"]}
 def scan():
+    excluded = {canon(p) for p in (out, target) if p}
     seen = {}
     paths = [os.path.join(root, "Cargo.toml"), os.path.join(root, "Cargo.lock")]
     for top in dirs:
+        if canon(top) in excluded:
+            continue
         for here, subdirs, files in os.walk(top):
             subdirs[:] = [d for d in subdirs if d not in ("target", "node_modules") and not d.startswith(".")
-                          and os.path.realpath(os.path.join(here, d)) != out]
+                          and canon(os.path.join(here, d)) not in excluded]
             paths += [os.path.join(here, f) for f in files]
     for path in paths:
         try: seen[path] = os.stat(path).st_mtime
