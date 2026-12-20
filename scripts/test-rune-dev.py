@@ -6,7 +6,9 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -720,6 +722,84 @@ class DevStateHandoffTests(unittest.TestCase):
         self.assertIsNotNone(seen_handoffs[0])
         self.assertIs(seen_handoffs[0], seen_handoffs[1])
         self.assertFalse(seen_handoffs[0].state_file.parent.exists())
+
+
+class RuneHotTests(unittest.TestCase):
+    SCRIPT = Path(__file__).with_name("rune-hot")
+
+    def setUp(self):
+        self.bash = shutil.which("bash")
+        if not self.bash:
+            self.skipTest("bash not available")
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.dir = Path(self.temp.name)
+        self.script = self.dir / "rune-hot"
+        shutil.copy2(self.SCRIPT, self.script)
+        stub = self.dir / "rune-dev"
+        stub.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+
+    def run_hot(self, *args):
+        return subprocess.run(
+            [self.bash, str(self.script), *args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_missing_option_values_exit_with_status_2_and_message(self):
+        cases = [
+            ("--manifest", ["--manifest"]),
+            ("--patch", ["--patch"]),
+            ("--port", ["--port"]),
+            ("--patch", ["--manifest", "app/Cargo.toml", "--patch"]),
+            ("--port", ["--manifest", "app/Cargo.toml", "--port"]),
+            ("--manifest", ["--patch", "src/view.rs", "--manifest"]),
+        ]
+        for flag, argv in cases:
+            with self.subTest(argv=argv):
+                res = self.run_hot(*argv)
+                self.assertEqual(res.returncode, 2)
+                self.assertEqual(res.stdout, "")
+                self.assertEqual(res.stderr.strip(), f"rune-hot: missing value for {flag}")
+
+    def test_valid_and_invalid_invocations_preserve_defaults_and_forwarding(self):
+        default_res = self.run_hot("--manifest", "app/Cargo.toml")
+        self.assertEqual(default_res.returncode, 0, default_res.stderr)
+        self.assertEqual(
+            json.loads(default_res.stdout),
+            ["--local", "--manifest-path", "app/Cargo.toml", "--port", "18745", "--"],
+        )
+
+        full_res = self.run_hot(
+            "--manifest", "my app/Cargo.toml",
+            "--patch", "src/ui/*.rs",
+            "--patch", "src/view.rs",
+            "--port", "19000",
+            "--",
+            "--scene", "foo bar",
+        )
+        self.assertEqual(full_res.returncode, 0, full_res.stderr)
+        self.assertEqual(
+            json.loads(full_res.stdout),
+            [
+                "--local",
+                "--manifest-path", "my app/Cargo.toml",
+                "--patch", "src/ui/*.rs",
+                "--patch", "src/view.rs",
+                "--port", "19000",
+                "--",
+                "--scene", "foo bar",
+            ],
+        )
+
+        no_manifest = self.run_hot()
+        self.assertEqual(no_manifest.returncode, 2)
+        self.assertEqual(no_manifest.stderr.strip(), "rune-hot: --manifest is required")
+
+        unknown = self.run_hot("--unknown")
+        self.assertEqual(unknown.returncode, 2)
+        self.assertEqual(unknown.stderr.strip(), "rune-hot: unknown flag --unknown")
 
 
 if __name__ == "__main__":

@@ -13,9 +13,15 @@ here=$(cd "$(dirname "$0")" && pwd)
 manifest="" port=18745 patches=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --manifest) manifest=$2; shift 2 ;;
-    --patch) patches+=(--patch "$2"); shift 2 ;;
-    --port) port=$2; shift 2 ;;
+    --manifest)
+      [[ $# -ge 2 ]] || { echo "rune-hot: missing value for $1" >&2; exit 2; }
+      manifest=$2; shift 2 ;;
+    --patch)
+      [[ $# -ge 2 ]] || { echo "rune-hot: missing value for $1" >&2; exit 2; }
+      patches+=(--patch "$2"); shift 2 ;;
+    --port)
+      [[ $# -ge 2 ]] || { echo "rune-hot: missing value for $1" >&2; exit 2; }
+      port=$2; shift 2 ;;
     --) shift; break ;;
     *) echo "rune-hot: unknown flag $1" >&2; exit 2 ;;
   esac
