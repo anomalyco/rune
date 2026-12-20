@@ -530,7 +530,7 @@ fn plan_layout_shift(
         old_outer_clip, old_outer_paint_clip, outer_clip: pinh_clip, outer_paint_clip: vis_clip, clip_changed, outer_group_rect: pcold.group_rect, group_rect_moved,
         outer_fade_origin: pcold.fade_origin, outer_paint_fade_origin: pcold.paint_fade_origin, fade_origin_changed: fade_changed, inh_base, inh_full, flags: sr.flags,
         contain: sr.contain, contain_x_shifted, outer_snap_steady_x: contain_plan.outer_snap_steady_x, outer_snap_contain_x: contain_plan.outer_snap_contain_x, snap_layer: 0, edge_clipped: false,
-        origin_rebase_y: 0.0, snap_shift_int_delta: 0, outer_growth_bottom: None, growth_bottom_changed: false, growth_bottom_base_xor: 0,
+        origin_rebase_y: 0.0, snap_shift_int_delta: 0, outer_growth_bottom: None, growth_bottom_changed: false, growth_bottom_base_xor: 0, eff_opacity_base_xor: 0,
     };
     Some(LayoutShiftPlan { sp, entering_snap_parent: pcold.snap_parent, entering_steps: pinh.snap_steps(), entering_dx: pinh.dx, entering_rigid_x: pinh.rigid[0], entering_in_scroll: pcold.in_scroll, any_gliding, recompute_drawn, slack_text, outline_x_rebase: common_outline_rebase })
 }

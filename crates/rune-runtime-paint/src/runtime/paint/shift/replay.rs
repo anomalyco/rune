@@ -232,7 +232,7 @@ fn shifted_child_inh_keys(
     let has_clip = (plan.flags & INNER_CLIP) != 0;
     let has_layer = (plan.flags & HAS_LAYER) != 0;
     let has_round = (plan.flags & INNER_ROUND) != 0;
-    let shift_round = has_round && plan.mode == ShiftMode::Visible;
+    let shift_round = has_round && plan.mode == ShiftMode::Visible && (plan.shift_x != 0.0 || plan.shift_y != 0.0);
     let has_hover = (plan.flags & INNER_HOVER) != 0;
     let has_self_contain = (plan.contain & contain::CONTAIN_SELF) != 0;
     let (has_sticky, has_mods, row_dy_empty) = (rt.tree.has_sticky, !rt.paint.keep.or_init().inh_mods.is_empty(), rt.paint.row_dy.is_empty());
@@ -251,7 +251,7 @@ fn shifted_child_inh_keys(
     } else {
         0
     };
-    let rigid_glide_changed = plan.growth_bottom_base_xor != expected_gb_xor;
+    let rigid_glide_changed = (plan.growth_bottom_base_xor ^ plan.eff_opacity_base_xor) != expected_gb_xor;
     let (new_rigid_gliding, new_rigid_corr) = if rigid_glide_changed {
         root_parent.map_or(([false; 2], [0.0; 2]), |pr| {
             let pc = rt.paint.inh_cold_of(&rt.paint.inh_scratch[pr]);
@@ -279,6 +279,21 @@ fn shifted_child_inh_keys(
     let (mut last_cold, mut last_clip, mut last_mod, mut last_sticky) = ((0u32, 0u32), (0u16, 0u16), (0u32, 0u32), (0u16, 0u16));
     let (mut layer_end, mut round_end, mut self_contain_end, mut next_sib) = (0usize, 0usize, 0usize, i);
 
+    let eff_op_changed = plan.eff_opacity_base_xor != 0;
+    let (new_eff_op, new_eff_mod) = if eff_op_changed {
+        let ph = rt.paint.inh_scratch[root_parent.expect("eff_opacity shift requires parent")];
+        (ph.opacity, ph.mod_id)
+    } else {
+        (1.0, 0)
+    };
+    #[cfg(debug_assertions)]
+    let (old_eff_op, old_eff_mod) = if eff_op_changed {
+        let k_ro = rt.paint.keep.or_init();
+        let ph = k_ro.inh[k_ro.old[root_parent.unwrap()] as usize];
+        (ph.opacity, ph.mod_id)
+    } else {
+        (1.0, 0)
+    };
     let (paint, nodes, geom, scene, sticky_frame, motion, virtuals) =
         (&mut rt.paint, &rt.tree.nodes, rt.tree.geom(&rt.commit.layout), &rt.scene, &mut rt.scroll.sticky_frame, &rt.motion, &rt.commit.virtuals);
     let k = paint.keep.or_insert();
@@ -305,7 +320,15 @@ fn shifted_child_inh_keys(
         let old_h = k.inh[old_idx];
         let mut h = old_h;
         let old_cold = h.cold;
-        if has_mods && h.mod_id != 0 {
+        if eff_op_changed {
+            #[cfg(debug_assertions)]
+            {
+                debug_assert_eq!(old_h.opacity.to_bits(), old_eff_op.to_bits());
+                debug_assert_eq!(old_h.mod_id, old_eff_mod);
+            }
+            h.opacity = new_eff_op;
+            h.mod_id = new_eff_mod;
+        } else if has_mods && h.mod_id != 0 {
             let old_m = h.mod_id;
             h.mod_id = if old_m == last_mod.0 {
                 last_mod.1
@@ -470,7 +493,7 @@ fn shifted_child_inh_keys(
         paint.drawn[idx] = new_drawn;
 
         let parent_cid = parent_idx.map_or(inh::CLIP_DEFAULT, |pr| paint.inh_scratch[pr].clip_id);
-        if has_clip || has_layer || plan.clip_changed {
+        if (has_clip || has_layer || plan.clip_changed) && !(plan.mode == ShiftMode::Visible && !plan.clip_changed && plan.shift_x == 0.0 && plan.shift_y == 0.0) {
             let (cur_c, cur_pc) = if plan.mode == ShiftMode::Visible {
                 let (mut c, mut pc) = inh::resolve_inh_clips(&old_h, &k.inh_clips, &k.inh_cold);
                 layers::patch_visible_inh_clips(&mut c, &mut pc, plan, has_clip, d < layer_end);
@@ -632,6 +655,9 @@ fn shifted_child_inh_keys(
         if !k.swapped_from_bank && !k.has_lifted && k.bank.has_prev_guard() {
             k.bank.record_kept_span(i as u32, end as u32, o as u32, &rt.tree.nodes);
         }
+    }
+    if end > i && rt.paint.keep.or_init().cycles.has_open_cycle() {
+        rt.paint.keep.or_insert().cycles.observe_node(end - 1, false);
     }
     rt.finish_kept_copy(i, o, len, r.inst_start, bases[0], (plan.mode == ShiftMode::Visible).then_some([plan.ddx_px, plan.ddy_px]));
 }

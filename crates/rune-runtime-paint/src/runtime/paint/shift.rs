@@ -48,7 +48,7 @@ pub fn copy_shifted_or_siblings(
     tree_order: bool,
 ) -> usize {
     if plan.mode == ShiftMode::Visible
-        && (plan.growth_bottom_base_xor != 0 || plan.growth_bottom_changed)
+        && ((plan.growth_bottom_base_xor ^ plan.eff_opacity_base_xor) != 0 || plan.growth_bottom_changed)
         && plan_rigid_glide_changed(rt, i, &plan)
     {
         copy_shifted(rt, i, o, first_end, plan, glyph_count);
@@ -86,6 +86,8 @@ use super::reclip::{near_coord, near_rect};
 /// Set when this node or any descendant stores a `(cold, clip_id, mod_id)` handle tuple distinct
 /// from its parent's (propagated upward via `extra_flags` OR in `fold_child_into`).
 #[doc(hidden)] pub const HAS_OWN_INH_HANDLE: u8 = 1 << 3;
+/// Set when this node or any descendant diverges in `(opacity, mod_id)` or has opacity-sensitive visuals.
+#[doc(hidden)] pub const HAS_EFF_OPACITY_SENSITIVE: u8 = 1 << 4;
 
 const EMPTY_BOUNDS: [f32; 4] = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
 
@@ -185,8 +187,9 @@ impl Default for ShiftRec {
     #[doc(hidden)] pub snap_shift_int_delta: i64,
     #[doc(hidden)] pub outer_growth_bottom: Option<f32>,
     #[doc(hidden)] pub growth_bottom_changed: bool,
-    /// XOR delta for `inh_base` (`growth_bottom`, plus `rigid_glide_mask` on allowed rigid transitions).
+    /// XOR delta for `inh_base` (`growth_bottom`, plus `rigid_glide_mask` and `mix_eff_opacity`).
     #[doc(hidden)] pub growth_bottom_base_xor: u64,
+    #[doc(hidden)] pub eff_opacity_base_xor: u64,
 }
 
 #[inline(always)]
@@ -305,28 +308,22 @@ fn mark_own_inh_handle_chain(nodes: &[Node], shift: &mut [ShiftRec], idx: usize,
     let cur_parent = rt.tree.node(i).parent();
     let old_parent = cur_parent.map(|p| k.old[p] as usize);
     let (pinh_clip, pinh_paint_clip) = pinh_clips;
-    let (old_outer_clip, old_outer_paint_clip, old_entering_cold) = match old_parent {
+    let (old_outer_clip, old_outer_paint_clip, old_entering_cold, old_parent_h) = match old_parent {
         Some(po) => {
             let ph = k.inh[po];
             let (pc_c, pc_pc) = k.prev_inh_clips_of(&ph);
             let oc = ph.cold.checked_sub(1).map_or(&InhCold::DEFAULT, |c| &k.inh_cold[c as usize]);
-            (pc_c, pc_pc, oc)
+            (pc_c, pc_pc, oc, Some(ph))
         }
-        None => (pinh_clip, pinh_paint_clip, &InhCold::DEFAULT),
+        None => (pinh_clip, pinh_paint_clip, &InhCold::DEFAULT, None),
     };
     let is_offscreen = (sr.flags & ANY_SEEN) == 0;
-    let (growth_bottom_changed, rigid_glide_changed, growth_bottom_base_xor) = if is_offscreen || (sr.flags & HAS_ATLAS_GLYPH) == 0 {
-        contain::match_offscreen_shift_base(
-            sr.inh_base, inh_base, old_entering_cold.growth_bottom, pcold.growth_bottom,
-            (old_entering_cold.rigid_gliding, old_entering_cold.rigid_corr),
-            (pcold.rigid_gliding, pcold.rigid_corr),
-        )?
-    } else {
-        let (gb_changed, gb_xor) = contain::match_growth_bottom_base(
-            sr.inh_base, inh_base, old_entering_cold.growth_bottom, pcold.growth_bottom,
-        )?;
-        (gb_changed, false, gb_xor)
-    };
+    let (growth_bottom_changed, rigid_glide_changed, growth_bottom_base_xor, eff_opacity_base_xor) = contain::match_shift_base(
+        sr.inh_base, inh_base, is_offscreen || (sr.flags & HAS_ATLAS_GLYPH) == 0,
+        (old_entering_cold.growth_bottom, pcold.growth_bottom),
+        ((old_entering_cold.rigid_gliding, old_entering_cold.rigid_corr), (pcold.rigid_gliding, pcold.rigid_corr)),
+        old_parent_h, pinh, (&k.inh_mods, &rt.paint.inh_mods),
+    )?;
     let pmod = rt.paint.inh_mod_of(pinh);
     if pmod.scale != 1.0
         || pcold.anchor != pcold.anchor_to
@@ -362,6 +359,7 @@ fn mark_own_inh_handle_chain(nodes: &[Node], shift: &mut [ShiftRec], idx: usize,
     let s = rt.env.scale;
     let old_h = k.inh[o];
     let old_cold = old_h.cold.checked_sub(1).map_or(&InhCold::DEFAULT, |c| &k.inh_cold[c as usize]);
+    if eff_opacity_base_xor != 0 && !cur_parent.zip(old_parent_h).is_some_and(|(cp, oph)| contain::eff_opacity_transition_ok(k, sr, o, r.end as usize, oph, old_h, rt.paint.inh_scratch[cp], pinh, pmod, pcold)) { return None; }
     if rigid_glide_changed {
         let cur_parent_cold = cur_parent.map_or(&InhCold::DEFAULT, |p| rt.paint.inh_cold_of(&rt.paint.inh_scratch[p]));
         if !contain::offscreen_rigid_transition_ok(sr, cur_parent_cold, old_entering_cold, old_cold, pcold)
@@ -478,7 +476,7 @@ fn mark_own_inh_handle_chain(nodes: &[Node], shift: &mut [ShiftRec], idx: usize,
     if !group_rect_rigid && (pcold.group_hidden || (sr.flags & INNER_GROUP_HIDDEN) != 0) {
         return None;
     }
-    if ddx == 0.0 && ddy == 0.0 && origin_rebase_y == 0.0 && !clip_changed && !group_rect_moved && !fade_origin_changed && !growth_bottom_changed && !rigid_glide_changed {
+    if ddx == 0.0 && ddy == 0.0 && origin_rebase_y == 0.0 && !clip_changed && !group_rect_moved && !fade_origin_changed && !growth_bottom_changed && !rigid_glide_changed && eff_opacity_base_xor == 0 {
         return None;
     }
     // Scroll offsets (`st.drawn`, `st.drawn_x`) sit on the 1/64 px grid; outside compensated
@@ -614,7 +612,11 @@ fn mark_own_inh_handle_chain(nodes: &[Node], shift: &mut [ShiftRec], idx: usize,
         return None;
     }
     let vis_clip = pinh_paint_clip;
-    let (mode, edge_clipped) = if (sr.flags & ANY_SEEN) == 0 {
+    let (mode, edge_clipped) = if eff_opacity_base_xor != 0 && !r.has_marker()
+        && ddx == 0.0 && ddy == 0.0 && shift_x == 0.0 && shift_y == 0.0 && origin_rebase_y == 0.0
+        && !clip_changed && !fade_origin_changed && vp_edges == 0 && !group_rect_moved
+        && !growth_bottom_changed && !rigid_glide_changed && !contain_plan.contain_x_shifted && !has_scroll_err && pcold.snap_layer == 0
+    { (contain::stationary_fade_mode(r, sr, is_offscreen), false) } else if (sr.flags & ANY_SEEN) == 0 {
         if !offscreen_still_hidden(rt, i, r, sr, vis_clip, vp, vp_edges, fade_origin_changed, ddx_px, ddy_px) {
             return None;
         }
@@ -710,6 +712,7 @@ fn mark_own_inh_handle_chain(nodes: &[Node], shift: &mut [ShiftRec], idx: usize,
         outer_growth_bottom: pcold.growth_bottom,
         growth_bottom_changed,
         growth_bottom_base_xor,
+        eff_opacity_base_xor,
     })
 }
 
@@ -879,20 +882,14 @@ fn prev_dot_cycles_in_range(
 
 #[inline]
 fn plan_rigid_glide_changed(rt: &RuntimeCore, i: usize, plan: &ShiftPlan) -> bool {
-    if !plan.growth_bottom_changed {
-        return plan.growth_bottom_base_xor != 0;
-    }
+    let xor = plan.growth_bottom_base_xor ^ plan.eff_opacity_base_xor;
+    if !plan.growth_bottom_changed { return xor != 0; }
     let k = rt.paint.keep.or_init();
-    let old_gb = rt.tree.node(i)
-        .parent()
-        .and_then(|pr| k.old.get(pr).copied())
-        .and_then(|po| k.inh.get(po as usize))
-        .and_then(|ph| ph.cold.checked_sub(1))
-        .and_then(|c| k.inh_cold.get(c as usize))
+    let old_gb = rt.tree.node(i).parent()
+        .and_then(|pr| k.old.get(pr).copied()).and_then(|po| k.inh.get(po as usize))
+        .and_then(|ph| ph.cold.checked_sub(1)).and_then(|c| k.inh_cold.get(c as usize))
         .and_then(|ic| ic.growth_bottom);
-    let expected =
-        contain::mix_growth_bottom(old_gb) ^ contain::mix_growth_bottom(plan.outer_growth_bottom);
-    plan.growth_bottom_base_xor != expected
+    xor != (contain::mix_growth_bottom(old_gb) ^ contain::mix_growth_bottom(plan.outer_growth_bottom))
 }
 
 /// True when previous and current `rigid_corr` values are both finite, bounded (`<= 1.0 px`),

@@ -101,5 +101,17 @@ use crate::runtime::paint::retained::keep::prev_paint_slices;
     if plan.mode == ShiftMode::Visible && (plan.flags & (INNER_ROUND | INNER_CLIP)) != 0 && layers::visible_rounded_differ(&rt.tree.nodes, r, &rt.paint.inh_scratch[r..r + len], &rt.paint.inh_cold, &k.inh[o..o + len], &k.inh_cold, &k.prev[o..o + len], o, plan.shift_x, plan.shift_y) { differ.push("rounded clips"); }
     if layers::shifted_inh_cold_differ(&rt.tree.nodes, r, (&rt.paint.inh_scratch[r..r + len], &rt.paint.inh_cold), (&k.inh[o..o + len], &k.inh_cold), &k.prev[o..o + len], o, s, &plan, exact_y) { differ.push("inh cold"); }
     if plan.mode == ShiftMode::Visible && layers::overlay_hits_differ(&rt.hit.overlay_hits[range(now.overlay(&k.rec_extras))], prev_paint_slices(&rt.paint, was).overlay, &plan, exact_y) { differ.push("overlay hits"); }
+    if plan.eff_opacity_base_xor != 0 {
+        let pr = rt.tree.nodes[r].parent().expect("eff_opacity shift requires parent");
+        let cur_p = rt.paint.inh_scratch[pr];
+        let cur_pm = rt.paint.inh_mod_of(&cur_p);
+        if (0..len).any(|d| {
+            let cur = rt.paint.inh_scratch[r + d];
+            cur.opacity.to_bits() != cur_p.opacity.to_bits()
+                || !rt.paint.inh_mod_of(&cur).eq_bits(cur_pm)
+        }) {
+            differ.push("opacity");
+        }
+    }
     rt.check_kept_common_tails(r, now, was, &mut differ, true, plan.mode == ShiftMode::Visible);
 }

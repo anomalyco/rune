@@ -1,0 +1,593 @@
+//! Unit and parity tests for `PaintKeep` subtree reuse across isolating-layer opacity fades.
+
+#[allow(unused_imports)]
+use super::*;
+use crate::render::NO_CLIP;
+use crate::runtime::motion::props::P_HOVER;
+use crate::runtime::paint::PaintSlotExt as _;
+use crate::runtime::paint::inh::{
+    Inh, InhCold, InhMod, StickyFrameTable, inh_base_key, mix_eff_opacity,
+};
+use crate::runtime::paint::pixel_snap::Glides;
+use crate::{
+    Color, Cx, Cycle, DotCycle, DotCycleDot, El, ElementInfo, Env, Runtime, ScrollSpec,
+    SystemMaterial, TextStyle, col, el, row, text,
+};
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+
+const DT: f64 = 1.0 / 60.0;
+const DOT_STOPS: &[(f32, f32)] = &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)];
+const SINGLE_DOT: &[DotCycleDot] = &[DotCycleDot {
+    x: 8.0,
+    y: 8.0,
+    size: 2.0,
+    radius: 0.5,
+    still: 0.5,
+    cycle: Some(Cycle { period: 1.0, phase: 0.0, stops: DOT_STOPS, still: 0.5, fps: 30.0 }),
+}];
+
+fn rgb(r: f32, g: f32, b: f32) -> Color {
+    Color { r, g, b, a: 1.0 }
+}
+
+fn node_idx_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
+    rt.tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing node with key {key:?}"))
+}
+
+fn subtree_range<S: 'static>(rt: &Runtime<S>, key: &str) -> (usize, usize) {
+    let idx = node_idx_by_key(rt, key);
+    let end = rt.paint.keep.or_init().recs[idx].end as usize;
+    assert!(end > idx, "invalid subtree range for {key:?} ({idx}..{end})");
+    (idx, end)
+}
+
+fn element_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        .unwrap_or_else(|| panic!("missing element with key {key:?}"))
+}
+
+fn new_triple<S: Clone + 'static>(
+    state: S,
+    view: fn(&S, &mut Cx<S>) -> El,
+    size: (f32, f32),
+) -> (Runtime<S>, Runtime<S>, Runtime<S>) {
+    let env = Env::new(true, 1.0);
+    let mut strict = Runtime::new(state.clone(), view, size, env);
+    let mut copy = Runtime::new(state.clone(), view, size, env);
+    let mut fresh = Runtime::new(state, view, size, env);
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.set_system_reduced_motion(false);
+    }
+    strict.set_paint_keep_strict(true);
+    copy.set_paint_keep_copies(true);
+    (strict, copy, fresh)
+}
+
+fn step_triple<S: 'static>(
+    strict: &mut Runtime<S>,
+    copy: &mut Runtime<S>,
+    fresh: &mut Runtime<S>,
+    dt: f64,
+) -> bool {
+    let a = strict.frame(dt);
+    let b = copy.frame(dt);
+    fresh.paint.keep.or_insert().off_once = true;
+    let c = fresh.frame(dt);
+    a || b || c
+}
+
+fn assert_fade_parity<S: 'static>(
+    copy: &mut Runtime<S>,
+    fresh: &mut Runtime<S>,
+    key_range: Option<(usize, usize)>,
+    info_keys: &[&str],
+    label: &str,
+) {
+    super::tests::assert_matches_fresh(copy, fresh, label);
+    assert_eq!(copy.tree.nodes.len(), fresh.tree.nodes.len(), "{label}: node count");
+    for idx in 0..copy.tree.nodes.len() {
+        let ch = copy.paint.inh_scratch[idx];
+        let fh = fresh.paint.inh_scratch[idx];
+        assert_eq!(
+            ch.opacity.to_bits(),
+            fh.opacity.to_bits(),
+            "{label}: node {idx} opacity mismatch ({} vs {})",
+            ch.opacity,
+            fh.opacity,
+        );
+        assert!(
+            copy.paint.inh_mod_of(&ch).eq_bits(fresh.paint.inh_mod_of(&fh)),
+            "{label}: node {idx} inh_mod mismatch",
+        );
+    }
+    if let Some((start, end)) = key_range {
+        let ck = copy.paint.keep.or_init();
+        let fk = fresh.paint.keep.or_init();
+        for idx in start..end {
+            assert_eq!(ck.shift[idx].inh_base, fk.shift[idx].inh_base, "{label}: inh_base[{idx}]");
+            assert_eq!(ck.recs[idx].inh, fk.recs[idx].inh, "{label}: inh[{idx}]");
+        }
+    }
+    for &key in info_keys {
+        let ce = element_by_key(copy, key);
+        let fe = element_by_key(fresh, key);
+        assert_eq!(ce.opacity.to_bits(), fe.opacity.to_bits(), "{label}: ElementInfo {key:?}");
+    }
+}
+
+#[test]
+fn stationary_isolating_opacity_fade_reuses_subtree() {
+    let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+    #[derive(Clone, Copy)]
+    struct State {
+        alpha: f32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let content = col()
+            .key("content")
+            .w(280.0)
+            .gap(4.0)
+            .child(el().key("r1").size(80.0, 20.0).fill(rgb(0.2, 0.5, 0.8)))
+            .child(text("Heading").key("t1").font(TextStyle::new(14.0, 600.0)).color(Color::WHITE))
+            .child(
+                col()
+                    .key("tbl")
+                    .w(200.0)
+                    .clip_corners([6.0, 6.0, 2.0, 2.0])
+                    .fill(rgb(0.15, 0.17, 0.22))
+                    .child(
+                        text("Cell").font(TextStyle::new(12.0, 400.0)).color(Color::WHITE),
+                    ),
+            )
+            .child(
+                row()
+                    .key("hov")
+                    .w(180.0)
+                    .h(20.0)
+                    .fill(rgb(0.2, 0.2, 0.25))
+                    .hover(rgb(0.35, 0.35, 0.45))
+                    .child(el().size(12.0, 12.0).fill(Color::WHITE)),
+            );
+        col().size(320.0, 240.0).child(
+            col().key("fade").w(300.0).h(220.0).opacity(s.alpha).child(content),
+        )
+    }
+
+    let (mut strict, mut copy, mut fresh) = new_triple(State { alpha: 0.1 }, view, (320.0, 240.0));
+    step_triple(&mut strict, &mut copy, &mut fresh, 0.0);
+    let keys = ["content", "r1", "t1", "tbl", "hov"];
+
+    for alpha in [0.3_f32, 0.7, 1.0, 0.5, 0.1] {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update(|st, tx| {
+                st.alpha = alpha;
+                tx.instant();
+            });
+        }
+        step_triple(&mut strict, &mut copy, &mut fresh, DT);
+        assert_eq!(strict.paint_keep_mismatches(), 0, "alpha={alpha}: strict mismatch");
+        let range = subtree_range(&copy, "content");
+        #[cfg(debug_assertions)]
+        {
+            let ci = node_idx_by_key(&strict, "content");
+            let plan = strict.paint.keep.or_init().verify_shift[ci]
+                .unwrap_or_else(|| panic!("alpha={alpha}: expected content fade reuse"));
+            assert_ne!(plan.eff_opacity_base_xor, 0, "alpha={alpha}: expected eff_opacity xor");
+        }
+        assert!(copy.paint_keep_last_kept() >= range.1 - range.0, "alpha={alpha}: kept count");
+        assert!(
+            copy.paint.inh_mods.len() <= fresh.paint.inh_mods.len() && copy.paint.inh_mods.len() <= 2,
+            "alpha={alpha}: inh_mods grew to {}",
+            copy.paint.inh_mods.len(),
+        );
+        assert_fade_parity(&mut copy, &mut fresh, Some(range), &keys, &format!("alpha={alpha}"));
+    }
+}
+
+#[test]
+fn presence_entrance_fade_reuses_with_unit_hit_opacity() {
+    let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+    fn view(open: &bool, _: &mut Cx<bool>) -> El {
+        if *open {
+            col().key("viewer").size(320.0, 240.0).scroll(ScrollSpec { stick_bottom: false }).child(
+                col().key("md_root").w(300.0).gap(4.0).children((0..6).map(|i| {
+                    row()
+                        .key(format!("p-{i}"))
+                        .size(280.0, 20.0)
+                        .fill(rgb(0.2, 0.25, 0.3))
+                        .child(
+                            text(format!("Line {i}"))
+                                .font(TextStyle::new(12.0, 400.0))
+                                .color(Color::WHITE),
+                        )
+                })),
+            )
+        } else {
+            col().key("start").size(320.0, 240.0).child(text("Start").key("st"))
+        }
+    }
+
+    let (mut strict, mut copy, mut fresh) = new_triple(false, view, (320.0, 240.0));
+    step_triple(&mut strict, &mut copy, &mut fresh, 0.0);
+    for _ in 0..4 {
+        step_triple(&mut strict, &mut copy, &mut fresh, DT);
+    }
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.update(|open, _| *open = true);
+    }
+
+    let mut saw_unit_hit_fade = false;
+    let mut copied_frames = 0usize;
+    #[cfg(debug_assertions)]
+    let mut reused_frames = 0usize;
+    for f in 0..45 {
+        let busy = step_triple(&mut strict, &mut copy, &mut fresh, DT);
+        assert_eq!(strict.paint_keep_mismatches(), 0, "frame={f}: strict mismatch");
+        let vi = node_idx_by_key(&copy, "viewer");
+        let vh = copy.paint.inh_scratch[vi];
+        let vmod = *copy.paint.inh_mod_of(&vh);
+        let range = subtree_range(&copy, "md_root");
+        let fading = vh.opacity > contain::EFF_OPACITY_MIN && vh.opacity < 0.99;
+        if fading && vmod.hit_opacity.to_bits() == 1.0_f32.to_bits() {
+            saw_unit_hit_fade = true;
+        }
+        if fading && copy.paint_keep_last_kept() >= range.1 - range.0 {
+            copied_frames += 1;
+        }
+        #[cfg(debug_assertions)]
+        {
+            let mi = node_idx_by_key(&strict, "md_root");
+            if strict.paint.keep.or_init().verify_shift[mi]
+                .is_some_and(|p| p.eff_opacity_base_xor != 0)
+            {
+                reused_frames += 1;
+            }
+        }
+        assert_fade_parity(&mut copy, &mut fresh, Some(range), &["md_root", "p-0"], &format!("enter-{f}"));
+        if f >= 3 && vh.opacity == 1.0 && !busy {
+            break;
+        }
+    }
+    assert!(saw_unit_hit_fade, "expected viewer entering fade with hit_opacity == 1.0");
+    assert!(copied_frames >= 1, "expected kept copy during presence entrance fade");
+    #[cfg(debug_assertions)]
+    assert!(reused_frames >= 1, "expected eff_opacity shift reuse during presence entrance fade");
+}
+
+#[test]
+fn scrolling_while_fading_reuses_and_coalesces_siblings() {
+    let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+    #[derive(Clone, Copy)]
+    struct State {
+        alpha: f32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let list = col()
+            .key("list")
+            .w(240.0)
+            .child(el().key("sticky-hdr").size(240.0, 20.0).fill(rgb(0.1, 0.1, 0.15)).sticky_top(0.0))
+            .children((0..30).map(|i| {
+                col()
+                    .key(format!("row-{i}"))
+                    .size(240.0, 24.0)
+                    .fill(rgb(0.2, 0.3, 0.4))
+                    .child(el().size(40.0, 12.0).fill(Color::WHITE))
+            }));
+        col().size(280.0, 220.0).child(
+            col().key("fade").size(260.0, 200.0).opacity(s.alpha).child(
+                col().key("vp").size(260.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).child(list),
+            ),
+        )
+    }
+
+    let (mut strict, mut copy, mut fresh) = new_triple(State { alpha: 0.15 }, view, (280.0, 220.0));
+    step_triple(&mut strict, &mut copy, &mut fresh, 0.0);
+    step_triple(&mut strict, &mut copy, &mut fresh, DT);
+
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.update(|st, tx| {
+            st.alpha = 0.45;
+            tx.scroll_to_instant("vp", 0.0, 48.0);
+            tx.instant();
+        });
+    }
+    reset_shifted_sibling_bulk_copy_stats();
+    step_triple(&mut strict, &mut copy, &mut fresh, DT);
+    let (bulk_copies, _) = shifted_sibling_bulk_copy_stats();
+    assert_eq!(strict.paint_keep_mismatches(), 0, "instant scroll+fade mismatch");
+    {
+        let ck = copy.paint.keep.or_init();
+        assert!(ck.last_kept > ck.unshifted_kept, "expected shifted hits on scroll+fade");
+    }
+    assert!(bulk_copies > 0, "expected shifted sibling coalescing on scroll+fade");
+    let r5 = subtree_range(&copy, "row-5");
+    assert_fade_parity(&mut copy, &mut fresh, Some(r5), &["row-5"], "scroll-instant");
+
+    let mut wheel_shifted = false;
+    for alpha in [0.55_f32, 0.65, 0.75, 0.85] {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.wheel(130.0, 100.0, -48.0);
+            r.update(|st, tx| {
+                st.alpha = alpha;
+                tx.instant();
+            });
+        }
+        step_triple(&mut strict, &mut copy, &mut fresh, DT);
+        assert_eq!(strict.paint_keep_mismatches(), 0, "wheel alpha={alpha}: mismatch");
+        let ck = copy.paint.keep.or_init();
+        if ck.last_kept > ck.unshifted_kept {
+            wheel_shifted = true;
+        }
+        assert_fade_parity(&mut copy, &mut fresh, None, &["row-8"], &format!("wheel-{alpha}"));
+    }
+    assert!(wheel_shifted, "expected shifted reuse during wheel scroll + fade");
+}
+
+#[test]
+fn fade_keep_rejects_sensitive_and_threshold_cases() {
+    let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+    #[derive(Clone, Copy, Debug)]
+    enum Bad {
+        OwnOpacityHalf,
+        OwnOpacityZero,
+        LayerOpacity,
+        PaintAlpha,
+        GroupOpacity,
+        DotCycle,
+        BackdropBlur,
+        Material,
+        Cache,
+        Looping,
+        Raised,
+    }
+    #[derive(Clone, Copy)]
+    struct State {
+        alpha: f32,
+        bad: Bad,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let bad_el = match s.bad {
+            Bad::OwnOpacityHalf => el().size(20.0, 20.0).fill(Color::WHITE).opacity(0.5),
+            Bad::OwnOpacityZero => el().size(20.0, 20.0).fill(Color::WHITE).opacity(0.0),
+            Bad::LayerOpacity => el().size(20.0, 20.0).fill(Color::WHITE).layer_opacity(0.8),
+            Bad::PaintAlpha => el().size(20.0, 20.0).fill(Color::WHITE).dim(0.5),
+            Bad::GroupOpacity => col()
+                .hover_group()
+                .size(40.0, 20.0)
+                .child(el().size(20.0, 20.0).fill(Color::WHITE).group_opacity(0.0, 1.0)),
+            Bad::DotCycle => el().size(16.0, 16.0).dot_cycle(DotCycle {
+                view: 16.0,
+                color: Color::WHITE,
+                fps: 30.0,
+                dots: SINGLE_DOT,
+                essential: false,
+            }),
+            Bad::BackdropBlur => el().size(20.0, 20.0).backdrop_blur(4.0).fill(Color::WHITE),
+            Bad::Material => el().size(20.0, 20.0).system_material(SystemMaterial::Popover),
+            Bad::Cache => el().size(20.0, 20.0).fill(Color::WHITE).cache(),
+            Bad::Looping => el()
+                .size(20.0, 20.0)
+                .fill(Color::WHITE)
+                .looping(rune_motion::LoopSpec::rotation(1.0)),
+            Bad::Raised => {
+                el().raise().size(20.0, 20.0).child(el().size(10.0, 10.0).fill(Color::WHITE))
+            }
+        };
+        let plain = col()
+            .key("plain")
+            .size(80.0, 20.0)
+            .fill(rgb(0.2, 0.4, 0.6))
+            .child(el().key("plain-child").size(20.0, 10.0).fill(Color::WHITE));
+        col().size(240.0, 160.0).child(
+            col()
+                .key("fade")
+                .size(220.0, 140.0)
+                .gap(4.0)
+                .opacity(s.alpha)
+                .child(col().key("bad").child(bad_el))
+                .child(plain),
+        )
+    }
+
+    // 1. Threshold crossings (<= 1/512) must reject reuse cleanly.
+    for (from, to) in [(0.0005_f32, 0.5_f32), (0.0, 0.2)] {
+        let (mut strict, mut copy, mut fresh) =
+            new_triple(State { alpha: from, bad: Bad::OwnOpacityHalf }, view, (240.0, 160.0));
+        step_triple(&mut strict, &mut copy, &mut fresh, 0.0);
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update(|st, tx| {
+                st.alpha = to;
+                tx.instant();
+            });
+        }
+        step_triple(&mut strict, &mut copy, &mut fresh, DT);
+        assert_eq!(strict.paint_keep_mismatches(), 0, "threshold {from}->{to}");
+        #[cfg(debug_assertions)]
+        {
+            let pi = node_idx_by_key(&strict, "plain");
+            assert!(strict.paint.keep.or_init().verify_shift[pi].is_none(), "{from}->{to}");
+        }
+        assert_fade_parity(&mut copy, &mut fresh, None, &["plain"], &format!("thr-{from}-{to}"));
+    }
+
+    // 2. Each sensitive child rejects `bad` while sibling `plain` still reuses.
+    for bad in [
+        Bad::OwnOpacityHalf,
+        Bad::OwnOpacityZero,
+        Bad::LayerOpacity,
+        Bad::PaintAlpha,
+        Bad::GroupOpacity,
+        Bad::DotCycle,
+        Bad::BackdropBlur,
+        Bad::Material,
+        Bad::Cache,
+        Bad::Looping,
+        Bad::Raised,
+    ] {
+        let (mut strict, mut copy, mut fresh) =
+            new_triple(State { alpha: 0.3, bad }, view, (240.0, 160.0));
+        step_triple(&mut strict, &mut copy, &mut fresh, 0.0);
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update(|st, tx| {
+                st.alpha = 0.7;
+                tx.instant();
+            });
+        }
+        step_triple(&mut strict, &mut copy, &mut fresh, DT);
+        assert_eq!(strict.paint_keep_mismatches(), 0, "{bad:?}: strict mismatch");
+        #[cfg(debug_assertions)]
+        {
+            let bi = node_idx_by_key(&strict, "bad");
+            let pi = node_idx_by_key(&strict, "plain");
+            assert!(strict.paint.keep.or_init().verify_shift[bi].is_none(), "{bad:?}: bad reused");
+            assert!(
+                strict.paint.keep.or_init().verify_shift[pi]
+                    .is_some_and(|p| p.eff_opacity_base_xor != 0),
+                "{bad:?}: plain sibling should still reuse",
+            );
+        }
+        assert_fade_parity(&mut copy, &mut fresh, None, &["plain"], &format!("bad-{bad:?}"));
+    }
+
+    // 3. Actively hovered `hover_owner` rejects reuse while plain sibling reuses.
+    fn hover_view(alpha: &f32, _: &mut Cx<f32>) -> El {
+        col().size(240.0, 160.0).child(
+            col()
+                .key("fade")
+                .size(220.0, 140.0)
+                .gap(4.0)
+                .opacity(*alpha)
+                .child(row().key("hov").size(60.0, 32.0).fill(rgb(0.2, 0.2, 0.2)).hover(rgb(0.8, 0.2, 0.2)))
+                .child(col().key("plain").size(60.0, 24.0).fill(rgb(0.2, 0.4, 0.6))),
+        )
+    }
+    let (mut strict, mut copy, mut fresh) = new_triple(0.3_f32, hover_view, (240.0, 160.0));
+    step_triple(&mut strict, &mut copy, &mut fresh, 0.0);
+    let hr = element_by_key(&strict, "hov").rect;
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.pointer_move(hr[0] + hr[2] * 0.5, hr[1] + hr[3] * 0.5);
+    }
+    for _ in 0..10 {
+        step_triple(&mut strict, &mut copy, &mut fresh, DT);
+    }
+    let hov_id = strict.tree.nodes[node_idx_by_key(&strict, "hov")].id;
+    assert!(strict.scene.get(hov_id, P_HOVER).unwrap_or(0.0) > 0.0, "expected active hover");
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.update(|a, tx| {
+            *a = 0.7;
+            tx.instant();
+        });
+    }
+    step_triple(&mut strict, &mut copy, &mut fresh, DT);
+    assert_eq!(strict.paint_keep_mismatches(), 0, "active hover mismatch");
+    #[cfg(debug_assertions)]
+    {
+        let hi = node_idx_by_key(&strict, "hov");
+        let pi = node_idx_by_key(&strict, "plain");
+        assert!(strict.paint.keep.or_init().verify_shift[hi].is_none(), "active hover reused");
+        assert!(strict.paint.keep.or_init().verify_shift[pi].is_some(), "plain sibling reused");
+    }
+
+    // 4. Non-isolated parent (`paint_opacity < 1.0`) is rejected directly.
+    {
+        let k = strict.paint.keep.or_init();
+        let old_ph = Inh { opacity: 0.3, ..Inh::default() };
+        let pinh = Inh { opacity: 0.7, ..Inh::default() };
+        let pmod = InhMod { paint_opacity: 0.5, hit_opacity: 0.7, ..InhMod::DEFAULT };
+        assert!(!contain::eff_opacity_transition_ok(
+            k, ShiftRec::default(), 0, 1, old_ph, old_ph, pinh, &pinh, &pmod, &InhCold::DEFAULT,
+        ));
+    }
+
+    // 5. `prev_inh_mods_mutated == true` rejects reuse across a fade.
+    let (mut strict, mut copy, mut fresh) =
+        new_triple(State { alpha: 0.3, bad: Bad::OwnOpacityHalf }, view, (240.0, 160.0));
+    step_triple(&mut strict, &mut copy, &mut fresh, 0.0);
+    let pci = node_idx_by_key(&strict, "plain-child");
+    strict.core_mut().paint.update_inh_mod_at_anim(pci, |m| m.hit_opacity = 0.25);
+    copy.core_mut().paint.update_inh_mod_at_anim(pci, |m| m.hit_opacity = 0.25);
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.update(|st, tx| {
+            st.alpha = 0.7;
+            tx.instant();
+        });
+    }
+    step_triple(&mut strict, &mut copy, &mut fresh, DT);
+    assert_eq!(strict.paint_keep_mismatches(), 0, "mutated inh_mods mismatch");
+    #[cfg(debug_assertions)]
+    {
+        let pi = node_idx_by_key(&strict, "plain");
+        assert!(strict.paint.keep.or_init().verify_shift[pi].is_none(), "mutated mods reused");
+    }
+    assert_fade_parity(&mut copy, &mut fresh, None, &["plain"], "mutated-mods");
+}
+
+#[test]
+fn mix_eff_opacity_xor_invariance() {
+    assert_eq!(mix_eff_opacity(1.0, 1.0), 0);
+    let m_enter = mix_eff_opacity(0.5, 1.0);
+    let m_both = mix_eff_opacity(0.5, 0.5);
+    assert_ne!(m_enter, 0);
+    assert_ne!(m_both, 0);
+    assert_ne!(m_enter, m_both);
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().key("p").size(100.0, 100.0).child(el().key("c").size(10.0, 10.0))
+    }
+    let mut rt = Runtime::new((), view, (100.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let ci = node_idx_by_key(&rt, "c");
+    assert_eq!(rt.tree.nodes[ci].parent(), Some(0));
+
+    let glides = Glides::default();
+    let mut sticky = StickyFrameTable::new();
+    sticky.prepare(rt.tree.nodes.len());
+    sticky.set(0, [10.0, 200.0, 0.0, 0.0, 0.0, 300.0, 0.0, 0.0]);
+    assert_ne!(sticky.raw_idx(0), 0);
+
+    let clips = (NO_CLIP, NO_CLIP);
+    let (_, base_plain) = inh_keys_for(
+        &rt.tree.nodes, false, &sticky, &glides, ci, &Inh::default(), &InhMod::DEFAULT, clips,
+        &InhCold::DEFAULT, true,
+    );
+    let (_, base_sticky) = inh_keys_for(
+        &rt.tree.nodes, true, &sticky, &glides, ci, &Inh::default(), &InhMod::DEFAULT, clips,
+        &InhCold::DEFAULT, true,
+    );
+    assert_ne!(base_plain, base_sticky);
+
+    for (has_sticky, base_one) in [(false, base_plain), (true, base_sticky)] {
+        for (op, hop) in [(0.5_f32, 1.0_f32), (0.5, 0.5), (0.14, 1.0), (0.8, 0.3)] {
+            let p = Inh { opacity: op, ..Inh::default() };
+            let m = InhMod { hit_opacity: hop, ..InhMod::DEFAULT };
+            let (_, base) = inh_keys_for(
+                &rt.tree.nodes, has_sticky, &sticky, &glides, ci, &p, &m, clips,
+                &InhCold::DEFAULT, true,
+            );
+            assert_eq!(base, base_one ^ mix_eff_opacity(op, hop));
+            if !has_sticky {
+                assert_eq!(base, inh_base_key(&p, &m, &InhCold::DEFAULT, true));
+            }
+        }
+        let p_a = Inh { opacity: 0.14, ..Inh::default() };
+        let m_a = InhMod { hit_opacity: 1.0, ..InhMod::DEFAULT };
+        let p_b = Inh { opacity: 0.8, ..Inh::default() };
+        let m_b = InhMod { hit_opacity: 0.3, ..InhMod::DEFAULT };
+        let (_, ba) = inh_keys_for(
+            &rt.tree.nodes, has_sticky, &sticky, &glides, ci, &p_a, &m_a, clips,
+            &InhCold::DEFAULT, true,
+        );
+        let (_, bb) = inh_keys_for(
+            &rt.tree.nodes, has_sticky, &sticky, &glides, ci, &p_b, &m_b, clips,
+            &InhCold::DEFAULT, true,
+        );
+        assert_eq!(ba ^ mix_eff_opacity(0.14, 1.0) ^ mix_eff_opacity(0.8, 0.3), bb);
+    }
+}
