@@ -183,8 +183,8 @@ impl NodeLists {
     }
 
     /// Classifies a single node into the lists it belongs in, in the order of [`Self::lists`].
-    #[inline]
-    fn sort_node(i: usize, n: &Node, mut put: impl FnMut(usize, usize)) {
+    #[inline(never)]
+    fn sort_node(i: usize, n: &Node, put: &mut (dyn FnMut(usize, usize) + '_)) {
         let mut has_live = false;
         let mut has_scroll_chrome = false;
         let mut has_hover_or_press =
@@ -302,9 +302,10 @@ impl NodeLists {
     }
 
     /// Each node, with the lists it belongs in, in the order of [`Self::lists`].
-    fn sort(nodes: &[Node], mut put: impl FnMut(usize, usize)) {
+    #[inline(never)]
+    fn sort(nodes: &[Node], put: &mut dyn FnMut(usize, usize)) {
         for (i, n) in nodes.iter().enumerate() {
-            Self::sort_node(i, n, &mut put);
+            Self::sort_node(i, n, put);
         }
     }
 
@@ -317,7 +318,7 @@ impl NodeLists {
     #[inline]
     #[doc(hidden)] pub fn push_node(&mut self, i: usize, n: &Node) {
         let mut lists = self.lists_mut();
-        Self::sort_node(i, n, |k, idx| lists[k].push(idx));
+        Self::sort_node(i, n, &mut |k, idx| lists[k].push(idx));
     }
 
     /// Carries every sparse list's indices within `old_start..old_end` from `prev` into `self`,
@@ -377,7 +378,7 @@ impl NodeLists {
     fn fill(&mut self, nodes: &[Node]) {
         self.clear();
         let mut lists = self.lists_mut();
-        Self::sort(nodes, |k, i| lists[k].push(i));
+        Self::sort(nodes, &mut |k, i| lists[k].push(i));
     }
 
     /// Whether these are the lists of `nodes`, found without allocating (a test counting a
@@ -387,7 +388,7 @@ impl NodeLists {
         let lists = self.lists();
         let mut next = [0usize; 16];
         let mut same = true;
-        Self::sort(nodes, |k, i| {
+        Self::sort(nodes, &mut |k, i| {
             same &= lists[k].get(next[k]) == Some(&i);
             next[k] += 1;
         });
