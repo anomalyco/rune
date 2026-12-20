@@ -101,10 +101,25 @@ found=$(
 
 ceil_of() {
   [ -f "$EXC" ] || return 0
-  awk -v k="$1" '
+  EXC_KEY="$1" awk '
     { sub(/\r$/, "") }
-    /^#/ || NF == 0 { next }
-    $1 == k { val = (NF > 1 ? $2 : 1000000000); seen = 1 }
+    /^[ \t]*#/ || /^[ \t]*$/ { next }
+    {
+      line = $0
+      sub(/[ \t]+$/, "", line)
+      if (match(line, /[ \t]+[0-9]+$/)) {
+        c = substr(line, RSTART, RLENGTH)
+        sub(/^[ \t]+/, "", c)
+        key = substr(line, 1, RSTART - 1)
+      } else {
+        c = 1000000000
+        key = line
+      }
+      if (key == ENVIRON["EXC_KEY"]) {
+        val = c
+        seen = 1
+      }
+    }
     END { if (seen) print val }
   ' "$EXC"
 }
