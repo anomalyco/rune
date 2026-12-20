@@ -6,6 +6,7 @@
 //! loops whose left side is filled under the requested [`FillRule`].
 
 use std::cell::{Cell, RefCell, RefMut};
+use std::ops::Range;
 
 use rune_core::fx::{FxBuildHasher, FxHashMap};
 use rune_core::rest_hooks::{hash_usable_cap, register_thread_rest_hook, register_thread_trim_hook};
@@ -15,13 +16,23 @@ use super::FillRule;
 const MAX_RETAINED_CAP: usize = 4_096;
 const ACTIVE_TRIM_CAP: usize = 1_024;
 
-/// Result of extracting filled boundary loops from one or more contours.
-pub(super) struct Loops {
+/// Result of extracting filled boundary loops from one or more contours in flat CSR storage.
+pub(super) struct FlatLoops {
     pub(super) vertices: Vec<[f64; 2]>,
-    /// Outer boundary loops (positive signed area; interior on the left).
-    pub(super) outers: Vec<Vec<usize>>,
-    /// Hole boundary loops (negative signed area; filled exterior on the left).
-    pub(super) holes: Vec<Vec<usize>>,
+    /// Concatenated vertex indices referenced by `outer_ranges` and `hole_ranges`.
+    pub(super) indices: Vec<usize>,
+    /// Outer boundary loop ranges into `indices` (positive signed area; interior on the left).
+    pub(super) outer_ranges: Vec<Range<usize>>,
+    /// Hole boundary loop ranges into `indices` (negative signed area; filled exterior on the left).
+    pub(super) hole_ranges: Vec<Range<usize>>,
+}
+impl FlatLoops {
+    pub(super) const fn new() -> Self {
+        Self { vertices: Vec::new(), indices: Vec::new(), outer_ranges: Vec::new(), hole_ranges: Vec::new() }
+    }
+    pub(super) fn clear(&mut self) {
+        self.vertices.clear(); self.indices.clear(); self.outer_ranges.clear(); self.hole_ranges.clear();
+    }
 }
 
 /// Signed 2D cross product `(b - a) × (c - a)`.
@@ -116,12 +127,13 @@ struct Seg {
     contour_len: usize,
 }
 
-fn build_segs_sorted(contours: &[Vec<[f64; 2]>], scratch: &mut PlanarScratch) {
-    let total: usize = contours.iter().map(Vec::len).sum();
+fn build_segs_sorted(pts: &[[f64; 2]], ranges: &[Range<usize>], scratch: &mut PlanarScratch) {
+    let total: usize = ranges.iter().map(ExactSizeIterator::len).sum();
     let segs = &mut scratch.segs;
     segs.clear();
     segs.reserve(total);
-    for (ci, c) in contours.iter().enumerate() {
+    for (ci, range) in ranges.iter().enumerate() {
+        let c = &pts[range.clone()];
         let n = c.len();
         for ei in 0..n {
             let (a, b) = (c[ei], c[(ei + 1) % n]);
@@ -141,33 +153,32 @@ fn build_segs_sorted(contours: &[Vec<[f64; 2]>], scratch: &mut PlanarScratch) {
     });
 }
 
-/// Scale-relative positional tolerance for `contours`.
-pub(super) fn scale_eps(contours: &[Vec<[f64; 2]>]) -> f64 {
+/// Scale-relative positional tolerance for `pts`.
+pub(super) fn scale_eps(pts: &[[f64; 2]]) -> f64 {
     let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-    for c in contours {
-        for &[x, y] in c {
-            x0 = x0.min(x);
-            y0 = y0.min(y);
-            x1 = x1.max(x);
-            y1 = y1.max(y);
-        }
+    for &[x, y] in pts {
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
     }
-    let span = (x1 - x0).max(y1 - y0).max(1.0);
-    span * 1e-6
+    (x1 - x0).max(y1 - y0).max(1.0) * 1e-6
 }
 
 /// Returns true if any non-adjacent edges intersect, touch within `eps`, or any adjacent edges fold
 /// back collinearly over each other.
-pub(super) fn has_intersections_or_touches(contours: &[Vec<[f64; 2]>], eps: f64) -> bool {
-    !contours.is_empty()
-        && with_planar_scratch(|s| has_intersections_or_touches_with_scratch(contours, eps, s))
+pub(super) fn has_intersections_or_touches(
+    pts: &[[f64; 2]], ranges: &[Range<usize>], eps: f64,
+) -> bool {
+    !ranges.is_empty()
+        && with_planar_scratch(|s| has_intersections_or_touches_with_scratch(pts, ranges, eps, s))
 }
 
 pub(crate) fn has_intersections_or_touches_with_scratch(
-    contours: &[Vec<[f64; 2]>], eps: f64, scratch: &mut PlanarScratch,
+    pts: &[[f64; 2]], ranges: &[Range<usize>], eps: f64, scratch: &mut PlanarScratch,
 ) -> bool {
     scratch.clear();
-    build_segs_sorted(contours, scratch);
+    build_segs_sorted(pts, ranges, scratch);
     let (segs, order) = (scratch.segs.as_slice(), scratch.order.as_slice());
 
     for idx_a in 0..order.len() {
@@ -456,18 +467,23 @@ fn with_planar_scratch<R>(f: impl FnOnce(&mut PlanarScratch) -> R) -> R {
     f.expect("planar scratch closure consumed once")(&mut PlanarScratch::new())
 }
 
-/// Extracts non-crossing filled outer and hole boundary loops via planar arrangement.
-pub(super) fn extract_boundary_loops(contours: &[Vec<[f64; 2]>], rule: FillRule, eps: f64) -> Loops {
-    if contours.is_empty() { return Loops { vertices: Vec::new(), outers: Vec::new(), holes: Vec::new() }; }
-    with_planar_scratch(|s| extract_boundary_loops_with_scratch(contours, rule, eps, s))
+/// Extracts non-crossing filled outer and hole boundary loops into `out` via planar arrangement.
+pub(super) fn extract_boundary_loops_into(
+    pts: &[[f64; 2]], ranges: &[Range<usize>], rule: FillRule, eps: f64, out: &mut FlatLoops,
+) {
+    out.clear();
+    if ranges.is_empty() { return; }
+    with_planar_scratch(|s| extract_boundary_loops_with_scratch(pts, ranges, rule, eps, s, out));
 }
 
 pub(crate) fn extract_boundary_loops_with_scratch(
-    contours: &[Vec<[f64; 2]>], rule: FillRule, eps: f64, scratch: &mut PlanarScratch,
-) -> Loops {
+    pts: &[[f64; 2]], ranges: &[Range<usize>], rule: FillRule, eps: f64,
+    scratch: &mut PlanarScratch, out: &mut FlatLoops,
+) {
+    out.clear();
     scratch.clear();
     // Step 1: X-sweep AABB intersection and collinear-overlap splitting.
-    build_segs_sorted(contours, scratch);
+    build_segs_sorted(pts, ranges, scratch);
     let (segs, order, splits) = (scratch.segs.as_slice(), scratch.order.as_slice(), &mut scratch.splits);
 
     for idx_a in 0..order.len() {
@@ -578,18 +594,17 @@ pub(crate) fn extract_boundary_loops_with_scratch(
         }
     }
 
-    let verts = std::mem::take(&mut pool.verts);
     let edges = &mut scratch.edges;
     edges.extend(edge_mult.iter().filter_map(|(&(u, v), &m)| (m != 0).then_some((u, v, m))));
     rune_core::sort::small_sort_unstable_by(edges, |a, b| (a.0, a.1) < (b.0, b.1));
 
-    if edges.is_empty() {
-        return Loops { vertices: verts, outers: Vec::new(), holes: Vec::new() };
-    }
+    if edges.is_empty() { return; }
 
     // Step 3: Exact midpoint winding numbers via Y-sweep over non-horizontal edges.
-    let (edges, sweep_edges, queries) =
-        (scratch.edges.as_slice(), &mut scratch.sweep_edges, &mut scratch.queries);
+    let (verts, edges, sweep_edges, queries) = (
+        scratch.pool.verts.as_slice(), scratch.edges.as_slice(),
+        &mut scratch.sweep_edges, &mut scratch.queries,
+    );
     sweep_edges.reserve(edges.len());
     queries.reserve(edges.len());
     for (idx, &(u, v, k)) in edges.iter().enumerate() {
@@ -661,13 +676,11 @@ pub(crate) fn extract_boundary_loops_with_scratch(
         }
     }
 
-    if dir_edges.is_empty() {
-        return Loops { vertices: verts, outers: Vec::new(), holes: Vec::new() };
-    }
+    if dir_edges.is_empty() { return; }
 
     // Step 4: Trace minimal non-crossing cycles with filled region on the left.
-    let (outers, holes) = trace_cycles(&verts, eps * eps, scratch);
-    Loops { vertices: verts, outers, holes }
+    out.vertices.extend_from_slice(&scratch.pool.verts);
+    trace_cycles(eps * eps, scratch, out);
 }
 
 fn add_directed_edge(map: &mut FxHashMap<(usize, usize), i32>, u: usize, v: usize) {
@@ -679,10 +692,9 @@ fn add_directed_edge(map: &mut FxHashMap<(usize, usize), i32>, u: usize, v: usiz
 }
 
 /// Pairs incoming and outgoing directed boundary edges at each vertex by turning as sharp-left as
-/// possible (smallest sweep across the filled interior wedge), then extracts every cycle.
-fn trace_cycles(
-    verts: &[[f64; 2]], min_area2: f64, scratch: &mut PlanarScratch,
-) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
+/// possible (smallest sweep across the filled interior wedge), then appends every cycle to `out`.
+fn trace_cycles(min_area2: f64, scratch: &mut PlanarScratch, out: &mut FlatLoops) {
+    let verts = out.vertices.as_slice();
     let (dir_edges, deg, offs) = (scratch.dir_edges.as_slice(), &mut scratch.deg, &mut scratch.offs);
     let (e_count, v_count) = (dir_edges.len(), verts.len());
     deg.clear(); deg.resize(v_count, 0);
@@ -762,7 +774,6 @@ fn trace_cycles(
 
     let (next_edge, visited, cycle) = (scratch.next_edge.as_slice(), &mut scratch.visited, &mut scratch.cycle);
     visited.clear(); visited.resize(e_count, false);
-    let (mut outers, mut holes) = (Vec::new(), Vec::new());
     for start in 0..e_count {
         if visited[start] {
             continue;
@@ -782,13 +793,17 @@ fn trace_cycles(
         }
         if closed && cycle.len() >= 3 {
             let area2 = loop_area2(verts, cycle);
-            if area2 > min_area2 {
-                outers.push(std::mem::take(cycle));
+            let dst = if area2 > min_area2 {
+                &mut out.outer_ranges
             } else if area2 < -min_area2 {
-                holes.push(std::mem::take(cycle));
-            }
+                &mut out.hole_ranges
+            } else {
+                continue;
+            };
+            let lo = out.indices.len();
+            out.indices.extend_from_slice(cycle);
+            dst.push(lo..out.indices.len());
         }
     }
     cycle.clear();
-    (outers, holes)
 }
