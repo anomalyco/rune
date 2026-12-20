@@ -153,7 +153,7 @@ pub struct LayoutStore {
     pub(crate) box_written_slots: Vec<u64>,
     pub(crate) boxes_clean_since_apply: bool,
     pub(crate) prev_boxes: RefCell<Vec<(u32, BoxLayout)>>,
-    pub(crate) prev_boxes_sorted: Cell<bool>,
+    pub(crate) prev_boxes_sorted_len: Cell<usize>,
     pub(crate) retired_boxes: RefCell<Vec<(u64, BoxLayout)>>,
     pub(crate) retired_boxes_sorted: Cell<bool>,
 
@@ -219,7 +219,7 @@ impl LayoutStore {
             box_written_slots: Vec::new(),
             boxes_clean_since_apply: false,
             prev_boxes: RefCell::new(Vec::new()),
-            prev_boxes_sorted: Cell::new(true),
+            prev_boxes_sorted_len: Cell::new(0),
             retired_boxes: RefCell::new(Vec::new()),
             retired_boxes_sorted: Cell::new(true),
             cache_overflows: CacheOverflowPool::new(),
@@ -278,7 +278,7 @@ impl LayoutStore {
         self.box_written_slots.clear();
         self.boxes_clean_since_apply = false;
         self.prev_boxes.get_mut().clear();
-        *self.prev_boxes_sorted.get_mut() = true;
+        *self.prev_boxes_sorted_len.get_mut() = 0;
         self.retired_boxes.get_mut().clear();
         *self.retired_boxes_sorted.get_mut() = true;
         self.cache_overflows.clear();

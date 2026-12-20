@@ -409,6 +409,60 @@ impl LayoutStyle {
         self.to_style() == other.to_style()
     }
 
+    /// Bit-exact equality for inline-only styles (`extra` is `None` on both sides).
+    ///
+    /// Returns `false` whenever either style carries cold storage (`extra.is_some()`), so callers
+    /// fail closed without inspecting `ColdStyle` or normalizing `±0.0` / `NaN`.
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(crate) fn bits_eq(&self, other: &Self) -> bool {
+        let Self {
+            size_vals,
+            f16_vals,
+            gap_w_f16,
+            gap_h_f16,
+            flex_grow_f16,
+            flex_shrink_f16,
+            len_tags,
+            box_flags,
+            mode_flags,
+            align_items_u8,
+            align_self_u8,
+            justify_content_u8,
+            align_content_u8,
+            extra,
+        } = self;
+        let Self {
+            size_vals: o_size_vals,
+            f16_vals: o_f16_vals,
+            gap_w_f16: o_gap_w_f16,
+            gap_h_f16: o_gap_h_f16,
+            flex_grow_f16: o_flex_grow_f16,
+            flex_shrink_f16: o_flex_shrink_f16,
+            len_tags: o_len_tags,
+            box_flags: o_box_flags,
+            mode_flags: o_mode_flags,
+            align_items_u8: o_align_items_u8,
+            align_self_u8: o_align_self_u8,
+            justify_content_u8: o_justify_content_u8,
+            align_content_u8: o_align_content_u8,
+            extra: o_extra,
+        } = other;
+        extra.is_none()
+            && o_extra.is_none()
+            && size_vals == o_size_vals
+            && f16_vals == o_f16_vals
+            && gap_w_f16 == o_gap_w_f16
+            && gap_h_f16 == o_gap_h_f16
+            && flex_grow_f16 == o_flex_grow_f16
+            && flex_shrink_f16 == o_flex_shrink_f16
+            && len_tags == o_len_tags
+            && box_flags == o_box_flags
+            && mode_flags == o_mode_flags
+            && align_items_u8 == o_align_items_u8
+            && align_self_u8 == o_align_self_u8
+            && justify_content_u8 == o_justify_content_u8
+            && align_content_u8 == o_align_content_u8
+    }
 }
 
 impl From<Style> for LayoutStyle {
@@ -445,5 +499,76 @@ impl PartialEq<Style> for LayoutStyle {
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn eq(&self, other: &Style) -> bool {
         self.eq_style(other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LayoutStyle;
+    use crate::length::length;
+    use crate::types::{AlignSelf, Display, FlexDirection, Overflow};
+
+    #[test]
+    fn bits_eq_checks_raw_inline_bits_and_rejects_cold_extra() {
+        let mut base = LayoutStyle::rune_base(FlexDirection::Row);
+        base.set_height(length(34.0));
+        base.set_pad_left(12.0);
+        base.set_gap(10.0, 0.0);
+        assert!(base.extra.is_none());
+        assert!(base.bits_eq(&base.clone()));
+
+        // `-0.0` vs `+0.0` differ in raw bits for both `size_vals` (`f32`) and `f16_vals`.
+        let mut pos_zero = base.clone();
+        pos_zero.set_width(length(0.0));
+        let mut neg_zero = base.clone();
+        neg_zero.set_width(length(-0.0));
+        assert!(pos_zero.extra.is_none() && neg_zero.extra.is_none());
+        assert!(!pos_zero.bits_eq(&neg_zero));
+        assert!(neg_zero.bits_eq(&neg_zero.clone()));
+
+        let mut pos_zero_min = base.clone();
+        pos_zero_min.set_min_width(length(0.0));
+        let mut neg_zero_min = base.clone();
+        neg_zero_min.set_min_width(length(-0.0));
+        assert!(!pos_zero_min.bits_eq(&neg_zero_min));
+
+        // Differing `f16` fields (`f16_vals`, `gap_w_f16`, `flex_grow_f16`, `flex_shrink_f16`).
+        let mut diff_pad = base.clone();
+        diff_pad.set_pad_left(8.0);
+        assert!(!base.bits_eq(&diff_pad));
+
+        let mut diff_gap = base.clone();
+        diff_gap.set_gap(12.0, 0.0);
+        assert!(!base.bits_eq(&diff_gap));
+
+        let mut diff_grow = base.clone();
+        diff_grow.set_flex_grow(1.0);
+        assert!(!base.bits_eq(&diff_grow));
+
+        let mut diff_shrink = base.clone();
+        diff_shrink.set_flex_shrink(1.0);
+        assert!(!base.bits_eq(&diff_shrink));
+
+        // Differing `u8` fields (`box_flags`, `mode_flags`, `align_self_u8`).
+        let mut diff_overflow = base.clone();
+        diff_overflow.set_overflow(Overflow::Hidden, Overflow::Visible);
+        assert!(!base.bits_eq(&diff_overflow));
+
+        let mut diff_display = base.clone();
+        diff_display.set_display(Display::None);
+        assert!(!base.bits_eq(&diff_display));
+
+        let mut diff_align = base.clone();
+        diff_align.set_align_self(Some(AlignSelf::CENTER));
+        assert!(!base.bits_eq(&diff_align));
+
+        // Any style with cold `extra` returns `false` (even against itself or a cloned `Rc`).
+        let mut cold = base.clone();
+        cold.set_margin_left(4.0);
+        assert!(cold.extra.is_some());
+        assert!(!cold.bits_eq(&cold));
+        assert!(!cold.bits_eq(&cold.clone()));
+        assert!(!cold.bits_eq(&base));
+        assert!(!base.bits_eq(&cold));
     }
 }
