@@ -1,0 +1,613 @@
+//! Unit and 0-ULP differential parity tests for per-[`super::Shaper`] ASCII face-coverage caching,
+//! `same_font_query_as` sub-run splitting in `shape_segment`, and contextual `!whole_text` ASCII
+//! shaping.
+
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use crate::engine::shaped::RUN_FLAG_HAS_MULTI_SPAN;
+use crate::engine::{
+    AnalysisMode, BaseDirection, EngineScratch, FamilyStack, Feature, LineBreakConfig,
+    ShapedParagraph, SpanInput, Variation,
+};
+use crate::fonts::blob::FontBlob;
+use crate::fonts::collection::{FamilyId, FontCollection};
+use crate::fonts::locale::{Attributes, FontStyle, FontWeight, FontWidth, GenericFamily, Script};
+
+use super::super::ascii_table::{scan_plain_ascii, scan_plain_ascii_or_ui_punct};
+use super::AsciiFontHint;
+use super::cluster_map::GraphemeCluster;
+use super::face_select::{ASCII_COV_CACHE_SLOTS, FaceBucketCache, select_face_for_cluster_cached};
+
+const INTER_REG: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/Inter-Regular.ttf");
+const INTER_SEMI: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/Inter-SemiBold.ttf");
+const IBM_MONO: &[u8] =
+    include_bytes!("../../../../rune-text-fonts/assets/IBMPlexMono-Regular.ttf");
+const INTER_VAR: &[u8] =
+    include_bytes!("../../../../../themes/opencode/assets/fonts/InterVariable.ttf");
+
+fn assert_shaped_0ulp(expected: &ShapedParagraph, actual: &ShapedParagraph, label: &str) {
+    assert_eq!(expected.runs.len(), actual.runs.len(), "{label}: run count");
+    for (i, (er, ar)) in expected.runs.iter().zip(actual.runs.iter()).enumerate() {
+        assert_eq!(er.byte_start, ar.byte_start, "{label}: run {i} byte_start");
+        assert_eq!(er.byte_end, ar.byte_end, "{label}: run {i} byte_end");
+        assert_eq!(
+            er.cluster_start, ar.cluster_start,
+            "{label}: run {i} cluster_start"
+        );
+        assert_eq!(
+            er.cluster_end, ar.cluster_end,
+            "{label}: run {i} cluster_end"
+        );
+        assert_eq!(
+            er.glyph_start, ar.glyph_start,
+            "{label}: run {i} glyph_start"
+        );
+        assert_eq!(er.glyph_end, ar.glyph_end, "{label}: run {i} glyph_end");
+        assert_eq!(er.span_id, ar.span_id, "{label}: run {i} span_id");
+        assert_eq!(
+            er.font_size.to_bits(),
+            ar.font_size.to_bits(),
+            "{label}: run {i} font_size"
+        );
+        assert_eq!(
+            er.advance.to_bits(),
+            ar.advance.to_bits(),
+            "{label}: run {i} advance"
+        );
+        assert_eq!(er.bidi_level, ar.bidi_level, "{label}: run {i} bidi_level");
+        assert_eq!(er.flags, ar.flags, "{label}: run {i} flags");
+        let ef = &expected.faces[er.face_id as usize];
+        let af = &actual.faces[ar.face_id as usize];
+        assert_eq!(ef.blob.id(), af.blob.id(), "{label}: run {i} face blob_id");
+        assert_eq!(ef.index, af.index, "{label}: run {i} face index");
+        assert_eq!(
+            ef.synthesis, af.synthesis,
+            "{label}: run {i} face synthesis"
+        );
+    }
+    assert_eq!(
+        expected.clusters.len(),
+        actual.clusters.len(),
+        "{label}: cluster count"
+    );
+    for (i, (ec, ac)) in expected
+        .clusters
+        .iter()
+        .zip(actual.clusters.iter())
+        .enumerate()
+    {
+        assert_eq!(
+            ec.byte_start, ac.byte_start,
+            "{label}: cluster {i} byte_start"
+        );
+        assert_eq!(ec.byte_len, ac.byte_len, "{label}: cluster {i} byte_len");
+        assert_eq!(
+            ec.advance.to_bits(),
+            ac.advance.to_bits(),
+            "{label}: cluster {i} advance"
+        );
+        assert_eq!(
+            ec.glyph_data, ac.glyph_data,
+            "{label}: cluster {i} glyph_data"
+        );
+        assert_eq!(ec.flags, ac.flags, "{label}: cluster {i} flags");
+    }
+    assert_eq!(
+        expected.glyphs.len(),
+        actual.glyphs.len(),
+        "{label}: glyph count"
+    );
+    for (i, (eg, ag)) in expected.glyphs.iter().zip(actual.glyphs.iter()).enumerate() {
+        assert_eq!(eg.id, ag.id, "{label}: glyph {i} id");
+        assert_eq!(eg.x.to_bits(), ag.x.to_bits(), "{label}: glyph {i} x");
+        assert_eq!(eg.y.to_bits(), ag.y.to_bits(), "{label}: glyph {i} y");
+        assert_eq!(
+            eg.advance.to_bits(),
+            ag.advance.to_bits(),
+            "{label}: glyph {i} advance"
+        );
+    }
+    assert_eq!(
+        expected.run_style_indices, actual.run_style_indices,
+        "{label}: run_style_indices"
+    );
+    assert_eq!(
+        expected.cluster_style_indices(),
+        actual.cluster_style_indices(),
+        "{label}: cluster_style_indices",
+    );
+    assert_eq!(
+        expected.normalized_coords, actual.normalized_coords,
+        "{label}: normalized_coords"
+    );
+}
+
+fn shape_with(
+    eng: &mut EngineScratch,
+    col: &FontCollection,
+    text: &str,
+    base: &SpanInput<'_>,
+    overrides: &[SpanInput<'_>],
+    dir: BaseDirection,
+) -> Arc<ShapedParagraph> {
+    eng.shape_paragraph(
+        text,
+        base,
+        overrides,
+        &[],
+        &[],
+        dir,
+        AnalysisMode::default(),
+        LineBreakConfig::default(),
+        true,
+        col,
+    )
+}
+
+fn check_parity(
+    ref_eng: &mut EngineScratch,
+    fast_eng: &mut EngineScratch,
+    col: &FontCollection,
+    text: &str,
+    base: &SpanInput<'_>,
+    overrides: &[SpanInput<'_>],
+    dir: BaseDirection,
+    label: &str,
+) -> (u64, Arc<ShapedParagraph>) {
+    let expected = shape_with(ref_eng, col, text, base, overrides, dir);
+    let hits_before = fast_eng.shaper.ascii_hits;
+    let actual = shape_with(fast_eng, col, text, base, overrides, dir);
+    assert_shaped_0ulp(&expected, &actual, label);
+    (fast_eng.shaper.ascii_hits - hits_before, actual)
+}
+
+fn warm_span(eng: &mut EngineScratch, col: &FontCollection, span: &SpanInput<'_>) {
+    let long = "amber lantern orchard quiet harbor copper meadow signal drift pebble willow breeze";
+    let _ = shape_with(eng, col, long, span, &[], BaseDirection::Ltr);
+}
+
+#[test]
+fn ascii_coverage_cache_persists_across_shapes_evicts_and_invalidates_on_epoch_and_clear() {
+    let mut col = FontCollection::new();
+    let reg = col.register_fonts(FontBlob::from_static(INTER_REG), None);
+    let inter = reg[0].0;
+    let inter_face = reg[0].1[0].clone();
+    col.set_generic_families(GenericFamily::SansSerif, [inter]);
+
+    let base = SpanInput::plain(FamilyStack::from_slice(&[inter]), 14.0);
+    let mut eng = EngineScratch::new();
+    assert_eq!(eng.shaper.face_buckets.ascii_cov_misses(), 0);
+
+    let _ = shape_with(
+        &mut eng,
+        &col,
+        "first paragraph hello",
+        &base,
+        &[],
+        BaseDirection::Ltr,
+    );
+    let misses_after_first = eng.shaper.face_buckets.ascii_cov_misses();
+    assert_eq!(misses_after_first, 1);
+
+    // Subsequent paragraphs must hit the cross-shape ASCII coverage cache without probing cmap.
+    let _ = shape_with(
+        &mut eng,
+        &col,
+        "second paragraph world",
+        &base,
+        &[],
+        BaseDirection::Ltr,
+    );
+    let _ = shape_with(
+        &mut eng,
+        &col,
+        "third 0123456789 !@#$%",
+        &base,
+        &[],
+        BaseDirection::Ltr,
+    );
+    assert_eq!(
+        eng.shaper.face_buckets.ascii_cov_misses(),
+        misses_after_first
+    );
+
+    // Matching ascii_font_hint bypasses coverage lookup even on a fresh epoch.
+    eng.shaper.clear_caches();
+    assert_eq!(eng.shaper.face_buckets.ascii_cov_len(), 0);
+    assert_eq!(eng.shaper.retained_bytes(), 0);
+    let misses_cleared = eng.shaper.face_buckets.ascii_cov_misses();
+    eng.shaper.ascii_font_hint = Some(AsciiFontHint {
+        blob_id: inter_face.blob().id(),
+        index: inter_face.index(),
+    });
+    let _ = shape_with(
+        &mut eng,
+        &col,
+        "hinted ascii line",
+        &base,
+        &[],
+        BaseDirection::Ltr,
+    );
+    assert_eq!(eng.shaper.face_buckets.ascii_cov_misses(), misses_cleared);
+    eng.shaper.ascii_font_hint = None;
+
+    // Adding a face bumps collection.mutation_epoch() and invalidates cached coverage entries.
+    let _ = shape_with(
+        &mut eng,
+        &col,
+        "populate before add",
+        &base,
+        &[],
+        BaseDirection::Ltr,
+    );
+    let misses_before_add = eng.shaper.face_buckets.ascii_cov_misses();
+    assert_eq!(misses_before_add, misses_cleared + 1);
+    col.register_fonts(FontBlob::from_static(INTER_SEMI), None);
+    let _ = shape_with(
+        &mut eng,
+        &col,
+        "after epoch bump",
+        &base,
+        &[],
+        BaseDirection::Ltr,
+    );
+    assert_eq!(
+        eng.shaper.face_buckets.ascii_cov_misses(),
+        misses_before_add + 1
+    );
+
+    // Removing a face also bumps mutation_epoch() and invalidates cached coverage entries.
+    let misses_before_rm = eng.shaper.face_buckets.ascii_cov_misses();
+    assert!(col.unregister_font(
+        inter,
+        FontWidth::NORMAL,
+        FontStyle::Normal,
+        FontWeight::new(600.0)
+    ));
+    let _ = shape_with(
+        &mut eng,
+        &col,
+        "after unregister",
+        &base,
+        &[],
+        BaseDirection::Ltr,
+    );
+    assert_eq!(
+        eng.shaper.face_buckets.ascii_cov_misses(),
+        misses_before_rm + 1
+    );
+
+    // Per-cluster probe_face_coverage reuses the same cache across distinct printable ASCII chars.
+    let mut cache = FaceBucketCache::default();
+    let mut fam_buf = Vec::new();
+    let latn = Script::from_bytes(*b"Latn");
+    let mut cluster = GraphemeCluster::default();
+    for ch in ['A', 'z', '5', ':'] {
+        cluster.chars.clear();
+        cluster.chars.push((ch, false, true));
+        assert!(
+            select_face_for_cluster_cached(
+                &col,
+                0,
+                &[inter],
+                1,
+                Attributes::default(),
+                latn,
+                None,
+                &cluster,
+                &mut fam_buf,
+                &mut cache,
+            )
+            .is_some()
+        );
+    }
+    assert_eq!(cache.ascii_cov_misses(), 1);
+
+    // UI punctuation virtual bits are checked from the same cached entry.
+    let epoch = col.mutation_epoch();
+    let punct_mask = scan_plain_ascii_or_ui_punct("a\u{2014}b".as_bytes()).expect("ui punct");
+    assert!(cache.face_covers_ascii_or_punct(epoch, &inter_face, punct_mask, false));
+    assert!(cache.face_covers_ascii_or_punct(epoch, &inter_face, punct_mask, true));
+    assert_eq!(cache.ascii_cov_misses(), 1);
+
+    // Even if a reused raw blob ID were re-registered after unregistering, the epoch bump resets it.
+    let reused_id = 999_001_u64;
+    let reg_raw = col.register_fonts(
+        FontBlob::from_raw_parts(Arc::new(INTER_REG.to_vec()), reused_id),
+        None,
+    );
+    let raw_face = reg_raw[0].1[0].clone();
+    let e1 = col.mutation_epoch();
+    let ascii_mask = scan_plain_ascii(b"hello").expect("ascii");
+    assert!(cache.face_covers_ascii_or_punct(e1, &raw_face, ascii_mask, false));
+    let misses_e1 = cache.ascii_cov_misses();
+    assert!(cache.face_covers_ascii_or_punct(e1 + 1, &raw_face, ascii_mask, false));
+    assert_eq!(cache.ascii_cov_misses(), misses_e1 + 1);
+
+    // Cache stays strictly bounded at ASCII_COV_CACHE_SLOTS with LRU eviction.
+    let mut bounded = FaceBucketCache::default();
+    let mut faces = Vec::with_capacity(ASCII_COV_CACHE_SLOTS + 1);
+    for _ in 0..=ASCII_COV_CACHE_SLOTS {
+        let mut c = FontCollection::new();
+        let r = c.register_fonts(FontBlob::from_static(INTER_REG), None);
+        faces.push(r[0].1[0].clone());
+    }
+    for f in &faces {
+        assert!(bounded.face_covers_ascii_or_punct(1, f, 1_u128 << b'A', false));
+    }
+    assert_eq!(bounded.ascii_cov_len(), ASCII_COV_CACHE_SLOTS);
+    assert_eq!(bounded.ascii_cov_misses(), ASCII_COV_CACHE_SLOTS + 1);
+    assert!(bounded.face_covers_ascii_or_punct(1, faces.last().unwrap(), 1_u128 << b'A', false));
+    assert_eq!(bounded.ascii_cov_misses(), ASCII_COV_CACHE_SLOTS + 1);
+    assert!(bounded.face_covers_ascii_or_punct(1, &faces[0], 1_u128 << b'A', false));
+    assert_eq!(bounded.ascii_cov_misses(), ASCII_COV_CACHE_SLOTS + 2);
+}
+
+#[test]
+fn multi_span_markdown_and_context_parity_0ulp() {
+    let mut col = FontCollection::new();
+    for bytes in [INTER_REG, INTER_SEMI, IBM_MONO] {
+        col.register_fonts(FontBlob::from_static(bytes), None);
+    }
+    let inter: FamilyId = col.family_id("Inter").expect("Inter");
+    let mono: FamilyId = col.family_id("IBM Plex Mono").expect("IBM Plex Mono");
+    col.set_generic_families(GenericFamily::SansSerif, [inter]);
+    col.set_generic_families(GenericFamily::Monospace, [mono]);
+
+    let mut ref_eng = EngineScratch::new();
+    ref_eng.shaper.ascii_fast_path = false;
+    let mut fast_eng = EngineScratch::new();
+
+    let base = SpanInput::plain(FamilyStack::from_slice(&[inter]), 14.0);
+    let mut bold = base.clone();
+    bold.weight = FontWeight::new(600.0);
+    bold.span_id = 1;
+    let mut italic = base.clone();
+    italic.font_style = FontStyle::Italic;
+    italic.span_id = 2;
+    let mut code = base.clone();
+    code.families = FamilyStack::from_slice(&[mono]);
+    code.span_id = 3;
+
+    for s in [&base, &bold, &italic, &code] {
+        warm_span(&mut fast_eng, &col, s);
+    }
+
+    // Rich Markdown-like multi-span text: bold, italic (synthetic oblique), inline code, and ':'.
+    let md = "Item 1.a: bold and italic and code_fn plus ()*+-:<=>@[]{}~";
+    let b_rng = md.find("bold").unwrap()..md.find("bold").unwrap() + 4;
+    let i_rng = md.find("italic").unwrap()..md.find("italic").unwrap() + 6;
+    let c_rng = md.find("code_fn").unwrap()..md.find("code_fn").unwrap() + 7;
+    let mut ov_b = bold.clone();
+    ov_b.range = b_rng;
+    let mut ov_i = italic.clone();
+    ov_i.range = i_rng;
+    let mut ov_c = code.clone();
+    ov_c.range = c_rng;
+    let (hits, _) = check_parity(
+        &mut ref_eng,
+        &mut fast_eng,
+        &col,
+        md,
+        &base,
+        &[ov_b, ov_i, ov_c],
+        BaseDirection::Ltr,
+        "markdown mixed bold/italic/code",
+    );
+    assert!(
+        hits >= 4,
+        "expected safe multi-span ASCII runs to hit fast path, got {hits}"
+    );
+
+    // Safe `Item a: ` prefix split before `bold` must hit AsciiShapeTable via can_shape_in_context.
+    let mut ov_tail = bold.clone();
+    ov_tail.range = 8..12;
+    let (item_hits, _) = check_parity(
+        &mut ref_eng,
+        &mut fast_eng,
+        &col,
+        "Item a: bold",
+        &base,
+        &[ov_tail],
+        BaseDirection::Ltr,
+        "item prefix colon context",
+    );
+    assert_eq!(item_hits, 2);
+
+    // Color-only syntax-highlighted spans share same_font_query_as and MUST NOT split a run.
+    let color_text = "AV To Wa a->b ()*+-:<=>@[]{}~";
+    let color_overrides: Vec<SpanInput<'_>> = (0..color_text.len())
+        .map(|i| {
+            let mut s = base.clone();
+            s.range = i..i + 1;
+            s.span_id = (i + 10) as u32;
+            s
+        })
+        .collect();
+    let (_, color_para) = check_parity(
+        &mut ref_eng,
+        &mut fast_eng,
+        &col,
+        color_text,
+        &base,
+        &color_overrides,
+        BaseDirection::Ltr,
+        "color-only syntax spans stay merged",
+    );
+    assert_eq!(color_para.runs.len(), 1);
+    assert_ne!(color_para.runs[0].flags & RUN_FLAG_HAS_MULTI_SPAN, 0);
+
+    // Adjacent different weights resolving to the exact same static Inter-Regular instance merge.
+    let mut w410 = base.clone();
+    w410.weight = FontWeight::new(410.0);
+    w410.range = 2..4;
+    w410.span_id = 4;
+    let (_, merged_para) = check_parity(
+        &mut ref_eng,
+        &mut fast_eng,
+        &col,
+        "AVTo",
+        &base,
+        &[w410],
+        BaseDirection::Ltr,
+        "same resolved instance merges",
+    );
+    assert_eq!(merged_para.runs.len(), 1);
+    assert_ne!(merged_para.runs[0].flags & RUN_FLAG_HAS_MULTI_SPAN, 0);
+
+    // Boundary-sensitive punctuation pairs split across bold/regular boundaries.
+    for (text, split) in [
+        ("1:30", 1..2),
+        ("A-B", 1..2),
+        ("A- b", 1..4),
+        ("a->b", 1..2),
+        ("a-b", 1..2),
+        ("hello\r\nworld", 6..12),
+    ] {
+        let mut ov = bold.clone();
+        ov.range = split;
+        let _ = check_parity(
+            &mut ref_eng,
+            &mut fast_eng,
+            &col,
+            text,
+            &base,
+            &[ov],
+            BaseDirection::Ltr,
+            text,
+        );
+    }
+
+    // Combining mark at span boundary (e + U+0301) and multi-byte UTF-8 prefix before ASCII spans.
+    let comb = "e\u{0301} bold";
+    let mut ov_comb = bold.clone();
+    ov_comb.range = 0..1;
+    let _ = check_parity(
+        &mut ref_eng,
+        &mut fast_eng,
+        &col,
+        comb,
+        &base,
+        &[ov_comb],
+        BaseDirection::Ltr,
+        "combining mark at span boundary",
+    );
+
+    let prefixed = "h\u{00E9}llo \u{2014} foo bold bar";
+    let bs = prefixed.find("bold").unwrap();
+    let mut ov_pre = bold.clone();
+    ov_pre.range = bs..bs + 4;
+    let _ = check_parity(
+        &mut ref_eng,
+        &mut fast_eng,
+        &col,
+        prefixed,
+        &base,
+        &[ov_pre],
+        BaseDirection::Ltr,
+        "multibyte utf8 prefix before mixed ascii",
+    );
+
+    // Mixed RTL/LTR bidi under both LTR and RTL base directions.
+    let bidi = "hello \u{05E9}\u{05DC}\u{05D5}\u{05DD} bold world";
+    let b_pos = bidi.find("bold").unwrap();
+    let mut ov_bidi = bold.clone();
+    ov_bidi.range = b_pos..b_pos + 4;
+    for dir in [BaseDirection::Ltr, BaseDirection::Rtl] {
+        let _ = check_parity(
+            &mut ref_eng,
+            &mut fast_eng,
+            &col,
+            bidi,
+            &base,
+            std::slice::from_ref(&ov_bidi),
+            dir,
+            "mixed bidi bold",
+        );
+    }
+
+    // Spacing, size, and feature overrides alongside bold.
+    let feats = [Feature::new(*b"tnum", 1)];
+    let mut spaced = bold.clone();
+    spaced.range = 6..12;
+    spaced.letter_spacing = 0.75;
+    spaced.word_spacing = 2.0;
+    spaced.font_size = 16.0;
+    spaced.features = &feats;
+    let _ = check_parity(
+        &mut ref_eng,
+        &mut fast_eng,
+        &col,
+        "alpha 12 345 omega",
+        &base,
+        &[spaced],
+        BaseDirection::Ltr,
+        "spacing size features",
+    );
+
+    // InterVariable: 'x' between letters stays fast; '2x3' across span boundaries stays 0-ULP.
+    let mut vcol = FontCollection::new();
+    vcol.register_fonts(FontBlob::from_static(INTER_VAR), None);
+    let vinter = vcol.family_id("Inter").expect("InterVariable");
+    vcol.set_generic_families(GenericFamily::SansSerif, [vinter]);
+    let mut vref = EngineScratch::new();
+    vref.shaper.ascii_fast_path = false;
+    let mut vfast = EngineScratch::new();
+    let vbase = SpanInput::plain(FamilyStack::from_slice(&[vinter]), 14.0);
+    let vars = [Variation::new(*b"wght", 650.0)];
+    let mut vbold = vbase.clone();
+    vbold.weight = FontWeight::new(650.0);
+    vbold.span_id = 1;
+    warm_span(&mut vfast, &vcol, &vbase);
+    warm_span(&mut vfast, &vcol, &vbold);
+
+    let mut ov_vx = vbold.clone();
+    ov_vx.range = 8..12;
+    let (vhits, _) = check_parity(
+        &mut vref,
+        &mut vfast,
+        &vcol,
+        "alpha x bold text",
+        &vbase,
+        &[ov_vx],
+        BaseDirection::Ltr,
+        "InterVariable safe x in multi-span",
+    );
+    assert_eq!(vhits, 3);
+
+    for (text, split) in [
+        ("2x3", 1..2),
+        ("2x3", 0..1),
+        ("2x3", 2..3),
+        ("2x3 + 4x5", 1..2),
+    ] {
+        let mut ov = vbold.clone();
+        ov.range = split;
+        let _ = check_parity(
+            &mut vref,
+            &mut vfast,
+            &vcol,
+            text,
+            &vbase,
+            &[ov],
+            BaseDirection::Ltr,
+            "InterVariable 2x3 boundary",
+        );
+    }
+
+    let mut vvar = vbase.clone();
+    vvar.range = 1..2;
+    vvar.variations = &vars;
+    let _ = check_parity(
+        &mut vref,
+        &mut vfast,
+        &vcol,
+        "2x3",
+        &vbase,
+        &[vvar],
+        BaseDirection::Ltr,
+        "InterVariable variation override on 2x3",
+    );
+}

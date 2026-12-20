@@ -2,7 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use super::context::normalize_byte;
+use std::ops::Range;
+
+use super::context::{normalize_byte, pair_triggers_fallback};
 use super::{ASCII_END, ASCII_START, AsciiShapeTable, has_byte};
 
 pub(crate) const INLINE_DIRTY_SPANS: usize = 8;
@@ -57,13 +59,57 @@ impl AsciiShapeTable {
         if !text_is_plain_ascii { allowed &= !self.non_ascii_context_unsafe_mask; }
         if !whole_text { allowed &= !self.edge_context_unsafe_mask; }
         if (used_mask & !allowed) != 0 { return None; }
-        if (used_mask & self.fallback_first_mask) == 0 || (used_mask & self.fallback_second_mask) == 0 {
+        self.plan_segments_inner(bytes, 0..n, used_mask)
+    }
+
+    /// Like [`Self::plan_segments`], inspecting up to [`rune_font::MAX_CONTEXT_CODEPOINTS`] bytes
+    /// of surrounding `full_bytes` context on each side of `run_range` so sub-runs touching
+    /// `edge_context_unsafe_mask` can still isolate sparse dirty triggers with clean slices.
+    pub fn plan_segments_in_context(
+        &self,
+        full_bytes: &[u8],
+        run_range: Range<usize>,
+        used_mask: u128,
+        text_is_plain_ascii: bool,
+    ) -> Option<SegmentPlan> {
+        let run_bytes = full_bytes.get(run_range.clone())?;
+        let whole_text = run_range.start == 0 && run_range.end == full_bytes.len();
+        if whole_text || (used_mask & self.edge_context_unsafe_mask) == 0 {
+            return self.plan_segments(run_bytes, used_mask, text_is_plain_ascii, whole_text);
+        }
+        let n = run_bytes.len();
+        if self.segment_pad == 0
+            || n < MIN_SINGLE_SEGMENT_CLEAN_BYTES + 2
+            || u32::try_from(n).is_err()
+        {
             return None;
         }
-        let check_pairs = (used_mask & self.pair_first_mask) != 0
-            && (used_mask & self.pair_second_mask) != 0;
+        let mut allowed = self.eligible_mask;
+        if !text_is_plain_ascii {
+            allowed &= !self.non_ascii_context_unsafe_mask;
+        }
+        if (used_mask & !allowed) != 0 {
+            return None;
+        }
+        let win = self.outer_context_window(full_bytes, run_range, used_mask)?;
+        self.plan_segments_inner(win.bytes, win.local_start..win.local_end, win.ctx_mask)
+    }
+
+    fn plan_segments_inner(
+        &self,
+        ctx_bytes: &[u8],
+        local: Range<usize>,
+        ctx_mask: u128,
+    ) -> Option<SegmentPlan> {
+        let (local_start, local_end) = (local.start, local.end);
+        let n = local_end - local_start;
+        if (ctx_mask & self.fallback_first_mask) == 0 || (ctx_mask & self.fallback_second_mask) == 0 {
+            return None;
+        }
+        let check_pairs = (ctx_mask & self.pair_first_mask) != 0
+            && (ctx_mask & self.pair_second_mask) != 0;
         let ctx_rules = self.context_rules.as_deref();
-        let (active_ctx, active_in0) = ctx_rules.map_or((0, 0), |ctx| ctx.active_for(used_mask));
+        let (active_ctx, active_in0) = ctx_rules.map_or((0, 0), |ctx| ctx.active_for(ctx_mask));
         if !check_pairs && active_ctx == 0 {
             return None;
         }
@@ -75,13 +121,14 @@ impl AsciiShapeTable {
         let (mut len, mut dirty_bytes, mut i) = (0_usize, 0_usize, 0_usize);
 
         while i < n {
-            let b0 = bytes[i];
+            let ci = local_start + i;
+            let b0 = ctx_bytes[ci];
             let mut match_len = if check_pairs
-                && i + 1 < n
-                && b0 >= ASCII_START
-                && b0 <= ASCII_END
-                && bytes[i + 1] < 128
-                && has_byte(self.fallback_next_mask[usize::from(b0 - ASCII_START)], bytes[i + 1])
+                && ((i == 0
+                    && local_start > 0
+                    && pair_triggers_fallback(self, ctx_bytes[local_start - 1], b0))
+                    || (ci + 1 < ctx_bytes.len()
+                        && pair_triggers_fallback(self, b0, ctx_bytes[ci + 1])))
             {
                 2
             } else {
@@ -92,7 +139,12 @@ impl AsciiShapeTable {
             {
                 let nb = normalize_byte(b0);
                 if nb >= ASCII_START && nb <= ASCII_END && has_byte(active_in0, nb) {
-                    match_len = match_len.max(ctx.max_match_input_len_at(bytes, i, active_ctx));
+                    match_len = match_len.max(ctx.max_match_input_len_in_bounds(
+                        ctx_bytes,
+                        ci,
+                        active_ctx,
+                        local_start..local_end,
+                    ));
                 }
             }
             if match_len > 0 {
