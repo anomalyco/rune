@@ -306,10 +306,10 @@ impl RuntimeCore {
     /// truncates the returned string on a character boundary.
     #[doc(hidden)] pub fn selected_text(&self, app: &dyn ViewDriver) -> Option<String> {
         if self.is_host_selection() {
-            return self.collect_host_selection(app, None).map(|s| s.text);
+            return self.collect_host_selection_text(app);
         }
         if self.selection_spans_unmounted() {
-            return self.collect_virtual_selection(app, None).map(|s| s.text);
+            return self.collect_virtual_text(app);
         }
         let out = self.joined(&self.selection_ranges());
         (!out.is_empty()).then_some(out)

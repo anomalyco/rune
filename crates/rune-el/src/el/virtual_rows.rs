@@ -235,6 +235,8 @@ impl EagerSetItems {
     }
 }
 
+type RowPlainTextFn = dyn for<'a> Fn(crate::states::StatesRef<'a>, usize) -> Option<&'a str>;
+
 static NEXT_ROW_SOURCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// The rows of an index-built list, built at layout time from the window's state.
@@ -246,9 +248,14 @@ static NEXT_ROW_SOURCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
     pub provided: Option<Rc<crate::runtime::ScopeNode>>,
     tracked: bool,
     #[doc(hidden)] pub evicted: Option<(u64, u64)>,
+    #[doc(hidden)] pub plain_text: Option<Rc<RowPlainTextFn>>,
 }
 
 fn key_fn<F: for<'a> Fn(crate::states::StatesRef<'a>, usize) -> Cow<'a, str>>(f: F) -> F {
+    f
+}
+
+pub(super) fn plain_text_fn<F: for<'a> Fn(crate::states::StatesRef<'a>, usize) -> Option<&'a str>>(f: F) -> F {
     f
 }
 
@@ -279,6 +286,16 @@ impl RowSource {
 
     #[doc(hidden)] pub fn build_row_unrecorded(&self, state: crate::states::StatesRef<'_>, index: usize) -> El {
         crate::runtime::with_provided(self.provided.as_ref(), || self.ops.build_row(state, index))
+    }
+
+    #[doc(hidden)] pub fn plain_row_text_unrecorded<'a>(
+        &self,
+        state: crate::states::StatesRef<'a>,
+        index: usize,
+    ) -> Option<&'a str> {
+        self.plain_text.as_ref().and_then(|f| {
+            crate::runtime::with_provided(self.provided.as_ref(), || f(state, index))
+        })
     }
 
     #[doc(hidden)] pub fn retain_rows(&self, live: impl FnMut(usize) -> bool) {
@@ -402,6 +419,7 @@ impl RowSource {
             provided: crate::runtime::capture_provided(),
             tracked: crate::tracked::is_recording(),
             evicted: None,
+            plain_text: None,
         }
     }
 }
