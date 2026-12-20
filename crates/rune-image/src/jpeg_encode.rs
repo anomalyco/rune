@@ -116,7 +116,7 @@ mod encoder {
     ];
 
     /// Zigzag scan order mapping scan position `0..64` to natural row-major `row * 8 + col`.
-    const ZIGZAG: [usize; 64] = [
+    static ZIGZAG: [usize; 64] = [
          0,  1,  8, 16,  9,  2,  3, 10,
         17, 24, 32, 25, 18, 11,  4,  5,
         12, 19, 26, 33, 40, 48, 41, 34,
@@ -137,7 +137,7 @@ mod encoder {
 
     /// ITU-T T.81 Annex K Table K.5: AC luminance Huffman bit counts and values.
     const AC_LUMA_BITS: [u8; 16] = [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d];
-    const AC_LUMA_VALS: [u8; 162] = [
+    static AC_LUMA_VALS: [u8; 162] = [
         0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12,
         0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
         0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08,
@@ -163,7 +163,7 @@ mod encoder {
 
     /// ITU-T T.81 Annex K Table K.6: AC chrominance Huffman bit counts and values.
     const AC_CHROMA_BITS: [u8; 16] = [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77];
-    const AC_CHROMA_VALS: [u8; 162] = [
+    static AC_CHROMA_VALS: [u8; 162] = [
         0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21,
         0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
         0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91,
@@ -210,8 +210,8 @@ mod encoder {
 
     const DC_LUMA_TABLE: [(u16, u8); 12] = build_huff_table(&DC_LUMA_BITS, &DC_LUMA_VALS);
     const DC_CHROMA_TABLE: [(u16, u8); 12] = build_huff_table(&DC_CHROMA_BITS, &DC_CHROMA_VALS);
-    const AC_LUMA_TABLE: [(u16, u8); 256] = build_huff_table(&AC_LUMA_BITS, &AC_LUMA_VALS);
-    const AC_CHROMA_TABLE: [(u16, u8); 256] = build_huff_table(&AC_CHROMA_BITS, &AC_CHROMA_VALS);
+    static AC_LUMA_TABLE: [(u16, u8); 256] = build_huff_table(&AC_LUMA_BITS, &AC_LUMA_VALS);
+    static AC_CHROMA_TABLE: [(u16, u8); 256] = build_huff_table(&AC_CHROMA_BITS, &AC_CHROMA_VALS);
 
     // Orthonormal 1D DCT-II basis constants: C0 = 1 / (2 * sqrt(2)), Ck = 0.5 * cos(k * pi / 16).
     const C0: f32 = 0.353_553_38;

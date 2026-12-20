@@ -3,7 +3,7 @@
 //! DC-only fast path, `+128` level shift, and clamping to `0..=255`.
 
 /// Zigzag scan order mapping scan position `0..64` to natural row-major `row * 8 + col`.
-pub(crate) const ZIGZAG: [usize; 64] = [
+pub(crate) static ZIGZAG: [usize; 64] = [
      0,  1,  8, 16,  9,  2,  3, 10,
     17, 24, 32, 25, 18, 11,  4,  5,
     12, 19, 26, 33, 40, 48, 41, 34,

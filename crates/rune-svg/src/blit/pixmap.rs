@@ -510,7 +510,7 @@ fn hard_light(cb: f32, cs: f32) -> f32 {
 
 /// Q16 ceiling reciprocals `ceil(255 * 2^16 / a)` matching exact rational `round(c * 255 / a)`
 /// across all `65,024` `(c, a)` pairs (`c in 0..=255`, `a in 1..=254`).
-const UNPREMUL_RECIP_Q16: [u32; 256] = {
+static UNPREMUL_RECIP_Q16: [u32; 256] = {
     let mut t = [0u32; 256];
     let mut a = 1usize;
     while a < 256 {

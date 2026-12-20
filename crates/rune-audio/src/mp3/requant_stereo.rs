@@ -17,7 +17,7 @@ const CBRT_BIAS: u64 = 0x2AA0_0000_0000_0000;
 const POW2_QUARTER_FRAC: [f64; 4] = [1.0, 1.189207115002721, SQRT_2, 1.681792830507429];
 
 /// ISO/IEC 11172-3 Table B.4 `(slen1, slen2)` scalefactor bit widths for MPEG-1.
-const SLEN_MPEG1: [(u32, u32); 16] = [
+static SLEN_MPEG1: [(u32, u32); 16] = [
     (0, 0),
     (0, 1),
     (0, 2),
@@ -37,7 +37,7 @@ const SLEN_MPEG1: [(u32, u32); 16] = [
 ];
 
 /// ISO/IEC 13818-3 `nr_of_sfb_block` counts indexed by `[partition][block_kind]`.
-const NSFB_MPEG2: [[[usize; 4]; 3]; 6] = [
+static NSFB_MPEG2: [[[usize; 4]; 3]; 6] = [
     [[7, 7, 7, 0], [12, 12, 12, 0], [6, 15, 12, 0]],
     [[6, 6, 6, 3], [12, 9, 9, 6], [6, 12, 9, 6]],
     [[8, 8, 5, 0], [15, 12, 9, 0], [6, 18, 9, 0]],
@@ -52,7 +52,7 @@ const PRETAB: [u8; 22] = [
 ];
 
 /// Long-block scalefactor band boundaries indexed by `sample_rate_idx` (0..9).
-pub(super) const SFB_LONG: [[usize; 23]; 9] = [
+pub(super) static SFB_LONG: [[usize; 23]; 9] = [
     [
         0, 4, 8, 12, 16, 20, 24, 30, 36, 44, 52, 62, 74, 90, 110, 134, 162, 196, 238, 288, 342,
         418, 576,
@@ -92,7 +92,7 @@ pub(super) const SFB_LONG: [[usize; 23]; 9] = [
 ];
 
 /// Per-window short scalefactor band widths (13 bands × 3 interleaved windows = 39 entries).
-const SFB_SHORT_WIDTHS: [[usize; 13]; 9] = [
+static SFB_SHORT_WIDTHS: [[usize; 13]; 9] = [
     [4, 4, 4, 4, 6, 8, 10, 12, 14, 18, 22, 30, 56],
     [4, 4, 4, 4, 6, 6, 10, 12, 14, 16, 20, 26, 66],
     [4, 4, 4, 4, 6, 8, 12, 16, 20, 26, 34, 42, 12],

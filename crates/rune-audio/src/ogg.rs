@@ -22,7 +22,7 @@ const FLAG_EOS: u8 = 0x04;
 const FLAG_VALID_MASK: u8 = FLAG_CONTINUED | FLAG_BOS | FLAG_EOS;
 const MAX_OGG_STREAMS: usize = 64;
 
-const CRC32_TABLE: [u32; 256] = make_crc32_table();
+static CRC32_TABLE: [u32; 256] = make_crc32_table();
 
 const fn make_crc32_table() -> [u32; 256] {
     let mut table = [0u32; 256];

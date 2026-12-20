@@ -20,7 +20,7 @@ const MAX_TREE_DEPTH: usize = 24;
 const RESERVOIR_CAP: usize = 2048;
 
 /// Number of unsigned escape (`linbits`) bits appended when a decoded `big_values` sample is 15.
-const LINBITS: [u32; 32] = [
+static LINBITS: [u32; 32] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 6, 8, 10, 13, 4, 5, 6, 7, 8, 9, 11,
     13,
 ];
@@ -321,28 +321,28 @@ const T6: [u16; 31] = build_tree(
     &[128, 219, 156, 107],
     &[51, 3, 35, 50, 48, 19, 49, 34, 2, 18, 33, 32, 1, 17, 16, 0],
 );
-const T7: [u16; 71] = build_tree(
+static T7: [u16; 71] = build_tree(
     &[0, 108, 115, 90, 227, 134, 109, 78, 119],
     &[
         85, 69, 84, 83, 53, 68, 37, 82, 21, 81, 5, 52, 80, 67, 51, 36, 66, 20, 65, 64, 4, 35, 50,
         3, 19, 49, 48, 34, 18, 33, 2, 32, 17, 1, 16, 0,
     ],
 );
-const T8: [u16; 71] = build_tree(
+static T8: [u16; 71] = build_tree(
     &[0, 120, 206, 105, 142, 179, 97, 183, 115],
     &[
         85, 84, 69, 83, 53, 68, 37, 82, 5, 21, 81, 52, 67, 80, 51, 36, 66, 20, 65, 4, 64, 35, 50,
         19, 49, 3, 48, 34, 2, 32, 18, 33, 17, 1, 16, 0,
     ],
 );
-const T9: [u16; 71] = build_tree(
+static T9: [u16; 71] = build_tree(
     &[0, 174, 217, 172, 177, 141, 107, 220, 108],
     &[
         85, 69, 53, 83, 84, 5, 68, 37, 82, 21, 81, 52, 67, 80, 4, 36, 66, 51, 64, 20, 65, 35, 50,
         19, 49, 3, 48, 34, 2, 18, 33, 32, 17, 1, 16, 0,
     ],
 );
-const T10: [u16; 127] = build_tree(
+static T10: [u16; 127] = build_tree(
     &[
         0, 216, 156, 141, 185, 225, 154, 142, 198, 53, 107, 176, 205, 102, 99, 119,
     ],
@@ -352,7 +352,7 @@ const T10: [u16; 127] = build_tree(
         66, 51, 4, 20, 65, 64, 35, 50, 3, 19, 49, 48, 34, 18, 33, 2, 32, 17, 1, 16, 0,
     ],
 );
-const T11: [u16; 127] = build_tree(
+static T11: [u16; 127] = build_tree(
     &[
         0, 108, 214, 184, 97, 215, 52, 107, 240, 156, 166, 13, 182, 141, 167, 115,
     ],
@@ -362,7 +362,7 @@ const T11: [u16; 127] = build_tree(
         36, 66, 20, 65, 4, 64, 35, 50, 19, 49, 3, 48, 34, 33, 18, 2, 32, 17, 1, 16, 0,
     ],
 );
-const T12: [u16; 127] = build_tree(
+static T12: [u16; 127] = build_tree(
     &[
         0, 220, 108, 230, 216, 180, 97, 109, 154, 13, 27, 55, 27, 188, 13, 111,
     ],
@@ -372,7 +372,7 @@ const T12: [u16; 127] = build_tree(
         36, 66, 20, 51, 65, 35, 50, 64, 3, 48, 19, 49, 34, 18, 33, 2, 32, 0, 17, 1, 16,
     ],
 );
-const T13: [u16; 511] = build_tree(
+static T13: [u16; 511] = build_tree(
     &[
         0, 0, 248, 102, 99, 109, 184, 217, 176, 166, 211, 28, 54, 27, 115, 13, 115, 156, 195, 181,
         161, 217, 180, 97, 179, 177, 13, 220, 52, 135, 103, 195, 54, 115, 208, 26, 215, 104, 77,
@@ -395,7 +395,7 @@ const T13: [u16; 511] = build_tree(
         67, 80, 36, 66, 51, 20, 65, 4, 64, 35, 50, 19, 49, 3, 48, 34, 18, 33, 2, 32, 17, 1, 16, 0,
     ],
 );
-const T15: [u16; 511] = build_tree(
+static T15: [u16; 511] = build_tree(
     &[
         0, 96, 107, 108, 141, 205, 134, 205, 198, 102, 13, 179, 217, 152, 179, 193, 154, 141, 205,
         134, 205, 198, 166, 13, 108, 141, 109, 184, 105, 195, 166, 141, 181, 6, 54, 27, 103, 163,
@@ -418,7 +418,7 @@ const T15: [u16; 511] = build_tree(
         52, 67, 36, 66, 51, 65, 20, 4, 35, 50, 64, 3, 19, 49, 48, 34, 18, 33, 2, 32, 17, 1, 16, 0,
     ],
 );
-const T16: [u16; 511] = build_tree(
+static T16: [u16; 511] = build_tree(
     &[
         0, 216, 108, 154, 99, 135, 155, 2, 93, 107, 230, 104, 142, 15, 23, 52, 27, 219, 176, 53,
         107, 112, 77, 199, 102, 3, 54, 199, 230, 112, 173, 97, 211, 177, 53, 216, 28, 55, 154, 141,
@@ -441,7 +441,7 @@ const T16: [u16; 511] = build_tree(
         80, 36, 66, 51, 20, 65, 4, 64, 35, 50, 19, 49, 3, 48, 34, 18, 33, 2, 32, 17, 1, 16, 0,
     ],
 );
-const T24: [u16; 511] = build_tree(
+static T24: [u16; 511] = build_tree(
     &[
         0, 155, 77, 27, 110, 54, 108, 26, 217, 216, 108, 216, 108, 108, 118, 0, 27, 143, 27, 109,
         230, 176, 217, 216, 108, 176, 217, 216, 108, 216, 204, 177, 217, 192, 198, 57, 205, 28,
@@ -503,23 +503,23 @@ const fn build_lut(tree: &[u16]) -> [u16; LUT_SIZE] {
     lut
 }
 
-const T1_LUT: [u16; LUT_SIZE] = build_lut(&T1);
-const T2_LUT: [u16; LUT_SIZE] = build_lut(&T2);
-const T3_LUT: [u16; LUT_SIZE] = build_lut(&T3);
-const T5_LUT: [u16; LUT_SIZE] = build_lut(&T5);
-const T6_LUT: [u16; LUT_SIZE] = build_lut(&T6);
-const T7_LUT: [u16; LUT_SIZE] = build_lut(&T7);
-const T8_LUT: [u16; LUT_SIZE] = build_lut(&T8);
-const T9_LUT: [u16; LUT_SIZE] = build_lut(&T9);
-const T10_LUT: [u16; LUT_SIZE] = build_lut(&T10);
-const T11_LUT: [u16; LUT_SIZE] = build_lut(&T11);
-const T12_LUT: [u16; LUT_SIZE] = build_lut(&T12);
-const T13_LUT: [u16; LUT_SIZE] = build_lut(&T13);
-const T15_LUT: [u16; LUT_SIZE] = build_lut(&T15);
-const T16_LUT: [u16; LUT_SIZE] = build_lut(&T16);
-const T24_LUT: [u16; LUT_SIZE] = build_lut(&T24);
-const QUAD_A_LUT: [u16; LUT_SIZE] = build_lut(&QUAD_A);
-const QUAD_B_LUT: [u16; LUT_SIZE] = build_lut(&QUAD_B);
+static T1_LUT: [u16; LUT_SIZE] = build_lut(&T1);
+static T2_LUT: [u16; LUT_SIZE] = build_lut(&T2);
+static T3_LUT: [u16; LUT_SIZE] = build_lut(&T3);
+static T5_LUT: [u16; LUT_SIZE] = build_lut(&T5);
+static T6_LUT: [u16; LUT_SIZE] = build_lut(&T6);
+static T7_LUT: [u16; LUT_SIZE] = build_lut(&T7);
+static T8_LUT: [u16; LUT_SIZE] = build_lut(&T8);
+static T9_LUT: [u16; LUT_SIZE] = build_lut(&T9);
+static T10_LUT: [u16; LUT_SIZE] = build_lut(&T10);
+static T11_LUT: [u16; LUT_SIZE] = build_lut(&T11);
+static T12_LUT: [u16; LUT_SIZE] = build_lut(&T12);
+static T13_LUT: [u16; LUT_SIZE] = build_lut(&T13);
+static T15_LUT: [u16; LUT_SIZE] = build_lut(&T15);
+static T16_LUT: [u16; LUT_SIZE] = build_lut(&T16);
+static T24_LUT: [u16; LUT_SIZE] = build_lut(&T24);
+static QUAD_A_LUT: [u16; LUT_SIZE] = build_lut(&QUAD_A);
+static QUAD_B_LUT: [u16; LUT_SIZE] = build_lut(&QUAD_B);
 
 #[inline]
 fn big_values_tree(select: u8) -> Option<(&'static [u16], &'static [u16; LUT_SIZE])> {

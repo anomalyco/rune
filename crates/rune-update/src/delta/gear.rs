@@ -42,7 +42,7 @@ const fn make_gear_table() -> [u64; 256] {
     table
 }
 
-const GEAR: [u64; 256] = make_gear_table();
+static GEAR: [u64; 256] = make_gear_table();
 
 #[derive(Clone, Copy, Debug)]
 struct IdenticalSpan {
