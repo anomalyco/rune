@@ -173,23 +173,11 @@ pub(super) fn hunks(old: &Source, new: &Source, options: DiffOptions) -> Vec<Hun
         }
     }
     let merge_gap = context.saturating_mul(2);
-    let mut groups: Vec<Vec<(Range<u32>, Range<u32>)>> = Vec::new();
-    for c in changes {
-        match groups.last_mut() {
-            Some(g)
-                if g.last()
-                    .is_some_and(|last| c.0.start - last.0.end <= merge_gap) =>
-            {
-                g.push(c);
-            }
-            _ => groups.push(vec![c]),
-        }
-    }
     fn text_at(s: &Source, n: u32) -> &str {
         s.line(n + 1).unwrap_or("")
     }
-    groups
-        .into_iter()
+    changes
+        .chunk_by(|last, c| c.0.start - last.0.end <= merge_gap)
         .map(|g| {
             let (first, last) = (&g[0], &g[g.len() - 1]);
             let start = first.0.start.saturating_sub(context);
@@ -204,7 +192,7 @@ pub(super) fn hunks(old: &Source, new: &Source, options: DiffOptions) -> Vec<Hun
             let removed = |n: u32| Line::new(LineKind::Removed, Some(n + 1), None, text_at(old, n));
             let added = |n: u32| Line::new(LineKind::Added, None, Some(n + 1), text_at(new, n));
             let (mut i, mut j) = (os, ns);
-            for c in &g {
+            for c in g {
                 while i < c.0.start {
                     lines.push(context_line(i, j));
                     i += 1;
