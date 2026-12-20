@@ -11,7 +11,7 @@ mod events;
 mod handle_tests;
 
 pub(crate) use colors::ColorCache;
-pub(crate) use events::{Attach, Event, attach, run_press};
+pub(crate) use events::{Attach, Event, attach, run_event};
 #[cfg(test)]
 #[cfg(feature = "compiler")]
 pub(crate) use colors::{COLOR_CACHE_CAP, MAX_COLOR_KEY_BYTES};
@@ -86,6 +86,19 @@ pub(crate) fn unknown_prop(env: &Env, node: Option<&str>, name: &str) -> Result<
         Some(node) => format!("ui.{node}: unknown prop `{name}`"),
         None => format!("unknown prop `{name}`"),
     };
+    if env.strict_props {
+        return Err(message);
+    }
+    env.warn_once(format!("{message} (ignored)"));
+    Ok(())
+}
+
+/// Reports a standard handler prop left unconsumed by a [`host::HostNode`]: hard error when
+/// `strict_props` is enabled, one-time warning otherwise.
+#[cold]
+#[inline(never)]
+pub(crate) fn unconsumed_handler(env: &Env, node: &str, name: &str) -> Result<(), String> {
+    let message = format!("ui.{node}: unconsumed handler prop `{name}`");
     if env.strict_props {
         return Err(message);
     }
