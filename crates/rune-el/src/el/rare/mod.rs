@@ -347,6 +347,19 @@ impl Empty for ElCold {
             trim_el_cold_pool,
         );
     }
+
+    #[inline(never)]
+    fn drop_cold_rc(rc: Rc<Self>) {
+        if Rc::strong_count(&rc) == 1 && Rc::weak_count(&rc) == 0 {
+            Self::recycle_cold_rc(rc);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_mut_slow(rc: &mut Rc<Self>) -> &mut Self {
+        Rc::make_mut(rc)
+    }
 }
 
 impl Empty for ElRare {
@@ -388,6 +401,18 @@ impl Empty for ElRare {
         #[cfg(debug_assertions)]
         virtual_items_source: None,
     };
+
+    #[cold]
+    #[inline(never)]
+    fn drop_cold_rc(rc: Rc<Self>) {
+        drop(rc);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_mut_slow(rc: &mut Rc<Self>) -> &mut Self {
+        Rc::make_mut(rc)
+    }
 }
 
 /// Backing storage behind [`ElColdSlot`], unifying `Cold<ElCold>` and `Option<Rc<Built>>` into

@@ -335,6 +335,6 @@ fn animated_image_pause_tx_later_wins_and_sizes_preserved() {
     a.set_animated_images_paused(true);
     let mut b = Tx::default();
     b.set_animated_images_paused(false);
-    a.cold_mut().merge(*b.cold.unwrap());
+    a.cold_mut().merge(*b.cold.take().unwrap());
     assert_eq!(a.cold().unwrap().animated_images_paused, Some(false));
 }

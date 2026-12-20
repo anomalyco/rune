@@ -23,6 +23,25 @@ pub trait Empty: Clone + 'static {
     /// parking `rc`.
     #[inline]
     fn recycle_cold_rc(_rc: Rc<Self>) {}
+
+    /// Drops a populated `Rc<Self>` owned by [`Cold`], recycling it when `Self::RECYCLES` is
+    /// `true` and it is uniquely owned. Overridden with `#[inline(never)]` on large concrete cold
+    /// types so their `Rc` drop slow paths and field drop glue compile once in the defining crate.
+    #[inline]
+    fn drop_cold_rc(rc: Rc<Self>) {
+        if Self::RECYCLES && Rc::strong_count(&rc) == 1 && Rc::weak_count(&rc) == 0 {
+            Self::recycle_cold_rc(rc);
+        }
+    }
+
+    /// Clones or detaches a non-unique `Rc<Self>` (`strong_count != 1 || weak_count != 0`) via
+    /// [`Rc::make_mut`]. Overridden with `#[cold] #[inline(never)]` on large concrete cold types
+    /// so copy-on-write cloning compiles once in the defining crate instead of every caller CGU.
+    #[cold]
+    #[inline(never)]
+    fn make_mut_slow(rc: &mut Rc<Self>) -> &mut Self {
+        Rc::make_mut(rc)
+    }
 }
 
 #[derive(Clone)]
@@ -31,12 +50,8 @@ pub struct Cold<T: Empty>(Option<Rc<T>>);
 impl<T: Empty> Drop for Cold<T> {
     #[inline]
     fn drop(&mut self) {
-        if T::RECYCLES
-            && let Some(rc) = self.0.take()
-            && Rc::strong_count(&rc) == 1
-            && Rc::weak_count(&rc) == 0
-        {
-            T::recycle_cold_rc(rc);
+        if let Some(rc) = self.0.take() {
+            T::drop_cold_rc(rc);
         }
     }
 }
@@ -77,7 +92,11 @@ impl<T: Empty> Cold<T> {
 
     #[inline(always)]
     pub fn get_mut_if_some(&mut self) -> Option<&mut T> {
-        self.0.as_mut().map(Rc::make_mut)
+        let rc = self.0.as_mut()?;
+        if Rc::strong_count(rc) != 1 || Rc::weak_count(rc) != 0 {
+            return Some(T::make_mut_slow(rc));
+        }
+        Rc::get_mut(rc)
     }
 
     /// Returns a mutable reference to the inner value only when present and uniquely owned
@@ -129,7 +148,11 @@ impl<T: Empty> Deref for Cold<T> {
 
 impl<T: Empty> DerefMut for Cold<T> {
     fn deref_mut(&mut self) -> &mut T {
-        Rc::make_mut(self.0.get_or_insert_with(T::alloc_cold_rc))
+        let rc = self.0.get_or_insert_with(T::alloc_cold_rc);
+        if Rc::strong_count(rc) != 1 || Rc::weak_count(rc) != 0 {
+            return T::make_mut_slow(rc);
+        }
+        Rc::get_mut(rc).expect("unique Rc")
     }
 }
 
@@ -184,9 +207,18 @@ impl<T: Clone> Deref for SharedBox<T> {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn rc_make_mut_slow<T: Clone>(rc: &mut Rc<T>) -> &mut T {
+    Rc::make_mut(rc)
+}
+
 impl<T: Clone> DerefMut for SharedBox<T> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut T {
-        Rc::make_mut(&mut self.0)
+        if Rc::strong_count(&self.0) != 1 || Rc::weak_count(&self.0) != 0 {
+            return rc_make_mut_slow(&mut self.0);
+        }
+        Rc::get_mut(&mut self.0).expect("unique Rc")
     }
 }

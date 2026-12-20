@@ -44,13 +44,52 @@ struct ClipboardExtras {
 }
 
 #[derive(Clone, Default)]
+struct ExtrasSlot(Option<Box<ClipboardExtras>>);
+
+const _: () = assert!(std::mem::size_of::<ExtrasSlot>() == std::mem::size_of::<Option<Box<ClipboardExtras>>>());
+
+impl ExtrasSlot {
+    #[inline(always)]
+    fn as_deref(&self) -> Option<&ClipboardExtras> {
+        self.0.as_deref()
+    }
+
+    #[inline(always)]
+    fn as_deref_mut(&mut self) -> Option<&mut ClipboardExtras> {
+        self.0.as_deref_mut()
+    }
+
+    #[inline(always)]
+    fn get_or_insert_with(&mut self, f: impl FnOnce() -> Box<ClipboardExtras>) -> &mut Box<ClipboardExtras> {
+        self.0.get_or_insert_with(f)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn drop_extras(extras: Box<ClipboardExtras>) {
+    drop(extras);
+}
+
+impl Drop for ExtrasSlot {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(extras) = self.0.take() {
+            drop_extras(extras);
+        }
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct ClipboardContent {
     // Wiped as they go, eight bytes a write: a 1.7 MB paste's text is gone in a tenth of a
     // millisecond, where `Zeroizing`'s byte at a time took most of one in the paste's frame.
     pub(super) text: Wiped,
     // Cold rich/metadata tail boxed lazily so plain-text copy/paste allocates nothing and
     // `ClipboardContent` stays 32 B inline inside `Action` / `ActionQueue`.
-    extras: Option<Box<ClipboardExtras>>,
+    // Wrapped in `ExtrasSlot` (instead of `impl Drop for ClipboardContent`) so `text` stays
+    // wiped first in declaration order before `extras` drops.
+    extras: ExtrasSlot,
 }
 impl PartialEq for ClipboardContent {
     fn eq(&self, other: &Self) -> bool {

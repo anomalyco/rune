@@ -650,6 +650,17 @@ impl Empty for Handlers {
     fn recycle_cold_rc(rc: std::rc::Rc<Self>) {
         crate::el::pool::recycle_handlers_rc(rc);
     }
+
+    #[inline(never)]
+    fn drop_cold_rc(rc: Rc<Self>) {
+        if Rc::strong_count(&rc) == 1 && Rc::weak_count(&rc) == 0 {
+            Self::recycle_cold_rc(rc);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_mut_slow(rc: &mut Rc<Self>) -> &mut Self { Rc::make_mut(rc) }
 }
 
 /// Recycled `Rc<HandlersMid>` cap (`<= 200 B` each, `<= 200 KiB` on 64-bit; drained on `rest()`).
@@ -695,6 +706,11 @@ impl Empty for HandlersMid {
     const RECYCLES: bool = true;
     fn alloc_cold_rc() -> Rc<Self> { pop_cold_rc(&HANDLERS_MID_POOL).unwrap_or_else(|| Rc::new(Self::EMPTY.clone())) }
     fn recycle_cold_rc(rc: Rc<Self>) { recycle_handler_tier(rc, &HANDLERS_MID_POOL, MAX_HANDLERS_MID_POOL_LEN, clear_handlers_mid_pool, trim_handlers_mid_pool); }
+    #[inline(never)]
+    fn drop_cold_rc(rc: Rc<Self>) { if Rc::strong_count(&rc) == 1 && Rc::weak_count(&rc) == 0 { Self::recycle_cold_rc(rc); } }
+    #[cold]
+    #[inline(never)]
+    fn make_mut_slow(rc: &mut Rc<Self>) -> &mut Self { Rc::make_mut(rc) }
 }
 
 impl Empty for HandlersRare {
@@ -778,6 +794,12 @@ impl Empty for HandlersRare {
     const RECYCLES: bool = true;
     fn alloc_cold_rc() -> Rc<Self> { pop_cold_rc(&HANDLERS_RARE_POOL).unwrap_or_else(|| Rc::new(Self::EMPTY.clone())) }
     fn recycle_cold_rc(rc: Rc<Self>) { recycle_handler_tier(rc, &HANDLERS_RARE_POOL, MAX_HANDLERS_RARE_POOL_LEN, clear_handlers_rare_pool, trim_handlers_rare_pool); }
+    #[cold]
+    #[inline(never)]
+    fn drop_cold_rc(rc: Rc<Self>) { if Rc::strong_count(&rc) == 1 && Rc::weak_count(&rc) == 0 { Self::recycle_cold_rc(rc); } }
+    #[cold]
+    #[inline(never)]
+    fn make_mut_slow(rc: &mut Rc<Self>) -> &mut Self { Rc::make_mut(rc) }
 }
 
 #[cfg(test)]

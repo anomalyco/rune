@@ -78,6 +78,7 @@ impl Hash for TextEdit {
 }
 
 impl Drop for TextEdit {
+    #[inline(never)]
     fn drop(&mut self) {
         rune_core::wipe(&mut self.text);
     }

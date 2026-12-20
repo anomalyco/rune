@@ -23,7 +23,14 @@ impl<T: std::fmt::Debug> std::hash::Hash for HashFmt<T> {
     }
 }
 
+#[inline]
 pub(in crate::markdown) fn hash_style(s: &MarkdownStyle, include_text_width: bool, state: &mut impl std::hash::Hasher) {
+    hash_style_dyn(s, include_text_width, state);
+}
+
+#[inline(never)]
+fn hash_style_dyn(s: &MarkdownStyle, include_text_width: bool, mut sink: &mut dyn std::hash::Hasher) {
+    let state = &mut sink;
     let MarkdownStyle {
             text,
             muted,

@@ -38,7 +38,7 @@ pub use app_hide::AppHideRequest;
 pub use capture::{DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, SubtreeCaptureFn, SubtreeCaptureOptions, SubtreeCaptureRequest};
 #[doc(hidden)]
 pub use cold::SharedWindowRequest;
-#[doc(hidden)] pub use cold::{TraceCalls, TxCold};
+#[doc(hidden)] pub use cold::{TraceCalls, TxCold, TxColdSlot};
 pub use commit::{Commit, MotionSource};
 #[doc(hidden)] pub use elements::GpuResourcesRead;
 pub use focus::{FocusAsk, MenuReturnFocusOp, SelectRequest};
@@ -208,7 +208,7 @@ pub struct Tx {
     /// Requests few handlers make, boxed the first time one is asked for ([`Tx::cold_mut`]).
     /// `None` on `Tx::default()`, and on the `Tx` the runtime hands a handler unless a motion or
     /// tooling trace is attached (its trace calls live here).
-    #[doc(hidden)] pub cold: Option<Box<TxCold>>,
+    #[doc(hidden)] pub cold: TxColdSlot,
 }
 
 impl Tx {

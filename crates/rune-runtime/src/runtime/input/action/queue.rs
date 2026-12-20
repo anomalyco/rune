@@ -730,8 +730,8 @@ impl IntoIterator for ActionQueue {
     }
 }
 
-#[doc(hidden)] pub fn merge(tx: &mut Tx, one: Tx) {
-    if let Some(one) = one.cold {
+#[doc(hidden)] pub fn merge(tx: &mut Tx, mut one: Tx) {
+    if let Some(one) = one.cold.take() {
         tx.cold_mut().merge(*one);
     }
     tx.wakes.extend(one.wakes);
