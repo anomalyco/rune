@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use super::HlslWriter;
+use super::{HlslWriter, Indent};
 use super::helpers::{
     assign_to_bin_op, collect_hlsl_buffer_structs, hlsl_ident, hlsl_type_from_resolved,
     is_abstract_literal,
@@ -166,7 +166,7 @@ fn emit_raw_storage_field_load(
     is_rw: bool,
     depth: usize,
 ) -> bool {
-    let pad = "    ".repeat(depth + 1);
+    let pad = Indent(depth + 1);
     if depth > 0 && is_buf && let Type::Mat(c, 2, Scalar::F32) = *ty {
         for k in 0..c {
             writeln!(out, "{pad}{dst}.col{k} = asfloat(_b.Load2({off} + {}u));", u32::from(k) * 8)
@@ -200,7 +200,7 @@ fn emit_raw_storage_field_store(
     is_buf: bool,
     depth: usize,
 ) -> bool {
-    let pad = "    ".repeat(depth + 1);
+    let pad = Indent(depth + 1);
     if depth > 0 && is_buf && let Type::Mat(c, 2, Scalar::F32) = *ty {
         for k in 0..c {
             writeln!(
