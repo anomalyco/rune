@@ -744,7 +744,11 @@ impl FontState {
                 continue;
             }
             self.installed.insert(crate::fonts::aliases::to_lowercase_owned(&name));
-            if let Some(entries) = try_cached_family_entries(&[name.as_str()]) {
+            #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+            let skip_cache = self.fallbacks.async_load.defer_jobs_for_test;
+            #[cfg(not(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+            let skip_cache = false;
+            if !skip_cache && let Some(entries) = try_cached_family_entries(&[name.as_str()]) {
                 changed |= self.finish_installed_family(&name, FontSource::Preloaded(entries)).1;
                 continue;
             }

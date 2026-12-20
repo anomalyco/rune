@@ -987,4 +987,5 @@ fn staggered_pending_named_families_rearm_and_clear_on_empty() {
     rt.text.push_installed_family_for_test(FAM_C.into(), Vec::new());
     rt.frame(4.0 / 60.0);
     assert!(lend(&mut rt.text, metrics_stamp).is_some(), "empty result must not trap metrics_stamp at None");
+    assert!(!rt.text.take_measured_unresolved_fallback(), "empty result must clear rebuild latch");
 }
