@@ -331,7 +331,7 @@ fn would_join_inline(
         && ctx.tree_changed
         && parent_is_virtual_list
         && !matches!(n.role(), "group" | "text")
-        && n.a11y.more.as_deref().and_then(|m| m.set).is_none();
+        && n.a11y.set().is_none();
     let parent_elided = n.parent().is_some_and(|p| core.tree.node(p).elided.is_some());
     let stuck_now = core.tree.has_sticky && core.scroll.stuck.get(i).is_some_and(|&s| s[0] != 0.0 || s[1] != 0.0);
     let growth_now = ctx.has_growth

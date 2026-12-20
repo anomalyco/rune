@@ -255,7 +255,7 @@ fn control_words(
             print = mix(print, size as u64 + 1);
         }
         if roles::table_container(resolved_role)
-            && n.a11y.more.as_ref().and_then(|m| m.row_count).is_none()
+            && n.a11y.row_count().is_none()
         {
             print = mix(print, list.logical_item_count() as u64 + 1);
         }
@@ -264,13 +264,13 @@ fn control_words(
         .then(|| virtual_set_pos(view, i, parent_role))
         .flatten();
     if let Some((pos, _, _)) = virtual_pos
-        && n.a11y.more.as_ref().and_then(|m| m.set).is_none()
+        && n.a11y.set().is_none()
     {
         print = mix(print, pos.saturating_sub(1) as u64 + 1);
     }
     if resolved_role == Role::Row
         && roles::table_container(parent_role)
-        && n.a11y.more.as_ref().and_then(|m| m.row_index).is_none()
+        && n.a11y.row_index().is_none()
         && let Some(index) = virtual_row_index(view, i)
     {
         print = mix(print, index as u64 + 1);
@@ -298,12 +298,7 @@ fn control_words(
         out.long_fields
             .push((i, *w, text::lines_box_print(view, i, w)));
     }
-    let explicit_size = n
-        .a11y
-        .more
-        .as_ref()
-        .and_then(|m| m.set)
-        .map(|(_, size)| size);
+    let explicit_size = n.a11y.set().map(|(_, size)| size);
     let callback_size = virtual_pos
         .filter(|&(_, _, from_cb)| from_cb && parent_element == n.parent())
         .and_then(|(_, size, _)| size);

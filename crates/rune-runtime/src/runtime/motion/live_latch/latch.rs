@@ -500,8 +500,12 @@ impl timer_wake::FrameState {
                             LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Moving { to: b, .. } | LatchOp::Pulse { rest: b, .. } => b,
                         };
                         let v = f64::from(f32::decode(bits));
-                        if let Some(r) = cold.a11y.more.as_deref_mut().and_then(|m| m.range.as_mut())
-                            && r.value != v
+                        if cold
+                            .a11y
+                            .more
+                            .as_ref()
+                            .is_some_and(|m| m.range.is_some_and(|r| r.value != v))
+                            && let Some(r) = cold.a11y.more.as_deref_mut().and_then(|m| m.range.as_mut())
                         {
                             let old_v = r.value;
                             r.value = v;
