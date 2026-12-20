@@ -68,9 +68,16 @@ impl Renderer {
                 return Ok(());
             };
             let changed = s.changed_before_instances();
-            if !changed.is_empty() {
+            if !changed.is_empty() && !self.layers.plan.is_empty() {
+                let sorted = changed.len() > 8 && changed.is_sorted();
                 for l in &self.layers.plan {
-                    if !changed.iter().any(|&b| b > l.begin && b <= l.end) {
+                    let hit = if sorted {
+                        let p = changed.partition_point(|&b| b <= l.begin);
+                        p < changed.len() && changed[p] <= l.end
+                    } else {
+                        changed.iter().any(|&b| b > l.begin && b <= l.end)
+                    };
+                    if !hit {
                         continue;
                     }
                     if l.cache.is_some()

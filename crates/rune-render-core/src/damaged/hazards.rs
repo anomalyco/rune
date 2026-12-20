@@ -541,6 +541,50 @@ fn check_layer_hazards(
     Ok(())
 }
 
+/// Inline prefix-maximum capacity before spilling [`ScopeMaxEnd`] storage to the heap.
+const INLINE_SCOPE_MAX_END: usize = 64;
+/// Minimum sorted scope count at which [`ScopeMaxEnd`] builds prefix maxima for binary search.
+const SCOPE_BINARY_SEARCH_MIN: usize = 9;
+
+/// Stack-first prefix-maximum index over inclusive `(begin, end)` scopes sorted by `begin`.
+///
+/// Leaves `max_end` unbuilt when `scopes.len() <= 8` or `scopes` is not sorted by ascending
+/// `begin` (falling back to linear scan), stores up to `64` prefix maxima inline on the stack,
+/// and spills to `Vec` only when `scopes.len() > 64`.
+struct ScopeMaxEnd<'a> {
+    scopes: &'a [(u32, u32)],
+    max_end: Option<rune_core::SmallVec<u32, INLINE_SCOPE_MAX_END>>,
+}
+
+impl<'a> ScopeMaxEnd<'a> {
+    #[inline]
+    fn new(scopes: &'a [(u32, u32)]) -> Self {
+        let max_end = (scopes.len() >= SCOPE_BINARY_SEARCH_MIN
+            && scopes.is_sorted_by_key(|&(begin, _)| begin))
+        .then(|| {
+            let mut out = rune_core::SmallVec::with_capacity(scopes.len());
+            let mut running = 0u32;
+            for &(_, end) in scopes {
+                running = running.max(end);
+                out.push(running);
+            }
+            out
+        });
+        Self { scopes, max_end }
+    }
+
+    #[inline]
+    fn contains(&self, slot: u32) -> bool {
+        match self.max_end.as_deref() {
+            Some(max_end) => {
+                let p = self.scopes.partition_point(|&(begin, _)| begin <= slot);
+                p > 0 && max_end[p - 1] >= slot
+            }
+            None => self.scopes.iter().any(|&(begin, end)| (begin..=end).contains(&slot)),
+        }
+    }
+}
+
 /// Rejects loop-only patching (`arm_loop` / `arm_cycle`) when any patched slot is a `BackdropBlur`,
 /// a non-in-place `Kind::Layer` (blurred, turned, non-finite, or `El::shader`), or lies inside an
 /// active non-in-place layer's `begin..=end` scope.
@@ -568,6 +612,7 @@ pub fn check_patched_slots(
                 || inst.is_perspective_layer()
                 || inst.layer_fade_stops().is_some())
     };
+    let mut scope_index = None;
     for &slot in slots {
         let idx = slot as usize;
         for inst in [instances.get(idx), held.and_then(|h| h.get(idx))].into_iter().flatten() {
@@ -578,8 +623,15 @@ pub fn check_patched_slots(
                 return Err("layer");
             }
         }
-        if layers.scopes.iter().any(|&(begin, end)| (begin..=end).contains(&slot)) {
-            return Err("layer");
+        if !layers.scopes.is_empty() {
+            let in_scope = if slots.len() > 1 {
+                scope_index.get_or_insert_with(|| ScopeMaxEnd::new(&layers.scopes)).contains(slot)
+            } else {
+                layers.scopes.iter().any(|&(begin, end)| (begin..=end).contains(&slot))
+            };
+            if in_scope {
+                return Err("layer");
+            }
         }
     }
     Ok(())

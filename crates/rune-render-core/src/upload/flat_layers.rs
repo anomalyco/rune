@@ -634,26 +634,41 @@ pub(crate) fn reconcile_dirty_spans(
     }
     // Invalidate raw `SpanImageScan` metadata on spans touching any flattened scope because
     // inherited `spatial_id` updates `params[1]` and can invalidate `KIND_IMAGE` tag scans.
+    // Built locally (instead of `damaged::hazards::ScopeMaxEnd`) for `!partial-damage` builds.
     let mut touched_scope = false;
+    let max_end: Option<rune_core::SmallVec<u32, 64>> =
+        (dirty_spans.len() > 1 && scopes.len() > 8 && scopes.is_sorted_by_key(|&(b, _)| b))
+            .then(|| {
+                let (mut out, mut run) = (rune_core::SmallVec::with_capacity(scopes.len()), 0u32);
+                for &(_, e) in scopes { run = run.max(e); out.push(run); }
+                out
+            });
     for (span, scan) in dirty_spans.iter_mut() {
-        let overlaps = scopes.iter().any(|&(b, e)| {
-            let s = b as usize;
-            let end = (e as usize).saturating_add(1).min(len);
-            span.start < end && s < span.end
-        });
+        let overlaps = span.start < len && span.end > 0 && match max_end.as_deref() {
+            Some(me) => { let p = scopes.partition_point(|&(b, _)| (b as usize) < span.end); p > 0 && (me[p - 1] as usize) >= span.start }
+            None => scopes.iter().any(|&(b, e)| (b as usize) < span.end && (e as usize) >= span.start),
+        };
         if overlaps {
             touched_scope = true;
             *scan = SpanImageScan::Unknown;
         }
     }
     let orig_len = dirty_spans.len();
+    let spans_sorted = orig_len > 8 && scopes.len() > 1
+        && dirty_spans.windows(2).all(|w| w[0].0.start <= w[1].0.start && w[0].0.end <= w[1].0.end);
     let mut earliest_header: Option<usize> = None;
     for &(b, e) in scopes {
         let begin = b as usize;
         if begin >= len {
             continue;
         }
-        if dirty_spans[..orig_len].iter().any(|(r, _)| r.start <= begin && begin < r.end) {
+        let orig = &dirty_spans[..orig_len];
+        let hit = if spans_sorted {
+            let p = orig.partition_point(|(r, _)| r.end <= begin); p < orig.len() && orig[p].0.start <= begin
+        } else {
+            orig.iter().any(|(r, _)| r.start <= begin && begin < r.end)
+        };
+        if hit {
             let end = (e as usize).saturating_add(1).min(len);
             if end > begin {
                 dirty_spans.push((begin..end, SpanImageScan::Unknown));
