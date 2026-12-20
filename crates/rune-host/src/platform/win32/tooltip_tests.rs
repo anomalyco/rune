@@ -388,7 +388,7 @@ mod gpu_materialization {
         let _ = text.set_subpixel_order(SubpixelOrder::Rgb);
         text.set_font_smoothing(smoothing);
         assert_eq!(text.font_smoothing(), smoothing);
-        let mut rt = RuntimeCore::new((480.0, 200.0), Env::default(), text);
+        let mut rt = RuntimeCore::new((480.0, 200.0), Env::new(false, 1.0), text);
         rt.set_font_smoothing(smoothing);
         rt
     }
