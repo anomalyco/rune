@@ -393,7 +393,7 @@ struct DnsCache {
 
 impl DnsCache {
     fn is_fresh(inserted_at: Instant, now: Instant) -> bool {
-        now.checked_duration_since(inserted_at).is_some_and(|age| age < DNS_CACHE_TTL)
+        now.saturating_duration_since(inserted_at) < DNS_CACHE_TTL
     }
 
     fn get(&mut self, host: &str, port: u16, now: Instant) -> Option<Arc<[SocketAddr]>> {
@@ -473,6 +473,7 @@ impl DnsPoolState {
 
 enum EnqueueOutcome {
     Cached(Arc<[SocketAddr]>),
+    Expired,
     QueueFull,
     Queued(u64, bool, mpsc::Receiver<io::Result<Arc<[SocketAddr]>>>),
 }
@@ -535,15 +536,12 @@ impl DnsPool {
         alive
     }
 
-    fn enqueue(
-        &self,
-        host: &str,
-        port: u16,
-        deadline: Instant,
-        use_cache: bool,
-        now: Instant,
-    ) -> EnqueueOutcome {
+    fn enqueue(&self, host: &str, port: u16, deadline: Instant, use_cache: bool) -> EnqueueOutcome {
         let mut state = self.lock();
+        let now = monotonic_now();
+        if deadline <= now {
+            return EnqueueOutcome::Expired;
+        }
         if use_cache && let Some(addrs) = state.cache.get(host, port, now) {
             return EnqueueOutcome::Cached(addrs);
         }
@@ -576,15 +574,18 @@ impl DnsPool {
             return self.resolve_with_deadline(host, port, limit, use_cache);
         }
         if use_cache && host.len() <= DNS_MAX_HOST_LEN {
-            let cached = self.lock().cache.get(host, port, monotonic_now());
-            if let Some(addrs) = cached {
+            let mut state = self.lock();
+            let now = monotonic_now();
+            if let Some(addrs) = state.cache.get(host, port, now) {
                 return Ok(ResolvedAddrs::Cached(addrs));
             }
         }
         let res = (self.resolver)(host, port).map(Arc::<[SocketAddr]>::from);
         let fresh = finish_resolve(host, port, res)?;
         if host.len() <= DNS_MAX_HOST_LEN && let ResolvedAddrs::Fresh(addrs) = &fresh {
-            self.lock().cache.insert(host, port, Arc::clone(addrs), monotonic_now());
+            let mut state = self.lock();
+            let now = monotonic_now();
+            state.cache.insert(host, port, Arc::clone(addrs), now);
         }
         Ok(fresh)
     }
@@ -596,12 +597,14 @@ impl DnsPool {
         limit: Instant,
         use_cache: bool,
     ) -> Result<ResolvedAddrs> {
-        let now = monotonic_now();
-        if limit <= now {
+        if limit <= monotonic_now() {
             return Err(Error::Timeout(format!("DNS timeout for {host}:{port}")));
         }
-        let (id, spawn, rx) = match self.enqueue(host, port, limit, use_cache, now) {
+        let (id, spawn, rx) = match self.enqueue(host, port, limit, use_cache) {
             EnqueueOutcome::Cached(addrs) => return Ok(ResolvedAddrs::Cached(addrs)),
+            EnqueueOutcome::Expired => {
+                return Err(Error::Timeout(format!("DNS timeout for {host}:{port}")));
+            }
             EnqueueOutcome::QueueFull => {
                 return Err(Error::Dns(format!("{host}:{port}: resolver queue full")));
             }
@@ -629,9 +632,17 @@ impl DnsPool {
                 Err(Error::Timeout(format!("DNS timeout for {host}:{port}")))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(Error::Dns(format!("{host}:{port}: resolver thread exited")))
+                Err(disconnected_dns_error(host, port, limit, monotonic_now()))
             }
         }
+    }
+}
+
+fn disconnected_dns_error(host: &str, port: u16, limit: Instant, now: Instant) -> Error {
+    if now >= limit {
+        Error::Timeout(format!("DNS timeout for {host}:{port}"))
+    } else {
+        Error::Dns(format!("{host}:{port}: resolver thread exited"))
     }
 }
 
@@ -929,19 +940,21 @@ mod tests {
         assert!(pool_q.remove_request(4).is_some());
         assert!(pool_q.lock().queue.is_empty());
 
-        // Queue prunes expired items before rejecting overflow.
+        // Queue rejects expired deadlines and prunes expired items before rejecting overflow.
+        let expired_at = monotonic_now();
+        let soon = expired_at + Duration::from_secs(10);
+        let exp = pool_q.enqueue("exp.test", 80, expired_at, true);
+        assert!(matches!(exp, EnqueueOutcome::Expired));
         let (tx_old, _rx_old) = mpsc::sync_channel(1);
         pool_q.lock().queue.push_back(DnsRequest {
             id: 99,
             host: "old.test".to_owned(),
             port: 80,
-            deadline: now,
+            deadline: expired_at,
             tx: tx_old,
         });
-        let soon = now + Duration::from_secs(1);
-        let queued = pool_q.enqueue("a.test", 80, soon, true, now);
-        assert!(matches!(queued, EnqueueOutcome::Queued(..)));
-        assert!(matches!(pool_q.enqueue("b.test", 80, soon, true, now), EnqueueOutcome::QueueFull));
+        assert!(matches!(pool_q.enqueue("a.test", 80, soon, true), EnqueueOutcome::Queued(..)));
+        assert!(matches!(pool_q.enqueue("b.test", 80, soon, true), EnqueueOutcome::QueueFull));
 
         // Expired deadline does not spawn a worker; live lookup caches and retires idle worker.
         let pool = Arc::new(DnsPool::new(2, 4, Duration::from_millis(20), stub_resolve));
@@ -971,5 +984,46 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(pool.lock().workers, 0, "idle worker must retire to 0 threads");
+    }
+
+    #[test]
+    fn pruned_expired_request_disconnect_maps_to_timeout() {
+        let limit = monotonic_now();
+        let mut state = DnsPoolState::default();
+        let (tx, rx) = mpsc::sync_channel(1);
+        state.queue.push_back(DnsRequest {
+            id: 1,
+            host: "pruned.test".to_owned(),
+            port: 443,
+            deadline: limit,
+            tx,
+        });
+        assert!(state.pop_fresh_request(limit).is_none());
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        let err = disconnected_dns_error("pruned.test", 443, limit, limit);
+        assert!(matches!(err, Error::Timeout(_)));
+        assert!(err.is_timeout());
+
+        let future_limit = limit + Duration::from_secs(5);
+        let early = disconnected_dns_error("exited.test", 443, future_limit, limit);
+        assert!(matches!(early, Error::Dns(_)));
+        assert!(!early.is_timeout());
+    }
+
+    #[test]
+    fn dns_cache_future_inserted_timestamp_is_fresh() {
+        let mut cache = DnsCache::default();
+        let now = monotonic_now();
+        let ahead = now + Duration::from_millis(50);
+        let addrs = sample_addrs(42, 443);
+        cache.insert("ahead.test", 443, Arc::clone(&addrs), ahead);
+        let hit = cache.get("ahead.test", 443, now).expect("ahead entry must stay fresh");
+        assert!(Arc::ptr_eq(&hit, &addrs));
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.get("ahead.test", 443, ahead + DNS_CACHE_TTL).is_none());
+        assert!(cache.entries.is_empty());
     }
 }
