@@ -17,9 +17,8 @@ pub(super) use self::controls::{FoldLabelsFn, FoldMarker, FoldToggleFn, build_fo
 /// Always returns at least `[0]` so an empty string represents a single empty line (matching
 /// [`CodeView`](super::CodeView) and [`CodeEditor`](super::CodeEditor)).
 pub fn source_line_starts(source: &str) -> Vec<usize> {
-    let mut starts = Vec::with_capacity(1 + source.bytes().filter(|&b| b == b'\n').count());
-    starts.push(0);
-    starts.extend(source.bytes().enumerate().filter(|&(_, b)| b == b'\n').map(|(idx, _)| idx + 1));
+    let mut starts = vec![0];
+    starts.extend(source.match_indices('\n').map(|(idx, _)| idx + 1));
     starts
 }
 
@@ -139,6 +138,9 @@ pub struct FoldMap {
     ranges: Vec<FoldRange>,
     /// Sorted, disjoint, non-empty half-open hidden logical line ranges (`start >= 1`).
     hidden: Vec<Range<usize>>,
+    /// Visible line index where each `hidden[i]` collapses (`hidden[i].start - hidden_before[i]`),
+    /// strictly increasing and `>= 1` (the enclosing header sits at `hidden_vis_start[i] - 1`).
+    hidden_vis_start: Vec<usize>,
     /// Total hidden logical line count (`sum(r.len() for r in hidden)`).
     hidden_total: usize,
 }
@@ -159,18 +161,25 @@ impl FoldMap {
         rune_core::sort::small_sort_unstable_by(&mut ranges, |a, b| (a.start_line, b.end_line, b.collapsed) < (b.start_line, a.end_line, a.collapsed));
         ranges.dedup_by_key(|r| r.start_line);
 
-        let mut map = Self { line_count, ranges, hidden: Vec::new(), hidden_total: 0 };
+        let mut map = Self {
+            line_count,
+            ranges,
+            hidden: Vec::new(),
+            hidden_vis_start: Vec::new(),
+            hidden_total: 0,
+        };
         map.rebuild_hidden();
         map
     }
 
     /// Creates an empty [`FoldMap`] with no folds for `line_count` logical lines.
     pub const fn empty(line_count: usize) -> Self {
-        Self { line_count, ranges: Vec::new(), hidden: Vec::new(), hidden_total: 0 }
+        Self { line_count, ranges: Vec::new(), hidden: Vec::new(), hidden_vis_start: Vec::new(), hidden_total: 0 }
     }
 
     fn rebuild_hidden(&mut self) {
         self.hidden.clear();
+        self.hidden_vis_start.clear();
         self.hidden_total = 0;
         for &r in &self.ranges {
             if !r.collapsed {
@@ -186,6 +195,7 @@ impl FoldMap {
                     last.end = end;
                 }
             } else {
+                self.hidden_vis_start.push(start - self.hidden_total);
                 self.hidden_total += end - start;
                 self.hidden.push(start..end);
             }
@@ -291,17 +301,17 @@ impl FoldMap {
             return 0;
         }
         let line = source_line.min(self.line_count - 1);
-        let mut hidden_before = 0usize;
-        for r in &self.hidden {
-            if line < r.start {
-                break;
-            }
-            if line < r.end {
-                // Snap hidden line back to the visible header line (`r.start - 1`).
-                return (r.start - 1).saturating_sub(hidden_before);
-            }
-            hidden_before += r.end - r.start;
+        if self.hidden.is_empty() {
+            return line;
         }
+        let idx = self.hidden.partition_point(|r| r.end <= line);
+        if let Some(r) = self.hidden.get(idx)
+            && line >= r.start
+        {
+            // Snap hidden line back to the visible header line (`r.start - 1`).
+            return self.hidden_vis_start[idx].saturating_sub(1);
+        }
+        let hidden_before = if idx == 0 { 0 } else { self.hidden[idx - 1].end - self.hidden_vis_start[idx - 1] };
         line.saturating_sub(hidden_before)
     }
 
@@ -313,14 +323,13 @@ impl FoldMap {
         if vis_count == 0 {
             return 0;
         }
-        let mut src = visible_line.min(vis_count - 1);
-        for r in &self.hidden {
-            if src < r.start {
-                break;
-            }
-            src += r.end - r.start;
+        let vis = visible_line.min(vis_count - 1);
+        if self.hidden_vis_start.is_empty() {
+            return vis;
         }
-        src.min(self.line_count - 1)
+        let idx = self.hidden_vis_start.partition_point(|&v| v <= vis);
+        let hidden_before = if idx == 0 { 0 } else { self.hidden[idx - 1].end - self.hidden_vis_start[idx - 1] };
+        vis.saturating_add(hidden_before).min(self.line_count - 1)
     }
 
     /// Returns all visible 0-based authored source line indices in ascending order.
