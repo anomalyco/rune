@@ -3,7 +3,6 @@
 //! [`CodeView`](crate::code_editor::CodeView), and
 //! [`LineNumberGutter`](crate::code_editor::LineNumberGutter).
 
-use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use rune::{
@@ -242,22 +241,38 @@ pub(in crate::code_editor) fn resolve_visible_markers<'a>(
     if markers.is_empty() || plan.vis_count == 0 {
         return Vec::new();
     }
-    let mut winners: BTreeMap<(usize, u8), (&'a GutterMarker, usize)> = BTreeMap::new();
-    for m in markers {
+    let mut entries: Vec<(usize, u8, usize, usize, &'a GutterMarker)> = Vec::new();
+    for (seq, m) in markers.iter().enumerate() {
         let Some((vis_idx, _)) = plan.visible_range_for_source_lines(m.line, m.line) else {
             continue;
         };
-        winners
-            .entry((m.line, m.lane))
-            .and_modify(|(cur, _)| {
-                if m.priority > cur.priority {
-                    *cur = m;
-                }
-            })
-            .or_insert((m, vis_idx));
+        entries.push((m.line, m.lane, vis_idx, seq, m));
     }
-    let mut out = Vec::with_capacity(winners.len());
-    for ((line, lane), (marker, vis_idx)) in winners {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    if entries.len() > 1 {
+        // Include input index so unstable heapsort (>20 entries) preserves first-marker tie-breaking.
+        rune_core::sort::small_sort_unstable_by(&mut entries, |a, b| {
+            (a.0, a.1, a.3) < (b.0, b.1, b.3)
+        });
+        let mut write = 0usize;
+        for read in 1..entries.len() {
+            if entries[read].0 == entries[write].0 && entries[read].1 == entries[write].1 {
+                if entries[read].4.priority > entries[write].4.priority {
+                    entries[write].4 = entries[read].4;
+                }
+            } else {
+                write += 1;
+                if write != read {
+                    entries[write] = entries[read];
+                }
+            }
+        }
+        entries.truncate(write + 1);
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    for (line, lane, vis_idx, _, marker) in entries {
         let Some((y, _, first_subrow_h)) = plan.visible_line_bounds(vis_idx) else {
             continue;
         };
