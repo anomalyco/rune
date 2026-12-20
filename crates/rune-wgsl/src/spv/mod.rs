@@ -294,10 +294,18 @@ pub(crate) struct IoField {
     pub(crate) sample_mask: bool,
 }
 
+/// Pre-indexed module-scope symbols with logical `f16` type (empty when `!has_f16`).
+#[derive(Default)]
+pub(crate) struct HalfSymbols<'a> {
+    pub(crate) values: HashSet<&'a str>,
+    pub(crate) funcs: HashSet<&'a str>,
+}
+
 pub(crate) struct SpvBuilder<'a> {
     pub(crate) module: &'a ValidatedModule,
     pub(crate) opts: &'a SpvOptions,
     pub(crate) has_f16: bool,
+    pub(crate) half_syms: HalfSymbols<'a>,
     next_id: u32,
     pub(crate) glsl_ext_id: u32,
     pub(crate) need_sample_rate_shading: bool,
@@ -341,10 +349,10 @@ pub(crate) fn encode_str(s: &str) -> Vec<u32> {
 
 impl<'a> SpvBuilder<'a> {
     fn new(module: &'a ValidatedModule, opts: &'a SpvOptions) -> Self {
+        let has_f16 = f16::module_has_f16(module);
+        let half_syms = if has_f16 { HalfSymbols::new(module) } else { HalfSymbols::default() };
         Self {
-            module,
-            opts,
-            has_f16: f16::module_has_f16(module),
+            module, opts, has_f16, half_syms,
             next_id: 2, // id 1 reserved for GLSL.std.450 OpExtInstImport
             glsl_ext_id: 1,
             need_sample_rate_shading: false,
@@ -770,21 +778,11 @@ impl<'a> SpvBuilder<'a> {
         // Capabilities
         push_inst(&mut out, OP_CAPABILITY, &[1]); // Shader
         if self.need_sample_rate_shading { push_inst(&mut out, OP_CAPABILITY, &[CAP_SAMPLE_RATE_SHADING]); }
-        if self.need_storage_ext_formats {
-            push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_EXTENDED_FORMATS]);
-        }
-        if self.need_image_query {
-            push_inst(&mut out, OP_CAPABILITY, &[50]); // ImageQuery
-        }
-        if self.need_derivative_control {
-            push_inst(&mut out, OP_CAPABILITY, &[CAP_DERIVATIVE_CONTROL]);
-        }
-        if self.need_storage_read_without_fmt {
-            push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT]);
-        }
-        if self.need_storage_write_without_fmt {
-            push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT]);
-        }
+        if self.need_storage_ext_formats { push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_EXTENDED_FORMATS]); }
+        if self.need_image_query { push_inst(&mut out, OP_CAPABILITY, &[50]); } // ImageQuery
+        if self.need_derivative_control { push_inst(&mut out, OP_CAPABILITY, &[CAP_DERIVATIVE_CONTROL]); }
+        if self.need_storage_read_without_fmt { push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT]); }
+        if self.need_storage_write_without_fmt { push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT]); }
         self.emit_f16_capabilities(&mut out);
         // GLSL.std.450 import
         let mut ext_words = vec![self.glsl_ext_id];
