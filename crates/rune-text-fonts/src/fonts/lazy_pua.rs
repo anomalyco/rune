@@ -297,7 +297,45 @@ impl LazyPuaState {
     }
 }
 
-static GLOBAL: Mutex<LazyPuaState> = Mutex::new(LazyPuaState::Idle);
+struct GlobalLazyPua {
+    state: LazyPuaState,
+    /// Lowercased non-canonical `name`-table aliases (e.g. WWS ID 21 and localized names) for
+    /// global slices that materialized successfully, so sibling `FontState`s still behind
+    /// `full_faces` skip OS lookups for aliases before `follow_full_faces` runs. Stays empty
+    /// (zero heap allocation) when materialized fonts declare only their canonical family name.
+    materialized_aliases: Vec<String>,
+}
+
+impl GlobalLazyPua {
+    const fn new() -> Self {
+        Self {
+            state: LazyPuaState::Idle,
+            materialized_aliases: Vec::new(),
+        }
+    }
+
+    fn record_materialized_aliases(&mut self, slice: &[u8], canonical: &[String]) {
+        let families = self.state.families();
+        for alias in super::collection::scan::peek_family_names(slice) {
+            let known = canonical.iter().chain(families.iter()).any(|fam| {
+                super::aliases::with_lowercase(fam, |fam_lower| fam_lower == alias.as_str())
+            });
+            if !known && !self.materialized_aliases.contains(&alias) {
+                self.materialized_aliases.push(alias);
+            }
+        }
+    }
+
+    fn matches_materialized_family(&self, lower: &str) -> bool {
+        self.state
+            .families()
+            .iter()
+            .any(|fam| super::aliases::with_lowercase(fam, |fam_lower| fam_lower == lower))
+            || self.materialized_aliases.iter().any(|alias| alias.as_str() == lower)
+    }
+}
+
+static GLOBAL: Mutex<GlobalLazyPua> = Mutex::new(GlobalLazyPua::new());
 /// Lock-free mirror of `GLOBAL.is_pending()` updated strictly from [`step`] transitions.
 static PENDING: AtomicBool = AtomicBool::new(false);
 /// Lock-free mirror of `GLOBAL.has_families()` updated strictly from [`step`] transitions.
@@ -336,9 +374,9 @@ pub fn register_lazy_pua_fonts(fonts: &'static [&'static [u8]]) {
     if fonts.is_empty() {
         return;
     }
-    let mut state = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut global = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     if let LazyPuaEffect::UpdateMirrors { pending, has_families, bump_reg_epoch } =
-        step(&mut state, LazyPuaEvent::Register(fonts))
+        step(&mut global.state, LazyPuaEvent::Register(fonts))
     {
         apply_global_mirrors(pending, has_families, bump_reg_epoch);
     }
@@ -371,13 +409,18 @@ pub fn materialize_global() {
     if !has_pending() {
         return;
     }
-    let mut state = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
-    let LazyPuaEffect::Materialize(slices) = step(&mut state, LazyPuaEvent::PuaObserved) else {
+    let mut global = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let LazyPuaEffect::Materialize(slices) = step(&mut global.state, LazyPuaEvent::PuaObserved)
+    else {
         return;
     };
     let mut collected = Vec::new();
     for slice in slices {
         let (names, _) = super::full_faces::add_static_font_additive_checked(slice);
+        if names.is_empty() {
+            continue;
+        }
+        global.record_materialized_aliases(slice, &names);
         for name in names {
             if !collected.contains(&name) {
                 collected.push(name);
@@ -386,7 +429,7 @@ pub fn materialize_global() {
     }
     let added_any = !collected.is_empty();
     if let LazyPuaEffect::UpdateMirrors { pending, has_families, bump_reg_epoch } =
-        step(&mut state, LazyPuaEvent::Materialized(collected))
+        step(&mut global.state, LazyPuaEvent::Materialized(collected))
     {
         if added_any {
             MATERIALIZED_EPOCH.fetch_add(1, Ordering::Release);
@@ -399,7 +442,7 @@ pub fn materialized_families() -> Vec<String> {
     if !has_families() {
         return Vec::new();
     }
-    GLOBAL.lock().unwrap_or_else(|e| e.into_inner()).families().to_vec()
+    GLOBAL.lock().unwrap_or_else(|e| e.into_inner()).state.families().to_vec()
 }
 
 /// Appends materialized `pua_families` after `base`, inserting immediately before any trailing
@@ -660,15 +703,11 @@ impl FontState {
         if !pending && !behind_materialized {
             return false;
         }
-        let mut state = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
-        if state.matches_pending_family(lower) {
+        let mut global = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        if global.state.matches_pending_family(lower) {
             return true;
         }
-        self.full_faces_behind()
-            && state
-                .families()
-                .iter()
-                .any(|fam| super::aliases::with_lowercase(fam, |fam_lower| fam_lower == lower))
+        self.full_faces_behind() && global.matches_materialized_family(lower)
     }
 }
 
@@ -840,6 +879,7 @@ mod tests {
         if !crate::fonts::system_fonts::system_fonts_enabled() {
             return;
         }
+        const LIST: &str = "ibm plex mono, RuneMissingLazyPuaProbe";
         let mut fs = FontState::empty();
         fs.isolated = true;
         let mut state = LazyPuaState::Idle;
@@ -847,7 +887,7 @@ mod tests {
         fs.local_lazy_pua = Some(Box::new(state));
         assert_eq!(fs.local_lazy_pua.as_deref().unwrap().peeked_len(), 0);
 
-        fs.load_installed(("Inter", "Inter"), "ibm plex mono, RuneMissingLazyPuaProbe");
+        fs.load_installed(("Inter", "Inter"), LIST);
         assert!(
             !fs.installed.contains("ibm plex mono"),
             "deferred lazy PUA family must skip OS lookup case-insensitively",
@@ -857,6 +897,10 @@ mod tests {
             "unrelated missing family must still run OS lookup",
         );
         assert!(
+            !fs.installed_lists.contains(LIST),
+            "list containing a skipped deferred family must not be cached in installed_lists",
+        );
+        assert!(
             fs.fonts.family_id("IBM Plex Mono").is_none(),
             "skipping OS lookup must not materialize the deferred font",
         );
@@ -864,19 +908,96 @@ mod tests {
         assert_eq!(fs.local_lazy_pua.as_deref().unwrap().peeked_len(), 1);
         assert_eq!(fs.installed_list_parses, 1);
 
-        fs.load_installed(("Inter", "Inter"), "ibm plex mono, RuneMissingLazyPuaProbe");
-        assert_eq!(fs.installed_list_parses, 1);
+        // Repeating the list while still pending re-checks without re-peeking or querying OS.
+        fs.load_installed(("Inter", "Inter"), LIST);
+        assert_eq!(fs.installed_list_parses, 2);
+        assert!(!fs.installed.contains("ibm plex mono"));
+        assert!(!fs.installed_lists.contains(LIST));
+        assert!(fs.fonts.family_id("IBM Plex Mono").is_none());
 
         fs.ensure_lazy_pua_fonts(("Inter", "Inter"), "plain ascii");
         assert!(fs.fonts.family_id("IBM Plex Mono").is_none());
         fs.ensure_lazy_pua_fonts(("Inter", "Inter"), "\u{E0A0}");
-        assert!(fs.fonts.family_id("IBM Plex Mono").is_some());
+        let id = fs.fonts.family_id("IBM Plex Mono").expect("deferred font must materialize");
         assert!(!fs.local_lazy_pua.as_deref().unwrap().is_pending());
         assert_eq!(fs.local_lazy_pua.as_deref().unwrap().peeked_len(), 0);
         assert!(!fs.matches_deferred_lazy_pua_family("ibm plex mono"));
 
-        fs.load_installed(("Inter", "Inter"), "IBM Plex Mono, RuneMissingLazyPuaProbe2");
+        // Repeating the exact original list after materialization resolves and caches it cleanly.
+        fs.load_installed(("Inter", "Inter"), LIST);
+        assert_eq!(fs.family_aliases.resolve_id(&fs.fonts, "ibm plex mono"), Some(id));
         assert!(!fs.installed.contains("ibm plex mono"));
-        assert!(fs.installed.contains("runemissinglazypuaprobe2"));
+        assert!(fs.installed_lists.contains(LIST));
+        let parses_after = fs.installed_list_parses;
+        fs.load_installed(("Inter", "Inter"), LIST);
+        assert_eq!(fs.installed_list_parses, parses_after);
+    }
+
+    #[test]
+    fn load_installed_falls_back_when_deferred_lazy_pua_fails_to_materialize() {
+        if !crate::fonts::system_fonts::system_fonts_enabled() {
+            return;
+        }
+        const LIST: &str = "runebrokenlazypuaicons, RuneMissingLazyPuaProbeBroken";
+        let broken: &'static [u8] = Box::leak(
+            build_name_only_sfnt(&[(3, 1, 0x0409, 16, "RuneBrokenLazyPuaIcons")])
+                .into_boxed_slice(),
+        );
+        let mut fs = FontState::empty();
+        fs.isolated = true;
+        let mut state = LazyPuaState::Idle;
+        let _ = step(&mut state, LazyPuaEvent::Register(&[broken]));
+        fs.local_lazy_pua = Some(Box::new(state));
+
+        fs.load_installed(("Inter", "Inter"), LIST);
+        assert!(!fs.installed.contains("runebrokenlazypuaicons"));
+        assert!(fs.installed.contains("runemissinglazypuaprobebroken"));
+        assert!(!fs.installed_lists.contains(LIST));
+
+        // Missing `cmap` causes materialization to register zero families.
+        fs.ensure_lazy_pua_fonts(("Inter", "Inter"), "\u{E0A0}");
+        assert!(!fs.local_lazy_pua.as_deref().unwrap().is_pending());
+        assert!(fs.fonts.family_id("RuneBrokenLazyPuaIcons").is_none());
+        assert!(!fs.matches_deferred_lazy_pua_family("runebrokenlazypuaicons"));
+
+        // Repeating the identical list must not be poisoned and now queries the OS catalog.
+        fs.load_installed(("Inter", "Inter"), LIST);
+        assert!(fs.installed.contains("runebrokenlazypuaicons"));
+        assert!(fs.installed_lists.contains(LIST));
+    }
+
+    #[test]
+    fn global_materialized_aliases_match_wws_and_localized_names_without_extra_alloc() {
+        let mut global = GlobalLazyPua::new();
+        let _ = step(&mut global.state, LazyPuaEvent::Register(&[PLEX_MONO]));
+        let _ = step(&mut global.state, LazyPuaEvent::PuaObserved);
+        global.record_materialized_aliases(PLEX_MONO, &["IBM Plex Mono".to_owned()]);
+        let _ = step(&mut global.state, LazyPuaEvent::Materialized(vec!["IBM Plex Mono".to_owned()]));
+        assert!(global.materialized_aliases.is_empty());
+        assert!(global.matches_materialized_family("ibm plex mono"));
+        assert!(!global.matches_materialized_family("unrelated family"));
+
+        let aliased: &'static [u8] = Box::leak(
+            build_name_only_sfnt(&[
+                (3, 1, 0x0409, 16, "OpenMono Icons"),
+                (3, 1, 0x0409, 21, "OpenMono Icons WWS"),
+                (3, 1, 0x0409, 1, "OpenMono Icons"),
+                (3, 1, 0x0804, 1, "\u{5F00}\u{6E90}\u{7B49}\u{5BBD}\u{56FE}\u{6807}"),
+            ])
+            .into_boxed_slice(),
+        );
+        let _ = step(&mut global.state, LazyPuaEvent::Register(&[aliased]));
+        assert_eq!(global.state.peeked_len(), 0);
+        let _ = step(&mut global.state, LazyPuaEvent::PuaObserved);
+        global.record_materialized_aliases(aliased, &["OpenMono Icons".to_owned()]);
+        let _ = step(&mut global.state, LazyPuaEvent::Materialized(vec!["OpenMono Icons".to_owned()]));
+        assert_eq!(
+            global.materialized_aliases,
+            vec!["openmono icons wws", "\u{5F00}\u{6E90}\u{7B49}\u{5BBD}\u{56FE}\u{6807}"],
+        );
+        assert!(global.matches_materialized_family("openmono icons"));
+        assert!(global.matches_materialized_family("openmono icons wws"));
+        assert!(global.matches_materialized_family("\u{5F00}\u{6E90}\u{7B49}\u{5BBD}\u{56FE}\u{6807}"));
+        assert!(!global.matches_materialized_family("runebrokenlazypuaicons"));
     }
 }
