@@ -1,6 +1,8 @@
 //! Transactional drag preview, ripple diff calculation, validation, and atomic commit helpers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
+
+use rune_core::SmallVec;
 
 use super::math::{SnapCandidate, find_best_snap, quantize_delta};
 use super::types::{
@@ -284,18 +286,25 @@ fn collect_ripple_diffs(
     scope: RippleScope,
     rejection: &mut Option<TimelineRejectReason>,
 ) -> Vec<ClipDiff> {
-    let unlocked_tracks: Option<BTreeSet<&TrackId>> = match scope {
-        RippleScope::ActiveTrack => None,
-        RippleScope::AllUnlockedTracks => Some(tracks.iter().filter(|t| !t.locked).map(|t| &t.id).collect()),
+    let unlocked_tracks = match scope {
+        RippleScope::ActiveTrack => UnlockedTracks::Active(&primary.track_id),
+        RippleScope::AllUnlockedTracks if tracks.len() <= SMALL_LOOKUP_LIMIT => {
+            UnlockedTracks::Linear(tracks)
+        }
+        RippleScope::AllUnlockedTracks => {
+            let unlocked_count = tracks.iter().filter(|t| !t.locked).count();
+            if unlocked_count == 0 {
+                return Vec::new();
+            }
+            let mut set = HashSet::with_capacity(unlocked_count);
+            set.extend(tracks.iter().filter(|t| !t.locked).map(|t| &t.id));
+            UnlockedTracks::Set(set)
+        }
     };
 
     let mut diffs = Vec::new();
     for c in clips {
-        let in_scope = match &unlocked_tracks {
-            Some(set) => set.contains(&c.track_id),
-            None => c.track_id == primary.track_id,
-        };
-        if c.id == primary.id || !in_scope || c.start < ripple_pivot {
+        if c.start < ripple_pivot || c.id == primary.id || !unlocked_tracks.contains(&c.track_id) {
             continue;
         }
         let after_start = c.start.saturating_add(shift);
@@ -345,93 +354,242 @@ fn check_track_intervals(
     None
 }
 
+/// Upper bound on linear-scan or binary-search entries before promoting to SipHash `HashMap`/`HashSet`.
+const SMALL_LOOKUP_LIMIT: usize = 16;
+
+type TrackInterval<'a> = (Frame, Frame, usize, &'a ClipId);
+
+enum UnlockedTracks<'a> {
+    Active(&'a TrackId),
+    Linear(&'a [TimelineTrack]),
+    Set(HashSet<&'a TrackId>),
+}
+
+impl UnlockedTracks<'_> {
+    #[inline]
+    fn contains(&self, id: &TrackId) -> bool {
+        match self {
+            Self::Active(active) => *active == id,
+            Self::Linear(tracks) => tracks.iter().any(|t| !t.locked && &t.id == id),
+            Self::Set(set) => set.contains(id),
+        }
+    }
+}
+
+enum DiffLookup<'a> {
+    Inline(&'a ClipDiff, &'a [ClipDiff]),
+    Map(HashMap<&'a ClipId, &'a ClipDiff>),
+}
+
+impl<'a> DiffLookup<'a> {
+    fn new(primary: &'a ClipDiff, rest: &'a [ClipDiff]) -> Self {
+        if rest.len() < SMALL_LOOKUP_LIMIT {
+            return Self::Inline(primary, rest);
+        }
+        let mut map = HashMap::with_capacity(rest.len() + 1);
+        map.insert(&primary.clip_id, primary);
+        for d in rest {
+            map.insert(&d.clip_id, d);
+        }
+        Self::Map(map)
+    }
+
+    #[inline]
+    fn get(&self, id: &ClipId) -> Option<&'a ClipDiff> {
+        match self {
+            Self::Inline(primary, rest) => {
+                // Reverse scan preserves last-wins parity with `BTreeMap::insert`.
+                if let Some(d) = rest.iter().rev().find(|d| &d.clip_id == id) {
+                    return Some(d);
+                }
+                (&primary.clip_id == id).then_some(*primary)
+            }
+            Self::Map(map) => map.get(id).copied(),
+        }
+    }
+}
+
+enum TrackIndex<'a, 'b> {
+    Sorted(&'b [&'a TrackId]),
+    Map(HashMap<&'a TrackId, usize>),
+}
+
+impl<'a, 'b> TrackIndex<'a, 'b> {
+    fn new(sorted_unique: &'b [&'a TrackId]) -> Self {
+        if sorted_unique.len() <= SMALL_LOOKUP_LIMIT {
+            return Self::Sorted(sorted_unique);
+        }
+        let mut map = HashMap::with_capacity(sorted_unique.len());
+        for (idx, &id) in sorted_unique.iter().enumerate() {
+            map.insert(id, idx);
+        }
+        Self::Map(map)
+    }
+
+    #[inline]
+    fn get(&self, id: &TrackId) -> Option<usize> {
+        match self {
+            Self::Sorted(ids) => ids.binary_search_by(|probe| (*probe).cmp(id)).ok(),
+            Self::Map(map) => map.get(id).copied(),
+        }
+    }
+}
+
+#[inline]
+fn effective_clip_span<'a>(
+    clip: &'a TimelineClip,
+    overrides: &DiffLookup<'a>,
+) -> (&'a TrackId, Frame, Frame) {
+    if let Some(diff) = overrides.get(&clip.id) {
+        (&diff.after_track_id, diff.after_start, diff.after_end())
+    } else {
+        (&clip.track_id, clip.start, clip.end())
+    }
+}
+
+fn check_single_track_overlaps(
+    clips: &[TimelineClip],
+    track_id: &TrackId,
+    primary_clip_id: &ClipId,
+    overrides: &DiffLookup<'_>,
+) -> Option<TimelineRejectReason> {
+    let mut intervals: Vec<TrackInterval<'_>> = Vec::new();
+    for (idx, c) in clips.iter().enumerate() {
+        let (tid, start, end) = effective_clip_span(c, overrides);
+        if tid == track_id {
+            intervals.push((start, end, idx, &c.id));
+        }
+    }
+    check_track_intervals(&mut intervals, primary_clip_id)
+}
+
+fn check_multi_track_overlaps(
+    clips: &[TimelineClip],
+    primary_clip_id: &ClipId,
+    track_index: &TrackIndex<'_, '_>,
+    track_state: &[u8],
+    overrides: &DiffLookup<'_>,
+) -> Option<TimelineRejectReason> {
+    let track_count = track_state.len();
+    let mut counts: SmallVec<usize, SMALL_LOOKUP_LIMIT> = SmallVec::with_capacity(track_count);
+    for _ in 0..track_count {
+        counts.push(0);
+    }
+    let mut tagged: Vec<(usize, TrackInterval<'_>)> = Vec::new();
+    for (idx, c) in clips.iter().enumerate() {
+        let (tid, start, end) = effective_clip_span(c, overrides);
+        if let Some(ti) = track_index.get(tid)
+            && track_state[ti] == 1
+        {
+            tagged.push((ti, (start, end, idx, &c.id)));
+            counts[ti] += 1;
+        }
+    }
+    if tagged.len() < 2 || !counts.iter().any(|&count| count >= 2) {
+        return None;
+    }
+    let mut offsets: SmallVec<usize, SMALL_LOOKUP_LIMIT> = SmallVec::with_capacity(track_count);
+    let mut cursor = 0usize;
+    for &count in counts.as_slice() {
+        offsets.push(cursor);
+        cursor += count;
+    }
+    let mut flat = vec![tagged[0].1; tagged.len()];
+    for (ti, interval) in tagged {
+        let pos = offsets[ti];
+        flat[pos] = interval;
+        offsets[ti] = pos + 1;
+    }
+    let mut start = 0usize;
+    for &count in counts.as_slice() {
+        let end = start + count;
+        if count >= 2
+            && let Some(conflict) = check_track_intervals(&mut flat[start..end], primary_clip_id)
+        {
+            return Some(conflict);
+        }
+        start = end;
+    }
+    None
+}
+
 fn validate_overlaps(
     tracks: &[TimelineTrack],
     clips: &[TimelineClip],
     primary: &ClipDiff,
     ripple_diffs: &[ClipDiff],
 ) -> Option<TimelineRejectReason> {
-    if ripple_diffs.is_empty() {
+    if clips.len() < 2 {
+        return None;
+    }
+    if ripple_diffs.iter().all(|d| d.after_track_id == primary.after_track_id) {
         let track_id = &primary.after_track_id;
         let track = tracks.iter().find(|t| &t.id == track_id)?;
         if track.allow_overlap {
             return None;
         }
-        let mut intervals: Vec<(Frame, Frame, usize, &ClipId)> = Vec::new();
-        for (idx, c) in clips.iter().enumerate() {
-            let (tid, start, end) = if c.id == primary.clip_id {
-                (&primary.after_track_id, primary.after_start, primary.after_end())
-            } else {
-                (&c.track_id, c.start, c.end())
-            };
-            if tid == track_id {
-                intervals.push((start, end, idx, &c.id));
-            }
-        }
-        return check_track_intervals(&mut intervals, &primary.clip_id);
+        let overrides = DiffLookup::new(primary, ripple_diffs);
+        return check_single_track_overlaps(clips, track_id, &primary.clip_id, &overrides);
     }
 
-    let mut overrides: BTreeMap<&ClipId, (&TrackId, Frame, Frame)> = BTreeMap::new();
-    overrides.insert(
-        &primary.clip_id,
-        (&primary.after_track_id, primary.after_start, primary.after_end()),
-    );
-    let mut touched_tracks: BTreeSet<&TrackId> = BTreeSet::new();
-    touched_tracks.insert(&primary.after_track_id);
+    let mut touched: Vec<&TrackId> =
+        Vec::with_capacity((ripple_diffs.len() + 1).min(tracks.len().max(SMALL_LOOKUP_LIMIT)));
+    touched.push(&primary.after_track_id);
     for d in ripple_diffs {
-        overrides.insert(&d.clip_id, (&d.after_track_id, d.after_start, d.after_end()));
-        touched_tracks.insert(&d.after_track_id);
+        touched.push(&d.after_track_id);
     }
+    rune_core::sort::small_sort_unstable_by(&mut touched, |a, b| a < b);
+    touched.dedup();
 
-    let mut intervals: Vec<(Frame, Frame, usize, &ClipId)> = Vec::new();
-    for track_id in touched_tracks {
-        let Some(track) = tracks.iter().find(|t| &t.id == track_id) else {
-            continue;
-        };
-        if track.allow_overlap {
-            continue;
-        }
-        intervals.clear();
-        for (idx, c) in clips.iter().enumerate() {
-            let (tid, start, end) = overrides
-                .get(&c.id)
-                .copied()
-                .unwrap_or((&c.track_id, c.start, c.end()));
-            if tid == track_id {
-                intervals.push((start, end, idx, &c.id));
+    let track_count = touched.len();
+    let track_index = TrackIndex::new(&touched);
+    let mut track_state: SmallVec<u8, SMALL_LOOKUP_LIMIT> = SmallVec::with_capacity(track_count);
+    for _ in 0..track_count {
+        track_state.push(0);
+    }
+    // Track the first matching entry per ID (matching `Iterator::find`): 0 unseen, 1 check, 2 allow.
+    let mut unseen = track_count;
+    let mut checked_count = 0usize;
+    let mut only_checked = 0usize;
+    for track in tracks {
+        if let Some(ti) = track_index.get(&track.id)
+            && track_state[ti] == 0
+        {
+            if track.allow_overlap {
+                track_state[ti] = 2;
+            } else {
+                track_state[ti] = 1;
+                checked_count += 1;
+                only_checked = ti;
+            }
+            unseen -= 1;
+            if unseen == 0 {
+                break;
             }
         }
-        if let Some(conflict) = check_track_intervals(&mut intervals, &primary.clip_id) {
-            return Some(conflict);
-        }
     }
-    None
+    if checked_count == 0 {
+        return None;
+    }
+    let overrides = DiffLookup::new(primary, ripple_diffs);
+    if checked_count == 1 {
+        return check_single_track_overlaps(clips, touched[only_checked], &primary.clip_id, &overrides);
+    }
+    check_multi_track_overlaps(clips, &primary.clip_id, &track_index, track_state.as_slice(), &overrides)
 }
 
 /// Applies validated [`ClipDiff`]s atomically to `clips` in a single pass.
 pub(crate) fn apply_diffs(clips: &mut [TimelineClip], diffs: &[ClipDiff]) {
-    match diffs {
-        [] => {}
-        [diff] => {
-            for clip in clips.iter_mut() {
-                if clip.id == diff.clip_id {
-                    clip.track_id.clone_from(&diff.after_track_id);
-                    clip.start = diff.after_start;
-                    clip.duration = diff.after_duration;
-                    clip.source_in = diff.after_source_in;
-                }
-            }
-        }
-        _ => {
-            let lookup: BTreeMap<&ClipId, &ClipDiff> = diffs.iter().map(|d| (&d.clip_id, d)).collect();
-            for clip in clips.iter_mut() {
-                if let Some(diff) = lookup.get(&clip.id) {
-                    clip.track_id.clone_from(&diff.after_track_id);
-                    clip.start = diff.after_start;
-                    clip.duration = diff.after_duration;
-                    clip.source_in = diff.after_source_in;
-                }
-            }
+    let Some((first, rest)) = diffs.split_first() else {
+        return;
+    };
+    let lookup = DiffLookup::new(first, rest);
+    for clip in clips.iter_mut() {
+        if let Some(diff) = lookup.get(&clip.id) {
+            clip.track_id.clone_from(&diff.after_track_id);
+            clip.start = diff.after_start;
+            clip.duration = diff.after_duration;
+            clip.source_in = diff.after_source_in;
         }
     }
 }

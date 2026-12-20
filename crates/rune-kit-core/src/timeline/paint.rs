@@ -1,7 +1,7 @@
 //! Semantic theme snapshots and viewport-culled GPU [`Shape`] builders for the timeline ruler,
 //! virtualized clip lanes, and playhead/snap overlay.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap};
 
 use rune::{Color, LineCap, Shape};
 
@@ -226,7 +226,8 @@ pub(crate) fn build_lanes_shape(mut buf: Shape, input: &LanesPaintInput<'_>) -> 
     }
 
     let bands = visible_track_bands(input.tracks, input.scroll_y, vh);
-    let mut track_bands: BTreeMap<&TrackId, (f32, f32)> = BTreeMap::new();
+    let mut track_band_map = (bands.len() > SMALL_LOOKUP_LIMIT && !input.clips.is_empty())
+        .then(|| HashMap::with_capacity(bands.len()));
 
     for band in &bands {
         let track = &input.tracks[band.track_index];
@@ -240,7 +241,9 @@ pub(crate) fn build_lanes_shape(mut buf: Shape, input: &LanesPaintInput<'_>) -> 
             buf = buf.rect([0.0, band.y, vw, band.height], input.theme.lane_locked);
         }
         buf = buf.rect([0.0, band.y + band.height - 1.0, vw, 1.0], input.theme.lane_divider);
-        track_bands.insert(&track.id, (band.y, band.height));
+        if let Some(map) = &mut track_band_map {
+            map.insert(&track.id, (band.y, band.height));
+        }
     }
 
     for tick in input.ticks {
@@ -252,34 +255,29 @@ pub(crate) fn build_lanes_shape(mut buf: Shape, input: &LanesPaintInput<'_>) -> 
         buf = buf.line([x, 0.0], [x, vh], 1.0, LineCap::Butt, color);
     }
 
+    if bands.is_empty() || input.clips.is_empty() {
+        return buf;
+    }
+
+    let track_bands = match track_band_map {
+        Some(map) => TrackBands::Map(map),
+        None => TrackBands::Inline { tracks: input.tracks, bands: &bands },
+    };
+
     let (vis_start, vis_end) =
         visible_frame_range(input.scroll_frame, input.px_per_frame, vw, 8.0);
 
-    let mut overrides: BTreeMap<&ClipId, (&TrackId, Frame, Frame, bool)> = BTreeMap::new();
+    let overrides = ClipOverrides::from_preview(input.preview);
     let preview_invalid = input.preview.is_some_and(|p| p.rejection.is_some());
-    if let Some(prev) = input.preview {
-        overrides.insert(
-            &prev.primary_diff.clip_id,
-            (
-                &prev.primary_diff.after_track_id,
-                prev.primary_diff.after_start,
-                prev.primary_diff.after_duration,
-                false,
-            ),
-        );
-        for d in &prev.ripple_diffs {
-            overrides.insert(&d.clip_id, (&d.after_track_id, d.after_start, d.after_duration, true));
-        }
-    }
 
     for clip in input.clips {
-        let ov = overrides.get(&clip.id).copied();
+        let ov = overrides.get(&clip.id);
 
         // Paint original ghost when clip is actively previewed at a different position/duration.
         if ov.is_some()
             && clip.end() >= vis_start
             && clip.start <= vis_end
-            && let Some(&(orig_y, orig_h)) = track_bands.get(&clip.track_id)
+            && let Some((orig_y, orig_h)) = track_bands.get(&clip.track_id)
         {
             let gx0 = frame_to_x(clip.start as f64, input.scroll_frame, input.px_per_frame).max(-2.0);
             let gx1 = frame_to_x(clip.end() as f64, input.scroll_frame, input.px_per_frame).min(vw + 2.0);
@@ -296,7 +294,7 @@ pub(crate) fn build_lanes_shape(mut buf: Shape, input: &LanesPaintInput<'_>) -> 
         if eff_end < vis_start || eff_start > vis_end {
             continue;
         }
-        let Some(&(lane_y, lane_h)) = track_bands.get(eff_track) else {
+        let Some((lane_y, lane_h)) = track_bands.get(eff_track) else {
             continue;
         };
 
@@ -361,6 +359,81 @@ pub(crate) fn build_lanes_shape(mut buf: Shape, input: &LanesPaintInput<'_>) -> 
     }
 
     buf
+}
+
+/// Upper bound on linear-scan entries before promoting a per-frame ID lookup to SipHash `HashMap`.
+const SMALL_LOOKUP_LIMIT: usize = 16;
+
+enum TrackBands<'a> {
+    Inline { tracks: &'a [TimelineTrack], bands: &'a [TrackBand] },
+    Map(HashMap<&'a TrackId, (f32, f32)>),
+}
+
+impl TrackBands<'_> {
+    #[inline]
+    fn get(&self, id: &TrackId) -> Option<(f32, f32)> {
+        match self {
+            Self::Inline { tracks, bands } => {
+                // Reverse scan preserves last-wins parity with `BTreeMap::insert` on duplicate IDs.
+                let band = bands.iter().rev().find(|band| &tracks[band.track_index].id == id)?;
+                Some((band.y, band.height))
+            }
+            Self::Map(map) => map.get(id).copied(),
+        }
+    }
+}
+
+type ClipOverride<'a> = (&'a TrackId, Frame, Frame, bool);
+
+enum ClipOverrides<'a> {
+    None,
+    Inline(&'a TimelineDragPreview),
+    Map(HashMap<&'a ClipId, ClipOverride<'a>>),
+}
+
+impl<'a> ClipOverrides<'a> {
+    fn from_preview(preview: Option<&'a TimelineDragPreview>) -> Self {
+        let Some(prev) = preview else {
+            return Self::None;
+        };
+        if prev.ripple_diffs.len() < SMALL_LOOKUP_LIMIT {
+            return Self::Inline(prev);
+        }
+        let mut map = HashMap::with_capacity(prev.ripple_diffs.len() + 1);
+        map.insert(
+            &prev.primary_diff.clip_id,
+            (
+                &prev.primary_diff.after_track_id,
+                prev.primary_diff.after_start,
+                prev.primary_diff.after_duration,
+                false,
+            ),
+        );
+        for d in &prev.ripple_diffs {
+            map.insert(&d.clip_id, (&d.after_track_id, d.after_start, d.after_duration, true));
+        }
+        Self::Map(map)
+    }
+
+    #[inline]
+    fn get(&self, id: &ClipId) -> Option<ClipOverride<'a>> {
+        match self {
+            Self::None => None,
+            Self::Inline(prev) => {
+                // Reverse scan preserves last-wins parity with inserting `primary_diff` then `ripple_diffs`.
+                if let Some(d) = prev.ripple_diffs.iter().rev().find(|d| &d.clip_id == id) {
+                    return Some((&d.after_track_id, d.after_start, d.after_duration, true));
+                }
+                (&prev.primary_diff.clip_id == id).then_some((
+                    &prev.primary_diff.after_track_id,
+                    prev.primary_diff.after_start,
+                    prev.primary_diff.after_duration,
+                    false,
+                ))
+            }
+            Self::Map(map) => map.get(id).copied(),
+        }
+    }
 }
 
 /// Inputs for building the overlay GPU [`Shape`] (markers, playhead line, active snap guide).
