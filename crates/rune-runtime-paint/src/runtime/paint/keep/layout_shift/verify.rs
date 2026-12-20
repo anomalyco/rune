@@ -51,6 +51,9 @@ use super::*;
         let od = k.drawn[o + d];
         let exp = if let Some(sw) = plan.slack_text {
             [od[0], od[1], sw.new_drawn_w, od[3]]
+        } else if plan.recompute_drawn {
+            let oh = k.inh[o + d];
+            super::contain::recompute_node_drawn(rt, r + d, oh.dx, oh.dy, s)
         } else {
             [expected_drawn_coord(od[0], sp.ddx, s, pow2), expected_drawn_coord(od[1], sp.ddy, s, pow2), od[2], od[3]]
         };
@@ -75,13 +78,18 @@ use super::*;
     }) { differ.push("sticky frames"); }
     let (has_clip, has_layer, has_hover) = ((sp.flags & shift::INNER_CLIP) != 0, (sp.flags & shift::HAS_LAYER) != 0, (sp.flags & shift::INNER_HOVER) != 0);
     let shift_round = (sp.flags & shift::INNER_ROUND) != 0 && sp.mode == shift::ShiftMode::Visible;
-    let (rigid_x, mut layer_end, mut round_end, mut depth, mut inh_diff) = (pixel_snap::quantize_px(plan.entering_rigid_x * s), 0usize, 0usize, 0usize, false);
+    let has_self_contain = (sp.contain & shift::contain::CONTAIN_SELF) != 0;
+    let (rigid_x, mut layer_end, mut round_end, mut self_contain_end, mut depth, mut inh_diff) = (pixel_snap::quantize_px(plan.entering_rigid_x * s), 0usize, 0usize, 0usize, 0usize, false);
     let eff_shift_x = (rigid_x + 0.5).floor();
     let mut stack = [(0usize, None::<pixel_snap::Parent>, false, inh::DEFAULT_GROUP_RECT, (NO_CLIP, NO_CLIP)); MAX_STACK_DEPTH];
     for d in 0..len {
         let (idx, old_idx, n) = (r + d, o + d, rt.tree.node(r + d));
         if has_layer && (k.prev_shift[old_idx].flags & shift::SELF_LAYER) != 0 { layer_end = layer_end.max((k.prev[old_idx].end as usize).saturating_sub(o)); }
         if shift_round && (n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some()) { round_end = round_end.max((k.prev[old_idx].end as usize).saturating_sub(o)); }
+        if has_self_contain && n.vis.cold.get().and_then(|vc| vc.paint_contain) == Some(crate::el::PaintContain::SelfOrigin) {
+            self_contain_end = self_contain_end.max((k.prev[old_idx].end as usize).saturating_sub(o));
+        }
+        let shift_contain_x = sp.ddx != 0.0 && (sp.contain_x_shifted || d < self_contain_end);
         let (ent_sp, ent_steps, ent_gr, ent_clips) = if d == 0 {
             (plan.entering_snap_parent, plan.entering_steps, sp.outer_group_rect, (sp.outer_clip, sp.outer_paint_clip))
         } else {
@@ -90,7 +98,13 @@ use super::*;
             let t = stack[depth - 1]; (t.1, t.2, t.3, t.4)
         };
         let (old_h, steps) = (k.inh[old_idx], ent_steps || n.vis.cold.get().is_some_and(|c| c.motion_snaps));
+        let mut exp_h = old_h;
         let mut exp_cold = old_h.cold.checked_sub(1).map_or(InhCold::DEFAULT, |c| k.inh_cold[c as usize]);
+        if shift_contain_x {
+            exp_h.rigid[0] = shift::shift_offset(old_h.rigid[0], sp.ddx, s, pow2);
+            exp_cold.snap_steady[0] = shift::shift_offset(exp_cold.snap_steady[0], sp.ddx, s, pow2);
+            exp_cold.snap_contain[0] = shift::shift_offset(exp_cold.snap_contain[0], sp.ddx, s, pow2);
+        }
         if has_hover || sp.group_rect_moved {
             exp_cold.group_rect = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
                 shift_group_rect(rt.scene.presented(n.id).unwrap().rect, [old_h.dx, old_h.dy], { let (w, h) = rt.node_size(n); [w, h] }, rt.paint.row_h_at(idx), s, exp_cold.group_hidden.then_some(ent_gr))
@@ -98,10 +112,10 @@ use super::*;
         }
         if sp.fade_origin_changed { (exp_cold.fade_origin, exp_cold.paint_fade_origin) = (sp.outer_fade_origin, sp.outer_paint_fade_origin); }
         if shift_round && d < round_end { shift::layers::shift_rounded_mask(&mut exp_cold.rounded, sp.shift_x, sp.shift_y); }
-        if sp.mode == shift::ShiftMode::Visible && k.seen.get(old_idx).copied().unwrap_or(false) && exp_cold.snap_parent.is_some() {
-            if sp.ddy == 0.0 {
+        if !shift_contain_x && sp.mode == shift::ShiftMode::Visible && k.seen.get(old_idx).copied().unwrap_or(false) && exp_cold.snap_parent.is_some() {
+            if plan.any_gliding {
                 let p = rt.scene.presented(n.id).unwrap();
-                match eval_node_snap_x(rt, n, &p, drawn_to_rx(rt.paint.drawn[idx], s), drawn_to_rx(k.drawn[old_idx], s), exp_cold.snap_parent, ent_sp, steps, k.prev_shift[old_idx].flags, (plan.entering_dx, sp.ddx_px, rigid_x, eff_shift_x), plan.entering_in_scroll, s) {
+                match eval_node_snap_x(rt, n, &p, drawn_to_rx(rt.paint.drawn[idx], s), drawn_to_rx(k.drawn[old_idx], s), exp_cold.snap_parent, ent_sp, steps, k.prev_shift[old_idx].flags, (plan.entering_dx, sp.ddx_px, rigid_x, rigid_x, eff_shift_x), (plan.entering_in_scroll, true, false, false), s) {
                     Some((_, next_sp, _, _)) => exp_cold.snap_parent = next_sp,
                     None => inh_diff = true,
                 }
@@ -123,7 +137,7 @@ use super::*;
                 (intersect(lc, pc), pc)
             }
         } else { k.prev_inh_clips_of(&old_h) };
-        let exp_key = inh_keys(&old_h, k.prev_inh_mod_of(&old_h), &exp_cold, exp_cold.is_default_sans_clip_spill(), (exp_c, exp_pc)).0;
+        let exp_key = inh_keys(&exp_h, k.prev_inh_mod_of(&old_h), &exp_cold, exp_cold.is_default_sans_clip_spill(), (exp_c, exp_pc)).0;
         let act_key = inh_key(&rt.paint.inh_scratch[idx], &rt.paint.inh_mods, &rt.paint.inh_clips, &rt.paint.inh_cold);
         let (cc, cpc) = rt.paint.inh_clips_of(&rt.paint.inh_scratch[idx]);
         if exp_key != act_key || exp_c.map(f32::to_bits) != cc.map(f32::to_bits) || exp_pc.map(f32::to_bits) != cpc.map(f32::to_bits) { inh_diff = true; }

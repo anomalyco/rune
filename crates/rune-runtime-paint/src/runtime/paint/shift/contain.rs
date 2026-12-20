@@ -251,6 +251,121 @@ fn rigid_quant_x_shift_ok(old_x: f32, new_x: f32, ddx_px: f32, s: f32) -> bool {
     new_eff - old_eff == ddx_px && (old_eff - old_q).to_bits() == (new_eff - new_q).to_bits()
 }
 
+/// Verifies `primitives.rs`'s horizontal `contain_shift[0]` and `steady[0]` rounding phases stay
+/// bit-identical across an integer-pixel `ddx_px` containment-origin shift.
+#[inline]
+#[doc(hidden)] pub fn origin_x_phase_eq(
+    old_steady_x: f32,
+    new_steady_x: f32,
+    old_contain_x: f32,
+    new_contain_x: f32,
+    ddx_px: f32,
+    s: f32,
+) -> bool {
+    let old_cpx = old_contain_x * s;
+    let new_cpx = new_contain_x * s;
+    let old_cshift = (old_cpx + 0.5).floor() - old_cpx;
+    let new_cshift = (new_cpx + 0.5).floor() - new_cpx;
+    if old_cshift.to_bits() != new_cshift.to_bits() {
+        return false;
+    }
+    let old_st = pixel_snap::quantize_px(old_steady_x * s);
+    let new_st = pixel_snap::quantize_px(new_steady_x * s);
+    if new_st != old_st + ddx_px {
+        return false;
+    }
+    let old_sshift = (old_st + 0.5).floor() - old_st;
+    let new_sshift = (new_st + 0.5).floor() - new_st;
+    old_sshift.to_bits() == new_sshift.to_bits()
+}
+
+/// Verifies paint-containment invariants for `keep::layout_shift::plan_layout_shift`, where node
+/// presented rects translate by `(ddx, ddy)` while `pinh.dx`/`pinh.dy` stay fixed and
+/// `pinh.rigid[0]` shifts by `ddx` only when an enclosing containment origin shifted rigidly.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn verify_layout_shift(
+    rt: &RuntimeCore,
+    sr: ShiftRec,
+    sr_origin: [f32; 4],
+    pinh: &Inh,
+    pcold: &InhCold,
+    old_entering_cold: &InhCold,
+    old_parent_rigid_x: f32,
+    old_out_rigid_x: f32,
+    (ddx, ddy, ddx_px, ddy_px): (f32, f32, f32, f32),
+    s: f32,
+    pow2: bool,
+) -> Option<ContainPlan> {
+    if !pcold.snap_contain[0].is_finite()
+        || !pcold.snap_contain[1].is_finite()
+        || !pcold.snap_steady[0].is_finite()
+        || !pcold.snap_steady[1].is_finite()
+        || !old_entering_cold.snap_contain[0].is_finite()
+        || !old_entering_cold.snap_steady[0].is_finite()
+    {
+        return None;
+    }
+    let steady_moved =
+        pcold.snap_steady[0].to_bits() != old_entering_cold.snap_steady[0].to_bits();
+    let contain_moved =
+        pcold.snap_contain[0].to_bits() != old_entering_cold.snap_contain[0].to_bits();
+    if steady_moved || contain_moved {
+        if ddy != 0.0
+            || ddx == 0.0
+            || !pinh.rigid[0].is_finite()
+            || !old_parent_rigid_x.is_finite()
+            || !f32_same(old_parent_rigid_x, sr_origin[2])
+            || !f32_same(pinh.rigid[0], shift_offset(sr_origin[2], ddx, s, pow2))
+        {
+            return None;
+        }
+        return verify_shift(
+            rt,
+            sr,
+            sr_origin,
+            pinh,
+            pcold,
+            old_entering_cold,
+            old_out_rigid_x,
+            (ddx, 0.0, ddx_px, 0.0, ddx_px, 0.0),
+            false,
+            s,
+            pow2,
+        );
+    }
+    if !pinh.rigid[0].is_finite()
+        || !f32_same(pinh.rigid[0], sr_origin[2])
+        || pinh.rigid[0].to_bits() != old_parent_rigid_x.to_bits()
+    {
+        return None;
+    }
+    let in_contained = sr.contain != 0
+        || pcold.snap_contain != [0.0; 2]
+        || pcold.snap_steady != [0.0; 2]
+        || old_entering_cold.snap_contain != [0.0; 2]
+        || old_entering_cold.snap_steady != [0.0; 2];
+    if in_contained
+        && (!ddx_px.is_finite()
+            || !ddy_px.is_finite()
+            || ddx_px != ddx_px.trunc()
+            || ddy_px != ddy_px.trunc())
+    {
+        return None;
+    }
+    if sr.contain != 0
+        && ((sr.contain & (CONTAIN_NESTED_MIX | CONTAIN_UNSHIFTABLE)) != 0
+            || ((sr.contain & CONTAIN_SELF) != 0 && (ddy != 0.0 || ddx == 0.0)))
+    {
+        return None;
+    }
+    Some(ContainPlan {
+        contain_x_shifted: false,
+        outer_snap_steady_x: pcold.snap_steady[0],
+        outer_snap_contain_x: pcold.snap_contain[0],
+        snap_layer: 0,
+    })
+}
+
 /// Verifies strict pixel-equivalence invariants for shifting a subtree that either contains
 /// `paint_contain` roots, inherits a shifted horizontal containment origin, or sits inside a
 /// settled `snap_layer != 0`.
@@ -336,22 +451,14 @@ fn rigid_quant_x_shift_ok(old_x: f32, new_x: f32, ddx_px: f32, s: f32) -> bool {
         {
             return None;
         }
-        // Verify `primitives.rs`'s `contain_shift[0]` and `steady` phase stay bit-identical.
-        let old_cpx = old_entering_cold.snap_contain[0] * s;
-        let new_cpx = pcold.snap_contain[0] * s;
-        let old_cshift = (old_cpx + 0.5).floor() - old_cpx;
-        let new_cshift = (new_cpx + 0.5).floor() - new_cpx;
-        if old_cshift.to_bits() != new_cshift.to_bits() {
-            return None;
-        }
-        let old_st = pixel_snap::quantize_px(old_entering_cold.snap_steady[0] * s);
-        let new_st = pixel_snap::quantize_px(pcold.snap_steady[0] * s);
-        if new_st != old_st + ddx_px {
-            return None;
-        }
-        let old_sshift = (old_st + 0.5).floor() - old_st;
-        let new_sshift = (new_st + 0.5).floor() - new_st;
-        if old_sshift.to_bits() != new_sshift.to_bits() {
+        if !origin_x_phase_eq(
+            old_entering_cold.snap_steady[0],
+            pcold.snap_steady[0],
+            old_entering_cold.snap_contain[0],
+            pcold.snap_contain[0],
+            ddx_px,
+            s,
+        ) {
             return None;
         }
     }
