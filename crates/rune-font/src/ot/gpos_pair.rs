@@ -570,7 +570,7 @@ fn apply_pair_loop_direct(
         let left = glyphs[pos];
         if (lookup_mask != 0 && (left.mask & lookup_mask) == 0)
             || (feat_mask != 0 && (left.feat_mask & feat_mask) == 0)
-            || should_skip_opt(header, gdef, left, cached_marks)
+            || should_skip_opt(header, gdef, &left, cached_marks)
         {
             pos += 1;
             continue;
@@ -633,7 +633,7 @@ fn apply_pair_loop_stack_cached(
         let left = glyphs[pos];
         if (lookup_mask != 0 && (left.mask & lookup_mask) == 0)
             || (feat_mask != 0 && (left.feat_mask & feat_mask) == 0)
-            || should_skip_opt(header, gdef, left, cached_marks)
+            || should_skip_opt(header, gdef, &left, cached_marks)
         {
             pos += 1;
             continue;

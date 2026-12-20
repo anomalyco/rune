@@ -13,6 +13,7 @@ use crate::ot::gpos_pair::{
     ParsedPairSubtable, apply_pair_lookup_cached,
 };
 use crate::ot::gsub::MAX_NESTING_DEPTH;
+use crate::ot::gsub_lig::classify_glyph;
 use crate::ot::layout::{
     ATTACH_CURSIVE, ATTACH_MARK, ATTACH_NONE, GlyphInfo, LayoutTable, LookupEntry, LookupHeader,
     coverage_index, lookup_flag, next_glyph, prev_glyph,
@@ -75,34 +76,42 @@ impl<'a> Gpos<'a> {
     pub(crate) fn run_lookups(
         &self, lookups: &[LookupEntry], digests: &[FirstGlyphDigest],
         pair_luts: Option<&GposPairLuts>, direction: Direction, gdef: Option<&Gdef<'_>>,
-        ascii_luts: Option<(&[u16; 128], &[u8; 128])>, outer: OuterContext<'_>,
-        ivs: Option<ItemVariationStore<'_>>, coords: &[F2Dot14], prev_non_mark: &mut Vec<u32>,
-        glyphs: &mut [GlyphInfo], attach_stack: &mut Vec<(u32, u32, i32)>, budget: &mut usize,
+        ascii_luts: Option<(&[u16; 128], &[u8; 128])>, cached_gdef: Option<bool>,
+        outer: OuterContext<'_>, ivs: Option<ItemVariationStore<'_>>, coords: &[F2Dot14],
+        prev_non_mark: &mut Vec<u32>, glyphs: &mut [GlyphInfo],
+        attach_stack: &mut Vec<(u32, u32, i32)>, budget: &mut usize,
     ) -> Result<(), FontError> {
         prev_non_mark.clear();
         try_reserve(prev_non_mark, glyphs.len())?;
         let mut last_non_mark = u32::MAX;
-        let mut has_marks = false;
         let mut run_digest = FirstGlyphDigest::EMPTY;
-        for (i, g) in glyphs.iter_mut().enumerate() {
-            prev_non_mark.push(last_non_mark);
-            let cls = if let Some((cmap_lut, gdef_lut)) = ascii_luts
-                && (g.codepoint as u32) < 128
-                && cmap_lut[g.codepoint as usize] == g.gid.0
-            {
-                GlyphClass::from_raw(u16::from(gdef_lut[g.codepoint as usize]))
-            } else {
-                gdef.map_or(GlyphClass::Unclassified, |gd| gd.glyph_class(g.gid))
-            };
-            debug_assert_eq!(cls, gdef.map_or(GlyphClass::Unclassified, |gd| gd.glyph_class(g.gid)));
-            g.gdef_class = cls as u8;
-            if cls == GlyphClass::Mark {
-                has_marks = true;
-            } else if !g.hidden_ignorable {
-                last_non_mark = i as u32;
+        let has_marks = if let Some(cached) = cached_gdef {
+            for (i, g) in glyphs.iter().enumerate() {
+                prev_non_mark.push(last_non_mark);
+                let cls = GlyphClass::from_raw(u16::from(g.gdef_class));
+                debug_assert_eq!(cls, gdef.map_or(GlyphClass::Unclassified, |gd| gd.glyph_class(g.gid)));
+                debug_assert!(cached || cls != GlyphClass::Mark);
+                if cls != GlyphClass::Mark && !g.hidden_ignorable {
+                    last_non_mark = i as u32;
+                }
+                run_digest.insert_gid(g.gid);
             }
-            run_digest.insert_gid(g.gid);
-        }
+            cached
+        } else {
+            let mut marks = false;
+            for (i, g) in glyphs.iter_mut().enumerate() {
+                prev_non_mark.push(last_non_mark);
+                let cls = classify_glyph(g, gdef, ascii_luts);
+                g.gdef_class = cls as u8;
+                if cls == GlyphClass::Mark {
+                    marks = true;
+                } else if !g.hidden_ignorable {
+                    last_non_mark = i as u32;
+                }
+                run_digest.insert_gid(g.gid);
+            }
+            marks
+        };
         for &entry in lookups {
             if *budget == 0 {
                 break;
@@ -171,7 +180,7 @@ impl<'a> Gpos<'a> {
             {
                 glyphs.len()
             } else {
-                glyphs.iter().filter(|&&g| {
+                glyphs.iter().filter(|g| {
                     !should_skip_slot(g, lookup_mask, feat_mask, gdef, &header, cached_marks)
                 }).count()
             };
@@ -248,7 +257,7 @@ impl<'a> Gpos<'a> {
         let per_sub = if digest.is_some() { miss_cost_per_subtable(header) } else { 0 };
         let mut pos = 0usize;
         while pos < glyphs.len() && *budget > 0 {
-            if should_skip_slot(glyphs[pos], lookup_mask, feat_mask, gdef, header, cached_marks) {
+            if should_skip_slot(&glyphs[pos], lookup_mask, feat_mask, gdef, header, cached_marks) {
                 pos += 1;
                 continue;
             }
@@ -383,7 +392,7 @@ impl<'a> Gpos<'a> {
             if target >= glyphs.len()
                 || target >= matched.match_end
                 || !filter.matches(glyphs[target])
-                || should_skip_opt(&inner, gdef, glyphs[target], cached_marks)
+                || should_skip_opt(&inner, gdef, &glyphs[target], cached_marks)
             {
                 continue;
             }
@@ -703,7 +712,7 @@ fn miss_cost_per_subtable(header: &LookupHeader<'_>) -> usize {
 pub(super) fn should_skip_opt(
     header: &LookupHeader<'_>,
     gdef: Option<&Gdef<'_>>,
-    glyph: GlyphInfo,
+    glyph: &GlyphInfo,
     cached_marks: Option<bool>,
 ) -> bool {
     match cached_marks {
@@ -719,7 +728,7 @@ pub(super) fn should_skip_opt(
 
 #[inline]
 fn should_skip_slot(
-    glyph: GlyphInfo,
+    glyph: &GlyphInfo,
     lookup_mask: u32,
     feat_mask: u64,
     gdef: Option<&Gdef<'_>>,
@@ -755,7 +764,7 @@ pub(super) fn next_glyph_opt(
         return None;
     }
     while i < end {
-        let g = glyphs[i];
+        let g = &glyphs[i];
         if !g.hidden_ignorable
             && !header.should_skip_class(
                 gdef,

@@ -11,6 +11,7 @@ pub(crate) mod gdef;
 pub(crate) mod gpos;
 mod gpos_pair;
 pub(crate) mod gsub;
+mod gsub_lig;
 pub(crate) mod lang;
 pub(crate) mod layout;
 pub(crate) mod normalize;
@@ -27,6 +28,8 @@ mod context_digest_tests;
 mod fast_path_tests;
 #[cfg(test)]
 mod gpos_pair_tests;
+#[cfg(test)]
+mod gsub_lig_tests;
 #[cfg(test)]
 mod lazy_context_tests;
 #[cfg(test)]

@@ -251,6 +251,7 @@ pub struct ShapePlan {
     has_rphf: bool,
     has_thai_ot: bool,
     pub(super) gsub_digests: super::digest::TableDigests,
+    pub(super) gsub_lig_luts: super::gsub_lig::GsubLigLuts,
     pub(super) gpos_digests: super::digest::TableDigests,
     pub(super) gpos_pair_luts: super::gpos_pair::GposPairLuts,
     pub(super) gsub_lookups: Vec<LookupEntry>,
@@ -413,8 +414,10 @@ impl ShapePlan {
         let mut global_features = Vec::new();
         try_reserve(&mut global_features, globals.len())?;
         global_features.extend_from_slice(globals);
+        let active_gsub = gsub.filter(|_| !use_morx);
         let active_gpos = gpos.filter(|_| !use_kerx);
-        let gsub_digests = super::digest::TableDigests::build_gsub(gsub.filter(|_| !use_morx), tv, &mut gsub_lookups)?;
+        let gsub_digests = super::digest::TableDigests::build_gsub(active_gsub, tv, &mut gsub_lookups)?;
+        let gsub_lig_luts = super::gsub_lig::GsubLigLuts::build(active_gsub, tv, gsub_digests.sig(), &gsub_lookups)?;
         let gpos_digests = super::digest::TableDigests::build_gpos(active_gpos, tv, &mut gpos_lookups)?;
         let gpos_pair_luts = super::gpos_pair::GposPairLuts::build(active_gpos, tv, gpos_digests.sig(), &gpos_lookups)?;
         Ok(Self {
@@ -424,6 +427,7 @@ impl ShapePlan {
             has_rphf,
             has_thai_ot,
             gsub_digests,
+            gsub_lig_luts,
             gpos_digests,
             gpos_pair_luts,
             gsub_lookups,
@@ -656,7 +660,8 @@ impl ShapePlan {
 
         #[cfg(feature = "aat")]
         self.aat.apply_morx(tv, is_rtl, features, input_len, max_len, &mut buf.glyphs)?;
-        if !self.has_morx() {
+        let ascii_luts = tv.ascii_luts();
+        let cached_gdef = if !self.has_morx() {
             complex::preprocess(
                 self.complex, self.script, cmap, outer, &mut buf.glyphs,
                 &mut buf.complex_scratch, self.has_thai_ot, max_len,
@@ -664,11 +669,13 @@ impl ShapePlan {
             let gsub = if self.gsub_lookups.is_empty() { None } else { tv.gsub()? };
             complex::run_gsub(
                 self.complex, self.script, cmap, gsub, &self.gsub_lookups,
-                self.gsub_digests.for_view(tv), gdef.as_ref(), outer, has_fraction,
-                &mut buf.glyphs, &mut buf.complex_scratch, &mut buf.next_lig_id,
-                &mut buf.gsub_edits, self.has_rphf, max_len, &mut budget,
-            )?;
-        }
+                self.gsub_digests.for_view(tv), self.gsub_lig_luts.for_view(tv), gdef.as_ref(),
+                ascii_luts, outer, has_fraction, &mut buf.glyphs, &mut buf.complex_scratch,
+                &mut buf.next_lig_id, &mut buf.gsub_edits, self.has_rphf, max_len, &mut budget,
+            )?
+        } else {
+            None
+        };
 
         let has_hidden_ignorables = mark_hidden_default_ignorables(cmap, &mut buf.glyphs);
         if input_monotone {
@@ -710,8 +717,8 @@ impl ShapePlan {
         if !self.gpos_lookups.is_empty() && let Some(gpos) = tv.gpos()? {
             gpos.run_lookups(
                 &self.gpos_lookups, self.gpos_digests.for_view_gpos(tv),
-                self.gpos_pair_luts.for_view(tv), shaping_dir, gdef.as_ref(), tv.ascii_luts(),
-                outer, ivs, coords, &mut buf.prev_non_mark, &mut buf.glyphs,
+                self.gpos_pair_luts.for_view(tv), shaping_dir, gdef.as_ref(), ascii_luts,
+                cached_gdef, outer, ivs, coords, &mut buf.prev_non_mark, &mut buf.glyphs,
                 &mut buf.attach_stack, &mut gpos_budget,
             )?;
         }
