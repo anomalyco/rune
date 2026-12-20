@@ -641,21 +641,25 @@ fn match_plain_same_slot(
             let old_child = &old_nodes[oi + 1 + k];
             if !child.children.is_empty()
                 || old_child.parent() != Some(oi)
-                || old_child.cold.get().is_some() || old_child.has_inline_transition()
+                || old_child.cold.get().is_some()
+                || !old_child.layout_flags.plain_motion_matches(&child.cold)
                 || !opt_bytes_eq(old_child.key.as_deref().map(str::as_bytes), child.key.as_bytes())
             {
                 return None;
             }
-            if let (Some(nt), Some(ot)) = (child.text.as_deref(), old_child.text())
-                && !nt.content_eq(ot)
-            {
-                if !defer_patch::can_patch_child(
-                    child, old_child, old_nodes[oi].taffy, matched.lang_idx, t.taffy,
-                    patch_mask != 0,
-                ) {
+            if let (Some(nt), Some(ot)) = (child.text.as_deref(), old_child.text()) {
+                if nt.is_input_plain_content() || ot.is_input_plain_content() {
                     return None;
                 }
-                patch_mask |= 1u8 << k;
+                if !nt.content_eq(ot) {
+                    if !defer_patch::can_patch_child(
+                        child, old_child, old_nodes[oi].taffy, matched.lang_idx, t.taffy,
+                        patch_mask != 0,
+                    ) {
+                        return None;
+                    }
+                    patch_mask |= 1u8 << k;
+                }
             }
         }
         let child_in_row = match at.in_row {
@@ -863,6 +867,39 @@ mod tests {
             defer_patch::match_plain_text(&wrapped_same, &old_keyed, false, ContentCheck::KnownEqual, scale_bits, None),
             TextMatch::Mismatch
         );
+    }
+
+    #[test]
+    fn match_plain_text_rejects_input_plain_content() {
+        let scale_bits = 1.0f32.to_bits();
+        let make = |s: &'static str, input_plain: bool, shape: Option<bool>| {
+            let mut spec = TextSpec::new(TextStr::from_static(s));
+            match shape {
+                Some(true) => spec.defer_shape_at_scale(scale_bits),
+                Some(false) => spec.set_shape(Some((scale_bits, 1))),
+                None => {}
+            }
+            spec.set_input_plain_content(input_plain);
+            spec
+        };
+        let checks = [
+            ContentCheck::Unchecked,
+            ContentCheck::KnownEqual,
+            ContentCheck::KnownDifferDefer,
+        ];
+        for (new_in, old_in) in [(true, false), (false, true), (true, true)] {
+            for old_def in [false, true] {
+                let new_t = make("", new_in, None);
+                let old_t = make("alpha", old_in, Some(old_def));
+                for check in checks {
+                    assert_eq!(
+                        defer_patch::match_plain_text(&new_t, &old_t, old_def, check, scale_bits, None),
+                        TextMatch::Mismatch,
+                        "new_in={new_in} old_in={old_in} old_def={old_def} check={check:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
