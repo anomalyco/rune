@@ -25,13 +25,12 @@ impl<T: std::fmt::Debug> std::hash::Hash for HashFmt<T> {
 
 #[inline]
 pub(in crate::markdown) fn hash_style(s: &MarkdownStyle, include_text_width: bool, state: &mut impl std::hash::Hasher) {
-    state.write_u64(hash_style_u64(s, include_text_width));
+    hash_style_dyn(s, include_text_width, state);
 }
 
 #[inline(never)]
-fn hash_style_u64(s: &MarkdownStyle, include_text_width: bool) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    let state = &mut hasher;
+fn hash_style_dyn(s: &MarkdownStyle, include_text_width: bool, mut sink: &mut dyn std::hash::Hasher) {
+    let state = &mut sink;
     let MarkdownStyle {
             text,
             muted,
@@ -198,7 +197,6 @@ fn hash_style_u64(s: &MarkdownStyle, include_text_width: bool) -> u64 {
         (font, f32_bits(max_width), f32_bits(min_scale), max_items, hover, hover_neighbours).hash(state);
         #[cfg(feature = "mermaid")]
         diagram_flowchart.hash(state);
-    std::hash::Hasher::finish(state)
 }
 
 impl std::hash::Hash for MarkdownStyle {

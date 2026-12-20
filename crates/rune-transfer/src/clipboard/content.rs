@@ -44,13 +44,25 @@ struct ClipboardExtras {
 }
 
 #[derive(Clone, Default)]
-pub struct ClipboardContent {
-    // Wiped as they go, eight bytes a write: a 1.7 MB paste's text is gone in a tenth of a
-    // millisecond, where `Zeroizing`'s byte at a time took most of one in the paste's frame.
-    pub(super) text: Wiped,
-    // Cold rich/metadata tail boxed lazily so plain-text copy/paste allocates nothing and
-    // `ClipboardContent` stays 32 B inline inside `Action` / `ActionQueue`.
-    extras: Option<Box<ClipboardExtras>>,
+struct ExtrasSlot(Option<Box<ClipboardExtras>>);
+
+const _: () = assert!(std::mem::size_of::<ExtrasSlot>() == std::mem::size_of::<Option<Box<ClipboardExtras>>>());
+
+impl ExtrasSlot {
+    #[inline(always)]
+    fn as_deref(&self) -> Option<&ClipboardExtras> {
+        self.0.as_deref()
+    }
+
+    #[inline(always)]
+    fn as_deref_mut(&mut self) -> Option<&mut ClipboardExtras> {
+        self.0.as_deref_mut()
+    }
+
+    #[inline(always)]
+    fn get_or_insert_with(&mut self, f: impl FnOnce() -> Box<ClipboardExtras>) -> &mut Box<ClipboardExtras> {
+        self.0.get_or_insert_with(f)
+    }
 }
 
 #[cold]
@@ -59,13 +71,25 @@ fn drop_extras(extras: Box<ClipboardExtras>) {
     drop(extras);
 }
 
-impl Drop for ClipboardContent {
+impl Drop for ExtrasSlot {
     #[inline]
     fn drop(&mut self) {
-        if let Some(extras) = self.extras.take() {
+        if let Some(extras) = self.0.take() {
             drop_extras(extras);
         }
     }
+}
+
+#[derive(Clone, Default)]
+pub struct ClipboardContent {
+    // Wiped as they go, eight bytes a write: a 1.7 MB paste's text is gone in a tenth of a
+    // millisecond, where `Zeroizing`'s byte at a time took most of one in the paste's frame.
+    pub(super) text: Wiped,
+    // Cold rich/metadata tail boxed lazily so plain-text copy/paste allocates nothing and
+    // `ClipboardContent` stays 32 B inline inside `Action` / `ActionQueue`.
+    // Wrapped in `ExtrasSlot` (instead of `impl Drop for ClipboardContent`) so `text` stays
+    // wiped first in declaration order before `extras` drops.
+    extras: ExtrasSlot,
 }
 impl PartialEq for ClipboardContent {
     fn eq(&self, other: &Self) -> bool {
@@ -102,7 +126,7 @@ pub struct ReadForms {
 
 impl ClipboardContent {
     /// Plain text, the form every app can paste. Empty when only other forms carry content.
-    pub fn new(text: impl Into<String>) -> Self { Self { text: Wiped(text.into()), extras: None } }
+    pub fn new(text: impl Into<String>) -> Self { Self { text: Wiped(text.into()), ..Self::default() } }
     /// Assembles clipboard content from raw forms, enforcing [`MAX_RICH_BYTES`](super::html::MAX_RICH_BYTES)
     /// for HTML and RTF and [`MAX_IMAGE_BYTES`] for a PNG image in one place.
     ///
@@ -373,7 +397,7 @@ impl From<&str> for ClipboardContent {
     fn from(text: &str) -> Self { Self::new(text) }
 }
 impl From<Zeroizing<String>> for ClipboardContent {
-    fn from(mut text: Zeroizing<String>) -> Self { Self { text: Wiped(std::mem::take(&mut *text)), extras: None } }
+    fn from(mut text: Zeroizing<String>) -> Self { Self { text: Wiped(std::mem::take(&mut *text)), ..Self::default() } }
 }
 impl std::fmt::Debug for ClipboardContent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
