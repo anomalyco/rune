@@ -13,6 +13,14 @@ pub const STOP_FADE_BIAS: f32 = 131_072.0;
 
 #[inline]
 pub fn pack_fade(width: [f32; 4], origin: [f32; 4], clip: [f32; 4]) -> [u32; 4] {
+    if (width[0].to_bits() | width[1].to_bits() | width[2].to_bits() | width[3].to_bits()) == 0 {
+        return [0; 4];
+    }
+    pack_fade_slow(width, origin, clip)
+}
+
+#[inline(never)]
+fn pack_fade_slow(width: [f32; 4], origin: [f32; 4], clip: [f32; 4]) -> [u32; 4] {
     // A negative width is a linear ramp (`El::clip_fade_linear`); `width > STOP_FADE_BIAS` tags
     // an edge using explicit piecewise-linear stops (`ScrollFade::stops`, bit 7 of its offset byte).
     let pack_edge = |w_in: f32, distance: f32| -> (u32, u8) {

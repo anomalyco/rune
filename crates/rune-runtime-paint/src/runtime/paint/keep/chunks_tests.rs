@@ -288,3 +288,105 @@ fn verbatim_copy_spans_skip_and_invalidate_conservatively() {
     let mut c_loop = 0;
     assert!(try_skip_verbatim_chunk(&prev_insts, &patched_prev, &[(0, 0, 5)], &mut c_loop, 1, 1, 1).is_none());
 }
+
+#[test]
+fn uniform_glyph_run_detects_all_128_byte_flips_and_matches_bounds_oracle() {
+    let glyph = |sid: u16, rect: [f32; 4], uv0: [f32; 2], page: f32, clip: [f32; 4]| {
+        let mut g = inst_of(Kind::Glyph, sid, rect, clip);
+        g.fill = [0.2, 0.4, 0.6, 1.0];
+        g.params[2] = page;
+        g.params[3] = 1.25;
+        g.uv = [uv0[0], uv0[1], 0.0, 0.0];
+        g
+    };
+    let run = [
+        glyph(1, [10.0, 20.0, 8.0, 14.0], [4.0, 8.0], 0.0, NO_CLIP),
+        glyph(1, [18.0, 20.0, 9.0, 14.0], [16.0, 8.0], 0.0, NO_CLIP),
+        glyph(1, [27.0, 20.0, 7.0, 14.0], [32.0, 8.0], 1.0, NO_CLIP),
+        glyph(1, [34.0, 20.0, 8.0, 14.0], [48.0, 8.0], 1.0, NO_CLIP),
+    ];
+    let d0 = chunk_digest(&run);
+    assert_eq!(d0, chunk_digest(&run));
+    assert_ne!(d0, chunk_digest(&run[..3]));
+    assert_ne!(d0, chunk_digest(&run[..1]));
+
+    // Every single byte (0..128) on head and body glyphs affects the digest (breaking runs on the 12 template u64s).
+    for idx in [0usize, 1, 2] {
+        for byte in 0..128usize {
+            for bit in [0u8, 7] {
+                let mut m = run;
+                bytemuck::bytes_of_mut(&mut m[idx])[byte] ^= 1u8 << bit;
+                assert_ne!(chunk_digest(&m), d0, "missed flip idx={idx} byte={byte} bit={bit}");
+            }
+        }
+    }
+
+    // Signed zero distinctions across head and body glyphs (including params[0] = -0.0).
+    for idx in [0usize, 1] {
+        let mut neg_x = run; neg_x[idx].rect[0] = 0.0;
+        let base_z = chunk_digest(&neg_x);
+        neg_x[idx].rect[0] = -0.0;
+        assert_ne!(chunk_digest(&neg_x), base_z, "rect signed zero idx={idx}");
+        let mut neg_rot = run; neg_rot[idx].params[0] = -0.0;
+        assert_ne!(chunk_digest(&neg_rot), d0, "params[0] signed zero idx={idx}");
+    }
+
+    // Swapping head/body or adjacent body glyphs changes the digest.
+    let mut swap01 = run; swap01.swap(0, 1);
+    let mut swap12 = run; swap12.swap(1, 2);
+    assert_ne!(chunk_digest(&swap01), d0);
+    assert_ne!(chunk_digest(&swap12), d0);
+
+    // rebuild_spatial_draw_chunks_inner matches chunk_digest and oracle_bounds across standalone, bracketed, and split runs.
+    let mixed = vec![
+        inst_of(Kind::Rect, 1, [0.0, 0.0, 4.0, 4.0], NO_CLIP),
+        run[0], run[1], run[2], run[3],
+        inst_of(Kind::Rect, 1, [50.0, 20.0, 2.0, 14.0], NO_CLIP),
+        glyph(2, [5.0, 5.0, 6.0, 8.0], [1.0, 2.0], 0.0, NO_CLIP),
+    ];
+    let mut sp = test_spatial_tree(2);
+    rebuild_spatial_draw_chunks_inner(&mixed, &mut sp, (1, 1, 0, mixed.len()), &[], None);
+    assert_eq!(sp.draw_chunks.len(), 2);
+    assert_eq!(sp.prev_draw_chunks[0].digest, chunk_digest(&mixed[..6]));
+    assert_eq!(sp.draw_chunks[0].local_bounds, oracle_bounds(&mixed[..6]));
+    assert_eq!(sp.prev_draw_chunks[1].digest, chunk_digest(&mixed[6..]));
+    assert_eq!(sp.draw_chunks[1].local_bounds, oracle_bounds(&mixed[6..]));
+
+    // Edge cases for deferred bounds vs oracle_bounds (rotation, NaN, Inf, LOCAL_COORD_LIMIT, sub-ULP width, negative coords, clip edges).
+    let mut rot0 = glyph(1, [10.0, 10.0, 12.0, 16.0], [0.0, 0.0], 0.0, NO_CLIP);
+    rot0.params[0] = 0.5;
+    let mut rot1 = glyph(1, [24.0, 10.0, 12.0, 16.0], [8.0, 0.0], 0.0, NO_CLIP);
+    rot1.params[0] = 0.5;
+    let mut unknown = Instance::zeroed();
+    unknown.params[1] = 99.0;
+    let lim = 1.0e8_f32;
+    let tight = [10.0, 10.0, 30.0, 30.0];
+    let clim = lim - 16.0;
+    let cases = [
+        vec![glyph(1, [-40.25, -12.5, 8.5, 10.25], [0.0, 0.0], 0.0, NO_CLIP), glyph(1, [-5.0, 3.0, 6.0, 7.0], [8.0, 0.0], 0.0, NO_CLIP)],
+        vec![glyph(1, [12.0, 12.0, 8.0, 8.0], [0.0, 0.0], 0.0, tight), glyph(1, [25.0, 25.0, 10.0, 10.0], [8.0, 0.0], 0.0, tight)],
+        vec![glyph(1, [10.0, 10.0, 8.0, 8.0], [0.0, 0.0], 0.0, [5.0, 5.0, 5.0, 20.0]), glyph(1, [20.0, 10.0, 8.0, 8.0], [8.0, 0.0], 0.0, [5.0, 5.0, 5.0, 20.0])],
+        vec![glyph(1, [1.0e6, 0.0, 1.0e-3, 10.0], [0.0, 0.0], 0.0, NO_CLIP), glyph(1, [1.0e6, 0.0, 1.0e-3, 10.0], [8.0, 0.0], 0.0, NO_CLIP)],
+        vec![glyph(1, [10.0, 10.0, 0.0, 10.0], [0.0, 0.0], 0.0, NO_CLIP), glyph(1, [12.0, 12.0, -4.0, 10.0], [8.0, 0.0], 0.0, NO_CLIP)],
+        vec![glyph(1, [10.0, 10.0, 8.0, 8.0], [0.0, 0.0], 0.0, NO_CLIP), glyph(1, [f32::NAN, 10.0, 8.0, 8.0], [8.0, 0.0], 0.0, NO_CLIP)],
+        vec![glyph(1, [10.0, 10.0, 8.0, 8.0], [0.0, 0.0], 0.0, NO_CLIP), glyph(1, [f32::INFINITY, 10.0, 8.0, 8.0], [8.0, 0.0], 0.0, NO_CLIP)],
+        vec![glyph(1, [lim - 32.0, 0.0, 16.0, 10.0], [0.0, 0.0], 0.0, [-lim, -lim, lim, lim]), glyph(1, [lim - 16.0, 0.0, 16.0, 10.0], [8.0, 0.0], 0.0, [-lim, -lim, lim, lim])],
+        vec![glyph(1, [-clim, 0.0, 16.0, 10.0], [0.0, 0.0], 0.0, [-clim, -clim, clim, clim]), glyph(1, [clim - 16.0, 0.0, 16.0, 10.0], [8.0, 0.0], 0.0, [-clim, -clim, clim, clim])],
+        vec![rot0, rot1],
+        vec![unknown, glyph(0, [10.0, 10.0, 8.0, 8.0], [0.0, 0.0], 0.0, NO_CLIP), glyph(0, [20.0, 10.0, 8.0, 8.0], [8.0, 0.0], 0.0, NO_CLIP)],
+    ];
+    for (ci, slice) in cases.iter().enumerate() {
+        let mut spt = test_spatial_tree(2);
+        rebuild_spatial_draw_chunks_inner(slice, &mut spt, (2, ci as u64, 0, slice.len()), &[], None);
+        assert_eq!(spt.draw_chunks.len(), 1, "case {ci}");
+        assert_eq!(spt.draw_chunks[0].local_bounds, oracle_bounds(slice), "bounds case {ci}");
+        assert_eq!(spt.prev_draw_chunks[0].digest, chunk_digest(slice), "digest case {ci}");
+    }
+
+    // Ineligible Kind::Layer immediately after a uniform glyph run fails closed.
+    let mut with_layer = run.to_vec();
+    with_layer.push(inst_of(Kind::Layer, 1, [0.0, 0.0, 10.0, 10.0], NO_CLIP));
+    let mut sp_layer = test_spatial_tree(1);
+    rebuild_spatial_draw_chunks_inner(&with_layer, &mut sp_layer, (3, 1, 0, with_layer.len()), &[], None);
+    assert!(sp_layer.draw_chunks.is_empty() && sp_layer.has_layer_effects_in_chunks);
+}

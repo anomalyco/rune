@@ -20,8 +20,14 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
         let &TextLeaf {
             i, s, srgb, o, color, tk, raster, scale_motion, place_masks, direct, rest_origin, glide, clip, fade, shown, shown_x, selected_ink, ..
         } = leaf;
+        let cur_sid = self.paint.spatial.cur_sid();
         let spatial_open = self.paint.spatial.has_open();
         let cycles_open = self.paint.keep.or_init().cycles.open.is_some();
+        let can_pretag = cur_sid != 0
+            && !cycles_open
+            && !self.paint.spatial.needs_retry
+            && !self.paint.is_capturing_retained()
+            && opening.is_none();
         let base_cull = glyph_cull_clip(clip, shown, shown_x, spatial_open, cycles_open);
         let base_cull_empty = spatial_open
             && !cycles_open
@@ -101,6 +107,13 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                 && has_plain_paragraph_bytes(spec)
         });
         let packed_fade = crate::render::pack_fade(fade, clip, clip);
+        let kind_param = if can_pretag {
+            rune_paint::pack_kind_spatial(rune_paint::Kind::Glyph, cur_sid)
+        } else {
+            rune_paint::KIND_GLYPH
+        };
+        let pretag_start = self.instances.len();
+        let mut all_pretagged = can_pretag;
         let color_spans = spec.spans.as_color_spans();
         let color_spans_disjoint = spec.spans.proof().is_sorted_disjoint();
         for piece in flow.pieces_in(leaf.rows.start, leaf.rows.end) {
@@ -238,7 +251,7 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                         n.id, piece.index, glide_key, layout_id, key, origin, base_cull, tk, raster, page_gens_ref, cycles_open,
                 ) {
                     Ok(Some(d)) => {
-                        *glyph_count += d.emit_into_culled(instances, &mut keep.cycles, clip, base_cull, packed_fade);
+                        *glyph_count += d.emit_into_culled(instances, &mut keep.cycles, clip, base_cull, packed_fade, kind_param);
                         d.pages.iter().for_each(|&(page, texels)| text_sys.touch_quad(page, texels));
                         #[cfg(any(test, feature = "test-helpers"))]
                         {
@@ -254,7 +267,7 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                         n.id, piece.index, glide_key, layout_id, key, origin, base_cull, tk, raster, page_gens_ref, cycles_open,
                     )
                 {
-                    *glyph_count += d.emit_into_culled(instances, &mut keep.cycles, clip, base_cull, packed_fade);
+                    *glyph_count += d.emit_into_culled(instances, &mut keep.cycles, clip, base_cull, packed_fade, kind_param);
                     d.pages.iter().for_each(|&(page, texels)| text_sys.touch_quad(page, texels));
                     #[cfg(any(test, feature = "test-helpers"))]
                     {
@@ -369,6 +382,7 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                         x_band: x_cull_band.clone(),
                         reveal: piece_reveal,
                     };
+                    all_pretagged = false;
                     effects::paint_text_effects(
                         leaf,
                         &ep,
@@ -565,7 +579,7 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                         cached_ink = (q.ink, None, base_exp);
                         (base, base_exp)
                     };
-                    let mut g = blend::glyph(q, f, clip, fade);
+                    let mut g = blend::glyph_packed(q, f, clip, packed_fade, kind_param);
                     g.params[3] = exp;
                     let g = zoom_glyph(g, origin, r_origin, zoom);
                     cull = [cull[0].min(x1), cull[1].min(y1), cull[2].max(x0), cull[3].max(y0)];
@@ -652,6 +666,7 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                         self.paint.gradient_glyphs.or_insert(),
                         &mut self.images,
                     ) {
+                        all_pretagged = false;
                         self.instances.push(zoom_glyph(inst, origin, r_origin, zoom));
                         *glyph_count += 1;
                     }
@@ -663,10 +678,11 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                     f = f.map(|v| v * reveal_a);
                 }
                 if q.color == 0 && !custom_override && !faded {
-                    let mut g = blend::glyph(q, f, clip, fade);
+                    let mut g = blend::glyph_packed(q, f, clip, packed_fade, kind_param);
                     g.params[3] = span_exp;
                     self.instances.push(zoom_glyph(g, origin, r_origin, zoom));
                 } else {
+                    all_pretagged = false;
                     self.instances.extend(glyph_or_image(q, &self.text, &mut self.images, f, clip, fade)
                         .map(|g| zoom_glyph(g, origin, r_origin, zoom)));
                 }
@@ -727,6 +743,9 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                     }
                 }
             }
+        }
+        if all_pretagged && self.instances.len() > pretag_start {
+            self.paint.spatial.pretagged = (cur_sid, pretag_start..self.instances.len());
         }
     }
 }

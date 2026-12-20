@@ -3,7 +3,8 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    STOP_FADE_BIAS, f32_to_f16_bits, pack_clip_radii, pack_fade, shader_consts, unpack_clip_radii,
+    STOP_FADE_BIAS, f32_to_f16_bits, pack_clip_radii, pack_fade, pack_fade_slow, shader_consts,
+    unpack_clip_radii,
 };
 
 fn pack_fade_ref(width: [f32; 4], origin: [f32; 4], clip: [f32; 4]) -> [u32; 4] {
@@ -103,6 +104,35 @@ fn pack_fade_handles_nan_infinities_non_finite_distance_and_neg_zero() {
     assert_eq!(all_inf[1], pair);
     assert_eq!(all_inf[2], u32::from_le_bytes([127, 0, 127, 0]));
     assert_eq!(all_inf[3], 0);
+}
+
+#[test]
+fn pack_fade_zero_fast_path_matches_slow_path_bit_for_bit() {
+    let edges = [
+        ([0.0; 4], [0.0; 4]),
+        ([-12.5, 4.0, 100.0, 200.0], [0.0, 10.0, 90.0, 180.0]),
+        ([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0], [f32::NEG_INFINITY, f32::INFINITY, f32::NAN, 1.0]),
+    ];
+    for (o, c) in edges {
+        assert_eq!(pack_fade([0.0; 4], o, c), [0; 4]);
+        assert_eq!(pack_fade([0.0; 4], o, c), pack_fade_slow([0.0; 4], o, c));
+        for lane in 0..4 {
+            let mut neg = [0.0f32; 4];
+            neg[lane] = -0.0;
+            let got = pack_fade(neg, o, c);
+            assert_eq!(got, pack_fade_slow(neg, o, c), "lane={lane}");
+            assert_ne!(got, [0; 4], "lane={lane} must preserve -0.0");
+        }
+        assert_eq!(pack_fade([-0.0; 4], o, c), pack_fade_slow([-0.0; 4], o, c));
+        assert_eq!(pack_fade([-0.0; 4], o, c), [0x8000_8000, 0x8000_8000, 0, 0]);
+        for w in [
+            [f32::from_bits(1), 0.0, 0.0, 0.0],
+            [0.0, -8.0, 12.0, STOP_FADE_BIAS + 4.0],
+            [f32::NAN, 0.0, 0.0, 0.0],
+        ] {
+            assert_eq!(pack_fade(w, o, c), pack_fade_slow(w, o, c), "w={w:?}");
+        }
+    }
 }
 
 #[test]

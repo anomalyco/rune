@@ -796,3 +796,73 @@ fn spatial_retry_preserves_paint_keep_on_unrelated_subtree() {
     on.core_mut().close_spatial_scopes_for_node(Some(s2_idx), true);
     assert!(!on.core().paint.spatial.needs_retry && !on.core().paint.keep.or_init().off_once && on.core().paint.keep.or_init().recording);
 }
+
+#[test]
+fn pretagged_range_skips_matching_glyphs_and_falls_back_on_mismatch_or_spill() {
+    use rune_paint::{Instance, KIND_GLYPH, KIND_LAYER, KIND_RECT, Kind, NO_CLIP, pack_kind_spatial};
+    let mk_inst = |p1: f32| Instance {
+        rect: [0.0, 0.0, 10.0, 10.0], radii: [0.0; 4], fill: [1.0; 4], border: [0.0; 4],
+        params: [0.0, p1, 0.0, 1.0], uv: [0.0; 4], clip: NO_CLIP, fade: [0; 4],
+    };
+    let mut rt = with_spatial_nodes_enabled(true, || {
+        let mut r = Runtime::new((), |_: &(), _: &mut Cx<()>| -> El {
+            col().size(160.0, 120.0).child(
+                col().key("sc").size(160.0, 50.0).shrink_by(0.0).scroll(ScrollSpec::default())
+                    .child(el().key("leaf").size(120.0, 120.0).shrink_by(0.0).fill(palette(0))),
+            )
+        }, (160.0, 120.0), Env::new(true, 1.0));
+        r.frame(0.0); r.frame(1.0 / 60.0); r
+    });
+    let leaf_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("leaf")).unwrap();
+    let sc_idx = rt.core().paint.spatial.entries[1].node_idx;
+    let core = rt.core_mut();
+    let tagged_g = pack_kind_spatial(Kind::Glyph, 1);
+
+    // Matching pretagged sub-range tags surrounding rects and clears pretagged.
+    core.instances = vec![mk_inst(KIND_RECT), mk_inst(tagged_g), mk_inst(tagged_g), mk_inst(KIND_RECT)];
+    core.paint.spatial.active_stack.push((sc_idx, 1));
+    core.paint.spatial.pretagged = (1, 1..3);
+    core.tag_spatial_node_instances(leaf_idx, 0, false);
+    assert_eq!(core.paint.spatial.pretagged, (0, 0..0));
+    assert_eq!(core.instances[0].spatial_id(), 1);
+    assert_eq!(core.instances[1].params[1].to_bits(), tagged_g.to_bits());
+    assert_eq!(core.instances[2].params[1].to_bits(), tagged_g.to_bits());
+    assert_eq!(core.instances[3].spatial_id(), 1);
+
+    // Mismatched sid, out-of-bounds, reversed, and pre-first_instance ranges fall back to tagging all.
+    for (first, bad) in [(0, (2, 1..3)), (0, (1, 1..9)), (0, (1, 3..1)), (1, (1, 0..2))] {
+        core.instances = vec![mk_inst(KIND_GLYPH); 4];
+        core.paint.spatial.pretagged = bad.clone();
+        core.tag_spatial_node_instances(leaf_idx, first, false);
+        assert_eq!(core.paint.spatial.pretagged, (0, 0..0));
+        assert!(core.instances[first..].iter().all(|q| q.params[1].to_bits() == tagged_g.to_bits()), "first={first} bad={bad:?}");
+    }
+
+    // Blocked node spills and clears pretagged without tagging.
+    core.instances = vec![mk_inst(KIND_RECT), mk_inst(tagged_g)];
+    core.paint.spatial.pretagged = (1, 1..2);
+    core.tag_spatial_node_instances(leaf_idx, 0, true);
+    assert!(core.paint.spatial.needs_retry && core.paint.spatial.active_stack.is_empty());
+    assert_eq!(core.paint.spatial.pretagged, (0, 0..0));
+    assert_eq!(core.instances[0].spatial_id(), 0);
+
+    // Trailing Kind::Layer outside the skipped glyph range still triggers spill.
+    core.paint.spatial.needs_retry = false;
+    core.paint.spatial.spilled_nodes.clear();
+    core.paint.spatial.active_stack.push((sc_idx, 1));
+    core.instances = vec![mk_inst(tagged_g), mk_inst(KIND_LAYER)];
+    core.paint.spatial.pretagged = (1, 0..1);
+    core.tag_spatial_node_instances(leaf_idx, 0, false);
+    assert!(core.paint.spatial.needs_retry && core.paint.spatial.pretagged == (0, 0..0));
+
+    // Lifecycle resets clear pretagged.
+    core.paint.spatial.pretagged = (1, 0..1);
+    core.paint.spatial.rest(false);
+    assert_eq!(core.paint.spatial.pretagged, (0, 0..0));
+    core.paint.spatial.pretagged = (1, 0..1);
+    core.paint.spatial.begin_pass(true, [0.0; 4], 0, true);
+    assert_eq!(core.paint.spatial.pretagged, (0, 0..0));
+    core.paint.spatial.pretagged = (1, 0..1);
+    core.paint.spatial.clear();
+    assert_eq!(core.paint.spatial.pretagged, (0, 0..0));
+}

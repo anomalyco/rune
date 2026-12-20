@@ -11,7 +11,8 @@
 #![forbid(unsafe_code)]
 
 use crate::el::{ClipAxes, StickyEdge};
-use crate::render::{Kind, MAX_SPATIAL_NODES, NO_CLIP};
+use crate::render::{Instance, Kind, MAX_SPATIAL_NODES, NO_CLIP};
+use rune_paint::pack_kind_spatial;
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
 use crate::runtime::paint::soft_edges::{inherit_fade, mixed_fade_overlap_mask};
@@ -223,6 +224,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
 
     #[inline]
     fn tag_spatial_node_instances(&mut self, i: usize, first_instance: usize, blocked: bool) {
+        let pre = if self.paint.spatial.pretagged.0 != 0 { Some(std::mem::take(&mut self.paint.spatial.pretagged)) } else { None };
         let cur_sid = self.paint.spatial.cur_sid();
         if cur_sid == 0 || self.paint.spatial.needs_retry { return; }
         let n = self.tree.node(i);
@@ -232,17 +234,13 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         if unsupported { self.spill_active_spatial(); return; }
         if rigid::node_spills_active_rigid(self, i) { self.paint.spatial.mark_active_rigid_spilled(); self.disable_keep_for_spatial_retry(); return; }
         self.paint.spatial.record_node_sid(i, self.tree.nodes.len(), cur_sid);
-        if first_instance < self.instances.len() && let Some(k) = self.paint.keep.get_mut() { k.invalidate_clean_inst_spans_from(first_instance); }
-        for inst in &mut self.instances[first_instance..] {
-            match inst.kind() {
-                Some(Kind::Layer | Kind::LayerEnd | Kind::BackdropBlur | Kind::Effect) => {
-                    self.spill_active_spatial();
-                    return;
-                }
-                Some(_) => *inst = inst.with_spatial_id(cur_sid),
-                None => {}
-            }
-        }
+        let len = self.instances.len();
+        if first_instance < len && let Some(k) = self.paint.keep.get_mut() { k.invalidate_clean_inst_spans_from(first_instance); }
+        let ok = if let Some((sid, range)) = pre && sid == cur_sid && range.start >= first_instance && range.start < range.end && range.end <= len {
+            #[cfg(debug_assertions)] { let want = pack_kind_spatial(Kind::Glyph, cur_sid).to_bits(); for inst in &self.instances[range.clone()] { debug_assert!(inst.params[1].to_bits() == want && inst.spatial_id() == cur_sid && inst.kind() == Some(Kind::Glyph), "pretagged glyph mismatch: params[1]={:#x} want={want:#x}", inst.params[1].to_bits()); } }
+            tag_instance_slice(&mut self.instances[first_instance..range.start], cur_sid) && tag_instance_slice(&mut self.instances[range.end..len], cur_sid)
+        } else { tag_instance_slice(&mut self.instances[first_instance..len], cur_sid) };
+        if !ok { self.spill_active_spatial(); }
     }
 
     #[cold]
@@ -327,6 +325,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         self.paint.spatial.active_stack.clear();
         self.paint.spatial.cur_node_sid.clear();
         self.paint.spatial.needs_retry = false;
+        self.paint.spatial.pretagged = (0, 0..0);
         self.paint.spatial.retry_count = self.paint.spatial.retry_count.saturating_add(1);
         // Re-arm `recording` when Pass 0 was keeping so `keep_reset_retry` preserves `prev` /
         // `scan_flags` (`can_reuse_keep_node` fails closed on spilled and renumbered scopes).
@@ -765,6 +764,11 @@ fn scrollport_blocked_by_above(rt: &RuntimeCore, vp_idx: usize) -> bool {
     } else {
         (0..nodes.len()).any(blocks)
     }
+}
+
+#[inline] fn tag_instance_slice(slice: &mut [Instance], cur_sid: u16) -> bool {
+    for inst in slice { match inst.kind() { Some(Kind::Layer | Kind::LayerEnd | Kind::BackdropBlur | Kind::Effect) => return false, Some(k) => inst.params[1] = pack_kind_spatial(k, cur_sid), None => {} } }
+    true
 }
 
 fn non_spatial_scroll_mix(scrolls: &HashMap<NodeId, ScrollState>, entries: &[SpatialEntry]) -> u64 {
