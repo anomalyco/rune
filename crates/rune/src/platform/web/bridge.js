@@ -1598,7 +1598,6 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         const backward = domStart < domEnd && textField.selectionDirection === 'backward';
         const dir = backward ? 'backward' : 'forward';
         if (h.selection && h.selection[0] === domStart && h.selection[1] === domEnd && (domStart === domEnd || h.selection[2] === dir)) return;
-        if (!h.composing && h.imeHardResetGen !== 0) clearImeHardReset(h);
         const selStart = domToRaw(domStart, h.crlfs);
         const selEnd = domStart === domEnd ? selStart : domToRaw(domEnd, h.crlfs);
         h.selection = [domStart, domEnd, dir];

@@ -17226,9 +17226,19 @@ test('hard cancelIme resets DOM value without blur and drops stale compositionen
         h.textarea.selectionStart = 6;
         h.textarea.selectionEnd = 6;
         doc.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(h.selection, [6, 6, 'forward']);
         assert.deepEqual(events, [
             { kind: 'selection', key: 'prompt', base: 0, expected: 'hello world', anchor: 6, focus: 6 },
         ]);
+
+        // A delayed stale compositionend after the swipe is still swallowed and keeps caret at 6.
+        events.length = 0;
+        h.textarea.selectionStart = 11;
+        h.textarea.selectionEnd = 11;
+        h.textarea.dispatchEvent({ type: 'compositionend', data: 'hello' });
+        assert.equal(events.length, 0);
+        assert.equal(h.textarea.selectionStart, 6);
+        assert.equal(h.textarea.selectionEnd, 6);
 
         // A later sync with no cancelIme does not re-trigger the DOM reset.
         valueWrites.length = 0;
