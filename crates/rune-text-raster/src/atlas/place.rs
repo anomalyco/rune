@@ -361,7 +361,7 @@ impl crate::raster::RasterState {
         key: GlyphKey,
         img: Option<crate::fonts::platform_face::Image>,
     ) -> Option<Result<AtlasGlyph, ColorGlyph>> {
-        let Some(image) = img else {
+        let Some(mut image) = img else {
             atlas.map.insert(key, Residency::Blank);
             return None;
         };
@@ -384,6 +384,7 @@ impl crate::raster::RasterState {
             self.color_glyphs.insert(key, c);
             return Some(Err(c));
         }
+        coretext_match::unbake_platform_mask_in_place(&mut image.data);
         match atlas.put(image.w, image.h, &image.data, image.left, image.top) {
             Some(a) => {
                 atlas.map.insert(key, Residency::Uploaded(a));

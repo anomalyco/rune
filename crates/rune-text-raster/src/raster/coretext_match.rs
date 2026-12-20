@@ -154,3 +154,50 @@ fn windows_correction(luma: f32) -> f32 {
     }
     0.0
 }
+
+/// Removes the white-on-dark gamma Skia bakes into browser 2D canvas alpha masks (`platform_face`
+/// draws with `fillStyle = '#fff'`), recovering linear coverage before atlas upload so the shader's
+/// [`coverage_exponent`] is applied only once.
+///
+/// - Apple hosts (`apple`): CoreText on a transparent 2D canvas emits linear unsmoothed coverage,
+///   so `data` is left unchanged.
+/// - Windows hosts (`windows`): Skia's `SkMaskGamma` bucket 7 (`#fff`) reduces to pure IEC
+///   61966-2-1 `srgb_encode` (contrast tapers to zero at `lin_dst = 0`; see `windows::skia_gamma`),
+///   so `data` is mapped through its `srgb_decode` inverse LUT.
+/// - Linux and other non-Apple, non-Windows hosts: Skia bakes `LINUX_GAMMA[1]`, so `data` is
+///   mapped through the `1.0 / LINUX_GAMMA[1]` inverse LUT.
+#[doc(hidden)]
+pub fn unbake_platform_mask(data: &mut [u8], apple: bool, windows: bool) {
+    if apple {
+        return;
+    }
+    let lut = if windows {
+        static WINDOWS_LUT: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+        WINDOWS_LUT.get_or_init(|| {
+            std::array::from_fn(|i| {
+                let v = rune_core::color::srgb_decode(i as f32 / 255.0);
+                (255.0 * v + 0.5).floor().clamp(0.0, 255.0) as u8
+            })
+        })
+    } else {
+        static LINUX_LUT: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+        LINUX_LUT.get_or_init(|| {
+            let inv = 1.0 / LINUX_GAMMA[1];
+            std::array::from_fn(|i| {
+                let v = (i as f32 / 255.0).powf(inv);
+                (255.0 * v + 0.5).floor().clamp(0.0, 255.0) as u8
+            })
+        })
+    };
+    for byte in data {
+        *byte = lut[usize::from(*byte)];
+    }
+}
+
+/// Calls [`unbake_platform_mask`] with the host-OS flags from [`apple_coverage`] and
+/// [`windows_gamma`].
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+#[doc(hidden)]
+pub fn unbake_platform_mask_in_place(data: &mut [u8]) {
+    unbake_platform_mask(data, apple_coverage(), windows_gamma());
+}

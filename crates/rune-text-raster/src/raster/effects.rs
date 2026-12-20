@@ -557,12 +557,16 @@ impl RasterState {
             }
             return Placed::Other;
         }
-        let Some(image) = crate::fonts::platform_face::image(glyph, size, f32::from(phase) / 4.0) else {
+        let Some(mut image) = crate::fonts::platform_face::image(glyph, size, f32::from(phase) / 4.0) else {
             atlas.map.insert(key, Residency::Blank);
             return Placed::Other;
         };
-        let alpha =
-            if image.color { image.data.as_chunks::<4>().0.iter().map(|px| px[3]).collect() } else { image.data };
+        let alpha = if image.color {
+            image.data.as_chunks::<4>().0.iter().map(|px| px[3]).collect()
+        } else {
+            coretext_match::unbake_platform_mask_in_place(&mut image.data);
+            image.data
+        };
         let sigma = (blur_px * 0.5).min(MAX_SIGMA_PX);
         let mask = if sigma > 0.05 {
             blur_alpha(&alpha, image.w, image.h, sigma)
