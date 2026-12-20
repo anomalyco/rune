@@ -23,7 +23,7 @@ for a in "$@"; do
 done
 
 found=$(
-  git ls-files crates examples | awk -v warn="$WARN" -v fam="$FAM" '
+  git -c core.quotepath=false ls-files crates examples | awk -v warn="$WARN" -v fam="$FAM" '
     BEGIN {
       src[".rs"] = 1; src[".ts"] = 1; src[".tsx"] = 1; src[".swift"] = 1
       prog["examples"] = 1; prog["benches"] = 1; prog["bin"] = 1
