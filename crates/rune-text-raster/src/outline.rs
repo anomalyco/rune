@@ -351,7 +351,7 @@ pub fn extract_commands_into(
     glyph_scratch: &mut GlyphScratch,
 ) -> Option<f64> {
     commands.clear();
-    match hinting {
+    glyph_scratch.with_font_id(id, index, |glyph_scratch| match hinting {
         Hinting::None => {
             location.clear();
             location.extend(coords.iter().map(|&c| F2Dot14::from_raw(c)));
@@ -375,7 +375,7 @@ pub fn extract_commands_into(
             hinted_into(font, id, index, coords, glyph, ppem, HintKind::Mono, commands, location, glyph_scratch)?;
             Some(upem as f64 / ppem as f64)
         }
-    }
+    })
 }
 
 /// How many hinting instances a thread keeps: a screen's text is a few faces at a few sizes.

@@ -1,4 +1,5 @@
 use crate::be::{GlyphId, slice_at, tags, tail_at, u8_at, u16_at};
+use crate::cff::index::{span_slice, subslice_span};
 use crate::error::FontError;
 
 /// Adobe Standard Encoding (Technical Note #5176, Appendix B): maps 8-bit character code to SID.
@@ -129,5 +130,67 @@ impl<'a> Charset<'a> {
             return None;
         }
         u16::try_from(gid).ok().map(GlyphId)
+    }
+
+    /// Encodes this charset as byte spans relative to `table`.
+    #[inline]
+    pub(crate) fn to_span(&self, table: &[u8]) -> Option<CharsetSpan> {
+        match *self {
+            Self::IsoAdobe => Some(CharsetSpan::IsoAdobe),
+            Self::Expert => Some(CharsetSpan::Expert),
+            Self::ExpertSubset => Some(CharsetSpan::ExpertSubset),
+            Self::Format0(bytes) => {
+                let (start, len) = subslice_span(table, bytes)?;
+                Some(CharsetSpan::Format0 { start, len })
+            }
+            Self::Format1 { ranges, count } => {
+                let (start, len) = subslice_span(table, ranges)?;
+                Some(CharsetSpan::Format1 {
+                    start,
+                    len,
+                    count: u32::try_from(count).ok()?,
+                })
+            }
+            Self::Format2 { ranges, count } => {
+                let (start, len) = subslice_span(table, ranges)?;
+                Some(CharsetSpan::Format2 {
+                    start,
+                    len,
+                    count: u32::try_from(count).ok()?,
+                })
+            }
+        }
+    }
+}
+
+/// Table-relative byte-span descriptor for a validated CFF v1 [`Charset`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CharsetSpan {
+    IsoAdobe,
+    Expert,
+    ExpertSubset,
+    Format0 { start: u32, len: u32 },
+    Format1 { start: u32, len: u32, count: u32 },
+    Format2 { start: u32, len: u32, count: u32 },
+}
+
+impl CharsetSpan {
+    /// Rehydrates the [`Charset`] from `table`, checking that its slice remains in bounds.
+    #[inline]
+    pub(crate) fn rehydrate(self, table: &[u8]) -> Option<Charset<'_>> {
+        match self {
+            Self::IsoAdobe => Some(Charset::IsoAdobe),
+            Self::Expert => Some(Charset::Expert),
+            Self::ExpertSubset => Some(Charset::ExpertSubset),
+            Self::Format0 { start, len } => Some(Charset::Format0(span_slice(table, start, len)?)),
+            Self::Format1 { start, len, count } => Some(Charset::Format1 {
+                ranges: span_slice(table, start, len)?,
+                count: count as usize,
+            }),
+            Self::Format2 { start, len, count } => Some(Charset::Format2 {
+                ranges: span_slice(table, start, len)?,
+                count: count as usize,
+            }),
+        }
     }
 }

@@ -364,7 +364,7 @@ impl Smoothing {
 
     fn rasterize_into_scratch(&mut self, job: &Job<'_>) -> Option<Placement> {
         let pipeline = self.resolve();
-        if !design_outline_into(job.font, job.coords, job.glyph, job.ppem as f64, &mut self.scratch.glyph, &mut self.scratch.path_a) {
+        if !self.scratch.glyph.with_font_id(job.key.0, job.key.1, |g| design_outline_into(job.font, job.coords, job.glyph, job.ppem as f64, g, &mut self.scratch.path_a)) {
             return None;
         }
         if job.skew != 0 {
