@@ -1,0 +1,1 @@
+- `scripts/ios-app`: read `CFBundleIdentifier` from the bundled `Info.plist` before `--install` installs and launches the app on the iOS Simulator, and fail cleanly if the identifier is missing or empty, so `--info-plist` launches the installed bundle identifier instead of the default or `--bundle-id` value (Closes #10621).

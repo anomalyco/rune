@@ -85,6 +85,29 @@ xml_escape() {
   printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' -e "s/'/\&apos;/g"
 }
 
+resolve_bundle_id() {
+  local plist="$1"
+  local id=""
+  if command -v plutil >/dev/null 2>&1; then
+    if ! id="$(plutil -extract CFBundleIdentifier raw -o - "$plist")"; then
+      die "cannot read CFBundleIdentifier from bundled Info.plist: $plist"
+    fi
+  elif [ -x /usr/libexec/PlistBuddy ]; then
+    if ! id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")"; then
+      die "cannot read CFBundleIdentifier from bundled Info.plist: $plist"
+    fi
+  elif [ -z "$CUSTOM_INFO_PLIST" ]; then
+    id="$BUNDLE_ID"
+  else
+    die "plutil not found (required to read CFBundleIdentifier from $plist)"
+  fi
+  id="${id%$'\r'}"
+  if [ -z "${id//[[:space:]]/}" ]; then
+    die "CFBundleIdentifier in bundled Info.plist is empty: $plist"
+  fi
+  BUNDLE_ID="$id"
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -p|--package)
@@ -539,6 +562,7 @@ if [ "$MAKE_IPA" -eq 1 ]; then
 fi
 
 if [ "$INSTALL_SIM" -eq 1 ]; then
+  resolve_bundle_id "$APP_DIR/Info.plist"
   echo "Installing $APP_DIR on booted iOS Simulator..."
   xcrun simctl install booted "$APP_DIR"
   echo "Launching $BUNDLE_ID..."
