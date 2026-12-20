@@ -206,8 +206,7 @@ impl TextSystem {
         );
         let built_mono_spans = has_mono_span
             && (!skip_fallbacks || !only_ext_fmt || has_resolved
-                || !self.font_state.family_features.is_empty()
-                || needs_mono_quant || crate::fonts::optical_scale::has_any());
+                || !self.font_state.family_features.is_empty() || needs_mono_quant);
         let mut mono_spans = if built_mono_spans {
             SpanMap::new(spans.iter().filter(|s| s.mono).map(|s| (s.start as usize..s.end as usize, ())))
         } else { SpanMap::empty() };
@@ -601,10 +600,12 @@ impl TextSystem {
             && script_runs.is_empty() && !system && base_trak == 0.0 && style.size > 0.0
             && self.plain_ascii_single_face_clean(layout, predicted_family_feats.as_deref(), scan.has_ctrl);
         if !plain_ascii_clean {
-            if has_mono_span && !built_mono_spans && crate::fonts::optical_scale::has_any() {
-                mono_spans = SpanMap::new(spans.iter().filter(|s| s.mono).map(|s| (s.start as usize..s.end as usize, ())));
-            }
-            let font_scales = self.optical_scale_corrections(layout, text, scale, style.family, &flat_styles, &mono_spans, &script_runs);
+            let font_scales = if crate::fonts::optical_scale::has_any() {
+                if has_mono_span && !built_mono_spans {
+                    mono_spans = SpanMap::new(spans.iter().filter(|s| s.mono).map(|s| (s.start as usize..s.end as usize, ())));
+                }
+                self.optical_scale_corrections(layout, text, scale, style.family, &flat_styles, &mono_spans, &script_runs)
+            } else { Vec::new() };
             let family_overrides = self.family_feature_overrides(
                 layout, text, mono_style, &mono_spans, &flat_styles, features, explicit_trak,
                 &scratch.resolved_styles.features, predicted_family_feats.as_deref(),

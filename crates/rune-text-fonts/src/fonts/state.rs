@@ -314,6 +314,7 @@ impl FontState {
         self.family_feature_blobs = Default::default();
         self.active_ids.clear();
         self.loaded_family_ids = (0, 0, None);
+        self.sync_fonts_gauge();
     }
 
     /// Borrows the font collection alongside the cached sorted, deduplicated system-font
@@ -575,9 +576,12 @@ impl FontState {
         {
             self.primary_extents.clear();
             self.primary_extents_stamp = stamp;
+            let prev_bytes = self.primary_extents_bytes();
+            let sys_mono = self.system_mono.as_deref().unwrap_or_default();
             self.primary_extents_slots.0.replace_range(.., slot.0);
             self.primary_extents_slots.1.replace_range(.., slot.1);
             self.primary_extents_sys_mono.clear(); self.primary_extents_sys_mono.extend_from_slice(sys_mono);
+            if self.primary_extents_bytes() != prev_bytes { self.sync_fonts_gauge(); }
         }
         let weight_bits = if weight == 0.0 { 0.0_f32.to_bits() } else { weight.to_bits() };
         let key = (family, weight_bits, italic);
@@ -599,7 +603,9 @@ impl FontState {
             && self.primary_extents_sys_mono.as_slice() == self.system_mono.as_deref().unwrap_or_default()
             && !(matches!(family, Family::Named(_)) && !self.pending_installed.is_empty())
         {
+            let prev_cap = self.primary_extents.capacity();
             insert_primary(&mut self.primary_extents, key, extents);
+            if self.primary_extents.capacity() != prev_cap { self.sync_fonts_gauge(); }
         }
         extents
     }
@@ -717,6 +723,18 @@ impl FontState {
         names
     }
 
+    fn primary_extents_bytes(&self) -> usize {
+        let map = self.primary_extents.capacity().saturating_mul(
+            std::mem::size_of::<((Family, u32, bool), Option<(f32, f32)>)>().saturating_add(1),
+        );
+        let sys = self.primary_extents_sys_mono.capacity()
+            .saturating_mul(std::mem::size_of::<String>())
+            .saturating_add(self.primary_extents_sys_mono.iter().map(String::capacity).sum::<usize>());
+        map.saturating_add(self.primary_extents_slots.0.capacity())
+            .saturating_add(self.primary_extents_slots.1.capacity())
+            .saturating_add(sys)
+    }
+
     pub fn private_font_metadata_bytes(&self, color_faces_bytes: usize) -> usize {
         let set_bytes = |s: &FxHashSet<String>| {
             s.capacity()
@@ -732,6 +750,7 @@ impl FontState {
             .saturating_add(self.family_aliases.private_heap_bytes())
             .saturating_add(self.font_files.private_heap_bytes())
             .saturating_add(installed_bytes)
+            .saturating_add(self.primary_extents_bytes())
     }
 
     pub fn shared_font_collection_bytes(&mut self) -> u64 {
