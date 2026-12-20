@@ -558,8 +558,9 @@ impl TextSystem {
 
         self.engine_scratch.shaper.ascii_font_hint = plan.hint;
         self.engine_scratch.shaper.clear_last_certified_ascii_table();
+        let no_families: &[(std::ops::Range<usize>, FamilyStack)] = &[];
         let shaped = crate::fonts::web_fallback::with_platform_family_scope(
-            text, sans, &[], mono_style, &[], &[],
+            text, sans, &[], mono_style, &[], no_families,
             || {
                 self.engine_scratch.shape_paragraph_with_recycled(
                     text,
@@ -637,7 +638,7 @@ impl TextSystem {
             }
         };
         if may_have_on_demand {
-            self.request_on_demand_fonts(&layout_rc, text, style, &[], sans, &[], &[], &[], &[]);
+            self.request_on_demand_fonts(&layout_rc, text, style, &[], sans, &[], no_families, no_families, &[]);
         }
         if self.font_state.has_embedded_inter {
             self.check_embedded_inter_demand(&layout_rc, text, style, &[], &[]);

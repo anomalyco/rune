@@ -479,7 +479,7 @@ impl FontState {
     /// Inspects a freshly shaped `layout` against any idle on-demand font rules and dispatches
     /// deduplicated fetches outside the registry lock.
     #[allow(clippy::too_many_arguments)]
-    pub fn request_on_demand_fonts(
+    pub fn request_on_demand_fonts<S: AsRef<[FontFamilyName<'static>]>>(
         &mut self,
         layout: &impl ShapedLayoutRuns,
         text: &str,
@@ -487,8 +487,8 @@ impl FontState {
         spans: &[Span],
         sans: &[FontFamilyName<'_>],
         mono: &[FontFamilyName<'_>],
-        span_families: &[(Range<usize>, Vec<FontFamilyName<'static>>)],
-        script_families: &[(Range<usize>, Vec<FontFamilyName<'static>>)],
+        span_families: &[(Range<usize>, S)],
+        script_families: &[(Range<usize>, S)],
         routes: &[(Range<usize>, super::fallback::Route)],
     ) {
         #[cfg(any(test, feature = "test-hooks"))]

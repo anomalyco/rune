@@ -253,13 +253,13 @@ impl PlatformFamilyScope {
 /// Runs `f` with the resolved browser CSS family scope installed on `wasm32` (`web-browser`).
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")), allow(unused_variables))]
-pub fn with_platform_family_scope<R>(
+pub fn with_platform_family_scope<R, S: AsRef<[FontFamilyName<'static>]>>(
     text: &str,
     sans: &[FontFamilyName<'_>],
     mono: &[FontFamilyName<'_>],
     mono_style: bool,
     spans: &[rune_text_types::Span],
-    span_families: &[(Range<usize>, Vec<FontFamilyName<'static>>)],
+    span_families: &[(Range<usize>, S)],
     f: impl FnOnce() -> R,
 ) -> R {
     #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
@@ -281,6 +281,7 @@ pub fn with_platform_family_scope<R>(
             }
         }
         for (range, stack) in span_families {
+            let stack = stack.as_ref();
             let is_mono = stack.iter().any(|f| {
                 matches!(
                     f,

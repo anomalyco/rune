@@ -2,7 +2,7 @@
 //! [`TextSystem::layout_input`](super::shape).
 
 use std::borrow::Cow;
-use std::ops::Range;
+use std::ops::{Deref, Range};
 use std::rc::Rc;
 
 use crate::fonts::css::FontFamilyName;
@@ -56,8 +56,9 @@ fn into_owned_family(f: FontFamilyName<'_>) -> FontFamilyName<'static> {
     }
 }
 
-/// Base family stack plus its `primary_len` (leading explicit entries before the appended fallback
-/// tail), captured when the stack was constructed so later registry growth cannot shift the split.
+/// Resolved family stack plus its `primary_len` (leading explicit entries before the appended
+/// fallback tail), captured when the stack was constructed so later registry growth cannot shift
+/// the split.
 #[derive(Clone)]
 pub(crate) enum FamilyStack {
     Shared(Rc<[FontFamilyName<'static>]>, usize),
@@ -77,9 +78,20 @@ impl FamilyStack {
     pub(crate) fn tail_len(&self) -> usize {
         self.as_slice().len().saturating_sub(self.primary_len())
     }
+}
+
+impl Deref for FamilyStack {
+    type Target = [FontFamilyName<'static>];
     #[inline]
-    fn into_vec(self) -> Vec<FontFamilyName<'static>> {
-        match self { Self::Shared(s, _) => s.to_vec(), Self::Owned(v, _) => v }
+    fn deref(&self) -> &[FontFamilyName<'static>] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[FontFamilyName<'static>]> for FamilyStack {
+    #[inline]
+    fn as_ref(&self) -> &[FontFamilyName<'static>] {
+        self.as_slice()
     }
 }
 
@@ -268,16 +280,23 @@ impl ShapeScratch {
         fn fam_bytes(v: &Vec<FontFamilyName<'static>>) -> usize {
             vec_bytes(v).saturating_add(v.iter().map(family_name_heap_bytes).sum::<usize>())
         }
+        fn stack_bytes(s: &FamilyStack) -> usize {
+            match s {
+                // Shared slices are owned by FamilyStackCache; put_scratch clears resolved_styles before accounting.
+                FamilyStack::Shared(..) => 0,
+                FamilyStack::Owned(v, _) => fam_bytes(v),
+            }
+        }
         let stacks_bytes: usize = self.stacks.iter().map(fam_bytes).sum();
         let r = &self.resolved_styles;
         let resolved_bytes = vec_bytes(&r.families)
-            .saturating_add(r.families.iter().map(|(_, v)| fam_bytes(v)).sum::<usize>())
+            .saturating_add(r.families.iter().map(|(_, v)| stack_bytes(v)).sum::<usize>())
             .saturating_add(vec_bytes(&r.features))
             .saturating_add(r.features.iter().map(|(_, v)| vec_bytes(v)).sum::<usize>())
             .saturating_add(vec_bytes(&r.baselines))
             .saturating_add(vec_bytes(&r.letter_spacings))
             .saturating_add(vec_bytes(&r.scripts))
-            .saturating_add(r.scripts.iter().map(|(_, v)| fam_bytes(v)).sum::<usize>())
+            .saturating_add(r.scripts.iter().map(|(_, v)| stack_bytes(v)).sum::<usize>())
             .saturating_add(vec_bytes(&r.family_primary_lens))
             .saturating_add(vec_bytes(&r.script_primary_lens))
             .saturating_add(fam_bytes(&r.math_script));

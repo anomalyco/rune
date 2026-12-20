@@ -480,14 +480,14 @@ pub fn append_pua<'a>(
 /// Builds deduplicated fallback family stacks appending materialized lazy PUA families after each
 /// sub-range's own stack (splitting coalesced PUA ranges across `span_families` and `mono_spans`
 /// boundaries and using last-pushed precedence for overlapping `span_families`).
-pub fn build_pua_stacks<'a>(
+pub fn build_pua_stacks<'a, S: AsRef<[FontFamilyName<'static>]>>(
     ranges: &[Range<usize>],
     pua_families: &'a [String],
     sans: &[FontFamilyName<'static>],
     mono: &[FontFamilyName<'static>],
     has_mono_span: bool,
     mono_spans: &SpanMap<()>,
-    span_families: &[(Range<usize>, Vec<FontFamilyName<'static>>)],
+    span_families: &[(Range<usize>, S)],
 ) -> (Vec<Vec<FontFamilyName<'a>>>, Vec<(Range<usize>, usize)>) {
     if ranges.is_empty() || pua_families.is_empty() {
         return (Vec::new(), Vec::new());
@@ -507,7 +507,7 @@ pub fn build_pua_stacks<'a>(
                 .rfind(|(r, _)| r.start <= sub.start && sub.end <= r.end)
         {
             let idx = stacks.len();
-            stacks.push(append_pua(span_stack, pua_families));
+            stacks.push(append_pua(span_stack.as_ref(), pua_families));
             idx
         } else if check_mono && mono_spans.get(sub.start).is_some() {
             *mono_idx.get_or_insert_with(|| {

@@ -430,7 +430,7 @@ impl TextSystem {
 
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    pub(crate) fn request_on_demand_fonts(
+    pub(crate) fn request_on_demand_fonts<S: AsRef<[FontFamilyName<'static>]>>(
         &mut self,
         layout: &impl ShapedLayoutRuns,
         text: &str,
@@ -438,8 +438,8 @@ impl TextSystem {
         spans: &[Span],
         sans: &[FontFamilyName<'_>],
         mono: &[FontFamilyName<'_>],
-        span_families: &[(Range<usize>, Vec<FontFamilyName<'static>>)],
-        script_families: &[(Range<usize>, Vec<FontFamilyName<'static>>)],
+        span_families: &[(Range<usize>, S)],
+        script_families: &[(Range<usize>, S)],
         routes: &[(Range<usize>, Route)],
     ) {
         self.font_state.request_on_demand_fonts(
