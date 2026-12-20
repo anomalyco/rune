@@ -24,7 +24,7 @@ use emit::emit_tokens;
 pub(crate) use links::is_valid_raw_label;
 use links::{extract_footnote_label, parse_inline_link, parse_link_label};
 use scan::{BacktickIndex, FailCache, scan_autolink, scan_inline_html, scan_math};
-use segmap::SegMap;
+use segmap::{SegMap, SegScratch};
 
 /// Document context shared across every inline parse call.
 pub(crate) struct InlineCtx<'a, 'b> {
@@ -96,6 +96,133 @@ struct BracketEntry {
     is_image: bool,
 }
 
+/// Reusable per-document scratch buffers and lazily reset caches for inline parsing.
+///
+/// `Tok<'a>` borrows only from the document source `src: &'a str` (never from `segs`), so
+/// splitting `segs` and `parse` lets `SegMap` borrow `segs` while `parse_segmap` mutably
+/// reuses `parse` with zero `unsafe`.
+#[derive(Default)]
+pub(crate) struct InlineScratch<'a> {
+    segs: SegScratch,
+    parse: ParseScratch<'a>,
+}
+
+#[derive(Default)]
+struct ParseScratch<'a> {
+    toks: Vec<Tok<'a>>,
+    delims: DelimStack,
+    brackets: Vec<BracketEntry>,
+    open_kept: Vec<bool>,
+    /// Lazily initialized on the first `` ` `` in the document to avoid zeroing the 512-byte
+    /// inline cursor arrays when no backticks appear.
+    backticks: Option<BacktickIndex>,
+    backticks_dirty: bool,
+    cache: FailCache,
+    cache_dirty: bool,
+}
+
+impl ParseScratch<'_> {
+    #[inline]
+    fn clear(&mut self) {
+        self.toks.clear();
+        self.delims.clear();
+        self.brackets.clear();
+        self.open_kept.clear();
+        if self.backticks_dirty {
+            if let Some(backticks) = &mut self.backticks {
+                backticks.clear();
+            }
+            self.backticks_dirty = false;
+        }
+        if self.cache_dirty {
+            self.cache.clear();
+            self.cache_dirty = false;
+        }
+    }
+}
+
+const TRIG_ALWAYS: u8 = 1 << 0;
+const TRIG_STRIKE: u8 = 1 << 1;
+const TRIG_MATH: u8 = 1 << 2;
+const TRIG_AUTOLINK: u8 = 1 << 3;
+const TRIG_SMART: u8 = 1 << 4;
+
+/// Conservative per-byte mask of bytes that can alter a contiguous inline slice in
+/// `parse_segmap`, `emit::emit_plain`, `emit::emit_text_segment`, or `util::replace_nul`.
+///
+/// Non-ASCII UTF-8 bytes (`0x80..=0xFF`) never trigger inline parsing, bare-URL detection,
+/// smart punctuation, or NUL replacement, so they stay `0`.
+const PLAIN_TRIGGERS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let always = b"\0\n!&*<[\\]_`";
+    let mut i = 0;
+    while i < always.len() {
+        t[always[i] as usize] |= TRIG_ALWAYS;
+        i += 1;
+    }
+    t[b'~' as usize] |= TRIG_STRIKE;
+    t[b'$' as usize] |= TRIG_MATH;
+    // Every `scan::scan_bare_url` match (`http://`, `https://`, `www.`) requires at least one
+    // `.` (both `www.` itself and `scan_gfm_domain`'s `seg_count >= 2` check). Keep this in
+    // sync with `emit::emit_plain` and `scan::scan_bare_url` if email or other scheme
+    // autolinks are added.
+    t[b'.' as usize] |= TRIG_AUTOLINK;
+    // `emit::emit_text_segment` rewrites only `...` and `--` runs when smart punctuation is on.
+    t[b'.' as usize] |= TRIG_SMART;
+    t[b'-' as usize] |= TRIG_SMART;
+    t
+};
+
+#[inline]
+const fn plain_trigger_mask(options: Options) -> u8 {
+    let mut mask = TRIG_ALWAYS;
+    if options.contains(Options::ENABLE_STRIKETHROUGH) {
+        mask |= TRIG_STRIKE;
+    }
+    if options.contains(Options::ENABLE_MATH) {
+        mask |= TRIG_MATH;
+    }
+    if options.bare_autolinks() {
+        mask |= TRIG_AUTOLINK;
+    }
+    if options.contains(Options::ENABLE_SMART_PUNCTUATION) {
+        mask |= TRIG_SMART;
+    }
+    mask
+}
+
+/// Fast path for a single contiguous source slice `src[start..end]`.
+///
+/// Strips trailing ASCII spaces/tabs to match `parse_segmap`. Returns `None` once handled
+/// (either empty/whitespace-only or emitted verbatim as a single borrowed `Event::Text`), or
+/// `Some((trimmed_end, first_trigger))` when full inline parsing must proceed starting its
+/// trigger scan at relative offset `first_trigger` (with `text_start = 0`).
+#[inline]
+fn try_emit_plain_slice<'a>(
+    src: &'a str,
+    start: usize,
+    mut end: usize,
+    options: Options,
+    out: &mut Vec<(Event<'a>, Range<usize>)>,
+) -> Option<(usize, usize)> {
+    let bytes = src.as_bytes();
+    while end > start && is_space_or_tab(bytes[end - 1]) {
+        end -= 1;
+    }
+    if end <= start {
+        return None;
+    }
+    let mask = plain_trigger_mask(options);
+    if let Some(rel) = bytes[start..end]
+        .iter()
+        .position(|&b| PLAIN_TRIGGERS[b as usize] & mask != 0)
+    {
+        return Some((end, rel));
+    }
+    out.push((Event::Text(Cow::Borrowed(&src[start..end])), start..end));
+    None
+}
+
 /// Default byte budget for cloning owned (escaped/multi-line) reference-link destinations and
 /// titles during inline parsing.
 pub(crate) fn default_ref_budget(len: usize) -> usize {
@@ -110,13 +237,25 @@ pub(crate) fn parse_inline<'a>(
     options: Options,
     refdefs: &ReferenceDefinitions<'a>,
 ) -> Vec<(Event<'a>, Range<usize>)> {
-    let lines: Vec<SpanLine> = split_lines(src)
-        .map(|raw| SpanLine {
-            start: raw.start,
-            end: raw.content_end,
-            nl_end: raw.end,
-        })
-        .collect();
+    let mut split = split_lines(src);
+    let Some(first) = split.next() else {
+        return Vec::new();
+    };
+    let first = SpanLine {
+        start: first.start,
+        end: first.content_end,
+        nl_end: first.end,
+    };
+    let mut out = Vec::new();
+    let second = split.next();
+    let mut single_hit = (0, 0);
+    if second.is_none() {
+        let Some(hit) = try_emit_plain_slice(src, first.start, first.end, options, &mut out)
+        else {
+            return out;
+        };
+        single_hit = hit;
+    }
     let footnotes = BTreeSet::new();
     let mut ctx = InlineCtx {
         options,
@@ -124,9 +263,44 @@ pub(crate) fn parse_inline<'a>(
         footnotes: &footnotes,
         ref_budget: default_ref_budget(src.len()),
     };
-    let mut out = Vec::new();
-    parse_lines(src, &lines, &mut ctx, &mut out);
+    let mut scratch = InlineScratch::default();
+    if let Some(second) = second {
+        let mut lines = alloc::vec![
+            first,
+            SpanLine {
+                start: second.start,
+                end: second.content_end,
+                nl_end: second.end,
+            },
+        ];
+        lines.extend(split.map(|raw| SpanLine {
+            start: raw.start,
+            end: raw.content_end,
+            nl_end: raw.end,
+        }));
+        parse_lines(src, &lines, &mut ctx, &mut scratch, &mut out);
+    } else {
+        let segs = SegMap::from_borrowed(src, first.start, single_hit.0);
+        parse_segmap(&segs, single_hit.1, &mut ctx, &mut scratch.parse, &mut out);
+    }
     out
+}
+
+#[inline]
+fn parse_contiguous_slice<'a>(
+    src: &'a str,
+    start: usize,
+    end: usize,
+    ctx: &mut InlineCtx<'a, '_>,
+    scratch: &mut ParseScratch<'a>,
+    out: &mut Vec<(Event<'a>, Range<usize>)>,
+) {
+    if let Some((trimmed_end, scan_start)) =
+        try_emit_plain_slice(src, start, end, ctx.options, out)
+    {
+        let segs = SegMap::from_borrowed(src, start, trimmed_end);
+        parse_segmap(&segs, scan_start, ctx, scratch, out);
+    }
 }
 
 /// Parses inline content across one or more stripped source lines.
@@ -134,13 +308,19 @@ pub(crate) fn parse_lines<'a>(
     src: &'a str,
     lines: &[SpanLine],
     ctx: &mut InlineCtx<'a, '_>,
+    scratch: &mut InlineScratch<'a>,
     out: &mut Vec<(Event<'a>, Range<usize>)>,
 ) {
     if lines.is_empty() {
         return;
     }
-    let segs = SegMap::from_lines(src, lines);
-    parse_segmap(&segs, ctx, out);
+    if lines.len() == 1 {
+        let line = lines[0];
+        parse_contiguous_slice(src, line.start, line.end, ctx, &mut scratch.parse, out);
+        return;
+    }
+    let segs = SegMap::from_lines(src, lines, &mut scratch.segs);
+    parse_segmap(&segs, 0, ctx, &mut scratch.parse, out);
 }
 
 /// Parses inline content of a single GFM table cell (unescaping `\|` per GFM §4.10).
@@ -148,18 +328,25 @@ pub(crate) fn parse_table_cell<'a>(
     src: &'a str,
     cell: TableCellSlice,
     ctx: &mut InlineCtx<'a, '_>,
+    scratch: &mut InlineScratch<'a>,
     out: &mut Vec<(Event<'a>, Range<usize>)>,
 ) {
     if cell.start >= cell.end {
         return;
     }
-    let segs = SegMap::from_table_cell(src, cell.start, cell.end, cell.has_escaped_pipe);
-    parse_segmap(&segs, ctx, out);
+    if !cell.has_escaped_pipe {
+        parse_contiguous_slice(src, cell.start, cell.end, ctx, &mut scratch.parse, out);
+        return;
+    }
+    let segs = SegMap::from_table_cell(src, cell.start, cell.end, true, &mut scratch.segs);
+    parse_segmap(&segs, 0, ctx, &mut scratch.parse, out);
 }
 
 fn parse_segmap<'a>(
-    segs: &SegMap<'a>,
+    segs: &SegMap<'a, '_>,
+    scan_start: usize,
     ctx: &mut InlineCtx<'a, '_>,
+    scratch: &mut ParseScratch<'a>,
     out: &mut Vec<(Event<'a>, Range<usize>)>,
 ) {
     let buf = segs.as_str();
@@ -176,21 +363,25 @@ fn parse_segmap<'a>(
     let enable_math = ctx.options.contains(Options::ENABLE_MATH);
     let enable_smart = ctx.options.contains(Options::ENABLE_SMART_PUNCTUATION);
 
-    let mut toks: Vec<Tok<'a>> = Vec::new();
-    let mut delims = DelimStack::default();
-    let mut brackets: Vec<BracketEntry> = Vec::new();
+    scratch.clear();
+    let toks = &mut scratch.toks;
+    let delims = &mut scratch.delims;
+    let brackets = &mut scratch.brackets;
+    let open_kept = &mut scratch.open_kept;
+    let backticks = &mut scratch.backticks;
+    let backticks_dirty = &mut scratch.backticks_dirty;
+    let cache = &mut scratch.cache;
+    let cache_dirty = &mut scratch.cache_dirty;
     let mut next_bracket_id = 1usize;
     let mut min_valid_link_id = 0usize;
-    let mut backticks = BacktickIndex::default();
-    let mut cache = FailCache::default();
 
     let mut text_start = 0usize;
-    let mut i = 0usize;
+    let mut i = scan_start;
     while i < end {
         match bytes[i] {
             b'\\' => {
                 if i + 1 < end && bytes[i + 1] == b'\n' {
-                    flush_text(&mut toks, text_start, i);
+                    flush_text(toks, text_start, i);
                     toks.push(Tok::HardBreak(segs.span(i, i + 2)));
                     i += 2;
                     while i < end && is_space_or_tab(bytes[i]) {
@@ -198,7 +389,7 @@ fn parse_segmap<'a>(
                     }
                     text_start = i;
                 } else if i + 1 < end && bytes[i + 1].is_ascii_punctuation() {
-                    flush_text(&mut toks, text_start, i);
+                    flush_text(toks, text_start, i);
                     // Emit just the escaped character verbatim with its own source range.
                     toks.push(Tok::RawText(i + 1..i + 2));
                     i += 2;
@@ -208,8 +399,8 @@ fn parse_segmap<'a>(
                 }
             }
             b'\n' => {
-                flush_text(&mut toks, text_start, i);
-                let trailing = trim_trailing_spaces(&mut toks, bytes);
+                flush_text(toks, text_start, i);
+                let trailing = trim_trailing_spaces(toks, bytes);
                 if trailing >= 2 {
                     toks.push(Tok::HardBreak(segs.span(i - trailing, i + 1)));
                 } else {
@@ -222,15 +413,15 @@ fn parse_segmap<'a>(
                 text_start = i;
             }
             b'`' => {
-                flush_text(&mut toks, text_start, i);
+                flush_text(toks, text_start, i);
                 let open_start = i;
                 while i < end && bytes[i] == b'`' {
                     i += 1;
                 }
                 let run_len = i - open_start;
-                if let Some((close_start, close_end)) =
-                    backticks.find_close(&bytes[..end], i, run_len)
-                {
+                *backticks_dirty = true;
+                let bt = backticks.get_or_insert_with(BacktickIndex::default);
+                if let Some((close_start, close_end)) = bt.find_close(&bytes[..end], i, run_len) {
                     let code = normalize_code_span(segs, i, close_start);
                     toks.push(Tok::Code(code, segs.span(open_start, close_end)));
                     i = close_end;
@@ -256,7 +447,7 @@ fn parse_segmap<'a>(
                 if !can_open && !can_close {
                     continue;
                 }
-                flush_text(&mut toks, text_start, run_start);
+                flush_text(toks, text_start, run_start);
                 let tok_idx = toks.len();
                 toks.push(Tok::Delim {
                     rem_start: run_start,
@@ -268,7 +459,7 @@ fn parse_segmap<'a>(
                 text_start = i;
             }
             b'!' if i + 1 < end && bytes[i + 1] == b'[' => {
-                flush_text(&mut toks, text_start, i);
+                flush_text(toks, text_start, i);
                 let tok_idx = toks.len();
                 toks.push(Tok::Bracket {
                     buf_start: i,
@@ -288,7 +479,7 @@ fn parse_segmap<'a>(
                 text_start = i;
             }
             b'[' => {
-                flush_text(&mut toks, text_start, i);
+                flush_text(toks, text_start, i);
                 let tok_idx = toks.len();
                 toks.push(Tok::Bracket {
                     buf_start: i,
@@ -308,26 +499,27 @@ fn parse_segmap<'a>(
                 text_start = i;
             }
             b']' => {
-                flush_text(&mut toks, text_start, i);
+                flush_text(toks, text_start, i);
+                *cache_dirty = true;
                 i = handle_close_bracket(
                     segs,
                     end,
                     i,
                     ctx,
-                    &mut toks,
-                    &mut delims,
-                    &mut brackets,
+                    toks,
+                    delims,
+                    brackets,
                     next_bracket_id,
                     &mut min_valid_link_id,
-                    &mut cache,
+                    cache,
                 );
                 text_start = i;
             }
             b'<' => {
-                if let Some((link_type, in_s, in_e, total_e)) =
-                    scan_autolink(&buf[..end], i, &mut cache)
+                *cache_dirty = true;
+                if let Some((link_type, in_s, in_e, total_e)) = scan_autolink(&buf[..end], i, cache)
                 {
-                    flush_text(&mut toks, text_start, i);
+                    flush_text(toks, text_start, i);
                     let dest = segs.to_cow(in_s, in_e);
                     let full = segs.span(i, total_e);
                     let tag = Tag::Link {
@@ -342,8 +534,8 @@ fn parse_segmap<'a>(
                     min_valid_link_id = next_bracket_id;
                     i = total_e;
                     text_start = i;
-                } else if let Some(total_e) = scan_inline_html(&buf[..end], i, &mut cache) {
-                    flush_text(&mut toks, text_start, i);
+                } else if let Some(total_e) = scan_inline_html(&buf[..end], i, cache) {
+                    flush_text(toks, text_start, i);
                     toks.push(Tok::InlineHtml(
                         segs.to_raw_cow(i, total_e),
                         segs.span(i, total_e),
@@ -356,7 +548,7 @@ fn parse_segmap<'a>(
             }
             b'&' => {
                 if let Some((decoded, len)) = decode_entity(&buf[i..end]) {
-                    flush_text(&mut toks, text_start, i);
+                    flush_text(toks, text_start, i);
                     toks.push(Tok::TextOwned(decoded.into_cow(), segs.span(i, i + len)));
                     i += len;
                     text_start = i;
@@ -365,8 +557,9 @@ fn parse_segmap<'a>(
                 }
             }
             b'$' if enable_math => {
-                if let Some((display, in_s, in_e, total_e)) = scan_math(buf, i, end, &mut cache) {
-                    flush_text(&mut toks, text_start, i);
+                *cache_dirty = true;
+                if let Some((display, in_s, in_e, total_e)) = scan_math(buf, i, end, cache) {
+                    flush_text(toks, text_start, i);
                     let content = segs.to_cow(in_s, in_e);
                     let range = segs.span(i, total_e);
                     if display {
@@ -383,9 +576,16 @@ fn parse_segmap<'a>(
             _ => i += 1,
         }
     }
-    flush_text(&mut toks, text_start, end);
-    delims.process(&mut toks, None);
-    emit_tokens(toks, segs, ctx.options.bare_autolinks(), enable_smart, out);
+    flush_text(toks, text_start, end);
+    delims.process(toks, None);
+    emit_tokens(
+        toks,
+        segs,
+        ctx.options.bare_autolinks(),
+        enable_smart,
+        open_kept,
+        out,
+    );
 }
 
 #[inline]
@@ -410,7 +610,7 @@ fn trim_trailing_spaces(toks: &mut Vec<Tok<'_>>, bytes: &[u8]) -> usize {
     spaces
 }
 
-fn normalize_code_span<'a>(segs: &SegMap<'a>, mut start: usize, mut end: usize) -> Cow<'a, str> {
+fn normalize_code_span<'a>(segs: &SegMap<'a, '_>, mut start: usize, mut end: usize) -> Cow<'a, str> {
     let raw = &segs.as_str()[start..end];
     let has_nl = raw.as_bytes().contains(&b'\n');
     let has_nul = raw.as_bytes().contains(&0);
@@ -447,7 +647,7 @@ fn normalize_code_span<'a>(segs: &SegMap<'a>, mut start: usize, mut end: usize) 
 }
 
 fn handle_close_bracket<'a>(
-    segs: &SegMap<'a>,
+    segs: &SegMap<'a, '_>,
     end: usize,
     close_pos: usize,
     ctx: &mut InlineCtx<'a, '_>,
@@ -589,3 +789,6 @@ fn handle_close_bracket<'a>(
     }
     end_pos
 }
+
+#[cfg(test)]
+mod tests;
