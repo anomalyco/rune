@@ -323,18 +323,40 @@ fn mount_resolved<S: 'static>(
     canvas: web_sys::HtmlCanvasElement,
     mut app: App<S>,
 ) -> Result<(crate::AppHandle<S>, IslandHandle), String> {
+    install_island_runtime_hooks();
+    let app_handle = app.handle();
+    app.full_viewport = false;
+    app.web_document = false;
+    let island_handle = mount_resolved_erased(
+        canvas_id,
+        registry_key,
+        canvas,
+        ErasedWebApp::from_app(app),
+        &|handle: &IslandHandle| app_handle.shared.bind_web_island(handle),
+    )?;
+    Ok((app_handle, island_handle))
+}
+
+#[inline(never)]
+fn install_island_runtime_hooks() {
     super::super::panic_hook::install();
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     crate::time::install_browser_clock();
     super::super::segmenter::install();
-    let app_handle = app.handle();
+}
+
+#[inline(never)]
+fn mount_resolved_erased(
+    canvas_id: String,
+    registry_key: String,
+    canvas: web_sys::HtmlCanvasElement,
+    mut erased: ErasedWebApp,
+    bind_island: &dyn Fn(&IslandHandle),
+) -> Result<IslandHandle, String> {
     let island_handle = IslandHandle::new(canvas_id.clone());
-    app.full_viewport = false;
-    app.web_document = false;
-    let window_key = app.window_key.clone().unwrap_or_else(|| {
+    let window_key = erased.explicit_window_key.take().unwrap_or_else(|| {
         if canvas_id.trim().is_empty() { registry_key.clone() } else { canvas_id.clone() }
     });
-    let mut erased = ErasedWebApp::from_app(app);
     let shared_targets = erased.pending_shared_island_targets();
     let mut sk = vec![registry_key.clone()];
     let mut sc = vec![canvas.clone()];
@@ -355,15 +377,10 @@ fn mount_resolved<S: 'static>(
     )?;
     pending.canvas = Some(canvas);
     super::super::canvas::validate_pending_tree(&mut pending, &mut Vec::new(), &mut Vec::new(), true)?;
-    app_handle.shared.bind_web_island(&island_handle);
+    bind_island(&island_handle);
     match page::try_attach_island(pending) {
-        Ok(res) => {
-            res?;
-            Ok((app_handle, island_handle))
-        }
-        Err(pending) => {
-            super::super::spawn_island_host(pending)?;
-            Ok((app_handle, island_handle))
-        }
+        Ok(res) => res?,
+        Err(pending) => super::super::spawn_island_host(pending)?,
     }
+    Ok(island_handle)
 }
