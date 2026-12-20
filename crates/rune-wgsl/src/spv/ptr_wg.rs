@@ -334,8 +334,21 @@ pub(super) fn prepare_workgroup_init(
     interface_vars: &mut Vec<u32>,
     preload: &mut Vec<u32>,
 ) -> Result<Option<(u32, Vec<(u32, Type)>)>, WgslError> {
+    if !b.module.globals().iter().any(|g| g.space == AddressSpace::Workgroup) {
+        return Ok(None);
+    }
     let wg_globals: Vec<(u32, Type)> = {
-        let (_, rg) = collect_reachable(b.module, &f.name);
+        let computed;
+        let rg = if let Some(cached) = b
+            .reachable_globals
+            .as_ref()
+            .filter(|_| b.opts.entry_point.as_deref() == Some(f.name.as_str()))
+        {
+            cached
+        } else {
+            computed = collect_reachable(b.module, &f.name).1;
+            &computed
+        };
         b.module
             .globals()
             .iter()
