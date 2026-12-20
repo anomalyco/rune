@@ -207,6 +207,7 @@ fn resolved_dash_style(stroke: Option<&EdgeStroke>, scale: f32) -> Option<Stroke
     (period.is_finite() && period >= 1.0).then_some(style)
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn paint_world_edge(
     mut buf: Shape,
@@ -216,7 +217,7 @@ fn paint_world_edge(
     stroke_color: Color,
     halo_color: Color,
     dash_style: Option<&StrokeStyle>,
-    world_to_screen: &impl Fn([f32; 2]) -> [f32; 2],
+    world_to_screen: &dyn Fn([f32; 2]) -> [f32; 2],
 ) -> Shape {
     let plan = resolve_edge_markers(
         world_path,
@@ -254,7 +255,7 @@ fn paint_world_edge(
         }
         if let Some(plan) = plan {
             for marker in [plan.start, plan.end].into_iter().flatten() {
-                buf = paint_marker_halo(buf, marker, width, halo_color, world_to_screen);
+                buf = paint_marker_halo(buf, marker, width, halo_color, &world_to_screen);
             }
         }
     }
@@ -267,19 +268,32 @@ fn paint_world_edge(
     }
     if let Some(plan) = plan {
         for marker in [plan.start, plan.end].into_iter().flatten() {
-            buf = paint_marker_core(buf, marker, width, stroke_color, world_to_screen);
+            buf = paint_marker_core(buf, marker, width, stroke_color, &world_to_screen);
         }
     }
     buf
 }
 
 /// Builds all visible committed edges in viewport space into `buf`.
+#[inline]
 pub(crate) fn build_edges_shape<'a>(
-    mut buf: Shape,
+    buf: Shape,
     edges: &[ResolvedEdge<'a>],
     visible_world: [f32; 4],
     scale: f32,
     world_to_screen: impl Fn([f32; 2]) -> [f32; 2],
+    look: NodeGraphLook,
+) -> Shape {
+    build_edges_shape_inner(buf, edges, visible_world, scale, &world_to_screen, look)
+}
+
+#[inline(never)]
+fn build_edges_shape_inner(
+    mut buf: Shape,
+    edges: &[ResolvedEdge<'_>],
+    visible_world: [f32; 4],
+    scale: f32,
+    world_to_screen: &dyn Fn([f32; 2]) -> [f32; 2],
     look: NodeGraphLook,
 ) -> Shape {
     let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
@@ -333,7 +347,7 @@ pub(crate) fn build_edges_shape<'a>(
                     stroke_color,
                     halo_color,
                     dash_style.as_ref(),
-                    &world_to_screen,
+                    world_to_screen,
                 );
             } else {
                 let bounds = edge_bounds(
@@ -363,7 +377,7 @@ pub(crate) fn build_edges_shape<'a>(
                         stroke_color,
                         halo_color,
                         dash_style.as_ref(),
-                        &world_to_screen,
+                        world_to_screen,
                     );
                 } else {
                     let path = projected_edge_path(
@@ -372,7 +386,7 @@ pub(crate) fn build_edges_shape<'a>(
                         item.from_side,
                         item.to_world,
                         item.to_side,
-                        &world_to_screen,
+                        world_to_screen,
                     );
                     if let Some(style) = &dash_style {
                         if item.selected {
@@ -413,11 +427,23 @@ pub(crate) enum OverlayPreview {
 }
 
 /// Builds the transient overlay vector layer in viewport space into `buf`.
+#[inline]
 pub(crate) fn build_overlay_shape(
-    mut buf: Shape,
+    buf: Shape,
     preview: OverlayPreview,
     scale: f32,
     world_to_screen: impl Fn([f32; 2]) -> [f32; 2],
+    look: NodeGraphLook,
+) -> Shape {
+    build_overlay_shape_inner(buf, preview, scale, &world_to_screen, look)
+}
+
+#[inline(never)]
+fn build_overlay_shape_inner(
+    mut buf: Shape,
+    preview: OverlayPreview,
+    scale: f32,
+    world_to_screen: &dyn Fn([f32; 2]) -> [f32; 2],
     look: NodeGraphLook,
 ) -> Shape {
     match preview {
@@ -444,7 +470,7 @@ pub(crate) fn build_overlay_shape(
                 from_side,
                 to_world,
                 to_side,
-                &world_to_screen,
+                world_to_screen,
             );
             let to_s = world_to_screen(to_world);
             buf = buf.stroke_path(&path, width + 3.0, LineCap::Round, color.alpha(0.22));
