@@ -423,7 +423,7 @@ impl<'a> MslWriter<'a> {
         let role = if is_frag_out { MslIoRole::FsOut } else { MslIoRole::VsOut };
         let prefix = if is_frag_out { "_RuneFsOut" } else { "_RuneVsOut" };
         let wrap_name = format!("{prefix}_{}", f.name);
-        let decl = module.ast.structs.iter().find(|s| s.name == sn);
+        let decl = self.struct_by_name.get(sn.as_str()).copied();
         let sl = module.struct_layout(&sn)?;
         let mut field_defs = Vec::with_capacity(sl.fields.len());
         let mut fields = Vec::with_capacity(sl.fields.len());
@@ -496,7 +496,7 @@ impl<'a> MslWriter<'a> {
                 fields.push((msl_ty.clone(), fname.clone(), attr));
                 unpacks.push(format!("const {msl_ty} {pname} = {param_name}.{fname};"));
             } else if let Some(sn) = resolve_struct_name(module, &p.ty) {
-                let decl = module.ast.structs.iter().find(|s| s.name == sn);
+                let decl = self.struct_by_name.get(sn.as_str()).copied();
                 let mut inits = Vec::new();
                 if let Some(sl) = module.struct_layout(&sn) {
                     for (fidx, fl) in sl.fields.iter().enumerate() {
@@ -611,27 +611,13 @@ impl<'a> MslWriter<'a> {
                 if self.locals.contains_key(name) {
                     return None;
                 }
-                if let Some(g) = self.module.globals().iter().find(|g| g.name == *name) {
+                if let Some(g) = self.global_by_name.get(name.as_str()) {
                     return Some(g.ty.clone());
                 }
                 if let Some((ty, _)) = self.module.overrides.get(name) {
                     return Some(ty.clone());
                 }
-                self.module.ast.consts.iter().find(|c| c.name == *name).and_then(|c| {
-                    let ty = c
-                        .ty
-                        .as_ref()
-                        .and_then(|t| self.resolve_type_expr(t))
-                        .or_else(|| self.resolve_expr_type(&c.init))?;
-                    if self.f16_consts.contains(name.as_str()) {
-                        return Some(match ty {
-                            Type::Scalar(Scalar::F32) => Type::Scalar(Scalar::F16),
-                            Type::Vec(n, Scalar::F32) => Type::Vec(n, Scalar::F16),
-                            other => other,
-                        });
-                    }
-                    Some(ty)
-                })
+                self.const_tys.get(name.as_str()).cloned().flatten()
             }
             Expr::Unary { op, expr } => match op {
                 UnOp::Deref => match self.resolve_expr_type(expr)? {
@@ -762,11 +748,8 @@ impl<'a> MslWriter<'a> {
                     } else if let Some(t) = self.module.aliases.get(other) {
                         Some(t.clone())
                     } else {
-                        self.module
-                            .ast
-                            .functions
-                            .iter()
-                            .find(|f| f.name == other)
+                        self.fn_by_name
+                            .get(other)
                             .and_then(|f| f.return_ty.as_ref())
                             .and_then(|rt| self.resolve_type_expr(rt))
                     }

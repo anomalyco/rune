@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use super::ast::*;
-use super::check::{Scalar, Type, ValidatedModule};
+use super::check::{GlobalBindingInfo, Scalar, Type, ValidatedModule};
 #[cfg(test)]
 mod batch1_tests;
 #[cfg(test)]
@@ -31,7 +31,7 @@ use bindings::{
     has_duplicate_group_binding, resolve_globals, resolve_scoped_globals,
 };
 use ext_sizes::{MslHelperNames, RtaAlias, scalar_of_type};
-use helper_scope::{Indent, ScopeLog, collect_helper_scopes};
+use helper_scope::{DeclIndexes, Indent, ScopeLog, collect_helper_scopes};
 use helpers::*;
 use ptr_ident::{
     build_module_idents, existing_local_idx_param,
@@ -136,6 +136,12 @@ pub(super) struct MslWriter<'a> {
     fn_scopes: HashMap<String, FnScope>,
     pub(super) helper_names: HashSet<String>,
     pub(super) struct_names: HashSet<String>,
+    pub(super) global_by_name: HashMap<&'a str, &'a GlobalBindingInfo>,
+    pub(super) struct_by_name: HashMap<&'a str, &'a StructDecl>,
+    pub(super) fn_by_name: HashMap<&'a str, &'a FnDecl>,
+    pub(super) override_names: HashSet<&'a str>,
+    pub(super) storage_array_globals: HashSet<&'a str>,
+    pub(super) const_tys: HashMap<&'a str, Option<Type>>,
     pub(super) io_structs: HashMap<String, WgslStage>,
     pub(super) vs_out_structs: HashSet<String>,
     pub(super) frag_out_structs: HashSet<String>,
@@ -220,7 +226,10 @@ impl<'a> MslWriter<'a> {
         let ext_global_names = alloc_ext_tex_globals(&globals, &mut names);
         let (buffer_structs, uniform_only_structs, shared_uniform_structs) =
             collect_struct_usage(module, &io_structs);
-        Ok(Self {
+        let DeclIndexes {
+            global_by_name, struct_by_name, fn_by_name, override_names, storage_array_globals,
+        } = DeclIndexes::new(module, &globals);
+        let mut writer = Self {
             module,
             opts,
             out: String::with_capacity(4096),
@@ -240,6 +249,12 @@ impl<'a> MslWriter<'a> {
             fn_scopes,
             helper_names,
             struct_names,
+            global_by_name,
+            struct_by_name,
+            fn_by_name,
+            override_names,
+            storage_array_globals,
+            const_tys: HashMap::new(),
             io_structs,
             vs_out_structs,
             frag_out_structs,
@@ -273,7 +288,9 @@ impl<'a> MslWriter<'a> {
             rta_aliases: HashMap::new(),
             scope: ScopeLog::default(),
             current_ret_scalar: None,
-        })
+        };
+        writer.precompute_const_tys();
+        Ok(writer)
     }
 
     fn write_module(&mut self) -> Result<(), WgslError> {
@@ -464,23 +481,19 @@ impl<'a> MslWriter<'a> {
                 write!(self.out, "{ty} {pname}{attr}").ok();
             }
         }
-        let (fn_globals, fn_privates, fn_workgroups, fn_sizes_buf) =
-            if let Some(sc) = self.fn_scopes.get(&f.name) {
+        let (fn_globals, fn_privates, fn_workgroups, fn_sizes_buf, from_scope) =
+            if let Some(sc) = self.fn_scopes.get_mut(&f.name) {
                 (
-                    sc.globals.clone(),
-                    sc.private_globals.clone(),
-                    sc.workgroup_globals.clone(),
-                    sc.sizes_buffer,
+                    std::mem::take(&mut sc.globals), std::mem::take(&mut sc.private_globals),
+                    std::mem::take(&mut sc.workgroup_globals), sc.sizes_buffer, true,
                 )
             } else if stage.is_some() {
                 (
-                    self.globals.clone(),
-                    self.private_globals.clone(),
-                    self.workgroup_globals.clone(),
-                    self.sizes_buffer,
+                    std::mem::take(&mut self.globals), std::mem::take(&mut self.private_globals),
+                    std::mem::take(&mut self.workgroup_globals), self.sizes_buffer, false,
                 )
             } else {
-                (Vec::new(), Vec::new(), Vec::new(), None)
+                (Vec::new(), Vec::new(), Vec::new(), None, false)
             };
         self.write_global_params(&fn_globals, stage.is_some(), &mut first);
         if stage.is_none() {
@@ -532,6 +545,14 @@ impl<'a> MslWriter<'a> {
         if stage == Some(WgslStage::Compute) {
             self.write_workgroup_prologue(&fn_workgroups, wg_li.as_deref());
         }
+        // Restore before emitting `pg.init` expressions, which may inspect `self.globals`.
+        if from_scope {
+            if let Some(sc) = self.fn_scopes.get_mut(&f.name) {
+                (sc.globals, sc.workgroup_globals) = (fn_globals, fn_workgroups);
+            }
+        } else if stage.is_some() {
+            (self.globals, self.workgroup_globals) = (fn_globals, fn_workgroups);
+        }
         if stage.is_some() {
             for pg in &fn_privates {
                 let var_name = self.resolve_private_name(pg);
@@ -552,6 +573,11 @@ impl<'a> MslWriter<'a> {
                     writeln!(self.out, "    {line}").ok();
                 }
             }
+        }
+        if from_scope {
+            if let Some(sc) = self.fn_scopes.get_mut(&f.name) { sc.private_globals = fn_privates; }
+        } else if stage.is_some() {
+            self.private_globals = fn_privates;
         }
         for stmt in &f.body {
             self.write_stmt(stmt, 1, wrap_ret.as_ref());

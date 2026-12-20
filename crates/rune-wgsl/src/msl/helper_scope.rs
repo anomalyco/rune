@@ -5,13 +5,13 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 
-use super::MslWriter;
+use super::{GlobalSlot, MslWriter};
 use super::bindings::{FnScope, ReachabilityWalker, ResolvedGlobals};
 use super::ext_sizes::{RtaAlias, scalar_of_type};
 use super::helpers::{LoopFrame, entry_stage, msl_ident, msl_uniform_array_wrap};
 use super::stage_in::RetWrap;
-use crate::ast::{Expr, Stmt, TemplateArg, TypeExpr};
-use crate::check::{Type, ValidatedModule};
+use crate::ast::{AddressSpace, Expr, FnDecl, Stmt, StructDecl, TemplateArg, TypeExpr};
+use crate::check::{GlobalBindingInfo, Scalar, Type, ValidatedModule};
 
 /// Computes a per-helper [`FnScope`] containing only globals transitively referenced by each
 /// helper (or its callees), using one direct AST walk per helper plus fixed-point propagation so
@@ -255,7 +255,198 @@ fn restore_entry<V>(map: &mut HashMap<String, V>, key: String, prev: Option<V>) 
     }
 }
 
-impl MslWriter<'_> {
+/// Precomputed SipHash `O(1)` lookup indices over module-scope WGSL declarations (first-wins).
+pub(super) struct DeclIndexes<'a> {
+    pub(super) global_by_name: HashMap<&'a str, &'a GlobalBindingInfo>,
+    pub(super) struct_by_name: HashMap<&'a str, &'a StructDecl>,
+    pub(super) fn_by_name: HashMap<&'a str, &'a FnDecl>,
+    pub(super) override_names: HashSet<&'a str>,
+    pub(super) storage_array_globals: HashSet<&'a str>,
+}
+
+impl<'a> DeclIndexes<'a> {
+    pub(super) fn new(module: &'a ValidatedModule, globals: &[GlobalSlot]) -> Self {
+        let mut global_by_name = HashMap::with_capacity(module.globals().len());
+        for g in module.globals() {
+            global_by_name.entry(g.name.as_str()).or_insert(g);
+        }
+        let mut struct_by_name = HashMap::with_capacity(module.ast.structs.len());
+        for s in &module.ast.structs {
+            struct_by_name.entry(s.name.as_str()).or_insert(s);
+        }
+        let mut fn_by_name = HashMap::with_capacity(module.ast.functions.len());
+        for f in &module.ast.functions {
+            fn_by_name.entry(f.name.as_str()).or_insert(f);
+        }
+        let override_names = module.ast.overrides.iter().map(|o| o.name.as_str()).collect();
+        let mut storage_array_globals = HashSet::new();
+        for g in globals {
+            if g.space == AddressSpace::Storage
+                && matches!(g.ty, Type::Array { .. })
+                && let Some((&key, _)) = global_by_name.get_key_value(g.name.as_str())
+            {
+                storage_array_globals.insert(key);
+            }
+        }
+        Self { global_by_name, struct_by_name, fn_by_name, override_names, storage_array_globals }
+    }
+}
+
+fn promote_f16_const(ty: Type, is_f16: bool) -> Type {
+    if !is_f16 {
+        return ty;
+    }
+    match ty {
+        Type::Scalar(Scalar::F32) => Type::Scalar(Scalar::F16),
+        Type::Vec(n, Scalar::F32) => Type::Vec(n, Scalar::F16),
+        other => other,
+    }
+}
+
+enum DepWork<'a> {
+    Expr(&'a Expr),
+    Arg(&'a TemplateArg),
+}
+
+impl<'a> MslWriter<'a> {
+    /// Populates `self.const_tys` for every distinct module `const` (first-wins) in module scope
+    /// using an iterative Tarjan SCC traversal with an exhaustive expression/template-arg walk so
+    /// forward references and deep chains resolve in linear `O(V + E)` time without recursing
+    /// across constants, and every cycle member (including self-loops and overlapping cycles) is
+    /// recorded as `None`.
+    pub(super) fn precompute_const_tys(&mut self) {
+        const RESOLVED: usize = usize::MAX;
+        let consts = self.module.ast.consts.as_slice();
+        if consts.is_empty() {
+            return;
+        }
+        self.const_tys.reserve(consts.len());
+        let mut const_idx: HashMap<&'a str, usize> = HashMap::with_capacity(consts.len());
+        // `disc`: 0 = unvisited, `1..` = DFS discovery order, `RESOLVED` = typed or duplicate.
+        let mut disc = vec![0usize; consts.len()];
+        let mut has_pending = false;
+        for (i, c) in consts.iter().enumerate() {
+            let name = c.name.as_str();
+            if *const_idx.entry(name).or_insert(i) != i {
+                disc[i] = RESOLVED;
+                continue;
+            }
+            if let Some(ty) = c.ty.as_ref().and_then(|t| self.resolve_type_expr(t)) {
+                let ty = promote_f16_const(ty, self.f16_consts.contains(name));
+                self.const_tys.insert(name, Some(ty));
+                disc[i] = RESOLVED;
+            } else {
+                has_pending = true;
+            }
+        }
+        if !has_pending {
+            return;
+        }
+        let mut low = vec![0usize; consts.len()];
+        let mut on_stack = vec![false; consts.len()];
+        let mut self_loop = vec![false; consts.len()];
+        let mut tarjan: Vec<usize> = Vec::new();
+        let mut active: Vec<usize> = Vec::new();
+        let mut stack: Vec<(usize, bool)> = Vec::new();
+        let mut work: Vec<DepWork<'a>> = Vec::new();
+        let mut next_disc = 1usize;
+        for start in 0..consts.len() {
+            if disc[start] != 0 {
+                continue;
+            }
+            stack.push((start, false));
+            while let Some((idx, expanded)) = stack.pop() {
+                if expanded {
+                    active.pop();
+                    let idx_low = low[idx];
+                    if let Some(&parent) = active.last() {
+                        low[parent] = low[parent].min(idx_low);
+                    }
+                    if idx_low == disc[idx]
+                        && let Some(start_pos) = tarjan.iter().rposition(|&m| m == idx)
+                    {
+                        let in_cycle = tarjan.len() - start_pos > 1;
+                        for member in tarjan.drain(start_pos..) {
+                            on_stack[member] = false;
+                            let c = &consts[member];
+                            let name = c.name.as_str();
+                            let ty = if in_cycle || self_loop[member] {
+                                None
+                            } else {
+                                let is_f16 = self.f16_consts.contains(name);
+                                self.resolve_expr_type(&c.init)
+                                    .map(|t| promote_f16_const(t, is_f16))
+                            };
+                            self.const_tys.insert(name, ty);
+                        }
+                    }
+                    continue;
+                }
+                if disc[idx] != 0 {
+                    if on_stack[idx]
+                        && let Some(&parent) = active.last()
+                    {
+                        low[parent] = low[parent].min(disc[idx]);
+                    }
+                    continue;
+                }
+                disc[idx] = next_disc;
+                low[idx] = next_disc;
+                next_disc += 1;
+                on_stack[idx] = true;
+                tarjan.push(idx);
+                active.push(idx);
+                stack.push((idx, true));
+                let dep_base = stack.len();
+                work.push(DepWork::Expr(&consts[idx].init));
+                while let Some(item) = work.pop() {
+                    match item {
+                        DepWork::Expr(expr) => match expr {
+                            Expr::Ident(n) => {
+                                let s = n.as_str();
+                                if !self.global_by_name.contains_key(s)
+                                    && !self.module.overrides.contains_key(s)
+                                    && let Some(&dep) = const_idx.get(s)
+                                {
+                                    if dep == idx {
+                                        self_loop[idx] = true;
+                                    } else if disc[dep] == 0 {
+                                        stack.push((dep, false));
+                                    } else if on_stack[dep] {
+                                        low[idx] = low[idx].min(disc[dep]);
+                                    }
+                                }
+                            }
+                            Expr::Unary { expr: inner, .. }
+                            | Expr::Member { base: inner, .. } => work.push(DepWork::Expr(inner)),
+                            Expr::Binary { left, right, .. } => {
+                                work.push(DepWork::Expr(right));
+                                work.push(DepWork::Expr(left));
+                            }
+                            Expr::Index { base, index } => {
+                                work.push(DepWork::Expr(index));
+                                work.push(DepWork::Expr(base));
+                            }
+                            Expr::Call { template_args, args, .. } => {
+                                work.extend(args.iter().rev().map(DepWork::Expr));
+                                work.extend(template_args.iter().rev().map(DepWork::Arg));
+                            }
+                            Expr::Lit(_) => {}
+                        },
+                        DepWork::Arg(arg) => match arg {
+                            TemplateArg::Expr(e) => work.push(DepWork::Expr(e)),
+                            TemplateArg::Type(TypeExpr::Template { args, .. }) => {
+                                work.extend(args.iter().rev().map(DepWork::Arg));
+                            }
+                            TemplateArg::Type(TypeExpr::Named(_)) => {}
+                        },
+                    }
+                }
+                stack[dep_base..].reverse();
+            }
+        }
+    }
+
     pub(super) fn enter_local_scope(&mut self) -> usize {
         self.scope.depth += 1;
         self.scope.undo.len()
@@ -383,8 +574,8 @@ impl MslWriter<'_> {
         let rhs = init.map(|e| self.emit_expr_with_expected(e, exp));
         let base = msl_ident(name);
         let shadows_outer = self.locals.contains_key(name)
-            || self.module.ast.consts.iter().any(|c| c.name == name)
-            || self.module.ast.overrides.iter().any(|o| o.name == name);
+            || self.const_tys.contains_key(name)
+            || self.override_names.contains(name);
         let temp_param = shadows_outer && self.param_names.insert(base.clone());
         let bound_u = if rhs.is_some() { init_u } else { None };
         let msl_name = self.bind_local(name, bound_u);
