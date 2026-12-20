@@ -41,6 +41,7 @@ pub(crate) use bounds_exact::ExactMasks;
 pub(crate) use context::ContextRuleSet;
 pub(crate) use face_cache::FaceAuditCache;
 pub(crate) use latin1::{LATIN1_COUNT, Latin1Table, latin1_slot};
+pub(in crate::engine) use punct::{PUNCT_BIT_BASE, UiPunctTable};
 pub(crate) use punct::{
     PUNCT_CHARS, PUNCT_VIRTUAL_MASK, PunctSeed, UI_PUNCT_COUNT, decode_punct_at, decode_ui_punct_at,
     is_format_ignorable_punct, punct_tok, scan_plain_ascii_or_punct, scan_plain_ascii_or_ui_punct, scan_punct_bits, scan_run_ascii,
@@ -135,14 +136,22 @@ pub(crate) const fn has_byte(mask: u128, byte: u8) -> bool {
 #[inline]
 pub fn scan_plain_ascii(bytes: &[u8]) -> Option<u128> {
     let mut all = 0_u128;
-    for &b in bytes {
-        if matches!(b, ASCII_START..=ASCII_END | b'\r' | b'\n') {
-            all |= 1_u128 << b;
-        } else {
+    let chunks = bytes.chunks_exact(4);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let (b0, b1, b2, b3) = (c[0], c[1], c[2], c[3]);
+        if (b0 | b1 | b2 | b3) >= 0x80 {
             return None;
         }
+        all |= (1_u128 << b0) | (1_u128 << b1) | (1_u128 << b2) | (1_u128 << b3);
     }
-    Some(all)
+    for &b in rem {
+        if b >= 0x80 {
+            return None;
+        }
+        all |= 1_u128 << b;
+    }
+    ((all & !ALL_AUDITED_MASK) == 0).then_some(all)
 }
 
 struct BoundsSeed {
@@ -214,35 +223,37 @@ impl AsciiShapeTable {
         self.punct.get().is_some()
     }
 
-    #[cfg(test)]
     #[inline]
-    fn punct_table(&self) -> Option<&punct::UiPunctTable> {
+    pub(in crate::engine) fn ascii_arrays(
+        &self,
+    ) -> (&[u16; ASCII_COUNT], &[i32; ASCII_COUNT], Option<&[i16; ASCII_COUNT * ASCII_COUNT]>) {
+        (&self.glyph_id, &self.base_x_advance, self.kern_dense.as_deref())
+    }
+
+    #[inline]
+    pub(in crate::engine) fn punct_table(&self) -> Option<&punct::UiPunctTable> {
         self.punct.get().and_then(Option::as_deref)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn punct_glyph_id(&self, slot: usize) -> u16 {
-        self.punct.get().and_then(Option::as_deref).expect("verified UI punctuation table").glyph_id(slot)
+        self.punct_table().expect("verified UI punctuation table").glyph_id(slot)
     }
+
+    #[cfg(test)]
     #[inline]
     pub(crate) fn punct_base_x_advance(&self, slot: usize) -> i32 {
-        self.punct.get().and_then(Option::as_deref).expect("verified UI punctuation table").base_x_advance(slot)
-    }
-    #[inline] pub(crate) fn punct_hidden_ignorable_mask(&self) -> u16 { self.punct.get().and_then(Option::as_deref).map_or(0, punct::UiPunctTable::hidden_ignorable_mask) }
-
-    #[inline]
-    pub(crate) fn has_kerning_for_or_punct(&self, used_mask: u128) -> bool {
-        self.has_kerning_for(used_mask)
-            || ((used_mask & punct::PUNCT_VIRTUAL_MASK) != 0
-                && self.punct.get().and_then(Option::as_deref).is_some_and(|p| p.has_kerning_for(used_mask)))
+        self.punct_table().expect("verified UI punctuation table").base_x_advance(slot)
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn pair_delta_or_punct(&self, t1: u8, t2: u8) -> i32 {
         if t1 >= ASCII_START && t2 >= ASCII_START {
             self.pair_delta(t1, t2)
         } else if t1 >= punct::PUNCT_BIT_BASE && t2 >= punct::PUNCT_BIT_BASE {
-            self.punct.get().and_then(Option::as_deref).map_or(0, |p| p.pair_delta(t1, t2))
+            self.punct_table().map_or(0, |p| p.pair_delta(t1, t2))
         } else {
             0
         }

@@ -8,12 +8,12 @@ use std::ops::{ControlFlow, Range};
 
 use crate::fonts::blob::FontBlob;
 use crate::fonts::collection::{FaceInfo, FamilyId, FontCollection, MatchedFace, matching};
-use crate::fonts::locale::{Attributes, Language, Script};
+use crate::fonts::locale::{Attributes, Language, Script, Synthesis};
 
 use super::super::BidiLevel;
 use super::super::analyze::Analysis;
 use super::super::ascii_table::{
-    ASCII_END, ASCII_START, PRINTABLE_MASK, PUNCT_CHARS, decode_punct_at,
+    ASCII_END, ASCII_START, PRINTABLE_MASK, PUNCT_CHARS, PUNCT_VIRTUAL_MASK, decode_punct_at,
     is_format_ignorable_punct, punct_tok, scan_plain_ascii, scan_punct_bits,
 };
 use super::super::shaped::ShapedParagraphBuilder;
@@ -23,37 +23,63 @@ use super::{Shaper, window};
 
 pub(super) const FIRST_FACE_CACHE_SLOTS: usize = 16;
 const FIRST_FACE_MAX_PREFIX: usize = 4;
+const _: () = assert!(FIRST_FACE_CACHE_SLOTS >= 2 && FIRST_FACE_CACHE_SLOTS <= u8::MAX as usize);
 /// Unallocated `(collection_id, mutation_epoch)` sentinel (`collection_id` starts at `1`).
 const EMPTY_CACHE_IDENTITY: (u64, u64) = (0, u64::MAX);
 
-struct FirstFaceEntry {
-    attrs: Attributes,
-    prefix: [FamilyId; FIRST_FACE_MAX_PREFIX],
-    prefix_len: u8,
-    matched: Option<MatchedFace>,
+#[derive(Clone, Copy)]
+pub(super) struct SelectedFaceRef<'a> {
+    pub(super) family: Option<FamilyId>, pub(super) face: &'a FaceInfo,
+    pub(super) synthesis: Synthesis, pub(super) is_emoji: bool,
 }
 
-/// Inline MRU cache of [`FontCollection::first_matching_face`] results keyed by sanitized
-/// [`Attributes`] and the winning family prefix (up to 4 [`FamilyId`]s), validated against
-/// `(collection_id, mutation_epoch)` and cleared on mismatch or [`Shaper::clear_caches`]
-/// (zero TLS, zero heap `Vec`s).
+impl<'a> SelectedFaceRef<'a> {
+    #[inline] pub(super) fn from_selected(s: &'a SelectedFace) -> Self {
+        Self { family: s.family, face: &s.face, synthesis: s.synthesis, is_emoji: s.is_emoji }
+    }
+    #[inline] pub(super) fn same_instance(self, o: Self) -> bool {
+        self.face.blob().id() == o.face.blob().id() && self.face.index() == o.face.index() && self.synthesis == o.synthesis
+    }
+}
+
+/// Borrow-friendly face handle referencing either a pinned [`FirstFaceCache`] slot or an owned face.
+pub(super) enum CachedFace { Slot(u8), Owned(SelectedFace) }
+
+impl CachedFace {
+    #[inline]
+    pub(super) fn as_ref<'a>(&'a self, first_face: &'a FirstFaceCache) -> SelectedFaceRef<'a> {
+        match self {
+            Self::Slot(s) => {
+                let m = first_face.matched_at(*s);
+                SelectedFaceRef { family: Some(m.family), face: &m.face, synthesis: m.synthesis, is_emoji: false }
+            }
+            Self::Owned(s) => SelectedFaceRef::from_selected(s),
+        }
+    }
+}
+
+enum FirstFacePick { Slot(u8), Owned(MatchedFace) }
+
+struct FirstFaceEntry {
+    attrs: Attributes, prefix: [FamilyId; FIRST_FACE_MAX_PREFIX], prefix_len: u8,
+    matched: Option<MatchedFace>, cov: Option<Option<(u128, u16)>>,
+}
+
+/// Inline wrap-safe stamp-LRU cache of [`FontCollection::first_matching_face`] results keyed by
+/// sanitized [`Attributes`] and winning family prefix (`<= 4`), validated against `(collection_id, mutation_epoch)`.
 pub(in crate::engine) struct FirstFaceCache {
-    entries: [Option<FirstFaceEntry>; FIRST_FACE_CACHE_SLOTS],
-    len: u8,
-    identity: (u64, u64),
-    #[cfg(test)]
-    misses: usize,
+    entries: [Option<FirstFaceEntry>; FIRST_FACE_CACHE_SLOTS], stamps: [u64; FIRST_FACE_CACHE_SLOTS],
+    tick: u64, len: u8, last: u8, identity: (u64, u64),
+    #[cfg(test)] misses: usize,
 }
 
 impl Default for FirstFaceCache {
     #[inline]
     fn default() -> Self {
         Self {
-            entries: [const { None }; FIRST_FACE_CACHE_SLOTS],
-            len: 0,
-            identity: EMPTY_CACHE_IDENTITY,
-            #[cfg(test)]
-            misses: 0,
+            entries: [const { None }; FIRST_FACE_CACHE_SLOTS], stamps: [0; FIRST_FACE_CACHE_SLOTS],
+            tick: 0, len: 0, last: 0, identity: EMPTY_CACHE_IDENTITY,
+            #[cfg(test)] misses: 0,
         }
     }
 }
@@ -62,99 +88,97 @@ impl FirstFaceCache {
     #[inline]
     fn clear(&mut self) {
         for slot in &mut self.entries[..usize::from(self.len)] { *slot = None; }
-        self.len = 0;
-        self.identity = EMPTY_CACHE_IDENTITY;
+        (self.len, self.last, self.tick, self.identity) = (0, 0, 0, EMPTY_CACHE_IDENTITY);
     }
 
     #[inline]
     fn sync_identity(&mut self, identity: (u64, u64)) {
-        if self.identity != identity {
-            for slot in &mut self.entries[..usize::from(self.len)] { *slot = None; }
-            self.len = 0;
-            self.identity = identity;
-        }
+        if self.identity != identity { self.clear(); self.identity = identity; }
     }
 
-    /// Like [`Self::get_or_insert`], borrowing the cached [`MatchedFace`] without cloning its
-    /// `Arc<FontBlob>` on hits or cacheable inserts, returning `Cow::Owned` only when an entry
-    /// bypasses the inline prefix cap or `collection` changed identity during lookup.
     #[inline]
-    pub(in crate::engine) fn get_or_insert_ref(
-        &mut self,
-        collection: &FontCollection,
-        families: &[FamilyId],
-        attrs: Attributes,
-    ) -> Option<Cow<'_, MatchedFace>> {
+    fn matches_entry(e: &FirstFaceEntry, families: &[FamilyId], attrs: Attributes) -> bool {
+        if e.attrs != attrs { return false; }
+        let plen = usize::from(e.prefix_len);
+        if e.matched.is_some() { families.len() >= plen && families[..plen] == e.prefix[..plen] }
+        else { families == &e.prefix[..plen] }
+    }
+
+    #[inline]
+    pub(super) fn matched_at(&self, slot: u8) -> &MatchedFace {
+        self.entries[usize::from(slot)].as_ref().and_then(|e| e.matched.as_ref()).expect("live slot")
+    }
+
+    #[inline]
+    fn get_or_insert_slot_with_identity(
+        &mut self, collection: &FontCollection, identity: (u64, u64),
+        families: &[FamilyId], attrs: Attributes, pin: Option<u8>,
+    ) -> Option<FirstFacePick> {
         if families.is_empty() { return None; }
-        let identity = collection.cache_identity();
         self.sync_identity(identity);
-        let attrs = matching::sanitize_attributes(attrs);
-        let hit_idx = (0..usize::from(self.len)).find(|&i| {
-            let Some(entry) = self.entries[i].as_ref() else { return false };
-            if entry.attrs != attrs { return false; }
-            let plen = usize::from(entry.prefix_len);
-            if entry.matched.is_some() {
-                families.len() >= plen && families[..plen] == entry.prefix[..plen]
-            } else {
-                families == &entry.prefix[..plen]
+        let (attrs, len) = (matching::sanitize_attributes(attrs), usize::from(self.len));
+        if len > 0 {
+            let last = usize::from(self.last);
+            if let Some(e) = self.entries[last].as_ref() && Self::matches_entry(e, families, attrs) {
+                return e.matched.is_some().then_some(FirstFacePick::Slot(last as u8));
             }
-        });
-        if let Some(i) = hit_idx {
-            if i > 0 { self.entries[..=i].rotate_right(1); }
-            return self.entries[0].as_ref()?.matched.as_ref().map(Cow::Borrowed);
+            for i in 0..len {
+                if i != last && let Some(e) = self.entries[i].as_ref() && Self::matches_entry(e, families, attrs) {
+                    let has = e.matched.is_some();
+                    let t = self.tick.wrapping_add(1);
+                    (self.tick, self.stamps[i], self.last) = (t, t, i as u8);
+                    return has.then_some(FirstFacePick::Slot(i as u8));
+                }
+            }
         }
-        self.insert_slow_ref(collection, identity, families, attrs)
+        self.insert_slow_slot(collection, identity, families, attrs, pin)
+    }
+
+    /// Borrows the cached [`MatchedFace`] without cloning `Arc<FontBlob>` on cacheable hits/inserts.
+    #[inline]
+    pub(in crate::engine) fn get_or_insert_ref(&mut self, collection: &FontCollection, families: &[FamilyId], attrs: Attributes) -> Option<Cow<'_, MatchedFace>> {
+        let identity = collection.cache_identity();
+        match self.get_or_insert_slot_with_identity(collection, identity, families, attrs, None)? {
+            FirstFacePick::Slot(slot) => Some(Cow::Borrowed(self.matched_at(slot))),
+            FirstFacePick::Owned(m) => Some(Cow::Owned(m)),
+        }
     }
 
     #[inline]
-    pub(in crate::engine) fn get_or_insert(
-        &mut self,
-        collection: &FontCollection,
-        families: &[FamilyId],
-        attrs: Attributes,
-    ) -> Option<MatchedFace> {
+    pub(in crate::engine) fn get_or_insert(&mut self, collection: &FontCollection, families: &[FamilyId], attrs: Attributes) -> Option<MatchedFace> {
         self.get_or_insert_ref(collection, families, attrs).map(Cow::into_owned)
     }
 
     #[cold]
-    fn insert_slow_ref(
-        &mut self, collection: &FontCollection, identity: (u64, u64), families: &[FamilyId], attrs: Attributes,
-    ) -> Option<Cow<'_, MatchedFace>> {
-        #[cfg(test)]
-        { self.misses = self.misses.saturating_add(1); }
+    fn insert_slow_slot(
+        &mut self, collection: &FontCollection, identity: (u64, u64),
+        families: &[FamilyId], attrs: Attributes, pin: Option<u8>,
+    ) -> Option<FirstFacePick> {
+        #[cfg(test)] { self.misses = self.misses.saturating_add(1); }
         let matched = collection.first_matching_face(families, attrs);
-        if collection.cache_identity() != identity { return matched.map(Cow::Owned); }
+        if collection.cache_identity() != identity { return matched.map(FirstFacePick::Owned); }
         let prefix_len = match &matched {
-            Some(m) => {
-                let Some(pos) = families.iter().position(|&id| id == m.family) else {
-                    return matched.map(Cow::Owned);
-                };
-                if pos >= FIRST_FACE_MAX_PREFIX { return matched.map(Cow::Owned); }
-                pos + 1
-            }
-            None => {
-                if families.len() > FIRST_FACE_MAX_PREFIX { return None; }
-                families.len()
-            }
+            Some(m) => match families.iter().position(|&id| id == m.family) {
+                Some(pos) if pos < FIRST_FACE_MAX_PREFIX => pos + 1,
+                _ => return matched.map(FirstFacePick::Owned),
+            },
+            None if families.len() <= FIRST_FACE_MAX_PREFIX => families.len(),
+            None => return None,
         };
         let mut prefix = [FamilyId::new(0); FIRST_FACE_MAX_PREFIX];
         prefix[..prefix_len].copy_from_slice(&families[..prefix_len]);
-        let keep = usize::from(self.len).min(FIRST_FACE_CACHE_SLOTS - 1);
-        self.entries[keep] = Some(FirstFaceEntry {
-            attrs, prefix, prefix_len: prefix_len as u8, matched,
-        });
-        if keep > 0 { self.entries[..=keep].rotate_right(1); }
-        self.len = (keep + 1) as u8;
-        self.entries[0].as_ref()?.matched.as_ref().map(Cow::Borrowed)
+        let len = usize::from(self.len);
+        let slot = if len < FIRST_FACE_CACHE_SLOTS { self.len = (len + 1) as u8; len }
+        else { super::cache::oldest_slot(&self.stamps, self.tick, pin) };
+        let has = matched.is_some();
+        self.entries[slot] = Some(FirstFaceEntry { attrs, prefix, prefix_len: prefix_len as u8, matched, cov: None });
+        let t = self.tick.wrapping_add(1);
+        (self.tick, self.stamps[slot], self.last) = (t, t, slot as u8);
+        has.then_some(FirstFacePick::Slot(slot as u8))
     }
 
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn misses(&self) -> usize { self.misses }
-
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn len(&self) -> usize { usize::from(self.len) }
+    #[cfg(test)] #[inline] pub(super) fn misses(&self) -> usize { self.misses }
+    #[cfg(test)] #[inline] pub(super) fn len(&self) -> usize { usize::from(self.len) }
 }
 
 pub(super) const ASCII_COV_CACHE_SLOTS: usize = 16;
@@ -262,10 +286,13 @@ pub(super) struct FaceBucketCache {
     faces: Vec<FaceInfo>,
     last_query: Option<(u32, bool, bool, Script)>,
     collection_epoch: Option<u64>,
+    cov_collection_id: u64,
     ascii_cov: AsciiCoverageCache,
     first_face: FirstFaceCache,
     #[cfg(test)]
     cluster_select_calls: usize,
+    #[cfg(test)]
+    first_face_cov_hits: usize,
 }
 
 impl FaceBucketCache {
@@ -284,20 +311,51 @@ impl FaceBucketCache {
         self.faces.shrink_to(0);
         self.last_query = None;
         self.collection_epoch = None;
+        self.cov_collection_id = 0;
         self.ascii_cov.clear();
         self.first_face.clear();
     }
 
     #[inline]
-    pub(in crate::engine) fn first_matching_face_cached(
-        &mut self, collection: &FontCollection, families: &[FamilyId], attrs: Attributes,
-    ) -> Option<MatchedFace> {
-        self.first_face.get_or_insert(collection, families, attrs)
-    }
+    pub(super) fn first_face(&self) -> &FirstFaceCache { &self.first_face }
 
     #[inline]
-    pub(super) fn first_face_mut(&mut self) -> &mut FirstFaceCache {
-        &mut self.first_face
+    pub(super) fn first_face_mut(&mut self) -> &mut FirstFaceCache { &mut self.first_face }
+
+    #[allow(clippy::too_many_arguments)] #[inline]
+    pub(super) fn select_ascii_face_cached(
+        &mut self, collection: &FontCollection, identity: (u64, u64), families: &[FamilyId],
+        attrs: Attributes, used_mask: u128, hint: Option<super::AsciiFontHint>, pin: Option<u8>,
+    ) -> Option<CachedFace> {
+        if self.cov_collection_id != 0 && self.cov_collection_id != identity.0 { self.ascii_cov.clear(); }
+        self.cov_collection_id = identity.0;
+        let pick = self.first_face.get_or_insert_slot_with_identity(collection, identity, families, attrs, pin)?;
+        let punct_bits = scan_punct_bits(used_mask);
+        match pick {
+            FirstFacePick::Slot(slot) => {
+                let entry = self.first_face.entries[usize::from(slot)].as_mut().expect("live slot");
+                let face = &entry.matched.as_ref().expect("matched face").face;
+                let hint_hit = hint.is_some_and(|h| face.blob().id() == h.blob_id && face.index() == h.index);
+                if hint_hit && punct_bits == 0 { return Some(CachedFace::Slot(slot)); }
+                let cov = if let Some(cov) = entry.cov {
+                    #[cfg(test)]
+                    { self.first_face_cov_hits = self.first_face_cov_hits.saturating_add(1); }
+                    cov
+                } else {
+                    self.ascii_cov.sync_epoch(identity.1);
+                    let c = self.ascii_cov.get_or_insert(face);
+                    entry.cov = Some(c);
+                    c
+                };
+                masks_cover(cov, used_mask, punct_bits, hint_hit).then_some(CachedFace::Slot(slot))
+            }
+            FirstFacePick::Owned(m) => {
+                let hint_hit = hint.is_some_and(|h| m.face.blob().id() == h.blob_id && m.face.index() == h.index);
+                ((hint_hit && (used_mask & PUNCT_VIRTUAL_MASK) == 0)
+                    || self.face_covers_ascii_or_punct(identity.1, &m.face, used_mask, hint_hit))
+                    .then_some(CachedFace::Owned(SelectedFace { family: Some(m.family), face: m.face, synthesis: m.synthesis, is_emoji: false }))
+            }
+        }
     }
 
     #[cfg(test)]
@@ -339,11 +397,7 @@ impl FaceBucketCache {
             return true;
         }
         self.ascii_cov.sync_epoch(collection_epoch);
-        let Some((mask, punct_mask)) = self.ascii_cov.get_or_insert(face) else {
-            return false;
-        };
-        let need_ascii = if ascii_covered { 0 } else { used_mask & PRINTABLE_MASK };
-        (need_ascii & !mask) == 0 && (punct_bits & !punct_mask) == 0
+        masks_cover(self.ascii_cov.get_or_insert(face), used_mask, punct_bits, ascii_covered)
     }
 
     #[cfg(test)]
@@ -357,6 +411,11 @@ impl FaceBucketCache {
     pub(super) fn ascii_cov_len(&self) -> usize {
         usize::from(self.ascii_cov.len)
     }
+}
+
+#[inline(always)]
+fn masks_cover(cov: Option<(u128, u16)>, used_mask: u128, punct_bits: u16, ascii_covered: bool) -> bool {
+    cov.is_some_and(|(m, pm)| ((if ascii_covered { 0 } else { used_mask & PRINTABLE_MASK }) & !m) == 0 && (punct_bits & !pm) == 0)
 }
 
 #[inline]
@@ -609,6 +668,7 @@ impl Shaper {
         script: Script,
         bidi_level: BidiLevel,
         collection: &FontCollection,
+        identity: (u64, u64),
         builder: &mut ShapedParagraphBuilder,
         grew: &mut bool,
         allow_segmented_ascii: bool,
@@ -632,7 +692,7 @@ impl Shaper {
         let require_ascii = win_policy.is_some_and(|p| p.require_ascii_table);
 
         let (mut run_start_c, mut run_start_b) = (0_usize, 0_usize);
-        let mut cur_face: Option<SelectedFace> = None;
+        let mut cur_face: Option<CachedFace> = None;
         let mut cur_req_ascii = false;
         let mut cur_mask: Option<u128> = None;
         let (mut c, mut b) = (0_usize, 0_usize);
@@ -660,19 +720,19 @@ impl Shaper {
                 sub_end_b += step;
             }
 
-            if let Some(next_face) = self.select_ascii_face(collection, sub_style, sub_mask) {
-                let Some(next_req) =
-                    face_allowed(win_policy, next_face.face.blob(), next_face.face.index())
-                else {
-                    return false;
-                };
-                if let Some(prev) = &cur_face
-                    && prev.same_instance(&next_face)
-                    && prev.is_emoji == next_face.is_emoji
-                {
-                    if let Some(m) = &mut cur_mask {
-                        *m |= sub_mask;
-                    }
+            let pin = match &cur_face { Some(CachedFace::Slot(s)) => Some(*s), _ => None };
+            if let Some(next_face) = self.face_buckets.select_ascii_face_cached(
+                collection, identity, &sub_style.families, sub_style.attributes(), sub_mask, self.ascii_font_hint, pin,
+            ) {
+                let ff = self.face_buckets.first_face();
+                let next_ref = next_face.as_ref(ff);
+                let Some(next_req) = face_allowed(win_policy, next_ref.face.blob(), next_ref.face.index()) else { return false };
+                let same = cur_face.as_ref().is_some_and(|prev| {
+                    let pr = prev.as_ref(ff);
+                    pr.same_instance(next_ref) && pr.is_emoji == next_ref.is_emoji
+                });
+                if same {
+                    if let Some(m) = &mut cur_mask { *m |= sub_mask; }
                 } else {
                     if let Some(face) = cur_face.take() {
                         let rb = (byte_range.start + run_start_b)..(byte_range.start + b);
@@ -680,20 +740,13 @@ impl Shaper {
                         let rs = style_indices[run_start_c];
                         if !self.shape_single_run(
                             text, analysis, flattened, &flattened.styles[rs as usize], rs, rb, rc,
-                            script, bidi_level, face, cur_mask, builder, grew,
-                            allow_segmented_ascii, cur_req_ascii,
-                        ) {
-                            return false;
-                        }
+                            script, bidi_level, face, cur_mask, false, builder, grew, allow_segmented_ascii, cur_req_ascii,
+                        ) { return false; }
                     }
-                    run_start_c = c;
-                    run_start_b = b;
-                    cur_face = Some(next_face);
-                    cur_req_ascii = next_req;
-                    cur_mask = Some(sub_mask);
+                    (run_start_c, run_start_b) = (c, b);
+                    (cur_face, cur_req_ascii, cur_mask) = (Some(next_face), next_req, Some(sub_mask));
                 }
-                c = sub_end_c;
-                b = sub_end_b;
+                (c, b) = (sub_end_c, sub_end_b);
                 continue;
             }
 
@@ -739,10 +792,12 @@ impl Shaper {
                 else {
                     return false;
                 };
-                if let Some(prev) = &cur_face
-                    && prev.same_instance(&next_face)
-                    && prev.is_emoji == next_face.is_emoji
-                {
+                let next_ref = SelectedFaceRef::from_selected(&next_face);
+                let same = cur_face.as_ref().is_some_and(|prev| {
+                    let pr = prev.as_ref(self.face_buckets.first_face());
+                    pr.same_instance(next_ref) && pr.is_emoji == next_ref.is_emoji
+                });
+                if same {
                     cur_mask = None;
                 } else {
                     if let Some(face) = cur_face.take() {
@@ -751,17 +806,11 @@ impl Shaper {
                         let rs = style_indices[run_start_c];
                         if !self.shape_single_run(
                             text, analysis, flattened, &flattened.styles[rs as usize], rs, rb, rc,
-                            script, bidi_level, face, cur_mask, builder, grew,
-                            allow_segmented_ascii, cur_req_ascii,
-                        ) {
-                            return false;
-                        }
+                            script, bidi_level, face, cur_mask, false, builder, grew, allow_segmented_ascii, cur_req_ascii,
+                        ) { return false; }
                     }
-                    run_start_c = gc;
-                    run_start_b = gb;
-                    cur_face = Some(next_face);
-                    cur_req_ascii = next_req;
-                    cur_mask = None;
+                    (run_start_c, run_start_b) = (gc, gb);
+                    (cur_face, cur_req_ascii, cur_mask) = (Some(CachedFace::Owned(next_face)), next_req, None);
                 }
                 gc = g_end_c;
                 gb = g_end_b;
@@ -778,7 +827,7 @@ impl Shaper {
             let rs = style_indices[run_start_c];
             return self.shape_single_run(
                 text, analysis, flattened, &flattened.styles[rs as usize], rs, rb, rc, script,
-                bidi_level, face, cur_mask, builder, grew, allow_segmented_ascii, cur_req_ascii,
+                bidi_level, face, cur_mask, false, builder, grew, allow_segmented_ascii, cur_req_ascii,
             );
         }
         true
@@ -822,6 +871,7 @@ impl Shaper {
         }
         let prev_hint = self.ascii_font_hint.take();
         self.face_buckets.begin_shape();
+        let identity = collection.cache_identity();
         let mut segments = std::mem::take(&mut self.segments_scratch);
         let mut box_splits = std::mem::take(&mut self.box_splits_scratch);
         window::itemize_segments_into(
@@ -848,26 +898,23 @@ impl Shaper {
                 .flatten();
             if let Some(used_mask) = ascii_mask {
                 let mut last_ok_si = seg.style_index;
-                let uniform_font = !flattened.has_multiple_styles
+                let uniform_font = seg.uniform_font_query
+                    || !flattened.has_multiple_styles
                     || flattened.char_style_indices[char_range.clone()].iter().all(|&si| {
                         if si == last_ok_si || si == seg.style_index {
                             return true;
                         }
                         let ok = flattened.styles[si as usize].same_font_query_as(style);
-                        if ok {
-                            last_ok_si = si;
-                        }
+                        if ok { last_ok_si = si; }
                         ok
                     });
                 if uniform_font
-                    && let Some(matched) = self.select_ascii_face(collection, style, used_mask)
+                    && let Some(matched) = self.face_buckets.select_ascii_face_cached(
+                        collection, identity, &style.families, style.attributes(), used_mask, None, None,
+                    )
                 {
-                    if !on_run(
-                        byte_range,
-                        style.font_size,
-                        matched.face.blob(),
-                        matched.face.index(),
-                    ) {
+                    let sel = matched.as_ref(self.face_buckets.first_face());
+                    if !on_run(byte_range, style.font_size, sel.face.blob(), sel.face.index()) {
                         ok = false;
                         break;
                     }
@@ -987,5 +1034,78 @@ mod tests {
         assert_eq!(cache.last_query, Some((2, false, false, latn)));
         assert_eq!(cache.buckets.len(), 2);
         assert_eq!(cache.get_faces(fid, inf_attrs).map(<[FaceInfo]>::len), Some(1));
+    }
+
+    #[test]
+    fn first_face_entry_cov_invalidation_pin_and_wrap() {
+        const INTER_SEMI: &[u8] =
+            include_bytes!("../../../../rune-text-fonts/assets/Inter-SemiBold.ttf");
+        const IBM_MONO: &[u8] =
+            include_bytes!("../../../../rune-text-fonts/assets/IBMPlexMono-Regular.ttf");
+        let mut col = FontCollection::new();
+        let reg = col.register_fonts(FontBlob::from_static(INTER_SEMI), None);
+        let (inter, face) = (reg[0].0, reg[0].1[0].clone());
+        let attrs = Attributes::default();
+        let mut cache = FaceBucketCache::default();
+        let mask = scan_plain_ascii(b"Hello").unwrap();
+        let hint = Some(super::super::AsciiFontHint {
+            blob_id: face.blob().id(),
+            index: face.index(),
+        });
+
+        // Pure-ASCII hint bypasses populating `FirstFaceEntry::cov`.
+        let slot = match cache
+            .select_ascii_face_cached(&col, col.cache_identity(), &[inter], attrs, mask, hint, None)
+        {
+            Some(CachedFace::Slot(s)) => s,
+            _ => panic!("expected cached slot"),
+        };
+        assert_eq!(cache.ascii_cov_misses(), 0);
+        assert!(cache.first_face.entries[usize::from(slot)].as_ref().unwrap().cov.is_none());
+
+        // First unhinted check populates `cov`; second hits `FirstFaceEntry::cov` directly.
+        assert!(cache
+            .select_ascii_face_cached(&col, col.cache_identity(), &[inter], attrs, mask, None, None)
+            .is_some());
+        assert_eq!((cache.first_face_misses(), cache.ascii_cov_misses(), cache.first_face_cov_hits), (1, 1, 0));
+        assert!(cache.first_face.entries[usize::from(slot)].as_ref().unwrap().cov.is_some());
+        assert!(cache
+            .select_ascii_face_cached(&col, col.cache_identity(), &[inter], attrs, 1_u128 << b'Z', None, None)
+            .is_some());
+        assert_eq!((cache.first_face_misses(), cache.ascii_cov_misses(), cache.first_face_cov_hits), (1, 1, 1));
+
+        // Pinned slot survives eviction past `FIRST_FACE_CACHE_SLOTS` across `u64::MAX -> 0` wrap.
+        cache.first_face.tick = u64::MAX - 2;
+        cache.first_face.stamps[usize::from(slot)] = u64::MAX - 2;
+        let id = col.cache_identity();
+        for i in 0..=FIRST_FACE_CACHE_SLOTS + 2 {
+            let _ = cache.first_face.get_or_insert_slot_with_identity(
+                &col, id, &[FamilyId::new(20_000 + i as u32)], attrs, Some(slot),
+            );
+        }
+        assert!(cache.first_face.tick < 100, "expected tick wrap across u64::MAX");
+        assert_eq!(cache.first_face.matched_at(slot).family, inter);
+
+        // Font mutation bumps `mutation_epoch`, clearing `FirstFaceEntry` and recomputing `cov`.
+        col.register_fonts(FontBlob::from_static(IBM_MONO), None);
+        assert!(cache
+            .select_ascii_face_cached(&col, col.cache_identity(), &[inter], attrs, mask, None, None)
+            .is_some());
+        assert_eq!(cache.ascii_cov_misses(), 2);
+
+        // Distinct collection at the same epoch with a reused raw blob ID clears `cov` & `ascii_cov`.
+        let mut c1 = FontCollection::new();
+        let f1 = c1.register_fonts(FontBlob::from_raw_parts(std::sync::Arc::new(INTER_SEMI.to_vec()), 777_777), None)[0].0;
+        let mut c2 = FontCollection::new();
+        let f2 = c2.register_fonts(FontBlob::from_raw_parts(std::sync::Arc::new(IBM_MONO.to_vec()), 777_777), None)[0].0;
+        assert_eq!(c1.mutation_epoch(), c2.mutation_epoch());
+        cache.clear_and_shrink();
+        let m0 = cache.ascii_cov_misses();
+        assert!(cache.select_ascii_face_cached(&c1, c1.cache_identity(), &[f1], attrs, mask, None, None).is_some());
+        assert_eq!(cache.ascii_cov_misses(), m0 + 1);
+        assert!(cache.select_ascii_face_cached(&c2, c2.cache_identity(), &[f2], attrs, mask, None, None).is_some());
+        assert_eq!(cache.ascii_cov_misses(), m0 + 2);
+        cache.clear_and_shrink();
+        assert_eq!((cache.first_face_len(), cache.ascii_cov_len(), cache.first_face.tick, cache.first_face.last), (0, 0, 0, 0));
     }
 }

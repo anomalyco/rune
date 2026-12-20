@@ -13,7 +13,7 @@ use crate::fonts::collection::{Charmap, FaceInfo, FamilyId};
 use crate::fonts::locale::Synthesis;
 
 use super::super::analyze::CharInfo;
-use super::super::ascii_table::AsciiShapeTable;
+use super::super::ascii_table::{AsciiShapeTable, PUNCT_VIRTUAL_MASK};
 use super::super::shaped::{Glyph, L1_ENTRY_INDEX_MASK, L1_ENTRY_X9_BIT, RUN_FLAG_HAS_MULTI_SPAN, RUN_FLAG_IS_EMOJI, ShapedCluster, ShapedFace, ShapedParagraphBuilder, ShapedRun};
 use super::super::spans::SpanInput;
 use super::super::unicode::{
@@ -563,13 +563,54 @@ pub fn emit_ascii_run(
     table: &AsciiShapeTable,
     used_mask: u128,
 ) {
+    emit_ascii_run_with_hint(
+        builder,
+        text,
+        byte_range,
+        char_range,
+        infos,
+        char_style_indices,
+        style,
+        run_style_idx,
+        face_id,
+        metrics_index,
+        units_per_em,
+        bidi_level,
+        table,
+        used_mask,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_ascii_run_with_hint(
+    builder: &mut ShapedParagraphBuilder,
+    text: &str,
+    byte_range: Range<usize>,
+    char_range: Range<usize>,
+    infos: &[CharInfo],
+    char_style_indices: &[u32],
+    style: &SpanInput<'_>,
+    run_style_idx: u32,
+    face_id: u32,
+    metrics_index: u32,
+    units_per_em: f32,
+    bidi_level: BidiLevel,
+    table: &AsciiShapeTable,
+    used_mask: u128,
+    single_style: bool,
+) {
     let bytes = &text.as_bytes()[byte_range.clone()];
-    if bytes.is_empty() { return; }
+    if bytes.is_empty() {
+        return;
+    }
     let run_idx = builder.runs.len() as u32;
     let (coords_start, coords_len) = builder.push_coords(run_idx, table.normalized_coords());
     let scale = style.font_size / units_per_em;
     builder.has_notdef |= table.has_notdef_for(used_mask);
-    let has_kern = table.has_kerning_for_or_punct(used_mask);
+    let punct = if (used_mask & PUNCT_VIRTUAL_MASK) != 0 { table.punct_table() } else { None };
+    let has_kern =
+        table.has_kerning_for(used_mask) || punct.is_some_and(|p| p.has_kerning_for(used_mask));
     let cluster_start = builder.clusters.len() as u32;
     let glyph_start = builder.glyphs.len() as u32;
     let mut run_advance = 0.0_f32;
@@ -578,15 +619,45 @@ pub fn emit_ascii_run(
 
     builder.clusters.reserve(char_len);
     if bytes.len() == char_len {
-        emit_clean_ascii_slice(
-            builder, bytes, 0, bytes.len(), byte_range.start, char_range.start, infos,
-            char_style_indices, style, run_style_idx, scale, table, used_mask, has_kern,
-            &mut run_advance, &mut run_multi_span,
+        super::emit_punct::emit_clean_ascii_slice(
+            builder,
+            bytes,
+            0,
+            bytes.len(),
+            byte_range.start,
+            char_range.start,
+            infos,
+            char_style_indices,
+            style,
+            run_style_idx,
+            single_style,
+            scale,
+            table,
+            used_mask,
+            has_kern,
+            &mut run_advance,
+            &mut run_multi_span,
         );
     } else {
+        let punct =
+            punct.or_else(|| table.punct_table()).expect("verified UI punctuation table");
         super::emit_punct::emit_clean_ascii_punct_slice(
-            builder, bytes, char_len, byte_range.start, char_range.start, infos, char_style_indices,
-            style, run_style_idx, scale, table, used_mask, has_kern, &mut run_advance,
+            builder,
+            bytes,
+            char_len,
+            byte_range.start,
+            char_range.start,
+            infos,
+            char_style_indices,
+            style,
+            run_style_idx,
+            single_style,
+            scale,
+            table,
+            punct,
+            used_mask,
+            has_kern,
+            &mut run_advance,
             &mut run_multi_span,
         );
     }
@@ -612,77 +683,6 @@ pub fn emit_ascii_run(
         synth_bold: style.synth_bold,
         flags,
     });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_clean_ascii_slice(
-    builder: &mut ShapedParagraphBuilder,
-    bytes: &[u8],
-    clean_start: usize,
-    clean_end: usize,
-    byte_base: usize,
-    char_base: usize,
-    infos: &[CharInfo],
-    char_style_indices: &[u32],
-    style: &SpanInput<'_>,
-    run_style_idx: u32,
-    scale: f32,
-    table: &AsciiShapeTable,
-    used_mask: u128,
-    has_kern: bool,
-    run_advance: &mut f32,
-    run_multi_span: &mut bool,
-) {
-    let track_styles = !char_style_indices.is_empty();
-    let has_cr = (used_mask & (1_u128 << b'\r')) != 0;
-    let has_nl = has_cr || (used_mask & (1_u128 << b'\n')) != 0;
-    let bulk_styles = track_styles && !has_cr;
-    let (letter_spacing, word_spacing) = (style.letter_spacing, style.word_spacing);
-    let (has_ls, has_ws) = (letter_spacing != 0.0, word_spacing != 0.0);
-    let sub_infos = &infos[char_base + clean_start..char_base + clean_end];
-    let sub_styles = if track_styles { &char_style_indices[char_base + clean_start..char_base + clean_end] } else { &[] };
-    let mut adv_acc = *run_advance;
-    let mut multi = *run_multi_span || (!track_styles && clean_start < clean_end && run_style_idx != 0);
-    if bulk_styles && !multi { multi = sub_styles.iter().any(|&s| s != run_style_idx); }
-    if bulk_styles && (multi || builder.has_multi_span_cluster) {
-        if !builder.has_multi_span_cluster {
-            builder.enable_cluster_styles(builder.clusters.len(), run_style_idx);
-        }
-        builder.cluster_style_indices.extend_from_slice(sub_styles);
-    }
-    let glyph_len = builder.glyphs.len() as u32;
-    let mut i = clean_start;
-    while i < clean_end {
-        let b = bytes[i];
-        let info = sub_infos[i - clean_start];
-        if track_styles && !bulk_styles {
-            builder.push_cluster_style(true, builder.clusters.len(), run_style_idx, sub_styles[i - clean_start], &mut multi);
-        }
-        if has_nl && (b == b'\r' || b == b'\n') {
-            let step = if b == b'\r' && i + 1 < clean_end && bytes[i + 1] == b'\n' { 2 } else { 1 };
-            builder.clusters.push(ShapedCluster::new(
-                (byte_base + i) as u32, step as u16, 0.0, glyph_len, 0, false,
-                Whitespace::Newline, info.is_soft_wrap_before(), info.is_word_boundary(), false, true,
-            ));
-            i += step;
-            continue;
-        }
-        let gid = u32::from(table.glyph_id(b));
-        let mut x_adv = table.base_x_advance(b);
-        if has_kern && i + 1 < bytes.len() { x_adv += table.pair_delta(b, bytes[i + 1]); }
-        let mut extra = 0.0_f32;
-        if has_ls { extra += letter_spacing; }
-        if has_ws && b == b' ' { extra += word_spacing; }
-        let adv = (x_adv as f32) * scale + extra;
-        adv_acc += adv;
-        builder.clusters.push(ShapedCluster::new(
-            (byte_base + i) as u32, 1, adv, gid, 1, true,
-            info.whitespace, info.is_soft_wrap_before(), info.is_word_boundary(), false, true,
-        ));
-        i += 1;
-    }
-    *run_advance = adv_acc;
-    if multi { *run_multi_span = true; builder.has_multi_span_cluster = true; }
 }
 
 /// Emits a mixed clean+dirty plain-ASCII LTR run, stitching `AsciiShapeTable` clean slices with
@@ -726,9 +726,9 @@ pub fn emit_segmented_ascii_run(
     for &(d_start_u32, d_end_u32, g_end_u32) in span_glyphs {
         let (d_start, d_end, g_end) = (d_start_u32 as usize, d_end_u32 as usize, g_end_u32 as usize);
         if cursor < d_start {
-            emit_clean_ascii_slice(
+            super::emit_punct::emit_clean_ascii_slice(
                 builder, bytes, cursor, d_start, byte_range.start, char_range.start, infos,
-                char_style_indices, style, run_style_idx, scale, table, used_mask, has_kern,
+                char_style_indices, style, run_style_idx, false, scale, table, used_mask, has_kern,
                 &mut run_advance, &mut run_multi_span,
             );
         }
@@ -753,9 +753,9 @@ pub fn emit_segmented_ascii_run(
         glyph_cursor = g_end;
     }
     if cursor < bytes.len() {
-        emit_clean_ascii_slice(
+        super::emit_punct::emit_clean_ascii_slice(
             builder, bytes, cursor, bytes.len(), byte_range.start, char_range.start, infos,
-            char_style_indices, style, run_style_idx, scale, table, used_mask, has_kern,
+            char_style_indices, style, run_style_idx, false, scale, table, used_mask, has_kern,
             &mut run_advance, &mut run_multi_span,
         );
     }

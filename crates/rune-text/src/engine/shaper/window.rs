@@ -13,7 +13,7 @@ use crate::fonts::collection::FontCollection;
 use crate::fonts::locale::{Language, Script, Synthesis};
 
 use super::super::analyze::Analysis;
-use super::super::ascii_table::{MAX_CONTEXT_PAD, scan_plain_ascii};
+use super::super::ascii_table::{MAX_CONTEXT_PAD, decode_punct_at, scan_plain_ascii};
 use super::super::incremental::VerifiedFace;
 use super::super::shaped::{ShapedParagraphBuilder, snap_sorted_offsets};
 use super::super::spans::{FlattenedSpans, FlattenedStyles, SpanInput};
@@ -258,6 +258,7 @@ impl Shaper {
             return (true, false);
         }
         self.face_buckets.begin_shape();
+        let identity = collection.cache_identity();
         let flattened = FlattenedSpans {
             styles: FlattenedStyles::Single([default_span.clone()]),
             runs: &[],
@@ -285,12 +286,9 @@ impl Shaper {
                 analysis,
                 &flattened,
                 style,
-                seg.style_index,
-                seg.byte_range.clone(),
-                seg.char_range.clone(),
-                seg.script,
-                seg.bidi_level,
+                seg,
                 collection,
+                identity,
                 builder,
                 &mut grew,
                 false,
@@ -481,7 +479,13 @@ pub(super) struct ItemizedSegment {
     pub(super) style_index: u32,
     pub(super) script: Script,
     pub(super) bidi_level: BidiLevel,
+    pub(super) single_style: bool,
+    pub(super) uniform_font_query: bool,
+    pub(super) all_ascii_or_ext_punct: bool,
 }
+
+#[inline(always)]
+const fn is_audited_ascii(b: u8) -> bool { matches!(b, 0x20..=0x7E | b'\r' | b'\n') }
 
 #[inline(always)]
 fn resolved_iso_script(resolved_script: UnicodeScript, cjk_common_seen: bool) -> Script {
@@ -547,6 +551,9 @@ pub(super) fn itemize_segments_into(
             style_index,
             script: Script::from_bytes(*b"Latn"),
             bidi_level: BidiLevel::new(0),
+            single_style: true,
+            uniform_font_query: true,
+            all_ascii_or_ext_punct: true,
         });
         return;
     }
@@ -573,160 +580,130 @@ fn itemize_segments_by_runs(
     let para_lvl = analysis.paragraph_level();
     let bytes = text.as_bytes();
     let has_levels = !levels.is_empty();
+    let need_audit = !analysis.is_plain_ascii && !analysis.is_plain_ascii_or_ui_punct;
     let (mut has_seg, mut seg_start_c, mut seg_start_b) = (false, 0_usize, 0_usize);
     let (mut start_si, mut start_lvl) = (0_u32, para_lvl);
     let (mut resolved_script, mut cjk_common_seen) = (UnicodeScript::Common, false);
+    let (mut single_style, mut uniform_font, mut all_ascii_punct) = (true, true, true);
+    macro_rules! flush {
+        ($eb:expr, $ec:expr) => {{
+            out.push(ItemizedSegment {
+                byte_range: seg_start_b..$eb, char_range: seg_start_c..$ec,
+                style_index: start_si, bidi_level: start_lvl,
+                script: resolved_iso_script(resolved_script, cjk_common_seen),
+                single_style, uniform_font_query: uniform_font, all_ascii_or_ext_punct: all_ascii_punct,
+            });
+            has_seg = false;
+        }};
+    }
+    macro_rules! absorb_ascii {
+        ($slice:expr) => {{
+            let sl = $slice;
+            if is_neutral_script(resolved_script) && sl.iter().any(u8::is_ascii_alphabetic) {
+                resolved_script = UnicodeScript::Latin;
+            }
+            if need_audit && all_ascii_punct { all_ascii_punct = sl.iter().all(|&x| is_audited_ascii(x)); }
+        }};
+    }
 
     for run in flattened.runs {
-        let run_c_end = run.char_range.end;
+        let (run_c_end, run_b_end) = (run.char_range.end, run.byte_range.end);
         let (mut ci, mut bi) = (run.char_range.start, run.byte_range.start);
         if ci >= run_c_end { continue; }
         let run_si = run.style_index;
-        let is_ascii = run.byte_range.len() == run.char_range.len();
-        let mut check_style = has_seg
-            && run_si != start_si
-            && !flattened.styles[run_si as usize].same_shaping_as(&flattened.styles[start_si as usize]);
+        let is_ascii = run_b_end - bi == run_c_end - ci;
+        let (mut same_style, mut same_font, mut check_style) = if !has_seg || run_si == start_si {
+            (true, true, false)
+        } else {
+            let (rs, ss) = (&flattened.styles[run_si as usize], &flattened.styles[start_si as usize]);
+            (false, rs.same_font_query_as(ss), !rs.same_shaping_as(ss))
+        };
 
         while ci < run_c_end {
             let lvl = if has_levels { levels[ci] } else { para_lvl };
             if !has_seg {
-                let b = bytes[bi];
-                let sc = infos[ci].script;
-                let (ch_len, cjk) = if b < 0x80 {
-                    (1, false)
+                let (b, sc) = (bytes[bi], infos[ci].script);
+                let (ch_len, cjk, ok_ap) = if b < 0x80 {
+                    (1, false, !need_audit || is_audited_ascii(b))
+                } else if let Some((_, plen)) = decode_punct_at(bytes, bi) {
+                    debug_assert!(is_neutral_script(sc));
+                    (plen, false, true)
                 } else {
                     let ch = text[bi..].chars().next().expect("valid UTF-8 char");
-                    (ch.len_utf8(), is_cjk_common_char(ch, sc))
+                    (ch.len_utf8(), is_cjk_common_char(ch, sc), false)
                 };
                 has_seg = true;
-                seg_start_c = ci;
-                seg_start_b = bi;
-                start_si = run_si;
-                start_lvl = lvl;
-                resolved_script = sc;
-                cjk_common_seen = cjk;
-                check_style = false;
-                ci += 1;
-                bi += ch_len;
+                (seg_start_c, seg_start_b, start_si, start_lvl) = (ci, bi, run_si, lvl);
+                (resolved_script, cjk_common_seen) = (sc, cjk);
+                (same_style, same_font, check_style) = (true, true, false);
+                (single_style, uniform_font, all_ascii_punct) = (true, true, ok_ap);
+                (ci, bi) = (ci + 1, bi + ch_len);
                 continue;
             }
-            if is_ascii
-                && !check_style
-                && !cjk_common_seen
-                && (is_neutral_script(resolved_script) || resolved_script == UnicodeScript::Latin)
-                && infos[ci].is_grapheme_start()
-            {
-                let seg_end_c = if !has_levels {
-                    run_c_end
-                } else {
+            let can_latin = !cjk_common_seen
+                && (is_neutral_script(resolved_script) || resolved_script == UnicodeScript::Latin);
+            if is_ascii && !check_style && can_latin && infos[ci].is_grapheme_start() {
+                let seg_end_c = if !has_levels { run_c_end } else {
                     match levels[ci..run_c_end].iter().position(|&l| l != start_lvl) {
-                        Some(0) => {
-                            out.push(ItemizedSegment {
-                                byte_range: seg_start_b..bi, char_range: seg_start_c..ci,
-                                style_index: start_si, bidi_level: start_lvl,
-                                script: resolved_iso_script(resolved_script, cjk_common_seen),
-                            });
-                            has_seg = false;
-                            continue;
-                        }
+                        Some(0) => { flush!(bi, ci); continue; }
                         Some(rel) => ci + rel,
                         None => run_c_end,
                     }
                 };
-                let seg_end_b = bi + (seg_end_c - ci);
-                if is_neutral_script(resolved_script)
-                    && bytes[bi..seg_end_b].iter().any(u8::is_ascii_alphabetic)
-                {
-                    resolved_script = UnicodeScript::Latin;
-                }
-                ci = seg_end_c;
-                bi = seg_end_b;
+                (single_style, uniform_font) = (single_style & same_style, uniform_font & same_font);
+                absorb_ascii!(&bytes[bi..bi + (seg_end_c - ci)]);
+                (bi, ci) = (bi + (seg_end_c - ci), seg_end_c);
                 continue;
             }
-            if lvl != start_lvl {
-                out.push(ItemizedSegment {
-                    byte_range: seg_start_b..bi, char_range: seg_start_c..ci,
-                    style_index: start_si, bidi_level: start_lvl,
-                    script: resolved_iso_script(resolved_script, cjk_common_seen),
-                });
-                has_seg = false;
-                continue;
-            }
+            if lvl != start_lvl { flush!(bi, ci); continue; }
             let b = bytes[bi];
             if !infos[ci].is_grapheme_start() {
-                bi += if b < 0x80 { 1 } else { text[bi..].chars().next().expect("valid UTF-8 char").len_utf8() };
-                ci += 1;
-                continue;
-            }
-            if check_style {
-                out.push(ItemizedSegment {
-                    byte_range: seg_start_b..bi, char_range: seg_start_c..ci,
-                    style_index: start_si, bidi_level: start_lvl,
-                    script: resolved_iso_script(resolved_script, cjk_common_seen),
-                });
-                has_seg = false;
-                continue;
-            }
-            if b < 0x80 {
-                if b.is_ascii_alphabetic() {
-                    if cjk_common_seen
-                        || (!is_neutral_script(resolved_script) && resolved_script != UnicodeScript::Latin)
-                    {
-                        out.push(ItemizedSegment {
-                            byte_range: seg_start_b..bi, char_range: seg_start_c..ci,
-                            style_index: start_si, bidi_level: start_lvl,
-                            script: resolved_iso_script(resolved_script, cjk_common_seen),
-                        });
-                        has_seg = false;
-                        continue;
-                    }
-                    resolved_script = UnicodeScript::Latin;
+                (single_style, uniform_font) = (single_style & same_style, uniform_font & same_font);
+                if b < 0x80 { all_ascii_punct &= !need_audit || is_audited_ascii(b); bi += 1; } else {
+                    all_ascii_punct = false;
+                    bi += text[bi..].chars().next().expect("valid UTF-8 char").len_utf8();
                 }
                 ci += 1;
-                bi += 1;
-            } else {
-                let ch = text[bi..].chars().next().expect("valid UTF-8 char");
-                let sc = infos[ci].script;
-                let must_split = if is_cjk_common_char(ch, sc) {
-                    if !is_neutral_script(resolved_script) && !is_cjk_script(resolved_script) {
-                        true
-                    } else {
-                        cjk_common_seen = true;
-                        false
-                    }
-                } else if !is_neutral_script(sc) {
-                    if cjk_common_seen && !is_cjk_script(sc) {
-                        true
-                    } else if is_neutral_script(resolved_script) {
-                        resolved_script = sc;
-                        false
-                    } else {
-                        sc != resolved_script
-                    }
-                } else {
-                    false
-                };
-                if must_split {
-                    out.push(ItemizedSegment {
-                        byte_range: seg_start_b..bi, char_range: seg_start_c..ci,
-                        style_index: start_si, bidi_level: start_lvl,
-                        script: resolved_iso_script(resolved_script, cjk_common_seen),
-                    });
-                    has_seg = false;
+                continue;
+            }
+            if check_style { flush!(bi, ci); continue; }
+            if b < 0x80 {
+                if can_latin {
+                    let max_c = if !has_levels { run_c_end } else {
+                        levels[ci..run_c_end].iter().position(|&l| l != start_lvl).map_or(run_c_end, |r| ci + r)
+                    };
+                    let max_k = (max_c - ci).min(run_b_end - bi);
+                    let mut k = 1;
+                    while k < max_k && bytes[bi + k] < 0x80 { k += 1; }
+                    (single_style, uniform_font) = (single_style & same_style, uniform_font & same_font);
+                    absorb_ascii!(&bytes[bi..bi + k]);
+                    (ci, bi) = (ci + k, bi + k);
                     continue;
                 }
-                ci += 1;
-                bi += ch.len_utf8();
+                if b.is_ascii_alphabetic() { flush!(bi, ci); continue; }
+                (single_style, uniform_font) = (single_style & same_style, uniform_font & same_font);
+                all_ascii_punct &= !need_audit || is_audited_ascii(b);
+                (ci, bi) = (ci + 1, bi + 1);
+            } else if let Some((_, plen)) = decode_punct_at(bytes, bi) {
+                debug_assert!(is_neutral_script(infos[ci].script));
+                (single_style, uniform_font) = (single_style & same_style, uniform_font & same_font);
+                (ci, bi) = (ci + 1, bi + plen);
+            } else {
+                let (ch, sc) = (text[bi..].chars().next().expect("valid UTF-8 char"), infos[ci].script);
+                let must_split = if is_cjk_common_char(ch, sc) {
+                    if !is_neutral_script(resolved_script) && !is_cjk_script(resolved_script) { true } else { cjk_common_seen = true; false }
+                } else if !is_neutral_script(sc) {
+                    if cjk_common_seen && !is_cjk_script(sc) { true }
+                    else if is_neutral_script(resolved_script) { resolved_script = sc; false }
+                    else { sc != resolved_script }
+                } else { false };
+                if must_split { flush!(bi, ci); continue; }
+                (single_style, uniform_font, all_ascii_punct) = (single_style & same_style, uniform_font & same_font, false);
+                (ci, bi) = (ci + 1, bi + ch.len_utf8());
             }
         }
     }
-    if has_seg {
-        out.push(ItemizedSegment {
-            byte_range: seg_start_b..text.len(), char_range: seg_start_c..infos.len(),
-            style_index: start_si, bidi_level: start_lvl,
-            script: resolved_iso_script(resolved_script, cjk_common_seen),
-        });
-    }
+    if has_seg { flush!(text.len(), infos.len()); }
 }
 
 fn itemize_segments_scalar(
@@ -794,6 +771,9 @@ fn itemize_segments_scalar(
             style_index: start_si,
             script: resolved_iso_script(resolved_script, cjk_common_seen),
             bidi_level: start_lvl,
+            single_style: false,
+            uniform_font_query: false,
+            all_ascii_or_ext_punct: false,
         });
         seg_start_c = end_c;
         seg_start_b = end_b;
@@ -1114,13 +1094,56 @@ mod tests {
         let mut scratch = SpanScratch::default();
         let (mut splits, mut got, mut exp) = (Vec::new(), Vec::<ItemizedSegment>::new(), Vec::new());
 
+        let core = |v: &[ItemizedSegment]| {
+            v.iter()
+                .map(|s| {
+                    (s.byte_range.clone(), s.char_range.clone(), s.style_index, s.script, s.bidi_level)
+                })
+                .collect::<Vec<_>>()
+        };
         for (idx, (text, dir, overrides)) in cases.iter().enumerate() {
             analyzer.analyze(text, *dir, AnalysisMode::default(), LineBreakConfig::default(), &[], &mut analysis);
             let flat = flatten_spans(text, &base, overrides, &mut scratch);
             itemize_segments_into(text, 0..text.len(), &analysis, &flat, &[], &mut splits, &mut got);
             exp.clear();
             itemize_segments_scalar(text, 0..text.len(), &analysis, &flat, &[], &mut exp);
-            assert_eq!(got, exp, "case {idx}: {text:?} ({dir:?})");
+            assert_eq!(core(&got), core(&exp), "case {idx}: {text:?} ({dir:?})");
+            for seg in &got {
+                let st0 = &flat.styles[seg.style_index as usize];
+                if seg.single_style {
+                    assert!(seg.char_range.clone().all(|c| flat.char_style_index(c) == seg.style_index), "case {idx}: single_style");
+                    assert!(seg.uniform_font_query, "case {idx}: single_style implies uniform_font");
+                }
+                if seg.uniform_font_query {
+                    assert!(seg.char_range.clone().all(|c| flat.styles[flat.char_style_index(c) as usize].same_font_query_as(st0)), "case {idx}: uniform_font");
+                }
+                if seg.all_ascii_or_ext_punct {
+                    assert!(crate::engine::ascii_table::scan_plain_ascii_or_punct(&text.as_bytes()[seg.byte_range.clone()]).is_some(), "case {idx}: all_ascii_or_ext_punct");
+                }
+            }
+        }
+        // Single-style, same-font multi-style (link), mixed-font, and tab/control tag checks.
+        let mut link = base.clone();
+        link.span_id = 42;
+        for (text, ovs, single_seg, exp_flags) in [
+            ("plain\u{202F}x", vec![], true, (true, true, true)),
+            ("plain\u{2066}x\u{2069}", vec![], false, (true, true, true)),
+            ("a link b", vec![ov(&link, 2..6)], true, (false, true, true)),
+            ("a bold b", vec![ov(&bold, 2..6)], true, (false, false, true)),
+            ("a\tb", vec![], true, (true, true, false)),
+            ("a\u{202F}\u{200B}b", vec![ov(&bold, 1..7)], true, (false, false, true)),
+        ] {
+            analyzer.analyze(text, BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), &[], &mut analysis);
+            let flat = flatten_spans(text, &base, &ovs, &mut scratch);
+            itemize_segments_into(text, 0..text.len(), &analysis, &flat, &[], &mut splits, &mut got);
+            if single_seg {
+                assert_eq!(got.len(), 1, "expected 1 seg for {text:?}");
+            } else {
+                assert!(!got.is_empty());
+            }
+            for seg in &got {
+                assert_eq!((seg.single_style, seg.uniform_font_query, seg.all_ascii_or_ext_punct), exp_flags, "flags for {text:?}");
+            }
         }
 
         // Empty `flattened.runs` (as used by `shape_window_into` on full-text windows) still falls back safely.

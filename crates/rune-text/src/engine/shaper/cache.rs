@@ -7,9 +7,11 @@
 
 #![forbid(unsafe_code)]
 
+use std::hash::Hasher;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use rune_core::fx::FxHasher;
 use rune_font::{F2Dot14, Feature, FontRef, Tag, UnicodeBuffer};
 
 use crate::fonts::blob::FontBlob;
@@ -20,7 +22,8 @@ use super::super::ascii_table::PUNCT_VIRTUAL_MASK;
 use super::super::shaped::{ShapedFace, ShapedParagraphBuilder};
 use super::super::spans::{FlattenedSpans, SpanInput};
 use super::super::{BidiLevel, Feature as SpanFeature, FontMetrics, Variation};
-use super::cluster_map::{SelectedFace, emit_ascii_run};
+use super::cluster_map::emit_ascii_run_with_hint;
+use super::face_select::{CachedFace, SelectedFaceRef};
 use super::{
     ASCII_CACHE_CAP, AsciiTableState, EST_SHAPE_PLAN_BYTES, EST_SHAPER_DATA_BYTES,
     LIVE_ENGINE_SHAPER_BYTES, METRICS_CACHE_CAP, Shaper, window,
@@ -29,9 +32,10 @@ use super::{
 const _: () = assert!(ASCII_CACHE_CAP <= u8::MAX as usize);
 const _: () = assert!(METRICS_CACHE_CAP <= u8::MAX as usize);
 
-pub(super) const ASCII_HOT_SLOTS: usize = 8;
+pub(super) const ASCII_HOT_SLOTS: usize = 16;
 const ASCII_HOT_MAX_VARS: usize = 4;
-const ASCII_HOT_MAX_FEATURES: usize = 4;
+const ASCII_HOT_MAX_FEATURES: usize = 6;
+const _: () = assert!(ASCII_HOT_SLOTS >= 2 && ASCII_HOT_SLOTS <= u8::MAX as usize);
 
 static EXACT_MASKS_EPOCH: AtomicUsize = AtomicUsize::new(0);
 
@@ -299,154 +303,149 @@ impl LookupKey<MetricsKey> for MetricsKeyRef<'_> {
     }
 }
 
-/// Stack-only lookup key for [`AsciiHotCache`], covering LTR `Latn` runs with no locale and
-/// `<= 4` combined variation settings and `<= 4` raw font features.
+/// Returns the index of the oldest stamp relative to `tick` (wrap-safe), skipping `pin`.
+#[inline]
+pub(super) fn oldest_slot(stamps: &[u64], tick: u64, pin: Option<u8>) -> usize {
+    let mut best = usize::from(pin == Some(0));
+    let mut best_age = tick.wrapping_sub(stamps[best]);
+    for (i, &st) in stamps.iter().enumerate().skip(1) {
+        if pin != Some(i as u8) {
+            let age = tick.wrapping_sub(st);
+            if age > best_age { (best_age, best) = (age, i); }
+        }
+    }
+    best
+}
+
+/// Stored inline key for [`AsciiHotCache`] (LTR `Latn`, no locale, `<= 4` vars, `<= 6` features).
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct AsciiHotKey {
-    pub(super) blob_id: u64,
-    pub(super) face_index: u32,
-    pub(super) size_bits: u32,
-    pub(super) disable_liga: bool,
-    raw_vars_len: u8,
-    raw_features_len: u8,
+    blob_id: u64, face_index: u32, size_bits: u32, disable_liga: bool,
+    raw_vars_len: u8, raw_features_len: u8,
     raw_vars: [([u8; 4], u32); ASCII_HOT_MAX_VARS],
     raw_features: [([u8; 4], u32); ASCII_HOT_MAX_FEATURES],
 }
 
-impl PartialEq for AsciiHotKey {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.blob_id == other.blob_id
-            && self.face_index == other.face_index
-            && self.size_bits == other.size_bits
-            && self.disable_liga == other.disable_liga
-            && self.raw_vars_len == other.raw_vars_len
-            && self.raw_features_len == other.raw_features_len
-            && self.raw_vars[..usize::from(self.raw_vars_len)]
-                == other.raw_vars[..usize::from(other.raw_vars_len)]
-            && self.raw_features[..usize::from(self.raw_features_len)]
-                == other.raw_features[..usize::from(other.raw_features_len)]
-    }
+/// Borrowed lookup key for [`AsciiHotCache`] so hits never zero-initialize [`AsciiHotKey`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AsciiHotKeyRef<'a> {
+    pub(super) blob_id: u64, pub(super) face_index: u32, pub(super) size_bits: u32, pub(super) disable_liga: bool,
+    synth: &'a [([u8; 4], f32)], variations: &'a [Variation], features: &'a [SpanFeature], hash: u64,
 }
 
-impl Eq for AsciiHotKey {}
-
-impl AsciiHotKey {
+impl<'a> AsciiHotKeyRef<'a> {
     #[inline]
     pub(super) fn try_new(
-        blob_id: u64,
-        face_index: u32,
-        size_bits: u32,
-        disable_liga: bool,
-        synth: &[([u8; 4], f32)],
-        variations: &[Variation],
-        features: &[SpanFeature],
+        blob_id: u64, face_index: u32, size_bits: u32, disable_liga: bool,
+        synth: &'a [([u8; 4], f32)], variations: &'a [Variation], features: &'a [SpanFeature],
     ) -> Option<Self> {
         let vars_len = synth.len() + variations.len();
-        if vars_len > ASCII_HOT_MAX_VARS || features.len() > ASCII_HOT_MAX_FEATURES {
-            return None;
+        if vars_len > ASCII_HOT_MAX_VARS || features.len() > ASCII_HOT_MAX_FEATURES { return None; }
+        let mut h = FxHasher::default();
+        h.write_u64(blob_id);
+        h.write_u64((u64::from(face_index) << 32) | u64::from(size_bits));
+        h.write_u16((u16::from(disable_liga) << 8) | ((vars_len as u16) << 4) | (features.len() as u16));
+        for &(tag, val) in synth { h.write_u64((u64::from(u32::from_ne_bytes(tag)) << 32) | u64::from(val.to_bits())); }
+        for v in variations { h.write_u64((u64::from(u32::from_ne_bytes(v.tag)) << 32) | u64::from(v.value.to_bits())); }
+        for f in features { h.write_u64((u64::from(u32::from_ne_bytes(f.tag)) << 32) | u64::from(f.value)); }
+        Some(Self { blob_id, face_index, size_bits, disable_liga, synth, variations, features, hash: h.finish() })
+    }
+
+    #[inline]
+    fn matches(&self, stored: &AsciiHotKey) -> bool {
+        let sl = self.synth.len();
+        self.blob_id == stored.blob_id && self.face_index == stored.face_index
+            && self.size_bits == stored.size_bits && self.disable_liga == stored.disable_liga
+            && sl + self.variations.len() == usize::from(stored.raw_vars_len)
+            && self.features.len() == usize::from(stored.raw_features_len)
+            && self.synth.iter().enumerate().all(|(i, &(t, v))| stored.raw_vars[i] == (t, v.to_bits()))
+            && self.variations.iter().enumerate().all(|(i, v)| stored.raw_vars[sl + i] == (v.tag, v.value.to_bits()))
+            && self.features.iter().enumerate().all(|(i, f)| stored.raw_features[i] == (f.tag, u32::from(f.value)))
+    }
+
+    #[cold]
+    fn to_owned_key(&self) -> AsciiHotKey {
+        #[cfg(test)]
+        test_counters::note_hot_owned();
+        let (mut raw_vars, mut raw_features) = ([([0_u8; 4], 0_u32); ASCII_HOT_MAX_VARS], [([0_u8; 4], 0_u32); ASCII_HOT_MAX_FEATURES]);
+        for (dst, &(t, v)) in raw_vars.iter_mut().zip(self.synth) { *dst = (t, v.to_bits()); }
+        for (dst, v) in raw_vars[self.synth.len()..].iter_mut().zip(self.variations) { *dst = (v.tag, v.value.to_bits()); }
+        for (dst, f) in raw_features.iter_mut().zip(self.features) { *dst = (f.tag, u32::from(f.value)); }
+        AsciiHotKey {
+            blob_id: self.blob_id, face_index: self.face_index, size_bits: self.size_bits, disable_liga: self.disable_liga,
+            raw_vars_len: (self.synth.len() + self.variations.len()) as u8,
+            raw_features_len: self.features.len() as u8, raw_vars, raw_features,
         }
-        let mut raw_vars = [([0_u8; 4], 0_u32); ASCII_HOT_MAX_VARS];
-        let mut i = 0;
-        for &(tag, val) in synth {
-            raw_vars[i] = (tag, val.to_bits());
-            i += 1;
-        }
-        for v in variations {
-            raw_vars[i] = (v.tag, v.value.to_bits());
-            i += 1;
-        }
-        let mut raw_features = [([0_u8; 4], 0_u32); ASCII_HOT_MAX_FEATURES];
-        for (dst, f) in raw_features.iter_mut().zip(features.iter()) {
-            *dst = (f.tag, u32::from(f.value));
-        }
-        Some(Self {
-            blob_id,
-            face_index,
-            size_bits,
-            disable_liga,
-            raw_vars_len: vars_len as u8,
-            raw_features_len: features.len() as u8,
-            raw_vars,
-            raw_features,
-        })
     }
 }
 
 #[derive(Clone, Copy, Default)]
-struct AsciiHotEntry {
-    key: AsciiHotKey,
-    ascii_slot: u8,
-    metrics_slot: u8,
-}
+struct AsciiHotEntry { key: AsciiHotKey, ascii_slot: u8, metrics_slot: u8 }
 
-/// Inline 8-slot MRU index mapping raw `(face, size, disable_liga, vars, features)` tuples to
-/// `(ascii_cache, metrics_cache)` slot indices so hot ASCII runs bypass feature building,
-/// variation normalization, language parsing, and linear [`SmallLru`] scans.
-///
-/// Cleared whenever either backing [`SmallLru`] overwrites, evicts, or clears any slot.
+/// Inline 16-slot hash + wrap-safe stamp-LRU index mapping raw style tuples to
+/// `(ascii_cache, metrics_cache)` slot indices without shifting entries on hits.
 #[derive(Default)]
 pub(super) struct AsciiHotCache {
-    entries: [AsciiHotEntry; ASCII_HOT_SLOTS],
-    len: u8,
+    hashes: [u64; ASCII_HOT_SLOTS], stamps: [u64; ASCII_HOT_SLOTS],
+    entries: [AsciiHotEntry; ASCII_HOT_SLOTS], tick: u64, len: u8, last: u8,
 }
 
 impl AsciiHotCache {
-    #[inline]
-    pub(super) fn clear(&mut self) {
-        self.len = 0;
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn len(&self) -> usize {
-        usize::from(self.len)
-    }
+    #[inline] pub(super) fn clear(&mut self) { (self.len, self.last, self.tick) = (0, 0, 0); }
+    #[cfg(test)] #[inline] pub(super) fn len(&self) -> usize { usize::from(self.len) }
 
     #[inline]
-    pub(super) fn get(&mut self, key: &AsciiHotKey) -> Option<(usize, usize)> {
+    fn touch(&mut self, slot: usize) {
+        if usize::from(self.last) != slot {
+            let t = self.tick.wrapping_add(1);
+            (self.tick, self.stamps[slot], self.last) = (t, t, slot as u8);
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&mut self, key: &AsciiHotKeyRef<'_>) -> Option<(usize, usize)> {
         let len = usize::from(self.len);
+        if len == 0 { return None; }
+        let (last, h) = (usize::from(self.last), key.hash);
+        if self.hashes[last] == h && key.matches(&self.entries[last].key) {
+            let e = &self.entries[last];
+            return Some((usize::from(e.ascii_slot), usize::from(e.metrics_slot)));
+        }
         for i in 0..len {
-            let entry = self.entries[i];
-            if entry.key == *key {
-                if i > 0 {
-                    self.entries.copy_within(0..i, 1);
-                    self.entries[0] = entry;
-                }
-                return Some((usize::from(entry.ascii_slot), usize::from(entry.metrics_slot)));
+            if i != last && self.hashes[i] == h && key.matches(&self.entries[i].key) {
+                let (a, m) = (usize::from(self.entries[i].ascii_slot), usize::from(self.entries[i].metrics_slot));
+                self.touch(i);
+                return Some((a, m));
             }
         }
         None
     }
 
     #[inline]
-    pub(super) fn insert(&mut self, key: AsciiHotKey, ascii_slot: usize, metrics_slot: usize) {
+    pub(super) fn insert(&mut self, key: &AsciiHotKeyRef<'_>, ascii_slot: usize, metrics_slot: usize) {
         debug_assert!(ascii_slot < ASCII_CACHE_CAP && metrics_slot < METRICS_CACHE_CAP);
-        let entry = AsciiHotEntry { key, ascii_slot: ascii_slot as u8, metrics_slot: metrics_slot as u8 };
-        let len = usize::from(self.len);
+        let (len, h) = (usize::from(self.len), key.hash);
         for i in 0..len {
-            if self.entries[i].key == key {
-                if i > 0 {
-                    self.entries.copy_within(0..i, 1);
-                }
-                self.entries[0] = entry;
+            if self.hashes[i] == h && key.matches(&self.entries[i].key) {
+                (self.entries[i].ascii_slot, self.entries[i].metrics_slot) = (ascii_slot as u8, metrics_slot as u8);
+                self.touch(i);
                 return;
             }
         }
-        let keep = len.min(ASCII_HOT_SLOTS - 1);
-        if keep > 0 {
-            self.entries.copy_within(0..keep, 1);
-        }
-        self.entries[0] = entry;
-        self.len = (keep + 1) as u8;
+        let slot = if len < ASCII_HOT_SLOTS { self.len = (len + 1) as u8; len } else { oldest_slot(&self.stamps, self.tick, None) };
+        let t = self.tick.wrapping_add(1);
+        (self.tick, self.hashes[slot], self.stamps[slot], self.last) = (t, h, t, slot as u8);
+        self.entries[slot] = AsciiHotEntry { key: key.to_owned_key(), ascii_slot: ascii_slot as u8, metrics_slot: metrics_slot as u8 };
     }
 }
+
+pub(super) enum HotOutcome { Hit, RejectedByContext(usize), Miss }
 
 /// Interns `selected` into `builder.faces`, cloning `FontBlob` only when the face instance is new.
 #[inline]
 pub(super) fn intern_selected_face(
     builder: &mut ShapedParagraphBuilder,
-    selected: &SelectedFace,
+    selected: SelectedFaceRef<'_>,
 ) -> u32 {
     let blob_id = selected.face.blob().id();
     let index = selected.face.index();
@@ -653,45 +652,55 @@ impl<K, V> SmallLru<K, V> {
 impl Shaper {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_shape_ascii_hot(
-        &mut self, hot_key: &AsciiHotKey, text: &str, analysis: &Analysis,
+        &mut self, hot_key: &AsciiHotKeyRef<'_>, text: &str, analysis: &Analysis,
         flattened: &FlattenedSpans<'_, '_>, style: &SpanInput<'_>, run_style_idx: u32,
         byte_range: &Range<usize>, char_range: &Range<usize>, bidi_level: BidiLevel,
-        selected: &SelectedFace, used_mask: u128, whole_text: bool, require_ascii_table: bool,
-        builder: &mut ShapedParagraphBuilder,
-    ) -> bool {
-        let Some((ascii_slot, metrics_slot)) = self.ascii_hot.get(hot_key) else { return false };
-        let Some((ascii_key, AsciiTableState::Ready(table, punct_seed), _)) =
-            self.ascii_cache.entries.get(ascii_slot)
-        else { return false };
-        if (used_mask & PUNCT_VIRTUAL_MASK) != 0 && punct_seed.is_some() { return false; }
+        selected: &CachedFace, used_mask: u128, whole_text: bool, require_ascii_table: bool,
+        single_style: bool, builder: &mut ShapedParagraphBuilder,
+    ) -> HotOutcome {
+        let Some((ascii_slot, metrics_slot)) = self.ascii_hot.get(hot_key) else { return HotOutcome::Miss };
+        let Some((ascii_key, AsciiTableState::Ready(table, punct_seed), _)) = self.ascii_cache.entries.get(ascii_slot) else { return HotOutcome::Miss };
+        debug_assert!(
+            ascii_key.instance.blob_id == hot_key.blob_id && ascii_key.instance.index == hot_key.face_index
+                && ascii_key.dir == 0 && ascii_key.script == *b"Latn" && ascii_key.lang.is_none(),
+            "AsciiHotCache ascii slot drifted from SmallLru key",
+        );
+        if (used_mask & PUNCT_VIRTUAL_MASK) != 0 && punct_seed.is_some() { return HotOutcome::Miss; }
+        #[cfg(test)]
+        test_counters::note_ctx_check();
         if !table.can_shape_or_punct_in_context(
             text.as_bytes(), byte_range.clone(), used_mask, analysis.is_plain_ascii,
             analysis.is_plain_ascii_or_ui_punct, whole_text || require_ascii_table,
-        ) { return false; }
+        ) {
+            #[cfg(test)]
+            test_counters::note_hot_reject();
+            self.ascii_cache.touch(ascii_slot);
+            return HotOutcome::RejectedByContext(ascii_slot);
+        }
         let Some((metrics_key, metrics_val, _)) = self.metrics_cache.entries.get(metrics_slot)
-        else { return false };
+        else {
+            return HotOutcome::Miss;
+        };
         let (metrics, upem) = *metrics_val;
         debug_assert!(
-            ascii_key.instance.blob_id == hot_key.blob_id && ascii_key.instance.index == hot_key.face_index
-                && ascii_key.dir == 0 && ascii_key.script == *b"Latn" && ascii_key.lang.is_none()
-                && metrics_key.blob_id == hot_key.blob_id && metrics_key.index == hot_key.face_index
+            metrics_key.blob_id == hot_key.blob_id && metrics_key.index == hot_key.face_index
                 && metrics_key.size_bits == hot_key.size_bits,
-            "AsciiHotCache slot drifted from SmallLru key",
+            "AsciiHotCache metrics slot drifted from SmallLru key",
         );
         if whole_text && analysis.is_plain_ascii && !require_ascii_table {
             self.last_certified_ascii_table = table.id();
         }
-        let face_id = intern_selected_face(builder, selected);
+        let face_id = intern_selected_face(builder, selected.as_ref(self.face_buckets.first_face()));
         let metrics_index = builder.intern_metrics(metrics);
-        emit_ascii_run(
+        emit_ascii_run_with_hint(
             builder, text, byte_range.clone(), char_range.clone(), analysis.char_info(),
             flattened.char_style_indices, style, run_style_idx, face_id, metrics_index, upem,
-            bidi_level, table, used_mask,
+            bidi_level, table, used_mask, single_style,
         );
         self.ascii_cache.touch(ascii_slot);
         self.metrics_cache.touch(metrics_slot);
         self.ascii_hits += 1;
-        true
+        HotOutcome::Hit
     }
 
     pub(super) fn lru_retained_bytes(&self) -> usize {
@@ -807,7 +816,17 @@ pub(super) mod test_counters {
         static PLAN_OWNED: Cell<usize> = const { Cell::new(0) };
         static METRICS_OWNED: Cell<usize> = const { Cell::new(0) };
         static LRU_RETAINED_WALKS: Cell<usize> = const { Cell::new(0) };
+        static HOT_OWNED: Cell<usize> = const { Cell::new(0) };
+        static CTX_CHECKS: Cell<usize> = const { Cell::new(0) };
+        static HOT_REJECTS: Cell<usize> = const { Cell::new(0) };
     }
+
+    pub(super) fn note_hot_owned() { HOT_OWNED.with(|c| c.set(c.get().saturating_add(1))); }
+    pub(super) fn take_hot_owned() -> usize { HOT_OWNED.with(|c| c.replace(0)) }
+    pub(in crate::engine::shaper) fn note_ctx_check() { CTX_CHECKS.with(|c| c.set(c.get().saturating_add(1))); }
+    pub(super) fn take_ctx_checks() -> usize { CTX_CHECKS.with(|c| c.replace(0)) }
+    pub(super) fn note_hot_reject() { HOT_REJECTS.with(|c| c.set(c.get().saturating_add(1))); }
+    pub(super) fn take_hot_rejects() -> usize { HOT_REJECTS.with(|c| c.replace(0)) }
 
     pub(super) fn note_lru_retained_walk() {
         LRU_RETAINED_WALKS.with(|c| c.set(c.get().saturating_add(1)));
@@ -844,5 +863,108 @@ pub(super) mod test_counters {
             plan: after.plan.saturating_sub(before.plan),
             metrics: after.metrics.saturating_sub(before.metrics),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ASCII_HOT_SLOTS, AsciiHotCache, AsciiHotKeyRef,
+        test_counters::{take_ctx_checks, take_hot_owned, take_hot_rejects},
+    };
+    use crate::engine::{
+        AnalysisMode, BaseDirection, EngineScratch, FamilyStack, Feature as SpanFeature,
+        LineBreakConfig, SpanInput, Variation,
+    };
+    use crate::fonts::blob::FontBlob;
+    use crate::fonts::collection::FontCollection;
+    use crate::fonts::locale::{FontWeight, GenericFamily};
+
+    #[test]
+    fn ascii_hot_cache_borrowed_lookup_six_features_wrap_and_collision() {
+        let mut hot = AsciiHotCache::default();
+        let f6 = [SpanFeature::new(*b"tnum", 1); 6];
+        let f7 = [SpanFeature::new(*b"tnum", 1); 7];
+        let v4 = [Variation::new(*b"opsz", 14.0); 4];
+        let v5 = [Variation::new(*b"opsz", 14.0); 5];
+        assert!(AsciiHotKeyRef::try_new(1, 0, 14, false, &[], &v4, &f6).is_some());
+        assert!(AsciiHotKeyRef::try_new(1, 0, 14, false, &[], &v4, &f7).is_none());
+        assert!(AsciiHotKeyRef::try_new(1, 0, 14, false, &[], &v5, &[]).is_none());
+
+        // Split `synth` + `variations` hashes and matches identically, with zero materialization on hits.
+        let _ = take_hot_owned();
+        let k_split = AsciiHotKeyRef::try_new(
+            7, 1, 14, true, &[(*b"wght", 600.0)], &[Variation::new(*b"opsz", 16.0)], &f6,
+        ).unwrap();
+        let k_flat = AsciiHotKeyRef::try_new(
+            7, 1, 14, true, &[], &[Variation::new(*b"wght", 600.0), Variation::new(*b"opsz", 16.0)], &f6,
+        ).unwrap();
+        hot.insert(&k_split, 2, 5);
+        assert_eq!(take_hot_owned(), 1);
+        for _ in 0..8 {
+            assert_eq!(hot.get(&k_flat), Some((2, 5)));
+        }
+        assert_eq!(take_hot_owned(), 0);
+        // Hash collision with mismatched key fields still rejects.
+        let k_diff = AsciiHotKeyRef::try_new(8, 1, 14, true, &[], &[], &[]).unwrap();
+        hot.hashes[0] = k_diff.hash;
+        assert_eq!(hot.get(&k_diff), None);
+        hot.clear();
+        assert_eq!((hot.len(), hot.last, hot.tick), (0, 0, 0));
+
+        // Stamp wrap-around across `u64::MAX -> 0` evicts oldest age (`sz=1`, stamp `u64::MAX`),
+        // keeping touched `sz=0` and wrapped `sz=2` (stamp `0`).
+        hot.tick = u64::MAX - 2;
+        let hk = |sz: u32| AsciiHotKeyRef::try_new(1, 0, sz, false, &[], &[], &[]).unwrap();
+        for i in 0..ASCII_HOT_SLOTS as u32 {
+            hot.insert(&hk(i), 0, i as usize);
+        }
+        assert_eq!(hot.stamps[1], u64::MAX);
+        assert_eq!(hot.stamps[2], 0);
+        assert_eq!(hot.get(&hk(0)), Some((0, 0)));
+        hot.insert(&hk(99), 0, 99);
+        assert_eq!(hot.len(), ASCII_HOT_SLOTS);
+        assert_eq!(hot.get(&hk(1)), None);
+        assert_eq!(hot.get(&hk(0)), Some((0, 0)));
+        assert_eq!(hot.get(&hk(2)), Some((0, 2)));
+        assert_eq!(hot.get(&hk(99)), Some((0, 99)));
+    }
+
+    #[test]
+    fn ascii_hot_rejected_by_context_skips_duplicate_check() {
+        const INTER_SEMI: &[u8] =
+            include_bytes!("../../../../rune-text-fonts/assets/Inter-SemiBold.ttf");
+        let mut col = FontCollection::new();
+        let inter = col.register_fonts(FontBlob::from_static(INTER_SEMI), None)[0].0;
+        col.set_generic_families(GenericFamily::SansSerif, [inter]);
+        let mut span = SpanInput::plain(FamilyStack::from_slice(&[inter]), 16.0);
+        span.weight = FontWeight::new(600.0);
+        let warm = "Amber lantern orchard quiet harbor, copper meadow signal drift under breeze.";
+        let mut fast = EngineScratch::new();
+        let mut ref_eng = EngineScratch::new();
+        ref_eng.shaper.ascii_fast_path = false;
+        let shape = |e: &mut EngineScratch, t: &str| {
+            e.shape_paragraph(
+                t, &span, &[], &[], &[], BaseDirection::Ltr, AnalysisMode::default(),
+                LineBreakConfig::default(), true, &col,
+            )
+        };
+        let _ = shape(&mut fast, warm);
+        assert_eq!(fast.shaper.ascii_hot.len(), 1);
+        let _ = (take_ctx_checks(), take_hot_rejects());
+        let heading = "Section 1: Subsystem -> target";
+        let got = shape(&mut fast, heading);
+        assert_eq!((take_hot_rejects(), take_ctx_checks()), (1, 1));
+        assert_eq!(fast.shaper.ascii_hot.len(), 1);
+        let exp = shape(&mut ref_eng, heading);
+        assert_eq!(exp.clusters.len(), got.clusters.len());
+        for (e, g) in exp.clusters.iter().zip(&got.clusters) {
+            assert_eq!(
+                (e.byte_start, e.byte_len, e.glyph_data, e.flags, e.advance.to_bits()),
+                (g.byte_start, g.byte_len, g.glyph_data, g.flags, g.advance.to_bits()),
+            );
+        }
+        fast.shaper.clear_caches();
+        assert_eq!((fast.shaper.ascii_hot.len(), fast.shaper.retained_bytes()), (0, 0));
     }
 }

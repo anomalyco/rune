@@ -18,7 +18,7 @@ use super::cache::test_counters::{
     KeyMaterializations, delta, snapshot, take_lru_retained_walks,
 };
 use super::cache::{
-    ASCII_HOT_SLOTS, AsciiHotCache, AsciiHotKey, DataKey, InstanceKey, InstanceKeyRef, LookupKey,
+    ASCII_HOT_SLOTS, AsciiHotCache, AsciiHotKeyRef, DataKey, InstanceKey, InstanceKeyRef, LookupKey,
     MetricsKey, MetricsKeyRef, NormalizedCoords, PlanKey, PlanKeyRef, SmallLru, exact_masks_epoch,
 };
 
@@ -915,10 +915,10 @@ fn ascii_hot_cache_touch_eviction_and_capture_bypass() {
     assert!(lru.insert(k(1), 11)); // in-place overwrite signals invalidation
 
     let mut hot = AsciiHotCache::default();
-    let hk = |sz: u32| AsciiHotKey::try_new(1, 0, sz, false, &[], &[], &[]).unwrap();
-    for i in 0..ASCII_HOT_SLOTS as u32 { hot.insert(hk(i), 0, i as usize); }
+    let hk = |sz: u32| AsciiHotKeyRef::try_new(1, 0, sz, false, &[], &[], &[]).unwrap();
+    for i in 0..ASCII_HOT_SLOTS as u32 { hot.insert(&hk(i), 0, i as usize); }
     assert_eq!(hot.get(&hk(0)), Some((0, 0))); // promote oldest
-    hot.insert(hk(99), 0, 99); // evicts hk(1)
+    hot.insert(&hk(99), 0, 99); // evicts hk(1)
     assert_eq!(hot.len(), ASCII_HOT_SLOTS);
     assert!(hot.get(&hk(1)).is_none() && hot.get(&hk(0)) == Some((0, 0)));
 
