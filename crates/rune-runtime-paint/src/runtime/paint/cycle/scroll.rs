@@ -523,8 +523,8 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
         cyc.scroll_base_sticky_frames_len = self.scroll.sticky_frame.frames_len();
     }
 
-    fn plan_scroll_slots(&mut self, step_dt: f32) -> Result<Vec<ScrollStep>, &'static str> {
-        if (self.motion.anim_sources() & AnimSource::SCROLL) == 0 { return Ok(Vec::new()); }
+    fn plan_scroll_slots(&mut self, step_dt: f32) -> Result<Option<ScrollStep>, &'static str> {
+        if (self.motion.anim_sources() & AnimSource::SCROLL) == 0 { return Ok(None); }
         if self.paint.keep.or_init().cycles.scrolls.is_empty()
             || !self.scroll.requests.is_empty()
             || self.scroll.drag_edge.active() || self.pointer.touch_scroll().is_some()
@@ -539,7 +539,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
         let scale_f64 = f64::from(self.env.scale);
         let land_wheels = !self.wheel_glides();
         let commit_gen = self.commit.commit_gen();
-        let mut steps = Vec::with_capacity(slots.len());
+        let mut planned: Option<ScrollStep> = None;
         for &v in &lists.scrolls {
             let vn = self.tree.node(v);
             if vn.scroll.is_none() || self.subtree_exiting(v) { continue; }
@@ -547,6 +547,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             if st.nudge.due().is_some() || st.slack.height() != 0.0 || st.coast_elastic != [false, false] { return Err("motion: a scroll"); }
             let (axes_x, axes_y) = (vn.scroll_axes.x(), vn.scroll_axes.y());
             if !is_scroll_moving(st, axes_x, axes_y) { continue; }
+            if planned.is_some() { return Err("motion: a scroll"); }
             let slot_idx = slots.binary_search_by_key(&v, |sl| sl.node).ok().filter(|&i| slots[i].node_id == vn.id).ok_or("motion: a scroll")?;
             let sl = &slots[slot_idx];
             if track_slots.iter().any(|ts| ts.node >= sl.node && ts.node < sl.end)
@@ -683,19 +684,17 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             if total_ddx != 0.0 && ((sl.off_max_lo[0].is_finite() && sl.off_max_lo[0] + tdpx >= sl.vis_vp[0] - SAFE_PAD)
                 || (sl.off_min_hi[0].is_finite() && sl.off_min_hi[0] + tdpx <= sl.vis_vp[2] + SAFE_PAD)) { return Err("motion: a scroll"); }
             let next_raw = [pixel_snap::quantize_px(new_rx * s), pixel_snap::quantize_px(new_ry * s + sl.snap_phase)];
-            steps.push(ScrollStep {
+            planned = Some(ScrollStep {
                 slot_idx, next_offset, next_mode, next_x, next_drawn_y, next_hold, next_drawn_x,
                 next_held, moved_hand, source_y, source_x, ddx, ddy, total_ddx, total_ddy,
                 step_x, step_y, total_step_x: tsx, total_step_y: tsy, target_snap, next_raw,
             });
         }
-        if steps.is_empty()
-            || steps.len() > 1
-            || slots.iter().enumerate().any(|(idx, sl)| idx != steps[0].slot_idx && sl.invalidated_keep)
-        {
+        let Some(step) = planned else { return Err("motion: a scroll"); };
+        if slots.iter().enumerate().any(|(idx, sl)| idx != step.slot_idx && sl.invalidated_keep) {
             return Err("motion: a scroll");
         }
-        Ok(steps)
+        Ok(Some(step))
     }
 
     fn predict_scroll_steps(&self, steps: &[ScrollStep], predicted: &mut [Instance]) {
@@ -865,7 +864,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
     fn plain_scroll_overflow_x(&self, v: usize) -> f64;
     fn collect_above_dep_targets(&self) -> Vec<usize>;
     fn record_scroll_slots(&mut self, vp: [f32; 4]);
-    fn plan_scroll_slots(&mut self, step_dt: f32) -> Result<Vec<ScrollStep>, &'static str>;
+    fn plan_scroll_slots(&mut self, step_dt: f32) -> Result<Option<ScrollStep>, &'static str>;
     fn predict_scroll_steps(&self, steps: &[ScrollStep], predicted: &mut [Instance]);
     fn apply_scroll_steps(&mut self, steps: &[ScrollStep], patched: &mut Vec<u32>);
 }
