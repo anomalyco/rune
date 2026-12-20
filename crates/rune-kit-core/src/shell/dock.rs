@@ -178,11 +178,7 @@ impl<'a, Id: Clone + PartialEq + 'static> Dock<'a, Id> {
     }
     /// [`Self::on_ratio_change`] with access to the commit transaction [`Tx`].
     pub fn on_ratio_change_tx<S: 'static>(mut self, f: impl Fn(&mut S, DockPath, f32, &mut Tx) + 'static) -> Self {
-        let f = Rc::new(f);
-        self.bind_ratio = Some(Rc::new(move |split: SplitPane, path: DockPath| {
-            let f = Rc::clone(&f);
-            split.on_change_tx(move |s: &mut S, ratio, tx| f(s, path.clone(), ratio, tx))
-        }));
+        self.bind_ratio = Some(make_ratio_binder(f));
         self
     }
     /// Called when a nested [`SplitPane`] divider handle is double-clicked (or activated by key).
@@ -191,11 +187,7 @@ impl<'a, Id: Clone + PartialEq + 'static> Dock<'a, Id> {
     }
     /// [`Self::on_divider_double_press`] with access to the commit transaction [`Tx`].
     pub fn on_divider_double_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, DockPath, &mut Tx) + 'static) -> Self {
-        let f = Rc::new(f);
-        self.bind_double = Some(Rc::new(move |split: SplitPane, path: DockPath| {
-            let f = Rc::clone(&f);
-            split.on_double_press_tx(move |s: &mut S, tx| f(s, path.clone(), tx))
-        }));
+        self.bind_double = Some(make_double_binder(f));
         self
     }
     /// Restricts which in-app [`DragPayload`]s this dock accepts (combined with `on_drop`'s type).
@@ -253,17 +245,9 @@ impl<'a, Id: Clone + PartialEq + 'static> Dock<'a, Id> {
         self.on_drop_with_source(|id: &Id| Some(id.clone()), f)
     }
 
-    fn build_preview(&self, target: &DockDropTarget<Id>, key: String, k: &Kit) -> El {
+    fn build_preview(&self, target: &DockDropTarget<Id>, container_key: &str, k: &Kit) -> El {
         if let Some(custom) = &self.preview_with { return custom(target, k); }
-        let mut p = DockDropPreview::new(target.edge())
-            .key(key)
-            .fraction(self.zones.split_ratio_for(target))
-            .inset(self.preview.inset)
-            .border_width(self.preview.border_width);
-        if let Some(fill) = self.preview.fill { p = p.fill(fill); }
-        if let Some(border) = self.preview.border_color { p = p.border_color(border); }
-        if let Some(radius) = self.preview.radius { p = p.radius(radius); }
-        p.build(k)
+        build_default_preview(target.edge(), self.zones.split_ratio_for(target), container_key, self.preview, k)
     }
 
     fn render_leaf(
@@ -272,18 +256,13 @@ impl<'a, Id: Clone + PartialEq + 'static> Dock<'a, Id> {
     ) -> El {
         let leaf_key = match &self.pane_key {
             Some(f) => f(id),
-            None => format!("{container_key}-leaf-{}", path.key_suffix()),
+            None => default_leaf_key(container_key, path),
         };
         let preview = match active_hover {
-            Some(t @ DockDropTarget::Leaf { pane, .. }) if pane == id => {
-                Some(self.build_preview(t, [container_key, "-preview"].concat(), k))
-            }
+            Some(t @ DockDropTarget::Leaf { pane, .. }) if pane == id => Some(self.build_preview(t, container_key, k)),
             _ => None,
         };
-        let mut leaf = el()
-            .key(leaf_key).w_full().h_full().min_w(0.0).min_h(0.0)
-            .child((self.pane)(id).w_full().h_full().min_w(0.0).min_h(0.0))
-            .children(preview);
+        let mut leaf = build_leaf_el(leaf_key, (self.pane)(id), preview);
         if track_rects {
             let (rt_l, id_l) = (Rc::clone(rt), id.clone());
             leaf = leaf.on_layout_any(move |rect, tx| { rt_l.record_leaf(id_l.clone(), rect); tx.live_only(); });
@@ -300,19 +279,13 @@ impl<'a, Id: Clone + PartialEq + 'static> Dock<'a, Id> {
             DockNode::Split { axis, ratio, first, second } => {
                 let first_el = self.render_node(first, &path.with(DockBranch::First), container_key, active_hover, rt, track_rects, k);
                 let second_el = self.render_node(second, &path.with(DockBranch::Second), container_key, active_hover, rt, track_rects, k);
-                let mut sp = SplitPane::new((*axis).into(), *ratio, first_el, second_el)
-                    .key(format!("{container_key}-split-{}", path.key_suffix()))
-                    .min_sizes(self.split.min_pane_size, self.split.min_pane_size)
-                    .min_applies(self.split.min_applies)
-                    .tab_stop(self.split.tab_stop);
-                if let Some(w) = self.split.divider_width { sp = sp.divider_width(w); }
-                if let Some(h) = self.split.handle_size { sp = sp.handle_size(h); }
-                if let Some(c) = self.split.divider_color { sp = sp.divider_color(c); }
-                if let Some(c) = self.split.active_divider_color { sp = sp.active_color(c); }
-                if let Some([fine, coarse]) = self.split.step { sp = sp.step(fine, coarse); }
-                if let Some(bind) = &self.bind_ratio { sp = bind(sp, path.clone()); }
-                if let Some(bind) = &self.bind_double { sp = bind(sp, path.clone()); }
-                sp.build(k)
+                build_split_el(
+                    SplitElArgs { container_key, axis: *axis, ratio: *ratio, first: first_el, second: second_el, style: self.split },
+                    path,
+                    self.bind_ratio.as_ref(),
+                    self.bind_double.as_ref(),
+                    k,
+                )
             }
         }
     }
@@ -334,89 +307,229 @@ impl<'a, Id: Clone + PartialEq + 'static> Dock<'a, Id> {
         } else if let Some(root_node) = self.layout.root() {
             self.render_node(root_node, &DockPath::root(), &container_key, active_hover.as_ref(), &rt, wire_dnd, k)
         } else {
-            self.empty.take()
-                .map(|e| e.w_full().h_full().min_w(0.0).min_h(0.0))
-                .unwrap_or_else(|| el().key([container_key.as_str(), "-empty"].concat()).w_full().h_full())
+            build_empty_body(self.empty.take(), &container_key)
         };
 
         let root_preview = match active_hover.as_ref() {
-            Some(t @ (DockDropTarget::Outer(_) | DockDropTarget::Empty)) => {
-                Some(self.build_preview(t, [container_key.as_str(), "-preview"].concat(), k))
-            }
+            Some(t @ (DockDropTarget::Outer(_) | DockDropTarget::Empty)) => Some(self.build_preview(t, &container_key, k)),
             _ => None,
         };
+        let dnd = wire_dnd.then(|| {
+            let snap = Rc::new(self.layout.clone());
+            let source_id = self.source_id.take();
+            let on_hover = make_hover_handler(
+                Rc::clone(&rt),
+                Rc::clone(&snap),
+                self.zones,
+                source_id.clone(),
+                self.on_hover.take(),
+            );
+            let on_drop = self.on_drop.take().map(|cb| make_drop_handler(rt, snap, self.zones, source_id, cb));
+            DockDndHandlers { required_type: self.required_type, accepts: self.accepts.take(), on_hover, on_drop }
+        });
+        build_dock_root(container_key, body, root_preview, dnd)
+    }
+}
 
-        let mut root_el = el()
-            .key(container_key).w_full().h_full().min_w(0.0).min_h(0.0)
-            .child(body).children(root_preview);
-        if !wire_dnd { return root_el; }
+struct SplitElArgs<'a> {
+    container_key: &'a str,
+    axis: DockAxis,
+    ratio: f32,
+    first: El,
+    second: El,
+    style: SplitStyle,
+}
 
-        let (required_type, user_accepts) = (self.required_type, self.accepts.take());
-        if required_type.is_some() || user_accepts.is_some() {
-            root_el = root_el.accepts_payload_handler(AcceptsPayloadHandler::from_erased(
-                move |state: StateRef<'_>, payload: &DragPayload| {
-                    required_type.is_none_or(|ty| payload.type_id() == ty)
-                        && user_accepts.as_ref().is_none_or(|f| f.call(state, payload))
-                },
-            ));
-        }
+struct DockDndHandlers {
+    required_type: Option<TypeId>,
+    accepts: Option<AcceptsPayloadHandler>,
+    on_hover: PayloadHoverHandler,
+    on_drop: Option<PayloadDropHandler>,
+}
 
-        let snap = Rc::new(self.layout.clone());
-        let zones = self.zones;
-        let source_id = self.source_id.take();
-        let on_hover_cb = self.on_hover.take();
+fn make_ratio_binder<S: 'static>(f: impl Fn(&mut S, DockPath, f32, &mut Tx) + 'static) -> SplitBinder {
+    let f = Rc::new(f);
+    Rc::new(move |split: SplitPane, path: DockPath| {
+        let f = Rc::clone(&f);
+        split.on_change_tx(move |s: &mut S, ratio, tx| f(s, path.clone(), ratio, tx))
+    })
+}
 
-        let (rt_h, snap_h, src_h) = (Rc::clone(&rt), Rc::clone(&snap), source_id.clone());
-        root_el = root_el.on_payload_hover_handler(PayloadHoverHandler::from_erased(
-            move |state: StateAccess<'_>, hover: &PayloadHover, tx: &mut Tx| {
-                if hover.left() {
-                    let prev = rt_h.hovered.borrow_mut().take();
-                    if tx.active_app_drag().is_some() {
-                        if prev.is_some() {
-                            tx.local_only();
-                            tx.instant();
-                            if let Some(cb) = &on_hover_cb { cb(state, None, tx); }
-                        } else {
-                            tx.live_only();
-                        }
-                    } else if prev.is_some() {
-                        // Drag ended (Drop/Cancel/Escape): leave `tx` unrestricted for drop/end commits.
-                        if let Some(cb) = &on_hover_cb { cb(state, None, tx); }
-                    }
-                    return;
-                }
-                let mut next = hover.point().and_then(|pt| resolve_pointer_target(&snap_h, &rt_h, pt, zones));
-                if let (Some(src_fn), Some(target)) = (&src_h, &next)
-                    && let Some(src) = src_fn(hover.payload())
-                    && snap_h.would_drop_be_noop(&src, target)
-                {
-                    next = None;
-                }
-                let changed = {
-                    let mut slot = rt_h.hovered.borrow_mut();
-                    if *slot == next { false } else { *slot = next.clone(); true }
-                };
-                if !changed { tx.live_only(); return; }
-                tx.local_only();
-                tx.instant();
-                if let Some(cb) = &on_hover_cb { cb(state, next, tx); }
+fn make_double_binder<S: 'static>(f: impl Fn(&mut S, DockPath, &mut Tx) + 'static) -> SplitBinder {
+    let f = Rc::new(f);
+    Rc::new(move |split: SplitPane, path: DockPath| {
+        let f = Rc::clone(&f);
+        split.on_double_press_tx(move |s: &mut S, tx| f(s, path.clone(), tx))
+    })
+}
+
+#[inline(never)]
+fn default_leaf_key(container_key: &str, path: &DockPath) -> String {
+    format!("{container_key}-leaf-{}", path.key_suffix())
+}
+
+#[inline(never)]
+fn build_default_preview(edge: DockEdge, fraction: f32, container_key: &str, style: PreviewStyle, k: &Kit) -> El {
+    let mut p = DockDropPreview::new(edge)
+        .key([container_key, "-preview"].concat())
+        .fraction(fraction)
+        .inset(style.inset)
+        .border_width(style.border_width);
+    if let Some(fill) = style.fill { p = p.fill(fill); }
+    if let Some(border) = style.border_color { p = p.border_color(border); }
+    if let Some(radius) = style.radius { p = p.radius(radius); }
+    p.build(k)
+}
+
+#[inline(never)]
+fn build_leaf_el(leaf_key: String, pane: El, preview: Option<El>) -> El {
+    el().key(leaf_key)
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(pane.w_full().h_full().min_w(0.0).min_h(0.0))
+        .children(preview)
+}
+
+#[inline(never)]
+fn build_empty_body(empty: Option<El>, container_key: &str) -> El {
+    empty
+        .map(|e| e.w_full().h_full().min_w(0.0).min_h(0.0))
+        .unwrap_or_else(|| el().key([container_key, "-empty"].concat()).w_full().h_full())
+}
+
+#[inline(never)]
+fn build_split_el(
+    args: SplitElArgs<'_>,
+    path: &DockPath,
+    bind_ratio: Option<&SplitBinder>,
+    bind_double: Option<&SplitBinder>,
+    k: &Kit,
+) -> El {
+    let mut sp = SplitPane::new(args.axis.into(), args.ratio, args.first, args.second)
+        .key(format!("{}-split-{}", args.container_key, path.key_suffix()))
+        .min_sizes(args.style.min_pane_size, args.style.min_pane_size)
+        .min_applies(args.style.min_applies)
+        .tab_stop(args.style.tab_stop);
+    if let Some(w) = args.style.divider_width { sp = sp.divider_width(w); }
+    if let Some(h) = args.style.handle_size { sp = sp.handle_size(h); }
+    if let Some(c) = args.style.divider_color { sp = sp.divider_color(c); }
+    if let Some(c) = args.style.active_divider_color { sp = sp.active_color(c); }
+    if let Some([fine, coarse]) = args.style.step { sp = sp.step(fine, coarse); }
+    if let Some(bind) = bind_ratio { sp = bind(sp, path.clone()); }
+    if let Some(bind) = bind_double { sp = bind(sp, path.clone()); }
+    sp.build(k)
+}
+
+#[inline(never)]
+fn build_dock_root(container_key: String, body: El, root_preview: Option<El>, dnd: Option<DockDndHandlers>) -> El {
+    let mut root_el = el().key(container_key).w_full().h_full().min_w(0.0).min_h(0.0).child(body).children(root_preview);
+    let Some(dnd) = dnd else { return root_el };
+    if dnd.required_type.is_some() || dnd.accepts.is_some() {
+        let (required_type, user_accepts) = (dnd.required_type, dnd.accepts);
+        root_el = root_el.accepts_payload_handler(AcceptsPayloadHandler::from_erased(
+            move |state: StateRef<'_>, payload: &DragPayload| {
+                required_type.is_none_or(|ty| payload.type_id() == ty)
+                    && user_accepts.as_ref().is_none_or(|f| f.call(state, payload))
             },
         ));
-
-        if let Some(on_drop_cb) = self.on_drop.take() {
-            root_el = root_el.on_payload_drop_handler(PayloadDropHandler::from_erased(
-                move |state: StateAccess<'_>, payload: &DragPayload, pt: PointerEvent, tx: &mut Tx| {
-                    let Some(target) = resolve_pointer_target(&snap, &rt, pt, zones) else { return };
-                    if let Some(src_fn) = &source_id
-                        && let Some(src) = src_fn(payload)
-                        && snap.would_drop_be_noop(&src, &target)
-                    {
-                        return;
-                    }
-                    on_drop_cb(state, payload, target, tx);
-                },
-            ));
-        }
-        root_el
     }
+    root_el = root_el.on_payload_hover_handler(dnd.on_hover);
+    if let Some(on_drop) = dnd.on_drop {
+        root_el = root_el.on_payload_drop_handler(on_drop);
+    }
+    root_el
+}
+
+#[inline(never)]
+fn finish_hover_leave(prev_some: bool, tx: &mut Tx) -> bool {
+    if tx.active_app_drag().is_some() {
+        if prev_some {
+            tx.local_only();
+            tx.instant();
+            true
+        } else {
+            tx.live_only();
+            false
+        }
+    } else {
+        // Drag ended (Drop/Cancel/Escape): leave `tx` unrestricted for drop/end commits.
+        prev_some
+    }
+}
+
+#[inline(never)]
+fn mark_hover_changed(changed: bool, tx: &mut Tx) -> bool {
+    if !changed {
+        tx.live_only();
+        return false;
+    }
+    tx.local_only();
+    tx.instant();
+    true
+}
+
+fn resolve_effective_target<Id: Clone + PartialEq>(
+    snap: &DockLayout<Id>,
+    rt: &DockRuntime<Id>,
+    pt: PointerEvent,
+    zones: DockZoneConfig,
+    payload: &DragPayload,
+    source_id: Option<&SourceIdFn<Id>>,
+) -> Option<DockDropTarget<Id>> {
+    let target = resolve_pointer_target(snap, rt, pt, zones)?;
+    if let Some(src_fn) = source_id
+        && let Some(src) = src_fn(payload)
+        && snap.would_drop_be_noop(&src, &target)
+    {
+        return None;
+    }
+    Some(target)
+}
+
+fn make_hover_handler<Id: Clone + PartialEq + 'static>(
+    rt: Rc<DockRuntime<Id>>,
+    snap: Rc<DockLayout<Id>>,
+    zones: DockZoneConfig,
+    source_id: Option<SourceIdFn<Id>>,
+    on_hover_cb: Option<HoverCallback<Id>>,
+) -> PayloadHoverHandler {
+    PayloadHoverHandler::from_erased(move |state: StateAccess<'_>, hover: &PayloadHover, tx: &mut Tx| {
+        if hover.left() {
+            let prev_some = rt.hovered.borrow_mut().take().is_some();
+            if finish_hover_leave(prev_some, tx)
+                && let Some(cb) = &on_hover_cb
+            {
+                cb(state, None, tx);
+            }
+            return;
+        }
+        let next = hover
+            .point()
+            .and_then(|pt| resolve_effective_target(&snap, &rt, pt, zones, hover.payload(), source_id.as_ref()));
+        let changed = {
+            let mut slot = rt.hovered.borrow_mut();
+            if *slot == next { false } else { *slot = next.clone(); true }
+        };
+        if mark_hover_changed(changed, tx)
+            && let Some(cb) = &on_hover_cb
+        {
+            cb(state, next, tx);
+        }
+    })
+}
+
+fn make_drop_handler<Id: Clone + PartialEq + 'static>(
+    rt: Rc<DockRuntime<Id>>,
+    snap: Rc<DockLayout<Id>>,
+    zones: DockZoneConfig,
+    source_id: Option<SourceIdFn<Id>>,
+    on_drop_cb: DropCallback<Id>,
+) -> PayloadDropHandler {
+    PayloadDropHandler::from_erased(move |state: StateAccess<'_>, payload: &DragPayload, pt: PointerEvent, tx: &mut Tx| {
+        if let Some(target) = resolve_effective_target(&snap, &rt, pt, zones, payload, source_id.as_ref()) {
+            on_drop_cb(state, payload, target, tx);
+        }
+    })
 }

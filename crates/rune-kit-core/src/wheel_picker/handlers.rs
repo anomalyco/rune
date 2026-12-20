@@ -13,6 +13,7 @@ use super::{WheelOption, WheelPhase, WheelPickerState, WheelRole, is_unmodified_
 
 pub(crate) type StateLens = Rc<dyn for<'a> Fn(StateAccess<'a>) -> Option<&'a mut WheelPickerState>>;
 pub(crate) type ValueCallback<T> = Rc<dyn Fn(StateAccess<'_>, T, &mut Tx)>;
+pub(crate) type IndexCallback = Rc<dyn Fn(StateAccess<'_>, usize, &mut Tx)>;
 pub(crate) type HorizontalKeyFn = Rc<dyn Fn(i32, &mut Tx) -> bool>;
 
 /// Returns a horizontal-key handler that moves keyboard focus to the previous (`dir < 0`) or next
@@ -35,21 +36,15 @@ pub(crate) fn wire_adjacent_column_focus(keys: &[String], col_idx: usize) -> Hor
     })
 }
 
-pub(crate) struct SharedItems<T>(Rc<[WheelOption<T>]>);
+#[derive(Clone, Default)]
+pub(crate) struct SharedItems(Rc<[WheelOption<()>]>);
 
-impl<T> Clone for SharedItems<T> {
-    fn clone(&self) -> Self {
-        Self(Rc::clone(&self.0))
-    }
-}
-
-impl<T: Clone> SharedItems<T> {
-    pub(crate) fn from_slice(items: &[WheelOption<T>]) -> Self {
-        Self(Rc::from(items))
-    }
-
-    pub(crate) fn from_shared(items: Rc<[WheelOption<T>]>) -> Self {
-        Self(items)
+impl SharedItems {
+    pub(crate) fn from_options<T>(items: &[WheelOption<T>]) -> Self {
+        if items.is_empty() {
+            return Self::default();
+        }
+        Self(items.iter().map(|o| WheelOption { value: (), label: o.label.clone(), disabled: o.disabled }).collect())
     }
 
     #[inline]
@@ -58,7 +53,7 @@ impl<T: Clone> SharedItems<T> {
     }
 
     #[inline]
-    pub(crate) fn as_slice(&self) -> &[WheelOption<T>] {
+    pub(crate) fn as_slice(&self) -> &[WheelOption<()>] {
         &self.0
     }
 
@@ -66,18 +61,13 @@ impl<T: Clone> SharedItems<T> {
     pub(crate) fn is_disabled(&self, idx: usize) -> bool {
         self.0.get(idx).is_none_or(|o| o.disabled)
     }
-
-    #[inline]
-    pub(crate) fn value(&self, idx: usize) -> &T {
-        &self.0[idx].value
-    }
 }
 
-pub(crate) struct HandlerSpec<T> {
-    pub(crate) shared: SharedItems<T>,
+pub(crate) struct HandlerSpec {
+    pub(crate) shared: SharedItems,
     pub(crate) lens: Option<StateLens>,
-    pub(crate) on_change: Option<ValueCallback<T>>,
-    pub(crate) on_live_change: Option<ValueCallback<T>>,
+    pub(crate) on_change: Option<IndexCallback>,
+    pub(crate) on_live_change: Option<IndexCallback>,
     pub(crate) on_horizontal_key: Option<HorizontalKeyFn>,
     pub(crate) focus_key: Option<String>,
     pub(crate) item_h: f32,
@@ -91,40 +81,39 @@ pub(crate) struct HandlerSpec<T> {
     pub(crate) role: WheelRole,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn commit_index<T: Clone>(
-    mut s: StateAccess<'_>,
-    tx: &mut Tx,
-    idx: usize,
-    prev: Option<usize>,
-    shared: &SharedItems<T>,
-    lens: &Option<StateLens>,
-    on_change: &Option<ValueCallback<T>>,
+#[derive(Clone, Copy)]
+struct CommitCtx<'a> {
+    shared: &'a SharedItems,
+    lens: Option<&'a StateLens>,
+    on_change: Option<&'a IndexCallback>,
     looping: bool,
     haptics: bool,
     animate_poll: bool,
-) {
-    let len = shared.len();
-    if idx >= len || shared.is_disabled(idx) {
+}
+
+#[inline(never)]
+fn commit_index(mut s: StateAccess<'_>, tx: &mut Tx, idx: usize, prev: Option<usize>, ctx: CommitCtx<'_>) {
+    let len = ctx.shared.len();
+    if idx >= len || ctx.shared.is_disabled(idx) {
         return;
     }
     let changed = prev != Some(idx);
-    if let Some(l) = lens
+    if let Some(l) = ctx.lens
         && let Some(st) = l(s.reborrow())
     {
-        st.sync_context(len, looping, haptics);
-        if animate_poll && changed {
-            st.start_glide(idx, len, looping, tx.clock());
+        st.sync_context(len, ctx.looping, ctx.haptics);
+        if ctx.animate_poll && changed {
+            st.start_glide(idx, len, ctx.looping, tx.clock());
             WheelPickerState::schedule_wake(tx.clock(), tx);
         } else {
             st.snap_to_index(idx);
         }
     }
-    if changed && haptics {
+    if changed && ctx.haptics {
         tx.haptic(Haptic::Selection);
     }
-    if changed && let Some(cb) = on_change {
-        cb(s, shared.value(idx).clone(), tx);
+    if changed && let Some(cb) = ctx.on_change {
+        cb(s, idx, tx);
     }
 }
 
@@ -157,7 +146,8 @@ fn current_index(
     fallback
 }
 
-pub(crate) fn attach_handlers<T: Clone + 'static>(mut root: El, spec: HandlerSpec<T>) -> El {
+#[inline(never)]
+pub(crate) fn attach_handlers(mut root: El, spec: HandlerSpec) -> El {
     let HandlerSpec {
         shared,
         lens,
@@ -180,90 +170,88 @@ pub(crate) fn attach_handlers<T: Clone + 'static>(mut root: El, spec: HandlerSpe
     {
         let (sh, ln, oc, ol, fk) =
             (shared.clone(), lens.clone(), on_change.clone(), on_live_change.clone(), focus_key.clone());
-        root =
-            root.on_drag_handler(DragHandler::from_erased(move |mut s: StateAccess<'_>, d: &mut Drag, tx: &mut Tx| {
-                let len = sh.len();
-                match d.phase {
-                    Phase::Down => {
-                        if let Some(k) = &fk {
-                            tx.focus(k.clone(), false);
-                        }
+        root = root.on_drag_handler(DragHandler::from_erased(move |mut s: StateAccess<'_>, d: &mut Drag, tx: &mut Tx| {
+            let len = sh.len();
+            match d.phase {
+                Phase::Down => {
+                    if let Some(k) = &fk {
+                        tx.focus(k.clone(), false);
+                    }
+                    if let Some(l) = &ln
+                        && let Some(st) = l(s.reborrow())
+                    {
+                        let out_of_sync = st.phase() == WheelPhase::Idle
+                            && controlled_idx.is_some_and(|c| c < len && st.selected_index() != Some(c))
+                            && (st.offset() - st.offset().round()).abs() <= 1e-4;
+                        let cur_off = if !st.is_initialized() || out_of_sync { initial_offset } else { st.offset() };
+                        let cur_sel = if out_of_sync {
+                            controlled_idx
+                        } else {
+                            st.selected_index().filter(|&i| i < len).or(initial_idx)
+                        };
+                        st.sync_context(len, looping, haptics);
+                        st.begin_drag(cur_off, cur_sel);
+                    }
+                }
+                Phase::Move => {
+                    let (live, crossed) = if let Some(l) = &ln
+                        && let Some(st) = l(s.reborrow())
+                    {
+                        st.update_drag(d.dy, item_h, len, looping, |i| sh.is_disabled(i))
+                    } else {
+                        (None, false)
+                    };
+                    if crossed && haptics {
+                        tx.haptic(Haptic::Selection);
+                    }
+                    if crossed
+                        && let Some(idx) = live
+                        && let Some(cb) = &ol
+                    {
+                        cb(s, idx, tx);
+                    }
+                }
+                Phase::Up => {
+                    if d.cancelled() {
                         if let Some(l) = &ln
                             && let Some(st) = l(s.reborrow())
                         {
-                            let out_of_sync = st.phase() == WheelPhase::Idle
-                                && controlled_idx.is_some_and(|c| c < len && st.selected_index() != Some(c))
-                                && (st.offset() - st.offset().round()).abs() <= 1e-4;
-                            let cur_off =
-                                if !st.is_initialized() || out_of_sync { initial_offset } else { st.offset() };
-                            let cur_sel = if out_of_sync {
-                                controlled_idx
-                            } else {
-                                st.selected_index().filter(|&i| i < len).or(initial_idx)
-                            };
-                            st.sync_context(len, looping, haptics);
-                            st.begin_drag(cur_off, cur_sel);
+                            st.cancel_drag();
                         }
+                        return;
                     }
-                    Phase::Move => {
-                        let (live, crossed) = if let Some(l) = &ln
-                            && let Some(st) = l(s.reborrow())
-                        {
-                            st.update_drag(d.dy, item_h, len, looping, |i| sh.is_disabled(i))
-                        } else {
-                            (None, false)
-                        };
-                        if crossed && haptics {
-                            tx.haptic(Haptic::Selection);
-                        }
-                        if crossed
-                            && let Some(idx) = live
-                            && let Some(cb) = &ol
-                        {
-                            cb(s, sh.value(idx).clone(), tx);
-                        }
+                    let (start_sel, landing, crossed, settling) = if let Some(l) = &ln
+                        && let Some(st) = l(s.reborrow())
+                    {
+                        let start = st.drag_start_selected();
+                        let now = d.time();
+                        let (land, tick) =
+                            st.finish_drag(d.velocity()[1], item_h, len, looping, animate_poll, now, |i| {
+                                sh.is_disabled(i)
+                            });
+                        (start, land, tick, st.is_settling())
+                    } else {
+                        let projected = super::math::project_landing_offset(
+                            initial_offset - f64::from(d.dy) / f64::from(item_h),
+                            -f64::from(d.velocity()[1]) / f64::from(item_h),
+                        );
+                        let land = snap_nearest_index(projected, len, looping, |i| sh.is_disabled(i));
+                        (initial_idx, land, land != initial_idx, false)
+                    };
+                    if crossed && haptics {
+                        tx.haptic(Haptic::Selection);
                     }
-                    Phase::Up => {
-                        if d.cancelled() {
-                            if let Some(l) = &ln
-                                && let Some(st) = l(s.reborrow())
-                            {
-                                st.cancel_drag();
-                            }
-                            return;
-                        }
-                        let (start_sel, landing, crossed, settling) = if let Some(l) = &ln
-                            && let Some(st) = l(s.reborrow())
-                        {
-                            let start = st.drag_start_selected();
-                            let now = d.time();
-                            let (land, tick) =
-                                st.finish_drag(d.velocity()[1], item_h, len, looping, animate_poll, now, |i| {
-                                    sh.is_disabled(i)
-                                });
-                            (start, land, tick, st.is_settling())
-                        } else {
-                            let projected = super::math::project_landing_offset(
-                                initial_offset - f64::from(d.dy) / f64::from(item_h),
-                                -f64::from(d.velocity()[1]) / f64::from(item_h),
-                            );
-                            let land = snap_nearest_index(projected, len, looping, |i| sh.is_disabled(i));
-                            (initial_idx, land, land != initial_idx, false)
-                        };
-                        if crossed && haptics {
-                            tx.haptic(Haptic::Selection);
-                        }
-                        if settling {
-                            WheelPickerState::schedule_wake(d.time(), tx);
-                        } else if let Some(idx) = landing
-                            && Some(idx) != start_sel
-                            && let Some(cb) = &oc
-                        {
-                            cb(s, sh.value(idx).clone(), tx);
-                        }
+                    if settling {
+                        WheelPickerState::schedule_wake(d.time(), tx);
+                    } else if let Some(idx) = landing
+                        && Some(idx) != start_sel
+                        && let Some(cb) = &oc
+                    {
+                        cb(s, idx, tx);
                     }
                 }
-            }));
+            }
+        }));
     }
 
     // Mouse wheel notches & precise trackpad scrolling.
@@ -297,12 +285,12 @@ pub(crate) fn attach_handlers<T: Clone + 'static>(mut root: El, spec: HandlerSpe
                     && let Some(idx) = outcome.live
                     && let Some(cb) = &ol
                 {
-                    cb(s.reborrow(), sh.value(idx).clone(), tx);
+                    cb(s.reborrow(), idx, tx);
                 }
                 if let Some(idx) = outcome.committed
                     && let Some(cb) = &oc
                 {
-                    cb(s, sh.value(idx).clone(), tx);
+                    cb(s, idx, tx);
                 }
                 true
             },
@@ -312,13 +300,21 @@ pub(crate) fn attach_handlers<T: Clone + 'static>(mut root: El, spec: HandlerSpe
     // Keyboard stepping + prefix typeahead.
     {
         let (sh, ln, oc, oh) = (shared.clone(), lens.clone(), on_change.clone(), on_horizontal_key);
-        root =
-            root.on_key_handler(KeyHandler::from_erased(move |mut s: StateAccess<'_>, ev: &KeyEvent, tx: &mut Tx| {
+        root = root.on_key_handler(KeyHandler::from_erased(
+            move |mut s: StateAccess<'_>, ev: &KeyEvent, tx: &mut Tx| {
                 if !is_unmodified_text(ev.mods) {
                     return false;
                 }
                 let len = sh.len();
                 let cur = current_index(&mut s, &ln, initial_idx, controlled_idx, sh.len());
+                let ctx = CommitCtx {
+                    shared: &sh,
+                    lens: ln.as_ref(),
+                    on_change: oc.as_ref(),
+                    looping,
+                    haptics,
+                    animate_poll,
+                };
                 let target = match &ev.key {
                     Key::Up => step_enabled_index(cur, -1, len, looping, |i| sh.is_disabled(i)),
                     Key::Down => step_enabled_index(cur, 1, len, looping, |i| sh.is_disabled(i)),
@@ -343,7 +339,7 @@ pub(crate) fn attach_handlers<T: Clone + 'static>(mut root: El, spec: HandlerSpe
                             tmp.apply_typeahead_options(fragment, now, sh.as_slice())
                         };
                         if let Some(idx) = found {
-                            commit_index(s, tx, idx, cur, &sh, &ln, &oc, looping, haptics, animate_poll);
+                            commit_index(s, tx, idx, cur, ctx);
                             return true;
                         }
                         return false;
@@ -351,29 +347,45 @@ pub(crate) fn attach_handlers<T: Clone + 'static>(mut root: El, spec: HandlerSpe
                     _ => return false,
                 };
                 if let Some(idx) = target {
-                    commit_index(s, tx, idx, cur, &sh, &ln, &oc, looping, haptics, animate_poll);
+                    commit_index(s, tx, idx, cur, ctx);
                 }
                 true
-            }));
+            },
+        ));
     }
 
     // AccessKit spinbutton adjustable actions (Increment / Decrement / SetValue).
     if role == WheelRole::SpinButton {
         let (sh, ln, oc) = (shared.clone(), lens.clone(), on_change.clone());
-        root =
-            root.on_step_handler(StepHandler::from_erased(move |mut s: StateAccess<'_>, delta: i32, tx: &mut Tx| {
-                let cur = current_index(&mut s, &ln, initial_idx, controlled_idx, sh.len());
-                if let Some(idx) = step_enabled_index(cur, delta, sh.len(), looping, |i| sh.is_disabled(i)) {
-                    commit_index(s, tx, idx, cur, &sh, &ln, &oc, looping, haptics, animate_poll);
-                }
-            }));
+        root = root.on_step_handler(StepHandler::from_erased(move |mut s: StateAccess<'_>, delta: i32, tx: &mut Tx| {
+            let cur = current_index(&mut s, &ln, initial_idx, controlled_idx, sh.len());
+            if let Some(idx) = step_enabled_index(cur, delta, sh.len(), looping, |i| sh.is_disabled(i)) {
+                let ctx = CommitCtx {
+                    shared: &sh,
+                    lens: ln.as_ref(),
+                    on_change: oc.as_ref(),
+                    looping,
+                    haptics,
+                    animate_poll,
+                };
+                commit_index(s, tx, idx, cur, ctx);
+            }
+        }));
 
         let (sh, ln, oc) = (shared, lens, on_change);
         root = root.on_set_value_handler(ValueHandler::from_erased(
             move |mut s: StateAccess<'_>, val: f64, tx: &mut Tx| {
                 let cur = current_index(&mut s, &ln, initial_idx, controlled_idx, sh.len());
                 if let Some(idx) = snap_nearest_index(val, sh.len(), looping, |i| sh.is_disabled(i)) {
-                    commit_index(s, tx, idx, cur, &sh, &ln, &oc, looping, haptics, animate_poll);
+                    let ctx = CommitCtx {
+                        shared: &sh,
+                        lens: ln.as_ref(),
+                        on_change: oc.as_ref(),
+                        looping,
+                        haptics,
+                        animate_poll,
+                    };
+                    commit_index(s, tx, idx, cur, ctx);
                 }
             },
         ));

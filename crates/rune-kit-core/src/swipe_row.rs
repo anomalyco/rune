@@ -114,12 +114,7 @@ impl SwipeAction {
         self,
         lens: Rc<dyn for<'s> Fn(&'s mut S) -> &'s mut SwipeState<Id>>,
     ) -> MenuItem {
-        let mut item = MenuItem::new(self.label)
-            .key(self.id)
-            .danger(self.tone == SwipeActionTone::Danger)
-            .disabled(self.disabled);
-        if let Some(ic) = self.icon { item = item.icon(ic); }
-        if let Some(sc) = self.shortcut { item = item.shortcut(sc); }
+        let mut item = build_base_menu_item(self.id, self.label, self.tone, self.disabled, self.icon, self.shortcut);
         if !self.disabled {
             let any_handler = self.any_handler;
             item = item.on_select_tx(move |s: &mut S, tx: &mut Tx| {
@@ -281,207 +276,398 @@ impl<'a, Id: Clone + PartialEq + 'static> SwipeRow<'a, Id> {
 
     /// Builds the swipeable row [`El`].
     pub fn build(self, k: &Kit) -> El {
-        let rtl = self.direction == Direction::Rtl;
-        let reduced = self.reduced_motion || self.state.reduced_motion();
-        let cfg = *self.state.config();
-        let raw_w = self.action_width.unwrap_or(cfg.action_width);
-        let action_w = if raw_w.is_finite() && raw_w > 0.0 { raw_w } else { DEFAULT_ACTION_WIDTH };
-        let leading_w = self.leading.len() as f32 * action_w;
-        let trailing_w = self.trailing.len() as f32 * action_w;
-        let allow_lead_full = self.leading_full_swipe.unwrap_or(cfg.leading_full_swipe) && first_is_enabled(&self.leading);
-        let allow_trail_full = self.trailing_full_swipe.unwrap_or(cfg.trailing_full_swipe) && first_is_enabled(&self.trailing);
-        let has_actions = !self.leading.is_empty() || !self.trailing.is_empty();
+        let metrics = compute_swipe_metrics(
+            SwipeMetricsInput {
+                direction: self.direction,
+                reduced: self.reduced_motion || self.state.reduced_motion(),
+                cfg: *self.state.config(),
+                action_width: self.action_width,
+                leading_full_swipe: self.leading_full_swipe,
+                trailing_full_swipe: self.trailing_full_swipe,
+            },
+            &self.leading,
+            &self.trailing,
+        );
         let open_side = self.state.open_row().filter(|(id, _)| *id == &self.id).map(|(_, s)| s);
-        let anim: Anim = if reduced { Anim::INSTANT } else { self.motion.unwrap_or(k.motion.control).into() };
+        let rest_offset =
+            (!self.state.is_dragging(&self.id)).then(|| self.state.physical_offset_for(&self.id, metrics.rtl));
         let slot = live_slot(&self.key);
-
-        if !self.state.is_dragging(&self.id) {
-            slot.drag_active.set(false);
-            let x = self.state.physical_offset_for(&self.id, rtl);
-            if reduced { slot.offset.snap([x, 0.0]); } else { slot.offset.set([x, 0.0]); }
-        }
-
-        let leading_commit = first_enabled_handler(&self.leading);
-        let trailing_commit = first_enabled_handler(&self.trailing);
-        let mut root_el = el().key(self.key.clone()).w_full().min_w(0.0).clip_soft(0.0);
-        if let Some(role) = self.role { root_el = root_el.role(role); }
-        if let Some(label) = self.label { root_el = root_el.label(label); }
-
-        let layout_slot = Rc::clone(&slot);
-        root_el = root_el.on_layout_any(move |rect, _| layout_slot.rect.set(rect));
-
-        for action in self.leading.iter().chain(self.trailing.iter()).filter(|a| a.is_enabled()) {
-            let wrapped = wrap_action_handler(action.handler.clone(), self.lens.clone(), self.id.clone());
-            root_el = root_el.a11y_action_handler(action.id.clone(), action.label.clone(), wrapped);
-        }
-
-        if !self.leading.is_empty() {
-            root_el = root_el.child(build_tray(
-                k, &self.key, "leading", &self.leading, action_w, !rtl,
-                open_side == Some(SwipeSide::Leading), self.lens.clone(), self.id.clone(),
-            ));
-        }
-        if !self.trailing.is_empty() {
-            root_el = root_el.child(build_tray(
-                k, &self.key, "trailing", &self.trailing, action_w, rtl,
-                open_side == Some(SwipeSide::Trailing), self.lens.clone(), self.id.clone(),
-            ));
-        }
-
-        let mut content = el()
-            .key(swipe_content_key(&self.key))
-            .w_full()
-            .min_w(0.0)
-            .fill(self.surface_fill.unwrap_or(k.c.bg_base))
-            .live_offset(slot.offset.smooth_with(anim))
-            .child(self.child);
-
-        if let Some(lens) = &self.lens {
-            if has_actions {
-                let (drag_lens, drag_id, drag_slot) = (Rc::clone(lens), self.id.clone(), Rc::clone(&slot));
-                let drag_handler = DragHandler::from_erased(move |mut state: StateAccess<'_>, d: &mut Drag, tx: &mut Tx| {
-                    // Touch-only swipe per settled design; pointer uses the context menu.
-                    if !d.touch() { tx.live_only(); return; }
-                    let row_rtl = rtl || d.direction() == Direction::Rtl;
-                    let mw = drag_slot.rect.get()[2];
-                    let row_w = if mw > 0.0 { mw } else { d.w.max(0.0) };
-                    let bounds = SwipeRowBounds {
-                        row_width: row_w,
-                        leading_width: leading_w.min(row_w),
-                        trailing_width: trailing_w.min(row_w),
-                        leading_full_swipe: allow_lead_full && row_w > 0.0,
-                        trailing_full_swipe: allow_trail_full && row_w > 0.0,
-                    };
-                    let logical_dx = if row_rtl { -d.dx } else { d.dx };
-                    let now = tx.clock();
-                    match d.phase {
-                        Phase::Down => {
-                            let Some(swipe) = drag_lens(state) else { return };
-                            let fx = swipe.step(SwipeEvent::DragStart { id: drag_id.clone(), bounds, now });
-                            drag_slot.drag_active.set(true);
-                            drag_slot.offset.snap([swipe.physical_offset_for(&drag_id, row_rtl), 0.0]);
-                            if fx.is_empty() { tx.live_only(); }
-                        }
-                        Phase::Move => {
-                            let Some(swipe) = drag_lens(state) else { return };
-                            if !swipe.is_dragging(&drag_id) { tx.live_only(); return; }
-                            for eff in swipe.step(SwipeEvent::DragMove { id: drag_id.clone(), logical_dx, bounds, now }) {
-                                if matches!(eff, SwipeEffect::FullSwipeArmed { .. }) {
-                                    tx.haptic(Haptic::Impact(ImpactStrength::Medium));
-                                }
-                            }
-                            drag_slot.offset.snap([swipe.physical_offset_for(&drag_id, row_rtl), 0.0]);
-                            tx.live_only();
-                        }
-                        Phase::Up if d.cancelled() => {
-                            let Some(swipe) = drag_lens(state) else { return };
-                            drop(swipe.step(SwipeEvent::DragCancel { id: drag_id.clone() }));
-                            drag_slot.drag_active.set(false);
-                            let x = swipe.physical_offset_for(&drag_id, row_rtl);
-                            if reduced { drag_slot.offset.snap([x, 0.0]); } else { drag_slot.offset.set([x, 0.0]); }
-                        }
-                        Phase::Up => {
-                            let mut committed = None;
-                            let rest_x = {
-                                let Some(swipe) = drag_lens(state.reborrow()) else { return };
-                                for eff in swipe.step(SwipeEvent::DragEnd { id: drag_id.clone(), logical_dx, bounds, now }) {
-                                    match eff {
-                                        SwipeEffect::FullSwipeArmed { .. } => tx.haptic(Haptic::Impact(ImpactStrength::Medium)),
-                                        SwipeEffect::Committed { side, .. } => committed = Some(side),
-                                        _ => {}
-                                    }
-                                }
-                                swipe.physical_offset_for(&drag_id, row_rtl)
-                            };
-                            drag_slot.drag_active.set(false);
-                            if reduced { drag_slot.offset.snap([rest_x, 0.0]); } else { drag_slot.offset.set([rest_x, 0.0]); }
-                            if let Some(side) = committed {
-                                let h = match side { SwipeSide::Leading => &leading_commit, SwipeSide::Trailing => &trailing_commit };
-                                if let Some(h) = h { h.call(state, tx); }
-                            }
-                        }
-                    }
-                });
-
-                // `touch_drag_axis(true)` constrains direct-hit touch drags to horizontal while
-                // `claims_drag_axis(true)` + `drag_threshold(f32::INFINITY)` claims horizontal touch
-                // drags over pressable descendants without ever claiming mouse drags.
-                content = content
-                    .touch_drag_axis(true)
-                    .claims_drag_axis(true)
-                    .drag_threshold(f32::INFINITY)
-                    .on_drag_handler(drag_handler);
-            }
-
-            let context_menu = self.context_menu;
-            if context_menu {
-                let (sec_lens, sec_id) = (Rc::clone(lens), self.id.clone());
-                content = content.on_secondary_press_local_handler(PointerHandler::from_erased(
-                    move |state: StateAccess<'_>, ev: PointerEvent, _| {
-                        let pt = ev.window();
-                        if let Some(swipe) = sec_lens(state) {
-                            drop(swipe.open_context_menu(sec_id.clone(), [pt.x, pt.y]));
-                        }
-                    },
-                ));
-            }
-            if has_actions || context_menu {
-                let (key_lens, key_id, key_slot) = (Rc::clone(lens), self.id.clone(), Rc::clone(&slot));
-                root_el = root_el.on_key_handler(KeyHandler::from_erased(
-                    move |state: StateAccess<'_>, ev: &KeyEvent, _| {
-                        if context_menu && is_context_menu_key(ev) {
-                            let r = key_slot.rect.get();
-                            let pt = [r[0] + (r[2] * 0.5).min(48.0), r[1] + r[3] * 0.5];
-                            if let Some(swipe) = key_lens(state) {
-                                drop(swipe.open_context_menu(key_id.clone(), pt));
-                            }
-                            return true;
-                        }
-                        if ev.key == Key::Escape
-                            && ev.mods == rune::Mods::NONE
-                            && let Some(swipe) = key_lens(state)
-                            && swipe.is_open(&key_id)
-                        {
-                            drop(swipe.close_row(key_id.clone()));
-                            return true;
-                        }
-                        false
-                    },
-                ));
-            }
-        }
-
-        root_el.child(content)
+        let handlers = match self.lens {
+            Some(lens) => make_row_handlers(
+                lens,
+                self.id,
+                &slot,
+                metrics,
+                self.context_menu,
+                (&self.leading, &self.trailing),
+            ),
+            None => SwipeRowHandlers::default(),
+        };
+        let spec = SwipeRowSpec {
+            key: self.key,
+            child: self.child,
+            leading: self.leading,
+            trailing: self.trailing,
+            role: self.role,
+            label: self.label,
+            surface_fill: self.surface_fill,
+            motion: self.motion,
+            metrics,
+            open_side,
+            rest_offset,
+        };
+        build_swipe_row(spec, slot, handlers, k)
     }
 }
 
-fn wrap_action_handler<Id: Clone + PartialEq + 'static>(
-    handler: Option<TxHandler>,
-    lens: Option<SwipeLens<Id>>,
+#[derive(Clone, Copy)]
+struct SwipeMetricsInput {
+    direction: Direction,
+    reduced: bool,
+    cfg: SwipeConfig,
+    action_width: Option<f32>,
+    leading_full_swipe: Option<bool>,
+    trailing_full_swipe: Option<bool>,
+}
+
+#[derive(Clone, Copy)]
+struct SwipeMetrics {
+    rtl: bool,
+    reduced: bool,
+    action_w: f32,
+    leading_w: f32,
+    trailing_w: f32,
+    allow_lead_full: bool,
+    allow_trail_full: bool,
+    has_actions: bool,
+}
+
+#[derive(Default)]
+struct SwipeRowHandlers {
+    close_row: Option<TxHandler>,
+    drag: Option<DragHandler>,
+    secondary_press: Option<PointerHandler>,
+    key: Option<KeyHandler>,
+}
+
+struct SwipeRowSpec {
+    key: String,
+    child: El,
+    leading: Vec<SwipeAction>,
+    trailing: Vec<SwipeAction>,
+    role: Option<&'static str>,
+    label: Option<String>,
+    surface_fill: Option<Color>,
+    motion: Option<Spring>,
+    metrics: SwipeMetrics,
+    open_side: Option<SwipeSide>,
+    rest_offset: Option<f32>,
+}
+
+struct TrayOpts<'a> {
+    row_key: &'a str,
+    name: &'a str,
+    width: f32,
+    pin_left: bool,
+    visible: bool,
+}
+
+struct PreparedDrag {
+    row_rtl: bool,
+    bounds: SwipeRowBounds,
+    logical_dx: f32,
+    now: f64,
+}
+
+struct SwipeCommitHandlers {
+    leading: Option<TxHandler>,
+    trailing: Option<TxHandler>,
+}
+
+#[inline(never)]
+fn build_base_menu_item(
+    id: String,
+    label: String,
+    tone: SwipeActionTone,
+    disabled: bool,
+    ic: Option<&'static Icon>,
+    shortcut: Option<String>,
+) -> MenuItem {
+    let mut item = MenuItem::new(label)
+        .key(id)
+        .danger(tone == SwipeActionTone::Danger)
+        .disabled(disabled);
+    if let Some(ic) = ic { item = item.icon(ic); }
+    if let Some(sc) = shortcut { item = item.shortcut(sc); }
+    item
+}
+
+#[inline(never)]
+fn compute_swipe_metrics(input: SwipeMetricsInput, leading: &[SwipeAction], trailing: &[SwipeAction]) -> SwipeMetrics {
+    let raw_w = input.action_width.unwrap_or(input.cfg.action_width);
+    let action_w = if raw_w.is_finite() && raw_w > 0.0 { raw_w } else { DEFAULT_ACTION_WIDTH };
+    SwipeMetrics {
+        rtl: input.direction == Direction::Rtl,
+        reduced: input.reduced,
+        action_w,
+        leading_w: leading.len() as f32 * action_w,
+        trailing_w: trailing.len() as f32 * action_w,
+        allow_lead_full: input.leading_full_swipe.unwrap_or(input.cfg.leading_full_swipe) && first_is_enabled(leading),
+        allow_trail_full: input.trailing_full_swipe.unwrap_or(input.cfg.trailing_full_swipe)
+            && first_is_enabled(trailing),
+        has_actions: !leading.is_empty() || !trailing.is_empty(),
+    }
+}
+
+#[inline]
+fn set_slot_offset(slot: &LiveSwipeSlot, x: f32, reduced: bool) {
+    if reduced { slot.offset.snap([x, 0.0]); } else { slot.offset.set([x, 0.0]); }
+}
+
+#[inline(never)]
+fn prepare_swipe_drag(d: &Drag, slot: &LiveSwipeSlot, metrics: &SwipeMetrics, tx: &Tx) -> PreparedDrag {
+    let row_rtl = metrics.rtl || d.direction() == Direction::Rtl;
+    let mw = slot.rect.get()[2];
+    let row_w = if mw > 0.0 { mw } else { d.w.max(0.0) };
+    let bounds = SwipeRowBounds {
+        row_width: row_w,
+        leading_width: metrics.leading_w.min(row_w),
+        trailing_width: metrics.trailing_w.min(row_w),
+        leading_full_swipe: metrics.allow_lead_full && row_w > 0.0,
+        trailing_full_swipe: metrics.allow_trail_full && row_w > 0.0,
+    };
+    let logical_dx = if row_rtl { -d.dx } else { d.dx };
+    PreparedDrag { row_rtl, bounds, logical_dx, now: tx.clock() }
+}
+
+#[inline(never)]
+fn finish_drag_end(
+    slot: &LiveSwipeSlot,
+    rest_x: f32,
+    reduced: bool,
+    committed: Option<SwipeSide>,
+    commits: &SwipeCommitHandlers,
+    state: StateAccess<'_>,
+    tx: &mut Tx,
+) {
+    slot.drag_active.set(false);
+    set_slot_offset(slot, rest_x, reduced);
+    if let Some(side) = committed {
+        let h = match side { SwipeSide::Leading => &commits.leading, SwipeSide::Trailing => &commits.trailing };
+        if let Some(h) = h { h.call(state, tx); }
+    }
+}
+
+#[inline]
+fn context_menu_point(rect: [f32; 4]) -> [f32; 2] {
+    [rect[0] + (rect[2] * 0.5).min(48.0), rect[1] + rect[3] * 0.5]
+}
+
+fn make_row_handlers<Id: Clone + PartialEq + 'static>(
+    lens: SwipeLens<Id>,
     id: Id,
-) -> TxHandler {
-    TxHandler::from_erased(move |mut state: StateAccess<'_>, tx: &mut Tx| {
-        if let Some(l) = &lens && let Some(swipe) = l(state.reborrow()) {
-            drop(swipe.close_row(id.clone()));
+    slot: &Rc<LiveSwipeSlot>,
+    metrics: SwipeMetrics,
+    context_menu: bool,
+    actions: (&[SwipeAction], &[SwipeAction]),
+) -> SwipeRowHandlers {
+    let close_lens = Rc::clone(&lens);
+    let close_id = id.clone();
+    let close_row = Some(TxHandler::from_erased(move |state: StateAccess<'_>, _| {
+        if let Some(swipe) = close_lens(state) {
+            drop(swipe.close_row(close_id.clone()));
         }
+    }));
+
+    let drag = if metrics.has_actions {
+        let commits = SwipeCommitHandlers {
+            leading: first_enabled_handler(actions.0),
+            trailing: first_enabled_handler(actions.1),
+        };
+        let (drag_lens, drag_id, drag_slot) = (Rc::clone(&lens), id.clone(), Rc::clone(slot));
+        Some(DragHandler::from_erased(move |mut state: StateAccess<'_>, d: &mut Drag, tx: &mut Tx| {
+            // Touch-only swipe per settled design; pointer uses the context menu.
+            if !d.touch() { tx.live_only(); return; }
+            let prep = prepare_swipe_drag(d, &drag_slot, &metrics, tx);
+            match d.phase {
+                Phase::Down => {
+                    let Some(swipe) = drag_lens(state) else { return };
+                    let fx = swipe.step(SwipeEvent::DragStart { id: drag_id.clone(), bounds: prep.bounds, now: prep.now });
+                    drag_slot.drag_active.set(true);
+                    drag_slot.offset.snap([swipe.physical_offset_for(&drag_id, prep.row_rtl), 0.0]);
+                    if fx.is_empty() { tx.live_only(); }
+                }
+                Phase::Move => {
+                    let Some(swipe) = drag_lens(state) else { return };
+                    if !swipe.is_dragging(&drag_id) { tx.live_only(); return; }
+                    let ev = SwipeEvent::DragMove {
+                        id: drag_id.clone(),
+                        logical_dx: prep.logical_dx,
+                        bounds: prep.bounds,
+                        now: prep.now,
+                    };
+                    for eff in swipe.step(ev) {
+                        if matches!(eff, SwipeEffect::FullSwipeArmed { .. }) {
+                            tx.haptic(Haptic::Impact(ImpactStrength::Medium));
+                        }
+                    }
+                    drag_slot.offset.snap([swipe.physical_offset_for(&drag_id, prep.row_rtl), 0.0]);
+                    tx.live_only();
+                }
+                Phase::Up if d.cancelled() => {
+                    let Some(swipe) = drag_lens(state) else { return };
+                    drop(swipe.step(SwipeEvent::DragCancel { id: drag_id.clone() }));
+                    drag_slot.drag_active.set(false);
+                    set_slot_offset(&drag_slot, swipe.physical_offset_for(&drag_id, prep.row_rtl), metrics.reduced);
+                }
+                Phase::Up => {
+                    let mut committed = None;
+                    let rest_x = {
+                        let Some(swipe) = drag_lens(state.reborrow()) else { return };
+                        let ev = SwipeEvent::DragEnd {
+                            id: drag_id.clone(),
+                            logical_dx: prep.logical_dx,
+                            bounds: prep.bounds,
+                            now: prep.now,
+                        };
+                        for eff in swipe.step(ev) {
+                            match eff {
+                                SwipeEffect::FullSwipeArmed { .. } => tx.haptic(Haptic::Impact(ImpactStrength::Medium)),
+                                SwipeEffect::Committed { side, .. } => committed = Some(side),
+                                _ => {}
+                            }
+                        }
+                        swipe.physical_offset_for(&drag_id, prep.row_rtl)
+                    };
+                    finish_drag_end(&drag_slot, rest_x, metrics.reduced, committed, &commits, state, tx);
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    let secondary_press = if context_menu {
+        let (sec_lens, sec_id) = (Rc::clone(&lens), id.clone());
+        Some(PointerHandler::from_erased(move |state: StateAccess<'_>, ev: PointerEvent, _| {
+            let pt = ev.window();
+            if let Some(swipe) = sec_lens(state) {
+                drop(swipe.open_context_menu(sec_id.clone(), [pt.x, pt.y]));
+            }
+        }))
+    } else {
+        None
+    };
+
+    let key = if metrics.has_actions || context_menu {
+        let key_slot = Rc::clone(slot);
+        Some(KeyHandler::from_erased(move |state: StateAccess<'_>, ev: &KeyEvent, _| {
+            if context_menu && is_context_menu_key(ev) {
+                let pt = context_menu_point(key_slot.rect.get());
+                if let Some(swipe) = lens(state) {
+                    drop(swipe.open_context_menu(id.clone(), pt));
+                }
+                return true;
+            }
+            if ev.key == Key::Escape
+                && ev.mods == rune::Mods::NONE
+                && let Some(swipe) = lens(state)
+                && swipe.is_open(&id)
+            {
+                drop(swipe.close_row(id.clone()));
+                return true;
+            }
+            false
+        }))
+    } else {
+        None
+    };
+
+    SwipeRowHandlers { close_row, drag, secondary_press, key }
+}
+
+#[inline(never)]
+fn build_swipe_row(spec: SwipeRowSpec, slot: Rc<LiveSwipeSlot>, handlers: SwipeRowHandlers, k: &Kit) -> El {
+    let metrics = spec.metrics;
+    let anim: Anim = if metrics.reduced { Anim::INSTANT } else { spec.motion.unwrap_or(k.motion.control).into() };
+    if let Some(x) = spec.rest_offset {
+        slot.drag_active.set(false);
+        set_slot_offset(&slot, x, metrics.reduced);
+    }
+
+    let mut root_el = el().key(spec.key.clone()).w_full().min_w(0.0).clip_soft(0.0);
+    if let Some(role) = spec.role { root_el = root_el.role(role); }
+    if let Some(label) = spec.label { root_el = root_el.label(label); }
+
+    let layout_slot = Rc::clone(&slot);
+    root_el = root_el.on_layout_any(move |rect, _| layout_slot.rect.set(rect));
+
+    for action in spec.leading.iter().chain(spec.trailing.iter()).filter(|a| a.is_enabled()) {
+        let wrapped = wrap_action_handler(action.handler.clone(), handlers.close_row.clone());
+        root_el = root_el.a11y_action_handler(action.id.clone(), action.label.clone(), wrapped);
+    }
+
+    if !spec.leading.is_empty() {
+        let opts = TrayOpts {
+            row_key: &spec.key,
+            name: "leading",
+            width: metrics.action_w,
+            pin_left: !metrics.rtl,
+            visible: spec.open_side == Some(SwipeSide::Leading),
+        };
+        root_el = root_el.child(build_tray(k, opts, &spec.leading, handlers.close_row.as_ref()));
+    }
+    if !spec.trailing.is_empty() {
+        let opts = TrayOpts {
+            row_key: &spec.key,
+            name: "trailing",
+            width: metrics.action_w,
+            pin_left: metrics.rtl,
+            visible: spec.open_side == Some(SwipeSide::Trailing),
+        };
+        root_el = root_el.child(build_tray(k, opts, &spec.trailing, handlers.close_row.as_ref()));
+    }
+
+    let mut content = el()
+        .key(swipe_content_key(&spec.key))
+        .w_full()
+        .min_w(0.0)
+        .fill(spec.surface_fill.unwrap_or(k.c.bg_base))
+        .live_offset(slot.offset.smooth_with(anim))
+        .child(spec.child);
+
+    if let Some(drag_handler) = handlers.drag {
+        // `touch_drag_axis(true)` constrains direct-hit touch drags to horizontal while
+        // `claims_drag_axis(true)` + `drag_threshold(f32::INFINITY)` claims horizontal touch
+        // drags over pressable descendants without ever claiming mouse drags.
+        content = content
+            .touch_drag_axis(true)
+            .claims_drag_axis(true)
+            .drag_threshold(f32::INFINITY)
+            .on_drag_handler(drag_handler);
+    }
+    if let Some(sec_handler) = handlers.secondary_press {
+        content = content.on_secondary_press_local_handler(sec_handler);
+    }
+    if let Some(key_handler) = handlers.key {
+        root_el = root_el.on_key_handler(key_handler);
+    }
+
+    root_el.child(content)
+}
+
+#[inline(never)]
+fn wrap_action_handler(handler: Option<TxHandler>, close_row: Option<TxHandler>) -> TxHandler {
+    TxHandler::from_erased(move |mut state: StateAccess<'_>, tx: &mut Tx| {
+        if let Some(close) = &close_row { close.call(state.reborrow(), tx); }
         if let Some(h) = &handler { h.call(state, tx); }
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_tray<Id: Clone + PartialEq + 'static>(
-    k: &Kit,
-    row_key: &str,
-    name: &str,
-    actions: &[SwipeAction],
-    width: f32,
-    pin_left: bool,
-    visible: bool,
-    lens: Option<SwipeLens<Id>>,
-    id: Id,
-) -> El {
-    let mut tray = row().key(format!("{row_key}-{name}-tray")).h_full();
-    tray = if pin_left {
+#[inline(never)]
+fn build_tray(k: &Kit, opts: TrayOpts<'_>, actions: &[SwipeAction], close_row: Option<&TxHandler>) -> El {
+    let mut tray = row().key(format!("{}-{}-tray", opts.row_key, opts.name)).h_full();
+    tray = if opts.pin_left {
         tray.pin(Some(0.0), Some(0.0), None, Some(0.0))
     } else {
         tray.pin(None, Some(0.0), Some(0.0), Some(0.0))
@@ -494,23 +680,38 @@ fn build_tray<Id: Clone + PartialEq + 'static>(
         }
         inner = inner.child(text(action.label.clone()).font(k.ty.small_medium).color(fg).truncate());
         let mut btn = el()
-            .key(swipe_action_key(row_key, &action.id))
-            .w(width)
+            .key(swipe_action_key(opts.row_key, &action.id))
+            .w(opts.width)
             .h_full()
             .center()
             .fill(bg)
             .role("button")
             .label(action.label.clone())
-            .focusable(visible && action.is_enabled())
+            .focusable(opts.visible && action.is_enabled())
             .disabled(action.disabled)
             .child(inner);
-        if visible && action.is_enabled() {
-            btn = btn.on_press(wrap_action_handler(action.handler.clone(), lens.clone(), id.clone()));
+        if opts.visible && action.is_enabled() {
+            btn = btn.on_press(wrap_action_handler(action.handler.clone(), close_row.cloned()));
         }
         tray = tray.child(btn);
     }
-    if !visible { tray = tray.a11y_hidden(); }
+    if !opts.visible { tray = tray.a11y_hidden(); }
     tray
+}
+
+#[inline(never)]
+fn finish_context_menu(
+    mut menu: Menu,
+    leading: Vec<MenuItem>,
+    trailing: Vec<MenuItem>,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
+    let has_both = !leading.is_empty() && !trailing.is_empty();
+    for item in leading { menu = menu.item(item); }
+    if has_both { menu = menu.separator(); }
+    for item in trailing { menu = menu.item(item); }
+    menu.build_overlay(k, layer);
 }
 
 /// Companion root-level helper mounting a styled [`Menu`] into `layer` whenever `state` holds an
@@ -531,13 +732,11 @@ pub fn swipe_context_menu<Id, S>(
     if actions.is_empty() { return; }
     let lens_rc: Rc<dyn for<'s> Fn(&'s mut S) -> &'s mut SwipeState<Id>> = Rc::new(lens);
     let close_lens = Rc::clone(&lens_rc);
-    let has_both = !actions.leading.is_empty() && !actions.trailing.is_empty();
-    let mut menu = Menu::new(swipe_menu_key(&key.into()))
+    let menu = Menu::new(swipe_menu_key(&key.into()))
         .open(true)
         .at(anchor.point[0], anchor.point[1])
         .on_close(move |s: &mut S| drop(close_lens(s).close_context_menu()));
-    for act in actions.leading { menu = menu.item(act.into_menu_item(Rc::clone(&lens_rc))); }
-    if has_both { menu = menu.separator(); }
-    for act in actions.trailing { menu = menu.item(act.into_menu_item(Rc::clone(&lens_rc))); }
-    menu.build_overlay(k, layer);
+    let leading = actions.leading.into_iter().map(|act| act.into_menu_item(Rc::clone(&lens_rc))).collect();
+    let trailing = actions.trailing.into_iter().map(|act| act.into_menu_item(Rc::clone(&lens_rc))).collect();
+    finish_context_menu(menu, leading, trailing, k, layer);
 }
