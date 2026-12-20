@@ -216,6 +216,38 @@ impl TextSpec {
     #[inline(always)]
     #[doc(hidden)] pub fn set_dir(&mut self, dir: TextDir) { self.flags.set_dir(dir); }
 
+    /// Updates [`Self::dir`] to `next`, preserving any cached shape key when both the previous
+    /// and new directions resolve independently of `content` (every variant except
+    /// [`TextDir::Plaintext`]) by toggling the outermost XOR masks in [`crate::text::directed`]
+    /// and [`crate::text::byte_ordered`].
+    #[inline]
+    #[doc(hidden)] pub fn set_dir_preserving_shape(&mut self, next: TextDir) {
+        let old = self.dir();
+        if old == next {
+            return;
+        }
+        self.set_dir(next);
+        if self.redacted {
+            self.clear_shape();
+            return;
+        }
+        let dir_parts = |dir: TextDir| match dir {
+            TextDir::Auto => Some((crate::text::BaseDirection::Auto, false)),
+            TextDir::Fixed(flow) => Some((flow.base(), false)),
+            TextDir::ByteOrder => Some((crate::text::BaseDirection::Ltr, true)),
+            TextDir::Plaintext(_) => None,
+        };
+        if let (Some((scale_bits, key)), Some((old_base, old_bo)), Some((new_base, new_bo))) =
+            (self.shape(), dir_parts(old), dir_parts(next))
+        {
+            let key = crate::text::directed(crate::text::byte_ordered(key, old_bo), old_base);
+            let key = crate::text::byte_ordered(crate::text::directed(key, new_base), new_bo);
+            self.set_shape(Some((scale_bits, key)));
+        } else {
+            self.clear_shape();
+        }
+    }
+
     #[inline]
     #[doc(hidden)] pub fn take_source(&mut self) -> Option<Box<crate::text::CaseSource>> {
         if self.cold.get().is_some_and(|c| c.source.is_some()) {
@@ -552,17 +584,21 @@ impl TextSpec {
         self.mix_shape_attrs(key, content)
     }
 
-    fn mix_shape_attrs(&self, key: u64, content: &str) -> u64 {
-        let key = crate::text::mix_span_boxes(key, &self.cold.span_boxes);
-        let key = crate::text::mix_inline_boxes(key, &self.cold.inline_boxes);
-        let key = crate::text::mix_line_widgets(key, &self.cold.line_widgets);
-        let key = crate::text::mix_no_wrap_ranges(key, &self.cold.no_wrap_ranges);
-        let key = crate::text::mix_span_styles(key, &self.cold.span_styles);
-        let key = crate::text::mix_element_features(key, &self.cold.font_features);
-        let key = crate::text::mix_mono_tab_columns(key, self.cold.mono_tab_columns);
-        let key = crate::text::mix_line_height_mode(key, self.cold.line_height_mode);
-        let key = crate::text::mix_language(key, self.cold.lang);
-        let key = if self.total_fit() { key ^ 0x7475_7466_6974_0001 } else { key };
+    fn mix_shape_attrs(&self, mut key: u64, content: &str) -> u64 {
+        if let Some(cold) = self.cold.get() {
+            key = crate::text::mix_span_boxes(key, &cold.span_boxes);
+            key = crate::text::mix_inline_boxes(key, &cold.inline_boxes);
+            key = crate::text::mix_line_widgets(key, &cold.line_widgets);
+            key = crate::text::mix_no_wrap_ranges(key, &cold.no_wrap_ranges);
+            key = crate::text::mix_span_styles(key, &cold.span_styles);
+            key = crate::text::mix_element_features(key, &cold.font_features);
+            key = crate::text::mix_mono_tab_columns(key, cold.mono_tab_columns);
+            key = crate::text::mix_line_height_mode(key, cold.line_height_mode);
+            key = crate::text::mix_language(key, cold.lang);
+        }
+        if self.total_fit() {
+            key ^= 0x7475_7466_6974_0001;
+        }
         crate::text::byte_ordered(crate::text::directed(key, self.base_for(content)), self.dir() == TextDir::ByteOrder)
     }
 
@@ -686,4 +722,130 @@ fn edit_last_tuple(edit: &crate::edit::TextEdit) -> Option<(u64, u64, u64, u64, 
 #[inline]
 fn edit_prev_tuple(edit: &crate::edit::TextEdit) -> Option<(u64, u64, u64, u64, u32, u32, u32)> {
     edit.prev_edit().map(last_edit_tuple)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cold::Empty;
+    use crate::el::Flow;
+
+    const ALL_DIRS: [TextDir; 7] = [
+        TextDir::Auto,
+        TextDir::Fixed(Flow::Ltr),
+        TextDir::Fixed(Flow::Rtl),
+        TextDir::ByteOrder,
+        TextDir::Plaintext(None),
+        TextDir::Plaintext(Some(Flow::Ltr)),
+        TextDir::Plaintext(Some(Flow::Rtl)),
+    ];
+
+    #[test]
+    fn set_dir_preserving_shape_matches_fresh_across_all_pairs_and_scales() {
+        let contents = ["", "hello world", "مرحبا بالعالم", "12345", "line 1\nline 2"];
+        let scales = [1.0f32, 1.5, 2.0];
+        let text_hash = 0x1234_5678_9abc_def0u64;
+
+        for &content in &contents {
+            for &scale in &scales {
+                for total_fit in [false, true] {
+                    for &old in &ALL_DIRS {
+                        for &next in &ALL_DIRS {
+                            let mut spec = TextSpec::new(TextStr::from(content));
+                            if total_fit {
+                                spec.wrap = true;
+                                spec.justify = true;
+                                spec.flags.set(TextFlags::TOTAL_FIT, true);
+                            }
+                            spec.set_dir(old);
+                            spec.key_shape(scale);
+                            spec.set_dir_preserving_shape(next);
+                            assert_eq!(spec.dir(), next);
+
+                            let preserves = old == next
+                                || (!matches!(old, TextDir::Plaintext(_))
+                                    && !matches!(next, TextDir::Plaintext(_)));
+                            if preserves {
+                                assert_eq!(
+                                    spec.shape(),
+                                    Some((scale.to_bits(), spec.fresh_shape_key_for(content, scale))),
+                                    "content={content:?} scale={scale} total_fit={total_fit} {old:?} -> {next:?}",
+                                );
+                            } else {
+                                assert_eq!(
+                                    spec.shape(),
+                                    None,
+                                    "Plaintext transition must clear shape: {old:?} -> {next:?}",
+                                );
+                            }
+
+                            // Same guarantee for `para_input_shape_key`.
+                            let mut para = TextSpec::new(TextStr::from(content));
+                            para.set_dir(old);
+                            let pk = para.para_input_shape_key(content, text_hash, scale);
+                            para.set_shape(Some((scale.to_bits(), pk)));
+                            para.set_dir_preserving_shape(next);
+                            if preserves {
+                                assert_eq!(
+                                    para.shape(),
+                                    Some((scale.to_bits(), para.para_input_shape_key(content, text_hash, scale))),
+                                    "para key mismatch: {old:?} -> {next:?}",
+                                );
+                            } else {
+                                assert_eq!(para.shape(), None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Unkeyed specs stay unkeyed, and redacted specs clear any cached key on change.
+        let mut unkeyed = TextSpec::new(TextStr::from_static("plain"));
+        unkeyed.set_dir_preserving_shape(TextDir::Fixed(Flow::Ltr));
+        assert_eq!(unkeyed.dir(), TextDir::Fixed(Flow::Ltr));
+        assert_eq!(unkeyed.shape(), None);
+
+        let mut redacted = TextSpec::new(TextStr::from_static("secret"));
+        redacted.set_shape(Some((1.0f32.to_bits(), 0xdead_beef)));
+        redacted.redacted = true;
+        redacted.set_dir_preserving_shape(TextDir::Fixed(Flow::Ltr));
+        assert_eq!(redacted.shape(), None);
+    }
+
+    #[test]
+    fn mix_shape_attrs_skips_cold_when_empty_with_exact_parity() {
+        let empty = TextCold::EMPTY;
+        let seed = 0x0123_4567_89ab_cdefu64;
+        assert_eq!(crate::text::mix_span_boxes(seed, &empty.span_boxes), seed);
+        assert_eq!(crate::text::mix_inline_boxes(seed, &empty.inline_boxes), seed);
+        assert_eq!(crate::text::mix_line_widgets(seed, &empty.line_widgets), seed);
+        assert_eq!(crate::text::mix_no_wrap_ranges(seed, &empty.no_wrap_ranges), seed);
+        assert_eq!(crate::text::mix_span_styles(seed, &empty.span_styles), seed);
+        assert_eq!(crate::text::mix_element_features(seed, &empty.font_features), seed);
+        assert_eq!(crate::text::mix_mono_tab_columns(seed, empty.mono_tab_columns), seed);
+        assert_eq!(crate::text::mix_line_height_mode(seed, empty.line_height_mode), seed);
+        assert_eq!(crate::text::mix_language(seed, empty.lang), seed);
+
+        for &dir in &ALL_DIRS {
+            for total_fit in [false, true] {
+                let mut plain = TextSpec::new(TextStr::from_static("hello مرحبا"));
+                plain.set_dir(dir);
+                if total_fit {
+                    plain.wrap = true;
+                    plain.justify = true;
+                    plain.flags.set(TextFlags::TOTAL_FIT, true);
+                }
+                let mut allocated = plain.clone();
+                allocated.cold.lang = None;
+                assert!(plain.cold.get().is_none());
+                assert!(allocated.cold.get().is_some());
+                assert_eq!(
+                    plain.mix_shape_attrs(seed, "hello مرحبا"),
+                    allocated.mix_shape_attrs(seed, "hello مرحبا"),
+                    "dir={dir:?} total_fit={total_fit}",
+                );
+            }
+        }
+    }
 }

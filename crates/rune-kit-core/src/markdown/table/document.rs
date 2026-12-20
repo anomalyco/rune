@@ -92,6 +92,7 @@ impl Markdown {
             code_frame,
             flow: Cell::default(),
             settled_greedy_tail: false,
+            pad_cache: Default::default(),
         }
     }
 }
