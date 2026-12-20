@@ -1,0 +1,1 @@
+- Fix a renderer panic (`index out of bounds` in `Renderer::draw`) when a compact glyph run inside a `SpatialNode` with a fade, rounded clip, opacity or fractional clip redraws without a new `prepare` after the idle trim released the CPU compact glyph payload; such runs now draw through the fade-evaluating compact pipeline until the next repack.

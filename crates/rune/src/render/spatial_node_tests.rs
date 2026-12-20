@@ -927,3 +927,54 @@ fn tagged_kind_layer_bypasses_flat_and_applies_offset_opacity_and_cache_invalida
     assert_ne!(px(&cpu_nested, 40, 36), px(&cpu_nested, 2, 2), "shifted child clip interior must draw");
     assert_eq!(px(&cpu_nested, 56, 52), px(&cpu_nested, 2, 2), "unshifted child clip region must stay clear");
 }
+
+#[test]
+fn faded_spatial_compact_run_redraws_after_idle_cpu_payload_release() {
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
+    let size = (160u32, 48u32);
+    let (mut text, uv, page, _, _) = seed_assets();
+    let clip = [0.0, 0.0, 160.0, 48.0];
+    let nodes = [
+        SpatialNode::IDENTITY,
+        SpatialNode {
+            offset: [4.0, 4.0],
+            opacity: 1.0,
+            meta: SPATIAL_FLAG_HAS_FADE,
+            clip,
+            fade: pack_fade([8.0; 4], [0.0; 4], clip),
+        },
+    ];
+    let insts: Vec<Instance> = (0..8u32)
+        .map(|i| gray_glyph(8.0 + i as f32 * 16.0, 8.0, uv[0], uv[1], page, [0.95; 4]).with_spatial_id(1))
+        .collect();
+    let target = Offscreen::with_format(&gpu.device, size.0, size.1, format);
+    let mut r = Renderer::try_create(&gpu.device, format, false).expect("renderer");
+    r.set_srgb_blend(true);
+    r.set_compact_glyphs_enabled(true);
+    r.pinned_building.cancel_and_join();
+    r.pinned = Some(Vec::new());
+    r.set_spatial_nodes(&nodes);
+    r.prepare_ui(&gpu.device, &gpu.queue, &mut text.atlas, &insts, size);
+    let mut before = draw_once(&gpu, &mut r, &target);
+    for _ in 0..2 {
+        if r.compact_glyphs.is_active() {
+            break;
+        }
+        r.wait_compact_glyphs();
+        r.prepare_ui(&gpu.device, &gpu.queue, &mut text.atlas, &insts, size);
+        before = draw_once(&gpu, &mut r, &target);
+    }
+
+    // Idle rest drops the CPU compact payload; `runs` keep drawing from the GPU vertex buffer.
+    let cg = r.compact_glyphs.active_mut().expect("compact glyphs active");
+    cg.trim_cpu_shadow(None);
+    assert!(!cg.plan.runs.is_empty() && cg.plan.runs.iter().all(|run| run.unfaded));
+    assert!(cg.plan.glyphs.is_empty(), "idle trim must release the CPU glyph payload");
+
+    // Draw without prepare (pure scroll, damage redraw) must not read the released payload.
+    let after = draw_once(&gpu, &mut r, &target);
+    assert_eq!(diff_count(&after, &before), 0, "redraw after idle release must match");
+}

@@ -512,11 +512,13 @@ impl Renderer {
                         compact_start, compact_end, style_block, is_lcd, unfaded, ..
                     } => {
                         let Some(cg) = compact_active else { return };
+                        // Idle trim releases `plan.glyphs` while `runs` keep drawing from the GPU buffer:
+                        // without the per-glyph spatial ids, stay on the pipeline that evaluates fades.
                         let run_unfaded = unfaded
                             && (!sp_blocks.1
-                                || cg.plan.glyphs[compact_start as usize..compact_end as usize]
-                                    .iter()
-                                    .all(|g| self.uploads.spatial_slot_allows_unfaded((g.style_index >> 8) as u16)));
+                                || cg.plan.glyphs.get(compact_start as usize..compact_end as usize).is_some_and(|glyphs| {
+                                    glyphs.iter().all(|g| self.uploads.spatial_slot_allows_unfaded((g.style_index >> 8) as u16))
+                                }));
                         let compact_pipe = if is_lcd {
                             if is_lcd_pass { cg.lcd_pipeline_for_run(format, run_unfaded) } else { cg.lcd_gray_pipeline_for(format) }
                         } else {
