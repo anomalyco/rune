@@ -559,10 +559,10 @@ fn snapshot_paint_only_and_bold_underline_and_rtl_multi_span() {
     ]);
 
     let ub = runs_for(snap, "ul_bold");
-    assert_eq!(ub.iter().map(|r| (run_text(r), r.underline)).collect::<Vec<_>>(), vec![
-        ("01", Some(DecorationStyle::Solid)),
-        ("2345", None),
-        ("6789", Some(DecorationStyle::Solid)),
+    assert_eq!(ub.iter().map(|r| (run_text(r), r.style.weight, r.underline)).collect::<Vec<_>>(), vec![
+        ("01", 400.0, Some(DecorationStyle::Solid)),
+        ("2345", 600.0, Some(DecorationStyle::Solid)),
+        ("6789", 400.0, Some(DecorationStyle::Solid)),
     ]);
 
     let po = runs_for(snap, "paint_only");
