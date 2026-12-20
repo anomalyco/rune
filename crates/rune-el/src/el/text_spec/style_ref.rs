@@ -102,7 +102,8 @@ fn family_eq_fast(a: Family, b: Family) -> bool {
     }
 }
 
-#[doc(hidden)] pub fn style_bits_eq(a: TextStyle, b: TextStyle) -> bool {
+#[inline(always)]
+#[doc(hidden)] pub fn style_bits_eq_ref(a: &TextStyle, b: &TextStyle) -> bool {
     // Exhaustive destructuring so adding a field to `TextStyle` fails to compile here instead of
     // silently aliasing distinct styles in the interner.
     let TextStyle {
@@ -132,14 +133,19 @@ fn family_eq_fast(a: Family, b: Family) -> bool {
         && a_line_height.to_bits() == b_line_height.to_bits()
         && a_tracking.to_bits() == b_tracking.to_bits()
         && a_italic == b_italic
-        && optical_bits_eq(a_optical_size, b_optical_size)
-        && family_eq_fast(a_family, b_family)
-        && str_eq_fast(a_variations, b_variations)
-        && str_eq_fast(a_features, b_features)
+        && optical_bits_eq(*a_optical_size, *b_optical_size)
+        && family_eq_fast(*a_family, *b_family)
+        && str_eq_fast(*a_variations, *b_variations)
+        && str_eq_fast(*a_features, *b_features)
 }
 
 #[inline]
-fn hash_style_bits(s: TextStyle) -> usize {
+#[doc(hidden)] pub fn style_bits_eq(a: TextStyle, b: TextStyle) -> bool {
+    style_bits_eq_ref(&a, &b)
+}
+
+#[inline]
+fn hash_style_bits(s: &TextStyle) -> usize {
     let TextStyle {
         size,
         weight,
@@ -150,7 +156,7 @@ fn hash_style_bits(s: TextStyle) -> usize {
         features,
         optical_size,
         italic,
-    } = s;
+    } = *s;
     let (opt_tag, opt_bits) = match optical_size {
         OpticalSize::Auto => (0u64, 0u32),
         OpticalSize::FontDefault => (1u64, 0u32),
@@ -204,44 +210,68 @@ impl StyleRef {
         }
     }
 
+    #[inline(always)]
+    #[doc(hidden)] pub fn is_none(&self) -> bool {
+        self.0.is_none()
+    }
+
     #[inline]
     #[doc(hidden)] pub fn matches(&self, style: TextStyle) -> bool {
-        style_bits_eq(self.as_box().style, style)
+        self.matches_ref(&style)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn matches_ref(&self, style: &TextStyle) -> bool {
+        style_bits_eq_ref(&self.as_box().style, style)
     }
 
     #[inline]
     #[doc(hidden)] pub fn reuse_or_intern(&self, style: TextStyle) -> Self {
-        if style_bits_eq(self.as_box().style, style) {
+        if self.matches_ref(&style) {
             self.clone()
         } else {
-            Self::from_style(style)
+            Self::from_style_ref(&style)
         }
     }
 
     #[inline]
     #[doc(hidden)] pub fn from_style(style: TextStyle) -> Self {
-        if style_bits_eq(style, BODY_BOX.style) {
+        Self::from_style_ref(&style)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn from_style_ref(style: &TextStyle) -> Self {
+        if style_bits_eq_ref(style, &BODY_BOX.style) {
             return Self::NONE;
         }
         Self::intern_slow(style)
     }
 
+    /// Interns `style` assuming the caller already proved it differs from `BODY`.
+    #[inline]
+    #[doc(hidden)] pub fn intern_non_body(style: &TextStyle) -> Self {
+        debug_assert!(!style_bits_eq_ref(style, &BODY_BOX.style));
+        Self::intern_slow(style)
+    }
+
     #[inline(never)]
-    fn intern_slow(style: TextStyle) -> Self {
+    fn intern_slow(style: &TextStyle) -> Self {
         let rc = STYLE_CACHE
             .try_with(|cell| {
                 let mut cache = cell.borrow_mut();
                 // 2-slot weak MRU fast path: bit-exact comparison, zero hashing/probing on hit.
                 if let Some(w0) = cache.mru[0].as_ref() {
                     match w0.upgrade() {
-                        Some(existing) if style_bits_eq(existing.style, style) => return existing,
+                        Some(existing) if style_bits_eq_ref(&existing.style, style) => {
+                            return existing;
+                        }
                         Some(_) => {}
                         None => cache.mru[0] = None,
                     }
                 }
                 if let Some(w1) = cache.mru[1].as_ref() {
                     match w1.upgrade() {
-                        Some(existing) if style_bits_eq(existing.style, style) => {
+                        Some(existing) if style_bits_eq_ref(&existing.style, style) => {
                             cache.mru.swap(0, 1);
                             return existing;
                         }
@@ -254,7 +284,7 @@ impl StyleRef {
                 for step in 0..PROBE_LEN {
                     let idx = (base + step) & (CACHE_SLOTS - 1);
                     match cache.slots[idx].as_ref().and_then(Weak::upgrade) {
-                        Some(existing) if style_bits_eq(existing.style, style) => {
+                        Some(existing) if style_bits_eq_ref(&existing.style, style) => {
                             cache.record_mru(&existing);
                             return existing;
                         }
@@ -267,16 +297,122 @@ impl StyleRef {
                         }
                     }
                 }
-                let fresh = Rc::new(StyleBox { style });
+                let fresh = Rc::new(StyleBox { style: *style });
                 let dst = free_slot.unwrap_or(base);
                 cache.slots[dst] = Some(Rc::downgrade(&fresh));
                 cache.record_mru(&fresh);
                 fresh
             })
-            .unwrap_or_else(|_| Rc::new(StyleBox { style }));
+            .unwrap_or_else(|_| Rc::new(StyleBox { style: *style }));
         Self(Some(rc))
     }
 }
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<StyleRef>() == 8);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::el::{TextSpec, TextStr, text};
+    use crate::tok::type_::BODY;
+
+    #[test]
+    fn style_bits_eq_ref_parity_across_signed_zero_nan_and_fields() {
+        let base = BODY;
+        let variants = [
+            base,
+            TextStyle { size: 0.0, ..base },
+            TextStyle { size: -0.0, ..base },
+            TextStyle { weight: 0.0, ..base },
+            TextStyle { weight: -0.0, ..base },
+            TextStyle { line_height: -0.0, ..base },
+            TextStyle { tracking: -0.0, ..base },
+            TextStyle { optical_size: OpticalSize::Fixed(0.0), ..base },
+            TextStyle { optical_size: OpticalSize::Fixed(-0.0), ..base },
+            TextStyle { size: f32::NAN, ..base },
+            TextStyle { size: f32::from_bits(0x7fc0_0001), ..base },
+            TextStyle { size: f32::from_bits(0x7fc0_0002), ..base },
+            TextStyle { optical_size: OpticalSize::Fixed(f32::NAN), ..base },
+            TextStyle { size: 15.0, ..base },
+            TextStyle { weight: 600.0, ..base },
+            TextStyle { family: Family::Mono, ..base },
+            TextStyle { family: Family::SystemMono, ..base },
+            TextStyle { family: Family::Named("Inter"), ..base },
+            TextStyle { family: Family::Named("Mono"), ..base },
+            TextStyle { line_height: 20.0, ..base },
+            TextStyle { tracking: 0.25, ..base },
+            TextStyle { variations: "'wght' 500", ..base },
+            TextStyle { features: "'tnum' 1", ..base },
+            TextStyle { optical_size: OpticalSize::FontDefault, ..base },
+            TextStyle { optical_size: OpticalSize::Fixed(13.0), ..base },
+            TextStyle { italic: true, ..base },
+        ];
+        for a in &variants {
+            assert!(style_bits_eq_ref(a, a));
+            for b in &variants {
+                assert_eq!(style_bits_eq_ref(a, b), style_bits_eq(*a, *b));
+            }
+        }
+        assert!(!style_bits_eq_ref(
+            &TextStyle { tracking: 0.0, ..base },
+            &TextStyle { tracking: -0.0, ..base },
+        ));
+        assert!(!style_bits_eq_ref(
+            &TextStyle { size: f32::from_bits(0x7fc0_0001), ..base },
+            &TextStyle { size: f32::from_bits(0x7fc0_0002), ..base },
+        ));
+        assert!(style_bits_eq_ref(
+            &TextStyle { size: f32::NAN, ..base },
+            &TextStyle { size: f32::NAN, ..base },
+        ));
+    }
+
+    #[test]
+    fn el_font_and_set_style_preserve_body_and_sharing() {
+        let mut shared = text("hello");
+        assert!(shared.text.as_deref().unwrap().style_ref.is_none());
+        let held = shared.text.as_ref().unwrap().clone();
+        shared.set_font(BODY);
+        assert!(shared.text.as_deref().unwrap().style_ref.is_none());
+        assert!(std::ptr::eq(
+            shared.text.as_deref().unwrap() as *const TextSpec,
+            &*held as *const TextSpec,
+        ));
+        drop(held);
+
+        let custom = TextStyle::new(16.0, 600.0);
+        let styled = shared.font(custom);
+        assert!(!styled.text.as_deref().unwrap().style_ref.is_none());
+        assert!(style_bits_eq_ref(&styled.text.as_deref().unwrap().style, &custom));
+
+        let mut styled_shared = styled;
+        let held_custom = styled_shared.text.as_ref().unwrap().clone();
+        styled_shared.set_font(custom);
+        assert!(std::ptr::eq(
+            styled_shared.text.as_deref().unwrap() as *const TextSpec,
+            &*held_custom as *const TextSpec,
+        ));
+
+        let other = text("world").font(custom);
+        assert!(StyleRef::ptr_eq(
+            &styled_shared.text.as_deref().unwrap().style_ref,
+            &other.text.as_deref().unwrap().style_ref,
+        ));
+
+        let back = styled_shared.font(BODY);
+        assert!(back.text.as_deref().unwrap().style_ref.is_none());
+
+        let neg_body = TextStyle { tracking: -0.0, ..BODY };
+        let neg_el = text("z").font(neg_body);
+        assert!(!neg_el.text.as_deref().unwrap().style_ref.is_none());
+
+        let mut spec = TextSpec::new(TextStr::EMPTY);
+        spec.set_style(BODY);
+        assert!(spec.style_ref.is_none());
+        spec.set_style(custom);
+        assert!(!spec.style_ref.is_none());
+        spec.set_style(BODY);
+        assert!(spec.style_ref.is_none());
+    }
+}

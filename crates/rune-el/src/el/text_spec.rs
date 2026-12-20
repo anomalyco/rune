@@ -136,11 +136,21 @@ impl TextSpec {
         StyleRef::ptr_eq(&a.style_ref, &b.style_ref)
     }
 
+    /// Replaces this text's style assuming the caller already proved `style` differs from it.
+    #[inline]
+    pub(crate) fn set_style_changed(&mut self, style: &TextStyle) {
+        self.style_ref = if self.style_ref.is_none() {
+            StyleRef::intern_non_body(style)
+        } else {
+            StyleRef::from_style_ref(style)
+        };
+    }
+
     /// Replaces this text's style, sharing repeated or default (`BODY`) styles via `StyleRef`.
     #[inline]
     #[doc(hidden)] pub fn set_style(&mut self, style: TextStyle) {
-        if !style_ref::style_bits_eq(self.style, style) {
-            self.style_ref = StyleRef::from_style(style);
+        if !self.style_ref.matches_ref(&style) {
+            self.set_style_changed(&style);
         }
     }
 
@@ -585,12 +595,13 @@ impl TextSpec {
             && (self.by_line || (input && (!self.cold.line_widgets.is_empty() || !self.cold.line_layouts.is_empty())) || matches!(self.dir(), TextDir::Plaintext(_)) || content.contains('\n') || (!self.cold.code_block_style.layout().is_default() && self.cold.blocks.contains(&crate::edit::Block::Code)))
     }
 
-    /// Resets every field to match [`TextSpec::new`]`(TextStr::EMPTY)`, dropping owned string,
-    /// span, style, and cold payloads in place (strictly outside any TLS pool borrow).
+    /// Resets every field except `content` to match [`TextSpec::new`], leaving the caller in
+    /// charge of replacing `content` with [`TextStr::EMPTY`] first to avoid a duplicate write.
     #[inline]
-    #[doc(hidden)] pub fn reset_for_pool(&mut self) {
+    pub(crate) fn reset_for_pool_except_content(&mut self) {
+        debug_assert!(self.content.is_empty() && self.content.is_static());
         let Self {
-            content,
+            content: _,
             spans,
             style_ref,
             cold,
@@ -611,7 +622,6 @@ impl TextSpec {
             by_line,
             reveal_unit,
         } = self;
-        *content = TextStr::EMPTY;
         *spans = SharedSpans::EMPTY;
         *style_ref = StyleRef::NONE;
         *cold = Cold::NONE;
@@ -631,6 +641,14 @@ impl TextSpec {
         *exact_lines = true;
         *by_line = false;
         *reveal_unit = RevealUnit::Word;
+    }
+
+    /// Resets every field to match [`TextSpec::new`]`(TextStr::EMPTY)`, dropping owned string,
+    /// span, style, and cold payloads in place (strictly outside any TLS pool borrow).
+    #[inline]
+    #[doc(hidden)] pub fn reset_for_pool(&mut self) {
+        self.content = TextStr::EMPTY;
+        self.reset_for_pool_except_content();
     }
 }
 

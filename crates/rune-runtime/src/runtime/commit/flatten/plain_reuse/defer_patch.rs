@@ -190,9 +190,7 @@ pub(crate) fn commit_deferred_text_patches(undo: &mut Vec<DeferredTextUndo>) -> 
         if undo.is_empty() {
             return false;
         }
-        for u in undo.drain(..) {
-            crate::el::pool::recycle_text_spec_rc(u.prev_spec.into_rc());
-        }
+        crate::el::pool::recycle_text_spec_batch(undo.drain(..).map(|u| u.prev_spec.into_rc()));
         true
     }
 }
@@ -350,7 +348,69 @@ fn can_defer_text_patch(
     !memo_overlaps_deferred_cull(m)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+pub(super) fn short_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    let len = a.len();
+    if len != b.len() {
+        return false;
+    }
+    if len > 16 {
+        return a == b;
+    }
+    if len >= 8 {
+        return match (
+            a.first_chunk::<8>(),
+            b.first_chunk::<8>(),
+            a.last_chunk::<8>(),
+            b.last_chunk::<8>(),
+        ) {
+            (Some(a0), Some(b0), Some(a1), Some(b1)) => {
+                u64::from_ne_bytes(*a0) == u64::from_ne_bytes(*b0)
+                    && u64::from_ne_bytes(*a1) == u64::from_ne_bytes(*b1)
+            }
+            _ => false,
+        };
+    }
+    if len >= 4 {
+        return match (
+            a.first_chunk::<4>(),
+            b.first_chunk::<4>(),
+            a.last_chunk::<4>(),
+            b.last_chunk::<4>(),
+        ) {
+            (Some(a0), Some(b0), Some(a1), Some(b1)) => {
+                u32::from_ne_bytes(*a0) == u32::from_ne_bytes(*b0)
+                    && u32::from_ne_bytes(*a1) == u32::from_ne_bytes(*b1)
+            }
+            _ => false,
+        };
+    }
+    match len {
+        0 => true,
+        1 => a[0] == b[0],
+        2 => a[0] == b[0] && a[1] == b[1],
+        3 => a[0] == b[0] && a[1] == b[1] && a[2] == b[2],
+        _ => false,
+    }
+}
+
+#[inline(always)]
+pub(super) fn opt_bytes_eq(a: Option<&[u8]>, b: Option<&[u8]>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => short_bytes_eq(x, y),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ContentCheck {
+    Unchecked,
+    KnownEqual,
+    KnownDifferDefer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TextMatch {
     Equal,
     DeferPatch,
@@ -419,7 +479,7 @@ fn plain_text_style_eq(
     };
     expected_flags == old_t.flags
         && super::color_bits_eq(old_t.color, expected_color)
-        && (TextSpec::style_ptr_eq(new_t, old_t) || old_t.style_ref.matches(new_t.style))
+        && (TextSpec::style_ptr_eq(new_t, old_t) || old_t.style_ref.matches_ref(&new_t.style))
         && *max_lines == old_t.max_lines
         && reveal.to_bits() == old_t.reveal.to_bits()
         && *align == old_t.align
@@ -437,13 +497,23 @@ pub(super) fn match_plain_text(
     new_t: &TextSpec,
     old_t: &TextSpec,
     old_deferred: bool,
-    allow_defer_patch: bool,
+    content: ContentCheck,
     scale_bits: u32,
     foreground: Option<Color>,
 ) -> TextMatch {
-    let same_content = new_t.content_eq(old_t);
+    let same_content = match content {
+        ContentCheck::Unchecked => new_t.content_eq(old_t),
+        ContentCheck::KnownEqual => {
+            debug_assert!(new_t.content_eq(old_t));
+            true
+        }
+        ContentCheck::KnownDifferDefer => {
+            debug_assert!(!new_t.content_eq(old_t));
+            false
+        }
+    };
     if !same_content
-        && (!allow_defer_patch
+        && (content != ContentCheck::KnownDifferDefer
             || !old_deferred
             || new_t.truncate
             || new_t.truncate_fade

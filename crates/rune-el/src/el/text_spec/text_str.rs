@@ -384,6 +384,11 @@ impl PartialEq for TextStr {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Inline(a), Self::Inline(b)) => {
+                debug_assert!(a.buf[a.len()..].iter().all(|&x| x == 0));
+                debug_assert!(b.buf[b.len()..].iter().all(|&x| x == 0));
+                a.len == b.len && a.buf == b.buf
+            }
             (Self::Shared(a), Self::Shared(b)) if Rc::ptr_eq(a, b) => true,
             (Self::Static(a), Self::Static(b)) if std::ptr::eq(*a, *b) => true,
             _ => self.as_bytes() == other.as_bytes(),
@@ -601,4 +606,74 @@ impl IntoTextStr for char {
 impl IntoTextStr for fmt::Arguments<'_> {
     #[inline]
     fn into_text_str(self) -> TextStr { TextStr::from_args(self) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_zero_padded(s: &TextStr) {
+        if let TextStr::Inline(inline) = s {
+            assert!(
+                inline.buf[inline.len()..].iter().all(|&b| b == 0),
+                "InlineTextStr trailing bytes must be zero for len={}",
+                inline.len()
+            );
+        }
+    }
+
+    #[test]
+    fn inline_text_str_zero_padding_and_eq() {
+        const ALPHA: &str = "abcdefghijklmnopqrstuvwxyz012345";
+
+        let empty_inline = TextStr::Inline(InlineTextStr::from_short(""));
+        assert_zero_padded(&empty_inline);
+        assert_eq!(empty_inline, TextStr::EMPTY);
+        assert_eq!(empty_inline, TextStr::Inline(InlineTextStr::from_short("")));
+
+        for len in 1..=32usize {
+            let slice = &ALPHA[..len];
+            let from_ref = TextStr::from(slice);
+            let from_owned = TextStr::from(String::from(slice));
+            let from_fmt = TextStr::from_args(format_args!("{slice}"));
+            let mid = len / 2;
+            let from_split = TextStr::from_args(format_args!("{}{}", &slice[..mid], &slice[mid..]));
+            let cloned = from_ref.clone();
+            assert_eq!(from_ref.is_inline(), len <= INLINE_CAP);
+            assert_eq!(from_fmt.is_inline(), len <= INLINE_CAP);
+            assert_eq!(from_split.is_inline(), len <= INLINE_CAP);
+
+            for candidate in [&from_ref, &from_owned, &from_fmt, &from_split, &cloned] {
+                assert_zero_padded(candidate);
+                assert_eq!(*candidate, from_ref);
+                assert_eq!(*candidate, TextStr::from_static(slice));
+                assert_eq!(*candidate, TextStr::owned_from_str(slice));
+                assert_eq!(*candidate, TextStr::from_shared(Rc::from(slice)));
+            }
+
+            let shorter = TextStr::from(&ALPHA[..len - 1]);
+            assert_ne!(from_ref, shorter);
+
+            let mut bytes = slice.as_bytes().to_vec();
+            for pos in [0, len / 2, len - 1] {
+                bytes[pos] = if bytes[pos] == b'Z' { b'Y' } else { b'Z' };
+                let diff = TextStr::from(std::str::from_utf8(&bytes).unwrap());
+                assert_zero_padded(&diff);
+                assert_ne!(from_ref, diff);
+                bytes[pos] = slice.as_bytes()[pos];
+            }
+        }
+
+        for ch in ['a', 'é', '中', '🦀'] {
+            let s = TextStr::from(ch);
+            assert!(s.is_inline());
+            assert_zero_padded(&s);
+        }
+
+        let mut wiped = InlineTextStr::from_short(&ALPHA[..INLINE_CAP]);
+        wiped.wipe();
+        assert_eq!(wiped.len(), 0);
+        assert!(wiped.buf.iter().all(|&b| b == 0));
+        assert_eq!(TextStr::Inline(wiped), empty_inline);
+    }
 }

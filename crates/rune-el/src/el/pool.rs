@@ -21,9 +21,7 @@
 //! exceed live-tree headroom), and drained cleanly to `0 B` on idle `rest()` via
 //! `register_thread_rest_hook`.
 
-#[cfg(any(test, feature = "test-helpers"))]
-use std::cell::Cell;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 #[cfg(target_pointer_width = "64")]
@@ -33,7 +31,7 @@ use crate::el::{El, Handlers, TextSpec, TextStr};
 
 #[doc(hidden)] pub mod recycle;
 
-#[doc(hidden)] pub use recycle::recycle_children;
+#[doc(hidden)] pub use recycle::{recycle_children, recycle_text_spec_batch, recycle_text_spec_rc};
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use recycle::{
     max_retained_scratch_bytes, pool_park_borrows, reset_pool_park_borrows, scratch_heap_bytes,
@@ -90,6 +88,10 @@ const TRIM_KEEP_CHILDREN_PER_BUCKET: usize = 64;
 const TRIM_KEEP_TEXT_SPECS: usize = 64;
 const TRIM_KEEP_HANDLERS: usize = 64;
 const TRIM_KEEP_STR_BUFS_PER_LEN: usize = 16;
+const FULL_TEXT_SPECS: u8 = 1 << 0;
+const FULL_EXACT_STRS: u8 = 1 << 1;
+const _: () = assert!(TRIM_KEEP_TEXT_SPECS < MAX_TEXT_SPEC_POOL_LEN);
+const _: () = assert!(TRIM_KEEP_STR_BUFS_PER_LEN * MAX_EXACT_STR_BUF_LEN * (MAX_EXACT_STR_BUF_LEN + EXACT_STR_SLOT_BYTES) < MAX_EXACT_STR_POOL_BYTES);
 
 /// Headroom for [`trim_pool_to_live_hint`]: trim when retained bytes exceed
 /// `ADAPTIVE_TRIM_NODE_MULTIPLIER * live_nodes * size_of::<El>() + ADAPTIVE_TRIM_BASE_BYTES`.
@@ -309,9 +311,13 @@ impl ElPool {
     #[inline]
     fn park_text_spec_no_sync(&mut self, rc: Rc<TextSpec>) -> Option<Rc<TextSpec>> {
         if self.text_specs.len() >= MAX_TEXT_SPEC_POOL_LEN {
+            set_full_bit(FULL_TEXT_SPECS, true);
             return Some(rc);
         }
         self.text_specs.push(rc);
+        if self.text_specs.len() >= MAX_TEXT_SPEC_POOL_LEN {
+            set_full_bit(FULL_TEXT_SPECS, true);
+        }
         None
     }
 
@@ -391,6 +397,7 @@ impl ElPool {
         let buf = self.exact_str_bufs[len - 1].pop()?;
         self.exact_str_buf_bytes = self.exact_str_buf_bytes.saturating_sub(buf.capacity());
         self.exact_str_count = self.exact_str_count.saturating_sub(1);
+        set_full_bit(FULL_EXACT_STRS, false);
         self.sync_gauge();
         Some(buf)
     }
@@ -404,9 +411,12 @@ impl ElPool {
             .exact_str_buf_bytes
             .saturating_add(self.exact_str_count.saturating_mul(EXACT_STR_SLOT_BYTES));
         let entry_bytes = len.saturating_add(EXACT_STR_SLOT_BYTES);
-        if bucket.len() >= MAX_EXACT_STR_PER_LEN
-            || used.saturating_add(entry_bytes) > MAX_EXACT_STR_POOL_BYTES
-        {
+        if bucket.len() >= MAX_EXACT_STR_PER_LEN {
+            return Some(buf);
+        }
+        let next_used = used.saturating_add(entry_bytes);
+        if next_used > MAX_EXACT_STR_POOL_BYTES {
+            set_full_bit(FULL_EXACT_STRS, true);
             return Some(buf);
         }
         self.exact_str_buf_bytes = self.exact_str_buf_bytes.saturating_add(len);
@@ -422,12 +432,16 @@ impl ElPool {
                 EXACT_STR_SLOT_BYTES,
             );
         }
+        if next_used.saturating_add(1 + EXACT_STR_SLOT_BYTES) > MAX_EXACT_STR_POOL_BYTES {
+            set_full_bit(FULL_EXACT_STRS, true);
+        }
         None
     }
 }
 
 rune_core::tls::thread_local! {
     static EL_POOL: RefCell<ElPool> = const { RefCell::new(ElPool::new()) };
+    static EL_POOL_FULL_BITS: Cell<u8> = const { Cell::new(0) };
     #[cfg(any(test, feature = "test-helpers"))]
     static CHILDREN_POOL_HITS: Cell<u64> = const { Cell::new(0) };
     #[cfg(any(test, feature = "test-helpers"))]
@@ -448,6 +462,26 @@ rune_core::tls::thread_local! {
     static EXACT_STR_POOL_HITS: Cell<u64> = const { Cell::new(0) };
     #[cfg(any(test, feature = "test-helpers"))]
     static EXACT_STR_POOL_MISSES: Cell<u64> = const { Cell::new(0) };
+}
+
+#[inline(always)]
+fn full_bits() -> u8 {
+    EL_POOL_FULL_BITS
+        .try_with(Cell::get)
+        .unwrap_or(FULL_TEXT_SPECS | FULL_EXACT_STRS)
+}
+
+#[inline(always)]
+fn set_full_bit(mask: u8, full: bool) {
+    EL_POOL_FULL_BITS
+        .try_with(|c| {
+            let prev = c.get();
+            let next = if full { prev | mask } else { prev & !mask };
+            if next != prev {
+                c.set(next);
+            }
+        })
+        .ok();
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -552,8 +586,6 @@ fn children_cap_poolable(cap: usize) -> bool {
             || cap.saturating_mul(std::mem::size_of::<El>()) <= MAX_LARGE_CHILDREN_POOL_BYTES)
 }
 
-
-
 /// Allocates an exact-fit `Box<str>` copying `s`, reusing a parked exact-capacity `Vec<u8>`
 /// buffer from `EL_POOL` when `1 <= s.len() <= MAX_EXACT_STR_BUF_LEN`.
 #[doc(hidden)] pub fn alloc_exact_boxed_str(s: &str) -> Box<str> {
@@ -579,40 +611,6 @@ fn children_cap_poolable(cap: usize) -> bool {
     Box::from(s)
 }
 
-/// Strips a uniquely-owned, non-redacted, non-secure `Rc<TextSpec>` strictly outside any TLS
-/// borrow, returning the reset `Rc<TextSpec>` and any pool-eligible exact-length `TextStr` buffer.
-fn harvest_text_spec(mut rc: Rc<TextSpec>) -> (Option<Rc<TextSpec>>, Option<(usize, Vec<u8>)>) {
-    if Rc::strong_count(&rc) != 1
-        || Rc::weak_count(&rc) != 0
-        || rc.redacted
-        || rc
-            .cold
-            .get()
-            .is_some_and(|c| c.secure_revealed || c.secure_concealed)
-    {
-        return (None, None);
-    }
-    let Some(spec) = Rc::get_mut(&mut rc) else {
-        return (None, None);
-    };
-    let old_content = std::mem::replace(&mut spec.content, TextStr::EMPTY);
-    spec.reset_for_pool();
-    let str_buf = match old_content {
-        TextStr::Owned(b) if (1..=MAX_EXACT_STR_BUF_LEN).contains(&b.len()) => {
-            let len = b.len();
-            let mut buf = Vec::from(b.into_boxed_bytes());
-            if buf.capacity() == len {
-                buf.clear();
-                Some((len, buf))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-    (Some(rc), str_buf)
-}
-
 #[inline]
 fn pop_pooled_rc<T>(pop: impl FnOnce(&mut ElPool) -> Option<Rc<T>>) -> Option<Rc<T>> {
     EL_POOL
@@ -632,8 +630,11 @@ fn alloc_text_spec_with<T>(
     init: impl FnOnce(&mut TextSpec, T),
     fresh: impl FnOnce(T) -> TextSpec,
 ) -> SharedBox<TextSpec> {
-    if let Some(mut rc) = pop_pooled_rc(|p| p.text_specs.pop())
-        && let Some(spec) = Rc::get_mut(&mut rc)
+    if let Some(mut rc) = pop_pooled_rc(|p| {
+        let rc = p.text_specs.pop()?;
+        set_full_bit(FULL_TEXT_SPECS, false);
+        Some(rc)
+    }) && let Some(spec) = Rc::get_mut(&mut rc)
     {
         #[cfg(any(test, feature = "test-helpers"))]
         bump_stat(&TEXT_SPEC_POOL_HITS);
@@ -657,20 +658,6 @@ fn alloc_text_spec_with<T>(
 #[inline]
 #[doc(hidden)] pub fn alloc_text_spec_box(value: TextSpec) -> SharedBox<TextSpec> {
     alloc_text_spec_with(value, |spec, v| *spec = v, |v| v)
-}
-
-/// Recycles a uniquely-owned, non-redacted `Rc<TextSpec>` dropped by `El` or `NodeColdSlot` under
-/// a single `EL_POOL` borrow + `sync_gauge()`, clearing all payloads strictly outside the borrow.
-#[doc(hidden)] pub fn recycle_text_spec_rc(rc: Rc<TextSpec>) {
-    let (mut rc, mut str_buf) = harvest_text_spec(rc);
-    if rc.is_none() && str_buf.is_none() {
-        return;
-    }
-    let mut specs = [rc.take()];
-    let mut strs = [str_buf.take()];
-    let s_slice = if specs[0].is_some() { &mut specs[..1] } else { &mut specs[..0] };
-    let b_slice = if strs[0].is_some() { &mut strs[..1] } else { &mut strs[..0] };
-    recycle::park_leaf_batch(None, s_slice, b_slice);
 }
 
 /// Allocates an `Rc<Handlers>` initialized to [`Handlers::EMPTY`], reusing a pooled allocation
@@ -802,6 +789,7 @@ fn sync_pool_gauge() {
             }
             p.exact_str_buf_bytes = p.exact_str_buf_bytes.saturating_sub(released_str_bytes);
             p.exact_str_count = p.exact_str_count.saturating_sub(released_str_count);
+            set_full_bit(FULL_TEXT_SPECS | FULL_EXACT_STRS, false);
             p.sync_gauge();
             Some((
                 drop_children,
@@ -865,6 +853,7 @@ fn sync_pool_gauge() {
             p.exact_str_buf_bytes = 0;
             p.exact_str_count = 0;
             p.bucket_meta_bytes = 0;
+            set_full_bit(FULL_TEXT_SPECS | FULL_EXACT_STRS, false);
             p.sync_gauge();
             Some((
                 children,
