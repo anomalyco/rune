@@ -304,6 +304,81 @@ impl Scene {
         Some((presented, [ox64, oy64]))
     }
 
+    /// Unified `O(1)` top-down [`Presented`] lookup across active prefixes and resting subtrees
+    /// given the immediate parent's exact unquantized root-space `f64` origin
+    /// `[origin_x64, origin_y64]` and cascaded ancestor intent bits (`parent_anc_intent`).
+    ///
+    /// Returns `Some((presented, [origin_x64, origin_y64], child_anc_intent))` matching
+    /// [`Self::presented`] bit-for-bit. `child_anc_intent` seeds lookups for `id`'s direct resting
+    /// children (preserving `0.0 + fx` at resting roots and clearing `child_anc_intent` whenever
+    /// `!rn.ancestor_presented()`, matching `resting_world_pose_chain`). On any parent mismatch or
+    /// gap (portals, skipped parents, subtree roots, or ancestor-stack overflow), resolves `id`
+    /// once via `resting_world_pose_chain` / `presented_slot` and returns the fresh origin and
+    /// intent to re-seed the caller's stack.
+    ///
+    /// Callers passing `parent_id = Some(pid)` must supply the `(origin, child_anc_intent)`
+    /// returned by an earlier call to this method for `pid` on the same unmodified scene state.
+    #[inline]
+    #[doc(hidden)]
+    pub fn presented_with_parent_origin(
+        &self,
+        id: NodeId,
+        parent_id: Option<NodeId>,
+        parent_origin_f64: [f64; 2],
+        parent_anc_intent: u32,
+    ) -> Option<(Presented, [f64; 2], u32)> {
+        match self.slot_ref(id)? {
+            SlotRef::Active(a) => {
+                let presented = self.presented_slot(a)?;
+                let ar = &self.rests[a];
+                Some((
+                    presented,
+                    [ar.origin_x, ar.origin_y],
+                    self.nodes[a].last.cascaded_intent_bits(),
+                ))
+            }
+            SlotRef::Resting(r) => {
+                let rn = &self.resting.nodes[r];
+                if !self.resting.is_presented(rn) {
+                    return None;
+                }
+                let (parent, ox64, oy64, anc_intent) = match decode_slot(rn.parent) {
+                    None => (None, 0.0 + f64::from(rn.frame.x), 0.0 + f64::from(rn.frame.y), 0),
+                    Some(SlotRef::Active(ap)) => {
+                        let an = &self.nodes[ap];
+                        if !an.last.is_presented() {
+                            return None;
+                        }
+                        let ar = &self.rests[ap];
+                        (
+                            Some(an.id),
+                            ar.origin_x + f64::from(rn.frame.x),
+                            ar.origin_y + f64::from(rn.frame.y),
+                            an.last.cascaded_intent_bits(),
+                        )
+                    }
+                    Some(SlotRef::Resting(pr)) => {
+                        let pr_id = self.resting.nodes[pr].id;
+                        if parent_id == Some(pr_id) {
+                            (
+                                Some(pr_id),
+                                parent_origin_f64[0] + f64::from(rn.frame.x),
+                                parent_origin_f64[1] + f64::from(rn.frame.y),
+                                parent_anc_intent,
+                            )
+                        } else {
+                            let pose = self.resting_world_pose_chain(r as u32, pr as u32)?;
+                            (Some(pr_id), pose.origin_x64, pose.origin_y64, pose.anc_parent_intent)
+                        }
+                    }
+                };
+                let presented = self.build_presented_resting(rn, parent, ox64, oy64, anc_intent);
+                let child_intent = if rn.ancestor_presented() { anc_intent } else { 0 };
+                Some((presented, [ox64, oy64], child_intent))
+            }
+        }
+    }
+
     /// Strict `O(1)` top-down pose query for `PaintBank` stamps across both resting and stationary
     /// active nodes. Returns `(presented, exact_origin_f64, exact_size_f32)` only when `id`'s
     /// immediate scene parent matches `parent_id`, the node (and any active parent boundary) passes
@@ -409,8 +484,9 @@ impl Scene {
         let f = self.resting.nodes[r].display_frame();
         let shown = Rect::new(pose.origin_x64 as f32, pose.origin_y64 as f32, f.w, f.h);
         let rest_r = Rect::new(pose.rest_x64 as f32, pose.rest_y64 as f32, f.w, f.h);
-        let target = snap_rect(rest_r, self.presented_scale);
-        (target != snap_rect(shown, self.presented_scale)).then_some(target)
+        let snap = crate::snap::SnapScale::new(self.presented_scale);
+        let target = snap.snap_rect(rest_r);
+        (target != snap.snap_rect(shown)).then_some(target)
     }
 
     #[inline]

@@ -44,7 +44,8 @@ impl PaintBuildCoreExt for RuntimeCore {
                 return self.finish_spatial_pure_scroll_interaction(self.tree.hit_geom_gen != prev_hit);
             }
         }
-        let (snap_px, mut retry, mut retained_retried) = (|v: f32| grid(v, s) * s, false, false);
+        let snap_scale = rune_motion::snap::SnapScale::new(s);
+        let (snap_px, mut retry, mut retained_retried) = (|v: f32| snap_scale.grid(v) * s, false, false);
         loop {
         let finish::PaintFrameInit {
             video_clock, mut video_signature, n_nodes, sel_ranges, mark_ranges,
@@ -59,8 +60,7 @@ impl PaintBuildCoreExt for RuntimeCore {
         let cohort_ok = !is_snapshot && !is_cpu && blur_allowed;
         let mut has_static_scales = self.paint.static_scales.get().is_some_and(|scales| !scales.is_empty());
         let (mut skip_to, mut slide_outer) = (0, None::<(usize, [f32; 4], [f32; 4])>);
-        let mut origin_stack = [(0usize, NodeId(0), [0.0f64; 2]); 64];
-        let mut origin_len = 0usize;
+        let mut origin_stack = pose::PresentedOriginStack::new();
         for paint_index in 0..n_nodes {
             if paint_index < skip_to { continue; }
             let i = if tree_order { self.paint.layer_paint_order[paint_index] as usize } else { paint_index };
@@ -102,41 +102,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             } else {
                 i + 1 < n_nodes && self.tree.node(i + 1).parent() == Some(i)
             };
-            let presented_opt = match node_parent {
-                None => {
-                    origin_len = 0;
-                    match self.scene.presented_resting_with_parent_origin(node_id, [0.0, 0.0]) {
-                        Some((p, origin)) if p.parent.is_none() => {
-                            if next_is_child {
-                                origin_stack[0] = (i, node_id, origin);
-                                origin_len = 1;
-                            }
-                            Some(p)
-                        }
-                        _ => self.scene.presented(node_id),
-                    }
-                }
-                Some(pr) => {
-                    while origin_len > 0 && origin_stack[origin_len - 1].0 != pr {
-                        origin_len -= 1;
-                    }
-                    if origin_len > 0 {
-                        let (_, pr_id, pr_origin) = origin_stack[origin_len - 1];
-                        match self.scene.presented_resting_with_parent_origin(node_id, pr_origin) {
-                            Some((p, origin)) if p.parent == Some(pr_id) => {
-                                if next_is_child && origin_len < origin_stack.len() {
-                                    origin_stack[origin_len] = (i, node_id, origin);
-                                    origin_len += 1;
-                                }
-                                Some(p)
-                            }
-                            _ => self.scene.presented(node_id),
-                        }
-                    } else {
-                        self.scene.presented(node_id)
-                    }
-                }
-            };
+            let presented_opt = origin_stack.get(&self.scene, i, node_id, node_parent, next_is_child);
             let Some(mut p) = presented_opt else { continue };
             if !blur_allowed { p.blur = 0.0; }
             let masked_pose = has_snapshot.then(|| self.paint.fast.get().and_then(|fast| fast.snapshot.as_deref()).and_then(|rec| rec.masked_pose(i))).flatten();
@@ -444,7 +410,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             // translating/scaling box can alternate between neighbouring widths at rest.
             if !snap_disabled {
                 for (axis, target) in { let (nw, nh) = self.tree.geom(&self.commit.layout).size(n); [nw * size_frac[0].unwrap_or(1.0), nh * size_frac[1].unwrap_or(1.0)] }.into_iter().enumerate() {
-                    let target = grid(target, s);
+                    let target = snap_scale.grid(target);
                     if ((rect_pt[axis + 2] - rect_pt[axis]) - target).abs() * s < 1.0 / 32.0 {
                         rect_pt[axis + 2] = rect_pt[axis] + target;
                     }

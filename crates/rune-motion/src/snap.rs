@@ -5,35 +5,158 @@
 
 use crate::value::Rect;
 
+/// Precomputed 1/64 device-pixel snapping factor for a single `scale`.
+///
+/// Hoists finiteness/sign checks and stores the exact IEEE-754 normal reciprocal `1.0 / (64 * scale)`
+/// whenever both `scale` and `q = 64 * scale` are exact normal powers of two whose reciprocal is
+/// also normal (`0.5`, `1.0`, `2.0`, `4.0`, ... up to `2^120`). For those scales, multiplying by
+/// `inv_q_pow2` is IEEE-754 bit-identical to dividing by `q` (zero `fdiv`); all other scales
+/// (e.g. `1.0520834`, `1.25`, `1.5`, subnormals, and `2^121` where `1 / q` is subnormal) keep exact
+/// `/ q`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[doc(hidden)]
+pub struct SnapScale {
+    scale: f32,
+    /// `64.0 * scale`, or `0.0` when `scale` is non-finite, `<= 0.0`, or overflows `64.0 * scale`.
+    q: f32,
+    /// Exact normal `1.0 / q` for exact power-of-two `scale`/`q`, or `0.0` to use exact `/ q`.
+    inv_q_pow2: f32,
+}
+
+impl SnapScale {
+    /// Precomputes snapping parameters for `scale` without executing any floating-point division.
+    #[inline]
+    pub const fn new(scale: f32) -> Self {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Self { scale, q: 0.0, inv_q_pow2: 0.0 };
+        }
+        let q = 64.0 * scale;
+        if !q.is_finite() {
+            return Self { scale, q: 0.0, inv_q_pow2: 0.0 };
+        }
+        let s_bits = scale.to_bits();
+        let q_bits = q.to_bits();
+        let q_exp = q_bits >> 23;
+        // Positive `scale`/`q` with zero mantissa and biased `q_exp in 1..=253` guarantees both
+        // `q = 2^(q_exp - 127)` and `1.0 / q = 2^(127 - q_exp)` are strictly normal powers of two.
+        let inv_q_pow2 = if (s_bits & 0x007f_ffff) == 0
+            && (q_bits & 0x007f_ffff) == 0
+            && q_exp >= 1
+            && q_exp <= 253
+        {
+            f32::from_bits(0x7f00_0000 - q_bits)
+        } else {
+            0.0
+        };
+        Self { scale, q, inv_q_pow2 }
+    }
+
+    /// Returns the original `scale` passed to [`Self::new`].
+    #[inline]
+    pub const fn scale(self) -> f32 {
+        self.scale
+    }
+
+    /// Whether this scale uses exact power-of-two reciprocal multiplication instead of `/ q`.
+    #[inline]
+    pub const fn is_pow2(self) -> bool {
+        self.inv_q_pow2 != 0.0
+    }
+
+    #[inline]
+    fn grid_pow2(v: f32, q: f32, inv_q: f32) -> f32 {
+        if !v.is_finite() {
+            return 0.0;
+        }
+        let scaled = v * q;
+        if !scaled.is_finite() {
+            return v;
+        }
+        let snapped = scaled.round() * inv_q;
+        if snapped.is_finite() { snapped } else { v }
+    }
+
+    #[inline]
+    fn grid_div(v: f32, q: f32) -> f32 {
+        if !v.is_finite() {
+            return 0.0;
+        }
+        let scaled = v * q;
+        if !scaled.is_finite() {
+            return v;
+        }
+        let snapped = scaled.round() / q;
+        if snapped.is_finite() { snapped } else { v }
+    }
+
+    /// Rounds `v` points to the 1/64 device-pixel grid (bit-identical to [`grid`]).
+    #[inline]
+    pub fn grid(self, v: f32) -> f32 {
+        if self.inv_q_pow2 != 0.0 {
+            Self::grid_pow2(v, self.q, self.inv_q_pow2)
+        } else if self.q != 0.0 {
+            Self::grid_div(v, self.q)
+        } else if v.is_finite() {
+            v
+        } else {
+            0.0
+        }
+    }
+
+    /// Snaps edges `[left, top, right, bottom]` and derives the rectangle (bit-identical to
+    /// [`snap_edges`]).
+    #[inline]
+    pub fn snap_edges(self, e: [f32; 4]) -> Rect {
+        if self.inv_q_pow2 != 0.0 {
+            let (q, inv) = (self.q, self.inv_q_pow2);
+            Rect::from_edges(
+                Self::grid_pow2(e[0], q, inv),
+                Self::grid_pow2(e[1], q, inv),
+                Self::grid_pow2(e[2], q, inv),
+                Self::grid_pow2(e[3], q, inv),
+            )
+        } else if self.q != 0.0 {
+            let q = self.q;
+            Rect::from_edges(
+                Self::grid_div(e[0], q),
+                Self::grid_div(e[1], q),
+                Self::grid_div(e[2], q),
+                Self::grid_div(e[3], q),
+            )
+        } else {
+            Rect::from_edges(
+                if e[0].is_finite() { e[0] } else { 0.0 },
+                if e[1].is_finite() { e[1] } else { 0.0 },
+                if e[2].is_finite() { e[2] } else { 0.0 },
+                if e[3].is_finite() { e[3] } else { 0.0 },
+            )
+        }
+    }
+
+    /// Snaps a rectangle's four edges to the 1/64 px grid and derives its size from them.
+    #[inline]
+    pub fn snap_rect(self, r: Rect) -> Rect {
+        self.snap_edges(r.edges())
+    }
+}
+
 /// Rounds `v` points to the 1/64 device-pixel grid at `scale` device pixels per point.
 /// Non-finite `v` returns `0.0`; invalid `scale` or overflow returns `v` unchanged.
 #[inline]
 pub fn grid(v: f32, scale: f32) -> f32 {
-    if !v.is_finite() {
-        return 0.0;
-    }
-    if !scale.is_finite() || scale <= 0.0 {
-        return v;
-    }
-    let q = 64.0 * scale;
-    let scaled = v * q;
-    if !q.is_finite() || !scaled.is_finite() {
-        return v;
-    }
-    let snapped = scaled.round() / q;
-    if snapped.is_finite() { snapped } else { v }
+    SnapScale::new(scale).grid(v)
 }
 
 /// Snaps a rectangle's four edges to the 1/64 px grid and derives its size from them.
 #[inline]
 pub fn snap_rect(r: Rect, scale: f32) -> Rect {
-    snap_edges(r.edges(), scale)
+    SnapScale::new(scale).snap_rect(r)
 }
 
 /// Snaps edges given directly (left, top, right, bottom).
 #[inline]
 pub fn snap_edges(e: [f32; 4], scale: f32) -> Rect {
-    Rect::from_edges(grid(e[0], scale), grid(e[1], scale), grid(e[2], scale), grid(e[3], scale))
+    SnapScale::new(scale).snap_edges(e)
 }
 
 #[cfg(test)]
@@ -55,5 +178,101 @@ mod tests {
             separate.insert((y + h).to_bits());
         }
         assert!(separate.len() > 1, "the naive way should wobble, proving the test bites");
+    }
+
+    #[test]
+    fn snap_scale_matches_reference_bit_for_bit() {
+        fn ref_grid(v: f32, scale: f32) -> f32 {
+            if !v.is_finite() {
+                return 0.0;
+            }
+            if !scale.is_finite() || scale <= 0.0 {
+                return v;
+            }
+            let q = 64.0 * scale;
+            let scaled = v * q;
+            if !q.is_finite() || !scaled.is_finite() {
+                return v;
+            }
+            let snapped = scaled.round() / q;
+            if snapped.is_finite() { snapped } else { v }
+        }
+
+        for s in [0.5_f32, 1.0, 2.0, 4.0, f32::from_bits(1 << 23), f32::from_bits(247 << 23)] {
+            assert!(SnapScale::new(s).is_pow2(), "expected pow2 fast path for scale={s}");
+        }
+        for s in [
+            1.052_083_4_f32,
+            1.25,
+            1.5,
+            0.0,
+            -0.0,
+            -1.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(0x0008_0000),
+            f32::from_bits(248 << 23),
+            f32::from_bits(249 << 23),
+        ] {
+            assert!(!SnapScale::new(s).is_pow2(), "expected exact division path for scale={s:?}");
+        }
+
+        let vals = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            -0.0,
+            -1e-20,
+            1e-20,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            0.5 / 64.0,
+            -0.5 / 64.0,
+            0.3,
+            -0.3,
+            12.34,
+            200.3,
+            1024.0 + 1.0 / 128.0,
+            1e7,
+            1e38,
+            f32::MAX,
+            f32::MIN,
+        ];
+        let mut scales = vec![
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            -0.0,
+            -1.0,
+            f32::from_bits(1),
+            f32::from_bits(0x0008_0000),
+            2.3e-41,
+            1.052_083_4,
+            1.25,
+            1.5,
+            f32::MAX,
+        ];
+        scales.extend((1u32..=254).map(|e| f32::from_bits(e << 23)));
+        for s in scales {
+            let snap = SnapScale::new(s);
+            for v in vals {
+                assert_eq!(snap.grid(v).to_bits(), ref_grid(v, s).to_bits(), "scale={s:?} v={v:?}");
+            }
+            let r = snap.snap_edges([0.3, -0.0, 200.3, f32::NAN]);
+            let e = Rect::from_edges(
+                ref_grid(0.3, s),
+                ref_grid(-0.0, s),
+                ref_grid(200.3, s),
+                ref_grid(f32::NAN, s),
+            );
+            assert_eq!(
+                r.edges().map(f32::to_bits),
+                e.edges().map(f32::to_bits),
+                "edges scale={s:?}"
+            );
+        }
     }
 }

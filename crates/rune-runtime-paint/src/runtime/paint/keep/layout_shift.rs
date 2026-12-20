@@ -298,7 +298,7 @@ fn plan_layout_shift(
     let (s, pow2) = (rt.env.scale, shift::is_pow2_scale(rt.env.scale));
     if !s.is_finite() || s <= 0.0 { return None; }
     let in_contained = sr.contain != 0 || pcold.snap_contain != [0.0; 2] || pcold.snap_steady != [0.0; 2] || old_ent.snap_contain != [0.0; 2] || old_ent.snap_steady != [0.0; 2];
-    let p0 = rt.scene.presented(rt.tree.node(i).id)?;
+    let (p0, orig0, intent0) = rt.scene.presented_with_parent_origin(rt.tree.node(i).id, None, [0.0; 2], 0)?;
     let (rect_pt0, sr0) = offscreen_node_rect_px(&p0, rt.tree.node(i), rt.geom(), pinh.dx, pinh.dy, rt.paint.row_h_at(i), s);
     let (cur_drawn0, old_drawn0) = ([sr0[0] / s, sr0[1] / s, (sr0[2] - sr0[0]) / s, (sr0[3] - sr0[1]) / s], k.drawn[o]);
     let (ddx, ddy, ddx_px, ddy_px, slack_text) = if len == 1 && !in_contained
@@ -346,6 +346,8 @@ fn plan_layout_shift(
     let (eff_shift_x, mut depth, mut common_shift_x, mut any_gliding, mut any_ulp, mut recompute_drawn, mut self_contain_end, mut root_is_self_contain) = ((rigid_x + 0.5).floor(), 0usize, None::<f32>, false, false, false, 0usize, false);
     let (mut common_outline_rebase, mut root_scroll_y) = (None::<(f32, f32, f32)>, None::<[f32; 2]>);
     let mut stack = [(0usize, None::<pixel_snap::Parent>, false, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32); MAX_STACK_DEPTH];
+    let mut origins = pose::PresentedOriginStack::new();
+    if len > 1 { origins.seed(i, rt.tree.node(i).id, orig0, intent0); }
     for d in 0..len {
         let (j, old_j, n) = (i + d, o + d, rt.tree.node(i + d));
         if rt.paint.spatial.prev_sid_of(old_j) != rt.paint.spatial.cur_sid() || store.is_node_animating(n.id) || store.get(n.id, prop::OFFSET).is_some()
@@ -370,7 +372,7 @@ fn plan_layout_shift(
             let t = stack[depth - 1];
             (t.1, t.2, t.3, t.4, t.5, t.6, t.7)
         };
-        let p = if d == 0 { p0 } else { rt.scene.presented(n.id)? };
+        let p = if d == 0 { p0 } else { origins.get(&rt.scene, j, n.id, n.parent(), j + 1 < end && rt.tree.node(j + 1).parent() == Some(j))? };
         let row_h = rt.paint.row_h_at(j);
         if (row_h >= 0.0 && (row_h.to_bits() != p.rect.h.to_bits() || rt.paint.row_mask_at(j) >= 0.0 || (ddy != 0.0 && rt.paint.row_after_phase_pt_at(j) != 0.0)))
             || p.phase != rune_motion::Phase::Present || p.blur != 0.0 || p.transform.rotate != 0.0 || p.transform.scale.x != 1.0 || (ddy != 0.0 && p.transform.scale.y != 1.0) || !p.mask.is_none()

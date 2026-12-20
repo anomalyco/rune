@@ -28,7 +28,6 @@ use rune_runtime::runtime::paint::spatial::{
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 use rune_runtime::runtime::paint::state::pixel_snap as snap;
 
-#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 use super::super::pose;
 use super::live_leaf;
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
@@ -342,6 +341,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
         if let Some(&idx) = node_index.get(id) && idx < n { scan_flags[idx] |= FROM_SCENE; }
     }
     let (wf, sf) = (f64::from(WOBBLE_PX), f64::from(s));
+    let mut origins = pose::PresentedOriginStack::new();
     for rs in prev_scopes.iter() {
         let (first, end) = (rs.node_idx.saturating_add(1), rs.subtree_end);
         let want = end.saturating_sub(first);
@@ -352,7 +352,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
             || !promoted.iter().any(|p| p.id == rs.node_id && p.ttl > 0)
             || spilled_nodes.iter().any(|sp| sp.id == rs.node_id && sp.ttl > 0)
         { continue; }
-        let Some(op) = rt.scene.presented(rs.node_id) else { continue; };
+        let Some(op) = origins.get(&rt.scene, rs.node_idx, rs.node_id, None, true) else { continue; };
         let (onw, onh) = geom.size(&nodes[rs.node_idx]);
         if !(((onw - rs.base_layout_sz_pt[0]) * s).abs() < 1e-3 && ((onh - rs.base_layout_sz_pt[1]) * s).abs() < 1e-3
             && ((op.rect.w - rs.base_rect[2]) * s).abs() <= WOBBLE_PX && ((op.rect.h - rs.base_rect[3]) * s).abs() <= WOBBLE_PX)
@@ -368,7 +368,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
                 || !prev_seen.get(c).copied().unwrap_or(false) || prev_node_sid.get(c).copied().unwrap_or(0) == 0
                 || store.is_node_animating(cn.id) || rt.scene.rest(cn.id).is_some()
             { continue; }
-            let Some(cp) = rt.scene.presented(cn.id) else { continue; };
+            let Some(cp) = origins.get(&rt.scene, c, cn.id, cn.parent(), c + 1 < end && nodes[c + 1].parent() == Some(c)) else { continue; };
             let (cnw, cnh) = geom.size(cn);
             let geom_ok = ((cnw - ch.base_layout_sz_pt[0]) * s).abs() < 1e-3 && ((cnh - ch.base_layout_sz_pt[1]) * s).abs() < 1e-3
                 && ((cp.rect.w - ch.base_rect[2]) * s).abs() <= WOBBLE_PX && ((cp.rect.h - ch.base_rect[3]) * s).abs() <= WOBBLE_PX
@@ -399,6 +399,7 @@ pub(super) fn snapshot_rigid_scopes(rt: &mut RuntimeCore, s: f32) {
     let (valid_scale, seen, inh_scratch, sp) = (s.is_finite() && s > 0.0, &rt.paint.seen, &rt.paint.inh_scratch, &mut rt.paint.spatial);
     let cur_node_sid = &sp.cur_node_sid;
     let SpatialRigidState { scopes, prev_scopes, children, prev_children, .. } = &mut sp.rigid;
+    let mut origins = pose::PresentedOriginStack::new();
     for k in 0..scope_len {
         let rs = scopes[k];
         let (start, first, end) = (children.len() as u32, rs.node_idx.saturating_add(1), rs.subtree_end.min(n_nodes));
@@ -412,6 +413,8 @@ pub(super) fn snapshot_rigid_scopes(rt: &mut RuntimeCore, s: f32) {
             .filter(|pr| pr.node_id == rs.node_id && pr.node_idx == rs.node_idx && pr.subtree_end == rs.subtree_end && pr.children_len as usize == want)
             .and_then(|pr| prev_children.get(pr.children_start as usize..pr.children_start as usize + want));
         let d = rs.delta_pt;
+        origins.clear();
+        let mut seeded = false;
         for rel in 0..want {
             let c = first + rel;
             let cn = &nodes[c];
@@ -421,7 +424,13 @@ pub(super) fn snapshot_rigid_scopes(rt: &mut RuntimeCore, s: f32) {
                 continue;
             }
             let was_seen = seen.get(c).copied().unwrap_or(false) && cur_node_sid.get(c).copied().unwrap_or(0) != 0;
-            let Some(cp) = (was_seen && !cn.hidden() && !cn.vis_flags.no_pixel_snap()).then(|| rt.scene.presented(cn.id)).flatten() else {
+            let Some(cp) = (was_seen && !cn.hidden() && !cn.vis_flags.no_pixel_snap()).then(|| {
+                if !seeded && nodes.get(rs.node_idx).is_some_and(|rn| rn.id == rs.node_id) {
+                    seeded = true;
+                    origins.warm(&rt.scene, rs.node_idx, rs.node_id, None);
+                }
+                origins.get(&rt.scene, c, cn.id, cn.parent(), c + 1 < end && nodes[c + 1].parent() == Some(c))
+            }).flatten() else {
                 children.push(SpatialRigidChild::INVALID);
                 continue;
             };

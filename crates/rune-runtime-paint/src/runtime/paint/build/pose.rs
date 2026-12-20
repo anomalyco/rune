@@ -22,6 +22,87 @@ use super::*;
     moving
 }
 
+/// Fixed-capacity, zero-allocation ancestor pose stack for `O(1)` top-down
+/// [`Scene::presented_with_parent_origin`] walks across active prefixes and resting subtrees.
+#[derive(Clone, Copy)]
+#[doc(hidden)]
+pub struct PresentedOriginStack {
+    entries: [(usize, NodeId, [f64; 2], u32); 64],
+    len: usize,
+}
+
+impl Default for PresentedOriginStack {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PresentedOriginStack {
+    /// Creates an empty ancestor pose stack.
+    #[inline]
+    pub const fn new() -> Self {
+        Self { entries: [(0, NodeId(0), [0.0; 2], 0); 64], len: 0 }
+    }
+
+    /// Drops all cached ancestor entries before starting a fresh walk or pass.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// Replaces the stack with a single pre-resolved root entry.
+    #[inline]
+    pub fn seed(&mut self, i: usize, node_id: NodeId, origin: [f64; 2], child_intent: u32) {
+        self.entries[0] = (i, node_id, origin, child_intent);
+        self.len = 1;
+    }
+
+    /// Resolves `node_id` (at tree index `i` with UI parent `node_parent`) using the closest
+    /// matching ancestor on the stack, pushing `(i, node_id, origin, child_intent)` when
+    /// `push_for_children` is true and capacity remains.
+    #[inline]
+    pub fn get(
+        &mut self,
+        scene: &Scene,
+        i: usize,
+        node_id: NodeId,
+        node_parent: Option<usize>,
+        push_for_children: bool,
+    ) -> Option<rune_motion::Presented> {
+        let (parent_id, parent_origin, parent_intent) = match node_parent {
+            None => {
+                self.len = 0;
+                (None, [0.0; 2], 0)
+            }
+            Some(pr) => {
+                while self.len > 0 && self.entries[self.len - 1].0 != pr {
+                    self.len -= 1;
+                }
+                if self.len > 0 {
+                    let (_, pr_id, pr_origin, pr_intent) = self.entries[self.len - 1];
+                    (Some(pr_id), pr_origin, pr_intent)
+                } else {
+                    (None, [0.0; 2], 0)
+                }
+            }
+        };
+        let (p, origin, child_intent) =
+            scene.presented_with_parent_origin(node_id, parent_id, parent_origin, parent_intent)?;
+        if push_for_children && self.len < self.entries.len() {
+            self.entries[self.len] = (i, node_id, origin, child_intent);
+            self.len += 1;
+        }
+        Some(p)
+    }
+
+    /// Resolves and pushes `node_id` for subsequent child lookups without returning [`rune_motion::Presented`].
+    #[inline]
+    pub fn warm(&mut self, scene: &Scene, i: usize, node_id: NodeId, node_parent: Option<usize>) {
+        let _p = self.get(scene, i, node_id, node_parent, true);
+    }
+}
+
 #[doc(hidden)] pub use super::cold::{rebase_screen_box, update_sticky_frame};
 #[doc(hidden)] pub use crate::runtime::motion::tracks::{
     FlightDest, ancestor_scene_offset, apply_size_frac, flight_rest_delta, interaction_scale,

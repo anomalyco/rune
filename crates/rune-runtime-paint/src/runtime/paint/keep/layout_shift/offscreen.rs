@@ -286,6 +286,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             vis_clip[3].min(active_vp[3]),
         ];
         let (has_active, mut cached) = (store.active_len() > 0, [[[0.0f32; 4]; 2]; 16]);
+        let mut origins = pose::PresentedOriginStack::new();
         for d in 0..len {
             let (j, n) = (i + d, &nodes[i + d]);
             let row_h = self.paint.row_h_at(j);
@@ -325,7 +326,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             {
                 return None;
             }
-            let p = self.scene.presented(n.id)?;
+            let p = origins.get(&self.scene, j, n.id, n.parent(), j + 1 < end && nodes[j + 1].parent() == Some(j))?;
             if (row_h >= 0.0 && row_h.to_bits() != p.rect.h.to_bits())
                 || p.opacity != 1.0
                 || p.blur != 0.0
@@ -382,14 +383,17 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         );
         self.paint.keep.or_insert().open.pop();
         self.paint.keep.or_insert().open_starts.pop();
+        if len > cached.len() { origins.clear(); }
         for d in 0..len {
             let (j, n) = (i + d, self.tree.node(i + d));
+            let push = j + 1 < end && self.tree.node(j + 1).parent() == Some(j);
             let (rect_pt, sr) = if d < cached.len() {
+                if len > cached.len() && push { origins.warm(&self.scene, j, n.id, n.parent()); }
                 (cached[d][0], cached[d][1])
             } else {
                 let row_h = self.paint.row_h_at(j);
                 offscreen_node_rect_px(
-                    &self.scene.presented(n.id).unwrap(),
+                    &origins.get(&self.scene, j, n.id, n.parent(), push).unwrap(),
                     n,
                     self.tree.geom(&self.commit.layout),
                     pinh.dx,
