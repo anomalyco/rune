@@ -69,7 +69,7 @@ pub fn pack_dir(
     let file =
         File::create(archive_path).map_err(|e| Error::write("could not create archive file", e))?;
     let mut writer = BufWriter::with_capacity(PACK_IO_BUF_BYTES, file);
-    let stats = pack_dir_to_writer(src_dir, &mut writer, opts)?;
+    let stats = pack_dir_to_writer_inner(src_dir, &mut writer, opts)?;
     writer
         .flush()
         .map_err(|e| Error::write("could not flush archive file", e))?;
@@ -79,7 +79,16 @@ pub fn pack_dir(
 /// Deterministically packs `src_dir` into any [`Write`] sink as a `.tar.zst` stream.
 pub fn pack_dir_to_writer<W: Write>(
     src_dir: &Path,
-    writer: W,
+    mut writer: W,
+    opts: &PackOptions<'_>,
+) -> Result<PackStats, Error> {
+    pack_dir_to_writer_inner(src_dir, &mut writer, opts)
+}
+
+#[inline(never)]
+fn pack_dir_to_writer_inner(
+    src_dir: &Path,
+    writer: &mut dyn Write,
     opts: &PackOptions<'_>,
 ) -> Result<PackStats, Error> {
     let meta = fs::symlink_metadata(src_dir)
@@ -136,7 +145,7 @@ pub fn pack_dir_to_writer<W: Write>(
     encoder
         .write_all(&eof)
         .map_err(|e| Error::write("could not write tar EOF blocks", e))?;
-    let mut inner = encoder
+    let inner = encoder
         .finish()
         .map_err(|e| Error::write("could not finish zstd stream", e))?;
     inner
@@ -145,12 +154,12 @@ pub fn pack_dir_to_writer<W: Write>(
     Ok(stats)
 }
 
-fn walk_and_pack<W: Write>(
+fn walk_and_pack(
     dir: &Path,
     prefix: &str,
     opts: &PackOptions<'_>,
     symlinks: &mut SymlinkTracker,
-    out: &mut W,
+    out: &mut dyn Write,
     io_buf: &mut [u8],
     stats: &mut PackStats,
 ) -> Result<(), Error> {
@@ -235,10 +244,10 @@ fn normalized_file_mode(_meta: &fs::Metadata) -> u32 {
     0o644
 }
 
-fn stream_file<W: Write>(
+fn stream_file(
     path: &Path,
     expected_size: u64,
-    out: &mut W,
+    out: &mut dyn Write,
     buf: &mut [u8],
 ) -> Result<(), Error> {
     let mut file = File::open(path)
@@ -271,7 +280,7 @@ fn stream_file<W: Write>(
     Ok(())
 }
 
-fn write_padding<W: Write>(out: &mut W, size: u64) -> Result<(), Error> {
+fn write_padding(out: &mut dyn Write, size: u64) -> Result<(), Error> {
     let pad = ((512 - size % 512) % 512) as usize;
     if pad > 0 {
         let zeros = [0u8; 512];
@@ -312,8 +321,8 @@ fn format_pax_record(key: &str, val: &str) -> String {
     }
 }
 
-fn write_entry_header<W: Write>(
-    out: &mut W,
+fn write_entry_header(
+    out: &mut dyn Write,
     path: &str,
     linkpath: &str,
     mode: u32,

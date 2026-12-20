@@ -233,7 +233,16 @@ impl UpdateEngine {
         switch: ChannelSwitch,
         replacement: Option<&Arc<dyn Feed>>,
     ) -> Result<Arc<dyn Feed>, UpdateError> {
-        let next_channel = channel.as_ref();
+        self.resolve_feed_channel_inner(channel.as_ref(), switch, replacement)
+    }
+
+    #[inline(never)]
+    fn resolve_feed_channel_inner(
+        &self,
+        next_channel: &str,
+        switch: ChannelSwitch,
+        replacement: Option<&Arc<dyn Feed>>,
+    ) -> Result<Arc<dyn Feed>, UpdateError> {
         if !crate::feed::is_valid_channel_segment(next_channel) {
             return Err(UpdateError::format(format!(
                 "invalid feed channel: {next_channel:?}"
@@ -269,7 +278,16 @@ impl UpdateEngine {
         switch: ChannelSwitch,
         replacement: Option<Arc<dyn Feed>>,
     ) -> Result<(), UpdateError> {
-        let next_channel = channel.as_ref();
+        self.set_feed_channel_inner(channel.as_ref(), switch, replacement)
+    }
+
+    #[inline(never)]
+    fn set_feed_channel_inner(
+        &self,
+        next_channel: &str,
+        switch: ChannelSwitch,
+        replacement: Option<Arc<dyn Feed>>,
+    ) -> Result<(), UpdateError> {
         if !crate::feed::is_valid_channel_segment(next_channel) {
             return Err(UpdateError::format(format!(
                 "invalid feed channel: {next_channel:?}"
@@ -559,70 +577,40 @@ impl UpdateEngine {
         filename: &str,
         mut on_phase: impl FnMut(StagePhase),
     ) -> Result<PathBuf, UpdateError> {
-        let cancel_gen = self.cancellation_generation();
-        self.check_cancelled(cancel_gen)?;
-        std::fs::create_dir_all(dest_dir)
-            .map_err(|e| UpdateError::io(format!("creating download dir: {e}")))?;
-        let dest = dest_dir.join(filename);
-        let resp = self
-            .transport
-            .get(&self.download_request(&payload.url))
-            .map_err(UpdateError::from)?;
-        self.check_cancelled(cancel_gen)?;
-        if resp.status != 200 {
-            return Err(UpdateError::io(format!(
-                "payload download failed with HTTP status {}",
-                resp.status
-            )));
-        }
-
-        let mut file = File::create(&dest).map_err(|e| {
-            UpdateError::io(format!("creating download file {}: {e}", dest.display()))
-        })?;
-        let mut guard = TempFileGuard::new(dest);
-
-        let reader = self.wrap_cancellable(resp.body, cancel_gen);
-        let copy_res = copy_verified_with_digest(
-            reader,
-            &mut file,
-            payload.size,
-            payload.checksum,
-            self.digest.as_ref(),
-            |downloaded, total| {
-                on_phase(StagePhase::Downloading {
-                    downloaded,
-                    total: Some(total),
-                });
-            },
-        );
-        self.check_cancelled(cancel_gen)?;
-        copy_res?;
-        file.sync_data()
-            .map_err(|e| UpdateError::io(format!("syncing verified download: {e}")))?;
-        drop(file);
-        self.check_cancelled(cancel_gen)?;
-        on_phase(StagePhase::Verifying);
-        Ok(guard.disarm())
+        self.download_verified_payload_inner(payload, dest_dir, filename, &mut on_phase)
     }
 
-    /// Exclusively creates a unique temporary file (`create_new(true)`, `0o600` on Unix) inside
-    /// `dest_dir`, streams and verifies `payload` into it, and returns an RAII [`TempFileGuard`]
-    /// that unlinks the file on any subsequent error, panic, or drop.
-    #[cfg(all(
-        feature = "tar-zst",
-        not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
-    ))]
-    pub(crate) fn download_verified_temp_payload(
+    #[inline(never)]
+    fn download_verified_payload_inner(
         &self,
         payload: &Payload,
         dest_dir: &Path,
-        prefix: &str,
-        mut on_phase: impl FnMut(StagePhase),
+        filename: &str,
+        on_phase: &mut dyn FnMut(StagePhase),
+    ) -> Result<PathBuf, UpdateError> {
+        let mut guard = self.fetch_verified_into(
+            payload,
+            dest_dir,
+            &mut |dir| {
+                let dest = dir.join(filename);
+                let file = File::create(&dest).map_err(|e| {
+                    UpdateError::io(format!("creating download file {}: {e}", dest.display()))
+                })?;
+                Ok((file, TempFileGuard::new(dest)))
+            },
+            on_phase,
+        )?;
+        Ok(guard.disarm())
+    }
+
+    #[inline(never)]
+    fn fetch_verified_into(
+        &self,
+        payload: &Payload,
+        dest_dir: &Path,
+        create_file: &mut dyn FnMut(&Path) -> Result<(File, TempFileGuard), UpdateError>,
+        on_phase: &mut dyn FnMut(StagePhase),
     ) -> Result<TempFileGuard, UpdateError> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
         let cancel_gen = self.cancellation_generation();
         self.check_cancelled(cancel_gen)?;
         std::fs::create_dir_all(dest_dir)
@@ -639,38 +627,7 @@ impl UpdateEngine {
             )));
         }
 
-        let pid = std::process::id();
-        let (mut file, guard) = {
-            let mut created = None;
-            for _ in 0..32 {
-                let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                let candidate = dest_dir.join(format!(".{prefix}-{pid}-{seq}.tmp"));
-                let mut opts = std::fs::OpenOptions::new();
-                opts.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt as _;
-                    opts.mode(0o600);
-                }
-                match opts.open(&candidate) {
-                    Ok(f) => {
-                        created = Some((f, TempFileGuard::new(candidate)));
-                        break;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => {
-                        return Err(UpdateError::io(format!(
-                            "creating temporary download file {}: {e}",
-                            candidate.display()
-                        )));
-                    }
-                }
-            }
-            created.ok_or_else(|| {
-                UpdateError::io("could not allocate unique temporary download file after 32 tries")
-            })?
-        };
-
+        let (mut file, guard) = create_file(dest_dir)?;
         let reader = self.wrap_cancellable(resp.body, cancel_gen);
         let copy_res = copy_verified_with_digest(
             reader,
@@ -693,6 +650,70 @@ impl UpdateEngine {
         self.check_cancelled(cancel_gen)?;
         on_phase(StagePhase::Verifying);
         Ok(guard)
+    }
+
+    /// Exclusively creates a unique temporary file (`create_new(true)`, `0o600` on Unix) inside
+    /// `dest_dir`, streams and verifies `payload` into it, and returns an RAII [`TempFileGuard`]
+    /// that unlinks the file on any subsequent error, panic, or drop.
+    #[cfg(all(
+        feature = "tar-zst",
+        not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+    ))]
+    pub(crate) fn download_verified_temp_payload(
+        &self,
+        payload: &Payload,
+        dest_dir: &Path,
+        prefix: &str,
+        mut on_phase: impl FnMut(StagePhase),
+    ) -> Result<TempFileGuard, UpdateError> {
+        self.download_verified_temp_payload_inner(payload, dest_dir, prefix, &mut on_phase)
+    }
+
+    #[cfg(all(
+        feature = "tar-zst",
+        not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+    ))]
+    #[inline(never)]
+    fn download_verified_temp_payload_inner(
+        &self,
+        payload: &Payload,
+        dest_dir: &Path,
+        prefix: &str,
+        on_phase: &mut dyn FnMut(StagePhase),
+    ) -> Result<TempFileGuard, UpdateError> {
+        self.fetch_verified_into(
+            payload,
+            dest_dir,
+            &mut |dir| {
+                static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+                let pid = std::process::id();
+                for _ in 0..32 {
+                    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let candidate = dir.join(format!(".{prefix}-{pid}-{seq}.tmp"));
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.write(true).create_new(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt as _;
+                        opts.mode(0o600);
+                    }
+                    match opts.open(&candidate) {
+                        Ok(f) => return Ok((f, TempFileGuard::new(candidate))),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => {
+                            return Err(UpdateError::io(format!(
+                                "creating temporary download file {}: {e}",
+                                candidate.display()
+                            )));
+                        }
+                    }
+                }
+                Err(UpdateError::io(
+                    "could not allocate unique temporary download file after 32 tries",
+                ))
+            },
+            on_phase,
+        )
     }
 }
 

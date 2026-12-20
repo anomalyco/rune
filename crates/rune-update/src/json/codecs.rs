@@ -17,7 +17,7 @@ mod trust_and_store {
     };
 
     impl JsonEncode for SignatureMode {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             let s = match self {
                 Self::Required => "required",
                 Self::WhenPresent => "when-present",
@@ -40,7 +40,7 @@ mod trust_and_store {
     }
 
     impl JsonEncode for MacCertificate {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             let s = match self {
                 Self::DeveloperId => "developer-id",
                 Self::AppleDevelopment => "apple-development",
@@ -63,7 +63,7 @@ mod trust_and_store {
     }
 
     impl JsonEncode for MacTeamPolicy {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             match self {
                 Self::Disabled => w.str("Disabled").map_err(jerr),
                 Self::TeamId(team) => encode_tagged_newtype(w, "TeamId", team),
@@ -123,7 +123,7 @@ mod trust_and_store {
     }
 
     impl JsonEncode for WindowsPublisherPolicy {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             match self {
                 Self::Disabled => w.str("Disabled").map_err(jerr),
                 Self::AnyOf(names) => encode_tagged_newtype(w, "AnyOf", names),
@@ -149,7 +149,7 @@ mod trust_and_store {
     }
 
     impl JsonEncode for SequenceState {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             w.begin_object().map_err(jerr)?;
             field(w, "last_sequence", &self.last_sequence)?;
             field(w, "last_digest", &self.last_digest)?;
@@ -168,7 +168,7 @@ mod trust_and_store {
     }
 
     impl JsonEncode for TrustPolicy {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             w.begin_object().map_err(jerr)?;
             field(w, "ed25519_public_keys", &self.ed25519_public_keys)?;
             field(w, "signature_mode", &self.signature_mode)?;
@@ -197,7 +197,7 @@ mod trust_and_store {
     }
 
     impl JsonEncode for ApplyFailureKind {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             let s = match self {
                 Self::MechanismBlocked => "mechanism_blocked",
                 Self::ReplacementCrashed => "replacement_crashed",
@@ -222,7 +222,7 @@ mod trust_and_store {
     }
 
     impl JsonEncode for FailedApply {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             w.begin_object().map_err(jerr)?;
             field(w, "version", &self.version)?;
             field_opt(w, "digest", &self.digest)?;
@@ -245,7 +245,7 @@ mod trust_and_store {
     }
 
     impl JsonEncode for InstalledRelease {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             w.begin_object().map_err(jerr)?;
             field(w, "version", &self.version)?;
             field(w, "sha256", &self.sha256)?;
@@ -266,7 +266,7 @@ mod trust_and_store {
     }
 
     impl JsonEncode for StoreData {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             w.begin_object().map_err(jerr)?;
             field_opt(w, "ready_version", &self.ready_version)?;
             field_opt(w, "rollout_bucket", &self.rollout_bucket)?;
@@ -306,7 +306,7 @@ mod fault_codecs {
     use crate::json::{JsonDecode, JsonEncode, Obj, encode_tagged_newtype, field, field_opt, jerr};
 
     impl JsonEncode for FaultSite {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             let unit = match self {
                 Self::BeforeSwap => "before_swap",
                 Self::AfterSwapBeforeSpawn => "after_swap_before_spawn",
@@ -351,7 +351,7 @@ mod fault_codecs {
     }
 
     impl JsonEncode for FaultAction {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             match self {
                 Self::Crash(code) => encode_tagged_newtype(w, "crash", code),
                 Self::HangMs(ms) => encode_tagged_newtype(w, "hang_ms", ms),
@@ -395,7 +395,7 @@ mod fault_codecs {
     }
 
     impl JsonEncode for Timeouts {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             w.begin_object().map_err(jerr)?;
             field(w, "exit_wait_ms", &self.exit_wait_ms)?;
             field(w, "main_timeout_ms", &self.main_timeout_ms)?;
@@ -418,7 +418,7 @@ mod fault_codecs {
     }
 
     impl JsonEncode for FaultRule {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             w.begin_object().map_err(jerr)?;
             field(w, "site", &self.site)?;
             field(w, "action", &self.action)?;
@@ -437,7 +437,7 @@ mod fault_codecs {
     }
 
     impl JsonEncode for FaultPlan {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             w.begin_object().map_err(jerr)?;
             field(w, "rules", &self.rules)?;
             field(w, "timeouts", &self.timeouts)?;
@@ -462,7 +462,7 @@ mod fault_codecs {
     }
 
     impl JsonEncode for LedgerEntry {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             w.begin_object().map_err(jerr)?;
             field(w, "pid", &self.pid)?;
             field(w, "site", &self.site)?;
@@ -499,7 +499,7 @@ mod delta_codecs {
     }
 
     impl JsonEncode for PatchManifest {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             w.begin_object().map_err(jerr)?;
             field(w, "format", &self.format)?;
             field_opt(w, "from_sha256", &self.from_sha256)?;
@@ -524,7 +524,7 @@ mod delta_codecs {
     }
 
     impl JsonEncode for Entry {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             w.begin_object().map_err(jerr)?;
             match self {
                 Self::Copy {
@@ -673,7 +673,7 @@ mod win_assoc_codec {
     use crate::json::{JsonDecode, JsonEncode, Obj, field, jerr};
 
     impl JsonEncode for WinFileAssoc {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             w.begin_object().map_err(jerr)?;
             field(w, "ext", &self.ext)?;
             field(w, "mime", &self.mime)?;
@@ -710,7 +710,7 @@ mod win_overlay_codec {
     use crate::json::{JsonDecode, JsonEncode, Obj, field, field_opt, jerr};
 
     impl JsonEncode for SetupMeta {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             w.begin_object().map_err(jerr)?;
             field(w, "name", &self.name)?;
             field_opt(w, "shortcut_basename", &self.shortcut_basename)?;
