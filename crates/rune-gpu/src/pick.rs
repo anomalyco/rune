@@ -392,10 +392,9 @@ pub fn pick_quiet_with_requirement_and_choice(
     hardware_only: bool,
     app_choice: Option<Option<usize>>,
 ) -> Result<Pick, PickError> {
-    // DX12: the same order through DXGI's adapter list, and only the chosen adapter goes to wgpu.
+    // DX12: the same order through DXGI's adapter list, probing only the chosen candidate.
     #[cfg(target_os = "windows")]
-    if let Some(picked) = dxgi::pick(instance, surface, presented, app_choice) {
-        let (pick, adapters) = picked.map_err(PickError::Unavailable)?;
+    if let Some((pick, adapters)) = dxgi::pick(instance, surface, presented, hardware_only, app_choice)? {
         if hardware_only && pick.reason != Reason::EnvName {
             let info = pick.adapter.get_info();
             if is_software_info(&info) {
