@@ -251,6 +251,7 @@ impl RuntimeCore {
                 nodes_gen: self.tree.nodes_gen(),
                 presence_gen: self.scene.presence_gen(),
                 mutation_gen: self.scene.mutation_gen(),
+                frame_land_gen: self.scene.frame_land_gen(),
                 live_layout_gen: self.frame.live_layout_gen,
                 commits: self.commit.commits,
                 cp_y_bits: cp_exact.map_or(0, |r| r.y.to_bits()),
@@ -310,7 +311,7 @@ impl RuntimeCore {
                     debug_assert!((dpres_f - (dt[3] - dt[1])).abs() <= 1e-4 && (dpres_f - dri_h).abs() <= 1e-4);
                     debug_assert!(dg.is_fully_idle() && !dg.streaming && !dg.shut());
                     debug_assert!(!self.is_exiting(drn.id) && (self.paint.edge_top.is_empty() || !self.paint.edge_top.contains_key(did)));
-                    debug_assert!(!node_has_spatial_anim(self.scene.store(), drn.id) && self.scene.rest(drn.id).is_none());
+                    debug_assert!(!drn.has_live_rect() && !node_has_spatial_anim(self.scene.store(), drn.id) && self.scene.rest(drn.id).is_none());
                     let drp = self.scene.exact_rect(drn.id).expect("cached place_prefix missing exact_rect");
                     debug_assert!((drp.h - dpres_f).abs() <= 1e-4);
                     let drel_y = f64::from(drp.y) - f64::from(dbg_cp.y);
@@ -395,6 +396,7 @@ impl RuntimeCore {
                         && !g.shut()
                         && g.is_fully_idle()
                         && !self.is_exiting(rn.id)
+                        && !rn.has_live_rect()
                         && (self.paint.edge_top.is_empty() || !self.paint.edge_top.contains_key(id))
                         && !node_has_spatial_anim(self.scene.store(), rn.id)
                         && self.scene.rest(rn.id).is_none()

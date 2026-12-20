@@ -264,6 +264,20 @@ impl Scene {
         self.presence_gen = self.presence_gen.wrapping_add(1);
     }
 
+    /// Monotonic counter bumped on direct frame writes (`land_frame`, `set_frame`,
+    /// `translate_root_y`, and flushed resting pending frames), catching updates that bypass
+    /// `AnimationStore::touch_seq`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn frame_land_gen(&self) -> u64 {
+        self.frame_land_gen
+    }
+
+    #[inline]
+    pub(crate) fn bump_frame_land_gen(&mut self) {
+        self.frame_land_gen = self.frame_land_gen.wrapping_add(1);
+    }
+
     #[inline]
     pub(super) fn alloc_birth(&mut self) -> u64 {
         let birth = self.next_birth;

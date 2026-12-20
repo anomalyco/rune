@@ -693,7 +693,8 @@ impl RuntimeCore {
             self.scroll_by_cut(nodes, c, hidden_cut);
         }
         if !held_folds.is_empty() { self.give_way(nodes, c, &held_folds); }
-        if !reopened.is_empty() {
+        let had_reopened = !reopened.is_empty();
+        if had_reopened {
             let stack_h = tracks::MotionState::stack_presented_h(&stack, &order, &self.motion.grows) as f32;
             let ng = new_geom;
             let mut remaining_spare = self.viewport_spare(nodes, ng, c, stack_h);
@@ -790,7 +791,7 @@ impl RuntimeCore {
             || !stack.pending_heights.is_empty()
             || !stack.slides.is_empty()
             || !held_folds.is_empty()
-            || !reopened.is_empty()
+            || had_reopened
             || stack.handoff.row().is_some()
         {
             first_touched = 0;

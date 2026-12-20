@@ -109,6 +109,7 @@ impl Scene {
                         self.resting.nodes[r].frame = frame;
                         self.resting.nodes[r].set_edge_frame(!rect_edges_roundtrip_exact(frame));
                     }
+                    self.bump_frame_land_gen();
                     return;
                 }
                 self.promote_resting(r)
@@ -130,6 +131,7 @@ impl Scene {
             self.end_path(i);
         }
         self.nodes[i].frame = frame;
+        self.bump_frame_land_gen();
         if has_store_frame || self.node_track(i, prop::FRAME.id).is_some() {
             self.nodes[i].set_edge_frame(false);
             self.track_set(i, prop::FRAME, frame);

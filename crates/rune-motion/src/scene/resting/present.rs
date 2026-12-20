@@ -86,13 +86,18 @@ impl Scene {
         if self.resting.pending_frames.is_empty() {
             return;
         }
+        let mut changed = false;
         for (r, frame) in self.resting.pending_frames.drain() {
             let rn = &mut self.resting.nodes[r as usize];
             if rn.is_alive() {
+                changed |= rn.frame != frame;
                 rn.frame = frame;
                 rn.set_pending_frame(false);
                 rn.set_edge_frame(!rect_edges_roundtrip_exact(frame));
             }
+        }
+        if changed {
+            self.bump_frame_land_gen();
         }
     }
 

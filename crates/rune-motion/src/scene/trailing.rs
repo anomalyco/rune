@@ -78,6 +78,7 @@ impl Scene {
         if let Some(i) = self.active_or_promote(id) {
             let frame_track = self.sync_node_track(i, prop::FRAME);
             self.nodes[i].frame.y += dy;
+            self.bump_frame_land_gen();
             if let Some(path) = self.node_path_mut(i) {
                 path.end_local.y += dy;
             }

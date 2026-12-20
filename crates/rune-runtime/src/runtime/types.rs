@@ -435,6 +435,7 @@ impl RowMargin {
     #[doc(hidden)] pub nodes_gen: u64,
     #[doc(hidden)] pub presence_gen: u64,
     #[doc(hidden)] pub mutation_gen: u64,
+    #[doc(hidden)] pub frame_land_gen: u64,
     #[doc(hidden)] pub live_layout_gen: u64,
     #[doc(hidden)] pub commits: u64,
     #[doc(hidden)] pub cp_y_bits: u32,
