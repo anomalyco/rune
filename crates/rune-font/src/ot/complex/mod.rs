@@ -16,9 +16,10 @@ use crate::cmap::Cmap;
 use crate::error::FontError;
 use crate::ot::context::{BufEdit, OuterContext};
 use crate::ot::digest::{FirstGlyphDigest, NO_DIGEST};
-use crate::ot::features::{MASK_FRAC_ALL, RangedPlan, TAG_RVRN};
+use crate::ot::features::{RangedPlan, TAG_RVRN};
 use crate::ot::gdef::Gdef;
 use crate::ot::gsub::Gsub;
+use crate::ot::gsub_lig::{GsubLigLuts, GsubRunState};
 use crate::ot::layout::{
     GlyphInfo, LayoutTable, LookupEntry, build_feature_subst_index, lookup_indexed_feature_subst,
     merge_feat_mask,
@@ -75,85 +76,59 @@ pub(crate) fn preprocess(
 }
 
 /// Runs staged `GSUB` lookups interleaved with any script-specific reorder/syllable-clear pauses.
+///
+/// Returns `Some(has_marks)` when `GlyphInfo::gdef_class` is populated and fresh for every glyph.
 pub(crate) fn run_gsub(
-    shaper: ComplexShaper,
-    script: Tag,
-    cmap: &Cmap<'_>,
-    gsub: Option<Gsub<'_>>,
-    lookups: &[LookupEntry],
-    digests: &[FirstGlyphDigest],
-    gdef: Option<&Gdef<'_>>,
-    outer: OuterContext<'_>,
-    has_fraction: bool,
-    glyphs: &mut Vec<GlyphInfo>,
-    scratch: &mut Vec<GlyphInfo>,
-    next_lig_id: &mut u16,
-    edits: &mut Vec<BufEdit>,
-    has_rphf: bool,
-    max_len: usize,
-    budget: &mut usize,
-) -> Result<(), FontError> {
-    let mut step =
-        |stages: RangeInclusive<u8>, glyphs: &mut Vec<GlyphInfo>| -> Result<(), FontError> {
-            let Some(gsub) = gsub else {
-                return Ok(());
-            };
-            for &e in lookups {
-                if !stages.contains(&e.stage)
-                    || (!has_fraction && e.feat_mask != 0 && (e.feat_mask & !MASK_FRAC_ALL) == 0)
-                {
-                    continue;
-                }
-                let digest = if e.digest == NO_DIGEST {
-                    None
-                } else {
-                    digests.get(e.digest as usize)
-                };
-                gsub.apply_lookup(
-                    e.index,
-                    e.value,
-                    e.only_rtlm,
-                    e.mask,
-                    e.feat_mask,
-                    digest,
-                    gdef,
-                    outer,
-                    glyphs,
-                    next_lig_id,
-                    edits,
-                    max_len,
-                    budget,
-                )?;
-            }
-            Ok(())
-        };
+    shaper: ComplexShaper, script: Tag, cmap: &Cmap<'_>, gsub: Option<Gsub<'_>>,
+    lookups: &[LookupEntry], digests: &[FirstGlyphDigest], lig_luts: Option<&GsubLigLuts>,
+    gdef: Option<&Gdef<'_>>, ascii_luts: Option<(&[u16; 128], &[u8; 128])>,
+    outer: OuterContext<'_>, has_fraction: bool, glyphs: &mut Vec<GlyphInfo>,
+    scratch: &mut Vec<GlyphInfo>, next_lig_id: &mut u16, edits: &mut Vec<BufEdit>,
+    has_rphf: bool, max_len: usize, budget: &mut usize,
+) -> Result<Option<bool>, FontError> {
+    let mut state = GsubRunState::new();
+    let mut step = |stages: RangeInclusive<u8>, glyphs: &mut Vec<GlyphInfo>, dirty: bool| -> Result<(), FontError> {
+        if dirty {
+            state.mark_dirty();
+        }
+        let Some(gsub) = gsub else { return Ok(()) };
+        gsub.run_stage(
+            lookups, stages, has_fraction, digests, lig_luts, &mut state, gdef, ascii_luts, outer,
+            glyphs, next_lig_id, edits, max_len, budget,
+        )
+    };
     match shaper {
         ComplexShaper::Indic { script, is_v2 } => {
-            step(0..=0, glyphs)?;
+            step(0..=0, glyphs, false)?;
             indic::initial_reorder(glyphs, scratch, script, is_v2, has_rphf)?;
-            step(1..=indic::FINAL_STAGE - 1, glyphs)?;
+            step(1..=indic::FINAL_STAGE - 1, glyphs, true)?;
             indic::final_reorder(glyphs, scratch, script, has_rphf)?;
-            step(indic::FINAL_STAGE..=indic::FINAL_STAGE, glyphs)?;
+            step(indic::FINAL_STAGE..=indic::FINAL_STAGE, glyphs, true)?;
             clear_syllables(glyphs);
-            step(indic::FINAL_STAGE + 1..=u8::MAX, glyphs)
+            step(indic::FINAL_STAGE + 1..=u8::MAX, glyphs, false)?;
         }
         ComplexShaper::Khmer => {
-            step(0..=khmer::CLEAR_STAGE - 1, glyphs)?;
+            step(0..=khmer::CLEAR_STAGE - 1, glyphs, false)?;
             clear_syllables(glyphs);
-            step(khmer::CLEAR_STAGE..=u8::MAX, glyphs)
+            step(khmer::CLEAR_STAGE..=u8::MAX, glyphs, false)?;
         }
         ComplexShaper::Myanmar { is_v2: true } => {
-            step(0..=myanmar::REORDER_STAGE - 1, glyphs)?;
+            step(0..=myanmar::REORDER_STAGE - 1, glyphs, false)?;
             myanmar::reorder(glyphs, scratch)?;
-            step(myanmar::REORDER_STAGE..=myanmar::CLEAR_STAGE - 1, glyphs)?;
+            step(myanmar::REORDER_STAGE..=myanmar::CLEAR_STAGE - 1, glyphs, true)?;
             clear_syllables(glyphs);
-            step(myanmar::CLEAR_STAGE..=u8::MAX, glyphs)
+            step(myanmar::CLEAR_STAGE..=u8::MAX, glyphs, false)?;
         }
-        ComplexShaper::Use => use_shaper::run_gsub(
-            script, cmap, lookups, glyphs, scratch, has_rphf, max_len, step,
-        ),
-        _ => step(0..=u8::MAX, glyphs),
+        ComplexShaper::Use => {
+            let mut first = true;
+            use_shaper::run_gsub(
+                script, cmap, lookups, glyphs, scratch, has_rphf, max_len,
+                |stages, glyphs| step(stages, glyphs, !core::mem::replace(&mut first, false)),
+            )?;
+        }
+        _ => step(0..=u8::MAX, glyphs, false)?,
     }
+    Ok(state.cached_marks())
 }
 
 /// Clears syllable IDs after a script's per-syllable shaping stage so presentation lookups and

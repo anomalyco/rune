@@ -1,4 +1,5 @@
 use alloc::vec::Vec;
+use core::ops::RangeInclusive;
 
 use crate::be::{GlyphId, i16_at, slice_at, tags, tail_at, try_reserve, u16_at};
 use crate::error::FontError;
@@ -7,9 +8,12 @@ use crate::ot::context::{
     BufEdit, ContextFilter, ContextMatch, MAX_CONTEXT_LENGTH, OuterContext, adjust_span_end,
     match_chain_context_budgeted, match_context_budgeted, match_cov_backward, match_cov_lookahead,
 };
-use crate::ot::digest::{DigestKind, FirstGlyphDigest};
+use crate::ot::digest::{DigestKind, FirstGlyphDigest, NO_DIGEST};
+use crate::ot::features::MASK_FRAC_ALL;
 use crate::ot::gdef::Gdef;
-use crate::ot::layout::{GlyphInfo, LayoutTable, LookupHeader, coverage_index, next_glyph};
+use crate::ot::gpos::{next_glyph_opt, should_skip_opt};
+use crate::ot::gsub_lig::{GsubLigLuts, GsubRunState, LigLookupLut};
+use crate::ot::layout::{GlyphInfo, LayoutTable, LookupEntry, LookupHeader, coverage_index};
 
 /// Maximum nesting depth for contextual `GSUB`/`GPOS` lookup invocations.
 pub const MAX_NESTING_DEPTH: usize = 64;
@@ -23,10 +27,10 @@ pub const MAX_GSUB_EXPANSION_BASE: usize = 4096;
 const GSUB_SINGLE: u16 = 1;
 const GSUB_MULTIPLE: u16 = 2;
 const GSUB_ALTERNATE: u16 = 3;
-const GSUB_LIGATURE: u16 = 4;
+pub(super) const GSUB_LIGATURE: u16 = 4;
 const GSUB_CONTEXT: u16 = 5;
 const GSUB_CHAIN_CONTEXT: u16 = 6;
-const GSUB_EXTENSION: u16 = 7;
+pub(super) const GSUB_EXTENSION: u16 = 7;
 const GSUB_REVERSE_CHAIN: u16 = 8;
 
 /// Zero-copy `GSUB` (glyph substitution) table reader supporting lookup types 1 through 8.
@@ -65,76 +69,148 @@ impl<'a> Gsub<'a> {
         FirstGlyphDigest::try_build(&header, GSUB_EXTENSION, kind, digest_kind)
     }
 
-    pub(crate) fn apply_lookup(
-        &self,
-        lookup_idx: u16,
-        alt_value: u32,
-        only_rtlm: bool,
-        lookup_mask: u32,
-        feat_mask: u64,
-        digest: Option<&FirstGlyphDigest>,
-        gdef: Option<&Gdef<'_>>,
-        outer: OuterContext<'_>,
-        glyphs: &mut Vec<GlyphInfo>,
-        next_lig_id: &mut u16,
-        edits: &mut Vec<BufEdit>,
-        max_len: usize,
-        budget: &mut usize,
+    /// Runs all lookups in `stages`, lazily refreshing `state` after any mutating lookup.
+    pub(crate) fn run_stage(
+        &self, lookups: &[LookupEntry], stages: RangeInclusive<u8>, has_fraction: bool,
+        digests: &[FirstGlyphDigest], lig_luts: Option<&GsubLigLuts>, state: &mut GsubRunState,
+        gdef: Option<&Gdef<'_>>, ascii_luts: Option<(&[u16; 128], &[u8; 128])>,
+        outer: OuterContext<'_>, glyphs: &mut Vec<GlyphInfo>, next_lig_id: &mut u16,
+        edits: &mut Vec<BufEdit>, max_len: usize, budget: &mut usize,
     ) -> Result<(), FontError> {
-        let Some(header) = self.layout.lookup(lookup_idx) else {
-            return Ok(());
-        };
-        if header.subtable_count == 0 || glyphs.is_empty() || *budget == 0 {
-            return Ok(());
+        for &e in lookups {
+            if !stages.contains(&e.stage)
+                || (!has_fraction && e.feat_mask != 0 && (e.feat_mask & !MASK_FRAC_ALL) == 0)
+            {
+                continue;
+            }
+            if glyphs.is_empty() || *budget == 0 {
+                break;
+            }
+            state.ensure_fresh(glyphs, gdef, ascii_luts, lig_luts.is_some() && glyphs.len() >= 2);
+            let digest = (e.digest != NO_DIGEST).then(|| digests.get(e.digest as usize)).flatten();
+            let lig_lut = lig_luts.and_then(|luts| luts.get(e.index));
+            if self.apply_lookup_inner(
+                e.index, e.value, e.only_rtlm, e.mask, e.feat_mask, digest, Some(state), lig_lut,
+                gdef, outer, glyphs, next_lig_id, edits, max_len, budget,
+            )? {
+                state.mark_dirty();
+            }
         }
-        let Some(lookup_kind) = resolve_lookup_kind(&header) else {
-            return Ok(());
-        };
-        let is_reverse = lookup_kind == GSUB_REVERSE_CHAIN;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_lookup(
+        &self, lookup_idx: u16, alt_value: u32, only_rtlm: bool, lookup_mask: u32, feat_mask: u64,
+        digest: Option<&FirstGlyphDigest>, gdef: Option<&Gdef<'_>>, outer: OuterContext<'_>,
+        glyphs: &mut Vec<GlyphInfo>, next_lig_id: &mut u16, edits: &mut Vec<BufEdit>,
+        max_len: usize, budget: &mut usize,
+    ) -> Result<(), FontError> {
+        self.apply_lookup_inner(
+            lookup_idx, alt_value, only_rtlm, lookup_mask, feat_mask, digest, None, None, gdef,
+            outer, glyphs, next_lig_id, edits, max_len, budget,
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn apply_lookup_fast(
+        &self, lookup_idx: u16, alt_value: u32, only_rtlm: bool, lookup_mask: u32, feat_mask: u64,
+        digest: Option<&FirstGlyphDigest>, state: Option<&GsubRunState>,
+        lig_lut: Option<&LigLookupLut>, gdef: Option<&Gdef<'_>>, outer: OuterContext<'_>,
+        glyphs: &mut Vec<GlyphInfo>, next_lig_id: &mut u16, edits: &mut Vec<BufEdit>,
+        max_len: usize, budget: &mut usize,
+    ) -> Result<bool, FontError> {
+        self.apply_lookup_inner(
+            lookup_idx, alt_value, only_rtlm, lookup_mask, feat_mask, digest, state, lig_lut, gdef,
+            outer, glyphs, next_lig_id, edits, max_len, budget,
+        )
+    }
+
+    fn apply_lookup_inner(
+        &self, lookup_idx: u16, alt_value: u32, only_rtlm: bool, lookup_mask: u32, feat_mask: u64,
+        digest: Option<&FirstGlyphDigest>, state: Option<&GsubRunState>,
+        lig_lut: Option<&LigLookupLut>, gdef: Option<&Gdef<'_>>, outer: OuterContext<'_>,
+        glyphs: &mut Vec<GlyphInfo>, next_lig_id: &mut u16, edits: &mut Vec<BufEdit>,
+        max_len: usize, budget: &mut usize,
+    ) -> Result<bool, FontError> {
+        let Some(header) = self.layout.lookup(lookup_idx) else { return Ok(false) };
+        if header.subtable_count == 0 || glyphs.is_empty() || *budget == 0 {
+            return Ok(false);
+        }
+        let Some(lookup_kind) = resolve_lookup_kind(&header) else { return Ok(false) };
+        let cached_marks = state.and_then(GsubRunState::cached_marks);
         let mut env = SubEnv {
-            alt_value,
-            gdef,
-            outer,
-            glyphs,
-            next_lig_id,
-            edits,
-            max_len,
-            budget,
+            alt_value, gdef, cached_marks, mutated: false, outer, glyphs, next_lig_id, edits,
+            max_len, budget,
         };
-        if is_reverse {
+        if lookup_kind == GSUB_REVERSE_CHAIN {
             let mut pos = env.glyphs.len();
             while pos > 0 && *env.budget > 0 {
                 pos -= 1;
                 if skip_slot(
-                    env.glyphs[pos],
-                    only_rtlm,
-                    lookup_mask,
-                    feat_mask,
-                    env.gdef,
-                    &header,
+                    &env.glyphs[pos], only_rtlm, lookup_mask, feat_mask, env.gdef, &header,
+                    env.cached_marks,
                 ) {
                     continue;
                 }
                 let filter = ContextFilter {
-                    mask: lookup_mask,
-                    feat_mask,
-                    syllable: env.glyphs[pos].syllable,
+                    mask: lookup_mask, feat_mask, syllable: env.glyphs[pos].syllable,
                 };
                 let limit = env.glyphs.len();
                 let _ = self.apply_at(&header, lookup_kind, filter, pos, limit, 0, &mut env)?;
             }
-            return Ok(());
+            return Ok(env.mutated);
+        }
+
+        let no_slot_skip = !only_rtlm
+            && lookup_mask == 0
+            && feat_mask == 0
+            && header.skips_none(env.gdef.is_some(), cached_marks.unwrap_or(true));
+        if let (Some(d), Some(st)) = (digest, state)
+            && !st.digest().intersects(d)
+            && env.glyphs.len().saturating_sub(1) <= u32::MAX as usize
+        {
+            let per_sub = if matches!(lookup_kind, GSUB_SINGLE | GSUB_LIGATURE) { 1 } else { 2 };
+            let eligible = if no_slot_skip {
+                env.glyphs.len()
+            } else {
+                env.glyphs
+                    .iter()
+                    .filter(|g| {
+                        !skip_slot(
+                            g, only_rtlm, lookup_mask, feat_mask, env.gdef, &header, cached_marks,
+                        )
+                    })
+                    .count()
+            };
+            let cost = usize::from(header.subtable_count)
+                .saturating_mul(per_sub)
+                .saturating_mul(eligible);
+            *env.budget = env.budget.saturating_sub(cost);
+            return Ok(false);
+        }
+        if lookup_kind == GSUB_LIGATURE
+            && let Some(lut) = lig_lut
+            && (env.glyphs.len() < 2
+                || state.and_then(GsubRunState::lig_mask).is_some_and(
+                    |(run_lo, has_high, hi_digest)| {
+                        !lut.comp1_may_intersect(run_lo, has_high, hi_digest)
+                    },
+                ))
+            && try_charge_lig_run_miss(
+                env.glyphs, lut, no_slot_skip, only_rtlm, lookup_mask, feat_mask, env.gdef,
+                &header, cached_marks, env.budget,
+            )
+        {
+            return Ok(false);
         }
 
         let mut pos = 0usize;
         while pos < env.glyphs.len() && *env.budget > 0 {
             if skip_slot(
-                env.glyphs[pos],
-                only_rtlm,
-                lookup_mask,
-                feat_mask,
-                env.gdef,
-                &header,
+                &env.glyphs[pos], only_rtlm, lookup_mask, feat_mask, env.gdef, &header,
+                env.cached_marks,
             ) {
                 pos += 1;
                 continue;
@@ -145,33 +221,44 @@ impl<'a> Gsub<'a> {
                 // `lookup_kind` is already unwrapped through `GSUB_EXTENSION`; direct lookups
                 // charge 1 budget unit per subtable in `apply_at` on a coverage miss, while
                 // format-3 contextual lookups charge 2 (outer loop + matcher).
-                let per_subtable = if matches!(lookup_kind, GSUB_SINGLE | GSUB_LIGATURE) {
-                    1
-                } else {
-                    2
-                };
+                let per_subtable =
+                    if matches!(lookup_kind, GSUB_SINGLE | GSUB_LIGATURE) { 1 } else { 2 };
                 *env.budget = env
                     .budget
-                    .saturating_sub((header.subtable_count as usize).saturating_mul(per_subtable));
+                    .saturating_sub(usize::from(header.subtable_count).saturating_mul(per_subtable));
                 pos += 1;
                 continue;
             }
             let filter = ContextFilter {
-                mask: lookup_mask,
-                feat_mask,
-                syllable: env.glyphs[pos].syllable,
+                mask: lookup_mask, feat_mask, syllable: env.glyphs[pos].syllable,
             };
             let prev_len = env.glyphs.len();
+            if lookup_kind == GSUB_LIGATURE && let Some(lut) = lig_lut {
+                let gid = env.glyphs[pos].gid;
+                if !lut.cov_may_contain(gid) {
+                    *env.budget = env.budget.saturating_sub(usize::from(header.subtable_count));
+                    pos += 1;
+                    continue;
+                }
+                let next_ok = next_glyph_opt(
+                    env.glyphs, pos, prev_len, env.gdef, &header, env.cached_marks,
+                )
+                .is_some_and(|next| {
+                    filter.matches(env.glyphs[next])
+                        && lut.comp1_may_contain(env.glyphs[next].gid)
+                });
+                if !next_ok && let Some(cost) = lut.exact_miss_cost(gid) {
+                    *env.budget = env.budget.saturating_sub(cost);
+                    pos += 1;
+                    continue;
+                }
+            }
             let next = self
                 .apply_at(&header, lookup_kind, filter, pos, prev_len, 0, &mut env)?
                 .unwrap_or(pos + 1);
-            pos = if env.glyphs.len() >= prev_len {
-                next.max(pos + 1)
-            } else {
-                next
-            };
+            pos = if env.glyphs.len() >= prev_len { next.max(pos + 1) } else { next };
         }
-        Ok(())
+        Ok(env.mutated)
     }
 
     fn apply_at(
@@ -224,6 +311,7 @@ impl<'a> Gsub<'a> {
                     filter,
                     env.gdef,
                     header,
+                    env.cached_marks,
                     env.next_lig_id,
                     track.then_some(&mut *env.edits),
                     env.budget,
@@ -252,6 +340,10 @@ impl<'a> Gsub<'a> {
                 _ => None,
             };
             if result.is_some() {
+                if !matches!(kind, GSUB_CONTEXT | GSUB_CHAIN_CONTEXT) {
+                    env.mutated = true;
+                    env.cached_marks = None;
+                }
                 return Ok(result);
             }
         }
@@ -292,7 +384,7 @@ impl<'a> Gsub<'a> {
                 continue;
             };
             if !filter.matches(env.glyphs[target])
-                || inner.should_skip(env.gdef, env.glyphs[target].gid)
+                || should_skip_opt(&inner, env.gdef, &env.glyphs[target], env.cached_marks)
             {
                 continue;
             }
@@ -337,6 +429,8 @@ fn resolve_lookup_kind(header: &LookupHeader<'_>) -> Option<u16> {
 struct SubEnv<'a, 'b> {
     alt_value: u32,
     gdef: Option<&'a Gdef<'b>>,
+    cached_marks: Option<bool>,
+    mutated: bool,
     outer: OuterContext<'a>,
     glyphs: &'a mut Vec<GlyphInfo>,
     next_lig_id: &'a mut u16,
@@ -471,6 +565,7 @@ fn apply_ligature(
     filter: ContextFilter,
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
+    cached_marks: Option<bool>,
     next_lig_id: &mut u16,
     edits: Option<&mut Vec<BufEdit>>,
     budget: &mut usize,
@@ -481,8 +576,17 @@ fn apply_ligature(
     let Some(lig_count) = u16_at(set, 0).map(|c| c as usize) else {
         return Ok(None);
     };
+    if lig_count == 0 {
+        return Ok(None);
+    }
+    let Some(first_next) = next_glyph_opt(glyphs, pos, limit, gdef, header, cached_marks)
+        .filter(|&next| filter.matches(glyphs[next]))
+    else {
+        *budget = budget.saturating_sub(lig_count);
+        return Ok(None);
+    };
+    let first_next_gid = glyphs[first_next].gid.0;
 
-    let mut matched_indices = [0usize; 64];
     for i in 0..lig_count {
         if *budget == 0 {
             return Ok(None);
@@ -496,7 +600,7 @@ fn apply_ligature(
         else {
             continue;
         };
-        if comp_count < 2 || comp_count > matched_indices.len() {
+        if comp_count < 2 || comp_count > MAX_CONTEXT_LENGTH {
             continue;
         }
         let Some(comps) = (comp_count - 1)
@@ -505,11 +609,16 @@ fn apply_ligature(
         else {
             continue;
         };
+        if u16_at(comps, 0) != Some(first_next_gid) {
+            continue;
+        }
+        let mut matched_indices = [0usize; MAX_CONTEXT_LENGTH];
         matched_indices[0] = pos;
-        let mut cur = pos;
+        matched_indices[1] = first_next;
+        let mut cur = first_next;
         let mut ok = true;
-        for c in 1..comp_count {
-            let Some(next) = next_glyph(glyphs, cur, limit, gdef, header) else {
+        for c in 2..comp_count {
+            let Some(next) = next_glyph_opt(glyphs, cur, limit, gdef, header, cached_marks) else {
                 ok = false;
                 break;
             };
@@ -663,18 +772,40 @@ fn remap_lig_mark(g: &mut GlyphInfo, consumed: &[(u16, usize)], lig_id: u16) -> 
 }
 
 #[inline]
+fn try_charge_lig_run_miss(
+    glyphs: &[GlyphInfo], lut: &LigLookupLut, no_slot_skip: bool, only_rtlm: bool, mask: u32,
+    feat_mask: u64, gdef: Option<&Gdef<'_>>, h: &LookupHeader<'_>, cached_marks: Option<bool>,
+    budget: &mut usize,
+) -> bool {
+    let mut rem = *budget;
+    for g in glyphs {
+        if !no_slot_skip && skip_slot(g, only_rtlm, mask, feat_mask, gdef, h, cached_marks) {
+            continue;
+        }
+        let Some(cost) = lut.exact_miss_cost(g.gid) else { return false };
+        rem = rem.saturating_sub(cost);
+        if rem == 0 {
+            break;
+        }
+    }
+    *budget = rem;
+    true
+}
+
+#[inline]
 fn skip_slot(
-    g: GlyphInfo,
+    g: &GlyphInfo,
     only_rtlm: bool,
     mask: u32,
     feat_mask: u64,
     gdef: Option<&Gdef<'_>>,
     h: &LookupHeader<'_>,
+    cached_marks: Option<bool>,
 ) -> bool {
     (only_rtlm && !g.allow_rtlm)
         || (mask != 0 && (g.mask & mask) == 0)
         || (feat_mask != 0 && (g.feat_mask & feat_mask) == 0)
-        || h.should_skip(gdef, g.gid)
+        || should_skip_opt(h, gdef, g, cached_marks)
 }
 
 fn format1_set(sub: &[u8], gid: GlyphId) -> Option<&[u8]> {
