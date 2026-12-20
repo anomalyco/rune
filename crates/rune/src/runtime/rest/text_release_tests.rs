@@ -605,6 +605,7 @@ fn rest_release_caret_browse_doc_end_scrolls_to_released_node() {
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
+            .selection_group(true)
             .caret_browsing(true)
             .children((0..140).map(|i| {
                 text(format!(
@@ -626,7 +627,9 @@ fn rest_release_caret_browse_doc_end_scrolls_to_released_node() {
         mods: Mods::default(),
     });
     rt.frame(1.0 / 60.0);
-    let scroll_id = rt.core().tree.nodes[node_idx(&rt, "scroll")].id;
+    let scroll_i = node_idx(&rt, "scroll");
+    assert_eq!(rt.core().kbd.focused_index(&rt.core().tree), Some(scroll_i));
+    let scroll_id = rt.core().tree.nodes[scroll_i].id;
     assert_eq!(
         rt.core()
             .scroll
