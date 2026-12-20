@@ -22,7 +22,7 @@
 use rune_alloc::{SmallBuf, SmallVec};
 use rune_core::FxHashMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::dx12::Dx12Error;
 use crate::dx12::sync::{Dx12SyncState, PendingPreamble};
@@ -228,6 +228,7 @@ pub(crate) struct LazyInitShadow {
     buf_zeroed: FxHashMap<usize, Dx12Buffer>,
     saved_tex_states: FxHashMap<usize, SavedTexStates>,
     saved_buf_states: FxHashMap<usize, SavedBufState>,
+    pending_zero_init: Option<Arc<AtomicBool>>,
 }
 
 /// RAII borrow of a reusable [`LazyInitShadow`] scoped to a single submission.
@@ -239,10 +240,11 @@ pub(crate) struct LazyInitShadowGuard<'a> {
 impl LazyInitShadowGuard<'_> {
     /// Commits every overlaid init/discard outcome to the shared [`LazyInit`] trackers after
     /// `ExecuteCommandLists` has succeeded, clearing and capping map capacities while disarming
-    /// rollback.
-    pub(crate) fn commit(mut self) {
+    /// rollback. Returns the committed shared zero-buffer `needs_init` flag when this submission
+    /// recorded the one-time zero-fill.
+    pub(crate) fn commit(mut self) -> Option<Arc<AtomicBool>> {
         self.committed = true;
-        self.shadow.commit_in_place();
+        self.shadow.commit_in_place()
     }
 }
 
@@ -276,6 +278,7 @@ impl LazyInitShadow {
                 && self.buf_zeroed.is_empty()
                 && self.saved_tex_states.is_empty()
                 && self.saved_buf_states.is_empty()
+                && self.pending_zero_init.is_none()
         );
         LazyInitShadowGuard { shadow: self, committed: false }
     }
@@ -292,6 +295,16 @@ impl LazyInitShadow {
     #[inline]
     pub(crate) fn mark_buffer_zeroed(&mut self, buffer: &Dx12Buffer) {
         self.buf_zeroed.entry(buffer.identity()).or_insert_with(|| buffer.clone());
+    }
+
+    #[inline]
+    pub(crate) fn has_pending_zero_init(&self, flag: &Arc<AtomicBool>) -> bool {
+        self.pending_zero_init.as_ref().is_some_and(|pending| Arc::ptr_eq(pending, flag))
+    }
+
+    #[inline]
+    pub(crate) fn mark_zero_buffer_initialized(&mut self, flag: Arc<AtomicBool>) {
+        self.pending_zero_init = Some(flag);
     }
 
     fn is_uninit(&self, lazy: &Arc<LazyInit>, layers: u32, mip: u32, layer: u32, plane: u32) -> bool {
@@ -372,7 +385,7 @@ impl LazyInitShadow {
         self.saved_buf_states.entry(buffer.identity()).or_insert_with(|| (buffer.clone(), cur));
     }
 
-    fn commit_in_place(&mut self) {
+    fn commit_in_place(&mut self) -> Option<Arc<AtomicBool>> {
         clear_and_cap_shadow_map(&mut self.saved_tex_states);
         clear_and_cap_shadow_map(&mut self.saved_buf_states);
         for (_, buf) in self.buf_zeroed.drain() { buf.needs_zero_init.store(false, Ordering::Release); }
@@ -393,6 +406,11 @@ impl LazyInitShadow {
             }
         }
         clear_and_cap_shadow_map(&mut self.entries);
+        let zero_flag = self.pending_zero_init.take();
+        if let Some(flag) = &zero_flag {
+            flag.store(false, Ordering::Release);
+        }
+        zero_flag
     }
 
     fn rollback(&mut self) {
@@ -410,6 +428,7 @@ impl LazyInitShadow {
         clear_and_cap_shadow_map(&mut self.saved_buf_states);
         clear_and_cap_shadow_map(&mut self.buf_zeroed);
         clear_and_cap_shadow_map(&mut self.entries);
+        self.pending_zero_init = None;
     }
 }
 
@@ -533,21 +552,22 @@ pub(crate) fn build_lazy_init_preamble(
     if !tasks.is_empty() || !bufs.is_empty() {
         let device = &sync.device;
         let ring = &sync.upload_ring;
-        let commands = (bufs.len() + tasks.len()) as u32;
         let (list, scratch) = preamble.get_or_open(
             "CreateCommandAllocator(lazy_init_preamble)",
             "CreateCommandList(lazy_init_preamble)",
         )?;
-        for &buf in &bufs {
-            zero_buffers_direct(device, ring, list, &[buf], shadow, &mut scratch.retained)?;
-        }
+        let mut commands =
+            zero_buffers_direct(device, ring, list, bufs.iter().copied(), shadow, &mut scratch.retained)?;
         for task in tasks {
             if let Some(view) = task.view {
                 emit_clear_direct(list, task.texture, &view, task.mip, task.layer, task.dsv_flags, shadow);
                 scratch.retained.views.push(view);
                 scratch.retained.textures.push(task.texture.clone());
+                commands = commands.saturating_add(1);
             } else {
-                emit_non_rtds_zero_subresource(device, ring, list, task.texture, task.mip, task.layer, task.dsv_flags, shadow, &mut scratch.retained)?;
+                commands = commands.saturating_add(emit_non_rtds_zero_subresource(
+                    device, ring, list, task.texture, task.mip, task.layer, task.dsv_flags, shadow, &mut scratch.retained,
+                )?);
             }
         }
         preamble.add_commands(commands);
@@ -569,15 +589,15 @@ pub(crate) fn ensure_subresource_initialized_direct(
     device: &ID3D12Device, ring: &UploadRing, list: &ID3D12GraphicsCommandList,
     texture: &Dx12Texture, mip: u32, layer: u32, skip_clear: bool,
     shadow: &mut LazyInitShadow, retained: &mut RetainedResources,
-) -> Result<(), Dx12Error> {
-    let Some(lazy) = &texture.lazy_init else { return Ok(()) };
+) -> Result<u32, Dx12Error> {
+    let Some(lazy) = &texture.lazy_init else { return Ok(0) };
     let layer = if texture.dimension == types::TextureDimension::D3 { 0 } else { layer };
     if mip >= texture.mip_level_count || layer >= texture.array_layer_count {
-        return Ok(());
+        return Ok(0);
     }
     let id = Arc::as_ptr(lazy).addr();
     if !lazy.has_uninit() && !shadow.has_entry(id) {
-        return Ok(());
+        return Ok(0);
     }
     let planes = lazy_init_plane_count(texture.format);
     let is_ds = is_depth_stencil_format(texture.format);
@@ -593,21 +613,24 @@ pub(crate) fn ensure_subresource_initialized_direct(
         }
     }
     if !need_color && dsv_flags.0 == 0 {
-        return Ok(());
+        return Ok(0);
     }
-    if !skip_clear {
+    let commands = if !skip_clear {
         if let Some(view) = texture.create_clear_view(mip, layer)? {
             emit_clear_direct(list, texture, &view, mip, layer, dsv_flags, shadow);
             retained.views.push(view);
             retained.textures.push(texture.clone());
+            1
         } else {
-            emit_non_rtds_zero_subresource(device, ring, list, texture, mip, layer, dsv_flags, shadow, retained)?;
+            emit_non_rtds_zero_subresource(device, ring, list, texture, mip, layer, dsv_flags, shadow, retained)?
         }
-    }
+    } else {
+        0
+    };
     for plane in 0..planes {
         shadow.set(lazy, texture.mip_level_count, texture.array_layer_count, planes, mip, layer, plane, true);
     }
-    Ok(())
+    Ok(commands)
 }
 
 /// Buffered per-subresource lazy-init update staged during validation before mutating an encoder.

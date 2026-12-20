@@ -35,7 +35,7 @@ use crate::dx12::device::Dx12Device;
 use crate::dx12::readback::{
     BufferMapState, MapAsyncCb, PendingMapState, complete_pending_map_state,
 };
-use crate::dx12::upload::{Dx12Buffer, Dx12Texture, UploadRing, UploadSlice};
+use crate::dx12::upload::{Dx12Buffer, Dx12Texture, UploadRing, UploadSlice, init_zero_buffer_if_needed};
 use crate::dx12::{Dx12Error, borrow_command_list_temporarily, borrow_interface_temporarily};
 use crate::error_hub::ErrorHub;
 use crate::types;
@@ -819,6 +819,7 @@ impl Dx12SyncState {
     fn drain_removed_and_reap(&self) {
         self.removed.store(true, Ordering::Release);
         self.cmd_pool.trim();
+        self.upload_ring.release_zero_buffer();
         self.drain.drain_on_removed();
         self.reap_and_run_callbacks(self.fence.completed());
         self.fail_and_run_pending_maps_on_loss();
@@ -1197,6 +1198,26 @@ impl Dx12Queue {
                 let has_list = cb.list.is_some();
                 if has_list {
                     build_lazy_init_preamble(&self.sync, cb, &mut preamble, &mut lazy_shadow)?;
+                    if let Some((zero, needs_init)) =
+                        self.sync.upload_ring.uninit_zero_buffer(&lazy_shadow)
+                    {
+                        if cb.scratch.retained.raw_resources.contains(&zero) {
+                            let (list, scratch) = preamble.get_or_open(
+                                "CreateCommandAllocator(zero_init_preamble)",
+                                "CreateCommandList(zero_init_preamble)",
+                            )?;
+                            let cmds = init_zero_buffer_if_needed(
+                                &self.sync.device,
+                                &self.sync.upload_ring,
+                                list,
+                                &zero,
+                                &needs_init,
+                                &mut lazy_shadow,
+                                &mut scratch.retained,
+                            )?;
+                            preamble.add_commands(cmds);
+                        }
+                    }
                 }
                 build_state_preamble(cb, &mut preamble, &mut lazy_shadow)?;
                 if has_list {
@@ -1265,7 +1286,9 @@ impl Dx12Queue {
 
             #[cfg(all(test, not(feature = "test-gpu-noop")))]
             self.sync.last_exec_list_count.store(exec_list_count, Ordering::Release);
-            lazy_shadow.commit();
+            if let Some(flag) = lazy_shadow.commit() {
+                self.sync.upload_ring.clear_zero_buffer_uninit_if_matches(&flag);
+            }
             if let Some(guard) = staged_uploads.take() {
                 let up = upload_buf_idx
                     .and_then(|idx| submitted_buffers.get_mut(idx))

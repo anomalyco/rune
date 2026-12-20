@@ -679,11 +679,13 @@ impl Dx12CommandEncoder {
                         let _ = self.ensure_list()?;
                         let list = self.list.as_deref().expect("list opened before texture zero");
                         let retained = &mut self.scratch.as_deref_mut().expect("scratch live before finish").retained;
-                        let count = prepared.len() as u32;
+                        let mut count = 0u32;
                         for item in prepared {
-                            copy_prepared_zero_subresource(list, texture, item, retained);
+                            count = count.saturating_add(copy_prepared_zero_subresource(
+                                list, texture, item, retained,
+                            ));
                         }
-                        self.stats.commands += count;
+                        self.stats.commands = self.stats.commands.saturating_add(count);
                         if texture.format.has_depth_aspect() || texture.format.has_stencil_aspect() {
                             let flags = dsv_clear_flags_for_aspect(texture.format, range.aspect);
                             self.record_dsv_clear_planes(texture, mip, layer, flags)?;
