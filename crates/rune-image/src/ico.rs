@@ -74,8 +74,7 @@ pub(crate) fn decode_ico(
     }
 
     let mut best: Option<DirEntry> = None;
-    for idx in 0..count {
-        let e = &bytes[6 + idx * 16..6 + (idx + 1) * 16];
+    for e in bytes[6..dir_end].as_chunks::<16>().0 {
         let planes = u16::from_le_bytes([e[4], e[5]]);
         let bpp = u16::from_le_bytes([e[6], e[7]]);
         if planes > 256 || bpp > 256 {
@@ -137,13 +136,41 @@ pub(crate) fn decode_ico(
     {
         let mask = &payload[consumed..mask_end];
         let wu = w as usize;
-        let hu = h as usize;
-        for y in 0..hu {
-            let row = &mask[y * mask_row_bytes..(y + 1) * mask_row_bytes];
-            let dst_y = hu - 1 - y;
-            for x in 0..wu {
-                if (row[x / 8] & (1 << (7 - (x % 8)))) != 0 {
-                    rgba[(dst_y * wu + x) * 4 + 3] = 0;
+        for (dst_row, mask_row) in rgba
+            .as_chunks_mut::<4>()
+            .0
+            .chunks_exact_mut(wu)
+            .zip(mask.chunks_exact(mask_row_bytes).rev())
+        {
+            let (octs, rem) = dst_row.as_chunks_mut::<8>();
+            let full_bytes = octs.len();
+            for (oct, &byte) in octs.iter_mut().zip(&mask_row[..full_bytes]) {
+                if byte == 0 {
+                    continue;
+                }
+                if byte == 0xFF {
+                    for px in oct {
+                        px[3] = 0;
+                    }
+                    continue;
+                }
+                let mut b = byte;
+                for px in oct {
+                    if (b & 0x80) != 0 {
+                        px[3] = 0;
+                    }
+                    b <<= 1;
+                }
+            }
+            if !rem.is_empty() {
+                let mut b = mask_row[full_bytes];
+                if b != 0 {
+                    for px in rem {
+                        if (b & 0x80) != 0 {
+                            px[3] = 0;
+                        }
+                        b <<= 1;
+                    }
                 }
             }
         }

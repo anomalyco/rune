@@ -10,6 +10,8 @@ const BI_RLE8: u32 = 1;
 const BI_RLE4: u32 = 2;
 const BI_BITFIELDS: u32 = 3;
 const BI_ALPHABITFIELDS: u32 = 6;
+/// Stack scratch tile width (in RGBA pixels, 1 KiB) reused across 1-bpp and 4-bpp scanlines.
+const ROW_TILE_PX: usize = 256;
 
 #[cold]
 #[inline(never)]
@@ -49,6 +51,8 @@ struct BitMask {
 }
 
 impl BitMask {
+    const ZERO: Self = Self { mask: 0, shift: 0, bits: 0 };
+
     fn from_raw(mask: u32) -> Option<Self> {
         if mask == 0 {
             return Some(Self { mask: 0, shift: 0, bits: 0 });
@@ -118,7 +122,7 @@ fn parse_dib(dib: &[u8], ico_embedded: bool) -> Result<DibHeader, ImageError> {
             header_size: 12,
             colors_used: if bpp <= 8 { 1usize << bpp } else { 0 },
             palette_entry_size: 3,
-            masks: [BitMask::from_raw(0).unwrap(); 4],
+            masks: [BitMask::ZERO; 4],
             extra_masks_bytes: 0,
             has_alpha: false,
         });
@@ -192,7 +196,7 @@ fn parse_dib(dib: &[u8], ico_embedded: bool) -> Result<DibHeader, ImageError> {
         _ => return Err(invalid("unsupported BMP compression")),
     };
 
-    let mut masks = [BitMask::from_raw(0).unwrap(); 4];
+    let mut masks = [BitMask::ZERO; 4];
     if matches!(compression, BI_BITFIELDS | BI_ALPHABITFIELDS) || (compression == BI_RGB && matches!(bpp, 16 | 32)) {
         for i in 0..4 {
             masks[i] = BitMask::from_raw(raw_masks[i])
@@ -289,15 +293,59 @@ pub(crate) fn decode_ico_dib(
     Ok((hdr.width, hdr.height, rgba, pixel_rel + consumed))
 }
 
-fn read_palette(dib: &[u8], start: usize, count: usize, entry_size: usize) -> Result<Vec<[u8; 4]>, ImageError> {
+#[inline]
+const fn expand5(v: u32) -> u8 {
+    ((v * 255 + 15) / 31) as u8
+}
+
+#[inline]
+const fn expand6(v: u32) -> u8 {
+    ((v * 255 + 31) / 63) as u8
+}
+
+/// Visits `data` (`h * stride` bytes, `stride >= 4`) in top-to-bottom destination row order so
+/// uncompressed decoders can append directly into an unzeroed output `Vec`.
+#[inline]
+fn for_each_row(data: &[u8], stride: usize, top_down: bool, mut f: impl FnMut(&[u8])) {
+    if top_down {
+        for row in data.chunks_exact(stride) {
+            f(row);
+        }
+    } else {
+        for row in data.chunks_exact(stride).rev() {
+            f(row);
+        }
+    }
+}
+
+/// Reads up to 256 BGR/BGRX palette entries into a stack-resident RGBA8 LUT; entries past `count`
+/// stay opaque black (`[0, 0, 0, 255]`) so pixel lookups index without a per-pixel bounds branch.
+fn read_palette(
+    dib: &[u8],
+    start: usize,
+    count: usize,
+    entry_size: usize,
+) -> Result<[[u8; 4]; 256], ImageError> {
     let byte_len = count.checked_mul(entry_size).ok_or_else(|| invalid("palette overflow"))?;
     let end = start.checked_add(byte_len).ok_or_else(|| invalid("palette overflow"))?;
     let raw = dib.get(start..end).ok_or_else(|| invalid("truncated color palette"))?;
-    let mut pal = Vec::with_capacity(count);
-    for entry in raw.chunks_exact(entry_size) {
-        pal.push([entry[2], entry[1], entry[0], 255]);
+    let mut pal = [[0, 0, 0, 255]; 256];
+    if entry_size == 3 {
+        for (dst, &[b, g, r]) in pal.iter_mut().zip(raw.as_chunks::<3>().0) {
+            *dst = [r, g, b, 255];
+        }
+    } else {
+        for (dst, &[b, g, r, _]) in pal.iter_mut().zip(raw.as_chunks::<4>().0) {
+            *dst = [r, g, b, 255];
+        }
     }
     Ok(pal)
+}
+
+fn alloc_pixels(px_count: usize) -> Result<Vec<[u8; 4]>, ImageError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(px_count).map_err(|_| over_budget())?;
+    Ok(out)
 }
 
 fn decode_dib_pixels(
@@ -309,19 +357,17 @@ fn decode_dib_pixels(
 ) -> Result<(Vec<u8>, usize), ImageError> {
     let w = hdr.width as usize;
     let h = hdr.height as usize;
-    let out_len = w
-        .checked_mul(h)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or_else(over_budget)?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(out_len).map_err(|_| over_budget())?;
-    out.resize(out_len, 0);
+    let px_count = w.checked_mul(h).ok_or_else(over_budget)?;
+    px_count.checked_mul(4).ok_or_else(over_budget)?;
 
     let data = &dib[pixel_rel..];
     if matches!(hdr.compression, BI_RLE8 | BI_RLE4) {
         let palette = read_palette(dib, palette_start, hdr.colors_used, hdr.palette_entry_size)?;
+        let mut out = alloc_pixels(px_count)?;
+        // RLE delta escapes, short rows, and early EOF leave unwritten pixels transparent black.
+        out.resize(px_count, [0; 4]);
         let consumed = decode_rle(data, &palette, w, h, hdr.compression == BI_RLE4, &mut out)?;
-        return Ok((out, consumed));
+        return Ok((out.into_flattened(), consumed));
     }
 
     let row_bits = w.checked_mul(usize::from(hdr.bpp)).ok_or_else(|| invalid("stride overflow"))?;
@@ -330,140 +376,262 @@ fn decode_dib_pixels(
     if data.len() < pixel_bytes {
         return Err(invalid("truncated BMP pixel data"));
     }
+    let src_rows = &data[..pixel_bytes];
 
-    if hdr.bpp <= 8 {
+    // Uncompressed rows write every pixel unconditionally in top-to-bottom order, so reserve
+    // exact capacity without pre-zeroing and flatten `[u8; 4]` back to `Vec<u8>` in O(1).
+    let out = if hdr.bpp <= 8 {
         let palette = read_palette(dib, palette_start, hdr.colors_used, hdr.palette_entry_size)?;
-        let max_idx = palette.len();
-        for row_i in 0..h {
-            let dst_y = if hdr.top_down { row_i } else { h - 1 - row_i };
-            let src_row = &data[row_i * stride..row_i * stride + stride];
-            let dst_row = &mut out[dst_y * w * 4..(dst_y + 1) * w * 4];
-            match hdr.bpp {
-                1 => {
-                    for x in 0..w {
-                        let idx = ((src_row[x / 8] >> (7 - (x % 8))) & 1) as usize;
-                        let px = if idx < max_idx { palette[idx] } else { [0, 0, 0, 255] };
-                        dst_row[x * 4..x * 4 + 4].copy_from_slice(&px);
-                    }
-                }
-                4 => {
-                    for x in 0..w {
-                        let byte = src_row[x / 2];
-                        let idx = (if x % 2 == 0 { byte >> 4 } else { byte & 0x0F }) as usize;
-                        let px = if idx < max_idx { palette[idx] } else { [0, 0, 0, 255] };
-                        dst_row[x * 4..x * 4 + 4].copy_from_slice(&px);
-                    }
-                }
-                8 => {
-                    for x in 0..w {
-                        let idx = usize::from(src_row[x]);
-                        let px = if idx < max_idx { palette[idx] } else { [0, 0, 0, 255] };
-                        dst_row[x * 4..x * 4 + 4].copy_from_slice(&px);
-                    }
-                }
-                _ => unreachable!(),
-            }
-        }
-        return Ok((out, pixel_bytes));
-    }
+        let mut out = alloc_pixels(px_count)?;
+        decode_indexed(src_rows, &palette, w, stride, hdr.bpp, hdr.top_down, &mut out);
+        out
+    } else {
+        let mut out = alloc_pixels(px_count)?;
+        decode_direct(src_rows, hdr, w, stride, ico_embedded, &mut out);
+        out
+    };
+    debug_assert_eq!(out.len(), px_count);
+    Ok((out.into_flattened(), pixel_bytes))
+}
 
-    let mut any_nonzero_alpha = false;
-    for row_i in 0..h {
-        let dst_y = if hdr.top_down { row_i } else { h - 1 - row_i };
-        let src_row = &data[row_i * stride..row_i * stride + stride];
-        let dst_row = &mut out[dst_y * w * 4..(dst_y + 1) * w * 4];
-        match hdr.bpp {
-            16 => {
-                for x in 0..w {
-                    let word = u32::from(u16::from_le_bytes([src_row[x * 2], src_row[x * 2 + 1]]));
-                    let r = hdr.masks[0].extract(word);
-                    let g = hdr.masks[1].extract(word);
-                    let b = hdr.masks[2].extract(word);
-                    let a = if hdr.has_alpha { hdr.masks[3].extract(word) } else { 255 };
-                    dst_row[x * 4..x * 4 + 4].copy_from_slice(&[r, g, b, a]);
+fn decode_indexed(
+    src_rows: &[u8],
+    palette: &[[u8; 4]; 256],
+    w: usize,
+    stride: usize,
+    bpp: u16,
+    top_down: bool,
+    out: &mut Vec<[u8; 4]>,
+) {
+    match bpp {
+        1 => {
+            let c0 = palette[0];
+            let c1 = palette[1];
+            let full_bytes = w / 8;
+            let rem_bits = w & 7;
+            let mut tile = [[0u8; 4]; ROW_TILE_PX];
+            let tile_bytes = ROW_TILE_PX / 8;
+            for_each_row(src_rows, stride, top_down, |row| {
+                for chunk in row[..full_bytes].chunks(tile_bytes) {
+                    for (oct, &byte) in tile.as_chunks_mut::<8>().0.iter_mut().zip(chunk) {
+                        let mut b = byte;
+                        for slot in oct {
+                            *slot = if (b & 0x80) != 0 { c1 } else { c0 };
+                            b <<= 1;
+                        }
+                    }
+                    out.extend_from_slice(&tile[..chunk.len() * 8]);
                 }
-            }
-            24 => {
-                for x in 0..w {
-                    let o = x * 3;
-                    dst_row[x * 4..x * 4 + 4].copy_from_slice(&[src_row[o + 2], src_row[o + 1], src_row[o], 255]);
+                if rem_bits != 0 {
+                    let mut b = row[full_bytes];
+                    for slot in &mut tile[..rem_bits] {
+                        *slot = if (b & 0x80) != 0 { c1 } else { c0 };
+                        b <<= 1;
+                    }
+                    out.extend_from_slice(&tile[..rem_bits]);
                 }
-            }
-            32 => {
-                for x in 0..w {
-                    let o = x * 4;
-                    let word = u32::from_le_bytes([src_row[o], src_row[o + 1], src_row[o + 2], src_row[o + 3]]);
-                    let r = hdr.masks[0].extract(word);
-                    let g = hdr.masks[1].extract(word);
-                    let b = hdr.masks[2].extract(word);
-                    let a = if hdr.has_alpha {
-                        let v = hdr.masks[3].extract(word);
-                        if v != 0 { any_nonzero_alpha = true; }
-                        v
-                    } else {
-                        255
-                    };
-                    dst_row[x * 4..x * 4 + 4].copy_from_slice(&[r, g, b, a]);
+            });
+        }
+        4 => {
+            let pairs = w / 2;
+            let has_odd = w & 1 != 0;
+            let mut tile = [[0u8; 4]; ROW_TILE_PX];
+            let tile_bytes = ROW_TILE_PX / 2;
+            for_each_row(src_rows, stride, top_down, |row| {
+                for chunk in row[..pairs].chunks(tile_bytes) {
+                    for (pair, &byte) in tile.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
+                        pair[0] = palette[usize::from(byte >> 4)];
+                        pair[1] = palette[usize::from(byte & 0x0F)];
+                    }
+                    out.extend_from_slice(&tile[..chunk.len() * 2]);
                 }
-            }
-            _ => unreachable!(),
+                if has_odd {
+                    out.push(palette[usize::from(row[pairs] >> 4)]);
+                }
+            });
+        }
+        _ => {
+            debug_assert_eq!(bpp, 8);
+            for_each_row(src_rows, stride, top_down, |row| {
+                out.extend(row[..w].iter().map(|&idx| palette[usize::from(idx)]));
+            });
         }
     }
+}
 
+fn decode_direct(
+    src_rows: &[u8],
+    hdr: &DibHeader,
+    w: usize,
+    stride: usize,
+    ico_embedded: bool,
+    out: &mut Vec<[u8; 4]>,
+) {
+    match hdr.bpp {
+        16 => decode_16bpp(src_rows, hdr, w, stride, out),
+        24 => {
+            let row_bytes = w * 3;
+            for_each_row(src_rows, stride, hdr.top_down, |row| {
+                out.extend(
+                    row[..row_bytes].as_chunks::<3>().0.iter().map(|&[b, g, r]| [r, g, b, 255]),
+                );
+            });
+        }
+        _ => {
+            debug_assert_eq!(hdr.bpp, 32);
+            decode_32bpp(src_rows, hdr, stride, ico_embedded, out);
+        }
+    }
+}
+
+fn decode_16bpp(
+    src_rows: &[u8],
+    hdr: &DibHeader,
+    w: usize,
+    stride: usize,
+    out: &mut Vec<[u8; 4]>,
+) {
+    let row_bytes = w * 2;
+    let [mr, mg, mb, ma] = hdr.masks;
+    if !hdr.has_alpha && mr.mask == 0x7C00 && mg.mask == 0x03E0 && mb.mask == 0x001F {
+        for_each_row(src_rows, stride, hdr.top_down, |row| {
+            out.extend(row[..row_bytes].as_chunks::<2>().0.iter().map(|&bytes| {
+                let word = u32::from(u16::from_le_bytes(bytes));
+                [
+                    expand5((word >> 10) & 0x1F),
+                    expand5((word >> 5) & 0x1F),
+                    expand5(word & 0x1F),
+                    255,
+                ]
+            }));
+        });
+    } else if !hdr.has_alpha && mr.mask == 0xF800 && mg.mask == 0x07E0 && mb.mask == 0x001F {
+        for_each_row(src_rows, stride, hdr.top_down, |row| {
+            out.extend(row[..row_bytes].as_chunks::<2>().0.iter().map(|&bytes| {
+                let word = u32::from(u16::from_le_bytes(bytes));
+                [
+                    expand5(word >> 11),
+                    expand6((word >> 5) & 0x3F),
+                    expand5(word & 0x1F),
+                    255,
+                ]
+            }));
+        });
+    } else if hdr.has_alpha {
+        for_each_row(src_rows, stride, hdr.top_down, |row| {
+            out.extend(row[..row_bytes].as_chunks::<2>().0.iter().map(|&bytes| {
+                let word = u32::from(u16::from_le_bytes(bytes));
+                [mr.extract(word), mg.extract(word), mb.extract(word), ma.extract(word)]
+            }));
+        });
+    } else {
+        for_each_row(src_rows, stride, hdr.top_down, |row| {
+            out.extend(row[..row_bytes].as_chunks::<2>().0.iter().map(|&bytes| {
+                let word = u32::from(u16::from_le_bytes(bytes));
+                [mr.extract(word), mg.extract(word), mb.extract(word), 255]
+            }));
+        });
+    }
+}
+
+fn decode_32bpp(
+    src_rows: &[u8],
+    hdr: &DibHeader,
+    stride: usize,
+    ico_embedded: bool,
+    out: &mut Vec<[u8; 4]>,
+) {
     // Standard 32bpp BI_RGB BMPs (including V4/V5 BGRX bitmaps and legacy ICO 32bpp DIBs)
     // often store 0 in every reserved/alpha byte when opaque; promote alpha to 255 whenever
     // every pixel has alpha == 0 under BI_RGB so BGRX bitmaps render opaque (and ICO AND masks
     // control transparency) while genuine BGRA bitmaps with non-zero alpha stay intact.
-    if hdr.bpp == 32
-        && hdr.has_alpha
-        && !any_nonzero_alpha
-        && (ico_embedded || hdr.compression == BI_RGB)
-    {
-        for px in out.as_chunks_mut::<4>().0 {
+    let promote_zero_alpha = ico_embedded || hdr.compression == BI_RGB;
+    let [mr, mg, mb, ma] = hdr.masks;
+    let is_std_bgr = mr.mask == 0x00FF_0000 && mg.mask == 0x0000_FF00 && mb.mask == 0x0000_00FF;
+    let mut alpha_or = 0u8;
+
+    if is_std_bgr && !hdr.has_alpha {
+        for_each_row(src_rows, stride, hdr.top_down, |row| {
+            out.extend(row.as_chunks::<4>().0.iter().map(|&[b, g, r, _]| [r, g, b, 255]));
+        });
+        return;
+    }
+    if is_std_bgr && ma.mask == 0xFF00_0000 {
+        if promote_zero_alpha {
+            for_each_row(src_rows, stride, hdr.top_down, |row| {
+                out.extend(row.as_chunks::<4>().0.iter().map(|&[b, g, r, a]| {
+                    alpha_or |= a;
+                    [r, g, b, a]
+                }));
+            });
+        } else {
+            for_each_row(src_rows, stride, hdr.top_down, |row| {
+                out.extend(row.as_chunks::<4>().0.iter().map(|&[b, g, r, a]| [r, g, b, a]));
+            });
+            return;
+        }
+    } else if hdr.has_alpha {
+        for_each_row(src_rows, stride, hdr.top_down, |row| {
+            out.extend(row.as_chunks::<4>().0.iter().map(|&bytes| {
+                let word = u32::from_le_bytes(bytes);
+                let a = ma.extract(word);
+                alpha_or |= a;
+                [mr.extract(word), mg.extract(word), mb.extract(word), a]
+            }));
+        });
+    } else {
+        for_each_row(src_rows, stride, hdr.top_down, |row| {
+            out.extend(row.as_chunks::<4>().0.iter().map(|&bytes| {
+                let word = u32::from_le_bytes(bytes);
+                [mr.extract(word), mg.extract(word), mb.extract(word), 255]
+            }));
+        });
+        return;
+    }
+
+    if alpha_or == 0 && promote_zero_alpha {
+        for px in out {
             px[3] = 255;
         }
     }
-    Ok((out, pixel_bytes))
 }
 
 fn decode_rle(
     data: &[u8],
-    palette: &[[u8; 4]],
+    palette: &[[u8; 4]; 256],
     w: usize,
     h: usize,
     rle4: bool,
-    out: &mut [u8],
+    out: &mut [[u8; 4]],
 ) -> Result<usize, ImageError> {
     let mut pos = 0usize;
     let mut x = 0usize;
     let mut y = 0usize; // bottom-up row index (0 = bottom)
-    let put = |out: &mut [u8], x: usize, y: usize, idx: usize| {
-        if x < w && y < h {
-            let dst_y = h - 1 - y;
-            let px = palette.get(idx).copied().unwrap_or([0, 0, 0, 255]);
-            let off = (dst_y * w + x) * 4;
-            out[off..off + 4].copy_from_slice(&px);
-        }
-    };
     while pos + 2 <= data.len() {
         let count = usize::from(data[pos]);
         let value = data[pos + 1];
         pos += 2;
         if count > 0 {
-            if rle4 {
-                let hi = usize::from(value >> 4);
-                let lo = usize::from(value & 0x0F);
-                for i in 0..count {
-                    put(out, x, y, if i % 2 == 0 { hi } else { lo });
-                    x = x.saturating_add(1);
-                }
-            } else {
-                let idx = usize::from(value);
-                for _ in 0..count {
-                    put(out, x, y, idx);
-                    x = x.saturating_add(1);
+            if y < h && x < w {
+                let take = count.min(w - x);
+                let base = (h - 1 - y) * w + x;
+                let span = &mut out[base..base + take];
+                if rle4 {
+                    let hi = palette[usize::from(value >> 4)];
+                    let lo = palette[usize::from(value & 0x0F)];
+                    let (pairs, rem) = span.as_chunks_mut::<2>();
+                    for pair in pairs {
+                        pair[0] = hi;
+                        pair[1] = lo;
+                    }
+                    if let Some(last) = rem.first_mut() {
+                        *last = hi;
+                    }
+                } else {
+                    span.fill(palette[usize::from(value)]);
                 }
             }
+            x = x.saturating_add(count);
         } else {
             match value {
                 0 => {
@@ -486,16 +654,27 @@ fn decode_rle(
                     if pos.checked_add(padded).is_none_or(|e| e > data.len()) {
                         return Err(invalid("truncated RLE absolute run"));
                     }
-                    for i in 0..n {
-                        let idx = if rle4 {
-                            let b = data[pos + i / 2];
-                            usize::from(if i % 2 == 0 { b >> 4 } else { b & 0x0F })
+                    if y < h && x < w {
+                        let take = n.min(w - x);
+                        let base = (h - 1 - y) * w + x;
+                        let span = &mut out[base..base + take];
+                        if rle4 {
+                            let (pairs, rem) = span.as_chunks_mut::<2>();
+                            let pair_count = pairs.len();
+                            for (pair, &b) in pairs.iter_mut().zip(&data[pos..pos + pair_count]) {
+                                pair[0] = palette[usize::from(b >> 4)];
+                                pair[1] = palette[usize::from(b & 0x0F)];
+                            }
+                            if let Some(last) = rem.first_mut() {
+                                *last = palette[usize::from(data[pos + pair_count] >> 4)];
+                            }
                         } else {
-                            usize::from(data[pos + i])
-                        };
-                        put(out, x, y, idx);
-                        x = x.saturating_add(1);
+                            for (dst, &idx) in span.iter_mut().zip(&data[pos..pos + take]) {
+                                *dst = palette[usize::from(idx)];
+                            }
+                        }
                     }
+                    x = x.saturating_add(n);
                     pos += padded;
                 }
             }
