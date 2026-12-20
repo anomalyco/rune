@@ -26,7 +26,7 @@ use crate::window::surface::{BackoffEvent, Missed, Presented, Win, reblend_core}
 use crate::window::surface::RedrawEvent;
 #[cfg(target_os = "macos")]
 use crate::window::surface::{
-    TIMER_FRAME, TimeoutCause, acquire_with_cause, configure,
+    TIMER_FRAME, TimeoutCause, acquire_with_cause,
     frame_needs_drawable_copy_src, sync_metal_copy_src_before_acquire, upgrade_metal_copy_src,
 };
 #[cfg(target_os = "windows")]

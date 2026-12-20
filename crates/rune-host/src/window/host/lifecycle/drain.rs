@@ -95,6 +95,7 @@ impl Host {
             || !poll_only
             || self.app.rt().shell_request.is_some()
             || self.app.rt().host.window_frame.is_some()
+            || self.app.rt().host.window_opacity.is_some()
         {
             self.revoke_metal_pose_lease();
         }

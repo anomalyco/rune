@@ -35,7 +35,7 @@ mod user;
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use paint::clear_quiet_on_expose;
 #[cfg(any(test, feature = "test-hooks"))]
-#[doc(hidden)] pub use user::{note_validated_macos_slot_wake, note_wake_pacing};
+#[doc(hidden)] pub use user::{note_validated_macos_slot_wake, note_wake_pacing, resolve_live_wake_touch};
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use window::{clear_surface_cover_on_resize, is_windows_close_chord, resolve_window_key_fallback};
 

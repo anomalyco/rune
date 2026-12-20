@@ -50,11 +50,42 @@ impl OpacitySeam for NativeOpacitySeam<'_> {
     }
 }
 
-#[inline] #[doc(hidden)] pub fn motion_moving(frame_move: &Option<FrameMove>, opacity: &crate::window::opacity::WindowOpacity) -> bool { FrameMove::moving(frame_move) || opacity.is_animating() }
-#[inline] #[doc(hidden)] pub fn motion_pending(rt: &crate::runtime::RuntimeCore, opacity: &crate::window::opacity::WindowOpacity) -> bool { rt.host.window_frame.is_some() || rt.host.window_opacity.is_some() || opacity.has_pending_live() }
+#[inline] #[doc(hidden)] pub fn frame_move_moving_core(frame_move: &Option<FrameMove>) -> bool { FrameMove::moving(frame_move) }
+#[inline] #[doc(hidden)] pub fn frame_move_pending_core(rt: &crate::runtime::RuntimeCore) -> bool { rt.host.window_frame.is_some() }
+#[inline] #[doc(hidden)] pub fn opacity_pending_core(rt: &crate::runtime::RuntimeCore, opacity: &crate::window::opacity::WindowOpacity) -> bool { rt.host.window_opacity.is_some() || opacity.has_pending_live() }
+#[inline] #[doc(hidden)] pub fn motion_moving(frame_move: &Option<FrameMove>, opacity: &crate::window::opacity::WindowOpacity) -> bool { frame_move_moving_core(frame_move) || opacity.is_animating() }
+#[inline] #[doc(hidden)] pub fn motion_pending(rt: &crate::runtime::RuntimeCore, opacity: &crate::window::opacity::WindowOpacity) -> bool { frame_move_pending_core(rt) || opacity_pending_core(rt, opacity) }
+/// Whether combined window motion or unconsumed visible pending opacity keeps pacing active.
+#[inline] #[doc(hidden)] pub const fn window_motion_keeps_pacing(hidden: bool, motion_moving: bool, opacity_pending: bool) -> bool { motion_moving || (!hidden && opacity_pending) }
+
+#[doc(hidden)] pub fn take_opacity_request_core(rt: &mut crate::runtime::RuntimeCore, opacity: &mut crate::window::opacity::WindowOpacity, start: f64, animate: bool) -> bool {
+    let (request, reduced) = (rt.host.window_opacity.take(), rt.reduced_motion);
+    let Some(request) = request else { return false };
+    opacity.set(request, start, reduced, animate);
+    opacity.take_native_dirty()
+}
+
+#[doc(hidden)] pub fn step_opacity_core(rt: &mut crate::runtime::RuntimeCore, opacity: &mut crate::window::opacity::WindowOpacity, now: f64, animate: bool) -> bool {
+    let now = opacity.clamp_step_time(now);
+    let took = take_opacity_request_core(rt, opacity, now, animate);
+    let stepped = opacity.step(now, rt.reduced_motion, animate).is_some();
+    took || stepped
+}
+
+/// Latches a standalone post-step `Tx::set_window_opacity` at `frame_secs_at - RESUME_STEP` from
+/// rest, or at `opacity.clamp_step_time(frame_secs_at)` when retargeting an in-flight fade so the
+/// prior track is never rewound. Defers when paired with a pending `window_frame`.
+#[doc(hidden)] pub fn latch_post_frame_opacity_core(rt: &mut crate::runtime::RuntimeCore, opacity: &mut crate::window::opacity::WindowOpacity, frame_secs_at: f64, animate: bool) -> bool {
+    if rt.host.window_frame.is_some() || rt.host.window_opacity.is_none() { return false; }
+    let now = opacity.clamp_step_time(frame_secs_at);
+    let start = if opacity.is_animating() { now } else { now - crate::frame::clock::RESUME_STEP };
+    take_opacity_request_core(rt, opacity, start, animate)
+}
 
 impl Host {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[inline] #[doc(hidden)] pub fn frame_move_moving(&self) -> bool { frame_move_moving_core(&self.frame_move) }
+    #[inline] #[doc(hidden)] pub fn frame_move_pending(&self) -> bool { frame_move_pending_core(self.app.rt()) }
+    #[inline] #[doc(hidden)] pub fn opacity_pending(&self) -> bool { opacity_pending_core(self.app.rt(), &self.opacity) }
     #[inline] #[doc(hidden)] pub fn opacity_moving(&self) -> bool { self.opacity.is_animating() }
     #[inline] #[doc(hidden)] pub fn window_motion_moving(&self) -> bool { motion_moving(&self.frame_move, &self.opacity) }
     #[inline] #[doc(hidden)] pub fn window_motion_pending(&self) -> bool { motion_pending(self.app.rt(), &self.opacity) }
@@ -63,16 +94,20 @@ impl Host {
         PLATFORM_SUPPORTS_OPACITY && self.shown_win().is_some_and(|w| !w.minimized() && (!self.life.covered() || self.opacity.is_zero_alpha()))
     }
     #[doc(hidden)] pub fn take_opacity_request(&mut self, start: f64, painting: bool) {
-        let rt = self.app.rt_mut();
-        let (request, reduced) = (rt.host.window_opacity.take(), rt.reduced_motion);
-        let Some(request) = request else { return };
-        self.opacity.set(request, start, reduced, painting && PLATFORM_SUPPORTS_OPACITY);
-        if self.opacity.take_native_dirty() { self.flush_window_opacity(); }
+        if take_opacity_request_core(self.app.rt_mut(), &mut self.opacity, start, painting && PLATFORM_SUPPORTS_OPACITY) {
+            self.flush_window_opacity();
+        }
     }
     #[doc(hidden)] pub fn step_opacity(&mut self, now: f64, painting: bool) {
-        self.take_opacity_request(now, painting);
-        let reduced = self.app.rt().reduced_motion;
-        if self.opacity.step(now, reduced, painting && PLATFORM_SUPPORTS_OPACITY).is_some() {
+        let now = now.max(self.frame_secs(self.clock.last()));
+        if step_opacity_core(self.app.rt_mut(), &mut self.opacity, now, painting && PLATFORM_SUPPORTS_OPACITY) {
+            self.flush_window_opacity();
+        }
+    }
+    /// Latches a standalone post-step opacity request after a quiet step without touching paired frame moves.
+    #[doc(hidden)] pub fn latch_post_frame_opacity(&mut self, frame_time: Instant) {
+        let frame_secs_at = self.frame_secs(frame_time.max(self.clock.last()));
+        if latch_post_frame_opacity_core(self.app.rt_mut(), &mut self.opacity, frame_secs_at, PLATFORM_SUPPORTS_OPACITY) {
             self.flush_window_opacity();
         }
     }

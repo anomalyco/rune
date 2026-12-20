@@ -760,7 +760,7 @@ impl WindowFrame<'_> {
             && w.surface_ok && self.may_skip_native_present(w)
             && !self.host.gpu.as_ref().is_some_and(|(_, r)| r.async_pipelines_pending())
             && !self.host.app.has_updates();
-        if !ok { return false; }
+        if !idle_gesture_tick_allows_skip(ok, self.host.opacity_moving(), self.host.opacity_pending()) { return false; }
         #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))] if w.has_pending_surface_resize() { return false; }
         #[cfg(all(target_os = "windows", feature = "media"))] if w.native.video_layers.needs_frame() { return false; }
         let (rt, now) = (self.host.app.rt(), crate::time::now());
@@ -793,3 +793,6 @@ impl WindowFrame<'_> {
 #[doc(hidden)] pub const fn gesture_pacing_eligible(gesture_active: bool, hidden: bool, live_resize: bool, async_pending: bool, platform_paced: bool) -> bool {
     gesture_active && !hidden && !live_resize && !async_pending && platform_paced
 }
+
+/// Whether an untouched idle `DisplayTick` may skip stepping without starving window opacity.
+#[inline] #[doc(hidden)] pub const fn idle_gesture_tick_allows_skip(base_ok: bool, opacity_moving: bool, opacity_pending: bool) -> bool { base_ok && !opacity_moving && !opacity_pending }
