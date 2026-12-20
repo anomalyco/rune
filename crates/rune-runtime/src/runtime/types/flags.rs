@@ -3,6 +3,8 @@
 //! Packs single-byte booleans and tiny enums into one `u32` so `Node` stays packed at
 //! 160 bytes without extra heap indirection.
 
+use rune_motion::Transition;
+
 use super::RowLayout;
 use crate::OptionAsAlt;
 use crate::el::{Flow, Pin};
@@ -175,14 +177,22 @@ impl NodeFlags {
     }
 }
 
-/// Bit-packed layout-axis metadata captured from Taffy's `CompactStyle` at flatten time so
-/// retired or post-compaction nodes never dereference unmounted Taffy slots.
+/// Bit-packed layout-axis metadata (bits `0..=1`) and inline zero-argument [`Transition`] preset
+/// tag (bits `2..=3`) captured at flatten time so retired nodes never dereference unmounted Taffy
+/// slots and common preset transitions (`none`, `identity`, `opacity`) allocate `0 B` of
+/// `NodeExtra` / `NodeCold` / `Box<Transition>`.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 #[doc(hidden)] pub struct NodeLayoutFlags(u8);
 
 impl NodeLayoutFlags {
     #[doc(hidden)] pub const STACKS_VERTICALLY: u8 = 1 << 0;
     #[doc(hidden)] pub const STACKS_FORWARD_VERTICALLY: u8 = 1 << 1;
+    const TRANSITION_SHIFT: u8 = 2;
+    const TRANSITION_MASK: u8 = 0b11 << Self::TRANSITION_SHIFT;
+    #[doc(hidden)] pub const TRANSITION_COLD: u8 = 0;
+    #[doc(hidden)] pub const TRANSITION_NONE: u8 = 1;
+    #[doc(hidden)] pub const TRANSITION_IDENTITY: u8 = 2;
+    #[doc(hidden)] pub const TRANSITION_OPACITY: u8 = 3;
 
     #[inline(always)]
     #[doc(hidden)] pub fn from_style(style: &rune_layout::CompactStyle) -> Self {
@@ -210,6 +220,51 @@ impl NodeLayoutFlags {
     #[inline(always)]
     #[doc(hidden)] pub const fn stacks_forward_vertically(self) -> bool {
         self.0 & Self::STACKS_FORWARD_VERTICALLY != 0
+    }
+
+    /// Encodes a zero-argument [`Transition`] preset into its 2-bit inline tag, or
+    /// [`Self::TRANSITION_COLD`] when the transition must remain boxed in `NodeCold::transition`.
+    #[inline]
+    #[doc(hidden)] pub fn encode_transition(t: &Transition) -> u8 {
+        if *t == Transition::none() {
+            Self::TRANSITION_NONE
+        } else if *t == Transition::identity() {
+            Self::TRANSITION_IDENTITY
+        } else if *t == Transition::opacity() {
+            Self::TRANSITION_OPACITY
+        } else {
+            Self::TRANSITION_COLD
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn is_inline_transition(t: &Transition) -> bool {
+        Self::encode_transition(t) != Self::TRANSITION_COLD
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn with_transition_tag(self, tag: u8) -> Self {
+        Self((self.0 & !Self::TRANSITION_MASK) | ((tag & 0b11) << Self::TRANSITION_SHIFT))
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn without_transition(self) -> Self {
+        Self(self.0 & !Self::TRANSITION_MASK)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn has_inline_transition(self) -> bool {
+        (self.0 & Self::TRANSITION_MASK) != 0
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn inline_transition(self) -> Option<Transition> {
+        match (self.0 & Self::TRANSITION_MASK) >> Self::TRANSITION_SHIFT {
+            Self::TRANSITION_NONE => Some(Transition::none()),
+            Self::TRANSITION_IDENTITY => Some(Transition::identity()),
+            Self::TRANSITION_OPACITY => Some(Transition::opacity()),
+            _ => None,
+        }
     }
 }
 

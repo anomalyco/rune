@@ -120,6 +120,7 @@ fn assert_nodes_match(
         assert_eq!(a.ime_option_as_alt(), b.ime_option_as_alt(), "node {i} ime_option_as_alt");
         assert_eq!(a.ime_purpose(), b.ime_purpose(), "node {i} ime_purpose");
         assert_eq!(a.cold.is_empty(), b.cold.is_empty(), "node {i} cold empty");
+        assert_eq!(a.transition(), b.transition(), "node {i} transition");
         assert_eq!(a.trace_namespace, b.trace_namespace, "node {i} trace_namespace");
         assert_eq!(a.above.as_ref().map(|x| (&x.key, x.side, x.align, x.gap)), b.above.as_ref().map(|x| (&x.key, x.side, x.align, x.gap)), "node {i} above");
         assert_eq!(a.matched, b.matched, "node {i} matched");
@@ -223,7 +224,8 @@ fn cold_packing_handles_el_only_cold_meta_only_and_shared_clones() {
     assert!(cold_packed.focus.enabled);
     assert_eq!(cold_packed.label.as_deref(), Some("Core"));
     assert_eq!(cold_packed.help.as_deref(), Some("Core tip"));
-    assert!(cold_packed.transition.is_some());
+    assert_eq!(cold_packed.transition(), Some(crate::Transition::opacity()));
+    assert!(cold_packed.cold.transition.is_none(), "preset Transition::opacity must stay inline");
     let disabled_core = by_key(&owned_unique, "disabled-core");
     assert!(!disabled_core.cold.is_empty());
     assert!(disabled_core.cold.rare.is_empty(), "disabled stays in core NodeCold");
@@ -1000,4 +1002,90 @@ fn plain_same_slot_reuse_handles_multi_leaf_rows() {
         0,
         "child whose old parent had line_widget must not reuse across parent change"
     );
+}
+
+#[test]
+fn inline_transition_presets_skip_node_cold_and_preserve_semantics() {
+    let custom = crate::Transition::scale(0.9);
+    let tree = col()
+        .key("root")
+        .size(200.0, 120.0)
+        .child(el().key("unset").size(20.0, 20.0))
+        .child(el().key("none").size(20.0, 20.0).transition(crate::Transition::none()))
+        .child(el().key("ident").size(20.0, 20.0).transition(crate::Transition::identity()))
+        .child(el().key("opac").size(20.0, 20.0).transition(crate::Transition::opacity()))
+        .child(el().key("labeled").size(20.0, 20.0).label("L").transition(crate::Transition::none()))
+        .child(el().key("custom").size(20.0, 20.0).transition(custom));
+
+    let cloned = tree.clone();
+    let (borrowed, tb, taffy_b) = run_flatten(&tree, None);
+    let (owned_shared, ts, taffy_s) = run_flatten(cloned, None);
+    let (owned, to, taffy_o) = run_flatten(tree, None);
+    assert_nodes_match(&owned_shared, &ts, &borrowed, &tb, Some(&taffy_s), Some(&taffy_b));
+    assert_nodes_match(&owned, &to, &borrowed, &tb, Some(&taffy_o), Some(&taffy_b));
+
+    let by_key = |k: &str| owned.iter().find(|n| n.key.as_deref() == Some(k)).unwrap();
+    for (k, expected) in [
+        ("none", crate::Transition::none()),
+        ("ident", crate::Transition::identity()),
+        ("opac", crate::Transition::opacity()),
+    ] {
+        let n = by_key(k);
+        assert!(n.cold.0.is_none(), "{k}: preset transition must allocate neither NodeExtra nor NodeCold");
+        assert!(n.has_inline_transition());
+        assert_eq!(n.transition(), Some(expected));
+    }
+    assert!(!by_key("unset").has_inline_transition());
+    assert_eq!(by_key("unset").transition(), None);
+
+    let labeled = by_key("labeled");
+    assert!(!labeled.cold.is_empty());
+    assert!(labeled.cold.transition.is_none(), "preset transition alongside label must not box Transition");
+    assert_eq!(labeled.transition(), Some(crate::Transition::none()));
+
+    let custom_node = by_key("custom");
+    assert!(!custom_node.has_inline_transition());
+    assert_eq!(custom_node.cold.transition.as_deref(), Some(&custom));
+    assert_eq!(custom_node.transition(), Some(custom));
+
+    // Toggling between unset and inline presets invalidates paint epoch, skips stale plain_reuse,
+    // and keeps `None` distinct from `Some(Transition::opacity())` (quiet_row in growth stacks).
+    struct S { mode: u8, show_animated: bool }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let item = el().key("item").size(40.0, 20.0).fill(Color::WHITE);
+        let item = match s.mode {
+            1 => item.transition(crate::Transition::none()),
+            2 => item.transition(crate::Transition::identity()),
+            3 => item.transition(crate::Transition::opacity()),
+            _ => item,
+        };
+        let mut stack = col().key("stack").w_full().growth(GrowthSpec::default());
+        if s.show_animated {
+            stack = stack
+                .child(el().key("row-unset").size(40.0, 20.0).fill(Color::WHITE))
+                .child(el().key("row-opac").size(40.0, 20.0).fill(Color::WHITE).transition(crate::Transition::opacity()));
+        }
+        col().key("root").size(200.0, 200.0).child(item).child(stack)
+    }
+    let mut rt = crate::Runtime::new(S { mode: 1, show_animated: false }, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let item_epoch = |rt: &crate::Runtime<S>| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("item")).unwrap().epoch;
+    let e_none = item_epoch(&rt);
+
+    plain_reuse::reset_plain_slot_reuse_hits();
+    rt.update(|s, tx| { tx.instant(); s.mode = 0; });
+    rt.frame(1.0 / 60.0);
+    assert_ne!(item_epoch(&rt), e_none, "clearing inline Transition::none must bump epoch");
+    assert_eq!(plain_reuse::plain_slot_reuse_hits(), 0, "unset node must not plain-reuse inline Transition::none slot");
+    let e_unset = item_epoch(&rt);
+
+    rt.update(|s, tx| { tx.instant(); s.mode = 3; });
+    rt.frame(2.0 / 60.0);
+    assert_ne!(item_epoch(&rt), e_unset, "setting inline Transition::opacity must bump epoch");
+
+    rt.update(|s, tx| { tx.animated(); s.show_animated = true; });
+    rt.frame(3.0 / 60.0);
+    let id_of = |k: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id;
+    assert_eq!(rt.scene.phase(id_of("row-unset")), Some(PresencePhase::Present));
+    assert!(matches!(rt.scene.phase(id_of("row-opac")), Some(PresencePhase::Entering)));
 }

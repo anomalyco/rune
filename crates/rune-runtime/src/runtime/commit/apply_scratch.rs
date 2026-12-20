@@ -106,7 +106,7 @@ use super::*;
     let parent_id = parent_idx.map(|p| nodes[p].id);
     let pslot = resolve_parent_slot(parent_slots, nodes, scene, parent_idx);
     let rv = if fit_ride != 0.0 && rides_y.get(i).copied().unwrap_or(false) { fit_ride } else { 0.0 };
-    let tr = n.cold.get().and_then(|c| c.transition.as_deref().copied());
+    let tr = n.transition();
     let slot = scene.insert_lazy_resting(
         id,
         parent_id,

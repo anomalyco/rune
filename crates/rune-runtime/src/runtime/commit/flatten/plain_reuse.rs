@@ -292,7 +292,7 @@ fn plain_node_matches(
 ) -> bool {
     if old.is_moved_stub()
         || old.has_table_overflow()
-        || old.cold.get().is_some()
+        || old.cold.get().is_some() || old.has_inline_transition()
         || (!is_virtual && !el.cold.is_empty())
         || el.cold.has_memo()
         || !plain_handlers_match(&el.handlers, &old.handlers)
@@ -430,7 +430,7 @@ fn match_plain_root(
             return false;
         }
         let r = &t.memo_ctx.old_nodes[oi];
-        if r.is_moved_stub() || r.cold.get().is_some() || r.key.as_deref() != Some(k) {
+        if r.is_moved_stub() || r.cold.get().is_some() || r.has_inline_transition() || r.key.as_deref() != Some(k) {
             return false;
         }
         r.parent()
@@ -470,7 +470,7 @@ fn match_plain_root(
     // `!old_root.cold.get().is_some()` also proves `old_root` was not a relocated portal root
     // (every portal root populates `NodeRare::portal.meta`), so its path is strictly
     // `node_path(old_parent.path, old_root.key, ordinal)`.
-    if old_root.is_moved_stub() || old_root.cold.get().is_some() {
+    if old_root.is_moved_stub() || old_root.cold.get().is_some() || old_root.has_inline_transition() {
         return None;
     }
     // Reject reuse if the old parent was a text node (e.g. `line_widgets` parent promoting
@@ -603,7 +603,7 @@ fn record_reused_span(
         && t.memo_ctx.old_nodes[last.old_start].parent() == m.old_root_parent
         && t.nodes[last.new_start].virtual_mount() == m.new_vm
         && t.nodes[last.new_start].key.as_deref().is_some()
-        && t.nodes[last.new_start].cold.get().is_none()
+        && t.nodes[last.new_start].cold.get().is_none() && !t.nodes[last.new_start].has_inline_transition()
         && !has_modal_handler(&t.nodes[last.new_start].handlers)
         && t.nodes[last.new_start].flow() == crate::el::Flow::Ltr
         && !t.nodes[last.new_start].virtual_list()
@@ -657,7 +657,7 @@ fn match_plain_same_slot(
             let old_child = &old_nodes[oi + 1 + k];
             if !child.children.is_empty()
                 || old_child.parent() != Some(oi)
-                || old_child.cold.get().is_some()
+                || old_child.cold.get().is_some() || old_child.has_inline_transition()
                 || old_child.key.as_deref() != child.key.as_deref()
             {
                 return None;

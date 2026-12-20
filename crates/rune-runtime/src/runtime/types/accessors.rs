@@ -251,7 +251,7 @@ impl Node {
             hover_within_idx: NodeTables::NO_HOVER_WITHIN,
             motion_idx: if old.motion_idx == NodeTables::OVERFLOW { NodeTables::DEFAULT_MOTION } else { old.motion_idx },
             geom_flags: old.geom_flags,
-            layout_flags: old.layout_flags,
+            layout_flags: old.layout_flags.without_transition(),
             lang_idx: NodeTables::NO_LANG,
         }
     }
@@ -264,6 +264,21 @@ impl Node {
     #[inline(always)]
     #[doc(hidden)] pub const fn stacks_forward_vertically(&self) -> bool {
         self.layout_flags.stacks_forward_vertically()
+    }
+
+    /// Whether this node carries a preset `El::transition` inline inside `layout_flags`.
+    #[inline(always)]
+    #[doc(hidden)] pub const fn has_inline_transition(&self) -> bool {
+        self.layout_flags.has_inline_transition()
+    }
+
+    /// Explicit `El::transition` attached to this node: reads the 2-bit inline preset tag first,
+    /// falling back to `NodeCold::transition` for custom transitions.
+    #[inline(always)]
+    #[doc(hidden)] pub fn transition(&self) -> Option<rune_motion::Transition> {
+        self.layout_flags
+            .inline_transition()
+            .or_else(|| self.cold.get().and_then(|c| c.transition.as_deref().copied()))
     }
 
     /// Its hover track's curves: its own explicit `El::hover_motion`, else the inherited

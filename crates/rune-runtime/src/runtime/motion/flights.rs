@@ -138,8 +138,7 @@ impl tracks::MotionState {
             for (key, from) in old.into_iter().rev() {
                 if let Some(i) = matched_arrival_index(&by_id, &key, from, nodes, tree, scene) {
                     if nodes[i]
-                        .transition
-                        .as_deref()
+                        .transition()
                         .is_some_and(|t| t.insertion == rune_motion::Effect::IDENTITY && t.springs.enter == rune_motion::Spring::NONE)
                     {
                         scene.enter_now(nodes[i].id);

@@ -3,7 +3,7 @@
 
 use super::source::ColdMeta;
 use super::*;
-use crate::runtime::types::NodeRare;
+use crate::runtime::types::{NodeLayoutFlags, NodeRare};
 
 #[inline]
 fn needs_node_rare_meta(meta: &ColdMeta) -> bool {
@@ -29,7 +29,7 @@ fn needs_node_cold_core(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
         || c.label.is_some()
         || c.a11y != crate::el::A11y::default()
         || c.help.is_some()
-        || c.transition.is_some()
+        || c.transition.as_deref().is_some_and(|t| !NodeLayoutFlags::is_inline_transition(t))
         || c.scroll.is_some()
         || c.scroll_axes != crate::el::ScrollAxes::Y
         || c.help_cut
@@ -181,8 +181,21 @@ macro_rules! take_help {
 }
 
 macro_rules! take_rare_transition {
-    (move, $e:expr) => { if $e.is_empty() { None } else { $e.into_owned().transition } };
-    (clone, $e:expr) => { $e.transition.clone() };
+    (move, $e:expr) => {
+        if $e.get().and_then(|r| r.transition.as_deref()).is_some_and(|t| !NodeLayoutFlags::is_inline_transition(t)) {
+            $e.into_owned().transition
+        } else {
+            None
+        }
+    };
+    (clone, $e:expr) => {
+        $e.get().and_then(|r| r.transition.as_deref()).filter(|t| !NodeLayoutFlags::is_inline_transition(t)).map(|t| Box::new(*t))
+    };
+}
+
+macro_rules! take_cold_transition {
+    (move, $e:expr) => { $e.filter(|t| !NodeLayoutFlags::is_inline_transition(t)) };
+    (clone, $e:expr) => { $e.as_deref().filter(|t| !NodeLayoutFlags::is_inline_transition(t)).map(|t| Box::new(*t)) };
 }
 
 macro_rules! take_portal {
@@ -207,7 +220,7 @@ macro_rules! node_cold_from {
                 crate::el::mirror_shadows(&mut st.shadows);
             }
             let matched = take_field!($mode, r.matched).map(|id| (id, r.motion));
-            let transition = take_field!($mode, r.transition);
+            let transition = take_cold_transition!($mode, r.transition);
             (crate::cold::Cold::from_owned(NodeRare {
                 custom_role: $m.custom_role,
                 input: $m.input,

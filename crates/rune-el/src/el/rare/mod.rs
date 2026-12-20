@@ -233,11 +233,123 @@ const MAX_EL_COLD_POOL_LEN: usize = 1_024;
 /// idle `rest()`).
 const MAX_EL_COLD_SLOT_POOL_LEN: usize = 512;
 
+const SHARED_TRANSITION_COUNT: usize = 3;
+
+struct SharedTransitionCache {
+    slots: [Option<Rc<ElColdSlotInner>>; SHARED_TRANSITION_COUNT],
+    hook_registered: bool,
+}
+
+impl SharedTransitionCache {
+    const fn new() -> Self {
+        Self { slots: [None, None, None], hook_registered: false }
+    }
+}
+
 rune_core::tls::thread_local! {
     static EL_COLD_POOL: RefCell<ColdRcPool<ElCold>> =
         const { RefCell::new(ColdRcPool::new(&COLD_POOL_GAUGE)) };
     static EL_COLD_SLOT_POOL: RefCell<ColdRcPool<ElColdSlotInner>> =
         const { RefCell::new(ColdRcPool::new(&COLD_POOL_GAUGE)) };
+    static SHARED_TRANSITION_CACHE: RefCell<SharedTransitionCache> =
+        const { RefCell::new(SharedTransitionCache::new()) };
+}
+
+#[inline]
+fn transition_preset_index(t: &Transition) -> Option<usize> {
+    if *t == Transition::none() {
+        Some(0)
+    } else if *t == Transition::identity() {
+        Some(1)
+    } else if *t == Transition::opacity() {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn clear_shared_transition_slots() {
+    let drained = SHARED_TRANSITION_CACHE
+        .try_with(|cell| {
+            let mut cache = cell.try_borrow_mut().ok()?;
+            Some(std::mem::take(&mut cache.slots))
+        })
+        .ok()
+        .flatten();
+    drop(drained);
+}
+
+#[cold]
+#[inline(never)]
+fn register_shared_transition_hook_cold() {
+    rune_core::rest_hooks::register_thread_rest_hook(clear_shared_transition_slots);
+}
+
+#[cold]
+#[inline(never)]
+fn build_shared_transition_slot(idx: usize) -> Rc<ElColdSlotInner> {
+    let t = match idx {
+        0 => Transition::none(),
+        1 => Transition::identity(),
+        _ => Transition::opacity(),
+    };
+    let mut cold = ElCold::EMPTY.clone();
+    cold.rare.transition = Some(Box::new(t));
+    Rc::new(ElColdSlotInner::Cold(cold))
+}
+
+fn shared_transition_slot(idx: usize) -> Option<Rc<ElColdSlotInner>> {
+    let existing = SHARED_TRANSITION_CACHE
+        .try_with(|cell| cell.try_borrow().ok()?.slots[idx].as_ref().map(Rc::clone))
+        .ok()
+        .flatten();
+    if existing.is_some() {
+        return existing;
+    }
+    let built = build_shared_transition_slot(idx);
+    let mut need_hook = false;
+    let mut installed = None;
+    SHARED_TRANSITION_CACHE
+        .try_with(|cell| {
+            if let Ok(mut cache) = cell.try_borrow_mut() {
+                if !cache.hook_registered {
+                    cache.hook_registered = true;
+                    need_hook = true;
+                }
+                let entry = cache.slots[idx].get_or_insert_with(|| Rc::clone(&built));
+                installed = Some(Rc::clone(entry));
+            }
+        })
+        .ok();
+    if need_hook {
+        register_shared_transition_hook_cold();
+    }
+    installed
+}
+
+fn is_shared_transition_slot(rc: &Rc<ElColdSlotInner>) -> bool {
+    SHARED_TRANSITION_CACHE
+        .try_with(|cell| {
+            cell.try_borrow().is_ok_and(|cache| {
+                cache.slots.iter().any(|s| s.as_ref().is_some_and(|e| Rc::ptr_eq(e, rc)))
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn is_shared_transition_rare(rare: &Cold<ElRare>) -> bool {
+    SHARED_TRANSITION_CACHE
+        .try_with(|cell| {
+            cell.try_borrow().is_ok_and(|cache| {
+                cache.slots.iter().any(|s| {
+                    matches!(
+                        s.as_deref(),
+                        Some(ElColdSlotInner::Cold(c)) if Cold::ptr_eq(&c.rare, rare)
+                    )
+                })
+            })
+        })
+        .unwrap_or(false)
 }
 
 fn clear_el_cold_pool() {
@@ -499,6 +611,46 @@ impl ElColdSlot {
     #[inline(always)]
     #[doc(hidden)] pub fn is_empty(&self) -> bool {
         self.get().is_none()
+    }
+
+    /// Stores `t`, sharing a per-thread singleton slot/rare payload for the zero-argument presets
+    /// (`Transition::none`, `Transition::identity`, `Transition::opacity`) so repeated builders
+    /// allocate `0 B` after warmup while preserving exact `ElCold`/`ElRare` visibility.
+    #[inline]
+    #[doc(hidden)] pub fn set_transition(&mut self, t: Transition) {
+        if self
+            .get()
+            .and_then(|c| c.rare.get())
+            .and_then(|r| r.transition.as_deref())
+            == Some(&t)
+        {
+            return;
+        }
+        if let Some(idx) = transition_preset_index(&t) {
+            self.set_shared_transition_preset(idx, t);
+            return;
+        }
+        self.get_mut().transition = Some(Box::new(t));
+    }
+
+    #[inline(never)]
+    fn set_shared_transition_preset(&mut self, idx: usize, t: Transition) {
+        let Some(shared) = shared_transition_slot(idx) else {
+            self.get_mut().transition = Some(Box::new(t));
+            return;
+        };
+        if self.0.as_ref().is_none_or(is_shared_transition_slot) {
+            self.0 = Some(shared);
+            return;
+        }
+        let c = self.get_mut();
+        if (c.rare.is_empty() || is_shared_transition_rare(&c.rare))
+            && let ElColdSlotInner::Cold(sc) = shared.as_ref()
+        {
+            c.rare = sc.rare.clone();
+            return;
+        }
+        c.transition = Some(Box::new(t));
     }
 
     #[inline] pub(crate) fn is_secure_cold(&self) -> bool { self.get().is_some_and(ElCold::is_secure) }
@@ -1256,5 +1408,52 @@ mod pool_tests {
         rune_core::rest_hooks::run_thread_rest_hooks();
         assert_eq!(cold_rc_pool_stats(&EL_COLD_POOL), (0, 0, 0));
         assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL), (0, 0, 0));
+    }
+
+    #[test]
+    fn shared_transition_presets_reuse_slots_and_drain_on_rest() {
+        clear_el_cold_slot_pool();
+        clear_shared_transition_slots();
+
+        for preset in [Transition::none(), Transition::identity(), Transition::opacity()] {
+            let mut a = ElColdSlot::NONE;
+            let mut b = ElColdSlot::NONE;
+            a.set_transition(preset);
+            b.set_transition(preset);
+            assert!(ElColdSlot::cold_ptr_eq(&a, &b));
+            assert_eq!(a.transition.as_deref(), Some(&preset));
+
+            // CoW-mutating `ElCold` keeps the shared `ElRare` singleton intact.
+            a.get_mut().help_cut = true;
+            assert!(!ElColdSlot::cold_ptr_eq(&a, &b));
+            assert!(Cold::ptr_eq(&a.rare, &b.rare));
+            assert!(!b.help_cut);
+
+            // Setting a preset on an existing `ElCold` with empty `rare` shares `ElRare`.
+            let mut c = ElColdSlot::NONE;
+            c.get_mut().help_open = true;
+            c.set_transition(preset);
+            assert!(Cold::ptr_eq(&c.rare, &b.rare));
+        }
+
+        // Swapping presets on a bare slot stays on the shared singleton and never populates the pool.
+        clear_el_cold_slot_pool();
+        let mut s = ElColdSlot::NONE;
+        s.set_transition(Transition::none());
+        let none_slot = s.clone();
+        s.set_transition(Transition::identity());
+        assert!(!ElColdSlot::cold_ptr_eq(&s, &none_slot));
+        assert_eq!(s.transition.as_deref(), Some(&Transition::identity()));
+        drop(none_slot);
+        drop(s);
+
+        // Shared singletons never enter `EL_COLD_SLOT_POOL` while cached.
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL).0, 0);
+
+        rune_core::rest_hooks::run_thread_rest_hooks();
+        let live_slots = SHARED_TRANSITION_CACHE
+            .try_with(|cell| cell.borrow().slots.iter().filter(|s| s.is_some()).count())
+            .unwrap();
+        assert_eq!(live_slots, 0, "rest hooks must drain shared transition singletons");
     }
 }

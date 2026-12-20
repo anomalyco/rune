@@ -73,7 +73,7 @@ const SYSTEM_BAR_TITLE_PAD: f32 = 12.0;
 /// not register `LAYER_EFFECTS_HOOK` solely to suppress mount/unmount fades.
 #[inline]
 pub fn no_transition(mut e: El) -> El {
-    e.cold_mut().transition = Some(Box::new(crate::Transition::none()));
+    e.cold.set_transition(crate::Transition::none());
     e
 }
 
