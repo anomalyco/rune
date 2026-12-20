@@ -88,7 +88,7 @@ const POOL: &str = "\
     \u{44F}\u{43A}\u{438}  \u{430}\u{431}\u{43E} , or  yoki  ho\u{1EB7}c , tabi  t\u{E0}b\u{ED}  \
     \u{6216} \u{6216}\
 ";
-const POOL_OFFS: [u16; 284] = [
+static POOL_OFFS: [u16; 284] = [
     0, 0, 2, 6, 11, 15, 19, 27, 30, 41, 44, 49, 57, 61, 65, 69,
     80, 84, 96, 107, 110, 115, 119, 128, 136, 140, 151, 161, 168, 174, 178, 183,
     192, 200, 203, 210, 216, 224, 230, 235, 240, 244, 249, 255, 261, 265, 269, 278,
@@ -110,7 +110,7 @@ const POOL_OFFS: [u16; 284] = [
 ];
 
 /// `[middle, end_between, pair_between_or_same]` indices into `POOL`.
-const AND_PATS: [[u16; 3]; 115] = [
+static AND_PATS: [[u16; 3]; 115] = [
     [1,2,SAME_AS_END], [1,3,4], [5,6,SAME_AS_END], [7,7,SAME_AS_END], [1,8,SAME_AS_END], [1,9,SAME_AS_END],
     [1,10,SAME_AS_END], [1,11,SAME_AS_END], [1,12,SAME_AS_END], [1,13,SAME_AS_END], [1,14,SAME_AS_END], [1,15,SAME_AS_END],
     [1,16,SAME_AS_END], [1,17,18], [1,19,SAME_AS_END], [1,20,21], [1,22,23], [1,24,SAME_AS_END],
@@ -133,7 +133,7 @@ const AND_PATS: [[u16; 3]; 115] = [
     [1,152,153],
 ];
 
-const OR_PATS: [[u16; 3]; 106] = [
+static OR_PATS: [[u16; 3]; 106] = [
     [1,154,SAME_AS_END], [1,155,156], [5,157,SAME_AS_END], [158,158,SAME_AS_END], [1,159,SAME_AS_END], [1,160,SAME_AS_END],
     [1,161,162], [1,163,SAME_AS_END], [1,164,SAME_AS_END], [1,165,SAME_AS_END], [1,166,SAME_AS_END], [1,167,159],
     [1,168,SAME_AS_END], [1,169,SAME_AS_END], [1,170,160], [1,171,172], [1,173,SAME_AS_END], [1,174,175],
@@ -161,7 +161,7 @@ const AND_KEYS: &[u8] = b"\
     cnsdshnsiskslsosqsrsr-Latnsusvswsyrtatetgthtitktotrttugukunduruzvecvixnryoyrlyueyue-Hanszhzh-HKz\
     h-Hantzh-MOzu\
 ";
-const AND_OFFS: [u16; 148] = [
+static AND_OFFS: [u16; 148] = [
     0, 2, 4, 6, 8, 10, 13, 15, 17, 19, 21, 24, 26, 28, 31, 33,
     40, 42, 45, 48, 50, 53, 55, 57, 59, 61, 64, 67, 69, 71, 73, 79,
     84, 86, 88, 90, 92, 94, 101, 103, 106, 108, 110, 112, 114, 116, 118, 120,
@@ -190,7 +190,7 @@ const OR_KEYS: &[u8] = b"\
     yakxv-Telukyloltlvmimkmlmnmrmsmynenlnoorpapcmplpsptqurmroruscscnsdshnsiskslsosqsrsr-Latnsvswsyrt\
     atetgthtitktotrttukunduruzvecvixnryoyrlyueyue-Hanszhzh-Hant\
 ";
-const OR_OFFS: [u16; 133] = [
+static OR_OFFS: [u16; 133] = [
     0, 2, 4, 6, 8, 10, 13, 15, 17, 19, 21, 24, 26, 28, 30, 32,
     35, 38, 40, 43, 45, 47, 49, 51, 54, 56, 62, 67, 69, 71, 73, 75,
     77, 84, 86, 89, 91, 93, 95, 97, 99, 101, 103, 105, 107, 114, 116, 119,

@@ -4,7 +4,7 @@ use crate::error::FontError;
 
 /// Adobe Standard Encoding (Technical Note #5176, Appendix B): maps 8-bit character code to SID.
 #[rustfmt::skip]
-const STANDARD_ENCODING: [u8; 256] = [
+static STANDARD_ENCODING: [u8; 256] = [
       0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
       0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
       1,   2,   3,   4,   5,   6,   7,   8,   9,  10,  11,  12,  13,  14,  15,  16,

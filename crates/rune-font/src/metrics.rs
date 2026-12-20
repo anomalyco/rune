@@ -736,7 +736,7 @@ fn post_extra_bytes(strings: &[u8], target: usize) -> Option<&[u8]> {
 }
 
 #[rustfmt::skip]
-const DEFAULT_GLYPH_NAMES: [&str; 258] = [
+static DEFAULT_GLYPH_NAMES: [&str; 258] = [
     ".notdef", ".null", "nonmarkingreturn", "space", "exclam", "quotedbl", "numbersign", "dollar",
     "percent", "ampersand", "quotesingle", "parenleft", "parenright", "asterisk", "plus", "comma",
     "hyphen", "period", "slash", "zero", "one", "two", "three", "four", "five", "six", "seven",

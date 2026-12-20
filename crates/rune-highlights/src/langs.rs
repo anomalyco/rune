@@ -2,7 +2,7 @@
 //! `@pierre/highlights` 0.7.0.
 
 /// Every name and alias Highlights accepts (lowercase), sorted, with its lexer's id.
-pub(crate) const ALIASES: [(&str, u8); 447] = [
+pub(crate) static ALIASES: [(&str, u8); 447] = [
     ("1c", 20), ("1c-query", 150), ("abap", 1), ("actionscript", 174), ("actionscript-3", 174), ("ada", 2),
     ("adb", 2), ("adoc", 9), ("ads", 2), ("ahk", 3), ("ahk1", 3), ("ahk2", 3),
     ("angular-html", 4), ("angular-ts", 174), ("apache", 5), ("apacheconf", 5), ("apex", 6), ("apl", 7),

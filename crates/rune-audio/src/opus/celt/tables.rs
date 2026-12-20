@@ -86,7 +86,7 @@ pub(super) const BETA_COEF: [f32; 4] = [
 pub(super) const BETA_INTRA: f32 = 4_915.0 / 32_768.0;
 
 /// Bit-allocation template matrix (11 rows × 21 bands, units of 1/32 bit/sample).
-pub(super) const BAND_ALLOCATION: [i32; 231] = [
+pub(super) static BAND_ALLOCATION: [i32; 231] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 90, 80, 75, 69, 63, 56, 49, 40,
     34, 29, 20, 18, 10, 0, 0, 0, 0, 0, 0, 0, 0, 110, 100, 90, 84, 78, 71, 65, 58, 51, 45, 39, 32,
     26, 20, 12, 0, 0, 0, 0, 0, 0, 118, 110, 103, 93, 86, 80, 75, 70, 65, 59, 53, 47, 40, 31, 23,
@@ -101,7 +101,7 @@ pub(super) const BAND_ALLOCATION: [i32; 231] = [
 ];
 
 /// Coarse-energy Laplace PDF parameters `[lm][intra][2 * band + {0: p0_q8, 1: decay_q8}]`.
-pub const E_PROB_MODEL: [[[u8; 42]; 2]; 4] = [
+pub static E_PROB_MODEL: [[[u8; 42]; 2]; 4] = [
     [
         [
             72, 127, 65, 129, 66, 128, 65, 128, 64, 128, 62, 128, 64, 128, 64, 128, 92, 78, 92, 79,
@@ -171,7 +171,7 @@ pub(super) const CACHE_INDEX: [i16; 105] = [
 ];
 
 /// Packed PVQ bit-cost table (1/8-bit units minus 1; first byte of each row is max pseudo-pulse).
-pub(super) const CACHE_BITS: [u8; 392] = [
+pub(super) static CACHE_BITS: [u8; 392] = [
     40, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
     7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 40, 15, 23, 28, 31, 34, 36, 38, 39, 41, 42, 43, 44, 45, 46, 47,
     47, 49, 50, 51, 52, 53, 54, 55, 55, 57, 58, 59, 60, 61, 62, 63, 63, 65, 66, 67, 68, 69, 70, 71,
@@ -207,7 +207,7 @@ pub(super) const CACHE_CAPS: [u8; 168] = [
 ];
 
 /// Rising 120-sample CELT Vorbis-slope overlap window (`sin(pi/2 * sin^2(pi/2 * (i+0.5)/120))`).
-pub const WINDOW120: [f32; 120] = [
+pub static WINDOW120: [f32; 120] = [
     0.000067286965,
     0.00060551346,
     0.001681597,
