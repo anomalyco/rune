@@ -18,7 +18,7 @@ use crate::solver::root::clear_hidden_subtree;
 use crate::solver::{LayoutSolver, StepOutcome};
 use crate::types::{
     AlignContent, AlignItems, AlignItemsKeyword, Baselines,
-    BoxGenerationMode, BoxSizing, Direction, FlexDirection, JustifyContent, Layout, LayoutInput,
+    BoxGenerationMode, BoxSizing, Direction, FlexDirection, JustifyContent, LayoutInput,
     LayoutOutput, OofCandidates, OofPositioningArea, Overflow, RequestedAxis, RunMode,
     SizingMode,
 };
@@ -637,7 +637,6 @@ fn finish_flex(
     for order in 0..c_len {
         let child = crate::store::SlotId(solver.store.curr_children[c_start + order]);
         if solver.store.styles[child.0 as usize].box_generation_mode() == BoxGenerationMode::None {
-            solver.store.set_box_layout(child.0 as usize, &Layout::with_order(order as u32));
             clear_hidden_subtree(solver.store, child);
         }
     }

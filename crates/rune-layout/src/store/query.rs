@@ -6,7 +6,9 @@ use crate::geom::Size;
 use crate::style::LayoutStyle;
 use crate::types::{ClearState, DetailedGridInfo, DetailedLayoutInfo, Display, Layout};
 
-use super::slot::{ANCESTORS_STALE_BIT, BoxLayout, MUTATED_BIT, SlotChildIter, SlotId};
+use super::slot::{
+    ANCESTORS_STALE_BIT, BoxLayout, HIDDEN_CLEARED_BIT, MUTATED_BIT, SlotChildIter, SlotId,
+};
 use super::{
     CommitPhase, LayoutStore, PARKED, PARKED_STAGED, ParkedSlotLayout, UNMOUNTED,
     UniformDirtyEvent, invalidate_uniform_grid_ancestor, is_mounted,
@@ -174,10 +176,24 @@ impl LayoutStore {
     /// Restores every slot overwritten since the last `clear_box_written` back to its saved
     /// pre-commit `BoxLayout` and resets the dirty bitset (used for in-place reflow rollback).
     pub fn restore_prev_boxes(&mut self) {
-        let prev = self.prev_boxes.get_mut();
-        for &(idx, old_box) in prev.iter() {
-            if let Some(slot) = self.boxes.get_mut(idx as usize) {
-                *slot = old_box;
+        if self.hidden_cleared_count != 0 {
+            for i in 0..self.prev_boxes.get_mut().len() {
+                let (idx, old_box) = self.prev_boxes.get_mut()[i];
+                let slot_idx = idx as usize;
+                if slot_idx < self.boxes.len() {
+                    self.boxes[slot_idx] = old_box;
+                    if self.hidden_cleared_count != 0 && !old_box.bit_eq(&BoxLayout::ZERO) {
+                        self.clear_hidden_cleared(slot_idx);
+                        self.clear_hidden_cleared_ancestors(idx);
+                    }
+                }
+            }
+        } else {
+            let prev = self.prev_boxes.get_mut();
+            for &(idx, old_box) in prev.iter() {
+                if let Some(slot) = self.boxes.get_mut(idx as usize) {
+                    *slot = old_box;
+                }
             }
         }
         self.clear_box_written();
@@ -261,8 +277,10 @@ impl LayoutStore {
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn clear_box_layout(&mut self, idx: usize) {
-        self.mark_box_written(idx);
-        self.boxes[idx] = BoxLayout::ZERO;
+        if !self.boxes[idx].bit_eq(&BoxLayout::ZERO) {
+            self.mark_box_written(idx);
+            self.boxes[idx] = BoxLayout::ZERO;
+        }
         if !self.uniform_grids.is_empty() {
             self.uniform_grids.remove(&(idx as u64));
         }
@@ -274,6 +292,7 @@ impl LayoutStore {
         if !self.boxes[idx].bit_eq(&next) {
             self.mark_box_written(idx);
             self.boxes[idx] = next;
+            self.clear_hidden_cleared(idx);
         }
     }
 
@@ -282,6 +301,57 @@ impl LayoutStore {
         if self.boxes[idx].x.to_bits() != next_x.to_bits() {
             self.mark_box_written(idx);
             self.boxes[idx].x = next_x;
+            self.clear_hidden_cleared(idx);
+        }
+    }
+
+    /// Marks hidden slot `idx` as having `BoxLayout::ZERO`, no `uniform_grids` entry, and
+    /// cleared boxes, `uniform_grids`, and caches across all strict descendants.
+    ///
+    /// Skipped during `PartialFlattening`; aborted partial commits conservatively clear all
+    /// `HIDDEN_CLEARED_BIT` flags, and committed ones re-flag on the next hidden clear.
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(crate) fn set_hidden_cleared(&mut self, idx: usize) {
+        if self.phase != CommitPhase::PartialFlattening && !self.meta[idx].is_hidden_cleared() {
+            self.meta[idx].len_and_flags |= HIDDEN_CLEARED_BIT;
+            self.hidden_cleared_count += 1;
+        }
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(super) fn clear_hidden_cleared(&mut self, idx: usize) {
+        if self.hidden_cleared_count != 0 && self.meta[idx].is_hidden_cleared() {
+            self.meta[idx].clear_hidden_cleared();
+            self.hidden_cleared_count -= 1;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hidden_cleared_count(&self) -> usize {
+        self.hidden_cleared_count
+    }
+
+    #[inline]
+    pub(super) fn clear_hidden_cleared_ancestors(&mut self, start_slot: u32) {
+        if self.hidden_cleared_count == 0 {
+            return;
+        }
+        let mut cur = self.parents.get(start_slot as usize).copied().unwrap_or(UNMOUNTED);
+        for _ in 0..self.parents.len() {
+            if cur == UNMOUNTED || cur == start_slot {
+                break;
+            }
+            let ci = cur as usize;
+            if ci >= self.meta.len() {
+                break;
+            }
+            if self.meta[ci].is_hidden_cleared() {
+                self.clear_hidden_cleared(ci);
+                if self.hidden_cleared_count == 0 {
+                    break;
+                }
+            }
+            cur = self.parents.get(ci).copied().unwrap_or(UNMOUNTED);
         }
     }
 
@@ -414,6 +484,7 @@ impl LayoutStore {
         }
         let is_oof = style.position().is_out_of_flow();
         self.styles[idx] = style;
+        self.clear_hidden_cleared(idx);
         if !self.grid_infos.is_empty() && self.styles[idx].display() != Display::Grid {
             self.grid_infos.remove(&(id.0 as u64));
         }
@@ -445,6 +516,7 @@ impl LayoutStore {
     pub fn restore_style_after_subtree(&mut self, id: SlotId, style: LayoutStyle) {
         let idx = id.0 as usize;
         self.styles[idx] = style;
+        self.clear_hidden_cleared(idx);
         if !self.grid_infos.is_empty() && self.styles[idx].display() != Display::Grid {
             self.grid_infos.remove(&(id.0 as u64));
         }

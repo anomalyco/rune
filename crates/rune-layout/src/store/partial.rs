@@ -446,6 +446,13 @@ impl LayoutStore {
             self.leaf_hashes[idx] = u.leaf_hash;
             self.born_commit[idx] = u.born_commit;
         }
+        // Clear the advisory `HIDDEN_CLEARED_BIT` on every slot after replaying `slot_undo` so
+        // non-journaled operations during `PartialFlattening` (e.g. direct descendant solves or
+        // `release_parked_slots`) cannot leave a stale bit or desync `hidden_cleared_count`.
+        for m in &mut self.meta {
+            m.clear_hidden_cleared();
+        }
+        self.hidden_cleared_count = 0;
         for (child, prev_parent) in self.partial.parent_undo.drain(..).rev() {
             self.parents[child as usize] = prev_parent;
         }

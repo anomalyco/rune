@@ -103,13 +103,26 @@ pub(crate) fn commit_root_layout(
 
 /// Iteratively clears `BoxLayout` across the entire subtree rooted at `slot` in `O(1)` OS stack.
 pub(crate) fn clear_hidden_subtree(store: &mut LayoutStore, root: SlotId) -> LayoutOutput {
+    let root_idx = root.0 as usize;
+    if store.meta[root_idx].is_hidden_cleared() {
+        store.caches[root_idx]
+            .clear(&mut store.cache_overflow[root_idx], &mut store.cache_overflows);
+        return LayoutOutput::HIDDEN;
+    }
     let base = store.scratch.hidden_stack.len();
     store.scratch.hidden_stack.push(root.0);
     while store.scratch.hidden_stack.len() > base {
         let s = store.scratch.hidden_stack.pop().expect("len > base");
         let idx = s as usize;
+        if store.meta[idx].is_hidden_cleared() {
+            store.caches[idx].clear(&mut store.cache_overflow[idx], &mut store.cache_overflows);
+            continue;
+        }
         store.clear_box_layout(idx);
         store.caches[idx].clear(&mut store.cache_overflow[idx], &mut store.cache_overflows);
+        if store.styles[idx].is_hidden() {
+            store.set_hidden_cleared(idx);
+        }
         let m = store.meta[idx];
         let start = m.child_start as usize;
         let end = start + m.child_len() as usize;

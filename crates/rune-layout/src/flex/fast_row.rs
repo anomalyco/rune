@@ -612,7 +612,6 @@ pub(super) fn step_fast_row(
         let child = SlotId(solver.store.curr_children[(s.child_start + dom_k) as usize]);
         let cs_idx = child.0 as usize;
         if solver.store.styles[cs_idx].box_generation_mode() == BoxGenerationMode::None {
-            solver.store.set_box_layout(cs_idx, &Layout::with_order(dom_k));
             clear_hidden_subtree(solver.store, child);
             s.dom_cursor += 1;
             continue;

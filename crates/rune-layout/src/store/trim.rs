@@ -449,6 +449,7 @@ impl LayoutStore {
             self.dead_children = 0;
             self.parked_count = 0;
             self.staged_parked_count = 0;
+            self.hidden_cleared_count = 0;
             self.adopted_parked = false;
             self.partial.clear();
             self.zero_key_slot = None;

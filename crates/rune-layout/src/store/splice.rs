@@ -144,6 +144,7 @@ impl LayoutStore {
             false
         };
         if is_root {
+            self.clear_hidden_cleared_ancestors(slot.0);
             self.parents[idx] = UNMOUNTED;
         }
         self.node_idx[idx] = target_state;
