@@ -480,6 +480,9 @@ impl FontSmoothing {
                     SmoothingSupport::Fallback("This GPU can't blend subpixel text (dual-source blending), so it draws grayscale")
                 }
                 FontSmoothing::Slug if outlines_out => SmoothingSupport::No("Slug draws on the GPU, and this renderer can't build its shader"),
+                FontSmoothing::Hinted | FontSmoothing::HintedGpu if cfg!(all(target_arch = "wasm32", target_os = "unknown")) => {
+                    SmoothingSupport::Fallback("Autohinting is unavailable on web; using grayscale")
+                }
                 _ if outlines_out && self.look().is_some() => {
                     SmoothingSupport::Fallback("This renderer can't build the outline shader: the CPU fills the same coverage, and moving text scales its masks")
                 }

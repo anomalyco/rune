@@ -117,7 +117,12 @@ pub(super) async fn try_webgpu(
     let adapter = instance.request_adapter(&super::web_math::adapter_options(None))
         .await.map_err(|e| e.to_string())?;
     super::web_math::gpu_recovery::check_adapter(&adapter.get_info(), reject_software)?;
-    let (required_features, experimental_features) = crate::gpu::experimental::resolve(adapter.features(), features | rune_gpu::Features::TEXTURE_COMPRESSION_BC | rune_gpu::Features::TEXTURE_COMPRESSION_ASTC);
+    let optional_features = features
+        | rune_gpu::Features::DUAL_SOURCE_BLENDING
+        | rune_gpu::Features::TEXTURE_COMPRESSION_BC
+        | rune_gpu::Features::TEXTURE_COMPRESSION_ASTC;
+    let (required_features, experimental_features) =
+        crate::gpu::experimental::resolve(adapter.features(), optional_features);
     let required_limits = Gpu::webgpu_required_limits_for(&adapter.limits(), required_features);
     let (device, queue) = adapter.request_device(&rune_gpu::DeviceDescriptor {
         label: Some("rune web"), required_features,

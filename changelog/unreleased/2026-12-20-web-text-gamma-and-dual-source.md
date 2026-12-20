@@ -1,0 +1,1 @@
+- Web text: linearize browser Canvas 2D platform glyph alpha masks once on upload so shader coverage gamma is not applied twice, request optional WebGPU `DUAL_SOURCE_BLENDING` when advertised by the adapter, and report `SmoothingSupport::Fallback` for `FontSmoothing::Hinted` and `HintedGpu` on `wasm32-unknown-unknown` (Refs anomalyco/opencode#73712)

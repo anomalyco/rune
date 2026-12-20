@@ -229,3 +229,71 @@ fn linux_grayscale_and_outline_modes_take_linux_gamma_while_windows_and_apple_ke
         }
     }
 }
+
+#[test]
+fn unbake_platform_mask_is_identity_on_apple_and_monotonic_elsewhere() {
+    let ramp: [u8; 256] = std::array::from_fn(|i| i as u8);
+
+    let mut apple = ramp;
+    unbake_platform_mask(&mut apple, true, false);
+    assert_eq!(apple, ramp, "Apple CoreText 2D canvas masks are already linear");
+
+    for (label, windows) in [("Windows", true), ("Linux", false)] {
+        let mut out = ramp;
+        unbake_platform_mask(&mut out, false, windows);
+        assert_eq!(out[0], 0, "{label} must map 0 -> 0");
+        assert_eq!(out[255], 255, "{label} must map 255 -> 255");
+        for i in 1..=255 {
+            assert!(
+                out[i] >= out[i - 1],
+                "{label} LUT must be monotonic at {i}: {} < {}",
+                out[i],
+                out[i - 1],
+            );
+        }
+    }
+}
+
+#[test]
+fn unbake_platform_mask_inverts_windows_skia_bucket_7_and_linux_gamma() {
+    // Windows: Skia's SkMaskGamma bucket 7 (`#fff`) reduces to pure sRGB encode (contrast = 0).
+    let mut win_baked = crate::raster::windows::skia_gamma::table(7);
+    assert_eq!(win_baked[64], 137, "expected sRGB-encoded bucket 7 coverage at raw = 64/255");
+    unbake_platform_mask(&mut win_baked, false, true);
+    for (raw, &recovered) in win_baked.iter().enumerate() {
+        assert!(
+            recovered.abs_diff(raw as u8) <= 1,
+            "Windows round-trip drift at {raw}: got {recovered}",
+        );
+    }
+    // Re-applying `coverage_exponent` to the recovered linear mask matches native Desktop weight.
+    let raw_64 = win_baked[64] as f32 / 255.0;
+    let dark_exp = coverage_exponent(FontSmoothing::Off, [1.0, 1.0, 1.0, 1.0], false, true);
+    let light_exp = coverage_exponent(FontSmoothing::Off, [0.0, 0.0, 0.0, 1.0], false, true);
+    assert!((raw_64.powf(dark_exp) - (64.0f32 / 255.0).powf(WINDOWS_GAMMA[1])).abs() < 0.01);
+    assert!((raw_64.powf(light_exp) - (64.0f32 / 255.0).powf(WINDOWS_GAMMA[0])).abs() < 0.01);
+
+    // Linux: inverse of Skia's white-on-dark `LINUX_GAMMA[1]` exponent.
+    let mut linux_baked: [u8; 256] = std::array::from_fn(|i| {
+        let v = (i as f32 / 255.0).powf(LINUX_GAMMA[1]);
+        (255.0 * v + 0.5).floor().clamp(0.0, 255.0) as u8
+    });
+    unbake_platform_mask(&mut linux_baked, false, false);
+    for (raw, &recovered) in linux_baked.iter().enumerate() {
+        assert!(
+            recovered.abs_diff(raw as u8) <= 1,
+            "Linux round-trip drift at {raw}: got {recovered}",
+        );
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[test]
+fn hinted_modes_report_fallback_on_wasm32() {
+    for mode in [FontSmoothing::Hinted, FontSmoothing::HintedGpu] {
+        assert!(
+            matches!(mode.support(), crate::SmoothingSupport::Fallback(_)),
+            "{mode:?} should report Fallback on wasm32",
+        );
+    }
+}
