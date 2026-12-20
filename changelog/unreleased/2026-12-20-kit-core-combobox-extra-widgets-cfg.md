@@ -1,0 +1,1 @@
+- `rune-kit-core`: remove `#[cfg(feature = "extra-widgets")]` from `pub(crate)` `TextInput::on_edit_lens`, `on_change_handler`, and `on_key_handler` so default-feature builds without `extra-widgets` compile `overlays/combobox/bind.rs` after #10752
