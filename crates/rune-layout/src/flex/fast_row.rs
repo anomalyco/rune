@@ -17,13 +17,19 @@ use crate::types::{
     OofPositioningArea, Overflow, Position, RequestedAxis, RunMode, SizingMode,
 };
 
+use super::fast_col::finalize_fast_grow;
 use super::resolve_normal_alignment;
 
 #[derive(Clone, Copy)]
 pub(super) struct FastChild {
     pub(super) main: f32,
     pub(super) main_clamped: bool,
+    pub(super) is_auto_main: bool,
+    pub(super) flex_grow: f32,
+    pub(super) cpb_main: f32,
     pub(super) cross: f32,
+    pub(super) cross_avail: f32,
+    pub(super) cross_clamped_to_pb: bool,
     pub(super) margin: Rect<f32>,
     pub(super) border: Rect<f32>,
     pub(super) padding: Rect<f32>,
@@ -31,6 +37,11 @@ pub(super) struct FastChild {
     pub(super) overflow: Point<Overflow>,
     pub(super) contain: Contain,
     pub(super) scrollbar_width: f32,
+}
+
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
+pub(super) fn resolved_fast_main(main: f32, flex_grow: f32, grow_free: f32, total_grow: f32) -> f32 {
+    if flex_grow > 0.0 && grow_free.is_normal() { main + grow_free * (flex_grow / total_grow) } else { main }
 }
 
 #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -127,11 +138,22 @@ pub(super) fn resolve_fast_child(
     align_items: AlignItems,
     is_col: bool,
     whole_rows: bool,
+    allow_auto_main: bool,
+    allow_grow: bool,
 ) -> Option<FastChild> {
     let pos = cs.position();
-    if pos.is_out_of_flow() || cs.flex_grow() != 0.0 || cs.flex_shrink() != 0.0 {
+    let (fg, fs) = (cs.flex_grow(), cs.flex_shrink());
+    if pos.is_out_of_flow() || !fg.is_finite() || !fs.is_finite() {
         return None;
     }
+    let is_grow = if fg == 0.0 {
+        if fs != 0.0 { return None; }
+        false
+    } else if allow_grow && fg > 0.0 && fs >= 0.0 {
+        true
+    } else {
+        return None;
+    };
     let (margin, border, contain, scrollbar_width, cs_dir) = if cs.is_inline_only() {
         (Rect::ZERO, Rect::ZERO, Contain::NONE, 0.0, Direction::Ltr)
     } else {
@@ -220,72 +242,68 @@ pub(super) fn resolve_fast_child(
             margin.vertical_axis_sum(),
         )
     };
-    let main_val = sz_main.maybe_resolve(main_pct)?;
-    if !main_val.is_finite() {
-        return None;
-    }
-    if !fb.is_auto() {
-        let fb_val = fb.maybe_resolve(main_pct)?;
-        if !fb_val.is_finite() || fb_val != main_val {
+    let overflow = cs.overflow();
+    let (main, main_clamped, is_auto_main) = if is_grow {
+        let (ov_main, main_gutter_ov) = if is_col { (overflow.y, overflow.x) } else { (overflow.x, overflow.y) };
+        let empty = !meta.has_context()
+            && meta.child_len() == 0
+            && (main_gutter_ov != Overflow::Scroll || scrollbar_width == 0.0);
+        let fb_zero = fb.into_raw().is_length() && fb.into_raw().value() == 0.0;
+        let min_ok = (min_main_s.is_auto() && (ov_main.is_scroll_container() || empty))
+            || min_main_s.maybe_resolve(main_pct) == Some(0.0);
+        if !sz_main.is_auto() || !(fb_zero || (fb.is_auto() && empty)) || !min_ok || !max_main_s.is_auto()
+            || scrollbar_width < 0.0 || !is_finite_non_neg_rect(padding) || !is_finite_non_neg_rect(border) || cpb_main < 0.0
+        {
             return None;
         }
-    }
-    let cmin_main = min_main_s.maybe_resolve(main_pct);
-    let cmax_main = max_main_s.maybe_resolve(main_pct);
-    if !opt_is_finite(cmin_main) || !opt_is_finite(cmax_main) {
+        (cpb_main, false, false)
+    } else if let Some(main_val) = sz_main.maybe_resolve(main_pct) {
+        if !main_val.is_finite() { return None; }
+        if !fb.is_auto() {
+            let fb_val = fb.maybe_resolve(main_pct)?;
+            if !fb_val.is_finite() || fb_val != main_val { return None; }
+        }
+        let (cmin_main, cmax_main) = (min_main_s.maybe_resolve(main_pct), max_main_s.maybe_resolve(main_pct));
+        if !opt_is_finite(cmin_main) || !opt_is_finite(cmax_main) { return None; }
+        let main_clamped = cmin_main.is_some_and(|mn| mn > main_val) || cmax_main.is_some_and(|mx| mx < main_val);
+        (main_val.maybe_clamp(cmin_main, cmax_main).max(cpb_main), main_clamped, false)
+    } else if allow_auto_main && sz_main.is_auto() && fb.is_auto() && min_main_s.is_auto() && max_main_s.is_auto() {
+        (0.0, false, true)
+    } else {
         return None;
-    }
-    let main_clamped =
-        cmin_main.is_some_and(|mn| mn > main_val) || cmax_main.is_some_and(|mx| mx < main_val);
-    let main = main_val.maybe_clamp(cmin_main, cmax_main).max(cpb_main);
+    };
     let aself = resolve_normal_alignment(cs.align_self().unwrap_or(align_items))
         .resolve_self_relative(cs_dir, Direction::Ltr, is_col);
-    let overflow = cs.overflow();
-    let cmin_cross = min_cross_s.maybe_resolve(inner_cross);
-    let cmax_cross = max_cross_s.maybe_resolve(inner_cross);
-    if !opt_is_finite(cmin_cross) || !opt_is_finite(cmax_cross) {
-        return None;
-    }
-    let cross = if let Some(cv) = sz_cross.maybe_resolve(inner_cross) {
-        if !cv.is_finite() {
-            return None;
-        }
-        cv.maybe_clamp(cmin_cross, cmax_cross).max(cpb_cross)
+    let (cmin_cross, cmax_cross) = (min_cross_s.maybe_resolve(inner_cross), max_cross_s.maybe_resolve(inner_cross));
+    if !opt_is_finite(cmin_cross) || !opt_is_finite(cmax_cross) { return None; }
+    let cross_avail = inner_cross.map_or(0.0, |ic| (ic - margin_cross).max(0.0).maybe_clamp(cmin_cross, cmax_cross));
+    let (cross, cross_clamped_to_pb) = if let Some(cv) = sz_cross.maybe_resolve(inner_cross) {
+        if !cv.is_finite() { return None; }
+        let clamped = cv.maybe_clamp(cmin_cross, cmax_cross);
+        (clamped.max(cpb_cross), clamped < cpb_cross)
     } else if sz_cross.is_auto() && aself.keyword == AlignItemsKeyword::Stretch {
         if let Some(target) = stretch_target {
-            (target - margin_cross).max(0.0).maybe_clamp(cmin_cross, cmax_cross).max(cpb_cross)
+            let clamped = (target - margin_cross).max(0.0).maybe_clamp(cmin_cross, cmax_cross);
+            (clamped.max(cpb_cross), clamped < cpb_cross)
         } else {
             let cross_gutter_ov = if is_col { overflow.y } else { overflow.x };
-            if meta.has_context()
-                || meta.child_len() != 0
-                || (cross_gutter_ov == Overflow::Scroll && scrollbar_width != 0.0)
-            {
+            if meta.has_context() || meta.child_len() != 0 || (cross_gutter_ov == Overflow::Scroll && scrollbar_width != 0.0) {
                 return None;
             }
-            cpb_cross.maybe_clamp(cmin_cross, cmax_cross).max(cpb_cross)
+            (cpb_cross.maybe_clamp(cmin_cross, cmax_cross).max(cpb_cross), false)
         }
     } else {
         return None;
     };
     let margin_main = if is_col { margin_v } else { margin_h };
-    if !main.is_finite()
-        || !cross.is_finite()
-        || !(main + margin_main).is_finite()
-        || !(cross + margin_cross).is_finite()
+    if (is_grow && cross_clamped_to_pb) || !main.is_finite() || !cross.is_finite()
+        || !(main + margin_main).is_finite() || !(cross + margin_cross).is_finite()
     {
         return None;
     }
     Some(FastChild {
-        main,
-        main_clamped,
-        cross,
-        margin,
-        border,
-        padding,
-        aself,
-        overflow,
-        contain,
-        scrollbar_width,
+        main, main_clamped, is_auto_main, flex_grow: if is_grow { fg } else { 0.0 }, cpb_main,
+        cross, cross_avail, cross_clamped_to_pb, margin, border, padding, aself, overflow, contain, scrollbar_width,
     })
 }
 
@@ -338,6 +356,8 @@ pub(super) struct FastRowResumeState {
     main_pct: Option<f32>,
     inner_h: Option<f32>,
     free_main: f32,
+    grow_free: f32,
+    total_grow: f32,
     gap: f32,
     cursor_x: f32,
     inset: Rect<f32>,
@@ -352,8 +372,8 @@ pub(super) struct FastRowResumeState {
 }
 
 /// Attempts a zero-scratch, resumable layout for a `Row` + `NoWrap` container whose visible
-/// children are all fixed-length (or eligible stretched cross-height), non-growing, non-shrinking,
-/// and non-OOF, yielding onto `work_stack` only when an uncached non-leaf child runs.
+/// children are all fixed-length (or eligible growing on a definite main axis, plus eligible
+/// stretched cross-height) and non-OOF, yielding onto `work_stack` only for uncached non-leaves.
 pub(super) fn try_enter_fast_row(
     solver: &mut LayoutSolver<'_, '_>,
     node: SlotId,
@@ -438,7 +458,9 @@ pub(super) fn try_enter_fast_row(
         (Size::NONE, Size::NONE)
     };
 
+    let allow_grow = main_pct.is_some();
     let mut total_w = 0.0f32;
+    let mut total_grow = 0.0f32;
     let mut max_h = 0.0f32;
     let mut extreme = inset.left > EXTREME_LAYOUT_COORD
         || inset.top > EXTREME_LAYOUT_COORD
@@ -452,15 +474,7 @@ pub(super) fn try_enter_fast_row(
             continue;
         }
         let fc = resolve_fast_child(
-            cs,
-            solver.store.meta[cs_idx],
-            inner_w,
-            main_pct,
-            inner_h,
-            inner_h,
-            align_items,
-            false,
-            false,
+            cs, solver.store.meta[cs_idx], inner_w, main_pct, inner_h, inner_h, align_items, false, false, false, allow_grow,
         )?;
         if inner_w.is_none() && fc.main_clamped {
             return None;
@@ -474,6 +488,9 @@ pub(super) fn try_enter_fast_row(
         let mh = fc.margin.horizontal_axis_sum();
         let mv = fc.margin.vertical_axis_sum();
         total_w += fc.main + mh;
+        if fc.flex_grow > 0.0 {
+            total_grow += fc.flex_grow;
+        }
         if inner_h.is_none() {
             max_h = max_h.max(fc.cross + mv);
         }
@@ -491,8 +508,13 @@ pub(super) fn try_enter_fast_row(
         }
         active_count += 1;
     }
-    total_w += sum_axis_gaps(gap, active_count);
-    if !total_w.is_finite() || !max_h.is_finite() {
+    let total_gap = sum_axis_gaps(gap, active_count);
+    total_w += total_gap;
+    if !total_w.is_finite() || !max_h.is_finite()
+        || (total_grow > 0.0 && (!total_grow.is_finite() || inner_w.is_none_or(|iw| total_w > iw)
+            || (known.height.is_none() && inputs.sizing_mode != SizingMode::InherentSize
+                && (raw_min.height.is_some() || raw_max.height.is_some()))))
+    {
         return None;
     }
 
@@ -516,10 +538,19 @@ pub(super) fn try_enter_fast_row(
 
     let eff_inner_w = (outer_w - inset_sum.width).max(0.0);
     let eff_inner_h = (outer_h - inset_sum.height).max(0.0);
-    let free_main = eff_inner_w - total_w;
-    if !eff_inner_w.is_finite() || !eff_inner_h.is_finite() || !free_main.is_finite() {
+    if !eff_inner_w.is_finite() || !eff_inner_h.is_finite() {
         return None;
     }
+    let (grow_free, free_main, extreme) = if total_grow > 0.0 {
+        finalize_fast_grow(
+            solver, c_start, count, inner_w, main_pct, inner_h, eff_inner_w, total_gap, total_w,
+            total_grow, align_items, false, false, extreme,
+        )?
+    } else {
+        let free_main = eff_inner_w - total_w;
+        if !free_main.is_finite() { return None; }
+        (0.0, free_main, extreme)
+    };
     let jmode = apply_alignment_fallback(free_main, active_count, justify);
     if extreme
         || eff_inner_w > EXTREME_LAYOUT_COORD
@@ -536,20 +567,14 @@ pub(super) fn try_enter_fast_row(
                 continue;
             }
             let fc = resolve_fast_child(
-                cs,
-                solver.store.meta[cs_idx],
-                inner_w,
-                main_pct,
-                inner_h,
-                Some(eff_inner_h),
-                align_items,
-                false,
-                false,
+                cs, solver.store.meta[cs_idx], inner_w, main_pct, inner_h, Some(eff_inner_h),
+                align_items, false, false, false, total_grow > 0.0,
             )?;
+            let main = resolved_fast_main(fc.main, fc.flex_grow, grow_free, total_grow);
             let off_m =
                 compute_alignment_offset(free_main, active_count, gap, jmode, false, active_k == 0);
             let cx = cursor_x + off_m + fc.margin.left;
-            cursor_x += off_m + fc.margin.horizontal_axis_sum() + fc.main;
+            cursor_x += off_m + fc.margin.horizontal_axis_sum() + main;
             if !off_m.is_finite()
                 || !cx.is_finite()
                 || !cursor_x.is_finite()
@@ -583,6 +608,8 @@ pub(super) fn try_enter_fast_row(
         main_pct,
         inner_h,
         free_main,
+        grow_free,
+        total_grow,
         gap,
         cursor_x: inset.left,
         inset,
@@ -617,17 +644,11 @@ pub(super) fn step_fast_row(
             continue;
         }
         let fc = resolve_fast_child(
-            &solver.store.styles[cs_idx],
-            solver.store.meta[cs_idx],
-            s.inner_w,
-            s.main_pct,
-            s.inner_h,
-            Some(s.eff_inner_h),
-            s.align_items,
-            false,
-            false,
+            &solver.store.styles[cs_idx], solver.store.meta[cs_idx], s.inner_w, s.main_pct,
+            s.inner_h, Some(s.eff_inner_h), s.align_items, false, false, false, s.total_grow > 0.0,
         )
         .expect("validated fast row child");
+        let main = resolved_fast_main(fc.main, fc.flex_grow, s.grow_free, s.total_grow);
         let active_k = s.active_cursor;
         let off_m =
             compute_alignment_offset(s.free_main, active_total, s.gap, s.jmode, false, active_k == 0);
@@ -647,7 +668,7 @@ pub(super) fn step_fast_row(
                 run_mode: RunMode::PerformLayout,
                 sizing_mode: SizingMode::ContentSize,
                 axis: RequestedAxis::Both,
-                known_dimensions: Size { width: Some(fc.main), height: Some(fc.cross) },
+                known_dimensions: Size { width: Some(main), height: Some(fc.cross) },
                 known_dimensions_are_definite: Size { width: true, height: true },
                 parent_size: Size { width: Some(s.eff_inner_w), height: s.inner_h },
                 available_space: (Size { width: s.outer_w, height: s.outer_h } - fc.margin.sum_axes())
