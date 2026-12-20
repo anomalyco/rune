@@ -431,6 +431,9 @@ impl TextSystem {
         self.atlas.copy_glyph_mask(quad, out)
     }
     pub fn gpu_fills_reconstructed(&self) -> (Vec<(u16, [u32; 4], Vec<u8>)>, usize) { (Vec::new(), 0) }
+    #[doc(hidden)]
+    #[inline]
+    pub fn materialize_cpu_glyphs(&mut self, _instances: &mut [rune_paint::Instance]) {}
 
     pub fn supersede(&mut self, _shape: u64) {}
     pub fn forget_diff(&mut self) {}

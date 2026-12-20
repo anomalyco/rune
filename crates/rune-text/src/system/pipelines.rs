@@ -330,6 +330,15 @@ impl TextSystem {
             .gpu_fills_reconstructed(&self.atlas, &self.font_state.fonts)
     }
 
+    /// Materializes CPU-readable glyph masks on demand for `Kind::Glyph` entries referenced by
+    /// `instances` (such as a layered tooltip slice), leaving unrelated GPU-only glyphs untouched.
+    #[doc(hidden)]
+    #[inline]
+    pub fn materialize_cpu_glyphs(&mut self, instances: &mut [rune_paint::Instance]) {
+        self.raster
+            .materialize_cpu_glyphs(&mut self.atlas, &self.font_state.fonts, instances);
+    }
+
     /// Each frame (and each timer poll, `frame` false): takes the masks offered, and starts a
     /// write when it's due.
     #[doc(hidden)]

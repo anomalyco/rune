@@ -12,38 +12,33 @@
 #[cfg(target_os = "windows")]
 use std::cell::Cell;
 use std::hash::Hasher as _;
-#[cfg(target_os = "windows")]
-use std::sync::OnceLock;
 
 use rune_paint::Instance;
 
+#[cfg(target_os = "windows")]
+#[path = "tooltip/hwnd.rs"]
+mod hwnd;
+
+#[cfg(target_os = "windows")]
+use self::hwnd::{
+    client_to_screen_origin, create_tooltip_hwnd, hide_popup_hwnd, monitor_work_area_for,
+    move_popup_hwnd, show_popup_no_activate,
+};
 #[cfg(target_os = "windows")]
 use super::layered::{self, LayeredPresenter, RealLayeredSeam};
 #[cfg(all(any(test, feature = "test-hooks"), not(target_os = "windows")))]
 use crate::platform::win32_layered as layered;
 
-#[cfg(target_os = "windows")]
-use crate::render::cpu_boot::{CpuPainter, Scene, Target};
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+use crate::render::cpu_boot::{CpuPainter, Painted, Scene, Target as PaintTarget};
+#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
 use crate::runtime::RuntimeCore;
 
 #[cfg(target_os = "windows")]
-use rune_win32::Win32::Foundation::{
-    ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
-};
-#[cfg(target_os = "windows")]
-use rune_win32::Win32::Graphics::Gdi::{
-    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
-    MonitorFromWindow,
-};
-#[cfg(target_os = "windows")]
-use rune_win32::Win32::System::LibraryLoader::GetModuleHandleW;
+use rune_win32::Win32::Foundation::HWND;
 #[cfg(target_os = "windows")]
 use rune_win32::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GW_CHILD, GetWindow, GetWindowDisplayAffinity,
-    HTTRANSPARENT, MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, WDA_NONE, WM_MOUSEACTIVATE, WM_NCHITTEST,
-    WNDCLASSEXW, WS_POPUP,
+    DestroyWindow, GW_CHILD, GetWindow, GetWindowDisplayAffinity, WDA_NONE,
 };
 
 /// Extended window styles for the owned floating tooltip popup (`WS_EX_TOPMOST` and
@@ -576,37 +571,22 @@ impl HelpTooltipInner {
             if self.last_dst != Some(dst) && move_popup_hwnd(self.hwnd, dst) { self.last_dst = Some(dst); }
             return true;
         }
-        self.painter.fill_masks(&mut rt.text.atlas);
-        let sig = frame_signature(rt, bounds);
-        translate_instances_into(rt.help_instances(), bounds.client_origin, &mut self.translated);
-        let painted = {
-            let Ok((pixels, stride, reallocated)) = self.presenter.ensure_surface(bounds.size) else {
-                return false;
-            };
-            if reallocated || self.client_bounds != Some(bounds) || clearing { self.painter.forget(); }
-            let scene = Scene::new(&self.translated, &rt.text.atlas, &rt.images, bounds.size, [0.0; 4])
-                .lcd(false)
-                .srgb_blend(rt.srgb_blend())
-                .fade_stops(rt.fade_stops())
-                .backdrop_filters(rt.backdrop_filters())
-                .native_surfaces(false)
-                .compositor(false)
-                .font_smoothing(rt.font_smoothing());
-            let mut target = Target::with_stride(pixels, bounds.size.0, bounds.size.1, stride);
-            let res = match self.painter.paint(&scene, &mut target) {
-                Ok(painted) => Ok(painted),
-                Err(why) if why.is_degradable() => {
-                    let degraded = scene.degraded(true);
-                    self.painter.paint(&degraded, &mut target)
-                }
-                Err(why) => Err(why),
-            };
-            let Ok(painted) = res else {
-                return false;
-            };
-            clamp_premultiplied_bgra(pixels, bounds.size, stride);
-            painted
+        let Ok((pixels, stride, reallocated)) = self.presenter.ensure_surface(bounds.size) else {
+            return false;
         };
+        let forget = reallocated || self.client_bounds != Some(bounds) || clearing;
+        let Some(painted) = paint_tooltip_surface(
+            rt,
+            bounds,
+            &mut self.painter,
+            &mut self.translated,
+            pixels,
+            stride,
+            forget,
+        ) else {
+            return false;
+        };
+        let sig = frame_signature(rt, bounds);
         if clearing || self.last_dst != Some(dst) || !self.visible.get() || self.client_bounds != Some(bounds) {
             self.presenter.invalidate_full();
         }
@@ -648,150 +628,46 @@ fn frame_signature(rt: &RuntimeCore, bounds: PopupBounds) -> u64 {
     h.finish()
 }
 
-#[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
-unsafe extern "system" fn tooltip_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match msg {
-        WM_NCHITTEST => HTTRANSPARENT as LRESULT,
-        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
-        // SAFETY: forwards unhandled messages for this thread's tooltip popup to Win32.
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
-}
-
-#[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
-fn ensure_tooltip_class() -> Option<*const u16> {
-    static REGISTERED: OnceLock<bool> = OnceLock::new();
-    let class_name = rune_win32::core::w!("RuneHelpTooltip");
-    let ok = *REGISTERED.get_or_init(|| {
-        // SAFETY: `WNDCLASSEXW` is zero-initialized with `cbSize` set and uses static
-        // `tooltip_wnd_proc`; `GetModuleHandleW(null)` returns this process's module handle.
-        unsafe {
-            let hinstance = GetModuleHandleW(std::ptr::null());
-            let mut wc: WNDCLASSEXW = std::mem::zeroed();
-            wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
-            wc.lpfnWndProc = Some(tooltip_wnd_proc);
-            wc.hInstance = hinstance;
-            wc.lpszClassName = class_name;
-            RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS
-        }
-    });
-    ok.then_some(class_name)
-}
-
-#[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
-fn create_tooltip_hwnd(owner: HWND) -> HWND {
-    let Some(class_name) = ensure_tooltip_class() else {
-        return std::ptr::null_mut();
-    };
-    // SAFETY: creates a hidden, non-activating owned `WS_POPUP` layered window on the current UI
-    // thread using the registered class above; passing `owner` with `WS_POPUP` sets `GW_OWNER`.
-    unsafe {
-        let hinstance = GetModuleHandleW(std::ptr::null());
-        CreateWindowExW(
-            TOOLTIP_EX_STYLE,
-            class_name,
-            std::ptr::null(),
-            WS_POPUP,
-            0,
-            0,
-            1,
-            1,
-            owner,
-            std::ptr::null_mut(),
-            hinstance,
-            std::ptr::null(),
-        )
-    }
-}
-
-#[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
-fn client_to_screen_origin(owner: HWND) -> Option<(i32, i32)> {
-    let mut pt = POINT { x: 0, y: 0 };
-    // SAFETY: `owner` is a live window on this thread and `pt` is a valid local out-parameter.
-    unsafe { (ClientToScreen(owner, &mut pt) != 0).then_some((pt.x, pt.y)) }
-}
-
-#[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
-fn monitor_work_area_for(
-    owner: HWND,
-    client_screen: (i32, i32),
+/// Rasterizes `rt`'s active/leaving tooltip instances into a strided 32-bpp premultiplied BGRA8
+/// surface, filling queued CPU-backed outline masks and selectively materializing GPU-only glyphs
+/// referenced by the tooltip slice first.
+#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn paint_tooltip_surface(
+    rt: &mut RuntimeCore,
     bounds: PopupBounds,
-) -> Option<[i32; 4]> {
-    let left = client_screen.0.saturating_add(bounds.client_origin.0);
-    let top = client_screen.1.saturating_add(bounds.client_origin.1);
-    let rect = RECT {
-        left,
-        top,
-        right: left.saturating_add(bounds.size.0.min(i32::MAX as u32) as i32),
-        bottom: top.saturating_add(bounds.size.1.min(i32::MAX as u32) as i32),
+    painter: &mut CpuPainter,
+    translated: &mut Vec<Instance>,
+    pixels: &mut [u8],
+    stride: usize,
+    forget: bool,
+) -> Option<Painted> {
+    painter.fill_masks(&mut rt.text.atlas);
+    translate_instances_into(rt.help_instances(), bounds.client_origin, translated);
+    rt.text.materialize_cpu_glyphs(translated);
+    if forget {
+        painter.forget();
+    }
+    let scene = Scene::new(translated, &rt.text.atlas, &rt.images, bounds.size, [0.0; 4])
+        .lcd(false)
+        .srgb_blend(rt.srgb_blend())
+        .fade_stops(rt.fade_stops())
+        .backdrop_filters(rt.backdrop_filters())
+        .native_surfaces(false)
+        .compositor(false)
+        .font_smoothing(rt.font_smoothing());
+    let mut target = PaintTarget::with_stride(pixels, bounds.size.0, bounds.size.1, stride);
+    let res = match painter.paint(&scene, &mut target) {
+        Ok(painted) => Ok(painted),
+        Err(why) if why.is_degradable() => {
+            let degraded = scene.degraded(true);
+            painter.paint(&degraded, &mut target)
+        }
+        Err(why) => Err(why),
     };
-    // SAFETY: read-only monitor queries with a valid local `RECT` / live `HWND` and initialized
-    // `MONITORINFO::cbSize`.
-    unsafe {
-        let mut monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
-        if monitor.is_null() {
-            monitor = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
-        }
-        if monitor.is_null() {
-            return None;
-        }
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        (GetMonitorInfoW(monitor, &mut info) != 0).then_some([
-            info.rcWork.left,
-            info.rcWork.top,
-            info.rcWork.right,
-            info.rcWork.bottom,
-        ])
-    }
-}
-
-#[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
-fn move_popup_hwnd(hwnd: HWND, dst: (i32, i32)) -> bool {
-    // SAFETY: `hwnd` is a live popup owned by this thread; flags move without resizing, activating,
-    // or altering z-order.
-    unsafe {
-        SetWindowPos(
-            hwnd,
-            std::ptr::null_mut(),
-            dst.0,
-            dst.1,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        ) != 0
-    }
-}
-
-#[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
-fn show_popup_no_activate(hwnd: HWND) {
-    // SAFETY: `hwnd` is a live popup owned by this thread; `SW_SHOWNOACTIVATE` never steals focus.
-    unsafe {
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    }
-}
-
-#[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
-fn hide_popup_hwnd(hwnd: HWND) {
-    // SAFETY: `hwnd` is a live popup owned by this thread.
-    unsafe {
-        ShowWindow(hwnd, SW_HIDE);
-    }
+    let painted = res.ok()?;
+    clamp_premultiplied_bgra(pixels, bounds.size, stride);
+    Some(painted)
 }
 
 #[cfg(test)]
