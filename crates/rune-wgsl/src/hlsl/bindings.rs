@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use super::helpers::{entry_stage, format_hlsl_f32, hlsl_ident, hlsl_scalar, hlsl_type_from_resolved};
+use super::helpers::{format_hlsl_f32, hlsl_ident, hlsl_scalar, hlsl_type_from_resolved};
 use super::io::{SpecialConstantsNames, needs_vertex_special_constants};
 use super::matrix::{emit_cbuffer_global, topo_sorted_consts};
 use super::ptr::{OccupiedRegisters, RegisterClass, global_register_class};
@@ -14,8 +14,8 @@ use super::texture::hlsl_storage_tex_elem;
 use super::HlslWriter;
 use crate::WgslError;
 use crate::ast::{
-    AccessMode, AddressSpace, Expr, FnDecl, Stmt, TemplateArg, TypeExpr, collect_fn_calls,
-    is_entry_point_fn,
+    AccessMode, AddressSpace, Expr, FnDecl, Stmt, TemplateArg, TypeExpr, is_entry_point_fn,
+    topo_sorted_helpers,
 };
 use crate::check::{GlobalBindingInfo, Type, ValidatedModule};
 
@@ -26,6 +26,9 @@ const SAMPLER_HEAP_SPACE0_END: u32 = 4096;
 pub(super) struct Reachability {
     functions: Option<HashSet<String>>,
     globals: Option<HashSet<String>>,
+    /// Callee-before-caller indices into `module.ast.functions` for reachable helpers, or `None`
+    /// when unfiltered (`entry_point` was `None`).
+    ordered_helpers: Option<Vec<usize>>,
 }
 
 impl Reachability {
@@ -38,7 +41,59 @@ impl Reachability {
     }
 }
 
-/// Computes the user functions and globals statically reachable from `entry_point`.
+/// Iterative reachability work item. `Expr(expr, true)` tracks globals and transitive callees;
+/// `Expr(expr, false)` walks type/template-type expressions for helper call-edge parity only.
+enum ReachWork<'a> {
+    Stmt(&'a Stmt), Expr(&'a Expr, bool), Type(&'a TypeExpr), Bind(&'a str), PushScope, PopScope,
+}
+
+fn push_scoped_block<'a>(work: &mut Vec<ReachWork<'a>>, stmts: &'a [Stmt]) {
+    if stmts.is_empty() { return; }
+    work.push(ReachWork::PopScope);
+    work.extend(stmts.iter().rev().map(ReachWork::Stmt));
+    work.push(ReachWork::PushScope);
+}
+
+fn push_template_args<'a>(work: &mut Vec<ReachWork<'a>>, args: &'a [TemplateArg], track: bool) {
+    for ta in args.iter().rev() {
+        match ta {
+            TemplateArg::Expr(e) => work.push(ReachWork::Expr(e, track)),
+            TemplateArg::Type(t) if matches!(t, TypeExpr::Template { .. }) => work.push(ReachWork::Type(t)),
+            TemplateArg::Type(_) => {}
+        }
+    }
+}
+
+fn bind_local<'a>(globals: &HashSet<&str>, name: &'a str, locals: &mut Vec<&'a str>) {
+    // Only names matching a module global affect `Expr::Ident` reachability; deduplicate shadows.
+    if globals.contains(name) && !locals.contains(&name) { locals.push(name); }
+}
+
+fn sort_reachable_helpers(
+    visited: &[bool], is_entry: &[bool], edge_ranges: &[(usize, usize)], edges: &[usize], count: usize,
+) -> Vec<usize> {
+    if count == 0 { return Vec::new(); }
+    // 0 = unvisited, 1 = visiting on stack (breaks cycles), 2 = emitted.
+    let (mut state, mut order, mut stack) = (vec![0u8; visited.len()], Vec::with_capacity(count), Vec::new());
+    for start in 0..visited.len() {
+        if !visited[start] || is_entry[start] || state[start] != 0 { continue; }
+        stack.push((start, false));
+        while let Some((cur, done)) = stack.pop() {
+            if done { state[cur] = 2; order.push(cur); continue; }
+            if state[cur] != 0 { continue; }
+            state[cur] = 1;
+            stack.push((cur, true));
+            let (lo, hi) = edge_ranges[cur];
+            for &dep in edges[lo..hi].iter().rev() {
+                if visited[dep] && state[dep] == 0 { stack.push((dep, false)); }
+            }
+        }
+    }
+    order
+}
+
+/// Computes the user functions, globals, and callee-before-caller helper order statically reachable
+/// from `entry_point` in a single iterative, lexically scoped AST pass.
 ///
 /// Returns unfiltered reachability when `entry_point` is `None`. When `entry_point` does not match
 /// any entry point in `module`, returns empty reachability sets without panicking.
@@ -47,175 +102,136 @@ pub(super) fn collect_reachability(
     entry_point: Option<&str>,
 ) -> Reachability {
     let Some(ep_name) = entry_point else {
-        return Reachability { functions: None, globals: None };
+        return Reachability { functions: None, globals: None, ordered_helpers: None };
     };
-    let fns: HashMap<&str, &FnDecl> =
-        module.ast.functions.iter().map(|f| (f.name.as_str(), f)).collect();
+    let functions = &module.ast.functions;
+    // Last-wins SipHash map preserves `HashMap::from_iter` semantics on duplicate names.
+    let fns: HashMap<&str, usize> =
+        functions.iter().enumerate().map(|(i, f)| (f.name.as_str(), i)).collect();
+    let Some(ep_idx) = fns.get(ep_name).copied().filter(|&i| is_entry_point_fn(&functions[i])) else {
+        return Reachability {
+            functions: Some(HashSet::new()), globals: Some(HashSet::new()), ordered_helpers: Some(Vec::new()),
+        };
+    };
+    let n = functions.len();
     let globals: HashSet<&str> = module.globals().iter().map(|g| g.name.as_str()).collect();
-    let mut visited_fns: HashSet<&str> = HashSet::new();
-    let mut used_globals: HashSet<&str> = HashSet::new();
-    let mut worklist: Vec<&FnDecl> = Vec::new();
+    let is_entry: Vec<bool> = functions.iter().map(is_entry_point_fn).collect();
+    let (mut visited, mut edge_ranges, mut seen_stamp) = (vec![false; n], vec![(0, 0); n], vec![0usize; n]);
+    visited[ep_idx] = true;
+    let (mut stamp, mut reachable_helpers) = (0usize, 0usize);
+    let (mut edges, mut used_globals, mut fn_worklist) = (Vec::new(), HashSet::new(), vec![ep_idx]);
+    let (mut locals, mut marks, mut work) = (Vec::new(), Vec::new(), Vec::new());
 
-    if let Some(&ep) = fns.get(ep_name)
-        && entry_stage(&ep.attrs).is_some()
-    {
-        visited_fns.insert(ep.name.as_str());
-        worklist.push(ep);
-    }
-
-    let mut walker = ReachabilityWalker {
-        fns: &fns,
-        globals: &globals,
-        visited_fns: &mut visited_fns,
-        used_globals: &mut used_globals,
-        worklist: &mut worklist,
-    };
-    let mut locals: Vec<&str> = Vec::new();
-    while let Some(decl) = walker.worklist.pop() {
+    while let Some(fn_idx) = fn_worklist.pop() {
+        let decl = &functions[fn_idx];
+        let (record_edges, edge_start) = (!is_entry[fn_idx], edges.len());
+        if record_edges { stamp += 1; }
         locals.clear();
-        for p in &decl.params {
-            walker.bind_local(p.name.as_str(), &mut locals);
+        marks.clear();
+        for p in &decl.params { bind_local(&globals, p.name.as_str(), &mut locals); }
+        work.extend(decl.body.iter().rev().map(ReachWork::Stmt));
+        while let Some(item) = work.pop() {
+            match item {
+                ReachWork::PushScope => marks.push(locals.len()),
+                ReachWork::PopScope => if let Some(mark) = marks.pop() { locals.truncate(mark); },
+                ReachWork::Bind(name) => bind_local(&globals, name, &mut locals),
+                ReachWork::Type(TypeExpr::Template { args, .. }) => push_template_args(&mut work, args, false),
+                ReachWork::Type(TypeExpr::Named(_)) => {}
+                ReachWork::Stmt(stmt) => match stmt {
+                    Stmt::Block(stmts) => push_scoped_block(&mut work, stmts),
+                    Stmt::Let { name, ty, init, .. } | Stmt::Const { name, ty, init, .. } => {
+                        work.extend([ReachWork::Bind(name.as_str()), ReachWork::Expr(init, true)]);
+                        if record_edges && let Some(t) = ty && matches!(t, TypeExpr::Template { .. }) {
+                            work.push(ReachWork::Type(t));
+                        }
+                    }
+                    Stmt::Var { name, ty, init, .. } => {
+                        work.push(ReachWork::Bind(name.as_str()));
+                        if let Some(e) = init { work.push(ReachWork::Expr(e, true)); }
+                        if record_edges && let Some(t) = ty && matches!(t, TypeExpr::Template { .. }) {
+                            work.push(ReachWork::Type(t));
+                        }
+                    }
+                    Stmt::Assign { lhs, rhs, .. } => {
+                        work.extend([ReachWork::Expr(rhs, true), ReachWork::Expr(lhs, true)]);
+                    }
+                    Stmt::PhonyAssign { rhs, .. }
+                    | Stmt::Expr(rhs)
+                    | Stmt::IncrDecr { lhs: rhs, .. }
+                    | Stmt::Return { value: Some(rhs), .. } => work.push(ReachWork::Expr(rhs, true)),
+                    Stmt::If { cond, then_body, else_body, .. } => {
+                        if let Some(eb) = else_body { push_scoped_block(&mut work, eb); }
+                        push_scoped_block(&mut work, then_body);
+                        work.push(ReachWork::Expr(cond, true));
+                    }
+                    Stmt::For { init, cond, update, body, .. } => {
+                        work.push(ReachWork::PopScope);
+                        work.extend(body.iter().rev().map(ReachWork::Stmt));
+                        if let Some(u) = update { work.push(ReachWork::Stmt(u)); }
+                        if let Some(c) = cond { work.push(ReachWork::Expr(c, true)); }
+                        if let Some(i) = init { work.push(ReachWork::Stmt(i)); }
+                        work.push(ReachWork::PushScope);
+                    }
+                    Stmt::While { cond, body, .. } => {
+                        push_scoped_block(&mut work, body);
+                        work.push(ReachWork::Expr(cond, true));
+                    }
+                    Stmt::Loop { body, continuing, .. } => {
+                        work.push(ReachWork::PopScope);
+                        if let Some(c) = continuing { work.extend(c.iter().rev().map(ReachWork::Stmt)); }
+                        work.extend(body.iter().rev().map(ReachWork::Stmt));
+                        work.push(ReachWork::PushScope);
+                    }
+                    Stmt::Switch { selector, cases, .. } => {
+                        for case in cases.iter().rev() {
+                            push_scoped_block(&mut work, &case.body);
+                            work.extend(case.selectors.iter().rev().map(|e| ReachWork::Expr(e, true)));
+                        }
+                        work.push(ReachWork::Expr(selector, true));
+                    }
+                    Stmt::Return { value: None, .. } | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Discard(_) => {}
+                },
+                ReachWork::Expr(expr, track) => match expr {
+                    Expr::Ident(name) if track => {
+                        let key = name.as_str();
+                        if globals.contains(key) && !locals.contains(&key) { used_globals.insert(key); }
+                    }
+                    Expr::Lit(_) | Expr::Ident(_) => {}
+                    Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => {
+                        work.push(ReachWork::Expr(expr, track));
+                    }
+                    Expr::Binary { left, right, .. } | Expr::Index { base: left, index: right } => {
+                        work.extend([ReachWork::Expr(right, track), ReachWork::Expr(left, track)]);
+                    }
+                    Expr::Call { callee, template_args, args } => {
+                        if let Some(&target) = fns.get(callee.as_str()) {
+                            if record_edges && target != fn_idx && !is_entry[target] && seen_stamp[target] != stamp {
+                                seen_stamp[target] = stamp;
+                                edges.push(target);
+                            }
+                            if track && !visited[target] {
+                                visited[target] = true;
+                                if !is_entry[target] { reachable_helpers += 1; }
+                                fn_worklist.push(target);
+                            }
+                        }
+                        work.extend(args.iter().rev().map(|e| ReachWork::Expr(e, track)));
+                        push_template_args(&mut work, template_args, track);
+                    }
+                },
+            }
         }
-        walker.walk_block(&decl.body, &mut locals);
+        if record_edges { edge_ranges[fn_idx] = (edge_start, edges.len()); }
     }
 
+    let ordered = sort_reachable_helpers(&visited, &is_entry, &edge_ranges, &edges, reachable_helpers);
+    let reachable_fns = visited.iter().enumerate()
+        .filter_map(|(i, &seen)| seen.then(|| functions[i].name.clone()))
+        .collect();
     Reachability {
-        functions: Some(visited_fns.into_iter().map(str::to_owned).collect()),
+        functions: Some(reachable_fns),
         globals: Some(used_globals.into_iter().map(str::to_owned).collect()),
-    }
-}
-
-struct ReachabilityWalker<'a, 'b> {
-    fns: &'b HashMap<&'a str, &'a FnDecl>,
-    globals: &'b HashSet<&'a str>,
-    visited_fns: &'b mut HashSet<&'a str>,
-    used_globals: &'b mut HashSet<&'a str>,
-    worklist: &'b mut Vec<&'a FnDecl>,
-}
-
-impl<'a> ReachabilityWalker<'a, '_> {
-    fn bind_local(&self, name: &'a str, locals: &mut Vec<&'a str>) {
-        // Only names matching a module global can affect `Expr::Ident` reachability; keeping
-        // them deduplicated avoids heap growth for non-shadowing locals and nested shadows.
-        if self.globals.contains(name) && !locals.contains(&name) {
-            locals.push(name);
-        }
-    }
-
-    fn walk_block(&mut self, stmts: &'a [Stmt], locals: &mut Vec<&'a str>) {
-        let mark = locals.len();
-        for stmt in stmts {
-            self.walk_stmt(stmt, locals);
-        }
-        locals.truncate(mark);
-    }
-
-    fn walk_stmt(&mut self, stmt: &'a Stmt, locals: &mut Vec<&'a str>) {
-        match stmt {
-            Stmt::Block(stmts) => self.walk_block(stmts, locals),
-            Stmt::Let { name, init, .. } | Stmt::Const { name, init, .. } => {
-                self.walk_expr(init, locals);
-                self.bind_local(name.as_str(), locals);
-            }
-            Stmt::Var { name, init, .. } => {
-                if let Some(expr) = init {
-                    self.walk_expr(expr, locals);
-                }
-                self.bind_local(name.as_str(), locals);
-            }
-            Stmt::Assign { lhs, rhs, .. } => {
-                self.walk_expr(lhs, locals);
-                self.walk_expr(rhs, locals);
-            }
-            Stmt::PhonyAssign { rhs, .. } | Stmt::Expr(rhs) => self.walk_expr(rhs, locals),
-            Stmt::IncrDecr { lhs, .. } => self.walk_expr(lhs, locals),
-            Stmt::Return { value, .. } => {
-                if let Some(expr) = value {
-                    self.walk_expr(expr, locals);
-                }
-            }
-            Stmt::If { cond, then_body, else_body, .. } => {
-                self.walk_expr(cond, locals);
-                self.walk_block(then_body, locals);
-                if let Some(eb) = else_body {
-                    self.walk_block(eb, locals);
-                }
-            }
-            Stmt::For { init, cond, update, body, .. } => {
-                let mark = locals.len();
-                if let Some(init_stmt) = init {
-                    self.walk_stmt(init_stmt, locals);
-                }
-                if let Some(cond_expr) = cond {
-                    self.walk_expr(cond_expr, locals);
-                }
-                if let Some(update_stmt) = update {
-                    self.walk_stmt(update_stmt, locals);
-                }
-                self.walk_block(body, locals);
-                locals.truncate(mark);
-            }
-            Stmt::While { cond, body, .. } => {
-                self.walk_expr(cond, locals);
-                self.walk_block(body, locals);
-            }
-            Stmt::Loop { body, continuing, .. } => {
-                let mark = locals.len();
-                for s in body {
-                    self.walk_stmt(s, locals);
-                }
-                if let Some(cont) = continuing {
-                    for s in cont {
-                        self.walk_stmt(s, locals);
-                    }
-                }
-                locals.truncate(mark);
-            }
-            Stmt::Switch { selector, cases, .. } => {
-                self.walk_expr(selector, locals);
-                for case in cases {
-                    for sel in &case.selectors {
-                        self.walk_expr(sel, locals);
-                    }
-                    self.walk_block(&case.body, locals);
-                }
-            }
-            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Discard(_) => {}
-        }
-    }
-
-    fn walk_expr(&mut self, expr: &'a Expr, locals: &[&'a str]) {
-        match expr {
-            Expr::Lit(_) => {}
-            Expr::Ident(name) => {
-                let key = name.as_str();
-                if self.globals.contains(key) && !locals.contains(&key) {
-                    self.used_globals.insert(key);
-                }
-            }
-            Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => {
-                self.walk_expr(expr, locals);
-            }
-            Expr::Binary { left, right, .. } | Expr::Index { base: left, index: right } => {
-                self.walk_expr(left, locals);
-                self.walk_expr(right, locals);
-            }
-            Expr::Call { callee, template_args, args } => {
-                for ta in template_args {
-                    if let TemplateArg::Expr(expr) = ta {
-                        self.walk_expr(expr, locals);
-                    }
-                }
-                for arg in args {
-                    self.walk_expr(arg, locals);
-                }
-                if let Some(&target) = self.fns.get(callee.as_str())
-                    && self.visited_fns.insert(target.name.as_str())
-                {
-                    self.worklist.push(target);
-                }
-            }
-        }
+        ordered_helpers: Some(ordered),
     }
 }
 
@@ -312,47 +328,18 @@ pub(super) fn alloc_reg(
     Err(WgslError::msg(format!("exhausted HLSL '{class}' register space")))
 }
 
-/// Returns reachable non-entry helper functions ordered callee-before-caller using an explicit
-/// post-order workstack (no recursion; preserves declaration order for independent helpers).
+/// Returns reachable non-entry helper functions ordered callee-before-caller using the order
+/// precomputed during `collect_reachability`, or `topo_sorted_helpers` when unfiltered.
 pub(super) fn topo_sorted_reachable_helpers<'a>(
     functions: &'a [FnDecl],
     reachable: &Reachability,
 ) -> Vec<&'a FnDecl> {
-    let by_name: HashMap<&'a str, &'a FnDecl> = functions
-        .iter()
-        .filter(|f| !is_entry_point_fn(f) && reachable.includes_fn(&f.name))
-        .map(|f| (f.name.as_str(), f))
-        .collect();
-    let mut visited: HashSet<&'a str> = HashSet::with_capacity(by_name.len());
-    let mut order: Vec<&'a FnDecl> = Vec::with_capacity(by_name.len());
-    let mut stack: Vec<(&'a FnDecl, bool)> = Vec::new();
-    let mut calls: Vec<&'a str> = Vec::new();
-    for f in functions {
-        if !by_name.contains_key(f.name.as_str()) || visited.contains(f.name.as_str()) {
-            continue;
-        }
-        stack.push((f, false));
-        while let Some((cur, done)) = stack.pop() {
-            if done {
-                order.push(cur);
-                continue;
-            }
-            if !visited.insert(cur.name.as_str()) {
-                continue;
-            }
-            stack.push((cur, true));
-            calls.clear();
-            collect_fn_calls(&cur.body, &mut calls);
-            for &callee in calls.iter().rev() {
-                if let Some(&dep) = by_name.get(callee)
-                    && !visited.contains(callee)
-                {
-                    stack.push((dep, false));
-                }
-            }
-        }
+    if let Some(order) = &reachable.ordered_helpers {
+        debug_assert!(order.iter().all(|&i| reachable.includes_fn(&functions[i].name)));
+        return order.iter().map(|&i| &functions[i]).collect();
     }
-    order
+    debug_assert!(functions.iter().all(|f| reachable.includes_fn(&f.name)));
+    topo_sorted_helpers(functions)
 }
 
 impl<'a> HlslWriter<'a> {
