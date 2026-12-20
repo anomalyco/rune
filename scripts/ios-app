@@ -10,7 +10,7 @@
 #   --manifest-path <path>        Workspace/crate Cargo.toml (default: <repo>/Cargo.toml)
 #   --name <name>                 App bundle name without .app (default: <bin>)
 #   --display-name <label>        CFBundleDisplayName (default: <name>)
-#   --bundle-id <id>              CFBundleIdentifier (default: dev.rune.<pkg>)
+#   --bundle-id <id>              CFBundleIdentifier for generated Info.plist (default: dev.rune.<pkg>)
 #   --version <ver>               CFBundleShortVersionString (default: Cargo.toml version or 0.1.0)
 #   --build-number <num>          CFBundleVersion (default: 1)
 #   --deployment-target <ver>     Minimum iOS version (default: 15.0)
@@ -20,7 +20,7 @@
 #   --binary <path>               Bundle an existing Mach-O binary instead of running cargo build
 #   --icon <path>                 App icon PNG (1024x1024 recommended) or .xcassets directory
 #   --privacy-manifest <path>     Custom PrivacyInfo.xcprivacy file (otherwise generates default)
-#   --info-plist <path>           Custom Info.plist file (otherwise generates default)
+#   --info-plist <path>           Custom Info.plist file copied verbatim (otherwise generates default)
 #   --sign <identity>             codesign identity (default: "-" ad-hoc on sim; none on device)
 #   --no-sign                     Skip codesign
 #   --provisioning-profile <path> Embed .mobileprovision as embedded.mobileprovision
@@ -42,6 +42,7 @@ BIN_NAME=""
 APP_NAME=""
 DISPLAY_NAME=""
 BUNDLE_ID=""
+BUNDLE_ID_SET=0
 APP_VERSION=""
 BUILD_NUMBER="1"
 DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}"
@@ -85,6 +86,79 @@ xml_escape() {
   printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' -e "s/'/\&apos;/g"
 }
 
+read_plist_bundle_id() {
+  local plist_path="$1"
+  local label="${2:-$plist_path}"
+  case "$plist_path" in
+    -*) plist_path="./$plist_path" ;;
+  esac
+
+  if command -v plutil >/dev/null 2>&1; then
+    local value_type=""
+    local raw=""
+    local nl=$'\n'
+    if value_type="$(plutil -type CFBundleIdentifier "$plist_path" 2>/dev/null)"; then
+      if [ -n "$value_type" ] && [ "$value_type" != "string" ]; then
+        echo "ios-app: CFBundleIdentifier in $label must be a string (got $value_type)" >&2
+        return 1
+      fi
+    fi
+    if ! raw="$(plutil -extract CFBundleIdentifier raw -o - "$plist_path" 2>/dev/null && printf x)"; then
+      echo "ios-app: cannot read CFBundleIdentifier from $label" >&2
+      return 1
+    fi
+    raw="${raw%x}"
+    raw="${raw%"$nl"}"
+    case "$raw" in
+      *[[:space:]]*)
+        echo "ios-app: CFBundleIdentifier in $label must not contain whitespace" >&2
+        return 1
+        ;;
+    esac
+    printf '%s' "$raw"
+    return 0
+  fi
+
+  if command -v python3 >/dev/null 2>&1; then
+    if ! python3 - "$plist_path" "$label" <<'PY'
+import plistlib
+import sys
+
+path, label = sys.argv[1], sys.argv[2]
+try:
+    with open(path, "rb") as fh:
+        data = plistlib.load(fh)
+except Exception as exc:
+    sys.stderr.write(f"ios-app: cannot read Info.plist {label}: {exc}\n")
+    sys.exit(1)
+
+if not isinstance(data, dict):
+    sys.stderr.write(f"ios-app: Info.plist root must be a dictionary: {label}\n")
+    sys.exit(1)
+
+value = data.get("CFBundleIdentifier")
+if value is None:
+    sys.stderr.write(f"ios-app: missing CFBundleIdentifier in {label}\n")
+    sys.exit(1)
+if not isinstance(value, str):
+    sys.stderr.write(f"ios-app: CFBundleIdentifier in {label} must be a string\n")
+    sys.exit(1)
+if any(ch.isspace() for ch in value):
+    sys.stderr.write(f"ios-app: CFBundleIdentifier in {label} must not contain whitespace\n")
+    sys.exit(1)
+
+sys.stdout.buffer.write(value.encode("utf-8"))
+PY
+    then
+      return 1
+    fi
+    return 0
+  fi
+
+  echo "ios-app: plutil or python3 is required to read CFBundleIdentifier from $label" >&2
+  return 1
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -p|--package)
@@ -116,6 +190,11 @@ while [ "$#" -gt 0 ]; do
       shift
       [ "$#" -gt 0 ] || die "--bundle-id requires a value"
       BUNDLE_ID="$1"
+      if [ -n "$BUNDLE_ID" ]; then
+        BUNDLE_ID_SET=1
+      else
+        BUNDLE_ID_SET=0
+      fi
       ;;
     --version)
       shift
@@ -494,6 +573,20 @@ fi
 if command -v plutil >/dev/null 2>&1; then
   plutil -lint "$APP_DIR/Info.plist" >/dev/null
   plutil -lint "$APP_DIR/PrivacyInfo.xcprivacy" >/dev/null
+fi
+
+if [ -n "$CUSTOM_INFO_PLIST" ]; then
+  PLIST_BUNDLE_ID="$(read_plist_bundle_id "$APP_DIR/Info.plist" "$CUSTOM_INFO_PLIST")" || exit 1
+  [ -n "$PLIST_BUNDLE_ID" ] || die "CFBundleIdentifier in $CUSTOM_INFO_PLIST is empty"
+  case "$PLIST_BUNDLE_ID" in
+    *'$('*|*'${'*)
+      die "CFBundleIdentifier in $CUSTOM_INFO_PLIST contains an unexpanded build variable: $PLIST_BUNDLE_ID"
+      ;;
+  esac
+  if [ "$BUNDLE_ID_SET" -eq 1 ] && [ "$BUNDLE_ID" != "$PLIST_BUNDLE_ID" ]; then
+    echo "ios-app: warning: --bundle-id ($BUNDLE_ID) differs from CFBundleIdentifier ($PLIST_BUNDLE_ID) in $CUSTOM_INFO_PLIST; using $PLIST_BUNDLE_ID from Info.plist" >&2
+  fi
+  BUNDLE_ID="$PLIST_BUNDLE_ID"
 fi
 
 if [ -n "$PROVISIONING_PROFILE" ]; then
