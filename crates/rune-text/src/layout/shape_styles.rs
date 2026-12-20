@@ -40,6 +40,7 @@ pub(crate) fn resized_span_ranges(
         .collect()
 }
 pub(crate) use spans::ResolvedSpanStyles;
+use spans::SpanFamilyRef;
 pub(super) use variations::resolve_variations;
 
 /// The family every stack ends in: in a browser, the face the page draws (`platform_face`).
@@ -75,6 +76,10 @@ impl FamilyStack {
     #[inline]
     pub(crate) fn tail_len(&self) -> usize {
         self.as_slice().len().saturating_sub(self.primary_len())
+    }
+    #[inline]
+    fn into_vec(self) -> Vec<FontFamilyName<'static>> {
+        match self { Self::Shared(s, _) => s.to_vec(), Self::Owned(v, _) => v }
     }
 }
 
@@ -669,17 +674,10 @@ impl TextSystem {
         );
     }
 
-
-
-    /// Returns the resolved base family stack for `family` and, when `has_mono_span` is true,
-    /// the resolved `Family::Mono` stack, reusing cached `Rc<[FontFamilyName<'static>]>` slices
-    /// across cold shape misses while font inputs remain unchanged.
-    pub(super) fn resolve_base_family_stacks(
-        &mut self,
-        family: Family,
-        has_mono_span: bool,
-    ) -> (FamilyStack, Option<FamilyStack>) {
-        self.sync_family_stacks();
+    /// Returns the resolved family stack for `family` assuming [`Self::sync_family_stacks`] has
+    /// already been called since the last font-state mutation, reusing cached
+    /// `Rc<[FontFamilyName<'static>]>` slices for both element and span family overrides.
+    fn resolve_family_stack_synced(&mut self, family: SpanFamilyRef<'_>) -> FamilyStack {
         let get_sans = |ts: &mut Self| -> FamilyStack {
             if let Some((cached, primary_len)) = &ts.family_stacks.sans {
                 return FamilyStack::Shared(Rc::clone(cached), *primary_len);
@@ -743,10 +741,10 @@ impl TextSystem {
                 FamilyStack::Shared(rc, primary_len)
             }
         };
-        let primary = match family {
-            Family::Sans => get_sans(self),
-            Family::Mono => get_mono(self),
-            Family::Named(list) => {
+        match family {
+            SpanFamilyRef::Sans => get_sans(self),
+            SpanFamilyRef::Mono => get_mono(self),
+            SpanFamilyRef::Named(list) => {
                 if let Some((cached, primary_len)) = self.family_stacks.named.get(list) {
                     FamilyStack::Shared(Rc::clone(cached), *primary_len)
                 } else {
@@ -780,7 +778,7 @@ impl TextSystem {
                     }
                 }
             }
-            Family::SystemMono => {
+            SpanFamilyRef::SystemMono => {
                 if let Some((cached, primary_len)) = &self.family_stacks.system_mono {
                     FamilyStack::Shared(Rc::clone(cached), *primary_len)
                 } else {
@@ -801,13 +799,25 @@ impl TextSystem {
                     }
                 }
             }
-        };
+        }
+    }
+
+    /// Returns the resolved base family stack for `family` and, when `has_mono_span` is true,
+    /// the resolved `Family::Mono` stack, reusing cached `Rc<[FontFamilyName<'static>]>` slices
+    /// across cold shape misses while font inputs remain unchanged.
+    pub(super) fn resolve_base_family_stacks(
+        &mut self,
+        family: Family,
+        has_mono_span: bool,
+    ) -> (FamilyStack, Option<FamilyStack>) {
+        self.sync_family_stacks();
+        let primary = self.resolve_family_stack_synced(SpanFamilyRef::from_tok(family));
         let mono = if !has_mono_span {
             None
         } else if family == Family::Mono {
             Some(primary.clone())
         } else {
-            Some(get_mono(self))
+            Some(self.resolve_family_stack_synced(SpanFamilyRef::Mono))
         };
         (primary, mono)
     }

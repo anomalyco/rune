@@ -1,4 +1,4 @@
-//! Plain-ASCII single-paragraph direct shaping fast path for `TextSystem::layout_with_scratch`.
+//! Plain-ASCII (and UI-punctuation) direct shaping fast path for `TextSystem::layout_with_scratch`.
 
 use super::super::*;
 use crate::layout::shape_styles::{
@@ -475,12 +475,12 @@ impl TextSystem {
         Some(ready)
     }
 
-    /// Direct shaping fast path for plain, printable, single-paragraph ASCII text with no spans,
+    /// Direct shaping fast path for plain ASCII (and admitted UI punctuation) text with no spans,
     /// span styles, inline extras, tabs, script fallbacks, `trak`, or non-variable Windows
-    /// system-font weight/bold overrides. Applies `text-wrap-style: pretty` in place when enabled
-    /// and the layout wraps onto two or more lines. Falls back to the full path if
-    /// `plain_ascii_single_face_clean` or the Windows face guard detects a fallback face requiring
-    /// post-shaping adjustments.
+    /// system-font weight/bold overrides. Admits multi-line (`\r`, `\n`) text when `!pretty`,
+    /// keeping `apply_plain_pretty`, incremental-edit slot recording, and `single_line_advance`
+    /// gated on `!has_newline`. Falls back to the full path if `plain_ascii_single_face_clean` or
+    /// the Windows face guard detects a fallback face requiring post-shaping adjustments.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_layout_plain_ascii(
         &mut self,
@@ -489,6 +489,7 @@ impl TextSystem {
         max_width: Option<f32>,
         align: Alignment,
         pretty: bool,
+        has_newline: bool,
         keep: Keep,
         no_wrap_analysis: bool,
         stamp_id: bool,
@@ -606,6 +607,7 @@ impl TextSystem {
             return None;
         }
         if pretty
+            && !has_newline
             && layout_rc.len() >= 2
             && let Some(width) = max_width
         {
@@ -644,6 +646,7 @@ impl TextSystem {
             self.font_state.has_unresolved_fallback = true;
         }
         let owned_span = (!pretty
+            && !has_newline
             && keep != Keep::Secret
             && !spec.redacted
             && stamp_id
@@ -658,7 +661,7 @@ impl TextSystem {
             max_width,
             keep,
             stamp_id,
-            true,
+            !has_newline,
             cache,
             shape_key,
             key,
@@ -674,5 +677,158 @@ impl TextSystem {
             );
         }
         Some(finished)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::take_plain_ascii_fast_hits;
+    use crate::{
+        Alignment, BrokenParagraph, Family, Flow, FontConfig, Keep, Span, TextDir, TextInput,
+        TextStyle, TextSystem,
+    };
+
+    const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Sig {
+        lines: usize,
+        width: u32,
+        full_width: u32,
+        height: u32,
+        rtl: bool,
+        line_metrics: Vec<(usize, usize, u32, u32, u32, u32, u32, u32)>,
+        runs: Vec<(usize, u32, u32, usize, usize, bool)>,
+        glyphs: Vec<(u32, u32, u32, u32)>,
+    }
+
+    fn sig(layout: &BrokenParagraph) -> Sig {
+        let mut line_metrics = Vec::new();
+        let mut runs = Vec::new();
+        let mut glyphs = Vec::new();
+        for line in layout.lines() {
+            let m = line.metrics();
+            let tr = line.text_range();
+            line_metrics.push((
+                tr.start,
+                tr.end,
+                m.baseline.to_bits(),
+                m.advance.to_bits(),
+                m.offset.to_bits(),
+                m.inline_min_coord.to_bits(),
+                m.block_min_coord.to_bits(),
+                m.block_max_coord.to_bits(),
+            ));
+            for run in line.runs() {
+                let f = run.font();
+                let rtr = run.text_range();
+                runs.push((
+                    f.blob.data().len(),
+                    f.index,
+                    run.font_size().to_bits(),
+                    rtr.start,
+                    rtr.end,
+                    run.is_rtl(),
+                ));
+                for cl in run.visual_clusters() {
+                    for g in cl.glyphs() {
+                        glyphs.push((g.id, g.x.to_bits(), g.y.to_bits(), g.advance.to_bits()));
+                    }
+                }
+            }
+        }
+        Sig {
+            lines: layout.len(),
+            width: layout.width().to_bits(),
+            full_width: layout.full_width().to_bits(),
+            height: layout.height().to_bits(),
+            rtl: layout.is_rtl(),
+            line_metrics,
+            runs,
+            glyphs,
+        }
+    }
+
+    fn make_ts() -> TextSystem {
+        TextSystem::with_config(
+            FontConfig::new()
+                .families("Inter", "IBM Plex Mono")
+                .system_fonts(false)
+                .fonts(&[INTER, PLEX]),
+        )
+    }
+
+    #[test]
+    fn multiline_plain_ascii_matches_full_path_and_gates_pretty_and_incr() {
+        let sans = TextStyle::new(14.0, 400.0);
+        let mono = TextStyle { family: Family::Mono, ..sans };
+        let code = "fn main() {\n    println!(\"hi\");\n}\n";
+        let cases: &[(&str, &str, TextStyle, f32, Option<f32>, bool, bool, TextDir, Option<usize>)] = &[
+            ("code-mono", code, mono, 1.0, None, false, false, TextDir::Auto, Some(1)),
+            ("code-mono-2x", code, mono, 2.0, Some(180.0), false, false, TextDir::Auto, Some(1)),
+            ("code-mono-pretty", code, mono, 1.0, Some(120.0), true, false, TextDir::Auto, Some(1)),
+            ("code-sans", code, sans, 1.0, None, false, false, TextDir::Auto, Some(1)),
+            ("sans-pretty-bypass", "alpha beta gamma\ndelta epsilon zeta", sans, 1.0, Some(110.0), true, false, TextDir::Auto, Some(0)),
+            ("crlf", "alpha\r\nbeta\r\ngamma\r\n", mono, 1.0, None, false, false, TextDir::Auto, Some(1)),
+            ("bare-cr", "alpha\rbeta", sans, 1.0, None, false, false, TextDir::Auto, Some(1)),
+            ("empty-lines", "first\n\nthird\n\n", sans, 1.0, None, false, false, TextDir::Auto, Some(1)),
+            ("trailing-nl", "hello\n", sans, 1.0, None, false, false, TextDir::Auto, Some(1)),
+            ("wrap-narrow", "alpha beta gamma delta\nepsilon zeta eta theta", sans, 1.0, Some(80.0), false, false, TextDir::Auto, Some(1)),
+            ("wrap-anywhere", "supercalifragilistic\nexpialidocious", mono, 1.0, Some(60.0), false, true, TextDir::Auto, Some(1)),
+            ("only-lf", "\n", sans, 1.0, None, false, false, TextDir::Auto, None),
+            ("only-crlf-lf", "\r\n\n", mono, 1.0, None, false, false, TextDir::Auto, None),
+            ("rtl-base", "abc\ndef", sans, 1.0, Some(120.0), false, false, TextDir::Fixed(Flow::Rtl), None),
+        ];
+
+        for &(label, sample, style, scale, max_width, pretty, wrap_anywhere, dir, expect_hits) in cases {
+            let mut ts_fast = make_ts();
+            let mut ts_full = make_ts();
+            let mut fast_in = TextInput::plain(sample, &[], style);
+            fast_in.pretty = pretty;
+            fast_in.wrap_anywhere = wrap_anywhere;
+            fast_in.dir = dir;
+            let noop = [Span::new(0, sample.len())];
+            let mut full_in = TextInput::plain(sample, &noop, style);
+            full_in.pretty = pretty;
+            full_in.wrap_anywhere = wrap_anywhere;
+            full_in.dir = dir;
+
+            take_plain_ascii_fast_hits();
+            let fast = ts_fast.layout_input(&fast_in, scale, max_width, Alignment::Start, Keep::Cached);
+            let hits = take_plain_ascii_fast_hits();
+            if let Some(expected) = expect_hits {
+                assert_eq!(hits, expected, "unexpected fast-path hit count for {label}");
+            }
+            let full = ts_full.layout_input(&full_in, scale, max_width, Alignment::Start, Keep::Cached);
+            assert_eq!(take_plain_ascii_fast_hits(), 0, "control must use full path for {label}");
+            assert_eq!(sig(&fast), sig(&full), "multiline parity mismatch for {label}");
+        }
+
+        // Cached unconstrained multi-line layout must not record a finite single_line_advance:
+        // a narrower cached query must rebreak identically to the full path.
+        let multi = "alpha beta gamma delta\nepsilon zeta eta theta";
+        let mut ts_fast = make_ts();
+        let mut ts_full = make_ts();
+        take_plain_ascii_fast_hits();
+        let wide = ts_fast.layout_rich(multi, &[], sans, 1.0, None);
+        assert_eq!(take_plain_ascii_fast_hits(), 1);
+        let narrow_fast = ts_fast.layout_rich(multi, &[], sans, 1.0, Some(70.0));
+        let noop = [Span::new(0, multi.len())];
+        drop(ts_full.layout_rich(multi, &noop, sans, 1.0, None));
+        let narrow_full = ts_full.layout_rich(multi, &noop, sans, 1.0, Some(70.0));
+        assert!(narrow_fast.len() > wide.len(), "narrow multi-line query must wrap");
+        assert_eq!(sig(&narrow_fast), sig(&narrow_full));
+
+        // Long owned multi-line ASCII must never populate an incremental-edit slot.
+        let long = "let value = 42;\n".repeat(crate::layout::shape::incremental::MIN_INCR_TEXT_BYTES / 16 + 2);
+        let mut ts_owned = make_ts();
+        take_plain_ascii_fast_hits();
+        let _owned = ts_owned.layout_input(&TextInput::plain(&long, &[], mono), 1.0, None, Alignment::Start, Keep::Owned);
+        assert_eq!(take_plain_ascii_fast_hits(), 1);
+        assert!(
+            ts_owned.incremental_edit.slots.iter().all(Option::is_none),
+            "multi-line layout must not populate incremental edit slot",
+        );
     }
 }
