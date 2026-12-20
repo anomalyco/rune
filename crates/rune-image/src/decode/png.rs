@@ -251,10 +251,63 @@ pub(crate) fn decode_png_rgba(
     decode_png(bytes, limits, None)
 }
 
+/// Colour-space conversion policy for [`png_rgba8_with_options`].
+///
+/// Follows the Web Platform `colorSpaceConversion` naming (`"default"` vs `"none"`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ColorSpaceConversion {
+    /// Convert embedded Display P3 / BT.2020 `cICP` tags and RGB/Gray ICC profiles (when the
+    /// `icc` feature is enabled) to sRGB, matching [`png_rgba8`].
+    #[default]
+    Default,
+    /// Skip embedded `cICP` and ICC colour-space transforms, preserving the PNG's encoded channel
+    /// values after expansion to straight-alpha RGBA8.
+    ///
+    /// Pixels returned in this mode retain the source PNG's colour space and are not guaranteed to
+    /// be sRGB.
+    None,
+}
+
+/// Per-call options for [`png_rgba8_with_options`].
+///
+/// Defaults match [`png_rgba8`]: straight-alpha RGBA8 output with embedded `cICP` and ICC profiles
+/// converted to sRGB under Rune's 256 MiB decode ceiling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PngDecodeOptions {
+    color_space_conversion: ColorSpaceConversion,
+}
+
+impl PngDecodeOptions {
+    /// Creates PNG decode options matching [`png_rgba8`]'s defaults.
+    #[inline]
+    pub const fn new() -> Self {
+        Self { color_space_conversion: ColorSpaceConversion::Default }
+    }
+
+    /// Sets whether embedded `cICP` and ICC colour-space conversions are applied to decoded
+    /// pixels.
+    #[inline]
+    pub const fn with_color_space_conversion(
+        mut self,
+        conversion: ColorSpaceConversion,
+    ) -> Self {
+        self.color_space_conversion = conversion;
+        self
+    }
+
+    /// Returns the configured [`ColorSpaceConversion`] policy.
+    #[inline]
+    pub const fn color_space_conversion(self) -> ColorSpaceConversion {
+        self.color_space_conversion
+    }
+}
+
 type IccConvertRgbaFn = fn(Option<&[u8]>, &mut [u8]);
 
-fn png_rgba8_with_icc(
+fn png_rgba8_inner(
     bytes: &[u8],
+    options: PngDecodeOptions,
     convert_icc: Option<IccConvertRgbaFn>,
 ) -> Result<RgbaImage, ImageError> {
     let header = read_header(bytes).map_err(|e| ImageError(e.to_string()))?;
@@ -275,25 +328,47 @@ fn png_rgba8_with_icc(
     }
     let limits = png_decode_limits(u32::MAX, u64::MAX, max_bytes, h, header.interlace);
     let decoded = decode_rgba8(bytes, limits).map_err(map_png_err)?;
-    let cicp = png_cicp(&decoded.info, bytes);
     let mut rgba = decoded.pixels;
-    match cicp {
-        Some(ColorGamut::DisplayP3) => mips::convert_straight_p3_to_srgb(&mut rgba),
-        Some(ColorGamut::Bt2020) => mips::convert_straight_bt2020_to_srgb(&mut rgba),
-        Some(ColorGamut::Srgb) => {}
-        None => {
-            if let Some(convert) = convert_icc {
-                convert(decoded.info.icc_profile(), &mut rgba);
+    if options.color_space_conversion == ColorSpaceConversion::Default {
+        let cicp = png_cicp(&decoded.info, bytes);
+        match cicp {
+            Some(ColorGamut::DisplayP3) => mips::convert_straight_p3_to_srgb(&mut rgba),
+            Some(ColorGamut::Bt2020) => mips::convert_straight_bt2020_to_srgb(&mut rgba),
+            Some(ColorGamut::Srgb) => {}
+            None => {
+                if let Some(convert) = convert_icc {
+                    convert(decoded.info.icc_profile(), &mut rgba);
+                }
             }
         }
     }
     Ok(RgbaImage::new(w, h, rgba))
 }
 
+/// Decodes a PNG into straight-alpha [`RgbaImage`] via [`rune_codecs::png`] using caller-supplied
+/// [`PngDecodeOptions`].
+///
+/// With [`ColorSpaceConversion::Default`], embedded Display P3 / BT.2020 `cICP` tags and RGB/Gray
+/// ICC profiles (when `icc` is enabled) are converted to sRGB, matching [`png_rgba8`].
+/// With [`ColorSpaceConversion::None`], embedded colour transforms are skipped and the returned
+/// [`RgbaImage`] preserves the PNG's encoded channel values after expansion to straight-alpha
+/// RGBA8 (which may not be sRGB). Input validation, CRC checks, and decode budgets remain active
+/// in both modes.
+pub fn png_rgba8_with_options(
+    bytes: &[u8],
+    options: PngDecodeOptions,
+) -> Result<RgbaImage, ImageError> {
+    let convert_icc = match options.color_space_conversion {
+        ColorSpaceConversion::Default => Some(icc::convert_rgba_to_srgb as IccConvertRgbaFn),
+        ColorSpaceConversion::None => None,
+    };
+    png_rgba8_inner(bytes, options, convert_icc)
+}
+
 /// Decodes a PNG into straight-alpha sRGB [`RgbaImage`] via [`rune_codecs::png`], converting
 /// embedded Display P3 / BT.2020 `cICP` tags and RGB ICC profiles (when `icc` is enabled) to sRGB.
 pub fn png_rgba8(bytes: &[u8]) -> Result<RgbaImage, ImageError> {
-    png_rgba8_with_icc(bytes, Some(icc::convert_rgba_to_srgb as IccConvertRgbaFn))
+    png_rgba8_with_options(bytes, PngDecodeOptions::new())
 }
 
 /// Decodes PNG bytes into straight-alpha sRGB RGBA8 `(width, height, bytes)` with full embedded
@@ -308,7 +383,7 @@ pub fn png_rgba_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 /// `cICP` Display P3 / BT.2020 tags via pure-Rust math without invoking ICC profile transforms
 /// (used by `rune-text` for `sbix`/`CBDT` bitmap emoji strikes).
 pub fn png_rgba_bytes_srgb(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let img = png_rgba8_with_icc(bytes, None).ok()?;
+    let img = png_rgba8_inner(bytes, PngDecodeOptions::new(), None).ok()?;
     let (w, h) = img.dimensions();
     Some((w, h, img.into_raw()))
 }
