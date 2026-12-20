@@ -295,7 +295,13 @@ impl TreeState {
     }
 
     fn set_open(&mut self, i: usize, open: bool) {
-        match &mut self.filter { Some(f) => f.closed[i] = !open, None => self.nodes[i].open = open }
+        let changed = self.open(i) != open;
+        if changed {
+            match &mut self.filter {
+                Some(f) => f.closed[i] = !open,
+                None => self.nodes[i].open = open,
+            }
+        }
         if !open {
             if let Some(c) = self.cursor && self.is_under(c, i) {
                 if !self.multi && self.nodes[c].selected { self.select_only(i); } else { self.cursor = Some(i); }
@@ -305,7 +311,9 @@ impl TreeState {
                 self.edit = None;
             }
         }
-        self.dirty();
+        if changed {
+            self.dirty();
+        }
     }
 
     fn is_under(&self, mut node: usize, ancestor: usize) -> bool {
@@ -380,20 +388,41 @@ impl TreeState {
     }
     pub fn expand_to(&mut self, id: &str) {
         let Some(&i) = self.index.get(id) else { return };
-        if let Some(f) = &mut self.filter {
-            if f.shown[i] == Shown::Hidden { f.shown[i] = Shown::Match; }
-            let mut p = self.nodes[i].parent;
-            while let Some(j) = p {
-                if f.shown[j] == Shown::Hidden { f.shown[j] = Shown::Path; }
-                p = self.nodes[j].parent;
+        let mut changed = false;
+        match &mut self.filter {
+            Some(f) => {
+                if f.shown[i] == Shown::Hidden {
+                    f.shown[i] = Shown::Match;
+                    changed = true;
+                }
+                let mut p = self.nodes[i].parent;
+                while let Some(j) = p {
+                    if f.shown[j] == Shown::Hidden {
+                        f.shown[j] = Shown::Path;
+                        changed = true;
+                    }
+                    // Persist underlying expansion so `id` stays open after `clear_filter()`.
+                    self.nodes[j].open = true;
+                    if f.closed[j] {
+                        f.closed[j] = false;
+                        changed = true;
+                    }
+                    p = self.nodes[j].parent;
+                }
             }
-            self.dirty();
+            None => {
+                let mut p = self.nodes[i].parent;
+                while let Some(j) = p {
+                    if !self.nodes[j].open {
+                        self.nodes[j].open = true;
+                        changed = true;
+                    }
+                    p = self.nodes[j].parent;
+                }
+            }
         }
-        let mut p = self.nodes[i].parent;
-        while let Some(j) = p {
-            self.nodes[j].open = true;
-            self.set_open(j, true);
-            p = self.nodes[j].parent;
+        if changed {
+            self.dirty();
         }
     }
 
