@@ -49,27 +49,54 @@ use crate::text::{Language, SpanStyle};
 }
 
 #[inline]
-fn key_for_span<K: Copy>(ranges: &[(usize, usize, K)], start: usize, end: usize) -> Option<K> {
+fn index_for_span<K>(ranges: &[(usize, usize, K)], start: usize, end: usize) -> Option<usize> {
     if start >= end {
         return None;
     }
-    let idx = ranges.partition_point(|&(_, b, _)| b <= start);
-    ranges.get(idx).and_then(|&(a, _, key)| (a < end).then_some(key))
+    let idx = ranges.partition_point(|(_, b, _)| *b <= start);
+    ranges.get(idx).and_then(|(a, _, _)| (*a < end).then_some(idx))
 }
 
-#[inline]
-fn intersects_any<K: Copy>(ranges: &[(usize, usize, K)], start: usize, end: usize) -> bool {
-    key_for_span(ranges, start, end).is_some()
+trait RangeKeys {
+    fn range_count(&self) -> usize;
+    fn index_for_span(&self, start: usize, end: usize) -> Option<usize>;
+    fn same_key(&self, a: usize, b: usize) -> bool;
+    fn apply(&self, line: &mut Line, idx: Option<usize>);
 }
 
-struct RangeSeg<K> {
+const _: Option<&dyn RangeKeys> = None;
+
+struct SliceRangeKeys<'a, K, F> {
+    ranges: &'a [(usize, usize, K)],
+    set_key: &'a F,
+}
+
+impl<K: Copy + Eq, F: Fn(&mut Line, Option<K>)> RangeKeys for SliceRangeKeys<'_, K, F> {
+    fn range_count(&self) -> usize {
+        self.ranges.len()
+    }
+
+    fn index_for_span(&self, start: usize, end: usize) -> Option<usize> {
+        index_for_span(self.ranges, start, end)
+    }
+
+    fn same_key(&self, a: usize, b: usize) -> bool {
+        self.ranges[a].2 == self.ranges[b].2
+    }
+
+    fn apply(&self, line: &mut Line, idx: Option<usize>) {
+        (self.set_key)(line, idx.map(|i| self.ranges[i].2));
+    }
+}
+
+struct RangeSeg {
     c_start: usize,
     c_end: usize,
     b_start: usize,
     b_end: usize,
     sp_start: usize,
     sp_end: usize,
-    key: Option<K>,
+    range_idx: Option<usize>,
 }
 
 /// Splits laid-out accessibility [`Line`] runs on [`SpanStyle::span_lang`] boundaries.
@@ -93,7 +120,9 @@ struct RangeSeg<K> {
     max_runs: usize,
     rtl_from_right: bool,
 ) -> Vec<Line> {
-    split_lines_by_ranges(content, lines, ranges, max_runs, rtl_from_right, |l, lang| l.lang = lang)
+    let set_key = |l: &mut Line, lang: Option<Language>| l.lang = lang;
+    let keys = SliceRangeKeys { ranges, set_key: &set_key };
+    split_lines_by_ranges(content, lines, &keys, max_runs, rtl_from_right)
 }
 
 /// Splits laid-out accessibility [`Line`] runs on pre-flattened, disjoint
@@ -106,31 +135,34 @@ struct RangeSeg<K> {
     max_runs: usize,
     rtl_from_right: bool,
 ) -> Vec<Line> {
-    split_lines_by_ranges(content, lines, ranges, max_runs, rtl_from_right, |_, _| {})
+    let set_key = |_: &mut Line, _: Option<usize>| {};
+    let keys = SliceRangeKeys { ranges, set_key: &set_key };
+    split_lines_by_ranges(content, lines, &keys, max_runs, rtl_from_right)
 }
 
-fn split_lines_by_ranges<K: Copy + Eq>(
+#[inline(never)]
+fn split_lines_by_ranges(
     content: Option<&str>,
     lines: Vec<Line>,
-    ranges: &[(usize, usize, K)],
+    keys: &dyn RangeKeys,
     max_runs: usize,
     rtl_from_right: bool,
-    set_key: impl Fn(&mut Line, Option<K>),
 ) -> Vec<Line> {
-    if ranges.is_empty()
+    let range_count = keys.range_count();
+    if range_count == 0
         || lines.is_empty()
         || !lines
             .iter()
-            .any(|l| !l.lengths.is_empty() && intersects_any(ranges, l.range.start, l.range.end))
+            .any(|l| !l.lengths.is_empty() && keys.index_for_span(l.range.start, l.range.end).is_some())
     {
         return lines;
     }
     let total = lines.len();
-    let mut out = Vec::with_capacity((total + ranges.len() * 2).min(max_runs));
-    let mut segments: Vec<RangeSeg<K>> = Vec::new();
+    let mut out = Vec::with_capacity((total + range_count * 2).min(max_runs));
+    let mut segments: Vec<RangeSeg> = Vec::new();
     for (line_idx, mut line) in lines.into_iter().enumerate() {
         let remaining = total - line_idx - 1;
-        if line.lengths.is_empty() || !intersects_any(ranges, line.range.start, line.range.end) {
+        if line.lengths.is_empty() || keys.index_for_span(line.range.start, line.range.end).is_none() {
             out.push(line);
             continue;
         }
@@ -151,8 +183,11 @@ fn split_lines_by_ranges<K: Copy + Eq>(
             let s0 = sp_at;
             let s1 = sp_at + len_usize;
             sp_at = s1;
-            let key = key_for_span(ranges, b0, b1);
-            if let Some(last) = segments.last_mut().filter(|seg| seg.key == key) {
+            let range_idx = keys.index_for_span(b0, b1);
+            if let Some(last) = segments.last_mut().filter(|seg| {
+                seg.range_idx == range_idx
+                    || matches!((seg.range_idx, range_idx), (Some(a), Some(b)) if keys.same_key(a, b))
+            }) {
                 last.c_end = c + 1;
                 last.b_end = b1;
                 last.sp_end = s1;
@@ -164,13 +199,13 @@ fn split_lines_by_ranges<K: Copy + Eq>(
                     b_end: b1,
                     sp_start: s0,
                     sp_end: s1,
-                    key,
+                    range_idx,
                 });
             }
         }
         if segments.len() <= 1 {
             if let Some(seg) = segments.first() {
-                set_key(&mut line, seg.key);
+                keys.apply(&mut line, seg.range_idx);
             }
             out.push(line);
             continue;
@@ -258,7 +293,7 @@ fn split_lines_by_ranges<K: Copy + Eq>(
                 spelling_error: line.spelling_error,
                 lang: line.lang,
             };
-            set_key(&mut seg_line, seg.key);
+            keys.apply(&mut seg_line, seg.range_idx);
             out.push(seg_line);
         }
     }

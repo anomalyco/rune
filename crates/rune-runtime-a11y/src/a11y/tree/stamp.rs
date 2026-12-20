@@ -152,7 +152,7 @@ rune_core::tls::thread_local! {
 #[doc(hidden)] pub fn urgent_a11y_props_hash(view: SemanticView<'_>) -> u64 {
     let (nodes, present_len, mut h, mut range_h) = (view.nodes(), view.present_len(), 0u64, 0u64);
     crate::a11y::for_each_preorder_all(view, |idx| {
-        fold_urgent_a11y_prop(Some(view), nodes, present_len, idx, view.node(idx), &mut h, &mut range_h, |j| {
+        fold_urgent_a11y_prop(Some(view), nodes, present_len, idx, view.node(idx), &mut h, &mut range_h, &mut |j| {
             super::own_content_print(view.node(j))
         });
     });
@@ -204,7 +204,7 @@ rune_core::tls::thread_local! {
             let own = tree.cache.cached_own_content(idx, n, reused, &mut span_idx)
                 .unwrap_or_else(|| super::own_content_print(n));
             let mut live_span = span_idx;
-            fold_urgent_a11y_prop(Some(view), nodes, present_len, idx, n, &mut urgent_h, &mut range_h, |j| {
+            fold_urgent_a11y_prop(Some(view), nodes, present_len, idx, n, &mut urgent_h, &mut range_h, &mut |j| {
                 if j == idx { own } else {
                     let nj = view.node(j);
                     tree.cache.cached_own_content(j, nj, reused, &mut live_span)
@@ -220,7 +220,7 @@ rune_core::tls::thread_local! {
     crate::a11y::for_each_preorder_all(view, |idx| {
         let n = view.node(idx);
         let own = super::own_content_print(n);
-        fold_urgent_a11y_prop(Some(view), nodes, present_len, idx, n, &mut urgent_h, &mut range_h, |j| {
+        fold_urgent_a11y_prop(Some(view), nodes, present_len, idx, n, &mut urgent_h, &mut range_h, &mut |j| {
             if j == idx { own } else { super::own_content_print(view.node(j)) }
         });
         fold_semantic_content(n, own, &mut semantic_h);
@@ -238,7 +238,7 @@ fn fold_semantic_content(n: &Node, own: u64, h: &mut u64) {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[inline]
+#[inline(never)]
 fn fold_urgent_a11y_prop(
     view: Option<SemanticView<'_>>,
     nodes: &[Node],
@@ -247,7 +247,7 @@ fn fold_urgent_a11y_prop(
     n: &Node,
     h: &mut u64,
     range_h: &mut u64,
-    mut own_at: impl FnMut(usize) -> u64,
+    own_at: &mut dyn FnMut(usize) -> u64,
 ) {
         let more = n.a11y.more.as_deref();
         let (
@@ -602,7 +602,7 @@ fn fold_clip_node(view: SemanticView<'_>, drawn_scale: &[f32], root: usize, i: u
                             .cached_own_content(idx, n, reused, &mut span_idx)
                             .unwrap_or_else(|| super::own_content_print(n));
                         let mut live_span = span_idx;
-                        fold_urgent_a11y_prop(None, nodes, present_len, idx, n, &mut urgent_h, &mut range_h, |j| {
+                        fold_urgent_a11y_prop(None, nodes, present_len, idx, n, &mut urgent_h, &mut range_h, &mut |j| {
                             if j == idx {
                                 own
                             } else {

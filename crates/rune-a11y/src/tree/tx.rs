@@ -10,7 +10,7 @@ use rune_core::fx::FxHashMap;
 use crate::model::{Node, NodeId, UpdateKind};
 use crate::roles::Role;
 
-use super::{A11yTree, BridgeChangeHandler, ChangeFlags, NodeEntry, NodeRef, NodeStats, TreeView};
+use super::{A11yTree, BridgeChangeHandler, ChangeFlags, HandlerRef, NodeEntry, NodeRef, NodeStats, TreeView};
 mod patch;
 
 /// How detached child subtrees are pruned during [`A11yTree::transact`].
@@ -367,17 +367,22 @@ impl Drop for ScratchClearGuard<'_> {
     }
 }
 
+const _: Option<&dyn BridgeChangeHandler> = None;
 impl A11yTree {
     /// Executes an in-place transaction on `self` using reusable [`TxScratch`] buffers and
     /// delivers all `BridgeChangeHandler` callbacks over the pre/post views before clearing the
     /// scratch buffers in place.
-    pub fn transact<H: BridgeChangeHandler + ?Sized>(
-        &mut self,
-        kind: UpdateKind,
-        detach_mode: DetachMode,
-        focus: NodeId,
-        body: impl FnOnce(&mut TreeTx<'_>),
-        handler: &mut H,
+    #[inline] pub fn transact<H: BridgeChangeHandler + ?Sized>(
+        &mut self, kind: UpdateKind, detach_mode: DetachMode, focus: NodeId,
+        body: impl FnOnce(&mut TreeTx<'_>), handler: &mut H,
+    ) {
+        let mut body = Some(body);
+        let mut run = |tx: &mut TreeTx<'_>| if let Some(f) = body.take() { f(tx); };
+        self.transact_inner(kind, detach_mode, focus, &mut run, &mut HandlerRef(handler));
+    }
+    #[inline(never)] fn transact_inner(
+        &mut self, kind: UpdateKind, detach_mode: DetachMode, focus: NodeId,
+        body: &mut dyn FnMut(&mut TreeTx<'_>), handler: &mut dyn BridgeChangeHandler,
     ) {
         self.tx.clear();
         let old_root = self.root_id;
@@ -469,10 +474,10 @@ impl A11yTree {
                         handler.node_updated(&old_node, &new_node, flags);
                     }
                 }
-                emit_focus_change(
+                emit_focus_change_inner(
                     old_view,
                     new_view,
-                    |id| {
+                    &|id: NodeId| {
                         self.tx.updated_idx.contains_key(&id)
                             || matches!(self.tx.old_overrides.get(&id), Some(None))
                             || !self.nodes.contains_key(&id)
@@ -642,11 +647,11 @@ fn prune_detached(
     }
 }
 
-pub(super) fn emit_focus_change<H: BridgeChangeHandler + ?Sized>(
-    old_view: TreeView<'_>,
-    new_view: TreeView<'_>,
-    already_emitted: impl Fn(NodeId) -> bool,
-    handler: &mut H,
+#[inline] pub(super) fn emit_focus_change<H: BridgeChangeHandler + ?Sized>(
+    old_view: TreeView<'_>, new_view: TreeView<'_>, already_emitted: impl Fn(NodeId) -> bool, handler: &mut H,
+) { emit_focus_change_inner(old_view, new_view, &already_emitted, &mut HandlerRef(handler)); }
+#[inline(never)] fn emit_focus_change_inner(
+    old_view: TreeView<'_>, new_view: TreeView<'_>, already_emitted: &dyn Fn(NodeId) -> bool, handler: &mut dyn BridgeChangeHandler,
 ) {
     let (old_focus, new_focus) = (old_view.focus(), new_view.focus());
     let (old_id, new_id) = (
