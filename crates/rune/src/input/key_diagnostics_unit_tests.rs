@@ -46,6 +46,7 @@ fn memos_are_checked_when_built_and_only_a_dirty_one_is_expanded() {
             has_surface: false,
             has_retained: false,
             has_extra_tail: false,
+            has_input_or_ime: false,
         });
         root.cold.set_memo(crate::memo::BuiltRc::new(crate::memo::Built {
             id: 0,

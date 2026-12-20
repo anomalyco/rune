@@ -40,6 +40,7 @@ impl SealFlags {
     pub const HAS_RETAINED: Self = Self(1 << 8);
     #[doc(hidden)] pub const HAS_EXTRA_TAIL: Self = Self(1 << 9);
     #[doc(hidden)] pub const HAS_NESTED_MEMO: Self = Self(1 << 10);
+    #[doc(hidden)] pub const HAS_INPUT_OR_IME: Self = Self(1 << 11);
 
     /// Flags that propagate out of an inline `El::portal` entry's content subtree.
     /// (`DUPLICATE_KEYS`, `HAS_PORTAL`, `HAS_OVERLAY_TARGET`, and `NOT_REUSABLE` do not:
@@ -52,8 +53,19 @@ impl SealFlags {
             | Self::HAS_SURFACE.0
             | Self::HAS_RETAINED.0
             | Self::HAS_EXTRA_TAIL.0
-            | Self::HAS_NESTED_MEMO.0,
+            | Self::HAS_NESTED_MEMO.0
+            | Self::HAS_INPUT_OR_IME.0,
     );
+
+    #[inline(always)]
+    pub(super) const fn bits(self) -> u16 {
+        self.0
+    }
+
+    #[inline(always)]
+    pub(super) const fn from_bits(bits: u16) -> Self {
+        Self(bits)
+    }
 
     #[inline(always)]
     #[doc(hidden)] pub const fn has(self, flag: Self) -> bool {
@@ -82,6 +94,10 @@ impl SealFlags {
         }
     }
 }
+
+const _: () = assert!(
+    (SealFlags::PORTAL_PROPAGATE.bits() & crate::el::ElPortalCold::SEALED_VALID) == 0
+);
 
 #[derive(Clone, Copy, Default)]
 #[doc(hidden)] pub struct SubtreeSeal {
@@ -440,9 +456,11 @@ fn scan_portal_content_flags(
     flags.insert_if(SealFlags::HAS_PIXELS, own_has_pixels(el));
     flags.insert_if(SealFlags::HAS_SURFACE, el.vis.cold.get().is_some_and(|v| v.has_surface()));
     flags.insert_if(SealFlags::HAS_EXTRA_TAIL, el_has_own_extra_tail(el));
+    flags.insert_if(SealFlags::HAS_INPUT_OR_IME, el.flags.has(crate::el::ElFlags::IME_CURSOR));
     if let Some(b) = el.cold.memo_ref() {
         let m = &b.children;
         flags.insert_if(SealFlags::FOCUSED_INPUT, m.focused_input);
+        flags.insert_if(SealFlags::HAS_INPUT_OR_IME, m.focused_input || m.has_input_or_ime);
         flags.insert_if(SealFlags::HAS_PATH_BIND, m.has_path_bind);
         flags.insert_if(SealFlags::HAS_PIXELS, m.has_pixels);
         flags.insert_if(SealFlags::HAS_SURFACE, m.has_surface);
@@ -452,20 +470,26 @@ fn scan_portal_content_flags(
     }
     if let Some(c) = el.cold.get() {
         flags.insert_if(SealFlags::FOCUSED_INPUT, c.input.as_ref().is_some_and(|i| i.edit.focused));
+        flags.insert_if(SealFlags::HAS_INPUT_OR_IME, c.input.is_some());
         flags.insert_if(SealFlags::HAS_PATH_BIND, c.on_path.is_some());
         flags.insert_if(SealFlags::HAS_RETAINED, c.retained.is_some());
         if flags.has_all(SealFlags::PORTAL_PROPAGATE) {
             return;
         }
-        if let Some(p) = c.portal.as_deref()
-            && !p.portals.is_empty()
-            && (!cold_portal_may_share(&el.cold, c)
-                || visited.get_or_insert_default().insert(std::ptr::from_ref(p).addr()))
-        {
-            for entry in &p.portals {
-                scan_portal_content_flags(&entry.content, flags, visited);
+        if let Some(p) = c.portal.as_deref() {
+            if let Some(bits) = p.cached_portal_flags() {
+                *flags = flags.union(SealFlags::from_bits(bits));
                 if flags.has_all(SealFlags::PORTAL_PROPAGATE) {
                     return;
+                }
+            } else if !cold_portal_may_share(&el.cold, c)
+                || visited.get_or_insert_default().insert(std::ptr::from_ref(p).addr())
+            {
+                for entry in &p.portals {
+                    scan_portal_content_flags(&entry.content, flags, visited);
+                    if flags.has_all(SealFlags::PORTAL_PROPAGATE) {
+                        return;
+                    }
                 }
             }
         }
@@ -491,6 +515,11 @@ pub(super) struct DeferredHandlers {
 pub(super) enum SealWork<'a> {
     Children(std::slice::IterMut<'a, El>, SealFlags),
     Portals(std::slice::IterMut<'a, crate::el::portal::PortalEntry>, SealFlags),
+    FinishPortal {
+        slot: &'a mut u16,
+        outer_flags: SealFlags,
+        outer_mask: SealFlags,
+    },
     Handlers(DeferredHandlers),
 }
 
@@ -514,11 +543,13 @@ fn account_handlers(
 fn push_seal_portal_descendants<'a>(
     el: &'a mut El,
     mask: SealFlags,
+    total_flags: &mut SealFlags,
     deferred_handlers: Option<DeferredHandlers>,
     work: &mut Vec<SealWork<'a>>,
 ) {
-    // LIFO order runs `p.portals` -> deferred host `handlers` -> `el.children`, matching the
-    // original recursive `seal_memo_el` order for `closure_seen` deduplication.
+    // LIFO order runs `p.portals` -> `FinishPortal` -> deferred host `handlers` -> `el.children`,
+    // matching the original recursive `seal_memo_el` order for `closure_seen` deduplication while
+    // stamping `p.sealed_flags` with `p.portals`'s propagated flags alone.
     if !el.children.is_empty() {
         work.push(SealWork::Children(el.children.iter_mut(), mask));
     }
@@ -529,10 +560,13 @@ fn push_seal_portal_descendants<'a>(
         && let Some(p) = r.portal.as_deref_mut()
         && !p.portals.is_empty()
     {
-        work.push(SealWork::Portals(
-            p.portals.iter_mut(),
-            mask.intersect(SealFlags::PORTAL_PROPAGATE),
-        ));
+        work.push(SealWork::FinishPortal {
+            slot: &mut p.sealed_flags,
+            outer_flags: *total_flags,
+            outer_mask: mask,
+        });
+        *total_flags = SealFlags::EMPTY;
+        work.push(SealWork::Portals(p.portals.iter_mut(), SealFlags::PORTAL_PROPAGATE));
     }
 }
 
@@ -583,7 +617,7 @@ pub(super) fn seal_memo_el_with<'a>(
         total.closure_extra = total.closure_extra.saturating_add(ns.closure_extra);
         total.max_sub = total.max_sub.max(ns.max_sub);
         if has_portals {
-            push_seal_portal_descendants(cur, mask, deferred_handlers, work);
+            push_seal_portal_descendants(cur, mask, &mut total.flags, deferred_handlers, work);
         } else {
             debug_assert!(deferred_handlers.is_none());
             if let Some((first, rest)) = cur.children.split_first_mut() {
@@ -614,6 +648,12 @@ pub(super) fn seal_memo_el_with<'a>(
                         next_item = Some((&mut entry.content, next_mask));
                         break;
                     }
+                }
+                SealWork::FinishPortal { slot, outer_flags, outer_mask } => {
+                    let portal_flags = total.flags.intersect(SealFlags::PORTAL_PROPAGATE);
+                    debug_assert_eq!(total.flags.bits(), portal_flags.bits());
+                    *slot = crate::el::ElPortalCold::SEALED_VALID | portal_flags.bits();
+                    total.flags = outer_flags.union(portal_flags.intersect(outer_mask));
                 }
                 SealWork::Handlers(deferred) => {
                     if let Some(h) = deferred.handlers.get() {
@@ -724,11 +764,15 @@ fn seal_memo_node(
         } else if let Some(c) = el.cold.get()
             && let Some(p) = c.portal.as_deref()
         {
-            let mut visited = None;
-            for entry in &p.portals {
-                scan_portal_content_flags(&entry.content, &mut flags, &mut visited);
-                if flags.has_all(SealFlags::PORTAL_PROPAGATE) {
-                    break;
+            if let Some(bits) = p.cached_portal_flags() {
+                flags = flags.union(SealFlags::from_bits(bits));
+            } else {
+                let mut visited = None;
+                for entry in &p.portals {
+                    scan_portal_content_flags(&entry.content, &mut flags, &mut visited);
+                    if flags.has_all(SealFlags::PORTAL_PROPAGATE) {
+                        break;
+                    }
                 }
             }
         }
@@ -742,9 +786,13 @@ fn seal_memo_node(
     if el_has_own_extra_tail(el) {
         flags.insert_if(SealFlags::HAS_EXTRA_TAIL, true);
     }
+    if el.flags.has(crate::el::ElFlags::IME_CURSOR) {
+        flags.insert_if(SealFlags::HAS_INPUT_OR_IME, true);
+    }
     if let Some(b) = el.cold.memo_ref() {
         let m = &b.children;
         flags.insert_if(SealFlags::FOCUSED_INPUT, m.focused_input);
+        flags.insert_if(SealFlags::HAS_INPUT_OR_IME, m.focused_input || m.has_input_or_ime);
         flags.insert_if(SealFlags::DUPLICATE_KEYS, m.duplicate_keys);
         flags.insert_if(SealFlags::HAS_PORTAL, m.has_portal);
         flags.insert_if(SealFlags::HAS_OVERLAY_TARGET, m.has_overlay_target);
@@ -914,6 +962,7 @@ fn seal_memo_node(
             flags.insert_if(SealFlags::NOT_REUSABLE, true);
         }
         if let Some(inp) = c.input.as_deref() {
+            flags.insert_if(SealFlags::HAS_INPUT_OR_IME, true);
             if inp.edit.focused {
                 flags.insert_if(SealFlags::FOCUSED_INPUT, true);
             }
@@ -1347,9 +1396,9 @@ mod tests {
             m
         };
 
-        // Empty-leaf depth-32 portal-bearing memo DAG completes in O(N) visits without setting
-        // stray flags (`HAS_EXTRA_TAIL` is conservatively true because portal roots set it in
-        // `built_has_extra_tail`).
+        // Empty-leaf depth-32 portal-bearing memo DAG reads sealed `ElPortalCold::sealed_flags`
+        // in O(1) without allocating `visited` or setting stray flags (`HAS_EXTRA_TAIL` is
+        // conservatively true because portal roots set it in `built_has_extra_tail`).
         let empty_memo = build_memo_dag(el());
         assert!(empty_memo.has_portal);
         assert!(!empty_memo.reusable);
@@ -1359,13 +1408,14 @@ mod tests {
         assert!(!empty_memo.has_retained);
         assert!(!empty_memo.has_overlay_target);
         assert!(!empty_memo.children.focused_input);
+        assert!(!empty_memo.children.has_input_or_ime);
         assert!(!empty_memo.children.duplicate_keys);
         let mut flags = SealFlags::EMPTY;
         let mut visited = None;
         let top_content = &empty_memo.root.cold.get().unwrap().portal.as_deref().unwrap().portals[0].content;
         scan_portal_content_flags(top_content, &mut flags, &mut visited);
         assert_eq!(flags.0, SealFlags::HAS_NESTED_MEMO.0 | SealFlags::HAS_EXTRA_TAIL.0);
-        assert_eq!(visited.as_ref().map(|s| s.len()), Some(32));
+        assert!(visited.is_none());
 
         // A flag on the deepest leaf (directly or inside a nested memo's children) still
         // propagates through all 32 shared portal-memo levels and direct root wrapping.
@@ -1433,12 +1483,16 @@ mod tests {
         assert_eq!(visited.as_ref().map(|s| s.len()), Some(1));
 
         // A single surviving memo placeholder paired with a clone of `Built::root` shares
-        // `root.cold` (`Memo` rc strong_count == 1, inner `Cold` rc strong_count == 2).
+        // `root.cold` (`Memo` rc strong_count == 1, inner `Cold` rc strong_count == 2):
+        // `cold_portal_may_share` still reports sharing while sealed flags avoid allocating
+        // `visited`.
         let (only_memo, _) =
             super::super::Built::new(el().portal(POPOVERS, el()), 1.0, false, None);
         let root_clone = only_memo.root.clone().key("r");
         let holder = only_memo.placeholder(Some(std::rc::Rc::from("h")));
         drop(only_memo);
+        assert!(cold_portal_may_share(&holder.cold, holder.cold.get().unwrap()));
+        assert!(cold_portal_may_share(&root_clone.cold, root_clone.cold.get().unwrap()));
         let mut flags = SealFlags::EMPTY;
         let mut visited = None;
         scan_portal_content_flags(
@@ -1447,7 +1501,7 @@ mod tests {
             &mut visited,
         );
         assert_eq!(flags.0, SealFlags::HAS_NESTED_MEMO.0 | SealFlags::HAS_EXTRA_TAIL.0);
-        assert_eq!(visited.as_ref().map(|s| s.len()), Some(1));
+        assert!(visited.is_none());
 
         // Unique portals, nested non-portal memos, and `overlay_target`-only shared nodes leave
         // `visited` unallocated (`None`), and a saturated `PORTAL_PROPAGATE` mask exits early.
@@ -1548,3 +1602,7 @@ mod tests {
         assert_eq!(host_child_built.closure_extra_bytes, host_first);
     }
 }
+
+#[cfg(test)]
+#[path = "seal_portal_tests.rs"]
+mod seal_portal_tests;

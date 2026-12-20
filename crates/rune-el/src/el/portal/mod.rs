@@ -348,9 +348,30 @@ const _: () = assert!(std::mem::size_of::<PortalMeta>() <= 128);
     /// incremental accessibility caching refreshes its relations when portals open, close, or
     /// become occluded.
     #[doc(hidden)] pub owns_portal: bool,
+    /// Cached `SealFlags::PORTAL_PROPAGATE` bits for `portals` once sealed, gated by
+    /// [`Self::SEALED_VALID`] and cleared to `0` on mutable access. Fits in the existing tail
+    /// padding after `owns_portal` (0 B growth).
+    pub(crate) sealed_flags: u16,
 }
 
 impl ElPortalCold {
+    /// High bit set on [`Self::sealed_flags`] when the lower bits cache the sealed
+    /// `SealFlags::PORTAL_PROPAGATE` union of [`Self::portals`].
+    pub(crate) const SEALED_VALID: u16 = 1 << 15;
+
+    /// Returns the cached `SealFlags::PORTAL_PROPAGATE` bits for `self.portals` when sealed.
+    ///
+    /// An empty `portals` slice always yields `Some(0)` so callers that drain `portals` directly
+    /// (such as commit relocation) cannot observe stale bits.
+    #[inline(always)]
+    pub(crate) fn cached_portal_flags(&self) -> Option<u16> {
+        if self.portals.is_empty() {
+            return Some(0);
+        }
+        (self.sealed_flags & Self::SEALED_VALID != 0)
+            .then_some(self.sealed_flags & !Self::SEALED_VALID)
+    }
+
     #[doc(hidden)] pub fn into_node(self) -> Option<Box<NodePortalCold>> {
         if self.overlay_target.is_none()
             && self.meta.is_none()
@@ -394,11 +415,19 @@ impl ElPortalCold {
     #[doc(hidden)] pub owns_portal: bool,
 }
 
+const _: () = assert!(
+    std::mem::size_of::<ElPortalCold>()
+        == std::mem::size_of::<NodePortalCold>() + std::mem::size_of::<Vec<PortalEntry>>()
+);
+
 impl crate::el::ElCold {
     #[inline]
     #[doc(hidden)] pub fn portal_mut(&mut self) -> &mut ElPortalCold {
-        self.portal
-            .get_or_insert_with(|| Box::new(ElPortalCold::default()))
+        let portal = self
+            .portal
+            .get_or_insert_with(|| Box::new(ElPortalCold::default()));
+        portal.sealed_flags = 0;
+        portal
     }
 }
 
@@ -417,6 +446,7 @@ impl El {
                 && let Some(p) = r.portal.as_deref_mut()
             {
                 p.overlay_target = None;
+                p.sealed_flags = 0;
             }
             return self;
         }
