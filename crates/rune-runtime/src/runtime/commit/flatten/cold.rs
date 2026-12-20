@@ -181,13 +181,18 @@ macro_rules! take_help {
 }
 
 macro_rules! take_rare_transition {
-    (move, $e:expr) => {
-        if $e.get().and_then(|r| r.transition.as_deref()).is_some_and(|t| !NodeLayoutFlags::is_inline_transition(t)) {
-            $e.into_owned().transition
-        } else {
-            None
+    (move, $e:expr) => {{
+        let custom = $e
+            .get()
+            .and_then(|r| r.transition.as_deref())
+            .filter(|t| !NodeLayoutFlags::is_inline_transition(t))
+            .copied();
+        match custom {
+            Some(_) if $e.strong_count() == 1 => $e.into_owned().transition,
+            Some(t) => Some(Box::new(t)),
+            None => None,
         }
-    };
+    }};
     (clone, $e:expr) => {
         $e.get().and_then(|r| r.transition.as_deref()).filter(|t| !NodeLayoutFlags::is_inline_transition(t)).map(|t| Box::new(*t))
     };
@@ -203,81 +208,97 @@ macro_rules! take_portal {
     (clone, $e:expr) => { $e.as_deref().and_then(crate::el::ElPortalCold::to_node) };
 }
 
-macro_rules! take_rare {
-    (move, $e:expr) => { $e.into_owned() };
-    (clone, $e:expr) => { &*$e };
+macro_rules! build_node_rare {
+    ($mode:ident, $r:ident, $trace_name:expr, $m:ident) => {{
+        let mut above = take_field!($mode, $r.above);
+        if $m.mirror && let Some(a) = &mut above { crate::el::mirror_anchor(a); }
+        let mut sticky = take_field!($mode, $r.sticky);
+        if $m.mirror_shadows && let Some(st) = &mut sticky {
+            crate::el::mirror_shadows(&mut st.shadows);
+        }
+        let matched = take_field!($mode, $r.matched).map(|id| (id, $r.motion));
+        let transition = take_cold_transition!($mode, $r.transition);
+        (crate::cold::Cold::from_owned(NodeRare {
+            custom_role: $m.custom_role,
+            input: $m.input,
+            trace_name: $trace_name,
+            trace_namespace: $m.trace_namespace,
+            ride_bottom: $r.ride_bottom,
+            live: take_field!($mode, $r.live),
+            retired_size_frac: 0,
+            run_layout: None,
+            tabular_layout: None,
+            live_text_seen: None,
+            live_placeholder: None,
+            looping: take_field!($mode, $r.looping),
+            loop_times: $r.loop_times,
+            frame_motion: take_field!($mode, $r.frame_motion),
+            opacity_motion: take_field!($mode, $r.opacity_motion),
+            lead: $r.lead,
+            transition_motion: take_field!($mode, $r.transition_motion),
+            transition_opacity_motion: take_field!($mode, $r.transition_opacity_motion),
+            enter_in_instant: $r.enter_in_instant,
+            mount_whole: $r.mount_whole,
+            modal_exempt: $r.modal_exempt,
+            matched,
+            matched_motion: take_field!($mode, $r.matched_motion),
+            above,
+            above_boundary: take_field!($mode, $r.above_boundary),
+            portal: take_portal!($mode, $r.portal),
+            span_y_of: take_field!($mode, $r.span_y_of),
+            resolved_anchor: None,
+            scroll_edges: $r.scroll_edges,
+            wheel_scrolls: take_field!($mode, $r.wheel_scrolls),
+            stick_bottom_stop: take_field!($mode, $r.stick_bottom_stop),
+            scroll_snap: take_field!($mode, $r.scroll_snap),
+            sticky,
+            growth: take_field!($mode, $r.growth),
+            glide: $r.glide,
+            pixel_aspect: $m.pixel_aspect,
+            aspect_fit: $m.aspect_fit,
+            material: $r.material,
+            native_view: take_field!($mode, $r.native_view),
+            help_icons: take_field!($mode, $r.help_icons),
+            help_cut_target: take_field!($mode, $r.help_cut_target),
+            help_cut_rest: $r.help_cut_rest,
+            help_delay: $r.help_delay,
+            help_anchor: take_field!($mode, $r.help_anchor),
+            large_content: take_field!($mode, $r.large_content),
+            data: take_field!($mode, $r.data),
+            retained_layer: take_field!($mode, $r.retained_layer),
+            window_drag: $m.window_drag,
+            ime_purpose: $m.ime_purpose,
+            motion_overflow: $m.motion_overflow,
+            hover_within_overflow: $m.hover_within_overflow,
+            lang_overflow: $m.lang_overflow,
+            scroll_chrome: $m.scroll_chrome,
+            #[cfg(debug_assertions)]
+            scroll_source: $r.scroll_source,
+        }), transition)
+    }};
+}
+
+macro_rules! pack_node_rare {
+    (move, $rare:expr, $trace_name:expr, $m:ident) => {
+        if $rare.strong_count() == 1 {
+            let r = $rare.into_owned();
+            build_node_rare!(move, r, $trace_name, $m)
+        } else {
+            let r = &*$rare;
+            build_node_rare!(clone, r, $trace_name, $m)
+        }
+    };
+    (clone, $rare:expr, $trace_name:expr, $m:ident) => {{
+        let r = &*$rare;
+        build_node_rare!(clone, r, $trace_name, $m)
+    }};
 }
 
 macro_rules! node_cold_from {
     ($mode:ident, $c:ident, $m:ident, $has_rare:ident) => {{
         let help_side = if $m.mirror { $c.help_side.map(crate::el::mirror_side) } else { $c.help_side };
         let (rare, transition) = if $has_rare {
-            let r = take_rare!($mode, $c.rare);
-            let mut above = take_field!($mode, r.above);
-            if $m.mirror && let Some(a) = &mut above { crate::el::mirror_anchor(a); }
-            let mut sticky = take_field!($mode, r.sticky);
-            if $m.mirror_shadows && let Some(st) = &mut sticky {
-                crate::el::mirror_shadows(&mut st.shadows);
-            }
-            let matched = take_field!($mode, r.matched).map(|id| (id, r.motion));
-            let transition = take_cold_transition!($mode, r.transition);
-            (crate::cold::Cold::from_owned(NodeRare {
-                custom_role: $m.custom_role,
-                input: $m.input,
-                trace_name: $c.trace_name,
-                trace_namespace: $m.trace_namespace,
-                ride_bottom: r.ride_bottom,
-                live: take_field!($mode, r.live),
-                retired_size_frac: 0,
-                run_layout: None,
-                tabular_layout: None,
-                live_text_seen: None,
-                live_placeholder: None,
-                looping: take_field!($mode, r.looping),
-                loop_times: r.loop_times,
-                frame_motion: take_field!($mode, r.frame_motion),
-                opacity_motion: take_field!($mode, r.opacity_motion),
-                lead: r.lead,
-                transition_motion: take_field!($mode, r.transition_motion),
-                transition_opacity_motion: take_field!($mode, r.transition_opacity_motion),
-                enter_in_instant: r.enter_in_instant,
-                mount_whole: r.mount_whole,
-                modal_exempt: r.modal_exempt,
-                matched,
-                matched_motion: take_field!($mode, r.matched_motion),
-                above,
-                above_boundary: take_field!($mode, r.above_boundary),
-                portal: take_portal!($mode, r.portal),
-                span_y_of: take_field!($mode, r.span_y_of),
-                resolved_anchor: None,
-                scroll_edges: r.scroll_edges,
-                wheel_scrolls: take_field!($mode, r.wheel_scrolls),
-                stick_bottom_stop: take_field!($mode, r.stick_bottom_stop),
-                scroll_snap: take_field!($mode, r.scroll_snap),
-                sticky,
-                growth: take_field!($mode, r.growth),
-                glide: r.glide,
-                pixel_aspect: $m.pixel_aspect,
-                aspect_fit: $m.aspect_fit,
-                material: r.material,
-                native_view: take_field!($mode, r.native_view),
-                help_icons: take_field!($mode, r.help_icons),
-                help_cut_target: take_field!($mode, r.help_cut_target),
-                help_cut_rest: r.help_cut_rest,
-                help_delay: r.help_delay,
-                help_anchor: take_field!($mode, r.help_anchor),
-                large_content: take_field!($mode, r.large_content),
-                data: take_field!($mode, r.data),
-                retained_layer: take_field!($mode, r.retained_layer),
-                window_drag: $m.window_drag,
-                ime_purpose: $m.ime_purpose,
-                motion_overflow: $m.motion_overflow,
-                hover_within_overflow: $m.hover_within_overflow,
-                lang_overflow: $m.lang_overflow,
-                scroll_chrome: $m.scroll_chrome,
-                #[cfg(debug_assertions)]
-                scroll_source: r.scroll_source,
-            }), transition)
+            pack_node_rare!($mode, $c.rare, $c.trace_name, $m)
         } else {
             (crate::cold::Cold::NONE, take_rare_transition!($mode, $c.rare))
         };

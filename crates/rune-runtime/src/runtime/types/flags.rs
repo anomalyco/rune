@@ -222,18 +222,15 @@ impl NodeLayoutFlags {
         self.0 & Self::STACKS_FORWARD_VERTICALLY != 0
     }
 
-    /// Encodes a zero-argument [`Transition`] preset into its 2-bit inline tag, or
-    /// [`Self::TRANSITION_COLD`] when the transition must remain boxed in `NodeCold::transition`.
+    /// Encodes a zero-argument [`Transition`] preset into its 2-bit inline tag using bit-exact
+    /// equality (so signed zero and `NaN` stay custom), or [`Self::TRANSITION_COLD`] otherwise.
     #[inline]
     #[doc(hidden)] pub fn encode_transition(t: &Transition) -> u8 {
-        if *t == Transition::none() {
-            Self::TRANSITION_NONE
-        } else if *t == Transition::identity() {
-            Self::TRANSITION_IDENTITY
-        } else if *t == Transition::opacity() {
-            Self::TRANSITION_OPACITY
-        } else {
-            Self::TRANSITION_COLD
+        match crate::el::ElColdSlot::transition_preset_tag(t) {
+            1 => Self::TRANSITION_NONE,
+            2 => Self::TRANSITION_IDENTITY,
+            3 => Self::TRANSITION_OPACITY,
+            _ => Self::TRANSITION_COLD,
         }
     }
 

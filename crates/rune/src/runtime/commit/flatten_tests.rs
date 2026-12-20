@@ -1015,6 +1015,9 @@ fn inline_transition_presets_skip_node_cold_and_preserve_semantics() {
         .child(el().key("ident").size(20.0, 20.0).transition(crate::Transition::identity()))
         .child(el().key("opac").size(20.0, 20.0).transition(crate::Transition::opacity()))
         .child(el().key("labeled").size(20.0, 20.0).label("L").transition(crate::Transition::none()))
+        .child(el().key("traced").size(20.0, 20.0).transition(crate::Transition::none()).trace_name("row"))
+        .child(el().key("neg-zero").size(20.0, 20.0).transition(crate::Transition::offset(-0.0, 0.0)))
+        .child(el().key("overwritten").size(20.0, 20.0).transition(crate::Transition::none()).transition(custom))
         .child(el().key("custom").size(20.0, 20.0).transition(custom));
 
     let cloned = tree.clone();
@@ -1043,10 +1046,77 @@ fn inline_transition_presets_skip_node_cold_and_preserve_semantics() {
     assert!(labeled.cold.transition.is_none(), "preset transition alongside label must not box Transition");
     assert_eq!(labeled.transition(), Some(crate::Transition::none()));
 
+    let traced = by_key("traced");
+    assert!(!traced.cold.rare.is_empty());
+    assert!(traced.cold.transition.is_none(), "preset transition alongside trace_name must not box Transition");
+    assert_eq!(traced.trace_name, Some("row"));
+    assert_eq!(traced.transition(), Some(crate::Transition::none()));
+
+    let neg_zero_node = by_key("neg-zero");
+    assert!(!neg_zero_node.has_inline_transition(), "signed-zero offset must stay custom");
+    assert_eq!(
+        neg_zero_node.cold.transition.as_deref().unwrap().insertion.offset.x.to_bits(),
+        (-0.0f32).to_bits(),
+    );
+    assert_eq!(
+        neg_zero_node.transition().unwrap().insertion.offset.x.to_bits(),
+        (-0.0f32).to_bits(),
+    );
+
+    let overwritten = by_key("overwritten");
+    assert!(!overwritten.has_inline_transition(), "preset overwritten with custom must reset tag to cold");
+    assert_eq!(overwritten.cold.transition.as_deref(), Some(&custom));
+    assert_eq!(overwritten.transition(), Some(custom));
+
     let custom_node = by_key("custom");
     assert!(!custom_node.has_inline_transition());
     assert_eq!(custom_node.cold.transition.as_deref(), Some(&custom));
     assert_eq!(custom_node.transition(), Some(custom));
+
+    // Packing a shared preset `ElRare` when `NodeRare` is required (e.g. `trace_name`) must borrow
+    // `ElRare` and allocate no more than `trace_name` alone (zero `ElRare` or `Box<Transition>` clone).
+    let empty_meta = || source::ColdMeta {
+        custom_role: None,
+        trace_namespace: None,
+        memo: None,
+        window_drag: crate::el::WindowDrag::None,
+        ime_purpose: crate::ImePurpose::Normal,
+        motion_overflow: None,
+        hover_within_overflow: None,
+        lang_overflow: None,
+        mirror: false,
+        mirror_shadows: false,
+        pixel_aspect: None,
+        aspect_fit: None,
+        input: None,
+        focus: crate::cold::Cold::NONE,
+        static_scale: 1.0,
+        time_scale: 1.0,
+        scroll_chrome: None,
+    };
+    let mut warm = el().transition(crate::Transition::none()).trace_name("row");
+    drop(cold::pack_cold_owned(std::mem::take(&mut warm.cold), empty_meta()));
+
+    let mut plain_el = el().trace_name("row");
+    let plain_slot = std::mem::take(&mut plain_el.cold);
+    let before = crate::tooling::test_alloc::allocs();
+    let plain_packed = cold::pack_cold_owned(plain_slot, empty_meta());
+    let plain_allocs = crate::tooling::test_alloc::allocs() - before;
+    drop(plain_packed);
+
+    let mut preset_el = el().transition(crate::Transition::none()).trace_name("row");
+    let preset_slot = std::mem::take(&mut preset_el.cold);
+    assert!(preset_slot.rare.strong_count() >= 2, "preset ElRare must remain shared with TLS cache");
+    let before = crate::tooling::test_alloc::allocs();
+    let preset_packed = cold::pack_cold_owned(preset_slot, empty_meta());
+    let preset_allocs = crate::tooling::test_alloc::allocs() - before;
+    assert!(preset_packed.transition.is_none());
+    assert_eq!(preset_packed.trace_name, Some("row"));
+    assert_eq!(
+        preset_allocs, plain_allocs,
+        "shared preset ElRare must borrow instead of cloning ElRare / Box<Transition>",
+    );
+    drop(preset_packed);
 
     // Toggling between unset and inline presets invalidates paint epoch, skips stale plain_reuse,
     // and keeps `None` distinct from `Some(Transition::opacity())` (quiet_row in growth stacks).
