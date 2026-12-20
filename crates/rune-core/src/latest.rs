@@ -191,7 +191,7 @@ impl<T: Send + 'static> Inner<T> {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl<T: Send + 'static> SlotOps for Arc<Inner<T>> {
     fn clone_drive(&self) -> Arc<dyn Drive> {
-        Arc::clone(self)
+        Arc::<Inner<T>>::clone(self)
     }
 
     fn with_slot(&self, f: &mut dyn FnMut(&mut SlotCore, Option<WaitingMeta>) -> bool) {
@@ -549,7 +549,7 @@ impl<T: Send + 'static> Latest<T> {
         let old_key = std::mem::replace(&mut slot.core.key, key);
         let (attempt, old_request) = slot.run();
         drop(slot);
-        let handle: Arc<dyn WebSlot> = Arc::clone(&self.inner);
+        let handle: Arc<Inner<T>> = Arc::clone(&self.inner);
         self::core::spawn_web(self.debounce, attempt, handle, work, old_key);
         drop(old_request);
     }
