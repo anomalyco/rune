@@ -413,6 +413,35 @@ impl EngineScratch {
             builder.para_base_levels.clone_from(&self.analysis.para_byte_levels);
         }
         if !text.is_empty() {
+            if recycled_arc.is_none() {
+                let char_count = self.analysis.char_info().len();
+                builder.clusters.reserve_exact(char_count);
+                if !flattened.char_style_indices.is_empty() {
+                    builder.cluster_style_indices.reserve_exact(char_count);
+                }
+                let mut est_runs = 0_usize;
+                let mut prev: Option<(&SpanInput<'_>, BidiLevel)> = None;
+                for run in flattened.runs {
+                    let style = &flattened.styles[run.style_index as usize];
+                    let level = self.analysis.level_at(run.char_range.start);
+                    if prev.is_none_or(|(ps, pl)| {
+                        !ps.same_shaping_as(style) || !ps.same_font_query_as(style) || pl != level
+                    }) {
+                        est_runs += 1;
+                    }
+                    prev = Some((style, level));
+                }
+                est_runs += inline_boxes
+                    .iter()
+                    .filter(|b| !b.is_transparent_overlay() && b.index > 0 && b.index < text.len())
+                    .count();
+                builder.runs.reserve_exact(est_runs);
+                builder.run_style_indices.reserve_exact(est_runs);
+                if !flattened.has_multiple_styles {
+                    builder.faces.reserve_exact(1);
+                    builder.font_metrics.reserve_exact(1);
+                }
+            }
             self.shaper.shape_into(
                 text,
                 &self.analysis,
