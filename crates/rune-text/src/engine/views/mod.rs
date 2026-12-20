@@ -125,7 +125,6 @@ pub(super) fn cluster_justify_extra(shaped: &ShapedParagraph, ci: usize, j_amt: 
     if (atom_end as u32) <= j_end { j_amt } else { 0.0 }
 }
 
-#[inline]
 fn range_advance(shaped: &ShapedParagraph, start: usize, end: usize, j_amt: f32, j_end: u32) -> f32 {
     let mut total = 0.0_f32;
     let mut ci = start;
@@ -230,7 +229,6 @@ impl<'a> LineView<'a> {
     #[inline] pub fn line_height(self) -> f32 { self.extra().map_or(self.bottom() - self.top(), |e| e.line_height) }
     #[inline] pub fn break_reason(self) -> BreakReason { self.record().break_reason() }
 
-    #[inline]
     pub fn metrics(self) -> LineMetrics {
         let rec = self.record();
         let ex = self.extra();
@@ -369,7 +367,6 @@ impl<'a> LineView<'a> {
 impl<'a> GlyphRunView<'a> {
     /// Returns the line-local [`RunView`] owning this glyph slice (merging adjacent style slices
     /// of the same [`ShapedRun`] on this line, matching `parley::GlyphRun::run`).
-    #[inline]
     pub fn run(self) -> RunView<'a> {
         let range = self.broken.line_item_range(self.line_index);
         let extra = self.line_extra();
@@ -655,7 +652,6 @@ impl<'a> ClusterView<'a> {
     #[inline] pub fn style_index(self) -> u32 { self.shaped.cluster_style_index(self.run_index, self.cluster_index) }
     #[inline] pub fn span_id(self) -> u32 { self.shaped.caller_span_id(self.style_index()) }
 
-    #[inline]
     pub fn glyphs(self) -> ClusterGlyphs<'a> {
         let c = self.raw();
         if c.is_ligature_cont() {
