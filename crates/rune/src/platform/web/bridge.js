@@ -471,6 +471,19 @@ const PAGE_CSS = `[data-rune-a11y] :focus-visible{outline:2px solid var(--rune-f
 [data-rune-a11y] a,[data-rune-a11y] button{color:transparent;-webkit-tap-highlight-color:transparent}
 [data-rune-a11y] [data-rune-scroll-x]::-webkit-scrollbar{display:none}`;
 
+// Automation `<input>`/`<textarea>` mirrors keep the real `placeholder` attribute so Playwright
+// locators (`getByPlaceholder`) and AT see it while Rune paints the field on the canvas. Browser
+// UA stylesheets give `::placeholder` an explicit color that ignores inherited `color:transparent`;
+// vendor pseudo-element rules stay separated so an unrecognized selector never invalidates another.
+const AUTO_TEXTBOX_CSS = `[data-rune-a11y] input,[data-rune-a11y] textarea{color:transparent!important;-webkit-text-fill-color:transparent!important;caret-color:transparent!important}
+[data-rune-a11y] input::placeholder,[data-rune-a11y] textarea::placeholder{color:transparent!important;-webkit-text-fill-color:transparent!important;opacity:0!important}
+[data-rune-a11y] input::-webkit-input-placeholder,[data-rune-a11y] textarea::-webkit-input-placeholder{color:transparent!important;-webkit-text-fill-color:transparent!important;opacity:0!important}
+[data-rune-a11y] input::selection,[data-rune-a11y] textarea::selection{background:transparent;color:transparent}
+[data-rune-a11y] input[type="search"]::-webkit-search-cancel-button,[data-rune-a11y] input[type="search"]::-webkit-search-decoration,[data-rune-a11y] input[type="search"]::-webkit-search-results-button,[data-rune-a11y] input[type="search"]::-webkit-search-results-decoration{display:none!important;-webkit-appearance:none;appearance:none}
+[data-rune-a11y] input::-ms-clear{display:none!important}
+[data-rune-a11y] input::-ms-reveal{display:none!important}
+[data-rune-a11y] input::-webkit-credentials-auto-fill-button{display:none!important;visibility:hidden;pointer-events:none}`;
+
 const MAX_IMAGE_PIXELS = 64 * 1024 * 1024;
 const MAX_TRANSCODE_PIXELS = 4_000_000;
 
@@ -667,6 +680,20 @@ function canvasStyleRoot(canvas) {
     return shadow && typeof shadow.append === 'function' ? shadow : document.head;
 }
 
+function ensureA11yFormStyle(h) {
+    if (h.page || h.a11yStyle) return;
+    const target = shadowParentOf(h.canvas) || canvasStyleRoot(h.canvas);
+    if (!target) return;
+    const hasAppend = typeof target.append === 'function';
+    if (!hasAppend && typeof target.insertBefore !== 'function') return;
+    const style = document.createElement('style');
+    style.setAttribute('data-rune-a11y-style', '');
+    style.textContent = AUTO_TEXTBOX_CSS;
+    if (hasAppend) target.append(style);
+    else target.insertBefore(style, null);
+    h.a11yStyle = style;
+}
+
 function syncEmbeddedMirrorBox(h) {
     const canvasShadow = shadowParentOf(h.canvas);
     if (!h.embedded || h.page || (!canvasParentContainer(h.canvas) && !canvasShadow)) return;
@@ -762,7 +789,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         band.append(canvas);
         a11y.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:0;overflow-x:clip;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;touch-action:pan-y pinch-zoom;';
         const style = document.createElement('style');
-        style.textContent = PAGE_CSS;
+        style.textContent = auto ? `${PAGE_CSS}\n${AUTO_TEXTBOX_CSS}` : PAGE_CSS;
         a11y.append(style);
         canvasRootContainer(canvas).append(a11y);
     } else if (embedded && canvasParentContainer(canvas)) {
@@ -777,7 +804,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         a11y.style.cssText = 'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;';
         canvasRootContainer(canvas).append(a11y);
     }
-    const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, focusFieldKey: '', canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yMasked: new Set(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewsUnder: null, nativeViewsShield: null, nvShieldActive: false, nvShieldClipPath: '', nvCanvasPeBefore: null, nvIsoHost: null, nvIsoBefore: '', nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
+    const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, focusFieldKey: '', canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, a11yStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yMasked: new Set(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewsUnder: null, nativeViewsShield: null, nvShieldActive: false, nvShieldClipPath: '', nvCanvasPeBefore: null, nvIsoHost: null, nvIsoBefore: '', nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
         inputMode: 'text', enterKeyHint: '', autofill: '', autocapitalize: '', autocorrect: '', peerKey: '', peerSecure: false,
         appIme: false, appImeEnabled: false, appImePending: false, appImePreedit: null, appImeJustEnded: false,
         selection: null, clamped: false, copyText: '', fieldCopyText: null, composing: false, imeSoftReset: false, imeNeedsDomReset: false, imeHardResetGen: 0, imeHardResetPending: false, imeHardResetTimer: 0, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, compRange: null, preeditDomValue: null, preeditSel: null, shift: false, modBits: 0, listeners: [], syncing: false, focusingField: false, syncGen: 0, disposed: false,
@@ -5019,7 +5046,7 @@ function itemStyle(h, item, origin) {
         : 'display:block;overflow:hidden;text-decoration:none;cursor:pointer;pointer-events:auto;font:14px/1.25 sans-serif;');
     if (item.k === 'textbox') {
         return css + (auto
-            ? 'overflow:hidden;pointer-events:auto;box-sizing:border-box;outline:none;caret-color:transparent;resize:none;appearance:none;-webkit-appearance:none;font:14px/1.25 sans-serif;'
+            ? 'overflow:hidden;pointer-events:auto;box-sizing:border-box;outline:none;caret-color:transparent;resize:none;appearance:none;-webkit-appearance:none;font:14px/1.25 sans-serif;-webkit-text-fill-color:transparent;'
             : 'overflow:hidden;pointer-events:none;font:14px/1.25 sans-serif;');
     }
     if (item.k === 'button') {
@@ -5255,6 +5282,7 @@ function ensureA11yNode(h, item, tag, key, opts = null) {
         el._textboxBound = true;
         if (h.automation && (tag === 'input' || tag === 'textarea')) {
             el._autoTextbox = true;
+            ensureA11yFormStyle(h);
             el._secure = false;
             el._mirrorValue = '';
             el.tabIndex = h.preserveHostFocus ? -1 : 0;
@@ -8398,6 +8426,10 @@ export function destroy(h) {
     if (h.pickStyle) {
         h.pickStyle.remove();
         h.pickStyle = null;
+    }
+    if (h.a11yStyle) {
+        h.a11yStyle.remove();
+        h.a11yStyle = null;
     }
     syncFocusOwnership(h, null);
     h.focusActive = false;
