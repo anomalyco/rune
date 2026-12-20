@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use rune_font::{F2Dot14, FontRef};
 
-use super::{FontSet, is_generic_family, normalized_weight_coords, shape_run_to_path};
+use super::{FontSet, SvgFontData, is_generic_family, normalized_weight_coords, shape_run_to_path};
 use crate::{SvgOptions, render_svg_rgba};
 
 fn load_repo_font(rel: &str) -> Option<Vec<u8>> {
@@ -153,4 +153,26 @@ fn variable_font_wght_normalizes_and_renders_bolder_weight() {
             "static fonts have no variation coordinates"
         );
     }
+}
+
+#[test]
+fn add_static_font_bytes_borrows_slice_without_copying() {
+    let mut set = FontSet::new();
+    assert!(set.add_static_font_bytes(b"").is_err());
+    assert!(set.add_static_font_bytes(b"not-a-font").is_err());
+    assert!(set.is_empty());
+
+    let Some(inter) = load_repo_font("../rune-text-fonts/assets/Inter-Regular.ttf") else {
+        return;
+    };
+    let static_bytes: &'static [u8] = Box::leak(inter.into_boxed_slice());
+    set.add_static_font_bytes(static_bytes)
+        .expect("load static Inter");
+    let face = set.select_face("Inter", 400, false).expect("Inter face");
+    assert!(matches!(face.data, SvgFontData::Static(_)));
+    assert!(std::ptr::eq(face.data.as_slice(), static_bytes));
+
+    let (path, advance, _, _) =
+        shape_run_to_path(face, "Hi", 32.0, 400, 0.0, 0.0, 24.0).expect("shape static Inter");
+    assert!(path.is_some() && advance > 0.0);
 }

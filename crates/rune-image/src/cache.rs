@@ -393,7 +393,7 @@ impl ImageCache {
 
     #[cfg(feature = "svg-text")]
     #[doc(hidden)]
-    pub fn seed_default_svg_fonts_if_unset(fonts: &[&[u8]], fallback_family: &str) -> bool {
+    pub fn seed_default_svg_fonts_if_unset(fonts: &[&'static [u8]], fallback_family: &str) -> bool {
         crate::svg::seed_default_svg_fonts_if_unset(fonts, fallback_family)
     }
 

@@ -185,22 +185,26 @@ fn svg_rgba_with_options_stays_isolated_from_default_fonts() {
 #[test]
 fn if_unset_preserves_explicit_fonts_and_seed_skips_invalid() {
     let _guard = DefaultSvgFontsGuard::lock();
-    let Some(inter) = load_repo_font("Inter-Regular.ttf") else {
+    let Some(inter_vec) = load_repo_font("Inter-Regular.ttf") else {
         return;
     };
-    let Some(mono) = load_repo_font("IBMPlexMono-Regular.ttf") else {
+    let Some(mono_vec) = load_repo_font("IBMPlexMono-Regular.ttf") else {
         return;
     };
+    let inter: &'static [u8] = Box::leak(inter_vec.into_boxed_slice());
+    let mono: &'static [u8] = Box::leak(mono_vec.into_boxed_slice());
 
     let inter_opts = SvgRasterOptions::new(0)
-        .font_bytes(inter.clone())
+        .font_bytes(inter)
         .fallback_family("Inter");
     let mono_opts = SvgRasterOptions::new(0)
-        .font_bytes(mono.clone())
+        .font_bytes(mono)
         .fallback_family("IBM Plex Mono");
 
-    ImageCache::set_default_svg_fonts(&inter_opts).expect("set Inter");
     let cache = new_cache();
+    let unset_id = cache.svg(TEXT_SVG, 96.0, 1.0).id();
+
+    ImageCache::set_default_svg_fonts(&inter_opts).expect("set Inter");
     let inter_id = cache.svg(TEXT_SVG, 96.0, 1.0).id();
 
     assert!(
@@ -208,22 +212,58 @@ fn if_unset_preserves_explicit_fonts_and_seed_skips_invalid() {
         "if_unset must not overwrite explicit registration"
     );
     assert!(
-        !ImageCache::seed_default_svg_fonts_if_unset(&[mono.as_slice()], "IBM Plex Mono"),
+        !ImageCache::seed_default_svg_fonts_if_unset(&[mono], "IBM Plex Mono"),
         "seed_if_unset must not overwrite explicit registration"
     );
     assert_eq!(cache.svg(TEXT_SVG, 96.0, 1.0).id(), inter_id);
 
-    // Clear and seed with mixed invalid + valid slices.
+    // Clear: empty-only slices are rejected without installing a pending seed.
     ImageCache::set_default_svg_fonts(&SvgRasterOptions::new(0)).expect("clear");
-    assert!(!ImageCache::seed_default_svg_fonts_if_unset(
+    assert!(!ImageCache::seed_default_svg_fonts_if_unset(&[], "Inter"));
+    assert!(!ImageCache::seed_default_svg_fonts_if_unset(&[b""], "Inter"));
+
+    // Non-empty slices are queued lazily without reading or validating bytes yet, so `if_unset`
+    // callers do not overwrite a pending seed before first read.
+    assert!(ImageCache::seed_default_svg_fonts_if_unset(
         &[b"not-a-font", b""],
         "Inter"
     ));
+    assert!(
+        !ImageCache::seed_default_svg_fonts_if_unset(&[inter], "Inter"),
+        "seed_if_unset must not overwrite a pending seed"
+    );
+    assert!(
+        !ImageCache::set_default_svg_fonts_if_unset(&inter_opts).expect("if_unset succeeds"),
+        "set_if_unset must not overwrite a pending seed"
+    );
+
+    // An explicit set_default_svg_fonts replaces a pending seed before materialization.
+    ImageCache::set_default_svg_fonts(&inter_opts).expect("override pending");
+    assert_eq!(cache.svg(TEXT_SVG, 96.0, 1.0).id(), inter_id);
+
+    // An all-invalid pending seed resolves to None on first read and resets back to unset.
+    ImageCache::set_default_svg_fonts(&SvgRasterOptions::new(0)).expect("clear");
     assert!(ImageCache::seed_default_svg_fonts_if_unset(
-        &[b"not-a-font", b"", inter.as_slice()],
+        &[b"not-a-font", b""],
         "Inter"
     ));
-    assert!(count_non_transparent(&wait_rgba(&cache.svg(TEXT_SVG, 96.0, 1.0))) > 0);
+    let invalid_seed_img = cache.svg(TEXT_SVG, 96.0, 1.0);
+    assert_eq!(invalid_seed_img.id(), unset_id);
+    assert_eq!(count_non_transparent(&wait_rgba(&invalid_seed_img)), 0);
+
+    // Once collapsed back to unset, seeding mixed invalid + valid slices succeeds lazily and
+    // matches the cache key produced by eager set_default_svg_fonts.
+    assert!(ImageCache::seed_default_svg_fonts_if_unset(
+        &[b"not-a-font", b"", inter],
+        "Inter"
+    ));
+    let seeded_img = cache.svg(TEXT_SVG, 96.0, 1.0);
+    assert_eq!(seeded_img.id(), inter_id);
+    assert!(count_non_transparent(&wait_rgba(&seeded_img)) > 0);
+    assert!(
+        !ImageCache::seed_default_svg_fonts_if_unset(&[mono], "IBM Plex Mono"),
+        "seed_if_unset must not overwrite a resolved seed"
+    );
 }
 
 #[test]

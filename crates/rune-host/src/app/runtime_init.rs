@@ -8,7 +8,7 @@ use super::{AppSpec, RuntimeConfig};
 /// Seeds `ImageCache`'s process-wide default SVG text font set once from app-bundled font bytes
 /// when no SVG font set has been registered yet, skipping unsupported or malformed faces.
 #[inline]
-pub(crate) fn seed_default_svg_fonts(fonts: &[&[u8]], families: (&str, &str)) {
+pub(crate) fn seed_default_svg_fonts(fonts: &[&'static [u8]], families: (&str, &str)) {
     #[cfg(feature = "svg-text")]
     if !fonts.is_empty() {
         let _seeded = crate::ImageCache::seed_default_svg_fonts_if_unset(fonts, families.0);

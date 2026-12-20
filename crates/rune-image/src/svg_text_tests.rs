@@ -748,7 +748,8 @@ fn default_svg_fonts_hash_is_deterministic_and_domain_separated() {
 
 #[test]
 fn build_default_from_slices_skips_invalid_and_matches_options_hash() {
-    let valid = make_synthetic_ttf("SeedFont", 400, (100, 0, 350, 700));
+    let valid: &'static [u8] =
+        Box::leak(make_synthetic_ttf("SeedFont", 400, (100, 0, 350, 700)).into_boxed_slice());
     assert!(super::options::build_default_from_slices(&[], Some("SeedFont")).is_none());
     assert!(
         super::options::build_default_from_slices(&[b"", b"not-a-font"], Some("SeedFont"))
@@ -756,12 +757,12 @@ fn build_default_from_slices_skips_invalid_and_matches_options_hash() {
     );
 
     let seeded = super::options::build_default_from_slices(
-        &[b"", b"wOF2-unsupported", &valid, b"corrupt"],
+        &[b"", b"wOF2-unsupported", valid, b"corrupt"],
         Some("SeedFont"),
     )
     .expect("valid slice survives alongside invalid blobs");
     let expected = SvgRasterOptions::new(0)
-        .font_bytes(valid.clone())
+        .font_bytes(valid)
         .fallback_family("SeedFont")
         .build_default_svg_fonts()
         .unwrap()
@@ -769,7 +770,7 @@ fn build_default_from_slices_skips_invalid_and_matches_options_hash() {
     assert_eq!(seeded.hash(), expected.hash());
 
     // Extra blobs beyond MAX_SVG_FONT_BLOBS are silently skipped rather than rejected.
-    let many: Vec<&[u8]> = vec![valid.as_slice(); MAX_SVG_FONT_BLOBS + 4];
+    let many: Vec<&'static [u8]> = vec![valid; MAX_SVG_FONT_BLOBS + 4];
     let capped = super::options::build_default_from_slices(&many, Some("SeedFont"))
         .expect("over-cap slice list keeps first MAX_SVG_FONT_BLOBS faces");
     assert!(!capped.font_set().is_empty());
