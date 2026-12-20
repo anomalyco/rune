@@ -128,6 +128,7 @@ pub struct CompactGlyphGpu {
     chunk_used_glyphs: u64,
     chunk_used_style_blocks: u32,
     chunk_has_lcd_runs: bool,
+    pub(super) failed_formats: super::chunks::FailedCompactFormats,
     pub(super) pipeline_format: rune_gpu::TextureFormat,
     pub pipeline: rune_gpu::RenderPipeline,
     /// Optional SIMD32 unfaded gray-glyph pipeline (`glyph_compact_unfaded.wgsl`) for `pipeline_format`.
@@ -236,6 +237,7 @@ impl CompactGlyphGpu {
             chunk_used_glyphs: 0,
             chunk_used_style_blocks: 0,
             chunk_has_lcd_runs: false,
+            failed_formats: super::chunks::FailedCompactFormats::default(),
             pipeline_format,
             pipeline,
             unfaded_pipeline,
@@ -347,7 +349,7 @@ impl CompactGlyphGpu {
         needed_blocks: u32,
         force_recreate: bool,
     ) -> bool {
-        let force = force_recreate || std::mem::take(&mut self.force_recreate);
+        let force = std::mem::take(&mut self.force_recreate) || force_recreate;
         let mut replaced = self
             .vertex_buffer
             .ensure_or_recreate(device, needed_glyphs, force);
@@ -559,6 +561,7 @@ impl CompactGlyphGpu {
             + self.flushed_ranges_scratch.capacity() * std::mem::size_of::<Range<usize>>()
             + self.prev_glyphs.capacity() * std::mem::size_of::<CompactGlyphInstance>()
             + self.prev_styles.capacity() * std::mem::size_of::<CompactGlyphStyle>()
+            + self.failed_formats.heap_bytes()
     }
 
     #[inline]

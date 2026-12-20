@@ -148,21 +148,10 @@ impl Renderer {
     ) {
         #[cfg(not(target_arch = "wasm32"))]
         let host_lost = self.is_host_lost_or_terminal_failed();
+        if self.ensure_compact_extra_while_skipped(device, format) {
+            return;
+        }
         let Some(cg) = self.compact_glyphs.active_mut() else { return; };
-        if cg.has_skipped_wide() && cg.has_active_lcd() {
-            let _ = cg.ensure_lcd_gray_fallback(device, self.uber_key, &self.bind_layout, format);
-        }
-        if cg.try_ensure_extra_cached(device, self.uber_key, format) {
-            return;
-        }
-        // When `wide_skipped` is non-empty, `self.instances` GPU slots are absent and a caller may
-        // immediately invoke `draw_range(pass, format, range)` without an intervening `prepare`.
-        // Build synchronously (never dropping `Active(cg)` or its `wide_skipped_guard`); if
-        // building fails, keep `Active(cg)` intact so the next `prepare` repairs `wide_skipped`.
-        if cg.has_skipped_wide() {
-            let _ = cg.ensure_extra_format(device, self.uber_key, &self.bind_layout, format);
-            return;
-        }
         #[cfg(target_arch = "wasm32")]
         if !cg.ensure_extra_format(device, self.uber_key, &self.bind_layout, format) {
             self.apply_compact_lifecycle(CompactLifecycleEvent::Failed);

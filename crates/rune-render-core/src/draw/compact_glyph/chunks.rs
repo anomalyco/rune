@@ -17,6 +17,88 @@ use super::pipeline::publish_compact_glyph_build;
 use super::pipeline::supports_compact_glyphs;
 use crate::Renderer;
 
+/// Secondary target formats whose synchronous compact-glyph or LCD-grayscale fallback pipeline
+/// compilation failed while wide instances were skipped.
+///
+/// Keeping `Active(cg)` alive preserves rendering for already-prepared formats while recording the
+/// failed format here so the next `prepare_chunks` disables compact packing (or LCD packing) and
+/// repacks chunks back to wide `128 B` instances without retrying failed compiles every frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct FailedCompactFormats {
+    extra: Vec<rune_gpu::TextureFormat>,
+    lcd_gray: Vec<rune_gpu::TextureFormat>,
+}
+
+impl FailedCompactFormats {
+    fn push_unique(list: &mut Vec<rune_gpu::TextureFormat>, fmt: rune_gpu::TextureFormat) {
+        if !list.contains(&fmt) {
+            list.push(fmt);
+        }
+    }
+
+    fn remove(list: &mut Vec<rune_gpu::TextureFormat>, fmt: rune_gpu::TextureFormat) {
+        if let Some(pos) = list.iter().position(|&f| f == fmt) {
+            list.swap_remove(pos);
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_extra(&mut self, fmt: rune_gpu::TextureFormat) {
+        Self::push_unique(&mut self.extra, fmt);
+    }
+
+    #[inline]
+    pub(super) fn clear_extra(&mut self, fmt: rune_gpu::TextureFormat) {
+        Self::remove(&mut self.extra, fmt);
+    }
+
+    #[inline]
+    pub(super) fn record_lcd_gray(&mut self, fmt: rune_gpu::TextureFormat) {
+        Self::push_unique(&mut self.lcd_gray, fmt);
+    }
+
+    #[inline]
+    pub(super) fn clear_lcd_gray(&mut self, fmt: rune_gpu::TextureFormat) {
+        Self::remove(&mut self.lcd_gray, fmt);
+    }
+
+    #[inline]
+    pub(super) fn clear_all(&mut self) {
+        self.extra.clear();
+        self.lcd_gray.clear();
+    }
+
+    #[inline]
+    pub(super) fn has_extra(
+        &self,
+        primary: rune_gpu::TextureFormat,
+        extra: impl IntoIterator<Item = rune_gpu::TextureFormat>,
+    ) -> bool {
+        !self.extra.is_empty()
+            && (self.extra.contains(&primary) || extra.into_iter().any(|f| self.extra.contains(&f)))
+    }
+
+    #[inline]
+    pub(super) fn has_lcd_gray(
+        &self,
+        primary: rune_gpu::TextureFormat,
+        extra: impl IntoIterator<Item = rune_gpu::TextureFormat>,
+    ) -> bool {
+        !self.lcd_gray.is_empty()
+            && extra
+                .into_iter()
+                .any(|f| f != primary && self.lcd_gray.contains(&f))
+    }
+
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.extra
+            .capacity()
+            .saturating_add(self.lcd_gray.capacity())
+            .saturating_mul(std::mem::size_of::<rune_gpu::TextureFormat>())
+    }
+}
+
 /// Effective compact-glyph readiness for a single [`Renderer::prepare_chunks`] frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ChunkCompactMode {
@@ -92,6 +174,7 @@ impl Renderer {
                     cg.lcd_pipeline = lcd_state;
                     cg.lcd_unfaded_pipeline = lcd_unfaded;
                     cg.lcd_gray_pipelines = built.lcd_gray_extra;
+                    cg.failed_formats.clear_all();
                 }
                 self.apply_compact_lifecycle(CompactLifecycleEvent::FormatBuildFinished);
                 return self.compact_glyphs.active().is_some();
@@ -127,6 +210,59 @@ impl Renderer {
         false
     }
 
+    /// Handles cached lookup and synchronous extra-format compilation while wide instances are
+    /// skipped (flat or chunk mode). Records any build failure on `cg` and invalidates `ChunkArena`
+    /// while leaving `Active(cg)` intact for already-prepared formats; returns `true` when
+    /// `ensure_compact_glyph_extra_format` should return immediately.
+    pub(super) fn ensure_compact_extra_while_skipped(
+        &mut self,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
+    ) -> bool {
+        let Some(cg) = self.compact_glyphs.active_mut() else {
+            return true;
+        };
+        let heap_before = cg.heap_bytes();
+        let mut failed = false;
+        if cg.has_skipped_wide() && cg.has_active_lcd() {
+            if cg.ensure_lcd_gray_fallback(device, self.uber_key, &self.bind_layout, format) {
+                cg.failed_formats.clear_lcd_gray(format);
+            } else {
+                cg.failed_formats.record_lcd_gray(format);
+                failed = true;
+            }
+        }
+        if cg.try_ensure_extra_cached(device, self.uber_key, format) {
+            cg.failed_formats.clear_extra(format);
+            if cg.heap_bytes() != heap_before {
+                cg.sync_gauge();
+            }
+            if failed && self.uploads.is_chunk_mode_active() {
+                self.uploads.invalidate_chunk_arena();
+            }
+            return true;
+        }
+        if cg.has_skipped_wide() {
+            if cg.ensure_extra_format(device, self.uber_key, &self.bind_layout, format) {
+                cg.failed_formats.clear_extra(format);
+            } else {
+                cg.failed_formats.record_extra(format);
+                failed = true;
+            }
+            if cg.heap_bytes() != heap_before {
+                cg.sync_gauge();
+            }
+            if failed && self.uploads.is_chunk_mode_active() {
+                self.uploads.invalidate_chunk_arena();
+            }
+            return true;
+        }
+        if cg.heap_bytes() != heap_before {
+            cg.sync_gauge();
+        }
+        false
+    }
+
     /// Ensures compact glyph pipelines are ready (or building off-thread on native) for
     /// `prepare_chunks`, without scanning cached chunk slices or compiling on warm cache hits.
     pub(crate) fn ensure_compact_glyphs_for_chunks(
@@ -158,10 +294,16 @@ impl Renderer {
         if let Some(poll_res) = active_poll {
             match poll_res {
                 BuildPoll::Pending => {
-                    if let Some(cg) = self.compact_glyphs.active()
-                        && cg.has_all_gray_formats(self.format, &self.extra)
-                    {
-                        return ChunkCompactMode::from_gpu(cg, false);
+                    if let Some(cg) = self.compact_glyphs.active_mut() {
+                        if cg.failed_formats
+                            .has_extra(self.format, self.extra.iter().map(|&(f, _)| f))
+                        {
+                            cg.clear_chunk_usage();
+                            return ChunkCompactMode::disabled();
+                        }
+                        if cg.has_all_gray_formats(self.format, &self.extra) {
+                            return ChunkCompactMode::from_gpu(cg, false);
+                        }
                     }
                     self.apply_compact_lifecycle(CompactLifecycleEvent::DemoteActiveToBuilding);
                     return ChunkCompactMode::disabled();
@@ -279,9 +421,12 @@ impl Renderer {
         let mut start_active_build = None;
         let mut transition_event: Option<CompactLifecycleEvent> = None;
         let mode = if let CompactGlyphState::Active(cg) = &mut self.compact_glyphs {
-            let reconciled =
-                cg.try_reconcile_extra_cached(device, self.uber_key, self.format, &self.extra);
-            if !reconciled {
+            if cg.failed_formats
+                .has_extra(self.format, self.extra.iter().map(|&(f, _)| f))
+            {
+                cg.clear_chunk_usage();
+                ChunkCompactMode::disabled()
+            } else if !cg.try_reconcile_extra_cached(device, self.uber_key, self.format, &self.extra) {
                 #[cfg(target_arch = "wasm32")]
                 {
                     if !cg.reconcile_extra_formats(
@@ -396,14 +541,20 @@ impl Renderer {
         want_lcd: bool,
         need_lcd: bool,
     ) -> ChunkCompactMode {
-        let mut allow_lcd = want_lcd && cg.can_draw_lcd(primary);
+        let mut allow_lcd = want_lcd
+            && cg.can_draw_lcd(primary)
+            && !cg.failed_formats.has_lcd_gray(primary, extra.iter().map(|&(f, _)| f));
         if allow_lcd && need_lcd {
             for &(fmt, _) in extra {
-                if fmt != primary
-                    && !cg.ensure_lcd_gray_fallback(device, uber_key, uber_bgl, fmt)
-                {
-                    allow_lcd = false;
-                    break;
+                if fmt != primary {
+                    if cg.ensure_lcd_gray_fallback(device, uber_key, uber_bgl, fmt) {
+                        cg.failed_formats.clear_lcd_gray(fmt);
+                    } else {
+                        cg.failed_formats.record_lcd_gray(fmt);
+                        cg.sync_gauge();
+                        allow_lcd = false;
+                        break;
+                    }
                 }
             }
         }

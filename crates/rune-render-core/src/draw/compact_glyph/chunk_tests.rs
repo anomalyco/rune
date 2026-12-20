@@ -10,7 +10,7 @@ use bytemuck::Zeroable as _;
 use super::super::chunks::{ChunkCull, CullRect, ResolvedSpatial, plan_chunk_cull};
 use super::super::runs::{RunKind, RunPipeline, SpanRunPolicy, emit_span_draws};
 use super::CompactGlyphRun;
-use super::chunks::{ChunkDrawOp, for_each_chunk_draw_op};
+use super::chunks::{ChunkDrawOp, FailedCompactFormats, for_each_chunk_draw_op};
 use crate::upload::chunks::{LocalBounds, compute_chunk_bounds};
 use crate::{Instance, KIND_GLYPH, KIND_RECT, NO_CLIP, SpatialNode, variant};
 
@@ -326,4 +326,42 @@ fn adjacent_multi_block_and_lcd_runs_stay_distinct_and_skip_emits_nothing() {
 
     assert!(collect_ops(&kinds, 0..80, &runs, None, ChunkCull::Skip, &[], &[]).is_empty());
     assert!(collect_ops(&kinds, 10..10, &runs, None, ChunkCull::DrawAll, &[], &[]).is_empty());
+}
+
+#[test]
+fn failed_compact_formats_tracks_extra_and_lcd_gray_failures_and_clears() {
+    use rune_gpu::TextureFormat;
+
+    let primary = TextureFormat::Bgra8Unorm;
+    let hdr = TextureFormat::Rgba16Float;
+    let rgba = TextureFormat::Rgba8Unorm;
+
+    let mut failed = FailedCompactFormats::default();
+    assert_eq!(failed.heap_bytes(), 0);
+    assert!(!failed.has_extra(primary, [hdr]));
+    assert!(!failed.has_lcd_gray(primary, [hdr]));
+
+    failed.record_extra(hdr);
+    failed.record_extra(hdr); // deduplicated
+    assert!(failed.heap_bytes() >= std::mem::size_of::<TextureFormat>());
+    assert!(failed.has_extra(primary, [hdr]));
+    assert!(!failed.has_extra(primary, [rgba]));
+    assert!(failed.has_extra(hdr, []));
+    failed.clear_extra(hdr);
+    assert!(!failed.has_extra(primary, [hdr]));
+
+    // LCD-gray failures only block secondary (`fmt != primary`) formats.
+    failed.record_lcd_gray(primary);
+    assert!(!failed.has_lcd_gray(primary, [primary, hdr]));
+    failed.record_lcd_gray(hdr);
+    assert!(failed.has_lcd_gray(primary, [hdr]));
+    assert!(!failed.has_lcd_gray(primary, [rgba]));
+    failed.clear_lcd_gray(hdr);
+    assert!(!failed.has_lcd_gray(primary, [hdr]));
+
+    failed.record_extra(rgba);
+    failed.record_lcd_gray(hdr);
+    failed.clear_all();
+    assert!(!failed.has_extra(primary, [rgba]));
+    assert!(!failed.has_lcd_gray(primary, [hdr]));
 }

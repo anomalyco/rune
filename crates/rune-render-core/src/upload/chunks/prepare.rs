@@ -518,7 +518,7 @@ impl Renderer {
                 } else {
                     arena.put_pending(pending);
                 }
-                if let Some(cg) = compact_gpu.as_deref_mut() {
+                if let Some(cg) = compact_gpu {
                     cg.set_chunk_usage(live_glyphs, live_style_blocks, live_has_lcd);
                     if cg.heap_bytes() != cg_heap_before {
                         cg.sync_gauge();

@@ -7,9 +7,8 @@ use std::mem::size_of;
 
 use bytemuck::Zeroable as _;
 
-use super::super::spatial::SpatialUploadState;
 use super::super::{
-    ChunkArena, ChunkSlot, DrawChunkRef, STALE_EVICT_FRAMES, bucket_capacity,
+    ChunkArena, ChunkSlot, DrawChunkRef, MIN_CHUNK_CAP, STALE_EVICT_FRAMES, bucket_capacity,
 };
 use super::{
     COMPACT_FLAG_HAS_CANDIDATE, COMPACT_FLAG_HAS_LCD_CANDIDATE, COMPACT_FLAG_PACKED_LCD,
@@ -24,7 +23,8 @@ use crate::draw::compact_glyph::{
     COMPACT_STYLE_BLOCK_BYTES, CompactGlyphInstance, CompactGlyphPlan, CompactGlyphRun,
     MIN_COMPACT_GLYPH_RUN,
 };
-use crate::upload::Uploads;
+use crate::upload::chunks::layout::should_rebucket_wide_shrink;
+use crate::upload::{SpatialUploadState, Uploads};
 use crate::{Instance, KIND_GLYPH, KIND_RECT, NO_CLIP, SpatialNode};
 
 fn rect(x: f32, y: f32, w: f32, h: f32) -> Instance {
@@ -129,9 +129,9 @@ fn pending_scratch_packs_mixed_wide_and_compact_reducing_wide_bytes() {
     // 0..2: leading rects (wide)
     insts.push(rect(0.0, 0.0, 100.0, 20.0));
     insts.push(rect(0.0, 20.0, 100.0, 20.0));
-    // 2..5: short glyph run (< MIN_COMPACT_GLYPH_RUN, stays wide)
+    // 2..5: short glyph run on a different atlas page (< MIN_COMPACT_GLYPH_RUN, stays wide)
     for i in 0..3 {
-        insts.push(gray_glyph(i as f32 * 8.0, 0.0, 0, [1.0; 4]));
+        insts.push(gray_glyph(i as f32 * 8.0, 0.0, 1, [1.0; 4]));
     }
     assert!(3 < MIN_COMPACT_GLYPH_RUN);
     // 5..45: 40 gray glyphs (compact run 0)
@@ -448,4 +448,36 @@ fn chunk_arena_all_compact_slot_is_active_with_zero_wide_buffer() {
     assert!(!arena.has_nonempty_slot(42));
     assert!(!arena.has_any_compact());
     assert!(arena.compact.is_none());
+}
+
+#[test]
+fn wide_shrink_rebucket_reclaims_oversized_slices_with_boundary_hysteresis() {
+    // 1,000-instance mixed chunk (cap 1,024 = 128 KiB) compacted after background compile.
+    assert!(should_rebucket_wide_shrink(40, 1_024));
+    assert!(should_rebucket_wide_shrink(200, 1_024));
+    assert!(should_rebucket_wide_shrink(400, 1_024));
+    // Boundary hysteresis avoids oscillating on single-instance edits (512 * 7 / 8 = 448).
+    assert!(!should_rebucket_wide_shrink(460, 1_024));
+    assert!(!should_rebucket_wide_shrink(512, 1_024));
+    assert!(!should_rebucket_wide_shrink(64, 128));
+    // 4x bucket drops always shrink, even for small mixed chunks.
+    assert!(should_rebucket_wide_shrink(2, 64));
+    assert!(should_rebucket_wide_shrink(20, 128));
+    // Already at minimum bucket or full release (wide_len == 0 handled separately).
+    assert!(!should_rebucket_wide_shrink(8, MIN_CHUNK_CAP));
+    assert!(!should_rebucket_wide_shrink(0, 128));
+    assert!(!should_rebucket_wide_shrink(128, 128));
+    assert!(!should_rebucket_wide_shrink(200, 128));
+
+    // Two adjacent chunks shrinking together coalesce before re-allocating right-sized buckets.
+    let mut pool = RangePool::default();
+    let a = pool.alloc(1_024).expect("a");
+    let b = pool.alloc(1_024).expect("b");
+    assert_eq!(pool.total_cap, 2_048);
+    pool.free(a, 1_024);
+    pool.free(b, 1_024);
+    assert_eq!(pool.total_cap, 0);
+    let a2 = pool.alloc(bucket_capacity(40)).expect("a2");
+    let b2 = pool.alloc(bucket_capacity(40)).expect("b2");
+    assert_eq!((a2, b2, pool.total_cap), (0, 64, 128));
 }

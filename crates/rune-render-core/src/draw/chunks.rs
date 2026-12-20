@@ -660,6 +660,10 @@ impl Renderer {
                             ..
                         } => {
                             let (Some(cslot), Some(cg)) = (slot_compact, compact_gpu) else {
+                                debug_assert!(
+                                    false,
+                                    "compact glyph pipeline unavailable for chunk format {format:?} while wide instances are compacted",
+                                );
                                 return;
                             };
                             let run = cslot.runs[run_idx];
@@ -679,6 +683,12 @@ impl Renderer {
                                 cg.pipeline_for_run(format, unfaded)
                             };
                             let Some(compact_pipe) = compact_pipe else {
+                                debug_assert!(
+                                    false,
+                                    "compact glyph variant pipeline unavailable for chunk format {format:?} (lcd={}, unfaded={})",
+                                    run.is_lcd,
+                                    unfaded,
+                                );
                                 return;
                             };
                             if set_pipeline_preserving_style_block(

@@ -13,7 +13,7 @@ use super::compact::{
 };
 use super::{
     CHUNK_BOUNDS_BLOCK, ChunkArena, ChunkSlot, DrawChunkRef, INITIAL_CHUNK_CAP, LocalBounds,
-    bucket_capacity,
+    MIN_CHUNK_CAP, bucket_capacity,
 };
 use crate::draw::compact_glyph::chunks::ChunkCompactMode;
 use crate::draw::compact_glyph::{
@@ -22,6 +22,27 @@ use crate::draw::compact_glyph::{
 };
 use crate::upload::image_fast;
 use crate::Instance;
+
+/// Returns `true` when `existing_cap` is enough larger than `bucket_capacity(wide_len)` (`wide_len > 0`)
+/// that releasing and re-allocating a right-sized wide slice reclaims VRAM without oscillating at
+/// bucket boundaries: either a `>= 4x` bucket drop, or at least one full bucket drop (`>= 2x`) with
+/// `>= 64` freed slots and `>= 12.5%` headroom inside `target_cap`.
+#[inline]
+pub(crate) fn should_rebucket_wide_shrink(wide_len: u32, existing_cap: u32) -> bool {
+    if wide_len == 0 || existing_cap <= MIN_CHUNK_CAP {
+        return false;
+    }
+    let target_cap = bucket_capacity(wide_len);
+    if target_cap >= existing_cap {
+        return false;
+    }
+    if target_cap.saturating_mul(4) <= existing_cap {
+        return true;
+    }
+    target_cap.saturating_mul(2) <= existing_cap
+        && existing_cap.saturating_sub(wide_len) >= 64
+        && wide_len.saturating_mul(8) <= target_cap.saturating_mul(7)
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ChunkDemand {
@@ -188,7 +209,9 @@ impl ChunkArena {
                 if (len as usize) <= CHUNK_BOUNDS_BLOCK && s.block_bounds.capacity() > 0 {
                     s.block_bounds.shrink_to_fit();
                 }
-                if d.wide_len == 0 && s.cap > 0 {
+                if s.cap > 0
+                    && (d.wide_len == 0 || should_rebucket_wide_shrink(d.wide_len, s.cap))
+                {
                     wide.free(s.offset, s.cap);
                     s.offset = 0;
                     s.cap = 0;
@@ -197,17 +220,29 @@ impl ChunkArena {
         }
         for (c, d) in chunks.iter().zip(demand) {
             let len = c.instances.len() as u32;
-            if len == 0 || self.slots.contains_key(&c.chunk_id) {
+            if len == 0
+                || self
+                    .slots
+                    .get(&c.chunk_id)
+                    .is_some_and(|s| s.cap > 0 || d.wide_len == 0)
+            {
                 continue;
             }
             let cap = bucket_capacity(d.wide_len);
             let Some(offset) = self.wide.alloc(cap) else {
                 return (true, compacted);
             };
-            self.slots
-                .insert(c.chunk_id, ChunkSlot::empty(offset, len, cap, 0, self.frame, 0));
+            if let Some(s) = self.slots.get_mut(&c.chunk_id) {
+                s.offset = offset;
+                s.cap = cap;
+            } else {
+                self.slots
+                    .insert(c.chunk_id, ChunkSlot::empty(offset, len, cap, 0, self.frame, 0));
+            }
         }
-        (self.wide.total_cap as usize > buf_cap, compacted)
+        let need_repack = (self.wide.total_cap as usize) > buf_cap
+            || (!compacted && self.wide.should_compact(outstanding));
+        (need_repack, compacted)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -339,9 +374,17 @@ impl ChunkArena {
             }
         }
         self.reset_slots();
+        let min_bytes = (INITIAL_CHUNK_CAP as u64).saturating_mul(size_of::<Instance>() as u64);
+        let used_bytes = u64::from(packed).saturating_mul(size_of::<Instance>() as u64);
         if packed > 0 {
             let target_cap = (packed as usize).max(INITIAL_CHUNK_CAP);
             match self.buffer.as_mut() {
+                Some(buf) if !force_recreate
+                    && buf.buffer().size() > min_bytes
+                    && used_bytes.max(min_bytes).saturating_mul(4) <= buf.buffer().size() =>
+                {
+                    let _ = buf.shrink_if_oversized(device, used_bytes, min_bytes);
+                }
                 Some(buf) => {
                     let _ = buf.ensure_or_recreate(device, target_cap, force_recreate);
                 }
@@ -356,6 +399,12 @@ impl ChunkArena {
                     ));
                 }
             }
+        } else if !force_recreate
+            && let Some(buf) = self.buffer.as_mut()
+            && buf.buffer().size() > min_bytes
+            && min_bytes.saturating_mul(4) <= buf.buffer().size()
+        {
+            let _ = buf.shrink_if_oversized(device, 0, min_bytes);
         }
         for (c, d) in chunks.iter().zip(demand) {
             let len = c.instances.len() as u32;

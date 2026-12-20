@@ -531,6 +531,7 @@ impl CompactGlyphGpu {
         self.lcd_pipeline = lcd_pipeline;
         self.lcd_unfaded_pipeline = lcd_unfaded;
         self.lcd_gray_pipelines = next_lcd_gray;
+        self.failed_formats.clear_all();
         true
     }
 }
