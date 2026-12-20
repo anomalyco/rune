@@ -642,6 +642,7 @@ fn glass_only_effect_backdrop_frame_allocates_zero_rgba16float_backdrops() {
 fn add_layer_format_and_plus_lighter_clone_when_vertex_entry_is_vs() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.is_software_adapter = false;
     let mut atlas = crate::text::TextSystem::default().atlas;
     // Settle Windows pinned-pipeline background worker first; no submit happened so effect_warm stays Idle.
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (32, 16));
