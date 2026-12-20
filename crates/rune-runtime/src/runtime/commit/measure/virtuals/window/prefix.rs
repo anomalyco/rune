@@ -63,8 +63,9 @@ fn is_live_mounted_node(m: &Measurement<'_>, present_len: usize, mut slot: usize
 
 /// Returns `true` when unescaped single-segment `scope` and `key` each resolve uniquely inside
 /// `m.nodes[..present_len]`, with `key` strictly descending from `scope`, both live/mounted, and
-/// no unhydrated horizontal or column-windowed virtual list in `scope` reachable via
-/// `reveal_row_x`'s fallback when `key` lacks an in-scope horizontal scrollport ancestor.
+/// no horizontal or column-windowed virtual list in `scope` reachable via `reveal_row_x`'s
+/// fallback when `key` lacks an in-scope horizontal scrollport ancestor (hydrated ones included,
+/// since an earlier unhydrated vertical list can shadow them in `resolve_virtual_row_in`).
 fn is_live_scoped_short_key_target(
     m: &Measurement<'_>,
     present_len: usize,
@@ -134,7 +135,6 @@ fn is_live_scoped_short_key_target(
         && m.virtuals.iter().any(|(lp, v)| {
             element_path::in_scope(lp.as_str(), Some(scope))
                 && element_path::in_scope(v.scroll_path.as_str(), Some(scope))
-                && v.has_unhydrated_prefix()
                 && (v.horizontal || v.is_col_windowed())
         })
     {

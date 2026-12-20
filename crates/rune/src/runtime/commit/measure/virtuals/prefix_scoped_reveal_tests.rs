@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 
-use crate::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el};
+use crate::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el, row};
 
 const COUNT: usize = 4_096;
 const VIEW_H: f32 = 240.0; // 10 visible rows at ROW_H.
@@ -434,4 +434,89 @@ fn prefix_scoped_reveal_removed_target_same_commit_hydrates_and_reveals() {
     assert!(rt.scroll_offset_f64("scroll").expect("scroll offset").1 > 0.0);
     let (_, y) = rt.find("r2").expect("off-prefix r2 revealed in same frame");
     assert!(y >= 0.0 && y <= VIEW_H, "revealed r2 must be visible, got y={y}");
+}
+
+#[test]
+fn prefix_scoped_reveal_mixed_axis_hydrates_shadowing_vertical_list() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let vrows = col()
+            .key("vrows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                COUNT,
+                ROW_H,
+                |_: &(), i| {
+                    if i == 3_000 {
+                        Cow::Borrowed("r2")
+                    } else {
+                        Cow::Owned(format!("v{i}"))
+                    }
+                },
+                |_: &(), _| el().w_full().h(ROW_H),
+            )
+            .virtual_rows_version(1u64);
+        let hcols = row()
+            .key("hcols")
+            .h_full()
+            .virtual_cols(
+                64,
+                100.0,
+                |_: &(), i| {
+                    if i == 40 {
+                        Cow::Borrowed("r2")
+                    } else {
+                        Cow::Owned(format!("h{i}"))
+                    }
+                },
+                |_: &(), _| el().size(100.0, 48.0),
+            )
+            .virtual_rows_version(1u64);
+        col()
+            .key("vp")
+            .size(300.0, ROW_H + VIEW_H + 48.0)
+            .child(el().key("r2").w_full().h(ROW_H))
+            .child(
+                col()
+                    .key("vscroll")
+                    .size(300.0, VIEW_H)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(vrows),
+            )
+            .child(row().key("hscroll").size(300.0, 48.0).scroll_x().child(hcols))
+    }
+
+    let mut rt = Runtime::new(
+        (),
+        view,
+        (300.0, ROW_H + VIEW_H + 48.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    assert!(rt.core().commit.virtuals["vp/vscroll/vrows"].has_unhydrated_prefix());
+    let h_before = &rt.core().commit.virtuals["vp/hscroll/hcols"];
+    assert!(h_before.horizontal);
+    assert!(!h_before.has_unhydrated_prefix());
+    assert!(
+        !h_before.range.contains(&40),
+        "expected horizontal r2 offscreen, got {:?}",
+        h_before.range,
+    );
+    assert!(rt.scroll_max_f64("hscroll").expect("hscroll max").0 > 0.0);
+
+    rt.update(|_, tx| {
+        tx.scroll_into_view_in("vp", "r2");
+        tx.instant();
+    });
+    rt.frame(DT);
+
+    assert!(
+        !rt.core().commit.virtuals["vp/vscroll/vrows"].has_unhydrated_prefix(),
+        "earlier vertical list must hydrate so it still shadows the later horizontal list",
+    );
+    assert_eq!(
+        rt.scroll_offset_f64("hscroll").expect("hscroll offset").0,
+        0.0,
+        "unrelated horizontal list must not scroll",
+    );
 }
