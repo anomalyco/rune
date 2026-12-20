@@ -163,6 +163,7 @@ fn builtin_passes_share_pipelines_and_shaders_on_same_device() {
         },
     ];
     let _ = render_one(&gpu, &mut r1, &target, &scene);
+    r1.wait_pinned();
 
     // Trigger LayerBlur, AlphaSurface, CsdCorners, and BackdropBlur directly too.
     let lb1 = layer_blur::Pipeline::new(&gpu.device, r1.layer_format());
@@ -239,6 +240,7 @@ fn damage_blit_and_clear_pipelines_are_cached_per_device() {
         r1.submit(&gpu.queue, enc);
     }
 
+    r1.wait_pinned();
     let cache = for_device(&gpu.device).expect("live cache");
     assert!(cache.get_damage_blit(OFFSCREEN_FORMAT).is_some(), "damage blit pipeline cached");
     assert!(cache.get_damage_clear(OFFSCREEN_FORMAT).is_some(), "damage clear pipeline cached");

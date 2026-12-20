@@ -754,3 +754,57 @@ fn rect_opaque_disables_on_fractional_and_scaled_pose_only_projections() {
         );
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_metal_start_pinned_populates_rect_fast_without_validation_errors() {
+    let Some(gpu) = super::Gpu::test_headless() else { return };
+    if !super::metallib::metallib_enabled() || !super::metallib::native(&gpu.device) {
+        return;
+    }
+    let scope = gpu.device.push_error_scope(rune_gpu::ErrorFilter::Validation);
+    let mut classic = super::Renderer::new_classic(&gpu.device, super::OFFSCREEN_FORMAT);
+    classic.start_pinned(&gpu.device);
+    classic.wait_pinned();
+    let classic_pipe = classic
+        .pinned
+        .as_ref()
+        .and_then(|p| p.get(super::variant::PINNED_SLOT_RECT_FAST))
+        .and_then(Option::as_ref)
+        .cloned()
+        .expect("macOS Classic start_pinned must populate PINNED_SLOT_RECT_FAST from builtin_native.metallib");
+
+    let mut classic_reuse = super::Renderer::new_classic(&gpu.device, super::OFFSCREEN_FORMAT);
+    classic_reuse.start_pinned(&gpu.device);
+    classic_reuse.wait_pinned();
+    let reuse_pipe = classic_reuse
+        .pinned
+        .as_ref()
+        .and_then(|p| p.get(super::variant::PINNED_SLOT_RECT_FAST))
+        .and_then(Option::as_ref)
+        .cloned()
+        .expect("second macOS Classic renderer must receive cached PINNED_SLOT_RECT_FAST");
+    assert_eq!(classic_pipe, reuse_pipe, "macOS Classic renderers must share cached PINNED_SLOT_RECT_FAST");
+
+    let mut windfoil = super::Renderer::try_create(&gpu.device, super::OFFSCREEN_FORMAT, false)
+        .expect("windfoil renderer");
+    windfoil.start_pinned(&gpu.device);
+    windfoil.wait_pinned();
+    let windfoil_pipe = windfoil
+        .pinned
+        .as_ref()
+        .and_then(|p| p.get(super::variant::PINNED_SLOT_RECT_FAST))
+        .and_then(Option::as_ref)
+        .cloned()
+        .expect("macOS Windfoil start_pinned must populate PINNED_SLOT_RECT_FAST from builtin_native.metallib");
+    if matches!(windfoil.uber, super::variant::Uber::Windfoil { .. }) {
+        assert_ne!(
+            classic_pipe, windfoil_pipe,
+            "Classic and Windfoil pinned entries must not collide in DevicePipelineCache",
+        );
+    }
+    assert!(
+        rune_core::task::block_on(scope.pop()).is_none(),
+        "macOS PINNED_SLOT_RECT_FAST creation must emit zero Metal validation errors",
+    );
+}

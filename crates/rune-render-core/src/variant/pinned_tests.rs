@@ -282,7 +282,7 @@ fn pinned_state_shared_drop_joins_when_last_and_skips_when_sibling_active() {
     }
 
     let coord = Arc::new(PinnedCoordinator::<Vec<Option<rune_gpu::RenderPipeline>>>::new());
-    let key = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
+    let key = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: false, windfoil: true };
     let (started_tx, started_rx) = mpsc::channel();
     let exited = Arc::new(AtomicBool::new(false));
     let exited_w = Arc::clone(&exited);
@@ -330,4 +330,12 @@ fn pinned_state_shared_drop_joins_when_last_and_skips_when_sibling_active() {
     drop(s2);
     assert!(exited.load(Ordering::Acquire), "last PinnedState::drop must join shared worker");
     assert!(coord.is_idle());
+}
+
+#[test]
+fn pinned_key_separates_classic_and_windfoil_layouts() {
+    use super::super::coord::PinnedKey;
+    let classic = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: true, windfoil: false };
+    let windfoil = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: true, windfoil: true };
+    assert_ne!(classic, windfoil);
 }

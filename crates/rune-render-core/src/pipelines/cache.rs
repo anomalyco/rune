@@ -234,8 +234,8 @@ struct Store {
     lcd_shaders: BoundedList<bool, dxbc::Shaders>,
     lcd_atlas_shaders: BoundedList<bool, dxbc::Shaders>,
     lcd_pipelines: BoundedList<LcdPipelineKey, CachedLcdPipelines>,
-    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
-    pinned: BoundedList<(rune_gpu::TextureFormat, bool), Vec<Option<rune_gpu::RenderPipeline>>>,
+    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos"))]
+    pinned: BoundedList<(rune_gpu::TextureFormat, bool, bool), Vec<Option<rune_gpu::RenderPipeline>>>,
     layer_blur: BoundedList<(rune_gpu::TextureFormat, bool), ErasedCachedEntry>,
     blur_atlas: BoundedList<(UberKey, rune_gpu::TextureFormat, rune_gpu::TextureFormat), ErasedCachedEntry>,
     backdrop_blur_base: BoundedList<(rune_gpu::TextureFormat, bool), BackdropBlurBase>,
@@ -342,8 +342,8 @@ cached_pipelines! {
     lcd_shaders: get_lcd_shader / put_lcd_shader (precompiled: bool) -> dxbc::Shaders;
     lcd_atlas_shaders: get_lcd_atlas_shader / put_lcd_atlas_shader (precompiled: bool) -> dxbc::Shaders;
     lcd_pipelines: get_lcd_pipeline / put_lcd_pipeline (key: LcdPipelineKey) -> CachedLcdPipelines;
-    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
-    pinned: get_pinned / put_pinned (format: rune_gpu::TextureFormat, precompiled: bool) -> Vec<Option<rune_gpu::RenderPipeline>>;
+    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos"))]
+    pinned: get_pinned / put_pinned (format: rune_gpu::TextureFormat, precompiled: bool, windfoil: bool) -> Vec<Option<rune_gpu::RenderPipeline>>;
     layer_blur: get_layer_blur_erased / put_layer_blur_erased (format: rune_gpu::TextureFormat, precompiled: bool) -> ErasedCachedEntry;
     blur_atlas: get_blur_atlas_erased / put_blur_atlas_erased (uber: UberKey, layer_format: rune_gpu::TextureFormat, surface_format: rune_gpu::TextureFormat) -> ErasedCachedEntry;
     backdrop_blur_base: get_backdrop_blur_base / put_backdrop_blur_base (format: rune_gpu::TextureFormat, precompiled: bool) -> BackdropBlurBase;
@@ -523,7 +523,7 @@ impl DevicePipelineCache {
 
     /// Returns the per-device coordinator that deduplicates and serializes background pinned-
     /// pipeline builds onto one on-demand worker thread.
-    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos"))]
     pub(crate) fn pinned_coordinator(
         &self,
     ) -> Arc<crate::variant::coord::PinnedCoordinator<Vec<Option<rune_gpu::RenderPipeline>>>> {
@@ -534,17 +534,17 @@ impl DevicePipelineCache {
     /// eviction (`PublishOutcome::Rejected`) from a successful write (`PublishOutcome::Published`),
     /// returning any displaced or uninserted vector so callers holding an outer coordinator lock
     /// drop GPU handles outside all locks.
-    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos"))]
     pub(crate) fn put_pinned_returning_displaced(
         &self,
         format: rune_gpu::TextureFormat,
-        precompiled: bool,
+        precompiled: bool, windfoil: bool,
         value: Vec<Option<rune_gpu::RenderPipeline>>,
     ) -> crate::variant::coord::PublishOutcome<Vec<Option<rune_gpu::RenderPipeline>>> {
         let mut value = Some(value);
         match self.write(|s| {
             s.note_compiled();
-            s.pinned.insert((format, precompiled), value.take().expect("value taken once"))
+            s.pinned.insert((format, precompiled, windfoil), value.take().expect("value taken once"))
         }) {
             Some(displaced) => crate::variant::coord::PublishOutcome::Published(displaced),
             None => crate::variant::coord::PublishOutcome::Rejected(
