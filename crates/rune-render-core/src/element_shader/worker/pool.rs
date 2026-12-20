@@ -20,9 +20,8 @@ enum IdleAction {
     Exit,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EnqueueAction {
-    Done(EnqueueStatus),
+    Done(EnqueueStatus, Option<Arc<rune_core::live::Wake>>),
     Spawn(u64),
 }
 
@@ -87,7 +86,11 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
         F: Fn(ElementShaderPipelineKey, &J, &AtomicBool) -> Result<P, String> + Send + 'static,
     {
         match self.enqueue_inner(key, priority, wake, payload) {
-            EnqueueAction::Done(status) => status,
+            EnqueueAction::Done(status, wake) => {
+                drop(compile);
+                drop(wake);
+                status
+            }
             EnqueueAction::Spawn(worker_id) => self.spawn_worker(worker_id, key, compile),
         }
     }
@@ -105,7 +108,7 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
             if state.shutdown || self.shared.cancel.load(Ordering::Acquire) {
                 drop(state);
                 drop(payload);
-                return EnqueueAction::Done(EnqueueStatus::SpawnFailed);
+                return EnqueueAction::Done(EnqueueStatus::SpawnFailed, wake);
             }
             if let Some(done) = state.completed.iter_mut().find(|c| c.key == key) {
                 if priority == Priority::Demand {
@@ -113,7 +116,7 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
                 }
                 drop(state);
                 drop(payload);
-                return EnqueueAction::Done(EnqueueStatus::Ready);
+                return EnqueueAction::Done(EnqueueStatus::Ready, wake);
             }
             if let Some(active) = state.in_flight.as_mut()
                 && active.key == key
@@ -126,7 +129,7 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
                 }
                 drop(state);
                 drop(payload);
-                return EnqueueAction::Done(EnqueueStatus::Pending);
+                return EnqueueAction::Done(EnqueueStatus::Pending, None);
             }
             if let Some(idx) = state.pending.iter().position(|j| j.key == key) {
                 if priority == Priority::Demand && state.pending[idx].priority == Priority::Prewarm {
@@ -149,7 +152,7 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
                 drop(payload);
                 return match respawn {
                     Some(id) => EnqueueAction::Spawn(id),
-                    None => EnqueueAction::Done(EnqueueStatus::Pending),
+                    None => EnqueueAction::Done(EnqueueStatus::Pending, None),
                 };
             }
             let queued = Queued { key, priority, wake, payload };
@@ -168,7 +171,7 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
         };
         let Some(worker_id) = spawn_id else {
             self.shared.work_cv.notify_one();
-            return EnqueueAction::Done(EnqueueStatus::Pending);
+            return EnqueueAction::Done(EnqueueStatus::Pending, None);
         };
         EnqueueAction::Spawn(worker_id)
     }

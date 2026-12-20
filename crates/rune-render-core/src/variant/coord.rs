@@ -480,7 +480,8 @@ impl<T: Clone + Send + 'static> PinnedCoordinator<T> {
         check_cache: &mut dyn FnMut() -> Option<T>,
         make_work: &mut dyn FnMut() -> PinnedWork<T>,
     ) -> SubmitOutcome<T> {
-        let (job, spawn_gen, ready_handles) = {
+        let ready_handles;
+        let (job, spawn_gen) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.shutdown {
                 return SubmitOutcome::Unavailable;
@@ -503,11 +504,6 @@ impl<T: Clone + Send + 'static> PinnedCoordinator<T> {
                 return SubmitOutcome::InFlight(Arc::clone(&queued.job));
             }
 
-            let ready_handles = {
-                let s = &mut *st;
-                take_finished_handles(&mut s.retired, &mut s.joining_count)
-            };
-
             let job = Arc::new(SharedJob::new(key));
             let work = make_work();
             st.queue.push_back(QueuedJob {
@@ -523,7 +519,9 @@ impl<T: Clone + Send + 'static> PinnedCoordinator<T> {
             } else {
                 None
             };
-            (job, spawn_gen, ready_handles)
+            let s = &mut *st;
+            ready_handles = take_finished_handles(&mut s.retired, &mut s.joining_count);
+            (job, spawn_gen)
         };
 
         let reaped = ready_handles.len();
