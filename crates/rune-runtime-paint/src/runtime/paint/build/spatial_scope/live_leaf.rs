@@ -143,11 +143,41 @@ fn node_disallows_live_rect(rt: &RuntimeCore, i: usize) -> bool {
         || rt.scene.get(n.id, prop::OFFSET).is_some_and(|o| o.x != 0.0 || o.y != 0.0)
 }
 
+/// Exclusive end index of `i`'s pre-order subtree (`TreeState::subtree_end` is inclusive).
+#[inline(always)]
+fn subtree_end_excl(rt: &RuntimeCore, i: usize) -> usize {
+    (rt.tree.subtree_end(i) + 1).min(rt.tree.nodes.len())
+}
+
+/// Clears dangling `spatial_id` tags and hit spatial runs when a frame emitted only `LiveRect`
+/// (and no `Scroll`) spatial scopes, then disables `PaintKeep` once and drops `SpatialTree`.
+#[cold]
+#[inline(never)]
+pub(super) fn clear_spatial_without_scroll(rt: &mut RuntimeCore) {
+    for inst in &mut rt.instances {
+        if inst.spatial_id() != 0 {
+            *inst = inst.with_spatial_id(0);
+        }
+    }
+    rt.hit.spatial_runs.clear();
+    rt.hit.wheel_spatial_runs.clear();
+    rt.hit.help_spatial_runs.clear();
+    rt.hit.drop_spatial_runs.clear();
+    rt.hit.has_spatial_overlay_hit = false;
+    rt.hit.invalidate_grids();
+    rt.invalidate_upload_prefix();
+    rt.paint.keep.or_insert().off_once = true;
+    rt.paint.spatial.clear();
+}
+
 #[inline]
 fn inh_disallows_live_rect(pinh: &Inh, pmod: &inh::InhMod, pcold: &InhCold) -> bool {
     pinh.snap_off() || pinh.snap_shifted() || (pmod.scale - 1.0).abs() > 1e-5 || pmod.turn != 0
         || pcold.snap_layer != 0 || pcold.snap_offset != [0.0; 2]
         || pcold.in_scroll || pcold.rigid_gliding != [false; 2]
+        || pcold.anchor != pcold.anchor_to || pcold.scroll_rigid_err != 0.0
+        || pcold.snap_phase != 0.0 || pcold.snap_phase_err != 0.0
+        || pcold.press_off_by != [0.0; 2]
 }
 
 /// Opens a `SpatialKind::LiveRect` scope for a lazily promoted out-of-flow `has_live_rect()` node.
@@ -212,13 +242,14 @@ pub(super) fn try_open_spatial_live_rect(
     };
     let Some(sid) = rt.paint.spatial.push_entry(entry, s) else { return false; };
     rt.paint.spatial.active_stack.push((i, sid));
-    let subtree_end = rt.tree.subtree_end(i);
+    let subtree_end = subtree_end_excl(rt, i);
+    let tracks_fp = rt.scene.store().node_tracks_fingerprint_except(id, prop::FRAME.id);
     rt.paint.spatial.live_rects.push(SpatialLiveRect {
         sid, node_id: id, node_idx: i, base_pos_pt: [p.rect.x, p.rect.y],
         base_inh_d_pt, base_layout_sz_pt, base_rigid_px, base_parent_rest,
         base_lo_px, base_extent_px, delta_px: [0.0; 2], cap_thin: true,
         visual: visual_bits(p), transform: transform_bits(p.transform),
-        children_start: 0, children_len: 0, subtree_end,
+        tracks_fp, children_start: 0, children_len: 0, subtree_end,
     });
     true
 }
@@ -245,12 +276,18 @@ pub(super) fn snapshot_spatial_live_and_waiting(rt: &mut RuntimeCore, s: f32) {
         }
         for k in 0..live_len {
             let lr = rt.paint.spatial.live_rects[k];
+            if !rt.paint.seen.get(lr.node_idx).copied().unwrap_or(false) {
+                rt.paint.spatial.pure_scroll_stamp = None;
+                return;
+            }
             let start = rt.paint.spatial.live_children.len() as u32;
             for c in (lr.node_idx + 1)..lr.subtree_end.min(n_nodes) {
                 let cn = rt.tree.node(c);
                 if cn.hidden() || rt.paint.inh_scratch[c].anchor_hidden() { continue; }
                 let Some(cp) = rt.scene.presented(cn.id) else { continue; };
-                if rt.paint.spatial.cur_sid_of(c) != lr.sid {
+                if !rt.paint.seen.get(c).copied().unwrap_or(false)
+                    || rt.paint.spatial.cur_sid_of(c) != lr.sid
+                {
                     rt.paint.spatial.pure_scroll_stamp = None;
                     return;
                 }
@@ -280,11 +317,12 @@ pub(super) fn snapshot_spatial_live_and_waiting(rt: &mut RuntimeCore, s: f32) {
                     else { rt.paint.spatial.pure_scroll_stamp = None; return; };
                     (lo, ext)
                 };
+                let tracks_fp = rt.scene.store().node_tracks_fingerprint_except(cn.id, prop::FRAME.id);
                 rt.paint.spatial.live_children.push(SpatialLiveChild {
                     node_id: cn.id, node_idx: c, base_pos_pt: [cp.rect.x, cp.rect.y],
                     base_inh_d_pt, base_layout_sz_pt, base_rigid_px, base_lo_px, base_extent_px,
                     cap_thin, visual: visual_bits(&cp), transform: transform_bits(cp.transform),
-                    visible: cp.opacity > 0.001,
+                    tracks_fp, visible: cp.opacity > 0.001,
                 });
             }
             let len = rt.paint.spatial.live_children.len() as u32 - start;
@@ -305,11 +343,12 @@ pub(super) fn snapshot_spatial_live_and_waiting(rt: &mut RuntimeCore, s: f32) {
             rt.paint.spatial.waiting_wake_at = Some(due);
             for &id in &ids[..count] {
                 if let Some(p) = rt.scene.presented(id) {
+                    let tracks_fp = rt.scene.store().node_tracks_fingerprint(id);
                     rt.paint.spatial.waiting_nodes.push(SpatialWaitingNode {
                         node_id: id, pos: [p.rect.x.to_bits(), p.rect.y.to_bits()],
                         anchor: [p.anchor.x.to_bits(), p.anchor.y.to_bits()],
                         transform: transform_bits(p.transform), visual: visual_bits(&p),
-                        visible: p.opacity > 0.001,
+                        tracks_fp, visible: p.opacity > 0.001,
                     });
                 }
             }
@@ -321,7 +360,9 @@ pub(super) fn snapshot_spatial_live_and_waiting(rt: &mut RuntimeCore, s: f32) {
 fn is_hidden_in_both_frames(rt: &RuntimeCore, changed: &[Presented], idx: usize, p: &Presented) -> bool {
     if rt.paint.inh_scratch.len() != rt.tree.nodes.len() { return false; }
     let n = rt.tree.node(idx);
-    if n.scroll.is_some() || n.scroll_axes.x() || n.sticky.is_some() || n.above.is_some() { return false; }
+    if n.scroll.is_some() || n.scroll_axes.x() || n.sticky.is_some() || n.above.is_some()
+        || n.input.is_some() || n.ime_cursor()
+    { return false; }
     let sid = rt.paint.spatial.cur_sid_of(idx);
     if sid != 0 && rt.paint.spatial.entries.get(usize::from(sid)).is_some_and(|e| e.is_live_rect()) { return false; }
     let store = rt.scene.store();
@@ -397,16 +438,21 @@ pub(super) fn absorb_spatial_live_changes(
     if changed.is_empty() { return AbsorbResult::Reject; }
     let (mut absorbed_ids, mut absorbed_len) = ([NodeId(0); MAX_ABSORBED_IDS], 0usize);
     let (mut cands, mut cand_len) = ([(NodeId(0), 0usize, 0usize); MAX_PROMOTED_LIVE_RECTS], 0usize);
+    let store = rt.scene.store();
     let pos_tol = 1.0 / (32.0 * f64::from(s));
 
+    // Pass 1: active `LiveRect` owners and unpromoted candidates (order-independent so children
+    // emitted before parents never cause spurious rejects or child-instead-of-parent promotion).
     for p in changed {
         let Some(&idx) = rt.tree.node_index.get(&p.node) else { return AbsorbResult::Reject; };
         if let Some(k) = (0..live_len).find(|&k| sp.live_rects[k].node_id == p.node) {
             let lr = sp.live_rects[k];
             let sid = usize::from(lr.sid);
             if lr.node_idx != idx || sid == 0 || sid >= MAX_SPATIAL_NODES
-                || rt.scene.store().is_animating(p.node, prop::FRAME) || rt.scene.rest(p.node).is_some()
-                || visual_bits(p) != lr.visual || transform_bits(p.transform) != lr.transform || p.opacity <= 0.001
+                || store.is_animating(p.node, prop::FRAME) || rt.scene.rest(p.node).is_some()
+                || visual_bits(p) != lr.visual || transform_bits(p.transform) != lr.transform
+                || store.node_tracks_fingerprint_except(p.node, prop::FRAME.id) != lr.tracks_fp
+                || p.opacity <= 0.001
             {
                 if p.rect.w.to_bits() != lr.visual.size[0] || p.rect.h.to_bits() != lr.visual.size[1] || p.opacity <= 0.001 {
                     *evict_id = Some(p.node);
@@ -427,8 +473,32 @@ pub(super) fn absorb_spatial_live_changes(
             }
             out.any_changed = true;
             if !push_absorbed_id(&mut absorbed_ids, &mut absorbed_len, p.node) { return AbsorbResult::Reject; }
-            continue;
+        } else if !(0..live_len).any(|k| { let lr = sp.live_rects[k]; lr.node_idx < idx && idx < lr.subtree_end })
+            && is_promotion_candidate(rt, idx, p, s)
+            && !cands[..cand_len].iter().any(|&(cid, _, _)| cid == p.node)
+        {
+            if cand_len >= MAX_PROMOTED_LIVE_RECTS { return AbsorbResult::Reject; }
+            cands[cand_len] = (p.node, idx, subtree_end_excl(rt, idx));
+            cand_len += 1;
         }
+    }
+    if cand_len > 1 {
+        let prev = cands;
+        let mut write = 0usize;
+        for (a, &cand) in prev.iter().enumerate().take(cand_len) {
+            if !prev.iter().enumerate().take(cand_len).any(|(b, &o)| b != a && o.1 < cand.1 && cand.2 <= o.2) {
+                cands[write] = cand;
+                write += 1;
+            }
+        }
+        cand_len = write;
+    }
+
+    // Pass 2: active `LiveRect` children, waiting-opacity nodes, hidden nodes, and candidate subtrees.
+    for (pos, p) in changed.iter().enumerate() {
+        if (0..live_len).any(|k| sp.live_rects[k].node_id == p.node) { continue; }
+        let Some(&idx) = rt.tree.node_index.get(&p.node) else { return AbsorbResult::Reject; };
+        let is_last = !changed[pos + 1..].iter().any(|q| q.node == p.node);
         if let Some((k, ch)) = (0..live_len).find_map(|k| {
             let lr = sp.live_rects[k];
             if idx <= lr.node_idx || idx >= lr.subtree_end { return None; }
@@ -436,22 +506,25 @@ pub(super) fn absorb_spatial_live_changes(
             sp.live_children.get(cs..cs + lr.children_len as usize)?.iter().find(|c| c.node_id == p.node).map(|c| (k, *c))
         }) {
             let sid = usize::from(sp.live_rects[k].sid);
-            if ch.node_idx != idx || rt.scene.store().is_animating(p.node, prop::FRAME) || rt.scene.rest(p.node).is_some()
+            if ch.node_idx != idx || store.is_animating(p.node, prop::FRAME) || rt.scene.rest(p.node).is_some()
                 || visual_bits(p) != ch.visual || transform_bits(p.transform) != ch.transform
+                || store.node_tracks_fingerprint_except(p.node, prop::FRAME.id) != ch.tracks_fp
                 || (p.opacity > 0.001) != ch.visible
             {
                 return AbsorbResult::Reject;
             }
-            let (cdx, cdy) = (f64::from(p.rect.x - ch.base_pos_pt[0]), f64::from(p.rect.y - ch.base_pos_pt[1]));
-            if (cdx - next_offsets[sid][0]).abs() > pos_tol || (cdy - next_offsets[sid][1]).abs() > pos_tol {
-                return AbsorbResult::Reject;
-            }
-            if !ch.base_extent_px[0].is_nan() {
-                let Some((c_lo, c_ext, _)) =
-                    snap_box_px(p.rect, ch.base_inh_d_pt, ch.base_layout_sz_pt, ch.base_rigid_px, None, s, ch.cap_thin)
-                else { return AbsorbResult::Reject; };
-                if c_ext != ch.base_extent_px || [c_lo[0] - ch.base_lo_px[0], c_lo[1] - ch.base_lo_px[1]] != out.next_delta_px[k] {
+            if is_last {
+                let (cdx, cdy) = (f64::from(p.rect.x - ch.base_pos_pt[0]), f64::from(p.rect.y - ch.base_pos_pt[1]));
+                if (cdx - next_offsets[sid][0]).abs() > pos_tol || (cdy - next_offsets[sid][1]).abs() > pos_tol {
                     return AbsorbResult::Reject;
+                }
+                if !ch.base_extent_px[0].is_nan() {
+                    let Some((c_lo, c_ext, _)) =
+                        snap_box_px(p.rect, ch.base_inh_d_pt, ch.base_layout_sz_pt, ch.base_rigid_px, None, s, ch.cap_thin)
+                    else { return AbsorbResult::Reject; };
+                    if c_ext != ch.base_extent_px || [c_lo[0] - ch.base_lo_px[0], c_lo[1] - ch.base_lo_px[1]] != out.next_delta_px[k] {
+                        return AbsorbResult::Reject;
+                    }
                 }
             }
             out.any_changed = true;
@@ -463,6 +536,7 @@ pub(super) fn absorb_spatial_live_changes(
             && [p.anchor.x.to_bits(), p.anchor.y.to_bits()] == wn.anchor
             && transform_bits(p.transform) == wn.transform
             && visual_bits(p) == wn.visual
+            && store.node_tracks_fingerprint(p.node) == wn.tracks_fp
             && (p.opacity > 0.001) == wn.visible
         {
             out.any_changed = true;
@@ -470,23 +544,20 @@ pub(super) fn absorb_spatial_live_changes(
             continue;
         }
         if is_hidden_in_both_frames(rt, changed, idx, p) {
-            let end = rt.tree.subtree_end(idx);
+            let end = subtree_end_excl(rt, idx);
             if !out.push_hidden_range(idx, end) || !push_absorbed_id(&mut absorbed_ids, &mut absorbed_len, p.node) {
                 return AbsorbResult::Reject;
             }
             out.any_changed = true;
             continue;
         }
-        if cands[..cand_len].iter().any(|&(_, cs, ce)| cs < idx && idx < ce) { continue; }
-        if cand_len < MAX_PROMOTED_LIVE_RECTS && is_promotion_candidate(rt, idx, p, s) {
-            cands[cand_len] = (p.node, idx, rt.tree.subtree_end(idx));
-            cand_len += 1;
-            continue;
-        }
+        if cands[..cand_len].iter().any(|&(_, cs, ce)| cs <= idx && idx < ce) { continue; }
         return AbsorbResult::Reject;
     }
 
+    let paint_changed = rt.scene.paint_changed();
     for &id in moved_slice {
+        if !paint_changed.contains(&id) { return AbsorbResult::Reject; }
         if absorbed_ids[..absorbed_len].contains(&id) { continue; }
         if cand_len > 0 && let Some(&idx) = rt.tree.node_index.get(&id)
             && cands[..cand_len].iter().any(|&(_, cs, ce)| cs <= idx && idx < ce)
@@ -509,8 +580,8 @@ pub(super) fn absorb_spatial_live_changes(
 pub(super) fn commit_absorbed_live_changes(
     rt: &mut RuntimeCore, absorbed: &AbsorbedLiveChanges, next_wait_at: Option<f64>,
 ) {
-    rt.paint.spatial.waiting_wake_at =
-        next_wait_at.map(|next_w| rt.paint.spatial.waiting_wake_at.map_or(next_w, |cur| cur.min(next_w)));
+    let cur_wake = rt.motion.raw_loop_wake().is_some().then_some(rt.paint.spatial.waiting_wake_at).flatten();
+    rt.paint.spatial.waiting_wake_at = next_wait_at.map(|next_w| cur_wake.map_or(next_w, |cur| cur.min(next_w)));
     #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
     if absorbed.moved_live_mask != 0 || absorbed.hidden_len > 0 {
         let live_len = rt.paint.spatial.live_rects.len().min(MAX_PROMOTED_LIVE_RECTS);

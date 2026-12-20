@@ -172,6 +172,7 @@ impl SpatialEntry {
     #[doc(hidden)] pub base_lo_px: [f32; 2], #[doc(hidden)] pub base_extent_px: [f32; 2],
     #[doc(hidden)] pub delta_px: [f32; 2], #[doc(hidden)] pub cap_thin: bool,
     #[doc(hidden)] pub visual: PresentedVisualBits, #[doc(hidden)] pub transform: [u32; 5],
+    #[doc(hidden)] pub tracks_fp: (u32, u64),
     #[doc(hidden)] pub children_start: u32, #[doc(hidden)] pub children_len: u32, #[doc(hidden)] pub subtree_end: usize,
 }
 
@@ -183,14 +184,15 @@ impl SpatialEntry {
     #[doc(hidden)] pub base_layout_sz_pt: [f32; 2], #[doc(hidden)] pub base_rigid_px: [f32; 2],
     #[doc(hidden)] pub base_lo_px: [f32; 2], #[doc(hidden)] pub base_extent_px: [f32; 2],
     #[doc(hidden)] pub cap_thin: bool, #[doc(hidden)] pub visual: PresentedVisualBits,
-    #[doc(hidden)] pub transform: [u32; 5], #[doc(hidden)] pub visible: bool,
+    #[doc(hidden)] pub transform: [u32; 5], #[doc(hidden)] pub tracks_fp: (u32, u64), #[doc(hidden)] pub visible: bool,
 }
 
 /// Snapshot of a node carrying a strictly-waiting (`Mode::Waiting`) track (`0 B` at rest).
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)] pub struct SpatialWaitingNode {
     #[doc(hidden)] pub node_id: NodeId, #[doc(hidden)] pub pos: [u32; 2], #[doc(hidden)] pub anchor: [u32; 2],
-    #[doc(hidden)] pub transform: [u32; 5], #[doc(hidden)] pub visual: PresentedVisualBits, #[doc(hidden)] pub visible: bool,
+    #[doc(hidden)] pub transform: [u32; 5], #[doc(hidden)] pub visual: PresentedVisualBits,
+    #[doc(hidden)] pub tracks_fp: (u32, u64), #[doc(hidden)] pub visible: bool,
 }
 
 /// Snapshot of non-scroll paint inputs validating the pure-scroll fast path.

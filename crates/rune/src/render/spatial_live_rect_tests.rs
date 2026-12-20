@@ -32,21 +32,34 @@ struct BarState {
     op: Live<f32>,
     pulsed: bool,
     with_scroll: bool,
+    scroll_key: &'static str,
+    clickable_thumb: bool,
     rows: usize,
 }
 
 impl BarState {
     fn new(slot: [f32; 4], op: f32, pulsed: bool, with_scroll: bool) -> Self {
-        Self { slot: Live::new(slot), op: Live::new(op), pulsed, with_scroll, rows: 40 }
+        Self {
+            slot: Live::new(slot),
+            op: Live::new(op),
+            pulsed,
+            with_scroll,
+            scroll_key: "vp",
+            clickable_thumb: false,
+            rows: 40,
+        }
     }
 }
 
 fn bar_view(s: &BarState, _: &mut Cx<BarState>) -> El {
-    let thumb = el()
+    let mut thumb = el()
         .key("thumb")
         .absolute(2.0, 0.0)
         .size(4.0, 30.0)
         .fill(rgb(0.92, 0.94, 0.98));
+    if s.clickable_thumb {
+        thumb = thumb.on_drag_any(|_, _| {});
+    }
     let slot = el()
         .key("thumb-slot")
         .absolute(0.0, 0.0)
@@ -65,7 +78,7 @@ fn bar_view(s: &BarState, _: &mut Cx<BarState>) -> El {
     let mut root = col().size(160.0, 100.0).fill(rgb(0.05, 0.06, 0.08));
     if s.with_scroll {
         let vp = col()
-            .key("vp")
+            .key(s.scroll_key)
             .size(160.0, 100.0)
             .scroll(ScrollSpec::default())
             .children((0..s.rows).map(|i| {
@@ -428,4 +441,63 @@ fn live_rect_resize_fail_closed_rollback_and_empty_without_scroll() {
         assert_eq!(rt.core().paint.spatial.waiting_nodes.capacity(), 0);
         assert!(rt.core().paint.spatial.pure_scroll_stamp.is_none());
     });
+}
+
+#[test]
+fn clear_spatial_without_scroll_clears_tags_and_hit_runs() {
+    let init = [150.0, 4.0, 8.0, 30.0];
+    let make = |enabled: bool| {
+        with_spatial_nodes_enabled(enabled, || {
+            let mut st = BarState::new(init, 1.0, false, true);
+            st.clickable_thumb = true;
+            let mut rt = Runtime::new(st, bar_view, (160.0, 100.0), Env::new(true, 1.0));
+            rt.core_mut().reduced_motion = true;
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            rt
+        })
+    };
+    let (mut off, mut on) = (make(false), make(true));
+
+    // Promote thumb-slot while "vp" is mounted.
+    for (en, rt) in [(false, &mut off), (true, &mut on)] {
+        with_spatial_nodes_enabled(en, || {
+            set_scroll(rt, "vp", 8.0);
+            rt.state.slot.snap([150.0, 10.0, 8.0, 30.0]);
+            rt.frame(1.0 / 60.0);
+        });
+    }
+    assert_eq!(live_rect_entries(&on), 1);
+
+    // Unmount "vp": LiveRect opens alone, then clear_spatial_without_scroll clears all tags/runs.
+    for (en, rt) in [(false, &mut off), (true, &mut on)] {
+        with_spatial_nodes_enabled(en, || {
+            rt.state.with_scroll = false;
+            rt.core_mut().commit.dirty = true;
+            rt.frame(1.0 / 60.0);
+        });
+    }
+    assert!(on.spatial_nodes().is_empty());
+    assert!(on.core().paint.spatial.entries.is_empty());
+    assert!(on.instances.iter().all(|i| i.spatial_id() == 0), "stale instance spatial_id");
+    assert!(on.core().hit.spatial_runs.is_empty());
+    assert!(on.core().hit.wheel_spatial_runs.is_empty());
+    assert!(on.core().hit.help_spatial_runs.is_empty());
+    assert!(on.core().hit.drop_spatial_runs.is_empty());
+    assert_pixels_eq(&render_cpu(&on, 160, 100), &render_cpu(&off, 160, 100), 160, "unmounted scroll");
+
+    // Mount an unrelated scrollport at sid=1 and scroll it: thumb must stay stationary at y=10.
+    for (en, rt) in [(false, &mut off), (true, &mut on)] {
+        with_spatial_nodes_enabled(en, || {
+            rt.state.with_scroll = true;
+            rt.state.scroll_key = "vp2";
+            rt.core_mut().commit.dirty = true;
+            rt.frame(1.0 / 60.0);
+            set_scroll(rt, "vp2", 40.0);
+            rt.frame(1.0 / 60.0);
+        });
+    }
+    let max_sid = on.core().paint.spatial.entries.len();
+    assert!(on.instances.iter().all(|i| usize::from(i.spatial_id()) < max_sid));
+    assert_pixels_eq(&render_cpu(&on, 160, 100), &render_cpu(&off, 160, 100), 160, "remounted vp2");
 }

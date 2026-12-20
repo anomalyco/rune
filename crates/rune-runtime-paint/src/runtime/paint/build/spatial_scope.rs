@@ -333,8 +333,12 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
     fn finish_spatial_frame(&mut self, s: f32, vp: [f32; 4], build_changed: bool) {
         self.paint.spatial.frame_enabled = false;
         self.paint.spatial.active_stack.clear();
-        if !self.paint.spatial.is_active_entries() || !self.paint.spatial.has_scroll_entry() {
+        if !self.paint.spatial.is_active_entries() {
             self.paint.spatial.clear();
+            return;
+        }
+        if !self.paint.spatial.has_scroll_entry() {
+            live_leaf::clear_spatial_without_scroll(self);
             return;
         }
         self.paint.spatial.flatten(s);

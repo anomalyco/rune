@@ -182,6 +182,18 @@ impl AnimationStore {
     /// `0.0` and `NaN` bit patterns) and is invariant to track insertion order.
     #[inline]
     pub fn node_tracks_fingerprint(&self, node: NodeId) -> (u32, u64) {
+        self.node_tracks_fingerprint_inner(node, None)
+    }
+
+    /// Like [`Self::node_tracks_fingerprint`], skipping live tracks matching `skip_prop`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn node_tracks_fingerprint_except(&self, node: NodeId, skip_prop: PropId) -> (u32, u64) {
+        self.node_tracks_fingerprint_inner(node, Some(skip_prop))
+    }
+
+    #[inline]
+    fn node_tracks_fingerprint_inner(&self, node: NodeId, skip_prop: Option<PropId>) -> (u32, u64) {
         if self.node_head.is_empty() {
             return (0, 0);
         }
@@ -193,7 +205,7 @@ impl AnimationStore {
         while t != super::NONE {
             let idx = t as usize;
             let meta = self.t_meta[idx];
-            if meta.is_alive() {
+            if meta.is_alive() && skip_prop != Some(meta.prop) {
                 let l0 = self.t_lane0[idx] as usize;
                 let n = self.t_n[idx] as usize;
                 let mut h = (u64::from(meta.prop.0) << 8) | n as u64;

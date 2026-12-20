@@ -5,7 +5,7 @@
 
 use rune::render::cpu_boot::{self, Scene, Target};
 use rune::runtime::paint::spatial::SpatialKind;
-use rune::{Color, Cx, El, Env, Runtime, ScrollBars, ScrollSpec, col, el};
+use rune::{Color, Cx, El, Env, Runtime, ScrollBars, ScrollSpec, WheelEvent, col, el};
 use rune_kit::{Kit, ScrollBar, ScrollBarStyle};
 
 const CLEAR: [f32; 4] = [0.06, 0.07, 0.09, 1.0];
@@ -170,16 +170,20 @@ fn scroll_view_hold_plateau_and_expiry() {
     rt.set_system_scroll_bars(ScrollBars::WhenScrolling);
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
-    // Scroll through the 200 ms fade-in so the bar enters the 800 ms hold plateau.
-    for _ in 0..20 {
-        rt.wheel(60.0, 60.0, -16.0);
+    // Trigger one precise scroll pulse and let the 200 ms Blend::Merge CSS_FADE finish into the
+    // 800 ms Mode::Waiting hold plateau without restarting the fade-in tween every frame.
+    rt.wheel_event(WheelEvent::new(0.0, -32.0).at(60.0, 60.0).precise(true).notch(false));
+    for _ in 0..30 {
         rt.frame(1.0 / 60.0);
+        if rt.core().scene.store().running() && rt.core().scene.store().waiting_until().is_some() {
+            break;
+        }
     }
     let mut plateau_hits = 0usize;
     let mut saw_waiting = false;
     for _ in 0..20 {
         let gen0 = rt.core().tree.build_gen;
-        rt.wheel(60.0, 60.0, -12.0);
+        rt.wheel_event(WheelEvent::new(0.0, -12.0).at(60.0, 60.0).precise(true).notch(false));
         rt.frame(1.0 / 60.0);
         if rt.core().scene.store().running() && rt.core().scene.store().waiting_until().is_some() {
             saw_waiting = true;
