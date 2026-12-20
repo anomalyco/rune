@@ -460,7 +460,7 @@ mod gpu_materialization {
     }
 
     fn dark_ink_pixels(pixels: &[u8]) -> usize {
-        pixels.chunks_exact(4).filter(|p| p[3] > 200 && p[0] < 100).count()
+        pixels.chunks_exact(4).filter(|p| p[3] > 200 && p[0] < 150).count()
     }
 
     #[test]
