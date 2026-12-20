@@ -101,6 +101,11 @@ fn select_all(rt: &mut Runtime<App>) {
     settle(rt);
 }
 
+fn set_host_selection(rt: &mut Runtime<App>, a: VirtualSelectionEndpoint, b: VirtualSelectionEndpoint) {
+    assert!(rt.set_virtual_selection(a, b));
+    settle(rt);
+}
+
 fn copy_text(rt: &mut Runtime<App>, cb: &MemoryClipboard) -> String {
     rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } });
     settle(rt);
@@ -129,7 +134,7 @@ fn make_numbered_log(n: usize) -> AnsiLog {
     let mut log = AnsiLog::with_max_lines(n);
     let mut buf = String::with_capacity(n * 20);
     for i in 0..n {
-        let _ = writeln!(buf, "line {i:08} hello");
+        writeln!(buf, "line {i:08} hello").expect("format line");
     }
     log.push(&buf);
     log
@@ -244,7 +249,7 @@ fn partial_endpoints_scrolled_middle_and_unhydrated_prefix_host_copy() {
     assert_eq!(copy_text(&mut bot_rt, &bot_cb), expected_all);
     assert_eq!(bot_builds.get(), 0);
 
-    // Host-driven partial endpoints: mounted->unmounted (n=300 exercises unhydrated prefix).
+    // Unhydrated-prefix host read: virtual_selection_text reads off-prefix rows without hydrating.
     let (ep_0, ep_240) = (ep(0, 5), ep(240, 7));
     let want_top = slice_lines(&log, 0, 5, 240, 7);
     let builds = Rc::new(Cell::new(0usize));
@@ -254,8 +259,18 @@ fn partial_endpoints_scrolled_middle_and_unhydrated_prefix_host_copy() {
     let (mut base_rt, base_cb) =
         spawn(make_app(log.clone(), Some(base_builds.clone()), CopyHook::Record(pieces.clone())), 1.0);
     assert!(is_mounted(&rt, 0) && !is_mounted(&rt, 240));
-    assert!(rt.set_virtual_selection(ep_0.clone(), ep_240.clone()));
-    assert!(base_rt.set_virtual_selection(ep_0.clone(), ep_240.clone()));
+    assert!(rt.core().commit.virtuals.get(LIST_PATH).expect("virtual list").has_unhydrated_prefix());
+    builds.set(0);
+    assert_eq!(rt.virtual_selection_text(&ep_0, &ep_240).as_deref(), Some(want_top.as_str()));
+    assert_eq!(builds.get(), 1, "only unmounted end row should build on unhydrated prefix");
+    assert!(
+        rt.core().commit.virtuals.get(LIST_PATH).expect("virtual list").has_unhydrated_prefix(),
+        "virtual_selection_text must keep prefix unhydrated",
+    );
+
+    // Host-driven partial endpoints: mounted->unmounted (settle flushes set_virtual_selection's dirty commit).
+    set_host_selection(&mut rt, ep_0.clone(), ep_240.clone());
+    set_host_selection(&mut base_rt, ep_0.clone(), ep_240.clone());
     builds.set(0);
     base_builds.set(0);
     assert_eq!(copy_text(&mut rt, &cb), want_top);
@@ -277,7 +292,7 @@ fn partial_endpoints_scrolled_middle_and_unhydrated_prefix_host_copy() {
     let (ep_5, ep_290) = (ep(5, 5), ep(290, 7));
     scroll_frac(&mut rt, 0.5);
     assert!(!is_mounted(&rt, 5) && !is_mounted(&rt, 290));
-    assert!(rt.set_virtual_selection(ep_5, ep_290));
+    set_host_selection(&mut rt, ep_5, ep_290);
     builds.set(0);
     assert_eq!(copy_text(&mut rt, &cb), slice_lines(&log, 5, 5, 290, 7));
     assert_eq!(builds.get(), 2, "only the two unmounted endpoints should build");
@@ -287,7 +302,7 @@ fn partial_endpoints_scrolled_middle_and_unhydrated_prefix_host_copy() {
     let want_bot = slice_lines(&log, 50, 5, 299, 7);
     scroll_frac(&mut rt, 1.0);
     assert!(!is_mounted(&rt, 50) && is_mounted(&rt, 299));
-    assert!(rt.set_virtual_selection(ep_50.clone(), ep_last.clone()));
+    set_host_selection(&mut rt, ep_50.clone(), ep_last.clone());
     builds.set(0);
     assert_eq!(copy_text(&mut rt, &cb), want_bot);
     assert_eq!(builds.get(), 1, "only unmounted start row should build");
@@ -301,19 +316,11 @@ fn empty_lines_ansi_osc8_line_numbers_and_wrap_match_baseline() {
     let mut raw = String::from("\n\n");
     for i in 0..250usize {
         match i % 5 {
-            0 => {
-                let _ = writeln!(raw, "\x1b[1;31mERR\x1b[0m \x1b[38;5;42mcoded\x1b[0m {i}");
-            }
-            1 => {
-                let _ = writeln!(raw, "\x1b]8;;https://example.com/{i}\x1b\\link {i}\x1b]8;;\x1b\\ tail");
-            }
-            2 => {
-                let _ = writeln!(raw, "café 日本語 🚀 {i}");
-            }
+            0 => writeln!(raw, "\x1b[1;31mERR\x1b[0m \x1b[38;5;42mcoded\x1b[0m {i}").expect("format sgr"),
+            1 => writeln!(raw, "\x1b]8;;https://example.com/{i}\x1b\\link {i}\x1b]8;;\x1b\\ tail").expect("format osc8"),
+            2 => writeln!(raw, "café 日本語 🚀 {i}").expect("format utf8"),
             3 => raw.push_str("\n\n\n"),
-            _ => {
-                let _ = writeln!(raw, "{i:03} {}", "x".repeat(96));
-            }
+            _ => writeln!(raw, "{i:03} {}", "x".repeat(96)).expect("format long"),
         }
     }
     raw.push_str("\n\n");
