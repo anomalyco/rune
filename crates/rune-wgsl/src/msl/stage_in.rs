@@ -118,24 +118,20 @@ pub(super) fn collect_struct_usage(
 ) -> (HashSet<String>, HashSet<String>, HashSet<String>) {
     let mut uniform_structs = HashSet::new();
     let mut storage_structs = HashSet::new();
-    let mut buffer_structs = HashSet::new();
     for g in module.globals() {
-        match g.space {
-            AddressSpace::Uniform => {
-                collect_buffer_structs_for(&g.ty, module, true, &mut uniform_structs);
-                collect_buffer_structs_for(&g.ty, module, true, &mut buffer_structs);
-            }
-            AddressSpace::Storage | AddressSpace::Immediate => {
-                collect_buffer_structs_for(&g.ty, module, false, &mut storage_structs);
-                collect_buffer_structs_for(&g.ty, module, false, &mut buffer_structs);
-            }
-            _ => {}
-        }
+        let (is_uniform, out) = match g.space {
+            AddressSpace::Uniform => (true, &mut uniform_structs),
+            AddressSpace::Storage | AddressSpace::Immediate => (false, &mut storage_structs),
+            _ => continue,
+        };
+        collect_buffer_structs_for(&g.ty, module, is_uniform, out);
     }
     let mut uniform_only = HashSet::new();
     let mut shared_uniform = HashSet::new();
+    let mut visited = HashSet::new();
     for sn in &uniform_structs {
-        if msl_struct_needs_uniform_variant(sn, module, &mut HashSet::new()) {
+        visited.clear();
+        if msl_struct_needs_uniform_variant(sn, module, &mut visited) {
             if storage_structs.contains(sn) || io_structs.contains_key(sn) {
                 shared_uniform.insert(sn.clone());
             } else {
@@ -143,7 +139,11 @@ pub(super) fn collect_struct_usage(
             }
         }
     }
-    (buffer_structs, uniform_only, shared_uniform)
+    if uniform_structs.len() > storage_structs.len() {
+        std::mem::swap(&mut storage_structs, &mut uniform_structs);
+    }
+    storage_structs.extend(uniform_structs);
+    (storage_structs, uniform_only, shared_uniform)
 }
 
 fn type_expr_is_f16(ty: &TypeExpr, aliases: &HashMap<String, Type>) -> bool {
