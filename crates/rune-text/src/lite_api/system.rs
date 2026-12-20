@@ -300,6 +300,7 @@ impl TextSystem {
     pub fn set_async_fallback_waker(&mut self, _waker: Option<Arc<dyn Fn() + Send + Sync>>) {}
     pub fn async_fallbacks_enabled(&self) -> bool { false }
     pub fn async_fallbacks_ready(&self) -> bool { false }
+    pub fn async_fallbacks_unresolved(&self) -> bool { false }
     pub fn follow_async_fallbacks(&mut self) -> bool { false }
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]

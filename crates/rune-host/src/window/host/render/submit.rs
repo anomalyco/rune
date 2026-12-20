@@ -569,7 +569,7 @@ use super::*;
                     renderer.surface_drew_isolated(key)
                 });
         }
-        l.note_gpu_frame_presented();
+        l.note_gpu_frame_presented(host.app.rt().text.async_fallbacks_unresolved());
         #[cfg(target_os = "macos")]
         if let Some(shadow) = &l.native.shadow {
             shadow.presented(transactional);

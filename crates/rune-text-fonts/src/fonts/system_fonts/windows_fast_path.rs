@@ -32,8 +32,13 @@ use super::blobs;
 use super::coverage::FamilyCoverage;
 use super::load_preloaded;
 
+mod direct;
 mod state;
 
+pub use direct::{
+    DirectFontSpec, primary_files_for_family, primary_files_for_locale, primary_spec_for_family,
+    primary_spec_for_locale, primary_spec_for_script, try_load_primary_from_dir,
+};
 pub use state::{MsyhWeights, SegoeStyles};
 pub use state::{
     MsyhEffect, MsyhEvent, SegoeEffect, SegoeEvent, SpanStyleLookup, WindowsFastPathState,
@@ -111,6 +116,35 @@ pub fn needs_windows_text_symbols(chars: &[char]) -> bool {
         .any(|&c| fallback::needs_symbols(c) && !fallback::is_emoji(c.encode_utf8(&mut [0; 4])))
 }
 
+/// Picks the first matching family in `preferred` from `added` (falling back to `added[0]`) so
+/// duplicate TTC faces (such as `Microsoft YaHei UI` or `Yu Gothic UI`) are not added to fallback
+/// lists.
+pub fn select_preferred_family(
+    collection: &Collection,
+    aliases: &FamilyAliases,
+    added: &[FamilyId],
+    preferred: &[&str],
+) -> Vec<FamilyId> {
+    if added.is_empty() {
+        return Vec::new();
+    }
+    for &wanted in preferred {
+        if let Some(id) = aliases.resolve_id(collection, wanted)
+            && added.contains(&id)
+        {
+            return vec![id];
+        }
+        if let Some(&id) = added.iter().find(|&&id| {
+            collection
+                .family_name(id)
+                .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
+        }) {
+            return vec![id];
+        }
+    }
+    vec![added[0]]
+}
+
 /// Picks the canonical `Microsoft YaHei` family from `added` (the families registered from an
 /// `msyh*.ttc` blob) so duplicate TTC faces (`Microsoft YaHei UI`) are not added to CJK fallback
 /// lists.
@@ -119,22 +153,7 @@ pub fn select_msyh_cjk_family(
     aliases: &FamilyAliases,
     added: &[FamilyId],
 ) -> Vec<FamilyId> {
-    if added.is_empty() {
-        return Vec::new();
-    }
-    if let Some(id) = aliases.resolve_id(collection, "Microsoft YaHei")
-        && added.contains(&id)
-    {
-        return vec![id];
-    }
-    if let Some(&id) = added.iter().find(|&&id| {
-        collection
-            .family_name(id)
-            .is_some_and(|name| name.eq_ignore_ascii_case("Microsoft YaHei"))
-    }) {
-        return vec![id];
-    }
-    vec![added[0]]
+    select_preferred_family(collection, aliases, added, &["Microsoft YaHei"])
 }
 
 /// Returns characters from `chars` not mapped to a non-zero glyph ID by `face_index` of any blob

@@ -590,6 +590,12 @@ impl TextSystem {
 
     #[doc(hidden)]
     #[inline]
+    pub fn async_fallbacks_unresolved(&self) -> bool {
+        self.font_state.async_fallbacks_unresolved()
+    }
+
+    #[doc(hidden)]
+    #[inline]
     pub fn follow_async_fallbacks(&mut self) -> bool {
         let changed = self
             .font_state

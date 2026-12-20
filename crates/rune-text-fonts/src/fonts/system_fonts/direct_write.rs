@@ -10,7 +10,7 @@ use std::ffi::c_void;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use rune_core::com::{
     ComInterface, ComPtr, ComServer, Guid, HResult, base_from_slot, ffi_guard_or,
@@ -72,8 +72,38 @@ fn make() -> Option<DirectWrite> {
     Some(DirectWrite { typographic, wss, fallback })
 }
 
-/// DirectWrite reads from Windows' system font cache service and needs no eager build.
-pub fn prewarm() {}
+/// Maps the user locale's single primary upright CJK font file (`zh`/`ja`/`ko`) in the
+/// background via [`super::blobs::load_blob`] without initializing DirectWrite's system font
+/// collection. Does nothing (and spawns no thread) for non-CJK locales or after the first call.
+pub fn prewarm() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let wide = locale_name(None);
+    let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    let tag = String::from_utf16_lossy(&wide[..len]);
+    let Some(files) = super::windows_fast_path::primary_files_for_locale(Some(&tag)) else {
+        return;
+    };
+    if std::thread::Builder::new()
+        .name("rune-font-prewarm".into())
+        .spawn(move || {
+            if !super::system_fonts_enabled() {
+                return;
+            }
+            let dir = super::windows_fast_path::fonts_dir();
+            for &name in files {
+                if super::blobs::load_blob(&dir.join(name)).is_some() {
+                    break;
+                }
+            }
+        })
+        .is_err()
+    {
+        STARTED.store(false, Ordering::Release);
+    }
+}
 
 /// Non-blocking cache-only lookup (DirectWrite resolves on demand).
 pub fn try_cached_family_files(names: &[&str]) -> Option<Vec<PathBuf>> {

@@ -335,7 +335,7 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
     fn submit_and_present(&mut self, prepared: PreparedFrame, info: &StepInfo) -> Instant {
         self.encoded = self.host.frame_reports.stamp();
         if !self.backend.unchanged() {
-            crate::window::frame_presented();
+            crate::window::frame_presented_for(self.host.app.rt().text.async_fallbacks_unresolved());
         }
         if let Some(plan) = prepared.as_ref() {
             let rt = self.host.app.rt_mut();

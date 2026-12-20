@@ -152,7 +152,7 @@ impl OverlayCore {
             // A retained macOS panel drew while hidden during prewarm and does not mark itself
             // dirty on reveal, so exposing its retained pixels is the first visible present.
             if frame::retained_reveal_presents(self.retained(), self.dirty, self.surface.live().is_some()) {
-                frame::record_presented(false);
+                frame::record_presented(false, app.rt().text.async_fallbacks_unresolved());
             }
         }
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]

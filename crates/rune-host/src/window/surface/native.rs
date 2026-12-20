@@ -272,6 +272,9 @@ impl Prime {
     #[doc(hidden)] pub video_layers: crate::window::win32::video_layer::VideoLayers,
     /// Whether the CPU renderer or the GPU draws its frames (`cpu_frame`).
     #[doc(hidden)] pub mode: crate::window::win32::handover::SurfaceMode,
+    /// Whether `follow_font_families()` drained a font update during `SurfaceMode::HandingOver`
+    /// whose full CPU relayout/repaint is still owed before handing over.
+    #[doc(hidden)] pub font_redraw_pending: bool,
     /// Remembered DirectComposition target slot (`topmost`) while an old-generation `Handover`
     /// awaits reconstruction across bounded retries or `0x0` suspension.
     #[doc(hidden)] pub lost_handover_topmost: Option<bool>,

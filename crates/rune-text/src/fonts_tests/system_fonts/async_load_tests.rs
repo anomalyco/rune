@@ -157,6 +157,8 @@ fn async_fallback_worker_resolves_cjk_off_thread_and_wakes_caller() {
     if !crate::fonts::system_fonts::system_fonts_enabled() {
         return;
     }
+    let _marks = rune_core::marks::test_scope();
+    let _ = rune_core::marks::presented();
     let _guard = WORKER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Use an isolated synthetic CJK fixture directory so the off-thread fallback worker is
     // exercised deterministically on every host (including minimal Linux containers without
@@ -630,6 +632,7 @@ fn aborted_work_items_emit_empty_completions_and_clear_pending_slots() {
             job,
             inbox: inbox.clone(),
             waker: Arc::clone(&waker),
+            unresolved: crate::fonts::system_fonts::async_load::UnresolvedFlag::No,
         });
     }
 

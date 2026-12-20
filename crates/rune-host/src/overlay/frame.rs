@@ -419,9 +419,9 @@ impl LoopGate {
 
 /// Records a presented overlay frame for launch marks once it is actually shown. Prewarm frames
 /// render while the panel is hidden, so they do not record `frame.first.presented`.
-#[doc(hidden)] pub fn record_presented(prewarm: bool) {
+#[doc(hidden)] pub fn record_presented(prewarm: bool, text_unresolved: bool) {
     if !prewarm {
-        crate::window::frame_presented();
+        crate::window::frame_presented_for(text_unresolved);
     }
 }
 
