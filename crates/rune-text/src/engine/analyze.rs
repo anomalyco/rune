@@ -124,6 +124,15 @@ impl Analysis {
 /// steady-state calls allocation-free.
 const MAX_RETAINED_SCRATCH_ELEMS: usize = 4_096;
 
+/// Pre-scanned byte classification of the exact `text` passed to [`Analyzer::analyze_with_hint`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AnalysisScanHint {
+    pub(crate) is_plain_ascii: bool,
+    pub(crate) is_plain_ascii_or_ext_punct: bool,
+    pub(crate) has_newline: bool,
+    pub(crate) ext_punct_mask: u16,
+}
+
 /// Reusable single-pass text analyzer.
 pub struct Analyzer {
     bidi: BidiResolver,
@@ -189,47 +198,58 @@ impl Analyzer {
     pub const fn analyzed_bytes(&self) -> usize { self.analyzed_bytes }
 
     /// Analyzes `text` into `out` in a single pass, choosing the ASCII fast path whenever valid.
-    pub fn analyze(
-        &mut self,
-        text: &str,
-        base_direction: BaseDirection,
-        mode: AnalysisMode,
-        line_break: LineBreakConfig,
-        no_wrap_ranges: &[(usize, usize)],
-        out: &mut Analysis,
-    ) {
+    pub fn analyze(&mut self, text: &str, base_direction: BaseDirection, mode: AnalysisMode, line_break: LineBreakConfig, no_wrap_ranges: &[(usize, usize)], out: &mut Analysis) {
+        self.analyze_with_hint(text, base_direction, mode, line_break, no_wrap_ranges, None, out);
+    }
+
+    /// Like [`Self::analyze`], reusing an optional [`AnalysisScanHint`] for the exact `text` slice.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn analyze_with_hint(&mut self, text: &str, base_direction: BaseDirection, mode: AnalysisMode, line_break: LineBreakConfig, no_wrap_ranges: &[(usize, usize)], hint: Option<AnalysisScanHint>, out: &mut Analysis) {
+        let bytes = text.as_bytes();
+        #[cfg(debug_assertions)]
+        if let Some(h) = hint {
+            let scanned = scan_plain_ascii_or_punct(bytes);
+            debug_assert_eq!(h.is_plain_ascii, is_plain_ascii_bytes(bytes));
+            debug_assert_eq!(h.has_newline, bytes.iter().any(|&b| b == b'\r' || b == b'\n'));
+            debug_assert_eq!(h.is_plain_ascii_or_ext_punct, scanned.is_some());
+            debug_assert!(!h.is_plain_ascii_or_ext_punct || (u128::from(h.ext_punct_mask) << punct_tok(0)) == (scanned.unwrap_or(0) & PUNCT_VIRTUAL_MASK));
+        }
         self.analyze_calls = self.analyze_calls.saturating_add(1);
         self.analyzed_bytes = self.analyzed_bytes.saturating_add(text.len());
         out.clear();
         if text.is_empty() {
-            if !mode.byte_order_ltr && base_direction == BaseDirection::Rtl {
-                out.paragraph_level = BidiLevel::new(1);
-            }
+            if !mode.byte_order_ltr && base_direction == BaseDirection::Rtl { out.paragraph_level = BidiLevel::new(1); }
             out.analyzed_text_len = Some(0);
             return;
         }
-        const EXT_PUNCT_VIRTUAL_MASK: u128 =
-            PUNCT_VIRTUAL_MASK & !(((1_u128 << UI_PUNCT_COUNT) - 1) << punct_tok(0));
-        let bytes = text.as_bytes();
+        const EXT_PUNCT_VIRTUAL_MASK: u128 = PUNCT_VIRTUAL_MASK & !(((1_u128 << UI_PUNCT_COUNT) - 1) << punct_tok(0));
         let can_fast_wrap = !mode.no_wrap
             && line_break.strictness != LineBreakStrictness::Anywhere
             && line_break.word_break == WordBreakMode::Normal;
-        if is_plain_ascii_bytes(bytes) {
+        if hint.map_or_else(|| is_plain_ascii_bytes(bytes), |h| h.is_plain_ascii) {
             out.is_plain_ascii = true;
             out.is_plain_ascii_or_ui_punct = true;
             if mode.no_wrap {
                 self.analyze_no_wrap(text, base_direction, mode.byte_order_ltr, None, out);
             } else if can_fast_wrap {
-                self.try_analyze_ascii_fast(text, 0, base_direction, mode.byte_order_ltr, no_wrap_ranges, out);
+                let has_nl = hint.is_none_or(|h| h.has_newline);
+                self.try_analyze_ascii_fast(text, 0, base_direction, mode.byte_order_ltr, no_wrap_ranges, has_nl, out);
             } else {
                 self.analyze_full(text, 0, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, out);
             }
         } else if can_fast_wrap {
-            if !self.try_analyze_ascii_punct_fast(text, 0, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, out) {
+            if hint.is_some_and(|h| !h.is_plain_ascii_or_ext_punct)
+                || !self.try_analyze_ascii_punct_fast(text, 0, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, hint.map(|h| h.ext_punct_mask), out)
+            {
                 self.analyze_full(text, 0, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, out);
             }
         } else {
-            let mask = if text.is_ascii() { None } else { scan_plain_ascii_or_punct(bytes) };
+            let mask = match hint {
+                Some(h) => h.is_plain_ascii_or_ext_punct.then_some(u128::from(h.ext_punct_mask) << punct_tok(0)),
+                None if text.is_ascii() => None,
+                None => scan_plain_ascii_or_punct(bytes),
+            };
             out.is_plain_ascii_or_ui_punct = mask.is_some_and(|m| (m & EXT_PUNCT_VIRTUAL_MASK) == 0);
             if mode.no_wrap {
                 self.analyze_no_wrap(text, base_direction, mode.byte_order_ltr, mask, out);
@@ -276,7 +296,7 @@ impl Analyzer {
             && line_break.strictness != LineBreakStrictness::Anywhere
             && line_break.word_break == WordBreakMode::Normal
         {
-            self.try_analyze_ascii_fast(win_text, win_offset, base_direction, mode.byte_order_ltr, no_wrap_ranges, out);
+            self.try_analyze_ascii_fast(win_text, win_offset, base_direction, mode.byte_order_ltr, no_wrap_ranges, true, out);
         } else {
             self.analyze_full(win_text, win_offset, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, out);
         }
@@ -310,15 +330,8 @@ impl Analyzer {
         self.resolve_bidi(text, base_dir, byte_order_ltr, needs_bidi, out);
     }
 
-    fn try_analyze_ascii_fast(
-        &mut self,
-        text: &str,
-        win_offset: usize,
-        base_dir: BaseDirection,
-        byte_order_ltr: bool,
-        no_wrap_ranges: &[(usize, usize)],
-        out: &mut Analysis,
-    ) {
+    #[allow(clippy::too_many_arguments)]
+    fn try_analyze_ascii_fast(&mut self, text: &str, win_offset: usize, base_dir: BaseDirection, byte_order_ltr: bool, no_wrap_ranges: &[(usize, usize)], has_newline: bool, out: &mut Analysis) {
         let bytes = text.as_bytes();
         self.reserve_ascii_info(out, bytes.len());
         let (mut pp_wb, mut p_wb) = (WB_OTHER, WB_OTHER);
@@ -334,7 +347,7 @@ impl Analyzer {
                 i += 1;
             } else {
                 debug_assert!(b.wrapping_sub(0x20) < 0x5F);
-                let run_end = i + 1 + punct::scan_printable_ascii_prefix(&bytes[i + 1..]);
+                let run_end = if has_newline { i + 1 + punct::scan_printable_ascii_prefix(&bytes[i + 1..]) } else { bytes.len() };
                 let cur_wb = ASCII_WB[usize::from(b)];
                 let mut info = ascii_base_info(b);
                 info.flags |= F_GRAPHEME_START | F_WORD_BOUNDARY;

@@ -756,3 +756,82 @@ fn ascii_pair_wb_break_rows_and_all_128x128_pairs_parity() {
         assert_parity(&mut fast, &mut oracle, text, BaseDirection::Ltr, mode, lb, &[], expect_fast);
     }
 }
+
+#[test]
+fn analyze_with_hint_and_multibyte_tail_match_unhinted() {
+    use crate::layout::shape::prepare::TextScanFlags;
+
+    let mut hinted = Analyzer::new();
+    let mut plain = Analyzer::new();
+    let mut oracle = Analyzer::new();
+    let (mut out_h, mut out_p, mut out_o) =
+        (Analysis::default(), Analysis::default(), Analysis::default());
+    let samples = [
+        "",
+        "hello world 123",
+        "ab-1 12-3 -1  -1 --1 a_b_1 a  b",
+        "a.b a'b a:b 1,234.56 12;34 can't",
+        "hello\nworld\r\nfoo",
+        "Ran 1 command \u{00B7} Read 2 files",
+        "a\u{2014}b\u{2013}c\u{2026}\u{2018}d\u{2019}\u{201C}e\u{201D}\u{00D7}f\u{2022}g",
+        "100\u{202F}ms",
+        "a\u{200B}b",
+        "\u{2066}code\u{2069}",
+        "\u{2066}a\u{2066}b\u{2069}\u{2069}",
+        "\u{2069}unpaired",
+        "\u{2066}a\nb\u{2069}",
+        "a\x01b",
+        "a\x7Fb",
+        "caf\u{00E9}",
+        "\u{05E9}\u{05DC}\u{05D5}\u{05DD} \u{05E2}\u{05D5}\u{05DC}\u{05DD}",
+        "abc \u{05E9}\u{05DC}\u{05D5}\u{05DD} def",
+        "hi \u{1F680}",
+    ];
+    let lbs = [
+        LineBreakConfig::default(),
+        LineBreakConfig { strictness: LineBreakStrictness::Strict, word_break: WordBreakMode::Normal, is_cj: false },
+        LineBreakConfig { strictness: LineBreakStrictness::Loose, word_break: WordBreakMode::Normal, is_cj: false },
+        LineBreakConfig { strictness: LineBreakStrictness::Anywhere, word_break: WordBreakMode::Normal, is_cj: false },
+        LineBreakConfig { strictness: LineBreakStrictness::Normal, word_break: WordBreakMode::BreakAll, is_cj: false },
+    ];
+    for text in samples {
+        let hint = TextScanFlags::scan(text).analysis_hint();
+        for dir in [BaseDirection::Ltr, BaseDirection::Auto, BaseDirection::Rtl] {
+            for byte_order_ltr in [false, true] {
+                for no_wrap in [false, true] {
+                    let mode = AnalysisMode { byte_order_ltr, no_wrap };
+                    for lb in lbs {
+                        hinted.analyze_with_hint(text, dir, mode, lb, &[], Some(hint), &mut out_h);
+                        plain.analyze(text, dir, mode, lb, &[], &mut out_p);
+                        assert_eq!(out_h.is_plain_ascii, out_p.is_plain_ascii, "text={text:?}");
+                        assert_eq!(out_h.is_plain_ascii_or_ui_punct, out_p.is_plain_ascii_or_ui_punct, "text={text:?}");
+                        assert_eq!(out_h.analyzed_text_len(), out_p.analyzed_text_len(), "text={text:?}");
+                        assert_eq!(out_h.l1_count, out_p.l1_count, "text={text:?}");
+                        assert_eq!(out_h.isolate_count, out_p.isolate_count, "text={text:?}");
+                        assert_eq!(info_tuples(&out_h.info), info_tuples(&out_p.info), "text={text:?}");
+                        assert_eq!(out_h.levels, out_p.levels, "text={text:?}");
+                        assert_eq!(out_h.paragraph_level, out_p.paragraph_level, "text={text:?}");
+                        assert_eq!(out_h.para_levels, out_p.para_levels, "text={text:?}");
+                        assert_eq!(out_h.para_byte_levels, out_p.para_byte_levels, "text={text:?}");
+                    }
+                }
+            }
+        }
+        if !text.is_empty() && text.is_ascii() {
+            let lb = LineBreakConfig::default();
+            hinted.analyze_with_hint(text, BaseDirection::Ltr, AnalysisMode::default(), lb, &[], Some(hint), &mut out_h);
+            out_o.clear();
+            oracle.analyze_full_with(text, 0, BaseDirection::Ltr, false, lb, &[], &mut out_o, &mut |_, _, _| false);
+            assert_eq!(info_tuples(&out_h.info), info_tuples(&out_o.info), "full oracle text={text:?}");
+        }
+    }
+    for orig in ["a\tb\tc", "a\t\u{2066}b\u{2069}", "a\t\x01b", "\t\n"] {
+        let hint = TextScanFlags { first_tab: None, ..TextScanFlags::scan(orig) }.analysis_hint();
+        let replaced = orig.replace('\t', " ");
+        let (mode, lb) = (AnalysisMode::default(), LineBreakConfig::default());
+        hinted.analyze_with_hint(&replaced, BaseDirection::Ltr, mode, lb, &[], Some(hint), &mut out_h);
+        plain.analyze(&replaced, BaseDirection::Ltr, mode, lb, &[], &mut out_p);
+        assert_eq!(info_tuples(&out_h.info), info_tuples(&out_p.info), "orig={orig:?}");
+        assert_eq!(out_h.is_plain_ascii, out_p.is_plain_ascii, "orig={orig:?}");
+    }
+}

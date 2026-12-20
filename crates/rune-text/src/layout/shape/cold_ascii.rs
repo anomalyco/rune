@@ -562,15 +562,31 @@ impl TextSystem {
         let shaped = crate::fonts::web_fallback::with_platform_family_scope(
             text, sans, &[], mono_style, &[], no_families,
             || {
-                self.engine_scratch.shape_paragraph_with_recycled(
+                let mode = AnalysisMode {
+                    byte_order_ltr: byte_order,
+                    no_wrap: no_wrap_analysis,
+                };
+                let hint = crate::engine::analyze::AnalysisScanHint {
+                    is_plain_ascii: ui_punct_mask == 0,
+                    is_plain_ascii_or_ext_punct: true,
+                    has_newline,
+                    ext_punct_mask: ui_punct_mask,
+                };
+                let es = &mut *self.engine_scratch;
+                es.analyzer.analyze_with_hint(
+                    text,
+                    base,
+                    mode,
+                    LINE_BREAK_CONFIG,
+                    &[],
+                    Some(hint),
+                    &mut es.analysis,
+                );
+                es.shape_analyzed_paragraph_with_recycled(
                     text,
                     &default_span,
                     &[],
                     &[],
-                    &[],
-                    base,
-                    AnalysisMode { byte_order_ltr: byte_order, no_wrap: no_wrap_analysis },
-                    LINE_BREAK_CONFIG,
                     true,
                     &self.font_state.fonts,
                     recycled_shaped,
