@@ -39,8 +39,9 @@ use super::{
     round_f32_to_i32, slot_to_byte,
 };
 
-/// Prefix of [`PUNCT_CHARS`] admitted by the analyzer and plain-ASCII layout fast paths (`0..10`).
-/// Slots `10..PUNCT_COUNT` carry special bidi/line-break semantics and stay shaper-only.
+/// Prefix of [`PUNCT_CHARS`] admitted by the plain-ASCII layout fast path (`0..10`). Slots
+/// `10..PUNCT_COUNT` are also handled by the shaper and `Analyzer`'s extended fast path while
+/// `Analysis::is_plain_ascii_or_ui_punct` and `TextScanFlags::is_ascii_or_ui_punct` stay `0..10`.
 pub(crate) const UI_PUNCT_COUNT: usize = 10;
 /// Total number of scalars eligible for the extended ASCII shaping fast path (`0x10..=0x1D`).
 pub(super) const PUNCT_COUNT: usize = 14;
@@ -193,10 +194,10 @@ pub(crate) fn scan_plain_ascii_or_ui_punct(bytes: &[u8]) -> Option<u128> {
     scan_ascii_punct_with(bytes, decode_ui_punct_at)
 }
 
-/// Scans `bytes` in one pass for plain ASCII plus all shaper-admitted scalars (`0..PUNCT_COUNT`),
+/// Scans `bytes` in one pass for plain ASCII plus all admitted scalars (`0..PUNCT_COUNT`),
 /// returning virtual bits `0x10..=0x1D` or `None`.
 #[inline]
-pub(super) fn scan_plain_ascii_or_punct(bytes: &[u8]) -> Option<u128> {
+pub(crate) fn scan_plain_ascii_or_punct(bytes: &[u8]) -> Option<u128> {
     scan_ascii_punct_with(bytes, decode_punct_at)
 }
 
