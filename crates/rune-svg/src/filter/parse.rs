@@ -13,7 +13,7 @@ use crate::compile::shapes::parse_number_list;
 use crate::compile::{
     ColorInterp, ColorMatrixOp, CompositeOp, FilterInput, FilterPlan, FilterPrim, FilterPrimKind,
 };
-use crate::css::Stylesheet;
+use crate::css::{PropId, ResolvedProps, Stylesheet};
 use crate::css::color::{parse_color, parse_url_ref};
 use crate::limits::{CompileBudget, SvgError, SvgOptions};
 use crate::xml::{Length, NodeId, NsKind, XmlDoc};
@@ -206,6 +206,7 @@ fn parse_filter_element(
     let mut prim_entries = 0usize;
     let mut pending_images = Vec::new();
     let mut ancestors = ancestor_chain(doc, prim_parent);
+    let mut props = ResolvedProps::new();
     for child in doc.children(prim_parent) {
         budget.charge_nodes(1)?;
         let Some((NsKind::Svg, tag)) = doc.element_tag(child) else {
@@ -217,12 +218,12 @@ fn parse_filter_element(
         charge_filter_entry(&mut prim_entries)?;
         budget.charge_resource_ref(1)?;
         ancestors.push(child);
-        let props = sheet.resolve_props(doc, &ancestors, budget)?;
+        sheet.resolve_props_into(doc, &ancestors, budget, &mut props)?;
         ancestors.pop();
 
         let interp = props
-            .get("color-interpolation-filters")
-            .map_or(default_interp, |v| parse_color_interp(v));
+            .get(PropId::ColorInterpolationFilters)
+            .map_or(default_interp, parse_color_interp);
         let result = doc
             .attr(child, "result")
             .map(str::trim)
@@ -254,11 +255,11 @@ fn parse_filter_element(
                 let sx = finite_or(nums.first().copied().unwrap_or(2.0), 2.0).max(0.0);
                 let sy = finite_or(nums.get(1).copied().unwrap_or(sx), sx).max(0.0);
                 let mut col = props
-                    .get("flood-color")
+                    .get(PropId::FloodColor)
                     .and_then(|v| parse_color(v, current_color))
                     .unwrap_or([0, 0, 0, 255]);
                 let op = props
-                    .get("flood-opacity")
+                    .get(PropId::FloodOpacity)
                     .map_or(1.0, |v| parse_opacity(v, 1.0));
                 col[3] = ((f32::from(col[3]) * op).round().clamp(0.0, 255.0)) as u8;
                 FilterPrimKind::DropShadow {
@@ -277,11 +278,11 @@ fn parse_filter_element(
             }
             "feFlood" => {
                 let mut col = props
-                    .get("flood-color")
+                    .get(PropId::FloodColor)
                     .and_then(|v| parse_color(v, current_color))
                     .unwrap_or([0, 0, 0, 255]);
                 let op = props
-                    .get("flood-opacity")
+                    .get(PropId::FloodOpacity)
                     .map_or(1.0, |v| parse_opacity(v, 1.0));
                 col[3] = ((f32::from(col[3]) * op).round().clamp(0.0, 255.0)) as u8;
                 FilterPrimKind::Flood { color: col }

@@ -25,7 +25,7 @@ use crate::compile::shapes::{
 use crate::compile::style::InheritedStyle;
 use crate::compile::walk::PendingLayer;
 use crate::compile::{DrawCmd, PatternPlan};
-use crate::css::Stylesheet;
+use crate::css::{PropId, ResolvedProps, Stylesheet};
 use crate::geom::{Fill, Format, Origin, Point, Transform};
 use crate::path_stroke::{PathBuf, PathBuilder};
 use crate::xml::{Length, XmlDoc};
@@ -812,8 +812,8 @@ fn viewport_diag_gradient_f64_transform_and_shape_guards() {
     assert!(viewport_diag([f32::MAX, f32::MAX]).is_finite());
     assert!(!viewport_diag([f32::INFINITY, 1.0]).is_finite() && !viewport_diag([f32::NAN, 1.0]).is_finite());
     assert!(build_circle(Some("0"), Some("0"), Some("10%"), [1e30, 1e30], 12.0).is_some());
-    let mut props: rune_core::HashMap<Box<str>, Box<str>> = rune_core::HashMap::default();
-    props.insert("stroke-width".into(), "10%".into());
+    let mut props = ResolvedProps::new();
+    props.set_borrowed(PropId::StrokeWidth, "10%");
     let mut style = InheritedStyle::root([0, 0, 0, 255]);
     assert!(!style.apply_props(&props, None, [1e30, 1e30]).display_none);
     assert!(style.stroke_width.is_finite() && (style.stroke_width - 1e29).abs() / 1e29 < 1e-5);

@@ -4,7 +4,7 @@
 
 use crate::geom::Transform;
 
-use crate::css::Stylesheet;
+use crate::css::{CssScratch, Stylesheet};
 use crate::filter::parse::{PendingFeImage, parse_filter_attr};
 use crate::limits::{CompileBudget, SvgError, SvgOptions};
 use crate::xml::{NodeId, XmlDoc};
@@ -167,6 +167,7 @@ pub(crate) fn compile_tree(
         tasks: Vec::with_capacity(64),
         ancestors: vec![root_node],
         use_cycle: Vec::new(),
+        css_scratch: CssScratch::default(),
     };
 
     // Resolve style on root `<svg>` itself (including opacity, clip-path, mask, filter!).
@@ -174,10 +175,14 @@ pub(crate) fn compile_tree(
     if engine.docs[0].doc.xml_attr(root_node, "space") == Some("preserve") {
         root_style.xml_space_preserve = true;
     }
-    let root_props = engine.docs[0]
-        .sheet
-        .resolve_props(&engine.docs[0].doc, &engine.ancestors, budget)?;
+    let root_props = engine.docs[0].sheet.resolve_props_with(
+        &engine.docs[0].doc,
+        &engine.ancestors,
+        budget,
+        std::mem::take(&mut engine.css_scratch),
+    )?;
     let root_local = root_style.apply_props(&root_props, None, initial_vp);
+    engine.css_scratch = root_props.into_scratch();
     if root_local.display_none {
         return Ok(Vec::new());
     }
@@ -221,8 +226,9 @@ pub(crate) fn compile_tree(
         });
     }
 
-    let children: Vec<NodeId> = engine.docs[0].doc.children(root_node).collect();
-    for cid in children.into_iter().rev() {
+    let mut child = engine.docs[0].doc.node(root_node).last_child;
+    while let Some(cid) = child {
+        child = engine.docs[0].doc.node(cid).prev_sibling;
         engine.tasks.push(WalkTask::Enter {
             doc_idx: 0,
             node: cid,
@@ -248,6 +254,7 @@ pub(super) struct CompileEngine {
     pub(super) tasks: Vec<WalkTask>,
     pub(super) ancestors: Vec<NodeId>,
     pub(super) use_cycle: Vec<NodeId>,
+    pub(super) css_scratch: CssScratch,
 }
 
 impl CompileEngine {
@@ -306,10 +313,10 @@ impl CompileEngine {
                         });
                         self.tasks.push(WalkTask::PushCmd(DrawCmd::PopLayer));
                     }
-                    let children: Vec<NodeId> =
-                        self.docs[doc_idx].doc.children(marker_node).collect();
                     let mstyle = InheritedStyle::root(color);
-                    for cid in children.into_iter().rev() {
+                    let mut child = self.docs[doc_idx].doc.node(marker_node).last_child;
+                    while let Some(cid) = child {
+                        child = self.docs[doc_idx].doc.node(cid).prev_sibling;
                         self.tasks.push(WalkTask::Enter {
                             doc_idx,
                             node: cid,
@@ -667,9 +674,10 @@ impl CompileEngine {
             parent_mask_id: prep.parent_mask_id,
             mask_chain_depth,
         });
-        let children: Vec<NodeId> = self.docs[doc_idx].doc.children(prep.mask_node).collect();
         let mstyle = InheritedStyle::root(current_color);
-        for cid in children.into_iter().rev() {
+        let mut child = self.docs[doc_idx].doc.node(prep.mask_node).last_child;
+        while let Some(cid) = child {
+            child = self.docs[doc_idx].doc.node(cid).prev_sibling;
             self.tasks.push(WalkTask::Enter {
                 doc_idx,
                 node: cid,
@@ -700,16 +708,20 @@ impl CompileEngine {
         if self.docs[doc_idx].doc.xml_attr(root_node, "space") == Some("preserve") {
             style.xml_space_preserve = true;
         }
-        let props =
-            self.docs[doc_idx]
-                .sheet
-                .resolve_props(&self.docs[doc_idx].doc, &self.ancestors, budget)?;
+        let props = self.docs[doc_idx].sheet.resolve_props_with(
+            &self.docs[doc_idx].doc,
+            &self.ancestors,
+            budget,
+            std::mem::take(&mut self.css_scratch),
+        )?;
         let local = style.apply_props(&props, None, vp);
+        self.css_scratch = props.into_scratch();
         if local.display_none {
             return Ok(());
         }
-        let children: Vec<NodeId> = self.docs[doc_idx].doc.children(root_node).collect();
-        for cid in children.into_iter().rev() {
+        let mut child = self.docs[doc_idx].doc.node(root_node).last_child;
+        while let Some(cid) = child {
+            child = self.docs[doc_idx].doc.node(cid).prev_sibling;
             self.tasks.push(WalkTask::Enter {
                 doc_idx,
                 node: cid,
