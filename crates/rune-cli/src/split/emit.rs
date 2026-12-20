@@ -405,16 +405,17 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
         }
         for (&(split_f, slot), &out_ty) in plan.trampolines.iter().zip(&trampoline_types) {
             let func_ty = &maps.types[out_ty as usize];
-            let body_buf = emit_trampoline_body(func_ty.params().len() as u32, slot, out_ty);
-            write_uleb128_u32(body_buf.len() as u32, &mut sec);
+            emit_trampoline_body(func_ty.params().len() as u32, slot, out_ty, &mut scratch.final_body);
+            write_uleb128_u32(scratch.final_body.len() as u32, &mut sec);
             func_code_offsets.insert(split_f, checked_dense_value(sec.len(), "trampoline code offset")?);
-            sec.extend_from_slice(&body_buf);
+            sec.extend_from_slice(&scratch.final_body);
         }
         for (wrapper, &out_ty) in plan.export_wrappers.iter().zip(&wrapper_types) {
             let target = lookup_index(&maps.func_map, wrapper.target_input_func, "wrapper target", &plan.name)?;
-            let body_buf = emit_forwarding_wrapper_body(maps.types[out_ty as usize].params().len() as u32, target);
-            write_uleb128_u32(body_buf.len() as u32, &mut sec);
-            sec.extend_from_slice(&body_buf);
+            let params = maps.types[out_ty as usize].params().len() as u32;
+            emit_forwarding_wrapper_body(params, target, &mut scratch.final_body);
+            write_uleb128_u32(scratch.final_body.len() as u32, &mut sec);
+            sec.extend_from_slice(&scratch.final_body);
         }
         apply_deferred_func_offsets(&mut sec, &deferred_code_patches, &func_code_offsets, &plan.name)?;
         write_section(10, &sec, &mut out);
@@ -506,31 +507,31 @@ pub fn read_build_id(bytes: &[u8]) -> Result<Option<String>, CliError> {
     Ok(None)
 }
 
-fn emit_forwarding_wrapper_body(param_count: u32, target_func_idx: u32) -> Vec<u8> {
-    let mut buf = vec![0x00];
+fn emit_forwarding_wrapper_body(param_count: u32, target_func_idx: u32, buf: &mut Vec<u8>) {
+    buf.clear();
+    buf.push(0x00);
     for p in 0..param_count {
         buf.push(0x20);
-        write_uleb128_u32(p, &mut buf);
+        write_uleb128_u32(p, buf);
     }
     buf.push(0x10);
-    write_uleb128_u32(target_func_idx, &mut buf);
+    write_uleb128_u32(target_func_idx, buf);
     buf.push(0x0B);
-    buf
 }
 
-fn emit_trampoline_body(param_count: u32, table_slot: u32, type_idx: u32) -> Vec<u8> {
-    let mut buf = vec![0x00];
+fn emit_trampoline_body(param_count: u32, table_slot: u32, type_idx: u32, buf: &mut Vec<u8>) {
+    buf.clear();
+    buf.push(0x00);
     for p in 0..param_count {
         buf.push(0x20);
-        write_uleb128_u32(p, &mut buf);
+        write_uleb128_u32(p, buf);
     }
     buf.push(0x41);
-    write_sleb128_i64(table_slot as i64, &mut buf);
+    write_sleb128_i64(table_slot as i64, buf);
     buf.push(0x11);
-    write_uleb128_u32(type_idx, &mut buf);
-    write_uleb128_u32(0, &mut buf);
+    write_uleb128_u32(type_idx, buf);
+    write_uleb128_u32(0, buf);
     buf.push(0x0B);
-    buf
 }
 
 fn rewrite_body_ops(
