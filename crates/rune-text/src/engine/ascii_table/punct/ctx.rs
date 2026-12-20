@@ -16,7 +16,8 @@ use super::super::context::{
 };
 use super::super::{ALL_AUDITED_MASK, ASCII_END, ASCII_START, AsciiShapeTable, has_byte};
 use super::{
-    PRINTABLE_AND_PUNCT_MASK, PUNCT_COUNT, UiPunctTable, decode_punct_at, punct_tok, tok_to_punct,
+    PRINTABLE_AND_PUNCT_MASK, PUNCT_COUNT, PUNCT_VIRTUAL_MASK, UiPunctTable, decode_punct_at,
+    punct_tok, tok_to_punct,
 };
 
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
@@ -390,6 +391,34 @@ fn check_punct_run(
     if !has_ascii_pair && !has_punct_pair && ascii_ctx.is_none() && punct_ctx.is_none() {
         return true;
     }
+    let pure_ascii_run = (used_mask & PUNCT_VIRTUAL_MASK) == 0;
+    if pure_ascii_run {
+        debug_assert!(run_bytes.is_ascii());
+        if pre.is_empty() && post.is_empty() {
+            return !window_matches(
+                table,
+                punct,
+                run_bytes,
+                0..run_bytes.len(),
+                0..run_bytes.len(),
+                has_ascii_pair,
+                has_punct_pair,
+                ascii_ctx,
+                punct_ctx,
+            );
+        }
+        if !has_punct_pair && ascii_ctx.is_none() && punct_ctx.is_none() {
+            if let (Some(&first), Some(&last)) = (run_bytes.first(), run_bytes.last()) {
+                if pre.last().is_some_and(|&p| pair_falls_back_ascii(table, p, first))
+                    || run_bytes.windows(2).any(|w| pair_falls_back_ascii(table, w[0], w[1]))
+                    || post.first().is_some_and(|&q| pair_falls_back_ascii(table, last, q))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
     let total_cap = pre.len() + run_bytes.len() + post.len();
     let mut stack = [0_u8; STACK_WIN_CAP];
     let mut heap;
@@ -400,9 +429,16 @@ fn check_punct_run(
         &mut heap[..]
     };
     dst[..pre.len()].copy_from_slice(pre);
-    let Some(run_len) = tokenize_into(run_bytes, &mut dst[pre.len()..pre.len() + run_bytes.len()])
-    else {
-        return false;
+    let run_len = if pure_ascii_run {
+        dst[pre.len()..pre.len() + run_bytes.len()].copy_from_slice(run_bytes);
+        run_bytes.len()
+    } else {
+        let Some(run_len) =
+            tokenize_into(run_bytes, &mut dst[pre.len()..pre.len() + run_bytes.len()])
+        else {
+            return false;
+        };
+        run_len
     };
     let local_end = pre.len() + run_len;
     dst[local_end..local_end + post.len()].copy_from_slice(post);

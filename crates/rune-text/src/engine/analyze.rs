@@ -206,29 +206,30 @@ impl Analyzer {
         }
         const EXT_PUNCT_VIRTUAL_MASK: u128 =
             PUNCT_VIRTUAL_MASK & !(((1_u128 << UI_PUNCT_COUNT) - 1) << punct_tok(0));
-        let (is_plain_ascii, is_ascii_or_ui_punct, punct_mask) = if text.is_ascii() {
-            let plain = text.as_bytes().iter().all(|&b| matches!(b, 0x20..=0x7E | b'\r' | b'\n'));
-            (plain, plain, None)
+        let bytes = text.as_bytes();
+        let can_fast_wrap = !mode.no_wrap
+            && line_break.strictness != LineBreakStrictness::Anywhere
+            && line_break.word_break == WordBreakMode::Normal;
+        if is_plain_ascii_bytes(bytes) {
+            out.is_plain_ascii = true;
+            out.is_plain_ascii_or_ui_punct = true;
+            if mode.no_wrap {
+                self.analyze_no_wrap(text, base_direction, mode.byte_order_ltr, None, out);
+            } else if can_fast_wrap {
+                self.try_analyze_ascii_fast(text, 0, base_direction, mode.byte_order_ltr, no_wrap_ranges, out);
+            } else {
+                self.analyze_full(text, 0, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, out);
+            }
+        } else if can_fast_wrap {
+            if !self.try_analyze_ascii_punct_fast(text, 0, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, out) {
+                self.analyze_full(text, 0, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, out);
+            }
         } else {
-            let mask = scan_plain_ascii_or_punct(text.as_bytes());
-            (false, mask.is_some_and(|m| (m & EXT_PUNCT_VIRTUAL_MASK) == 0), mask)
-        };
-        out.is_plain_ascii = is_plain_ascii;
-        out.is_plain_ascii_or_ui_punct = is_ascii_or_ui_punct;
-
-        if mode.no_wrap {
-            self.analyze_no_wrap(text, base_direction, mode.byte_order_ltr, punct_mask, out);
-        } else {
-            let handled = line_break.strictness != LineBreakStrictness::Anywhere
-                && line_break.word_break == WordBreakMode::Normal
-                && if is_plain_ascii {
-                    self.try_analyze_ascii_fast(text, 0, base_direction, mode.byte_order_ltr, no_wrap_ranges, out)
-                } else if let Some(mask) = punct_mask {
-                    self.try_analyze_ascii_punct_fast(text, 0, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, mask, out)
-                } else {
-                    false
-                };
-            if !handled {
+            let mask = if text.is_ascii() { None } else { scan_plain_ascii_or_punct(bytes) };
+            out.is_plain_ascii_or_ui_punct = mask.is_some_and(|m| (m & EXT_PUNCT_VIRTUAL_MASK) == 0);
+            if mode.no_wrap {
+                self.analyze_no_wrap(text, base_direction, mode.byte_order_ltr, mask, out);
+            } else {
                 self.analyze_full(text, 0, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, out);
             }
         }
@@ -264,31 +265,16 @@ impl Analyzer {
             out.analyzed_text_len = None;
             return;
         }
-        let win_is_plain_ascii =
-            win_text.as_bytes().iter().all(|&b| matches!(b, 0x20..=0x7E | b'\r' | b'\n'));
+        let win_is_plain_ascii = is_plain_ascii_bytes(win_text.as_bytes());
         if mode.no_wrap {
             self.analyze_no_wrap(win_text, base_direction, mode.byte_order_ltr, None, out);
-        } else if !(win_is_plain_ascii
+        } else if win_is_plain_ascii
             && line_break.strictness != LineBreakStrictness::Anywhere
             && line_break.word_break == WordBreakMode::Normal
-            && self.try_analyze_ascii_fast(
-                win_text,
-                win_offset,
-                base_direction,
-                mode.byte_order_ltr,
-                no_wrap_ranges,
-                out,
-            ))
         {
-            self.analyze_full(
-                win_text,
-                win_offset,
-                base_direction,
-                mode.byte_order_ltr,
-                line_break,
-                no_wrap_ranges,
-                out,
-            );
+            self.try_analyze_ascii_fast(win_text, win_offset, base_direction, mode.byte_order_ltr, no_wrap_ranges, out);
+        } else {
+            self.analyze_full(win_text, win_offset, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, out);
         }
         out.is_plain_ascii = whole_text_is_plain_ascii;
         out.is_plain_ascii_or_ui_punct = whole_text_is_plain_ascii;
@@ -328,15 +314,17 @@ impl Analyzer {
         byte_order_ltr: bool,
         no_wrap_ranges: &[(usize, usize)],
         out: &mut Analysis,
-    ) -> bool {
+    ) {
         let bytes = text.as_bytes();
         self.reserve_ascii_info(out, bytes.len());
-        let (mut pp_ch, mut p_ch) = (None, None);
+        let (mut pp_alnum, mut p_b) = (false, 0_u8);
         let (mut pp_wb, mut p_wb) = (WB_OTHER, WB_OTHER);
         let (mut prev_cr, mut prev_mand) = (false, false);
-
-        for (i, &b) in bytes.iter().enumerate() {
-            let ch = char::from(b);
+        out.info.extend(bytes.iter().enumerate().map(|(i, &b)| {
+            if p_b.is_ascii_alphabetic() && b.is_ascii_alphabetic() {
+                (pp_alnum, p_b, pp_wb, p_wb) = (true, b, WB_ALETTER, WB_ALETTER);
+                return LATIN_ASCII_INFO;
+            }
             let cur_wb = ASCII_WB[usize::from(b)];
             let cur_mand = b == b'\n' || b == b'\r';
             let is_g = !(prev_cr && b == b'\n');
@@ -344,34 +332,19 @@ impl Analyzer {
                 let next_wb = bytes.get(i + 1).map_or(WB_OTHER, |&nb| ASCII_WB[usize::from(nb)]);
                 ascii_is_word_boundary(pp_wb, p_wb, cur_wb, next_wb)
             };
-            let is_sw = if cur_mand || prev_mand {
-                false
-            } else if let Some(prev) = p_ch {
-                match chromium_break_override(pp_ch, prev, ch) {
-                    Some(v) => v,
-                    None if b == b' ' => false,
-                    None => { out.clear(); return false; }
-                }
-            } else {
-                false
-            };
+            let is_sw = !cur_mand && !prev_mand && p_b != 0 && punct::chromium_break_override_ascii(pp_alnum, p_b, b);
             let mut info = ascii_base_info(b);
             if is_g { info.flags |= F_GRAPHEME_START; }
             if is_w { info.flags |= F_WORD_BOUNDARY; }
             if is_sw { info.flags |= F_SOFT_WRAP; }
-            out.info.push(info);
-            pp_ch = p_ch;
-            p_ch = Some(ch);
-            pp_wb = p_wb;
-            p_wb = cur_wb;
-            prev_cr = b == b'\r';
-            prev_mand = cur_mand;
-        }
+            (pp_alnum, p_b, pp_wb, p_wb) = (p_b.is_ascii_alphanumeric(), b, p_wb, cur_wb);
+            (prev_cr, prev_mand) = (b == b'\r', cur_mand);
+            info
+        }));
         self.apply_no_wrap_ranges(text, win_offset, true, no_wrap_ranges, &mut out.info);
         if !byte_order_ltr && base_dir == BaseDirection::Rtl {
             self.resolve_bidi(text, base_dir, byte_order_ltr, false, out);
         }
-        true
     }
 
     fn analyze_full(
@@ -711,7 +684,29 @@ fn push_unicode_info(out: &mut Vec<CharInfo>, ch: char, is_g: bool, is_w: bool, 
 }
 
 #[inline]
-const fn ascii_base_info(b: u8) -> CharInfo {
+fn is_plain_ascii_bytes(bytes: &[u8]) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let w = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        if ((w | w.wrapping_add(LO) | w.wrapping_sub(LO * 0x20)) & HI) != 0
+            && !c.iter().all(|&b| matches!(b, 0x20..=0x7E | b'\r' | b'\n'))
+        {
+            return false;
+        }
+    }
+    chunks.remainder().iter().all(|&b| matches!(b, 0x20..=0x7E | b'\r' | b'\n'))
+}
+
+const LATIN_ASCII_INFO: CharInfo = CharInfo {
+    script: UnicodeScript::Latin,
+    whitespace: Whitespace::None,
+    emoji_cat: EmojiSegmentationCategory::Other,
+    flags: F_CONTRIBUTES | F_GRAPHEME_START,
+};
+
+const fn compute_ascii_base_info(b: u8) -> CharInfo {
     let is_ctrl = b < 0x20 || b == 0x7F;
     let script = if b.is_ascii_alphabetic() { UnicodeScript::Latin } else { UnicodeScript::Common };
     let emoji_cat = match b {
@@ -726,6 +721,16 @@ const fn ascii_base_info(b: u8) -> CharInfo {
     }
     CharInfo { script, whitespace: Whitespace::from_char(b as char), emoji_cat, flags }
 }
+
+static ASCII_BASE_INFO: [CharInfo; 128] = {
+    let mut t = [compute_ascii_base_info(0); 128];
+    let mut b = 1_u8;
+    while b < 128 { t[b as usize] = compute_ascii_base_info(b); b += 1; }
+    t
+};
+
+#[inline]
+fn ascii_base_info(b: u8) -> CharInfo { ASCII_BASE_INFO[usize::from(b & 0x7F)] }
 
 const WB_OTHER: u8 = 0;
 const WB_CR: u8 = 1;

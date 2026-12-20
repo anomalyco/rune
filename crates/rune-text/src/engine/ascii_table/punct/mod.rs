@@ -144,20 +144,35 @@ pub(crate) const fn decode_ui_punct_at(bytes: &[u8], i: usize) -> Option<(usize,
 /// starting at `bytes[i]`, returning `(slot, utf8_len)`.
 #[inline]
 pub(crate) const fn decode_punct_at(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
-    if let Some(hit) = decode_ui_punct_at(bytes, i) {
-        return Some(hit);
-    }
     let len = bytes.len();
-    if i < len && i + 2 < len && bytes[i] == 0xE2 {
-        match (bytes[i + 1], bytes[i + 2]) {
-            (0x80, 0x8B) => Some((11, 3)),
-            (0x80, 0xAF) => Some((10, 3)),
-            (0x81, 0xA6) => Some((12, 3)),
-            (0x81, 0xA9) => Some((13, 3)),
+    if i >= len {
+        return None;
+    }
+    match bytes[i] {
+        0xE2 if i + 2 < len => match bytes[i + 1] {
+            0x80 => match bytes[i + 2] {
+                0xAF => Some((10, 3)),
+                0x8B => Some((11, 3)),
+                0x93 => Some((3, 3)),
+                0x94 => Some((4, 3)),
+                0x98 => Some((6, 3)),
+                0x99 => Some((7, 3)),
+                0x9C => Some((8, 3)),
+                0x9D => Some((9, 3)),
+                0xA2 => Some((1, 3)),
+                0xA6 => Some((5, 3)),
+                _ => None,
+            },
+            0x81 => match bytes[i + 2] {
+                0xA6 => Some((12, 3)),
+                0xA9 => Some((13, 3)),
+                _ => None,
+            },
             _ => None,
-        }
-    } else {
-        None
+        },
+        0xC2 if i + 1 < len && bytes[i + 1] == 0xB7 => Some((0, 2)),
+        0xC3 if i + 1 < len && bytes[i + 1] == 0x97 => Some((2, 2)),
+        _ => None,
     }
 }
 
@@ -190,6 +205,7 @@ fn scan_ascii_punct_with(
 /// Scans `bytes` in one pass for plain ASCII (`0x20..=0x7E`, `\r`, `\n`) plus analyzer-safe UI
 /// punctuation (`0..UI_PUNCT_COUNT`), returning virtual bits `0x10..=0x19` or `None`.
 #[inline]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn scan_plain_ascii_or_ui_punct(bytes: &[u8]) -> Option<u128> {
     scan_ascii_punct_with(bytes, decode_ui_punct_at)
 }
