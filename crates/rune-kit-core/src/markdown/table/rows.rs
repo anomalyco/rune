@@ -93,7 +93,23 @@ impl Rows<'_> {
         )
     }
 
-    pub(super) fn body(self, renderer: &Renderer<'_>, geom: &Geometry, i: usize, outline_clipped: bool, ctx: &BodyRowCtx<'_>) -> El {
+    pub(super) fn body(self, renderer: &Renderer<'_>, geom: &Geometry, i: usize, outline_clipped: bool) -> El {
+        let Self { t, pre, row_maps, .. } = self;
+        renderer.body_row_el(
+            i,
+            t.rows.len(),
+            t.open,
+            &t.align,
+            &t.rows[i],
+            row_maps.get(i).map_or(&[][..], Vec::as_slice),
+            pre.and_then(|p| p.rows.get(i)),
+            geom,
+            false,
+            outline_clipped,
+        )
+    }
+
+    pub(super) fn body_with(self, renderer: &Renderer<'_>, geom: &Geometry, i: usize, outline_clipped: bool, ctx: &BodyRowCtx<'_>) -> El {
         let Self { t, pre, row_maps, .. } = self;
         renderer.body_row_el_with(
             i,

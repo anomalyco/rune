@@ -482,7 +482,7 @@ impl Renderer<'_> {
                 } else {
                     rows.reserve_children_pooled(visible_rows + usize::from(omitted_rows > 0));
                     for i in 0..visible_rows {
-                        rows = rows.child(data.body(self, &geom, i, false, &body_ctx).row_index(i + 2));
+                        rows = rows.child(data.body_with(self, &geom, i, false, &body_ctx).row_index(i + 2));
                     }
                     if omitted_rows > 0 {
                         rows = rows.child(self.table_truncation_row(omitted_rows, false, 0.0));
@@ -533,7 +533,7 @@ impl Renderer<'_> {
                 for i in 0..visible_rows {
                     frame = frame
                         .child(self.table_rule(Some(i), false))
-                        .child(data.body(self, &geom, i, outline_clipped, &body_ctx).row_index(i + 2));
+                        .child(data.body_with(self, &geom, i, outline_clipped, &body_ctx).row_index(i + 2));
                 }
                 if omitted_rows > 0 {
                     let radius = (s.table_radius - geom.inset).max(0.0);
