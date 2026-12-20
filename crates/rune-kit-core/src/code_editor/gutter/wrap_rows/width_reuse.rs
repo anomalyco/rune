@@ -72,7 +72,7 @@ impl WrapRowsDoc {
 pub(super) struct WrapRowsConfig {
     pub(super) style: TextStyle,
     pub(super) wrap_anywhere: bool,
-    pub(super) font_epoch: u64,
+    pub(super) metrics: crate::MetricsKey,
 }
 
 pub(in crate::code_editor::gutter) struct WrapRowsBucket {
@@ -87,10 +87,10 @@ impl WrapRowsBucket {
         &self,
         style: TextStyle,
         wrap_anywhere: bool,
-        font_epoch: u64,
+        metrics: crate::MetricsKey,
         width_bits: Option<u32>,
     ) -> bool {
-        self.config == WrapRowsConfig { style, wrap_anywhere, font_epoch }
+        self.config == WrapRowsConfig { style, wrap_anywhere, metrics }
             && self.slots.iter().any(|s| s.has_width(width_bits))
     }
 }
@@ -412,13 +412,15 @@ pub(super) fn reuse_width_or_remeasure(
     let Some(WidthReuseResult { mut cached, mut floor, is_full_mru }) = reused else {
         return full_measure_rows(display_text, line_count, config.style, wrap_width, options, line_starts, false);
     };
-    let post_epoch = rune::text::font_epoch();
-    if post_epoch != config.font_epoch {
+    let Some(post_metrics) = crate::metrics_key() else {
+        return cached;
+    };
+    if post_metrics != config.metrics {
         floor = None;
-        if !(is_full_mru && config.font_epoch == 0 && post_epoch == 1) {
+        if !(is_full_mru && config.metrics.0 == 0 && post_metrics.0 == 1 && post_metrics.1 == config.metrics.1) {
             cached =
                 full_measure_rows(display_text, line_count, config.style, wrap_width, options, line_starts, false);
-            if rune::text::font_epoch() != post_epoch {
+            if crate::settled_metrics_key(post_metrics.0) != Some(post_metrics) {
                 return cached;
             }
         }
@@ -429,7 +431,7 @@ pub(super) fn reuse_width_or_remeasure(
         caches,
         config.style,
         config.wrap_anywhere,
-        post_epoch,
+        post_metrics,
         WrapRowsSlot { mru, floor: floor_doc },
         None,
         budget,
@@ -519,14 +521,14 @@ fn resolve_width_reuse(
     Some(WidthReuseResult { cached, floor: None, is_full_mru: true })
 }
 
-/// Inserts or updates `new_slot` in place inside the `(style, wrap_anywhere, font_epoch)` bucket,
+/// Inserts or updates `new_slot` in place inside the `(style, wrap_anywhere, metrics)` bucket,
 /// enforcing `MAX_DOCS_PER_CONFIG` and `budget` while shedding older sibling floors before
 /// evicting any sibling's active `mru` entry.
 pub(super) fn insert_slot_into_bucket(
     caches: &RefCell<GutterCaches>,
     style: TextStyle,
     wrap_anywhere: bool,
-    font_epoch: u64,
+    metrics: crate::MetricsKey,
     mut new_slot: WrapRowsSlot,
     replace_id: Option<DocIdentity>,
     budget: usize,
@@ -538,8 +540,8 @@ pub(super) fn insert_slot_into_bucket(
         new_slot.floor = None;
     }
     let target_id = new_slot.identity();
-    let config = WrapRowsConfig { style, wrap_anywhere, font_epoch };
-    let config_key = hash_of((style, wrap_anywhere, font_epoch));
+    let config = WrapRowsConfig { style, wrap_anywhere, metrics };
+    let config_key = hash_of((style, wrap_anywhere, metrics));
     let mut guard = caches.borrow_mut();
     let mut slots = guard
         .wrap_rows

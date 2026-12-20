@@ -40,6 +40,7 @@ pub(in crate::markdown) struct VerifiedCodeStream {
 }
 
 type AsciiMetrics = Option<([f32; 95], f32, bool)>;
+type OverflowCtx = (u64, u32, crate::MetricsKey);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct OverflowKey {
@@ -47,7 +48,7 @@ struct OverflowKey {
     len: usize,
     font: u64,
     avail: u32,
-    epoch: u64,
+    metrics: crate::MetricsKey,
 }
 
 #[derive(Default)]
@@ -125,7 +126,7 @@ impl StreamPrefixHash {
 
 #[derive(Clone, Copy, Default)]
 struct StreamOverflowSlot {
-    ctx: (u64, u32, u64),
+    ctx: OverflowCtx,
     stream: Option<VerifiedCodeStream>,
     settled_nl_len: usize,
     last_len: usize,
@@ -136,16 +137,16 @@ struct StreamOverflowSlot {
 }
 
 impl StreamOverflowSlot {
-    fn sentinels_match(&self, code: &[u8], ctx: (u64, u32, u64)) -> bool {
+    fn sentinels_match(&self, code: &[u8], ctx: OverflowCtx) -> bool {
         if self.ctx != ctx || code.len() < self.settled_nl_len { return false; }
         let prefix = &code[..self.settled_nl_len];
         let n = self.settled_nl_len.min(OVERFLOW_SENTINEL_LEN);
         prefix[..n] == self.head[..n] && prefix[self.settled_nl_len - n..] == self.tail[..n]
     }
-    fn matches_verified(&self, code: &[u8], ctx: (u64, u32, u64), key: VerifiedCodeStream) -> bool {
+    fn matches_verified(&self, code: &[u8], ctx: OverflowCtx, key: VerifiedCodeStream) -> bool {
         self.stream == Some(key) && code.len() >= self.last_len && self.sentinels_match(code, ctx)
     }
-    fn matches(&self, code: &[u8], ctx: (u64, u32, u64)) -> bool {
+    fn matches(&self, code: &[u8], ctx: OverflowCtx) -> bool {
         self.sentinels_match(code, ctx)
             && StreamPrefixHash::digest(&code[..self.settled_nl_len]) == self.hash.finish()
     }
@@ -167,7 +168,7 @@ struct StreamOverflowMemo { slots: [StreamOverflowSlot; STREAM_OVERFLOW_SLOTS], 
 
 impl StreamOverflowMemo {
     fn clear(&mut self) { self.len = 0; }
-    fn find_and_promote(&mut self, code: &[u8], ctx: (u64, u32, u64), stream: Option<VerifiedCodeStream>) -> Option<StreamOverflowSlot> {
+    fn find_and_promote(&mut self, code: &[u8], ctx: OverflowCtx, stream: Option<VerifiedCodeStream>) -> Option<StreamOverflowSlot> {
         let n = self.len as usize;
         let idx = stream
             .and_then(|key| {
@@ -216,33 +217,27 @@ fn code_caches_slot() -> Rc<RefCell<CodeMetricCaches>> {
     rune::runtime_slot(CodeMetricCaches::default, Some(rest_code_caches))
 }
 
-/// Returns `post` when `font_epoch()` stayed unchanged or completed cold global initialization
-/// (`0 -> 1` in `measure_scope::ensure_fonts` before first shaping); returns `None` otherwise so
-/// caches never store metrics computed across a mid-pass font change.
-#[inline]
-fn settled_font_epoch(pre: u64, post: u64) -> Option<u64> {
-    (post == pre || (pre == 0 && post == 1)).then_some(post)
-}
-
-/// Cached printable-ASCII advances, widest advance, and `fixed_pitch` for `(font, font_epoch)`,
+/// Cached printable-ASCII advances, widest advance, and `fixed_pitch` for `(font, MetricsKey)`,
 /// scoped per runtime and sourced from `TextSystem::ascii_line` (no global mutex on hit).
-fn ascii_metrics_cached(font: TextStyle, epoch: u64) -> AsciiMetrics {
-    let key = hash_of((font, epoch));
+fn ascii_metrics_cached(font: TextStyle, pre_epoch: u64, pre_metrics: Option<crate::MetricsKey>) -> AsciiMetrics {
+    let Some(mk) = pre_metrics else {
+        return rune::text::ascii_metrics(font);
+    };
+    let key = hash_of((font, mk));
     let slot = code_caches_slot();
     let cached = slot.borrow().ascii.get(&key).copied();
     if let Some(m) = cached {
         return m;
     }
     let m = rune::text::ascii_metrics(font);
-    let Some(store_epoch) = settled_font_epoch(epoch, rune::text::font_epoch()) else {
+    if crate::settled_metrics_key(pre_epoch) != Some(mk) {
         return m;
-    };
-    let store_key = if store_epoch == epoch { key } else { hash_of((font, store_epoch)) };
+    }
     let mut guard = slot.borrow_mut();
     if guard.ascii.len() >= 64 {
         guard.ascii.clear();
     }
-    guard.ascii.insert(store_key, m);
+    guard.ascii.insert(key, m);
     m
 }
 
@@ -361,8 +356,14 @@ fn line_overflows(
 
 /// Scans `slice` line by line, returning `(first_overflow_nl_end, overflows)` (`Some(nl_end)` is
 /// the byte offset after the `\n` of the first overflowing complete line).
-fn scan_overflow_slice(slice: &str, font: TextStyle, avail: f32, epoch: u64) -> (Option<usize>, bool) {
-    let ascii = ascii_metrics_cached(font, epoch);
+fn scan_overflow_slice(
+    slice: &str,
+    font: TextStyle,
+    avail: f32,
+    pre_epoch: u64,
+    pre_metrics: Option<crate::MetricsKey>,
+) -> (Option<usize>, bool) {
+    let ascii = ascii_metrics_cached(font, pre_epoch, pre_metrics);
     let mono = matches!(font.family, Family::Mono | Family::SystemMono);
     let non_ascii_ub = ascii.map_or(font.size, |(_, widest, _)| widest.max(font.size)) * 2.5;
     let (bytes, mut off) = (slice.as_bytes(), 0usize);
@@ -399,8 +400,12 @@ pub(in crate::markdown) fn code_overflows_at(
     let border_side = (0.5 * s + 1.0 / 64.0).floor().max(1.0) / s;
     let avail = text_w - inset - 2.0 * pad_x - 2.0 * border_side;
     if avail <= 0.0 { return code.bytes().any(|b| b != b'\n' && b != b'\r'); }
-    let ctx = (hash_of(font), avail.to_bits(), rune::text::font_epoch());
-    let key_for = |d| OverflowKey { digest: d, len: code.len(), font: ctx.0, avail: ctx.1, epoch: ctx.2 };
+    let pre_epoch = rune::text::font_epoch();
+    let Some(mk) = crate::metrics_key() else {
+        return scan_overflow_slice(code, font, avail, pre_epoch, None).1;
+    };
+    let ctx: OverflowCtx = (hash_of(font), avail.to_bits(), mk);
+    let key_for = |d| OverflowKey { digest: d, len: code.len(), font: ctx.0, avail: ctx.1, metrics: ctx.2 };
     let make_key = || key_for(digest.unwrap_or_else(|| {
         let mut h = memo::PairHasher::new();
         code.hash(&mut h);
@@ -423,8 +428,8 @@ pub(in crate::markdown) fn code_overflows_at(
         }
         if !growing && digest.is_none() && let Some(v) = cached_hit(&make_key()) { return v; }
         let delta = &code[slot.settled_nl_len..];
-        let (hit_nl, overflows) = scan_overflow_slice(delta, font, avail, ctx.2);
-        if rune::text::font_epoch() == ctx.2 {
+        let (hit_nl, overflows) = scan_overflow_slice(delta, font, avail, pre_epoch, Some(mk));
+        if crate::settled_metrics_key(pre_epoch) == Some(mk) {
             let rel = hit_nl.unwrap_or_else(|| delta.rfind('\n').map_or(0, |i| i + 1));
             slot.extend_to(bytes, slot.settled_nl_len + rel, hit_nl.is_some());
             let mut g = caches.borrow_mut();
@@ -435,22 +440,18 @@ pub(in crate::markdown) fn code_overflows_at(
     }
     let key = make_key();
     if digest.is_none() && let Some(v) = cached_hit(&key) { return v; }
-    let (hit_nl, overflows) = scan_overflow_slice(code, font, avail, ctx.2);
-    let Some(store_epoch) = settled_font_epoch(ctx.2, rune::text::font_epoch()) else {
+    let (hit_nl, overflows) = scan_overflow_slice(code, font, avail, pre_epoch, Some(mk));
+    if crate::settled_metrics_key(pre_epoch) != Some(mk) {
         return overflows;
-    };
+    }
     let settled_nl = hit_nl.unwrap_or_else(|| code.rfind('\n').map_or(0, |i| i + 1));
     let mut g = caches.borrow_mut();
     if settled_nl > 0 {
-        let mut slot = StreamOverflowSlot {
-            ctx: (ctx.0, ctx.1, store_epoch),
-            stream,
-            ..StreamOverflowSlot::default()
-        };
+        let mut slot = StreamOverflowSlot { ctx, stream, ..StreamOverflowSlot::default() };
         slot.extend_to(bytes, settled_nl, hit_nl.is_some());
         g.stream_overflow.upsert(slot, false);
     }
-    g.overflow.insert(OverflowKey { epoch: store_epoch, ..key }, overflows);
+    g.overflow.insert(key, overflows);
     overflows
 }
 

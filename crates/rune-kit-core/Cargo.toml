@@ -122,7 +122,7 @@ serde = ["rune-headless/serde"]
 frame-profile = ["rune/frame-profile"]
 
 [dev-dependencies]
-rune = { workspace = true, default-features = true }
+rune = { workspace = true, default-features = true, features = ["test-hooks"] }
 rune-theme-opencode = { workspace = true }
 
 [lints]

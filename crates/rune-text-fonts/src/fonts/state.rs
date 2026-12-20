@@ -148,6 +148,8 @@ pub struct FontState {
     pub family_aliases: FamilyAliases,
     /// Installed families looked up by name (`load_installed`), lowercase.
     pub installed: FxHashSet<String>,
+    /// Lowercase named families with an in-flight async `InstalledFamily` worker lookup.
+    pub pending_installed: FxHashSet<String>,
     /// Raw CSS family lists already resolved by `load_installed` (non-emoji mode).
     pub installed_lists: FxHashSet<String>,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -177,6 +179,10 @@ pub struct FontState {
     /// deferred an async fallback lookup. Synchronous fallback registration only invalidates
     /// earlier shaped caches and advances `shaped_epoch` when this is set.
     pub has_unresolved_fallback: bool,
+    /// Whether any lent view/setup `measure::with_text` call observed an unresolved fallback.
+    /// Intentionally kept across `drop_shaped` and `invalidate_for_system_fallback` so the runtime
+    /// still rebuilds `view()` after `follow_async_fallbacks()` drains arrived faces.
+    pub measured_unresolved_fallback: bool,
     /// Cached resolved active `FamilyId` slices for fallback coverage checks.
     pub active_ids: ActiveFamilyIdCache,
     /// Monotonic counter bumped on every font invalidation so `active_ids` drops stale entries.
@@ -224,6 +230,7 @@ impl FontState {
             system_faces: Default::default(),
             family_aliases: Default::default(),
             installed: Default::default(),
+            pending_installed: Default::default(),
             installed_lists: Default::default(),
             #[cfg(any(test, feature = "test-hooks"))]
             installed_list_parses: 0,
@@ -240,6 +247,7 @@ impl FontState {
             on_demand_fallback_epoch: 0,
             system_fonts: None,
             has_unresolved_fallback: false,
+            measured_unresolved_fallback: false,
             active_ids: ActiveFamilyIdCache::default(),
             invalidation_epoch: 0,
             pending_effects: FontEffects::default(),
@@ -298,8 +306,36 @@ impl FontState {
             .merge(FontInvalidation::SystemFallback);
     }
 
+    /// Whether any layout still has an unresolved fallback or an in-flight async named-family
+    /// lookup.
+    #[inline]
+    pub fn has_unresolved_or_pending_fallback(&self) -> bool {
+        self.has_unresolved_fallback || !self.pending_installed.is_empty()
+    }
+
+    /// Removes `name` (lowercased) from [`Self::pending_installed`] once its async
+    /// `InstalledFamily` lookup finishes (with faces, empty, or aborted).
+    pub fn clear_pending_installed(&mut self, name: &str) {
+        if !self.pending_installed.is_empty() {
+            super::aliases::with_lowercase(name, |lower| {
+                self.pending_installed.remove(lower);
+            });
+        }
+    }
+
+    /// Holds newly enqueued async fallback jobs in flight without spawning the background worker
+    /// so tests can inject staggered or empty results deterministically.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_defer_async_fallbacks_for_test(&mut self, defer: bool) {
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.fallbacks.async_load.defer_jobs_for_test = defer; }
+        #[cfg(target_arch = "wasm32")]
+        let _ = defer;
+    }
+
     pub fn drop_shaped_if_unresolved(&mut self) {
-        if self.has_unresolved_fallback {
+        if self.has_unresolved_or_pending_fallback() {
             self.invalidate_for_system_fallback();
         }
         self.sync_fonts_gauge();
@@ -638,7 +674,13 @@ impl FontState {
                     .iter()
                     .map(String::capacity)
                     .sum::<usize>(),
-            );
+            )
+            .saturating_add(
+                self.pending_installed
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<String>().saturating_add(1)),
+            )
+            .saturating_add(self.pending_installed.iter().map(String::capacity).sum::<usize>());
         super::trak::traks_heap_bytes(&self.traks)
             .saturating_add(self.system_faces.heap_bytes())
             .saturating_add(color_faces_bytes)

@@ -199,7 +199,7 @@ pub fn font_epoch() -> u64 {
 /// advances.
 pub fn metrics_stamp() -> Option<(u64, u64)> {
     try_with_text(|t| {
-        if t.font_state.has_unresolved_fallback {
+        if t.font_state.has_unresolved_or_pending_fallback() {
             return None;
         }
         Some(cache::scope_of(t).stamp())
@@ -257,9 +257,10 @@ fn run_with_measurer<R>(m: &mut Option<Measurer>, f: impl FnOnce(&mut TextSystem
     f(&mut m.text)
 }
 
-/// Non-panicking counterpart to [`with_text`] for callers (like [`metrics_stamp`]) that return
-/// `None` instead of aliasing or falling back to a different scope when the active text system or
-/// its scope TLS is already borrowed or undergoing thread teardown.
+/// Non-panicking, non-measuring counterpart to [`with_text`] for read-only metadata queries
+/// (like [`metrics_stamp`]) that return `None` instead of aliasing or falling back to a different
+/// scope when the active text system or its scope TLS is already borrowed or undergoing thread
+/// teardown. Does not arm `measured_unresolved_fallback`.
 fn try_with_text<R, F: FnOnce(&mut TextSystem) -> R>(f: F) -> Option<R> {
     let has_override = measure_scope::OVERRIDE
         .try_with(|cell| cell.try_borrow().ok().map(|slot| slot.is_some()))
@@ -316,7 +317,11 @@ pub(super) fn with_text<R>(f: impl FnOnce(&mut TextSystem) -> R) -> R {
                 Some(text) => {
                     text.follow_full_faces();
                     text.follow_global_epochs();
-                    Ok(f(text))
+                    let out = f(text);
+                    if text.font_state.has_unresolved_or_pending_fallback() {
+                        text.font_state.measured_unresolved_fallback = true;
+                    }
+                    Ok(out)
                 }
                 None => Err(f),
             },

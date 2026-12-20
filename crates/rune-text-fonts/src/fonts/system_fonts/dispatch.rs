@@ -186,10 +186,20 @@ impl FontState {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn begin_async(&mut self, slot: Option<FallbackSlot>) -> Option<bool> {
+    fn ensure_async_enabled(&mut self) -> bool {
         if !self.fallbacks.async_load.is_enabled() {
-            let waker = crate::fonts::face_weights::boot_async_fallback_waker()?;
+            let Some(waker) = crate::fonts::face_weights::boot_async_fallback_waker() else {
+                return false;
+            };
             self.set_async_fallback_waker(Some(waker));
+        }
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn begin_async(&mut self, slot: Option<FallbackSlot>) -> Option<bool> {
+        if !self.ensure_async_enabled() {
+            return None;
         }
         self.has_unresolved_fallback = true;
         Some(slot.is_none_or(|s| self.fallbacks.async_load.mark_pending(s)))
@@ -714,10 +724,14 @@ impl FontState {
         }).collect();
         let mut changed = false;
         let mut skipped_deferred = false;
+        let mut any_pending = false;
         for name in names {
             if self.family_aliases.resolve_id(&self.fonts, &name).is_some()
                 || crate::fonts::aliases::with_lowercase(&name, |lower| {
                     if self.installed.contains(lower) {
+                        if self.pending_installed.contains(lower) {
+                            any_pending = true;
+                        }
                         true
                     } else if self.matches_deferred_lazy_pua_family(lower) {
                         skipped_deferred = true;
@@ -730,19 +744,27 @@ impl FontState {
                 continue;
             }
             self.installed.insert(crate::fonts::aliases::to_lowercase_owned(&name));
-            if let Some(entries) = try_cached_family_entries(&[name.as_str()]) {
+            #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+            let skip_cache = self.fallbacks.async_load.defer_jobs_for_test;
+            #[cfg(not(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+            let skip_cache = false;
+            if !skip_cache && let Some(entries) = try_cached_family_entries(&[name.as_str()]) {
                 changed |= self.finish_installed_family(&name, FontSource::Preloaded(entries)).1;
                 continue;
             }
             #[cfg(not(target_arch = "wasm32"))]
-            if self.begin_async(None).is_some() {
-                self.fallbacks.async_load.enqueue(FallbackJob::InstalledFamily { name });
+            if self.ensure_async_enabled() {
+                let lower = crate::fonts::aliases::to_lowercase_owned(&name);
+                if self.fallbacks.async_load.enqueue(FallbackJob::InstalledFamily { name }) {
+                    self.pending_installed.insert(lower);
+                    any_pending = true;
+                }
                 continue;
             }
             let files = super::installed_family_files(&name);
             changed |= self.finish_installed_family(&name, FontSource::Paths(files)).1;
         }
-        if !emoji_mode && !skipped_deferred && self.installed_lists.len() < 512 {
+        if !emoji_mode && !skipped_deferred && !any_pending && self.installed_lists.len() < 512 {
             self.installed_lists.insert(list.to_owned());
         }
         if changed {

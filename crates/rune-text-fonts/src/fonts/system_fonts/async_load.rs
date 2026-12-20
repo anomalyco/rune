@@ -282,6 +282,8 @@ pub struct AsyncFallbacks {
     pub emoji_wanted_with_symbols: bool,
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
     pub fail_enqueue: bool,
+    #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+    pub defer_jobs_for_test: bool,
 }
 
 impl AsyncFallbacks {
@@ -407,7 +409,7 @@ impl AsyncFallbacks {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn enqueue(&mut self, job: FallbackJob) -> bool {
         #[cfg(any(test, feature = "test-hooks"))]
-        if self.fail_enqueue { return false; }
+        { if self.fail_enqueue { return false; } if self.defer_jobs_for_test { return true; } }
         if !system_fonts_enabled() { return false; }
         let Some(waker) = self.waker.clone() else { return false; };
         let inbox = Arc::downgrade(self.inbox.get_or_insert_with(|| Arc::new(Inbox::new())));
@@ -421,7 +423,7 @@ impl AsyncFallbacks {
         &self.slots
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(any(test, feature = "test-hooks"))] #[doc(hidden)]
     pub fn push_for_test(&mut self, result: FallbackResult) {
         let inbox = self.inbox.get_or_insert_with(|| Arc::new(Inbox::new()));
         inbox.push(result);
@@ -659,7 +661,7 @@ impl FontState {
     /// Registers any background-loaded system fallback fonts that have arrived since the last
     /// frame (zero file I/O, pure in-memory registration from pre-mapped blobs). Drops shaped
     /// caches and returns `true` when a relayout/redraw is needed.
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(any(test, feature = "test-hooks"))] #[doc(hidden)]
     pub fn push_installed_family_for_test(&mut self, name: String, entries: Vec<PreloadedFont>) {
         self.fallbacks.async_load.push_for_test(FallbackResult::InstalledFamily { name, entries });
     }
@@ -667,29 +669,28 @@ impl FontState {
     #[doc(hidden)]
     pub fn follow_async_fallbacks(&mut self, slot: (&str, &str)) -> bool {
         let results = self.fallbacks.async_load.drain_ready();
-        if results.is_empty() {
-            return false;
-        }
+        if results.is_empty() { return false; }
+        let had_pending_installed = !self.pending_installed.is_empty();
         if !self.allows_system_fonts() {
             for result in &results {
+                if let FallbackResult::InstalledFamily { name, .. } = result { self.clear_pending_installed(name); }
                 self.fallbacks.async_load.clear_pending_result(
                     result,
                     #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
                     &mut self.fallbacks.windows_fast,
                 );
             }
+            if had_pending_installed && !self.has_unresolved_or_pending_fallback() { self.measured_unresolved_fallback = false; }
             return false;
         }
         let mut changed = false;
-        for result in results {
-            changed |= self.apply_async_fallback(slot, result);
-        }
+        for result in results { changed |= self.apply_async_fallback(slot, result); }
         if changed {
-            if let Some(shared) = self.shared_fonts.as_ref() {
-                shared.bump_mutation_epoch();
-            }
+            if let Some(shared) = self.shared_fonts.as_ref() { shared.bump_mutation_epoch(); }
             self.invalidate_for_system_fallback();
             self.sync_fonts_gauge();
+        } else if had_pending_installed && !self.has_unresolved_or_pending_fallback() {
+            self.measured_unresolved_fallback = false;
         }
         changed
     }
@@ -795,11 +796,9 @@ impl FontState {
                     || self.font_files.len() > files_before
             }
             FallbackResult::InstalledFamily { name, entries } => {
-                let (registered, changed) =
-                    self.finish_installed_family(&name, FontSource::Preloaded(entries));
-                if registered {
-                    self.sync_cjk_fallbacks(slot);
-                }
+                self.clear_pending_installed(&name);
+                let (registered, changed) = self.finish_installed_family(&name, FontSource::Preloaded(entries));
+                if registered { self.sync_cjk_fallbacks(slot); }
                 changed
             }
         }

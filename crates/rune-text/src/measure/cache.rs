@@ -287,7 +287,7 @@ pub(super) fn scope_of(t: &TextSystem) -> MeasureScope {
     let pretty_wrap = crate::pretty_wrap();
     if !t.is_isolated()
         && !t.has_measurer()
-        && !t.font_state.has_unresolved_fallback
+        && !t.font_state.has_unresolved_or_pending_fallback()
         && let Some(shared) = t.font_state.shared_fonts.as_ref()
     {
         return MeasureScope::Shared {
@@ -623,10 +623,10 @@ pub(super) fn get_or_measure(
     if let Some(out) = hit {
         return out;
     }
-    let unresolved_before = t.font_state.has_unresolved_fallback;
+    let unresolved_before = t.font_state.has_unresolved_or_pending_fallback();
     let out = compute(t);
     let scope_after = scope_of(t);
-    if t.font_state.has_unresolved_fallback != unresolved_before || scope_after != scope_before {
+    if t.font_state.has_unresolved_or_pending_fallback() != unresolved_before || scope_after != scope_before {
         CACHE.with_borrow_mut(|c| c.reset(Some(scope_after)));
         return out;
     }

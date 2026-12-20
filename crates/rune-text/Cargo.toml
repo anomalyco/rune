@@ -131,6 +131,8 @@ woff2 = ["text-full", "rune-text-fonts/woff2"]
 # under `default-features = false` if TrueType v40 bytecode hinting or light vertical autohinting
 # is desired.
 autohint-shaping = ["text-full"]
+# Internal test hooks consumed by downstream workspace crates' `[dev-dependencies]`.
+test-hooks = ["rune-text-fonts?/test-hooks"]
 
 [dependencies]
 procwatch = { workspace = true, optional = true }

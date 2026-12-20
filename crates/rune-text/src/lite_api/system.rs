@@ -211,6 +211,7 @@ impl TextSystem {
         true
     }
     pub fn text_epoch(&self) -> u64 { self.epoch }
+    pub fn take_measured_unresolved_fallback(&mut self) -> bool { false }
     pub fn sync_external_fonts(&mut self) {}
     pub fn families_behind(&self) -> bool { false }
     pub fn follow_chosen(&mut self) -> bool { false }
@@ -300,6 +301,16 @@ impl TextSystem {
     pub fn async_fallbacks_enabled(&self) -> bool { false }
     pub fn async_fallbacks_ready(&self) -> bool { false }
     pub fn follow_async_fallbacks(&mut self) -> bool { false }
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn push_installed_family_for_test(
+        &mut self,
+        _name: String,
+        _entries: Vec<(std::path::PathBuf, super::fontdb::blob::FontBlob)>,
+    ) {}
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_defer_async_fallbacks_for_test(&mut self, _defer: bool) {}
 
     pub fn with_measurer(mut self, measurer: Rc<dyn TextMeasurer>) -> Self { self.measurer = Some(measurer); self }
     pub fn set_measurer(&mut self, measurer: Option<Rc<dyn TextMeasurer>>) { self.measurer = measurer; }

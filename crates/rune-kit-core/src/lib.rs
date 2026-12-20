@@ -454,6 +454,30 @@ pub(crate) fn gutter_width_for_digits(digits: usize, style: rune::TextStyle) -> 
     (digits_w + 2.0 * GUTTER_PAD_X).ceil()
 }
 
+/// Combined `font_epoch()` and synced `metrics_stamp()` key for view-side metric caches.
+pub(crate) type MetricsKey = (u64, (u64, u64));
+
+/// Returns the current [`MetricsKey`] when the active text system is settled (no unresolved font
+/// fallback, not re-entrantly borrowed, and not in thread-local teardown). Evaluates
+/// `metrics_stamp()` before `font_epoch()` so cold global initialization (`0 -> 1`) pairs the
+/// stamp with its post-init epoch.
+#[inline]
+pub(crate) fn metrics_key() -> Option<MetricsKey> {
+    let stamp = rune::text::metrics_stamp()?;
+    Some((rune::text::font_epoch(), stamp))
+}
+
+/// Returns the settled post-measurement [`MetricsKey`] when `font_epoch()` stayed unchanged or
+/// completed cold global initialization (`0 -> 1` in `measure_scope::ensure_fonts` before first
+/// shaping) and the active text system has no unresolved fallback; returns `None` otherwise so
+/// caches never store placeholder metrics or values computed across a mid-pass font change.
+#[inline]
+pub(crate) fn settled_metrics_key(pre_epoch: u64) -> Option<MetricsKey> {
+    let stamp = rune::text::metrics_stamp()?;
+    let post_epoch = rune::text::font_epoch();
+    (post_epoch == pre_epoch || (pre_epoch == 0 && post_epoch == 1)).then_some((post_epoch, stamp))
+}
+
 /// Paints a list of box-shadow layers on `e`.
 pub(crate) fn shadows(k: &Kit, mut e: El, list: &[Shadow]) -> El {
     for s in k.shadow_layers(list) {

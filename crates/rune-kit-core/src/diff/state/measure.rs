@@ -14,7 +14,7 @@ const MAX_EXACT_MEASURES: usize = 256;
 
 pub(super) struct MeasuredWidths {
     font: TextStyle,
-    epoch: u64,
+    metrics: crate::MetricsKey,
     widths: Vec<f32>,
 }
 
@@ -35,12 +35,14 @@ pub(crate) fn mono_advance(font: TextStyle) -> f32 {
 
 impl DiffState {
     /// Widest rendered unwrapped code line of `file` in points for `font`, cached on
-    /// `(font, rune::text::font_epoch())` so unchanged frames do an O(1) lookup.
+    /// `(font, crate::MetricsKey)` so unchanged frames do an O(1) lookup.
     pub(crate) fn file_code_width(&self, file: usize, font: TextStyle) -> f32 {
-        let epoch = rune::text::font_epoch();
-        if let Some(m) = self.file_widths.borrow().as_ref()
+        let pre_epoch = rune::text::font_epoch();
+        let pre_metrics = crate::metrics_key();
+        if let Some(mk) = pre_metrics
+            && let Some(m) = self.file_widths.borrow().as_ref()
             && m.font == font
-            && m.epoch == epoch
+            && m.metrics == mk
         {
             return m.widths.get(file).copied().unwrap_or(0.0);
         }
@@ -52,7 +54,9 @@ impl DiffState {
             .map(|(i, f)| file_max_width(f, font, ascii.as_ref(), self.editing() == Some(i)))
             .collect();
         let out = widths.get(file).copied().unwrap_or(0.0);
-        *self.file_widths.borrow_mut() = Some(MeasuredWidths { font, epoch, widths });
+        if let Some(metrics) = pre_metrics.filter(|&mk| crate::settled_metrics_key(pre_epoch) == Some(mk)) {
+            *self.file_widths.borrow_mut() = Some(MeasuredWidths { font, metrics, widths });
+        }
         out
     }
 
@@ -61,12 +65,17 @@ impl DiffState {
     pub(super) fn refresh_file_width(&self, file: usize, grow_only: bool) {
         let mut slot = self.file_widths.borrow_mut();
         let Some(m) = slot.as_mut() else { return };
-        if m.epoch != rune::text::font_epoch() || file >= m.widths.len() {
+        let pre_epoch = rune::text::font_epoch();
+        if crate::metrics_key() != Some(m.metrics) || file >= m.widths.len() {
             *slot = None;
             return;
         }
         let ascii = rune::text::ascii_metrics(m.font);
         let measured = file_max_width(&self.files[file], m.font, ascii.as_ref(), self.editing() == Some(file));
+        if crate::settled_metrics_key(pre_epoch) != Some(m.metrics) {
+            *slot = None;
+            return;
+        }
         m.widths[file] = if grow_only { m.widths[file].max(measured) } else { measured };
     }
 }

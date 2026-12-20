@@ -247,8 +247,9 @@ impl Renderer<'_> {
         let head_pad = self.head_pad();
         let can_cache = self.can_memo_inline_text();
         let caches = table_caches_slot();
-        let (epoch, inline_code_key, fast_key) = if can_cache {
-            let epoch = rune::text::font_epoch();
+        let pre_epoch = rune::text::font_epoch();
+        let pre_metrics = can_cache.then(crate::metrics_key).flatten();
+        let (inline_code_key, fast_key) = if let Some(mk) = pre_metrics {
             let inline_code_key = (
                 self.s.inline_code_scale.to_bits(),
                 self.s.inline_code_weight.to_bits(),
@@ -273,7 +274,7 @@ impl Renderer<'_> {
                         head,
                         body,
                         inline_code_key,
-                        epoch,
+                        mk,
                         cap,
                         head_pad,
                     )
@@ -293,10 +294,11 @@ impl Renderer<'_> {
                 }
                 return hit;
             }
-            (epoch, inline_code_key, fast_key)
+            (inline_code_key, fast_key)
         } else {
-            (0, (0, 0, 0, 0, false, self.s.body.family, ""), None)
+            ((0, 0, 0, 0, false, self.s.body.family, ""), None)
         };
+        let can_store = || pre_metrics.is_some() && crate::settled_metrics_key(pre_epoch) == pre_metrics;
         // Measure each row once per 128-bit `(cells, font)` key; adding or editing a row reuses
         // the cached widths of every unchanged row.
         let measure_row = |cells: &[Inline],
@@ -306,7 +308,7 @@ impl Renderer<'_> {
                            kind: InlineBlockKind,
                            color: Color|
          -> Rc<RowWidths> {
-            let hit = if can_cache {
+            let hit = if pre_metrics.is_some() {
                 caches.borrow_mut().row_widths.get(&rkey).cloned().filter(|h| h.natural.len() == n && h.fit.len() == n)
             } else {
                 None
@@ -376,7 +378,7 @@ impl Renderer<'_> {
                 fit[j] = min + pad + 0.01;
             }
             let rw = Rc::new(RowWidths { natural: natural.into_boxed_slice(), fit: fit.into_boxed_slice() });
-            if can_cache && (!open_first || kind == InlineBlockKind::TableHeader) {
+            if (!open_first || kind == InlineBlockKind::TableHeader) && can_store() {
                 caches.borrow_mut().row_widths.insert(rkey, rw.clone(), 8 * n + 48);
             }
             rw
@@ -386,9 +388,9 @@ impl Renderer<'_> {
         // Streaming incremental prefix fast path: when rows append (`800 -> 801`), start from the
         // cached prefix maxima and measure only the new rows (`O(delta)`).
         if self.streaming
-            && can_cache
             && !sampled
             && !rows.is_empty()
+            && let Some(mk) = pre_metrics
             && let (Some(pb), Some(pt)) = (pre_block, pre.filter(|pt| pt.rows.len() >= rows.len()))
             && self.can_use_pre(pb.flags, pb.links())
             && (pb.links().is_empty()
@@ -401,14 +403,14 @@ impl Renderer<'_> {
                 (n, true, self.s.table_head_text),
                 head,
                 inline_code_key,
-                epoch,
+                mk,
             );
             let mut kh = super::memo::PairHasher::new();
             (2u8, self.doc_id.or(self.fence_doc), self.current_top_block.get(), n, head_rkey, body, self.s.text)
                 .hash(&mut kh);
             (
                 inline_code_key,
-                epoch,
+                mk,
                 self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
                 cap.to_bits(),
                 self.s.table_pad.map(f32::to_bits),
@@ -440,7 +442,7 @@ impl Renderer<'_> {
                     (n, false, self.s.text),
                     body,
                     inline_code_key,
-                    epoch,
+                    mk,
                 );
                 let rw = measure_row(
                     &rows[i],
@@ -457,7 +459,9 @@ impl Renderer<'_> {
                     }
                 }
             }
-            if let Some(prefix_hash) = pt.prefix_hash(rows.len()) {
+            if let Some(prefix_hash) = pt.prefix_hash(rows.len())
+                && can_store()
+            {
                 let entry = PrefixWidths {
                     measured: rows.len(),
                     prefix_hash,
@@ -481,21 +485,23 @@ impl Renderer<'_> {
                 min: padded(&head_min, &body_min),
                 fit: padded(&head_rw.fit, &body_fit),
             });
-            if let Some(fk) = fast_key {
+            if let Some(fk) = fast_key
+                && can_store()
+            {
                 caches.borrow_mut().widths.insert(fk, cols.clone(), 12 * n + 64);
             }
             return cols;
         }
         let sample_indices: Option<Vec<usize>> = sampled.then(|| sampled_body_indices(rows, n));
         let measured_body_len = sample_indices.as_ref().map_or(rows.len(), Vec::len);
-        let (key, head_rkey, body_rkeys) = if can_cache {
+        let (key, head_rkey, body_rkeys) = if let Some(mk) = pre_metrics {
             let head_rkey = self.table_row_width_key(
                 &t.head,
                 pre.map(|p| &p.head),
                 (n, true, self.s.table_head_text),
                 head,
                 inline_code_key,
-                epoch,
+                mk,
             );
             let row_key = |i: usize| {
                 self.table_row_width_key(
@@ -504,7 +510,7 @@ impl Renderer<'_> {
                     (n, false, self.s.text),
                     body,
                     inline_code_key,
-                    epoch,
+                    mk,
                 )
             };
             let body_rkeys: Vec<(u64, u64)> = match &sample_indices {
@@ -596,7 +602,7 @@ impl Renderer<'_> {
             min: padded(&head_min, &body_min),
             fit: padded(&head_fit, &body_fit),
         });
-        if can_cache && !open_first {
+        if !open_first && can_store() {
             caches.borrow_mut().widths.insert(key, cols.clone(), 12 * n + 64);
         }
         cols

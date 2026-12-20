@@ -86,6 +86,7 @@ test-hooks = [
     "rune-render-core/test-hooks",
     "rune-render-fx/test-hooks",
     "rune-runtime/test-helpers",
+    "rune-text/test-hooks",
 ]
 text-compare = ["png", "json"]
 text-edit = ["text-selection", "rune-el/text-edit", "rune-runtime/text-edit"]

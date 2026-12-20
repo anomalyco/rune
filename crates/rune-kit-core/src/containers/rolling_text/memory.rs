@@ -552,7 +552,7 @@ fn fmt_lit_key(id: u64, buf: &mut [u8; 24]) -> &str {
 }
 
 #[derive(Default)]
-struct Advances(VecDeque<(TextStyle, u64, HashMap<String, f32>)>);
+struct Advances(VecDeque<(TextStyle, crate::MetricsKey, HashMap<String, f32>)>);
 
 fn rest_advances(a: &mut Advances, _commit_gen: u64) {
     a.0.clear();
@@ -561,27 +561,38 @@ fn rest_advances(a: &mut Advances, _commit_gen: u64) {
 
 /// A grapheme's advance in `font`, remembered per runtime for the fonts in use.
 fn advance(g: &str, font: TextStyle) -> f32 {
-    let slot = rune::runtime_slot(Advances::default, Some(rest_advances));
-    let epoch = rune::text::font_epoch();
-    let mut guard = slot.borrow_mut();
-    let fonts = &mut guard.0;
-    let i = match fonts.iter().position(|(f, e, _)| *f == font && *e == epoch) {
-        Some(i) => i,
-        None => {
-            if fonts.len() >= 16 {
-                fonts.pop_front();
-            }
-            fonts.push_back((font, epoch, HashMap::new()));
-            fonts.len() - 1
-        }
+    let pre_epoch = rune::text::font_epoch();
+    let Some(mk) = crate::metrics_key() else {
+        return rune::text::advance(g, font);
     };
-    let map = &mut fonts[i].2;
-    if let Some(&a) = map.get(g) {
+    let slot = rune::runtime_slot(Advances::default, Some(rest_advances));
+    if let Some(a) = slot
+        .borrow()
+        .0
+        .iter()
+        .find(|(f, m, _)| *f == font && *m == mk)
+        .and_then(|(_, _, map)| map.get(g).copied())
+    {
         return a;
     }
     let a = rune::text::advance(g, font);
-    if map.len() < 4096 {
-        map.insert(g.to_owned(), a);
+    if crate::settled_metrics_key(pre_epoch) == Some(mk) {
+        let mut guard = slot.borrow_mut();
+        let fonts = &mut guard.0;
+        let i = match fonts.iter().position(|(f, m, _)| *f == font && *m == mk) {
+            Some(i) => i,
+            None => {
+                if fonts.len() >= 16 {
+                    fonts.pop_front();
+                }
+                fonts.push_back((font, mk, HashMap::new()));
+                fonts.len() - 1
+            }
+        };
+        let map = &mut fonts[i].2;
+        if map.len() < 4096 {
+            map.insert(g.to_owned(), a);
+        }
     }
     a
 }

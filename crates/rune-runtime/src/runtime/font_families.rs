@@ -150,6 +150,7 @@ impl RuntimeCore {
     /// zoom), scheduling a fresh layout pass on the next frame.
     pub fn invalidate_text_measurements(&mut self) {
         self.text.invalidate_measurements();
+        let _ = self.text.take_measured_unresolved_fallback();
         self.commit.clear_memo();
         self.commit.layout.mark_all_dirty();
         self.commit.dirty = true;
@@ -166,25 +167,33 @@ impl RuntimeCore {
     ///
     /// Explicit `faces || chosen` updates set `commit.dirty = true` so the next commit runs
     /// `view()` in addition to clearing memos, dirtying Taffy measurements, and scheduling
-    /// `commit.relayout = true`. Arrived async system fallbacks clear memos, dirty Taffy
-    /// measurements, and schedule `commit.relayout = true` without dirtying `commit.dirty`: the
-    /// presented tree keeps its `text_layout`s intact for pre-commit reads (`Tx::read_elements`,
-    /// input, a11y, flights), an idle arrival frame commits via `CommitKind::Relayout` without
-    /// rebuilding `view()` or re-allocating composing editor buffers, and `settle_layout_reads`
-    /// still re-runs `view()` in Pass 2 if a read layout box moved. Returns `true` when the next
-    /// frame must commit.
+    /// `commit.relayout = true`. Arrived async system fallbacks also set `commit.dirty = true`
+    /// when a lent view/setup measurement observed an unresolved fallback (so view-computed sizes
+    /// such as Markdown table columns rebuild instead of keeping placeholder widths); otherwise
+    /// they clear memos, dirty Taffy measurements, and schedule `commit.relayout = true` without
+    /// dirtying `commit.dirty`: the presented tree keeps its `text_layout`s intact for pre-commit
+    /// reads (`Tx::read_elements`, input, a11y, flights), an idle arrival frame commits via
+    /// `CommitKind::Relayout` without rebuilding `view()` or re-allocating composing editor
+    /// buffers, and `settle_layout_reads` still re-runs `view()` in Pass 2 if a read layout box
+    /// moved. Returns `true` when the next frame must commit.
     #[doc(hidden)] pub fn follow_font_families(&mut self) -> bool {
         let faces = self.text.follow_full_faces();
         let chosen = self.text.follow_chosen();
         let fallbacks = self.text.follow_async_fallbacks();
         if faces || chosen || fallbacks {
+            let measured_unresolved = self.text.take_measured_unresolved_fallback();
             self.commit.clear_memo();
             self.commit.layout.mark_all_dirty();
-            self.commit.dirty |= faces || chosen;
+            self.commit.dirty |= faces || chosen || (fallbacks && measured_unresolved);
             self.commit.relayout = true;
             return true;
         }
         if self.text_epoch_behind() {
+            if self.text.take_measured_unresolved_fallback() {
+                self.commit.clear_memo();
+                self.commit.layout.mark_all_dirty();
+                self.commit.dirty = true;
+            }
             self.commit.relayout = true;
             return true;
         }

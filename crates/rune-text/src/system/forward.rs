@@ -728,15 +728,23 @@ impl TextSystem {
         out
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     #[inline]
-    pub(crate) fn push_installed_family_for_test(
+    pub fn push_installed_family_for_test(
         &mut self,
         name: String,
-        entries: Vec<PreloadedFont>,
+        entries: Vec<(std::path::PathBuf, crate::FontBlob)>,
     ) {
         self.font_state
             .push_installed_family_for_test(name, entries);
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_defer_async_fallbacks_for_test(&mut self, defer: bool) {
+        self.font_state.set_defer_async_fallbacks_for_test(defer);
     }
 
     #[cfg(test)]
