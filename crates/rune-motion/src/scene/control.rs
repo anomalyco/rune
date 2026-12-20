@@ -26,8 +26,27 @@ impl Scene {
     pub fn store(&self) -> &AnimationStore {
         &self.store
     }
+
+    /// True when any node or store track mutation awaits the next [`Scene::frame`] or [`Scene::present`].
+    #[inline]
+    #[doc(hidden)]
+    pub fn has_pending_present(&self) -> bool {
+        self.dirty_all
+            || !self.dirty_slots.is_empty()
+            || self.resting.has_pending_frames()
+            || self.store.has_pending_sets()
+            || self.store.has_pending_starts()
+    }
+    /// Monotonic counter incremented on every [`Scene::store_mut`] call.
+    #[inline]
+    #[doc(hidden)]
+    pub fn store_mut_gen(&self) -> u64 {
+        self.store_mut_gen
+    }
+
     /// For choreography and custom properties. Tracks of scene nodes are picked up automatically.
     pub fn store_mut(&mut self) -> &mut AnimationStore {
+        self.store_mut_gen = self.store_mut_gen.wrapping_add(1);
         &mut self.store
     }
 

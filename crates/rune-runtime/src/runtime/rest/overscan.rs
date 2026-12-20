@@ -20,6 +20,7 @@ impl RuntimeCore {
         let tree = &mut self.tree;
         let scrolls = &self.scroll.scrolls;
         let layout = &mut self.commit.layout;
+        let mut any_changed = false;
         for entry in self.commit.eager_scroll_cull.viewports_mut() {
             let (Some(&vp_idx), Some(&list_idx)) = (
                 tree.node_index.get(&entry.vp_id),
@@ -80,10 +81,14 @@ impl RuntimeCore {
                                 tree, cur, true, d,
                             );
                             let n = tree.node_mut(d);
-                            n.set_deferred_offscreen(true);
+                            if !n.deferred_offscreen() {
+                                n.set_deferred_offscreen(true);
+                                any_changed = true;
+                            }
                             if n.text_layout().is_some() {
                                 n.set_text_layout(None);
                                 n.set_elided(None);
+                                any_changed = true;
                             }
                         }
                     }
@@ -104,6 +109,10 @@ impl RuntimeCore {
                 entry.viewport_h = vp_h;
                 entry.has_deferred = true;
             }
+        }
+        if any_changed {
+            self.commit.eager_scroll_cull.release_gen =
+                self.commit.eager_scroll_cull.release_gen.wrapping_add(1);
         }
     }
 }

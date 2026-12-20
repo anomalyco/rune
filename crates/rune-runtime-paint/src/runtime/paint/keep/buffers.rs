@@ -298,6 +298,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         swap(&mut k.cur_bank_stamps, &mut k.prev_bank_stamps);
         k.cur_bank_stamps.clear();
         k.swapped_from_bank = false;
+        k.bank.on_swap();
         let n_nodes = self.tree.nodes.len();
         #[cfg(any(test, feature = "test-helpers"))]
         let (kept_recs, kept_shift) = (k.recs.len().min(n_nodes), k.shift.len().min(n_nodes));

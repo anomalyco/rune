@@ -119,7 +119,9 @@ impl DeferTextPatchGuard {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            commit_deferred_text_patches(&mut m.memo_reuse.defer_patch_undo);
+            if commit_deferred_text_patches(&mut m.memo_reuse.defer_patch_undo) {
+                m.memo_reuse.defer_patch_gen = m.memo_reuse.defer_patch_gen.wrapping_add(1);
+            }
             let allow = can_defer_text_patch(m, had_memo_cull_overlap);
             let prev = ALLOW_DEFER_TEXT_PATCH.with(|c| c.replace(allow));
             let prev_undo = if allow {
@@ -169,7 +171,7 @@ impl Drop for DeferTextPatchGuard {
             let mut abandoned = PENDING_UNDO
                 .try_with(|u| std::mem::replace(&mut *u.borrow_mut(), restore))
                 .unwrap_or_default();
-            commit_deferred_text_patches(&mut abandoned);
+            let _ = commit_deferred_text_patches(&mut abandoned);
         }
     }
 }
@@ -177,19 +179,21 @@ impl Drop for DeferTextPatchGuard {
 /// Drains `undo` on commit (or abandoned guard drop), recycling replaced `Rc<TextSpec>` handles
 /// back into the element pool while retaining `undo`'s vector capacity for subsequent ticks.
 #[inline]
-pub(crate) fn commit_deferred_text_patches(undo: &mut Vec<DeferredTextUndo>) {
+pub(crate) fn commit_deferred_text_patches(undo: &mut Vec<DeferredTextUndo>) -> bool {
     #[cfg(target_arch = "wasm32")]
     {
         undo.clear();
+        false
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         if undo.is_empty() {
-            return;
+            return false;
         }
         for u in undo.drain(..) {
             crate::el::pool::recycle_text_spec_rc(u.prev_spec.into_rc());
         }
+        true
     }
 }
 

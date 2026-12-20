@@ -148,6 +148,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
             k.stepped_virtual_origins.clear();
             k.cur_scene_stamps.clear();
             k.cur_bank_stamps.clear();
+            k.bank.finish_capture(None, 0, 0);
             k.cur_max_id = 0;
             k.cur_nodes_gen = None;
             return;
@@ -155,15 +156,73 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
         k.cur_nodes_gen = Some(self.tree.nodes_gen());
         if super::bank::ENABLED && n >= super::bank::MIN_BANK_NODES && !k.has_lifted && !k.retained.has_cur() && !self.paint.spatial.is_active_entries() {
             let geom = self.tree.geom(&self.commit.layout);
+            let scene_pending = self.scene.has_pending_present();
+            let defer_pending = self.commit.memo_reuse.has_pending_defer_patches();
             let (keep_slot, inh) = (&mut self.paint.keep, &self.paint.inh_scratch);
             let k = keep_slot.or_insert();
+            let guard = super::bank::StampGuard {
+                text_fill_gen: self.tree.text_fill_gen,
+                eager_cull_release_gen: self.commit.eager_scroll_cull.release_gen,
+                defer_patch_gen: self.commit.memo_reuse.defer_patch_gen,
+                defer_flag_gen: self.commit.memo_reuse.defer_flag_gen,
+                store_mut_gen: self.scene.store_mut_gen(),
+                track_remove_gen: self.scene.store().track_remove_gen(),
+                live_track_count: self.scene.store().track_len(),
+                text_epoch: self.text.text_epoch(),
+                key: k.key,
+                has_sticky: self.tree.has_sticky,
+            };
+            let next_guard = (!scene_pending && !defer_pending && guard.key.is_some()).then_some(guard);
             if k.cur_bank_stamps.len() == n {
                 super::bank::mask_snap_off(&mut k.cur_bank_stamps, &self.tree.nodes, inh);
+                k.bank.finish_capture(next_guard, 0, n);
                 #[cfg(debug_assertions)]
                 {
                     let mut expected = Vec::new();
                     super::bank::capture_all(&mut expected, &mut k.bank, &self.scene, &self.tree.nodes, geom, &self.text, inh);
                     debug_assert!(k.cur_bank_stamps == expected, "pre-captured BankStamp diverged from capture_all");
+                }
+            } else if !k.swapped_from_bank
+                && k.on
+                && next_guard.is_some()
+                && k.stepped_virtual_origins.is_empty()
+                && k.prev_bank_stamps.len() == k.prev.len()
+                && k.bank.can_capture_incremental(guard)
+            {
+                let incremental = super::bank::capture_incremental(
+                    &mut k.cur_bank_stamps,
+                    &k.prev_bank_stamps,
+                    &k.prev,
+                    &k.old,
+                    &k.scan_flags,
+                    &mut k.bank,
+                    &self.scene,
+                    &self.tree.nodes,
+                    geom,
+                    &self.text,
+                    inh,
+                );
+                let (copied, recomputed) = match incremental {
+                    Some(counts) => counts,
+                    None => {
+                        super::bank::capture_all(
+                            &mut k.cur_bank_stamps,
+                            &mut k.bank,
+                            &self.scene,
+                            &self.tree.nodes,
+                            geom,
+                            &self.text,
+                            inh,
+                        );
+                        (0, n)
+                    }
+                };
+                k.bank.finish_capture(next_guard, copied, recomputed);
+                #[cfg(debug_assertions)]
+                if incremental.is_some() {
+                    let mut expected = Vec::new();
+                    super::bank::capture_all(&mut expected, &mut k.bank, &self.scene, &self.tree.nodes, geom, &self.text, inh);
+                    debug_assert!(k.cur_bank_stamps == expected, "incremental BankStamp diverged from capture_all");
                 }
             } else {
                 super::bank::capture_all(
@@ -175,9 +234,11 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                     &self.text,
                     inh,
                 );
+                k.bank.finish_capture(next_guard, 0, n);
             }
         } else {
             k.cur_bank_stamps.clear();
+            k.bank.finish_capture(None, 0, 0);
         }
         let k = self.paint.keep.or_insert();
         debug_assert!(k.open.is_empty() && k.open_starts.is_empty(), "paint closed every subtree");

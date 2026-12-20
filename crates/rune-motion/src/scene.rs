@@ -710,6 +710,9 @@ pub struct Scene {
     /// presence phase (`Present` / `Entering` / `Exiting`), staying constant across steady-state
     /// track ticks and in-place re-inserts that leave phase unchanged.
     presence_gen: u64,
+    /// Monotonic counter bumped on every [`Scene::store_mut`] call, catching direct store
+    /// replacement or `AnimationStore::tick` calls that bypass [`Scene::frame`].
+    store_mut_gen: u64,
 }
 
 impl Default for Scene {
@@ -766,6 +769,7 @@ impl Scene {
             resting: RestingStore::new(),
             mutation_gen: 0,
             presence_gen: 0,
+            store_mut_gen: 0,
         }
     }
 }

@@ -221,6 +221,9 @@ impl RuntimeCore {
                 row_end,
             );
         }
+        let had_deferred = self.tree.nodes[row_start..row_end]
+            .iter()
+            .any(Node::deferred_offscreen);
         place_row_descendants(
             &self.commit.layout,
             &mut self.tree.nodes[..present_len],
@@ -229,6 +232,10 @@ impl RuntimeCore {
             row_start,
             row_end,
         );
+        if had_deferred {
+            self.commit.eager_scroll_cull.release_gen =
+                self.commit.eager_scroll_cull.release_gen.wrapping_add(1);
+        }
         let row_target0 = self.node_target(row_start);
         let drawn_len = self.paint.drawn.len();
         let (rx, ry, row_sid) = if row_start < drawn_len
@@ -363,6 +370,9 @@ impl RuntimeCore {
         if !has_live_desc {
             return false;
         }
+        // Bump even on textless rows because setting `DEFERRED_OFFSCREEN` changes `flags.epoch_bits()`.
+        self.commit.eager_scroll_cull.release_gen =
+            self.commit.eager_scroll_cull.release_gen.wrapping_add(1);
         for n in &self.tree.nodes[row_start..row_end] {
             self.commit.layout.clear_slot_cache(n.taffy);
         }
