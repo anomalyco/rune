@@ -152,7 +152,7 @@ impl CodeEditor {
     #[track_caller]
     pub fn new(edit: &TextEdit) -> CodeEditor {
         CodeEditor {
-            spec: rune::el::InputSpec::acquire_snapshot(edit),
+            spec: rune::el::InputSpec::acquire_snapshot_certified(edit),
             surface: CodeSurfaceOpts::new(Location::caller(), Some(8)),
             language: None,
             highlighter: None,

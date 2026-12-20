@@ -64,7 +64,7 @@ pub struct TextArea {
 impl TextArea {
     pub fn new(edit: &TextEdit) -> TextArea {
         TextArea {
-            spec: rune::el::InputSpec::acquire_snapshot(edit),
+            spec: rune::el::InputSpec::acquire_snapshot_certified(edit),
             label: None,
             description: None,
             placeholder: String::new(),

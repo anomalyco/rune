@@ -796,3 +796,32 @@ fn changed_memo_and_region_textarea_preserves_edit_hint_and_reuses_snapshot_buff
         check(true);
     });
 }
+
+#[test]
+fn kit_editor_builders_acquire_certified_snapshots_for_plain_text_only() {
+    on_fresh_thread(|| {
+        InputSpec::clear_pool();
+        let plain = TextEdit::new("hello world\nsecond line");
+        let want = Some(TextEdit::hash_bytes(plain.text.as_bytes()));
+        assert_eq!(TextInput::new(&plain).spec.edit.certified_text_hash(), want);
+        assert_eq!(TextArea::new(&plain).spec.edit.certified_text_hash(), want);
+        assert_eq!(TextField::new("Label", &plain).spec.edit.certified_text_hash(), want);
+        #[cfg(feature = "code-editor")]
+        assert_eq!(CodeEditor::new(&plain).spec.edit.certified_text_hash(), want);
+
+        let sec = TextEdit::new("secret-value").secure();
+        assert_eq!(TextInput::new(&sec).spec.edit.certified_text_hash(), None);
+        assert_eq!(TextArea::new(&sec).spec.edit.certified_text_hash(), None);
+        assert_eq!(TextField::new("Label", &sec).spec.edit.certified_text_hash(), None);
+        #[cfg(feature = "code-editor")]
+        assert_eq!(CodeEditor::new(&sec).spec.edit.certified_text_hash(), None);
+
+        let empty = TextEdit::new("");
+        assert_eq!(TextInput::new(&empty).spec.edit.certified_text_hash(), None);
+        assert_eq!(TextArea::new(&empty).spec.edit.certified_text_hash(), None);
+        assert_eq!(TextField::new("Label", &empty).spec.edit.certified_text_hash(), None);
+        #[cfg(feature = "code-editor")]
+        assert_eq!(CodeEditor::new(&empty).spec.edit.certified_text_hash(), None);
+        InputSpec::clear_pool();
+    });
+}

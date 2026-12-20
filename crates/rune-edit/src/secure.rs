@@ -154,6 +154,9 @@ pub(super) struct EditRevision {
     /// True when this revision came from a direct splice edit (rather than `amend_text`), so
     /// large `view_snapshot` allocations reserve bounded typing headroom.
     reserve_slack: bool,
+    /// True while parked via [`TextEdit::reset_for_non_secure_pool`] with `text` retained intact
+    /// so small-shortfall grows keep the wiped `reserve_exact` path without clearing up front.
+    pooled: bool,
 }
 
 impl EditRevision {
@@ -175,6 +178,11 @@ impl EditRevision {
     #[inline]
     pub(super) fn reserve_slack(self) -> bool {
         self.reserve_slack
+    }
+
+    #[inline]
+    pub(super) fn is_pooled(self) -> bool {
+        self.pooled
     }
 
     #[inline]
@@ -205,6 +213,7 @@ impl EditRevision {
     pub(super) fn detached(self) -> Self {
         Self {
             certified_buf: None,
+            pooled: false,
             ..self
         }
     }
@@ -217,6 +226,7 @@ impl EditRevision {
         self.cached_hash = None;
         self.certified_buf = None;
         self.reserve_slack = false;
+        self.pooled = false;
     }
 
     #[inline]
@@ -246,6 +256,7 @@ impl EditRevision {
         });
         self.last_edit = next;
         self.reserve_slack = reserve_slack && self.last_edit.is_some();
+        self.pooled = false;
     }
 
     #[inline]
@@ -296,6 +307,7 @@ impl EditRevision {
             _ => None,
         };
         self.reserve_slack = self.last_edit.is_some();
+        self.pooled = false;
     }
 
     #[inline]
@@ -306,6 +318,16 @@ impl EditRevision {
         self.cached_hash = None;
         self.certified_buf = None;
         self.reserve_slack = false;
+        self.pooled = false;
+    }
+
+    #[inline]
+    pub(super) fn reset_for_pool(&mut self, ptr: usize, cap: usize, len: usize, certified: Option<u64>) {
+        self.reset();
+        if let Some(hash) = certified {
+            self.set_certified_hash(ptr, cap, len, hash);
+        }
+        self.pooled = true;
     }
 }
 
