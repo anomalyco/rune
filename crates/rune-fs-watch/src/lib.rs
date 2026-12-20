@@ -9,8 +9,9 @@
 //! - macOS (`target_os = "macos"`): `CoreServices` `FSEvents` (`FSEventStream` with
 //!   `kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer |
 //!   kFSEventStreamCreateFlagWatchRoot`) on a shared serial `libdispatch` queue with
-//!   synchronous barrier teardown.
-//! - Other targets (BSDs, Android, iOS, and explicit [`PollWatcher`] /
+//!   reentrancy-safe synchronous barrier teardown (falls back to [`PollWatcher`] when
+//!   [`WatchConfig::follow_symlinks`] is `true`).
+//! - Other targets (BSDs, Android, iOS, macOS with `follow_symlinks(true)`, and explicit [`PollWatcher`] /
 //!   [`Watcher::new_polling`]): portable interval scanner backed by [`WalkDir`].
 
 mod event;
@@ -102,8 +103,10 @@ impl WatchConfig {
 
     /// Controls whether recursive watches descend into symlinked directories with cycle detection.
     ///
-    /// Applies to Linux `inotify` and [`PollWatcher`] backends; macOS `FSEvents` and Windows
-    /// `ReadDirectoryChangesW` do not traverse directory symlinks. Defaults to `false`.
+    /// Applies to Linux `inotify` and [`PollWatcher`] backends. On macOS, `FSEvents` does not
+    /// traverse directory symlinks, so `follow_symlinks(true)` selects [`PollWatcher`] (and
+    /// [`Watcher::is_event_driven`] returns `false`). Windows `ReadDirectoryChangesW` does not
+    /// traverse directory symlinks. Defaults to `false`.
     #[inline]
     #[must_use]
     pub const fn follow_symlinks(mut self, yes: bool) -> Self {
@@ -151,6 +154,9 @@ impl Watcher {
     }
 
     /// Creates a watcher backed by the platform's preferred backend with explicit [`WatchConfig`].
+    ///
+    /// On macOS, enabling [`WatchConfig::follow_symlinks`] selects [`PollWatcher`] with
+    /// [`DEFAULT_POLL_INTERVAL`] because `FSEvents` does not descend into symlinked directories.
     pub fn with_config<F>(handler: F, config: WatchConfig) -> Result<Self>
     where
         F: FnMut(Result<WatchEvent>) + Send + 'static,
@@ -192,10 +198,13 @@ impl Watcher {
         }
         #[cfg(target_os = "macos")]
         {
-            let _ = config;
-            Ok(Self {
-                backend: Backend::Macos(macos::MacosWatcher::new(handler)?),
-            })
+            if config.follow_symlinks {
+                Self::new_polling_inner(handler, DEFAULT_POLL_INTERVAL, true)
+            } else {
+                Ok(Self {
+                    backend: Backend::Macos(macos::MacosWatcher::new(handler)?),
+                })
+            }
         }
         #[cfg(target_os = "windows")]
         {

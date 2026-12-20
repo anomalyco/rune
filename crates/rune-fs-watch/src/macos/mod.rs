@@ -10,11 +10,15 @@
 //! release}` so CoreServices can never dereference a freed context pointer. On `unwatch` and
 //! `Drop`, streams are deactivated, stopped (`FSEventStreamStop`), invalidated
 //! (`FSEventStreamInvalidate`), and released (`FSEventStreamRelease`), followed by a synchronous
-//! `dispatch_sync_f` barrier on the serial queue so in-flight callbacks and cancellation handlers
-//! complete before returning or dropping the caller's callback.
+//! `dispatch_sync_f` barrier on the serial queue (skipped when already executing on that queue to
+//! allow reentrant `unwatch` / replacement / `Drop` without deadlocking) so in-flight callbacks
+//! and cancellation handlers complete before returning. Callbacks are taken out of their mutex
+//! while running and restored via an RAII guard, so reentrant teardown never deadlocks and a
+//! panicking callback cannot unwind across `extern "C"` or poison the mutex.
 
 #![allow(unsafe_code)]
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, OsStr, OsString, c_char, c_void};
 use std::fs;
@@ -28,6 +32,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::event::{Error, EventKind, RecursiveMode, Result, WatchEvent};
 use crate::{EventCallback, normalize_path};
+
+#[cfg(test)]
+mod tests;
 
 type Boolean = u8;
 type CFIndex = isize;
@@ -175,6 +182,29 @@ struct DispatchQueue(NonNull<c_void>);
 // SAFETY: `dispatch_queue_t` is an atomically reference-counted, thread-safe libdispatch handle
 // that may be moved across threads, synchronized, and released from any thread.
 unsafe impl Send for DispatchQueue {}
+// SAFETY: Shared references only inspect the queue address, schedule `FSEventStream`s, or
+// submit synchronization barriers to the thread-safe serial libdispatch queue.
+unsafe impl Sync for DispatchQueue {}
+
+thread_local! {
+    static ACTIVE_QUEUE: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Records the serial `dispatch_queue_t` currently executing on this thread and restores the
+/// previous address on drop so nested watchers and reentrant teardown never self-deadlock.
+struct ActiveQueueGuard(usize);
+
+impl ActiveQueueGuard {
+    fn enter(queue: &DispatchQueue) -> Self {
+        Self(ACTIVE_QUEUE.with(|cell| cell.replace(queue.addr())))
+    }
+}
+
+impl Drop for ActiveQueueGuard {
+    fn drop(&mut self) {
+        ACTIVE_QUEUE.with(|cell| cell.set(self.0));
+    }
+}
 
 impl DispatchQueue {
     fn new_serial(label: &'static CStr) -> Result<Self> {
@@ -191,10 +221,24 @@ impl DispatchQueue {
         self.0.as_ptr()
     }
 
+    #[inline]
+    fn addr(&self) -> usize {
+        self.0.as_ptr().addr()
+    }
+
+    #[inline]
+    fn is_current(&self) -> bool {
+        ACTIVE_QUEUE.with(|cell| cell.get() == self.addr())
+    }
+
     fn barrier(&self) {
-        // SAFETY: `self.0` is a live serial dispatch queue, `context` is unused, and
-        // `noop_barrier` is a valid `extern "C"` function. Only called from `&mut MacosWatcher`
-        // or `Drop`, never from inside a callback running on this queue.
+        if self.is_current() {
+            // Already running on this serial queue: `dispatch_sync_f` would trap/deadlock, and
+            // no sibling callback can run concurrently on the same serial queue.
+            return;
+        }
+        // SAFETY: `self.0` is a live serial dispatch queue, `context` is unused, `noop_barrier` is
+        // a valid `extern "C"` function, and `is_current()` confirmed we are not on this queue.
         unsafe { dispatch_sync_f(self.0.as_ptr(), ptr::null_mut(), noop_barrier) };
     }
 }
@@ -223,10 +267,47 @@ struct WatchFilter {
     scope: WatchScope,
 }
 
+struct CallbackSlot {
+    cb: Option<EventCallback>,
+    dropped: bool,
+}
+
+/// Restores a taken callback to [`CallbackSlot`] once invocation finishes, or drops it outside the
+/// mutex if [`MacosWatcher`] was dropped while the callback was running.
+struct CallbackGuard<'a> {
+    slot: &'a Mutex<CallbackSlot>,
+    cb: Option<EventCallback>,
+}
+
+impl Drop for CallbackGuard<'_> {
+    fn drop(&mut self) {
+        let Some(cb) = self.cb.take() else {
+            return;
+        };
+        let to_drop = {
+            let mut guard = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.dropped {
+                Some(cb)
+            } else {
+                guard.cb = Some(cb);
+                None
+            }
+        };
+        if let Some(cb) = to_drop
+            && catch_unwind(AssertUnwindSafe(|| drop(cb))).is_err()
+        {
+            // Never unwind across the `extern "C"` boundary into CoreServices.
+        }
+    }
+}
+
 struct StreamContext {
     active: AtomicBool,
     filter: WatchFilter,
-    callback: Arc<Mutex<Option<EventCallback>>>,
+    // Held here (not vice versa — `DispatchQueue` owns no `StreamContext`, so no cycle) so a
+    // callback running on the queue keeps the queue alive if `MacosWatcher` drops reentrantly.
+    queue: Arc<DispatchQueue>,
+    callback: Arc<Mutex<CallbackSlot>>,
 }
 
 /// Owned, scheduled, and started `FSEventStreamRef`.
@@ -259,17 +340,20 @@ impl Drop for StreamHandle {
 /// queue.
 pub(crate) struct MacosWatcher {
     watches: HashMap<PathBuf, StreamHandle>,
-    queue: DispatchQueue,
-    callback: Arc<Mutex<Option<EventCallback>>>,
+    queue: Arc<DispatchQueue>,
+    callback: Arc<Mutex<CallbackSlot>>,
 }
 
 impl MacosWatcher {
     pub(crate) fn new(callback: EventCallback) -> Result<Self> {
-        let queue = DispatchQueue::new_serial(c"dev.rune.fs-watch")?;
+        let queue = Arc::new(DispatchQueue::new_serial(c"dev.rune.fs-watch")?);
         Ok(Self {
             watches: HashMap::new(),
             queue,
-            callback: Arc::new(Mutex::new(Some(callback))),
+            callback: Arc::new(Mutex::new(CallbackSlot {
+                cb: Some(callback),
+                dropped: false,
+            })),
         })
     }
 
@@ -281,6 +365,7 @@ impl MacosWatcher {
         let ctx = Arc::new(StreamContext {
             active: AtomicBool::new(true),
             filter,
+            queue: Arc::clone(&self.queue),
             callback: Arc::clone(&self.callback),
         });
         let info_arc = Arc::into_raw(Arc::clone(&ctx));
@@ -355,19 +440,25 @@ impl MacosWatcher {
 
 impl Drop for MacosWatcher {
     fn drop(&mut self) {
-        let had_watches = !self.watches.is_empty();
-        self.watches.clear();
-        if had_watches {
-            self.queue.barrier();
+        // Mark dropped before tearing down streams so neither queued callbacks nor an in-flight
+        // callback (which currently owns the taken `EventCallback`) will invoke or restore it.
+        let callback = {
+            let mut slot = self.callback.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.dropped = true;
+            slot.cb.take()
+        };
+        for handle in self.watches.values() {
+            handle.ctx.active.store(false, Ordering::Release);
         }
-        // Drop the caller's callback deterministically outside the lock once the serial queue is
-        // drained so channel receivers disconnect immediately on `Drop`.
-        let callback = self
-            .callback
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        drop(callback);
+        self.watches.clear();
+        // Always run the barrier (no-op when already on `self.queue`) even if `watches` was
+        // emptied by a prior reentrant `unwatch` whose callback frame is still unwinding.
+        self.queue.barrier();
+        if let Some(cb) = callback
+            && catch_unwind(AssertUnwindSafe(|| drop(cb))).is_err()
+        {
+            // Never unwind out of `Drop`.
+        }
     }
 }
 
@@ -468,12 +559,19 @@ unsafe extern "C" fn stream_callback(
     {
         return;
     }
+    let ctx_ptr = client_callback_info.cast::<StreamContext>().cast_const();
     // SAFETY: `client_callback_info` is retained by `FSEventStreamContext::{retain, release}` for
-    // the lifetime of the stream, including this callback invocation.
-    let ctx = unsafe { &*client_callback_info.cast::<StreamContext>() };
+    // the lifetime of the stream. Taking an owned `Arc` clone keeps `StreamContext` and its
+    // `DispatchQueue` alive until this callback returns even if a reentrant `unwatch` or `Drop`
+    // releases the `FSEventStream`. Declared before `_queue_guard` so `ACTIVE_QUEUE` resets first.
+    let ctx = unsafe {
+        Arc::increment_strong_count(ctx_ptr);
+        Arc::from_raw(ctx_ptr)
+    };
     if !ctx.active.load(Ordering::Acquire) {
         return;
     }
+    let _queue_guard = ActiveQueueGuard::enter(&ctx.queue);
     // SAFETY: `kFSEventStreamCreateFlagUseCFTypes` is not set, so CoreServices passes `num_events`
     // NUL-terminated C path pointers and `num_events` `FSEventStreamEventFlags` entries valid for
     // the duration of this callback.
@@ -483,7 +581,7 @@ unsafe extern "C" fn stream_callback(
             std::slice::from_raw_parts(event_flags, num_events),
         )
     };
-    if catch_unwind(AssertUnwindSafe(|| dispatch_batch(ctx, raw_paths, flags))).is_err() {
+    if catch_unwind(AssertUnwindSafe(|| dispatch_batch(&ctx, raw_paths, flags))).is_err() {
         // Never unwind across the `extern "C"` boundary into CoreServices.
     }
 }
@@ -517,14 +615,32 @@ fn dispatch_batch(ctx: &StreamContext, raw_paths: &[*const c_char], flags: &[u32
     if events.is_empty() || !ctx.active.load(Ordering::Acquire) {
         return;
     }
-    if let Ok(mut slot) = ctx.callback.lock()
-        && let Some(cb) = slot.as_mut()
-    {
-        for event in events {
-            if !ctx.active.load(Ordering::Acquire) {
-                break;
-            }
-            cb(Ok(event));
+    // Take the callback out of the mutex before calling it so reentrant `unwatch` / `Drop` cannot
+    // deadlock on `CallbackSlot` and a panicking callback cannot poison the mutex.
+    let cb = {
+        let mut slot = ctx.callback.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.dropped {
+            None
+        } else {
+            slot.cb.take()
+        }
+    };
+    let Some(cb) = cb else {
+        return;
+    };
+    let mut cb_guard = CallbackGuard {
+        slot: &ctx.callback,
+        cb: Some(cb),
+    };
+    for event in events {
+        if !ctx.active.load(Ordering::Acquire) {
+            break;
+        }
+        let Some(cb) = cb_guard.cb.as_mut() else {
+            break;
+        };
+        if catch_unwind(AssertUnwindSafe(|| cb(Ok(event)))).is_err() {
+            // Never unwind across `extern "C"`; keep the callback restored for later events.
         }
     }
 }
@@ -625,174 +741,5 @@ fn push_event_for_flags(
     }
     if modified {
         events.push(WatchEvent::new(EventKind::Modify, vec![logical_path]));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn dir_filter(recursive: bool) -> WatchFilter {
-        WatchFilter {
-            canonical_dir: PathBuf::from("/private/var/root"),
-            scope: WatchScope::Directory {
-                logical_dir: PathBuf::from("/var/root"),
-                recursive,
-            },
-        }
-    }
-
-    fn file_filter() -> WatchFilter {
-        WatchFilter {
-            canonical_dir: PathBuf::from("/private/var/root"),
-            scope: WatchScope::SingleFile {
-                watched_path: PathBuf::from("/var/root/target.txt"),
-                file_name: OsString::from("target.txt"),
-            },
-        }
-    }
-
-    #[test]
-    fn resolve_event_path_maps_logical_prefix_and_filters_scope() {
-        let rec = dir_filter(true);
-        assert_eq!(
-            resolve_event_path(&rec, Path::new("/private/var/root")),
-            Some((PathBuf::from("/var/root"), true))
-        );
-        assert_eq!(
-            resolve_event_path(&rec, Path::new("/private/var/root/a/b.txt")),
-            Some((PathBuf::from("/var/root/a/b.txt"), false))
-        );
-        assert_eq!(resolve_event_path(&rec, Path::new("/private/var/root-other/a.txt")), None);
-
-        let flat = dir_filter(false);
-        assert_eq!(
-            resolve_event_path(&flat, Path::new("/private/var/root/direct.txt")),
-            Some((PathBuf::from("/var/root/direct.txt"), false))
-        );
-        assert_eq!(resolve_event_path(&flat, Path::new("/private/var/root/sub/deep.txt")), None);
-
-        let single = file_filter();
-        assert_eq!(
-            resolve_event_path(&single, Path::new("/private/var/root/target.txt")),
-            Some((PathBuf::from("/var/root/target.txt"), false))
-        );
-        assert_eq!(resolve_event_path(&single, Path::new("/private/var/root/other.txt")), None);
-        assert_eq!(
-            resolve_event_path(&single, Path::new("/private/var/root/sub/target.txt")),
-            None
-        );
-        assert_eq!(resolve_event_path(&single, Path::new("/private/var/root")), None);
-    }
-
-    #[test]
-    fn push_event_for_flags_handles_coalesced_bits_and_rescans() {
-        let rec = dir_filter(true);
-        let mut events = Vec::new();
-        let mut rescan = false;
-
-        push_event_for_flags(
-            &rec,
-            Path::new("/private/var/root/a.txt"),
-            EVENT_FLAG_ITEM_CREATED | EVENT_FLAG_ITEM_MODIFIED,
-            &mut events,
-            &mut rescan,
-            || unreachable!("exists check not needed without ItemRemoved"),
-        );
-        assert!(!rescan);
-        assert_eq!(
-            events,
-            vec![
-                WatchEvent::new(EventKind::Create, vec![PathBuf::from("/var/root/a.txt")]),
-                WatchEvent::new(EventKind::Modify, vec![PathBuf::from("/var/root/a.txt")]),
-            ]
-        );
-
-        events.clear();
-        push_event_for_flags(
-            &rec,
-            Path::new("/private/var/root/a.txt"),
-            EVENT_FLAG_ITEM_CREATED | EVENT_FLAG_ITEM_MODIFIED | EVENT_FLAG_ITEM_REMOVED,
-            &mut events,
-            &mut rescan,
-            || false,
-        );
-        assert_eq!(
-            events,
-            vec![WatchEvent::new(EventKind::Remove, vec![PathBuf::from("/var/root/a.txt")])]
-        );
-
-        events.clear();
-        push_event_for_flags(
-            &rec,
-            Path::new("/private/var/root/a.txt"),
-            EVENT_FLAG_ITEM_CREATED | EVENT_FLAG_ITEM_REMOVED,
-            &mut events,
-            &mut rescan,
-            || true,
-        );
-        assert_eq!(
-            events,
-            vec![
-                WatchEvent::new(EventKind::Remove, vec![PathBuf::from("/var/root/a.txt")]),
-                WatchEvent::new(EventKind::Create, vec![PathBuf::from("/var/root/a.txt")]),
-            ]
-        );
-
-        events.clear();
-        push_event_for_flags(
-            &rec,
-            Path::new("/private/var/root"),
-            EVENT_FLAG_ITEM_CREATED | EVENT_FLAG_ITEM_IS_DIR,
-            &mut events,
-            &mut rescan,
-            || true,
-        );
-        assert!(events.is_empty());
-
-        push_event_for_flags(
-            &rec,
-            Path::new("/private/var/root"),
-            EVENT_FLAG_ITEM_REMOVED | EVENT_FLAG_ITEM_IS_DIR,
-            &mut events,
-            &mut rescan,
-            || unreachable!("exists check not needed for clean ItemRemoved"),
-        );
-        assert_eq!(
-            events,
-            vec![WatchEvent::new(EventKind::Remove, vec![PathBuf::from("/var/root")])]
-        );
-
-        events.clear();
-        push_event_for_flags(
-            &rec,
-            Path::new("/private/var/root/a.txt"),
-            EVENT_FLAG_HISTORY_DONE,
-            &mut events,
-            &mut rescan,
-            || unreachable!(),
-        );
-        assert!(events.is_empty());
-        assert!(!rescan);
-
-        push_event_for_flags(
-            &dir_filter(false),
-            Path::new("/private/var/root/sub/deep"),
-            EVENT_FLAG_MUST_SCAN_SUBDIRS,
-            &mut events,
-            &mut rescan,
-            || unreachable!(),
-        );
-        assert!(!rescan);
-
-        push_event_for_flags(
-            &file_filter(),
-            Path::new("/"),
-            EVENT_FLAG_USER_DROPPED,
-            &mut events,
-            &mut rescan,
-            || unreachable!(),
-        );
-        assert!(rescan);
     }
 }

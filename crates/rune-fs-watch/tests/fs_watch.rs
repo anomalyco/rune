@@ -711,3 +711,143 @@ fn macos_fsevents_is_event_driven_and_filters_non_recursive_and_single_file() {
     drop(watcher);
     assert_disconnected(&rx, Duration::from_millis(500));
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_follow_symlinks_selects_poll_backend() {
+    let default_watcher = Watcher::with_config(
+        |_| {},
+        rune_fs_watch::WatchConfig::new().follow_symlinks(false),
+    )
+    .expect("create default macos watcher");
+    assert!(default_watcher.is_event_driven());
+    assert!(format!("{default_watcher:?}").contains("macos-fsevents"));
+
+    let symlink_watcher = Watcher::with_config(
+        |_| {},
+        rune_fs_watch::WatchConfig::new().follow_symlinks(true),
+    )
+    .expect("create follow_symlinks macos watcher");
+    assert!(!symlink_watcher.is_event_driven());
+    assert!(format!("{symlink_watcher:?}").contains("poll"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_reentrant_unwatch_and_drop_do_not_deadlock() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    let tmp = TempDir::new("macos-reentrant");
+    let root = tmp.path();
+
+    // (i) Callback calls `unwatch` on its own `Watcher`.
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let did_unwatch = Arc::new(AtomicBool::new(false));
+    let unwatch_slot: Arc<Mutex<Option<Watcher>>> = Arc::new(Mutex::new(None));
+    let cb_slot = Arc::clone(&unwatch_slot);
+    let cb_did = Arc::clone(&did_unwatch);
+    let cb_root = root.to_path_buf();
+    let watcher = Watcher::new(move |event| {
+        if let Ok(ref ev) = event
+            && has_file_name(ev, "unwatch.txt")
+            && !cb_did.swap(true, Ordering::SeqCst)
+        {
+            {
+                let mut guard = cb_slot.lock().expect("lock unwatch_slot");
+                if let Some(w) = guard.as_mut() {
+                    w.unwatch(&cb_root).expect("reentrant unwatch");
+                }
+            }
+            done_tx.send(()).ok();
+        }
+    })
+    .expect("create watcher for reentrant unwatch");
+    {
+        let mut guard = unwatch_slot.lock().expect("lock unwatch_slot");
+        guard
+            .insert(watcher)
+            .watch(root, RecursiveMode::NonRecursive)
+            .expect("watch root for reentrant unwatch");
+    }
+    fs::write(root.join("unwatch.txt"), "go").expect("write unwatch.txt");
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reentrant unwatch timed out or deadlocked");
+    let leftover = unwatch_slot.lock().expect("lock unwatch_slot").take();
+    drop(leftover);
+
+    // (ii) Callback drops its own `Watcher`.
+    let (drop_done_tx, drop_done_rx) = mpsc::channel::<()>();
+    let (life_tx, life_rx) = mpsc::channel::<Result<WatchEvent>>();
+    let drop_slot: Arc<Mutex<Option<Watcher>>> = Arc::new(Mutex::new(None));
+    let cb_drop_slot = Arc::clone(&drop_slot);
+    let watcher = Watcher::new(move |event| {
+        let is_drop = event.as_ref().is_ok_and(|ev| has_file_name(ev, "drop.txt"));
+        life_tx.send(event).ok();
+        if is_drop {
+            let owned = cb_drop_slot.lock().expect("lock drop_slot").take();
+            if owned.is_some() {
+                drop(owned);
+                drop_done_tx.send(()).ok();
+            }
+        }
+    })
+    .expect("create watcher for reentrant drop");
+    {
+        let mut guard = drop_slot.lock().expect("lock drop_slot");
+        guard
+            .insert(watcher)
+            .watch(root, RecursiveMode::NonRecursive)
+            .expect("watch root for reentrant drop");
+    }
+    fs::write(root.join("drop.txt"), "bye").expect("write drop.txt");
+    drop_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reentrant drop timed out or deadlocked");
+    assert_disconnected(&life_rx, Duration::from_secs(2));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_callback_panic_does_not_silence_watcher() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempDir::new("macos-panic");
+    let root = tmp.path();
+    let panicked = Arc::new(AtomicBool::new(false));
+    let cb_panicked = Arc::clone(&panicked);
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = Watcher::new(move |event| {
+        if let Ok(ref ev) = event
+            && has_file_name(ev, "panic.txt")
+            && !cb_panicked.swap(true, Ordering::SeqCst)
+        {
+            panic!("intentional watcher callback panic");
+        }
+        tx.send(event).ok();
+    })
+    .expect("create watcher");
+    watcher
+        .watch(root, RecursiveMode::NonRecursive)
+        .expect("watch root");
+
+    fs::write(root.join("panic.txt"), "boom").expect("write panic.txt");
+    let deadline = monotonic_now() + Duration::from_secs(5);
+    while !panicked.load(Ordering::SeqCst) {
+        assert!(
+            monotonic_now() < deadline,
+            "timed out waiting for panicking callback invocation"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    fs::write(root.join("after.txt"), "alive").expect("write after.txt");
+    wait_for(&rx, Duration::from_secs(5), |ev| {
+        has_file_name(ev, "after.txt")
+    });
+
+    drop(watcher);
+    assert_disconnected(&rx, Duration::from_millis(500));
+}
