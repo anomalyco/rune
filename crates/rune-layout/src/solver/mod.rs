@@ -279,6 +279,11 @@ fn fit_content_row_limit(style: &LayoutStyle, inputs: &LayoutInput) -> Option<f3
 #[inline]
 fn canonical_clamped_width_input(style: &LayoutStyle, input: &LayoutInput) -> Option<LayoutInput> {
     let (pct, max_w) = style.clamped_percent_width_cap()?;
+    if let Some(min_w) = style.min_size().width.resolve_to_option(None)
+        && (!min_w.is_finite() || min_w > max_w)
+    {
+        return None;
+    }
     let pw = input.parent_size.width?;
     if !pw.is_finite() || pw < 0.0 {
         return None;
