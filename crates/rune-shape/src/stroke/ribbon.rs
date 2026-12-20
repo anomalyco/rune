@@ -202,7 +202,10 @@ pub(super) fn clear_stroke_scratch() {
         }
     });
     super::contours::clear_contour_scratch();
+    super::joins::clear_joins_scratch();
     crate::planar::clear_planar_scratch();
+    crate::triangulate::clear_triangulate_scratch();
+    crate::triangulate::clear_ear_ring_scratch();
 }
 
 pub(super) fn trim_stroke_scratch() {
@@ -212,14 +215,20 @@ pub(super) fn trim_stroke_scratch() {
         }
     });
     super::contours::trim_contour_scratch_active();
+    super::joins::trim_joins_scratch_active();
     crate::planar::trim_planar_scratch(ACTIVE_TRIM_PTS);
+    crate::triangulate::trim_triangulate_scratch_active();
+    crate::triangulate::trim_ear_ring_scratch_active();
 }
 
 #[cfg(test)]
 pub(crate) fn stroke_scratch_bytes() -> usize {
     STROKE_SCRATCH.with(|cell| cell.borrow().heap_bytes())
         + super::contours::contour_scratch_bytes()
+        + super::joins::joins_scratch_bytes()
         + crate::planar::planar_scratch_bytes()
+        + crate::triangulate::triangulate_scratch_bytes()
+        + crate::triangulate::ear_ring_scratch_bytes()
 }
 
 pub(super) fn with_stroke_scratch<R>(f: impl FnOnce(&mut StrokeScratch) -> R) -> R {
@@ -760,4 +769,82 @@ pub(super) fn emit_cap_arc(
     }
     let mask = if first_arc { 0b011 } else { 0b010 };
     push_tri_checked(verts, tris, start_v, prev_v, end_v, mask)
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use std::f64::consts::TAU;
+
+    use crate::triangulate::{
+        ear_ring_scratch_bytes, triangulate_compound, triangulate_scratch_bytes,
+    };
+    use crate::{FillRule, clear_stroke_scratch, trim_stroke_scratch};
+
+    use super::stroke_scratch_bytes;
+    use super::super::joins::{extract_snapped_boundary_loops, joins_scratch_bytes};
+
+    fn wavy_ring(n: usize, base_r: f64) -> Vec<[f32; 2]> {
+        (0..n)
+            .map(|i| {
+                let a = TAU * (i as f64) / (n as f64);
+                let r = base_r + 15.0 * (6.0 * a).sin();
+                [(250.0 + r * a.cos()) as f32, (250.0 + r * a.sin()) as f32]
+            })
+            .collect()
+    }
+
+    fn populate_all(tri_count: usize, ring_n: usize) {
+        let verts: Vec<[f32; 2]> =
+            (0..tri_count * 3).map(|i| [i as f32, (i % 3) as f32]).collect();
+        let tris: Vec<([usize; 3], u32)> =
+            (0..tri_count).map(|i| ([i * 3, i * 3 + 1, i * 3 + 2], 0b111)).collect();
+        let loops = extract_snapped_boundary_loops(&verts, &tris, [0.0, 0.0]);
+        assert_eq!(loops.len(), tri_count);
+
+        let outer = wavy_ring(ring_n, 200.0);
+        let hole = wavy_ring(ring_n, 100.0);
+        let (out_verts, out_tris) = triangulate_compound(&[outer, hole], FillRule::EvenOdd);
+        assert!(!out_verts.is_empty() && !out_tris.is_empty());
+    }
+
+    #[test]
+    fn explicit_stroke_scratch_trim_and_clear_cover_joins_triangulate_and_ear_ring_pools() {
+        clear_stroke_scratch();
+        assert_eq!(stroke_scratch_bytes(), 0);
+
+        // Above ACTIVE_TRIM_* (1_024) yet within MAX_RETAINED_* (4_096) so the Drop guard retains
+        // each pool's allocation until explicit trim/clear runs.
+        populate_all(500, 1_100);
+        let (j_peak, t_peak, e_peak) =
+            (joins_scratch_bytes(), triangulate_scratch_bytes(), ear_ring_scratch_bytes());
+        let peak = stroke_scratch_bytes();
+        assert!(j_peak > 0 && t_peak > 0 && e_peak > 0);
+        assert!(peak >= j_peak + t_peak + e_peak);
+
+        trim_stroke_scratch();
+        let (j_trim, t_trim, e_trim) =
+            (joins_scratch_bytes(), triangulate_scratch_bytes(), ear_ring_scratch_bytes());
+        let trimmed = stroke_scratch_bytes();
+        assert!(j_trim < j_peak, "joins scratch must shrink on trim ({j_peak} -> {j_trim})");
+        assert!(t_trim < t_peak, "triangulate scratch must shrink on trim ({t_peak} -> {t_trim})");
+        assert!(e_trim < e_peak, "ear-ring scratch must shrink on trim ({e_peak} -> {e_trim})");
+        assert!(trimmed < peak, "total stroke scratch must shrink on trim ({peak} -> {trimmed})");
+
+        // Re-populate with warm counts (<= 1_024, ring >= BVH_MIN_RING = 32) so all three pools
+        // hold retained bytes right before hidden-window clear_stroke_scratch().
+        populate_all(40, 40);
+        assert!(joins_scratch_bytes() > 0);
+        assert!(triangulate_scratch_bytes() > 0);
+        assert!(ear_ring_scratch_bytes() > 0);
+        assert!(
+            stroke_scratch_bytes()
+                >= joins_scratch_bytes() + triangulate_scratch_bytes() + ear_ring_scratch_bytes()
+        );
+
+        clear_stroke_scratch();
+        assert_eq!(joins_scratch_bytes(), 0);
+        assert_eq!(triangulate_scratch_bytes(), 0);
+        assert_eq!(ear_ring_scratch_bytes(), 0);
+        assert_eq!(stroke_scratch_bytes(), 0);
+    }
 }

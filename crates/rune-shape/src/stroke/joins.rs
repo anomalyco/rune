@@ -76,6 +76,13 @@ impl BoundaryLoopScratch {
     fn clear_all(&mut self) {
         *self = Self::new();
     }
+
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.head.capacity() * size_of::<u32>()
+            + self.edges.capacity() * size_of::<(u32, u32)>()
+    }
 }
 
 rune_core::tls::thread_local! {
@@ -84,7 +91,7 @@ rune_core::tls::thread_local! {
     static JOINS_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
 
-fn clear_joins_scratch() {
+pub(super) fn clear_joins_scratch() {
     JOINS_SCRATCH
         .try_with(|cell| {
             if let Ok(mut scratch) = cell.try_borrow_mut() {
@@ -94,7 +101,7 @@ fn clear_joins_scratch() {
         .ok();
 }
 
-fn trim_joins_scratch_active() {
+pub(super) fn trim_joins_scratch_active() {
     JOINS_SCRATCH
         .try_with(|cell| {
             if let Ok(mut scratch) = cell.try_borrow_mut() {
@@ -102,6 +109,13 @@ fn trim_joins_scratch_active() {
             }
         })
         .ok();
+}
+
+#[cfg(test)]
+pub(super) fn joins_scratch_bytes() -> usize {
+    JOINS_SCRATCH
+        .try_with(|cell| cell.try_borrow().map_or(0, |s| s.heap_bytes()))
+        .unwrap_or(0)
 }
 
 fn with_joins_scratch<R>(f: impl FnOnce(&mut BoundaryLoopScratch) -> R) -> R {

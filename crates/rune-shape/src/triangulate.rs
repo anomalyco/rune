@@ -19,6 +19,9 @@ use super::planar::{
     self, cross2, extract_boundary_loops, has_intersections_or_touches, is_filled, loop_area2,
     scale_eps, signed_area2, winding_number, winding_number_indexed,
 };
+pub(crate) use bvh::{clear_ear_ring_scratch, trim_ear_ring_scratch_active};
+#[cfg(test)]
+pub(crate) use bvh::ear_ring_scratch_bytes;
 use ring::{ear_clip_ring, insert_loop_edges, stitch_holes};
 
 const MAX_FAST_COORD: f32 = 1e14;
@@ -90,6 +93,18 @@ impl TriangulateScratch {
     fn clear_all(&mut self) {
         *self = Self::new();
     }
+
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.outer_meta.capacity() * size_of::<(f64, [f64; 4])>()
+            + (self.hole_head.capacity()
+                + self.hole_tail.capacity()
+                + self.hole_next.capacity()
+                + self.hole_indices.capacity())
+                * size_of::<u32>()
+            + self.boundary_edges.capacity() * (size_of::<(usize, usize)>() + 1)
+    }
 }
 
 rune_core::tls::thread_local! {
@@ -98,7 +113,7 @@ rune_core::tls::thread_local! {
     static TRIANGULATE_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
 
-fn clear_triangulate_scratch() {
+pub(crate) fn clear_triangulate_scratch() {
     TRIANGULATE_SCRATCH
         .try_with(|cell| {
             if let Ok(mut scratch) = cell.try_borrow_mut() {
@@ -108,7 +123,7 @@ fn clear_triangulate_scratch() {
         .ok();
 }
 
-fn trim_triangulate_scratch_active() {
+pub(crate) fn trim_triangulate_scratch_active() {
     TRIANGULATE_SCRATCH
         .try_with(|cell| {
             if let Ok(mut scratch) = cell.try_borrow_mut() {
@@ -116,6 +131,13 @@ fn trim_triangulate_scratch_active() {
             }
         })
         .ok();
+}
+
+#[cfg(test)]
+pub(crate) fn triangulate_scratch_bytes() -> usize {
+    TRIANGULATE_SCRATCH
+        .try_with(|cell| cell.try_borrow().map_or(0, |s| s.heap_bytes()))
+        .unwrap_or(0)
 }
 
 fn with_triangulate_scratch<R>(f: impl FnOnce(&mut TriangulateScratch) -> R) -> R {

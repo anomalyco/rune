@@ -77,6 +77,14 @@ impl FlatBvh {
         trim_vec(&mut self.order, max_cap);
     }
 
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.boxes.capacity() * size_of::<[f64; 4]>()
+            + (self.leaf_of.capacity() + self.leaf_to_item.capacity()) * size_of::<u32>()
+            + self.order.capacity() * size_of::<(u64, u32)>()
+    }
+
     /// Rebuilds this BVH in place over `item_boxes` (each `[min_x, max_x, min_y, max_y]`),
     /// reusing its internal buffers and ordering leaves by 64-bit Morton Z-code of each center.
     pub(super) fn rebuild_into(&mut self, item_boxes: &[[f64; 4]]) {
@@ -309,6 +317,23 @@ impl EarRingScratch {
     pub(super) fn clear_all(&mut self) {
         *self = Self::new();
     }
+
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        (self.prev.capacity()
+            + self.next.capacity()
+            + self.watch_epoch.capacity()
+            + self.watcher_head.capacity()
+            + self.watcher_tail.capacity()
+            + self.ear_queue.capacity())
+            * size_of::<u32>()
+            + (self.vert_boxes.capacity() + self.edge_boxes.capacity()) * size_of::<[f64; 4]>()
+            + (self.alive.capacity() + self.in_queue.capacity()) * size_of::<bool>()
+            + self.watcher_nodes.capacity() * size_of::<(u32, u32, u32)>()
+            + self.vert_bvh.heap_bytes()
+            + self.edge_bvh.heap_bytes()
+    }
 }
 
 rune_core::tls::thread_local! {
@@ -317,7 +342,7 @@ rune_core::tls::thread_local! {
     static EAR_RING_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
 
-fn clear_ear_ring_scratch() {
+pub(crate) fn clear_ear_ring_scratch() {
     EAR_RING_SCRATCH
         .try_with(|cell| {
             if let Ok(mut scratch) = cell.try_borrow_mut() {
@@ -327,7 +352,7 @@ fn clear_ear_ring_scratch() {
         .ok();
 }
 
-fn trim_ear_ring_scratch_active() {
+pub(crate) fn trim_ear_ring_scratch_active() {
     EAR_RING_SCRATCH
         .try_with(|cell| {
             if let Ok(mut scratch) = cell.try_borrow_mut() {
@@ -335,6 +360,13 @@ fn trim_ear_ring_scratch_active() {
             }
         })
         .ok();
+}
+
+#[cfg(test)]
+pub(crate) fn ear_ring_scratch_bytes() -> usize {
+    EAR_RING_SCRATCH
+        .try_with(|cell| cell.try_borrow().map_or(0, |s| s.heap_bytes()))
+        .unwrap_or(0)
 }
 
 pub(super) fn with_ear_ring_scratch<R>(f: impl FnOnce(&mut EarRingScratch) -> R) -> R {
