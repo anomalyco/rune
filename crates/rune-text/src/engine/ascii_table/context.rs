@@ -14,6 +14,7 @@ pub(super) const MAX_CTX_BACK: usize = 6;
 pub(super) const MAX_CTX_REST: usize = 4;
 pub(super) const MAX_CTX_LOOK: usize = 6;
 pub(super) const MAX_CONTEXT_RULES: usize = 64;
+pub(super) const MAX_IGNORE_RULES: usize = 32;
 
 /// A single bounded contextual rule anchored at `bytes[i]`.
 ///
@@ -29,6 +30,8 @@ pub(super) struct ContextRule {
     pub back_len: u8,
     pub rest_len: u8,
     pub look_len: u8,
+    /// Bitmask into `ContextRuleSet::ignores` of preceding `ignore sub` rules in the same lookup.
+    pub ignore_mask: u32,
     pub back: [u128; MAX_CTX_BACK],
     pub rest: [u128; MAX_CTX_REST],
     pub look: [u128; MAX_CTX_LOOK],
@@ -47,6 +50,12 @@ pub(super) const fn normalize_byte(byte: u8) -> u8 {
 const fn matches_slot(mask: u128, raw: u8) -> bool {
     let b = normalize_byte(raw);
     (matches!(b, ASCII_START..=ASCII_END) || b == b'\r' || b == b'\n') && has_byte(mask, b)
+}
+
+/// Tests `raw` strictly against printable ASCII (`0x20..=0x7E`) without normalizing `\t` to `' '`.
+#[inline]
+const fn matches_exact_printable(mask: u128, raw: u8) -> bool {
+    raw >= ASCII_START && raw <= ASCII_END && has_byte(mask, raw)
 }
 
 /// Computes the union of immediate-neighbour slot masks (`bytes[i - 1]` and `bytes[i + 1]`).
@@ -91,7 +100,8 @@ pub(super) fn push_or_merge_rule(rules: &mut Vec<ContextRule>, mut rule: Context
         &rule.look,
     );
     for existing in rules.iter_mut() {
-        if existing.back_len == rule.back_len
+        if existing.ignore_mask == rule.ignore_mask
+            && existing.back_len == rule.back_len
             && existing.rest_len == rule.rest_len
             && existing.look_len == rule.look_len
             && existing.back[..bl] == rule.back[..bl]
@@ -110,6 +120,40 @@ pub(super) fn push_or_merge_rule(rules: &mut Vec<ContextRule>, mut rule: Context
     true
 }
 
+/// Inserts a single-input `ignore sub` rule by exact equality, returning its mask bit or `None`
+/// (fail closed) when out of bounds, empty, or at [`MAX_IGNORE_RULES`].
+pub(super) fn push_ignore_rule(
+    ignores: &mut Vec<ContextRule>,
+    mut rule: ContextRule,
+) -> Option<u32> {
+    let bl = usize::from(rule.back_len);
+    let ll = usize::from(rule.look_len);
+    if rule.rest_len != 0 || bl > MAX_CTX_BACK || ll > MAX_CTX_LOOK || rule.in0 == 0 {
+        return None;
+    }
+    rule.adj_mask = 0;
+    rule.ignore_mask = 0;
+    rule.back[bl..].fill(0);
+    rule.rest.fill(0);
+    rule.look[ll..].fill(0);
+    for (idx, existing) in ignores.iter().enumerate() {
+        if existing.in0 == rule.in0
+            && existing.back_len == rule.back_len
+            && existing.look_len == rule.look_len
+            && existing.back[..bl] == rule.back[..bl]
+            && existing.look[..ll] == rule.look[..ll]
+        {
+            return Some(1_u32 << idx);
+        }
+    }
+    if ignores.len() >= MAX_IGNORE_RULES {
+        return None;
+    }
+    let bit = 1_u32 << ignores.len();
+    ignores.push(rule);
+    Some(bit)
+}
+
 /// Compact indexed set of up to 64 audited contextual rules for fast per-run rejection.
 #[derive(Debug)]
 pub(crate) struct ContextRuleSet {
@@ -117,18 +161,25 @@ pub(crate) struct ContextRuleSet {
     pub(crate) adj_union_mask: u128,
     slot_rules: [u64; ASCII_COUNT],
     rules: Box<[ContextRule]>,
+    ignores: Box<[ContextRule]>,
 }
 
 impl ContextRuleSet {
-    /// Finalizes audited rules against the final `eligible` mask, dropping unreachable rules.
+    /// Finalizes audited rules against the final `eligible` mask, dropping unreachable rules and
+    /// compacting any referenced exact-ASCII `ignore sub` guards (clearing bits of dropped ones).
     ///
     /// Returns `None` when no rule remains active.
-    pub(super) fn from_audited(raw: Vec<ContextRule>, eligible: u128) -> Option<Box<Self>> {
+    pub(super) fn from_audited(
+        raw: Vec<ContextRule>,
+        raw_ignores: Vec<ContextRule>,
+        eligible: u128,
+    ) -> Option<Box<Self>> {
         let printable_eligible = eligible & PRINTABLE_MASK;
         let mut rules = Vec::with_capacity(raw.len().min(MAX_CONTEXT_RULES));
         let mut slot_rules = [0_u64; ASCII_COUNT];
         let mut anchor_mask = 0_u128;
         let mut adj_union_mask = 0_u128;
+        let mut referenced_ignores = 0_u32;
 
         'next_rule: for mut rule in raw {
             if rules.len() >= MAX_CONTEXT_RULES {
@@ -182,19 +233,71 @@ impl ContextRuleSet {
                 slot_rules[usize::from(b - ASCII_START)] |= bit;
                 rem &= rem - 1;
             }
+            referenced_ignores |= rule.ignore_mask;
             rules.push(rule);
         }
 
         if rules.is_empty() {
-            None
-        } else {
-            Some(Box::new(Self {
-                anchor_mask,
-                adj_union_mask,
-                slot_rules,
-                rules: rules.into_boxed_slice(),
-            }))
+            return None;
         }
+
+        let mut ignores = Vec::new();
+        if referenced_ignores != 0 {
+            let mut bit_map = [0_u32; MAX_IGNORE_RULES];
+            'next_ign: for (old_idx, mut ign) in
+                raw_ignores.into_iter().take(MAX_IGNORE_RULES).enumerate()
+            {
+                if (referenced_ignores & (1_u32 << old_idx)) == 0 {
+                    continue;
+                }
+                let bl = usize::from(ign.back_len);
+                let ll = usize::from(ign.look_len);
+                if bl > MAX_CTX_BACK || ign.rest_len != 0 || ll > MAX_CTX_LOOK {
+                    continue;
+                }
+                ign.in0 &= printable_eligible;
+                if ign.in0 == 0 {
+                    continue;
+                }
+                for slot in &mut ign.back[..bl] {
+                    *slot &= printable_eligible;
+                    if *slot == 0 {
+                        continue 'next_ign;
+                    }
+                }
+                ign.back[bl..].fill(0);
+                ign.rest.fill(0);
+                for slot in &mut ign.look[..ll] {
+                    *slot &= printable_eligible;
+                    if *slot == 0 {
+                        continue 'next_ign;
+                    }
+                }
+                ign.look[ll..].fill(0);
+                ign.adj_mask = 0;
+                ign.ignore_mask = 0;
+                bit_map[old_idx] = 1_u32 << ignores.len();
+                ignores.push(ign);
+            }
+            for rule in &mut rules {
+                let mut rem = rule.ignore_mask;
+                let mut mapped = 0_u32;
+                while rem != 0 {
+                    let bit = rem.trailing_zeros() as usize;
+                    mapped |= bit_map[bit];
+                    rem &= rem - 1;
+                }
+                rule.ignore_mask = mapped;
+            }
+        }
+
+        Some(Box::new(Self {
+            anchor_mask,
+            adj_union_mask,
+            slot_rules,
+            rules: rules.into_boxed_slice(),
+            ignores: ignores.into_boxed_slice(),
+        }))
     }
 
     /// Returns `(active_rule_bits, active_in0_mask)` for a run with byte-presence `used_mask`.
@@ -232,7 +335,26 @@ impl ContextRuleSet {
         (active, active_in0)
     }
 
-    /// Returns `true` if any rule in `cand` matches `bytes` anchored at `i`.
+    #[inline]
+    fn ignores_at(&self, bytes: &[u8], i: usize, mut mask: u32) -> bool {
+        let Some(&raw) = bytes.get(i) else {
+            return false;
+        };
+        if raw < ASCII_START || raw > ASCII_END {
+            return false;
+        }
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            let ign = &self.ignores[idx];
+            if has_byte(ign.in0, raw) && rule_matches_exact_at(ign, bytes, i) {
+                return true;
+            }
+            mask &= mask - 1;
+        }
+        false
+    }
+
+    /// Returns `true` if any non-ignored rule in `cand` matches `bytes` anchored at `i`.
     #[inline]
     pub(super) fn matches_any_at(&self, bytes: &[u8], i: usize, cand: u64) -> bool {
         let Some(&raw) = bytes.get(i) else {
@@ -245,7 +367,10 @@ impl ContextRuleSet {
         let mut mask = cand & self.slot_rules[usize::from(b - ASCII_START)];
         while mask != 0 {
             let idx = mask.trailing_zeros() as usize;
-            if rule_matches_at(&self.rules[idx], bytes, i) {
+            let rule = &self.rules[idx];
+            if rule_matches_at(rule, bytes, i)
+                && (rule.ignore_mask == 0 || !self.ignores_at(bytes, i, rule.ignore_mask))
+            {
                 return true;
             }
             mask &= mask - 1;
@@ -253,7 +378,7 @@ impl ContextRuleSet {
         false
     }
 
-    /// Returns the longest matching rule's `(1 + rest_len).max(2)` at `i`, or `0` on no match.
+    /// Returns the longest non-ignored matching rule's `(1 + rest_len).max(2)` at `i`, or `0`.
     #[inline]
     pub(super) fn max_match_input_len_at(&self, bytes: &[u8], i: usize, cand: u64) -> usize {
         let Some(&raw) = bytes.get(i) else {
@@ -268,7 +393,9 @@ impl ContextRuleSet {
         while mask != 0 {
             let idx = mask.trailing_zeros() as usize;
             let rule = &self.rules[idx];
-            if rule_matches_at(rule, bytes, i) {
+            if rule_matches_at(rule, bytes, i)
+                && (rule.ignore_mask == 0 || !self.ignores_at(bytes, i, rule.ignore_mask))
+            {
                 best = best.max((1 + usize::from(rule.rest_len)).max(2));
             }
             mask &= mask - 1;
@@ -276,16 +403,43 @@ impl ContextRuleSet {
         best
     }
 
-    /// Total heap bytes owned by this boxed rule set (struct plus rule slice).
+    /// Total heap bytes owned by this boxed rule set (struct plus rule and ignore slices).
     #[inline]
     pub(super) fn heap_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + std::mem::size_of_val(&*self.rules)
+        std::mem::size_of::<Self>()
+            + std::mem::size_of_val(&*self.rules)
+            + std::mem::size_of_val(&*self.ignores)
     }
 
     #[cfg(test)]
     pub(super) fn rule_count(&self) -> usize {
         self.rules.len()
     }
+
+    #[cfg(test)]
+    pub(super) fn ignore_count(&self) -> usize {
+        self.ignores.len()
+    }
+}
+
+#[inline]
+fn rule_matches_exact_at(rule: &ContextRule, bytes: &[u8], i: usize) -> bool {
+    let bl = usize::from(rule.back_len);
+    let ll = usize::from(rule.look_len);
+    if i < bl || bytes.len().saturating_sub(i) < 1 + ll {
+        return false;
+    }
+    for k in 0..bl {
+        if !matches_exact_printable(rule.back[k], bytes[i - 1 - k]) {
+            return false;
+        }
+    }
+    for k in 0..ll {
+        if !matches_exact_printable(rule.look[k], bytes[i + 1 + k]) {
+            return false;
+        }
+    }
+    true
 }
 
 #[inline]

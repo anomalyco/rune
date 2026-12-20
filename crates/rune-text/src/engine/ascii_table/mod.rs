@@ -70,10 +70,12 @@ pub(crate) const MAX_SEGMENT_PAD: u8 = 24;
 /// Maximum byte distance between any two bytes matched by a single [`AsciiShapeTable::can_shape`]
 /// rejection (`17 - 1 = 16` bytes: `MAX_CTX_BACK + MAX_CTX_REST + MAX_CTX_LOOK`).
 ///
-/// Soundness invariant: `can_shape` checks only strictly positive, contiguous, anchor-free
-/// predicates (single-byte `eligible_mask`, 2-byte pairs, and bounded positive `ContextRule`s).
-/// If `old` is certified and `new` matches `old` outside `[start, old_end)` / `[start, new_end)`,
-/// any new rejection in `new` lies within `MAX_CONTEXT_PAD` bytes on either side of the edit.
+/// Soundness invariant: `can_shape` checks only contiguous, anchor-free predicates (single-byte
+/// `eligible_mask`, 2-byte pairs, and bounded `ContextRule`s, optionally suppressed by exact-ASCII
+/// `ignore sub` guards with `back_len <= MAX_CTX_BACK`, `rest_len == 0`, `look_len <= MAX_CTX_LOOK`
+/// which can only fail closed at slice edges). If `old` is certified and `new` matches `old`
+/// outside `[start, old_end)` / `[start, new_end)`, any new rejection in `new` lies within
+/// `MAX_CONTEXT_PAD` bytes on either side of the edit.
 pub(crate) const MAX_CONTEXT_PAD: usize =
     context::MAX_CTX_BACK + context::MAX_CTX_REST + context::MAX_CTX_LOOK;
 
@@ -1078,7 +1080,8 @@ fn build_inner(
             &reachable,
         ))
     });
-    let context_rules = ContextRuleSet::from_audited(st.context_rules, st.eligible);
+    let context_rules =
+        ContextRuleSet::from_audited(st.context_rules, st.ignore_rules, st.eligible);
     let (ctx_anchor_mask, ctx_adj_union_mask) = context_rules
         .as_deref()
         .map_or((0, 0), |ctx| (ctx.anchor_mask, ctx.adj_union_mask));

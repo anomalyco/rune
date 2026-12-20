@@ -171,6 +171,7 @@ struct GsubSnapshot {
     edge_unsafe: u128,
     fallback_next_mask: [u128; ASCII_COUNT],
     context_rules: Box<[ContextRule]>,
+    ignore_rules: Box<[ContextRule]>,
     any_skip_non_marks: bool,
     nested_unsafe: bool,
     max_back: u8,
@@ -197,6 +198,7 @@ impl GsubSnapshot {
             edge_unsafe: st.edge_unsafe,
             fallback_next_mask: st.fallback_next_mask,
             context_rules: st.context_rules.as_slice().into(),
+            ignore_rules: st.ignore_rules.as_slice().into(),
             any_skip_non_marks: st.any_skip_non_marks,
             nested_unsafe: st.nested_unsafe,
             max_back: st.max_back,
@@ -215,6 +217,8 @@ impl GsubSnapshot {
         st.fallback_next_mask = self.fallback_next_mask;
         st.context_rules.clear();
         st.context_rules.extend_from_slice(&self.context_rules);
+        st.ignore_rules.clear();
+        st.ignore_rules.extend_from_slice(&self.ignore_rules);
         st.any_skip_non_marks = self.any_skip_non_marks;
         st.nested_unsafe = self.nested_unsafe;
         st.max_back = self.max_back;
@@ -233,6 +237,7 @@ impl GsubSnapshot {
 
     fn heap_bytes(&self) -> usize {
         std::mem::size_of_val(&*self.context_rules)
+            + std::mem::size_of_val(&*self.ignore_rules)
             + std::mem::size_of_val(&*self.gsub_nested)
             + std::mem::size_of_val(&*self.reachable_gids)
     }
