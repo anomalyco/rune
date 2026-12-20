@@ -380,6 +380,14 @@ impl Area {
         }
     }
 
+    /// Calls `f` with each contour this area was made from, each closed back to its start, without
+    /// allocating or initializing the nested slice cache returned by [`Self::contours`].
+    #[doc(hidden)]
+    #[inline]
+    pub fn for_each_contour(&self, f: impl FnMut(&[[f32; 2]])) {
+        self.0.contours.for_each(&self.0.verts, f);
+    }
+
     /// The triangulation: vertices, and triangles of three vertex indices with a mask of which
     /// edges (bits 0, 1, 2) lie on the boundary and are antialiased.
     #[doc(hidden)]
