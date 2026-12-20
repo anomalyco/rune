@@ -247,56 +247,12 @@ impl El {
                 .text
                 .as_deref()
                 .is_some_and(|t| t.color != c || !t.inked());
-            if text_changed && let Some(t) = &mut e.text {
+            if text_changed && let Some(t) = e.text.as_deref_mut() {
                 t.color = c;
                 t.set_inked(true);
             }
-            let (update_icon, update_grid) = match e.vis.cold.get() {
-                Some(cold) => (
-                    cold.icon
-                        .as_ref()
-                        .is_some_and(|(_, ic)| *ic != c || !cold.icon_inked),
-                    cold.rare
-                        .get()
-                        .is_some_and(|r| r.grid.is_some() && r.grid_color != Some(c)),
-                ),
-                None => (false, false),
-            };
-            if (update_icon || update_grid)
-                && let Some(cold) = e.vis.cold.get_mut_if_some()
-            {
-                if update_icon && let Some((_, ic)) = &mut cold.icon {
-                    *ic = c;
-                    cold.icon_inked = true;
-                }
-                if update_grid && let Some(rare) = cold.rare.get_mut_if_some() {
-                    rare.grid_color = Some(c);
-                }
-            }
-            if let Some(input_changed) = e.cold.input.as_deref().map(|i| {
-                (!i.placeholder_inked && i.placeholder_color != c.alpha(0.4))
-                    || (!i.caret_inked && i.caret != c)
-                    || (!i.selection_inked && i.selection != c.alpha(0.2))
-            }) {
-                if input_changed
-                    && let Some(i) = e
-                        .cold
-                        .get_mut_if_some()
-                        .and_then(|cold| cold.input.as_deref_mut())
-                {
-                    if !i.placeholder_inked {
-                        i.placeholder_color = c.alpha(0.4);
-                    }
-                    if !i.caret_inked {
-                        i.caret = c;
-                    }
-                    if !i.selection_inked {
-                        i.selection = c.alpha(0.2);
-                    }
-                }
-                if text_changed {
-                    e.sync_input_rich();
-                }
+            if e.vis.cold.0.get().is_some() || e.cold.0.is_some() {
+                e.apply_color_cold(c, text_changed);
             }
         };
         /// Indents the first formatted line of a [`text`](crate::text()), [`rich`], or
@@ -523,6 +479,58 @@ impl El {
         /// the run's own glyphs for its grapheme (contextual forms included).
         [text(t)] advance_in(run: &crate::text::Run, at: usize) =>
             t.cold.advance_in = Some((run.clone(), at));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_color_cold(&mut self, c: Color, text_changed: bool) {
+        let (update_icon, update_grid) = match self.vis.cold.get() {
+            Some(cold) => (
+                cold.icon
+                    .as_ref()
+                    .is_some_and(|(_, ic)| *ic != c || !cold.icon_inked),
+                cold.rare
+                    .get()
+                    .is_some_and(|r| r.grid.is_some() && r.grid_color != Some(c)),
+            ),
+            None => (false, false),
+        };
+        if (update_icon || update_grid)
+            && let Some(cold) = self.vis.cold.get_mut_if_some()
+        {
+            if update_icon && let Some((_, ic)) = &mut cold.icon {
+                *ic = c;
+                cold.icon_inked = true;
+            }
+            if update_grid && let Some(rare) = cold.rare.get_mut_if_some() {
+                rare.grid_color = Some(c);
+            }
+        }
+        if let Some(input_changed) = self.cold.input.as_deref().map(|i| {
+            (!i.placeholder_inked && i.placeholder_color != c.alpha(0.4))
+                || (!i.caret_inked && i.caret != c)
+                || (!i.selection_inked && i.selection != c.alpha(0.2))
+        }) {
+            if input_changed
+                && let Some(i) = self
+                    .cold
+                    .get_mut_if_some()
+                    .and_then(|cold| cold.input.as_deref_mut())
+            {
+                if !i.placeholder_inked {
+                    i.placeholder_color = c.alpha(0.4);
+                }
+                if !i.caret_inked {
+                    i.caret = c;
+                }
+                if !i.selection_inked {
+                    i.selection = c.alpha(0.2);
+                }
+            }
+            if text_changed {
+                self.sync_input_rich();
+            }
+        }
     }
 }
 

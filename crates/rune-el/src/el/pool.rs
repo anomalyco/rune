@@ -7,7 +7,7 @@
 //!   flat lists such as mounted virtual grids),
 //! - Uniquely-owned `SharedBox<TextSpec>` (`Rc<TextSpec>`) allocations (bounded by
 //!   `MAX_TEXT_SPEC_POOL_LEN = 16_384`),
-//! - Exact-length non-secure `TextStr` byte buffers (`1..=96` bytes, bounded by
+//! - Exact-length non-secure `TextStr` `String` buffers (`1..=96` bytes, bounded by
 //!   `MAX_EXACT_STR_POOL_BYTES = 1.5 MiB`), and
 //! - Uniquely-owned `Cold<Handlers>` (`Rc<Handlers>`) allocations (bounded by
 //!   `MAX_HANDLERS_POOL_LEN = 4_096`).
@@ -73,15 +73,16 @@ const MAX_LARGE_CHILDREN_SLOTS: usize = 2;
 /// Maximum exact UTF-8 byte length pooled for non-secure `TextStr::Owned` heap buffers.
 #[doc(hidden)] pub const MAX_EXACT_STR_BUF_LEN: usize = 96;
 
-/// Maximum combined heap bytes (payload + `Vec<u8>` bucket-entry metadata) retained across parked
-/// exact-length `TextStr` byte buffers (`1.5 MiB`).
+/// Maximum combined heap bytes (payload + `String` bucket-entry metadata) retained across parked
+/// exact-length `TextStr` `String` buffers (`1.5 MiB`).
 #[doc(hidden)] pub const MAX_EXACT_STR_POOL_BYTES: usize = 3 << 19;
 
 /// Maximum parked exact-length `TextStr` buffers per byte-length bucket.
 const MAX_EXACT_STR_PER_LEN: usize = 65_536;
 
-/// Per-entry `Vec<u8>` header metadata stored inside each `exact_str_bufs` bucket (`24 B` on 64-bit).
-const EXACT_STR_SLOT_BYTES: usize = std::mem::size_of::<Vec<u8>>();
+/// Per-entry `String` header metadata stored inside each `exact_str_bufs` bucket (`24 B` on 64-bit).
+const EXACT_STR_SLOT_BYTES: usize = std::mem::size_of::<String>();
+const _: () = assert!(std::mem::size_of::<String>() == std::mem::size_of::<Vec<u8>>());
 
 /// Warm floor kept per bucket / sub-pool on active `trim_unused` (`register_thread_trim_hook`).
 const TRIM_KEEP_CHILDREN_PER_BUCKET: usize = 64;
@@ -90,6 +91,14 @@ const TRIM_KEEP_HANDLERS: usize = 64;
 const TRIM_KEEP_STR_BUFS_PER_LEN: usize = 16;
 const FULL_TEXT_SPECS: u8 = 1 << 0;
 const FULL_EXACT_STRS: u8 = 1 << 1;
+const FULL_CHILDREN: u8 = 1 << 2;
+const FULL_TEXT_MASK: u8 = FULL_TEXT_SPECS | FULL_EXACT_STRS;
+const FULL_ALL_MASK: u8 = FULL_TEXT_SPECS | FULL_EXACT_STRS | FULL_CHILDREN;
+const HAS_TEXT_SPECS: u8 = 1 << 3;
+const HAS_EXACT_STRS: u8 = 1 << 4;
+const HAS_CHILDREN: u8 = 1 << 5;
+const HAS_LARGE_CHILDREN: u8 = 1 << 6;
+const HAS_HANDLERS: u8 = 1 << 7;
 const _: () = assert!(TRIM_KEEP_TEXT_SPECS < MAX_TEXT_SPEC_POOL_LEN);
 const _: () = assert!(TRIM_KEEP_STR_BUFS_PER_LEN * MAX_EXACT_STR_BUF_LEN * (MAX_EXACT_STR_BUF_LEN + EXACT_STR_SLOT_BYTES) < MAX_EXACT_STR_POOL_BYTES);
 
@@ -132,12 +141,14 @@ struct ElPool {
     large_children_buf_bytes: usize,
     text_specs: Vec<Rc<TextSpec>>,
     handlers: Vec<Rc<Handlers>>,
-    exact_str_bufs: [Vec<Vec<u8>>; MAX_EXACT_STR_BUF_LEN],
+    exact_str_bufs: [Vec<String>; MAX_EXACT_STR_BUF_LEN],
     exact_str_buf_bytes: usize,
     exact_str_count: usize,
     /// Incremental byte sum of outer `Vec` capacities across `children` (5) and
     /// `exact_str_bufs` (96) so [`Self::retained_bytes`] stays `O(1)`.
     bucket_meta_bytes: usize,
+    state_bits: u8,
+    synced_state_bits: u8,
     hooks_registered: bool,
     lease: procwatch::Lease,
 }
@@ -155,6 +166,8 @@ impl ElPool {
             exact_str_buf_bytes: 0,
             exact_str_count: 0,
             bucket_meta_bytes: 0,
+            state_bits: 0,
+            synced_state_bits: 0,
             hooks_registered: false,
             lease: procwatch::Lease::empty(&EL_POOL_GAUGE),
         }
@@ -237,11 +250,81 @@ impl ElPool {
             .saturating_add(recycle::scratch_bytes())
     }
 
+    #[inline(always)]
+    fn set_state_bit(&mut self, mask: u8, on: bool) {
+        if on {
+            self.state_bits |= mask;
+        } else {
+            self.state_bits &= !mask;
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn debug_assert_state_bits(&self) {
+        let b = self.state_bits;
+        debug_assert_eq!(b & HAS_CHILDREN != 0, self.children_buf_bytes != 0);
+        debug_assert_eq!(
+            b & FULL_CHILDREN != 0,
+            self.children_buf_bytes.saturating_add(std::mem::size_of::<El>())
+                > MAX_CHILDREN_POOL_BYTES,
+        );
+        debug_assert_eq!(b & HAS_LARGE_CHILDREN != 0, self.large_children_buf_bytes != 0);
+        debug_assert_eq!(b & HAS_TEXT_SPECS != 0, !self.text_specs.is_empty());
+        debug_assert_eq!(
+            b & FULL_TEXT_SPECS != 0,
+            self.text_specs.len() >= MAX_TEXT_SPEC_POOL_LEN,
+        );
+        debug_assert_eq!(b & HAS_HANDLERS != 0, !self.handlers.is_empty());
+        debug_assert_eq!(b & HAS_EXACT_STRS != 0, self.exact_str_count != 0);
+        let str_used = self
+            .exact_str_buf_bytes
+            .saturating_add(self.exact_str_count.saturating_mul(EXACT_STR_SLOT_BYTES));
+        if str_used.saturating_add(1 + EXACT_STR_SLOT_BYTES) > MAX_EXACT_STR_POOL_BYTES {
+            debug_assert_ne!(b & FULL_EXACT_STRS, 0);
+        } else if str_used.saturating_add(MAX_EXACT_STR_BUF_LEN + EXACT_STR_SLOT_BYTES)
+            <= MAX_EXACT_STR_POOL_BYTES
+        {
+            debug_assert_eq!(b & FULL_EXACT_STRS, 0);
+        }
+    }
+
+    /// Publishes `state_bits` to the thread-local `EL_POOL_STATE_BITS` cell only on change.
+    #[inline(always)]
+    fn sync_state_bits(&mut self) -> u8 {
+        #[cfg(debug_assertions)]
+        self.debug_assert_state_bits();
+        let next = self.state_bits;
+        if next != self.synced_state_bits {
+            self.synced_state_bits = next;
+            EL_POOL_STATE_BITS.try_with(|c| c.set(next)).ok();
+        }
+        next
+    }
+
     #[inline]
     fn sync_gauge(&mut self) {
         if procwatch::gauges_enabled() {
             self.lease.set(self.retained_bytes());
         }
+    }
+
+    #[inline]
+    fn finish_pop_children(&mut self, v: Vec<El>) -> Vec<El> {
+        let buf_bytes = v.capacity().saturating_mul(std::mem::size_of::<El>());
+        self.children_buf_bytes = self.children_buf_bytes.saturating_sub(buf_bytes);
+        self.state_bits &= !FULL_CHILDREN;
+        if self.children_buf_bytes == 0 {
+            self.state_bits &= !HAS_CHILDREN;
+        }
+        self.sync_state_bits();
+        self.sync_gauge();
+        v
+    }
+
+    #[inline]
+    fn pop_children_one(&mut self) -> Option<Vec<El>> {
+        let v = self.children[0].pop()?;
+        Some(self.finish_pop_children(v))
     }
 
     #[inline]
@@ -252,10 +335,7 @@ impl ElPool {
             .is_some_and(|v| v.capacity() >= min_cap)
         {
             let v = self.children[start].pop()?;
-            let buf_bytes = v.capacity().saturating_mul(std::mem::size_of::<El>());
-            self.children_buf_bytes = self.children_buf_bytes.saturating_sub(buf_bytes);
-            self.sync_gauge();
-            return Some(v);
+            return Some(self.finish_pop_children(v));
         }
         // Only step up one bucket when the target bucket had a smaller exact-cap buffer (e.g.
         // `cap == 2` for a `min_cap == 3` request); never waste a larger bucket on an empty miss.
@@ -264,10 +344,7 @@ impl ElPool {
             && next < self.children.len()
             && let Some(v) = self.children[next].pop()
         {
-            let buf_bytes = v.capacity().saturating_mul(std::mem::size_of::<El>());
-            self.children_buf_bytes = self.children_buf_bytes.saturating_sub(buf_bytes);
-            self.sync_gauge();
-            return Some(v);
+            return Some(self.finish_pop_children(v));
         }
         None
     }
@@ -284,6 +361,12 @@ impl ElPool {
             return Some(children);
         }
         self.children_buf_bytes = self.children_buf_bytes.saturating_add(buf_bytes);
+        self.state_bits |= HAS_CHILDREN;
+        if self.children_buf_bytes.saturating_add(std::mem::size_of::<El>())
+            > MAX_CHILDREN_POOL_BYTES
+        {
+            self.state_bits |= FULL_CHILDREN;
+        }
         let bucket = &mut self.children[idx];
         let old_cap = bucket.capacity();
         bucket.push(children);
@@ -311,12 +394,13 @@ impl ElPool {
     #[inline]
     fn park_text_spec_no_sync(&mut self, rc: Rc<TextSpec>) -> Option<Rc<TextSpec>> {
         if self.text_specs.len() >= MAX_TEXT_SPEC_POOL_LEN {
-            set_full_bit(FULL_TEXT_SPECS, true);
+            self.state_bits |= FULL_TEXT_SPECS;
             return Some(rc);
         }
         self.text_specs.push(rc);
+        self.state_bits |= HAS_TEXT_SPECS;
         if self.text_specs.len() >= MAX_TEXT_SPEC_POOL_LEN {
-            set_full_bit(FULL_TEXT_SPECS, true);
+            self.state_bits |= FULL_TEXT_SPECS;
         }
         None
     }
@@ -337,6 +421,10 @@ impl ElPool {
         let v = self.large_children[idx].take()?;
         let buf_bytes = cap.saturating_mul(std::mem::size_of::<El>());
         self.large_children_buf_bytes = self.large_children_buf_bytes.saturating_sub(buf_bytes);
+        if self.large_children_buf_bytes == 0 {
+            self.state_bits &= !HAS_LARGE_CHILDREN;
+        }
+        self.sync_state_bits();
         self.sync_gauge();
         Some(v)
     }
@@ -356,6 +444,7 @@ impl ElPool {
                     *slot = Some(children);
                     self.large_children_buf_bytes =
                         self.large_children_buf_bytes.saturating_add(buf_bytes);
+                    self.state_bits |= HAS_LARGE_CHILDREN;
                     return None;
                 }
             }
@@ -386,41 +475,49 @@ impl ElPool {
                 .large_children_buf_bytes
                 .saturating_sub(existing_bytes)
                 .saturating_add(buf_bytes);
+            self.state_bits |= HAS_LARGE_CHILDREN;
             return old;
         }
         Some(children)
     }
 
     #[inline]
-    fn pop_exact_str_buf(&mut self, len: usize) -> Option<Vec<u8>> {
+    fn pop_exact_str_buf(&mut self, len: usize) -> Option<String> {
         debug_assert!((1..=MAX_EXACT_STR_BUF_LEN).contains(&len));
         let buf = self.exact_str_bufs[len - 1].pop()?;
         self.exact_str_buf_bytes = self.exact_str_buf_bytes.saturating_sub(buf.capacity());
         self.exact_str_count = self.exact_str_count.saturating_sub(1);
-        set_full_bit(FULL_EXACT_STRS, false);
+        self.state_bits &= !FULL_EXACT_STRS;
+        if self.exact_str_count == 0 {
+            self.state_bits &= !HAS_EXACT_STRS;
+        }
+        self.sync_state_bits();
         self.sync_gauge();
         Some(buf)
     }
 
     #[inline]
-    fn park_exact_str_buf_no_sync(&mut self, len: usize, buf: Vec<u8>) -> Option<Vec<u8>> {
+    fn park_exact_str_buf_no_sync(&mut self, len: usize, buf: String) -> Option<String> {
         debug_assert!((1..=MAX_EXACT_STR_BUF_LEN).contains(&len));
         debug_assert!(buf.is_empty() && buf.capacity() == len);
-        let bucket = &mut self.exact_str_bufs[len - 1];
+        if self.exact_str_bufs[len - 1].len() >= MAX_EXACT_STR_PER_LEN {
+            return Some(buf);
+        }
         let used = self
             .exact_str_buf_bytes
             .saturating_add(self.exact_str_count.saturating_mul(EXACT_STR_SLOT_BYTES));
-        let entry_bytes = len.saturating_add(EXACT_STR_SLOT_BYTES);
-        if bucket.len() >= MAX_EXACT_STR_PER_LEN {
-            return Some(buf);
-        }
-        let next_used = used.saturating_add(entry_bytes);
+        let next_used = used.saturating_add(len.saturating_add(EXACT_STR_SLOT_BYTES));
         if next_used > MAX_EXACT_STR_POOL_BYTES {
-            set_full_bit(FULL_EXACT_STRS, true);
+            self.state_bits |= FULL_EXACT_STRS;
             return Some(buf);
         }
         self.exact_str_buf_bytes = self.exact_str_buf_bytes.saturating_add(len);
         self.exact_str_count = self.exact_str_count.saturating_add(1);
+        self.state_bits |= HAS_EXACT_STRS;
+        if next_used.saturating_add(1 + EXACT_STR_SLOT_BYTES) > MAX_EXACT_STR_POOL_BYTES {
+            self.state_bits |= FULL_EXACT_STRS;
+        }
+        let bucket = &mut self.exact_str_bufs[len - 1];
         let old_cap = bucket.capacity();
         bucket.push(buf);
         let new_cap = bucket.capacity();
@@ -432,16 +529,13 @@ impl ElPool {
                 EXACT_STR_SLOT_BYTES,
             );
         }
-        if next_used.saturating_add(1 + EXACT_STR_SLOT_BYTES) > MAX_EXACT_STR_POOL_BYTES {
-            set_full_bit(FULL_EXACT_STRS, true);
-        }
         None
     }
 }
 
 rune_core::tls::thread_local! {
     static EL_POOL: RefCell<ElPool> = const { RefCell::new(ElPool::new()) };
-    static EL_POOL_FULL_BITS: Cell<u8> = const { Cell::new(0) };
+    static EL_POOL_STATE_BITS: Cell<u8> = const { Cell::new(0) };
     #[cfg(any(test, feature = "test-helpers"))]
     static CHILDREN_POOL_HITS: Cell<u64> = const { Cell::new(0) };
     #[cfg(any(test, feature = "test-helpers"))]
@@ -465,23 +559,14 @@ rune_core::tls::thread_local! {
 }
 
 #[inline(always)]
-fn full_bits() -> u8 {
-    EL_POOL_FULL_BITS
-        .try_with(Cell::get)
-        .unwrap_or(FULL_TEXT_SPECS | FULL_EXACT_STRS)
+fn state_bits() -> u8 {
+    EL_POOL_STATE_BITS.try_with(Cell::get).unwrap_or(FULL_ALL_MASK)
 }
 
+#[cfg(test)]
 #[inline(always)]
-fn set_full_bit(mask: u8, full: bool) {
-    EL_POOL_FULL_BITS
-        .try_with(|c| {
-            let prev = c.get();
-            let next = if full { prev | mask } else { prev & !mask };
-            if next != prev {
-                c.set(next);
-            }
-        })
-        .ok();
+fn full_bits() -> u8 {
+    state_bits() & FULL_ALL_MASK
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -497,6 +582,7 @@ fn register_rest_hooks_cold() {
     rune_core::rest_hooks::register_thread_trim_hook(trim_pool);
 }
 
+#[inline]
 fn take_children(min_cap: usize) -> Vec<El> {
     if min_cap == 0 {
         return Vec::new();
@@ -505,10 +591,14 @@ fn take_children(min_cap: usize) -> Vec<El> {
         if min_cap.saturating_mul(std::mem::size_of::<El>()) > MAX_LARGE_CHILDREN_POOL_BYTES {
             return Vec::new();
         }
-        let popped = EL_POOL
-            .try_with(|cell| cell.try_borrow_mut().ok()?.pop_large_children(min_cap))
-            .ok()
-            .flatten();
+        let popped = if state_bits() & HAS_LARGE_CHILDREN != 0 {
+            EL_POOL
+                .try_with(|cell| cell.try_borrow_mut().ok()?.pop_large_children(min_cap))
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         #[cfg(any(test, feature = "test-helpers"))]
         if popped.is_some() {
             bump_stat(&CHILDREN_POOL_HITS);
@@ -518,10 +608,33 @@ fn take_children(min_cap: usize) -> Vec<El> {
         }
         return popped.unwrap_or_default();
     }
-    let popped = EL_POOL
-        .try_with(|cell| cell.try_borrow_mut().ok()?.pop_children(min_cap))
-        .ok()
-        .flatten();
+    let popped = if state_bits() & HAS_CHILDREN != 0 {
+        EL_POOL
+            .try_with(|cell| cell.try_borrow_mut().ok()?.pop_children(min_cap))
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    #[cfg(any(test, feature = "test-helpers"))]
+    bump_stat(if popped.is_some() {
+        &CHILDREN_POOL_HITS
+    } else {
+        &CHILDREN_POOL_MISSES
+    });
+    popped.unwrap_or_default()
+}
+
+#[inline]
+fn take_children_one() -> Vec<El> {
+    let popped = if state_bits() & HAS_CHILDREN != 0 {
+        EL_POOL
+            .try_with(|cell| cell.try_borrow_mut().ok()?.pop_children_one())
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     #[cfg(any(test, feature = "test-helpers"))]
     bump_stat(if popped.is_some() {
         &CHILDREN_POOL_HITS
@@ -536,7 +649,7 @@ fn take_children(min_cap: usize) -> Vec<El> {
 #[inline]
 #[doc(hidden)] pub fn push_child(children: &mut Vec<El>, child: El) {
     if children.capacity() == 0 {
-        *children = take_children(1);
+        *children = take_children_one();
     }
     children.push(child);
 }
@@ -580,30 +693,34 @@ impl El {
 }
 
 #[inline(always)]
-fn children_cap_poolable(cap: usize) -> bool {
-    cap > 0
-        && (cap <= MAX_CHILDREN_CAP
-            || cap.saturating_mul(std::mem::size_of::<El>()) <= MAX_LARGE_CHILDREN_POOL_BYTES)
+fn children_cap_wanted(cap: usize, bits: u8) -> bool {
+    if cap == 0 {
+        false
+    } else if cap <= MAX_CHILDREN_CAP {
+        bits & FULL_CHILDREN == 0
+    } else {
+        cap.saturating_mul(std::mem::size_of::<El>()) <= MAX_LARGE_CHILDREN_POOL_BYTES
+    }
 }
 
-/// Allocates an exact-fit `Box<str>` copying `s`, reusing a parked exact-capacity `Vec<u8>`
+/// Allocates an exact-fit `Box<str>` copying `s`, reusing a parked exact-capacity `String`
 /// buffer from `EL_POOL` when `1 <= s.len() <= MAX_EXACT_STR_BUF_LEN`.
+#[inline]
 #[doc(hidden)] pub fn alloc_exact_boxed_str(s: &str) -> Box<str> {
     let len = s.len();
     if (1..=MAX_EXACT_STR_BUF_LEN).contains(&len) {
-        let popped = EL_POOL
-            .try_with(|cell| cell.try_borrow_mut().ok()?.pop_exact_str_buf(len))
-            .ok()
-            .flatten();
-        if let Some(mut buf) = popped {
-            debug_assert!(buf.is_empty() && buf.capacity() == len);
-            #[cfg(any(test, feature = "test-helpers"))]
-            bump_stat(&EXACT_STR_POOL_HITS);
-            buf.extend_from_slice(s.as_bytes());
-            return match String::from_utf8(buf) {
-                Ok(owned) => owned.into_boxed_str(),
-                Err(_) => unreachable!("exact_str_bufs copied from valid &str"),
-            };
+        if state_bits() & HAS_EXACT_STRS != 0 {
+            let popped = EL_POOL
+                .try_with(|cell| cell.try_borrow_mut().ok()?.pop_exact_str_buf(len))
+                .ok()
+                .flatten();
+            if let Some(mut buf) = popped {
+                debug_assert!(buf.is_empty() && buf.capacity() == len);
+                #[cfg(any(test, feature = "test-helpers"))]
+                bump_stat(&EXACT_STR_POOL_HITS);
+                buf.push_str(s);
+                return buf.into_boxed_str();
+            }
         }
         #[cfg(any(test, feature = "test-helpers"))]
         bump_stat(&EXACT_STR_POOL_MISSES);
@@ -612,11 +729,15 @@ fn children_cap_poolable(cap: usize) -> bool {
 }
 
 #[inline]
-fn pop_pooled_rc<T>(pop: impl FnOnce(&mut ElPool) -> Option<Rc<T>>) -> Option<Rc<T>> {
+fn pop_pooled_rc<T>(mask: u8, pop: impl FnOnce(&mut ElPool) -> Option<Rc<T>>) -> Option<Rc<T>> {
+    if state_bits() & mask == 0 {
+        return None;
+    }
     EL_POOL
         .try_with(|cell| {
             let mut pool = cell.try_borrow_mut().ok()?;
             let rc = pop(&mut pool)?;
+            pool.sync_state_bits();
             pool.sync_gauge();
             Some(rc)
         })
@@ -630,9 +751,12 @@ fn alloc_text_spec_with<T>(
     init: impl FnOnce(&mut TextSpec, T),
     fresh: impl FnOnce(T) -> TextSpec,
 ) -> SharedBox<TextSpec> {
-    if let Some(mut rc) = pop_pooled_rc(|p| {
+    if let Some(mut rc) = pop_pooled_rc(HAS_TEXT_SPECS, |p| {
         let rc = p.text_specs.pop()?;
-        set_full_bit(FULL_TEXT_SPECS, false);
+        p.state_bits &= !FULL_TEXT_SPECS;
+        if p.text_specs.is_empty() {
+            p.state_bits &= !HAS_TEXT_SPECS;
+        }
         Some(rc)
     }) && let Some(spec) = Rc::get_mut(&mut rc)
     {
@@ -663,7 +787,13 @@ fn alloc_text_spec_with<T>(
 /// Allocates an `Rc<Handlers>` initialized to [`Handlers::EMPTY`], reusing a pooled allocation
 /// when available.
 #[doc(hidden)] pub fn alloc_handlers_rc() -> Rc<Handlers> {
-    if let Some(rc) = pop_pooled_rc(|p| p.handlers.pop()) {
+    if let Some(rc) = pop_pooled_rc(HAS_HANDLERS, |p| {
+        let rc = p.handlers.pop()?;
+        if p.handlers.is_empty() {
+            p.state_bits &= !HAS_HANDLERS;
+        }
+        Some(rc)
+    }) {
         #[cfg(any(test, feature = "test-helpers"))]
         bump_stat(&HANDLERS_POOL_HITS);
         rc
@@ -690,6 +820,8 @@ fn alloc_text_spec_with<T>(
                 need_hooks = pool.take_needs_hook_registration();
                 if pool.handlers.len() < MAX_HANDLERS_POOL_LEN {
                     pool.handlers.push(rc);
+                    pool.state_bits |= HAS_HANDLERS;
+                    pool.sync_state_bits();
                     pool.sync_gauge();
                     None
                 } else {
@@ -789,7 +921,19 @@ fn sync_pool_gauge() {
             }
             p.exact_str_buf_bytes = p.exact_str_buf_bytes.saturating_sub(released_str_bytes);
             p.exact_str_count = p.exact_str_count.saturating_sub(released_str_count);
-            set_full_bit(FULL_TEXT_SPECS | FULL_EXACT_STRS, false);
+            p.set_state_bit(HAS_CHILDREN, p.children_buf_bytes != 0);
+            p.set_state_bit(
+                FULL_CHILDREN,
+                p.children_buf_bytes.saturating_add(std::mem::size_of::<El>())
+                    > MAX_CHILDREN_POOL_BYTES,
+            );
+            p.set_state_bit(HAS_LARGE_CHILDREN, false);
+            p.set_state_bit(HAS_TEXT_SPECS, !p.text_specs.is_empty());
+            p.set_state_bit(FULL_TEXT_SPECS, false);
+            p.set_state_bit(HAS_HANDLERS, !p.handlers.is_empty());
+            p.set_state_bit(HAS_EXACT_STRS, p.exact_str_count != 0);
+            p.set_state_bit(FULL_EXACT_STRS, false);
+            p.sync_state_bits();
             p.sync_gauge();
             Some((
                 drop_children,
@@ -830,7 +974,7 @@ fn sync_pool_gauge() {
 }
 
 /// Releases every pooled child buffer, `large_children` slot, `Rc<TextSpec>`, `Rc<Handlers>`,
-/// and exact-length `TextStr` byte buffer on idle `rest()`, returning `rune.el.pool` to `0 B`.
+/// and exact-length `TextStr` `String` buffer on idle `rest()`, returning `rune.el.pool` to `0 B`.
 #[doc(hidden)] pub fn clear_pool() {
     recycle::clear_scratch();
     let drained = EL_POOL
@@ -853,7 +997,8 @@ fn sync_pool_gauge() {
             p.exact_str_buf_bytes = 0;
             p.exact_str_count = 0;
             p.bucket_meta_bytes = 0;
-            set_full_bit(FULL_TEXT_SPECS | FULL_EXACT_STRS, false);
+            p.state_bits = 0;
+            p.sync_state_bits();
             p.sync_gauge();
             Some((
                 children,
@@ -869,9 +1014,11 @@ fn sync_pool_gauge() {
 }
 
 impl Drop for El {
-    #[inline]
+    #[inline(always)]
     fn drop(&mut self) {
-        recycle::drop_el(self);
+        if self.text.is_some() || self.children.capacity() != 0 || self.cold.is_secure_cold() {
+            recycle::drop_el(self);
+        }
     }
 }
 

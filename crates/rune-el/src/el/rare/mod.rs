@@ -1038,6 +1038,12 @@ fn el_key_inline_repr(key: &str) -> ElKeyRepr {
     buf[..key.len()].copy_from_slice(key.as_bytes());
     ElKeyRepr::Inline { len: key.len() as u8, buf }
 }
+#[cfg(not(debug_assertions))]
+#[cold]
+#[inline(never)]
+fn drop_shared_key_cold(old: Rc<str>) {
+    drop(old);
+}
 
 /// Optional sibling key (`El::key`), storing short UTF-8 keys inline and longer or memo-shared
 /// keys as `Rc<str>` within a three-word footprint (`24 B` on 64-bit, `12 B` on 32-bit) so
@@ -1145,9 +1151,20 @@ impl ElKey {
             Ok(rc) => self.set_rc(rc),
             Err(key) => {
                 let s = key.memo_key_str();
-                if s.len() <= EL_KEY_INLINE_CAP { self.set_inline_str(s); } else { self.set_rc(key.into_rc_str()); }
+                if s.len() <= EL_KEY_INLINE_CAP {
+                    self.set_inline_str(s);
+                } else {
+                    self.set_long_memo_key_cold(key);
+                }
             }
         }
+    }
+
+    #[cfg_attr(debug_assertions, track_caller)]
+    #[cold]
+    #[inline(never)]
+    fn set_long_memo_key_cold(&mut self, key: impl crate::memo::IntoMemoKey) {
+        self.set_rc(key.into_rc_str());
     }
 
     /// Sets the key from a [`RowKey`](crate::el::virtual_list::RowKey), copying already-valid
@@ -1176,7 +1193,10 @@ impl ElKey {
     #[inline]
     fn set_inline_str(&mut self, key: &str) {
         #[cfg(debug_assertions)] { self.inner = crate::runtime::NodeKey::from_str(key); self.source = Some(std::panic::Location::caller()); }
-        #[cfg(not(debug_assertions))] { self.repr = el_key_inline_repr(key); }
+        #[cfg(not(debug_assertions))]
+        if let ElKeyRepr::Shared(old) = std::mem::replace(&mut self.repr, el_key_inline_repr(key)) {
+            drop_shared_key_cold(old);
+        }
     }
 
     /// Sets the shared key text and, in debug builds, records the caller location.
@@ -1184,7 +1204,10 @@ impl ElKey {
     #[inline]
     #[doc(hidden)] pub fn set_rc(&mut self, key: Rc<str>) {
         #[cfg(debug_assertions)] { self.inner = crate::runtime::NodeKey::from_rc(key); self.source = Some(std::panic::Location::caller()); }
-        #[cfg(not(debug_assertions))] { self.repr = ElKeyRepr::Shared(key); }
+        #[cfg(not(debug_assertions))]
+        if let ElKeyRepr::Shared(old) = std::mem::replace(&mut self.repr, ElKeyRepr::Shared(key)) {
+            drop_shared_key_cold(old);
+        }
     }
 
     /// Sets the key text without altering any recorded debug caller location.
