@@ -515,7 +515,7 @@ impl Shaper {
             && let Some(seed) = punct_seed.take()
         {
             table.ensure_punct(
-                &font_ref, &harf_shaper, plan, hb_lang.as_ref(), &self.features_scratch, &seed, &mut buffer,
+                &font_ref, face_index, &harf_shaper, plan, hb_lang.as_ref(), &self.features_scratch, &seed, Some((blob.id(), &mut self.face_audit_cache)), &mut buffer,
             );
             self.ascii_cache.mark_dirty();
             *grew = true;

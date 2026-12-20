@@ -16,13 +16,14 @@ use rune_font::GlyphId;
 
 use super::audit::{AuditState, GposVar};
 use super::context::{ContextRule, MAX_CONTEXT_RULES, push_or_merge_rule};
+use super::punct::PunctAuditCache;
 use super::{ASCII_COUNT, TOTAL_SLOTS, slot_to_byte};
 
-const MAX_ENTRIES: usize = 32;
+pub(super) const MAX_ENTRIES: usize = 32;
 const NO_VAR: u16 = u16::MAX;
 
 #[inline]
-fn fnv_mix(mut h: u64, v: u64) -> u64 {
+pub(super) fn fnv_mix(mut h: u64, v: u64) -> u64 {
     h ^= v;
     h.wrapping_mul(0x0000_0100_0000_01b3)
 }
@@ -67,9 +68,31 @@ impl PairStep {
     }
 
     #[inline]
-    fn var_index(self) -> Option<(u16, u16)> {
+    pub(super) fn var_index(self) -> Option<(u16, u16)> {
         (self.outer != NO_VAR || self.inner != NO_VAR).then_some((self.outer, self.inner))
     }
+}
+
+#[inline]
+pub(super) fn resolve_step_delta(
+    p: PairStep,
+    var: GposVar<'_>,
+    ivs_cache: &mut [(u64, f32); 256],
+) -> Option<f32> {
+    let Some((outer, inner)) = p.var_index() else {
+        return Some(0.0);
+    };
+    let key = (u64::from(outer) << 16) | u64::from(inner);
+    let h = (usize::from(outer).wrapping_mul(31) ^ usize::from(inner)) & 255;
+    if ivs_cache[h].0 == key {
+        return Some(ivs_cache[h].1);
+    }
+    let d = var.ivs?.compute_delta(outer, inner, var.coords);
+    if !d.is_finite() {
+        return None;
+    }
+    ivs_cache[h] = (key, d);
+    Some(d)
 }
 
 pub(super) struct PairRecorder {
@@ -85,10 +108,23 @@ impl PairRecorder {
 
     #[inline]
     pub(super) fn record(&mut self, s1: usize, s2: usize, x_adv: i16, var_idx: Option<(u16, u16)>) {
+        self.record_bounded(s1, s2, ASCII_COUNT, x_adv, var_idx);
+    }
+
+    #[inline]
+    pub(super) fn record_bounded(
+        &mut self,
+        s1: usize,
+        s2: usize,
+        max_slot: usize,
+        x_adv: i16,
+        var_idx: Option<(u16, u16)>,
+    ) {
         if !self.cacheable || (x_adv == 0 && var_idx.is_none()) {
             return;
         }
-        if s1 >= ASCII_COUNT || s2 >= ASCII_COUNT || var_idx == Some((NO_VAR, NO_VAR)) {
+        let limit = max_slot.min(usize::from(u8::MAX) + 1);
+        if s1 >= limit || s2 >= limit || var_idx == Some((NO_VAR, NO_VAR)) {
             self.cacheable = false;
             return;
         }
@@ -276,25 +312,8 @@ impl GposSnapshot {
             }
             let mut ivs_cache = [(u64::MAX, 0.0_f32); 256];
             for &p in &*self.pair_steps {
-                let vd = match p.var_index() {
-                    Some((outer, inner)) => {
-                        let key = (u64::from(outer) << 16) | u64::from(inner);
-                        let h = (usize::from(outer).wrapping_mul(31) ^ usize::from(inner)) & 255;
-                        if ivs_cache[h].0 == key {
-                            ivs_cache[h].1
-                        } else {
-                            let Some(ivs) = var.ivs else {
-                                return false;
-                            };
-                            let d = ivs.compute_delta(outer, inner, var.coords);
-                            if !d.is_finite() {
-                                return false;
-                            }
-                            ivs_cache[h] = (key, d);
-                            d
-                        }
-                    }
-                    None => 0.0,
+                let Some(vd) = resolve_step_delta(p, var, &mut ivs_cache) else {
+                    return false;
                 };
                 let step = f32::from(p.x_adv) + vd;
                 if !step.is_finite() {
@@ -340,7 +359,7 @@ impl GposSnapshot {
     }
 }
 
-struct ProbeKey {
+pub(super) struct ProbeKey {
     hash: u64,
     blob_id: u64,
     face_index: u32,
@@ -348,7 +367,11 @@ struct ProbeKey {
 }
 
 impl ProbeKey {
-    fn hash_of(blob_id: u64, face_index: u32, words: &[u64]) -> u64 {
+    pub(super) fn new(hash: u64, blob_id: u64, face_index: u32, words: &[u64]) -> Self {
+        Self { hash, blob_id, face_index, words: words.to_vec().into_boxed_slice() }
+    }
+
+    pub(super) fn hash_of(blob_id: u64, face_index: u32, words: &[u64]) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325_u64;
         h = fnv_mix(h, blob_id);
         h = fnv_mix(h, u64::from(face_index));
@@ -359,11 +382,11 @@ impl ProbeKey {
         h
     }
 
-    fn matches(&self, hash: u64, blob_id: u64, face_index: u32, words: &[u64]) -> bool {
+    pub(super) fn matches(&self, hash: u64, blob_id: u64, face_index: u32, words: &[u64]) -> bool {
         self.hash == hash && self.blob_id == blob_id && self.face_index == face_index && &*self.words == words
     }
 
-    fn heap_bytes(&self) -> usize {
+    pub(super) fn heap_bytes(&self) -> usize {
         std::mem::size_of_val(&*self.words)
     }
 }
@@ -383,6 +406,7 @@ pub(crate) struct FaceAuditCache {
     gsub: Vec<(GsubKey, Option<GsubSnapshot>)>,
     gpos: Vec<(GposKey, Option<GposSnapshot>)>,
     probes: Vec<(ProbeKey, ProbeSnapshot)>,
+    punct: PunctAuditCache,
     pub(super) probe_scratch: Vec<u64>,
     dirty: bool,
     #[cfg(test)]
@@ -405,6 +429,7 @@ impl FaceAuditCache {
             gsub: Vec::new(),
             gpos: Vec::new(),
             probes: Vec::new(),
+            punct: PunctAuditCache::new(),
             probe_scratch: Vec::new(),
             dirty: false,
             #[cfg(test)]
@@ -417,6 +442,7 @@ impl FaceAuditCache {
     }
 
     pub(crate) fn clear(&mut self) {
+        let mut cleared = self.punct.clear();
         if !self.gsub.is_empty()
             || !self.gpos.is_empty()
             || !self.probes.is_empty()
@@ -434,8 +460,31 @@ impl FaceAuditCache {
             self.probes.shrink_to_fit();
             self.probe_scratch.clear();
             self.probe_scratch.shrink_to_fit();
+            cleared = true;
+        }
+        if cleared {
             self.dirty = true;
         }
+    }
+
+    #[inline]
+    pub(super) fn punct_mut(&mut self) -> (&mut PunctAuditCache, &mut bool) {
+        (&mut self.punct, &mut self.dirty)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn punct_probe_hits(&self) -> usize {
+        self.punct.probe_hits
+    }
+
+    #[cfg(test)]
+    pub(crate) fn punct_gsub_hits(&self) -> usize {
+        self.punct.gsub_hits
+    }
+
+    #[cfg(test)]
+    pub(crate) fn punct_gpos_hits(&self) -> usize {
+        self.punct.gpos_hits
     }
 
     #[inline]
@@ -462,7 +511,7 @@ impl FaceAuditCache {
             * std::mem::size_of::<(ProbeKey, ProbeSnapshot)>()
             + self.probes.iter().map(|(k, _)| k.heap_bytes()).sum::<usize>()
             + self.probe_scratch.capacity() * std::mem::size_of::<u64>();
-        gsub_b + gpos_b + probes_b
+        gsub_b + gpos_b + probes_b + self.punct.heap_bytes()
     }
 
     pub(super) fn get_probe(&mut self, blob_id: u64, face_index: u32, words: &[u64]) -> Option<ProbeSnapshot> {
@@ -485,7 +534,7 @@ impl FaceAuditCache {
         } else if self.probes.len() >= MAX_ENTRIES {
             self.probes.pop();
         }
-        self.probes.insert(0, (ProbeKey { hash, blob_id, face_index, words: words.to_vec().into_boxed_slice() }, snap));
+        self.probes.insert(0, (ProbeKey::new(hash, blob_id, face_index, words), snap));
         self.dirty = true;
     }
 
