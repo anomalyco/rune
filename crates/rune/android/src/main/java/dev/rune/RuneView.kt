@@ -244,6 +244,23 @@ open class RuneView @JvmOverloads constructor(
     var onDocumentPick: ((requestId: Long, intent: Intent) -> Unit)? = null
 
     /**
+     * Optional launcher for the Android system photo picker (`Tx::pick_photos`).
+     *
+     * [RuneActivity] wires this automatically. An embedding host with its own [Activity] sets
+     * this callback and forwards the outcome back via [onPhotoPickActivityResult],
+     * [deliverPhotoPickResult], [deliverPhotoPickCancelled], or [deliverPhotoPickError].
+     * When unset, [startPhotoPick] falls back to [onDocumentPick] with `ACTION_OPEN_DOCUMENT`.
+     */
+    var onPhotoPick: ((requestId: Long, filter: Int, selectionLimit: Int) -> Unit)? = null
+
+    /**
+     * Optional observer notified on the UI thread when a photo pick request reaches terminal
+     * delivery. [RuneActivity] uses this to clear `pendingPhotoPickRequestId` once delivery
+     * finishes.
+     */
+    var onPhotoPickFinished: ((requestId: Long) -> Unit)? = null
+
+    /**
      * Optional launcher for the Android system share chooser (`Tx::share`).
      *
      * [RuneActivity] wires this automatically. An embedding host with its own [Activity] sets
@@ -2600,6 +2617,10 @@ open class RuneView @JvmOverloads constructor(
      */
     fun openDocumentFd(uriString: String, mode: String): Int {
         val uri = Uri.parse(uriString)
+        val scheme = uri.scheme
+        if (scheme == null || !scheme.equals("content", ignoreCase = true) || uri.authority.isNullOrEmpty()) {
+            throw SecurityException("only content:// URIs are supported")
+        }
         val pfd = context.applicationContext.contentResolver.openFileDescriptor(uri, mode)
             ?: throw IOException("ContentResolver returned null descriptor for $uriString")
         return pfd.detachFd()
@@ -2634,8 +2655,16 @@ open class RuneView @JvmOverloads constructor(
             return
         }
         val uriStrings = Array(uris.size) { i -> uris[i].toString() }
-        val names = Array(uris.size) { i -> queryDisplayName(uris[i]) }
-        nativeFilePickResult(requestId, uriStrings, names)
+        val names = Array(uris.size) { "" }
+        val mimes = Array(uris.size) { "" }
+        val sizes = LongArray(uris.size) { -1L }
+        for (i in uris.indices) {
+            val meta = querySharedDocumentMeta(uris[i])
+            names[i] = meta.name
+            mimes[i] = meta.mime
+            sizes[i] = meta.size
+        }
+        nativeFilePickResult(requestId, uriStrings, names, mimes, sizes)
     }
 
     /** Delivers a user cancellation for [requestId] back to Rust. */
@@ -2646,6 +2675,76 @@ open class RuneView @JvmOverloads constructor(
     /** Delivers a launcher or picker error for [requestId] back to Rust. */
     fun deliverDocumentPickError(requestId: Long, message: String) {
         nativeFilePickError(requestId, message)
+    }
+
+    /** Called by Rust (UI thread) when the app invokes `Tx::pick_photos`. */
+    fun startPhotoPick(requestId: Long, filter: Int, selectionLimit: Int) {
+        val photoLauncher = onPhotoPick
+        if (photoLauncher != null) {
+            RunePhotoPicker.start(this, requestId, filter, selectionLimit, photoLauncher)
+            return
+        }
+        val docLauncher = onDocumentPick
+        if (docLauncher != null) {
+            val fallbackIntent = RunePhotoPicker.buildIntent(
+                RunePhotoPicker.planFallbackSpec(filter, selectionLimit),
+            )
+            try {
+                docLauncher(requestId, fallbackIntent)
+            } catch (t: Throwable) {
+                nativeFilePickError(requestId, t.message ?: t.javaClass.simpleName)
+            }
+            return
+        }
+        nativeFilePickError(requestId, "no Android photo picker launcher is registered on RuneView")
+    }
+
+    /** Forwards a raw [Activity.onActivityResult] from a photo picker back to Rust. */
+    fun onPhotoPickActivityResult(requestId: Long, resultCode: Int, data: Intent?): Boolean {
+        return RunePhotoPicker.onActivityResult(requestId, resultCode, data)
+    }
+
+    /**
+     * Rebinds a surviving photo pick session to this recreated view after a configuration change.
+     * Returns `true` if a session existed for [requestId] (flushing any buffered outcome).
+     */
+    fun rebindPendingPhotoPick(requestId: Long): Boolean {
+        return RunePhotoPicker.rebind(requestId, this)
+    }
+
+    /** Delivers one or more picked photo [Uri]s back to Rust. */
+    fun deliverPhotoPickResult(requestId: Long, uris: List<Uri>) {
+        val raw = ArrayList<String>(uris.size)
+        for (uri in uris) {
+            raw.add(uri.toString())
+        }
+        RunePhotoPicker.complete(this, requestId, PhotoPickOutcome.Picked(raw))
+    }
+
+    /** Delivers a user cancellation for photo pick [requestId] back to Rust. */
+    fun deliverPhotoPickCancelled(requestId: Long) {
+        RunePhotoPicker.complete(this, requestId, PhotoPickOutcome.Cancelled)
+    }
+
+    /** Delivers a launcher or picker error for photo pick [requestId] back to Rust. */
+    fun deliverPhotoPickError(requestId: Long, message: String) {
+        RunePhotoPicker.complete(this, requestId, PhotoPickOutcome.Error(message))
+    }
+
+    internal fun dispatchPhotoPickResult(requestId: Long, outcome: PhotoPickOutcome) {
+        if (detached) return
+        onPhotoPickFinished?.invoke(requestId)
+        when (outcome) {
+            is PhotoPickOutcome.Picked -> {
+                val parsed = ArrayList<Uri>(outcome.uris.size)
+                for (uriStr in outcome.uris) {
+                    parsed.add(Uri.parse(uriStr))
+                }
+                deliverDocumentPick(requestId, parsed)
+            }
+            is PhotoPickOutcome.Cancelled -> nativeFilePickCancelled(requestId)
+            is PhotoPickOutcome.Error -> nativeFilePickError(requestId, outcome.message)
+        }
     }
 
     /** Called by Rust (UI thread) when the app invokes `Tx::share`. */
@@ -2773,33 +2872,6 @@ open class RuneView @JvmOverloads constructor(
     /** Delivers `UserPresenceError::Failed` with [message] for [requestId] back to Rust. */
     fun deliverUserPresenceFailed(requestId: Long, message: String) {
         nativeUserPresenceResult(requestId, USER_PRESENCE_FAILED, message)
-    }
-
-    private fun queryDisplayName(uri: Uri): String {
-        try {
-            context.applicationContext.contentResolver.query(
-                uri,
-                arrayOf(OpenableColumns.DISPLAY_NAME),
-                null,
-                null,
-                null,
-            )?.use { cursor ->
-                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0 && cursor.moveToFirst()) {
-                    val name = cursor.getString(idx)
-                    if (!name.isNullOrEmpty()) {
-                        return name
-                    }
-                }
-            }
-        } catch (_: Throwable) {
-            // Fall back to URI segment when a provider refuses metadata queries.
-        }
-        return uri.lastPathSegment
-            ?.substringAfterLast('/')
-            ?.substringAfterLast(':')
-            ?.ifEmpty { null }
-            ?: "document"
     }
 
     fun onStart() {
@@ -3102,6 +3174,8 @@ open class RuneView @JvmOverloads constructor(
         imeAcceptsContent = false
         autofillFieldBounds.setEmpty()
         onDocumentPick = null
+        onPhotoPick = null
+        onPhotoPickFinished = null
         onShare = null
         onShareFinished = null
         onUserPresence = null
@@ -3146,6 +3220,7 @@ open class RuneView @JvmOverloads constructor(
      */
     fun detachForConfigChange(): Long {
         if (detached) return 0L
+        RunePhotoPicker.detachForView(this)
         RuneShare.detachForView(this)
         hostActivity()?.let { nativeNotifyDetachActivity(it) }
         teardownViewCallbacks()
@@ -3172,6 +3247,7 @@ open class RuneView @JvmOverloads constructor(
         destroyed = true
         hostActivity()?.let { nativeNotifyDetachActivity(it) }
         if (detached) return
+        RunePhotoPicker.cancelForView(this)
         RuneShare.cancelForView(this)
         teardownViewCallbacks()
         val token = parkedHostToken
@@ -3280,6 +3356,8 @@ open class RuneView @JvmOverloads constructor(
         requestId: Long,
         uris: Array<String>,
         names: Array<String>,
+        mimes: Array<String>,
+        sizes: LongArray,
     )
     private external fun nativeFilePickCancelled(requestId: Long)
     private external fun nativeFilePickError(requestId: Long, message: String)
@@ -3546,6 +3624,7 @@ open class RuneView @JvmOverloads constructor(
                 if (parkedWatchdogToken == token) {
                     parkedWatchdogToken = 0L
                     parkedWatchdogRunnable = null
+                    RunePhotoPicker.cancelAllDetached()
                     RuneShare.cancelAllDetached()
                     nativeDestroyParked(token)
                 }
@@ -3568,6 +3647,7 @@ open class RuneView @JvmOverloads constructor(
         fun destroyParkedHost(token: Long) {
             if (token == 0L) return
             cancelParkedHostWatchdog(token)
+            RunePhotoPicker.cancelAllDetached()
             RuneShare.cancelAllDetached()
             nativeDestroyParked(token)
         }

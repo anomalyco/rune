@@ -7,19 +7,28 @@
 #![allow(unsafe_code)]
 
 use std::io::{self, Read, Write};
+use std::num::NonZeroUsize;
 use std::os::fd::FromRawFd;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use rune_core::android_ffi::{JNI_FALSE, JNI_TRUE, JNIEnv, jlong, jobject, jobjectArray, jsize, jstring, jvalue};
+use rune_core::android_ffi::{
+    JNI_FALSE, JNI_TRUE, JNIEnv, jlong, jlongArray, jobject, jobjectArray, jsize, jstring, jvalue,
+};
 
-use crate::file_dialog::FileHandleProvider;
+use crate::file_dialog::{FileHandleProvider, PhotoFilter};
 
 use super::bridge::{
     self, LocalRef, from_jstring, jni_clear_exception, jni_guard, to_jstring_ref,
 };
 use super::host::{self, ViewBridge};
-use super::picker::{PickAction, PickAnswer, PickRequest, PickedDocument};
+use super::picker::{
+    PickAction, PickAnswer, PickProviderSpec, PickRequest, PickedDocument, photo_filter_code,
+    photo_selection_limit_code,
+};
+
+/// Upper bound on picked documents decoded from a single `nativeFilePickResult` call.
+const MAX_PICKED_DOCUMENTS: usize = 4_096;
 
 /// [`FileHandleProvider`] backed by an Android `content://` document URI.
 pub(super) struct Document {
@@ -31,8 +40,11 @@ pub(super) struct Document {
 }
 
 impl Document {
-    pub(super) fn new(bridge: Arc<Mutex<Option<ViewBridge>>>, uri: String) -> Self {
-        Self { bridge, uri, read_only: false, mime: None, size: None }
+    pub(super) fn from_spec(
+        bridge: Arc<Mutex<Option<ViewBridge>>>,
+        spec: PickProviderSpec,
+    ) -> Self {
+        Self { bridge, uri: spec.uri, read_only: spec.read_only, mime: spec.mime, size: spec.size }
     }
 
     pub(super) fn read_only(
@@ -112,7 +124,7 @@ impl FileHandleProvider for Document {
         if self.read_only {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "shared Android document handle is read-only",
+                "Android document handle is read-only",
             ));
         }
         Ok(Box::new(self.open_fd("wt")?))
@@ -136,6 +148,10 @@ pub(super) fn start_pick(
     bridge: &Arc<Mutex<Option<ViewBridge>>>,
     req: &PickRequest,
 ) -> Result<(), String> {
+    if let PickAction::Photos { filter, selection_limit, .. } = &req.action {
+        return start_photo_pick(env, bridge, req.id, *filter, *selection_limit);
+    }
+
     let (local_view, method) = {
         let guard = bridge.lock().unwrap_or_else(|e| e.into_inner());
         let Some(view) = guard.as_ref() else {
@@ -150,6 +166,7 @@ pub(super) fn start_pick(
     let (is_save, multiple, file_name) = match &req.action {
         PickAction::Open { multiple } => (false, *multiple, ""),
         PickAction::Create { file_name } => (true, false, file_name.as_str()),
+        PickAction::Photos { .. } => unreachable!("handled above"),
     };
 
     // SAFETY: `env` is valid and every local ref is owned by a guard.
@@ -181,12 +198,51 @@ pub(super) fn start_pick(
     }
 }
 
+fn start_photo_pick(
+    env: *mut JNIEnv,
+    bridge: &Arc<Mutex<Option<ViewBridge>>>,
+    id: u64,
+    filter: PhotoFilter,
+    selection_limit: Option<NonZeroUsize>,
+) -> Result<(), String> {
+    let (local_view, method) = {
+        let guard = bridge.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(view) = guard.as_ref() else {
+            return Err("Android view is no longer active".into());
+        };
+        if view.start_photo_pick.is_null() {
+            return Err("RuneView.startPhotoPick JNI method is unavailable".into());
+        }
+        // SAFETY: `env` is the UI thread's `JNIEnv*` and `view.obj` is alive under `guard`.
+        let local = unsafe { LocalRef::promote(env, view.obj) }
+            .ok_or_else(|| "failed to acquire JNI local ref for RuneView".to_owned())?;
+        (local, view.start_photo_pick)
+    };
+    let args = [
+        jvalue { j: id as jlong },
+        jvalue { i: photo_filter_code(filter) },
+        jvalue { i: photo_selection_limit_code(selection_limit) },
+    ];
+    // SAFETY: `env` is valid and `local_view` is an owned local ref for the target `RuneView`.
+    unsafe {
+        if let Some(call) = (**env).CallVoidMethodA {
+            call(env, local_view.obj(), method, args.as_ptr());
+        }
+        match take_jni_exception(env) {
+            Some((_, msg)) => Err(msg),
+            None => Ok(()),
+        }
+    }
+}
+
 pub(super) unsafe extern "system" fn native_file_pick_result(
     env: *mut JNIEnv,
-    _this: jobject,
+    this: jobject,
     request_id: jlong,
     uris: jobjectArray,
     names: jobjectArray,
+    mimes: jobjectArray,
+    sizes: jlongArray,
 ) {
     jni_guard((), || {
         let Ok(id) = u64::try_from(request_id) else {
@@ -195,9 +251,14 @@ pub(super) unsafe extern "system" fn native_file_pick_result(
         if id == 0 {
             return;
         }
-        // SAFETY: `env`, `uris`, and `names` are valid JNI handles passed from `RuneView`.
-        let (uri_list, name_list) = unsafe {
-            (read_jstring_array(env, uris), read_jstring_array(env, names))
+        // SAFETY: `env` and each array handle are valid JNI refs passed from `RuneView`.
+        let (uri_list, name_list, mime_list, size_list) = unsafe {
+            (
+                read_jstring_array_bounded(env, uris, MAX_PICKED_DOCUMENTS),
+                read_jstring_array_bounded(env, names, MAX_PICKED_DOCUMENTS),
+                read_jstring_array_bounded(env, mimes, MAX_PICKED_DOCUMENTS),
+                read_jlong_array_bounded(env, sizes, MAX_PICKED_DOCUMENTS),
+            )
         };
         let docs: Vec<PickedDocument> = uri_list
             .into_iter()
@@ -206,15 +267,17 @@ pub(super) unsafe extern "system" fn native_file_pick_result(
             .map(|(i, uri)| PickedDocument {
                 uri,
                 name: name_list.get(i).cloned().unwrap_or_default(),
+                mime: mime_list.get(i).cloned().unwrap_or_default(),
+                size: size_list.get(i).copied().and_then(|n| u64::try_from(n).ok()),
             })
             .collect();
-        host::deliver_file_pick_from_jni(env, id, PickAnswer::Picked(docs));
+        host::deliver_file_pick_from_jni(env, this, id, PickAnswer::Picked(docs));
     })
 }
 
 pub(super) unsafe extern "system" fn native_file_pick_cancelled(
     env: *mut JNIEnv,
-    _this: jobject,
+    this: jobject,
     request_id: jlong,
 ) {
     jni_guard((), || {
@@ -224,13 +287,13 @@ pub(super) unsafe extern "system" fn native_file_pick_cancelled(
         if id == 0 {
             return;
         }
-        host::deliver_file_pick_from_jni(env, id, PickAnswer::Cancelled);
+        host::deliver_file_pick_from_jni(env, this, id, PickAnswer::Cancelled);
     })
 }
 
 pub(super) unsafe extern "system" fn native_file_pick_error(
     env: *mut JNIEnv,
-    _this: jobject,
+    this: jobject,
     request_id: jlong,
     message: jstring,
 ) {
@@ -248,7 +311,7 @@ pub(super) unsafe extern "system" fn native_file_pick_error(
         } else {
             msg
         };
-        host::deliver_file_pick_from_jni(env, id, PickAnswer::Error(msg));
+        host::deliver_file_pick_from_jni(env, this, id, PickAnswer::Error(msg));
     })
 }
 
@@ -285,24 +348,67 @@ unsafe fn new_jstring_array(env: *mut JNIEnv, items: &[String]) -> Option<LocalR
 /// Decodes a Java `String[]` into Rust strings; a null or unreadable slot reads as empty, and a
 /// pending exception stops the walk so the next JNI call never runs with one outstanding.
 pub(super) unsafe fn read_jstring_array(env: *mut JNIEnv, arr: jobjectArray) -> Vec<String> {
+    // SAFETY: forwarded from caller's valid `env` and `arr` handles.
+    unsafe { read_jstring_array_bounded(env, arr, usize::MAX) }
+}
+
+unsafe fn read_jstring_array_bounded(
+    env: *mut JNIEnv,
+    arr: jobjectArray,
+    max_len: usize,
+) -> Vec<String> {
     if arr.is_null() {
         return Vec::new();
     }
-    // SAFETY: `env` and `arr` are valid handles; each element is owned by a guard.
+    // SAFETY: `env` and `arr` are valid handles; each element is owned by a `LocalRef` guard
+    // and released via `DeleteLocalRef` before the next iteration.
     unsafe {
         let (Some(get_len), Some(get_elem)) = ((**env).GetArrayLength, (**env).GetObjectArrayElement) else {
             return Vec::new();
         };
         let len = get_len(env, arr);
-        let mut out = Vec::with_capacity(len.max(0) as usize);
-        for index in 0..len {
-            let elem = LocalRef::adopt(env, get_elem(env, arr, index));
+        if jni_clear_exception(env) || len <= 0 {
+            return Vec::new();
+        }
+        let count = (len as usize).min(max_len);
+        let mut out = Vec::with_capacity(count);
+        for index in 0..count {
+            let elem = LocalRef::adopt(env, get_elem(env, arr, index as jsize));
             if jni_clear_exception(env) {
                 break;
             }
             out.push(from_jstring(env, elem.obj()).unwrap_or_default());
         }
         out
+    }
+}
+
+unsafe fn read_jlong_array_bounded(
+    env: *mut JNIEnv,
+    arr: jlongArray,
+    max_len: usize,
+) -> Vec<i64> {
+    if arr.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: `env` and `arr` are valid handles; `GetLongArrayRegion` writes `count` longs.
+    unsafe {
+        let (Some(get_len), Some(get_region)) =
+            ((**env).GetArrayLength, (**env).GetLongArrayRegion)
+        else {
+            return Vec::new();
+        };
+        let len = get_len(env, arr);
+        if jni_clear_exception(env) || len <= 0 {
+            return Vec::new();
+        }
+        let count = (len as usize).min(max_len);
+        let mut buf = vec![0i64; count];
+        get_region(env, arr, 0, count as jsize, buf.as_mut_ptr());
+        if jni_clear_exception(env) {
+            return Vec::new();
+        }
+        buf
     }
 }
 

@@ -2,16 +2,21 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
-use crate::file_dialog::{FileDialogOptions, FileHandle, FileHandleProvider};
+use crate::file_dialog::{
+    FileDialogOptions, FileHandle, FileHandleProvider, PhotoFilter, PhotoPickerError,
+    PhotoPickerOptions, PhotoPickerResult, PhotoRepresentation,
+};
 use crate::frame::clock::FrameClock;
 use crate::platform::embed_frame::step_and_flush;
 use crate::{Cx, El, Env, Runtime, el};
 
 use super::picker::{
-    PickAction, PickAnswer, PickStep, PickedDocument, create_mime_type, deliver_pick,
-    fallback_display_name, open_mime_types, take_pick,
+    PickAction, PickAnswer, PickProviderSpec, PickStep, PickedDocument, REQUEST_CODE_PHOTO_PICK,
+    REQUEST_CODE_PHOTO_PICK_COUNT, create_mime_type, deliver_pick, fallback_display_name,
+    open_mime_types, photo_filter_code, photo_selection_limit_code, take_pick,
 };
 
 #[derive(Default)]
@@ -21,7 +26,12 @@ struct Store {
 
 struct MemoryDoc {
     store: Arc<Store>,
-    uri: String,
+    spec: PickProviderSpec,
+}
+
+fn mem_provider(store: &Arc<Store>) -> impl Fn(PickProviderSpec) -> MemoryDoc {
+    let store = Arc::clone(store);
+    move |spec| MemoryDoc { store: Arc::clone(&store), spec }
 }
 
 struct MemoryDocWriter {
@@ -45,19 +55,30 @@ impl FileHandleProvider for MemoryDoc {
     fn reader(&self) -> io::Result<Box<dyn Read + Send>> {
         let guard = self.store.docs.lock().unwrap();
         let bytes = guard
-            .get(&self.uri)
+            .get(&self.spec.uri)
             .cloned()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing test document"))?;
         Ok(Box::new(io::Cursor::new(bytes)))
     }
 
     fn writer(&self) -> io::Result<Box<dyn Write + Send>> {
+        if self.spec.read_only {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "read-only test document"));
+        }
         let mut guard = self.store.docs.lock().unwrap();
-        guard.insert(self.uri.clone(), Vec::new());
+        guard.insert(self.spec.uri.clone(), Vec::new());
         Ok(Box::new(MemoryDocWriter {
             store: Arc::clone(&self.store),
-            uri: self.uri.clone(),
+            uri: self.spec.uri.clone(),
         }))
+    }
+
+    fn mime(&self) -> Option<&str> {
+        self.spec.mime.as_deref()
+    }
+
+    fn size(&self) -> Option<u64> {
+        self.spec.size
     }
 }
 
@@ -67,6 +88,7 @@ struct AppState {
     many: Vec<Result<Option<Vec<FileHandle>>, String>>,
     paths: Vec<Result<Option<std::path::PathBuf>, String>>,
     many_paths: Vec<Result<Option<Vec<std::path::PathBuf>>, String>>,
+    photos: Vec<PhotoPickerResult>,
 }
 
 fn make_rt() -> Runtime<AppState> {
@@ -101,15 +123,15 @@ fn pick_file_starts_open_document_and_delivers_readable_provider_handle() {
     // While showing, polling again must not re-issue or refuse the dialog.
     assert_eq!(take_pick(rt.core_mut()), PickStep::None);
 
-    let provider_store = Arc::clone(&store);
     deliver_pick(
         rt.core_mut(),
         req.id,
         PickAnswer::Picked(vec![PickedDocument {
             uri: "content://docs/1".into(),
             name: "photo.png".into(),
+            ..Default::default()
         }]),
-        move |uri| MemoryDoc { store: Arc::clone(&provider_store), uri },
+        mem_provider(&store),
     );
     assert!(rt.has_pending_input());
     rt.frame(1.0 / 60.0);
@@ -144,15 +166,14 @@ fn pick_files_starts_multi_open_and_delivers_all_handles() {
     assert_eq!(req.mime_type, "*/*");
     assert_eq!(req.extra_mime_types, ["text/csv", "application/json"]);
 
-    let provider_store = Arc::clone(&store);
     deliver_pick(
         rt.core_mut(),
         req.id,
         PickAnswer::Picked(vec![
-            PickedDocument { uri: "content://docs/a".into(), name: "a.csv".into() },
-            PickedDocument { uri: "content://docs/b".into(), name: "b.json".into() },
+            PickedDocument { uri: "content://docs/a".into(), name: "a.csv".into(), ..Default::default() },
+            PickedDocument { uri: "content://docs/b".into(), name: "b.json".into(), ..Default::default() },
         ]),
-        move |uri| MemoryDoc { store: Arc::clone(&provider_store), uri },
+        mem_provider(&store),
     );
     rt.frame(1.0 / 60.0);
 
@@ -187,15 +208,15 @@ fn pick_save_file_starts_create_document_and_delivers_writable_handle() {
     assert_eq!(req.mime_type, "text/plain");
     assert!(req.extra_mime_types.is_empty());
 
-    let provider_store = Arc::clone(&store);
     deliver_pick(
         rt.core_mut(),
         req.id,
         PickAnswer::Picked(vec![PickedDocument {
             uri: "content://docs/created".into(),
             name: "note.txt".into(),
+            ..Default::default()
         }]),
-        move |uri| MemoryDoc { store: Arc::clone(&provider_store), uri },
+        mem_provider(&store),
     );
     rt.frame(1.0 / 60.0);
 
@@ -220,11 +241,7 @@ fn cancel_empty_selection_and_error_deliver_expected_outcomes() {
         });
     });
     let PickStep::Start(req) = take_pick(rt.core_mut()) else { panic!() };
-    let s1 = Arc::clone(&store);
-    deliver_pick(rt.core_mut(), req.id, PickAnswer::Cancelled, move |uri| MemoryDoc {
-        store: Arc::clone(&s1),
-        uri,
-    });
+    deliver_pick(rt.core_mut(), req.id, PickAnswer::Cancelled, mem_provider(&store));
     rt.frame(1.0 / 60.0);
     assert!(rt.state.single.pop().unwrap().unwrap().is_none());
 
@@ -235,11 +252,7 @@ fn cancel_empty_selection_and_error_deliver_expected_outcomes() {
         });
     });
     let PickStep::Start(req) = take_pick(rt.core_mut()) else { panic!() };
-    let s2 = Arc::clone(&store);
-    deliver_pick(rt.core_mut(), req.id, PickAnswer::Picked(Vec::new()), move |uri| MemoryDoc {
-        store: Arc::clone(&s2),
-        uri,
-    });
+    deliver_pick(rt.core_mut(), req.id, PickAnswer::Picked(Vec::new()), mem_provider(&store));
     rt.frame(1.0 / 60.0);
     assert!(rt.state.many.pop().unwrap().unwrap().is_none());
 
@@ -250,12 +263,11 @@ fn cancel_empty_selection_and_error_deliver_expected_outcomes() {
         });
     });
     let PickStep::Start(req) = take_pick(rt.core_mut()) else { panic!() };
-    let s3 = Arc::clone(&store);
     deliver_pick(
         rt.core_mut(),
         req.id,
         PickAnswer::Error("no document picker activity".into()),
-        move |uri| MemoryDoc { store: Arc::clone(&s3), uri },
+        mem_provider(&store),
     );
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.single.pop().unwrap().unwrap_err(), "no document picker activity");
@@ -331,11 +343,7 @@ fn stale_request_id_does_not_close_or_answer_newer_dialog() {
         });
     });
     let PickStep::Start(first) = take_pick(rt.core_mut()) else { panic!() };
-    let s1 = Arc::clone(&store);
-    deliver_pick(rt.core_mut(), first.id, PickAnswer::Cancelled, move |uri| MemoryDoc {
-        store: Arc::clone(&s1),
-        uri,
-    });
+    deliver_pick(rt.core_mut(), first.id, PickAnswer::Cancelled, mem_provider(&store));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.single.len(), 1);
 
@@ -349,27 +357,26 @@ fn stale_request_id_does_not_close_or_answer_newer_dialog() {
     assert_ne!(first.id, second.id);
 
     // A late answer for `first.id` must be ignored and leave `second` open.
-    let s2 = Arc::clone(&store);
     deliver_pick(
         rt.core_mut(),
         first.id,
         PickAnswer::Error("stale error".into()),
-        move |uri| MemoryDoc { store: Arc::clone(&s2), uri },
+        mem_provider(&store),
     );
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.single.len(), 1);
     assert!(rt.file_dialog().is_some());
 
     // Answering `second.id` still succeeds.
-    let s3 = Arc::clone(&store);
     deliver_pick(
         rt.core_mut(),
         second.id,
         PickAnswer::Picked(vec![PickedDocument {
             uri: "content://docs/new".into(),
             name: "fresh.txt".into(),
+            ..Default::default()
         }]),
-        move |uri| MemoryDoc { store: Arc::clone(&s3), uri },
+        mem_provider(&store),
     );
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.single.len(), 2);
@@ -440,8 +447,9 @@ fn fallback_display_name_decodes_saf_uris_and_handles_empty_names() {
         PickAnswer::Picked(vec![PickedDocument {
             uri: "content://com.android.providers.downloads.documents/document/primary%3ADownloads%2Freport.pdf".into(),
             name: String::new(),
+            ..Default::default()
         }]),
-        move |uri| MemoryDoc { store: Arc::clone(&store), uri },
+        mem_provider(&store),
     );
     rt.frame(1.0 / 60.0);
     let handle = rt.state.single[0].as_ref().unwrap().as_ref().unwrap();
@@ -466,4 +474,212 @@ fn embed_frame_keeps_handle_dialog_pending_for_android_picker() {
     }
     // Because host.file_dialogs is true, step_and_flush left the dialog pending for take_pick.
     assert!(matches!(take_pick(rt.core_mut()), PickStep::Start(_)));
+}
+
+#[test]
+fn pick_photos_filters_limits_and_jni_codes() {
+    assert_eq!(photo_filter_code(PhotoFilter::Images), 0);
+    assert_eq!(photo_filter_code(PhotoFilter::Videos), 1);
+    assert_eq!(photo_filter_code(PhotoFilter::ImagesAndVideos), 2);
+    assert_eq!(photo_selection_limit_code(None), 0);
+    assert_eq!(photo_selection_limit_code(NonZeroUsize::new(1)), 1);
+    assert_eq!(photo_selection_limit_code(NonZeroUsize::new(7)), 7);
+    assert_eq!(photo_selection_limit_code(Some(NonZeroUsize::MAX)), i32::MAX);
+
+    let store = Arc::new(Store::default());
+    let mut rt = make_rt();
+    let cases = [
+        (PhotoFilter::Images, NonZeroUsize::new(1), PhotoRepresentation::Compatible),
+        (PhotoFilter::Videos, NonZeroUsize::new(4), PhotoRepresentation::Current),
+        (PhotoFilter::ImagesAndVideos, None, PhotoRepresentation::Compatible),
+    ];
+    for (filter, limit, representation) in cases {
+        rt.update(|_, tx| {
+            let opts = PhotoPickerOptions::new()
+                .filter(filter)
+                .selection_limit(limit)
+                .representation(representation);
+            tx.pick_photos(opts, |s: &mut AppState, res, _| s.photos.push(res));
+        });
+        let PickStep::Start(req) = take_pick(rt.core_mut()) else { panic!("expected Start") };
+        assert_eq!(
+            req.action,
+            PickAction::Photos { filter, selection_limit: limit, representation }
+        );
+        assert_eq!(take_pick(rt.core_mut()), PickStep::None, "must not claim twice");
+        deliver_pick(rt.core_mut(), req.id, PickAnswer::Cancelled, mem_provider(&store));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.photos.pop().unwrap().unwrap().is_none());
+    }
+}
+
+#[test]
+fn pick_photos_delivers_ordered_read_only_handles_with_metadata_and_clamping() {
+    let store = Arc::new(Store::default());
+    {
+        let mut docs = store.docs.lock().unwrap();
+        docs.insert("content://media/picker/3".into(), b"third".to_vec());
+        docs.insert("content://media/picker/1".into(), b"first".to_vec());
+        docs.insert("content://media/picker/2".into(), b"second".to_vec());
+    }
+    let mut rt = make_rt();
+    rt.update(|_, tx| {
+        let opts = PhotoPickerOptions::new()
+            .filter(PhotoFilter::ImagesAndVideos)
+            .selection_limit(NonZeroUsize::new(2));
+        tx.pick_photos(opts, |s: &mut AppState, res, _| s.photos.push(res));
+    });
+    let PickStep::Start(req) = take_pick(rt.core_mut()) else { panic!("expected Start") };
+    deliver_pick(
+        rt.core_mut(),
+        req.id,
+        PickAnswer::Picked(vec![
+            PickedDocument { uri: "file:///data/local/tmp/secret.jpg".into(), name: "secret.jpg".into(), ..Default::default() },
+            PickedDocument { uri: "content:///missing-authority".into(), name: "bad.png".into(), ..Default::default() },
+            PickedDocument { uri: "content://media/picker/3".into(), name: "clip.mp4".into(), mime: "video/mp4".into(), size: Some(5) },
+            PickedDocument { uri: "content://media/picker/3".into(), name: "dup.mp4".into(), mime: "video/mp4".into(), size: Some(5) },
+            PickedDocument { uri: "content://media/picker/1".into(), name: "IMG_001.HEIC".into(), mime: String::new(), size: Some(5) },
+            PickedDocument { uri: "content://media/picker/2".into(), name: "extra.png".into(), mime: "image/png".into(), size: Some(6) },
+        ]),
+        mem_provider(&store),
+    );
+    rt.frame(1.0 / 60.0);
+
+    let handles = rt.state.photos.pop().unwrap().unwrap().unwrap();
+    assert_eq!(handles.len(), 2, "must filter invalid/duplicates and clamp to selection_limit");
+    assert_eq!(handles[0].name(), "clip.mp4");
+    assert_eq!(handles[0].mime(), Some("video/mp4"));
+    assert_eq!(handles[0].size(), Some(5));
+    assert_eq!(handles[0].path(), None);
+    assert_eq!(handles[0].read_bytes().unwrap(), b"third");
+    assert_eq!(handles[0].write_bytes(b"nope").unwrap_err().kind(), io::ErrorKind::Unsupported);
+
+    assert_eq!(handles[1].name(), "IMG_001.HEIC");
+    assert_eq!(handles[1].mime(), Some("image/heic"));
+    assert_eq!(handles[1].size(), Some(5));
+    assert_eq!(handles[1].read_bytes().unwrap(), b"first");
+    assert_eq!(handles[1].write_bytes(b"nope").unwrap_err().kind(), io::ErrorKind::Unsupported);
+}
+
+#[test]
+fn pick_photos_cancel_empty_error_and_stale_id() {
+    let store = Arc::new(Store::default());
+    store.docs.lock().unwrap().insert("content://media/ok".into(), b"ok".to_vec());
+    let mut rt = make_rt();
+
+    // Empty and all-invalid selections both resolve as Ok(None).
+    for answer in [
+        PickAnswer::Cancelled,
+        PickAnswer::Picked(Vec::new()),
+        PickAnswer::Picked(vec![PickedDocument { uri: "file:///etc/hosts".into(), name: "hosts".into(), ..Default::default() }]),
+    ] {
+        rt.update(|_, tx| {
+            tx.pick_photos(PhotoPickerOptions::default(), |s: &mut AppState, res, _| s.photos.push(res));
+        });
+        let PickStep::Start(req) = take_pick(rt.core_mut()) else { panic!() };
+        deliver_pick(rt.core_mut(), req.id, answer, mem_provider(&store));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.photos.pop().unwrap().unwrap().is_none());
+    }
+
+    // Error resolves as PhotoPickerError::Failed.
+    rt.update(|_, tx| {
+        tx.pick_photos(PhotoPickerOptions::default(), |s: &mut AppState, res, _| s.photos.push(res));
+    });
+    let PickStep::Start(first) = take_pick(rt.core_mut()) else { panic!() };
+    deliver_pick(rt.core_mut(), first.id, PickAnswer::Error("picker unavailable".into()), mem_provider(&store));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.photos.pop().unwrap().unwrap_err(), PhotoPickerError::Failed("picker unavailable".into()));
+
+    // Stale ID does not disturb a newer photo picker.
+    rt.update(|_, tx| {
+        tx.pick_photos(PhotoPickerOptions::default(), |s: &mut AppState, res, _| s.photos.push(res));
+    });
+    let PickStep::Start(second) = take_pick(rt.core_mut()) else { panic!() };
+    assert_ne!(first.id, second.id);
+    deliver_pick(rt.core_mut(), first.id, PickAnswer::Error("late".into()), mem_provider(&store));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.photos.is_empty());
+    deliver_pick(
+        rt.core_mut(),
+        second.id,
+        PickAnswer::Picked(vec![PickedDocument { uri: "content://media/ok".into(), name: "ok.png".into(), ..Default::default() }]),
+        mem_provider(&store),
+    );
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.photos.pop().unwrap().unwrap().unwrap()[0].name(), "ok.png");
+}
+
+#[test]
+fn embed_frame_refuses_pick_photos_by_default_and_keeps_pending_when_opted_in() {
+    let start = crate::time::now();
+    let view = |_: &AppState, _: &mut Cx<AppState>| -> El { el() };
+
+    let mut default_rt = Runtime::new(AppState::default(), view, (360.0, 800.0), Env::default());
+    default_rt.wall_start = Some(start);
+    let mut clock = FrameClock::new(start);
+    default_rt.update(|_, tx| {
+        tx.pick_photos(PhotoPickerOptions::default(), |s: &mut AppState, res, _| s.photos.push(res));
+    });
+    {
+        let (core, mut app) = default_rt.split_mut();
+        step_and_flush(&mut clock, core, &mut app, start, false);
+    }
+    assert_eq!(take_pick(default_rt.core_mut()), PickStep::None);
+    default_rt.frame(1.0 / 60.0);
+    assert_eq!(default_rt.state.photos.pop().unwrap().unwrap_err(), PhotoPickerError::Unsupported);
+
+    let mut opt_in = make_rt();
+    opt_in.wall_start = Some(start);
+    opt_in.update(|_, tx| {
+        tx.pick_photos(PhotoPickerOptions::default(), |s: &mut AppState, res, _| s.photos.push(res));
+    });
+    {
+        let (core, mut app) = opt_in.split_mut();
+        step_and_flush(&mut clock, core, &mut app, start, false);
+    }
+    assert!(matches!(
+        take_pick(opt_in.core_mut()),
+        PickStep::Start(req) if matches!(req.action, PickAction::Photos { .. })
+    ));
+}
+
+#[test]
+fn kotlin_and_jni_photo_picker_wiring_matches_rust_contract() {
+    let activity_src = include_str!("../../../android/src/main/java/dev/rune/RuneActivity.kt");
+    let view_src = include_str!("../../../android/src/main/java/dev/rune/RuneView.kt");
+    let picker_src = include_str!("../../../android/src/main/java/dev/rune/RunePhotoPicker.kt");
+    let state_src = include_str!("../../../android/src/main/java/dev/rune/RunePhotoPickerState.kt");
+    let host_mod_src = include_str!("host/mod.rs");
+    let host_jni_src = include_str!("host/jni.rs");
+
+    assert_eq!(REQUEST_CODE_PHOTO_PICK, 0x5260);
+    assert_eq!(REQUEST_CODE_PHOTO_PICK_COUNT, 8);
+    assert!(REQUEST_CODE_PHOTO_PICK >= 0x5258 + 8, "must not overlap share request codes");
+    assert!(activity_src.contains("private const val REQUEST_CODE_PHOTO_PICK: Int = 0x5260"));
+    assert!(activity_src.contains("private const val REQUEST_CODE_PHOTO_PICK_COUNT: Int = 8"));
+    assert!(activity_src.contains("ShareRequestSlots(REQUEST_CODE_PHOTO_PICK, REQUEST_CODE_PHOTO_PICK_COUNT)"));
+    assert!(activity_src.contains("runeView.onPhotoPick ="));
+    assert!(activity_src.contains("runeView.onPhotoPickFinished ="));
+    assert!(activity_src.contains("runeView.rebindPendingPhotoPick("));
+    assert!(activity_src.contains("runeView.onPhotoPickActivityResult(requestId, resultCode, data)"));
+
+    assert!(host_mod_src.contains("get_method(c\"startPhotoPick\", c\"(JII)V\")"));
+    assert!(host_jni_src.contains(
+        "c\"(J[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[J)V\""
+    ));
+    assert!(view_src.contains("fun startPhotoPick(requestId: Long, filter: Int, selectionLimit: Int)"));
+    assert!(view_src.contains("sizes: LongArray,"));
+    assert!(view_src.contains("scheme.equals(\"content\", ignoreCase = true)"));
+    assert!(view_src.contains("RunePhotoPicker.detachForView(this)"));
+    assert!(view_src.contains("RunePhotoPicker.cancelForView(this)"));
+    assert!(view_src.contains("RunePhotoPicker.cancelAllDetached()"));
+
+    let td_start = view_src.find("private fun teardownViewCallbacks()").unwrap();
+    let td_end = view_src[td_start..].find("fun detachForConfigChange()").unwrap();
+    assert!(!view_src[td_start..td_start + td_end].contains("RunePhotoPicker.cancelForView"));
+
+    assert!(!state_src.contains("import android."), "RunePhotoPickerState.kt must stay android.*-free");
+    assert!(!picker_src.contains("import androidx."), "RunePhotoPicker.kt must stay AndroidX-free");
+    assert!(!state_src.contains("import androidx."), "RunePhotoPickerState.kt must stay AndroidX-free");
 }

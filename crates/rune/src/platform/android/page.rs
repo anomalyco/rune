@@ -489,8 +489,8 @@ impl AndroidPage for TypedPage {
     ) {
         if let Some(core) = self.state.core_mut() {
             let bridge = Arc::clone(bridge);
-            picker::deliver_pick(core, id, answer, move |uri| {
-                Document::new(Arc::clone(&bridge), uri)
+            picker::deliver_pick(core, id, answer, move |spec| {
+                Document::from_spec(Arc::clone(&bridge), spec)
             });
         }
     }

@@ -41,6 +41,9 @@ open class RuneActivity : Activity() {
     private class RetainedInstance(
         val hostToken: Long,
         val pendingPickRequestId: Long?,
+        val pendingPhotoPickRequestId: Long?,
+        val pendingPhotoPickRequestCodes: HashMap<Int, Long>?,
+        val nextPhotoPickCodeOffset: Int,
         val pendingShareRequestId: Long?,
         val pendingShareRequestCodes: HashMap<Int, Long>?,
         val nextShareCodeOffset: Int,
@@ -56,6 +59,8 @@ open class RuneActivity : Activity() {
     private var renderErrorView: TextView? = null
     private var backGestureInterceptEnabled: Boolean = false
     private var pendingPickRequestId: Long? = null
+    private var pendingPhotoPickRequestId: Long? = null
+    private val photoPickSlots = ShareRequestSlots(REQUEST_CODE_PHOTO_PICK, REQUEST_CODE_PHOTO_PICK_COUNT)
     private var pendingShareRequestId: Long? = null
     private val shareRequestSlots = ShareRequestSlots(REQUEST_CODE_SHARE, REQUEST_CODE_SHARE_COUNT)
     private lateinit var userPresence: RuneUserPresence
@@ -128,6 +133,9 @@ open class RuneActivity : Activity() {
         val retained = takeRetainedInstance()
         val hostToken = retained?.hostToken ?: 0L
         pendingPickRequestId = retained?.pendingPickRequestId
+        pendingPhotoPickRequestId = retained?.pendingPhotoPickRequestId
+        retained?.pendingPhotoPickRequestCodes?.let { photoPickSlots.restore(it) }
+        photoPickSlots.setOffset(retained?.nextPhotoPickCodeOffset ?: 0)
         pendingShareRequestId = retained?.pendingShareRequestId
         retained?.pendingShareRequestCodes?.let { shareRequestSlots.restore(it) }
         shareRequestSlots.setOffset(retained?.nextShareCodeOffset ?: 0)
@@ -140,6 +148,17 @@ open class RuneActivity : Activity() {
         displayFeatures = RuneDisplayFeatures(this, runeView)
         runeView.onDocumentPick = { requestId, intent ->
             launchDocumentPicker(requestId, intent)
+        }
+        runeView.onPhotoPick = { requestId, filter, selectionLimit ->
+            launchPhotoPicker(requestId, filter, selectionLimit)
+        }
+        runeView.onPhotoPickFinished = { finishedId ->
+            clearPendingPhotoPickIfMatches(finishedId)
+        }
+        pendingPhotoPickRequestId?.let { id ->
+            if (!runeView.rebindPendingPhotoPick(id)) {
+                clearPendingPhotoPickIfMatches(id)
+            }
         }
         runeView.onShare = { requestId, intent ->
             launchShare(requestId, intent)
@@ -419,6 +438,50 @@ open class RuneActivity : Activity() {
         }
     }
 
+    private fun clearPendingPhotoPickIfMatches(requestId: Long) {
+        if (pendingPhotoPickRequestId == requestId) {
+            pendingPhotoPickRequestId = null
+        }
+    }
+
+    /** Starts the Android system photo picker (with `ACTION_OPEN_DOCUMENT` fallback) for [runeView]. */
+    @Suppress("DEPRECATION")
+    protected open fun launchPhotoPicker(requestId: Long, filter: Int, selectionLimit: Int) {
+        val active = pendingPhotoPickRequestId
+        if (active != null && active != requestId) {
+            runeView.deliverPhotoPickError(requestId, "a photo picker is already open")
+            return
+        }
+        val code = photoPickSlots.allocate(requestId)
+        if (code == null) {
+            runeView.deliverPhotoPickError(requestId, "too many concurrent photo pick requests")
+            return
+        }
+        val primarySpec = RunePhotoPicker.planPrimarySpec(filter, selectionLimit)
+        val primaryIntent = RunePhotoPicker.buildIntent(primarySpec)
+        pendingPhotoPickRequestId = requestId
+        try {
+            try {
+                startActivityForResult(primaryIntent, code)
+            } catch (e: RuntimeException) {
+                if (primarySpec.action == ACTION_PICK_IMAGES &&
+                    (e is ActivityNotFoundException || e is SecurityException || e is IllegalArgumentException)
+                ) {
+                    val fallbackIntent = RunePhotoPicker.buildIntent(
+                        RunePhotoPicker.planFallbackSpec(filter, selectionLimit),
+                    )
+                    startActivityForResult(fallbackIntent, code)
+                } else {
+                    throw e
+                }
+            }
+        } catch (e: Throwable) {
+            photoPickSlots.release(code)
+            clearPendingPhotoPickIfMatches(requestId)
+            runeView.deliverPhotoPickError(requestId, e.message ?: "failed to launch photo picker")
+        }
+    }
+
     private fun clearPendingShareIfMatches(requestId: Long) {
         if (pendingShareRequestId == requestId) {
             pendingShareRequestId = null
@@ -481,6 +544,13 @@ open class RuneActivity : Activity() {
                 runeView.onDocumentPickActivityResult(requestId, resultCode, data)
                 return
             }
+        }
+        if (photoPickSlots.contains(requestCode)) {
+            val requestId = photoPickSlots.release(requestCode)
+            if (requestId != null && !runeView.onPhotoPickActivityResult(requestId, resultCode, data)) {
+                clearPendingPhotoPickIfMatches(requestId)
+            }
+            return
         }
         if (shareRequestSlots.contains(requestCode)) {
             val requestId = shareRequestSlots.release(requestCode)
@@ -582,6 +652,14 @@ open class RuneActivity : Activity() {
         retainedHostToken = hostToken
         val pickId = pendingPickRequestId
         pendingPickRequestId = null
+        val photoPickId = pendingPhotoPickRequestId
+        pendingPhotoPickRequestId = null
+        val photoPickCodes = if (photoPickSlots.isEmpty()) {
+            null
+        } else {
+            photoPickSlots.snapshot().also { photoPickSlots.clear() }
+        }
+        val photoPickCodeOffset = photoPickSlots.offset()
         val shareId = pendingShareRequestId
         pendingShareRequestId = null
         val shareCodes = if (shareRequestSlots.isEmpty()) {
@@ -595,12 +673,22 @@ open class RuneActivity : Activity() {
         } else {
             null
         }
-        if (hostToken == 0L && pickId == null && shareId == null && shareCodes == null && credId == null) {
+        if (hostToken == 0L &&
+            pickId == null &&
+            photoPickId == null &&
+            photoPickCodes == null &&
+            shareId == null &&
+            shareCodes == null &&
+            credId == null
+        ) {
             return null
         }
         return RetainedInstance(
             hostToken = hostToken,
             pendingPickRequestId = pickId,
+            pendingPhotoPickRequestId = photoPickId,
+            pendingPhotoPickRequestCodes = photoPickCodes,
+            nextPhotoPickCodeOffset = photoPickCodeOffset,
             pendingShareRequestId = shareId,
             pendingShareRequestCodes = shareCodes,
             nextShareCodeOffset = shareCodeOffset,
@@ -624,6 +712,8 @@ open class RuneActivity : Activity() {
             }
             if (::runeView.isInitialized) {
                 runeView.onDocumentPick = null
+                runeView.onPhotoPick = null
+                runeView.onPhotoPickFinished = null
                 runeView.onShare = null
                 runeView.onShareFinished = null
                 runeView.onUserPresence = null
@@ -642,6 +732,8 @@ open class RuneActivity : Activity() {
             if (abandonedToken != 0L) {
                 RuneView.destroyParkedHost(abandonedToken)
             }
+            pendingPhotoPickRequestId = null
+            photoPickSlots.clear()
             pendingShareRequestId = null
             shareRequestSlots.clear()
             if (::userPresence.isInitialized) {
@@ -649,6 +741,8 @@ open class RuneActivity : Activity() {
             }
             if (::runeView.isInitialized) {
                 runeView.onDocumentPick = null
+                runeView.onPhotoPick = null
+                runeView.onPhotoPickFinished = null
                 runeView.onShare = null
                 runeView.onShareFinished = null
                 runeView.onUserPresence = null
@@ -707,6 +801,8 @@ open class RuneActivity : Activity() {
         const val REQUEST_CODE_POST_NOTIFICATIONS: Int = 0x5257
         private const val REQUEST_CODE_SHARE: Int = 0x5258
         private const val REQUEST_CODE_SHARE_COUNT: Int = 8
+        private const val REQUEST_CODE_PHOTO_PICK: Int = 0x5260
+        private const val REQUEST_CODE_PHOTO_PICK_COUNT: Int = 8
         private const val ERROR_DARK_BG_COLOR: Int = 0xFF121212.toInt()
         private const val ERROR_LIGHT_BG_COLOR: Int = 0xFFFFFFFF.toInt()
         private const val ERROR_DARK_TEXT_COLOR: Int = 0xFFEAEAEA.toInt()
