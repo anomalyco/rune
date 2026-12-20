@@ -319,3 +319,76 @@ fn system_pingfang_hvgl_rasterizes_and_bypasses_outline_store() {
         assert_eq!(faces.heap_bytes(), 0);
     }
 }
+
+#[cfg(all(target_os = "macos", not(target_family = "wasm")))]
+#[test]
+fn system_pingfang_ui_and_hidden_weights_increase_ink() {
+    let path = std::path::Path::new(
+        "/System/Library/PrivateFrameworks/FontServices.framework/Resources/Reserved/PingFangUI.ttc",
+    );
+    if !path.exists() {
+        return;
+    }
+    let blob =
+        crate::fonts::system_fonts::blobs::load_blob(path).expect("load_blob for PingFangUI.ttc");
+    if rune_font::face_count(blob.as_ref()).unwrap_or(0) <= 25 {
+        return;
+    }
+    let mut faces = Faces::default();
+    let mut norm = Vec::new();
+    let mut raw = Vec::new();
+    let mut ink_at = |index: u32, ch: char, wght: f32| -> Option<(Vec<i16>, u64)> {
+        let font = FontRef::from_index(blob.as_ref(), index).ok()?;
+        if !is_hvgl_only(&font) {
+            return None;
+        }
+        let gid = font.cmap().ok()?.map(ch)?.to_u16();
+        assert_ne!(gid, 0, "face {index} missing {ch}");
+        font.normalize_coords(&[(tags::WGHT, wght)], &mut norm)
+            .unwrap_or_else(|e| panic!("face {index} wght {wght}: {e:?}"));
+        raw.clear();
+        raw.extend(norm.iter().map(|c| c.to_raw()));
+        let HvglRaster::Bitmap(alpha, _) = rasterize_alpha(
+            &mut faces,
+            &Job {
+                blob: &blob,
+                index,
+                font: &font,
+                coords: &raw,
+                glyph: u32::from(gid),
+                ppem: 20.0,
+                phase_x: 0.0,
+                shift_y: 0.0,
+                skew: 0,
+                bold: false,
+                smooth: false,
+            },
+        ) else {
+            panic!("face {index} {ch} wght {wght}: expected alpha mask");
+        };
+        Some((raw.clone(), alpha.iter().map(|&v| u64::from(v)).sum()))
+    };
+
+    for ch in ['永', '繁'] {
+        for index in [1u32, 25] {
+            let Some((_, i400)) = ink_at(index, ch, 400.0) else {
+                return;
+            };
+            let (_, i600) = ink_at(index, ch, 600.0).unwrap();
+            let (_, i700) = ink_at(index, ch, 700.0).unwrap();
+            let (_, i800) = ink_at(index, ch, 800.0).unwrap();
+            assert!(
+                i400 < i600 && i600 < i700 && i700 < i800,
+                "face {index} {ch}: expected strict ink growth, got {i400}, {i600}, {i700}, {i800}"
+            );
+        }
+        for wght in [400.0, 600.0] {
+            let Some((vis_coords, vis_ink)) = ink_at(21, ch, wght) else {
+                return;
+            };
+            let (hid_coords, hid_ink) = ink_at(25, ch, wght).unwrap();
+            assert_eq!(vis_coords, hid_coords, "{ch} wght {wght}: coords mismatch");
+            assert_eq!(vis_ink, hid_ink, "{ch} wght {wght}: visible vs hidden ink mismatch");
+        }
+    }
+}

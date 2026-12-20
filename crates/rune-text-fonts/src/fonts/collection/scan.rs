@@ -247,15 +247,35 @@ fn has_color_table(font: &FontRef<'_>) -> bool {
     COLOR_TAGS.iter().any(|&tag| font.table_data(tag).is_some())
 }
 
-fn resolve_family_name_from_table(name_table: &Name<'_>) -> Option<String> {
-    match pick_english_or_first(name_table, name_id::TYPO_FAMILY) {
-        NameLookup::Found(s) => Some(s),
-        NameLookup::EmptyOrInvalid => None,
-        NameLookup::Absent => match pick_english_or_first(name_table, name_id::FAMILY) {
-            NameLookup::Found(s) => Some(s),
-            NameLookup::Absent | NameLookup::EmptyOrInvalid => None,
-        },
+/// Maps macOS 15+ hidden `.PingFang {SC,TC,HK,MO}` variable faces (`wght 100..=900`, identical
+/// outlines/metrics to visible `PingFang *` across `100..=600`) into their visible family so
+/// explicit `"PingFang *"` selections unlock native Bold/Heavy/Black (`> 600`) while keeping
+/// visible `100..=600` faces first in registration order. Leaves `.PingFang UI *` and
+/// `.PingFang Watch *` untouched.
+fn public_pingfang_family(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case(".PingFang SC") {
+        Some("PingFang SC")
+    } else if name.eq_ignore_ascii_case(".PingFang TC") {
+        Some("PingFang TC")
+    } else if name.eq_ignore_ascii_case(".PingFang HK") {
+        Some("PingFang HK")
+    } else if name.eq_ignore_ascii_case(".PingFang MO") {
+        Some("PingFang MO")
+    } else {
+        None
     }
+}
+
+fn resolve_family_name_from_table(name_table: &Name<'_>) -> Option<String> {
+    let resolved = match pick_english_or_first(name_table, name_id::TYPO_FAMILY) {
+        NameLookup::Found(s) => s,
+        NameLookup::EmptyOrInvalid => return None,
+        NameLookup::Absent => match pick_english_or_first(name_table, name_id::FAMILY) {
+            NameLookup::Found(s) => s,
+            NameLookup::Absent | NameLookup::EmptyOrInvalid => return None,
+        },
+    };
+    Some(public_pingfang_family(&resolved).map_or(resolved, str::to_owned))
 }
 
 fn resolve_family_name(font: &FontRef<'_>, override_name: Option<&str>) -> Option<String> {

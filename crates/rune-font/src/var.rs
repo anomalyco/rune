@@ -275,18 +275,9 @@ impl<'a> Avar<'a> {
             if next_off > maps_tail.len() {
                 return Err(err);
             }
-            let mut prev_from: Option<i16> = None;
-            for i in 0..count {
-                let from = f2dot14_at(maps_tail, pairs_start + i * 4)
-                    .ok_or(err)?
-                    .to_raw();
-                if let Some(prev) = prev_from
-                    && from <= prev
-                {
-                    return Err(err);
-                }
-                prev_from = Some(from);
-            }
+            // macOS 15+ `PingFangUI.ttc` ships duplicate and non-monotonic `fromCoordinate` pairs
+            // in `avar` v1.0 axis 1 (`wght`) across all 32 faces; match `read-fonts` / FreeType /
+            // HarfBuzz piecewise scans (`map_axis` and `map_axis_fixed` already guard `denom == 0`).
             off = next_off;
         }
         let maps = slice_at(data, 8, off).ok_or(err)?;
