@@ -10,15 +10,19 @@
 //! cleanup paths in-process.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::headless::{HeadlessSecondaryOps, HeadlessSharedExt};
 use crate::app::{QuitCleanupHook, QuitKeyHook, QuitRequestHook};
 use crate::el::Shell;
 use crate::quit::cleanup::CleanupBarrier;
 use crate::quit::{ScopedQuit, with_scoped_quit};
-use crate::runtime::Runtime;
 use crate::runtime::driver::HeadlessLifecycleDriver;
-use crate::{CloseResponse, QuitCleanupStatus, QuitKeyEvent, QuitKeyResponse, QuitReason, QuitResponse, Tx};
+use crate::runtime::{Runtime, RuntimeCore};
+use crate::{
+    CloseResponse, QuitCleanup, QuitCleanupStatus, QuitKeyEvent, QuitKeyResponse, QuitReason,
+    QuitResponse, Tx,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum HeadlessCleanupOutcome {
@@ -241,6 +245,332 @@ impl<S: 'static> HeadlessLifecycleDriver<S> for HeadlessLifecycle<S> {
     fn complete_headless_main_close(&mut self);
 }
 
+struct QuitBegin {
+    cleanup_timeout: Option<Duration>,
+    keep_visible: bool,
+    cleanup_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+trait LifecycleOps {
+    fn is_lent_secondary(&self) -> bool;
+    fn drain_shared_windows(&mut self);
+    fn is_window_closed(&self) -> bool;
+    fn is_quitted(&self) -> bool;
+    fn is_quit_cleanup_waiting(&self) -> bool;
+    fn primary_core(&self) -> &RuntimeCore;
+    fn primary_core_mut(&mut self) -> &mut RuntimeCore;
+    fn has_on_close_request(&self) -> bool;
+    fn call_on_close_request(&mut self) -> CloseResponse;
+    fn call_on_quit_key(&mut self, event: QuitKeyEvent) -> Option<QuitKeyResponse>;
+    fn has_on_quit_request(&self) -> bool;
+    fn call_on_quit_request(&mut self, reason: QuitReason) -> QuitResponse;
+    fn schedule_wakes(&mut self);
+    fn close_shared_window_queue(&self);
+    fn quit_cleanup_pair(&mut self) -> Option<(&mut HeadlessQuitCleanup, &mut Option<QuitReason>)>;
+    fn take_on_ready_if_open(&mut self) -> Option<crate::app::OnWindow>;
+    fn report_update_panic(&mut self, payload: Box<dyn std::any::Any + Send>);
+    fn complete_main_close(&mut self);
+    fn close_all_secondary(&mut self);
+}
+
+const _: Option<&dyn LifecycleOps> = None;
+
+trait QuitRunnerOps {
+    fn base(&mut self) -> &mut dyn LifecycleOps;
+    fn begin_quit(&mut self, reason: QuitReason) -> QuitBegin;
+    fn run_on_quit(&mut self);
+    fn hide_for_quit_cleanup(&mut self);
+    fn set_quit_cleanup_waiting(&mut self, barrier: Arc<CleanupBarrier>, deadline: f64);
+    fn run_on_quit_cleanup(&mut self, token: Option<QuitCleanup>);
+    fn step_quit_cleanup_poll(&mut self, now: f64) -> bool;
+}
+
+const _: Option<&dyn QuitRunnerOps> = None;
+
+struct QuitRunner<'a, S: 'static> {
+    rt: &'a mut Runtime<S>,
+    on_quit: Option<fn(&mut S, &mut Tx)>,
+    cleanup_f: Option<fn(&mut S, QuitCleanup, &mut Tx)>,
+}
+
+impl<S: 'static> LifecycleOps for Runtime<S> {
+    fn is_lent_secondary(&self) -> bool { self.is_lent_secondary_window() }
+    fn drain_shared_windows(&mut self) { self.drain_headless_shared_windows(); }
+    fn is_window_closed(&self) -> bool { self.window_closed() }
+    fn is_quitted(&self) -> bool { self.quitted() }
+    fn is_quit_cleanup_waiting(&self) -> bool { self.is_headless_quit_cleanup_waiting() }
+    fn primary_core(&self) -> &RuntimeCore { self.core() }
+    fn primary_core_mut(&mut self) -> &mut RuntimeCore { self.core_mut() }
+    fn has_on_close_request(&self) -> bool { self.lifecycle_ref().is_some_and(|l| l.on_close_request.is_some()) }
+
+    fn call_on_close_request(&mut self) -> CloseResponse {
+        let mut decision = CloseResponse::Close;
+        if let Some(f) = self.lifecycle_ref().and_then(|l| l.on_close_request) {
+            self.update(|s, tx| { decision = f(s, tx); });
+        }
+        decision
+    }
+
+    fn call_on_quit_key(&mut self, event: QuitKeyEvent) -> Option<QuitKeyResponse> {
+        let hook = self.lifecycle_ref().and_then(|l| l.on_quit_key)?;
+        let mut decision = QuitKeyResponse::PassThrough;
+        self.update(|s, tx| { decision = hook(s, event, tx); });
+        Some(decision)
+    }
+
+    fn has_on_quit_request(&self) -> bool { self.lifecycle_ref().is_some_and(|l| l.on_quit_request.is_some()) }
+
+    fn call_on_quit_request(&mut self, reason: QuitReason) -> QuitResponse {
+        let mut decision = QuitResponse::Quit;
+        if let Some(hook) = self.lifecycle_ref().and_then(|l| l.on_quit_request) {
+            self.update(|s, tx| { decision = hook.call(s, reason, tx); });
+        }
+        decision
+    }
+
+    fn schedule_wakes(&mut self) { self.schedule_pending_wakes(); }
+    fn close_shared_window_queue(&self) { self.close_headless_shared_window_queue(); }
+
+    fn quit_cleanup_pair(&mut self) -> Option<(&mut HeadlessQuitCleanup, &mut Option<QuitReason>)> {
+        let lifecycle = self.lifecycle_mut()?;
+        Some((&mut lifecycle.quit_cleanup, &mut lifecycle.quit_reason))
+    }
+
+    fn take_on_ready_if_open(&mut self) -> Option<crate::app::OnWindow> {
+        let lifecycle = self.lifecycle_mut()?;
+        let ready = lifecycle.on_ready.take()?;
+        (!lifecycle.closed && lifecycle.quit_reason.is_none()).then_some(ready)
+    }
+
+    fn report_update_panic(&mut self, payload: Box<dyn std::any::Any + Send>) {
+        let mut caught = Some(payload);
+        self.with_scoped_driver(|core, app| {
+            if let Some(payload) = caught.take() {
+                core.handle_caught_panic(app, crate::PanicPhase::Update, payload);
+            }
+        });
+    }
+
+    fn complete_main_close(&mut self) { self.complete_headless_main_close(); }
+    fn close_all_secondary(&mut self) { self.close_all_secondary_windows(); }
+}
+
+impl<S: 'static> QuitRunnerOps for QuitRunner<'_, S> {
+    fn base(&mut self) -> &mut dyn LifecycleOps { self.rt }
+
+    fn begin_quit(&mut self, reason: QuitReason) -> QuitBegin {
+        let lifecycle = self.rt.headless_lifecycle_mut();
+        lifecycle.quit_reason = Some(reason);
+        lifecycle.on_ready = None;
+        let hook = lifecycle.on_quit_cleanup.take();
+        let active_hook = if reason.is_session_end() { None } else { hook };
+        self.on_quit = lifecycle.on_quit;
+        self.cleanup_f = active_hook.map(|h| h.f);
+        QuitBegin {
+            cleanup_timeout: active_hook.map(|h| h.timeout),
+            keep_visible: lifecycle.keep_visible_during_quit_cleanup,
+            cleanup_wake: lifecycle.cleanup_wake.clone(),
+        }
+    }
+
+    fn run_on_quit(&mut self) {
+        if let Some(f) = self.on_quit {
+            self.rt.update(f);
+        }
+    }
+
+    fn hide_for_quit_cleanup(&mut self) {
+        self.rt.in_turn_scope(|rt| {
+            rt.cancel_popups();
+            rt.set_live_visible(false);
+        });
+    }
+
+    fn set_quit_cleanup_waiting(&mut self, barrier: Arc<CleanupBarrier>, deadline: f64) {
+        self.rt.headless_lifecycle_mut().quit_cleanup = HeadlessQuitCleanup::Waiting { barrier, deadline };
+    }
+
+    fn run_on_quit_cleanup(&mut self, mut token: Option<QuitCleanup>) {
+        if let Some(f) = self.cleanup_f {
+            self.rt.update(|s, tx| {
+                if let Some(cleanup) = token.take() {
+                    f(s, cleanup, tx);
+                }
+            });
+        }
+    }
+
+    fn step_quit_cleanup_poll(&mut self, now: f64) -> bool {
+        self.rt
+            .headless_lifecycle_mut()
+            .quit_cleanup
+            .step(HeadlessCleanupEvent::Poll { now })
+            == Some(HeadlessCleanupEffect::FinishExit)
+    }
+}
+
+#[inline(never)]
+fn request_close_dyn(ops: &mut dyn LifecycleOps) -> CloseResponse {
+    if ops.is_lent_secondary() {
+        return CloseResponse::Defer;
+    }
+    ops.drain_shared_windows();
+    if ops.is_window_closed() || ops.is_quit_cleanup_waiting() {
+        return CloseResponse::Close;
+    }
+    if ops.has_on_close_request() {
+        let prev_shell = ops.primary_core_mut().shell_request.take();
+        let decision = ops.call_on_close_request();
+        let hook_shell = ops.primary_core().shell_request;
+        if decision == CloseResponse::Defer && hook_shell == Some(Shell::Close) {
+            ops.primary_core_mut().shell_request = prev_shell;
+        } else {
+            ops.primary_core_mut().shell_request = prev_shell.max(hook_shell);
+            if decision == CloseResponse::Defer {
+                return CloseResponse::Defer;
+            }
+        }
+    }
+    ops.complete_main_close();
+    ops.drain_shared_windows();
+    CloseResponse::Close
+}
+
+#[inline(never)]
+fn quit_key_dyn(ops: &mut dyn LifecycleOps, event: QuitKeyEvent) -> QuitKeyResponse {
+    if ops.is_lent_secondary() || ops.is_quitted() {
+        return QuitKeyResponse::PassThrough;
+    }
+    let Some(decision) = ops.call_on_quit_key(event) else {
+        return QuitKeyResponse::PassThrough;
+    };
+    ops.schedule_wakes();
+    decision
+}
+
+#[inline(never)]
+fn request_quit_dyn(runner: &mut dyn QuitRunnerOps, reason: QuitReason) -> QuitResponse {
+    if runner.base().is_lent_secondary() {
+        return QuitResponse::Defer;
+    }
+    runner.base().drain_shared_windows();
+    if runner.base().is_quitted() {
+        if reason.is_session_end() {
+            abort_headless_quit_cleanup_for_session_end_dyn(runner.base());
+        }
+        return QuitResponse::Quit;
+    }
+    if runner.base().has_on_quit_request() {
+        let prev_shell = runner.base().primary_core_mut().shell_request.take();
+        let mut decision = QuitResponse::Quit;
+        with_scoped_quit(ScopedQuit::Request(reason), || {
+            decision = runner.base().call_on_quit_request(reason);
+        });
+        let hook_shell = runner.base().primary_core().shell_request;
+        if decision == QuitResponse::Defer
+            && matches!(hook_shell, Some(Shell::Quit | Shell::Relaunch))
+        {
+            runner.base().primary_core_mut().shell_request = prev_shell;
+        } else {
+            runner.base().primary_core_mut().shell_request = prev_shell.max(hook_shell);
+            if decision == QuitResponse::Defer {
+                return QuitResponse::Defer;
+            }
+        }
+    }
+    let begin = runner.begin_quit(reason);
+    runner.base().close_shared_window_queue();
+    let Some(timeout) = begin.cleanup_timeout else {
+        with_scoped_quit(ScopedQuit::Quitting(reason), || {
+            runner.run_on_quit();
+            finish_headless_quit_close_unscoped_dyn(runner.base());
+        });
+        return QuitResponse::Quit;
+    };
+    if !begin.keep_visible && !runner.base().is_window_closed() {
+        runner.hide_for_quit_cleanup();
+    }
+    with_scoped_quit(ScopedQuit::Quitting(reason), || {
+        runner.run_on_quit();
+        let barrier = CleanupBarrier::new(1, begin.cleanup_wake);
+        let token = barrier.tokens(1).into_iter().next();
+        let deadline = runner.base().primary_core().now_clock() + timeout.as_secs_f64();
+        runner.set_quit_cleanup_waiting(barrier, deadline);
+        runner.run_on_quit_cleanup(token);
+        let now = runner.base().primary_core().now_clock();
+        if runner.step_quit_cleanup_poll(now) {
+            finish_headless_quit_close_unscoped_dyn(runner.base());
+        }
+    });
+    QuitResponse::Quit
+}
+
+#[cold]
+#[inline(never)]
+fn poll_headless_quit_cleanup_cold_dyn(ops: &mut dyn LifecycleOps) {
+    let now = ops.primary_core().now_clock();
+    let finish_reason = ops.quit_cleanup_pair().and_then(|(cleanup, reason)| {
+        cleanup
+            .step(HeadlessCleanupEvent::Poll { now })
+            .map(|HeadlessCleanupEffect::FinishExit| reason.unwrap_or(QuitReason::User))
+    });
+    if let Some(reason) = finish_reason {
+        with_scoped_quit(ScopedQuit::Quitting(reason), || {
+            finish_headless_quit_close_unscoped_dyn(ops);
+        });
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn abort_headless_quit_cleanup_for_session_end_dyn(ops: &mut dyn LifecycleOps) {
+    let aborted = ops.quit_cleanup_pair().is_some_and(|(cleanup, reason)| {
+        if cleanup.step(HeadlessCleanupEvent::SessionEnd)
+            == Some(HeadlessCleanupEffect::FinishExit)
+        {
+            *reason = Some(QuitReason::SessionEnd);
+            true
+        } else {
+            false
+        }
+    });
+    if aborted {
+        with_scoped_quit(ScopedQuit::Quitting(QuitReason::SessionEnd), || {
+            finish_headless_quit_close_unscoped_dyn(ops);
+        });
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn run_headless_on_ready_cold_dyn(ops: &mut dyn LifecycleOps) {
+    let Some(mut ready) = ops.take_on_ready_if_open() else {
+        return;
+    };
+    let handle = crate::WindowHandle::new(ops.primary_core().window_key().unwrap_or("main"));
+    if ops.primary_core().panic_recovery_enabled() {
+        let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(
+            ops.primary_core().panic_location_capture_enabled(),
+        );
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ready(&handle);
+        })) {
+            ops.report_update_panic(payload);
+        }
+    } else {
+        ready(&handle);
+    }
+    ops.drain_shared_windows();
+}
+
+#[inline(never)]
+fn finish_headless_quit_close_unscoped_dyn(ops: &mut dyn LifecycleOps) {
+    if !ops.is_window_closed() {
+        ops.complete_main_close();
+    }
+    ops.close_all_secondary();
+}
+
 impl<S: 'static> HeadlessLifecycleExt<S> for Runtime<S> {
     /// Requests closing the main window in-process as if the user clicked its close button or
     /// triggered an unhandled close shortcut.
@@ -261,34 +591,7 @@ impl<S: 'static> HeadlessLifecycleExt<S> for Runtime<S> {
     /// primary runtime instead; calling `request_close` on a secondary runtime lent to
     /// [`Self::with_window`] is a no-op returning [`CloseResponse::Defer`].
     fn request_close(&mut self) -> CloseResponse {
-        if self.is_lent_secondary_window() {
-            return CloseResponse::Defer;
-        }
-        self.drain_headless_shared_windows();
-        if self.window_closed() || self.is_headless_quit_cleanup_waiting() {
-            return CloseResponse::Close;
-        }
-        let on_close_request = self.lifecycle_ref().and_then(|l| l.on_close_request);
-        let mut decision = CloseResponse::Close;
-        if let Some(f) = on_close_request {
-            let prev_shell = self.shell_request.take();
-            self.update(|s, tx| {
-                decision = f(s, tx);
-            });
-            let hook_shell = self.shell_request;
-            if decision == CloseResponse::Defer && hook_shell == Some(Shell::Close) {
-                self.shell_request = prev_shell;
-                decision = CloseResponse::Close;
-            } else {
-                self.shell_request = prev_shell.max(hook_shell);
-            }
-        }
-        if decision == CloseResponse::Defer {
-            return CloseResponse::Defer;
-        }
-        self.complete_headless_main_close();
-        self.drain_headless_shared_windows();
-        CloseResponse::Close
+        request_close_dyn(self)
     }
 
     /// Requests quitting the application in-process with `reason`, as if the OS delivered an
@@ -324,106 +627,12 @@ impl<S: 'static> HeadlessLifecycleExt<S> for Runtime<S> {
     /// and closes remaining windows immediately). Calling `request_quit` on a secondary runtime
     /// lent to [`Self::with_window`] is a no-op returning [`QuitResponse::Defer`].
     fn quit_key(&mut self, event: QuitKeyEvent) -> QuitKeyResponse {
-        if self.is_lent_secondary_window() || self.quitted() {
-            return QuitKeyResponse::PassThrough;
-        }
-        let Some(hook) = self.lifecycle_ref().and_then(|l| l.on_quit_key) else {
-            return QuitKeyResponse::PassThrough;
-        };
-        let mut decision = QuitKeyResponse::PassThrough;
-        self.update(|s, tx| {
-            decision = hook(s, event, tx);
-        });
-        self.schedule_pending_wakes();
-        decision
+        quit_key_dyn(self, event)
     }
 
     fn request_quit(&mut self, reason: QuitReason) -> QuitResponse {
-        if self.is_lent_secondary_window() {
-            return QuitResponse::Defer;
-        }
-        self.drain_headless_shared_windows();
-        if self.quitted() {
-            if reason.is_session_end() {
-                self.abort_headless_quit_cleanup_for_session_end();
-            }
-            return QuitResponse::Quit;
-        }
-        let on_quit_request = self.lifecycle_ref().and_then(|l| l.on_quit_request);
-        let mut decision = QuitResponse::Quit;
-        if let Some(hook) = on_quit_request {
-            let prev_shell = self.shell_request.take();
-            with_scoped_quit(ScopedQuit::Request(reason), || {
-                self.update(|s, tx| {
-                    decision = hook.call(s, reason, tx);
-                });
-            });
-            let hook_shell = self.shell_request;
-            if decision == QuitResponse::Defer && matches!(hook_shell, Some(Shell::Quit | Shell::Relaunch)) {
-                self.shell_request = prev_shell;
-                decision = QuitResponse::Quit;
-            } else {
-                self.shell_request = prev_shell.max(hook_shell);
-            }
-        }
-        if decision == QuitResponse::Defer {
-            return QuitResponse::Defer;
-        }
-        let (on_quit, cleanup_hook, keep_visible, cleanup_wake) = {
-            let lifecycle = self.headless_lifecycle_mut();
-            lifecycle.quit_reason = Some(reason);
-            lifecycle.on_ready = None;
-            let hook = lifecycle.on_quit_cleanup.take();
-            (
-                lifecycle.on_quit,
-                if reason.is_session_end() { None } else { hook },
-                lifecycle.keep_visible_during_quit_cleanup,
-                lifecycle.cleanup_wake.clone(),
-            )
-        };
-        self.close_headless_shared_window_queue();
-        let Some(cleanup_hook) = cleanup_hook else {
-            with_scoped_quit(ScopedQuit::Quitting(reason), || {
-                if let Some(f) = on_quit {
-                    self.update(f);
-                }
-                self.finish_headless_quit_close_unscoped();
-            });
-            return QuitResponse::Quit;
-        };
-        if !keep_visible && !self.window_closed() {
-            self.in_turn_scope(|rt| {
-                rt.cancel_popups();
-                rt.set_live_visible(false);
-            });
-        }
-        with_scoped_quit(ScopedQuit::Quitting(reason), || {
-            if let Some(f) = on_quit {
-                self.update(f);
-            }
-            let barrier = CleanupBarrier::new(1, cleanup_wake);
-            let mut token = barrier.tokens(1).into_iter().next();
-            let deadline = self.core().now_clock() + cleanup_hook.timeout.as_secs_f64();
-            self.headless_lifecycle_mut().quit_cleanup = HeadlessQuitCleanup::Waiting {
-                barrier,
-                deadline,
-            };
-            self.update(|s, tx| {
-                if let Some(cleanup) = token.take() {
-                    (cleanup_hook.f)(s, cleanup, tx);
-                }
-            });
-            let now = self.core().now_clock();
-            if self
-                .headless_lifecycle_mut()
-                .quit_cleanup
-                .step(HeadlessCleanupEvent::Poll { now })
-                == Some(HeadlessCleanupEffect::FinishExit)
-            {
-                self.finish_headless_quit_close_unscoped();
-            }
-        });
-        QuitResponse::Quit
+        let mut runner = QuitRunner { rt: self, on_quit: None, cleanup_f: None };
+        request_quit_dyn(&mut runner, reason)
     }
 }
 
@@ -458,86 +667,25 @@ impl<S: 'static> HeadlessLifecyclePriv<S> for Runtime<S> {
     }
 
     #[cold]
-    #[inline(never)]
+    #[inline]
     fn poll_headless_quit_cleanup_cold(&mut self) {
-        let now = self.core().now_clock();
-        let finish_reason = {
-            let Some(lifecycle) = self.lifecycle_mut() else {
-                return;
-            };
-            match lifecycle.quit_cleanup.step(HeadlessCleanupEvent::Poll { now }) {
-                Some(HeadlessCleanupEffect::FinishExit) => {
-                    Some(lifecycle.quit_reason.unwrap_or(QuitReason::User))
-                }
-                None => None,
-            }
-        };
-        if let Some(reason) = finish_reason {
-            with_scoped_quit(ScopedQuit::Quitting(reason), || {
-                self.finish_headless_quit_close_unscoped();
-            });
-        }
+        poll_headless_quit_cleanup_cold_dyn(self);
     }
 
     #[cold]
-    #[inline(never)]
+    #[inline]
     fn abort_headless_quit_cleanup_for_session_end(&mut self) {
-        let aborted = {
-            let Some(lifecycle) = self.lifecycle_mut() else {
-                return;
-            };
-            if lifecycle.quit_cleanup.step(HeadlessCleanupEvent::SessionEnd)
-                == Some(HeadlessCleanupEffect::FinishExit)
-            {
-                lifecycle.quit_reason = Some(QuitReason::SessionEnd);
-                true
-            } else {
-                false
-            }
-        };
-        if aborted {
-            with_scoped_quit(ScopedQuit::Quitting(QuitReason::SessionEnd), || {
-                self.finish_headless_quit_close_unscoped();
-            });
-        }
+        abort_headless_quit_cleanup_for_session_end_dyn(self);
     }
 
     #[cold]
-    #[inline(never)]
+    #[inline]
     fn run_headless_on_ready_cold(&mut self) {
-        let Some(lifecycle) = self.lifecycle_mut() else {
-            return;
-        };
-        let Some(mut ready) = lifecycle.on_ready.take() else {
-            return;
-        };
-        if lifecycle.closed || lifecycle.quit_reason.is_some() {
-            return;
-        }
-        let handle = crate::WindowHandle::new(self.core().window_key().unwrap_or("main"));
-        if self.core().panic_recovery_enabled() {
-            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.core().panic_location_capture_enabled());
-            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                ready(&handle);
-            })) {
-                let mut caught = Some(payload);
-                self.with_scoped_driver(|core, app| {
-                    if let Some(payload) = caught.take() {
-                        core.handle_caught_panic(app, crate::PanicPhase::Update, payload);
-                    }
-                });
-            }
-        } else {
-            ready(&handle);
-        }
-        self.drain_headless_shared_windows();
+        run_headless_on_ready_cold_dyn(self);
     }
 
     fn finish_headless_quit_close_unscoped(&mut self) {
-        if !self.window_closed() {
-            self.complete_headless_main_close();
-        }
-        self.close_all_secondary_windows();
+        finish_headless_quit_close_unscoped_dyn(self);
     }
 
     fn complete_headless_main_close(&mut self) {
