@@ -2,6 +2,53 @@
 
 use super::*;
 
+/// Returns the first index `i` in `nodes` where `nodes[i].path == path`, matching
+/// `nodes.iter().position(|n| n.path == path)`.
+///
+/// Probes `tree.path_ids` + `tree.node_index` in O(1) on both hits and misses when `node_index`
+/// uniquely covers `nodes`: either `nodes` is the committed `tree.nodes` slice with a synced index
+/// (`is_synced_len`), or an incoming measure/apply slice with `node_index.len() == nodes.len()` and
+/// matching endpoints (matching `TreeState::find_path` and `focus::sync::any_node_at_path`). Falls
+/// back to a linear scan on duplicate paths (where `node_index` stores the last duplicate),
+/// stale/mismatched indices, or unverified slices so first-index order is preserved and a false
+/// `None` is never returned.
+#[inline]
+pub(in crate::runtime) fn find_node_at_path(
+    tree: &types::TreeState,
+    nodes: &[Node],
+    path: &str,
+) -> Option<usize> {
+    if nodes.is_empty() {
+        return None;
+    }
+    let last = nodes.len() - 1;
+    let same_slice = std::ptr::eq(nodes, tree.nodes.as_slice());
+    let unique = if same_slice {
+        tree.node_index.is_synced_len(nodes.len())
+    } else {
+        tree.node_index.len() == nodes.len()
+            && tree.node_index.get(&nodes[0].id) == Some(&0)
+            && (last == 0 || tree.node_index.get(&nodes[last].id) == Some(&last))
+    };
+    let scan = || nodes.iter().position(|n| n.path == path);
+    let found = if unique {
+        match tree.path_ids.get(path).and_then(|id| tree.node_index.get(id).map(|&j| (*id, j))) {
+            Some((id, j)) if nodes.get(j).is_some_and(|n| n.path == path && n.id == id) => Some(j),
+            Some(_) => scan(),
+            None => None,
+        }
+    } else {
+        scan()
+    };
+    #[cfg(any(test, feature = "test-helpers"))]
+    debug_assert_eq!(
+        found,
+        scan(),
+        "find_node_at_path({path:?}) differed from a linear scan",
+    );
+    found
+}
+
 impl RuntimeCore {
     /// Where focus goes when the element holding it leaves the tree or can't hold it anymore (a
     /// deleted row, a closed tab, a decided prompt, a control disabled while focused, a pane closed
@@ -185,7 +232,7 @@ impl RuntimeCore {
                 && node_shown(nodes, new_geom, j)
                 && !ancestor_disabled(nodes, j)
         };
-        if let Some(at) = nodes.iter().position(|n| n.path == gone) {
+        if let Some(at) = find_node_at_path(&self.tree, nodes, gone) {
             if self.can_take_focus_in(nodes, at) {
                 return None;
             }
@@ -193,7 +240,7 @@ impl RuntimeCore {
             let mut p = gone;
             while let Some(k) = p.rfind('/') {
                 p = &p[..k];
-                let Some(c) = nodes.iter().position(|n| n.path == p) else {
+                let Some(c) = find_node_at_path(&self.tree, nodes, p) else {
                     continue;
                 };
                 let inside = |m: usize| {
@@ -220,7 +267,7 @@ impl RuntimeCore {
         let mut p = gone;
         while let Some(k) = p.rfind('/') {
             p = &p[..k];
-            let Some(j) = nodes.iter().position(|n| n.path == p) else {
+            let Some(j) = find_node_at_path(&self.tree, nodes, p) else {
                 continue;
             };
             let inside = |m: usize| {

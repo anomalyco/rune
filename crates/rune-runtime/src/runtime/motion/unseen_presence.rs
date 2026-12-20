@@ -8,6 +8,7 @@
 //! and one nobody saw that a filter brings into view enters like the rows new to it.
 use super::*;
 use crate::el::Flow;
+use crate::runtime::input::focus::set::fallback::find_node_at_path;
 
 /// What `unseen_before_and_after` works in, kept between commits (`ApplyScratch`): a tree of a
 /// few thousand nodes otherwise allocates each of these on every commit.
@@ -195,7 +196,7 @@ impl RuntimeCore {
                                     }
                                     self.scroll.requests.keeps().any(|k| {
                                         k.viewport == *viewport
-                                            && (nodes.iter().position(|n| n.path == k.path).is_some_and(|ki| ki < end)
+                                            && (find_node_at_path(&self.tree, nodes, &k.path).is_some_and(|ki| ki < end)
                                                 || k.virtual_row.as_ref().is_some_and(|(vp, key, _)| {
                                                     *vp == nodes[c].path
                                                         && self.commit.virtuals.get(vp.as_str()).is_some_and(|v| {
