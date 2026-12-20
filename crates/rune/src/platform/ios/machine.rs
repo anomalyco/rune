@@ -152,6 +152,8 @@ pub(crate) struct State {
     pub(crate) window_attached: bool,
     pub(crate) zero_bounds: bool,
     pub(crate) foreground: bool,
+    pub(crate) app_active: bool,
+    pub(crate) host_paused: bool,
     pub(crate) active: bool,
     pub(crate) visible: bool,
     pub(crate) link: LinkState,
@@ -188,6 +190,8 @@ impl Default for State {
             window_attached: false,
             zero_bounds: false,
             foreground: true,
+            app_active: true,
+            host_paused: false,
             active: true,
             visible: false,
             link: LinkState::Stopped,
@@ -234,6 +238,7 @@ impl State {
     pub(crate) fn can_draw(&self) -> bool {
         !self.destroyed
             && self.foreground
+            && !self.host_paused
             && self.window_attached
             && !self.zero_bounds
             && matches!(self.surface, Surface::Attached { .. })
@@ -307,7 +312,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                         if let Some(status) = state.network_status {
                             effects.push(Effect::SetNetworkStatus(status));
                         }
-                        if state.foreground && !state.visible {
+                        if state.foreground && !state.host_paused && !state.visible {
                             state.visible = true;
                             effects.push(Effect::SetVisible(true));
                         }
@@ -327,6 +332,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             detach_everything(state, &mut effects, Detach::Window);
         }
         Event::ResignActive => {
+            state.app_active = false;
             if state.active {
                 state.active = false;
                 if matches!(state.surface, Surface::Attached { .. }) {
@@ -338,9 +344,13 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             let was_foreground = state.foreground;
             let was_active = state.active;
             state.foreground = true;
-            state.active = true;
+            state.app_active = true;
             state.background_task_expired = false;
             sync_background_task(state, &mut effects, false);
+            if state.host_paused {
+                return effects;
+            }
+            state.active = true;
             if matches!(state.surface, Surface::Attached { .. }) {
                 if !state.visible {
                     state.visible = true;
@@ -359,6 +369,9 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             state.foreground = true;
             state.background_task_expired = false;
             sync_background_task(state, &mut effects, false);
+            if state.host_paused {
+                return effects;
+            }
             if matches!(state.surface, Surface::Attached { .. }) && !state.visible {
                 state.visible = true;
                 effects.push(Effect::SetVisible(true));
@@ -371,8 +384,43 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             let was_foreground = state.foreground;
             let was_active = state.active;
             state.foreground = false;
+            state.app_active = false;
             state.active = false;
             detach_everything(state, &mut effects, Detach::Background { was_active, was_foreground });
+        }
+        Event::HostPaused => {
+            if state.host_paused {
+                return effects;
+            }
+            let was_active = state.active;
+            let was_foreground = state.foreground;
+            state.host_paused = true;
+            state.active = false;
+            if was_foreground {
+                detach_everything(state, &mut effects, Detach::HostPause { was_active });
+            }
+        }
+        Event::HostResumed => {
+            if !state.host_paused {
+                return effects;
+            }
+            state.host_paused = false;
+            if state.foreground {
+                let was_active = state.active;
+                if state.app_active {
+                    state.active = true;
+                }
+                if matches!(state.surface, Surface::Attached { .. }) {
+                    if !state.visible {
+                        state.visible = true;
+                        effects.push(Effect::SetVisible(true));
+                    }
+                    if state.active && !was_active {
+                        effects.push(Effect::SetActive(true));
+                    }
+                }
+                ensure_link_running(state, &mut effects);
+            }
         }
         Event::MemoryWarning => {
             effects.push(Effect::TrimMemory {
@@ -643,7 +691,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             if !matches!(state.surface, Surface::Attached { .. }) { return effects; }
             match hover::gesture_action_from_raw(raw_state) {
                 Some(hover::HoverGestureAction::Move) => {
-                    if !state.foreground { return effects; }
+                    if !state.foreground || state.host_paused { return effects; }
                     let Some((x, y)) = touch::sanitize_point(x, y) else { return effects; };
                     state.hovering = true;
                     effects.push(Effect::PointerHover {
@@ -668,7 +716,10 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             }
         }
         Event::Trackpad(raw) => {
-            if !matches!(state.surface, Surface::Attached { .. }) || !state.foreground {
+            if !matches!(state.surface, Surface::Attached { .. })
+                || !state.foreground
+                || state.host_paused
+            {
                 return effects;
             }
             let mut emitted = false;
@@ -690,6 +741,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             }
             state.destroyed = true;
             state.foreground = false;
+            state.app_active = false;
             state.active = false;
             state.window_attached = false;
             detach_everything(state, &mut effects, Detach::Destroy);

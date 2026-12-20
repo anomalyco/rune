@@ -12,7 +12,7 @@ use rune_objc::{AnyObject, Retained, msg_send};
 
 use crate::file_dialog::DialogOutcome;
 use crate::machine::Attempt;
-use crate::platform::idle_inhibit::ios::{self as idle_inhibit, LifecycleSignal};
+use crate::platform::idle_inhibit::ios::LifecycleSignal;
 use crate::platform::main_queue;
 
 #[cfg(feature = "accessibility")]
@@ -104,7 +104,6 @@ pub(super) unsafe fn step_view(view: *mut AnyObject, event: Event) {
     let Some(keep_alive) = (unsafe { retain_live_view(view) }) else {
         return;
     };
-    if matches!(event, Event::Backgrounded | Event::Foregrounded) { idle_inhibit::mark_next_host_step(); }
     // SAFETY: `keep_alive` is a strongly retained live `RuneView` on the main thread.
     unsafe { step_view_retained(&keep_alive, event) };
     // `keep_alive` drops here after all `ViewCell` borrows inside `step_view_retained` end.
@@ -115,7 +114,6 @@ pub(in crate::platform::ios) unsafe fn step_view_retained(
     view: &Retained<AnyObject>,
     event: Event,
 ) {
-    let from_host = idle_inhibit::take_next_host_step();
     // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
     let cell = unsafe { cell_ptr(&**view) };
     if cell.is_null() {
@@ -123,7 +121,7 @@ pub(in crate::platform::ios) unsafe fn step_view_retained(
     }
     // SAFETY: `cell` stays alive for at least as long as `view` is retained, and `view`
     // outlives this entire call so `dealloc_view` cannot free `cell` while borrowed.
-    let pending = unsafe { step_view_inner(&**view, &*cell, event, from_host) };
+    let pending = unsafe { step_view_inner(&**view, &*cell, event) };
     // Present any pending document picker or share sheet after releasing both `cell.pump` and
     // `cell.inner` so UIKit re-entrancy during modal presentation can never double-borrow or block.
     if let Some((slot, req)) = pending.pick {
@@ -210,22 +208,15 @@ pub(in crate::platform::ios) unsafe fn deliver_file_dialog_answer(
 /// deallocating Objective-C object.
 pub(super) unsafe fn step_view_dealloc(view: &AnyObject, cell: &ViewCell) {
     // SAFETY: `dealloc_view` owns exclusive teardown of `view` before `[super dealloc]`.
-    let _ = unsafe { step_view_inner(view, cell, Event::Destroy, false) };
+    let _ = unsafe { step_view_inner(view, cell, Event::Destroy) };
 }
 
-unsafe fn step_view_inner(
-    view: &AnyObject, cell: &ViewCell, event: Event, from_host: bool,
-) -> PendingModal {
-    let cell_id = std::ptr::from_ref(cell).addr();
+unsafe fn step_view_inner(view: &AnyObject, cell: &ViewCell, event: Event) -> PendingModal {
     if matches!(event, Event::Destroy) {
         // Close the wake gate immediately (even when `Destroy` is deferred behind an active outer
         // event) so async wakes and notification observers stop firing into teardown.
         cell.slot.mark_destroying();
-        idle_inhibit::clear_pause_origins(cell_id);
     }
-    let track_pause = cell.slot.is_alive() && matches!(event, Event::Backgrounded | Event::Foregrounded);
-    if track_pause { idle_inhibit::enqueue_pause_origin(cell_id, from_host, cell.inner.try_borrow_mut().is_ok()); }
-    let mut ran_pump = false;
     #[cfg(feature = "accessibility")]
     let mut pending_notifications: Vec<PendingNotification> = Vec::new();
     let mut pending_text_effects: Vec<SessionEffect> = Vec::new();
@@ -238,9 +229,6 @@ unsafe fn step_view_inner(
     let mut pending = PendingModal::default();
     let mut suppress_option_ime: Option<bool> = None;
     cell.pump.dispatch_handled(event, |next_event| {
-        ran_pump = true;
-        let is_bg_fg = matches!(next_event, Event::Backgrounded | Event::Foregrounded);
-        let (_step_guard, next_from_host) = idle_inhibit::begin_pause_step(cell_id, is_bg_fg);
         let Ok(mut guard) = cell.inner.try_borrow_mut() else {
             return false;
         };
@@ -255,7 +243,7 @@ unsafe fn step_view_inner(
                 view,
                 &cell.slot,
                 inner,
-                next_event, next_from_host,
+                next_event,
                 &mut pending_text_effects,
                 &mut pending_selection_ui,
                 &mut pending_pointer,
@@ -272,7 +260,7 @@ unsafe fn step_view_inner(
                 view,
                 &cell.slot,
                 inner,
-                next_event, next_from_host,
+                next_event,
                 &mut pending_text_effects,
                 &mut pending_selection_ui,
                 &mut pending_pointer,
@@ -300,7 +288,6 @@ unsafe fn step_view_inner(
         suppress_option_ime = Some(inner.state.is_option_as_alt_held());
         true
     });
-    if track_pause { idle_inhibit::finish_pause_enqueue(cell_id, ran_pump); }
     let teardown_context_menu = pending_pointer.teardown;
     if let Some(chrome) = pending_system_chrome {
         cell.system_chrome
@@ -383,7 +370,6 @@ unsafe fn step_view_inner(
         unsafe { accessibility::post_notifications(pending_notifications) };
     }
     if !cell.slot.is_alive() {
-        idle_inhibit::clear_pause_origins(cell_id);
         return PendingModal::default();
     }
     pending
@@ -394,7 +380,7 @@ unsafe fn run_event(
     view: &AnyObject,
     slot: &Arc<WakeSlot>,
     inner: &mut ViewInner,
-    initial: Event, mut initial_from_host: bool,
+    initial: Event,
     text_effects: &mut Vec<SessionEffect>,
     selection_ui: &mut selection::PendingSelectionUi,
     pending_pointer: &mut pointer::PendingPointerUi,
@@ -408,14 +394,16 @@ unsafe fn run_event(
     let mut wake_deadline: Option<crate::time::Instant> = None;
     let mut queue = VecDeque::from([initial]);
     while let Some(ev) = queue.pop_front() {
-        if matches!(ev, Event::Backgrounded) {
+        if matches!(ev, Event::Backgrounded | Event::HostPaused) {
             #[cfg(feature = "accessibility")]
             inner.a11y.reset_throttle();
             inner.app.drop_hover_leave();
             selection::cancel_all(inner, selection_ui, false);
         }
-        if matches!(ev, Event::Foregrounded) {
-            // SAFETY: main-thread display-link watchdog re-arm on scene foreground.
+        if matches!(ev, Event::Foregrounded if !inner.state.host_paused)
+            || matches!(ev, Event::HostResumed if inner.state.host_paused && inner.state.foreground)
+        {
+            // SAFETY: main-thread display-link watchdog re-arm on scene foreground or host resume.
             unsafe { inner.display_link.on_foreground(slot) };
         }
         if matches!(ev, Event::Destroy) {
@@ -433,8 +421,10 @@ unsafe fn run_event(
         let lifecycle_signal = match ev {
             Event::ResignActive if !inner.state.destroyed => Some(LifecycleSignal::AppActive(false)),
             Event::BecomeActive if !inner.state.destroyed => Some(LifecycleSignal::AppActive(true)),
-            Event::Backgrounded if !inner.state.destroyed => Some(LifecycleSignal::from_background(true, std::mem::take(&mut initial_from_host))),
-            Event::Foregrounded if !inner.state.destroyed => Some(LifecycleSignal::from_background(false, std::mem::take(&mut initial_from_host))),
+            Event::Backgrounded if !inner.state.destroyed => Some(LifecycleSignal::AppBackgrounded(true)),
+            Event::Foregrounded if !inner.state.destroyed => Some(LifecycleSignal::AppBackgrounded(false)),
+            Event::HostPaused if !inner.state.destroyed => Some(LifecycleSignal::HostPaused(true)),
+            Event::HostResumed if !inner.state.destroyed => Some(LifecycleSignal::HostPaused(false)),
             _ => None,
         };
         if is_wake && !inner.state.destroyed {

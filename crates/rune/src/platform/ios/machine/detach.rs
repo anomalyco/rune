@@ -72,6 +72,8 @@ pub(super) enum Detach {
     Window,
     /// The app went to the background.
     Background { was_active: bool, was_foreground: bool },
+    /// The embedding host paused this view while the app remained in the foreground.
+    HostPause { was_active: bool },
     /// It is being destroyed.
     Destroy,
 }
@@ -126,6 +128,19 @@ pub(super) fn detach_everything(state: &mut State, effects: &mut Effects<Effect>
             }
             return;
         }
+        // Host pause keeps the surface without trimming caches or starting a background poll tick.
+        Detach::HostPause { was_active } => {
+            if attached {
+                if was_active {
+                    effects.push(Effect::SetActive(false));
+                }
+                if state.visible {
+                    state.visible = false;
+                    effects.push(Effect::SetVisible(false));
+                }
+            }
+            return;
+        }
         // Destruction hides without notifying the host, releases any background task, and drops its surface.
         Detach::Destroy => {
             sync_background_task(state, effects, false);
@@ -151,7 +166,7 @@ pub(super) fn attach_surface(
     state.prefs.push_env(effects);
     if !state.display_features.is_empty() { effects.push(Effect::SetDisplayFeatures(state.display_features.clone())); }
     if let Some(status) = state.network_status { effects.push(Effect::SetNetworkStatus(status)); }
-    if state.foreground {
+    if state.foreground && !state.host_paused {
         state.visible = true;
         effects.push(Effect::SetVisible(true));
         effects.push(Effect::SetActive(state.active));

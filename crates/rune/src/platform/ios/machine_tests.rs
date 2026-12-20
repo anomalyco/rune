@@ -920,3 +920,59 @@ fn display_features_deduplicate_sanitize_wake_and_replay_on_attach() {
     assert_eq!(cleared, vec![Effect::SetDisplayFeatures(Vec::new()), Effect::StartDisplayLink]);
     assert!(s.display_features.is_empty());
 }
+
+#[test]
+fn host_paused_survives_foreground_and_become_active_until_host_resumed() {
+    let mut s = State::default();
+    let _ = collect(&mut s, Event::WindowAttached { viewport: (393.0, 852.0), scale: 3.0, dark: true, safe_area: [0.0; 4] });
+    assert_eq!(collect(&mut s, Event::HostPaused), vec![Effect::StopDisplayLink, Effect::SetActive(false), Effect::SetVisible(false)]);
+    assert!(collect(&mut s, Event::HostPaused).is_empty());
+    assert!(s.host_paused && s.foreground && !s.active && !s.visible && !s.can_draw());
+
+    // App backgrounding trims once without re-emitting visibility/focus loss and preserves host_paused.
+    assert_eq!(collect(&mut s, Event::Backgrounded), vec![Effect::TrimMemory { all: true, memory_warning: false }]);
+    assert!(s.host_paused && !s.foreground && !s.app_active);
+    assert!(collect(&mut s, Event::Foregrounded).is_empty());
+    assert!(collect(&mut s, Event::BecomeActive).is_empty());
+    assert!(s.host_paused && s.foreground && s.app_active && !s.active && !s.visible && !s.can_draw());
+
+    assert_eq!(collect(&mut s, Event::HostResumed), vec![Effect::SetVisible(true), Effect::SetActive(true), Effect::StartDisplayLink]);
+    assert!(collect(&mut s, Event::HostResumed).is_empty());
+    assert!(!s.host_paused && s.active && s.visible && s.can_draw());
+}
+
+#[test]
+fn host_resumed_while_app_backgrounded_waits_for_foreground() {
+    let mut s = State::default();
+    let _ = collect(&mut s, Event::WindowAttached { viewport: (393.0, 852.0), scale: 3.0, dark: true, safe_area: [0.0; 4] });
+    let _ = collect(&mut s, Event::HostPaused);
+    let _ = collect(&mut s, Event::Backgrounded);
+    assert!(collect(&mut s, Event::HostResumed).is_empty());
+    assert!(!s.host_paused && !s.foreground && !s.visible && !s.active && !s.can_draw());
+    assert_eq!(collect(&mut s, Event::Foregrounded), vec![Effect::SetVisible(true), Effect::StartDisplayLink]);
+    assert!(!s.active && s.visible && s.can_draw());
+    assert_eq!(collect(&mut s, Event::BecomeActive), vec![Effect::SetActive(true)]);
+
+    // Pausing before WindowAttached (cold launch in background) suppresses initial visibility and link start.
+    let mut cold = State::default();
+    assert!(collect(&mut cold, Event::HostPaused).is_empty());
+    let attached = collect(&mut cold, Event::WindowAttached { viewport: (393.0, 852.0), scale: 3.0, dark: true, safe_area: [0.0; 4] });
+    assert!(!attached.iter().any(|e| matches!(e, Effect::SetVisible(true) | Effect::StartDisplayLink)));
+    assert!(!cold.visible && !cold.can_draw());
+    assert_eq!(collect(&mut cold, Event::HostResumed), vec![Effect::SetVisible(true), Effect::SetActive(true), Effect::StartDisplayLink]);
+}
+
+#[test]
+fn host_resumed_while_app_active_restores_visibility_and_focus_without_extra_become_active() {
+    let mut s = State::default();
+    let _ = collect(&mut s, Event::WindowAttached { viewport: (393.0, 852.0), scale: 3.0, dark: true, safe_area: [0.0; 4] });
+    let _ = collect(&mut s, Event::HostPaused);
+    assert_eq!(collect(&mut s, Event::HostResumed), vec![Effect::SetVisible(true), Effect::SetActive(true), Effect::StartDisplayLink]);
+
+    // If ResignActive arrived while host-paused, resuming restores visibility without claiming focus.
+    let _ = collect(&mut s, Event::HostPaused);
+    assert!(collect(&mut s, Event::ResignActive).is_empty());
+    assert_eq!(collect(&mut s, Event::HostResumed), vec![Effect::SetVisible(true), Effect::StartDisplayLink]);
+    assert!(s.visible && !s.active && s.can_draw());
+    assert_eq!(collect(&mut s, Event::BecomeActive), vec![Effect::SetActive(true)]);
+}
