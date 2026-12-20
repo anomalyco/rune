@@ -73,7 +73,8 @@ def make_executable(path: Path) -> None:
 
 def write_script(path: Path, body: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(body, encoding="utf-8", newline="\n")
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(body)
     make_executable(path)
     return path
 
@@ -360,12 +361,44 @@ class BuildWasmScriptsTests(unittest.TestCase):
 
     def test_rustflags_whitespace_only_produces_no_empty_tokens(self) -> None:
         for spec in SCRIPTS:
-            for value in ("   ", " \t\r\n "):
+            for value in ("   ", " \t\r\n ", "\f\v\r\n", "\f\f\v\v\r\r\n\n \t"):
                 with self.subTest(script=spec.script, rustflags=value):
                     res = run_wasm_script(spec, extra_env={"RUSTFLAGS": value})
                     self.assertEqual(res.proc.returncode, 0, res.proc.stderr)
                     self.assertFalse(res.rustflags_set)
                     self.assertEqual(res.encoded_tokens, res.expected_suffix(spec))
+
+    def test_rustflags_splits_all_ascii_whitespace_without_empty_tokens(self) -> None:
+        cases = (
+            (
+                "-D\fwarnings\v-C\ftarget-feature=+simd128",
+                ["-D", "warnings", "-C", "target-feature=+simd128"],
+            ),
+            (
+                "-D\f\v\r\nwarnings\r\r-C\f\f\v\vtarget-feature=+simd128",
+                ["-D", "warnings", "-C", "target-feature=+simd128"],
+            ),
+            (
+                "\f\v-D warnings\v\f",
+                ["-D", "warnings"],
+            ),
+            (
+                "\r\n\f\v-D\t*\f\n\v",
+                ["-D", "*"],
+            ),
+        )
+        for spec in SCRIPTS:
+            for value, expected_prefix in cases:
+                with self.subTest(script=spec.script, rustflags=value):
+                    res = run_wasm_script(spec, extra_env={"RUSTFLAGS": value})
+                    self.assertEqual(res.proc.returncode, 0, res.proc.stderr)
+                    self.assertFalse(res.rustflags_set)
+                    tokens = res.encoded_tokens
+                    self.assertEqual(tokens, [*expected_prefix, *res.expected_suffix(spec)])
+                    for token in tokens:
+                        self.assertNotEqual(token, "")
+                        for ch in ("\f", "\v", "\r", "\n"):
+                            self.assertNotIn(ch, token)
 
     def test_encoded_rustflags_preserved_verbatim(self) -> None:
         for spec in SCRIPTS:

@@ -46,8 +46,9 @@ append_encoded() {
 if [[ -n ${CARGO_ENCODED_RUSTFLAGS+x} ]]; then
     encoded_rustflags="$CARGO_ENCODED_RUSTFLAGS"
 elif [[ -n ${RUSTFLAGS:-} ]]; then
+    normalized_rustflags=${RUSTFLAGS//[$'\r\n\f\v']/ }
     existing_flags=()
-    IFS=$' \t\r\n' read -r -d '' -a existing_flags <<< "$RUSTFLAGS" || true
+    IFS=$' \t\n' read -r -d '' -a existing_flags <<< "$normalized_rustflags" || true
     append_encoded ${existing_flags[@]+"${existing_flags[@]}"}
 fi
 unset RUSTFLAGS
