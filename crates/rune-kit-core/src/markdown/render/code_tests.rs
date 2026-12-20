@@ -588,13 +588,13 @@ fn table_radius_applies_across_outlined_framed_scroll_wide_hover_and_plan() {
                     && (i.rect[1] - r1[1]).abs() < 1.0
             })
             .expect("hovered last row instance");
-        // Outlined tables draw `border(0.5, ring)`, which snaps to 1.0 device px at 1x scale;
-        // nested rounded-clip collapse (#9381) propagates the trimmed outer clip onto `r1`.
+        // Outlined tables draw `border(0.5, ring)` (snapped to 1.0 device px at 1x) on the
+        // `clip_rounded(radius)` frame; `r1` inherits that inset padding-box mask directly.
         let want_inner = (radius - 1.0).max(0.0);
         assert_eq!(
             rune::render::unpack_clip_radii(r1_inst.fade[3]),
-            [0.0, 0.0, want_inner, want_inner],
-            "last-row hover bottom clip for table_radius({radius})",
+            [want_inner; 4],
+            "last-row hover clip for table_radius({radius})",
         );
 
         // 2. Framed + table_body + scroll_wide: outer frame takes table_radius, inner body keeps 4.0.
