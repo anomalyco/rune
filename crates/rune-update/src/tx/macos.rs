@@ -9,6 +9,7 @@
 
 use std::ffi::{CString, c_void};
 use std::io;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -166,42 +167,85 @@ pub fn is_bundle_running(bundle_path: &Path) -> bool {
     !running_bundle_pids(bundle_path).is_empty()
 }
 
-/// Polls `ready_dir` for a `$RUNE_READY_DIR/<bundle_id>.<pid>` readiness receipt written by a
-/// newly launched Rune app within `timeout`.
+#[allow(unsafe_code)]
+fn open_ready_watch(dir: &Path) -> Option<(OwnedFd, OwnedFd)> {
+    let c_path = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let oflag = libc::O_EVTONLY | libc::O_CLOEXEC;
+    // SAFETY: `c_path` is NUL-terminated; `O_EVTONLY | O_CLOEXEC` takes no mode argument.
+    let raw_dir = retry_libc_eintr(|| unsafe { libc::open(c_path.as_ptr(), oflag) }).ok()?;
+    // SAFETY: `raw_dir >= 0` is uniquely owned; `kqueue(2)` returns a new fd or `-1`.
+    let (dir_fd, kq) = unsafe {
+        let dir_fd = OwnedFd::from_raw_fd(raw_dir);
+        let raw_kq = libc::kqueue();
+        if raw_kq < 0 { return None; }
+        (dir_fd, OwnedFd::from_raw_fd(raw_kq))
+    };
+    let change = libc::kevent {
+        ident: dir_fd.as_raw_fd() as libc::uintptr_t, filter: libc::EVFILT_VNODE,
+        flags: libc::EV_ADD | libc::EV_CLEAR | libc::EV_RECEIPT,
+        fflags: libc::NOTE_WRITE | libc::NOTE_EXTEND | libc::NOTE_RENAME
+            | libc::NOTE_ATTRIB | libc::NOTE_DELETE | libc::NOTE_REVOKE,
+        data: 0, udata: std::ptr::null_mut(),
+    };
+    let mut receipt = change;
+    // SAFETY: `kq` is open; `change` and `receipt` are distinct valid `kevent` entries.
+    let n = retry_libc_eintr(|| unsafe {
+        libc::kevent(kq.as_raw_fd(), &raw const change, 1, &raw mut receipt, 1, std::ptr::null())
+    }).ok()?;
+    (n > 0 && ((receipt.flags & libc::EV_ERROR) == 0 || receipt.data == 0)).then_some((kq, dir_fd))
+}
+
+#[allow(unsafe_code)]
+fn wait_ready_watch(kq: &OwnedFd, rem_ns: u64) -> bool {
+    const DROP: u32 = libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE;
+    let ts = libc::timespec {
+        tv_sec: (rem_ns / 1_000_000_000).min(libc::time_t::MAX as u64) as libc::time_t,
+        tv_nsec: (rem_ns % 1_000_000_000) as libc::c_long,
+    };
+    // SAFETY: `libc::kevent` is a plain C struct; `kq` is open and `ev`/`ts` are valid.
+    let (n, ev) = unsafe {
+        let mut ev: libc::kevent = std::mem::zeroed();
+        let n = libc::kevent(kq.as_raw_fd(), std::ptr::null(), 0, &raw mut ev, 1, &raw const ts);
+        (n, ev)
+    };
+    if n < 0 { return io::Error::last_os_error().raw_os_error() == Some(libc::EINTR); }
+    n == 0 || ((ev.flags & libc::EV_ERROR) == 0 && (ev.fflags & DROP) == 0)
+}
+
+/// Waits on `ready_dir` via `kqueue` (`EVFILT_VNODE`) for a `$RUNE_READY_DIR/<bundle_id>.<pid>`
+/// readiness receipt within `timeout`, falling back to 5 ms sleeps on setup/watch failure.
 pub fn poll_ready_receipt(
     ready_dir: &Path,
     bundle_id: &str,
     expected_pid: Option<u32>,
     timeout: Duration,
 ) -> Option<PathBuf> {
-    let safe_id = bundle_id.replace(['/', '\\'], "_");
-    let prefix = format!("{safe_id}.");
+    let prefix = format!("{}.", bundle_id.replace(['/', '\\'], "_"));
     let start_ns = monotonic_now_ns();
     let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
-
+    // Arm the watch before scanning so receipts created during registration cannot be missed.
+    let mut watch = if timeout_ns > 0 { open_ready_watch(ready_dir) } else { None };
     loop {
         if let Some(pid) = expected_pid {
             let candidate = ready_dir.join(format!("{prefix}{pid}"));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+            if candidate.is_file() { return Some(candidate); }
         } else if let Ok(entries) = std::fs::read_dir(ready_dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 if let Some(name_str) = name.to_str()
                     && let Some(pid_part) = name_str.strip_prefix(&prefix)
-                    && !pid_part.is_empty()
-                    && pid_part.bytes().all(|b| b.is_ascii_digit())
+                    && !pid_part.is_empty() && pid_part.bytes().all(|b| b.is_ascii_digit())
                     && entry.file_type().is_ok_and(|ft| ft.is_file())
-                {
-                    return Some(entry.path());
-                }
+                { return Some(entry.path()); }
             }
         }
-        if monotonic_now_ns().saturating_sub(start_ns) >= timeout_ns {
-            return None;
+        let rem_ns = timeout_ns.saturating_sub(monotonic_now_ns().saturating_sub(start_ns));
+        if rem_ns == 0 { return None; }
+        if let Some((kq, _)) = watch.as_ref() {
+            if !wait_ready_watch(kq, rem_ns) { watch = None; }
+        } else {
+            std::thread::sleep(Duration::from_millis(5).min(Duration::from_nanos(rem_ns)));
         }
-        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -627,7 +671,6 @@ fn dest_lock_filename(
 fn open_verified_parent_dir(
     dest: &Path,
 ) -> Result<(PathBuf, std::fs::File, (u64, u64)), UpdateError> {
-    use std::os::fd::{FromRawFd as _, OwnedFd};
     use std::os::unix::fs::MetadataExt as _;
 
     let parent = dest
@@ -705,8 +748,6 @@ fn flock_file(
     blocking: bool,
     path: &Path,
 ) -> Result<(), UpdateError> {
-    use std::os::fd::AsRawFd as _;
-
     let mode = if exclusive {
         libc::LOCK_EX
     } else {
@@ -725,8 +766,6 @@ fn flock_file(
 
 #[allow(unsafe_code)]
 fn unlock_file(file: &std::fs::File, path: &Path) -> Result<(), UpdateError> {
-    use std::os::fd::AsRawFd as _;
-
     // SAFETY: `file` owns the live directory descriptor passed to `flock(LOCK_UN)`.
     retry_libc_eintr(|| unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) }).map_err(|e| {
         UpdateError::io(format!(
