@@ -23,7 +23,7 @@ use super::planar::{
 pub(crate) use bvh::{clear_ear_ring_scratch, trim_ear_ring_scratch_active};
 #[cfg(test)]
 pub(crate) use bvh::ear_ring_scratch_bytes;
-use ring::{ear_clip_ring, insert_loop_edges, stitch_holes};
+use ring::{HoleKey, insert_loop_edges, stitch_holes};
 
 const MAX_FAST_COORD: f32 = 1e14;
 const X_INDEX_MIN_N: usize = 20;
@@ -81,15 +81,14 @@ impl FlatContours {
     }
 }
 
-/// Pooled flat scratch for contour sanitization, disjoint classification, CSR boundary loops, and
-/// per-outer hole slices passed into [`stitch_holes`]. Stored inside [`TriangulateScratch`] so it
-/// shares the existing TLS slot, re-entrancy fallback, rest/trim hooks, and stroke scratch cleanup.
+/// Pooled flat scratch for contour sanitization, disjoint classification, and CSR boundary loops.
+/// Stored inside [`TriangulateScratch`] so it shares the existing TLS slot, re-entrancy fallback,
+/// rest/trim hooks, and stroke scratch cleanup.
 struct CompoundScratch {
     clean: FlatContours,
     loops: FlatLoops,
     areas: Vec<f64>,
     aabbs: Vec<[f64; 4]>,
-    hole_vecs: Vec<Vec<usize>>,
 }
 
 impl CompoundScratch {
@@ -99,7 +98,6 @@ impl CompoundScratch {
             loops: FlatLoops::new(),
             areas: Vec::new(),
             aabbs: Vec::new(),
-            hole_vecs: Vec::new(),
         }
     }
 
@@ -108,9 +106,6 @@ impl CompoundScratch {
         self.loops.clear();
         self.areas.clear();
         self.aabbs.clear();
-        for v in &mut self.hole_vecs {
-            v.clear();
-        }
     }
 
     fn trim_to(&mut self, max_cap: usize) {
@@ -122,28 +117,11 @@ impl CompoundScratch {
         trim_vec(&mut self.loops.hole_ranges, max_cap);
         trim_vec(&mut self.areas, max_cap);
         trim_vec(&mut self.aabbs, max_cap);
-        let max_holes = if max_cap == 0 { 0 } else { (max_cap / 64).clamp(8, 64) };
-        if self.hole_vecs.capacity() > max_holes {
-            self.hole_vecs = Vec::new();
-        } else {
-            let mut kept = 0usize;
-            for v in &mut self.hole_vecs {
-                v.clear();
-                let cap = v.capacity();
-                if kept.saturating_add(cap) > max_cap {
-                    *v = Vec::new();
-                } else {
-                    kept += cap;
-                }
-            }
-        }
     }
 
     #[cfg(test)]
     fn heap_bytes(&self) -> usize {
         use std::mem::size_of;
-        let hole_inner: usize =
-            self.hole_vecs.iter().map(|v| v.capacity() * size_of::<usize>()).sum();
         self.clean.pts.capacity() * size_of::<[f64; 2]>()
             + self.clean.ranges.capacity() * size_of::<Range<usize>>()
             + self.loops.vertices.capacity() * size_of::<[f64; 2]>()
@@ -152,15 +130,13 @@ impl CompoundScratch {
                 * size_of::<Range<usize>>()
             + self.areas.capacity() * size_of::<f64>()
             + self.aabbs.capacity() * size_of::<[f64; 4]>()
-            + self.hole_vecs.capacity() * size_of::<Vec<usize>>()
-            + hole_inner
     }
 }
 
 /// Reused scratch for compound contour sanitization, CSR boundary loops, hole-to-outer assignment,
-/// and per-outer boundary-edge masks in [`triangulate_compound`]. Kept in its own TLS `RefCell`
-/// disjoint from `PLANAR_SCRATCH` and `EAR_RING_SCRATCH` so nested calls never trigger fallback
-/// allocations.
+/// hole stitching, working rings, and per-outer boundary-edge masks in [`triangulate_compound`].
+/// Kept in its own TLS `RefCell` disjoint from `PLANAR_SCRATCH` and `EAR_RING_SCRATCH` so nested
+/// calls never trigger fallback allocations.
 struct TriangulateScratch {
     compound: CompoundScratch,
     outer_meta: Vec<(f64, [f64; 4])>,
@@ -168,6 +144,8 @@ struct TriangulateScratch {
     hole_tail: Vec<u32>,
     hole_next: Vec<u32>,
     hole_indices: Vec<u32>,
+    hole_keyed: Vec<HoleKey>,
+    ring: Vec<usize>,
     boundary_edges: FxHashSet<(usize, usize)>,
 }
 
@@ -180,6 +158,8 @@ impl TriangulateScratch {
             hole_tail: Vec::new(),
             hole_next: Vec::new(),
             hole_indices: Vec::new(),
+            hole_keyed: Vec::new(),
+            ring: Vec::new(),
             boundary_edges: FxHashSet::with_hasher(FxBuildHasher),
         }
     }
@@ -191,6 +171,8 @@ impl TriangulateScratch {
         self.hole_tail.clear();
         self.hole_next.clear();
         self.hole_indices.clear();
+        self.hole_keyed.clear();
+        self.ring.clear();
         self.boundary_edges.clear();
     }
 
@@ -201,6 +183,8 @@ impl TriangulateScratch {
         trim_vec(&mut self.hole_tail, max_cap);
         trim_vec(&mut self.hole_next, max_cap);
         trim_vec(&mut self.hole_indices, max_cap);
+        trim_vec(&mut self.hole_keyed, max_cap);
+        trim_vec(&mut self.ring, max_cap);
         trim_set(&mut self.boundary_edges, max_cap);
     }
 
@@ -218,6 +202,8 @@ impl TriangulateScratch {
                 + self.hole_next.capacity()
                 + self.hole_indices.capacity())
                 * size_of::<u32>()
+            + self.hole_keyed.capacity() * size_of::<HoleKey>()
+            + self.ring.capacity() * size_of::<usize>()
             + self.boundary_edges.capacity() * (size_of::<(usize, usize)>() + 1)
     }
 }
@@ -473,6 +459,8 @@ pub fn triangulate_compound(contours: &[Vec<[f32; 2]>], rule: FillRule) -> Trian
             hole_tail,
             hole_next,
             hole_indices,
+            hole_keyed,
+            ring,
             boundary_edges,
         } = scratch;
         sanitize_contours(contours, &mut compound.clean);
@@ -504,7 +492,6 @@ pub fn triangulate_compound(contours: &[Vec<[f32; 2]>], rule: FillRule) -> Trian
         }
 
         let loops = &compound.loops;
-        let hole_vecs = &mut compound.hole_vecs;
         if loops.outer_ranges.is_empty() {
             return (Vec::new(), Vec::new());
         }
@@ -573,25 +560,19 @@ pub fn triangulate_compound(contours: &[Vec<[f32; 2]>], rule: FillRule) -> Trian
                 while cur != NO_HOLE {
                     let hole = &loops.indices[loops.hole_ranges[cur as usize].clone()];
                     insert_loop_edges(boundary_edges, hole);
-                    let slot = hole_indices.len();
-                    if slot == hole_vecs.len() {
-                        hole_vecs.push(Vec::new());
-                    }
-                    let buf = &mut hole_vecs[slot];
-                    buf.clear();
-                    buf.extend_from_slice(hole);
-                    hole_indices.push(slot as u32);
+                    hole_indices.push(cur);
                     hole_extra = hole_extra.saturating_add(hole.len()).saturating_add(2);
                     cur = hole_next[cur as usize];
                 }
             }
             let has_holes = !hole_indices.is_empty();
-            let mut ring = Vec::with_capacity(outer.len().saturating_add(hole_extra));
+            ring.clear();
+            ring.reserve(outer.len().saturating_add(hole_extra));
             ring.extend_from_slice(outer);
             if has_holes {
-                stitch_holes(&loops.vertices, &mut ring, hole_vecs, hole_indices, eps);
+                stitch_holes(loops, ring, hole_indices, hole_keyed, eps);
             }
-            ear_clip_ring(
+            ring::ear_clip_ring(
                 &loops.vertices,
                 ring,
                 boundary_edges,
@@ -687,7 +668,7 @@ fn is_collinear(pts: &[[f64; 2]], eps: f64) -> bool {
 /// Classifies non-intersecting contours into positive-area outers and negative-area holes in
 /// `compound.loops` under `rule`, dropping contours with filled (or unfilled) regions on both sides.
 fn classify_disjoint_contours(compound: &mut CompoundScratch, rule: FillRule, eps2: f64) {
-    let CompoundScratch { clean, loops, areas, aabbs, .. } = compound;
+    let CompoundScratch { clean, loops, areas, aabbs } = compound;
     loops.clear();
     areas.clear();
     aabbs.clear();
@@ -765,6 +746,19 @@ fn loop_bbox(verts: &[[f64; 2]], ring: &[usize]) -> [f64; 4] {
 fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
     let (dx, dy) = (a[0] - b[0], a[1] - b[1]);
     dx * dx + dy * dy
+}
+
+#[cfg(test)]
+/// Owned-`Vec` shim for existing unit tests in `triangulate_tests.rs`.
+fn ear_clip_ring(
+    verts: &[[f64; 2]],
+    mut ring: Vec<usize>,
+    boundary_edges: &mut FxHashSet<(usize, usize)>,
+    has_bridges: bool,
+    eps: f64,
+    out: &mut Vec<([usize; 3], u32)>,
+) {
+    ring::ear_clip_ring(verts, &mut ring, boundary_edges, has_bridges, eps, out);
 }
 
 #[cfg(test)]
