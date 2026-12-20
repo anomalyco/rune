@@ -830,6 +830,7 @@ fn pretagged_range_skips_matching_glyphs_and_falls_back_on_mismatch_or_spill() {
     assert_eq!(core.instances[3].spatial_id(), 1);
 
     // Mismatched sid, out-of-bounds, reversed, and pre-first_instance ranges fall back to tagging all.
+    #[allow(clippy::reversed_empty_ranges)]
     for (first, bad) in [(0, (2, 1..3)), (0, (1, 1..9)), (0, (1, 3..1)), (1, (1, 0..2))] {
         core.instances = vec![mk_inst(KIND_GLYPH); 4];
         core.paint.spatial.pretagged = bad.clone();

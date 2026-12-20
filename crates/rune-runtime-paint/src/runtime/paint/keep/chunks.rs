@@ -158,7 +158,7 @@ impl LocalBoundsAcc {
     loop {
         hasher.fold4(q[0], q[1], q[9], q[10]);
         let [rx, ry, rw, rh] = cur.rect; let (x1, y1) = (rx + rw, ry + rh);
-        if rx < min_x { min_x = rx; } if ry < min_y { min_y = ry; } if x1 > max_x { max_x = x1; } if y1 > max_y { max_y = y1; }
+        (min_x, min_y, max_x, max_y) = (if rx < min_x { rx } else { min_x }, if ry < min_y { ry } else { min_y }, if x1 > max_x { x1 } else { max_x }, if y1 > max_y { y1 } else { max_y });
         all_ok &= (x1 > rx) & (y1 > ry) & (rx >= c0) & (x1 <= c2) & (ry >= c1) & (y1 <= c3);
         end += 1; let Some(next) = instances.get(end) else { break; }; let nq = inst_u64s(next);
         if !same_glyph_template(&t, &nq) { break; } (cur, q) = (next, nq);
