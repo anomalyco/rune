@@ -9,7 +9,7 @@ use crate::color::Color;
 use crate::edit::TextEdit;
 use crate::growth::{GROWTH, StreamEdge, edge};
 use crate::shape::Shape;
-use crate::states::{downcast, edit_fn};
+use crate::states::downcast;
 use crate::text::{IconSource, Link, Span};
 use crate::tok::TextStyle;
 

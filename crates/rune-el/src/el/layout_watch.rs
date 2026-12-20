@@ -374,7 +374,7 @@ impl El {
     #[track_caller]
     pub fn on_layout<S: 'static>(self, f: impl Fn(&mut S, [f32; 4]) + 'static) -> Self {
         self.set_on_layout_inner(
-            Rc::new(move |s, r, _| f(downcast::<S>(s), r)),
+            super::handlers::zst_cache::cached_on_layout::<S, _>(f),
             false,
             #[cfg(debug_assertions)]
             std::panic::Location::caller(),
@@ -398,7 +398,7 @@ impl El {
     #[track_caller]
     pub fn on_layout_tx<S: 'static>(self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
         self.set_on_layout_inner(
-            Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)),
+            super::handlers::zst_cache::cached_on_layout_tx::<S, _>(f),
             false,
             #[cfg(debug_assertions)]
             std::panic::Location::caller(),
@@ -413,7 +413,7 @@ impl El {
     #[track_caller]
     pub fn chain_on_layout_tx<S: 'static>(self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
         self.chain_on_layout_inner(
-            Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)),
+            super::handlers::zst_cache::cached_chain_layout_tx::<S, _>(f),
             #[cfg(debug_assertions)]
             std::panic::Location::caller(),
         )
@@ -442,7 +442,7 @@ impl El {
     #[track_caller]
     pub fn on_layout_any(self, f: impl Fn([f32; 4], &mut Tx) + 'static) -> Self {
         self.set_on_layout_inner(
-            Rc::new(move |_, r, tx| f(r, tx)),
+            super::handlers::zst_cache::cached_on_layout_any(f),
             false,
             #[cfg(debug_assertions)]
             std::panic::Location::caller(),
@@ -457,7 +457,7 @@ impl El {
     #[track_caller]
     pub fn on_layout_any_exact(self, f: impl Fn([f32; 4], &mut Tx) + 'static) -> Self {
         self.set_on_layout_inner(
-            Rc::new(move |_, r, tx| f(r, tx)),
+            super::handlers::zst_cache::cached_on_layout_any_exact(f),
             true,
             #[cfg(debug_assertions)]
             std::panic::Location::caller(),
@@ -475,7 +475,7 @@ impl El {
     /// [`Runtime`](crate::Runtime) can move the window with
     /// [`Runtime::set_window_origin`](crate::Runtime::set_window_origin).
     pub fn on_screen_layout<S: 'static>(self, f: impl Fn(&mut S, [f32; 4]) + 'static) -> Self {
-        self.set_on_screen_layout_inner(Rc::new(move |s, r, _| f(downcast::<S>(s), r)))
+        self.set_on_screen_layout_inner(super::handlers::zst_cache::cached_on_screen_layout::<S, _>(f))
     }
     /// [`El::on_layout`] as drawn: `[x, y, w, h]` in window points where this frame put the
     /// element, after scrolling and its ancestors' [`El::live_offset`], [`El::live_scale`],
@@ -493,7 +493,7 @@ impl El {
     #[track_caller]
     pub fn on_drawn_layout<S: 'static>(self, f: impl Fn(&mut S, [f32; 4]) + 'static) -> Self {
         self.set_on_drawn_layout_inner(
-            Rc::new(move |s, r, _| f(downcast::<S>(s), r)),
+            super::handlers::zst_cache::cached_on_drawn_layout::<S, _>(f),
             #[cfg(debug_assertions)]
             std::panic::Location::caller(),
         )
@@ -532,7 +532,7 @@ impl El {
     #[track_caller]
     pub fn chain_on_drawn_layout_tx<S: 'static>(self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
         self.chain_on_drawn_layout_inner(
-            Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)),
+            super::handlers::zst_cache::cached_chain_drawn_layout_tx::<S, _>(f),
             #[cfg(debug_assertions)]
             std::panic::Location::caller(),
         )
@@ -546,7 +546,7 @@ impl El {
     /// screen, so the first report is the first time it shows. Use it to play a demo when the
     /// reader reaches it, or to stop a loop nobody can see.
     pub fn on_visible<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.set_on_visible_inner(Rc::new(move |s, on, tx| f(downcast::<S>(s), on, tx)))
+        self.set_on_visible_inner(super::handlers::zst_cache::cached_on_visible::<S, _>(f))
     }
     /// [`El::on_visible`] for a component that doesn't read the app's state, so it works in any
     /// app.
@@ -568,7 +568,7 @@ impl El {
     ///     });
     /// ```
     pub fn on_visible_any(self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
-        self.set_on_visible_inner(Rc::new(move |_, on, tx| f(on, tx)))
+        self.set_on_visible_inner(super::handlers::zst_cache::cached_on_visible_any(f))
     }
     /// Configurable `IntersectionObserver` callback supporting an optional ancestor scroll/clip
     /// container root (key, key path, or full element path), positive or negative per-side
@@ -637,7 +637,7 @@ impl El {
     /// }
     /// ```
     pub fn on_mount<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.set_on_mount_inner(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
+        self.set_on_mount_inner(super::handlers::zst_cache::cached_on_mount::<S, _>(f))
     }
     /// Called once when this element logically unmounts from the live tree—either removed or
     /// entering an exit transition—in the same frame before drawing, so state changes it makes
@@ -666,7 +666,7 @@ impl El {
     /// }
     /// ```
     pub fn on_unmount<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.set_on_unmount_inner(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
+        self.set_on_unmount_inner(super::handlers::zst_cache::cached_on_unmount::<S, _>(f))
     }
     /// Writes where each frame draws this element into `rect`: `[x, y, w, h]` in window points,
     /// the rect [`El::on_drawn_layout`] reports, on every frame it moves, through a scroll, a
