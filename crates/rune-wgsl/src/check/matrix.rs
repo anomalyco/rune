@@ -469,40 +469,43 @@ fn collect_calls_in_stmts<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
 }
 
 pub(super) fn validate_call_graph(functions: &[FnDecl]) -> Result<(), WgslError> {
-    let by_name: HashMap<&str, &FnDecl> = functions.iter().map(|f| (f.name.as_str(), f)).collect();
-    let mut state: HashMap<&str, u8> = HashMap::with_capacity(functions.len());
-    let mut stack: Vec<(&str, Vec<&str>, usize)> = Vec::new();
+    let by_name: HashMap<&str, usize> =
+        functions.iter().enumerate().map(|(i, f)| (f.name.as_str(), i)).collect();
+    let mut state = vec![0u8; functions.len()];
+    let mut calls_arena: Vec<&str> = Vec::new();
+    let mut stack: Vec<(usize, usize, usize)> = Vec::new();
     for start in functions {
-        let start_name = start.name.as_str();
-        if state.get(start_name).copied().unwrap_or(0) != 0 {
+        let start_idx = by_name[start.name.as_str()];
+        if state[start_idx] != 0 {
             continue;
         }
-        state.insert(start_name, 1);
-        let mut calls = Vec::new();
-        collect_calls_in_stmts(&start.body, &mut calls);
-        stack.push((start_name, calls, 0));
+        state[start_idx] = 1;
+        calls_arena.clear();
+        collect_calls_in_stmts(&start.body, &mut calls_arena);
+        stack.push((start_idx, 0, 0));
         while !stack.is_empty() {
             let top = stack.len() - 1;
-            let next_idx = stack[top].2;
-            let caller = stack[top].0;
-            if next_idx >= stack[top].1.len() {
-                state.insert(caller, 2);
+            let (caller_idx, arena_start, next_idx) = stack[top];
+            if next_idx >= calls_arena.len() {
+                state[caller_idx] = 2;
+                calls_arena.truncate(arena_start);
                 stack.pop();
                 continue;
             }
-            let callee = stack[top].1[next_idx];
+            let callee = calls_arena[next_idx];
             stack[top].2 = next_idx + 1;
-            let Some(&target) = by_name.get(callee) else {
+            let Some(&target_idx) = by_name.get(callee) else {
                 continue;
             };
-            let caller_decl = by_name[caller];
-            if is_entry_point_fn(target) {
+            let caller_decl = &functions[caller_idx];
+            let caller = caller_decl.name.as_str();
+            if is_entry_point_fn(&functions[target_idx]) {
                 return Err(WgslError::at(
                     caller_decl.span,
                     format!("cannot call entry point '{callee}' from '{caller}'"),
                 ));
             }
-            match state.get(callee).copied().unwrap_or(0) {
+            match state[target_idx] {
                 1 => {
                     return Err(WgslError::at(
                         caller_decl.span,
@@ -510,10 +513,10 @@ pub(super) fn validate_call_graph(functions: &[FnDecl]) -> Result<(), WgslError>
                     ));
                 }
                 0 => {
-                    state.insert(callee, 1);
-                    let mut target_calls = Vec::new();
-                    collect_calls_in_stmts(&target.body, &mut target_calls);
-                    stack.push((callee, target_calls, 0));
+                    state[target_idx] = 1;
+                    let child_start = calls_arena.len();
+                    collect_calls_in_stmts(&functions[target_idx].body, &mut calls_arena);
+                    stack.push((target_idx, child_start, child_start));
                 }
                 _ => {}
             }
