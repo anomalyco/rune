@@ -217,30 +217,9 @@ impl<S: 'static> TypedWindowApp<S> {
         super::keep_layout_core(self.rt.core(), self.keep_layout.as_mut(), &mut self.kept_layout);
     }
 
-    #[inline(never)]
+    #[inline]
     fn run_turn_scope(&mut self, scope: TurnScope<S>, key: Option<&str>, enter: bool) {
-        let invoke = |state: &mut S| {
-            if enter {
-                scope.enter(state, key);
-            } else {
-                scope.leave(state, key);
-            }
-        };
-        if self.rt.core().panic_recovery_enabled() {
-            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(
-                self.rt.core().panic_location_capture_enabled(),
-            );
-            let mut payload = crate::runtime::shared_state::catch_unwind_erased(&mut || {
-                self.rt.with_state_mut(invoke);
-            });
-            if payload.is_some() {
-                self.rt.with_driver(&mut |core, driver| {
-                    crate::runtime::shared_state::report_caught_update_panic(core, driver, &mut payload);
-                });
-            }
-        } else {
-            self.rt.with_state_mut(invoke);
-        }
+        run_turn_scope_dyn(&mut TurnScopeRunner { rt: &mut self.rt, scope, key, enter });
     }
 
     #[cold]
@@ -473,24 +452,15 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         let Some(f) = self.on_window_event else {
             return crate::input::window_event::WindowEventOutcome::default();
         };
-        let mut consumed = false;
-        let mut live_only = false;
-        let mut sync_host = false;
+        let mut state = WindowEventState::default();
         let stale = self.rt.update_if(|s, tx| {
             #[cfg(feature = "hot")]
             let took = crate::app::tooling_hooks::patched_or_original!("on_window_event", f, s, event, tx);
             #[cfg(not(feature = "hot"))]
             let took = f(s, event, tx);
-            consumed = took;
-            live_only = tx.live_only;
-            sync_host = tx.cold().is_some() || tx.pointer_mode_set.is_some();
-            took && !tx.live_only
+            state.record(tx, took)
         });
-        crate::input::window_event::WindowEventOutcome {
-            consumed,
-            redraw: stale || (consumed && live_only),
-            sync_host,
-        }
+        state.finish(stale)
     }
 
     fn watches_geometry(&self) -> bool { self.on_geometry.is_some() }
@@ -536,72 +506,11 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
     }
 
     fn drain_startup(&mut self, shortcuts: &ShortcutsGuard, menus: &mut dyn NativeMenuGuard) {
-        crate::window::host::events::startup_updates(&self.shared, shortcuts, |f| {
-            self.rt.update_if(f);
-            menus.drain();
-        });
-        if let Some(hook) = self.on_open_args.as_ref() {
-            let items = self.shared.core.take_open_args();
-            super::drain_startup_queue(shortcuts, menus, items, &mut |launch| {
-                self.rt.update(|s, tx| hook(s, launch, tx));
-                true
-            });
-        }
-        if let Some(hook) = self.on_spotlight_open.as_ref() {
-            let items = self.shared.core.take_spotlight_opens();
-            super::drain_startup_queue(shortcuts, menus, items, &mut |id| {
-                self.rt.update(|s, tx| hook(s, id, tx));
-                true
-            });
-        }
-        if !self.on_services.is_empty() {
-            let items = self.shared.core.take_services();
-            let on_services = &mut self.on_services;
-            let rt = &mut self.rt;
-            super::drain_startup_queue(shortcuts, menus, items, &mut |req| {
-                if on_services.has(&req.message) {
-                    rt.update(|s, tx| on_services.dispatch(&req.message, s, &req.input, tx));
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-        if let Some(hook) = self.on_share.as_ref() {
-            let items = self.shared.core.take_shares();
-            super::drain_startup_queue(shortcuts, menus, items, &mut |content| {
-                self.rt.update(|s, tx| hook(s, content, tx));
-                true
-            });
-        }
-        if let Some(rn) = self.remote_notifications.as_ref() && rn.has_pending() {
-            let _receiving = shortcuts.receiving();
-            let _ran = rn.drain_host(&mut self.rt, || menus.drain());
-        }
-        super::sync_native_menubar_startup(self.rt.core_mut(), menus);
+        drain_startup_dyn(self, shortcuts, menus);
     }
 
     fn drain_window(&mut self, shortcuts: &ShortcutsGuard, menus: &mut dyn NativeMenuGuard) -> (WindowRequests, bool, bool) {
-        shortcuts.drain();
-        menus.drain();
-        let (mut had_updates, mut updated) = (false, false);
-        let _receiving = shortcuts.receiving();
-        let requests = self.shared.drain_window_all(&mut self.rt, self.on_open_args.as_ref(), self.on_spotlight_open.as_ref(), Some(&mut self.on_services), self.on_share.as_ref(), |changed| {
-            had_updates = true;
-            updated |= changed;
-            menus.drain();
-        });
-        if let Some(rn) = self.remote_notifications.as_ref() && rn.has_pending() && rn.drain_host(&mut self.rt, || menus.drain()) {
-            had_updates = true;
-            updated = true;
-        }
-        if super::sync_native_menubar_after_drain(self.rt.core_mut(), menus) {
-            updated = true;
-        }
-        if self.rt.sync_shared_revision() {
-            updated = true;
-        }
-        (requests, had_updates, updated)
+        drain_window_dyn(self, shortcuts, menus)
     }
 
     fn has_updates(&self) -> bool {
@@ -664,17 +573,9 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         &mut self,
         args: crate::frame::compositor::CpuCompositorArgs<'_>,
     ) -> crate::frame::compositor::CpuCompositorOutcome {
-        let Some(comp) = self.comp.as_deref_mut() else {
-            return crate::frame::compositor::CpuCompositorOutcome {
-                painted: Err(crate::render::cpu_boot::NeedsGpu::Effect),
-                animating: false,
-            };
-        };
+        let Some(comp) = self.comp.as_deref_mut() else { return missing_cpu_compositor() };
         let Some(hooks) = comp.__rune_compositor_hooks().downcast_ref::<crate::compose::CompositorHooks<S>>() else {
-            return crate::frame::compositor::CpuCompositorOutcome {
-                painted: Err(crate::render::cpu_boot::NeedsGpu::Effect),
-                animating: false,
-            };
+            return missing_cpu_compositor();
         };
         (hooks.render_cpu)(comp, &mut self.rt, args)
     }
@@ -726,4 +627,153 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
     fn save_dev_state(&self) -> Option<Vec<u8>> {
         self.dev_state.as_ref().map(|ds| self.rt.with_state_ref(|s| ds.save(s)))
     }
+}
+
+#[derive(Default)]
+struct WindowEventState { consumed: bool, live_only: bool, sync_host: bool }
+
+impl WindowEventState {
+    #[inline(never)]
+    fn record(&mut self, tx: &Tx, took: bool) -> bool {
+        (self.consumed, self.live_only) = (took, tx.live_only);
+        self.sync_host = tx.cold().is_some() || tx.pointer_mode_set.is_some();
+        took && !tx.live_only
+    }
+
+    #[inline(never)]
+    fn finish(self, stale: bool) -> crate::input::window_event::WindowEventOutcome {
+        crate::input::window_event::WindowEventOutcome {
+            consumed: self.consumed, redraw: stale || (self.consumed && self.live_only), sync_host: self.sync_host,
+        }
+    }
+}
+
+#[inline(never)]
+fn missing_cpu_compositor() -> crate::frame::compositor::CpuCompositorOutcome {
+    crate::frame::compositor::CpuCompositorOutcome { painted: Err(crate::render::cpu_boot::NeedsGpu::Effect), animating: false }
+}
+
+trait TurnScopeOps {
+    fn core(&self) -> &RuntimeCore;
+    fn run(&mut self);
+    fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver));
+}
+
+const _: Option<&dyn TurnScopeOps> = None;
+
+struct TurnScopeRunner<'a, 'k, S: 'static> { rt: &'a mut HostRuntime<S>, scope: TurnScope<S>, key: Option<&'k str>, enter: bool }
+
+impl<S: 'static> TurnScopeOps for TurnScopeRunner<'_, '_, S> {
+    fn core(&self) -> &RuntimeCore { self.rt.core() }
+    fn run(&mut self) {
+        let (scope, key, enter) = (self.scope, self.key, self.enter);
+        self.rt.with_state_mut(|state| if enter { scope.enter(state, key) } else { scope.leave(state, key) });
+    }
+    fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) { self.rt.with_driver(f); }
+}
+
+#[inline(never)]
+fn run_turn_scope_dyn(ops: &mut dyn TurnScopeOps) {
+    if ops.core().panic_recovery_enabled() {
+        let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(
+            ops.core().panic_location_capture_enabled(),
+        );
+        let mut payload = crate::runtime::shared_state::catch_unwind_erased(&mut || ops.run());
+        if payload.is_some() {
+            ops.with_driver(&mut |core, driver| {
+                crate::runtime::shared_state::report_caught_update_panic(core, driver, &mut payload);
+            });
+        }
+    } else {
+        ops.run();
+    }
+}
+
+trait TypedDrainOps {
+    fn shared_core(&self) -> &crate::app::SharedCore;
+    fn rt_core_mut(&mut self) -> &mut RuntimeCore;
+    fn drain_startup_updates(&mut self, shortcuts: &ShortcutsGuard, menus: &mut dyn NativeMenuGuard);
+    fn has_open_args(&self) -> bool;
+    fn dispatch_open_args(&mut self, launch: crate::app::shell_hooks::LaunchArgs);
+    fn has_spotlight_open(&self) -> bool;
+    fn dispatch_spotlight_open(&mut self, id: String);
+    fn has_services(&self) -> bool;
+    fn dispatch_service(&mut self, req: crate::app::service::ServiceRequest) -> bool;
+    fn has_share(&self) -> bool;
+    fn dispatch_share(&mut self, content: crate::app::shell_hooks::SharedContent);
+    fn drain_shared_window(&mut self, after: &mut dyn FnMut(bool)) -> WindowRequests;
+    fn has_pending_remote_notifications(&self) -> bool;
+    fn drain_remote_notifications(&mut self, menus: &mut dyn NativeMenuGuard) -> bool;
+    fn sync_shared_revision(&mut self) -> bool;
+}
+
+const _: Option<&dyn TypedDrainOps> = None;
+
+impl<S: 'static> TypedDrainOps for TypedWindowApp<S> {
+    fn shared_core(&self) -> &crate::app::SharedCore { &self.shared.core }
+    fn rt_core_mut(&mut self) -> &mut RuntimeCore { self.rt.core_mut() }
+    fn drain_startup_updates(&mut self, shortcuts: &ShortcutsGuard, menus: &mut dyn NativeMenuGuard) { crate::window::host::events::startup_updates(&self.shared, shortcuts, |f| { self.rt.update_if(f); menus.drain(); }); }
+    fn has_open_args(&self) -> bool { self.on_open_args.is_some() }
+    fn dispatch_open_args(&mut self, launch: crate::app::shell_hooks::LaunchArgs) { if let Some(hook) = self.on_open_args.as_ref() { self.rt.update(|s, tx| hook(s, launch, tx)); } }
+    fn has_spotlight_open(&self) -> bool { self.on_spotlight_open.is_some() }
+    fn dispatch_spotlight_open(&mut self, id: String) { if let Some(hook) = self.on_spotlight_open.as_ref() { self.rt.update(|s, tx| hook(s, id, tx)); } }
+    fn has_services(&self) -> bool { !self.on_services.is_empty() }
+    fn dispatch_service(&mut self, req: crate::app::service::ServiceRequest) -> bool {
+        if !self.on_services.has(&req.message) { return false; }
+        let on_services = &mut self.on_services;
+        self.rt.update(|s, tx| on_services.dispatch(&req.message, s, &req.input, tx));
+        true
+    }
+    fn has_share(&self) -> bool { self.on_share.is_some() }
+    fn dispatch_share(&mut self, content: crate::app::shell_hooks::SharedContent) { if let Some(hook) = self.on_share.as_ref() { self.rt.update(|s, tx| hook(s, content, tx)); } }
+    fn drain_shared_window(&mut self, after: &mut dyn FnMut(bool)) -> WindowRequests { self.shared.drain_window_all(&mut self.rt, self.on_open_args.as_ref(), self.on_spotlight_open.as_ref(), Some(&mut self.on_services), self.on_share.as_ref(), after) }
+    fn has_pending_remote_notifications(&self) -> bool { self.remote_notifications.as_ref().is_some_and(crate::app::remote_notification::RemoteNotificationHost::has_pending) }
+    fn drain_remote_notifications(&mut self, menus: &mut dyn NativeMenuGuard) -> bool { self.remote_notifications.as_ref().is_some_and(|rn| rn.drain_host(&mut self.rt, || menus.drain())) }
+    fn sync_shared_revision(&mut self) -> bool { self.rt.sync_shared_revision() }
+}
+
+#[inline(never)]
+fn drain_startup_dyn(ops: &mut dyn TypedDrainOps, shortcuts: &ShortcutsGuard, menus: &mut dyn NativeMenuGuard) {
+    ops.drain_startup_updates(shortcuts, menus);
+    if ops.has_open_args() {
+        let items = ops.shared_core().take_open_args();
+        super::drain_startup_queue(shortcuts, menus, items, &mut |launch| { ops.dispatch_open_args(launch); true });
+    }
+    if ops.has_spotlight_open() {
+        let items = ops.shared_core().take_spotlight_opens();
+        super::drain_startup_queue(shortcuts, menus, items, &mut |id| { ops.dispatch_spotlight_open(id); true });
+    }
+    if ops.has_services() {
+        let items = ops.shared_core().take_services();
+        super::drain_startup_queue(shortcuts, menus, items, &mut |req| ops.dispatch_service(req));
+    }
+    if ops.has_share() {
+        let items = ops.shared_core().take_shares();
+        super::drain_startup_queue(shortcuts, menus, items, &mut |content| { ops.dispatch_share(content); true });
+    }
+    if ops.has_pending_remote_notifications() {
+        let _receiving = shortcuts.receiving();
+        let _ran = ops.drain_remote_notifications(menus);
+    }
+    super::sync_native_menubar_startup(ops.rt_core_mut(), menus);
+}
+
+#[inline(never)]
+fn drain_window_dyn(ops: &mut dyn TypedDrainOps, shortcuts: &ShortcutsGuard, menus: &mut dyn NativeMenuGuard) -> (WindowRequests, bool, bool) {
+    shortcuts.drain();
+    menus.drain();
+    let (mut had_updates, mut updated) = (false, false);
+    let _receiving = shortcuts.receiving();
+    let requests = ops.drain_shared_window(&mut |changed| {
+        had_updates = true;
+        updated |= changed;
+        menus.drain();
+    });
+    if ops.has_pending_remote_notifications() && ops.drain_remote_notifications(menus) {
+        had_updates = true;
+        updated = true;
+    }
+    if super::sync_native_menubar_after_drain(ops.rt_core_mut(), menus) { updated = true; }
+    if ops.sync_shared_revision() { updated = true; }
+    (requests, had_updates, updated)
 }
