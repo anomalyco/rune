@@ -29,11 +29,12 @@ print("analyzed this run")
 """)
     command(root / "cargo", """
 if [ "$1" = build ]; then
-  mkdir -p target/release/examples
+  target_dir=${CARGO_TARGET_DIR:-target}
+  mkdir -p "$target_dir/release/examples"
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      -p) cp record "target/release/$2"; shift ;;
-      --example) cp record "target/release/examples/$2"; shift ;;
+      -p) cp record "$target_dir/release/$2"; shift ;;
+      --example) cp record "$target_dir/release/examples/$2"; shift ;;
     esac
     shift
   done
@@ -60,15 +61,19 @@ esac
 """)
 
 
-def check(root, fault, status, message):
+def check(root, fault, status, message, target_dir=None):
     (root / "recordings").write_text("")
+    env = {"PATH": f"{root}:{os.environ['PATH']}", "FAULT": fault}
+    if target_dir is not None:
+        env["CARGO_TARGET_DIR"] = str(target_dir)
     result = subprocess.run(
         ["sh", HERE / "run.sh", root / "shared output"], cwd=root,
-        env={"PATH": f"{root}:{os.environ['PATH']}", "FAULT": fault},
+        env=env,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     assert result.returncode == status and message in result.stdout, (fault, result.stdout)
     assert ("analyzed this run" in result.stdout) == (status == 0)
+    return (root / "recordings").read_text().splitlines()
 
 
 if __name__ == "__main__":
@@ -79,7 +84,13 @@ if __name__ == "__main__":
         out.mkdir()
         (out / "stale.gate.txt").write_text("old finding")
         (out / "stale.jsonl").write_text("old trace")
-        check(root, "clean", 0, "analyzed this run")
+        default_recordings = check(root, "clean", 0, "analyzed this run")
+        assert len(default_recordings) > 0
+        shutil.rmtree(root / "target")
+        assert check(root, "clean", 0, "analyzed this run", target_dir=root / "build cache") == default_recordings
+        shutil.rmtree(root / "build cache")
+        assert check(root, "clean", 0, "analyzed this run", target_dir="relative build cache") == default_recordings
+        shutil.rmtree(root / "relative build cache")
         check(root, "test-error", 101, "0 findings")
         check(root, "skip", 1, "no passing recording")
         check(root, "missing-summary", 1, "test didn't run")
