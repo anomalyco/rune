@@ -6,7 +6,7 @@
 //! at only a few local corners, this module partitions the polyline at clean perpendicular
 //! cross-section cuts: the long clean runs emit in `O(N)` via direct shared-vertex quads/joins,
 //! while only the tiny local neighborhood around each bad corner runs through
-//! `expand_piece_contours_capped` + `triangulate_snapped_contours`. Every cut edge is verified
+//! `expand_piece_contours_capped_into` + `triangulate_snapped_contours`. Every cut edge is verified
 //! unsplit, cleared of interior AA, welded onto exact shared world-`f32` vertex indices, and
 //! proven globally non-overlapping by discrete Stokes' theorem via
 //! [`super::simple::traced_aa_boundary_is_simple`]. Any violation fails closed (`None`) to full
@@ -20,7 +20,7 @@ use rune_core::fx::{FxBuildHasher, FxHashMap};
 use rune_core::rest_hooks::hash_usable_cap;
 
 use mask::{build_patch_mask, classify_segments, mark_overlapping_segments};
-use super::contours::{expand_piece_contours_capped, triangulate_snapped_contours};
+use super::contours::{ContourPool, expand_piece_contours_capped_into, triangulate_snapped_contours};
 use super::joins::offset_pt;
 use super::ribbon::{
     CornerKind, MIN_HYBRID_SEGS, RibbonScratch, emit_cap_arc, emit_join_arc, push_outer_pair,
@@ -140,7 +140,8 @@ pub(super) struct HybridScratch {
     patch_verts: Vec<[f32; 2]>,
     patch_tris: Vec<([usize; 3], u32)>,
     expected_cuts: Vec<ExpectedCut>,
-    raw: Vec<Vec<[f64; 2]>>,
+    /// Shared with `expand.rs` fallback expansion; trimmed/cleared with `RibbonScratch`.
+    pub(super) raw: ContourPool<[f64; 2]>,
     edge_bal: FxHashMap<EdgeKey, i32>,
     remap: Vec<usize>,
 }
@@ -163,7 +164,7 @@ impl HybridScratch {
             patch_verts: Vec::new(),
             patch_tris: Vec::new(),
             expected_cuts: Vec::new(),
-            raw: Vec::new(),
+            raw: ContourPool::new(),
             edge_bal: FxHashMap::with_hasher(FxBuildHasher),
             remap: Vec::new(),
         }
@@ -192,7 +193,6 @@ impl HybridScratch {
 
     pub(super) fn trim_to(&mut self, max_pts: usize, max_verts: usize, max_tris: usize) {
         let max_pts_plus_one = if max_pts == 0 { 0 } else { max_pts.saturating_add(1) };
-        let max_raw = if max_pts == 0 { 0 } else { (max_pts / 64).clamp(8, 64) };
         trim_vec(&mut self.corner_opt, max_pts);
         trim_vec(&mut self.seg_ok, max_pts);
         trim_vec(&mut self.cut_u, max_pts);
@@ -208,9 +208,7 @@ impl HybridScratch {
         trim_vec(&mut self.patch_verts, max_verts);
         trim_vec(&mut self.patch_tris, max_tris);
         trim_vec(&mut self.expected_cuts, max_pts);
-        // `trim_vec` clears `raw`, dropping every inner contour `Vec` moved in from
-        // `expand_piece_contours_capped`, and releases the outer buffer above `max_raw`.
-        trim_vec(&mut self.raw, max_raw);
+        self.raw.trim_to(max_pts);
         self.edge_bal.clear();
         if self.edge_bal.capacity() > hash_usable_cap(max_tris) {
             self.edge_bal = FxHashMap::with_hasher(FxBuildHasher);
@@ -225,7 +223,6 @@ impl HybridScratch {
     #[cfg(test)]
     pub(super) fn heap_bytes(&self) -> usize {
         use std::mem::size_of;
-        let raw_inner: usize = self.raw.iter().map(|v| v.capacity() * size_of::<[f64; 2]>()).sum();
         self.corner_opt.capacity() * size_of::<Option<CornerKind>>()
             + (self.seg_ok.capacity() + self.in_patch.capacity()) * size_of::<bool>()
             + self.cut_u.capacity() * size_of::<Option<f64>>()
@@ -240,8 +237,7 @@ impl HybridScratch {
             + self.patch_verts.capacity() * size_of::<[f32; 2]>()
             + self.patch_tris.capacity() * size_of::<([usize; 3], u32)>()
             + self.expected_cuts.capacity() * size_of::<ExpectedCut>()
-            + self.raw.capacity() * size_of::<Vec<[f64; 2]>>()
-            + raw_inner
+            + self.raw.heap_bytes()
             + self.edge_bal.capacity() * (size_of::<(EdgeKey, i32)>() + 1)
     }
 }
@@ -661,7 +657,7 @@ fn append_patch_contours(
     spec: HybridSpec,
     geom: RibbonGeom<'_>,
     patch_pts: &mut Vec<[f64; 2]>,
-    raw: &mut Vec<Vec<[f64; 2]>>,
+    raw: &mut ContourPool<[f64; 2]>,
 ) {
     let m = geom.dirs.len();
     patch_pts.clear();
@@ -681,10 +677,10 @@ fn append_patch_contours(
     let end_cap = if pr.end_cut.is_some() { LineCap::Butt } else { spec.cap };
     let start_rl = pr.start_cut.map(|cid| (cuts[cid].r_f64, cuts[cid].l_f64));
     let end_rl = pr.end_cut.map(|cid| (cuts[cid].r_f64, cuts[cid].l_f64));
-    raw.extend(expand_piece_contours_capped(
+    expand_piece_contours_capped_into(
         patch_pts, false, [1.0, 0.0], spec.hw, start_cap, end_cap, start_rl, end_rl, spec.join,
-        spec.miter_limit,
-    ));
+        spec.miter_limit, raw,
+    );
 }
 
 fn push_expected_cuts(pr: &PatchRun, cuts: &[CutPoint], out: &mut Vec<ExpectedCut>) {
@@ -828,7 +824,9 @@ mod scratch_tests {
         h.corner_opt.reserve_exact(warm);
         h.prefix.reserve_exact(warm + 1);
         h.cover.reserve_exact(warm + 1);
-        h.raw.push(vec![[0.0, 0.0]; 4]);
+        h.raw.push_ring().extend_from_slice(&[[0.0, 0.0]; 4]);
+        h.raw.push_ring().resize(warm + 1, [1.0, 1.0]);
+        let (warm_ptr, warm_cap) = (h.raw.as_slice()[0].as_ptr(), h.raw.as_slice()[0].capacity());
         h.edge_bal.insert(((0, 0), (1, 0)), 1);
         h.remap.reserve_exact(16);
         let before_trim = h.heap_bytes();
@@ -840,6 +838,11 @@ mod scratch_tests {
         assert!(h.raw.is_empty());
         assert!(h.edge_bal.is_empty());
         assert!(h.heap_bytes() < before_trim);
+        let reused = h.raw.push_ring();
+        assert!(reused.is_empty());
+        assert!(std::ptr::eq(reused.as_ptr(), warm_ptr));
+        assert_eq!(reused.capacity(), warm_cap);
+        assert!(h.raw.heap_bytes() >= warm_cap * std::mem::size_of::<[f64; 2]>());
 
         h.prefix.reserve_exact(warm + 2);
         h.cover.reserve_exact(warm + 2);
@@ -847,7 +850,9 @@ mod scratch_tests {
         h.patch_tris.reserve_exact(6_145);
         h.remap.reserve_exact(4_097);
         h.edge_bal.reserve(6_145 * 2);
-        h.raw.reserve_exact(17);
+        for _ in 0..17 {
+            h.raw.push_ring();
+        }
         h.trim_to(ACTIVE_TRIM_PTS, 4_096, 6_144);
         assert_eq!(h.prefix.capacity(), 0);
         assert_eq!(h.cover.capacity(), 0);
@@ -856,8 +861,14 @@ mod scratch_tests {
         assert_eq!(h.remap.capacity(), 0);
         assert_eq!(h.edge_bal.capacity(), 0);
         assert_eq!(h.raw.capacity(), 0);
+        assert_eq!(h.raw.heap_bytes(), 0);
         assert!(h.heap_bytes() > 0);
 
+        h.raw.push_ring().push([2.0, 3.0]);
+        h.trim_to(0, 0, 0);
+        assert_eq!(h.heap_bytes(), 0);
+
+        h.raw.push_ring().push([2.0, 3.0]);
         h.clear_all();
         assert_eq!(h.heap_bytes(), 0);
     }

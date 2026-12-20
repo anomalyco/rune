@@ -8,7 +8,7 @@ use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook
 use crate::{FillRule, triangulate_compound};
 
 use super::joins::{
-    collapse_collinear_vertices, expand_dot, extract_snapped_boundary_loops, offset_pt,
+    collapse_collinear_vertices, expand_dot_into, extract_snapped_boundary_loops_into, offset_pt,
     push_ccw_arc, push_inner_join, push_outer_join,
 };
 use super::ribbon::{
@@ -16,13 +16,106 @@ use super::ribbon::{
 };
 use super::{GEOM_EPS, LineCap, LineJoin, dist2_sq, tri_area2_f64};
 
+/// Pooled `Vec<Vec<T>>` retaining cleared inner ring buffers across strokes up to a trim budget.
+pub(super) struct ContourPool<T> {
+    vecs: Vec<Vec<T>>,
+    len: usize,
+}
+
+impl<T> ContourPool<T> {
+    pub(super) const fn new() -> Self {
+        Self { vecs: Vec::new(), len: 0 }
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        for v in &mut self.vecs[..self.len] {
+            v.clear();
+        }
+        self.len = 0;
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[Vec<T>] {
+        &self.vecs[..self.len]
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [Vec<T>] {
+        &mut self.vecs[..self.len]
+    }
+
+    #[inline]
+    pub(super) fn push_ring(&mut self) -> &mut Vec<T> {
+        let idx = self.len;
+        if idx == self.vecs.len() {
+            self.vecs.push(Vec::new());
+        }
+        self.len = idx + 1;
+        let ring = &mut self.vecs[idx];
+        ring.clear();
+        ring
+    }
+
+    #[inline]
+    pub(super) fn pop_ring(&mut self) {
+        if self.len > 0 {
+            self.len -= 1;
+            self.vecs[self.len].clear();
+        }
+    }
+
+    pub(super) fn trim_to(&mut self, max_pts: usize) {
+        self.len = 0;
+        let max_loops = if max_pts == 0 { 0 } else { (max_pts / 64).clamp(8, 64) };
+        if self.vecs.capacity() > max_loops {
+            self.vecs = Vec::new();
+            return;
+        }
+        let mut kept_pts = 0usize;
+        for v in &mut self.vecs {
+            v.clear();
+            let cap = v.capacity();
+            if kept_pts.saturating_add(cap) > max_pts {
+                *v = Vec::new();
+            } else {
+                kept_pts += cap;
+            }
+        }
+        self.vecs.retain(|v| v.capacity() > 0);
+    }
+
+    #[cfg(test)]
+    pub(super) fn into_vecs(mut self) -> Vec<Vec<T>> {
+        self.vecs.truncate(self.len);
+        self.vecs
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        self.vecs.capacity()
+    }
+
+    #[cfg(test)]
+    pub(super) fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let inner: usize = self.vecs.iter().map(|v| v.capacity() * size_of::<T>()).sum();
+        self.vecs.capacity() * size_of::<Vec<T>>() + inner
+    }
+}
+
 /// Reused scratch buffers for snapped contour triangulation and fallback piece contour assembly.
 ///
 /// Kept in a sibling TLS `RefCell` rather than inside `RibbonScratch` so callers invoked while
 /// `STROKE_SCRATCH` is mutably borrowed (`expand.rs`, `hybrid.rs`) still hit the pool without
 /// triggering `BorrowMutError` fallback allocations.
 struct PlanarContourScratch {
-    loops: Vec<Vec<[f32; 2]>>,
+    loops: ContourPool<[f32; 2]>,
     boxes: Vec<([f64; 4], usize)>,
     clean: Vec<[f64; 2]>,
     starts: Vec<[f64; 2]>,
@@ -35,7 +128,7 @@ struct PlanarContourScratch {
 impl PlanarContourScratch {
     const fn new() -> Self {
         Self {
-            loops: Vec::new(),
+            loops: ContourPool::new(),
             boxes: Vec::new(),
             clean: Vec::new(),
             starts: Vec::new(),
@@ -47,9 +140,7 @@ impl PlanarContourScratch {
     }
 
     fn clear(&mut self) {
-        for v in &mut self.loops {
-            v.clear();
-        }
+        self.loops.clear();
         self.boxes.clear();
         self.clean.clear();
         self.starts.clear();
@@ -60,21 +151,7 @@ impl PlanarContourScratch {
     }
 
     fn trim_to(&mut self, max_pts: usize, max_tris: usize) {
-        let max_loops = if max_pts == 0 { 0 } else { (max_pts / 64).clamp(8, 64) };
-        if self.loops.capacity() > max_loops {
-            self.loops = Vec::new();
-        } else {
-            let mut kept_pts = 0usize;
-            for v in &mut self.loops {
-                v.clear();
-                let cap = v.capacity();
-                if kept_pts.saturating_add(cap) > max_pts {
-                    *v = Vec::new();
-                } else {
-                    kept_pts += cap;
-                }
-            }
-        }
+        self.loops.trim_to(max_pts);
         trim_vec(&mut self.boxes, max_tris);
         trim_vec(&mut self.clean, max_pts);
         trim_vec(&mut self.starts, max_pts);
@@ -91,9 +168,7 @@ impl PlanarContourScratch {
     #[cfg(test)]
     fn heap_bytes(&self) -> usize {
         use std::mem::size_of;
-        let loop_inner: usize = self.loops.iter().map(|v| v.capacity() * size_of::<[f32; 2]>()).sum();
-        self.loops.capacity() * size_of::<Vec<[f32; 2]>>()
-            + loop_inner
+        self.loops.heap_bytes()
             + self.boxes.capacity() * size_of::<([f64; 4], usize)>()
             + (self.clean.capacity()
                 + self.starts.capacity()
@@ -205,7 +280,6 @@ fn triangulate_snapped_contours_with_scratch(
     out_tris: &mut Vec<([usize; 3], u32)>,
     scratch: &mut PlanarContourScratch,
 ) -> bool {
-    let mut loop_count = 0usize;
     let (rx, ry) = (anchor[0].round(), anchor[1].round());
     let (mut can_snap_x, mut can_snap_y) = (rx.is_finite() && rx != 0.0, ry.is_finite() && ry != 0.0);
 
@@ -213,11 +287,7 @@ fn triangulate_snapped_contours_with_scratch(
         if loop_pts.len() < 3 {
             continue;
         }
-        if loop_count == scratch.loops.len() {
-            scratch.loops.push(Vec::new());
-        }
-        let world_loop = &mut scratch.loops[loop_count];
-        world_loop.clear();
+        let world_loop = scratch.loops.push_ring();
         world_loop.reserve(loop_pts.len());
         for &[lx, ly] in loop_pts {
             if !lx.is_finite() || !ly.is_finite() {
@@ -257,21 +327,19 @@ fn triangulate_snapped_contours_with_scratch(
         while world_loop.len() > 1 && world_loop.first() == world_loop.last() {
             world_loop.pop();
         }
-        if world_loop.len() >= 3 {
-            loop_count += 1;
-        } else {
-            world_loop.clear();
+        if world_loop.len() < 3 {
+            scratch.loops.pop_ring();
         }
     }
 
-    if loop_count == 0 {
+    if scratch.loops.is_empty() {
         return true;
     }
 
     let snap_anchor = [if can_snap_x { rx } else { 0.0 }, if can_snap_y { ry } else { 0.0 }];
     // Subtracting +0.0 is a bit-exact identity for every finite f32 (including -0.0) in IEEE-754.
     if snap_anchor != [0.0, 0.0] {
-        for loop_pts in &mut scratch.loops[..loop_count] {
+        for loop_pts in scratch.loops.as_mut_slice() {
             for p in loop_pts {
                 p[0] = (f64::from(p[0]) - snap_anchor[0]) as f32;
                 p[1] = (f64::from(p[1]) - snap_anchor[1]) as f32;
@@ -281,11 +349,11 @@ fn triangulate_snapped_contours_with_scratch(
 
     let base = out_verts.len();
     for pass in 0..3 {
-        if loop_count == 0 {
+        if scratch.loops.is_empty() {
             return true;
         }
         let (re_verts, re_tris) =
-            triangulate_compound(&scratch.loops[..loop_count], FillRule::NonZero);
+            triangulate_compound(scratch.loops.as_slice(), FillRule::NonZero);
         if re_tris.is_empty() {
             return true;
         }
@@ -362,8 +430,7 @@ fn triangulate_snapped_contours_with_scratch(
             }
             return true;
         }
-        scratch.loops = extract_snapped_boundary_loops(re_world, &re_tris, snap_anchor);
-        loop_count = scratch.loops.len();
+        extract_snapped_boundary_loops_into(re_world, &re_tris, snap_anchor, &mut scratch.loops);
         out_verts.truncate(base);
     }
     true
@@ -454,7 +521,7 @@ fn edge_separates_tri(u: [f64; 2], v: [f64; 2], other: [[f64; 2]; 3]) -> bool {
     })
 }
 
-/// Expands one dash piece into positive-winding CCW/CW homological ribbon contours.
+/// Appends positive-winding CCW/CW homological ribbon contours for one dash piece into `out`.
 pub(super) fn expand_piece_contours(
     points: &[[f64; 2]],
     closed: bool,
@@ -463,13 +530,17 @@ pub(super) fn expand_piece_contours(
     cap: LineCap,
     join: LineJoin,
     miter_limit: f64,
-) -> Vec<Vec<[f64; 2]>> {
-    expand_piece_contours_capped(points, closed, dot_dir, hw, cap, cap, None, None, join, miter_limit)
+    out: &mut ContourPool<[f64; 2]>,
+) {
+    expand_piece_contours_capped_into(
+        points, closed, dot_dir, hw, cap, cap, None, None, join, miter_limit, out,
+    );
 }
 
-/// Expands one polyline piece with independent start/end caps and optional exact `(right, left)`
-/// butt-cut vertices for hybrid local patches so cut edges match adjacent direct runs bit-for-bit.
-pub(super) fn expand_piece_contours_capped(
+/// Appends ribbon contours for one polyline piece into `out` with independent start/end caps and
+/// optional exact `(right, left)` butt-cut vertices for hybrid local patches so cut edges match
+/// adjacent direct runs bit-for-bit.
+pub(super) fn expand_piece_contours_capped_into(
     points: &[[f64; 2]],
     closed: bool,
     dot_dir: [f64; 2],
@@ -480,9 +551,10 @@ pub(super) fn expand_piece_contours_capped(
     end_cut_rl: Option<([f64; 2], [f64; 2])>,
     join: LineJoin,
     miter_limit: f64,
-) -> Vec<Vec<[f64; 2]>> {
+    out: &mut ContourPool<[f64; 2]>,
+) {
     if points.is_empty() {
-        return Vec::new();
+        return;
     }
     with_contour_scratch(|scratch| {
         let clean = &mut scratch.clean;
@@ -502,10 +574,11 @@ pub(super) fn expand_piece_contours_capped(
         }
         collapse_collinear_vertices(clean, closed);
         if clean.is_empty() {
-            return Vec::new();
+            return;
         }
         if clean.len() == 1 {
-            return expand_dot(clean[0], dot_dir, hw, start_cap);
+            expand_dot_into(clean[0], dot_dir, hw, start_cap, out);
+            return;
         }
 
         let clean = scratch.clean.as_slice();
@@ -550,7 +623,8 @@ pub(super) fn expand_piece_contours_capped(
         );
         let m = dirs.len();
         if m == 0 {
-            return expand_dot(clean[0], dot_dir, hw, start_cap);
+            expand_dot_into(clean[0], dot_dir, hw, start_cap, out);
+            return;
         }
 
         let push_right = |out: &mut Vec<[f64; 2]>, prev: usize, cur: usize, p: [f64; 2]| {
@@ -583,16 +657,19 @@ pub(super) fn expand_piece_contours_capped(
         };
 
         if closed {
-            let (mut right, mut left) = (Vec::with_capacity(m * 2), Vec::with_capacity(m * 2));
+            let right = out.push_ring();
+            right.reserve(m * 2);
             for (i, &start) in starts.iter().enumerate() {
-                push_right(&mut right, (i + m - 1) % m, i, start);
+                push_right(right, (i + m - 1) % m, i, start);
             }
+            let left = out.push_ring();
+            left.reserve(m * 2);
             for i in (0..m).rev() {
-                push_left(&mut left, (i + m - 1) % m, i, starts[i]);
+                push_left(left, (i + m - 1) % m, i, starts[i]);
             }
-            vec![right, left]
         } else {
-            let mut poly = Vec::with_capacity(m * 4 + 8);
+            let poly = out.push_ring();
+            poly.reserve(m * 4 + 8);
             let (p0, pm, last) = (clean[0], clean[n_pts - 1], m - 1);
             let ext = |n: [f64; 2], d: [f64; 2], s: f64, c: LineCap| {
                 if c == LineCap::Square { [n[0] + d[0] * s, n[1] + d[1] * s] } else { n }
@@ -611,21 +688,118 @@ pub(super) fn expand_piece_contours_capped(
             });
             poly.push(r0);
             for (i, &start) in starts.iter().enumerate().skip(1) {
-                push_right(&mut poly, i - 1, i, start);
+                push_right(poly, i - 1, i, start);
             }
             poly.push(r1);
             if end_cap == LineCap::Round && end_cut_rl.is_none() {
-                push_ccw_arc(&mut poly, pm, right_n[last], PI, hw);
+                push_ccw_arc(poly, pm, right_n[last], PI, hw);
             }
             poly.push(l1);
             for i in (1..m).rev() {
-                push_left(&mut poly, i - 1, i, starts[i]);
+                push_left(poly, i - 1, i, starts[i]);
             }
             poly.push(l0);
             if start_cap == LineCap::Round && start_cut_rl.is_none() {
-                push_ccw_arc(&mut poly, p0, left_n[0], PI, hw);
+                push_ccw_arc(poly, p0, left_n[0], PI, hw);
             }
-            vec![poly]
         }
-    })
+    });
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::super::joins::extract_snapped_boundary_loops_into;
+    use super::{ContourPool, LineCap, LineJoin, PlanarContourScratch, expand_piece_contours};
+
+    #[test]
+    fn contour_pool_reuses_inner_capacity_and_trims_to_zero() {
+        let mut pool = ContourPool::new();
+        assert_eq!(pool.heap_bytes(), 0);
+        assert!(pool.is_empty());
+
+        let pts = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]];
+        expand_piece_contours(
+            &pts, true, [1.0, 0.0], 2.0, LineCap::Butt, LineJoin::Miter, 4.0, &mut pool,
+        );
+        assert_eq!(pool.as_slice().len(), 2);
+        let (p0, c0) = (pool.as_slice()[0].as_ptr(), pool.as_slice()[0].capacity());
+        let (p1, c1) = (pool.as_slice()[1].as_ptr(), pool.as_slice()[1].capacity());
+        let bytes_loaded = pool.heap_bytes();
+        assert!(bytes_loaded >= (c0 + c1) * std::mem::size_of::<[f64; 2]>());
+
+        // Clearing hides active rings while retaining and accounting for both inner buffers.
+        pool.clear();
+        assert!(pool.is_empty());
+        assert_eq!(pool.heap_bytes(), bytes_loaded);
+
+        // Trimming within budget preserves warm slots across reuse.
+        pool.trim_to(c0 + c1);
+        assert_eq!(pool.heap_bytes(), bytes_loaded);
+        expand_piece_contours(
+            &pts, true, [1.0, 0.0], 2.0, LineCap::Butt, LineJoin::Miter, 4.0, &mut pool,
+        );
+        assert!(std::ptr::eq(pool.as_slice()[0].as_ptr(), p0));
+        assert!(std::ptr::eq(pool.as_slice()[1].as_ptr(), p1));
+
+        // Butt dot emits nothing; square dot reuses slot 0 while inactive slot 1 stays accounted.
+        pool.clear();
+        expand_piece_contours(
+            &[[0.0, 0.0]], false, [1.0, 0.0], 1.0, LineCap::Butt, LineJoin::Miter, 4.0, &mut pool,
+        );
+        assert!(pool.is_empty());
+        expand_piece_contours(
+            &[[0.0, 0.0]], false, [1.0, 0.0], 1.0, LineCap::Square, LineJoin::Miter, 4.0, &mut pool,
+        );
+        assert_eq!(pool.as_slice().len(), 1);
+        assert!(std::ptr::eq(pool.as_slice()[0].as_ptr(), p0));
+        assert_eq!(pool.heap_bytes(), bytes_loaded);
+
+        // Round dot reuses its ring across repeated calls.
+        pool.clear();
+        expand_piece_contours(
+            &[[0.0, 0.0]], false, [1.0, 0.0], 1.0, LineCap::Round, LineJoin::Miter, 4.0, &mut pool,
+        );
+        let round_ptr = pool.as_slice()[0].as_ptr();
+        assert!(pool.as_slice()[0].len() >= 8);
+        pool.clear();
+        expand_piece_contours(
+            &[[0.0, 0.0]], false, [1.0, 0.0], 1.0, LineCap::Round, LineJoin::Miter, 4.0, &mut pool,
+        );
+        assert!(std::ptr::eq(pool.as_slice()[0].as_ptr(), round_ptr));
+
+        // Trimming to `c1` drops an oversized slot 0 and shifts warm slot 1 to index 0.
+        pool.clear();
+        pool.push_ring().resize(c1 + 4, [0.0, 0.0]);
+        pool.trim_to(c1);
+        assert!(std::ptr::eq(pool.push_ring().as_ptr(), p1));
+
+        pool.trim_to(0);
+        assert!(pool.is_empty());
+        assert_eq!(pool.capacity(), 0);
+        assert_eq!(pool.heap_bytes(), 0);
+    }
+
+    #[test]
+    fn extract_snapped_boundary_loops_into_reuses_and_drops_incomplete_rings() {
+        let mut scratch = PlanarContourScratch::new();
+        let verts = [[0.0, 0.0], [10.0, 0.0], [0.0, 10.0], [20.0, 0.0], [30.0, 0.0]];
+        let tris = [([0, 1, 2], 0b111), ([3, 4, 4], 0b001)];
+        extract_snapped_boundary_loops_into(&verts, &tris, [0.0, 0.0], &mut scratch.loops);
+        assert_eq!(scratch.loops.as_slice().len(), 1);
+        assert_eq!(scratch.loops.as_slice()[0].as_slice(), &verts[..3]);
+        let (ptr, cap) =
+            (scratch.loops.as_slice()[0].as_ptr(), scratch.loops.as_slice()[0].capacity());
+        assert!(cap >= 3);
+
+        extract_snapped_boundary_loops_into(&verts, &tris, [0.0, 0.0], &mut scratch.loops);
+        assert_eq!(scratch.loops.as_slice().len(), 1);
+        assert!(std::ptr::eq(scratch.loops.as_slice()[0].as_ptr(), ptr));
+
+        extract_snapped_boundary_loops_into(&verts, &[], [0.0, 0.0], &mut scratch.loops);
+        assert!(scratch.loops.is_empty());
+        assert!(scratch.heap_bytes() >= cap * std::mem::size_of::<[f32; 2]>());
+
+        scratch.trim_to(0, 0);
+        assert_eq!(scratch.heap_bytes(), 0);
+    }
 }
