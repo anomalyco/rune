@@ -562,7 +562,7 @@ fn windows_active_layout_uses_ime() -> bool {
     }
     if ime_state.is_os_associated()
         || !window.has_focus()
-        || rt.has_secure_focus()
+        || rt.focused_ime_is_secure()
         || windows_active_layout_uses_ime()
     {
         return;

@@ -441,6 +441,7 @@ fn clear_windows_composition_drops_stale_state_on_cancel_but_keeps_queued_commit
     assert!(select_for_commit);
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[test]
 fn secure_ancestor_suppresses_ime_area_and_disables_sync_step() {
     use crate::input::host_events::{ImeSync, ime_area_window, ime_sync_step_with};
