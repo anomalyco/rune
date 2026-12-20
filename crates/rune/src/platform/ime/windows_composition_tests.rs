@@ -5,12 +5,13 @@ use crate::edit::{Clause, Ime, ImeText};
 use crate::TextEdit;
 
 use super::{
-    WINDOWS_CS_INSERTCHAR, WINDOWS_CS_NOMOVECARET, WINDOWS_GCS_COMPATTR,
-    WINDOWS_GCS_COMPCLAUSE, WINDOWS_GCS_COMPSTR, WINDOWS_GCS_CURSORPOS, WINDOWS_LANG_KOREAN,
-    apply_windows_confirm_reconvert, apply_windows_sync, confirm_reconvert_range,
-    document_feed_spliced, parse_windows_clauses, reconvert_utf16_range,
+    WINDOWS_GCS_COMPATTR, WINDOWS_GCS_COMPCLAUSE, WINDOWS_GCS_COMPSTR, WINDOWS_GCS_CURSORPOS,
+    WINDOWS_LANG_KOREAN, apply_windows_commit, apply_windows_confirm_reconvert,
+    apply_windows_sync, clear_windows_composition, confirm_reconvert_range,
+    decode_windows_utf16le, document_feed_spliced, parse_windows_clauses, reconvert_utf16_range,
     take_windows_composition, utf16_to_utf8_ceil, utf16_to_utf8_floor,
     windows_composition_has_preedit_update, windows_cursor_byte, windows_preedit_cursor,
+    windows_should_query_cursor,
 };
 
 fn utf16le_bytes(s: &str) -> Vec<u8> {
@@ -219,23 +220,44 @@ fn document_feed_spliced_inserts_or_replaces_active_preedit_mid_field() {
         selection: 12..12,
     };
     let want_insert: Vec<u16> = "可是新的話化的位置跟我原本有問題啊".encode_utf16().collect();
-    assert_eq!(document_feed_spliced(&base, Some("話")), (want_insert, 4, 1));
+    assert_eq!(document_feed_spliced(&base, Some("話"), None), (want_insert, (4, 1), (4, 1)));
 
     let replace_base = ImeText { text: base.text.clone(), start: 0, selection: 12..15 };
     let want_replace: Vec<u16> = "可是新的話的位置跟我原本有問題啊".encode_utf16().collect();
-    assert_eq!(document_feed_spliced(&replace_base, Some("話")), (want_replace, 4, 1));
+    assert_eq!(
+        document_feed_spliced(&replace_base, Some("話"), None),
+        (want_replace, (4, 1), (4, 1)),
+    );
 
     let mixed = ImeText { text: "a😀漢字🎉b".into(), start: 4, selection: 5..11 };
     let want_mixed: Vec<u16> = "a😀🎉X🎉b".encode_utf16().collect();
-    assert_eq!(document_feed_spliced(&mixed, Some("🎉X")), (want_mixed, 3, 3));
+    assert_eq!(document_feed_spliced(&mixed, Some("🎉X"), None), (want_mixed, (3, 3), (3, 3)));
 
     let idle_units: Vec<u16> = mixed.text.encode_utf16().collect();
-    assert_eq!(document_feed_spliced(&mixed, None), (idle_units.clone(), 5, 0));
-    assert_eq!(document_feed_spliced(&mixed, Some("")), (idle_units, 5, 0));
+    assert_eq!(document_feed_spliced(&mixed, None, None), (idle_units.clone(), (5, 0), (5, 0)));
+    assert_eq!(document_feed_spliced(&mixed, Some(""), None), (idle_units, (5, 0), (5, 0)));
 
     let unaligned = ImeText { text: "a😀b".into(), start: 0, selection: 2..99 };
     let want_unaligned: Vec<u16> = "ax".encode_utf16().collect();
-    assert_eq!(document_feed_spliced(&unaligned, Some("x")), (want_unaligned, 1, 1));
+    assert_eq!(document_feed_spliced(&unaligned, Some("x"), None), (want_unaligned, (1, 1), (1, 1)));
+
+    // Multi-clause target clause encodes relative to the spliced UTF-16 string; OOB falls back.
+    let mid = ImeText { text: "ab".into(), start: 0, selection: 1..1 };
+    let want_multi: Vec<u16> = "a可是新的化的位置b".encode_utf16().collect();
+    assert_eq!(
+        document_feed_spliced(&mid, Some("可是新的化的位置"), Some(12..15)),
+        (want_multi.clone(), (1, 8), (5, 1)),
+    );
+    assert_eq!(
+        document_feed_spliced(&mid, Some("可是新的化的位置"), Some(99..100)),
+        (want_multi, (1, 8), (1, 8)),
+    );
+    let astral_mid = ImeText { text: "a😀b".into(), start: 0, selection: 5..5 };
+    let want_astral: Vec<u16> = "a😀🎉漢b".encode_utf16().collect();
+    assert_eq!(
+        document_feed_spliced(&astral_mid, Some("🎉漢"), Some(4..7)),
+        (want_astral, (3, 3), (5, 1)),
+    );
 }
 
 #[test]
@@ -278,25 +300,19 @@ fn windows_cursor_pos_overrides_targeted_clause_caret_for_non_korean_only() {
     assert_eq!(edit.preedit(), Some((text, Some((12, 12)))));
     assert_eq!(edit.preedit_target(), Some((12, 15)));
 
-    // `CS_INSERTCHAR` and `CS_NOMOVECARET` bits are masked out; negative `IMM_ERROR_*` returns None.
-    assert_eq!(
-        windows_cursor_byte(text, LANG_CHINESE, (4 | WINDOWS_CS_INSERTCHAR) as i32),
-        Some(12),
-    );
-    assert_eq!(
-        windows_cursor_byte(text, LANG_CHINESE, (4 | WINDOWS_CS_NOMOVECARET) as i32),
-        Some(12),
-    );
-    assert_eq!(
-        windows_cursor_byte(
-            text,
-            LANG_CHINESE,
-            (4 | WINDOWS_CS_INSERTCHAR | WINDOWS_CS_NOMOVECARET) as i32,
-        ),
-        Some(12),
-    );
+    // `GCS_CURSORPOS` returns a raw UTF-16 offset (not `lParam` flags): 0x2001/0x4001 clamp to end.
+    assert_eq!(windows_cursor_byte(text, LANG_CHINESE, 0x2001), Some(text.len()));
+    assert_eq!(windows_cursor_byte(text, LANG_CHINESE, 0x4001), Some(text.len()));
+    assert_eq!(windows_cursor_byte(text, LANG_CHINESE, 0x6001), Some(text.len()));
     assert_eq!(windows_cursor_byte(text, LANG_CHINESE, -1), None);
     assert_eq!(windows_cursor_byte(text, LANG_CHINESE, -2), None);
+
+    // Non-Korean IMEs query `GCS_CURSORPOS` on attr-only and clause-only updates; Korean skips.
+    for flags in [WINDOWS_GCS_COMPATTR, WINDOWS_GCS_COMPCLAUSE, WINDOWS_GCS_COMPATTR | WINDOWS_GCS_COMPCLAUSE] {
+        assert!(windows_should_query_cursor(LANG_CHINESE, flags as isize));
+        assert!(!windows_should_query_cursor(WINDOWS_LANG_KOREAN, flags as isize));
+    }
+    assert!(!windows_should_query_cursor(LANG_CHINESE, 0x0800)); // GCS_RESULTSTR only
 
     // Korean (`0x12`) returns None so `#10118` behavior stays untouched; empty clauses keep winit's cursor.
     assert_eq!(windows_cursor_byte("한", WINDOWS_LANG_KOREAN, 0), None);
@@ -341,7 +357,7 @@ fn confirm_reconvert_and_sync_retention_update_state_and_return_truthful_status(
     assert_eq!(select, Some(22..25));
     assert_eq!(text.as_ref().unwrap().selection, 12..15);
     let want: Vec<u16> = "可是新的話的位置".encode_utf16().collect();
-    assert_eq!(document_feed_spliced(text.as_ref().unwrap(), Some("話")), (want, 4, 1));
+    assert_eq!(document_feed_spliced(text.as_ref().unwrap(), Some("話"), None), (want, (4, 1), (4, 1)));
 
     let mut composing = Some("話".to_owned());
     assert!(!apply_windows_sync(&mut text, &mut composing, true, None));
@@ -353,4 +369,131 @@ fn confirm_reconvert_and_sync_retention_update_state_and_return_truthful_status(
     text = Some(ImeText { text: "abc".into(), start: 0, selection: 1..1 });
     assert!(apply_windows_sync(&mut text, &mut composing, true, None));
     assert!(text.is_none());
+}
+
+#[test]
+fn partial_commit_advances_retained_base_and_confirm_reconvert_offsets() {
+    assert_eq!(decode_windows_utf16le(&utf16le_bytes("X")), Some("X".into()));
+    assert_eq!(decode_windows_utf16le(&[0x58]), None);
+
+    let mut text = Some(ImeText { text: "ab".into(), start: 0, selection: 1..1 });
+    let mut select = Some(1..1);
+
+    // Partial commit of "X" ahead of trailing "Y" advances base without dropping pending select.
+    apply_windows_commit(&mut text, "X");
+    assert_eq!(text.as_ref().unwrap().text, "aXb");
+    assert_eq!(text.as_ref().unwrap().selection, 2..2);
+    assert_eq!(select, Some(1..1));
+
+    let want: Vec<u16> = "aXYb".encode_utf16().collect();
+    assert_eq!(
+        document_feed_spliced(text.as_ref().unwrap(), Some("Y"), None),
+        (want, (2, 1), (2, 1)),
+    );
+
+    // Subsequent commit of "Y" and reconversion confirm operate on updated "aXYb" offsets.
+    apply_windows_commit(&mut text, "Y");
+    assert_eq!(text.as_ref().unwrap().text, "aXYb");
+    assert_eq!(text.as_ref().unwrap().selection, 3..3);
+    assert!(apply_windows_confirm_reconvert(&mut text, &mut select, 2, 2));
+    assert_eq!(select, Some(1..3));
+    assert_eq!(text.as_ref().unwrap().selection, 1..3);
+
+    // Windowed slice with surrogate-pair commit preserves `start` and local offsets.
+    let mut windowed = Some(ImeText { text: "ab".into(), start: 10, selection: 1..2 });
+    apply_windows_commit(&mut windowed, "😀");
+    assert_eq!(windowed.as_ref().unwrap().text, "a😀");
+    assert_eq!(windowed.as_ref().unwrap().selection, 5..5);
+    assert!(apply_windows_confirm_reconvert(&mut windowed, &mut select, 2, 2));
+    assert_eq!(select, Some(11..15));
+    assert_eq!(windowed.as_ref().unwrap().selection, 1..5);
+}
+
+#[test]
+fn clear_windows_composition_drops_stale_state_on_cancel_but_keeps_queued_commit_select() {
+    let sample_clauses = vec![Clause::new(0..3).target()];
+
+    // Genuine cancel (`lparam == 0` / host cancel): clears everything even if armed.
+    let mut composing = Some("話".into());
+    let mut clauses = Some(("話".into(), sample_clauses.clone(), Some(0)));
+    let mut select = Some(12..15);
+    let mut select_for_commit = true;
+    clear_windows_composition(&mut composing, &mut clauses, &mut select, &mut select_for_commit, false);
+    assert_eq!((composing, clauses, select, select_for_commit), (None, None, None, false));
+
+    // `WM_IME_ENDCOMPOSITION` without a queued commit clears stale `clauses` and `select`.
+    let mut composing = Some("話".into());
+    let mut clauses = Some(("話".into(), sample_clauses.clone(), Some(0)));
+    let mut select = Some(12..15);
+    let mut select_for_commit = false;
+    clear_windows_composition(&mut composing, &mut clauses, &mut select, &mut select_for_commit, true);
+    assert_eq!((composing, clauses, select, select_for_commit), (None, None, None, false));
+
+    // `WM_IME_ENDCOMPOSITION` after a queued non-empty `GCS_RESULTSTR` preserves `select`.
+    let mut composing = Some("話".into());
+    let mut clauses = Some(("話".into(), sample_clauses, Some(0)));
+    let mut select = Some(12..15);
+    let mut select_for_commit = true;
+    clear_windows_composition(&mut composing, &mut clauses, &mut select, &mut select_for_commit, true);
+    assert_eq!(composing, None);
+    assert_eq!(clauses, None);
+    assert_eq!(select, Some(12..15));
+    assert!(select_for_commit);
+}
+
+#[test]
+fn secure_ancestor_suppresses_ime_area_and_disables_sync_step() {
+    use crate::input::host_events::{ImeSync, ime_area_window, ime_sync_step_with};
+    use crate::{Cx, Env, Runtime, TextStyle, col, text_input};
+
+    struct State {
+        edit: TextEdit,
+        secure: bool,
+    }
+
+    let mut edit = TextEdit::new("hello");
+    edit.focused = true;
+    edit.set_caret(5);
+    let mut rt = Runtime::new(
+        State { edit, secure: false },
+        |s: &State, _: &mut Cx<State>| {
+            let wrap = if s.secure {
+                col().size(240.0, 80.0).secure()
+            } else {
+                col().size(240.0, 80.0)
+            };
+            wrap.child(
+                text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                    .single_line()
+                    .key("nested")
+                    .size(200.0, 40.0)
+                    .on_edit(|s: &mut State| &mut s.edit),
+            )
+        },
+        (240.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let mut ime = ImeSync::default();
+    let enabled_step = ime_sync_step_with(rt.core_mut(), &mut ime, true, false);
+    assert!(enabled_step.cursor_area.is_some());
+    assert!(ime.is_enabled());
+    assert!(ime_area_window(rt.core()).is_some());
+
+    rt.ime(Ime::Preedit("話".into(), Some((0, 0)), Vec::new()));
+    rt.frame(0.0);
+    assert!(rt.state.edit.is_composing());
+    rt.state.secure = true;
+    rt.invalidate();
+    rt.frame(0.0);
+    assert!(!rt.state.edit.is_secure());
+    assert!(rt.core().focused_ime_is_secure());
+    assert_eq!(ime_area_window(rt.core()), None);
+
+    // Even with `keep_warm = true`, a secure ancestor disables IME rather than parking it.
+    let secure_step = ime_sync_step_with(rt.core_mut(), &mut ime, true, true);
+    assert!(!ime.is_enabled());
+    assert!(!ime.is_os_associated());
+    assert_eq!(secure_step.cursor_area, None);
+    assert_eq!(secure_step.set_allowed, Some(false));
 }

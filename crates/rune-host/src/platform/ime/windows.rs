@@ -25,12 +25,11 @@ use rune_win32::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect};
 use rune_win32::Win32::System::SystemServices::LANG_KOREAN;
 use rune_win32::Win32::UI::HiDpi::GetDpiForWindow;
 use rune_win32::Win32::UI::Input::Ime::{
-    ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, CPS_CANCEL, CS_NOMOVECARET, GCS_COMPATTR,
-    GCS_COMPCLAUSE, GCS_COMPSTR, GCS_CURSORPOS, IACE_CHILDREN, IMECHARPOSITION,
-    IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE, IMR_CONFIRMRECONVERTSTRING,
-    IMR_DOCUMENTFEED, IMR_QUERYCHARPOSITION, IMR_RECONVERTSTRING, ImmAssociateContextEx,
-    ImmGetCompositionStringW, ImmGetContext, ImmIsIME, ImmNotifyIME, ImmReleaseContext,
-    NI_COMPOSITIONSTR, RECONVERTSTRING,
+    ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, CPS_CANCEL, GCS_COMPATTR, GCS_COMPCLAUSE,
+    GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, IACE_CHILDREN, IMECHARPOSITION, IMN_CHANGECANDIDATE,
+    IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE, IMR_CONFIRMRECONVERTSTRING, IMR_DOCUMENTFEED,
+    IMR_QUERYCHARPOSITION, IMR_RECONVERTSTRING, ImmAssociateContextEx, ImmGetCompositionStringW,
+    ImmGetContext, ImmIsIME, ImmNotifyIME, ImmReleaseContext, NI_COMPOSITIONSTR, RECONVERTSTRING,
 };
 use rune_win32::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyboardLayout};
 use rune_win32::Win32::UI::WindowsAndMessaging::{
@@ -46,7 +45,6 @@ const _: () = {
     assert!(GCS_COMPATTR == super::WINDOWS_GCS_COMPATTR);
     assert!(GCS_COMPCLAUSE == super::WINDOWS_GCS_COMPCLAUSE);
     assert!(GCS_CURSORPOS == super::WINDOWS_GCS_CURSORPOS);
-    assert!(CS_NOMOVECARET == super::WINDOWS_CS_NOMOVECARET);
     assert!(LANG_KOREAN == super::WINDOWS_LANG_KOREAN as u32);
     assert!(IMN_CHANGECANDIDATE == super::WINDOWS_IMN_CHANGECANDIDATE);
     assert!(IMN_CLOSECANDIDATE == super::WINDOWS_IMN_CLOSECANDIDATE);
@@ -64,8 +62,12 @@ const _: () = {
     clauses: Option<(String, Vec<Clause>, Option<usize>)>,
     /// The active non-empty composition string (`GCS_COMPSTR`), cleared when composition ends.
     composing: Option<String>,
+    /// Target clause byte range inside `composing`, retained after `clauses` is consumed.
+    target_clause: Option<Range<usize>>,
     /// A reconversion's range of the field's text, in bytes.
     select: Option<Range<usize>>,
+    /// Whether `select` is waiting for a non-empty `GCS_RESULTSTR` commit queued in this batch.
+    select_for_commit: bool,
     /// Set by `WM_INPUTLANGCHANGE` while no editable field is focused so the host immediately
     /// re-evaluates `ImeAllowed::Parked` on wake or before handling the next shortcut key.
     layout_changed: bool,
@@ -146,8 +148,7 @@ fn key(window: &winit::window::Window) -> Option<(HWND, usize)> {
         Entry::Occupied(mut entry) => {
             let w = entry.get_mut();
             if super::apply_windows_sync(&mut w.text, &mut w.composing, w.cursor_area.is_some(), text) {
-                w.select = None;
-                w.clauses = None;
+                w.clear_composition(false);
             }
         }
         Entry::Vacant(slot) => {
@@ -169,9 +170,7 @@ fn key(window: &winit::window::Window) -> Option<(HWND, usize)> {
             w.cursor_area = area;
             if area.is_none() {
                 w.text = None;
-                w.select = None;
-                w.clauses = None;
-                w.composing = None;
+                w.clear_composition(false);
             }
         }
         Entry::Vacant(slot) => {
@@ -216,7 +215,11 @@ fn key(window: &winit::window::Window) -> Option<(HWND, usize)> {
 /// A reconversion's range of the field's text, once.
 #[doc(hidden)] pub fn take_select(window: &winit::window::Window) -> Option<Range<usize>> {
     let (_, k) = key(window)?;
-    WINDOWS.with_borrow_mut(|all| all.get_mut(&k).and_then(|w| w.select.take()))
+    WINDOWS.with_borrow_mut(|all| {
+        let w = all.get_mut(&k)?;
+        w.select_for_commit = false;
+        w.select.take()
+    })
 }
 
 /// Whether any keyboard layout installed on this Windows session belongs to a right-to-left
@@ -267,11 +270,28 @@ fn text_focused(hwnd: HWND) -> bool {
     .unwrap_or(false)
 }
 
-/// Clears any tracked composing string for `hwnd` without touching sibling windows.
+impl Window {
+    fn clear_composition(&mut self, keep_commit_select: bool) {
+        self.target_clause = None;
+        super::clear_windows_composition(
+            &mut self.composing,
+            &mut self.clauses,
+            &mut self.select,
+            &mut self.select_for_commit,
+            keep_commit_select,
+        );
+    }
+}
+
+/// Clears any tracked composition state for `hwnd` without touching sibling windows.
 pub(super) fn clear_composing(hwnd: HWND) {
+    clear_composition(hwnd, false);
+}
+
+fn clear_composition(hwnd: HWND, keep_commit_select: bool) {
     let _ = with_windows_mut(|all| {
         if let Some(w) = all.get_mut(&hwnd.addr()) {
-            w.composing = None;
+            w.clear_composition(keep_commit_select);
         }
     });
 }
@@ -351,28 +371,54 @@ impl Win32ImeHook for ImeHook {
             {
                 return Win32HookOutcome::Handled(0);
             }
-            WM_IME_COMPOSITION if super::windows_composition_has_preedit_update(lparam) => {
+            WM_IME_COMPOSITION if lparam == 0 => {
+                clear_composition(hwnd, false);
+            }
+            WM_IME_COMPOSITION
+                if (lparam as u32 & GCS_RESULTSTR) != 0
+                    || super::windows_composition_has_preedit_update(lparam) =>
+            {
+                let flags = lparam as u32;
+                let has_result = (flags & GCS_RESULTSTR) != 0;
+                let has_preedit = super::windows_composition_has_preedit_update(lparam);
+                let update_compstr = has_result || (flags & GCS_COMPSTR) != 0;
                 // SAFETY: this window's own input context, released at once.
-                let clauses = unsafe { read_clauses(hwnd, lparam) };
-                let has_compstr = (lparam as u32 & GCS_COMPSTR) != 0;
+                let (result, clauses) =
+                    unsafe { read_composition(hwnd, lparam, has_result, has_preedit) };
                 let _ = with_windows_mut(|all| {
-                    if let Some(w) = all.get_mut(&hwnd.addr()) {
-                        if has_compstr {
-                            w.composing = clauses
-                                .as_ref()
-                                .map(|(text, _, _)| text)
-                                .filter(|text| !text.is_empty())
-                                .cloned();
+                    let Some(w) = all.get_mut(&hwnd.addr()) else {
+                        return;
+                    };
+                    if let Some(committed) = result.as_deref().filter(|s| !s.is_empty()) {
+                        super::apply_windows_commit(&mut w.text, committed);
+                        if w.select.is_some() {
+                            w.select_for_commit = true;
                         }
-                        w.clauses = clauses;
+                    }
+                    if has_preedit {
+                        let empty_compstr = update_compstr
+                            && clauses.as_ref().is_none_or(|(text, _, _)| text.is_empty());
+                        if empty_compstr {
+                            w.clear_composition(true);
+                        } else {
+                            if update_compstr {
+                                w.composing = clauses.as_ref().map(|(text, _, _)| text.clone());
+                            }
+                            w.target_clause = clauses
+                                .as_ref()
+                                .filter(|(text, _, _)| w.composing.as_deref() == Some(text.as_str()))
+                                .and_then(|(_, list, _)| {
+                                    list.iter().find(|c| c.is_target()).map(Clause::range)
+                                });
+                            w.clauses = clauses;
+                        }
+                    } else if has_result {
+                        w.clear_composition(true);
                     }
                 });
             }
-            WM_IME_COMPOSITION if lparam == 0 => {
-                clear_composing(hwnd);
-            }
             WM_IME_ENDCOMPOSITION => {
-                clear_composing(hwnd);
+                clear_composition(hwnd, true);
             }
             WM_IME_NOTIFY
                 if matches!(wparam as u32, IMN_OPENCANDIDATE | IMN_CHANGECANDIDATE)
@@ -384,14 +430,19 @@ impl Win32ImeHook for ImeHook {
                 let feed = wparam as u32 == IMR_DOCUMENTFEED;
                 let answer = with_windows(|all| {
                     let w = all.get(&hwnd.addr())?;
-                    Some((w.text.clone()?, if feed { w.composing.clone() } else { None }))
+                    let (composing, target) = if feed {
+                        (w.composing.clone(), w.target_clause.clone())
+                    } else {
+                        (None, None)
+                    };
+                    Some((w.text.clone()?, composing, target))
                 })
                 .flatten();
-                if let Some((text, composing)) = answer {
+                if let Some((text, composing, target)) = answer {
                     let rs = std::ptr::with_exposed_provenance_mut::<RECONVERTSTRING>(lparam as usize);
                     // SAFETY: `lparam` is null (asking size) or the IME's buffer of that size.
                     return Win32HookOutcome::Handled(unsafe {
-                        reconvert_string(&text, feed, composing.as_deref(), rs)
+                        reconvert_string(&text, feed, composing.as_deref(), target, rs)
                     });
                 }
             }
@@ -414,7 +465,16 @@ impl Win32ImeHook for ImeHook {
                             (&raw const (*rs).dwCompStrLen).read(),
                         )
                     };
-                    super::apply_windows_confirm_reconvert(&mut w.text, &mut w.select, offset, len)
+                    let ok = super::apply_windows_confirm_reconvert(
+                        &mut w.text,
+                        &mut w.select,
+                        offset,
+                        len,
+                    );
+                    if ok {
+                        w.select_for_commit = false;
+                    }
+                    ok
                 })
                 .unwrap_or(false);
                 return Win32HookOutcome::Handled(if confirmed { 1 } else { 0 });
@@ -443,15 +503,19 @@ impl Win32ImeHook for ImeHook {
     }
 }
 
-/// The composition string's clauses (byte ranges from `GCS_COMPCLAUSE`'s UTF-16 boundaries and
-/// target from `GCS_COMPATTR`), plus the decoded non-Korean `GCS_CURSORPOS` byte offset when
-/// `lparam` reports `GCS_COMPSTR` or `GCS_CURSORPOS`.
-unsafe fn read_clauses(hwnd: HWND, lparam: LPARAM) -> Option<(String, Vec<Clause>, Option<usize>)> {
+/// Reads `GCS_RESULTSTR` (when `has_result`) and `GCS_COMPSTR` / `GCS_COMPCLAUSE` /
+/// `GCS_COMPATTR` plus non-Korean `GCS_CURSORPOS` (when `has_preedit`) in a single `HIMC` borrow.
+unsafe fn read_composition(
+    hwnd: HWND,
+    lparam: LPARAM,
+    has_result: bool,
+    has_preedit: bool,
+) -> (Option<String>, Option<(String, Vec<Clause>, Option<usize>)>) {
     // SAFETY: the caller's window; the context is released before returning.
     unsafe {
         let himc = ImmGetContext(hwnd);
         if himc.is_null() {
-            return None;
+            return (None, None);
         }
         let read = |what: u32| -> Vec<u8> {
             let n = ImmGetCompositionStringW(himc, what, std::ptr::null_mut(), 0);
@@ -463,50 +527,56 @@ unsafe fn read_clauses(hwnd: HWND, lparam: LPARAM) -> Option<(String, Vec<Clause
             buf.truncate(got.max(0) as usize);
             buf
         };
-        let (comp, clause, attr) = (read(GCS_COMPSTR), read(GCS_COMPCLAUSE), read(GCS_COMPATTR));
-        let cursor = if (lparam as u32 & (GCS_COMPSTR | GCS_CURSORPOS)) != 0 {
+        let result_bytes = has_result.then(|| read(GCS_RESULTSTR));
+        let preedit_raw = if has_preedit {
+            let (comp, clause, attr) = (read(GCS_COMPSTR), read(GCS_COMPCLAUSE), read(GCS_COMPATTR));
             let primary_lang = (GetKeyboardLayout(0).addr() & 0x03ff) as u16;
-            let raw = if primary_lang == super::WINDOWS_LANG_KOREAN {
-                -1
-            } else {
+            let cursor_raw = if super::windows_should_query_cursor(primary_lang, lparam) {
                 ImmGetCompositionStringW(himc, GCS_CURSORPOS, std::ptr::null_mut(), 0)
+            } else {
+                -1
             };
-            Some((primary_lang, raw))
+            Some((comp, clause, attr, primary_lang, cursor_raw))
         } else {
             None
         };
         ImmReleaseContext(hwnd, himc);
-        let (text, clauses) = super::parse_windows_clauses(&comp, &clause, &attr, |a| {
-            matches!(a as u32, ATTR_TARGET_CONVERTED | ATTR_TARGET_NOTCONVERTED)
-        })?;
-        let cursor_byte =
-            cursor.and_then(|(lang, raw)| super::windows_cursor_byte(&text, lang, raw));
-        Some((text, clauses, cursor_byte))
+        let result = result_bytes.and_then(|bytes| super::decode_windows_utf16le(&bytes));
+        let clauses = preedit_raw.and_then(|(comp, clause, attr, primary_lang, cursor_raw)| {
+            let (text, clauses) = super::parse_windows_clauses(&comp, &clause, &attr, |a| {
+                matches!(a as u32, ATTR_TARGET_CONVERTED | ATTR_TARGET_NOTCONVERTED)
+            })?;
+            let cursor_byte = super::windows_cursor_byte(&text, primary_lang, cursor_raw);
+            Some((text, clauses, cursor_byte))
+        });
+        (result, clauses)
     }
 }
 
 /// Answers `IMR_RECONVERTSTRING` (the exact active selection, to convert again) or
 /// `IMR_DOCUMENTFEED` (the paragraph around the caret with any active composing preedit spliced
-/// over the selection, so conversion reads live context): the byte size when `rs` is null, else
+/// over the selection and optional target clause offsets): the byte size when `rs` is null, else
 /// the struct and UTF-16 string written there.
 unsafe fn reconvert_string(
     text: &ImeText,
     feed: bool,
     composing: Option<&str>,
+    target_clause: Option<Range<usize>>,
     rs: *mut RECONVERTSTRING,
 ) -> LRESULT {
-    let (units, start_u16, len_u16) = if feed {
-        super::document_feed_spliced(text, composing)
+    let (units, (comp_start_u16, comp_len_u16), (target_start_u16, target_len_u16)) = if feed {
+        super::document_feed_spliced(text, composing, target_clause)
     } else {
-        let (start_u16, len_u16) = super::reconvert_utf16_range(text, false);
-        (text.text.encode_utf16().collect(), start_u16, len_u16)
+        let range = super::reconvert_utf16_range(text, false);
+        (text.text.encode_utf16().collect(), range, range)
     };
     let head = std::mem::size_of::<RECONVERTSTRING>();
     let size = head + (units.len() + 1) * 2;
     if rs.is_null() {
         return size as LRESULT;
     }
-    let offset_bytes = start_u16.saturating_mul(2);
+    let comp_offset_bytes = comp_start_u16.saturating_mul(2);
+    let target_offset_bytes = target_start_u16.saturating_mul(2);
     // SAFETY: the input method's buffer holds `size` bytes: the struct, then the string.
     unsafe {
         if ((&raw const (*rs).dwSize).read() as usize) < size {
@@ -517,10 +587,10 @@ unsafe fn reconvert_string(
             dwVersion: 0,
             dwStrLen: units.len() as u32,
             dwStrOffset: head as u32,
-            dwCompStrLen: len_u16,
-            dwCompStrOffset: offset_bytes,
-            dwTargetStrLen: len_u16,
-            dwTargetStrOffset: offset_bytes,
+            dwCompStrLen: comp_len_u16,
+            dwCompStrOffset: comp_offset_bytes,
+            dwTargetStrLen: target_len_u16,
+            dwTargetStrOffset: target_offset_bytes,
         });
         let out = rs.cast::<u8>().add(head).cast::<u16>();
         std::ptr::copy_nonoverlapping(units.as_ptr(), out, units.len());

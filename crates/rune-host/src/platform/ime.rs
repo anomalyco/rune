@@ -315,11 +315,6 @@ impl MacosImeSlot {
 #[doc(hidden)] pub const WINDOWS_GCS_COMPCLAUSE: u32 = 0x0020;
 #[cfg_attr(not(any(target_os = "windows", test, feature = "test-hooks")), allow(dead_code))]
 #[doc(hidden)] pub const WINDOWS_GCS_CURSORPOS: u32 = 0x0080;
-/// Win32 `CS_INSERTCHAR` (`imm.h`) and `CS_NOMOVECARET` flags masked out of `GCS_CURSORPOS`.
-#[cfg_attr(not(any(target_os = "windows", test, feature = "test-hooks")), allow(dead_code))]
-#[doc(hidden)] pub const WINDOWS_CS_INSERTCHAR: u32 = 0x2000;
-#[cfg_attr(not(any(target_os = "windows", test, feature = "test-hooks")), allow(dead_code))]
-#[doc(hidden)] pub const WINDOWS_CS_NOMOVECARET: u32 = 0x4000;
 /// Win32 primary language ID `LANG_KOREAN` (`0x12`).
 #[cfg_attr(not(any(target_os = "windows", test, feature = "test-hooks")), allow(dead_code))]
 #[doc(hidden)] pub const WINDOWS_LANG_KOREAN: u16 = 0x12;
@@ -565,38 +560,69 @@ impl MacosImeSlot {
     (a, b - a)
 }
 
-/// Builds the UTF-16 `IMR_DOCUMENTFEED` buffer and `(comp_start_u16, comp_len_u16)` for `base`,
-/// splicing any non-empty active `composing` preedit over `base.selection`.
+#[cfg_attr(not(any(target_os = "windows", test, feature = "test-hooks")), allow(dead_code))]
+fn clamped_selection(text: &str, selection: &std::ops::Range<usize>) -> (usize, usize) {
+    let a = crate::platform::text_offsets::clamp_char_boundary(text, selection.start);
+    let b = crate::platform::text_offsets::clamp_char_boundary(text, selection.end);
+    (a.min(b), a.max(b))
+}
+
+/// Decodes an even-length little-endian UTF-16 byte slice into a `String`.
+#[cfg_attr(not(any(target_os = "windows", test, feature = "test-hooks")), allow(dead_code))]
+#[doc(hidden)] pub fn decode_windows_utf16le(bytes: &[u8]) -> Option<String> {
+    let (chunks, rem) = bytes.as_chunks::<2>();
+    if !rem.is_empty() {
+        return None;
+    }
+    let units: Vec<u16> = chunks.iter().map(|b| u16::from_le_bytes(*b)).collect();
+    String::from_utf16(&units).ok()
+}
+
+/// Builds the UTF-16 `IMR_DOCUMENTFEED` buffer plus `(comp_u16, target_u16)` `(start, len)`
+/// ranges for `base`, splicing any non-empty `composing` preedit over `base.selection`.
+/// When `target_clause` lies within `0..=comp.len()`, `target_u16` encodes that clause relative
+/// to the spliced UTF-16 string; otherwise it falls back to `comp_u16`.
 #[cfg_attr(not(any(target_os = "windows", test, feature = "test-hooks")), allow(dead_code))]
 #[doc(hidden)] pub fn document_feed_spliced(
     base: &crate::edit::ImeText,
     composing: Option<&str>,
-) -> (Vec<u16>, u32, u32) {
+    target_clause: Option<std::ops::Range<usize>>,
+) -> (Vec<u16>, (u32, u32), (u32, u32)) {
     match composing {
         Some(comp) if !comp.is_empty() => {
-            let raw_start =
-                crate::platform::text_offsets::clamp_char_boundary(&base.text, base.selection.start);
-            let raw_end =
-                crate::platform::text_offsets::clamp_char_boundary(&base.text, base.selection.end);
-            let (start, end) = (raw_start.min(raw_end), raw_start.max(raw_end));
+            let (start, end) = clamped_selection(&base.text, &base.selection);
             let mut units: Vec<u16> = base.text[..start].encode_utf16().collect();
             let start_u16 = units.len() as u32;
             units.extend(comp.encode_utf16());
             let comp_len_u16 = (units.len() as u32).saturating_sub(start_u16);
             units.extend(base.text[end..].encode_utf16());
-            (units, start_u16, comp_len_u16)
+            let target = match target_clause {
+                Some(r) if r.start <= r.end && r.end <= comp.len() => {
+                    let ta = utf8_to_utf16_offset(comp, r.start) as u32;
+                    let tb = (utf8_to_utf16_offset(comp, r.end) as u32).max(ta);
+                    (start_u16 + ta, tb - ta)
+                }
+                _ => (start_u16, comp_len_u16),
+            };
+            (units, (start_u16, comp_len_u16), target)
         }
         _ => {
             let (start_u16, _) = reconvert_utf16_range(base, true);
-            (base.text.encode_utf16().collect(), start_u16, 0)
+            (base.text.encode_utf16().collect(), (start_u16, 0), (start_u16, 0))
         }
     }
 }
 
-/// Decodes a raw `ImmGetCompositionStringW(himc, GCS_CURSORPOS, ...)` return value into a UTF-8
-/// byte offset within `text` for non-Korean keyboard layouts, masking out `CS_INSERTCHAR` and
-/// `CS_NOMOVECARET` and flooring mid-surrogate offsets. Returns `None` for `LANG_KOREAN` or
-/// negative `IMM_ERROR_*` values.
+/// Whether `WM_IME_COMPOSITION` should query `GCS_CURSORPOS`: true for every non-Korean preedit
+/// update (including attribute-only and clause-only target navigation), false for `LANG_KOREAN`.
+#[cfg_attr(not(any(target_os = "windows", test, feature = "test-hooks")), allow(dead_code))]
+#[doc(hidden)] pub const fn windows_should_query_cursor(primary_lang_id: u16, lparam: isize) -> bool {
+    primary_lang_id != WINDOWS_LANG_KOREAN && windows_composition_has_preedit_update(lparam)
+}
+
+/// Decodes a raw `ImmGetCompositionStringW(himc, GCS_CURSORPOS, ...)` UTF-16 offset into a UTF-8
+/// byte offset within `text` for non-Korean layouts, flooring mid-surrogate offsets and clamping
+/// out-of-bounds values to `text.len()`. Returns `None` for `LANG_KOREAN` or negative errors.
 #[cfg_attr(not(any(target_os = "windows", test, feature = "test-hooks")), allow(dead_code))]
 #[doc(hidden)] pub fn windows_cursor_byte(
     text: &str,
@@ -606,9 +632,7 @@ impl MacosImeSlot {
     if primary_lang_id == WINDOWS_LANG_KOREAN || cursor_raw < 0 {
         return None;
     }
-    let cursor_u16 =
-        ((cursor_raw as u32) & !(WINDOWS_CS_INSERTCHAR | WINDOWS_CS_NOMOVECARET)) as usize;
-    Some(utf16_to_utf8_floor(text, cursor_u16))
+    Some(utf16_to_utf8_floor(text, cursor_raw as usize))
 }
 
 /// Overrides winit's preedit cursor with Windows' decoded `GCS_CURSORPOS` caret when platform
@@ -688,6 +712,41 @@ impl MacosImeSlot {
     *text = None;
     *composing = None;
     true
+}
+
+/// Advances a retained Windows `ImeText` across a non-empty `GCS_RESULTSTR` commit by replacing
+/// `base.selection` with `result` and collapsing `base.selection` to the end of `result`.
+#[cfg_attr(not(any(target_os = "windows", test, feature = "test-hooks")), allow(dead_code))]
+#[doc(hidden)] pub fn apply_windows_commit(text: &mut Option<crate::edit::ImeText>, result: &str) {
+    if result.is_empty() {
+        return;
+    }
+    let Some(base) = text.as_mut() else {
+        return;
+    };
+    let (start, end) = clamped_selection(&base.text, &base.selection);
+    base.text.replace_range(start..end, result);
+    let caret = start + result.len();
+    base.selection = caret..caret;
+}
+
+/// Clears active Windows composition state. When `keep_commit_select` is true and
+/// `select_for_commit` was armed by a queued non-empty `GCS_RESULTSTR`, `select` is preserved
+/// until `take_select` delivers it alongside `Commit`.
+#[cfg_attr(not(any(target_os = "windows", test, feature = "test-hooks")), allow(dead_code))]
+#[doc(hidden)] pub fn clear_windows_composition(
+    composing: &mut Option<String>,
+    clauses: &mut Option<(String, Vec<crate::edit::Clause>, Option<usize>)>,
+    select: &mut Option<std::ops::Range<usize>>,
+    select_for_commit: &mut bool,
+    keep_commit_select: bool,
+) {
+    *composing = None;
+    *clauses = None;
+    if !(keep_commit_select && *select_for_commit) {
+        *select = None;
+        *select_for_commit = false;
+    }
 }
 
 /// Whether the system has a right-to-left keyboard layout installed (Windows only, matching
