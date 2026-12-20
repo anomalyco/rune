@@ -222,6 +222,9 @@ fn case_f_nested_window_threshold_control_and_past_rebase_threshold() {
         let lead_total = state.lead_total();
         let mut rt = make_case_f_runtime(state, 1.0);
         assert_eq!(rt.scroll_pinned("vp"), Some(true), "{label}: must start bottom-pinned");
+        rt.update(|_, tx| tx.scroll_to_bottom_instant("vp"));
+        settle(&mut rt, dt, 24);
+        assert_eq!(rt.scroll_pinned("vp"), Some(true), "{label}: must stay bottom-pinned");
         assert_eq!(
             rt.scroll_max_f64("vp"),
             Some((0.0, lead_total + CASE_F_BANDS as f64 * f64::from(CASE_F_BAND_H))),

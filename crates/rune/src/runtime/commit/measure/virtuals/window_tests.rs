@@ -349,7 +349,7 @@ fn frame0_prefix_bootstrap_skips_heterogeneous_heights_and_hydrates_lazy_lists_a
     const ESTIMATE: f32 = 40.0;
 
     // 1. Heterogeneous `virtual_row_heights` (including a shorter final row) must bypass prefix
-    //    bootstrap so Frame-0 extent and scroll max are exact.
+    //    bootstrap (keeping lazy extent reconciliation until `ExactNeed::All` settles it).
     fn view_known(_: &(), _: &mut Cx<()>) -> El {
         let list = col()
             .key("rows")
@@ -401,7 +401,10 @@ fn frame0_prefix_bootstrap_skips_heterogeneous_heights_and_hydrates_lazy_lists_a
         COUNT,
         "heterogeneous virtual_row_heights must bypass prefix"
     );
-    assert!((v_known.extent() - expected_known).abs() < 1e-3);
+    assert!(v_known.has_stale_extents());
+    rt_known.update(|_, tx| tx.scroll_to_y("vp", 0.0));
+    rt_known.frame(1.0 / 60.0);
+    assert!((rt_known.core().commit.virtuals["vp/rows"].extent() - expected_known).abs() < 1e-3);
 
     // 2. Heterogeneous `virtual_row_estimates` must also bypass prefix bootstrap.
     fn view_est(_: &(), _: &mut Cx<()>) -> El {
@@ -439,7 +442,10 @@ fn frame0_prefix_bootstrap_skips_heterogeneous_heights_and_hydrates_lazy_lists_a
         COUNT,
         "heterogeneous virtual_row_estimates must bypass prefix"
     );
-    assert!((v_est.extent() - expected_est).abs() < 1e-3);
+    assert!(v_est.has_stale_extents());
+    rt_est.update(|_, tx| tx.scroll_to_y("vp", 0.0));
+    rt_est.frame(1.0 / 60.0);
+    assert!((rt_est.core().commit.virtuals["vp/rows"].extent() - expected_est).abs() < 1e-3);
 
     // 3. `VirtualFill::Lazy` uniform list bootstraps Frame-0 prefix, reports true logical count
     //    for a11y on Frame 0, wakes Frame 1 to hydrate all keys, and then settles idle without

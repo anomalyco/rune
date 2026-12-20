@@ -205,6 +205,9 @@ fn runtime_wide_f64_origin_rebasing_distinguishes_one_pt_rows_and_wheel_steps_pa
 
     let mut rt = Runtime::new(S { clicked: Vec::new() }, view, (240.0, 120.0), Env::new(true, 1.0));
     settle(&mut rt);
+    // Settle lazy initial reconciliation via `ExactNeed::All` before asserting exact scroll max.
+    rt.update(|_, tx| tx.scroll_to_y("scroll", 0.0));
+    settle(&mut rt);
 
     // Authoritative max_y preserves exact f64 precision far beyond 2^24 pt.
     let expected_total = BASE_Y + (ONE_PT_ROWS as f64) * 1.0 + (TAIL_ROWS as f64) * 32.0;

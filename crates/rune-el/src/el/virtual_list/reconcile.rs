@@ -311,9 +311,10 @@ impl VirtualList {
     }
 
     /// Synchronizes `El::virtual_row_heights` and `El::virtual_row_estimates` with viewport-first
-    /// lazy invalidation on large non-grid LTR lists, falling back cleanly to eager full sync for
-    /// tiny/small lists (`<= LAZY_RECONCILE_THRESHOLD`), grids, RTL, `scroll_resize_proportion`,
-    /// `force_all`, and initial loads. Returns `(known_changed, estimates_changed)`.
+    /// lazy invalidation on large non-grid LTR lists (including initial loads with no prior
+    /// extents), falling back cleanly to eager full sync for tiny/small lists
+    /// (`<= LAZY_RECONCILE_THRESHOLD`), grids, RTL, `scroll_resize_proportion`, `force_all`, and
+    /// general key replacements with prior extents. Returns `(known_changed, estimates_changed)`.
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn sync_extents_checked(
         &mut self,
@@ -422,13 +423,13 @@ impl VirtualList {
                         .would_suffix(len - by, estimates_key, 0)
                 })
         });
-        let use_lazy = (ctx.same_keys
+        let use_lazy = (!has_prior
+            || ctx.same_keys
             || (ctx.appended_from.is_some() && pending_prefix_matches)
             || (prepended.is_some() && !prepend_clean_match))
             && !ctx.force_eager
             && grid_cols == 0
-            && rows > LAZY_RECONCILE_THRESHOLD
-            && has_prior;
+            && rows > LAZY_RECONCILE_THRESHOLD;
 
         if !use_lazy {
             let eager_prepended = if self.heights_cache.is_pending() || self.extents.has_stale() {

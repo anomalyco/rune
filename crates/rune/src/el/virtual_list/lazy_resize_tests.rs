@@ -133,7 +133,7 @@ fn fifty_thousand_row_continuous_mixed_width_resize_is_viewport_bounded_with_zer
     let unit = ();
     let state = StatesRef::one(&unit);
 
-    // Initial load at 800pt (eager populate, Clean).
+    // Initial load at 800pt (forced eager populate to exercise Clean -> Pending resize).
     let mut v = build_large_list(N, VIEWPORT_H, (0.5, 0.25));
     let sticky: Rc<[(usize, u8)]> = Rc::from((0..N).step_by(500).map(|i| (i, 0)).collect::<Vec<_>>());
     v.set_sticky_headers(Some(sticky));
@@ -151,7 +151,7 @@ fn fifty_thousand_row_continuous_mixed_width_resize_is_viewport_bounded_with_zer
             appended_from: None,
             prepended: 0,
             allow_unchanged_skip: false,
-            force_eager: false,
+            force_eager: true,
             allow_offscreen_step: false,
             exact_need: ExactNeed::None,
         },
@@ -159,7 +159,7 @@ fn fifty_thousand_row_continuous_mixed_width_resize_is_viewport_bounded_with_zer
     assert_eq!(
         calls.get(),
         N,
-        "initial load populates all 50,000 rows once"
+        "forced eager initial load populates all 50,000 rows once"
     );
     assert!(!v.has_stale_extents());
 
@@ -316,7 +316,7 @@ fn stationary_width_fling_zero_spurious_invalidation_and_bounded_pending_work() 
             appended_from: None,
             prepended: 0,
             allow_unchanged_skip: false,
-            force_eager: false,
+            force_eager: true,
             allow_offscreen_step: false,
             exact_need: ExactNeed::None,
         },
@@ -613,7 +613,12 @@ fn exact_scroll_into_view_and_prefix_resolution_match_eager_oracle() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    assert_eq!(calls.get(), N);
+    let initial_visits = calls.get();
+    assert!(
+        initial_visits > 0 && initial_visits < 200,
+        "initial mount visited {initial_visits} rows on {N}-row list"
+    );
+    assert!(rt.commit.virtuals()["root/scroll/rows"].has_stale_extents());
 
     // Resize 800 -> 460: must visit O(viewport + overscan), NOT 5,000, and produce zero idle wakes!
     calls.set(0);

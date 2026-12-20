@@ -173,6 +173,8 @@ fn append_only_prepend_hits_splice_syncs_only_prefix_and_matches_fresh_runtime()
     fresh_state.prepend_batch("p", PREPEND);
     let mut rt_fresh = Runtime::new(fresh_state, list_view, (360.0, 400.0), Env::new(true, 1.0));
     settle(&mut rt_fresh);
+    rt_fresh.update(|_, tx| tx.scroll_to_y("scroll", 0.0));
+    settle(&mut rt_fresh);
 
     let v_app = &rt_append.commit.virtuals()["scroll/rows"];
     let v_plain = &rt_plain.commit.virtuals()["scroll/rows"];
@@ -255,6 +257,8 @@ fn append_only_prepend_with_bumped_height_version_stays_lazy_and_matches_fresh_r
     fresh_state.prepend_batch("p", PREPEND);
     fresh_state.heights_version += 1;
     let mut rt_fresh = Runtime::new(fresh_state, list_view, (360.0, 400.0), Env::new(true, 1.0));
+    settle(&mut rt_fresh);
+    rt_fresh.update(|_, tx| tx.scroll_to_y("scroll", 0.0));
     settle(&mut rt_fresh);
 
     let total = INITIAL + PREPEND;
@@ -366,7 +370,7 @@ fn pure_prepend_while_pending_preserves_lazy_generation_and_shifts_range() {
             appended_from: None,
             prepended: 0,
             allow_unchanged_skip: false,
-            force_eager: false,
+            force_eager: true,
             allow_offscreen_step: false,
             exact_need: ExactNeed::None,
         },

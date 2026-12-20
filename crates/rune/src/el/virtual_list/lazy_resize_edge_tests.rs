@@ -15,6 +15,7 @@ use std::rc::Rc;
 
 use rune_a11y::{Action as Ak, ActionData, Point};
 
+use super::reconcile::{LAZY_RECONCILE_THRESHOLD, OFFSCREEN_RECONCILE_BUDGET, StaleApprox};
 use super::*;
 use crate::el::virtual_rows::RowHeights;
 use crate::states::StatesRef;
@@ -731,7 +732,7 @@ fn rtl_ancestor_dynamic_flip_nested_heights_hold_whole_rows_and_true_u32_max_wra
             appended_from: None,
             prepended: 0,
             allow_unchanged_skip: false,
-            force_eager: false,
+            force_eager: true,
             allow_offscreen_step: false,
             exact_need: ExactNeed::None,
         },
@@ -783,7 +784,7 @@ fn rtl_ancestor_dynamic_flip_nested_heights_hold_whole_rows_and_true_u32_max_wra
             appended_from: None,
             prepended: 0,
             allow_unchanged_skip: false,
-            force_eager: false,
+            force_eager: true,
             allow_offscreen_step: false,
             exact_need: ExactNeed::None,
         },
@@ -843,4 +844,120 @@ fn rtl_ancestor_dynamic_flip_nested_heights_hold_whole_rows_and_true_u32_max_wra
     wrap.set_extent(505, 60.0);
     assert!(!wrap.is_row_stale(505));
     wrap.assert_invariants();
+}
+
+#[test]
+fn initial_mount_reconciles_lazily_and_converges_for_unpinned_pinned_and_prefix_need() {
+    const N: usize = 1_000;
+    const _: () = assert!(N > LAZY_RECONCILE_THRESHOLD);
+    let unit = ();
+    let state = StatesRef::one(&unit);
+    let known_calls = Rc::new(Cell::new(0usize));
+    let est_calls = Rc::new(Cell::new(0usize));
+    let (kc, ec) = (Rc::clone(&known_calls), Rc::clone(&est_calls));
+    let heights = RowHeights::new(move |_: &(), i| {
+        kc.set(kc.get() + 1);
+        (i % 3 != 0).then(|| mixed_h(800.0, i))
+    });
+    let estimates = RowHeights::new(move |_: &(), i| {
+        ec.set(ec.get() + 1);
+        Some(30.0 + (i % 5) as f32 * 10.0)
+    });
+    let key = make_key(800.0, Some(1), false);
+    let sync = |list: &mut VirtualList, offset, pinned, same_keys, force_eager, exact_need| {
+        let _ = list.sync_extents_checked(
+            Some(&heights),
+            key,
+            Some(&estimates),
+            key,
+            state,
+            SyncContext {
+                offset,
+                pinned,
+                anchor_key: None,
+                same_keys,
+                appended_from: None,
+                prepended: 0,
+                allow_unchanged_skip: same_keys,
+                force_eager,
+                allow_offscreen_step: true,
+                exact_need,
+            },
+        );
+    };
+
+    // Eager oracle with `force_eager: true` populates all N rows immediately.
+    let mut oracle = build_list(N, 400.0);
+    sync(&mut oracle, 0.0, false, false, true, ExactNeed::None);
+    assert_eq!((known_calls.get(), est_calls.get()), (N, N));
+    assert!(!oracle.has_stale_extents());
+
+    // 1. Unpinned initial mount queries only the leading priority window, keeps offscreen rows at
+    //    default `estimate` (48pt), and drains incrementally to bit-exact parity.
+    let mut v = build_list(N, 400.0);
+    assert_eq!(v.extent_index().generation(), 0);
+    assert!(!v.has_stale_extents());
+    known_calls.set(0);
+    est_calls.set(0);
+    sync(&mut v, 0.0, false, false, false, ExactNeed::None);
+    assert_eq!(v.extent_index().generation(), 1);
+    assert!(known_calls.get() > 0 && known_calls.get() < 100, "known={}", known_calls.get());
+    assert_eq!(est_calls.get(), known_calls.get());
+    assert_eq!(v.last_reconcile_stats().offscreen_visited, 0);
+    assert!(v.has_stale_extents() && v.heights_cache.is_pending());
+    assert_eq!(v.stale_approx(), Some(StaleApprox::PriorExtent));
+    assert!(!v.extent_index().is_row_stale(0) && v.extent_index().is_row_stale(N - 1));
+    assert_eq!(v.height("r999"), 48.0);
+    for _ in 0..64 {
+        if !v.has_stale_extents() {
+            break;
+        }
+        known_calls.set(0);
+        est_calls.set(0);
+        sync(&mut v, 0.0, false, true, false, ExactNeed::None);
+        assert_eq!(v.extent_index().generation(), 1);
+        assert!(v.last_reconcile_stats().offscreen_visited <= OFFSCREEN_RECONCILE_BUDGET);
+        assert!(known_calls.get() <= OFFSCREEN_RECONCILE_BUDGET);
+        assert!(est_calls.get() <= OFFSCREEN_RECONCILE_BUDGET);
+    }
+    assert!(!v.has_stale_extents() && !v.heights_cache.is_pending());
+    assert_eq!(v.extent(), oracle.extent());
+    v.extent_index().assert_invariants();
+    known_calls.set(0);
+    est_calls.set(0);
+    sync(&mut v, 0.0, false, true, false, ExactNeed::None);
+    assert_eq!((known_calls.get(), est_calls.get()), (0, 0));
+
+    // 2. Bottom-pinned initial mount reconciles the trailing window and drains to exact parity.
+    let mut vp = build_list(N, 400.0);
+    known_calls.set(0);
+    est_calls.set(0);
+    let max_off = vp.max_offset();
+    sync(&mut vp, max_off, true, false, false, ExactNeed::None);
+    assert!(known_calls.get() > 0 && known_calls.get() < 100, "pinned={}", known_calls.get());
+    assert_eq!(est_calls.get(), known_calls.get());
+    assert!(vp.has_stale_extents() && vp.heights_cache.is_pending());
+    assert!(!vp.extent_index().is_row_stale(N - 1) && vp.extent_index().is_row_stale(0));
+    for _ in 0..64 {
+        if !vp.has_stale_extents() {
+            break;
+        }
+        let max_off = vp.max_offset();
+        sync(&mut vp, max_off, true, true, false, ExactNeed::None);
+        assert!(vp.last_reconcile_stats().offscreen_visited <= OFFSCREEN_RECONCILE_BUDGET);
+    }
+    assert!(!vp.has_stale_extents() && !vp.heights_cache.is_pending());
+    assert_eq!(vp.extent(), oracle.extent());
+    vp.extent_index().assert_invariants();
+
+    // 3. Initial mount with `ExactNeed::PrefixThrough(target)` resolves 0..=target immediately.
+    let mut vt = build_list(N, 400.0);
+    known_calls.set(0);
+    est_calls.set(0);
+    sync(&mut vt, 0.0, false, false, false, ExactNeed::PrefixThrough(400));
+    assert_eq!((known_calls.get(), est_calls.get()), (401, 401));
+    assert!(vt.is_prefix_exact(401));
+    assert!(vt.has_stale_extents() && vt.extent_index().is_row_stale(401));
+    assert_eq!(vt.prefix(400), oracle.prefix(400));
+    vt.extent_index().assert_invariants();
 }

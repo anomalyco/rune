@@ -380,6 +380,15 @@ fn from_count_10_000_auto_and_virtual_row_heights_version_skip_offscreen_and_res
     );
     settle(&mut rt);
     assert!(row_builds.get() < 200, "virtual_row_heights must not build offscreen rows (got {})", row_builds.get());
+    assert!(
+        height_calls.get() < 1_000,
+        "initial mount must reconcile lazily instead of scanning all 10_000 rows (got {})",
+        height_calls.get(),
+    );
+    // Pass an explicit vertical scroll offset (0.0) so lazy initial reconciliation settles
+    // every row via `ExactNeed::All` before checking the exact 10,000-row total extent.
+    rt.update(|_, tx| tx.scroll_to_y("viewport", 0.0));
+    settle(&mut rt);
     // 400,000 pt exceeds VIRTUAL_REBASE_THRESHOLD (131,072 pt), so `rows.rect[3]` is rebased to
     // local mounted coordinates; read the authoritative total extent via `scroll_max_f64`.
     let content_h = |rt: &Runtime<LazyApp>| {

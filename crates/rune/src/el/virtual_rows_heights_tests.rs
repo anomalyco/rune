@@ -554,6 +554,9 @@ fn large_20k_virtual_rows_with_known_mixed_heights_mounts_only_window_and_jumps_
     let expected_total = 4_000.0 * 296.0 - GAP;
     let built_initial = BUILT_ROWS.with_borrow(|b| b.len());
     assert!(built_initial < 100, "20k list must mount only visible + overscan budget, built {built_initial}");
+    // Settle lazy initial reconciliation via `ExactNeed::All` before asserting exact 20k scroll max.
+    rt.update(|_, tx| tx.scroll_to_y("scroll", 0.0));
+    rt.frame(1.0 / 60.0);
     assert!(
         (scroll_max(&rt, "scroll") - f64::from(expected_total - VIEWPORT_H)).abs() < 1.0,
         "20k list frame-1 scroll max exact: got {}, expected {}",

@@ -482,6 +482,10 @@ fn append_only_prefix_version_stays_incremental_and_unverified_version_bump_fail
     for _ in 0..8 {
         rt.frame(1.0 / 60.0);
     }
+    // Settle lazy initial reconciliation via `ExactNeed::All` so step 1 tests the clean-list
+    // append-only suffix path without pending offscreen drain chunks.
+    rt.update(|_, tx| tx.scroll_to_bottom_instant("scroll"));
+    rt.frame(1.0 / 60.0);
 
     // 1. Explicit unchanged `virtual_rows_prefix_version` with bumped `virtual_rows_version` and
     //    unchanged `virtual_row_heights_version`: O(appended) keys and O(appended) suffix heights.
