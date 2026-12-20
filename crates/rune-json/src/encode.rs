@@ -4,8 +4,16 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::{self, Write as _};
 
+use crate::lex::find_string_special;
+
 const INLINE_DEPTH_BITS: usize = 128;
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+static DEC_DIGITS_LUT: [u8; 200] = *b"\
+    0001020304050607080910111213141516171819\
+    2021222324252627282930313233343536373839\
+    4041424344454647484950515253545556575859\
+    6061626364656667686970717273747576777879\
+    8081828384858687888990919293949596979899";
 
 /// Output buffer accepted by [`crate::JsonWriter`].
 ///
@@ -130,13 +138,15 @@ pub fn write_escaped_str<S: JsonSink + ?Sized>(out: &mut S, s: &str) {
     out.push_char('"');
     let bytes = s.as_bytes();
     let mut last = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        if b >= 0x20 && b != b'"' && b != b'\\' {
-            continue;
+    while last < bytes.len() {
+        let clean = find_string_special(&bytes[last..]);
+        let end = last + clean;
+        if clean > 0 {
+            out.push_str(&s[last..end]);
         }
-        if last < i {
-            out.push_str(&s[last..i]);
-        }
+        let Some(&b) = bytes.get(end) else {
+            break;
+        };
         match b {
             b'"' => out.push_str("\\\""),
             b'\\' => out.push_str("\\\\"),
@@ -154,33 +164,45 @@ pub fn write_escaped_str<S: JsonSink + ?Sized>(out: &mut S, s: &str) {
                     HEX_LOWER[(ctrl >> 4) as usize],
                     HEX_LOWER[(ctrl & 0x0f) as usize],
                 ];
-                let seq_str = core::str::from_utf8(&seq).expect("ASCII hex escape");
-                out.push_str(seq_str);
+                // Only ASCII hex-escape bytes are written into `seq`.
+                if let Ok(seq_str) = core::str::from_utf8(&seq) {
+                    out.push_str(seq_str);
+                }
             }
         }
-        last = i + 1;
-    }
-    if last < bytes.len() {
-        out.push_str(&s[last..]);
+        last = end + 1;
     }
     out.push_char('"');
 }
 
 #[inline]
 pub(crate) fn write_u64_digits<S: JsonSink + ?Sized>(out: &mut S, mut value: u64) {
-    if value == 0 {
-        out.push_char('0');
+    if value < 10 {
+        out.push_char(char::from(b'0' + value as u8));
         return;
     }
     let mut buf = [0u8; 20];
     let mut idx = buf.len();
-    while value > 0 {
-        idx -= 1;
-        buf[idx] = b'0' + (value % 10) as u8;
-        value /= 10;
+    while value >= 100 {
+        let rem = (value % 100) as usize * 2;
+        value /= 100;
+        idx -= 2;
+        buf[idx] = DEC_DIGITS_LUT[rem];
+        buf[idx + 1] = DEC_DIGITS_LUT[rem + 1];
     }
-    let digits = core::str::from_utf8(&buf[idx..]).expect("ASCII decimal digits");
-    out.push_str(digits);
+    if value >= 10 {
+        let rem = value as usize * 2;
+        idx -= 2;
+        buf[idx] = DEC_DIGITS_LUT[rem];
+        buf[idx + 1] = DEC_DIGITS_LUT[rem + 1];
+    } else {
+        idx -= 1;
+        buf[idx] = b'0' + value as u8;
+    }
+    // Only ASCII decimal digits are written into `buf`.
+    if let Ok(digits) = core::str::from_utf8(&buf[idx..]) {
+        out.push_str(digits);
+    }
 }
 
 struct StackBuf {
@@ -241,5 +263,105 @@ pub(crate) fn write_finite_f64<S: JsonSink + ?Sized>(out: &mut S, value: f64) {
             .any(|&b| b == b'.' || b == b'e' || b == b'E')
     {
         out.push_str(".0");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    use crate::{JsonWriter, parse};
+
+    use super::{DEC_DIGITS_LUT, write_escaped_str, write_u64_digits};
+
+    #[test]
+    fn write_escaped_str_lengths_controls_and_utf8() {
+        for len in 0..=64 {
+            let clean = "a".repeat(len);
+            let mut out = String::new();
+            write_escaped_str(&mut out, &clean);
+            assert_eq!(out, format!("\"{clean}\""));
+
+            let mut out_vec = Vec::new();
+            write_escaped_str(&mut out_vec, &clean);
+            assert_eq!(out_vec, out.as_bytes());
+        }
+
+        for ctrl in 0x00u8..=0x1f {
+            let ch = char::from(ctrl);
+            let input = format!("01234567{ch}89abcdef");
+            let mut out = String::new();
+            write_escaped_str(&mut out, &input);
+            let doc = parse(&out).unwrap();
+            assert_eq!(doc.root().as_str(), Some(input.as_str()));
+            let esc = match ctrl {
+                0x08 => String::from("\\b"),
+                0x0c => String::from("\\f"),
+                b'\n' => String::from("\\n"),
+                b'\r' => String::from("\\r"),
+                b'\t' => String::from("\\t"),
+                _ => format!("\\u{ctrl:04x}"),
+            };
+            assert_eq!(out, format!("\"01234567{esc}89abcdef\""));
+        }
+
+        let mixed = "01234567\"\\/\x7f_caf\u{00e9}_\u{1f680}_\u{2028}_\u{2029}";
+        let mut out = String::new();
+        write_escaped_str(&mut out, mixed);
+        assert_eq!(
+            out,
+            "\"01234567\\\"\\\\/\x7f_caf\u{00e9}_\u{1f680}_\u{2028}_\u{2029}\""
+        );
+        assert_eq!(parse(&out).unwrap().root().as_str(), Some(mixed));
+    }
+
+    #[test]
+    fn write_u64_digits_lut_and_boundaries() {
+        assert_eq!(DEC_DIGITS_LUT.len(), 200);
+        for n in 0usize..100 {
+            assert_eq!(DEC_DIGITS_LUT[n * 2], b'0' + (n / 10) as u8);
+            assert_eq!(DEC_DIGITS_LUT[n * 2 + 1], b'0' + (n % 10) as u8);
+        }
+
+        let mut cases: Vec<u64> = (0..=256).collect();
+        let mut p = 1u64;
+        for _ in 0..=19 {
+            cases.push(p - 1);
+            cases.push(p);
+            if let Some(next) = p.checked_add(1) {
+                cases.push(next);
+            }
+            if let Some(mul) = p.checked_mul(10) {
+                p = mul;
+            }
+        }
+        cases.push(i64::MAX as u64);
+        cases.push(i64::MIN.unsigned_abs());
+        cases.push(u64::MAX - 1);
+        cases.push(u64::MAX);
+
+        for value in cases {
+            let mut out = String::new();
+            write_u64_digits(&mut out, value);
+            assert_eq!(out, format!("{value}"));
+        }
+
+        for signed in [i64::MIN, i64::MIN + 1, -100, -99, -10, -9, -1, 0, 1, i64::MAX] {
+            let mut out = String::new();
+            let mut writer = JsonWriter::compact(&mut out);
+            writer.i64(signed).unwrap();
+            writer.finish().unwrap();
+            assert_eq!(out, format!("{signed}"));
+        }
+
+        for unsigned in [0u64, 1, 9, 10, 99, 100, i64::MAX as u64, u64::MAX] {
+            let mut out = String::new();
+            let mut writer = JsonWriter::compact(&mut out);
+            writer.u64(unsigned).unwrap();
+            writer.finish().unwrap();
+            assert_eq!(out, format!("{unsigned}"));
+        }
     }
 }
