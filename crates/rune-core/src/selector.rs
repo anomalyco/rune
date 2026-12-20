@@ -38,12 +38,12 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::rc::{Rc, Weak};
 
-use crate::tracked::{RecordedDep, bump_epoch, current_epoch, is_recording, record_dep};
+use crate::tracked::{RecordedDep, current_epoch, is_recording, record_dep};
 
 mod inner;
 
 use inner::{
-    ActiveGuard, EvalState, InvalidateTarget, SelectorInner, Source, format_node, panic_cycle,
+    ActiveGuard, EvalState, InvalidateTarget, SelectorInner, SelectorMeta, Source, format_node,
 };
 
 #[inline]
@@ -67,6 +67,14 @@ fn panic_clear_while_evaluating(id: u64, label: Option<&str>) -> ! {
 #[track_caller]
 fn panic_not_computed(method: &str) -> ! {
     panic!("Selector::{method} requires Selector::computed*; use get / get_or_compute on Selector::new()");
+}
+
+/// Non-generic so every ad-hoc `Selector<T>` shares one copy of the message.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn panic_not_adhoc() -> ! {
+    panic!("Selector::get* requires Selector::new(); use read() on Selector::computed*");
 }
 
 /// Weak, type-erased invalidation handle for a [`Selector`].
@@ -162,31 +170,11 @@ impl<T> Clone for Selector<T> {
 
 impl<T> fmt::Debug for Selector<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Some(inner) = self.inner.get() else {
-            return f
-                .debug_struct("Selector")
-                .field("id", &0u64)
-                .field("label", &None::<&str>)
-                .field("revision", &0u64)
-                .field("dirty", &false)
-                .field("state", &"empty")
-                .finish();
+        let (meta, state) = match self.inner.get() {
+            Some(inner) => (Some(&inner.meta), inner.state_label()),
+            None => (None, "empty"),
         };
-        let state = match inner.state.try_borrow() {
-            Ok(slot) => match &*slot {
-                EvalState::Empty => "empty",
-                EvalState::Active => "active",
-                EvalState::Valid(_) => "valid",
-            },
-            Err(_) => "busy",
-        };
-        f.debug_struct("Selector")
-            .field("id", &inner.id)
-            .field("label", &inner.label)
-            .field("revision", &inner.output_rev.get())
-            .field("dirty", &inner.dirty.get())
-            .field("state", &state)
-            .finish()
+        SelectorMeta::fmt_debug(meta, state, f)
     }
 }
 
@@ -261,13 +249,13 @@ impl<T: 'static> Selector<T> {
     /// Unique, strictly monotonic selector identifier.
     #[inline]
     pub fn id(&self) -> u64 {
-        self.ensure_inner().id
+        self.ensure_inner().meta.id
     }
 
     /// Optional diagnostic label supplied to [`computed_named`](Self::computed_named).
     #[inline]
     pub fn label(&self) -> Option<&str> {
-        self.inner.get().and_then(|inner| inner.label.as_deref())
+        self.inner.get().and_then(|inner| inner.meta.label.as_deref())
     }
 
     /// Validated output revision: `0` before the first evaluation, `1` after the first, and
@@ -275,25 +263,25 @@ impl<T: 'static> Selector<T> {
     /// [`clear`](Self::clear) evicts a cached value.
     #[inline]
     pub fn revision(&self) -> u64 {
-        self.inner.get().map_or(0, |inner| inner.output_rev.get())
+        self.inner.get().map_or(0, |inner| inner.meta.output_rev.get())
     }
 
     /// Number of times `compute` has executed for this selector.
     #[inline]
     pub fn evaluations(&self) -> u64 {
-        self.inner.get().map_or(0, |inner| inner.evaluations.get())
+        self.inner.get().map_or(0, |inner| inner.meta.evaluations.get())
     }
 
     /// Number of full dependency-list validation walks executed (excluding O(1) epoch hits).
     #[inline]
     pub fn validations(&self) -> u64 {
-        self.inner.get().map_or(0, |inner| inner.validations.get())
+        self.inner.get().map_or(0, |inner| inner.meta.validations.get())
     }
 
     /// Number of recomputations that matched the previous value and cut off revision propagation.
     #[inline]
     pub fn cutoffs(&self) -> u64 {
-        self.inner.get().map_or(0, |inner| inner.cutoffs.get())
+        self.inner.get().map_or(0, |inner| inner.meta.cutoffs.get())
     }
 
     /// Number of currently tracked upstream dependencies (`Tracked` cells plus nested `Selector`s).
@@ -327,7 +315,7 @@ impl<T: 'static> Selector<T> {
         let inner = self.ensure_inner();
         let weak: Weak<SelectorInner<T>> = Rc::downgrade(inner);
         SelectorInvalidator {
-            id: inner.id,
+            id: inner.meta.id,
             target: weak,
         }
     }
@@ -359,17 +347,12 @@ impl<T: 'static> Selector<T> {
                 EvalState::Active => {
                     *slot = EvalState::Active;
                     drop(slot);
-                    panic_clear_while_evaluating(inner.id, inner.label.as_deref());
+                    panic_clear_while_evaluating(inner.meta.id, inner.meta.label.as_deref());
                 }
             }
         };
-        inner.dirty.set(true);
-        inner.verified_epoch.set((0, 0));
-        bump_epoch();
-        if let Some(entry) = old {
-            inner.advance_output_rev();
-            drop(entry);
-        }
+        inner.meta.finish_clear(old.is_some());
+        drop(old);
     }
 
     /// Returns `true` when this selector has no cached value, was explicitly invalidated, or has
@@ -382,32 +365,11 @@ impl<T: 'static> Selector<T> {
             return true;
         };
         let now = current_epoch();
-        if !inner.dirty.get() && now.0 != 0 && inner.verified_epoch.get() == now {
-            let slot = inner.state.borrow();
-            return match &*slot {
-                EvalState::Valid(_) => false,
-                EvalState::Empty => true,
-                EvalState::Active => {
-                    drop(slot);
-                    panic_cycle(inner.id, inner.label.as_deref());
-                }
-            };
+        if let Some(valid) = inner.check_verified_fast(now) {
+            return !valid;
         }
         let guard = ActiveGuard::enter(inner);
-        let dirty = inner.dirty.get()
-            || match guard.prev.as_ref() {
-                None => true,
-                Some(entry) => {
-                    inner
-                        .validations
-                        .set(inner.validations.get().wrapping_add(1));
-                    let changed = entry.reads.changed();
-                    if !changed {
-                        inner.stamp_verified(now, &entry.reads);
-                    }
-                    changed
-                }
-            };
+        let dirty = inner.meta.check_dirty_with(now, guard.prev.as_ref().map(|e| &e.reads));
         guard.restore();
         dirty
     }
@@ -416,7 +378,7 @@ impl<T: 'static> Selector<T> {
     fn record_output(inner: &Rc<SelectorInner<T>>) {
         if is_recording() {
             let weak: Weak<SelectorInner<T>> = Rc::downgrade(inner);
-            record_dep(RecordedDep::new(inner.id, inner.output_rev.get(), weak));
+            record_dep(RecordedDep::new(inner.meta.id, inner.meta.output_rev.get(), weak));
         }
     }
 
@@ -445,18 +407,33 @@ impl<T: 'static> Selector<T> {
         inner.eval_computed().1
     }
 
+    #[inline]
     fn eval_adhoc(
         &self,
         key: impl Hash,
         compute: impl FnOnce() -> T,
         eq: Option<fn(&T, &T) -> bool>,
     ) -> Rc<T> {
+        let mut compute = Some(compute);
+        self.eval_adhoc_key(
+            hash_key(key),
+            &mut || compute.take().expect("selector compute called once")(),
+            eq,
+        )
+    }
+
+    #[inline(never)]
+    fn eval_adhoc_key(
+        &self,
+        key: u64,
+        compute: &mut dyn FnMut() -> T,
+        eq: Option<fn(&T, &T) -> bool>,
+    ) -> Rc<T> {
         let inner = self.ensure_inner();
-        assert!(
-            matches!(inner.source, Source::AdHoc),
-            "Selector::get* requires Selector::new(); use read() on Selector::computed*"
-        );
-        let (out, _) = inner.eval_with(hash_key(key), compute, eq);
+        if !matches!(inner.source, Source::AdHoc) {
+            panic_not_adhoc();
+        }
+        let (out, _) = inner.eval_with(key, compute, eq);
         Self::record_output(inner);
         out
     }

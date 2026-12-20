@@ -1,29 +1,47 @@
 //! The typed API: set, animate, release and read one property of one node.
 use super::*;
 
+enum ReleaseRaw {
+    Spring { target: [f32; MAX_LANES], spring: Spring },
+    Decay(Decay),
+    DecayClamped { decay: Decay, min: [f32; MAX_LANES], max: [f32; MAX_LANES], spring: Spring },
+}
+
 impl AnimationStore {
     /// Sets a value immediately: direct manipulation, no animation, cancels anything running.
     /// The first `set` or `animate` of a property creates its track.
+    #[inline]
     pub fn set<T: Animatable>(&mut self, node: NodeId, prop: Prop<T>, value: T) -> TrackId {
-        let id = self.set_changed(node, prop, value).0;
+        let v = lanes(&value);
+        self.set_lanes(node, prop.id, prop.class, &v[..T::LANES])
+    }
+
+    #[inline(never)]
+    fn set_lanes(&mut self, node: NodeId, prop: PropId, class: PropClass, v: &[f32]) -> TrackId {
+        let id = self.set_changed_lanes(node, prop, class, v).0;
         self.set_scene_owned(id, false);
         id
     }
 
-    /// [`set`](Self::set), and whether it changed anything: setting a track already at rest on
-    /// `value` leaves it, and what it last presented, as they are.
-    pub(crate) fn set_changed<T: Animatable>(&mut self, node: NodeId, prop: Prop<T>, value: T) -> (TrackId, bool) {
-        let v = lanes(&value);
-        let v = &v[..T::LANES];
+    /// [`set`](Self::set) over encoded lanes, and whether it changed anything: setting a track
+    /// already at rest on `v` leaves it, and what it last presented, as they are.
+    #[inline(never)]
+    pub(crate) fn set_changed_lanes(
+        &mut self,
+        node: NodeId,
+        prop: PropId,
+        class: PropClass,
+        v: &[f32],
+    ) -> (TrackId, bool) {
         if !self.index.is_empty()
-            && let Some(&t) = self.index.get(&(node.0, prop.id.0))
+            && let Some(&t) = self.index.get(&(node.0, prop.0))
         {
-            self.check_lanes(t as usize, T::LANES);
+            self.check_lanes(t as usize, v.len());
             if self.at_rest_on(t as usize, v) {
                 return (self.id_of(t as usize), false);
             }
         }
-        let (t, _) = self.ensure(node, prop.id, prop.class, v);
+        let (t, _) = self.ensure(node, prop, class, v);
         self.set_raw(t, v);
         (self.id_of(t as usize), true)
     }
@@ -74,6 +92,7 @@ impl AnimationStore {
     /// Animates a property to `target`. Retargets from the exact current position and velocity.
     /// The first time a property is seen it is *set* instead: nothing animates on first mount.
     /// An unchanged target is a no-op (the running trajectory is kept).
+    #[inline]
     pub fn animate<T: Animatable>(
         &mut self,
         node: NodeId,
@@ -81,7 +100,14 @@ impl AnimationStore {
         target: T,
         anim: impl Into<Anim>,
     ) -> TrackId {
-        let id = self.animate_changed(node, prop, target, anim.into()).0;
+        let anim = anim.into();
+        let v = lanes(&target);
+        self.animate_lanes(node, prop.id, prop.class, &v[..T::LANES], anim)
+    }
+
+    #[inline(never)]
+    fn animate_lanes(&mut self, node: NodeId, prop: PropId, class: PropClass, v: &[f32], anim: Anim) -> TrackId {
+        let id = self.animate_changed_lanes(node, prop, class, v, anim).0;
         self.set_scene_owned(id, false);
         id
     }
@@ -101,22 +127,27 @@ impl AnimationStore {
         rest: T,
         leave: impl Into<Anim>,
     ) -> TrackId {
-        self.cancel_pending_for(node, prop);
-        self.animate(node, prop, active, enter);
-        self.animate(node, prop, rest, leave)
+        self.cancel_pending_for_raw(node, prop.id, T::LANES);
+        let enter = enter.into();
+        let active = lanes(&active);
+        self.animate_lanes(node, prop.id, prop.class, &active[..T::LANES], enter);
+        let leave = leave.into();
+        let rest = lanes(&rest);
+        self.animate_lanes(node, prop.id, prop.class, &rest[..T::LANES], leave)
     }
 
     /// Flushes due delayed segments on `(node, prop)`, then cancels remaining future pending
     /// segments while preserving running trajectories and scene-owned status.
-    pub(crate) fn cancel_pending_for<T: Animatable>(&mut self, node: NodeId, prop: Prop<T>) {
+    #[inline(never)]
+    pub(crate) fn cancel_pending_for_raw(&mut self, node: NodeId, prop: PropId, n: usize) {
         if self.index.is_empty() {
             return;
         }
-        let Some(&t) = self.index.get(&(node.0, prop.id.0)) else {
+        let Some(&t) = self.index.get(&(node.0, prop.0)) else {
             return;
         };
         let t = t as usize;
-        self.check_lanes(t, T::LANES);
+        self.check_lanes(t, n);
         let now = self.time_of(t);
         if self.t_next_due[t] <= now {
             self.apply_due(t, now);
@@ -132,23 +163,32 @@ impl AnimationStore {
         self.t_meta[t].logical_at = self.t_settle_at[t].max(now);
     }
 
-    /// [`animate`](Self::animate), and whether it changed anything (an unchanged target doesn't).
-    pub(crate) fn animate_changed<T: Animatable>(&mut self, node: NodeId, prop: Prop<T>, target: T, anim: Anim) -> (TrackId, bool) {
+    /// [`animate`](Self::animate) over encoded lanes, and whether it changed anything (an
+    /// unchanged target doesn't).
+    #[inline(never)]
+    pub(crate) fn animate_changed_lanes(
+        &mut self,
+        node: NodeId,
+        prop: PropId,
+        class: PropClass,
+        v: &[f32],
+        anim: Anim,
+    ) -> (TrackId, bool) {
         if self.index.is_empty() {
-            return self.set_changed(node, prop, target);
+            return self.set_changed_lanes(node, prop, class, v);
         }
-        match self.index.get(&(node.0, prop.id.0)).copied() {
-            None => self.set_changed(node, prop, target),
+        match self.index.get(&(node.0, prop.0)).copied() {
+            None => self.set_changed_lanes(node, prop, class, v),
             Some(t) => {
-                self.check_lanes(t as usize, T::LANES);
-                let v = lanes(&target);
-                let changed = self.animate_raw(t as usize, &v[..T::LANES], anim, None);
+                self.check_lanes(t as usize, v.len());
+                let changed = self.animate_raw(t as usize, v, anim, None);
                 (self.id_of(t as usize), changed)
             }
         }
     }
 
     /// Animates with an explicit per-lane starting velocity (gesture handoff).
+    #[inline]
     pub fn animate_with_velocity<T: Animatable>(
         &mut self,
         node: NodeId,
@@ -159,9 +199,22 @@ impl AnimationStore {
     ) -> TrackId {
         let v = lanes(&target);
         let vel = lanes(&velocity);
-        let (t, created) = self.ensure(node, prop.id, prop.class, &v[..T::LANES]);
+        self.animate_with_velocity_lanes(node, prop.id, prop.class, &v[..T::LANES], &vel[..T::LANES], anim.into())
+    }
+
+    #[inline(never)]
+    pub(crate) fn animate_with_velocity_lanes(
+        &mut self,
+        node: NodeId,
+        prop: PropId,
+        class: PropClass,
+        target: &[f32],
+        velocity: &[f32],
+        anim: Anim,
+    ) -> TrackId {
+        let (t, created) = self.ensure(node, prop, class, target);
         let t = t as usize;
-        let changed = self.animate_raw(t, &v[..T::LANES], anim.into(), Some(&vel[..T::LANES]));
+        let changed = self.animate_raw(t, target, anim, Some(velocity));
         if created && !changed {
             self.mark_set_touched(t);
         }
@@ -172,26 +225,44 @@ impl AnimationStore {
 
     /// Hands a released gesture to physics, from its current value and the given velocity.
     pub fn release<T: Animatable>(&mut self, node: NodeId, prop: Prop<T>, velocity: T, how: Release<T>) -> TrackId {
-        let t = *self.index.get(&(node.0, prop.id.0)).expect("release: set the value before releasing it") as usize;
-        let n = T::LANES;
+        let t = self.prepare_release(node, prop.id, T::LANES);
+        let vel = lanes(&velocity);
+        let cur = lanes(&self.sample(node, prop).expect("release: set the value before releasing it"));
+        let raw = match how {
+            Release::Spring { target, spring } => ReleaseRaw::Spring { target: lanes(&target), spring },
+            Release::Decay(d) => ReleaseRaw::Decay(d),
+            Release::DecayClamped { decay, min, max, spring } => {
+                ReleaseRaw::DecayClamped { decay, min: lanes(&min), max: lanes(&max), spring }
+            }
+        };
+        self.finish_release(t, &cur[..T::LANES], &vel[..T::LANES], raw)
+    }
+
+    #[inline(never)]
+    fn prepare_release(&mut self, node: NodeId, prop: PropId, n: usize) -> usize {
+        let t = *self.index.get(&(node.0, prop.0)).expect("release: set the value before releasing it") as usize;
         self.check_lanes(t, n);
         let now = self.time_of(t);
         if self.t_next_due[t] <= now {
             self.apply_due(t, now);
         }
-        let vel = lanes(&velocity);
-        let cur = lanes(&self.sample(node, prop).expect("release: set the value before releasing it"));
+        t
+    }
+
+    #[inline(never)]
+    fn finish_release(&mut self, t: usize, cur: &[f32], vel: &[f32], how: ReleaseRaw) -> TrackId {
+        let n = vel.len();
         match how {
-            Release::Spring { target, spring } => {
-                let tg = lanes(&target);
-                self.animate_raw(t, &tg[..n], Anim::new(Curve::Spring(spring)), Some(&vel[..n]));
+            ReleaseRaw::Spring { target, spring } => {
+                self.animate_raw(t, &target[..n], Anim::new(Curve::Spring(spring)), Some(vel));
             }
-            Release::Decay(d) => {
+            ReleaseRaw::Decay(d) => {
                 // The decay's target is computed per lane from (x, v); pass the current values.
-                self.animate_raw(t, &cur[..n], Anim::new(Curve::Decay(d)), Some(&vel[..n]));
+                self.animate_raw(t, cur, Anim::new(Curve::Decay(d)), Some(vel));
             }
-            Release::DecayClamped { decay, min, max, spring } => {
-                let (lo, hi) = (lanes(&min), lanes(&max));
+            ReleaseRaw::DecayClamped { decay, min, max, spring } => {
+                let (lo, hi) = (min, max);
+                let now = self.time_of(t);
                 let k = decay.k();
                 let l0 = self.t_lane0[t] as usize;
                 let eps = self.t_meta[t].class.eps(self.pixel_scale);
@@ -254,28 +325,38 @@ impl AnimationStore {
         id
     }
 
+    #[inline]
+    fn get_lanes(&self, node: NodeId, prop: PropId, n: usize) -> Option<&[f32]> {
+        if !self.has_prop_bucket(prop) {
+            return None;
+        }
+        let t = *self.index.get(&(node.0, prop.0))? as usize;
+        self.check_lanes(t, n);
+        let l0 = self.t_lane0[t] as usize;
+        Some(&self.l_value[l0..l0 + n])
+    }
+
     /// The value presented at the last `tick` (what's on screen).
     #[inline]
     pub fn get<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {
-        if !self.has_prop_bucket(prop.id) {
+        self.get_lanes(node, prop.id, T::LANES).map(T::read_lanes)
+    }
+
+    #[inline]
+    fn velocity_lanes(&self, node: NodeId, prop: PropId, n: usize) -> Option<&[f32]> {
+        if !self.has_prop_bucket(prop) {
             return None;
         }
-        let t = *self.index.get(&(node.0, prop.id.0))? as usize;
-        self.check_lanes(t, T::LANES);
+        let t = *self.index.get(&(node.0, prop.0))? as usize;
+        self.check_lanes(t, n);
         let l0 = self.t_lane0[t] as usize;
-        Some(T::read_lanes(&self.l_value[l0..l0 + T::LANES]))
+        Some(&self.l_vel[l0..l0 + n])
     }
 
     /// The velocity at the last `tick`, in units per second.
     #[inline]
     pub fn velocity<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {
-        if !self.has_prop_bucket(prop.id) {
-            return None;
-        }
-        let t = *self.index.get(&(node.0, prop.id.0))? as usize;
-        self.check_lanes(t, T::LANES);
-        let l0 = self.t_lane0[t] as usize;
-        Some(T::read_lanes(&self.l_vel[l0..l0 + T::LANES]))
+        self.velocity_lanes(node, prop.id, T::LANES).map(T::read_lanes)
     }
 
     /// Samples `prop` on `node` at future store time `store_now` (on the track's own clock)
@@ -283,20 +364,36 @@ impl AnimationStore {
     /// delayed segment, due for a delayed segment at or before `next_now`, or settling at or
     /// before `next_now`. Matches `tick`'s exact lane-summation order bit-for-bit.
     pub fn sample_if_moving_at<T: Animatable>(&self, node: NodeId, prop: Prop<T>, store_now: f64) -> Option<T> {
+        let mut out = [0.0; MAX_LANES];
+        self.sample_lanes_if_moving_at(node, prop.id, T::LANES, store_now, &mut out)
+            .then(|| T::read_lanes(&out[..T::LANES]))
+    }
+
+    #[inline(never)]
+    fn sample_lanes_if_moving_at(
+        &self,
+        node: NodeId,
+        prop: PropId,
+        n: usize,
+        store_now: f64,
+        out: &mut [f32; MAX_LANES],
+    ) -> bool {
         if self.active.is_empty() {
-            return None;
+            return false;
         }
-        let t = *self.index.get(&(node.0, prop.id.0))? as usize;
-        self.check_lanes(t, T::LANES);
-        if self.t_slot[t] == NONE || self.frozen(t) { return None; }
+        let Some(&t) = self.index.get(&(node.0, prop.0)) else {
+            return false;
+        };
+        let t = t as usize;
+        self.check_lanes(t, n);
+        if self.t_slot[t] == NONE || self.frozen(t) { return false; }
         let c = self.t_clock[t];
         let next_now = if c == 0 { store_now } else { self.time_of(t) + (store_now - self.now) * f64::from(self.clock_scale(c)) };
         if !next_now.is_finite() || self.t_next_due[t] <= next_now || next_now >= self.t_settle_at[t] {
-            return None;
+            return false;
         }
-        let mut out = [0.0; MAX_LANES];
         let l0 = self.t_lane0[t] as usize;
-        for (i, slot) in out.iter_mut().enumerate().take(T::LANES) {
+        for (i, slot) in out.iter_mut().enumerate().take(n) {
             let l = l0 + i;
             let mut val = self.l_target[l] + self.l_layer[l].sample(next_now).0;
             let mut m = self.l_more[l];
@@ -311,7 +408,7 @@ impl AnimationStore {
             }
             *slot = val;
         }
-        Some(T::read_lanes(&out[..T::LANES]))
+        true
     }
 
     /// True when `set` touched at least one track that the next `tick` has not yet drained.
@@ -342,64 +439,85 @@ impl AnimationStore {
         self.events.push(MotionEvent::Completed { token, node, prop, finished: true });
     }
 
-    /// The exact value at the current `now()` (may be between ticks).
-    pub fn sample<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {
+    #[inline(never)]
+    fn sample_lanes_raw(
+        &self,
+        node: NodeId,
+        prop: PropId,
+        n: usize,
+        velocity: bool,
+        out: &mut [f32; MAX_LANES],
+    ) -> bool {
         if self.index.is_empty() {
-            return None;
+            return false;
         }
-        let t = *self.index.get(&(node.0, prop.id.0))? as usize;
-        self.check_lanes(t, T::LANES);
-        let mut out = [0.0; MAX_LANES];
+        let Some(&t) = self.index.get(&(node.0, prop.0)) else {
+            return false;
+        };
+        let t = t as usize;
+        self.check_lanes(t, n);
         let l0 = self.t_lane0[t] as usize;
         let now = self.time_of(t);
-        for (i, slot) in out.iter_mut().enumerate().take(T::LANES) {
-            *slot = self.sample_lane(l0 + i, now).0;
+        for (i, slot) in out.iter_mut().enumerate().take(n) {
+            let (val, vel) = self.sample_lane(l0 + i, now);
+            *slot = if velocity { vel } else { val };
         }
-        Some(T::read_lanes(&out[..T::LANES]))
+        true
+    }
+
+    /// The exact value at the current `now()` (may be between ticks).
+    pub fn sample<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {
+        let mut out = [0.0; MAX_LANES];
+        self.sample_lanes_raw(node, prop.id, T::LANES, false, &mut out)
+            .then(|| T::read_lanes(&out[..T::LANES]))
     }
 
     /// The exact velocity at the current `now()`.
     pub fn sample_velocity<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {
+        let mut out = [0.0; MAX_LANES];
+        self.sample_lanes_raw(node, prop.id, T::LANES, true, &mut out)
+            .then(|| T::read_lanes(&out[..T::LANES]))
+    }
+
+    #[inline]
+    fn origin_lanes(&self, node: NodeId, prop: PropId, n: usize) -> Option<&[f32]> {
         if self.index.is_empty() {
             return None;
         }
-        let t = *self.index.get(&(node.0, prop.id.0))? as usize;
-        self.check_lanes(t, T::LANES);
-        let mut out = [0.0; MAX_LANES];
+        let t = *self.index.get(&(node.0, prop.0))? as usize;
+        self.check_lanes(t, n);
         let l0 = self.t_lane0[t] as usize;
-        let now = self.time_of(t);
-        for (i, slot) in out.iter_mut().enumerate().take(T::LANES) {
-            *slot = self.sample_lane(l0 + i, now).1;
-        }
-        Some(T::read_lanes(&out[..T::LANES]))
+        Some(&self.l_origin[l0..l0 + n])
     }
 
     /// Where the property's current segment started (`l_origin`).
     #[inline]
     pub fn origin<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {
-        if self.index.is_empty() {
-            return None;
+        self.origin_lanes(node, prop.id, T::LANES).map(T::read_lanes)
+    }
+
+    fn target_lanes(&self, node: NodeId, prop: PropId, n: usize, out: &mut [f32; MAX_LANES]) -> bool {
+        if !self.has_prop_bucket(prop) {
+            return false;
         }
-        let t = *self.index.get(&(node.0, prop.id.0))? as usize;
-        self.check_lanes(t, T::LANES);
+        let Some(&t) = self.index.get(&(node.0, prop.0)) else {
+            return false;
+        };
+        let t = t as usize;
+        self.check_lanes(t, n);
         let l0 = self.t_lane0[t] as usize;
-        Some(T::read_lanes(&self.l_origin[l0..l0 + T::LANES]))
+        for (i, slot) in out.iter_mut().enumerate().take(n) {
+            *slot = self.final_target(l0 + i);
+        }
+        true
     }
 
     /// Where the property is going (the latest target, including delayed ones).
     #[inline]
     pub fn target<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {
-        if !self.has_prop_bucket(prop.id) {
-            return None;
-        }
-        let t = *self.index.get(&(node.0, prop.id.0))? as usize;
-        self.check_lanes(t, T::LANES);
-        let l0 = self.t_lane0[t] as usize;
         let mut out = [0.0; MAX_LANES];
-        for (i, slot) in out.iter_mut().enumerate().take(T::LANES) {
-            *slot = self.final_target(l0 + i);
-        }
-        Some(T::read_lanes(&out[..T::LANES]))
+        self.target_lanes(node, prop.id, T::LANES, &mut out)
+            .then(|| T::read_lanes(&out[..T::LANES]))
     }
 
     #[inline]
@@ -428,11 +546,17 @@ impl AnimationStore {
 
     /// True when lane `lane` of `prop` on `node` is currently animating (running, stacked or
     /// waiting on a delayed start). Out-of-range lanes return `false`.
+    #[inline]
     pub fn is_lane_animating<T>(&self, node: NodeId, prop: Prop<T>, lane: usize) -> bool {
+        self.is_lane_animating_raw(node, prop.id, lane)
+    }
+
+    #[inline(never)]
+    fn is_lane_animating_raw(&self, node: NodeId, prop: PropId, lane: usize) -> bool {
         if self.active.is_empty() {
             return false;
         }
-        let Some(&t) = self.index.get(&(node.0, prop.id.0)) else { return false };
+        let Some(&t) = self.index.get(&(node.0, prop.0)) else { return false };
         let t = t as usize;
         if self.t_slot[t] == NONE || lane >= self.t_n[t] as usize {
             return false;
@@ -475,11 +599,16 @@ impl AnimationStore {
     }
 
     #[inline]
-    pub fn track_id<T>(&self, node: NodeId, prop: Prop<T>) -> Option<TrackId> {
+    pub(crate) fn track_id_raw(&self, node: NodeId, prop: PropId) -> Option<TrackId> {
         if self.index.is_empty() {
             return None;
         }
-        self.index.get(&(node.0, prop.id.0)).map(|&t| self.id_of(t as usize))
+        self.index.get(&(node.0, prop.0)).map(|&t| self.id_of(t as usize))
+    }
+
+    #[inline]
+    pub fn track_id<T>(&self, node: NodeId, prop: Prop<T>) -> Option<TrackId> {
+        self.track_id_raw(node, prop.id)
     }
 
     /// Is this exact track (not a reused slot) alive?
@@ -523,11 +652,17 @@ impl AnimationStore {
     }
 
     /// Removes one property's track.
+    #[inline]
     pub fn remove<T>(&mut self, node: NodeId, prop: Prop<T>) {
+        self.remove_raw(node, prop.id);
+    }
+
+    #[inline(never)]
+    fn remove_raw(&mut self, node: NodeId, prop: PropId) {
         if self.index.is_empty() {
             return;
         }
-        if let Some(t) = self.index.get(&(node.0, prop.id.0)).copied() {
+        if let Some(t) = self.index.get(&(node.0, prop.0)).copied() {
             self.unlink_node(node, t);
             self.free_track(t as usize);
         }

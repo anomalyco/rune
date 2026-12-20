@@ -52,7 +52,7 @@ pub(super) fn format_node(id: u64, label: Option<&str>) -> String {
 
 #[cold]
 #[inline(never)]
-pub(super) fn panic_cycle(id: u64, label: Option<&str>) -> ! {
+fn panic_cycle(id: u64, label: Option<&str>) -> ! {
     let current = NodeDisplay(id, label);
     let chain = ACTIVE_STACK
         .try_with(|s| {
@@ -109,7 +109,8 @@ pub(super) enum Source<T> {
     AdHoc,
 }
 
-pub(super) struct SelectorInner<T> {
+/// Non-generic metadata and counters for a [`SelectorInner`], shared across all `T`.
+pub(super) struct SelectorMeta {
     pub(super) id: u64,
     pub(super) label: Option<Rc<str>>,
     pub(super) dirty: Cell<bool>,
@@ -119,6 +120,250 @@ pub(super) struct SelectorInner<T> {
     pub(super) evaluations: Cell<u64>,
     pub(super) validations: Cell<u64>,
     pub(super) cutoffs: Cell<u64>,
+}
+
+struct RecomputeRun {
+    epoch_at_start: (u64, u64),
+    scope: ReadScope,
+    same: bool,
+    epoch_before_eq: Option<(u64, u64)>,
+}
+
+impl SelectorMeta {
+    #[inline(never)]
+    fn new(label: Option<Rc<str>>) -> Self {
+        Self {
+            id: NEXT_SELECTOR_ID.fetch_add(1, Ordering::Relaxed),
+            label,
+            dirty: Cell::new(false),
+            verified_epoch: Cell::new((0, 0)),
+            output_rev: Cell::new(0),
+            evaluations: Cell::new(0),
+            validations: Cell::new(0),
+            cutoffs: Cell::new(0),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn panic_cycle(&self) -> ! {
+        panic_cycle(self.id, self.label.as_deref())
+    }
+
+    #[inline(never)]
+    pub(super) fn fmt_debug(
+        meta: Option<&Self>,
+        state: &str,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        let (id, label, revision, dirty) = match meta {
+            Some(m) => (m.id, m.label.as_deref(), m.output_rev.get(), m.dirty.get()),
+            None => (0, None, 0, false),
+        };
+        f.debug_struct("Selector")
+            .field("id", &id)
+            .field("label", &label)
+            .field("revision", &revision)
+            .field("dirty", &dirty)
+            .field("state", &state)
+            .finish()
+    }
+
+    #[inline]
+    fn advance_output_rev(&self) {
+        let Some(next_rev) = self.output_rev.get().checked_add(1) else {
+            panic_output_rev_exhausted();
+        };
+        self.output_rev.set(next_rev);
+    }
+
+    #[inline]
+    fn is_verified_at(&self, epoch: (u64, u64)) -> bool {
+        !self.dirty.get() && epoch.0 != 0 && self.verified_epoch.get() == epoch
+    }
+
+    #[inline]
+    fn stamp_verified(&self, epoch_at_start: (u64, u64), reads: &Reads) {
+        if !self.dirty.get()
+            && epoch_at_start.0 != 0
+            && current_epoch() == epoch_at_start
+            && reads.all_verified_at(epoch_at_start)
+        {
+            self.verified_epoch.set(epoch_at_start);
+        } else {
+            self.verified_epoch.set((0, 0));
+        }
+    }
+
+    #[inline(never)]
+    fn invalidate(&self) {
+        self.dirty.set(true);
+        self.verified_epoch.set((0, 0));
+        bump_epoch();
+    }
+
+    #[inline(never)]
+    pub(super) fn finish_clear(&self, had_entry: bool) {
+        self.invalidate();
+        if had_entry {
+            self.advance_output_rev();
+        }
+    }
+
+    fn enter_active(&self) -> bool {
+        let was_dirty = self.dirty.get();
+        push_active(self.id, self.label.clone());
+        was_dirty
+    }
+
+    fn leave_active(&self, restore_dirty: bool) {
+        pop_active(self.id);
+        if restore_dirty {
+            self.dirty.set(true);
+        }
+    }
+
+    #[inline(never)]
+    fn try_validate_inline(&self, now: (u64, u64), reads: &Reads) -> bool {
+        if !reads.keys_changed()
+            && matches!(
+                crate::tracked::check_deps_inline(reads.deps(), now),
+                crate::tracked::DepsCheck::Hold
+            )
+        {
+            self.validations.set(self.validations.get().wrapping_add(1));
+            self.stamp_verified(now, reads);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(never)]
+    fn validate_reads(&self, now: (u64, u64), reads: &Reads) -> bool {
+        self.validations.set(self.validations.get().wrapping_add(1));
+        if !reads.changed() {
+            self.stamp_verified(now, reads);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn check_dirty_with(&self, now: (u64, u64), reads: Option<&Reads>) -> bool {
+        self.dirty.get() || reads.is_none_or(|r| !self.validate_reads(now, r))
+    }
+
+    #[inline(never)]
+    fn run_recompute(
+        &self,
+        prev_key_changed: bool,
+        has_eq: bool,
+        run: &mut dyn FnMut(bool) -> bool,
+    ) -> RecomputeRun {
+        // Clear `dirty` before running `compute` so an explicit invalidation requested during
+        // computation stays set for the next pull instead of being wiped out.
+        self.dirty.set(false);
+        if prev_key_changed {
+            // Advance the reactive mutation epoch before reading `epoch_at_start` so outer
+            // selectors verified at the prior epoch revalidate against this key switch even with
+            // zero intervening `Tracked` writes (both equal-value and unequal-value outcomes).
+            bump_epoch();
+        }
+        let epoch_at_start = current_epoch();
+        let scope = ReadScope::new();
+        run(false);
+        self.evaluations.set(self.evaluations.get().wrapping_add(1));
+        // Evaluate `eq` under `Paused` before popping `scope` or taking `guard.prev.reads`, so an
+        // unwinding comparator discards `scope` and restores `prev` with its prior reads intact.
+        let mut epoch_before_eq = None;
+        let same = has_eq && {
+            epoch_before_eq = Some(current_epoch());
+            let _paused = Paused::new();
+            run(true)
+        };
+        RecomputeRun {
+            epoch_at_start,
+            scope,
+            same,
+            epoch_before_eq,
+        }
+    }
+
+    #[inline(never)]
+    fn finish_reads(&self, run: RecomputeRun, reads: &mut Reads) -> ((u64, u64), bool) {
+        run.scope.finish_reads_into(reads);
+        if run.epoch_before_eq.is_some_and(|before| current_epoch() != before) {
+            // `finish_reads_into` snapshotted versions after `eq` ran; if any reactive input
+            // changed during `eq`, force recomputation on the next pull so the older computed
+            // value cannot pair with a newer snapshot.
+            self.dirty.set(true);
+        }
+        (run.epoch_at_start, run.same)
+    }
+
+    #[inline(never)]
+    fn commit_same(&self, key_changed: bool, epoch_at_start: (u64, u64), reads: &Reads) -> bool {
+        let bumped = if key_changed {
+            // Switching keys changes the cached dependency contract even when output compares
+            // equal, so observers recorded under the previous key must revalidate.
+            self.advance_output_rev();
+            true
+        } else {
+            self.cutoffs.set(self.cutoffs.get().wrapping_add(1));
+            false
+        };
+        self.stamp_verified(epoch_at_start, reads);
+        bumped
+    }
+
+    #[inline(never)]
+    fn commit_new(&self, epoch_at_start: (u64, u64), reads: &Reads) {
+        self.advance_output_rev();
+        self.stamp_verified(epoch_at_start, reads);
+    }
+
+    #[inline(never)]
+    fn try_validated_rev_inline(
+        &self,
+        now: (u64, u64),
+        depth: u8,
+        is_computed: bool,
+        reads: &Reads,
+    ) -> InlineRev {
+        if self.is_verified_at(now) {
+            return InlineRev::Rev(self.output_rev.get());
+        }
+        let stale = if is_computed {
+            InlineRev::NeedsPull
+        } else {
+            InlineRev::Empty
+        };
+        if self.dirty.get() {
+            return stale;
+        }
+        if depth == 0 {
+            return InlineRev::NeedsPull;
+        }
+        if reads.keys_changed() {
+            return stale;
+        }
+        for dep in reads.deps() {
+            match dep.try_holds_inline(now, depth - 1) {
+                InlineHold::Holds => {}
+                InlineHold::Missed => return stale,
+                InlineHold::NeedsPull => return InlineRev::NeedsPull,
+            }
+        }
+        self.validations.set(self.validations.get().wrapping_add(1));
+        self.stamp_verified(now, reads);
+        InlineRev::Rev(self.output_rev.get())
+    }
+}
+
+pub(super) struct SelectorInner<T> {
+    pub(super) meta: SelectorMeta,
     pub(super) source: Source<T>,
     pub(super) state: RefCell<EvalState<T>>,
 }
@@ -147,16 +392,14 @@ impl<'a, T> ActiveGuard<'a, T> {
                 EvalState::Valid(entry) => Some(entry),
                 EvalState::Active => {
                     drop(slot);
-                    panic_cycle(inner.id, inner.label.as_deref());
+                    inner.meta.panic_cycle();
                 }
             }
         };
-        let was_dirty = inner.dirty.get();
-        push_active(inner.id, inner.label.clone());
         Self {
             inner,
             prev,
-            was_dirty,
+            was_dirty: inner.meta.enter_active(),
             committed: false,
         }
     }
@@ -182,11 +425,8 @@ impl<'a, T> ActiveGuard<'a, T> {
 
 impl<T> Drop for ActiveGuard<'_, T> {
     fn drop(&mut self) {
-        pop_active(self.inner.id);
+        self.inner.meta.leave_active(!self.committed && self.was_dirty);
         if !self.committed {
-            if self.was_dirty {
-                self.inner.dirty.set(true);
-            }
             let next = match self.prev.take() {
                 Some(entry) => EvalState::Valid(entry),
                 None => EvalState::Empty,
@@ -200,39 +440,36 @@ impl<T> Drop for ActiveGuard<'_, T> {
 
 impl<T> SelectorInner<T> {
     pub(super) fn new(label: Option<Rc<str>>, source: Source<T>) -> Rc<Self> {
-        let id = NEXT_SELECTOR_ID.fetch_add(1, Ordering::Relaxed);
         Rc::new(Self {
-            id,
-            label,
-            dirty: Cell::new(false),
-            verified_epoch: Cell::new((0, 0)),
-            output_rev: Cell::new(0),
-            evaluations: Cell::new(0),
-            validations: Cell::new(0),
-            cutoffs: Cell::new(0),
+            meta: SelectorMeta::new(label),
             source,
             state: RefCell::new(EvalState::Empty),
         })
     }
 
-    #[inline]
-    pub(super) fn advance_output_rev(&self) {
-        let Some(next_rev) = self.output_rev.get().checked_add(1) else {
-            panic_output_rev_exhausted();
-        };
-        self.output_rev.set(next_rev);
+    pub(super) fn state_label(&self) -> &'static str {
+        match self.state.try_borrow() {
+            Ok(slot) => match &*slot {
+                EvalState::Empty => "empty",
+                EvalState::Active => "active",
+                EvalState::Valid(_) => "valid",
+            },
+            Err(_) => "busy",
+        }
     }
 
-    #[inline]
-    pub(super) fn stamp_verified(&self, epoch_at_start: (u64, u64), reads: &Reads) {
-        if !self.dirty.get()
-            && epoch_at_start.0 != 0
-            && current_epoch() == epoch_at_start
-            && reads.all_verified_at(epoch_at_start)
-        {
-            self.verified_epoch.set(epoch_at_start);
-        } else {
-            self.verified_epoch.set((0, 0));
+    pub(super) fn check_verified_fast(&self, now: (u64, u64)) -> Option<bool> {
+        if !self.meta.is_verified_at(now) {
+            return None;
+        }
+        let slot = self.state.borrow();
+        match &*slot {
+            EvalState::Valid(_) => Some(true),
+            EvalState::Empty => Some(false),
+            EvalState::Active => {
+                drop(slot);
+                self.meta.panic_cycle();
+            }
         }
     }
 
@@ -241,67 +478,42 @@ impl<T> SelectorInner<T> {
     /// `pending_value` must be declared **before** `guard` in the caller so that if `eq` panics,
     /// `guard` restores the previous entry and leaves `EvalState::Active` **before** the newly
     /// computed value drops (preventing a re-entrant cycle double-panic during unwind).
+    #[inline(never)]
     fn recompute_with_guard(
         &self,
         mut guard: ActiveGuard<'_, T>,
         pending_value: &mut Option<T>,
         key: u64,
-        compute: impl FnOnce() -> T,
+        compute: &mut dyn FnMut() -> T,
         eq: Option<fn(&T, &T) -> bool>,
     ) -> (Rc<T>, bool) {
-        // Clear `dirty` before running `compute` so an explicit invalidation requested during
-        // computation stays set for the next pull instead of being wiped out.
-        self.dirty.set(false);
-        if guard.prev.as_ref().is_some_and(|prev| prev.key != key) {
-            // Advance the reactive mutation epoch before reading `epoch_at_start` so outer
-            // selectors verified at the prior epoch revalidate against this key switch even with
-            // zero intervening `Tracked` writes (both equal-value and unequal-value outcomes).
-            bump_epoch();
-        }
-        let epoch_at_start = current_epoch();
-        let scope = ReadScope::new();
-        let value = pending_value.insert(compute());
-        self.evaluations.set(self.evaluations.get().wrapping_add(1));
-
-        // Evaluate `eq` under `Paused` before popping `scope` or taking `guard.prev.reads`, so an
-        // unwinding comparator discards `scope` and restores `prev` with its prior reads intact.
-        let mut epoch_before_eq = None;
-        let same = eq.is_some_and(|eq_fn| {
-            guard.prev.as_ref().is_some_and(|prev| {
-                epoch_before_eq = Some(current_epoch());
-                let _paused = Paused::new();
-                eq_fn(&prev.value, value)
-            })
+        let prev_key_changed = guard.prev.as_ref().is_some_and(|prev| prev.key != key);
+        let has_eq = eq.is_some() && guard.prev.is_some();
+        let run = self.meta.run_recompute(prev_key_changed, has_eq, &mut |check_eq: bool| {
+            if !check_eq {
+                *pending_value = Some(compute());
+                false
+            } else if let (Some(eq_fn), Some(prev), Some(val)) =
+                (eq, guard.prev.as_ref(), pending_value.as_ref())
+            {
+                eq_fn(&prev.value, val)
+            } else {
+                false
+            }
         });
         let mut reads = guard
             .prev
             .as_mut()
             .map_or_else(Reads::default, |prev| std::mem::take(&mut prev.reads));
-        scope.finish_reads_into(&mut reads);
-        if epoch_before_eq.is_some_and(|before| current_epoch() != before) {
-            // `finish_reads_into` snapshotted versions after `eq` ran; if any reactive input
-            // changed during `eq`, force recomputation on the next pull so the older computed
-            // value cannot pair with a newer snapshot.
-            self.dirty.set(true);
-        }
+        let (epoch_at_start, same) = self.meta.finish_reads(run, &mut reads);
 
         if same && let Some(mut prev) = guard.prev.take() {
-            let key_changed = prev.key != key;
             // Always replace key and dynamic dependency edges even on equality cutoff so switched
             // conditional branches drop obsolete inputs and attach newly read inputs.
+            let bumped = self.meta.commit_same(prev.key != key, epoch_at_start, &reads);
             prev.key = key;
             prev.reads = reads;
             let kept = Rc::clone(&prev.value);
-            let bumped = if key_changed {
-                // Switching keys changes the cached dependency contract even when output compares
-                // equal, so observers recorded under the previous key must revalidate.
-                self.advance_output_rev();
-                true
-            } else {
-                self.cutoffs.set(self.cutoffs.get().wrapping_add(1));
-                false
-            };
-            self.stamp_verified(epoch_at_start, &prev.reads);
             drop(guard.finish(EvalState::Valid(prev)));
             drop(pending_value.take());
             return (kept, bumped);
@@ -311,13 +523,8 @@ impl<T> SelectorInner<T> {
             unreachable!("pending_value was inserted above");
         };
         let out = Rc::new(value);
-        self.advance_output_rev();
-        self.stamp_verified(epoch_at_start, &reads);
-        let old = guard.finish(EvalState::Valid(Entry {
-            key,
-            reads,
-            value: Rc::clone(&out),
-        }));
+        self.meta.commit_new(epoch_at_start, &reads);
+        let old = guard.finish(EvalState::Valid(Entry { key, reads, value: Rc::clone(&out) }));
         drop(old);
         (out, true)
     }
@@ -326,57 +533,47 @@ impl<T> SelectorInner<T> {
         let Source::Computed { compute, eq } = &self.source else {
             panic_not_computed();
         };
-        self.eval_with(0, compute.as_ref(), *eq)
+        self.eval_with(0, &mut || compute(), *eq)
     }
 
+    #[inline(never)]
     pub(super) fn eval_with(
         &self,
         key: u64,
-        compute: impl FnOnce() -> T,
+        compute: &mut dyn FnMut() -> T,
         eq: Option<fn(&T, &T) -> bool>,
     ) -> (Rc<T>, bool) {
         let now = current_epoch();
-        if !self.dirty.get() {
+        if !self.meta.dirty.get() {
             let slot = self.state.borrow();
             match &*slot {
                 EvalState::Valid(entry) if entry.key == key => {
-                    if now.0 != 0 && self.verified_epoch.get() == now {
-                        return (Rc::clone(&entry.value), false);
-                    }
-                    if !entry.reads.keys_changed()
-                        && matches!(
-                            crate::tracked::check_deps_inline(entry.reads.deps(), now),
-                            crate::tracked::DepsCheck::Hold
-                        )
+                    if self.meta.is_verified_at(now)
+                        || self.meta.try_validate_inline(now, &entry.reads)
                     {
-                        self.validations.set(self.validations.get().wrapping_add(1));
-                        self.stamp_verified(now, &entry.reads);
                         return (Rc::clone(&entry.value), false);
                     }
                 }
                 EvalState::Active => {
                     drop(slot);
-                    panic_cycle(self.id, self.label.as_deref());
+                    self.meta.panic_cycle();
                 }
                 EvalState::Valid(_) | EvalState::Empty => {}
             }
         }
         let mut pending_value = None;
         let mut guard = ActiveGuard::enter(self);
-        if !self.dirty.get()
+        if !self.meta.dirty.get()
             && let Some(entry) = guard.prev.as_ref()
             && entry.key == key
+            && self.meta.validate_reads(now, &entry.reads)
         {
-            self.validations.set(self.validations.get().wrapping_add(1));
-            if !entry.reads.changed() {
-                self.stamp_verified(now, &entry.reads);
-                let Some(entry) = guard.prev.take() else {
-                    unreachable!("checked Some above");
-                };
-                let value = Rc::clone(&entry.value);
-                drop(guard.finish(EvalState::Valid(entry)));
-                return (value, false);
-            }
+            let Some(entry) = guard.prev.take() else {
+                unreachable!("checked Some above");
+            };
+            let value = Rc::clone(&entry.value);
+            drop(guard.finish(EvalState::Valid(entry)));
+            return (value, false);
         }
         self.recompute_with_guard(guard, &mut pending_value, key, compute, eq)
     }
@@ -385,16 +582,8 @@ impl<T> SelectorInner<T> {
 impl<T: 'static> PullDep for SelectorInner<T> {
     fn validated_rev(&self) -> Option<u64> {
         let now = current_epoch();
-        if !self.dirty.get() && now.0 != 0 && self.verified_epoch.get() == now {
-            let slot = self.state.borrow();
-            return match &*slot {
-                EvalState::Valid(_) => Some(self.output_rev.get()),
-                EvalState::Empty => None,
-                EvalState::Active => {
-                    drop(slot);
-                    panic_cycle(self.id, self.label.as_deref());
-                }
-            };
+        if let Some(valid) = self.check_verified_fast(now) {
+            return valid.then(|| self.meta.output_rev.get());
         }
         let mut pending_value = None;
         let guard = ActiveGuard::enter(self);
@@ -402,25 +591,15 @@ impl<T: 'static> PullDep for SelectorInner<T> {
             guard.restore();
             return None;
         };
-        if !self.dirty.get() {
-            self.validations.set(self.validations.get().wrapping_add(1));
-            if !entry.reads.changed() {
-                self.stamp_verified(now, &entry.reads);
-                let rev = self.output_rev.get();
-                guard.restore();
-                return Some(rev);
-            }
+        if !self.meta.dirty.get() && self.meta.validate_reads(now, &entry.reads) {
+            let rev = self.meta.output_rev.get();
+            guard.restore();
+            return Some(rev);
         }
         match &self.source {
             Source::Computed { compute, eq } => {
-                drop(self.recompute_with_guard(
-                    guard,
-                    &mut pending_value,
-                    0,
-                    compute.as_ref(),
-                    *eq,
-                ));
-                Some(self.output_rev.get())
+                drop(self.recompute_with_guard(guard, &mut pending_value, 0, &mut || compute(), *eq));
+                Some(self.meta.output_rev.get())
             }
             Source::AdHoc => {
                 // Keep prior cached entry intact so the caller's next `get_eq` can still reuse its
@@ -433,51 +612,23 @@ impl<T: 'static> PullDep for SelectorInner<T> {
 
     #[inline]
     fn is_verified_at(&self, epoch: (u64, u64)) -> bool {
-        !self.dirty.get() && epoch.0 != 0 && self.verified_epoch.get() == epoch
+        self.meta.is_verified_at(epoch)
     }
 
     fn try_validated_rev_inline(&self, now: (u64, u64), depth: u8) -> InlineRev {
-        if !self.dirty.get() && now.0 != 0 && self.verified_epoch.get() == now {
-            let Ok(slot) = self.state.try_borrow() else {
-                return InlineRev::NeedsPull;
-            };
-            return match &*slot {
-                EvalState::Valid(_) => InlineRev::Rev(self.output_rev.get()),
-                EvalState::Empty => InlineRev::Empty,
-                EvalState::Active => InlineRev::NeedsPull,
-            };
-        }
         let Ok(slot) = self.state.try_borrow() else {
             return InlineRev::NeedsPull;
         };
-        let entry = match &*slot {
-            EvalState::Valid(entry) => entry,
-            EvalState::Empty => return InlineRev::Empty,
-            EvalState::Active => return InlineRev::NeedsPull,
-        };
-        let stale = || match self.source {
-            Source::AdHoc => InlineRev::Empty,
-            Source::Computed { .. } => InlineRev::NeedsPull,
-        };
-        if self.dirty.get() {
-            return stale();
+        match &*slot {
+            EvalState::Valid(entry) => self.meta.try_validated_rev_inline(
+                now,
+                depth,
+                matches!(self.source, Source::Computed { .. }),
+                &entry.reads,
+            ),
+            EvalState::Empty => InlineRev::Empty,
+            EvalState::Active => InlineRev::NeedsPull,
         }
-        if depth == 0 {
-            return InlineRev::NeedsPull;
-        }
-        if entry.reads.keys_changed() {
-            return stale();
-        }
-        for dep in entry.reads.deps() {
-            match dep.try_holds_inline(now, depth - 1) {
-                InlineHold::Holds => {}
-                InlineHold::Missed => return stale(),
-                InlineHold::NeedsPull => return InlineRev::NeedsPull,
-            }
-        }
-        self.validations.set(self.validations.get().wrapping_add(1));
-        self.stamp_verified(now, &entry.reads);
-        InlineRev::Rev(self.output_rev.get())
     }
 }
 
@@ -487,9 +638,7 @@ pub(super) trait InvalidateTarget {
 
 impl<T> InvalidateTarget for SelectorInner<T> {
     fn invalidate_target(&self) {
-        self.dirty.set(true);
-        self.verified_epoch.set((0, 0));
-        bump_epoch();
+        self.meta.invalidate();
     }
 }
 
