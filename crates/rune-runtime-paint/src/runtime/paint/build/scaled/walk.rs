@@ -266,12 +266,9 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
         let root_inh = self.root_inh();
         let base_root_inh = mode.base_root_inh(&mut self.paint.inh_mods, root_inh);
         let has_exiting = !self.scene.exiting().is_empty();
-        let use_resting_origins = matches!(order, WalkOrder::Sequential(_))
-            && !tree_order
-            && !has_exiting
-            && self.scene.store().active_len() == 0;
-        let mut origin_stack: [(usize, NodeId, [f64; 2]); 64] = [(0, NodeId(0), [0.0; 2]); 64];
-        let mut origin_len: usize = 0;
+        let use_origin_stack =
+            matches!(order, WalkOrder::Sequential(_)) && !tree_order && !has_exiting;
+        let mut origin_stack = pose::PresentedOriginStack::new();
 
         let mut target = CaptureTarget::new(&scope);
         let (subtree_root, subtree_key, subtree_inh) = match scope {
@@ -311,45 +308,8 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
                 self.close_layers_for_node(i, node_parent, &mut pass.layers, &mut pass.active_cache, &mut pass.glyph_count);
             }
 
-            let mut pushed_origin = false;
-            let presented_opt = if use_resting_origins {
-                match node_parent {
-                    None => {
-                        origin_len = 0;
-                        match self.scene.presented_resting_with_parent_origin(node_id, [0.0, 0.0]) {
-                            Some((p, origin)) if p.parent.is_none() => {
-                                if has_children {
-                                    origin_stack[0] = (i, node_id, origin);
-                                    origin_len = 1;
-                                    pushed_origin = true;
-                                }
-                                Some(p)
-                            }
-                            _ => self.scene.presented(node_id),
-                        }
-                    }
-                    Some(pr) => {
-                        while origin_len > 0 && origin_stack[origin_len - 1].0 != pr {
-                            origin_len -= 1;
-                        }
-                        if origin_len > 0 {
-                            let (_, pr_id, pr_origin) = origin_stack[origin_len - 1];
-                            match self.scene.presented_resting_with_parent_origin(node_id, pr_origin) {
-                                Some((p, origin)) if p.parent == Some(pr_id) => {
-                                    if has_children && origin_len < origin_stack.len() {
-                                        origin_stack[origin_len] = (i, node_id, origin);
-                                        origin_len += 1;
-                                        pushed_origin = true;
-                                    }
-                                    Some(p)
-                                }
-                                _ => self.scene.presented(node_id),
-                            }
-                        } else {
-                            self.scene.presented(node_id)
-                        }
-                    }
-                }
+            let presented_opt = if use_origin_stack {
+                origin_stack.get(&self.scene, i, node_id, node_parent, has_children)
             } else {
                 self.scene.presented(node_id)
             };
@@ -380,9 +340,6 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
             if self.tree.node(i).hidden() || pinh.anchor_hidden() || crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, self.tree.geom(&self.commit.layout), i) {
                 if is_sub_root {
                     return Err(invalid(format_args!("element {subtree_key:?} is hidden")));
-                }
-                if pushed_origin {
-                    origin_len -= 1;
                 }
                 if pass.write_drawn {
                     self.paint.drawn[i] = [0.0; 4];
@@ -444,9 +401,6 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
                             self.paint.update_inh_mod(&mut pinh, |m| m.scale = new_scale);
                             pcold_buf = Some(pc);
                         } else {
-                            if pushed_origin {
-                                origin_len -= 1;
-                            }
                             if has_children {
                                 pinh.set_anchor_hidden(true);
                                 pinh.opacity = 0.0;
@@ -467,9 +421,6 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
                         self.paint.update_inh_mod(&mut pinh, |m| m.scale = k);
                         pcold_buf = Some(pc);
                     } else {
-                        if pushed_origin {
-                            origin_len -= 1;
-                        }
                         if has_children {
                             pinh.set_anchor_hidden(true);
                             pinh.opacity = 0.0;
@@ -507,9 +458,6 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
                     self.paint.update_inh_mod(&mut pinh, |m| m.scale = k);
                     pcold_buf = Some(pc);
                 } else {
-                    if pushed_origin {
-                        origin_len -= 1;
-                    }
                     if has_children {
                         pinh.set_anchor_hidden(true);
                         pinh.opacity = 0.0;
@@ -571,9 +519,6 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
                 p, pinh, pinh_clips, parent_cold, parent_clip_id, kids_fade, snap_disabled, is_flight, flight_dest, has_children,
             };
             if let Some(skip_end) = self.paint_isolated_node(pass, &mut target, node, &mut pcold_buf, next)? {
-                if pushed_origin {
-                    origin_len -= 1;
-                }
                 pos = skip_end;
                 continue;
             }
