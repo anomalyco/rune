@@ -367,6 +367,8 @@ pub mod anchor {
         use crate::runtime::memo_reuse::ReusedSpan;
         #[allow(unused_imports)]
         pub use rune_runtime::runtime::anchor::layout::*;
+        #[path = "anchor/layout/reused_tests.rs"]
+        mod reused_tests;
         #[doc(hidden)]
         #[path = "."]
         pub mod deferred {

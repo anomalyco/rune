@@ -470,3 +470,138 @@ fn src_hints_cache_hit_eviction_large_parity_and_collision_safety() {
     CACHE.with_borrow_mut(|cache| cache.rest());
     assert!(cache::lookup_src_hints("note alpha 2").1.is_none());
 }
+
+#[test]
+fn packed_memo_digest_changes_for_every_field_and_defers_view_doc_hash() {
+    use std::any::TypeId;
+    use std::collections::HashSet;
+
+    let style = MarkdownStyle::neutral(false);
+    let dark = MarkdownStyle::neutral(true);
+    let mut style_w1 = MarkdownStyle::neutral(false);
+    style_w1.text_width = Some(320.0);
+    let mut style_w2 = MarkdownStyle::neutral(false);
+    style_w2.text_width = Some(640.0);
+    let src_d = (0x1111_2222_3333_4444, 0x5555_6666_7777_8888);
+    let digest_of = |m: &Markdown, st: &MarkdownStyle, len, sd, itw, rk, doc, sgt, rg| {
+        m.memo_digest(len, sd, st, itw, rk, doc, sgt, rg)
+    };
+    let base_md = Markdown::new("hello");
+    let base = digest_of(&base_md, &style, 5, src_d, false, None, None, false, 0);
+    assert_eq!(base, digest_of(&base_md, &style, 5, src_d, false, None, Some(42), false, 0));
+
+    let seen = RefCell::new(HashSet::new());
+    seen.borrow_mut().insert(base);
+    let push = |label: &str, d: (u64, u64)| {
+        assert!(seen.borrow_mut().insert(d), "packed digest collided on {label}");
+    };
+    let flip = |label: &str, f: fn(&mut Markdown)| {
+        let mut m = Markdown::new("hello");
+        f(&mut m);
+        push(label, digest_of(&m, &style, 5, src_d, false, None, None, false, 0));
+    };
+
+    flip("streaming_motion", |m| m.streaming_motion = !m.streaming_motion);
+    flip("stable_block_paths", |m| m.stable_block_paths = !m.stable_block_paths);
+    flip("tasks_read_only", |m| m.tasks_read_only = !m.tasks_read_only);
+    flip("link_menu", |m| m.link_menu = !m.link_menu);
+    flip("selectable", |m| m.selectable = !m.selectable);
+    flip("scroll_wide", |m| m.scroll_wide = !m.scroll_wide);
+    flip("wrap_code", |m| m.wrap_code = !m.wrap_code);
+    flip("wrap_anywhere", |m| m.wrap_anywhere = !m.wrap_anywhere);
+    flip("justify", |m| m.justify = !m.justify);
+    flip("windowed", |m| m.windowed = !m.windowed);
+    push("settled_greedy_tail", digest_of(&base_md, &style, 5, src_d, false, None, None, true, 0));
+
+    flip("dialect.autolink", |m| m.dialect.autolink = !m.dialect.autolink);
+    flip("dialect.autolink_code", |m| m.dialect.autolink_code = !m.dialect.autolink_code);
+    flip("dialect.hard_breaks", |m| m.dialect.hard_breaks = !m.dialect.hard_breaks);
+    flip("dialect.html_as_text", |m| m.dialect.html_as_text = !m.dialect.html_as_text);
+    flip("dialect.math_allow_suffix", |m| m.dialect.math_allow_suffix = !m.dialect.math_allow_suffix);
+
+    flip("reveal_unit", |m| m.reveal_unit = rune::RevealUnit::Grapheme);
+    flip("missing_image.alt", |m| m.missing_image = MissingImage::AltText);
+    flip("missing_image.hidden", |m| m.missing_image = MissingImage::Hidden);
+    flip("tentative.ltr", |m| m.tentative = Some(rune::Direction::Ltr));
+    flip("tentative.rtl", |m| m.tentative = Some(rune::Direction::Rtl));
+    flip("tentative.auto", |m| m.tentative = Some(rune::Direction::Auto));
+    flip("reveal.neg_zero", |m| m.reveal = -0.0);
+    flip("reveal.quarter", |m| m.reveal = 0.25);
+    flip("heading_offset.1", |m| m.heading_level_offset = 1);
+    flip("heading_offset.128", |m| m.heading_level_offset = 0x80);
+    flip("heading_offset.255", |m| m.heading_level_offset = 0xff);
+
+    push("src_len", digest_of(&base_md, &style, 6, src_d, false, None, None, false, 0));
+    push("src_digest.0", digest_of(&base_md, &style, 5, (src_d.0 ^ 1, src_d.1), false, None, None, false, 0));
+    push("src_digest.1", digest_of(&base_md, &style, 5, (src_d.0, src_d.1 ^ 1), false, None, None, false, 0));
+    push("style", digest_of(&base_md, &dark, 5, src_d, false, None, None, false, 0));
+    push("renderer_gen", digest_of(&base_md, &style, 5, src_d, false, None, None, false, 1));
+
+    push("include_text_width.none", digest_of(&base_md, &style, 5, src_d, true, None, None, false, 0));
+    push("include_text_width.320", digest_of(&base_md, &style_w1, 5, src_d, true, None, None, false, 0));
+    push("include_text_width.640", digest_of(&base_md, &style_w2, 5, src_d, true, None, None, false, 0));
+    push("root_key", digest_of(&base_md, &style, 5, src_d, false, Some("k"), None, false, 0));
+    push("doc_id.settled", digest_of(&base_md, &style, 5, src_d, false, None, Some(7), true, 0));
+    push("doc_id.settled.2", digest_of(&base_md, &style, 5, src_d, false, None, Some(8), true, 0));
+    flip("block_keys", |m| m.block_keys.push((0, String::from("b0"))));
+    flip("highlights", |m| m.highlights.push((vec![0..2], Highlight::new())));
+    flip("reveal_lines.0", |m| m.reveal_lines = Some(0.0));
+    flip("reveal_lines.3", |m| m.reveal_lines = Some(3.0));
+    flip("code_frame.1", |m| {
+        m.code_frame = Some(Rc::new(|e, _| e));
+        m.code_frame_key = Some(1);
+    });
+    flip("code_frame.2", |m| {
+        m.code_frame = Some(Rc::new(|e, _| e));
+        m.code_frame_key = Some(2);
+    });
+    flip("diagram_frame", |m| {
+        m.diagram_frame = Some(Rc::new(|e, _| e));
+        m.diagram_frame_key = Some(1);
+    });
+    flip("code_wrap", |m| {
+        m.code_wrap = Some(Rc::new(|_, _| false));
+        m.code_wrap_key = Some(1);
+    });
+    flip("on_link", |m| {
+        m.on_link = Some(LinkWire { wire: Rc::new(|e| e), type_id: TypeId::of::<u8>(), captures: false });
+        m.link_keys.on_link = Some(1);
+    });
+    flip("on_link_secondary", |m| {
+        m.on_link_secondary = Some(LinkWire { wire: Rc::new(|e| e), type_id: TypeId::of::<u16>(), captures: false });
+    });
+    flip("on_link_hover", |m| {
+        m.on_link_hover = Some(LinkWire { wire: Rc::new(|e| e), type_id: TypeId::of::<u32>(), captures: false });
+    });
+    flip("link_help", |m| {
+        m.link_help = Some((Rc::new(|_| None), TypeId::of::<u64>()));
+        m.link_keys.link_help = Some(1);
+    });
+    flip("link_favicon", |m| {
+        m.link_favicon = Some((Rc::new(|_| None), TypeId::of::<i8>()));
+        m.link_keys.link_favicon = Some(1);
+    });
+
+    // Deferred view_doc_id matches the original hash and preserves per-pass sibling ordinals.
+    assert_eq!(render::next_view_doc_slot(), None);
+    assert_eq!(render::finish_view_doc_id((11, 22, 3)), crate::syntax::hash_of((4u8, 11u64, 22u64, 3u32)));
+
+    #[derive(Default)]
+    struct SlotLog(Rc<RefCell<Vec<(u32, u32)>>>);
+    fn slot_view(s: &SlotLog, _: &mut Cx<SlotLog>) -> El {
+        let a = render::next_view_doc_slot();
+        let b = render::next_view_doc_slot();
+        if let (Some(sa), Some(sb)) = (a, b) {
+            assert_eq!((sa.0, sa.1), (sb.0, sb.1));
+            s.0.borrow_mut().push((sa.2, sb.2));
+        }
+        el().size(10.0, 10.0)
+    }
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::new(SlotLog(log.clone()), slot_view, (100.0, 100.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, _| {});
+    rt.frame(1.0 / 60.0);
+    let recorded = log.borrow();
+    assert!(recorded.len() >= 2 && recorded.iter().all(|&pair| pair == (0, 1)));
+}

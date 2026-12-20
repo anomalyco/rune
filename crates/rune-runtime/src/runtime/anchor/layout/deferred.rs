@@ -147,6 +147,7 @@ impl Measurement<'_> {
         clean_text_spans: &mut Vec<(usize, usize)>,
     ) -> usize {
         let span_end = span.new_start + span.len;
+        debug_assert_eq!(self.next_origins.len(), root_i + 1);
         let old_root = span.old_start + (root_i - span.new_start);
         let mut k = 1usize;
         while root_i + k < span_end {
@@ -167,8 +168,9 @@ impl Measurement<'_> {
             let id = n.id;
             debug_assert_eq!(self.path_ids.get(n.path.as_str()).copied(), Some(id));
             let p = nodes[ni].parent().expect("can_copy requires Some(parent)");
+            let origin = self.next_origins[p];
             crate::runtime::types::set_zero_geom(&mut self.next_overrides, &mut nodes[ni]);
-            self.next_origins[ni] = self.next_origins[p];
+            self.next_origins.push(origin);
             if !reuse_index {
                 self.node_index.insert(id, ni);
             }

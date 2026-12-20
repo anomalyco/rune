@@ -307,7 +307,7 @@ impl Markdown {
             self.dialect,
             self.input_transform.as_ref(),
         );
-        let fence_doc = doc_id.or_else(render::view_doc_id);
+        let view_doc_slot = if doc_id.is_none() { render::next_view_doc_slot() } else { None };
         let base_can_cache = !self.streaming
             && self.stream_key.is_none()
             && links::wire_memoable(self.on_link.as_ref(), self.link_keys.on_link)
@@ -362,20 +362,6 @@ impl Markdown {
         let settled_greedy_tail =
             !self.streaming && self.justify && self.reveal_lines.is_none() && render::has_streamed_greedy_doc(doc_id);
         let root = if let Some((hints, src_digest)) = cache_meta {
-            struct SrcDigest(usize, (u64, u64));
-            impl Hash for SrcDigest {
-                fn hash<H: Hasher>(&self, state: &mut H) {
-                    state.write_u64(self.0 as u64);
-                    state.write_u64(self.1.0);
-                    state.write_u64(self.1.1);
-                }
-            }
-            struct StyleHash<'a>(&'a MarkdownStyle, bool);
-            impl Hash for StyleHash<'_> {
-                fn hash<H: Hasher>(&self, state: &mut H) {
-                    style::hash::hash_style(self.0, self.1, state);
-                }
-            }
             let renderer_gen =
                 if hints.has_fence() || hints.may_have_math() { renderers::renderer_generation() } else { 0 };
             // `base_can_cache` already excludes `renderers`, active global fence/math hooks, and
@@ -383,6 +369,117 @@ impl Markdown {
             // height estimates, GFM tables, and keyed `code_frame` (`CodeFrame::overflows`) read
             // `text_width` (`diagram_frame`, `code_wrap`, `link_help`, and `link_favicon` do not).
             let include_text_width = self.windowed || hints.has_pipe() || self.code_frame.is_some();
+            let h = self.memo_digest(
+                src_ref.len(),
+                src_digest,
+                style,
+                include_text_width,
+                root_key.as_deref(),
+                doc_id,
+                settled_greedy_tail,
+                renderer_gen,
+            );
+            rune::memo::cached(h, || {
+                let fence_doc = doc_id.or_else(|| view_doc_slot.map(render::finish_view_doc_id));
+                self.render_uncached(style, borrowed_src, doc_id, fence_doc, settled_greedy_tail)
+            })
+        } else {
+            let fence_doc = doc_id.or_else(|| view_doc_slot.map(render::finish_view_doc_id));
+            self.render_uncached(style, borrowed_src, doc_id, fence_doc, settled_greedy_tail)
+        };
+        let root = if let Some(k) = root_key { root.key(k) } else { root };
+        if let Some(live) = reveal_caret { root.reveal_caret_into(&live) } else { root }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn memo_digest(
+        &self,
+        src_len: usize,
+        src_digest: (u64, u64),
+        style: &MarkdownStyle,
+        include_text_width: bool,
+        root_key: Option<&str>,
+        doc_id: Option<u64>,
+        settled_greedy_tail: bool,
+        renderer_gen: u64,
+    ) -> (u64, u64) {
+        let style_digest = style::hash::cached_digest(style);
+        let opt_doc_id = if settled_greedy_tail || self.windowed { doc_id } else { None };
+        let opt_reveal_lines = self.reveal_lines.map(f32::to_bits);
+        let has_extras = include_text_width
+            || root_key.is_some()
+            || !self.block_keys.is_empty()
+            || !self.highlights.is_empty()
+            || opt_doc_id.is_some()
+            || opt_reveal_lines.is_some()
+            || self.code_frame.is_some()
+            || self.diagram_frame.is_some()
+            || self.code_wrap.is_some()
+            || self.on_link.is_some()
+            || self.on_link_secondary.is_some()
+            || self.on_link_hover.is_some()
+            || self.link_help.is_some()
+            || self.link_favicon.is_some();
+        let Dialect { autolink, autolink_code, hard_breaks, html_as_text, math_allow_suffix } = self.dialect;
+        let reveal_unit = match self.reveal_unit {
+            rune::RevealUnit::Word => 0u32,
+            rune::RevealUnit::Grapheme => 1u32,
+        };
+        let missing_image = match self.missing_image {
+            MissingImage::Glyph => 0u32,
+            MissingImage::AltText => 1u32,
+            MissingImage::Hidden => 2u32,
+        };
+        let tentative = match self.tentative {
+            None => 0u32,
+            Some(rune::Direction::Ltr) => 1u32,
+            Some(rune::Direction::Rtl) => 2u32,
+            Some(rune::Direction::Auto) => 3u32,
+        };
+        let flags = u32::from(self.streaming_motion)
+            | (u32::from(self.stable_block_paths) << 1)
+            | (u32::from(self.tasks_read_only) << 2)
+            | (u32::from(self.link_menu) << 3)
+            | (u32::from(self.selectable) << 4)
+            | (u32::from(self.scroll_wide) << 5)
+            | (u32::from(self.wrap_code) << 6)
+            | (u32::from(self.wrap_anywhere) << 7)
+            | (u32::from(self.justify) << 8)
+            | (u32::from(settled_greedy_tail) << 9)
+            | (u32::from(self.windowed) << 10)
+            | (u32::from(autolink) << 11)
+            | (u32::from(autolink_code) << 12)
+            | (u32::from(hard_breaks) << 13)
+            | (u32::from(html_as_text) << 14)
+            | (u32::from(math_allow_suffix) << 15)
+            | (reveal_unit << 16)
+            | (missing_image << 17)
+            | (tentative << 19)
+            | (u32::from(has_extras) << 21)
+            | (u32::from(include_text_width) << 22)
+            | (u32::from(self.heading_level_offset) << 24);
+        let words: [u64; 7] = [
+            src_len as u64,
+            src_digest.0,
+            src_digest.1,
+            style_digest.0,
+            style_digest.1,
+            renderer_gen,
+            (u64::from(self.reveal.to_bits()) << 32) | u64::from(flags),
+        ];
+        let mut buf = [0u8; 56];
+        for (chunk, word) in buf.chunks_exact_mut(8).zip(words) {
+            chunk.copy_from_slice(&word.to_ne_bytes());
+        }
+        let mut h = memo::PairHasher::new();
+        h.write(&buf);
+        if has_extras {
+            include_text_width.then(|| style.text_width.map(style::hash::f32_bits)).hash(&mut h);
+            root_key.hash(&mut h);
+            self.block_keys.hash(&mut h);
+            self.highlights.hash(&mut h);
+            opt_doc_id.hash(&mut h);
+            opt_reveal_lines.hash(&mut h);
             let frame_keys = (
                 self.code_frame.as_ref().and(self.code_frame_key),
                 self.diagram_frame.as_ref().and(self.diagram_frame_key),
@@ -395,47 +492,10 @@ impl Markdown {
                 self.link_help.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_help)),
                 self.link_favicon.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_favicon)),
             );
-            let h = rune::memo::digest(&(
-                (
-                    SrcDigest(src_ref.len(), src_digest),
-                    StyleHash(style, include_text_width),
-                    root_key.as_deref(),
-                    &self.block_keys,
-                    &self.highlights,
-                    self.reveal.to_bits(),
-                    self.reveal_unit,
-                    self.dialect,
-                    renderer_gen,
-                ),
-                (
-                    [
-                        self.streaming_motion,
-                        self.stable_block_paths,
-                        self.tasks_read_only,
-                        self.link_menu,
-                        self.selectable,
-                        self.scroll_wide,
-                        self.wrap_code,
-                        self.wrap_anywhere,
-                        self.justify,
-                        settled_greedy_tail,
-                        self.windowed,
-                    ],
-                    if settled_greedy_tail || self.windowed { doc_id } else { None },
-                    self.reveal_lines.map(f32::to_bits),
-                    self.missing_image,
-                    self.tentative,
-                    self.heading_level_offset,
-                    frame_keys,
-                    link_ident,
-                ),
-            ));
-            rune::memo::cached(h, || self.render_uncached(style, borrowed_src, doc_id, fence_doc, settled_greedy_tail))
-        } else {
-            self.render_uncached(style, borrowed_src, doc_id, fence_doc, settled_greedy_tail)
-        };
-        let root = if let Some(k) = root_key { root.key(k) } else { root };
-        if let Some(live) = reveal_caret { root.reveal_caret_into(&live) } else { root }
+            frame_keys.hash(&mut h);
+            link_ident.hash(&mut h);
+        }
+        h.finish128()
     }
 
     fn render_uncached(
