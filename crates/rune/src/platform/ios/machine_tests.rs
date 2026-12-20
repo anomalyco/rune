@@ -965,7 +965,8 @@ fn host_resumed_while_app_backgrounded_waits_for_foreground() {
     let reattached = collect(&mut cold, Event::WindowAttached { viewport: (393.0, 852.0), scale: 3.0, dark: true, safe_area: [0.0; 4] });
     assert!(!reattached.iter().any(|e| matches!(e, Effect::SetVisible(_) | Effect::SetActive(_) | Effect::StartDisplayLink)));
     assert!(!cold.visible && !cold.active && !cold.can_draw());
-    let mut bg_cold = State { foreground: false, ..State::default() };
+    let mut bg_cold = State::default();
+    bg_cold.foreground = false;
     let bg_attached = collect(&mut bg_cold, Event::WindowAttached { viewport: (393.0, 852.0), scale: 3.0, dark: true, safe_area: [0.0; 4] });
     assert!(!bg_attached.iter().any(|e| matches!(e, Effect::SetVisible(_) | Effect::SetActive(_) | Effect::StartDisplayLink)));
     assert!(!bg_cold.visible && !bg_cold.active && !bg_cold.can_draw());
