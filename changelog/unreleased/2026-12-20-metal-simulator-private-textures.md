@@ -1,0 +1,1 @@
+- Fix `rune-gpu` direct Metal allocating sampled textures and `R8Unorm` Windfoil glyph atlases in `MTLStorageMode::Shared` on Apple simulator devices by excluding `target_abi = "sim"` and simulator Metal device names in `device_supports_shared_textures`, keeping `MTLStorageMode::Private` and staged GPU blits like paravirtual devices (#10598).

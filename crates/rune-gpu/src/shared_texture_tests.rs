@@ -1,7 +1,10 @@
 use crate::TextureDescriptor;
 use crate::types::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 
-use super::{device_supports_shared_textures, is_paravirtual_device, use_shared_texture};
+use super::{
+    device_supports_shared_textures, device_supports_shared_textures_for, is_paravirtual_device,
+    is_simulator_device, use_shared_texture,
+};
 
 fn desc(
     format: TextureFormat,
@@ -36,6 +39,23 @@ fn paravirtual_device_names_are_detected() {
 }
 
 #[test]
+fn simulator_device_names_are_detected() {
+    assert!(is_simulator_device("Apple iOS simulator GPU"));
+    assert!(is_simulator_device("Apple tvOS simulator GPU"));
+    assert!(is_simulator_device("Apple visionOS simulator GPU"));
+    assert!(is_simulator_device("APPLE IOS SIMULATOR GPU"));
+    assert!(is_simulator_device("simulator"));
+
+    assert!(!is_simulator_device("Apple M1"));
+    assert!(!is_simulator_device("Apple M4 Max"));
+    assert!(!is_simulator_device("Apple A18 Pro GPU"));
+    assert!(!is_simulator_device("Apple GPU"));
+    assert!(!is_simulator_device("Apple Paravirtual device"));
+    assert!(!is_simulator_device("Apple"));
+    assert!(!is_simulator_device(""));
+}
+
+#[test]
 fn paravirtual_devices_do_not_use_shared_textures_even_with_apple_family() {
     assert!(
         !device_supports_shared_textures(true, "Apple Paravirtual device"),
@@ -49,13 +69,15 @@ fn paravirtual_devices_do_not_use_shared_textures_even_with_apple_family() {
         !device_supports_shared_textures(false, "Apple Paravirtual device"),
         "non-Apple-family paravirtual GPU must keep Private textures"
     );
-    assert!(
+    assert_eq!(
         device_supports_shared_textures(true, "Apple M1"),
-        "physical Apple Silicon keeps Shared textures"
+        !cfg!(target_abi = "sim"),
+        "physical Apple Silicon keeps Shared textures outside simulator targets"
     );
-    assert!(
+    assert_eq!(
         device_supports_shared_textures(true, "Apple M4 Max"),
-        "physical Apple Silicon keeps Shared textures"
+        !cfg!(target_abi = "sim"),
+        "physical Apple Silicon keeps Shared textures outside simulator targets"
     );
     assert!(
         !device_supports_shared_textures(false, "Intel(R) Iris(TM) Plus Graphics"),
@@ -64,6 +86,46 @@ fn paravirtual_devices_do_not_use_shared_textures_even_with_apple_family() {
     assert!(
         !device_supports_shared_textures(false, "AMD Radeon Pro 5500M"),
         "discrete AMD GPU stays Private"
+    );
+}
+
+#[test]
+fn simulator_targets_and_devices_do_not_use_shared_textures_even_with_apple_family() {
+    assert!(
+        !device_supports_shared_textures(true, "Apple iOS simulator GPU"),
+        "iOS Simulator Metal GPU must keep Private textures even though it reports Apple1+"
+    );
+    assert!(
+        !device_supports_shared_textures(true, "Apple tvOS simulator GPU"),
+        "tvOS Simulator Metal GPU must keep Private textures"
+    );
+    assert!(
+        !device_supports_shared_textures(true, "Apple visionOS simulator GPU"),
+        "visionOS Simulator Metal GPU must keep Private textures"
+    );
+    assert!(
+        !device_supports_shared_textures(false, "Apple iOS simulator GPU"),
+        "non-Apple-family simulator GPU must keep Private textures"
+    );
+    assert!(
+        !device_supports_shared_textures_for(true, "Apple M4", true),
+        "simulator targets (`target_abi = \"sim\"`) must keep Private textures regardless of device name"
+    );
+    assert!(
+        !device_supports_shared_textures_for(true, "Apple GPU", true),
+        "simulator targets must keep Private textures even with generic Apple GPU names"
+    );
+    assert!(
+        !device_supports_shared_textures_for(true, "Apple iOS simulator GPU", false),
+        "simulator device names must keep Private textures even on non-simulator targets"
+    );
+    assert!(
+        device_supports_shared_textures_for(true, "Apple A18 Pro GPU", false),
+        "physical iOS Apple Silicon GPUs keep Shared textures"
+    );
+    assert!(
+        device_supports_shared_textures_for(true, "Apple M4", false),
+        "physical macOS Apple Silicon GPUs keep Shared textures"
     );
 }
 
@@ -86,12 +148,17 @@ fn sampled_atlases_follow_device_shared_texture_support() {
     );
     let bc7_srgb = desc(TextureFormat::Bc7RgbaUnormSrgb, U::TEXTURE_BINDING | U::COPY_DST, 1);
 
-    let apple_silicon = device_supports_shared_textures(true, "Apple M4");
-    let paravirtual = device_supports_shared_textures(true, "Apple Paravirtual device");
+    let apple_silicon = device_supports_shared_textures_for(true, "Apple M4", false);
+    let paravirtual = device_supports_shared_textures_for(true, "Apple Paravirtual device", false);
+    let ios_simulator_name =
+        device_supports_shared_textures_for(true, "Apple iOS simulator GPU", false);
+    let ios_simulator_target = device_supports_shared_textures_for(true, "Apple GPU", true);
 
     for sampled in [&glyph_atlas, &windfoil_atlas, &image_atlas, &outline_store, &stand_in, &astc_srgb, &bc7_srgb] {
         assert!(use_shared_texture(apple_silicon, sampled));
         assert!(!use_shared_texture(paravirtual, sampled));
+        assert!(!use_shared_texture(ios_simulator_name, sampled));
+        assert!(!use_shared_texture(ios_simulator_target, sampled));
     }
 
     // Colour render targets, pure GPU R8 render targets, storage, copy-source, multisampled,
@@ -129,5 +196,7 @@ fn sampled_atlases_follow_device_shared_texture_support() {
     for private in &always_private {
         assert!(!use_shared_texture(apple_silicon, private));
         assert!(!use_shared_texture(paravirtual, private));
+        assert!(!use_shared_texture(ios_simulator_name, private));
+        assert!(!use_shared_texture(ios_simulator_target, private));
     }
 }
