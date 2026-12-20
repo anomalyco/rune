@@ -58,6 +58,27 @@ fn try_alloc_row_acc(w: usize) -> Result<Vec<u32>, SvgError> {
     Ok(v)
 }
 
+/// Charges `4 * w * size_of::<u32>()` bytes against `budget` and fallibly allocates the vertical
+/// row-sum accumulator. Returns `None` without retaining any budget charge if `budget` denies the
+/// extra scratch (live or cumulative cap) or allocation fails, letting callers fall back to the
+/// zero-extra-scratch column-major pass.
+fn try_acquire_row_acc(w: usize, budget: &mut CompileBudget) -> Option<(Vec<u32>, u64)> {
+    let acc_bytes = w
+        .checked_mul(4 * core::mem::size_of::<u32>())
+        .filter(|&bytes| bytes <= isize::MAX as usize)
+        .and_then(|bytes| u64::try_from(bytes).ok())?;
+    if budget.charge_bytes(acc_bytes).is_err() {
+        return None;
+    }
+    match try_alloc_row_acc(w) {
+        Ok(acc) => Some((acc, acc_bytes)),
+        Err(_) => {
+            budget.release_bytes(acc_bytes);
+            None
+        }
+    }
+}
+
 /// Fallibly allocates a transparent `w x h` premultiplied RGBA8 `Pixmap`.
 pub(crate) fn try_new_pixmap(w: u32, h: u32) -> Result<Pixmap, SvgError> {
     let data = try_alloc_zeroed(checked_rgba_len(w, h)?)?;
@@ -82,7 +103,7 @@ pub(crate) fn try_clone_slice(src: &[u8]) -> Result<Vec<u8>, SvgError> {
 /// to a premultiplied RGBA8 `Pixmap`, charging working buffers against `budget` before allocation.
 ///
 /// On success returns the blurred `Pixmap`; the caller owns the returned pixmap's live byte charge
-/// (`src.data().len() as u64`), while the temporary scratch buffer is released before returning.
+/// (`src.data().len() as u64`), while temporary scratch buffers are released before returning.
 pub(crate) fn gaussian_blur(
     src: &Pixmap,
     std_x: f32,
@@ -147,30 +168,23 @@ pub(crate) fn gaussian_blur(
             return Err(e);
         }
     };
-    let mut acc = if dy > 1 {
-        match try_alloc_row_acc(w) {
-            Ok(v) => v,
-            Err(e) => {
-                drop(tmp);
-                drop(buf);
-                budget.release_bytes(byte_len.saturating_mul(2));
-                return Err(e);
-            }
-        }
-    } else {
-        Vec::new()
-    };
-
     if dx > 1 {
         box_blur_3pass_h_from(src.data(), &mut buf, &mut tmp, w, h, dx);
-        if dy > 1 {
-            box_blur_3pass_v(&mut buf, &mut tmp, &mut acc, w, h, dy);
+    }
+    if dy > 1 {
+        let mut row_acc = try_acquire_row_acc(w, budget);
+        let acc_slice = row_acc.as_mut().map(|(acc, _)| acc.as_mut_slice());
+        if dx > 1 {
+            box_blur_3pass_v(&mut buf, &mut tmp, acc_slice, w, h, dy);
+        } else {
+            box_blur_3pass_v_from(src.data(), &mut buf, &mut tmp, acc_slice, w, h, dy);
         }
-    } else {
-        box_blur_3pass_v_from(src.data(), &mut buf, &mut tmp, &mut acc, w, h, dy);
+        if let Some((acc, acc_bytes)) = row_acc {
+            drop(acc);
+            budget.release_bytes(acc_bytes);
+        }
     }
 
-    drop(acc);
     drop(tmp);
     budget.release_bytes(byte_len);
     Pixmap::from_premul_vec(src.width(), src.height(), buf).ok_or_else(|| {
@@ -324,15 +338,21 @@ fn box_blur_3pass_h_from(
 fn box_blur_3pass_v(
     buf: &mut Vec<u8>,
     tmp: &mut Vec<u8>,
-    acc: &mut [u32],
+    acc: Option<&mut [u32]>,
     w: usize,
     h: usize,
     d: usize,
 ) {
     let (t1, b1, t2, b2, t3, b3) = box_radii(d);
-    box_pass_v(buf, tmp, acc, w, h, t1, b1);
-    box_pass_v(tmp, buf, acc, w, h, t2, b2);
-    box_pass_v(buf, tmp, acc, w, h, t3, b3);
+    if let Some(acc) = acc {
+        box_pass_v(buf, tmp, acc, w, h, t1, b1);
+        box_pass_v(tmp, buf, acc, w, h, t2, b2);
+        box_pass_v(buf, tmp, acc, w, h, t3, b3);
+    } else {
+        box_pass_v_col(buf, tmp, w, h, t1, b1);
+        box_pass_v_col(tmp, buf, w, h, t2, b2);
+        box_pass_v_col(buf, tmp, w, h, t3, b3);
+    }
     core::mem::swap(buf, tmp);
 }
 
@@ -340,15 +360,21 @@ fn box_blur_3pass_v_from(
     src: &[u8],
     buf: &mut Vec<u8>,
     tmp: &mut Vec<u8>,
-    acc: &mut [u32],
+    acc: Option<&mut [u32]>,
     w: usize,
     h: usize,
     d: usize,
 ) {
     let (t1, b1, t2, b2, t3, b3) = box_radii(d);
-    box_pass_v(src, tmp, acc, w, h, t1, b1);
-    box_pass_v(tmp, buf, acc, w, h, t2, b2);
-    box_pass_v(buf, tmp, acc, w, h, t3, b3);
+    if let Some(acc) = acc {
+        box_pass_v(src, tmp, acc, w, h, t1, b1);
+        box_pass_v(tmp, buf, acc, w, h, t2, b2);
+        box_pass_v(buf, tmp, acc, w, h, t3, b3);
+    } else {
+        box_pass_v_col(src, tmp, w, h, t1, b1);
+        box_pass_v_col(tmp, buf, w, h, t2, b2);
+        box_pass_v_col(buf, tmp, w, h, t3, b3);
+    }
     core::mem::swap(buf, tmp);
 }
 
@@ -468,6 +494,63 @@ fn box_pass_v(
             }
             (None, None) => {
                 dst.extend(acc.iter().map(|&s| div_round_box(s, half_k, recip)));
+            }
+        }
+    }
+}
+
+/// Zero-extra-scratch column-major vertical box pass fallback (zero-padded edges, exact Q32
+/// reciprocal division), used when `CompileBudget` denies the `4 * w` `u32` row-sum accumulator.
+fn box_pass_v_col(
+    src: &[u8],
+    dst: &mut Vec<u8>,
+    w: usize,
+    h: usize,
+    top: usize,
+    bottom: usize,
+) {
+    if w == 0 || h == 0 {
+        dst.clear();
+        return;
+    }
+    let stride = w * 4;
+    dst.resize(stride * h, 0);
+    let k = (top + bottom + 1) as u32;
+    let half_k = k / 2;
+    let recip = box_recip(k);
+    let init_end = bottom.saturating_add(1).min(h);
+
+    for x in 0..w {
+        let col = x * 4;
+        let mut sum = [0u32; 4];
+        for dy in 0..init_end {
+            let px = &src[dy * stride + col..][..4];
+            sum[0] += u32::from(px[0]);
+            sum[1] += u32::from(px[1]);
+            sum[2] += u32::from(px[2]);
+            sum[3] += u32::from(px[3]);
+        }
+        for y in 0..h {
+            let out = &mut dst[y * stride + col..][..4];
+            out[0] = div_round_box(sum[0], half_k, recip);
+            out[1] = div_round_box(sum[1], half_k, recip);
+            out[2] = div_round_box(sum[2], half_k, recip);
+            out[3] = div_round_box(sum[3], half_k, recip);
+            if let Some(ry) = y.checked_sub(top) {
+                let px = &src[ry * stride + col..][..4];
+                sum[0] -= u32::from(px[0]);
+                sum[1] -= u32::from(px[1]);
+                sum[2] -= u32::from(px[2]);
+                sum[3] -= u32::from(px[3]);
+            }
+            if let Some(ay) = y.checked_add(bottom).and_then(|v| v.checked_add(1)) {
+                if ay < h {
+                    let px = &src[ay * stride + col..][..4];
+                    sum[0] += u32::from(px[0]);
+                    sum[1] += u32::from(px[1]);
+                    sum[2] += u32::from(px[2]);
+                    sum[3] += u32::from(px[3]);
+                }
             }
         }
     }
@@ -601,6 +684,13 @@ mod tests {
     #[test]
     fn box_recip_is_exact_across_all_kernels_and_sums() {
         assert_eq!(box_diameter(f32::MAX), 512);
+        assert_eq!(box_radii(0), (0, 0, 0, 0, 0, 0));
+        assert_eq!(box_radii(1), (0, 0, 0, 0, 0, 0));
+        assert_eq!(box_radii(2), (1, 0, 0, 1, 1, 1));
+        assert_eq!(box_radii(3), (1, 1, 1, 1, 1, 1));
+        assert_eq!(box_radii(4), (2, 1, 1, 2, 2, 2));
+        assert_eq!(box_radii(5), (2, 2, 2, 2, 2, 2));
+        assert_eq!(box_radii(512), (256, 255, 255, 256, 256, 256));
         let (_, _, _, _, l3, r3) = box_radii(512);
         assert_eq!(l3 + r3 + 1, 513);
 
@@ -649,6 +739,9 @@ mod tests {
             let mut acc = vec![99u32; w * 4];
             box_pass_v(&[], &mut dst_v, &mut acc, w, h, 0, 0);
             assert!(dst_v.is_empty());
+            let mut dst_col = vec![0xAA; 12];
+            box_pass_v_col(&[], &mut dst_col, w, h, 0, 0);
+            assert!(dst_col.is_empty());
         }
 
         let mut dst_h = Vec::new();
@@ -677,6 +770,11 @@ mod tests {
                         box_pass_v(&src, &mut dst_v, &mut acc, w, h, lo, hi);
                         ref_box_pass_v(&src, &mut ref_dst, w, h, lo, hi);
                         assert_eq!(dst_v, ref_dst, "box_pass_v mismatch w={w} h={h} d={d} ({lo},{hi})");
+
+                        dst_v.fill(0xCC);
+                        dst_v.push(0xEE);
+                        box_pass_v_col(&src, &mut dst_v, w, h, lo, hi);
+                        assert_eq!(dst_v, ref_dst, "box_pass_v_col mismatch w={w} h={h} d={d} ({lo},{hi})");
                     }
                 }
             }
@@ -715,6 +813,63 @@ mod tests {
                     budget.alloc_bytes_used = 0;
                     budget.peak_alloc_bytes = 0;
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn gaussian_blur_charges_row_acc_and_falls_back_under_tight_budget() {
+        let mut overflow_budget = CompileBudget::root();
+        assert!(try_acquire_row_acc(usize::MAX, &mut overflow_budget).is_none());
+        assert!(try_acquire_row_acc(isize::MAX as usize / 16 + 1, &mut overflow_budget).is_none());
+        assert_eq!(
+            (overflow_budget.live_alloc_bytes, overflow_budget.peak_alloc_bytes, overflow_budget.alloc_bytes_used),
+            (0, 0, 0)
+        );
+
+        for (w, h) in [(1, 8), (4, 4), (7, 5), (12, 2)] {
+            let raw = make_pattern(w, h, (w as u64) * 53 + (h as u64) * 29);
+            let pm = Pixmap::from_premul_vec(w as u32, h as u32, raw.clone()).unwrap();
+            let plane = raw.len() as u64;
+            let acc_bytes = (w * 16) as u64;
+
+            for (sx, sy) in [(0.0, 2.5), (1.8, 2.5), (2.2, 0.0)] {
+                let expected = ref_gaussian_blur(&raw, w, h, sx, sy);
+
+                // Generous budget: row-major vertical pass charges and releases `acc_bytes`.
+                let mut generous = CompileBudget::root();
+                let fast = gaussian_blur(&pm, sx, sy, &mut generous).unwrap();
+                assert_eq!(fast.data(), expected.as_slice());
+                let want_extra = if sy > 0.0 && h > 1 { acc_bytes } else { 0 };
+                assert_eq!(generous.live_alloc_bytes, plane);
+                assert_eq!(generous.peak_alloc_bytes, plane * 2 + want_extra);
+                assert_eq!(generous.alloc_bytes_used, plane * 2 + want_extra);
+                generous.release_bytes(plane);
+                assert_eq!(generous.live_alloc_bytes, 0);
+
+                // Tight live cap (`2 * plane`): falls back to zero-extra-scratch column-major pass.
+                let mut tight_live = CompileBudget::root();
+                tight_live.max_alloc_bytes = plane * 2;
+                let fallback_live = gaussian_blur(&pm, sx, sy, &mut tight_live).unwrap();
+                assert_eq!(fallback_live.data(), expected.as_slice());
+                assert_eq!(tight_live.live_alloc_bytes, plane);
+                assert_eq!(tight_live.peak_alloc_bytes, plane * 2);
+                assert_eq!(tight_live.alloc_bytes_used, plane * 2);
+                tight_live.release_bytes(plane);
+                assert_eq!(tight_live.live_alloc_bytes, 0);
+
+                // Tight cumulative churn cap (room for `2 * plane` only): also falls back cleanly.
+                let mut tight_churn = CompileBudget::root();
+                tight_churn.max_alloc_bytes = plane * 4 + acc_bytes;
+                let churn_cap = tight_churn.max_alloc_bytes * 4;
+                tight_churn.alloc_bytes_used = churn_cap - plane * 2;
+                let fallback_churn = gaussian_blur(&pm, sx, sy, &mut tight_churn).unwrap();
+                assert_eq!(fallback_churn.data(), expected.as_slice());
+                assert_eq!(tight_churn.live_alloc_bytes, plane);
+                assert_eq!(tight_churn.peak_alloc_bytes, plane * 2);
+                assert_eq!(tight_churn.alloc_bytes_used, churn_cap);
+                tight_churn.release_bytes(plane);
+                assert_eq!(tight_churn.live_alloc_bytes, 0);
             }
         }
     }
