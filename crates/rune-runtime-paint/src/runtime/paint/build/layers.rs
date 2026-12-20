@@ -293,10 +293,40 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
             );
         }
         if rounded.is_some() || own_round.is_some() {
-            self.open_rounded_clip_layers_cold(
-                i, [r[0], r[1], w, h], open_cache, skip_paint, paint_visible_alpha,
-                clip, fade, fade_origin, rounded, &mut own_round, layers,
-            );
+            // Under `SpatialNode`, `clip == NO_CLIP` in content-local space, so `intersect(clip, mask)`
+            // stays non-empty offscreen. Drop `rounded` (keeping the rectangular `cut`) when strictly
+            // disjoint from the active bounded `cull_local_rect` so descendants inherit `rounded = None`.
+            if let Some(cull) = self.paint.spatial.active_cull_local_rect()
+                && !visible && !in_cache && !open_cache
+                && node_turn.is_none() && own_turn.is_none() && pmod.turn == 0
+                && !is_flight && layers.is_empty() && (sc - 1.0).abs() <= 1e-5
+                && self.paint.retained_capture_cull_px().is_none()
+            {
+                let n = self.tree.node(i);
+                if n.above.is_none() && !n.vis_flags.raise() && !n.vis.has_surface()
+                    && n.vis.cold.get().is_none_or(|vc| {
+                        vc.backdrop_blur <= 0.0 && vc.effect.is_none() && vc.alpha_cast == 0
+                            && !vc.clip_in_scroll && vc.cutouts.is_empty()
+                            && vc.mask.is_none() && vc.motion_blur.is_none()
+                    })
+                    && !self.motion.has_retreating_shadows(n.id)
+                {
+                    let mut cut = *clip;
+                    if let Some((mask, _)) = *rounded { cut = intersect(cut, mask); }
+                    if let Some((mask, _)) = own_round { cut = intersect(cut, mask); }
+                    if spatial::rect_disjoint_from_cull(cut, cull, m.max(2.0)) {
+                        *clip = cut;
+                        *rounded = None;
+                        own_round = None;
+                    }
+                }
+            }
+            if rounded.is_some() || own_round.is_some() {
+                self.open_rounded_clip_layers_cold(
+                    i, [r[0], r[1], w, h], open_cache, skip_paint, paint_visible_alpha,
+                    clip, fade, fade_origin, rounded, &mut own_round, layers,
+                );
+            }
         }
         let drop_shadow_layer_idx = self.maybe_open_drop_shadow_layer(i, pinh, pcold_buf, [r[0], r[1], w, h], sc * s, skip_paint, paint_visible_alpha, clip, fade, fade_origin, rounded, layers);
         let n = self.tree.node(i);

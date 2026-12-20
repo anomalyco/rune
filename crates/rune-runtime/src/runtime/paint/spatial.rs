@@ -36,6 +36,10 @@ const PROMOTE_INITIAL_TTL: u16 = 60;
 /// inside `MAX_SPATIAL_NODES = 256` for scrollports and sticky headers).
 #[doc(hidden)] pub const MAX_PROMOTED_LIVE_RECTS: usize = 16;
 
+/// `PaintKeep` reuse mode under the active spatial scope: exact, cull-shifted, or disallowed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[doc(hidden)] pub enum SpatialKeepReuse { Exact, CullShifted([f32; 4], [f32; 4]), None }
+
 /// Role of a non-identity [`SpatialEntry`] in the per-frame CPU spatial tree.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -384,6 +388,12 @@ impl SpatialTree {
         }
         default_vp
     }
+    /// Finite, bounded, non-empty `cull_local_rect` of the innermost non-`LiveRect` active scope.
+    #[inline] #[doc(hidden)] pub fn active_cull_local_rect(&self) -> Option<[f32; 4]> {
+        if self.needs_retry { return None; }
+        let c = self.active_stack.iter().rev().find_map(|&(_, s)| self.entries.get(usize::from(s)).filter(|e| !e.is_live_rect()).map(|e| e.cull_local_rect))?;
+        bounded_non_empty_cull(c).then_some(c)
+    }
 
     #[inline] #[doc(hidden)] pub fn find_vp_parent_sid(&self, vp_idx: usize) -> Option<u16> {
         self.active_stack.iter().rev().find_map(|&(o, s)| (o == vp_idx).then(|| self.entries[usize::from(s)].parent))
@@ -404,18 +414,24 @@ impl SpatialTree {
         for d in 0..len { self.cur_node_sid[i + d] = self.prev_node_sid.get(o + d).copied().unwrap_or(0); }
     }
 
-    /// Whether `PaintKeep` may reuse old node `o` at `node_idx` under the current spatial scope
-    /// without stale `spatial_id` tags or missing children after a shifted local cull window.
-    #[inline(always)] #[doc(hidden)] pub fn can_reuse_keep_node(&self, node_idx: usize, o: usize) -> bool {
+    /// Classifies whether `PaintKeep` may reuse old node `o` at `node_idx` under the active scope.
+    #[inline(always)] #[doc(hidden)] pub fn keep_reuse_mode(&self, node_idx: usize, o: usize) -> SpatialKeepReuse {
         let cur_sid = self.cur_sid();
-        if cur_sid == 0 && !self.prev_had_spatial { return true; }
-        if self.is_owner_of_top(node_idx) || self.prev_sid_of(o) != cur_sid { return false; }
-        if cur_sid == 0 { return true; }
+        if cur_sid == 0 && !self.prev_had_spatial { return SpatialKeepReuse::Exact; }
+        if self.needs_retry || self.is_owner_of_top(node_idx) || self.prev_sid_of(o) != cur_sid { return SpatialKeepReuse::None; }
+        if cur_sid == 0 { return SpatialKeepReuse::Exact; }
         match (self.entries.get(usize::from(cur_sid)), self.prev_scopes.get(usize::from(cur_sid))) {
-            (Some(e), Some(ps)) => ps.node_id == e.node_id && ps.parent == e.parent && ps.kind == e.kind && ps.outline_glide == e.outline_glide && ps.cull_local_rect.map(f32::to_bits) == e.cull_local_rect.map(f32::to_bits),
-            _ => false,
+            (Some(e), Some(ps)) if ps.node_id == e.node_id && ps.parent == e.parent && ps.kind == e.kind && ps.outline_glide == e.outline_glide => {
+                if ps.cull_local_rect.map(f32::to_bits) == e.cull_local_rect.map(f32::to_bits) { SpatialKeepReuse::Exact }
+                else if e.is_scroll() && bounded_non_empty_cull(ps.cull_local_rect) && bounded_non_empty_cull(e.cull_local_rect) { SpatialKeepReuse::CullShifted(ps.cull_local_rect, e.cull_local_rect) }
+                else { SpatialKeepReuse::None }
+            }
+            _ => SpatialKeepReuse::None,
         }
     }
+    /// Whether `PaintKeep` may reuse old node `o` at `node_idx` under the current spatial scope
+    /// without stale `spatial_id` tags or missing children after a shifted local cull window.
+    #[inline(always)] #[doc(hidden)] pub fn can_reuse_keep_node(&self, node_idx: usize, o: usize) -> bool { matches!(self.keep_reuse_mode(node_idx, o), SpatialKeepReuse::Exact) }
 
     /// Enables horizontal cull padding for widening vertical-only scrollports during live-size motion.
     #[inline] #[doc(hidden)] pub fn sync_live_resize_x(&mut self, springs: bool, live_layout_gen: u64) {
@@ -763,6 +779,9 @@ fn eval_sticky(st: &SpatialSticky, p_off_pt: [f64; 2], slots: &[FlattenSlot]) ->
     [f64::from(dx), f64::from(dy)]
 }
 
+#[inline(always)] fn bounded_non_empty_cull(c: [f32; 4]) -> bool { c[2] > c[0] && c[3] > c[1] && c.iter().all(|v| v.is_finite() && v.abs() < OPEN_EDGE) }
+/// True when `c` is non-empty, `r` is finite, and `r` lies strictly outside `c` by `> pad` px.
+#[inline(always)] #[doc(hidden)] pub fn rect_disjoint_from_cull(r: [f32; 4], c: [f32; 4], pad: f32) -> bool { c[2] > c[0] && c[3] > c[1] && r.iter().all(|v| v.is_finite()) && (r[2] < c[0] - pad || r[0] > c[2] + pad || r[3] < c[1] - pad || r[1] > c[3] + pad) }
 #[inline(always)] #[doc(hidden)] pub fn has_nonzero_fade(f: [f32; 4]) -> bool {
     (f[0].to_bits() | f[1].to_bits() | f[2].to_bits() | f[3].to_bits()) != 0
 }

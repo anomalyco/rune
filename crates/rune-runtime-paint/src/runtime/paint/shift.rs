@@ -714,7 +714,7 @@ fn mark_own_inh_handle_chain(nodes: &[Node], shift: &mut [ShiftRec], idx: usize,
 }
 
 #[inline]
-fn has_x_expanding_text(nodes: &[Node]) -> bool {
+#[doc(hidden)] pub fn has_x_expanding_text(nodes: &[Node]) -> bool {
     nodes.iter().any(|n| {
         n.text_spec().is_some_and(|sp| {
             !sp.cold.line_layouts.is_empty()

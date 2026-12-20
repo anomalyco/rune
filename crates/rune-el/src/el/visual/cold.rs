@@ -357,6 +357,30 @@ impl VisualCold {
         #[cfg(not(feature = "media"))]
         { false }
     }
+
+    /// True when only finite, non-negative `clip_radius` and/or `clip_corners` are populated and
+    /// every other field across `VisualCold`, `VisualRare`, and `VisualRareExtra` holds its default.
+    #[inline]
+    #[doc(hidden)] pub fn is_clip_only(&self) -> bool {
+        let Self {
+            rare, icon, clip, hover_fill, press_fill, group_opacity, clip_radius, clip_axes,
+            clip_in_scroll, clip_fade_while_moving, clip_to_content, icon_inked, icon_one_color,
+            hover_alone, mirror_rtl,
+        } = self;
+        let inline_ok = (*clip_radius).is_none_or(|r| r.is_finite() && r >= 0.0)
+            && icon.is_none() && clip.is_none() && hover_fill.is_none() && press_fill.is_none()
+            && group_opacity.is_none() && *clip_axes == ClipAxes::Both && !*clip_in_scroll
+            && !*clip_fade_while_moving && !*clip_to_content && !*icon_inked && !*icon_one_color
+            && !*hover_alone && !*mirror_rtl;
+        if !inline_ok { return false; }
+        match rare.get() {
+            None => clip_radius.is_some(),
+            Some(r) => {
+                let (rare_ok, has_corners) = r.is_clip_only();
+                rare_ok && (clip_radius.is_some() || has_corners)
+            }
+        }
+    }
 }
 
 #[inline]
@@ -374,6 +398,26 @@ impl VisualRare {
     #[inline(always)]
     #[doc(hidden)] pub fn shadow_is_alpha_cast(&self, slot: usize) -> bool {
         slot < 16 && (self.alpha_cast & (1u16 << slot)) != 0
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_clip_only(&self) -> (bool, bool) {
+        let Self {
+            extra, shadows, hover_motion, press_motion, offset_motion, radial, border_sides,
+            group_color, origin, offset, layer_opacity, icon_turn, alpha_cast, motion_intent,
+            paint_order, hover_motion_default, border_layout, shadow_outside, hover_pointer_only,
+            no_offset_snap, instant_motion,
+        } = self;
+        let ok = shadows.is_empty() && hover_motion.is_none() && press_motion.is_none()
+            && offset_motion.is_none() && radial.is_none() && border_sides.is_none()
+            && group_color.is_none() && origin.is_none() && *offset == [0.0; 2]
+            && *layer_opacity == 1.0 && *icon_turn == 0.0 && *alpha_cast == 0
+            && *motion_intent == crate::el::motion::MotionIntent::NONE && *paint_order == 0
+            && !*hover_motion_default && !*border_layout && !*shadow_outside
+            && !*hover_pointer_only && !*no_offset_snap && !*instant_motion;
+        if !ok { return (false, false); }
+        extra.get().map_or((true, false), VisualRareExtra::is_clip_only)
     }
 
     /// Retained heap bytes owned directly by this `VisualRare` box (excluding its enclosing `Rc`
@@ -403,6 +447,68 @@ impl VisualRare {
 }
 
 impl VisualRareExtra {
+    #[cold]
+    #[inline(never)]
+    fn is_clip_only(&self) -> (bool, bool) {
+        let Self {
+            #[cfg(feature = "media")] surface,
+            surface_place, border_bottom, border_linear, border_dash, border_dash_phase,
+            blur_motion, clip_corners, cutouts, icon_stroke_scale, icon_anim_rate, icon_playback,
+            gradient, outline, shape, shape_builder, grid, grid_caret_color, grid_color, dot_cycle,
+            pixels, pixels_fit, pixels_wrap, pixels_tint, web_image, image_filter, image_menu,
+            effect, shader, backdrop_blur, backdrop_color_matrix, hover_within, group_fill,
+            group_border, hover_share, group_focus, group_motion, cache_key, scale_motion,
+            rotate_motion, rotate_y_motion, rotate_x_motion, child_exit, child_exit_motion,
+            child_exit_opacity_motion, enter_delay, exit_delay, flight_fit, flight_in_place,
+            launch_fill, hold_landing, row_face, adaptive_stream, press_color, hover_border,
+            press_border, brightness, hover_brightness, press_brightness, hover_scale, group_scale,
+            hover_radius, group_radius, brightness_motion, color_matrix, ignores_invert_colors,
+            blend_mode, layer_filter, layer_mips, paint_contain, motion_snaps, reflow_motion,
+            glide_wrap, reflow_turn, hairline, growth_card, paint_alpha, blur, rotate, rotate_y,
+            rotate_x, perspective, slant, affine, transform_3d, mask, motion_blur, mark,
+            screen_units, screen_box, no_occlude,
+        } = self;
+        #[cfg(feature = "media")]
+        let surface_ok = surface.is_none();
+        #[cfg(not(feature = "media"))]
+        let surface_ok = true;
+        let ok = surface_ok
+            && (*clip_corners).is_none_or(|cs| cs.iter().all(|c| c.is_finite() && *c >= 0.0))
+            && *surface_place == crate::SurfacePlace::CENTRED && border_bottom.is_none()
+            && border_linear.is_none() && border_dash.is_none() && *border_dash_phase == 0.0
+            && blur_motion.is_none() && cutouts.is_empty() && *icon_stroke_scale == 1.0
+            && *icon_anim_rate == crate::AnimRate::ICON_DEFAULT
+            && *icon_playback == crate::AnimPlayback::AUTO && gradient.is_none()
+            && outline.is_none() && shape.is_none() && shape_builder.is_none() && grid.is_none()
+            && grid_caret_color.is_none() && grid_color.is_none() && dot_cycle.is_none()
+            && pixels.is_none() && pixels_fit.is_none() && pixels_wrap.is_none()
+            && pixels_tint.is_none() && web_image.is_none()
+            && *image_filter == crate::ImageFilter::Linear && image_menu.is_none()
+            && effect.is_none() && shader.is_none() && *backdrop_blur == 0.0
+            && backdrop_color_matrix.is_none() && hover_within.is_none() && group_fill.is_none()
+            && group_border.is_none() && hover_share.is_none() && group_focus.is_none()
+            && group_motion.is_none() && cache_key.is_none() && scale_motion.is_none()
+            && rotate_motion.is_none() && rotate_y_motion.is_none() && rotate_x_motion.is_none()
+            && child_exit.is_none() && child_exit_motion.is_none()
+            && child_exit_opacity_motion.is_none() && *enter_delay == 0.0 && *exit_delay == 0.0
+            && *flight_fit == FlightFit::Cover && !*flight_in_place && launch_fill.is_none()
+            && !*hold_landing && row_face.is_none() && adaptive_stream.is_none()
+            && press_color.is_none() && hover_border.is_none() && press_border.is_none()
+            && *brightness == 1.0 && hover_brightness.is_none() && press_brightness.is_none()
+            && hover_scale.is_none() && group_scale.is_none() && hover_radius.is_none()
+            && group_radius.is_none() && brightness_motion.is_none() && color_matrix.is_none()
+            && ignores_invert_colors.is_none()
+            && *blend_mode == crate::blend_mode::BlendMode::Normal
+            && *layer_filter == crate::LayerFilter::Linear && !*layer_mips
+            && paint_contain.is_none() && !*motion_snaps && !*reflow_motion && !*glide_wrap
+            && reflow_turn.is_none() && !*hairline && growth_card.is_none() && *paint_alpha == 1.0
+            && *blur == 0.0 && *rotate == 0.0 && *rotate_y == 0.0 && *rotate_x == 0.0
+            && *perspective == 0.0 && *slant == 0.0 && affine.is_none() && transform_3d.is_none()
+            && mask.is_none() && motion_blur.is_none() && *mark == 0
+            && *screen_units == crate::el::ScreenUnitOverride::INHERIT && !*screen_box
+            && !*no_occlude;
+        (ok, clip_corners.is_some())
+    }
     /// Retained heap bytes owned by this `VisualRareExtra` box (excluding the enclosing `Rc`
     /// header).
     #[doc(hidden)] pub fn retained_bytes(&self) -> usize {
@@ -923,5 +1029,94 @@ mod pool_tests {
         let cleared = with_mask.clone().clear_mask();
         assert!(with_mask.vis.cold.mask.is_some());
         assert!(cleared.vis.cold.mask.is_none());
+    }
+
+    #[test]
+    fn visual_cold_is_clip_only_rejects_every_other_field() {
+        assert!(!VisualCold::EMPTY.is_clip_only());
+        assert!(crate::el::el().clip_rounded(6.0).vis.cold.get().unwrap().is_clip_only());
+        assert!(crate::el::el().clip_rounded(0.0).vis.cold.get().unwrap().is_clip_only());
+        assert!(crate::el::el().border(1.0, Color::WHITE).clip_rounded(6.0).vis.cold.get().unwrap().is_clip_only());
+        assert!(crate::el::el().clip_corners([5.5, 5.5, 0.0, 0.0]).vis.cold.get().unwrap().is_clip_only());
+
+        let base = || {
+            let mut c = VisualCold::EMPTY.clone();
+            c.clip_radius = Some(6.0);
+            c
+        };
+        let reject = |label: &str, f: fn(&mut VisualCold)| {
+            let mut c = base();
+            f(&mut c);
+            assert!(!c.is_clip_only(), "expected is_clip_only() == false for {label}");
+        };
+        reject("clip_radius_nan", |c| c.clip_radius = Some(f32::NAN));
+        reject("clip_radius_inf", |c| c.clip_radius = Some(f32::INFINITY));
+        reject("clip_radius_neg", |c| c.clip_radius = Some(-1.0));
+        reject("clip_corners_nan", |c| c.clip_corners = Some([f32::NAN, 0.0, 0.0, 0.0]));
+        reject("clip_corners_neg", |c| c.clip_corners = Some([-0.5, 0.0, 0.0, 0.0]));
+        reject("clip", |c| c.clip = Some([0.0; 4]));
+        reject("clip_axes", |c| c.clip_axes = ClipAxes::X);
+        reject("clip_in_scroll", |c| c.clip_in_scroll = true);
+        reject("clip_fade_while_moving", |c| c.clip_fade_while_moving = true);
+        reject("clip_to_content", |c| c.clip_to_content = true);
+        reject("hover_fill", |c| c.hover_fill = Some(Color::WHITE));
+        reject("press_fill", |c| c.press_fill = Some(Color::WHITE));
+        reject("group_opacity", |c| c.group_opacity = Some([0.5, 1.0]));
+        reject("icon_inked", |c| c.icon_inked = true);
+        reject("icon_one_color", |c| c.icon_one_color = true);
+        reject("hover_alone", |c| c.hover_alone = true);
+        reject("mirror_rtl", |c| c.mirror_rtl = true);
+        reject("layer_opacity", |c| c.layer_opacity = 0.5);
+        reject("offset", |c| c.offset = [1.0, 0.0]);
+        reject("origin", |c| c.origin = Some([0.0, 0.0]));
+        reject("alpha_cast", |c| c.alpha_cast = 1);
+        reject("paint_order", |c| c.paint_order = 1);
+        reject("border_sides", |c| c.border_sides = Some([1.0; 4]));
+        reject("border_layout", |c| c.border_layout = true);
+        reject("shadow_outside", |c| c.shadow_outside = true);
+        reject("hover_pointer_only", |c| c.hover_pointer_only = true);
+        reject("no_offset_snap", |c| c.no_offset_snap = true);
+        reject("instant_motion", |c| c.instant_motion = true);
+        reject("hover_motion_default", |c| c.hover_motion_default = true);
+        reject("group_color", |c| c.group_color = Some(Color::WHITE));
+        reject("icon_turn", |c| c.icon_turn = 0.1);
+        reject("motion_intent", |c| c.motion_intent = crate::el::motion::MotionIntent::OVERSHOOT);
+        reject("blur", |c| c.blur = 2.0);
+        reject("backdrop_blur", |c| c.backdrop_blur = 4.0);
+        reject("paint_alpha", |c| c.paint_alpha = 0.5);
+        reject("brightness", |c| c.brightness = 1.2);
+        reject("rotate", |c| c.rotate = 0.25);
+        reject("rotate_x", |c| c.rotate_x = 0.1);
+        reject("rotate_y", |c| c.rotate_y = 0.1);
+        reject("perspective", |c| c.perspective = 500.0);
+        reject("slant", |c| c.slant = 0.1);
+        reject("paint_contain", |c| c.paint_contain = Some(PaintContain::SelfOrigin));
+        reject("blend_mode", |c| c.blend_mode = crate::blend_mode::BlendMode::Multiply);
+        reject("layer_filter", |c| c.layer_filter = crate::LayerFilter::Nearest);
+        reject("layer_mips", |c| c.layer_mips = true);
+        reject("cutouts", |c| c.cutouts.push([4.0, 4.0, 1.0, 2.0]));
+        reject("motion_snaps", |c| c.motion_snaps = true);
+        reject("reflow_motion", |c| c.reflow_motion = true);
+        reject("glide_wrap", |c| c.glide_wrap = true);
+        reject("hairline", |c| c.hairline = true);
+        reject("growth_card", |c| c.growth_card = Some([0.0, 10.0]));
+        reject("mark", |c| c.mark = 1);
+        reject("screen_box", |c| c.screen_box = true);
+        reject("no_occlude", |c| c.no_occlude = true);
+        reject("cache_key", |c| c.cache_key = Some(1));
+        reject("ignores_invert_colors", |c| c.ignores_invert_colors = Some(true));
+        reject("border_bottom", |c| c.border_bottom = Some(Color::WHITE));
+        reject("border_dash", |c| c.border_dash = Some([2.0, 2.0]));
+        reject("border_dash_phase", |c| c.border_dash_phase = 1.0);
+        reject("enter_delay", |c| c.enter_delay = 0.1);
+        reject("exit_delay", |c| c.exit_delay = 0.1);
+        reject("flight_in_place", |c| c.flight_in_place = true);
+        reject("hold_landing", |c| c.hold_landing = true);
+        reject("icon_stroke_scale", |c| c.icon_stroke_scale = 2.0);
+        reject("color_matrix", |c| c.color_matrix = Some(Box::new(crate::color_matrix::ColorMatrix::invert(1.0))));
+        assert!(!crate::el::el().clip_rounded(6.0).shadow(1.0, 2.0, Color::WHITE).vis.cold.get().unwrap().is_clip_only());
+        assert!(!crate::el::el().clip_rounded(6.0).mask_fade_x(0.1, 0.1).vis.cold.get().unwrap().is_clip_only());
+        assert!(!crate::el::el().clip_rounded(6.0).outline(1.0, 2.0, Color::WHITE).vis.cold.get().unwrap().is_clip_only());
+        assert!(!crate::el::el().clip_rounded(6.0).scale_xy(2.0, 1.0).vis.cold.get().unwrap().is_clip_only());
     }
 }
