@@ -9,7 +9,7 @@ use rune::{
     PresentWorkerTiming,
 };
 
-use crate::json_fmt::{write_json_str, write_ns_as_us, write_u64};
+use crate::json_fmt::{ScratchWriter, write_json_str, write_ns_as_us, write_u64};
 
 use super::{ChromeTraceRecorder, TraceEventKind};
 
@@ -211,7 +211,7 @@ impl ChromeTraceRecorder {
 /// Serializes one `PipelineBuildTrace` as a Chrome Trace complete duration span (`ph: "X"`,
 /// `cat: "gpu.pipeline"`) on the UI track (`tid_ui`) or `"EffectWarm"` track (`tid_warm`).
 pub(super) fn write_pipeline_build_json(
-    out: &mut impl Write,
+    out: &mut ScratchWriter<'_>,
     ts_ns: u64,
     ev: PipelineBuildTrace,
     pid: u64,
@@ -245,7 +245,7 @@ pub(super) fn write_pipeline_build_json(
 /// Serializes one `LayerTargetAllocTrace` as a Chrome Trace instant marker (`ph: "i"`, `s: "t"`,
 /// `cat: "gpu.layer"`) on the UI track (`tid_ui`).
 pub(super) fn write_layer_target_alloc_json(
-    out: &mut impl Write,
+    out: &mut ScratchWriter<'_>,
     ts_ns: u64,
     ev: LayerTargetAllocTrace,
     pid: u64,
@@ -284,7 +284,7 @@ pub(super) fn write_layer_target_alloc_json(
 /// Serializes one `PresentWaitTrace` as a Chrome Trace complete duration span (`ph: "X"`) on the
 /// UI track (`cat: "frame.acquire"`) or `"PresentWorker"` track (`cat: "gpu.present"`).
 pub(super) fn write_present_wait_json(
-    out: &mut impl Write,
+    out: &mut ScratchWriter<'_>,
     ts_ns: u64,
     ev: PresentWaitTrace,
     pid: u64,
