@@ -4,7 +4,8 @@
 use std::mem::size_of;
 use std::sync::Arc;
 
-use rune_alloc::{SmallBuf, SmallVec};
+use rune_alloc::SmallVec;
+use rune_core::FxHashSet;
 
 use super::super::*;
 use super::{
@@ -13,6 +14,85 @@ use super::{
 };
 
 const INITIAL_QUAD_CAP: usize = 64;
+/// Threshold above which parent-composite membership switches from linear scan to `FxHashSet`.
+const PARENT_HASH_THRESHOLD: usize = 16;
+
+struct ParentBindEnv<'a> {
+    device: &'a rune_gpu::Device,
+    layout: &'a rune_gpu::BindGroupLayout,
+    globals: &'a rune_gpu::Buffer,
+    spatial: &'a rune_gpu::Buffer,
+    outlines: Option<&'a rune_gpu::Texture>,
+    atlas: &'a rune_gpu::Texture,
+    sampler: &'a rune_gpu::Sampler,
+    slabs: &'a slab::LayerSlabs,
+}
+
+fn push_unique_parent(
+    needed: &mut SmallVec<(u64, u32), 8>,
+    set: &mut FxHashSet<(u64, u32)>,
+    key: (u64, u32),
+) {
+    if set.is_empty() {
+        if needed.contains(&key) {
+            return;
+        }
+        if needed.len() >= PARENT_HASH_THRESHOLD {
+            set.extend(needed.iter().copied());
+            set.insert(key);
+        }
+        needed.push(key);
+    } else if set.insert(key) {
+        needed.push(key);
+    }
+}
+
+/// Inserts missing `(parent_key, BindGroup)` entries for `needed` (already deduplicated; `list`
+/// already retained to a subset of `needed` with unique keys). Uses `scratch` only when
+/// `list.len() > PARENT_HASH_THRESHOLD`.
+fn ensure_parent_composites(
+    env: &ParentBindEnv<'_>,
+    texture: &rune_gpu::Texture,
+    needed: &[(u64, u32)],
+    list: &mut Vec<((u64, u32), rune_gpu::BindGroup)>,
+    scratch: &mut FxHashSet<(u64, u32)>,
+) {
+    let existing = list.len();
+    if existing >= needed.len() {
+        return;
+    }
+    list.reserve(needed.len() - existing);
+    let use_set = existing > PARENT_HASH_THRESHOLD;
+    if use_set {
+        scratch.clear();
+        scratch.extend(list.iter().map(|(k, _)| *k));
+    }
+    for &key in needed {
+        let present = if existing == 0 {
+            false
+        } else if use_set {
+            scratch.contains(&key)
+        } else {
+            list[..existing].iter().any(|(k, _)| *k == key)
+        };
+        if present {
+            continue;
+        }
+        let parent_proj = env.slabs.projection_binding(key.1);
+        let bg = slab::bind_group(
+            env.device,
+            env.layout,
+            env.globals,
+            env.spatial,
+            env.outlines,
+            env.atlas,
+            texture,
+            env.sampler,
+            parent_proj,
+        );
+        list.push((key, bg));
+    }
+}
 
 #[inline]
 pub(super) fn scratch_size_fits(have: [u32; 2], need: [u32; 2]) -> bool {
@@ -39,182 +119,116 @@ impl LayersBlurAtlasRebindFxExt for crate::Renderer {
         let primary_gen = fx.blur_pool.primary_gen();
         let work_gen = fx.blur_pool.work_gen();
         let active_pages = fx.blur_atlas.active_pages;
+        let blur_pool = &fx.blur_pool;
+        let plan = &fx.plan;
+        let targets = &fx.targets;
+        let env = ParentBindEnv {
+            device,
+            layout: &self.bind_layout,
+            globals: &self.globals,
+            spatial: &self.spatial_buf,
+            outlines: self.uber.outlines(),
+            atlas: &self.atlas,
+            sampler: &self.image_sampler,
+            slabs: &fx.slabs,
+        };
 
         let mut needed_parents: SmallVec<(u64, u32), 8> = SmallVec::new();
+        let mut parent_set: FxHashSet<(u64, u32)> = FxHashSet::default();
         for page_idx in 0..active_pages {
             needed_parents.clear();
-            let tile_count = fx.blur_atlas.pages[page_idx].tiles.len();
-            for ti in 0..tile_count {
-                let layer_idx = fx.blur_atlas.pages[page_idx].tiles[ti].layer_index;
-                let mut cur = fx.plan[layer_idx].parent;
+            parent_set.clear();
+            for tile in &fx.blur_atlas.pages[page_idx].tiles {
+                let mut cur = plan[tile.layer_index].parent;
                 while let Some(p) = cur {
                     if let Some((pp_idx, _)) = fx.blur_atlas.lookup(p) {
-                        let slab_idx = fx.blur_atlas.pages[pp_idx]
-                            .capture
-                            .slab_slot
-                            .index();
-                        let key = (ATLAS_PARENT_ID, slab_idx);
-                        if !needed_parents.contains(&key) {
-                            needed_parents.push(key);
-                        }
+                        let slab_idx = fx.blur_atlas.pages[pp_idx].capture.slab_slot.index();
+                        push_unique_parent(&mut needed_parents, &mut parent_set, (ATLAS_PARENT_ID, slab_idx));
                         break;
                     }
-                    if let Some(pt) = fx.targets.get(p).and_then(Option::as_ref) {
-                        let key = (pt.identity, pt.slab_slot.index());
-                        if !needed_parents.contains(&key) {
-                            needed_parents.push(key);
-                        }
+                    if let Some(pt) = targets.get(p).and_then(Option::as_ref) {
+                        push_unique_parent(&mut needed_parents, &mut parent_set, (pt.identity, pt.slab_slot.index()));
                         break;
                     }
-                    cur = fx.plan[p].parent;
+                    cur = plan[p].parent;
                 }
             }
 
-            let needs_main_rebind = fx.blur_atlas.pages[page_idx].composite_binding != bindings;
-            let needs_parent_rebind = needs_main_rebind
-                || fx.blur_atlas.pages[page_idx].composite_slab_gen != slab_gen;
+            let page = &mut fx.blur_atlas.pages[page_idx];
+            let needs_main_rebind = page.composite_binding != bindings;
+            let needs_parent_rebind = needs_main_rebind || page.composite_slab_gen != slab_gen;
             if needs_main_rebind {
-                let bg = Self::bind_group(
-                    device,
-                    &self.bind_layout,
-                    &self.globals,
-                    &self.spatial_buf,
-                    self.uber.outlines(),
-                    &self.atlas,
-                    &fx.blur_atlas.pages[page_idx].texture,
-                    &self.image_sampler,
+                page.main_composite = Self::bind_group(
+                    env.device,
+                    env.layout,
+                    env.globals,
+                    env.spatial,
+                    env.outlines,
+                    env.atlas,
+                    &page.texture,
+                    env.sampler,
                     None,
                 );
-                let page = &mut fx.blur_atlas.pages[page_idx];
-                page.main_composite = bg;
                 page.composite_binding = bindings;
             }
             if needs_parent_rebind {
-                let page = &mut fx.blur_atlas.pages[page_idx];
                 page.parent_composites.clear();
                 page.direct_parent_composites.clear();
                 page.reduced_parent_composites.clear();
                 page.composite_slab_gen = slab_gen;
+            } else if !parent_set.is_empty() {
+                page.parent_composites.retain(|(k, _)| parent_set.contains(k));
+                page.direct_parent_composites.retain(|(k, _)| parent_set.contains(k));
+                page.reduced_parent_composites.retain(|(k, _)| parent_set.contains(k));
             } else {
-                let page = &mut fx.blur_atlas.pages[page_idx];
                 page.parent_composites.retain(|(k, _)| needed_parents.contains(k));
                 page.direct_parent_composites.retain(|(k, _)| needed_parents.contains(k));
                 page.reduced_parent_composites.retain(|(k, _)| needed_parents.contains(k));
             }
-            for &key in &needed_parents {
-                if fx.blur_atlas.pages[page_idx]
-                    .parent_composites
-                    .iter()
-                    .any(|(k, _)| *k == key)
-                {
-                    continue;
-                }
-                let parent_proj = fx.slabs.projection_binding(key.1);
-                let bg = slab::bind_group(
-                    device,
-                    &self.bind_layout,
-                    &self.globals,
-                    &self.spatial_buf,
-                    self.uber.outlines(),
-                    &self.atlas,
-                    &fx.blur_atlas.pages[page_idx].texture,
-                    &self.image_sampler,
-                    parent_proj,
-                );
-                fx.blur_atlas.pages[page_idx]
-                    .parent_composites
-                    .push((key, bg));
-            }
+            ensure_parent_composites(&env, &page.texture, &needed_parents, &mut page.parent_composites, &mut parent_set);
 
             // Direct composite bind groups (`ScratchPool::primary` when exclusive, else `page.direct_scratch`).
-            let exclusive = fx.blur_atlas.pages[page_idx].pool_exclusive;
-            let has_direct = fx.blur_atlas.pages[page_idx].direct_count > 0;
-            if has_direct {
-                let src_gen = if exclusive {
-                    primary_gen
-                } else {
-                    fx.blur_atlas.pages[page_idx].direct_scratch_gen
-                };
+            let exclusive = page.pool_exclusive;
+            if page.direct_count > 0 {
+                let src_gen = if exclusive { primary_gen } else { page.direct_scratch_gen };
                 let stale = needs_main_rebind
-                    || fx.blur_atlas.pages[page_idx].direct_main_composite.is_none()
-                    || fx.blur_atlas.pages[page_idx].direct_comp_uses_pool != exclusive
-                    || fx.blur_atlas.pages[page_idx].direct_comp_gen != src_gen;
+                    || page.direct_main_composite.is_none()
+                    || page.direct_comp_uses_pool != exclusive
+                    || page.direct_comp_gen != src_gen;
                 if stale {
-                    let bg = {
-                        let dtex = if exclusive {
-                            fx.blur_pool.primary_texture()
-                        } else {
-                            fx.blur_atlas.pages[page_idx]
-                                .direct_scratch
-                                .as_ref()
-                                .map(|(t, _)| t.as_ref())
-                        };
-                        dtex.map(|t| {
-                            Self::bind_group(
-                                device,
-                                &self.bind_layout,
-                                &self.globals,
-                                &self.spatial_buf,
-                                self.uber.outlines(),
-                                &self.atlas,
-                                t,
-                                &self.image_sampler,
-                                None,
-                            )
-                        })
+                    let dtex = if exclusive {
+                        blur_pool.primary_texture()
+                    } else {
+                        page.direct_scratch.as_ref().map(|(t, _)| t.as_ref())
                     };
-                    if let Some(bg) = bg {
-                        let page = &mut fx.blur_atlas.pages[page_idx];
-                        page.direct_main_composite = Some(bg);
+                    if let Some(t) = dtex {
+                        page.direct_main_composite = Some(Self::bind_group(
+                            env.device,
+                            env.layout,
+                            env.globals,
+                            env.spatial,
+                            env.outlines,
+                            env.atlas,
+                            t,
+                            env.sampler,
+                            None,
+                        ));
                         page.direct_parent_composites.clear();
                         page.direct_comp_gen = src_gen;
                         page.direct_comp_uses_pool = exclusive;
                     }
                 }
-                let to_add = {
+                if page.direct_parent_composites.len() < needed_parents.len() {
                     let dtex = if exclusive {
-                        fx.blur_pool.primary_texture()
+                        blur_pool.primary_texture()
                     } else {
-                        fx.blur_atlas.pages[page_idx]
-                            .direct_scratch
-                            .as_ref()
-                            .map(|(t, _)| t.as_ref())
+                        page.direct_scratch.as_ref().map(|(t, _)| t.as_ref())
                     };
-                    let mut out: SmallBuf<((u64, u32), rune_gpu::BindGroup), 4> = SmallBuf::new();
                     if let Some(t) = dtex {
-                        for &key in &needed_parents {
-                            if !fx.blur_atlas.pages[page_idx]
-                                .direct_parent_composites
-                                .iter()
-                                .any(|(k, _)| *k == key)
-                            {
-                                let parent_proj = fx.slabs.projection_binding(key.1);
-                                out.push((
-                                    key,
-                                    slab::bind_group(
-                                        device,
-                                        &self.bind_layout,
-                                        &self.globals,
-                                        &self.spatial_buf,
-                                        self.uber.outlines(),
-                                        &self.atlas,
-                                        t,
-                                        &self.image_sampler,
-                                        parent_proj,
-                                    ),
-                                ));
-                            }
-                        }
+                        ensure_parent_composites(&env, t, &needed_parents, &mut page.direct_parent_composites, &mut parent_set);
                     }
-                    out
-                };
-                if !to_add.is_empty() {
-                    fx.blur_atlas.pages[page_idx]
-                        .direct_parent_composites
-                        .extend(to_add);
                 }
             } else {
-                let page = &mut fx.blur_atlas.pages[page_idx];
                 page.direct_main_composite = None;
                 page.direct_parent_composites.clear();
                 page.direct_comp_gen = 0;
@@ -222,93 +236,46 @@ impl LayersBlurAtlasRebindFxExt for crate::Renderer {
             }
 
             // Reduced composite bind groups (`ScratchPool::work` when exclusive, else `page.reduced_scratch`).
-            let has_reduced = fx.blur_atlas.pages[page_idx].reduced_count > 0;
-            if has_reduced {
-                let src_gen = if exclusive {
-                    work_gen
-                } else {
-                    fx.blur_atlas.pages[page_idx].reduced_scratch_gen
-                };
+            if page.reduced_count > 0 {
+                let src_gen = if exclusive { work_gen } else { page.reduced_scratch_gen };
                 let stale = needs_main_rebind
-                    || fx.blur_atlas.pages[page_idx].reduced_main_composite.is_none()
-                    || fx.blur_atlas.pages[page_idx].reduced_comp_uses_pool != exclusive
-                    || fx.blur_atlas.pages[page_idx].reduced_comp_gen != src_gen;
+                    || page.reduced_main_composite.is_none()
+                    || page.reduced_comp_uses_pool != exclusive
+                    || page.reduced_comp_gen != src_gen;
                 if stale {
-                    let bg = {
-                        let rtex = if exclusive {
-                            fx.blur_pool.work_texture()
-                        } else {
-                            fx.blur_atlas.pages[page_idx]
-                                .reduced_scratch
-                                .as_ref()
-                                .map(|(t, _)| t.as_ref())
-                        };
-                        rtex.map(|t| {
-                            Self::bind_group(
-                                device,
-                                &self.bind_layout,
-                                &self.globals,
-                                &self.spatial_buf,
-                                self.uber.outlines(),
-                                &self.atlas,
-                                t,
-                                &self.image_sampler,
-                                None,
-                            )
-                        })
+                    let rtex = if exclusive {
+                        blur_pool.work_texture()
+                    } else {
+                        page.reduced_scratch.as_ref().map(|(t, _)| t.as_ref())
                     };
-                    if let Some(bg) = bg {
-                        let page = &mut fx.blur_atlas.pages[page_idx];
-                        page.reduced_main_composite = Some(bg);
+                    if let Some(t) = rtex {
+                        page.reduced_main_composite = Some(Self::bind_group(
+                            env.device,
+                            env.layout,
+                            env.globals,
+                            env.spatial,
+                            env.outlines,
+                            env.atlas,
+                            t,
+                            env.sampler,
+                            None,
+                        ));
                         page.reduced_parent_composites.clear();
                         page.reduced_comp_gen = src_gen;
                         page.reduced_comp_uses_pool = exclusive;
                     }
                 }
-                let to_add = {
+                if page.reduced_parent_composites.len() < needed_parents.len() {
                     let rtex = if exclusive {
-                        fx.blur_pool.work_texture()
+                        blur_pool.work_texture()
                     } else {
-                        fx.blur_atlas.pages[page_idx]
-                            .reduced_scratch
-                            .as_ref()
-                            .map(|(t, _)| t.as_ref())
+                        page.reduced_scratch.as_ref().map(|(t, _)| t.as_ref())
                     };
-                    let mut out: SmallBuf<((u64, u32), rune_gpu::BindGroup), 4> = SmallBuf::new();
                     if let Some(t) = rtex {
-                        for &key in &needed_parents {
-                            if !fx.blur_atlas.pages[page_idx]
-                                .reduced_parent_composites
-                                .iter()
-                                .any(|(k, _)| *k == key)
-                            {
-                                let parent_proj = fx.slabs.projection_binding(key.1);
-                                out.push((
-                                    key,
-                                    slab::bind_group(
-                                        device,
-                                        &self.bind_layout,
-                                        &self.globals,
-                                        &self.spatial_buf,
-                                        self.uber.outlines(),
-                                        &self.atlas,
-                                        t,
-                                        &self.image_sampler,
-                                        parent_proj,
-                                    ),
-                                ));
-                            }
-                        }
+                        ensure_parent_composites(&env, t, &needed_parents, &mut page.reduced_parent_composites, &mut parent_set);
                     }
-                    out
-                };
-                if !to_add.is_empty() {
-                    fx.blur_atlas.pages[page_idx]
-                        .reduced_parent_composites
-                        .extend(to_add);
                 }
             } else {
-                let page = &mut fx.blur_atlas.pages[page_idx];
                 page.reduced_main_composite = None;
                 page.reduced_parent_composites.clear();
                 page.reduced_comp_gen = 0;

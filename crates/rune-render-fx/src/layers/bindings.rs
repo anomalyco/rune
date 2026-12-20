@@ -40,6 +40,10 @@ impl Target {
         self.clear_bound_pages();
         self.needed_images.clear();
         self.needed_glyphs.clear();
+        // `Target::recycle` clears `cached_images` right before calling this.
+        if self.cached_images.is_empty() {
+            self.cached_image_mask = 0;
+        }
     }
 
     /// Drops only image page bind groups while preserving capacity.
@@ -72,10 +76,20 @@ impl Layers {
     }
 
     pub(crate) fn invalidate_caches_for_image_page_impl(&mut self, page: usize) {
+        let mask_bit = if page < 64 { 1u64 << page } else { 0 };
         for t in self.targets.iter_mut().flatten().chain(&mut self.retained) {
-            if t.cache.is_some() && t.cached_images.contains(&page) {
+            if t.cache.is_none() {
+                continue;
+            }
+            let hit = if mask_bit != 0 {
+                (t.cached_image_mask & mask_bit) != 0
+            } else {
+                t.cached_images.contains(&page)
+            };
+            if hit {
                 t.cache = None;
                 t.cached_images.clear();
+                t.cached_image_mask = 0;
             }
         }
         self.tiled.invalidate_for_image_page(page, &mut self.spare);
@@ -131,6 +145,7 @@ impl Layers {
             if !t.cached_images.is_empty() {
                 t.cache = None;
                 t.cached_images.clear();
+                t.cached_image_mask = 0;
             }
         }
         for page in &mut self.blur_atlas.pages {
@@ -201,17 +216,16 @@ impl Layers {
             }
             pb.image_bits.clear_listed(&t.needed_images);
             pb.glyph_bits.clear_listed(&t.needed_glyphs);
-            t.cached_images.clear();
             if matches!(disp, Disposition::Render { cache: Some(_), .. }) {
                 let start = (l.begin as usize + 1).min(range_end);
-                for inst in &instances[start..range_end] {
-                    if inst.kind() == Some(Kind::Image) {
-                        let page = inst.params[0] as usize;
-                        if !t.cached_images.contains(&page) {
-                            t.cached_images.push(page);
-                        }
-                    }
-                }
+                t.cached_image_mask = record_cached_images(
+                    &instances[start..range_end],
+                    &mut t.cached_images,
+                    &mut pb.image_bits,
+                );
+            } else {
+                t.cached_images.clear();
+                t.cached_image_mask = 0;
             }
         }
         for al in &mut self.tiled.active {
@@ -225,46 +239,39 @@ impl Layers {
             let mut cursor = (l.begin as usize + 1).min(range_end);
             let mut child = al.layer_index + 1;
             let subtree_end = pb.skip_to[al.layer_index];
-            let (first_img, first_gly) = {
-                let t = &mut al.tiles[first_render].target;
-                while child < subtree_end {
-                    let c = &self.plan[child];
-                    let c_begin = (c.begin as usize).min(range_end);
-                    if cursor < c_begin {
-                        record_slice(&instances[cursor..c_begin], &mut t.needed_images, &mut t.needed_glyphs, &mut pb.image_bits, &mut pb.glyph_bits);
-                    }
-                    if c.planned == Planned::Inline {
-                        cursor = cursor.max((c.begin as usize + 1).min(range_end));
-                        child += 1;
-                    } else {
-                        cursor = cursor.max((c.end as usize + 1).min(range_end));
-                        child = pb.skip_to[child];
-                    }
+            let (head, rest) = al.tiles.split_at_mut(first_render + 1);
+            let first = &mut head[first_render].target;
+            while child < subtree_end {
+                let c = &self.plan[child];
+                let c_begin = (c.begin as usize).min(range_end);
+                if cursor < c_begin {
+                    record_slice(&instances[cursor..c_begin], &mut first.needed_images, &mut first.needed_glyphs, &mut pb.image_bits, &mut pb.glyph_bits);
                 }
-                if cursor < range_end {
-                    record_slice(&instances[cursor..range_end], &mut t.needed_images, &mut t.needed_glyphs, &mut pb.image_bits, &mut pb.glyph_bits);
-                }
-                pb.image_bits.clear_listed(&t.needed_images);
-                pb.glyph_bits.clear_listed(&t.needed_glyphs);
-                (t.needed_images.clone(), t.needed_glyphs.clone())
-            };
-            let mut tiled_cached_images = Vec::new();
-            let scope_start = (l.begin as usize + 1).min(range_end);
-            for inst in &instances[scope_start..range_end] {
-                if inst.kind() == Some(Kind::Image) {
-                    let page = inst.params[0] as usize;
-                    if !tiled_cached_images.contains(&page) {
-                        tiled_cached_images.push(page);
-                    }
+                if c.planned == Planned::Inline {
+                    cursor = cursor.max((c.begin as usize + 1).min(range_end));
+                    child += 1;
+                } else {
+                    cursor = cursor.max((c.end as usize + 1).min(range_end));
+                    child = pb.skip_to[child];
                 }
             }
-            for (ti, tile) in al.tiles.iter_mut().enumerate() {
+            if cursor < range_end {
+                record_slice(&instances[cursor..range_end], &mut first.needed_images, &mut first.needed_glyphs, &mut pb.image_bits, &mut pb.glyph_bits);
+            }
+            pb.image_bits.clear_listed(&first.needed_images);
+            pb.glyph_bits.clear_listed(&first.needed_glyphs);
+            let scope_start = (l.begin as usize + 1).min(range_end);
+            first.cached_image_mask = record_cached_images(
+                &instances[scope_start..range_end],
+                &mut first.cached_images,
+                &mut pb.image_bits,
+            );
+            for tile in rest {
                 if tile.needs_render {
-                    if ti != first_render {
-                        tile.target.needed_images.extend_from_slice(&first_img);
-                        tile.target.needed_glyphs.extend_from_slice(&first_gly);
-                    }
-                    tile.target.cached_images.clone_from(&tiled_cached_images);
+                    tile.target.needed_images.extend_from_slice(&first.needed_images);
+                    tile.target.needed_glyphs.extend_from_slice(&first.needed_glyphs);
+                    tile.target.cached_images.clone_from(&first.cached_images);
+                    tile.target.cached_image_mask = first.cached_image_mask;
                 }
             }
         }
@@ -503,6 +510,25 @@ fn record_page(page: usize, out: &mut Vec<usize>, bits: &mut PageBits) {
     } else if !out.contains(&page) {
         out.push(page);
     }
+}
+
+/// Records deduplicated `Kind::Image` pages across `slice` into `out` using `bits` (leaving `bits`
+/// cleared), and returns the exact bitmask for pages `< 64`.
+#[inline]
+fn record_cached_images(slice: &[Instance], out: &mut Vec<usize>, bits: &mut PageBits) -> u64 {
+    out.clear();
+    let mut mask = 0u64;
+    for inst in slice {
+        if inst.kind() == Some(Kind::Image) {
+            let page = inst.params[0] as usize;
+            record_page(page, out, bits);
+            if page < 64 {
+                mask |= 1u64 << page;
+            }
+        }
+    }
+    bits.clear_listed(out);
+    mask
 }
 
 /// The atlas page an instance samples beyond the main glyph atlas (`page 0`), matching

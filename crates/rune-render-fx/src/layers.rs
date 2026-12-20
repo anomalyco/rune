@@ -541,28 +541,25 @@ impl Layers {
 
     #[cfg(feature = "media")]
     pub(crate) fn invalidate_for_changed_surfaces(&mut self, changed: &[u32]) {
-        let mut invalidate_ba = false;
-        let mut invalidate_sfb = false;
-        let mut invalidate_ds = false;
+        if changed.is_empty() || self.plan.is_empty() { return; }
+        let sorted = changed.len() > 8 && changed.is_sorted();
+        let (mut invalidate_ba, mut invalidate_sfb, mut invalidate_ds) = (false, false, false);
         for (idx, l) in self.plan.iter().enumerate() {
-            if changed.iter().any(|&b| b > l.begin && b <= l.end) {
-                if let Some(t) = self.targets.get_mut(idx).and_then(Option::as_mut) {
-                    t.invalidate_render_reuse();
-                }
-                invalidate_ba |= l.blur_atlas || l.blur > 0.0;
-                invalidate_sfb |= l.scroll_fade_blur.is_some();
-                invalidate_ds |= l.drop_shadow.is_some();
-            }
+            let hit = if sorted {
+                let p = changed.partition_point(|&b| b <= l.begin);
+                p < changed.len() && changed[p] <= l.end
+            } else {
+                changed.iter().any(|&b| b > l.begin && b <= l.end)
+            };
+            if !hit { continue; }
+            if let Some(t) = self.targets.get_mut(idx).and_then(Option::as_mut) { t.invalidate_render_reuse(); }
+            invalidate_ba |= l.blur_atlas || l.blur > 0.0;
+            invalidate_sfb |= l.scroll_fade_blur.is_some();
+            invalidate_ds |= l.drop_shadow.is_some();
         }
-        if invalidate_ba {
-            self.blur_atlas.invalidate_render_reuse();
-        }
-        if invalidate_sfb {
-            self.scroll_fade_blur.invalidate_render_reuse();
-        }
-        if invalidate_ds {
-            self.drop_shadow.invalidate_render_reuse();
-        }
+        if invalidate_ba { self.blur_atlas.invalidate_render_reuse(); }
+        if invalidate_sfb { self.scroll_fade_blur.invalidate_render_reuse(); }
+        if invalidate_ds { self.drop_shadow.invalidate_render_reuse(); }
     }
 }
 
@@ -749,8 +746,9 @@ pub struct Target {
     pub needed_images: Vec<usize>,
     /// Deduplicated secondary glyph page indices drawn directly into this target in the current frame.
     pub needed_glyphs: Vec<usize>,
-    /// Deduplicated image page indices baked into this target's cached raster (`cache.is_some()`).
+    /// Deduplicated image pages baked into this target's cached raster (`cache.is_some()`); `cached_image_mask` tracks pages `< 64`.
     pub cached_images: Vec<usize>,
+    pub cached_image_mask: u64,
     pub blur: Option<layer_blur::Scratch>,
     pub shader: Option<element_shader::Scratch>,
     /// The node and signature of the cached content, if this target is kept.
@@ -958,7 +956,7 @@ impl LayersPrivFxExt for crate::Renderer {
             identity, composite_parent: None, composite_slab_gen: slab_gen,
             composite_globals: None, composite_globals_state: CompositeGlobalsState::Main,
             base, composite, images: Vec::new(), glyphs: Vec::new(),
-            bound_images: Vec::new(), bound_glyphs: Vec::new(), needed_images: Vec::new(), needed_glyphs: Vec::new(), cached_images: Vec::new(),
+            bound_images: Vec::new(), bound_glyphs: Vec::new(), needed_images: Vec::new(), needed_glyphs: Vec::new(), cached_images: Vec::new(), cached_image_mask: 0,
             blur: None, shader: None,
             cache: None, last_used: 0, content_size: [0.0; 2], binding: self.layers.bindings,
             rendered_sig: None, rendered_image_mask: 0, encoded_lost_gen: 0, encoded_error_gen: 0,
