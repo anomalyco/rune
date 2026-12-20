@@ -191,6 +191,48 @@ fn reserve_occ_words(bits: &mut Vec<u64>, words: usize) {
     }
 }
 
+/// Returns `(w0, w1, first_mask, last_mask)` for `start..end` (`start < end <= bits.len() * 64`).
+/// Shift counts remain in `0..=63`.
+#[inline]
+fn range_masks(start: usize, end: usize) -> (usize, usize, u64, u64) {
+    let last = end - 1;
+    (start >> 6, last >> 6, !0u64 << (start & 63), !0u64 >> (63 - (last & 63)))
+}
+
+#[inline]
+fn range_is_clear(bits: &[u64], start: usize, end: usize) -> bool {
+    let (w0, w1, first, last) = range_masks(start, end);
+    if w0 == w1 {
+        return (bits[w0] & first & last) == 0;
+    }
+    (bits[w0] & first) == 0 && (bits[w1] & last) == 0 && bits[w0 + 1..w1].iter().all(|&w| w == 0)
+}
+
+#[inline]
+fn range_set(bits: &mut [u64], start: usize, end: usize) {
+    let (w0, w1, first, last) = range_masks(start, end);
+    if w0 == w1 {
+        bits[w0] |= first & last;
+        return;
+    }
+    bits[w0] |= first;
+    bits[w0 + 1..w1].fill(!0u64);
+    bits[w1] |= last;
+}
+
+#[inline]
+fn range_is_full(bits: &[u64], start: usize, end: usize) -> bool {
+    let (w0, w1, first, last) = range_masks(start, end);
+    if w0 == w1 {
+        let mask = first & last;
+        return (bits[w0] & mask) == mask;
+    }
+    // Check the trailing word first so left-to-right fills reject in one word until complete.
+    (bits[w1] & last) == last
+        && (bits[w0] & first) == first
+        && bits[w0 + 1..w1].iter().all(|&w| w == !0u64)
+}
+
 impl<'a> Occupancy<'a> {
     pub(crate) fn new(bits: &'a mut Vec<u64>, cols: usize, rows: usize) -> Self {
         bits.clear();
@@ -247,36 +289,95 @@ impl<'a> Occupancy<'a> {
 
     #[inline]
     pub(crate) fn is_free(&self, c0: usize, c1: usize, r0: usize, r1: usize) -> bool {
-        if r1 > self.rows || c1 > self.stride {
-            for r in r0..r1.min(self.rows) {
-                for c in c0..c1.min(self.stride) {
-                    let idx = r * self.stride + c;
-                    if (self.bits[idx >> 6] & (1u64 << (idx & 63))) != 0 {
-                        return false;
-                    }
-                }
-            }
-            return true;
-        }
-        for r in r0..r1 {
-            for c in c0..c1 {
-                let idx = r * self.stride + c;
-                if (self.bits[idx >> 6] & (1u64 << (idx & 63))) != 0 {
-                    return false;
-                }
-            }
-        }
-        true
+        let (c_end, r_end) = (c1.min(self.stride), r1.min(self.rows));
+        c0 >= c_end
+            || r0 >= r_end
+            || (r0..r_end)
+                .all(|r| range_is_clear(self.bits, r * self.stride + c0, r * self.stride + c_end))
     }
 
     #[inline]
     pub(crate) fn mark(&mut self, c0: usize, c1: usize, r0: usize, r1: usize) {
+        if c0 >= c1 || r0 >= r1 {
+            return;
+        }
         self.ensure(c1, r1);
-        for r in r0..r1 {
-            for c in c0..c1 {
-                let idx = r * self.stride + c;
-                self.bits[idx >> 6] |= 1u64 << (idx & 63);
+        let (c_end, r_end) = (c1.min(self.stride), r1.min(self.rows));
+        if c0 < c_end {
+            for r in r0..r_end {
+                range_set(self.bits, r * self.stride + c0, r * self.stride + c_end);
             }
+        }
+    }
+
+    /// Smallest free column in `start_c..limit_c` for row `r` (or `limit_c` if all are occupied;
+    /// `start_c` when `r >= self.rows` or `start_c >= self.stride` and `start_c < limit_c`).
+    #[inline]
+    fn next_free_in_row(&self, r: usize, start_c: usize, limit_c: usize) -> usize {
+        if start_c >= limit_c || r >= self.rows || start_c >= self.stride {
+            return start_c.min(limit_c);
+        }
+        let base = r * self.stride;
+        let (start, end) = (base + start_c, base + limit_c.min(self.stride));
+        let (mut w, end_w, mut mask) = (start >> 6, (end - 1) >> 6, !0u64 << (start & 63));
+        while w <= end_w {
+            let free = (!self.bits[w]) & mask;
+            if free != 0 {
+                return ((w << 6) + free.trailing_zeros() as usize).min(end) - base;
+            }
+            w += 1;
+            mask = !0u64;
+        }
+        end - base
+    }
+
+    #[inline]
+    fn find_free_col(&self, mut c: usize, max_c: usize, sp_c: usize, r0: usize, r1: usize) -> usize {
+        while c < max_c {
+            c = self.next_free_in_row(r0, c, max_c);
+            if c >= max_c || (sp_c == 1 && r1 == r0 + 1) || self.is_free(c, c + sp_c, r0, r1) {
+                break;
+            }
+            c += 1;
+        }
+        c
+    }
+
+    #[inline]
+    fn is_row_full(&self, r: usize, limit_c: usize) -> bool {
+        limit_c == 0
+            || (r < self.rows
+                && limit_c <= self.stride
+                && range_is_full(self.bits, r * self.stride, r * self.stride + limit_c))
+    }
+
+    #[inline]
+    fn is_col_full(&self, c: usize, limit_r: usize) -> bool {
+        limit_r == 0
+            || (c < self.stride
+                && limit_r <= self.rows
+                && (0..limit_r).rev().all(|r| {
+                    let idx = r * self.stride + c;
+                    (self.bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+                }))
+    }
+
+    #[inline]
+    fn sync_open(&self, cur: &mut usize, lim: &mut usize, target: usize, span: (usize, usize), row: bool) {
+        if target > *lim {
+            (*cur, *lim) = (0, target);
+        }
+        let pos = *cur;
+        if !(span.0..span.1).contains(&pos) {
+            return;
+        }
+        let cap = if row { self.rows } else { self.stride };
+        while *cur < cap {
+            let full = if row { self.is_row_full(*cur, *lim) } else { self.is_col_full(*cur, *lim) };
+            if !full {
+                break;
+            }
+            *cur += 1;
         }
     }
 
@@ -474,10 +575,8 @@ pub(super) fn collect_and_place(
                 if locked_cursors.len() <= r0 {
                     locked_cursors.resize(r0 + 1, 0);
                 }
-                let mut c = if is_dense { 0 } else { locked_cursors[r0].min(max_c_pos) };
-                while c < max_c_pos && !occ.is_free(c, c + sp, r0, r1) {
-                    c += 1;
-                }
+                let c0 = if is_dense { 0 } else { locked_cursors[r0].min(max_c_pos) };
+                let c = occ.find_free_col(c0, max_c_pos, sp, r0, r1);
                 occ.mark(c, c + sp, r0, r1);
                 items[k].col_start = c as u16;
                 items[k].col_end = (c + sp) as u16;
@@ -511,6 +610,13 @@ pub(super) fn collect_and_place(
 
     // Step 3: remaining auto-placed items (and secondary-axis-locked items).
     let (mut cur_r, mut cur_c) = (0usize, 0usize);
+    let (mut first_open_row, mut row_limit) = (0usize, total_cols);
+    let (mut first_open_col, mut col_limit) = (0usize, total_rows);
+    if is_dense && is_row {
+        occ.sync_open(&mut first_open_row, &mut row_limit, total_cols, (0, occ.rows), true);
+    } else if is_dense {
+        occ.sync_open(&mut first_open_col, &mut col_limit, total_rows, (0, occ.stride), false);
+    }
     for k in 0..items.len() {
         if items[k].col_start != u16::MAX {
             continue;
@@ -523,7 +629,7 @@ pub(super) fn collect_and_place(
             if let Some((cs, ce)) = defs[k].0 {
                 let (c0, c1) = clamp_cell_range(cs, ce, min_c);
                 if is_dense {
-                    cur_r = 0;
+                    cur_r = if c1 <= row_limit { first_open_row } else { 0 };
                 } else if c0 < cur_c {
                     cur_r = cur_r.saturating_add(1);
                 }
@@ -540,20 +646,22 @@ pub(super) fn collect_and_place(
                 cur_c = c1;
             } else {
                 if is_dense {
-                    cur_r = 0;
-                    cur_c = 0;
+                    (cur_r, cur_c) = (if minor_limit <= row_limit { first_open_row } else { 0 }, 0);
                 }
+                let max_c_start = minor_limit - sp_c;
                 loop {
-                    if cur_c.saturating_add(sp_c) > minor_limit {
-                        cur_c = 0;
-                        cur_r = cur_r.saturating_add(1);
+                    if cur_c > max_c_start {
+                        (cur_c, cur_r) = (0, cur_r.saturating_add(1));
                     }
                     if cur_r > max_r_pos {
-                        cur_r = max_r_pos;
-                        cur_c = 0;
+                        (cur_r, cur_c) = (max_r_pos, 0);
                         break;
                     }
-                    if occ.is_free(cur_c, cur_c + sp_c, cur_r, cur_r + sp_r) {
+                    cur_c = occ.next_free_in_row(cur_r, cur_c, max_c_start + 1);
+                    if cur_c > max_c_start {
+                        continue;
+                    }
+                    if (sp_c == 1 && sp_r == 1) || occ.is_free(cur_c, cur_c + sp_c, cur_r, cur_r + sp_r) {
                         break;
                     }
                     cur_c += 1;
@@ -567,20 +675,20 @@ pub(super) fn collect_and_place(
                 total_rows = total_rows.max(cur_r + sp_r);
                 cur_c += sp_c;
             }
+            if is_dense {
+                occ.sync_open(&mut first_open_row, &mut row_limit, total_cols, (cur_r, cur_r + sp_r), true);
+            }
         } else {
             let minor_limit = total_rows.max(sp_r).min(MAX_GRID_TRACKS);
             let max_c_pos = MAX_GRID_TRACKS - sp_c;
             if let Some((rs, re)) = defs[k].1 {
                 let (r0, r1) = clamp_cell_range(rs, re, min_r);
                 if is_dense {
-                    cur_c = 0;
+                    cur_c = if r1 <= col_limit { first_open_col } else { 0 };
                 } else if r0 < cur_r {
                     cur_c = cur_c.saturating_add(1);
                 }
-                cur_c = cur_c.min(max_c_pos);
-                while cur_c < max_c_pos && !occ.is_free(cur_c, cur_c + sp_c, r0, r1) {
-                    cur_c += 1;
-                }
+                cur_c = occ.find_free_col(cur_c.min(max_c_pos), max_c_pos, sp_c, r0, r1);
                 occ.mark(cur_c, cur_c + sp_c, r0, r1);
                 items[k].col_start = cur_c as u16;
                 items[k].col_end = (cur_c + sp_c) as u16;
@@ -590,17 +698,15 @@ pub(super) fn collect_and_place(
                 cur_r = r1;
             } else {
                 if is_dense {
-                    cur_r = 0;
-                    cur_c = 0;
+                    (cur_r, cur_c) = (0, if minor_limit <= col_limit { first_open_col } else { 0 });
                 }
+                let max_r_start = minor_limit - sp_r;
                 loop {
-                    if cur_r.saturating_add(sp_r) > minor_limit {
-                        cur_r = 0;
-                        cur_c = cur_c.saturating_add(1);
+                    if cur_r > max_r_start {
+                        (cur_r, cur_c) = (0, cur_c.saturating_add(1));
                     }
                     if cur_c > max_c_pos {
-                        cur_c = max_c_pos;
-                        cur_r = 0;
+                        (cur_c, cur_r) = (max_c_pos, 0);
                         break;
                     }
                     if occ.is_free(cur_c, cur_c + sp_c, cur_r, cur_r + sp_r) {
@@ -616,6 +722,9 @@ pub(super) fn collect_and_place(
                 total_cols = total_cols.max(cur_c + sp_c);
                 total_rows = total_rows.max(cur_r + sp_r);
                 cur_r += sp_r;
+            }
+            if is_dense {
+                occ.sync_open(&mut first_open_col, &mut col_limit, total_rows, (cur_c, cur_c + sp_c), false);
             }
         }
     }
@@ -694,5 +803,86 @@ fn sort_grid_items_by_keys(items: &mut [GridItemState], keys: &mut [(u64, u32)])
             items.swap(cur, src);
             cur = src;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Occupancy;
+
+    #[test]
+    fn occupancy_word_boundaries_and_open_cursors() {
+        for cols in [1usize, 3, 63, 64, 65, 128, 129] {
+            let mut bits = Vec::new();
+            let mut occ = Occupancy::new(&mut bits, cols, 3);
+            assert!(occ.is_free(0, cols + 8, 0, 5));
+            occ.mark(3, 3, 0, 2);
+            occ.mark(0, 2, 2, 2);
+            assert_eq!(occ.stride(), cols);
+            assert!(occ.is_free(0, cols, 0, 3));
+            assert_eq!(occ.next_free_in_row(0, 0, cols), 0);
+            assert_eq!(occ.next_free_in_row(5, 2, cols + 4), 2);
+            assert_eq!(occ.next_free_in_row(0, cols, cols), cols);
+
+            let last = cols - 1;
+            occ.mark(0, last, 0, 1);
+            assert_eq!(occ.next_free_in_row(0, 0, cols), last);
+            assert!(!occ.is_row_full(0, cols));
+            assert!(occ.is_free(last, last + 1, 0, 1));
+            assert_eq!(occ.is_free(0, last, 0, 1), last == 0);
+            occ.mark(last, cols, 0, 1);
+            assert!(occ.is_row_full(0, cols));
+            assert_eq!(occ.next_free_in_row(0, 0, cols), cols);
+            assert_eq!(occ.next_free_in_row(0, 0, cols + 2), cols);
+
+            // Closing row 0 after row 1 is already full advances `first_open_row` past both rows.
+            occ.mark(0, cols, 1, 2);
+            let (mut first_open_row, mut row_lim) = (0, cols);
+            occ.sync_open(&mut first_open_row, &mut row_lim, cols, (0, 1), true);
+            assert_eq!(first_open_row, 2);
+            assert!(occ.is_free(0, cols, 2, 3));
+
+            // Widening the minor limit resets `first_open_row` to 0.
+            occ.sync_open(&mut first_open_row, &mut row_lim, cols + 1, (2, 3), true);
+            assert_eq!((first_open_row, row_lim), (0, cols + 1));
+        }
+
+        // Cross-word mark/check/find_free_col across 63/64/65 and 127/128/129.
+        let mut bits = Vec::new();
+        let mut occ = Occupancy::new(&mut bits, 130, 2);
+        occ.mark(62, 66, 0, 1);
+        assert!(occ.is_free(0, 62, 0, 1));
+        assert!(!occ.is_free(63, 64, 0, 1));
+        assert!(!occ.is_free(64, 65, 0, 1));
+        assert!(occ.is_free(66, 130, 0, 1));
+        assert_eq!(occ.next_free_in_row(0, 62, 130), 66);
+        occ.mark(66, 128, 0, 1);
+        occ.mark(129, 130, 0, 1);
+        assert_eq!(occ.find_free_col(62, 129, 2, 0, 1), 129);
+        assert_eq!(occ.find_free_col(62, 129, 1, 0, 1), 128);
+        assert_eq!(occ.next_free_in_row(0, 62, 130), 128);
+
+        // Packed non-64 stride: row 21 occupies flat bits 63..66 without bleeding into row 20 or 22.
+        let mut pbits = Vec::new();
+        let mut pocc = Occupancy::new(&mut pbits, 3, 24);
+        pocc.mark(0, 3, 21, 22);
+        assert!(pocc.is_free(0, 3, 20, 21));
+        assert!(pocc.is_row_full(21, 3));
+        assert!(pocc.is_free(0, 3, 22, 23));
+        assert_eq!(pocc.next_free_in_row(21, 0, 3), 3);
+
+        // Column cursor advances past fully-occupied prefix columns and resets on row growth.
+        let mut cbits = Vec::new();
+        let mut cocc = Occupancy::new(&mut cbits, 4, 3);
+        cocc.mark(0, 2, 0, 2);
+        cocc.mark(1, 2, 2, 3);
+        let (mut first_open_col, mut col_lim) = (0, 3);
+        cocc.sync_open(&mut first_open_col, &mut col_lim, 3, (0, 2), false);
+        assert_eq!(first_open_col, 0);
+        cocc.mark(0, 1, 2, 3);
+        cocc.sync_open(&mut first_open_col, &mut col_lim, 3, (0, 1), false);
+        assert_eq!(first_open_col, 2);
+        cocc.sync_open(&mut first_open_col, &mut col_lim, 4, (2, 3), false);
+        assert_eq!((first_open_col, col_lim), (0, 4));
     }
 }
