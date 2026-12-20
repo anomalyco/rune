@@ -260,109 +260,44 @@ impl<S: 'static> HeadlessStepper<S> {
     /// Advances the app by one deterministic virtual frame (`dt = 0.0` on frame 0, then
     /// `dt = 1.0 / fps` on each subsequent frame), settles pending layout and `settle_ready`
     /// work, renders synchronously to the offscreen GPU target, and returns [`PassTimings`].
+    #[inline]
     pub fn step_frame(&mut self) -> Result<PassTimings, String> {
-        if let Some(shutter) = self.active_shutter() { return self.step_frame_shuttered(shutter); }
-        let (dt, next_index, next_time) = if !self.inner.rendered_any {
-            (0.0, 0, 0.0)
-        } else {
-            let dt = 1.0 / self.inner.config.fps;
-            let idx = self.inner.frame_index.saturating_add(1);
-            (dt, idx, idx as f64 * dt)
-        };
-        self.execute_rendered_frame(dt, next_index, next_time, !self.inner.rendered_any)
+        let (mut s, mut ops) = self.split_stepper_parts();
+        step_frame_dyn(&mut s, &mut ops)
     }
 
     /// Advances the app by `count` consecutive deterministic frames, returning their timings in order.
+    #[inline]
     pub fn step_frames(&mut self, count: usize) -> Result<Vec<PassTimings>, String> {
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            out.push(self.step_frame()?);
-        }
-        Ok(out)
+        let (mut s, mut ops) = self.split_stepper_parts();
+        step_frames_dyn(&mut s, &mut ops, count)
     }
 
     /// Advances the app by an explicit virtual delta `dt` in seconds (finite, non-negative),
     /// settles pending work, renders synchronously, and returns [`PassTimings`].
+    #[inline]
     pub fn step_by(&mut self, dt: f64) -> Result<PassTimings, String> {
-        if !dt.is_finite() || dt < 0.0 {
-            return Err(bad_step_dt(dt));
-        }
-        if let Some(shutter) = self.active_shutter() {
-            return self.step_by_shuttered(shutter, dt);
-        }
-        if !self.inner.rendered_any {
-            if dt <= 1e-12 {
-                return self.execute_rendered_frame(0.0, 0, 0.0, true);
-            }
-            self.step_intermediate(0.0, 0, 0.0, true)?;
-            return self.execute_rendered_frame(dt, 1, dt, false);
-        }
-        let next_index = self.inner.frame_index.saturating_add(1);
-        let next_time = self.inner.time_s + dt;
-        self.execute_rendered_frame(dt, next_index, next_time, false)
+        let (mut s, mut ops) = self.split_stepper_parts();
+        step_by_dyn(&mut s, &mut ops, dt)
     }
 
     /// Deterministically advances from the current frame to `target_frame` using fixed
     /// `1.0 / fps` steps, settling pending work and rendering `target_frame` synchronously.
     /// Returns an error if `target_frame` is earlier than the current frame.
+    #[inline]
     pub fn seek_to_frame(&mut self, target_frame: u64) -> Result<PassTimings, String> {
-        if self.inner.rendered_any && target_frame < self.inner.frame_index {
-            return Err(seek_back_frame(self.inner.frame_index, target_frame));
-        }
-        let dt = 1.0 / self.inner.config.fps;
-        if let Some(shutter) = self.active_shutter() { return self.seek_to_frame_shuttered(shutter, target_frame); }
-        if !self.inner.rendered_any {
-            if target_frame == 0 {
-                return self.execute_rendered_frame(0.0, 0, 0.0, true);
-            }
-            self.step_intermediate(0.0, 0, 0.0, true)?;
-        } else if target_frame == self.inner.frame_index {
-            return self.execute_rendered_frame(0.0, self.inner.frame_index, self.inner.time_s, false);
-        }
-        while self.inner.frame_index + 1 < target_frame {
-            let next_idx = self.inner.frame_index + 1;
-            self.step_intermediate(dt, next_idx, next_idx as f64 * dt, false)?;
-        }
-        self.execute_rendered_frame(dt, target_frame, target_frame as f64 * dt, false)
+        let (mut s, mut ops) = self.split_stepper_parts();
+        seek_to_frame_dyn(&mut s, &mut ops, target_frame)
     }
 
     /// Deterministically advances from the current virtual time to `target_time_s` (seconds) in
     /// fixed `1.0 / fps` steps (plus any sub-frame remainder), settles pending work, and renders
     /// synchronously at `target_time_s`.
     /// Returns an error if `target_time_s` is non-finite, negative, or earlier than `self.time_s()`.
+    #[inline]
     pub fn seek_to_time(&mut self, target_time_s: f64) -> Result<PassTimings, String> {
-        if !target_time_s.is_finite() || target_time_s < 0.0 {
-            return Err(bad_seek_time(target_time_s));
-        }
-        if self.inner.rendered_any && target_time_s + 1e-12 < self.inner.time_s {
-            return Err(seek_back_time(self.inner.time_s, target_time_s));
-        }
-        if let Some(shutter) = self.active_shutter() { return self.seek_to_time_shuttered(shutter, target_time_s); }
-        if !self.inner.rendered_any && target_time_s <= 1e-12 {
-            return self.execute_rendered_frame(0.0, 0, 0.0, true);
-        }
-        if self.inner.rendered_any && (target_time_s - self.inner.time_s).abs() <= 1e-12 {
-            return self.execute_rendered_frame(0.0, self.inner.frame_index, self.inner.time_s, false);
-        }
-        let dt = 1.0 / self.inner.config.fps;
-        let from_s = if self.inner.rendered_any { self.inner.time_s } else { 0.0 };
-        let (delta, full_steps, remainder, has_remainder) = checked_seek_steps(from_s, target_time_s, dt)?;
-        if !self.inner.rendered_any {
-            self.step_intermediate(0.0, 0, 0.0, true)?;
-        }
-        if full_steps == 0 {
-            let next_idx = self.inner.frame_index.saturating_add(1);
-            return self.execute_rendered_frame(delta, next_idx, target_time_s, false);
-        }
-        let intermediate_steps = if has_remainder { full_steps } else { full_steps.saturating_sub(1) };
-        for _ in 0..intermediate_steps {
-            let next_idx = self.inner.frame_index.saturating_add(1);
-            let next_t = self.inner.time_s + dt;
-            self.step_intermediate(dt, next_idx, next_t, false)?;
-        }
-        let final_dt = if has_remainder { remainder } else { dt };
-        let final_idx = self.inner.frame_index.saturating_add(1);
-        self.execute_rendered_frame(final_dt, final_idx, target_time_s, false)
+        let (mut s, mut ops) = self.split_stepper_parts();
+        seek_to_time_dyn(&mut s, &mut ops, target_time_s)
     }
 
     /// Reads back the most recently stepped frame as uncompressed straight sRGB RGBA8 bytes
@@ -563,6 +498,135 @@ impl<S: 'static> HeadlessStepper<S> {
 #[doc(hidden)] pub fn bad_viewport(size: (f32, f32)) -> String {
     format!("headless stepper viewport size must be finite and positive, got ({}, {})", size.0, size.1)
 }
+
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
+fn render_unshuttered_dyn(
+    s: &mut frame::StepperRefs<'_>,
+    ops: &mut dyn frame::StepperRuntimeOps,
+    dt: f64,
+    frame_index: u64,
+    time_s: f64,
+    is_first_frame: bool,
+) -> Result<PassTimings, String> {
+    s.shutter_accum.clear();
+    frame::execute_rendered_frame_dyn(
+        s,
+        ops,
+        frame::StepperFrameParams {
+            step: frame::StepperStepParams { dt, frame_index, time_s, is_first_frame },
+            record: true,
+            deliver_sinks: true,
+        },
+    )
+}
+
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
+#[inline(never)]
+fn step_frame_dyn(
+    s: &mut frame::StepperRefs<'_>,
+    ops: &mut dyn frame::StepperRuntimeOps,
+) -> Result<PassTimings, String> {
+    if let Some(shutter) = s.active_shutter() { return shutter::step_frame_shuttered_dyn(s, ops, shutter); }
+    let is_first = !*s.rendered_any;
+    let (dt, next_index, next_time) = if is_first {
+        (0.0, 0, 0.0)
+    } else {
+        let dt = 1.0 / s.config.fps;
+        let idx = s.frame_index.saturating_add(1);
+        (dt, idx, idx as f64 * dt)
+    };
+    render_unshuttered_dyn(s, ops, dt, next_index, next_time, is_first)
+}
+
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
+#[inline(never)]
+fn step_frames_dyn(
+    s: &mut frame::StepperRefs<'_>,
+    ops: &mut dyn frame::StepperRuntimeOps,
+    count: usize,
+) -> Result<Vec<PassTimings>, String> {
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count { out.push(step_frame_dyn(s, ops)?); }
+    Ok(out)
+}
+
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
+#[inline(never)]
+fn step_by_dyn(
+    s: &mut frame::StepperRefs<'_>,
+    ops: &mut dyn frame::StepperRuntimeOps,
+    dt: f64,
+) -> Result<PassTimings, String> {
+    if !dt.is_finite() || dt < 0.0 { return Err(bad_step_dt(dt)); }
+    if let Some(shutter) = s.active_shutter() { return shutter::step_by_shuttered_dyn(s, ops, shutter, dt); }
+    if !*s.rendered_any {
+        if dt <= 1e-12 { return render_unshuttered_dyn(s, ops, 0.0, 0, 0.0, true); }
+        frame::step_intermediate_dyn(s, ops, frame::StepperStepParams { dt: 0.0, frame_index: 0, time_s: 0.0, is_first_frame: true })?;
+        return render_unshuttered_dyn(s, ops, dt, 1, dt, false);
+    }
+    let (next_index, next_time) = (s.frame_index.saturating_add(1), *s.time_s + dt);
+    render_unshuttered_dyn(s, ops, dt, next_index, next_time, false)
+}
+
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
+#[inline(never)]
+fn seek_to_frame_dyn(
+    s: &mut frame::StepperRefs<'_>,
+    ops: &mut dyn frame::StepperRuntimeOps,
+    target_frame: u64,
+) -> Result<PassTimings, String> {
+    if *s.rendered_any && target_frame < *s.frame_index { return Err(seek_back_frame(*s.frame_index, target_frame)); }
+    let dt = 1.0 / s.config.fps;
+    if let Some(shutter) = s.active_shutter() { return shutter::seek_to_frame_shuttered_dyn(s, ops, shutter, target_frame); }
+    if !*s.rendered_any {
+        if target_frame == 0 { return render_unshuttered_dyn(s, ops, 0.0, 0, 0.0, true); }
+        frame::step_intermediate_dyn(s, ops, frame::StepperStepParams { dt: 0.0, frame_index: 0, time_s: 0.0, is_first_frame: true })?;
+    } else if target_frame == *s.frame_index {
+        let (idx, t) = (*s.frame_index, *s.time_s);
+        return render_unshuttered_dyn(s, ops, 0.0, idx, t, false);
+    }
+    while *s.frame_index + 1 < target_frame {
+        let next_idx = *s.frame_index + 1;
+        frame::step_intermediate_dyn(s, ops, frame::StepperStepParams { dt, frame_index: next_idx, time_s: next_idx as f64 * dt, is_first_frame: false })?;
+    }
+    render_unshuttered_dyn(s, ops, dt, target_frame, target_frame as f64 * dt, false)
+}
+
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
+#[inline(never)]
+fn seek_to_time_dyn(
+    s: &mut frame::StepperRefs<'_>,
+    ops: &mut dyn frame::StepperRuntimeOps,
+    target_time_s: f64,
+) -> Result<PassTimings, String> {
+    if !target_time_s.is_finite() || target_time_s < 0.0 { return Err(bad_seek_time(target_time_s)); }
+    if *s.rendered_any && target_time_s + 1e-12 < *s.time_s { return Err(seek_back_time(*s.time_s, target_time_s)); }
+    if let Some(shutter) = s.active_shutter() { return shutter::seek_to_time_shuttered_dyn(s, ops, shutter, target_time_s); }
+    if !*s.rendered_any && target_time_s <= 1e-12 { return render_unshuttered_dyn(s, ops, 0.0, 0, 0.0, true); }
+    if *s.rendered_any && (target_time_s - *s.time_s).abs() <= 1e-12 {
+        let (idx, t) = (*s.frame_index, *s.time_s);
+        return render_unshuttered_dyn(s, ops, 0.0, idx, t, false);
+    }
+    let dt = 1.0 / s.config.fps;
+    let from_s = if *s.rendered_any { *s.time_s } else { 0.0 };
+    let (delta, full_steps, remainder, has_remainder) = checked_seek_steps(from_s, target_time_s, dt)?;
+    if !*s.rendered_any {
+        frame::step_intermediate_dyn(s, ops, frame::StepperStepParams { dt: 0.0, frame_index: 0, time_s: 0.0, is_first_frame: true })?;
+    }
+    if full_steps == 0 {
+        let next_idx = s.frame_index.saturating_add(1);
+        return render_unshuttered_dyn(s, ops, delta, next_idx, target_time_s, false);
+    }
+    let intermediate_steps = if has_remainder { full_steps } else { full_steps.saturating_sub(1) };
+    for _ in 0..intermediate_steps {
+        let (next_idx, next_t) = (s.frame_index.saturating_add(1), *s.time_s + dt);
+        frame::step_intermediate_dyn(s, ops, frame::StepperStepParams { dt, frame_index: next_idx, time_s: next_t, is_first_frame: false })?;
+    }
+    let final_dt = if has_remainder { remainder } else { dt };
+    let final_idx = s.frame_index.saturating_add(1);
+    render_unshuttered_dyn(s, ops, final_dt, final_idx, target_time_s, false)
+}
+
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
 #[cold]
 #[inline(never)]
