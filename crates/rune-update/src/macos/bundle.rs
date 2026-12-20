@@ -9,8 +9,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use rune_core::time::now;
-
 use crate::trust::MacTeamPolicy;
 use crate::tx::SwapHandle;
 use crate::tx::macos as tx_mac;
@@ -21,6 +19,7 @@ pub use crate::plist_read::{
 };
 
 use super::clone::removexattr_quarantine;
+use super::siblings::wait_child_timeout;
 
 const STAGE_WARM_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -224,14 +223,9 @@ fn first_run_arg(exe: &Path, arg: &str) {
     else {
         return;
     };
-    let start = now();
-    while matches!(child.try_wait(), Ok(None)) {
-        if now().saturating_duration_since(start) >= STAGE_WARM_TIMEOUT {
-            child.kill().ok();
-            child.wait().ok();
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(2));
+    if matches!(wait_child_timeout(&mut child, STAGE_WARM_TIMEOUT), Ok(None)) {
+        child.kill().ok();
+        child.wait().ok();
     }
 }
 

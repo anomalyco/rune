@@ -7,6 +7,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
+use std::process::{Child, ExitStatus};
 use std::time::Duration;
 
 use rune_core::time::{Instant, now};
@@ -74,7 +75,7 @@ pub fn terminate_stale_siblings(
         &siblings,
         SIBLING_EXIT_TIMEOUT,
         Duration::from_millis(2),
-        &pid_not_signallable,
+        &mut pid_not_signallable,
     );
     siblings.len()
 }
@@ -139,7 +140,7 @@ fn wait_pids_poll(
     start: Instant,
     timeout: Duration,
     poll_interval: Duration,
-    is_done: &dyn Fn(libc::pid_t) -> bool,
+    is_done: &mut dyn FnMut(libc::pid_t) -> bool,
 ) -> bool {
     loop {
         pending.retain(|&pid| !is_done(pid));
@@ -162,7 +163,7 @@ fn wait_pids_kqueue(
     pids: &[libc::pid_t],
     timeout: Duration,
     poll_interval: Duration,
-    is_done: &dyn Fn(libc::pid_t) -> bool,
+    is_done: &mut dyn FnMut(libc::pid_t) -> bool,
 ) -> bool {
     if pids.is_empty() {
         return true;
@@ -322,7 +323,40 @@ fn wait_pids_kqueue(
 }
 
 pub(super) fn wait_until_gone(pid: libc::pid_t, timeout: Duration) -> bool {
-    wait_pids_kqueue(&[pid], timeout, Duration::from_millis(5), &pid_gone)
+    wait_pids_kqueue(&[pid], timeout, Duration::from_millis(5), &mut pid_gone)
+}
+
+/// Waits up to `timeout` for a direct `child` to exit via `wait_pids_kqueue` (`EVFILT_PROC` /
+/// `NOTE_EXIT`), keeping `kqueue` `unsafe` code out of `super::bundle`.
+pub(super) fn wait_child_timeout(
+    child: &mut Child,
+    timeout: Duration,
+) -> io::Result<Option<ExitStatus>> {
+    if let Some(status) = child.try_wait()? {
+        return Ok(Some(status));
+    }
+    if timeout.is_zero() {
+        return Ok(None);
+    }
+    let pid = libc::pid_t::try_from(child.id()).unwrap_or(-1);
+    let mut outcome = None;
+    wait_pids_kqueue(&[pid], timeout, Duration::from_millis(2), &mut |_| {
+        if outcome.is_some() {
+            return true;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                outcome = Some(Ok(status));
+                true
+            }
+            Ok(None) => false,
+            Err(err) => {
+                outcome = Some(Err(err));
+                true
+            }
+        }
+    });
+    outcome.transpose()
 }
 
 fn try_reap(pid: libc::pid_t) -> Option<Option<libc::c_int>> {
@@ -350,7 +384,7 @@ fn try_reap(pid: libc::pid_t) -> Option<Option<libc::c_int>> {
 }
 
 fn wait_until_reaped(pid: libc::pid_t, timeout: Duration) -> bool {
-    wait_pids_kqueue(&[pid], timeout, Duration::from_millis(5), &|p| {
+    wait_pids_kqueue(&[pid], timeout, Duration::from_millis(5), &mut |p| {
         try_reap(p).is_some()
     })
 }
