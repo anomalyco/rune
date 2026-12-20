@@ -209,21 +209,24 @@ fn next_break_at_index(
     (false, false, false)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[inline] #[allow(clippy::too_many_arguments)]
 pub(super) fn break_into_vecs<F: FnMut(usize, usize) -> LineConstraint>(
-    shaped: &ShapedParagraph,
-    params: &BreakParams<'_>,
-    scratch: &mut BreakerScratch,
-    lines: &mut Vec<LineRecord>,
-    line_byte_ranges: &mut Vec<(u32, u32)>,
-    items: &mut Vec<VisualItem>,
-    glyph_slices: &mut Vec<GlyphSliceRecord>,
-    line_extras: &mut Vec<LineExtra>,
-    large_line_item_lens: &mut Vec<(u32, u32)>,
-    out_width: &mut f32,
-    out_full_width: &mut f32,
-    out_height: &mut f64,
-    mut constraint_for: Option<F>,
+    shaped: &ShapedParagraph, params: &BreakParams<'_>, scratch: &mut BreakerScratch, lines: &mut Vec<LineRecord>,
+    line_byte_ranges: &mut Vec<(u32, u32)>, items: &mut Vec<VisualItem>, glyph_slices: &mut Vec<GlyphSliceRecord>,
+    line_extras: &mut Vec<LineExtra>, large_line_item_lens: &mut Vec<(u32, u32)>, out_width: &mut f32,
+    out_full_width: &mut f32, out_height: &mut f64, mut constraint_for: Option<F>,
+) {
+    let cb = constraint_for.as_mut().map(|g| g as &mut dyn FnMut(usize, usize) -> LineConstraint);
+    break_into_vecs_dyn(shaped, params, scratch, lines, line_byte_ranges, items, glyph_slices,
+        line_extras, large_line_item_lens, out_width, out_full_width, out_height, cb);
+}
+
+#[inline(never)] #[allow(clippy::too_many_arguments)]
+fn break_into_vecs_dyn(
+    shaped: &ShapedParagraph, params: &BreakParams<'_>, scratch: &mut BreakerScratch, lines: &mut Vec<LineRecord>,
+    line_byte_ranges: &mut Vec<(u32, u32)>, items: &mut Vec<VisualItem>, glyph_slices: &mut Vec<GlyphSliceRecord>,
+    line_extras: &mut Vec<LineExtra>, large_line_item_lens: &mut Vec<(u32, u32)>, out_width: &mut f32,
+    out_full_width: &mut f32, out_height: &mut f64, mut constraint_for: Option<&mut dyn FnMut(usize, usize) -> LineConstraint>,
 ) {
     let fit_plan = params.total_fit.as_ref().map(|(text, cfg)| {
         align::plan_total_fit(shaped, text, cfg, |para_idx, is_first| {
@@ -267,7 +270,7 @@ pub(super) fn break_into_vecs<F: FnMut(usize, usize) -> LineConstraint>(
     });
 
     let mut constraints = |p_idx: usize, l_in_p: usize| -> LineConstraint {
-        if let Some(cb) = constraint_for.as_mut() {
+        if let Some(cb) = constraint_for.as_deref_mut() {
             return cb(p_idx, l_in_p);
         }
         let indent = if p_idx == 0 && l_in_p == 0 {

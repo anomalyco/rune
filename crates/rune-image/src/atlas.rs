@@ -270,7 +270,7 @@ impl ImageAtlas {
             debug_assert!(false, "ImageAtlas::place_at_filtered called without mark_image()");
             return None;
         }
-        self.place_at_inner(pixels, drawn, now, filter, |_| {}).map(|(p, next, _)| (p, next))
+        self.place_at_inner(pixels, drawn, now, filter, &mut |_| {}).map(|(p, next, _)| (p, next))
     }
 
     /// [`Self::place_at_filtered`] also returning a [`Held`] token for still images (`None` for
@@ -281,7 +281,7 @@ impl ImageAtlas {
             debug_assert!(false, "ImageAtlas::place_at_filtered_held called without mark_image()");
             return None;
         }
-        self.place_at_inner(pixels, drawn, now, filter, |_| {})
+        self.place_at_inner(pixels, drawn, now, filter, &mut |_| {})
     }
 
     #[cfg(test)]
@@ -290,9 +290,9 @@ impl ImageAtlas {
         pixels: &Pixels,
         drawn: [f32; 2],
         now: Option<f64>,
-        on_copy_row: impl FnMut(usize),
+        mut on_copy_row: impl FnMut(usize),
     ) -> Option<(Placed, Option<f64>)> {
-        self.place_at_inner(pixels, drawn, now, ImageFilter::Linear, on_copy_row).map(|(p, next, _)| (p, next))
+        self.place_at_inner(pixels, drawn, now, ImageFilter::Linear, &mut on_copy_row).map(|(p, next, _)| (p, next))
     }
 
     #[inline(never)] fn place_at_inner(
@@ -301,7 +301,7 @@ impl ImageAtlas {
         drawn: [f32; 2],
         now: Option<f64>,
         filter: ImageFilter,
-        mut on_copy_row: impl FnMut(usize),
+        on_copy_row: &mut dyn FnMut(usize),
     ) -> Option<(Placed, Option<f64>, Option<Held>)> {
         let limit = max_side();
         let existing_slot = if let Some(slot) = self.slots.get_mut(&(pixels.id, 0)) {
@@ -727,9 +727,9 @@ impl ImageAtlas {
                     MipSource::Raw(rgba) => rgba,
                 };
                 if let Some(rects) = partial {
-                    for r in rects { page.copy_subrect_cpu(slot_rect, r, bytes, &mut on_copy_row); }
+                    for r in rects { page.copy_subrect_cpu(slot_rect, r, bytes, &mut *on_copy_row); }
                 } else {
-                    page.copy_subrect_cpu(slot_rect, [0, 0, w, h], bytes, &mut on_copy_row);
+                    page.copy_subrect_cpu(slot_rect, [0, 0, w, h], bytes, on_copy_row);
                 }
                 if let FrameData::GpuOnly { handle, decoded: Some(decoded) } = &data {
                     page.record_cpu_gpu_only_write(slot_rect, handle, decoded);
