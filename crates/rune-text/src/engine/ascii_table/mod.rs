@@ -162,6 +162,7 @@ pub struct AsciiShapeTable {
     kern_first_mask: u128,
     kern_second_mask: u128,
     glyph_id: [u16; ASCII_COUNT],
+    notdef_mask: u128,
     base_x_advance: [i32; ASCII_COUNT],
     advance_bounds: Option<Box<AdvanceBounds>>,
     kern_offsets: [u16; ASCII_COUNT + 1],
@@ -271,6 +272,11 @@ impl AsciiShapeTable {
     #[inline]
     pub fn has_kerning_for(&self, used_mask: u128) -> bool {
         (used_mask & self.kern_first_mask) != 0 && (used_mask & self.kern_second_mask) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn has_notdef_for(&self, used_mask: u128) -> bool {
+        (used_mask & self.notdef_mask) != 0
     }
 
     #[inline(always)]
@@ -396,6 +402,7 @@ impl AsciiShapeTable {
             kern_first_mask,
             kern_second_mask,
             glyph_id: self.glyph_id,
+            notdef_mask: self.notdef_mask,
             base_x_advance,
             advance_bounds: None,
             kern_dense: build_kern_dense(&kern_offsets, &kern_right, &kern_delta),
@@ -425,6 +432,17 @@ impl AsciiShapeTable {
             exact_masks: std::sync::OnceLock::new(),
             has_pair_value2: false,
         }));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_notdef_byte(mut self, byte: u8) -> Self {
+        if matches!(byte, ASCII_START..=ASCII_END) {
+            self.glyph_id[usize::from(byte - ASCII_START)] = 0;
+            if has_byte(self.eligible_mask, byte) {
+                self.notdef_mask |= 1_u128 << byte;
+            }
+        }
         self
     }
 
@@ -1076,6 +1094,14 @@ fn build_inner(
         if pad <= MAX_SEGMENT_PAD { (guard, pad) } else { (0_u8, 0_u8) }
     };
 
+    let mut notdef_mask = 0_u128;
+    for s in 0..ASCII_COUNT {
+        let b = slot_to_byte(s);
+        if has_byte(st.eligible, b) && glyph_id[s] == 0 {
+            notdef_mask |= 1_u128 << b;
+        }
+    }
+
     Some((Box::new(AsciiShapeTable {
         id: next_table_id(),
         eligible_mask: st.eligible,
@@ -1091,6 +1117,7 @@ fn build_inner(
         kern_first_mask,
         kern_second_mask,
         glyph_id,
+        notdef_mask,
         base_x_advance,
         advance_bounds,
         kern_dense: build_kern_dense(&kern_offsets, &kern_right, &kern_delta),

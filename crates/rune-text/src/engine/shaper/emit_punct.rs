@@ -7,9 +7,25 @@ use super::super::ascii_table::{
     AsciiShapeTable, PUNCT_CHARS, UI_PUNCT_COUNT, decode_punct_at, is_format_ignorable_punct,
     punct_tok,
 };
-use super::super::shaped::{ShapedCluster, ShapedParagraphBuilder};
+use super::super::shaped::{
+    L1_ENTRY_INDEX_MASK, L1_ENTRY_X9_BIT, ShapedCluster, ShapedParagraphBuilder,
+};
 use super::super::spans::SpanInput;
 use super::super::unicode::Whitespace;
+
+const SLOT_NNBSP: usize = 10;
+const SLOT_ZWSP: usize = 11;
+const SLOT_LRI: usize = 12;
+const SLOT_PDI: usize = 13;
+
+const _: () = {
+    assert!(PUNCT_CHARS.len() == 14);
+    assert!(UI_PUNCT_COUNT == SLOT_NNBSP);
+    assert!(PUNCT_CHARS[SLOT_NNBSP] == '\u{202F}');
+    assert!(PUNCT_CHARS[SLOT_ZWSP] == '\u{200B}');
+    assert!(PUNCT_CHARS[SLOT_LRI] == '\u{2066}');
+    assert!(PUNCT_CHARS[SLOT_PDI] == '\u{2069}');
+};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_clean_ascii_punct_slice(
@@ -96,12 +112,28 @@ pub(super) fn emit_clean_ascii_punct_slice(
             )
         } else {
             let (slot, len) = decode_punct_at(bytes, i).expect("verified UI punctuation");
-            if slot >= UI_PUNCT_COUNT {
-                super::cluster_map::record_cluster_l1(
-                    builder,
-                    builder.clusters.len() as u32,
-                    info,
-                    PUNCT_CHARS[slot],
+            if slot > SLOT_NNBSP {
+                let idx = builder.clusters.len() as u32;
+                let masked = idx & L1_ENTRY_INDEX_MASK;
+                match slot {
+                    SLOT_ZWSP => builder
+                        .l1_resettable_clusters
+                        .push(masked | L1_ENTRY_X9_BIT),
+                    SLOT_LRI => {
+                        builder.l1_resettable_clusters.push(masked);
+                        builder.isolate_events.push((idx, 1));
+                    }
+                    SLOT_PDI => {
+                        builder.l1_resettable_clusters.push(masked);
+                        builder.isolate_events.push((idx, -1));
+                    }
+                    _ => {}
+                }
+            } else {
+                debug_assert!(
+                    slot != SLOT_NNBSP
+                        || (!info.is_l1_resettable() && !info.is_l1_x9_transparent()),
+                    "NNBSP must not carry L1 resettable or X9 flags",
                 );
             }
             (

@@ -843,6 +843,18 @@ impl TextSystem {
 }
 
 pub(super) fn layout_has_notdef(layout: &crate::BrokenParagraph) -> bool {
+    if !layout.shaped.has_notdef {
+        debug_assert!(
+            !layout.shaped.glyphs.iter().any(|g| g.id == 0)
+                && !layout
+                    .shaped
+                    .clusters
+                    .iter()
+                    .any(|c| c.is_inline_glyph() && c.glyph_data == 0),
+            "ShapedParagraph::has_notdef is false despite .notdef glyph",
+        );
+        return false;
+    }
     for line in layout.lines() {
         for item in line.items() {
             if let crate::PositionedItem::GlyphRun(gr) = item {

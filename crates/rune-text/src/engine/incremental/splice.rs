@@ -470,27 +470,29 @@ pub(super) fn splice_shaped_paragraph(
         clusters.push(nc);
     }
 
-    // 3. Check window `.notdef` in O(window_glyphs).
+    // 3. Check window `.notdef` in O(window_glyphs) only when `win` may contain one.
     let mut window_has_notdef = false;
-    'notdef: for run in &win.runs {
-        let rs = (run.cluster_start as usize).max(win_left_seam);
-        let re = (run.cluster_end as usize).min(win_right_seam);
-        if rs >= re || crate::is_hidden_size(run.font_size) {
-            continue;
-        }
-        for ci in rs..re {
-            let c = win.clusters[ci];
-            if c.is_inline_glyph() {
-                if c.glyph_data == 0 {
-                    window_has_notdef = true;
-                    break 'notdef;
-                }
-            } else {
-                let gl = win_cluster_glyph_len(win, ci);
-                let gs = c.glyph_data as usize;
-                if win.glyphs[gs..gs + gl].iter().any(|g| g.id == 0) {
-                    window_has_notdef = true;
-                    break 'notdef;
+    if win.has_notdef {
+        'notdef: for run in &win.runs {
+            let rs = (run.cluster_start as usize).max(win_left_seam);
+            let re = (run.cluster_end as usize).min(win_right_seam);
+            if rs >= re || crate::is_hidden_size(run.font_size) {
+                continue;
+            }
+            for ci in rs..re {
+                let c = win.clusters[ci];
+                if c.is_inline_glyph() {
+                    if c.glyph_data == 0 {
+                        window_has_notdef = true;
+                        break 'notdef;
+                    }
+                } else {
+                    let gl = win_cluster_glyph_len(win, ci);
+                    let gs = c.glyph_data as usize;
+                    if win.glyphs[gs..gs + gl].iter().any(|g| g.id == 0) {
+                        window_has_notdef = true;
+                        break 'notdef;
+                    }
                 }
             }
         }
@@ -698,6 +700,7 @@ pub(super) fn splice_shaped_paragraph(
         text_len: new_text_len_u32,
         base_level: old.base_level,
         quantize: old.quantize,
+        has_notdef: old.has_notdef || win.has_notdef,
         runs: emitter.runs,
         clusters,
         glyphs,

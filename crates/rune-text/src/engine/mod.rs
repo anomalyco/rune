@@ -26,6 +26,7 @@ pub mod views;
 #[cfg(test)]
 mod tests;
 
+use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -188,10 +189,30 @@ impl crate::fonts::shaped_runs::ShapedLayoutRuns for BrokenParagraph {
 }
 
 /// Stack-inline resolved family stack (up to 8 [`FamilyId`]s inline with zero heap allocation).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug)]
 pub enum FamilyStack {
     Inline { items: [FamilyId; 8], len: u8, explicit_len: u8 },
     Heap { items: Vec<FamilyId>, explicit_len: u32 },
+    Shared { items: Arc<[FamilyId]>, explicit_len: u32 },
+}
+
+const _: () = assert!(std::mem::size_of::<FamilyStack>() <= 40);
+
+impl PartialEq for FamilyStack {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice() && self.explicit_len() == other.explicit_len()
+    }
+}
+
+impl Eq for FamilyStack {}
+
+impl Hash for FamilyStack {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+        self.explicit_len().hash(state);
+    }
 }
 
 impl Default for FamilyStack {
@@ -242,6 +263,23 @@ impl FamilyStack {
                     *explicit_len = u32::try_from(items.len()).unwrap_or(u32::MAX);
                 }
             }
+            Self::Shared { items, explicit_len } => {
+                let all_explicit = (*explicit_len as usize) == items.len();
+                let mut vec = Vec::with_capacity(items.len() + 1);
+                vec.extend_from_slice(items);
+                vec.push(id);
+                let next = if all_explicit { vec.len() } else { *explicit_len as usize };
+                *self = Self::Heap { items: vec, explicit_len: u32::try_from(next).unwrap_or(u32::MAX) };
+            }
+        }
+    }
+
+    /// Converts an owned spilled `Heap` stack into a cheaply-cloneable `Shared` `Arc<[FamilyId]>`.
+    #[inline]
+    pub(crate) fn into_shared(self) -> Self {
+        match self {
+            Self::Heap { items, explicit_len } => Self::Shared { items: Arc::from(items), explicit_len },
+            other => other,
         }
     }
 
@@ -250,6 +288,7 @@ impl FamilyStack {
         match self {
             Self::Inline { items, len, .. } => &items[..*len as usize],
             Self::Heap { items, .. } => items.as_slice(),
+            Self::Shared { items, .. } => items.as_ref(),
         }
     }
 
@@ -260,6 +299,7 @@ impl FamilyStack {
         match self {
             Self::Inline { explicit_len, .. } => usize::from(*explicit_len),
             Self::Heap { items, explicit_len } => (*explicit_len as usize).min(items.len()),
+            Self::Shared { items, explicit_len } => (*explicit_len as usize).min(items.len()),
         }
     }
 
@@ -271,6 +311,9 @@ impl FamilyStack {
                 *explicit_len = explicit.min(usize::from(*len)) as u8;
             }
             Self::Heap { items, explicit_len } => {
+                *explicit_len = u32::try_from(explicit.min(items.len())).unwrap_or(u32::MAX);
+            }
+            Self::Shared { items, explicit_len } => {
                 *explicit_len = u32::try_from(explicit.min(items.len())).unwrap_or(u32::MAX);
             }
         }
@@ -451,7 +494,13 @@ impl EngineScratch {
                 &mut builder,
             );
         }
-        spans::finalize_span_metrics(&flattened, collection, &mut builder, quantize);
+        spans::finalize_span_metrics_cached(
+            &flattened,
+            collection,
+            &mut builder,
+            quantize,
+            Some(self.shaper.first_face_cache_mut()),
+        );
         builder.finish_with_graphemes_into(
             text,
             self.analysis.char_info(),

@@ -163,6 +163,11 @@ impl Shaper {
     }
 
     #[inline]
+    pub(super) fn first_face_cache_mut(&mut self) -> &mut FirstFaceCache {
+        self.face_buckets.first_face_mut()
+    }
+
+    #[inline]
     pub(crate) fn clear_last_ascii_table(&mut self) {
         self.last_ascii_table = None;
         self.capture_last_ascii_table = true;
@@ -756,6 +761,7 @@ fn emit_platform_run(
         if c_style != run_style_idx { run_multi_span = true; builder.has_multi_span_cluster = true; }
         let (gid, adv, _x_off) = glyphs.get(gi).copied().unwrap_or((1, 0.0, 0.0));
         let is_nl = info.whitespace == super::unicode::Whitespace::Newline;
+        builder.has_notdef |= !is_nl && gid == 0;
         let first_ch = text[b_start..].chars().next().unwrap_or('\0');
         cluster_map::record_cluster_l1(builder, builder.clusters.len() as u32, info, first_ch);
         let spacing_extra = if is_nl { 0.0 } else {

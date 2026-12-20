@@ -93,6 +93,7 @@ fn synthetic_table(
         kern_first_mask: 0,
         kern_second_mask: 0,
         glyph_id: [1; ASCII_COUNT],
+        notdef_mask: 0,
         base_x_advance: [1; ASCII_COUNT],
         advance_bounds: None,
         kern_offsets: [0; ASCII_COUNT + 1],

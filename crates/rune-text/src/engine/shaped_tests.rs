@@ -501,3 +501,202 @@ fn fresh_broken_paragraph_presizes_keeps_extras_lazy_and_tracks_heap_bytes() {
     scratch.clear_caches();
     assert_eq!(scratch.shaper.retained_bytes(), 0);
 }
+
+#[test]
+fn has_notdef_tracks_ascii_harf_recycled_and_size() {
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(size_of::<ShapedParagraph>(), 352);
+    #[cfg(target_pointer_width = "32")]
+    assert_eq!(size_of::<ShapedParagraph>(), 180);
+    assert!(!ShapedParagraph::empty().has_notdef);
+
+    let (col, inter, _mono) = make_collection();
+    let plain = SpanInput::plain(FamilyStack::from_slice(&[inter]), 14.0);
+    let mut scratch = EngineScratch::new();
+
+    // Warm ASCII + punct tables and confirm mapped glyphs leave `has_notdef == false`.
+    let warm = "The quick brown fox jumps over the lazy dog and warms the ASCII table!";
+    scratch.shaper.clear_last_ascii_table();
+    let warmed = shape_fresh(&mut scratch, &col, warm, &plain, &[], &[]);
+    assert!(!warmed.has_notdef);
+    let (table, _) = scratch
+        .shaper
+        .take_last_ascii_table()
+        .expect("ASCII table built");
+    assert!(!table.has_notdef_for(crate::engine::ascii_table::PRINTABLE_MASK));
+
+    assert!(!shape_fresh(&mut scratch, &col, "a\u{202F}b", &plain, &[], &[]).has_notdef);
+    let hits_before = scratch.shaper.ascii_hits;
+    let mapped = shape_fresh(
+        &mut scratch,
+        &col,
+        "Run \u{202F}\u{202F}\u{2066}code\u{2069}\u{202F}\u{202F} and \u{200B}\u{202F}\u{202F}\u{2066}y\u{2069}\u{202F}\u{202F}\u{200B} in text.",
+        &plain,
+        &[],
+        &[],
+    );
+    assert!(scratch.shaper.ascii_hits > hits_before);
+    assert!(!mapped.has_notdef);
+
+    // Synthetic ASCII `.notdef` glyph sets `notdef_mask` and propagates via `emit_ascii_run`.
+    let notdef_table = table
+        .clone_with_overrides(&[], &[])
+        .with_test_notdef_byte(b'X');
+    assert!(notdef_table.has_notdef_for(1_u128 << b'X'));
+    assert!(!notdef_table.has_notdef_for(1_u128 << b'a'));
+    assert!(
+        notdef_table
+            .clone_with_overrides(&[], &[])
+            .has_notdef_for(1_u128 << b'X')
+    );
+    for (sample, expect_notdef) in [("hi a", false), ("hi X", true)] {
+        scratch.analyze_paragraph(
+            sample,
+            &[],
+            BaseDirection::Ltr,
+            AnalysisMode::default(),
+            LineBreakConfig::default(),
+        );
+        let mask = crate::engine::ascii_table::scan_plain_ascii(sample.as_bytes())
+            .expect("plain ASCII");
+        let mut builder = super::ShapedParagraphBuilder::new(
+            sample.len() as u32,
+            crate::engine::BidiLevel::new(0),
+            true,
+        );
+        crate::engine::shaper::cluster_map::emit_ascii_run(
+            &mut builder,
+            sample,
+            0..sample.len(),
+            0..sample.len(),
+            scratch.analysis.char_info(),
+            &[],
+            &plain,
+            0,
+            0,
+            0,
+            1000.0,
+            crate::engine::BidiLevel::new(0),
+            &notdef_table,
+            mask,
+        );
+        assert_eq!(builder.has_notdef, expect_notdef, "sample={sample:?}");
+    }
+
+    // Unmapped CJK codepoint in Inter-only collection shapes to `.notdef` via HarfRust.
+    let notdef_para = shape_fresh(&mut scratch, &col, "\u{6F22}\u{5B57}", &plain, &[], &[]);
+    assert!(notdef_para.has_notdef);
+
+    // Recycling a `.notdef` paragraph resets `has_notdef` to `false`.
+    let ptr = Arc::as_ptr(&notdef_para);
+    let reused = scratch.shape_paragraph_with_recycled(
+        "ok",
+        &plain,
+        &[],
+        &[],
+        &[],
+        BaseDirection::Ltr,
+        AnalysisMode::default(),
+        LineBreakConfig::default(),
+        true,
+        &col,
+        Some(notdef_para),
+    );
+    assert_eq!(Arc::as_ptr(&reused), ptr);
+    assert!(!reused.has_notdef);
+
+    let mut to_clear = shape_fresh(&mut scratch, &col, "\u{6F22}", &plain, &[], &[]);
+    assert!(to_clear.has_notdef);
+    Arc::get_mut(&mut to_clear).expect("unique").clear();
+    assert!(!to_clear.has_notdef);
+}
+
+#[test]
+fn emit_punct_nnbsp_and_isolates_match_harf_l1_and_events() {
+    let (col, inter, _mono) = make_collection();
+    let plain = SpanInput::plain(FamilyStack::from_slice(&[inter]), 14.0);
+    let mut fast = EngineScratch::new();
+    let mut reference = EngineScratch::new();
+    reference.shaper.ascii_fast_path = false;
+
+    let warm = "The quick brown fox jumps over the lazy dog and warms the ASCII table!";
+    let _ = shape_fresh(&mut fast, &col, warm, &plain, &[], &[]);
+    let _ = shape_fresh(&mut fast, &col, "a\u{202F}b", &plain, &[], &[]);
+
+    let sample = "Run \u{202F}\u{202F}\u{2066}code\u{2069}\u{202F}\u{202F} and \u{200B}\u{202F}\u{202F}\u{2066}y\u{2069}\u{202F}\u{202F}\u{200B} in text.";
+    for no_wrap in [false, true] {
+        let mode = AnalysisMode { byte_order_ltr: false, no_wrap };
+        let hits0 = fast.shaper.ascii_hits;
+        let got = fast.shape_paragraph(
+            sample,
+            &plain,
+            &[],
+            &[],
+            &[],
+            BaseDirection::Ltr,
+            mode,
+            LineBreakConfig::default(),
+            true,
+            &col,
+        );
+        let exp = reference.shape_paragraph(
+            sample,
+            &plain,
+            &[],
+            &[],
+            &[],
+            BaseDirection::Ltr,
+            mode,
+            LineBreakConfig::default(),
+            true,
+            &col,
+        );
+        assert!(fast.shaper.ascii_hits > hits0, "no_wrap={no_wrap}: expected fast hit");
+        assert_eq!(got.l1_resettable_clusters(), exp.l1_resettable_clusters());
+        assert_eq!(got.isolate_events, exp.isolate_events);
+        assert_eq!(got.has_notdef, exp.has_notdef);
+    }
+}
+
+#[test]
+fn multi_span_paragraph_single_span_runs_match_slow_breaker() {
+    let (col, inter, mono) = make_collection();
+    let plain = SpanInput::plain(FamilyStack::from_slice(&[inter]), 14.0);
+    let mut link = plain.clone();
+    link.span_id = 7;
+    let mut code = SpanInput::plain(FamilyStack::from_slice(&[mono]), 12.6);
+    code.text_wrap = false;
+    let mut bold = plain.clone();
+    bold.weight = FontWeight::new(600.0);
+    bold.overflow_wrap = true;
+
+    let mut text = String::new();
+    let mut overrides = Vec::new();
+    text.push_str("Read the ");
+    push_span(&mut text, &mut overrides, "linked phrase", link);
+    text.push_str(" then ");
+    push_span(&mut text, &mut overrides, "nowrap_token", code);
+    text.push_str(" and ");
+    push_span(&mut text, &mut overrides, "superlongoverflowword\nnext line", bold);
+
+    let mut scratch = EngineScratch::new();
+    let fast_shaped = shape_fresh(&mut scratch, &col, &text, &plain, &overrides, &[]);
+    assert!(!fast_shaped.cluster_style_indices().is_empty());
+    assert!(fast_shaped.runs.iter().any(|r| r.has_multi_span()));
+    assert!(fast_shaped.runs.iter().any(|r| !r.has_multi_span()));
+
+    let mut slow_shaped = shape_fresh(&mut scratch, &col, &text, &plain, &overrides, &[]);
+    for r in &mut Arc::get_mut(&mut slow_shaped).expect("unique").runs {
+        r.flags |= super::RUN_FLAG_HAS_MULTI_SPAN;
+    }
+
+    for max_width in [None, Some(48.0), Some(110.0), Some(220.0)] {
+        let params = BreakParams { max_width, ..BreakParams::default() };
+        let got = scratch.break_paragraph(Arc::clone(&fast_shaped), &params);
+        let exp = scratch.break_paragraph(Arc::clone(&slow_shaped), &params);
+        assert_eq!(got.lines, exp.lines, "max_width={max_width:?}: lines");
+        assert_eq!(got.line_byte_ranges, exp.line_byte_ranges, "max_width={max_width:?}: ranges");
+        assert_eq!(got.items, exp.items, "max_width={max_width:?}: items");
+        assert_eq!(got.glyph_slices, exp.glyph_slices, "max_width={max_width:?}: slices");
+    }
+}

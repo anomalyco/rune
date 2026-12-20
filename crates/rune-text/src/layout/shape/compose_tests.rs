@@ -318,3 +318,185 @@ fn resolve_default_features_borrows_and_inlines_without_alloc() {
     assert!(matches!(fam_reuse, ResolvedDefaultFeatures::Heap(_)));
     assert_eq!(fam_reuse.as_slice(), LIGATURES_ON.as_slice());
 }
+
+#[test]
+fn family_stack_shared_eq_hash_cow_and_size() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::sync::Arc;
+
+    fn hash_of(s: &FamilyStack) -> u64 {
+        let mut h = DefaultHasher::new();
+        s.hash(&mut h);
+        h.finish()
+    }
+
+    assert!(std::mem::size_of::<FamilyStack>() <= 40);
+
+    let small_ids: Vec<FamilyId> = (1..=3).map(FamilyId::new).collect();
+    let mut inline = FamilyStack::from_slice(&small_ids);
+    inline.set_explicit_len(2);
+    let heap_small = FamilyStack::Heap { items: small_ids.clone(), explicit_len: 2 };
+    let shared_small = FamilyStack::Shared { items: Arc::from(small_ids), explicit_len: 2 };
+    assert_eq!(inline, heap_small);
+    assert_eq!(heap_small, shared_small);
+    assert_eq!(inline, shared_small);
+    assert_eq!(hash_of(&inline), hash_of(&heap_small));
+    assert_eq!(hash_of(&heap_small), hash_of(&shared_small));
+    assert!(matches!(inline.clone().into_shared(), FamilyStack::Inline { .. }));
+
+    let mut diff_explicit = inline.clone();
+    diff_explicit.set_explicit_len(3);
+    assert_ne!(shared_small, diff_explicit);
+
+    let big_ids: Vec<FamilyId> = (1..=10).map(FamilyId::new).collect();
+    let mut heap_big = FamilyStack::from_slice(&big_ids);
+    heap_big.set_explicit_len(4);
+    let shared_big = heap_big.clone().into_shared();
+    assert!(matches!(shared_big, FamilyStack::Shared { .. }));
+    assert_eq!(heap_big, shared_big);
+    assert_eq!(hash_of(&heap_big), hash_of(&shared_big));
+
+    let shared_clone = shared_big.clone();
+    assert_eq!(shared_clone.as_slice().as_ptr(), shared_big.as_slice().as_ptr());
+
+    let mut cow = shared_big.clone();
+    cow.push(FamilyId::new(99));
+    assert!(matches!(cow, FamilyStack::Heap { .. }));
+    assert_eq!(cow.len(), 11);
+    assert_eq!(cow.explicit_len(), 4);
+    assert_eq!(shared_clone.len(), 10);
+
+    let mut cow_all = FamilyStack::from_slice(&big_ids).into_shared();
+    cow_all.push(FamilyId::new(100));
+    assert_eq!(cow_all.explicit_len(), 11);
+
+    let mut arena = SpanArena::default();
+    let empty_bytes = arena.heap_bytes();
+    let _ = arena.intern_families(shared_big);
+    assert!(arena.heap_bytes() >= empty_bytes + 10 * std::mem::size_of::<FamilyId>());
+}
+
+#[test]
+fn compose_with_scratch_sorted_unsorted_and_shared_families_parity() {
+    let make_shared = |base: u32, count: u32| {
+        let ids: Vec<FamilyId> = (base..base + count).map(FamilyId::new).collect();
+        FamilyStack::from_slice(&ids).into_shared()
+    };
+    let default_fam = make_shared(1, 10);
+    let fam_a = make_shared(20, 9);
+    let fam_b = make_shared(40, 11);
+    let default_span = SpanInput::plain(default_fam.clone(), 14.0);
+    let text = "0123456789abcdef";
+    let mut scratch = ComposeScratch::default();
+
+    // Sorted disjoint spans (`cuts_sorted && events_sorted`).
+    let mut arena = SpanArena::default();
+    let fa = arena.intern_families(fam_a.clone());
+    arena.push(0..4, Prop::SpanId(1));
+    arena.push(8..12, Prop::Families(fa));
+    let out = arena.compose_with_scratch(&mut scratch, text, &default_span);
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].range, 0..4);
+    assert_eq!(out[0].families.as_slice().as_ptr(), default_fam.as_slice().as_ptr());
+    assert_eq!(out[1].range, 8..12);
+    assert_eq!(out[1].families.as_slice().as_ptr(), fam_a.as_slice().as_ptr());
+
+    // Same-start multi-prop spans (`!cuts_sorted && events_sorted`) + overlapping override.
+    drop(out);
+    arena.clear();
+    let fa = arena.intern_families(fam_a.clone());
+    let fb = arena.intern_families(fam_b.clone());
+    arena.push(2..10, Prop::Families(fa));
+    arena.push(2..10, Prop::Weight(FontWeight::new(700.0)));
+    arena.push(6..14, Prop::Families(fb));
+    let out = arena.compose_with_scratch(&mut scratch, text, &default_span);
+    assert_eq!(out.len(), 3);
+    assert_eq!(out[0].range, 2..6);
+    assert_eq!(out[0].families.as_slice().as_ptr(), fam_a.as_slice().as_ptr());
+    assert_eq!(out[1].range, 6..10);
+    assert_eq!(out[1].families.as_slice().as_ptr(), fam_b.as_slice().as_ptr());
+    assert_eq!(out[1].weight, FontWeight::new(700.0));
+    assert_eq!(out[2].range, 10..14);
+    assert_eq!(out[2].families.as_slice().as_ptr(), fam_b.as_slice().as_ptr());
+
+    // Unsorted overlapping props (`!cuts_sorted && !events_sorted`), verifying later-push wins.
+    drop(out);
+    arena.clear();
+    let fa = arena.intern_families(fam_a.clone());
+    let fb = arena.intern_families(fam_b.clone());
+    arena.push(10..16, Prop::Families(fa));
+    arena.push(0..12, Prop::Families(fb));
+    arena.push(4..14, Prop::SpanId(9));
+    let out = arena.compose_with_scratch(&mut scratch, text, &default_span);
+    assert_eq!(out.len(), 4);
+    assert_eq!((out[0].range.clone(), out[0].span_id), (0..4, 0));
+    assert_eq!(out[0].families.as_slice().as_ptr(), fam_b.as_slice().as_ptr());
+    assert_eq!((out[1].range.clone(), out[1].span_id), (4..12, 9));
+    assert_eq!(out[1].families.as_slice().as_ptr(), fam_b.as_slice().as_ptr());
+    assert_eq!((out[2].range.clone(), out[2].span_id), (12..14, 9));
+    assert_eq!(out[2].families.as_slice().as_ptr(), fam_a.as_slice().as_ptr());
+    assert_eq!((out[3].range.clone(), out[3].span_id), (14..16, 0));
+    assert_eq!(out[3].families.as_slice().as_ptr(), fam_a.as_slice().as_ptr());
+}
+
+#[test]
+fn layout_has_notdef_fast_false_and_hidden_size() {
+    use crate::engine::{AnalysisMode, BaseDirection, BreakParams, EngineScratch, LineBreakConfig};
+    use crate::fonts::blob::FontBlob;
+    use crate::layout::shape_styles::layout_has_notdef;
+
+    const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
+    let mut col = FontCollection::new();
+    col.register_fonts(FontBlob::from_static(INTER), None);
+    let inter = col.family_id("Inter").expect("Inter registered");
+    let mut eng = EngineScratch::new();
+    let params = BreakParams::default();
+
+    let clean_span = SpanInput::plain(FamilyStack::from_slice(&[inter]), 14.0);
+    let clean = eng.shape_paragraph(
+        "hello",
+        &clean_span,
+        &[],
+        &[],
+        &[],
+        BaseDirection::Ltr,
+        AnalysisMode::default(),
+        LineBreakConfig::default(),
+        true,
+        &col,
+    );
+    assert!(!clean.has_notdef);
+    assert!(!layout_has_notdef(&eng.break_paragraph(clean, &params)));
+
+    let visible = eng.shape_paragraph(
+        "\u{6F22}",
+        &clean_span,
+        &[],
+        &[],
+        &[],
+        BaseDirection::Ltr,
+        AnalysisMode::default(),
+        LineBreakConfig::default(),
+        true,
+        &col,
+    );
+    assert!(visible.has_notdef);
+    assert!(layout_has_notdef(&eng.break_paragraph(visible, &params)));
+
+    let hidden_span = SpanInput::plain(FamilyStack::from_slice(&[inter]), HIDDEN_SIZE);
+    let hidden = eng.shape_paragraph(
+        "\u{6F22}",
+        &hidden_span,
+        &[],
+        &[],
+        &[],
+        BaseDirection::Ltr,
+        AnalysisMode::default(),
+        LineBreakConfig::default(),
+        true,
+        &col,
+    );
+    assert!(hidden.has_notdef);
+    assert!(!layout_has_notdef(&eng.break_paragraph(hidden, &params)));
+}

@@ -867,3 +867,20 @@ fn first_face_cache_isolates_distinct_collections_and_cow_clones_at_same_epoch()
     let shared_twin = shared_col.clone();
     assert_eq!(shared_col.cache_identity(), shared_twin.cache_identity());
 }
+
+#[test]
+fn engine_shape_reuses_first_face_cache_in_finalize_span_metrics() {
+    let mut col = FontCollection::new();
+    col.register_fonts(FontBlob::from_static(INTER_REG), None);
+    let inter = col.family_id("Inter").expect("Inter registered");
+    let base = SpanInput::plain(FamilyStack::from_slice(&[inter]), 14.0);
+    let mut eng = EngineScratch::new();
+
+    // Empty text skips `Shaper::shape_into`, so only `finalize_span_metrics_cached` queries faces.
+    let s1 = shape_with(&mut eng, &col, "", &base, &[], BaseDirection::Ltr);
+    assert_eq!(eng.shaper.face_buckets.first_face_len(), 1);
+    assert_eq!(eng.shaper.face_buckets.first_face_misses(), 1);
+    let s2 = shape_with(&mut eng, &col, "", &base, &[], BaseDirection::Ltr);
+    assert_eq!(eng.shaper.face_buckets.first_face_misses(), 1);
+    assert_eq!(s1.span_metrics, s2.span_metrics);
+}
