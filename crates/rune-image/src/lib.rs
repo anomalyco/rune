@@ -344,6 +344,10 @@ pub use color_info::{
 };
 pub use contain::raster_rgba_contain;
 pub use cover::raster_rgba_cover;
+#[cfg(feature = "png")]
+pub use decode::ColorSpaceConversion;
+#[cfg(feature = "png")]
+pub use decode::PngDecodeOptions;
 pub use decode::{RgbaImage, RgbaPixel};
 #[cfg(feature = "png")]
 #[doc(hidden)]
@@ -355,6 +359,8 @@ pub use decode::png_rgba_bytes_srgb;
 pub use decode::png_rgba8;
 #[cfg(feature = "png")]
 pub use decode::png_rgba8_with_limits;
+#[cfg(feature = "png")]
+pub use decode::png_rgba8_with_options;
 pub use freedesktop::themed_icon_rgba;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]

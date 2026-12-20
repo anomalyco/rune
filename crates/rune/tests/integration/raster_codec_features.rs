@@ -152,6 +152,14 @@ fn encode_png_rgba8_roundtrips_through_rune_reexport() {
     .collect();
     let png = rune::encode_png_rgba8(2, 2, &rgba).expect("encode PNG RGBA8");
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let preserved = rune::image::png_rgba8_with_options(
+        &png,
+        rune::image::PngDecodeOptions::new()
+            .with_color_space_conversion(rune::image::ColorSpaceConversion::None),
+    )
+    .expect("decode PNG RGBA8 via rune::image facade with ColorSpaceConversion::None");
+    assert_eq!(preserved.dimensions(), (2, 2));
+    assert_eq!(preserved.into_raw(), rgba);
     let (info, format) = rune::probe_raster_with_format(&png, rune::ImageLimits::new())
         .expect("probe encoded PNG");
     assert_eq!(format, rune::RasterFormat::Png);
