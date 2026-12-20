@@ -859,12 +859,20 @@ mod unwind_tests {
         let b_for_waker = b.clone();
         let (seen_tx, seen_rx) = mpsc::channel();
         let waker_a: rune_core::Waker = Arc::new(move || {
-            let same = b_for_waker.wait().map_err(|e| e.0.clone());
+            let ready = b_for_waker.state().decoded.get().is_some()
+                && b_for_waker.state().ready_wait.state.load(std::sync::atomic::Ordering::Acquire) == crate::WAIT_READY;
+            if !ready {
+                seen_tx.send((None, Err(mpsc::RecvTimeoutError::Timeout))).ok();
+                return;
+            }
+            let same = Some(b_for_waker.wait().map_err(|e| e.0.clone()));
             let b_ext = b_for_waker.clone();
             let (etx, erx) = mpsc::channel();
             let h = std::thread::spawn(move || { etx.send(b_ext.wait().map_err(|e| e.0.clone())).ok(); });
-            let ext = erx.recv_timeout(Duration::from_secs(5));
-            h.join().ok();
+            let ext = match erx.recv_timeout(Duration::from_secs(5)) {
+                Ok(res) => { h.join().ok(); Ok(res) }
+                Err(err) => Err(err),
+            };
             seen_tx.send((same, ext)).ok();
         });
         let b_woke = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -884,12 +892,12 @@ mod unwind_tests {
             mk(&b, Arc::new(move || b_woke_c.store(true, std::sync::atomic::Ordering::Release)), 2),
         ], "image worker stopped");
         let (same, ext) = seen_rx.recv_timeout(Duration::from_secs(5)).expect("waker_a must run");
-        assert_eq!(same, Err("image worker stopped".into()));
-        assert_eq!(ext, Ok(Err("image worker stopped".into())));
+        assert_eq!(same, Some(Err("image worker stopped".into())), "B must already be WAIT_READY before waker_a");
+        assert_eq!(ext, Ok(Err("image worker stopped".into())), "external B.wait() must not time out inside waker_a");
         assert!(b_woke.load(std::sync::atomic::Ordering::Acquire));
-        assert_eq!(a.wait(), Err(&ImageError("image worker stopped".into())));
         assert_eq!(a.state().ready_wait.state.load(std::sync::atomic::Ordering::Acquire), crate::WAIT_READY);
         assert_eq!(b.state().ready_wait.state.load(std::sync::atomic::Ordering::Acquire), crate::WAIT_READY);
+        assert_eq!(a.wait(), Err(&ImageError("image worker stopped".into())));
 
         assert!(!may_be_animated(b"\xff\xd8\xff\xe0"));
         assert!(!may_be_animated(b"RIFF\x10\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00"));
