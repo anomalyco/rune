@@ -497,7 +497,7 @@ impl A11yWorkerHandle {
     }
 
     /// Signals `shutdown = true` and `shutting_down = true`, wakes the worker, and waits up to
-    /// `timeout` (in 10 ms slices) for completion. Returns `true` if joined cleanly, or `false` if
+    /// `timeout` for completion. Returns `true` if joined cleanly, or `false` if
     /// the thread was detached after `timeout` to avoid deadlocking the UI thread.
     #[doc(hidden)]
     pub fn shutdown_with_timeout(&mut self, timeout: Duration) -> bool {
@@ -515,7 +515,6 @@ impl A11yWorkerHandle {
         running.mailbox.has_recycled.store(false, Ordering::Release);
         running.mailbox.condvar.notify_one();
         let deadline = crate::time::now() + timeout;
-        let slice = Duration::from_millis(10);
         while !state.exited {
             let remaining = deadline.saturating_duration_since(crate::time::now());
             if remaining.is_zero() {
@@ -524,7 +523,7 @@ impl A11yWorkerHandle {
             let (next, _) = running
                 .mailbox
                 .done_cv
-                .wait_timeout(state, remaining.min(slice))
+                .wait_timeout(state, remaining)
                 .unwrap_or_else(|e| e.into_inner());
             state = next;
         }
@@ -665,3 +664,7 @@ fn run_loop<T: WorkerTarget>(mailbox: &WorkerMailbox, target: &mut T, wake: &cra
         }
     }
 }
+
+#[cfg(test)]
+#[path = "worker_tests.rs"]
+mod tests;
