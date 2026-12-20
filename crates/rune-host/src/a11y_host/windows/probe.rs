@@ -66,9 +66,8 @@ fn finish_dormancy(
 fn check_dormant_wake(
     shared: &SharedState,
     now: crate::time::Instant,
-    screen_reader: impl FnOnce() -> bool,
+    sr: bool,
 ) {
-    let sr = screen_reader();
     let wake_inbox = match shared.state.try_lock() {
         Ok(mut s) if s.idle_probe == IdleProbe::Dormant => {
             shared.screen_reader_recheck.store(false, Ordering::Release);
@@ -94,20 +93,53 @@ fn check_dormant_wake(
     }
 }
 
-enum ProbeStep<D> {
+enum ProbeStep {
     Done,
     WakeDormant,
-    Disconnect(Arc<Shared>, D),
+    Disconnect(Arc<Shared>),
     Sleep(Arc<Shared>),
     NeedScreenReader,
+}
+
+trait IdleProbeOps {
+    fn probe(&mut self, adapter: &mut rune_a11y::windows::Adapter) -> bool;
+    fn disconnect(&mut self);
+    fn screen_reader(&mut self) -> bool;
+}
+
+struct IdleProbeSlot<F, D, S> {
+    probe: Option<F>,
+    disconnect: Option<D>,
+    screen_reader: Option<S>,
+}
+
+impl<F, D, S> IdleProbeOps for IdleProbeSlot<F, D, S>
+where
+    F: FnOnce(&mut rune_a11y::windows::Adapter) -> Option<D>,
+    D: FnOnce(),
+    S: FnOnce() -> bool,
+{
+    fn probe(&mut self, adapter: &mut rune_a11y::windows::Adapter) -> bool {
+        self.disconnect = self.probe.take().and_then(|f| f(adapter));
+        self.disconnect.is_some()
+    }
+
+    fn disconnect(&mut self) {
+        if let Some(d) = self.disconnect.take() {
+            d();
+        }
+    }
+
+    fn screen_reader(&mut self) -> bool {
+        self.screen_reader.take().is_some_and(|f| f())
+    }
 }
 
 fn complete_dormancy_with_sr(
     shared: &SharedState,
     now: crate::time::Instant,
-    screen_reader: impl FnOnce() -> bool,
+    sr_active: bool,
 ) -> bool {
-    let sr_active = screen_reader();
     let sleep_inbox = match shared.state.try_lock() {
         Ok(mut s) => {
             if !is_idle_due(s.idle_probe, now) {
@@ -129,20 +161,20 @@ fn complete_dormancy_with_sr(
     }
 }
 
-fn run_disconnect<D: FnOnce()>(
+fn run_disconnect(
     shared: &SharedState,
     hwnd: isize,
     inbox: Arc<Shared>,
-    disconnect: D,
-    sample: &impl Fn(isize) -> NativeFocus,
-    raise: &mut impl FnMut(QueuedEvents),
+    disconnect: &mut dyn FnMut(),
+    sample: &dyn Fn(isize) -> NativeFocus,
+    mut raise: &mut dyn FnMut(QueuedEvents),
 ) -> bool {
     // Push `Inbox::deactivate` before disconnecting UIA providers so a re-entrant `WM_GETOBJECT`
     // arriving during `UiaDisconnectProvider` upgrades `Deactivate -> Reactivate` cleanly.
     inbox.push(Inbox::deactivate);
     // All `Mutex` and `Context` locks are released before calling `UiaDisconnectProvider`.
     disconnect();
-    flush_pending_focus(shared, hwnd, sample, raise);
+    flush_pending_focus(shared, hwnd, &sample, &mut raise);
     true
 }
 
@@ -161,6 +193,29 @@ where
     C: FnOnce() -> bool,
     S: FnOnce() -> bool,
 {
+    let mut clients_listening = Some(clients_listening);
+    let mut screen_reader = Some(screen_reader);
+    try_deactivate_idle_probed_dyn(
+        shared,
+        hwnd,
+        now,
+        &mut || clients_listening.take().is_some_and(|f| f()),
+        &mut || screen_reader.take().is_some_and(|f| f()),
+        sample,
+        &mut raise,
+    )
+}
+
+#[inline(never)]
+fn try_deactivate_idle_probed_dyn(
+    shared: &SharedState,
+    hwnd: isize,
+    now: crate::time::Instant,
+    clients_listening: &mut dyn FnMut() -> bool,
+    screen_reader: &mut dyn FnMut() -> bool,
+    sample: &dyn Fn(isize) -> NativeFocus,
+    raise: &mut dyn FnMut(QueuedEvents),
+) -> bool {
     enum Phase1 {
         Done,
         WakeDormant,
@@ -197,11 +252,12 @@ where
     let clients = match phase1 {
         Phase1::Done => return false,
         Phase1::WakeDormant => {
-            check_dormant_wake(shared, now, screen_reader);
+            check_dormant_wake(shared, now, screen_reader());
             return false;
         }
         Phase1::Proceed { need_clients } => !need_clients || clients_listening(),
     };
+    let mut pending = None;
     let step = match shared.state.try_lock() {
         Ok(mut s) => {
             if !is_idle_due(s.idle_probe, now) {
@@ -214,7 +270,8 @@ where
                     .try_deactivate_idle_at(now, IDLE_DEACTIVATE_GRACE, clients)
             {
                 let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::Deactivated);
-                ProbeStep::Disconnect(s.activation.0.clone(), disconnect)
+                pending = Some(disconnect);
+                ProbeStep::Disconnect(s.activation.0.clone())
             } else if s.adapter.has_tree_traversed() {
                 ProbeStep::NeedScreenReader
             } else if let Some(inbox) = finish_dormancy(&mut s, now, false) {
@@ -231,10 +288,19 @@ where
             inbox.wake();
             true
         }
-        ProbeStep::Disconnect(inbox, disconnect) => {
-            run_disconnect(shared, hwnd, inbox, disconnect, sample, &mut raise)
-        }
-        ProbeStep::NeedScreenReader => complete_dormancy_with_sr(shared, now, screen_reader),
+        ProbeStep::Disconnect(inbox) => run_disconnect(
+            shared,
+            hwnd,
+            inbox,
+            &mut || {
+                if let Some(d) = pending.take() {
+                    d();
+                }
+            },
+            sample,
+            raise,
+        ),
+        ProbeStep::NeedScreenReader => complete_dormancy_with_sr(shared, now, screen_reader()),
     }
 }
 
@@ -269,6 +335,23 @@ where
     D: FnOnce(),
     S: FnOnce() -> bool,
 {
+    let mut ops = IdleProbeSlot {
+        probe: Some(probe),
+        disconnect: None,
+        screen_reader: Some(screen_reader),
+    };
+    try_deactivate_idle_or_dormant_dyn(shared, hwnd, now, &mut ops, sample, &mut raise)
+}
+
+#[inline(never)]
+fn try_deactivate_idle_or_dormant_dyn(
+    shared: &SharedState,
+    hwnd: isize,
+    now: crate::time::Instant,
+    ops: &mut dyn IdleProbeOps,
+    sample: &dyn Fn(isize) -> NativeFocus,
+    raise: &mut dyn FnMut(QueuedEvents),
+) -> bool {
     let step = match shared.state.try_lock() {
         Ok(mut s) if s.idle_probe == IdleProbe::Dormant => {
             if !s.adapter.is_active() {
@@ -289,9 +372,9 @@ where
             } else if !s.adapter.is_active() {
                 let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::Deactivated);
                 ProbeStep::Done
-            } else if let Some(disconnect) = probe(&mut s.adapter) {
+            } else if ops.probe(&mut s.adapter) {
                 let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::Deactivated);
-                ProbeStep::Disconnect(s.activation.0.clone(), disconnect)
+                ProbeStep::Disconnect(s.activation.0.clone())
             } else if s.adapter.has_tree_traversed() {
                 ProbeStep::NeedScreenReader
             } else if let Some(inbox) = finish_dormancy(&mut s, now, false) {
@@ -305,17 +388,17 @@ where
     match step {
         ProbeStep::Done => false,
         ProbeStep::WakeDormant => {
-            check_dormant_wake(shared, now, screen_reader);
+            check_dormant_wake(shared, now, ops.screen_reader());
             false
         }
         ProbeStep::Sleep(inbox) => {
             inbox.wake();
             true
         }
-        ProbeStep::Disconnect(inbox, disconnect) => {
-            run_disconnect(shared, hwnd, inbox, disconnect, sample, &mut raise)
+        ProbeStep::Disconnect(inbox) => {
+            run_disconnect(shared, hwnd, inbox, &mut || ops.disconnect(), sample, raise)
         }
-        ProbeStep::NeedScreenReader => complete_dormancy_with_sr(shared, now, screen_reader),
+        ProbeStep::NeedScreenReader => complete_dormancy_with_sr(shared, now, ops.screen_reader()),
     }
 }
 
@@ -339,16 +422,33 @@ pub fn handle_wm_getobject_with<F: FnOnce() -> bool>(
     now: crate::time::Instant,
 ) -> Option<impl Into<LRESULT> + use<F>> {
     let mut is_iconic = Some(is_iconic);
+    handle_wm_getobject_dyn(
+        shared,
+        wparam,
+        lparam,
+        &mut || is_iconic.take().is_some_and(|f| f()),
+        now,
+    )
+}
+
+#[inline(never)]
+fn handle_wm_getobject_dyn(
+    shared: &SharedState,
+    wparam: usize,
+    lparam: isize,
+    is_iconic: &mut dyn FnMut() -> bool,
+    now: crate::time::Instant,
+) -> Option<impl Into<LRESULT> + use<>> {
+    let mut checked_iconic = false;
     loop {
         let (res, wake_inbox) = {
             // Held strictly around provider lookup/placeholder creation (never across `is_iconic`,
             // worker tree commits, `Shared::wake` / `PostMessageW`, or `UiaReturnRawElementProvider`).
             let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.adapter.is_active()
-                && let Some(check) = is_iconic.take()
-            {
+            if !guard.adapter.is_active() && !checked_iconic {
+                checked_iconic = true;
                 drop(guard);
-                if check() {
+                if is_iconic() {
                     return None;
                 }
                 continue;
@@ -396,6 +496,19 @@ pub fn handle_settings_change_with(
     message: u32,
     now: crate::time::Instant,
     screen_reader: impl FnOnce() -> bool,
+) -> bool {
+    let mut screen_reader = Some(screen_reader);
+    handle_settings_change_dyn(shared, message, now, &mut || {
+        screen_reader.take().is_some_and(|f| f())
+    })
+}
+
+#[inline(never)]
+fn handle_settings_change_dyn(
+    shared: &SharedState,
+    message: u32,
+    now: crate::time::Instant,
+    screen_reader: &mut dyn FnMut() -> bool,
 ) -> bool {
     match shared.state.try_lock() {
         Ok(s) if message == WM_SETTINGCHANGE && s.adapter.is_dormant() => {}
