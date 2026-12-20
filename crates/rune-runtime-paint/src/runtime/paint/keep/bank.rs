@@ -230,7 +230,7 @@ pub(super) struct StampGuard {
 }
 
 /// Captures per-node [`BankStamp`] entries incrementally on non-bank-swapped frames by bulk-copying
-/// `prev_stamps[o..o + len]` across unshifted `keep_copy` / `keep_copy_siblings` spans whose parent
+/// `prev_stamps[o..o + len]` across `keep_copy` / `keep_copy_siblings` and `copy_shifted` / `copy_shifted_or_siblings` spans whose parent
 /// sits on `origin_stack` at the bit-identical previous origin with no `SCAN_MOVED` ancestor (and
 /// bulk-filling [`BankStamp::NONE`] when the parent is off `origin_stack`), recomputing only the
 /// remaining dirty or rejected-span nodes top-down. Returns `Some((copied, recomputed))`, or `None`
@@ -724,9 +724,9 @@ impl ParkedPaintFrame {
     total_bytes: usize,
     origin_stack: Vec<(usize, NodeId, [f64; 2])>,
     moved_stack: Vec<usize>,
-    /// Disjoint `(start, end, old_start)` spans copied by unshifted `keep_copy` /
-    /// `keep_copy_siblings` during the current paint pass; each span covers complete sibling
-    /// subtrees sharing one parent.
+    /// Disjoint `(start, end, old_start)` spans copied by `keep_copy`, `keep_copy_siblings`, or
+    /// non-rebased `copy_shifted` / `copy_shifted_or_siblings` this paint; each span covers
+    /// complete sibling subtrees sharing one parent.
     kept_spans: Vec<(u32, u32, u32)>,
     cur_stamp_guard: Option<StampGuard>,
     prev_stamp_guard: Option<StampGuard>,

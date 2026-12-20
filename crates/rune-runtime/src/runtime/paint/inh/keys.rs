@@ -1,4 +1,4 @@
-//! Inherited paint-state key hashing (`inh_keys`, `inh_key`) and deterministic XOR masking
+//! Inherited paint-state key hashing (`inh_base_key`, `inh_keys`, `inh_key`) and deterministic XOR masking
 //! for `(InhCold::rigid_gliding, InhCold::rigid_corr)` so `ShiftMode::Offscreen` stays invariant
 //! across Windfoil rigid-glide transitions while onscreen `PaintKeep` matching remains exact.
 
@@ -120,15 +120,15 @@ fn hash_f32s(h: &mut rune_motion::Fx, v: &[f32]) {
     base_no_rigid ^ rigid_glide_mask(rigid_gliding, rigid_corr)
 }
 
-/// The bits of what a node inherits, returning `(full, without_scroll_translation)`.
-/// Hashes `cold` and `m` by value (never by handle index) and skips cold hashing when `is_default_cold`.
-#[doc(hidden)] pub fn inh_keys(
+/// The translation-invariant base bits of what a node inherits (the second element of
+/// [`inh_keys`]). Hashes `cold` and `m` by value (never by handle index) and skips cold hashing
+/// when `is_default_cold`.
+#[doc(hidden)] pub fn inh_base_key(
     p: &Inh,
     m: &InhMod,
     c: &InhCold,
     is_default_cold: bool,
-    clips: ([f32; 4], [f32; 4]),
-) -> (u64, u64) {
+) -> u64 {
     let mut h = rune_motion::Fx::default();
     hash_f32s(&mut h, &[p.opacity, m.paint_opacity, m.hit_opacity, m.scale, m.group]);
     h.write_u32(m.mark);
@@ -211,7 +211,20 @@ fn hash_f32s(h: &mut rune_motion::Fx, v: &[f32]) {
         }
     }
     let base_no_rigid = h.finish() ^ mix_growth_bottom(c.growth_bottom);
-    let base = mix_rigid_glide(base_no_rigid, c.rigid_gliding, c.rigid_corr);
+    mix_rigid_glide(base_no_rigid, c.rigid_gliding, c.rigid_corr)
+}
+
+/// The bits of what a node inherits, returning `(full, without_scroll_translation)`.
+/// Hashes `cold` and `m` by value (never by handle index) and skips cold hashing when `is_default_cold`.
+#[inline]
+#[doc(hidden)] pub fn inh_keys(
+    p: &Inh,
+    m: &InhMod,
+    c: &InhCold,
+    is_default_cold: bool,
+    clips: ([f32; 4], [f32; 4]),
+) -> (u64, u64) {
+    let base = inh_base_key(p, m, c, is_default_cold);
     let full = inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], c.snap_shift_int, [c.snap_steady[0], c.snap_contain[0], 0.0, 0.0], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin);
     (full, base)
 }

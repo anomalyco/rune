@@ -138,7 +138,6 @@ fn shifted_child_inh_keys(
     base_kept: bool,
 ) -> (u64, u64) {
     let cp_clips = inh::resolve_inh_clips(cpinh, inh_clips, inh_cold);
-    let cp_mod = inh::resolve_inh_mod(cpinh, inh_mods);
     if base_kept {
         let full = inh_key_from_base(
             recorded_base, [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]],
@@ -148,6 +147,7 @@ fn shifted_child_inh_keys(
         );
         #[cfg(debug_assertions)]
         {
+            let cp_mod = inh::resolve_inh_mod(cpinh, inh_mods);
             let mut cold = *cp_cold;
             cold.first_fade = 1.0;
             debug_assert_eq!(
@@ -157,7 +157,13 @@ fn shifted_child_inh_keys(
             );
         }
         (full, recorded_base)
+    } else if cp_cold.first_fade.to_bits() == 1.0_f32.to_bits() {
+        let cp_mod = inh::resolve_inh_mod(cpinh, inh_mods);
+        let is_default = cpinh.cold == 0;
+        debug_assert!(!is_default || *cp_cold == InhCold::DEFAULT);
+        inh_keys_for(nodes, has_sticky, sticky_frame, pixel_snap, idx, cpinh, cp_mod, cp_clips, cp_cold, is_default)
     } else {
+        let cp_mod = inh::resolve_inh_mod(cpinh, inh_mods);
         let mut cold = *cp_cold;
         cold.first_fade = 1.0;
         inh_keys_for(nodes, has_sticky, sticky_frame, pixel_snap, idx, cpinh, cp_mod, cp_clips, &cold, cold == InhCold::DEFAULT)
@@ -187,6 +193,10 @@ fn shifted_child_inh_keys(
     let has_hover = (plan.flags & INNER_HOVER) != 0;
     let has_self_contain = (plan.contain & contain::CONTAIN_SELF) != 0;
     let (has_sticky, has_mods, row_dy_empty) = (rt.tree.has_sticky, !rt.paint.keep.or_init().inh_mods.is_empty(), rt.paint.row_dy.is_empty());
+    // `copy_shifted_one` preserves `[sf[0], sf[1], sf[4], sf[5]]` (the only band hashed by
+    // `fold_sticky_band`) verbatim for every interior descendant parent `pr = idx - p.up`,
+    // and `fold_sticky_band` runs inside the XOR-masked pair so `growth_bottom_base_xor` commutes.
+    let sticky_base_kept = !has_sticky || rt.paint.keep.or_init().prev_frame_has_sticky;
     let expected_gb_xor = if plan.growth_bottom_changed {
         let old_gb = root_parent
             .and_then(|pr| rt.paint.keep.or_init().old.get(pr).copied())
@@ -495,7 +505,7 @@ fn shifted_child_inh_keys(
                     let row_dy = (f64::from(paint.row_dy.get(idx).copied().unwrap_or(0.0)) + crate::runtime::motion::growth_rows::virtual_growth_origin_in(nodes, motion, virtuals, idx)) as f32;
                     cpinh.dy += row_dy;
                     cpinh.grow_rigid(row_dy);
-                    let base_kept = !has_sticky && cp_cold.snap_layer == 0 && !(shift_round && cp_cold.rounded.is_some() && (plan.shift_x != 0.0 || plan.shift_y != 0.0));
+                    let base_kept = sticky_base_kept && cp_cold.snap_layer == 0 && !(shift_round && cp_cold.rounded.is_some() && (plan.shift_x != 0.0 || plan.shift_y != 0.0));
                     let (full, base) = shifted_child_inh_keys(nodes, has_sticky, sticky_frame, paint.pixel_snap.or_init(), &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, idx, &cpinh, cp_cold, ps.inh_base, base_kept);
                     ps.inh_base = base;
                     full
@@ -513,7 +523,7 @@ fn shifted_child_inh_keys(
                     let round_moved = shift_round && cp_cold_ref.rounded.is_some() && (plan.shift_x != 0.0 || plan.shift_y != 0.0);
                     let scroll_err_kept = rdy == 0.0 && f32_same(cpinh.dy, plan.new_dy) && f32_same(cpinh.rigid[1], plan.new_rigid_y)
                         && f64_same(cp_cold_ref.scroll_dy_err, plan.new_scroll_dy_err) && f64_same(cp_cold_ref.scroll_rigid_err, plan.new_scroll_rigid_err);
-                    let base_kept = !has_sticky && cp_cold_ref.snap_layer == 0 && !round_moved && scroll_err_kept;
+                    let base_kept = sticky_base_kept && cp_cold_ref.snap_layer == 0 && !round_moved && scroll_err_kept;
                     let (o_new, full, base) = if base_kept {
                         let o_new = [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]];
                         let (full, base) = shifted_child_inh_keys(nodes, has_sticky, sticky_frame, paint.pixel_snap.or_init(), &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, idx, &cpinh, cp_cold_ref, ps.inh_base, true);
@@ -572,6 +582,12 @@ fn shifted_child_inh_keys(
     rebase_shifted_metadata(rt, i, o, len, root_parent, &plan, &deltas, false);
     if plan.mode == ShiftMode::Visible && plan.recompute_drawn_y {
         recompute_shifted_hit_y(rt, i, root_parent, bases, &plan, s, false);
+    }
+    if super::super::bank::ENABLED && plan.origin_rebase_y == 0.0 && end > i {
+        let k = rt.paint.keep.or_insert();
+        if !k.swapped_from_bank && !k.has_lifted && k.bank.has_prev_guard() {
+            k.bank.record_kept_span(i as u32, end as u32, o as u32, &rt.tree.nodes);
+        }
     }
     rt.finish_kept_copy(i, o, len, r.inst_start, bases[0], (plan.mode == ShiftMode::Visible).then_some([plan.ddx_px, plan.ddy_px]));
 }

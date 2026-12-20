@@ -170,7 +170,16 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
             return;
         }
         k.cur_nodes_gen = Some(self.tree.nodes_gen());
-        if super::bank::ENABLED && n >= super::bank::MIN_BANK_NODES && !k.has_lifted && !k.retained.has_cur() && !self.paint.spatial.is_active_entries() {
+        // Match `keep_begin`'s `frame_enabled`/`prev_had_spatial` gate so we skip capturing unread
+        // stamps; if `keep_begin` later unlocks non-spatial frames, drop both clauses together.
+        if super::bank::ENABLED
+            && n >= super::bank::MIN_BANK_NODES
+            && !k.has_lifted
+            && !k.retained.has_cur()
+            && !self.paint.spatial.is_active_entries()
+            && !self.paint.spatial.frame_enabled
+            && !self.paint.spatial.prev_had_spatial
+        {
             let geom = self.tree.geom(&self.commit.layout);
             let scene_pending = self.scene.has_pending_present();
             let defer_pending = self.commit.memo_reuse.has_pending_defer_patches();
