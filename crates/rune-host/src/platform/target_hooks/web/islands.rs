@@ -333,7 +333,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
     }
 
     fn run_turn_scope_hook(&mut self, scope: crate::app::TurnScope<S>, key: Option<&str>, enter: bool) {
-        let mut payload = erased::run_caught_if_enabled(&self.core, &mut || {
+        let (mut payload, _loc) = erased::run_caught_if_enabled(&self.core, &mut || {
             let state = &mut *self.state.borrow_mut();
             if enter {
                 scope.enter(state, key);

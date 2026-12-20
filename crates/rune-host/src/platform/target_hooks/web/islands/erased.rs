@@ -77,16 +77,16 @@ pub(super) fn expect_hooks_lent() -> ! {
 pub(super) fn run_caught_if_enabled(
     core: &CoreSlot,
     run: &mut dyn FnMut(),
-) -> Option<Box<dyn Any + Send>> {
+) -> (Option<Box<dyn Any + Send>>, Option<LocationScopeGuard>) {
     let (recover, capture_loc) = core
         .as_ref()
         .map_or((false, false), |c| (c.panic_recovery_enabled(), c.panic_location_capture_enabled()));
     if recover {
-        let _loc = LocationScopeGuard::enter(capture_loc);
-        catch_unwind_erased(run)
+        let loc = LocationScopeGuard::enter(capture_loc);
+        (catch_unwind_erased(run), Some(loc))
     } else {
         run();
-        None
+        (None, None)
     }
 }
 
