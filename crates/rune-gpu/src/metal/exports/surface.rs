@@ -201,6 +201,13 @@ impl fmt::Debug for SurfaceTexture {
 }
 
 impl SurfaceTexture {
+    /// Direct borrow of the underlying `CAMetalDrawable` (conforming to `MTLDrawable`), if live.
+    #[inline]
+    #[must_use]
+    pub fn drawable(&self) -> Option<&AnyObject> {
+        self.output.as_ref()?.drawable.as_deref().map(|d| d.as_any_object())
+    }
+
     /// Presents this drawable via the native Metal queue (`MTLCommandBuffer::presentDrawable:`
     /// or synchronous Core Animation transaction).
     pub fn present(mut self) {

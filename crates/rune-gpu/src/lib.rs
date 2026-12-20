@@ -593,6 +593,21 @@ pub fn with_layer<R>(surface: &crate::Surface<'_>, f: impl FnOnce(&AnyObject) ->
     }
 }
 
+/// Runs `f` on the `CAMetalDrawable` backing `texture` (conforming to `MTLDrawable`), or `None`
+/// on non-Metal surfaces or after the drawable has been consumed.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop"))), allow(unused_variables))]
+pub fn with_drawable<R>(texture: &crate::SurfaceTexture, f: impl FnOnce(&AnyObject) -> R) -> Option<R> {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop")))]
+    {
+        texture.drawable().map(f)
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop"))))]
+    {
+        None
+    }
+}
+
 /// Why a non-transactional native Metal `get_current_texture` returned `Timeout`.
 #[cfg(any(target_os = "macos", target_os = "ios", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

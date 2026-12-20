@@ -465,6 +465,7 @@ fn metal_layer_hook_attaches_to_offscreen_metal_surface_and_tracks_acquired_draw
     use rune_objc::runtime::{Class, class_getName, object_getClass};
     use crate::frame::present_time::metal;
 
+    let _hook_lock = super::super::METAL_HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
     let layer = CAMetalLayer::new();
     let isa_of = |layer: &CAMetalLayer| -> *const Class {
@@ -519,6 +520,88 @@ fn metal_layer_hook_attaches_to_offscreen_metal_surface_and_tracks_acquired_draw
         std::ptr::eq(isa_of(&layer), original_cls),
         "dropping LayerHook must restore the original CAMetalLayer class"
     );
+    drop(surface);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[allow(unsafe_code)]
+fn metal_late_after_presented_attaches_handler_to_unobserved_drawable() {
+    use rune_objc::quartz_core::CAMetalLayer;
+    use crate::frame::after_presented::{AfterPresentedTracker, WaitKind};
+    use crate::frame::present_time::{metal, metal_drawable_outcome, metal_log};
+
+    let _hook_lock = super::super::METAL_HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _marks = crate::marks::test_scope();
+    let Some(gpu) = crate::render::Gpu::test_headless() else { return };
+    let base = metal_log::active_handlers();
+    let now = crate::time::now();
+
+    let layer = CAMetalLayer::new();
+    // SAFETY: layer is a live CAMetalLayer retained for the surface's lifetime.
+    let surface = unsafe {
+        crate::gpu::create_metal_surface_from_layer(&gpu.instance, layer.as_ptr().cast())
+    }
+    .expect("create off-screen CAMetalLayer surface");
+    let caps = surface.get_capabilities(&gpu.adapter);
+    surface.configure(&gpu.device, &rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: caps.formats.first().copied().unwrap_or(rune_gpu::TextureFormat::Bgra8Unorm),
+        width: 16,
+        height: 16,
+        present_mode: rune_gpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: caps.alpha_modes.first().copied().unwrap_or(rune_gpu::CompositeAlphaMode::Opaque),
+        view_formats: vec![],
+        color_space: Default::default(),
+    });
+
+    let log = Arc::new(metal::Log::untraced());
+    let hook = metal::LayerHook::attach(&surface, log.clone())
+        .expect("LayerHook must attach to off-screen Metal surface");
+    assert_eq!(metal_log::active_handlers(), base + 1);
+
+    // Confirm initial display so the log disarms and `nextDrawable` takes the unobserved fast path.
+    let first_seq = log.claim_drawable_seq();
+    assert!(!log.record_presented_with(first_seq, 100.0, || (now, 100.0)));
+    assert!(!log.needs_handler());
+    assert_eq!(metal_log::active_handlers(), base);
+
+    let frame = match surface.get_current_texture() {
+        rune_gpu::CurrentSurfaceTexture::Success(f) | rune_gpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+        other => panic!("off-screen CAMetalLayer get_current_texture failed: {other:?}"),
+    };
+    assert_eq!(log.acquired(), None, "unobserved fast path must skip claiming drawable");
+
+    // A late `Tx::after_presented` queued during `step_runtime` attaches directly before present.
+    let late_seq = metal::attach_presented_handler(&frame, log.clone())
+        .expect("late attach must claim drawable sequence");
+    assert_eq!(late_seq, first_seq + 1);
+    assert_eq!(log.acquired(), None, "late attach must not populate one-shot acquired slot");
+    assert_eq!(log.last_acquired(), late_seq);
+    log.set_after_presented_active(true);
+    assert!(log.needs_handler());
+    assert_eq!(metal_log::active_handlers(), base + 1);
+
+    // The callback waits on `WaitKind::Drawable(late_seq)` rather than settling via `NextTurn`.
+    let mut tracker = AfterPresentedTracker::default();
+    assert!(tracker.push(WaitKind::Drawable(late_seq), vec![7]).is_empty());
+    tracker.on_new_turn();
+    let mut ready = Vec::new();
+    tracker.take_ready_next_turn(&mut ready);
+    assert!(ready.is_empty(), "late after_presented must not settle via NextTurn");
+
+    assert!(log.record_presented_with(late_seq, 100.125, || (now, 100.0)));
+    let mut raw = Vec::new();
+    log.poll_and_watch_up_to_with(&mut raw, true, late_seq, || (now, 100.0));
+    for (seq, at) in raw {
+        tracker.complete_drawable(seq, metal_drawable_outcome(at), &mut ready);
+    }
+    assert_eq!(ready, vec![(7, crate::PresentedOutcome::Presented(Some(now + Duration::from_millis(125))))]);
+
+    drop(frame);
+    drop(hook);
+    assert_eq!(metal_log::active_handlers(), base);
     drop(surface);
 }
 

@@ -128,6 +128,8 @@ pub mod live_log {
     #[path = "live_log_tests.rs"]
     mod tests;
 }
+#[cfg(all(test, not(target_arch = "wasm32")))]
+static METAL_HOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 #[doc(hidden)]
 #[path = "frame"]

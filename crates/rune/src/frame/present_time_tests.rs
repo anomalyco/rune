@@ -170,9 +170,6 @@ fn spread_uses_nearest_rank() {
     assert_eq!(Spread::of(Vec::new()), None);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-static HOOK_LOCK: Mutex<()> = Mutex::new(());
-
 #[cfg(target_os = "macos")]
 #[test]
 #[allow(unsafe_code)]
@@ -183,7 +180,7 @@ fn kvo_observed_layer_hook_in_both_orders() {
     use rune_objc::runtime::{Class, class_getName, object_getClass};
     use rune_objc::{AnyObject, NSString, Retained, autoreleasepool};
 
-    let _hook_lock = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _hook_lock = super::super::METAL_HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let isa_of = |obj: &NSObject| -> *const Class {
         // SAFETY: `obj` is a live `NSObject`; `object_getClass` reads the real `isa` pointer
@@ -582,7 +579,7 @@ fn metal_log_poll_up_to_retains_unregistered_completions_for_next_drain() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn metal_log_gates_presented_handler_and_tracks_active_count() {
-    let _hook_lock = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _hook_lock = super::super::METAL_HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _marks = crate::marks::test_scope();
     let base = metal_log::active_handlers();
     let now = crate::time::now();

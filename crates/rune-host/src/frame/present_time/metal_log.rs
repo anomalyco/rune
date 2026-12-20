@@ -426,10 +426,16 @@ impl Log {
         self.set_flag(&self.sustained_burst, is_burst);
     }
 
+    /// Allocates the next drawable sequence without updating the one-shot `acquired` slot
+    /// (used when attaching `addPresentedHandler:` directly to an already-acquired drawable).
+    #[doc(hidden)] pub fn claim_drawable_seq(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     /// Allocates and stores the next acquired drawable sequence number.
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub fn claim_drawable(&self) -> u64 {
-        let seq = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let seq = self.claim_drawable_seq();
         self.acquired.store(seq, Ordering::Release);
         seq
     }

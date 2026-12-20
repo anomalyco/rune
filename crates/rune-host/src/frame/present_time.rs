@@ -634,21 +634,48 @@ impl std::fmt::Display for Summary {
         let drawable: *mut AnyObject = unsafe { msg_send_super![this, ptr::from_ref(base), nextDrawable] };
         if let (Some(log), Some(raw)) = (log, NonNull::new(drawable)) {
             let seq = log.claim_drawable();
-            // Captures only `Arc<Log>` (align 8) and `u64` (align 8), so closure align <= 16.
-            let handler: RcBlock<dyn Fn(NonNull<MTLDrawable>)> =
-                RcBlock::new(move |d: NonNull<MTLDrawable>| {
-                    // SAFETY: Metal passes the presented drawable for the handler's duration.
-                    let at = unsafe { d.as_ref() }.presented_time();
-                    if log.record_presented(seq, at) { wake_main(); }
-                });
-            // SAFETY: nextDrawable returns a CAMetalDrawable, which conforms to MTLDrawable;
-            // Metal copies the block, which is `'static` and captures only `Arc<Log>` and `u64`.
-            unsafe {
-                let drawable = raw.cast::<MTLDrawable>().as_ref();
-                drawable.add_presented_handler(handler.as_ptr());
-            }
+            // SAFETY: `nextDrawable` returns a live `CAMetalDrawable` (conforming to
+            // `MTLDrawable`) prior to presentation.
+            unsafe { install_presented_handler(log, seq, raw); }
         }
         drawable
+    }
+
+    /// Registers `addPresentedHandler:` for `seq` on `raw`.
+    ///
+    /// # Safety
+    /// `raw` must point to a live `CAMetalDrawable` (conforming to `MTLDrawable`) prior to
+    /// `presentDrawable:` or `present`.
+    unsafe fn install_presented_handler(log: Arc<Log>, seq: u64, raw: NonNull<AnyObject>) {
+        // Captures only `Arc<Log>` (align 8) and `u64` (align 8), so closure align <= 16.
+        let handler: RcBlock<dyn Fn(NonNull<MTLDrawable>)> =
+            RcBlock::new(move |d: NonNull<MTLDrawable>| {
+                // SAFETY: Metal passes the presented drawable for the handler's duration.
+                let at = unsafe { d.as_ref() }.presented_time();
+                if log.record_presented(seq, at) { wake_main(); }
+            });
+        // SAFETY: caller guarantees `raw` is a live `CAMetalDrawable` (conforming to
+        // `MTLDrawable`); Metal copies the `'static` block capturing only `Arc<Log>` and `u64`.
+        unsafe {
+            let drawable = raw.cast::<MTLDrawable>().as_ref();
+            drawable.add_presented_handler(handler.as_ptr());
+        }
+    }
+
+    /// Attaches `addPresentedHandler:` directly to an already-acquired, not-yet-presented
+    /// `SurfaceTexture` when a consumer (such as a late `Tx::after_presented` queued during
+    /// `step_runtime`) appears after an unobserved `nextDrawable` call.
+    #[doc(hidden)] pub fn attach_presented_handler(
+        texture: &rune_gpu::SurfaceTexture,
+        log: Arc<Log>,
+    ) -> Option<u64> {
+        crate::gpu::with_drawable(texture, |drawable| {
+            let seq = log.claim_drawable_seq();
+            // SAFETY: `with_drawable` borrows a live `CAMetalDrawable` (conforming to
+            // `MTLDrawable`) held by `texture` prior to presentation.
+            unsafe { install_presented_handler(log, seq, NonNull::from(drawable)); }
+            seq
+        })
     }
 
     const HOOKED_PREFIX: &str = "RunePresentTimed_";
@@ -717,12 +744,14 @@ impl std::fmt::Display for Summary {
             // SAFETY: `isKindOfClass:` takes any registered class pointer and returns `BOOL`.
             let is_metal: BOOL = unsafe { msg_send![&*layer, isKindOfClass: ptr::from_ref(metal)] };
             if !from_objc_bool(is_metal) { return None; }
-            let hook = Self::hook_instance(layer, log)?;
-            FAST_BASE.get_or_init(|| (hook.class, hook.base));
-            Some(hook)
+            Self::hook_instance_inner(layer, log, true)
         }
 
         #[doc(hidden)] pub fn hook_instance(layer: Retained<AnyObject>, log: Arc<Log>) -> Option<Self> {
+            Self::hook_instance_inner(layer, log, false)
+        }
+
+        fn hook_instance_inner(layer: Retained<AnyObject>, log: Arc<Log>, cache_base: bool) -> Option<Self> {
             // SAFETY: `layer` is a live ObjC object; never place a subclass above KVO's.
             let observed = unsafe { crate::platform::macos::kvo_observed(&layer) };
             if observed { return None; }
@@ -732,6 +761,9 @@ impl std::fmt::Display for Summary {
             } else {
                 (current, hooked_class(current)?)
             };
+            if cache_base {
+                FAST_BASE.get_or_init(|| (class, base));
+            }
             log.attach_hook();
             LAYERS.lock().unwrap().push(Hooked { addr: layer.as_ptr().addr(), base, log: Arc::clone(&log) });
             if !ptr::eq(current, class) {

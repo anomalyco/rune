@@ -21,7 +21,11 @@ use super::*;
     // GPU times), and the UI thread has AppKit's launch work, the next frame and input to get
     // to meanwhile. A frame a hidden window prepares still waits for the GPU: a reveal shows it.
     #[cfg(target_os = "macos")]
-    let waits = host.launcher()
+    let launcher = host.launcher();
+    #[cfg(target_os = "macos")]
+    let shown_frame = !(launcher && !host.life.shown());
+    #[cfg(target_os = "macos")]
+    let waits = launcher
         || !host.life.shown()
         || std::env::var_os("RUNE_FIRST_FRAME_WAITS").is_some();
     #[cfg(not(target_os = "macos"))]
@@ -150,6 +154,29 @@ use super::*;
             color_space: host.macos_window.color_space,
             wide_color: crate::window::is_wide_color_config(&l.config),
         };
+        if drawable.is_none() && l.native.present.is_some() {
+            let late_after = shown_frame
+                && (rt.has_pending_after_presented()
+                    || rt.wants_present_feedback()
+                    || host.after_presented.has_pending_drawable());
+            let late_obs = host.frame_reports.obs_fast_path_target().is_some();
+            if (late_after || late_obs || host.frame_presented.wanted())
+                && let Some(log) = l.native.present_log.as_ref()
+                && let Some(seq) =
+                    crate::frame::present_time::metal::attach_presented_handler(&frame, log.clone())
+            {
+                if late_after {
+                    log.set_after_presented_active(true);
+                }
+                if late_obs {
+                    if let Some(p) = l.native.pacing.as_ref() {
+                        log.set_expected_period(p.hw_period());
+                    }
+                    log.set_obs_active(true);
+                }
+                *drawable = Some(seq);
+            }
+        }
         let native = &mut l.native;
         let caret_was_failed = native.carets.setup_failed();
         native
@@ -254,6 +281,7 @@ use super::*;
         }
     }
     #[cfg(not(any(
+        target_os = "macos",
         target_os = "windows",
         all(
             unix,
