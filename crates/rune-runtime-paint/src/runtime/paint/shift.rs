@@ -258,18 +258,18 @@ const FOLD_CHILD_FLAGS: u16 = ANY_SEEN | INNER_CLIP | INNER_HOVER | CLIP_HIT | H
 /// `inh_scratch[idx]`'s `(cold, clip_id, mod_id)` differs from its parent's (or root defaults).
 #[inline(always)]
 #[doc(hidden)] pub fn sync_own_inh_handle(nodes: &[Node], inh_scratch: &[Inh], shift: &mut [ShiftRec], idx: usize, floor: usize) {
-    if (shift[idx].extra_flags & HAS_OWN_INH_HANDLE) != 0 {
-        return;
+    let extra_flags = shift[idx].extra_flags;
+    if (extra_flags & HAS_OWN_INH_HANDLE) == 0 {
+        sync_own_inh_handle_with_parent(nodes, inh_scratch, shift, idx, floor, nodes[idx].parent(), extra_flags, inh_scratch[idx]);
     }
-    let h = inh_scratch[idx];
-    let own = match nodes[idx].parent() {
-        Some(p) => {
-            let ph = inh_scratch[p];
-            h.cold != ph.cold || h.clip_id != ph.clip_id || h.mod_id != ph.mod_id
-        }
-        None => h.cold != 0 || h.clip_id != inh::CLIP_DEFAULT || h.mod_id != 0,
-    };
-    if own {
+}
+
+/// Variant of [`sync_own_inh_handle`] reusing caller-held `parent`, `extra_flags`, and `h`.
+#[inline(always)]
+#[doc(hidden)] pub fn sync_own_inh_handle_with_parent(nodes: &[Node], inh_scratch: &[Inh], shift: &mut [ShiftRec], idx: usize, floor: usize, parent: Option<usize>, extra_flags: u8, h: Inh) {
+    if (extra_flags & HAS_OWN_INH_HANDLE) != 0 { return; }
+    let (pc, pcl, pm) = parent.map_or((0, inh::CLIP_DEFAULT, 0), |p| { let ph = inh_scratch[p]; (ph.cold, ph.clip_id, ph.mod_id) });
+    if h.cold != pc || h.clip_id != pcl || h.mod_id != pm {
         mark_own_inh_handle_chain(nodes, shift, idx, floor);
     }
 }
