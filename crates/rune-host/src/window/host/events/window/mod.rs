@@ -604,7 +604,7 @@ impl Host {
                 rt.set_system_dark(dark);
                 #[cfg(target_os = "macos")]
                 let accent_changed = {
-                    let accent = crate::platform::accent::current_for(dark);
+                    let accent = crate::platform::accent::current_for_scheme(self.color_scheme, dark);
                     let prev = rt.system_accent();
                     rt.set_system_accent(accent);
                     accent != prev

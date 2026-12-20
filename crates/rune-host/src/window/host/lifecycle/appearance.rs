@@ -16,7 +16,7 @@ impl Host {
         rt.set_system_dark(dark);
         #[cfg(target_os = "macos")]
         let accent_changed = {
-            let accent = crate::platform::accent::current_for(dark);
+            let accent = crate::platform::accent::current_for_scheme(self.color_scheme, dark);
             let prev = rt.system_accent();
             rt.set_system_accent(accent);
             accent != prev
@@ -30,11 +30,10 @@ impl Host {
 
     #[cfg(target_os = "macos")]
     fn ensure_macos_scheme_accent(&mut self) -> bool {
-        let scheme_dark = self.effective_menu_scheme().is_dark(self.app.rt().env.system_dark);
-        crate::platform::accent::ensure_polarity(scheme_dark);
+        let scheme = self.color_scheme;
         let rt = self.app.rt_mut();
         let dark = rt.env.system_dark;
-        let accent = crate::platform::accent::current_for(dark);
+        let accent = crate::platform::accent::current_for_scheme(scheme, dark);
         let prev = rt.system_accent();
         rt.set_system_accent(accent);
         accent != prev

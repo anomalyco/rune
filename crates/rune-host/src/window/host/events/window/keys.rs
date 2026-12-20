@@ -211,7 +211,7 @@ impl Host {
         {
             rt.set_system_dark(dark);
             #[cfg(target_os = "macos")]
-            rt.set_system_accent(crate::platform::accent::current_for(dark));
+            rt.set_system_accent(crate::platform::accent::current_for_scheme(self.color_scheme, dark));
         }
         self.secure_input.set(focused && self.life.uncovered() && rt.has_secure_focus());
         sync_chrome_core(rt, l, chrome, titlebar);

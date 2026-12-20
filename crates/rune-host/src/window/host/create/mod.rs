@@ -511,7 +511,7 @@ impl Host {
             let dark = crate::platform::preferences::window_dark(&window, self.args.theme.as_deref());
             rt.set_system_dark(dark);
             #[cfg(target_os = "macos")]
-            rt.set_system_accent(crate::platform::accent::current_for(dark));
+            rt.set_system_accent(crate::platform::accent::current_for_scheme(self.color_scheme, dark));
             rt.set_viewport((config.width as f32 / scale, config.height as f32 / scale), scale);
             if (self.shown || launcher) && !built {
                 // Reopening paints the settled state in the first frame (guarantee 8).

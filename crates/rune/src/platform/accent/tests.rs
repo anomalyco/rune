@@ -4,7 +4,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::android::{android_accent_from_argb, color_from_argb};
 use super::linux::{PortalAccent, parse_xdg_accent_rgb};
-use super::macos::{LazyAccentCache, RESOLVED_BOTH, RESOLVED_DARK, RESOLVED_LIGHT, refresh_mask};
+use super::macos::{
+    LazyAccentCache, RESOLVED_BOTH, RESOLVED_DARK, RESOLVED_LIGHT, refresh_mask, scheme_bit,
+    scheme_polarity_mask,
+};
 use super::windows::{
     AccentCache, color_from_colorref, is_immersive_color_set_area, try_windows_accent_from_rgba8,
     try_windows_accent_from_rgba8_with_selection, windows_accent_from_rgba8,
@@ -540,10 +543,32 @@ fn macos_lazy_accent_replace_clears_opposite_polarity_and_refresh_mask_stays_min
     assert_eq!(a2.focus(false), SystemAccent::DEFAULT.focus(false));
     assert_eq!(a2.selection(false), SystemAccent::DEFAULT.selection(false));
 
-    assert_eq!(refresh_mask(0, || true), RESOLVED_DARK);
-    assert_eq!(refresh_mask(0, || false), RESOLVED_LIGHT);
-    assert_eq!(refresh_mask(RESOLVED_LIGHT, || panic!("single polarity must not query OS")), RESOLVED_LIGHT);
-    assert_eq!(refresh_mask(RESOLVED_DARK, || panic!("single polarity must not query OS")), RESOLVED_DARK);
-    assert_eq!(refresh_mask(RESOLVED_BOTH, || true), RESOLVED_DARK);
-    assert_eq!(refresh_mask(RESOLVED_BOTH, || false), RESOLVED_LIGHT);
+    assert_eq!(refresh_mask(0, 0, || true), RESOLVED_DARK);
+    assert_eq!(refresh_mask(0, 0, || false), RESOLVED_LIGHT);
+    assert_eq!(refresh_mask(RESOLVED_LIGHT, 0, || panic!("single polarity must not query OS")), RESOLVED_LIGHT);
+    assert_eq!(refresh_mask(RESOLVED_DARK, 0, || panic!("single polarity must not query OS")), RESOLVED_DARK);
+    assert_eq!(refresh_mask(RESOLVED_BOTH, 0, || true), RESOLVED_DARK);
+    assert_eq!(refresh_mask(RESOLVED_BOTH, 0, || false), RESOLVED_LIGHT);
+    // Explicit app/window ColorScheme overrides stay included across notification refreshes.
+    assert_eq!(refresh_mask(RESOLVED_BOTH, RESOLVED_LIGHT, || true), RESOLVED_BOTH);
+    assert_eq!(refresh_mask(RESOLVED_BOTH, RESOLVED_DARK, || false), RESOLVED_BOTH);
+    assert_eq!(refresh_mask(RESOLVED_DARK, RESOLVED_DARK, || panic!("single polarity must not query OS")), RESOLVED_DARK);
+    assert_eq!(refresh_mask(RESOLVED_DARK, RESOLVED_LIGHT, || panic!("single polarity must not query OS")), RESOLVED_BOTH);
+    assert_eq!(refresh_mask(0, RESOLVED_BOTH, || panic!("both forced must not query OS")), RESOLVED_BOTH);
+}
+
+#[test]
+fn macos_lazy_accent_scheme_polarity_mask_includes_forced_overrides_only_when_explicit() {
+    use crate::ColorScheme;
+    assert_eq!(scheme_bit(ColorScheme::System), 0);
+    assert_eq!(scheme_bit(ColorScheme::Light), RESOLVED_LIGHT);
+    assert_eq!(scheme_bit(ColorScheme::Dark), RESOLVED_DARK);
+    assert_eq!(scheme_polarity_mask(ColorScheme::System, ColorScheme::System, true), RESOLVED_DARK);
+    assert_eq!(scheme_polarity_mask(ColorScheme::System, ColorScheme::System, false), RESOLVED_LIGHT);
+    assert_eq!(scheme_polarity_mask(ColorScheme::Dark, ColorScheme::System, true), RESOLVED_DARK);
+    assert_eq!(scheme_polarity_mask(ColorScheme::Light, ColorScheme::System, false), RESOLVED_LIGHT);
+    assert_eq!(scheme_polarity_mask(ColorScheme::Light, ColorScheme::System, true), RESOLVED_BOTH);
+    assert_eq!(scheme_polarity_mask(ColorScheme::Dark, ColorScheme::System, false), RESOLVED_BOTH);
+    assert_eq!(scheme_polarity_mask(ColorScheme::System, ColorScheme::Light, true), RESOLVED_BOTH);
+    assert_eq!(scheme_polarity_mask(ColorScheme::Dark, ColorScheme::Light, true), RESOLVED_DARK);
 }

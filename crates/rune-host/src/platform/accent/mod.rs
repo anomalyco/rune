@@ -35,8 +35,12 @@ pub use rune_core::system_prefs::SystemAccent;
 /// The user's accent, focus ring, and standard text selection highlight colours.
 ///
 /// - **macOS:** `NSColor.controlAccentColor`, `keyboardFocusIndicatorColor`, and
-///   `selectedTextBackgroundColor`, read on the main thread and kept up to date while a window is
-///   open.
+///   `selectedTextBackgroundColor`, resolved lazily per appearance polarity on the main thread and
+///   kept up to date while a window is open. Calling this on the main thread resolves any
+///   still-missing polarity and returns both light and dark colours. Calling it off the main thread
+///   never blocks on AppKit and returns the cached snapshot (polarities not yet resolved on the
+///   main thread, or cleared by `NSSystemColorsDidChangeNotification` before the next main-thread
+///   read, remain [`SystemAccent::DEFAULT`]).
 /// - **Windows:** `Windows.UI.ViewManagement.UISettings::GetColorValue` (`AccentDark1` light,
 ///   `AccentLight2` dark) plus `GetSysColor(COLOR_HIGHLIGHT)` for selection, refreshed on
 ///   `WM_SETTINGCHANGE` (`"ImmersiveColorSet"`), `WM_SYSCOLORCHANGE`, `WM_THEMECHANGED`, and
@@ -83,6 +87,30 @@ pub fn system_accent() -> SystemAccent {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = dark;
+        system_accent()
+    }
+}
+
+/// Like [`current_for`], and on macOS also resolves the forced polarity when the effective
+/// window/app `ColorScheme` is explicitly `Light` or `Dark` while keeping `system_dark`
+/// (OS/`--theme`) resolved as well.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub fn current_for_scheme(
+    window_scheme: crate::ColorScheme,
+    system_dark: bool,
+) -> SystemAccent {
+    #[cfg(target_os = "macos")]
+    {
+        let mask = macos::scheme_polarity_mask(
+            window_scheme,
+            crate::window::app_color_scheme(),
+            system_dark,
+        );
+        macos::current_with_mask(mask)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (window_scheme, system_dark);
         system_accent()
     }
 }
@@ -136,6 +164,24 @@ pub fn system_accent() -> SystemAccent {
     }
 }
 
+/// Like [`reread_for`], and on macOS also includes the forced polarity when the effective
+/// window/app `ColorScheme` is explicitly `Light` or `Dark`.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub fn reread_for_scheme(
+    window_scheme: crate::ColorScheme,
+    system_dark: bool,
+) -> SystemAccent {
+    #[cfg(target_os = "macos")]
+    {
+        current_for_scheme(window_scheme, system_dark)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (window_scheme, system_dark);
+        reread()
+    }
+}
+
 #[cfg(target_os = "ios")]
 #[doc(hidden)] pub fn set_ios_accent(accent: SystemAccent) {
     ios::set_current(accent);
@@ -165,6 +211,26 @@ pub fn system_accent() -> SystemAccent {
     macos::watch_for(dark);
     #[cfg(not(target_os = "macos"))]
     let _ = dark;
+}
+
+/// Like [`watch_for`], and on macOS also ensures the forced polarity when the effective window/app
+/// `ColorScheme` is explicitly `Light` or `Dark`.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub fn watch_for_scheme(
+    window_scheme: crate::ColorScheme,
+    system_dark: bool,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        let mask = macos::scheme_polarity_mask(
+            window_scheme,
+            crate::window::app_color_scheme(),
+            system_dark,
+        );
+        macos::watch_mask(mask);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window_scheme, system_dark);
 }
 
 /// Registers `window` to redraw whenever the OS notifies a live accent change on Windows

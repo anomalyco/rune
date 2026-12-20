@@ -102,7 +102,7 @@ impl Host {
                 rt.set_system_dark(dark);
             }
             let dark = rt.env.system_dark;
-            rt.set_system_accent(crate::platform::accent::current_for(dark));
+            rt.set_system_accent(crate::platform::accent::current_for_scheme(self.color_scheme, dark));
             sync_scroll_bars_if_changed(rt, self.args.scroll_bars);
             rt.set_system_text_scale(crate::platform::text_scale::cached());
             #[cfg(target_os = "macos")]

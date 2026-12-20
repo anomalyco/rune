@@ -8,11 +8,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(target_os = "macos")]
-use rune_objc::foundation::{NSNotification, NSNotificationCenter, NSThread};
+use rune_objc::app_kit::{NSAppearance, NSWindow};
+#[cfg(target_os = "macos")]
+use rune_objc::foundation::{NSNotification, NSNotificationCenter, NSOperationQueue, NSThread};
 #[cfg(target_os = "macos")]
 use rune_objc::{
-    AnyObject, BOOL, ConcreteBlock, NO, NSString, RcBlock, Sel, YES, class, from_objc_bool,
-    msg_send, sel,
+    AnyObject, BOOL, ConcreteBlock, NO, NSString, RcBlock, Retained, Sel, autoreleasepool, class,
+    from_objc_bool, lookup_class, msg_send, sel,
 };
 
 use super::SystemAccent;
@@ -37,6 +39,28 @@ const GEN_MASK: u64 = !MASK_ALL;
 #[inline]
 #[doc(hidden)] pub const fn polarity_bit(dark: bool) -> u8 {
     if dark { RESOLVED_DARK } else { RESOLVED_LIGHT }
+}
+
+/// Polarity bit for an explicit [`crate::ColorScheme`] override, or `0` for `System`.
+#[inline]
+#[doc(hidden)] pub const fn scheme_bit(scheme: crate::ColorScheme) -> u8 {
+    match scheme {
+        crate::ColorScheme::System => 0,
+        crate::ColorScheme::Light => RESOLVED_LIGHT,
+        crate::ColorScheme::Dark => RESOLVED_DARK,
+    }
+}
+
+/// Polarity mask required for a window with `window_scheme`, app-wide `app_scheme`, and
+/// OS/`--theme` `system_dark`: always includes `system_dark`, plus the forced polarity when the
+/// effective `ColorScheme` is explicitly `Light` or `Dark`.
+#[inline]
+#[doc(hidden)] pub const fn scheme_polarity_mask(
+    window_scheme: crate::ColorScheme,
+    app_scheme: crate::ColorScheme,
+    system_dark: bool,
+) -> u8 {
+    polarity_bit(system_dark) | scheme_bit(window_scheme.effective_for_window(app_scheme))
 }
 
 #[inline]
@@ -80,17 +104,26 @@ const fn next_stamp(prev: u64, resolved: u8) -> u64 {
         .with_selection(light_s, dark_s)
 }
 
-/// Chooses which polarity to re-resolve immediately on `NSSystemColorsDidChangeNotification`:
-/// when only one polarity has been resolved, refreshes only that polarity so the opposite CoreUI
-/// `.car` catalog stays untouched; otherwise refreshes only `active_dark()` and leaves the
-/// opposite bit cleared for lazy resolution on demand.
+/// Chooses which polarity bits to re-resolve immediately on `NSSystemColorsDidChangeNotification`:
+/// preserves any polarity in `forced_mask` (explicit app/window `ColorScheme` overrides), and
+/// otherwise refreshes only the single previously resolved polarity (leaving the opposite CoreUI
+/// `.car` catalog untouched) or `active_dark()` when `prev_resolved` is `0` or `RESOLVED_BOTH`.
 #[inline]
-#[doc(hidden)] pub fn refresh_mask(prev_resolved: u8, active_dark: impl FnOnce() -> bool) -> u8 {
-    match prev_resolved & RESOLVED_BOTH {
+#[doc(hidden)] pub fn refresh_mask(
+    prev_resolved: u8,
+    forced_mask: u8,
+    active_dark: impl FnOnce() -> bool,
+) -> u8 {
+    let forced = forced_mask & RESOLVED_BOTH;
+    if forced == RESOLVED_BOTH {
+        return RESOLVED_BOTH;
+    }
+    let base = match prev_resolved & RESOLVED_BOTH {
         RESOLVED_LIGHT => RESOLVED_LIGHT,
         RESOLVED_DARK => RESOLVED_DARK,
         _ => polarity_bit(active_dark()),
-    }
+    };
+    base | forced
 }
 
 #[derive(Clone, Copy)]
@@ -232,7 +265,7 @@ fn resolve_missing(missing: u8) -> SystemAccent {
 }
 
 #[cfg(target_os = "macos")]
-fn current_with_mask(required: u8) -> SystemAccent {
+pub(super) fn current_with_mask(required: u8) -> SystemAccent {
     let req_u8 = required & RESOLVED_BOTH;
     let req = u64::from(req_u8);
     let stamp = SHARED.state();
@@ -244,6 +277,10 @@ fn current_with_mask(required: u8) -> SystemAccent {
     }
     let (stamp, accent) = SHARED.snapshot();
     let missing = req_u8 & !((stamp & MASK_ALL) as u8);
+    // AppKit `NSColor` resolution requires the main thread. Never synchronously dispatch onto the
+    // main queue from a worker thread (would deadlock if the main thread waits on the worker or
+    // has no running Cocoa loop); return the cached snapshot instead, leaving unresolved slots at
+    // `SystemAccent::DEFAULT`.
     if missing == 0 || !NSThread::is_main_thread() {
         if stamp != 0 && missing == 0 {
             CACHE.with(|c| c.set((stamp, accent)));
@@ -254,6 +291,8 @@ fn current_with_mask(required: u8) -> SystemAccent {
     resolve_missing(missing)
 }
 
+/// On the main thread, resolves any missing polarity and returns both light and dark colours.
+/// Off the main thread, returns the cached snapshot without blocking on AppKit.
 #[cfg(target_os = "macos")]
 #[doc(hidden)] pub fn current() -> SystemAccent {
     current_with_mask(RESOLVED_BOTH)
@@ -362,14 +401,64 @@ fn resolve_all(appearance: &str, space: *mut AnyObject) -> [Option<Color>; 3] {
 }
 
 #[cfg(target_os = "macos")]
-fn refresh_active() {
-    let active = refresh_mask(
-        SHARED.resolved_mask(),
-        crate::platform::macos::appearance::sample_system_dark,
-    );
-    let (light, dark) = read_polarities(active);
-    let (stamp, accent) = SHARED.replace(light, dark);
-    CACHE.with(|c| c.set((stamp, accent)));
+fn on_system_colors_changed() {
+    autoreleasepool(|| {
+        let mut forced = scheme_bit(crate::window::app_color_scheme());
+        let app = crate::platform::macos::appearance::existing_shared_app();
+        let windows = app.as_ref().map(|a| a.windows());
+        if let Some(app) = &app
+            && let Some(appearance) = app.appearance()
+            && let Some(dark) = crate::platform::macos::appearance::appearance_is_dark(&appearance)
+        {
+            forced |= polarity_bit(dark);
+        }
+        if forced != RESOLVED_BOTH
+            && let Some(windows) = &windows
+        {
+            for i in 0..windows.count() {
+                let Some(win_obj) = windows.object_at_index(i) else {
+                    continue;
+                };
+                // SAFETY: main thread; `NSApplication.windows` holds live `NSWindow` instances
+                // kept alive by `win_obj`, and `-appearance` returns an unretained
+                // `NSAppearance *` (non-null only when explicitly overridden) or null.
+                let appearance: Option<Retained<NSAppearance>> = unsafe {
+                    let raw: *mut NSAppearance = msg_send![win_obj.as_ptr(), appearance];
+                    Retained::retain_raw(raw)
+                };
+                if let Some(appearance) = appearance
+                    && let Some(dark) =
+                        crate::platform::macos::appearance::appearance_is_dark(&appearance)
+                {
+                    forced |= polarity_bit(dark);
+                    if forced == RESOLVED_BOTH {
+                        break;
+                    }
+                }
+            }
+        }
+        let active = refresh_mask(
+            SHARED.resolved_mask(),
+            forced,
+            crate::platform::macos::appearance::sample_system_dark,
+        );
+        let (light, dark) = read_polarities(active);
+        let (stamp, accent) = SHARED.replace(light, dark);
+        CACHE.with(|c| c.set((stamp, accent)));
+        if let Some(windows) = &windows {
+            for i in 0..windows.count() {
+                let Some(win_obj) = windows.object_at_index(i) else {
+                    continue;
+                };
+                // SAFETY: main thread; `NSApplication.windows` holds live `NSWindow` instances
+                // kept alive for this iteration by `win_obj`.
+                let window = unsafe { &*win_obj.as_ptr().cast::<NSWindow>() };
+                if let Some(view) = window.content_view() {
+                    view.set_needs_display(true);
+                }
+            }
+        }
+    });
 }
 
 #[cfg(target_os = "macos")]
@@ -381,37 +470,43 @@ fn ensure_watched() {
         return;
     }
     let block = RcBlock::new(|_: NonNull<NSNotification>| {
-        refresh_active();
-        // SAFETY: main thread (the observer has no queue, and AppKit posts this there);
-        // `windows` is an NSArray of NSWindow, each with a content view or nil.
-        unsafe {
-            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-            let windows: *mut AnyObject = msg_send![app, windows];
-            let count: usize = msg_send![windows, count];
-            for i in 0..count {
-                let window: *mut AnyObject = msg_send![windows, objectAtIndex: i];
-                let view: *mut AnyObject = msg_send![window, contentView];
-                if !view.is_null() {
-                    let (): () = msg_send![view, setNeedsDisplay: YES];
-                }
+        if NSThread::is_main_thread() {
+            if std::panic::catch_unwind(on_system_colors_changed).is_err() {
+                eprintln!("rune: macOS system colors notification callback panicked");
             }
+        } else {
+            crate::platform::main_queue::on_main(on_system_colors_changed);
         }
     });
     let center = NSNotificationCenter::default_center();
     let name = NSString::from_str("NSSystemColorsDidChangeNotification");
-    // SAFETY: main thread; `block` captures no state, and the observer lives for the process,
-    // so its retained token is intentionally leaked.
-    let token = unsafe { center.add_observer_for_name(Some(&name), None, None, &block) };
+    let main_queue = autoreleasepool(|| {
+        lookup_class(c"NSOperationQueue").map(|_| NSOperationQueue::main_queue())
+    });
+    // SAFETY: main thread; `main_queue` is `NSOperationQueue.mainQueue` (or `None`, in which case
+    // `block` bounces off-main invocations onto `main_queue::on_main`), `block` captures no state
+    // and catches panics before unwinding, and the observer lives for the process so its retained
+    // token is intentionally leaked.
+    let token =
+        unsafe { center.add_observer_for_name(Some(&name), None, main_queue.as_deref(), &block) };
     std::mem::forget(token);
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn watch_for(dark: bool) {
+pub(super) fn watch_mask(required: u8) {
     if !NSThread::is_main_thread() {
         return;
     }
     ensure_watched();
-    ensure_polarity(dark);
+    let missing = (required & RESOLVED_BOTH) & !SHARED.resolved_mask();
+    if missing != 0 {
+        let _ = resolve_missing(missing);
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn watch_for(dark: bool) {
+    watch_mask(polarity_bit(dark));
 }
 
 #[cfg(target_os = "macos")]

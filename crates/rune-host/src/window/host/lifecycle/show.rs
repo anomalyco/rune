@@ -109,7 +109,7 @@ impl Host {
                 RevealEffect::ReadSystem => {
                     let rt = self.app.rt_mut();
                     let accent_dark = crate::platform::accent::initial_dark(self.args.theme.as_deref());
-                    rt.set_system_accent(crate::platform::accent::reread_for(accent_dark));
+                    rt.set_system_accent(crate::platform::accent::reread_for_scheme(self.color_scheme, accent_dark));
                     rt.set_system_scroll_bars_state(crate::platform::scroll_bars::reread().with_override(self.args.scroll_bars));
                     crate::input::host_events::refresh_accessibility_preferences(rt);
                 }

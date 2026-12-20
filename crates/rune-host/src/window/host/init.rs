@@ -578,8 +578,8 @@ impl Host {
             let rt = app.rt_mut();
             crate::input::host_events::refresh_accessibility_preferences(rt);
             let accent_dark = crate::platform::accent::initial_dark(args.theme.as_deref());
-            crate::platform::accent::watch_for(accent_dark);
-            rt.set_system_accent(crate::platform::accent::current_for(accent_dark));
+            crate::platform::accent::watch_for_scheme(color_scheme, accent_dark);
+            rt.set_system_accent(crate::platform::accent::current_for_scheme(color_scheme, accent_dark));
             crate::platform::scroll_bars::watch();
             rt.set_system_scroll_bars_state(crate::platform::scroll_bars::current().with_override(args.scroll_bars));
             rt.frame.enable_trace_channels(args.trace.is_some());
