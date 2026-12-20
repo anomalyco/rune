@@ -97,6 +97,52 @@ impl Renderer {
         include_end: bool,
         hook: &mut EffectBackdropHook<'_>,
     ) {
+        #[cfg(any(feature = "partial-damage", test))]
+        if target.is_none() && self.uploads.has_active_spatial_nodes() {
+            let renderer_id = self.layers.descriptor_commit.renderer_id();
+            if let Some(active) = take_matching_culled_runs(renderer_id) {
+                let runs = std::sync::Arc::clone(&active.runs);
+                let rect_idx = active.rect_idx;
+                let _restore = RestoreCulledRuns(Some(active));
+                if let Some(rect_runs) = runs.get(rect_idx) {
+                    self.draw_plain_culled(pass, format, range, target, include_end, hook, rect_runs);
+                    return;
+                }
+            }
+        }
+        self.draw_plain_inner(pass, format, range, target, include_end, hook, None);
+    }
+
+    /// Like [`Self::draw_plain`], classifying each unculled batch/segment across `range` so wide
+    /// and compact pipeline selection matches an unculled draw, while emitting only the sub-ranges
+    /// overlapping ascending disjoint `visible_runs` (and skipping off-run effects/blurs).
+    #[cfg(any(feature = "partial-damage", test))]
+    pub(crate) fn draw_plain_culled(
+        &self,
+        pass: &mut ActivePass<'_, '_>,
+        format: rune_gpu::TextureFormat,
+        range: std::ops::Range<u32>,
+        target: Option<usize>,
+        include_end: bool,
+        hook: &mut EffectBackdropHook<'_>,
+        visible_runs: &[std::ops::Range<u32>],
+    ) {
+        if visible_runs.is_empty() {
+            return;
+        }
+        self.draw_plain_inner(pass, format, range, target, include_end, hook, Some(visible_runs));
+    }
+
+    fn draw_plain_inner(
+        &self,
+        pass: &mut ActivePass<'_, '_>,
+        format: rune_gpu::TextureFormat,
+        range: std::ops::Range<u32>,
+        target: Option<usize>,
+        include_end: bool,
+        hook: &mut EffectBackdropHook<'_>,
+        visible_runs: Option<&[std::ops::Range<u32>]>,
+    ) {
         #[cfg(feature = "media")]
         {
             let mut cursor = range.start;
@@ -106,34 +152,60 @@ impl Renderer {
                     if before < range.start || before > range.end || (before == range.end && !include_end) {
                         continue;
                     }
-                    self.draw_with_effects(pass, format, cursor..before, target, hook);
-                    match target {
-                        None => s.draw_main(pass, index, format, self.layer_blend(target)),
-                        Some(_) => s.draw_isolated(pass, index, format, self.layer_blend(target)),
+                    if visible_runs.is_none_or(|vr| range_overlaps_runs(cursor..before, vr)) {
+                        self.draw_with_effects_inner(pass, format, cursor..before, target, hook, visible_runs);
+                    }
+                    if visible_runs.is_none_or(|vr| vr.iter().any(|r| before >= r.start && before <= r.end)) {
+                        match target {
+                            None => s.draw_main(pass, index, format, self.layer_blend(target)),
+                            Some(_) => s.draw_isolated(pass, index, format, self.layer_blend(target)),
+                        }
                     }
                     cursor = before;
                 }
             }
-            self.draw_with_effects(pass, format, cursor..range.end, target, hook);
+            if visible_runs.is_none_or(|vr| range_overlaps_runs(cursor..range.end, vr)) {
+                self.draw_with_effects_inner(pass, format, cursor..range.end, target, hook, visible_runs);
+            }
         }
         #[cfg(not(feature = "media"))]
         {
             let _ = include_end;
-            self.draw_with_effects(pass, format, range, target, hook);
+            if visible_runs.is_none_or(|vr| range_overlaps_runs(range.clone(), vr)) {
+                self.draw_with_effects_inner(pass, format, range, target, hook, visible_runs);
+            }
         }
     }
 
     /// `draw_instances`, split after each effect slot in `range` so `hook` runs at its place.
     pub fn draw_with_effects(&self, pass: &mut ActivePass<'_, '_>, format: rune_gpu::TextureFormat, range: std::ops::Range<u32>, target: Option<usize>, hook: &mut EffectBackdropHook<'_>) {
+        self.draw_with_effects_inner(pass, format, range, target, hook, None);
+    }
+
+    fn draw_with_effects_inner(
+        &self,
+        pass: &mut ActivePass<'_, '_>,
+        format: rune_gpu::TextureFormat,
+        range: std::ops::Range<u32>,
+        target: Option<usize>,
+        hook: &mut EffectBackdropHook<'_>,
+        visible_runs: Option<&[std::ops::Range<u32>]>,
+    ) {
         let first = self.effects.partition_point(|(at, _)| *at < range.start);
         let end_idx = first + self.effects[first..].partition_point(|(at, _)| *at < range.end);
         let mut cursor = range.start;
         let mut i = first;
         while i < end_idx {
             let (at, instance) = &self.effects[i];
-            let unscaled = pass.is_unscaled_viewport();
-            self.draw_instances_inner(pass, format, cursor..*at + 1, target, range.end, unscaled);
+            if visible_runs.is_none_or(|vr| range_overlaps_runs(cursor..*at + 1, vr)) {
+                let unscaled = pass.is_unscaled_viewport();
+                self.draw_instances_inner(pass, format, cursor..*at + 1, target, range.end, unscaled, visible_runs);
+            }
             cursor = *at + 1;
+            if visible_runs.is_some_and(|vr| !index_in_runs(*at, vr)) {
+                i += 1;
+                continue;
+            }
             if instance.kind() == Some(Kind::BackdropBlur) {
                 self.draw_backdrop_blur(pass, format, *at, instance, target, range.end);
                 i += 1;
@@ -199,6 +271,7 @@ impl Renderer {
                         None => true,
                     };
                     if in_bound
+                        && visible_runs.is_none_or(|vr| index_in_runs(*nat, vr))
                         && let Some((nscissor, Some(ncopy))) = rune_paint::backdrop_math::slot_scissor(
                             ninst,
                             ndraw,
@@ -225,8 +298,10 @@ impl Renderer {
                 );
                 for (m_idx, &(mat, minstance, mscissor)) in members.iter().enumerate() {
                     if m_idx > 0 {
-                        let unscaled = pass.is_unscaled_viewport();
-                        self.draw_instances_inner(pass, format, cursor..mat + 1, target, range.end, unscaled);
+                        if visible_runs.is_none_or(|vr| range_overlaps_runs(cursor..mat + 1, vr)) {
+                            let unscaled = pass.is_unscaled_viewport();
+                            self.draw_instances_inner(pass, format, cursor..mat + 1, target, range.end, unscaled, visible_runs);
+                        }
                         cursor = mat + 1;
                     }
                     pass.set_scissor(Some(mscissor), size);
@@ -281,13 +356,15 @@ impl Renderer {
             pass.set_scissor(outer, size);
             i += 1;
         }
-        let unscaled = pass.is_unscaled_viewport();
-        self.draw_instances_inner(pass, format, cursor..range.end, target, range.end, unscaled);
+        if visible_runs.is_none_or(|vr| range_overlaps_runs(cursor..range.end, vr)) {
+            let unscaled = pass.is_unscaled_viewport();
+            self.draw_instances_inner(pass, format, cursor..range.end, target, range.end, unscaled, visible_runs);
+        }
     }
 
     pub fn draw_instances(&self, pass: &mut rune_gpu::RenderPass<'_>, format: rune_gpu::TextureFormat, range: std::ops::Range<u32>, target: Option<usize>, cull_end: u32) {
         let mut active = ActivePass::borrowed(pass);
-        self.draw_instances_inner(&mut active, format, range, target, cull_end, false);
+        self.draw_instances_inner(&mut active, format, range, target, cull_end, false, None);
     }
 
     fn draw_instances_inner(
@@ -298,6 +375,7 @@ impl Renderer {
         target: Option<usize>,
         cull_end: u32,
         unscaled_viewport: bool,
+        visible_runs: Option<&[std::ops::Range<u32>]>,
     ) {
         if range.is_empty() {
             return;
@@ -375,7 +453,7 @@ impl Renderer {
         } else {
             runs::BoundsSource::Unavailable
         };
-        let hoist_active = !matches!(hoist_bounds, runs::BoundsSource::Unavailable);
+        let hoist_active = visible_runs.is_none() && !matches!(hoist_bounds, runs::BoundsSource::Unavailable);
         let eligible_window_pass = pinned_enabled && target.is_none() && self.vertex_entry == "vs";
         let compact_gpu = self.compact_glyphs.active();
         let compact_active = compact_gpu.filter(|cg| {
@@ -410,6 +488,9 @@ impl Renderer {
         let start = self.image_batches.partition_point(|(batch, _)| batch.end <= range.start);
         for (batch, bind_kind) in self.image_batches[start..].iter().take_while(|(batch, _)| batch.start < range.end) {
             let span = batch.start.max(range.start)..batch.end.min(range.end);
+            if visible_runs.is_some_and(|vr| !range_overlaps_runs(span.clone(), vr)) {
+                continue;
+            }
             let expected_page = match *bind_kind {
                 BatchBind::Image(_) => 0,
                 BatchBind::Glyph(page) => (page + 1) as u32,
@@ -439,12 +520,13 @@ impl Renderer {
                 let mut is_split = false;
                 let mut coalescer = runs::hoist::ContiguousDrawCoalescer::new();
                 let mut emit_gpu = |payload: runs::ScheduledDrawPayload,
+                                    full_run: Option<std::ops::Range<u32>>,
                                     local_glyph_pack: &mut Option<GlyphPackStats>| match payload {
                     runs::ScheduledDrawPayload::Wide { start, end, slot } => {
                         let run = start..end;
                         #[cfg(not(any(feature = "uber-shaders", test)))]
                         {
-                            let _ = (slot, pinned_slice);
+                            let _ = (slot, pinned_slice, full_run);
                             flat_shadows::draw_wide_flat_run(
                                 raw_pass,
                                 state,
@@ -481,10 +563,11 @@ impl Renderer {
                                     lcd_pipeline.unwrap_or(frame_pipeline)
                                 }
                             };
-                            let slot = self.uploads.resolve_spatial_pipeline(slot, shadow_all, run.clone(), sp_blocks, pinned_slice);
+                            let classify = full_run.as_ref().unwrap_or(&run);
+                            let slot = self.uploads.resolve_spatial_pipeline(slot, shadow_all, classify.clone(), sp_blocks, pinned_slice);
                             let pipeline = match (pinned_slice, slot) {
                                 (None, RunPipeline::General) if is_lcd_pass => &self.pipeline,
-                                (None, RunPipeline::Lcd) => resolve_lcd(&run),
+                                (None, RunPipeline::Lcd) => resolve_lcd(classify),
                                 (None, _) => frame_pipeline,
                                 (Some(p), RunPipeline::PinnedRect) => p.get(variant::PINNED_SLOT_RECT).and_then(Option::as_ref).unwrap_or(&self.pipeline),
                                 (Some(p), RunPipeline::PinnedRectFast) => p.get(variant::PINNED_SLOT_RECT_FAST).and_then(Option::as_ref).unwrap_or(&self.pipeline),
@@ -496,7 +579,7 @@ impl Renderer {
                                 (Some(p), RunPipeline::PinnedImageFast) => p.get(variant::PINNED_SLOT_IMAGE_FAST).and_then(Option::as_ref).unwrap_or(&self.pipeline),
                                 (Some(p), RunPipeline::PinnedTriangle) => p.get(variant::PINNED_SLOT_TRIANGLE).and_then(Option::as_ref).unwrap_or(&self.pipeline),
                                 (Some(_), RunPipeline::General) => &self.pipeline,
-                                (Some(_), RunPipeline::Lcd) => resolve_lcd(&run),
+                                (Some(_), RunPipeline::Lcd) => resolve_lcd(classify),
                             };
                             if set_pipeline_preserving_style_block(state, renderer_id, std::ptr::from_ref(pipeline).addr()) {
                                 raw_pass.set_pipeline(pipeline);
@@ -542,7 +625,7 @@ impl Renderer {
                         raw_pass.draw(0..4, compact_start..compact_end);
                     }
                 };
-                let mut emit_scheduled = |payload: runs::ScheduledDrawPayload| {
+                let mut emit_scheduled = |payload: runs::ScheduledDrawPayload, full_run: Option<std::ops::Range<u32>>| {
                     if let Some(stats) = &mut local_glyph_pack {
                         match payload {
                             runs::ScheduledDrawPayload::Wide { start, end, slot } => {
@@ -564,8 +647,13 @@ impl Renderer {
                             }
                         }
                     }
-                    if let Some(ready) = coalescer.push(payload) {
-                        emit_gpu(ready, &mut local_glyph_pack);
+                    if full_run.is_some() || visible_runs.is_some() {
+                        if let Some(ready) = coalescer.finish() {
+                            emit_gpu(ready, None, &mut local_glyph_pack);
+                        }
+                        emit_gpu(payload, full_run, &mut local_glyph_pack);
+                    } else if let Some(ready) = coalescer.push(payload) {
+                        emit_gpu(ready, None, &mut local_glyph_pack);
                     }
                 };
                 let mut scheduler = runs::DisjointHoistScheduler::new();
@@ -595,17 +683,23 @@ impl Renderer {
                 };
                 compact_glyph::for_each_draw_segment(vis, compact_runs, |seg| match seg {
                     compact_glyph::DrawSegment::Wide(sub) => {
+                        if visible_runs.is_some_and(|vr| !range_overlaps_runs(sub.clone(), vr)) {
+                            return;
+                        }
                         compact_glyph::for_each_excluding(sub.start as usize..sub.end as usize, wide_skipped_guard, |safe| {
                             let safe_sub = safe.start as u32..safe.end as u32;
+                            if visible_runs.is_some_and(|vr| !range_overlaps_runs(safe_sub.clone(), vr)) {
+                                return;
+                            }
                             // A span whose pipelines alternate (a chip behind each token, a terminal's cell backgrounds
                             // between its glyphs) draws in one call with `frame_pipeline`: a draw and a pipeline switch
                             // per run cost more than the smaller shader saves.
-                            let wide_split = emit_span_draws(&self.kinds, safe_sub, pinned_ready, is_lcd_pass, force_split, self.span_run_policy, |run, slot| {
+                            let wide_split = emit_culled_wide_runs(&self.kinds, safe_sub, pinned_ready, is_lcd_pass, force_split, self.span_run_policy, visible_runs, |run, full_run, slot| {
                                 let payload = runs::ScheduledDrawPayload::Wide { start: run.start, end: run.end, slot };
                                 if hoist_active {
-                                    scheduler.push_lazy(payload, &mut resolve_scheduled, &mut emit_scheduled);
+                                    scheduler.push_lazy(payload, &mut resolve_scheduled, &mut |p| emit_scheduled(p, None));
                                 } else {
-                                    emit_scheduled(payload);
+                                    emit_scheduled(payload, visible_runs.map(|_| full_run));
                                 }
                             });
                             is_split |= wide_split;
@@ -613,29 +707,45 @@ impl Renderer {
                     }
                     compact_glyph::DrawSegment::Compact { wide, compact, style_block, is_lcd, unfaded } => {
                         let Some(cg) = compact_active else { return };
+                        if visible_runs.is_some_and(|vr| !range_overlaps_runs(wide.clone(), vr)) {
+                            return;
+                        }
                         is_split = true;
                         let unfaded = self.uploads.resolve_compact_unfaded(unfaded, sp_blocks.1, &cg.plan.glyphs, compact.clone());
-                        let payload = runs::ScheduledDrawPayload::Compact {
-                            wide_start: wide.start,
-                            wide_end: wide.end,
-                            compact_start: compact.start,
-                            compact_end: compact.end,
-                            style_block,
-                            is_lcd,
-                            unfaded,
+                        let mut push_compact = |sub_wide: std::ops::Range<u32>, sub_compact: std::ops::Range<u32>| {
+                            let payload = runs::ScheduledDrawPayload::Compact {
+                                wide_start: sub_wide.start,
+                                wide_end: sub_wide.end,
+                                compact_start: sub_compact.start,
+                                compact_end: sub_compact.end,
+                                style_block,
+                                is_lcd,
+                                unfaded,
+                            };
+                            if hoist_active {
+                                scheduler.push_lazy(payload, &mut resolve_scheduled, &mut |p| emit_scheduled(p, None));
+                            } else {
+                                emit_scheduled(payload, None);
+                            }
                         };
-                        if hoist_active {
-                            scheduler.push_lazy(payload, &mut resolve_scheduled, &mut emit_scheduled);
-                        } else {
-                            emit_scheduled(payload);
+                        match visible_runs {
+                            None => push_compact(wide, compact),
+                            Some(vr) => {
+                                let (wide_start, compact_start) = (wide.start, compact.start);
+                                for_each_range_overlap(wide, vr, |sub_wide| {
+                                    let c0 = compact_start + (sub_wide.start - wide_start);
+                                    let c1 = c0 + (sub_wide.end - sub_wide.start);
+                                    push_compact(sub_wide, c0..c1);
+                                });
+                            }
                         }
                     }
                 });
                 if hoist_active {
-                    scheduler.finish_lazy(&mut emit_scheduled);
+                    scheduler.finish_lazy(&mut |p| emit_scheduled(p, None));
                 }
                 if let Some(ready) = coalescer.finish() {
-                    emit_gpu(ready, &mut local_glyph_pack);
+                    emit_gpu(ready, None, &mut local_glyph_pack);
                 }
                 if let Some(stats) = &mut local_glyph_pack
                     && span_len > 0
@@ -787,4 +897,127 @@ fn set_pipeline_preserving_style_block(
         state.bound_style_block = None;
     }
     true
+}
+
+#[inline]
+pub(crate) fn range_overlaps_runs(range: std::ops::Range<u32>, runs: &[std::ops::Range<u32>]) -> bool {
+    if range.is_empty() || runs.is_empty() {
+        return false;
+    }
+    let idx = runs.partition_point(|r| r.end <= range.start);
+    runs.get(idx).is_some_and(|r| r.start < range.end)
+}
+
+#[inline]
+fn index_in_runs(at: u32, runs: &[std::ops::Range<u32>]) -> bool {
+    let idx = runs.partition_point(|r| r.end <= at);
+    runs.get(idx).is_some_and(|r| r.start <= at)
+}
+
+/// Emits coalesced ascending intersections of `range` with ascending `runs`.
+pub(crate) fn for_each_range_overlap(
+    range: std::ops::Range<u32>,
+    runs: &[std::ops::Range<u32>],
+    mut emit: impl FnMut(std::ops::Range<u32>),
+) {
+    if range.is_empty() || runs.is_empty() {
+        return;
+    }
+    let start_idx = runs.partition_point(|r| r.end <= range.start);
+    let mut cur: Option<std::ops::Range<u32>> = None;
+    for r in &runs[start_idx..] {
+        if r.start >= range.end {
+            break;
+        }
+        let lo = r.start.max(range.start);
+        let hi = r.end.min(range.end);
+        if lo >= hi {
+            continue;
+        }
+        match &mut cur {
+            Some(prev) if lo <= prev.end => prev.end = prev.end.max(hi),
+            _ => {
+                if let Some(prev) = cur.replace(lo..hi) {
+                    emit(prev);
+                }
+            }
+        }
+    }
+    if let Some(prev) = cur {
+        emit(prev);
+    }
+}
+
+/// Runs [`emit_span_draws`] on the full unculled `span` first so run-length and hybrid pipeline
+/// heuristics choose the exact same `(full_run, slot)` as an unculled draw, then intersects each
+/// emitted `full_run` with ascending `visible_runs`.
+pub(crate) fn emit_culled_wide_runs(
+    kinds: &[RunKind],
+    span: std::ops::Range<u32>,
+    pinned_ready: Option<[bool; variant::PINNED_SLOTS]>,
+    is_lcd_pass: bool,
+    force_split: bool,
+    policy: SpanRunPolicy,
+    visible_runs: Option<&[std::ops::Range<u32>]>,
+    mut emit: impl FnMut(std::ops::Range<u32>, std::ops::Range<u32>, RunPipeline),
+) -> bool {
+    emit_span_draws(kinds, span, pinned_ready, is_lcd_pass, force_split, policy, |full_run, slot| match visible_runs {
+        None => emit(full_run.clone(), full_run, slot),
+        Some(vr) => for_each_range_overlap(full_run.clone(), vr, |sub_run| emit(sub_run, full_run.clone(), slot)),
+    })
+}
+
+#[cfg(any(feature = "partial-damage", test))]
+struct ActiveCulledRuns {
+    renderer_id: u64,
+    runs: std::sync::Arc<crate::damaged::Runs>,
+    rect_idx: usize,
+}
+
+#[cfg(any(feature = "partial-damage", test))]
+rune_core::tls::thread_local! {
+    static ACTIVE_CULLED_RUNS: std::cell::RefCell<Option<ActiveCulledRuns>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(feature = "partial-damage", test))]
+struct RestoreCulledRuns(Option<ActiveCulledRuns>);
+
+#[cfg(any(feature = "partial-damage", test))]
+impl Drop for RestoreCulledRuns {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        ACTIVE_CULLED_RUNS.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+#[cfg(any(feature = "partial-damage", test))]
+fn take_matching_culled_runs(renderer_id: u64) -> Option<ActiveCulledRuns> {
+    ACTIVE_CULLED_RUNS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.as_ref().is_some_and(|a| a.renderer_id == renderer_id) {
+            slot.take()
+        } else {
+            None
+        }
+    })
+}
+
+/// Scopes `runs[rect_idx]` for root `draw_plain` calls emitted by `fx::draw_layer_range` while
+/// traversing an overlapping top-level layer scope. Cleared while executing `draw_plain_culled`
+/// so re-entrant compositor hooks cannot inherit the outer rect's cull runs.
+#[cfg(any(feature = "partial-damage", test))]
+pub(crate) fn with_culled_runs<R>(
+    renderer_id: u64,
+    runs: std::sync::Arc<crate::damaged::Runs>,
+    rect_idx: usize,
+    f: impl FnOnce() -> R,
+) -> R {
+    let prev = ACTIVE_CULLED_RUNS.with(|cell| {
+        cell.borrow_mut().replace(ActiveCulledRuns { renderer_id, runs, rect_idx })
+    });
+    let _restore = RestoreCulledRuns(prev);
+    f()
 }

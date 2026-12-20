@@ -27,6 +27,7 @@ pub use rects::{
     u32_rect_to_i32,
 };
 pub use runs::{cull_runs, cull_runs_into, rect_reaches};
+pub(crate) use spatial::SpatialCullMode;
 
 /// Per-rectangle instance draw runs for a partial frame.
 pub type Runs = Vec<Vec<std::ops::Range<u32>>>;
@@ -47,6 +48,7 @@ pub struct UnitsCacheKey {
     has_layers: bool,
     stream_gen: Option<u64>,
     spatial_digest: Option<[u64; 2]>,
+    clip_ancestors: bool,
 }
 
 /// One-shot verified unchanged-range hint passed from `Renderer::damage_skip_ranges` (or
@@ -160,7 +162,7 @@ impl CullScratch {
         rects: &[[i32; 4]],
         always: &[u32],
     ) -> Result<(std::sync::Arc<Runs>, bool), &'static str> {
-        self.sync_units(instances, size, &[])?;
+        self.sync_units(instances, size, &[], true)?;
         Ok(cull_into_slots(&mut self.runs, &mut self.spare, fallback, instances, &self.units, rects, always, true))
     }
 
@@ -171,6 +173,7 @@ impl CullScratch {
         has_layers: bool,
         clean_spans: &[UploadCleanSpan],
         spatial_nodes: &[SpatialNode],
+        clip_ancestors: bool,
     ) -> bool {
         let Some((dirty, skipped)) = runs::patch_cached_unit_blocks(
             &mut self.units,
@@ -180,6 +183,7 @@ impl CullScratch {
             has_layers,
             clean_spans,
             spatial_nodes,
+            clip_ancestors,
         ) else {
             return false;
         };
@@ -198,14 +202,17 @@ impl CullScratch {
         instances: &[Instance],
         size: (u32, u32),
         spatial_nodes: &[SpatialNode],
+        clip_ancestors: bool,
     ) -> Result<(), &'static str> {
         let spatial_digest = hash_spatial_nodes(spatial_nodes);
+        let clip_ancestors = spatial_digest.is_none() || clip_ancestors;
         let id = (instances.as_ptr().addr(), instances.len());
         let pending = self.pending_prefix.take().filter(|p| p.instances_id == id);
         let next_stream_gen = pending.map(|p| p.next_stream_gen);
         if let Some(key) = self.units_key
             && key.size == size
             && key.spatial_digest == spatial_digest
+            && key.clip_ancestors == clip_ancestors
         {
             let matched = match (key.stream_gen, pending) {
                 (Some(cached_gen), Some(p))
@@ -217,7 +224,7 @@ impl CullScratch {
             };
             if key.len == instances.len() {
                 let clean = matched.as_ref().map_or(&[][..], UploadCleanSpans::as_slice);
-                if self.patch_cached_units(instances, size, key.has_layers, clean, spatial_nodes) {
+                if self.patch_cached_units(instances, size, key.has_layers, clean, spatial_nodes, clip_ancestors) {
                     self.units_key = Some(UnitsCacheKey {
                         stream_gen: next_stream_gen,
                         ..key
@@ -243,6 +250,7 @@ impl CullScratch {
                     key.has_layers,
                     skip_blocks,
                     spatial_nodes,
+                    clip_ancestors,
                 ) {
                     Ok(Some((kept_blocks, has_layers))) => {
                         self.units_key = Some(UnitsCacheKey {
@@ -251,6 +259,7 @@ impl CullScratch {
                             has_layers,
                             stream_gen: next_stream_gen,
                             spatial_digest,
+                            clip_ancestors,
                         });
                         #[cfg(any(test, feature = "test-hooks"))]
                         {
@@ -269,7 +278,7 @@ impl CullScratch {
             }
         }
         self.units_key = None;
-        if let Err(e) = bounds::units_into_with_spatial(instances, size, spatial_nodes, &mut self.units) {
+        if let Err(e) = bounds::units_into_with_spatial(instances, size, spatial_nodes, clip_ancestors, &mut self.units) {
             self.unit_blocks.clear();
             return Err(e);
         }
@@ -287,6 +296,7 @@ impl CullScratch {
             has_layers,
             stream_gen: next_stream_gen,
             spatial_digest,
+            clip_ancestors,
         });
         #[cfg(any(test, feature = "test-hooks"))] { self.full_rebuilds += 1; }
         Ok(())
@@ -299,10 +309,10 @@ impl CullScratch {
         size: (u32, u32),
         rects: &[[i32; 4]],
         spatial_nodes: &[SpatialNode],
-        flatten_layers: bool,
+        mode: SpatialCullMode,
     ) -> Option<(std::sync::Arc<Runs>, bool)> {
-        let apply_inline_clips = !(spatial::has_active_spatial(spatial_nodes) && flatten_layers);
-        let out = self.sync_units(instances, size, spatial_nodes).ok().map(|()| {
+        let apply_inline_clips = !(spatial::has_active_spatial(spatial_nodes) && mode.flatten_layers);
+        let out = self.sync_units(instances, size, spatial_nodes, mode.clip_ancestors).ok().map(|()| {
             cull_into_slots(
                 &mut self.runs,
                 &mut self.spare,
@@ -324,7 +334,7 @@ impl CullScratch {
     pub fn cull_instances(
         &mut self, fallback: &mut Option<std::sync::Arc<Runs>>, instances: &[Instance], size: (u32, u32), rects: &[[i32; 4]],
     ) -> Option<(std::sync::Arc<Runs>, bool)> {
-        self.cull_instances_spatial(fallback, instances, size, rects, &[], false)
+        self.cull_instances_spatial(fallback, instances, size, rects, &[], SpatialCullMode::UBER)
     }
 }
 

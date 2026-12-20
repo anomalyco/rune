@@ -323,6 +323,7 @@ pub(super) fn patch_cached_unit_blocks(
     has_layers: bool,
     clean_spans: &[UploadCleanSpan],
     spatial_nodes: &[SpatialNode],
+    clip_ancestors: bool,
 ) -> Option<(usize, usize)> {
     let (w, h) = (size.0 as i32, size.1 as i32);
     let has_spatial = has_active_spatial(spatial_nodes);
@@ -367,7 +368,7 @@ pub(super) fn patch_cached_unit_blocks(
                 u.1 = if has_layers && matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) {
                     [0; 4]
                 } else if has_spatial {
-                    spatial_unit_bounds(inst, w, h, spatial_nodes, &mut spatial_cache)
+                    spatial_unit_bounds(inst, w, h, spatial_nodes, clip_ancestors, &mut spatial_cache)
                 } else {
                     unit_bounds(inst, w, h)
                 };
@@ -388,6 +389,7 @@ pub(super) fn patch_cached_unit_blocks(
                             w,
                             h,
                             spatial_nodes,
+                            clip_ancestors,
                         );
                         last_layer_unit = Some(u_idx);
                     }
@@ -396,7 +398,7 @@ pub(super) fn patch_cached_unit_blocks(
                     *bounds = if matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) {
                         [0; 4]
                     } else if has_spatial {
-                        spatial_unit_bounds(inst, w, h, spatial_nodes, &mut spatial_cache)
+                        spatial_unit_bounds(inst, w, h, spatial_nodes, clip_ancestors, &mut spatial_cache)
                     } else {
                         unit_bounds(inst, w, h)
                     };
@@ -420,6 +422,7 @@ pub(super) fn rebuild_units_from_prefix(
     has_layers: bool,
     skip_blocks: usize,
     spatial_nodes: &[SpatialNode],
+    clip_ancestors: bool,
 ) -> Result<Option<(usize, bool)>, &'static str> {
     let mut keep_blocks = skip_blocks
         .min(unit_blocks.len())
@@ -539,7 +542,7 @@ pub(super) fn rebuild_units_from_prefix(
                 start
             };
             let Some((end_exclusive, b)) =
-                collapsed_layer_scope_bounds_with_spatial(instances, collapse_start, w, h, spatial_nodes)
+                collapsed_layer_scope_bounds_with_spatial(instances, collapse_start, w, h, spatial_nodes, clip_ancestors)
             else {
                 units.clear();
                 unit_blocks.clear();
@@ -560,7 +563,7 @@ pub(super) fn rebuild_units_from_prefix(
             continue;
         }
         let b = if has_spatial {
-            spatial_unit_bounds(inst, w, h, spatial_nodes, &mut spatial_cache)
+            spatial_unit_bounds(inst, w, h, spatial_nodes, clip_ancestors, &mut spatial_cache)
         } else {
             unit_bounds(inst, w, h)
         };

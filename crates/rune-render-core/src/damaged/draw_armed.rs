@@ -270,11 +270,11 @@ impl Renderer {
         let mut reused_blur_epoch = None;
         if partial {
             let size = [dst.width(), dst.height()];
+            let spatial_active = self.uploads.has_active_spatial_nodes();
             // Fail closed to unculled draws if the target viewport changed into a scaled or offset
             // projection while spatial nodes are active (matching `draw_chunks_inner`).
-            let runs_active = runs.as_deref().filter(|_| {
-                !(self.uploads.has_active_spatial_nodes()
-                    && self.target_frame(None) != ([0.0, 0.0], size))
+            let runs_active = runs.as_ref().filter(|_| {
+                !(spatial_active && self.target_frame(None) != ([0.0, 0.0], size))
             });
             // No layer reaches the rectangles: their targets aren't drawn from, nor made again.
             // The uploads go into this encoder ahead of the pass either way (`encode_layers_timed`
@@ -384,9 +384,16 @@ impl Renderer {
                     .with_cached_blur_epoch(cached_blur_epoch)
                     .with_tracked_encoder(true);
                 active.set_scissor(None, size);
-                match runs_active.and_then(|r| r.get(n)) {
+                match runs_active.and_then(|arc| arc.get(n).map(|r| (arc, r))) {
+                    Some((_, rect_runs)) if spatial_active && rect_runs.is_empty() => {}
+                    Some((_, rect_runs)) if spatial_active && self.layers.plan_is_empty() => {
+                        self.draw_plain_culled(&mut active, self.format, 0..self.count, None, true, hook, rect_runs);
+                    }
+                    Some((runs_arc, rect_runs)) if spatial_active => {
+                        self.draw_spatial_culled_layers(&mut active, self.format, runs_arc, n, rect_runs, hook);
+                    }
                     // Only what reaches the rectangle (`arm_cycle`): none of the rest draws there.
-                    Some(runs) => self.draw_culled_layer_runs(&mut active, self.format, runs, hook, &mut open_layers),
+                    Some((_, rect_runs)) => self.draw_culled_layer_runs(&mut active, self.format, rect_runs, hook, &mut open_layers),
                     None => self.draw_layer_range(&mut active, self.format, 0..self.count, None, hook),
                 }
                 reused_blur |= active.reused_blur();
@@ -520,6 +527,67 @@ impl Renderer {
         drop(d);
         drop(retired_scroll);
         true
+    }
+
+    fn draw_spatial_culled_layers(
+        &self,
+        pass: &mut ActivePass<'_, '_>,
+        format: rune_gpu::TextureFormat,
+        runs_arc: &std::sync::Arc<Runs>,
+        rect_idx: usize,
+        rect_runs: &[std::ops::Range<u32>],
+        hook: &mut EffectBackdropHook<'_>,
+    ) {
+        let renderer_id = self.layers.descriptor_commit.renderer_id();
+        let Some(top_scopes) = self.layers.top_scopes_for(self.count as usize) else {
+            crate::draw::with_culled_runs(renderer_id, std::sync::Arc::clone(runs_arc), rect_idx, || {
+                self.draw_layer_range(pass, format, 0..self.count, None, hook);
+            });
+            return;
+        };
+        let mut cursor = 0u32;
+        let mut pending_scope: Option<std::ops::Range<u32>> = None;
+        for &(begin, end) in top_scopes {
+            if begin > cursor {
+                self.flush_spatial_scope(&mut pending_scope, pass, format, renderer_id, runs_arc, rect_idx, hook);
+                self.draw_plain_culled(pass, format, cursor..begin, None, true, hook, rect_runs);
+            }
+            let scope_end = end.saturating_add(1).min(self.count);
+            if crate::draw::range_overlaps_runs(begin..scope_end, rect_runs) {
+                if let Some(pending) = &mut pending_scope
+                    && pending.end == begin
+                {
+                    pending.end = scope_end;
+                } else {
+                    self.flush_spatial_scope(&mut pending_scope, pass, format, renderer_id, runs_arc, rect_idx, hook);
+                    pending_scope = Some(begin..scope_end);
+                }
+            } else {
+                self.flush_spatial_scope(&mut pending_scope, pass, format, renderer_id, runs_arc, rect_idx, hook);
+            }
+            cursor = scope_end;
+        }
+        self.flush_spatial_scope(&mut pending_scope, pass, format, renderer_id, runs_arc, rect_idx, hook);
+        if cursor < self.count {
+            self.draw_plain_culled(pass, format, cursor..self.count, None, true, hook, rect_runs);
+        }
+    }
+
+    fn flush_spatial_scope(
+        &self,
+        pending: &mut Option<std::ops::Range<u32>>,
+        pass: &mut ActivePass<'_, '_>,
+        format: rune_gpu::TextureFormat,
+        renderer_id: u64,
+        runs_arc: &std::sync::Arc<Runs>,
+        rect_idx: usize,
+        hook: &mut EffectBackdropHook<'_>,
+    ) {
+        if let Some(scope) = pending.take() {
+            crate::draw::with_culled_runs(renderer_id, std::sync::Arc::clone(runs_arc), rect_idx, || {
+                self.draw_layer_range(pass, format, scope, None, hook);
+            });
+        }
     }
 }
 

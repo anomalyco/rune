@@ -131,6 +131,7 @@ impl LayerUnitFrame {
         w: i32,
         h: i32,
         spatial_nodes: &[SpatialNode],
+        clip_ancestors: bool,
         spatial_cache: &mut SpatialCache,
     ) -> Self {
         let has_spatial = has_active_spatial(spatial_nodes);
@@ -154,7 +155,7 @@ impl LayerUnitFrame {
         let mut full_viewport = !finite;
         if has_spatial && finite && spatial_id != 0 {
             let (sp_b, sp_edges) =
-                spatial_layer_marker_bounds(inst, spatial_id, w, h, spatial_nodes, spatial_cache);
+                spatial_layer_marker_bounds(inst, spatial_id, w, h, spatial_nodes, clip_ancestors, spatial_cache);
             local_b = rect_union(local_b, sp_b);
             match sp_edges {
                 Ok(Some(e)) => float_edges = union_f32_edges(float_edges, e),
@@ -268,7 +269,7 @@ pub(super) fn collapsed_layer_scope_bounds(
     w: i32,
     h: i32,
 ) -> Option<(usize, [i32; 4])> {
-    collapsed_layer_scope_bounds_with_spatial(instances, start, w, h, &[])
+    collapsed_layer_scope_bounds_with_spatial(instances, start, w, h, &[], true)
 }
 
 pub(super) fn collapsed_layer_scope_bounds_with_spatial(
@@ -277,6 +278,7 @@ pub(super) fn collapsed_layer_scope_bounds_with_spatial(
     w: i32,
     h: i32,
     spatial_nodes: &[SpatialNode],
+    clip_ancestors: bool,
 ) -> Option<(usize, [i32; 4])> {
     let first = instances.get(start)?;
     if first.kind() != Some(Kind::Layer) {
@@ -293,7 +295,7 @@ pub(super) fn collapsed_layer_scope_bounds_with_spatial(
         spatial_id: 0,
     };
     let mut inline = [empty_frame; 64];
-    inline[0] = LayerUnitFrame::open(start, first, 0, w, h, spatial_nodes, &mut spatial_cache);
+    inline[0] = LayerUnitFrame::open(start, first, 0, w, h, spatial_nodes, clip_ancestors, &mut spatial_cache);
     let mut len = 1usize;
     let mut overflow: Vec<LayerUnitFrame> = Vec::new();
     let mut n = start;
@@ -305,7 +307,7 @@ pub(super) fn collapsed_layer_scope_bounds_with_spatial(
                 let parent_sid = overflow
                     .last()
                     .map_or_else(|| inline[len - 1].spatial_id, |f| f.spatial_id);
-                let entry = LayerUnitFrame::open(n, i, parent_sid, w, h, spatial_nodes, &mut spatial_cache);
+                let entry = LayerUnitFrame::open(n, i, parent_sid, w, h, spatial_nodes, clip_ancestors, &mut spatial_cache);
                 if overflow.is_empty() && len < inline.len() {
                     inline[len] = entry;
                     len += 1;
@@ -358,7 +360,7 @@ pub(super) fn collapsed_layer_scope_bounds_with_spatial(
                     &mut inline[len - 1]
                 };
                 let (ub, edges) = if has_spatial {
-                    spatial_layer_bounds_pair(i, top.spatial_id, w, h, spatial_nodes, &mut spatial_cache)
+                    spatial_layer_bounds_pair(i, top.spatial_id, w, h, spatial_nodes, clip_ancestors, &mut spatial_cache)
                 } else {
                     (unit_bounds(i, w, h), inst_unclamped_edges(i))
                 };
@@ -391,7 +393,7 @@ pub fn patched_bounds(instances: &[Instance], at: usize, w: i32, h: i32) -> [i32
         scoped
     } else {
         let mut spatial_cache = None;
-        let mut frame = LayerUnitFrame::open(at, inst, 0, w, h, &[], &mut spatial_cache);
+        let mut frame = LayerUnitFrame::open(at, inst, 0, w, h, &[], true, &mut spatial_cache);
         let mut depth = 1u32;
         let mut n = at;
         while depth > 0 {
@@ -483,13 +485,14 @@ pub fn is_plain_inline_layer(inst: &Instance) -> bool {
 /// unit (expanded to cover any spatial blur, shadow, or composite transform). Clears `out` on
 /// `Err("open layer")` while retaining its allocation.
 pub fn units_into(instances: &[Instance], size: (u32, u32), out: &mut Units) -> Result<(), &'static str> {
-    units_into_with_spatial(instances, size, &[], out)
+    units_into_with_spatial(instances, size, &[], true, out)
 }
 
 pub(super) fn units_into_with_spatial(
     instances: &[Instance],
     size: (u32, u32),
     spatial_nodes: &[SpatialNode],
+    clip_ancestors: bool,
     out: &mut Units,
 ) -> Result<(), &'static str> {
     out.clear();
@@ -543,7 +546,7 @@ pub(super) fn units_into_with_spatial(
             } else {
                 start
             };
-            let Some((end_exclusive, b)) = collapsed_layer_scope_bounds_with_spatial(instances, collapse_start, w, h, spatial_nodes) else {
+            let Some((end_exclusive, b)) = collapsed_layer_scope_bounds_with_spatial(instances, collapse_start, w, h, spatial_nodes, clip_ancestors) else {
                 out.clear();
                 return Err("open layer");
             };
@@ -561,7 +564,7 @@ pub(super) fn units_into_with_spatial(
             continue;
         }
         let b = if has_spatial {
-            spatial_unit_bounds(inst, w, h, spatial_nodes, &mut spatial_cache)
+            spatial_unit_bounds(inst, w, h, spatial_nodes, clip_ancestors, &mut spatial_cache)
         } else {
             match kind {
                 Some(Kind::Effect | Kind::BackdropBlur) => effect_pixel_bounds(inst, w, h),

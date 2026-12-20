@@ -33,9 +33,10 @@ pub(super) fn layer_scope_bounds_with_spatial(
     w: i32,
     h: i32,
     spatial_nodes: &[SpatialNode],
+    clip_ancestors: bool,
 ) -> [i32; 4] {
     if let Some((matched_end, b)) =
-        collapsed_layer_scope_bounds_with_spatial(instances, start, w, h, spatial_nodes)
+        collapsed_layer_scope_bounds_with_spatial(instances, start, w, h, spatial_nodes, clip_ancestors)
         && matched_end == end
     {
         return b;

@@ -21,6 +21,27 @@ const INSTANCE_OPEN_CLIP_EDGE: f32 = 1.0e6;
 /// projection. Larger finite results fail closed to the full viewport.
 const MAX_EXACT_LAYER_EDGE: f64 = 8_388_608.0;
 
+/// Spatial culling mode controlling how `Kind::Layer` clips and `SpatialNode::fade_parent`
+/// ancestor chains are interpreted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SpatialCullMode {
+    /// `Kind::Layer` clips were flattened into content-local child clips (`upload::flat_layers`),
+    /// so plain-inline layer clips must not prune window-space bounds in `cull_runs`.
+    pub(crate) flatten_layers: bool,
+    /// Intersect up to 4 `fade_parent` ancestor clips (uber shaders calling `eval_spatial`).
+    /// `false` on `Uber::FlatCore`, where `rect_fast.wgsl` and `glyph_compact_unfaded.wgsl`
+    /// inspect only the immediate [`SpatialNode`].
+    pub(crate) clip_ancestors: bool,
+}
+
+impl SpatialCullMode {
+    /// Standard uber-shader mode (window-space inline layer clips, 4-hop ancestor clip chains).
+    pub(crate) const UBER: Self = Self {
+        flatten_layers: false,
+        clip_ancestors: true,
+    };
+}
+
 /// Cached single-entry lookup for [`resolve_spatial`] across contiguous spatial-id runs.
 pub(super) type SpatialCache = Option<(u16, ResolvedSpatial)>;
 
@@ -77,7 +98,7 @@ pub(super) fn rect_within_safe_local(r: [f32; 4]) -> bool {
 /// `IDENTITY`) and `eval_spatial` (cumulative `opacity` checked on `sn0` only; clip intersected
 /// across up to 4 `fade_parent` hops `(meta >> 8) & 0xFF` stopping at `0` with `±1 px` AA pad;
 /// fail closed on non-finite or exponent `>= 0x7100_0000` `offset`/`clip`).
-fn resolve_spatial(nodes: &[SpatialNode], raw_sid: u16) -> ResolvedSpatial {
+fn resolve_spatial(nodes: &[SpatialNode], raw_sid: u16, clip_ancestors: bool) -> ResolvedSpatial {
     if raw_sid == 0 || usize::from(raw_sid) >= MAX_SPATIAL_NODES {
         return ResolvedSpatial::Active {
             offset: [0.0, 0.0],
@@ -101,7 +122,10 @@ fn resolve_spatial(nodes: &[SpatialNode], raw_sid: u16) -> ResolvedSpatial {
     let offset = [f64::from(sn0.offset[0]), f64::from(sn0.offset[1])];
     let mut eff: Option<[f64; 4]> = None;
     let mut cur = sid;
-    for _ in 0..4 {
+    // `Uber::FlatCore` runs `rect_fast.wgsl` / `glyph_compact_unfaded.wgsl`, which read only the
+    // immediate node; uber shaders route `fade_parent != 0` to `eval_spatial` (up to 4 hops).
+    let max_hops = if clip_ancestors { 4 } else { 1 };
+    for _ in 0..max_hops {
         let sn = nodes.get(cur).copied().unwrap_or(SpatialNode::IDENTITY);
         if !rect_shader_finite(sn.clip) {
             return ResolvedSpatial::Unbounded;
@@ -141,6 +165,7 @@ fn resolve_spatial(nodes: &[SpatialNode], raw_sid: u16) -> ResolvedSpatial {
 fn resolve_spatial_cached(
     nodes: &[SpatialNode],
     raw_sid: u16,
+    clip_ancestors: bool,
     cache: &mut SpatialCache,
 ) -> ResolvedSpatial {
     if let Some((cached_sid, resolved)) = *cache
@@ -148,7 +173,7 @@ fn resolve_spatial_cached(
     {
         return resolved;
     }
-    let resolved = resolve_spatial(nodes, raw_sid);
+    let resolved = resolve_spatial(nodes, raw_sid, clip_ancestors);
     *cache = Some((raw_sid, resolved));
     resolved
 }
@@ -276,6 +301,7 @@ fn project_local_to_screen(
     local: LocalInstBounds,
     sid: u16,
     nodes: &[SpatialNode],
+    clip_ancestors: bool,
     cache: &mut SpatialCache,
 ) -> ScreenBounds {
     let rect = match local {
@@ -283,7 +309,7 @@ fn project_local_to_screen(
         LocalInstBounds::Unbounded => return ScreenBounds::Unbounded,
         LocalInstBounds::Rect(r) => r,
     };
-    let (offset, clip) = match resolve_spatial_cached(nodes, sid, cache) {
+    let (offset, clip) = match resolve_spatial_cached(nodes, sid, clip_ancestors, cache) {
         ResolvedSpatial::Empty => return ScreenBounds::Empty,
         ResolvedSpatial::Unbounded => return ScreenBounds::Unbounded,
         ResolvedSpatial::Active { offset, clip } => (offset, clip),
@@ -383,6 +409,7 @@ fn eval_non_layer_screen_bounds(
     inst: &Instance,
     inherited_sid: u16,
     nodes: &[SpatialNode],
+    clip_ancestors: bool,
     cache: &mut SpatialCache,
 ) -> ScreenBounds {
     let own_sid = inst.spatial_id();
@@ -394,12 +421,15 @@ fn eval_non_layer_screen_bounds(
         return ScreenBounds::Unbounded;
     }
     let local = local_inst_bounds(inst);
-    let own = project_local_to_screen(local, own_sid, nodes, cache);
+    let own = project_local_to_screen(local, own_sid, nodes, clip_ancestors, cache);
     // When layer flattening runs (`upload/flat_layers.rs`), untagged children (`own_sid == 0`)
     // inherit the enclosing `Kind::Layer`'s `spatial_id`; when FX hooks run, they stay at `0`.
     // Unioning both keeps culling sound in either mode.
     if own_sid == 0 && inherited_sid != 0 {
-        union_screen_bounds(own, project_local_to_screen(local, inherited_sid, nodes, cache))
+        union_screen_bounds(
+            own,
+            project_local_to_screen(local, inherited_sid, nodes, clip_ancestors, cache),
+        )
     } else {
         own
     }
@@ -413,9 +443,10 @@ pub(super) fn spatial_unit_bounds(
     w: i32,
     h: i32,
     nodes: &[SpatialNode],
+    clip_ancestors: bool,
     cache: &mut SpatialCache,
 ) -> [i32; 4] {
-    clamp_screen_to_i32(eval_non_layer_screen_bounds(inst, 0, nodes, cache), w, h)
+    clamp_screen_to_i32(eval_non_layer_screen_bounds(inst, 0, nodes, clip_ancestors, cache), w, h)
 }
 
 /// Returns `(viewport_clamped, unclamped_layer_edges)` for a non-layer child inside a collapsed
@@ -427,9 +458,10 @@ pub(super) fn spatial_layer_bounds_pair(
     w: i32,
     h: i32,
     nodes: &[SpatialNode],
+    clip_ancestors: bool,
     cache: &mut SpatialCache,
 ) -> ([i32; 4], Result<Option<[f32; 4]>, ()>) {
-    let sb = eval_non_layer_screen_bounds(inst, inherited_sid, nodes, cache);
+    let sb = eval_non_layer_screen_bounds(inst, inherited_sid, nodes, clip_ancestors, cache);
     (clamp_screen_to_i32(sb, w, h), screen_to_unclamped_layer_edges(sb))
 }
 
@@ -442,6 +474,7 @@ pub(super) fn spatial_layer_marker_bounds(
     w: i32,
     h: i32,
     nodes: &[SpatialNode],
+    clip_ancestors: bool,
     cache: &mut SpatialCache,
 ) -> ([i32; 4], Result<Option<[f32; 4]>, ()>) {
     if !rect_within_safe_local(inst.rect) || !rect_shader_finite(inst.clip) {
@@ -461,7 +494,7 @@ pub(super) fn spatial_layer_marker_bounds(
     } else {
         LocalInstBounds::Unbounded
     };
-    let sb = project_local_to_screen(local, spatial_id, nodes, cache);
+    let sb = project_local_to_screen(local, spatial_id, nodes, clip_ancestors, cache);
     (clamp_screen_to_i32(sb, w, h), screen_to_unclamped_layer_edges(sb))
 }
 

@@ -4,12 +4,17 @@
 
 use bytemuck::Zeroable;
 
-use super::super::CullScratch;
 use super::super::hash::hash_spatial_nodes;
+use super::super::{CullScratch, SpatialCullMode};
+use crate::draw::{RunKind, RunPipeline, SpanRunPolicy, emit_culled_wide_runs, emit_span_draws};
 use crate::{
     Instance, Kind, LAYER_DROP_SHADOW_PARAM, LayerSpec, MAX_SPATIAL_NODES, NO_CLIP, SpatialNode,
-    pack_kind_spatial,
+    pack_kind_spatial, variant,
 };
+
+const UBER: SpatialCullMode = SpatialCullMode::UBER;
+const FLAT_LAYERS: SpatialCullMode = SpatialCullMode { flatten_layers: true, clip_ancestors: true };
+const FLAT_CORE: SpatialCullMode = SpatialCullMode { flatten_layers: true, clip_ancestors: false };
 
 fn rect_inst(rect: [f32; 4], sid: u16) -> Instance {
     Instance {
@@ -216,7 +221,7 @@ fn translated_spatial_node_culls_offscreen_and_keeps_onscreen() {
     let mut scratch = CullScratch::default();
     let mut fallback = None;
     let (runs, layers) = scratch
-        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &nodes, false)
+        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &nodes, UBER)
         .expect("spatial cull");
     assert!(!layers);
     assert!(!runs_contain(&runs[0], 0), "shifted-offscreen rect must be culled");
@@ -228,7 +233,8 @@ fn translated_spatial_node_culls_offscreen_and_keeps_onscreen() {
 fn spatial_nodes_change_invalidates_cached_units_and_ignores_slot_zero() {
     let size = (400u32, 300u32);
     let damage = [[10, 10, 60, 60]];
-    let insts = [rect_inst([15.0, 15.0, 20.0, 20.0], 1)];
+    // Full 64-instance `UNIT_BLOCK` so verified-prefix hints genuinely skip block hashing on hit.
+    let insts = [rect_inst([15.0, 15.0, 20.0, 20.0], 1); 64];
     let n_on = [SpatialNode::IDENTITY, SpatialNode::IDENTITY];
     let n_off = [
         SpatialNode::IDENTITY,
@@ -238,10 +244,22 @@ fn spatial_nodes_change_invalidates_cached_units_and_ignores_slot_zero() {
         SpatialNode { offset: [999.0, 999.0], opacity: 0.0, ..SpatialNode::IDENTITY },
         SpatialNode::IDENTITY,
     ];
+    let n_fade = [
+        SpatialNode::IDENTITY,
+        SpatialNode { fade: [0x1000, 0, 0, 0], ..SpatialNode::IDENTITY },
+    ];
+    let n_trailing_id = [SpatialNode::IDENTITY, SpatialNode::IDENTITY, SpatialNode::IDENTITY];
     assert_eq!(hash_spatial_nodes(&[]), None);
     assert_eq!(hash_spatial_nodes(&[SpatialNode::IDENTITY]), None);
     assert_eq!(hash_spatial_nodes(&n_on), hash_spatial_nodes(&n_bogus_zero));
     assert_ne!(hash_spatial_nodes(&n_on), hash_spatial_nodes(&n_off));
+    assert_ne!(hash_spatial_nodes(&n_on), hash_spatial_nodes(&n_trailing_id));
+    for word in 0..4 {
+        let mut fade = [0u32; 4];
+        fade[word] = 1 << (word + 1);
+        let mutated = [SpatialNode::IDENTITY, SpatialNode { fade, ..SpatialNode::IDENTITY }];
+        assert_ne!(hash_spatial_nodes(&n_on), hash_spatial_nodes(&mutated), "fade[{word}] must hash");
+    }
 
     let mut scratch = CullScratch::default();
     let mut fallback = None;
@@ -249,32 +267,51 @@ fn spatial_nodes_change_invalidates_cached_units_and_ignores_slot_zero() {
 
     scratch.set_pending_verified_prefix(0, 1, id, 0);
     let (r0, _) = scratch
-        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &n_on, false)
+        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &n_on, UBER)
         .expect("seed");
     assert!(runs_contain(&r0[0], 0));
     assert_eq!(scratch.full_rebuilds, 1);
 
-    // Identical active slots with a modified slot 0 must hit cache (no full rebuild).
+    // Identical active slots with a modified slot 0 and matching stream_gen 1 -> 2 must hit cache.
+    scratch.set_pending_verified_prefix(1, 2, id, insts.len());
     let (r1, _) = scratch
-        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &n_bogus_zero, false)
+        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &n_bogus_zero, UBER)
         .expect("cache hit");
     assert!(runs_contain(&r1[0], 0));
     assert_eq!(scratch.full_rebuilds, 1);
+    assert_eq!(scratch.skipped_blocks, 1);
 
-    // Mutating slot 1 with a matching verified-prefix hint must still trigger a full rebuild.
-    scratch.set_pending_verified_prefix(1, 2, id, 1);
+    // Mutating slot 1 with a genuinely matching stream_gen 2 -> 3 hint must still full-rebuild.
+    scratch.set_pending_verified_prefix(2, 3, id, insts.len());
     let (r2, _) = scratch
-        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &n_off, false)
+        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &n_off, UBER)
         .expect("invalidated");
-    assert!(!runs_contain(&r2[0], 0));
+    assert!(r2[0].is_empty());
     assert_eq!(scratch.full_rebuilds, 2);
+    assert_eq!(scratch.skipped_blocks, 1);
+
+    // Fade-only change on slot 1 invalidates cached units (matching `SpatialNode`'s full 48 B ABI).
+    let _ = scratch
+        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &n_fade, UBER)
+        .expect("fade invalidation");
+    assert_eq!(scratch.full_rebuilds, 3);
+
+    // Appending a trailing identity slot changes active slice length and invalidates cached units.
+    let _ = scratch
+        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &n_on, UBER)
+        .expect("back to n_on");
+    assert_eq!(scratch.full_rebuilds, 4);
+    let _ = scratch
+        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &n_trailing_id, UBER)
+        .expect("trailing identity");
+    assert_eq!(scratch.full_rebuilds, 5);
 
     // Dropping back to non-spatial (`&[]`) also invalidates cached spatial bounds.
     let (r3, _) = scratch
-        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &[], false)
+        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &[], UBER)
         .expect("non-spatial");
     assert!(runs_contain(&r3[0], 0));
-    assert_eq!(scratch.full_rebuilds, 3);
+    assert_eq!(scratch.full_rebuilds, 6);
 }
 
 #[test]
@@ -298,7 +335,7 @@ fn spatial_opacity_zero_and_nan_cull_while_ancestor_opacity_does_not() {
     let mut scratch = CullScratch::default();
     let mut fallback = None;
     let (runs, _) = scratch
-        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &nodes, false)
+        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &nodes, UBER)
         .expect("opacity");
     assert!(!runs_contain(&runs[0], 0));
     assert!(!runs_contain(&runs[0], 1));
@@ -337,7 +374,7 @@ fn spatial_fade_parent_walks_four_hops_and_terminates_on_cycles() {
             size,
             &[[60, 60, 90, 90], [150, 150, 180, 180]],
             &nodes,
-            false,
+            UBER,
         )
         .expect("fade parent");
     // 4-hop intersection is [50..100]; 5th hop [350..380] is ignored.
@@ -367,7 +404,7 @@ fn sid_out_of_range_and_out_of_slice_fall_back_to_identity() {
     let mut scratch = CullScratch::default();
     let mut fallback = None;
     let (runs, _) = scratch
-        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &nodes, false)
+        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &nodes, UBER)
         .expect("sid identity");
     assert_eq!(runs[0], vec![0..3]);
 }
@@ -422,7 +459,7 @@ fn large_coords_rect_fast_collapse_and_non_finite_fail_closed() {
         ("bad_clip_exp", bad_clip_exp, true),
     ] {
         let (runs, _) = scratch
-            .cull_instances_spatial(&mut fallback, &[inst], size, &damage, &nodes, false)
+            .cull_instances_spatial(&mut fallback, &[inst], size, &damage, &nodes, UBER)
             .expect(label);
         assert_eq!(runs_contain(&runs[0], 0), expect_kept, "case {label}");
     }
@@ -440,7 +477,7 @@ fn open_clip_edges_preserve_rect_fast_unshifted_semantics() {
     let mut scratch = CullScratch::default();
     let mut fallback = None;
     let (runs, _) = scratch
-        .cull_instances_spatial(&mut fallback, &[far], size, &[[0, 0, 50, 50]], &nodes, false)
+        .cull_instances_spatial(&mut fallback, &[far], size, &[[0, 0, 50, 50]], &nodes, UBER)
         .expect("open clip");
     assert!(runs_contain(&runs[0], 0));
 }
@@ -465,12 +502,12 @@ fn spatial_layers_preserve_blur_shadow_inheritance_and_flattening() {
         Instance::end_layer(),
     ];
     let (r_blur_hit, layers_hit) = scratch
-        .cull_instances_spatial(&mut fallback, &blurred, size, &[[0, 0, 12, 80]], &nodes, false)
+        .cull_instances_spatial(&mut fallback, &blurred, size, &[[0, 0, 12, 80]], &nodes, UBER)
         .expect("blur hit");
     assert!(layers_hit);
     assert_eq!(r_blur_hit[0], vec![0..3]);
     let (r_blur_miss, _) = scratch
-        .cull_instances_spatial(&mut fallback, &blurred, size, &[[300, 200, 350, 250]], &nodes, false)
+        .cull_instances_spatial(&mut fallback, &blurred, size, &[[300, 200, 350, 250]], &nodes, UBER)
         .expect("blur miss");
     assert!(r_blur_miss[0].is_empty());
 
@@ -479,7 +516,7 @@ fn spatial_layers_preserve_blur_shadow_inheritance_and_flattening() {
     ds.params[3] = LAYER_DROP_SHADOW_PARAM;
     let drop_shadow = [ds, rect_inst([10.0, 10.0, 10.0, 10.0], 0), Instance::end_layer()];
     let (r_ds, _) = scratch
-        .cull_instances_spatial(&mut fallback, &drop_shadow, size, &[[350, 250, 390, 290]], &nodes, false)
+        .cull_instances_spatial(&mut fallback, &drop_shadow, size, &[[350, 250, 390, 290]], &nodes, UBER)
         .expect("drop shadow");
     assert_eq!(r_ds[0], vec![0..3]);
 
@@ -490,7 +527,7 @@ fn spatial_layers_preserve_blur_shadow_inheritance_and_flattening() {
         Instance::end_layer(),
     ];
     let (r_tag, _) = scratch
-        .cull_instances_spatial(&mut fallback, &tagged_layer, size, &[[205, 15, 235, 45]], &nodes, false)
+        .cull_instances_spatial(&mut fallback, &tagged_layer, size, &[[205, 15, 235, 45]], &nodes, UBER)
         .expect("tagged layer");
     assert_eq!(r_tag[0], vec![0..3]);
 
@@ -501,11 +538,11 @@ fn spatial_layers_preserve_blur_shadow_inheritance_and_flattening() {
         Instance::end_layer(),
     ];
     let (r_fx, _) = scratch
-        .cull_instances_spatial(&mut fallback, &inline, size, &[[205, 15, 235, 45]], &nodes, false)
+        .cull_instances_spatial(&mut fallback, &inline, size, &[[205, 15, 235, 45]], &nodes, UBER)
         .expect("inline fx");
     assert!(r_fx[0].is_empty(), "FX inline scissor clips in window space");
     let (r_flat, _) = scratch
-        .cull_instances_spatial(&mut fallback, &inline, size, &[[205, 15, 235, 45]], &nodes, true)
+        .cull_instances_spatial(&mut fallback, &inline, size, &[[205, 15, 235, 45]], &nodes, FLAT_LAYERS)
         .expect("inline flat");
     assert_eq!(r_flat[0], vec![1..2], "flattened layer clip is local-space so shifted child stays");
 
@@ -515,11 +552,11 @@ fn spatial_layers_preserve_blur_shadow_inheritance_and_flattening() {
         rect_inst([10.0, 10.0, 10.0, 10.0], 2),
     ];
     assert!(scratch
-        .cull_instances_spatial(&mut fallback, &unclosed, size, &[[0, 0, 50, 50]], &nodes, false)
+        .cull_instances_spatial(&mut fallback, &unclosed, size, &[[0, 0, 50, 50]], &nodes, UBER)
         .is_none());
     let stray_end = [rect_inst([10.0, 10.0, 10.0, 10.0], 2), Instance::end_layer()];
     assert!(scratch
-        .cull_instances_spatial(&mut fallback, &stray_end, size, &[[0, 0, 50, 50]], &nodes, false)
+        .cull_instances_spatial(&mut fallback, &stray_end, size, &[[0, 0, 50, 50]], &nodes, UBER)
         .is_none());
 }
 
@@ -539,7 +576,7 @@ fn effect_and_backdrop_blur_cull_untagged_and_fail_closed_when_tagged() {
     let mut scratch = CullScratch::default();
     let mut fallback = None;
     let (runs, _) = scratch
-        .cull_instances_spatial(&mut fallback, &insts, size, &[[300, 200, 350, 250]], &nodes, false)
+        .cull_instances_spatial(&mut fallback, &insts, size, &[[300, 200, 350, 250]], &nodes, UBER)
         .expect("effects");
     assert!(!runs_contain(&runs[0], 0));
     assert!(!runs_contain(&runs[0], 1));
@@ -602,7 +639,7 @@ fn randomized_spatial_cull_never_drops_oracle_visible_instance() {
             let mut inst = match next_rng(&mut rng) % 4 {
                 0 => rect_inst(r, sid),
                 1 => glyph_inst(r, 0.0, sid),
-                2 => glyph_inst([r[0], r[1], r[2].abs(), r[3].abs()], rand_f(&mut rng, -3.14, 3.14), sid),
+                2 => glyph_inst([r[0], r[1], r[2].abs(), r[3].abs()], rand_f(&mut rng, -std::f32::consts::PI, std::f32::consts::PI), sid),
                 _ => shadow_inst(r, rand_f(&mut rng, 0.0, 12.0), sid),
             };
             if (next_rng(&mut rng) & 3) == 0 {
@@ -616,7 +653,7 @@ fn randomized_spatial_cull_never_drops_oracle_visible_instance() {
         let ry = (next_rng(&mut rng) as i32).rem_euclid(180);
         let damage = [rx, ry, rx + 60, ry + 60];
         let (runs, _) = scratch
-            .cull_instances_spatial(&mut fallback, &insts, size, &[damage], &nodes, false)
+            .cull_instances_spatial(&mut fallback, &insts, size, &[damage], &nodes, UBER)
             .expect("oracle trial");
         for (i, inst) in insts.iter().enumerate() {
             if oracle_may_hit_rect(inst, &nodes, size, damage) {
@@ -648,7 +685,7 @@ fn incremental_patch_and_prefix_retain_spatial_bounds_without_full_rebuild() {
     let id = (insts.as_ptr().addr(), insts.len());
     scratch.set_pending_verified_prefix(0, 10, id, 0);
     let (r0, _) = scratch
-        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &nodes, false)
+        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &nodes, UBER)
         .expect("seed");
     assert_eq!(r0[0], vec![70..71]);
     assert_eq!(scratch.full_rebuilds, 1);
@@ -658,7 +695,7 @@ fn incremental_patch_and_prefix_retain_spatial_bounds_without_full_rebuild() {
     insts[71] = rect_inst([15.0, 20.0, 20.0, 20.0], 1);
     scratch.set_pending_verified_prefix(10, 11, id, 64);
     let (r1, _) = scratch
-        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &nodes, false)
+        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &nodes, UBER)
         .expect("patch");
     assert_eq!(r1[0], vec![71..72]);
     assert_eq!(scratch.full_rebuilds, 1);
@@ -670,7 +707,7 @@ fn incremental_patch_and_prefix_retain_spatial_bounds_without_full_rebuild() {
     let id2 = (insts.as_ptr().addr(), insts.len());
     scratch.set_pending_verified_prefix(11, 12, id2, 64);
     let (r2, _) = scratch
-        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &nodes, false)
+        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &nodes, UBER)
         .expect("grow");
     assert!(runs_contain(&r2[0], 71));
     assert!(runs_contain(&r2[0], 150));
@@ -680,8 +717,120 @@ fn incremental_patch_and_prefix_retain_spatial_bounds_without_full_rebuild() {
     let mut fresh = CullScratch::default();
     let mut fresh_fb = None;
     let (rf, _) = fresh
-        .cull_instances_spatial(&mut fresh_fb, &insts, size, &damage, &nodes, false)
+        .cull_instances_spatial(&mut fresh_fb, &insts, size, &damage, &nodes, UBER)
         .expect("fresh");
     assert_eq!(r2[0], rf[0]);
     assert_eq!(scratch.units, fresh.units);
+}
+
+
+#[test]
+fn flat_core_ignores_disjoint_fade_parent_ancestor_clips_and_invalidates_on_toggle() {
+    let size = (400u32, 400u32);
+    let damage = [[15, 15, 55, 55]];
+    let nodes = [
+        SpatialNode::IDENTITY,
+        // Immediate node clip covers [0..100], while its `fade_parent` (slot 2) is disjoint.
+        SpatialNode { meta: 2 << 8, clip: [0.0, 0.0, 100.0, 100.0], ..SpatialNode::IDENTITY },
+        SpatialNode { meta: 0, clip: [250.0, 250.0, 320.0, 320.0], ..SpatialNode::IDENTITY },
+    ];
+    let insts = [rect_inst([20.0, 20.0, 20.0, 20.0], 1)];
+    let mut scratch = CullScratch::default();
+    let mut fallback = None;
+
+    // Uber shaders walk `fade_parent` via `eval_spatial`, so the disjoint parent culls the child.
+    let (r_uber, _) = scratch
+        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &nodes, UBER)
+        .expect("uber");
+    assert!(r_uber[0].is_empty());
+    assert_eq!(scratch.full_rebuilds, 1);
+
+    // `Uber::FlatCore` runs `rect_fast.wgsl`, reading only the immediate node; child must stay.
+    let (r_flat, _) = scratch
+        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &nodes, FLAT_CORE)
+        .expect("flat core");
+    assert_eq!(r_flat[0], vec![0..1]);
+    assert_eq!(scratch.full_rebuilds, 2, "toggling clip_ancestors must invalidate cache");
+
+    // Repeated `FLAT_CORE` call hits cache without rebuilding.
+    let (r_flat2, _) = scratch
+        .cull_instances_spatial(&mut fallback, &insts, size, &damage, &nodes, FLAT_CORE)
+        .expect("flat core hit");
+    assert_eq!(r_flat2[0], vec![0..1]);
+    assert_eq!(scratch.full_rebuilds, 2);
+}
+
+#[test]
+fn culled_wide_runs_preserve_full_span_pipeline_and_lcd_classification() {
+    // 64 offscreen fast rects + 1 visible fast rect at idx 64 (`x = 1.5e6`, `offset = -1.5e6`,
+    // open `±1e6` clip edges) + 1 visible gradient at idx 65.
+    let size = (200u32, 200u32);
+    let nodes = [
+        SpatialNode::IDENTITY,
+        SpatialNode { offset: [-1.5e6, 0.0], ..SpatialNode::IDENTITY },
+    ];
+    let mut insts = vec![rect_inst([0.0, -500.0, 20.0, 10.0], 0); 64];
+    let mut vis_rect = rect_inst([1.5e6, 20.0, 40.0, 20.0], 1);
+    vis_rect.clip = [-1.0e6, 0.0, 1.0e6, 100.0];
+    insts.push(vis_rect);
+    let mut grad = rect_inst([10.0, 20.0, 20.0, 20.0], 0);
+    grad.params[1] = Kind::Gradient.as_f32();
+    insts.push(grad);
+
+    let mut scratch = CullScratch::default();
+    let mut fallback = None;
+    let (runs, _) = scratch
+        .cull_instances_spatial(&mut fallback, &insts, size, &[[0, 0, 60, 60]], &nodes, UBER)
+        .expect("cull 0..66");
+    assert_eq!(runs[0], vec![64..66]);
+
+    let mut kinds = vec![RunKind::RectFast; 65];
+    kinds.push(RunKind::Other);
+    let mut ready = [false; variant::PINNED_SLOTS];
+    ready[variant::PINNED_SLOT_RECT_FAST] = true;
+
+    let collect_raw = |span: std::ops::Range<u32>| {
+        let mut out = Vec::new();
+        emit_span_draws(&kinds, span, Some(ready), false, false, SpanRunPolicy::Standard, |r, s| {
+            out.push((r, s));
+        });
+        out
+    };
+    assert_eq!(collect_raw(0..66), vec![(0..65, RunPipeline::PinnedRectFast), (65..66, RunPipeline::General)]);
+    assert_eq!(collect_raw(64..66), vec![(64..66, RunPipeline::General)]);
+
+    let mut culled = Vec::new();
+    emit_culled_wide_runs(
+        &kinds,
+        0..66,
+        Some(ready),
+        false,
+        false,
+        SpanRunPolicy::Standard,
+        Some(&runs[0]),
+        |sub_run, full_run, slot| culled.push((sub_run, full_run, slot)),
+    );
+    assert_eq!(
+        culled,
+        vec![
+            (64..65, 0..65, RunPipeline::PinnedRectFast),
+            (65..66, 65..66, RunPipeline::General),
+        ]
+    );
+
+    // LCD pass: preserve `full_run = 0..65` so `resolve_lcd` still sees the offscreen `Rect` at 64.
+    let mut lcd_kinds = vec![RunKind::LcdGlyph; 64];
+    lcd_kinds.push(RunKind::Rect);
+    let mut lcd_out = Vec::new();
+    emit_culled_wide_runs(
+        &lcd_kinds,
+        0..65,
+        None,
+        true,
+        false,
+        SpanRunPolicy::Standard,
+        Some(&[0..32, 32..64]),
+        |sub_run, full_run, slot| lcd_out.push((sub_run, full_run, slot)),
+    );
+    assert_eq!(lcd_out, vec![(0..64, 0..65, RunPipeline::Lcd)]);
 }

@@ -347,9 +347,12 @@ impl Renderer {
                 }
                 armed_count = rect_count;
                 let spatial_nodes = self.uploads.active_spatial_nodes();
-                let flatten_layers = spatial_active
-                    && (matches!(self.uber, crate::variant::Uber::FlatCore)
-                        || !crate::layers_core::fx_hooks::has_fx_renderer_hooks());
+                let is_flat_core = matches!(self.uber, crate::variant::Uber::FlatCore);
+                let spatial_mode = cull::SpatialCullMode {
+                    flatten_layers: spatial_active
+                        && (is_flat_core || !crate::layers_core::fx_hooks::has_fx_renderer_hooks()),
+                    clip_ancestors: !is_flat_core,
+                };
                 let mut guard = lock(&self.damage);
                 let d = &mut *guard;
                 d.scratch.cull_instances_spatial(
@@ -358,7 +361,7 @@ impl Renderer {
                     size,
                     &i32_rects[..rect_count],
                     spatial_nodes,
-                    flatten_layers,
+                    spatial_mode,
                 )
             })
             .flatten();
