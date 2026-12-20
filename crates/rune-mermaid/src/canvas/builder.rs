@@ -5,7 +5,7 @@ use rune::{Align, Color, LineCap, Shape, TextStyle};
 
 use super::code;
 use super::geometry::{dist, lerp};
-use super::hover::{Hover, Trace};
+use super::hover::{Hover, Regions, Trace};
 use super::ink;
 use super::model::{Label, Op, Scene, room, sanitize_font};
 use super::parts::{Mark, Names, pieces};
@@ -165,7 +165,7 @@ pub(crate) struct Canvas {
     pub(crate) op_paths: Vec<(usize, [f32; 2], rune::shape::DiagramPathSpec)>,
     pub(crate) labels: Vec<Label>,
     /// Per node: its outline, where hovering it lights up its traces (empty when not drawn).
-    pub(crate) regions: Vec<Vec<[f32; 2]>>,
+    pub(crate) regions: Regions,
     /// Per edge: its ends and its drawing in the hover colour.
     pub(crate) traces: Vec<Trace>,
     pub(crate) hover: Option<(Hover, Color)>,
