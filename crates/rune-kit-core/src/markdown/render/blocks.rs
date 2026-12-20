@@ -46,7 +46,7 @@ impl Renderer<'_> {
         dirs: &bidi::Dirs,
         copy_src: Option<Rc<CopySourceOwner>>,
     ) -> El {
-        if top_level && self.windowed && blocks.len() > WINDOW_BLOCKS_MIN {
+        if top_level && ((self.windowed && blocks.len() > WINDOW_BLOCKS_MIN) || self.on_visible_blocks.is_some()) {
             return self.windowed_top_level_blocks(blocks, pre, chunks, maps, starts, keys, copy_src);
         }
         if top_level

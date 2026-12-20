@@ -2,6 +2,13 @@
 
 use super::*;
 
+#[derive(Clone)]
+pub(super) struct VisibleBlocksWire {
+    pub(super) handler: rune::VisibleRowsHandler,
+    pub(super) type_id: std::any::TypeId,
+    pub(super) captures: bool,
+}
+
 macro_rules! markdown_setters {
     () => {};
     ($(#[$m:meta])* [set] $f:ident($p:ident: $T:ty) => $field:ident; $($rest:tt)*) => {
@@ -44,6 +51,8 @@ impl Markdown {
             streaming_motion: true,
             stable_block_paths: false,
             windowed: false,
+            on_visible_blocks: None,
+            on_visible_blocks_key: None,
             on_link: None,
             on_link_secondary: None,
             on_link_hover: None,
@@ -172,6 +181,55 @@ impl Markdown {
             let f = f.clone();
             e.on_press(move |s: &mut S, tx: &mut Tx| f(s, &key, item, checked, tx))
         }));
+        self
+    }
+
+    /// Called with the index range `start..end` of top-level blocks currently overlapping the
+    /// enclosing vertical scroll viewport: on initial layout, and whenever that range or the
+    /// blocks change.
+    ///
+    /// Works for both windowed ([`Self::windowed`]`(true)`) and eager documents: when eager (or at
+    /// `<= 32` blocks), every block stays mounted while the reported range reflects only the
+    /// blocks intersecting the scroll viewport. Delivery timing and return-value semantics match
+    /// [`El::on_visible_rows`](rune::El::on_visible_rows): return `true` when `f` changed state
+    /// the view reads (so the view runs again in that frame), or `false` when it only updated
+    /// bookkeeping (so scrolling skips extra view builds). Unused documents pay no overhead.
+    ///
+    /// Non-capturing handlers stay memoised automatically; pass [`Self::on_visible_blocks_key`]
+    /// when a capturing handler should stay memoised across unchanged renders. When
+    /// [`Self::trailing_on_last_line`] attaches to the final paragraph, that trailing paragraph is
+    /// rendered after the tracked block sequence.
+    ///
+    /// ```
+    /// # use std::ops::Range;
+    /// # use rune_kit_core::{Kit, Markdown};
+    /// # #[derive(Default)] struct App { visible: Range<usize> }
+    /// # let kit = Kit::neutral(true);
+    /// let _view = Markdown::new("# Title\n\nParagraph")
+    ///     .on_visible_blocks(|s: &mut App, range| {
+    ///         s.visible = range;
+    ///         false
+    ///     })
+    ///     .build(&kit);
+    /// ```
+    pub fn on_visible_blocks<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, Range<usize>) -> bool + 'static,
+    ) -> Self {
+        let (type_id, captures) = links::fn_meta(&f);
+        self.on_visible_blocks = Some(VisibleBlocksWire {
+            handler: rune::VisibleRowsHandler::new(f),
+            type_id,
+            captures,
+        });
+        self
+    }
+
+    /// Cache key for [`Self::on_visible_blocks`]: pass everything a capturing handler depends on
+    /// so unchanged documents stay memoised and rebuild only when the key changes. Non-capturing
+    /// handlers stay memoised automatically without a key.
+    pub fn on_visible_blocks_key(mut self, key: impl Hash) -> Self {
+        self.on_visible_blocks_key = Some(crate::syntax::hash_of(key));
         self
     }
 
@@ -401,6 +459,8 @@ impl Markdown {
             streaming_motion,
             stable_block_paths,
             windowed,
+            on_visible_blocks: _,
+            on_visible_blocks_key: _,
             on_link,
             on_link_secondary,
             on_link_hover,
@@ -461,6 +521,8 @@ impl Markdown {
             streaming_motion: *streaming_motion,
             stable_block_paths: *stable_block_paths,
             windowed: *windowed,
+            on_visible_blocks: None,
+            on_visible_blocks_key: None,
             on_link: on_link.clone(),
             on_link_secondary: on_link_secondary.clone(),
             on_link_hover: on_link_hover.clone(),

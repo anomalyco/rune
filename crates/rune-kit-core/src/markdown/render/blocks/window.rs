@@ -778,6 +778,9 @@ impl Renderer<'_> {
         if self.selectable {
             vblocks = vblocks.virtual_document_copy(copy_rev, move |range| copy_snap.copy_range(range));
         }
+        if let Some(vis) = &self.on_visible_blocks {
+            vblocks = vblocks.virtual_keep_mounted_up_to(if self.windowed { WINDOW_BLOCKS_MIN } else { usize::MAX }).on_visible_rows_handler(vis.handler.clone());
+        }
 
         // Plain non-growth wrapper prevents `RemountBlocker::DirectInGrowth` even when an
         // enclosing growth container wraps the Markdown document.
