@@ -441,10 +441,17 @@ impl SideLinesCsr {
     }
 
     pub(super) fn hunk(&self, file: usize, hunk: usize, side: usize) -> &[u32] {
-        let h_start = self.file_hunk_offs[file] as usize;
-        let h_end = self.file_hunk_offs[file + 1] as usize;
-        let r = &self.hunk_ranges[h_start..h_end][hunk][side];
-        &self.line_indices[r.start as usize..r.end as usize]
+        let Some(&h_start) = self.file_hunk_offs.get(file) else { return &[] };
+        let Some(&h_end) = self.file_hunk_offs.get(file + 1) else { return &[] };
+        let Some(r) = self
+            .hunk_ranges
+            .get(h_start as usize..h_end as usize)
+            .and_then(|hs| hs.get(hunk))
+            .and_then(|p| p.get(side))
+        else {
+            return &[];
+        };
+        self.line_indices.get(r.start as usize..r.end as usize).unwrap_or_default()
     }
 
     pub(super) fn replace_file(&mut self, file: usize, diff: &FileDiff) {
@@ -489,6 +496,7 @@ impl SideLinesCsr {
         let live = self.line_indices.len() - self.dead;
         let total = live + extra;
         if live == 0 {
+            self.hunk_ranges.fill([0..0, 0..0]);
             let cap = self.line_indices.capacity();
             if total == 0 {
                 self.line_indices = Vec::new();
@@ -506,6 +514,10 @@ impl SideLinesCsr {
                 continue;
             }
             for r in pair {
+                if r.is_empty() {
+                    *r = 0..0;
+                    continue;
+                }
                 let start = next.len() as u32;
                 next.extend_from_slice(&self.line_indices[r.start as usize..r.end as usize]);
                 *r = start..next.len() as u32;
@@ -661,3 +673,56 @@ mod prepared_arc_tests;
 mod prepared_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod csr_tests {
+    use super::*;
+
+    #[test]
+    fn compact_rebases_empty_hunks_and_hunk_guards_oob() {
+        let empty: &[u32] = &[];
+        let patch = concat!(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,2 +1,2 @@\n one\n two\n",
+            "diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -0,0 +0,0 @@\n",
+        );
+        let files = crate::diff::parse(patch);
+        let empty_a = FileDiff::from_texts("a.rs", "", "");
+        let two_a = &crate::diff::parse("diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,1 +1,1 @@\n one\n")[0];
+
+        let mut csr = SideLinesCsr::from_files(&files);
+        assert_eq!(csr.line_indices.len(), 4);
+        assert_eq!(csr.hunk_ranges[1], [4..4, 4..4]);
+
+        csr.replace_file(0, &empty_a);
+        assert!(csr.line_indices.is_empty());
+        assert_eq!(csr.hunk_ranges, [[0..0, 0..0]]);
+        assert_eq!(csr.hunk(1, 0, 0), empty);
+        assert_eq!(csr.hunk(1, 0, 1), empty);
+
+        let mut csr2 = SideLinesCsr::from_files(&files);
+        csr2.replace_file(0, two_a);
+        assert_eq!(csr2.line_indices.len(), 2);
+        assert_eq!(csr2.hunk_ranges[1], [0..0, 0..0]);
+        assert_eq!(csr2.hunk(1, 0, 0), empty);
+        assert_eq!(csr2.hunk(1, 0, 1), empty);
+
+        let three = crate::diff::parse(concat!(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,2 +1,2 @@\n one\n two\n",
+            "diff --git a/c.rs b/c.rs\n--- a/c.rs\n+++ b/c.rs\n@@ -1,1 +1,1 @@\n keep\n",
+            "diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -0,0 +0,0 @@\n",
+        ));
+        let mut csr3 = SideLinesCsr::from_files(&three);
+        assert_eq!(csr3.hunk_ranges[2], [6..6, 6..6]);
+        csr3.replace_file(0, &empty_a);
+        assert_eq!(csr3.line_indices.len(), 2);
+        assert_eq!(csr3.hunk_ranges[1], [0..0, 0..0]);
+        assert_eq!(csr3.hunk(1, 0, 0), &[0u32][..]);
+        assert_eq!(csr3.hunk(2, 0, 0), empty);
+
+        assert_eq!(csr2.hunk(99, 0, 0), empty);
+        assert_eq!(csr2.hunk(0, 99, 0), empty);
+        assert_eq!(csr2.hunk(0, 0, 2), empty);
+        assert_eq!(csr2.hunk(usize::MAX, 0, 0), empty);
+        assert_eq!(SideLinesCsr::default().hunk(0, 0, 0), empty);
+    }
+}
