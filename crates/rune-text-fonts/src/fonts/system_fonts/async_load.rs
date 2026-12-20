@@ -277,6 +277,8 @@ pub struct AsyncFallbacks {
     slots: [SlotLoadState; FallbackSlot::COUNT],
     /// Bit `i` is set while an async `FallbackJob::Script` for `SCRIPT_FONTS[i]` is in flight.
     scripts_pending: u64,
+    pending_jobs: usize,
+    unresolved_pending: bool,
     #[cfg(not(windows))]
     #[cfg_attr(target_vendor = "apple", allow(dead_code))]
     pub emoji_wanted_with_symbols: bool,
@@ -307,9 +309,19 @@ impl AsyncFallbacks {
         self.inbox.as_ref().is_some_and(|inbox| inbox.is_ready())
     }
 
-    pub fn drain_ready(&self) -> Vec<FallbackResult> {
-        self.inbox.as_ref().map_or_else(Vec::new, |inbox| inbox.drain())
+    pub fn drain_ready(&mut self) -> Vec<FallbackResult> {
+        let results = self.inbox.as_ref().map_or_else(Vec::new, |inbox| inbox.drain());
+        if !results.is_empty() {
+            self.pending_jobs = self.pending_jobs.saturating_sub(results.len());
+            if self.pending_jobs == 0 { self.unresolved_pending = false; }
+        }
+        results
     }
+
+    #[inline] pub fn pending_jobs(&self) -> usize { self.pending_jobs }
+    #[inline] pub fn has_unresolved_pending(&self) -> bool { self.unresolved_pending }
+    #[inline] pub fn mark_unresolved_pending(&mut self) { if self.pending_jobs > 0 { self.unresolved_pending = true; } }
+    #[inline] pub fn clear_unresolved_pending(&mut self) { self.unresolved_pending = false; }
 
     /// Whether `slot`'s fonts are being loaded right now.
     #[inline]
@@ -409,11 +421,16 @@ impl AsyncFallbacks {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn enqueue(&mut self, job: FallbackJob) -> bool {
         #[cfg(any(test, feature = "test-hooks"))]
-        { if self.fail_enqueue { return false; } if self.defer_jobs_for_test { return true; } }
+        if self.fail_enqueue { return false; } else if self.defer_jobs_for_test {
+            self.pending_jobs = self.pending_jobs.saturating_add(1);
+            return true;
+        }
         if !system_fonts_enabled() { return false; }
         let Some(waker) = self.waker.clone() else { return false; };
         let inbox = Arc::downgrade(self.inbox.get_or_insert_with(|| Arc::new(Inbox::new())));
-        dispatch_job(WorkItem { job, inbox, waker })
+        let queued = dispatch_job(WorkItem { job, inbox, waker });
+        if queued { self.pending_jobs = self.pending_jobs.saturating_add(1); }
+        queued
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -531,42 +548,23 @@ fn run_job(job: FallbackJob) -> FallbackResult {
         FallbackJob::Math => FallbackResult::Math {
             entries: blobs::preload_paths(platform::family_files(fallback::MATH_FAMILIES)),
         },
-        FallbackJob::Script {
-            index,
-            sample,
-            locale,
-            also_mono_scripts,
-        } => {
-            let files = super::dispatch::script_fallback_paths(index, sample, locale.as_deref());
-            let entries = blobs::preload_paths(files);
+        FallbackJob::Script { index, sample, locale, also_mono_scripts } => {
+            let entries = blobs::preload_paths(super::dispatch::script_fallback_paths(index, sample, locale.as_deref()));
             let mono_entries = also_mono_scripts.then(|| {
-                blobs::preload_paths(platform::family_files(fallback::MONO_SCRIPT_FAMILIES))
-                    .into_boxed_slice()
+                blobs::preload_paths(platform::family_files(fallback::MONO_SCRIPT_FAMILIES)).into_boxed_slice()
             });
-            FallbackResult::Script {
-                index,
-                entries,
-                mono_entries,
-            }
+            FallbackResult::Script { index, entries, mono_entries }
         }
         FallbackJob::Cjk(job) => {
-            let CjkJob {
-                chars,
-                locale,
-                #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
-                msyh_weights,
-                #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
-                windows_fonts_dir,
-            } = *job;
+            #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+            let CjkJob { chars, locale, msyh_weights, windows_fonts_dir } = *job;
+            #[cfg(not(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))))]
+            let CjkJob { chars, locale } = *job;
             #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
             {
-                let (entries, msyh_entries, msyh_weights) =
-                    super::windows_fast_path::run_windows_cjk_job(
-                        windows_fonts_dir.as_deref(),
-                        chars,
-                        locale.as_deref(),
-                        msyh_weights,
-                    );
+                let (entries, msyh_entries, msyh_weights) = super::windows_fast_path::run_windows_cjk_job(
+                    windows_fonts_dir.as_deref(), chars, locale.as_deref(), msyh_weights,
+                );
                 FallbackResult::Cjk(Box::new(CjkResult { entries, msyh_entries, msyh_weights }))
             }
             #[cfg(not(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))))]
@@ -578,37 +576,18 @@ fn run_job(job: FallbackJob) -> FallbackResult {
             }
         }
         FallbackJob::MissingChars(job) => {
-            let MissingCharsJob {
-                chars,
-                locale,
-                #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
-                windows_text_symbols,
-                #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
-                windows_segoe_styles,
-                #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
-                windows_fonts_dir,
-            } = *job;
+            #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+            let MissingCharsJob { chars, locale, windows_text_symbols, windows_segoe_styles, windows_fonts_dir } = *job;
+            #[cfg(not(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))))]
+            let MissingCharsJob { chars, locale } = *job;
             #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
             {
-                let (
-                    entries,
-                    windows_text_entries,
-                    windows_text_symbols_checked,
-                    windows_segoe_entries,
-                    windows_segoe_styles,
-                ) = super::windows_fast_path::run_windows_missing_chars_job(
-                    windows_fonts_dir.as_deref(),
-                    chars,
-                    locale.as_deref(),
-                    windows_text_symbols,
-                    windows_segoe_styles,
-                );
+                let (entries, windows_text_entries, windows_text_symbols_checked, windows_segoe_entries, windows_segoe_styles) =
+                    super::windows_fast_path::run_windows_missing_chars_job(
+                        windows_fonts_dir.as_deref(), chars, locale.as_deref(), windows_text_symbols, windows_segoe_styles,
+                    );
                 FallbackResult::MissingChars(Box::new(MissingCharsResult {
-                    entries,
-                    windows_text_entries,
-                    windows_text_symbols_checked,
-                    windows_segoe_entries,
-                    windows_segoe_styles,
+                    entries, windows_text_entries, windows_text_symbols_checked, windows_segoe_entries, windows_segoe_styles,
                 }))
             }
             #[cfg(not(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))))]
@@ -684,7 +663,16 @@ impl FontState {
             return false;
         }
         let mut changed = false;
-        for result in results { changed |= self.apply_async_fallback(slot, result); }
+        let mut loaded_fallback = false;
+        for result in results {
+            let is_fallback = !matches!(result, FallbackResult::InstalledFamily { .. } | FallbackResult::SystemMono { .. });
+            let snap = is_fallback.then(|| self.fallback_loaded_snapshot());
+            changed |= self.apply_async_fallback(slot, result);
+            if snap.is_some_and(|before| self.fallback_loaded_snapshot() != before) {
+                loaded_fallback = true;
+            }
+        }
+        if loaded_fallback { rune_core::marks::mark("text.fallback.loaded"); }
         if changed {
             if let Some(shared) = self.shared_fonts.as_ref() { shared.bump_mutation_epoch(); }
             self.invalidate_for_system_fallback();

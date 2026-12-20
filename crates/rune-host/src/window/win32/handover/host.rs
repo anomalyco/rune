@@ -632,7 +632,7 @@ impl Host {
     /// doesn't finish that frame fails; a failed try is made again.
     #[doc(hidden)] pub fn watch_handover(&mut self, now: Instant) {
         if self.poll_gpu_loss() { return; }
-        let input_pending = self.app.rt().has_pending_input();
+        let input_pending = self.app.rt().has_pending_input() || self.app.rt().text.async_fallbacks_ready();
         let Some(w) = self.win.as_mut() else { return };
         match &mut w.native.mode {
             SurfaceMode::Cpu { job: GpuJob::Building { thread, since, raised, ready, .. }, .. } => {

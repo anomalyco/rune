@@ -423,6 +423,10 @@ pub fn step_segoe(state: &mut SegoeState, event: SegoeEvent) -> SegoeEffect {
 pub struct WindowsFastPathState {
     pub msyh: MsyhState,
     pub segoe: SegoeState,
+    /// Bitmask of `DirectFontSpec` entries already probed in `%WINDIR%\Fonts` on this text
+    /// system, so missing files on stripped Windows SKUs are attempted at most once even after
+    /// `blobs::trim_idle` evicts negative cache entries.
+    pub direct_attempted: u16,
     /// Optional synthetic fonts directory override for unit tests off Windows (and isolated tests
     /// on Windows). Production builds never store a path here.
     #[cfg(any(test, feature = "test-hooks"))]

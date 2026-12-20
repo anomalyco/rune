@@ -269,6 +269,8 @@ fn layout_rich_cjk_fast_path_sync_registers_only_yahei_handles_second_locale_and
 
 #[test]
 fn layout_rich_async_cjk_two_layouts_before_arrival_holds_back_and_relayouts() {
+    let _marks = rune_core::marks::test_scope();
+    let _ = rune_core::marks::presented();
     let dir = TempFontDir::new("e2e-cjk-async");
     let face0 = make_test_font("Microsoft YaHei", &['你', '好', '世', '界'], false);
     let face1 = make_test_font("Microsoft YaHei UI", &['你', '好', '世', '界'], false);
@@ -327,6 +329,8 @@ fn layout_rich_async_cjk_two_layouts_before_arrival_holds_back_and_relayouts() {
 
 #[test]
 fn layout_rich_async_segoe_two_layouts_before_arrival_holds_back_preserves_text_symbols_and_upgrades() {
+    let _marks = rune_core::marks::test_scope();
+    let _ = rune_core::marks::presented();
     let dir = TempFontDir::new("e2e-segoe-async");
     // Use symbols Inter lacks (`▾` U+25BE, `▸` U+25B8) and leave `☺` (U+263A) uncovered.
     let reg_path = dir.write("segoeui.ttf", &make_test_font("Segoe UI", &['▾', '▸'], false));
@@ -442,4 +446,205 @@ fn state_machines_deduplicate_pending_text_symbols_and_force_relayout_when_empty
     assert!(needs_windows_text_symbols(&['☺']));
     assert!(!needs_windows_text_symbols(&['🚀']));
     assert!(!needs_windows_text_symbols(&[]));
+}
+
+#[test]
+fn direct_locale_script_and_family_lookup_matches_expected_windows_primaries() {
+    for locale in ["zh", "zh-CN", "zh-cn", "zh-Hans", "zh-SG", "ZH_HANS_SG"] {
+        assert_eq!(primary_files_for_locale(Some(locale)), Some(&["msyh.ttc", "msyh.ttf"][..]), "{locale}");
+    }
+    for locale in ["zh-TW", "zh-HK", "zh-MO", "zh-Hant", "zh-hant-tw", "zh_TW"] {
+        assert_eq!(primary_files_for_locale(Some(locale)), Some(&["msjh.ttc", "msjh.ttf"][..]), "{locale}");
+    }
+    for locale in ["ja", "ja-JP", "JA_jp"] {
+        assert_eq!(
+            primary_files_for_locale(Some(locale)),
+            Some(&["YuGothR.ttc", "YuGothM.ttc", "meiryo.ttc"][..]),
+            "{locale}"
+        );
+    }
+    for locale in ["ko", "ko-KR", "KO_kr"] {
+        assert_eq!(primary_files_for_locale(Some(locale)), Some(&["malgun.ttf"][..]), "{locale}");
+    }
+    for locale in [None, Some(""), Some("en-US"), Some("fr-FR")] {
+        assert_eq!(primary_files_for_locale(locale), None, "{locale:?}");
+    }
+
+    assert_eq!(primary_files_for_family("Microsoft YaHei"), Some(&["msyh.ttc", "msyh.ttf"][..]));
+    assert_eq!(primary_files_for_family("microsoft yahei"), Some(&["msyh.ttc", "msyh.ttf"][..]));
+    assert_eq!(primary_files_for_family("Microsoft YaHei UI"), Some(&["msyh.ttc", "msyh.ttf"][..]));
+    assert_eq!(primary_files_for_family("微软雅黑"), Some(&["msyh.ttc", "msyh.ttf"][..]));
+    assert_eq!(primary_files_for_family("Microsoft JhengHei"), Some(&["msjh.ttc", "msjh.ttf"][..]));
+    assert_eq!(primary_files_for_family("微軟正黑體"), Some(&["msjh.ttc", "msjh.ttf"][..]));
+    assert_eq!(
+        primary_files_for_family("Yu Gothic"),
+        Some(&["YuGothR.ttc", "YuGothM.ttc", "meiryo.ttc"][..])
+    );
+    assert_eq!(primary_files_for_family("Meiryo"), Some(&["meiryo.ttc"][..]));
+    assert_eq!(primary_files_for_family("Malgun Gothic"), Some(&["malgun.ttf"][..]));
+    assert_eq!(primary_files_for_family("Segoe UI"), Some(&["segoeui.ttf"][..]));
+    assert_eq!(primary_files_for_family("Nirmala UI"), Some(&["Nirmala.ttf", "Nirmala.ttc"][..]));
+    assert_eq!(primary_files_for_family("Leelawadee UI"), Some(&["LeelawUI.ttf"][..]));
+    assert_eq!(primary_files_for_family("Consolas"), Some(&["consola.ttf"][..]));
+    assert_eq!(primary_files_for_family("Cascadia Mono"), Some(&["CascadiaMono.ttf"][..]));
+    assert_eq!(primary_files_for_family("Cascadia Code"), Some(&["CascadiaCode.ttf"][..]));
+    assert_eq!(primary_files_for_family("Unknown Font"), None);
+
+    assert_eq!(primary_spec_for_script(b"Arab").map(|s| s.files), Some(&["segoeui.ttf"][..]));
+    assert_eq!(primary_spec_for_script(b"Hebr").map(|s| s.files), Some(&["segoeui.ttf"][..]));
+    assert_eq!(
+        primary_spec_for_script(b"Deva").map(|s| s.files),
+        Some(&["Nirmala.ttf", "Nirmala.ttc"][..])
+    );
+    assert_eq!(primary_spec_for_script(b"Thai").map(|s| s.files), Some(&["LeelawUI.ttf"][..]));
+    assert_eq!(primary_spec_for_script(b"Latn"), None);
+}
+
+#[test]
+fn try_load_primary_from_dir_records_missing_once_and_loads_existing() {
+    let spec = primary_spec_for_family("Microsoft JhengHei").expect("msjh spec");
+    let empty = TempFontDir::new("direct-missing");
+    let mut attempted = 0u16;
+    assert!(try_load_primary_from_dir(empty.path(), spec, &mut attempted).is_none());
+    assert_ne!(attempted & spec.bit, 0);
+
+    // Writing the file after the initial miss must not re-probe it once recorded in `attempted`.
+    empty.write("msjh.ttc", &make_test_font("Microsoft JhengHei", &['繁'], false));
+    assert!(try_load_primary_from_dir(empty.path(), spec, &mut attempted).is_none());
+
+    let present = TempFontDir::new("direct-present");
+    let expected = present.write("msjh.ttc", &make_test_font("Microsoft JhengHei", &['繁'], false));
+    let mut fresh = 0u16;
+    let (loaded_path, _) =
+        try_load_primary_from_dir(present.path(), spec, &mut fresh).expect("load msjh.ttc");
+    assert_eq!(loaded_path, expected);
+    assert_ne!(fresh & spec.bit, 0);
+}
+
+#[test]
+fn pre_first_frame_sync_maps_primary_and_keeps_secondary_weight_and_post_frame_async() {
+    let _marks = rune_core::marks::test_scope();
+    let dir = TempFontDir::new("direct-boot");
+    let msyh_path = dir.write(
+        "msyh.ttc",
+        &pack_ttc(&[
+            make_test_font("Microsoft YaHei", &['你', '好'], false),
+            make_test_font("Microsoft YaHei UI", &['你', '好'], false),
+        ]),
+    );
+    let msyhbd_path = dir.write("msyhbd.ttc", &make_test_font("Microsoft YaHei", &['你', '好'], false));
+    let msjh_path = dir.write(
+        "msjh.ttc",
+        &pack_ttc(&[
+            make_test_font("Microsoft JhengHei", &['繁', '體'], false),
+            make_test_font("Microsoft JhengHei UI", &['繁', '體'], false),
+        ]),
+    );
+    let segoe_path = dir.write("segoeui.ttf", &make_test_font("Segoe UI", &['▾'], false));
+
+    let mut ts = make_fast_path_ts(dir.path());
+    ts.set_async_fallback_waker(Some(Arc::new(|| {})));
+    ts.set_defer_async_fallbacks_for_test(true);
+
+    // Before first present: bold Han maps regular `msyh.ttc` synchronously and keeps `msyhbd.ttc` async.
+    let glyphs = shaped_glyphs(&mut ts, "你好", &[], TextStyle::new(14.0, 700.0));
+    assert_eq!(glyphs.len(), 2);
+    assert!(glyphs.iter().all(|(fam, gid)| fam == "Microsoft YaHei" && *gid != 0));
+    assert!(ts.font_state.font_files.contains_key(&msyh_path));
+    assert!(!ts.font_state.font_files.contains_key(&msyhbd_path));
+    assert_eq!(ts.font_state.fallbacks.async_load.pending_jobs(), 1);
+    assert!(!ts.font_state.fallbacks.async_load.has_unresolved_pending());
+    assert!(matches!(
+        ts.font_state.fallbacks.windows_fast.msyh,
+        MsyhState::Pending { loaded, pending, .. }
+            if loaded == MsyhWeights::REGULAR && pending == MsyhWeights::BOLD
+    ));
+
+    // Before first present: Traditional Chinese maps regular `msjh.ttc` synchronously with zero extra job.
+    ts.set_language(Language::parse("zh-TW").ok());
+    let tc_glyphs = shaped_glyphs(&mut ts, "繁體", &[], TextStyle::new(14.0, 400.0));
+    assert_eq!(tc_glyphs.len(), 2);
+    assert!(tc_glyphs.iter().all(|(fam, gid)| fam == "Microsoft JhengHei" && *gid != 0));
+    assert!(ts.font_state.font_files.contains_key(&msjh_path));
+    assert_eq!(ts.font_state.fallbacks.async_load.pending_jobs(), 1);
+
+    let has_mark = |name: &str| rune_core::marks::marks().iter().any(|(n, _)| *n == name);
+    assert!(has_mark("text.fallback.loaded"));
+    ts.end_runtime_frame();
+    assert!(rune_core::marks::presented());
+    assert!(has_mark("text.complete"));
+
+    // After first present: new cold misses stay on the async worker.
+    let _ = ts.layout_rich("Open ▾", &[], TextStyle::new(14.0, 400.0), 1.0, None);
+    assert!(!ts.font_state.font_files.contains_key(&segoe_path));
+    assert_eq!(ts.font_state.fallbacks.async_load.pending_jobs(), 2);
+    assert!(ts.font_state.fallbacks.async_load.has_unresolved_pending());
+}
+
+#[test]
+fn pre_first_frame_load_installed_maps_known_windows_primary_and_localized_alias() {
+    let _marks = rune_core::marks::test_scope();
+    let dir = TempFontDir::new("direct-installed");
+    let msyh_path = dir.write(
+        "msyh.ttc",
+        &pack_ttc(&[
+            make_test_font("Microsoft YaHei", &['中'], false),
+            make_test_font("Microsoft YaHei UI", &['中'], false),
+        ]),
+    );
+
+    let mut ts = make_fast_path_ts(dir.path());
+    ts.set_async_fallback_waker(Some(Arc::new(|| {})));
+    ts.font_state.fallbacks.async_load.fail_enqueue = true;
+    ts.load_installed("Microsoft YaHei");
+    assert!(ts.font_state.font_files.contains_key(&msyh_path));
+    assert!(ts.font_state.family_aliases.resolve_id(&ts.font_state.fonts, "Microsoft YaHei").is_some());
+
+    let mut localized = make_fast_path_ts(dir.path());
+    localized.set_async_fallback_waker(Some(Arc::new(|| {})));
+    localized.font_state.fallbacks.async_load.fail_enqueue = true;
+    localized.load_installed("微软雅黑");
+    assert!(localized.font_state.family_aliases.resolve_id(&localized.font_state.fonts, "微软雅黑").is_some());
+}
+
+#[test]
+fn fallback_marks_defer_loaded_and_text_complete_until_async_face_arrives() {
+    use crate::fonts::system_fonts::async_load::{CjkResult, FallbackResult};
+
+    let _marks = rune_core::marks::test_scope();
+    let empty = TempFontDir::new("direct-marks-empty");
+    let mut ts = make_fast_path_ts(empty.path());
+    ts.set_async_fallback_waker(Some(Arc::new(|| {})));
+    ts.set_defer_async_fallbacks_for_test(true);
+
+    // Bold Han with missing `msyh.ttc` queues a deferred CjkJob directly without hitting OS caches.
+    let _ = ts.layout_rich("你好", &[], TextStyle::new(14.0, 700.0), 1.0, None);
+    let has_mark = |name: &str| rune_core::marks::marks().iter().any(|(n, _)| *n == name);
+    assert!(has_mark("text.fallback.begin"));
+    assert!(has_mark("text.fallback.queued"));
+    assert!(!has_mark("text.fallback.loaded"));
+
+    ts.end_runtime_frame();
+    assert!(rune_core::marks::presented());
+    assert!(!has_mark("text.complete"));
+
+    // Subsequent frame while the async fallback is still pending still holds back `text.complete`.
+    ts.end_runtime_frame();
+    assert!(!rune_core::marks::presented());
+    assert!(!has_mark("text.complete"));
+
+    let blob =
+        crate::fonts::blob::FontBlob::from_vec(make_test_font("Mock CJK 73990", &['你', '好'], false));
+    ts.font_state.fallbacks.async_load.push_for_test(FallbackResult::Cjk(Box::new(CjkResult {
+        entries: vec![(PathBuf::from("mock-cjk-73990.ttf"), blob)],
+        msyh_entries: Vec::new(),
+        msyh_weights: MsyhWeights::BOLD,
+    })));
+    assert!(ts.follow_async_fallbacks());
+    assert!(has_mark("text.fallback.loaded"));
+    assert!(!ts.font_state.fallbacks.async_load.has_unresolved_pending());
+
+    ts.end_runtime_frame();
+    let _ = rune_core::marks::presented();
+    assert!(has_mark("text.complete"));
 }

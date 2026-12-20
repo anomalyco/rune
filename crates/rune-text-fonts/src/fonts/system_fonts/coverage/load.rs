@@ -58,6 +58,37 @@ fn drain_uncovered(
 }
 
 impl FontState {
+    /// Monotonic count snapshot of registered fallback files and families used to detect whether
+    /// a synchronous or asynchronous fallback step actually loaded new faces.
+    #[inline]
+    pub fn fallback_loaded_snapshot(&self) -> (usize, usize, usize, u32, usize, bool) {
+        (
+            self.font_files.len(),
+            self.fallbacks.system_cjk.len(),
+            self.symbol_families.len(),
+            self.scripts.count_ones(),
+            self.math.as_ref().map_or(0, Vec::len),
+            self.emoji.is_some(),
+        )
+    }
+
+    fn finish_fallback_marks(
+        &self,
+        snap_before: (usize, usize, usize, u32, usize, bool),
+        pending_before: usize,
+    ) {
+        let loaded = self.fallback_loaded_snapshot() != snap_before;
+        let queued = self.fallbacks.async_load.pending_jobs() > pending_before;
+        let unresolved = self.fallbacks.async_load.has_unresolved_pending();
+        if unresolved {
+            rune_core::marks::text_missed();
+        }
+        if loaded && !(queued && unresolved) {
+            rune_core::marks::mark("text.fallback.loaded");
+        } else if queued {
+            rune_core::marks::mark("text.fallback.queued");
+        }
+    }
 
     /// Loads the system fonts `text` needs and the active fonts lack, each the first time:
     /// a script's fallback (`fallback::SCRIPT_FONTS`), CJK fonts, math fonts, the colour emoji
@@ -432,6 +463,8 @@ impl FontState {
         }
         let locale = locale.unwrap_or_else(|| language.as_ref().map(|l| l.to_string()));
         let cjk_done = cjk_done.unwrap_or_else(|| self.fallbacks.cjk.contains(&locale));
+        let snap_before = self.fallback_loaded_snapshot();
+        let pending_before = self.fallbacks.async_load.pending_jobs();
         // The first system font a launch loads, for its trace (`marks`).
         rune_core::marks::mark("text.fallback.begin");
         let _fallback = rune_text_types::profile::TextStageScope::enter(rune_text_types::profile::TextStage::SystemFallback);
@@ -498,7 +531,7 @@ impl FontState {
             #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
             if win_fast_enabled {
                 self.finish_windows_missing(missing, locale.as_deref(), missing_segoe, segoe_upgrade, style, attributes);
-                rune_core::marks::mark("text.fallback.loaded");
+                self.finish_fallback_marks(snap_before, pending_before);
                 return;
             }
             let mut symbols_ready = self.fallbacks.symbols;
@@ -544,7 +577,7 @@ impl FontState {
                 }
             }
         }
-        rune_core::marks::mark("text.fallback.loaded");
+        self.finish_fallback_marks(snap_before, pending_before);
     }
 
     /// Loads CJK fallbacks for any per-paragraph language override not yet queried in

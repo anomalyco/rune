@@ -12,9 +12,10 @@ impl CpuFrameBackend for Win32CpuFrame {
             .win
             .as_ref()
             .is_some_and(|w| crate::platform::win32::repaint_owed(&w.window));
-        // Handing over: input that comes gives way to nothing. The CPU draws it now and the
-        // hand-over waits for a frame at rest; otherwise, with the GPU's frame not finished yet,
-        // nothing new until it is (a repaint the system asks for meanwhile gets the last frame).
+        // Handing over: input (and arrived async font fallbacks while a GPU hand-over frame is
+        // already in flight) gives way to nothing. The CPU draws it now and the hand-over waits
+        // for a frame at rest; otherwise, with the GPU's frame not finished yet, nothing new until
+        // it is (a repaint the system asks for meanwhile gets the last frame).
         let mut copy_last_failed = false;
         let minimized = host.win.as_ref().is_some_and(Win::minimized);
         if let Some(w) = host.win.as_mut()
@@ -27,7 +28,12 @@ impl CpuFrameBackend for Win32CpuFrame {
                 ..
             } = &mut w.native.mode
         {
-            if host.app.rt().has_pending_input() {
+            let rt = host.app.rt();
+            if crate::window::win32::handover::waiting::should_pause_handover(
+                rt.has_pending_input(),
+                rt.text.async_fallbacks_ready(),
+                done.is_some(),
+            ) {
                 if !*paused {
                     crate::marks::mark("gpu.window.paused");
                 }
@@ -579,8 +585,10 @@ impl CpuFrameBackend for Win32CpuFrame {
         if begin.is_some() && handover_frame_drawn(host.win.as_ref()) {
             crate::marks::span_end(begin, HANDOVER_FRAME);
         }
-        // The input the hand-over paused for is drawn: the next frame at rest hands over.
-        if !info.animating && !host.app.rt().has_pending_input() {
+        // The input or arrived async fallbacks the hand-over paused for are drawn: the next
+        // frame at rest hands over.
+        let rt = host.app.rt();
+        if !info.animating && !rt.has_pending_input() && !rt.text.async_fallbacks_ready() {
             unpause_handover(host.win.as_mut());
         }
     }

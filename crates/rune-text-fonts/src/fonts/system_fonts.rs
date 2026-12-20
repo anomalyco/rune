@@ -104,7 +104,8 @@ pub use dirs::font_file_name;
 ///
 /// Does nothing when system fonts are disabled (`RUNE_SYSTEM_FONTS=off` or
 /// [`set_system_fonts`]`(false)`), or on platforms whose system font registry needs no eager
-/// process-wide build (Apple platforms, Windows, Android, and `wasm32`).
+/// process-wide build (Apple platforms, Android, and `wasm32`; Windows warms only the user
+/// locale's single primary CJK font file when running under a `zh`/`ja`/`ko` locale).
 pub fn prewarm_system_fonts() {
     if !system_fonts_enabled() {
         return;

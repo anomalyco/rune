@@ -663,7 +663,12 @@ impl TextSystem {
 
     /// Marks the end of an outer `Runtime::frame`.
     #[doc(hidden)] #[inline]
-    pub fn end_runtime_frame(&mut self) { self.layouts.end_runtime_frame(); }
+    pub fn end_runtime_frame(&mut self) {
+        if self.font_state.fallbacks.async_load.has_unresolved_pending() {
+            rune_core::marks::text_missed();
+        }
+        self.layouts.end_runtime_frame();
+    }
 
     /// Whether large evicted or superseded [`ParagraphLayout`]s are awaiting time-sliced drop.
     #[doc(hidden)] #[inline]
