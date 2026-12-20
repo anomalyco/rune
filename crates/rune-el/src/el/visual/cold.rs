@@ -460,6 +460,19 @@ impl Empty for VisualCold {
             trim_visual_cold_pool,
         );
     }
+
+    #[inline(never)]
+    fn drop_cold_rc(rc: Rc<Self>) {
+        if Rc::strong_count(&rc) == 1 && Rc::weak_count(&rc) == 0 {
+            Self::recycle_cold_rc(rc);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_mut_slow(rc: &mut Rc<Self>) -> &mut Self {
+        Rc::make_mut(rc)
+    }
 }
 
 impl Empty for VisualRare {
@@ -577,6 +590,18 @@ impl Empty for VisualRare {
         screen_box: false,
         no_occlude: false,
     };
+
+    #[cold]
+    #[inline(never)]
+    fn drop_cold_rc(rc: Rc<Self>) {
+        drop(rc);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_mut_slow(rc: &mut Rc<Self>) -> &mut Self {
+        Rc::make_mut(rc)
+    }
 }
 
 #[cfg(test)]

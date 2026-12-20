@@ -194,6 +194,18 @@ impl crate::cold::Empty for FocusSpec {
         caret_on_pointer_focus: false,
         caret_row_stops: false,
     };
+
+    #[cold]
+    #[inline(never)]
+    fn drop_cold_rc(rc: Rc<Self>) {
+        drop(rc);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_mut_slow(rc: &mut Rc<Self>) -> &mut Self {
+        Rc::make_mut(rc)
+    }
 }
 
 #[derive(Clone)]

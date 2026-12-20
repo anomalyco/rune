@@ -165,6 +165,18 @@ impl Empty for TextCold {
         no_drag_selection: false,
         lang: None,
     };
+
+    #[cold]
+    #[inline(never)]
+    fn drop_cold_rc(rc: std::rc::Rc<Self>) {
+        drop(rc);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_mut_slow(rc: &mut std::rc::Rc<Self>) -> &mut Self {
+        std::rc::Rc::make_mut(rc)
+    }
 }
 
 impl Empty for TextRare {
@@ -193,6 +205,18 @@ impl Empty for TextRare {
         code_block_style: crate::edit::CodeBlockStyle::DEFAULT, text_gradient: None,
         text_path: None, copy_edit: None, grid_cell_extras: Vec::new(),
     };
+
+    #[cold]
+    #[inline(never)]
+    fn drop_cold_rc(rc: std::rc::Rc<Self>) {
+        drop(rc);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_mut_slow(rc: &mut std::rc::Rc<Self>) -> &mut Self {
+        std::rc::Rc::make_mut(rc)
+    }
 }
 
 #[inline] fn vec_cap_bytes<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(std::mem::size_of::<T>()) }

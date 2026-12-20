@@ -375,7 +375,7 @@ impl RuntimeCore {
                 motion,
                 color_motion,
                 follow_edge,
-                cold: follow_cold,
+                cold: follow_cold.into(),
                 ..Tx::default()
             };
             if self.tree.built

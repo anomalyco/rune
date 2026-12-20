@@ -244,6 +244,7 @@ impl std::hash::Hash for TextEdit {
 }
 
 impl Drop for TextEdit {
+    #[inline(never)]
     fn drop(&mut self) {
         wipe(&mut self.text);
         self.composition.clear_for_drop();

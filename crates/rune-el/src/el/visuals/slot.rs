@@ -247,6 +247,19 @@ impl Empty for VisualExtra {
             trim_visual_extra_pool,
         );
     }
+
+    #[inline(never)]
+    fn drop_cold_rc(rc: Rc<Self>) {
+        if Rc::strong_count(&rc) == 1 && Rc::weak_count(&rc) == 0 {
+            Self::recycle_cold_rc(rc);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_mut_slow(rc: &mut Rc<Self>) -> &mut Self {
+        Rc::make_mut(rc)
+    }
 }
 
 /// 8-byte slot on [`Visual`](crate::el::Visual) unifying `box_paint` and [`VisualCold`] behind

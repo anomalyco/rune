@@ -52,6 +52,21 @@ pub struct ClipboardContent {
     // `ClipboardContent` stays 32 B inline inside `Action` / `ActionQueue`.
     extras: Option<Box<ClipboardExtras>>,
 }
+
+#[cold]
+#[inline(never)]
+fn drop_extras(extras: Box<ClipboardExtras>) {
+    drop(extras);
+}
+
+impl Drop for ClipboardContent {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(extras) = self.extras.take() {
+            drop_extras(extras);
+        }
+    }
+}
 impl PartialEq for ClipboardContent {
     fn eq(&self, other: &Self) -> bool {
         self.text == other.text
@@ -87,7 +102,7 @@ pub struct ReadForms {
 
 impl ClipboardContent {
     /// Plain text, the form every app can paste. Empty when only other forms carry content.
-    pub fn new(text: impl Into<String>) -> Self { Self { text: Wiped(text.into()), ..Self::default() } }
+    pub fn new(text: impl Into<String>) -> Self { Self { text: Wiped(text.into()), extras: None } }
     /// Assembles clipboard content from raw forms, enforcing [`MAX_RICH_BYTES`](super::html::MAX_RICH_BYTES)
     /// for HTML and RTF and [`MAX_IMAGE_BYTES`] for a PNG image in one place.
     ///
@@ -358,7 +373,7 @@ impl From<&str> for ClipboardContent {
     fn from(text: &str) -> Self { Self::new(text) }
 }
 impl From<Zeroizing<String>> for ClipboardContent {
-    fn from(mut text: Zeroizing<String>) -> Self { Self { text: Wiped(std::mem::take(&mut *text)), ..Self::default() } }
+    fn from(mut text: Zeroizing<String>) -> Self { Self { text: Wiped(std::mem::take(&mut *text)), extras: None } }
 }
 impl std::fmt::Debug for ClipboardContent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
