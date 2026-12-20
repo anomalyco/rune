@@ -965,12 +965,13 @@ fn clean_apply_span_skips_under_hidden_empty_clip_and_visible_parent() {
     }
     struct S { reveal: bool, tick: u32, with_above: bool }
     fn view(s: &S, _: &mut Cx<S>) -> El {
+        let flip = if s.tick % 2 == 0 { Color::WHITE } else { Color::BLACK };
         let mut root = col().w_full().h_full()
             .child(el().key("anchor").size(20.0, 20.0).fill(Color::WHITE))
             .child(col().key("zc").absolute(0.0, 300.0).w(100.0).h(40.0).clip_soft(0.0).child(bulk("zc-b")))
-            .child(col().key("hid").w(100.0).h(40.0).opacity(0.0).child(bulk("hid-b")))
-            .child(col().key("rev").w(100.0).h(40.0).opacity(if s.reveal { 1.0 } else { 0.0 }).child(bulk("rev-b")))
-            .child(el().key("tk").size(8.0, 8.0).fill(if s.tick % 2 == 0 { Color::WHITE } else { Color::BLACK }));
+            .child(el().key("pad").size(1.0, 1.0).fill(Color::WHITE))
+            .child(col().key("hid").w(100.0).h(40.0).opacity(0.0).fill(flip).child(bulk("hid-b")))
+            .child(col().key("rev").w(100.0).h(40.0).opacity(if s.reveal { 1.0 } else { 0.0 }).child(bulk("rev-b")));
         if s.with_above {
             root = root.child(el().key("tip").size(20.0, 20.0).fill(Color::WHITE).above("anchor", 4.0));
         }

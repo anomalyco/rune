@@ -543,31 +543,31 @@ impl RuntimeCore {
             while skip_idx < skip.len() && skip[skip_idx].new_start + skip[skip_idx].len <= i {
                 skip_idx += 1;
             }
-            if let Some(span) = skip.get(skip_idx)
-                && span.new_start == i
-                && span.len > 0
-            {
-                let new_end = span.new_start + span.len;
-                let descendant_closed = !has_non_preorder
-                    && new_end <= n_len
-                    && (new_end == n_len
-                        || nodes[new_end].parent().is_none_or(|p| p < span.new_start));
-                let parent_skip = descendant_closed
-                    && nodes[i]
-                        .parent()
-                        .filter(|&p| p < i && stamp[p] == cur_gen)
-                        .is_some_and(|p| {
-                            anc_seen_before[p]
-                                || after[p]
-                                || (is_descendant_of(nodes, new_end - 1, p)
-                                    && (alpha[p] < 1.0 / 512.0
-                                        || (!has_above
-                                            && (inner[p].0[2] <= inner[p].0[0] || inner[p].0[3] <= inner[p].0[1]))))
-                        });
-                if parent_skip {
-                    last.advance(span.old_start + span.len);
-                    i = new_end;
-                    skip_idx += 1;
+            if !has_non_preorder && let Some(span) = skip.get(skip_idx) && span.new_start <= i {
+                let raw_end = span.new_start + span.len;
+                let span_end = raw_end.min(n_len);
+                let jump_end = nodes[i]
+                    .parent()
+                    .filter(|&p| p < i && stamp[p] == cur_gen)
+                    .and_then(|p| {
+                        let span_closed = span_end == n_len || nodes[span_end].parent().is_none_or(|q| q < i);
+                        if anc_seen_before[p] || after[p] { return span_closed.then_some(span_end); }
+                        let clip_empty = inner[p].0[2] <= inner[p].0[0] || inner[p].0[3] <= inner[p].0[1];
+                        if alpha[p] >= 1.0 / 512.0 && (has_above || !clip_empty) { return None; }
+                        if span_closed && is_descendant_of(nodes, span_end - 1, p) { return Some(span_end); }
+                        // `push_clean_span` coalesces adjacent spans across parent boundaries; cap
+                        // the jump to the contiguous preorder prefix `i..lo` strictly under `p`.
+                        let (mut lo, mut hi) = (i + 1, span_end);
+                        while lo < hi {
+                            let mid = lo + (hi - lo) / 2;
+                            if is_descendant_of(nodes, mid, p) { lo = mid + 1; } else { hi = mid; }
+                        }
+                        (lo < span_end || span_closed).then_some(lo)
+                    });
+                if let Some(end) = jump_end {
+                    last.advance(span.old_start + (end - span.new_start));
+                    i = end;
+                    if end >= raw_end { skip_idx += 1; }
                     continue;
                 }
             }
