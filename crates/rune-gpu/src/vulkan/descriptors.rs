@@ -444,7 +444,10 @@ pub(crate) struct VulkanTextureViewInner {
     pub(crate) base_array_layer: u32,
     pub(crate) array_layer_count: u32,
     pub(crate) last_used_serial: AtomicU64,
-    pub(crate) _live: super::query::VkLive,
+    /// For per-acquisition swapchain view aliases, pins the owning root `VulkanTextureViewInner`
+    /// that controls `VkImageView` destruction, `FramebufferCache` eviction, and `_live`.
+    pub(crate) owner: Option<Arc<VulkanTextureViewInner>>,
+    pub(crate) _live: Option<super::query::VkLive>,
 }
 
 impl VulkanTextureViewInner {
@@ -455,7 +458,10 @@ impl VulkanTextureViewInner {
 
     pub(crate) fn mark_used(&self, serial: u64) {
         self.last_used_serial.fetch_max(serial, Ordering::AcqRel);
-        if let Some(ref tex) = self.texture {
+        if let Some(owner) = &self.owner {
+            owner.mark_used(serial);
+        }
+        if let Some(tex) = &self.texture {
             tex.mark_used(serial);
         }
     }
@@ -464,14 +470,16 @@ impl VulkanTextureViewInner {
 impl Drop for VulkanTextureViewInner {
     fn drop(&mut self) {
         let used = self.last_used_serial.load(Ordering::Acquire);
+        if let Some(owner) = &self.owner {
+            owner.last_used_serial.fetch_max(used, Ordering::AcqRel);
+            return;
+        }
         if self.usage.contains(TextureUsages::RENDER_ATTACHMENT) {
             // Enqueue and flush dependent framebuffers before retiring the `VkImageView`
             // (only `RENDER_ATTACHMENT` views can enter `FramebufferCache`).
             self.shared.framebuffers.remove_view(&self.shared, self.view_id);
-            self.shared.sync.retire_image_view_at(&self.shared, used, self.raw);
-        } else {
-            self.shared.sync.retire_at(&self.shared, used, RetainedObject::ImageView(self.raw));
         }
+        self.shared.sync.retire_image_view_at(&self.shared, used, self.raw);
     }
 }
 
@@ -481,6 +489,39 @@ pub struct VulkanTextureView {
 }
 
 impl VulkanTextureView {
+    /// Returns a view sharing `owner`'s `vk::ImageView` and `view_id` while binding `texture` as
+    /// its backing [`VulkanTextureInner`] (preserving per-acquisition layout and monotonic
+    /// `frame_live`). Reuses `owner` directly when it already points at `texture`.
+    #[must_use]
+    pub(crate) fn from_cached_owner(
+        owner: Arc<VulkanTextureViewInner>,
+        texture: Arc<VulkanTextureInner>,
+    ) -> Self {
+        if owner.texture.as_ref().is_some_and(|t| Arc::ptr_eq(t, &texture)) {
+            return Self { inner: owner };
+        }
+        debug_assert!(owner.owner.is_none(), "cached swapchain view owner must be root");
+        Self {
+            inner: Arc::new(VulkanTextureViewInner {
+                shared: Arc::clone(&owner.shared),
+                raw: owner.raw,
+                view_id: owner.view_id,
+                texture: Some(texture),
+                format: owner.format,
+                usage: owner.usage,
+                extent: owner.extent,
+                sample_count: owner.sample_count,
+                base_mip_level: owner.base_mip_level,
+                mip_level_count: owner.mip_level_count,
+                base_array_layer: owner.base_array_layer,
+                array_layer_count: owner.array_layer_count,
+                last_used_serial: AtomicU64::new(0),
+                owner: Some(owner),
+                _live: None,
+            }),
+        }
+    }
+
     #[must_use] pub fn raw(&self) -> vk::ImageView { self.inner.raw }
     #[must_use] pub(crate) fn id(&self) -> u64 { self.inner.view_id }
     #[must_use] pub fn format(&self) -> TextureFormat { self.inner.format }

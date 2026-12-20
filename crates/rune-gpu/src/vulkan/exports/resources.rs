@@ -435,6 +435,12 @@ pub struct TextureView {
 impl TextureView {
     #[inline]
     #[must_use]
+    pub(super) fn from_raw(raw: VulkanTextureView, texture: Texture) -> Self {
+        Self { raw: Some(raw), texture }
+    }
+
+    #[inline]
+    #[must_use]
     pub fn texture(&self) -> &Texture {
         &self.texture
     }

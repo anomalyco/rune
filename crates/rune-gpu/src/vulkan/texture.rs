@@ -670,7 +670,8 @@ impl VulkanTexture {
                 base_array_layer: desc.base_array_layer,
                 array_layer_count: layer_count,
                 last_used_serial: AtomicU64::new(0),
-                _live: super::query::VkLive::new(&self.inner.shared.counters.texture_views),
+                owner: None,
+                _live: Some(super::query::VkLive::new(&self.inner.shared.counters.texture_views)),
             }),
         })
     }
