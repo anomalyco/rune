@@ -298,7 +298,7 @@ fn range_conflicts(
     recorded.iter().any(|s| ov(s.node, s.end)) || c.scrolls.iter().any(|s| s.inst.start < inst.end && inst.start < s.inst.end)
         || c.track_slots.iter().any(|s| ov(s.node, s.end)) || c.fill_slots.iter().any(|s| pt(s.node))
         || c.slides.iter().any(|s| ov(s.window, s.end)) || c.slots.iter().any(|s| pt(s.node))
-        || c.sequences.iter().any(|s| ov(s.node, s.end)) || c.dot_cycles.iter().any(|s| ov(s.node, s.end))
+        || c.sequences.iter().any(|s| ov(s.node, s.end)) || c.dot_cycles.iter().any(|s| pt(s.node))
         || c.rotations.iter().any(|r| pt(r.node)) || c.icons.iter().any(|ic| ic.at >= inst.start && ic.at < inst.end) || c.caret_pulse.as_ref().is_some_and(|cp| pt(cp.node))
         || sorted_key_in_range(&p.element_shaders, is, ie, |d| d.layer_instance) || sorted_key_in_range(&p.layer_masks, is, ie, |d| d.layer_instance)
         || sorted_key_in_range(&p.layer_motion_blurs, is, ie, |d| d.layer_instance) || sorted_key_in_range(&p.layer_scroll_fade_blurs, is, ie, |d| d.layer_instance)
