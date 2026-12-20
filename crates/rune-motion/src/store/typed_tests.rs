@@ -856,3 +856,44 @@ fn prop_mask_tracks_insert_remove_collision_and_compact() {
     assert_eq!(s.compact_with_remap(), Some(Vec::new()));
     assert_eq!(s.prop_mask, 0);
 }
+
+#[test]
+fn is_node_animating_and_fused_fingerprint_match_across_active_counts() {
+    let mut store = AnimationStore::new();
+    let probe = NodeId(99);
+    assert!(!store.is_node_animating(probe));
+    assert_eq!(store.node_animating_and_fingerprint_except(probe, prop::FRAME.id), (false, (0, 0)));
+
+    // Step across the `active.len() <= 4` linear-scan threshold (1..=6 active tracks).
+    for k in 1..=6_u64 {
+        let id = NodeId(k);
+        store.set(id, TEST_X, 0.0);
+        store.animate(id, TEST_X, 10.0 * k as f32, Spring::SMOOTH);
+        store.set(id, prop::FRAME, crate::value::Rect::new(0.0, 0.0, 10.0, 10.0));
+        for check in 1..=8_u64 {
+            let cid = NodeId(check);
+            let expected_anim = check <= k;
+            assert_eq!(store.is_node_animating(cid), expected_anim, "k={k} check={check}");
+            assert_eq!(
+                store.node_animating_and_fingerprint_except(cid, prop::FRAME.id),
+                (expected_anim, store.node_tracks_fingerprint_except(cid, prop::FRAME.id)),
+                "k={k} check={check}"
+            );
+        }
+    }
+
+    // Animating only `skip_prop` still sets `is_animating == true` while omitting it from fingerprint.
+    let frame_only = NodeId(50);
+    store.set(frame_only, prop::FRAME, crate::value::Rect::new(0.0, 0.0, 10.0, 10.0));
+    store.animate(frame_only, prop::FRAME, crate::value::Rect::new(5.0, 0.0, 10.0, 10.0), Spring::SMOOTH);
+    assert_eq!(
+        store.node_animating_and_fingerprint_except(frame_only, prop::FRAME.id),
+        (true, (0, 0))
+    );
+    store.set(frame_only, TEST_X, 3.5);
+    let fp = store.node_tracks_fingerprint_except(frame_only, prop::FRAME.id);
+    assert_eq!(fp.0, 1);
+    assert_eq!(store.node_animating_and_fingerprint_except(frame_only, prop::FRAME.id), (true, fp));
+    store.remove(frame_only, prop::FRAME);
+    assert_eq!(store.node_animating_and_fingerprint_except(frame_only, prop::FRAME.id), (false, fp));
+}

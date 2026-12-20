@@ -11,7 +11,7 @@
 
 use rune_motion::{Phase, Presented, Rect, prop};
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
-use rune_motion::{NodeId, snap::grid};
+use rune_motion::{NodeId, RigidChildPose, Vec2, snap::grid};
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 use rune_paint::NO_CLIP;
 use rune_runtime::runtime::RuntimeCore;
@@ -23,7 +23,8 @@ use rune_runtime::runtime::paint::spatial::{
 };
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 use rune_runtime::runtime::paint::spatial::{
-    MAX_PROMOTED_RIGID, SpatialEntry, SpatialKind, SpatialRigidScope, SpatialTree, has_nonzero_fade,
+    MAX_PROMOTED_RIGID, PresentedVisualBits, SpatialEntry, SpatialKind, SpatialRigidScope, SpatialTree,
+    has_nonzero_fade,
 };
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 use rune_runtime::runtime::paint::state::pixel_snap as snap;
@@ -39,6 +40,26 @@ use crate::runtime::paint::keep::{NONE, SCAN_CLEAN, SCAN_LAYOUT_CAND, SCAN_MOVED
 
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 const WOBBLE_PX: f32 = 1.0 / 32.0 + 1e-4;
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+const RESTING_TRANSFORM_BITS: [u32; 5] = [0, 0, 1.0_f32.to_bits(), 1.0_f32.to_bits(), 0];
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+const RESTING_DRAW_BITS: u32 = 1.0_f32.to_bits();
+
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+#[inline(always)]
+fn resting_visual_eq(rp: &RigidChildPose, b: &PresentedVisualBits, transform: [u32; 5]) -> bool {
+    b.opacity == rp.opacity.to_bits()
+        && b.blur == 0
+        && b.radius == rp.radius.0.map(f32::to_bits)
+        && b.fill == [rp.fill.r, rp.fill.g, rp.fill.b, rp.fill.a].map(f32::to_bits)
+        && b.mask_inset == [0; 4]
+        && b.mask_feather == [0; 4]
+        && b.draw == RESTING_DRAW_BITS
+        && b.flags == rp.flags
+        && b.phase == 1
+        && b.in_flow
+        && transform == RESTING_TRANSFORM_BITS
+}
 
 /// Updates `SpatialRigidState::motion`, ticks quiet-frame TTLs down, and evicts unmounted nodes.
 #[inline]
@@ -323,7 +344,6 @@ pub(super) fn try_open_spatial_rigid_translate(
 /// stayed unchanged while translating rigidly by the owner's `delta_pt`. Runs inside `keep_begin`
 /// right after `k.moved` is stamped (using `SCAN_CLEAN` as a temporary zero-alloc scratch bit).
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
-#[cold]
 #[inline(never)]
 pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: bool) {
     const FROM_SCENE: u8 = SCAN_CLEAN;
@@ -332,13 +352,18 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
     let (paint_changed, store) = (rt.scene.paint_changed(), rt.scene.store());
     let (geom, node_index, nodes) = (rt.tree.geom(&rt.commit.layout), &rt.tree.node_index, &rt.tree.nodes);
     let SpatialTree { rigid, prev_node_sid, spilled_nodes, .. } = &mut rt.paint.spatial;
-    let SpatialRigidState { prev_scopes, prev_children, promoted, .. } = rigid;
+    let SpatialRigidState { prev_scopes, prev_children, promoted, from_scene_scratch, .. } = rigid;
     if prev_scopes.is_empty() { return; }
     let k = rt.paint.keep.or_insert();
     if k.scan_flags.len() < n { return; }
     let (scan_flags, prev_seen, prev_inh) = (&mut k.scan_flags, &k.seen, &k.inh);
+    from_scene_scratch.clear();
     for id in paint_changed {
-        if let Some(&idx) = node_index.get(id) && idx < n { scan_flags[idx] |= FROM_SCENE; }
+        if let Some(&idx) = node_index.get(id) && idx < n {
+            debug_assert!(u32::try_from(idx).is_ok());
+            scan_flags[idx] |= FROM_SCENE;
+            from_scene_scratch.push(idx as u32);
+        }
     }
     let (wf, sf) = (f64::from(WOBBLE_PX), f64::from(s));
     let mut origins = pose::PresentedOriginStack::new();
@@ -352,7 +377,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
             || !promoted.iter().any(|p| p.id == rs.node_id && p.ttl > 0)
             || spilled_nodes.iter().any(|sp| sp.id == rs.node_id && sp.ttl > 0)
         { continue; }
-        let Some(op) = origins.get(&rt.scene, rs.node_idx, rs.node_id, None, true) else { continue; };
+        let Some(op) = origins.get_rigid(&rt.scene, rs.node_idx, rs.node_id, None, true) else { continue; };
         let (onw, onh) = geom.size(&nodes[rs.node_idx]);
         if !(((onw - rs.base_layout_sz_pt[0]) * s).abs() < 1e-3 && ((onh - rs.base_layout_sz_pt[1]) * s).abs() < 1e-3
             && ((op.rect.w - rs.base_rect[2]) * s).abs() <= WOBBLE_PX && ((op.rect.h - rs.base_rect[3]) * s).abs() <= WOBBLE_PX)
@@ -366,28 +391,34 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
             if !ch.valid || ch.node_id != cn.id || cn.hidden() || cn.vis_flags.no_pixel_snap() || prev_inh.get(c).is_some_and(|h| h.snap_off())
                 || (flags & SCAN_LAYOUT_CAND) != 0 || ((flags & SCAN_MOVED) != 0 && (flags & FROM_SCENE) == 0)
                 || !prev_seen.get(c).copied().unwrap_or(false) || prev_node_sid.get(c).copied().unwrap_or(0) == 0
-                || store.is_node_animating(cn.id) || rt.scene.rest(cn.id).is_some()
             { continue; }
-            let Some(cp) = origins.get(&rt.scene, c, cn.id, cn.parent(), c + 1 < end && nodes[c + 1].parent() == Some(c)) else { continue; };
+            let Some(rp) = origins.get_rigid(&rt.scene, c, cn.id, cn.parent(), c + 1 < end && nodes[c + 1].parent() == Some(c)) else { continue; };
+            if rp.has_rest { continue; }
             let (cnw, cnh) = geom.size(cn);
-            let geom_ok = ((cnw - ch.base_layout_sz_pt[0]) * s).abs() < 1e-3 && ((cnh - ch.base_layout_sz_pt[1]) * s).abs() < 1e-3
-                && ((cp.rect.w - ch.base_rect[2]) * s).abs() <= WOBBLE_PX && ((cp.rect.h - ch.base_rect[3]) * s).abs() <= WOBBLE_PX
-                && ((f64::from(cp.rect.x) - f64::from(ch.base_rect[0]) - d[0]) * sf).abs() <= wf
-                && ((f64::from(cp.rect.y) - f64::from(ch.base_rect[1]) - d[1]) * sf).abs() <= wf
-                && ((f64::from(cp.anchor.x) - f64::from(ch.base_anchor[0]) - d[0]) * sf).abs() <= wf
-                && ((f64::from(cp.anchor.y) - f64::from(ch.base_anchor[1]) - d[1]) * sf).abs() <= wf;
-            if !geom_ok || !live_leaf::visual_eq_except_size(&live_leaf::visual_bits(&cp), &ch.visual)
-                || live_leaf::transform_bits(cp.transform) != ch.transform
-                || store.node_tracks_fingerprint_except(cn.id, prop::FRAME.id) != ch.tracks_fp
-                || (cp.opacity > 0.001) != ch.visible
-            { continue; }
+            if !(((cnw - ch.base_layout_sz_pt[0]) * s).abs() < 1e-3 && ((cnh - ch.base_layout_sz_pt[1]) * s).abs() < 1e-3) { continue; }
+            let pose_ok = |rect: Rect, anchor: Vec2| {
+                ((rect.w - ch.base_rect[2]) * s).abs() <= WOBBLE_PX && ((rect.h - ch.base_rect[3]) * s).abs() <= WOBBLE_PX
+                    && ((f64::from(rect.x) - f64::from(ch.base_rect[0]) - d[0]) * sf).abs() <= wf
+                    && ((f64::from(rect.y) - f64::from(ch.base_rect[1]) - d[1]) * sf).abs() <= wf
+                    && ((f64::from(anchor.x) - f64::from(ch.base_anchor[0]) - d[0]) * sf).abs() <= wf
+                    && ((f64::from(anchor.y) - f64::from(ch.base_anchor[1]) - d[1]) * sf).abs() <= wf
+            };
+            let matches = if rp.is_resting {
+                pose_ok(rp.rect, rp.anchor) && resting_visual_eq(&rp, &ch.visual, ch.transform) && (rp.opacity > 0.001) == ch.visible
+            } else if let Some(cp) = rt.scene.presented(cn.id) {
+                pose_ok(cp.rect, cp.anchor)
+                    && live_leaf::visual_eq_except_size(&live_leaf::visual_bits(&cp), &ch.visual)
+                    && live_leaf::transform_bits(cp.transform) == ch.transform
+                    && (cp.opacity > 0.001) == ch.visible
+            } else { false };
+            if !matches { continue; }
+            let (animating, tracks_fp) = store.node_animating_and_fingerprint_except(cn.id, prop::FRAME.id);
+            if animating || tracks_fp != ch.tracks_fp { continue; }
             ch.reconciled = true;
             scan_flags[c] &= !SCAN_MOVED;
         }
     }
-    for id in paint_changed {
-        if let Some(&idx) = node_index.get(id) && idx < n { scan_flags[idx] &= !FROM_SCENE; }
-    }
+    for idx in from_scene_scratch.drain(..) { scan_flags[idx as usize] &= !FROM_SCENE; }
 }
 
 /// Snapshots descendant baselines for every active `RigidTranslate` scope at the end of `build()`,

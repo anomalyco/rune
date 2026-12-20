@@ -44,19 +44,19 @@ impl BfsKey {
 }
 
 pub(in crate::scene) struct RestingBfsItem {
-    depth: u32,
-    key: BfsKey,
-    slot: u32,
+    pub(super) depth: u32,
+    pub(super) key: BfsKey,
+    pub(super) slot: u32,
     /// `true` when parent origin/intent must be resolved lazily from `slot`'s parent.
-    is_root: bool,
+    pub(super) is_root: bool,
     /// `true` when an ancestor was dirty/cascading (so this node emits even if `!has_pending_frame`).
-    cascading: bool,
-    parent_presented: bool,
-    old_parent_ox: f64,
-    old_parent_oy: f64,
-    new_parent_ox: f64,
-    new_parent_oy: f64,
-    anc_parent_intent: u32,
+    pub(super) cascading: bool,
+    pub(super) parent_presented: bool,
+    pub(super) old_parent_ox: f64,
+    pub(super) old_parent_oy: f64,
+    pub(super) new_parent_ox: f64,
+    pub(super) new_parent_oy: f64,
+    pub(super) anc_parent_intent: u32,
 }
 
 impl RestingBfsItem {
@@ -134,6 +134,7 @@ impl Scene {
             self.seed_marked_resting_bfs(&roots, &mut queue, &mut active_seeds);
             let mut next_seq = queue.len() as u32;
             let mut seed_idx = 0usize;
+            let mut non_cascading = queue.len();
             let snap_scale = SnapScale::new(scale);
             loop {
                 let take_seed = match (active_seeds.get(seed_idx), queue.front()) {
@@ -156,15 +157,18 @@ impl Scene {
                         false,
                         &mut queue,
                         &mut next_seq,
+                        &mut non_cascading,
                         &mut consumed,
                     );
                 } else if let Some(item) = queue.pop_front() {
+                    if !item.cascading || item.is_root { non_cascading -= 1; }
                     self.emit_or_traverse_resting_item(
                         item,
                         snap_scale,
                         false,
                         &mut queue,
                         &mut next_seq,
+                        &mut non_cascading,
                         &mut consumed,
                     );
                 }
@@ -206,6 +210,7 @@ impl Scene {
         let mut active_seeds = core::mem::take(&mut self.resting.active_seeds);
         active_seeds.clear();
         let mut next_seq = 0u32;
+        let mut non_cascading = 0usize;
         if scale_changed {
             let mut r = self.resting.root_head;
             while r != NONE {
@@ -218,11 +223,13 @@ impl Scene {
                 }
                 r = rn.next_sibling;
             }
+            non_cascading = resting_queue.len();
         } else if self.resting.has_pending_frames() {
             let mut roots = core::mem::take(&mut self.resting.pending_roots);
             self.collect_maximal_pending_roots(&mut roots);
             self.seed_marked_resting_bfs(&roots, &mut resting_queue, &mut active_seeds);
             next_seq = resting_queue.len() as u32;
+            non_cascading = resting_queue.len();
             roots.clear();
             self.resting.pending_roots = roots;
         }
@@ -238,6 +245,12 @@ impl Scene {
                 seed_idx += 1;
             }
             let next_a = if use_all { self.order.get(active_idx) } else { dirty_list.get(active_idx) }.copied();
+            if !scale_changed && non_cascading == 0 && next_a.is_none() && promoted_active.is_empty() && seed_idx == active_seeds.len() {
+                if !resting_queue.is_empty() {
+                    self.drain_mixed_resting_tail(&mut resting_queue, snap_scale, &mut consumed);
+                }
+                break;
+            }
             let mut best = next_a.map(|s| {
                 let d = self.active_depth(s as usize);
                 (d, BfsKey::active(s as usize, d), 0u8)
@@ -307,14 +320,15 @@ impl Scene {
                     next_seq += 1;
                     self.emit_or_traverse_resting_item(
                         RestingBfsItem::pending_root(depth, slot, key),
-                        snap_scale, scale_changed, &mut resting_queue, &mut next_seq, &mut consumed,
+                        snap_scale, scale_changed, &mut resting_queue, &mut next_seq, &mut non_cascading, &mut consumed,
                     );
                 }
                 _ => {
                     if let Some(item) = resting_queue.pop_front() {
+                        if !item.cascading || item.is_root { non_cascading -= 1; }
                         self.emit_or_traverse_resting_item(
                             item, snap_scale, scale_changed, &mut resting_queue, &mut next_seq,
-                            &mut consumed,
+                            &mut non_cascading, &mut consumed,
                         );
                     }
                 }
@@ -331,6 +345,7 @@ impl Scene {
         self.resting.promoted_active = promoted_active;
         active_seeds.clear();
         self.resting.active_seeds = active_seeds;
+        debug_assert_eq!(non_cascading, 0);
         resting_queue.clear();
         self.resting.bfs_queue = resting_queue;
         consumed.assert_eq(self.resting.pending_frames.len());
@@ -582,6 +597,7 @@ impl Scene {
         scale_changed: bool,
         queue: &mut VecDeque<RestingBfsItem>,
         next_seq: &mut u32,
+        non_cascading: &mut usize,
         consumed: &mut PendingCounter,
     ) {
         let r = item.slot;
@@ -601,6 +617,7 @@ impl Scene {
                     let seq = *next_seq;
                     *next_seq += 1;
                     queue.push_back(RestingBfsItem::pending_root(item.depth + 1, ch, item.key.with_seq(seq)));
+                    *non_cascading += 1;
                 }
                 ch = crn.next_sibling;
             }
@@ -663,9 +680,11 @@ impl Scene {
             (false, old_frame, None)
         };
         if !parent_presented {
-            self.enqueue_presented_children(
-                rn_copy.first_child, item.depth + 1, item.key, false, false, (0.0, 0.0), (0.0, 0.0), 0, queue, next_seq,
-            );
+            if rn_copy.first_child != NONE {
+                self.enqueue_presented_children(
+                    rn_copy.first_child, item.depth + 1, item.key, false, false, (0.0, 0.0), (0.0, 0.0), 0, queue, next_seq,
+                );
+            }
             return;
         }
         let old_ox = old_pox + f64::from(old_frame.x);
@@ -700,9 +719,11 @@ impl Scene {
         if paint_dirty {
             self.paint_changed.push(rn_copy.id);
         }
-        self.enqueue_presented_children(
-            rn_copy.first_child, item.depth + 1, item.key, false, true, (old_ox, old_oy), (new_ox, new_oy), anc_intent, queue, next_seq,
-        );
+        if rn_copy.first_child != NONE {
+            self.enqueue_presented_children(
+                rn_copy.first_child, item.depth + 1, item.key, false, true, (old_ox, old_oy), (new_ox, new_oy), anc_intent, queue, next_seq,
+            );
+        }
     }
 
     /// Emits every previously-presented resting node in parent-before-child order into

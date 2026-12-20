@@ -3,6 +3,22 @@
 
 use super::*;
 
+/// Compact pose returned by [`Scene::rigid_child_pose_with_parent_origin`] for
+/// `RigidTranslate` reconciliation without copying a 160-byte [`Presented`] for resting nodes.
+/// When `is_resting` is `false`, callers fetch the full [`Presented`] via [`Scene::presented`].
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub struct RigidChildPose {
+    pub rect: Rect,
+    pub anchor: Vec2,
+    pub opacity: f32,
+    pub radius: Corners,
+    pub fill: Color,
+    pub flags: u32,
+    pub has_rest: bool,
+    pub is_resting: bool,
+}
+
 impl Scene {
     /// Accumulates only the unquantized root-space `(origin_x64, origin_y64)` of a presented
     /// resting node, avoiding `Rest`/flag loads and `rest_x/y` math when only origin is needed.
@@ -89,6 +105,7 @@ impl Scene {
                     rest_x64: fx,
                     rest_y64: fy,
                     moving: false,
+                    anc_moving: false,
                     anc_parent_intent: 0,
                 })
             }
@@ -115,6 +132,7 @@ impl Scene {
                     rest_x64: rx,
                     rest_y64: ry,
                     moving,
+                    anc_moving: ar.moving,
                     anc_parent_intent: an.last.cascaded_intent_bits(),
                 })
             }
@@ -201,6 +219,7 @@ impl Scene {
             rest_x64: rx,
             rest_y64: ry,
             moving,
+            anc_moving,
             anc_parent_intent,
         })
     }
@@ -225,7 +244,7 @@ impl Scene {
         Presented {
             node: rn.id,
             parent,
-            rect: snap_rect(shown, self.presented_scale),
+            rect: self.presented_snap.snap_rect(shown),
             opacity: rn.opacity.clamp(0.0, 1.0),
             transform: Transform {
                 translate: Vec2::ZERO,
@@ -328,15 +347,7 @@ impl Scene {
         parent_anc_intent: u32,
     ) -> Option<(Presented, [f64; 2], u32)> {
         match self.slot_ref(id)? {
-            SlotRef::Active(a) => {
-                let presented = self.presented_slot(a)?;
-                let ar = &self.rests[a];
-                Some((
-                    presented,
-                    [ar.origin_x, ar.origin_y],
-                    self.nodes[a].last.cascaded_intent_bits(),
-                ))
-            }
+            SlotRef::Active(a) => self.presented_active_with_origin(a),
             SlotRef::Resting(r) => {
                 let rn = &self.resting.nodes[r];
                 if !self.resting.is_presented(rn) {
@@ -375,6 +386,181 @@ impl Scene {
                 let presented = self.build_presented_resting(rn, parent, ox64, oy64, anc_intent);
                 let child_intent = if rn.ancestor_presented() { anc_intent } else { 0 };
                 Some((presented, [ox64, oy64], child_intent))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn presented_active_with_origin(&self, a: usize) -> Option<(Presented, [f64; 2], u32)> {
+        let presented = self.presented_slot(a)?;
+        let ar = &self.rests[a];
+        Some((presented, [ar.origin_x, ar.origin_y], self.nodes[a].last.cascaded_intent_bits()))
+    }
+
+    #[inline(never)]
+    fn offscreen_rect_active(&self, a: usize) -> Option<([f32; 4], [f64; 2], u32)> {
+        let n = &self.nodes[a];
+        if !n.last.is_present()
+            || n.last.opacity != 1.0
+            || n.last.blur != 0.0
+            || n.last.rotate != 0.0
+            || n.last.scale != 1.0
+        {
+            return None;
+        }
+        if n.last.has_extra()
+            && self.presented_extras.get(&(a as u32)).is_some_and(|e| !e.mask.is_none())
+        {
+            return None;
+        }
+        let shown = Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h);
+        let edges = self.presented_snap.snap_edges_raw(shown.edges());
+        let ar = &self.rests[a];
+        Some((edges, [ar.origin_x, ar.origin_y], n.last.cascaded_intent_bits()))
+    }
+
+    /// Compact `O(1)` top-down lookup returning raw snapped edges `[left, top, right, bottom]`
+    /// plus `(origin_f64, child_anc_intent)` for offscreen-skip checks, skipping the 160-byte
+    /// [`Presented`] copy and `visuals.get`. Returns `None` when unpresented or when any of
+    /// `opacity/blur/mask/rotate/scale.x/phase` differs from its plain resting default.
+    #[inline]
+    #[doc(hidden)]
+    pub fn offscreen_rect_with_parent_origin(
+        &self,
+        id: NodeId,
+        parent_id: Option<NodeId>,
+        parent_origin_f64: [f64; 2],
+        parent_anc_intent: u32,
+    ) -> Option<([f32; 4], [f64; 2], u32)> {
+        match self.slot_ref(id)? {
+            SlotRef::Active(a) => self.offscreen_rect_active(a),
+            SlotRef::Resting(r) => {
+                let rn = &self.resting.nodes[r];
+                if !self.resting.is_presented(rn) || rn.opacity.clamp(0.0, 1.0) != 1.0 {
+                    return None;
+                }
+                let (ox64, oy64, anc_intent) = match decode_slot(rn.parent) {
+                    None => (0.0 + f64::from(rn.frame.x), 0.0 + f64::from(rn.frame.y), 0),
+                    Some(SlotRef::Active(ap)) => {
+                        let an = &self.nodes[ap];
+                        if !an.last.is_presented() { return None; }
+                        let ar = &self.rests[ap];
+                        (ar.origin_x + f64::from(rn.frame.x), ar.origin_y + f64::from(rn.frame.y), an.last.cascaded_intent_bits())
+                    }
+                    Some(SlotRef::Resting(pr)) => {
+                        let pr_id = self.resting.nodes[pr].id;
+                        if parent_id == Some(pr_id) {
+                            (parent_origin_f64[0] + f64::from(rn.frame.x), parent_origin_f64[1] + f64::from(rn.frame.y), parent_anc_intent)
+                        } else {
+                            let pose = self.resting_world_pose_chain(r as u32, pr as u32)?;
+                            (pose.origin_x64, pose.origin_y64, pose.anc_parent_intent)
+                        }
+                    }
+                };
+                let disp = rn.display_frame();
+                let shown = Rect::new(ox64 as f32, oy64 as f32, disp.w, disp.h);
+                let edges = self.presented_snap.snap_edges_raw(shown.edges());
+                let child_intent = if rn.ancestor_presented() { anc_intent } else { 0 };
+                Some((edges, [ox64, oy64], child_intent))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn rigid_child_pose_active(&self, a: usize) -> Option<(RigidChildPose, [f64; 2], u32, bool)> {
+        let n = &self.nodes[a];
+        if !n.last.is_presented() {
+            return None;
+        }
+        let ar = &self.rests[a];
+        let shown = Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h);
+        let rect = self.presented_snap.snap_rect(shown);
+        let has_rest = ar.moving && self.presented_snap.snap_rect(ar.rect()) != rect;
+        Some((
+            RigidChildPose {
+                rect,
+                anchor: Vec2::ZERO,
+                opacity: 0.0,
+                radius: Corners::ZERO,
+                fill: Color::TRANSPARENT,
+                flags: 0,
+                has_rest,
+                is_resting: false,
+            },
+            [ar.origin_x, ar.origin_y],
+            n.last.cascaded_intent_bits(),
+            ar.moving,
+        ))
+    }
+
+    /// Compact `O(1)` top-down pose lookup for `RigidTranslate` reconciliation, returning
+    /// `(pose, origin_f64, child_anc_intent, child_anc_moving)` and skipping `Scene::rest`
+    /// root-walks whenever `id` is resting and its nearest active ancestor is stationary.
+    #[inline]
+    #[doc(hidden)]
+    pub fn rigid_child_pose_with_parent_origin(
+        &self,
+        id: NodeId,
+        parent_id: Option<NodeId>,
+        parent_origin_f64: [f64; 2],
+        parent_anc_intent: u32,
+        parent_anc_moving: bool,
+    ) -> Option<(RigidChildPose, [f64; 2], u32, bool)> {
+        match self.slot_ref(id)? {
+            SlotRef::Active(a) => self.rigid_child_pose_active(a),
+            SlotRef::Resting(r) => {
+                let rn = &self.resting.nodes[r];
+                if !self.resting.is_presented(rn) {
+                    return None;
+                }
+                let (ox64, oy64, anc_intent, anc_moving, rest_xy) = match decode_slot(rn.parent) {
+                    None => (0.0 + f64::from(rn.frame.x), 0.0 + f64::from(rn.frame.y), 0, false, None),
+                    Some(SlotRef::Active(ap)) => {
+                        let an = &self.nodes[ap];
+                        if !an.last.is_presented() { return None; }
+                        let ar = &self.rests[ap];
+                        let (fx, fy) = (f64::from(rn.frame.x), f64::from(rn.frame.y));
+                        (ar.origin_x + fx, ar.origin_y + fy, an.last.cascaded_intent_bits(), ar.moving, ar.moving.then_some((ar.rest_x + fx, ar.rest_y + fy)))
+                    }
+                    Some(SlotRef::Resting(pr)) => {
+                        let pr_id = self.resting.nodes[pr].id;
+                        if parent_id == Some(pr_id) {
+                            (parent_origin_f64[0] + f64::from(rn.frame.x), parent_origin_f64[1] + f64::from(rn.frame.y), parent_anc_intent, parent_anc_moving, None)
+                        } else {
+                            let pose = self.resting_world_pose_chain(r as u32, pr as u32)?;
+                            (pose.origin_x64, pose.origin_y64, pose.anc_parent_intent, pose.anc_moving, Some((pose.rest_x64, pose.rest_y64)))
+                        }
+                    }
+                };
+                let disp = rn.display_frame();
+                let shown = Rect::new(ox64 as f32, oy64 as f32, disp.w, disp.h);
+                let rect = self.presented_snap.snap_rect(shown);
+                let has_rest = if !anc_moving {
+                    false
+                } else if let Some((rx, ry)) = rest_xy {
+                    ((rx as f32) != shown.x || (ry as f32) != shown.y)
+                        && self.presented_snap.snap_rect(Rect::new(rx as f32, ry as f32, disp.w, disp.h)) != rect
+                } else {
+                    self.resting_rest(r).is_some()
+                };
+                let (radius, fill) = self.visuals.get(rn.visual, rn.id);
+                let fl = if rn.ancestor_presented() { flags::ANCESTOR_ANIMATED | (anc_intent << 16) } else { flags::ANIMATED };
+                let child_intent = if rn.ancestor_presented() { anc_intent } else { 0 };
+                Some((
+                    RigidChildPose {
+                        rect,
+                        anchor: Vec2::new(shown.x + 0.5 * shown.w, shown.y + 0.5 * shown.h),
+                        opacity: rn.opacity.clamp(0.0, 1.0),
+                        radius,
+                        fill,
+                        flags: fl,
+                        has_rest,
+                        is_resting: true,
+                    },
+                    [ox64, oy64],
+                    child_intent,
+                    anc_moving,
+                ))
             }
         }
     }
@@ -484,7 +670,7 @@ impl Scene {
         let f = self.resting.nodes[r].display_frame();
         let shown = Rect::new(pose.origin_x64 as f32, pose.origin_y64 as f32, f.w, f.h);
         let rest_r = Rect::new(pose.rest_x64 as f32, pose.rest_y64 as f32, f.w, f.h);
-        let snap = crate::snap::SnapScale::new(self.presented_scale);
+        let snap = self.presented_snap;
         let target = snap.snap_rect(rest_r);
         (target != snap.snap_rect(shown)).then_some(target)
     }
@@ -552,3 +738,7 @@ impl Scene {
 #[cfg(test)]
 #[path = "query_tests.rs"]
 mod resting_query_tests;
+
+#[cfg(test)]
+#[path = "query_pose_tests.rs"]
+mod resting_query_pose_tests;

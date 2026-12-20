@@ -220,7 +220,7 @@ impl Scene {
         #[cfg(not(test))]
         let force_full = false;
         if !force_full && !self.dirty_all && self.dirty_slots.is_empty() {
-            self.presented_scale = scale;
+            self.set_presented_scale(scale);
             if scale_changed && self.resting.live_len() > 0 {
                 self.apply_pending_resting_frames_only();
                 self.emit_resting_on_scale_change();
@@ -295,7 +295,7 @@ impl Scene {
             if self.order_dirty {
                 self.rebuild_order();
             }
-            self.presented_scale = scale;
+            self.set_presented_scale(scale);
             if scale_changed && self.resting.live_len() > 0 {
                 self.apply_pending_resting_frames_only();
                 self.emit_resting_on_scale_change();
@@ -338,7 +338,7 @@ impl Scene {
         if self.order_dirty {
             self.rebuild_order();
         }
-        self.presented_scale = scale;
+        self.set_presented_scale(scale);
         self.resting.mark_all_presented();
     }
 

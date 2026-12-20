@@ -458,16 +458,11 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
 
     #[inline(always)]
     fn try_skip_offscreen_subtree(
-        &mut self,
-        _i: usize,
-        _pinh: &Inh,
-        _pinh_clips: ([f32; 4], [f32; 4]),
-        _pcold_buf: Option<&InhCold>,
-        _parent_cold: u32,
-        _parent_clip_id: u16,
-        _vp: [f32; 4],
-        _s: f32,
-        _tree_order: bool,
+        &mut self, _i: usize, _p0: &rune_motion::Presented, _raw_blur: f32,
+        _origins: &mut crate::runtime::paint::build::pose::PresentedOriginStack,
+        _pinh: &Inh, _pinh_clips: ([f32; 4], [f32; 4]), _pcold_buf: Option<&InhCold>,
+        _parent_cold: u32, _parent_clip_id: u16, _vp: [f32; 4], _s: f32,
+        _snap_scale: rune_motion::snap::SnapScale, _tree_order: bool,
     ) -> Option<usize> {
         None
     }
@@ -839,7 +834,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     fn keep_close(&mut self, _parent: Option<Option<usize>>, _layers: &mut Vec<(usize, usize, usize)>, _active_cache: &mut Option<ActiveCache>, _glyph_count: &mut usize);
     fn keep_end(&mut self);
     fn keep_or_paint(&mut self, _i: usize, _pinh: &Inh, _pinh_clips: ([f32; 4], [f32; 4]), _pcold_buf: Option<&InhCold>, _glyph_count: &mut usize, _tree_order: bool) -> Option<usize>;
-    fn try_skip_offscreen_subtree(&mut self, _i: usize, _pinh: &Inh, _pinh_clips: ([f32; 4], [f32; 4]), _pcold_buf: Option<&InhCold>, _parent_cold: u32, _parent_clip_id: u16, _vp: [f32; 4], _s: f32, _tree_order: bool) -> Option<usize>;
+    fn try_skip_offscreen_subtree(&mut self, _i: usize, _p0: &rune_motion::Presented, _raw_blur: f32, _origins: &mut crate::runtime::paint::build::pose::PresentedOriginStack, _pinh: &Inh, _pinh_clips: ([f32; 4], [f32; 4]), _pcold_buf: Option<&InhCold>, _parent_cold: u32, _parent_clip_id: u16, _vp: [f32; 4], _s: f32, _snap_scale: rune_motion::snap::SnapScale, _tree_order: bool) -> Option<usize>;
     fn try_skip_deferred_cull_run(&mut self, _i: usize, _node_parent: Option<usize>, _vp: [f32; 4], _tree_order: bool) -> Option<usize>;
     fn apply_keep_leaf_splice(&mut self, _i: usize, _delta: isize, _new_insts: &[Instance], _spliced_rev: u64, _shape_flags: crate::runtime::paint::shape::ShapeEmitFlags);
     fn needs_gpu_element_label(&self, why: crate::render::cpu_boot::NeedsGpu, instance_index: Option<usize>) -> Option<String>;

@@ -107,6 +107,7 @@ impl SpatialRigidChild {
     #[doc(hidden)] pub prev_scopes: Vec<SpatialRigidScope>,
     #[doc(hidden)] pub children: Vec<SpatialRigidChild>,
     #[doc(hidden)] pub prev_children: Vec<SpatialRigidChild>,
+    #[doc(hidden)] pub from_scene_scratch: Vec<u32>,
     layout_gen: u64,
     layout_gen_set: bool,
     #[doc(hidden)] pub motion: bool,
@@ -218,6 +219,7 @@ impl SpatialRigidState {
         self.prev_scopes.clear();
         self.children.clear();
         self.prev_children.clear();
+        self.from_scene_scratch.clear();
         self.motion = false;
     }
 
@@ -232,6 +234,7 @@ impl SpatialRigidState {
             + vb(&self.prev_scopes)
             + vb(&self.children)
             + vb(&self.prev_children)
+            + vb(&self.from_scene_scratch)
     }
 
     #[inline]
@@ -242,6 +245,7 @@ impl SpatialRigidState {
             self.prev_scopes = Vec::new();
             self.children = Vec::new();
             self.prev_children = Vec::new();
+            self.from_scene_scratch = Vec::new();
             self.motion = false;
         } else {
             shrink_live_vec(&mut self.promoted, 8, false);
@@ -249,6 +253,7 @@ impl SpatialRigidState {
             shrink_live_vec(&mut self.prev_scopes, 8, false);
             shrink_live_vec(&mut self.children, 64, false);
             shrink_live_vec(&mut self.prev_children, 64, false);
+            shrink_live_vec(&mut self.from_scene_scratch, 64, false);
         }
     }
 }

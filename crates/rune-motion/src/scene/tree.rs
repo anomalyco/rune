@@ -84,8 +84,8 @@ impl Scene {
                 }
                 let n = &self.nodes[i];
                 let shown = Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h);
-                let target = snap_rect(r.rect(), self.presented_scale);
-                (target != snap_rect(shown, self.presented_scale)).then_some(target)
+                let target = self.presented_snap.snap_rect(r.rect());
+                (target != self.presented_snap.snap_rect(shown)).then_some(target)
             }
             SlotRef::Resting(r) => self.resting_rest(r),
         }

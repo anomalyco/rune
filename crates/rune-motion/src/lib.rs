@@ -113,6 +113,8 @@ pub use scene::Mount;
 pub use scene::NodeSpec;
 pub use scene::Phase;
 pub use scene::Presented;
+#[doc(hidden)]
+pub use scene::RigidChildPose;
 pub use scene::Scene;
 pub use scene::Travel;
 pub use scene::WIDTH_LEAD;

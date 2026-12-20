@@ -131,6 +131,11 @@ impl LastPose {
     }
 
     #[inline]
+    pub(super) const fn is_present(self) -> bool {
+        self.phase_tag() == LAST_PHASE_PRESENT
+    }
+
+    #[inline]
     pub(super) const fn parent_intent_bits(self) -> u32 {
         if self.is_presented() {
             ((self.flags >> 8) & 0xff) | ((self.flags >> 16) & 0xff)
@@ -559,6 +564,19 @@ impl Scene {
         self.nodes[i].track_mask = 0;
     }
 
+    #[inline]
+    pub(super) fn set_presented_scale(&mut self, scale: f32) {
+        self.presented_scale = scale;
+        self.presented_snap = SnapScale::new(scale);
+    }
+
+    /// Cached [`SnapScale`] matching the pixel scale at which this scene was last presented.
+    #[inline]
+    #[doc(hidden)]
+    pub fn presented_snap(&self) -> SnapScale {
+        self.presented_snap
+    }
+
     pub(super) fn presented_slot(&self, i: usize) -> Option<Presented> {
         let n = &self.nodes[i];
         if !n.last.is_presented() {
@@ -593,7 +611,7 @@ impl Scene {
         Some(Presented {
             node: n.id,
             parent: (n.parent != NONE).then(|| self.nodes[n.parent as usize].id),
-            rect: snap_rect(shown, self.presented_scale),
+            rect: self.presented_snap.snap_rect(shown),
             opacity: n.last.opacity,
             transform: Transform {
                 translate: Vec2::ZERO,

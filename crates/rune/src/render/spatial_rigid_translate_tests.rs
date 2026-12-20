@@ -608,3 +608,43 @@ fn growth_stack_settled_at_nonpow2_leaves_row_dy_empty_and_opens_spatial_scroll(
         assert_eq!(entry_sid_of(&rt, "vp").map(|(_, k, _)| k), Some(SpatialKind::Scroll));
     });
 }
+
+#[test]
+fn rigid_reconcile_moving_active_parent_and_scratch_rest_cleanup() {
+    struct State { w: Live<f32>, dim: Live<f32> }
+    fn view(st: &State, _: &mut Cx<State>) -> El {
+        let rows = (0..6).map(|i| {
+            let mut child = el().size(40.0, 12.0).fill(rgb(0.92, 0.94, 0.98));
+            if i == 0 {
+                child = child.live_opacity(st.dim.smooth(Spring::new(0.2, 0.0)));
+            }
+            row().key(format!("r{i}")).w_full().max_w(120.0).h(20.0).shrink_by(0.0).fill(palette(i)).child(child)
+        });
+        let vp = col().key("vp").grow(1.0).min_w(0.0).h_full().fill(rgb(0.05, 0.06, 0.08))
+            .scroll(ScrollSpec::default()).child(col().w_full().center().children(rows));
+        let side = el().w(0.0).min_w(0.0).h_full().shrink_by(0.0).live_width(st.w.smooth(Spring::new(0.2, 0.0)));
+        row().size(240.0, 120.0).fill(rgb(0.05, 0.06, 0.08)).child(vp).child(side)
+    }
+    let mk = |en: bool| {
+        with_spatial_nodes_enabled(en, || {
+            let mut rt = Runtime::new(State { w: Live::new(0.0), dim: Live::new(1.0) }, view, (240.0, 120.0), Env::new(true, 1.25));
+            rt.set_paint_keep_copies(true);
+            rt.frame(0.0);
+            rt
+        })
+    };
+    let (mut off, mut on) = (mk(false), mk(true));
+    for step in 0..4 {
+        with_spatial_nodes_enabled(false, || { if step == 0 { off.state.w.set(48.0); off.state.dim.set(0.5); } off.frame(1.0 / 60.0); });
+        with_spatial_nodes_enabled(true, || { if step == 0 { on.state.w.set(48.0); on.state.dim.set(0.5); } on.frame(1.0 / 60.0); });
+        assert_pixels_eq(&render_cpu(&on, 300, 150), &render_cpu(&off, 300, 150), 300, &format!("rigid-step-{step}"));
+    }
+    let sp = &mut on.core_mut().paint.spatial;
+    assert!(sp.rigid.from_scene_scratch.is_empty());
+    sp.rigid.from_scene_scratch.reserve(32);
+    let with_scratch = sp.heap_bytes();
+    assert!(with_scratch >= 32 * core::mem::size_of::<u32>());
+    sp.rigid.rest(true);
+    assert_eq!(sp.rigid.from_scene_scratch.capacity(), 0);
+    assert!(sp.heap_bytes() < with_scratch);
+}

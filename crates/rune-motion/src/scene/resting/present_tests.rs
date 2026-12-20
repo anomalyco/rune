@@ -813,3 +813,122 @@ fn set_changed_snapshot_limit_toggle_clears_or_keeps_changed_ids() {
     s.set_changed_snapshot_limit(Some(2));
     assert_eq!(s.changed_ids(), &[NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5), NodeId(6)]);
 }
+
+#[test]
+fn present_mixed_sparse_tail_batching_matches_eager_and_capped_bfs() {
+    // Deep resting forest under two active parents (`a1` with `Intent::OPACITY`, `a2` with no
+    // intent) plus a third resting branch with pending frames and newly mounted children, plus a
+    // clean active root so `present_mixed_sparse` (`!dirty_all`) drains into `drain_mixed_resting_tail`.
+    let build = |eager: bool, limit: Option<usize>| -> (Scene, Vec<NodeId>, u32) {
+        let mut s = Scene::new();
+        s.set_pixel_scale(1.052_083_4);
+        s.set_changed_snapshot_limit(limit);
+        let (r, a1, a2) = (NodeId(1), NodeId(2), NodeId(3));
+        s.insert(r, NodeSpec::new(Rect::new(0.0, 0.0, 800.0, 600.0)), Mount::Initial);
+        s.insert(a1, NodeSpec::new(Rect::new(10.0, 10.0, 300.0, 500.0)).parent(r), Mount::Initial);
+        s.insert(a2, NodeSpec::new(Rect::new(320.0, 10.0, 300.0, 500.0)).parent(r), Mount::Initial);
+        let mut ids = vec![r, a1, a2];
+        let mut add = |s: &mut Scene, id: NodeId, parent: NodeId, pslot: Option<u32>, frame: Rect| -> Option<u32> {
+            ids.push(id);
+            if eager {
+                s.insert(id, NodeSpec::new(frame).parent(parent), Mount::Initial);
+                None
+            } else {
+                Some(s.insert_lazy_resting(
+                    id, Some(parent), pslot, frame, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+                ))
+            }
+        };
+        let mut a1_first_slot = 0u32;
+        let mut next_id = 10u64;
+        for parent in [a1, a2] {
+            for b in 0..4u64 {
+                let bid = NodeId(next_id);
+                next_id += 1;
+                let bs = add(&mut s, bid, parent, None, Rect::new(4.0, (b as f32) * 30.0, 200.0, 24.0));
+                if parent == a1 && b == 0 {
+                    a1_first_slot = bs.unwrap_or(0);
+                }
+                for c in 0..3u64 {
+                    let cid = NodeId(next_id);
+                    next_id += 1;
+                    let cs = add(&mut s, cid, bid, bs, Rect::new((c as f32) * 20.0, 2.0, 18.0, 16.0));
+                    for g in 0..2u64 {
+                        let gid = NodeId(next_id);
+                        next_id += 1;
+                        let _ = add(&mut s, gid, cid, cs, Rect::new((g as f32) * 6.0, 1.0, 5.0, 10.0));
+                    }
+                }
+            }
+        }
+        s.frame_at(0.0);
+        (s, ids, a1_first_slot)
+    };
+
+    let (mut eager, ids, _) = build(true, None);
+    let (mut mix_u, _, b0_u) = build(false, None);
+    let (mut mix_c, _, b0_c) = build(false, Some(4));
+
+    // Mount a fresh unpresented resting child beneath `NodeId(10)` (first child of `a1`),
+    // animate `a1` opacity (cascades `Intent::OPACITY`), move `a1`, and counter-slide `NodeId(10)`.
+    let new_id = NodeId(999);
+    eager.insert(new_id, NodeSpec::new(Rect::new(1.0, 2.0, 10.0, 10.0)).parent(NodeId(10)), Mount::Initial);
+    for (s, b0) in [(&mut mix_u, b0_u), (&mut mix_c, b0_c)] {
+        s.insert_lazy_resting(
+            new_id, Some(NodeId(10)), Some(b0), Rect::new(1.0, 2.0, 10.0, 10.0),
+            1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+        );
+    }
+    for s in [&mut eager, &mut mix_u, &mut mix_c] {
+        s.animate(NodeId(2), prop::OPACITY, 0.4, Spring::SMOOTH);
+        s.land_frame(NodeId(2), Rect::new(22.0, 10.0, 300.0, 500.0));
+        s.land_frame(NodeId(10), Rect::new(-8.0, 0.0, 200.0, 24.0)); // counter-slides +12 -> -12
+        s.land_frame(NodeId(12), Rect::new(3.0, 1.0, 5.0, 10.0)); // deep pending frame in tail
+        s.land_frame(NodeId(3), Rect::new(330.0, 10.0, 300.0, 500.0));
+        s.frame_at(1.0 / 60.0);
+    }
+    assert!(mix_u.is_resting(NodeId(10)) && mix_u.is_resting(NodeId(12)) && mix_u.is_resting(new_id));
+    assert!(mix_u.resting.batch_queue.capacity() > 0, "expected mixed tail batch handoff");
+    // `insert_lazy_resting` skips emitting newly mounted (unpresented) nodes on their first frame,
+    // adopting them in O(1) via `mark_all_presented` (whereas `eager.insert` emits `new_id`).
+    assert!(!mix_u.changed().iter().any(|p| p.node == new_id));
+    assert!(!mix_u.paint_changed().contains(&new_id));
+    let exp_changed: Vec<&Presented> = eager.changed().iter().filter(|p| p.node != new_id).collect();
+    let exp_paint: Vec<NodeId> = eager.paint_changed().iter().copied().filter(|&id| id != new_id).collect();
+    assert_eq!((eager.changed().len(), exp_changed.len(), mix_u.changed().len()), (83, 82, 82));
+    for (lp, &ep) in mix_u.changed().iter().zip(&exp_changed) {
+        assert_presented_bits_eq(lp, ep, "mixed-tail-unbounded");
+    }
+    assert_eq!(mix_u.paint_changed(), exp_paint.as_slice());
+    // Deep grandchild under `a1` must retain `Intent::OPACITY`; grandchild under `a2` must not.
+    let a1_deep = mix_u.changed().iter().find(|p| p.node == NodeId(12)).expect("a1 deep");
+    assert_ne!((a1_deep.flags >> 16) & Intent::OPACITY, 0);
+    let a2_deep = mix_u.changed().iter().find(|p| p.node == NodeId(52)).expect("a2 deep");
+    assert_eq!((a2_deep.flags >> 16) & Intent::OPACITY, 0);
+
+    // Truncated (`Some(4)`) matches exact `changed_ids`, `paint_changed`, and first 4 snapshots.
+    assert_eq!(mix_c.changed().len(), 4);
+    assert!(mix_c.changed_snapshots_truncated());
+    for (cp, &ep) in mix_c.changed().iter().zip(exp_changed.iter().take(4)) {
+        assert_presented_bits_eq(cp, ep, "mixed-tail-cap4");
+    }
+    let exp_ids: Vec<NodeId> = exp_changed.iter().map(|p| p.node).collect();
+    assert_eq!(mix_c.changed_ids(), exp_ids.as_slice());
+    assert_eq!(mix_c.paint_changed(), exp_paint.as_slice());
+
+    // Newly mounted child is adopted on the frame and matches eager pose (including intent).
+    for &id in ids.iter().chain(core::iter::once(&new_id)) {
+        assert_presented_bits_eq(&mix_u.presented(id).unwrap(), &eager.presented(id).unwrap(), "pose-u");
+        assert_presented_bits_eq(&mix_c.presented(id).unwrap(), &eager.presented(id).unwrap(), "pose-c");
+    }
+
+    // Second frame: size-only change on `a1` keeps `paint_changed` free of unmoved descendants.
+    for s in [&mut eager, &mut mix_u, &mut mix_c] {
+        s.land_frame(NodeId(2), Rect::new(22.0, 10.0, 310.0, 500.0));
+        s.frame_at(2.0 / 60.0);
+    }
+    assert_eq!(mix_u.changed().len(), eager.changed().len());
+    assert_eq!(mix_u.paint_changed(), eager.paint_changed());
+    assert_eq!(mix_c.changed_ids(), eager.changed().iter().map(|p| p.node).collect::<Vec<_>>().as_slice());
+    assert_eq!(mix_c.paint_changed(), eager.paint_changed());
+}

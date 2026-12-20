@@ -104,7 +104,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             };
             let presented_opt = origin_stack.get(&self.scene, i, node_id, node_parent, next_is_child);
             let Some(mut p) = presented_opt else { continue };
-            if !blur_allowed { p.blur = 0.0; }
+            let raw_blur = p.blur; if !blur_allowed { p.blur = 0.0; }
             let masked_pose = has_snapshot.then(|| self.paint.fast.get().and_then(|fast| fast.snapshot.as_deref()).and_then(|rec| rec.masked_pose(i))).flatten();
             let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
             if let Some(mp) = masked_pose {
@@ -152,7 +152,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             if fallback_baked.is_none()
                 && !(self.tree.has_retained_layer && self.is_lazy_chrome_arm_node(i))
                 && let Some(len) = self.keep_or_paint(i, &pinh, pinh_clips, pcold_buf.as_ref(), &mut glyph_count, tree_order)
-                    .or_else(|| (!self.paint.spatial.is_owner_of_top(i)).then(|| self.try_skip_offscreen_subtree(i, &pinh, pinh_clips, pcold_buf.as_ref(), parent_cold, parent_clip_id, node_vp, s, tree_order)).flatten())
+                    .or_else(|| (!self.paint.spatial.is_owner_of_top(i)).then(|| self.try_skip_offscreen_subtree(i, &p, raw_blur, &mut origin_stack, &pinh, pinh_clips, pcold_buf.as_ref(), parent_cold, parent_clip_id, node_vp, s, snap_scale, tree_order)).flatten())
             {
                 if self.tree.has_sticky && self.tree.has_retained_layer { self.close_retained_stationary_span_if_node(i); }
                 skip_to = paint_index + len;
