@@ -538,6 +538,7 @@ fn step_non_commit_triple<S: 'static>(
 fn fast_clean_own_runs_with_text_mark_and_cache_layer() {
     struct State {
         handle: RetainedRegion,
+        peer: RetainedRegion,
         white: bool,
         cached: bool,
         mark: Option<String>,
@@ -557,6 +558,10 @@ fn fast_clean_own_runs_with_text_mark_and_cache_layer() {
                 })
             })
             .size(16.0, 16.0);
+        let peer = s
+            .peer
+            .view("peer", |_: &State, _| el().size(8.0, 8.0).key("peer-leaf"))
+            .size(8.0, 8.0);
         let mut cached = el()
             .key("cached")
             .size(24.0, 24.0)
@@ -578,6 +583,7 @@ fn fast_clean_own_runs_with_text_mark_and_cache_layer() {
             .child(el().key("plain").size(8.0, 8.0).fill(Color::BLACK))
             .child(cached)
             .child(lamp)
+            .child(peer)
             .children((0..4).map(|i| el().key(format!("post-{i}")).size(8.0, 8.0)))
     }
 
@@ -585,6 +591,7 @@ fn fast_clean_own_runs_with_text_mark_and_cache_layer() {
         let mut rt = Runtime::new(
             State {
                 handle: RetainedRegion::new(),
+                peer: RetainedRegion::new(),
                 white: false,
                 cached: true,
                 mark: None,
@@ -637,12 +644,15 @@ fn fast_clean_own_runs_with_text_mark_and_cache_layer() {
         assert_paint_parity(rt, &rt_fresh, false, &format!("non-commit {mode}"));
     }
 
-    // Frame 3: retained splice commit keeps `fast_clean_own` across matching cached spans.
+    // Frame 3: two-region retained splice keeps `fast_clean_own` across matching cached spans
+    // (single-region same-size splices hit the pre-existing `retained/inplace.rs` path, whose
+    // exterior `ReusedSpan`s emit `moved: false` and leave `clean_spans` empty).
     for rt in [&mut rt_verify, &mut rt_copy] {
         rt.update_retained(|s, tx| {
             s.white = true;
             tx.instant();
             assert!(s.handle.invalidate());
+            assert!(s.peer.invalidate());
         });
         rt.frame(DT);
     }
@@ -653,6 +663,8 @@ fn fast_clean_own_runs_with_text_mark_and_cache_layer() {
     rt_fresh.core_mut().paint.keep.or_insert().off_once = true;
     rt_fresh.frame(DT);
     for (mode, rt) in [("verify", &rt_verify), ("copy", &rt_copy)] {
+        assert_eq!(rt.retained_stats().splices, 1, "splice {mode}: splices");
+        assert_eq!(rt.retained_stats().fallbacks, 0, "splice {mode}: fallbacks");
         let k = rt.core().paint.keep.or_init();
         assert!(k.on && k.last_same_topo_fast && k.last_clean_span_fast, "splice {mode}");
         assert_eq!(rt.paint_keep_mismatches(), 0, "splice {mode}: mismatches");
