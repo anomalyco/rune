@@ -33,7 +33,7 @@ pub use diagram::{
 pub use fill::Census;
 #[doc(hidden)] pub use fill::fill_mask;
 #[doc(hidden)]
-pub use fill::{RowGroupsScratch, fill_shared, share_rows, share_rows_into};
+pub use fill::{RowGroupsScratch, fill_shared, fill_shared_arena, share_rows, share_rows_into};
 #[doc(hidden)]
 pub use lanes::{F4, F8, Lanes, Portable};
 #[doc(hidden)] pub use store::{Found, Glyph, Key};
