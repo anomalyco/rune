@@ -3,7 +3,7 @@
 //!
 //! Kept free of Objective-C imports so unit tests run natively on both Windows/Linux and macOS.
 
-use crate::input::host_events::{CompactOptF32, WheelInput};
+use crate::input::host_events::{CompactOptF32, WheelInput, WheelSourceKind};
 use crate::popup::{
     PopupAnchorRect, PopupPlacement, sanitize_scale_factor, sanitize_shadow_insets,
 };
@@ -381,5 +381,6 @@ impl MacScreenMetrics {
         precise,
         notch,
         pinch: false,
+        source: WheelSourceKind::Known,
     }
 }

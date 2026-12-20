@@ -545,11 +545,12 @@ impl OverlayCore {
         app: &mut dyn OverlayApp,
         delta: winit::event::MouseScrollDelta,
         phase: winit::event::TouchPhase,
+        source: winit::event::MouseScrollSource,
     ) {
         if self.pointer_owner.step(OwnershipEvent::Wheel(InputSource::Native)).is_empty() { return; }
         let scale = self.live_scale().unwrap_or(1.0);
         let (phase, cancelled) = host_events::gesture_step(phase);
-        host_events::wheel_step(app.rt_mut(), delta, phase, cancelled, scale, self.mods);
+        host_events::wheel_step_with_source(app.rt_mut(), delta, source, phase, cancelled, scale, self.mods);
         self.dirty = true;
         self.release_frame_hold();
     }

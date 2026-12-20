@@ -35,7 +35,7 @@ fn is_pinch_wheel_mods(mods: crate::Mods) -> bool {
         Some((x, y)) if input.pinch && is_pinch_wheel_mods(input.mods) && rt.pinch_wheel(x, y, input.dy, input.ticks.get()) => WheelOutcome::Pinched,
         Some((x, y)) => {
             let zoom = rt.zoom();
-            rt.wheel_event(
+            rt.wheel_event_with_source(
                 crate::WheelEvent::new(input.dx / zoom, input.dy / zoom)
                     .at(x, y)
                     .mods(input.mods)
@@ -47,6 +47,8 @@ fn is_pinch_wheel_mods(mods: crate::Mods) -> bool {
                     .ticks_x(input.ticks_x.get())
                     .unrouted_dy(input.unrouted_dy.map(|dy| dy / zoom))
                     .page(input.page),
+                input.source.is_known(),
+                input.source.is_sub_detent(),
             );
             WheelOutcome::Scrolled
         }
@@ -75,6 +77,8 @@ struct DeltaConfig {
     points: f32,
     vertical_points: f32,
     #[doc(hidden)] pub page: bool,
+    source: MouseScrollSource,
+    source_kind: WheelSourceKind,
     is_macos: bool,
     is_win_or_linux: bool,
     #[doc(hidden)] pub pinch: bool,
@@ -105,7 +109,7 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
         MouseScrollDelta::LineDelta(x, y) => (CompactOptF32::some(clean_zero(x)), CompactOptF32::some(clean_zero(y))),
         MouseScrollDelta::PixelDelta(_) => (CompactOptF32::NONE, CompactOptF32::NONE),
     };
-    let notch = line_delta_is_notch(delta, cfg.is_macos, cfg.is_win_or_linux);
+    let notch = line_delta_is_notch_for_source(delta, cfg.source, cfg.is_macos, cfg.is_win_or_linux);
     WheelInput {
         dx: clean_zero(dx),
         dy: clean_zero(dy),
@@ -119,6 +123,7 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
         precise,
         notch,
         pinch: cfg.pinch,
+        source: cfg.source_kind,
     }
 }
 
@@ -169,6 +174,7 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
         precise: false,
         notch,
         pinch: false,
+        source: WheelSourceKind::Unknown,
     }
 }
 
@@ -228,6 +234,8 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
             points,
             vertical_points: points,
             page: false,
+            source: MouseScrollSource::Unknown,
+            source_kind: WheelSourceKind::Unknown,
             is_macos: is_mac,
             is_win_or_linux: !is_mac,
             pinch: false,
@@ -307,7 +315,7 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
         return (outcome != WheelOutcome::Ignored, None);
     }
     let zoom = rt.zoom();
-    let (redraw, claimed) = rt.web_wheel_event(
+    let (redraw, claimed) = rt.web_wheel_event_with_source(
         crate::WheelEvent::new(input.dx / zoom, input.dy / zoom)
             .at(x, y)
             .mods(input.mods)
@@ -319,6 +327,8 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
             .ticks_x(input.ticks_x.get())
             .unrouted_dy(input.unrouted_dy.map(|dy| dy / zoom))
             .page(input.page),
+        input.source.is_known(),
+        input.source.is_sub_detent(),
     );
     (redraw, Some(claimed))
 }
@@ -335,8 +345,45 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
 /// precision touchpad sends fractions (the run decides, `WheelLock::notched`).
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[doc(hidden)] pub fn line_delta_is_notch(delta: MouseScrollDelta, is_macos: bool, is_win_or_linux: bool) -> bool {
+    line_delta_is_notch_for_source(delta, MouseScrollSource::Unknown, is_macos, is_win_or_linux)
+}
+
+/// Maps a backend [`MouseScrollSource`] and platform flags to [`WheelSourceKind`].
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[inline]
+#[doc(hidden)] pub const fn wheel_source_kind(
+    source: MouseScrollSource,
+    is_macos: bool,
+    is_win_or_linux: bool,
+) -> WheelSourceKind {
+    if is_macos {
+        WheelSourceKind::Known
+    } else if is_win_or_linux && matches!(source, MouseScrollSource::Wheel) {
+        WheelSourceKind::HiResWheel
+    } else if !matches!(source, MouseScrollSource::Unknown) {
+        WheelSourceKind::Known
+    } else {
+        WheelSourceKind::Unknown
+    }
+}
+
+/// Variant of [`line_delta_is_notch`] using an explicit physical [`MouseScrollSource`].
+///
+/// On Windows and Linux, a known [`MouseScrollSource::Wheel`] eases fractional `LineDelta`
+/// packets (high-resolution sub-detent wheels), a known [`MouseScrollSource::Touchpad`] stays
+/// direct 1:1 even on whole lines, and [`MouseScrollSource::Unknown`] keeps the integrality
+/// fallback (`x.fract() == 0.0 && y.fract() == 0.0`).
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[doc(hidden)] pub fn line_delta_is_notch_for_source(
+    delta: MouseScrollDelta,
+    source: MouseScrollSource,
+    is_macos: bool,
+    is_win_or_linux: bool,
+) -> bool {
     match delta {
         MouseScrollDelta::LineDelta(_, _) if is_macos => true,
+        MouseScrollDelta::LineDelta(_, _) if is_win_or_linux && source == MouseScrollSource::Wheel => true,
+        MouseScrollDelta::LineDelta(_, _) if is_win_or_linux && source == MouseScrollSource::Touchpad => false,
         MouseScrollDelta::LineDelta(x, y) if is_win_or_linux => x.fract() == 0.0 && y.fract() == 0.0,
         _ => false,
     }
@@ -361,6 +408,20 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
 #[doc(hidden)] pub fn wheel_from_delta_with_cancel(
     rt: &mut RuntimeCore,
     delta: MouseScrollDelta,
+    phase: crate::GesturePhase,
+    cancelled: bool,
+    scale: f32,
+    mods: crate::Mods,
+) -> WheelOutcome {
+    wheel_from_delta_with_source(rt, delta, MouseScrollSource::Unknown, phase, cancelled, scale, mods)
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[doc(hidden)] pub fn wheel_from_delta_with_source(
+    rt: &mut RuntimeCore,
+    delta: MouseScrollDelta,
+    source: MouseScrollSource,
     phase: crate::GesturePhase,
     cancelled: bool,
     scale: f32,
@@ -394,6 +455,15 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
             points,
             vertical_points,
             page,
+            source,
+            source_kind: wheel_source_kind(
+                source,
+                cfg!(target_os = "macos"),
+                cfg!(any(
+                    target_os = "windows",
+                    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+                )),
+            ),
             is_macos: cfg!(target_os = "macos"),
             is_win_or_linux: cfg!(any(
                 target_os = "windows",
@@ -435,6 +505,8 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
             points,
             vertical_points,
             page,
+            source: MouseScrollSource::Unknown,
+            source_kind: WheelSourceKind::Unknown,
             is_macos: false,
             is_win_or_linux: true,
             pinch: true,
@@ -468,7 +540,23 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
     scale: f32,
     mods: ModifiersState,
 ) {
-    let _ = wheel_from_delta_with_cancel(rt, delta, phase, cancelled, scale, map_mods(mods));
+    wheel_step_with_source(rt, delta, MouseScrollSource::Unknown, phase, cancelled, scale, mods);
+}
+
+/// Translates a winit `MouseWheel` event with its physical [`MouseScrollSource`], preserving
+/// `cancelled` from `TouchPhase::Cancelled`.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[doc(hidden)] pub fn wheel_step_with_source(
+    rt: &mut RuntimeCore,
+    delta: MouseScrollDelta,
+    source: MouseScrollSource,
+    phase: crate::GesturePhase,
+    cancelled: bool,
+    scale: f32,
+    mods: ModifiersState,
+) {
+    let _ = wheel_from_delta_with_source(rt, delta, source, phase, cancelled, scale, map_mods(mods));
 }
 
 /// Translates a phased, pixel-precise OS touchpad scroll delta (physical pixels) with an

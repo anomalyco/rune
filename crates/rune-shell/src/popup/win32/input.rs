@@ -27,7 +27,7 @@ use rune_win32::Win32::UI::WindowsAndMessaging::{
     WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
-use crate::input::host_events::{CompactOptF32, WheelInput};
+use crate::input::host_events::{CompactOptF32, WheelInput, WheelSourceKind};
 use crate::popup::{PopupAnchorRect, PopupId, PopupInputKind, sanitize_scale_factor};
 use crate::{GesturePhase, Key, KeyEvent, KeyModifierState, Mods, PhysicalKeyCode, PointerButton};
 
@@ -459,6 +459,7 @@ fn win32_wheel_input(wparam: WPARAM, horizontal: bool) -> WheelInput {
         precise: false,
         notch: raw_delta.fract() == 0.0,
         pinch: true,
+        source: WheelSourceKind::Unknown,
     }
 }
 

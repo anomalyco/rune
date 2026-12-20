@@ -6,7 +6,7 @@
 
 #![cfg_attr(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")), allow(dead_code))]
 
-use crate::input::host_events::{CompactOptF32, WheelInput};
+use crate::input::host_events::{CompactOptF32, WheelInput, WheelSourceKind};
 use crate::machine::Effects;
 use crate::popup::{PopupAnchorRect, PopupId};
 use crate::{GesturePhase, KeyModifierState, Mods, PointerButton};
@@ -778,6 +778,7 @@ impl X11CapturedButtons {
                 precise: false,
                 notch: true,
                 pinch: true,
+                source: WheelSourceKind::Known,
             }))
         }
         8 => Some(X11ButtonAction::Pointer(PointerButton::Back)),

@@ -62,7 +62,7 @@ mod wayland_tests {
     use rune_wayland::protocol::wl_pointer::AxisSource;
 
     use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
-    use crate::event::{MouseScrollDelta, TouchPhase};
+    use crate::event::{MouseScrollDelta, MouseScrollSource, TouchPhase};
     use crate::unix::wayland::output::{remove_monitor, upsert_monitor};
     use crate::unix::wayland::seat::axis::{
         AxisFrame, PendingAxisFrame, translate_axis_frame, value120_to_lines,
@@ -252,9 +252,9 @@ mod wayland_tests {
             vertical: AxisFrame { absolute: 15.0, discrete: 0, value120: 60, stop: false },
             source: Some(AxisSource::Wheel),
         };
-        let (delta, out_phase) = translate_axis_frame(wheel, 2.0, true, &mut phase).unwrap();
+        let (delta, out_phase, source) = translate_axis_frame(wheel, 2.0, true, &mut phase).unwrap();
         assert_eq!(delta, MouseScrollDelta::LineDelta(0.0, -0.5));
-        assert_eq!(out_phase, TouchPhase::Moved);
+        assert_eq!((out_phase, source), (TouchPhase::Moved, MouseScrollSource::Wheel));
         assert_eq!(phase, TouchPhase::Ended);
 
         let finger = PendingAxisFrame {
@@ -262,10 +262,10 @@ mod wayland_tests {
             vertical: AxisFrame { absolute: 2.0, discrete: 0, value120: 0, stop: false },
             source: Some(AxisSource::Finger),
         };
-        let (delta, out_phase) = translate_axis_frame(finger, 2.0, true, &mut phase).unwrap();
+        let (delta, out_phase, source) = translate_axis_frame(finger, 2.0, true, &mut phase).unwrap();
         // -2.0 * 12.0 * scale(2.0) = -48.0 physical px
         assert_eq!(delta, MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -48.0)));
-        assert_eq!(out_phase, TouchPhase::Started);
+        assert_eq!((out_phase, source), (TouchPhase::Started, MouseScrollSource::Touchpad));
         assert_eq!(phase, TouchPhase::Started);
 
         let stop = PendingAxisFrame {
@@ -273,8 +273,8 @@ mod wayland_tests {
             vertical: AxisFrame { absolute: 0.0, discrete: 0, value120: 0, stop: true },
             source: Some(AxisSource::Finger),
         };
-        let (_, end_phase) = translate_axis_frame(stop, 2.0, true, &mut phase).unwrap();
-        assert_eq!(end_phase, TouchPhase::Ended);
+        let (_, end_phase, end_source) = translate_axis_frame(stop, 2.0, true, &mut phase).unwrap();
+        assert_eq!((end_phase, end_source), (TouchPhase::Ended, MouseScrollSource::Touchpad));
         assert_eq!(phase, TouchPhase::Ended);
     }
 }

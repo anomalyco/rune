@@ -359,7 +359,7 @@ impl RuntimeCore {
                 .at(x, y)
                 .momentum(momentum)
                 .time(Some(self.event_time_for(false)));
-            if self.dismiss_modal_on_wheel(self.scroll.wheel_gesture(), ev, phased) {
+            if self.dismiss_modal_on_wheel(self.scroll.wheel_gesture(), ev, phased, false) {
                 return;
             }
         }
@@ -386,7 +386,7 @@ impl RuntimeCore {
         momentum: bool,
         start: crate::runtime::gesture_dispatch::WheelStart,
     ) {
-        self.wheel_from_inner(x, y, dy, mods, phased, momentum, start, false);
+        self.wheel_from_inner(x, y, dy, mods, phased, momentum, start, false, None);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -399,7 +399,7 @@ impl RuntimeCore {
         phased: bool,
         momentum: bool,
         start: crate::runtime::gesture_dispatch::WheelStart,
-        snap_rigid: bool,
+        snap_rigid: bool, ticks: Option<f32>,
     ) {
         if !x.is_finite() || !y.is_finite() || !dy.is_finite() { return; }
         if phased && !snap_rigid && self.uses_host_trackpad()
@@ -423,6 +423,10 @@ impl RuntimeCore {
             }
             return;
         };
+        let (dy, snap_rem) = if snap_rigid {
+            let Some((d, rem)) = self.consume_wheel_snap_delta(id, false, -f64::from(dy), ticks, now) else { return; };
+            (-d as f32, rem)
+        } else { (dy, (0.0, 0.0, f64::NEG_INFINITY)) };
         self.cancel_glide_reveal_for(id);
         self.interrupt_scroll_coast(Some((id, false)));
         let track_hand = self.tracks_hand_scroll_hover();
@@ -460,6 +464,7 @@ impl RuntimeCore {
         }
         if moved || interrupted_motion {
             self.note_wheel_direct_snap(id, false, before, -f64::from(dy), phased);
+            self.restore_wheel_snap_accum(id, false, snap_rem);
         }
         if moved && snap_rigid {
             crate::runtime::hooks::paint::snap_rigid_y(&mut self.paint, id);
@@ -592,9 +597,11 @@ impl RuntimeCore {
             .map(|id| (id, true))
             .or_else(|| self.wheel_target(x, y, dy, start).map(|id| (id, false)));
         let Some((id, held)) = picked else {
+            self.clear_blocked_wheel_snaps(x, y, false, start, None, f64::from(dy), false);
             self.scroll.end_wheel_vertical();
             return None;
         };
+        if !held { self.clear_blocked_wheel_snaps(x, y, false, start, Some(id), f64::from(dy), false); }
         let stick = self
             .tree
             .node_index
@@ -667,14 +674,14 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn wheel_notch(
         &mut self, x: f32, y: f32, dy: f32, mods: crate::Mods,
         phased: bool, start: crate::runtime::gesture_dispatch::WheelStart,
-    ) { self.wheel_notch_with(x, y, dy, mods, phased, start, self.scroll.wheel_curve()); }
+    ) { self.wheel_notch_with(x, y, dy, mods, phased, start, self.scroll.wheel_curve(), None); }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn wheel_notch_with(
         &mut self, x: f32, y: f32, dy: f32, mods: crate::Mods,
-        phased: bool, start: crate::runtime::gesture_dispatch::WheelStart, curve_cfg: crate::WheelCurve,
+        phased: bool, start: crate::runtime::gesture_dispatch::WheelStart, curve_cfg: crate::WheelCurve, ticks: Option<f32>,
     ) {
         if !x.is_finite() || !y.is_finite() || !dy.is_finite() { return; }
-        if !self.wheel_glides() { self.wheel_from_inner(x, y, dy, mods, phased, false, start, true); return; }
+        if !self.wheel_glides() { self.wheel_from_inner(x, y, dy, mods, phased, false, start, true, ticks); return; }
         let Some(WheelPick {
             now,
             id,
@@ -706,17 +713,8 @@ impl RuntimeCore {
         if offset_bad { st.offset = base; curve = scroll_wheel::WheelEase::still(base, curve_cfg); }
         let next = base - f64::from(dy);
         let raw_to = if next.is_finite() { next.clamp(0.0, max) } else { base };
-        let to = self.tree.node_index.get(&id).copied().map_or(raw_to, |vi| {
-            self.snap_step_target(
-                vi,
-                false,
-                base,
-                raw_to,
-                max,
-                (-f64::from(dy)).signum(),
-                dy != 0.0,
-            )
-        });
+        let to = self.tree.node_index.get(&id).copied()
+            .map_or(raw_to, |vi| self.snap_wheel_notch_target(vi, id, false, base, -f64::from(dy), max, ticks, now));
         let track_hand = self.tracks_hand_scroll_hover();
         let Some(st) = self.scroll.scrolls.get_mut(&id) else {
             self.wheel_input_begins();

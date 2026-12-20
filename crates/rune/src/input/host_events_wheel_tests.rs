@@ -59,7 +59,7 @@ fn send_wheel_for_platform(
             cancelled: false,
             precise,
             notch,
-            pinch: true,
+            pinch: true, source: WheelSourceKind::Unknown,
         },
     );
 }
@@ -264,7 +264,7 @@ fn web_firefox_line_delta_notches_ease_on_wheel_curve_and_pixel_deltas_stay_dire
         let notch = line_delta_is_notch(delta, is_mac, !is_mac);
         let input = WheelInput {
             dx, dy, ticks: CompactOptF32::NONE, ticks_x: CompactOptF32::NONE, unrouted_dy: None, page: false, mods: crate::Mods::default(),
-            phase: GesturePhase::Moved, cancelled: false, precise, notch, pinch: false,
+            phase: GesturePhase::Moved, cancelled: false, precise, notch, pinch: false, source: WheelSourceKind::Unknown,
         };
         web_wheel(rt, input, false, false)
     };
@@ -746,7 +746,7 @@ fn ctrl_wheel_line_delta_uses_chrome_notch_step_and_keeps_pixel_delta_scale() {
     // Horizontal line-delta wheel does not pinch.
     wheel(rt.core_mut(), MouseScrollDelta::LineDelta(1.0, 0.0), GesturePhase::Moved, 1.0, ModifiersState::CONTROL);
     let ctrl = crate::Mods { ctrl: true, ..crate::Mods::default() };
-    let pinch_in = |dx, dy, ticks, page, precise, notch| WheelInput { dx, dy, ticks: CompactOptF32::from_option(ticks), ticks_x: CompactOptF32::NONE, unrouted_dy: None, page, mods: ctrl, phase: GesturePhase::Moved, cancelled: false, precise, notch, pinch: true };
+    let pinch_in = |dx, dy, ticks, page, precise, notch| WheelInput { dx, dy, ticks: CompactOptF32::from_option(ticks), ticks_x: CompactOptF32::NONE, unrouted_dy: None, page, mods: ctrl, phase: GesturePhase::Moved, cancelled: false, precise, notch, pinch: true, source: WheelSourceKind::Unknown };
     if cfg!(target_os = "macos") {
         rt.frame(0.0);
         assert!(rt.state.pinches.is_empty(), "macOS Ctrl+wheel must not synthesize pinch_wheel");
@@ -859,7 +859,7 @@ fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify()
                 cancelled: false,
                 precise: false,
                 notch: true,
-                pinch: true,
+                pinch: true, source: WheelSourceKind::Unknown,
             },
         ),
         WheelOutcome::Scrolled,
@@ -889,7 +889,7 @@ fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify()
                 cancelled: false,
                 precise: false,
                 notch: true,
-                pinch: false,
+                pinch: false, source: WheelSourceKind::Unknown,
             },
         ),
         WheelOutcome::Scrolled,
@@ -931,7 +931,7 @@ fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify()
                 cancelled: false,
                 precise: false,
                 notch: true,
-                pinch: true,
+                pinch: true, source: WheelSourceKind::Unknown,
             },
         ),
         WheelOutcome::Pinched,

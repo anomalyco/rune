@@ -1,4 +1,4 @@
-//! XInput2 extension (`"XInputExtension"`, 3 requests + XI2 device/raw/enter event types).
+//! XInput2 extension (`"XInputExtension"`, 4 requests + XI2 device/raw/enter event types).
 
 use core::ops::{BitOr, BitOrAssign};
 
@@ -190,6 +190,11 @@ pub struct XIQueryDeviceReply {
     pub infos: Vec<XIDeviceInfo>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XIListPropertiesReply {
+    pub properties: Vec<u32>,
+}
+
 // --- XI2 Events ---
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -334,6 +339,19 @@ impl XcbConn {
         wr_u16(&mut hdr, 4, deviceid);
         self.send_reply(&hdr, &[], parse_xi_query_device)
     }
+
+    /// XInput2 minor 56: `XIListProperties`.
+    pub fn xinput_xi_list_properties(
+        &self,
+        deviceid: DeviceId,
+    ) -> Result<ReplyCookie<'_, XIListPropertiesReply>, ConnectionError> {
+        let maj = self.ext_opcode(X11_EXTENSION_NAME)?;
+        let mut hdr = [0u8; 8];
+        hdr[0] = maj;
+        hdr[1] = 56;
+        wr_u16(&mut hdr, 4, deviceid);
+        self.send_reply(&hdr, &[], parse_xi_list_properties)
+    }
 }
 
 fn parse_xi_query_version(buf: &[u8]) -> Result<XIQueryVersionReply, ParseError> {
@@ -399,4 +417,17 @@ pub(crate) fn parse_xi_query_device(buf: &[u8]) -> Result<XIQueryDeviceReply, Pa
         infos.push(XIDeviceInfo { deviceid, type_, attachment, enabled, name, classes });
     }
     Ok(XIQueryDeviceReply { infos })
+}
+
+pub(crate) fn parse_xi_list_properties(buf: &[u8]) -> Result<XIListPropertiesReply, ParseError> {
+    if buf.len() < 32 {
+        return Err(ParseError::InsufficientData);
+    }
+    let num_properties = usize::from(rd_u16(buf, 8)?);
+    let count = check_capacity(buf.len() - 32, num_properties, 4)?;
+    let mut properties = Vec::with_capacity(count);
+    for i in 0..count {
+        properties.push(rd_u32(buf, 32 + i * 4)?);
+    }
+    Ok(XIListPropertiesReply { properties })
 }

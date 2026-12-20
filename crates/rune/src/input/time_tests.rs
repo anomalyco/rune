@@ -87,7 +87,8 @@ fn window_events_classify_every_live_user_input_kind() {
     use std::path::PathBuf;
     use winit::dpi::{PhysicalPosition, PhysicalSize};
     use winit::event::{
-        DeviceId, ElementState, Ime as WinitIme, Modifiers, MouseButton, MouseScrollDelta, Touch,
+        DeviceId, ElementState, Ime as WinitIme, Modifiers, MouseButton, MouseScrollDelta,
+        MouseScrollSource, Touch,
         TouchPhase as WinitTouchPhase, WindowEvent,
     };
 
@@ -113,7 +114,7 @@ fn window_events_classify_every_live_user_input_kind() {
         ("mouse input", WindowEvent::MouseInput { device_id: device, state: ElementState::Pressed, button: MouseButton::Left }),
         ("cursor moved", WindowEvent::CursorMoved { device_id: device, position: PhysicalPosition::new(5.0, 5.0) }),
         ("cursor left", WindowEvent::CursorLeft { device_id: device }),
-        ("mouse wheel", WindowEvent::MouseWheel { device_id: device, delta: MouseScrollDelta::LineDelta(0.0, 1.0), phase: WinitTouchPhase::Moved }),
+        ("mouse wheel", WindowEvent::MouseWheel { device_id: device, delta: MouseScrollDelta::LineDelta(0.0, 1.0), phase: WinitTouchPhase::Moved, source: MouseScrollSource::Unknown }),
         ("pinch gesture", WindowEvent::PinchGesture { device_id: device, delta: 0.1, phase: WinitTouchPhase::Moved }),
         ("rotation gesture", WindowEvent::RotationGesture { device_id: device, delta: 1.0, phase: WinitTouchPhase::Moved }),
         ("double tap gesture", WindowEvent::DoubleTapGesture { device_id: device }),
@@ -225,7 +226,7 @@ fn only_input_a_person_gave_counts_as_the_first_input() {
     use std::path::PathBuf;
     use winit::dpi::PhysicalPosition;
     use winit::event::{
-        DeviceId, ElementState, Modifiers, MouseButton, MouseScrollDelta, Touch,
+        DeviceId, ElementState, Modifiers, MouseButton, MouseScrollDelta, MouseScrollSource, Touch,
         TouchPhase as WinitTouchPhase, WindowEvent,
     };
 
@@ -254,6 +255,7 @@ fn only_input_a_person_gave_counts_as_the_first_input() {
                 device_id: device,
                 delta: MouseScrollDelta::LineDelta(0.0, 1.0),
                 phase: WinitTouchPhase::Moved,
+                source: MouseScrollSource::Unknown,
             },
         ),
         ("touch", touch(WinitTouchPhase::Started)),

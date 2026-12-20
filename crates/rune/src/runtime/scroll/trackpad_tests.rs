@@ -1,6 +1,6 @@
 use super::*;
 use crate::el::{col, el, row};
-use crate::input::host_events::{CompactOptF32, WheelInput, line_delta_is_notch, wheel_core};
+use crate::input::host_events::{CompactOptF32, WheelInput, WheelSourceKind, line_delta_is_notch, wheel_core};
 use crate::platform::layer_shell_machine::pointer as ls_pointer;
 use crate::{Cx, El, Env, GesturePhase, Mods, Runtime, ScrollPos, ScrollSource, ScrollSpec, WheelEvent};
 use std::cell::RefCell;
@@ -155,7 +155,7 @@ fn linux_discrete_wheel_notches_glide_and_respect_reduced_motion() {
     assert!(notch, "whole Linux LineDelta must be classified as a notch");
     wheel_core(rt.core_mut(), WheelInput {
         dx: 0.0, dy: -120.0, ticks: CompactOptF32::some(-1.0), ticks_x: CompactOptF32::some(0.0), unrouted_dy: None, page: false, mods: Mods::default(),
-        phase: GesturePhase::Moved, cancelled: false, precise: false, notch, pinch: true,
+        phase: GesturePhase::Moved, cancelled: false, precise: false, notch, pinch: true, source: WheelSourceKind::Unknown,
     });
     assert!(rt.frame(DT), "first frame after notch starts glide");
     let first = scroll_offset(&rt, "list").0;
@@ -185,7 +185,7 @@ fn linux_discrete_wheel_notches_glide_and_respect_reduced_motion() {
     rt.set_system_reduced_motion(true);
     wheel_core(rt.core_mut(), WheelInput {
         dx: 0.0, dy: -120.0, ticks: CompactOptF32::some(-1.0), ticks_x: CompactOptF32::some(0.0), unrouted_dy: None, page: false, mods: Mods::default(),
-        phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: true,
+        phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: true, source: WheelSourceKind::Unknown,
     });
     assert!(!rt.frame(DT), "reduced motion must not animate wheel glide");
     assert!((scroll_offset(&rt, "list").0 - 360.0).abs() < 1e-3);
@@ -397,7 +397,7 @@ fn coasting_interrupts_immediately_on_next_trackpad_pointer_wheel_or_touch() {
     let before_notch = scroll_offset(&rt, "list").0;
     wheel_core(rt.core_mut(), WheelInput {
         dx: 0.0, dy: -120.0, ticks: CompactOptF32::some(-1.0), ticks_x: CompactOptF32::some(0.0), unrouted_dy: None, page: false, mods: Mods::default(),
-        phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: true,
+        phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: true, source: WheelSourceKind::Unknown,
     });
     settle(&mut rt, 40);
     assert!((scroll_offset(&rt, "list").0 - (before_notch + 120.0)).abs() < 1.0,

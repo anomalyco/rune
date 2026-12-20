@@ -212,14 +212,14 @@ impl ScrollTables {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn wheel_notched(&mut self, now: f64, notch: bool) -> bool {
-        self.wheel_lock.notched(now, notch)
+    #[doc(hidden)] pub fn wheel_notched(&mut self, now: f64, notch: bool, known: bool) -> bool {
+        self.wheel_lock.notched(now, notch, known)
     }
 
     #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
     #[inline]
-    #[doc(hidden)] pub fn wheel_would_be_notched(&self, now: f64, notch: bool) -> bool {
-        self.wheel_lock.would_be_notched(now, notch)
+    #[doc(hidden)] pub fn wheel_would_be_notched(&self, now: f64, notch: bool, known: bool) -> bool {
+        self.wheel_lock.would_be_notched(now, notch, known)
     }
 
     #[inline]

@@ -4,7 +4,8 @@ use std::time::Duration;
 use crate::dpi::{PhysicalPosition, PhysicalSize};
 use crate::event::{
     DeviceEvent, DeviceEvents, DeviceId, ElementState, Event, Force, Ime, InnerSizeWriter,
-    MouseButton, MouseScrollDelta, RawKeyEvent, StartCause, Touch, TouchPhase, WindowEvent,
+    MouseButton, MouseScrollDelta, MouseScrollSource, RawKeyEvent, StartCause, Touch, TouchPhase,
+    WindowEvent,
 };
 use crate::event_loop::{
     ControlFlow, EventLoopClosed, EventLoopError, ExternalError, NotSupportedError, OsError,
@@ -118,10 +119,12 @@ fn force_normalization_and_event_variants() {
     };
     assert!(matches!(token_ev, WindowEvent::ActivationTokenDone { serial: AsyncRequestSerial(9), .. }));
 
+    assert_eq!(MouseScrollSource::default(), MouseScrollSource::Unknown);
     let wheel = WindowEvent::MouseWheel {
         device_id: DeviceId(1),
         delta: MouseScrollDelta::LineDelta(0.0, -3.0),
         phase: TouchPhase::Moved,
+        source: MouseScrollSource::Wheel,
     };
     assert!(matches!(wheel, WindowEvent::MouseWheel { .. }));
     assert_eq!(MouseButton::Other(4), MouseButton::Other(4));

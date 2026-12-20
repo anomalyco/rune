@@ -5,7 +5,7 @@
 //! natively.
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-use winit::event::{ElementState, MouseScrollDelta, TouchPhase};
+use winit::event::{ElementState, MouseScrollDelta, MouseScrollSource, TouchPhase};
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use winit::keyboard::{ModifiersState, PhysicalKey};
 
@@ -140,6 +140,30 @@ impl std::fmt::Debug for CompactOptF32 {
     pub notch: bool,
     /// Whether Ctrl+wheel (without Alt/Option) tries `pinch_wheel` before scrolling.
     pub pinch: bool,
+    /// Physical scroll-device classification behind this input (1 byte; keeps `WheelInput <= 36 B`).
+    pub source: WheelSourceKind,
+}
+
+/// How a backend classified the physical scroll device behind a [`WheelInput`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub enum WheelSourceKind {
+    /// Device kind not identified; `WheelLock` keeps its 500 ms `DeltaKind` latch.
+    #[default]
+    Unknown = 0,
+    /// Identified non-sub-detent source (macOS AppKit, touchpad, discrete buttons, or Wayland
+    /// `axis_discrete`): updates `WheelLock` immediately without sub-detent snap accumulation.
+    Known = 1,
+    /// Identified high-resolution sub-detent wheel (X11 XI2 `Wheel` or Wayland `axis_value120`):
+    /// updates `WheelLock` immediately and accumulates `|ticks| < 1.0` on `Mandatory` snap axes.
+    HiResWheel = 2,
+}
+
+impl WheelSourceKind {
+    #[inline]
+    #[doc(hidden)] pub const fn is_known(self) -> bool { !matches!(self, Self::Unknown) }
+    #[inline]
+    #[doc(hidden)] pub const fn is_sub_detent(self) -> bool { matches!(self, Self::HiResWheel) }
 }
 
 const _: () = assert!(std::mem::size_of::<WheelInput>() <= 36);

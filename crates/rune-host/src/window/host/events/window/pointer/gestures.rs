@@ -3,7 +3,12 @@ use super::{DriverBridge, Host, gesture_step, host_events};
 use super::map_mods;
 
 impl Host {
-    #[doc(hidden)] pub fn on_wheel(&mut self, delta: winit::event::MouseScrollDelta, phase: winit::event::TouchPhase) {
+    #[doc(hidden)] pub fn on_wheel(
+        &mut self,
+        delta: winit::event::MouseScrollDelta,
+        phase: winit::event::TouchPhase,
+        source: winit::event::MouseScrollSource,
+    ) {
         #[cfg(target_os = "macos")]
         if self.has_metal_pose_lease_or_undrained() || self.app.rt().has_pending_present_confirmations() {
             self.drain_frame_presented();
@@ -32,7 +37,7 @@ impl Host {
                 crate::GesturePhase::Moved => return,
             }
         } else {
-            host_events::wheel_step(app.rt_mut(), delta, phase, cancelled, scale, self.mods);
+            host_events::wheel_step_with_source(app.rt_mut(), delta, source, phase, cancelled, scale, self.mods);
         }
         #[cfg(target_os = "windows")]
         if l.native.tooltip.is_initialized() && !app.rt().has_visible_help() {

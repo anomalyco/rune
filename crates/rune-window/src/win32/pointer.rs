@@ -35,7 +35,7 @@ use rune_win32::Win32::UI::WindowsAndMessaging::{
 
 use crate::dpi::PhysicalPosition;
 use crate::event::{
-    ElementState, Force, MouseButton, MouseScrollDelta, Touch, TouchPhase, WindowEvent,
+    ElementState, Force, MouseButton, MouseScrollDelta, MouseScrollSource, Touch, TouchPhase, WindowEvent,
 };
 
 use crate::platform::windows::{
@@ -183,6 +183,7 @@ pub(crate) unsafe fn handle_pointer_message(
                     device_id: DEVICE_ID,
                     delta: MouseScrollDelta::LineDelta(0.0, value),
                     phase: TouchPhase::Moved,
+                    source: MouseScrollSource::Unknown,
                 },
             );
             Some(ProcResult::Value(0))
@@ -196,6 +197,7 @@ pub(crate) unsafe fn handle_pointer_message(
                     device_id: DEVICE_ID,
                     delta: MouseScrollDelta::LineDelta(value, 0.0),
                     phase: TouchPhase::Moved,
+                    source: MouseScrollSource::Unknown,
                 },
             );
             Some(ProcResult::Value(0))

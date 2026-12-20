@@ -332,7 +332,7 @@ fn scroll_wheel_discrete_and_continuous_scrolls_popup_list_without_idle_loop() {
         cancelled: false,
         precise: true,
         notch: false,
-        pinch: false,
+        pinch: false, source: crate::input::host_events::WheelSourceKind::Unknown,
     };
     push_ev(
         &shared,
