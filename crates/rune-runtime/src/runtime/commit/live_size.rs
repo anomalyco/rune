@@ -309,11 +309,24 @@ impl RuntimeCore {
             self.light_measurement(app, content_sizing, content_limits).anchor_virtuals();
         }
 
-        let (commit_gen, nodes_gen, live_paint_text_gen) = (self.commit.commit_gen(), self.tree.nodes_gen(), self.frame.live_paint_text_gen);
-        let allow_prev_reuse = self.commit.eager_scroll_cull.is_empty();
-        let layout_clean = allow_prev_reuse && self.commit.layout.boxes_clean_since_apply() && !self.commit.layout.has_any_box_written();
+        let (commit_gen, nodes_gen, live_paint_text_gen, cull_gen) = (
+            self.commit.commit_gen(),
+            self.tree.nodes_gen(),
+            self.frame.live_paint_text_gen,
+            self.commit.eager_scroll_cull.mutation_gen(),
+        );
+        let layout_clean = self.commit.layout.boxes_clean_since_apply() && !self.commit.layout.has_any_box_written();
         let mut scratch = std::mem::take(&mut self.frame.live_size_scratch);
-        let prev_reused = scratch.prepare(&self.tree.nodes[..present_len], self.tree.geom(&self.commit.layout), commit_gen, nodes_gen, layout_clean, live_paint_text_gen, !self.motion.reflow_widths.is_empty());
+        let prev_reused = scratch.prepare(
+            &self.tree.nodes[..present_len],
+            self.tree.geom(&self.commit.layout),
+            commit_gen,
+            nodes_gen,
+            layout_clean,
+            live_paint_text_gen,
+            !self.motion.reflow_widths.is_empty(),
+            cull_gen,
+        );
 
         let mut prev_above_fit = std::mem::take(&mut self.commit.reuse.above_fit_styles);
         // Restore authored unclamped styles on fitted anchored overlays *before* patching
@@ -667,7 +680,7 @@ impl RuntimeCore {
         // Sync only changed node frames (and direct children of growth-row virtual lists whose
         // `before` spacer shifted) so unrelated in-flight frame springs stay untouched.
         let animate_reflow = !would_dirty && has_live_reflow && reflows.iter().any(|r| !r.instant) && !self.reduced_motion && !self.settled;
-        let update_prev = use_indices && allow_prev_reuse;
+        let update_prev = use_indices;
         let force_prev_update = !prev_reused || !taffy.boxes_clean_since_apply() || scratch.prev_had_zero_inline();
         let (mut next_has_zero_inline, mut any_rect_changed) = (false, false);
         let mut last_vp: (usize, Option<(&crate::el::virtual_list::VirtualList, bool)>) = (usize::MAX, None);
@@ -720,7 +733,7 @@ impl RuntimeCore {
         taffy.clear_box_written(); self.tree.nodes = all_nodes;
         self.commit.layout = taffy;
         self.commit.reuse.above_fit_styles = above_fit_styles;
-        scratch.end_pass(use_indices, update_prev, live_paint_text_gen, !self.motion.reflow_widths.is_empty(), next_has_zero_inline);
+        scratch.end_pass(use_indices, update_prev, live_paint_text_gen, !self.motion.reflow_widths.is_empty(), next_has_zero_inline, cull_gen);
         self.frame.live_size_scratch = scratch;
 
         if content_sizing.fits_any() {

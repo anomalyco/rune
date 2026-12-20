@@ -861,6 +861,123 @@ fn live_width_cached_ticks_match_fresh_runtime_and_truncated_inline_chip() {
     let ng = core.tree.nodes_gen();
     assert!(core.frame.live_size_scratch.can_use_indices_for_gen(present, cg, ng));
     assert!(!core.frame.live_size_scratch.can_use_indices_for_gen(present, cg, ng.wrapping_add(1)));
-    rt_idx.core_mut().frame.live_size_scratch.end_pass(false, false, 0, false, false);
+    rt_idx.core_mut().frame.live_size_scratch.end_pass(false, false, 0, false, false, 0);
     assert!(rt_idx.core().frame.live_size_scratch.text_nodes.is_empty());
+}
+
+#[test]
+fn eager_scroll_cull_mutation_gen_gates_live_size_prev_reuse() {
+    struct S {
+        w: Live<f32>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let rows = (0..96).map(|i| {
+            row()
+                .key(format!("row-{i}"))
+                .w_full()
+                .h(32.0)
+                .shrink_by(0.0)
+                .px(8.0)
+                .fill(PANEL)
+                .child(
+                    text(format!("Item {i}"))
+                        .key(format!("txt-{i}"))
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(WHITE),
+                )
+        });
+        let side = el().key("side").w(120.0).h_full().live_width(&s.w).fill(PANEL);
+        let vp = col()
+            .key("vp")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children(rows);
+        row().w_full().h_full().fill(BG).child(side).child(col().grow(1.0).min_w(0.0).h_full().child(vp))
+    }
+
+    let (mut rt_idx, mut rt_full) = paired_runtimes(|| S { w: Live::new(120.0) }, view, (640.0, 320.0));
+    rt_idx.frame(0.0);
+    rt_full.frame(0.0);
+    assert!(!rt_idx.core().commit.eager_scroll_cull.is_empty());
+    assert!(node_by_key(&rt_idx, "txt-25").deferred_offscreen());
+
+    // No-op reads, no-op materialize/prune, and empty-to-empty `set` keep `mutation_gen` steady.
+    let g0 = rt_idx.core().commit.eager_scroll_cull.mutation_gen();
+    assert!(g0 >= 1);
+    assert_eq!(rt_idx.core().commit.eager_scroll_cull.viewports().len(), 1);
+    assert!(!rt_idx.core().commit.eager_scroll_cull.has_incomplete_overscan());
+    assert!(!rt_idx.core_mut().materialize_eager_scroll_culls());
+    rt_idx.core_mut().commit.eager_scroll_cull.shrink();
+    assert_eq!(rt_idx.core().commit.eager_scroll_cull.mutation_gen(), g0);
+
+    let mut cull = rune_runtime::runtime::commit::eager_scroll_cull::EagerScrollCullState::default();
+    assert_eq!(cull.mutation_gen(), 0);
+    assert!(cull.viewports_mut().is_empty());
+    cull.set(Vec::new());
+    assert_eq!(cull.mutation_gen(), 0);
+    cull.set(rt_idx.core().commit.eager_scroll_cull.viewports().to_vec());
+    assert_eq!(cull.mutation_gen(), 1);
+    {
+        let core = rt_idx.core();
+        let present = core.commit.memo.present_len.min(core.tree.nodes.len());
+        cull.prune_for_nodes(&core.tree.node_index, &core.tree.nodes, present);
+        assert_eq!(cull.mutation_gen(), 1);
+        cull.prune_for_nodes(&core.tree.node_index, &core.tree.nodes, 0);
+        assert_eq!(cull.mutation_gen(), 2);
+        cull.prune_for_nodes(&core.tree.node_index, &core.tree.nodes, 0);
+        assert_eq!(cull.mutation_gen(), 2);
+    }
+    cull.set(rt_idx.core().commit.eager_scroll_cull.viewports().to_vec());
+    assert_eq!(cull.mutation_gen(), 3);
+    assert_eq!(cull.viewports_mut().len(), 1);
+    assert_eq!(cull.mutation_gen(), 4);
+    cull.set(Vec::new());
+    assert_eq!(cull.mutation_gen(), 5);
+    cull.set(Vec::new());
+    assert_eq!(cull.mutation_gen(), 5);
+
+    // Non-empty, unchanged `eager_scroll_cull` allows `prev` reuse on subsequent `live_size` ticks.
+    let commits0 = rt_idx.stats.commits;
+    let step = |rt_idx: &mut Runtime<S>, rt_full: &mut Runtime<S>, w: f32, label: &str| {
+        rt_idx.state.w.set(w);
+        rt_full.state.w.set(w);
+        rt_idx.frame(1.0 / 60.0);
+        rt_full.frame(1.0 / 60.0);
+        assert_eq!(rt_idx.stats.commits, commits0, "{label}: 0 commits");
+        assert_live_size_parity(rt_idx, rt_full, label);
+        assert_bitwise_geometry_and_index(rt_idx, rt_full, label);
+    };
+    step(&mut rt_idx, &mut rt_full, 180.0, "culled seed tick");
+    assert_eq!(rt_idx.core().frame.live_size_scratch.prev_reuses, 0);
+    step(&mut rt_idx, &mut rt_full, 240.0, "culled reuse tick 1");
+    assert_eq!(rt_idx.core().frame.live_size_scratch.prev_reuses, 1);
+    step(&mut rt_idx, &mut rt_full, 200.0, "culled reuse tick 2");
+    assert_eq!(rt_idx.core().frame.live_size_scratch.prev_reuses, 2);
+    assert_eq!(rt_idx.core().commit.eager_scroll_cull.mutation_gen(), g0);
+
+    // Materializing a deferred row inside the retention band invalidates one tick, then recovers.
+    rt_idx.core_mut().materialize_deferred_for_reveal(None, "row-25", None);
+    rt_full.core_mut().materialize_deferred_for_reveal(None, "row-25", None);
+    assert!(!node_by_key(&rt_idx, "txt-25").deferred_offscreen());
+    let g1 = rt_idx.core().commit.eager_scroll_cull.mutation_gen();
+    assert!(g1 > g0);
+    rt_idx.core_mut().materialize_deferred_for_reveal(None, "row-25", None);
+    assert_eq!(rt_idx.core().commit.eager_scroll_cull.mutation_gen(), g1);
+
+    step(&mut rt_idx, &mut rt_full, 160.0, "culled invalidation tick");
+    assert_eq!(rt_idx.core().frame.live_size_scratch.prev_reuses, 2);
+    assert_eq!(rt_idx.core().commit.eager_scroll_cull.mutation_gen(), g1);
+    step(&mut rt_idx, &mut rt_full, 220.0, "culled recovery tick");
+    assert_eq!(rt_idx.core().frame.live_size_scratch.prev_reuses, 3);
+
+    // Clearing all remaining culled viewports bumps once and stays steady when already empty.
+    rt_idx.core_mut().materialize_all_eager_scroll_culls();
+    assert!(rt_idx.core().commit.eager_scroll_cull.is_empty());
+    let g2 = rt_idx.core().commit.eager_scroll_cull.mutation_gen();
+    assert!(g2 > g1);
+    rt_idx.core_mut().materialize_all_eager_scroll_culls();
+    assert_eq!(rt_idx.core().commit.eager_scroll_cull.mutation_gen(), g2);
 }

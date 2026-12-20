@@ -79,6 +79,7 @@ impl IndexStamp {
     stamp: Option<IndexStamp>,
     prev_valid: bool,
     prev_live_paint_text_gen: u64,
+    prev_cull_gen: u64,
     prev_had_reflow_widths: bool,
     prev_has_zero_inline: bool,
     #[cfg(any(test, feature = "test-helpers"))]
@@ -111,13 +112,13 @@ impl LiveSizeScratch {
         self.scroll_nodes.clear(); self.trailing_nodes.clear();
         self.clear_transient();
         (self.has_trailing, self.has_auto_line_widgets, self.has_fit_above, self.has_inline) = (false, false, false, false);
-        (self.stamp, self.prev_valid, self.prev_has_zero_inline) = (None, false, false);
+        (self.stamp, self.prev_valid, self.prev_has_zero_inline, self.prev_cull_gen) = (None, false, false, 0);
     }
 
     /// Finishes an in-place `live_size` pass, clearing per-pass scratch while optionally keeping
     /// stamped static indices (and incrementally updated `prev` bounds) warm for the next tick.
     #[inline]
-    #[doc(hidden)] pub fn end_pass(&mut self, keep_indices: bool, keep_prev: bool, live_paint_text_gen: u64, had_reflow_widths: bool, has_zero_inline: bool) {
+    #[doc(hidden)] pub fn end_pass(&mut self, keep_indices: bool, keep_prev: bool, live_paint_text_gen: u64, had_reflow_widths: bool, has_zero_inline: bool, cull_gen: u64) {
         if !keep_indices { self.clear(); return; }
         self.clear_transient();
         if keep_prev {
@@ -125,9 +126,10 @@ impl LiveSizeScratch {
             self.prev_live_paint_text_gen = live_paint_text_gen;
             self.prev_had_reflow_widths = had_reflow_widths;
             self.prev_has_zero_inline = has_zero_inline;
+            self.prev_cull_gen = cull_gen;
         } else {
             self.prev.clear();
-            (self.prev_valid, self.prev_has_zero_inline) = (false, false);
+            (self.prev_valid, self.prev_has_zero_inline, self.prev_cull_gen) = (false, false, 0);
         }
     }
 
@@ -159,8 +161,9 @@ impl LiveSizeScratch {
 
     /// Prepares `prev` bounds and static structural indices for `nodes` (`subroot = 0`), reusing
     /// cached index lists when `(commit_gen, nodes_gen)` and slice identity match, and skipping
-    /// the `prev` scan when `allow_prev_reuse` holds and no inline text layout mutated between
-    /// passes. Returns `true` when `prev` was reused without rescanning.
+    /// the `prev` scan when `allow_prev_reuse` holds, `cull_gen` matches the previous pass's
+    /// `EagerScrollCullState::mutation_gen`, and no inline text layout mutated between passes.
+    /// Returns `true` when `prev` was reused without rescanning.
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn prepare(
         &mut self,
@@ -171,6 +174,7 @@ impl LiveSizeScratch {
         allow_prev_reuse: bool,
         live_paint_text_gen: u64,
         has_reflow_widths: bool,
+        cull_gen: u64,
     ) -> bool {
         if !self.collect_indices() {
             self.snapshot_inner(nodes, geom, commit_gen, nodes_gen, false);
@@ -186,6 +190,7 @@ impl LiveSizeScratch {
             let prev_reused = self.prev_valid
                 && self.prev.len() == nodes.len()
                 && allow_prev_reuse
+                && self.prev_cull_gen == cull_gen
                 && (!self.has_inline
                     || (self.prev_live_paint_text_gen == live_paint_text_gen
                         && !self.prev_had_reflow_widths
@@ -359,7 +364,7 @@ impl LiveSizeScratch {
     #[doc(hidden)] pub fn rest(&mut self) {
         use crate::runtime::rest::{shrink_clear, shrink_map};
         (self.has_trailing, self.has_auto_line_widgets, self.has_fit_above, self.has_inline) = (false, false, false, false);
-        (self.stamp, self.prev_valid, self.prev_has_zero_inline) = (None, false, false);
+        (self.stamp, self.prev_valid, self.prev_has_zero_inline, self.prev_cull_gen) = (None, false, false, 0);
         shrink_clear(&mut self.prev, 64); shrink_clear(&mut self.text_nodes, 64);
         shrink_clear(&mut self.aspect_fit_nodes, 16); shrink_clear(&mut self.scroll_nodes, 16);
         shrink_clear(&mut self.trailing_nodes, 16); shrink_clear(&mut self.trailing_sizes, 16);

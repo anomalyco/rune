@@ -236,6 +236,7 @@ impl RuntimeCore {
             self.commit.eager_scroll_cull.release_gen =
                 self.commit.eager_scroll_cull.release_gen.wrapping_add(1);
         }
+        self.commit.eager_scroll_cull.bump_mutation_gen();
         let row_target0 = self.node_target(row_start);
         let drawn_len = self.paint.drawn.len();
         let (rx, ry, row_sid) = if row_start < drawn_len
@@ -373,6 +374,7 @@ impl RuntimeCore {
         // Bump even on textless rows because setting `DEFERRED_OFFSCREEN` changes `flags.epoch_bits()`.
         self.commit.eager_scroll_cull.release_gen =
             self.commit.eager_scroll_cull.release_gen.wrapping_add(1);
+        self.commit.eager_scroll_cull.bump_mutation_gen();
         for n in &self.tree.nodes[row_start..row_end] {
             self.commit.layout.clear_slot_cache(n.taffy);
         }
@@ -522,6 +524,7 @@ impl RuntimeCore {
         let mut entries = std::mem::take(&mut self.commit.eager_scroll_cull.viewports);
         let mut any_materialized = false;
         let mut any_released = false;
+        let mut any_meta_changed = false;
         let epoch_before = self.text.text_epoch();
         let can_park_epoch = self.commit.text_epoch == epoch_before;
 
@@ -532,7 +535,7 @@ impl RuntimeCore {
                 .get(&entry.vp_id)
                 .filter(|&&i| i < present_len)
             else {
-                entry.overscan_incomplete = false;
+                any_meta_changed |= std::mem::take(&mut entry.overscan_incomplete);
                 continue;
             };
             let Some(&list_idx) = self
@@ -541,12 +544,12 @@ impl RuntimeCore {
                 .get(&entry.list_id)
                 .filter(|&&i| i < present_len)
             else {
-                entry.overscan_incomplete = false;
+                any_meta_changed |= std::mem::take(&mut entry.overscan_incomplete);
                 continue;
             };
             let cur_vp_h = self.tree.geom(&self.commit.layout).h(&self.tree.nodes[vp_idx]);
             if !cur_vp_h.is_finite() || cur_vp_h <= 0.0 {
-                entry.overscan_incomplete = false;
+                any_meta_changed |= std::mem::take(&mut entry.overscan_incomplete);
                 continue;
             }
             let cur_scroll_y = self
@@ -593,9 +596,11 @@ impl RuntimeCore {
                 let band_start = (entry.active_start as usize).min(row_count);
                 let band_end = (entry.active_end as usize).min(row_count).max(band_start);
                 let park = can_park_epoch && self.text.text_epoch() == epoch_before;
+                let prev_rev_len = entry.revealed_rows.len();
                 any_released |= self.prune_revealed_rows(
                     entry, &rows, band_start, band_end, ret_start, ret_end, park,
                 );
+                any_meta_changed |= entry.revealed_rows.len() != prev_rev_len;
                 continue;
             }
 
@@ -717,24 +722,39 @@ impl RuntimeCore {
 
             if !entry.revealed_rows.is_empty() {
                 let park_revealed = can_park_epoch && self.text.text_epoch() == epoch_before;
+                let prev_rev_len = entry.revealed_rows.len();
                 any_released |= self.prune_revealed_rows(
                     entry, &rows, band_start, band_end, ret_start, ret_end, park_revealed,
                 );
+                any_meta_changed |= entry.revealed_rows.len() != prev_rev_len;
             }
 
+            let next_has_deferred =
+                has_unpinned_outside(row_count, band_start, band_end, &entry.pinned_children);
+            let next_incomplete =
+                next_has_deferred && (band_start > mat_start || band_end < mat_end);
+            any_meta_changed |= entry.viewport_h.to_bits() != cur_vp_h.to_bits()
+                || entry.scroll_y.to_bits() != cur_scroll_y.to_bits()
+                || entry.mat_y0.to_bits() != new_y0.to_bits()
+                || entry.mat_y1.to_bits() != new_y1.to_bits()
+                || entry.active_start != band_start as u32
+                || entry.active_end != band_end as u32
+                || entry.has_deferred != next_has_deferred
+                || entry.overscan_incomplete != next_incomplete;
             entry.viewport_h = cur_vp_h;
             entry.scroll_y = cur_scroll_y;
             entry.mat_y0 = new_y0;
             entry.mat_y1 = new_y1;
             entry.active_start = band_start as u32;
             entry.active_end = band_end as u32;
-            entry.has_deferred =
-                has_unpinned_outside(row_count, band_start, band_end, &entry.pinned_children);
-            entry.overscan_incomplete =
-                entry.has_deferred && (band_start > mat_start || band_end < mat_end);
+            entry.has_deferred = next_has_deferred;
+            entry.overscan_incomplete = next_incomplete;
         }
 
         self.commit.eager_scroll_cull.viewports = entries;
+        if any_meta_changed {
+            self.commit.eager_scroll_cull.bump_mutation_gen();
+        }
         if any_materialized || any_released {
             if any_materialized {
                 self.scene.present();
@@ -758,6 +778,7 @@ impl RuntimeCore {
         }
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let entries = std::mem::take(&mut self.commit.eager_scroll_cull.viewports);
+        self.commit.eager_scroll_cull.bump_mutation_gen();
         let mut any_materialized = false;
         let epoch_before = self.text.text_epoch();
 
