@@ -4570,3 +4570,67 @@ set -euo pipefail
         rmSync(ws.dir, { recursive: true, force: true });
     }
 });
+
+test('web-chunk-loader.mjs scopes __runeBuildId ownership to the active __runeSplitLoad hook', async () => {
+    const { createSplitLoader, installSplitLoader } = await import('./web-chunk-loader.mjs');
+    const idA = '0123456789abcdef';
+    const idB = 'fedcba9876543210';
+
+    // 1) Destroying an older loader with the same build ID leaves the replacement's build ID intact.
+    {
+        const target = {};
+        const a = installSplitLoader({}, { global: target, manifest: { build_id: idA }, mainBuildId: idA });
+        const b = installSplitLoader({}, { global: target, manifest: { build_id: idA }, mainBuildId: idA });
+        const active = target.__runeSplitLoad;
+        a.destroy();
+        assert.equal(target.__runeSplitLoad, active);
+        assert.equal(target.__runeBuildId, idA);
+        b.destroy();
+        assert.equal('__runeSplitLoad' in target, false);
+        assert.equal('__runeBuildId' in target, false);
+    }
+
+    // 2) Late bindMain() from a superseded loader cannot overwrite the active loader's build ID.
+    {
+        const target = {};
+        const a = createSplitLoader({ global: target, manifest: { build_id: idA }, mainBuildId: idA });
+        const b = installSplitLoader({}, { global: target, manifest: { build_id: idB }, mainBuildId: idB });
+        a.bindMain({});
+        assert.equal(target.__runeBuildId, idB);
+        a.destroy();
+        assert.equal(target.__runeBuildId, idB);
+        b.destroy();
+        assert.equal('__runeBuildId' in target, false);
+    }
+
+    // 3) Replacing a loader clears its stale build ID before the replacement binds, but keeps an unrelated value.
+    {
+        const target = {};
+        const a = installSplitLoader({}, { global: target, manifest: { build_id: idA }, mainBuildId: idA });
+        assert.equal(target.__runeBuildId, idA);
+        const b = createSplitLoader({ global: target, manifest: { build_id: idB }, mainBuildId: idB });
+        assert.equal('__runeBuildId' in target, false);
+        b.bindMain({});
+        assert.equal(target.__runeBuildId, idB);
+        target.__runeBuildId = 'custom-external';
+        const c = createSplitLoader({ global: target, manifest: { build_id: idA }, mainBuildId: idA });
+        assert.equal(target.__runeBuildId, 'custom-external');
+        a.destroy();
+        b.destroy();
+        c.destroy();
+        assert.equal(target.__runeBuildId, 'custom-external');
+    }
+
+    // 4) Non-writable __runeSplitLoad leaves the previous hook and its build ID intact.
+    {
+        const target = {};
+        const a = installSplitLoader({}, { global: target, manifest: { build_id: idA }, mainBuildId: idA });
+        const active = target.__runeSplitLoad;
+        Object.defineProperty(target, '__runeSplitLoad', { value: active, writable: false, configurable: true });
+        const b = createSplitLoader({ global: target, manifest: { build_id: idB }, mainBuildId: idB });
+        assert.equal(target.__runeSplitLoad, active);
+        assert.equal(target.__runeBuildId, idA);
+        b.destroy();
+        a.destroy();
+    }
+});
