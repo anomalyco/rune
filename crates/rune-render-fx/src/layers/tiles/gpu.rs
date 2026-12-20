@@ -6,7 +6,7 @@ pub(crate) mod draw;
 pub(super) use draw::{saturate_tile_scissor, tile_scissor};
 
 use rune_core::HashMap;
-use std::num::NonZeroU32;
+use std::{cmp::Reverse, collections::BinaryHeap, num::NonZeroU32};
 
 use super::super::plan::{Disposition, Layer, Planned, bucket_of, is_scissor_clip, rect_of};
 use super::super::{Layers, LayersFxSlotExt as _, MAX_RETAINED_TARGETS, Target, slab};
@@ -17,44 +17,38 @@ use super::over_budget::{
 use super::resize::{layer_can_inline_on_resize, layer_is_plain_tileable};
 use super::{
     ActiveTile, ActiveTiledLayer, LAYER_TILED_ACCEPTED, MAX_VISIBLE_TILES_PER_LAYER,
-    ResidentTileEntry, RetainedTile, StagedTiled, TileAdmission, TileAdmissionQuery, TileGrid,
-    TileKey, TiledCandidate, TiledFramePlan, evaluate_tile_admission_slots, pack_tile_coord,
-    push_run_index, retained_has_node, target_is_reusable, visit_dirty_tile_instances,
+    RETAINED_SORT_THRESHOLD, ResidentTileEntry, RetainedTile, SYNC_NODE_INDEX_THRESHOLD,
+    StagedTiled, TileAdmission, TileAdmissionQuery, TileGrid, TileKey, TiledCandidate,
+    TiledFramePlan, evaluate_tile_admission_slots, pack_tile_coord, push_run_index,
+    retained_has_node, target_is_reusable, visit_dirty_tile_instances,
 };
 use crate::layers::LayersPrivFxExt as _;
 use crate::layers::fx_ext::LayersFxExt as _;
 use crate::layers::fx_ext::LayersBindingsRebindFxExt as _;
 use crate::{Blend, Instance, LayerSpec, Renderer};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RetainedPick {
-    Mono(usize),
-    Tiled(usize),
+fn pick_oldest_retained(mono: &[Target], tiled: &[RetainedTile]) -> Option<(bool, usize)> {
+    let m = mono.iter().enumerate().map(|(i, t)| (t.last_used, false, i));
+    let k = tiled.iter().enumerate().map(|(i, r)| (r.target.last_used, true, i));
+    m.chain(k).min().map(|(_, is_tiled, i)| (is_tiled, i))
 }
 
-fn pick_oldest_retained(mono: &[Target], tiled: &[RetainedTile]) -> Option<RetainedPick> {
-    let m = mono
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, t)| t.last_used)
-        .map(|(i, t)| (t.last_used, i));
-    let k = tiled
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, r)| r.target.last_used)
-        .map(|(i, r)| (r.target.last_used, i));
-    match (m, k) {
-        (Some((mu, mi)), Some((tu, ti))) => {
-            if mu <= tu {
-                Some(RetainedPick::Mono(mi))
-            } else {
-                Some(RetainedPick::Tiled(ti))
-            }
-        }
-        (Some((_, mi)), None) => Some(RetainedPick::Mono(mi)),
-        (None, Some((_, ti))) => Some(RetainedPick::Tiled(ti)),
-        (None, None) => None,
+fn evict_retained(
+    layers: &mut Layers,
+    pick: (bool, usize),
+    mono_bytes: &mut u64,
+    tiled_bytes: &mut u64,
+    recycled: Option<&mut Vec<Target>>,
+) {
+    let (is_tiled, idx) = pick;
+    if is_tiled {
+        let mut evicted = layers.tiled.retained.swap_remove(idx).target;
+        *tiled_bytes = tiled_bytes.saturating_sub(Renderer::target_bytes(&evicted));
+        if let Some(pool) = recycled && target_is_reusable(&evicted) { evicted.recycle(); pool.push(evicted); }
+        return;
     }
+    let evicted = layers.retained.swap_remove(idx);
+    *mono_bytes = mono_bytes.saturating_sub(Renderer::target_bytes(&evicted));
 }
 
 #[cfg(feature = "media")]
@@ -143,54 +137,54 @@ fn trim_retained_inner(
     let available = cache_budget.saturating_sub(active_bytes);
     let max_kept = MAX_RETAINED_TARGETS.saturating_sub(active_count);
     let mut mono_bytes: u64 = layers.retained.iter().map(Renderer::target_bytes).sum();
-    let mut tiled_bytes: u64 = layers
-        .tiled
-        .retained
-        .iter()
-        .map(|rt| Renderer::target_bytes(&rt.target))
-        .sum();
-    while mono_bytes.saturating_add(tiled_bytes) > available
-        || layers.retained.len() + layers.tiled.retained.len() > max_kept
-    {
-        match pick_oldest_retained(&layers.retained, &layers.tiled.retained) {
-            Some(RetainedPick::Mono(i)) => {
-                let evicted = layers.retained.swap_remove(i);
-                mono_bytes = mono_bytes.saturating_sub(Renderer::target_bytes(&evicted));
-            }
-            Some(RetainedPick::Tiled(i)) => {
-                let mut evicted = layers.tiled.retained.swap_remove(i).target;
-                tiled_bytes = tiled_bytes.saturating_sub(Renderer::target_bytes(&evicted));
-                if let Some(pool) = recycled.as_deref_mut()
-                    && target_is_reusable(&evicted)
-                {
-                    evicted.recycle();
-                    pool.push(evicted);
-                }
-            }
-            None => break,
-        }
+    let mut tiled_bytes: u64 = layers.tiled.retained.iter().map(|rt| Renderer::target_bytes(&rt.target)).sum();
+    let over = |mb: u64, tb: u64, l: &Layers| {
+        mb.saturating_add(tb) > available || l.retained.len() + l.tiled.retained.len() > max_kept
+    };
+    while over(mono_bytes, tiled_bytes, layers) {
+        let Some(pick) = pick_oldest_retained(&layers.retained, &layers.tiled.retained) else { return };
+        evict_retained(layers, pick, &mut mono_bytes, &mut tiled_bytes, recycled.as_deref_mut());
+        if layers.retained.len() + layers.tiled.retained.len() > RETAINED_SORT_THRESHOLD { break; }
+    }
+    if !over(mono_bytes, tiled_bytes, layers) { return; }
+    // Track live `(last_used, is_tiled, slot)` entries across `swap_remove`s in O(R + K log R),
+    // skipping stale indices `>= len` to match repeated linear scans and tie-breaking exactly.
+    let mut entries = Vec::with_capacity(layers.retained.len() + layers.tiled.retained.len());
+    entries.extend(layers.retained.iter().enumerate().map(|(i, t)| Reverse((t.last_used, false, i))));
+    entries.extend(layers.tiled.retained.iter().enumerate().map(|(i, r)| Reverse((r.target.last_used, true, i))));
+    let mut heap = BinaryHeap::from(entries);
+    while over(mono_bytes, tiled_bytes, layers) {
+        let Some(Reverse((_, is_tiled, i))) = heap.pop() else { break };
+        let len = if is_tiled { layers.tiled.retained.len() } else { layers.retained.len() };
+        if i >= len { continue; }
+        evict_retained(layers, (is_tiled, i), &mut mono_bytes, &mut tiled_bytes, recycled.as_deref_mut());
+        let moved = if is_tiled { layers.tiled.retained.get(i).map(|r| r.target.last_used) } else { layers.retained.get(i).map(|t| t.last_used) };
+        if let Some(used) = moved { heap.push(Reverse((used, is_tiled, i))); }
     }
 }
 
 impl Layers {
     /// Drops any retained tiles belonging to a `node` that is now backed monolithically.
     pub fn drop_tiled_for_monolithic(&mut self, spare_cap: u64, max_targets: usize) {
-        if self.tiled.retained.is_empty() {
-            return;
+        if self.tiled.retained.is_empty() { return; }
+        let use_set =
+            self.tiled.retained.len() > 1 && self.targets.len() > SYNC_NODE_INDEX_THRESHOLD;
+        if use_set {
+            self.tiled.accepted_nodes.clear();
+            self.tiled.accepted_nodes.extend(
+                self.targets.iter().flatten().filter_map(|t| t.cache.map(|(n, _)| n)),
+            );
+            if self.tiled.accepted_nodes.is_empty() { return; }
         }
         let mut idx = 0;
         while idx < self.tiled.retained.len() {
             let node = self.tiled.retained[idx].key.node;
-            let is_mono = self
-                .targets
-                .iter()
-                .flatten()
-                .any(|t| t.cache.is_some_and(|(n, _)| n == node));
+            let is_mono = if use_set { self.tiled.accepted_nodes.contains(&node) } else {
+                self.targets.iter().flatten().any(|t| t.cache.is_some_and(|(n, _)| n == node))
+            };
             if is_mono {
                 let evicted = self.tiled.retained.swap_remove(idx).target;
-                if target_is_reusable(&evicted) {
-                    self.park(evicted, spare_cap, max_targets);
-                }
+                if target_is_reusable(&evicted) { self.park(evicted, spare_cap, max_targets); }
             } else {
                 idx += 1;
             }
@@ -275,17 +269,24 @@ impl LayersTilesGpuFxExt for crate::Renderer {
             return out;
         }
         // Reserve capacity for resident monolithic hits first so existing onscreen caches never thrash.
-        let mut used_bytes = 0u64;
-        let mut used_count = 0usize;
-        for l in &fx.plan {
-            let r = rect_of(l.edges);
-            if r[2] == 0.0 || r[3] == 0.0 || l.planned != Planned::Inline {
-                continue;
+        let (mut used_bytes, mut used_count) = (0u64, 0usize);
+        let use_map = fx.retained.len() > SYNC_NODE_INDEX_THRESHOLD && fx.plan.len() > 1;
+        let mut retained_bytes: HashMap<(u64, u64), u64> = HashMap::default();
+        if use_map {
+            retained_bytes.reserve(fx.retained.len());
+            for t in &fx.retained {
+                if let Some(key) = t.cache { retained_bytes.entry(key).or_insert_with(|| Self::target_bytes(t)); }
             }
-            let Some(key) = l.cache else { continue };
-            if let Some(t) = fx.retained.iter().find(|t| t.cache == Some(key)) {
-                let tb = Self::target_bytes(t);
-                if used_bytes.saturating_add(tb) <= budget && used_count < MAX_RETAINED_TARGETS {
+        }
+        if !fx.retained.is_empty() && (!use_map || !retained_bytes.is_empty()) {
+            for l in &fx.plan {
+                let r = rect_of(l.edges);
+                if r[2] == 0.0 || r[3] == 0.0 || l.planned != Planned::Inline { continue; }
+                let Some(key) = l.cache else { continue };
+                let tb = if use_map { retained_bytes.get(&key).copied() } else {
+                    fx.retained.iter().find(|t| t.cache == Some(key)).map(Self::target_bytes)
+                };
+                if let Some(tb) = tb && used_bytes.saturating_add(tb) <= budget && used_count < MAX_RETAINED_TARGETS {
                     used_bytes += tb;
                     used_count += 1;
                 }
@@ -383,17 +384,29 @@ impl LayersTilesGpuFxExt for crate::Renderer {
         };
         let mut recycled = std::mem::take(&mut fx.tiled.recycled_scratch);
         recycled.clear();
-        drain_retained_matching(
-            &mut fx.tiled.retained,
-            |rt| !rt.is_confirmed(),
-            &mut recycled,
-        );
-        for node in tiled_plan.rejected_nodes {
-            drain_retained_matching(
-                &mut fx.tiled.retained,
-                |rt| rt.key.node == node,
-                &mut recycled,
-            );
+        if !fx.tiled.retained.is_empty() {
+            let (rejected, accepted) = (&tiled_plan.rejected_nodes, &tiled_plan.accepted);
+            let use_lookup = rejected.len() + accepted.len() > RETAINED_SORT_THRESHOLD;
+            let mut specs: HashMap<u64, (u64, u32, [u32; 2])> = HashMap::default();
+            if use_lookup {
+                fx.tiled.accepted_nodes.clear();
+                fx.tiled.accepted_nodes.extend(rejected.iter().copied());
+                specs.reserve(accepted.len());
+                for c in accepted {
+                    let spec = (c.sig, c.grid.tile_size, c.grid.layer_size);
+                    if specs.insert(c.node, spec).is_some_and(|prev| prev != spec) { fx.tiled.accepted_nodes.insert(c.node); }
+                }
+            }
+            let rej_set = &fx.tiled.accepted_nodes;
+            drain_retained_matching(&mut fx.tiled.retained, |rt| {
+                !rt.is_confirmed() || if use_lookup {
+                    rej_set.contains(&rt.key.node) || specs.get(&rt.key.node).is_some_and(|&s| (rt.key.sig, rt.tile_size, rt.layer_size) != s)
+                } else {
+                    rejected.contains(&rt.key.node) || accepted.iter().any(|c| {
+                        c.node == rt.key.node && (rt.key.sig, rt.tile_size, rt.layer_size) != (c.sig, c.grid.tile_size, c.grid.layer_size)
+                    })
+                }
+            }, &mut recycled);
         }
         if !tiled_plan.accepted.is_empty() {
             fx.tiled.by_layer.clear();
@@ -407,18 +420,6 @@ impl LayersTilesGpuFxExt for crate::Renderer {
         let cache_budget = self.layers.cache_budget;
         let max_targets = self.layers.spare_policy.max_targets;
         let fx = self.layers.fx.layers_mut().unwrap();
-        for cand in &tiled_plan.accepted {
-            drain_retained_matching(
-                &mut fx.tiled.retained,
-                |rt| {
-                    rt.key.node == cand.node
-                        && (rt.key.sig != cand.sig
-                            || rt.tile_size != cand.grid.tile_size
-                            || rt.layer_size != cand.grid.layer_size)
-                },
-                &mut recycled,
-            );
-        }
         let mut mono_active_bytes = 0u64;
         let mut mono_active_count = 0usize;
         for t in fx.targets.iter().flatten() {
