@@ -136,16 +136,19 @@ pub(in crate::markdown) fn clear_streamed_greedy_doc(doc_id: Option<u64>) {
 /// Computes the font size (always `<= font.size`) and per-atom letter spacing that set `PAD`
 /// (two `U+202F` spaces in `font`) to `pad` points per side, matching CSS `padding: 0 <pad>px`
 /// without altering line height or baseline on native, web, or fallback fonts lacking `U+202F`.
-fn pad_style(font: TextStyle, pad: f32) -> (PadStyle, Option<u64>) {
+fn pad_style(
+    font: TextStyle,
+    pad: f32,
+    pre_metrics: Option<crate::MetricsKey>,
+) -> (PadStyle, Option<crate::MetricsKey>) {
     let pad = if pad.is_finite() { pad.max(0.0) } else { 0.0 };
     if pad == 0.0 || font.size <= 0.0 {
         return (PadStyle { size: Some(0.0), letter_spacing: (font.tracking != 0.0).then_some(0.0) }, None);
     }
-    let (pre_epoch, pre_metrics) = (rune::text::font_epoch(), crate::metrics_key());
     let key = pre_metrics.map(|mk| hash_of((font, pad.to_bits(), mk)));
     let styles = pad_styles_slot();
     if let Some(cached) = key.and_then(|k| styles.borrow().0.get(&k).copied()) {
-        return (cached, pre_metrics.map(|mk| mk.0));
+        return (cached, pre_metrics);
     }
     // Measure with `tracking: 0.0` so `letter_spacing` (which replaces `style.tracking` while
     // keeping any font `trak` adjustment from the resolved font) yields exact `pad` width.
@@ -172,13 +175,13 @@ fn pad_style(font: TextStyle, pad: f32) -> (PadStyle, Option<u64>) {
             PadStyle { size: Some(size), letter_spacing: (font.tracking != 0.0).then_some(0.0) }
         }
     };
-    let settled = key.filter(|_| pre_metrics == crate::settled_metrics_key(pre_epoch));
-    if let Some(k) = settled {
+    if let Some((k, mk)) = key.zip(pre_metrics).filter(|&(_, mk)| Some(mk) == crate::settled_metrics_key(mk.0)) {
         let mut guard = styles.borrow_mut();
         if guard.0.len() >= 64 { guard.0.clear(); }
         guard.0.insert(k, style);
+        return (style, Some(mk));
     }
-    (style, settled.and_then(|_| pre_metrics.map(|mk| mk.0)))
+    (style, None)
 }
 
 /// How [`Renderer::para`] breaks and aligns lines of a paragraph.
@@ -373,11 +376,15 @@ impl Renderer<'_> {
     }
 
     fn pad_style_for(&self, font: TextStyle) -> PadStyle {
-        if let Some(ps) = self.pad_cache.get(font, rune::text::font_epoch()) {
+        self.pad_style_for_key(font, crate::metrics_key())
+    }
+
+    fn pad_style_for_key(&self, font: TextStyle, pre_metrics: Option<crate::MetricsKey>) -> PadStyle {
+        if let Some(mk) = pre_metrics && let Some(ps) = self.pad_cache.get(font, mk) {
             return ps;
         }
-        let (ps, settled) = pad_style(font, self.s.inline_code_pad);
-        if let Some(ep) = settled { self.pad_cache.insert(font, ep, ps); }
+        let (ps, settled) = pad_style(font, self.s.inline_code_pad, pre_metrics);
+        if let Some(mk) = settled { self.pad_cache.insert(font, mk, ps); }
         ps
     }
 
@@ -883,7 +890,8 @@ mod tests {
                 }
                 Style::CodePad => {
                     if in_link.is_none() {
-                        let ps = *cached_pad.get_or_insert_with(|| pad_style(font, s.inline_code_pad).0);
+                        let ps = *cached_pad
+                            .get_or_insert_with(|| pad_style(font, s.inline_code_pad, crate::metrics_key()).0);
                         sp.size = ps.size;
                         if let Some(ls) = ps.letter_spacing
                             && let Some(rel) = inl.text.get(a..b).and_then(|slice| slice.find(PAD))
@@ -937,53 +945,86 @@ mod tests {
     }
 
     #[test]
-    fn pad_cache_hits_and_invalidates_on_font_epoch() {
+    fn pad_cache_hits_and_invalidates_on_metrics_key() {
         let md = Markdown::new("");
         let style = MarkdownStyle::neutral(true);
-        let r = super::super::test_renderer(&md, &style, Rc::new(Vec::new()), Rc::new(Vec::new()));
+        let new_r = || super::super::test_renderer(&md, &style, Rc::new(Vec::new()), Rc::new(Vec::new()));
+        let clear = |r: &Renderer<'_>| {
+            for slot in &r.pad_cache.slots {
+                slot.set(None);
+            }
+        };
+        let r = new_r();
         let font = style.body;
-
-        let initial = r.pad_style_for(font);
-        let ep = rune::text::font_epoch();
-        assert_eq!(r.pad_style_for(font), initial);
-
         let sentinel = PadStyle { size: Some(123.5), letter_spacing: Some(4.25) };
-        for slot in &r.pad_cache.slots {
-            slot.set(None);
-        }
-        r.pad_cache.slots[0].set(Some((font, ep, sentinel)));
+
+        // (a) Hit on the same `(font, MetricsKey)`.
+        let initial = r.pad_style_for(font);
+        let mk = crate::metrics_key().expect("settled metrics key");
+        assert_eq!(r.pad_style_for(font), initial);
+        clear(&r);
+        r.pad_cache.slots[0].set(Some((font, mk, sentinel)));
         assert_eq!(r.pad_style_for(font), sentinel);
 
-        // Stale epoch misses and recomputes from `pad_style`.
-        r.pad_cache.slots[0].set(Some((font, ep.wrapping_sub(1), sentinel)));
+        // (b) Miss/invalidation when `mk.1` (`metrics_stamp`) changes while `mk.0` is unchanged.
+        for stale_stamp in [
+            (mk.0, (mk.1.0.wrapping_add(1), mk.1.1)),
+            (mk.0, (mk.1.0, mk.1.1.wrapping_add(1))),
+        ] {
+            clear(&r);
+            r.pad_cache.slots[0].set(Some((font, stale_stamp, sentinel)));
+            let refreshed = r.pad_style_for(font);
+            assert_ne!(refreshed, sentinel);
+            assert_eq!(refreshed, pad_style(font, style.inline_code_pad, crate::metrics_key()).0);
+        }
+
+        // (c) Miss/invalidation when `mk.0` (`font_epoch`) changes.
+        clear(&r);
+        r.pad_cache.slots[0].set(Some((font, (mk.0.wrapping_sub(1), mk.1), sentinel)));
         let refreshed = r.pad_style_for(font);
         assert_ne!(refreshed, sentinel);
-        assert_eq!(refreshed, pad_style(font, style.inline_code_pad).0);
+        assert_eq!(refreshed, pad_style(font, style.inline_code_pad, crate::metrics_key()).0);
 
-        // Scoped `font_epoch()` bump invalidates cached entries.
-        let ep_before = rune::text::font_epoch();
-        for slot in &r.pad_cache.slots {
-            slot.set(None);
-        }
-        r.pad_cache.slots[0].set(Some((font, ep_before, sentinel)));
+        let mk_before = crate::metrics_key().expect("settled metrics key");
+        clear(&r);
+        r.pad_cache.slots[0].set(Some((font, mk_before, sentinel)));
         let _fonts = rune::text::with_families("Inter", "IBM Plex Mono");
-        assert_ne!(rune::text::font_epoch(), ep_before);
+        let mk_after = crate::metrics_key().expect("settled metrics key");
+        assert_ne!(mk_after.0, mk_before.0);
         let after = r.pad_style_for(font);
         assert_ne!(after, sentinel);
-        assert_eq!(after, pad_style(font, style.inline_code_pad).0);
+        assert_eq!(after, pad_style(font, style.inline_code_pad, Some(mk_after)).0);
 
-        // 4 distinct fonts fit simultaneously; a 5th stays bounded at 4 slots.
-        let r4 = super::super::test_renderer(&md, &style, Rc::new(Vec::new()), Rc::new(Vec::new()));
-        let ep4 = rune::text::font_epoch();
+        // (d) `None` `metrics_key()` bypasses both cache lookup and insertion; unsettled keys are not stored.
+        let r_none = new_r();
+        let live = r_none.pad_style_for_key(font, None);
+        assert_eq!(live, pad_style(font, style.inline_code_pad, None).0);
+        assert!(r_none.pad_cache.slots.iter().all(|s| s.get().is_none()));
+        r_none.pad_cache.slots[0].set(Some((font, mk_after, sentinel)));
+        assert_eq!(r_none.pad_style_for_key(font, None), live);
+        assert_eq!(r_none.pad_cache.slots[0].get(), Some((font, mk_after, sentinel)));
+        assert!(r_none.pad_cache.slots[1..].iter().all(|s| s.get().is_none()));
+
+        let r_unsettled = new_r();
+        let stale_same_epoch = (mk_after.0, (mk_after.1.0 ^ 0xffff_ffff, mk_after.1.1));
+        assert_eq!(r_unsettled.pad_style_for_key(font, Some(stale_same_epoch)), live);
+        assert!(r_unsettled.pad_cache.slots.iter().all(|s| s.get().is_none()));
+
+        // (e) 4 distinct fonts fit concurrently; a 5th evicts slot 0 and stays bounded at 4 slots.
+        let r4 = new_r();
         let fonts = [11.0, 12.0, 13.0, 14.0, 15.0].map(|sz| TextStyle::new(sz, 400.0));
         for (i, &f) in fonts[..4].iter().enumerate() {
-            r4.pad_cache.insert(f, ep4, PadStyle { size: Some(50.0 + i as f32), letter_spacing: None });
+            r4.pad_cache.insert(f, mk_after, PadStyle { size: Some(50.0 + i as f32), letter_spacing: None });
         }
         for (i, &f) in fonts[..4].iter().enumerate() {
             assert_eq!(r4.pad_style_for(f).size, Some(50.0 + i as f32));
         }
-        r4.pad_cache.insert(fonts[4], ep4, PadStyle { size: Some(54.0), letter_spacing: None });
+        r4.pad_cache.insert(fonts[4], mk_after, PadStyle { size: Some(54.0), letter_spacing: None });
         assert_eq!(r4.pad_style_for(fonts[4]).size, Some(54.0));
+        assert_eq!(r4.pad_cache.get(fonts[0], mk_after), None);
+        for (i, &f) in fonts[1..4].iter().enumerate() {
+            assert_eq!(r4.pad_style_for(f).size, Some(51.0 + i as f32));
+        }
         assert_eq!(r4.pad_cache.slots.iter().filter(|s| s.get().is_some()).count(), 4);
     }
 
