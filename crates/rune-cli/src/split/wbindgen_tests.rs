@@ -420,10 +420,10 @@ fn chunk_generic_import_shims_and_orphan_table_descriptors() {
     let free_dedicated = main.exports.get(&free_bridge).expect("dedicated __wbindgen_free");
     assert_eq!(free_orig, free_dedicated);
 
-    // `__rune_host_2` is a defined forwarding wrapper thunk calling imported `__wbg_host_fn`.
-    let (host_kind, host_wrap_idx) = *main.exports.get("__rune_host_2").expect("__rune_host_2");
+    let host_bridge = compact_export_name("_h", "A_wbg\0__wbg_host_fn");
+    let (host_kind, host_wrap_idx) = *main.exports.get(&host_bridge).expect("host bridge export");
     assert_eq!(host_kind, ExternalKind::Func);
-    assert!(host_wrap_idx >= main.num_imported_funcs, "__rune_host_2 must be a defined wrapper");
+    assert!(host_wrap_idx >= main.num_imported_funcs, "{host_bridge} must be a defined wrapper");
     let wbg_host_out = main
         .imports
         .iter()
@@ -435,10 +435,10 @@ fn chunk_generic_import_shims_and_orphan_table_descriptors() {
         vec!["local.get 0".to_string(), format!("call {wbg_host_out}"), "end".to_string()],
     );
 
-    // `__rune_gen_5` is a defined forwarding wrapper thunk calling defined `z_breaks_if_inlined`.
-    let (gen_kind, gen_wrap_idx) = *main.exports.get("__rune_gen_5").expect("__rune_gen_5");
+    let gen_bridge = compact_export_name("_w", "z_breaks_if_inlined");
+    let (gen_kind, gen_wrap_idx) = *main.exports.get(&gen_bridge).expect("gen bridge export");
     assert_eq!(gen_kind, ExternalKind::Func);
-    assert!(gen_wrap_idx >= main.num_imported_funcs, "__rune_gen_5 must be a defined wrapper");
+    assert!(gen_wrap_idx >= main.num_imported_funcs, "{gen_bridge} must be a defined wrapper");
     let gen_target_out = main
         .func_names
         .iter()
@@ -459,8 +459,8 @@ fn chunk_generic_import_shims_and_orphan_table_descriptors() {
 
     // Chunk imports only dedicated main exports and wrappers; zero descriptor artifacts.
     let alpha = inspect_wasm(&out.files[&out.manifest.chunks[0].file]);
-    assert!(alpha.imports.contains(&(MAIN_IMPORT_MODULE.into(), "__rune_host_2".into())));
-    assert!(alpha.imports.contains(&(MAIN_IMPORT_MODULE.into(), "__rune_gen_5".into())));
+    assert!(alpha.imports.contains(&(MAIN_IMPORT_MODULE.into(), host_bridge)));
+    assert!(alpha.imports.contains(&(MAIN_IMPORT_MODULE.into(), gen_bridge)));
     assert!(alpha.imports.contains(&(MAIN_IMPORT_MODULE.into(), free_bridge)));
     assert!(!alpha.imports.iter().any(|(_, n)| n == "__wbindgen_free"));
     assert!(!alpha.imports.iter().any(|(m, _)| m == "__wbindgen_placeholder__"));
@@ -481,8 +481,8 @@ fn pre_opt_name_section_preserves_global_stack_pointer_and_wrapper_names() {
     let main = inspect_wasm(&pre.files["main.wasm"]);
     assert!(main.has_name_section);
     assert_eq!(main.global_names.get(&0).map(String::as_str), Some("__stack_pointer"));
-    assert!(main.func_names.values().any(|n| n == &format!("{WRAPPER_NAME_PREFIX}__rune_host_2")));
-    assert!(main.func_names.values().any(|n| n == &format!("{WRAPPER_NAME_PREFIX}__rune_gen_5")));
+    assert!(main.func_names.values().any(|n| n == &format!("{WRAPPER_NAME_PREFIX}{}", compact_export_name("_h", "A_wbg\0__wbg_host_fn"))));
+    assert!(main.func_names.values().any(|n| n == &format!("{WRAPPER_NAME_PREFIX}{}", compact_export_name("_w", "z_breaks_if_inlined"))));
     assert!(
         main.func_names.values().any(|n| n == &format!("{TRAMPOLINE_NAME_PREFIX}split_alpha"))
     );

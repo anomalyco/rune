@@ -25,6 +25,7 @@ export const DEFAULT_BUDGETS = Object.freeze({
 const SPLIT_SUBMODULE_RE = /\bweb_split::(settings|dashboard|shared)::/;
 const CALLER_STUB_RE = /\bweb_split::(?:settings::load_settings|dashboard::load_dashboard)\b/g;
 const UNTAGGED_CHUNK_FILE_RE = /^[a-z0-9][a-z0-9_-]*\.[0-9a-f]{12}\.wasm$/;
+const GENERIC_WRAPPER_NAME_RE = /^(?:_w[0-9A-Za-z]{8}|__rune_gen_\d+)(?:_[1-9]\d*)?$/;
 
 function chunkFileMatches(file, expectedName, expectedChunkTag) {
     if (typeof file !== 'string') return false;
@@ -163,7 +164,7 @@ function verifyWasmLinkage(mainLabel, mainArt, sharedArt, sharedFile, chunkArts,
     if (requireGenericWrapper) {
         const mainGenExports = new Set(
             WebAssembly.Module.exports(mainMod)
-                .filter((exp) => exp.kind === 'function' && exp.name.startsWith('__rune_gen_'))
+                .filter((exp) => exp.kind === 'function' && GENERIC_WRAPPER_NAME_RE.test(exp.name))
                 .map((exp) => exp.name),
         );
         const matched = new Set();
@@ -172,7 +173,7 @@ function verifyWasmLinkage(mainLabel, mainArt, sharedArt, sharedFile, chunkArts,
                 if (
                     imp.module === MAIN_IMPORT_MODULE
                     && imp.kind === 'function'
-                    && imp.name.startsWith('__rune_gen_')
+                    && GENERIC_WRAPPER_NAME_RE.test(imp.name)
                     && mainGenExports.has(imp.name)
                 ) {
                     matched.add(imp.name);
@@ -181,7 +182,7 @@ function verifyWasmLinkage(mainLabel, mainArt, sharedArt, sharedFile, chunkArts,
         }
         if (matched.size === 0) {
             errors.push(
-                `${mainLabel} matched 0 __rune_gen_* wrapper export/import pair(s) across shared/chunks (expected >= 1; main exported ${mainGenExports.size})`,
+                `${mainLabel} matched 0 _w* / __rune_gen_* wrapper export/import pair(s) across shared/chunks (expected >= 1; main exported ${mainGenExports.size})`,
             );
         }
     }

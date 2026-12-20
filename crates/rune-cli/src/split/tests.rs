@@ -968,11 +968,9 @@ fn preserves_wasm_bindgen_metadata_on_main_and_routes_chunk_host_imports_through
         Some(b"WBG_UNSTABLE_METADATA_V1".as_slice()),
         "__wasm_bindgen_unstable must survive verbatim on main.wasm"
     );
-    assert_eq!(
-        main.exports.get("__rune_host_0"),
-        Some(&ExternalKind::Func),
-        "main.wasm must re-export host import 0 under __rune_host_0 for chunk callers"
-    );
+    let host_log = compact_export_name("_h", "wbg\0__wbg_log");
+    assert_eq!(main.exports.get(&host_log), Some(&ExternalKind::Func));
+    assert!(!main.exports.keys().any(|k| k.starts_with("__rune_host_")));
 
     let beta_meta = &output.manifest.chunks[1];
     assert_eq!(beta_meta.imports, vec!["main"]);
@@ -981,7 +979,7 @@ fn preserves_wasm_bindgen_metadata_on_main_and_routes_chunk_host_imports_through
         !beta.custom_sections.contains_key("__wasm_bindgen_unstable"),
         "__wasm_bindgen_unstable must be omitted from split chunks"
     );
-    assert!(beta.imports.contains(&(MAIN_IMPORT_MODULE.into(), "__rune_host_0".into())));
+    assert!(beta.imports.contains(&(MAIN_IMPORT_MODULE.into(), host_log)));
     assert!(
         beta.imports
             .iter()
