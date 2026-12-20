@@ -35,7 +35,7 @@ impl TextField {
         TextField {
             label,
             description: None,
-            spec: rune::el::InputSpec::acquire_snapshot(edit),
+            spec: rune::el::InputSpec::acquire_snapshot_certified(edit),
             placeholder: String::new(),
             hide_label: false,
             ghost: false,

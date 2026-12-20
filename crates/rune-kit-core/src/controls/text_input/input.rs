@@ -47,7 +47,7 @@ pub struct TextInput {
 impl TextInput {
     pub fn new(edit: &TextEdit) -> TextInput {
         TextInput {
-            spec: rune::el::InputSpec::acquire_snapshot(edit),
+            spec: rune::el::InputSpec::acquire_snapshot_certified(edit),
             secure: false,
             label: None,
             description: None,

@@ -716,6 +716,27 @@ impl El {
 }
 
 impl InputSpec {
+    fn acquire_snapshot_inner(edit: &TextEdit, certify: bool) -> Box<Self> {
+        crate::el::used::mark_edit();
+        let model_flags = InputModelFlags::of(edit);
+        let mut spec = if edit.is_secure() {
+            let model_id = edit.model_id();
+            Self::evict_model_from_pool(model_id);
+            crate::text::edit::hints::evict_model_edit_hints(model_id);
+            Box::new(Self::new(edit.view_snapshot(), model_flags))
+        } else if let Some(mut pooled) = Self::take_pooled(edit.model_id()) {
+            if certify { edit.refresh_view_snapshot_certified_into(&mut pooled.edit); }
+            else { edit.refresh_view_snapshot_into(&mut pooled.edit); }
+            pooled.model_flags = model_flags; pooled.selectable = false;
+            pooled
+        } else {
+            let snap = if certify { edit.view_snapshot_certified() } else { edit.view_snapshot() };
+            Box::new(Self::new(snap, model_flags))
+        };
+        spec.edit.sync_invariants();
+        spec
+    }
+
     /// Acquires a pooled [`InputSpec`] view snapshot for `edit` (non-secure) or allocates a fresh
     /// unpooled snapshot (secure or pool miss), capturing [`InputModelFlags`] before any view
     /// mutation and matching [`text_input`]'s exact pool and eviction invariants.
@@ -725,22 +746,17 @@ impl InputSpec {
     /// `(ptr, capacity, len)` and revision and feed a stale hash into paragraph layout.
     #[doc(hidden)]
     pub fn acquire_snapshot(edit: &TextEdit) -> Box<Self> {
-        crate::el::used::mark_edit();
-        let model_flags = InputModelFlags::of(edit);
-        let mut spec = if edit.is_secure() {
-            let model_id = edit.model_id();
-            Self::evict_model_from_pool(model_id);
-            crate::text::edit::hints::evict_model_edit_hints(model_id);
-            Box::new(Self::new(edit.view_snapshot(), model_flags))
-        } else if let Some(mut pooled) = Self::take_pooled(edit.model_id()) {
-            edit.refresh_view_snapshot_into(&mut pooled.edit);
-            pooled.model_flags = model_flags; pooled.selectable = false;
-            pooled
-        } else {
-            Box::new(Self::new(edit.view_snapshot(), model_flags))
-        };
-        spec.edit.sync_invariants();
-        spec
+        Self::acquire_snapshot_inner(edit, false)
+    }
+
+    /// Like [`Self::acquire_snapshot`], and certifies non-empty plain direct-display snapshots
+    /// during the copy (or a fused read-only equality check on unchanged parked text).
+    ///
+    /// Callers must keep the returned [`InputSpec`] encapsulated and never mutate `edit.text`
+    /// directly before [`Self::into_text_input`]; pool reset and refresh always re-hash live bytes.
+    #[doc(hidden)]
+    pub fn acquire_snapshot_certified(edit: &TextEdit) -> Box<Self> {
+        Self::acquire_snapshot_inner(edit, true)
     }
 
     /// Wraps this [`InputSpec`] snapshot into a textbox [`El`], matching [`text_input`]'s
@@ -771,3 +787,61 @@ impl InputSpec {
 
 mod clone;
 mod pool;
+
+#[cfg(test)]
+#[cfg(feature = "text-edit")]
+mod acquire_certified_tests {
+    use super::{InputSpec, TextEdit};
+
+    #[test]
+    fn acquire_snapshot_certified_certifies_and_reuses_parked_non_secure_only() {
+        std::thread::spawn(|| {
+            InputSpec::clear_pool();
+            let mut model = TextEdit::new("alpha beta gamma\nsecond line");
+            let h0 = TextEdit::hash_bytes(model.text.as_bytes());
+
+            let fresh = InputSpec::acquire_snapshot_certified(&model);
+            assert_eq!(fresh.edit.certified_text_hash(), Some(h0));
+            let (ptr, cap) = (fresh.edit.text.as_ptr(), fresh.edit.text.capacity());
+            InputSpec::recycle_box(model.model_id(), fresh);
+            assert_eq!(InputSpec::pool_len(), 1);
+
+            let reused = InputSpec::acquire_snapshot_certified(&model);
+            assert_eq!((reused.edit.text.as_ptr(), reused.edit.text.capacity()), (ptr, cap));
+            assert_eq!(reused.edit.certified_text_hash(), Some(h0));
+            InputSpec::recycle_box(model.model_id(), reused);
+
+            let uncert = InputSpec::acquire_snapshot(&model);
+            assert_eq!(uncert.edit.text.as_ptr(), ptr);
+            assert_eq!(uncert.edit.certified_text_hash(), None);
+            InputSpec::recycle_box(model.model_id(), uncert);
+
+            model.text.replace_range(0..1, "Z");
+            let h1 = TextEdit::hash_bytes(model.text.as_bytes());
+            assert_ne!(h1, h0);
+            let mut updated = InputSpec::acquire_snapshot_certified(&model);
+            assert_eq!(updated.edit.text.as_ptr(), ptr);
+            assert_eq!(updated.edit.certified_text_hash(), Some(h1));
+            updated.edit.text.replace_range(0..1, "Q");
+            InputSpec::recycle_box(model.model_id(), updated);
+
+            // In-place mutation before recycling must never survive as a stale certified hash.
+            model.text.replace_range(0..1, "Q");
+            let h2 = TextEdit::hash_bytes(model.text.as_bytes());
+            assert_ne!(h2, h1);
+            let refreshed = InputSpec::acquire_snapshot_certified(&model);
+            assert_eq!(refreshed.edit.text.as_ptr(), ptr);
+            assert_eq!(refreshed.edit.certified_text_hash(), Some(h2));
+            InputSpec::recycle_box(model.model_id(), refreshed);
+
+            model.set_secure(true);
+            let sec = InputSpec::acquire_snapshot_certified(&model);
+            assert!(sec.edit.is_secure());
+            assert_eq!(sec.edit.certified_text_hash(), None);
+            assert_eq!(InputSpec::pool_len(), 0);
+            InputSpec::clear_pool();
+        })
+        .join()
+        .unwrap();
+    }
+}
