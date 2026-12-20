@@ -277,12 +277,18 @@ fn rigid_translate_centered_max_w_rows_inside_scroll_at_nonpow2() {
                     rt.frame(1.0 / 60.0);
                 });
             }
-            let (scroll_sid, scroll_kind, _) = entry_sid_of(&on, "vp").expect("vp scroll");
-            assert_eq!(scroll_kind, SpatialKind::Scroll);
+            let expected_parent = if self_origin {
+                assert!(entry_sid_of(&on, "vp").is_none(), "Scroll with SelfOrigin children must fail closed");
+                0
+            } else {
+                let (scroll_sid, scroll_kind, _) = entry_sid_of(&on, "vp").expect("vp scroll");
+                assert_eq!(scroll_kind, SpatialKind::Scroll);
+                scroll_sid
+            };
             for i in 0..6 {
                 let (rsid, rkind, rparent) =
                     entry_sid_of(&on, &format!("r{i}")).expect("row rigid scope");
-                assert_eq!((rkind, rparent), (SpatialKind::RigidTranslate, scroll_sid));
+                assert_eq!((rkind, rparent), (SpatialKind::RigidTranslate, expected_parent));
                 let sn = on.spatial_nodes()[usize::from(rsid)];
                 assert_eq!(sn.offset[0].fract(), 0.0, "integer X snap required");
                 assert_eq!(sn.offset[1].fract(), 0.0, "integer Y snap required");
@@ -509,4 +515,65 @@ fn rigid_translate_damage_and_scroll_blit_exclusion() {
         rt.core_mut().scene.present();
         assert!(!rt.core_mut().try_spatial_pure_scroll(1.0));
     });
+}
+
+#[test]
+fn rigid_translate_comoving_scroll_blit_and_offscreen_safety() {
+    fn view(w: &Live<f32>, _: &mut Cx<Live<f32>>) -> El {
+        let rows = (0..12).map(|i| {
+            row()
+                .key(format!("r{i}"))
+                .w_full()
+                .max_w(120.0)
+                .h(24.0)
+                .shrink_by(0.0)
+                .fill(palette(i))
+                .child(el().size(40.0, 12.0).fill(rgb(0.92, 0.94, 0.98)))
+        });
+        let vp = col()
+            .key("vp")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .fill(rgb(0.05, 0.06, 0.08))
+            .scroll(ScrollSpec::default())
+            .child(col().w_full().center().children(rows));
+        let side = el().w(0.0).min_w(0.0).h_full().shrink_by(0.0).live_width(w);
+        row().size(240.0, 120.0).fill(rgb(0.05, 0.06, 0.08)).child(vp).child(side)
+    }
+
+    let mk = |en: bool| {
+        with_spatial_nodes_enabled(en, || {
+            let mut rt = Runtime::new(Live::new(0.0), view, (240.0, 120.0), Env::new(true, 1.0));
+            rt.core_mut().reduced_motion = true;
+            rt.set_paint_keep_copies(true);
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            rt
+        })
+    };
+    let (mut off, mut on) = (mk(false), mk(true));
+    for w in [20.0f32, 40.0] {
+        with_spatial_nodes_enabled(false, || { off.state.set(w); off.frame(1.0 / 60.0); });
+        with_spatial_nodes_enabled(true, || { on.state.set(w); on.frame(1.0 / 60.0); });
+        assert_pixels_eq(&render_cpu(&on, 240, 120), &render_cpu(&off, 240, 120), 240, "comoving shift");
+    }
+    let (vp_sid, vp_kind, _) = entry_sid_of(&on, "vp").expect("vp scroll");
+    assert_eq!(vp_kind, SpatialKind::Scroll);
+    assert_eq!(entry_sid_of(&on, "r0").map(|(_, k, p)| (k, p)), Some((SpatialKind::RigidTranslate, vp_sid)));
+
+    // Scrolling `vp` shifts `vp` and its promoted `RigidTranslate` children identically: preserve ScrollBlit.
+    let mut retained = render_cpu(&on, 240, 120);
+    let hits0 = on.core().paint.spatial.fast_scroll_hits;
+    with_spatial_nodes_enabled(false, || { set_scroll(&mut off, "vp", 16.0); off.frame(1.0 / 60.0); });
+    with_spatial_nodes_enabled(true, || { set_scroll(&mut on, "vp", 16.0); on.frame(1.0 / 60.0); });
+    assert_eq!(on.core().paint.spatial.fast_scroll_hits, hits0 + 1);
+    let hints = *on.damage_hints().expect("scroll hints");
+    assert!(hints.full_reason.is_none(), "unexpected full damage: {:?}", hints.full_reason);
+    let blit = hints.scroll_blit.expect("co-moving RigidTranslate children must preserve ScrollBlit");
+    assert_eq!(blit.delta, [0, -16]);
+    let fresh = render_cpu(&on, 240, 120);
+    apply_hints(&mut retained, &fresh, 240, &hints);
+    assert_pixels_eq(&retained, &fresh, 240, "comoving scroll blit");
+    assert_pixels_eq(&fresh, &render_cpu(&off, 240, 120), 240, "comoving scroll parity");
 }

@@ -384,6 +384,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
             let allow_sfb = allow_layer && !in_cache && !self.paint.is_snapshot();
             let bounds = [r[0], r[1], (r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0)];
             if !skip_retained_root_scroll_fade {
+                let vp_bot = if self.paint.spatial.active_rigid_sid().is_some() { self.scene.presented(n.id).map_or_else(|| p.rect.edges()[3], |pr| pr.rect.edges()[3]) } else { p.rect.edges()[3] };
                 own_child_fade = self.apply_child_clip_fade(
                     i,
                     bounds,
@@ -391,7 +392,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                     fade_axes.mask_fade(f),
                     rs,
                     sc * s,
-                    self.paint.spatial.unrebase_rigid_y(p.rect.edges()[3]),
+                    vp_bot,
                     skip_retained_root_scroll_clip,
                     allow_layer,
                     allow_sfb,
@@ -459,7 +460,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
         if n.scroll.is_some()
             && let Some(st) = self.scroll.scrolls.get(&n.id)
         {
-            let vp_bot = self.paint.spatial.unrebase_rigid_y(p.rect.edges()[3]);
+            let vp_bot = if self.paint.spatial.active_rigid_sid().is_some() { self.scene.presented(n.id).map_or_else(|| p.rect.edges()[3], |pr| pr.rect.edges()[3]) } else { p.rect.edges()[3] };
             let stuck = self.stuck_offset_with_lag(i, vp_bot);
             let offset = stuck.map_or(st.offset, |(o, _)| o);
             let held = self.bottom_offset(i, vp_bot).is_some_and(|b| (offset - b).abs() < 0.5);

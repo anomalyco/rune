@@ -188,7 +188,12 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                 );
             }
             if self.paint.spatial.has_open() {
-                self.tag_spatial_node_instances(i, first_instance, in_open_layer || !layers.is_empty() || in_cache || open_cache || own_turn.is_some() || turn_index != 0 || isolate || is_flight || raised);
+                if self.paint.spatial.active_rigid_sid().is_some() && (off_d_rest != [0.0; 2] || pcold_buf.as_ref().unwrap_or_else(|| self.paint.inh_cold_of(pinh)).in_scroll) {
+                    self.paint.spatial.mark_active_rigid_spilled();
+                    self.disable_keep_for_spatial_retry();
+                } else {
+                    self.tag_spatial_node_instances(i, first_instance, in_open_layer || !layers.is_empty() || in_cache || open_cache || own_turn.is_some() || turn_index != 0 || isolate || is_flight || raised);
+                }
             }
             if self.track_marks {
                 if mark != 0 && self.instances.len() > self.marks.len() {
@@ -264,8 +269,9 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
             };
             let mut opened_spatial = self.paint.spatial.is_owner_of_top(i);
             if self.paint.spatial.frame_enabled && (self.tree.node(i).scroll.is_some() || self.tree.node(i).scroll_axes.x()) {
-                opened_spatial |= self.try_open_scroll_spatial_scope(super::spatial_scope::SpatialScrollArgs {
-                    i, s, r, presented_bottom_pt: self.paint.spatial.unrebase_rigid_y(p.rect.edges()[3]), sc, anchor, anchor_to, turn_index, snap_off,
+                let vp_bot = if self.paint.spatial.active_rigid_sid().is_some() { self.scene.presented(self.tree.node(i).id).map_or_else(|| p.rect.edges()[3], |pr| pr.rect.edges()[3]) } else { p.rect.edges()[3] };
+                let did_open = self.try_open_scroll_spatial_scope(super::spatial_scope::SpatialScrollArgs {
+                    i, s, r, presented_bottom_pt: vp_bot, sc, anchor, anchor_to, turn_index, snap_off,
                     has_own_turn: own_turn.is_some(), has_cover: cover.is_some(), has_origin_contain: origin_contain.is_some(),
                     in_cache, open_cache, skip_paint, is_flight, raised, loop_drawn, pinh, pcold_buf,
                     next_cold: next_cold_opt.as_mut(), layers: &*layers, pre_offset, dx: &mut dx, dy: &mut dy,
@@ -273,6 +279,8 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                     fade_origin: &mut fade_origin, hit_fade: &mut hit_fade, hit_origin: &mut hit_origin,
                     rounded: &mut rounded, outer_fade,
                 });
+                if !did_open && self.paint.spatial.active_rigid_sid().is_some() { self.paint.spatial.mark_active_rigid_spilled(); self.disable_keep_for_spatial_retry(); }
+                opened_spatial |= did_open;
             }
             let (mut cover_offset, mut outer, pc_fade, pc_fade_origin) = {
                 let pc = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));

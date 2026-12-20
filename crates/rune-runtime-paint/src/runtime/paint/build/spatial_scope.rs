@@ -173,7 +173,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             let Some(vp_parent) = self.paint.spatial.find_vp_parent_sid(vp_idx) else { self.spill_active_spatial(); return 1.0; };
             let eff_inset = if tail { inset - h } else { inset };
             let target = if edge == StickyEdge::Top { frame[0] + eff_inset } else { frame[1] - eff_inset };
-            if self.tree.node(vp_idx).scroll_edges.fade > 0.0 || is_frac(local_rect[0]) || is_frac(local_rect[1]) || is_frac(target) {
+            if self.tree.node(vp_idx).scroll_edges.fade > 0.0 || is_frac(local_rect[0]) || is_frac(local_rect[1]) || is_frac(target) || self.paint.spatial.active_rigid_sid().is_some_and(|rsid| vp_parent < rsid && self.paint.spatial.rigid_has_axis_residual(rsid, 1, s)) {
                 self.spill_active_spatial();
                 return 1.0;
             }
@@ -185,7 +185,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             let (frame, Some(vp_idx)) = self.sticky_frame_of(i, edge) else { self.spill_active_spatial(); return 1.0; };
             let Some(vp_parent) = self.paint.spatial.find_vp_parent_sid(vp_idx) else { self.spill_active_spatial(); return 1.0; };
             let target = if edge == StickyEdge::Left { frame[4] + inset } else { frame[5] - inset };
-            if self.tree.node(vp_idx).scroll_edges.fade > 0.0 || is_frac(local_rect[2]) || is_frac(local_rect[3]) || is_frac(target) {
+            if self.tree.node(vp_idx).scroll_edges.fade > 0.0 || is_frac(local_rect[2]) || is_frac(local_rect[3]) || is_frac(target) || self.paint.spatial.active_rigid_sid().is_some_and(|rsid| vp_parent < rsid && self.paint.spatial.rigid_has_axis_residual(rsid, 0, s)) {
                 self.spill_active_spatial();
                 return 1.0;
             }
@@ -228,8 +228,9 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let n = self.tree.node(i);
         let cur_rigid = self.paint.spatial.current_is_rigid_translate();
         let bad_contain = n.vis.cold.get().is_some_and(|c| c.clip_in_scroll || match c.paint_contain { Some(crate::el::PaintContain::Origin(_)) => true, Some(crate::el::PaintContain::SelfOrigin) => !cur_rigid, None => false });
-        let unsupported = blocked || n.above.is_some() || n.vis.has_surface() || n.vis.backdrop_blur > 0.0 || n.vis.effect.is_some() || bad_contain || (self.paint.spatial.active_rigid_sid().is_some() && self.scene.rest(n.id).is_some());
+        let unsupported = blocked || n.above.is_some() || n.vis.has_surface() || n.vis.backdrop_blur > 0.0 || n.vis.effect.is_some() || bad_contain;
         if unsupported { self.spill_active_spatial(); return; }
+        if rigid::node_spills_active_rigid(self, i) { self.paint.spatial.mark_active_rigid_spilled(); self.disable_keep_for_spatial_retry(); return; }
         self.paint.spatial.record_node_sid(i, self.tree.nodes.len(), cur_sid);
         for inst in &mut self.instances[first_instance..] {
             match inst.kind() {

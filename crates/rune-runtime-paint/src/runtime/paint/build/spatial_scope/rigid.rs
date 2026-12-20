@@ -63,6 +63,14 @@ pub(super) fn pure_scroll_blocks_rigid(rt: &RuntimeCore, len: usize) -> bool {
     rt.scene.changed().iter().any(|p| sp.entries[1..len].iter().any(|e| e.is_rigid_translate() && e.node_id == p.node))
 }
 
+/// Returns `true` when descendant `i` uses unrebased `Scene` pose sources inside `RigidTranslate`.
+#[inline]
+pub(super) fn node_spills_active_rigid(rt: &RuntimeCore, i: usize) -> bool {
+    if rt.paint.spatial.active_rigid_sid().is_none() { return false; }
+    let n = rt.tree.node(i);
+    n.looping.is_some() || rt.scene.rest(n.id).is_some() || rt.scene.get(n.id, prop::OFFSET).is_some_and(|o| o.x != 0.0 || o.y != 0.0)
+}
+
 /// Rebases descendant `i`'s presented pose into the active enclosing `RigidTranslate` scope's
 /// content-local frame. Returns `true` when `i` is inside an active `RigidTranslate` scope.
 #[inline]
@@ -166,7 +174,7 @@ pub(super) fn try_open_spatial_rigid_translate(
     if rt.paint.spatial.is_owner_of_top(i) || rt.paint.spatial.current_is_leaf()
         || rt.paint.spatial.active_rigid_sid().is_some() || !rt.paint.spatial.can_push()
         || pinh.clip_id == inh::CLIP_OVERFLOW || pinh_clips.0.map(f32::to_bits) != clip_px.map(f32::to_bits)
-        || clip_px[2] <= clip_px[0] || clip_px[3] <= clip_px[1]
+        || !(clip_px[2] > clip_px[0] && clip_px[3] > clip_px[1])
         || node_disallows_rigid(rt, i, id)
     {
         return false;
@@ -177,13 +185,20 @@ pub(super) fn try_open_spatial_rigid_translate(
     let cap_thin = !n.in_flow();
     let pmod = *rt.paint.inh_mod_of(pinh);
     let pcold = *pcold_buf.as_ref().unwrap_or_else(|| rt.paint.inh_cold_of(pinh));
-    if !layers.is_empty() || is_flight || raised || pinh.in_cache() || !rt.paint.row_dy.is_empty()
-        || live_leaf::inh_disallows_live_rect(pinh, &pmod, &pcold)
+    let inh_bad = if self_origin && (p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED)) == 0 && !n.has_press_scale() {
+        let mut pc_check = pcold;
+        pc_check.clear_scroll_snap();
+        pc_check.snap_offset = [0.0; 2];
+        live_leaf::inh_disallows_live_rect(pinh, &pmod, &pc_check)
+    } else {
+        live_leaf::inh_disallows_live_rect(pinh, &pmod, &pcold)
+    };
+    if !layers.is_empty() || is_flight || raised || pinh.in_cache() || !rt.paint.row_dy.is_empty() || inh_bad
         || pcold.rounded.is_some() || has_nonzero_fade(pcold.paint_fade) || has_nonzero_fade(pcold.fade)
         || pcold.group_hidden || pcold.group_rect != inh::DEFAULT_GROUP_RECT
         || (!self_origin && pcold.snap_parent.is_some_and(|sp| sp.left_moving()))
-        || p.phase != Phase::Present || p.blur != 0.0 || p.opacity < 1.0
-        || (p.opacity * pinh.opacity).clamp(0.0, 1.0) <= 0.001 || !p.mask.is_none()
+        || p.phase != Phase::Present || p.blur != 0.0 || !(p.opacity >= 1.0)
+        || !(p.opacity * pinh.opacity > 0.001) || !p.mask.is_none()
         || !live_leaf::is_identity_transform(p.transform)
         || !(p.rect.x.is_finite() && p.rect.y.is_finite() && p.rect.w > 0.0 && p.rect.h > 0.0
             && p.rect.w.is_finite() && p.rect.h.is_finite() && s.is_finite() && s > 0.0)
@@ -322,7 +337,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
     if prev_scopes.is_empty() { return; }
     let k = rt.paint.keep.or_insert();
     if k.scan_flags.len() < n { return; }
-    let (scan_flags, prev_seen) = (&mut k.scan_flags, &k.seen);
+    let (scan_flags, prev_seen, prev_inh) = (&mut k.scan_flags, &k.seen, &k.inh);
     for id in paint_changed {
         if let Some(&idx) = node_index.get(id) && idx < n { scan_flags[idx] |= FROM_SCENE; }
     }
@@ -339,8 +354,8 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
         { continue; }
         let Some(op) = rt.scene.presented(rs.node_id) else { continue; };
         let (onw, onh) = geom.size(&nodes[rs.node_idx]);
-        if ((onw - rs.base_layout_sz_pt[0]) * s).abs() >= 1e-3 || ((onh - rs.base_layout_sz_pt[1]) * s).abs() >= 1e-3
-            || ((op.rect.w - rs.base_rect[2]) * s).abs() > WOBBLE_PX || ((op.rect.h - rs.base_rect[3]) * s).abs() > WOBBLE_PX
+        if !(((onw - rs.base_layout_sz_pt[0]) * s).abs() < 1e-3 && ((onh - rs.base_layout_sz_pt[1]) * s).abs() < 1e-3
+            && ((op.rect.w - rs.base_rect[2]) * s).abs() <= WOBBLE_PX && ((op.rect.h - rs.base_rect[3]) * s).abs() <= WOBBLE_PX)
         { continue; }
         let d = [f64::from(op.rect.x) - f64::from(rs.base_pos_pt[0]), f64::from(op.rect.y) - f64::from(rs.base_pos_pt[1])];
         if !d[0].is_finite() || !d[1].is_finite() { continue; }
@@ -348,20 +363,20 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
             let (c, ch) = (first + rel, &mut prev_children[cs + rel]);
             let cn = &nodes[c];
             let flags = scan_flags[c];
-            if !ch.valid || ch.node_id != cn.id || cn.hidden() || cn.vis_flags.no_pixel_snap()
+            if !ch.valid || ch.node_id != cn.id || cn.hidden() || cn.vis_flags.no_pixel_snap() || prev_inh.get(c).is_some_and(|h| h.snap_off())
                 || (flags & SCAN_LAYOUT_CAND) != 0 || ((flags & SCAN_MOVED) != 0 && (flags & FROM_SCENE) == 0)
                 || !prev_seen.get(c).copied().unwrap_or(false) || prev_node_sid.get(c).copied().unwrap_or(0) == 0
                 || store.is_node_animating(cn.id) || rt.scene.rest(cn.id).is_some()
             { continue; }
             let Some(cp) = rt.scene.presented(cn.id) else { continue; };
             let (cnw, cnh) = geom.size(cn);
-            if ((cnw - ch.base_layout_sz_pt[0]) * s).abs() >= 1e-3 || ((cnh - ch.base_layout_sz_pt[1]) * s).abs() >= 1e-3
-                || ((cp.rect.w - ch.base_rect[2]) * s).abs() > WOBBLE_PX || ((cp.rect.h - ch.base_rect[3]) * s).abs() > WOBBLE_PX
-                || ((f64::from(cp.rect.x) - f64::from(ch.base_rect[0]) - d[0]) * sf).abs() > wf
-                || ((f64::from(cp.rect.y) - f64::from(ch.base_rect[1]) - d[1]) * sf).abs() > wf
-                || ((f64::from(cp.anchor.x) - f64::from(ch.base_anchor[0]) - d[0]) * sf).abs() > wf
-                || ((f64::from(cp.anchor.y) - f64::from(ch.base_anchor[1]) - d[1]) * sf).abs() > wf
-                || !live_leaf::visual_eq_except_size(&live_leaf::visual_bits(&cp), &ch.visual)
+            let geom_ok = ((cnw - ch.base_layout_sz_pt[0]) * s).abs() < 1e-3 && ((cnh - ch.base_layout_sz_pt[1]) * s).abs() < 1e-3
+                && ((cp.rect.w - ch.base_rect[2]) * s).abs() <= WOBBLE_PX && ((cp.rect.h - ch.base_rect[3]) * s).abs() <= WOBBLE_PX
+                && ((f64::from(cp.rect.x) - f64::from(ch.base_rect[0]) - d[0]) * sf).abs() <= wf
+                && ((f64::from(cp.rect.y) - f64::from(ch.base_rect[1]) - d[1]) * sf).abs() <= wf
+                && ((f64::from(cp.anchor.x) - f64::from(ch.base_anchor[0]) - d[0]) * sf).abs() <= wf
+                && ((f64::from(cp.anchor.y) - f64::from(ch.base_anchor[1]) - d[1]) * sf).abs() <= wf;
+            if !geom_ok || !live_leaf::visual_eq_except_size(&live_leaf::visual_bits(&cp), &ch.visual)
                 || live_leaf::transform_bits(cp.transform) != ch.transform
                 || store.node_tracks_fingerprint_except(cn.id, prop::FRAME.id) != ch.tracks_fp
                 || (cp.opacity > 0.001) != ch.visible
@@ -381,7 +396,7 @@ pub(super) fn snapshot_rigid_scopes(rt: &mut RuntimeCore, s: f32) {
     let scope_len = rt.paint.spatial.rigid.scopes.len();
     if scope_len == 0 { return; }
     let (n_nodes, nodes, geom, store) = (rt.tree.nodes.len(), &rt.tree.nodes, rt.tree.geom(&rt.commit.layout), rt.scene.store());
-    let (valid_scale, seen, sp) = (s.is_finite() && s > 0.0, &rt.paint.seen, &mut rt.paint.spatial);
+    let (valid_scale, seen, inh_scratch, sp) = (s.is_finite() && s > 0.0, &rt.paint.seen, &rt.paint.inh_scratch, &mut rt.paint.spatial);
     let cur_node_sid = &sp.cur_node_sid;
     let SpatialRigidState { scopes, prev_scopes, children, prev_children, .. } = &mut sp.rigid;
     for k in 0..scope_len {
@@ -400,6 +415,7 @@ pub(super) fn snapshot_rigid_scopes(rt: &mut RuntimeCore, s: f32) {
         for rel in 0..want {
             let c = first + rel;
             let cn = &nodes[c];
+            if inh_scratch.get(c).is_some_and(|h| h.snap_off()) { children.push(SpatialRigidChild::INVALID); continue; }
             if let Some(prev) = prev_slice && prev[rel].reconciled && prev[rel].valid && prev[rel].node_id == cn.id {
                 children.push(SpatialRigidChild { reconciled: false, ..prev[rel] });
                 continue;

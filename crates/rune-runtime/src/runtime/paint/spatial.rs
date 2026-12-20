@@ -305,7 +305,7 @@ impl SpatialTree {
     #[inline(always)] #[doc(hidden)] pub fn has_scroll_or_rigid_entry(&self) -> bool { self.entries.iter().skip(1).any(|e| e.is_container()) }
     #[inline(always)] #[doc(hidden)] pub fn needs_promoted_scope_check(&self) -> bool { self.frame_enabled && !self.needs_retry && (self.rigid.motion || !self.promoted_live_rects.is_empty() || !self.rigid.promoted.is_empty()) }
     #[inline] #[doc(hidden)] pub fn active_rigid_sid(&self) -> Option<u16> { if self.rigid.scopes.is_empty() || self.active_stack.is_empty() { return None; } self.active_stack.iter().rev().find_map(|&(_, s)| self.entries.get(usize::from(s)).is_some_and(|e| e.is_rigid_translate()).then_some(s)) }
-    #[inline(always)] #[doc(hidden)] pub fn unrebase_rigid_y(&self, y: f32) -> f32 { let Some(s) = self.active_rigid_sid() else { return y; }; let dy = self.entries[usize::from(s)].offset_pt[1]; if dy == 0.0 { y } else { (f64::from(y) + dy) as f32 } }
+    #[inline] #[doc(hidden)] pub fn rigid_has_axis_residual(&self, rsid: u16, axis: usize, scale: f32) -> bool { let Some(e) = self.entries.get(usize::from(rsid)) else { return false; }; let (dpx, dpt) = (f64::from(self.rigid.delta_px_of(rsid)[axis]), e.offset_pt[axis] * f64::from(scale)); !(dpx.is_finite() && dpt.is_finite() && (dpx - dpt).abs() <= 1e-4) }
     #[inline(always)] #[doc(hidden)] pub fn has_live_rect_entry(&self) -> bool { self.entries.iter().skip(1).any(|e| e.is_live_rect()) }
     #[inline(always)] #[doc(hidden)] pub fn live_rect_count(&self) -> usize { self.live_rects.len() }
     #[inline(always)] #[doc(hidden)] pub fn is_live_rect_promoted(&self, id: NodeId) -> bool { self.promoted_live_rects.iter().any(|p| p.id == id && p.ttl > 0) }
@@ -474,6 +474,16 @@ impl SpatialTree {
         true
     }
 
+    /// Spills only the active `RigidTranslate` scope (preserving enclosing `Scroll` scopes) and requests a retry.
+    #[doc(hidden)] pub fn mark_active_rigid_spilled(&mut self) {
+        let Some(pos) = self.active_stack.iter().position(|&(_, s)| self.entries.get(usize::from(s)).is_some_and(|e| e.is_rigid_translate())) else { return; };
+        let mut added = false;
+        for idx in pos..self.active_stack.len() {
+            if let Some(id) = self.entries.get(usize::from(self.active_stack[idx].1)).filter(|e| e.is_rigid_translate()).map(|e| e.node_id) && self.record_spilled(id) { added = true; }
+        }
+        if added { self.needs_retry = true; }
+        self.active_stack.truncate(pos);
+    }
     /// Records every currently open scrollport in `spilled_nodes` and requests a retry pass.
     #[doc(hidden)] pub fn mark_active_spilled(&mut self) {
         let mut added = false;

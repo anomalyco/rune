@@ -181,6 +181,17 @@ impl HintRects {
 #[inline] fn is_live_or_rigid(entries: &[SpatialEntry], sid: u16) -> bool {
     sid != 0 && entries.get(usize::from(sid)).is_some_and(|e| e.is_live_rect() || e.is_rigid_translate())
 }
+#[allow(clippy::too_many_arguments)]
+#[inline] fn is_comoving_rigid_child(entries: &[SpatialEntry], prev: &[SpatialNode], cur: &[SpatialNode], sid: u16, parent: u16, p_clip: [f32; 4], c_clip: [f32; 4], dx: i32, dy: i32) -> bool {
+    let ci = usize::from(sid);
+    if sid == 0 || !entries.get(ci).is_some_and(|e| e.is_rigid_translate() && e.parent == parent) { return false; }
+    let (Some(pn), Some(cn)) = (prev.get(ci), cur.get(ci)) else { return false; };
+    pn.offset.iter().chain(&cn.offset).all(|v| v.is_finite() && v.fract() == 0.0)
+        && f64::from(cn.offset[0]) - f64::from(pn.offset[0]) == f64::from(dx)
+        && f64::from(cn.offset[1]) - f64::from(pn.offset[1]) == f64::from(dy)
+        && pn.clip.map(f32::to_bits) == p_clip.map(f32::to_bits) && cn.clip.map(f32::to_bits) == c_clip.map(f32::to_bits)
+        && pn.meta == cn.meta && pn.fade == cn.fade && pn.opacity.to_bits() == cn.opacity.to_bits()
+}
 #[inline] fn push_shifted_in_clip(rects: &mut HintRects, r: [u32; 4], src: [u32; 4], dx: i32, dy: i32, clip: [u32; 4]) -> bool {
     rects.push(r) && intersect_u32(r, src).is_none_or(|s| rects.push_opt(shift_rect_clamped(s, dx, dy, clip)))
 }
@@ -204,7 +215,7 @@ fn try_build_scroll_blit(
     let (pw_fade, cw_fade) = (unpack_fade(p.fade).0, unpack_fade(c.fade).0);
     if !pw_fade.iter().chain(&cw_fade).all(|v| v.is_finite()) { return None; }
     let sid_u16 = sid as u16;
-    let first_pos = chunks.iter().position(|ch| ch.spatial_id == sid_u16 || is_sticky_child_of(entries, ch.spatial_id, sid_u16))?;
+    let first_pos = chunks.iter().position(|ch| ch.spatial_id == sid_u16 || is_sticky_child_of(entries, ch.spatial_id, sid_u16) || is_comoving_rigid_child(entries, prev_nodes, cur_nodes, ch.spatial_id, sid_u16, p.clip, c.clip, dx, dy))?;
     let (mut rects, [cx0, cy0, cx1, cy1]) = (HintRects::default(), clip_u);
     for r in [(dx > 0).then_some([cx0, cy0, dst_rect[0], cy1]), (dx < 0).then_some([dst_rect[2], cy0, cx1, cy1]), (dy > 0).then_some([cx0, cy0, cx1, dst_rect[1]]), (dy < 0).then_some([cx0, dst_rect[3], cx1, cy1])] {
         if !rects.push_opt(r) { return None; }
@@ -229,7 +240,7 @@ fn try_build_scroll_blit(
         { return None; }
     }
     for ch in &chunks[first_pos..] {
-        if ch.spatial_id == sid_u16 { continue; }
+        if ch.spatial_id == sid_u16 || is_comoving_rigid_child(entries, prev_nodes, cur_nodes, ch.spatial_id, sid_u16, p.clip, c.clip, dx, dy) { continue; }
         let ci = usize::from(ch.spatial_id);
         let pw = try_chunk_world_rect(ch.local_bounds, prev_nodes.get(ci)?, size)?;
         let cw = try_chunk_world_rect(ch.local_bounds, cur_nodes.get(ci)?, size)?;

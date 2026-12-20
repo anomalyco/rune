@@ -279,7 +279,7 @@ fn compute_scroll_bg_safe_mask(
             let is_own = ch.spatial_id == sid_u16
                 || entries
                     .get(usize::from(ch.spatial_id))
-                    .is_some_and(|e| e.is_sticky() && e.parent == sid_u16);
+                    .is_some_and(|e| (e.is_sticky() || e.is_rigid_translate()) && e.parent == sid_u16);
             if is_own {
                 break;
             }

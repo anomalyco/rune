@@ -464,8 +464,8 @@ pub(crate) fn run_dynamic_list_churn_virt(runs: usize) -> BenchResult {
 // ── 5. side_spring_split ─────────────────────────────────────────────────────
 
 struct SideSplitState {
-    main: Vec<String>,
-    side: Vec<String>,
+    main: Vec<(String, String, String, String)>,
+    side: Vec<(String, String, String)>,
     side_w: Live<f32>,
     dim: Live<f32>,
 }
@@ -473,19 +473,30 @@ struct SideSplitState {
 fn side_spring_view(s: &SideSplitState, _: &mut Cx<SideSplitState>) -> El {
     let title_style = TextStyle::new(13.0, 500.0);
     let body_style = TextStyle::new(12.0, 400.0);
-    let main_rows = s.main.iter().enumerate().map(|(i, label)| {
+    let badge_style = TextStyle::new(11.0, 500.0);
+    let main_rows = s.main.iter().enumerate().map(|(i, (title, sub, tag, seq))| {
+        let header = row()
+            .w_full()
+            .center_y()
+            .gap(6.0)
+            .child(el().size(8.0, 8.0).radius(4.0).fill(ACCENT))
+            .child(text(title.as_str()).font(title_style).color(Color::WHITE).grow(1.0))
+            .child(el().px(6.0).py(1.0).radius(4.0).fill(ACCENT.alpha(0.18)).child(text(tag.as_str()).font(badge_style).color(ACCENT)))
+            .child(el().px(6.0).py(1.0).radius(4.0).fill(Color::WHITE.alpha(0.06)).child(text(seq.as_str()).font(badge_style).color(Color::WHITE.alpha(0.75))));
         col()
             .key(format!("m-{i}"))
             .w_full()
             .max_w(720.0)
-            .h(44.0)
+            .h(56.0)
             .shrink_by(0.0)
             .px(12.0)
-            .center_y()
+            .py(6.0)
+            .gap(4.0)
             .radius(6.0)
             .fill(CARD_BG)
             .border(1.0, BORDER)
-            .child(text(label.as_str()).font(title_style).color(Color::WHITE))
+            .child(header)
+            .child(text(sub.as_str()).font(body_style).color(Color::WHITE.alpha(0.65)))
     });
     let main = col()
         .key("main-pane")
@@ -502,16 +513,21 @@ fn side_spring_view(s: &SideSplitState, _: &mut Cx<SideSplitState>) -> El {
                 .scroll(ScrollSpec::default())
                 .child(col().w_full().center().growth(GrowthSpec::default()).gap(8.0).py(12.0).children(main_rows)),
         );
-    let side_rows = s.side.iter().enumerate().map(|(i, label)| {
+    let side_rows = s.side.iter().enumerate().map(|(i, (label, m1, m2))| {
         row()
             .key(format!("s-{i}"))
             .w_full()
             .h(32.0)
             .shrink_by(0.0)
-            .px(12.0)
+            .px(10.0)
+            .gap(8.0)
             .center_y()
             .fill(CARD_BG)
-            .child(text(label.as_str()).font(body_style).color(Color::WHITE))
+            .border(1.0, BORDER)
+            .child(el().size(14.0, 14.0).radius(3.0).fill(ACCENT.alpha(0.35)))
+            .child(text(label.as_str()).font(body_style).color(Color::WHITE).grow(1.0))
+            .child(text(m1.as_str()).font(badge_style).color(Color::WHITE.alpha(0.70)))
+            .child(el().px(5.0).py(1.0).radius(3.0).fill(ACCENT.alpha(0.15)).child(text(m2.as_str()).font(badge_style).color(ACCENT)))
     });
     let side_col = col()
         .key("side-column")
@@ -535,9 +551,14 @@ fn side_spring_view(s: &SideSplitState, _: &mut Cx<SideSplitState>) -> El {
 }
 
 pub(crate) fn run_side_spring_split(runs: usize) -> BenchResult {
+    let tags = ["read", "edit", "bash", "grep"];
     let state = SideSplitState {
-        main: (0..40).map(|i| format!("Timeline message card #{i:02} with centered max_w")).collect(),
-        side: (0..30).map(|i| format!("Context panel row #{i:02}")).collect(),
+        main: (0..120)
+            .map(|i| (format!("Timeline message card #{i:03}"), format!("Updated spatial node transform for turn {i}"), tags[i % tags.len()].to_string(), format!("#{i:03}")))
+            .collect(),
+        side: (0..80)
+            .map(|i| (format!("crates/rune/src/module_{i:02}.rs"), format!("+{}", (i * 7) % 90 + 3), format!("{}B", 128 + i * 16)))
+            .collect(),
         side_w: Live::new(0.0),
         dim: Live::new(0.0),
     };
@@ -548,23 +569,29 @@ pub(crate) fn run_side_spring_split(runs: usize) -> BenchResult {
             break;
         }
     }
+    let (mut max_sn, mut max_rigid) = (0usize, 0usize);
     let res = measure(
         "side_spring_split",
         "resize",
         "ms",
-        4,
+        8,
         runs,
         1,
         |step| {
-            if step % 24 == 0 {
-                let open = (step / 24) % 2 == 0;
+            if step % 30 == 0 {
+                let open = (step / 30) % 2 == 0;
                 rt.state.side_w.set(if open { 440.0 } else { 0.0 });
                 rt.state.dim.set(if open { 0.35 } else { 0.0 });
             }
             rt.frame(1.0 / 60.0);
+            max_sn = max_sn.max(rt.spatial_nodes().len());
+            max_rigid = max_rigid.max(rt.core().paint.spatial.rigid.scopes.len());
             black_box(rt.instances().len());
         },
         String::new(),
     );
-    BenchResult { notes: format!("1520x998@1.052x, 40+30 rows, {} layout nodes", rt.stats.layout_nodes), ..res }
+    BenchResult {
+        notes: format!("1520x998@1.052x, 120+80 rows, {} layout nodes, peak spatial_nodes={}, rigid_scopes={}", rt.stats.layout_nodes, max_sn, max_rigid),
+        ..res
+    }
 }
