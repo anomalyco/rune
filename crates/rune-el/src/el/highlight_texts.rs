@@ -61,6 +61,7 @@ impl El {
         // A memo placeholder stands for a shared, cached subtree: leave it as it was cached.
         let shown = !self.cold.has_memo() && self.cold.input.is_none();
         if let Some(t) = self.text.as_mut().filter(|t| shown && !t.redacted && t.cold.live.is_none()) {
+            crate::el::TextSpec::ensure_unsealed_isolates(t);
             scratch.clear();
             f(t.content_str(), scratch);
             if !scratch.is_empty() {

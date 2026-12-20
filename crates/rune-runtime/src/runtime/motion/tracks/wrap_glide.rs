@@ -61,7 +61,7 @@ impl Node {
             || !t.spans.is_empty() || !c.links.is_empty() || !c.pills.is_empty() || !c.highlights.is_empty()
             || !c.span_boxes.is_empty() || !c.span_styles.is_empty() || !c.text_decorations.is_empty()
             || !c.double_strikes.is_empty() || !c.double_underlines.is_empty() || !c.overlines.is_empty()
-            || !c.line_fills.is_empty() || !c.strikes.is_empty() || !c.rings.is_empty() || !c.isolates.is_empty() || !c.replacements.is_empty()
+            || !c.line_fills.is_empty() || !c.strikes.is_empty() || !c.rings.is_empty() || !c.isolates_slice().is_empty() || !c.replacements.is_empty()
             || c.live.is_some() || t.has_glyph_effects() || t.has_text_gradient() || t.has_text_path()
             || text_layout::needs_inline_placement(t)
         {

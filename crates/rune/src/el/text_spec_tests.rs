@@ -152,7 +152,7 @@ fn conceal_and_set_content_clear_all_content_ranges_including_highlights_isolate
     assert!(c.highlights.is_empty(), "conceal must clear plaintext highlights");
     assert!(c.helps.is_empty(), "conceal must clear plaintext text_help ranges");
     assert!(c.line_fills.is_empty());
-    assert!(c.isolates.is_empty(), "conceal must clear plaintext isolates");
+    assert!(c.isolates.is_none(), "conceal must clear plaintext isolates");
     assert!(c.inline_boxes.is_empty());
     assert!(c.inline_anchors.is_empty());
     assert!(c.line_widgets.is_empty());
@@ -164,7 +164,7 @@ fn conceal_and_set_content_clear_all_content_ranges_including_highlights_isolate
     let c2 = el.text.as_ref().unwrap().cold.get().unwrap();
     assert!(c2.highlights.is_empty());
     assert!(c2.helps.is_empty());
-    assert!(c2.isolates.is_empty());
+    assert!(c2.isolates.is_none());
     assert!(c2.double_strikes.is_empty(), "set_content must clear double_strikes");
     assert!(c2.double_underlines.is_empty(), "set_content must clear double_underlines");
     assert!(c2.line_widgets.is_empty(), "set_content must clear line_widgets");

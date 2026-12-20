@@ -246,6 +246,7 @@ impl El {
             }
             return self;
         }
+        self.unseal_text_isolates();
         let Some(len) = self.text.as_deref().map(|t| t.content.len().min(u32::MAX as usize)) else {
             return self;
         };

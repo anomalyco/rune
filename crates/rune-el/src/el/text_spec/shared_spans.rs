@@ -737,6 +737,7 @@ impl crate::El {
             inp.decorations = SharedSpans::from_certified(spans);
             self.sync_input_rich();
         } else if let Some(t) = &mut self.text {
+            super::TextSpec::ensure_unsealed_isolates(t);
             if t.cold.pills.is_empty() && (spans.is_sorted_disjoint() || spans_already_flat(&spans))
             {
                 t.spans = SharedSpans::from_certified(spans);
@@ -757,6 +758,7 @@ impl crate::El {
             inp.decorations = SharedSpans::from_color_shared(spans);
             self.sync_input_rich();
         } else if let Some(t) = &mut self.text {
+            super::TextSpec::ensure_unsealed_isolates(t);
             if t.cold.pills.is_empty() {
                 t.spans = SharedSpans::from_color_shared(spans);
             } else {

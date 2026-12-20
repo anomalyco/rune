@@ -494,9 +494,17 @@ pub(super) struct DeferredHandlers {
     shared_rare: bool,
 }
 
+/// Inherited memo-sealing context propagated down non-portal children (portals reset `flow`
+/// while keeping `secure`, matching `flatten/portal.rs`).
+#[derive(Clone, Copy, Default)]
+pub(super) struct SealCtx {
+    pub(super) flow: Option<crate::el::Flow>,
+    pub(super) secure: bool,
+}
+
 pub(super) enum SealWork<'a> {
-    Children(std::slice::IterMut<'a, El>, SealFlags, Option<crate::el::Flow>),
-    Portals(std::slice::IterMut<'a, crate::el::portal::PortalEntry>, SealFlags),
+    Children(std::slice::IterMut<'a, El>, SealFlags, SealCtx),
+    Portals(std::slice::IterMut<'a, crate::el::portal::PortalEntry>, SealFlags, bool),
     FinishPortal {
         slot: &'a mut u16,
         outer_flags: SealFlags,
@@ -526,6 +534,14 @@ pub(in crate::memo) fn explicit_child_flow(
     }
 }
 
+/// Returns whether `el` marks itself (or its text/input) as secure, matching `flatten/enter.rs`.
+#[inline]
+pub(super) fn el_is_secure(el: &El) -> bool {
+    el.cold.get().is_some_and(|c| {
+        c.a11y.secure || c.input.as_deref().is_some_and(|i| i.secure || i.edit.is_secure())
+    }) || el.text.as_deref().is_some_and(|t| t.redacted)
+}
+
 #[inline]
 fn account_handlers(
     h: &crate::el::Handlers,
@@ -546,7 +562,7 @@ fn account_handlers(
 fn push_seal_portal_descendants<'a>(
     el: &'a mut El,
     mask: SealFlags,
-    child_flow: Option<crate::el::Flow>,
+    child_ctx: SealCtx,
     total_flags: &mut SealFlags,
     deferred_handlers: Option<DeferredHandlers>,
     work: &mut Vec<SealWork<'a>>,
@@ -555,7 +571,7 @@ fn push_seal_portal_descendants<'a>(
     // matching the original recursive `seal_memo_el` order for `closure_seen` deduplication while
     // stamping `p.sealed_flags` with `p.portals`'s propagated flags alone.
     if !el.children.is_empty() {
-        work.push(SealWork::Children(el.children.iter_mut(), mask, child_flow));
+        work.push(SealWork::Children(el.children.iter_mut(), mask, child_ctx));
     }
     if let Some(deferred) = deferred_handlers {
         work.push(SealWork::Handlers(deferred));
@@ -570,7 +586,7 @@ fn push_seal_portal_descendants<'a>(
             outer_mask: mask,
         });
         *total_flags = SealFlags::EMPTY;
-        work.push(SealWork::Portals(p.portals.iter_mut(), SealFlags::PORTAL_PROPAGATE));
+        work.push(SealWork::Portals(p.portals.iter_mut(), SealFlags::PORTAL_PROPAGATE, child_ctx.secure));
     }
 }
 
@@ -596,7 +612,7 @@ fn push_seal_portal_descendants<'a>(
 pub(super) fn seal_memo_el_with<'a>(
     el: &'a mut El,
     scale: f32,
-    initial_flow: Option<crate::el::Flow>,
+    initial_ctx: SealCtx,
     shared_root: Option<&El>,
     hashes: &mut Vec<u64>,
     closure_seen: &mut rune_core::HashSet<usize>,
@@ -605,20 +621,17 @@ pub(super) fn seal_memo_el_with<'a>(
 ) -> SubtreeSeal {
     work.clear();
     let mut cur = el;
-    let mut cur_flow = initial_flow;
+    let mut cur_ctx = initial_ctx;
     let mut shared = shared_root;
     let mut mask = SealFlags::ALL;
     let mut total = SubtreeSeal::default();
     loop {
-        let node_flow = explicit_child_flow(cur, cur_flow);
+        let node_ctx = SealCtx {
+            flow: explicit_child_flow(cur, cur_ctx.flow),
+            secure: cur_ctx.secure || el_is_secure(cur),
+        };
         let (ns, has_portals, deferred_handlers) = seal_memo_node(
-            cur,
-            scale,
-            node_flow,
-            shared,
-            hashes,
-            closure_seen,
-            shared_extra_seen,
+            cur, scale, node_ctx, shared, hashes, closure_seen, shared_extra_seen,
         );
         shared = None;
         total.flags = total.flags.union(ns.flags.intersect(mask));
@@ -627,42 +640,37 @@ pub(super) fn seal_memo_el_with<'a>(
         total.max_sub = total.max_sub.max(ns.max_sub);
         if has_portals {
             push_seal_portal_descendants(
-                cur,
-                mask,
-                node_flow,
-                &mut total.flags,
-                deferred_handlers,
-                work,
+                cur, mask, node_ctx, &mut total.flags, deferred_handlers, work,
             );
         } else {
             debug_assert!(deferred_handlers.is_none());
             if let Some((first, rest)) = cur.children.split_first_mut() {
                 if !rest.is_empty() {
-                    work.push(SealWork::Children(rest.iter_mut(), mask, node_flow));
+                    work.push(SealWork::Children(rest.iter_mut(), mask, node_ctx));
                 }
                 cur = first;
-                cur_flow = node_flow;
+                cur_ctx = node_ctx;
                 continue;
             }
         }
         let mut next_item = None;
         while let Some(task) = work.pop() {
             match task {
-                SealWork::Children(mut it, next_mask, next_flow) => {
+                SealWork::Children(mut it, next_mask, next_ctx) => {
                     if let Some(child) = it.next() {
                         if !it.as_slice().is_empty() {
-                            work.push(SealWork::Children(it, next_mask, next_flow));
+                            work.push(SealWork::Children(it, next_mask, next_ctx));
                         }
-                        next_item = Some((child, next_mask, next_flow));
+                        next_item = Some((child, next_mask, next_ctx));
                         break;
                     }
                 }
-                SealWork::Portals(mut it, next_mask) => {
+                SealWork::Portals(mut it, next_mask, portal_secure) => {
                     if let Some(entry) = it.next() {
                         if !it.as_slice().is_empty() {
-                            work.push(SealWork::Portals(it, next_mask));
+                            work.push(SealWork::Portals(it, next_mask, portal_secure));
                         }
-                        next_item = Some((&mut entry.content, next_mask, None));
+                        next_item = Some((&mut entry.content, next_mask, SealCtx { flow: None, secure: portal_secure }));
                         break;
                     }
                 }
@@ -687,12 +695,12 @@ pub(super) fn seal_memo_el_with<'a>(
                 }
             }
         }
-        let Some((next_el, next_mask, next_flow)) = next_item else {
+        let Some((next_el, next_mask, next_ctx)) = next_item else {
             return total;
         };
         cur = next_el;
         mask = next_mask;
-        cur_flow = next_flow;
+        cur_ctx = next_ctx;
     }
 }
 
@@ -706,73 +714,23 @@ pub(super) fn seal_memo_el_with<'a>(
 ) -> SubtreeSeal {
     let mut work = Vec::new();
     seal_memo_el_with(
-        el,
-        scale,
-        None,
-        shared_root,
-        hashes,
-        closure_seen,
-        shared_extra_seen,
-        &mut work,
+        el, scale, SealCtx::default(), shared_root, hashes, closure_seen, shared_extra_seen, &mut work,
     )
 }
 
 fn seal_memo_node(
     el: &mut El,
     scale: f32,
-    node_flow: Option<crate::el::Flow>,
+    node_ctx: SealCtx,
     shared_root: Option<&El>,
     hashes: &mut Vec<u64>,
     closure_seen: &mut rune_core::HashSet<usize>,
     shared_extra_seen: &mut rune_core::HashMap<usize, usize>,
 ) -> (SubtreeSeal, bool, Option<DeferredHandlers>) {
-    // Pre-apply an explicit in-memo `Ltr`/`Rtl` direction while `TextSpec` is uniquely owned so
-    // `prepare_text` avoids cloning the shared `SharedBox<TextSpec>` on flatten. Runs before
-    // `key_shape` and leaves unkeyed isolated/pill texts unkeyed.
-    if el.cold.input.is_none()
-        && let Some(flow) = node_flow
-        && let Some(t) = el.text.as_ref()
-        && !t.redacted
-        && t.strong_count() == 1
-        && t.weak_count() == 0
-        && t.dir() == crate::el::TextDir::Auto
-        && let Some(t) = el.text.as_mut()
-    {
-        t.set_dir_preserving_shape(crate::el::TextDir::Fixed(flow));
-    }
-
-    // Prekey plain, non-input, non-cased text shapes at `scale` while uniquely owned.
-    // Skip texts that `prepare_text` immediately rewrites via `apply_case` (`rings`) or
-    // `apply_isolates` (`isolates`, non-bare `pills`).
-    if el.cold.input.is_none()
-        && let Some(t) = el.text.as_ref()
-        && !t.redacted
-        && !t.has_display_projection()
-        && t.cold.get().is_none_or(|c| {
-            c.rings.is_empty() && c.isolates.is_empty() && c.pills.iter().all(|p| p.bare.is_some())
-        })
-        && t.shape().is_none_or(|s| s.0 != scale.to_bits())
-        && let Some(t) = el.text.as_mut()
-    {
-        t.key_shape(scale);
-    }
-
-    // Tighten immutable doubling slack on uniquely owned text and child containers before
-    // recording retained heap bytes.
-    if let Some(t) = el.text.as_mut()
-        && t.strong_count() == 1
-    {
-        let shrink_content = t.content.capacity() > t.content.len();
-        let shrink_spans = t.spans.capacity() > t.spans.len();
-        if shrink_content || shrink_spans {
-            let inner: &mut crate::el::TextSpec = t;
-            if shrink_content {
-                inner.content.shrink_to_fit();
-            }
-            if shrink_spans {
-                inner.spans.shrink_to_fit();
-            }
-        }
+    if let Some(t) = el.text.as_mut() {
+        crate::el::TextSpec::seal_for_memo(
+            t, scale, el.cold.input.is_some(), node_ctx.flow, node_ctx.secure,
+        );
     }
     if el.children.capacity() > el.children.len() {
         el.children.shrink_to_fit();
@@ -882,7 +840,7 @@ fn seal_memo_node(
                 .saturating_add(t.content.capacity())
                 .saturating_add(t.spans.owned_heap_bytes());
             if let Some(tc) = t.cold.get() {
-                bytes = bytes.saturating_add(std::mem::size_of_val(tc));
+                bytes = bytes.saturating_add(std::mem::size_of_val(tc)).saturating_add(tc.isolates_heap_bytes());
                 if let Some(prefix) = &tc.copy_prefix {
                     bytes = bytes.saturating_add(prefix.len());
                 }
@@ -1699,7 +1657,15 @@ mod tests {
             false,
             None,
         );
-        assert!(iso_built.root.text.as_deref().unwrap().shape().is_none());
+        let iso_spec = iso_built.root.text.as_deref().unwrap();
+        assert_eq!(iso_spec.content, "\u{2066}hello\u{2069} world");
+        assert!(iso_spec.cold.get().unwrap().isolates.is_none());
+        assert!(iso_spec.cold.rare.extra.is_empty());
+        assert!(iso_spec.flags.has_sealed_isolates());
+        assert_eq!(
+            iso_spec.shape(),
+            Some((1.0f32.to_bits(), iso_spec.fresh_shape_key_for("\u{2066}hello\u{2069} world", 1.0))),
+        );
 
         let (pill_built, _) = super::super::Built::new(
             text("hello world").pill(0..5, crate::el::PillStyle::new()),
@@ -1764,9 +1730,15 @@ mod tests {
         assert_eq!(dir_of(&kids[7]), TextDir::Auto);
         assert!(SharedBox::ptr_eq(kids[8].text.as_ref().unwrap(), &shared_keep));
         assert_eq!(dir_of(&kids[8]), TextDir::Auto);
-        // Isolated and non-bare pill texts get explicit dir while staying unkeyed.
+        // Isolated text gets explicit dir, sealed isolates, and prekey; non-bare pill stays unkeyed.
         assert_eq!(dir_of(&kids[9]), TextDir::Fixed(Flow::Ltr));
-        assert!(kids[9].text.as_deref().unwrap().shape().is_none());
+        let iso_kid = kids[9].text.as_deref().unwrap();
+        assert_eq!(iso_kid.content, "\u{2066}hello\u{2069} world");
+        assert!(iso_kid.cold.get().unwrap().isolates.is_none());
+        assert_eq!(
+            iso_kid.shape(),
+            Some((1.0f32.to_bits(), iso_kid.fresh_shape_key_for("\u{2066}hello\u{2069} world", 1.0))),
+        );
         assert_eq!(dir_of(&kids[10]), TextDir::Fixed(Flow::Ltr));
         assert!(kids[10].text.as_deref().unwrap().shape().is_none());
         let portal_leaf = &built.root.cold.portal.as_deref().unwrap().portals[0].content;
@@ -1775,6 +1747,96 @@ mod tests {
         // Undirected memo leaves `TextDir::Auto` untouched so an RTL outer parent wins later.
         let (undir, _) = super::super::Built::new(col().child(text("plain")), 1.0, false, None);
         assert_eq!(dir_of(&undir.children.children[0]), TextDir::Auto);
+    }
+
+    #[test]
+    fn seal_memo_isolates_remaps_shrinks_and_respects_secure_and_sharing() {
+        use crate::Direction;
+        use crate::cold::SharedBox;
+        use crate::el::{OverlayTarget, rich};
+        use crate::text::{Span, SpanStyle};
+        const POPOVERS: OverlayTarget = OverlayTarget::new("seal-iso-popovers");
+
+        // Rich text with isolate and over-allocated TextRare vecs seals in place and trims slack.
+        let mut item = rich("run npm now", vec![Span::new(4, 7).bold()])
+            .isolate(4..7, Direction::Ltr);
+        {
+            let rare = &mut *item.text.as_mut().unwrap().cold.rare;
+            rare.span_styles.reserve(16);
+            rare.span_styles.push(SpanStyle::new(4, 7).letter_spacing(0.5));
+            rare.uncopied.reserve(16);
+            rare.uncopied.push((0, 1));
+            rare.no_wrap_ranges.reserve(16);
+            rare.no_wrap_ranges.push((4, 7));
+        }
+        let (built, _) = super::super::Built::new(item, 2.0, false, None);
+        let spec = built.root.text.as_deref().unwrap();
+        assert_eq!(spec.content, "run \u{2066}npm\u{2069} now");
+        assert!(spec.flags.has_sealed_isolates());
+        assert!(spec.cold.get().unwrap().isolates.is_none());
+        assert!(spec.cold.rare.extra.is_empty());
+        assert_eq!(spec.spans[0].start, 7);
+        assert_eq!(spec.spans[0].end, 10);
+        assert_eq!(spec.shape(), Some((2.0f32.to_bits(), spec.fresh_shape_key_for("run \u{2066}npm\u{2069} now", 2.0))));
+        let rare = spec.cold.get().unwrap().rare.get().unwrap();
+        assert_eq!(rare.span_styles.capacity(), rare.span_styles.len());
+        assert_eq!(rare.uncopied.capacity(), rare.uncopied.len());
+        assert_eq!(rare.no_wrap_ranges.capacity(), rare.no_wrap_ranges.len());
+
+        // Shared `TextSpec` is never mutated in place or prekeyed.
+        let shared_el = text("run npm now").isolate(4..7, Direction::Ltr);
+        let keep = shared_el.text.as_ref().unwrap().clone();
+        let (sb, _) = super::super::Built::new(shared_el, 1.0, false, None);
+        let sspec = sb.root.text.as_deref().unwrap();
+        assert!(SharedBox::ptr_eq(sb.root.text.as_ref().unwrap(), &keep));
+        assert_eq!(sspec.content, "run npm now");
+        assert_eq!(sspec.cold.isolates_slice(), &[(4, 7, Direction::Ltr)]);
+        assert!(!sspec.flags.has_sealed_isolates());
+        assert!(sspec.shape().is_none());
+
+        // Shared `TextRare` on a unique `TextSpec` is not CoW-cloned to shrink.
+        let mut slack = text("plain");
+        slack.text.as_mut().unwrap().cold.rare.span_styles.reserve(16);
+        let rare_keep = slack.text.as_deref().unwrap().cold.rare.clone();
+        let (rb, _) = super::super::Built::new(slack, 1.0, false, None);
+        assert!(crate::cold::Cold::ptr_eq(&rb.root.text.as_deref().unwrap().cold.rare, &rare_keep));
+        assert!(rare_keep.get().unwrap().span_styles.capacity() >= 16);
+
+        // `.secure()` root, ancestor, and portal owner skip seal-time `apply_isolates`.
+        let (sec_built, _) = super::super::Built::new(
+            col()
+                .secure()
+                .portal(POPOVERS, text("hello world").isolate(0..5, Direction::Ltr))
+                .child(text("hello world").isolate(0..5, Direction::Ltr)),
+            1.0,
+            false,
+            None,
+        );
+        let sec_child = sec_built.children.children[0].text.as_deref().unwrap();
+        assert_eq!(sec_child.content, "hello world");
+        assert_eq!(sec_child.cold.isolates_slice(), &[(0, 5, Direction::Ltr)]);
+        assert!(!sec_child.flags.has_sealed_isolates());
+        assert!(sec_child.shape().is_none());
+        let sec_portal = sec_built.root.cold.portal.as_deref().unwrap().portals[0].content.text.as_deref().unwrap();
+        assert_eq!(sec_portal.cold.isolates_slice(), &[(0, 5, Direction::Ltr)]);
+        assert!(!sec_portal.flags.has_sealed_isolates());
+
+        // Display projection (`text_case`) and `copy_edit` stay unsealed.
+        let (cased_built, _) = super::super::Built::new(
+            text("hello world").text_case(crate::TextCase::Uppercase).isolate(0..5, Direction::Ltr),
+            1.0,
+            false,
+            None,
+        );
+        assert_eq!(cased_built.root.text.as_deref().unwrap().cold.isolates_slice(), &[(0, 5, Direction::Ltr)]);
+        let mut with_ce = text("hello world").isolate(0..5, Direction::Ltr);
+        with_ce.text.as_mut().unwrap().cold.copy_edit = Some(Box::new(crate::el::RichCopySpec {
+            edit: crate::edit::TextEdit::new("hello world"),
+            pill_replacements: Vec::new(),
+            isolate_marks: Vec::new(),
+        }));
+        let (ce_built, _) = super::super::Built::new(with_ce, 1.0, false, None);
+        assert_eq!(ce_built.root.text.as_deref().unwrap().cold.isolates_slice(), &[(0, 5, Direction::Ltr)]);
     }
 
     #[test]

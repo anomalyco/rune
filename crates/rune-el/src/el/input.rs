@@ -585,6 +585,7 @@ impl El {
             self.sync_input_pills();
             self.sync_input_rich();
         } else if let Some(text) = &mut self.text {
+            crate::el::TextSpec::ensure_unsealed_isolates(text);
             text.redacted = true;
             text.content.materialize_owned();
             if text.selectable {

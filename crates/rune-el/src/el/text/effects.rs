@@ -57,6 +57,7 @@ impl El {
         if self.cold.input.is_none()
             && let Some(spec) = &mut self.text
         {
+            crate::el::TextSpec::ensure_unsealed_isolates(spec);
             spec.cold.live = Some(value.clone());
             spec.cold.live_reflow = reflow;
             #[cfg(debug_assertions)]
@@ -111,6 +112,7 @@ impl El {
         if t.redacted {
             return self;
         }
+        crate::el::TextSpec::ensure_unsealed_isolates(t);
         let len = t.content.len();
         let mut added = false;
         for (r, case) in ranges {
@@ -245,6 +247,7 @@ impl El {
         }
         if let Some(t) = &mut self.text {
             if let Some(path) = path {
+                crate::el::TextSpec::ensure_unsealed_isolates(t);
                 rune_core::render_used::mark_layer_isolation();
                 t.selectable = false;
                 t.flags.set(crate::el::text_spec::TextFlags::SELECTABLE_CURSOR, false);
