@@ -5,11 +5,14 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::rc::{Rc, Weak};
 
-use rune::{El, PointerButton, PointerEvent, ScrollPos, Tx, TxHandler, el};
+use rune::{
+    AnyPressHandler, BoolHandler, El, PointerButton, PointerEvent, ScrollPos, StateAccess,
+    StateRef, Tx, TxHandler, el,
+};
 use rune_core::FxHashMap;
 
 use super::row::{PopupItemKind, PopupRows, default_item_height};
-use crate::overlays::overlay::scrim;
+use crate::headless::scrim_handler;
 use crate::overlays::popover::picked_matches_excluded;
 
 pub(super) type RowKey = Rc<dyn Fn(usize) -> String>;
@@ -22,6 +25,11 @@ pub(super) type CloseFn<S> = Rc<dyn Fn(&mut S)>;
 pub(super) type OutsidePressFn<S> = Rc<dyn Fn(&mut S, PointerButton, PointerEvent, &mut Tx)>;
 pub(super) type RowHeightFn<S> = Rc<dyn Fn(&S, usize) -> Option<f32>>;
 pub(super) type ScrollOffsetFn = Rc<dyn Fn(ScrollPos)>;
+
+type ErasedActiveFn = Rc<dyn Fn(StateAccess<'_>, usize, &mut Tx)>;
+type ErasedHoverChangeFn = Rc<dyn Fn(StateAccess<'_>, Option<usize>, &mut Tx)>;
+type ErasedChooseFn = Rc<dyn Fn(StateAccess<'_>, &str, &mut Tx)>;
+type ErasedRowHeightFn = Rc<dyn Fn(StateRef<'_>, usize) -> Option<f32>>;
 
 const MAX_TRACKED_HOVER_SLOTS: usize = 64;
 
@@ -121,6 +129,8 @@ pub(crate) trait PopupBind {
     ) -> El;
 }
 
+const _: Option<&dyn PopupBind> = None;
+
 pub(crate) struct PopupHandlers<S> {
     pub(crate) on_active: Option<ActiveFn<S>>,
     pub(crate) on_hover_change: Option<HoverChangeFn<S>>,
@@ -155,91 +165,279 @@ impl<S> PopupHandlers<S> {
     }
 }
 
-impl<S: 'static> PopupBind for PopupHandlers<S> {
-    fn bind_disabled_item(&self, mut item: El) -> El {
-        if let Some(on_hover_change) = &self.on_hover_change {
-            let (on_hover_change, gate) = (on_hover_change.clone(), self.gate.clone());
-            // Use `on_hover_change` rather than `on_hover_handler` so disabled rows do not
-            // claim `primary_target` and blur outside inputs on press while still reporting
-            // `None` when moving off an active hovered row.
-            item = item.on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| {
-                if !inside || !gate.take() || gate.hovered.replace(None).is_none() {
-                    tx.live_only();
-                    return;
-                }
-                on_hover_change(s, None, tx);
-            });
-        }
-        item
-    }
+fn erase_active<S: 'static>(f: &ActiveFn<S>) -> ErasedActiveFn {
+    let f = Rc::clone(f);
+    Rc::new(move |s: StateAccess<'_>, idx: usize, tx: &mut Tx| f(s.downcast::<S>(), idx, tx))
+}
 
-    fn bind_item(&self, mut item: El, index: usize, id: String) -> El {
-        if self.on_active.is_some() || self.on_hover_change.is_some() {
-            let (on_active, on_hover_change, gate) =
-                (self.on_active.clone(), self.on_hover_change.clone(), self.gate.clone());
-            item = item.on_hover_handler(TxHandler::new(move |s: &mut S, tx: &mut Tx| {
-                if !gate.take() {
+fn erase_hover<S: 'static>(f: &HoverChangeFn<S>) -> ErasedHoverChangeFn {
+    let f = Rc::clone(f);
+    Rc::new(move |s: StateAccess<'_>, idx: Option<usize>, tx: &mut Tx| f(s.downcast::<S>(), idx, tx))
+}
+
+fn erase_choose<S: 'static>(f: &ChooseFn<S>) -> ErasedChooseFn {
+    let f = Rc::clone(f);
+    Rc::new(move |s: StateAccess<'_>, id: &str, tx: &mut Tx| f(s.downcast::<S>(), id, tx))
+}
+
+fn erase_row_heights<S: 'static>(f: &RowHeightFn<S>) -> ErasedRowHeightFn {
+    let f = Rc::clone(f);
+    Rc::new(move |s: StateRef<'_>, idx: usize| f(s.downcast::<S>(), idx))
+}
+
+#[derive(Clone)]
+struct ErasedPopupBind {
+    on_active: Option<ErasedActiveFn>,
+    on_hover_change: Option<ErasedHoverChangeFn>,
+    on_choose: Option<ErasedChooseFn>,
+    gate: HoverGate,
+}
+
+struct VirtualRowsSpec<'a> {
+    count: usize,
+    row_h: f32,
+    items: &'a Rc<dyn PopupRows>,
+    key: RowKey,
+    build: RowBuild,
+    row_heights: Option<ErasedRowHeightFn>,
+    row_heights_version: Option<u64>,
+}
+
+fn default_non_option_height(items: &dyn PopupRows, i: usize, row_h: f32) -> Option<f32> {
+    let kind = items.kind(i);
+    (kind != PopupItemKind::Option).then(|| default_item_height(kind, row_h))
+}
+
+#[inline(never)]
+fn bind_disabled_item_inner(item: El, on_hover_change: ErasedHoverChangeFn, gate: &HoverGate) -> El {
+    let gate = gate.clone();
+    // Use `on_hover_change_handler` rather than `on_hover_handler` so disabled rows do not
+    // claim `primary_target` and blur outside inputs on press while still reporting `None`
+    // when moving off an active hovered row.
+    item.on_hover_change_handler(BoolHandler::from_erased(move |s, inside, tx| {
+        if !inside || !gate.take() || gate.hovered.replace(None).is_none() {
+            tx.live_only();
+            return;
+        }
+        on_hover_change(s, None, tx);
+    }))
+}
+
+#[inline(never)]
+fn bind_item_inner(
+    mut item: El,
+    index: usize,
+    on_active: Option<ErasedActiveFn>,
+    on_hover_change: Option<ErasedHoverChangeFn>,
+    on_choose: Option<TxHandler>,
+    gate: &HoverGate,
+) -> El {
+    if on_active.is_some() || on_hover_change.is_some() {
+        let gate = gate.clone();
+        item = item.on_hover_handler(TxHandler::from_erased(move |mut s: StateAccess<'_>, tx: &mut Tx| {
+            if !gate.take() {
+                tx.live_only();
+                return;
+            }
+            if let Some(f) = &on_active {
+                f(s.reborrow(), index, tx);
+            }
+            if let Some(f) = &on_hover_change {
+                gate.hovered.set(Some(index));
+                f(s, Some(index), tx);
+            }
+        }));
+    }
+    item.on_press(on_choose.unwrap_or_else(|| TxHandler::any(|_| {})))
+}
+
+#[inline(never)]
+fn bind_viewport_inner(
+    mut viewport: El,
+    has_active: bool,
+    on_hover_change: Option<ErasedHoverChangeFn>,
+    on_scroll_offset: Option<&ScrollOffsetFn>,
+    gate: &HoverGate,
+) -> El {
+    // Leave scroll offset observation completely unset when neither hover gating nor a
+    // caller `on_scroll_offset` callback is configured so `PoseOnly` stays armed.
+    if has_active || on_hover_change.is_some() {
+        let (move_gate, scroll_gate, leave_gate) = (gate.clone(), gate.clone(), gate.clone());
+        viewport = viewport
+            .on_pointer_move_any(move |p, tx| {
+                move_gate.record_move(p);
+                tx.live_only();
+            })
+            .chain_scroll_offset(move |_| scroll_gate.on_scroll())
+            .on_hover_change_handler(BoolHandler::from_erased(move |s, inside, tx| {
+                if inside {
                     tx.live_only();
                     return;
                 }
-                if let Some(f) = &on_active {
-                    f(s, index, tx);
-                }
-                if let Some(f) = &on_hover_change {
-                    gate.hovered.set(Some(index));
-                    f(s, Some(index), tx);
+                leave_gate.clear();
+                match &on_hover_change {
+                    Some(f) => f(s, None, tx),
+                    None => tx.live_only(),
                 }
             }));
-        }
-        if let Some(on_choose) = &self.on_choose {
-            let on_choose = on_choose.clone();
-            item.on_press(move |s: &mut S, tx: &mut Tx| on_choose(s, &id, tx))
+    }
+    if let Some(cb) = on_scroll_offset {
+        let cb = Rc::clone(cb);
+        viewport = viewport.chain_scroll_offset(move |pos| cb(pos));
+    }
+    viewport
+}
+
+#[inline(never)]
+fn virtual_rows_inner(list: El, bind: ErasedPopupBind, spec: VirtualRowsSpec<'_>) -> El {
+    let VirtualRowsSpec { count, row_h, items, key, build, row_heights, row_heights_version } = spec;
+    let row_heights_build = row_heights.clone();
+    let mut rows = list.virtual_rows_erased(
+        count,
+        row_h,
+        move |_, i| Cow::Owned(key(i)),
+        move |s: StateRef<'_>, i| {
+            let callback_h = || row_heights_build.as_ref().map(|f| f(s, i));
+            build(i, &callback_h, &bind)
+        },
+    );
+    let has_known = items.has_known_heights();
+    if let Some(heights) = row_heights {
+        if has_known {
+            let items = Rc::clone(items);
+            rows = rows.virtual_row_heights_erased(move |s: StateRef<'_>, i| {
+                items
+                    .known_height(i)
+                    .or_else(|| heights(s, i))
+                    .or_else(|| default_non_option_height(items.as_ref(), i, row_h))
+            });
         } else {
-            item.on_press(|_: &mut S| {})
+            rows = rows.virtual_row_heights_erased(move |s: StateRef<'_>, i| heights(s, i));
+        }
+        if let Some(version) = row_heights_version {
+            rows = rows.virtual_row_heights_version(version);
+        }
+    } else if has_known {
+        let items = Rc::clone(items);
+        rows = rows.virtual_row_heights_erased(move |_, i| {
+            items
+                .known_height(i)
+                .or_else(|| default_non_option_height(items.as_ref(), i, row_h))
+        });
+    }
+    rows
+}
+
+impl PopupBind for ErasedPopupBind {
+    fn bind_disabled_item(&self, item: El) -> El {
+        match &self.on_hover_change {
+            Some(f) => bind_disabled_item_inner(item, Rc::clone(f), &self.gate),
+            None => item,
         }
     }
 
-    fn bind_viewport(&self, mut viewport: El) -> El {
-        // Leave scroll offset observation completely unset when neither hover gating nor a
-        // caller `on_scroll_offset` callback is configured so `PoseOnly` stays armed.
-        if self.on_active.is_some() || self.on_hover_change.is_some() {
-            let (move_gate, scroll_gate, leave_gate) =
-                (self.gate.clone(), self.gate.clone(), self.gate.clone());
-            let on_hover_change = self.on_hover_change.clone();
-            viewport = viewport
-                .on_pointer_move_any(move |p, tx| {
-                    move_gate.record_move(p);
-                    tx.live_only();
-                })
-                .chain_scroll_offset(move |_| scroll_gate.on_scroll())
-                .on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| {
-                    if inside {
-                        tx.live_only();
-                        return;
-                    }
-                    leave_gate.clear();
-                    match &on_hover_change {
-                        Some(f) => f(s, None, tx),
-                        None => tx.live_only(),
-                    }
-                });
-        }
-        if let Some(cb) = &self.on_scroll_offset {
-            let cb = Rc::clone(cb);
-            viewport = viewport.chain_scroll_offset(move |pos| cb(pos));
-        }
-        viewport
+    fn bind_item(&self, item: El, index: usize, id: String) -> El {
+        let on_choose = self
+            .on_choose
+            .clone()
+            .map(|f| TxHandler::from_erased(move |s: StateAccess<'_>, tx: &mut Tx| f(s, &id, tx)));
+        bind_item_inner(
+            item,
+            index,
+            self.on_active.clone(),
+            self.on_hover_change.clone(),
+            on_choose,
+            &self.gate,
+        )
     }
 
-    fn scrim(&self, key: String) -> Option<El> {
-        self.on_close.as_ref().map(|close| {
-            let close = close.clone();
-            scrim(key, move |s: &mut S| close(s))
-        })
+    fn bind_viewport(&self, viewport: El) -> El {
+        bind_viewport_inner(
+            viewport,
+            self.on_active.is_some(),
+            self.on_hover_change.clone(),
+            None,
+            &self.gate,
+        )
+    }
+
+    fn scrim(&self, _key: String) -> Option<El> {
+        None
     }
 
     fn bind_content(&self, content: El) -> El {
-        content.on_press(|_: &mut S| {})
+        content.on_press(TxHandler::any(|_| {}))
+    }
+
+    fn has_row_heights(&self) -> bool {
+        false
+    }
+
+    fn virtual_rows(
+        &self,
+        list: El,
+        count: usize,
+        row_h: f32,
+        items: &Rc<dyn PopupRows>,
+        key: RowKey,
+        build: RowBuild,
+    ) -> El {
+        virtual_rows_inner(
+            list,
+            self.clone(),
+            VirtualRowsSpec {
+                count,
+                row_h,
+                items,
+                key,
+                build,
+                row_heights: None,
+                row_heights_version: None,
+            },
+        )
+    }
+}
+
+impl<S: 'static> PopupBind for PopupHandlers<S> {
+    fn bind_disabled_item(&self, item: El) -> El {
+        match &self.on_hover_change {
+            Some(f) => bind_disabled_item_inner(item, erase_hover(f), &self.gate),
+            None => item,
+        }
+    }
+
+    fn bind_item(&self, item: El, index: usize, id: String) -> El {
+        let on_choose = self
+            .on_choose
+            .clone()
+            .map(|f| TxHandler::new(move |s: &mut S, tx: &mut Tx| f(s, &id, tx)));
+        bind_item_inner(
+            item,
+            index,
+            self.on_active.as_ref().map(erase_active),
+            self.on_hover_change.as_ref().map(erase_hover),
+            on_choose,
+            &self.gate,
+        )
+    }
+
+    fn bind_viewport(&self, viewport: El) -> El {
+        bind_viewport_inner(
+            viewport,
+            self.on_active.is_some(),
+            self.on_hover_change.as_ref().map(erase_hover),
+            self.on_scroll_offset.as_ref(),
+            &self.gate,
+        )
+    }
+
+    fn scrim(&self, key: String) -> Option<El> {
+        let close = self.on_close.clone()?;
+        Some(scrim_handler(key, TxHandler::new(move |s: &mut S, _| close(s))))
+    }
+
+    fn bind_content(&self, content: El) -> El {
+        content.on_press(TxHandler::any(|_| {}))
     }
 
     fn has_row_heights(&self) -> bool {
@@ -255,56 +453,81 @@ impl<S: 'static> PopupBind for PopupHandlers<S> {
         key: RowKey,
         build: RowBuild,
     ) -> El {
-        let bind = PopupHandlers::<S> {
-            on_active: self.on_active.clone(),
-            on_hover_change: self.on_hover_change.clone(),
-            on_choose: self.on_choose.clone(),
-            on_close: None,
-            row_heights: None,
-            row_heights_version: None,
-            on_scroll_offset: None,
+        let bind = ErasedPopupBind {
+            on_active: self.on_active.as_ref().map(erase_active),
+            on_hover_change: self.on_hover_change.as_ref().map(erase_hover),
+            on_choose: self.on_choose.as_ref().map(erase_choose),
             gate: self.gate.clone(),
         };
-        let row_heights_build = self.row_heights.clone();
-        let mut rows = list.virtual_rows(
-            count,
-            row_h,
-            move |_: &S, i| Cow::Owned(key(i)),
-            move |s: &S, i| {
-                let callback_h = || row_heights_build.as_ref().map(|f| f(s, i));
-                build(i, &callback_h, &bind)
+        virtual_rows_inner(
+            list,
+            bind,
+            VirtualRowsSpec {
+                count,
+                row_h,
+                items,
+                key,
+                build,
+                row_heights: self.row_heights.as_ref().map(erase_row_heights),
+                row_heights_version: self.row_heights_version,
             },
-        );
-        let has_known = items.has_known_heights();
-        if let Some(heights) = self.row_heights.clone() {
-            if has_known {
-                let items = items.clone();
-                rows = rows.virtual_row_heights(move |s: &S, i| {
-                    items
-                        .known_height(i)
-                        .or_else(|| heights(s, i))
-                        .or_else(|| {
-                            let kind = items.kind(i);
-                            (kind != PopupItemKind::Option).then(|| default_item_height(kind, row_h))
-                        })
-                });
-            } else {
-                rows = rows.virtual_row_heights(move |s: &S, i| heights(s, i));
+        )
+    }
+}
+
+fn is_outside(p: PointerEvent) -> bool {
+    p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h
+}
+
+fn fire_outside_press(
+    mut s: StateAccess<'_>,
+    btn: PointerButton,
+    p: PointerEvent,
+    tx: &mut Tx,
+    on_outside_press: Option<&AnyPressHandler>,
+    on_close: Option<&TxHandler>,
+) {
+    if let Some(outside) = on_outside_press {
+        outside.call(s.reborrow(), btn, p, tx);
+    }
+    if let Some(close) = on_close {
+        close.call(s, tx);
+    }
+}
+
+#[inline(never)]
+fn outside_press_observer_inner(
+    on_outside_press: Option<AnyPressHandler>,
+    on_close: Option<TxHandler>,
+    excluded: Vec<String>,
+) -> El {
+    let host = el()
+        .key("dismiss-observer")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .a11y_hidden();
+    if excluded.is_empty() {
+        return host.on_any_press_handler(AnyPressHandler::from_erased(move |s, btn, p, tx| {
+            if is_outside(p) {
+                fire_outside_press(s, btn, p, tx, on_outside_press.as_ref(), on_close.as_ref());
             }
-            if let Some(version) = self.row_heights_version {
-                rows = rows.virtual_row_heights_version(version);
-            }
-        } else if has_known {
-            let items = items.clone();
-            rows = rows.virtual_row_heights_erased(move |_, i| {
-                items.known_height(i).or_else(|| {
-                    let kind = items.kind(i);
-                    (kind != PopupItemKind::Option).then(|| default_item_height(kind, row_h))
-                })
+        }));
+    }
+    let excluded: Rc<[String]> = excluded.into();
+    host.on_any_press_handler(AnyPressHandler::any(move |btn, p, tx| {
+        tx.live_only();
+        if is_outside(p) {
+            let excluded = Rc::clone(&excluded);
+            let on_outside_press = on_outside_press.clone();
+            let on_close = on_close.clone();
+            tx.elements_at_erased(p.window_x, p.window_y, move |s, stack, tx| {
+                if picked_matches_excluded(&stack, &excluded) {
+                    tx.live_only();
+                    return;
+                }
+                fire_outside_press(s, btn, p, tx, on_outside_press.as_ref(), on_close.as_ref());
             });
         }
-        rows
-    }
+    }))
 }
 
 /// Passive outside-press observer mounted on a hidden pinned child covering `{key}-content`'s
@@ -323,50 +546,24 @@ pub(super) fn outside_press_observer<S: 'static>(
     if on_outside_press.is_none() && on_close.is_none() {
         return None;
     }
-    if excluded.is_empty() {
-        Some(
-            el().key("dismiss-observer")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .a11y_hidden()
-                .on_any_press(move |s: &mut S, btn, p, tx| {
-                    if p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h {
-                        if let Some(outside) = &on_outside_press {
-                            outside(s, btn, p, tx);
-                        }
-                        if let Some(close) = &on_close {
-                            close(s);
-                        }
-                    }
-                }),
-        )
-    } else {
-        let excluded: Rc<[String]> = excluded.into();
-        Some(
-            el().key("dismiss-observer")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .a11y_hidden()
-                .on_any_press(move |_s: &mut S, btn, p, tx| {
-                    if p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h {
-                        tx.live_only();
-                        let excluded = Rc::clone(&excluded);
-                        let on_outside_press = on_outside_press.clone();
-                        let on_close = on_close.clone();
-                        tx.elements_at(p.window_x, p.window_y, move |s: &mut S, stack, tx: &mut Tx| {
-                            if picked_matches_excluded(&stack, &excluded) {
-                                tx.live_only();
-                                return;
-                            }
-                            if let Some(outside) = &on_outside_press {
-                                outside(s, btn, p, tx);
-                            }
-                            if let Some(close) = &on_close {
-                                close(s);
-                            }
-                        });
-                    } else {
-                        tx.live_only();
-                    }
-                }),
-        )
-    }
+    let checked = !excluded.is_empty();
+    let on_outside_press = on_outside_press.map(|f| {
+        if checked {
+            AnyPressHandler::from_erased(move |s: StateAccess<'_>, btn, p, tx| {
+                if let Some(s) = s.cast::<S>() {
+                    f(s, btn, p, tx);
+                }
+            })
+        } else {
+            AnyPressHandler::new(move |s: &mut S, btn, p, tx| f(s, btn, p, tx))
+        }
+    });
+    let on_close = on_close.map(|f| {
+        if checked {
+            TxHandler::try_new(move |s: &mut S, _| f(s))
+        } else {
+            TxHandler::new(move |s: &mut S, _| f(s))
+        }
+    });
+    Some(outside_press_observer_inner(on_outside_press, on_close, excluded))
 }
