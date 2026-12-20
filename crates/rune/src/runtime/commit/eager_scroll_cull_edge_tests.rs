@@ -764,3 +764,175 @@ fn stale_focused_descendant_in_offscreen_row_unpins_when_removed_or_disabled() {
         );
     }
 }
+
+#[test]
+fn deferred_offscreen_width_only_sparse_dirty_entering_and_clean_parity() {
+    use rune_motion::{Curve, Mount, NodeSpec, Phase, Transition, prop};
+
+    use super::apply::flying::FlyingIndex;
+    use super::memo_reuse::{ReusedSpan, is_in_clean_spans};
+    use crate::runtime::types::{NodeGeom, set_local_override};
+    use crate::runtime::{HashMap, HashSet, MRect, NodeId};
+
+    const ROWS: usize = 96;
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().key("root").w_full().h_full().child(
+            col()
+                .key("vp")
+                .w_full()
+                .grow(1.0)
+                .scroll(ScrollSpec::default())
+                .child(col().key("list").w_full().children((0..ROWS).map(|i| {
+                    row()
+                        .key(format!("r{i}"))
+                        .w_full()
+                        .h(32.0)
+                        .child(text(format!("row-{i:03}")))
+                        .child(text("steady-col"))
+                }))),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (600.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let idx_of = |key: &str| {
+        rt.core()
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some(key))
+            .unwrap()
+    };
+    let (r59, r60, r61, r62, r63, r64, r65, r66) = (
+        idx_of("r59"),
+        idx_of("r60"),
+        idx_of("r61"),
+        idx_of("r62"),
+        idx_of("r63"),
+        idx_of("r64"),
+        idx_of("r65"),
+        idx_of("r66"),
+    );
+    let r60_id = rt.core().tree.nodes[r60].id;
+    let r61_id = rt.core().tree.nodes[r61].id;
+    let r62_id = rt.core().tree.nodes[r62].id;
+    let r62_child_id = rt.core().tree.nodes[r62 + 1].id;
+    let r61_rect = rt.node_local(r61);
+    let r62_rect = rt.node_local(r62);
+
+    let mut nodes = rt.core().tree.nodes.clone();
+    let mut overrides = rt.core().tree.local_overrides.clone();
+    for idx in [r59, r60, r61, r62, r63] {
+        let mut r = rt.node_local(idx);
+        r.w = 820.0;
+        set_local_override(&mut overrides, &mut nodes[idx], r);
+    }
+    let mut tall = rt.node_local(r64);
+    tall.h = 40.0;
+    set_local_override(&mut overrides, &mut nodes[r64], tall);
+    nodes[r65].id = NodeId(999_999);
+    let mut renamed = rt.node_local(r65);
+    renamed.w = 820.0;
+    set_local_override(&mut overrides, &mut nodes[r65], renamed);
+
+    // Dirty rows (opacity-only and frame-animating) plus an entering row staying in place.
+    rt.core_mut()
+        .scene
+        .animate(r60_id, prop::OPACITY, 0.5, Curve::linear(0.5));
+    rt.core_mut().scene.animate(
+        r61_id,
+        prop::FRAME,
+        MRect::new(r61_rect.x, r61_rect.y + 40.0, r61_rect.w, r61_rect.h),
+        Curve::linear(0.5),
+    );
+    rt.core_mut().scene.insert(
+        r62_id,
+        NodeSpec::new(r62_rect).transition(Transition::opacity()),
+        Mount::Initial,
+    );
+    rt.core_mut().scene.reenter(r62_id);
+    assert_eq!(rt.core().scene.phase(r62_id), Some(Phase::Entering));
+    assert_eq!(rt.core().scene.phase(r62_child_id), Some(Phase::Present));
+
+    let mut entering = HashSet::default();
+    entering.insert(r62_id);
+    let core = rt.core();
+    let culls = core.commit.eager_scroll_cull.viewports();
+    assert!(
+        culls[0]
+            .unpinned_offscreen_run_at(&nodes, r59)
+            .is_some_and(|(s, e)| s <= r59 && e >= r66)
+    );
+    let sparse_limit = nodes.len() / 8;
+    assert!(core.scene.store().active_len() > 0 && core.scene.store().active_len() < sparse_limit);
+    assert!(entering.len() < sparse_limit);
+
+    let flying = FlyingIndex::new(&core.motion.flying);
+    let empty_live = HashMap::default();
+    let present_len = core.commit.memo.present_len.min(core.tree.nodes.len());
+    let old_geom = core.tree.prev_geom(&core.commit.layout);
+    let new_geom = NodeGeom::with_overrides(&core.commit.layout, &overrides)
+        .with_origins(&core.tree.root_origins);
+    let span = |start: usize, end: usize| ReusedSpan {
+        new_start: start,
+        old_start: start,
+        len: end - start,
+        same_path: true,
+        moved: false,
+    };
+    let run = |reused: &[ReusedSpan], sparse: bool, assume_present: bool| {
+        let mut out = Vec::new();
+        core.commit.clean_apply_spans_with_summary(
+            &core.tree,
+            &core.scene,
+            &core.motion,
+            &flying,
+            &empty_live,
+            sparse.then_some(&core.commit.apply_scratch.prev_summary),
+            &entering,
+            assume_present,
+            present_len,
+            culls,
+            &nodes,
+            old_geom,
+            new_geom,
+            reused,
+            true,
+            |_| 0.0,
+            &mut out,
+        );
+        out
+    };
+    let as_tuples = |s: &[super::memo_reuse::CleanApplySpan]| -> Vec<(usize, usize, usize)> {
+        s.iter()
+            .map(|x| (x.new_start, x.old_start, x.len))
+            .collect()
+    };
+
+    for assume_present in [true, false] {
+        // Multi-sibling span: clean width-only root (r59) and sibling (r63) stay clean;
+        // dirty (r60, r61), entering (r62), height-changed (r64), and mismatched-id (r65) do not.
+        let multi = [span(r59, r66)];
+        let sparse_out = run(&multi, true, assume_present);
+        let dense_out = run(&multi, false, assume_present);
+        assert_eq!(as_tuples(&sparse_out), as_tuples(&dense_out));
+        assert!(is_in_clean_spans(&sparse_out, r59));
+        assert!(is_in_clean_spans(&sparse_out, r63));
+        for blocked in [r60, r61, r62, r64, r65] {
+            assert!(
+                !is_in_clean_spans(&sparse_out, blocked),
+                "row {blocked} must not be clean"
+            );
+        }
+
+        // Single-row spans with dirty, entering, and clean width-only span roots.
+        for (start, end, expect_clean) in [(r60, r61, false), (r62, r63, false), (r63, r64, true)] {
+            let single = [span(start, end)];
+            let sparse_out = run(&single, true, assume_present);
+            let dense_out = run(&single, false, assume_present);
+            assert_eq!(as_tuples(&sparse_out), as_tuples(&dense_out));
+            assert_eq!(is_in_clean_spans(&sparse_out, start), expect_clean);
+        }
+    }
+}
