@@ -757,13 +757,13 @@ fn same_paint_pose_compact_matches_reference_and_plain_active_fast_path() {
     let ci = fast.slot(child).unwrap();
     assert!(fast.nodes[ci].edge_frame());
     assert!(fast.plain_active_frame(pi).is_none());
-    let (fp_p, fp_v, _) = fast.compute(pi, 1.5, false, true, false);
+    let (fp_p, fp_v, _) = fast.compute(pi, 1.5, false, true, false, true);
     fast.store_last_pose(pi, &fp_p, true, fp_v);
-    let (rp_p, rp_v, _) = ref_s.compute(pi, 1.5, false, true, false);
+    let (rp_p, rp_v, _) = ref_s.compute(pi, 1.5, false, true, false, true);
     ref_s.store_last_pose(pi, &rp_p, true, rp_v);
     let local = fast.plain_active_frame(ci).expect("plain active child");
     let (fp, fv) = fast.compute_plain(ci, local, 1.5, false, true);
-    let (rp, rv, _) = ref_s.compute(ci, 1.5, false, false, true);
+    let (rp, rv, _) = ref_s.compute(ci, 1.5, false, false, true, true);
     assert_eq!(fp, rp);
     assert_eq!(fv, rv);
     assert_eq!(fast.rests[ci].origin_x.to_bits(), ref_s.rests[ci].origin_x.to_bits());
