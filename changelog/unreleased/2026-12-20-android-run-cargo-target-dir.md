@@ -1,0 +1,1 @@
+- **Android (`scripts/android-run.sh`):** respect `CARGO_TARGET_DIR` when locating the built native shared library, defaulting to `target/` when unset or empty and resolving relative paths against the invocation working directory to match Cargo (Closes #10620)
