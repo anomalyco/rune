@@ -246,6 +246,8 @@ impl Default for PaintRec {
     prev_cache_spans: Vec<(u32, u32)>,
     cur_cache_spans: Vec<(u32, u32)>,
     prev_cache_overflow: bool,
+    prev_growth_dirty: Vec<u32>,
+    prev_growth_dirty_overflow: bool,
     deferred_recs: Vec<u32>,
     deferred_recs_all: bool,
     deferred_recs_stamp: Option<(u64, usize)>,
@@ -441,6 +443,8 @@ impl PaintKeepCoreExt for RuntimeCore {
             k.prev_plain_own = None;
             k.prev_cache_spans.clear();
             k.prev_cache_overflow = true;
+            k.prev_growth_dirty.clear();
+            k.prev_growth_dirty_overflow = true;
             k.prev_has_sticky = false;
             k.prev_frame_has_sticky = false;
             k.prev_lifted_gen = None;
@@ -586,10 +590,20 @@ impl PaintKeepCoreExt for RuntimeCore {
         self.prepare_virtual_origins(n);
         if !self.paint.keep.or_init().on {
             let first_plain_own = scan::compute_plain_own(self);
+            let first_sparse_growth = first_plain_own.is_some() && !scan::growth_rows_empty(&self.paint);
             let has_cache = self.tree.has_cache;
-            let state::PaintState { cache_inside_scratch, keep, .. } = &mut self.paint;
+            let state::PaintState { cache_inside_scratch, growth_dirty_nodes, growth_dirty_overflow, keep, .. } = &mut self.paint;
             let k = keep.or_insert();
             k.prev_plain_own = first_plain_own;
+            k.prev_growth_dirty.clear();
+            if first_plain_own.is_some() && !*growth_dirty_overflow {
+                if first_sparse_growth {
+                    k.prev_growth_dirty.extend_from_slice(growth_dirty_nodes);
+                }
+                k.prev_growth_dirty_overflow = false;
+            } else {
+                k.prev_growth_dirty_overflow = true;
+            }
             if has_cache {
                 k.prev_cache_overflow = !cache_inside_scratch.collect_one_runs(n, MAX_CACHE_SPANS, &mut k.prev_cache_spans);
             } else {
@@ -686,11 +700,13 @@ impl PaintKeepCoreExt for RuntimeCore {
             && cache_ok
             && lifted_ok
             && !any_screen_box
+            && !self.paint.keep.or_init().prev_growth_dirty_overflow
             && prev_plain_own.is_some()
             && prev_plain_own == scan_ctx.plain_own)
             .then_some(scan_ctx.plain_own)
             .flatten();
         let (mut clean_idx, mut vs_idx, mut vl_idx, mut cache_idx, mut i) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        let (mut gd_idx, mut pgd_idx) = (0usize, 0usize);
         while i < n {
             if let Some(default_own) = fast_clean_own {
                 let span_end = if non_commit_clean {
@@ -731,6 +747,24 @@ impl PaintKeepCoreExt for RuntimeCore {
                         }
                         if let Some(&(es, _)) = cs.get(cache_idx) {
                             chunk_end = chunk_end.min(es as usize);
+                        }
+                    }
+                    if scan_ctx.has_sparse_growth_dirty {
+                        let gd = &self.paint.growth_dirty_nodes;
+                        while gd_idx < gd.len() && (gd[gd_idx] as usize) < i {
+                            gd_idx += 1;
+                        }
+                        if let Some(&g) = gd.get(gd_idx) {
+                            chunk_end = chunk_end.min(g as usize);
+                        }
+                    }
+                    let pgd = &self.paint.keep.or_init().prev_growth_dirty;
+                    if !pgd.is_empty() {
+                        while pgd_idx < pgd.len() && (pgd[pgd_idx] as usize) < i {
+                            pgd_idx += 1;
+                        }
+                        if let Some(&g) = pgd.get(pgd_idx) {
+                            chunk_end = chunk_end.min(g as usize);
                         }
                     }
                     if chunk_end > i {
@@ -788,10 +822,20 @@ impl PaintKeepCoreExt for RuntimeCore {
             }
             i += 1;
         }
-        let k = self.paint.keep.or_insert();
+        let state::PaintState { growth_dirty_nodes, growth_dirty_overflow, keep, .. } = &mut self.paint;
+        let k = keep.or_insert();
         if !reuse_end { k.open.clear(); }
         k.end_nodes_gen = Some(nodes_gen);
         k.prev_plain_own = (!scan_ctx.has_modal).then_some(scan_ctx.plain_own).flatten();
+        k.prev_growth_dirty.clear();
+        if k.prev_plain_own.is_some() && !*growth_dirty_overflow {
+            if scan_ctx.has_sparse_growth_dirty {
+                k.prev_growth_dirty.extend_from_slice(growth_dirty_nodes);
+            }
+            k.prev_growth_dirty_overflow = false;
+        } else {
+            k.prev_growth_dirty_overflow = true;
+        }
         if !has_cache {
             k.prev_cache_spans.clear();
             k.prev_cache_overflow = false;

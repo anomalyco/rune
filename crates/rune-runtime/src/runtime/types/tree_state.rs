@@ -83,6 +83,8 @@ fn reserve_quarter_octave_slow<T>(v: &mut Vec<T>, additional: usize) {
     /// Some element is `El::sticky_top` or `El::sticky_bottom` (see `runtime/scroll/sticky.rs`).
     #[doc(hidden)] pub has_sticky: bool,
     #[doc(hidden)] pub has_dissolve: bool,
+    /// Some element sets `El::ride_bottom`.
+    #[doc(hidden)] pub has_ride_bottom: bool,
     /// Some element is `El::raise`d: paint order isn't tree order.
     #[doc(hidden)] pub has_raise: bool,
     /// Some element sets `El::paint_order`: its siblings paint out of tree order.
@@ -331,6 +333,7 @@ impl TreeState {
             nodes: Vec::new(),
             has_sticky: false,
             has_dissolve: false,
+            has_ride_bottom: false,
             has_raise: false,
             has_paint_order: false,
             has_above: false,

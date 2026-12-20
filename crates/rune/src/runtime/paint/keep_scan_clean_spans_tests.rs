@@ -783,3 +783,119 @@ fn fast_clean_own_runs_while_sibling_exits() {
     assert_eq!(rt_verify.paint_keep_mismatches(), 0);
     assert_eq!(rt_copy.paint_keep_mismatches(), 0);
 }
+
+#[test]
+fn fast_clean_own_runs_with_sparse_active_growth_and_matches_fresh() {
+    use crate::{GrowthSpec, ScrollSpec};
+
+    struct State {
+        heights: Vec<f32>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let stack = col().key("stack").w_full().growth(GrowthSpec::default()).children(
+            s.heights
+                .iter()
+                .enumerate()
+                .map(|(i, &h)| el().key(format!("row-{i}")).w_full().h(h).fill(Color::WHITE)),
+        );
+        col()
+            .key("vp")
+            .w_full()
+            .h_full()
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(stack)
+    }
+
+    for scale in [1.0_f32, 1.0520834_f32] {
+        let make = |force_copy: bool| {
+            let mut rt = Runtime::new(
+                State { heights: vec![32.0; 10] },
+                view,
+                (200.0, 480.0),
+                Env::new(true, scale),
+            );
+            rt.set_system_reduced_motion(false);
+            rt.set_paint_keep_strict(true);
+            if force_copy {
+                rt.set_paint_keep_copies(true);
+            }
+            rt.frame(0.0);
+            rt.frame(DT);
+            rt.frame(DT);
+            rt
+        };
+        let (mut rt_verify, mut rt_copy, mut rt_fresh) = (make(false), make(true), make(false));
+
+        // 1. Grow the tail row (same topology): settled prefix keeps fast_clean_own active.
+        for rt in [&mut rt_verify, &mut rt_copy, &mut rt_fresh] {
+            rt.update(|s, tx| { s.heights[9] = 64.0; tx.animated(); });
+        }
+        rt_verify.frame(DT);
+        rt_copy.frame(DT);
+        rt_fresh.core_mut().paint.keep.or_insert().off_once = true;
+        rt_fresh.frame(DT);
+        step_non_commit_triple(&mut rt_verify, &mut rt_copy, &mut rt_fresh);
+        step_non_commit_triple(&mut rt_verify, &mut rt_copy, &mut rt_fresh);
+
+        let row0 = node_idx(&rt_verify, "row-0");
+        let row9 = node_idx(&rt_verify, "row-9");
+        assert!(rt_verify.core().paint.row_h_at(row9) >= 0.0, "scale={scale}: row-9 animating");
+        assert!(rt_verify.core().paint.row_h_at(row0) < 0.0, "scale={scale}: row-0 elided");
+        for (mode, rt) in [("verify", &rt_verify), ("copy", &rt_copy)] {
+            let paint = &rt.core().paint;
+            let k = paint.keep.or_init();
+            assert!(k.on && k.last_same_topo_fast && k.last_clean_span_fast, "scale={scale} {mode}: fast_clean_own");
+            assert!(!paint.growth_dirty_overflow, "scale={scale} {mode}: unexpected overflow");
+            assert!(paint.growth_dirty_nodes.contains(&(row9 as u32)), "scale={scale} {mode}: row-9 dirty");
+            assert!(!paint.growth_dirty_nodes.contains(&(row0 as u32)), "scale={scale} {mode}: row-0 clean");
+            if paint.row_mask_at(row9) >= 0.0 {
+                assert_ne!(k.scan_flags[row9] & SCAN_DYNAMIC_EXCL, 0, "scale={scale} {mode}: masked row excluded");
+            }
+            assert_eq!(rt.paint_keep_mismatches(), 0, "scale={scale} {mode}: mismatches");
+            assert_paint_parity(rt, &rt_fresh, false, &format!("scale={scale} grow {mode}"));
+        }
+
+        // 2. Append row-10 while row-9 is still growing (exercises non-empty row_dy_exact).
+        for rt in [&mut rt_verify, &mut rt_copy, &mut rt_fresh] {
+            rt.update(|s, tx| { s.heights.push(32.0); tx.animated(); });
+        }
+        rt_verify.frame(DT);
+        rt_copy.frame(DT);
+        rt_fresh.core_mut().paint.keep.or_insert().off_once = true;
+        rt_fresh.frame(DT);
+        step_non_commit_triple(&mut rt_verify, &mut rt_copy, &mut rt_fresh);
+        step_non_commit_triple(&mut rt_verify, &mut rt_copy, &mut rt_fresh);
+
+        let row10 = node_idx(&rt_verify, "row-10");
+        assert!(!rt_verify.core().paint.row_h.is_empty(), "scale={scale}: row-10 animating");
+        for (mode, rt) in [("verify", &rt_verify), ("copy", &rt_copy)] {
+            let paint = &rt.core().paint;
+            let k = paint.keep.or_init();
+            assert!(k.on && k.last_same_topo_fast && k.last_clean_span_fast, "scale={scale} {mode}: append fast_clean_own");
+            assert!(paint.growth_dirty_nodes.contains(&(row10 as u32)), "scale={scale} {mode}: row-10 dirty");
+            assert_eq!(rt.paint_keep_mismatches(), 0, "scale={scale} {mode}: append mismatches");
+            assert_paint_parity(rt, &rt_fresh, false, &format!("scale={scale} append {mode}"));
+        }
+
+        // 3. Step until settled, verifying true -> false mask/dirty transitions on every frame.
+        for step in 0..240 {
+            step_non_commit_triple(&mut rt_verify, &mut rt_copy, &mut rt_fresh);
+            for (mode, rt) in [("verify", &rt_verify), ("copy", &rt_copy)] {
+                assert_eq!(rt.paint_keep_mismatches(), 0, "scale={scale} {mode} settle#{step}");
+                assert_paint_parity(rt, &rt_fresh, false, &format!("scale={scale} settle#{step} {mode}"));
+            }
+            if !rt_verify.core().motion.growth_active() && rt_verify.core().paint.row_h.is_empty() {
+                break;
+            }
+        }
+        assert!(rt_verify.core().paint.row_h.is_empty(), "scale={scale}: growth must settle");
+        step_non_commit_triple(&mut rt_verify, &mut rt_copy, &mut rt_fresh);
+        for (mode, rt) in [("verify", &rt_verify), ("copy", &rt_copy)] {
+            let k = rt.core().paint.keep.or_init();
+            assert!(k.on && k.last_same_topo_fast && k.last_clean_span_fast, "scale={scale} {mode}: post-settle fast_clean_own");
+            assert_eq!(rt.paint_keep_mismatches(), 0);
+            assert_paint_parity(rt, &rt_fresh, false, &format!("scale={scale} post-settle {mode}"));
+        }
+    }
+}

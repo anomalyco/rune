@@ -428,6 +428,21 @@ impl RowMargin {
     }
 }
 
+/// Geometry and generation stamp validating [`Stack::place_prefix`] across frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub struct PlacePrefixStamp {
+    #[doc(hidden)] pub scene_before_bits: u64,
+    #[doc(hidden)] pub nodes_gen: u64,
+    #[doc(hidden)] pub presence_gen: u64,
+    #[doc(hidden)] pub mutation_gen: u64,
+    #[doc(hidden)] pub live_layout_gen: u64,
+    #[doc(hidden)] pub commits: u64,
+    #[doc(hidden)] pub cp_y_bits: u32,
+    #[doc(hidden)] pub scale_bits: u32,
+    #[doc(hidden)] pub pad_top_bits: u32,
+    #[doc(hidden)] pub gap_bits: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 #[doc(hidden)] pub struct Stack {
     /// Row ids in presented order, including rows still closing after removal.
@@ -477,9 +492,37 @@ impl RowMargin {
     #[doc(hidden)] pub pinned_scale: f32,
     /// Exiting rows whose growth height collapsed to zero while their presence fade still runs.
     #[doc(hidden)] pub shut_exits: Vec<NodeId>,
+    /// Contiguous leading rows in `order` verified fully idle for `step_growth_cold`.
+    #[doc(hidden)] pub settled_prefix: usize,
+    /// Cached exact-settled leading row count for `place_growth_rows_cold` (`<= settled_prefix`).
+    #[doc(hidden)] pub place_prefix: usize,
+    /// Cumulative `y` (points, shifted by `-scene_before`) right after `order[..place_prefix]`.
+    #[doc(hidden)] pub place_prefix_y: f64,
+    /// Maximum pre-order tree index among rows in `order[..place_prefix]`.
+    #[doc(hidden)] pub place_prefix_max_ri: usize,
+    /// `AnimationStore::touch_seq()` when `place_prefix` was last verified clean.
+    #[doc(hidden)] pub place_prefix_touch_seq: u64,
+    /// Stamp validating `place_prefix` / `place_prefix_y` / `place_prefix_max_ri`.
+    #[doc(hidden)] pub place_prefix_stamp: PlacePrefixStamp,
 }
 
 impl Stack {
+    /// Resets cached settled-prefix cursors for `step_growth_cold` and `place_growth_rows_cold`.
+    #[inline]
+    #[doc(hidden)] pub fn invalidate_prefixes(&mut self) {
+        self.settled_prefix = 0;
+        self.invalidate_place_prefix();
+    }
+
+    /// Resets only the cached `place_growth_rows_cold` settled prefix.
+    #[inline]
+    #[doc(hidden)] pub fn invalidate_place_prefix(&mut self) {
+        self.place_prefix = 0;
+        self.place_prefix_y = 0.0;
+        self.place_prefix_max_ri = 0;
+        self.place_prefix_touch_seq = 0;
+        self.place_prefix_stamp = PlacePrefixStamp::default();
+    }
     /// Folds a retiring row's `pinned_after` shift into its immediate surviving predecessor in
     /// `order`, or into `pinned_lead` if none precedes it.
     #[inline]

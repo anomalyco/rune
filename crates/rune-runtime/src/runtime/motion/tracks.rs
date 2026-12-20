@@ -659,7 +659,10 @@ impl MotionState {
                 }
                 keep
             });
-            if self.stacks.len() != before { self.growth_active = !self.stacks.is_empty(); }
+            if self.stacks.len() != before {
+                self.growth_active = !self.stacks.is_empty();
+                for stack in self.stacks.values_mut() { stack.invalidate_prefixes(); }
+            }
         }
         if !self.ride_dy.is_empty() {
             self.ride_dy.retain(|id, _| node_index.contains_key(id));

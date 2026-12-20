@@ -510,6 +510,8 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
         let saved_row_phase_pt = std::mem::take(&mut self.paint.row_phase_pt);
         let saved_row_after_phase_pt = std::mem::take(&mut self.paint.row_after_phase_pt);
         let saved_row_dy_exact = std::mem::take(&mut self.paint.row_dy_exact);
+        let saved_growth_dirty = std::mem::take(&mut self.paint.growth_dirty_nodes);
+        let saved_growth_dirty_overflow = std::mem::take(&mut self.paint.growth_dirty_overflow);
 
         let (outer_start, outer_surfaces, wrap_layer) = (self.instances.len(), self.surfaces.len(), prepared.opacity < 1.0);
         if wrap_layer {
@@ -548,6 +550,8 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
         (self.paint.row_mask, self.paint.row_h, self.paint.row_dy) = (saved_row_mask, saved_row_h, saved_row_dy);
         (self.paint.row_phase_pt, self.paint.row_after_phase_pt, self.paint.row_dy_exact) =
             (saved_row_phase_pt, saved_row_after_phase_pt, saved_row_dy_exact);
+        self.paint.growth_dirty_nodes = saved_growth_dirty;
+        self.paint.growth_dirty_overflow = saved_growth_dirty_overflow;
         (self.paint.seen, self.paint.drawn_scale, self.paint.drawn) = (saved_seen, saved_drawn_scale, saved_drawn);
         self.paint.inh_scratch = saved_inh;
         (self.tree.has_dissolve, self.tree.has_sticky) = (saved_has_dissolve, saved_has_sticky);

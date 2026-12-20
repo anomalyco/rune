@@ -66,6 +66,12 @@ impl SlidePhase {
 }
 
 impl ContentSlides {
+    /// Whether no row in this stack currently has an active content slide.
+    #[inline]
+    #[doc(hidden)] pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Each sliding node and how far down from its layout it shows.
     #[doc(hidden)] pub fn shifts(&self) -> impl Iterator<Item = (NodeId, f32)> + '_ {
         self.0.iter().map(|s| (s.node, s.phase.dy()))

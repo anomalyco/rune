@@ -121,6 +121,12 @@ use super::*;
     #[doc(hidden)] pub row_phase_pt: Vec<f64>,
     #[doc(hidden)] pub row_after_phase_pt: Vec<f64>,
     #[doc(hidden)] pub row_dy_exact: Vec<f64>,
+    /// Sorted, deduplicated node indices touched in growth-row buffers this frame (valid while
+    /// `!growth_dirty_overflow` and populated via `place_growth_rows`).
+    #[doc(hidden)] pub growth_dirty_nodes: Vec<u32>,
+    /// True when `growth_dirty_nodes` exceeded `SPARSE_GROWTH_DIRTY_LIMIT` or buffers were
+    /// materialized without tracked dirty recording (forces `keep_begin` onto its full scan).
+    #[doc(hidden)] pub growth_dirty_overflow: bool,
     /// Highest opaque bottom-edge position `h - mask` presented on each growing row, so
     /// `withheld` and `rewrap` never pull the bottom feather upward over already-revealed ink.
     #[doc(hidden)] pub edge_top: HashMap<NodeId, f32>,
@@ -301,6 +307,8 @@ use super::*;
 }
 
 #[doc(hidden)] pub const MAX_UNRESOLVED_ANCHOR_WARNINGS: usize = 256;
+/// Maximum distinct growth-row nodes tracked sparsely for `PaintKeep` `fast_clean_own`.
+#[doc(hidden)] pub const SPARSE_GROWTH_DIRTY_LIMIT: usize = 64;
 
 impl PaintState {
     /// Clears every vector in `sp` in place (retaining heap capacities) and parks it on
@@ -375,6 +383,8 @@ impl PaintState {
             row_phase_pt: Vec::new(),
             row_after_phase_pt: Vec::new(),
             row_dy_exact: Vec::new(),
+            growth_dirty_nodes: Vec::new(),
+            growth_dirty_overflow: false,
             edge_top: HashMap::default(),
             drawn_scale: Vec::new(),
             seen: BitVec::new(),

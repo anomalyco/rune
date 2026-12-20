@@ -709,6 +709,8 @@ impl ParkedPaintFrame {
         k.lifted_stamp = None;
         k.prev_cache_spans.clear();
         k.prev_cache_overflow = true;
+        k.prev_growth_dirty.clear();
+        k.prev_growth_dirty_overflow = true;
         k.deferred_recs.clear();
         k.deferred_recs_all = false;
         k.deferred_recs_stamp = None;

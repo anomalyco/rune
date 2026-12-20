@@ -16,7 +16,8 @@ use self::flags::{
     F_EXPLICIT_CURSOR, F_GROUP_MOTION, F_GROUP_SCALE, F_HOVER_ALONE, F_HOVER_CHANGE, F_HOVER_GROUP,
     F_HOVER_OR_PRESS, F_HOVER_SCALE, F_HOVER_SHARE, F_ICON_HELP, F_KEY_UP, F_LINK_HELP,
     F_LINK_HOVER, F_LIVE_PIXELS, F_LOOP, F_MOUNT, F_NON_PREORDER, F_PAINT_ORDER, F_PIXEL_ASPECT,
-    F_POINTER_LOCK, F_POINTER_MOVE, F_RAISE, F_RETAINED_LAYER, F_SECURE, F_STICKY, F_TEXT_HELP,
+    F_POINTER_LOCK, F_POINTER_MOVE, F_RAISE, F_RETAINED_LAYER, F_RIDE_BOTTOM, F_SECURE, F_STICKY,
+    F_TEXT_HELP,
     F_TEXT_HOVER_OFFSET, F_UNMOUNT, classify_node_flags, propagate_secure_flags,
 };
 
@@ -375,6 +376,7 @@ impl RuntimeCore {
 
     fn apply_node_flags(&mut self, bits: u64, fade_stops: Option<[f32; 2]>) -> bool {
         self.tree.has_dissolve = (bits & F_DISSOLVE) != 0;
+        self.tree.has_ride_bottom = (bits & F_RIDE_BOTTOM) != 0;
         self.tree.has_cache = (bits & F_CACHE) != 0;
         self.tree.has_retained_layer = (bits & F_RETAINED_LAYER) != 0;
         self.tree.has_pixel_aspect = (bits & F_PIXEL_ASPECT) != 0;

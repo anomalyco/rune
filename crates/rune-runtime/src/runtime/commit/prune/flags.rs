@@ -39,6 +39,7 @@ use super::*;
 #[doc(hidden)] pub const F_ASPECT_OR_ABOVE_FIT: u64 = 1 << 34;
 #[doc(hidden)] pub const F_REDACTED_TEXT: u64 = 1 << 35;
 #[doc(hidden)] pub const F_SETTLE_ANNOUNCE: u64 = 1 << 36;
+#[doc(hidden)] pub const F_RIDE_BOTTOM: u64 = 1 << 37;
 
 /// Sparse node-flag and input-routing summary for `0..present_len`, carried across `memo_reused`
 /// spans so `apply` populates `TreeState` flags and `InputIndices` without a full-tree scan.
@@ -379,6 +380,9 @@ impl FlagSummary {
         }
     }
     if let Some(c) = n.cold.get() {
+        if c.ride_bottom.is_some() {
+            bits |= F_RIDE_BOTTOM;
+        }
         if c.a11y.disabled {
             bits |= F_DISABLED;
         }
