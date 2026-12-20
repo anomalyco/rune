@@ -10,6 +10,11 @@ use super::requant_stereo::pow43;
 use super::{GranuleChannel, Mp3Error};
 
 const LEAF_BIT: u16 = 0x8000;
+const LUT_BITS: u32 = 8;
+const LUT_SIZE: usize = 1 << LUT_BITS;
+/// Tag bit for root-LUT entries whose codeword is longer than [`LUT_BITS`]; the lower 15 bits
+/// store the flat tree node index reached after consuming [`LUT_BITS`] bits.
+const LUT_DEEP_BIT: u16 = 0x8000;
 const MAX_TREE_DEPTH: usize = 24;
 /// Maximum bit-reservoir capacity in bytes (max `main_data_begin` 511 + max MPEG-1 L3 body 1420).
 const RESERVOIR_CAP: usize = 2048;
@@ -20,12 +25,18 @@ const LINBITS: [u32; 32] = [
     13,
 ];
 
-/// Bounded MSB-first bitstream reader over a byte slice.
+/// Bounded MSB-first bitstream reader over a byte slice backed by a 64-bit reservoir.
 #[derive(Clone, Copy)]
 pub(super) struct BitReader<'a> {
     data: &'a [u8],
-    bit_pos: usize,
-    bit_end: usize,
+    /// Next unread byte index in `data` to pull into `buf` (byte-aligned whenever `rem > bits`).
+    byte_pos: usize,
+    /// Total unread bits remaining within the bounded `[bit_pos, bit_end)` window.
+    rem: usize,
+    /// Left-aligned MSB-first bit cache; top `bits` bits are valid, lower `64 - bits` are `0`.
+    buf: u64,
+    /// Number of valid bits currently cached in `buf` (`0..=64`, always `<= rem`).
+    bits: u32,
 }
 
 impl<'a> BitReader<'a> {
@@ -34,56 +45,180 @@ impl<'a> BitReader<'a> {
         let cap = data.len().saturating_mul(8);
         let end = if bit_end < cap { bit_end } else { cap };
         let pos = if bit_pos < end { bit_pos } else { end };
+        let rem = end - pos;
+        if rem == 0 {
+            return Self {
+                data,
+                byte_pos: data.len(),
+                rem: 0,
+                buf: 0,
+                bits: 0,
+            };
+        }
+        let start_byte = pos >> 3;
+        let bit_off = (pos & 7) as u32;
+        if bit_off == 0 {
+            return Self {
+                data,
+                byte_pos: start_byte,
+                rem,
+                buf: 0,
+                bits: 0,
+            };
+        }
+        let avail_in_first = 8 - bit_off;
+        let first_bits = if rem < avail_in_first as usize {
+            rem as u32
+        } else {
+            avail_in_first
+        };
+        let shifted = (data[start_byte] as u64) << (56 + bit_off);
+        let buf = shifted & (!0u64 << (64 - first_bits));
         Self {
             data,
-            bit_pos: pos,
-            bit_end: end,
+            byte_pos: start_byte + 1,
+            rem,
+            buf,
+            bits: first_bits,
         }
     }
 
     #[inline]
     pub(super) const fn remaining(&self) -> usize {
-        self.bit_end - self.bit_pos
+        self.rem
+    }
+
+    #[inline]
+    fn refill(&mut self) {
+        if self.bits >= 56 {
+            return;
+        }
+        let unpulled = self.rem - self.bits as usize;
+        if unpulled == 0 {
+            return;
+        }
+        if unpulled >= 64 {
+            let src = &self.data[self.byte_pos..self.byte_pos + 8];
+            let chunk = u64::from_be_bytes([
+                src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+            ]);
+            let take_bytes = ((64 - self.bits) >> 3) as usize;
+            let new_bits = self.bits + ((take_bytes as u32) << 3);
+            self.buf = (self.buf | (chunk >> self.bits)) & (!0u64 << (64 - new_bits));
+            self.byte_pos += take_bytes;
+            self.bits = new_bits;
+            return;
+        }
+        while self.bits <= 56 {
+            let left = self.rem - self.bits as usize;
+            if left == 0 {
+                break;
+            }
+            let byte = self.data[self.byte_pos];
+            self.byte_pos += 1;
+            if left >= 8 {
+                self.buf |= u64::from(byte) << (56 - self.bits);
+                self.bits += 8;
+            } else {
+                let take = left as u32;
+                let shifted = u64::from(byte) << (56 - self.bits);
+                let shift_mask = 64 - self.bits - take;
+                self.buf |= shifted & (!0u64 << shift_mask);
+                self.bits += take;
+                break;
+            }
+        }
     }
 
     #[inline]
     pub(super) fn read_bit(&mut self) -> Result<bool, Mp3Error> {
-        if self.bit_pos >= self.bit_end {
+        if self.rem == 0 {
             return Err(Mp3Error::UnexpectedEof);
         }
-        let byte = self.data[self.bit_pos >> 3];
-        let shift = 7 - (self.bit_pos & 7);
-        self.bit_pos += 1;
-        Ok(((byte >> shift) & 1) != 0)
+        if self.bits == 0 {
+            self.refill();
+        }
+        let bit = (self.buf >> 63) != 0;
+        self.buf <<= 1;
+        self.bits -= 1;
+        self.rem -= 1;
+        Ok(bit)
     }
 
     #[inline]
     pub(super) fn read_bits(&mut self, count: u32) -> Result<u32, Mp3Error> {
-        let n = count as usize;
-        if n == 0 {
+        if count == 0 {
             return Ok(0);
         }
-        if n > 32 || self.bit_end - self.bit_pos < n {
+        if count > 32 || self.rem < count as usize {
             return Err(Mp3Error::UnexpectedEof);
         }
-        let mut val = 0u32;
-        for _ in 0..n {
-            let byte = self.data[self.bit_pos >> 3];
-            let shift = 7 - (self.bit_pos & 7);
-            self.bit_pos += 1;
-            val = (val << 1) | u32::from((byte >> shift) & 1);
+        if self.bits < count {
+            self.refill();
         }
+        let val = (self.buf >> (64 - count)) as u32;
+        self.buf <<= count;
+        self.bits -= count;
+        self.rem -= count as usize;
         Ok(val)
     }
 
     #[inline]
     pub(super) fn skip_bits(&mut self, count: u32) -> Result<(), Mp3Error> {
         let n = count as usize;
-        if self.bit_end - self.bit_pos < n {
+        if self.rem < n {
             return Err(Mp3Error::UnexpectedEof);
         }
-        self.bit_pos += n;
+        if count <= self.bits {
+            if count == 64 {
+                self.buf = 0;
+            } else {
+                self.buf <<= count;
+            }
+            self.bits -= count;
+            self.rem -= n;
+            return Ok(());
+        }
+        let extra = n - self.bits as usize;
+        self.rem -= n;
+        self.byte_pos += extra >> 3;
+        let bit_off = (extra & 7) as u32;
+        if bit_off == 0 {
+            self.buf = 0;
+            self.bits = 0;
+        } else {
+            let take_from_byte = 8 - bit_off;
+            let keep = take_from_byte.min(self.rem.min(8) as u32);
+            if keep == 0 {
+                self.buf = 0;
+                self.bits = 0;
+            } else {
+                let shifted = u64::from(self.data[self.byte_pos]) << (56 + bit_off);
+                self.buf = shifted & (!0u64 << (64 - keep));
+                self.bits = keep;
+            }
+            self.byte_pos += 1;
+        }
         Ok(())
+    }
+
+    #[inline]
+    fn peek_u8(&mut self) -> Option<usize> {
+        if self.bits < LUT_BITS {
+            self.refill();
+            if self.bits < LUT_BITS {
+                return None;
+            }
+        }
+        Some((self.buf >> 56) as usize)
+    }
+
+    #[inline]
+    fn consume_buffered(&mut self, count: u32) {
+        debug_assert!(count <= LUT_BITS && count <= self.bits);
+        self.buf <<= count;
+        self.bits -= count;
+        self.rem -= count as usize;
     }
 }
 
@@ -339,24 +474,71 @@ const QUAD_B: [u16; 31] = build_tree(
     &[15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
 );
 
+/// Expands the top [`LUT_BITS`] levels of a non-trivial full binary Huffman tree into a 256-entry
+/// root lookup table at compile time.
+const fn build_lut(tree: &[u16]) -> [u16; LUT_SIZE] {
+    let mut lut = [0u16; LUT_SIZE];
+    let mut prefix = 0usize;
+    while prefix < LUT_SIZE {
+        let mut idx = 0usize;
+        let mut step = 0u16;
+        let mut packed = 0u16;
+        while step < LUT_BITS as u16 {
+            let entry = tree[idx];
+            let bit = (prefix >> (7 - step as usize)) & 1;
+            idx = if bit != 0 { entry as usize } else { idx + 1 };
+            step += 1;
+            let next = tree[idx];
+            if (next & LEAF_BIT) != 0 {
+                packed = (step << 8) | (next & 0xFF);
+                break;
+            }
+            if step == LUT_BITS as u16 {
+                packed = LUT_DEEP_BIT | (idx as u16);
+            }
+        }
+        lut[prefix] = packed;
+        prefix += 1;
+    }
+    lut
+}
+
+const T1_LUT: [u16; LUT_SIZE] = build_lut(&T1);
+const T2_LUT: [u16; LUT_SIZE] = build_lut(&T2);
+const T3_LUT: [u16; LUT_SIZE] = build_lut(&T3);
+const T5_LUT: [u16; LUT_SIZE] = build_lut(&T5);
+const T6_LUT: [u16; LUT_SIZE] = build_lut(&T6);
+const T7_LUT: [u16; LUT_SIZE] = build_lut(&T7);
+const T8_LUT: [u16; LUT_SIZE] = build_lut(&T8);
+const T9_LUT: [u16; LUT_SIZE] = build_lut(&T9);
+const T10_LUT: [u16; LUT_SIZE] = build_lut(&T10);
+const T11_LUT: [u16; LUT_SIZE] = build_lut(&T11);
+const T12_LUT: [u16; LUT_SIZE] = build_lut(&T12);
+const T13_LUT: [u16; LUT_SIZE] = build_lut(&T13);
+const T15_LUT: [u16; LUT_SIZE] = build_lut(&T15);
+const T16_LUT: [u16; LUT_SIZE] = build_lut(&T16);
+const T24_LUT: [u16; LUT_SIZE] = build_lut(&T24);
+const QUAD_A_LUT: [u16; LUT_SIZE] = build_lut(&QUAD_A);
+const QUAD_B_LUT: [u16; LUT_SIZE] = build_lut(&QUAD_B);
+
 #[inline]
-fn big_values_tree(select: u8) -> Option<&'static [u16]> {
+fn big_values_tree(select: u8) -> Option<(&'static [u16], &'static [u16; LUT_SIZE])> {
     match select {
-        1 => Some(&T1),
-        2 => Some(&T2),
-        3 => Some(&T3),
-        5 => Some(&T5),
-        6 => Some(&T6),
-        7 => Some(&T7),
-        8 => Some(&T8),
-        9 => Some(&T9),
-        10 => Some(&T10),
-        11 => Some(&T11),
-        12 => Some(&T12),
-        13 => Some(&T13),
-        15 => Some(&T15),
-        16..=23 => Some(&T16),
-        24..=31 => Some(&T24),
+        1 => Some((&T1, &T1_LUT)),
+        2 => Some((&T2, &T2_LUT)),
+        3 => Some((&T3, &T3_LUT)),
+        5 => Some((&T5, &T5_LUT)),
+        6 => Some((&T6, &T6_LUT)),
+        7 => Some((&T7, &T7_LUT)),
+        8 => Some((&T8, &T8_LUT)),
+        9 => Some((&T9, &T9_LUT)),
+        10 => Some((&T10, &T10_LUT)),
+        11 => Some((&T11, &T11_LUT)),
+        12 => Some((&T12, &T12_LUT)),
+        13 => Some((&T13, &T13_LUT)),
+        15 => Some((&T15, &T15_LUT)),
+        16..=23 => Some((&T16, &T16_LUT)),
+        24..=31 => Some((&T24, &T24_LUT)),
         _ => None,
     }
 }
@@ -365,10 +547,25 @@ fn big_values_tree(select: u8) -> Option<&'static [u16]> {
 fn decode_sym(
     bs: &mut BitReader<'_>,
     tree: &[u16],
+    lut: &[u16; LUT_SIZE],
     bits_read: &mut u32,
     part3_bits: u32,
 ) -> Result<Option<u8>, Mp3Error> {
     let mut idx = 0usize;
+    if part3_bits.saturating_sub(*bits_read) >= LUT_BITS {
+        if let Some(prefix) = bs.peek_u8() {
+            let packed = lut[prefix];
+            if (packed & LUT_DEEP_BIT) == 0 {
+                let len = u32::from(packed >> 8);
+                bs.consume_buffered(len);
+                *bits_read += len;
+                return Ok(Some((packed & 0xFF) as u8));
+            }
+            bs.consume_buffered(LUT_BITS);
+            *bits_read += LUT_BITS;
+            idx = usize::from(packed & !LUT_DEEP_BIT);
+        }
+    }
     loop {
         let entry = *tree.get(idx).ok_or(Mp3Error::InvalidData)?;
         if (entry & LEAF_BIT) != 0 {
@@ -441,7 +638,7 @@ pub(super) fn read_huffman_samples(
             return Err(Mp3Error::InvalidData);
         }
         let linbits = LINBITS[usize::from(select)];
-        let Some(tree) = big_values_tree(select) else {
+        let Some((tree, lut)) = big_values_tree(select) else {
             while i < reg_end {
                 buf[i] = 0.0;
                 i += 1;
@@ -450,8 +647,8 @@ pub(super) fn read_huffman_samples(
         };
 
         while i + 1 < reg_end {
-            let sym =
-                decode_sym(bs, tree, &mut bits_read, part3_bits)?.ok_or(Mp3Error::InvalidData)?;
+            let sym = decode_sym(bs, tree, lut, &mut bits_read, part3_bits)?
+                .ok_or(Mp3Error::InvalidData)?;
             let x = decode_component(bs, u32::from(sym >> 4), linbits, &mut bits_read, part3_bits)?
                 .ok_or(Mp3Error::InvalidData)?;
             let y = decode_component(
@@ -468,13 +665,13 @@ pub(super) fn read_huffman_samples(
         }
     }
 
-    let quad_tree: &[u16] = if channel.count1_table_select == 0 {
-        &QUAD_A
+    let (quad_tree, quad_lut): (&[u16], &[u16; LUT_SIZE]) = if channel.count1_table_select == 0 {
+        (&QUAD_A, &QUAD_A_LUT)
     } else {
-        &QUAD_B
+        (&QUAD_B, &QUAD_B_LUT)
     };
     while i <= 572 && bits_read < part3_bits {
-        let Some(sym) = decode_sym(bs, quad_tree, &mut bits_read, part3_bits)? else {
+        let Some(sym) = decode_sym(bs, quad_tree, quad_lut, &mut bits_read, part3_bits)? else {
             break;
         };
         let ones = u32::from(sym & 0xF).count_ones();
@@ -495,4 +692,106 @@ pub(super) fn read_huffman_samples(
 
     buf[i..].fill(0.0);
     Ok(i)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BitReader, LEAF_BIT, LUT_BITS, LUT_DEEP_BIT, Mp3Error, QUAD_A, QUAD_A_LUT, QUAD_B,
+        QUAD_B_LUT, big_values_tree, decode_sym,
+    };
+
+    fn bit_at(data: &[u8], pos: usize) -> u32 {
+        u32::from((data[pos >> 3] >> (7 - (pos & 7))) & 1)
+    }
+
+    fn read_ref(data: &[u8], pos: &mut usize, count: u32) -> u32 {
+        let mut val = 0u32;
+        for _ in 0..count {
+            val = (val << 1) | bit_at(data, *pos);
+            *pos += 1;
+        }
+        val
+    }
+
+    fn decode_ref(data: &[u8], pos: &mut usize, end: usize, tree: &[u16], left: &mut u32) -> Option<u8> {
+        let mut idx = 0usize;
+        loop {
+            let entry = tree[idx];
+            if (entry & LEAF_BIT) != 0 {
+                return Some((entry & 0xFF) as u8);
+            }
+            if *left == 0 || *pos >= end {
+                return None;
+            }
+            idx = if bit_at(data, *pos) != 0 { usize::from(entry) } else { idx + 1 };
+            *pos += 1;
+            *left -= 1;
+        }
+    }
+
+    #[test]
+    fn bit_reader_reservoir_matches_reference_across_alignments() {
+        let mut data = [0u8; 40];
+        for (i, b) in data.iter_mut().enumerate() { *b = (i as u8).wrapping_mul(73).wrapping_add(0x2D); }
+        for start in 0..=9 {
+            let end = start + 247;
+            let (mut br, mut pos) = (BitReader::new(&data, start, end), start);
+            for w in [0, 1, 7, 8, 3, 32, 13, 29, 5, 16, 1, 31, 4, 9, 2] {
+                assert_eq!(br.remaining(), end - pos);
+                assert_eq!(br.read_bits(w), Ok(read_ref(&data, &mut pos, w)));
+            }
+            assert_eq!(br.skip_bits(64), Ok(()));
+            assert_eq!(br.skip_bits(11), Ok(()));
+            pos += 75;
+            while pos < end {
+                assert_eq!(br.read_bit(), Ok(bit_at(&data, pos) != 0));
+                pos += 1;
+            }
+            assert_eq!((br.remaining(), br.read_bit(), br.skip_bits(1)), (0, Err(Mp3Error::UnexpectedEof), Err(Mp3Error::UnexpectedEof)));
+        }
+        let mut empty = BitReader::new(&data, 12, 5);
+        assert_eq!((empty.remaining(), empty.read_bits(0), empty.read_bits(33)), (0, Ok(0), Err(Mp3Error::UnexpectedEof)));
+    }
+
+    #[test]
+    fn huffman_root_luts_match_tree_walk_and_bounds() {
+        let mut data = [0u8; 32];
+        for (i, b) in data.iter_mut().enumerate() { *b = (i as u8).wrapping_mul(131).wrapping_add(0x5A); }
+        let check_table = |tree: &[u16], lut: &[u16; 256]| {
+            for prefix in 0..256usize {
+                let (mut idx, mut expected) = (0usize, 0u16);
+                for step in 1..=LUT_BITS as u16 {
+                    let bit = (prefix >> (8 - step as usize)) & 1;
+                    idx = if bit != 0 { usize::from(tree[idx]) } else { idx + 1 };
+                    let next = tree[idx];
+                    if (next & LEAF_BIT) != 0 {
+                        expected = (step << 8) | (next & 0xFF);
+                        break;
+                    }
+                    if step == LUT_BITS as u16 {
+                        expected = LUT_DEEP_BIT | (idx as u16);
+                    }
+                }
+                assert_eq!(lut[prefix], expected);
+            }
+            for part3 in [0u32, 1, 5, 8, 9, 15, 64, 200] {
+                let (mut br, mut pos, mut read, mut left) = (BitReader::new(&data, 3, 193), 3, 0, part3);
+                loop {
+                    let got = decode_sym(&mut br, tree, lut, &mut read, part3).unwrap();
+                    assert_eq!(got, decode_ref(&data, &mut pos, 193, tree, &mut left));
+                    assert_eq!(br.remaining(), 193 - pos);
+                    if got.is_none() {
+                        break;
+                    }
+                }
+            }
+        };
+        for sel in [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 24] {
+            let (tree, lut) = big_values_tree(sel).unwrap();
+            check_table(tree, lut);
+        }
+        check_table(&QUAD_A, &QUAD_A_LUT);
+        check_table(&QUAD_B, &QUAD_B_LUT);
+    }
 }

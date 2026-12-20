@@ -207,17 +207,17 @@ fn decode_residual(
             }
         } else {
             let min_step = 1u64 + u64::from(param);
+            let total_min = (count as u64).saturating_mul(min_step);
+            let rem_bits = reader.remaining_bits();
+            if rem_bits < total_min {
+                return Err(AudioError::UnexpectedEof);
+            }
+            let mut slack = rem_bits - total_min;
             let quotient_cap = max_folded >> param;
-            for (idx, slot) in dst.iter_mut().enumerate() {
-                let min_needed = ((count - idx) as u64).saturating_mul(min_step);
-                let rem_bits = reader.remaining_bits();
-                if rem_bits < min_needed {
-                    return Err(AudioError::UnexpectedEof);
-                }
-                let max_q = quotient_cap.min(rem_bits - min_needed).min(u64::from(u32::MAX)) as u32;
-                let quotient = reader.read_unary_bounded(max_q)?;
-                let remainder = reader.read_bits(param)?;
-                let folded = (u64::from(quotient) << param) | remainder;
+            for slot in dst {
+                let max_q = quotient_cap.min(slack).min(u64::from(u32::MAX)) as u32;
+                let folded = reader.read_rice(param, max_q)?;
+                slack -= folded >> param;
                 if folded > max_folded {
                     return Err(AudioError::InvalidData);
                 }
