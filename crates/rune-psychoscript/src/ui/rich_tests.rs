@@ -463,3 +463,239 @@ fn ui_rich_rejects_bad_arguments_and_unknown_segment_props() {
         );
     }
 }
+
+fn strict_errors(src: &str) -> Vec<String> {
+    let logged = Rc::new(RefCell::new(Vec::new()));
+    let sink = logged.clone();
+    let options = ScriptOptions::new()
+        .strict_props(true)
+        .on_log(move |level, msg| sink.borrow_mut().push((level, msg.to_owned())));
+    let script = Script::with_options("rich_strict_test", Sources::single(src), options);
+    assert!(
+        script.error().is_none(),
+        "start error: {:?}",
+        script.error()
+    );
+    let _el = script.render_uncached::<()>("render", false);
+    logged
+        .borrow()
+        .iter()
+        .filter(|(l, _)| *l == LogLevel::Error)
+        .map(|(_, m)| m.clone())
+        .collect()
+}
+
+#[test]
+fn rich_only_atoms_remain_unknown_props_on_regular_elements() {
+    for (prop, val) in [
+        ("text", r#""x""#),
+        ("bold", "true"),
+        ("italic", "true"),
+        ("underline", "true"),
+        ("strike", "true"),
+        ("href", r#""https://example.com""#),
+    ] {
+        let want = format!("unknown prop `{prop}`");
+        for call in [
+            format!("ui.box({{ {prop}: {val} }})"),
+            format!("ui.box({{ {prop}: null }})"),
+            format!("ui.box({{ {prop}: undefined }})"),
+            format!(r#"ui.text("", {{ {prop}: {val} }})"#),
+            format!("ui.rich([], {{ {prop}: {val} }})"),
+        ] {
+            let src = format!(
+                r#"const ui = require("@rune/ui"); module.exports = {{ render() {{ return {call}; }} }};"#
+            );
+            let errs = strict_errors(&src);
+            assert!(
+                errs.iter().any(|e| e.contains(&want)),
+                "expected {want:?} for {call}, got {errs:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ui_rich_decodes_numbers_duplicates_empty_and_utf8_offsets() {
+    let src = r#"
+const ui = require("@rune/ui");
+module.exports = {
+    render() {
+        const overridden = Object.assign({ text: "first", italic: true }, { text: "second" });
+        return ui.col({ w: 400, gap: 8 }, [
+            ui.rich([], { key: "empty" }),
+            ui.rich([{ text: "", bold: true, strike: true, href: "https://example.com" }, "ok"], {
+                key: "empty_seg",
+            }),
+            ui.rich([
+                "αβ ",
+                { text: 42, bold: true },
+                ", ",
+                { text: 3.5, italic: true },
+                " ",
+                { text: "old", bold: true, text: "new" },
+                " ",
+                overridden,
+                " ",
+                { bold: true, text: "rev" },
+                " ",
+                { text: "🚀é", underline: true, strike: true, href: "https://example.com/u" },
+                " ",
+                { text: "", bold: true },
+                0,
+            ], { key: "multi" }),
+        ]);
+    },
+};
+"#;
+    APPLIED.with(|a| a.borrow_mut().clear());
+    let (rt, logged) = render_runtime(src, (400.0, 200.0));
+    assert!(
+        logged.borrow().is_empty(),
+        "unexpected logs: {:?}",
+        logged.borrow()
+    );
+    assert_eq!(info(&rt, "empty_seg").text.as_deref(), Some("ok"));
+    let expected = "αβ 42, 3.5 new second rev 🚀é 0";
+    assert_eq!(info(&rt, "multi").text.as_deref(), Some(expected));
+
+    let applied: Vec<AppliedRich> = APPLIED.with(|a| a.borrow().clone());
+    let empty = applied
+        .iter()
+        .find(|r| r.content.is_empty())
+        .expect("empty applied");
+    assert!(empty.spans.is_empty());
+    assert!(empty.strikes.is_empty());
+    assert!(empty.links.is_empty());
+
+    let empty_seg = applied
+        .iter()
+        .find(|r| r.content == "ok")
+        .expect("empty_seg applied");
+    assert!(empty_seg.spans.is_empty());
+    assert!(empty_seg.strikes.is_empty());
+    assert!(empty_seg.links.is_empty());
+
+    let multi = applied
+        .iter()
+        .find(|r| r.content == expected)
+        .expect("multi applied");
+    let offsets: Vec<(u32, u32)> = multi.spans.iter().map(|s| (s.start, s.end)).collect();
+    assert_eq!(
+        offsets,
+        vec![(5, 7), (9, 12), (13, 16), (17, 23), (24, 27), (28, 34)]
+    );
+    assert_eq!(multi.spans[0].weight, Some(700.0));
+    assert!(multi.spans[1].italic);
+    assert_eq!(multi.spans[2].weight, Some(700.0));
+    assert!(multi.spans[3].italic);
+    assert_eq!(multi.spans[4].weight, Some(700.0));
+    assert!(multi.spans[5].underline.is_some());
+    assert_eq!(multi.strikes, vec![(28, 34, None)]);
+    assert_eq!(
+        multi.links,
+        vec![(28, 34, "https://example.com/u".to_owned())]
+    );
+}
+
+#[test]
+fn ui_rich_rejects_invalid_text_and_rolls_back_content_on_error() {
+    for (expr, want) in [
+        ("[{ text: true }]", "text must be a string"),
+        ("[{ text: null }]", "text must be a string"),
+        ("[{ text: undefined }]", "text must be a string"),
+        ("[{ text: {} }]", "text must be a string"),
+        ("[{}]", "needs a text string"),
+        (r#"[{ text: "a", w: 10 }]"#, "ui.rich: unknown prop `w`"),
+        (
+            r#"[{ text: "a", colour: "indicator" }]"#,
+            "ui.rich: unknown prop `colour`",
+        ),
+        (
+            r#"[{ text: "a", ["bold\0x"]: true }]"#,
+            "ui.rich: unknown prop `bold\\0x`",
+        ),
+    ] {
+        let src = format!(
+            r#"const ui = require("@rune/ui"); module.exports = {{ render() {{ return ui.rich({expr}); }} }};"#
+        );
+        let errs = strict_errors(&src);
+        assert!(
+            errs.iter().any(|e| e.contains(want)),
+            "expected {want:?} for {expr}, got {errs:?}"
+        );
+    }
+
+    let prefix = "prefix-héllo-";
+    let results: Rc<RefCell<Vec<(bool, String, usize, usize, usize)>>> = Rc::default();
+    let sink = Rc::clone(&results);
+    let options = ScriptOptions::new()
+        .strict_props(true)
+        .setup(move |host| {
+            let sink = Rc::clone(&sink);
+            let ctx = host.ctx();
+            let f = ctx.new_local_fn("checkRollback", move |ctx, args| {
+                let mut content = String::from(prefix);
+                let mut spans = Vec::new();
+                let mut strikes = Vec::new();
+                let mut links = Vec::new();
+                let res = super::super::top(|frame| {
+                    super::read_segment(
+                        ctx,
+                        args.get(0),
+                        0,
+                        1,
+                        &frame.env,
+                        &mut content,
+                        &mut spans,
+                        &mut strikes,
+                        &mut links,
+                    )
+                });
+                sink.borrow_mut().push((
+                    matches!(res, Some(Err(_))),
+                    content,
+                    spans.len(),
+                    strikes.len(),
+                    links.len(),
+                ));
+                Ok(Val::UNDEFINED)
+            });
+            let obj = ctx.new_object(1);
+            ctx.obj_set_str(obj, "checkRollback", f);
+            host.register_module("@rune/host", obj);
+            Ok(())
+        });
+    let src = r#"
+const ui = require("@rune/ui");
+const host = require("@rune/host");
+module.exports = {
+    render() {
+        host.checkRollback({ text: "partial-append", bold: "yes" });
+        host.checkRollback({ text: "partial-append", unknownKey: 1 });
+        host.checkRollback({ text: "partial-append", href: "" });
+        host.checkRollback({ text: true });
+        host.checkRollback({ text: null });
+        host.checkRollback({ color: "indicator" });
+        return ui.box({});
+    },
+};
+"#;
+    let script = Script::with_options("rich_rollback_test", Sources::single(src), options);
+    assert!(
+        script.error().is_none(),
+        "start error: {:?}",
+        script.error()
+    );
+    let _el = script.render_uncached::<()>("render", false);
+    assert!(script.log().is_empty(), "unexpected logs: {:?}", script.log());
+    let seen = results.borrow();
+    assert_eq!(seen.len(), 6, "expected 6 rollback checks, got {seen:?}");
+    for (idx, row) in seen.iter().enumerate() {
+        assert_eq!(
+            row,
+            &(true, prefix.to_owned(), 0, 0, 0),
+            "case {idx} corrupted content or buffers: {row:?}"
+        );
+    }
+}

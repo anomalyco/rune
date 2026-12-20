@@ -34,6 +34,17 @@ impl Props {
         is_text: bool,
     ) -> Result<(), String> {
         if raw.is_nullish() {
+            if matches!(
+                atom,
+                Atom::Text
+                    | Atom::Bold
+                    | Atom::Italic
+                    | Atom::Underline
+                    | Atom::Strike
+                    | Atom::Href
+            ) {
+                return unknown_prop(env, None, atom.as_str());
+            }
             return Ok(());
         }
         match atom {
@@ -373,7 +384,13 @@ impl Props {
             | Atom::RowKey
             | Atom::RowVersions
             | Atom::OnVisibleRows
-            | Atom::ScrollToIndex => {
+            | Atom::ScrollToIndex
+            | Atom::Text
+            | Atom::Bold
+            | Atom::Italic
+            | Atom::Underline
+            | Atom::Strike
+            | Atom::Href => {
                 unknown_prop(env, None, pname)?;
             }
         }

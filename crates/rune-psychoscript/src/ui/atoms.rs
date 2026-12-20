@@ -37,6 +37,8 @@ atoms! {
     Raise = "raise", Cols = "cols", Aspect = "aspect", Enter = "enter", Exit = "exit",
     Layout = "layout", DragAxis = "dragAxis", PressOffset = "pressOffset", Bounce = "bounce",
     Loop = "loop", Gradient = "gradient", Angle = "angle", Radial = "radial", Cx = "cx", Cy = "cy",
+    Text = "text", Bold = "bold", Italic = "italic", Underline = "underline", Strike = "strike",
+    Href = "href",
 }
 
 const _: () = assert!(NAMES.len() <= u8::MAX as usize);
