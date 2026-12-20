@@ -127,16 +127,17 @@ function clearImeHardReset(h) {
 
 function armImeHardReset(h) {
     clearImeHardReset(h);
-    const gen = h.syncGen;
-    h.imeHardResetGen = gen;
+    h.imeHardResetGen = h.syncGen;
     h.imeHardResetPending = true;
     if (typeof setTimeout === 'function') {
-        h.imeHardResetTimer = setTimeout(() => {
-            if (!h.disposed && h.imeHardResetGen === gen) {
+        let timer = 0;
+        timer = setTimeout(() => {
+            if (!h.disposed && timer && h.imeHardResetTimer === timer) {
                 h.imeHardResetTimer = 0;
                 h.imeHardResetPending = false;
             }
         }, 0);
+        h.imeHardResetTimer = timer;
     }
 }
 
@@ -3092,10 +3093,11 @@ export function sync(
 ) {
     const wantAppIme = !key && !!appIme;
     if (h.composing && ((key && key === h.key) || (wantAppIme && h.appIme))) return;
+    const prevSyncGen = h.syncGen;
+    const wasComposing = h.composing;
     h.syncGen += 1;
     const needsDomReset = !!h.imeNeedsDomReset;
     h.imeNeedsDomReset = false;
-    clearImeHardReset(h);
     h.composing = false;
     h.composition = '';
     h.compositionPending = false;
@@ -3134,8 +3136,18 @@ export function sync(
         || h.selection[1] !== nextSelection[1]
         || (nextSelection[0] !== nextSelection[1] && h.selection[2] !== nextSelection[2])
     ));
-    if (!key || wantAppIme || key !== h.key || nextField !== h.field || text !== h.value || base !== h.base || mode !== h.inputMode || af !== h.autofill || selChanged) {
+    const sameSnapshot = !!key && !wantAppIme && !secure
+        && key === h.key && nextField === h.field
+        && text === h.value && base === h.base
+        && mode === h.inputMode && af === h.autofill;
+    if (!sameSnapshot || selChanged) {
         h.imeSoftReset = false;
+    }
+    if (!needsDomReset && !wasComposing && sameSnapshot
+        && h.imeHardResetGen !== 0 && h.imeHardResetGen === prevSyncGen) {
+        h.imeHardResetGen = h.syncGen;
+    } else {
+        clearImeHardReset(h);
     }
     h.key = key; h.appIme = wantAppIme; h.base = base; h.value = text; h.domValue = dom; h.crlfs = crlfs; h.clamped = !!(key && !secure && !wantAppIme && clamped);
     h.inputMode = mode; h.enterKeyHint = hint; h.autofill = af; h.autocapitalize = autoCap; h.autocorrect = autoCorr;
