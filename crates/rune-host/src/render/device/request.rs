@@ -123,6 +123,8 @@ impl Gpu {
     ) -> Result<Gpu, DisplayDeviceError> {
         let app_choice = Self::evaluate_app_selector_unlocked(&instance);
         let mut pending = Vec::new();
+        #[cfg(feature = "native-surface")]
+        let mut pending_notify = None;
         let mut report_pick_failure = false;
         let result = {
             let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
@@ -135,6 +137,8 @@ impl Gpu {
                 hardware_only,
                 app_choice,
                 &mut pending,
+                #[cfg(feature = "native-surface")]
+                &mut pending_notify,
                 &mut report_pick_failure,
             )
         };
@@ -144,6 +148,10 @@ impl Gpu {
             crate::gpu::pick::report_failure(error);
         }
         emit_device_fallbacks(pending);
+        #[cfg(feature = "native-surface")]
+        if let Some(notify) = pending_notify {
+            notify.dispatch();
+        }
         result
     }
 
@@ -158,6 +166,8 @@ impl Gpu {
         hardware_only: bool,
         app_choice: Option<Option<usize>>,
         pending: &mut Vec<(rune_core::diagnostic::DiagnosticCode, String)>,
+        #[cfg(feature = "native-surface")]
+        pending_notify: &mut Option<crate::native_surface::PendingDeviceNotify>,
         report_pick_failure: &mut bool,
     ) -> Result<Gpu, DisplayDeviceError> {
         use crate::gpu::fallback::{self, Candidate, Effect, Event, Failure, Policy, State};
@@ -200,7 +210,10 @@ impl Gpu {
         let mut event = match Self::device_on(&adapter, wanted) {
             Ok((device, queue)) => {
                 crate::marks::mark("gpu.device");
-                #[cfg(feature = "native-surface")] crate::native_surface::note_device(&device, draws_surfaces);
+                #[cfg(feature = "native-surface")]
+                {
+                    *pending_notify = Some(crate::native_surface::note_device_deferred(&device, draws_surfaces));
+                }
                 return Ok(Gpu::made(instance, adapter, device, queue, draws_surfaces));
             }
             Err(error) => Event::Failed { kind: Failure::DeviceCreate, error },
@@ -236,7 +249,10 @@ impl Gpu {
                             );
                             eprintln!("rune: {msg}");
                             pending.push((rune_core::diagnostic::DiagnosticCode::GpuAdapterFallback, msg));
-                            #[cfg(feature = "native-surface")] crate::native_surface::note_device(&device, draws_surfaces);
+                            #[cfg(feature = "native-surface")]
+                            {
+                                *pending_notify = Some(crate::native_surface::note_device_deferred(&device, draws_surfaces));
+                            }
                             return Ok(Gpu::made(instance, adapters[index].clone(), device, queue, draws_surfaces));
                         }
                         Err(error) => {

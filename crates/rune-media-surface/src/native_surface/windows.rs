@@ -6,7 +6,10 @@
 //! - a shared `ID3D11Texture2D` ([`SharedTexture::from_d3d11_texture`]) or `ID3D12Resource`
 //!   ([`SharedTexture::from_d3d12_resource`]), including indexed slices of texture arrays, or
 //! - a non-shared D3D11 decoder texture array copied on the GPU through [`D3d11FrameBridge`],
-//!   on the adapter from [`adapter_luid`].
+//!   on the adapter from [`adapter_luid`] (or observe it without polling via
+//!   [`on_adapter_luid`] / [`wait_adapter_luid`]; callbacks run outside `GPU_INIT` and
+//!   internal locks, and may execute concurrently or out of order with a late subscriber's
+//!   initial delivery — read [`adapter_luid`] for the latest value).
 //!
 //! Rune copies a pushed frame into a pooled texture of its own the first time it draws it, so the
 //! shared texture is read once, in one short submission. When the frame names a release fence or
@@ -27,10 +30,10 @@ pub use rune_gpu::win_com::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D12Resource,
 };
 pub use d3d11::D3d11FrameBridge;
-pub use device::adapter_luid;
+pub use device::{adapter_luid, on_adapter_luid, wait_adapter_luid};
 #[doc(hidden)]
 pub use device::{DecodedPlanes, VideoFences, device_generation, presenting_device};
-pub(crate) use device::{note_adapter, release_decoded, release_removed_device};
+pub(crate) use device::{PendingAdapterNotify, note_adapter, release_decoded, release_removed_device};
 pub use shared::SharedTexture;
 
 use super::*;
