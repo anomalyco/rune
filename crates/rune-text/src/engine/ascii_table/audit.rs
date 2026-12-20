@@ -924,17 +924,19 @@ pub(super) fn collect_plan_probe_key(
 /// Returns the mask of audited bytes whose single-glyph `slot_gid` is touched by any active
 /// `SinglePos`, `Contextual`, or `ChainContextual` `GPOS` subtable (so a cached probe must
 /// re-shape those slots when variation coordinates change).
-pub(super) fn probe_gpos_reprobe_mask(
+pub(super) fn probe_gpos_reprobe_mask<const N: usize>(
     gpos: &Gpos<'_>,
     active: &[u16],
-    slot_gid: &[GlyphId; TOTAL_SLOTS],
+    slot_gid: &[GlyphId; N],
+    tok: fn(usize) -> u8,
+    all_mask: u128,
 ) -> Option<u128> {
     if active.is_empty() {
         return Some(0);
     }
     let lookups = gpos.lookup_list().ok()?;
-    let sets: [[GlyphId; 1]; TOTAL_SLOTS] = std::array::from_fn(|s| [slot_gid[s]]);
-    let gidx = GlyphIndex::from_sets(&sets, slot_to_byte);
+    let sets: [[GlyphId; 1]; N] = std::array::from_fn(|s| [slot_gid[s]]);
+    let gidx = GlyphIndex::from_sets(&sets, tok);
     let mut mask = 0_u128;
     for &idx in active {
         let lookup = lookups.get(usize::from(idx)).ok()?;
@@ -944,7 +946,7 @@ pub(super) fn probe_gpos_reprobe_mask(
                     let sub = sub.ok()?;
                     for (s, &g) in slot_gid.iter().enumerate() {
                         if sub.get(g).ok()?.is_some() {
-                            mask |= 1_u128 << slot_to_byte(s);
+                            mask |= 1_u128 << tok(s);
                         }
                     }
                 }
@@ -959,7 +961,7 @@ pub(super) fn probe_gpos_reprobe_mask(
                             None => continue,
                         },
                     };
-                    mask |= gidx.covered_mask(&cov, ALL_AUDITED_MASK);
+                    mask |= gidx.covered_mask(&cov, all_mask);
                 }
             }
             PositionSubtables::ChainContextual(subs) => {
@@ -972,7 +974,7 @@ pub(super) fn probe_gpos_reprobe_mask(
                             None => continue,
                         },
                     };
-                    mask |= gidx.covered_mask(&cov, ALL_AUDITED_MASK);
+                    mask |= gidx.covered_mask(&cov, all_mask);
                 }
             }
             _ => {}
@@ -1119,12 +1121,7 @@ pub(super) fn pair_vf_mode(vf1: ValueFormat, vf2: ValueFormat, var: GposVar<'_>)
 }
 
 #[inline]
-pub(super) fn resolve_var_x_advance(parent: &[u8], offset: u16, var: GposVar<'_>) -> Option<f32> {
-    resolve_var_x_advance_idx(parent, offset, var, &mut None).map(|(d, _)| d)
-}
-
-#[inline]
-fn resolve_var_x_advance_idx(
+pub(super) fn resolve_var_x_advance_idx(
     parent: &[u8],
     offset: u16,
     var: GposVar<'_>,

@@ -679,7 +679,7 @@ fn deferred_punct_matches_eager_build() {
     assert_eq!(deferred.punct_eligible_mask(), 0);
     assert!(seed.heap_bytes() >= std::mem::size_of_val(&*seed));
 
-    deferred.ensure_punct(&font, &shaper, &plan, None, &[], &seed, &mut buf);
+    deferred.ensure_punct(&font, 0, &shaper, &plan, None, &[], &seed, None, &mut buf);
     assert!(deferred.is_punct_initialized());
     assert_eq!(deferred.punct_eligible_mask(), eager.punct_eligible_mask());
     assert_eq!(deferred.heap_bytes(), eager.heap_bytes());
@@ -778,6 +778,154 @@ fn cached_face_audit_matches_uncached_across_weights_and_features() {
     assert!(cache.gsub_hits >= 15, "expected GSUB cache hits across weights, got {}", cache.gsub_hits);
     assert!(cache.gpos_hits >= 15, "expected GPOS cache hits across weights/features, got {}", cache.gpos_hits);
     assert!(cache.probe_hits >= 15, "expected probe cache hits across weights/features, got {}", cache.probe_hits);
+    assert!(cache.heap_bytes() > 0);
+    assert!(cache.take_dirty());
+    cache.clear();
+    assert_eq!(cache.heap_bytes(), 0);
+    assert!(cache.take_dirty());
+    assert!(!cache.take_dirty());
+}
+
+#[test]
+fn cached_ensure_punct_matches_uncached_across_weights_and_features() {
+    use rune_font::Feature;
+    use super::FaceAuditCache;
+
+    let font = FontRef::from_index(INTER_VAR, 0).expect("InterVariable");
+    let data = ShaperData::new(&font);
+    let coords_list = [
+        (13.0_f32, 400.0_f32),
+        (13.0, 440.0),
+        (13.0, 500.0),
+        (13.0, 600.0),
+        (13.0, 700.0),
+        (14.0, 400.0),
+        (18.0, 700.0),
+    ];
+    let feature_sets: [&[Feature]; 5] = [
+        &[],
+        &[
+            Feature::new(Tag::new(*b"liga"), 0),
+            Feature::new(Tag::new(*b"clig"), 0),
+            Feature::new(Tag::new(*b"dlig"), 0),
+            Feature::new(Tag::new(*b"hlig"), 0),
+        ],
+        &[Feature::new(Tag::new(*b"tnum"), 1)],
+        &[
+            Feature::new(Tag::new(*b"liga"), 0),
+            Feature::new(Tag::new(*b"clig"), 0),
+            Feature::new(Tag::new(*b"dlig"), 0),
+            Feature::new(Tag::new(*b"hlig"), 0),
+            Feature::new(Tag::new(*b"tnum"), 1),
+        ],
+        &[Feature::new(Tag::new(*b"cv05"), 1)],
+    ];
+
+    let mut cache = FaceAuditCache::new();
+    let mut buf = UnicodeBuffer::new();
+    let mut adv_400 = None;
+    let mut adv_700 = None;
+    assert_eq!(cache.heap_bytes(), 0);
+    for &(opsz, wght) in &coords_list {
+        let inst = ShaperInstance::from_variations(
+            &font,
+            [
+                FontVariation { tag: Tag::new(*b"opsz"), value: opsz },
+                FontVariation { tag: Tag::new(*b"wght"), value: wght },
+            ],
+        );
+        let shaper = data.shaper(&font).instance(Some(&inst)).build();
+        for (fi, &feats) in feature_sets.iter().enumerate() {
+            let plan = ShapePlan::for_shaper(&shaper, Direction::LeftToRight, Some(tags::LATN), None, feats)
+                .expect("plan");
+            let (u_built, b1) = AsciiShapeTable::build_deferred(
+                INTER_VAR, 0, &shaper, &plan, None, feats, false, None, buf,
+            );
+            let (c_built, b2) = AsciiShapeTable::build_deferred(
+                INTER_VAR, 0, &shaper, &plan, None, feats, false, None, b1,
+            );
+            buf = b2;
+            let (u, u_seed) = u_built.expect("uncached table");
+            let (c, c_seed) = c_built.expect("cached table");
+            u.ensure_punct(&font, 0, &shaper, &plan, None, feats, &u_seed.expect("u seed"), None, &mut buf);
+            c.ensure_punct(&font, 0, &shaper, &plan, None, feats, &c_seed.expect("c seed"), Some((1, &mut cache)), &mut buf);
+            assert_eq!(c.punct_table(), u.punct_table(), "punct table mismatch opsz={opsz} wght={wght} fi={fi}");
+            assert_eq!(c.heap_bytes(), u.heap_bytes(), "heap_bytes mismatch opsz={opsz} wght={wght} fi={fi}");
+            if opsz == 13.0 && fi == 0 {
+                assert!(u.punct_table().is_some(), "expected punct table at opsz={opsz} wght={wght}");
+                let advs: [i32; PUNCT_CHARS.len()] = std::array::from_fn(|p| c.punct_base_x_advance(p));
+                if wght == 400.0 {
+                    adv_400 = Some(advs);
+                } else if wght == 700.0 {
+                    adv_700 = Some(advs);
+                }
+            }
+            if opsz == 13.0 && wght == 400.0 {
+                match fi {
+                    0 => assert_eq!(cache.punct_probe_hits(), 0, "initial empty features must miss punct probe cache"),
+                    1 => assert_eq!(cache.punct_probe_hits(), 1, "liga..hlig=0 must share punct probe entry with []"),
+                    2 => assert_eq!(cache.punct_probe_hits(), 1, "tnum=1 must miss punct probe cache"),
+                    3 => assert_eq!(cache.punct_probe_hits(), 2, "liga..hlig=0 + tnum=1 must share punct probe entry with tnum=1"),
+                    4 => assert_eq!(cache.punct_probe_hits(), 2, "cv05=1 must not collide with [] or tnum=1"),
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(adv_400.is_some() && adv_700.is_some());
+    assert_ne!(adv_400, adv_700, "cached punct replay must apply HVAR advance deltas across weights");
+
+    // Eager `include_punct = true` build shares the same punct cache entries and matches `build`.
+    let inst = ShaperInstance::from_variations(
+        &font,
+        [
+            FontVariation { tag: Tag::new(*b"opsz"), value: 13.0 },
+            FontVariation { tag: Tag::new(*b"wght"), value: 500.0 },
+        ],
+    );
+    let shaper = data.shaper(&font).instance(Some(&inst)).build();
+    let plan = ShapePlan::for_shaper(&shaper, Direction::LeftToRight, Some(tags::LATN), None, &[])
+        .expect("plan");
+    let (eager_ref, b1) = AsciiShapeTable::build(INTER_VAR, 0, &shaper, &plan, None, &[], buf);
+    let probe_before = cache.punct_probe_hits();
+    let gsub_before = cache.punct_gsub_hits();
+    let gpos_before = cache.punct_gpos_hits();
+    let (eager_cached, b2) = AsciiShapeTable::build_deferred(
+        INTER_VAR, 0, &shaper, &plan, None, &[], true, Some((1, &mut cache)), b1,
+    );
+    buf = b2;
+    let eager_ref = eager_ref.expect("eager ref");
+    let (eager_cached, eager_seed) = eager_cached.expect("eager cached");
+    assert!(eager_seed.is_none());
+    assert_eq!(eager_cached.punct_table(), eager_ref.punct_table());
+    assert_eq!(cache.punct_probe_hits(), probe_before + 1);
+    assert_eq!(cache.punct_gsub_hits(), gsub_before + 1);
+    assert_eq!(cache.punct_gpos_hits(), gpos_before + 1);
+
+    // Static face under a distinct blob id stays isolated and hits on repeat.
+    let reg = FontRef::from_index(INTER_REG, 0).expect("InterRegular");
+    let reg_data = ShaperData::new(&reg);
+    let reg_shaper = reg_data.shaper(&reg).build();
+    let reg_plan = ShapePlan::for_shaper(&reg_shaper, Direction::LeftToRight, Some(tags::LATN), None, &[])
+        .expect("reg plan");
+    let (reg_ref, b1) = AsciiShapeTable::build(INTER_REG, 0, &reg_shaper, &reg_plan, None, &[], buf);
+    let (reg_def1, b2) = AsciiShapeTable::build_deferred(INTER_REG, 0, &reg_shaper, &reg_plan, None, &[], false, None, b1);
+    let (reg_def2, b3) = AsciiShapeTable::build_deferred(INTER_REG, 0, &reg_shaper, &reg_plan, None, &[], false, None, b2);
+    buf = b3;
+    let reg_ref = reg_ref.expect("reg ref");
+    let (reg_def1, reg_seed1) = reg_def1.expect("reg deferred 1");
+    let (reg_def2, reg_seed2) = reg_def2.expect("reg deferred 2");
+    let reg_probe_before = cache.punct_probe_hits();
+    reg_def1.ensure_punct(&reg, 0, &reg_shaper, &reg_plan, None, &[], &reg_seed1.expect("reg seed 1"), Some((2, &mut cache)), &mut buf);
+    assert_eq!(cache.punct_probe_hits(), reg_probe_before, "distinct blob id must not collide");
+    reg_def2.ensure_punct(&reg, 0, &reg_shaper, &reg_plan, None, &[], &reg_seed2.expect("reg seed 2"), Some((2, &mut cache)), &mut buf);
+    assert_eq!(cache.punct_probe_hits(), reg_probe_before + 1, "repeat static face must hit punct probe cache");
+    assert_eq!(reg_def1.punct_table(), reg_ref.punct_table());
+    assert_eq!(reg_def2.punct_table(), reg_ref.punct_table());
+
+    assert!(cache.punct_probe_hits() >= 15, "expected punct probe hits, got {}", cache.punct_probe_hits());
+    assert!(cache.punct_gsub_hits() >= 15, "expected punct GSUB hits, got {}", cache.punct_gsub_hits());
+    assert!(cache.punct_gpos_hits() >= 15, "expected punct GPOS hits, got {}", cache.punct_gpos_hits());
     assert!(cache.heap_bytes() > 0);
     assert!(cache.take_dirty());
     cache.clear();

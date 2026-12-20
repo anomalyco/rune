@@ -10,17 +10,18 @@
 #![forbid(unsafe_code)]
 
 mod audit;
+mod cache;
 mod gpos;
 
 use rune_font::audit::{Gpos, Gsub};
-use rune_font::{
-    BufferClusterLevel, Direction, Feature, FontRef, GlyphId, Language, ShapeOptions, ShapePlan,
-    Shaper, UnicodeBuffer, tags,
-};
+use rune_font::{Feature, FontRef, GlyphId, Language, ShapePlan, Shaper, UnicodeBuffer};
 
-use self::audit::{PunctAudit, audit_gsub_punct};
-use self::gpos::{PairState, audit_gpos_punct, audit_legacy_kern_punct};
+use self::audit::PunctAudit;
+pub(super) use self::cache::PunctAuditCache;
+use self::cache::{audit_gpos_cached, audit_gsub_cached, probe_punct};
+use self::gpos::{PairState, audit_legacy_kern_punct};
 use super::audit::GposVar;
+use super::face_cache::FaceAuditCache;
 use super::context::{
     ContextRule, MAX_CONTEXT_RULES, MAX_CTX_BACK, MAX_CTX_LOOK, MAX_CTX_REST, compute_adj_mask,
 };
@@ -171,6 +172,7 @@ fn tokenize_into(bytes: &[u8], dst: &mut [u8]) -> Option<usize> {
     Some(out)
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct PunctContextRuleSet {
     anchor_mask: u128,
     adj_union_mask: u128,
@@ -292,6 +294,7 @@ fn rule_matches_toks(rule: &ContextRule, toks: &[u8], i: usize) -> bool {
 }
 
 /// Verified per-`ShapePlan` side table for [`PUNCT_CHARS`] attached to [`AsciiShapeTable`].
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(super) struct UiPunctTable {
     #[cfg(test)]
     pub(super) eligible_mask: u16,
@@ -454,14 +457,37 @@ pub(super) fn can_shape_with_punct(
     true
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum AsciiReach<'a> {
+    Slices(&'a [Vec<GlyphId>]),
+    Flat {
+        offsets: &'a [u32; TOTAL_SLOTS + 1],
+        gids: &'a [GlyphId],
+    },
+}
+
+impl AsciiReach<'_> {
+    #[inline]
+    pub(super) fn slot(&self, slot: usize) -> &[GlyphId] {
+        match *self {
+            Self::Slices(v) => &v[slot],
+            Self::Flat { offsets, gids } => {
+                &gids[offsets[slot] as usize..offsets[slot + 1] as usize]
+            }
+        }
+    }
+}
+
 pub(super) struct AsciiAuditView<'a> {
     pub gsub_active: &'a [u16],
     pub gpos_active: &'a [u16],
     pub has_legacy_kern_active: bool,
+    pub gpos_has_alt_rvrn: bool,
+    pub has_gdef: bool,
     pub eligible: u128,
     pub slot_gid: &'a [GlyphId; TOTAL_SLOTS],
     pub base_x_advance: &'a [i32; ASCII_COUNT],
-    pub reachable: &'a [Vec<GlyphId>],
+    pub reachable: AsciiReach<'a>,
 }
 
 /// Compact ASCII audit state retained until the first UI-punctuation run triggers [`build`].
@@ -469,6 +495,7 @@ pub(crate) struct PunctSeed {
     pub(super) gsub_active: Box<[u16]>,
     pub(super) gpos_active: Box<[u16]>,
     pub(super) has_legacy_kern_active: bool,
+    pub(super) gpos_has_alt_rvrn: bool,
     pub(super) slot_gid: [GlyphId; TOTAL_SLOTS],
     reachable_offsets: [u32; TOTAL_SLOTS + 1],
     reachable_gids: Box<[GlyphId]>,
@@ -479,6 +506,7 @@ impl PunctSeed {
         gsub_active: Vec<u16>,
         gpos_active: Vec<u16>,
         has_legacy_kern_active: bool,
+        gpos_has_alt_rvrn: bool,
         slot_gid: [GlyphId; TOTAL_SLOTS],
         reachable: &[Vec<GlyphId>],
     ) -> Self {
@@ -494,20 +522,19 @@ impl PunctSeed {
             gsub_active: gsub_active.into_boxed_slice(),
             gpos_active: gpos_active.into_boxed_slice(),
             has_legacy_kern_active,
+            gpos_has_alt_rvrn,
             slot_gid,
             reachable_offsets: offsets,
             reachable_gids: gids.into_boxed_slice(),
         }
     }
 
-    pub(super) fn unpack_reachable(&self) -> Vec<Vec<GlyphId>> {
-        let mut out = Vec::with_capacity(TOTAL_SLOTS);
-        for slot in 0..TOTAL_SLOTS {
-            let lo = self.reachable_offsets[slot] as usize;
-            let hi = self.reachable_offsets[slot + 1] as usize;
-            out.push(self.reachable_gids[lo..hi].to_vec());
+    #[inline]
+    pub(super) fn as_reach(&self) -> AsciiReach<'_> {
+        AsciiReach::Flat {
+            offsets: &self.reachable_offsets,
+            gids: &self.reachable_gids,
         }
-        out
     }
 
     #[inline]
@@ -524,6 +551,7 @@ impl PunctSeed {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build(
     font: &FontRef<'_>,
+    font_index: u32,
     harf_shaper: &Shaper<'_>,
     shaper_plan: &ShapePlan,
     language: Option<&Language>,
@@ -533,82 +561,56 @@ pub(super) fn build(
     gpos_var: GposVar<'_>,
     ascii: &AsciiAuditView<'_>,
     is_mark: &impl Fn(GlyphId) -> bool,
+    audit_cache: Option<(u64, &mut FaceAuditCache)>,
     buffer: &mut UnicodeBuffer,
 ) -> Option<Box<UiPunctTable>> {
-    let charmap = font.cmap().ok()?;
-    let (mut glyph_id, mut base_x_advance) = ([0_u16; PUNCT_COUNT], [0_i32; PUNCT_COUNT]);
-    let (mut punct_gid, mut punct_eligible) = ([GlyphId::NOTDEF; PUNCT_COUNT], 0_u16);
-    let mut reach: Vec<Vec<GlyphId>> = Vec::with_capacity(TOTAL_SLOTS + PUNCT_COUNT);
-    reach.extend(ascii.reachable.iter().cloned());
+    let no_feat_vars = !gsub.is_some_and(Gsub::has_feature_variations)
+        && !gpos.is_some_and(Gpos::has_feature_variations);
+    let mut audit_cache = audit_cache.filter(|_| no_feat_vars);
+    let probed = probe_punct(
+        font,
+        font_index,
+        harf_shaper,
+        shaper_plan,
+        language,
+        features,
+        gsub,
+        gpos,
+        gpos_var.has_nonzero_coords,
+        ascii,
+        is_mark,
+        audit_cache.as_mut().map(|(id, c)| (*id, &mut **c)),
+        buffer,
+    )?;
+    let (glyph_id, base_x_advance) = (probed.glyph_id, probed.base_x_advance);
 
-    for (p, &ch) in PUNCT_CHARS.iter().enumerate() {
-        let mut slot_reach = Vec::new();
-        let Some(cmap_gid) = charmap.map(ch) else {
-            reach.push(slot_reach);
-            continue;
-        };
-        if cmap_gid == GlyphId::NOTDEF || is_mark(cmap_gid) {
-            reach.push(slot_reach);
-            continue;
-        }
-        slot_reach.push(cmap_gid);
-        let mut probe = std::mem::take(buffer);
-        probe.clear();
-        probe.set_cluster_level(BufferClusterLevel::MonotoneCharacters);
-        probe.add(ch, 0);
-        probe.set_direction(Direction::LeftToRight);
-        probe.set_script(tags::LATN);
-        if let Some(&lang) = language {
-            probe.set_language(lang);
-        }
-        let gbuf = harf_shaper.shape(
-            probe,
-            ShapeOptions::new()
-                .plan(Some(shaper_plan))
-                .features(features),
-        );
-        let (infos, positions) = (gbuf.glyph_infos(), gbuf.glyph_positions());
-        if infos.len() == 1
-            && positions.len() == 1
-            && let Ok(gid16) = u16::try_from(infos[0].glyph_id)
-            && gid16 != 0
-        {
-            let (sg, pos) = (GlyphId::new(gid16), positions[0]);
-            if pos.x_offset == 0 && pos.y_offset == 0 && pos.y_advance == 0 && !is_mark(sg) {
-                punct_eligible |= 1_u16 << p;
-                glyph_id[p] = gid16;
-                base_x_advance[p] = pos.x_advance;
-                punct_gid[p] = sg;
-                if sg != cmap_gid {
-                    slot_reach.push(sg);
-                }
-            }
-        }
-        *buffer = gbuf.clear();
-        reach.push(slot_reach);
-    }
-    if punct_eligible == 0 {
-        return None;
-    }
-
-    let mut st = PunctAudit::new(ascii.eligible, punct_eligible);
+    let mut st = PunctAudit::new(ascii.eligible, probed.punct_eligible);
     if let Some(gsub) = gsub {
-        audit_gsub_punct(gsub, ascii.gsub_active, is_mark, &mut reach, &mut st)?;
+        audit_gsub_cached(
+            gsub,
+            font_index,
+            ascii,
+            &probed,
+            is_mark,
+            audit_cache.as_mut().map(|(id, c)| (*id, &mut **c)),
+            &mut st,
+        )?;
         if st.punct_eligible == 0 {
             return None;
         }
     }
     let mut all_gids = [GlyphId::NOTDEF; TOTAL_SLOTS + PUNCT_COUNT];
     all_gids[..TOTAL_SLOTS].copy_from_slice(ascii.slot_gid);
-    all_gids[TOTAL_SLOTS..].copy_from_slice(&punct_gid);
+    all_gids[TOTAL_SLOTS..].copy_from_slice(&probed.punct_gid);
     let pair_state = if let Some(gpos) = gpos {
-        audit_gpos_punct(
+        audit_gpos_cached(
             gpos,
-            ascii.gpos_active,
+            font_index,
             gpos_var,
             &all_gids,
-            ascii.base_x_advance,
+            ascii,
             &base_x_advance,
+            audit_cache,
             &mut st,
         )?
     } else {

@@ -261,6 +261,12 @@ impl AsciiShapeTable {
         self.punct.get().is_some()
     }
 
+    #[cfg(test)]
+    #[inline]
+    fn punct_table(&self) -> Option<&punct::UiPunctTable> {
+        self.punct.get().and_then(Option::as_deref)
+    }
+
     #[inline]
     pub(crate) fn punct_glyph_id(&self, slot: usize) -> u16 {
         self.punct.get().and_then(Option::as_deref).expect("verified UI punctuation table").glyph_id(slot)
@@ -532,11 +538,13 @@ impl AsciiShapeTable {
     pub(crate) fn ensure_punct(
         &self,
         font: &FontRef<'_>,
+        font_index: u32,
         harf_shaper: &Shaper<'_>,
         shaper_plan: &ShapePlan,
         language: Option<&Language>,
         features: &[Feature],
         seed: &PunctSeed,
+        audit_cache: Option<(u64, &mut FaceAuditCache)>,
         buffer: &mut UnicodeBuffer,
     ) {
         if self.punct.get().is_some() {
@@ -550,19 +558,20 @@ impl AsciiShapeTable {
             let gsub = Gsub::from_font(font).ok()?;
             let gpos = Gpos::from_font(font).ok()?;
             let gpos_var = build_gpos_var(font, item_var_store, harf_shaper.coords());
-            let reachable = seed.unpack_reachable();
             let ascii_view = punct::AsciiAuditView {
                 gsub_active: &seed.gsub_active,
                 gpos_active: &seed.gpos_active,
                 has_legacy_kern_active: seed.has_legacy_kern_active,
+                gpos_has_alt_rvrn: seed.gpos_has_alt_rvrn,
+                has_gdef: gdef.is_some(),
                 eligible: self.eligible_mask,
                 slot_gid: &seed.slot_gid,
                 base_x_advance: &self.base_x_advance,
-                reachable: &reachable,
+                reachable: seed.as_reach(),
             };
             punct::build(
-                font, harf_shaper, shaper_plan, language, features, gsub.as_ref(), gpos.as_ref(),
-                gpos_var, &ascii_view, &is_mark, buffer,
+                font, font_index, harf_shaper, shaper_plan, language, features, gsub.as_ref(),
+                gpos.as_ref(), gpos_var, &ascii_view, &is_mark, audit_cache, buffer,
             )
         })();
         drop(self.punct.set(built));
@@ -580,6 +589,29 @@ fn round_font_f32_to_i32(x: f32) -> i32 {
         i32::MIN
     } else {
         x.round() as i32
+    }
+}
+
+#[inline]
+fn direct_advance(
+    hmtx: &rune_font::Hmtx<'_>,
+    hvar: Option<rune_font::Hvar<'_>>,
+    coords: &[F2Dot14],
+    sg: GlyphId,
+) -> i32 {
+    let base = i32::from(hmtx.advance(sg).unwrap_or(0));
+    let delta = hvar.map_or(0, |h| round_font_f32_to_i32(h.advance_delta(sg, coords)));
+    round_font_f32_to_i32(base.saturating_add(delta) as f32)
+}
+
+#[inline]
+fn gpos_var_mode(gpos_var: audit::GposVar<'_>) -> u8 {
+    if !gpos_var.has_nonzero_coords {
+        0
+    } else if gpos_var.ivs.is_some() {
+        1
+    } else {
+        2
     }
 }
 
@@ -705,9 +737,7 @@ fn build_inner(
         out
     };
     let direct_adv = |hmtx_ref: &rune_font::Hmtx<'_>, sg: GlyphId| -> i32 {
-        let base = i32::from(hmtx_ref.advance(sg).unwrap_or(0));
-        let delta = hvar.map_or(0, |h| round_font_f32_to_i32(h.advance_delta(sg, coords)));
-        round_font_f32_to_i32(base.saturating_add(delta) as f32)
+        direct_advance(hmtx_ref, hvar, coords, sg)
     };
 
     if let (Some(snap), Some(hmtx_ref)) = (cached_probe, hmtx.as_ref()) {
@@ -794,7 +824,8 @@ fn build_inner(
                 let mut plan_gpos: Vec<u16> = shaper_plan.gpos_plan_entries().map(|e| e.0).collect();
                 rune_core::sort::small_sort_unstable_by(&mut plan_gpos, |a, b| a < b);
                 plan_gpos.dedup();
-                audit::probe_gpos_reprobe_mask(gr, &plan_gpos, &slot_gid).unwrap_or(ALL_AUDITED_MASK)
+                audit::probe_gpos_reprobe_mask(gr, &plan_gpos, &slot_gid, slot_to_byte, ALL_AUDITED_MASK)
+                    .unwrap_or(ALL_AUDITED_MASK)
             } else {
                 0
             };
@@ -860,13 +891,7 @@ fn build_inner(
     let gpos_var = build_gpos_var(&font, item_var_store, coords);
     let (has_opt_gpos_kern, has_any_gpos_kern) = if let (Some(gpos_ref), Some(resolved)) = (gpos.as_ref(), gpos_resolved) {
         if !resolved.active.is_empty() {
-            let var_mode = if !gpos_var.has_nonzero_coords {
-                0_u8
-            } else if gpos_var.ivs.is_some() {
-                1_u8
-            } else {
-                2_u8
-            };
+            let var_mode = gpos_var_mode(gpos_var);
             let in_eligible = st.eligible;
             let hit = match audit_cache.as_mut() {
                 Some((blob_id, cache)) => cache.apply_gpos(
@@ -997,14 +1022,16 @@ fn build_inner(
             gsub_active: &st.gsub_active,
             gpos_active: &st.gpos_active,
             has_legacy_kern_active,
+            gpos_has_alt_rvrn,
+            has_gdef: gdef.is_some(),
             eligible: st.eligible,
             slot_gid: &slot_gid,
             base_x_advance: &base_x_advance,
-            reachable: &reachable,
+            reachable: punct::AsciiReach::Slices(&reachable),
         };
         let built = punct::build(
-            &font, harf_shaper, shaper_plan, language, features, gsub.as_ref(), gpos.as_ref(),
-            gpos_var, &ascii_view, &is_mark, buffer,
+            &font, font_index, harf_shaper, shaper_plan, language, features, gsub.as_ref(),
+            gpos.as_ref(), gpos_var, &ascii_view, &is_mark, audit_cache, buffer,
         );
         drop(punct.set(built));
     }
@@ -1046,6 +1073,7 @@ fn build_inner(
             std::mem::take(&mut st.gsub_active),
             std::mem::take(&mut st.gpos_active),
             has_legacy_kern_active,
+            gpos_has_alt_rvrn,
             slot_gid,
             &reachable,
         ))

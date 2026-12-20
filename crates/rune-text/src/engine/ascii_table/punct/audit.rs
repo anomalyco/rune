@@ -54,6 +54,22 @@ impl PunctAudit {
         self.ascii_eligible | ((self.punct_eligible as u128) << PUNCT_BIT_BASE)
     }
 
+    pub(super) fn merge_gpos(&mut self, other: Self) {
+        self.punct_eligible = other.punct_eligible;
+        self.ctx_unsafe |= other.ctx_unsafe;
+        self.edge_unsafe |= other.edge_unsafe;
+        for (dst, &src) in self.fallback_next_ascii.iter_mut().zip(&other.fallback_next_ascii) {
+            *dst |= src;
+        }
+        for (dst, &src) in self.fallback_next_punct.iter_mut().zip(&other.fallback_next_punct) {
+            *dst |= src;
+        }
+        for rule in other.context_rules {
+            let pushed = push_or_merge_rule(&mut self.context_rules, rule);
+            debug_assert!(pushed, "pre-checked MAX_CONTEXT_RULES capacity");
+        }
+    }
+
     #[inline]
     fn drop_punct_mask(&mut self, virtual_mask: u128) {
         self.punct_eligible &= !scan_punct_bits(virtual_mask);

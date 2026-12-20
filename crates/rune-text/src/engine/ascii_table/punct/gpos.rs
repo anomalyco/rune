@@ -7,22 +7,26 @@ use rune_font::audit::{
 };
 use rune_font::{FontRef, GlyphId};
 
-use super::super::audit::{GposVar, pair_vf_mode, resolve_var_x_advance};
+use super::super::audit::{GposVar, pair_vf_mode, resolve_var_x_advance_idx};
+use super::super::face_cache::PairRecorder;
 use super::super::index::{GlyphIndex, SlotByGid};
-use super::super::{ASCII_COUNT, ASCII_START, TOTAL_SLOTS, has_byte, slot_to_byte};
+use super::super::{ASCII_COUNT, ASCII_START, SLOT_CR, SLOT_LF, TOTAL_SLOTS, has_byte, slot_to_byte};
 use super::audit::{ALL_SLOTS, PunctAudit, audit_punct_chained, audit_punct_seq, skips_non_marks};
 use super::{PUNCT_COUNT, all_slot_tok, scan_punct_bits};
+
+const _: () = assert!(SLOT_CR == ASCII_COUNT && SLOT_LF == ASCII_COUNT + 1 && TOTAL_SLOTS == ASCII_COUNT + 2);
 
 pub(super) struct PairState {
     pub adv_ap: Vec<f32>,
     pub adv_pa: Vec<f32>,
     pub adv_pp: Vec<f32>,
-    had_pair_ap: [u16; ASCII_COUNT],
-    pair_first_punct: u16,
+    pub(super) had_pair_ap: [u16; ASCII_COUNT],
+    pub(super) var_ctrl_punct: [u8; PUNCT_COUNT],
+    pub(super) pair_first_punct: u16,
 }
 
 impl PairState {
-    fn new(ascii_base: &[i32; ASCII_COUNT], punct_base: &[i32; PUNCT_COUNT]) -> Self {
+    pub(super) fn new(ascii_base: &[i32; ASCII_COUNT], punct_base: &[i32; PUNCT_COUNT]) -> Self {
         let fill = |bases: &[i32], cols: usize| {
             let mut v = Vec::with_capacity(bases.len() * cols);
             for &base in bases {
@@ -35,27 +39,58 @@ impl PairState {
             adv_pa: fill(punct_base, ASCII_COUNT),
             adv_pp: fill(punct_base, PUNCT_COUNT),
             had_pair_ap: [0; ASCII_COUNT],
+            var_ctrl_punct: [0; PUNCT_COUNT],
             pair_first_punct: 0,
         }
     }
 }
 
+pub(super) struct PunctGposResult {
+    pub pair_state: Option<PairState>,
+    pub eligible_after_loop: u16,
+    pub fallback_ascii_after_loop: [u16; ASCII_COUNT],
+    pub fallback_punct_after_loop: [u128; PUNCT_COUNT],
+    pub var_single_mask: u128,
+}
+
+#[inline]
+pub(super) const fn ctrl_pair_bits(mask: u8) -> u128 {
+    let mut out = 0_u128;
+    if (mask & 1) != 0 {
+        out |= 1_u128 << b'\r';
+    }
+    if (mask & 2) != 0 {
+        out |= 1_u128 << b'\n';
+    }
+    out
+}
+
 /// Applies one resolved `(s1, s2)` `PairPos` record where at least one slot is punctuation.
 /// Returns `true` when `s1` is a punctuation slot that must be evicted.
+#[allow(clippy::too_many_arguments)]
 fn apply_pair(
     s1: usize,
     s2: usize,
     val1: ValueRecord,
     vd: Option<f32>,
+    vidx: Option<(u16, u16)>,
     st: &mut PunctAudit,
     ps: &mut PairState,
+    mut recorder: Option<&mut PairRecorder>,
 ) -> bool {
     let step = vd.and_then(|d| {
         if val1.x_placement != 0 || val1.y_placement != 0 || val1.y_advance != 0 {
             return None;
         }
         let s = f32::from(val1.x_advance) + d;
-        s.is_finite().then_some(s)
+        if s.is_finite() {
+            Some(s)
+        } else {
+            if let Some(r) = recorder.as_deref_mut() {
+                r.cacheable = false;
+            }
+            None
+        }
     });
     if s1 < TOTAL_SLOTS {
         let p2 = s2 - TOTAL_SLOTS;
@@ -67,18 +102,30 @@ fn apply_pair(
             }
             return false;
         };
-        if step != 0.0 {
-            if s1 >= ASCII_COUNT {
-                st.punct_eligible &= !(1_u16 << p2);
-            } else {
-                let next = ps.adv_ap[s1 * PUNCT_COUNT + p2] + step;
-                if next.is_finite() {
-                    ps.adv_ap[s1 * PUNCT_COUNT + p2] = next;
-                    ps.had_pair_ap[s1] |= 1_u16 << p2;
-                } else {
-                    st.fallback_next_ascii[s1] |= 1_u16 << p2;
-                }
+        if s1 >= ASCII_COUNT {
+            if vidx.is_some() && let Some(r) = recorder {
+                r.cacheable = false;
             }
+            if step != 0.0 {
+                st.punct_eligible &= !(1_u16 << p2);
+            }
+            return false;
+        }
+        if step != 0.0 {
+            let next = ps.adv_ap[s1 * PUNCT_COUNT + p2] + step;
+            if next.is_finite() {
+                ps.adv_ap[s1 * PUNCT_COUNT + p2] = next;
+                ps.had_pair_ap[s1] |= 1_u16 << p2;
+            } else {
+                st.fallback_next_ascii[s1] |= 1_u16 << p2;
+                if let Some(r) = recorder {
+                    r.cacheable = false;
+                }
+                return false;
+            }
+        }
+        if let Some(r) = recorder {
+            r.record_bounded(s1, s2, ALL_SLOTS, val1.x_advance, vidx);
         }
         return false;
     }
@@ -86,21 +133,37 @@ fn apply_pair(
     let Some(step) = step else {
         return true;
     };
+    if (ASCII_COUNT..TOTAL_SLOTS).contains(&s2) {
+        if vidx.is_some() {
+            if step != 0.0 {
+                ps.var_ctrl_punct[p1] |= 1_u8 << (s2 - ASCII_COUNT);
+            }
+            if let Some(r) = recorder {
+                r.record_bounded(s1, s2, ALL_SLOTS, val1.x_advance, vidx);
+            }
+        } else if step != 0.0 {
+            st.fallback_next_punct[p1] |= 1_u128 << slot_to_byte(s2);
+        }
+        return false;
+    }
     if step != 0.0 {
         let slot = if s2 < ASCII_COUNT {
             &mut ps.adv_pa[p1 * ASCII_COUNT + s2]
-        } else if s2 < TOTAL_SLOTS {
-            st.fallback_next_punct[p1] |= 1_u128 << slot_to_byte(s2);
-            return false;
         } else {
             &mut ps.adv_pp[p1 * PUNCT_COUNT + (s2 - TOTAL_SLOTS)]
         };
         let next = *slot + step;
         if !next.is_finite() {
+            if let Some(r) = recorder {
+                r.cacheable = false;
+            }
             return true;
         }
         *slot = next;
         ps.pair_first_punct |= 1_u16 << p1;
+    }
+    if let Some(r) = recorder {
+        r.record_bounded(s1, s2, ALL_SLOTS, val1.x_advance, vidx);
     }
     false
 }
@@ -126,6 +189,7 @@ fn audit_pair_punct_subtable(
     matched: &mut [u128; ALL_SLOTS],
     st: &mut PunctAudit,
     ps: &mut PairState,
+    mut recorder: Option<&mut PairRecorder>,
 ) -> Option<()> {
     match sub {
         PairPos::Format1(f1) => {
@@ -167,7 +231,8 @@ fn audit_pair_punct_subtable(
                     if hits.is_empty() {
                         continue;
                     }
-                    let mut vd_cache: Option<Option<f32>> = (!has_var).then_some(Some(0.0));
+                    let mut vd_cache: Option<Result<(f32, Option<(u16, u16)>), bool>> =
+                        (!has_var).then_some(Ok((0.0, None)));
                     for &(_, s2_u8) in hits {
                         let s2 = usize::from(s2_u8);
                         if s2 < s2_start {
@@ -177,11 +242,22 @@ fn audit_pair_punct_subtable(
                         if !has_byte(st.eligible_ap(), tok2) || has_byte(matched[s1], tok2) {
                             continue;
                         }
-                        let vd = *vd_cache.get_or_insert_with(|| {
-                            resolve_var_x_advance(parent, rec.value1.x_advance_device, var)
+                        let resolved = *vd_cache.get_or_insert_with(|| {
+                            let mut nf = None;
+                            resolve_var_x_advance_idx(parent, rec.value1.x_advance_device, var, &mut nf)
+                                .ok_or(nf.is_some())
                         });
+                        let (vd, vidx) = match resolved {
+                            Ok((d, vi)) => (Some(d), vi),
+                            Err(non_finite) => {
+                                if non_finite && let Some(r) = recorder.as_deref_mut() {
+                                    r.cacheable = false;
+                                }
+                                (None, None)
+                            }
+                        };
                         matched[s1] |= 1_u128 << tok2;
-                        if apply_pair(s1, s2, rec.value1, vd, st, ps) {
+                        if apply_pair(s1, s2, rec.value1, vd, vidx, st, ps, recorder.as_deref_mut()) {
                             st.punct_eligible &= !(1_u16 << (s1 - TOTAL_SLOTS));
                             break 'records;
                         }
@@ -229,13 +305,24 @@ fn audit_pair_punct_subtable(
                         return None;
                     }
                     let [val1, _] = f2.values(c1, c2).ok()?;
-                    let vd = if has_var {
-                        resolve_var_x_advance(parent, val1.x_advance_device, var)
+                    let resolved = if has_var {
+                        let mut nf = None;
+                        resolve_var_x_advance_idx(parent, val1.x_advance_device, var, &mut nf)
+                            .ok_or(nf.is_some())
                     } else {
-                        Some(0.0)
+                        Ok((0.0, None))
+                    };
+                    let (vd, vidx) = match resolved {
+                        Ok((d, vi)) => (Some(d), vi),
+                        Err(non_finite) => {
+                            if non_finite && let Some(r) = recorder.as_deref_mut() {
+                                r.cacheable = false;
+                            }
+                            (None, None)
+                        }
                     };
                     matched[s1] |= 1_u128 << tok2;
-                    if apply_pair(s1, s2, val1, vd, st, ps) {
+                    if apply_pair(s1, s2, val1, vd, vidx, st, ps, recorder.as_deref_mut()) {
                         st.punct_eligible &= !(1_u16 << (s1 - TOTAL_SLOTS));
                         break;
                     }
@@ -246,6 +333,7 @@ fn audit_pair_punct_subtable(
     Some(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn audit_gpos_punct(
     gpos: &Gpos<'_>,
     active: &[u16],
@@ -254,7 +342,8 @@ pub(super) fn audit_gpos_punct(
     ascii_base: &[i32; ASCII_COUNT],
     punct_base: &[i32; PUNCT_COUNT],
     st: &mut PunctAudit,
-) -> Option<Option<PairState>> {
+    mut recorder: Option<&mut PairRecorder>,
+) -> Option<PunctGposResult> {
     let lookups = gpos.lookup_list().ok()?;
     let sets: [[GlyphId; 1]; ALL_SLOTS] = std::array::from_fn(|s| [all_gids[s]]);
     let gidx = GlyphIndex::from_sets(&sets, all_slot_tok);
@@ -262,7 +351,13 @@ pub(super) fn audit_gpos_punct(
     let (mut pair_state, mut var_single_mask) = (None::<PairState>, 0_u128);
     for &idx in active {
         if st.punct_eligible == 0 {
-            return Some(None);
+            return Some(PunctGposResult {
+                pair_state: None,
+                eligible_after_loop: 0,
+                fallback_ascii_after_loop: st.fallback_next_ascii,
+                fallback_punct_after_loop: st.fallback_next_punct,
+                var_single_mask: 0,
+            });
         }
         let lookup = lookups.get(usize::from(idx)).ok()?;
         let skips = skips_non_marks(lookup.lookup_flag());
@@ -302,7 +397,17 @@ pub(super) fn audit_gpos_punct(
                 let ps = pair_state.get_or_insert_with(|| PairState::new(ascii_base, punct_base));
                 let mut matched = [0_u128; ALL_SLOTS];
                 for sub in subs.iter() {
-                    audit_pair_punct_subtable(sub.ok()?, var, all_gids, &gidx, &mut by_gid, &mut matched, st, ps)?;
+                    audit_pair_punct_subtable(
+                        sub.ok()?,
+                        var,
+                        all_gids,
+                        &gidx,
+                        &mut by_gid,
+                        &mut matched,
+                        st,
+                        ps,
+                        recorder.as_deref_mut(),
+                    )?;
                 }
             }
             PositionSubtables::Cursive(subs) => {
@@ -337,6 +442,9 @@ pub(super) fn audit_gpos_punct(
             }
         }
     }
+    let eligible_after_loop = st.punct_eligible;
+    let fallback_ascii_after_loop = st.fallback_next_ascii;
+    let fallback_punct_after_loop = st.fallback_next_punct;
     if let Some(ps) = pair_state.as_ref() {
         st.punct_eligible &= !(ps.pair_first_punct & scan_punct_bits(var_single_mask));
         for a in 0..ASCII_COUNT {
@@ -344,8 +452,19 @@ pub(super) fn audit_gpos_punct(
                 st.fallback_next_ascii[a] |= ps.had_pair_ap[a];
             }
         }
+        for p in 0..PUNCT_COUNT {
+            if ps.var_ctrl_punct[p] != 0 {
+                st.fallback_next_punct[p] |= ctrl_pair_bits(ps.var_ctrl_punct[p]);
+            }
+        }
     }
-    Some(pair_state)
+    Some(PunctGposResult {
+        pair_state,
+        eligible_after_loop,
+        fallback_ascii_after_loop,
+        fallback_punct_after_loop,
+        var_single_mask,
+    })
 }
 
 pub(super) fn audit_legacy_kern_punct(
