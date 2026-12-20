@@ -11,7 +11,8 @@ use super::context::{
     ContextRule, ContextRuleSet, MAX_CTX_BACK, MAX_CTX_LOOK, MAX_CTX_REST, push_ignore_rule,
 };
 use super::{
-    ASCII_COUNT, ASCII_START, AsciiShapeTable, PRINTABLE_MASK, has_byte, scan_plain_ascii,
+    ASCII_COUNT, ASCII_END, ASCII_START, AsciiShapeTable, PRINTABLE_MASK, has_byte,
+    scan_plain_ascii, take_pair_delta_lookups,
 };
 
 const INTER_REG: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/Inter-Regular.ttf");
@@ -97,6 +98,7 @@ fn synthetic_table(
         kern_offsets: [0; ASCII_COUNT + 1],
         kern_right: Box::default(),
         kern_delta: Box::default(),
+        kern_dense: None,
         punct: OnceLock::new(),
         normalized_coords: Box::default(),
         segment_guard: u8::from(segment_pad > 0),
@@ -259,4 +261,68 @@ fn plan_segments_in_context_marks_boundary_pairs_and_isolates_multi_span_runs() 
         .plan_segments_in_context(prose, 5..prose.len(), sub_mask, true)
         .expect("Inter sub-run with isolated '1:30' should segment");
     assert!(plan.dirty_bytes() < prose.len() - 5);
+}
+
+#[test]
+fn pair_delta_dense_matches_csr_across_boundaries_and_overflow_fallback() {
+    let assert_all_match = |tbl: &AsciiShapeTable, label: &str| {
+        for b1 in 0..=u8::MAX {
+            for b2 in 0..=u8::MAX {
+                let got = tbl.pair_delta(b1, b2);
+                let exp = if (ASCII_START..=ASCII_END).contains(&b1)
+                    && (ASCII_START..=ASCII_END).contains(&b2)
+                {
+                    tbl.pair_delta_csr(usize::from(b1 - ASCII_START), b2)
+                } else {
+                    0
+                };
+                assert_eq!(got, exp, "{label}: ({b1}, {b2})");
+            }
+        }
+    };
+
+    let inter = build_default_table(INTER_REG);
+    assert!(inter.kern_dense.is_some());
+    let _ = take_pair_delta_lookups();
+    assert_all_match(&inter, "Inter-Regular");
+    assert_eq!(take_pair_delta_lookups(), 256 * 256);
+
+    let boundary = inter.clone_with_overrides(
+        &[],
+        &[
+            (b'A', b'V', i32::from(i16::MIN)),
+            (b'T', b'o', i32::from(i16::MAX)),
+            (ASCII_START, ASCII_END, -1),
+            (ASCII_END, ASCII_START, 1),
+        ],
+    );
+    assert!(boundary.kern_dense.is_some());
+    assert_eq!(boundary.pair_delta(b'A', b'V'), i32::from(i16::MIN));
+    assert_eq!(boundary.pair_delta(b'T', b'o'), i32::from(i16::MAX));
+    assert_all_match(&boundary, "i16 boundary");
+
+    for (label, delta) in [
+        ("overflow hi", i32::from(i16::MAX) + 1),
+        ("overflow lo", i32::from(i16::MIN) - 1),
+    ] {
+        let ov = inter.clone_with_overrides(&[], &[(b'A', b'V', delta)]);
+        assert!(ov.kern_dense.is_none(), "{label}: dense must be None");
+        let _ = take_pair_delta_lookups();
+        assert_eq!(ov.pair_delta(b'A', b'V'), delta);
+        assert_eq!(take_pair_delta_lookups(), 1);
+        assert_all_match(&ov, label);
+    }
+
+    // Zero-kern table allocates no dense buffer; dense table reports exact boxed bytes.
+    let zero = synthetic_table(PRINTABLE_MASK, PRINTABLE_MASK, 0, &[], None, 0);
+    let zero_cloned = zero.clone_with_overrides(&[], &[]);
+    assert!(zero_cloned.kern_dense.is_none());
+    assert_all_match(&zero_cloned, "zero-kern");
+    let one_dense = zero.clone_with_overrides(&[], &[(b'A', b'V', -42)]);
+    let one_csr = zero.clone_with_overrides(&[], &[(b'A', b'V', i32::from(i16::MAX) + 1)]);
+    assert!(one_dense.kern_dense.is_some() && one_csr.kern_dense.is_none());
+    assert_eq!(
+        one_dense.heap_bytes(),
+        one_csr.heap_bytes() + std::mem::size_of::<[i16; ASCII_COUNT * ASCII_COUNT]>(),
+    );
 }

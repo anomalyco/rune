@@ -18,8 +18,8 @@ use super::cache::test_counters::{
     KeyMaterializations, delta, snapshot, take_lru_retained_walks,
 };
 use super::cache::{
-    InstanceKey, InstanceKeyRef, LookupKey, MetricsKey, MetricsKeyRef, NormalizedCoords, PlanKey,
-    PlanKeyRef, SmallLru, exact_masks_epoch,
+    ASCII_HOT_SLOTS, AsciiHotCache, AsciiHotKey, DataKey, InstanceKey, InstanceKeyRef, LookupKey,
+    MetricsKey, MetricsKeyRef, NormalizedCoords, PlanKey, PlanKeyRef, SmallLru, exact_masks_epoch,
 };
 
 const INTER_REG: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/Inter-Regular.ttf");
@@ -901,4 +901,66 @@ fn shaped_paragraph_keeps_rare_none_on_plain_ascii_and_tracks_heap_bytes() {
     assert_eq!(Arc::as_ptr(&reused_plain), arc_ptr);
     assert!(reused_plain.rare.is_none());
     assert_eq!(reused_plain.heap_bytes(), std::mem::size_of::<ShapedParagraph>());
+}
+
+#[test]
+fn ascii_hot_cache_touch_eviction_and_capture_bypass() {
+    let mut lru: SmallLru<DataKey, u32> = SmallLru::new(2);
+    let k = |id| DataKey { blob_id: id, index: 0 };
+    assert!(!lru.insert(k(1), 10));
+    assert!(!lru.insert(k(2), 20));
+    lru.touch(0); // keeps k(1) newer than k(2)
+    assert!(lru.insert(k(3), 30)); // evicts k(2)
+    assert_eq!(lru.ordered_entries(), vec![(k(3), 30), (k(1), 10)]);
+    assert!(lru.insert(k(1), 11)); // in-place overwrite signals invalidation
+
+    let mut hot = AsciiHotCache::default();
+    let hk = |sz: u32| AsciiHotKey::try_new(1, 0, sz, false, &[], &[], &[]).unwrap();
+    for i in 0..ASCII_HOT_SLOTS as u32 { hot.insert(hk(i), 0, i as usize); }
+    assert_eq!(hot.get(&hk(0)), Some((0, 0))); // promote oldest
+    hot.insert(hk(99), 0, 99); // evicts hk(1)
+    assert_eq!(hot.len(), ASCII_HOT_SLOTS);
+    assert!(hot.get(&hk(1)).is_none() && hot.get(&hk(0)) == Some((0, 0)));
+
+    let (col, inter) = make_static_collection();
+    let span_a = SpanInput::plain(FamilyStack::from_slice(&[inter]), 14.0);
+    let mut span_ls = span_a.clone();
+    span_ls.letter_spacing = 1.0;
+    let mut eng = EngineScratch::new();
+    let mut ref_eng = EngineScratch::new();
+    ref_eng.shaper.ascii_fast_path = false;
+    let shape = |e: &mut EngineScratch, s: &SpanInput<'_>, t: &str| {
+        e.shape_paragraph(t, s, &[], &[], &[], BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), true, &col)
+    };
+    let _ = shape(&mut eng, &span_a, CLEAN_GAP);
+    // Building span_ls overwrites its Cold slot in place, clearing span_a from ascii_hot.
+    let _ = shape(&mut eng, &span_ls, CLEAN_GAP);
+    assert_eq!(eng.shaper.ascii_hot.len(), 1);
+    let _ = shape(&mut eng, &span_a, "Warm a");
+    assert_eq!(eng.shaper.ascii_hot.len(), 2);
+    assert!(eng.shaper.take_last_ascii_table().is_none());
+
+    // Armed capture bypasses ascii_hot so both last_ascii_table and last_features refresh.
+    eng.shaper.clear_last_ascii_table();
+    let _ = shape(&mut eng, &span_a, "Hello world");
+    assert!(eng.shaper.take_last_ascii_table().is_some());
+    assert!(eng.shaper.last_features().is_empty());
+    eng.shaper.clear_last_ascii_table();
+    let _ = shape(&mut eng, &span_ls, "Hello world");
+    assert!(eng.shaper.take_last_ascii_table().is_some());
+    assert_eq!(eng.shaper.last_features().len(), 4);
+    let _ = shape(&mut eng, &span_a, "Unarmed hit");
+    assert!(eng.shaper.take_last_ascii_table().is_none());
+
+    // Overflowing metrics_cache evicts 14pt's slot, clears ascii_hot, and stays bit-identical.
+    for i in 0..super::METRICS_CACHE_CAP {
+        let s = SpanInput::plain(FamilyStack::from_slice(&[inter]), 20.0 + i as f32 * 0.25);
+        let _ = shape(&mut eng, &s, "Hi");
+    }
+    let got = shape(&mut eng, &span_a, "Amber lantern");
+    let exp = shape(&mut ref_eng, &span_a, "Amber lantern");
+    assert_shaped_bit_identical(&exp, &got, "post metrics_cache eviction");
+    eng.shaper.clear_caches();
+    assert_eq!(eng.shaper.ascii_hot.len(), 0);
+    assert_eq!(eng.shaper.retained_bytes(), 0);
 }

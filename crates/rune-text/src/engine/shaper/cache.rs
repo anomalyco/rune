@@ -12,13 +12,26 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rune_font::{F2Dot14, Feature, FontRef, Tag, UnicodeBuffer};
 
+use crate::fonts::blob::FontBlob;
 use crate::fonts::collection::FamilyId;
 
-use super::super::Variation;
+use super::super::analyze::Analysis;
+use super::super::ascii_table::PUNCT_VIRTUAL_MASK;
+use super::super::shaped::{ShapedFace, ShapedParagraphBuilder};
+use super::super::spans::{FlattenedSpans, SpanInput};
+use super::super::{BidiLevel, Feature as SpanFeature, FontMetrics, Variation};
+use super::cluster_map::{SelectedFace, emit_ascii_run};
 use super::{
-    AsciiTableState, EST_SHAPE_PLAN_BYTES, EST_SHAPER_DATA_BYTES, LIVE_ENGINE_SHAPER_BYTES, Shaper,
-    window,
+    ASCII_CACHE_CAP, AsciiTableState, EST_SHAPE_PLAN_BYTES, EST_SHAPER_DATA_BYTES,
+    LIVE_ENGINE_SHAPER_BYTES, METRICS_CACHE_CAP, Shaper, window,
 };
+
+const _: () = assert!(ASCII_CACHE_CAP <= u8::MAX as usize);
+const _: () = assert!(METRICS_CACHE_CAP <= u8::MAX as usize);
+
+pub(super) const ASCII_HOT_SLOTS: usize = 8;
+const ASCII_HOT_MAX_VARS: usize = 4;
+const ASCII_HOT_MAX_FEATURES: usize = 4;
 
 static EXACT_MASKS_EPOCH: AtomicUsize = AtomicUsize::new(0);
 
@@ -286,6 +299,196 @@ impl LookupKey<MetricsKey> for MetricsKeyRef<'_> {
     }
 }
 
+/// Stack-only lookup key for [`AsciiHotCache`], covering LTR `Latn` runs with no locale and
+/// `<= 4` combined variation settings and `<= 4` raw font features.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct AsciiHotKey {
+    pub(super) blob_id: u64,
+    pub(super) face_index: u32,
+    pub(super) size_bits: u32,
+    pub(super) disable_liga: bool,
+    raw_vars_len: u8,
+    raw_features_len: u8,
+    raw_vars: [([u8; 4], u32); ASCII_HOT_MAX_VARS],
+    raw_features: [([u8; 4], u32); ASCII_HOT_MAX_FEATURES],
+}
+
+impl PartialEq for AsciiHotKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.blob_id == other.blob_id
+            && self.face_index == other.face_index
+            && self.size_bits == other.size_bits
+            && self.disable_liga == other.disable_liga
+            && self.raw_vars_len == other.raw_vars_len
+            && self.raw_features_len == other.raw_features_len
+            && self.raw_vars[..usize::from(self.raw_vars_len)]
+                == other.raw_vars[..usize::from(other.raw_vars_len)]
+            && self.raw_features[..usize::from(self.raw_features_len)]
+                == other.raw_features[..usize::from(other.raw_features_len)]
+    }
+}
+
+impl Eq for AsciiHotKey {}
+
+impl AsciiHotKey {
+    #[inline]
+    pub(super) fn try_new(
+        blob_id: u64,
+        face_index: u32,
+        size_bits: u32,
+        disable_liga: bool,
+        synth: &[([u8; 4], f32)],
+        variations: &[Variation],
+        features: &[SpanFeature],
+    ) -> Option<Self> {
+        let vars_len = synth.len() + variations.len();
+        if vars_len > ASCII_HOT_MAX_VARS || features.len() > ASCII_HOT_MAX_FEATURES {
+            return None;
+        }
+        let mut raw_vars = [([0_u8; 4], 0_u32); ASCII_HOT_MAX_VARS];
+        let mut i = 0;
+        for &(tag, val) in synth {
+            raw_vars[i] = (tag, val.to_bits());
+            i += 1;
+        }
+        for v in variations {
+            raw_vars[i] = (v.tag, v.value.to_bits());
+            i += 1;
+        }
+        let mut raw_features = [([0_u8; 4], 0_u32); ASCII_HOT_MAX_FEATURES];
+        for (dst, f) in raw_features.iter_mut().zip(features.iter()) {
+            *dst = (f.tag, u32::from(f.value));
+        }
+        Some(Self {
+            blob_id,
+            face_index,
+            size_bits,
+            disable_liga,
+            raw_vars_len: vars_len as u8,
+            raw_features_len: features.len() as u8,
+            raw_vars,
+            raw_features,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct AsciiHotEntry {
+    key: AsciiHotKey,
+    ascii_slot: u8,
+    metrics_slot: u8,
+}
+
+/// Inline 8-slot MRU index mapping raw `(face, size, disable_liga, vars, features)` tuples to
+/// `(ascii_cache, metrics_cache)` slot indices so hot ASCII runs bypass feature building,
+/// variation normalization, language parsing, and linear [`SmallLru`] scans.
+///
+/// Cleared whenever either backing [`SmallLru`] overwrites, evicts, or clears any slot.
+#[derive(Default)]
+pub(super) struct AsciiHotCache {
+    entries: [AsciiHotEntry; ASCII_HOT_SLOTS],
+    len: u8,
+}
+
+impl AsciiHotCache {
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+
+    #[inline]
+    pub(super) fn get(&mut self, key: &AsciiHotKey) -> Option<(usize, usize)> {
+        let len = usize::from(self.len);
+        for i in 0..len {
+            let entry = self.entries[i];
+            if entry.key == *key {
+                if i > 0 {
+                    self.entries.copy_within(0..i, 1);
+                    self.entries[0] = entry;
+                }
+                return Some((usize::from(entry.ascii_slot), usize::from(entry.metrics_slot)));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, key: AsciiHotKey, ascii_slot: usize, metrics_slot: usize) {
+        debug_assert!(ascii_slot < ASCII_CACHE_CAP && metrics_slot < METRICS_CACHE_CAP);
+        let entry = AsciiHotEntry { key, ascii_slot: ascii_slot as u8, metrics_slot: metrics_slot as u8 };
+        let len = usize::from(self.len);
+        for i in 0..len {
+            if self.entries[i].key == key {
+                if i > 0 {
+                    self.entries.copy_within(0..i, 1);
+                }
+                self.entries[0] = entry;
+                return;
+            }
+        }
+        let keep = len.min(ASCII_HOT_SLOTS - 1);
+        if keep > 0 {
+            self.entries.copy_within(0..keep, 1);
+        }
+        self.entries[0] = entry;
+        self.len = (keep + 1) as u8;
+    }
+}
+
+/// Interns `selected` into `builder.faces`, cloning `FontBlob` only when the face instance is new.
+#[inline]
+pub(super) fn intern_selected_face(
+    builder: &mut ShapedParagraphBuilder,
+    selected: &SelectedFace,
+) -> u32 {
+    let blob_id = selected.face.blob().id();
+    let index = selected.face.index();
+    if let Some(pos) = builder.faces.iter().position(|f| {
+        f.blob.id() == blob_id && f.index == index && f.synthesis == selected.synthesis
+    }) {
+        return pos as u32;
+    }
+    let id = builder.faces.len() as u32;
+    builder.faces.push(ShapedFace {
+        blob: selected.face.blob().clone(),
+        index,
+        synthesis: selected.synthesis,
+        family: selected.family,
+    });
+    id
+}
+
+pub(super) fn resolve_metrics_in(
+    cache: &mut SmallLru<MetricsKey, (FontMetrics, f32)>,
+    ascii_hot: &mut AsciiHotCache,
+    blob: &FontBlob,
+    index: u32,
+    font_size: f32,
+    coords: &[F2Dot14],
+    grew: &mut bool,
+) -> (usize, FontMetrics, f32) {
+    let key = MetricsKeyRef { blob_id: blob.id(), index, size_bits: font_size.to_bits(), coords };
+    let (slot, val, inserted, evicted) = cache.get_or_insert_with_slot(key, || {
+        let Ok(fr) = FontRef::from_index(blob.data(), index) else {
+            return (FontMetrics::fallback(font_size), 1000.0);
+        };
+        let m = fr.scaled_metrics(Some(font_size), coords);
+        (super::super::font_metrics_from_scaled(&m, font_size), f32::from(m.units_per_em).max(1.0))
+    });
+    if evicted {
+        ascii_hot.clear();
+    }
+    *grew |= inserted;
+    (slot, val.0, val.1)
+}
+
 pub(super) struct SmallLru<K, V> {
     pub(super) entries: Vec<(K, V, u64)>,
     cap: usize,
@@ -327,13 +530,48 @@ impl<K, V> SmallLru<K, V> {
             .map_or(0, |(idx, _)| idx)
     }
 
-    /// Returns a mutable reference to an existing value without marking the table's retained-byte
-    /// total dirty; callers must not change `V`'s retained heap allocation size through this hook.
-    pub(super) fn get_mut<Q: LookupKey<K>>(&mut self, key: Q) -> Option<&mut V> {
+    /// Bumps `slot`'s LRU recency stamp in place without scanning or marking the table dirty.
+    #[inline]
+    pub(super) fn touch(&mut self, slot: usize) {
+        let t = self.next_tick();
+        self.entries[slot].2 = t;
+    }
+
+    /// Returns `(slot, &mut V)` for an existing entry without marking the table dirty.
+    pub(super) fn get_mut_with_slot<Q: LookupKey<K>>(&mut self, key: Q) -> Option<(usize, &mut V)> {
         let pos = self.entries.iter().position(|(k, _, _)| key.matches(k))?;
         let t = self.next_tick();
         self.entries[pos].2 = t;
-        Some(&mut self.entries[pos].1)
+        Some((pos, &mut self.entries[pos].1))
+    }
+
+    /// Returns a mutable reference to an existing value without marking the table's retained-byte
+    /// total dirty; callers must not change `V`'s retained heap allocation size through this hook.
+    pub(super) fn get_mut<Q: LookupKey<K>>(&mut self, key: Q) -> Option<&mut V> {
+        self.get_mut_with_slot(key).map(|(_, v)| v)
+    }
+
+    /// Returns `(slot, &mut V, inserted, evicted)`.
+    pub(super) fn get_or_insert_with_slot<Q: LookupKey<K>>(
+        &mut self,
+        key: Q,
+        f: impl FnOnce() -> V,
+    ) -> (usize, &mut V, bool, bool) {
+        if let Some(pos) = self.entries.iter().position(|(k, _, _)| key.matches(k)) {
+            let t = self.next_tick();
+            self.entries[pos].2 = t;
+            return (pos, &mut self.entries[pos].1, false, false);
+        }
+        let t = self.next_tick();
+        self.dirty = true;
+        if self.entries.len() >= self.cap {
+            let slot = self.evict_slot();
+            self.entries[slot] = (key.to_owned_key(), f(), t);
+            return (slot, &mut self.entries[slot].1, true, true);
+        }
+        let slot = self.entries.len();
+        self.entries.push((key.to_owned_key(), f(), t));
+        (slot, &mut self.entries[slot].1, true, false)
     }
 
     pub(super) fn get_or_insert_with<Q: LookupKey<K>>(
@@ -341,21 +579,8 @@ impl<K, V> SmallLru<K, V> {
         key: Q,
         f: impl FnOnce() -> V,
     ) -> (&mut V, bool) {
-        if let Some(pos) = self.entries.iter().position(|(k, _, _)| key.matches(k)) {
-            let t = self.next_tick();
-            self.entries[pos].2 = t;
-            return (&mut self.entries[pos].1, false);
-        }
-        let t = self.next_tick();
-        self.dirty = true;
-        if self.entries.len() >= self.cap {
-            let slot = self.evict_slot();
-            self.entries[slot] = (key.to_owned_key(), f(), t);
-            return (&mut self.entries[slot].1, true);
-        }
-        let slot = self.entries.len();
-        self.entries.push((key.to_owned_key(), f(), t));
-        (&mut self.entries[slot].1, true)
+        let (_, val, inserted, _) = self.get_or_insert_with_slot(key, f);
+        (val, inserted)
     }
 
     pub(super) fn try_get_or_insert_with<Q: LookupKey<K>, E>(
@@ -381,21 +606,24 @@ impl<K, V> SmallLru<K, V> {
         Ok((&mut self.entries[slot].1, true))
     }
 
-    pub(super) fn insert<Q: LookupKey<K>>(&mut self, key: Q, val: V) {
+    /// Inserts or replaces `key`, returning `true` when an existing slot was overwritten or
+    /// evicted (invalidating cached slot indices).
+    pub(super) fn insert<Q: LookupKey<K>>(&mut self, key: Q, val: V) -> bool {
         self.dirty = true;
         if let Some(pos) = self.entries.iter().position(|(k, _, _)| key.matches(k)) {
             let t = self.next_tick();
             self.entries[pos].1 = val;
             self.entries[pos].2 = t;
-            return;
+            return true;
         }
         let t = self.next_tick();
         if self.entries.len() >= self.cap {
             let slot = self.evict_slot();
             self.entries[slot] = (key.to_owned_key(), val, t);
-            return;
+            return true;
         }
         self.entries.push((key.to_owned_key(), val, t));
+        false
     }
 
     pub(super) fn clear(&mut self) {
@@ -423,6 +651,48 @@ impl<K, V> SmallLru<K, V> {
 }
 
 impl Shaper {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_shape_ascii_hot(
+        &mut self, hot_key: &AsciiHotKey, text: &str, analysis: &Analysis,
+        flattened: &FlattenedSpans<'_, '_>, style: &SpanInput<'_>, run_style_idx: u32,
+        byte_range: &Range<usize>, char_range: &Range<usize>, bidi_level: BidiLevel,
+        selected: &SelectedFace, used_mask: u128, whole_text: bool, require_ascii_table: bool,
+        builder: &mut ShapedParagraphBuilder,
+    ) -> bool {
+        let Some((ascii_slot, metrics_slot)) = self.ascii_hot.get(hot_key) else { return false };
+        let Some((ascii_key, AsciiTableState::Ready(table, punct_seed), _)) =
+            self.ascii_cache.entries.get(ascii_slot)
+        else { return false };
+        if (used_mask & PUNCT_VIRTUAL_MASK) != 0 && punct_seed.is_some() { return false; }
+        if !table.can_shape_or_punct_in_context(
+            text.as_bytes(), byte_range.clone(), used_mask, analysis.is_plain_ascii,
+            analysis.is_plain_ascii_or_ui_punct, whole_text || require_ascii_table,
+        ) { return false; }
+        let Some((metrics_key, &(metrics, upem), _)) = self.metrics_cache.entries.get(metrics_slot)
+        else { return false };
+        debug_assert!(
+            ascii_key.instance.blob_id == hot_key.blob_id && ascii_key.instance.index == hot_key.face_index
+                && ascii_key.dir == 0 && ascii_key.script == *b"Latn" && ascii_key.lang.is_none()
+                && metrics_key.blob_id == hot_key.blob_id && metrics_key.index == hot_key.face_index
+                && metrics_key.size_bits == hot_key.size_bits,
+            "AsciiHotCache slot drifted from SmallLru key",
+        );
+        if whole_text && analysis.is_plain_ascii && !require_ascii_table {
+            self.last_certified_ascii_table = table.id();
+        }
+        let face_id = intern_selected_face(builder, selected);
+        let metrics_index = builder.intern_metrics(metrics);
+        emit_ascii_run(
+            builder, text, byte_range.clone(), char_range.clone(), analysis.char_info(),
+            flattened.char_style_indices, style, run_style_idx, face_id, metrics_index, upem,
+            bidi_level, table, used_mask,
+        );
+        self.ascii_cache.touch(ascii_slot);
+        self.metrics_cache.touch(metrics_slot);
+        self.ascii_hits += 1;
+        true
+    }
+
     pub(super) fn lru_retained_bytes(&self) -> usize {
         let ascii_bytes: usize = self
             .ascii_cache

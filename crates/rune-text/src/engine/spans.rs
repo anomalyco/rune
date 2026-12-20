@@ -11,6 +11,7 @@ use crate::fonts::collection::FontCollection;
 use crate::fonts::locale::{Attributes, FontStyle, FontWeight, FontWidth, Language};
 
 use super::shaped::ShapedParagraphBuilder;
+use super::shaper::FirstFaceCache;
 use super::{
     AlignmentBaseline, BaselineShift, FamilyStack, Feature, FontMetrics, LineHeight, Variation,
     VerticalAlign,
@@ -324,15 +325,40 @@ pub fn finalize_span_metrics(
     builder: &mut ShapedParagraphBuilder,
     quantize: bool,
 ) {
+    finalize_span_metrics_cached(flattened, collection, builder, quantize, None);
+}
+
+/// Like [`finalize_span_metrics`], reusing `first_face` across styles when provided and using
+/// `reserve_exact` when the builder's output buffers start empty.
+pub(super) fn finalize_span_metrics_cached(
+    flattened: &FlattenedSpans<'_, '_>,
+    collection: &FontCollection,
+    builder: &mut ShapedParagraphBuilder,
+    quantize: bool,
+    mut first_face: Option<&mut FirstFaceCache>,
+) {
     let mut out_metrics = std::mem::take(&mut builder.span_metrics);
     let mut out_flags = std::mem::take(&mut builder.span_flags);
     let mut out_span_ids = std::mem::take(&mut builder.style_span_ids);
     out_metrics.clear();
     out_flags.clear();
     out_span_ids.clear();
-    out_metrics.reserve(flattened.styles.len());
-    out_flags.reserve(flattened.styles.len());
-    out_span_ids.reserve(flattened.styles.len());
+    let style_count = flattened.styles.len();
+    if out_metrics.capacity() == 0 {
+        out_metrics.reserve_exact(style_count);
+    } else {
+        out_metrics.reserve(style_count);
+    }
+    if out_flags.capacity() == 0 {
+        out_flags.reserve_exact(style_count);
+    } else {
+        out_flags.reserve(style_count);
+    }
+    if out_span_ids.capacity() == 0 {
+        out_span_ids.reserve_exact(style_count);
+    } else {
+        out_span_ids.reserve(style_count);
+    }
 
     let mut root_x_height = 0.0_f32;
     let mut root_ascent = 0.0_f32;
@@ -340,8 +366,15 @@ pub fn finalize_span_metrics(
     let mut root_font_size = 0.0_f32;
 
     for (idx, style) in flattened.styles.iter().enumerate() {
-        let font_metrics = first_available_font_metrics(idx as u32, style, flattened, collection, builder)
-            .unwrap_or_else(|| FontMetrics::fallback(style.font_size));
+        let font_metrics = first_available_font_metrics(
+            idx as u32,
+            style,
+            flattened,
+            collection,
+            builder,
+            first_face.as_deref_mut(),
+        )
+        .unwrap_or_else(|| FontMetrics::fallback(style.font_size));
         let line_height = style.line_height.resolve(style.font_size, &font_metrics, quantize);
         let (ascent, descent) = if quantize {
             (font_metrics.ascent.round(), font_metrics.descent.round())
@@ -418,8 +451,12 @@ fn first_available_font_metrics(
     flattened: &FlattenedSpans<'_, '_>,
     collection: &FontCollection,
     builder: &ShapedParagraphBuilder,
+    first_face: Option<&mut FirstFaceCache>,
 ) -> Option<FontMetrics> {
-    let matched = collection.first_matching_face(&style.families, style.attributes())?;
+    let matched = match first_face {
+        Some(cache) => cache.get_or_insert(collection, &style.families, style.attributes()),
+        None => collection.first_matching_face(&style.families, style.attributes()),
+    }?;
     let matched_blob_id = matched.face.blob().id();
     let matched_index = matched.face.index();
     let target_size_bits = style.font_size.to_bits();
