@@ -36,6 +36,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MANIFEST_PATH="$ROOT/Cargo.toml"
+MANIFEST_PATH_SET=0
 PKG=""
 CRATE_DIR=""
 BIN_NAME=""
@@ -159,6 +160,105 @@ PY
   return 1
 }
 
+read_cargo_package_field() {
+  local manifest="$1"
+  local field="$2"
+  [ -n "$manifest" ] && [ -f "$manifest" ] || return 1
+  case "$manifest" in
+    -*) manifest="./$manifest" ;;
+  esac
+  awk -v key="$field" '
+    {
+      sub(/\r$/, "")
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      if (line ~ /^#/ || line == "") next
+      if (line ~ /^\[/) {
+        in_pkg = (line ~ /^\[[[:space:]]*package[[:space:]]*\]([[:space:]]*(#.*)?)?$/)
+        next
+      }
+      if (!in_pkg) next
+      if (line ~ ("^" key "[[:space:]]*=")) {
+        sub("^" key "[[:space:]]*=[[:space:]]*", "", line)
+        if (substr(line, 1, 1) == "\"") {
+          line = substr(line, 2)
+          idx = index(line, "\"")
+          if (idx > 1) {
+            print substr(line, 1, idx - 1)
+            exit
+          }
+        } else if (substr(line, 1, 1) == "\047") {
+          line = substr(line, 2)
+          idx = index(line, "\047")
+          if (idx > 1) {
+            print substr(line, 1, idx - 1)
+            exit
+          }
+        }
+      }
+    }
+  ' "$manifest"
+}
+
+resolve_cargo_package_version() {
+  local manifest="$1"
+  local pkg="$2"
+  local crate_dir="${3:-}"
+  [ -n "$manifest" ] && [ -f "$manifest" ] && [ -n "$pkg" ] || return 1
+
+  local version=""
+  if [ -n "${CARGO_BIN:-}" ] && { command -v "$CARGO_BIN" >/dev/null 2>&1 || [ -x "$CARGO_BIN" ]; } && command -v python3 >/dev/null 2>&1; then
+    local meta_json=""
+    if meta_json="$("$CARGO_BIN" metadata --format-version 1 --no-deps --manifest-path="$manifest" 2>/dev/null)"; then
+      version="$(printf '%s' "$meta_json" | python3 -c '
+import json
+from pathlib import Path
+import sys
+
+pkg, crate_dir = sys.argv[1], sys.argv[2]
+data = json.load(sys.stdin)
+packages = data.get("packages") or []
+ws_members = set(data.get("workspace_members") or [])
+matches = [p for p in packages if isinstance(p, dict) and p.get("name") == pkg]
+if ws_members:
+    ws_matches = [p for p in matches if p.get("id") in ws_members]
+    if ws_matches:
+        matches = ws_matches
+if len(matches) > 1 and crate_dir:
+    target_dir = Path(crate_dir).resolve()
+    dir_matches = [
+        p for p in matches
+        if isinstance(p.get("manifest_path"), str)
+        and Path(p["manifest_path"]).parent.resolve() == target_dir
+    ]
+    if dir_matches:
+        matches = dir_matches
+if matches:
+    ver = matches[0].get("version")
+    if isinstance(ver, str) and ver:
+        sys.stdout.write(ver)
+' "$pkg" "$crate_dir" 2>/dev/null)" || version=""
+      version="${version%$'\r'}"
+      if [ -n "$version" ]; then
+        printf '%s' "$version"
+        return 0
+      fi
+      return 1
+    fi
+  fi
+
+  local manifest_pkg=""
+  manifest_pkg="$(read_cargo_package_field "$manifest" name || true)"
+  if [ "$manifest_pkg" = "$pkg" ]; then
+    version="$(read_cargo_package_field "$manifest" version || true)"
+    if [ -n "$version" ]; then
+      printf '%s' "$version"
+      return 0
+    fi
+  fi
+  return 1
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -p|--package)
@@ -175,6 +275,7 @@ while [ "$#" -gt 0 ]; do
       shift
       [ "$#" -gt 0 ] || die "--manifest-path requires a value"
       MANIFEST_PATH="$1"
+      MANIFEST_PATH_SET=1
       ;;
     --name)
       shift
@@ -308,14 +409,16 @@ done
 
 if [ -z "$PKG" ]; then
   if [ -n "$CRATE_DIR" ]; then
-    PKG="$(awk -F'"' '/^name[[:space:]]*=/{print $2; exit}' "$CRATE_DIR/Cargo.toml")"
+    PKG="$(read_cargo_package_field "$CRATE_DIR/Cargo.toml" name || true)"
   else
     PKG="ios-hello"
-    CRATE_DIR="$ROOT/examples/ios-hello"
+    if [ "$MANIFEST_PATH_SET" -eq 0 ]; then
+      CRATE_DIR="$ROOT/examples/ios-hello"
+    fi
   fi
 fi
 
-if [ -z "$CRATE_DIR" ] && [ "$PKG" = "ios-hello" ] && [ -d "$ROOT/examples/ios-hello" ]; then
+if [ -z "$CRATE_DIR" ] && [ "$MANIFEST_PATH_SET" -eq 0 ] && [ "$PKG" = "ios-hello" ] && [ -d "$ROOT/examples/ios-hello" ]; then
   CRATE_DIR="$ROOT/examples/ios-hello"
 fi
 
@@ -326,13 +429,6 @@ fi
 if [ -z "$BUNDLE_ID" ]; then
   SANITIZED_PKG="$(printf '%s' "$PKG" | tr '[:upper:]_' '[:lower:]-' | tr -cd 'a-z0-9.-')"
   BUNDLE_ID="dev.rune.${SANITIZED_PKG:-app}"
-fi
-
-if [ -z "$APP_VERSION" ]; then
-  if [ -n "$CRATE_DIR" ] && [ -f "$CRATE_DIR/Cargo.toml" ]; then
-    APP_VERSION="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' "$CRATE_DIR/Cargo.toml")"
-  fi
-  [ -n "$APP_VERSION" ] || APP_VERSION="0.1.0"
 fi
 
 IS_SIM=0
@@ -364,6 +460,15 @@ fi
 
 CARGO_BIN="${CARGO:-cargo}"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+
+if [ -z "$APP_VERSION" ] && [ -z "$CUSTOM_INFO_PLIST" ]; then
+  VERSION_MANIFEST="$MANIFEST_PATH"
+  if [ "$MANIFEST_PATH_SET" -eq 0 ] && [ -n "$CRATE_DIR" ] && [ -f "$CRATE_DIR/Cargo.toml" ]; then
+    VERSION_MANIFEST="$CRATE_DIR/Cargo.toml"
+  fi
+  APP_VERSION="$(resolve_cargo_package_version "$VERSION_MANIFEST" "$PKG" "$CRATE_DIR" || true)"
+  [ -n "$APP_VERSION" ] || APP_VERSION="0.1.0"
+fi
 
 if [ -n "$PREBUILT_BIN" ]; then
   [ -f "$PREBUILT_BIN" ] || die "prebuilt binary not found: $PREBUILT_BIN"
