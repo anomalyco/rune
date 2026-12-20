@@ -538,7 +538,7 @@ fn render_vertical_bars(
     let line_h = hairline(px, h);
     let p995_color = opaque_over(theme.p995, theme.surface_1);
     let slots = grid.visible.min(PLOT_CAPACITY);
-    let emit_bars = |mut shape: Shape, mut scratch: Option<&mut P995Scratch>| -> Shape {
+    let mut emit_bars = |mut shape: Shape, mut scratch: Option<&mut P995Scratch>| -> Shape {
         let mut run_start = 0usize;
         if let Some(sc) = scratch.as_deref_mut() {
             sc.pts.clear();

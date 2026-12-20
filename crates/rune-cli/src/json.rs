@@ -193,15 +193,18 @@ impl<'a> IoJsonSink<'a> {
         if self.error.is_some() {
             return;
         }
+        if bytes.len() >= self.buf.len() {
+            self.flush_buf();
+            if self.error.is_none()
+                && let Err(err) = self.writer.write_all(bytes)
+            {
+                self.error = Some(err);
+            }
+            return;
+        }
         if bytes.len() > self.buf.len() - self.len {
             self.flush_buf();
             if self.error.is_some() {
-                return;
-            }
-            if bytes.len() >= self.buf.len() {
-                if let Err(err) = self.writer.write_all(bytes) {
-                    self.error = Some(err);
-                }
                 return;
             }
         }
