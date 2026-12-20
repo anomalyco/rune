@@ -33,6 +33,8 @@
 //! drop(AnsiLogView::new(&log).build(&k));
 //! ```
 
+#[cfg(test)]
+mod copy_tests;
 mod filter;
 mod palette;
 mod parser;

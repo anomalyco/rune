@@ -235,7 +235,7 @@ impl RuntimeCore {
                         &anc, list_node, r, t, &mut first_in_row,
                         ctx.g_path, ctx.base_path,
                         &ctx.first_ord, ctx.first_byte, &ctx.last_ord, ctx.last_byte,
-                        &mut ctx.out, &mut ctx.texts,
+                        &mut ctx.out, Some(&mut ctx.texts),
                     ) {
                         ctx.byte_capped = true;
                         break;
