@@ -58,7 +58,7 @@ use crate::window::{
     WindowButtons, WindowId, WindowLevel,
 };
 
-use super::cursor::{set_window_cursor, set_window_cursor_visible};
+use super::cursor::{reapply_window_cursor, set_window_cursor, set_window_cursor_visible};
 use super::dark_mode::try_theme;
 use super::dpi::{dpi_to_scale_factor, enable_non_client_dpi_scaling, hwnd_dpi};
 use super::event_loop::{DESTROY_MSG_ID, EventLoopThreadExecutor, Win32ActiveLoop};
@@ -523,12 +523,16 @@ impl WindowBackend for Win32Window {
         });
     }
     fn set_theme(&self, theme: Option<Theme>) {
-        let (window, state) = (self.window, Arc::clone(&self.window_state));
+        let (window, state, destroyed) =
+            (self.window, Arc::clone(&self.window_state), Arc::clone(&self.destroyed));
         self.thread_executor.execute_in_thread(move || {
             // Store `preferred_theme` BEFORE `try_theme`, outside `window_state_lock()`.
             state.lock().unwrap_or_else(|e| e.into_inner()).preferred_theme = theme;
             let current = try_theme(window.raw(), theme);
             state.lock().unwrap_or_else(|e| e.into_inner()).current_theme = current;
+            if !destroyed.load(Ordering::Acquire) {
+                reapply_window_cursor(window.raw(), &state);
+            }
         });
     }
     fn theme(&self) -> Option<Theme> { Some(self.window_state_lock().current_theme) }

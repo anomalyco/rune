@@ -2,16 +2,20 @@
 
 use std::ffi::c_void;
 use std::io;
+use std::mem;
 use std::ptr;
 use std::sync::Arc;
 
 use rune_win32::Win32::Foundation::HWND;
 use rune_win32::Win32::Graphics::Gdi::{
-    CreateBitmap, CreateCompatibleBitmap, DeleteObject, GetDC, ReleaseDC, SetBitmapBits,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleBitmap,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW, HBITMAP, HDC,
+    ReleaseDC, SetBitmapBits,
 };
 use rune_win32::Win32::UI::WindowsAndMessaging::{
-    CreateIcon, CreateIconIndirect, DestroyCursor, DestroyIcon, HCURSOR, HICON, ICON_BIG,
-    ICON_SMALL, ICONINFO, IMAGE_ICON, LR_DEFAULTSIZE, LoadImageW, SendMessageW, WM_SETICON,
+    CreateIcon, CreateIconIndirect, DestroyCursor, DestroyIcon, GetIconInfo, HCURSOR, HICON,
+    ICON_BIG, ICON_SMALL, ICONINFO, IMAGE_ICON, LR_DEFAULTSIZE, LoadImageW, SendMessageW,
+    WM_SETICON,
 };
 use rune_win32::core::PCWSTR;
 
@@ -231,4 +235,345 @@ pub(crate) fn build_icon_and_mask(rgba: &[u8], width: u32, height: u32) -> Vec<u
         }
     }
     mask
+}
+
+/// Owned GDI bitmap handle released via `DeleteObject` on drop.
+struct OwnedBitmap(HBITMAP);
+
+impl Drop for OwnedBitmap {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is an owned GDI bitmap handle not used after this guard drops.
+            crate::win32::ignore(unsafe { DeleteObject(self.0) });
+        }
+    }
+}
+
+/// Borrowed screen device context released via `ReleaseDC(null, dc)` on drop.
+struct ScreenDc(HDC);
+
+impl Drop for ScreenDc {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was returned by `GetDC(null)` and is released once on drop.
+            crate::win32::ignore(unsafe { ReleaseDC(ptr::null_mut(), self.0) });
+        }
+    }
+}
+
+/// Creates a 32-bpp top-down BGRA `HCURSOR` with a matching 1-bpp AND mask (`AND = 0` where
+/// `alpha > 0`, `AND = 1` where `alpha == 0`) via `CreateDIBSection` and `CreateIconIndirect`.
+pub(super) fn create_bgra_hcursor(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    hot_x: u32,
+    hot_y: u32,
+) -> io::Result<Arc<RaiiCursor>> {
+    if width == 0 || height == 0 || width > 1024 || height > 1024 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid BGRA cursor dimensions"));
+    }
+    let expected = (width as usize) * (height as usize) * 4;
+    if bgra.len() != expected {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "BGRA cursor buffer size mismatch"));
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut c_void = ptr::null_mut();
+    // SAFETY: `bmi` is a valid 32-bpp top-down `BI_RGB` descriptor and `&mut bits` receives the
+    // DIB backing pointer; `OwnedBitmap` frees any non-null handle on exit.
+    let hbm_color = OwnedBitmap(unsafe {
+        CreateDIBSection(ptr::null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0)
+    });
+    if hbm_color.0.is_null() || bits.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `CreateDIBSection` allocated `expected` bytes and `bgra.len() == expected`.
+    unsafe { ptr::copy_nonoverlapping(bgra.as_ptr(), bits.cast::<u8>(), expected) };
+
+    let and_mask = build_icon_and_mask(bgra, width, height);
+    // SAFETY: `and_mask` is 1-bpp WORD-aligned and covers `width * height` pixels.
+    let hbm_mask = OwnedBitmap(unsafe {
+        CreateBitmap(width as i32, height as i32, 1, 1, and_mask.as_ptr().cast::<c_void>())
+    });
+    if hbm_mask.0.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let icon_info = ICONINFO {
+        fIcon: 0,
+        xHotspot: hot_x.min(width - 1),
+        yHotspot: hot_y.min(height - 1),
+        hbmMask: hbm_mask.0,
+        hbmColor: hbm_color.0,
+    };
+    // SAFETY: `hbmMask` and `hbmColor` stay alive for the duration of `CreateIconIndirect`, which
+    // copies both bitmaps before `OwnedBitmap` deletes them.
+    let created = unsafe { CreateIconIndirect(&icon_info) };
+    if created.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Arc::new(RaiiCursor { handle: created }))
+}
+
+/// Companion XOR or color plane read from a Win32 cursor for pure-XOR detection.
+#[derive(Clone, Copy)]
+pub(super) enum XorPlane<'a> {
+    Mono { data: &'a [u8], stride: usize },
+    Bgra32 { data: &'a [u8] },
+}
+
+/// Detects whether a Win32 cursor is strictly pure-XOR (`AND == 1` everywhere, zero alpha in any
+/// color plane, and at least one non-zero XOR pixel) and synthesizes a premultiplied 32-bpp BGRA
+/// replacement with a 1-pixel 8-connected contrasting halo for the active `dark` theme.
+///
+/// Returns `None` for any cursor containing an opaque pixel (`AND == 0`) or non-zero alpha so
+/// custom, black, inverted, and accessibility cursor schemes stay untouched.
+pub(super) fn synthesize_outlined_from_pure_xor(
+    width: u32,
+    height: u32,
+    and_mask: &[u8],
+    and_stride: usize,
+    xor_or_color: XorPlane<'_>,
+    dark: bool,
+) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || width > 512 || height > 512 {
+        return None;
+    }
+    let (w, h) = (width as usize, height as usize);
+    let min_stride = w.div_ceil(32) * 4;
+    if and_stride < min_stride || and_mask.len() < and_stride.checked_mul(h)? {
+        return None;
+    }
+    match xor_or_color {
+        XorPlane::Mono { data, stride } => {
+            if stride < min_stride || data.len() < stride.checked_mul(h)? {
+                return None;
+            }
+        }
+        XorPlane::Bgra32 { data } => {
+            if data.len() != w * h * 4 {
+                return None;
+            }
+        }
+    }
+
+    let mut core = vec![false; w * h];
+    let mut has_core = false;
+    for y in 0..h {
+        let and_row = y * and_stride;
+        for x in 0..w {
+            let and_bit = (and_mask[and_row + (x >> 3)] >> (7 - (x & 7))) & 1;
+            if and_bit == 0 {
+                return None;
+            }
+            let is_xor = match xor_or_color {
+                XorPlane::Mono { data, stride } => {
+                    ((data[y * stride + (x >> 3)] >> (7 - (x & 7))) & 1) != 0
+                }
+                XorPlane::Bgra32 { data } => {
+                    let off = (y * w + x) * 4;
+                    if data[off + 3] != 0 {
+                        return None;
+                    }
+                    (data[off] | data[off + 1] | data[off + 2]) != 0
+                }
+            };
+            if is_xor {
+                core[y * w + x] = true;
+                has_core = true;
+            }
+        }
+    }
+    if !has_core {
+        return None;
+    }
+
+    let (core_px, halo_px) = if dark {
+        ([255u8, 255, 255, 255], [0u8, 0, 0, 216])
+    } else {
+        ([0u8, 0, 0, 255], [216u8, 216, 216, 216])
+    };
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(h - 1);
+        for x in 0..w {
+            let idx = y * w + x;
+            let off = idx * 4;
+            if core[idx] {
+                out[off..off + 4].copy_from_slice(&core_px);
+                continue;
+            }
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            let mut has_neighbor = false;
+            'nbr: for ny in y0..=y1 {
+                for nx in x0..=x1 {
+                    if core[ny * w + nx] {
+                        has_neighbor = true;
+                        break 'nbr;
+                    }
+                }
+            }
+            if has_neighbor {
+                out[off..off + 4].copy_from_slice(&halo_px);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Inspects a borrowed shared stock `HCURSOR` (never destroying it) and, if it is a pure-XOR
+/// cursor, returns an owned 32-bpp BGRA replacement that avoids Windows 11 WDDM MPO hardware
+/// cursor inversion artifacts.
+pub(super) fn materialize_non_xor_stock_cursor(
+    hcursor: HCURSOR,
+    dark: bool,
+) -> Option<Arc<RaiiCursor>> {
+    if hcursor.is_null() {
+        return None;
+    }
+    let mut info = ICONINFO::default();
+    // SAFETY: `hcursor` is a live borrowed cursor handle and `&mut info` is writable.
+    if unsafe { GetIconInfo(hcursor, &mut info) } == 0 {
+        return None;
+    }
+    let hbm_mask = OwnedBitmap(info.hbmMask);
+    let hbm_color = OwnedBitmap(info.hbmColor);
+    if hbm_mask.0.is_null() {
+        return None;
+    }
+
+    let mut mask_bm = BITMAP::default();
+    // SAFETY: `hbm_mask.0` is a live `HBITMAP` and `&raw mut mask_bm` holds `size_of::<BITMAP>()`
+    // writable bytes.
+    let got = unsafe {
+        GetObjectW(
+            hbm_mask.0,
+            mem::size_of::<BITMAP>() as i32,
+            (&raw mut mask_bm).cast::<c_void>(),
+        )
+    };
+    if got == 0 || mask_bm.bmWidth <= 0 || mask_bm.bmHeight <= 0 {
+        return None;
+    }
+    let w = mask_bm.bmWidth as usize;
+    let mask_h = mask_bm.bmHeight as usize;
+    let h = if hbm_color.0.is_null() {
+        if mask_h % 2 != 0 {
+            return None;
+        }
+        mask_h / 2
+    } else {
+        mask_h
+    };
+    if h == 0 || w > 512 || h > 512 {
+        return None;
+    }
+
+    // SAFETY: `GetDC(null)` returns a screen DC released by `ScreenDc` on drop.
+    let hdc = ScreenDc(unsafe { GetDC(ptr::null_mut()) });
+    if hdc.0.is_null() {
+        return None;
+    }
+
+    // `GetDIBits` writes two `RGBQUAD` palette entries for 1-bpp monochrome queries, exceeding
+    // `BITMAPINFO`'s single-entry `bmiColors` array by 4 bytes without this trailing pair.
+    #[repr(C)]
+    struct BitmapInfo1Bpp {
+        header: BITMAPINFOHEADER,
+        _colors: [u32; 2],
+    }
+    let mut mask_bmi = BitmapInfo1Bpp {
+        header: BITMAPINFOHEADER {
+            biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(mask_h as i32),
+            biPlanes: 1,
+            biBitCount: 1,
+            biCompression: BI_RGB,
+            ..Default::default()
+        },
+        _colors: [0; 2],
+    };
+    let and_stride = w.div_ceil(32) * 4;
+    let mut mask_bytes = vec![0u8; and_stride * mask_h];
+    // SAFETY: `hdc.0` and `hbm_mask.0` are live; `mask_bytes` holds `mask_h` DWORD-aligned 1-bpp
+    // rows and `BitmapInfo1Bpp` provides the 2-entry color table `GetDIBits` populates.
+    let mask_rows = unsafe {
+        GetDIBits(
+            hdc.0,
+            hbm_mask.0,
+            0,
+            mask_h as u32,
+            mask_bytes.as_mut_ptr().cast::<c_void>(),
+            (&raw mut mask_bmi).cast::<BITMAPINFO>(),
+            DIB_RGB_COLORS,
+        )
+    };
+    if mask_rows == 0 {
+        return None;
+    }
+
+    let bgra = if hbm_color.0.is_null() {
+        let (and_mask, xor_mask) = mask_bytes.split_at(and_stride * h);
+        synthesize_outlined_from_pure_xor(
+            w as u32,
+            h as u32,
+            and_mask,
+            and_stride,
+            XorPlane::Mono { data: xor_mask, stride: and_stride },
+            dark,
+        )?
+    } else {
+        let mut color_bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut color_bytes = vec![0u8; w * h * 4];
+        // SAFETY: `hdc.0` and `hbm_color.0` are live; `color_bytes` holds `w * h * 4` bytes for
+        // the 32-bpp top-down `BI_RGB` query in `color_bmi`.
+        let color_rows = unsafe {
+            GetDIBits(
+                hdc.0,
+                hbm_color.0,
+                0,
+                h as u32,
+                color_bytes.as_mut_ptr().cast::<c_void>(),
+                &mut color_bmi,
+                DIB_RGB_COLORS,
+            )
+        };
+        if color_rows == 0 {
+            return None;
+        }
+        synthesize_outlined_from_pure_xor(
+            w as u32,
+            h as u32,
+            &mask_bytes,
+            and_stride,
+            XorPlane::Bgra32 { data: &color_bytes },
+            dark,
+        )?
+    };
+    drop(hdc);
+    create_bgra_hcursor(&bgra, w as u32, h as u32, info.xHotspot, info.yHotspot).ok()
 }

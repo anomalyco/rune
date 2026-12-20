@@ -257,6 +257,12 @@ pub(crate) unsafe fn handle_system_settings_change(
     } else {
         run_theme_check();
     }
+    if msg == WM_SETTINGCHANGE {
+        let _held = super::cursor::clear_stock_cursor_cache();
+        if !userdata.destroyed.load(std::sync::atomic::Ordering::Acquire) {
+            super::cursor::reapply_window_cursor(window, &userdata.window_state);
+        }
+    }
 }
 
 pub(crate) fn register_live_window(hwnd: HWND, ptr: NonNull<WindowData>) {
