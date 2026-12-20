@@ -115,3 +115,112 @@ fn load_fallbacks_early_needs_no_font_keeps_fe0f_and_math_routes() {
     tag_state.load_fallbacks(("Inter", "Inter"), "\u{E0067}", style, &[], &empty_mono, &[], &[], None);
     assert!(tag_state.fallbacks.asked.contains(&'\u{FE0F}'));
 }
+
+fn font_with_single_char_cmap(base: &[u8], ch: char) -> Vec<u8> {
+    let num = u16::from_be_bytes([base[4], base[5]]) as usize;
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num);
+    for rec in base[12..12 + num * 16].chunks_exact(16) {
+        let tag = [rec[0], rec[1], rec[2], rec[3]];
+        if tag == *b"cmap" {
+            continue;
+        }
+        let off = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]) as usize;
+        let len = u32::from_be_bytes([rec[12], rec[13], rec[14], rec[15]]) as usize;
+        tables.push((tag, base[off..off + len].to_vec()));
+    }
+    let cp = ch as u32;
+    let mut cmap = Vec::with_capacity(40);
+    cmap.extend_from_slice(&0u16.to_be_bytes());
+    cmap.extend_from_slice(&1u16.to_be_bytes());
+    cmap.extend_from_slice(&3u16.to_be_bytes());
+    cmap.extend_from_slice(&10u16.to_be_bytes());
+    cmap.extend_from_slice(&12u32.to_be_bytes());
+    cmap.extend_from_slice(&12u16.to_be_bytes());
+    cmap.extend_from_slice(&0u16.to_be_bytes());
+    cmap.extend_from_slice(&28u32.to_be_bytes());
+    cmap.extend_from_slice(&0u32.to_be_bytes());
+    cmap.extend_from_slice(&1u32.to_be_bytes());
+    cmap.extend_from_slice(&cp.to_be_bytes());
+    cmap.extend_from_slice(&cp.to_be_bytes());
+    cmap.extend_from_slice(&1u32.to_be_bytes());
+    tables.push((*b"cmap", cmap));
+    tables.sort_by_key(|(tag, _)| *tag);
+
+    let count = tables.len() as u16;
+    let mut entry_sel = 0u16;
+    while (1u16 << (entry_sel + 1)) <= count {
+        entry_sel += 1;
+    }
+    let search_range = (1u16 << entry_sel) * 16;
+    let range_shift = count * 16 - search_range;
+    let mut out = Vec::new();
+    out.extend_from_slice(&base[0..4]);
+    out.extend_from_slice(&count.to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_sel.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+    let mut offset = 12 + tables.len() * 16;
+    for (tag, data) in &tables {
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&(offset as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        offset += (data.len() + 3) & !3;
+    }
+    for (_, data) in tables {
+        out.extend_from_slice(&data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+    out
+}
+
+#[test]
+fn active_covers_nnbsp_cached_invalidates_ids_on_equal_family_count_swap() {
+    use crate::fonts::collection::FontInfoOverride;
+
+    const INTER: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
+    let no_nnbsp = FontBlob::from_vec(font_with_single_char_cmap(INTER, 'A'));
+    let has_nnbsp = FontBlob::from_static(INTER);
+    let named = |s: &str| Some(FontInfoOverride { family_name: Some(s.into()), ..Default::default() });
+    let make_col = |a_first: bool| {
+        let mut col = FontCollection::new();
+        let (a_id, b_id) = if a_first {
+            (
+                col.register_fonts(no_nnbsp.clone(), named("A"))[0].0,
+                col.register_fonts(has_nnbsp.clone(), named("B"))[0].0,
+            )
+        } else {
+            let b = col.register_fonts(has_nnbsp.clone(), named("B"))[0].0;
+            let a = col.register_fonts(no_nnbsp.clone(), named("A"))[0].0;
+            (a, b)
+        };
+        (col, a_id, b_id)
+    };
+
+    // 1. Pre-populate `sans_ids` before the first NNBSP lookup, then swap to equal-count `[B, A]`.
+    let (col_ab, a_ab, b_ab) = make_col(true);
+    let (col_ba, a_ba, b_ba) = make_col(false);
+    assert_eq!(a_ab, b_ba);
+    assert_eq!(b_ab, a_ba);
+    assert_eq!(col_ab.family_count(), col_ba.family_count());
+
+    let mut state = FontState::empty();
+    state.fonts = col_ab;
+    assert_eq!(&*state.active_family_ids(("A", "A"), Family::Sans, false), &[a_ab][..]);
+    state.fonts = col_ba;
+    assert!(!state.active_covers_nnbsp_cached(("A", "A"), Family::Sans, 400.0, false, false));
+    assert_eq!(&*state.active_family_ids(("A", "A"), Family::Sans, false), &[a_ba][..]);
+
+    // 2. Also swap after both `sans_ids` and `nnbsp_cov` are populated for `"B"`.
+    let (col_ab2, _, b_ab2) = make_col(true);
+    let (col_ba2, _, b_ba2) = make_col(false);
+    let mut state2 = FontState::empty();
+    state2.fonts = col_ab2;
+    assert!(state2.active_covers_nnbsp_cached(("B", "B"), Family::Sans, 400.0, false, false));
+    assert_eq!(&*state2.active_family_ids(("B", "B"), Family::Sans, false), &[b_ab2][..]);
+    state2.fonts = col_ba2;
+    assert!(state2.active_covers_nnbsp_cached(("B", "B"), Family::Sans, 400.0, false, false));
+    assert_eq!(&*state2.active_family_ids(("B", "B"), Family::Sans, false), &[b_ba2][..]);
+}

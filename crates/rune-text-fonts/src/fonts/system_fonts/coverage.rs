@@ -265,7 +265,9 @@ impl FontState {
         let font_style = if italic { FontStyle::Italic } else { FontStyle::Normal };
         let attrs = Attributes::new(FontWidth::NORMAL, font_style, FontWeight::new(weight));
         let covered = FamilyCoverage::from_ids(ids, attrs).covers(&self.fonts, '\u{202F}');
-        self.active_ids.set_nnbsp_covered(self.fonts.cache_identity(), key, covered);
+        if self.fonts.cache_identity() == identity {
+            self.active_ids.set_nnbsp_covered(identity, key, covered);
+        }
         covered
     }
 

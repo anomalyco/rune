@@ -62,6 +62,7 @@ pub struct ActiveFamilyIdCache {
     invalidation_epoch: u64,
     shared_epoch: u64,
     font_files_len: usize,
+    collection_identity: (u64, u64),
     collection_families: usize,
     full_faces_count: usize,
     emoji_key: Option<&'static str>,
@@ -96,6 +97,7 @@ impl Default for ActiveFamilyIdCache {
             invalidation_epoch: 0,
             shared_epoch: 0,
             font_files_len: 0,
+            collection_identity: (0, 0),
             collection_families: 0,
             full_faces_count: 0,
             emoji_key: None,
@@ -170,6 +172,7 @@ impl ActiveFamilyIdCache {
         self.invalidation_epoch = 0;
         self.shared_epoch = 0;
         self.font_files_len = 0;
+        self.collection_identity = (0, 0);
         self.collection_families = 0;
         self.full_faces_count = 0;
         self.emoji_key = None;
@@ -203,6 +206,7 @@ impl ActiveFamilyIdCache {
         invalidation_epoch: u64,
         shared_epoch: u64,
         font_files_len: usize,
+        collection_identity: (u64, u64),
         collection_families: usize,
         full_faces_count: usize,
         emoji: Option<&'static str>,
@@ -213,6 +217,7 @@ impl ActiveFamilyIdCache {
             && self.invalidation_epoch == invalidation_epoch
             && self.shared_epoch == shared_epoch
             && self.font_files_len == font_files_len
+            && self.collection_identity == collection_identity
             && self.collection_families == collection_families
             && self.full_faces_count == full_faces_count
             && self.emoji_key == emoji
@@ -243,6 +248,7 @@ impl ActiveFamilyIdCache {
         self.invalidation_epoch = invalidation_epoch;
         self.shared_epoch = shared_epoch;
         self.font_files_len = font_files_len;
+        self.collection_identity = collection_identity;
         self.collection_families = collection_families;
         self.full_faces_count = full_faces_count;
         self.emoji_key = emoji;
