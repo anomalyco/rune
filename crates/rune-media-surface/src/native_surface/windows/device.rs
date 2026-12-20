@@ -88,12 +88,15 @@ impl PendingAdapterNotify {
 }
 
 /// Encapsulates the packed adapter LUID (`0` means unset) with its lazily initialized notification
-/// state. Reads via [`Self::get`] stay lock-free (`Acquire`), while [`Self::commit`],
-/// [`Self::subscribe`], and [`Self::wait`] serialize through `NotifyState::inner` so subscribers
-/// and waiters never miss a publication, receive duplicates for a single transition, or observe
-/// a new LUID before its paired device replacement and generation increment complete.
+/// state. Reads via [`Self::get`] load `luid` (`Acquire`, written before `after_store` so
+/// `device_generation()`-first readers detect concurrent replacements), while [`Self::wait`]'s
+/// lock-free fast path loads `committed` (`Acquire`, written after `after_store`) so waiters never
+/// return a new LUID before its paired device replacement and generation increment complete.
+/// [`Self::commit`], [`Self::subscribe`], and [`Self::wait`]'s slow path serialize through
+/// `NotifyState::inner`.
 struct AdapterLuidSlot {
     luid: AtomicU64,
+    committed: AtomicU64,
     notify: OnceLock<NotifyState>,
 }
 
@@ -101,6 +104,7 @@ impl AdapterLuidSlot {
     const fn new() -> Self {
         Self {
             luid: AtomicU64::new(0),
+            committed: AtomicU64::new(0),
             notify: OnceLock::new(),
         }
     }
@@ -113,10 +117,11 @@ impl AdapterLuidSlot {
         unpack_luid(self.luid.load(Ordering::Acquire))
     }
 
-    /// Runs `on_lock`, publishes a distinct non-zero LUID (`Release`), runs `after_store`, wakes
-    /// blocked waiters, and clones listeners under `NotifyState::inner`. Returns the retired value
-    /// from `on_lock` and any listener snapshot after dropping the lock so neither is dropped or
-    /// invoked while `NotifyState::inner` is held.
+    /// Runs `on_lock`, publishes a distinct non-zero LUID (`Release`), runs `after_store`, stores
+    /// `committed` (`Release`), wakes blocked waiters, and clones listeners under
+    /// `NotifyState::inner`. Returns the retired value from `on_lock` and any listener snapshot
+    /// after dropping the lock so neither is dropped or invoked while `NotifyState::inner` is
+    /// held.
     fn commit<T>(
         &self,
         high: i32,
@@ -135,6 +140,7 @@ impl AdapterLuidSlot {
         }
         after_store();
         let pending = if changed {
+            self.committed.store(packed, Ordering::Release);
             // Wake `wait_adapter_luid` waiters right away; `Condvar::notify_all` takes no caller
             // locks. Callbacks stay deferred until the caller drops `GPU_INIT` and calls dispatch.
             state.cv.notify_all();
@@ -161,7 +167,7 @@ impl AdapterLuidSlot {
     }
 
     fn wait(&self, timeout: Duration) -> Option<(i32, u32)> {
-        if let Some(luid) = self.get() {
+        if let Some(luid) = unpack_luid(self.committed.load(Ordering::Acquire)) {
             return Some(luid);
         }
         if timeout.is_zero() {
@@ -239,8 +245,9 @@ pub fn on_adapter_luid(f: impl Fn((i32, u32)) + Send + Sync + 'static) {
 /// Blocks the calling thread until a non-zero D3D12 adapter LUID is published or `timeout`
 /// elapses.
 ///
-/// Returns immediately via the lock-free fast path when an adapter LUID is already published, even
-/// when `timeout` is [`Duration::ZERO`]. Returns `None` if `timeout` expires first.
+/// Returns immediately via the lock-free fast path once a non-zero adapter LUID and its paired
+/// device generation are committed, even when `timeout` is [`Duration::ZERO`]. Returns `None` if
+/// `timeout` expires first.
 pub fn wait_adapter_luid(timeout: Duration) -> Option<(i32, u32)> {
     ADAPTER_LUID.wait(timeout)
 }
@@ -249,7 +256,8 @@ pub fn wait_adapter_luid(timeout: Duration) -> Option<(i32, u32)> {
 /// [`wait_adapter_luid`]; nothing off D3D12.
 ///
 /// Serializes `DEVICE` replacement, `ADAPTER_LUID` publication (`Release`), `GENERATION` bump
-/// (`AcqRel`), listener snapshot cloning, and `Condvar::notify_all` under `NotifyState::inner`
+/// (`AcqRel`), post-generation `committed` publication (`Release`), `Condvar::notify_all`, and
+/// listener snapshot cloning under `NotifyState::inner`
 /// (lock order: `GPU_INIT` -> `NotifyState::inner` -> `DEVICE`), dropping the previous
 /// `ID3D12Device` outside both mutexes. Callers holding `GPU_INIT` must dispatch the returned
 /// [`PendingAdapterNotify`] only after dropping `GPU_INIT`.

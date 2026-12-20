@@ -223,12 +223,13 @@ fn commit_serializes_device_luid_generation_and_defers_callbacks() {
     let waiter_ready = Arc::new(Barrier::new(2));
     let (wait_done_tx, wait_done_rx) = mpsc::channel();
     let slot_wait = Arc::clone(&slot);
+    let gen_wait = Arc::clone(&generation);
     let waiter_ready_w = Arc::clone(&waiter_ready);
     let waiter = thread::spawn(move || {
         waiter_ready_w.wait();
-        wait_done_tx
-            .send(slot_wait.wait(Duration::from_secs(5)))
-            .ok();
+        let got = slot_wait.wait(Duration::from_secs(5));
+        let seen_gen = gen_wait.load(Ordering::Acquire);
+        wait_done_tx.send((got, seen_gen)).ok();
     });
     waiter_ready.wait();
 
@@ -261,7 +262,7 @@ fn commit_serializes_device_luid_generation_and_defers_callbacks() {
         wait_done_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("waiter wakes before deferred dispatch"),
-        Some((10, 20)),
+        (Some((10, 20)), 1),
     );
     waiter.join().unwrap();
 
@@ -270,6 +271,67 @@ fn commit_serializes_device_luid_generation_and_defers_callbacks() {
         .expect("registered listener produces deferred notify")
         .dispatch();
     assert_eq!(*seen.lock().unwrap(), [((10, 20), 1, 1)]);
+}
+
+#[test]
+fn wait_fast_path_waits_for_post_generation_commit() {
+    let slot = Arc::new(AdapterLuidSlot::new());
+    let generation = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(0);
+    let (release_tx, release_rx) = mpsc::sync_channel::<()>(0);
+
+    let slot_pub = Arc::clone(&slot);
+    let gen_pub = Arc::clone(&generation);
+    let publisher = thread::spawn(move || {
+        let ((), pending) = slot_pub.commit(
+            12,
+            34,
+            || {},
+            || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                gen_pub.fetch_add(1, Ordering::AcqRel);
+            },
+        );
+        assert!(pending.is_none());
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("commit paused between luid store and generation bump");
+    assert_eq!(slot.get(), Some((12, 34)));
+    assert_eq!(generation.load(Ordering::Acquire), 0);
+    assert_eq!(slot.wait(Duration::ZERO), None);
+
+    let ready = Arc::new(Barrier::new(2));
+    let (done_tx, done_rx) = mpsc::channel();
+    let slot_wait = Arc::clone(&slot);
+    let gen_wait = Arc::clone(&generation);
+    let ready_wait = Arc::clone(&ready);
+    let waiter = thread::spawn(move || {
+        ready_wait.wait();
+        let got = slot_wait.wait(Duration::from_secs(5));
+        let seen_gen = gen_wait.load(Ordering::Acquire);
+        done_tx.send((got, seen_gen)).ok();
+    });
+
+    ready.wait();
+    assert_eq!(
+        done_rx.recv_timeout(Duration::from_millis(15)),
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "wait must not return before generation increments and committed is stored",
+    );
+
+    release_tx.send(()).unwrap();
+    assert_eq!(
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter returns once committed"),
+        (Some((12, 34)), 1),
+    );
+    publisher.join().unwrap();
+    waiter.join().unwrap();
+    assert_eq!(slot.wait(Duration::ZERO), Some((12, 34)));
 }
 
 #[test]
