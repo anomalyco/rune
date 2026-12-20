@@ -103,7 +103,14 @@ use seal::{SealFlags, opt_box_bytes, seal_memo_el, seal_memo_el_with, suppress_i
     /// so sealing stays O(1)), letting outer `Built::new` skip plain inner memos in O(1) when
     /// deduplicating shared tails. Fits in existing struct padding (0 B growth on 64-bit).
     #[doc(hidden)] pub has_extra_tail: bool,
+    /// Whether any descendant carries an `input` specification or [`ElFlags::IME_CURSOR`], so
+    /// `RetainedRegion` sibling planning skips cached memos in `O(1)`. Fits in existing struct
+    /// padding (0 B growth on 64-bit and 32-bit).
+    #[doc(hidden)] pub has_input_or_ime: bool,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Shared>() == 32);
 
 impl El {
     /// Every child: those shared with a memo cache, then the element's own.
@@ -185,10 +192,20 @@ fn own_has_pixels(el: &El) -> bool {
         || el.cold.get().is_some_and(|c| c.input.as_deref().is_some_and(crate::el::InputSpec::has_pixel_closures))
 }
 
+#[inline]
+fn portal_has_flag(p: &crate::el::ElPortalCold, flag: SealFlags, pred: fn(&El) -> bool) -> bool {
+    match p.cached_portal_flags() {
+        Some(bits) => SealFlags::from_bits(bits).has(flag),
+        None => p.portals.iter().any(|entry| pred(&entry.content)),
+    }
+}
+
 /// Whether `el` or anything under it holds a `Pixels` / `Image` handle.
 #[doc(hidden)] pub fn el_has_pixels(el: &El) -> bool {
     own_has_pixels(el)
-        || el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| el_has_pixels(&e.content))))
+        || el.cold.get().is_some_and(|c| {
+            c.portal.as_deref().is_some_and(|p| portal_has_flag(p, SealFlags::HAS_PIXELS, el_has_pixels))
+        })
         || el.memo_children().is_some_and(|m| m.has_pixels)
         || el.children.iter().any(el_has_pixels)
 }
@@ -213,7 +230,9 @@ fn own_has_retained(el: &El) -> bool {
 #[inline(never)]
 fn el_has_retained_cold(el: &El) -> bool {
     own_has_retained(el)
-        || el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| el_has_retained_cold(&e.content))))
+        || el.cold.get().is_some_and(|c| {
+            c.portal.as_deref().is_some_and(|p| portal_has_flag(p, SealFlags::HAS_RETAINED, el_has_retained_cold))
+        })
         || el.memo_children().is_some_and(|m| m.has_retained)
         || el.children.iter().any(el_has_retained_cold)
 }
@@ -262,12 +281,11 @@ fn has_input_or_ime(e: &El) -> bool {
     e.flags.has(ElFlags::IME_CURSOR)
         || e.cold.get().is_some_and(|c| {
             c.input.is_some()
-                || c.portal
-                    .as_deref()
-                    .is_some_and(|p| p.portals.iter().any(|entry| has_input_or_ime(&entry.content)))
+                || c.portal.as_deref().is_some_and(|p| {
+                    portal_has_flag(p, SealFlags::HAS_INPUT_OR_IME, has_input_or_ime)
+                })
         })
-        || e.memo_children()
-            .is_some_and(|m| m.focused_input || m.children.iter().any(has_input_or_ime))
+        || e.memo_children().is_some_and(|m| m.focused_input || m.has_input_or_ime)
         || e.children.iter().any(has_input_or_ime)
 }
 
@@ -396,7 +414,9 @@ fn build_retained_sibling_plan_cold(root: &El, shared: &Shared) -> Option<Box<Re
 /// Whether `el` or anything under it is a focused field.
 #[doc(hidden)] pub fn has_focused_input(el: &El) -> bool {
     el.cold.input.as_ref().is_some_and(|i| i.edit.focused)
-        || el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| has_focused_input(&e.content))))
+        || el.cold.get().is_some_and(|c| {
+            c.portal.as_deref().is_some_and(|p| portal_has_flag(p, SealFlags::FOCUSED_INPUT, has_focused_input))
+        })
         || el.memo_children().is_some_and(|m| m.focused_input)
         || el.children.iter().any(has_focused_input)
 }
@@ -505,6 +525,7 @@ impl Built {
                     has_surface: kids_flags.has(SealFlags::HAS_SURFACE),
                     has_retained: kids_flags.has(SealFlags::HAS_RETAINED),
                     has_extra_tail: kids_flags.has(SealFlags::HAS_EXTRA_TAIL),
+                    has_input_or_ime: kids_flags.has(SealFlags::HAS_INPUT_OR_IME),
                 }),
                 own_bytes,
                 kids_closure_extra,
