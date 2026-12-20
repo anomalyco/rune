@@ -88,7 +88,7 @@ impl PaintStateKeepStubRuntimeExt for state::PaintState {
             | ((self.wayland_blur_materials as u8) << 1)
             | acrylic
             | ((self.native_dot_cycles as u8) << 3)
-            | ((self.suppress_under_punch as u8) << 4)
+            | ((self.suppress_under_punch as u8) << 4) | ((self.native_carets as u8) << 5)
     }
 
     #[inline(always)]

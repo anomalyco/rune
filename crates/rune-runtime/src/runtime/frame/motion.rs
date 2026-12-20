@@ -108,7 +108,7 @@ impl RuntimeCore {
             return;
         }
         let building = self.paint.in_paint_build.get();
-        if building && self.paint.native_dot_cycles && !self.paint.gpu_caret_blink {
+        if building && self.paint.native_carets && !self.paint.gpu_caret_blink {
             self.paint.caret_blink_wake_due =
                 Some(self.paint.caret_blink_wake_due.map_or(due, |d| d.min(due)));
             return;

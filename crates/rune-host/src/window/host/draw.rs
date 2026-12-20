@@ -464,8 +464,8 @@ impl WindowFrame<'_> {
         ok
     }
 
-    #[cfg(target_os = "macos")]
-    fn wants_native_dot_cycles(hidden: bool, rt: &RuntimeCore, tracing: bool) -> bool {
+    #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn wants_native_dot_cycles(hidden: bool, rt: &RuntimeCore, tracing: bool) -> bool {
         !hidden
             && !rt.has_pending_frame_captures()
             && !rt.has_pending_subtree_captures()
@@ -473,14 +473,61 @@ impl WindowFrame<'_> {
             && !rt.loop_check_on()
     }
 
+    #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn wants_native_carets(
+        hidden: bool,
+        full_screen: bool,
+        rt: &RuntimeCore,
+        tracing: bool,
+        setup_failed: bool,
+        env_enabled: bool,
+    ) -> bool {
+        env_enabled
+            && !full_screen
+            && !setup_failed
+            && Self::wants_native_dot_cycles(hidden, rt, tracing)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn apply_macos_native_paint_flags(hidden: bool, tracing: bool, l: &Win, rt: &mut RuntimeCore) {
+        let nd = Self::wants_native_dot_cycles(hidden, rt, tracing);
+        let nc = Self::wants_native_carets(
+            hidden,
+            l.is_full_screen(),
+            rt,
+            tracing,
+            l.native.carets.setup_failed(),
+            crate::platform::macos::caret::ca_carets_enabled(),
+        );
+        rt.paint.set_native_materials(l.native.materials.native());
+        rt.paint.set_native_dot_cycles(nd);
+        rt.paint.set_native_carets(nc);
+    }
+
     #[cfg(target_os = "macos")]
     fn ensure_dot_cycles_for_capture(&mut self, info: &mut StepInfo) {
         let tracing = self.host.is_tracing();
-        if !Self::wants_native_dot_cycles(self.state.hidden, self.host.app.rt(), tracing)
-            && (!self.host.app.rt().paint.host_dot_cycles().is_empty()
-                || !self.host.app.rt().paint.host_carets().is_empty())
-        {
-            self.host.app.rt_mut().paint.set_native_dot_cycles(false);
+        let (full_screen, setup_failed) = self
+            .host
+            .win
+            .as_ref()
+            .map_or((false, false), |l| (l.is_full_screen(), l.native.carets.setup_failed()));
+        let rt = self.host.app.rt();
+        let wants_dc = Self::wants_native_dot_cycles(self.state.hidden, rt, tracing);
+        let wants_ca = Self::wants_native_carets(
+            self.state.hidden,
+            full_screen,
+            rt,
+            tracing,
+            setup_failed,
+            crate::platform::macos::caret::ca_carets_enabled(),
+        );
+        let demote_dc = !wants_dc && !rt.paint.host_dot_cycles().is_empty();
+        let demote_ca = !wants_ca && !rt.paint.host_carets().is_empty();
+        if demote_dc || demote_ca {
+            let paint = &mut self.host.app.rt_mut().paint;
+            if !wants_dc { paint.set_native_dot_cycles(false); }
+            if !wants_ca { paint.set_native_carets(false); }
             self.state.ran_loop_step = false;
             self.state.looped = None;
             let more = self.host.app.frame(0.0);

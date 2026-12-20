@@ -395,14 +395,7 @@ impl WindowFrame<'_> {
             if !self.state.live_resize { l.set_live_resize(false); }
             l.backoff_step(BackoffEvent::Lapsed);
             #[cfg(target_os = "macos")]
-            {
-                let nd =
-                    Self::wants_native_dot_cycles(self.state.hidden, self.host.app.rt(), tracing)
-                        && !l.native.carets.setup_failed();
-                let p = &mut self.host.app.rt_mut().paint;
-                p.set_native_materials(l.native.materials.native());
-                p.set_native_dot_cycles(nd);
-            }
+            Self::apply_macos_native_paint_flags(self.state.hidden, tracing, l, self.host.app.rt_mut());
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             {
                 self.host

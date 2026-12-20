@@ -2861,6 +2861,8 @@ pub mod paint {
             pub use rune_runtime_paint::runtime::paint::keep::cycle::*;
             #[allow(unused_imports)]
             use std::convert::Infallible;
+            #[path = "paint/cycle/caret_gate_tests.rs"]
+            mod caret_gate_tests;
             #[path = "paint/cycle/caret_shape_tests.rs"]
             mod caret_shape_tests;
             #[path = "paint/cycle/dot_cycle_tests.rs"]

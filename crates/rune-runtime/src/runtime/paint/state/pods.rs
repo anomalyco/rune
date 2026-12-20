@@ -335,7 +335,7 @@ pub struct CaDotCandidate {
     pub shown: [f32; 2],
     /// The horizontal columns of the screen, in pixels, matching `shown`.
     pub shown_x: [f32; 2],
-    /// Eligible for macOS Core Animation hard-blink caret offload (`native_dot_cycles`).
+    /// Eligible for macOS Core Animation hard-blink caret offload (`native_carets`).
     pub ca_caret_eligible: bool,
     /// Compositor mark recorded alongside fallback GPU caret quads.
     pub caret_mark: u32,

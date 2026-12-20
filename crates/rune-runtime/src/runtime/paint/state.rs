@@ -56,6 +56,8 @@ use super::*;
     #[doc(hidden)] pub native_materials: bool,
     /// macOS live GPU windows offload eligible unobstructed `El::dot_cycle` elements to Core Animation.
     #[doc(hidden)] pub native_dot_cycles: bool,
+    /// macOS windowed live GPU windows offload eligible unobstructed hard-blinking carets to Core Animation.
+    #[doc(hidden)] pub native_carets: bool,
     /// Wayland compositor behind-window blur backs `El::system_material` elements on this
     /// transparent surface when `WindowBackdrop::None` is active.
     #[doc(hidden)] pub wayland_blur_materials: bool,
@@ -241,7 +243,7 @@ use super::*;
     #[doc(hidden)] pub ca_caret_candidates: Vec<CaCaretCandidate>,
     /// Unobstructed hard-blinking carets offloaded to Core Animation this frame.
     #[doc(hidden)] pub host_carets: Vec<HostCaretDraw>,
-    /// Deferred hard-blink caret wake captured during a paint build while `native_dot_cycles` is on.
+    /// Deferred hard-blink caret wake captured during a paint build while `native_carets` is on.
     #[doc(hidden)] pub caret_blink_wake_due: Option<f64>,
     /// True when any blinking/pulsing caret in the current frame remains GPU-painted.
     #[doc(hidden)] pub gpu_caret_blink: bool,
@@ -343,6 +345,7 @@ impl PaintState {
             srgb_blend: true, wide_color_depth: crate::WideColorDepth::Float16,
             native_materials: false,
             native_dot_cycles: false,
+            native_carets: false,
             wayland_blur_materials: false,
             #[cfg(any(any(test, feature = "test-helpers"), all(target_os = "windows", feature = "windows-system-material")))]
             windows_acrylic_materials: false,
@@ -509,6 +512,8 @@ impl PaintState {
     #[doc(hidden)] pub fn set_native_materials(&mut self, native: bool) { self.native_materials = native; }
     #[cfg(any(any(test, feature = "test-helpers"), target_os = "macos"))] #[inline]
     #[doc(hidden)] pub fn set_native_dot_cycles(&mut self, native: bool) { self.native_dot_cycles = native; }
+    #[cfg(any(any(test, feature = "test-helpers"), target_os = "macos"))] #[inline]
+    #[doc(hidden)] pub fn set_native_carets(&mut self, native: bool) { self.native_carets = native; }
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))] #[inline]
     #[doc(hidden)] pub fn host_dot_cycles(&self) -> &[HostDotCycleDraw] { &self.host_dot_cycles }
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))] #[inline]
