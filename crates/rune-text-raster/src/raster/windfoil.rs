@@ -167,36 +167,64 @@ impl RasterState {
         let bold = if face.bold { f64::from(synthetic_bold::stroke(ppem)) / 2.0 } else { 0.0 };
         let radius = self.apple.radius(ink, ppem) * weight + bold;
         let cg_hint = smoothing.look().is_none_or(|l| l.hint == coretext_match::OutlineHint::CoreGraphics);
-        if face.skew != 0 || tt_hinted || !cg_hint {
+        let ppem_f64 = ppem as f64;
+        if face.skew != 0 || tt_hinted || !cg_hint || !super::macos::smoothing::hint_eligible(ppem_f64) {
+            return (radius as f32, None);
+        }
+        let pipeline = self.apple.resolve();
+        if !pipeline.hint {
             return (radius as f32, None);
         }
         let font = &face.font;
         let key = (font.data.id(), font.index, face.coords_key);
-        let hint = match font_ref {
-            Some(fr) => self.apple.hint(fr, key, coords, ppem as f64, radius),
-            None => {
-                let Ok(fr) = FontRef::from_index(font.data.as_ref(), font.index) else { return (radius as f32, None) };
-                self.apple.hint(&fr, key, coords, ppem as f64, radius)
+        let hint = if let Some(metrics) = self.apple.metrics.get(&key).copied() {
+            metrics.and_then(|m| {
+                super::macos::smoothing::autohint(m, ppem_f64, if pipeline.dilate { radius } else { 0.0 })
+            })
+        } else {
+            match font_ref {
+                Some(fr) => self.apple.hint(fr, key, coords, ppem_f64, radius),
+                None => {
+                    let Ok(fr) = FontRef::from_index(font.data.as_ref(), font.index) else { return (radius as f32, None) };
+                    self.apple.hint(&fr, key, coords, ppem_f64, radius)
+                }
             }
         };
         (radius as f32, hint.map(|t| t.values))
     }
 
     /// Resolves all run-invariant `Emit::Outline` state once per glyph run so [`Self::push_outline_run`]
-    /// probes `atlas.outlines.cached_glyph` directly and parses `FontRef::from_index` only on a cache
-    /// miss (or on an ink transition requiring a CoreGraphics hint). Returns `None` for invalid fonts
-    /// or [`FaceKind::Color`] faces, which keep the atlas/colour fallback unchanged.
+    /// probes `atlas.outlines.cached_glyph` directly. Both `prepare_outline_run` and
+    /// `outline_look_values` parse `FontRef::from_index` lazily on metadata cache misses (face kind,
+    /// non-macOS `gasp` grid-fitting, or CoreGraphics autohint metrics). Returns `None` for invalid
+    /// fonts or [`FaceKind::Color`] / [`FaceKind::Platform`] faces, keeping the atlas fallback unchanged.
     #[doc(hidden)]
     pub fn prepare_outline_run(&mut self, smoothing: FontSmoothing, face: &Face, coords: &[i16], k: f32, ink: u32) -> Option<ResolvedOutlineRun> {
         let (font, skew) = (&face.font, face.skew);
         let face_key = (font.data.id(), font.index);
-        let font_ref = FontRef::from_index(font.data.as_ref(), font.index).ok()?;
-        let kind = *self.face_kinds.entry(face_key).or_insert_with(|| face_kind(&font_ref));
+        let (data, index) = (font.data.as_ref(), font.index);
+        let mut font_ref = None;
+        let kind = match self.face_kinds.entry(face_key) {
+            std::collections::hash_map::Entry::Occupied(occ) => *occ.get(),
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                let fr = resolve_font_ref(&mut font_ref, data, index)?;
+                *vac.insert(face_kind(&fr))
+            }
+        };
         if matches!(kind, FaceKind::Color | FaceKind::Platform) {
             return None;
         }
         let ppem = face.size * k;
-        let hinting = outline_hinting(smoothing, kind, &font_ref, ppem);
+        let hinting = outline_hinting_with(smoothing, kind, ppem, || {
+            #[cfg(not(target_os = "macos"))]
+            {
+                gasp_cache::grid_fits(face_key, ppem, || resolve_font_ref(&mut font_ref, data, index))
+            }
+            #[cfg(target_os = "macos")]
+            {
+                Some(false)
+            }
+        })?;
         self.note_mask_font(face);
         if !coords.is_empty() {
             self.outline_coords
@@ -207,7 +235,7 @@ impl RasterState {
         let quarters = self.quarter_pens(smoothing);
         let whole_pens = self.whole_pens(smoothing, tt_hinted);
         let coverage = self.coverage_fn(smoothing);
-        let (radius, hint_values) = self.outline_look_values(smoothing, face, coords, ppem, ink, tt_hinted, Some(&font_ref));
+        let (radius, hint_values) = self.outline_look_values(smoothing, face, coords, ppem, ink, tt_hinted, font_ref.as_ref());
         let look = match hint_values {
             Some(values) => RunLook::PendingCg { ink, radius, values },
             None => RunLook::Ready { ink, radius, hint_id: 0 },
@@ -873,6 +901,99 @@ fn rebuild_outline_for_face(
     Some((store, Fill { record, hint, ..*fill }))
 }
 
+#[inline]
+fn resolve_font_ref<'a>(slot: &mut Option<FontRef<'a>>, data: &'a [u8], index: u32) -> Option<FontRef<'a>> {
+    match *slot {
+        Some(fr) => Some(fr),
+        None => {
+            let fr = FontRef::from_index(data, index).ok()?;
+            *slot = Some(fr);
+            Some(fr)
+        }
+    }
+}
+
+/// Fixed-size inline direct-mapped `gasp` cache (`32 × 32 B = 1 KiB`, zero heap alloc) keyed by
+/// monotonic `(blob_id, index)` so warm non-macOS `DirectWrite` runs skip `FontRef::from_index`.
+#[cfg(not(target_os = "macos"))]
+mod gasp_cache {
+    use std::cell::RefCell;
+
+    use rune_font::{FontRef, tags};
+
+    use super::gasp_grid_fits;
+
+    const SLOTS: usize = 32;
+    pub(super) const INLINE_MAX: usize = 8;
+
+    #[derive(Clone, Copy)]
+    struct Entry {
+        blob_id: u64,
+        index: u32,
+        max_ppem: [u16; INLINE_MAX],
+        count: u8,
+        fits_mask: u8,
+        valid: bool,
+    }
+
+    impl Entry {
+        const EMPTY: Self = Self { blob_id: 0, index: 0, max_ppem: [0; INLINE_MAX], count: 0, fits_mask: 0, valid: false };
+
+        #[inline]
+        fn grid_fits(self, ppem: f32) -> bool {
+            let size = ppem.round() as u32;
+            for (i, &max) in self.max_ppem[..usize::from(self.count)].iter().enumerate() {
+                if size <= u32::from(max) {
+                    return self.fits_mask & (1u8 << i) != 0;
+                }
+            }
+            true
+        }
+    }
+
+    rune_core::tls::thread_local! {
+        static CACHE: RefCell<[Entry; SLOTS]> = const { RefCell::new([Entry::EMPTY; SLOTS]) };
+    }
+
+    #[inline]
+    pub(super) fn slot(blob_id: u64, index: u32) -> usize {
+        (blob_id.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(index)) as usize & (SLOTS - 1)
+    }
+
+    pub(super) fn grid_fits<'a>(
+        (blob_id, index): (u64, u32),
+        ppem: f32,
+        font_ref: impl FnOnce() -> Option<FontRef<'a>>,
+    ) -> Option<bool> {
+        let idx = slot(blob_id, index);
+        if let Some(fits) = CACHE.with_borrow(|cache| {
+            let entry = cache[idx];
+            (entry.valid && entry.blob_id == blob_id && entry.index == index).then(|| entry.grid_fits(ppem))
+        }) {
+            return Some(fits);
+        }
+        let fr = font_ref()?;
+        let Some(gasp) = fr.table_data(tags::GASP) else {
+            CACHE.with_borrow_mut(|cache| cache[idx] = Entry { blob_id, index, valid: true, ..Entry::EMPTY });
+            return Some(true);
+        };
+        let u16_at = |i: usize| gasp.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+        let count = usize::from(u16_at(2).unwrap_or(0)).min(gasp.len().saturating_sub(4) / 4);
+        if count > INLINE_MAX {
+            return Some(gasp_grid_fits(&fr, ppem));
+        }
+        let mut entry = Entry { blob_id, index, count: count as u8, valid: true, ..Entry::EMPTY };
+        for (i, dst) in entry.max_ppem[..count].iter_mut().enumerate() {
+            *dst = u16_at(4 + 4 * i).unwrap_or(0);
+            if u16_at(6 + 4 * i).unwrap_or(0) & (0x0001 | 0x0004) != 0 {
+                entry.fits_mask |= 1u8 << i;
+            }
+        }
+        CACHE.with_borrow_mut(|cache| cache[idx] = entry);
+        Some(entry.grid_fits(ppem))
+    }
+}
+
 /// Selects the outline hinting policy for a non-colour face under `smoothing` at `ppem`.
 /// Small CJK faces (`ppem <= CJK_HINT_MAX`) use `SmoothLcd` ([`outline::Hinting::TrueType`]) in
 /// LCD modes or above `CJK_MONO_HINT_MAX`, and full X+Y [`outline::Hinting::Mono`] otherwise.
@@ -882,8 +1003,18 @@ fn outline_hinting(
     font_ref: &FontRef<'_>,
     ppem: f32,
 ) -> outline::Hinting {
+    outline_hinting_with(smoothing, kind, ppem, || Some(gasp_grid_fits(font_ref, ppem)))
+        .unwrap_or(outline::Hinting::None)
+}
+
+fn outline_hinting_with(
+    smoothing: FontSmoothing,
+    kind: FaceKind,
+    ppem: f32,
+    gasp_fits: impl FnOnce() -> Option<bool>,
+) -> Option<outline::Hinting> {
     let look = smoothing.look().map(|l| l.hint);
-    if look == Some(coretext_match::OutlineHint::Auto) {
+    let hint = if look == Some(coretext_match::OutlineHint::Auto) {
         outline::Hinting::Auto(ppem)
     } else if kind == FaceKind::Cjk && ppem <= CJK_HINT_MAX {
         if smoothing.lcd() || ppem > CJK_MONO_HINT_MAX {
@@ -895,12 +1026,13 @@ fn outline_hinting(
     } else if cfg!(not(target_os = "macos"))
         && look == Some(coretext_match::OutlineHint::DirectWrite)
         && kind == FaceKind::Hinted
-        && gasp_grid_fits(font_ref, ppem)
+        && gasp_fits()?
     {
         outline::Hinting::Vertical(ppem)
     } else {
         outline::Hinting::None
-    }
+    };
+    Some(hint)
 }
 
 /// Whether `hint` is a full TrueType-hinted CJK outline (LCD or monochrome), which keeps
@@ -1086,7 +1218,120 @@ mod outline_run_tests {
         assert!(atlas.outlines.cached_glyph(&hvgl_key).is_none());
 
         let bad_blob = FontBlob::from_static(&[0u8; 4]);
-        let bad_face = make_face(bad_blob, 0, 0, false);
+        let bad_face = make_face(bad_blob.clone(), 0, 0, false);
         assert!(r.prepare_outline_run(FontSmoothing::WindfoilChromium, &bad_face, &[], 1.0, 0).is_none());
+        assert!(!r.face_kinds.contains_key(&(bad_blob.id(), 0)));
+    }
+
+    #[test]
+    fn prepare_outline_run_skips_sfnt_parse_on_warm_hit_and_matches_cold() {
+        let gasp = [0, 0, 0, 2, 0, 10, 0, 1, 0xFF, 0xFF, 0, 0];
+        let plain_blob = FontBlob::from_static(&EMPTY_SFNT);
+        let hinted_blob = FontBlob::from_vec(sfnt_with_tables(&[(*b"fpgm", &[0; 4]), (*b"gasp", &gasp)]));
+        let spans = [Span::new(0, 1).color(Color::WHITE)];
+
+        for blob in [&plain_blob, &hinted_blob] {
+            for smoothing in [FontSmoothing::Windfoil, FontSmoothing::WindfoilChromium, FontSmoothing::WindfoilRgb] {
+                for k in [0.5f32, 1.0f32, 1.5f32] {
+                    let face = make_face(blob.clone(), 0, 0, false);
+                    let mut r = RasterState::empty();
+                    r.respect_user_smoothing = false;
+                    r.apple.set_pipeline(ApplePipeline::SMOOTHED);
+                    r.set_glyph_inks(Color::BLACK, &spans);
+                    let mut a = Atlas::new();
+
+                    let mut cold_run = r.prepare_outline_run(smoothing, &face, &[], k, 0).expect("cold");
+                    let mut warm_run = r.prepare_outline_run(smoothing, &face, &[], k, 0).expect("warm");
+                    assert_eq!(warm_run.ppem.to_bits(), cold_run.ppem.to_bits());
+                    assert_eq!(warm_run.hinted_key, cold_run.hinted_key);
+                    assert_eq!(warm_run.tt_hinted, cold_run.tt_hinted);
+                    assert_eq!(warm_run.quarters, cold_run.quarters);
+                    assert_eq!(warm_run.whole_pens, cold_run.whole_pens);
+                    assert_eq!(warm_run.coverage, cold_run.coverage);
+
+                    let key = outline::Key {
+                        font: blob.id(),
+                        index: 0,
+                        glyph: 3,
+                        coords: 0,
+                        skew: 0,
+                        hinted: cold_run.hinted_key,
+                    };
+                    let texels = [[1u32, 2, 3, 4]; 4];
+                    assert!(matches!(a.outlines.insert_glyph_texels(key, &texels, [0.0, 0.0, 8.0, 8.0], 1000.0), outline::Found::Outline(_)));
+                    let (mut out_cold, mut out_warm) = (Vec::new(), Vec::new());
+                    assert!(matches!(r.push_outline_run(&mut a, &mut cold_run, &face, &[], 3, [4.2, 12.0], 0, 0, &mut out_cold), Some(Placed::Other)));
+                    assert!(matches!(r.push_outline_run(&mut a, &mut warm_run, &face, &[], 3, [4.2, 12.0], 0, 0, &mut out_warm), Some(Placed::Other)));
+                    assert_eq!(out_warm.iter().map(quad_bits).collect::<Vec<_>>(), out_cold.iter().map(quad_bits).collect::<Vec<_>>());
+                }
+            }
+        }
+
+        // Warm `face_kinds` + `apple.metrics` hit must not call `FontRef::from_index`.
+        let cached_bad = FontBlob::from_static(&[0u8; 4]);
+        let cached_bad_face = make_face(cached_bad.clone(), 0, 0, false);
+        let mut r = RasterState::empty();
+        r.respect_user_smoothing = false;
+        r.apple.set_pipeline(ApplePipeline::SMOOTHED);
+        r.face_kinds.insert((cached_bad.id(), 0), FaceKind::Plain);
+        r.apple.metrics.insert((cached_bad.id(), 0, 0), None);
+        assert!(r.prepare_outline_run(FontSmoothing::Windfoil, &cached_bad_face, &[], 1.0, 0).is_some());
+        assert!(r.prepare_outline_run(FontSmoothing::WindfoilChromium, &cached_bad_face, &[], 1.0, 0).is_some());
+
+        // Cold `apple.metrics` after `release()` with warm `face_kinds` lazily repopulates metrics.
+        let plain_face = make_face(plain_blob.clone(), 0, 0, false);
+        assert!(r.prepare_outline_run(FontSmoothing::Windfoil, &plain_face, &[], 1.0, 0).is_some());
+        assert!(r.apple.metrics.contains_key(&(plain_blob.id(), 0, 0)));
+        r.apple.release();
+        assert!(!r.apple.metrics.contains_key(&(plain_blob.id(), 0, 0)));
+        assert!(r.prepare_outline_run(FontSmoothing::Windfoil, &plain_face, &[], 1.0, 0).is_some());
+        assert!(r.apple.metrics.contains_key(&(plain_blob.id(), 0, 0)));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn gasp_cache_hits_without_reparse_handles_collisions_and_overflow() {
+        let gasp_fit_low = [0, 0, 0, 2, 0, 10, 0, 1, 0xFF, 0xFF, 0, 0];
+        let gasp_fit_high = [0, 0, 0, 2, 0, 10, 0, 0, 0xFF, 0xFF, 0, 4];
+        let low_bytes = sfnt_with_tables(&[(*b"gasp", &gasp_fit_low)]);
+        let high_bytes = sfnt_with_tables(&[(*b"gasp", &gasp_fit_high)]);
+        let low_fr = FontRef::from_index(&low_bytes, 0).expect("low");
+        let high_fr = FontRef::from_index(&high_bytes, 0).expect("high");
+        let empty_fr = FontRef::from_index(&EMPTY_SFNT, 0).expect("empty");
+
+        let id_a = 0x2000_0001u64;
+        let id_b = id_a + 32;
+        assert_eq!(gasp_cache::slot(id_a, 0), gasp_cache::slot(id_b, 0));
+
+        assert_eq!(gasp_cache::grid_fits((id_a, 0), 7.0, || Some(low_fr)), Some(true));
+        // Warm hit at another ppem must not invoke `font_ref`.
+        assert_eq!(gasp_cache::grid_fits((id_a, 0), 21.0, || panic!("unexpected reparse")), Some(false));
+        assert_eq!(gasp_cache::grid_fits((id_a, 0), 10.0, || panic!("unexpected reparse")), Some(true));
+
+        // Colliding key in the same slot replaces without stale results.
+        assert_eq!(gasp_cache::grid_fits((id_b, 0), 21.0, || Some(high_fr)), Some(true));
+        assert_eq!(gasp_cache::grid_fits((id_b, 0), 7.0, || panic!("unexpected reparse")), Some(false));
+        assert_eq!(gasp_cache::grid_fits((id_a, 0), 21.0, || Some(low_fr)), Some(false));
+
+        // Absent `gasp` caches as always grid-fitting.
+        let id_empty = 0x2000_0003u64;
+        assert_eq!(gasp_cache::grid_fits((id_empty, 0), 14.0, || Some(empty_fr)), Some(true));
+        assert_eq!(gasp_cache::grid_fits((id_empty, 0), 99.0, || panic!("unexpected reparse")), Some(true));
+
+        // Tables with more than `INLINE_MAX` ranges fall back directly to `gasp_grid_fits`.
+        let n = gasp_cache::INLINE_MAX + 1;
+        let mut big = Vec::with_capacity(4 + 4 * n);
+        big.extend_from_slice(&[0, 0]);
+        big.extend_from_slice(&(n as u16).to_be_bytes());
+        for i in 0..n {
+            big.extend_from_slice(&(((i + 1) * 4) as u16).to_be_bytes());
+            big.extend_from_slice(&if i % 2 == 0 { 1u16 } else { 0u16 }.to_be_bytes());
+        }
+        let big_bytes = sfnt_with_tables(&[(*b"gasp", &big)]);
+        let big_fr = FontRef::from_index(&big_bytes, 0).expect("big");
+        let id_big = 0x2000_0005u64;
+        for ppem in [4.0f32, 8.0, 12.0, 36.0, 64.0] {
+            assert_eq!(gasp_cache::grid_fits((id_big, 0), ppem, || Some(big_fr)), Some(gasp_grid_fits(&big_fr, ppem)));
+        }
     }
 }
