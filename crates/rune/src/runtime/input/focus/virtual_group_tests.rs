@@ -3,9 +3,12 @@
 //! `El::virtual_rows`.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 
 use crate::runtime::types::Node;
-use crate::{Cx, El, Env, GrowthSpec, Key, KeyEvent, Mods, Runtime, ScrollSpec, StateRef, col, el};
+use crate::{
+    Color, Cx, El, Env, GrowthSpec, Key, KeyEvent, Mods, Runtime, ScrollSpec, StateRef, col, el,
+};
 
 const COUNT: usize = 200;
 const ROW_H: f32 = 24.0;
@@ -497,6 +500,135 @@ fn el_and_node_sizes_unchanged() {
         assert!(node_size <= 104, "Node must remain <= 104 bytes");
     }
     assert!(el_size <= 160 && node_size <= 104);
+}
+
+const PREFIX_COUNT: usize = 262_144;
+const PREFIX_VP_H: f32 = 240.0; // 10 visible rows at ROW_H (24.0).
+const PREFIX_DT: f64 = 1.0 / 120.0;
+
+#[derive(Default)]
+struct PrefixFollowsApp {
+    keys_read: Cell<usize>,
+    chosen: Option<usize>,
+    calls: usize,
+}
+
+fn open_prefix_follows_list() -> Runtime<PrefixFollowsApp> {
+    fn view(_: &PrefixFollowsApp, _: &mut Cx<PrefixFollowsApp>) -> El {
+        col()
+            .key("vp")
+            .size(300.0, PREFIX_VP_H)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                col()
+                    .key("rows")
+                    .w_full()
+                    .role("listbox")
+                    .focus_group()
+                    .focus_follows()
+                    .growth(GrowthSpec::default())
+                    .virtual_rows(
+                        PREFIX_COUNT,
+                        ROW_H,
+                        |s: &PrefixFollowsApp, i| {
+                            s.keys_read.set(s.keys_read.get() + 1);
+                            Cow::Owned(format!("r{i}"))
+                        },
+                        |s: &PrefixFollowsApp, i| {
+                            el().w_full()
+                                .h(ROW_H)
+                                .role("option")
+                                .label(format!("Row {i}"))
+                                .a11y_selected(s.chosen == Some(i))
+                                .fill(if s.chosen == Some(i) { Color::BLACK } else { Color::WHITE })
+                                .focusable(true)
+                                .on_press(move |s: &mut PrefixFollowsApp| {
+                                    s.calls += 1;
+                                    s.chosen = Some(i);
+                                })
+                        },
+                    )
+                    .virtual_rows_version(0u64),
+            )
+    }
+
+    let mut rt =
+        Runtime::new(PrefixFollowsApp::default(), view, (300.0, PREFIX_VP_H), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(true);
+    rt.set_system_caret_blink(None);
+    let mut more = rt.frame(0.0);
+    while more {
+        more = rt.frame(PREFIX_DT);
+    }
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    while rt.frame(PREFIX_DT) {}
+    assert_eq!(rt.presented_focus_key(), Some("r0"));
+    let rows = &rt.commit.virtuals["vp/rows"];
+    assert!(rows.range.contains(&1) && rows.has_unhydrated_prefix());
+    rt
+}
+
+#[test]
+fn focus_follows_down_on_visible_and_past_overscan_keeps_prefix_bootstrap() {
+    let mut rt = open_prefix_follows_list();
+    rt.state.keys_read.set(0);
+
+    rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
+    rt.frame(PREFIX_DT);
+    assert_eq!(rt.presented_focus_key(), Some("r1"));
+    assert_eq!(rt.state.chosen, Some(1));
+    assert_eq!(rt.state.calls, 1);
+    assert_eq!(rt.state.keys_read.get(), 0, "visible neighbour must read zero keys");
+    assert!(rt.commit.virtuals["vp/rows"].has_unhydrated_prefix());
+
+    for i in 2..=22 {
+        rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
+        rt.frame(PREFIX_DT);
+        assert_eq!(rt.state.chosen, Some(i));
+    }
+    let calls_before_enter = rt.state.calls;
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(PREFIX_DT);
+
+    assert!(scroll_offset(&rt, "vp") > 0.0, "viewport must scroll past initial page");
+    assert_eq!(rt.presented_focus_key(), Some("r22"));
+    assert_eq!(rt.state.chosen, Some(22));
+    assert_eq!(rt.state.calls, calls_before_enter + 1, "Enter must invoke on_press on r22");
+    let rows = &rt.commit.virtuals["vp/rows"];
+    assert!(rows.has_unhydrated_prefix(), "stepping past overscan must keep prefix bootstrap");
+    assert!(rows.range.contains(&22), "r22 must be mounted, got {:?}", rows.range);
+    assert!(
+        rt.state.keys_read.get() < 64,
+        "expected bounded incremental key reads, got {}",
+        rt.state.keys_read.get(),
+    );
+}
+
+#[test]
+fn focus_follows_end_hydrates_once_without_rescanning() {
+    let mut rt = open_prefix_follows_list();
+    let initial_prefix = rt.commit.virtuals["vp/rows"].keys.len();
+    assert!(initial_prefix < 64, "expected small initial prefix, got {initial_prefix}");
+    rt.state.keys_read.set(0);
+
+    rt.key(KeyEvent { key: Key::End, mods: Mods::default() });
+    rt.frame(PREFIX_DT);
+
+    assert_eq!(rt.presented_focus_key(), Some("r262143"));
+    assert_eq!(rt.state.chosen, Some(PREFIX_COUNT - 1));
+    assert_eq!(rt.state.calls, 1);
+    let max = rt.scroll_max_f64("vp").expect("vp scroll max").1;
+    assert!(max > 0.0);
+    let off = scroll_offset(&rt, "vp");
+    assert!((off - max).abs() < 1.0, "expected viewport at bottom ({max}), got {off}");
+    let rows = &rt.commit.virtuals["vp/rows"];
+    assert!(!rows.has_unhydrated_prefix(), "End must finish hydrating the prefix");
+    assert_eq!(rows.keys.len(), PREFIX_COUNT);
+    assert_eq!(
+        rt.state.keys_read.get(),
+        PREFIX_COUNT - initial_prefix,
+        "End must hydrate remaining keys once without rescanning",
+    );
 }
 
 #[path = "virtual_focus_tests.rs"]

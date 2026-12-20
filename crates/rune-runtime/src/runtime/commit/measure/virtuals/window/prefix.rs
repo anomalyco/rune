@@ -37,14 +37,61 @@ pub(super) struct PrefixContext<'a> {
     pub selected_row: Option<&'a str>,
 }
 
-/// Returns `true` when `scroll_requests` or `tx` holds a pending scroll request that may affect
-/// `scroll_path`, ignoring full-path `scroll_to` reveals (such as focus-reveal on `Key::Tab`)
-/// pointing at a live committed node outside `scroll_path`.
+/// Returns `true` when `key` (within optional ancestor `scope` and without a subtree highlight)
+/// names a live, mounted committed node in `m`'s previous tree.
+fn is_live_committed_reveal_target(
+    m: &Measurement<'_>,
+    scope: Option<&str>,
+    key: &str,
+    highlight: Option<&str>,
+) -> bool {
+    if key.is_empty() || highlight.is_some() {
+        return false;
+    }
+    let Some(idx) = m
+        .committed_node(key)
+        .filter(|&i| i < m.present_len.min(m.nodes.len()))
+    else {
+        return false;
+    };
+    let n = &m.nodes[idx];
+    if n.path.as_str() != key
+        || n.is_moved_stub()
+        || n.hidden()
+        || m.exiting_boxes.contains_key(&n.id)
+        || m.layout.mounted_node_index(n.id.0) != Some(idx)
+    {
+        return false;
+    }
+    if scope.is_some()
+        && !n.parent().is_some_and(|p| {
+            crate::runtime::element_path::in_scope(&m.nodes[p].path, scope)
+        })
+    {
+        return false;
+    }
+    true
+}
+
+/// Returns `true` when `scroll_requests` or `tx` holds a pending scroll request that may require
+/// hydrating `scroll_path`, ignoring non-`at_end` placed reveals and full-path `scroll_to` reveals
+/// whose target is already a live, mounted committed node (inside or outside `scroll_path`).
+///
+/// Even if that node unmounts during this commit, `finish_scroll_requests` calls `reveal_row` and
+/// `hydrate_virtual_prefixes_for_reveal` against the newly committed tree afterward; if a list is
+/// unversioned or changes `virtual_rows_version`, `keep_prefix_target` already rejects continuation.
 pub(super) fn has_pending_scroll_request(m: &Measurement<'_>, scroll_path: &str, tx: &Tx) -> bool {
-    if m.scroll_requests.owns(scroll_path)
-        || m.scroll_requests
-            .reveals()
-            .any(|r| r.viewport == scroll_path)
+    if m.scroll_requests.owns_anchor(scroll_path)
+        || m.scroll_requests.reveals().any(|r| {
+            r.viewport == scroll_path
+                && (r.at_end
+                    || !is_live_committed_reveal_target(
+                        m,
+                        r.scope.as_deref(),
+                        &r.key,
+                        r.highlight.as_deref(),
+                    ))
+        })
     {
         return true;
     }
@@ -54,40 +101,14 @@ pub(super) fn has_pending_scroll_request(m: &Measurement<'_>, scroll_path: &str,
     if cold.non_reveal_scrolls() {
         return true;
     }
-    let present_len = m.present_len.min(m.nodes.len());
     cold.scroll_to.iter().any(|r| {
-        if !crate::runtime::element_path::in_scope(scroll_path, r.scope.as_deref()) {
-            return false;
-        }
-        if r.key.is_empty() || r.highlight.is_some() {
-            return true;
-        }
-        // A full-path reveal targeting a live committed node outside `scroll_path` cannot target
-        // this list; even if that node unmounts during this commit, `finish_scroll_requests` calls
-        // `hydrate_virtual_prefixes_for_reveal` against the newly committed tree afterward.
-        let Some(idx) = m.committed_node(&r.key).filter(|&i| i < present_len) else {
-            return true;
-        };
-        let n = &m.nodes[idx];
-        if n.path.as_str() != r.key.as_str()
-            || n.is_moved_stub()
-            || n.hidden()
-            || m.exiting_boxes.contains_key(&n.id)
-            || m.layout.mounted_node_index(n.id.0) != Some(idx)
-        {
-            return true;
-        }
-        if r.scope.is_some()
-            && !n.parent().is_some_and(|p| {
-                crate::runtime::element_path::in_scope(&m.nodes[p].path, r.scope.as_deref())
-            })
-        {
-            return true;
-        }
-        r.key == scroll_path
-            || r.key
-                .strip_prefix(scroll_path)
-                .is_some_and(|rest| rest.starts_with('/'))
+        crate::runtime::element_path::in_scope(scroll_path, r.scope.as_deref())
+            && !is_live_committed_reveal_target(
+                m,
+                r.scope.as_deref(),
+                &r.key,
+                r.highlight.as_deref(),
+            )
     })
 }
 
