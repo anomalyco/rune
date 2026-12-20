@@ -504,6 +504,7 @@ impl Host {
                 let committed = if lost { Err("its device was lost".to_owned()) } else if let SurfaceMode::HandingOver { handover, .. } = &w.native.mode { handover.commit() } else { unreachable!() };
                 if let Err(error) = committed { return self.fail_gpu(format!("the GPU couldn't take over the window: {error}"), tries); }
                 let SurfaceMode::HandingOver { cpu, handover, readback, .. } = std::mem::replace(&mut w.native.mode, SurfaceMode::Gpu) else { unreachable!() };
+                w.native.font_redraw_pending = false;
                 renderer.set_retain_cpu_for_handover(false);
                 crate::marks::mark("gpu.window.handed");
                 // The window is the GPU's: its effects are named now (`gpu_ready`), and the warm
@@ -599,6 +600,7 @@ impl Host {
         w.surface = None;
         w.swap_generation = 0;
         let (SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. }) = std::mem::replace(&mut w.native.mode, SurfaceMode::Gpu) else { unreachable!("only a CPU window hands over") };
+        w.native.font_redraw_pending = false;
         w.native.mode = SurfaceMode::Cpu { cpu, job };
         self.frame_presented.reset();
         self.recover_wake.disconnect();
@@ -632,7 +634,11 @@ impl Host {
     /// doesn't finish that frame fails; a failed try is made again.
     #[doc(hidden)] pub fn watch_handover(&mut self, now: Instant) {
         if self.poll_gpu_loss() { return; }
-        let input_pending = self.app.rt().has_pending_input() || self.app.rt().text.async_fallbacks_ready();
+        let input_pending = waiting::handover_work_pending(
+            self.app.rt().has_pending_input(),
+            self.app.rt().text.async_fallbacks_ready(),
+            self.win.as_ref().is_some_and(|w| w.native.font_redraw_pending),
+        );
         let Some(w) = self.win.as_mut() else { return };
         match &mut w.native.mode {
             SurfaceMode::Cpu { job: GpuJob::Building { thread, since, raised, ready, .. }, .. } => {

@@ -32,6 +32,7 @@ impl CpuFrameBackend for Win32CpuFrame {
             if crate::window::win32::handover::waiting::should_pause_handover(
                 rt.has_pending_input(),
                 rt.text.async_fallbacks_ready(),
+                w.native.font_redraw_pending,
                 done.is_some(),
             ) {
                 if !*paused {
@@ -133,6 +134,15 @@ impl CpuFrameBackend for Win32CpuFrame {
             (animating, 0.0)
         } else {
             host.app.clock_advance(&mut host.clock, now, false)
+        }
+    }
+
+    fn before_sync_platform(&mut self, host: &mut Host, state: &mut CpuFrameState, _info: &mut StepInfo) {
+        if let Some(l) = host.win.as_mut() {
+            crate::window::win32::handover::waiting::clear_font_redraw_after_step(
+                &mut l.native.font_redraw_pending,
+                state.ran_loop_step,
+            );
         }
     }
 
@@ -587,8 +597,17 @@ impl CpuFrameBackend for Win32CpuFrame {
         }
         // The input or arrived async fallbacks the hand-over paused for are drawn: the next
         // frame at rest hands over.
-        let rt = host.app.rt();
-        if !info.animating && !rt.has_pending_input() && !rt.text.async_fallbacks_ready() {
+        let unpause = {
+            let rt = host.app.rt();
+            let font_pending = host.win.as_ref().is_some_and(|l| l.native.font_redraw_pending);
+            crate::window::win32::handover::waiting::should_unpause_handover(
+                info.animating,
+                rt.has_pending_input(),
+                rt.text.async_fallbacks_ready(),
+                font_pending,
+            )
+        };
+        if unpause {
             unpause_handover(host.win.as_mut());
         }
     }

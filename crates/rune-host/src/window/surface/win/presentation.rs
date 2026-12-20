@@ -210,10 +210,10 @@ impl Win {
     }
 
     /// Records a successfully presented GPU frame and maps any deferred X11 replacement window.
-    #[doc(hidden)] pub fn note_gpu_frame_presented(&self) {
+    #[doc(hidden)] pub fn note_gpu_frame_presented(&self, text_unresolved: bool) {
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         self.reveal_x11_pending();
-        crate::window::frame_presented();
+        crate::window::frame_presented_for(text_unresolved);
         crate::render::gpu_events::presented();
     }
 

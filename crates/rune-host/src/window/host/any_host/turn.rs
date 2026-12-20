@@ -433,7 +433,14 @@ impl Host {
         }
         self.drain_frame_presented();
         // Another window switched the font families (`Tx::set_font_families`) or mutated shared state.
-        if (self.app.rt_mut().follow_font_families() || self.app.sync_shared_state()) && let Some(w) = &mut self.win {
+        let fonts_changed = self.app.rt_mut().follow_font_families();
+        if (fonts_changed || self.app.sync_shared_state()) && let Some(w) = &mut self.win {
+            #[cfg(target_os = "windows")]
+            crate::window::win32::handover::waiting::note_turn_fonts_changed(
+                &mut w.native.font_redraw_pending,
+                fonts_changed,
+                matches!(w.native.mode, crate::window::win32::handover::SurfaceMode::HandingOver { .. }),
+            );
             w.timer_frame.no_longer_quiet();
             w.loop_frame.touched();
             w.request_redraw();

@@ -319,7 +319,7 @@ fn run_drag_frame_inner(
     rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
 
     let submitted = crate::time::now();
-    crate::window::frame_presented();
+    crate::window::frame_presented_for(consumers.app.rt().text.async_fallbacks_unresolved());
     crate::render::gpu_events::presented();
     renderer.warm_effects(&gpu.device);
     #[cfg(feature = "frame-profile")]

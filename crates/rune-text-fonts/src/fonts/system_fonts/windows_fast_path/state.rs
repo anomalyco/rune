@@ -427,6 +427,9 @@ pub struct WindowsFastPathState {
     /// system, so missing files on stripped Windows SKUs are attempted at most once even after
     /// `blobs::trim_idle` evicts negative cache entries.
     pub direct_attempted: u16,
+    /// Bitmask of `DirectFontSpec` entries whose background full-family upgrade has already been
+    /// queued so regular-only Frame-1 hits never miss secondary weights or enqueue duplicates.
+    pub direct_upgraded: u16,
     /// Optional synthetic fonts directory override for unit tests off Windows (and isolated tests
     /// on Windows). Production builds never store a path here.
     #[cfg(any(test, feature = "test-hooks"))]

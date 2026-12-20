@@ -380,7 +380,7 @@ use crate::frame::host_step::{
     let (encoder, frame) = match submitted_on_worker {
         Ok(()) => {
             overlay.core.note_frame_texture_released(overlay.app);
-            frame::record_presented(overlay.prewarm);
+            frame::record_presented(overlay.prewarm, overlay.app.rt().text.async_fallbacks_unresolved());
             crate::render::gpu_events::presented();
             if let (Some(renderer), Some(gpu)) = (overlay.core.renderer.as_mut(), overlay.core.gpu.as_ref())
                 && !gpu.is_lost()
@@ -479,7 +479,7 @@ use crate::frame::host_step::{
     }
     #[cfg(target_os = "windows")]
     live.slot.presented_surface(Some(&live.surface));
-    frame::record_presented(overlay.prewarm);
+    frame::record_presented(overlay.prewarm, overlay.app.rt().text.async_fallbacks_unresolved());
     crate::render::gpu_events::presented();
     let committed_ok = materials_ok && !gpu.is_lost();
     if !gpu.is_lost() {

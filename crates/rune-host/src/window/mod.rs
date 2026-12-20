@@ -325,6 +325,15 @@ use surface::{SurfaceRetries, composing};
     }
 }
 
+/// Like [`frame_presented`], recording [`crate::marks::text_missed`] first when an unresolved
+/// async system font fallback job is still pending so animation-only frames that bypass
+/// `TextSystem::end_runtime_frame` cannot stamp `text.complete` early.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub fn frame_presented_for(text_unresolved: bool) {
+    if text_unresolved { crate::marks::text_missed(); }
+    frame_presented();
+}
+
 // The loop's pieces live in their own modules; these names stay where every host and the
 // loop itself already reach them.
 #[cfg(any(test, feature = "test-hooks"))]

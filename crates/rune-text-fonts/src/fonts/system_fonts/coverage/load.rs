@@ -63,7 +63,7 @@ impl FontState {
     #[inline]
     pub fn fallback_loaded_snapshot(&self) -> (usize, usize, usize, u32, usize, bool) {
         (
-            self.font_files.len(),
+            self.font_files.registered_len(),
             self.fallbacks.system_cjk.len(),
             self.symbol_families.len(),
             self.scripts.count_ones(),
@@ -79,13 +79,13 @@ impl FontState {
     ) {
         let loaded = self.fallback_loaded_snapshot() != snap_before;
         let queued = self.fallbacks.async_load.pending_jobs() > pending_before;
-        let unresolved = self.fallbacks.async_load.has_unresolved_pending();
-        if unresolved {
+        if self.fallbacks.async_load.has_unresolved_pending() {
             rune_core::marks::text_missed();
         }
-        if loaded && !(queued && unresolved) {
+        if loaded {
             rune_core::marks::mark("text.fallback.loaded");
-        } else if queued {
+        }
+        if queued {
             rune_core::marks::mark("text.fallback.queued");
         }
     }

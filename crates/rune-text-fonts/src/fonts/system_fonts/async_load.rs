@@ -238,34 +238,27 @@ const _: () = assert!(std::mem::size_of::<FallbackResult>() <= 56);
 
 pub struct Inbox {
     ready: AtomicBool,
-    results: Mutex<Vec<FallbackResult>>,
+    results: Mutex<Vec<(FallbackResult, bool)>>,
 }
 
 impl Inbox {
-    fn new() -> Self {
-        Self { ready: AtomicBool::new(false), results: Mutex::new(Vec::new()) }
-    }
+    fn new() -> Self { Self { ready: AtomicBool::new(false), results: Mutex::new(Vec::new()) } }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    fn push(&self, result: FallbackResult) {
-        self.results
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(result);
+    fn push(&self, result: FallbackResult, unresolved: bool) {
+        self.results.lock().unwrap_or_else(|e| e.into_inner()).push((result, unresolved));
         self.ready.store(true, Ordering::Release);
     }
 
-    fn drain(&self) -> Vec<FallbackResult> {
-        if !self.ready.swap(false, Ordering::AcqRel) {
-            return Vec::new();
-        }
-        let mut guard = self.results.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *guard)
+    fn drain(&self) -> (Vec<FallbackResult>, usize) {
+        if !self.ready.swap(false, Ordering::AcqRel) { return (Vec::new(), 0); }
+        let items = std::mem::take(&mut *self.results.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut unresolved = 0usize;
+        let out = items.into_iter().map(|(r, u)| { unresolved += usize::from(u); r }).collect();
+        (out, unresolved)
     }
 
-    fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Acquire)
-    }
+    fn is_ready(&self) -> bool { self.ready.load(Ordering::Acquire) }
 }
 
 /// Per-`TextSystem` state for non-blocking background system fallback loading.
@@ -278,7 +271,7 @@ pub struct AsyncFallbacks {
     /// Bit `i` is set while an async `FallbackJob::Script` for `SCRIPT_FONTS[i]` is in flight.
     scripts_pending: u64,
     pending_jobs: usize,
-    unresolved_pending: bool,
+    unresolved_jobs: usize,
     #[cfg(not(windows))]
     #[cfg_attr(target_vendor = "apple", allow(dead_code))]
     pub emoji_wanted_with_symbols: bool,
@@ -310,18 +303,17 @@ impl AsyncFallbacks {
     }
 
     pub fn drain_ready(&mut self) -> Vec<FallbackResult> {
-        let results = self.inbox.as_ref().map_or_else(Vec::new, |inbox| inbox.drain());
+        let (results, drained_unresolved) = self.inbox.as_ref().map_or_else(|| (Vec::new(), 0), Inbox::drain);
         if !results.is_empty() {
             self.pending_jobs = self.pending_jobs.saturating_sub(results.len());
-            if self.pending_jobs == 0 { self.unresolved_pending = false; }
+            self.unresolved_jobs = self.unresolved_jobs.saturating_sub(drained_unresolved);
         }
         results
     }
 
     #[inline] pub fn pending_jobs(&self) -> usize { self.pending_jobs }
-    #[inline] pub fn has_unresolved_pending(&self) -> bool { self.unresolved_pending }
-    #[inline] pub fn mark_unresolved_pending(&mut self) { if self.pending_jobs > 0 { self.unresolved_pending = true; } }
-    #[inline] pub fn clear_unresolved_pending(&mut self) { self.unresolved_pending = false; }
+    #[inline] pub fn unresolved_jobs(&self) -> usize { self.unresolved_jobs }
+    #[inline] pub fn has_unresolved_pending(&self) -> bool { self.unresolved_jobs > 0 }
 
     /// Whether `slot`'s fonts are being loaded right now.
     #[inline]
@@ -419,17 +411,24 @@ impl AsyncFallbacks {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn enqueue(&mut self, job: FallbackJob) -> bool {
+    pub fn enqueue(&mut self, job: FallbackJob) -> bool { self.enqueue_with_unresolved(job, false) }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn enqueue_with_unresolved(&mut self, job: FallbackJob, unresolved: bool) -> bool {
         #[cfg(any(test, feature = "test-hooks"))]
         if self.fail_enqueue { return false; } else if self.defer_jobs_for_test {
             self.pending_jobs = self.pending_jobs.saturating_add(1);
+            if unresolved { self.unresolved_jobs = self.unresolved_jobs.saturating_add(1); }
             return true;
         }
         if !system_fonts_enabled() { return false; }
         let Some(waker) = self.waker.clone() else { return false; };
         let inbox = Arc::downgrade(self.inbox.get_or_insert_with(|| Arc::new(Inbox::new())));
-        let queued = dispatch_job(WorkItem { job, inbox, waker });
-        if queued { self.pending_jobs = self.pending_jobs.saturating_add(1); }
+        let queued = dispatch_job(WorkItem { job, inbox, waker, unresolved });
+        if queued {
+            self.pending_jobs = self.pending_jobs.saturating_add(1);
+            if unresolved { self.unresolved_jobs = self.unresolved_jobs.saturating_add(1); }
+        }
         queued
     }
 
@@ -441,12 +440,15 @@ impl AsyncFallbacks {
     }
 
     #[cfg(any(test, feature = "test-hooks"))] #[doc(hidden)]
-    pub fn push_for_test(&mut self, result: FallbackResult) {
-        let inbox = self.inbox.get_or_insert_with(|| Arc::new(Inbox::new()));
-        inbox.push(result);
-        if let Some(waker) = self.waker.as_ref() {
-            waker();
-        }
+    pub fn push_for_test(&mut self, result: FallbackResult) { self.push_for_test_with_unresolved(result, false); }
+
+    #[cfg(any(test, feature = "test-hooks"))] #[doc(hidden)]
+    pub fn push_unresolved_for_test(&mut self, result: FallbackResult) { self.push_for_test_with_unresolved(result, true); }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn push_for_test_with_unresolved(&mut self, result: FallbackResult, unresolved: bool) {
+        self.inbox.get_or_insert_with(|| Arc::new(Inbox::new())).push(result, unresolved);
+        if let Some(waker) = self.waker.as_ref() { waker(); }
     }
 }
 
@@ -455,6 +457,7 @@ pub struct WorkItem {
     pub job: FallbackJob,
     pub inbox: Weak<Inbox>,
     pub waker: AsyncWaker,
+    pub unresolved: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -462,40 +465,39 @@ static FALLBACK_WORKER: super::worker::OnDemandWorker<WorkItem> =
     super::worker::OnDemandWorker::new("rune-font-fallback");
 
 #[cfg(not(target_arch = "wasm32"))]
-fn notify_inbox(inbox: &Weak<Inbox>, waker: &AsyncWaker, result: FallbackResult) {
+fn notify_inbox(inbox: &Weak<Inbox>, waker: &AsyncWaker, result: FallbackResult, unresolved: bool) {
     if let Some(inbox) = inbox.upgrade() {
-        inbox.push(result);
+        inbox.push(result, unresolved);
         waker();
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn abort_work_item(item: WorkItem) {
-    notify_inbox(&item.inbox, &item.waker, super::dispatch::empty_fallback_result(&item.job));
+    notify_inbox(&item.inbox, &item.waker, super::dispatch::empty_fallback_result(&item.job), item.unresolved);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run_work_item(item: WorkItem) {
-    let WorkItem { job, inbox, waker } = item;
+    let WorkItem { job, inbox, waker, unresolved } = item;
     if !system_fonts_enabled() {
-        notify_inbox(&inbox, &waker, super::dispatch::empty_fallback_result(&job));
+        notify_inbox(&inbox, &waker, super::dispatch::empty_fallback_result(&job), unresolved);
         return;
     }
-    struct PanicAbort<'a>(&'a Weak<Inbox>, &'a AsyncWaker, Option<FallbackResult>);
+    struct PanicAbort<'a>(&'a Weak<Inbox>, &'a AsyncWaker, bool, Option<FallbackResult>);
     impl Drop for PanicAbort<'_> {
         fn drop(&mut self) {
-            if let Some(res) = self.2.take() {
+            if let Some(res) = self.3.take() {
                 let _ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    notify_inbox(self.0, self.1, res);
-                }))
-                .is_ok();
+                    notify_inbox(self.0, self.1, res, self.2);
+                })).is_ok();
             }
         }
     }
-    let mut guard = PanicAbort(&inbox, &waker, Some(super::dispatch::empty_fallback_result(&job)));
+    let mut guard = PanicAbort(&inbox, &waker, unresolved, Some(super::dispatch::empty_fallback_result(&job)));
     let result = run_job(job);
-    guard.2 = None;
-    notify_inbox(&inbox, &waker, result);
+    guard.3 = None;
+    notify_inbox(&inbox, &waker, result, unresolved);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -632,10 +634,8 @@ impl FontState {
 
     /// Lock-free check for whether any background-loaded system fallback fonts have arrived and
     /// are waiting to be registered on the next frame.
-    #[doc(hidden)]
-    pub fn async_fallbacks_ready(&self) -> bool {
-        self.fallbacks.async_load.is_ready()
-    }
+    #[doc(hidden)] pub fn async_fallbacks_ready(&self) -> bool { self.fallbacks.async_load.is_ready() }
+    #[doc(hidden)] pub fn async_fallbacks_unresolved(&self) -> bool { self.fallbacks.async_load.has_unresolved_pending() }
 
     /// Registers any background-loaded system fallback fonts that have arrived since the last
     /// frame (zero file I/O, pure in-memory registration from pre-mapped blobs). Drops shaped

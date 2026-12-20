@@ -216,6 +216,22 @@ impl FontState {
         sync_load: impl FnOnce(A) -> T,
         apply: impl FnOnce(&mut Self, T) -> bool,
     ) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.resolve_three_tier_with_unresolved(slot, arg, cached, true, make_job, sync_load, apply) }
+        #[cfg(target_arch = "wasm32")]
+        { self.resolve_three_tier_with_unresolved(slot, arg, cached, true, sync_load, apply) }
+    }
+
+    fn resolve_three_tier_with_unresolved<A, T>(
+        &mut self,
+        slot: Option<FallbackSlot>,
+        arg: A,
+        cached: Option<T>,
+        unresolved: bool,
+        #[cfg(not(target_arch = "wasm32"))] make_job: impl FnOnce(&mut Self, A) -> FallbackJob,
+        sync_load: impl FnOnce(A) -> T,
+        apply: impl FnOnce(&mut Self, T) -> bool,
+    ) -> bool {
         if let Some(data) = cached {
             self.with_shape_invalidation(|ts| apply(ts, data));
             return true;
@@ -228,24 +244,18 @@ impl FontState {
                     FallbackJob::Script { index, also_mono_scripts, .. } => Some((*index, *also_mono_scripts)),
                     _ => None,
                 };
-                if self.fallbacks.async_load.enqueue(job) {
-                    self.fallbacks.async_load.mark_unresolved_pending();
-                } else {
-                    if let Some(s) = slot {
-                        self.fallbacks.async_load.clear_pending(s);
-                    }
+                if !self.fallbacks.async_load.enqueue_with_unresolved(job, unresolved) {
+                    if let Some(s) = slot { self.fallbacks.async_load.clear_pending(s); }
                     if let Some((index, also_mono)) = script_rollback {
                         self.fallbacks.async_load.clear_script_pending(index);
-                        if also_mono {
-                            self.fallbacks.async_load.clear_pending(FallbackSlot::MonoScripts);
-                        }
+                        if also_mono { self.fallbacks.async_load.clear_pending(FallbackSlot::MonoScripts); }
                     }
                 }
             }
             return false;
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = slot;
+        let _ = (slot, unresolved);
         self.with_shape_invalidation(|ts| {
             let data = sync_load(arg);
             apply(ts, data)
@@ -385,15 +395,14 @@ impl FontState {
             Some((FontSource::Preloaded(entries), mono))
         });
         #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
-        let (had_unresolved, primary_covered) = if cached.is_none() && self.ensure_async_enabled() {
-            (self.fallbacks.async_load.has_unresolved_pending(), self.try_sync_windows_script_primary(index, ch))
-        } else {
-            (false, false)
-        };
-        self.resolve_three_tier(
+        let primary_covered = cached.is_none() && self.ensure_async_enabled() && self.try_sync_windows_script_primary(index, ch);
+        #[cfg(not(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))))]
+        let primary_covered = false;
+        self.resolve_three_tier_with_unresolved(
             None,
             (),
             cached,
+            !primary_covered,
             #[cfg(not(target_arch = "wasm32"))]
             |ts, ()| {
                 ts.fallbacks.async_load.mark_script_pending(index);
@@ -412,10 +421,6 @@ impl FontState {
             },
             |ts, (src, mono)| ts.finish_script(index, src, mono),
         );
-        #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
-        if primary_covered && !had_unresolved {
-            self.fallbacks.async_load.clear_unresolved_pending();
-        }
     }
 
     pub fn load_cjk_fallback_maybe_async(
@@ -447,7 +452,7 @@ impl FontState {
                     if cjk.is_empty() { return; }
                 }
                 None => {
-                    if self.try_sync_windows_cjk_primary(&fonts_dir, &mut cjk, locale, cjk_weights, attributes) { return; }
+                    if self.try_sync_windows_cjk_primary(&fonts_dir, &mut cjk, locale, attributes) { return; }
                 }
                 _ => {}
             }
@@ -641,12 +646,11 @@ impl FontState {
             self.system_mono = Some(Vec::new());
             return self.system_mono.as_deref().unwrap_or_default();
         }
-        #[cfg(any(target_vendor = "apple", windows))]
-        let had_unresolved = self.fallbacks.async_load.has_unresolved_pending();
-        if !self.resolve_three_tier(
+        if !self.resolve_three_tier_with_unresolved(
             Some(FallbackSlot::SystemMono),
             (),
             try_cached_system_mono().map(Ok),
+            false,
             #[cfg(not(target_arch = "wasm32"))]
             |_, ()| FallbackJob::SystemMono,
             |()| Err(()),
@@ -689,7 +693,6 @@ impl FontState {
                     names.extend(added.into_iter().filter_map(|id| self.fonts.family_name(id).map(|s| s.to_string())));
                 }
                 if !names.is_empty() {
-                    if !had_unresolved { self.fallbacks.async_load.clear_unresolved_pending(); }
                     self.system_mono = Some(names);
                     return self.system_mono.as_deref().unwrap_or_default();
                 }

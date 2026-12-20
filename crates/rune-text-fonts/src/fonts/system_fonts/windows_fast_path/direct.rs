@@ -219,8 +219,12 @@ impl FontState {
             if self.should_sync_windows_primary()
                 && !self.fallbacks.windows_fast.msyh.known().contains(MsyhWeights::REGULAR)
             {
-                self.fallbacks.windows_fast.direct_attempted |= MSYH.bit;
-                let primary = load_msyh_entries_in(&fonts_dir, MsyhWeights::REGULAR);
+                let primary = if (self.fallbacks.windows_fast.direct_attempted & MSYH.bit) != 0 {
+                    try_cached_msyh_entries_in(&fonts_dir, MsyhWeights::REGULAR).unwrap_or_default()
+                } else {
+                    self.fallbacks.windows_fast.direct_attempted |= MSYH.bit;
+                    load_msyh_entries_in(&fonts_dir, MsyhWeights::REGULAR)
+                };
                 self.apply_msyh_entries_and_filter(primary, MsyhWeights::REGULAR, cjk, attributes);
                 remaining = needed.difference(MsyhWeights::REGULAR);
                 if remaining.is_empty() {
@@ -229,16 +233,18 @@ impl FontState {
             }
             let unresolved = !cjk.is_empty();
             step_msyh(&mut self.fallbacks.windows_fast.msyh, MsyhEvent::Enqueue(remaining));
-            let queued = self.fallbacks.async_load.enqueue(FallbackJob::Cjk(Box::new(CjkJob {
-                chars: std::mem::take(cjk),
-                locale: locale.map(str::to_owned),
-                msyh_weights: remaining,
-                windows_fonts_dir: Some(fonts_dir),
-            })));
+            let queued = self.fallbacks.async_load.enqueue_with_unresolved(
+                FallbackJob::Cjk(Box::new(CjkJob {
+                    chars: std::mem::take(cjk),
+                    locale: locale.map(str::to_owned),
+                    msyh_weights: remaining,
+                    windows_fonts_dir: Some(fonts_dir),
+                })),
+                unresolved,
+            );
             if queued {
                 if unresolved {
                     self.has_unresolved_fallback = true;
-                    self.fallbacks.async_load.mark_unresolved_pending();
                 }
             } else {
                 self.fallbacks.windows_fast.msyh.clear_pending(remaining);
@@ -251,16 +257,35 @@ impl FontState {
         cjk.is_empty()
     }
 
+    fn queue_direct_family_upgrade(&mut self, spec: DirectFontSpec, family_name: Option<String>) {
+        if (self.fallbacks.windows_fast.direct_upgraded & spec.bit) != 0 {
+            return;
+        }
+        let Some(name) = family_name else {
+            return;
+        };
+        let lower = crate::fonts::aliases::to_lowercase_owned(&name);
+        if self.installed.contains(&lower) {
+            self.fallbacks.windows_fast.direct_upgraded |= spec.bit;
+            return;
+        }
+        if self.fallbacks.async_load.enqueue(FallbackJob::InstalledFamily { name }) {
+            self.installed.insert(lower.clone());
+            self.pending_installed.insert(lower);
+            self.fallbacks.windows_fast.direct_upgraded |= spec.bit;
+        }
+    }
+
     /// Before the first frame presents, synchronously maps the single primary upright CJK font
     /// for Traditional Chinese (`zh-TW`/`zh-HK`/`zh-MO`/`zh-Hant`), Japanese (`ja`), or Korean
-    /// (`ko`) from `fonts_dir`. Returns `true` when `cjk` is fully covered (keeping non-regular
-    /// weight upgrades on the async worker).
+    /// (`ko`) from `fonts_dir`. Always queues the full-family `InstalledFamily` upgrade once on
+    /// the async worker (with `unresolved = false`) because `coverage/load.rs` tracks on-demand
+    /// per-weight/style upgrades only for YaHei and Segoe UI.
     pub fn try_sync_windows_cjk_primary(
         &mut self,
         fonts_dir: &Path,
         cjk: &mut Vec<char>,
         locale: Option<&str>,
-        cjk_weights: MsyhWeights,
         attributes: Attributes,
     ) -> bool {
         if !self.ensure_async_enabled() || !rune_core::marks::counting() {
@@ -280,23 +305,14 @@ impl FontState {
             load_preloaded(&mut self.fonts, &mut self.family_aliases, &mut self.font_files, [entry]);
         let selected =
             select_preferred_family(&self.fonts, &self.family_aliases, &added, spec.preferred);
+        let upgrade_name =
+            selected.first().and_then(|&id| self.fonts.family_name(id)).map(|n| n.to_string());
         if !selected.is_empty() && self.record_system_cjk_ids(selected) {
             self.invalidate_for_system_fallback();
         }
-        let original = (!cjk_weights.difference(MsyhWeights::REGULAR).is_empty()).then(|| cjk.clone());
+        self.queue_direct_family_upgrade(spec, upgrade_name);
         self.filter_covered_system_cjk(cjk, attributes);
-        if cjk.is_empty() {
-            if let Some(chars) = original {
-                let _queued = self.fallbacks.async_load.enqueue(FallbackJob::Cjk(Box::new(CjkJob {
-                    chars,
-                    locale: locale.map(str::to_owned),
-                    msyh_weights: MsyhWeights::NONE,
-                    windows_fonts_dir: None,
-                })));
-            }
-            return true;
-        }
-        false
+        cjk.is_empty()
     }
 
     /// Resolves a pending `SegoeEffect::Load` request. Before the first frame presents, maps only
@@ -321,8 +337,12 @@ impl FontState {
             if self.should_sync_windows_primary()
                 && !self.fallbacks.windows_fast.segoe.known().contains(SegoeStyles::REGULAR)
             {
-                self.fallbacks.windows_fast.direct_attempted |= SEGOE.bit;
-                let primary = load_segoe_entries_in(fonts_dir, SegoeStyles::REGULAR);
+                let primary = if (self.fallbacks.windows_fast.direct_attempted & SEGOE.bit) != 0 {
+                    try_cached_segoe_entries_in(fonts_dir, SegoeStyles::REGULAR).unwrap_or_default()
+                } else {
+                    self.fallbacks.windows_fast.direct_attempted |= SEGOE.bit;
+                    load_segoe_entries_in(fonts_dir, SegoeStyles::REGULAR)
+                };
                 self.apply_segoe_entries_and_filter(primary, SegoeStyles::REGULAR, missing, attributes);
                 remaining = needed.difference(SegoeStyles::REGULAR);
                 with_text_symbols = allow_text_symbols
@@ -338,19 +358,19 @@ impl FontState {
                 &mut self.fallbacks.windows_fast.segoe,
                 SegoeEvent::Enqueue { styles: remaining, with_text_symbols },
             );
-            let queued = self.fallbacks.async_load.enqueue(FallbackJob::MissingChars(Box::new(
-                MissingCharsJob {
+            let queued = self.fallbacks.async_load.enqueue_with_unresolved(
+                FallbackJob::MissingChars(Box::new(MissingCharsJob {
                     chars: std::mem::take(missing),
                     locale: locale.map(str::to_owned),
                     windows_text_symbols: with_text_symbols,
                     windows_segoe_styles: remaining,
                     windows_fonts_dir: Some(fonts_dir.to_path_buf()),
-                },
-            )));
+                })),
+                unresolved,
+            );
             if queued {
                 if unresolved {
                     self.has_unresolved_fallback = true;
-                    self.fallbacks.async_load.mark_unresolved_pending();
                 }
             } else {
                 self.fallbacks
@@ -422,7 +442,7 @@ impl FontState {
         ) else {
             return false;
         };
-        let files_before = self.font_files.len();
+        let files_before = self.font_files.registered_len();
         let added =
             load_preloaded(&mut self.fonts, &mut self.family_aliases, &mut self.font_files, [entry]);
         let mut aliased = self.family_aliases.record_requested(&self.fonts, name, &added);
@@ -431,6 +451,6 @@ impl FontState {
                 select_preferred_family(&self.fonts, &self.family_aliases, &added, spec.preferred);
             aliased = self.family_aliases.record_requested(&self.fonts, name, &selected);
         }
-        !added.is_empty() || aliased || self.font_files.len() > files_before
+        !added.is_empty() || aliased || self.font_files.registered_len() > files_before
     }
 }
