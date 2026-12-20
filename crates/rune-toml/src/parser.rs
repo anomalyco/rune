@@ -1,5 +1,6 @@
 //! Strict TOML v1.0.0 iterative parser.
 
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -75,6 +76,16 @@ enum ValFrame {
     },
 }
 
+fn build_full_path(prefix: &[String], suffix: &[Cow<'_, str>]) -> Vec<String> {
+    let mut path = Vec::with_capacity(prefix.len() + suffix.len());
+    path.extend(prefix.iter().cloned());
+    for seg in suffix {
+        let key: &str = seg.as_ref();
+        path.push(String::from(key));
+    }
+    path
+}
+
 struct Parser<'a> {
     lex: Lexer<'a>,
     arena: Arena,
@@ -82,6 +93,7 @@ struct Parser<'a> {
     spans: Option<SpanIndex>,
     current_path: Vec<String>,
     active_section: Option<usize>,
+    keys_scratch: Vec<Cow<'a, str>>,
 }
 
 impl<'a> Parser<'a> {
@@ -105,6 +117,7 @@ impl<'a> Parser<'a> {
             spans,
             current_path: Vec::new(),
             active_section,
+            keys_scratch: Vec::new(),
         }
     }
 
@@ -127,7 +140,7 @@ impl<'a> Parser<'a> {
         let brackets = if is_aot { 2 } else { 1 };
         self.lex.advance(brackets);
         self.lex.skip_ws();
-        let (keys, _) = self.lex.scan_key()?;
+        self.lex.scan_key_into(&mut self.keys_scratch)?;
         self.lex.skip_ws();
         let close_ok = if is_aot {
             self.lex.peek() == Some(b']') && self.lex.peek_at(1) == Some(b']')
@@ -143,18 +156,23 @@ impl<'a> Parser<'a> {
 
         let (table_idx, in_aot) = self
             .arena
-            .open_header(&keys, is_aot)
+            .open_header(&self.keys_scratch, is_aot)
             .map_err(|kind| self.lex.err(kind, open))?;
         self.current_table = table_idx;
-        self.current_path.clear();
-        self.current_path.extend(keys.iter().cloned());
         self.active_section = None;
 
         if let Some(spans) = &mut self.spans {
+            self.current_path.clear();
+            self.current_path.reserve(self.keys_scratch.len());
+            for seg in &self.keys_scratch {
+                let key: &str = seg.as_ref();
+                self.current_path.push(String::from(key));
+            }
+            let path = self.keys_scratch.drain(..).map(Cow::into_owned).collect();
             let header_line = line_span_of(self.lex.input(), Span::new(open, close_end));
             let idx = spans.sections.len();
             spans.sections.push(SectionSpan {
-                path: keys,
+                path,
                 header_line: Some(header_line),
                 last_entry_end: header_line.end,
                 in_aot: is_aot || in_aot,
@@ -166,7 +184,7 @@ impl<'a> Parser<'a> {
 
     fn parse_top_keyval(&mut self) -> Result<(), TomlError> {
         let stmt_start = self.lex.pos();
-        let (mut keys, _) = self.lex.scan_key()?;
+        self.lex.scan_key_into(&mut self.keys_scratch)?;
         self.lex.skip_ws();
         if self.lex.peek() != Some(b'=') {
             return Err(self.lex.err(TomlErrorKind::ExpectedEquals, self.lex.pos()));
@@ -176,23 +194,28 @@ impl<'a> Parser<'a> {
 
         let (target_table, target_depth) = self
             .arena
-            .resolve_dotted_target(self.current_table, &keys)
+            .resolve_dotted_target(self.current_table, &self.keys_scratch)
             .map_err(|kind| self.lex.err(kind, stmt_start))?;
         let in_aot = self.arena.table_in_aot(target_table);
         let full_path = if self.spans.is_some() && !in_aot {
-            let mut path = Vec::with_capacity(self.current_path.len() + keys.len());
-            path.extend(self.current_path.iter().cloned());
-            path.extend(keys.iter().cloned());
-            Some(path)
+            Some(build_full_path(&self.current_path, &self.keys_scratch))
         } else {
             None
         };
+        let value_path = if self.spans.is_some() && self.lex.peek() == Some(b'{') {
+            full_path.clone()
+        } else {
+            None
+        };
+        let Some(leaf_key) = self.keys_scratch.pop() else {
+            return Err(self.lex.err(TomlErrorKind::ExpectedKey, stmt_start));
+        };
 
-        let (val_node, val_span) = self.parse_value(target_depth, full_path.clone(), in_aot)?;
+        let (val_node, val_span) = self.parse_value(target_depth, value_path, in_aot)?;
         self.lex.expect_eol_or_eof()?;
 
-        let leaf_key = keys.pop().expect("scan_key returns non-empty keys");
-        self.arena.table_insert(target_table, leaf_key, val_node);
+        self.arena
+            .table_insert(target_table, leaf_key.into_owned(), val_node);
 
         if let Some(spans) = &mut self.spans {
             let line_span = line_span_of(self.lex.input(), Span::new(stmt_start, val_span.end));
@@ -219,7 +242,7 @@ impl<'a> Parser<'a> {
         table_path: &[String],
     ) -> Result<PendingInlineEntry, TomlError> {
         let stmt_start = self.lex.pos();
-        let (mut keys, _) = self.lex.scan_key()?;
+        self.lex.scan_key_into(&mut self.keys_scratch)?;
         self.lex.skip_ws();
         if self.lex.peek() != Some(b'=') {
             return Err(self.lex.err(TomlErrorKind::ExpectedEquals, self.lex.pos()));
@@ -231,20 +254,19 @@ impl<'a> Parser<'a> {
         }
         let (target_table, _) = self
             .arena
-            .resolve_dotted_target(tbl_node, &keys)
+            .resolve_dotted_target(tbl_node, &self.keys_scratch)
             .map_err(|kind| self.lex.err(kind, stmt_start))?;
         let full_path = if span_idx.is_some() {
-            let mut path = Vec::with_capacity(table_path.len() + keys.len());
-            path.extend(table_path.iter().cloned());
-            path.extend(keys.iter().cloned());
-            path
+            build_full_path(table_path, &self.keys_scratch)
         } else {
             Vec::new()
         };
-        let leaf_key = keys.pop().expect("scan_key returns non-empty keys");
+        let Some(leaf_key) = self.keys_scratch.pop() else {
+            return Err(self.lex.err(TomlErrorKind::ExpectedKey, stmt_start));
+        };
         Ok(PendingInlineEntry {
             target_table,
-            leaf_key,
+            leaf_key: leaf_key.into_owned(),
             full_path,
             stmt_start,
         })
@@ -326,7 +348,11 @@ impl<'a> Parser<'a> {
                         _ => {
                             let entry = self.start_inline_entry(node_idx, span_idx, &table_path)?;
                             next_depth = self.arena.table_depth(entry.target_table);
-                            next_path = span_idx.map(|_| entry.full_path.clone());
+                            next_path = if span_idx.is_some() && self.lex.peek() == Some(b'{') {
+                                Some(entry.full_path.clone())
+                            } else {
+                                None
+                            };
                             frames.push(ValFrame::InlineTable {
                                 node_idx,
                                 start: val_start,
@@ -436,7 +462,11 @@ impl<'a> Parser<'a> {
                                 let new_entry = self.start_inline_entry(tbl_node, s_idx, path)?;
                                 next_depth = self.arena.table_depth(new_entry.target_table);
                                 next_in_aot = parent_in_aot;
-                                next_path = s_idx.map(|_| new_entry.full_path.clone());
+                                next_path = if s_idx.is_some() && self.lex.peek() == Some(b'{') {
+                                    Some(new_entry.full_path.clone())
+                                } else {
+                                    None
+                                };
                                 *entry = new_entry;
                                 continue 'value;
                             }
@@ -458,6 +488,139 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    use crate::error::TomlErrorKind;
+    use crate::value::Value;
+
+    use super::{ParseOptions, parse, parse_indexed};
+
+    fn assert_path(actual: &[String], expected: &[&str]) {
+        let borrowed: Vec<&str> = actual.iter().map(String::as_str).collect();
+        assert_eq!(borrowed.as_slice(), expected);
+    }
+
+    #[test]
+    fn repeated_dotted_keys_and_parse_indexed_parity() {
+        let doc = concat!(
+            "# leading comment spanning multiple 8-byte SWAR chunks\twith café\r\n",
+            "alpha_beta_gamma_delta = \"unquoted-style-long-value-0123456789\"\n",
+            "'literal_key_0123456789' = 'literal_val_0123456789\\n'\n",
+            "\"escaped\\\"key\\nline\" = 7\n",
+            "a.b.c = 1\n",
+            "a.b.d = 2\n",
+            "a.e = [10, { inside_arr = true }]\n",
+            "empty_inline = {}\n",
+            "cfg = { x = 1, p.q = 2, p.r = 3, nested = { deep = 'ok' } }\n",
+            "[pkg.meta.one]\n",
+            "k = 11\n",
+            "[pkg.meta.two]\n",
+            "k = 22\n",
+            "[[items]]\n",
+            "name = \"first\"\n",
+            "[[items]]\n",
+            "name = \"second\"\n",
+        );
+
+        let plain = parse(doc);
+        let indexed = parse_indexed(doc, ParseOptions::default());
+        assert!(plain.is_ok(), "parse failed: {plain:?}");
+        assert!(indexed.is_ok(), "parse_indexed failed: {indexed:?}");
+        if let (Ok(root), Ok((idx_root, spans))) = (plain, indexed) {
+            assert_eq!(root, idx_root);
+            assert_eq!(
+                root.get_path(&["a", "b", "c"]).and_then(Value::as_integer),
+                Some(1)
+            );
+            assert_eq!(
+                root.get_path(&["a", "b", "d"]).and_then(Value::as_integer),
+                Some(2)
+            );
+            assert_eq!(
+                root.get("escaped\"key\nline").and_then(Value::as_integer),
+                Some(7)
+            );
+            assert_eq!(
+                root.get_path(&["cfg", "nested", "deep"])
+                    .and_then(Value::as_str),
+                Some("ok")
+            );
+            assert_eq!(
+                root.get_path(&["pkg", "meta", "two", "k"])
+                    .and_then(Value::as_integer),
+                Some(22)
+            );
+
+            assert_eq!(spans.sections.len(), 5);
+            assert_path(&spans.sections[0].path, &[]);
+            assert_path(&spans.sections[1].path, &["pkg", "meta", "one"]);
+            assert_path(&spans.sections[2].path, &["pkg", "meta", "two"]);
+            assert_path(&spans.sections[3].path, &["items"]);
+            assert!(spans.sections[3].in_aot);
+            assert_path(&spans.sections[4].path, &["items"]);
+            assert!(spans.sections[4].in_aot);
+
+            assert_eq!(spans.inline_tables.len(), 3);
+            assert_path(&spans.inline_tables[0].path, &["empty_inline"]);
+            assert!(spans.inline_tables[0].entries.is_empty());
+            assert_path(&spans.inline_tables[1].path, &["cfg"]);
+            assert_eq!(spans.inline_tables[1].entries.len(), 4);
+            assert_path(&spans.inline_tables[2].path, &["cfg", "nested"]);
+            assert_eq!(spans.inline_tables[2].entries.len(), 1);
+
+            let bytes = doc.as_bytes();
+            for it in &spans.inline_tables {
+                assert_eq!(bytes[it.open_brace], b'{');
+                assert_eq!(bytes[it.close_brace], b'}');
+            }
+
+            let entry_paths: Vec<Vec<&str>> = spans
+                .entries
+                .iter()
+                .map(|e| e.path.iter().map(String::as_str).collect())
+                .collect();
+            assert!(entry_paths.iter().any(|p| p.as_slice() == ["a", "b", "d"]));
+            assert!(
+                entry_paths
+                    .iter()
+                    .any(|p| p.as_slice() == ["cfg", "nested", "deep"])
+            );
+            assert!(
+                !entry_paths
+                    .iter()
+                    .any(|p| p.as_slice() == ["items", "name"])
+            );
+        }
+    }
+
+    #[test]
+    fn dotted_key_and_header_error_parity() {
+        let cases = [
+            ("a.b = 1\na.b = 2\n", TomlErrorKind::DuplicateKey, 8),
+            ("[a.b]\n[a.b]\n", TomlErrorKind::DuplicateTable, 6),
+            (
+                "a = { b = 1 }\na.c = 2\n",
+                TomlErrorKind::ImmutableInlineTable,
+                14,
+            ),
+            ("a = 1\n[a.b]\n", TomlErrorKind::RedefinedTable, 6),
+            ("\"\"\"a\"\"\" = 1\n", TomlErrorKind::MultilineKey, 0),
+        ];
+        for (input, kind, offset) in cases {
+            let err = parse(input).err();
+            assert!(err.is_some(), "expected error for {input:?}");
+            if let Some(found) = err {
+                assert_eq!(found.kind, kind, "input: {input:?}");
+                assert_eq!(found.offset, offset, "input: {input:?}");
+            }
+            assert_eq!(parse_indexed(input, ParseOptions::default()).err(), err);
         }
     }
 }
