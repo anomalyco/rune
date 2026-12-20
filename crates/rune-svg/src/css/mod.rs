@@ -80,8 +80,12 @@ impl Stylesheet {
 
         // 1. Presentation attributes.
         for a in doc.attrs(node) {
-            if a.ns == NsKind::Svg && is_presentation_attr(&a.local) {
-                props.insert(a.local.clone(), a.value.clone());
+            if a.ns != NsKind::Svg {
+                continue;
+            }
+            let local = doc.str(a.local);
+            if is_presentation_attr(local) {
+                props.insert(local.into(), doc.str(a.value).into());
             }
         }
 

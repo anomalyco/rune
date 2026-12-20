@@ -1,12 +1,14 @@
 //! Iterative zero-recursion XML DOM arena and SVG root viewport / `viewBox` / `preserveAspectRatio` resolver.
 
+mod arena;
 pub(crate) mod entity;
 pub(crate) mod scan;
 
 use crate::geom::Transform;
 
 use crate::limits::{CompileBudget, SvgError};
-use scan::{RawAttr, XmlScanner, XmlToken};
+use arena::{MAX_ARENA_LEN, parse_into};
+pub(crate) use arena::XmlStr;
 
 pub(crate) const SVG_NS: &str = "http://www.w3.org/2000/svg";
 pub(crate) const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
@@ -23,27 +25,28 @@ pub(crate) enum NsKind {
     Other,
 }
 
-/// An XML attribute stored on an element node.
-#[derive(Clone, Debug)]
+/// An XML attribute stored in [`XmlDoc`]'s flat attribute arena.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct XmlAttr {
     pub(crate) ns: NsKind,
-    pub(crate) local: Box<str>,
-    pub(crate) value: Box<str>,
+    pub(crate) local: XmlStr,
+    pub(crate) value: XmlStr,
 }
 
 /// Kind of node in [`XmlDoc`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum NodeKind {
     Element {
         ns: NsKind,
-        tag: Box<str>,
-        attrs: Vec<XmlAttr>,
+        tag: XmlStr,
+        attrs_start: u32,
+        attrs_len: u32,
     },
-    Text(Box<str>),
+    Text(XmlStr),
 }
 
 /// Arena-allocated XML node (zero recursive `Drop`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct XmlNode {
     pub(crate) kind: NodeKind,
     pub(crate) parent: Option<NodeId>,
@@ -53,9 +56,26 @@ pub(crate) struct XmlNode {
     pub(crate) next_sibling: Option<NodeId>,
 }
 
-/// Parsed XML document stored in a flat arena.
+impl XmlNode {
+    #[inline]
+    fn new(kind: NodeKind, parent: Option<NodeId>) -> Self {
+        Self {
+            kind,
+            parent,
+            first_child: None,
+            last_child: None,
+            prev_sibling: None,
+            next_sibling: None,
+        }
+    }
+}
+
+/// Parsed XML document stored in flat `source`, `unescaped`, `attrs`, and `nodes` arenas.
 #[derive(Clone, Debug)]
 pub(crate) struct XmlDoc {
+    source: Box<str>,
+    unescaped: String,
+    attrs: Vec<XmlAttr>,
     pub(crate) nodes: Vec<XmlNode>,
     pub(crate) root: NodeId,
 }
@@ -63,231 +83,33 @@ pub(crate) struct XmlDoc {
 impl XmlDoc {
     /// Parses an SVG XML document iteratively while enforcing `budget.max_xml_depth` and `budget.max_nodes`.
     pub(crate) fn parse(input: &str, budget: &mut CompileBudget) -> Result<Self, SvgError> {
-        let mut scanner = XmlScanner::new(input, budget.max_bytes);
-        let mut nodes: Vec<XmlNode> = Vec::new();
-        let mut stack: Vec<(NodeId, Box<str>, Box<str>, Vec<(Box<str>, NsKind)>)> = Vec::new();
-        let mut root: Option<NodeId> = None;
-
-        while let Some(tok) = scanner.next_token()? {
-            match tok {
-                XmlToken::OpenTag {
-                    prefix,
-                    local,
-                    attrs,
-                    self_closing,
-                } => {
-                    // Check XML container nesting depth (root <svg> is 0; up to max_xml_depth
-                    // nested open containers inside root, plus leaf self-closing elements inside them).
-                    let limit = if self_closing {
-                        budget.max_xml_depth + 1
-                    } else {
-                        budget.max_xml_depth
-                    };
-                    if stack.len() > limit {
-                        return Err(SvgError::new(format!(
-                            "SVG exceeds maximum nesting depth of {}",
-                            budget.max_xml_depth
-                        )));
-                    }
-                    budget.charge_nodes(1)?;
-
-                    let mut ns_bindings = stack
-                        .last()
-                        .map(|(_, _, _, b)| b.clone())
-                        .unwrap_or_default();
-                    for a in &attrs {
-                        if a.prefix.is_empty() && a.local.as_ref() == "xmlns" {
-                            let kind = classify_ns(&a.value);
-                            set_ns_binding(&mut ns_bindings, "", kind);
-                        } else if a.prefix.as_ref() == "xmlns" {
-                            let kind = classify_ns(&a.value);
-                            set_ns_binding(&mut ns_bindings, &a.local, kind);
-                        }
-                    }
-                    let elem_ns = if prefix.is_empty() {
-                        lookup_ns(&ns_bindings, "").unwrap_or(NsKind::Svg)
-                    } else {
-                        lookup_ns(&ns_bindings, &prefix).unwrap_or(NsKind::Other)
-                    };
-
-                    let resolved_attrs = resolve_attrs(attrs, &ns_bindings);
-                    let id = nodes.len() as NodeId;
-                    let parent = stack.last().map(|(pid, _, _, _)| *pid);
-                    nodes.push(XmlNode {
-                        kind: NodeKind::Element {
-                            ns: elem_ns,
-                            tag: local.clone(),
-                            attrs: resolved_attrs,
-                        },
-                        parent,
-                        first_child: None,
-                        last_child: None,
-                        prev_sibling: None,
-                        next_sibling: None,
-                    });
-                    if let Some(pid) = parent {
-                        link_child(&mut nodes, pid, id);
-                    } else if root.is_none() {
-                        root = Some(id);
-                    } else {
-                        return Err(SvgError::new("SVG: multiple root XML elements"));
-                    }
-                    if !self_closing {
-                        stack.push((id, prefix, local, ns_bindings));
-                    }
-                }
-                XmlToken::CloseTag { prefix, local } => {
-                    let Some((_, open_p, open_l, _)) = stack.pop() else {
-                        return Err(SvgError::new("SVG: unexpected closing XML tag"));
-                    };
-                    if open_p != prefix || open_l != local {
-                        return Err(SvgError::new("SVG: mismatched closing XML tag"));
-                    }
-                }
-                XmlToken::Text(text) => {
-                    if let Some(&(pid, _, _, _)) = stack.last() {
-                        if !text.is_empty() {
-                            budget.charge_nodes(1)?;
-                            let id = nodes.len() as NodeId;
-                            nodes.push(XmlNode {
-                                kind: NodeKind::Text(text.into_boxed_str()),
-                                parent: Some(pid),
-                                first_child: None,
-                                last_child: None,
-                                prev_sibling: None,
-                                next_sibling: None,
-                            });
-                            link_child(&mut nodes, pid, id);
-                        }
-                    } else if !text.trim().is_empty() {
-                        return Err(SvgError::new("SVG: unexpected text outside root element"));
-                    }
-                }
-            }
-        }
-
-        if !stack.is_empty() {
-            return Err(SvgError::new("SVG: unclosed XML element"));
-        }
-        let root = root.ok_or_else(|| SvgError::new("SVG: empty XML document"))?;
-        Ok(Self { nodes, root })
+        Self::from_input(input, budget, false)
     }
 
     /// Parses an SVG inner fragment (without an outer `<svg>` wrapper) directly under a synthetic
-    /// root `<svg>` node with zero string allocation or XML rewriting.
+    /// root `<svg>` node without rewriting the XML into a wrapper `<svg>` string.
     pub(crate) fn parse_fragment(input: &str, budget: &mut CompileBudget) -> Result<Self, SvgError> {
-        let mut scanner = XmlScanner::new(input, budget.max_bytes);
-        let mut nodes: Vec<XmlNode> = vec![XmlNode {
-            kind: NodeKind::Element {
-                ns: NsKind::Svg,
-                tag: "svg".into(),
-                attrs: Vec::new(),
-            },
-            parent: None,
-            first_child: None,
-            last_child: None,
-            prev_sibling: None,
-            next_sibling: None,
-        }];
-        let mut stack: Vec<(NodeId, Box<str>, Box<str>, Vec<(Box<str>, NsKind)>)> = vec![(
-            0,
-            "".into(),
-            "svg".into(),
-            vec![("xlink".into(), NsKind::Xlink)],
-        )];
+        Self::from_input(input, budget, true)
+    }
 
-        while let Some(tok) = scanner.next_token()? {
-            match tok {
-                XmlToken::OpenTag {
-                    prefix,
-                    local,
-                    attrs,
-                    self_closing,
-                } => {
-                    let limit = if self_closing {
-                        budget.max_xml_depth + 1
-                    } else {
-                        budget.max_xml_depth
-                    };
-                    if stack.len() > limit {
-                        return Err(SvgError::new(format!(
-                            "SVG exceeds maximum nesting depth of {}",
-                            budget.max_xml_depth
-                        )));
-                    }
-                    budget.charge_nodes(1)?;
-                    let mut ns_bindings = stack
-                        .last()
-                        .map(|(_, _, _, b)| b.clone())
-                        .unwrap_or_default();
-                    for a in &attrs {
-                        if a.prefix.is_empty() && a.local.as_ref() == "xmlns" {
-                            set_ns_binding(&mut ns_bindings, "", classify_ns(&a.value));
-                        } else if a.prefix.as_ref() == "xmlns" {
-                            set_ns_binding(&mut ns_bindings, &a.local, classify_ns(&a.value));
-                        }
-                    }
-                    let elem_ns = if prefix.is_empty() {
-                        lookup_ns(&ns_bindings, "").unwrap_or(NsKind::Svg)
-                    } else {
-                        lookup_ns(&ns_bindings, &prefix).unwrap_or(NsKind::Other)
-                    };
-                    let resolved_attrs = resolve_attrs(attrs, &ns_bindings);
-                    let id = nodes.len() as NodeId;
-                    let parent = stack.last().map(|(pid, _, _, _)| *pid);
-                    nodes.push(XmlNode {
-                        kind: NodeKind::Element {
-                            ns: elem_ns,
-                            tag: local.clone(),
-                            attrs: resolved_attrs,
-                        },
-                        parent,
-                        first_child: None,
-                        last_child: None,
-                        prev_sibling: None,
-                        next_sibling: None,
-                    });
-                    if let Some(pid) = parent {
-                        link_child(&mut nodes, pid, id);
-                    }
-                    if !self_closing {
-                        stack.push((id, prefix, local, ns_bindings));
-                    }
-                }
-                XmlToken::CloseTag { prefix, local } => {
-                    if stack.len() <= 1 {
-                        return Err(SvgError::new("SVG: unexpected closing XML tag"));
-                    }
-                    let Some((_, open_p, open_l, _)) = stack.pop() else {
-                        return Err(SvgError::new("SVG: unexpected closing XML tag"));
-                    };
-                    if open_p != prefix || open_l != local {
-                        return Err(SvgError::new("SVG: mismatched closing XML tag"));
-                    }
-                }
-                XmlToken::Text(text) => {
-                    if !text.is_empty()
-                        && let Some(&(pid, _, _, _)) = stack.last()
-                    {
-                        budget.charge_nodes(1)?;
-                        let id = nodes.len() as NodeId;
-                        nodes.push(XmlNode {
-                            kind: NodeKind::Text(text.into_boxed_str()),
-                            parent: Some(pid),
-                            first_child: None,
-                            last_child: None,
-                            prev_sibling: None,
-                            next_sibling: None,
-                        });
-                        link_child(&mut nodes, pid, id);
-                    }
-                }
-            }
+    fn from_input(
+        input: &str,
+        budget: &mut CompileBudget,
+        fragment: bool,
+    ) -> Result<Self, SvgError> {
+        let stripped = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+        if stripped.len() > MAX_ARENA_LEN {
+            return Err(SvgError::new("SVG is too large"));
         }
-        if stack.len() != 1 {
-            return Err(SvgError::new("SVG: unclosed XML element"));
-        }
-        Ok(Self { nodes, root: 0 })
+        let source: Box<str> = stripped.into();
+        let parsed = parse_into(&source, budget, fragment)?;
+        Ok(Self {
+            source,
+            unescaped: parsed.unescaped,
+            attrs: parsed.attrs,
+            nodes: parsed.nodes,
+            root: parsed.root,
+        })
     }
 
     /// When a fragment consists solely of a single root `<svg ...>...</svg>` element (ignoring
@@ -296,14 +118,18 @@ impl XmlDoc {
     pub(crate) fn unwrap_single_svg_root(&mut self) {
         let mut only_svg: Option<NodeId> = None;
         for cid in self.children(self.root) {
-            match &self.nodes[cid as usize].kind {
-                NodeKind::Element { ns: NsKind::Svg, tag, .. } if tag.as_ref() == "svg" => {
+            match self.nodes[cid as usize].kind {
+                NodeKind::Element {
+                    ns: NsKind::Svg,
+                    tag,
+                    ..
+                } if self.str(tag) == "svg" => {
                     if only_svg.is_some() {
                         return;
                     }
                     only_svg = Some(cid);
                 }
-                NodeKind::Text(t) if t.trim().is_empty() => {}
+                NodeKind::Text(t) if self.str(t).trim().is_empty() => {}
                 _ => return,
             }
         }
@@ -313,6 +139,12 @@ impl XmlDoc {
         }
     }
 
+    /// Resolves an [`XmlStr`] handle against `source` or `unescaped`.
+    #[inline]
+    pub(crate) fn str(&self, s: XmlStr) -> &str {
+        s.resolve(&self.source, &self.unescaped)
+    }
+
     #[inline]
     pub(crate) fn node(&self, id: NodeId) -> &XmlNode {
         &self.nodes[id as usize]
@@ -320,8 +152,8 @@ impl XmlDoc {
 
     #[inline]
     pub(crate) fn element_tag(&self, id: NodeId) -> Option<(NsKind, &str)> {
-        match &self.nodes[id as usize].kind {
-            NodeKind::Element { ns, tag, .. } => Some((*ns, tag.as_ref())),
+        match self.nodes[id as usize].kind {
+            NodeKind::Element { ns, tag, .. } => Some((ns, self.str(tag))),
             NodeKind::Text(_) => None,
         }
     }
@@ -329,7 +161,7 @@ impl XmlDoc {
     #[inline]
     pub(crate) fn is_svg_element(&self, id: NodeId) -> bool {
         matches!(
-            &self.nodes[id as usize].kind,
+            self.nodes[id as usize].kind,
             NodeKind::Element {
                 ns: NsKind::Svg,
                 ..
@@ -339,8 +171,15 @@ impl XmlDoc {
 
     #[inline]
     pub(crate) fn attrs(&self, id: NodeId) -> &[XmlAttr] {
-        match &self.nodes[id as usize].kind {
-            NodeKind::Element { attrs, .. } => attrs,
+        match self.nodes[id as usize].kind {
+            NodeKind::Element {
+                attrs_start,
+                attrs_len,
+                ..
+            } => {
+                let start = attrs_start as usize;
+                &self.attrs[start..start + attrs_len as usize]
+            }
             NodeKind::Text(_) => &[],
         }
     }
@@ -349,16 +188,16 @@ impl XmlDoc {
     pub(crate) fn attr(&self, id: NodeId, name: &str) -> Option<&str> {
         self.attrs(id)
             .iter()
-            .find(|a| a.ns == NsKind::Svg && a.local.as_ref() == name)
-            .map(|a| a.value.as_ref())
+            .find(|a| a.ns == NsKind::Svg && self.str(a.local) == name)
+            .map(|a| self.str(a.value))
     }
 
     /// Gets `xml:space` or another `xml:*` attribute.
     pub(crate) fn xml_attr(&self, id: NodeId, name: &str) -> Option<&str> {
         self.attrs(id)
             .iter()
-            .find(|a| a.ns == NsKind::Xml && a.local.as_ref() == name)
-            .map(|a| a.value.as_ref())
+            .find(|a| a.ns == NsKind::Xml && self.str(a.local) == name)
+            .map(|a| self.str(a.value))
     }
 
     /// SVG 2 `href` precedence: unprefixed `href` first, then `xlink:href`.
@@ -366,14 +205,14 @@ impl XmlDoc {
         let attrs = self.attrs(id);
         if let Some(a) = attrs
             .iter()
-            .find(|a| a.ns == NsKind::Svg && a.local.as_ref() == "href")
+            .find(|a| a.ns == NsKind::Svg && self.str(a.local) == "href")
         {
-            return Some(a.value.as_ref());
+            return Some(self.str(a.value));
         }
         attrs
             .iter()
-            .find(|a| a.ns == NsKind::Xlink && a.local.as_ref() == "href")
-            .map(|a| a.value.as_ref())
+            .find(|a| a.ns == NsKind::Xlink && self.str(a.local) == "href")
+            .map(|a| self.str(a.value))
     }
 
     /// Iterates direct children of `parent`.
@@ -398,12 +237,13 @@ impl XmlDoc {
             stack.push(c);
         }
         while let Some(id) = stack.pop() {
-            match &self.nodes[id as usize].kind {
+            match self.nodes[id as usize].kind {
                 NodeKind::Text(t) => {
-                    if out.len().saturating_add(t.len()) > limit {
+                    let text = self.str(t);
+                    if out.len().saturating_add(text.len()) > limit {
                         return Err(SvgError::new("SVG text content exceeds maximum budget"));
                     }
-                    out.push_str(t);
+                    out.push_str(text);
                 }
                 NodeKind::Element { .. } => {
                     let mut c = self.nodes[id as usize].first_child;
@@ -435,62 +275,6 @@ impl Iterator for ChildIter<'_> {
         self.cur = self.doc.nodes[id as usize].next_sibling;
         Some(id)
     }
-}
-
-fn link_child(nodes: &mut [XmlNode], parent: NodeId, child: NodeId) {
-    if let Some(last) = nodes[parent as usize].last_child {
-        nodes[last as usize].next_sibling = Some(child);
-        nodes[child as usize].prev_sibling = Some(last);
-    } else {
-        nodes[parent as usize].first_child = Some(child);
-    }
-    nodes[parent as usize].last_child = Some(child);
-}
-
-fn classify_ns(uri: &str) -> NsKind {
-    match uri {
-        SVG_NS => NsKind::Svg,
-        XLINK_NS => NsKind::Xlink,
-        "http://www.w3.org/XML/1998/namespace" => NsKind::Xml,
-        _ => NsKind::Other,
-    }
-}
-
-fn set_ns_binding(bindings: &mut Vec<(Box<str>, NsKind)>, prefix: &str, kind: NsKind) {
-    if let Some(slot) = bindings.iter_mut().find(|(p, _)| p.as_ref() == prefix) {
-        slot.1 = kind;
-    } else {
-        bindings.push((prefix.into(), kind));
-    }
-}
-
-fn lookup_ns(bindings: &[(Box<str>, NsKind)], prefix: &str) -> Option<NsKind> {
-    bindings
-        .iter()
-        .find(|(p, _)| p.as_ref() == prefix)
-        .map(|(_, k)| *k)
-}
-
-fn resolve_attrs(raw: Vec<RawAttr>, bindings: &[(Box<str>, NsKind)]) -> Vec<XmlAttr> {
-    let mut out = Vec::with_capacity(raw.len());
-    for a in raw {
-        if (a.prefix.is_empty() && a.local.as_ref() == "xmlns") || a.prefix.as_ref() == "xmlns" {
-            continue;
-        }
-        let ns = if a.prefix.is_empty() {
-            NsKind::Svg
-        } else if a.prefix.as_ref() == "xml" {
-            NsKind::Xml
-        } else {
-            lookup_ns(bindings, &a.prefix).unwrap_or(NsKind::Other)
-        };
-        out.push(XmlAttr {
-            ns,
-            local: a.local,
-            value: a.value,
-        });
-    }
-    out
 }
 
 /// SVG `viewBox` rectangle `[x, y, width, height]` with positive finite `width` and `height`.

@@ -612,12 +612,12 @@ pub(crate) fn charge_text_subtree_budgets(
 ) -> Result<(), SvgError> {
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
-        match &doc.node(id).kind {
+        match doc.node(id).kind {
             crate::xml::NodeKind::Text(t) => {
-                budget.charge_text_bytes_at_depth(t.len(), sub_depth)?;
+                budget.charge_text_bytes_at_depth(doc.str(t).len(), sub_depth)?;
             }
             crate::xml::NodeKind::Element { ns, tag, .. } => {
-                if *ns == NsKind::Svg && tag.as_ref() == "tref" {
+                if ns == NsKind::Svg && doc.str(tag) == "tref" {
                     let bytes = if let Some(href) = doc.href(id)
                         && let Some(tid) = href.trim().strip_prefix('#')
                         && let Some(target) = defs.get(tid)
