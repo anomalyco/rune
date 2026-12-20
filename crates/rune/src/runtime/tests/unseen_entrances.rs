@@ -60,6 +60,9 @@ fn typing_beside_mounted_scroll_list_avoids_per_offscreen_built_matches_scans() 
             .h(120.0)
             .shrink_by(0.0)
             .scroll(ScrollSpec { stick_bottom: false });
+        // Flip leaf fill on edit so `plain_reuse` cannot pack the rows into clean-apply spans
+        // and let `unseen_before_and_after` short-circuit before scanning offscreen descendants.
+        let leaf_fill = if s.edit.text.is_empty() { Color::WHITE } else { Color::BLACK };
         for i in 0..128 {
             vp = vp.child(
                 col()
@@ -67,7 +70,7 @@ fn typing_beside_mounted_scroll_list_avoids_per_offscreen_built_matches_scans() 
                     .w_full()
                     .h(40.0)
                     .shrink_by(0.0)
-                    .child(el().key(format!("leaf-{i}")).size(10.0, 10.0).fill(Color::WHITE)),
+                    .child(el().key(format!("leaf-{i}")).size(10.0, 10.0).fill(leaf_fill)),
             );
         }
         col()
