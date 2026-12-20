@@ -1,6 +1,7 @@
 //! Flowcharts: the parser for `graph`/`flowchart` sources and their drawing on [`crate::layout::draw`].
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use rune::Color;
 
@@ -18,6 +19,35 @@ mod lex;
 
 pub(crate) use lex::{ident, link, shape};
 use lex::{NodeRef, group};
+
+const FX_MUL: u64 = 0xf135_7aea_2e62_a9c5;
+
+/// Fast non-cryptographic hasher for internal bounded `usize` edge and node indices. Kept local so
+/// `tools/mermaid-wasm` can compile `graph/flowchart.rs` directly without depending on
+/// `rune-core`.
+#[derive(Default)]
+struct IndexHasher(u64);
+
+impl Hasher for IndexHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_add(u64::from(b)).wrapping_mul(FX_MUL);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = self.0.wrapping_add(i as u64).wrapping_mul(FX_MUL);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+}
+
+type IndexMap<V> = HashMap<usize, V, BuildHasherDefault<IndexHasher>>;
 
 #[derive(Debug)]
 pub(crate) struct Node {
@@ -56,7 +86,7 @@ pub(crate) fn parse(header: SourceLine<'_>, body: &[SourceLine<'_>], max_items: 
         stack: Vec::new(),
         styles: StyleSheet::default(),
         default_edge_style: EdgeStyle::default(),
-        edge_styles: HashMap::new(),
+        edge_styles: HashMap::default(),
         edge_ids: HashSet::new(),
         max_items,
         limit: None,
@@ -133,7 +163,7 @@ fn resolve_subgraph_endpoints(f: &mut Flowchart) {
             gone[node_idx] = false;
         }
     }
-    let mut redirects: HashMap<usize, (usize, usize, usize)> = HashMap::new();
+    let mut redirects: IndexMap<(usize, usize, usize)> = HashMap::default();
     for &(sg_idx, node_idx) in &candidates {
         if !gone[node_idx] {
             continue;
@@ -202,7 +232,7 @@ struct Parser {
     stack: Vec<usize>,
     styles: StyleSheet,
     default_edge_style: EdgeStyle,
-    edge_styles: HashMap<usize, EdgeStyle>,
+    edge_styles: IndexMap<EdgeStyle>,
     edge_ids: HashSet<String>,
     max_items: usize,
     /// Set once the source goes past `max_items` or [`MAX_DEPTH`].
@@ -282,9 +312,13 @@ impl Parser {
                     for tok in targets.split(',').map(str::trim) {
                         if tok == "default" {
                             self.default_edge_style = self.default_edge_style.merge(st);
-                        } else if let Ok(idx) = tok.parse::<usize>() {
-                            let cur = self.edge_styles.get(&idx).copied().unwrap_or_default();
-                            self.edge_styles.insert(idx, cur.merge(st));
+                        } else if let Ok(idx) = tok.parse::<usize>()
+                            && idx < self.max_items
+                        {
+                            self.edge_styles
+                                .entry(idx)
+                                .and_modify(|cur| *cur = cur.merge(st))
+                                .or_insert(st);
                         }
                     }
                 }
