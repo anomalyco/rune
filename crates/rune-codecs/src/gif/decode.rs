@@ -320,14 +320,23 @@ impl GifCore {
         if out.capacity() < rgba_len {
             out.try_reserve_exact(rgba_len).map_err(|_| CodecError::OutOfMemory)?;
         }
-        out.resize(rgba_len, 0);
 
         let Some(lzw) = self.lzw.as_mut() else {
             return Err(CodecError::OutOfMemory);
         };
-        let mut sink =
-            FramePixelSink::new(out.as_mut_slice(), &lut, usize::from(width), usize::from(height), interlaced);
+        let mut sink = if interlaced {
+            out.resize(rgba_len, 0);
+            FramePixelSink::new_interlaced(
+                out.as_mut_slice(),
+                &lut,
+                usize::from(width),
+                usize::from(height),
+            )
+        } else {
+            FramePixelSink::new_linear(out, rgba_len, &lut)
+        };
         self.pos = lzw.decode_into(bytes, self.pos, min_code_size, &mut sink)?;
+        debug_assert_eq!(out.len(), rgba_len);
 
         Ok(Some(GifFrameInfo {
             left,
@@ -503,3 +512,7 @@ fn read_color_table(
     }
     Ok((table, end))
 }
+
+#[cfg(test)]
+#[path = "decode_fast_tests.rs"]
+mod fast_tests;
