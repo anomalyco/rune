@@ -157,7 +157,7 @@ impl VirtualList {
     #[inline]
     fn row_shown(&self, r: usize, shown: &HashSet<RowKey>) -> bool {
         let first_k = self.first_windowed_item_of_row(r);
-        first_k < self.keys.len() && shown.contains(self.keys[first_k].as_str())
+        first_k < self.keys.len() && shown.contains(&self.keys[first_k])
     }
 
     /// Whether `full_start..full_end` has at most [`MAX_INSTANT_POSE_ROWS`] unmounted rows and at

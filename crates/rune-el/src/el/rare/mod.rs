@@ -1150,6 +1150,28 @@ impl ElKey {
         }
     }
 
+    /// Sets the key from a [`RowKey`](crate::el::virtual_list::RowKey), copying already-valid
+    /// inline UTF-8 bytes directly in release builds without re-running `from_utf8`.
+    #[cfg_attr(debug_assertions, track_caller)]
+    #[inline]
+    #[doc(hidden)] pub fn set_from_row_key(&mut self, rk: &crate::el::virtual_list::RowKey) {
+        #[cfg(debug_assertions)]
+        {
+            self.set_from_memo_key(rk.as_str());
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let bytes = rk.as_bytes();
+            if bytes.len() <= EL_KEY_INLINE_CAP {
+                let mut buf = [0u8; EL_KEY_INLINE_CAP];
+                buf[..bytes.len()].copy_from_slice(bytes);
+                self.repr = ElKeyRepr::Inline { len: bytes.len() as u8, buf };
+            } else {
+                self.repr = ElKeyRepr::Shared(Rc::from(rk.as_str()));
+            }
+        }
+    }
+
     #[cfg_attr(debug_assertions, track_caller)]
     #[inline]
     fn set_inline_str(&mut self, key: &str) {

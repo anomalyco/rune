@@ -508,7 +508,7 @@ fn with_scope_field<R>(value: u64, slot: fn(&mut Scope) -> &mut u64, f: impl FnO
 
 #[doc(hidden)] pub fn virtual_row_tag(list_path: &str, row_key: &str) -> u64 { hash_of(&(list_path, row_key)).max(1) }
 
-#[doc(hidden)] pub use cached::{in_virtual_row_lazy, virtual_list_seed};
+#[doc(hidden)] pub use cached::{in_virtual_row_lazy, in_virtual_row_lazy_bytes, virtual_list_seed};
 
 #[inline]
 #[doc(hidden)] pub fn in_virtual_row<R>(tag: u64, f: impl FnOnce() -> R) -> R { cached::in_virtual_row_eager(tag, f) }

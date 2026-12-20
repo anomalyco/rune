@@ -551,7 +551,7 @@ impl Measurement<'_> {
             }
             if had_unkeyed {
                 renamed_children = el.children.iter().enumerate()
-                    .filter(|(i, c)| c.key.as_deref() != Some(v.keys[*i].as_str()))
+                    .filter(|(i, c)| c.key.as_bytes() != Some(v.keys[*i].as_bytes()))
                     .map(|(i, _)| (i, v.keys[i].as_str().to_owned()))
                     .collect();
             }

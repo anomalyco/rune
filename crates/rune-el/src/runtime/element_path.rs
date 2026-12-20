@@ -52,8 +52,8 @@ const ESCAPE_PREFIX: &str = "#!";
         digits[i] = b'0' + (n % 10) as u8;
         n /= 10;
     }
-    if let Ok(s) = std::str::from_utf8(&digits[i..]) {
-        buf.push_str(s);
+    for &b in &digits[i..] {
+        buf.push(b as char);
     }
 }
 
@@ -237,4 +237,40 @@ fn push_portal_slot(out: &mut String, owner_path: &str, slot: crate::el::PortalS
         out.push_str(&k);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{node_path, push_usize};
+
+    #[test]
+    fn push_usize_matches_decimal_formatting() {
+        let cases = [
+            0usize,
+            1,
+            9,
+            10,
+            11,
+            42,
+            99,
+            100,
+            999,
+            1_000,
+            12_345,
+            1_234_567_890,
+            u32::MAX as usize,
+            usize::MAX - 1,
+            usize::MAX,
+        ];
+        for n in cases {
+            let mut buf = String::new();
+            push_usize(&mut buf, n);
+            assert_eq!(buf, n.to_string(), "mismatch for {n}");
+
+            let mut prefixed = String::from("grid/#");
+            push_usize(&mut prefixed, n);
+            assert_eq!(prefixed, format!("grid/#{n}"));
+            assert_eq!(node_path("grid", None, n), format!("grid/#{n}"));
+        }
+    }
 }
