@@ -436,7 +436,11 @@ impl RuntimeCore {
             .or_else(|| entered.clone().map(|p| (p, true)))
             .or_else(|| keep_focus.then(|| self.kbd.focus.owned().filter(|p| {
                 any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, p, |j, n| {
-                    self.locally_focusable(n)
+                    (self.locally_focusable(n)
+                        || (!n.focus.disabled
+                            && !n.hidden()
+                            && n.handlers.get().is_some_and(|h| h.modal.is_some())
+                            && self.kbd.modal_holds(p)))
                         && n.input.as_ref().is_none_or(|inp| inp.access.is_none() || inp.edit.focused)
                         && (node_sized(nodes, new_geom, j) || n.input.is_some())
                         && node_visible(nodes, j)

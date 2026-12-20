@@ -676,7 +676,7 @@ impl ModalScope {
 }
 
 /// `descendant` is `ancestor` or inside it along `/`-separated path segments.
-fn path_holds(ancestor: &str, descendant: &str) -> bool {
+pub(super) fn path_holds(ancestor: &str, descendant: &str) -> bool {
     !ancestor.is_empty()
         && descendant.strip_prefix(ancestor).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }

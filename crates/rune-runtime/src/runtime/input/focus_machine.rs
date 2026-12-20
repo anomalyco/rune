@@ -176,11 +176,10 @@ impl FocusState {
             .map(|(_, p)| p.as_str())
     }
 
-    /// Where Tab starts while nothing is focused.
+    /// Where Tab starts when nothing or a non-stop container holds focus.
     #[doc(hidden)] pub fn tab_start(&self) -> Option<&str> {
         match &self.focus {
-            Focus::None { from, .. } => from.as_deref(),
-            Focus::On { .. } => None,
+            Focus::None { from, .. } | Focus::On { from, .. } => from.as_deref(),
         }
     }
 
@@ -228,13 +227,13 @@ impl FocusState {
                 self.focus = match (std::mem::take(&mut self.focus), path) {
                     (
                         Focus::On {
-                            path: old, hovered, ..
+                            path: old, hovered, from,
                         },
                         Some(path),
                     ) if old == path => Focus::On {
                         path,
                         hovered,
-                        from: None,
+                        from: if keep_entry { from } else { None },
                     },
                     (_, Some(path)) => Focus::On {
                         path,

@@ -56,8 +56,10 @@ const _: () = assert!(std::mem::size_of::<ModalLayer>() == 32);
     /// place: `restore` carries the outermost removed layer's focus return forward without
     /// emitting an intermediate `Return`.
     Replaced { removed: usize, path: types::NodePath, restore: Option<types::NodePath>, opened: Opened },
-    /// Focus must enter modal `path` (on open, or when rescued from a disallowed or unmounted target).
+    /// Focus must enter newly opened or replaced modal `path`.
     FocusOutside { path: types::NodePath },
+    /// Focus was lost or disallowed inside already-open modal `path`.
+    FocusLost { path: types::NodePath },
 }
 
 #[derive(Debug, PartialEq)]
@@ -66,6 +68,8 @@ const _: () = assert!(std::mem::size_of::<ModalLayer>() == 32);
     CancelGestures,
     /// Focus what modal `path` opens on: its `autofocus` control, else its field, else itself.
     FocusInitial { path: types::NodePath },
+    /// Rescue lost or disallowed focus inside already-open modal `path`.
+    FocusLost { path: types::NodePath },
     /// Focus returns where it was before the closed modal opened; `ring` false keeps it from
     /// showing whatever the keys did.
     Return { restore: Option<types::NodePath>, ring: bool },
@@ -168,6 +172,7 @@ impl ModalFocus {
                 (state, effect)
             }
             (state @ Self::Open(_), ModalEvent::FocusOutside { path }) => (state, Some(ModalEffect::FocusInitial { path })),
+            (state @ Self::Open(_), ModalEvent::FocusLost { path }) => (state, Some(ModalEffect::FocusLost { path })),
             (state, _) => (state, None),
         }
     }
@@ -356,7 +361,7 @@ impl RuntimeCore {
                     && !has_deeper_lost_scoped
                     && !self.focused_or_virtual_host_index().is_some_and(|j| self.allowed(j))
                 {
-                    cb_dirty |= self.modal_step(app, ModalEvent::FocusOutside { path });
+                    cb_dirty |= self.modal_step(app, ModalEvent::FocusLost { path });
                 }
             } else {
                 // Scoped modal already open: allow focus to remain on controls outside its host,
@@ -379,7 +384,7 @@ impl RuntimeCore {
                         p.strip_prefix(path.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
                     });
                 if focused_disallowed || lost_inside {
-                    cb_dirty |= self.modal_step(app, ModalEvent::FocusOutside { path });
+                    cb_dirty |= self.modal_step(app, ModalEvent::FocusLost { path });
                 }
             }
         }
@@ -387,7 +392,7 @@ impl RuntimeCore {
     }
 
     fn modal_step(&mut self, app: &mut dyn AppDriver, event: ModalEvent) -> bool {
-        if !matches!(event, ModalEvent::FocusOutside { .. }) { self.cancel_pending_keymap(); }
+        if !matches!(event, ModalEvent::FocusOutside { .. } | ModalEvent::FocusLost { .. }) { self.cancel_pending_keymap(); }
         let mut cb_dirty = false;
         if let Some(effect) = self.kbd.step_modal(event) {
             match effect {
@@ -411,6 +416,34 @@ impl RuntimeCore {
                     if let Some(target) = self.modal_initial_focus(&path) {
                         self.kbd.focus_lost_dirty = false;
                         let cb = self.set_focus_notifying_with_select(app, Some(target), self.kbd.focus.keyboard(), true).1;
+                        cb_dirty |= cb || std::mem::take(&mut self.kbd.focus_lost_dirty);
+                    }
+                }
+                ModalEffect::FocusLost { path } => {
+                    if let Some(target) = self.modal_lost_focus(&path) {
+                        let is_self = self.commit.defaults.web_focus && target == path.as_str();
+                        let saved_from = is_self
+                            .then(|| self.node_index(&path).or_else(|| self.active_modal()))
+                            .flatten()
+                            .and_then(|i| {
+                                self.kbd.focus.tab_start().filter(|f| {
+                                    *f != path.as_str()
+                                        && (focus::path_holds(&path, f)
+                                            || self
+                                                .tree
+                                                .find_path(f, |_| true)
+                                                .is_some_and(|idx| self.modal_own_member(i, idx)))
+                                })
+                            })
+                            .map(str::to_owned);
+                        self.kbd.focus_lost_dirty = false;
+                        let cb = self.set_focus_notifying_with_select(app, Some(target), self.kbd.focus.keyboard(), false).1;
+                        if is_self
+                            && self.kbd.focus.path() == Some(path.as_str())
+                            && let Some(anchor) = saved_from
+                        {
+                            self.kbd.focus.step(focus_machine::FocusEvent::StartAt(anchor));
+                        }
                         cb_dirty |= cb || std::mem::take(&mut self.kbd.focus_lost_dirty);
                     }
                 }
@@ -449,6 +482,19 @@ impl RuntimeCore {
         };
         Some(autofocus.or(first).map_or_else(|| self.tree.node(i).path.clone(), |j| self.tree.node(j).path.clone()).to_string())
     }
+
+    /// What already-open modal `modal_path` focuses when focus inside it is lost: under
+    /// `Cx::web_focus`, the modal container itself (keeping sequential Tab navigation anchored
+    /// without jumping to a text field or activating an adjacent control); otherwise its first
+    /// Tab stop inside the modal, else itself.
+    fn modal_lost_focus(&self, modal_path: &str) -> Option<String> {
+        let i = self.node_index(modal_path).or_else(|| self.active_modal())?;
+        if self.commit.defaults.web_focus {
+            return Some(self.tree.node(i).path.to_string());
+        }
+        let first = self.tab_order().into_iter().find(|&j| j != i && self.modal_own_member(i, j));
+        Some(first.map_or_else(|| self.tree.node(i).path.to_string(), |j| self.tree.node(j).path.to_string()))
+    }
 }
 
 #[cfg(test)]
@@ -471,8 +517,11 @@ mod tests {
         let trigger = types::NodePath::from("root/trigger");
         let trigger_ptr = trigger.as_str().as_ptr();
 
-        // FocusOutside while closed emits no effect.
+        // FocusOutside and FocusLost while closed emit no effect.
         let (state, eff) = ModalFocus::Closed.step(ModalEvent::FocusOutside { path: dlg.clone() });
+        assert_eq!(state, ModalFocus::Closed);
+        assert_eq!(eff, None);
+        let (state, eff) = state.step(ModalEvent::FocusLost { path: dlg.clone() });
         assert_eq!(state, ModalFocus::Closed);
         assert_eq!(eff, None);
 
@@ -505,10 +554,15 @@ mod tests {
         });
         assert_eq!(eff, Some(ModalEffect::CancelGestures));
 
-        let (state, eff) = state.step(ModalEvent::FocusOutside { path: menu });
+        let (state, eff) = state.step(ModalEvent::FocusOutside { path: menu.clone() });
         assert!(matches!(
             &eff,
             Some(ModalEffect::FocusInitial { path }) if path.as_str().as_ptr() == menu_ptr
+        ));
+        let (state, eff) = state.step(ModalEvent::FocusLost { path: menu });
+        assert!(matches!(
+            &eff,
+            Some(ModalEffect::FocusLost { path }) if path.as_str().as_ptr() == menu_ptr
         ));
 
         // Removing the non-top dialog returns its original restore handle without reallocating.

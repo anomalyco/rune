@@ -259,15 +259,15 @@ impl RuntimeCore {
         // With nothing focused, Tab goes on from where focus was or the pointer pressed last;
         // from an element outside the Tab order (`tab_index(-1)`, a region a request focused),
         // it goes on from that element's place, as a browser's does.
-        let from = if virtual_key.is_some() {
+        let from = if current.is_some() || virtual_key.is_some() {
             None
         } else {
             self.kbd
                 .focus
                 .tab_start()
                 .filter(|_| self.commit.defaults.web_focus)
-                .and_then(|p| self.tree.find_path(p, |_| true))
-                .or_else(|| self.focused_index().filter(|_| current.is_none()))
+                .and_then(|p| self.node_index(p))
+                .or_else(|| self.focused_index())
         };
         let next = match (current, from, virtual_key) {
             (Some(i), _, _) if shift => {

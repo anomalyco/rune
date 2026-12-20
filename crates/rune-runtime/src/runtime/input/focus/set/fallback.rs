@@ -163,7 +163,21 @@ impl RuntimeCore {
         nodes: &[Node],
         new_geom: types::NodeGeom<'_>,
     ) -> Option<String> {
-        if self.has_window_modal() {
+        if self.has_window_modal()
+            || self
+                .tree
+                .path_ids
+                .get(gone)
+                .and_then(|id| self.tree.node_index.get(id).copied())
+                .is_some_and(|old_idx| self.modal_containing(old_idx).is_some())
+            || self.kbd.modal_scope.as_ref().is_some_and(|scope| {
+                scope.layers.iter().any(|l| {
+                    self.tree
+                        .get_node(l.index)
+                        .is_some_and(|n| path_holds(&n.path, gone))
+                })
+            })
+        {
             return None;
         }
         let can = |j: usize| {
