@@ -10,7 +10,7 @@ use super::{
     SC_UNIFORM, SpvBuilder, SpvType, calls, push_inst, resolve_ast_type,
 };
 use crate::WgslError;
-use crate::ast::{Expr, Literal, Stmt, TemplateArg, TypeExpr};
+use crate::ast::{AttrArg, Attribute, Expr, Literal, Stmt, TemplateArg, TypeExpr};
 use crate::check::{ConstValue, Scalar, Type, ValidatedModule, parse_mat_alias};
 
 /// SPIR-V `OpFConvert` opcode (converts between floating-point widths).
@@ -95,12 +95,24 @@ pub(super) fn module_has_f16(module: &ValidatedModule) -> bool {
         Type(&'a TypeExpr),
         Tpl(&'a TemplateArg),
     }
+    fn push_attrs<'a>(stack: &mut Vec<AstNode<'a>>, attrs: &'a [Attribute]) {
+        for attr in attrs {
+            for arg in &attr.args {
+                if let AttrArg::Expr(e) = arg {
+                    stack.push(AstNode::Expr(e));
+                }
+            }
+        }
+    }
     let mut stack = Vec::new();
     for a in &module.ast.aliases {
         stack.push(AstNode::Type(&a.ty));
     }
     for s in &module.ast.structs {
-        stack.extend(s.fields.iter().map(|f| AstNode::Type(&f.ty)));
+        for f in &s.fields {
+            push_attrs(&mut stack, &f.attrs);
+            stack.push(AstNode::Type(&f.ty));
+        }
     }
     for c in &module.ast.consts {
         if let Some(t) = &c.ty {
@@ -109,6 +121,7 @@ pub(super) fn module_has_f16(module: &ValidatedModule) -> bool {
         stack.push(AstNode::Expr(&c.init));
     }
     for o in &module.ast.overrides {
+        push_attrs(&mut stack, &o.attrs);
         if let Some(t) = &o.ty {
             stack.push(AstNode::Type(t));
         }
@@ -117,6 +130,7 @@ pub(super) fn module_has_f16(module: &ValidatedModule) -> bool {
         }
     }
     for g in &module.ast.globals {
+        push_attrs(&mut stack, &g.attrs);
         if let Some(t) = &g.ty {
             stack.push(AstNode::Type(t));
         }
@@ -125,7 +139,12 @@ pub(super) fn module_has_f16(module: &ValidatedModule) -> bool {
         }
     }
     for f in &module.ast.functions {
-        stack.extend(f.params.iter().map(|p| AstNode::Type(&p.ty)));
+        push_attrs(&mut stack, &f.attrs);
+        for p in &f.params {
+            push_attrs(&mut stack, &p.attrs);
+            stack.push(AstNode::Type(&p.ty));
+        }
+        push_attrs(&mut stack, &f.return_attrs);
         if let Some(rt) = &f.return_ty {
             stack.push(AstNode::Type(rt));
         }
