@@ -96,6 +96,7 @@ fn reset_window_builder(
         style_span_ids,
         cluster_style_indices,
         has_multi_span_cluster,
+        expected_clusters,
         ligature_advances,
         large_cluster_byte_lens,
         large_cluster_glyph_lens,
@@ -109,6 +110,7 @@ fn reset_window_builder(
     *dst_quantize = quantize;
     *has_notdef = false;
     *has_multi_span_cluster = false;
+    *expected_clusters = 0;
     reset_window_vec(runs);
     reset_window_vec(run_style_indices);
     reset_window_vec(clusters);
@@ -153,6 +155,7 @@ impl Shaper {
             style_span_ids,
             cluster_style_indices,
             has_multi_span_cluster: _,
+            expected_clusters: _,
             ligature_advances,
             large_cluster_byte_lens,
             large_cluster_glyph_lens,

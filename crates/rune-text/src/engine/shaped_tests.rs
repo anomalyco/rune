@@ -836,3 +836,84 @@ fn fresh_inline_code_paragraph_has_exact_l1_isolate_and_run_capacities() {
         );
     }
 }
+
+#[test]
+fn lazy_cluster_style_indices_backfill_and_recycle() {
+    let (col, inter, mono) = make_collection();
+    let plain = SpanInput::plain(FamilyStack::from_slice(&[inter]), 14.0);
+    let mut bold = plain.clone();
+    bold.weight = FontWeight::new(600.0);
+    let mut code = plain.clone();
+    code.families = FamilyStack::from_slice(&[mono]);
+    let mut fast = EngineScratch::new();
+    let mut reference = EngineScratch::new();
+    reference.shaper.ascii_fast_path = false;
+    drop(shape_fresh(&mut fast, &col, "warm ascii table across enough bytes to become ready now", &plain, &[], &[]));
+
+    // 1. Fresh multi-style without an intra-run link keeps cluster_style_indices empty (cap == 0).
+    let no_link = "Lead bold code tail";
+    let mut b_nl = bold.clone();
+    b_nl.range = 5..9;
+    let mut c_nl = code.clone();
+    c_nl.range = 10..14;
+    let shaped_nl = shape_fresh(&mut fast, &col, no_link, &plain, &[b_nl.clone(), c_nl.clone()], &[]);
+    assert!(shaped_nl.runs.len() >= 4);
+    assert!(shaped_nl.cluster_style_indices().is_empty());
+    assert_eq!(shaped_nl.rare.as_deref().map_or(0, |r| r.cluster_style_indices.capacity()), 0);
+
+    // 2. Link in a later run backfills all prior single-span runs and the current run prefix.
+    let text = "Lead bold and click here end";
+    let mut b_ov = bold.clone();
+    b_ov.range = 5..9;
+    let mut link = plain.clone();
+    link.span_id = 42;
+    link.range = 14..24;
+    let got = shape_fresh(&mut fast, &col, text, &plain, &[b_ov.clone(), link.clone()], &[]);
+    let exp = shape_fresh(&mut reference, &col, text, &plain, &[b_ov, link], &[]);
+    assert_eq!(got.cluster_style_indices(), exp.cluster_style_indices());
+    assert_eq!(got.cluster_style_indices().len(), got.clusters.len());
+    let mut expected = vec![0_u32; text.len()];
+    expected[5..9].fill(1);
+    expected[14..24].fill(2);
+    assert_eq!(got.cluster_style_indices(), expected.as_slice());
+    let cap = got.rare.as_deref().expect("rare").cluster_style_indices.capacity();
+    assert_eq!(cap, text.len());
+
+    // 3. CRLF + UI punct non-bulk path backfills prior runs and matches reference.
+    let crlf = "Hi bold\r\na\u{202f}link end";
+    let mut b_cr = bold;
+    b_cr.range = 3..7;
+    let l_start = crlf.find("link").expect("link");
+    let mut l_cr = plain.clone();
+    l_cr.span_id = 9;
+    l_cr.range = l_start..l_start + 4;
+    let got_cr = shape_fresh(&mut fast, &col, crlf, &plain, &[b_cr.clone(), l_cr.clone()], &[]);
+    let exp_cr = shape_fresh(&mut reference, &col, crlf, &plain, &[b_cr, l_cr], &[]);
+    assert_eq!(got_cr.cluster_style_indices(), exp_cr.cluster_style_indices());
+    assert_eq!(got_cr.cluster_style_indices().len(), got_cr.clusters.len());
+
+    // 4. Recycling multi-span -> shorter multi-span keeps headroom; -> non-link shrinks to 0;
+    //    non-link -> multi-span populates exact styles again.
+    let mut short_link = plain.clone();
+    short_link.span_id = 7;
+    short_link.range = 2..4;
+    let reused = fast.shape_paragraph_with_recycled(
+        "a bc d", &plain, &[short_link.clone()], &[], &[], BaseDirection::Ltr,
+        AnalysisMode::default(), LineBreakConfig::default(), true, &col, Some(got),
+    );
+    let r_rare = reused.rare.as_deref().expect("rare kept");
+    assert_eq!(r_rare.cluster_style_indices, [0, 0, 1, 1, 0, 0]);
+    assert_eq!(r_rare.cluster_style_indices.capacity(), cap);
+    let shrunk = fast.shape_paragraph_with_recycled(
+        no_link, &plain, &[b_nl, c_nl], &[], &[], BaseDirection::Ltr,
+        AnalysisMode::default(), LineBreakConfig::default(), true, &col, Some(reused),
+    );
+    assert!(shrunk.cluster_style_indices().is_empty());
+    assert_eq!(shrunk.rare.as_deref().map_or(0, |r| r.cluster_style_indices.capacity()), 0);
+    let regrown = fast.shape_paragraph_with_recycled(
+        "a bc d", &plain, &[short_link], &[], &[], BaseDirection::Ltr,
+        AnalysisMode::default(), LineBreakConfig::default(), true, &col, Some(shrunk),
+    );
+    assert_eq!(regrown.cluster_style_indices(), [0, 0, 1, 1, 0, 0]);
+    assert_eq!(regrown.heap_bytes(), expected_shaped_heap_bytes(&regrown));
+}

@@ -262,22 +262,24 @@ impl SpanArena {
             let s = snap_boundary(text, r.start.min(len));
             let e = snap_boundary(text, r.end.min(len));
             if s < e {
-                cuts_sorted &= s >= prev_cut;
-                events_sorted &= s >= prev_start;
-                (prev_cut, prev_start) = (e, s);
-                cuts.push(s);
-                cuts.push(e);
+                if events.is_empty() || s != prev_start || e != prev_cut {
+                    cuts_sorted &= s >= prev_cut;
+                    events_sorted &= s >= prev_start;
+                    (prev_cut, prev_start) = (e, s);
+                    if cuts.last() != Some(&s) { cuts.push(s); }
+                    cuts.push(e);
+                }
                 events.push((s, e, idx));
             }
         }
         if events.is_empty() {
             return Vec::new();
         }
-        cuts.push(len);
+        if cuts.last() != Some(&len) { cuts.push(len); }
         if !cuts_sorted {
             rune_core::sort::sort_usize(cuts);
+            cuts.dedup();
         }
-        cuts.dedup();
         if !events_sorted {
             rune_core::sort::small_sort_unstable_by(events, |&(sa, _, ia), &(sb, _, ib)| (sa, ia) < (sb, ib));
         }
@@ -322,14 +324,14 @@ impl SpanArena {
                     Prop::TextWrap(v) => cur.text_wrap = v,
                 }
             }
-            cur.families = fam_override
-                .map_or_else(|| default_span.families.clone(), |i| self.families[i].clone());
+            let fam_ref = fam_override.map_or(&default_span.families, |i| &self.families[i]);
             if let Some(prev) = out.last_mut()
                 && prev.range.end == a
-                && same_span_fields(prev, &cur)
+                && same_span_fields_with_family(prev, &cur, fam_ref)
             {
                 prev.range.end = b;
             } else {
+                cur.families = fam_ref.clone();
                 out.push(cur);
             }
         }
@@ -346,15 +348,21 @@ fn snap_boundary(text: &str, mut b: usize) -> usize {
 }
 
 #[inline]
-fn same_span_fields(a: &SpanInput<'_>, b: &SpanInput<'_>) -> bool {
+fn same_span_fields_with_family(a: &SpanInput<'_>, b: &SpanInput<'_>, b_families: &FamilyStack) -> bool {
     a.span_id == b.span_id
-        && a.same_font_query_as(b)
+        && a.attributes() == b.attributes() && &a.families == b_families
         && a.same_shaping_as(b)
         && a.line_height == b.line_height
         && a.vertical_align == b.vertical_align
         && a.text_wrap == b.text_wrap
         && a.overflow_wrap == b.overflow_wrap
         && a.preserve_whitespace == b.preserve_whitespace
+}
+
+#[cfg(test)]
+#[inline]
+fn same_span_fields(a: &SpanInput<'_>, b: &SpanInput<'_>) -> bool {
+    same_span_fields_with_family(a, b, &b.families)
 }
 
 /// Builds engine [`InlineBox`] entries for pills, padded span boxes, and placed inline boxes

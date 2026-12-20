@@ -500,3 +500,58 @@ fn layout_has_notdef_fast_false_and_hidden_size() {
     assert!(hidden.has_notdef);
     assert!(!layout_has_notdef(&eng.break_paragraph(hidden, &params)));
 }
+
+#[test]
+fn compose_with_scratch_dedups_consecutive_cuts_and_coalesces_shared_families() {
+    let ids: Vec<FamilyId> = (1..=10).map(FamilyId::new).collect();
+    let shared_fam = FamilyStack::from_slice(&ids).into_shared();
+    let default_span = SpanInput::plain(FamilyStack::new(), 14.0);
+    let text = "0123456789abcdef";
+    let mut scratch = ComposeScratch::default();
+
+    // Repeated `(s, e)` properties across adjacent and gapped disjoint spans stay sorted/unique.
+    let mut arena = SpanArena::default();
+    for range in [2..6, 6..10, 12..16] {
+        arena.push(range.clone(), Prop::SpanId(range.start as u32));
+        arena.push(range.clone(), Prop::FontSize(12.0));
+        arena.push(range.clone(), Prop::Weight(FontWeight::new(600.0)));
+        arena.push(range, Prop::LineHeight(LineHeight::Absolute(20.0)));
+    }
+    let got = arena.compose_with_scratch(&mut scratch, text, &default_span);
+    assert_spans_eq(&got, &arena.compose(text, &default_span));
+    assert_eq!(scratch.cuts, [0, 2, 6, 10, 12, 16]);
+
+    // Empty span between identical `(s, e)` ranges still deduplicates cleanly.
+    drop(got);
+    arena.clear();
+    arena.push(2..6, Prop::SpanId(1));
+    arena.push(6..6, Prop::SpanId(99));
+    arena.push(2..6, Prop::FontSize(11.0));
+    let got = arena.compose_with_scratch(&mut scratch, text, &default_span);
+    assert_spans_eq(&got, &arena.compose(text, &default_span));
+    assert_eq!(scratch.cuts, [0, 2, 6, 16]);
+
+    // Adjacent spans sharing identical resolved fields coalesce and preserve the shared slice ptr.
+    drop(got);
+    arena.clear();
+    let fa = arena.intern_families(shared_fam.clone());
+    arena.push(0..4, Prop::Families(fa));
+    arena.push(0..4, Prop::SpanId(5));
+    arena.push(4..8, Prop::Families(fa));
+    arena.push(4..8, Prop::SpanId(5));
+    let got = arena.compose_with_scratch(&mut scratch, text, &default_span);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].range, 0..8);
+    assert_eq!(got[0].families.as_slice().as_ptr(), shared_fam.as_slice().as_ptr());
+
+    // Out-of-order overlapping spans with duplicate `(s, e)` match fresh compose.
+    drop(got);
+    arena.clear();
+    arena.push(10..14, Prop::SpanId(1));
+    arena.push(10..14, Prop::FontSize(10.0));
+    arena.push(2..8, Prop::SpanId(2));
+    arena.push(2..8, Prop::Weight(FontWeight::new(700.0)));
+    arena.push(4..12, Prop::LetterSpacing(0.5));
+    let got = arena.compose_with_scratch(&mut scratch, text, &default_span);
+    assert_spans_eq(&got, &arena.compose(text, &default_span));
+}

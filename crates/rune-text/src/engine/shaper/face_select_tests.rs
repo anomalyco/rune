@@ -884,3 +884,78 @@ fn engine_shape_reuses_first_face_cache_in_finalize_span_metrics() {
     assert_eq!(eng.shaper.face_buckets.first_face_misses(), 1);
     assert_eq!(s1.span_metrics, s2.span_metrics);
 }
+
+#[test]
+fn first_face_ref_and_finalize_span_metrics_dedup_isolation() {
+    use std::borrow::Cow;
+
+    use super::face_select::FirstFaceCache;
+    use crate::engine::shaped::ShapedParagraphBuilder;
+    use crate::engine::spans::{
+        SpanScratch, finalize_span_metrics, finalize_span_metrics_cached, flatten_spans,
+    };
+    use crate::engine::{BidiLevel, LineHeight, VerticalAlign};
+
+    let mut col = FontCollection::new();
+    let inter = col.register_fonts(FontBlob::from_static(INTER_VAR), None)[0].0;
+    let mono = col.register_fonts(FontBlob::from_static(IBM_MONO), None)[0].0;
+    let (m0, m1, m2, m3) = (FamilyId::new(9100), FamilyId::new(9101), FamilyId::new(9102), FamilyId::new(9103));
+    let attrs = Attributes::default();
+
+    let mut cache = FirstFaceCache::default();
+    assert!(matches!(cache.get_or_insert_ref(&col, &[inter], attrs), Some(Cow::Borrowed(m)) if m.family == inter));
+    assert_eq!(cache.misses(), 1);
+    assert!(matches!(cache.get_or_insert_ref(&col, &[inter], attrs), Some(Cow::Borrowed(m)) if m.family == inter));
+    assert_eq!(cache.misses(), 1);
+    assert!(cache.get_or_insert_ref(&col, &[m0], attrs).is_none());
+    assert!(cache.get_or_insert_ref(&col, &[m0], attrs).is_none());
+    assert_eq!(cache.misses(), 2);
+    assert!(matches!(
+        cache.get_or_insert_ref(&col, &[m0, m1, m2, m3, inter], attrs),
+        Some(Cow::Owned(m)) if m.family == inter
+    ));
+    assert_eq!(cache.misses(), 3);
+
+    // Distinct collections with matching FamilyId/epoch stay isolated through `get_or_insert_ref`.
+    let mut other = FontCollection::new();
+    let other_mono = other.register_fonts(FontBlob::from_static(IBM_MONO), None)[0].0;
+    let mono_blob = other.first_matching_face(&[other_mono], attrs).unwrap().face.blob().id();
+    assert_eq!(cache.get_or_insert_ref(&other, &[other_mono], attrs).unwrap().face.blob().id(), mono_blob);
+    assert_eq!(cache.misses(), 4);
+
+    // Dedup reuses `FontMetrics` for matching `(font_query, size_bits, variations)` while keeping
+    // distinct `span_id`, spacing, `line_height`, `vertical_align`, and layout flags isolated.
+    let opsz_14 = [Variation::new(*b"opsz", 14.0)];
+    let opsz_32 = [Variation::new(*b"opsz", 32.0)];
+    let mut base = SpanInput::plain(FamilyStack::from_slice(&[inter]), 14.0);
+    base.variations = &opsz_14;
+    let mut dup1 = SpanInput { range: 0..1, span_id: 10, letter_spacing: 1.5, word_spacing: 2.0, ..base.clone() };
+    dup1.line_height = LineHeight::Absolute(28.0);
+    dup1.vertical_align = VerticalAlign::TEXT_TOP;
+    dup1.text_wrap = false;
+    dup1.preserve_whitespace = false;
+    let dup2 = SpanInput { range: 1..2, span_id: 11, overflow_wrap: true, vertical_align: VerticalAlign::TOP, ..base.clone() };
+    let diff_size = SpanInput { range: 2..3, span_id: 12, font_size: 20.0, ..base.clone() };
+    let diff_weight = SpanInput { range: 3..4, span_id: 13, weight: FontWeight::new(700.0), ..base.clone() };
+    let diff_style = SpanInput { range: 4..5, span_id: 14, font_style: FontStyle::Italic, ..base.clone() };
+    let diff_fam = SpanInput { range: 5..6, span_id: 15, families: FamilyStack::from_slice(&[mono]), ..base.clone() };
+    let diff_var = SpanInput { range: 6..7, span_id: 16, variations: &opsz_32, ..base.clone() };
+    let overrides = [dup1, dup2, diff_size, diff_weight, diff_style, diff_fam, diff_var];
+
+    let mut scratch = SpanScratch::default();
+    let flat = flatten_spans("abcdefg", &base, &overrides, &mut scratch);
+    let mut b_ref = ShapedParagraphBuilder::new(7, BidiLevel::new(0), false);
+    let mut b_cached = ShapedParagraphBuilder::new(7, BidiLevel::new(0), false);
+    finalize_span_metrics(&flat, &col, &mut b_ref, false);
+    let mut ff = FirstFaceCache::default();
+    finalize_span_metrics_cached(&flat, &col, &mut b_cached, false, Some(&mut ff));
+    assert_eq!(b_cached.span_metrics, b_ref.span_metrics);
+    assert_eq!(b_cached.span_flags, b_ref.span_flags);
+    assert_eq!(b_cached.style_span_ids, b_ref.style_span_ids);
+    assert_eq!(ff.misses(), 4);
+    assert_eq!(b_cached.span_metrics[1].ascent.to_bits(), b_cached.span_metrics[0].ascent.to_bits());
+    assert_ne!(b_cached.span_metrics[1], b_cached.span_metrics[0]);
+    assert_ne!(b_cached.span_flags[1], b_cached.span_flags[0]);
+    assert_ne!(b_cached.span_flags[2], b_cached.span_flags[0]);
+    assert_eq!(b_cached.style_span_ids, [0, 10, 11, 12, 13, 14, 15, 16]);
+}

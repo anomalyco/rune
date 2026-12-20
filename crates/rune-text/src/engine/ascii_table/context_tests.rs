@@ -645,3 +645,22 @@ fn closed_span_bounds_shrink_isolated_colon_and_fail_closed_on_overflow_and_igno
         assert!(!mp.is_closed(0), "multi-input ignore sub must fail closed");
     }
 }
+
+#[test]
+fn active_for_anchored_filters_anchor_and_normalizes_tab() {
+    let r_abc = make_rule(bit(b'A'), &[bit(b'B')], &[], &[bit(b'C')]);
+    let r_space = make_rule(bit(b' '), &[bit(b'X')], &[], &[bit(b'Y')]);
+    let set = ContextRuleSet::from_audited(vec![r_abc, r_space], Vec::new(), PRINTABLE_MASK)
+        .expect("rule set");
+
+    let abc = bit(b'A') | bit(b'B') | bit(b'C');
+    assert_eq!(set.active_for_anchored(bit(b'B') | bit(b'C'), abc), (0, 0));
+    assert_eq!(set.active_for_anchored(bit(b'A'), abc), (1, bit(b'A')));
+    assert_eq!(set.active_for_anchored(bit(b'A'), bit(b'A') | bit(b'B')), (0, 0));
+    assert_eq!(set.active_for_anchored(abc, abc), set.active_for(abc));
+
+    let xty = bit(b'X') | bit(b'\t') | bit(b'Y');
+    assert_eq!(set.active_for_anchored(bit(b'\t'), xty), (1 << 1, bit(b' ')));
+    assert_eq!(set.active_for_anchored(bit(b'X') | bit(b'Y'), xty), (0, 0));
+    assert_eq!(set.active_for_anchored(xty, xty), set.active_for(xty));
+}

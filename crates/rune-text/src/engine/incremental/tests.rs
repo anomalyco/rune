@@ -514,6 +514,7 @@ fn expected_builder_bytes(b: &ShapedParagraphBuilder) -> usize {
         style_span_ids,
         cluster_style_indices,
         has_multi_span_cluster: _,
+        expected_clusters: _,
         ligature_advances,
         large_cluster_byte_lens,
         large_cluster_glyph_lens,
