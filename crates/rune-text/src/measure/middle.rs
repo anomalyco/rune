@@ -66,11 +66,22 @@ fn fit_middle_by(
     fit_middle_options_by(text, max_width, &MiddleTruncateOptions::from_truncate(options.clone()), measure)
 }
 
+#[inline]
 fn fit_middle_options_by(
     text: &str,
     max_width: f32,
     options: &MiddleTruncateOptions,
     mut measure: impl FnMut(&str) -> f32,
+) -> MiddleFit {
+    fit_middle_options_by_inner(text, max_width, options, &mut measure)
+}
+
+#[inline(never)]
+fn fit_middle_options_by_inner(
+    text: &str,
+    max_width: f32,
+    options: &MiddleTruncateOptions,
+    measure: &mut dyn FnMut(&str) -> f32,
 ) -> MiddleFit {
     let limit = if max_width.is_nan() || max_width <= 0.0 { 0.0 } else { max_width };
     let full_w = measure(text);

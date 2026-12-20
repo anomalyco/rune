@@ -30,7 +30,7 @@ impl LineBoxes {
         if let Some(r) = &mut self.first { f(r); }
         for r in &mut self.extra { f(r); }
     }
-    #[inline] fn drain(&mut self, f: &mut impl FnMut([f32; 4])) {
+    #[inline] fn drain(&mut self, f: &mut (dyn FnMut([f32; 4]) + '_)) {
         if let Some(r) = self.first.take() && r[2] > 0.0 && r[3] > 0.0 { f(r); }
         for r in self.extra.drain(..) {
             if r[2] > 0.0 && r[3] > 0.0 { f(r); }
@@ -78,7 +78,8 @@ fn clamp_line_boxes(prev: &mut LineBoxes, curr: &mut LineBoxes) {
 #[derive(Clone, Copy)]
 struct RowSpan { rs: usize, re: usize, x0: f32, y0: f32, x1: f32, y1: f32 }
 
-fn for_each_visual_row(rects: &[[f32; 4]], first: usize, last: usize, mut f: impl FnMut(RowSpan)) {
+#[inline(never)]
+fn for_each_visual_row(rects: &[[f32; 4]], first: usize, last: usize, f: &mut dyn FnMut(RowSpan)) {
     let mut i = first;
     while i <= last {
         if !is_visual(rects[i]) { i += 1; continue; }
@@ -235,7 +236,7 @@ impl PositionedText {
     #[doc(hidden)]
     pub fn range_boxes(&self, a: usize, b: usize) -> Vec<[f32; 4]> {
         let mut out = Vec::new();
-        self.for_each_range_box(a, b, |r| out.push(r));
+        self.for_each_range_box_inner(a, b, &mut |r: [f32; 4]| out.push(r));
         out
     }
 
@@ -243,7 +244,13 @@ impl PositionedText {
     /// paint and hit paths. Clamps vertical overlap between consecutive lines that horizontally
     /// overlap so stacked PDF/positioned lines never double-blend at their shared seam.
     #[doc(hidden)]
+    #[inline]
     pub fn for_each_range_box(&self, a: usize, b: usize, mut f: impl FnMut([f32; 4])) {
+        self.for_each_range_box_inner(a, b, &mut f);
+    }
+
+    #[inline(never)]
+    fn for_each_range_box_inner(&self, a: usize, b: usize, f: &mut dyn FnMut([f32; 4])) {
         let len = self.inner.text.len();
         let a = self.inner.text.floor_char_boundary(a.min(len));
         let b = self.inner.text.ceil_char_boundary(b.min(len));
@@ -288,11 +295,11 @@ impl PositionedText {
             if curr.is_empty() { continue; }
             if !prev.is_empty() {
                 clamp_line_boxes(&mut prev, &mut curr);
-                prev.drain(&mut f);
+                prev.drain(f);
             }
             std::mem::swap(&mut prev, &mut curr);
         }
-        prev.drain(&mut f);
+        prev.drain(f);
     }
 
     /// Caret vertical bar `[x, y, 0.0, h]` in source coordinates at UTF-8 byte offset `byte`,
@@ -403,13 +410,13 @@ impl PositionedText {
             x0: rects[seed_ci][0], y0: rects[seed_ci][1],
             x1: rects[seed_ci][0] + rects[seed_ci][2], y1: rects[seed_ci][1] + rects[seed_ci][3],
         };
-        for_each_visual_row(rects, first, last, |cand| if cand.rs <= seed_ci && seed_ci <= cand.re { row = cand; });
+        for_each_visual_row(rects, first, last, &mut |cand: RowSpan| if cand.rs <= seed_ci && seed_ci <= cand.re { row = cand; });
         if x < row.x0 || x > row.x1 {
             let band_dx = horiz_dist(row.x0, row.x1, x);
             let ref_h = (row.y1 - row.y0).clamp(10.0, 32.0);
             let search_y = (ref_h * 4.0).max(48.0);
             let mut col_cand: Option<(f32, f32, RowSpan)> = None;
-            for_each_visual_row(rects, first, last, |c| {
+            for_each_visual_row(rects, first, last, &mut |c: RowSpan| {
                 if x < c.x0 || x > c.x1 || (c.x0 < row.x1 && row.x0 < c.x1) { return; }
                 let dy = vert_dist(c.y0, c.y1, y);
                 if dy > search_y || (dy > band_dx && dy > ref_h * 2.5) { return; }
@@ -420,7 +427,7 @@ impl PositionedText {
             });
             if let Some((_, _, col)) = col_cand {
                 let mut same_col: Option<(f32, RowSpan)> = None;
-                for_each_visual_row(rects, first, last, |b| {
+                for_each_visual_row(rects, first, last, &mut |b: RowSpan| {
                     if y < b.y0 || y > b.y1 || !(b.x0 < col.x1 && col.x0 < b.x1) { return; }
                     let dx = horiz_dist(b.x0, b.x1, x);
                     if same_col.is_none_or(|p| dx.total_cmp(&p.0).then(b.rs.cmp(&p.1.rs)).is_lt()) {
