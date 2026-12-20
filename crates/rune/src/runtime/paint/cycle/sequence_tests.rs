@@ -399,3 +399,110 @@ fn delayed_and_finite_isolated_layer_sequence_matches_build() {
     assert_eq!(fast.wake_deadline(), None);
     assert_bit_identical(&fast, &ref_rt, "layer expiry");
 }
+#[test]
+fn paced_finite_and_delayed_sequences_rebuild_at_expiry_with_intact_idle_stamp() {
+    for (label, spec) in [
+        ("paced-hold", LoopSpec::sequence(Sequence::new(FINITE_LINEAR).fps(16.0))),
+        ("paced-release", LoopSpec::sequence(Sequence::new(FINITE_LINEAR).fps(16.0).release())),
+    ] {
+        let make = || {
+            let mut rt = Runtime::new(spec, single_leaf_view, (120.0, 80.0), Env::new(true, 1.25));
+            attach_manual_clock(&mut rt, 1.0);
+            rt.frame(0.0);
+            rt
+        };
+        let (mut fast, mut ref_rt) = (make(), make());
+        assert!(!fast.animating, "{label}: paced sequence must not mark animating");
+        assert_eq!(fast.core().paint.keep.or_init().cycles.sequences.len(), 1, "{label}");
+        assert!(fast.core().paint.fast.or_init().idle_stamp.is_some(), "{label}");
+        let builds0 = fast.core().tree.build_gen;
+        let patches0 = fast.core().paint.fast.or_init().quiet_loop_patches;
+
+        for k in 1..=7u32 {
+            let now = 1.0 + f64::from(k) * STEP;
+            fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+            ref_rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+            assert!(!fast.frame(STEP), "{label}: paced active k={k}");
+            ref_rt.core_mut().clear_idle_stamp_for_test();
+            ref_rt.frame(STEP);
+            assert_bit_identical(&fast, &ref_rt, &format!("{label}: active k={k}"));
+        }
+        assert_eq!(fast.core().tree.build_gen, builds0, "{label}: active frames skip build()");
+        assert_eq!(fast.core().paint.fast.or_init().quiet_loop_patches, patches0 + 7, "{label}");
+        assert!(fast.core().paint.fast.or_init().idle_stamp.is_some(), "{label}: stamp intact");
+
+        let pre_expiry = fast.instances.clone();
+        fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.5);
+        ref_rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.5);
+        assert!(!fast.frame(STEP), "{label}: expired at t=0.5");
+        ref_rt.core_mut().clear_idle_stamp_for_test();
+        assert!(!ref_rt.frame(STEP), "{label}: ref expired at t=0.5");
+        assert_eq!(
+            fast.core().tree.build_gen,
+            builds0 + 1,
+            "{label}: terminal frame with intact idle_stamp must rebuild"
+        );
+        assert!(
+            fast.instances.len() != pre_expiry.len()
+                || fast
+                    .instances
+                    .iter()
+                    .zip(&pre_expiry)
+                    .any(|(a, b)| bytemuck::bytes_of(a) != bytemuck::bytes_of(b)),
+            "{label}: expiry must land final pose instead of freezing"
+        );
+        assert!(fast.core().paint.keep.or_init().cycles.sequences.is_empty(), "{label}");
+        assert!(!fast.core().has_running_painted_loop(), "{label}");
+        assert_eq!(fast.wake_deadline(), None, "{label}");
+        assert_bit_identical(&fast, &ref_rt, &format!("{label}: expiry"));
+
+        let skips0 = fast.core().idle_skip_counts().0;
+        for k in 9..=11u32 {
+            let now = 1.0 + f64::from(k) * STEP;
+            fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+            ref_rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+            assert!(!fast.frame(STEP), "{label}: idle k={k}");
+            ref_rt.core_mut().clear_idle_stamp_for_test();
+            ref_rt.frame(STEP);
+            assert_bit_identical(&fast, &ref_rt, &format!("{label}: idle k={k}"));
+        }
+        assert_eq!(fast.core().tree.build_gen, builds0 + 1, "{label}: post-expiry skips build()");
+        assert_eq!(fast.core().idle_skip_counts().0, skips0 + 3, "{label}: idle skips resume");
+        assert_eq!(fast.wake_deadline(), None, "{label}");
+    }
+
+    // Jumping a delayed finite sequence straight past `delay + duration` in one frame must also
+    // rebuild instead of taking an ordinary idle skip at the pending pose.
+    for (label, spec, expects_change) in [
+        ("delayed-jump-hold", LoopSpec::sequence(Sequence::new(FINITE_LINEAR).delay(0.125).fps(16.0)), true),
+        ("delayed-jump-release", LoopSpec::sequence(Sequence::new(FINITE_LINEAR).delay(0.125).fps(16.0).release()), false),
+    ] {
+        let make = || {
+            let mut rt = Runtime::new(spec, single_leaf_view, (120.0, 80.0), Env::new(true, 1.0));
+            attach_manual_clock(&mut rt, 1.0);
+            rt.frame(0.0);
+            rt
+        };
+        let (mut fast, mut ref_rt) = (make(), make());
+        assert!(fast.core().paint.fast.or_init().idle_stamp.is_some(), "{label}");
+        assert_eq!(fast.core().paint.keep.or_init().cycles.sequences.len(), 1, "{label}");
+        let builds0 = fast.core().tree.build_gen;
+        let pre = fast.instances.clone();
+        fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.75);
+        ref_rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.75);
+        assert!(!fast.frame(0.75), "{label}");
+        ref_rt.core_mut().clear_idle_stamp_for_test();
+        assert!(!ref_rt.frame(0.75), "{label}");
+        assert_eq!(fast.core().tree.build_gen, builds0 + 1, "{label}: late frame must rebuild");
+        if expects_change {
+            assert!(
+                fast.instances.iter().zip(&pre).any(|(a, b)| bytemuck::bytes_of(a) != bytemuck::bytes_of(b)),
+                "{label}: late frame must update pending pose to final beat"
+            );
+        }
+        assert!(fast.core().paint.keep.or_init().cycles.sequences.is_empty(), "{label}");
+        assert!(!fast.core().has_running_painted_loop(), "{label}");
+        assert_eq!(fast.wake_deadline(), None, "{label}");
+        assert_bit_identical(&fast, &ref_rt, label);
+    }
+}

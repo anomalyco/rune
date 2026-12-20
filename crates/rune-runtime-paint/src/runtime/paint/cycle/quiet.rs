@@ -296,7 +296,9 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
 
     /// Whether any painted loop or GPU dot cycle on the last completed paint pass is still
     /// actively running (excluding finished finite `El::loop_times` tracks and `reduced_motion`
-    /// held-still loops).
+    /// held-still loops), or holds an unrebuilt recorded `SequenceSlot` that must still pass
+    /// through `try_patch_quiet_loops` (so newly expired or newly started paced sequences run
+    /// their terminal/start `build()` instead of taking an ordinary idle skip).
     #[inline]
     fn has_running_painted_loop(&self) -> bool {
         if self.paint.fast.get().is_none_or(|fast| !fast.had_painted_loop) {
@@ -306,7 +308,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             return self.motion.loops_active();
         };
         let keep = &paint_keep.cycles;
-        if self.motion.loops_active() || keep.dot_cycle_count > 0 {
+        if self.motion.loops_active() || keep.dot_cycle_count > 0 || !keep.sequences.is_empty() {
             return true;
         }
         let store = self.scene.store();
