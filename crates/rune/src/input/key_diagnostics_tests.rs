@@ -321,24 +321,273 @@ fn single_pass_unique_detects_duplicates_across_widths_and_matches_exact_repair(
     }
 
     // Direct `SeenHashes` table edge cases: hash-slot collisions (linear probing across wrapped
-    // table end) and `u32::MAX` stamp wraparound.
+    // table end) and `u16::MAX` stamp wraparound (`65_535 -> 0 -> 1`).
     let mut table = SeenHashes {
-        slots: vec![(0, 0); 32],
-        stamp: u32::MAX - 1,
+        slots: vec![0u64; 32],
+        stamp: u16::MAX - 1,
     };
     let s1 = table.begin();
-    assert_eq!(s1, u32::MAX);
+    assert_eq!(s1, u16::MAX);
     let mut c1 = 0usize;
     // All 16 hashes map to slot 31 (`slot_index == 31`) forcing wrap-around probing into 0..14.
     for i in 0..16u64 {
         let h = (i << 32) | (i ^ 31);
         assert!(table.insert(s1, h, &mut c1));
     }
-    // Exact duplicate hash must be rejected.
+    // Exact duplicate hash and same lower-48-bit hash with different upper 16 bits report a hit.
     assert!(!table.insert(s1, (7u64 << 32) | (7u64 ^ 31), &mut c1));
-    // Next `begin()` wraps `u32::MAX -> 0 -> 1` and clears stale stamps cleanly.
+    assert!(!table.insert(s1, (0xbeef_u64 << 48) | (7u64 << 32) | (7u64 ^ 31), &mut c1));
+    // Next `begin()` wraps `u16::MAX -> 0 -> 1` and clears stale stamps cleanly.
     let s2 = table.begin();
     assert_eq!(s2, 1);
     let mut c2 = 0usize;
     assert!(table.insert(s2, (7u64 << 32) | (7u64 ^ 31), &mut c2));
+}
+
+#[test]
+fn seen_hashes_high_bits_stay_consistent_across_grow_and_stamp_wrap() {
+    use super::SeenHashes;
+
+    let mut table = SeenHashes::default();
+    let s = table.begin();
+    assert_eq!(s, 1);
+    let mut count = 0usize;
+    let base_fp = 0x0012_3456_789a_u64 & SeenHashes::HASH_MASK;
+    let h_hi = (0xa55a_u64 << 48) | base_fp;
+    assert!(table.insert(s, h_hi, &mut count));
+    for i in 1..25u64 {
+        assert!(table.insert(s, (i << 48) | (base_fp.wrapping_add(i * 131) & SeenHashes::HASH_MASK), &mut count));
+    }
+    assert!(table.slots.len() >= 64 && table.slots.len().is_power_of_two());
+    assert!(!table.insert(s, h_hi, &mut count));
+    assert!(!table.insert(s, base_fp, &mut count));
+    // Flipping bit 47 changes the 48-bit fingerprint, so it must insert distinctly.
+    assert!(table.insert(s, base_fp ^ (1u64 << 47), &mut count));
+
+    // Full wraparound from `u16::MAX` (65_535) skips `0` and resets all slots.
+    table.stamp = 65_535;
+    assert_eq!(table.begin(), 1);
+    assert!(table.slots.iter().all(|&slot| slot == 0));
+    let mut fresh_count = 0usize;
+    assert!(table.insert(1, h_hi, &mut fresh_count));
+}
+
+#[test]
+fn el_key_hash_inline_shared_parity_overwrites_and_utf8_boundaries() {
+    use std::rc::Rc;
+
+    use super::{clean, repair, unique};
+    use crate::el::virtual_list::RowKey;
+    use crate::el::{ElColdSlot, ElKey};
+
+    assert!(ElColdSlot::NONE.is_none());
+    assert!(!el().scroll(ScrollSpec { stick_bottom: false }).cold.is_none());
+    assert!(!ElKey::NONE.is_some());
+    assert_eq!(ElKey::NONE.key_hash(), None);
+
+    let max_inline = "Z".repeat(ElKey::INLINE_CAP);
+    let long_shared = "S".repeat(64);
+    for len in 0..=64usize {
+        let raw: String = (0..len).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+        let from_str = el().key(raw.as_str());
+        let from_rc = el().key(Rc::<str>::from(raw.as_str()));
+        assert!(from_str.key.is_some() && from_rc.key.is_some());
+        assert_eq!(from_str.key.as_bytes(), Some(raw.as_bytes()));
+        assert_eq!(from_rc.key.as_bytes(), Some(raw.as_bytes()));
+        assert_eq!(from_str.key.key_hash(), from_rc.key.key_hash(), "parity mismatch at len={len}");
+
+        let mut overwritten = ElKey::NONE;
+        overwritten.set_from_memo_key(max_inline.as_str());
+        overwritten.set_from_memo_key(raw.as_str());
+        assert_eq!(overwritten.key_hash(), from_rc.key.key_hash(), "memo overwrite len={len}");
+
+        overwritten.set_text(max_inline.clone());
+        overwritten.set_text(raw.clone());
+        assert_eq!(overwritten.key_hash(), from_rc.key.key_hash(), "text overwrite len={len}");
+
+        let rk_max = RowKey::new(&max_inline);
+        let rk_raw = RowKey::new(&raw);
+        overwritten.set_from_row_key(&rk_max);
+        overwritten.set_from_row_key(&rk_raw);
+        assert_eq!(overwritten.key_hash(), from_rc.key.key_hash(), "row_key overwrite len={len}");
+
+        overwritten.set_from_memo_key(Rc::<str>::from(long_shared.as_str()));
+        overwritten.set_from_memo_key(raw.as_str());
+        assert_eq!(overwritten.key_hash(), from_rc.key.key_hash(), "shared->short len={len}");
+
+        overwritten.replace_rc(None);
+        assert!(!overwritten.is_some());
+        assert_eq!(overwritten.key_hash(), None);
+    }
+
+    let mut scratch = Vec::new();
+    let ascii_cases: Vec<String> = [0, 1, 7, 8, 9, 15, 16, 17, 22, 23]
+        .into_iter()
+        .map(|n| (0..n).map(|i| (b'0' + (i % 10) as u8) as char).collect())
+        .collect();
+    let utf8_cases = [
+        "é",
+        "é🦀",
+        "éééééééé",
+        "🦀🦀🦀🦀",
+        "ééééééééééé",
+        "café-key-longer-than-twenty-two-bytes-🦀",
+    ];
+    for raw in ascii_cases.iter().map(String::as_str).chain(utf8_cases) {
+        let rc: Rc<str> = Rc::from(raw);
+        assert_eq!(el().key(raw).key.key_hash(), el().key(Rc::clone(&rc)).key.key_hash(), "raw={raw:?}");
+        for width in [2usize, 8, 16] {
+            let mut kids: Vec<El> = (0..width - 2).map(|i| el().key(format!("u-{i}"))).collect();
+            kids.push(el().key(raw));
+            kids.push(el().key(Rc::clone(&rc)));
+            assert!(!unique(&[], &kids, &mut scratch), "width={width} raw={raw:?}");
+            let mut tree = col().key("p").children(kids);
+            assert!(!clean(&tree), "width={width} raw={raw:?}");
+            let found = repair(&mut tree);
+            assert_eq!(found.len(), 1, "width={width} raw={raw:?}");
+            assert_eq!(found[0].key, raw);
+            assert!(clean(&tree), "width={width} raw={raw:?}");
+        }
+    }
+}
+
+#[test]
+fn unique_and_clean_cover_widths_shared_memos_and_first_deep() {
+    use std::rc::Rc;
+
+    use super::{clean, memo_children_have_duplicates, repair, unique};
+    use crate::memo::{Built, BuiltRc, Shared};
+
+    fn make_memo(key: &str, children: Vec<El>) -> El {
+        let mut root = el().key(key);
+        let duplicate_keys = memo_children_have_duplicates(&root, &children);
+        let shared = Rc::new(Shared {
+            children: children.into_boxed_slice(),
+            focused_input: false,
+            duplicate_keys,
+            has_virtual: false,
+            has_portal: false,
+            has_overlay_target: false,
+            reusable: false,
+            has_path_bind: false,
+            has_pixels: false,
+            has_surface: false,
+            has_retained: false,
+            has_extra_tail: false,
+            has_input_or_ime: false,
+        });
+        root.cold.set_memo(BuiltRc::new(Built {
+            id: 0,
+            identity: None,
+            reusable: false,
+            has_path_bind: false,
+            has_pixels: false,
+            has_surface: false,
+            has_portal: false,
+            has_overlay_target: false,
+            has_retained: false,
+            retained_siblings: None,
+            region: false,
+            own_bytes: 0,
+            closure_extra_bytes: 0,
+            max_subtree_bytes: 0,
+            root: el(),
+            children: shared,
+        }));
+        root
+    }
+
+    let mut scratch = Vec::new();
+    for len in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 100] {
+        let uniq: Vec<El> = (0..len).map(|i| el().key(format!("n{i}"))).collect();
+        assert!(unique(&[], &uniq, &mut scratch));
+        assert!(unique(&uniq, &[], &mut scratch));
+        assert!(clean(&col().children(uniq)));
+
+        // Sparse: leading unkeyed sibling forces the `small[..8]` path even when `len > 8`.
+        let sparse: Vec<El> = (0..len).map(|i| if i == 0 { el() } else { el().key(format!("s{i}")) }).collect();
+        assert!(unique(&[], &sparse, &mut scratch));
+        assert!(clean(&col().children(sparse)));
+    }
+
+    // `own[0..2]` keyed with unkeyed tail (lazy `grow` path).
+    let mut sparse_head: Vec<El> = (0..100).map(|i| if i < 2 { el().key(format!("h{i}")) } else { el() }).collect();
+    assert!(unique(&[], &sparse_head, &mut scratch));
+    sparse_head[99] = el().key("h0");
+    assert!(!unique(&[], &sparse_head, &mut scratch));
+
+    // Sealed memo placeholder: `is_none()` is false even when `root.cold` is empty.
+    let clean_memo = make_memo("m", (0..4).map(|i| el().key(format!("sh-{i}"))).collect());
+    assert!(!clean_memo.cold.is_none());
+    assert!(clean(&clean_memo));
+
+    // Extended memo (non-empty `shared` + extra `own`), covering small and spilled paths.
+    for extra in [1usize, 2, 8, 12] {
+        let mut ok_memo = make_memo("m", (0..4).map(|i| el().key(format!("sh-{i}"))).collect());
+        for i in 0..extra {
+            ok_memo.push_child(el().key(format!("own-{i}")));
+        }
+        assert!(clean(&ok_memo), "extra={extra}");
+        let mut dup_memo = ok_memo;
+        dup_memo.push_child(el().key("sh-2"));
+        assert!(!clean(&dup_memo), "extra={extra}");
+        let found = repair(&mut dup_memo);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].key, "sh-2");
+        assert!(clean(&dup_memo));
+    }
+
+    // Spill while scanning `shared` (`shared.len() == 10`, `own.len() == 2`).
+    let shared_wide: Vec<El> = (0..10).map(|i| el().key(format!("sw-{i}"))).collect();
+    let own_ok = [el().key("o-0"), el().key("o-1")];
+    let own_dup = [el().key("o-0"), el().key("sw-1")];
+    assert!(unique(&shared_wide, &own_ok, &mut scratch));
+    assert!(!unique(&shared_wide, &own_dup, &mut scratch));
+
+    // 2-child duplicate nested under a wide keyed parent (`Shallow::Dup` inside `check_slice_fused`).
+    let mut wide_shallow_dup = col().key("w").children((0..12).map(|i| {
+        if i == 7 {
+            col().key("r7").children([el().key("dup"), el().key("dup")])
+        } else {
+            col().key(format!("r{i}")).children([el().key("a"), el().key("b")])
+        }
+    }));
+    assert!(!clean(&wide_shallow_dup));
+    let found = repair(&mut wide_shallow_dup);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].parent_path, "w/r7");
+    assert_eq!(found[0].key, "dup");
+    assert!(clean(&wide_shallow_dup));
+
+    // `first_deep` recursion parity inside `check_slice_fused`.
+    let make_wide_20 = || {
+        (0..20)
+            .map(|i| match i % 3 {
+                0 => el().key(format!("k{i}")),
+                1 => col().key(format!("k{i}")).child(el().key("leaf")),
+                _ => col().key(format!("k{i}")).children([el().key("x"), el().key("y")]),
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(clean(&col().key("root").children(make_wide_20())));
+
+    let mut deep_late = make_wide_20();
+    deep_late[15] = col().key("k15").children([el().key("a"), el().key("b"), el().key("a")]);
+    let mut tree_late = col().key("root").children(deep_late);
+    assert!(!clean(&tree_late));
+    let found = repair(&mut tree_late);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].parent_path, "root/k15");
+    assert!(clean(&tree_late));
+
+    // Clean deep child at index 0 does not mask a dirty deep child at index 15.
+    let mut deep_both = make_wide_20();
+    deep_both[0] = col().key("k0").children([el().key("p"), el().key("q"), el().key("r")]);
+    deep_both[15] = col().key("k15").child(make_memo("dm", vec![el().key("d"), el().key("d")]));
+    let mut tree_both = col().key("root").children(deep_both);
+    assert!(!clean(&tree_both));
+    let found = repair(&mut tree_both);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].parent_path, "root/k15/dm");
+    assert!(clean(&tree_both));
 }

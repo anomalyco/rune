@@ -663,6 +663,10 @@ impl Clone for ElColdSlot {
 impl ElColdSlot {
     #[doc(hidden)] pub const NONE: Self = Self(None);
 
+    /// `true` when this slot holds neither `ElCold` nor `Memo` (single null-pointer check).
+    #[inline(always)]
+    #[doc(hidden)] pub fn is_none(&self) -> bool { self.0.is_none() }
+
     #[inline(always)]
     #[doc(hidden)] pub fn get_cold_only(&self) -> Option<&ElCold> {
         match self.0.as_deref()? {
@@ -1026,7 +1030,14 @@ impl std::ops::DerefMut for ElColdSlot {
 
 #[cfg(not(debug_assertions))]
 #[derive(Clone)]
-enum ElKeyRepr { None, Shared(Rc<str>), Inline { len: u8, buf: [u8; EL_KEY_INLINE_CAP] } }
+enum ElKeyRepr {
+    None,
+    Shared(Rc<str>),
+    /// Invariant: `len as usize <= EL_KEY_INLINE_CAP` and every byte in `buf[len as usize..]` is
+    /// `0` (maintained by `el_key_inline_repr` and `set_from_row_key`), so `ElKey::key_hash` can
+    /// hash the first two 8-byte words directly when `len <= 16`.
+    Inline { len: u8, buf: [u8; EL_KEY_INLINE_CAP] },
+}
 #[cfg(not(debug_assertions))]
 #[inline(always)]
 fn el_key_inline_str(len: u8, buf: &[u8; EL_KEY_INLINE_CAP]) -> &str { std::str::from_utf8(&buf[..(len as usize).min(EL_KEY_INLINE_CAP)]).unwrap_or("") }
@@ -1043,6 +1054,30 @@ fn el_key_inline_repr(key: &str) -> ElKeyRepr {
 #[inline(never)]
 fn drop_shared_key_cold(old: Rc<str>) {
     drop(old);
+}
+
+#[inline(always)]
+fn hash_key_words(w0: u64, w1: u64, len: usize) -> u64 {
+    const SEED1: u64 = 0x243f_6a88_85a3_08d3;
+    const SEED2: u64 = 0x1319_8a2e_0370_7344;
+    let full = u128::from(w0 ^ SEED1).wrapping_mul(u128::from(w1 ^ SEED2 ^ (len as u64)));
+    (full as u64) ^ ((full >> 64) as u64) ^ (len as u64)
+}
+
+#[cold]
+#[inline(never)]
+fn hash_key_bytes_cold(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    if bytes.len() <= 16 {
+        let mut buf = [0u8; 16];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        let w0 = u64::from_le_bytes([buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]]);
+        let w1 = u64::from_le_bytes([buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15]]);
+        return hash_key_words(w0, w1, bytes.len());
+    }
+    let mut h = rune_core::fx::FxHasher::default();
+    h.write(bytes); // no `str::hash` 0xff terminator needed for single-key fingerprints
+    h.finish()
 }
 
 /// Optional sibling key (`El::key`), storing short UTF-8 keys inline and longer or memo-shared
@@ -1075,11 +1110,41 @@ impl ElKey {
         match &self.repr { ElKeyRepr::None => None, ElKeyRepr::Shared(rc) => Some(rc), ElKeyRepr::Inline { len, buf } => Some(el_key_inline_str(*len, buf)) }
     }
 
+    /// `true` when this element carries a key (inline or shared).
+    #[inline(always)]
+    #[doc(hidden)] pub fn is_some(&self) -> bool {
+        #[cfg(debug_assertions)] { self.inner.is_some() }
+        #[cfg(not(debug_assertions))] { !matches!(self.repr, ElKeyRepr::None) }
+    }
+
     #[inline(always)]
     #[doc(hidden)] pub fn as_bytes(&self) -> Option<&[u8]> {
         #[cfg(debug_assertions)] { self.inner.as_deref().map(str::as_bytes) }
         #[cfg(not(debug_assertions))]
         match &self.repr { ElKeyRepr::None => None, ElKeyRepr::Shared(rc) => Some(rc.as_bytes()), ElKeyRepr::Inline { len, buf } => Some(&buf[..(*len as usize).min(EL_KEY_INLINE_CAP)]) }
+    }
+
+    /// Fast non-cryptographic fingerprint of the key bytes, matching identically between inline
+    /// and shared (`Rc<str>`) representations of the same byte slice.
+    #[inline(always)]
+    #[doc(hidden)] pub fn key_hash(&self) -> Option<u64> {
+        #[cfg(all(not(debug_assertions), target_pointer_width = "64"))]
+        match &self.repr {
+            ElKeyRepr::None => None,
+            ElKeyRepr::Inline { len, buf } => {
+                let n = (*len as usize).min(EL_KEY_INLINE_CAP);
+                if n <= 16 {
+                    let w0 = u64::from_le_bytes([buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]]);
+                    let w1 = u64::from_le_bytes([buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15]]);
+                    Some(hash_key_words(w0, w1, n))
+                } else {
+                    Some(hash_key_bytes_cold(&buf[..n]))
+                }
+            }
+            ElKeyRepr::Shared(rc) => Some(hash_key_bytes_cold(rc.as_bytes())),
+        }
+        #[cfg(not(all(not(debug_assertions), target_pointer_width = "64")))]
+        self.as_bytes().map(hash_key_bytes_cold)
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
@@ -1859,5 +1924,48 @@ mod pool_tests {
         drop(again);
         rune_core::rest_hooks::run_thread_rest_hooks();
         assert_eq!(count_live(), 0, "rest hooks must drain shared preset singletons");
+    }
+
+    #[test]
+    fn el_key_hash_words_matches_cold_bytes_and_zero_pads_inline_tail() {
+        assert!(ElColdSlot::NONE.is_none());
+        let mut cold = ElColdSlot::NONE;
+        cold.trace_name = Some("x");
+        assert!(!cold.is_none());
+
+        let full = b"0123456789abcdef";
+        for n in 0..=16 {
+            let mut padded = [0u8; 16];
+            padded[..n].copy_from_slice(&full[..n]);
+            let w0 = u64::from_le_bytes(padded[0..8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(padded[8..16].try_into().unwrap());
+            assert_eq!(hash_key_words(w0, w1, n), hash_key_bytes_cold(&full[..n]), "len={n}");
+        }
+        assert_ne!(hash_key_bytes_cold(b""), hash_key_bytes_cold(b"\0"));
+        assert_ne!(hash_key_bytes_cold(b"\0"), hash_key_bytes_cold(b"\0\0"));
+
+        let mut slot = ElKey::NONE;
+        assert!(!slot.is_some());
+        assert_eq!(slot.key_hash(), None);
+        slot.set_from_memo_key("Z".repeat(EL_KEY_INLINE_CAP).as_str());
+        assert!(slot.is_some());
+        slot.set_from_memo_key("xy");
+        assert_eq!(slot.key_hash(), crate::el::el().key("xy").key.key_hash());
+        slot.set_text("Q".repeat(EL_KEY_INLINE_CAP));
+        slot.set_text("w".to_owned());
+        assert_eq!(slot.key_hash(), crate::el::el().key("w").key.key_hash());
+        let rk_long = crate::el::virtual_list::RowKey::new(&"R".repeat(EL_KEY_INLINE_CAP));
+        let rk_short = crate::el::virtual_list::RowKey::new("k");
+        slot.set_from_row_key(&rk_long);
+        slot.set_from_row_key(&rk_short);
+        assert_eq!(slot.key_hash(), crate::el::el().key("k").key.key_hash());
+        #[cfg(not(debug_assertions))]
+        {
+            let ElKeyRepr::Inline { len, buf } = &slot.repr else {
+                panic!("expected inline key");
+            };
+            assert_eq!(*len, 1);
+            assert!(buf[1..].iter().all(|&b| b == 0), "stale trailing bytes: {buf:?}");
+        }
     }
 }
