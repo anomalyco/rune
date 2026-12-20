@@ -4,7 +4,7 @@
 //! `O(dst_width)` scratch memory.
 
 use super::area::{
-    ALIVE_ROW_STRIDE, ALIVE_SRC_STRIDE, SourcePixel, alloc_rgba_out, try_vec_zeroed,
+    ALIVE_ROW_STRIDE, ALIVE_SRC_STRIDE, ResampleDims, SourcePixel, alloc_rgba_out, try_vec_zeroed,
 };
 use super::srgb::SRGB;
 use crate::ImageError;
@@ -124,85 +124,31 @@ fn horiz_rgba_f64<P: SourcePixel, const PREMUL: bool>(row: &[P], w: u32, nw: u32
     }
 }
 
-/// Exact `f64` separable area resampler used when either axis exceeds the 24-bit fixed-point ratio
-/// ceiling, returning `None` if `alive` becomes false mid-resample.
-pub(super) fn downsample_area_f64_alive<P: SourcePixel, const PREMUL: bool>(
-    w: u32,
-    h: u32,
-    src: &[P],
-    nw: u32,
-    nh: u32,
-    is_opaque: bool,
+#[inline(never)]
+fn downsample_opaque_f64_inner(
+    dims: ResampleDims,
     alive: &dyn Fn() -> bool,
+    fill_row: &mut dyn FnMut(usize, &mut [[f64; 3]]),
 ) -> Option<Result<Vec<u8>, ImageError>> {
-    let mut out = match alloc_rgba_out(nw, nh) {
+    let mut out = match alloc_rgba_out(dims.nw, dims.nh) {
         Ok(out) => out,
         Err(err) => return Some(Err(err)),
     };
     let srgb = &*SRGB;
-    let w_usize = w as usize;
-    if is_opaque {
-        let mut horiz = match try_vec_zeroed(nw as usize, [0.0f64; 3]) {
-            Ok(v) => v,
-            Err(err) => return Some(Err(err)),
-        };
-        let mut vert = match try_vec_zeroed(nw as usize, [0.0f64; 3]) {
-            Ok(v) => v,
-            Err(err) => return Some(Err(err)),
-        };
-        for y in 0..nh {
-            if y % ALIVE_ROW_STRIDE == 0 && !alive() {
-                return None;
-            }
-            vert.fill([0.0; 3]);
-            let (y0, y1, ystart, yend, yspan) = axis_span_f64(h, nh, y);
-            for (yi, sy) in (ystart..yend).enumerate() {
-                if yi > 0 && yi % ALIVE_SRC_STRIDE == 0 && !alive() {
-                    return None;
-                }
-                let wy = f64::from(sy + 1).min(y1) - f64::from(sy).max(y0);
-                if wy <= 0.0 {
-                    continue;
-                }
-                let sy_usize = sy as usize;
-                let src_row = &src[sy_usize * w_usize..(sy_usize + 1) * w_usize];
-                horiz_opaque_f64(src_row, w, nw, &mut horiz);
-                for (dst, hpx) in vert.iter_mut().zip(&horiz) {
-                    dst[0] += hpx[0] * wy;
-                    dst[1] += hpx[1] * wy;
-                    dst[2] += hpx[2] * wy;
-                }
-            }
-            let inv_y = 1.0 / yspan;
-            for v in &vert {
-                let r = (v[0] * inv_y).round().clamp(0.0, 65535.0) as u16;
-                let g = (v[1] * inv_y).round().clamp(0.0, 65535.0) as u16;
-                let b = (v[2] * inv_y).round().clamp(0.0, 65535.0) as u16;
-                out.extend_from_slice(&[
-                    srgb.encode_u16_opaque(r),
-                    srgb.encode_u16_opaque(g),
-                    srgb.encode_u16_opaque(b),
-                    255,
-                ]);
-            }
-        }
-        return Some(Ok(out));
-    }
-
-    let mut horiz = match try_vec_zeroed(nw as usize, [0.0f64; 4]) {
+    let mut horiz = match try_vec_zeroed(dims.nw as usize, [0.0f64; 3]) {
         Ok(v) => v,
         Err(err) => return Some(Err(err)),
     };
-    let mut vert = match try_vec_zeroed(nw as usize, [0.0f64; 4]) {
+    let mut vert = match try_vec_zeroed(dims.nw as usize, [0.0f64; 3]) {
         Ok(v) => v,
         Err(err) => return Some(Err(err)),
     };
-    for y in 0..nh {
+    for y in 0..dims.nh {
         if y % ALIVE_ROW_STRIDE == 0 && !alive() {
             return None;
         }
-        vert.fill([0.0; 4]);
-        let (y0, y1, ystart, yend, yspan) = axis_span_f64(h, nh, y);
+        vert.fill([0.0; 3]);
+        let (y0, y1, ystart, yend, yspan) = axis_span_f64(dims.h, dims.nh, y);
         for (yi, sy) in (ystart..yend).enumerate() {
             if yi > 0 && yi % ALIVE_SRC_STRIDE == 0 && !alive() {
                 return None;
@@ -211,9 +157,63 @@ pub(super) fn downsample_area_f64_alive<P: SourcePixel, const PREMUL: bool>(
             if wy <= 0.0 {
                 continue;
             }
-            let sy_usize = sy as usize;
-            let src_row = &src[sy_usize * w_usize..(sy_usize + 1) * w_usize];
-            horiz_rgba_f64::<P, PREMUL>(src_row, w, nw, &mut horiz);
+            fill_row(sy as usize, &mut horiz);
+            for (dst, hpx) in vert.iter_mut().zip(&horiz) {
+                dst[0] += hpx[0] * wy;
+                dst[1] += hpx[1] * wy;
+                dst[2] += hpx[2] * wy;
+            }
+        }
+        let inv_y = 1.0 / yspan;
+        for v in &vert {
+            let r = (v[0] * inv_y).round().clamp(0.0, 65535.0) as u16;
+            let g = (v[1] * inv_y).round().clamp(0.0, 65535.0) as u16;
+            let b = (v[2] * inv_y).round().clamp(0.0, 65535.0) as u16;
+            out.extend_from_slice(&[
+                srgb.encode_u16_opaque(r),
+                srgb.encode_u16_opaque(g),
+                srgb.encode_u16_opaque(b),
+                255,
+            ]);
+        }
+    }
+    Some(Ok(out))
+}
+
+#[inline(never)]
+fn downsample_rgba_f64_inner(
+    dims: ResampleDims,
+    alive: &dyn Fn() -> bool,
+    fill_row: &mut dyn FnMut(usize, &mut [[f64; 4]]),
+) -> Option<Result<Vec<u8>, ImageError>> {
+    let mut out = match alloc_rgba_out(dims.nw, dims.nh) {
+        Ok(out) => out,
+        Err(err) => return Some(Err(err)),
+    };
+    let srgb = &*SRGB;
+    let mut horiz = match try_vec_zeroed(dims.nw as usize, [0.0f64; 4]) {
+        Ok(v) => v,
+        Err(err) => return Some(Err(err)),
+    };
+    let mut vert = match try_vec_zeroed(dims.nw as usize, [0.0f64; 4]) {
+        Ok(v) => v,
+        Err(err) => return Some(Err(err)),
+    };
+    for y in 0..dims.nh {
+        if y % ALIVE_ROW_STRIDE == 0 && !alive() {
+            return None;
+        }
+        vert.fill([0.0; 4]);
+        let (y0, y1, ystart, yend, yspan) = axis_span_f64(dims.h, dims.nh, y);
+        for (yi, sy) in (ystart..yend).enumerate() {
+            if yi > 0 && yi % ALIVE_SRC_STRIDE == 0 && !alive() {
+                return None;
+            }
+            let wy = f64::from(sy + 1).min(y1) - f64::from(sy).max(y0);
+            if wy <= 0.0 {
+                continue;
+            }
+            fill_row(sy as usize, &mut horiz);
             for (dst, hpx) in vert.iter_mut().zip(&horiz) {
                 dst[0] += hpx[0] * wy;
                 dst[1] += hpx[1] * wy;
@@ -242,4 +242,28 @@ pub(super) fn downsample_area_f64_alive<P: SourcePixel, const PREMUL: bool>(
         }
     }
     Some(Ok(out))
+}
+
+/// Exact `f64` separable area resampler for opaque inputs when either axis exceeds the 24-bit
+/// fixed-point ratio ceiling, returning `None` if `alive` becomes false mid-resample.
+#[inline]
+pub(super) fn downsample_opaque_f64_alive<P: SourcePixel>(
+    dims: ResampleDims, src: &[P], alive: &dyn Fn() -> bool,
+) -> Option<Result<Vec<u8>, ImageError>> {
+    let w_usize = dims.w as usize;
+    downsample_opaque_f64_inner(dims, alive, &mut |sy, horiz| {
+        horiz_opaque_f64(&src[sy * w_usize..(sy + 1) * w_usize], dims.w, dims.nw, horiz);
+    })
+}
+
+/// Exact `f64` separable area resampler for translucent inputs when either axis exceeds the 24-bit
+/// fixed-point ratio ceiling, returning `None` if `alive` becomes false mid-resample.
+#[inline]
+pub(super) fn downsample_rgba_f64_alive<P: SourcePixel, const PREMUL: bool>(
+    dims: ResampleDims, src: &[P], alive: &dyn Fn() -> bool,
+) -> Option<Result<Vec<u8>, ImageError>> {
+    let w_usize = dims.w as usize;
+    downsample_rgba_f64_inner(dims, alive, &mut |sy, horiz| {
+        horiz_rgba_f64::<P, PREMUL>(&src[sy * w_usize..(sy + 1) * w_usize], dims.w, dims.nw, horiz);
+    })
 }
