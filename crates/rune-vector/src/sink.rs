@@ -60,7 +60,7 @@ impl CollectedContours {
 
 /// Returns `true` when `points` is a finite, non-degenerate, winding-1 strictly convex polygon
 /// whose edge lengths and turn clearances exceed `triangulate_compound`'s sanitization tolerance,
-/// so `Op::Fill` / `Op::FillGradient` matches `Op::FillCompound*` without an outer contour `Vec`.
+/// so `Op::FillGradient` matches `Op::FillCompoundGradient` without an outer contour `Vec`.
 fn is_strictly_convex_simple(points: &[[f32; 2]]) -> bool {
     let n = points.len();
     if n < 3 {
@@ -437,7 +437,14 @@ impl<'a> ShapeSink<'a> {
         let contours = match contours {
             CollectedContours::Empty => return,
             CollectedContours::One(points) => {
-                if rule == FillRule::NonZero && is_strictly_convex_simple(&points) {
+                // Keep solid fills as `Op::FillCompound` so SVG export does not batch consecutive
+                // matching `Op::Fill` ops into one `<path>` (which merges opposite windings and
+                // collapses overlapping translucent alpha). `Op::FillGradient` flushes and emits
+                // its own `<path>`, so single strictly convex `NonZero` gradients may promote.
+                if matches!(paint, ResolvedPaint::Gradient(_))
+                    && rule == FillRule::NonZero
+                    && is_strictly_convex_simple(&points)
+                {
                     self.emit_simple_fill(points, anti_alias, paint, world_transform);
                     return;
                 }
@@ -461,5 +468,70 @@ impl<'a> ShapeSink<'a> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_contour_solid_fills_stay_compound_for_svg_boundaries() {
+        let ccw = Path::new().polygon([[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]]);
+        let cw = Path::new().polygon([[0.0, 0.0], [0.0, 20.0], [20.0, 20.0], [20.0, 0.0]]);
+        let clip = Path::new().polygon([[0.0, 0.0], [10.0, 0.0], [10.0, 20.0], [0.0, 20.0]]);
+        let ring = Path::new()
+            .polygon([[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]])
+            .polygon([[4.0, 4.0], [16.0, 4.0], [16.0, 16.0], [4.0, 16.0]]);
+        let translucent = Color { r: 1.0, g: 0.0, b: 0.0, a: 0.5 };
+        let grad = ShapeGradient::vertical(Color::WHITE, Color::BLACK);
+        let solid_area = Area::new(&ccw, FillRule::NonZero);
+        let flat_area = Area::new(&ring, FillRule::EvenOdd);
+        let retained_before = flat_area.retained_bytes();
+
+        let mut shape = Shape::new();
+        let mut sink = ShapeSink::new(&mut shape);
+        sink.fill_path(
+            &ccw,
+            FillRule::NonZero,
+            true,
+            ResolvedPaint::Solid(translucent),
+            Affine2::IDENTITY,
+            1.0,
+        );
+        sink.fill_path(
+            &cw,
+            FillRule::NonZero,
+            true,
+            ResolvedPaint::Solid(translucent),
+            Affine2::IDENTITY,
+            1.0,
+        );
+        sink.push_clip(&clip, FillRule::NonZero, Affine2::IDENTITY);
+        sink.fill_area(&solid_area, true, ResolvedPaint::Solid(translucent), Affine2::IDENTITY, 1.0);
+        sink.fill_area(&solid_area, true, ResolvedPaint::Gradient(grad.clone()), Affine2::IDENTITY, 1.0);
+        sink.fill_path(&ccw, FillRule::EvenOdd, true, ResolvedPaint::Gradient(grad), Affine2::IDENTITY, 1.0);
+        sink.fill_area(&flat_area, true, ResolvedPaint::Solid(translucent), Affine2::IDENTITY, 1.0);
+        sink.pop_clip();
+
+        assert_eq!(flat_area.retained_bytes(), retained_before);
+        assert_eq!(shape.ops.len(), 6);
+        for op in &shape.ops[..3] {
+            assert!(matches!(
+                op,
+                Op::FillCompound { contours, rule: FillRule::NonZero, .. }
+                    if contours.len() == 1 && contours.capacity() == 1
+            ));
+        }
+        assert!(matches!(&shape.ops[3], Op::FillGradient { points, .. } if points.len() == 4));
+        assert!(matches!(
+            &shape.ops[4],
+            Op::FillCompoundGradient { contours, rule: FillRule::EvenOdd, .. }
+                if contours.len() == 1 && contours.capacity() == 1
+        ));
+        assert!(matches!(
+            &shape.ops[5],
+            Op::FillCompound { contours, rule: FillRule::EvenOdd, .. } if contours.len() == 2
+        ));
     }
 }
