@@ -134,8 +134,8 @@ use cache::{
     CACHE, PARSES, REPARSED_BLOCKS, STREAMS, doc_cached, doc_cached_with_meta, stream_cached, stream_cached_with_meta,
 };
 use cache::{
-    CopySourceOwner, copy_src_string, doc_cached_verified, doc_cached_with_transform, stream_cached_verified,
-    stream_cached_with_transform,
+    CopySourceOwner, compute_src_digest, copy_src_string, doc_cached_verified, doc_cached_with_transform,
+    insert_src_hints, lookup_src_hints, stream_cached_verified, stream_cached_with_transform,
 };
 pub(super) use frames::CodeWire;
 use frames::FrameWire;
@@ -337,14 +337,39 @@ impl Markdown {
             && self.images.is_none()
             && self.on_image.is_none()
             && self.trailing_last_line.is_none();
-        let cache_hints = base_can_cache.then(|| renderers::scan_source_hints(src_ref)).filter(|h| {
-            !(cfg!(feature = "mermaid") && h.has_mermaid())
-                && !(cfg!(feature = "math") && h.may_have_math())
-                && !((h.has_fence() || h.may_have_math()) && renderers::has_any_global_renderer())
-        });
+        let cache_meta = if base_can_cache {
+            let (fx, hit) = lookup_src_hints(src_ref);
+            let (hints, digest) = match hit {
+                Some((hints, digest)) => (hints, Some(digest)),
+                None => (renderers::scan_cache_source_hints(src_ref), None),
+            };
+            let can_memo = !(cfg!(feature = "mermaid") && hints.has_mermaid())
+                && !(cfg!(feature = "math") && hints.may_have_math())
+                && !((hints.has_fence() || hints.may_have_math()) && renderers::has_any_global_renderer());
+            can_memo.then(|| {
+                let digest = digest.unwrap_or_else(|| {
+                    let d = compute_src_digest(src_ref);
+                    if let Some(fx) = fx {
+                        insert_src_hints(src_ref, fx, hints, d);
+                    }
+                    d
+                });
+                (hints, digest)
+            })
+        } else {
+            None
+        };
         let settled_greedy_tail =
             !self.streaming && self.justify && self.reveal_lines.is_none() && render::has_streamed_greedy_doc(doc_id);
-        let root = if let Some(hints) = cache_hints {
+        let root = if let Some((hints, src_digest)) = cache_meta {
+            struct SrcDigest(usize, (u64, u64));
+            impl Hash for SrcDigest {
+                fn hash<H: Hasher>(&self, state: &mut H) {
+                    state.write_u64(self.0 as u64);
+                    state.write_u64(self.1.0);
+                    state.write_u64(self.1.1);
+                }
+            }
             struct StyleHash<'a>(&'a MarkdownStyle, bool);
             impl Hash for StyleHash<'_> {
                 fn hash<H: Hasher>(&self, state: &mut H) {
@@ -372,7 +397,7 @@ impl Markdown {
             );
             let h = rune::memo::digest(&(
                 (
-                    src_ref,
+                    SrcDigest(src_ref.len(), src_digest),
                     StyleHash(style, include_text_width),
                     root_key.as_deref(),
                     &self.block_keys,

@@ -235,6 +235,19 @@ impl FxStreamHasher {
     }
 }
 
+/// Hashes `bytes` directly with `FxStreamHasher` without bumping test-only `HASHED_SRC_BYTES`.
+#[inline]
+pub(super) fn hash_bytes_fx(bytes: &[u8]) -> u64 {
+    let mut h = FxStreamHasher::new();
+    h.write_bytes(bytes);
+    let tail_len = h.tail_len as usize;
+    let mut tail_block = [0u8; 8];
+    tail_block[..tail_len].copy_from_slice(&h.tail[..tail_len]);
+    tail_block[tail_len] = 0xff;
+    let state = fx_mix_word(fx_mix_word(h.state, u64::from_le_bytes(tail_block)), bytes.len() as u64);
+    fx_finalize(state)
+}
+
 /// Feeds raw source bytes into `FxStreamHasher` without a length prefix; `LookupKey::build` and
 /// incremental `RecentEntry` extension rely on `FxStreamHasher::write_bytes` being
 /// chunk-invariant across arbitrary split boundaries.

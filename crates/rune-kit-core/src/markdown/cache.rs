@@ -26,7 +26,7 @@ use key::HASHED_SRC_BYTES;
 pub(super) use key::copy_src_string;
 use key::{
     CacheKey, CacheLookup, CandidateSlot, Candidates, FxStreamHasher, LookupKey, RECENT, RecentEntry,
-    copy_src_rc, finish_key_hash, prefix_spot_match, starts_with_counted, write_src_bytes,
+    copy_src_rc, finish_key_hash, hash_bytes_fx, prefix_spot_match, starts_with_counted, write_src_bytes,
 };
 pub(super) use ref_def::contains_ref_def;
 pub use source::{AppendableSource, MarkdownSource, StreamSourceKey};
@@ -39,6 +39,115 @@ pub(super) static MARKDOWN_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("run
 const CACHE_BYTES: usize = 4 << 20;
 /// Accurate heap bytes of streaming parsed documents kept beyond those on screen.
 const STREAM_BYTES: usize = 1 << 20;
+
+/// Set-associative source-hints and 128-bit digest cache (`64 × 4 = 256` entries), keyed by
+/// `FxStreamHasher` and verified byte-for-byte against the owned `Box<str>` snapshot.
+pub(super) const SRC_HINTS_SETS: usize = 64;
+pub(super) const SRC_HINTS_WAYS: usize = 4;
+pub(super) const SRC_HINTS_MAX_LEN: usize = 64 * 1024;
+const SRC_HINTS_MAX_BYTES: usize = 2 << 20;
+
+struct SrcHintsEntry {
+    hash: u64,
+    src: Box<str>,
+    hints: renderers::SourceHints,
+    digest: (u64, u64),
+    stamp: u64,
+}
+
+#[derive(Default)]
+pub(super) struct SrcHintsCache {
+    sets: Vec<[Option<SrcHintsEntry>; SRC_HINTS_WAYS]>,
+    bytes: usize,
+    clock: u64,
+}
+
+impl SrcHintsCache {
+    #[inline]
+    pub(super) fn get(&mut self, src: &str, hash: u64) -> Option<(renderers::SourceHints, (u64, u64))> {
+        if self.sets.is_empty() {
+            return None;
+        }
+        let set = &mut self.sets[(hash as usize) & (SRC_HINTS_SETS - 1)];
+        for slot in set.iter_mut() {
+            if let Some(entry) = slot
+                && entry.hash == hash
+                && entry.src.len() == src.len()
+                && entry.src.as_ref() == src
+            {
+                self.clock = self.clock.wrapping_add(1);
+                entry.stamp = self.clock;
+                return Some((entry.hints, entry.digest));
+            }
+        }
+        None
+    }
+
+    pub(super) fn insert(&mut self, src: &str, hash: u64, hints: renderers::SourceHints, digest: (u64, u64)) {
+        let len = src.len();
+        if len > SRC_HINTS_MAX_LEN {
+            return;
+        }
+        if self.sets.is_empty() {
+            self.sets.resize_with(SRC_HINTS_SETS, || [const { None }; SRC_HINTS_WAYS]);
+        }
+        let set_idx = (hash as usize) & (SRC_HINTS_SETS - 1);
+        let mut empty = None;
+        let mut victim = 0usize;
+        let mut oldest = u64::MAX;
+        for (way, slot) in self.sets[set_idx].iter_mut().enumerate() {
+            match slot {
+                Some(entry) if entry.hash == hash && entry.src.len() == len && entry.src.as_ref() == src => {
+                    self.clock = self.clock.wrapping_add(1);
+                    entry.hints = hints;
+                    entry.digest = digest;
+                    entry.stamp = self.clock;
+                    return;
+                }
+                Some(entry) if entry.stamp <= oldest => {
+                    oldest = entry.stamp;
+                    victim = way;
+                }
+                Some(_) => {}
+                None if empty.is_none() => empty = Some(way),
+                None => {}
+            }
+        }
+        let victim = empty.unwrap_or(victim);
+        if let Some(old) = self.sets[set_idx][victim].take() {
+            self.bytes -= old.src.len();
+        }
+        while self.bytes + len > SRC_HINTS_MAX_BYTES {
+            let Some((si, wi)) = self
+                .sets
+                .iter()
+                .enumerate()
+                .flat_map(|(si, s)| {
+                    s.iter().enumerate().filter_map(move |(wi, e)| e.as_ref().map(|e| (si, wi, e.stamp)))
+                })
+                .min_by_key(|&(_, _, stamp)| stamp)
+                .map(|(si, wi, _)| (si, wi))
+            else {
+                break;
+            };
+            if let Some(old) = self.sets[si][wi].take() {
+                self.bytes -= old.src.len();
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.bytes += len;
+        self.sets[set_idx][victim] = Some(SrcHintsEntry { hash, src: src.into(), hints, digest, stamp: self.clock });
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.sets = Vec::new();
+        self.bytes = 0;
+        self.clock = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> usize { self.bytes }
+}
 
 pub(super) type Doc = (
     Rc<Vec<Block>>,
@@ -136,6 +245,8 @@ pub(super) struct Cache {
     /// Upper bound on byte length of any key currently in `docs` so strictly longer stream appends
     /// skip hashing `src` for a guaranteed exact-lookup miss.
     pub(super) max_len: usize,
+    /// Content-verified `SourceHints` + 128-bit `PairHasher` digest cache for `Markdown::render`.
+    pub(super) src_hints: SrcHintsCache,
 }
 
 impl Cache {
@@ -149,6 +260,7 @@ impl Cache {
             verified: verified::VerifiedCache::new(verified::MAX_VERIFIED_ENTRIES, verified_bytes),
             recent: VecDeque::new(),
             max_len: 0,
+            src_hints: SrcHintsCache::default(),
         }
     }
 
@@ -204,9 +316,10 @@ impl Cache {
         self.max_len = self.docs.keys().map(|k| k.src.len()).max().unwrap_or(0);
     }
 
-    fn rest(&mut self) {
+    pub(super) fn rest(&mut self) {
         self.docs.rest();
         self.verified.rest();
+        self.src_hints.clear();
         self.trim_recent();
     }
 
@@ -247,6 +360,39 @@ thread_local! {
     pub(super) static PARSES: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     /// Top-level blocks parsed across whole and incremental parses (for stream-cost tests).
     pub(super) static REPARSED_BLOCKS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[inline]
+pub(super) fn compute_src_digest(src: &str) -> (u64, u64) {
+    let mut h = memo::PairHasher::new();
+    src.hash(&mut h);
+    h.finish128()
+}
+
+/// Looks up cached `(SourceHints, digest)` for `src`, returning `(None, None)` when `src` exceeds
+/// [`SRC_HINTS_MAX_LEN`] so huge sources skip `FxStreamHasher` and the TLS borrow.
+#[inline]
+pub(super) fn lookup_src_hints(src: &str) -> (Option<u64>, Option<(renderers::SourceHints, (u64, u64))>) {
+    if src.len() > SRC_HINTS_MAX_LEN {
+        return (None, None);
+    }
+    let fx = hash_bytes_fx(src.as_bytes());
+    let hit = CACHE
+        .try_with(|c| c.try_borrow_mut().ok().and_then(|mut c| c.src_hints.get(src, fx)))
+        .ok()
+        .flatten();
+    (Some(fx), hit)
+}
+
+#[inline]
+pub(super) fn insert_src_hints(src: &str, fx: u64, hints: renderers::SourceHints, digest: (u64, u64)) {
+    CACHE
+        .try_with(|c| {
+            if let Ok(mut c) = c.try_borrow_mut() {
+                c.src_hints.insert(src, fx, hints, digest);
+            }
+        })
+        .ok();
 }
 
 /// [`parse`] memoised by source on this thread. Every document the last two commits drew stays

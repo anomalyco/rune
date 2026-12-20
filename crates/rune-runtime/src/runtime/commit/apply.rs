@@ -259,10 +259,11 @@ impl RuntimeCore {
             && (tracing || !instant || !live_by_id.is_empty() || !next_summary.instant_animated.is_empty()
                 || (!next_summary.reveal_text.is_empty() && !first && !concealing && (matches!(tx.commit, Commit::Unprompted) || (keeps_flights && !self.motion.reveals_is_empty())))
                 || (matches!(tx.commit, Commit::Unprompted) && !first && !concealing && !next_summary.growth.is_empty() && !self.motion.grows.is_empty()));
-        let unseen = self.unseen_before_and_after(&nodes, self.tree.prev_geom(&taffy), types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[], &next_origins), &skip_spans, unseen_needed, next_summary.flags.has_non_preorder(), &mut scratch.unseen, &mut scratch.old_finder);
+        let old_preorder = prev_summary_valid && !scratch.prev_summary.flags.has_non_preorder();
+        let has_above = (next_summary.flags.flag_bits & prune::flags::F_ABOVE) != 0;
+        let unseen = self.unseen_before_and_after(&nodes, self.tree.prev_geom(&taffy), types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[], &next_origins), &skip_spans, unseen_needed, next_summary.flags.has_non_preorder(), has_above, old_preorder, &mut scratch.unseen, &mut scratch.old_finder);
         let mut unkeyed_snap = apply_scratch::take_cleared(&mut scratch.unkeyed_snap);
         if !first && in_place_info.is_none() && !matches!(kind, relayout::CommitKind::Relayout) {
-            let old_preorder = prev_summary_valid && !scratch.prev_summary.flags.has_non_preorder();
             unkeyed::check_unkeyed_shifts_with_summary(
                 &self.tree.nodes[..old_present_len], &nodes, self.tree.prev_geom(&taffy), types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[], &next_origins), &memo_reused, &self.tree.node_index, &taffy,
                 &mut self.commit.key_diagnostics.warnings, &mut scratch.old_unkeyed, &mut scratch.new_unkeyed,

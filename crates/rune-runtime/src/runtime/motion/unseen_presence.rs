@@ -19,6 +19,7 @@ use crate::el::Flow;
     #[doc(hidden)] pub olds: Vec<Option<usize>>,
     inner: Vec<([f32; 4], [f64; 2], [f64; 2])>,
     after: Vec<bool>,
+    seen_before: Vec<bool>,
     alpha: Vec<f32>,
     anc_seen_before: Vec<bool>,
     visited: Vec<usize>,
@@ -37,16 +38,16 @@ impl UnseenScratch {
     #[doc(hidden)] pub fn rest(&mut self) {
         use crate::runtime::rest::shrink_clear;
         let Self {
-            seen, stamp, generation, olds, inner, after, alpha, anc_seen_before,
+            seen, stamp, generation, olds, inner, after, seen_before, alpha, anc_seen_before,
             visited, dirty_unseen, unseen,
             #[cfg(any(test, feature = "test-helpers"))] sweep_runs: _,
             #[cfg(any(test, feature = "test-helpers"))] visited_nodes: _,
         } = self;
         *generation = 0;
         shrink_clear(seen, 64); shrink_clear(stamp, 64); shrink_clear(olds, 64);
-        shrink_clear(inner, 64); shrink_clear(after, 64); shrink_clear(alpha, 64);
-        shrink_clear(anc_seen_before, 64); shrink_clear(visited, 64); shrink_clear(dirty_unseen, 64);
-        shrink_clear(unseen, 64);
+        shrink_clear(inner, 64); shrink_clear(after, 64); shrink_clear(seen_before, 64);
+        shrink_clear(alpha, 64); shrink_clear(anc_seen_before, 64); shrink_clear(visited, 64);
+        shrink_clear(dirty_unseen, 64); shrink_clear(unseen, 64);
     }
 }
 
@@ -368,24 +369,25 @@ impl RuntimeCore {
     /// build (out of sight or transparent), and none of its swept path lands in sight in this
     /// layout (in the window, inside its clips, not transparent). Empty when nothing non-skipped
     /// qualifies. Works in `scratch` and answers in its `unseen` buffer, taken.
-    /// True iff old node `o` or any descendant in `self.tree.nodes` drew last frame
-    /// (`paint.seen`) and `inh_scratch[o].opacity >= 1/512`, matching `!drew_nothing[o]`
-    /// without scanning the full tree.
+    /// Returns `(seen, unseen_end)`: `seen` is true iff old node `o` or any descendant drew last
+    /// frame (`paint.seen`) and `inh_scratch[o].opacity >= 1/512`. When `!seen` with
+    /// `opacity >= 1/512` on a container, `unseen_end` is the checked subtree end (all false in
+    /// `paint.seen`); `0` otherwise.
     #[inline]
     fn old_node_seen_before(
         &self,
         o: usize,
         #[cfg(any(test, feature = "test-helpers"))] visited_nodes: &mut u64,
-    ) -> bool {
+    ) -> (bool, usize) {
         if self.paint.inh_scratch[o].opacity < 1.0 / 512.0 {
-            return false;
+            return (false, 0);
         }
         if self.paint.seen()[o] {
-            return true;
+            return (true, 0);
         }
         let old_nodes = &self.tree.nodes;
         if old_nodes.get(o + 1).is_none_or(|c| c.parent() != Some(o)) {
-            return false;
+            return (false, 0);
         }
         let end = match crate::runtime::hooks::paint::keep_subtree_end_for_gen(&self.paint, o, old_nodes.len(), self.tree.nodes_gen()) {
             Some(e) => e,
@@ -399,7 +401,7 @@ impl RuntimeCore {
                 e
             }
         };
-        self.paint.seen().any_in_range(o, end)
+        if self.paint.seen().any_in_range(o, end) { (true, 0) } else { (false, end) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -411,11 +413,13 @@ impl RuntimeCore {
         skip: &[memo_reuse::CleanApplySpan],
         needed: bool,
         has_non_preorder: bool,
+        has_above: bool,
+        old_preorder: bool,
         scratch: &mut UnseenScratch,
         last: &mut paint_tracks::Finder,
     ) -> Vec<bool> {
         let UnseenScratch {
-            seen, stamp, generation, olds, inner, after, alpha, anc_seen_before,
+            seen, stamp, generation, olds, inner, after, seen_before, alpha, anc_seen_before,
             visited, dirty_unseen, unseen,
             #[cfg(any(test, feature = "test-helpers"))] sweep_runs,
             #[cfg(any(test, feature = "test-helpers"))] visited_nodes,
@@ -461,7 +465,7 @@ impl RuntimeCore {
                         }
                         #[cfg(any(test, feature = "test-helpers"))]
                         { *visited_nodes += 1; }
-                        let seen_o = self.old_node_seen_before(o, #[cfg(any(test, feature = "test-helpers"))] visited_nodes);
+                        let seen_o = self.old_node_seen_before(o, #[cfg(any(test, feature = "test-helpers"))] visited_nodes).0;
                         if !seen_o
                             && self.tree.node_index.get(&self.tree.node(o).id)
                                 .is_some_and(|&ni| !memo_reuse::is_in_clean_spans(skip, ni))
@@ -475,7 +479,7 @@ impl RuntimeCore {
                     for o in 0..old_len {
                         #[cfg(any(test, feature = "test-helpers"))]
                         { *visited_nodes += 1; }
-                        let seen_o = self.old_node_seen_before(o, #[cfg(any(test, feature = "test-helpers"))] visited_nodes);
+                        let seen_o = self.old_node_seen_before(o, #[cfg(any(test, feature = "test-helpers"))] visited_nodes).0;
                         if !seen_o
                             && self.tree.node_index.get(&self.tree.node(o).id)
                                 .is_some_and(|&ni| !memo_reuse::is_in_clean_spans(skip, ni))
@@ -519,10 +523,19 @@ impl RuntimeCore {
         if olds.len() < n_len { olds.resize(n_len, None); }
         if inner.len() < n_len { inner.resize(n_len, (window, [0.0f64; 2], [0.0f64; 2])); }
         if after.len() < n_len { after.resize(n_len, false); }
+        if seen_before.len() < n_len { seen_before.resize(n_len, false); }
         if alpha.len() < n_len { alpha.resize(n_len, 1.0f32); }
         if anc_seen_before.len() < n_len { anc_seen_before.resize(n_len, false); }
         if unseen.len() < n_len { unseen.resize(n_len, false); }
         else if unseen.len() > n_len { unseen.truncate(n_len); }
+        let has_retreating = !self.motion.retreating_shadows.is_empty();
+        let has_retained = self.paint.has_active_retained_layers();
+        let has_presented_offset = self.paint.spatial.is_active()
+            || self.paint.present.as_deref().is_some_and(|b| b.has_active_layers());
+        let (has_sticky, has_virtuals) = (self.tree.has_sticky, !self.commit.virtuals.is_empty());
+        let old_present_len = self.commit.memo.present_len.min(old_len);
+        let track_unseen_sub = lazy_seen && old_preorder;
+        let (mut unseen_lo, mut unseen_hi) = (0usize, 0usize);
         visited.clear();
         let mut skip_idx = 0usize;
         let mut i = 0usize;
@@ -539,11 +552,19 @@ impl RuntimeCore {
                     && new_end <= n_len
                     && (new_end == n_len
                         || nodes[new_end].parent().is_none_or(|p| p < span.new_start));
-                let parent_seen = nodes[i]
-                    .parent()
-                    .filter(|&p| p < i && stamp[p] == cur_gen)
-                    .is_some_and(|p| anc_seen_before[p]);
-                if descendant_closed && parent_seen {
+                let parent_skip = descendant_closed
+                    && nodes[i]
+                        .parent()
+                        .filter(|&p| p < i && stamp[p] == cur_gen)
+                        .is_some_and(|p| {
+                            anc_seen_before[p]
+                                || after[p]
+                                || (is_descendant_of(nodes, new_end - 1, p)
+                                    && (alpha[p] < 1.0 / 512.0
+                                        || (!has_above
+                                            && (inner[p].0[2] <= inner[p].0[0] || inner[p].0[3] <= inner[p].0[1]))))
+                        });
+                if parent_skip {
                     last.advance(span.old_start + span.len);
                     i = new_end;
                     skip_idx += 1;
@@ -576,19 +597,23 @@ impl RuntimeCore {
                 found
             };
             olds[i] = old_i;
-            let self_seen = old_i.is_some_and(|o| {
-                if lazy_seen {
-                    self.old_node_seen_before(o, #[cfg(any(test, feature = "test-helpers"))] visited_nodes)
-                } else {
-                    seen[o]
+            let self_seen = match old_i {
+                None => false,
+                Some(o) if track_unseen_sub && o > unseen_lo && o < unseen_hi => false,
+                Some(o) if lazy_seen => {
+                    let (s, end) = self.old_node_seen_before(o, #[cfg(any(test, feature = "test-helpers"))] visited_nodes);
+                    if track_unseen_sub && !s && end > o + 1 && end <= old_present_len
+                        && self.tree.nodes.get(end).is_none_or(|c| c.parent().is_none_or(|p| p < o))
+                    {
+                        (unseen_lo, unseen_hi) = (o, end);
+                    }
+                    s
                 }
-            });
+                Some(o) => seen[o],
+            };
+            seen_before[i] = self_seen;
             anc_seen_before[i] = self_seen
-                && match n.parent() {
-                    None => true,
-                    Some(p) if p < i && stamp[p] == cur_gen => anc_seen_before[p],
-                    Some(_) => false,
-                };
+                && n.parent().is_none_or(|p| p < i && stamp[p] == cur_gen && anc_seen_before[p]);
             // A hover group's actions (`El::group_opacity`) show at their hovered level once the
             // pointer or focus arrives, which may happen while their layout is still moving:
             // landing them unseen would place them at their destination apart from a moving
@@ -607,14 +632,14 @@ impl RuntimeCore {
             // A stuck element draws where it's held, not where scrolling puts it: its shift last
             // frame brings it, and everything it holds, back into its viewport (a header's
             // ticking number mounts in sight there).
-            let (shift_min, shift_max) = match olds[i].filter(|_| self.tree.has_sticky).and_then(|o| self.scroll.stuck.get(o).copied().filter(|&s| s != [0.0; 2])) {
+            let (shift_min, shift_max) = match old_i.filter(|_| has_sticky).and_then(|o| self.scroll.stuck.get(o).copied().filter(|&s| s != [0.0; 2])) {
                 Some([sx, sy]) => (
                     [shift_min[0] - f64::from(sx), shift_min[1] - f64::from(sy)],
                     [shift_max[0] - f64::from(sx), shift_max[1] - f64::from(sy)],
                 ),
                 None => (shift_min, shift_max),
             };
-            let (virtual_origin, virtual_extra) = if n.virtual_list() && !self.commit.virtuals.is_empty() {
+            let (virtual_origin, virtual_extra) = if has_virtuals && n.virtual_list() {
                 self.commit.virtuals
                     .get(n.path.as_str())
                     .filter(|v| !v.horizontal)
@@ -629,23 +654,23 @@ impl RuntimeCore {
                 (f64::from(t[2]) - shift_min[0]) as f32,
                 (f64::from(t[3]) + virtual_extra - shift_min[1]) as f32,
             ];
-            let drew = olds[i].filter(|&o| { let t = old_geom.target(&self.tree.nodes, o); t[2] > t[0] || t[3] > t[1] });
+            let drew = old_i.filter(|&o| { let t = old_geom.target(&self.tree.nodes, o); t[2] > t[0] || t[3] > t[1] });
             let swept = match drew.map(|o| self.paint.drawn.get(o).map_or_else(
                 || {
                     let t = old_geom.target(&self.tree.nodes, o);
                     let dy = if self.host.page.is_some() { self.root_y_offset() } else { self.tree.root_slot().map_or(0.0, |r| self.fit_anchor_offset_for(old_geom.h(self.tree.node(r)), self.host.resize_anchor)) };
                     let fb = [t[0], t[1] + dy, t[2], t[3] + dy];
-                    if self.paint.has_active_retained_layers() { self.offset_rect_for_presented(o, fb) } else { fb }
+                    if has_retained { self.offset_rect_for_presented(o, fb) } else { fb }
                 },
-                |d| self.offset_rect_for_presented(o, [d[0], d[1], d[0] + d[2], d[1] + d[3]]),
+                |d| { let b = [d[0], d[1], d[0] + d[2], d[1] + d[3]]; if has_presented_offset { self.offset_rect_for_presented(o, b) } else { b } },
             )) {
                 Some(b) => [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])],
                 None => r,
             };
             // Under a clip with no area nothing draws, shadows included.
             // Room for its shadows, blur and a focus ring, which draw past its rect.
-            let margin = self.shadow_bleed_px(n.id, &n.vis.shadows, 1.5, false, 1.0) + n.vis.blur * 3.0
-                + if n.focus.enabled { 4.0 } else { 0.0 };
+            let bleed = if !n.vis.shadows.is_empty() || has_retreating { self.shadow_bleed_px(n.id, &n.vis.shadows, 1.5, false, 1.0) } else { 0.0 };
+            let margin = bleed + n.vis.blur * 3.0 + if n.focus.enabled { 4.0 } else { 0.0 };
             // A rect that only touches the clip's edge draws nothing inside it.
             after[i] |= alpha[i] >= 1.0 / 512.0 && clip[2] > clip[0] && clip[3] > clip[1]
                 && swept[2] > clip[0] - margin && swept[0] < clip[2] + margin
@@ -654,8 +679,7 @@ impl RuntimeCore {
                 Some(axes) => axes.intersect(clip, swept),
                 None => clip,
             };
-            let (shift_min, shift_max) = match (self.scroll.scrolls.get(&n.id), n.scroll) {
-                (Some(st), Some(sp)) => {
+            let (shift_min, shift_max) = if let Some(sp) = n.scroll && let Some(st) = self.scroll.scrolls.get(&n.id) {
                     let ins = new_geom.inset(n);
                     let any_corr = any_virtual_extent_correction(&self.commit.virtuals);
                     let (want_x, want_y) = (n.scroll_axes.x(), n.scroll_axes.y());
@@ -715,8 +739,8 @@ impl RuntimeCore {
                         [shift_min[0] + ox0.min(ox1), shift_min[1] + oy0.min(oy1)],
                         [shift_max[0] + ox0.max(ox1), shift_max[1] + oy0.max(oy1)],
                     )
-                }
-                _ => (shift_min, shift_max),
+            } else {
+                (shift_min, shift_max)
             };
             let (shift_min, shift_max) = if virtual_origin != 0.0 {
                 (
@@ -753,18 +777,9 @@ impl RuntimeCore {
         for &vi in visited.iter() {
             #[cfg(any(test, feature = "test-helpers"))]
             { *visited_nodes += 1; }
-            if !after[vi] {
-                let unseen_before = olds[vi].is_none_or(|o| {
-                    if lazy_seen {
-                        !self.old_node_seen_before(o, #[cfg(any(test, feature = "test-helpers"))] visited_nodes)
-                    } else {
-                        !seen[o]
-                    }
-                });
-                if unseen_before {
-                    unseen[vi] = true;
-                    dirty_unseen.push(vi);
-                }
+            if !after[vi] && !seen_before[vi] {
+                unseen[vi] = true;
+                dirty_unseen.push(vi);
             }
         }
         std::mem::take(unseen)
