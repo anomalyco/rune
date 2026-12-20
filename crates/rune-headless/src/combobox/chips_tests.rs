@@ -769,6 +769,8 @@ fn multi_select_chips_expose_button_or_listitem_roles_and_copy_on_activate() {
         let mut layer = Vec::new();
         let mut cb = Combobox::new("tags", &s.combo, &opts, |s: &mut App| &mut s.combo)
             .label("Tags")
+            // Give the unstyled headless trigger non-zero size when empty so it stays focusable.
+            .placeholder("Select tags")
             .multiple(true)
             .read_only(s.read_only)
             .disabled(s.disabled)

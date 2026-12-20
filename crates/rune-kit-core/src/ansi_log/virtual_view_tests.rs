@@ -41,6 +41,18 @@ fn make_runtime<S: 'static>(state: S, view: fn(&S, &mut Cx<S>) -> El) -> Runtime
     rt
 }
 
+// Steps until active transitions (such as the reduced-motion exit fade on removed virtual rows)
+// finish and exiting elements are pruned, then returns a settled snapshot.
+fn settle_and_snapshot<S: 'static>(rt: &mut Runtime<S>) -> FrameSnapshot {
+    let mut frames = 0usize;
+    while rt.frame(DT) {
+        frames += 1;
+        assert!(frames <= 60, "runtime did not settle within 60 frames");
+    }
+    assert!(rt.elements().iter().all(|e| !e.exiting), "unexpected exiting element after settle");
+    rt.frame_snapshot(DT).snapshot
+}
+
 struct SingleApp {
     log: AnsiLog,
 }
@@ -257,12 +269,13 @@ fn append_and_eviction_reuse_surviving_row_memos() {
     assert_eq!(painted_lines(&cap0), vec!["one", "two", "three"]);
 
     rt_cap.update(|s, _| s.log.push("four\n"));
-    let cap1 = rt_cap.frame_snapshot(DT).snapshot;
+    let first = rt_cap.frame_snapshot(DT);
     assert_eq!(rt_cap.state.log.stream_id(), stream_id);
     assert_eq!(rt_cap.state.log.evicted_lines(), 1);
-    assert_eq!(painted_lines(&cap1), vec!["two", "three", "four"]);
     let evict_counts = rt_cap.frame_cache_counts();
     assert!(evict_counts.memo_hits >= 2, "expected memo hits for surviving evicted-log rows: {evict_counts:?}");
+    let cap1 = if first.animating { settle_and_snapshot(&mut rt_cap) } else { first.snapshot };
+    assert_eq!(painted_lines(&cap1), vec!["two", "three", "four"]);
 }
 
 #[test]
@@ -312,10 +325,10 @@ fn source_replacement_and_equal_structure_version_swap_paint_new_log() {
     assert_eq!(painted_lines(&rt_swap.frame_snapshot(0.0).snapshot), vec!["a1", "a2"]);
 
     rt_swap.update(|s, _| s.active = 1);
-    assert_eq!(painted_lines(&rt_swap.frame_snapshot(DT).snapshot), vec!["b2", "b3", "b4"]);
+    assert_eq!(painted_lines(&settle_and_snapshot(&mut rt_swap)), vec!["b2", "b3", "b4"]);
 
     rt_swap.update(|s, _| s.active = 0);
-    assert_eq!(painted_lines(&rt_swap.frame_snapshot(DT).snapshot), vec!["a1", "a2"]);
+    assert_eq!(painted_lines(&settle_and_snapshot(&mut rt_swap)), vec!["a1", "a2"]);
 }
 
 #[test]
@@ -524,7 +537,7 @@ fn versioned_line_highlights_update_across_stream_and_index_changes() {
     assert!(line_highlight_rects(&ev0, "bb").is_empty());
 
     rt_evict.update(|s, _| s.logs[0].push("cc\n"));
-    let ev1 = rt_evict.frame_snapshot(DT).snapshot;
+    let ev1 = settle_and_snapshot(&mut rt_evict);
     assert_eq!(painted_lines(&ev1), vec!["bb", "cc"]);
     assert_eq!(gutter_labels(&ev1), vec!["10", "11"]);
     assert_single_highlight(&ev1, "bb", hl_red);
