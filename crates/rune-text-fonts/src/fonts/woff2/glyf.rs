@@ -526,49 +526,57 @@ pub fn reconstruct_hmtx(
     let monospace_from_xmin = (flags & 0x02) != 0;
 
     let mono_count = num_glyphs - num_h_metrics;
-    let out_len = num_h_metrics
-        .checked_mul(4)
-        .and_then(|v| v.checked_add(mono_count * 2))
+    let prop_bytes = num_h_metrics
+        .checked_mul(2)
+        .ok_or(Woff2Error::SizeLimitExceeded { limit: max_bytes })?;
+    let mono_bytes = mono_count
+        .checked_mul(2)
+        .ok_or(Woff2Error::SizeLimitExceeded { limit: max_bytes })?;
+    let out_len = prop_bytes
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(mono_bytes))
         .ok_or(Woff2Error::SizeLimitExceeded { limit: max_bytes })?;
     if out_len > max_bytes {
         return Err(Woff2Error::SizeLimitExceeded { limit: max_bytes });
     }
 
-    let mut advances = Vec::with_capacity(num_h_metrics);
-    for _ in 0..num_h_metrics {
-        advances.push(cur.read_u16()?);
-    }
-
-    let mut prop_lsbs = Vec::with_capacity(num_h_metrics);
-    if proportional_from_xmin {
-        prop_lsbs.extend_from_slice(&x_mins[..num_h_metrics]);
+    // Borrow the big-endian slices directly from `data` to validate exact length before the
+    // single output allocation and eliminate intermediate `Vec` copies.
+    let advances = cur.read_bytes(prop_bytes)?;
+    let prop_lsbs = if proportional_from_xmin {
+        None
     } else {
-        for _ in 0..num_h_metrics {
-            prop_lsbs.push(cur.read_i16()?);
-        }
-    }
-
-    let mut mono_lsbs = Vec::with_capacity(mono_count);
-    if monospace_from_xmin {
-        mono_lsbs.extend_from_slice(&x_mins[num_h_metrics..num_glyphs]);
+        Some(cur.read_bytes(prop_bytes)?)
+    };
+    let mono_lsbs = if monospace_from_xmin {
+        None
     } else {
-        for _ in 0..mono_count {
-            mono_lsbs.push(cur.read_i16()?);
-        }
-    }
+        Some(cur.read_bytes(mono_bytes)?)
+    };
 
     if cur.remaining() != 0 {
         return Err(Woff2Error::InvalidTransform("trailing bytes in transformed hmtx"));
     }
 
     let mut out = Vec::with_capacity(out_len);
-    for i in 0..num_h_metrics {
-        out.extend_from_slice(&advances[i].to_be_bytes());
-        out.extend_from_slice(&prop_lsbs[i].to_be_bytes());
+    if let Some(lsbs) = prop_lsbs {
+        for (adv, lsb) in advances.chunks_exact(2).zip(lsbs.chunks_exact(2)) {
+            out.extend_from_slice(&[adv[0], adv[1], lsb[0], lsb[1]]);
+        }
+    } else {
+        for (adv, &lsb) in advances.chunks_exact(2).zip(&x_mins[..num_h_metrics]) {
+            let lsb_be = lsb.to_be_bytes();
+            out.extend_from_slice(&[adv[0], adv[1], lsb_be[0], lsb_be[1]]);
+        }
     }
-    for lsb in mono_lsbs {
-        out.extend_from_slice(&lsb.to_be_bytes());
+    if let Some(lsbs) = mono_lsbs {
+        out.extend_from_slice(lsbs);
+    } else {
+        for &lsb in &x_mins[num_h_metrics..num_glyphs] {
+            out.extend_from_slice(&lsb.to_be_bytes());
+        }
     }
+    debug_assert_eq!(out.len(), out_len);
     Ok(out)
 }
 
@@ -577,5 +585,175 @@ fn pad_to(buf: &mut Vec<u8>, align: usize) {
     let rem = buf.len() % align;
     if rem != 0 {
         buf.resize(buf.len() + (align - rem), 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Woff2Error, reconstruct_hmtx};
+
+    fn make_hhea(num_h_metrics: u16) -> [u8; 36] {
+        let mut buf = [0u8; 36];
+        buf[34..36].copy_from_slice(&num_h_metrics.to_be_bytes());
+        buf
+    }
+
+    fn make_maxp(num_glyphs: u16) -> [u8; 6] {
+        let mut buf = [0u8; 6];
+        buf[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+        buf
+    }
+
+    fn pack_pairs(advances: &[u16], lsbs: &[i16], mono: &[i16]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (&adv, &lsb) in advances.iter().zip(lsbs) {
+            out.extend_from_slice(&adv.to_be_bytes());
+            out.extend_from_slice(&lsb.to_be_bytes());
+        }
+        for &lsb in mono {
+            out.extend_from_slice(&lsb.to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn reconstruct_hmtx_matches_expected_across_flag_combos() {
+        let hhea = make_hhea(3);
+        let maxp = make_maxp(5);
+        let x_mins: [i16; 5] = [10, -250, i16::MAX, -1, i16::MIN];
+        let advances: [u16; 3] = [600, 0, u16::MAX];
+        let stream_prop: [i16; 3] = [-12, 340, 0];
+        let stream_mono: [i16; 2] = [77, -888];
+
+        let mut data_01 = vec![0x01u8];
+        for &adv in &advances {
+            data_01.extend_from_slice(&adv.to_be_bytes());
+        }
+        for &lsb in &stream_mono {
+            data_01.extend_from_slice(&lsb.to_be_bytes());
+        }
+
+        let mut data_02 = vec![0x02u8];
+        for &adv in &advances {
+            data_02.extend_from_slice(&adv.to_be_bytes());
+        }
+        for &lsb in &stream_prop {
+            data_02.extend_from_slice(&lsb.to_be_bytes());
+        }
+
+        let mut data_03 = vec![0x03u8];
+        for &adv in &advances {
+            data_03.extend_from_slice(&adv.to_be_bytes());
+        }
+
+        assert_eq!(
+            reconstruct_hmtx(&data_01, &hhea, &maxp, &x_mins, 16),
+            Ok(pack_pairs(&advances, &x_mins[..3], &stream_mono)),
+        );
+        assert_eq!(
+            reconstruct_hmtx(&data_02, &hhea, &maxp, &x_mins, 16),
+            Ok(pack_pairs(&advances, &stream_prop, &x_mins[3..5])),
+        );
+        assert_eq!(
+            reconstruct_hmtx(&data_03, &hhea, &maxp, &x_mins, 16),
+            Ok(pack_pairs(&advances, &x_mins[..3], &x_mins[3..5])),
+        );
+
+        let hhea2 = make_hhea(2);
+        let maxp2 = make_maxp(2);
+        let x2: [i16; 2] = [4, -9];
+        let adv2: [u16; 2] = [500, 600];
+        let mut d01_eq = vec![0x01u8];
+        d01_eq.extend_from_slice(&adv2[0].to_be_bytes());
+        d01_eq.extend_from_slice(&adv2[1].to_be_bytes());
+        let mut d02_eq = vec![0x02u8];
+        d02_eq.extend_from_slice(&adv2[0].to_be_bytes());
+        d02_eq.extend_from_slice(&adv2[1].to_be_bytes());
+        d02_eq.extend_from_slice(&15i16.to_be_bytes());
+        d02_eq.extend_from_slice(&(-20i16).to_be_bytes());
+        let mut d03_eq = d01_eq.clone();
+        d03_eq[0] = 0x03;
+
+        assert_eq!(
+            reconstruct_hmtx(&d01_eq, &hhea2, &maxp2, &x2, 8),
+            Ok(pack_pairs(&adv2, &x2, &[])),
+        );
+        assert_eq!(
+            reconstruct_hmtx(&d02_eq, &hhea2, &maxp2, &x2, 8),
+            Ok(pack_pairs(&adv2, &[15, -20], &[])),
+        );
+        assert_eq!(
+            reconstruct_hmtx(&d03_eq, &hhea2, &maxp2, &x2, 8),
+            Ok(pack_pairs(&adv2, &x2, &[])),
+        );
+    }
+
+    #[test]
+    fn reconstruct_hmtx_rejects_invalid_flags_bounds_and_lengths() {
+        let hhea = make_hhea(2);
+        let maxp = make_maxp(3);
+        let x_mins: [i16; 3] = [1, 2, 3];
+
+        assert_eq!(
+            reconstruct_hmtx(&[0x03], &[0u8; 35], &maxp, &x_mins, 64),
+            Err(Woff2Error::InvalidTransform("hhea table shorter than 36 bytes")),
+        );
+        assert_eq!(
+            reconstruct_hmtx(&[0x03], &hhea, &[0u8; 5], &x_mins, 64),
+            Err(Woff2Error::InvalidTransform("maxp table shorter than 6 bytes")),
+        );
+        assert_eq!(
+            reconstruct_hmtx(&[0x03], &make_hhea(0), &maxp, &x_mins, 64),
+            Err(Woff2Error::InvalidTransform("invalid hhea.numberOfHMetrics")),
+        );
+        assert_eq!(
+            reconstruct_hmtx(&[0x03], &make_hhea(4), &maxp, &x_mins, 64),
+            Err(Woff2Error::InvalidTransform("invalid hhea.numberOfHMetrics")),
+        );
+        assert_eq!(
+            reconstruct_hmtx(&[0x03], &hhea, &maxp, &[1, 2], 64),
+            Err(Woff2Error::InvalidTransform("glyf numGlyphs disagrees with maxp.numGlyphs")),
+        );
+        assert_eq!(
+            reconstruct_hmtx(&[], &hhea, &maxp, &x_mins, 64),
+            Err(Woff2Error::TruncatedInput),
+        );
+        for bad_flags in [0x00u8, 0x04, 0x05, 0x80, 0xFF] {
+            assert_eq!(
+                reconstruct_hmtx(&[bad_flags, 0, 0, 0, 0], &hhea, &maxp, &x_mins, 64),
+                Err(Woff2Error::InvalidTransform("invalid transformed hmtx flags")),
+            );
+        }
+
+        // Size-limit check runs before reading table slices (even on truncated payload).
+        assert_eq!(
+            reconstruct_hmtx(&[0x03], &hhea, &maxp, &x_mins, 9),
+            Err(Woff2Error::SizeLimitExceeded { limit: 9 }),
+        );
+
+        assert_eq!(
+            reconstruct_hmtx(&[0x03, 0, 1, 0], &hhea, &maxp, &x_mins, 10),
+            Err(Woff2Error::TruncatedInput),
+        );
+        assert_eq!(
+            reconstruct_hmtx(&[0x02, 0, 1, 0, 2, 0, 3, 0], &hhea, &maxp, &x_mins, 10),
+            Err(Woff2Error::TruncatedInput),
+        );
+        assert_eq!(
+            reconstruct_hmtx(&[0x01, 0, 1, 0, 2, 0], &hhea, &maxp, &x_mins, 10),
+            Err(Woff2Error::TruncatedInput),
+        );
+
+        let trailing: [&[u8]; 3] = [
+            &[0x01, 0, 1, 0, 2, 0, 3, 0xEE],
+            &[0x02, 0, 1, 0, 2, 0, 3, 0, 4, 0xEE],
+            &[0x03, 0, 1, 0, 2, 0xEE],
+        ];
+        for data in trailing {
+            assert_eq!(
+                reconstruct_hmtx(data, &hhea, &maxp, &x_mins, 10),
+                Err(Woff2Error::InvalidTransform("trailing bytes in transformed hmtx")),
+            );
+        }
     }
 }
