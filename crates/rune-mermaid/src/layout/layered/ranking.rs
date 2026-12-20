@@ -1,6 +1,114 @@
 //! Break cycles, assign ranks, and split long edges into chains of dummy nodes.
 
-use super::{Csr, Graph, Kind, LNode, MAX_DUMMIES, MAX_MINLEN, Memo, cluster_chain};
+use super::{Csr, GCluster, Graph, Kind, LNode, MAX_DUMMIES, MAX_MINLEN, Memo};
+
+/// Flat CSR table of each cluster's outermost-to-innermost ancestor chain.
+pub(super) struct FlatChains {
+    offs: Vec<usize>,
+    items: Vec<usize>,
+}
+
+impl FlatChains {
+    /// Builds one contiguous ancestor-chain table matching `draw::ClusterChains` (including its
+    /// `clusters.len() + 1` truncation guard for malformed cycles or stems into a cycle).
+    pub(super) fn build(clusters: &[GCluster]) -> Self {
+        let len = clusters.len();
+        if len == 0 {
+            return Self { offs: Vec::new(), items: Vec::new() };
+        }
+        // `0` = unvisited, `usize::MAX` = active on the current walk, `len + 1` = cycle or stem
+        // into a cycle (matching a `chain.len() > clusters.len()` guard).
+        let mut offs = vec![0usize; len + 1];
+        let mut trail = Vec::new();
+        for start in 0..len {
+            if offs[start + 1] != 0 {
+                continue;
+            }
+            trail.clear();
+            let mut cur = Some(start);
+            let base = loop {
+                let Some(i) = cur else { break 0 };
+                if offs[i + 1] != 0 {
+                    break offs[i + 1];
+                }
+                offs[i + 1] = usize::MAX;
+                trail.push(i);
+                cur = clusters[i].parent;
+            };
+            if base == usize::MAX || base == len + 1 {
+                for &i in &trail {
+                    offs[i + 1] = len + 1;
+                }
+            } else {
+                let mut d = base;
+                for &i in trail.iter().rev() {
+                    d += 1;
+                    offs[i + 1] = d;
+                }
+            }
+        }
+        for i in 1..=len {
+            offs[i] += offs[i - 1];
+        }
+        let mut items = Vec::with_capacity(offs[len]);
+        for c in 0..len {
+            let start = items.len();
+            let depth = offs[c + 1] - offs[c];
+            let mut cur = Some(c);
+            for _ in 0..depth {
+                let Some(i) = cur else { break };
+                items.push(i);
+                cur = clusters[i].parent;
+            }
+            items[start..].reverse();
+        }
+        Self { offs, items }
+    }
+
+    #[cfg(test)]
+    fn from_slices(chains: &[Vec<usize>]) -> Self {
+        if chains.is_empty() {
+            return Self { offs: Vec::new(), items: Vec::new() };
+        }
+        let mut offs = Vec::with_capacity(chains.len() + 1);
+        offs.push(0);
+        let total: usize = chains.iter().map(Vec::len).sum();
+        let mut items = Vec::with_capacity(total);
+        for chain in chains {
+            items.extend_from_slice(chain);
+            offs.push(items.len());
+        }
+        Self { offs, items }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.offs.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub(super) fn depth(&self, c: usize) -> usize {
+        self.offs[c + 1] - self.offs[c]
+    }
+
+    #[inline]
+    pub(super) fn get(&self, cluster: Option<usize>) -> &[usize] {
+        cluster.map_or(&[], |c| &self.items[self.offs[c]..self.offs[c + 1]])
+    }
+
+    /// Whether `c` lies on `chain` (an outermost-to-innermost chain from this table).
+    ///
+    /// For acyclic clusters (`depth <= self.len()`), `c` can only sit at index `depth - 1`;
+    /// malformed cycles (`depth == self.len() + 1`) fall back to scanning `chain`.
+    #[inline]
+    pub(super) fn contains(&self, chain: &[usize], c: usize) -> bool {
+        let depth = self.depth(c);
+        if depth > self.len() {
+            return chain.contains(&c);
+        }
+        depth > 0 && chain.get(depth - 1) == Some(&c)
+    }
+}
 
 pub(super) struct Ranked {
     pub(super) nodes: Vec<LNode>,
@@ -11,7 +119,14 @@ pub(super) struct Ranked {
     pub(super) edge_chain: Csr<usize>,
 }
 
+#[cfg(test)]
+/// Keeps the existing `layered_tests` caller passing `&[]` compiling without widening this patch.
 pub(super) fn build(g: &Graph, chains: &[Vec<usize>], held: Option<&Memo>) -> Option<Ranked> {
+    let flat = FlatChains::from_slices(chains);
+    build_with_chains(g, &flat, held)
+}
+
+pub(super) fn build_with_chains(g: &Graph, chains: &FlatChains, held: Option<&Memo>) -> Option<Ranked> {
     let n = g.sizes.len();
     // 1. Break cycles: edges back to a node on the DFS stack are reversed.
     let mut out: Csr<usize> = Csr::build(n, |w| {
@@ -129,7 +244,7 @@ pub(super) fn build(g: &Graph, chains: &[Vec<usize>], held: Option<&Memo>) -> Op
     }));
     for &i in &live {
         let (a, b) = ends(i);
-        let (ca, cb) = (cluster_chain(chains, g.node_cluster[a]), cluster_chain(chains, g.node_cluster[b]));
+        let (ca, cb) = (chains.get(g.node_cluster[a]), chains.get(g.node_cluster[b]));
         let common = ca.iter().zip(cb).take_while(|(x, y)| x == y).count();
         let cluster = (common > 0).then(|| ca[common - 1]);
         let mid = rank[a] + (rank[b] - rank[a]) / 2;
@@ -183,7 +298,7 @@ pub(super) fn build(g: &Graph, chains: &[Vec<usize>], held: Option<&Memo>) -> Op
 #[allow(clippy::too_many_arguments, reason = "the ranking step's working state")]
 fn lift_into_clusters(
     g: &Graph,
-    chains: &[Vec<usize>],
+    chains: &FlatChains,
     live: &[usize],
     ends: &dyn Fn(usize) -> (usize, usize),
     pred: &Csr<usize>,
@@ -197,14 +312,14 @@ fn lift_into_clusters(
     let mut entry = vec![usize::MAX; g.clusters.len()];
     for &i in live {
         let (a, b) = ends(i);
-        let from = cluster_chain(chains, g.node_cluster[a]);
-        for &c in cluster_chain(chains, g.node_cluster[b]).iter().filter(|c| !from.contains(c)) {
+        let from = chains.get(g.node_cluster[a]);
+        for &c in chains.get(g.node_cluster[b]).iter().filter(|&&c| !chains.contains(from, c)) {
             entry[c] = entry[c].min(rank[b]);
         }
     }
     let mut lifted = false;
     for v in (0..rank.len()).filter(|&v| pred[v].is_empty()) {
-        let lo = cluster_chain(chains, g.node_cluster[v]).iter().map(|&c| entry[c]).filter(|&e| e != usize::MAX).max();
+        let lo = chains.get(g.node_cluster[v]).iter().map(|&c| entry[c]).filter(|&e| e != usize::MAX).max();
         if let Some(lo) = lo.filter(|&lo| lo > rank[v]) {
             rank[v] = lo;
             lifted = true;

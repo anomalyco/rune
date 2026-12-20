@@ -12,7 +12,7 @@ mod ranking;
 
 use super::order::{order_layers, positions};
 use super::steady::{self, Memo};
-use ranking::Ranked;
+use ranking::{FlatChains, Ranked};
 
 /// The most ranks one edge asks to span (`minlen`); longer links draw this long.
 pub const MAX_MINLEN: usize = 8;
@@ -102,26 +102,10 @@ pub fn layout(g: &Graph, sp: &Spacing) -> Option<Placed> {
     steady::layout(&g.ids, |held| place(g, sp, held))
 }
 
-fn cluster_chain(chains: &[Vec<usize>], cluster: Option<usize>) -> &[usize] {
-    cluster.map_or(&[], |c| chains[c].as_slice())
-}
-
 /// [`layout`], holding to `held` while a diagram streams in (see [`steady`]).
 fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)> {
     let n = g.sizes.len();
-    let chain = |mut c: Option<usize>| {
-        let mut v = Vec::new();
-        while let Some(i) = c {
-            if v.len() > g.clusters.len() {
-                break;
-            }
-            v.push(i);
-            c = g.clusters[i].parent;
-        }
-        v.reverse();
-        v
-    };
-    let chains: Vec<Vec<usize>> = (0..g.clusters.len()).map(|c| chain(Some(c))).collect();
+    let chains = FlatChains::build(&g.clusters);
     let Ranked {
         nodes,
         preds,
@@ -129,7 +113,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
         rank,
         reversed,
         edge_chain,
-    } = ranking::build(g, &chains, held)?;
+    } = ranking::build_with_chains(g, &chains, held)?;
     let graph = LGraph {
         nodes: &nodes,
         preds: &preds,
@@ -138,10 +122,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
     let ranks = nodes.iter().map(|v| v.rank).max().map_or(0, |r| r + 1);
 
     // 4. Order within layers: DFS for a start, then barycentre sweeps; keep the fewest crossings.
-    let node_chains: Vec<&[usize]> = nodes
-        .iter()
-        .map(|v| cluster_chain(&chains, v.cluster))
-        .collect();
+    let node_chains: Vec<&[usize]> = nodes.iter().map(|v| chains.get(v.cluster)).collect();
     let parents: Vec<Option<usize>> = g.clusters.iter().map(|c| c.parent).collect();
     let layers = order_layers(graph, n, ranks, &node_chains, &parents, g.turned, held);
 
@@ -231,7 +212,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
 
     // 7. Cluster boxes from their members (nested ones included).
     let mut depth_order: Vec<usize> = (0..g.clusters.len()).collect();
-    crate::sort::small_sort_unstable_by(&mut depth_order, |&a, &b| chains[b].len() < chains[a].len());
+    crate::sort::small_sort_unstable_by(&mut depth_order, |&a, &b| chains.depth(b) < chains.depth(a));
     let rect = |x: &[f32], v: usize| {
         let (node, cx) = (&nodes[v], x[v]);
         let cy = y[node.rank];
@@ -431,7 +412,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
                         let edge = &g.edges[e];
                         if [edge.from, edge.to]
                             .iter()
-                            .any(|&u| node_chains[u].contains(&c))
+                            .any(|&u| chains.contains(node_chains[u], c))
                         {
                             continue;
                         }
@@ -450,7 +431,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
             for (xv, s) in x.iter_mut().zip(&shift) {
                 *xv += s;
             }
-            for (layer, sep) in layers.iter().zip(&seps) {
+            for (layer, sep) in layers.iter().zip(seps.iter()) {
                 let targets = layer.iter().map(|&v| (x[v], 1.0, floor(v)));
                 let placed = solver.solve(targets, sep);
                 for (&v, &p) in layer.iter().zip(placed) {
