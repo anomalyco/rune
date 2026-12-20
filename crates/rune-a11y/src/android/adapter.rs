@@ -42,6 +42,30 @@ use super::util::{
 
 const PLACEHOLDER_ROOT_ID: NodeId = NodeId(0);
 
+struct ActivationHandlerRef<'a, H: ?Sized>(&'a mut H);
+impl<H: ActivationHandler + ?Sized> ActivationHandler for ActivationHandlerRef<'_, H> {
+    fn request_initial_tree(&mut self) -> Option<TreeUpdate> { self.0.request_initial_tree() }
+}
+
+struct ActionHandlerRef<'a, H: ?Sized>(&'a mut H);
+impl<H: ActionHandler + ?Sized> ActionHandler for ActionHandlerRef<'_, H> {
+    fn do_action(&mut self, request: ActionRequest) { self.0.do_action(request); }
+}
+
+trait SelectionFactory {
+    fn build(&mut self, node: &NodeRef<'_>) -> Option<TextSelection>;
+}
+struct SelectionOnce<F, Extra>(Option<F>, Option<Extra>);
+impl<F: FnOnce(&NodeRef<'_>) -> Option<(TextSelection, Extra)>, Extra> SelectionFactory
+    for SelectionOnce<F, Extra>
+{
+    fn build(&mut self, node: &NodeRef<'_>) -> Option<TextSelection> {
+        let (selection, extra) = self.0.take().unwrap()(node)?;
+        self.1 = Some(extra);
+        Some(selection)
+    }
+}
+
 fn exposed_node<'a>(tree: &'a A11yTree, node_id: NodeId) -> Option<NodeRef<'a>> {
     let node = tree.node_by_id(node_id)?;
     is_android_exposed(&node).then_some(node)
@@ -68,10 +92,8 @@ enum State {
 }
 
 impl State {
-    fn get_or_init_tree<H: ActivationHandler + ?Sized>(
-        &mut self,
-        activation_handler: &mut H,
-    ) -> SharedA11yTree {
+    #[inline(never)]
+    fn get_or_init_tree(&mut self, activation_handler: &mut dyn ActivationHandler) -> SharedA11yTree {
         if matches!(self, Self::Inactive) {
             *self = match activation_handler.request_initial_tree() {
                 Some(initial_state) => {
@@ -147,10 +169,14 @@ let tree = self.state.active_shared()?.read();
 
     /// Applies an incremental or full [`TreeUpdate`] if the adapter has been activated by an
     /// assistive client, returning any Android [`QueuedEvents`] to raise on the UI thread.
-    pub fn update_if_active(
-        &mut self,
-        update_factory: impl FnOnce() -> TreeUpdate,
-    ) -> Option<QueuedEvents> {
+    #[inline]
+    pub fn update_if_active(&mut self, update_factory: impl FnOnce() -> TreeUpdate) -> Option<QueuedEvents> {
+        let mut factory = Some(update_factory);
+        self.update_if_active_inner(&mut || factory.take().unwrap()())
+    }
+
+    #[inline(never)]
+    fn update_if_active_inner(&mut self, update_factory: &mut dyn FnMut() -> TreeUpdate) -> Option<QueuedEvents> {
         let mut events = Vec::new();
         match &mut self.state {
             State::Inactive => return None,
@@ -262,6 +288,7 @@ let tree = self.state.active_shared()?.read();
     /// `env` must be null or a valid UI-thread `JNIEnv*`, and `host` must be null or a live
     /// `android.view.View` reference valid for this JNI call.
     #[cfg(all(target_os = "android", feature = "android"))]
+    #[inline]
     pub unsafe fn create_accessibility_node_info<H: ActivationHandler + ?Sized>(
         &mut self,
         activation_handler: &mut H,
@@ -276,6 +303,12 @@ let tree = self.state.active_shared()?.read();
         let Some(jni) = (unsafe { Jni::from_raw(env) }) else {
             return ptr::null_mut();
         };
+        self.create_accessibility_node_info_inner(&mut ActivationHandlerRef(activation_handler), jni, host, virtual_view_id)
+    }
+
+    #[cfg(all(target_os = "android", feature = "android"))]
+    #[inline(never)]
+    fn create_accessibility_node_info_inner(&mut self, activation_handler: &mut dyn ActivationHandler, jni: Jni<'_>, host: jobject, virtual_view_id: jint) -> jobject {
         let snapshot = {
             let shared = self.state.get_or_init_tree(activation_handler);
             let tree = shared.read();
@@ -322,6 +355,7 @@ let tree = self.state.active_shared()?.read();
     /// `env` must be null or a valid UI-thread `JNIEnv*`, and `host` must be null or a live
     /// `android.view.View` reference valid for this JNI call.
     #[cfg(all(target_os = "android", feature = "android"))]
+    #[inline]
     pub unsafe fn find_focus<H: ActivationHandler + ?Sized>(
         &mut self,
         activation_handler: &mut H,
@@ -329,36 +363,38 @@ let tree = self.state.active_shared()?.read();
         host: jobject,
         focus_type: jint,
     ) -> jobject {
-        let virtual_view_id = match focus_type {
-            FOCUS_INPUT => {
-let shared = self.state.get_or_init_tree(activation_handler);
-                let tree = shared.read();
-                let focus_id = tree.focus_in_tree().id();
-                let Some(node) = exposed_node(&tree, focus_id) else {
-                    return ptr::null_mut();
-                };
-                self.node_id_map.get_or_create_java_id(&node)
-            }
-            FOCUS_ACCESSIBILITY => {
-                let Some(id) = self.accessibility_focus else {
-                    return ptr::null_mut();
-                };
-                let shared = self.state.get_or_init_tree(activation_handler);
-                let tree = shared.read();
-                if exposed_node_for_virtual_view(&tree, &self.node_id_map, id).is_none() {
-                    return ptr::null_mut();
-                }
-                id
-            }
-            _ => return ptr::null_mut(),
+        let Some(virtual_view_id) = self.find_focus_virtual_view_id(&mut ActivationHandlerRef(activation_handler), focus_type) else {
+            return ptr::null_mut();
         };
         // SAFETY: caller upholds `env` and `host` invariants.
         unsafe { self.create_accessibility_node_info(activation_handler, env, host, virtual_view_id) }
     }
 
-    fn perform_simple_action<H: ActionHandler + ?Sized>(
+    #[cfg(all(target_os = "android", feature = "android"))]
+    #[inline(never)]
+    fn find_focus_virtual_view_id(&mut self, activation_handler: &mut dyn ActivationHandler, focus_type: jint) -> Option<jint> {
+        match focus_type {
+            FOCUS_INPUT => {
+                let shared = self.state.get_or_init_tree(activation_handler);
+                let tree = shared.read();
+                let focus_id = tree.focus_in_tree().id();
+                let node = exposed_node(&tree, focus_id)?;
+                Some(self.node_id_map.get_or_create_java_id(&node))
+            }
+            FOCUS_ACCESSIBILITY => {
+                let id = self.accessibility_focus?;
+                let shared = self.state.get_or_init_tree(activation_handler);
+                let tree = shared.read();
+                exposed_node_for_virtual_view(&tree, &self.node_id_map, id)?;
+                Some(id)
+            }
+            _ => None,
+        }
+    }
+
+    fn perform_simple_action(
         &mut self,
-        action_handler: &mut H,
+        action_handler: &mut dyn ActionHandler,
         virtual_view_id: i32,
         action: i32,
     ) -> Option<QueuedEvents> {
@@ -460,9 +496,9 @@ let shared = self.state.active_shared()?.clone();
         Some(QueuedEvents(events))
     }
 
-    fn set_progress<H: ActionHandler + ?Sized>(
+    fn set_progress(
         &mut self,
-        action_handler: &mut H,
+        action_handler: &mut dyn ActionHandler,
         virtual_view_id: i32,
         value: f32,
     ) -> Option<QueuedEvents> {
@@ -484,9 +520,10 @@ let shared = self.state.active_shared()?.clone();
         Some(QueuedEvents(Vec::new()))
     }
 
-    fn set_text_selection_common<H: ActionHandler + ?Sized, F, Extra>(
+    #[inline]
+    fn set_text_selection_common<F, Extra>(
         &mut self,
-        action_handler: &mut H,
+        action_handler: &mut dyn ActionHandler,
         events: &mut Vec<QueuedEvent>,
         virtual_view_id: i32,
         selection_factory: F,
@@ -494,9 +531,16 @@ let shared = self.state.active_shared()?.clone();
     where
         F: FnOnce(&NodeRef<'_>) -> Option<(TextSelection, Extra)>,
     {
-let shared = self.state.active_shared()?.clone();
+        let mut state = SelectionOnce(Some(selection_factory), None);
+        self.set_text_selection_inner(action_handler, events, virtual_view_id, &mut state)?;
+        state.1
+    }
+
+    #[inline(never)]
+    fn set_text_selection_inner(&mut self, action_handler: &mut dyn ActionHandler, events: &mut Vec<QueuedEvent>, virtual_view_id: i32, selection_factory: &mut dyn SelectionFactory) -> Option<()> {
+        let shared = self.state.active_shared()?.clone();
         let mut tree = shared.write();
-        let (node_id, tree_id, focus_id, selection, new_node, extra) = {
+        let (node_id, tree_id, focus_id, selection, new_node) = {
             let node = exposed_node_for_virtual_view(&tree, &self.node_id_map, virtual_view_id)?;
             let (node_id, tree_id) = tree.locate_node(node.id())?;
             let focus_id = tree.focus_id_in_tree();
@@ -505,10 +549,10 @@ let shared = self.state.active_shared()?.clone();
             if !node.supports_action(Action::SetTextSelection, &filter) {
                 return None;
             }
-            let (selection, extra) = selection_factory(&node)?;
+            let selection = selection_factory.build(&node)?;
             let mut updated = node.data().clone();
             updated.set_text_selection(selection);
-            (node_id, tree_id, focus_id, selection, updated, extra)
+            (node_id, tree_id, focus_id, selection, updated)
         };
         let update = TreeUpdate {
             nodes: vec![(node_id, new_node)],
@@ -532,12 +576,12 @@ let shared = self.state.active_shared()?.clone();
             target_node: node_id,
             data: Some(ActionData::SetTextSelection(selection)),
         });
-        Some(extra)
+        Some(())
     }
 
-    fn set_text_selection<H: ActionHandler + ?Sized>(
+    fn set_text_selection(
         &mut self,
-        action_handler: &mut H,
+        action_handler: &mut dyn ActionHandler,
         virtual_view_id: i32,
         anchor: i32,
         focus: i32,
@@ -560,9 +604,9 @@ let shared = self.state.active_shared()?.clone();
         Some(QueuedEvents(events))
     }
 
-    fn collapse_text_selection<H: ActionHandler + ?Sized>(
+    fn collapse_text_selection(
         &mut self,
-        action_handler: &mut H,
+        action_handler: &mut dyn ActionHandler,
         virtual_view_id: i32,
     ) -> Option<QueuedEvents> {
         let mut events = Vec::new();
@@ -578,9 +622,9 @@ let shared = self.state.active_shared()?.clone();
         Some(QueuedEvents(events))
     }
 
-    fn traverse_text<H: ActionHandler + ?Sized>(
+    fn traverse_text(
         &mut self,
-        action_handler: &mut H,
+        action_handler: &mut dyn ActionHandler,
         virtual_view_id: i32,
         granularity: i32,
         forward: bool,
@@ -606,12 +650,13 @@ let shared = self.state.active_shared()?.clone();
     }
 
     /// Performs `action` on `virtual_view_id`, returning queued Android events if handled.
-    pub fn perform_action<H: ActionHandler + ?Sized>(
-        &mut self,
-        action_handler: &mut H,
-        virtual_view_id: i32,
-        action: &PlatformAction,
-    ) -> Option<QueuedEvents> {
+    #[inline]
+    pub fn perform_action<H: ActionHandler + ?Sized>(&mut self, action_handler: &mut H, virtual_view_id: i32, action: &PlatformAction) -> Option<QueuedEvents> {
+        self.perform_action_inner(&mut ActionHandlerRef(action_handler), virtual_view_id, action)
+    }
+
+    #[inline(never)]
+    fn perform_action_inner(&mut self, action_handler: &mut dyn ActionHandler, virtual_view_id: i32, action: &PlatformAction) -> Option<QueuedEvents> {
         match action.0 {
             PlatformActionInner::Simple { action } => {
                 self.perform_simple_action(action_handler, virtual_view_id, action)
@@ -639,9 +684,9 @@ let shared = self.state.active_shared()?.clone();
         }
     }
 
-    fn virtual_view_at_point<H: ActivationHandler + ?Sized>(
+    fn virtual_view_at_point(
         &mut self,
-        activation_handler: &mut H,
+        activation_handler: &mut dyn ActivationHandler,
         x: f32,
         y: f32,
     ) -> Option<i32> {
@@ -654,13 +699,13 @@ let shared = self.state.active_shared()?.clone();
     }
 
     /// Handles an Android explore-by-touch hover event (`ACTION_HOVER_ENTER`/`MOVE`/`EXIT`).
-    pub fn on_hover_event<H: ActivationHandler + ?Sized>(
-        &mut self,
-        activation_handler: &mut H,
-        action: i32,
-        x: f32,
-        y: f32,
-    ) -> Option<QueuedEvents> {
+    #[inline]
+    pub fn on_hover_event<H: ActivationHandler + ?Sized>(&mut self, activation_handler: &mut H, action: i32, x: f32, y: f32) -> Option<QueuedEvents> {
+        self.on_hover_event_inner(&mut ActivationHandlerRef(activation_handler), action, x, y)
+    }
+
+    #[inline(never)]
+    fn on_hover_event_inner(&mut self, activation_handler: &mut dyn ActivationHandler, action: i32, x: f32, y: f32) -> Option<QueuedEvents> {
         let mut events = Vec::new();
         match action {
             MOTION_ACTION_HOVER_ENTER | MOTION_ACTION_HOVER_MOVE => {
@@ -705,8 +750,9 @@ let shared = self.state.active_shared()?.clone();
     }
 
     #[cfg(test)]
+    #[inline]
     pub(crate) fn activate_for_test<H: ActivationHandler + ?Sized>(&mut self, handler: &mut H) {
-        let _ = self.state.get_or_init_tree(handler);
+        let _ = self.state.get_or_init_tree(&mut ActivationHandlerRef(handler));
     }
 
     #[cfg(test)]
