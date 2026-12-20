@@ -502,10 +502,10 @@ impl PaintCycleFastCoreExt for RuntimeCore {
         else { None }
     }
 
-    fn plan_opacity_slots(&mut self, wall: f64, t: f64, want_live_tween: bool, offset_plan: &mut offset::OffsetPlan) -> Result<OpacityPlan, &'static str> {
+    fn plan_opacity_slots_into(&mut self, wall: f64, t: f64, want_live_tween: bool, plan: &mut OpacityPlan, offset_plan: &mut offset::OffsetPlan) -> Result<(), &'static str> {
+        plan.clear(); offset_plan.track_updates.clear(); offset_plan.live_updates.clear();
         let mut lookup = SlotLookup::take(&mut self.paint.keep);
-        let res: Result<OpacityPlan, &'static str> = (|| {
-            let mut plan = OpacityPlan::default();
+        let res: Result<(), &'static str> = (|| {
             let has_track_src = (self.motion.anim_sources() & AnimSource::TRACKS) != 0;
             let running = self.scene.store().running();
             if self.scene.store().has_pending_sets() { return Err("motion: a track"); }
@@ -602,7 +602,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
                     if slots[idx].has_rewind_target && !slots[idx].rewind_exact { return Err("rewind: keyed opacity"); }
                 }
             }
-            Ok(plan)
+            Ok(())
         })();
         lookup.restore(&mut self.paint.keep);
         res
@@ -789,7 +789,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
     fn has_live_opacity_slots(&self) -> bool;
     fn waiting_work_for_loop_step(&self, allow_live_slots: bool) -> Option<&'static str>;
     fn waiting_work_after_live(&self) -> Option<&'static str>;
-    fn plan_opacity_slots(&mut self, wall: f64, t: f64, want_live_tween: bool, offset_plan: &mut offset::OffsetPlan) -> Result<OpacityPlan, &'static str>;
+    fn plan_opacity_slots_into(&mut self, wall: f64, t: f64, want_live_tween: bool, plan: &mut OpacityPlan, offset_plan: &mut offset::OffsetPlan) -> Result<(), &'static str>;
     fn predict_opacity_plan(&self, plan: &OpacityPlan, predicted: &mut [Instance]);
     fn apply_opacity_plan(&mut self, plan: &OpacityPlan, offset_plan: &offset::OffsetPlan, wall: f64, patched: &mut Vec<u32>);
     fn apply_single_opacity_slot(&mut self, idx: usize, v: f32, patched: &mut Vec<u32>);

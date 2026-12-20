@@ -64,6 +64,7 @@ use super::*;
     #[doc(hidden)] pub shape_spliced: bool,
     #[doc(hidden)] pub quiet_patched: Vec<u32>,
     pub(super) seq_vals_scratch: Vec<f32>,
+    pub(super) turns_scratch: Vec<f32>,
     pub(super) slot_lookup: SlotLookup,
     pub(super) opacity_plan_scratch: fast::OpacityPlan,
     pub(super) offset_plan_scratch: offset::OffsetPlan,
@@ -481,6 +482,7 @@ impl CyclePaint {
             + self.scroll_pool.capacity().saturating_mul(std::mem::size_of::<scroll::ScrollSlot>())
             + self.scroll_pool.iter().map(scroll::ScrollSlot::retained_bytes).sum::<usize>()
             + self.slot_lookup.map.capacity().saturating_mul(std::mem::size_of::<((u8, usize, u64), usize)>() + 1)
+            + self.turns_scratch.capacity().saturating_mul(std::mem::size_of::<f32>())
             + op.track_updates.capacity().saturating_add(op.live_updates.capacity()).saturating_mul(std::mem::size_of::<(usize, f32)>())
             + op.fill_updates.capacity().saturating_mul(std::mem::size_of::<(usize, [f32; 4])>())
             + off.track_updates.capacity().saturating_add(off.live_updates.capacity()).saturating_mul(std::mem::size_of::<offset::OffsetStep>())
@@ -495,7 +497,7 @@ impl CyclePaint {
         shrink_vec(&mut self.track_slots, 16); shrink_vec(&mut self.fill_slots, 8); shrink_vec(&mut self.offsets, 8);
         self.scroll_pool.clear(); self.scroll_pool.shrink_to_fit(); shrink_vec(&mut self.scrolls, 8);
         if let Some(cp) = self.caret_pulse.as_mut() { shrink_vec(&mut cp.rects, 2); }
-        shrink_vec(&mut self.quiet_patched, 16); shrink_vec(&mut self.seq_vals_scratch, 16);
+        shrink_vec(&mut self.quiet_patched, 16); shrink_vec(&mut self.seq_vals_scratch, 16); shrink_clear(&mut self.turns_scratch, 0);
         self.slot_lookup.map.clear(); self.slot_lookup.built = 0; shrink_map(&mut self.slot_lookup.map, 0);
         self.opacity_plan_scratch.clear();
         shrink_clear(&mut self.opacity_plan_scratch.track_updates, 0); shrink_clear(&mut self.opacity_plan_scratch.live_updates, 0); shrink_clear(&mut self.opacity_plan_scratch.fill_updates, 0);
@@ -520,7 +522,7 @@ impl CyclePaint {
         self.caret_pulse = None; self.open = None; self.open_cycle = None; self.open_track = None; self.open_sequence = None;
         self.missed = None; self.opened = (usize::MAX, 0);
         self.has_keyed_cycle = false; self.has_inexact_rewind_cycle = false; self.shape_spliced = false;
-        self.quiet_patched.clear(); self.seq_vals_scratch.clear();
+        self.quiet_patched.clear(); self.seq_vals_scratch.clear(); self.turns_scratch.clear();
         self.slot_lookup.clear(); self.opacity_plan_scratch.clear();
         self.offset_plan_scratch.track_updates.clear(); self.offset_plan_scratch.live_updates.clear();
         #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
@@ -745,9 +747,7 @@ impl CyclePaint {
             || self.offsets.iter().any(|sl| (i >= sl.node && i < sl.end) || (sl.inst.start < abs_end && abs_start < sl.inst.end))
     }
 
-    #[doc(hidden)] pub fn note_missed(&mut self, why: &'static str) {
-        self.missed.get_or_insert(why);
-    }
+    #[doc(hidden)] pub fn note_missed(&mut self, why: &'static str) { self.missed.get_or_insert(why); }
 
     #[doc(hidden)] pub fn record_icon(&mut self, slot: IconSlot) {
         self.icons.push(slot);
