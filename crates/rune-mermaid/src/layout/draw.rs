@@ -294,39 +294,14 @@ fn draw_in(dir: Dir, p: &Parts, turned: bool) -> Option<Canvas> {
     let pt = |p: [f32; 2]| if across { [p[1], p[0]] } else { p };
     let mut c = Canvas { hover, ..Canvas::default() };
 
-    let chain_of = |mut c_opt: Option<usize>| {
-        let mut v = Vec::new();
-        while let Some(i) = c_opt {
-            if v.len() > clusters.len() {
-                break;
-            }
-            v.push(i);
-            c_opt = clusters[i].parent;
-        }
-        v.reverse();
-        v
-    };
+    let chains = ClusterChains::build(clusters);
     let cluster_border = crate::canvas::group_border(paint);
-    let paths: Vec<Vec<[f32; 2]>> = placed.paths.iter().map(|p| p.iter().map(|&q| pt(q)).collect()).collect();
-    let depth_of = |mut c_opt: Option<usize>| {
-        let mut d = 0;
-        while let Some(i) = c_opt {
-            if d > clusters.len() {
-                break;
-            }
-            d += 1;
-            c_opt = clusters[i].parent;
-        }
-        d
-    };
     let mut title_boxes = Vec::with_capacity(clusters.len());
     let mut order: Vec<usize> = (0..clusters.len()).collect();
     crate::sort::small_sort_unstable_by(&mut order, |&a, &b| {
-        depth_of(Some(a))
-            .cmp(&depth_of(Some(b)))
-            .then_with(|| a.cmp(&b))
-            .is_lt()
+        chains.depth(a).cmp(&chains.depth(b)).then_with(|| a.cmp(&b)).is_lt()
     });
+    let mut xs = Vec::new();
     for i in order {
         let b = placed.clusters[i];
         if b == [0.0; 4] {
@@ -337,7 +312,8 @@ fn draw_in(dir: Dir, p: &Parts, turned: bool) -> Option<Canvas> {
         c.shape(rounded_rect(p0[0], p0[1], p1[0], p1[1], 6.0), paint.cluster_fill, cluster_border, 1.0);
         // Titles sit at the top left, as a panel's header does, or past the edges through it.
         let band = p0[1] + TITLE_INSET[1] + titles[i].size[1] / 2.0;
-        let at = [title_x(p0[0], p1[0], titles[i].size[0], &crossings(&paths, band, p0[0], p1[0])), p0[1] + TITLE_INSET[1]];
+        crossings(&placed.paths, across, band, p0[0], p1[0], &mut xs);
+        let at = [title_x(p0[0], p1[0], titles[i].size[0], &xs), p0[1] + TITLE_INSET[1]];
         c.label_at(&titles[i], at, title_font, paint.text.alpha(paint.text.a * 0.74), Align::Start);
         if !titles[i].text.is_empty() {
             title_boxes.push(title_box(&titles[i], at));
@@ -352,14 +328,13 @@ fn draw_in(dir: Dir, p: &Parts, turned: bool) -> Option<Canvas> {
     let ctx = Ctx::new(&placed, &sizes, nodes.iter().map(DrawNode::shape).collect(), boxes, across, ends, rect_radius)
         .titles(title_boxes.iter().copied())
         .cluster_ends(&on_cluster)
-        .homes(nodes.iter().map(|n| chain_of(n.cluster())), &(0..clusters.len()).map(|c| chain_of(Some(c))).collect::<Vec<_>>())
+        .homes(&graph.node_cluster, &chains)
         .fanned(flip);
     // A label pill takes the colour of the innermost subgraph holding both its ends.
     let backs: Vec<Color> = edges
         .iter()
         .map(|e| {
-            let (ca, cb) = (chain_of(nodes[e.from].cluster()), chain_of(nodes[e.to].cluster()));
-            let common = ca.iter().zip(&cb).take_while(|(x, y)| x == y).count();
+            let common = chains.common_depth(clusters, nodes[e.from].cluster(), nodes[e.to].cluster());
             (0..common).fold(paint.surface, |bg, _| over_color(paint.cluster_fill, bg))
         })
         .collect();
@@ -374,17 +349,135 @@ fn draw_in(dir: Dir, p: &Parts, turned: bool) -> Option<Canvas> {
     Some(c)
 }
 
-/// Where edges' layout paths cross the line `y` between `x0` and `x1`, left to right.
-fn crossings(paths: &[Vec<[f32; 2]>], y: f32, x0: f32, x1: f32) -> Vec<f32> {
-    let mut xs: Vec<f32> = paths
-        .iter()
-        .flat_map(|p| p.windows(2))
-        .filter(|w| (w[0][1] - y) * (w[1][1] - y) <= 0.0 && (w[0][1] - w[1][1]).abs() > 1e-3)
-        .map(|w| w[0][0] + (w[1][0] - w[0][0]) * (y - w[0][1]) / (w[1][1] - w[0][1]))
-        .filter(|x| (x0..=x1).contains(x))
-        .collect();
-    crate::sort::small_sort_unstable_by(&mut xs, |a, b| a.total_cmp(b).is_lt());
-    xs
+/// Flat CSR table of each cluster's outermost-to-innermost ancestor chain plus its depth.
+pub(crate) struct ClusterChains {
+    offsets: Vec<usize>,
+    items: Vec<usize>,
+    depths: Vec<usize>,
+}
+
+impl ClusterChains {
+    fn build(clusters: &[ClusterSpec]) -> Self {
+        let len = clusters.len();
+        if len == 0 {
+            return Self { offsets: Vec::new(), items: Vec::new(), depths: Vec::new() };
+        }
+        // `0` = unvisited, `usize::MAX` = active on the current walk (cycle), `len + 1` = cycle
+        // or stem into a cycle (matching a `chain.len() > clusters.len()` guard).
+        let mut depths = vec![0usize; len];
+        let mut trail = Vec::new();
+        for start in 0..len {
+            if depths[start] != 0 {
+                continue;
+            }
+            trail.clear();
+            let mut cur = Some(start);
+            let base = loop {
+                let Some(i) = cur else { break 0 };
+                if depths[i] != 0 {
+                    break depths[i];
+                }
+                depths[i] = usize::MAX;
+                trail.push(i);
+                cur = clusters[i].parent;
+            };
+            if base == usize::MAX || base == len + 1 {
+                for &i in &trail {
+                    depths[i] = len + 1;
+                }
+            } else {
+                let mut d = base;
+                for &i in trail.iter().rev() {
+                    d += 1;
+                    depths[i] = d;
+                }
+            }
+        }
+        let mut offsets = Vec::with_capacity(len + 1);
+        offsets.push(0);
+        let mut total = 0usize;
+        for &d in &depths {
+            total += d;
+            offsets.push(total);
+        }
+        let mut items = Vec::with_capacity(total);
+        for (c, &d) in depths.iter().enumerate() {
+            let start = items.len();
+            let mut cur = Some(c);
+            for _ in 0..d {
+                let Some(i) = cur else { break };
+                items.push(i);
+                cur = clusters[i].parent;
+            }
+            items[start..].reverse();
+        }
+        Self { offsets, items, depths }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.depths.is_empty()
+    }
+
+    pub(crate) fn of(&self, c: usize) -> &[usize] {
+        &self.items[self.offsets[c]..self.offsets[c + 1]]
+    }
+
+    fn depth(&self, c: usize) -> usize {
+        self.depths[c]
+    }
+
+    /// Number of shared outermost ancestors between clusters `a` and `b`.
+    fn common_depth(&self, clusters: &[ClusterSpec], a: Option<usize>, b: Option<usize>) -> usize {
+        let (Some(mut a), Some(mut b)) = (a, b) else { return 0 };
+        if a == b {
+            return self.depths[a];
+        }
+        let (sa, sb) = (self.of(a), self.of(b));
+        if sa.is_empty() || sb.is_empty() || sa[0] != sb[0] {
+            return 0;
+        }
+        let cycle = clusters.len() + 1;
+        if self.depths[a] == cycle || self.depths[b] == cycle {
+            return sa.iter().zip(sb).take_while(|(x, y)| x == y).count();
+        }
+        let (mut da, mut db) = (self.depths[a], self.depths[b]);
+        while da > db {
+            let Some(p) = clusters[a].parent else { return 0 };
+            a = p;
+            da -= 1;
+        }
+        while db > da {
+            let Some(p) = clusters[b].parent else { return 0 };
+            b = p;
+            db -= 1;
+        }
+        while a != b {
+            let (Some(pa), Some(pb)) = (clusters[a].parent, clusters[b].parent) else { return 0 };
+            a = pa;
+            b = pb;
+            da -= 1;
+        }
+        da
+    }
+}
+
+/// Where edges' layout paths (swapped to screen axes when `across`) cross `y` between `x0` and `x1`, left to right.
+fn crossings(paths: &[Vec<[f32; 2]>], across: bool, y: f32, x0: f32, x1: f32, xs: &mut Vec<f32>) {
+    xs.clear();
+    let (x_ax, y_ax) = if across { (1, 0) } else { (0, 1) };
+    for path in paths {
+        for w in path.windows(2) {
+            let (ay, by) = (w[0][y_ax], w[1][y_ax]);
+            if (ay - y) * (by - y) <= 0.0 && (ay - by).abs() > 1e-3 {
+                let (ax, bx) = (w[0][x_ax], w[1][x_ax]);
+                let x = ax + (bx - ax) * (y - ay) / (by - ay);
+                if (x0..=x1).contains(&x) {
+                    xs.push(x);
+                }
+            }
+        }
+    }
+    crate::sort::small_sort_unstable_by(xs, |a, b| a.total_cmp(b).is_lt());
 }
 
 /// Where a title `w` wide starts in a box from `x0` to `x1`: at the left inset, or else just past
