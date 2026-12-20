@@ -129,6 +129,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         // No poll: as on a window resting without a loop, the app's poll runs when its timers,
         // wakes or input ask, each of which takes an ordinary frame.
         let stamp_snap = self.idle_stamp_loop_snapshot();
+        let spatial_patch = super::begin_loop_spatial_patch(self, &[], false, None, &[], shape_plan.as_ref());
         let (pre_paint, pre_len) = (self.paint_count(), self.instances.len());
         self.clock = wall;
         let _ = self.text.mask_cache_frame(false);
@@ -151,10 +152,13 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         }
         #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
         self.record_cycle_rewind();
+        rune_core::sort::sort_u32(&mut patched);
+        patched.dedup();
         if !patched.is_empty() {
             let fast = self.paint.fast.or_insert();
             fast.loop_steps = fast.loop_steps.wrapping_add(1);
         }
+        spatial_patch.finish(self, &patched);
         self.sync_loop_step_upload_prefix(&patched, spliced_shape.then_some((pre_paint, pre_len)));
         patched.clear();
         self.paint.keep.or_insert().cycles.quiet_patched = patched;
