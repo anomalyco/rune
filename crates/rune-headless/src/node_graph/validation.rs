@@ -44,9 +44,6 @@ pub fn would_create_cycle(edges: &[GraphEdge], from: &GraphNodeId, to: &GraphNod
         }
         has_out |= from_to;
         has_in |= to_from;
-        if has_out && has_in {
-            break;
-        }
     }
     if !has_out || !has_in {
         return false;
