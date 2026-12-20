@@ -7,9 +7,10 @@ use std::rc::Rc;
 use rune::{Color, Cx, Env as RuneEnv, Runtime};
 
 use super::{
-    INLINE_KEY_BYTES, MAX_LIST_VERSION_ITEMS, MAX_VERSION_DEPTH, MAX_VERSION_ITEMS, MemoKeyBuf,
-    VersionHasher, canonical_f64_bits, prefixed_id, prefixed_key, prefixed_val_key, version_hash,
-    version_hash_budget, write_prefixed_val_id,
+    FieldName, INLINE_FIELD_BYTES, INLINE_KEY_BYTES, MAX_EVENT_TAG_BYTES, MAX_LIST_VERSION_ITEMS,
+    MAX_VERSION_DEPTH, MAX_VERSION_ITEMS, MemoKeyBuf, VersionHasher, append_val_id,
+    canonical_f64_bits, format_each_prefix, format_event_tag, prefixed_id, prefixed_key,
+    prefixed_val_key, version_hash, version_hash_budget,
 };
 use crate::bridge::Val;
 use crate::ui::{COLOR_CACHE_CAP, ColorCache, MAX_COLOR_KEY_BYTES};
@@ -294,7 +295,9 @@ fn zero_copy_prefixed_val_id_matches_prefixed_id() {
         ("-99", "-99"),
         ("3.5", "3.5"),
     ];
-    let mut scratch = String::new();
+    let mut scratch = format_each_prefix("mod", "", 7);
+    let prefix_len = scratch.len();
+    assert_eq!(scratch.as_str(), "mod:each:7:");
     for &(expr, expected_key) in cases {
         for tag in [None, Some(0), Some(987_654_321), Some(u64::MAX)] {
             let expected = prefixed_id("mod:each:7:", expected_key, tag);
@@ -303,6 +306,8 @@ fn zero_copy_prefixed_val_id_matches_prefixed_id() {
                 expected,
                 "prefixed_key mismatch for {expr} tag={tag:?}"
             );
+            let mut tag_buf = [0u8; MAX_EVENT_TAG_BYTES];
+            let tag_str = format_event_tag(&mut tag_buf, tag);
             let (direct, buffered) = script
                 .with_ctx(|ctx| {
                     let val = eval_js(ctx, expr);
@@ -310,15 +315,16 @@ fn zero_copy_prefixed_val_id_matches_prefixed_id() {
                         .expect("direct")
                         .as_str()
                         .to_owned();
-                    write_prefixed_val_id(&mut scratch, ctx, val, "mod:each:7:", tag)
-                        .expect("buffered");
-                    (a, scratch.clone())
+                    scratch.truncate(prefix_len);
+                    append_val_id(&mut scratch, ctx, val, tag_str).expect("buffered");
+                    (a, scratch.as_str().to_owned())
                 })
                 .expect("with_ctx");
             assert_eq!(direct, expected, "direct mismatch for {expr} tag={tag:?}");
             assert_eq!(buffered, expected, "buffer mismatch for {expr} tag={tag:?}");
         }
     }
+    assert!(matches!(scratch, MemoKeyBuf::Inline { .. }));
 
     for total in [INLINE_KEY_BYTES - 1, INLINE_KEY_BYTES, INLINE_KEY_BYTES + 1] {
         let name = "x".repeat(total - 2);
@@ -784,4 +790,176 @@ module.exports = {
     rt.frame(0.016);
     assert_eq!(eval_state(&rt.state, "builds").as_i64(), Some(33));
     check_order(&rt);
+}
+
+#[test]
+fn field_name_and_each_prefix_boundaries_and_truncate_overflow() {
+    let script = Script::new("field_each_buf", Sources::single("module.exports = {};"));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    script
+        .with_ctx(|ctx| {
+            for len in [0, 1, INLINE_FIELD_BYTES - 1, INLINE_FIELD_BYTES, INLINE_FIELD_BYTES + 1, INLINE_FIELD_BYTES + 40] {
+                let raw = "f".repeat(len);
+                let val = ctx.new_str(&raw);
+                let field = FieldName::from_val(ctx, val).expect("string field");
+                assert_eq!(field.as_str(), raw);
+                assert_eq!(matches!(field, FieldName::Inline { .. }), len <= INLINE_FIELD_BYTES, "len={len}");
+            }
+            let utf8_fit = "é".repeat(INLINE_FIELD_BYTES / 2);
+            let utf8_over = format!("{utf8_fit}a");
+            let fit_v = ctx.new_str(&utf8_fit);
+            let over_v = ctx.new_str(&utf8_over);
+            let fit = FieldName::from_val(ctx, fit_v).expect("utf8 fit");
+            let over = FieldName::from_val(ctx, over_v).expect("utf8 over");
+            assert_eq!(fit.as_str(), utf8_fit);
+            assert!(matches!(fit, FieldName::Inline { .. }));
+            assert_eq!(over.as_str(), utf8_over);
+            assert!(matches!(over, FieldName::Heap(_)));
+
+            let fn_val = eval_js(ctx, "(x) => x.id");
+            assert!(FieldName::from_val(ctx, Val::UNDEFINED).is_none());
+            assert!(FieldName::from_val(ctx, Val::num(3.0)).is_none());
+            assert!(FieldName::from_val(ctx, fn_val).is_none());
+
+            for seq in [0_u32, 9, 10, 42_000, u32::MAX] {
+                let buf = format_each_prefix("js:app:", "panel", seq);
+                assert_eq!(buf.as_str(), format!("js:app:panel:each:{seq}:"));
+                assert!(matches!(buf, MemoKeyBuf::Inline { .. }));
+            }
+            let long_surface = "s".repeat(INLINE_KEY_BYTES + 16);
+            let long_buf = format_each_prefix("js:app:", &long_surface, 3);
+            assert_eq!(long_buf.as_str(), format!("js:app:{long_surface}:each:3:"));
+            assert!(matches!(long_buf, MemoKeyBuf::Heap(_)));
+
+            let mut buf = format_each_prefix("js:app:", "list", 2);
+            let base_len = buf.len();
+            buf.truncate(base_len + 999);
+            assert_eq!(buf.as_str(), "js:app:list:each:2:");
+            let mut tag_buf = [0u8; MAX_EVENT_TAG_BYTES];
+            let tag = format_event_tag(&mut tag_buf, Some(42));
+            let long_key = "k".repeat(INLINE_KEY_BYTES + 48);
+            let long_val = ctx.new_str(&long_key);
+            for (val, want) in [
+                (ctx.new_str("a"), "a".to_owned()),
+                (long_val, long_key),
+                (ctx.new_str("café-🦀"), "café-🦀".to_owned()),
+                (ctx.new_str(""), String::new()),
+                (Val::num(f64::MAX), f64::MAX.to_string()),
+                (ctx.new_str("end"), "end".to_owned()),
+            ] {
+                buf.truncate(base_len);
+                append_val_id(&mut buf, ctx, val, tag).expect("append");
+                assert_eq!(buf.as_str(), prefixed_id("js:app:list:each:2:", &want, Some(42)));
+            }
+            assert!(matches!(buf, MemoKeyBuf::Heap(_)));
+        })
+        .expect("with_ctx");
+}
+
+fn long_surface() -> String {
+    "surf_".to_owned() + &"s".repeat(INLINE_KEY_BYTES + 16)
+}
+
+#[test]
+fn nested_reentrant_memo_and_each_with_overflow_keys_and_event_tag() {
+    let long_key = "k".repeat(INLINE_KEY_BYTES + 32);
+    let long_field = "field_".to_owned() + &"x".repeat(INLINE_FIELD_BYTES + 8);
+    let surface = long_surface();
+    let src = r#"
+const ui = require("@rune/ui");
+const LONG_KEY = "__LONG_KEY__";
+const LONG_FIELD = "__LONG_FIELD__";
+const LONG_SURFACE = "__LONG_SURFACE__";
+let renders = 0, outerBuilds = 0, itemBuilds = 0, innerBuilds = 0;
+let showFirst = false, outerVer = 1;
+const g0 = { ver: 1, children: [{ id: "c0", v: 1 }, { id: LONG_KEY, v: 1 }] };
+const g1 = { ver: 1, children: [{ id: "c1", v: 1 }] };
+g0[LONG_FIELD] = "g0";
+g1[LONG_FIELD] = LONG_KEY;
+const groups = [g0, g1];
+const exportsObj = {
+    panel(view) {
+        renders += 1;
+        return ui.col({ w: 200, h: 200 }, [
+            view.Memo("outer", outerVer, () => {
+                outerBuilds += 1;
+                const first = ui.each(showFirst ? [{ id: "pre", v: 1 }] : [], "id", "v", (x) =>
+                    ui.box({ key: "pre-" + x.id, w: 10, h: 10 })
+                );
+                const rows = ui.each(groups, LONG_FIELD, (g) => { ui.text("picker"); return g.ver; }, (g) => {
+                    itemBuilds += 1;
+                    return view.Memo("inner-" + g[LONG_FIELD], g.ver, () => {
+                        innerBuilds += 1;
+                        return ui.col({ w: 100, h: 20 }, ui.each(g.children, "id", "v", (c) =>
+                            ui.box({ w: 20, h: 8 }, [ui.text(c.id)])
+                        ));
+                    });
+                });
+                return ui.col({ w: 200, h: 180 }, [first, rows]);
+            }),
+        ]);
+    },
+    noop() {},
+    bumpSecondChild() { outerVer += 1; groups[1].ver += 1; groups[1].children[0].v += 1; },
+    toggleFirst() { showFirst = !showFirst; },
+    counts() { return [renders, outerBuilds, itemBuilds, innerBuilds]; },
+};
+exportsObj[LONG_SURFACE] = () => ui.col({ w: 100, h: 40 }, ui.each([{ id: "ls0", v: 1 }], "id", "v", (x) =>
+    ui.box({ w: 20, h: 8 }, [ui.text(x.id)])
+));
+module.exports = exportsObj;
+"#
+    .replace("__LONG_KEY__", &long_key)
+    .replace("__LONG_FIELD__", &long_field)
+    .replace("__LONG_SURFACE__", &surface);
+
+    let script = Script::new("reentrant_memo_each", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let prefix = script.memo_prefix().to_owned();
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| {
+            let t1 = s.with_event_tag(1, || s.surface(cx, "panel"));
+            let t2 = s.with_event_tag(2, || s.surface(cx, "panel"));
+            let ls = s.surface(cx, &long_surface());
+            rune::col().child(t1).child(t2).child(ls)
+        },
+        (240.0, 480.0),
+        RuneEnv::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.state.log().is_empty(), "logs: {:?}", rt.state.log());
+    assert_eq!(eval_state(&rt.state, "counts"), Data::List(vec![2.into(), 2.into(), 4.into(), 4.into()]));
+
+    let keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+    for expected in [
+        format!("{prefix}outer@1"),
+        format!("{prefix}outer@2"),
+        format!("{prefix}panel:each:1:g0@1"),
+        format!("{prefix}panel:each:1:{long_key}@2"),
+        format!("{prefix}panel:each:2:c0@1"),
+        format!("{prefix}panel:each:2:{long_key}@1"),
+        format!("{prefix}panel:each:2:{long_key}@2"),
+        format!("{prefix}{surface}:each:0:ls0"),
+    ] {
+        assert!(keys.iter().any(|k| k == &expected), "missing key {expected:?} in {keys:?}");
+    }
+
+    // Re-entering `panel` hits the warm outer `view.Memo` for both event tags (skipping the nested
+    // `ui.each` entirely); the partial rebuild below exercises the nested `ui.each` warm hits.
+    rt.state.call("noop", []).expect("noop");
+    rt.invalidate();
+    rt.frame(0.016);
+    assert_eq!(eval_state(&rt.state, "counts"), Data::List(vec![4.into(), 2.into(), 4.into(), 4.into()]));
+
+    // Toggling the leading empty list keeps `each_seq = 1` stable; only group 1 rebuilds per tag.
+    rt.state.call("toggleFirst", []).expect("toggleFirst");
+    rt.state.call("bumpSecondChild", []).expect("bumpSecondChild");
+    rt.invalidate();
+    rt.frame(0.032);
+    assert!(rt.state.log().is_empty(), "logs: {:?}", rt.state.log());
+    assert_eq!(eval_state(&rt.state, "counts"), Data::List(vec![6.into(), 4.into(), 6.into(), 6.into()]));
+    let pre_key = format!("{prefix}panel:each:0:pre@1");
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some(pre_key.as_str())));
 }
