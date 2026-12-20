@@ -181,9 +181,9 @@ impl BudgetMeta {
     }
 
     #[inline(never)]
-    fn sync_gauge(&mut self, capacity: usize, entry_bytes: usize) {
+    fn sync_gauge(&mut self, table_bytes: usize) {
         if let Some(g) = &mut self.gauge {
-            g.set(self.gauge_payload_bytes.saturating_add(capacity.saturating_mul(entry_bytes)));
+            g.set(self.gauge_payload_bytes.saturating_add(table_bytes));
         }
     }
 
@@ -316,7 +316,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
 
     #[inline]
     fn sync_gauge(&mut self) {
-        self.meta.sync_gauge(self.map.capacity(), size_of::<(K, Slot<V>)>() + 1);
+        self.meta.sync_gauge(self.table_bytes());
     }
 
     pub(crate) fn get<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> Option<&V>
