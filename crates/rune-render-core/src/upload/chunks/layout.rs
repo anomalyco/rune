@@ -241,7 +241,7 @@ impl ChunkArena {
             }
         }
         let need_repack = (self.wide.total_cap as usize) > buf_cap
-            || (!compacted && self.wide.should_compact(outstanding));
+            || (!compacted && self.should_compact(outstanding));
         (need_repack, compacted)
     }
 

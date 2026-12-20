@@ -438,6 +438,7 @@ impl Renderer {
                 cg.lcd_pipeline = lcd_state;
                 cg.lcd_unfaded_pipeline = lcd_unfaded;
                 cg.lcd_gray_pipelines = built.lcd_gray_extra;
+                cg.failed_formats.clear_all();
             }
             self.apply_compact_lifecycle(CompactLifecycleEvent::FormatBuildFinished);
             if let Some(cg) = self.compact_glyphs.active_mut() {
