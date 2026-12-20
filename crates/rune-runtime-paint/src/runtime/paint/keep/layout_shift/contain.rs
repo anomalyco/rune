@@ -307,3 +307,140 @@ pub(super) fn recompute_non_pow2_hits(
         }
     }
 }
+
+const MAX_OFFSCREEN_EXITING_ROOTS: usize = 64;
+
+/// True when `v` lies in `[+0.0, 1.0]` (excluding `NaN`, infinities, and `-0.0`), so
+/// `(1.0 * v).clamp(0.0, 1.0)` preserves `v`'s exact IEEE-754 bit pattern.
+#[inline(always)]
+fn unit_pos_f32(v: f32) -> bool {
+    (0.0..=1.0).contains(&v) && !v.is_sign_negative()
+}
+
+/// True when `pinh`'s inherited opacity and optional `InhMod` pass through a plain offscreen
+/// subtree unchanged, keeping `inh_scratch` and `HAS_OWN_INH_HANDLE` / `HAS_EFF_OPACITY_SENSITIVE`
+/// bit-identical to full `PaintBuild::build`.
+#[inline(always)]
+pub(super) fn inh_allows_offscreen_opacity(
+    pinh: &Inh,
+    inh_mods: &[inh::InhMod],
+    has_parent: bool,
+) -> bool {
+    if !unit_pos_f32(pinh.opacity) {
+        return false;
+    }
+    let one = 1.0_f32.to_bits();
+    let zero = 0.0_f32.to_bits();
+    if (pinh.opacity.to_bits() != one || pinh.mod_id != 0) && !has_parent {
+        return false;
+    }
+    pinh.mod_id == 0
+        || inh_mods.get(pinh.mod_id as usize - 1).is_some_and(|m| {
+            !m.eq_bits(&inh::InhMod::DEFAULT)
+                && m.scale.to_bits() == one
+                && m.group.to_bits() == zero
+                && m.mark == 0
+                && m.turn == 0
+                && unit_pos_f32(m.paint_opacity)
+                && unit_pos_f32(m.hit_opacity)
+        })
+}
+
+/// True when every exiting root (capped at 64) sits in `present_len..n_nodes` with no parent
+/// inside `i..end`, proving skipping `i..end` cannot overlap or drop an exiting subtree.
+#[inline]
+pub(super) fn exiting_disjoint_from_subtree(
+    tree: &types::TreeState,
+    exiting: &[NodeId],
+    present_len: usize,
+    n_nodes: usize,
+    i: usize,
+    end: usize,
+) -> bool {
+    if end > present_len
+        || exiting.is_empty()
+        || exiting.len() > MAX_OFFSCREEN_EXITING_ROOTS
+        || !tree.topo_is_synced()
+        || !tree.node_index.is_synced_len(n_nodes)
+        || tree.present_len.min(n_nodes) != present_len
+    {
+        return false;
+    }
+    for &eid in exiting {
+        let Some(&ei) = tree.node_index.get(&eid) else {
+            return false;
+        };
+        if ei < present_len
+            || ei >= n_nodes
+            || tree.nodes[ei].id != eid
+            || tree.nodes[ei].parent().is_some_and(|p| p >= i && p < end)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when an ancestor `in_scroll` scope has zero offset and zero vertical snap phase.
+#[inline(always)]
+pub(super) fn is_zero_phase_scroll(pinh: &Inh, pcold: &InhCold) -> bool {
+    pinh.dx == 0.0
+        && pinh.dy == 0.0
+        && pinh.rigid == [0.0; 2]
+        && pcold.scroll_dy_err == 0.0
+        && pcold.scroll_rigid_err == 0.0
+        && pcold.snap_phase == 0.0
+        && pcold.snap_phase_err == 0.0
+        && pcold.snap_phase_exact == 0.0
+        && pcold.snap_shift_int == 0
+}
+
+/// Confirms `resolve_scroll_pose_y` matches `sr` bit-for-bit for an offscreen `is_clip_only` node
+/// inside a zero-phase `in_scroll` scope, preserving `intersect(parent_clip, sr)` and
+/// `ShiftNode::r == ShiftNode::screen_r`.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scroll_clip_only_exact(
+    scene: &Scene,
+    id: NodeId,
+    sr: [f32; 4],
+    pinh: &Inh,
+    pcold: &InhCold,
+    row_h: f32,
+    size: (f32, f32),
+    s: f32,
+) -> bool {
+    let rigid_y = crate::runtime::paint::build::scroll_pose::quantize_rigid_y(
+        pinh.rigid[1],
+        pcold.scroll_rigid_err,
+        pcold.snap_phase,
+        pcold.snap_phase_err,
+        s,
+    );
+    let sp = crate::runtime::paint::build::scroll_pose::resolve_scroll_pose_y(
+        scene,
+        id,
+        None,
+        sr,
+        sr,
+        [pinh.dx, pinh.dy],
+        row_h,
+        None,
+        [None, None],
+        [size.0, size.1],
+        [0.0; 2],
+        pinh,
+        1.0,
+        pcold,
+        rigid_y,
+        None,
+        1.0,
+        1.0,
+        true,
+        false,
+        false,
+        s,
+    );
+    sp.r_paint_exact.map(f32::to_bits) == sr.map(f32::to_bits)
+}
