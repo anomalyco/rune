@@ -1,17 +1,18 @@
-//! Precomputed conservative first-glyph digests for bounded format-3 contextual `GSUB` lookups.
+//! Precomputed conservative first-glyph digests for bounded `GSUB` and `GPOS` lookups.
 //!
 //! Passing a different [`crate::FontRef`] to [`crate::ShapePlan::shape`] than the one compiled with
-//! is unsupported; [`GsubDigests`] additionally verifies a full-table 128-bit `GSUB` content
+//! is unsupported; [`TableDigests`] additionally verifies a full-table 128-bit table content
 //! fingerprint (cached on [`crate::ShaperData`] for `O(1)` checks) and fails closed on mismatch.
 
 use alloc::vec::Vec;
 
-use crate::be::{GlyphId, slice_at, tags, try_reserve, u16_at};
+use crate::be::{GlyphId, Tag, slice_at, tags, try_reserve, u16_at};
 use crate::error::FontError;
 use crate::ot::context::{MAX_CONTEXT_LENGTH, cov_at};
+use crate::ot::gpos::Gpos;
 use crate::ot::gsub::Gsub;
 use crate::ot::layout::{LookupEntry, LookupHeader};
-use crate::ot::shaper::TableView;
+use crate::ot::shaper::{ShaperData, TableView};
 
 const DIGEST_WORDS: usize = 8;
 const DIGEST_BITS: usize = DIGEST_WORDS * 64;
@@ -24,11 +25,14 @@ const MAX_PLAN_DIGESTS: usize = 1024;
 /// Sentinel stored in [`LookupEntry::digest`] when a lookup has no digest.
 pub(crate) const NO_DIGEST: u16 = u16::MAX;
 
-/// `GSUB` lookup kind eligible for a precomputed [`FirstGlyphDigest`].
+/// `GSUB` or `GPOS` lookup kind eligible for a precomputed [`FirstGlyphDigest`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DigestKind {
     Single,
     Ligature,
+    Pair,
+    Cursive,
+    Mark,
     Context,
     ChainContext,
 }
@@ -43,10 +47,27 @@ pub(crate) enum DigestKind {
 pub(crate) struct FirstGlyphDigest([u64; DIGEST_WORDS]);
 
 impl FirstGlyphDigest {
+    /// Empty digest covering no glyphs.
+    pub(crate) const EMPTY: Self = Self([0u64; DIGEST_WORDS]);
+
     #[inline]
     pub(crate) const fn may_contain(&self, gid: GlyphId) -> bool {
         let bit = (gid.0 as usize) & (DIGEST_BITS - 1);
         (self.0[bit >> 6] & (1u64 << (bit & 63))) != 0
+    }
+
+    #[inline]
+    pub(crate) fn insert_gid(&mut self, gid: GlyphId) {
+        self.insert(gid.0);
+    }
+
+    #[inline]
+    pub(crate) fn intersects(&self, other: &Self) -> bool {
+        let mut acc = 0u64;
+        for i in 0..DIGEST_WORDS {
+            acc |= self.0[i] & other.0[i];
+        }
+        acc != 0
     }
 
     #[inline]
@@ -87,7 +108,11 @@ impl FirstGlyphDigest {
         digest_kind: DigestKind,
     ) -> Option<Self> {
         let min_subtables = match digest_kind {
-            DigestKind::Single | DigestKind::Ligature => DIGEST_MIN_DIRECT_SUBTABLES,
+            DigestKind::Single
+            | DigestKind::Ligature
+            | DigestKind::Pair
+            | DigestKind::Cursive
+            | DigestKind::Mark => DIGEST_MIN_DIRECT_SUBTABLES,
             DigestKind::Context | DigestKind::ChainContext => DIGEST_MIN_SUBTABLES,
         };
         let sub_count = header.subtable_count as usize;
@@ -103,13 +128,13 @@ impl FirstGlyphDigest {
             }
             let fmt = u16_at(sub, 0)?;
             let cov = match digest_kind {
-                DigestKind::Single => {
+                DigestKind::Single | DigestKind::Pair => {
                     if !matches!(fmt, 1 | 2) {
                         return None;
                     }
                     cov_at(sub, slice_at(sub, 2, 2)?, 0)?
                 }
-                DigestKind::Ligature => {
+                DigestKind::Ligature | DigestKind::Cursive | DigestKind::Mark => {
                     if fmt != 1 {
                         return None;
                     }
@@ -181,15 +206,18 @@ impl FirstGlyphDigest {
     }
 }
 
-const MAX_GSUB_HASH_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TABLE_HASH_BYTES: usize = 2 * 1024 * 1024;
 
-/// Deterministic 128-bit full-table content fingerprint of a `GSUB` table plus its byte length.
+/// Deterministic 128-bit full-table content fingerprint of an SFNT table plus its byte length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct GsubSig {
+pub(crate) struct TableSig {
     length: u32,
     lo: u64,
     hi: u64,
 }
+
+#[cfg(test)]
+pub(crate) use hash_table as hash_gsub;
 
 #[inline]
 const fn mix64(mut x: u64) -> u64 {
@@ -201,9 +229,9 @@ const fn mix64(mut x: u64) -> u64 {
 }
 
 /// Computes a deterministic full-table 128-bit fingerprint of `data`, returning `None` when `data`
-/// exceeds [`MAX_GSUB_HASH_BYTES`].
-pub(crate) fn hash_gsub(data: &[u8]) -> Option<GsubSig> {
-    if data.len() > MAX_GSUB_HASH_BYTES {
+/// exceeds [`MAX_TABLE_HASH_BYTES`].
+pub(crate) fn hash_table(data: &[u8]) -> Option<TableSig> {
+    if data.len() > MAX_TABLE_HASH_BYTES {
         return None;
     }
     let length = u32::try_from(data.len()).ok()?;
@@ -233,22 +261,35 @@ pub(crate) fn hash_gsub(data: &[u8]) -> Option<GsubSig> {
         lo = (lo ^ a).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         hi = (hi ^ b).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     }
-    Some(GsubSig {
+    Some(TableSig {
         length,
         lo: mix64(lo ^ hi.rotate_left(17)),
         hi: mix64(hi ^ lo.rotate_left(41)),
     })
 }
 
-/// Per-`ShapePlan` table of deduplicated `GSUB` first-glyph digests guarded by `GsubSig`.
+/// Reads the cached table fingerprint from `tv.data` or hashes `tag` directly when uncached.
+#[inline]
+pub(crate) fn table_sig(
+    tv: TableView<'_>,
+    tag: Tag,
+    cached: impl FnOnce(&ShaperData) -> Option<TableSig>,
+) -> Option<TableSig> {
+    match tv.data {
+        Some(data) => cached(data),
+        None => tv.font.table_data(tag).and_then(hash_table),
+    }
+}
+
+/// Per-`ShapePlan` table of deduplicated first-glyph digests guarded by a [`TableSig`].
 #[derive(Clone, Debug, Default)]
-pub(crate) struct GsubDigests {
-    sig: Option<GsubSig>,
+pub(crate) struct TableDigests {
+    sig: Option<TableSig>,
     entries: Vec<FirstGlyphDigest>,
 }
 
-impl GsubDigests {
-    pub(crate) fn build(
+impl TableDigests {
+    pub(crate) fn build_gsub(
         gsub: Option<Gsub<'_>>,
         tv: TableView<'_>,
         lookups: &mut [LookupEntry],
@@ -256,17 +297,37 @@ impl GsubDigests {
         let Some(gsub) = gsub else {
             return Ok(Self::default());
         };
+        Self::build(tv, tags::GSUB, |d| d.gsub_sig, lookups, |idx| {
+            gsub.build_context_digest(idx)
+        })
+    }
+
+    pub(crate) fn build_gpos(
+        gpos: Option<Gpos<'_>>,
+        tv: TableView<'_>,
+        lookups: &mut [LookupEntry],
+    ) -> Result<Self, FontError> {
+        let Some(gpos) = gpos else {
+            return Ok(Self::default());
+        };
+        Self::build(tv, tags::GPOS, |d| d.gpos_sig, lookups, |idx| {
+            gpos.build_digest(idx)
+        })
+    }
+
+    fn build(
+        tv: TableView<'_>,
+        tag: Tag,
+        cached: impl FnOnce(&ShaperData) -> Option<TableSig>,
+        lookups: &mut [LookupEntry],
+        build_one: impl FnMut(u16) -> Option<FirstGlyphDigest>,
+    ) -> Result<Self, FontError> {
         let mut entries = Vec::new();
-        populate_gsub_digests(&gsub, lookups, &mut entries)?;
+        populate_digests(lookups, &mut entries, build_one)?;
         if entries.is_empty() {
             return Ok(Self::default());
         }
-        let sig = if let Some(data) = tv.data {
-            data.gsub_sig
-        } else {
-            tv.font.table_data(tags::GSUB).and_then(hash_gsub)
-        };
-        let Some(sig) = sig else {
+        let Some(sig) = table_sig(tv, tag, cached) else {
             for entry in lookups {
                 entry.digest = NO_DIGEST;
             }
@@ -278,17 +339,28 @@ impl GsubDigests {
         })
     }
 
-    /// Returns the digest table when `tv` carries a [`crate::ShaperData`] whose cached full-table
-    /// `GSUB` fingerprint matches; otherwise returns `&[]` in `O(1)` time so lookup execution
-    /// falls back cleanly to the unfiltered matcher without re-hashing `GSUB` per call.
-    ///
-    /// Callers reusing a [`crate::ShapePlan`] across runs should shape via [`crate::Shaper`]
-    /// (backed by a cached [`crate::ShaperData`]) to enable digest filtering; uncached
-    /// [`crate::ShapePlan::shape`] / [`crate::ShapePlan::shape_scaled`] calls skip digests.
+    #[inline]
+    pub(crate) const fn sig(&self) -> Option<TableSig> {
+        self.sig
+    }
+
+    /// Returns the `GSUB` digest table when `tv` carries a [`crate::ShaperData`] whose cached
+    /// full-table `GSUB` fingerprint matches; otherwise returns `&[]` in `O(1)` time so lookup
+    /// execution falls back cleanly to the unfiltered matcher without re-hashing per call.
     #[inline]
     pub(crate) fn for_view(&self, tv: TableView<'_>) -> &[FirstGlyphDigest] {
         match (self.sig, tv.data) {
             (Some(expected), Some(data)) if data.gsub_sig == Some(expected) => &self.entries,
+            _ => &[],
+        }
+    }
+
+    /// Returns the `GPOS` digest table when `tv` carries a [`crate::ShaperData`] whose cached
+    /// full-table `GPOS` fingerprint matches; otherwise returns `&[]` in `O(1)` time.
+    #[inline]
+    pub(crate) fn for_view_gpos(&self, tv: TableView<'_>) -> &[FirstGlyphDigest] {
+        match (self.sig, tv.data) {
+            (Some(expected), Some(data)) if data.gpos_sig == Some(expected) => &self.entries,
             _ => &[],
         }
     }
@@ -305,10 +377,10 @@ impl GsubDigests {
     }
 }
 
-fn populate_gsub_digests(
-    gsub: &Gsub<'_>,
+fn populate_digests(
     lookups: &mut [LookupEntry],
     digests: &mut Vec<FirstGlyphDigest>,
+    mut build_one: impl FnMut(u16) -> Option<FirstGlyphDigest>,
 ) -> Result<(), FontError> {
     let mut last_idx: Option<u16> = None;
     let mut last_digest = NO_DIGEST;
@@ -322,7 +394,7 @@ fn populate_gsub_digests(
         let slot = if let Some(&(_, id)) = built.iter().find(|&&(i, _)| i == idx) {
             id
         } else if digests.len() < MAX_PLAN_DIGESTS
-            && let Some(digest) = gsub.build_context_digest(idx)
+            && let Some(digest) = build_one(idx)
         {
             let id = digests.len() as u16;
             try_reserve(digests, 1)?;
