@@ -245,95 +245,74 @@ impl TextSystem {
         if lines.is_empty() {
             return;
         }
-        let (mut layout_count, mut has_deco) = (0usize, false);
-        for s in super::span::layout_spans(spans) {
-            layout_count += 1;
-            if s.bg.is_some() || s.underline.is_some() {
-                has_deco = true;
-            }
-        }
-        if !has_deco {
-            return;
-        }
-        let layout_spans = LayoutSpans::new(spans, layout_count);
+        let Some(mut deco_spans) = DecoIndex::new(spans) else { return };
         let mut ring_lookup = RingLookup::new(rings);
         let radius = radius * scale;
+        let is_rtl_layout = layout.is_rtl();
         for li in lines.start..lines.end.min(layout.len()) {
             let Some(line) = layout.get(li) else { continue };
             let mut last_bg: Option<(usize, f32, f32)> = None;
             let mut line_end = None;
             for item in line.items() {
                 let PositionedItem::GlyphRun(gr) = item else { continue };
-                let ink = gr.span_id();
-                if ink == 0 {
-                    continue;
-                }
-                let Some(s) = layout_spans.get(ink as usize - 1) else { continue };
-                let x0 = origin[0] + gr.offset();
-                let w = gr.advance();
+                let gr_r = gr.text_range();
+                let (gr_s, gr_e) = (gr_r.start as u32, gr_r.end as u32);
+                if gr_s >= gr_e { continue; }
+                let window = deco_spans.overlap(gr_s, gr_e);
+                if window.is_empty() { continue; }
                 let run_base = gr.baseline();
-                if let Some(bg) = s.bg {
-                    let ring = ring_lookup.get(ink, s.start, s.end, scale);
-                    let pad = s.bg_pad * scale;
-                    let (pad_l, pad_r) = if pad > 0.0 {
-                        highlight::wrapped_edge_pads(&line, s.start as usize, s.end as usize, layout.is_rtl(), pad)
-                    } else {
-                        (pad, pad)
-                    };
-                    // Inline code's box is its font's content area, as a browser paints an inline
-                    // element's background: ascent over the baseline and descent under it, each
-                    // rounded to device px. Other spans balance on the cap height. Whole device pixels.
-                    let fm = gr.run().font_metrics();
-                    let cap = fm.cap_height.unwrap_or(gr.run().font_size() * 0.7);
-                    let base = origin[1] + run_base;
-                    let (top, bot) = if s.mono {
-                        (base.round() - fm.ascent.round(), base.round() + fm.descent.round())
-                    } else {
-                        ((base - cap * 1.35).round(), (base + cap * 0.55).round())
-                    };
-                    let (l, r) = ((x0 - pad_l).round(), (x0 + w + pad_r).round());
-                    let rect = [l, top, r - l, bot - top];
-                    // Touching runs with the same background, ring and baseline on one line (a span
-                    // split by style, or inline code and its padding spaces in the body font) share
-                    // one rect, as tall as its widest run, so a thin run in another font doesn't
-                    // poke out as a sliver.
-                    let rr = gr.run().text_range();
-                    let byte = (rr.end as u32).min(s.end).saturating_sub(1);
-                    let start = (rr.start as u32).max(s.start).min(s.end);
-                    let end = (rr.end as u32).min(s.end).max(start);
-                    let merge_idx = last_bg.and_then(|(i, last_base, prev_x1)| {
-                        let (d, old_ring) = match &mut out { DecoSink::Plain(v) => v[i].paint(), DecoSink::Painted(v) => v[i].paint() };
-                        ((last_base - run_base).abs() < 0.5
-                            && d.color == bg && old_ring == ring
-                            && (d.radius - radius).abs() < 1e-3
-                            && d.rect[1] < bot
-                            && top < d.rect[1] + d.rect[3]
-                            && (prev_x1 - x0).abs() < 1.5)
-                            .then_some(i)
-                    });
-                    if let Some(prev_idx) = merge_idx {
-                        let (d, _) = match &mut out { DecoSink::Plain(v) => v[prev_idx].paint(), DecoSink::Painted(v) => v[prev_idx].paint() };
-                        if rect[2] > d.rect[2] { (d.rect[1], d.rect[3]) = (rect[1], rect[3]); }
-                        d.rect[2] = rect[0] + rect[2] - d.rect[0];
-                        if let DecoSink::Painted(v) = &mut out { v[prev_idx].extend_to(byte); v[prev_idx].extend_text_range(start, end); }
-                        last_bg = Some((prev_idx, run_base, x0 + w));
-                    } else {
-                        let deco = Deco { rect, color: bg, radius };
-                        let idx = match &out { DecoSink::Plain(v) => v.len(), DecoSink::Painted(v) => v.len() };
-                        last_bg = Some((idx, run_base, x0 + w));
-                        match &mut out { DecoSink::Plain(v) => v.push(deco), DecoSink::Painted(v) => v.push(PaintedDeco::new_on_line(deco, ring, byte, start, end, li as u32)) }
+                let mut emit = |ink: u32, sub_off: f32, w: f32, seg_s: u32, seg_e: u32| {
+                    let s = &spans[ink as usize - 1];
+                    let x0 = origin[0] + sub_off;
+                    let start = seg_s.max(s.start).min(s.end);
+                    let end = seg_e.min(s.end).max(start);
+                    let byte = seg_e.min(s.end).saturating_sub(1);
+                    if let Some(bg) = s.bg {
+                        let ring = ring_lookup.get(ink, s.start, s.end, scale);
+                        let pad = s.bg_pad * scale;
+                        let (pad_l, pad_r) = if pad > 0.0 {
+                            highlight::wrapped_edge_pads(&line, s.start as usize, s.end as usize, is_rtl_layout, pad)
+                        } else { (pad, pad) };
+                        let fm = gr.metrics();
+                        let cap = fm.cap_height.unwrap_or(gr.font_size() * 0.7);
+                        let base = origin[1] + run_base;
+                        let (top, bot) = if s.mono {
+                            (base.round() - fm.ascent.round(), base.round() + fm.descent.round())
+                        } else { ((base - cap * 1.35).round(), (base + cap * 0.55).round()) };
+                        let (l, r) = ((x0 - pad_l).round(), (x0 + w + pad_r).round());
+                        let rect = [l, top, r - l, bot - top];
+                        let merge_idx = last_bg.and_then(|(i, last_base, prev_x1)| {
+                            let (d, old_ring) = match &mut out { DecoSink::Plain(v) => v[i].paint(), DecoSink::Painted(v) => v[i].paint() };
+                            ((last_base - run_base).abs() < 0.5 && d.color == bg && old_ring == ring
+                                && (d.radius - radius).abs() < 1e-3 && d.rect[1] < bot
+                                && top < d.rect[1] + d.rect[3] && (prev_x1 - x0).abs() < 1.5)
+                                .then_some(i)
+                        });
+                        if let Some(prev_idx) = merge_idx {
+                            let (d, _) = match &mut out { DecoSink::Plain(v) => v[prev_idx].paint(), DecoSink::Painted(v) => v[prev_idx].paint() };
+                            if rect[2] > d.rect[2] { (d.rect[1], d.rect[3]) = (rect[1], rect[3]); }
+                            d.rect[2] = rect[0] + rect[2] - d.rect[0];
+                            if let DecoSink::Painted(v) = &mut out { v[prev_idx].extend_to(byte); v[prev_idx].extend_text_range(start, end); }
+                            last_bg = Some((prev_idx, run_base, x0 + w));
+                        } else {
+                            let deco = Deco { rect, color: bg, radius };
+                            let idx = match &out { DecoSink::Plain(v) => v.len(), DecoSink::Painted(v) => v.len() };
+                            last_bg = Some((idx, run_base, x0 + w));
+                            match &mut out { DecoSink::Plain(v) => v.push(deco), DecoSink::Painted(v) => v.push(PaintedDeco::new_on_line(deco, ring, byte, start, end, li as u32)) }
+                        }
                     }
-                }
-                if let Some(uc) = s.underline.filter(|c| c.a > 0.0) {
-                    let y = (origin[1] + run_base + 2.0 * scale).round();
-                    let end = *line_end.get_or_insert_with(|| super::underline::line_end(&line));
-                    let (l, r) = super::underline::underline_edges_with_end(end, origin[0], gr.offset(), gr.offset() + w);
-                    let rr = gr.run().text_range();
-                    let byte = (rr.end as u32).min(s.end).saturating_sub(1);
-                    let b_start = (rr.start as u32).max(s.start).min(s.end);
-                    let b_end = (rr.end as u32).min(s.end).max(b_start);
-                    let deco = Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 };
-                    match &mut out { DecoSink::Plain(v) => v.push(deco), DecoSink::Painted(v) => v.push(PaintedDeco::new_line_on_line(deco, byte, b_start, b_end, li as u32)) }
+                    if let Some(uc) = s.underline.filter(|c| c.a > 0.0) {
+                        let y = (origin[1] + run_base + 2.0 * scale).round();
+                        let lend = *line_end.get_or_insert_with(|| super::underline::line_end(&line));
+                        let (l, r) = super::underline::underline_edges_with_end(lend, origin[0], sub_off, sub_off + w);
+                        let deco = Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 };
+                        match &mut out { DecoSink::Plain(v) => v.push(deco), DecoSink::Painted(v) => v.push(PaintedDeco::new_line_on_line(deco, byte, start, end, li as u32)) }
+                    }
+                };
+                if window.len() == 1 && window[0].0 <= gr_s && gr_e <= window[0].1 {
+                    emit(window[0].2, gr.offset(), gr.advance(), gr_s, gr_e);
+                } else {
+                    emit_split_run_decos(gr, window, emit);
                 }
             }
         }
@@ -740,70 +719,91 @@ impl StrikeSpanIndex {
     }
 }
 
-const INLINE_LAYOUT_SPANS: usize = 64;
-const MAX_LAYOUT_SPAN_SCRATCH: usize = 2048;
-
-rune_core::tls::thread_local! {
-    static LAYOUT_SPAN_SCRATCH: std::cell::Cell<Vec<usize>> = const { std::cell::Cell::new(Vec::new()) };
-}
-
-enum LayoutSpans<'a> {
-    Identity(&'a [Span]),
-    Inline { spans: &'a [Span], idx: [u32; INLINE_LAYOUT_SPANS], len: usize },
-    Heap { spans: &'a [Span], idx: Vec<usize> },
-}
-
-impl<'a> LayoutSpans<'a> {
-    #[inline]
-    fn new(spans: &'a [Span], layout_count: usize) -> Self {
-        if layout_count == spans.len() {
-            return Self::Identity(spans);
+fn emit_split_run_decos(gr: GlyphRunView<'_>, window: &[(u32, u32, u32)], mut emit: impl FnMut(u32, f32, f32, u32, u32)) {
+    let rtl = gr.is_rtl();
+    let (mut cur_ink, mut cur_off, mut cur_w, mut cur_s, mut cur_e) = (0u32, 0.0f32, 0.0f32, u32::MAX, 0u32);
+    let (mut pend_w, mut pend_s, mut pend_e, mut cx) = (0.0f32, u32::MAX, 0u32, gr.offset());
+    for cl in gr.visual_clusters() {
+        let (adv, cr) = (cl.advance(), cl.text_range());
+        let (cs, ce) = (cr.start as u32, cr.end as u32);
+        if rtl && cl.is_ligature_cont() {
+            (pend_w, pend_s, pend_e) = (pend_w + adv, pend_s.min(cs), pend_e.max(ce));
+            continue;
         }
-        let base = spans.as_ptr().addr();
-        let stride = std::mem::size_of::<Span>();
-        if layout_count <= INLINE_LAYOUT_SPANS && u32::try_from(spans.len()).is_ok() {
-            let mut idx = [0u32; INLINE_LAYOUT_SPANS];
-            for (slot, s) in super::span::layout_spans(spans).enumerate() {
-                idx[slot] = ((std::ptr::from_ref(s).addr() - base) / stride) as u32;
-            }
-            Self::Inline { spans, idx, len: layout_count }
+        let (atom_x, atom_w, atom_s, atom_e) = (cx, pend_w + adv, pend_s.min(cs), pend_e.max(ce));
+        cx += atom_w;
+        (pend_w, pend_s, pend_e) = (0.0, u32::MAX, 0);
+        let ink = if !rtl && cl.is_ligature_cont() && cur_s != u32::MAX { cur_ink } else { deco_id_at(window, cs) };
+        if ink == cur_ink {
+            (cur_w, cur_s, cur_e) = (cur_w + atom_w, cur_s.min(atom_s), cur_e.max(atom_e));
         } else {
-            let mut heap = LAYOUT_SPAN_SCRATCH.try_with(std::cell::Cell::take).unwrap_or_default();
-            heap.clear();
-            heap.reserve(layout_count);
-            for s in super::span::layout_spans(spans) {
-                heap.push((std::ptr::from_ref(s).addr() - base) / stride);
-            }
-            Self::Heap { spans, idx: heap }
+            if cur_ink != 0 { emit(cur_ink, cur_off, cur_w, cur_s, cur_e); }
+            (cur_ink, cur_off, cur_w, cur_s, cur_e) = (ink, atom_x, atom_w, atom_s, atom_e);
         }
+    }
+    if pend_s != u32::MAX {
+        let ink = deco_id_at(window, pend_s);
+        if cur_s != u32::MAX && ink == cur_ink { (cur_w, cur_s, cur_e) = (cur_w + pend_w, cur_s.min(pend_s), cur_e.max(pend_e)); }
+        else { if cur_ink != 0 { emit(cur_ink, cur_off, cur_w, cur_s, cur_e); } (cur_ink, cur_off, cur_w, cur_s, cur_e) = (ink, cx, pend_w, pend_s, pend_e); }
+    }
+    if cur_ink != 0 { emit(cur_ink, cur_off, cur_w, cur_s, cur_e); }
+}
+
+const INLINE_DECO_SPANS: usize = 32;
+enum DecoEntries { Inline { buf: [(u32, u32, u32); INLINE_DECO_SPANS], len: usize }, Heap(Vec<(u32, u32, u32)>) }
+impl DecoEntries {
+    #[inline] fn as_slice(&self) -> &[(u32, u32, u32)] { match self { Self::Inline { buf, len } => &buf[..*len], Self::Heap(v) => v } }
+}
+
+/// Sorted, non-overlapping `(start, end, span_idx_plus_1)` intervals from `layout_spans(spans)`
+/// (later span wins on overlap) with a monotonic cursor and binary-search fallback for RTL/bidi.
+struct DecoIndex { entries: DecoEntries, cursor: usize }
+impl DecoIndex {
+    fn new(spans: &[Span]) -> Option<Self> {
+        if !spans.iter().any(|s| s.start < s.end && (s.bg.is_some() || s.underline.is_some())) { return None; }
+        let (mut buf, mut len, mut heap) = ([(0u32, 0u32, 0u32); INLINE_DECO_SPANS], 0usize, None::<Vec<(u32, u32, u32)>>);
+        let (mut disjoint, mut last_end, mut ord) = (true, 0u32, 0u32);
+        for (i, s) in spans.iter().enumerate() {
+            if !(s.start < s.end && s.affects_layout()) { continue; }
+            ord = ord.saturating_add(1);
+            if ord > super::mono_cells::INK_SPAN_MASK { continue; }
+            let Some(id) = u32::try_from(i).ok().and_then(|v| v.checked_add(1)) else { continue };
+            if s.start < last_end { disjoint = false; }
+            last_end = last_end.max(s.end);
+            let entry = (s.start, s.end, id);
+            if let Some(v) = &mut heap { v.push(entry); }
+            else if len < INLINE_DECO_SPANS { buf[len] = entry; len += 1; }
+            else { let mut v = Vec::with_capacity(INLINE_DECO_SPANS * 2); v.extend_from_slice(&buf); v.push(entry); heap = Some(v); }
+        }
+        let entries = if disjoint {
+            match heap { Some(v) => DecoEntries::Heap(v), None => DecoEntries::Inline { buf, len } }
+        } else {
+            let mut flat = Vec::new();
+            super::span_map::flatten_into(heap.as_deref().unwrap_or(&buf[..len]), &mut flat);
+            flat.retain(|&(_, _, id)| { let s = &spans[id as usize - 1]; s.bg.is_some() || s.underline.is_some() });
+            DecoEntries::Heap(flat)
+        };
+        (!entries.as_slice().is_empty()).then_some(Self { entries, cursor: 0 })
     }
 
     #[inline]
-    fn get(&self, ordinal: usize) -> Option<&'a Span> {
-        match self {
-            Self::Identity(spans) => spans.get(ordinal),
-            Self::Inline { spans, idx, len } => (ordinal < *len).then(|| &spans[idx[ordinal] as usize]),
-            Self::Heap { spans, idx } => idx.get(ordinal).map(|&i| &spans[i]),
-        }
+    fn overlap(&mut self, start: u32, end: u32) -> &[(u32, u32, u32)] {
+        let entries = self.entries.as_slice();
+        let mut i = self.cursor;
+        if i > 0 && entries[i - 1].1 > start { i = entries.partition_point(|e| e.1 <= start); }
+        else { while i < entries.len() && entries[i].1 <= start { i += 1; } }
+        self.cursor = i;
+        let mut j = i;
+        while j < entries.len() && entries[j].0 < end { j += 1; }
+        &entries[i..j]
     }
 }
 
-impl Drop for LayoutSpans<'_> {
-    fn drop(&mut self) {
-        if let Self::Heap { idx, .. } = self {
-            let mut buf = std::mem::take(idx);
-            buf.clear();
-            if buf.capacity() <= MAX_LAYOUT_SPAN_SCRATCH {
-                if LAYOUT_SPAN_SCRATCH
-                    .try_with(|c| {
-                        let prev = c.take();
-                        c.set(if prev.capacity() > buf.capacity() { prev } else { buf });
-                    })
-                    .is_err()
-                {}
-            }
-        }
-    }
+#[inline]
+fn deco_id_at(window: &[(u32, u32, u32)], at: u32) -> u32 {
+    let k = if window.len() <= 4 { window.iter().position(|e| e.1 > at).unwrap_or(window.len()) }
+    else { window.partition_point(|e| e.1 <= at) };
+    window.get(k).filter(|e| e.0 <= at).map_or(0, |e| e.2)
 }
 
 #[derive(Clone, Copy)]
@@ -842,37 +842,197 @@ pub(super) fn take_span_box_run_visits() -> usize { VISITS.with(|v| v[5].replace
 mod tests;
 
 #[cfg(test)]
-mod layout_spans_tests {
+mod deco_index_tests {
     use super::*;
 
     #[test]
-    fn layout_spans_index_matches_filter_across_all_tiers() {
-        let cases: Vec<Vec<Span>> = vec![
-            vec![],
-            (0..5).map(|i| Span::new(i, i + 1).bold()).collect(),
-            (0..40)
-                .map(|i| {
-                    if i % 3 == 0 { Span::new(i, i) }
-                    else if i % 2 == 0 { Span::new(i, i + 1).color(Color::WHITE) }
-                    else { Span::new(i, i + 1).underline(Color::BLACK) }
-                })
-                .collect(),
-            (0..220)
-                .map(|i| {
-                    if i % 2 == 0 { Span::new(i, i + 1).color(Color::WHITE) }
-                    else { Span::new(i, i + 1).bold() }
-                })
-                .collect(),
+    fn deco_index_matches_reference_across_tiers_and_rtl_order() {
+        let c1 = Color { r: 0.1, g: 0.2, b: 0.3, a: 1.0 };
+        let c2 = Color { r: 0.8, g: 0.2, b: 0.1, a: 1.0 };
+        let cases: Vec<(Vec<Span>, u32)> = vec![
+            (vec![], 4),
+            ((0..5).map(|i| Span::new(i, i + 1).bold()).collect(), 6),
+            ((0..16).map(|i| Span::new(i * 2, i * 2 + 1).underline(c1)).collect(), 34),
+            ((0..80).map(|i| Span::new(i * 2, i * 2 + 1).bg(c1, 2.0)).collect(), 162),
+            (
+                vec![
+                    Span::new(0, 12).underline(c1),
+                    Span::new(2, 6).bold(),
+                    Span::new(4, 10).color(c2),
+                    Span::new(8, 12).bg(c2, 1.5),
+                    Span::new(1, 3).underline(c2),
+                ],
+                14,
+            ),
         ];
-        for _ in 0..2 {
-            for spans in &cases {
-                let expected: Vec<&Span> = super::super::span::layout_spans(spans).collect();
-                let indexed = LayoutSpans::new(spans, expected.len());
-                for (i, &exp) in expected.iter().enumerate() {
-                    assert_eq!(indexed.get(i), Some(exp));
+        for (spans, limit) in cases {
+            let mut idx = DecoIndex::new(&spans);
+            let expected = |b: u32| -> u32 {
+                spans
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, s)| s.start <= b && b < s.end && s.affects_layout())
+                    .filter(|(_, s)| s.bg.is_some() || s.underline.is_some())
+                    .map_or(0, |(i, _)| i as u32 + 1)
+            };
+            let forward: Vec<u32> = (0..limit).collect();
+            let reverse: Vec<u32> = (0..limit).rev().collect();
+            for order in [forward, reverse] {
+                for b in order {
+                    let got = idx
+                        .as_mut()
+                        .map_or(0, |d| deco_id_at(d.overlap(b, b + 1), b))
+                        .checked_sub(1)
+                        .filter(|&i| {
+                            let s = &spans[i as usize];
+                            s.bg.is_some() || s.underline.is_some()
+                        })
+                        .map_or(0, |i| i + 1);
+                    assert_eq!(got, expected(b), "byte {b} mismatch for {spans:?}");
                 }
-                assert_eq!(indexed.get(expected.len()), None);
             }
         }
+    }
+
+    #[test]
+    fn paint_only_spans_skip_span_id_and_preserve_mixed_and_rtl_decos() {
+        let mut ts = TextSystem::default();
+        let style = TextStyle::new(14.0, 400.0);
+        let bg = Color { r: 0.2, g: 0.3, b: 0.5, a: 1.0 };
+        let ul = Color { r: 0.9, g: 0.2, b: 0.3, a: 1.0 };
+
+        // Paint-only underline and bg+bg_pad do not emit Prop::SpanId or retain cluster_style_indices.
+        let spans = [Span::new(0, 5).bg(bg, 3.0), Span::new(6, 11).underline(ul)];
+        let layout = ts.layout_rich("hello world", &spans, style, 1.0, None);
+        assert!(layout.shaped.cluster_style_indices().is_empty());
+        for line in layout.lines() {
+            for gr in line.glyph_runs() {
+                assert_eq!(gr.span_id(), 0, "paint-only span must not emit Prop::SpanId");
+            }
+        }
+        let mut decos = Vec::new();
+        ts.decorations(&layout, &spans, 1.0, [0.0, 0.0], &mut decos);
+        let bg_d = decos.iter().find(|d| d.color == bg).expect("bg rect");
+        let ul_d = decos.iter().find(|d| d.color == ul).expect("underline rect");
+        assert!(bg_d.rect[0] <= -2.0 && bg_d.rect[2] > 0.0, "bg_pad expands left/right: {bg_d:?}");
+        assert!(ul_d.rect[0] > 0.0 && ul_d.rect[2] > 0.0);
+
+        // Bold + underline emits underline; later bold occludes earlier underline.
+        let bold_ul = [Span::new(0, 10).bold(), Span::new(2, 6).underline(ul)];
+        let bu_layout = ts.layout_rich("0123456789", &bold_ul, style, 1.0, None);
+        decos.clear();
+        ts.decorations(&bu_layout, &bold_ul, 1.0, [0.0, 0.0], &mut decos);
+        assert_eq!(decos.iter().filter(|d| d.color == ul).count(), 1);
+
+        let ul_bold = [Span::new(0, 10).underline(ul), Span::new(2, 6).bold()];
+        let ub_layout = ts.layout_rich("0123456789", &ul_bold, style, 1.0, None);
+        decos.clear();
+        ts.decorations(&ub_layout, &ul_bold, 1.0, [0.0, 0.0], &mut decos);
+        assert_eq!(decos.iter().filter(|d| d.color == ul).count(), 2);
+
+        // Multi-span RTL Hebrew run: first logical word sits visually right of second word.
+        let heb = "שלוםעולם";
+        let mid = "שלום".len();
+        let rtl_spans = [Span::new(0, mid).bg(bg, 2.0), Span::new(mid, heb.len()).underline(ul)];
+        let rtl_layout = ts.layout_rich_with(
+            heb,
+            &rtl_spans,
+            style,
+            1.0,
+            None,
+            RichLayoutOptions::new().direction(Direction::Rtl),
+        );
+        assert!(rtl_layout.shaped.cluster_style_indices().is_empty());
+        for line in rtl_layout.lines() {
+            for gr in line.glyph_runs() {
+                assert_eq!(gr.span_id(), 0);
+            }
+        }
+        decos.clear();
+        ts.decorations(&rtl_layout, &rtl_spans, 1.0, [0.0, 0.0], &mut decos);
+        let r_bg = decos.iter().find(|d| d.color == bg).expect("rtl bg");
+        let r_ul = decos.iter().find(|d| d.color == ul).expect("rtl ul");
+        assert!(r_bg.rect[0] > r_ul.rect[0], "RTL first word bg should sit right of ul: {decos:?}");
+    }
+
+    #[test]
+    fn orphaned_trailing_rtl_ligature_cont_resolves_own_span() {
+        use crate::engine::breaker::{GlyphSliceRecord, LineRecord, VisualItem};
+        use crate::engine::{BidiLevel, BreakReason, FontMetrics, ShapedCluster, ShapedParagraph, ShapedRun, Whitespace};
+
+        let rtl = BidiLevel::new(1);
+        let shaped = ShapedParagraph {
+            text_len: 6,
+            base_level: rtl,
+            quantize: true,
+            has_notdef: false,
+            runs: vec![ShapedRun {
+                byte_start: 0, byte_end: 6, cluster_start: 0, cluster_end: 3,
+                glyph_start: 0, glyph_end: 0, face_id: 0, span_id: 0, font_size: 14.0,
+                advance: 24.0, mono_shift_px: 0.0, metrics_index: 0, coords_start: 0,
+                coords_len: 0, bidi_level: rtl, synth_bold: false, flags: 0,
+            }],
+            clusters: vec![
+                ShapedCluster::new(0, 2, 8.0, 0, 0, false, Whitespace::None, false, false, false, true),
+                ShapedCluster::new(2, 2, 6.0, 0, 0, false, Whitespace::None, false, false, true, false),
+                ShapedCluster::new(4, 2, 10.0, 0, 0, false, Whitespace::None, false, false, false, true),
+            ],
+            glyphs: Vec::new(),
+            faces: Vec::new(),
+            font_metrics: vec![FontMetrics::fallback(14.0)],
+            normalized_coords: Vec::new(),
+            span_metrics: Vec::new(),
+            span_flags: Vec::new(),
+            style_span_ids: Vec::new(),
+            run_style_indices: vec![0],
+            para_base_levels: Vec::new(),
+            isolate_events: Vec::new(),
+            inline_boxes: Vec::new(),
+            logical_items: Vec::new(),
+            rare: None,
+        };
+        let mut layout = BrokenParagraph::default();
+        layout.shaped = std::sync::Arc::new(shaped);
+        // Visual left slice holds `[ب (4..6), ا (2..4, cont)]`; visual right slice holds `[ل (0..2, head)]`.
+        layout.glyph_slices = vec![
+            GlyphSliceRecord { run_index: 0, cluster_start: 1, cluster_end: 3 },
+            GlyphSliceRecord { run_index: 0, cluster_start: 0, cluster_end: 1 },
+        ];
+        layout.items = vec![
+            VisualItem::text_run(0.0, 16.0, 0, 0, rtl),
+            VisualItem::text_run(16.0, 8.0, 1, 0, rtl),
+        ];
+        layout.lines = vec![LineRecord::new(0, 2, BreakReason::None, 0.0, 12.0, 16.0, 24.0)];
+        layout.line_byte_ranges = vec![(0, 6)];
+        layout.width = 24.0;
+        layout.full_width = 24.0;
+        layout.height = 16.0;
+
+        let ts = TextSystem::default();
+        let c1 = Color { r: 0.9, g: 0.2, b: 0.2, a: 1.0 };
+        let c2 = Color { r: 0.2, g: 0.6, b: 0.9, a: 1.0 };
+        let mut out = Vec::new();
+
+        // Underline on `0..4` must include orphaned cont `2..4` (x=10..16), not drop it.
+        ts.decorations(&layout, &[Span::new(0, 4).underline(c1)], 1.0, [0.0, 0.0], &mut out);
+        let rects: Vec<_> = out.iter().map(|d| (d.rect, d.color)).collect();
+        assert_eq!(rects, vec![([10.0, 14.0, 6.0, 1.0], c1), ([16.0, 14.0, 8.0, 1.0], c1)]);
+
+        // Underline on `4..6` must stay on `4..6` (x=0..10) and not bleed onto orphaned cont `2..4`.
+        out.clear();
+        ts.decorations(&layout, &[Span::new(4, 6).underline(c1)], 1.0, [0.0, 0.0], &mut out);
+        let rects: Vec<_> = out.iter().map(|d| (d.rect, d.color)).collect();
+        assert_eq!(rects, vec![([0.0, 14.0, 10.0, 1.0], c1)]);
+
+        // Distinct spans on `0..4` and `4..6` keep separate colors and boundaries.
+        out.clear();
+        ts.decorations(&layout, &[Span::new(0, 4).underline(c1), Span::new(4, 6).underline(c2)], 1.0, [0.0, 0.0], &mut out);
+        let rects: Vec<_> = out.iter().map(|d| (d.rect, d.color)).collect();
+        assert_eq!(rects, vec![
+            ([0.0, 14.0, 10.0, 1.0], c2),
+            ([10.0, 14.0, 6.0, 1.0], c1),
+            ([16.0, 14.0, 8.0, 1.0], c1),
+        ]);
     }
 }

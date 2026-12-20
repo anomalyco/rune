@@ -94,16 +94,19 @@ impl Span {
         self
     }
 
+    /// Whether this span alters font selection, glyph shaping, or line metrics, excluding
+    /// paint-only `color`, `bg`, `bg_pad`, and `underline`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn affects_shaping(&self) -> bool {
+        self.weight.is_some() || self.mono || self.size.is_some() || self.italic
+    }
+
     /// Whether this span changes shaping, line metrics or painted decorations (`decorations.rs`),
     /// rather than glyph ink alone.
     #[doc(hidden)]
     pub fn affects_layout(&self) -> bool {
-        self.weight.is_some()
-            || self.mono
-            || self.size.is_some()
-            || self.italic
-            || self.bg.is_some()
-            || self.underline.is_some()
+        self.affects_shaping() || self.bg.is_some() || self.underline.is_some()
     }
 
     /// What [`Self::affects_layout`] depends on, hashed into a layout's key.
@@ -711,5 +714,16 @@ mod tests {
         for v in &variants {
             assert!(seen.insert(hash_span(v)), "collision for span {v:?}");
         }
+        assert!(!base.affects_shaping());
+        assert!(!base.clone().color(Color::WHITE).affects_shaping());
+        assert!(!base.clone().bg(Color::WHITE, 2.5).affects_shaping());
+        assert!(!Span { bg_pad: 4.0, ..base.clone() }.affects_shaping());
+        assert!(!base.clone().underline(Color::WHITE).affects_shaping());
+        assert!(base.clone().bg(Color::WHITE, 2.5).affects_layout());
+        assert!(base.clone().underline(Color::WHITE).affects_layout());
+        assert!(base.clone().weight(600.0).affects_shaping());
+        assert!(base.clone().mono().affects_shaping());
+        assert!(base.clone().size(16.0).affects_shaping());
+        assert!(base.italic().affects_shaping());
     }
 }

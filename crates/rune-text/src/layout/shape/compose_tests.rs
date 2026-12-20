@@ -519,9 +519,9 @@ fn compose_with_scratch_dedups_consecutive_cuts_and_coalesces_shared_families() 
     }
     let got = arena.compose_with_scratch(&mut scratch, text, &default_span);
     assert_spans_eq(&got, &arena.compose(text, &default_span));
-    assert_eq!(scratch.cuts, [0, 2, 6, 10, 12, 16]);
+    assert!(scratch.cuts.is_empty(), "disjoint groups skip cuts");
 
-    // Empty span between identical `(s, e)` ranges still deduplicates cleanly.
+    // Empty span between identical `(s, e)` ranges still bypasses cuts cleanly.
     drop(got);
     arena.clear();
     arena.push(2..6, Prop::SpanId(1));
@@ -529,7 +529,7 @@ fn compose_with_scratch_dedups_consecutive_cuts_and_coalesces_shared_families() 
     arena.push(2..6, Prop::FontSize(11.0));
     let got = arena.compose_with_scratch(&mut scratch, text, &default_span);
     assert_spans_eq(&got, &arena.compose(text, &default_span));
-    assert_eq!(scratch.cuts, [0, 2, 6, 16]);
+    assert!(scratch.cuts.is_empty(), "identical group skips cuts");
 
     // Adjacent spans sharing identical resolved fields coalesce and preserve the shared slice ptr.
     drop(got);
@@ -554,4 +554,92 @@ fn compose_with_scratch_dedups_consecutive_cuts_and_coalesces_shared_families() 
     arena.push(4..12, Prop::LetterSpacing(0.5));
     let got = arena.compose_with_scratch(&mut scratch, text, &default_span);
     assert_spans_eq(&got, &arena.compose(text, &default_span));
+    assert_eq!(scratch.cuts, [0, 2, 4, 8, 10, 12, 14, 16]);
+}
+
+#[test]
+fn compose_disjoint_unsorted_and_stack_tiers_match_full_sweep() {
+    fn compose_via_sweep<'a>(
+        arena: &'a SpanArena,
+        text: &str,
+        default_span: &SpanInput<'a>,
+    ) -> Vec<SpanInput<'a>> {
+        let len = text.len();
+        let mut events: Vec<(usize, usize, usize)> = arena
+            .props
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (r, _))| {
+                let s = snap_boundary(text, r.start.min(len));
+                let e = snap_boundary(text, r.end.min(len));
+                (s < e).then_some((s, e, i))
+            })
+            .collect();
+        if events.is_empty() {
+            return Vec::new();
+        }
+        events.sort_unstable_by_key(|&(s, _, i)| (s, i));
+        let mut cuts = vec![0, len];
+        for &(s, e, _) in &events {
+            cuts.push(s);
+            cuts.push(e);
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut active = Vec::new();
+        let mut sink = SpanSink::Vec(Vec::new());
+        arena.emit_composed(&events, &cuts, &mut active, false, default_span, &mut sink);
+        let SpanSink::Vec(v) = sink else { unreachable!() };
+        v
+    }
+
+    let default_span = SpanInput::plain(FamilyStack::new(), 14.0);
+    let mut scratch = ComposeScratch::default();
+
+    // Unsorted identical-or-disjoint groups (e.g. `rest` pushed before `Code`) + tie-breaking.
+    let text = "0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut arena = SpanArena::default();
+    arena.push(10..14, Prop::Weight(FontWeight::new(600.0)));
+    arena.push(20..24, Prop::FontStyle(FontStyle::Italic));
+    arena.push(10..14, Prop::Weight(FontWeight::new(700.0)));
+    arena.push(2..6, Prop::FontSize(12.0));
+    arena.push(2..6, Prop::SpanId(3));
+    arena.push(14..18, Prop::FontSize(12.0));
+    let got = arena.compose_with_scratch(&mut scratch, text, &default_span);
+    assert!(scratch.cuts.is_empty());
+    assert_spans_eq(&got, &compose_via_sweep(&arena, text, &default_span));
+
+    // Non-ASCII multi-byte UTF-8 with unsorted disjoint ranges and mid-char snapping.
+    drop(got);
+    arena.clear();
+    let utf8 = "αβγδ café Ωψχ";
+    arena.push(11..utf8.len(), Prop::Weight(FontWeight::new(600.0)));
+    arena.push(1..5, Prop::FontStyle(FontStyle::Italic));
+    arena.push(1..5, Prop::SpanId(2));
+    let got = arena.compose_with_scratch(&mut scratch, utf8, &default_span);
+    assert!(scratch.cuts.is_empty());
+    assert_spans_eq(&got, &compose_via_sweep(&arena, utf8, &default_span));
+
+    // Exercise all stack tiers: 0, 1, 4, 5, 12, 13, 17 for both disjoint and overlapping inputs.
+    drop(got);
+    let long = "a".repeat(128);
+    for count in [0usize, 1, 4, 5, 12, 13, 17] {
+        arena.clear();
+        for k in (0..count).rev() {
+            let a = k * 3;
+            arena.push(a..a + 2, Prop::SpanId(k as u32 + 1));
+            arena.push(a..a + 2, Prop::FontSize(10.0 + k as f32));
+        }
+        let got = arena.compose_with_scratch(&mut scratch, &long, &default_span);
+        assert!(scratch.cuts.is_empty());
+        assert_spans_eq(&got, &compose_via_sweep(&arena, &long, &default_span));
+        drop(got);
+
+        if count >= 2 {
+            arena.push(1..(count * 3 - 1), Prop::LetterSpacing(0.25));
+            let got = arena.compose_with_scratch(&mut scratch, &long, &default_span);
+            assert!(!scratch.cuts.is_empty());
+            assert_spans_eq(&got, &compose_via_sweep(&arena, &long, &default_span));
+        }
+    }
 }
