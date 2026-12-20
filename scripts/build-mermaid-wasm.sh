@@ -28,14 +28,45 @@ if [[ -z ${RUSTUP_TOOLCHAIN:-} ]] && toolchain=$(rustup show active-toolchain 2>
 fi
 
 cargo_home=${CARGO_HOME:-"$HOME/.cargo"}
-rustflags="${RUSTFLAGS:-} --remap-path-prefix=$repo_root=/rune --remap-path-prefix=$HOME=/home --remap-path-prefix=$cargo_home=/cargo -C link-arg=--max-memory=67108864"
+extra_rustflags=(
+    "--remap-path-prefix=$repo_root=/rune"
+    "--remap-path-prefix=$HOME=/home"
+    "--remap-path-prefix=$cargo_home=/cargo"
+    "-C"
+    "link-arg=--max-memory=67108864"
+)
+
+sep=$'\x1f'
+encoded_rustflags=""
+append_encoded_rustflags() {
+    local item
+    for item in "$@"; do
+        if [[ -n $encoded_rustflags ]]; then
+            encoded_rustflags+="${sep}${item}"
+        else
+            encoded_rustflags="$item"
+        fi
+    done
+}
+
+if [[ ${CARGO_ENCODED_RUSTFLAGS+x} ]]; then
+    encoded_rustflags="$CARGO_ENCODED_RUSTFLAGS"
+elif [[ -n ${RUSTFLAGS:-} ]]; then
+    existing_rustflags=()
+    IFS=$' \t\n' read -r -d '' -a existing_rustflags < <(printf '%s' "${RUSTFLAGS//$'\r'/ }") || true
+    if ((${#existing_rustflags[@]})); then
+        append_encoded_rustflags "${existing_rustflags[@]}"
+    fi
+fi
+append_encoded_rustflags "${extra_rustflags[@]}"
+unset RUSTFLAGS
 
 CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
 CARGO_PROFILE_RELEASE_LTO=true \
 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
 CARGO_PROFILE_RELEASE_DEBUG=0 \
 CARGO_PROFILE_RELEASE_STRIP=true \
-RUSTFLAGS="$rustflags" \
+CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" \
 "$cargo" build --locked --release --target wasm32-unknown-unknown \
     --manifest-path "$guest_dir/Cargo.toml" \
     --target-dir "$target_dir"

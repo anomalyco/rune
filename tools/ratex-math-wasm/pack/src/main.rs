@@ -147,19 +147,27 @@ fn hash_guest_sources(guest_dir: &Path) -> String {
     hex(&sha256(&buf))
 }
 
-fn build_wasm_deflate(repo_root: &Path, guest_dir: &Path) -> Vec<u8> {
+fn encode_wasm_rustflags(repo_root: &Path, cargo_home: &str) -> String {
     let remap_repo = format!("--remap-path-prefix={}=/rune", repo_root.display());
-    let cargo_home = std::env::var("CARGO_HOME").unwrap_or_else(|_| {
-        let home = std::env::var("USERPROFILE")
-            .or_else(|_| std::env::var("HOME"))
-            .unwrap_or_default();
-        format!("{home}/.cargo")
-    });
     let remap_cargo = format!("--remap-path-prefix={cargo_home}=/cargo");
     // Hard-cap linear memory at 16 MiB (256 pages) inside the wasm binary itself as well as
     // host-side `StoreLimits`, so browser Web Workers also enforce the 16 MiB memory cap.
-    let rustflags = format!("{remap_repo} {remap_cargo} -C link-arg=--max-memory=16777216");
-    let target_dir = guest_dir.join("target-repro");
+    [
+        remap_repo.as_str(),
+        remap_cargo.as_str(),
+        "-C",
+        "link-arg=--max-memory=16777216",
+    ]
+    .join("\x1f")
+}
+
+fn build_cargo_command(
+    repo_root: &Path,
+    guest_dir: &Path,
+    cargo_home: &str,
+    target_dir: &Path,
+) -> Command {
+    let encoded_rustflags = encode_wasm_rustflags(repo_root, cargo_home);
     let mut cmd = Command::new("cargo");
     cmd.arg("build")
         .arg("--release")
@@ -168,11 +176,24 @@ fn build_wasm_deflate(repo_root: &Path, guest_dir: &Path) -> Vec<u8> {
         .arg("--manifest-path")
         .arg(guest_dir.join("Cargo.toml"))
         .arg("--target-dir")
-        .arg(&target_dir)
-        .env("RUSTFLAGS", rustflags);
+        .arg(target_dir)
+        .env_remove("RUSTFLAGS")
+        .env("CARGO_ENCODED_RUSTFLAGS", encoded_rustflags);
     if guest_dir.join("Cargo.lock").exists() {
         cmd.arg("--locked");
     }
+    cmd
+}
+
+fn build_wasm_deflate(repo_root: &Path, guest_dir: &Path) -> Vec<u8> {
+    let cargo_home = std::env::var("CARGO_HOME").unwrap_or_else(|_| {
+        let home = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .unwrap_or_default();
+        format!("{home}/.cargo")
+    });
+    let target_dir = guest_dir.join("target-repro");
+    let mut cmd = build_cargo_command(repo_root, guest_dir, &cargo_home, &target_dir);
     let status = cmd.status().expect("spawn cargo build for ratex-math-wasm");
     assert!(status.success(), "cargo build for ratex-math-wasm failed");
     // `target_dir` is done with: extend it in place rather than `join` a copy per component.
@@ -284,3 +305,6 @@ fn main() {
         "Wrote assets and wasm_hash.rs (guest={guest_src_sha}, wasm={wasm_sha}, fonts={fonts_sha})"
     );
 }
+
+#[cfg(test)]
+mod tests;

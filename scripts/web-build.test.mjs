@@ -1956,7 +1956,7 @@ JSON
 fi
 if [[ "\${1:-}" == "build" ]]; then
     {
-        env | grep -E '^(CARGO_PROFILE_RELEASE_|RUSTFLAGS=)' | sort || true
+        env | grep -E '^(CARGO_PROFILE_RELEASE_|CARGO_ENCODED_RUSTFLAGS=|RUSTFLAGS=)' | sort || true
     } > "${toPosix(cargoEnvLog)}"
     artifact_dir="${toPosix(join(ws.dir, 'target'))}/wasm32-unknown-unknown/release"
     mkdir -p "$artifact_dir"
@@ -1966,7 +1966,7 @@ if [[ "\${1:-}" == "build" ]]; then
 fi
 if [[ "\${1:-}" == "run" ]]; then
     printf '%s\\n' "$*" >> "${toPosix(splitLog)}"
-    printf 'RUSTFLAGS=%s\\n' "\${RUSTFLAGS:-}" >> "${toPosix(splitEnvLog)}"
+    printf 'RUSTFLAGS=%s\\nCARGO_ENCODED_RUSTFLAGS=%s\\n' "\${RUSTFLAGS:-}" "\${CARGO_ENCODED_RUSTFLAGS:-}" >> "${toPosix(splitEnvLog)}"
     # Strip up to '-- split'
     while (($#)) && [[ "$1" != "split" ]]; do shift; done
     shift # drop 'split'
@@ -2127,7 +2127,7 @@ fi
 
         const cleanEnv = { ...ws.env };
         for (const k of Object.keys(cleanEnv)) {
-            if (k.startsWith('CARGO_PROFILE_RELEASE_') || k === 'RUSTFLAGS') delete cleanEnv[k];
+            if (k.startsWith('CARGO_PROFILE_RELEASE_') || k === 'RUSTFLAGS' || k === 'CARGO_ENCODED_RUSTFLAGS') delete cleanEnv[k];
         }
 
         const jsonOut = execFileSync(
@@ -2136,23 +2136,28 @@ fi
             { cwd: ws.dir, env: cleanEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
         );
 
-        // 1. Cargo received --size preset + --cfg rune_wasm_split + -C link-arg=--emit-relocs
+        // 1. Cargo received --size preset + --cfg rune_wasm_split + -C link-arg=--emit-relocs via CARGO_ENCODED_RUSTFLAGS
         const cargoEnv = readFileSync(cargoEnvLog, 'utf8');
         assert.match(cargoEnv, /CARGO_PROFILE_RELEASE_OPT_LEVEL=z/);
         assert.match(cargoEnv, /CARGO_PROFILE_RELEASE_LTO=fat/);
         assert.match(cargoEnv, /CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1/);
         assert.match(cargoEnv, /CARGO_PROFILE_RELEASE_PANIC=abort/);
-        assert.match(cargoEnv, /RUSTFLAGS=.*--cfg rune_wasm_split/);
-        assert.match(cargoEnv, /RUSTFLAGS=.*-C link-arg=--emit-relocs/);
-        assert.match(cargoEnv, /RUSTFLAGS=.*-C link-arg=--no-merge-data-segments/);
+        assert.doesNotMatch(cargoEnv, /^RUSTFLAGS=/m);
+        const encodedLine = cargoEnv.split(/\r?\n/).find((l) => l.startsWith('CARGO_ENCODED_RUSTFLAGS='));
+        assert.ok(encodedLine, `expected CARGO_ENCODED_RUSTFLAGS in cargo env: ${cargoEnv}`);
+        const encodedFlags = encodedLine.slice('CARGO_ENCODED_RUSTFLAGS='.length).split('\x1f');
+        const hasFlagPair = (a, b) => encodedFlags.some((flag, i) => flag === a && encodedFlags[i + 1] === b);
+        assert.ok(hasFlagPair('--cfg', 'rune_wasm_split'), `missing --cfg rune_wasm_split: ${JSON.stringify(encodedFlags)}`);
+        assert.ok(hasFlagPair('-C', 'link-arg=--emit-relocs'), `missing -C link-arg=--emit-relocs: ${JSON.stringify(encodedFlags)}`);
+        assert.ok(hasFlagPair('-C', 'link-arg=--no-merge-data-segments'), `missing -C link-arg=--no-merge-data-segments: ${JSON.stringify(encodedFlags)}`);
 
-        // 2. rune split invoked twice (pre-opt then --finalize-manifest) and did NOT inherit wasm-only RUSTFLAGS
+        // 2. rune split invoked twice (pre-opt then --finalize-manifest) and did NOT inherit wasm-only flags
         const splitCalls = readFileSync(splitLog, 'utf8').trim().split(/\r?\n/);
         assert.equal(splitCalls.length, 2);
         assert.match(splitCalls[0], /run -p rune-cli -- split .* --out-dir .* --pre-opt/);
         assert.match(splitCalls[1], /run -p rune-cli -- split --finalize-manifest /);
         const splitEnv = readFileSync(splitEnvLog, 'utf8');
-        assert.ok(!splitEnv.includes('--cfg rune_wasm_split'), `host rune-cli must not inherit --cfg rune_wasm_split: ${splitEnv}`);
+        assert.ok(!splitEnv.includes('rune_wasm_split'), `host rune-cli must not inherit --cfg rune_wasm_split: ${splitEnv}`);
         assert.ok(!splitEnv.includes('--emit-relocs'), `host rune-cli must not inherit --emit-relocs: ${splitEnv}`);
         assert.ok(!splitEnv.includes('--no-merge-data-segments'), `host rune-cli must not inherit --no-merge-data-segments: ${splitEnv}`);
 
@@ -3731,29 +3736,32 @@ exit 1
         const patchedCargo = origCargo
             .replace(
                 'if [[ "${1:-}" == "metadata" ]]; then',
-                `if [[ "\${1:-}" == "metadata" ]]; then\n    printf '%s\\n' "\${RUSTFLAGS:-}" > "${toPosix(metaEnvLog)}"`,
+                `if [[ "\${1:-}" == "metadata" ]]; then\n    printf 'RUSTFLAGS=%s\\nCARGO_ENCODED_RUSTFLAGS=%s\\n' "\${RUSTFLAGS:-}" "\${CARGO_ENCODED_RUSTFLAGS:-}" > "${toPosix(metaEnvLog)}"`,
             )
             .replace(
                 'if [[ "${1:-}" == "build" ]]; then',
-                `if [[ "\${1:-}" == "build" ]]; then\n    printf '%s\\n' "\${RUSTFLAGS:-}" > "${toPosix(buildEnvLog)}"`,
+                `if [[ "\${1:-}" == "build" ]]; then\n    printf '%s' "\${CARGO_ENCODED_RUSTFLAGS:-}" > "${toPosix(buildEnvLog)}"`,
             );
         assert.notEqual(patchedCargo, origCargo, 'expected stub cargo to contain metadata/build hooks');
         writeFileSync(cargoPath, patchedCargo);
         chmodSync(cargoPath, 0o755);
 
+        const buildStdEnv = { ...envWithRustc, RUSTFLAGS: '' };
+        delete buildStdEnv.CARGO_ENCODED_RUSTFLAGS;
         execFileSync('bash', [SCRIPT, 'demo', '--build-std', '--no-html', '--out', ws.out], {
             cwd: ws.dir,
-            env: { ...envWithRustc, RUSTFLAGS: '' },
+            env: buildStdEnv,
             stdio: 'pipe',
         });
         const cargoArgs = readFileSync(join(ws.dir, 'cargo-args'), 'utf8').split(/\r?\n/);
         assert.ok(cargoArgs.includes('-Z'), cargoArgs.join(' '));
         assert.ok(cargoArgs.includes('build-std=std,panic_abort'), cargoArgs.join(' '));
         assert.ok(cargoArgs.includes('build-std-features=optimize_for_size'), cargoArgs.join(' '));
-        const buildRf = readFileSync(buildEnvLog, 'utf8');
-        assert.match(buildRf, /-Z unstable-options/);
-        assert.match(buildRf, /-C panic=immediate-abort/);
-        assert.match(buildRf, /-Z location-detail=none/);
+        const buildFlags = readFileSync(buildEnvLog, 'utf8').split('\x1f');
+        const hasBuildFlagPair = (a, b) => buildFlags.some((flag, i) => flag === a && buildFlags[i + 1] === b);
+        assert.ok(hasBuildFlagPair('-Z', 'unstable-options'), JSON.stringify(buildFlags));
+        assert.ok(hasBuildFlagPair('-C', 'panic=immediate-abort'), JSON.stringify(buildFlags));
+        assert.ok(hasBuildFlagPair('-Z', 'location-detail=none'), JSON.stringify(buildFlags));
         const metaRf = readFileSync(metaEnvLog, 'utf8');
         assert.ok(!metaRf.includes('immediate-abort'), `cargo metadata must not inherit immediate-abort: ${metaRf}`);
         assert.ok(!metaRf.includes('location-detail=none'), `cargo metadata must not inherit location-detail: ${metaRf}`);
@@ -3905,7 +3913,7 @@ esac
 
         const cleanEnv = { ...ws.env };
         for (const k of Object.keys(cleanEnv)) {
-            if (k.startsWith('CARGO_PROFILE_RELEASE_') || k === 'RUSTFLAGS') delete cleanEnv[k];
+            if (k.startsWith('CARGO_PROFILE_RELEASE_') || k === 'RUSTFLAGS' || k === 'CARGO_ENCODED_RUSTFLAGS') delete cleanEnv[k];
         }
 
         const runBuild = (args, env = cleanEnv, bashBin = 'bash') => {
@@ -4870,5 +4878,264 @@ BGDTS
         assert.ok(singleDts.includes('export function releaseInstance(): void;'));
     } finally {
         rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('web-build encodes paths with spaces and respects CARGO_ENCODED_RUSTFLAGS precedence across main, split, build-std, and guest builds (#10889)', () => {
+    const SEP = '\x1f';
+    const tmpBase = mkdtempSync(join(tmpdir(), 'rune-web-build-spaces-'));
+    try {
+        const runeRoot = join(tmpBase, 'Rune Projects', 'rune checkout');
+        const homeDir = join(tmpBase, 'Home Dir', 'dev user');
+        const cargoHome = join(tmpBase, 'Cargo Home', 'cache dir');
+        const targetDir = join(runeRoot, 'target dir');
+        const binDir = join(tmpBase, 'stub bin');
+        mkdirSync(runeRoot, { recursive: true });
+        mkdirSync(homeDir, { recursive: true });
+        mkdirSync(cargoHome, { recursive: true });
+        mkdirSync(binDir, { recursive: true });
+
+        writeFileSync(join(runeRoot, 'Cargo.lock'), '[[package]]\nname = "wasm-bindgen"\nversion = "0.2.129"\n');
+        writeFileSync(join(runeRoot, 'Cargo.toml'), '[package]\nname = "demo"\nversion = "0.1.0"\n');
+
+        const depEntries = [];
+        for (const [crateName, guestName] of [
+            ['rune-mermaid', 'mermaid-wasm'],
+            ['rune-spell', 'spell-wasm'],
+        ]) {
+            const srcFile = join(runeRoot, 'crates', crateName, 'src', 'wasm_host.rs');
+            mkdirSync(join(runeRoot, 'crates', crateName, 'src'), { recursive: true });
+            writeFileSync(srcFile, '');
+            mkdirSync(join(runeRoot, 'tools', guestName), { recursive: true });
+            writeFileSync(join(runeRoot, 'tools', guestName, 'Cargo.toml'), '[package]\nname = "stub"\n');
+            depEntries.push(toPosix(srcFile).replace(/ /g, '\\ '));
+        }
+
+        const logPath = join(tmpBase, 'calls.jsonl');
+        const depFileFlag = join(tmpBase, 'emit-guests');
+        const metaJson = JSON.stringify({
+            workspace_root: runeRoot,
+            target_directory: targetDir,
+            packages: [
+                {
+                    name: 'demo',
+                    id: 'demo 0.1.0',
+                    manifest_path: join(runeRoot, 'Cargo.toml'),
+                    dependencies: [],
+                    targets: [{ name: 'demo', kind: ['cdylib'], crate_types: ['cdylib'] }],
+                },
+            ],
+        });
+
+        const cargoStubPy = join(binDir, 'cargo_stub.py');
+        writeFileSync(
+            cargoStubPy,
+            `import json, os, pathlib, sys
+args = sys.argv[1:]
+log_path = pathlib.Path(${JSON.stringify(logPath)})
+record = {
+    "cmd": args[0] if args else "",
+    "argv": args,
+    "has_encoded": "CARGO_ENCODED_RUSTFLAGS" in os.environ,
+    "encoded": os.environ.get("CARGO_ENCODED_RUSTFLAGS"),
+    "has_rustflags": "RUSTFLAGS" in os.environ,
+    "rustflags": os.environ.get("RUSTFLAGS"),
+}
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(record) + "\\n")
+if args and args[0] == "metadata":
+    sys.stdout.write(${JSON.stringify(metaJson)})
+    sys.exit(0)
+if args and args[0] == "build":
+    manifest = None
+    tdir = None
+    for i, a in enumerate(args):
+        if a == "--manifest-path" and i + 1 < len(args):
+            manifest = args[i + 1]
+        elif a == "--target-dir" and i + 1 < len(args):
+            tdir = pathlib.Path(args[i + 1])
+    if manifest and tdir:
+        out = tdir / "wasm32-unknown-unknown" / "release"
+        out.mkdir(parents=True, exist_ok=True)
+        name = "mermaid_wasm.wasm" if "mermaid-wasm" in manifest else "spell_wasm.wasm"
+        (out / name).write_bytes(b"\\x00asm\\x01\\x00\\x00\\x00")
+    else:
+        out = pathlib.Path(${JSON.stringify(targetDir)}) / "wasm32-unknown-unknown" / "release"
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "demo.wasm").write_bytes(b"\\x00asm\\x01\\x00\\x00\\x00")
+        dep = "demo.wasm: ${depEntries.join(' ')}\\n" if pathlib.Path(${JSON.stringify(depFileFlag)}).exists() else ""
+        (out / "demo.d").write_text(dep, encoding="utf-8")
+    sys.exit(0)
+`,
+        );
+        const cargoBin = join(binDir, 'cargo');
+        writeFileSync(cargoBin, '#!/bin/sh\nexec python3 "$FAKE_CARGO_PY" "$@"\n');
+        chmodSync(cargoBin, 0o755);
+
+        const wbBin = join(binDir, 'wasm-bindgen');
+        writeFileSync(
+            wbBin,
+            `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--version" ]]; then echo "wasm-bindgen 0.2.129"; exit 0; fi
+out_dir="" out_name="app"
+while (($#)); do
+    case "$1" in
+        --out-dir) out_dir=$2; shift 2 ;;
+        --out-name) out_name=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$out_dir"
+printf 'export default function init() {}\\n' > "$out_dir/\${out_name}.js"
+printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
+`,
+        );
+        chmodSync(wbBin, 0o755);
+
+        const sysroot = join(tmpBase, 'fake sysroot');
+        mkdirSync(join(sysroot, 'lib', 'rustlib', 'src', 'rust', 'library', 'std'), { recursive: true });
+        writeFileSync(join(sysroot, 'lib', 'rustlib', 'src', 'rust', 'library', 'std', 'Cargo.toml'), '[package]\nname = "std"\n');
+        const rustcBin = join(binDir, 'rustc');
+        writeFileSync(
+            rustcBin,
+            `#!/usr/bin/env bash
+if [[ "\${1:-}" == "-vV" ]]; then echo "release: 1.99.0-nightly"; exit 0; fi
+if [[ "\${1:-}" == "--print" && "\${2:-}" == "sysroot" ]]; then printf '%s\\n' ${JSON.stringify(sysroot)}; exit 0; fi
+`,
+        );
+        chmodSync(rustcBin, 0o755);
+
+        const runeStubPy = join(binDir, 'rune_stub.py');
+        writeFileSync(
+            runeStubPy,
+            `import json, os, pathlib, sys
+args = sys.argv[1:]
+with pathlib.Path(${JSON.stringify(logPath)}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"cmd": "rune", "encoded": os.environ.get("CARGO_ENCODED_RUSTFLAGS"), "rustflags": os.environ.get("RUSTFLAGS")}) + "\\n")
+if "--finalize-manifest" in args:
+    sys.exit(0)
+stage = pathlib.Path(args[args.index("--out-dir") + 1])
+stage.mkdir(parents=True, exist_ok=True)
+(stage / "main.wasm").write_bytes(b"\\x00asm\\x01\\x00\\x00\\x00")
+(stage / "split-manifest.json").write_text(json.dumps({"main": {"file": "main.wasm"}, "chunks": []}), encoding="utf-8")
+`,
+        );
+        const runeBin = join(binDir, 'rune');
+        writeFileSync(runeBin, '#!/bin/sh\nexec python3 "$FAKE_RUNE_PY" "$@"\n');
+        chmodSync(runeBin, 0o755);
+
+        const runCase = (cliArgs, extraEnv, { withGuests = true, outSub = 'Out Dir' } = {}) => {
+            writeFileSync(logPath, '');
+            if (withGuests) writeFileSync(depFileFlag, '1');
+            else if (existsSync(depFileFlag)) rmSync(depFileFlag);
+            const env = { ...process.env };
+            for (const k of Object.keys(env)) {
+                if (
+                    k.startsWith('CARGO_PROFILE_RELEASE_')
+                    || k === 'RUSTFLAGS'
+                    || k === 'CARGO_ENCODED_RUSTFLAGS'
+                    || k === 'MERMAID_WASM'
+                    || k === 'SPELL_WASM'
+                ) {
+                    delete env[k];
+                }
+            }
+            Object.assign(env, {
+                HOME: homeDir,
+                CARGO_HOME: cargoHome,
+                CARGO: cargoBin,
+                RUSTC: rustcBin,
+                RUNE_CLI: runeBin,
+                FAKE_CARGO_PY: cargoStubPy,
+                FAKE_RUNE_PY: runeStubPy,
+                RUSTUP_TOOLCHAIN: 'test-toolchain',
+                PATH: `${binDir}${delimiter}${process.env.PATH || ''}`,
+                ...extraEnv,
+            });
+            const outDir = join(tmpBase, outSub);
+            execFileSync('bash', [SCRIPT, 'demo', ...cliArgs, '--no-html', '--out', outDir], {
+                cwd: runeRoot,
+                env,
+                encoding: 'utf8',
+                stdio: 'pipe',
+            });
+            return readFileSync(logPath, 'utf8')
+                .trim()
+                .split(/\r?\n/)
+                .filter(Boolean)
+                .map((line) => JSON.parse(line));
+        };
+
+        const posixRoot = toPosix(runeRoot);
+        const posixHome = toPosix(homeDir);
+        const posixCargoHome = toPosix(cargoHome);
+
+        // 1) Default release + RUSTFLAGS + spaces in HOME, CARGO_HOME, and runeRoot (main + mermaid + spell).
+        {
+            const calls = runCase([], { RUSTFLAGS: '-D warnings' }, { outSub: 'Out Release' });
+            const builds = calls.filter((c) => c.cmd === 'build');
+            assert.equal(builds.length, 3);
+            const baseRemaps = ['-D', 'warnings', `--remap-path-prefix=${posixHome}=/home`, `--remap-path-prefix=${posixCargoHome}=/cargo`];
+            for (const b of builds) {
+                assert.equal(b.has_encoded, true);
+                assert.equal(b.has_rustflags, false);
+            }
+            assert.deepEqual(builds[0].encoded.split(SEP), baseRemaps);
+            assert.deepEqual(builds[1].encoded.split(SEP), [...baseRemaps, `--remap-path-prefix=${posixRoot}=/rune`, '-C', 'link-arg=--max-memory=67108864']);
+            assert.deepEqual(builds[2].encoded.split(SEP), [...baseRemaps, `--remap-path-prefix=${posixRoot}=/rune`, '-C', 'link-arg=--max-memory=268435456']);
+        }
+
+        // 2) --build-std + caller CARGO_ENCODED_RUSTFLAGS overrides RUSTFLAGS (main + mermaid + spell).
+        {
+            const existing = ['--remap-path-prefix=/my dir=/m', '-D', 'warnings'];
+            const calls = runCase(
+                ['--build-std'],
+                { CARGO_ENCODED_RUSTFLAGS: existing.join(SEP), RUSTFLAGS: '--must-be-ignored' },
+                { outSub: 'Out BuildStd' },
+            );
+            const builds = calls.filter((c) => c.cmd === 'build');
+            assert.equal(builds.length, 3);
+            const baseRemaps = [...existing, `--remap-path-prefix=${posixHome}=/home`, `--remap-path-prefix=${posixCargoHome}=/cargo`];
+            for (const b of builds) {
+                assert.equal(b.has_encoded, true);
+                assert.equal(b.has_rustflags, false);
+            }
+            assert.deepEqual(builds[0].encoded.split(SEP), [...baseRemaps, '-Z', 'unstable-options', '-C', 'panic=immediate-abort', '-Z', 'location-detail=none']);
+            assert.deepEqual(builds[1].encoded.split(SEP), [...baseRemaps, `--remap-path-prefix=${posixRoot}=/rune`, '-C', 'link-arg=--max-memory=67108864']);
+            assert.deepEqual(builds[2].encoded.split(SEP), [...baseRemaps, `--remap-path-prefix=${posixRoot}=/rune`, '-C', 'link-arg=--max-memory=268435456']);
+        }
+
+        // 3) --split + caller CARGO_ENCODED_RUSTFLAGS overrides RUSTFLAGS and keeps host rune-cli isolated.
+        {
+            const existing = ['--remap-path-prefix=/my dir=/m', '-D', 'warnings'];
+            const calls = runCase(
+                ['--split'],
+                { CARGO_ENCODED_RUSTFLAGS: existing.join(SEP), RUSTFLAGS: '--must-be-ignored' },
+                { withGuests: false, outSub: 'Out Split' },
+            );
+            const builds = calls.filter((c) => c.cmd === 'build');
+            assert.equal(builds.length, 1);
+            assert.equal(builds[0].has_encoded, true);
+            assert.equal(builds[0].has_rustflags, false);
+            assert.deepEqual(builds[0].encoded.split(SEP), [
+                ...existing,
+                `--remap-path-prefix=${posixHome}=/home`,
+                `--remap-path-prefix=${posixCargoHome}=/cargo`,
+                '--cfg',
+                'rune_wasm_split',
+                '-C',
+                'link-arg=--emit-relocs',
+                '-C',
+                'link-arg=--no-merge-data-segments',
+            ]);
+            const runeCalls = calls.filter((c) => c.cmd === 'rune');
+            assert.ok(runeCalls.length >= 1);
+            for (const rc of runeCalls) {
+                assert.equal(rc.encoded, existing.join(SEP));
+            }
+        }
+    } finally {
+        rmSync(tmpBase, { recursive: true, force: true });
     }
 });

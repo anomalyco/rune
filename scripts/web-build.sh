@@ -152,7 +152,7 @@ if [[ -z ${RUSTUP_TOOLCHAIN:-} ]] && toolchain=$(rustup show active-toolchain 2>
     export RUSTUP_TOOLCHAIN=${toolchain%% *}
 fi
 build_std_cargo_args=()
-build_std_rustflags=""
+build_std_rustflags=()
 if $build_std; then
     rustc_bin=${RUSTC:-}
     if [[ -z $rustc_bin ]]; then
@@ -184,12 +184,41 @@ if $build_std; then
     # Current nightly rejects `-Z build-std-features=panic_immediate_abort` in
     # `core/src/panicking.rs`; immediate-abort is selected via `-C panic=immediate-abort`.
     build_std_cargo_args+=(-Z build-std=std,panic_abort -Z build-std-features=optimize_for_size)
-    build_std_rustflags="-Z unstable-options -C panic=immediate-abort -Z location-detail=none"
+    build_std_rustflags=(-Z unstable-options -C panic=immediate-abort -Z location-detail=none)
 fi
 # Run `python3` and strip CR bytes from text stdout (native Windows Python under Git Bash).
 # Call `python3` directly (not `command python3`) so caller-defined shell functions still apply.
 py_lf() {
     python3 "$@" | tr -d '\r'
+}
+# Builds a `\x1f`-delimited `CARGO_ENCODED_RUSTFLAGS` value in `encoded_rustflags`,
+# preserving caller flags per Cargo precedence (`CARGO_ENCODED_RUSTFLAGS` over `RUSTFLAGS`)
+# so appended `--remap-path-prefix` paths containing spaces stay single arguments.
+build_encoded_rustflags() {
+    local sep=$'\x1f' item
+    encoded_rustflags=""
+    if [[ ${CARGO_ENCODED_RUSTFLAGS+x} ]]; then
+        encoded_rustflags="$CARGO_ENCODED_RUSTFLAGS"
+    elif [[ -n ${RUSTFLAGS:-} ]]; then
+        local -a existing_rustflags=()
+        IFS=$' \t\n' read -r -d '' -a existing_rustflags < <(printf '%s' "${RUSTFLAGS//$'\r'/ }") || true
+        if ((${#existing_rustflags[@]})); then
+            for item in "${existing_rustflags[@]}"; do
+                if [[ -n $encoded_rustflags ]]; then
+                    encoded_rustflags+="${sep}${item}"
+                else
+                    encoded_rustflags="$item"
+                fi
+            done
+        fi
+    fi
+    for item in "$@"; do
+        if [[ -n $encoded_rustflags ]]; then
+            encoded_rustflags+="${sep}${item}"
+        else
+            encoded_rustflags="$item"
+        fi
+    done
 }
 meta=$("$cargo" metadata --format-version 1 --no-deps)
 selection=$(py_lf -c '
@@ -207,6 +236,7 @@ root=$(sed -n '1p' <<< "$selection")
 target=$(sed -n '2p' <<< "$selection")
 name=$(sed -n '3p' <<< "$selection")
 kind=$(sed -n '4p' <<< "$selection")
+release_remap_rustflags=()
 if $dev; then
     # The debug profile without debug info, with dependencies at opt-level 1: an edit rebuilds
     # only this package, unoptimized, while Rune and the rest stay fast at run time.
@@ -259,7 +289,10 @@ else
     fi
     # Panic messages carry source paths; keep the builder's home folder out of a wasm meant for the public.
     # rustc applies the last matching prefix, so the narrower cargo home comes after the home folder.
-    export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+    release_remap_rustflags=(
+        "--remap-path-prefix=$HOME=/home"
+        "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+    )
 fi
 has_rune_cli_member=false
 if $split; then
@@ -1936,8 +1969,14 @@ build_wasm_variant() {
     if [[ $out_name == app-webgl && -n $webgl_lto ]]; then
         cargo_env+=(CARGO_PROFILE_RELEASE_LTO="$webgl_lto")
     fi
-    if [[ -n $build_std_rustflags ]]; then
-        cargo_env+=(RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }$build_std_rustflags")
+    local -a variant_rustflags=(
+        ${release_remap_rustflags[@]+"${release_remap_rustflags[@]}"}
+        ${build_std_rustflags[@]+"${build_std_rustflags[@]}"}
+    )
+    if ((${#variant_rustflags[@]})); then
+        local encoded_rustflags=""
+        build_encoded_rustflags "${variant_rustflags[@]}"
+        cargo_env=(-u RUSTFLAGS ${cargo_env[@]+"${cargo_env[@]}"} CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags")
     fi
     if ((${#cargo_env[@]})); then
         env "${cargo_env[@]}" \
@@ -2105,21 +2144,25 @@ build_split_wasm() {
         manifest_name="split-manifest-webgl.json"
         chunk_tag="webgl"
     fi
-    # Scope wasm-split (and optional --build-std) RUSTFLAGS strictly to the wasm32 target build
-    # so host invocations like `cargo run -p rune-cli -- split` never inherit wasm-ld or nightly flags.
-    local split_rustflags="${RUSTFLAGS:-} --cfg rune_wasm_split -C link-arg=--emit-relocs -C link-arg=--no-merge-data-segments"
-    if [[ -n $build_std_rustflags ]]; then
-        split_rustflags="$split_rustflags $build_std_rustflags"
-    fi
+    # Scope release remaps, wasm-split, and optional --build-std flags strictly to the wasm32
+    # target build so host invocations like `cargo run -p rune-cli -- split` never inherit them.
+    local -a split_rustflags=(
+        ${release_remap_rustflags[@]+"${release_remap_rustflags[@]}"}
+        --cfg rune_wasm_split
+        -C link-arg=--emit-relocs
+        -C link-arg=--no-merge-data-segments
+        ${build_std_rustflags[@]+"${build_std_rustflags[@]}"}
+    )
+    local encoded_rustflags=""
+    build_encoded_rustflags "${split_rustflags[@]}"
+    local -a cargo_env=(-u RUSTFLAGS)
     if [[ $out_name == app-webgl ]]; then
         local gl_lto=${webgl_lto:-thin}
-        CARGO_PROFILE_RELEASE_LTO="$gl_lto" \
-            RUSTFLAGS="$split_rustflags" \
-            "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${build_std_cargo_args[@]+"${build_std_cargo_args[@]}"} ${features[@]+"${features[@]}"} ${extra[@]+"${extra[@]}"} "${args[@]}" || return 1
-    else
-        RUSTFLAGS="$split_rustflags" \
-            "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${build_std_cargo_args[@]+"${build_std_cargo_args[@]}"} ${features[@]+"${features[@]}"} ${extra[@]+"${extra[@]}"} "${args[@]}" || return 1
+        cargo_env+=(CARGO_PROFILE_RELEASE_LTO="$gl_lto")
     fi
+    cargo_env+=(CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags")
+    env "${cargo_env[@]}" \
+        "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${build_std_cargo_args[@]+"${build_std_cargo_args[@]}"} ${features[@]+"${features[@]}"} ${extra[@]+"${extra[@]}"} "${args[@]}" || return 1
     if [[ ! -f $artifact ]]; then
         echo "cargo finished but $artifact is missing. If cargo ran on another machine, set CARGO to a local cargo binary." >&2
         return 1
@@ -2581,17 +2624,22 @@ sys.stdout.write(next(iter(dirs)))
             echo "missing Rune mermaid guest crate: $guest_manifest (or set MERMAID_WASM)" >&2
             return 1
         fi
-        local rune_root guest_target="$target/mermaid-wasm"
+        local rune_root guest_target="$target/mermaid-wasm" encoded_rustflags=""
         rune_root=$(cd "$mm_dir/../.." && pwd) || return 1
-        CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
-        CARGO_PROFILE_RELEASE_LTO=true \
-        CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
-        CARGO_PROFILE_RELEASE_DEBUG=0 \
-        CARGO_PROFILE_RELEASE_STRIP=true \
-        RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$rune_root=/rune -C link-arg=--max-memory=67108864" \
-        "$cargo" build --locked --release --target wasm32-unknown-unknown \
-            --manifest-path "$guest_manifest" \
-            --target-dir "$guest_target" || return 1
+        build_encoded_rustflags \
+            ${release_remap_rustflags[@]+"${release_remap_rustflags[@]}"} \
+            "--remap-path-prefix=$rune_root=/rune" \
+            "-C" "link-arg=--max-memory=67108864"
+        env -u RUSTFLAGS \
+            CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
+            CARGO_PROFILE_RELEASE_LTO=true \
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+            CARGO_PROFILE_RELEASE_DEBUG=0 \
+            CARGO_PROFILE_RELEASE_STRIP=true \
+            CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" \
+            "$cargo" build --locked --release --target wasm32-unknown-unknown \
+                --manifest-path "$guest_manifest" \
+                --target-dir "$guest_target" || return 1
         built="$guest_target/wasm32-unknown-unknown/release/mermaid_wasm.wasm"
         if [[ ! -f "$built" ]]; then
             echo "missing compiled Rune mermaid module: $built" >&2
@@ -2728,17 +2776,22 @@ sys.stdout.write(next(iter(dirs)))
             echo "missing Rune spell guest crate: $guest_manifest (or set SPELL_WASM)" >&2
             return 1
         fi
-        local rune_root guest_target="$target/spell-wasm"
+        local rune_root guest_target="$target/spell-wasm" encoded_rustflags=""
         rune_root=$(cd "$sp_dir/../.." && pwd) || return 1
-        CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
-        CARGO_PROFILE_RELEASE_LTO=true \
-        CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
-        CARGO_PROFILE_RELEASE_DEBUG=0 \
-        CARGO_PROFILE_RELEASE_STRIP=true \
-        RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$rune_root=/rune -C link-arg=--max-memory=268435456" \
-        "$cargo" build --locked --release --target wasm32-unknown-unknown \
-            --manifest-path "$guest_manifest" \
-            --target-dir "$guest_target" || return 1
+        build_encoded_rustflags \
+            ${release_remap_rustflags[@]+"${release_remap_rustflags[@]}"} \
+            "--remap-path-prefix=$rune_root=/rune" \
+            "-C" "link-arg=--max-memory=268435456"
+        env -u RUSTFLAGS \
+            CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
+            CARGO_PROFILE_RELEASE_LTO=true \
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+            CARGO_PROFILE_RELEASE_DEBUG=0 \
+            CARGO_PROFILE_RELEASE_STRIP=true \
+            CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" \
+            "$cargo" build --locked --release --target wasm32-unknown-unknown \
+                --manifest-path "$guest_manifest" \
+                --target-dir "$guest_target" || return 1
         built="$guest_target/wasm32-unknown-unknown/release/spell_wasm.wasm"
         if [[ ! -f "$built" ]]; then
             echo "missing compiled Rune spell module: $built" >&2
