@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use rune::{El, text};
+use rune::{El, TextStr, text};
 
 use super::Children;
 use crate::bridge::{HostCtx, Val};
@@ -11,7 +11,7 @@ use crate::ui::{Callback, Env, Frame, Reuse, rich, top, unknown_prop, wrap_handl
 
 pub(super) enum Base {
     Box(fn() -> El, u8),
-    Text(String),
+    Text(TextStr),
     Rich(Val),
 }
 
@@ -60,7 +60,7 @@ pub(super) fn build(
             Base::Text(s) => (None, Some(s), None),
             Base::Rich(items) => {
                 let (s, r) = rich::read_segments(ctx, items, env)?;
-                (None, Some(s), Some(r))
+                (None, Some(TextStr::from(s)), Some(r))
             }
         };
         let layered = layers.props.is_some() || is_rich;

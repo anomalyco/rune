@@ -5,7 +5,7 @@ mod element;
 use std::rc::Rc;
 
 use crate::bridge::{DirectArgs, HostCtx, Val};
-use rune::{El, col, el, row, spacer, text};
+use rune::{El, TextStr, col, el, row, spacer, text};
 
 use super::host::{HostNode, ui_host};
 use super::props::{self, Value};
@@ -190,24 +190,27 @@ pub(super) fn ui_text(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
 }
 
 /// Interpolates `{1}`, `{2}`... placeholders in argument 0 from arguments starting at `values_start`.
-fn words(ctx: &HostCtx<'_>, args: DirectArgs<'_>, values_start: usize) -> Result<String, String> {
+fn words(ctx: &HostCtx<'_>, args: DirectArgs<'_>, values_start: usize) -> Result<TextStr, String> {
     let first = args.get(0);
     if args.len() <= values_start {
-        if let Some(s) = ctx.as_str(first) {
+        if let Some(s) = ctx.with_str(first, text_from_str) {
             return Ok(s);
         }
         if let Some(n) = first.as_f64() {
-            return Ok(props::format_num(n));
+            return Ok(num_text(n));
         }
         return Err(text_needs_string(props::with_value(ctx, first, props::name)));
     }
     if let Some(n) = first.as_f64() {
-        return Ok(props::format_num(n));
+        return Ok(num_text(n));
     }
     if !first.is_str() {
         return Err(text_needs_string(props::with_value(ctx, first, props::name)));
     }
     ctx.with_str(first, |template| {
+        if !template.contains('{') {
+            return Ok(TextStr::from(template));
+        }
         let count = args.len() - values_start;
         let mut out = String::with_capacity(template.len() + 8 * count);
         let mut rest = template;
@@ -247,9 +250,31 @@ fn words(ctx: &HostCtx<'_>, args: DirectArgs<'_>, values_start: usize) -> Result
             rest = &after[digits + 1..];
         }
         out.push_str(rest);
-        Ok(out)
+        Ok(TextStr::from(out))
     })
     .unwrap_or_else(|| Err("ui.text needs a string, got null".into()))
+}
+
+#[inline]
+fn text_from_str(s: &str) -> TextStr {
+    TextStr::from(s)
+}
+
+struct NumDisplay(f64);
+
+impl std::fmt::Display for NumDisplay {
+    #[inline]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        super::values::write_num(f, self.0);
+        Ok(())
+    }
+}
+
+/// Formats `n` directly into a compact [`TextStr`] (inline when short, pooled up to 96 bytes,
+/// owned past 96 bytes) using `values::write_num`.
+#[inline]
+fn num_text(n: f64) -> TextStr {
+    TextStr::from_args(format_args!("{}", NumDisplay(n)))
 }
 
 #[cold]
@@ -422,13 +447,13 @@ impl Iterator for Children<'_, '_> {
                     }
                 }
             }
-            if let Some(s) = self.ctx.as_str(item) {
+            if let Some(s) = self.ctx.with_str(item, text_from_str) {
                 let mut t = text(s);
                 t.set_color(self.env.text_color());
                 return Some(t);
             }
             if let Some(n) = item.as_f64() {
-                let mut t = text(props::format_num(n));
+                let mut t = text(num_text(n));
                 t.set_color(self.env.text_color());
                 return Some(t);
             }
@@ -448,3 +473,8 @@ impl Iterator for Children<'_, '_> {
         }
     }
 }
+
+#[cfg(test)]
+#[cfg(feature = "compiler")]
+#[path = "nodes_tests.rs"]
+mod tests;
