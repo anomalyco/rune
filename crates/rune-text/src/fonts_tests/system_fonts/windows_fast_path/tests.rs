@@ -927,4 +927,32 @@ fn pending_script_promotes_once_when_uncovered_char_arrives() {
     assert_eq!(ts.font_state.fallbacks.async_load.pending_jobs(), 0);
     assert_eq!(ts.font_state.fallbacks.async_load.unresolved_jobs(), 0);
     assert!(!ts.font_state.fallbacks.async_load.promote_unresolved(PendingJobKey::Script(arab_idx as u8)));
+
+    // Same-layout case: covered `ع` precedes uncovered `گ` in one call; must promote immediately.
+    let _marks2 = rune_core::marks::test_scope();
+    let mut same = make_fast_path_ts(dir.path());
+    same.set_async_fallback_waker(Some(Arc::new(|| {})));
+    same.set_defer_async_fallbacks_for_test(true);
+    let _ = same.layout_rich("عگ", &[], regular, 1.0, None);
+    assert_eq!(same.font_state.fallbacks.async_load.pending_jobs(), 1);
+    assert_eq!(same.font_state.fallbacks.async_load.unresolved_jobs(), 1);
+    assert!(rune_core::marks::presented());
+    assert!(!rune_core::marks::marks().iter().any(|(n, _)| *n == "text.complete"));
+}
+
+#[test]
+fn cjk_result_registers_extra_entries_even_when_msyh_also_registers() {
+    use crate::fonts::system_fonts::async_load::{CjkResult, FallbackResult};
+    use crate::fonts::blob::FontBlob;
+    let mut ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
+    ts.set_async_fallback_waker(Some(Arc::new(|| {})));
+    let msyh = FontBlob::from_vec(make_test_font("Microsoft YaHei", &['你'], false));
+    let ext = FontBlob::from_vec(make_test_font("Mock CJK Ext 73990", &['𠀀'], false));
+    ts.font_state.fallbacks.async_load.push_for_test(FallbackResult::Cjk(Box::new(CjkResult {
+        entries: vec![(PathBuf::from("mock-ext-73990.ttf"), ext)],
+        msyh_entries: vec![(PathBuf::from("mock-msyh-73990.ttf"), msyh)],
+        msyh_weights: MsyhWeights::REGULAR,
+    })));
+    assert!(ts.follow_async_fallbacks());
+    assert_eq!(ts.font_state.font_files.registered_len(), 2);
 }

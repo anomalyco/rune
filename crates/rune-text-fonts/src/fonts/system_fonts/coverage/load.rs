@@ -73,7 +73,7 @@ impl FontState {
     }
 
     pub fn script_fallback_covers(&self, index: usize, ch: char, attributes: Attributes) -> bool {
-        let script = crate::fonts::locale::Script::from_bytes(fallback::SCRIPT_FONTS[index].script);
+        let script = crate::fonts::locale::Script::from_bytes(*fallback::SCRIPT_FONTS[index].script);
         let ids = self.fonts.fallback_families(crate::fonts::locale::FallbackKey::new(script, None));
         !ids.is_empty() && FamilyCoverage::from_ids(ids, attributes).covers(&self.fonts, ch)
     }
@@ -480,8 +480,29 @@ impl FontState {
         // The first system font a launch loads, for its trace (`marks`).
         rune_core::marks::mark("text.fallback.begin");
         let _fallback = rune_text_types::profile::TextStageScope::enter(rune_text_types::profile::TextStage::SystemFallback);
+        let mut unpromoted_scripts = 0u64;
         for (i, ch) in scripts {
             self.load_script_fallback_maybe_async(i, ch, locale.as_deref());
+            if i < 64 && self.fallbacks.async_load.has_unpromoted(super::super::async_load::PendingJobKey::Script(i as u8)) {
+                unpromoted_scripts |= 1u64 << i;
+            }
+        }
+        if unpromoted_scripts != 0 {
+            for (i, sf) in fallback::SCRIPT_FONTS.iter().enumerate() {
+                if i >= 64 || (unpromoted_scripts & (1u64 << i)) == 0 { continue; }
+                let script = crate::fonts::locale::Script::from_bytes(*sf.script);
+                let ids = self.fonts.fallback_families(crate::fonts::locale::FallbackKey::new(script, None));
+                let mut cov = FamilyCoverage::from_ids(ids, attributes);
+                let uncovered = text.chars().any(|ch| {
+                    sf.covers(ch)
+                        && !script_covs.get_mut(sf.script).is_some_and(|sc| sc.covers(&self.fonts, ch))
+                        && !cov.covers(&self.fonts, ch)
+                });
+                if uncovered {
+                    self.fallbacks.async_load.promote_unresolved(super::super::async_load::PendingJobKey::Script(i as u8));
+                    self.has_unresolved_fallback = true;
+                }
+            }
         }
         if !cjk.is_empty() || !cjk_more.is_empty() {
             cjk.extend(cjk_more);

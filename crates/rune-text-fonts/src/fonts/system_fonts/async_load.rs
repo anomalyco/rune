@@ -749,7 +749,8 @@ impl FontState {
                 };
                 #[cfg(not(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))))]
                 let (entries, msyh_changed) = (res.entries, false);
-                msyh_changed || (!entries.is_empty() && self.register_cjk_entries(entries)) || self.font_files.len() > files_before
+                let dw_changed = !entries.is_empty() && self.register_cjk_entries(entries);
+                msyh_changed || dw_changed || self.font_files.len() > files_before
             }
             FallbackResult::MissingChars(res) => {
                 #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
