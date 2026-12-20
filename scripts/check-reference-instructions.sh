@@ -42,6 +42,17 @@ set_mode() {
 
 set_filter() {
   local next="$1"
+  local source="${2:-filter}"
+  if [ -z "$next" ]; then
+    printf 'error: %s requires a non-empty pattern\n' "$source" >&2
+    usage >&2
+    exit 2
+  fi
+  if [[ "$next" == -* ]]; then
+    printf 'error: invalid %s pattern: %s\n' "$source" "$next" >&2
+    usage >&2
+    exit 2
+  fi
   if [ -n "$filter" ]; then
     printf 'error: unexpected extra filter: %s\n' "$next" >&2
     usage >&2
@@ -92,16 +103,16 @@ while [ "$#" -gt 0 ]; do
       ;;
     --filter)
       shift
-      if [ "$#" -eq 0 ]; then
-        echo 'error: --filter requires a pattern' >&2
+      if [ "$#" -eq 0 ] || [ -z "$1" ] || [[ "$1" == -* ]]; then
+        echo 'error: --filter requires a non-empty pattern' >&2
         usage >&2
         exit 2
       fi
-      set_filter "$1"
+      set_filter "$1" --filter
       shift
       ;;
     --filter=*)
-      set_filter "${1#*=}"
+      set_filter "${1#*=}" --filter
       shift
       ;;
     -h|--help)
