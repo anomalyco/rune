@@ -1,6 +1,7 @@
 //! Per-module import/export/element/data planning for `main`, `shared`, and feature chunks.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use wasmparser::{ExternalKind, GlobalType, MemoryType, RelocationType, TableType};
 
@@ -9,7 +10,7 @@ use crate::args::error_fmt;
 use crate::split::abi::{
     MAIN_IMPORT_MODULE, MAIN_MODULE_NAME, SHARED_CHUNK_NAME, SHARED_IMPORT_MODULE,
 };
-use crate::split::dense::{DenseBitSet, DenseMap};
+use crate::split::dense::{DenseBitSet, DenseMap, check_dense_index};
 use crate::split::graph::{Owner, WbindgenDescriptors};
 use crate::split::reloc::{LinkingSymbol, ParsedDataKind, ParsedModule, ParsedTable};
 
@@ -86,7 +87,7 @@ pub struct ModulePlan {
     pub manifest_imports: Vec<String>,
     pub split_point_symbols: Vec<String>,
     /// Complete function-index -> table-0 slot map for relocation patching.
-    pub all_table_slots: DenseMap,
+    pub all_table_slots: Arc<DenseMap>,
 }
 
 pub(crate) struct ExportMaps {
@@ -102,7 +103,7 @@ pub(crate) struct ChunkBuildCtx<'a> {
     pub module: &'a ParsedModule,
     pub wbg: &'a WbindgenDescriptors,
     pub existing_slots: &'a BTreeMap<u32, u32>,
-    pub all_table_slots: &'a DenseMap,
+    pub all_table_slots: &'a Arc<DenseMap>,
     pub func_owner: &'a BTreeMap<u32, Owner>,
     pub data_owner: &'a BTreeMap<u32, Owner>,
     pub dispatch_slots: &'a DenseMap,
@@ -146,7 +147,7 @@ pub(crate) fn plan_cross_module_exports(
                     }
                 }
             }
-            main_needed_globals.extend(module.edges.used_globals(&body.used_globals));
+            insert_checked_globals(module, module.edges.used_globals(&body.used_globals), &mut main_needed_globals)?;
         }
     }
 
@@ -278,7 +279,7 @@ pub(crate) fn build_main_plan(
     mut export_wrappers: Vec<PlannedExportWrapper>,
     wbg: &WbindgenDescriptors,
     existing_slots: &BTreeMap<u32, u32>,
-    all_table_slots: &DenseMap,
+    all_table_slots: &Arc<DenseMap>,
     func_owner: &BTreeMap<u32, Owner>,
     dispatch_slots: &DenseMap,
     table_type: TableType,
@@ -409,7 +410,7 @@ pub(crate) fn build_main_plan(
         data_segments: main_data.to_vec(),
         manifest_imports: manifest_imports.into_iter().collect(),
         split_point_symbols: Vec::new(),
-        all_table_slots: all_table_slots.clone(),
+        all_table_slots: Arc::clone(all_table_slots),
     })
 }
 
@@ -436,7 +437,7 @@ pub(crate) fn build_chunk_plan(
             let body = &module.bodies[off];
             needs_memory |= body.uses_memory;
             needs_table |= !body.used_tables.is_empty();
-            needed_globals.extend(module.edges.used_globals(&body.used_globals));
+            insert_checked_globals(module, module.edges.used_globals(&body.used_globals), &mut needed_globals)?;
             for &callee in module.edges.direct_funcs(&body.direct_funcs) {
                 if ctx.wbg.pure_describe_funcs.contains(callee) {
                     continue;
@@ -613,8 +614,21 @@ pub(crate) fn build_chunk_plan(
         data_segments: owned_data.to_vec(),
         manifest_imports,
         split_point_symbols,
-        all_table_slots: ctx.all_table_slots.clone(),
+        all_table_slots: Arc::clone(ctx.all_table_slots),
     })
+}
+
+fn insert_checked_globals(
+    module: &ParsedModule,
+    globals: &[u32],
+    out: &mut DenseBitSet,
+) -> Result<(), CliError> {
+    let total_globals = module.num_imported_globals as usize + module.defined_globals.len();
+    for &g in globals {
+        check_dense_index(g, total_globals, "global")?;
+        out.insert(g);
+    }
+    Ok(())
 }
 
 fn collect_host_func_imports(

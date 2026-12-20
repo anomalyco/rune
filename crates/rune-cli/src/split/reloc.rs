@@ -267,10 +267,10 @@ impl ParsedModule {
         let mut sym_to_func: BTreeMap<&str, (u32, SymbolFlags)> = BTreeMap::new();
         for sym in &self.linking.symbols {
             if sym_to_func.len() == needed.len() { break; }
-            if let LinkingSymbol::Func { flags, index, name: Some(name) } = sym {
-                if needed.contains(name.as_str()) {
-                    sym_to_func.entry(name.as_str()).or_insert((*index, *flags));
-                }
+            if let LinkingSymbol::Func { flags, index, name: Some(name) } = sym
+                && needed.contains(name.as_str())
+            {
+                sym_to_func.entry(name.as_str()).or_insert((*index, *flags));
             }
         }
 

@@ -1,6 +1,7 @@
 //! Unit tests for active data-segment coalescing in `rune split`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::split::data::{coalesce_data_segments, collect_indexed_data_segments, write_data_section};
 use crate::split::dense::DenseMap;
@@ -85,7 +86,7 @@ fn plan_for(owner: Owner, data_segments: Vec<u32>) -> ModulePlan {
         data_segments,
         manifest_imports: Vec::new(),
         split_point_symbols: Vec::new(),
-        all_table_slots: DenseMap::new(),
+        all_table_slots: Arc::new(DenseMap::new()),
     }
 }
 

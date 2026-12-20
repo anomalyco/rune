@@ -22,6 +22,8 @@ pub mod reloc;
 #[cfg(test)]
 mod data_tests;
 #[cfg(test)]
+mod dense_tests;
+#[cfg(test)]
 mod reachability_tests;
 #[cfg(test)]
 mod tests;
