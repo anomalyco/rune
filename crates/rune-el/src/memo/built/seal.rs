@@ -28,6 +28,7 @@ fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
 
 impl SealFlags {
     #[doc(hidden)] pub const EMPTY: Self = Self(0);
+    const ALL: Self = Self(u16::MAX);
     pub const FOCUSED_INPUT: Self = Self(1 << 0);
     #[doc(hidden)] pub const DUPLICATE_KEYS: Self = Self(1 << 1);
     pub const HAS_PORTAL: Self = Self(1 << 2);
@@ -480,10 +481,45 @@ fn scan_portal_content_flags(
     }
 }
 
+pub(super) enum SealIter<'a> {
+    Children(std::slice::IterMut<'a, El>),
+    Portals(std::slice::IterMut<'a, crate::el::portal::PortalEntry>),
+}
+
+impl SealIter<'_> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Children(it) => it.as_slice().is_empty(),
+            Self::Portals(it) => it.as_slice().is_empty(),
+        }
+    }
+}
+
+#[inline]
+fn push_seal_portal_descendants<'a>(
+    el: &'a mut El,
+    mask: SealFlags,
+    work: &mut Vec<(SealIter<'a>, SealFlags)>,
+) {
+    if !el.children.is_empty() {
+        work.push((SealIter::Children(el.children.iter_mut()), mask));
+    }
+    if let Some(r) = el.cold.rare_get_mut_if_some()
+        && let Some(p) = r.portal.as_deref_mut()
+        && !p.portals.is_empty()
+    {
+        work.push((
+            SealIter::Portals(p.portals.iter_mut()),
+            mask.intersect(SealFlags::PORTAL_PROPAGATE),
+        ));
+    }
+}
+
 /// Single-pass subtree sealing for [`Built::new`](super::Built::new): prekeys plain text shapes
 /// at `scale`, shrinks immutable `Vec` / `String` doubling slack on uniquely owned containers,
 /// checks duplicate sibling keys, computes every cached subtree flag, and accumulates
-/// `(own_heap_bytes, max_nested_subtree_bytes)` in one DFS walk.
+/// `(own_heap_bytes, max_nested_subtree_bytes)` in one iterative DFS walk.
 ///
 /// Excludes `size_of::<El>()` for `el` itself (counted by the enclosing `Box<[El]>` / `Vec<El>`
 /// or `Built`) and skips root allocations shared by pointer identity with an inner memo
@@ -494,6 +530,69 @@ fn scan_portal_content_flags(
 /// overwritten with `0` when owned by a wrapped or nested inner memo); callers sum its values once
 /// after sealing the whole `Built`. Uniquely owned tails are charged directly without touching
 /// `shared_extra_seen`.
+///
+/// Reuses `work` across siblings and traverses children and uniquely owned inline portal entries
+/// iteratively so deep element chains (e.g. Markdown's 510-blockquote cap -> ~1,020 nested `El`s)
+/// stay `O(1)` in call stack even when `rune-el` compiles at `opt-level = 0` in tests.
+pub(super) fn seal_memo_el_with<'a>(
+    el: &'a mut El,
+    scale: f32,
+    shared_root: Option<&El>,
+    hashes: &mut Vec<u64>,
+    closure_seen: &mut rune_core::HashSet<usize>,
+    shared_extra_seen: &mut rune_core::HashMap<usize, usize>,
+    work: &mut Vec<(SealIter<'a>, SealFlags)>,
+) -> SubtreeSeal {
+    work.clear();
+    let mut cur = el;
+    let mut shared = shared_root;
+    let mut mask = SealFlags::ALL;
+    let mut total = SubtreeSeal::default();
+    loop {
+        let (ns, has_portals) = seal_memo_node(
+            cur,
+            scale,
+            shared,
+            hashes,
+            closure_seen,
+            shared_extra_seen,
+        );
+        shared = None;
+        total.flags = total.flags.union(ns.flags.intersect(mask));
+        total.own_bytes = total.own_bytes.saturating_add(ns.own_bytes);
+        total.closure_extra = total.closure_extra.saturating_add(ns.closure_extra);
+        total.max_sub = total.max_sub.max(ns.max_sub);
+        if has_portals {
+            push_seal_portal_descendants(cur, mask, work);
+        } else if let Some((first, rest)) = cur.children.split_first_mut() {
+            if !rest.is_empty() {
+                work.push((SealIter::Children(rest.iter_mut()), mask));
+            }
+            cur = first;
+            continue;
+        }
+        let mut next_item = None;
+        while let Some((mut iter, next_mask)) = work.pop() {
+            let next = match &mut iter {
+                SealIter::Children(it) => it.next(),
+                SealIter::Portals(it) => it.next().map(|entry| &mut entry.content),
+            };
+            if let Some(child) = next {
+                if !iter.is_empty() {
+                    work.push((iter, next_mask));
+                }
+                next_item = Some((child, next_mask));
+                break;
+            }
+        }
+        let Some((next_el, next_mask)) = next_item else {
+            return total;
+        };
+        cur = next_el;
+        mask = next_mask;
+    }
+}
+
 #[doc(hidden)] pub fn seal_memo_el(
     el: &mut El,
     scale: f32,
@@ -502,6 +601,18 @@ fn scan_portal_content_flags(
     closure_seen: &mut rune_core::HashSet<usize>,
     shared_extra_seen: &mut rune_core::HashMap<usize, usize>,
 ) -> SubtreeSeal {
+    let mut work = Vec::new();
+    seal_memo_el_with(el, scale, shared_root, hashes, closure_seen, shared_extra_seen, &mut work)
+}
+
+fn seal_memo_node(
+    el: &mut El,
+    scale: f32,
+    shared_root: Option<&El>,
+    hashes: &mut Vec<u64>,
+    closure_seen: &mut rune_core::HashSet<usize>,
+    shared_extra_seen: &mut rune_core::HashMap<usize, usize>,
+) -> (SubtreeSeal, bool) {
     // Prekey plain, non-input, non-cased text shapes at `scale` while uniquely owned.
     if el.cold.input.is_none()
         && let Some(t) = el.text.as_ref()
@@ -536,9 +647,9 @@ fn scan_portal_content_flags(
     }
 
     let mut flags = SealFlags::EMPTY;
-    let mut portal_bytes = 0usize;
     let mut closure_extra = 0usize;
-    let mut max_sub = el.cold.memo_ref().map_or(0, |b| b.max_subtree_bytes);
+    let max_sub = el.cold.memo_ref().map_or(0, |b| b.max_subtree_bytes);
+    let mut seal_portals = false;
     let (cold_shared, cold_rare_shared) = {
         let shared = shared_root.or_else(|| el.cold.memo_ref().map(|b| &b.root));
         let cs = shared.is_some_and(|r| crate::el::ElColdSlot::cold_ptr_eq(&el.cold, &r.cold));
@@ -563,13 +674,7 @@ fn scan_portal_content_flags(
                 if p.portals.capacity() > p.portals.len() {
                     p.portals.shrink_to_fit();
                 }
-                for entry in &mut p.portals {
-                    let ps = seal_memo_el(&mut entry.content, scale, None, hashes, closure_seen, shared_extra_seen);
-                    flags = flags.union(ps.flags.intersect(SealFlags::PORTAL_PROPAGATE));
-                    portal_bytes = portal_bytes.saturating_add(ps.own_bytes);
-                    closure_extra = closure_extra.saturating_add(ps.closure_extra);
-                    max_sub = max_sub.max(ps.max_sub);
-                }
+                seal_portals = true;
             }
         } else if let Some(c) = el.cold.get()
             && let Some(p) = c.portal.as_deref()
@@ -759,9 +864,7 @@ fn scan_portal_content_flags(
             }
         }
         if !cold_shared {
-            bytes = bytes
-                .saturating_add(cold_heap_bytes(c, cold_rare_shared))
-                .saturating_add(portal_bytes);
+            bytes = bytes.saturating_add(cold_heap_bytes(c, cold_rare_shared));
         }
     }
 
@@ -775,20 +878,15 @@ fn scan_portal_content_flags(
         }
     }
 
-    for child in &mut el.children {
-        let cs = seal_memo_el(child, scale, None, hashes, closure_seen, shared_extra_seen);
-        flags = flags.union(cs.flags);
-        bytes = bytes.saturating_add(cs.own_bytes);
-        closure_extra = closure_extra.saturating_add(cs.closure_extra);
-        max_sub = max_sub.max(cs.max_sub);
-    }
-
-    SubtreeSeal {
-        flags,
-        own_bytes: bytes,
-        closure_extra,
-        max_sub,
-    }
+    (
+        SubtreeSeal {
+            flags,
+            own_bytes: bytes,
+            closure_extra,
+            max_sub,
+        },
+        seal_portals,
+    )
 }
 
 #[cfg(test)]
@@ -1315,5 +1413,29 @@ mod tests {
         scan_portal_content_flags(&empty_el, &mut full_flags, &mut visited);
         assert!(visited.is_none());
         assert_eq!(full_flags.0, SealFlags::PORTAL_PROPAGATE.0);
+    }
+
+    #[test]
+    fn seal_memo_handles_deep_nesting_and_portal_flag_masks_iteratively() {
+        const POPOVERS: crate::el::OverlayTarget = crate::el::OverlayTarget::new("deep-popovers");
+
+        let mut tree = el().portal(
+            POPOVERS,
+            col()
+                .child(el().key("dup"))
+                .child(el().key("dup"))
+                .child(el().overlay_target(POPOVERS))
+                .child(el().bind_path(|_, _| {})),
+        );
+        for _ in 0..2_048 {
+            tree = crate::el::row().child(el()).child(col().child(tree));
+        }
+        let (built, _) = super::super::Built::new(tree, 1.0, false, None);
+        assert!(built.has_portal);
+        assert!(built.has_path_bind);
+        assert!(!built.has_overlay_target);
+        assert!(!built.children.duplicate_keys);
+        assert!(!built.reusable);
+        assert!(built.own_bytes >= 2_048 * 3 * std::mem::size_of::<El>());
     }
 }

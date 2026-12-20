@@ -68,7 +68,7 @@ impl std::ops::Deref for BuiltRc {
 mod seal;
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use seal::CLOSURE_BOX_BYTES;
-use seal::{SealFlags, opt_box_bytes, seal_memo_el, suppress_inner_memo_extras};
+use seal::{SealFlags, opt_box_bytes, seal_memo_el, seal_memo_el_with, suppress_inner_memo_extras};
 
 /// The children a memo's placeholders share.
 #[derive(Clone)]
@@ -467,13 +467,24 @@ impl Built {
             let mut kids_bytes = 0usize;
             let mut kids_closure_extra = 0usize;
             let mut kids_max_sub = 0usize;
-            for child in &mut children {
-                has_virtual |= child.flags.has(ElFlags::HAS_VIRTUAL);
-                let cs = seal_memo_el(child, scale, None, &mut hashes, &mut closure_seen, &mut shared_extra_seen);
-                kids_flags = kids_flags.union(cs.flags);
-                kids_bytes = kids_bytes.saturating_add(cs.own_bytes);
-                kids_closure_extra = kids_closure_extra.saturating_add(cs.closure_extra);
-                kids_max_sub = kids_max_sub.max(cs.max_sub);
+            {
+                let mut seal_work = Vec::new();
+                for child in &mut children {
+                    has_virtual |= child.flags.has(ElFlags::HAS_VIRTUAL);
+                    let cs = seal_memo_el_with(
+                        child,
+                        scale,
+                        None,
+                        &mut hashes,
+                        &mut closure_seen,
+                        &mut shared_extra_seen,
+                        &mut seal_work,
+                    );
+                    kids_flags = kids_flags.union(cs.flags);
+                    kids_bytes = kids_bytes.saturating_add(cs.own_bytes);
+                    kids_closure_extra = kids_closure_extra.saturating_add(cs.closure_extra);
+                    kids_max_sub = kids_max_sub.max(cs.max_sub);
+                }
             }
             duplicate_keys |= kids_flags.has(SealFlags::DUPLICATE_KEYS);
             let children: Box<[El]> = children.into_boxed_slice();
