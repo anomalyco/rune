@@ -47,14 +47,27 @@ impl SpanLetterSpacings {
 
     #[allow(clippy::too_many_arguments)]
     fn walk_spaced_runs(&self, layout: &crate::BrokenParagraph, zero_spacing: &[Range<usize>], style_tracking: f32, scale: f32, given: &impl Fn(usize) -> f32, run_trak: &mut impl FnMut(&crate::engine::ShapedFace, f32) -> f32, mut on_sub: impl FnMut(Range<usize>, f32, f32) -> bool) {
+        let mut last_face: Option<(u64, u32, u32, f32)> = None;
         for line in layout.lines() {
             for run in line.runs() {
-                let run_size = run.font_size() / scale;
+                let font_size = run.font_size();
+                let run_size = font_size / scale;
                 let default_tracking = if run_size <= 0.0 { 0.0 } else { style_tracking };
                 let (mut rt, mut stop) = (None, false);
                 self.visit_run_subranges(run.text_range(), zero_spacing, |sub, entry| {
                     if stop { return; }
-                    let trak = *rt.get_or_insert_with(|| run_trak(run.font(), run_size));
+                    let trak = *rt.get_or_insert_with(|| {
+                        let face = run.font();
+                        let key = (face.blob.id(), face.index, font_size.to_bits());
+                        match last_face {
+                            Some((id, idx, sz, t)) if (id, idx, sz) == key => t,
+                            _ => {
+                                let t = run_trak(face, run_size);
+                                last_face = Some((key.0, key.1, key.2, t));
+                                t
+                            }
+                        }
+                    });
                     let (needed, actual) = match entry {
                         Some((ov, pushed)) => (ov + trak, pushed),
                         None => (default_tracking + trak, given(sub.start)),

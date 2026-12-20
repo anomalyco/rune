@@ -51,6 +51,19 @@ fn blob_scales() -> &'static RwLock<FxHashMap<(u64, u32), Option<(f32, Box<str>)
     BLOB_SCALES.get_or_init(|| RwLock::new(FxHashMap::default()))
 }
 
+/// Whether any platform optical scale factor has been recorded in this process.
+#[inline]
+pub fn has_any() -> bool {
+    #[cfg(any(windows, any(test, feature = "test-hooks")))]
+    {
+        HAS_SCALES.load(Ordering::Acquire)
+    }
+    #[cfg(not(any(windows, any(test, feature = "test-hooks"))))]
+    {
+        false
+    }
+}
+
 /// Validates and clamps a platform fallback `scale` out-parameter.
 ///
 /// Returns `None` for unity (`~1.0`), non-finite, or non-positive values so normal fallback fonts

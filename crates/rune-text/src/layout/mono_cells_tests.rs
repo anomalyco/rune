@@ -723,3 +723,45 @@ fn mono_cell_quantization_handles_more_than_four_distinct_mono_sizes() {
         "repeated size=12: expected {repeat_expected}, got {repeat_got}"
     );
 }
+#[test]
+fn mono_cell_quantization_quantizes_nnbsp_only_inside_mono_and_skips_when_ascii_only() {
+    assert_eq!(cluster_cell_count("\u{202F}"), Some(1));
+    let narrow_mono = make_advance_font(
+        "TestNarrowNnbspMono",
+        &[('0', 600), ('a', 600), ('b', 600), ('\u{202F}', 180), ('日', 900)],
+    );
+    let mut ts = TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    assert_eq!(ts.add_font_bytes(narrow_mono), vec!["TestNarrowNnbspMono"]);
+    ts.apply_families("Inter", "TestNarrowNnbspMono");
+
+    let style = TextStyle::new(14.0, 400.0);
+    let cell_px = 0.6 * 14.0;
+    let plain = ts.layout_rich("\u{202F}b", &[], style, 1.0, None);
+    let natural_sans_nnbsp = cluster_advance_at(&plain, 0);
+
+    // `U+202F` solely outside an ASCII mono span skips `mono_cell_quantization` and stays unquantized.
+    let calls0 = ts.family_stacks.mono_quant_calls;
+    let outside = ts.layout_rich("a\u{202F}b", &[Span::new(0, 1).mono()], style, 1.0, None);
+    assert_eq!(ts.family_stacks.mono_quant_calls, calls0);
+    assert_eq!(cluster_advance_at(&outside, 1).to_bits(), natural_sans_nnbsp.to_bits());
+
+    // Zero-width format controls alone inside a mono span skip `mono_cell_quantization`.
+    let zw = "a\u{200B}\u{2066}b\u{2069}";
+    let _ = ts.layout_rich(zw, &[Span::new(0, zw.len()).mono()], style, 1.0, None);
+    assert_eq!(ts.family_stacks.mono_quant_calls, calls0);
+
+    // `U+202F` inside a mono span runs `mono_cell_quantization` and is quantized to 1 cell.
+    let inside = ts.layout_rich("a\u{202F}b", &[Span::new(0, 4).mono()], style, 1.0, None);
+    assert_eq!(ts.family_stacks.mono_quant_calls, calls0 + 1);
+    assert!((cluster_advance_at(&inside, 1) - cell_px).abs() < 1e-2);
+
+    // Non-char-boundary mono span endpoint fails closed (does not skip `mono_cell_quantization`).
+    let _ = ts.layout_rich("a\u{202F}b", &[Span::new(0, 2).mono()], style, 1.0, None);
+    assert_eq!(ts.family_stacks.mono_quant_calls, calls0 + 2);
+
+    // When `mono_cell_quantization` runs for mono CJK, non-mono `U+202F` stays unquantized.
+    let mixed = ts.layout_rich("\u{202F}日", &[Span::new(3, 6).mono()], style, 1.0, None);
+    assert_eq!(ts.family_stacks.mono_quant_calls, calls0 + 3);
+    assert_eq!(cluster_advance_at(&mixed, 0).to_bits(), natural_sans_nnbsp.to_bits());
+    assert!((cluster_advance_at(&mixed, 3) - 2.0 * cell_px).abs() < 1e-2);
+}

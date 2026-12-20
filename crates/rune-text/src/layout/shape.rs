@@ -51,8 +51,37 @@ pub(super) fn is_zero_width_format_control(c: char) -> bool {
 }
 
 /// Coalesced UTF-8 byte ranges of invisible zero-width formatting controls in `text`.
-fn zero_spacing_ranges_into(text: &str, ranges: &mut Vec<Range<usize>>) {
+///
+/// When `is_ascii_or_ext_punct` is `true`, only the three 3-byte `PUNCT_CHARS` controls
+/// (`U+200B`, `U+2066`, `U+2069`) can match, so scan bytes directly without `char_indices()`.
+fn zero_spacing_ranges_into(
+    text: &str,
+    is_ascii_or_ext_punct: bool,
+    ranges: &mut Vec<Range<usize>>,
+) {
     ranges.clear();
+    if is_ascii_or_ext_punct {
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let mut i = 0;
+        while i < len {
+            if bytes[i] == 0xE2 && i + 2 < len {
+                if matches!((bytes[i + 1], bytes[i + 2]), (0x80, 0x8B) | (0x81, 0xA6 | 0xA9)) {
+                    let end = i + 3;
+                    match ranges.last_mut() {
+                        Some(last) if last.end == i => last.end = end,
+                        _ => ranges.push(i..end),
+                    }
+                    i = end;
+                } else {
+                    i += 3;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        return;
+    }
     if text.is_ascii() {
         return;
     }
@@ -65,89 +94,6 @@ fn zero_spacing_ranges_into(text: &str, ranges: &mut Vec<Range<usize>>) {
             }
         }
     }
-}
-
-#[inline]
-fn inline_quantized(ascent: f32, descent: f32, line: f32) -> (f32, f32) {
-    let (a, d) = (ascent.round(), descent.round());
-    let over = a + ((line - a - d) / 2.0).floor();
-    (over, line - over)
-}
-
-fn inline_fit_height(a: f32, d: f32, own: f32, over: f32, under: f32) -> Option<f32> {
-    let (o, u) = inline_quantized(a, d, own);
-    if o <= over && u <= under {
-        return None;
-    }
-    let mut k = ((own - a - d) / 2.0).floor();
-    for _ in 0..64 {
-        let low = a + d + 2.0 * k;
-        let h = own.min(under + a + k).min(low + 2.0 - 1.0 / 64.0);
-        if a + k <= over && h >= low + 1e-3 && h > 0.0 {
-            return Some(h);
-        }
-        k -= 1.0;
-    }
-    Some(0.0)
-}
-
-fn predict_mono_fits(
-    text: &str,
-    spans: &[Span],
-    flat_styles: &[crate::SpanStyle],
-    pills: &[super::shape_styles::ShapedPill],
-    style: TextStyle,
-    scale: f32,
-    strut: (f32, f32),
-) -> Vec<(Range<usize>, f32)> {
-    if !spans.iter().any(|s| s.mono) || style.size <= 0.0 || scale <= 0.0 {
-        return Vec::new();
-    }
-    let is_pad_char = |c: char| c.is_whitespace() || is_zero_width_format_control(c);
-    let room = |s: &Span| {
-        !s.mono
-            && s.size.is_some_and(|z| z < style.size)
-            && text
-                .get(s.start as usize..s.end as usize)
-                .is_some_and(|t| !t.is_empty() && t.chars().all(is_pad_char))
-    };
-    let rooms = SpanMap::new(spans.iter().filter(|s| room(s)).map(|s| {
-        ((s.start as usize).min(text.len())..(s.end as usize).min(text.len()), s.size.unwrap())
-    }));
-    if rooms.is_empty() {
-        return Vec::new();
-    }
-    let (ascent, descent) = (strut.0 * style.size * scale, strut.1 * style.size * scale);
-    let line = style.line_px() * scale;
-    let (over, under) = inline_quantized(ascent, descent, line);
-    let mut out: Vec<(Range<usize>, f32)> = Vec::new();
-    rooms.for_each_in(0..text.len(), |r, sz_opt| {
-        let Some(sz_pt) = sz_opt else { return };
-        if pills.iter().any(|p| p.stands.is_some() && p.range.start < r.end && r.start < p.range.end) {
-            return;
-        }
-        let size = sz_pt * scale;
-        if size > style.size * scale + 1e-3 {
-            return;
-        }
-        let own = line / (style.size * scale) * size;
-        let Some(fit_px) = inline_fit_height((strut.0 * size).round(), (strut.1 * size).round(), own, over, under) else {
-            return;
-        };
-        let lh = fit_px / scale;
-        match out.last_mut() {
-            Some((last, v)) if last.end == r.start && *v == lh => last.end = r.end,
-            _ => out.push((r, lh)),
-        }
-    });
-    out.retain(|(r, _)| {
-        !flat_styles.iter().any(|s| {
-            s.span_line_height_mode().is_some_and(|m| m != LineHeightMode::Relative)
-                && (s.start() as usize) < r.end
-                && r.start < (s.end() as usize)
-        })
-    });
-    out
 }
 
 fn dw_nearest_weight(wanted: f32, weights: impl Iterator<Item = f32>) -> Option<f32> {

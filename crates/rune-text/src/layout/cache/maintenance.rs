@@ -472,6 +472,10 @@ impl TextSystem {
             self.font_state.primary_axes.clear();
         }
         shrink_map(&mut self.font_state.primary_axes, 32);
+        if self.font_state.primary_extents.len() > 64 {
+            self.font_state.primary_extents.clear();
+        }
+        shrink_map(&mut self.font_state.primary_extents, 32);
         if self.font_state.primary_family_features.len() > 64 {
             self.font_state.primary_family_features.clear();
         }

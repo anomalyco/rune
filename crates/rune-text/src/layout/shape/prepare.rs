@@ -137,33 +137,65 @@ impl TextSystem {
                 || self.face_family_features(&blob, idx).as_deref().unwrap_or(&[])
                     == predicted.unwrap_or(&[]))
     }
-    /// Checks whether any shaped run requires `exact_spacings` (an AAT `trak` table or a
-    /// zero-size run with non-zero `base_spacing`), iterating Stage-1 `shaped.runs` (`O(R)`)
-    /// instead of wrapped visual lines (`O(L)`).
+    /// Whether `layout_with_scratch` can skip `load_fallbacks` (and CJK override loading) for a
+    /// paragraph whose non-ASCII scalars are limited to `U+200B`/`U+2066`/`U+2069` and covered
+    /// `U+202F`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn should_skip_fallbacks(
+        &mut self,
+        scan: TextScanFlags,
+        only_ext_fmt: bool,
+        ext_nnbsp_bit: u16,
+        flat_styles: &[crate::SpanStyle],
+        style: TextStyle,
+        has_mono_span: bool,
+    ) -> bool {
+        scan.is_ascii
+            || (only_ext_fmt
+                && ((scan.ext_punct_mask & ext_nnbsp_bit) == 0
+                    || (self.font_state.script_fallbacks.is_empty()
+                        && flat_styles.iter().all(|s| s.span_family().is_none())
+                        && !self.font_state.needs_segoe_upgrade_check()
+                        && self.font_state.active_covers_nnbsp_cached(
+                            (&self.sans, &self.mono),
+                            style.family,
+                            style.weight,
+                            style.italic,
+                            false,
+                        )
+                        && (!has_mono_span
+                            || style.family == Family::Mono
+                            || self.font_state.active_covers_nnbsp_cached(
+                                (&self.sans, &self.mono),
+                                style.family,
+                                style.weight,
+                                style.italic,
+                                true,
+                            )))))
+    }
+
+    /// Checks whether any shaped face carries an AAT `trak` table (`O(F)`) or (only when
+    /// `base_spacing.abs() > 1e-4`) any non-empty shaped run has `font_size / scale <= 0.0`.
     pub(super) fn runs_need_exact_spacing(
         &mut self,
         layout: &BrokenParagraph,
         base_spacing: f32,
+        scale: f32,
     ) -> bool {
-        let mut last_face: Option<(u64, u32)> = None;
-        for run in &layout.shaped.runs {
-            if run.font_size <= 0.0 {
-                if base_spacing != 0.0 {
-                    return true;
-                }
-                continue;
-            }
-            let f = &layout.shaped.faces[run.face_id as usize];
-            let face = (f.blob.id(), f.index);
-            if last_face == Some(face) {
-                continue;
-            }
-            if self.font_state.traks.has_trak(&f.blob, f.index) {
-                return true;
-            }
-            last_face = Some(face);
+        if layout
+            .shaped
+            .faces
+            .iter()
+            .any(|f| self.font_state.traks.has_trak(&f.blob, f.index))
+        {
+            return true;
         }
-        false
+        base_spacing.abs() > 1e-4
+            && layout
+                .shaped
+                .runs
+                .iter()
+                .any(|r| r.byte_start < r.byte_end && r.font_size / scale <= 0.0)
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn predict_spacing(
