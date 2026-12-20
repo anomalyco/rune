@@ -197,6 +197,7 @@ impl Change {
 
     /// Folds one subsequent replacement (in this step's after-document coordinates) into `self`,
     /// reading `mid(s, e)` only across contiguous overlapping or touching hunk clusters.
+    #[inline]
     pub(crate) fn join_parts<S: AsRef<str>>(
         &mut self,
         next_at: usize,
@@ -206,24 +207,53 @@ impl Change {
         next_shifts: &[TransformShift],
         mid: impl FnMut(usize, usize) -> S,
     ) {
-        let single = [HunkSlice { at: next_at, removed: next_rem, inserted: next_ins }];
-        let next_hunks = if next_rem == next_ins { &[][..] } else { &single[..] };
-        self.join_hunk_slice(next_hunks, next_len, next_shifts, mid);
+        let mut mid = MidAdapter(mid, std::marker::PhantomData::<fn() -> S>);
+        self.join_single_dyn(
+            HunkSlice { at: next_at, removed: next_rem, inserted: next_ins },
+            next_len,
+            next_shifts,
+            &mut mid,
+        );
     }
 
     /// `next`, from this step's document after, folded into this step: one step from this one's
     /// before to `next`'s after. `mid(s, e)` returns bytes of the intermediate document in `s..e`
     /// only for overlapping or touching clusters, never across untouched gaps.
+    #[inline]
     pub(crate) fn join_with<S: AsRef<str>>(
         &mut self,
         next: Change,
         mid: impl FnMut(usize, usize) -> S,
     ) {
+        let mut mid = MidAdapter(mid, std::marker::PhantomData::<fn() -> S>);
+        self.join_change_hunks(&next, &mut mid);
+        drop(mid);
+        self.after = next.after;
+    }
+
+    fn join_single_dyn(
+        &mut self,
+        single: HunkSlice<'_>,
+        next_len: usize,
+        next_shifts: &[TransformShift],
+        mid: &mut dyn MidSpan,
+    ) {
+        let next_hunks = if single.removed == single.inserted {
+            &[][..]
+        } else {
+            std::slice::from_ref(&single)
+        };
+        self.join_hunk_slice(next_hunks, next_len, next_shifts, mid);
+    }
+
+    fn join_change_hunks(&mut self, next: &Change, mid: &mut dyn MidSpan) {
         if next.extra.is_empty() {
-            self.join_parts(
-                next.at,
-                next.removed.as_str(),
-                next.inserted.as_str(),
+            self.join_single_dyn(
+                HunkSlice {
+                    at: next.at,
+                    removed: next.removed.as_str(),
+                    inserted: next.inserted.as_str(),
+                },
                 next.lens[1],
                 &next.shifts,
                 mid,
@@ -233,15 +263,14 @@ impl Change {
                 next.hunks().filter(|h| h.removed != h.inserted).collect();
             self.join_hunk_slice(&next_hunks, next.lens[1], &next.shifts, mid);
         }
-        self.after = next.after;
     }
 
-    fn join_hunk_slice<S: AsRef<str>>(
+    fn join_hunk_slice(
         &mut self,
         next_hunks: &[HunkSlice<'_>],
         next_len: usize,
         next_shifts: &[TransformShift],
-        mid: impl FnMut(usize, usize) -> S,
+        mid: &mut dyn MidSpan,
     ) {
         self.merge_shifts(next_hunks, next_shifts);
         if !next_hunks.is_empty() {
@@ -340,10 +369,27 @@ impl Change {
     }
 }
 
-fn compose_hunks<S: AsRef<str>>(
+trait MidSpan {
+    fn read(&mut self, s: usize, e: usize, f: &mut dyn FnMut(&str));
+}
+
+struct MidAdapter<F, S>(F, std::marker::PhantomData<fn() -> S>);
+
+impl<F, S> MidSpan for MidAdapter<F, S>
+where
+    F: FnMut(usize, usize) -> S,
+    S: AsRef<str>,
+{
+    fn read(&mut self, s: usize, e: usize, f: &mut dyn FnMut(&str)) {
+        let mid_buf = (self.0)(s, e);
+        f(mid_buf.as_ref());
+    }
+}
+
+fn compose_hunks(
     old: Vec<Hunk>,
     next: &[HunkSlice<'_>],
-    mut mid: impl FnMut(usize, usize) -> S,
+    mid: &mut dyn MidSpan,
 ) -> Vec<Hunk> {
     let mut out = Vec::with_capacity(old.len() + next.len());
     let mut old_iter = old.into_iter().peekable();
@@ -412,11 +458,23 @@ fn compose_hunks<S: AsRef<str>>(
                     break;
                 }
 
-                let mid_buf = (win_s < win_e).then(|| mid(win_s, win_e));
-                let mid_str: &str = mid_buf.as_ref().map_or("", S::as_ref);
-                if let Some(merged) =
-                    merge_cluster(win_s, win_e, m_delta_0, mid_str, &cluster, &next[k0..k])
-                {
+                let merged = if win_s < win_e {
+                    let mut out_hunk = None;
+                    mid.read(win_s, win_e, &mut |mid_str: &str| {
+                        out_hunk = merge_cluster(
+                            win_s,
+                            win_e,
+                            m_delta_0,
+                            mid_str,
+                            &cluster,
+                            &next[k0..k],
+                        );
+                    });
+                    out_hunk
+                } else {
+                    merge_cluster(win_s, win_e, m_delta_0, "", &cluster, &next[k0..k])
+                };
+                if let Some(merged) = merged {
                     out.push(merged);
                 }
             }

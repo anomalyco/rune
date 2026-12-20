@@ -208,11 +208,12 @@ macro_rules! impl_line_deco_pair {
     };
 }
 
+enum DecoSink<'a> { Plain(&'a mut Vec<Deco>), Painted(&'a mut Vec<PaintedDeco>) }
 impl TextSystem {
     /// Backgrounds and underlines for `spans` (device px, layout top-left at `origin`). Touching
     /// runs with the same background merge into one rect rounded by [`SPAN_RADIUS`].
     pub fn decorations(&self, layout: &BrokenParagraph, spans: &[Span], scale: f32, origin: [f32; 2], out: &mut Vec<Deco>) {
-        self.decorations_into(layout, 0..layout.len(), spans, &[], SPAN_RADIUS, scale, origin, out);
+        self.decorations_into(layout, 0..layout.len(), spans, &[], SPAN_RADIUS, scale, origin, DecoSink::Plain(out));
     }
 
     /// [`Self::decorations`] with backgrounds rounded by `radius` points, plus inset border
@@ -223,7 +224,7 @@ impl TextSystem {
         &self, layout: &BrokenParagraph, spans: &[Span], rings: &[(u32, u32, Color, f32)],
         radius: f32, scale: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>,
     ) {
-        self.decorations_into(layout, 0..layout.len(), spans, rings, radius, scale, origin, out);
+        self.decorations_into(layout, 0..layout.len(), spans, rings, radius, scale, origin, DecoSink::Painted(out));
     }
 
     /// Like [`Self::decorations_with_rings`], restricted to visual lines inside `lines`.
@@ -233,13 +234,13 @@ impl TextSystem {
         &self, layout: &BrokenParagraph, lines: std::ops::Range<usize>, spans: &[Span], rings: &[(u32, u32, Color, f32)],
         radius: f32, scale: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>,
     ) {
-        self.decorations_into(layout, lines, spans, rings, radius, scale, origin, out);
+        self.decorations_into(layout, lines, spans, rings, radius, scale, origin, DecoSink::Painted(out));
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn decorations_into<D: Decoration>(
+    fn decorations_into(
         &self, layout: &BrokenParagraph, lines: std::ops::Range<usize>, spans: &[Span], rings: &[(u32, u32, Color, f32)],
-        radius: f32, scale: f32, origin: [f32; 2], out: &mut Vec<D>,
+        radius: f32, scale: f32, origin: [f32; 2], mut out: DecoSink<'_>,
     ) {
         if lines.is_empty() {
             return;
@@ -301,7 +302,7 @@ impl TextSystem {
                     let start = (rr.start as u32).max(s.start).min(s.end);
                     let end = (rr.end as u32).min(s.end).max(start);
                     let merge_idx = last_bg.and_then(|(i, last_base, prev_x1)| {
-                        let (d, old_ring) = out[i].paint();
+                        let (d, old_ring) = match &mut out { DecoSink::Plain(v) => v[i].paint(), DecoSink::Painted(v) => v[i].paint() };
                         ((last_base - run_base).abs() < 0.5
                             && d.color == bg && old_ring == ring
                             && (d.radius - radius).abs() < 1e-3
@@ -311,18 +312,16 @@ impl TextSystem {
                             .then_some(i)
                     });
                     if let Some(prev_idx) = merge_idx {
-                        let painted = &mut out[prev_idx];
-                        let (d, _) = painted.paint();
-                        if rect[2] > d.rect[2] {
-                            (d.rect[1], d.rect[3]) = (rect[1], rect[3]);
-                        }
+                        let (d, _) = match &mut out { DecoSink::Plain(v) => v[prev_idx].paint(), DecoSink::Painted(v) => v[prev_idx].paint() };
+                        if rect[2] > d.rect[2] { (d.rect[1], d.rect[3]) = (rect[1], rect[3]); }
                         d.rect[2] = rect[0] + rect[2] - d.rect[0];
-                        painted.extend_to(byte);
-                        painted.extend_text_range(start, end);
+                        if let DecoSink::Painted(v) = &mut out { v[prev_idx].extend_to(byte); v[prev_idx].extend_text_range(start, end); }
                         last_bg = Some((prev_idx, run_base, x0 + w));
                     } else {
-                        last_bg = Some((out.len(), run_base, x0 + w));
-                        out.push(D::new_on_line(Deco { rect, color: bg, radius }, ring, byte, start, end, li as u32));
+                        let deco = Deco { rect, color: bg, radius };
+                        let idx = match &out { DecoSink::Plain(v) => v.len(), DecoSink::Painted(v) => v.len() };
+                        last_bg = Some((idx, run_base, x0 + w));
+                        match &mut out { DecoSink::Plain(v) => v.push(deco), DecoSink::Painted(v) => v.push(PaintedDeco::new_on_line(deco, ring, byte, start, end, li as u32)) }
                     }
                 }
                 if let Some(uc) = s.underline.filter(|c| c.a > 0.0) {
@@ -333,7 +332,8 @@ impl TextSystem {
                     let byte = (rr.end as u32).min(s.end).saturating_sub(1);
                     let b_start = (rr.start as u32).max(s.start).min(s.end);
                     let b_end = (rr.end as u32).min(s.end).max(b_start);
-                    out.push(D::new_line_on_line(Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 }, byte, b_start, b_end, li as u32));
+                    let deco = Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 };
+                    match &mut out { DecoSink::Plain(v) => v.push(deco), DecoSink::Painted(v) => v.push(PaintedDeco::new_line_on_line(deco, byte, b_start, b_end, li as u32)) }
                 }
             }
         }

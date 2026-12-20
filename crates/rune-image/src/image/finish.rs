@@ -403,27 +403,36 @@ impl Image {
     // Pixels (and, under a GPU budget with a live uploader, the device-shared tail) are published
     // before `ready` flips true so `is_ready` (and `wait` when a GPU uploader is live) never
     // observes an undrawable image, and windows wake once when ready.
+    #[inline]
     pub(crate) fn finish(&self, decoded: Result<Decoded, impl Into<DecodeFailure>>) {
-        if let FinishPending::Ready(pending) = self.finish_inner(decoded, false, false, false) {
-            pending.complete(None);
-        }
+        self.finish_ready_inner(decoded.map_err(Into::into), false);
     }
 
     /// Publishes an initial stale persistent decode into [`DecodedSlot::Swappable`] so a follow-up
     /// [`Image::replace_decoded`] drops it cleanly without retaining the stale allocation.
     #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+    #[inline]
     pub(crate) fn finish_swappable(&self, decoded: Result<Decoded, impl Into<DecodeFailure>>) {
-        if let FinishPending::Ready(pending) = self.finish_inner(decoded, false, false, true) {
+        self.finish_ready_inner(decoded.map_err(Into::into), true);
+    }
+
+    fn finish_ready_inner(&self, decoded: Result<Decoded, DecodeFailure>, swappable: bool) {
+        if let FinishPending::Ready(pending) = self.finish_inner(decoded, false, false, swappable) {
             pending.complete(None);
         }
     }
 
     /// Synchronous `ImageCache` completion (`Blocks` or inline `Rgba <= 64x64`): returns `true`
     /// when a GPU budget is active and tail publication + `ready` flip must run off-thread.
+    #[inline]
     pub(crate) fn finish_sync_for_cache(
         &self,
         decoded: Result<Decoded, impl Into<DecodeFailure>>,
     ) -> bool {
+        self.finish_sync_for_cache_inner(decoded.map_err(Into::into))
+    }
+
+    fn finish_sync_for_cache_inner(&self, decoded: Result<Decoded, DecodeFailure>) -> bool {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let defer = self.0.gpu_budget_active();
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -443,29 +452,31 @@ impl Image {
     /// fires `waker` once when `ready` flips true, and notifies `Image::wait` waiters strictly
     /// after `waker` returns.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[inline]
     pub(crate) fn finish_from_worker(
         self,
         decoded: Result<Decoded, impl Into<DecodeFailure>>,
         waker: &rune_core::Waker,
     ) {
-        self.finish_from_worker_inner(decoded, waker, false);
+        self.finish_from_worker_inner(decoded.map_err(Into::into), waker, false);
     }
 
     /// Like [`Self::finish_from_worker`], storing the initial decode in
     /// [`DecodedSlot::Swappable`] so stale-while-revalidate drops it cleanly on replacement.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[inline]
     pub(crate) fn finish_swappable_from_worker(
         self,
         decoded: Result<Decoded, impl Into<DecodeFailure>>,
         waker: &rune_core::Waker,
     ) {
-        self.finish_from_worker_inner(decoded, waker, true);
+        self.finish_from_worker_inner(decoded.map_err(Into::into), waker, true);
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn finish_from_worker_inner(
         self,
-        decoded: Result<Decoded, impl Into<DecodeFailure>>,
+        decoded: Result<Decoded, DecodeFailure>,
         waker: &rune_core::Waker,
         swappable: bool,
     ) {
@@ -489,7 +500,7 @@ impl Image {
     #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(unused_variables))]
     fn finish_inner(
         &self,
-        decoded: Result<Decoded, impl Into<DecodeFailure>>,
+        decoded: Result<Decoded, DecodeFailure>,
         on_worker: bool,
         defer_sync_tail: bool,
         swappable: bool,
@@ -533,7 +544,7 @@ impl Image {
             }
             (Err(err), reload) => {
                 drop(reload);
-                (Err(err.into()), false, false, BudgetTailPublish::NotBudgeted)
+                (Err(err), false, false, BudgetTailPublish::NotBudgeted)
             }
         };
         if self.0.decoded.set(slot).is_err() {

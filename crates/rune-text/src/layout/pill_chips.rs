@@ -88,7 +88,7 @@ pub fn pill_chips(
     out: &mut Vec<PaintedDeco>,
     icons: &mut Vec<(&'static Icon, u32, [f32; 2], Option<Color>)>,
 ) {
-    pill_chips_into(layout, 0..layout.len(), pills, size, scale, origin, bg, out, |pi| icons.push((pi.icon, pi.px, pi.at, pi.fg)), None);
+    pill_chips_into(layout, 0..layout.len(), pills, size, scale, origin, bg, out, &mut |pi: PillIcon| icons.push((pi.icon, pi.px, pi.at, pi.fg)), None);
 }
 
 /// `pill_chips` also collecting any leading full-colour Pixels images and per-pill icon animation
@@ -107,7 +107,7 @@ pub fn pill_chips_with_images(
     images: &mut Vec<(rune_image::pixels::Pixels, f32, [f32; 2])>,
 ) {
     let mut keyed = Vec::new();
-    pill_chips_into(layout, 0..layout.len(), pills, size, scale, origin, bg, out, |pi| icons.push(pi), Some(&mut keyed));
+    pill_chips_into(layout, 0..layout.len(), pills, size, scale, origin, bg, out, &mut |pi: PillIcon| icons.push(pi), Some(&mut keyed));
     images.extend(keyed.into_iter().map(|(pixels, px, at, _)| (pixels, px, at)));
 }
 
@@ -126,7 +126,7 @@ pub fn pill_chips_with_images_in_lines(
     icons: &mut Vec<PillIcon>,
     images: &mut Vec<(rune_image::pixels::Pixels, f32, [f32; 2], u32)>,
 ) {
-    pill_chips_into(layout, lines, pills, size, scale, origin, bg, out, |pi| icons.push(pi), Some(images));
+    pill_chips_into(layout, lines, pills, size, scale, origin, bg, out, &mut |pi: PillIcon| icons.push(pi), Some(images));
 }
 
 struct ChipGeom {
@@ -141,38 +141,56 @@ struct ChipGeom {
     end_byte: u32,
 }
 
-fn for_each_pill_geom(
-    line: &LineView<'_>,
-    pills: &[PillChip],
+#[derive(Clone, Copy)]
+struct PillLayout {
     pm: PillMetrics,
     size: f32,
     scale: f32,
     origin: [f32; 2],
-    mut f: impl FnMut(usize, &PillChip, bool, ChipGeom),
+}
+
+struct PillGeomScratch<'a> {
+    boxes: Vec<InlineBoxView<'a>>,
+    starts: Vec<(usize, Option<usize>)>,
+}
+
+fn for_each_pill_geom<'a>(
+    line: LineView<'a>,
+    pills: &[PillChip],
+    ctx: PillLayout,
+    scratch: &mut PillGeomScratch<'a>,
+    f: &mut dyn FnMut(usize, &PillChip, bool, ChipGeom),
 ) {
+    let PillLayout { pm, size, scale, origin } = ctx;
     let m = line.metrics();
-    let boxes: Vec<InlineBoxView<'_>> = line
-        .items()
-        .filter_map(|it| match it {
-            PositionedItem::InlineBox(b) if b.id & PILL_BOX != 0 => Some(b),
-            _ => None,
-        })
-        .collect();
+    scratch.boxes.clear();
+    scratch.boxes.extend(line.items().filter_map(|it| match it {
+        PositionedItem::InlineBox(b) if b.id & PILL_BOX != 0 => Some(b),
+        _ => None,
+    }));
     // Pills whose chip starts on this line, then those whose label wrapped onto it.
-    let mut starts: Vec<(usize, Option<&InlineBoxView<'_>>)> =
-        boxes.iter().filter(|b| b.id & 1 == 0).map(|b| (pill_index(b.id), Some(b))).collect();
+    scratch.starts.clear();
+    scratch.starts.extend(
+        scratch
+            .boxes
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.id & 1 == 0)
+            .map(|(bi, b)| (pill_index(b.id), Some(bi))),
+    );
     let text = line.text_range();
     for (i, p) in pills.iter().enumerate() {
         let inside = (p.start as usize) < text.start && text.start < p.end as usize;
-        if inside && !starts.iter().any(|s| s.0 == i) {
-            starts.push((i, None));
+        if inside && !scratch.starts.iter().any(|s| s.0 == i) {
+            scratch.starts.push((i, None));
         }
     }
     let line_end = m.inline_min_coord + m.offset + m.advance - m.hanging_advance;
-    for (i, lead) in starts {
+    for &(i, lead_idx) in &scratch.starts {
+        let lead = lead_idx.map(|bi| &scratch.boxes[bi]);
         let Some(pill) = pills.get(i).filter(|p| p.bare.is_none()) else { continue };
         let id = PILL_BOX | (i as u64) << 1;
-        let trail = boxes.iter().find(|b| b.id == id | 1);
+        let trail = scratch.boxes.iter().find(|b| b.id == id | 1);
         let (mut asc, mut desc, mut gr_x0, mut gr_x1) = (0.0f32, 0.0f32, f32::INFINITY, f32::NEG_INFINITY);
         for item in line.items() {
             if let PositionedItem::GlyphRun(gr) = item {
@@ -259,13 +277,14 @@ pub fn pill_chip_boxes(
     if lines.is_empty() || pills.iter().all(|p| p.bare.is_some()) {
         return;
     }
-    let pm = PillMetrics::new(size);
+    let ctx = PillLayout { pm: PillMetrics::new(size), size, scale, origin };
+    let mut scratch = PillGeomScratch { boxes: Vec::new(), starts: Vec::new() };
     for li in lines.start..lines.end.min(layout.len()) {
         let Some(line) = layout.get(li) else { continue };
         let m = line.metrics();
         let line_y0 = origin[1] + m.block_min_coord.min(m.content_block_min_coord);
         let line_y1 = origin[1] + m.block_max_coord.max(m.content_block_max_coord);
-        for_each_pill_geom(&line, pills, pm, size, scale, origin, |i, _pill, _has_lead, g| {
+        for_each_pill_geom(line, pills, ctx, &mut scratch, &mut |i: usize, _pill: &PillChip, _has_lead: bool, g: ChipGeom| {
             if g.rect[2] > 0.0 && g.rect[3] > 0.0 {
                 out.push((
                     i,
@@ -291,16 +310,17 @@ fn pill_chips_into(
     origin: [f32; 2],
     bg: Color,
     out: &mut Vec<PaintedDeco>,
-    mut push_icon: impl FnMut(PillIcon),
+    push_icon: &mut dyn FnMut(PillIcon),
     mut images: Option<&mut Vec<(rune_image::pixels::Pixels, f32, [f32; 2], u32)>>,
 ) {
     if pills.is_empty() || lines.is_empty() {
         return;
     }
-    let pm = PillMetrics::new(size);
+    let ctx = PillLayout { pm: PillMetrics::new(size), size, scale, origin };
+    let mut scratch = PillGeomScratch { boxes: Vec::new(), starts: Vec::new() };
     for li in lines.start..lines.end.min(layout.len()) {
         let Some(line) = layout.get(li) else { continue };
-        for_each_pill_geom(&line, pills, pm, size, scale, origin, |_i, pill, has_lead, g| {
+        for_each_pill_geom(line, pills, ctx, &mut scratch, &mut |_i: usize, pill: &PillChip, has_lead: bool, g: ChipGeom| {
             let radius_pt = pill.radius.map_or(5.0, |r| if r.is_finite() && r > 0.0 { r } else { 0.0 });
             let ring = pill.ring.and_then(|(c, w)| (w > 0.0 && w.is_finite()).then_some((c, w * scale)));
             let radius = (radius_pt * scale).min(g.rect[2].min(g.rect[3]) * 0.5);
