@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use super::chunks::Chunk;
 use super::prepared::{ProvidedHighlights, row_line_in};
-use super::{DiffMode, DiffState, FileUi, Gap, Row};
+use super::{DiffMode, DiffState, FileUi, Gap, GapsCsr, Row};
 use crate::diff::{FileDiff, LineKind, LineRef, Side, SplitRow};
 use crate::syntax::Highlight;
 
@@ -205,7 +205,7 @@ impl DiffState {
         let line_in = |h: usize| -> Option<&str> {
             let hunk = hunks.get(h)?;
             let off = u64::from(n).checked_sub(hunk.first_u64(side))?;
-            let &i = self.side_lines[f][h][side as usize].get(usize::try_from(off).ok()?)?;
+            let &i = self.side_lines.hunk(f, h, side as usize).get(usize::try_from(off).ok()?)?;
             hunk.lines.get(i as usize).map(|l| l.text.as_str())
         };
         let n64 = u64::from(n);
@@ -592,7 +592,7 @@ impl DiffState {
 pub(super) fn build_layout(
     files: &[FileDiff],
     ui: &[FileUi],
-    gaps: &[Vec<Gap>],
+    gaps: &GapsCsr,
     mode: DiffMode,
     only: Option<usize>,
     edit: Option<(usize, u32, u32)>,
@@ -753,23 +753,21 @@ fn key_kind_n(files: &[FileDiff], r: Row) -> (DiffKeyKind, u32) {
     }
 }
 
-/// The unchanged ranges before each hunk of `f` and after its last (incorporating `ext_new_len`
-/// when external whole-file text is attached to a patch-only diff).
-pub(super) fn gaps_with_len(f: &FileDiff, ext_new_len: Option<u32>) -> Vec<Gap> {
-    let mut out = Vec::with_capacity(f.hunks.len() + 1);
+/// Emits the unchanged ranges before each hunk of `f` and after its last (`f.hunks.len() + 1`
+/// items, incorporating `ext_new_len` when external whole-file text is attached to a patch-only diff).
+pub(super) fn for_each_gap(f: &FileDiff, ext_new_len: Option<u32>, mut emit: impl FnMut(Gap)) {
     let max_end = f.old_len().map(|n| u64::from(n) + 1);
     let clamp = |v: u64| v.min(u64::from(u32::MAX)) as u32;
     let (mut old, mut new) = (1u64, 1u64);
     for h in &f.hunks {
         let first = h.first_u64(Side::Old);
         let target = max_end.map_or(first, |limit| first.min(limit));
-        out.push(Gap { old: clamp(old), new: clamp(new), len: Some(clamp(target.saturating_sub(old))) });
+        emit(Gap { old: clamp(old), new: clamp(new), len: Some(clamp(target.saturating_sub(old))) });
         old = h.end_u64(Side::Old);
         new = h.end_u64(Side::New);
     }
     let tail = max_end
         .map(|limit| clamp(limit.saturating_sub(old)))
         .or_else(|| ext_new_len.map(|n| clamp((u64::from(n) + 1).saturating_sub(new))));
-    out.push(Gap { old: clamp(old), new: clamp(new), len: if f.hunks.is_empty() { Some(0) } else { tail } });
-    out
+    emit(Gap { old: clamp(old), new: clamp(new), len: if f.hunks.is_empty() { Some(0) } else { tail } });
 }
