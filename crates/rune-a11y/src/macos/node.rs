@@ -44,6 +44,20 @@ use actions::selector_allowed;
 use text::to_ns_rect;
 pub(crate) use text::view_point_from_ns_point;
 
+struct Once<F, T>(Option<F>, Option<T>);
+trait ResolveCb { fn call(&mut self, node: &NodeRef<'_>, tree: &A11yTree, context: &Rc<Context>); }
+impl<F: FnOnce(&NodeRef<'_>, &A11yTree, &Rc<Context>) -> T, T> ResolveCb for Once<F, T> {
+    fn call(&mut self, node: &NodeRef<'_>, tree: &A11yTree, context: &Rc<Context>) {
+        self.1 = Some(self.0.take().unwrap()(node, tree, context));
+    }
+}
+trait ActionCb { fn call(&mut self, node: &NodeRef<'_>, tree: &A11yTree) -> Option<ActionRequest>; }
+impl<F: FnOnce(&NodeRef<'_>, &A11yTree) -> Option<ActionRequest>> ActionCb for Option<F> {
+    fn call(&mut self, node: &NodeRef<'_>, tree: &A11yTree) -> Option<ActionRequest> {
+        self.take().unwrap()(node, tree)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct PlatformNodeIvars {
     pub(super) context: Weak<Context>,
@@ -723,42 +737,54 @@ impl PlatformNode {
         }
     }
 
+    #[inline]
     pub(super) fn resolve_with_context<F, T>(&self, f: F) -> Option<T>
     where
         F: FnOnce(&NodeRef<'_>, &A11yTree, &Rc<Context>) -> T,
     {
-        if !self.on_main_thread() {
-            return None;
-        }
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let ivars = self.try_ivars()?;
-            let context = ivars.context.upgrade()?;
-            super::adapter::note_ax_query(&context.last_ax_query_ms);
-            let tree = context.read_tree();
-            let node = tree.node_by_id(ivars.node_id)?;
-            Some(f(&node, &tree, &context))
-        }))
-        .ok()
-        .flatten()
+        let mut state = Once(Some(f), None);
+        if self.resolve_with_context_dyn(&mut state) { state.1 } else { None }
     }
 
+    #[inline(never)]
+    fn resolve_with_context_dyn(&self, cb: &mut dyn ResolveCb) -> bool {
+        if !self.on_main_thread() {
+            return false;
+        }
+        matches!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let ivars = self.try_ivars()?;
+                let context = ivars.context.upgrade()?;
+                super::adapter::note_ax_query(&context.last_ax_query_ms);
+                let tree = context.read_tree();
+                let node = tree.node_by_id(ivars.node_id)?;
+                cb.call(&node, &tree, &context);
+                Some(())
+            })),
+            Ok(Some(()))
+        )
+    }
+
+    #[inline]
     pub(super) fn resolve<F, T>(&self, f: F) -> Option<T>
     where
         F: FnOnce(&NodeRef<'_>) -> T,
-    {
-        self.resolve_with_context(|node, _, _| f(node))
-    }
+    { self.resolve_with_context(|node, _, _| f(node)) }
 
     /// Resolves an [`ActionRequest`] under the tree read lock, drops the guard, and dispatches
     /// the action callback lock-free inside `catch_unwind` so re-entrant handlers mutating
     /// [`crate::SharedA11yTree`] cannot deadlock and panics cannot unwind across Objective-C FFI.
+    #[inline]
     pub(super) fn resolve_action<F>(&self, f: F) -> bool
     where
         F: FnOnce(&NodeRef<'_>, &A11yTree) -> Option<ActionRequest>,
-    {
+    { self.resolve_action_dyn(&mut Some(f)) }
+
+    #[inline(never)]
+    fn resolve_action_dyn(&self, cb: &mut dyn ActionCb) -> bool {
         let Some((context, request)) = self
             .resolve_with_context(|node, tree, context| {
-                f(node, tree).map(|req| (Rc::clone(context), req))
+                cb.call(node, tree).map(|req| (Rc::clone(context), req))
             })
             .flatten()
         else {

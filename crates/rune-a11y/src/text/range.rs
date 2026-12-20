@@ -2,6 +2,7 @@
 
 use core::cmp::Ordering;
 use core::fmt;
+use core::ops::ControlFlow;
 
 use crate::geometry::{Point, Rect};
 use crate::model::NodeId;
@@ -103,10 +104,24 @@ impl<'a> TextRange<'a> {
         None
     }
 
+    #[inline]
     pub fn traverse_text<F, T>(&self, mut f: F) -> Option<T>
     where
         F: FnMut(&NodeRef<'a>, &str) -> Option<T>,
     {
+        let mut out = None;
+        self.traverse_text_dyn(&mut |node, s| match f(node, s) {
+            Some(value) => {
+                out = Some(value);
+                ControlFlow::Break(())
+            }
+            None => ControlFlow::Continue(()),
+        });
+        out
+    }
+
+    #[inline(never)]
+    fn traverse_text_dyn(&self, f: &mut dyn FnMut(&NodeRef<'a>, &str) -> ControlFlow<()>) {
         let end_pos = if self.is_degenerate() { self.start } else { self.end };
         let is_masked = self.node.text_runs_need_masking();
         let mut masked = String::new();
@@ -131,7 +146,7 @@ impl<'a> TextRange<'a> {
                     PASSWORD_MASKING_CHARACTER,
                     end_idx.saturating_sub(start_idx),
                 ));
-                return f(node, &masked);
+                return f(node, &masked).break_value();
             }
             let value = node.data().value().unwrap_or_default();
             let s = if start_idx >= end_idx {
@@ -147,8 +162,8 @@ impl<'a> TextRange<'a> {
                         .sum::<usize>();
                 value.get(b0..b1).unwrap_or_default()
             };
-            f(node, s)
-        })
+            f(node, s).break_value()
+        });
     }
 
     pub fn write_text<W: fmt::Write>(&self, mut writer: W) -> fmt::Result {
