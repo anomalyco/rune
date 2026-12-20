@@ -196,6 +196,16 @@ impl Uploads {
         self.spatial.as_deref().is_some_and(|sp| sp.active_len > 1)
     }
 
+    /// Returns the active prefix of the CPU [`SpatialNode`] shadow table (`nodes[0]` is always
+    /// [`SpatialNode::IDENTITY`], and every slot `>= len()` is implicitly `IDENTITY`).
+    #[cfg_attr(not(any(feature = "uber-shaders", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn active_spatial_nodes(&self) -> &[SpatialNode] {
+        self.spatial
+            .as_deref()
+            .map_or(&[], |sp| &sp.nodes[..sp.active_len.min(MAX_SPATIAL_NODES)])
+    }
+
     /// Returns `(opaque_unsafe, unfaded_unsafe, image_fast_unsafe)` summarizing whether any active
     /// spatial slot disqualifies `rect_opaque`, `rect_fast` / `glyph_compact*_unfaded`, or
     /// `image_fast`, respectively.
@@ -561,5 +571,43 @@ mod tests {
         assert!(!uploads.resolve_compact_unfaded(true, true, &mixed_opacity, 0..4));
         // Subrange excluding the disqualifying slot stays unfaded.
         assert!(uploads.resolve_compact_unfaded(true, true, &mixed_fade, 0..2));
+    }
+
+    #[test]
+    fn active_spatial_nodes_reflects_prefix_identity_and_shrink() {
+        let mut uploads = Uploads::default();
+        assert!(uploads.active_spatial_nodes().is_empty());
+
+        let bogus_zero = SpatialNode {
+            offset: [99.0, -42.0],
+            opacity: 0.0,
+            ..SpatialNode::IDENTITY
+        };
+        let n1 = SpatialNode {
+            offset: [8.0, 16.0],
+            ..SpatialNode::IDENTITY
+        };
+        let n2 = SpatialNode {
+            offset: [-4.0, 12.0],
+            clip: [0.0, 0.0, 120.0, 80.0],
+            ..SpatialNode::IDENTITY
+        };
+        let mut sp = SpatialUploadState::new();
+        sp.update(&[bogus_zero, n1, n2]);
+        uploads.spatial = Some(Box::new(sp));
+        assert_eq!(uploads.active_spatial_nodes(), &[SpatialNode::IDENTITY, n1, n2]);
+
+        let oversized = vec![n1; MAX_SPATIAL_NODES + 8];
+        uploads.spatial.as_deref_mut().expect("spatial").update(&oversized);
+        let full = uploads.active_spatial_nodes();
+        assert_eq!(full.len(), MAX_SPATIAL_NODES);
+        assert_eq!(full[0], SpatialNode::IDENTITY);
+        assert_eq!(full[MAX_SPATIAL_NODES - 1], n1);
+
+        uploads.spatial.as_deref_mut().expect("spatial").update(&[bogus_zero, n2]);
+        assert_eq!(uploads.active_spatial_nodes(), &[SpatialNode::IDENTITY, n2]);
+
+        uploads.spatial.as_deref_mut().expect("spatial").update(&[]);
+        assert_eq!(uploads.active_spatial_nodes(), &[SpatialNode::IDENTITY]);
     }
 }

@@ -9,7 +9,7 @@ use rune_staging::GrowBuffer;
 
 use super::{
     ActiveChunk, ChunkArena, ChunkArenaStats, ChunkSlot, DrawChunkRef, INITIAL_CHUNK_CAP,
-    bucket_capacity,
+    LocalBounds, bucket_capacity, compute_chunk_bounds,
 };
 use crate::upload::{Uploads, image_fast, surfaces};
 use crate::{GlyphAtlas, Instance, Kind, Renderer, SpatialNode, draw, variant};
@@ -84,6 +84,8 @@ impl ChunkArena {
                     epoch: 0,
                     kinds: Vec::new(),
                     batches: Vec::new(),
+                    bounds: LocalBounds::Unbounded,
+                    block_bounds: Vec::new(),
                 },
             );
         }
@@ -143,6 +145,8 @@ impl ChunkArena {
                     epoch: 0,
                     kinds: Vec::new(),
                     batches: Vec::new(),
+                    bounds: LocalBounds::Unbounded,
+                    block_bounds: Vec::new(),
                 },
             );
         }
@@ -337,6 +341,7 @@ impl Renderer {
                             &mut first_layer,
                             c.instances,
                         );
+                        slot.bounds = compute_chunk_bounds(c.instances, &mut slot.block_bounds);
                         image_fast::write_promoted(
                             gpu_buf,
                             &staging,
