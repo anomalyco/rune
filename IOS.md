@@ -141,7 +141,7 @@ void *my_app_create_view(void);
 
 ### 3. Embed in SwiftUI (`RuneHostView`)
 
-`RuneHostView` automatically observes `scenePhase` (pausing Metal rendering in `.background` and resuming on `.active`); the hosted `RuneView` observes UIKit keyboard frame notifications directly to animate `Cx::keyboard_inset()`:
+`RuneHostView` hosts `RuneViewController` via `UIViewControllerRepresentable` (forwarding UIKit memory warnings and per-screen `SystemChrome` updates) and deduplicates `scenePhase` transitions via `Coordinator` and `RuneHostLifecycle` (pausing Metal rendering in `.background` and resuming when leaving `.background` while visible); the hosted `RuneView` observes UIKit keyboard frame notifications directly to animate `Cx::keyboard_inset()`:
 
 ```swift
 import RuneView
@@ -168,12 +168,12 @@ import UIKit
 let controller = RuneViewController(factory: { my_app_create_view() })
 ```
 
-`RuneViewController` pauses rendering on `viewDidDisappear` and resumes on `viewWillAppear`; the hosted `RuneView` observes UIKit keyboard frame notifications directly to animate `Cx::keyboard_inset()`.
+`RuneViewController` coordinates `viewDidDisappear` pauses and `viewWillAppear` resumes through `RuneHostLifecycle` (avoiding duplicate transitions) and forwards memory warnings and per-screen `SystemChrome` updates; the hosted `RuneView` observes UIKit keyboard frame notifications directly to animate `Cx::keyboard_inset()`.
 
 ### Ownership notes
 
 - `rune::ios::view` / `view_app` returns a `+1` retained `RuneView *` (`UIView *`).
-- `RuneHostView` and `RuneViewController` transfer that `+1` reference to ARC via `Unmanaged<UIView>.fromOpaque(raw).takeRetainedValue()`. When ARC deallocates the view, `RuneView`'s Objective-C `dealloc` automatically invalidates the `CADisplayLink` and tears down the `LayerHost`.
+- `RuneViewController` (used directly or hosted by `RuneHostView`) transfers that `+1` reference to ARC via `Unmanaged<UIView>.fromOpaque(raw).takeRetainedValue()`. When ARC deallocates the view, `RuneView`'s Objective-C `dealloc` automatically invalidates the `CADisplayLink` and tears down the `LayerHost`.
 - Only call `rune_ios_view_destroy` from raw unmanaged C/Objective-C callers that did not hand ownership to ARC.
 
 ## Staying mobile-ready

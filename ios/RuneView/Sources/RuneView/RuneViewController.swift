@@ -15,6 +15,7 @@ public final class RuneViewController: UIViewController {
     public let handle: RuneViewHandle
 
     private let factory: ViewFactory
+    private var lifecycle = RuneHostLifecycle()
     private var systemChrome = RuneIosSystemChrome(
         orientation_mask: 0,
         has_orientations: false,
@@ -67,17 +68,18 @@ public final class RuneViewController: UIViewController {
         let runeView = Unmanaged<UIView>.fromOpaque(raw).takeRetainedValue()
         handle.attach(runeView)
         self.view = runeView
+        apply(lifecycle.viewDidLoad())
         syncSystemChrome(notifyUIKit: false)
     }
 
     public override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        handle.resume()
+        apply(lifecycle.viewWillAppear())
     }
 
     public override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        handle.pause()
+        apply(lifecycle.viewDidDisappear())
     }
 
     public override func didReceiveMemoryWarning() {
@@ -85,8 +87,28 @@ public final class RuneViewController: UIViewController {
         handle.memoryWarning()
     }
 
+    internal func setSceneActive(_ isActive: Bool) {
+        apply(lifecycle.setSceneActive(isActive))
+    }
+
+    internal func dismantle() {
+        apply(lifecycle.dismantle())
+        handle.detach()
+    }
+
     @objc internal func runeSystemChromeDidChange() {
         syncSystemChrome(notifyUIKit: true)
+    }
+
+    private func apply(_ action: RuneHostLifecycle.Action?) {
+        switch action {
+        case .pause:
+            handle.pause()
+        case .resume:
+            handle.resume()
+        case nil:
+            break
+        }
     }
 
     private func syncSystemChrome(notifyUIKit: Bool) {
