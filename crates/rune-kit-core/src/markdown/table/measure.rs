@@ -2,6 +2,9 @@
 
 use super::*;
 
+mod batch;
+use batch::RowReq;
+
 /// Estimated bytes of column widths kept beyond the tables on screen.
 const WIDTHS_BYTES: usize = 512 << 10;
 const ROW_WIDTHS_BYTES: usize = 256 << 10;
@@ -303,91 +306,11 @@ impl Renderer<'_> {
         } else {
             ((0, 0, 0, 0, false, self.s.body.family, ""), None)
         };
-        let can_store = || pre_metrics.is_some() && crate::settled_metrics_key(pre_epoch) == pre_metrics;
-        // Measure each row once per 128-bit `(cells, font)` key; adding or editing a row reuses
-        // the cached widths of every unchanged row.
-        let measure_row = |cells: &[Inline],
-                           maps: &[SpanMap],
-                           rkey: (u64, u64),
-                           font: TextStyle,
-                           kind: InlineBlockKind,
-                           color: Color|
-         -> Rc<RowWidths> {
-            let hit = if pre_metrics.is_some() {
-                caches.borrow_mut().row_widths.get(&rkey).cloned().filter(|h| h.natural.len() == n && h.fit.len() == n)
-            } else {
-                None
-            };
-            if let Some(hit) = hit {
-                return hit;
-            }
-            let (mut natural, mut fit) = (vec![0.0f32; n], vec![0.0f32; n]);
-            for (j, inl) in cells.iter().take(n).enumerate() {
-                if inl.text.is_empty() && self.inline_text.is_none() {
-                    continue;
-                }
-                let (resolved, code_ranges) = self.resolve_links_with_code(inl);
-                let shortcuts = self.shortcut_hits(&resolved);
-                let link_pills = self.resolve_link_pills(&resolved);
-                let (mut spans, span_styles) =
-                    self.spans_resolved_with_shortcuts(&resolved, &code_ranges, &shortcuts, &link_pills, font);
-                let images = maps.get(j).map_or(&[][..], |m| &*m.1);
-                let mut decor = self.inline_decorations(kind, &resolved, images, &shortcuts, font, color);
-                if inl.text.is_empty() && decor.as_ref().is_none_or(|d| d.boxes.is_empty()) {
-                    continue;
-                }
-                if let Some(d) = &mut decor {
-                    spans.append(&mut d.spans);
-                }
-                // Unrounded, as a browser's table layout sums them; a hair over, so a cell at
-                // its column's natural width never wraps its last word.
-                let raw_widths = if inl.text.is_empty() {
-                    (0.0, 0.0)
-                } else if span_styles.is_empty() {
-                    rune::text::content_widths(&inl.text, &spans, font)
-                } else {
-                    rune::text::content_widths_styled(
-                        &inl.text,
-                        &spans,
-                        &span_styles,
-                        font,
-                        rune::text::RichLayoutOptions::default(),
-                    )
-                };
-                let (min, max) = self.emoji_content_widths(inl, font, raw_widths);
-                let (min, max) = self.shortcut_content_widths(&resolved, &spans, &shortcuts, font, (min, max));
-                let (min, max) =
-                    self.inline_decorations_content_widths(&resolved, &spans, decor.as_ref(), font, (min, max));
-                let (min, max) = self.link_pill_content_widths(&resolved, &spans, &link_pills, font, (min, max));
-                // Closed code spans keep their non-hanging `CLOSE` padding in `inl.text`, so
-                // `content_widths` already counts it; only a streaming open code span whose
-                // closing pad was dropped by `stream::drop_closing_pad` still needs it added.
-                let in_outer_or_code_link = |a: usize, b: usize| {
-                    (self.s.linked_code_chip.is_none() && code_ranges.binary_search(&(a, b)).is_ok()) || {
-                        let idx = resolved.links.partition_point(|l| l.0 <= a);
-                        idx > 0 && {
-                            let l = &resolved.links[idx - 1];
-                            b <= l.1 && (l.0 < a || b < l.1)
-                        }
-                    }
-                };
-                let open_end = resolved.spans.iter().any(|c| {
-                    let (a, b) = (c.0 as usize, c.1 as usize);
-                    c.2 == Style::Code
-                        && b >= resolved.text.len()
-                        && !in_outer_or_code_link(a, b)
-                        && !shortcuts.iter().any(|h| h.code_range == (a..b))
-                });
-                let pad = if open_end { self.s.inline_code_pad } else { 0.0 };
-                natural[j] = max + pad + 0.01;
-                fit[j] = min + pad + 0.01;
-            }
-            let rw = Rc::new(RowWidths { natural: natural.into_boxed_slice(), fit: fit.into_boxed_slice() });
-            if (!open_first || kind == InlineBlockKind::TableHeader) && can_store() {
-                caches.borrow_mut().row_widths.insert(rkey, rw.clone(), 8 * n + 48);
-            }
-            rw
+        let mut settled_cache: Option<bool> = None;
+        let mut is_settled = || -> bool {
+            *settled_cache.get_or_insert_with(|| pre_metrics.is_some() && crate::settled_metrics_key(pre_epoch) == pre_metrics)
         };
+        let has_metrics = pre_metrics.is_some();
         #[cfg(test)]
         LAST_TAIL_SCANNED.with(|c| c.set(sampled));
         // Streaming incremental prefix fast path: when rows append (`800 -> 801`), start from the
@@ -440,6 +363,8 @@ impl Renderer<'_> {
             };
             #[cfg(test)]
             LAST_SAMPLED_BODY_ROWS.with(|c| c.set(rows.len() - start_idx));
+            let delta = rows.len() - start_idx;
+            let mut reqs = Vec::with_capacity(delta + 1);
             for i in start_idx..rows.len() {
                 let rkey = self.table_row_width_key(
                     &rows[i],
@@ -449,14 +374,27 @@ impl Renderer<'_> {
                     inline_code_key,
                     mk,
                 );
-                let rw = measure_row(
-                    &rows[i],
-                    row_maps.get(i).map_or(&[][..], Vec::as_slice),
+                reqs.push(RowReq {
                     rkey,
-                    body,
-                    InlineBlockKind::TableCell,
-                    self.s.text,
-                );
+                    cells: &rows[i],
+                    maps: row_maps.get(i).map_or(&[][..], Vec::as_slice),
+                    font: body,
+                    kind: InlineBlockKind::TableCell,
+                    color: self.s.text,
+                    store: !open_first,
+                });
+            }
+            reqs.push(RowReq {
+                rkey: head_rkey,
+                cells: &t.head,
+                maps: head_maps,
+                font: head,
+                kind: InlineBlockKind::TableHeader,
+                color: self.s.table_head_text,
+                store: true,
+            });
+            let measured = self.measure_rows_batched(&reqs, n, head, body, true, &caches, &mut is_settled);
+            for rw in &measured[..delta] {
                 if rw.natural.len() == n && rw.fit.len() == n {
                     for j in 0..n {
                         body_natural[j] = body_natural[j].max(rw.natural[j]);
@@ -464,19 +402,7 @@ impl Renderer<'_> {
                     }
                 }
             }
-            if let Some(prefix_hash) = pt.prefix_hash(rows.len())
-                && can_store()
-            {
-                let entry = PrefixWidths {
-                    measured: rows.len(),
-                    prefix_hash,
-                    natural: body_natural.clone().into_boxed_slice(),
-                    fit: body_fit.clone().into_boxed_slice(),
-                };
-                caches.borrow_mut().prefix_widths.insert(prefix_key, entry, 8 * n + 64);
-            }
-            let head_rw =
-                measure_row(&t.head, head_maps, head_rkey, head, InlineBlockKind::TableHeader, self.s.table_head_text);
+            let head_rw = &measured[delta];
             let head_min: Vec<f32> = head_rw.fit.iter().map(|w| w.min(cap)).collect();
             let body_min: Vec<f32> = body_fit.iter().map(|w| w.min(cap)).collect();
             let [head_x, body_x] = [self.head_pad()[0], self.s.table_pad[0]];
@@ -490,10 +416,21 @@ impl Renderer<'_> {
                 min: padded(&head_min, &body_min),
                 fit: padded(&head_rw.fit, &body_fit),
             });
-            if let Some(fk) = fast_key
-                && can_store()
-            {
-                caches.borrow_mut().widths.insert(fk, cols.clone(), 12 * n + 64);
+            let prefix_hash = pt.prefix_hash(rows.len());
+            if (prefix_hash.is_some() || fast_key.is_some()) && is_settled() {
+                let mut guard = caches.borrow_mut();
+                if let Some(prefix_hash) = prefix_hash {
+                    let entry = PrefixWidths {
+                        measured: rows.len(),
+                        prefix_hash,
+                        natural: body_natural.into_boxed_slice(),
+                        fit: body_fit.into_boxed_slice(),
+                    };
+                    guard.prefix_widths.insert(prefix_key, entry, 8 * n + 64);
+                }
+                if let Some(fk) = fast_key {
+                    guard.widths.insert(fk, cols.clone(), 12 * n + 64);
+                }
             }
             return cols;
         }
@@ -558,40 +495,48 @@ impl Renderer<'_> {
         } else {
             ((0, 0), (0, 0), vec![(0, 0); measured_body_len])
         };
-        fn fold_rows<'a, 'b>(
-            n: usize,
-            cap: f32,
-            lines: impl IntoIterator<Item = ((u64, u64), &'a [Inline], &'b [SpanMap])>,
-            mut measure: impl FnMut((u64, u64), &'a [Inline], &'b [SpanMap]) -> Rc<RowWidths>,
-        ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-            let (mut natural, mut fit) = (vec![0.0f32; n], vec![0.0f32; n]);
-            for (rkey, cells, maps) in lines {
-                let rw = measure(rkey, cells, maps);
-                if rw.natural.len() == n && rw.fit.len() == n {
-                    for j in 0..n {
-                        natural[j] = natural[j].max(rw.natural[j]);
-                        fit[j] = fit[j].max(rw.fit[j]);
-                    }
-                }
-            }
-            let min = fit.iter().map(|w| w.min(cap)).collect::<Vec<_>>();
-            (natural, min, fit)
-        }
-        let (head_natural, head_min, head_fit) =
-            fold_rows(n, cap, std::iter::once((head_rkey, t.head.as_slice(), head_maps)), |rkey, cells, maps| {
-                measure_row(cells, maps, rkey, head, InlineBlockKind::TableHeader, self.s.table_head_text)
-            });
         #[cfg(test)]
         LAST_SAMPLED_BODY_ROWS.with(|c| c.set(measured_body_len));
-        let (body_natural, body_min, body_fit) = fold_rows(
-            n,
-            cap,
-            body_rkeys.into_iter().enumerate().map(|(pos, rkey)| {
-                let i = sample_indices.as_ref().map_or(pos, |indices| indices[pos]);
-                (rkey, rows[i].as_slice(), row_maps.get(i).map_or(&[][..], Vec::as_slice))
-            }),
-            |rkey, cells, maps| measure_row(cells, maps, rkey, body, InlineBlockKind::TableCell, self.s.text),
-        );
+        let mut reqs = Vec::with_capacity(1 + body_rkeys.len());
+        reqs.push(RowReq {
+            rkey: head_rkey,
+            cells: &t.head,
+            maps: head_maps,
+            font: head,
+            kind: InlineBlockKind::TableHeader,
+            color: self.s.table_head_text,
+            store: true,
+        });
+        for (pos, rkey) in body_rkeys.into_iter().enumerate() {
+            let i = sample_indices.as_ref().map_or(pos, |indices| indices[pos]);
+            reqs.push(RowReq {
+                rkey,
+                cells: &rows[i],
+                maps: row_maps.get(i).map_or(&[][..], Vec::as_slice),
+                font: body,
+                kind: InlineBlockKind::TableCell,
+                color: self.s.text,
+                store: !open_first,
+            });
+        }
+        let measured = self.measure_rows_batched(&reqs, n, head, body, has_metrics, &caches, &mut is_settled);
+        let head_rw = &measured[0];
+        let (mut head_natural, mut head_fit) = (vec![0.0f32; n], vec![0.0f32; n]);
+        if head_rw.natural.len() == n && head_rw.fit.len() == n {
+            head_natural.copy_from_slice(&head_rw.natural);
+            head_fit.copy_from_slice(&head_rw.fit);
+        }
+        let head_min: Vec<f32> = head_fit.iter().map(|w| w.min(cap)).collect();
+        let (mut body_natural, mut body_fit) = (vec![0.0f32; n], vec![0.0f32; n]);
+        for rw in &measured[1..] {
+            if rw.natural.len() == n && rw.fit.len() == n {
+                for j in 0..n {
+                    body_natural[j] = body_natural[j].max(rw.natural[j]);
+                    body_fit[j] = body_fit[j].max(rw.fit[j]);
+                }
+            }
+        }
+        let body_min: Vec<f32> = body_fit.iter().map(|w| w.min(cap)).collect();
         let [head_x, body_x] = [self.head_pad()[0], self.s.table_pad[0]];
         let has_body = !rows.is_empty();
         let padded = |h: &[f32], b: &[f32]| -> Vec<f32> {
@@ -607,7 +552,7 @@ impl Renderer<'_> {
             min: padded(&head_min, &body_min),
             fit: padded(&head_fit, &body_fit),
         });
-        if !open_first && can_store() {
+        if !open_first && is_settled() {
             caches.borrow_mut().widths.insert(key, cols.clone(), 12 * n + 64);
         }
         cols
@@ -668,6 +613,6 @@ impl Renderer<'_> {
             (widths, over)
         });
 
-        Geometry { cols, total, center, ring, fill, inset, fixed, dir: bidi::table_dir(t) }
+        Geometry { cols, total, center, ring, fill, inset, fixed, dir: pre_block.map_or_else(|| bidi::table_dir(t), |pb| pb.dir) }
     }
 }

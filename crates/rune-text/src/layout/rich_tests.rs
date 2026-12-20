@@ -906,3 +906,92 @@ fn mono_tab_stops_ignores_non_char_boundary_ranges() {
     ];
     assert_eq!(mono_tab_stops_with_styles(text, &[], &mixed, true, nz(4)), full);
 }
+
+#[test]
+fn content_widths_ascii_and_padded_code_match_full_layout_zero_ulp() {
+    let oracle = |ts: &mut TextSystem, s: &str, spans: &[Span], ss: &[SpanStyle], st: TextStyle, o: RichLayoutOptions| {
+        let min = ts.layout_rich_styled(s, spans, ss, st, 1.0, Some(0.0), o).width();
+        let max = ts.layout_rich_styled(s, spans, ss, st, 1.0, None, o).width();
+        (min, max)
+    };
+    let (mut fast, mut cold) = (TextSystem::default(), TextSystem::default());
+    let base = TextStyle::new(14.0, 400.0);
+    let styles = [
+        base,
+        TextStyle { features: "'tnum' 1", ..base },
+        base.tracking(1.25),
+        base.tracking(-0.35),
+        base.tracking(-20.0),
+        TextStyle { family: Family::Mono, ..TextStyle::new(13.0, 400.0) },
+    ];
+    let samples = [
+        "", "Key", "   ", "abc   ", "   abc   ", "a   b   c", "AVATAR To Wa 0123456789",
+        "Component 12.3", "64 KiB", "Verified", "Verified invariant for row 42 in section 7",
+        "Prefix Verified invariant for row 99 in section 3", "office waffle",
+        "a-1", "-1", " -1", "foo-bar", "a-$1", "a/b/c", "fn(x)", "(x)", "a?b", "a?\"", "a\tb\tc",
+    ];
+    let opts_list = [
+        RichLayoutOptions::new(),
+        RichLayoutOptions::new().wrap_anywhere(),
+        RichLayoutOptions::new().direction(Direction::Ltr),
+        RichLayoutOptions::new().direction(Direction::Rtl),
+        RichLayoutOptions::new().byte_order(true),
+        RichLayoutOptions::new().align(Alignment::Center),
+    ];
+    for st in styles {
+        for o in opts_list {
+            for &s in &samples {
+                let want = oracle(&mut cold, s, &[], &[], st, o);
+                if let Some(got) = fast.try_content_widths_plain_ascii(s, st, o, None) {
+                    assert_eq!((got.0.to_bits(), got.1.to_bits()), (want.0.to_bits(), want.1.to_bits()), "fast {s:?} {st:?} {o:?}");
+                }
+                let got_full = fast.content_widths_styled(s, &[], &[], st, o);
+                assert_eq!((got_full.0.to_bits(), got_full.1.to_bits()), (want.0.to_bits(), want.1.to_bits()), "styled {s:?} {st:?} {o:?}");
+            }
+        }
+    }
+    assert!(fast.try_content_widths_plain_ascii("Component 12.3", base, RichLayoutOptions::new(), None).is_some());
+    let multi_sp = [Span::new(0, 6).bold(), Span::new(7, 13).italic()];
+    let multi_ss = [SpanStyle::new(0, 6).letter_spacing(1.5)];
+    let multi_s = "Prefix middle suffix   ";
+    let (mut batch_ts, want_m) = (TextSystem::default(), oracle(&mut cold, multi_s, &multi_sp, &multi_ss, base, RichLayoutOptions::new()));
+    crate::lend(&mut batch_ts, || {
+        crate::with_content_widths(|b| {
+            let gm = b.content_widths(multi_s, &multi_sp, &multi_ss, base, RichLayoutOptions::new());
+            assert_eq!((gm.0.to_bits(), gm.1.to_bits()), (want_m.0.to_bits(), want_m.1.to_bits()));
+            let tnum = TextStyle { features: "'tnum' 1", ..base };
+            let _ = b.content_widths("Verified invariant for row 1 in section 0", &[], &[], tnum, RichLayoutOptions::new());
+            for r in 2..=12 {
+                let cell = format!("Verified invariant for row {r} in section 3");
+                let g = b.content_widths(&cell, &[], &[], tnum, RichLayoutOptions::new());
+                let w = oracle(&mut cold, &cell, &[], &[], tnum, RichLayoutOptions::new());
+                assert_eq!((g.0.to_bits(), g.1.to_bits()), (w.0.to_bits(), w.1.to_bits()), "batch {cell:?}");
+            }
+        });
+    });
+    let (open, close) = ("\u{202f}\u{202f}\u{2066}", "\u{2069}\u{202f}\u{202f}");
+    for (pad_sz, pad_ls, feats) in [(None, Some(0.5), &[][..]), (Some(8.0), None, &[][..]), (Some(0.0), None, &[][..]), (None, Some(0.25), &[(*b"zero", 1)][..])] {
+        for inner in ["key_0_0", "key_40_11", "inline_code_0", "123", "a", "a_b.c/d", "a-b", "a b"] {
+            let full = format!("{open}{inner}{close}");
+            let (e, tot) = (open.len() + inner.len(), full.len());
+            let (mut l, mut tr, mut cd) = (Span::new(0, open.len()), Span::new(e, tot), Span::new(open.len(), e).mono());
+            (l.size, tr.size, cd.weight, cd.size) = (pad_sz, pad_sz, Some(450.0), Some(12.5));
+            let spans = [l, tr, cd];
+            let mut ss = Vec::new();
+            if let Some(ls) = pad_ls { ss.push(SpanStyle::new(0, 6).letter_spacing(ls)); }
+            if !feats.is_empty() { ss.push(SpanStyle::new(open.len(), e).features(feats.iter().copied())); }
+            if let Some(ls) = pad_ls { ss.push(SpanStyle::new(tot - 6, tot).letter_spacing(ls)); }
+            let st = TextStyle { features: "'tnum' 1", ..base };
+            let want = oracle(&mut cold, &full, &spans, &ss, st, RichLayoutOptions::new());
+            let p = crate::layout::rich::PaddedCodeParams { style: st, pad_size: pad_sz, pad_letter_spacing: pad_ls, code_weight: Some(450.0), code_size: Some(12.5), code_features: feats, options: RichLayoutOptions::new() };
+            if let Some(got) = fast.content_widths_padded_ascii_code(&full, p) {
+                assert_eq!((got.0.to_bits(), got.1.to_bits()), (want.0.to_bits(), want.1.to_bits()), "code {inner:?} {pad_sz:?} {pad_ls:?}");
+            }
+            let got_b = crate::lend(&mut batch_ts, || crate::with_content_widths(|b| {
+                b.content_widths_padded_ascii_code(&full, st, pad_sz, pad_ls, Some(450.0), Some(12.5), feats, RichLayoutOptions::new())
+                    .unwrap_or_else(|| b.content_widths(&full, &spans, &ss, st, RichLayoutOptions::new()))
+            }));
+            assert_eq!((got_b.0.to_bits(), got_b.1.to_bits()), (want.0.to_bits(), want.1.to_bits()), "code batch {inner:?}");
+        }
+    }
+}

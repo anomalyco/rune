@@ -39,6 +39,8 @@ pub use middle::{MiddleFit, MiddleTruncate, MiddleTruncateOptions, fit_middle, f
 pub use stream::{measure_line_heights_with, stream_line_metrics_with};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use widths::line_starts;
+#[doc(hidden)]
+pub use widths::{ContentWidthsBatch, with_content_widths};
 pub use widths::{
     MeasuredLineMetrics, advance, content_widths, content_widths_styled, content_widths_with,
     measure, measure_byte_x_with, measure_byte_x_with_measurer, measure_inline,
