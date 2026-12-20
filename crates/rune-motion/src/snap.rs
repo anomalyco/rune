@@ -69,8 +69,25 @@ impl SnapScale {
         self.inv_q_pow2 != 0.0
     }
 
+    /// Returns the exact normal reciprocal `1.0 / (64.0 * scale)` for power-of-two scales, or
+    /// `0.0` when callers must keep exact `/ q`.
     #[inline]
-    fn grid_pow2(v: f32, q: f32, inv_q: f32) -> f32 {
+    pub const fn inv_q_pow2(self) -> f32 {
+        self.inv_q_pow2
+    }
+
+    /// Returns the exact normal reciprocal `1.0 / scale` for power-of-two scales (IEEE-754
+    /// bit-identical to `/ scale`), or `0.0` when callers must keep exact `/ scale`.
+    #[inline]
+    pub const fn inv_scale_pow2(self) -> f32 {
+        self.inv_q_pow2 * 64.0
+    }
+
+    /// Rounds `v` points to the 1/64 device-pixel grid using a prechecked power-of-two `q` and
+    /// nonzero reciprocal `inv_q` from [`Self::q`] and [`Self::inv_q_pow2`].
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
+    pub fn grid_pow2(v: f32, q: f32, inv_q: f32) -> f32 {
         if !v.is_finite() {
             return 0.0;
         }
@@ -82,7 +99,8 @@ impl SnapScale {
         if snapped.is_finite() { snapped } else { v }
     }
 
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     fn grid_div(v: f32, q: f32) -> f32 {
         if !v.is_finite() {
             return 0.0;
@@ -96,7 +114,8 @@ impl SnapScale {
     }
 
     /// Rounds `v` points to the 1/64 device-pixel grid (bit-identical to [`grid`]).
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     pub fn grid(self, v: f32) -> f32 {
         if self.inv_q_pow2 != 0.0 {
             Self::grid_pow2(v, self.q, self.inv_q_pow2)
@@ -271,8 +290,31 @@ mod tests {
         scales.extend((1u32..=254).map(|e| f32::from_bits(e << 23)));
         for s in scales {
             let snap = SnapScale::new(s);
+            let (inv_q, inv_s) = (snap.inv_q_pow2(), snap.inv_scale_pow2());
+            if snap.is_pow2() {
+                assert!(inv_q != 0.0 && inv_s != 0.0, "scale={s:?}");
+            } else {
+                assert_eq!(inv_q.to_bits(), 0.0_f32.to_bits(), "scale={s:?}");
+                assert_eq!(inv_s.to_bits(), 0.0_f32.to_bits(), "scale={s:?}");
+            }
             for v in vals {
                 assert_eq!(snap.grid(v).to_bits(), ref_grid(v, s).to_bits(), "scale={s:?} v={v:?}");
+                if inv_q != 0.0 {
+                    assert_eq!(
+                        SnapScale::grid_pow2(v, snap.q(), inv_q).to_bits(),
+                        ref_grid(v, s).to_bits(),
+                        "grid_pow2 scale={s:?} v={v:?}"
+                    );
+                    if v.is_nan() {
+                        assert!((v * inv_s).is_nan());
+                    } else {
+                        assert_eq!(
+                            (v * inv_s).to_bits(),
+                            (v / s).to_bits(),
+                            "inv_s scale={s:?} v={v:?}"
+                        );
+                    }
+                }
             }
             let r = snap.snap_edges([0.3, -0.0, 200.3, f32::NAN]);
             let e = Rect::from_edges(
