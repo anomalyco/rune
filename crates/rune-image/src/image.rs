@@ -21,7 +21,7 @@ use crate::{DecodeFailure, Decoded, DecodedSlot, ImageError, ImageId, ImageLimit
 
 mod finish;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) use finish::{PendingPixels, PendingReady};
+pub(crate) use finish::{FailCloseGuard, PendingPixels, PendingReady, fail_close_state};
 
 /// A cheap shared handle. Pending images paint nothing until their worker wakes the app.
 #[derive(Clone)]
@@ -415,6 +415,35 @@ impl Drop for crate::State {
     }
 }
 
+/// Disk reads stay in `Vec<u8>` until an animated decoder needs shared `Arc<[u8]>`.
+pub(crate) enum EncodedBytes {
+    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
+impl EncodedBytes {
+    #[inline]
+    pub(crate) fn into_arc(self) -> Arc<[u8]> {
+        match self {
+            Self::Owned(bytes) => Arc::from(bytes),
+            Self::Shared(bytes) => bytes,
+        }
+    }
+}
+
+impl std::ops::Deref for EncodedBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
+}
+
 pub(crate) enum Input {
     Encoded(Arc<[u8]>),
     EncodedLimited(Arc<[u8]>, Box<ImageLimits>),
@@ -500,13 +529,13 @@ impl Input {
         };
         if !alive() { return None; }
         match self {
-            Input::Encoded(bytes) => decode_alive(bytes, None, ImageLimits::new(), fonts, alive).map(|r| r.map_err(DecodeFailure::from)),
-            Input::EncodedLimited(bytes, limits) => decode_alive(bytes, None, *limits, fonts, alive).map(|r| r.map_err(DecodeFailure::from)),
-            Input::EncodedScaled(bytes, max_px) => decode_alive(bytes, Some(ResizeTarget::max_square(max_px)), ImageLimits::new(), fonts, alive).map(|r| r.map_err(DecodeFailure::from)),
-            Input::EncodedScaledLimited(bytes, max_px, limits) => decode_alive(bytes, Some(ResizeTarget::max_square(max_px)), *limits, fonts, alive).map(|r| r.map_err(DecodeFailure::from)),
+            Input::Encoded(bytes) => decode_alive(EncodedBytes::Shared(bytes), None, ImageLimits::new(), fonts, alive).map(|r| r.map_err(DecodeFailure::from)),
+            Input::EncodedLimited(bytes, limits) => decode_alive(EncodedBytes::Shared(bytes), None, *limits, fonts, alive).map(|r| r.map_err(DecodeFailure::from)),
+            Input::EncodedScaled(bytes, max_px) => decode_alive(EncodedBytes::Shared(bytes), Some(ResizeTarget::max_square(max_px)), ImageLimits::new(), fonts, alive).map(|r| r.map_err(DecodeFailure::from)),
+            Input::EncodedScaledLimited(bytes, max_px, limits) => decode_alive(EncodedBytes::Shared(bytes), Some(ResizeTarget::max_square(max_px)), *limits, fonts, alive).map(|r| r.map_err(DecodeFailure::from)),
             Input::EncodedResized(resized) => {
                 let (bytes, target, limits) = *resized;
-                decode_alive(bytes, Some(target), limits, fonts, alive).map(|r| r.map_err(DecodeFailure::from))
+                decode_alive(EncodedBytes::Shared(bytes), Some(target), limits, fonts, alive).map(|r| r.map_err(DecodeFailure::from))
             }
             Input::Rgba(w, h, bytes) => mip_chain_with_options_alive(w, h, &bytes, None, ColorGamut::Srgb, true, alive).map(|r| r.map_err(DecodeFailure::from)),
             Input::Blocks(blocks) => Some(crate::blocks::BlockMipChain::from_blocks(*blocks, ImageLimits::new()).map_err(DecodeFailure::from)),
@@ -538,13 +567,13 @@ impl Input {
         }
         let wrap = |r: Result<Decoded, ImageError>| DecodeOutcome::Decoded(r.map_err(DecodeFailure::from));
         match self {
-            Input::Encoded(bytes) => decode_alive(bytes, None, ImageLimits::new(), fonts, alive).map(wrap),
-            Input::EncodedLimited(bytes, limits) => decode_alive(bytes, None, *limits, fonts, alive).map(wrap),
-            Input::EncodedScaled(bytes, max_px) => decode_alive(bytes, Some(ResizeTarget::max_square(max_px)), ImageLimits::new(), fonts, alive).map(wrap),
-            Input::EncodedScaledLimited(bytes, max_px, limits) => decode_alive(bytes, Some(ResizeTarget::max_square(max_px)), *limits, fonts, alive).map(wrap),
+            Input::Encoded(bytes) => decode_alive(EncodedBytes::Shared(bytes), None, ImageLimits::new(), fonts, alive).map(wrap),
+            Input::EncodedLimited(bytes, limits) => decode_alive(EncodedBytes::Shared(bytes), None, *limits, fonts, alive).map(wrap),
+            Input::EncodedScaled(bytes, max_px) => decode_alive(EncodedBytes::Shared(bytes), Some(ResizeTarget::max_square(max_px)), ImageLimits::new(), fonts, alive).map(wrap),
+            Input::EncodedScaledLimited(bytes, max_px, limits) => decode_alive(EncodedBytes::Shared(bytes), Some(ResizeTarget::max_square(max_px)), *limits, fonts, alive).map(wrap),
             Input::EncodedResized(resized) => {
                 let (bytes, target, limits) = *resized;
-                decode_alive(bytes, Some(target), limits, fonts, alive).map(wrap)
+                decode_alive(EncodedBytes::Shared(bytes), Some(target), limits, fonts, alive).map(wrap)
             }
             Input::Rgba(w, h, bytes) => mip_chain_with_options_alive(w, h, &bytes, None, ColorGamut::Srgb, true, alive).map(wrap),
             Input::Blocks(blocks) => Some(wrap(crate::blocks::BlockMipChain::from_blocks(*blocks, ImageLimits::new()))),
@@ -592,7 +621,7 @@ impl Input {
                 if has_svg_extension(&path) || is_svg(&bytes) {
                     crate::scaled::decode_svg_resized_alive(&bytes, target, limits, fonts, alive).map(wrap)
                 } else {
-                    decode_alive(Arc::from(bytes), Some(target), limits, fonts, alive).map(wrap)
+                    decode_alive(EncodedBytes::Owned(bytes), Some(target), limits, fonts, alive).map(wrap)
                 }
             }
             Input::Url(url, px) => {
@@ -678,9 +707,9 @@ fn decode_file_with_limits(
     let res = if has_svg_extension(path) || is_svg(&bytes) {
         svg_fonts::mip_chain_alive(&bytes, svg_px, limits, fonts, alive)?
     } else if let Some(max_px) = scaled_px {
-        decode_alive(Arc::from(bytes), Some(ResizeTarget::max_square(max_px)), limits, fonts, alive)?
+        decode_alive(EncodedBytes::Owned(bytes), Some(ResizeTarget::max_square(max_px)), limits, fonts, alive)?
     } else {
-        decode_alive(Arc::from(bytes), None, limits, fonts, alive)?
+        decode_alive(EncodedBytes::Owned(bytes), None, limits, fonts, alive)?
     };
     Some(DecodeOutcome::Decoded(res.map_err(DecodeFailure::from)))
 }

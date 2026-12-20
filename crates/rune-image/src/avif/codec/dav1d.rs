@@ -447,9 +447,7 @@ impl Dav1dDecoder {
         if frame_size_limit == 0 {
             return Err(too_large());
         }
-        let threads = std::thread::available_parallelism()
-            .map_or(4, |n| n.get())
-            .min(32);
+        let threads = crate::decode::cached_parallelism_or(4).min(32);
         let mut settings = MaybeUninit::<Dav1dSettings>::zeroed();
         // SAFETY: `settings` points to valid writable storage for API-7 `Dav1dSettings`, which
         // `dav1d_default_settings` initializes completely.
