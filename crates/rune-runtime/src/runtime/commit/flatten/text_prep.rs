@@ -199,8 +199,15 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
         }
         && t.dir() != dir
     {
-        t.set_dir(dir);
-        t.clear_shape();
+        t.set_dir_preserving_shape(dir);
+        #[cfg(debug_assertions)]
+        if input.is_none()
+            && !t.redacted
+            && t.cold.get().is_none_or(|c| c.isolates.is_empty() && c.pills.is_empty())
+            && let Some((scale_bits, key)) = t.shape()
+        {
+            debug_assert_eq!(key, t.fresh_shape_key_for(t.content_str(), f32::from_bits(scale_bits)));
+        }
     }
     if let Some(t) = text {
         let target_lang = if t.redacted { None } else { lang };
@@ -339,4 +346,29 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
     let secure_measure = text.is_some_and(|t| t.redacted);
     let measure = if secure_measure { Some(0) } else { measure };
     (measure, secure_measure)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cold::SharedBox;
+    use crate::el::{Flow, TextDir, TextSpec, TextStr};
+
+    #[test]
+    fn prepare_text_preserves_shape_key_on_direction_change() {
+        for &scale in &[1.0f32, 2.0] {
+            for &flow in &[Flow::Ltr, Flow::Rtl] {
+                let mut spec = TextSpec::new(TextStr::from_static("Verified invariant"));
+                spec.key_shape(scale);
+                let mut slot = Some(SharedBox::new(spec));
+                prepare_text(&mut slot, None, None, scale, Some(flow), None, false, false);
+                let prepared = slot.as_deref().unwrap();
+                assert_eq!(prepared.dir(), TextDir::Fixed(flow));
+                assert_eq!(
+                    prepared.shape(),
+                    Some((scale.to_bits(), prepared.fresh_shape_key_for("Verified invariant", scale))),
+                );
+            }
+        }
+    }
 }

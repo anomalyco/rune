@@ -699,11 +699,15 @@ fn seal_memo_node(
     shared_extra_seen: &mut rune_core::HashMap<usize, usize>,
 ) -> (SubtreeSeal, bool, Option<DeferredHandlers>) {
     // Prekey plain, non-input, non-cased text shapes at `scale` while uniquely owned.
+    // Skip texts that `prepare_text` immediately rewrites via `apply_case` (`rings`) or
+    // `apply_isolates` (`isolates`, non-bare `pills`).
     if el.cold.input.is_none()
         && let Some(t) = el.text.as_ref()
         && !t.redacted
         && !t.has_display_projection()
-        && t.cold.rings.is_empty()
+        && t.cold.get().is_none_or(|c| {
+            c.rings.is_empty() && c.isolates.is_empty() && c.pills.iter().all(|p| p.bare.is_some())
+        })
         && t.shape().is_none_or(|s| s.0 != scale.to_bits())
         && let Some(t) = el.text.as_mut()
     {
@@ -1600,6 +1604,61 @@ mod tests {
         let (host_child_built, _) =
             super::super::Built::new(col().child(host_then_child), 1.0, false, None);
         assert_eq!(host_child_built.closure_extra_bytes, host_first);
+    }
+
+    #[test]
+    fn seal_memo_skips_prekey_for_isolates_and_non_bare_pills() {
+        let bare_pill = crate::text::PillChip {
+            start: 0,
+            end: 5,
+            icon: None,
+            icon_anim_rate: None,
+            icon_playback: None,
+            image: None,
+            bg: None,
+            fg: None,
+            ring: None,
+            radius: None,
+            pad_x: None,
+            margin_x: None,
+            bare: Some(Box::new(crate::text::BareIcon {
+                size: 12.0,
+                gap: 0.0,
+                radius: 0.0,
+                image: None,
+                replace: None,
+                label: None,
+                help: None,
+            })),
+        };
+        let mut with_bare = text("hello world");
+        with_bare.text.as_mut().unwrap().cold.pills.push(bare_pill);
+
+        let (plain_built, _) = super::super::Built::new(text("hello world"), 1.0, false, None);
+        let plain_spec = plain_built.root.text.as_deref().unwrap();
+        assert_eq!(
+            plain_spec.shape(),
+            Some((1.0f32.to_bits(), plain_spec.fresh_shape_key_for("hello world", 1.0))),
+        );
+
+        let (iso_built, _) = super::super::Built::new(
+            text("hello world").isolate(0..5, crate::Direction::Ltr),
+            1.0,
+            false,
+            None,
+        );
+        assert!(iso_built.root.text.as_deref().unwrap().shape().is_none());
+
+        let (pill_built, _) = super::super::Built::new(
+            text("hello world").pill(0..5, crate::el::PillStyle::new()),
+            1.0,
+            false,
+            None,
+        );
+        assert!(pill_built.root.text.as_deref().unwrap().shape().is_none());
+
+        let (bare_built, _) = super::super::Built::new(with_bare, 1.0, false, None);
+        assert!(bare_built.root.text.as_deref().unwrap().shape().is_some());
     }
 }
 
