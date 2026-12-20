@@ -4,6 +4,8 @@ import test from 'node:test';
 
 import {
     BUILD_ID_GLOBAL,
+    MAIN_IMPORT_MODULE,
+    SHARED_IMPORT_MODULE,
     SPLIT_CHUNKS_GLOBAL,
     SPLIT_LOAD_GLOBAL,
     SPLIT_PREFETCH_GLOBAL,
@@ -72,7 +74,7 @@ function makeMainWasm(buildId = MAIN_BUILD_ID) {
 }
 
 // Minimal split chunk exporting `__rune_split_impl_inspector_open(x) -> x * 2` while incrementing
-// `__rune_main.impl_calls`. Compiling/instantiating the chunk during prefetch must NOT invoke it.
+// `m.impl_calls`. Compiling/instantiating the chunk during prefetch must NOT invoke it.
 function makeInspectorChunkWasm() {
     return new Uint8Array([
         0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
@@ -81,10 +83,10 @@ function makeInspectorChunkWasm() {
         // Import section: memory, table, __stack_pointer, impl_calls
         ...encodeSec(2, [
             4,
-            ...encodeStr('__rune_main'), ...encodeStr('memory'), 0x02, 0x00, 1,
-            ...encodeStr('__rune_main'), ...encodeStr('__indirect_function_table'), 0x01, 0x70, 0x00, 4,
-            ...encodeStr('__rune_main'), ...encodeStr('__stack_pointer'), 0x03, 0x7f, 0x01,
-            ...encodeStr('__rune_main'), ...encodeStr('impl_calls'), 0x03, 0x7f, 0x01,
+            ...encodeStr('m'), ...encodeStr('memory'), 0x02, 0x00, 1,
+            ...encodeStr('m'), ...encodeStr('__indirect_function_table'), 0x01, 0x70, 0x00, 4,
+            ...encodeStr('m'), ...encodeStr('__stack_pointer'), 0x03, 0x7f, 0x01,
+            ...encodeStr('m'), ...encodeStr('impl_calls'), 0x03, 0x7f, 0x01,
         ]),
         // Function section: 1 fn
         ...encodeSec(3, [1, 0]),
@@ -112,7 +114,7 @@ function makeChartsChunkWasm() {
         ...encodeSec(1, [1, 0x60, 1, 0x7f, 1, 0x7f]),
         ...encodeSec(2, [
             1,
-            ...encodeStr('__rune_main'), ...encodeStr('memory'), 0x02, 0x00, 1,
+            ...encodeStr('m'), ...encodeStr('memory'), 0x02, 0x00, 1,
         ]),
         ...encodeSec(3, [1, 0]),
         ...encodeSec(7, [1, ...encodeStr('__rune_split_impl_charts_render'), 0x00, 0]),
@@ -125,6 +127,8 @@ test('web-chunk-loader exports prefetch/chunks globals, compiles real wasm witho
     assert.equal(SPLIT_PREFETCH_GLOBAL, '__runeSplitPrefetch');
     assert.equal(SPLIT_CHUNKS_GLOBAL, '__runeSplitChunks');
     assert.equal(BUILD_ID_GLOBAL, '__runeBuildId');
+    assert.equal(MAIN_IMPORT_MODULE, 'm');
+    assert.equal(SHARED_IMPORT_MODULE, 'h');
 
     const mainWasm = makeMainWasm(MAIN_BUILD_ID);
     const inspectorWasm = makeInspectorChunkWasm();
@@ -502,8 +506,8 @@ test('load() fetches and compiles requested chunk and declared shared in paralle
         ...encodeSec(1, [1, 0x60, 1, 0x7f, 1, 0x7f]),
         ...encodeSec(2, [
             2,
-            ...encodeStr('__rune_main'), ...encodeStr('memory'), 0x02, 0x00, 1,
-            ...encodeStr('__rune_main'), ...encodeStr('add_ten'), 0x00, 0,
+            ...encodeStr('m'), ...encodeStr('memory'), 0x02, 0x00, 1,
+            ...encodeStr('m'), ...encodeStr('add_ten'), 0x00, 0,
         ]),
         ...encodeSec(3, [1, 0]),
         ...encodeSec(7, [1, ...encodeStr('shared_double'), 0x00, 1]),
@@ -514,11 +518,11 @@ test('load() fetches and compiles requested chunk and declared shared in paralle
         ...encodeSec(1, [1, 0x60, 1, 0x7f, 1, 0x7f]),
         ...encodeSec(2, [
             5,
-            ...encodeStr('__rune_main'), ...encodeStr('memory'), 0x02, 0x00, 1,
-            ...encodeStr('__rune_main'), ...encodeStr('__indirect_function_table'), 0x01, 0x70, 0x00, 4,
-            ...encodeStr('__rune_main'), ...encodeStr('__stack_pointer'), 0x03, 0x7f, 0x01,
-            ...encodeStr('__rune_main'), ...encodeStr('add_ten'), 0x00, 0,
-            ...encodeStr('__rune_shared'), ...encodeStr('shared_double'), 0x00, 0,
+            ...encodeStr('m'), ...encodeStr('memory'), 0x02, 0x00, 1,
+            ...encodeStr('m'), ...encodeStr('__indirect_function_table'), 0x01, 0x70, 0x00, 4,
+            ...encodeStr('m'), ...encodeStr('__stack_pointer'), 0x03, 0x7f, 0x01,
+            ...encodeStr('m'), ...encodeStr('add_ten'), 0x00, 0,
+            ...encodeStr('h'), ...encodeStr('shared_double'), 0x00, 0,
         ]),
         ...encodeSec(3, [1, 0]),
         ...encodeSec(7, [1, ...encodeStr('run'), 0x00, 2]),

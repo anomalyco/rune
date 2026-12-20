@@ -986,7 +986,7 @@ fn preserves_wasm_bindgen_metadata_on_main_and_routes_chunk_host_imports_through
         beta.imports
             .iter()
             .all(|(m, _)| m == MAIN_IMPORT_MODULE || m == SHARED_IMPORT_MODULE),
-        "split chunks must only import from __rune_main/__rune_shared, got {:?}",
+        "split chunks must only import from {MAIN_IMPORT_MODULE}/{SHARED_IMPORT_MODULE}, got {:?}",
         beta.imports
     );
 }

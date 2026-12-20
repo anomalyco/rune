@@ -18,10 +18,10 @@ pub const MAIN_MODULE_NAME: &str = "main";
 pub const SHARED_CHUNK_NAME: &str = "shared";
 
 /// Synthetic import module name used by chunks to import `main` exports.
-pub const MAIN_IMPORT_MODULE: &str = "__rune_main";
+pub const MAIN_IMPORT_MODULE: &str = "m";
 
 /// Synthetic import module name used by feature chunks to import `shared` exports.
-pub const SHARED_IMPORT_MODULE: &str = "__rune_shared";
+pub const SHARED_IMPORT_MODULE: &str = "h";
 
 const MAX_LOGICAL_NAME_LEN: usize = 64;
 

@@ -11,6 +11,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { measureBrotliSize, parseWasm } from './wasm-size-report.mjs';
+import { MAIN_IMPORT_MODULE, SHARED_IMPORT_MODULE } from './web-chunk-loader.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, '..');
@@ -138,16 +139,16 @@ function verifyWasmLinkage(mainLabel, mainArt, sharedArt, sharedFile, chunkArts,
     if (sharedArt) {
         try {
             const sharedMod = new WebAssembly.Module(sharedArt.bytes);
-            sharedInst = new WebAssembly.Instance(sharedMod, { __rune_main: mainInst.exports });
+            sharedInst = new WebAssembly.Instance(sharedMod, { [MAIN_IMPORT_MODULE]: mainInst.exports });
             linkedModules.push(sharedMod);
         } catch (err) {
             errors.push(`shared (${sharedFile}) failed WebAssembly.Instance link check: ${err.message}`);
         }
     }
 
-    const chunkImports = { __rune_main: mainInst.exports };
+    const chunkImports = { [MAIN_IMPORT_MODULE]: mainInst.exports };
     if (sharedInst) {
-        chunkImports.__rune_shared = sharedInst.exports;
+        chunkImports[SHARED_IMPORT_MODULE] = sharedInst.exports;
     }
     for (const { name, file, art } of chunkArts) {
         try {
@@ -169,7 +170,7 @@ function verifyWasmLinkage(mainLabel, mainArt, sharedArt, sharedFile, chunkArts,
         for (const mod of linkedModules) {
             for (const imp of WebAssembly.Module.imports(mod)) {
                 if (
-                    imp.module === '__rune_main'
+                    imp.module === MAIN_IMPORT_MODULE
                     && imp.kind === 'function'
                     && imp.name.startsWith('__rune_gen_')
                     && mainGenExports.has(imp.name)
