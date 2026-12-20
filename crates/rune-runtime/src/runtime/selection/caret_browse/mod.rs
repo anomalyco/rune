@@ -15,6 +15,7 @@
 
 use super::*;
 use crate::edit::CaretMove;
+use crate::runtime::input::focus::set::fallback::find_node_at_path;
 use crate::runtime::selectable::phase;
 use crate::runtime::selectable::virtual_selection::EndRef;
 
@@ -202,11 +203,11 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn caret_browse_focus_in(&self, nodes: &[Node]) -> Option<(usize, usize, crate::text::Affinity)> {
         let focus_path = self.kbd.focus.path()?;
         let committed = std::ptr::eq(nodes, self.tree.nodes.as_slice());
-        // Only the committed tree's ids index `nodes`; a fresh slice is scanned.
+        // Reuse the committed index when `nodes` is `tree.nodes`; separate slices fall back to scanning.
         let host = if committed {
             self.tree.find_path(focus_path, |_| true)?
         } else {
-            nodes.iter().position(|n| n.path == focus_path)?
+            find_node_at_path(&self.tree, nodes, focus_path)?
         };
         if !self.is_caret_browsing_node(&nodes[host])
             || !self.takes_focus(&nodes[host])
@@ -228,7 +229,7 @@ impl RuntimeCore {
             fi
         } else {
             let target_path = sel.far.as_ref().map_or(sel.path.as_str(), |f| f.path.as_str());
-            let fi = nodes.iter().position(|n| n.path == target_path)?;
+            let fi = find_node_at_path(&self.tree, nodes, target_path)?;
             let fn_node = &nodes[fi];
             if fn_node.input.is_some() || !fn_node.text().is_some_and(|t| t.selectable && !t.redacted) {
                 return None;

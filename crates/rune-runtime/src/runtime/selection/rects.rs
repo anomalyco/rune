@@ -1,5 +1,6 @@
 use super::*;
 use super::layout_read::LayoutSeen;
+use crate::runtime::input::focus::set::fallback::find_node_at_path;
 #[doc(hidden)] pub use rune_el::runtime::selection_rects::*;
 
 /// Monotonic, non-owning identity of a text field's laid-out text.
@@ -377,7 +378,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn selection_boxes_in(&self, nodes: &[Node], ranges: &[SelectedRange]) -> Vec<[f32; 4]> {
         let mut out = Vec::new();
         for (path, a, b) in ranges {
-            if let Some(j) = nodes.iter().position(|n| n.path == *path) { self.text_boxes(nodes, j, *a, *b, &mut out); }
+            if let Some(j) = find_node_at_path(&self.tree, nodes, path) { self.text_boxes(nodes, j, *a, *b, &mut out); }
         }
         out
     }
@@ -477,7 +478,7 @@ impl RuntimeCore {
                     Some(held)
                 } else {
                     let path = &self.tree.node(held).path;
-                    nodes.iter().position(|n| n.path == *path)
+                    find_node_at_path(&self.tree, nodes, path)
                 }
             })?;
         let node = &nodes[i];

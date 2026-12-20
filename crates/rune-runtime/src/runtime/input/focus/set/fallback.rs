@@ -2,6 +2,69 @@
 
 use super::*;
 
+#[inline]
+fn find_node_at_path_inner(
+    tree: &types::TreeState,
+    nodes: &[Node],
+    path: &str,
+    unique: bool,
+) -> Option<usize> {
+    if nodes.is_empty() {
+        return None;
+    }
+    let scan = || nodes.iter().position(|n| n.path == path);
+    let found = if unique {
+        match tree.path_ids.get(path).and_then(|id| tree.node_index.get(id).map(|&j| (*id, j))) {
+            Some((id, j)) if nodes.get(j).is_some_and(|n| n.path == path && n.id == id) => Some(j),
+            Some(_) => scan(),
+            None => None,
+        }
+    } else {
+        scan()
+    };
+    #[cfg(any(test, feature = "test-helpers"))]
+    debug_assert_eq!(
+        found,
+        scan(),
+        "find_node_at_path({path:?}) differed from a linear scan",
+    );
+    found
+}
+
+/// Returns the first index `i` in `nodes` where `nodes[i].path == path`, matching
+/// `nodes.iter().position(|n| n.path == path)`.
+///
+/// Probes `tree.path_ids` + `tree.node_index` in O(1) on both hits and misses only when `nodes` is
+/// the exact committed `tree.nodes` slice (`std::ptr::eq`) and `tree.node_index.is_synced_len`
+/// confirms a unique bijection over `nodes`. Any separate slice or unsynced/duplicate-path index
+/// falls back to a linear scan so first-index order is preserved and a false `None` is never
+/// returned.
+#[inline]
+pub(in crate::runtime) fn find_node_at_path(
+    tree: &types::TreeState,
+    nodes: &[Node],
+    path: &str,
+) -> Option<usize> {
+    let unique = std::ptr::eq(nodes, tree.nodes.as_slice())
+        && tree.node_index.is_synced_len(nodes.len());
+    find_node_at_path_inner(tree, nodes, path, unique)
+}
+
+/// Like [`find_node_at_path`], for `commit::apply` callers (`RuntimeCore::ride_from_end` and
+/// `RuntimeCore::fold_limit_for`, invoked exclusively from `commit::apply::growth`) whose `nodes`
+/// slice is guaranteed to be the incoming tree `tree.node_index` was just built for while
+/// `tree.nodes` still holds the previous commit. Requires `tree.node_index.len() == nodes.len()` so
+/// duplicate paths (where `node_index` stores the last duplicate) still fall back to a linear scan
+/// and preserve first-index order.
+#[inline]
+pub(in crate::runtime) fn find_node_at_path_indexed(
+    tree: &types::TreeState,
+    nodes: &[Node],
+    path: &str,
+) -> Option<usize> {
+    find_node_at_path_inner(tree, nodes, path, tree.node_index.len() == nodes.len())
+}
+
 impl RuntimeCore {
     /// Where focus goes when the element holding it leaves the tree or can't hold it anymore (a
     /// deleted row, a closed tab, a decided prompt, a control disabled while focused, a pane closed
@@ -185,7 +248,7 @@ impl RuntimeCore {
                 && node_shown(nodes, new_geom, j)
                 && !ancestor_disabled(nodes, j)
         };
-        if let Some(at) = nodes.iter().position(|n| n.path == gone) {
+        if let Some(at) = find_node_at_path(&self.tree, nodes, gone) {
             if self.can_take_focus_in(nodes, at) {
                 return None;
             }
@@ -193,7 +256,7 @@ impl RuntimeCore {
             let mut p = gone;
             while let Some(k) = p.rfind('/') {
                 p = &p[..k];
-                let Some(c) = nodes.iter().position(|n| n.path == p) else {
+                let Some(c) = find_node_at_path(&self.tree, nodes, p) else {
                     continue;
                 };
                 let inside = |m: usize| {
@@ -220,7 +283,7 @@ impl RuntimeCore {
         let mut p = gone;
         while let Some(k) = p.rfind('/') {
             p = &p[..k];
-            let Some(j) = nodes.iter().position(|n| n.path == p) else {
+            let Some(j) = find_node_at_path(&self.tree, nodes, p) else {
                 continue;
             };
             let inside = |m: usize| {
@@ -234,5 +297,78 @@ impl RuntimeCore {
                 .map(|m| nodes[m].path.to_string());
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bare_node(id: u64, path: &str) -> Node {
+        Node {
+            id: rune_motion::NodeId(id),
+            path: types::NodePath::from(path),
+            key: types::NodeKey::NONE,
+            handlers: Default::default(),
+            cold: types::NodeColdSlot::NONE,
+            vis: crate::el::Visual::default(),
+            taffy: rune_layout::SlotId::default(),
+            epoch: 1,
+            flags: types::NodeFlags::default(),
+            parent_idx: types::ParentIdx::from_option(None),
+            role_tag: crate::el::RoleTag::GROUP,
+            vis_flags: crate::el::VisualFlags::default(),
+            hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
+            motion_idx: types::NodeTables::DEFAULT_MOTION,
+            geom_flags: types::NodeGeomFlags::ZERO,
+            layout_flags: types::NodeLayoutFlags::default(),
+            lang_idx: types::NodeTables::NO_LANG,
+        }
+    }
+
+    fn synced_tree(specs: &[(u64, &str)]) -> types::TreeState {
+        let mut tree = types::TreeState::new();
+        tree.nodes = specs.iter().map(|&(id, p)| bare_node(id, p)).collect();
+        tree.node_index.rebuild(specs.len());
+        for (i, &(id, p)) in specs.iter().enumerate() {
+            tree.path_ids.insert(types::NodePath::from(p), rune_motion::NodeId(id));
+            tree.node_index.insert(rune_motion::NodeId(id), i);
+        }
+        tree.node_index.mark_synced(specs.len());
+        tree
+    }
+
+    #[test]
+    fn find_node_at_path_rejects_separate_slice_with_matching_endpoints() {
+        let mut tree = synced_tree(&[(1, "a"), (2, "b"), (3, "c"), (4, "d")]);
+        assert_eq!(find_node_at_path(&tree, &tree.nodes, "c"), Some(2));
+        assert_eq!(find_node_at_path(&tree, &tree.nodes, "x"), None);
+        assert_eq!(find_node_at_path(&tree, &[], "a"), None);
+
+        // Independent slice `[A, X, C, D]`: matching len/endpoints must still find `X` at 1,
+        // whether or not `X` is already registered in `path_ids`.
+        let replaced = [bare_node(1, "a"), bare_node(9, "x"), bare_node(3, "c"), bare_node(4, "d")];
+        assert_eq!(find_node_at_path(&tree, &replaced, "x"), Some(1));
+        tree.path_ids.insert(types::NodePath::from("x"), rune_motion::NodeId(9));
+        assert_eq!(find_node_at_path(&tree, &replaced, "x"), Some(1));
+
+        // Independent slice `[A, C, C, D]`: matching len/endpoints must return first `C` (1), not 2.
+        let duplicated = [bare_node(1, "a"), bare_node(3, "c"), bare_node(3, "c"), bare_node(4, "d")];
+        assert_eq!(find_node_at_path(&tree, &duplicated, "c"), Some(1));
+
+        // Duplicate-path tree keeps `node_index.len() < nodes.len()`, so both helpers scan first match.
+        let dup_tree = synced_tree(&[(1, "a"), (3, "c"), (3, "c"), (4, "d")]);
+        assert_eq!(find_node_at_path(&dup_tree, &dup_tree.nodes, "c"), Some(1));
+        assert_eq!(find_node_at_path_indexed(&dup_tree, &dup_tree.nodes, "c"), Some(1));
+
+        // Incoming slice whose `node_index` was rebuilt (while `tree.nodes` holds the prior commit).
+        tree.node_index.rebuild(replaced.len());
+        for (i, n) in replaced.iter().enumerate() {
+            tree.node_index.insert(n.id, i);
+        }
+        assert_eq!(find_node_at_path_indexed(&tree, &replaced, "x"), Some(1));
+        assert_eq!(find_node_at_path_indexed(&tree, &replaced, "b"), None);
+        // Prior committed slice is no longer synced, so `find_node_at_path` falls back to scanning.
+        assert_eq!(find_node_at_path(&tree, &tree.nodes, "b"), Some(1));
     }
 }
