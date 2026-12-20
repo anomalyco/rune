@@ -520,6 +520,20 @@ fn bitvec_collect_one_runs_handles_word_boundaries_and_limit() {
     assert!(runs.is_empty());
 }
 
+fn step_non_commit_triple<S: 'static>(
+    rt_verify: &mut Runtime<S>,
+    rt_copy: &mut Runtime<S>,
+    rt_fresh: &mut Runtime<S>,
+) {
+    rt_verify.core_mut().clear_idle_stamp_for_test();
+    rt_copy.core_mut().clear_idle_stamp_for_test();
+    rt_fresh.core_mut().clear_idle_stamp_for_test();
+    rt_verify.frame(DT);
+    rt_copy.frame(DT);
+    rt_fresh.core_mut().paint.keep.or_insert().off_once = true;
+    rt_fresh.frame(DT);
+}
+
 #[test]
 fn fast_clean_own_runs_with_text_mark_and_cache_layer() {
     struct State {
@@ -602,14 +616,10 @@ fn fast_clean_own_runs_with_text_mark_and_cache_layer() {
     rt_fresh.core_mut().paint.keep.or_insert().off_once = true;
     rt_fresh.frame(DT);
 
-    // Frame 2: non-commit paint stays on `fast_clean_own` with both mark and `.cache()` active.
-    for rt in [&mut rt_verify, &mut rt_copy, &mut rt_fresh] {
-        rt.core_mut().clear_idle_stamp_for_test();
-    }
-    rt_verify.frame(DT);
-    rt_copy.frame(DT);
-    rt_fresh.core_mut().paint.keep.or_insert().off_once = true;
-    rt_fresh.frame(DT);
+    // Non-commit frames: the first syncs `prev_paint_epoch` past `rt_fresh`'s Frame 1 commit;
+    // the second hits `fast_clean_own` with both mark and `.cache()` active.
+    step_non_commit_triple(&mut rt_verify, &mut rt_copy, &mut rt_fresh);
+    step_non_commit_triple(&mut rt_verify, &mut rt_copy, &mut rt_fresh);
 
     for (mode, rt) in [("verify", &rt_verify), ("copy", &rt_copy)] {
         let marked = node_idx(rt, "marked");
@@ -668,14 +678,10 @@ fn fast_clean_own_runs_with_text_mark_and_cache_layer() {
         assert_paint_parity(rt, &rt_fresh, false, &format!("uncached {mode}"));
     }
 
-    // Frame 5: `fast_clean_own` resumes once uncached with the text mark still active.
-    for rt in [&mut rt_verify, &mut rt_copy, &mut rt_fresh] {
-        rt.core_mut().clear_idle_stamp_for_test();
-    }
-    rt_verify.frame(DT);
-    rt_copy.frame(DT);
-    rt_fresh.core_mut().paint.keep.or_insert().off_once = true;
-    rt_fresh.frame(DT);
+    // Frame 5: sync `prev_paint_epoch` past `rt_fresh`'s Frame 4 commit, then verify
+    // `fast_clean_own` resumes once uncached with the text mark still active.
+    step_non_commit_triple(&mut rt_verify, &mut rt_copy, &mut rt_fresh);
+    step_non_commit_triple(&mut rt_verify, &mut rt_copy, &mut rt_fresh);
     for (mode, rt) in [("verify", &rt_verify), ("copy", &rt_copy)] {
         let marked = node_idx(rt, "marked");
         let k = rt.core().paint.keep.or_init();
@@ -733,14 +739,10 @@ fn fast_clean_own_runs_while_sibling_exits() {
     rt_fresh.frame(DT);
     assert!(!rt_verify.core().scene.exiting().is_empty(), "toast should animate its exit");
 
-    // Frame 2 steps the active exit with identical topology: `fast_clean_own` stays active.
-    for rt in [&mut rt_verify, &mut rt_copy, &mut rt_fresh] {
-        rt.core_mut().clear_idle_stamp_for_test();
-    }
-    rt_verify.frame(DT);
-    rt_copy.frame(DT);
-    rt_fresh.core_mut().paint.keep.or_insert().off_once = true;
-    rt_fresh.frame(DT);
+    // Sync `prev_paint_epoch` past `rt_fresh`'s Frame 1 commit, then step the active exit with
+    // identical topology so `fast_clean_own` stays active.
+    step_non_commit_triple(&mut rt_verify, &mut rt_copy, &mut rt_fresh);
+    step_non_commit_triple(&mut rt_verify, &mut rt_copy, &mut rt_fresh);
 
     for (mode, rt) in [("verify", &rt_verify), ("copy", &rt_copy)] {
         let exit_idx = node_idx(rt, "toast");
