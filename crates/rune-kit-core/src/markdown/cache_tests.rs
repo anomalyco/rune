@@ -192,3 +192,116 @@ fn cache_recent_ring_trims_oversized_capacity_on_trim_and_rest() {
     assert_eq!(cache.recent.capacity(), 0);
     assert_eq!(cache.max_len, 0);
 }
+
+fn insert_weighted_doc(cache: &mut Cache, src: &str, weight: usize) -> Rc<str> {
+    let dialect = Dialect::default();
+    let parsed = parse_full(src, super::parser::parse_doc_with_refs, false, dialect, None);
+    let mut h = FxStreamHasher::new();
+    write_src_bytes(&mut h, src.as_bytes());
+    let hash = finish_key_hash(&h, dialect, None);
+    let rc = copy_src_rc(src);
+    let key = CacheKey::new(Rc::clone(&rc), dialect, None, hash);
+    cache.docs.insert(key.clone(), parsed, weight);
+    cache.max_len = cache.max_len.max(src.len());
+    cache.remember(RecentEntry { key, src_hasher: h });
+    rc
+}
+
+#[test]
+fn cache_rest_evicts_oversized_live_entry_and_keeps_small_entry_warm() {
+    std::thread::spawn(|| {
+        let mut rt =
+            rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+        rt.invalidate();
+        rt.frame(0.01);
+
+        let dialect = Dialect::default();
+        let oversized = 4 << 20;
+        let small_bytes = 256usize;
+        let big_src = "oversized markdown document **body**";
+        let small_src = "small note";
+
+        // Single oversized entry (> 3 MiB docs budget) stays during the active commit and drops to 0 on rest().
+        let mut only_big = Cache::new(CACHE_BYTES);
+        let weak_big = Rc::downgrade(&insert_weighted_doc(&mut only_big, big_src, oversized));
+        assert!(only_big.peek(big_src, dialect).is_some());
+        assert_eq!(only_big.docs.bytes(), oversized);
+        only_big.rest();
+        assert!(only_big.peek(big_src, dialect).is_none(), "oversized live doc must evict on Cache::rest()");
+        assert_eq!((only_big.docs.bytes(), only_big.docs.capacity(), only_big.docs.gauge_bytes()), (0, 0, 0));
+        assert!(only_big.recent.is_empty() && only_big.recent.capacity() == 0);
+        assert_eq!(only_big.max_len, 0);
+        assert!(weak_big.upgrade().is_none(), "evicting oversized doc must drop RecentEntry source Rc too");
+        // Second rest() stays at zero.
+        only_big.rest();
+        assert_eq!((only_big.docs.bytes(), only_big.docs.capacity(), only_big.docs.gauge_bytes()), (0, 0, 0));
+
+        // Mixed cache: oversized entry evicts while a small live entry (< limit) stays warm.
+        let mut mixed = Cache::new(CACHE_BYTES);
+        let _ = insert_weighted_doc(&mut mixed, small_src, small_bytes);
+        let _ = insert_weighted_doc(&mut mixed, big_src, oversized);
+        assert_eq!(mixed.docs.bytes(), small_bytes + oversized);
+        mixed.rest();
+        assert!(mixed.peek(big_src, dialect).is_none());
+        assert!(mixed.peek(small_src, dialect).is_some(), "small live doc must remain warm across Cache::rest()");
+        assert_eq!(mixed.docs.bytes(), small_bytes);
+        assert_eq!(mixed.docs.gauge_bytes(), small_bytes + mixed.docs.table_bytes());
+        assert_eq!(mixed.max_len, small_src.len());
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn unchanged_markdown_rebuild_after_rest_hits_root_memo() {
+    std::thread::spawn(|| {
+        fn view(src: &String, _: &mut rune::Cx<String>) -> rune::El {
+            let st = MarkdownStyle::neutral(true);
+            rune::col().w(640.0).child(Markdown::new(src.as_str()).selectable(true).render(&st).key("md"))
+        }
+        let doc = "# Title\n\nBody with **bold**.\n\n```rust\nfn main() { let x = 1; }\n```\n".to_owned();
+        let big_src = "oversized markdown entry exceeding 3 MiB docs limit";
+        let mut rt = rune::Runtime::new(doc.clone(), view, (640.0, 400.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        CACHE.with_borrow_mut(|c| {
+            assert!(c.peek(&doc, Dialect::default()).is_some());
+            let _ = insert_weighted_doc(c, big_src, CACHE_BYTES);
+        });
+        #[cfg(feature = "syntax")]
+        {
+            assert!(crate::syntax::cache_stats().0 > 0);
+            assert!(crate::syntax::shared_span_cache_stats().0 > 0);
+        }
+
+        rt.rest();
+        CACHE.with_borrow(|c| {
+            assert!(c.peek(big_src, Dialect::default()).is_none(), "rt.rest() must evict oversized markdown doc");
+            assert!(c.peek(&doc, Dialect::default()).is_some(), "rt.rest() must keep small live markdown doc");
+        });
+        #[cfg(feature = "syntax")]
+        {
+            assert_eq!(crate::syntax::cache_stats(), (0, 0));
+            assert_eq!(crate::syntax::shared_span_cache_stats(), (0, 0, 0));
+        }
+
+        // Also drop the small parsed entry so we confirm root memo avoids re-parsing even on a docs miss.
+        CACHE.with_borrow_mut(|c| {
+            c.docs.rest_clear();
+            c.trim_recent();
+        });
+        let r0 = super::super::RENDERS.with(Cell::get);
+        let p0 = parses();
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert_eq!(super::super::RENDERS.with(Cell::get), r0, "unchanged rebuild after rest must hit root memo");
+        assert_eq!(parses(), p0, "unchanged rebuild after rest must not re-parse");
+        #[cfg(feature = "syntax")]
+        {
+            assert_eq!(crate::syntax::cache_stats(), (0, 0), "unchanged rebuild after rest must not re-highlight");
+            assert_eq!(crate::syntax::shared_span_cache_stats(), (0, 0, 0));
+        }
+    })
+    .join()
+    .unwrap();
+}

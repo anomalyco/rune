@@ -632,6 +632,7 @@ impl RuntimeCore {
                 if let Some(chosen) = self.match_row_text(&target, &row_texts) {
                     let texts = self.caret_browsing_texts(host);
                     if let Some(focus_pos) = texts.iter().position(|&j| j == chosen) {
+                        self.ensure_text_layout(chosen);
                         let content = self.content_of(chosen);
                         let cur_byte = content.floor_char_boundary(offset.min(content.len()));
                         let aff = self.edit.selectable.affinity;
@@ -743,12 +744,14 @@ impl RuntimeCore {
             Landing::StepFromOffset { .. } => unreachable!(),
             Landing::TopAtX(gx) => {
                 let chosen = nearest_band(true, gx);
+                self.ensure_text_layout(chosen);
                 let (b, aff) = self.edge_hit_unscrolled(chosen, gx, true);
                 let pills = self.tree.node(chosen).text_spec().map(pill_ranges).unwrap_or_default();
                 (chosen, snap_out_of_pill(&pills, b, true), aff)
             }
             Landing::BottomAtX(gx) => {
                 let chosen = nearest_band(false, gx);
+                self.ensure_text_layout(chosen);
                 let (b, aff) = self.edge_hit_unscrolled(chosen, gx, false);
                 let pills = self.tree.node(chosen).text_spec().map(pill_ranges).unwrap_or_default();
                 (chosen, snap_out_of_pill(&pills, b, false), aff)
@@ -768,6 +771,7 @@ impl RuntimeCore {
                             .then_with(|| horiz_dist(ra[0], ra[2], goal_x).total_cmp(&horiz_dist(rb[0], rb[2], goal_x)))
                     })
                     .unwrap_or(if down { first } else { last });
+                self.ensure_text_layout(chosen);
                 let r = self.node_target(chosen);
                 let (b, aff) = if target_y < r[1] {
                     self.edge_hit_unscrolled(chosen, goal_x, true)

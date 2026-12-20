@@ -52,13 +52,15 @@ pub struct BoundedBuilt {
 }
 
 /// Reusable intermediate buffers for [`build_into_with_scratch`], eliminating per-glyph
-/// contour, dilation, and band-bucket heap allocations during outline extraction.
+/// contour, dilation, and band-CSR heap allocations during outline extraction.
 pub struct BuildScratch {
     quads: Vec<Quad>,
     contour_ranges: Vec<std::ops::Range<usize>>,
     elements: Vec<Element>,
     pieces: Vec<(Quad, u32)>,
-    buckets: Vec<Vec<usize>>,
+    band_counts: [u32; MAX_BANDS],
+    band_offsets: [u32; MAX_BANDS + 1],
+    band_items: Vec<u32>,
 }
 
 impl BuildScratch {
@@ -68,11 +70,13 @@ impl BuildScratch {
             contour_ranges: Vec::new(),
             elements: Vec::new(),
             pieces: Vec::new(),
-            buckets: Vec::new(),
+            band_counts: [0; MAX_BANDS],
+            band_offsets: [0; MAX_BANDS + 1],
+            band_items: Vec::new(),
         }
     }
 
-    /// Total heap capacity retained across all scratch vectors (including nested band buckets).
+    /// Total heap capacity retained across all scratch vectors (including the flat band-CSR buffer).
     pub fn heap_bytes(&self) -> usize {
         self.quads
             .capacity()
@@ -93,15 +97,9 @@ impl BuildScratch {
                     .saturating_mul(std::mem::size_of::<(Quad, u32)>()),
             )
             .saturating_add(
-                self.buckets
+                self.band_items
                     .capacity()
-                    .saturating_mul(std::mem::size_of::<Vec<usize>>()),
-            )
-            .saturating_add(
-                self.buckets
-                    .iter()
-                    .map(|b| b.capacity().saturating_mul(std::mem::size_of::<usize>()))
-                    .sum::<usize>(),
+                    .saturating_mul(std::mem::size_of::<u32>()),
             )
     }
 
@@ -111,9 +109,7 @@ impl BuildScratch {
         self.contour_ranges.clear();
         self.elements.clear();
         self.pieces.clear();
-        for bucket in &mut self.buckets {
-            bucket.clear();
-        }
+        self.band_items.clear();
     }
 
     /// Soft-trims retained capacities down to small steady-state working floors.
@@ -131,16 +127,8 @@ impl BuildScratch {
         if self.pieces.capacity() > 256 {
             self.pieces.shrink_to(128);
         }
-        if self.buckets.len() > 16 {
-            self.buckets.truncate(16);
-        }
-        if self.buckets.capacity() > 16 {
-            self.buckets.shrink_to(16);
-        }
-        for bucket in &mut self.buckets {
-            if bucket.capacity() > 64 {
-                bucket.shrink_to(32);
-            }
+        if self.band_items.capacity() > 512 {
+            self.band_items.shrink_to(256);
         }
     }
 
@@ -151,8 +139,9 @@ impl BuildScratch {
             self.contour_ranges.capacity(),
             self.elements.capacity(),
             self.pieces.capacity(),
-            self.buckets.capacity(),
-            self.buckets.iter().map(Vec::capacity).sum(),
+            // Inline CSR count/offset arrays hold no outer bucket `Vec` heap allocation.
+            0,
+            self.band_items.capacity(),
         ]
     }
 
@@ -163,7 +152,7 @@ impl BuildScratch {
             self.contour_ranges.len(),
             self.elements.len(),
             self.pieces.len(),
-            self.buckets.iter().map(Vec::len).sum(),
+            self.band_items.len(),
         ]
     }
 
@@ -173,9 +162,9 @@ impl BuildScratch {
         self.contour_ranges.reserve(64);
         self.elements.reserve(quads);
         self.pieces.reserve(quads);
-        self.buckets.clear();
-        self.buckets
-            .resize_with(buckets.min(MAX_BANDS), || Vec::with_capacity(per_bucket));
+        self.band_items.clear();
+        self.band_items
+            .reserve(buckets.min(MAX_BANDS).saturating_mul(per_bucket));
     }
 }
 
@@ -193,13 +182,7 @@ pub fn build_into_with_scratch(
         return None;
     }
     if signed_area_quads(&scratch.quads) < 0.0 {
-        for range in &scratch.contour_ranges {
-            let slice = &mut scratch.quads[range.clone()];
-            slice.reverse();
-            for q in slice {
-                *q = [q[4], q[5], q[2], q[3], q[0], q[1]];
-            }
-        }
+        reverse_contours(&mut scratch.quads, &scratch.contour_ranges);
     }
     scratch.elements.clear();
     for range in &scratch.contour_ranges {
@@ -220,7 +203,7 @@ pub fn build_into_with_scratch(
     if !(bbox[2] >= bbox[0] && bbox[3] >= bbox[1]) {
         return None;
     }
-    bands_into_with_scratch(&scratch.elements, bbox[1], bbox[3], &mut scratch.buckets, out_texels);
+    bands_into_with_scratch(bbox[1], bbox[3], scratch, out_texels);
     Some(bbox.map(|v| v as f32))
 }
 
@@ -355,18 +338,15 @@ fn signed_area_quads(quads: &[Quad]) -> f64 {
     }).sum::<f64>() / 6.0
 }
 
-/// The glyph's signed area: positive when its outer contours run anticlockwise (y up).
-fn signed_area(contours: &[Vec<Quad>]) -> f64 {
-    // Green's theorem on each quadratic, exactly: ∫ p × p' dt = (2 p0×p1 + p0×p2 + 2 p1×p2) / 3.
-    let cross = |ax: f64, ay: f64, bx: f64, by: f64| ax * by - ay * bx;
-    contours.iter().flatten().map(|q| {
-        2.0 * cross(q[0], q[1], q[2], q[3]) + cross(q[0], q[1], q[4], q[5]) + 2.0 * cross(q[2], q[3], q[4], q[5])
-    }).sum::<f64>() / 6.0
-}
-
-/// Every contour run backwards, so holes keep winding against the outer contours.
-fn reverse(contours: Vec<Vec<Quad>>) -> Vec<Vec<Quad>> {
-    contours.into_iter().map(|c| c.into_iter().rev().map(|q| [q[4], q[5], q[2], q[3], q[0], q[1]]).collect()).collect()
+/// Reverses every contour span in place so holes keep winding against the outer contours.
+fn reverse_contours(quads: &mut [Quad], contour_ranges: &[std::ops::Range<usize>]) {
+    for range in contour_ranges {
+        let slice = &mut quads[range.clone()];
+        slice.reverse();
+        for q in slice {
+            *q = [q[4], q[5], q[2], q[3], q[0], q[1]];
+        }
+    }
 }
 
 /// A contour's moved pieces and the bevels between them. The last piece is the closing line, or
@@ -437,7 +417,7 @@ fn subdivide(q: &Quad, t: f64) -> (Quad, Quad) {
     ([q[0], q[1], x01, y01, xm, ym], [xm, ym, x12, y12, q[4], q[5]])
 }
 
-/// Stack-allocated variant of [`monotone`]: a quadratic splits at most twice (<= 3 pieces).
+/// `geometry.js` `pushMonotonePieces`: `q` split at its x and y extrema (at most 3 pieces).
 fn monotone_array(q: &Quad) -> ([Quad; 3], usize) {
     let (tx, ty) = (extremum_t(q[0], q[2], q[4]), extremum_t(q[1], q[3], q[5]));
     let (first, second) = match (tx, ty) {
@@ -464,59 +444,85 @@ fn monotone_array(q: &Quad) -> ([Quad; 3], usize) {
     (out, len)
 }
 
-/// `geometry.js` `pushMonotonePieces`: `q` split at its x and y extrema.
-fn monotone(q: &Quad, out: &mut Vec<Quad>) {
-    let (split, len) = monotone_array(q);
-    out.extend_from_slice(&split[..len]);
-}
-
 /// Encodes the record's texels into `texels`: header `[band base, band count, y0, 1 / band height]`,
 /// one texel per band `[first element, count]`, then each band's elements, two texels each:
 /// `[p0, p1]`, `[p2, code, right edge]`. Element and band offsets are relative to the header.
 fn bands_into_with_scratch(
-    elements: &[Element],
     y0: f64,
     y1: f64,
-    buckets: &mut Vec<Vec<usize>>,
+    scratch: &mut BuildScratch,
     texels: &mut Vec<[u32; 4]>,
 ) {
+    let elements = &scratch.elements;
+    let band_counts = &mut scratch.band_counts;
+    let band_offsets = &mut scratch.band_offsets;
+    let band_items = &mut scratch.band_items;
     let n = elements.len();
+    assert!(u32::try_from(n).is_ok(), "outline element count exceeds u32::MAX");
     let r = if n <= TARGET_PER_BAND { 1 } else { n.div_ceil(TARGET_PER_BAND).min(MAX_BANDS) };
     let inv_h = if r > 1 && y1 > y0 { r as f64 / (y1 - y0) } else { 0.0 };
     let r = if inv_h == 0.0 { 1 } else { r };
     let band = |y: f64| if inv_h == 0.0 { 0 } else { (((y - y0) * inv_h).floor().max(0.0) as usize).min(r - 1) };
-    if buckets.len() < r {
-        buckets.resize_with(r, Vec::new);
-    }
-    let active = &mut buckets[..r];
-    for bucket in active.iter_mut() {
-        bucket.clear();
-    }
-    for (k, e) in elements.iter().enumerate() {
+    // Pass 1: count per-band references; `n <= u32::MAX` bounds each band count within `u32`.
+    band_counts[..r].fill(0);
+    for e in elements {
         let (lo, hi) = e.y_range();
         if e.connector() {
-            active[band(lo)].push(k);
+            band_counts[band(lo)] += 1;
             continue;
         }
-        for bucket in &mut active[band(lo)..=band(hi)] {
-            bucket.push(k);
+        for count in &mut band_counts[band(lo)..=band(hi)] {
+            *count += 1;
+        }
+    }
+    let mut cursor = 0u32;
+    band_offsets[0] = 0;
+    for (slot, &count) in band_offsets[1..=r].iter_mut().zip(&band_counts[..r]) {
+        cursor = cursor
+            .checked_add(count)
+            .expect("outline band reference count exceeds u32::MAX");
+        *slot = cursor;
+    }
+    let total_refs = cursor as usize;
+    // Pass 2: scatter element indices in ascending insertion order into the flat CSR buffer.
+    let mut write = [0u32; MAX_BANDS];
+    write[..r].copy_from_slice(&band_offsets[..r]);
+    band_items.clear();
+    band_items.resize(total_refs, 0);
+    for (k, e) in elements.iter().enumerate() {
+        let idx = k as u32;
+        let (lo, hi) = e.y_range();
+        if e.connector() {
+            let b = band(lo);
+            band_items[write[b] as usize] = idx;
+            write[b] += 1;
+            continue;
+        }
+        for pos in &mut write[band(lo)..=band(hi)] {
+            band_items[*pos as usize] = idx;
+            *pos += 1;
         }
     }
     let f = |v: f64| (v as f32).to_bits();
-    let total_texels = 1 + r + active.iter().map(Vec::len).sum::<usize>() * 2;
+    let total_texels = 1usize.saturating_add(r).saturating_add(total_refs.saturating_mul(2));
     texels.clear();
     texels.reserve(total_texels);
     texels.push([1, r as u32, f(y0), (inv_h as f32).to_bits()]);
     texels.resize(1 + r, [0; 4]);
-    for (b, bucket) in active.iter_mut().enumerate() {
+    for (b, span) in band_offsets[..=r].windows(2).enumerate() {
+        let bucket = &mut band_items[span[0] as usize..span[1] as usize];
         if bucket.len() > SORT_MIN {
             rune_core::sort::small_sort_unstable_by(bucket, |&a, &c| {
-                elements[c].x_max().total_cmp(&elements[a].x_max()).then_with(|| a.cmp(&c)).is_lt()
+                elements[c as usize]
+                    .x_max()
+                    .total_cmp(&elements[a as usize].x_max())
+                    .then_with(|| a.cmp(&c))
+                    .is_lt()
             });
         }
         texels[1 + b] = [texels.len() as u32, bucket.len() as u32, 0, 0];
         for &k in bucket.iter() {
-            let e = &elements[k];
+            let e = &elements[k as usize];
             texels.push([f(e.q[0]), f(e.q[1]), f(e.q[2]), f(e.q[3])]);
             texels.push([f(e.q[4]), f(e.q[5]), e.code, f(e.x_max())]);
         }

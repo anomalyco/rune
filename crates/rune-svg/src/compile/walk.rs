@@ -2,6 +2,8 @@
 //! across `<g>`, `<svg>`, `<use>`, `<mask>`, `<clipPath>`, `<pattern>`, `<marker>`, `<filter>`,
 //! `<feImage>`, and embedded `data:image/svg+xml` sub-SVGs.
 
+use std::rc::Rc;
+
 use crate::geom::Transform;
 
 use crate::css::{CssScratch, Stylesheet};
@@ -48,6 +50,16 @@ impl CmdSink {
     }
 }
 
+/// Shared geometric and nesting context for pushing a container's direct children.
+#[derive(Clone, Copy)]
+pub(super) struct ChildCtx {
+    pub(super) doc_idx: usize,
+    pub(super) ctm: Transform,
+    pub(super) vp: [f32; 2],
+    pub(super) xml_depth: usize,
+    pub(super) sub_depth: usize,
+}
+
 /// Explicit heap worklist frame (ZERO call-stack recursion anywhere in `compile`).
 pub(super) enum WalkTask {
     Enter {
@@ -55,8 +67,8 @@ pub(super) enum WalkTask {
         node: NodeId,
         ctm: Transform,
         vp: [f32; 2],
-        style: InheritedStyle,
-        parent_local: Option<LocalProps>,
+        style: Rc<InheritedStyle>,
+        parent_local: Option<Rc<LocalProps>>,
         xml_depth: usize,
         sub_depth: usize,
         use_target: Option<NodeId>,
@@ -226,21 +238,20 @@ pub(crate) fn compile_tree(
         });
     }
 
-    let mut child = engine.docs[0].doc.node(root_node).last_child;
-    while let Some(cid) = child {
-        child = engine.docs[0].doc.node(cid).prev_sibling;
-        engine.tasks.push(WalkTask::Enter {
+    if let Some(last_child) = engine.docs[0].doc.node(root_node).last_child {
+        let ctx = ChildCtx {
             doc_idx: 0,
-            node: cid,
             ctm: initial_ctm,
             vp: initial_vp,
-            style: root_style.clone(),
-            parent_local: Some(root_local.clone()),
             xml_depth: 1,
             sub_depth: 0,
-            use_target: None,
-            is_use_root: false,
-        });
+        };
+        engine.push_children(
+            last_child,
+            ctx,
+            Rc::new(root_style),
+            root_local.into_parent_rc(),
+        );
     }
 
     engine.run(options, budget)?;
@@ -313,22 +324,20 @@ impl CompileEngine {
                         });
                         self.tasks.push(WalkTask::PushCmd(DrawCmd::PopLayer));
                     }
-                    let mstyle = InheritedStyle::root(color);
-                    let mut child = self.docs[doc_idx].doc.node(marker_node).last_child;
-                    while let Some(cid) = child {
-                        child = self.docs[doc_idx].doc.node(cid).prev_sibling;
-                        self.tasks.push(WalkTask::Enter {
+                    if let Some(last_child) = self.docs[doc_idx].doc.node(marker_node).last_child {
+                        let ctx = ChildCtx {
                             doc_idx,
-                            node: cid,
                             ctm,
                             vp,
-                            style: mstyle.clone(),
-                            parent_local: None,
                             xml_depth: 1,
                             sub_depth,
-                            use_target: None,
-                            is_use_root: false,
-                        });
+                        };
+                        self.push_children(
+                            last_child,
+                            ctx,
+                            Rc::new(InheritedStyle::root(color)),
+                            None,
+                        );
                     }
                 }
                 WalkTask::StartPattern {
@@ -674,22 +683,20 @@ impl CompileEngine {
             parent_mask_id: prep.parent_mask_id,
             mask_chain_depth,
         });
-        let mstyle = InheritedStyle::root(current_color);
-        let mut child = self.docs[doc_idx].doc.node(prep.mask_node).last_child;
-        while let Some(cid) = child {
-            child = self.docs[doc_idx].doc.node(cid).prev_sibling;
-            self.tasks.push(WalkTask::Enter {
+        if let Some(last_child) = self.docs[doc_idx].doc.node(prep.mask_node).last_child {
+            let ctx = ChildCtx {
                 doc_idx,
-                node: cid,
                 ctm: prep.content_ctm,
                 vp,
-                style: mstyle.clone(),
-                parent_local: None,
                 xml_depth: 1,
                 sub_depth,
-                use_target: None,
-                is_use_root: false,
-            });
+            };
+            self.push_children(
+                last_child,
+                ctx,
+                Rc::new(InheritedStyle::root(current_color)),
+                None,
+            );
         }
         Ok(true)
     }
@@ -719,25 +726,51 @@ impl CompileEngine {
         if local.display_none {
             return Ok(());
         }
-        let mut child = self.docs[doc_idx].doc.node(root_node).last_child;
-        while let Some(cid) = child {
-            child = self.docs[doc_idx].doc.node(cid).prev_sibling;
-            self.tasks.push(WalkTask::Enter {
+        if let Some(last_child) = self.docs[doc_idx].doc.node(root_node).last_child {
+            let ctx = ChildCtx {
                 doc_idx,
-                node: cid,
                 ctm,
                 vp,
-                style: style.clone(),
-                parent_local: Some(local.clone()),
                 xml_depth: 1,
                 sub_depth,
-                use_target: None,
-                is_use_root: false,
-            });
+            };
+            self.push_children(last_child, ctx, Rc::new(style), local.into_parent_rc());
         }
         Ok(())
     }
 
+    /// Pushes a sibling chain starting from `cid` (a container's `last_child`) onto `self.tasks`
+    /// in reverse order, sharing `style` and `parent_local` via `Rc::clone` and moving them into
+    /// the final push.
+    pub(super) fn push_children(
+        &mut self,
+        mut cid: NodeId,
+        ctx: ChildCtx,
+        style: Rc<InheritedStyle>,
+        parent_local: Option<Rc<LocalProps>>,
+    ) {
+        let doc = &self.docs[ctx.doc_idx].doc;
+        let tasks = &mut self.tasks;
+        let mut push = |node, style, parent_local| {
+            tasks.push(WalkTask::Enter {
+                doc_idx: ctx.doc_idx,
+                node,
+                ctm: ctx.ctm,
+                vp: ctx.vp,
+                style,
+                parent_local,
+                xml_depth: ctx.xml_depth,
+                sub_depth: ctx.sub_depth,
+                use_target: None,
+                is_use_root: false,
+            });
+        };
+        while let Some(prev) = doc.node(cid).prev_sibling {
+            push(cid, Rc::clone(&style), parent_local.as_ref().map(Rc::clone));
+            cid = prev;
+        }
+        push(cid, style, parent_local);
+    }
 }
 
 fn attach_mask_tail(slot: &mut Option<Box<MaskPlan>>, next: MaskPlan) {

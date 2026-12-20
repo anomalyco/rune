@@ -172,6 +172,8 @@ struct GsubSnapshot {
     fallback_next_mask: [u128; ASCII_COUNT],
     context_rules: Box<[ContextRule]>,
     ignore_rules: Box<[ContextRule]>,
+    ignore_anchor_unsafe: u128,
+    ignore_neighbor_unsafe: u128,
     any_skip_non_marks: bool,
     nested_unsafe: bool,
     max_back: u8,
@@ -199,6 +201,8 @@ impl GsubSnapshot {
             fallback_next_mask: st.fallback_next_mask,
             context_rules: st.context_rules.as_slice().into(),
             ignore_rules: st.ignore_rules.as_slice().into(),
+            ignore_anchor_unsafe: st.ignore_anchor_unsafe,
+            ignore_neighbor_unsafe: st.ignore_neighbor_unsafe,
             any_skip_non_marks: st.any_skip_non_marks,
             nested_unsafe: st.nested_unsafe,
             max_back: st.max_back,
@@ -219,6 +223,8 @@ impl GsubSnapshot {
         st.context_rules.extend_from_slice(&self.context_rules);
         st.ignore_rules.clear();
         st.ignore_rules.extend_from_slice(&self.ignore_rules);
+        st.ignore_anchor_unsafe = self.ignore_anchor_unsafe;
+        st.ignore_neighbor_unsafe = self.ignore_neighbor_unsafe;
         st.any_skip_non_marks = self.any_skip_non_marks;
         st.nested_unsafe = self.nested_unsafe;
         st.max_back = self.max_back;

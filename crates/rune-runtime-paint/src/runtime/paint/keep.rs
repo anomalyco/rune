@@ -231,7 +231,7 @@ impl Default for PaintRec {
     pub(super) cur_bank_stamps: Vec<bank::BankStamp>,
     pub(super) prev_bank_stamps: Vec<bank::BankStamp>,
     pub(super) bank: bank::PaintBank,
-    pub(super) swapped_from_bank: bool, pub(super) prev_instances_stamp: (u64, u64, u64, usize), pub(super) clean_inst_spans: Vec<(u32, u32, u32)>,
+    pub(super) swapped_from_bank: bool, pub(super) bank_text_release_gen: u64, pub(super) prev_instances_stamp: (u64, u64, u64, usize), pub(super) clean_inst_spans: Vec<(u32, u32, u32)>,
     /// `nodes_gen` of `recs` / `prev` / `end` for O(1) same-topology `keep_begin` reuse.
     cur_nodes_gen: Option<u64>,
     prev_nodes_gen: Option<u64>,
@@ -655,9 +655,9 @@ impl PaintKeepCoreExt for RuntimeCore {
             // (while structural/style edits already bump `n.epoch` and focus/link/sticky bits remain set).
             let capture = bank::ENABLED && n >= bank::MIN_BANK_NODES && !self.paint.spatial.is_active_entries();
             let geom = self.tree.geom(&self.commit.layout);
-            let (scene, nodes, text) = (&self.scene, &self.tree.nodes, &self.text);
+            let (scene, nodes, text, trg) = (&self.scene, &self.tree.nodes, &self.text, self.tree.text_release_gen);
             let k = self.paint.keep.or_insert();
-            bank::mark_mismatched_stamps(k, scene, nodes, geom, text, capture);
+            k.bank_text_release_gen = trg; bank::mark_mismatched_stamps(k, scene, nodes, geom, text, capture);
         } else {
             for id in &k.moved {
                 if let Some(&i) = self.tree.node_index.get(id) && i < n { k.scan_flags[i] |= SCAN_MOVED; }

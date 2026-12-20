@@ -61,6 +61,7 @@ impl PaintContentTextCoreExt for RuntimeCore {
         let has_path = self.tree.node(i).text_spec().is_some_and(TextSpec::has_text_path);
         let mut opening = None;
         let mut rtl_opening = false;
+        self.ensure_text_layout(i);
         let (ins, x0, x1, y0, y1, mut origin, mut still_origin) = {
             let n = self.tree.node(i);
             let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else {

@@ -664,3 +664,171 @@ fn active_for_anchored_filters_anchor_and_normalizes_tab() {
     assert_eq!(set.active_for_anchored(bit(b'X') | bit(b'Y'), xty), (0, 0));
     assert_eq!(set.active_for_anchored(xty, xty), set.active_for(xty));
 }
+
+#[test]
+fn dropped_ignore_sub_blocks_closed_span_and_preserves_cr_reachability() {
+    let synth_chain3 = |backs: &[u16], ins: &[u16], looks: &[u16], recs: &[(u16, u16)]| {
+        let hdr = 10 + (backs.len() + ins.len() + looks.len()) * 2 + recs.len() * 4;
+        let (mut o, mut covs, mut off) = (Vec::new(), Vec::new(), hdr);
+        pu16(&mut o, 3);
+        for seq in [backs, ins, looks] {
+            pu16(&mut o, seq.len() as u16);
+            for &g in seq {
+                let c = synth_cov1(&[g]);
+                pu16(&mut o, off as u16);
+                off += c.len();
+                covs.push(c);
+            }
+        }
+        pu16(&mut o, recs.len() as u16);
+        for &(si, li) in recs { pu16(&mut o, si); pu16(&mut o, li); }
+        for c in covs { o.extend_from_slice(&c); }
+        o
+    };
+    let synth_lig1 = |first: u16, comps: &[u16], lig: u16| {
+        let mut o = Vec::new();
+        for v in [1_u16, 8, 1, 14] { pu16(&mut o, v); }
+        o.extend_from_slice(&synth_cov1(&[first]));
+        for v in [1_u16, 4, lig, (comps.len() + 1) as u16] { pu16(&mut o, v); }
+        for &g in comps { pu16(&mut o, g); }
+        o
+    };
+    let synth_single1 = |from: u16, to: u16| {
+        let mut o = Vec::new();
+        for v in [2_u16, 8, 1, to] { pu16(&mut o, v); }
+        o.extend_from_slice(&synth_cov1(&[from]));
+        o
+    };
+    let gid = |b: u8| (b - b' ') as u16 + 1;
+
+    // 1. 3-glyph ligature `b c a -> 97` excludes `a` from `ignore sub a x y'`; closed-span
+    // planning must refuse to close `...axyz...` into `xyz` (both cold and on FaceAuditCache hit),
+    // while unrelated `...pxyz...` may still close.
+    let lig = synth_lig1(gid(b'b'), &[gid(b'c'), gid(b'a')], 97);
+    let ssub_y = synth_single1(gid(b'y'), 96);
+    let ign_axy = synth_chain3(&[gid(b'x'), gid(b'a')], &[gid(b'y')], &[], &[]);
+    let sub_xyz = synth_chain3(&[gid(b'x')], &[gid(b'y')], &[gid(b'z')], &[(0, 1)]);
+    let mut tables = synth_ascii_base();
+    let mut gdef = Vec::new();
+    for v in [1_u16, 0, 0, 0, 0, 0] { pu16(&mut gdef, v); }
+    tables.push((tags::GDEF, gdef));
+    tables.push((tags::GSUB, synth_layout(
+        tags::CALT,
+        &[0, 2],
+        &[synth_lookup(4, 0, &[&lig]), synth_lookup(1, 0, &[&ssub_y]), synth_lookup(6, 0, &[&ign_axy, &sub_xyz])],
+    )));
+    let sfnt = build_synth_sfnt(tables);
+    let font = FontRef::from_index(&sfnt, 0).expect("valid font");
+    let data = ShaperData::new(&font);
+    let shaper = data.shaper(&font).build();
+    let plan = ShapePlan::for_shaper(&shaper, Direction::LeftToRight, Some(tags::LATN), None, &[]).expect("plan");
+    let mut cache = super::FaceAuditCache::new();
+    let (t1, buf) = AsciiShapeTable::build_deferred(&sfnt, 0, &shaper, &plan, None, &[], false, Some((1, &mut cache)), UnicodeBuffer::new());
+    let t1 = t1.expect("t1").0;
+    let (t2, _) = AsciiShapeTable::build_deferred(&sfnt, 0, &shaper, &plan, None, &[], false, Some((1, &mut cache)), buf);
+    let t2 = t2.expect("t2").0;
+    assert_eq!(cache.gsub_hits, 1);
+    assert_eq!(t1.closed_neighbor_unsafe_mask, t2.closed_neighbor_unsafe_mask);
+    assert!(has_byte(t1.closed_neighbor_unsafe_mask, b'a'));
+    assert!(!has_byte(t1.closed_anchor_unsafe_mask, b'y'));
+    let with_a = b"qqqqqqqqqqqqqqqqqqqq axyz qqqqqqqqqqqqqqqqqqqq";
+    let without_a = b"qqqqqqqqqqqqqqqqqqqq pxyz qqqqqqqqqqqqqqqqqqqq";
+    for tbl in [&t1, &t2] {
+        let pa = tbl.plan_segments_in_context(with_a, 0..with_a.len(), scan_plain_ascii(with_a).unwrap(), true).expect("axyz plan");
+        assert!(!pa.is_closed(0), "dropped ignore sub must prevent closing across `a`");
+        assert!(pa.dirty_spans()[0].0 <= 21, "padded span must retain backtrack `a`");
+        let pp = tbl.plan_segments_in_context(without_a, 0..without_a.len(), scan_plain_ascii(without_a).unwrap(), true).expect("pxyz plan");
+        assert!(pp.is_closed(0), "context without `a` stays eligible to close");
+        assert_eq!(pp.dirty_spans(), [(22, 25)].as_slice());
+    }
+
+    // 2. Dropping `ignore sub a x'` must keep a following 2-position `\r y'` rule on the
+    // `ContextRule` path so `\r` stays eligible and a later `Single` still populates `reachable`.
+    let cr_gid = 96_u16;
+    let ign_ax = synth_chain3(&[gid(b'a')], &[gid(b'x')], &[], &[]);
+    let sub_cry = synth_chain3(&[cr_gid], &[gid(b'y')], &[], &[(0, 1)]);
+    let ssub_cr = synth_single1(cr_gid, 101);
+    let gsub_bytes = synth_layout(
+        tags::CALT,
+        &[0, 2, 3],
+        &[
+            synth_lookup(4, 0, &[&lig]),
+            synth_lookup(1, 0, &[&ssub_y]),
+            synth_lookup(6, 0, &[&ign_ax, &sub_cry]),
+            synth_lookup(1, 0, &[&ssub_cr]),
+        ],
+    );
+    let gsub = rune_font::audit::Gsub::parse(&gsub_bytes).expect("gsub");
+    let mut reachable: Vec<Vec<rune_font::GlyphId>> =
+        (0..super::TOTAL_SLOTS).map(|s| vec![rune_font::GlyphId::new(s as u16 + 1)]).collect();
+    let mut st = super::audit::AuditState::new();
+    st.eligible = super::ALL_AUDITED_MASK;
+    super::audit::audit_gsub(&gsub, &super::audit::active_feature_tags(&[]), false, &|_| false, &mut reachable, &mut st)
+        .expect("audit_gsub");
+    assert!(st.ignore_rules.is_empty());
+    assert_eq!(st.context_rules.len(), 2);
+    assert!(has_byte(st.ignore_neighbor_unsafe, b'a'));
+    assert!(has_byte(st.eligible, b'\r'));
+    assert!(reachable[super::SLOT_CR].contains(&rune_font::GlyphId::new(101)));
+
+    // 3. At `MAX_IGNORE_RULES` (32) saturation (both full 32 kept and 31 kept + 1 dropped), an
+    // unrecordable 33rd guard must not set `seen` or steer a subsequent `sub x \r'` rule onto the
+    // `ContextRule` path (which would evict `\r` as a non-printable anchor before a later `Single`).
+    let ssub_cr_n = synth_single1(cr_gid, 100);
+    let ign_z = synth_chain3(&[], &[gid(b'z')], &[], &[]);
+    let sub_xcr = synth_chain3(&[gid(b'x')], &[cr_gid], &[], &[(0, 1)]);
+    let ign_32: Vec<Vec<u8>> = (0..super::context::MAX_IGNORE_RULES as u8)
+        .map(|k| synth_chain3(&[], &[gid(b'!' + k)], &[], &[]))
+        .collect();
+    let ign_32_refs: Vec<&[u8]> = ign_32.iter().map(Vec::as_slice).collect();
+    let sat_bytes = synth_layout(
+        tags::CALT,
+        &[0, 2, 3],
+        &[
+            synth_lookup(6, 0, &ign_32_refs),
+            synth_lookup(1, 0, &[&ssub_cr_n]),
+            synth_lookup(6, 0, &[&ign_z, &sub_xcr]),
+            synth_lookup(1, 0, &[&ssub_cr]),
+        ],
+    );
+    let sat_gsub = rune_font::audit::Gsub::parse(&sat_bytes).expect("sat gsub");
+    let mut sat_reach: Vec<Vec<rune_font::GlyphId>> =
+        (0..super::TOTAL_SLOTS).map(|s| vec![rune_font::GlyphId::new(s as u16 + 1)]).collect();
+    let mut sat_st = super::audit::AuditState::new();
+    sat_st.eligible = super::ALL_AUDITED_MASK;
+    super::audit::audit_gsub(&sat_gsub, &super::audit::active_feature_tags(&[]), false, &|_| false, &mut sat_reach, &mut sat_st)
+        .expect("sat audit_gsub");
+    assert_eq!(sat_st.ignore_rules.len(), super::context::MAX_IGNORE_RULES);
+    assert!(has_byte(sat_st.ignore_anchor_unsafe, b'z'));
+    assert!(has_byte(sat_st.fallback_next_mask[slot(b'x')], b'\r'));
+    assert!(has_byte(sat_st.eligible, b'\r'));
+    assert!(sat_reach[super::SLOT_CR].contains(&rune_font::GlyphId::new(101)));
+
+    // 4. Same when 31 raw guards are kept and 1 is dropped (`raw_ign` saturated at 32, `ignore_rules` 31).
+    let ign_aw = synth_chain3(&[gid(b'a')], &[gid(b'w')], &[], &[]);
+    let mut ign_mix_refs: Vec<&[u8]> = ign_32[..31].iter().map(Vec::as_slice).collect();
+    ign_mix_refs.push(&ign_aw);
+    let sub_xcr_m = synth_chain3(&[gid(b'x')], &[cr_gid], &[], &[(0, 2)]);
+    let mix_bytes = synth_layout(
+        tags::CALT,
+        &[0, 1, 3, 4],
+        &[
+            synth_lookup(4, 0, &[&lig]),
+            synth_lookup(6, 0, &ign_mix_refs),
+            synth_lookup(1, 0, &[&ssub_cr_n]),
+            synth_lookup(6, 0, &[&ign_z, &sub_xcr_m]),
+            synth_lookup(1, 0, &[&ssub_cr]),
+        ],
+    );
+    let mix_gsub = rune_font::audit::Gsub::parse(&mix_bytes).expect("mix gsub");
+    let mut mix_reach: Vec<Vec<rune_font::GlyphId>> =
+        (0..super::TOTAL_SLOTS).map(|s| vec![rune_font::GlyphId::new(s as u16 + 1)]).collect();
+    let mut mix_st = super::audit::AuditState::new();
+    mix_st.eligible = super::ALL_AUDITED_MASK;
+    super::audit::audit_gsub(&mix_gsub, &super::audit::active_feature_tags(&[]), false, &|_| false, &mut mix_reach, &mut mix_st)
+        .expect("mix audit_gsub");
+    assert_eq!(mix_st.ignore_rules.len(), super::context::MAX_IGNORE_RULES - 1);
+    assert!(has_byte(mix_st.ignore_anchor_unsafe, b'z'));
+    assert!(has_byte(mix_st.eligible, b'\r'));
+    assert!(mix_reach[super::SLOT_CR].contains(&rune_font::GlyphId::new(101)));
+}

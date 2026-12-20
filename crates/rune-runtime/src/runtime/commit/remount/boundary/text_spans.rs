@@ -18,10 +18,12 @@ use super::*;
         return Some(false);
     };
     let spec = &tn.spec;
-    let layout = tn.layout.as_ref()?;
+    let layout_ok = tn.layout.as_ref().map_or(n.layout_released(), |l| {
+        !matches!(l, crate::text::TextLayout::Paragraphs(p) if p.waiting())
+    });
     let clean = old.is_moved_stub()
         && !n.deferred_offscreen()
-        && !matches!(layout, crate::text::TextLayout::Paragraphs(p) if p.waiting())
+        && layout_ok
         && tn.epoch == text_epoch
         && !n.is_secure()
         && !n.in_secure()

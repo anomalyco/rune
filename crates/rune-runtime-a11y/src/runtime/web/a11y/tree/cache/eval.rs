@@ -175,7 +175,7 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
             if self.commit.virtuals.contains_key(n.path.as_str()) { own_flags |= F_VIRTUAL_LIST; }
             if parent_is_virtual_list
                 && !matches!(n.role(), "group" | "text")
-                && n.a11y.more.as_deref().and_then(|m| m.set).is_none()
+                && n.a11y.set().is_none()
             {
                 own_flags |= F_VIRTUAL;
             }

@@ -506,7 +506,7 @@ pub(super) fn try_enter_culled_column(
     }
 }
 
-pub(super) fn step_culled_column(
+pub(crate) fn step_culled_column(
     solver: &mut LayoutSolver<'_, '_>,
     s: &mut CullResumeState,
     mut child_out: Option<LayoutOutput>,

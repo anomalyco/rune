@@ -126,25 +126,18 @@ fn clusters_stay_contiguous_and_contain_their_members() {
 fn fenwick_crossings_matches_pairwise_on_dense_layer_with_parallel_edges() {
     // 10 nodes on rank 0, 10 nodes on rank 1, 64 edges (above the 32-edge Fenwick threshold),
     // including duplicate/parallel edges and shared endpoints.
-    let mut nodes: Vec<LNode> = (0..20)
-        .map(|i| LNode {
-            kind: Kind::Real(i),
-            rank: usize::from(i >= 10),
-            size: [10.0, 10.0],
-            cluster: None,
-            preds: Vec::new(),
-            succs: Vec::new(),
-        })
-        .collect();
     let mut pairs: Vec<(usize, usize)> = Vec::new();
     for i in 0..64 {
         let u = (i * 3 + 1) % 10;
         let v = (i * 7 + 2) % 10;
-        nodes[u].succs.push(10 + v);
-        nodes[10 + v].preds.push(u);
         pairs.push((u, v));
     }
-    let layers = vec![(0..10).collect::<Vec<_>>(), (10..20).collect::<Vec<_>>()];
+    let succs = Csr::build(20, |w| {
+        for &(u, v) in &pairs {
+            w.push(u, 10 + v);
+        }
+    });
+    let layers = crate::layout::order::FlatLayers { nodes: (0..20).collect(), offs: vec![0, 10, 20] };
     let mut naive = 0usize;
     for (i, a) in pairs.iter().enumerate() {
         for b in &pairs[i + 1..] {
@@ -154,5 +147,57 @@ fn fenwick_crossings_matches_pairwise_on_dense_layer_with_parallel_edges() {
         }
     }
     assert!(naive > 0);
-    assert_eq!(crate::layout::order::crossings(&layers, &nodes), naive);
+    assert_eq!(crate::layout::order::crossings(&layers, &succs), naive);
+}
+
+#[test]
+fn ranking_csr_preserves_edge_order_across_dummies_and_self_loops() {
+    let mut g = graph(3, &[(0, 1), (0, 0), (0, 2), (1, 2)]);
+    let r = ranking::build(&g, &[], None).unwrap();
+    assert_eq!(r.rank, vec![0, 2, 4]);
+    assert!(r.edge_chain[1].is_empty());
+    for e in [0, 2, 3] {
+        let chain = &r.edge_chain[e];
+        assert!(chain.len() >= 3, "edge {e} spans at least one dummy: {chain:?}");
+        assert_eq!(chain[0], g.edges[e].from);
+        assert_eq!(*chain.last().unwrap(), g.edges[e].to);
+    }
+    assert_eq!(&r.succs[0], &[r.edge_chain[0][1], r.edge_chain[2][1]]);
+    assert!(r.preds[0].is_empty());
+    let last2 = r.edge_chain[2][r.edge_chain[2].len() - 2];
+    let last3 = r.edge_chain[3][r.edge_chain[3].len() - 2];
+    assert_eq!(&r.preds[2], &[last2, last3]);
+    for e in [0, 2, 3] {
+        for w in r.edge_chain[e].windows(3) {
+            assert_eq!(&r.preds[w[1]], &[w[0]]);
+            assert_eq!(&r.succs[w[1]], &[w[2]]);
+        }
+    }
+    g.sizes.clear();
+    g.edges.clear();
+    g.node_cluster.clear();
+    let empty = layout(&g, &SP).unwrap();
+    assert!(empty.centers.is_empty() && empty.paths.is_empty());
+}
+
+#[test]
+fn flat_layers_handles_empty_graph_and_sparse_ranks() {
+    let empty_csr = Csr::new();
+    let empty = LGraph { nodes: &[], preds: &empty_csr, succs: &empty_csr };
+    let none = order_layers(empty, 0, 0, &[], &[], false, None);
+    assert_eq!(none.len(), 0);
+    assert_eq!(none.iter().count(), 0);
+
+    let nodes = [
+        LNode { kind: Kind::Real(0), rank: 0, size: [10.0, 10.0], cluster: None },
+        LNode { kind: Kind::Real(1), rank: 2, size: [10.0, 10.0], cluster: None },
+    ];
+    let adj = Csr::build(2, |_| {});
+    let chains: [&[usize]; 2] = [&[], &[]];
+    let lg = LGraph { nodes: &nodes, preds: &adj, succs: &adj };
+    let layers = order_layers(lg, 2, 3, &chains, &[], false, None);
+    assert_eq!(layers.len(), 3);
+    assert_eq!(&layers[0], &[0]);
+    assert!(layers[1].is_empty());
+    assert_eq!(&layers[2], &[1]);
 }

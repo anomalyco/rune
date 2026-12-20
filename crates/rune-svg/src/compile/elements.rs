@@ -1,5 +1,7 @@
 //! Element dispatch, shape/marker/pattern enqueueing, and sub-SVG scheduling for `CompileEngine`.
 
+use std::rc::Rc;
+
 use crate::geom::Transform;
 
 use crate::css::PropId;
@@ -18,8 +20,8 @@ use super::resources::{
     record_bbox, resolve_paint_nonrecursive,
 };
 use super::shapes::{build_shape, concat_tf, parse_transform, transform_rect_aabb};
-use super::style::{InheritedStyle, LocalProps};
-use super::walk::{CmdSink, CompileEngine, PendingLayer, WalkTask};
+use super::style::{InheritedStyle, LocalProps, SvgTag};
+use super::walk::{ChildCtx, CmdSink, CompileEngine, PendingLayer, WalkTask};
 use super::{DrawCmd, FillStyle, StrokeStyle};
 
 #[inline]
@@ -40,8 +42,8 @@ impl CompileEngine {
         node: NodeId,
         mut ctm: Transform,
         mut vp: [f32; 2],
-        mut style: InheritedStyle,
-        parent_local: Option<LocalProps>,
+        mut style: Rc<InheritedStyle>,
+        parent_local: Option<Rc<LocalProps>>,
         xml_depth: usize,
         sub_depth: usize,
         use_target: Option<NodeId>,
@@ -49,16 +51,18 @@ impl CompileEngine {
         options: &SvgOptions,
         budget: &mut CompileBudget,
     ) -> Result<(), SvgError> {
-        let tag: Box<str> = match self.docs[doc_idx].doc.element_tag(node) {
-            Some((NsKind::Svg, t)) => t.into(),
+        let tag = match self.docs[doc_idx].doc.element_tag(node) {
+            Some((NsKind::Svg, t)) => {
+                if is_non_rendering_tag(t) && !(is_use_root && t == "symbol") {
+                    return Ok(());
+                }
+                SvgTag::from_name(t)
+            }
             _ => return Ok(()),
         };
-        if is_non_rendering_tag(&tag) && !(is_use_root && tag.as_ref() == "symbol") {
-            return Ok(());
-        }
         let is_container = matches!(
-            tag.as_ref(),
-            "g" | "a" | "svg" | "symbol" | "switch" | "use"
+            tag,
+            SvgTag::G | SvgTag::A | SvgTag::Svg | SvgTag::Symbol | SvgTag::Switch | SvgTag::Use
         );
         let max_depth = if sub_depth == 0 {
             budget.max_xml_depth
@@ -79,7 +83,10 @@ impl CompileEngine {
         }
 
         if let Some(sp) = self.docs[doc_idx].doc.xml_attr(node, "space") {
-            style.xml_space_preserve = sp == "preserve";
+            let preserve = sp == "preserve";
+            if style.xml_space_preserve != preserve {
+                Rc::make_mut(&mut style).xml_space_preserve = preserve;
+            }
         }
         let props = self.docs[doc_idx].sheet.resolve_props_with(
             &self.docs[doc_idx].doc,
@@ -87,7 +94,7 @@ impl CompileEngine {
             budget,
             std::mem::take(&mut self.css_scratch),
         )?;
-        let local = style.apply_props(&props, parent_local.as_ref(), vp);
+        let local = InheritedStyle::apply_props_cow(&mut style, &props, parent_local.as_deref(), vp);
         let overflow_visible = props.get(PropId::Overflow).is_some_and(|v| v.trim() == "visible");
         self.css_scratch = props.into_scratch();
         if local.display_none {
@@ -110,7 +117,7 @@ impl CompileEngine {
         }
 
         let mut rect_clip: Option<([f32; 4], Transform)> = None;
-        if tag.as_ref() == "svg" {
+        if tag == SvgTag::Svg {
             let doc = &self.docs[doc_idx].doc;
             let sx = doc
                 .attr(node, "x")
@@ -200,26 +207,20 @@ impl CompileEngine {
             finish_layer: needs_layer,
         });
 
-        match tag.as_ref() {
-            "g" | "a" | "svg" | "symbol" => {
-                let mut child = self.docs[doc_idx].doc.node(node).last_child;
-                while let Some(cid) = child {
-                    child = self.docs[doc_idx].doc.node(cid).prev_sibling;
-                    self.tasks.push(WalkTask::Enter {
+        match tag {
+            SvgTag::G | SvgTag::A | SvgTag::Svg | SvgTag::Symbol => {
+                if let Some(last_child) = self.docs[doc_idx].doc.node(node).last_child {
+                    let ctx = ChildCtx {
                         doc_idx,
-                        node: cid,
                         ctm,
                         vp,
-                        style: style.clone(),
-                        parent_local: Some(local.clone()),
                         xml_depth: xml_depth + 1,
                         sub_depth,
-                        use_target: None,
-                        is_use_root: false,
-                    });
+                    };
+                    self.push_children(last_child, ctx, style, local.into_parent_rc());
                 }
             }
-            "switch" => {
+            SvgTag::Switch => {
                 if let Some(first) = self.docs[doc_idx]
                     .doc
                     .children(node)
@@ -231,7 +232,7 @@ impl CompileEngine {
                         ctm,
                         vp,
                         style,
-                        parent_local: Some(local),
+                        parent_local: local.into_parent_rc(),
                         xml_depth: xml_depth + 1,
                         sub_depth,
                         use_target: None,
@@ -239,7 +240,7 @@ impl CompileEngine {
                     });
                 }
             }
-            "use" => {
+            SvgTag::Use => {
                 let target_opt = self.docs[doc_idx]
                     .doc
                     .href(node)
@@ -290,7 +291,7 @@ impl CompileEngine {
                             ctm: use_ctm,
                             vp: use_vp,
                             style,
-                            parent_local: Some(local),
+                            parent_local: local.into_parent_rc(),
                             xml_depth: xml_depth + 1,
                             sub_depth,
                             use_target: Some(target),
@@ -299,8 +300,14 @@ impl CompileEngine {
                     }
                 }
             }
-            "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => {
-                if tag.as_ref() == "path" && style.marker_mid.is_some() {
+            SvgTag::Path
+            | SvgTag::Rect
+            | SvgTag::Circle
+            | SvgTag::Ellipse
+            | SvgTag::Line
+            | SvgTag::Polyline
+            | SvgTag::Polygon => {
+                if tag == SvgTag::Path && style.marker_mid.is_some() {
                     if let Some(d_str) = self.docs[doc_idx].doc.attr(node, "d") {
                         // Charge worst-case arc-to-cubic vertex amplification (4 cubics per arc)
                         // so packed-arc `marker-mid` floods cannot bypass MAX_SVG_RESOURCE_REFS.
@@ -311,22 +318,19 @@ impl CompileEngine {
                     }
                 }
                 if let Some(path) =
-                    build_shape(&self.docs[doc_idx].doc, node, &tag, vp, style.font_size)
+                    build_shape(&self.docs[doc_idx].doc, node, tag.as_str(), vp, style.font_size)
                 {
-                    if tag.as_ref() == "line" {
-                        let mut line_style = style.clone();
-                        line_style.fill = crate::css::color::PaintValue::None;
-                        self.emit_shape_nonrecursive(
-                            doc_idx, path, ctm, vp, &line_style, &local, sub_depth, budget,
-                        )?;
-                    } else {
-                        self.emit_shape_nonrecursive(
-                            doc_idx, path, ctm, vp, &style, &local, sub_depth, budget,
-                        )?;
+                    if tag == SvgTag::Line
+                        && !matches!(style.fill, crate::css::color::PaintValue::None)
+                    {
+                        Rc::make_mut(&mut style).fill = crate::css::color::PaintValue::None;
                     }
+                    self.emit_shape_nonrecursive(
+                        doc_idx, path, ctm, vp, &style, &local, sub_depth, budget,
+                    )?;
                 }
             }
-            "image" => {
+            SvgTag::Image => {
                 if style.visible {
                     let href_owned: Option<Box<str>> =
                         self.docs[doc_idx].doc.href(node).map(Into::into);
@@ -428,7 +432,7 @@ impl CompileEngine {
                     }
                 }
             }
-            "text" | "foreignObject" => {
+            SvgTag::Text | SvgTag::ForeignObject => {
                 charge_text_subtree_budgets(
                     &self.docs[doc_idx].doc,
                     &self.docs[doc_idx].defs,
@@ -458,7 +462,7 @@ impl CompileEngine {
                     }
                 }
             }
-            _ => {}
+            SvgTag::Other => {}
         }
         Ok(())
     }
@@ -645,22 +649,20 @@ impl CompileEngine {
             cmd_idx,
             is_stroke,
         });
-        let pstyle = InheritedStyle::root(pat.current_color);
-        let mut child = self.docs[doc_idx].doc.node(pat.content_node).last_child;
-        while let Some(cid) = child {
-            child = self.docs[doc_idx].doc.node(cid).prev_sibling;
-            self.tasks.push(WalkTask::Enter {
+        if let Some(last_child) = self.docs[doc_idx].doc.node(pat.content_node).last_child {
+            let ctx = ChildCtx {
                 doc_idx,
-                node: cid,
                 ctm: pat.content_tf,
                 vp: pat.tile_vp,
-                style: pstyle.clone(),
-                parent_local: None,
                 xml_depth: 1,
                 sub_depth,
-                use_target: None,
-                is_use_root: false,
-            });
+            };
+            self.push_children(
+                last_child,
+                ctx,
+                Rc::new(InheritedStyle::root(pat.current_color)),
+                None,
+            );
         }
         Ok(())
     }
@@ -705,7 +707,7 @@ impl CompileEngine {
                     node: target,
                     ctm: Transform::IDENTITY,
                     vp,
-                    style: InheritedStyle::root(current_color),
+                    style: Rc::new(InheritedStyle::root(current_color)),
                     parent_local: None,
                     xml_depth: 1,
                     sub_depth,

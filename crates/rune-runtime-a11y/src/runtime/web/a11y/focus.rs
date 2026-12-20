@@ -413,11 +413,7 @@ impl WebA11yFocusHelpers for RuntimeCore {
             }
         }
         if let Some(r) = row_ancestor
-            && let Some(ri) = self.tree.node(r)
-                .a11y
-                .more
-                .as_deref()
-                .and_then(|m| m.row_index)
+            && let Some(ri) = self.tree.node(r).a11y.row_index()
         {
             o["rri"] = json!(ri);
         }

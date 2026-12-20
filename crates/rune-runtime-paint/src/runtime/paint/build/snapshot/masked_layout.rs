@@ -100,6 +100,7 @@ fn apply_masked_span_y(nodes: &mut [Node], layout: &LayoutEngine, overrides: &mu
 struct SavedNodeText {
     index: usize,
     layout: Option<TextLayout>,
+    layout_released: bool,
     elided: Option<Elision>,
     epoch: u64,
 }
@@ -166,6 +167,7 @@ impl Drop for MaskedSnapshotGuard<'_> {
         for saved in self.saved_text.drain(..) {
             if let Some(n) = tree.nodes.get_mut(saved.index) {
                 n.set_text_layout(saved.layout);
+                n.set_layout_released(saved.layout_released);
                 n.set_elided(saved.elided);
                 n.set_text_epoch(saved.epoch);
             }
@@ -513,6 +515,7 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
                 guard.saved_text.push(SavedNodeText {
                     index: i,
                     layout: n.text_layout().cloned(),
+                    layout_released: n.layout_released(),
                     elided: n.elided,
                     epoch: n.text_epoch(),
                 });

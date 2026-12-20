@@ -412,17 +412,32 @@ struct ThemedSpanEntry {
     spans: CachedThemedSpans,
 }
 
+/// Clears settled highlight and shared themed-span caches (including current-commit entries) and
+/// releases idle lexer buffers once every runtime on this thread is at rest. Callers retain their
+/// own `Rc` clones of rendered spans (such as `Rc<[ColorSpan]>` inside memoized `Built` trees).
 pub(crate) fn rest_syntax_cache() {
-    CACHE.try_with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() { c.rest(); }
-    }).ok();
-    SHARED_SPAN_CACHE.try_with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() { c.rest(); }
-    }).ok();
+    CACHE
+        .try_with(|c| {
+            if let Ok(mut c) = c.try_borrow_mut() {
+                c.rest_clear();
+            }
+        })
+        .ok();
+    SHARED_SPAN_CACHE
+        .try_with(|c| {
+            if let Ok(mut c) = c.try_borrow_mut() {
+                c.rest_clear();
+            }
+        })
+        .ok();
     #[cfg(feature = "syntax")]
-    LEXERS.try_with(|l| {
-        if let Ok(mut l) = l.try_borrow_mut() { l.rest(); }
-    }).ok();
+    LEXERS
+        .try_with(|l| {
+            if let Ok(mut l) = l.try_borrow_mut() {
+                l.rest();
+            }
+        })
+        .ok();
 }
 
 /// Soft-trims syntax caches on this thread: sweeps stale entries from the settled highlight cache
@@ -550,5 +565,7 @@ pub(crate) fn shared_span_cached_src(
 
 #[cfg(test)]
 mod certified_tests;
+#[cfg(test)]
+mod rest_tests;
 #[cfg(test)]
 mod tests;

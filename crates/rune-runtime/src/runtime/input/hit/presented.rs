@@ -16,13 +16,14 @@ use crate::runtime::{HashSet, RuntimeCore};
 
 /// Collects visible, unoccluded retained layers matching `slot_of` sorted descending by clamped
 /// base slot for `O(B + L)` wheel/help merge walks.
+#[inline(never)]
 fn collect_layer_slots(
     bridge: &PresentBridge,
     frame: &PresentedFrame,
     reg: &crate::present::TargetRegistry,
     point: Vec2,
     base_len: usize,
-    slot_of: impl Fn(&crate::present::RetainedLayerContent) -> Option<usize>,
+    slot_of: &dyn Fn(&crate::present::RetainedLayerContent) -> Option<usize>,
 ) -> Vec<(usize, usize, PresentRect, Vec2, Vec2)> {
     let index_map = (bridge.contents.len() > 16).then(|| {
         bridge
@@ -473,7 +474,7 @@ impl RuntimeCore {
         let layer_slots = selected
             .as_ref()
             .map_or_else(Vec::new, |(frame, _, targets)| {
-                collect_layer_slots(bridge, frame, targets.as_ref(), point, base_len, |c| {
+                collect_layer_slots(bridge, frame, targets.as_ref(), point, base_len, &|c: &crate::present::RetainedLayerContent| {
                     (!c.wheel_targets.is_empty()).then_some(c.wheel_slot)
                 })
             });
@@ -536,7 +537,7 @@ impl RuntimeCore {
         let layer_slots = selected
             .as_ref()
             .map_or_else(Vec::new, |(frame, _, targets)| {
-                collect_layer_slots(bridge, frame, targets.as_ref(), point, base_len, |c| {
+                collect_layer_slots(bridge, frame, targets.as_ref(), point, base_len, &|c: &crate::present::RetainedLayerContent| {
                     (!c.help_targets.is_empty()).then_some(c.help_slot)
                 })
             });

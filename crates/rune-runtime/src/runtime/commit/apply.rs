@@ -812,7 +812,7 @@ impl RuntimeCore {
             self.motion.match_elements(&self.tree, self.tree.prev_geom(&taffy), &self.paint, &mut self.scene, &mut self.commit, &nodes, types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[], &next_origins), &arrivals, tx, instant, self.reduced_motion, old_root_dy, self.env.scale);
         }
         arrivals.clear();
-        if self.motion.launches().pending() {
+        if self.prepare_launch_text_layouts(&mut nodes, &taffy, &next_overrides, &next_origins) {
             self.motion.launch_elements(&self.tree, &self.paint, &mut self.scene, &nodes, types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[], &next_origins), &self.commit, tx, instant, now, self.env.scale, self.reduced_motion, tracing);
             flights_may_have_changed = true;
         }

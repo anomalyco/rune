@@ -544,7 +544,7 @@ impl WebA11yTreeMirrorCoreExt for RuntimeCore {
             .find_map(|p| self.a11y_role(p))
             .unwrap_or(crate::a11y::Role::Window);
         if !roles::ordered_set_item_in(role, parent_role) { return None; }
-        n.a11y.more.as_ref().and_then(|m| m.set)
+        n.a11y.set()
             .map(|(pos, size)| (pos, Some(size)))
             .or_else(|| {
                 let (pos, size, _) = self.a11y_virtual_set_pos(i, parent_role)?;
@@ -590,12 +590,12 @@ impl WebA11yTreeMirrorCoreExt for RuntimeCore {
                 aria.controls = self.mirror_related_id(i, m.controls.as_deref(), id_counts);
                 aria.owns = self.mirror_related_id(i, m.owns.as_deref(), id_counts);
             }
-            aria.row_count = m.row_count;
-            aria.column_count = m.column_count;
-            aria.row_index = m.row_index;
-            aria.column_index = m.column_index;
-            aria.row_span = m.row_span.filter(|r| r.get() > 1);
-            aria.column_span = m.column_span.filter(|c| c.get() > 1);
+            aria.row_count = n.a11y.row_count();
+            aria.column_count = n.a11y.column_count();
+            aria.row_index = n.a11y.row_index();
+            aria.column_index = n.a11y.column_index();
+            aria.row_span = n.a11y.row_span().filter(|r| r.get() > 1);
+            aria.column_span = n.a11y.column_span().filter(|c| c.get() > 1);
             if n.role() == "list" { aria.list_start = m.list_start.filter(|&s| s != 1); }
         }
         // Use non-reparenting `aria-controls` (space-separated unique IDs) in the HTML mirror so

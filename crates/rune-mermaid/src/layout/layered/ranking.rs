@@ -4,9 +4,11 @@ use super::{Csr, Graph, Kind, LNode, MAX_DUMMIES, MAX_MINLEN, Memo, cluster_chai
 
 pub(super) struct Ranked {
     pub(super) nodes: Vec<LNode>,
+    pub(super) preds: Csr<usize>,
+    pub(super) succs: Csr<usize>,
     pub(super) rank: Vec<usize>,
     pub(super) reversed: Vec<bool>,
-    pub(super) edge_chain: Vec<Vec<usize>>,
+    pub(super) edge_chain: Csr<usize>,
 }
 
 pub(super) fn build(g: &Graph, chains: &[Vec<usize>], held: Option<&Memo>) -> Option<Ranked> {
@@ -118,39 +120,60 @@ pub(super) fn build(g: &Graph, chains: &[Vec<usize>], held: Option<&Memo>) -> Op
     if dummies > MAX_DUMMIES {
         return None;
     }
-    let mut nodes: Vec<LNode> = (0..n)
-        .map(|v| LNode { kind: Kind::Real(v), rank: rank[v], size: g.sizes[v], cluster: g.node_cluster[v], preds: Vec::new(), succs: Vec::new() })
-        .collect();
-    let mut edge_chain: Vec<Vec<usize>> = vec![Vec::new(); g.edges.len()];
+    let mut nodes = Vec::with_capacity(n + dummies);
+    nodes.extend((0..n).map(|v| LNode {
+        kind: Kind::Real(v),
+        rank: rank[v],
+        size: g.sizes[v],
+        cluster: g.node_cluster[v],
+    }));
     for &i in &live {
         let (a, b) = ends(i);
         let (ca, cb) = (cluster_chain(chains, g.node_cluster[a]), cluster_chain(chains, g.node_cluster[b]));
         let common = ca.iter().zip(cb).take_while(|(x, y)| x == y).count();
         let cluster = (common > 0).then(|| ca[common - 1]);
         let mid = rank[a] + (rank[b] - rank[a]) / 2;
-        let mut prev = a;
-        let mut chain = vec![a];
         for r in rank[a] + 1..rank[b] {
             let label = g.edges[i].label.filter(|_| r == mid);
-            let id = nodes.len();
             nodes.push(LNode {
                 kind: Kind::Dummy(i, label.is_some()),
                 rank: r,
                 size: label.unwrap_or([0.0, 0.0]),
                 cluster,
-                preds: vec![prev],
-                succs: Vec::new(),
             });
-            nodes[prev].succs.push(id);
-            chain.push(id);
-            prev = id;
         }
-        nodes[prev].succs.push(b);
-        nodes[b].preds.push(prev);
-        chain.push(b);
-        edge_chain[i] = chain;
     }
-    Some(Ranked { nodes, rank, reversed, edge_chain })
+    let edge_chain = Csr::build(g.edges.len(), |w| {
+        let mut next = n;
+        for &i in &live {
+            let (a, b) = ends(i);
+            let count = rank[b].saturating_sub(rank[a] + 1);
+            w.push(i, a);
+            for id in next..next + count {
+                w.push(i, id);
+            }
+            next += count;
+            w.push(i, b);
+        }
+    });
+    let total = nodes.len();
+    let mut succs = succ;
+    succs.rebuild(total, |w| {
+        for &i in &live {
+            for pair in edge_chain[i].windows(2) {
+                w.push(pair[0], pair[1]);
+            }
+        }
+    });
+    let mut preds = pred;
+    preds.rebuild(total, |w| {
+        for &i in &live {
+            for pair in edge_chain[i].windows(2) {
+                w.push(pair[1], pair[0]);
+            }
+        }
+    });
+    Some(Ranked { nodes, preds, succs, rank, reversed, edge_chain })
 }
 
 /// A subgraph starts where it's entered: a member nothing leads into ranks with the first member

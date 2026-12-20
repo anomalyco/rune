@@ -215,7 +215,12 @@ impl Node {
     #[inline(always)] #[doc(hidden)] pub const fn freeze_while_selected(&self) -> bool { self.flags.has(NodeFlags::FREEZE_WHILE_SELECTED) }
     #[inline(always)] #[doc(hidden)] pub const fn in_secure(&self) -> bool { self.flags.has(NodeFlags::IN_SECURE) }
     #[inline(always)] #[doc(hidden)] pub const fn deferred_offscreen(&self) -> bool { self.flags.has(NodeFlags::DEFERRED_OFFSCREEN) }
-    #[inline(always)] #[doc(hidden)] pub fn set_deferred_offscreen(&mut self, on: bool) { self.flags.set(NodeFlags::DEFERRED_OFFSCREEN, on); }
+    #[inline(always)] #[doc(hidden)] pub fn set_deferred_offscreen(&mut self, on: bool) {
+        self.flags.set(NodeFlags::DEFERRED_OFFSCREEN, on);
+        if on { self.layout_flags.set_layout_released(false); }
+    }
+    #[inline(always)] #[doc(hidden)] pub const fn layout_released(&self) -> bool { self.layout_flags.layout_released() }
+    #[inline(always)] #[doc(hidden)] pub fn set_layout_released(&mut self, on: bool) { self.layout_flags.set_layout_released(on); }
 
     /// Whether this node is exempt from system Smart Invert ([`Cx::invert_colors`](crate::Cx::invert_colors)):
     /// an explicit [`El::ignores_invert_colors`](crate::El::ignores_invert_colors) wins, else
