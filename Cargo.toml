@@ -418,40 +418,13 @@ opt-level = 0
 [profile.test.package.kit-gallery]
 opt-level = 0
 
-# Rapid targeted test loop: inherits test (dependencies stay at opt-level 2 so layout/text/png
-# remain fast), while compiling `rune` itself at opt-level 0 with debug = 0 to avoid multi-minute
-# -O2 codegen when filtering a few tests.
+# Rapid targeted test loop: inherits `test` (dependencies stay at opt-level 2 so layout/text/png
+# remain fast, and its per-package opt-level = 0 overrides carry over automatically) with explicit
+# `debug = 0` and `strip = "debuginfo"` to avoid multi-minute -O2 codegen when filtering a few tests.
 [profile.test-quick]
 inherits = "test"
 debug = 0
 strip = "debuginfo"
-
-[profile.test-quick.package.rune]
-opt-level = 0
-
-[profile.test-quick.package.rune-preview]
-opt-level = 0
-
-[profile.test-quick.package.rune-el]
-opt-level = 0
-
-[profile.test-quick.package.rune-runtime]
-opt-level = 0
-
-[profile.test-quick.package.rune-runtime-a11y]
-opt-level = 0
-
-[profile.test-quick.package.rune-runtime-paint]
-opt-level = 0
-
-[profile.test-quick.package.rune-host]
-opt-level = 0
-
-[profile.test-quick.package.rune-shell]
-opt-level = 0
-
-[profile.test-quick.package.rune-devtools]
-opt-level = 0
 
 [profile.release]
 opt-level = "s"
@@ -487,6 +460,15 @@ codegen-units = 16
 codegen-units = 16
 
 [profile.release.package.rune-devtools]
+codegen-units = 16
+
+[profile.release.package.rune-highlights]
+codegen-units = 16
+
+[profile.release.package.rune-kit-core]
+codegen-units = 16
+
+[profile.release.package.rune-psychoscript]
 codegen-units = 16
 
 [profile.release.package.rune-el]
@@ -529,6 +511,27 @@ codegen-units = 8
 [profile.release.package.rune-media-av]
 codegen-units = 8
 
+[profile.release.package.rune-edit]
+codegen-units = 8
+
+[profile.release.package.rune-mermaid]
+codegen-units = 8
+
+[profile.release.package.rune-font]
+codegen-units = 8
+
+[profile.release.package.rune-headless]
+codegen-units = 8
+
+[profile.release.package.rune-update]
+codegen-units = 8
+
+[profile.release.package.rune-wgsl]
+codegen-units = 8
+
+[profile.release.package.rune-perf-monitor]
+codegen-units = 8
+
 [profile.release.package.rune-present]
 codegen-units = 4
 
@@ -550,14 +553,17 @@ opt-level = "z"
 # (and so `[profile.perf]`, which inherits `release`, keeps all five crates at `opt-level = 3`).
 [profile.release.package.rune-motion]
 opt-level = 3
+codegen-units = 4
 [profile.release.package.rune-paint]
 opt-level = 3
 [profile.release.package.rune-layout]
 opt-level = 3
+codegen-units = 4
 [profile.release.package.rune-shape]
 opt-level = 3
 [profile.release.package.rune-svg]
 opt-level = 3
+codegen-units = 4
 
 # Minimum-size release profile (used by `scripts/build-release-lean.sh`).
 # Resets the parallel `codegen-units` and `-O3` per-package overrides inherited from `release`
@@ -588,6 +594,12 @@ codegen-units = 1
 codegen-units = 1
 [profile.release-lean.package.rune-devtools]
 codegen-units = 1
+[profile.release-lean.package.rune-highlights]
+codegen-units = 1
+[profile.release-lean.package.rune-kit-core]
+codegen-units = 1
+[profile.release-lean.package.rune-psychoscript]
+codegen-units = 1
 [profile.release-lean.package.rune-el]
 codegen-units = 1
 [profile.release-lean.package.rune-text]
@@ -615,18 +627,35 @@ codegen-units = 1
 codegen-units = 1
 [profile.release-lean.package.rune-media-av]
 codegen-units = 1
+[profile.release-lean.package.rune-edit]
+codegen-units = 1
+[profile.release-lean.package.rune-mermaid]
+codegen-units = 1
+[profile.release-lean.package.rune-font]
+codegen-units = 1
+[profile.release-lean.package.rune-headless]
+codegen-units = 1
+[profile.release-lean.package.rune-update]
+codegen-units = 1
+[profile.release-lean.package.rune-wgsl]
+codegen-units = 1
+[profile.release-lean.package.rune-perf-monitor]
+codegen-units = 1
 [profile.release-lean.package.rune-present]
 codegen-units = 1
 [profile.release-lean.package.rune-motion]
 opt-level = "z"
+codegen-units = 1
 [profile.release-lean.package.rune-paint]
 opt-level = "z"
 [profile.release-lean.package.rune-layout]
 opt-level = "z"
+codegen-units = 1
 [profile.release-lean.package.rune-shape]
 opt-level = "z"
 [profile.release-lean.package.rune-svg]
 opt-level = "z"
+codegen-units = 1
 
 # Benchmarks and perf numbers. Same codegen as release, keeping symbols for profiling and
 # pinned flags for comparable timings. The runtime bench scripts refuse binaries built with any other profile.
