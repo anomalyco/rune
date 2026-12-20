@@ -602,7 +602,16 @@ impl Host {
                 let rt = app.rt_mut();
                 let changed = rt.env.system_dark != dark;
                 rt.set_system_dark(dark);
-                if changed || rt.help_tooltip().is_some() {
+                #[cfg(target_os = "macos")]
+                let accent_changed = {
+                    let accent = crate::platform::accent::current_for_scheme(self.color_scheme, dark);
+                    let prev = rt.system_accent();
+                    rt.set_system_accent(accent);
+                    accent != prev
+                };
+                #[cfg(not(target_os = "macos"))]
+                let accent_changed = false;
+                if changed || accent_changed || rt.help_tooltip().is_some() {
                     l.request_redraw();
                 }
             }

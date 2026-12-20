@@ -26,6 +26,8 @@ use super::*;
         let rt = host.app.rt_mut();
         let dark = crate::platform::preferences::window_dark(&window, host.args.theme.as_deref());
         rt.set_system_dark(dark);
+        #[cfg(target_os = "macos")]
+        rt.set_system_accent(crate::platform::accent::current_for_scheme(host.color_scheme, dark));
         let (w, h) = (
             init.size.0 as f32 / init.scale,
             init.size.1 as f32 / init.scale,

@@ -42,8 +42,9 @@ impl OverlayCore {
         shared.init_pointer_edge(pointer_edge);
         let meter = crate::frame::surface_stats::SurfaceMeter::new(name, shared.stats.clone());
         crate::input::host_events::refresh_accessibility_preferences(rt);
-        crate::platform::accent::watch();
-        rt.set_system_accent(crate::system_accent());
+        let accent_dark = crate::platform::accent::initial_dark(None);
+        crate::platform::accent::watch_for(accent_dark);
+        rt.set_system_accent(crate::platform::accent::current_for(accent_dark));
         crate::platform::scroll_bars::watch();
         rt.set_system_scroll_bars_state(crate::platform::scroll_bars::current());
         rt.wall_start = Some(crate::time::now());

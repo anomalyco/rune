@@ -4,6 +4,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::android::{android_accent_from_argb, color_from_argb};
 use super::linux::{PortalAccent, parse_xdg_accent_rgb};
+use super::macos::{
+    LazyAccentCache, RESOLVED_BOTH, RESOLVED_DARK, RESOLVED_LIGHT, refresh_mask, scheme_bit,
+    scheme_polarity_mask,
+};
 use super::windows::{
     AccentCache, color_from_colorref, is_immersive_color_set_area, try_windows_accent_from_rgba8,
     try_windows_accent_from_rgba8_with_selection, windows_accent_from_rgba8,
@@ -471,4 +475,100 @@ fn windows_ui_settings_reads_valid_accent_on_calling_and_worker_thread() {
         check(a);
     }
     assert_eq!(direct, worker);
+}
+
+#[test]
+fn macos_lazy_accent_resolves_one_polarity_and_merges_without_clobbering() {
+    let cache = LazyAccentCache::new();
+    assert_eq!(cache.state(), 0);
+    assert_eq!(cache.resolved_mask(), 0);
+    assert_eq!(cache.snapshot().1, SystemAccent::DEFAULT);
+
+    let dark_a = Color { r: 0.6, g: 0.2, b: 0.9, a: 1.0 };
+    let dark_f = Color { r: 0.6, g: 0.2, b: 0.9, a: 0.75 };
+    let dark_s = Color { r: 0.4, g: 0.1, b: 0.7, a: 0.4 };
+    let (s1, a1) = cache.merge_resolved(None, Some([Some(dark_a), Some(dark_f), Some(dark_s)]));
+    assert_ne!(s1, 0);
+    assert_eq!(cache.resolved_mask(), RESOLVED_DARK);
+    assert_eq!(a1.accent(true), dark_a);
+    assert_eq!(a1.focus(true), dark_f);
+    assert_eq!(a1.selection(true), dark_s);
+    assert_eq!(a1.accent(false), SystemAccent::DEFAULT.accent(false));
+    assert_eq!(a1.focus(false), SystemAccent::DEFAULT.focus(false));
+    assert_eq!(a1.selection(false), SystemAccent::DEFAULT.selection(false));
+
+    // Re-merging an already-resolved polarity leaves the stored colour and stamp unchanged.
+    let other = Color { r: 0.9, g: 0.1, b: 0.1, a: 1.0 };
+    let (s1_dup, a1_dup) = cache.merge_resolved(None, Some([Some(other), None, None]));
+    assert_eq!((s1_dup, a1_dup), (s1, a1));
+
+    // Resolving light merges only the light slot (using default alpha fallbacks for None focus/selection).
+    let light_a = Color { r: 0.5, g: 0.1, b: 0.8, a: 1.0 };
+    let (s2, a2) = cache.merge_resolved(Some([Some(light_a), None, None]), None);
+    assert_ne!(s2, s1);
+    assert_eq!(cache.resolved_mask(), RESOLVED_BOTH);
+    let expected_light = SystemAccent::new(light_a, dark_a);
+    assert_eq!(a2.accent(false), light_a);
+    assert_eq!(a2.focus(false), expected_light.focus(false));
+    assert_eq!(a2.selection(false), expected_light.selection(false));
+    assert_eq!((a2.accent(true), a2.focus(true), a2.selection(true)), (dark_a, dark_f, dark_s));
+}
+
+#[test]
+fn macos_lazy_accent_missing_accent_marks_resolved_with_default() {
+    let cache = LazyAccentCache::new();
+    let unused = Color { r: 0.2, g: 0.8, b: 0.3, a: 1.0 };
+    let (stamp, accent) = cache.merge_resolved(Some([None, Some(unused), Some(unused)]), None);
+    assert_ne!(stamp, 0);
+    assert_eq!(cache.resolved_mask(), RESOLVED_LIGHT);
+    assert_eq!(accent, SystemAccent::DEFAULT);
+}
+
+#[test]
+fn macos_lazy_accent_replace_clears_opposite_polarity_and_refresh_mask_stays_minimal() {
+    let cache = LazyAccentCache::new();
+    let old_l = Color { r: 0.1, g: 0.5, b: 0.2, a: 1.0 };
+    let old_d = Color { r: 0.2, g: 0.7, b: 0.3, a: 1.0 };
+    let (s1, _) = cache.merge_resolved(Some([Some(old_l), None, None]), Some([Some(old_d), None, None]));
+    assert_eq!(cache.resolved_mask(), RESOLVED_BOTH);
+
+    let new_d = Color { r: 0.9, g: 0.4, b: 0.1, a: 1.0 };
+    let new_df = Color { r: 0.9, g: 0.4, b: 0.1, a: 0.6 };
+    let new_ds = Color { r: 0.9, g: 0.4, b: 0.1, a: 0.35 };
+    let (s2, a2) = cache.replace(None, Some([Some(new_d), Some(new_df), Some(new_ds)]));
+    assert_ne!(s2, s1);
+    assert_eq!(cache.resolved_mask(), RESOLVED_DARK);
+    assert_eq!((a2.accent(true), a2.focus(true), a2.selection(true)), (new_d, new_df, new_ds));
+    assert_eq!(a2.accent(false), SystemAccent::DEFAULT.accent(false));
+    assert_eq!(a2.focus(false), SystemAccent::DEFAULT.focus(false));
+    assert_eq!(a2.selection(false), SystemAccent::DEFAULT.selection(false));
+
+    assert_eq!(refresh_mask(0, 0, || true), RESOLVED_DARK);
+    assert_eq!(refresh_mask(0, 0, || false), RESOLVED_LIGHT);
+    assert_eq!(refresh_mask(RESOLVED_LIGHT, 0, || panic!("single polarity must not query OS")), RESOLVED_LIGHT);
+    assert_eq!(refresh_mask(RESOLVED_DARK, 0, || panic!("single polarity must not query OS")), RESOLVED_DARK);
+    assert_eq!(refresh_mask(RESOLVED_BOTH, 0, || true), RESOLVED_DARK);
+    assert_eq!(refresh_mask(RESOLVED_BOTH, 0, || false), RESOLVED_LIGHT);
+    // Explicit app/window ColorScheme overrides stay included across notification refreshes.
+    assert_eq!(refresh_mask(RESOLVED_BOTH, RESOLVED_LIGHT, || true), RESOLVED_BOTH);
+    assert_eq!(refresh_mask(RESOLVED_BOTH, RESOLVED_DARK, || false), RESOLVED_BOTH);
+    assert_eq!(refresh_mask(RESOLVED_DARK, RESOLVED_DARK, || panic!("single polarity must not query OS")), RESOLVED_DARK);
+    assert_eq!(refresh_mask(RESOLVED_DARK, RESOLVED_LIGHT, || panic!("single polarity must not query OS")), RESOLVED_BOTH);
+    assert_eq!(refresh_mask(0, RESOLVED_BOTH, || panic!("both forced must not query OS")), RESOLVED_BOTH);
+}
+
+#[test]
+fn macos_lazy_accent_scheme_polarity_mask_includes_forced_overrides_only_when_explicit() {
+    use crate::ColorScheme;
+    assert_eq!(scheme_bit(ColorScheme::System), 0);
+    assert_eq!(scheme_bit(ColorScheme::Light), RESOLVED_LIGHT);
+    assert_eq!(scheme_bit(ColorScheme::Dark), RESOLVED_DARK);
+    assert_eq!(scheme_polarity_mask(ColorScheme::System, ColorScheme::System, true), RESOLVED_DARK);
+    assert_eq!(scheme_polarity_mask(ColorScheme::System, ColorScheme::System, false), RESOLVED_LIGHT);
+    assert_eq!(scheme_polarity_mask(ColorScheme::Dark, ColorScheme::System, true), RESOLVED_DARK);
+    assert_eq!(scheme_polarity_mask(ColorScheme::Light, ColorScheme::System, false), RESOLVED_LIGHT);
+    assert_eq!(scheme_polarity_mask(ColorScheme::Light, ColorScheme::System, true), RESOLVED_BOTH);
+    assert_eq!(scheme_polarity_mask(ColorScheme::Dark, ColorScheme::System, false), RESOLVED_BOTH);
+    assert_eq!(scheme_polarity_mask(ColorScheme::System, ColorScheme::Light, true), RESOLVED_BOTH);
+    assert_eq!(scheme_polarity_mask(ColorScheme::Dark, ColorScheme::Light, true), RESOLVED_DARK);
 }

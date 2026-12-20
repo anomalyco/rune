@@ -139,13 +139,14 @@ impl OverlayCore {
             }
             WindowEvent::RedrawRequested | WindowEvent::Resized(_) => {
                 // A new accent, scroller style or Linux portal preference asks every window to redraw.
-                core.accent_changed(app.rt_mut(), crate::system_accent());
-                core.scroll_bars_changed(app.rt_mut(), crate::platform::scroll_bars::current());
-                app.rt_mut().set_system_text_scale(crate::platform::text_scale::cached());
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 if let Some(dark) = crate::platform::preferences::dark() && dark != core.dark {
                     core.theme_changed(app.rt_mut(), dark);
                 }
+                let dark = core.dark;
+                core.accent_changed(app.rt_mut(), crate::platform::accent::current_for(dark));
+                core.scroll_bars_changed(app.rt_mut(), crate::platform::scroll_bars::current());
+                app.rt_mut().set_system_text_scale(crate::platform::text_scale::cached());
                 #[cfg(target_os = "macos")]
                 app.rt_mut().sync_os_hour_cycle(crate::platform::hour_cycle::cached());
                 #[cfg(target_os = "windows")]
