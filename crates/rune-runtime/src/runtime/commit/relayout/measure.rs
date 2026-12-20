@@ -24,7 +24,8 @@ impl Measurement<'_> {
         nodes.clear();
         nodes.reserve(len);
         for slot in self.nodes.iter_mut() {
-            if slot.input.is_some() || slot.is_secure() {
+            debug_assert!(has_secure_nodes || !slot.is_secure());
+            if slot.input.is_some() || (has_secure_nodes && slot.is_secure()) {
                 // The new nodes lay their text out again; the cache then holds the only reference.
                 // A by-paragraph field's goes with it, to re-break its paragraphs from.
                 let kept = slot.take_text_layout().filter(|l| matches!(l, TextLayout::Paragraphs(_)));
@@ -50,7 +51,7 @@ impl Measurement<'_> {
                 n.set_virtual_mount(false);
                 nodes.push(n);
             } else {
-                let mut n = Node::take_moved(slot);
+                let mut n = Node::take_moved_inner(slot, false);
                 n.set_virtual_mount(false);
                 nodes.push(n);
             }

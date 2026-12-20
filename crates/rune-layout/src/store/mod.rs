@@ -23,6 +23,8 @@ mod trim;
 #[cfg_attr(not(any(feature = "css-grid", test)), allow(dead_code))]
 pub(crate) mod uniform;
 
+#[doc(hidden)]
+pub use query::PrevBoxesCursor;
 pub use slot::{BoxLayout, SlotChildIter, SlotId};
 #[cfg(test)]
 pub(crate) use slot::SlotMeta as TestSlotMeta;
