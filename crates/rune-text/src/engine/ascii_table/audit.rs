@@ -1305,3 +1305,126 @@ fn audit_pair_subtable(
     }
     Some(())
 }
+
+fn plan_lookup_indices(iter: impl Iterator<Item = (u16, u32, u32, u64, u16)>) -> Vec<u16> {
+    let mut out: Vec<u16> = iter.map(|e| e.0).collect();
+    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| a < b);
+    out.dedup();
+    out
+}
+
+fn seq_ctx_single_mask(ctx: &SequenceContext<'_>, gidx: &GlyphIndex, all: u128) -> Option<u128> {
+    match ctx {
+        SequenceContext::Format1(f1) => {
+            let cov = gidx.covered_mask(&f1.coverage(), all);
+            if cov == 0 { return Some(0); }
+            for rs in f1.seq_rule_sets().iter() {
+                let Some(rs) = rs.ok()? else { continue };
+                for r in rs.seq_rules().iter() {
+                    let r = r.ok()?;
+                    if r.input_sequence().is_empty() && !r.seq_lookup_records().is_empty() { return Some(cov); }
+                }
+            }
+            Some(0)
+        }
+        SequenceContext::Format2(f2) => {
+            let cov = gidx.covered_mask(&f2.coverage(), all);
+            if cov == 0 { return Some(0); }
+            for rs in f2.class_seq_rule_sets().iter() {
+                let Some(rs) = rs.ok()? else { continue };
+                for r in rs.class_seq_rules().iter() {
+                    let r = r.ok()?;
+                    if r.input_sequence().is_empty() && !r.seq_lookup_records().is_empty() { return Some(cov); }
+                }
+            }
+            Some(0)
+        }
+        SequenceContext::Format3(f3) => {
+            let covs = f3.coverages();
+            if covs.is_empty() { return None; }
+            if covs.len() > 1 || f3.seq_lookup_records().is_empty() { return Some(0); }
+            Some(gidx.covered_mask(&covs.iter().next()?.ok()?, all))
+        }
+    }
+}
+
+fn chain_ctx_single_mask(ctx: &ChainedSequenceContext<'_>, gidx: &GlyphIndex, all: u128) -> Option<u128> {
+    match ctx {
+        ChainedSequenceContext::Format1(f1) => {
+            let cov = gidx.covered_mask(&f1.coverage(), all);
+            if cov == 0 { return Some(0); }
+            for rs in f1.chained_seq_rule_sets().iter() {
+                let Some(rs) = rs.ok()? else { continue };
+                for r in rs.chained_seq_rules().iter() {
+                    let r = r.ok()?;
+                    if r.backtrack_sequence().is_empty() && r.input_sequence().is_empty() && r.lookahead_sequence().is_empty() && !r.seq_lookup_records().is_empty() { return Some(cov); }
+                }
+            }
+            Some(0)
+        }
+        ChainedSequenceContext::Format2(f2) => {
+            let cov = gidx.covered_mask(&f2.coverage(), all);
+            if cov == 0 { return Some(0); }
+            for rs in f2.chained_class_seq_rule_sets().iter() {
+                let Some(rs) = rs.ok()? else { continue };
+                for r in rs.chained_class_seq_rules().iter() {
+                    let r = r.ok()?;
+                    if r.backtrack_sequence().is_empty() && r.input_sequence().is_empty() && r.lookahead_sequence().is_empty() && !r.seq_lookup_records().is_empty() { return Some(cov); }
+                }
+            }
+            Some(0)
+        }
+        ChainedSequenceContext::Format3(f3) => {
+            let ins = f3.input_coverages();
+            if ins.is_empty() { return None; }
+            if !f3.backtrack_coverages().is_empty() || ins.len() > 1 || !f3.lookahead_coverages().is_empty() || f3.seq_lookup_records().is_empty() { return Some(0); }
+            Some(gidx.covered_mask(&ins.iter().next()?.ok()?, all))
+        }
+    }
+}
+
+/// Returns the bitmask of `cmap_gids` slots that could be altered or positioned by any scheduled
+/// single-glyph `GSUB` or `GPOS` lookup in `plan` (with empty outer context), or `None` on malformed
+/// subtables (caller fails closed by probing all slots).
+pub(super) fn single_glyph_probe_mask<const N: usize>(
+    plan: &rune_font::ShapePlan, gsub: Option<&Gsub<'_>>, gpos: Option<&Gpos<'_>>,
+    cmap_gids: &[GlyphId; N], tok: fn(usize) -> u8, all_mask: u128,
+) -> Option<u128> {
+    let gs_ids = if gsub.is_some() { plan_lookup_indices(plan.gsub_plan_entries()) } else { Vec::new() };
+    let gp_ids = if gpos.is_some() { plan_lookup_indices(plan.gpos_plan_entries()) } else { Vec::new() };
+    if gs_ids.is_empty() && gp_ids.is_empty() { return Some(0); }
+    let gidx = GlyphIndex::from_sets(cmap_gids.as_chunks::<1>().0, tok);
+    let mut mask = 0_u128;
+    if let Some(gr) = gsub && !gs_ids.is_empty() {
+        let lookups = gr.lookup_list().ok()?;
+        for idx in gs_ids {
+            match lookups.get(usize::from(idx)).ok()?.subtables().ok()? {
+                SubstitutionSubtables::EmptyExtension | SubstitutionSubtables::Ligature(_) => {}
+                SubstitutionSubtables::Single(s) => for sub in s.iter() { mask |= gidx.covered_mask(&sub.ok()?.coverage(), all_mask); },
+                SubstitutionSubtables::Multiple(s) => for sub in s.iter() { mask |= gidx.covered_mask(&sub.ok()?.coverage(), all_mask); },
+                SubstitutionSubtables::Alternate(s) => for sub in s.iter() { mask |= gidx.covered_mask(&sub.ok()?.coverage(), all_mask); },
+                SubstitutionSubtables::Contextual(s) => for sub in s.iter() { mask |= seq_ctx_single_mask(&sub.ok()?, &gidx, all_mask)?; },
+                SubstitutionSubtables::ChainContextual(s) => for sub in s.iter() { mask |= chain_ctx_single_mask(&sub.ok()?, &gidx, all_mask)?; },
+                SubstitutionSubtables::Reverse(s) => for sub in s.iter() {
+                    let sub = sub.ok()?;
+                    if sub.backtrack_coverages().is_empty() && sub.lookahead_coverages().is_empty() { mask |= gidx.covered_mask(&sub.coverage(), all_mask); }
+                },
+            }
+            if mask == all_mask { return Some(all_mask); }
+        }
+    }
+    if let Some(gp) = gpos && !gp_ids.is_empty() {
+        let lookups = gp.lookup_list().ok()?;
+        for idx in gp_ids {
+            match lookups.get(usize::from(idx)).ok()?.subtables().ok()? {
+                PositionSubtables::Single(s) => for sub in s.iter() { mask |= gidx.covered_mask(&sub.ok()?.coverage(), all_mask); },
+                PositionSubtables::Contextual(s) => for sub in s.iter() { mask |= seq_ctx_single_mask(&sub.ok()?, &gidx, all_mask)?; },
+                PositionSubtables::ChainContextual(s) => for sub in s.iter() { mask |= chain_ctx_single_mask(&sub.ok()?, &gidx, all_mask)?; },
+                PositionSubtables::EmptyExtension | PositionSubtables::Pair(_) | PositionSubtables::Cursive(_)
+                | PositionSubtables::MarkToBase(_) | PositionSubtables::MarkToLig(_) | PositionSubtables::MarkToMark(_) => {}
+            }
+            if mask == all_mask { return Some(all_mask); }
+        }
+    }
+    Some(mask)
+}

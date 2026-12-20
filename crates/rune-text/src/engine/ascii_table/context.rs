@@ -62,7 +62,7 @@ const fn matches_slot(mask: u128, raw: u8) -> bool {
 
 /// Tests `raw` strictly against printable ASCII (`0x20..=0x7E`) without normalizing `\t` to `' '`.
 #[inline]
-const fn matches_exact_printable(mask: u128, raw: u8) -> bool {
+pub(super) const fn matches_exact_printable(mask: u128, raw: u8) -> bool {
     raw >= ASCII_START && raw <= ASCII_END && has_byte(mask, raw)
 }
 
@@ -457,6 +457,10 @@ impl ContextRuleSet {
             + std::mem::size_of_val(&*self.ignores)
     }
 
+    #[inline] pub(super) fn rules(&self) -> &[ContextRule] { &self.rules }
+    #[inline] pub(super) fn ignores(&self) -> &[ContextRule] { &self.ignores }
+    #[inline] pub(super) fn slot_rules_for(&self, byte: u8) -> u64 { self.slot_rules[usize::from(byte - ASCII_START)] }
+
     #[cfg(test)]
     pub(super) fn rule_count(&self) -> usize {
         self.rules.len()
@@ -469,7 +473,7 @@ impl ContextRuleSet {
 }
 
 #[inline]
-fn rule_matches_exact_at(
+pub(super) fn rule_matches_exact_at(
     rule: &ContextRule,
     bytes: &[u8],
     i: usize,
@@ -499,7 +503,7 @@ fn rule_matches_exact_at(
 }
 
 #[inline]
-fn rule_matches_at(rule: &ContextRule, bytes: &[u8], i: usize) -> bool {
+pub(super) fn rule_matches_at(rule: &ContextRule, bytes: &[u8], i: usize) -> bool {
     let bl = usize::from(rule.back_len);
     let rl = usize::from(rule.rest_len);
     let ll = usize::from(rule.look_len);

@@ -3,15 +3,19 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "span_cache.rs"]
+mod span_cache;
+
 use std::ops::Range;
 
 use rune_core::zeroize::{Zeroize, Zeroizing};
 use rune_font::{
-    BufferClusterLevel, Direction, Feature, GlyphBuffer, GlyphInfo, GlyphPosition, Language,
-    ShapeOptions, ShapePlan, Shaper as FontShaper, Tag, UnicodeBuffer,
+    BufferClusterLevel, Direction, Feature, GlyphInfo, GlyphPosition, Language, ShapeOptions,
+    ShapePlan, Shaper as FontShaper, Tag, UnicodeBuffer,
 };
 
-use super::super::ascii_table::segment::{INLINE_DIRTY_SPANS, MAX_DIRTY_SPANS};
+use self::span_cache::{DirtySpanCache, ShapedSpan, verify_closed_span_guards};
+use super::super::ascii_table::segment::{INLINE_DIRTY_SPANS, MAX_CLOSED_SPAN_LEN, MAX_DIRTY_SPANS};
 use super::super::ascii_table::{ASCII_START, AsciiShapeTable, SegmentPlan, reserve_ascii_edit_headroom};
 use super::cache::{LookupKey as _, PlanKey, PlanKeyRef};
 
@@ -154,6 +158,7 @@ struct ShapeRunner<'r, 'a, 'f> {
     shaper_grew: &'r mut bool,
     harf_calls: usize,
     harf_bytes: usize,
+    cache_hits: usize,
 }
 
 impl ShapeRunner<'_, '_, '_> {
@@ -161,12 +166,30 @@ impl ShapeRunner<'_, '_, '_> {
         self.buffer.unwrap_or_default()
     }
 
-    fn shape_one(&mut self, d_start: usize, d_end: usize) -> Option<(SpanContext, GlyphBuffer)> {
+    fn shape_one(
+        &mut self, d_start: usize, d_end: usize, is_closed: bool, need_ctx: bool,
+        mut span_cache: Option<&mut DirtySpanCache>,
+    ) -> Option<(SpanContext, ShapedSpan)> {
         let run_bytes = self.ctx.run_bytes();
         let span_bytes = &run_bytes[d_start..d_end];
-        let ctx = SpanContext::compute(self.ctx, d_start, d_end);
-        let mut buffer = self.buffer.take().unwrap_or_default();
         let d_len = span_bytes.len();
+        let ctx = if !is_closed || need_ctx {
+            SpanContext::compute(self.ctx, d_start, d_end)
+        } else {
+            SpanContext {
+                pre: [0; CONTEXT_LEN], post: [0; CONTEXT_LEN], pre_len: 0, post_len: 0,
+                has_left_guard: d_start > 0, right_seam_byte: (d_end < run_bytes.len()).then(|| run_bytes[d_end]),
+            }
+        };
+        let fs_bits = self.ctx.font_size.to_bits();
+        let cache_tid = (is_closed && d_len <= MAX_CLOSED_SPAN_LEN).then(|| self.ctx.table.id()).flatten();
+        if let Some(tid) = cache_tid && let Some(sc) = span_cache.as_deref_mut()
+            && let Some(hit) = sc.get(tid, fs_bits, span_bytes)
+        {
+            self.cache_hits = self.cache_hits.saturating_add(1);
+            return Some((ctx, ShapedSpan::Cached(hit)));
+        }
+        let mut buffer = self.buffer.take().unwrap_or_default();
         buffer.clear();
         buffer.set_cluster_level(BufferClusterLevel::MonotoneCharacters);
         buffer.reserve(d_len);
@@ -174,82 +197,66 @@ impl ShapeRunner<'_, '_, '_> {
             *self.peak_buffer_chars = d_len;
             *self.shaper_grew = true;
         }
-        for (i, &b) in span_bytes.iter().enumerate() {
-            buffer.add(char::from(b), i as u32);
-        }
+        for (i, &b) in span_bytes.iter().enumerate() { buffer.add(char::from(b), i as u32); }
         // Must run after `buffer.add(...)` because `UnicodeBuffer::add` resets post-context.
-        buffer.set_pre_context_codepoints(&ctx.pre[..usize::from(ctx.pre_len)]);
-        buffer.set_post_context_codepoints(&ctx.post[..usize::from(ctx.post_len)]);
+        if !is_closed {
+            buffer.set_pre_context_codepoints(&ctx.pre[..usize::from(ctx.pre_len)]);
+            buffer.set_post_context_codepoints(&ctx.post[..usize::from(ctx.post_len)]);
+        }
         buffer.set_direction(self.ctx.direction);
         buffer.set_script(self.ctx.hb_script);
-        if let Some(&lang) = self.ctx.language {
-            buffer.set_language(lang);
-        }
+        if let Some(&lang) = self.ctx.language { buffer.set_language(lang); }
         self.harf_calls = self.harf_calls.saturating_add(1);
         self.harf_bytes = self.harf_bytes.saturating_add(d_len);
         let gbuf = self.ctx.harf_shaper.shape(
             buffer,
-            ShapeOptions::new()
-                .plan(Some(self.ctx.shaper_plan))
-                .features(self.ctx.features)
-                .point_size(Some(self.ctx.font_size)),
+            ShapeOptions::new().plan(Some(self.ctx.shaper_plan)).features(self.ctx.features).point_size(Some(self.ctx.font_size)),
         );
-        if !verify_span_guards(
-            gbuf.glyph_infos(),
-            gbuf.glyph_positions(),
-            run_bytes,
-            d_start,
-            d_end,
-            self.ctx.table,
-            self.guard,
-        ) {
-            self.buffer = Some(gbuf.clear());
-            return None;
+        let ok = if is_closed {
+            verify_closed_span_guards(gbuf.glyph_infos(), gbuf.glyph_positions(), span_bytes, self.ctx.table)
+        } else {
+            verify_span_guards(gbuf.glyph_infos(), gbuf.glyph_positions(), run_bytes, d_start, d_end, self.ctx.table, self.guard)
+        };
+        if !ok { self.buffer = Some(gbuf.clear()); return None; }
+        if let Some(tid) = cache_tid && let Some(sc) = span_cache {
+            sc.insert(tid, fs_bits, span_bytes, gbuf.glyph_infos(), gbuf.glyph_positions());
         }
-        Some((ctx, gbuf))
+        Some((ctx, ShapedSpan::Fresh(gbuf)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn shape_spans_into(
-        &mut self,
-        spans: &[(u32, u32)],
-        dst_infos: &mut Vec<GlyphInfo>,
-        dst_positions: &mut Vec<GlyphPosition>,
-        mut dst_span_glyphs: Option<&mut Vec<(u32, u32, u32)>>,
-        mut dst_retained: Option<RetainedTarget<'_>>,
+        &mut self, spans: &[(u32, u32)], closed_mask: u64, mut span_cache: Option<&mut DirtySpanCache>,
+        dst_infos: &mut Vec<GlyphInfo>, dst_positions: &mut Vec<GlyphPosition>,
+        mut dst_span_glyphs: Option<&mut Vec<(u32, u32, u32)>>, mut dst_retained: Option<RetainedTarget<'_>>,
     ) -> bool {
         let run_bytes = self.ctx.run_bytes();
-        for &(s_u32, e_u32) in spans {
+        for (idx, &(s_u32, e_u32)) in spans.iter().enumerate() {
             let (d_start, d_end) = (s_u32 as usize, e_u32 as usize);
-            let Some((mut ctx, gbuf)) = self.shape_one(d_start, d_end) else { return false; };
-            let (infos, positions) = (gbuf.glyph_infos(), gbuf.glyph_positions());
+            let is_closed = idx < 64 && (closed_mask & (1_u64 << idx)) != 0;
+            let Some((mut ctx, shaped)) = self.shape_one(d_start, d_end, is_closed, dst_retained.is_some(), span_cache.as_deref_mut()) else { return false; };
+            let (infos, positions) = shaped.slices();
             let Some(local_end) = checked_u32_sum(dst_infos.len(), infos.len()) else {
-                ctx.zeroize();
-                self.buffer = Some(gbuf.clear());
-                return false;
+                ctx.zeroize(); shaped.finish(&mut self.buffer); return false;
             };
             dst_infos.extend_from_slice(infos);
             dst_positions.extend_from_slice(positions);
             if let Some(last_pos) = dst_positions.last_mut() {
                 apply_right_seam_delta(last_pos, run_bytes[d_end - 1], ctx.right_seam_byte, self.ctx.table);
             }
-            if let Some(sg) = dst_span_glyphs.as_deref_mut() {
-                sg.push((s_u32, e_u32, local_end));
-            }
+            if let Some(sg) = dst_span_glyphs.as_deref_mut() { sg.push((s_u32, e_u32, local_end)); }
             if let Some((bytes, cached, glyph_base, text_base)) = dst_retained.as_mut() {
                 bytes.extend_from_slice(&run_bytes[d_start..d_end]);
                 let (Some(glyph_end), Some(text_end)) = (
-                    checked_u32_sum(*glyph_base, dst_infos.len()),
-                    checked_u32_sum(*text_base, bytes.len()),
+                    checked_u32_sum(*glyph_base, dst_infos.len()), checked_u32_sum(*text_base, bytes.len()),
                 ) else {
-                    ctx.zeroize();
-                    self.buffer = Some(gbuf.clear());
-                    return false;
+                    ctx.zeroize(); shaped.finish(&mut self.buffer); return false;
                 };
                 cached.push(CachedDirtySpan { text_end, glyph_end, ctx });
             } else {
                 ctx.zeroize();
             }
-            self.buffer = Some(gbuf.clear());
+            shaped.finish(&mut self.buffer);
         }
         true
     }
@@ -274,6 +281,7 @@ pub(super) struct SegmentedAsciiScratch {
     retained: Option<RetainedSegmentedRun>,
     cached_spans: Vec<CachedDirtySpan>,
     cached_bytes: Vec<u8>,
+    span_cache: DirtySpanCache,
     oversized_quiet_runs: u8,
     reuse_enabled: bool,
     harf_calls: usize,
@@ -296,6 +304,7 @@ impl SegmentedAsciiScratch {
             retained: None,
             cached_spans: Vec::new(),
             cached_bytes: Vec::new(),
+            span_cache: DirtySpanCache::new(),
             oversized_quiet_runs: 0,
             reuse_enabled: true,
             harf_calls: 0,
@@ -313,7 +322,7 @@ impl SegmentedAsciiScratch {
     #[cfg(test)] pub(super) fn dirty_caps(&self) -> (usize, usize, usize) { (self.glyph_infos.capacity(), self.glyph_positions.capacity(), self.cached_bytes.capacity()) }
     pub(super) fn set_reuse_enabled(&mut self, enabled: bool) {
         self.reuse_enabled = enabled;
-        if !enabled { self.clear_retained(); }
+        if !enabled { self.clear_retained(); self.span_cache.clear_and_shrink(); }
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
@@ -322,6 +331,7 @@ impl SegmentedAsciiScratch {
             + self.span_glyphs.capacity() * std::mem::size_of::<(u32, u32, u32)>()
             + self.cached_spans.capacity() * std::mem::size_of::<CachedDirtySpan>()
             + self.cached_bytes.capacity()
+            + self.span_cache.retained_bytes()
             + self.retained.as_ref().map_or(0, |r| r.plan_key.heap_bytes())
     }
 
@@ -341,10 +351,15 @@ impl SegmentedAsciiScratch {
         false
     }
 
-    pub(super) fn clear_retained(&mut self) {
+    fn clear_retained_run(&mut self) {
         self.retained = None;
         self.cached_spans.zeroize();
         self.cached_bytes.zeroize();
+    }
+
+    pub(super) fn clear_retained(&mut self) {
+        self.clear_retained_run();
+        self.span_cache.clear_zeroize();
     }
 
     pub(super) fn clear_and_shrink(&mut self) {
@@ -352,8 +367,8 @@ impl SegmentedAsciiScratch {
         self.glyph_infos.clear(); self.glyph_infos.shrink_to(0);
         self.glyph_positions.clear(); self.glyph_positions.shrink_to(0);
         self.span_glyphs.clear(); self.span_glyphs.shrink_to(0);
-        self.cached_spans.shrink_to(0);
-        self.cached_bytes.shrink_to(0);
+        self.cached_spans.shrink_to(0); self.cached_bytes.shrink_to(0);
+        self.span_cache.clear_and_shrink();
         self.oversized_quiet_runs = 0;
     }
 
@@ -376,8 +391,8 @@ impl SegmentedAsciiScratch {
         self.glyph_infos.shrink_to(SEG_SCRATCH_SHRINK_CAP);
         self.glyph_positions.shrink_to(SEG_SCRATCH_SHRINK_CAP);
         self.span_glyphs.shrink_to(MAX_DIRTY_SPANS);
-        self.cached_spans.shrink_to(0);
-        self.cached_bytes.shrink_to(0);
+        self.cached_spans.shrink_to(0); self.cached_bytes.shrink_to(0);
+        self.span_cache.clear_and_shrink();
         self.oversized_quiet_runs = 0;
         true
     }
@@ -452,6 +467,7 @@ impl SegmentedAsciiScratch {
     fn finish_ok(&mut self, runner: ShapeRunner<'_, '_, '_>) -> (SegmentedShapeResult, UnicodeBuffer) {
         self.harf_calls = self.harf_calls.saturating_add(runner.harf_calls);
         self.harf_bytes = self.harf_bytes.saturating_add(runner.harf_bytes);
+        self.reused_spans = self.reused_spans.saturating_add(runner.cache_hits);
         (SegmentedShapeResult::Retained, runner.into_buffer())
     }
 
@@ -468,11 +484,13 @@ impl SegmentedAsciiScratch {
         let mut glyph_infos = Vec::with_capacity(plan.dirty_bytes());
         let mut glyph_positions = Vec::with_capacity(plan.dirty_bytes());
         let mut span_glyphs = Vec::with_capacity(dirty_spans.len());
-        let ok = runner.shape_spans_into(dirty_spans, &mut glyph_infos, &mut glyph_positions, Some(&mut span_glyphs), None);
+        let ok = runner.shape_spans_into(dirty_spans, plan.closed_mask_from(0), self.reuse_enabled.then_some(&mut self.span_cache), &mut glyph_infos, &mut glyph_positions, Some(&mut span_glyphs), None);
         self.harf_calls = self.harf_calls.saturating_add(runner.harf_calls);
         self.harf_bytes = self.harf_bytes.saturating_add(runner.harf_bytes);
+        let hits = runner.cache_hits;
         let buf = runner.into_buffer();
         if !ok { return (SegmentedShapeResult::Fallback, buf); }
+        self.reused_spans = self.reused_spans.saturating_add(hits);
         (SegmentedShapeResult::Transient { span_glyphs, glyph_infos, glyph_positions }, buf)
     }
 
@@ -518,6 +536,7 @@ impl SegmentedAsciiScratch {
             shaper_grew,
             harf_calls: 0,
             harf_bytes: 0,
+            cache_hits: 0,
         };
         if protect_hot {
             return self.shape_transient(runner, plan);
@@ -540,10 +559,8 @@ impl SegmentedAsciiScratch {
                 return self.apply_incremental(runner, plan, prefix, suffix);
             }
         }
-        self.clear_retained();
-        self.glyph_infos.clear();
-        self.glyph_positions.clear();
-        self.span_glyphs.clear();
+        self.clear_retained_run();
+        self.glyph_infos.clear(); self.glyph_positions.clear(); self.span_glyphs.clear();
         if retain_after {
             reserve_ascii_edit_headroom(&mut self.glyph_infos, plan.dirty_bytes());
             reserve_ascii_edit_headroom(&mut self.glyph_positions, plan.dirty_bytes());
@@ -556,11 +573,8 @@ impl SegmentedAsciiScratch {
         self.span_glyphs.reserve(m_new);
         let targets = retain_after.then_some((&mut self.cached_bytes, &mut self.cached_spans, 0, 0));
         if !runner.shape_spans_into(
-            dirty_spans,
-            &mut self.glyph_infos,
-            &mut self.glyph_positions,
-            Some(&mut self.span_glyphs),
-            targets,
+            dirty_spans, plan.closed_mask_from(0), self.reuse_enabled.then_some(&mut self.span_cache),
+            &mut self.glyph_infos, &mut self.glyph_positions, Some(&mut self.span_glyphs), targets,
         ) {
             return self.fail_and_clear(runner);
         }
@@ -603,20 +617,20 @@ impl SegmentedAsciiScratch {
 
         if mid_new == 1 {
             let (d_start, d_end) = (dirty_spans[prefix].0 as usize, dirty_spans[prefix].1 as usize);
-            let Some((ctx, gbuf)) = runner.shape_one(d_start, d_end) else { return self.fail_and_clear(runner); };
-            let (infos, positions) = (gbuf.glyph_infos(), gbuf.glyph_positions());
+            let Some((ctx, shaped)) = runner.shape_one(d_start, d_end, plan.is_closed(prefix), true, self.reuse_enabled.then_some(&mut self.span_cache)) else { return self.fail_and_clear(runner); };
+            let (infos, positions) = shaped.slices();
             let span_bytes = &run_bytes[d_start..d_end];
             let (Some(glyph_end), Some(text_end)) = (
                 checked_u32_sum(old_glyph_start, infos.len()),
                 checked_u32_sum(old_text_start, span_bytes.len()),
             ) else {
-                runner.buffer = Some(gbuf.clear());
+                shaped.finish(&mut runner.buffer);
                 return self.fail_and_clear(runner);
             };
             let new_cached = CachedDirtySpan { text_end, glyph_end, ctx };
             let payload = SplicePayload { infos, positions, bytes: span_bytes, spans: &[new_cached] };
             let Some(insert_at) = self.splice_retained(dirty_spans, prefix, suffix, reused, payload) else {
-                runner.buffer = Some(gbuf.clear());
+                shaped.finish(&mut runner.buffer);
                 return self.fail_and_clear(runner);
             };
             if !infos.is_empty() {
@@ -625,7 +639,7 @@ impl SegmentedAsciiScratch {
                     run_bytes[d_end - 1], ctx.right_seam_byte, table,
                 );
             }
-            runner.buffer = Some(gbuf.clear());
+            shaped.finish(&mut runner.buffer);
             return self.finish_ok(runner);
         }
 
@@ -637,7 +651,7 @@ impl SegmentedAsciiScratch {
         let mut s_bytes = Zeroizing::new(Vec::with_capacity(extra));
         let mut s_spans = Zeroizing::new(Vec::with_capacity(mid_new));
         let targets = Some((&mut *s_bytes, &mut *s_spans, old_glyph_start, old_text_start));
-        if !runner.shape_spans_into(&dirty_spans[prefix..(m_new - suffix)], &mut s_infos, &mut s_pos, None, targets) {
+        if !runner.shape_spans_into(&dirty_spans[prefix..(m_new - suffix)], plan.closed_mask_from(prefix), self.reuse_enabled.then_some(&mut self.span_cache), &mut s_infos, &mut s_pos, None, targets) {
             return self.fail_and_clear(runner);
         }
         let payload = SplicePayload { infos: &s_infos, positions: &s_pos, bytes: s_bytes.as_slice(), spans: s_spans.as_slice() };

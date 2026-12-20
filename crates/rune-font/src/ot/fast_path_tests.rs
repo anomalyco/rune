@@ -259,7 +259,7 @@ fn parse_gpos_buf(lookup: Vec<u8>) -> Vec<u8> {
 
 fn clear_gpos_caches(plan: &mut ShapePlan) {
     plan.gpos_digests.clear();
-    plan.gpos_pair_luts.clear();
+    if let Some(l) = plan.gpos_pair_luts.get_mut() { l.clear(); } else { drop(plan.gpos_pair_luts.set(Default::default())); }
     for entry in &mut plan.gpos_lookups {
         entry.digest = NO_DIGEST;
     }
@@ -365,16 +365,13 @@ fn real_font_fast_path_parity_and_lut_sizes() {
             let plan_fast =
                 ShapePlan::for_shaper(&shaper, dir, Some(tags::LATN), None, &[]).unwrap();
             assert!(plan_fast.gpos_digests.len() >= min_digests, "{name} {dir:?}");
-            assert_eq!(plan_fast.gpos_pair_luts.len(), pair_luts, "{name} {dir:?}");
-            assert_eq!(plan_fast.gpos_pair_luts.heap_bytes(), pair_bytes, "{name} {dir:?}");
+            assert!(plan_fast.gpos_pair_luts.get().is_none(), "{name} {dir:?}: lazy before shape");
+            let luts = plan_fast.force_gpos_pair_luts(font, &data);
+            assert_eq!(luts.len(), pair_luts, "{name} {dir:?}");
+            assert_eq!(luts.heap_bytes(), pair_bytes, "{name} {dir:?}");
             assert!(plan_fast.gpos_digests.for_view_gpos(TableView::new(font, None)).is_empty());
-            assert!(plan_fast.gpos_pair_luts.for_view(TableView::new(font, None)).is_none());
-            assert!(
-                plan_fast
-                    .gpos_pair_luts
-                    .for_view(TableView::new(font, Some(&dflt_data)))
-                    .is_none()
-            );
+            assert!(luts.for_view(TableView::new(font, None)).is_none());
+            assert!(luts.for_view(TableView::new(font, Some(&dflt_data))).is_none());
 
             let mut plan_plain = plan_fast.clone();
             clear_gpos_caches(&mut plan_plain);
@@ -636,7 +633,7 @@ fn pair_lut_high_gid_gsub_refresh_and_uvs() {
     let shaper = data.shaper(&font).build();
     let plan_fast = ShapePlan::for_shaper(&shaper, Direction::Ltr, Some(tags::DFLT), None, &[])
         .unwrap();
-    assert_eq!(plan_fast.gpos_pair_luts.len(), 1);
+    assert_eq!(plan_fast.force_gpos_pair_luts(&font, &data).len(), 1);
     let mut plan_plain = plan_fast.clone();
     clear_gpos_caches(&mut plan_plain);
 
@@ -752,10 +749,18 @@ fn mismatched_gpos_font_fails_closed() {
     let plan_b = ShapePlan::for_shaper(
         &data_b.shaper(&font_b).build(), Direction::Ltr, Some(tags::DFLT), None, &[],
     ).unwrap();
-    assert_eq!(plan_a.gpos_pair_luts.len(), 1);
+    // Mismatched font shaped before font_a must not poison lazy gpos_pair_luts with sig_a.
+    let mut ub_first = UnicodeBuffer::new();
+    ub_first.push_str("ab");
+    let _ = data_b.shaper(&font_b).build().shape(ub_first.clone(), ShapeOptions::new().plan(Some(&plan_a)));
+    assert!(plan_a.gpos_pair_luts.get().is_none());
+    let gb_a = data_a.shaper(&font_a).build().shape(ub_first, ShapeOptions::new().plan(Some(&plan_a)));
+    assert_eq!(gb_a.glyph_positions()[0].x_advance, 500);
+    let luts_a = plan_a.force_gpos_pair_luts(&font_a, &data_a);
+    assert_eq!(luts_a.len(), 1);
     assert_eq!(plan_a.gpos_digests.len(), 2);
-    assert!(plan_a.gpos_pair_luts.for_view(TableView::new(&font_a, Some(&data_a))).is_some());
-    assert!(plan_a.gpos_pair_luts.for_view(TableView::new(&font_b, Some(&data_b))).is_none());
+    assert!(luts_a.for_view(TableView::new(&font_a, Some(&data_a))).is_some());
+    assert!(luts_a.for_view(TableView::new(&font_b, Some(&data_b))).is_none());
     assert!(plan_a.gpos_digests.for_view_gpos(TableView::new(&font_b, Some(&data_b))).is_empty());
 
     let mut ub = UnicodeBuffer::new();

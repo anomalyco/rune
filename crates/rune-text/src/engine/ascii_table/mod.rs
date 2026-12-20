@@ -27,7 +27,7 @@ mod punct_tests;
 mod tests;
 
 use std::num::NonZeroU64;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune_font::audit::{Gdef, Gpos, Gsub};
@@ -145,6 +145,22 @@ pub fn scan_plain_ascii(bytes: &[u8]) -> Option<u128> {
     Some(all)
 }
 
+struct BoundsSeed {
+    cmap_gids: [GlyphId; ASCII_COUNT],
+    gsub_active: Box<[u16]>,
+    gsub_nested: Box<[u16]>,
+    gpos_active: Box<[u16]>,
+}
+
+impl BoundsSeed {
+    fn heap_bytes(&self) -> usize {
+        std::mem::size_of_val(self)
+            + std::mem::size_of_val(&*self.gsub_active)
+            + std::mem::size_of_val(&*self.gsub_nested)
+            + std::mem::size_of_val(&*self.gpos_active)
+    }
+}
+
 /// Verified per-`ShapePlan` lookup table guaranteeing 0-ULP equivalence with `rune-font`.
 pub struct AsciiShapeTable {
     id: Option<NonZeroU64>,
@@ -159,12 +175,15 @@ pub struct AsciiShapeTable {
     pub(super) pair_second_mask: u128,
     pub(crate) fallback_next_mask: [u128; ASCII_COUNT],
     pub(crate) context_rules: Option<Box<ContextRuleSet>>,
+    pub(super) closed_anchor_unsafe_mask: u128,
+    pub(super) closed_neighbor_unsafe_mask: u128,
     kern_first_mask: u128,
     kern_second_mask: u128,
     glyph_id: [u16; ASCII_COUNT],
     notdef_mask: u128,
     base_x_advance: [i32; ASCII_COUNT],
-    advance_bounds: Option<Box<AdvanceBounds>>,
+    advance_bounds: OnceLock<Option<Box<AdvanceBounds>>>,
+    bounds_seed: Mutex<Option<Box<BoundsSeed>>>,
     kern_offsets: [u16; ASCII_COUNT + 1],
     kern_right: Box<[u8]>,
     kern_delta: Box<[i32]>,
@@ -242,23 +261,83 @@ impl AsciiShapeTable {
     /// Sound per-byte upper bound in font units on the advance contributed by each printable ASCII
     /// byte under active `GSUB`/`GPOS` shaping ([`UNBOUNDED_ADVANCE`] marks an unbounded byte), or
     /// `None` when the face cannot be bounded statically.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn max_x_advance(&self) -> Option<&[i32; ASCII_COUNT]> {
-        self.advance_bounds.as_deref().map(|b| &b.max)
+        self.advance_bounds().map(|b| &b.max)
     }
 
-    /// Sound per-byte lower/upper font-unit advance bounds and GSUB mutability masks, or `None`
-    /// when the face cannot be bounded statically.
+    /// Sound per-byte lower/upper font-unit advance bounds if already initialized, or `None`.
     #[inline]
     pub(crate) fn advance_bounds(&self) -> Option<&AdvanceBounds> {
-        self.advance_bounds.as_deref()
+        self.advance_bounds.get().and_then(Option::as_deref)
+    }
+
+    /// Returns `Some(cached)` when lazy `advance_bounds` has already been resolved (so callers
+    /// avoid re-parsing `FontRef`), or `None` when still uninitialized.
+    #[inline]
+    pub(crate) fn advance_bounds_state(&self) -> Option<Option<&AdvanceBounds>> {
+        self.advance_bounds.get().map(Option::as_deref)
+    }
+
+    /// Lazily computes and caches `AdvanceBounds` using `font`, dropping its `BoundsSeed` once
+    /// initialized and notifying the shaper heap-byte gauge epoch.
+    pub(crate) fn advance_bounds_with(&self, font: &FontRef<'_>) -> Option<&AdvanceBounds> {
+        let mut did_init = false;
+        let out = self
+            .advance_bounds
+            .get_or_init(|| {
+                did_init = true;
+                let seed = self
+                    .bounds_seed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()?;
+                let gdef = Gdef::from_font(font).ok()?;
+                let mark_cd = gdef.and_then(|g| g.glyph_class_def());
+                let is_mark = |g: GlyphId| mark_cd.is_some_and(|cd| cd.get(g) == 3);
+                let gsub = Gsub::from_font(font).ok()?;
+                let gpos = Gpos::from_font(font).ok()?;
+                let slot_gids = self.glyph_id.map(GlyphId::new);
+                let mut st = audit::AuditState::new();
+                st.gsub_active = seed.gsub_active.into_vec();
+                st.gsub_nested = seed.gsub_nested.into_vec();
+                st.gpos_active = seed.gpos_active.into_vec();
+                bounds::compute_advance_bounds(
+                    &bounds::BoundsInput {
+                        font,
+                        gsub: gsub.as_ref(),
+                        gpos: gpos.as_ref(),
+                        cmap_gids: &seed.cmap_gids,
+                        slot_gids: &slot_gids,
+                        base_x_advance: &self.base_x_advance,
+                        eligible: self.eligible_mask,
+                        has_nonzero_coords: false,
+                        has_language: false,
+                        has_legacy_kern_active: false,
+                        state: &st,
+                    },
+                    &is_mark,
+                )
+                .map(Box::new)
+            })
+            .as_deref();
+        if did_init {
+            crate::engine::shaper::note_ascii_exact_masks_init();
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_bounds_seed(&self) -> bool {
+        self.bounds_seed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
     }
 
     /// Returns cached exact-advance masks, computing them lazily on first demand using `font` and
     /// `features` so no extra font reference is held inside `AdvanceBounds`.
     #[inline]
     pub(crate) fn exact_masks(&self, font: &FontRef<'_>, features: &[Feature]) -> Option<&ExactMasks> {
-        let bounds = self.advance_bounds.as_deref()?;
+        let bounds = self.advance_bounds_with(font)?;
         Some(bounds.exact_masks.get_or_init(|| {
             bounds_exact::build_exact_masks(font, self, features, bounds.has_pair_value2)
         }))
@@ -337,7 +416,8 @@ impl AsciiShapeTable {
             + std::mem::size_of_val(&*self.normalized_coords)
             + self.punct.get().and_then(Option::as_deref).map_or(0, punct::UiPunctTable::heap_bytes)
             + self.context_rules.as_deref().map_or(0, ContextRuleSet::heap_bytes)
-            + self.advance_bounds.as_deref().map_or(0, AdvanceBounds::heap_bytes)
+            + self.advance_bounds.get().and_then(Option::as_deref).map_or(0, AdvanceBounds::heap_bytes)
+            + self.bounds_seed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_deref().map_or(0, BoundsSeed::heap_bytes)
     }
 
     /// Returns a test-only clone with printable-ASCII base-advance and pair-delta overrides
@@ -399,12 +479,15 @@ impl AsciiShapeTable {
             pair_second_mask: self.pair_second_mask,
             fallback_next_mask: self.fallback_next_mask,
             context_rules: None,
+            closed_anchor_unsafe_mask: u128::MAX,
+            closed_neighbor_unsafe_mask: u128::MAX,
             kern_first_mask,
             kern_second_mask,
             glyph_id: self.glyph_id,
             notdef_mask: self.notdef_mask,
             base_x_advance,
-            advance_bounds: None,
+            advance_bounds: OnceLock::from(None),
+            bounds_seed: Mutex::new(None),
             kern_dense: build_kern_dense(&kern_offsets, &kern_right, &kern_delta),
             kern_offsets,
             kern_right: kern_right.into_boxed_slice(),
@@ -420,7 +503,7 @@ impl AsciiShapeTable {
     /// `AdvanceBounds` fields at conservative defaults).
     #[cfg(test)]
     pub(crate) fn with_test_max_x_advance(mut self, max: [i32; ASCII_COUNT]) -> Self {
-        self.advance_bounds = Some(Box::new(AdvanceBounds {
+        self.advance_bounds = OnceLock::from(Some(Box::new(AdvanceBounds {
             single_min: [0; ASCII_COUNT],
             single_max: max,
             lig2_min: [0; ASCII_COUNT],
@@ -431,7 +514,8 @@ impl AsciiShapeTable {
             ligature_mask: 0,
             exact_masks: std::sync::OnceLock::new(),
             has_pair_value2: false,
-        }));
+        })));
+        self.bounds_seed = Mutex::new(None);
         self
     }
 
@@ -755,18 +839,46 @@ fn build_inner(
         }
     } else {
         let charmap = font.cmap().ok();
+        if let Some(cm) = charmap.as_ref() {
+            for (slot, dst) in cmap_gids.iter_mut().enumerate() {
+                *dst = cm.map(char::from(slot_to_byte(slot))).unwrap_or(GlyphId::NOTDEF);
+            }
+        }
+        let must_probe = if can_cache_probe
+            && charmap.is_some()
+            && harf_shaper.data().units_per_em() != 0
+        {
+            audit::single_glyph_probe_mask(
+                shaper_plan, gsub.as_ref(), gpos.as_ref(), &cmap_gids, slot_to_byte, PRINTABLE_MASK,
+            )
+            .unwrap_or(ALL_AUDITED_MASK)
+                | !PRINTABLE_MASK
+        } else {
+            ALL_AUDITED_MASK
+        };
         for slot in 0..TOTAL_SLOTS {
             let byte = slot_to_byte(slot);
-            let cmap_gid = charmap
-                .as_ref()
-                .and_then(|c| c.map(char::from(byte)))
-                .unwrap_or(GlyphId::NOTDEF);
-            if slot < ASCII_COUNT {
-                cmap_gids[slot] = cmap_gid;
-            }
+            let cmap_gid = if slot < ASCII_COUNT {
+                cmap_gids[slot]
+            } else {
+                charmap
+                    .as_ref()
+                    .and_then(|c| c.map(char::from(byte)))
+                    .unwrap_or(GlyphId::NOTDEF)
+            };
             slot_gid[slot] = cmap_gid;
             reachable[slot].push(cmap_gid);
-            if let Some((sg, adv)) = probe_one(byte, cmap_gid, buffer) {
+            let probed = if slot < ASCII_COUNT
+                && cmap_gid != GlyphId::NOTDEF
+                && !is_mark(cmap_gid)
+                && !has_byte(must_probe, byte)
+                && let Some(hmtx_ref) = hmtx.as_ref()
+            {
+                Some((cmap_gid, direct_adv(hmtx_ref, cmap_gid)))
+            } else {
+                probe_one(byte, cmap_gid, buffer)
+            };
+            if let Some((sg, adv)) = probed {
                 st.eligible |= 1_u128 << byte;
                 slot_gid[slot] = sg;
                 if slot < ASCII_COUNT {
@@ -1018,25 +1130,41 @@ fn build_inner(
             pair_second_mask |= m;
         }
     }
-    let advance_bounds = bounds::compute_advance_bounds(
-        &bounds::BoundsInput {
-            font: &font,
-            gsub: gsub.as_ref(),
-            gpos: gpos.as_ref(),
-            cmap_gids: &cmap_gids,
-            slot_gids: &slot_gid[..ASCII_COUNT],
-            base_x_advance: &base_x_advance,
-            eligible: st.eligible,
-            has_nonzero_coords,
-            has_language: language.is_some(),
-            has_legacy_kern_active: has_legacy_kern && active_tags.contains(&tags::KERN),
-            state: &st,
-        },
-        &is_mark,
-    )
-    .map(Box::new);
     let outer_ctx_eligible_mask =
         context::outer_ctx_eligible_mask(st.eligible, gpos.as_ref(), &st.gpos_active, &reachable);
+    let (segment_guard, segment_pad) = if st.any_skip_non_marks || st.nested_unsafe {
+        (0_u8, 0_u8)
+    } else {
+        let guard = st.max_back.saturating_add(st.max_look).max(1);
+        let pad = guard
+            .saturating_add(st.max_input_tail.saturating_sub(1))
+            .saturating_add(1);
+        if pad <= MAX_SEGMENT_PAD { (guard, pad) } else { (0_u8, 0_u8) }
+    };
+    let (raw_anchor_unsafe, raw_neighbor_unsafe) = if segment_pad == 0 {
+        (u128::MAX, u128::MAX)
+    } else {
+        segment::closed_span_unsafe_masks(
+            gsub.as_ref(), &st.gsub_active, gpos.as_ref(), &st.gpos_active,
+            &reachable, st.eligible, st.context_rules.len(), st.ignore_rules.len(),
+        )
+    };
+    let can_bound = !has_nonzero_coords
+        && language.is_none()
+        && !(has_legacy_kern && active_tags.contains(&tags::KERN))
+        && !st.any_skip_non_marks
+        && !st.nested_unsafe;
+    let (advance_bounds, bounds_seed) = if can_bound {
+        let seed = BoundsSeed {
+            cmap_gids,
+            gsub_active: if include_punct { std::mem::take(&mut st.gsub_active).into_boxed_slice() } else { st.gsub_active.as_slice().into() },
+            gsub_nested: std::mem::take(&mut st.gsub_nested).into_boxed_slice(),
+            gpos_active: if include_punct { std::mem::take(&mut st.gpos_active).into_boxed_slice() } else { st.gpos_active.as_slice().into() },
+        };
+        (OnceLock::new(), Mutex::new(Some(Box::new(seed))))
+    } else {
+        (OnceLock::from(None), Mutex::new(None))
+    };
     let punct_seed = (!include_punct).then(|| {
         Box::new(PunctSeed::from_parts(
             std::mem::take(&mut st.gsub_active),
@@ -1054,6 +1182,9 @@ fn build_inner(
         .map_or((0, 0), |ctx| (ctx.anchor_mask, ctx.adj_union_mask));
     let fallback_first_mask = pair_first_mask | ctx_anchor_mask;
     let fallback_second_mask = pair_second_mask | ctx_adj_union_mask;
+    let closed_anchor_unsafe_mask = raw_anchor_unsafe | pair_first_mask | pair_second_mask;
+    let closed_neighbor_unsafe_mask =
+        raw_neighbor_unsafe | pair_first_mask | pair_second_mask | ctx_anchor_mask;
 
     let (mut kern_first_mask, mut kern_second_mask) = (0_u128, 0_u128);
     let mut kern_offsets = [0_u16; ASCII_COUNT + 1];
@@ -1084,16 +1215,6 @@ fn build_inner(
         kern_offsets[ASCII_COUNT] = u16::try_from(kern_right.len()).ok()?;
     }
 
-    let (segment_guard, segment_pad) = if st.any_skip_non_marks || st.nested_unsafe {
-        (0_u8, 0_u8)
-    } else {
-        let guard = st.max_back.saturating_add(st.max_look).max(1);
-        let pad = guard
-            .saturating_add(st.max_input_tail.saturating_sub(1))
-            .saturating_add(1);
-        if pad <= MAX_SEGMENT_PAD { (guard, pad) } else { (0_u8, 0_u8) }
-    };
-
     let mut notdef_mask = 0_u128;
     for s in 0..ASCII_COUNT {
         let b = slot_to_byte(s);
@@ -1114,12 +1235,15 @@ fn build_inner(
         pair_second_mask,
         fallback_next_mask: st.fallback_next_mask,
         context_rules,
+        closed_anchor_unsafe_mask,
+        closed_neighbor_unsafe_mask,
         kern_first_mask,
         kern_second_mask,
         glyph_id,
         notdef_mask,
         base_x_advance,
         advance_bounds,
+        bounds_seed,
         kern_dense: build_kern_dense(&kern_offsets, &kern_right, &kern_delta),
         kern_offsets,
         kern_right: kern_right.into_boxed_slice(),

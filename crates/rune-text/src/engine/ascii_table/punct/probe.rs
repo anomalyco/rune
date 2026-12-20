@@ -8,8 +8,10 @@ use rune_font::{
     Shaper, UnicodeBuffer, tags,
 };
 
-use super::super::audit::{collect_plan_probe_key, probe_gpos_reprobe_mask};
-use super::super::direct_advance;
+use super::super::audit::{
+    collect_plan_probe_key, probe_gpos_reprobe_mask, single_glyph_probe_mask,
+};
+use super::super::{direct_advance, has_byte};
 use super::super::face_cache::FaceAuditCache;
 use super::{
     AsciiAuditView, DEFAULT_IGNORABLE_PUNCT_MASK, PUNCT_ALL_MASK, PUNCT_CHARS, PUNCT_COUNT,
@@ -51,14 +53,9 @@ pub(super) fn probe_punct(
     buffer: &mut UnicodeBuffer,
 ) -> Option<PunctProbe> {
     let coords = harf_shaper.coords();
-    let (hmtx, hvar, metrics_direct) = if audit_cache.is_some() {
-        let hmtx = font.hmtx().ok();
-        let hvar = if has_nonzero_coords { font.hvar().ok().flatten() } else { None };
-        let direct = hmtx.is_some() && (!has_nonzero_coords || hvar.is_some());
-        (hmtx, hvar, direct)
-    } else {
-        (None, None, false)
-    };
+    let hmtx = font.hmtx().ok();
+    let hvar = if has_nonzero_coords { font.hvar().ok().flatten() } else { None };
+    let metrics_direct = hmtx.is_some() && (!has_nonzero_coords || hvar.is_some());
     let can_cache_probe = metrics_direct
         && !ascii.gpos_has_alt_rvrn
         && (ascii.has_gdef || gpos.is_some())
@@ -161,6 +158,23 @@ pub(super) fn probe_punct(
             }
         }
     } else if let Ok(charmap) = font.cmap() {
+        for (p, &ch) in PUNCT_CHARS.iter().enumerate() {
+            if !is_format_ignorable_punct(p)
+                && let Some(cg) = charmap.map(ch)
+                && cg != GlyphId::NOTDEF
+                && !is_mark(cg)
+            {
+                cmap_gids[p] = cg;
+            }
+        }
+        let must_probe = if can_cache_probe && harf_shaper.data().units_per_em() != 0 {
+            single_glyph_probe_mask(
+                shaper_plan, gsub, gpos, &cmap_gids, punct_tok, PUNCT_VIRTUAL_MASK,
+            )
+            .unwrap_or(PUNCT_VIRTUAL_MASK)
+        } else {
+            PUNCT_VIRTUAL_MASK
+        };
         let space_gid = charmap.map(' ').filter(|&g| g != GlyphId::NOTDEF);
         for (p, &ch) in PUNCT_CHARS.iter().enumerate() {
             let bit = 1_u16 << p;
@@ -188,15 +202,19 @@ pub(super) fn probe_punct(
                 }
                 continue;
             }
-            let Some(cg) = charmap.map(ch) else {
-                continue;
-            };
-            if cg == GlyphId::NOTDEF || is_mark(cg) {
+            let cg = cmap_gids[p];
+            if cg == GlyphId::NOTDEF {
                 continue;
             }
-            cmap_gids[p] = cg;
             valid_cmap_mask |= bit;
-            if let Some((sg, adv)) = probe_one(ch, buffer) {
+            let probed = if !has_byte(must_probe, punct_tok(p))
+                && let Some(hmtx_ref) = hmtx.as_ref()
+            {
+                Some((cg, direct_advance(hmtx_ref, hvar, coords, cg)))
+            } else {
+                probe_one(ch, buffer)
+            };
+            if let Some((sg, adv)) = probed {
                 punct_eligible |= bit;
                 glyph_id[p] = sg.0;
                 base_x_advance[p] = adv;

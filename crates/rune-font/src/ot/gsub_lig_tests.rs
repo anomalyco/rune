@@ -227,9 +227,9 @@ fn make_entry(index: u16, value: u32) -> LookupEntry {
 
 fn clear_all_ot_caches(plan: &mut ShapePlan) {
     plan.gsub_digests.clear();
-    plan.gsub_lig_luts.clear();
+    if let Some(l) = plan.gsub_lig_luts.get_mut() { l.clear(); } else { drop(plan.gsub_lig_luts.set(Default::default())); }
     plan.gpos_digests.clear();
-    plan.gpos_pair_luts.clear();
+    if let Some(l) = plan.gpos_pair_luts.get_mut() { l.clear(); } else { drop(plan.gpos_pair_luts.set(Default::default())); }
     for e in &mut plan.gsub_lookups {
         e.digest = NO_DIGEST;
     }
@@ -353,12 +353,14 @@ fn gsub_lig_lut_real_font_parity_and_heap_budget() {
         for dir in [Direction::Ltr, Direction::Rtl] {
             let plan_fast =
                 ShapePlan::for_shaper(&shaper, dir, Some(tags::LATN), None, &[]).unwrap();
-            assert_eq!(plan_fast.gsub_lig_luts.len(), want_luts, "{name} {dir:?}");
-            assert_eq!(plan_fast.gsub_lig_luts.heap_bytes(), want_bytes, "{name} {dir:?}");
-            assert!(plan_fast.gsub_lig_luts.heap_bytes() <= MAX_LIG_LUT_BYTES, "{name} {dir:?}");
-            assert!(plan_fast.gsub_lig_luts.for_view(TableView::new(font, Some(&data))).is_some());
-            assert!(plan_fast.gsub_lig_luts.for_view(TableView::new(font, None)).is_none());
-            assert!(plan_fast.gsub_lig_luts.for_view(TableView::new(font, Some(&dflt))).is_none());
+            assert!(plan_fast.gsub_lig_luts.get().is_none(), "{name} {dir:?}: lazy before shape");
+            let luts = plan_fast.force_gsub_lig_luts(font, &data);
+            assert_eq!(luts.len(), want_luts, "{name} {dir:?}");
+            assert_eq!(luts.heap_bytes(), want_bytes, "{name} {dir:?}");
+            assert!(luts.heap_bytes() <= MAX_LIG_LUT_BYTES, "{name} {dir:?}");
+            assert!(luts.for_view(TableView::new(font, Some(&data))).is_some());
+            assert!(luts.for_view(TableView::new(font, None)).is_none());
+            assert!(luts.for_view(TableView::new(font, Some(&dflt))).is_none());
 
             let mut plan_plain = plan_fast.clone();
             clear_all_ot_caches(&mut plan_plain);
@@ -398,7 +400,8 @@ fn gsub_lig_lut_real_font_parity_and_heap_budget() {
         &inter_data.shaper(&inter).build(), Direction::Ltr, Some(tags::LATN), None, &[],
     ).unwrap();
     let inter_cmap = inter.cmap().unwrap();
-    let l5 = inter_plan.gsub_lig_luts.get(5).unwrap();
+    let inter_luts = inter_plan.force_gsub_lig_luts(&inter, &inter_data);
+    let l5 = inter_luts.get(5).unwrap();
     assert!(!l5.is_uniform());
     for ch in ['N', 'g', 'h', 'n', 'r'] {
         let gid = inter_cmap.map_codepoint(ch as u32).unwrap();
@@ -409,13 +412,13 @@ fn gsub_lig_lut_real_font_parity_and_heap_budget() {
         &iv_data.shaper(&iv).build(), Direction::Ltr, Some(tags::LATN), None, &[],
     ).unwrap();
     let iv_cmap = iv.cmap().unwrap();
-    let l4 = iv_plan.gsub_lig_luts.get(4).unwrap();
+    let l4 = iv_plan.force_gsub_lig_luts(&iv, &iv_data).get(4).unwrap();
     for ch in [' ', '$', 'G', 'L', 'm'] {
         let gid = iv_cmap.map_codepoint(ch as u32).unwrap();
         assert!(!l4.comp1_may_contain(gid), "InterVariable L4 false positive on {ch:?}");
     }
-    assert!(inter_plan.gsub_lig_luts.get(8).unwrap().is_uniform());
-    assert!(inter_plan.gsub_lig_luts.get(11).unwrap().is_uniform());
+    assert!(inter_luts.get(8).unwrap().is_uniform());
+    assert!(inter_luts.get(11).unwrap().is_uniform());
     let inter_gsub = inter.gsub().unwrap().unwrap();
     let inter_gdef = inter.gdef().unwrap().unwrap();
     assert_eq!(inter_gdef.glyph_class(GlyphId(1901)), GlyphClass::Unclassified);
@@ -425,12 +428,12 @@ fn gsub_lig_lut_real_font_parity_and_heap_budget() {
     st.ensure_fresh(&mut probe, Some(&inter_gdef), None, true);
     assert_eq!(st.cached_marks(), Some(false));
     let out8 = assert_lookup_budget_parity(
-        &inter_gsub, 8, &inter_plan.gsub_lig_luts, Some(&inter_gdef), &[slot(65), slot(1902)],
+        &inter_gsub, 8, inter_luts, Some(&inter_gdef), &[slot(65), slot(1902)],
         0, 0, false, 16, "inter L8",
     );
     assert_eq!(out8.len(), 1);
     let out11 = assert_lookup_budget_parity(
-        &inter_gsub, 11, &inter_plan.gsub_lig_luts, Some(&inter_gdef), &[slot(65), slot(1901)],
+        &inter_gsub, 11, inter_luts, Some(&inter_gdef), &[slot(65), slot(1901)],
         0, 0, false, 16, "inter L11",
     );
     assert_eq!(out11.len(), 1);
@@ -751,9 +754,10 @@ fn gsub_lig_lut_sig_cap_and_fail_open_guards() {
     let plan_b = ShapePlan::for_shaper(
         &data_b.shaper(&font_b).build(), Direction::Ltr, Some(tags::DFLT), None, &[],
     ).unwrap();
-    assert_eq!(plan_a.gsub_lig_luts.len(), 1);
-    assert!(plan_a.gsub_lig_luts.for_view(TableView::new(&font_a, Some(&data_a))).is_some());
-    assert!(plan_a.gsub_lig_luts.for_view(TableView::new(&font_b, Some(&data_b))).is_none());
+    let luts_a = plan_a.force_gsub_lig_luts(&font_a, &data_a);
+    assert_eq!(luts_a.len(), 1);
+    assert!(luts_a.for_view(TableView::new(&font_a, Some(&data_a))).is_some());
+    assert!(luts_a.for_view(TableView::new(&font_b, Some(&data_b))).is_none());
     let mut ub = UnicodeBuffer::new();
     ub.push_str("ab");
     let gb_m = data_b.shaper(&font_b).build().shape(ub.clone(), ShapeOptions::new().plan(Some(&plan_a)));
@@ -775,8 +779,9 @@ fn gsub_lig_lut_sig_cap_and_fail_open_guards() {
     let big_plan = ShapePlan::for_shaper(
         &big_data.shaper(&big_font).build(), Direction::Ltr, Some(tags::DFLT), None, &[],
     ).unwrap();
-    assert_eq!(big_plan.gsub_lig_luts.len(), 0);
-    assert!(big_plan.gsub_lig_luts.for_view(TableView::new(&big_font, Some(&big_data))).is_none());
+    let big_luts = big_plan.force_gsub_lig_luts(&big_font, &big_data);
+    assert_eq!(big_luts.len(), 0);
+    assert!(big_luts.for_view(TableView::new(&big_font, Some(&big_data))).is_none());
     let mut ub = UnicodeBuffer::new();
     ub.push_str("ab");
     let gb_big = big_data.shaper(&big_font).build().shape(ub, ShapeOptions::new().plan(Some(&big_plan)));
@@ -837,7 +842,7 @@ fn gsub_lig_lut_sig_cap_and_fail_open_guards() {
         let p = ShapePlan::for_shaper(
             &d.shaper(&f).build(), Direction::Ltr, Some(tags::DFLT), None, &[],
         ).unwrap();
-        assert_eq!(p.gsub_lig_luts.len(), 0);
+        assert_eq!(p.force_gsub_lig_luts(&f, &d).len(), 0);
     }
 
     // 4. `MAX_LIG_LUT_BYTES` (16 KiB) caps retained `PerGlyph` lookups (6 * 2560 = 15,360 <= 16,384).
@@ -852,9 +857,10 @@ fn gsub_lig_lut_sig_cap_and_fail_open_guards() {
     let ten_plan = ShapePlan::for_shaper(
         &ten_data.shaper(&ten_font).build(), Direction::Ltr, Some(tags::DFLT), None, &[],
     ).unwrap();
-    assert_eq!(ten_plan.gsub_lig_luts.len(), 6);
-    assert_eq!(ten_plan.gsub_lig_luts.heap_bytes(), 15_360);
-    assert!(ten_plan.gsub_lig_luts.heap_bytes() <= MAX_LIG_LUT_BYTES);
+    let ten_luts = ten_plan.force_gsub_lig_luts(&ten_font, &ten_data);
+    assert_eq!(ten_luts.len(), 6);
+    assert_eq!(ten_luts.heap_bytes(), 15_360);
+    assert!(ten_luts.heap_bytes() <= MAX_LIG_LUT_BYTES);
 
     // 5. `DIGEST_MIN_SUBTABLES = 4` remains unchanged for format-3 contextual lookups.
     let c0 = cov1(&[1]);
@@ -872,4 +878,50 @@ fn gsub_lig_lut_sig_cap_and_fail_open_guards() {
         &ctx_data.shaper(&ctx_font).build(), Direction::Ltr, Some(tags::DFLT), None, &[],
     ).unwrap();
     assert_eq!(ctx_plan.gsub_digests.len(), 0);
+}
+
+#[test]
+fn lazy_luts_skip_single_glyph_and_mismatch_first_stays_0ulp() {
+    let inter = FontRef::from_data(INTER_REGULAR).unwrap();
+    let data = ShaperData::new(&inter);
+    let shaper = data.shaper(&inter).build();
+    let plan = ShapePlan::for_shaper(&shaper, Direction::Ltr, Some(tags::LATN), None, &[]).unwrap();
+    assert!(plan.gsub_lig_luts.get().is_none());
+    assert!(plan.gpos_pair_luts.get().is_none());
+    for s in ["", "A", ":"] {
+        let mut ub = UnicodeBuffer::new();
+        ub.set_direction(Direction::Ltr);
+        ub.set_script(tags::LATN);
+        ub.push_str(s);
+        let _ = shaper.shape(ub, ShapeOptions::new().plan(Some(&plan)));
+        assert!(plan.gsub_lig_luts.get().is_none(), "single glyph {s:?} must not init gsub LUT");
+        assert!(plan.gpos_pair_luts.get().is_none(), "single glyph {s:?} must not init gpos LUT");
+    }
+    let mut ub = UnicodeBuffer::new();
+    ub.set_direction(Direction::Ltr);
+    ub.set_script(tags::LATN);
+    ub.push_str("AV");
+    let _ = shaper.shape(ub, ShapeOptions::new().plan(Some(&plan)));
+    assert!(plan.gsub_lig_luts.get().is_some());
+    assert!(plan.gpos_pair_luts.get().is_some());
+
+    // Even when `gsub_digests.sig()` is `None` (no contextual lookups), shaping a mismatched font
+    // first must tag the lazily built LUT with that font's own `gsub_sig` and stay 0-ULP on font_a.
+    let make_pair = |comp1: u16, lig_gid: u16| {
+        let sub = lig_sub(&cov1(&[1]), &[vec![lig2(lig_gid, comp1)]]);
+        let gsub = build_layout_langs(
+            tags::DFLT, &[0], &[], &[(tags::LIGA, &[0])], &[build_lookup(GSUB_LIGATURE, &[&sub])],
+        );
+        build_synth_font(8, &[('a', 1), ('b', 2)], Some(gsub), None, None)
+    };
+    let (ba, bb) = (make_pair(3, 4), make_pair(2, 5));
+    let (fa, fb) = (FontRef::from_data(&ba).unwrap(), FontRef::from_data(&bb).unwrap());
+    let (da, db) = (ShaperData::new(&fa), ShaperData::new(&fb));
+    let pa = ShapePlan::for_shaper(&da.shaper(&fa).build(), Direction::Ltr, Some(tags::DFLT), None, &[]).unwrap();
+    assert!(pa.gsub_digests.len() == 0 && pa.gsub_lig_luts.get().is_none());
+    let mut ub = UnicodeBuffer::new();
+    ub.push_str("ab");
+    let _ = db.shaper(&fb).build().shape(ub.clone(), ShapeOptions::new().plan(Some(&pa)));
+    let ga = da.shaper(&fa).build().shape(ub, ShapeOptions::new().plan(Some(&pa)));
+    assert_eq!(ga.glyph_infos().iter().map(|g| g.glyph_id).collect::<Vec<_>>(), vec![1, 2]);
 }
