@@ -221,7 +221,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
             let (e, ps) = (sp.entries[sid], sp.prev_scopes[sid]);
             let Some(sn) = nodes.get(sid) else { return true };
             if e.node_id != ps.node_id
-                || e.is_sticky != ps.is_sticky
+                || e.kind != ps.kind
                 || rects_overlap(sn.clip, bounds_px)
                 || rects_overlap(ps.clip, bounds_px)
             {

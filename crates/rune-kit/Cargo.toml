@@ -116,6 +116,9 @@ name = "labels"
 required-features = ["studio"]
 
 [[test]]
+name = "spatial_scrollbar"
+
+[[test]]
 name = "markdown"
 required-features = ["markdown"]
 
