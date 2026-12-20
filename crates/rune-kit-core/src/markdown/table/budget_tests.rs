@@ -341,6 +341,7 @@ fn assert_table_widths_async_fallback(
         ts,
     );
     rt.set_live_waker(Arc::new(|| {}));
+    rt.set_system_reduced_motion(true);
     rt.core_mut().enable_async_system_fallbacks();
     rt.text.set_defer_async_fallbacks_for_test(true);
     let renders = || super::super::RENDERS.with(Cell::get);
@@ -398,7 +399,8 @@ fn assert_table_widths_async_fallback(
     rt.frame(3.0 / 60.0);
     assert_eq!(renders(), renders_settled, "settled render hits whole-doc memo");
     assert_eq!(measure::last_sampled_body_rows(), 0, "settled table widths must hit cache");
-    assert!((col0_w(&rt) - w1).abs() <= 0.5);
+    let w2 = col0_w(&rt);
+    assert!((w2 - w1).abs() <= 0.5, "settled column 0 width must stay stable: {w1} -> {w2}");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
