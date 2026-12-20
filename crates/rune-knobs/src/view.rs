@@ -5,14 +5,15 @@
 use std::sync::Arc;
 
 use rune::{
-    Cursor, Curve, Direction, Drag, El, Icon, Phase, ScrollSpec, TextStyle, Tx, col, el, icon, row,
-    spacer, text,
+    BoolHandler, Cursor, Curve, Direction, Drag, DragHandler, El, Icon, Phase, ScrollSpec,
+    StateAccess, TextStyle, Tx, TxHandler, col, el, icon, row, spacer, text,
 };
 
 use crate::drag::{
     Bounds, HEAD_H, HEAD_PAD_BOTTOM, HEADER_STRIP_H, MARGIN, PanelDrag, PanelDragEvent,
     PanelDragStep, clamp_to_bounds,
 };
+use crate::lens::KnobsLens;
 use crate::menu::{Host, group_picker, overlays};
 use crate::rows::{Ctx, LABEL, PAD, ROW, TITLE, VALUE, card, presets};
 use crate::{Action, Group, Knobs, Style, icons};
@@ -44,6 +45,23 @@ fn region_at(rects: &[(&'static str, [f32; 4])], x: f32, y: f32) -> Option<&'sta
 /// back to the default corner. Placing it via layout insets (`pin`) keeps hit-testing and
 /// `anchored_fit` dropdown sizing aligned with the panel's live position on every frame.
 pub fn layer<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs) -> El {
+    if !k.open {
+        return closed_layer();
+    }
+    layer_inner(k, groups, st, &KnobsLens::new(lens))
+}
+
+pub(crate) fn closed_overlay(key: &'static str) -> El {
+    el().key(key).absolute(0.0, 0.0).w_full().h_full().unmirrored().dir(Direction::Ltr)
+}
+
+#[inline(never)]
+fn closed_layer() -> El {
+    closed_overlay("knobs-layer").hover_motion_within(Curve::Instant, Curve::Instant)
+}
+
+#[inline(never)]
+fn layer_inner(k: &Knobs, groups: &'static [Group], st: Style, lens: &KnobsLens) -> El {
     let l = overlay(k, groups, st, lens, "knobs-layer").hover_motion_within(Curve::Instant, Curve::Instant);
     if !k.open {
         return l;
@@ -64,8 +82,8 @@ pub fn layer<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: f
 
 /// Region picking and the outline around a group's region, over the element keyed `key`
 /// (which this is): it reads that element's place to put window rects inside it.
-pub(crate) fn overlay<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs, key: &'static str) -> El {
-    let mut l = el().key(key).absolute(0.0, 0.0).w_full().h_full().unmirrored().dir(Direction::Ltr);
+pub(crate) fn overlay(k: &Knobs, groups: &'static [Group], st: Style, lens: &KnobsLens, key: &'static str) -> El {
+    let mut l = closed_overlay(key);
     if !k.open {
         return l;
     }
@@ -88,8 +106,7 @@ pub(crate) fn overlay<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .on_pointer_move_local(move |s: &mut S, e, tx: &mut Tx| {
-                    let k = lens(s);
+                .on_pointer_move_local_handler(lens.pointer(move |k, e, tx| {
                     let h = region_at(&at, e.window_x, e.window_y);
                     if k.hover.as_deref() != h {
                         tx.instant();
@@ -98,16 +115,19 @@ pub(crate) fn overlay<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style
                         // Still over the outlined region: nothing the view shows moves.
                         tx.live_only();
                     }
+                }))
+                .on_hover_change_handler({
+                    let lens = lens.clone();
+                    BoolHandler::from_erased(move |mut state: StateAccess<'_>, inside: bool, tx: &mut Tx| {
+                        lens.assert_state(state.reborrow());
+                        if !inside {
+                            tx.instant();
+                            lens.get_mut(state).hover = None;
+                        }
+                    })
                 })
-                .on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
-                    if !inside {
-                        tx.instant();
-                        lens(s).hover = None;
-                    }
-                })
-                .on_press(move |s: &mut S, tx: &mut Tx| {
+                .on_press(lens.press(move |k, tx| {
                     tx.instant();
-                    let k = lens(s);
                     // `pick` closes the menu, which clears `hover` anyway: move the name out
                     // instead of cloning it.
                     if let Some(h) = k.hover.take() {
@@ -116,7 +136,7 @@ pub(crate) fn overlay<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style
                             tx.scroll_into_view(crate::side::section_key(i));
                         }
                     }
-                }),
+                })),
         );
     }
     if let Some((name, r)) = outlined {
@@ -135,6 +155,11 @@ pub(crate) fn overlay<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style
 /// its parent's width, and its rows lay out from the width they get (a slider's track grows with
 /// it), so a 240 pt column and a 300 pt one both read.
 pub fn inline<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs, active: bool) -> El {
+    inline_inner(k, groups, st, &KnobsLens::new(lens), active)
+}
+
+#[inline(never)]
+fn inline_inner(k: &Knobs, groups: &'static [Group], st: Style, lens: &KnobsLens, active: bool) -> El {
     let g = k.current(groups);
     let title = panel_title(groups);
     let p = col()
@@ -162,6 +187,31 @@ pub fn inline<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: 
 /// triggers ("R  Replay", "F  Finish a task"). The app binds the keys. It fills its parent's
 /// width up to 300 pt.
 pub fn actions<S: 'static>(st: Style, items: &[Action<S>]) -> El {
+    actions_inner(st, &ActionSlice(items))
+}
+
+trait ActionSource {
+    fn len(&self) -> usize;
+    fn get(&self, index: usize) -> (&'static str, &'static str, TxHandler);
+}
+
+const _: Option<&dyn ActionSource> = None;
+
+struct ActionSlice<'a, S>(&'a [Action<S>]);
+
+impl<S: 'static> ActionSource for ActionSlice<'_, S> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn get(&self, index: usize) -> (&'static str, &'static str, TxHandler) {
+        let action = &self.0[index];
+        (action.cap, action.label, TxHandler::new(action.run))
+    }
+}
+
+#[inline(never)]
+fn actions_inner(st: Style, items: &dyn ActionSource) -> El {
     let mut card = col()
         .key("knobs-actions")
         .w_full()
@@ -172,13 +222,13 @@ pub fn actions<S: 'static>(st: Style, items: &[Action<S>]) -> El {
         .fill(st.bg)
         .border_gradient(0.5, st.rim, st.border)
         .hover_motion_within(Curve::Instant, Curve::Instant);
-    for (i, a) in items.iter().enumerate() {
-        let run = a.run;
+    for i in 0..items.len() {
+        let (cap, label, run) = items.get(i);
         card = card.child(
             row()
                 .key(format!("knobs-action-{i}"))
                 .role("button")
-                .label(a.label)
+                .label(label)
                 .w_full()
                 .h(ROW)
                 .px(6.0)
@@ -186,15 +236,26 @@ pub fn actions<S: 'static>(st: Style, items: &[Action<S>]) -> El {
                 .center_y()
                 .radius(8.0)
                 .hover(st.fill_hover)
-                .on_press(move |s: &mut S, tx: &mut Tx| run(s, tx))
-                .child(row().key("cap").h(20.0).min_w(22.0).px(6.0).radius(5.0).fill(st.fill_selected).center().child(text(a.cap).font(VALUE).color(st.fg)))
-                .child(text(a.label).font(LABEL).color(st.fg2)),
+                .on_press(run)
+                .child(row().key("cap").h(20.0).min_w(22.0).px(6.0).radius(5.0).fill(st.fill_selected).center().child(text(cap).font(VALUE).color(st.fg)))
+                .child(text(label).font(LABEL).color(st.fg2)),
         );
     }
     card
 }
 
-pub(crate) fn tool<S: 'static>(st: Style, key: &str, glyph: &'static Icon, label: &str, enabled: bool, lens: fn(&mut S) -> &mut Knobs, f: impl Fn(&mut Knobs, &mut Tx) + 'static) -> El {
+pub(crate) fn tool(st: Style, key: &str, glyph: &'static Icon, label: &str, enabled: bool, lens: &KnobsLens, f: impl Fn(&mut Knobs, &mut Tx) + 'static) -> El {
+    let on_press = enabled.then(|| {
+        lens.press(move |k, tx| {
+            tx.instant();
+            f(k, tx);
+        })
+    });
+    tool_button(st, key, glyph, label, on_press)
+}
+
+#[inline(never)]
+fn tool_button(st: Style, key: &str, glyph: &'static Icon, label: &str, on_press: Option<TxHandler>) -> El {
     let b = row()
         .key(key)
         .role("button")
@@ -205,24 +266,21 @@ pub(crate) fn tool<S: 'static>(st: Style, key: &str, glyph: &'static Icon, label
         .radius(6.0)
         .center()
         .child(icon(glyph, 14.0).color(st.fg2));
-    if !enabled {
+    match on_press {
+        Some(handler) => b.hover(st.fill_hover).on_press(handler),
         // `.hit()` prevents hovers/presses on a disabled header tool from falling through to the
         // floating panel's sibling drag handle behind it.
-        return b.opacity(0.3).hit();
+        None => b.opacity(0.3).hit(),
     }
-    b.hover(st.fill_hover).on_press(move |s: &mut S, tx: &mut Tx| {
-        tx.instant();
-        f(lens(s), tx);
-    })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn with_head_items<S: 'static>(
+fn with_head_items(
     mut head: El,
     k: &Knobs,
     groups: &'static [Group],
     st: Style,
-    lens: fn(&mut S) -> &mut Knobs,
+    lens: &KnobsLens,
     g: Option<Group>,
     title: &str,
     pick: bool,
@@ -259,7 +317,7 @@ fn with_head_items<S: 'static>(
 
 /// The panel's title and its tools: pick a part (with `pick`), Random and Reset for `g`, Undo,
 /// Copy values.
-pub(crate) fn head<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs, g: Option<Group>, title: &str, pick: bool) -> El {
+pub(crate) fn head(k: &Knobs, groups: &'static [Group], st: Style, lens: &KnobsLens, g: Option<Group>, title: &str, pick: bool) -> El {
     let base = row().key("knobs-head").w_full().h(HEAD_H).gap(2.0).center_y();
     with_head_items(base, k, groups, st, lens, g, title, pick)
 }
@@ -272,11 +330,11 @@ fn panel_title(groups: &[Group]) -> &'static str {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn floating_head<S: 'static>(
+fn floating_head(
     k: &Knobs,
     groups: &'static [Group],
     st: Style,
-    lens: fn(&mut S) -> &mut Knobs,
+    lens: &KnobsLens,
     g: Option<Group>,
     title: &str,
     clamped: [f32; 2],
@@ -298,66 +356,74 @@ fn floating_head<S: 'static>(
         .focusable(false)
         .cursor(cursor)
         .help("Drag to move; double-click to reset position")
-        .on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-            let event = match d.phase {
-                Phase::Down => PanelDragEvent::Down {
-                    fallback_clamped: clamped,
-                    fallback_before,
-                    bounds,
-                    menu_open,
-                },
-                Phase::Move => PanelDragEvent::Move {
-                    dx: d.dx,
-                    dy: d.dy,
-                    pin: clamped,
-                    bounds,
-                },
-                Phase::Up => PanelDragEvent::Up {
-                    dx: d.dx,
-                    dy: d.dy,
-                    bounds,
-                    cancelled: d.cancelled(),
-                },
-            };
-            match drag.step(event) {
-                PanelDragStep::LiveOnly { live_delta } => {
-                    if let Some(delta) = live_delta {
-                        drag.snap_live(delta);
+        .on_drag_handler({
+            let lens = lens.clone();
+            DragHandler::from_erased(move |mut state: StateAccess<'_>, d: &mut Drag, tx: &mut Tx| {
+                lens.assert_state(state.reborrow());
+                let event = match d.phase {
+                    Phase::Down => PanelDragEvent::Down {
+                        fallback_clamped: clamped,
+                        fallback_before,
+                        bounds,
+                        menu_open,
+                    },
+                    Phase::Move => PanelDragEvent::Move {
+                        dx: d.dx,
+                        dy: d.dy,
+                        pin: clamped,
+                        bounds,
+                    },
+                    Phase::Up => PanelDragEvent::Up {
+                        dx: d.dx,
+                        dy: d.dy,
+                        bounds,
+                        cancelled: d.cancelled(),
+                    },
+                };
+                match drag.step(event) {
+                    PanelDragStep::LiveOnly { live_delta } => {
+                        if let Some(delta) = live_delta {
+                            drag.snap_live(delta);
+                        }
+                        tx.live_only();
                     }
+                    PanelDragStep::Promote { live_delta } => {
+                        drag.snap_live(live_delta);
+                        let k = lens.get_mut(state);
+                        if k.menu_open() {
+                            k.close_menu();
+                        }
+                        tx.instant();
+                    }
+                    PanelDragStep::Commit { commit_offset } => {
+                        drag.snap_live([0.0, 0.0]);
+                        lens.get_mut(state).panel_offset = commit_offset;
+                        tx.instant();
+                    }
+                }
+            })
+        })
+        .on_double_press({
+            let lens = lens.clone();
+            TxHandler::from_erased(move |mut state: StateAccess<'_>, tx: &mut Tx| {
+                lens.assert_state(state.reborrow());
+                let stored = match double_drag.state() {
+                    PanelDrag::Idle(Some(s)) => s,
+                    _ => fallback_before,
+                };
+                if stored == [0.0, 0.0] {
+                    tx.live_only();
+                    return;
+                }
+                let k = lens.get_mut(state);
+                if k.panel_offset != [0.0, 0.0] {
+                    tx.motion(k.slide());
+                    k.reset_panel_offset();
+                } else {
+                    k.reset_panel_drag();
                     tx.live_only();
                 }
-                PanelDragStep::Promote { live_delta } => {
-                    drag.snap_live(live_delta);
-                    let k = lens(s);
-                    if k.menu_open() {
-                        k.close_menu();
-                    }
-                    tx.instant();
-                }
-                PanelDragStep::Commit { commit_offset } => {
-                    drag.snap_live([0.0, 0.0]);
-                    lens(s).panel_offset = commit_offset;
-                    tx.instant();
-                }
-            }
-        })
-        .on_double_press(move |s: &mut S, tx: &mut Tx| {
-            let stored = match double_drag.state() {
-                PanelDrag::Idle(Some(s)) => s,
-                _ => fallback_before,
-            };
-            if stored == [0.0, 0.0] {
-                tx.live_only();
-                return;
-            }
-            let k = lens(s);
-            if k.panel_offset != [0.0, 0.0] {
-                tx.motion(k.slide());
-                k.reset_panel_offset();
-            } else {
-                k.reset_panel_drag();
-                tx.live_only();
-            }
+            })
         });
     let base = row()
         .key("knobs-head")
@@ -373,11 +439,11 @@ fn floating_head<S: 'static>(
     with_head_items(base, k, groups, st, lens, g, title, true)
 }
 
-fn floating_panel<S: 'static>(
+fn floating_panel(
     k: &Knobs,
     groups: &'static [Group],
     st: Style,
-    lens: fn(&mut S) -> &mut Knobs,
+    lens: &KnobsLens,
     clamped: [f32; 2],
     bounds: Option<Bounds>,
 ) -> El {
@@ -417,43 +483,47 @@ fn floating_panel<S: 'static>(
         .live_offset(k.panel_drag.live());
     if k.picking {
         let has_hover = k.hover.is_some();
-        panel = panel.on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
-            if inside && has_hover {
-                tx.instant();
-                lens(s).hover = None;
-            } else {
-                tx.live_only();
-            }
-        });
+        let lens = lens.clone();
+        panel = panel.on_hover_change_handler(BoolHandler::from_erased(
+            move |mut state: StateAccess<'_>, inside: bool, tx: &mut Tx| {
+                lens.assert_state(state.reborrow());
+                if inside && has_hover {
+                    tx.instant();
+                    lens.get_mut(state).hover = None;
+                } else {
+                    tx.live_only();
+                }
+            },
+        ));
     }
     panel
         .focusable(true)
         .focus_on_press()
         .no_focus_ring()
-        .on_key(move |s: &mut S, ev, tx: &mut Tx| {
+        .on_key_handler(lens.key(move |k, ev, tx| {
             let ret = tx.focused().map(str::to_owned).filter(|_| !tx.text_focused());
-            let taken = lens(s).panel_key_with_focus(groups, ev, ret.as_deref(), Some(tx));
+            let taken = k.panel_key_with_focus(groups, ev, ret.as_deref(), Some(tx));
             if taken {
                 tx.instant();
             }
             taken
-        })
-        .on_press(move |s: &mut S, tx: &mut Tx| {
+        }))
+        .on_press(lens.press(|k, tx| {
             tx.instant();
-            lens(s).kbd = true;
-        })
+            k.kbd = true;
+        }))
         .child(head)
         .child(content)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn body_floating<S: 'static>(
+fn body_floating(
     p: El,
     k: &Knobs,
     groups: &[Group],
     g: &Group,
     st: Style,
-    lens: fn(&mut S) -> &mut Knobs,
+    lens: &KnobsLens,
     active: bool,
     mt: f32,
 ) -> El {
@@ -476,7 +546,7 @@ fn body_floating<S: 'static>(
 
 /// The presets and the knobs' card, under the inline panel's head; `active` marks the keyboard's
 /// knob.
-fn inline_body<S: 'static>(p: El, k: &Knobs, groups: &[Group], g: &Group, st: Style, lens: fn(&mut S) -> &mut Knobs, active: bool) -> El {
+fn inline_body(p: El, k: &Knobs, groups: &[Group], g: &Group, st: Style, lens: &KnobsLens, active: bool) -> El {
     let cx = Ctx { k, st, lens, w: INLINE_CARD_W };
     let gi = groups.iter().position(|x| x.name == g.name).unwrap_or(0);
     let all: Vec<usize> = (0..g.knobs.len()).collect();

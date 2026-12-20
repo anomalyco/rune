@@ -104,8 +104,8 @@ struct StageColKey {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn render_stage_section<S: 'static>(
-    ctx: &PanelViewCtx<'_, S>,
+pub(crate) fn render_stage_section(
+    ctx: &PanelViewCtx<'_>,
     layout: PerfLayout,
     col_w: f32,
     avail_body_h: f32,

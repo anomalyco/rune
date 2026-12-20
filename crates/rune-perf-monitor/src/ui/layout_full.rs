@@ -66,7 +66,7 @@ pub fn right_full_width(avail_window_w: f32) -> f32 {
 }
 
 /// Renders [`PerfLayout::BottomFull`]: a `166 pt` 3-column Budget Waterfall deck (40% | 32% | 28%).
-pub(crate) fn render_bottom_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
+pub(crate) fn render_bottom_full(ctx: &PanelViewCtx<'_>) -> El {
     let theme = &ctx.theme;
     let card_w = (ctx.viewport[0] - 16.0).max(240.0);
     let card_h = bottom_full_height(ctx.avail_height);
@@ -176,7 +176,7 @@ pub(crate) fn render_bottom_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
 
 /// Wraps `body` and its `pinned` dock controls in the bordered region card shared by both
 /// expanded layouts; `card` carries the card's key and size.
-fn full_card<S: 'static>(ctx: &PanelViewCtx<'_, S>, card: El, body: El, pinned: El) -> El {
+fn full_card(ctx: &PanelViewCtx<'_>, card: El, body: El, pinned: El) -> El {
     card.role("region")
         .label(ctx.title)
         .fill(ctx.theme.bg_base)
@@ -190,7 +190,7 @@ fn full_card<S: 'static>(ctx: &PanelViewCtx<'_, S>, card: El, body: El, pinned: 
 
 /// Renders [`PerfLayout::RightFull`]: a responsive stacked vertical `300..340 pt` inspector
 /// reusing the exact Budget Waterfall (up to 3 `↳` host spans when tall) and domain-pure Memory.
-pub(crate) fn render_right_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
+pub(crate) fn render_right_full(ctx: &PanelViewCtx<'_>) -> El {
     let theme = &ctx.theme;
     let card_w = right_full_width(ctx.viewport[0]);
     let card_h = (ctx.viewport[1] - 8.0).max(200.0);

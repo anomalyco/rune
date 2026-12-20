@@ -1,15 +1,16 @@
 //! How the side panel draws its [`Plan`]: pages with their groups under them, captions, tabs.
-//! A header press folds or opens its section on [`Knobs::fold_spring`]; a folded section keeps
+//! A header press folds or opens its section on [`crate::Knobs::fold_spring`]; a folded section keeps
 //! its rows under a clip that closes to nothing, so they roll up rather than vanish.
 
-use rune::{Color, El, TextStyle, Tx, col, el, row, spacer, text};
+use rune::{Color, El, TextStyle, col, el, row, spacer, text};
 
+use crate::lens::KnobsLens;
 use crate::rows::{CHIP, Ctx, PAD, VALUE, card};
 use crate::side::{INSET, section_key};
 use crate::tree::{Head, Node, Plan, Section, Sub};
 use crate::view::tool;
 use crate::icons;
-use crate::{Group, Knobs, Style};
+use crate::{Group, Style};
 
 const PAGE_H: f32 = 34.0;
 const GROUP_H: f32 = 30.0;
@@ -19,7 +20,7 @@ const PAGE: TextStyle = TextStyle::new(13.0, 600.0).lh(18.0);
 const GROUP: TextStyle = TextStyle::new(12.0, 550.0).lh(16.0);
 const CAPTION: TextStyle = TextStyle::new(11.0, 600.0).lh(14.0).tracking(0.3);
 
-pub(crate) fn list<S: 'static>(cx: Ctx<'_, S>, groups: &'static [Group], plan: &Plan) -> El {
+pub(crate) fn list(cx: Ctx<'_>, groups: &'static [Group], plan: &Plan) -> El {
     let mut l = col().key("knobs-sections").w_full().px(INSET).pb(INSET);
     for s in &plan.sections {
         l = l.child(section(cx, groups, s));
@@ -36,7 +37,7 @@ fn body(open: bool) -> El {
     if open { b } else { b.h(0.0) }
 }
 
-fn section<S: 'static>(cx: Ctx<'_, S>, groups: &'static [Group], s: &Section) -> El {
+fn section(cx: Ctx<'_>, groups: &'static [Group], s: &Section) -> El {
     let (k, st, lens) = (cx.k, cx.st, cx.lens);
     let subs = |mut c: El, sticky: f32| {
         for sub in &s.subs {
@@ -64,13 +65,12 @@ fn section<S: 'static>(cx: Ctx<'_, S>, groups: &'static [Group], s: &Section) ->
                 .radius(7.0)
                 .fill(if on { st.fill_hover } else { st.bg })
                 .sticky_top(0.0)
-                .on_press(move |s: &mut S, tx: &mut Tx| {
-                    let k = lens(s);
+                .on_press(lens.press(move |k, tx| {
                     tx.motion(k.fold_spring());
                     k.set_folded(p, open);
                     k.at = Some(Node::Page(p));
                     k.kbd = true;
-                })
+                }))
                 .child(text(p).font(PAGE).color(if s.seen { st.fg } else { st.fg2 }).truncate_fade().shrink())
                 .children(s.seen.then(|| dot(st)))
                 .child(spacer())
@@ -86,7 +86,7 @@ fn dot(st: Style) -> El {
 }
 
 /// A group under its page's header: `sticky` is where its header sticks, below the page's.
-fn group<S: 'static>(cx: Ctx<'_, S>, groups: &'static [Group], sub: &Sub, sticky: f32) -> El {
+fn group(cx: Ctx<'_>, groups: &'static [Group], sub: &Sub, sticky: f32) -> El {
     let nested = sticky > 0.0;
     let (k, st, lens) = (cx.k, cx.st, cx.lens);
     let g = &groups[sub.g];
@@ -110,17 +110,15 @@ fn group<S: 'static>(cx: Ctx<'_, S>, groups: &'static [Group], sub: &Sub, sticky
         .radius(7.0)
         .fill(if on { st.fill_hover } else { st.bg })
         .sticky_top(sticky)
-        .on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
+        .on_hover_change_handler(lens.hover(move |k, inside, tx| {
             tx.instant();
-            let k = lens(s);
             if inside {
                 k.hover = Some(name.to_owned());
             } else if k.hover.as_deref() == Some(name) {
                 k.hover = None;
             }
-        })
-        .on_press(move |s: &mut S, tx: &mut Tx| {
-            let k = lens(s);
+        }))
+        .on_press(lens.press(move |k, tx| {
             tx.motion(k.fold_spring());
             k.set_folded(name, open);
             k.at = Some(Node::Group(gi));
@@ -128,11 +126,11 @@ fn group<S: 'static>(cx: Ctx<'_, S>, groups: &'static [Group], sub: &Sub, sticky
             if !open {
                 k.group = Some(name.to_owned());
             }
-        })
-        .on_secondary_press(move |s: &mut S, _, tx: &mut Tx| {
+        }))
+        .on_secondary_press_local_handler(lens.pointer(move |k, _, tx| {
             tx.instant();
-            lens(s).reset(g);
-        })
+            k.reset(g);
+        }))
         .child(text(title).font(GROUP).color(if lit { st.fg } else { st.fg2 }).truncate_fade().shrink())
         .children((sub.seen && !sub.full).then(|| dot(st)))
         .child(spacer());
@@ -154,7 +152,7 @@ fn group<S: 'static>(cx: Ctx<'_, S>, groups: &'static [Group], sub: &Sub, sticky
 }
 
 /// The Tabs layout's pages: the one showing underlined, pages with nothing on screen dimmer.
-pub(crate) fn tabs<S: 'static>(st: Style, lens: fn(&mut S) -> &mut Knobs, plan: &Plan) -> El {
+pub(crate) fn tabs(st: Style, lens: &KnobsLens, plan: &Plan) -> El {
     let mut r = row().key("knobs-tabs").w_full().flex_wrap().gap(14.0).px(PAD);
     for (i, (p, seen)) in plan.tabs.iter().enumerate() {
         let on = plan.tab == Some(*p);
@@ -165,12 +163,11 @@ pub(crate) fn tabs<S: 'static>(st: Style, lens: fn(&mut S) -> &mut Knobs, plan: 
                 .role("tab")
                 .label(p)
                 .h(26.0)
-                .on_press(move |s: &mut S, tx: &mut Tx| {
+                .on_press(lens.press(move |k, tx| {
                     tx.instant();
-                    let k = lens(s);
                     k.tab = Some(p.to_owned());
                     k.at = None;
-                })
+                }))
                 .child(spacer())
                 .child(text(p).font(CHIP).color(if on { st.fg } else if *seen { st.fg2 } else { st.fg3 }))
                 .child(spacer())
