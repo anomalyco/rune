@@ -2,7 +2,6 @@
 
 use std::fmt;
 use std::process::Command;
-use std::thread;
 
 use crate::CliError;
 use crate::args::error_fmt;
@@ -136,7 +135,7 @@ where
             }
 
             if retry_scan {
-                thread::sleep(SETTLE_WINDOW);
+                let _changed = watcher.wait_for_change(SETTLE_WINDOW);
                 retry_scan = false;
             } else if watcher.wait_for_change(IDLE_LIVENESS_INTERVAL) == WatchWait::Timeout {
                 continue;
