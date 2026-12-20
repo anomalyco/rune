@@ -18,13 +18,20 @@ mod prim;
 
 use fast::write_fast_paths;
 use memory::write_memory;
-pub(crate) use prim::{write_f64, write_json_str, write_ns_as_us, write_u64};
+pub(crate) use prim::{ScratchWriter, write_f64, write_json_str, write_ns_as_us, write_u64};
 use prim::{
     format_utc_iso8601_ms, write_comma_opt_i64, write_comma_opt_u64, write_comma_u64, write_f32,
     write_i128, write_json_pair_key, write_signed_us_as_ms, write_us_as_ms,
 };
 
+#[inline]
 pub(crate) fn write_capture_json(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
+    write_capture_json_inner(exp, out)
+}
+
+fn write_capture_json_inner(exp: &CaptureExport, out: &mut dyn Write) -> io::Result<()> {
+    let mut sw = ScratchWriter::new(out);
+    let out = &mut sw;
     out.write_all(b"{\n  \"schema\": ")?;
     write_json_str(out, EXPORT_SCHEMA_VERSION)?;
     out.write_all(b",\n  \"exportedAt\": ")?;
@@ -38,23 +45,24 @@ pub(crate) fn write_capture_json(exp: &CaptureExport, out: &mut impl Write) -> i
     kv(out, b",\n  \"spikes\": ", exp, write_spikes)?;
     kv(out, b",\n  \"memory\": ", exp, write_memory)?;
     kv(out, b",\n  \"frames\": ", exp, write_frames)?;
-    out.write_all(b"\n}\n")
+    out.write_all(b"\n}\n")?;
+    sw.finish()
 }
 
-pub(super) fn kv<T, W: Write>(
-    out: &mut W,
+pub(super) fn kv<'a, T>(
+    out: &mut ScratchWriter<'a>,
     prefix: &[u8],
     v: T,
-    f: impl FnOnce(&mut W, T) -> io::Result<()>,
+    f: impl FnOnce(&mut ScratchWriter<'a>, T) -> io::Result<()>,
 ) -> io::Result<()> {
     out.write_all(prefix)?;
     f(out, v)
 }
 
-pub(super) fn write_opt<T, W: Write>(
-    out: &mut W,
+pub(super) fn write_opt<'a, T>(
+    out: &mut ScratchWriter<'a>,
     v: Option<T>,
-    f: impl FnOnce(&mut W, T) -> io::Result<()>,
+    f: impl FnOnce(&mut ScratchWriter<'a>, T) -> io::Result<()>,
 ) -> io::Result<()> {
     match v {
         Some(x) => f(out, x),
@@ -62,14 +70,14 @@ pub(super) fn write_opt<T, W: Write>(
     }
 }
 
-pub(super) fn close_array(out: &mut impl Write, empty: bool, tail: &[u8]) -> io::Result<()> {
+pub(super) fn close_array(out: &mut ScratchWriter<'_>, empty: bool, tail: &[u8]) -> io::Result<()> {
     if !empty {
         out.write_all(b"\n    ")?;
     }
     out.write_all(tail)
 }
 
-fn write_json_str_array(out: &mut impl Write, items: &[&str]) -> io::Result<()> {
+fn write_json_str_array(out: &mut ScratchWriter<'_>, items: &[&str]) -> io::Result<()> {
     out.write_all(b"[")?;
     for (i, &name) in items.iter().enumerate() {
         if i > 0 {
@@ -90,7 +98,7 @@ fn resolve_span(exp: &CaptureExport, stage_idx: u8, span_id: u8) -> (&'static st
 }
 
 fn write_ranked_tail(
-    out: &mut impl Write,
+    out: &mut ScratchWriter<'_>,
     total_us: u64,
     max_us: u32,
     breach_us: Option<u64>,
@@ -104,7 +112,7 @@ fn write_ranked_tail(
     write!(out, ", \"count\": {count} }}")
 }
 
-fn write_meta(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
+fn write_meta(out: &mut ScratchWriter<'_>, exp: &CaptureExport) -> io::Result<()> {
     let m = &exp.meta;
     let fields = [
         ("app", m.app),
@@ -166,7 +174,7 @@ fn write_meta(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
     out.write_all(b" }")
 }
 
-fn write_gpu_meta(out: &mut impl Write, g: &rune::GpuMeta) -> io::Result<()> {
+fn write_gpu_meta(out: &mut ScratchWriter<'_>, g: &rune::GpuMeta) -> io::Result<()> {
     kv(
         out,
         b"{ \"adapterName\": ",
@@ -200,7 +208,7 @@ fn write_gpu_meta(out: &mut impl Write, g: &rune::GpuMeta) -> io::Result<()> {
     )
 }
 
-fn write_dictionaries(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
+fn write_dictionaries(out: &mut ScratchWriter<'_>, exp: &CaptureExport) -> io::Result<()> {
     out.write_all(b"{\n    \"stages\": ")?;
     write_json_str_array(out, &STAGE_NAMES)?;
     out.write_all(b",\n    \"hostSpans\": ")?;
@@ -215,7 +223,7 @@ fn write_dictionaries(out: &mut impl Write, exp: &CaptureExport) -> io::Result<(
     out.write_all(b"\n  }")
 }
 
-fn write_gate_skips(out: &mut impl Write, gs: GateSkipCounts) -> io::Result<()> {
+fn write_gate_skips(out: &mut ScratchWriter<'_>, gs: GateSkipCounts) -> io::Result<()> {
     write!(out, "{{ \"total\": {}", gs.total)?;
     for (k, v) in [
         ("stale", gs.stale),
@@ -231,7 +239,7 @@ fn write_gate_skips(out: &mut impl Write, gs: GateSkipCounts) -> io::Result<()> 
     out.write_all(b" }")
 }
 
-fn write_summary(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
+fn write_summary(out: &mut ScratchWriter<'_>, exp: &CaptureExport) -> io::Result<()> {
     out.write_all(b"{\n    \"verdict\": ")?;
     match exp.verdict {
         BudgetVerdict::Calm => out.write_all(b"{ \"kind\": \"calm\" }")?,
@@ -387,7 +395,7 @@ fn write_summary(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
     out.write_all(b"\n  }")
 }
 
-fn write_spikes(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
+fn write_spikes(out: &mut ScratchWriter<'_>, exp: &CaptureExport) -> io::Result<()> {
     if exp.spikes.is_empty() {
         return out.write_all(b"[]");
     }
@@ -509,7 +517,7 @@ fn write_spikes(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
     out.write_all(b"\n  ]")
 }
 
-fn write_frames(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
+fn write_frames(out: &mut ScratchWriter<'_>, exp: &CaptureExport) -> io::Result<()> {
     let seq_base = exp.frames.first().map_or(0, |f| f.seq);
     let at_base_us = exp.frames.first().map_or(0, |f| f.at_us);
     let has_net_alloc_col = exp.frames.iter().any(ExportFrame::has_alloc);
@@ -613,7 +621,7 @@ fn write_frames(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
     close_array(out, exp.frames.is_empty(), b"]\n  }")
 }
 
-fn write_bin_range(out: &mut impl Write, range: Option<BinRange>) -> io::Result<()> {
+fn write_bin_range(out: &mut ScratchWriter<'_>, range: Option<BinRange>) -> io::Result<()> {
     let Some(r) = range else {
         return out.write_all(b"null");
     };
@@ -627,7 +635,7 @@ fn write_bin_range(out: &mut impl Write, range: Option<BinRange>) -> io::Result<
     out.write_all(b"]")
 }
 
-fn write_cache_counts(out: &mut impl Write, counts: CacheCounts) -> io::Result<()> {
+fn write_cache_counts(out: &mut ScratchWriter<'_>, counts: CacheCounts) -> io::Result<()> {
     write!(
         out,
         "{{ \"hits\": {}, \"misses\": {}, \"hitRate\": ",

@@ -7,11 +7,12 @@ use rune::render::residency::LayerSurfacePools;
 use crate::export::CaptureExport;
 
 use super::prim::{
-    write_comma_opt_u64, write_f64, write_i128, write_json_str, write_signed_us_as_ms,
+    ScratchWriter, write_comma_opt_u64, write_f64, write_i128, write_json_str,
+    write_signed_us_as_ms,
 };
 use super::{close_array, kv, write_opt};
 
-pub(super) fn write_memory(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
+pub(super) fn write_memory(out: &mut ScratchWriter<'_>, exp: &CaptureExport) -> io::Result<()> {
     out.write_all(b"{\n    \"status\": ")?;
     write_json_str(out, exp.process_status)?;
     out.write_all(b",\n    \"primary\": ")?;
@@ -58,7 +59,7 @@ pub(super) fn write_memory(out: &mut impl Write, exp: &CaptureExport) -> io::Res
 }
 
 fn write_owner_residency(
-    out: &mut impl Write,
+    out: &mut ScratchWriter<'_>,
     r: rune::render::OwnerResidency,
     domain: Option<&'static str>,
 ) -> io::Result<()> {
@@ -80,7 +81,7 @@ fn write_owner_residency(
 }
 
 fn write_residency(
-    out: &mut impl Write,
+    out: &mut ScratchWriter<'_>,
     res: rune::render::WindowResidency,
     layer_pools: Option<&LayerSurfacePools>,
 ) -> io::Result<()> {
@@ -112,7 +113,7 @@ fn write_residency(
 
 /// Writes each nonzero `LayerSurfaces` class in canonical slot order. An all-zero breakdown
 /// writes `{}`, so a measured zero stays distinct from an absent breakdown.
-fn write_layer_pools(out: &mut impl Write, pools: &LayerSurfacePools) -> io::Result<()> {
+fn write_layer_pools(out: &mut ScratchWriter<'_>, pools: &LayerSurfacePools) -> io::Result<()> {
     out.write_all(b",\n      \"layerPools\": {")?;
     let mut empty = true;
     for (class, r) in pools
@@ -133,7 +134,7 @@ fn write_layer_pools(out: &mut impl Write, pools: &LayerSurfacePools) -> io::Res
 /// (including `mallocReservedSlackBytes`), and `mach_vm_region_recurse` VM-region estimates
 /// (not additive ledger shares of `physFootprintBytes`).
 fn write_macos_footprint(
-    out: &mut impl Write,
+    out: &mut ScratchWriter<'_>,
     fp: &procwatch::MacosFootprint,
 ) -> io::Result<()> {
     out.write_all(b",\n    \"macosFootprint\": { \"physFootprintBytes\": ")?;
