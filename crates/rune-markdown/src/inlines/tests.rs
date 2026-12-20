@@ -6,17 +6,19 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::mem;
 use core::ops::Range;
 
 use crate::blocks::{SpanLine, split_lines};
 use crate::blocks::table::TableCellSlice;
-use crate::event::{Event, LinkDef, ReferenceDefinitions};
+use crate::event::{Event, LinkDef, LinkType, ReferenceDefinitions, Tag, TagEnd};
 use crate::options::Options;
 use crate::{MAX_NESTING_DEPTH, Parser};
 
+use super::delim::{DelimList, DelimTag, DelimTagNode, next_tag_index};
 use super::segmap::{SegMap, SegScratch};
 use super::{
-    InlineCtx, InlineScratch, PLAIN_TRIGGERS, ParseScratch, default_ref_budget, parse_inline,
+    InlineCtx, InlineScratch, PLAIN_TRIGGERS, ParseScratch, Tok, default_ref_budget, parse_inline,
     parse_lines, parse_segmap, parse_table_cell, plain_trigger_mask, try_emit_plain_slice,
 };
 
@@ -454,9 +456,14 @@ fn scratch_reuse_resets_every_cache_and_stack_between_cells() {
         let expected = parse_lines_ref(item, &[line], Options::all(), &refdefs, &footnotes);
         assert_events_eq_with_borrow(item, &actual, &expected);
         assert!(scratch.parse.toks.is_empty());
+        assert!(scratch.parse.start_tags.is_empty());
+        assert!(scratch.parse.strings.is_empty());
     }
 
     scratch.parse.clear();
+    assert!(scratch.parse.start_tags.is_empty());
+    assert!(scratch.parse.strings.is_empty());
+    assert!(scratch.parse.delim_tags.is_empty());
     assert!(scratch.parse.delims.is_empty());
     assert!(scratch.parse.brackets.is_empty());
     assert!(scratch.parse.open_kept.is_empty());
@@ -498,6 +505,9 @@ fn scratch_retains_allocations_and_stays_untouched_for_plain_spans() {
         &mut out,
     );
     assert_eq!(scratch.parse.toks.capacity(), 0);
+    assert_eq!(scratch.parse.start_tags.capacity(), 0);
+    assert_eq!(scratch.parse.strings.capacity(), 0);
+    assert_eq!(scratch.parse.delim_tags.capacity(), 0);
     assert_eq!(scratch.parse.delims.entries_addr_cap().1, 0);
     assert_eq!(scratch.parse.brackets.capacity(), 0);
     assert_eq!(scratch.parse.open_kept.capacity(), 0);
@@ -523,7 +533,17 @@ fn scratch_retains_allocations_and_stays_untouched_for_plain_spans() {
     parse_lines(multi, &lines, &mut ctx, &mut scratch, &mut out);
     assert!(scratch.parse.backticks.is_none());
 
+    assert!(scratch.parse.start_tags.is_empty() && scratch.parse.strings.is_empty());
     let toks_ac = (scratch.parse.toks.as_ptr().addr(), scratch.parse.toks.capacity());
+    let start_tags_ac = (
+        scratch.parse.start_tags.as_ptr().addr(),
+        scratch.parse.start_tags.capacity(),
+    );
+    let strings_ac = (scratch.parse.strings.as_ptr().addr(), scratch.parse.strings.capacity());
+    let delim_tags_ac = (
+        scratch.parse.delim_tags.as_ptr().addr(),
+        scratch.parse.delim_tags.capacity(),
+    );
     let delims_ac = scratch.parse.delims.entries_addr_cap();
     let brackets_ac = (
         scratch.parse.brackets.as_ptr().addr(),
@@ -535,7 +555,8 @@ fn scratch_retains_allocations_and_stays_untouched_for_plain_spans() {
     );
     let seg_buf_ac = scratch.segs.buf_addr_cap();
     let seg_list_ac = scratch.segs.segments_addr_cap();
-    assert!(toks_ac.1 > 0 && delims_ac.1 > 0 && brackets_ac.1 > 0 && kept_ac.1 > 0);
+    assert!(toks_ac.1 > 0 && start_tags_ac.1 > 0 && strings_ac.1 > 0 && delim_tags_ac.1 > 0);
+    assert!(delims_ac.1 > 0 && brackets_ac.1 > 0 && kept_ac.1 > 0);
     assert!(seg_buf_ac.1 > 0 && seg_list_ac.1 > 0);
 
     // Subsequent smaller non-contiguous parse reuses the exact same heap allocations.
@@ -557,6 +578,24 @@ fn scratch_retains_allocations_and_stays_untouched_for_plain_spans() {
     assert_eq!(
         (scratch.parse.toks.as_ptr().addr(), scratch.parse.toks.capacity()),
         toks_ac
+    );
+    assert_eq!(
+        (
+            scratch.parse.start_tags.as_ptr().addr(),
+            scratch.parse.start_tags.capacity(),
+        ),
+        start_tags_ac
+    );
+    assert_eq!(
+        (scratch.parse.strings.as_ptr().addr(), scratch.parse.strings.capacity()),
+        strings_ac
+    );
+    assert_eq!(
+        (
+            scratch.parse.delim_tags.as_ptr().addr(),
+            scratch.parse.delim_tags.capacity(),
+        ),
+        delim_tags_ac
     );
     assert_eq!(scratch.parse.delims.entries_addr_cap(), delims_ac);
     assert_eq!(
@@ -598,4 +637,320 @@ fn parser_end_to_end_table_and_blocks_with_reused_scratch() {
             .iter()
             .any(|(e, r)| matches!(e, Event::Text(Cow::Borrowed("plain"))) && &doc[r.clone()] == "plain")
     );
+}
+
+#[test]
+fn tok_and_delim_list_layouts_stay_compact() {
+    fn assert_copy<T: Copy>() {}
+    assert_copy::<DelimList>();
+    assert_copy::<DelimTag>();
+    assert_copy::<DelimTagNode>();
+    assert_eq!(mem::size_of::<DelimList>(), 8);
+    assert!(mem::size_of::<Tok>() <= 48);
+    assert!(!mem::needs_drop::<Tok>());
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(mem::size_of::<Tok>(), 48);
+        assert_eq!(mem::size_of::<DelimTagNode>(), 40);
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert_eq!(mem::size_of::<Tok>(), 28);
+    }
+}
+
+#[test]
+fn delim_list_interleaved_order_and_index_guard() {
+    let mk = |end: TagEnd, id: usize| DelimTag {
+        end,
+        full_start: id,
+        full_end: id + 1,
+        delim_start: id,
+        delim_end: id + 1,
+    };
+    let collect = |list: DelimList, arena: &[DelimTagNode]| -> Vec<(TagEnd, usize)> {
+        list.iter(arena).map(|t| (t.end, t.full_start)).collect()
+    };
+
+    let mut arena = Vec::new();
+    let mut open_a = DelimList::EMPTY;
+    let mut open_b = DelimList::EMPTY;
+    let mut close_a = DelimList::EMPTY;
+    let mut close_b = DelimList::EMPTY;
+    assert!(collect(open_a, &arena).is_empty());
+
+    // Interleave pushes across four handles sharing one arena.
+    open_a.push_front(&mut arena, mk(TagEnd::Emphasis, 1));
+    close_b.push_back(&mut arena, mk(TagEnd::Emphasis, 1));
+    open_b.push_front(&mut arena, mk(TagEnd::Strong, 2));
+    close_a.push_back(&mut arena, mk(TagEnd::Strong, 2));
+    open_a.push_front(&mut arena, mk(TagEnd::Strong, 3));
+    close_a.push_back(&mut arena, mk(TagEnd::Emphasis, 3));
+    open_a.push_front(&mut arena, mk(TagEnd::Strikethrough, 4));
+    close_a.push_back(&mut arena, mk(TagEnd::Strikethrough, 4));
+
+    assert_eq!(
+        collect(open_a, &arena),
+        vec![
+            (TagEnd::Strikethrough, 4),
+            (TagEnd::Strong, 3),
+            (TagEnd::Emphasis, 1),
+        ]
+    );
+    assert_eq!(collect(open_b, &arena), vec![(TagEnd::Strong, 2)]);
+    assert_eq!(
+        collect(close_a, &arena),
+        vec![
+            (TagEnd::Strong, 2),
+            (TagEnd::Emphasis, 3),
+            (TagEnd::Strikethrough, 4),
+        ]
+    );
+    assert_eq!(collect(close_b, &arena), vec![(TagEnd::Emphasis, 1)]);
+
+    // Mixed front/back pushes keep `head` and `tail` coherent from either empty start.
+    let mut mix_f = DelimList::EMPTY;
+    mix_f.push_front(&mut arena, mk(TagEnd::Emphasis, 10));
+    mix_f.push_back(&mut arena, mk(TagEnd::Strong, 20));
+    mix_f.push_front(&mut arena, mk(TagEnd::Strikethrough, 30));
+    assert_eq!(
+        collect(mix_f, &arena),
+        vec![
+            (TagEnd::Strikethrough, 30),
+            (TagEnd::Emphasis, 10),
+            (TagEnd::Strong, 20),
+        ]
+    );
+
+    let mut mix_b = DelimList::EMPTY;
+    mix_b.push_back(&mut arena, mk(TagEnd::Emphasis, 10));
+    mix_b.push_front(&mut arena, mk(TagEnd::Strong, 20));
+    mix_b.push_back(&mut arena, mk(TagEnd::Strikethrough, 30));
+    assert_eq!(
+        collect(mix_b, &arena),
+        vec![
+            (TagEnd::Strong, 20),
+            (TagEnd::Emphasis, 10),
+            (TagEnd::Strikethrough, 30),
+        ]
+    );
+
+    // Reserve `u32::MAX` strictly as the empty/end sentinel.
+    assert_eq!(next_tag_index(0), Some(0));
+    assert_eq!(next_tag_index(1), Some(1));
+    assert_eq!(next_tag_index((u32::MAX as usize) - 2), Some(u32::MAX - 2));
+    assert_eq!(next_tag_index((u32::MAX as usize) - 1), Some(u32::MAX - 1));
+    assert_eq!(next_tag_index(u32::MAX as usize), None);
+    assert_eq!(next_tag_index(usize::MAX), None);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(next_tag_index((u32::MAX as usize) + 1), None);
+}
+
+#[test]
+fn emphasis_arena_matches_nested_interleaved_and_deep_delimiters() {
+    let refdefs: ReferenceDefinitions<'static> = ReferenceDefinitions::new();
+    let txt = |s: &'static str, r: Range<usize>| (Event::Text(Cow::Borrowed(s)), r);
+    let em_s = |r: Range<usize>| (Event::Start(Tag::Emphasis), r);
+    let em_e = |r: Range<usize>| (Event::End(TagEnd::Emphasis), r);
+    let st_s = |r: Range<usize>| (Event::Start(Tag::Strong), r);
+    let st_e = |r: Range<usize>| (Event::End(TagEnd::Strong), r);
+    let dl_s = |r: Range<usize>| (Event::Start(Tag::Strikethrough), r);
+    let dl_e = |r: Range<usize>| (Event::End(TagEnd::Strikethrough), r);
+
+    let none = Options::empty();
+    let link_s = |url: &'static str, r: Range<usize>| {
+        (
+            Event::Start(Tag::Link {
+                link_type: LinkType::Inline,
+                dest_url: Cow::Borrowed(url),
+                title: Cow::Borrowed(""),
+                id: Cow::Borrowed(""),
+            }),
+            r,
+        )
+    };
+    let cases: &[(&'static str, Options, Vec<(Event<'static>, Range<usize>)>)] = &[
+        ("", none, vec![]),
+        ("*", none, vec![txt("*", 0..1)]),
+        ("****", none, vec![txt("****", 0..4)]),
+        ("***a***", none, vec![em_s(0..7), st_s(1..6), txt("a", 3..4), st_e(1..6), em_e(0..7)]),
+        ("*_a_*", none, vec![em_s(0..5), em_s(1..4), txt("a", 2..3), em_e(1..4), em_e(0..5)]),
+        ("**_a_**", none, vec![st_s(0..7), em_s(2..5), txt("a", 3..4), em_e(2..5), st_e(0..7)]),
+        (
+            "~~**a**~~",
+            Options::ENABLE_STRIKETHROUGH,
+            vec![dl_s(0..9), st_s(2..7), txt("a", 4..5), st_e(2..7), dl_e(0..9)],
+        ),
+        (
+            "*a *b* c*",
+            none,
+            vec![
+                em_s(0..9), txt("a ", 1..3), em_s(3..6), txt("b", 4..5), em_e(3..6),
+                txt(" c", 6..8), em_e(0..9),
+            ],
+        ),
+        (
+            "***a* b**",
+            none,
+            vec![st_s(0..9), em_s(2..5), txt("a", 3..4), em_e(2..5), txt(" b", 5..7), st_e(0..9)],
+        ),
+        (
+            "**a *b***",
+            none,
+            vec![st_s(0..9), txt("a ", 2..4), em_s(4..7), txt("b", 5..6), em_e(4..7), st_e(0..9)],
+        ),
+        (
+            "*a _b* c_",
+            none,
+            vec![
+                em_s(0..6), txt("a ", 1..3), txt("_", 3..4), txt("b", 4..5), em_e(0..6),
+                txt(" c", 6..8), txt("_", 8..9),
+            ],
+        ),
+        (
+            "*a***b*",
+            none,
+            vec![
+                em_s(0..3), txt("a", 1..2), em_e(0..3), txt("*", 3..4),
+                em_s(4..7), txt("b", 5..6), em_e(4..7),
+            ],
+        ),
+        (
+            "**a***b*",
+            none,
+            vec![st_s(0..5), txt("a", 2..3), st_e(0..5), em_s(5..8), txt("b", 6..7), em_e(5..8)],
+        ),
+        (
+            "*****a*****",
+            none,
+            vec![
+                em_s(0..11), st_s(1..10), st_s(3..8), txt("a", 5..6),
+                st_e(3..8), st_e(1..10), em_e(0..11),
+            ],
+        ),
+        (
+            "[*a* **b**](https://example.com) *c*",
+            none,
+            vec![
+                link_s("https://example.com", 0..32), em_s(1..4), txt("a", 2..3), em_e(1..4),
+                txt(" ", 4..5), st_s(5..10), txt("b", 7..8), st_e(5..10),
+                (Event::End(TagEnd::Link), 0..32), txt(" ", 32..33),
+                em_s(33..36), txt("c", 34..35), em_e(33..36),
+            ],
+        ),
+    ];
+
+    for (input, opts, expected) in cases {
+        let actual = parse_inline(*input, *opts, &refdefs);
+        assert_eq!(&actual, expected, "mismatch for {input:?}");
+    }
+
+    // 100+ nested delimiters, both below and above `MAX_NESTING_DEPTH`.
+    for (count, exp_em, exp_strong, exp_text) in [
+        (100usize, 0usize, 50usize, "x"),
+        (101, 1, 50, "x"),
+        (260, 0, MAX_NESTING_DEPTH, "****x****"),
+        (261, 1, MAX_NESTING_DEPTH - 1, "******x******"),
+    ] {
+        let input = format!("{0}x{0}", "*".repeat(count));
+        let loop_refs = ReferenceDefinitions::new();
+        let events = parse_inline(&input, Options::empty(), &loop_refs);
+        let mut stack = Vec::new();
+        let mut em = 0usize;
+        let mut strong = 0usize;
+        let mut text = String::new();
+        for (ev, range) in &events {
+            assert!(range.start <= range.end && range.end <= input.len());
+            match ev {
+                Event::Start(tag) => {
+                    if matches!(tag, Tag::Emphasis) {
+                        em += 1;
+                    } else if matches!(tag, Tag::Strong) {
+                        strong += 1;
+                    }
+                    stack.push(tag.to_end());
+                }
+                Event::End(end) => assert_eq!(stack.pop(), Some(*end)),
+                Event::Text(s) => text.push_str(s),
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        assert!(stack.is_empty());
+        assert_eq!((em, strong, text.as_str()), (exp_em, exp_strong, exp_text));
+    }
+
+    // Footnote truncation and depth-exceeded links keep arena indices intact and leave scratch clean.
+    let mut footnotes = BTreeSet::new();
+    footnotes.insert("*a*".to_string());
+    footnotes.insert("a&amp;b".to_string());
+    let mut scratch = InlineScratch::default();
+    let run = |input: &'static str, scratch: &mut InlineScratch<'static>| -> Vec<Event<'static>> {
+        let line = SpanLine {
+            start: 0,
+            end: input.len(),
+            nl_end: input.len(),
+        };
+        let local_refs = ReferenceDefinitions::new();
+        let mut ctx = InlineCtx {
+            options: Options::ENABLE_FOOTNOTES,
+            refdefs: &local_refs,
+            footnotes: &footnotes,
+            ref_budget: default_ref_budget(input.len()),
+        };
+        let mut out = Vec::new();
+        parse_lines(input, &[line], &mut ctx, scratch, &mut out);
+        assert!(scratch.parse.start_tags.is_empty());
+        assert!(scratch.parse.strings.is_empty());
+        out.into_iter().map(|(e, _)| e).collect()
+    };
+    assert_eq!(
+        run("[^*a*] *after*", &mut scratch),
+        vec![
+            Event::FootnoteReference(Cow::Borrowed("*a*")),
+            Event::Text(Cow::Borrowed(" ")),
+            Event::Start(Tag::Emphasis),
+            Event::Text(Cow::Borrowed("after")),
+            Event::End(TagEnd::Emphasis),
+        ]
+    );
+    assert_eq!(
+        run("[^a&amp;b] &lt;", &mut scratch),
+        vec![
+            Event::FootnoteReference(Cow::Borrowed("a&amp;b")),
+            Event::Text(Cow::Borrowed(" ")),
+            Event::Text(Cow::Borrowed("<")),
+        ]
+    );
+
+    let deep_link = format!("{0}[x](https://example.com){0}", "*".repeat(MAX_NESTING_DEPTH * 2));
+    let deep_refs = ReferenceDefinitions::new();
+    let mut ctx = InlineCtx {
+        options: Options::empty(),
+        refdefs: &deep_refs,
+        footnotes: &footnotes,
+        ref_budget: default_ref_budget(deep_link.len()),
+    };
+    let mut out = Vec::new();
+    let mut deep_scratch = InlineScratch::default();
+    parse_lines(
+        &deep_link,
+        &[SpanLine {
+            start: 0,
+            end: deep_link.len(),
+            nl_end: deep_link.len(),
+        }],
+        &mut ctx,
+        &mut deep_scratch,
+        &mut out,
+    );
+    assert!(deep_scratch.parse.start_tags.is_empty());
+    assert!(out.iter().all(|(e, _)| !matches!(e, Event::Start(Tag::Link { .. }))));
+    let flat: String = out
+        .iter()
+        .filter_map(|(e, _)| match e {
+            Event::Text(t) => Some(t.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(flat, "[x](https://example.com)");
 }
