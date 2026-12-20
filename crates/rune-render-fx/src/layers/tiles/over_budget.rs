@@ -7,8 +7,8 @@ use super::super::plan::{Layer, Planned, bucket_of, rect_of};
 use super::gpu::has_scroll_fade_blur_ancestor;
 use super::resize::{layer_can_inline_on_resize, layer_is_plain_tileable};
 use super::{
-    RetainedTileInfo, TileAdmission, TileGrid, TileKey, TiledCandidate, TiledFramePlan,
-    evaluate_tile_admission, scope_is_tileable,
+    TileAdmission, TileAdmissionQuery, TileGrid, TileKey, TiledCandidate, TiledFramePlan,
+    evaluate_tile_admission_slots, retained_has_node, retained_has_node_sig, scope_is_tileable,
 };
 
 fn has_ancestor(mut parent: Option<usize>, plan: &[Layer], pred: impl Fn(usize) -> bool) -> bool {
@@ -130,21 +130,15 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
             return reserved_oversized;
         }
 
-        let retained_info: Vec<RetainedTileInfo> = fx.tiled
-            .retained
-            .iter()
-            .filter(|rt| rt.is_confirmed())
-            .map(|rt| RetainedTileInfo {
-                key: rt.key,
-                tile_size: rt.tile_size,
-                layer_size: rt.layer_size,
-                content_size: [
-                    rt.target.content_size[0] as u32,
-                    rt.target.content_size[1] as u32,
-                ],
-                bytes: Self::target_bytes(&rt.target),
-            })
-            .collect();
+        fx.tiled.fill_retained_info(true);
+        let retained_info = &fx.tiled.retained_info;
+        let layer_flags = &mut fx.tiled.layer_flags;
+        layer_flags.clear();
+        layer_flags.resize(fx.plan.len(), 0);
+        let retained_taken = &mut fx.tiled.retained_taken;
+        retained_taken.clear();
+        retained_taken.resize(fx.retained.len(), false);
+        let resize = &mut fx.tiled.resize;
 
         // Mirror `Planner::decide_with_target_cap` Pass 1: reserve capacity for resident monolithic
         // hits first so already-resident monolithic caches never thrash or get routed to tiling.
@@ -154,14 +148,18 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
         let mut mono_active_caches = 0usize;
         const LAYER_MONO_CLAIMED: u8 = 1 << 0;
         const LAYER_SKIPPED: u8 = 1 << 1;
-        let mut layer_flags = vec![0u8; fx.plan.len()];
-        let mut retained_taken = vec![false; fx.retained.len()];
+        const LAYER_TILED_ACCEPTED: u8 = 1 << 2;
+        for c in &out.accepted {
+            if let Some(flag) = layer_flags.get_mut(c.layer_index) {
+                *flag |= LAYER_TILED_ACCEPTED;
+            }
+        }
         for (index, l) in fx.plan.iter().enumerate() {
             let r = rect_of(l.edges);
             if r[2] == 0.0 || r[3] == 0.0 || l.planned != Planned::Inline {
                 continue;
             }
-            if out.accepted.iter().any(|c| c.layer_index == index) {
+            if (layer_flags[index] & LAYER_TILED_ACCEPTED) != 0 {
                 continue;
             }
             let Some(key) = l.cache else { continue };
@@ -197,15 +195,12 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
         // monolithic backing and reserve their bytes; `<= max_dim` layers that exceed the remaining
         // monolithic byte budget (or elided layers with resident tiles) route to tiling.
         for (index, l) in fx.plan.iter().enumerate() {
-            if (layer_flags[index] & LAYER_MONO_CLAIMED) != 0
-                || out.accepted.iter().any(|c| c.layer_index == index)
-            {
+            if (layer_flags[index] & (LAYER_MONO_CLAIMED | LAYER_TILED_ACCEPTED)) != 0 {
                 continue;
             }
             let r = rect_of(l.edges);
             let parent_blocked = has_ancestor(l.parent, &fx.plan, |p| {
-                (layer_flags[p] & (LAYER_SKIPPED | LAYER_MONO_CLAIMED)) != 0
-                    || out.accepted.iter().any(|c| c.layer_index == p)
+                (layer_flags[p] & (LAYER_SKIPPED | LAYER_MONO_CLAIMED | LAYER_TILED_ACCEPTED)) != 0
             });
             if l.planned == Planned::Hidden || r[2] == 0.0 || r[3] == 0.0 || parent_blocked {
                 layer_flags[index] |= LAYER_SKIPPED;
@@ -235,15 +230,12 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
             }
 
             if !has_contents {
-                let has_warm_tiles = retained_info
-                    .iter()
-                    .any(|r| r.key.node == node && r.key.sig == sig);
-                if !has_warm_tiles {
+                if !retained_has_node_sig(retained_info, node, sig) {
                     continue;
                 }
             } else if needed <= rem_bytes {
                 // Only `rem_targets == 0` blocked monolithic admission; cold tiling cannot allocate.
-                if retained_info.iter().any(|r| r.key.node == node) {
+                if retained_has_node(retained_info, node) {
                     out.rejected_nodes.push(node);
                 }
                 continue;
@@ -260,26 +252,20 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
                 None
             };
             let Some(grid) = grid else {
-                if retained_info.iter().any(|r| r.key.node == node) {
+                if retained_has_node(retained_info, node) {
                     out.rejected_nodes.push(node);
                 }
                 continue;
             };
             let allow_inline = has_contents && layer_can_inline_on_resize(l, &fx.plan);
-            match evaluate_tile_admission(
-                node,
-                sig,
-                &grid,
-                has_contents,
-                bpp,
-                &retained_info,
-                rem_bytes,
-                rem_targets,
-            ) {
+            let query = TileAdmissionQuery {
+                node, sig, grid: &grid, has_contents, bpp, remaining_bytes: rem_bytes, remaining_targets: rem_targets,
+            };
+            match evaluate_tile_admission_slots(&query, retained_info) {
                 TileAdmission::Admit { .. }
-                    if fx.tiled.resize.should_inline(node, grid.layer_size, allow_inline) =>
+                    if resize.should_inline(node, grid.layer_size, allow_inline) =>
                 {
-                    if retained_info.iter().any(|r| r.key.node == node) {
+                    if retained_has_node(retained_info, node) {
                         out.rejected_nodes.push(node);
                     }
                 }
@@ -294,6 +280,7 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
                     out.reserved_bytes = out.reserved_bytes.saturating_add(bytes.min(rem_bytes));
                     reserved_targets =
                         reserved_targets.saturating_add(target_count.min(rem_targets));
+                    layer_flags[index] |= LAYER_TILED_ACCEPTED;
                     out.accepted.push(TiledCandidate {
                         layer_index: index,
                         node,
@@ -304,7 +291,7 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
                     });
                 }
                 TileAdmission::Fallback => {
-                    if retained_info.iter().any(|r| r.key.node == node) {
+                    if retained_has_node(retained_info, node) {
                         out.rejected_nodes.push(node);
                     }
                 }
