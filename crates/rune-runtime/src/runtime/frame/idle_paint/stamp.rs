@@ -272,7 +272,6 @@ impl RuntimeCore {
             bh.write_u8(1);
             bh.write_u64(self.edit.caret_blink.paint_stamp());
         }
-        self.paint.native_dot_cycles.hash(&mut bh);
         self.paint.native_carets.hash(&mut bh);
         self.caret_blink_eligible().hash(&mut bh);
         self.caret_window_focused().hash(&mut bh);

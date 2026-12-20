@@ -465,7 +465,7 @@ impl WindowFrame<'_> {
     }
 
     #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
-    fn wants_native_dot_cycles(hidden: bool, rt: &RuntimeCore, tracing: bool) -> bool {
+    #[doc(hidden)] pub fn wants_native_dot_cycles(hidden: bool, rt: &RuntimeCore, tracing: bool) -> bool {
         !hidden
             && !rt.has_pending_frame_captures()
             && !rt.has_pending_subtree_captures()

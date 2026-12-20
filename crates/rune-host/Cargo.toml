@@ -159,5 +159,8 @@ rune-window = { workspace = true, features = ["windows"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 rune-dbus = { workspace = true, optional = true }
 
+[dev-dependencies]
+rune-runtime = { workspace = true, features = ["test-helpers"] }
+
 [lints]
 workspace = true

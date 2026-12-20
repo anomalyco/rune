@@ -332,5 +332,10 @@ fn wants_native_carets_requires_env_windowed_healthy_and_dot_cycle_gate() {
     assert!(!WindowFrame::wants_native_carets(false, false, core, false, true, true));
     assert!(!WindowFrame::wants_native_carets(true, false, core, false, false, true));
     assert!(!WindowFrame::wants_native_carets(false, false, core, true, false, true));
-    assert!(WindowFrame::wants_native_carets(false, false, core, false, false, true));
+    let dot_cycles = WindowFrame::wants_native_dot_cycles(false, core, false);
+    assert_eq!(dot_cycles, !core.loop_check_on());
+    assert_eq!(
+        WindowFrame::wants_native_carets(false, false, core, false, false, true),
+        dot_cycles,
+    );
 }
