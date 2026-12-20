@@ -6,7 +6,13 @@
 //! any `NodeFlags::REBUILT` node, merging dynamic focus / layout-read / external-target pins on
 //! top.
 
+use std::cell::RefCell;
 use std::rc::Rc;
+
+use crate::runtime::commit::measure::scratch::{
+    ScratchBuf, ScratchGuard, ScratchSlot, rest_slot, take_slot, trim_slot, vec_cap_bytes,
+};
+use crate::runtime::rest::shrink_clear;
 
 use rune_layout::MIN_SCROLL_CULL_ROWS;
 
@@ -689,4 +695,26 @@ fn try_incremental_rows(
             tn.spec.key_shape_with(None, scale);
         }
     }
+}
+
+impl ScratchBuf for Vec<Option<rune_layout::ScrollCullResult>> {
+    #[inline]
+    fn clear(&mut self) { Vec::clear(self); }
+    fn cap(&mut self) { shrink_clear(self, 32); }
+    fn trim(&mut self) { shrink_clear(self, 8); }
+    #[inline]
+    fn retained_bytes(&self) -> usize { vec_cap_bytes(self) }
+}
+
+rune_core::tls::thread_local! {
+    static CULL_RESULTS_SCRATCH: RefCell<ScratchSlot<Vec<Option<rune_layout::ScrollCullResult>>>> =
+        const { RefCell::new(ScratchSlot::new()) };
+}
+
+fn rest_cull_results_scratch() { rest_slot(&CULL_RESULTS_SCRATCH); }
+fn trim_cull_results_scratch() { trim_slot(&CULL_RESULTS_SCRATCH); }
+
+#[inline]
+pub(super) fn take_cull_results() -> ScratchGuard<Vec<Option<rune_layout::ScrollCullResult>>> {
+    take_slot(&CULL_RESULTS_SCRATCH, rest_cull_results_scratch, trim_cull_results_scratch)
 }

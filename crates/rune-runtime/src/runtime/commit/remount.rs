@@ -6,7 +6,15 @@
 //! buffer without running `view` or calling `RowSource::build` on staying rows. Only newly
 //! entering rows (and unmounted focused or selection-pinned rows) build and flatten.
 
+use std::cell::RefCell;
+
+use super::measure::scratch::{
+    ScratchBuf, ScratchGuard, ScratchSlot, clear_ordered_paths, clear_shrink_set,
+    ordered_paths_bytes, push_ordered_path, rest_slot, set_cap_bytes, shrink_ordered_paths,
+    take_slot, trim_slot, vec_cap_bytes,
+};
 use super::*;
+use crate::runtime::rest::shrink_clear;
 
 #[doc(hidden)] pub mod apply_plan;
 #[doc(hidden)] pub mod boundary;
@@ -115,7 +123,7 @@ impl Measurement<'_> {
     }
 
     #[doc(hidden)] pub fn remount_virtuals_pass(
-        self,
+        mut self,
         text: &mut TextSystem,
         boundary_env: RemountBoundaryEnv,
         full_virtual_window: bool,
@@ -125,7 +133,8 @@ impl Measurement<'_> {
         self.virtual_culled.clear();
         self.key_diagnostics.begin_commit();
 
-        let mut ordered_virtuals: Vec<(usize, String)> = Vec::with_capacity(self.virtuals.len());
+        let mut plan_scratch = take_remount_plan_scratch();
+        let mut ordered_count = 0usize;
         let mut skipped = SkippedVirtuals::default();
         for (path, v) in self.virtuals.iter() {
             if eligibility::virtual_list_blocker(
@@ -139,7 +148,8 @@ impl Measurement<'_> {
             )
             .is_none()
             {
-                ordered_virtuals.push((self.node_index[&self.path_ids[path.as_str()]], path.clone()));
+                let idx = self.node_index[&self.path_ids[path.as_str()]];
+                push_ordered_path(&mut plan_scratch.ordered_virtuals, &mut ordered_count, idx, path);
             } else {
                 if let Some(&idx) = self.path_ids.get(path.as_str()).and_then(|id| self.node_index.get(id)) {
                     skipped.indices.push(idx);
@@ -148,11 +158,12 @@ impl Measurement<'_> {
             }
         }
         // Plan outer lists before nested ones, matching `window_tree` pre-order.
-        rune_core::sort::small_sort_unstable_by(&mut ordered_virtuals, |a, b| a.0 < b.0);
-        let mut had_eligible = !ordered_virtuals.is_empty();
-        let mut plans: Vec<Plan> = Vec::with_capacity(ordered_virtuals.len() + self.virtual_items.keys().count());
-        for (old_list_idx, path) in ordered_virtuals {
-            let Some(v) = self.virtuals.get_mut(&path) else { continue };
+        rune_core::sort::small_sort_unstable_by(&mut plan_scratch.ordered_virtuals[..ordered_count], |a, b| a.0 < b.0);
+        let mut had_eligible = ordered_count > 0;
+        let mut plans: Vec<Plan> = Vec::with_capacity(ordered_count + self.virtual_items.keys().count());
+        for (old_list_idx, path) in &plan_scratch.ordered_virtuals[..ordered_count] {
+            let (old_list_idx, path) = (*old_list_idx, path.as_str());
+            let Some(v) = self.virtuals.get_mut(path) else { continue };
             let scroll_id = self.path_ids[v.scroll_path.as_str()];
             let scroll_idx = self.node_index[&scroll_id];
 
@@ -174,8 +185,8 @@ impl Measurement<'_> {
                 held,
                 virtual_list::enclosing_growth::TreeGrowthMode::Applied,
             );
-            let can_anchor = crate::runtime::commit::measure::virtuals::nested_anchor::list_may_own_anchor(self.virtuals, &path, true, raw_offset);
-            let v = self.virtuals.get_mut(&path).expect("virtual list");
+            let can_anchor = crate::runtime::commit::measure::virtuals::nested_anchor::list_may_own_anchor(self.virtuals, path, true, raw_offset);
+            let v = self.virtuals.get_mut(path).expect("virtual list");
             v.anchor = if held || pinned || v.passed() || !v.anchors_at(offset) || !can_anchor { None } else { v.first_visible(offset, |_| true) };
             if held || !can_anchor {
                 v.anchor_offset = None;
@@ -189,7 +200,7 @@ impl Measurement<'_> {
             if v.has_unhydrated_prefix() {
                 let target = if pinned { usize::MAX } else { v.prefix_hydration_target(offset) };
                 let renamed = v.ensure_prefix_hydrated_to(target, self.app.states_ref());
-                self.key_diagnostics.record_virtual_duplicates(&path, v.keys.len(), &renamed);
+                self.key_diagnostics.record_virtual_duplicates(path, v.keys.len(), &renamed);
             }
             let shown = std::mem::take(&mut v.shown);
             let instant_pose = v.take_instant_pose_fill();
@@ -250,17 +261,17 @@ impl Measurement<'_> {
                     pinned,
                 );
             }
-            if let Some(motion) = self.motion { motion.launches().mount_destinations(&path, v); }
+            if let Some(motion) = self.motion { motion.launches().mount_destinations(path, v); }
             if held || !can_anchor {
                 v.anchor = None;
                 v.anchor_offset = None;
             }
             for key in shown.iter().filter(|k| v.index_of(k).is_some_and(|i| !v.is_mounted(i))) {
-                self.virtual_culled.insert(node_path(&path, Some(key), 0));
+                self.virtual_culled.insert(node_path(path, Some(key), 0));
             }
             v.shown = shown;
 
-            let under = |f: &str| f.strip_prefix(path.as_str()).is_some_and(|rest| rest.starts_with('/'));
+            let under = |f: &str| f.strip_prefix(path).is_some_and(|rest| rest.starts_with('/'));
             let focused = v
                 .focused_row
                 .as_deref()
@@ -287,7 +298,7 @@ impl Measurement<'_> {
                 // Skip dirtying untouched sibling virtual lists so their entire subtree moves
                 // intact as a single `ReusedSpan` and keeps its `flattened_lists` & row memos.
                 skipped.indices.push(old_list_idx);
-                skipped.lists.push(path);
+                skipped.lists.push(path.to_owned());
                 continue;
             }
 
@@ -346,7 +357,7 @@ impl Measurement<'_> {
                 None
             };
             plans.push(Plan::List(ListPlan {
-                path: path.clone(),
+                path: path.to_owned(),
                 old_list_idx,
                 list_subtree_end,
                 range: v.range.clone(),
@@ -373,7 +384,7 @@ impl Measurement<'_> {
             }));
         }
         if !self.virtual_items.is_empty() {
-            let mut eligible_items = HashSet::default();
+            let eligible_items = &mut plan_scratch.eligible_items;
             for path in self.virtual_items.keys() {
                 if eligibility::virtual_items_blocker(
                     self.nodes,
@@ -415,9 +426,9 @@ impl Measurement<'_> {
                 }
             }
         }
+        drop(plan_scratch);
         if plans.is_empty() && !had_eligible {
-            self.virtual_items.clear_staged();
-            return RemountOutcome::Fallback;
+            return self.remount_fallback(RemountOutcome::Fallback);
         }
         rune_core::sort::small_sort_unstable_by(&mut plans, |a, b| a.old_idx() < b.old_idx());
 
@@ -441,14 +452,12 @@ impl Measurement<'_> {
                     break;
                 }
                 if !row_stays(child_idx) {
-                    self.virtual_items.clear_staged();
-                    return RemountOutcome::Fallback;
+                    return self.remount_fallback(RemountOutcome::Fallback);
                 }
             }
             for &child_idx in &skipped.indices {
                 if outer.old_list_idx < child_idx && child_idx < outer.list_subtree_end && !row_stays(child_idx) {
-                    self.virtual_items.clear_staged();
-                    return RemountOutcome::Fallback;
+                    return self.remount_fallback(RemountOutcome::Fallback);
                 }
             }
         }
@@ -485,8 +494,7 @@ impl Measurement<'_> {
                                 && plan.can_reuse_row(self.nodes, self.layout, key, row_i)
                         });
                         if !stays && range_has_portal(rs, re) {
-                            self.virtual_items.clear_staged();
-                            return RemountOutcome::Fallback;
+                            return self.remount_fallback(RemountOutcome::Fallback);
                         }
                     }
                 }
@@ -495,8 +503,7 @@ impl Measurement<'_> {
                         let stays = plan.next_mounted.contains(key)
                             && emit::can_reuse_item(self.nodes, self.layout, plan, key);
                         if !stays && range_has_portal(is, ie) {
-                            self.virtual_items.clear_staged();
-                            return RemountOutcome::Fallback;
+                            return self.remount_fallback(RemountOutcome::Fallback);
                         }
                     }
                 }
@@ -553,11 +560,10 @@ impl Measurement<'_> {
                 });
                 if !all_stay {
                     let blocked_path = plan_path.to_owned();
-                    self.virtual_items.clear_staged();
-                    return RemountOutcome::FallbackBlocked(
+                    return self.remount_fallback(RemountOutcome::FallbackBlocked(
                         blocked_path,
                         eligibility::RemountBlocker::ContainsRetained,
-                    );
+                    ));
                 }
             }
         }
@@ -583,6 +589,96 @@ impl Measurement<'_> {
         }
 
         self.apply_remount_plan(text, boundary_env, plans, &skipped, allow_retry_preserve)
+    }
+}
+
+#[derive(Default)]
+struct RemountPlanScratch {
+    ordered_virtuals: Vec<(usize, String)>,
+    eligible_items: HashSet<String>,
+}
+
+impl ScratchBuf for RemountPlanScratch {
+    #[inline]
+    fn clear(&mut self) {
+        clear_ordered_paths(&mut self.ordered_virtuals);
+        self.eligible_items.clear();
+    }
+    fn cap(&mut self) {
+        shrink_ordered_paths(&mut self.ordered_virtuals, 16, 128);
+        clear_shrink_set(&mut self.eligible_items, 32);
+    }
+    fn trim(&mut self) {
+        shrink_ordered_paths(&mut self.ordered_virtuals, 4, 64);
+        clear_shrink_set(&mut self.eligible_items, 8);
+    }
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        ordered_paths_bytes(&self.ordered_virtuals)
+            .saturating_add(set_cap_bytes(&self.eligible_items))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RemountApplyScratch {
+    pub(super) kept_rows: HashSet<u64>,
+    pub(super) relayout_text: Vec<usize>,
+    pub(super) protected_roles: Vec<u8>,
+}
+
+impl ScratchBuf for RemountApplyScratch {
+    #[inline]
+    fn clear(&mut self) {
+        self.kept_rows.clear();
+        self.relayout_text.clear();
+        self.protected_roles.clear();
+    }
+    fn cap(&mut self) {
+        clear_shrink_set(&mut self.kept_rows, 256);
+        shrink_clear(&mut self.relayout_text, 128);
+        shrink_clear(&mut self.protected_roles, 4096);
+    }
+    fn trim(&mut self) {
+        clear_shrink_set(&mut self.kept_rows, 32);
+        shrink_clear(&mut self.relayout_text, 16);
+        shrink_clear(&mut self.protected_roles, 256);
+    }
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        set_cap_bytes(&self.kept_rows)
+            .saturating_add(vec_cap_bytes(&self.relayout_text))
+            .saturating_add(vec_cap_bytes(&self.protected_roles))
+    }
+}
+
+rune_core::tls::thread_local! {
+    static REMOUNT_PLAN_SCRATCH: RefCell<ScratchSlot<RemountPlanScratch>> =
+        const { RefCell::new(ScratchSlot::new()) };
+    static REMOUNT_APPLY_SCRATCH: RefCell<ScratchSlot<RemountApplyScratch>> =
+        const { RefCell::new(ScratchSlot::new()) };
+}
+
+fn rest_remount_plan_scratch() { rest_slot(&REMOUNT_PLAN_SCRATCH); }
+fn trim_remount_plan_scratch() { trim_slot(&REMOUNT_PLAN_SCRATCH); }
+fn rest_remount_apply_scratch() { rest_slot(&REMOUNT_APPLY_SCRATCH); }
+fn trim_remount_apply_scratch() { trim_slot(&REMOUNT_APPLY_SCRATCH); }
+
+#[inline]
+fn take_remount_plan_scratch() -> ScratchGuard<RemountPlanScratch> {
+    take_slot(&REMOUNT_PLAN_SCRATCH, rest_remount_plan_scratch, trim_remount_plan_scratch)
+}
+
+#[inline]
+pub(super) fn take_remount_apply_scratch() -> ScratchGuard<RemountApplyScratch> {
+    take_slot(&REMOUNT_APPLY_SCRATCH, rest_remount_apply_scratch, trim_remount_apply_scratch)
+}
+
+impl Measurement<'_> {
+    #[inline]
+    pub(super) fn remount_fallback(&mut self, outcome: RemountOutcome) -> RemountOutcome {
+        self.virtual_items.clear_staged();
+        self.recycle_all_scratch();
+        outcome
     }
 }
 

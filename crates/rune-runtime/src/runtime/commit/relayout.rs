@@ -346,7 +346,7 @@ impl RuntimeCore {
         if view_reads {
             m.window_size_read = window_size_read; m.window_focused_read = window_focused_read;
             m.edr_headroom_read = edr_headroom_read;
-            m.shader_status_reads = shader_status_reads;
+            m.shader_status_reads = shader_status_reads; if !m.shader_status_reads.is_empty() { m.shader_reads_epoch.set(crate::runtime::commit::measure::scratch::shader_status_reads_epoch()); }
             m.network_status_read = network_status_read; m.shortcuts_inhibit_status_read = shortcuts_inhibit_status_read; m.blur_allowed_read = blur_allowed_read; m.system_screen_reader_read = system_screen_reader_read;
             m.clock_generation_read = clock_generation_read; m.keyboard_inset_read = keyboard_inset_read;
             m.view_wall_wake = view_wall_wake;

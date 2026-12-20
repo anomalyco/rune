@@ -1,6 +1,13 @@
 //! Planning hold-layout collapses and retiring nodes during `RuntimeCore::apply`.
 
+use std::cell::RefCell;
+
 use super::*;
+use crate::runtime::commit::measure::scratch::{
+    ScratchBuf, ScratchGuard, ScratchSlot, clear_shrink_map, clear_shrink_set, map_cap_bytes,
+    rest_slot, set_cap_bytes, take_slot, trim_slot, vec_cap_bytes,
+};
+use crate::runtime::rest::shrink_clear;
 
 #[doc(hidden)] pub mod handoff;
 #[doc(hidden)] pub mod retire;
@@ -261,14 +268,17 @@ fn plan_hold_layout_collapses(
     instant: bool,
     drew_nothing: &[bool],
     exit_parents: &HashSet<NodeId>,
-) -> HashMap<usize, CollapsePlan> {
-    let mut plans = HashMap::default();
+    exits: &mut ExitsScratch,
+) {
+    let ExitsScratch { plans, siblings_by_parent, tail_by_parent, sibling_bufs, .. } = exits;
+    plans.clear();
+    siblings_by_parent.clear();
+    tail_by_parent.clear();
     if tx.commit.lands() || reduced_motion {
-        return plans;
+        return;
     }
     let live_end = old_present_len.min(old_nodes.len());
-    let mut tail_by_parent: Option<HashMap<usize, Vec<usize>>> = None;
-    let mut siblings_by_parent: HashMap<usize, SiblingIndex> = HashMap::default();
+    let mut tail_built = false;
     for (oi, old) in old_nodes.iter().enumerate() {
         if old.is_moved_stub() || !old.in_flow() || node_index.contains_key(&old.id) || !scene.contains(old.id) {
             continue;
@@ -309,7 +319,8 @@ fn plan_hold_layout_collapses(
         }
 
         let siblings = siblings_by_parent.entry(old_parent_idx).or_insert_with(|| {
-            let mut out = Vec::new();
+            let mut out = sibling_bufs.pop().unwrap_or_default();
+            out.clear();
             let mut push_sib = |k: usize, s: &Node| {
                 if s.parent() != Some(old_parent_idx) || !s.in_flow() {
                     return;
@@ -341,19 +352,18 @@ fn plan_hold_layout_collapses(
             // Retained exiting nodes are appended past `old_present_len` and are not contiguous
             // under their parent; group that tail once by `old_parent_idx` only when non-empty.
             if live_end < old_nodes.len() {
-                let tail = tail_by_parent.get_or_insert_with(|| {
-                    let mut grouped: HashMap<usize, Vec<usize>> = HashMap::default();
+                if !tail_built {
+                    tail_built = true;
                     for (offset, s) in old_nodes[live_end..].iter().enumerate() {
                         if let Some(p) = s.parent()
                             && s.in_flow()
                             && node_index.get(&s.id).is_some_and(|&idx| idx < present_len)
                         {
-                            grouped.entry(p).or_default().push(live_end + offset);
+                            tail_by_parent.entry(p).or_default().push(live_end + offset);
                         }
                     }
-                    grouped
-                });
-                if let Some(indices) = tail.get(&old_parent_idx) {
+                }
+                if let Some(indices) = tail_by_parent.get(&old_parent_idx) {
                     for &k in indices {
                         push_sib(k, &old_nodes[k]);
                     }
@@ -408,5 +418,85 @@ fn plan_hold_layout_collapses(
         };
         plans.insert(oi, CollapsePlan { local, scene: scene_rect, anim, retarget });
     }
-    plans
+}
+
+#[derive(Default)]
+struct ExitsScratch {
+    plans: HashMap<usize, CollapsePlan>,
+    siblings_by_parent: HashMap<usize, SiblingIndex>,
+    tail_by_parent: HashMap<usize, Vec<usize>>,
+    sibling_bufs: Vec<Vec<SurvivingSibling>>,
+    retiring_boxes: HashMap<NodeId, rune_layout::BoxLayout>,
+    cut_unmounted: HashSet<NodeId>,
+}
+
+impl ScratchBuf for ExitsScratch {
+    fn clear(&mut self) {
+        self.plans.clear();
+        for (_, idx) in self.siblings_by_parent.drain() {
+            if self.sibling_bufs.len() < 8 {
+                let mut v = match idx {
+                    SiblingIndex::Linear(v) | SiblingIndex::Indexed { sorted: v, .. } => v,
+                };
+                shrink_clear(&mut v, 128);
+                if v.capacity() > 0 {
+                    self.sibling_bufs.push(v);
+                }
+            }
+        }
+        self.tail_by_parent.clear();
+        self.retiring_boxes.clear();
+        self.cut_unmounted.clear();
+    }
+    fn cap(&mut self) {
+        clear_shrink_map(&mut self.plans, 128);
+        clear_shrink_map(&mut self.siblings_by_parent, 64);
+        clear_shrink_map(&mut self.tail_by_parent, 32);
+        self.sibling_bufs.truncate(8);
+        for v in &mut self.sibling_bufs {
+            shrink_clear(v, 128);
+        }
+        if self.sibling_bufs.capacity() > 8 {
+            self.sibling_bufs.shrink_to(8);
+        }
+        clear_shrink_map(&mut self.retiring_boxes, 256);
+        clear_shrink_set(&mut self.cut_unmounted, 128);
+    }
+    fn trim(&mut self) {
+        clear_shrink_map(&mut self.plans, 16);
+        clear_shrink_map(&mut self.siblings_by_parent, 16);
+        clear_shrink_map(&mut self.tail_by_parent, 16);
+        self.sibling_bufs.truncate(4);
+        for v in &mut self.sibling_bufs {
+            shrink_clear(v, 32);
+        }
+        if self.sibling_bufs.capacity() > 4 {
+            self.sibling_bufs.shrink_to(4);
+        }
+        clear_shrink_map(&mut self.retiring_boxes, 32);
+        clear_shrink_set(&mut self.cut_unmounted, 16);
+    }
+    fn retained_bytes(&self) -> usize {
+        let sib_inner: usize = self.sibling_bufs.iter().map(vec_cap_bytes).sum();
+        map_cap_bytes(&self.plans)
+            .saturating_add(map_cap_bytes(&self.siblings_by_parent))
+            .saturating_add(map_cap_bytes(&self.tail_by_parent))
+            .saturating_add(vec_cap_bytes(&self.sibling_bufs))
+            .saturating_add(sib_inner)
+            .saturating_add(map_cap_bytes(&self.retiring_boxes))
+            .saturating_add(set_cap_bytes(&self.cut_unmounted))
+    }
+}
+
+rune_core::tls::thread_local! {
+    static EXITS_SCRATCH: RefCell<ScratchSlot<ExitsScratch>> =
+        const { RefCell::new(ScratchSlot::new()) };
+}
+
+fn rest_exits_scratch() { rest_slot(&EXITS_SCRATCH); }
+fn trim_exits_scratch() { trim_slot(&EXITS_SCRATCH); }
+
+#[inline]
+fn take_exits_scratch() -> ScratchGuard<ExitsScratch> {
+    take_slot(&EXITS_SCRATCH, rest_exits_scratch, trim_exits_scratch)
 }

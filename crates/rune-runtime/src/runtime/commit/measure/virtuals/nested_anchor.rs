@@ -6,7 +6,13 @@
 //! start (`raw_scroll_offset >= list_top`, once `list_top` is known). Otherwise the ancestor
 //! owns scroll anchoring and this list must not apply a competing `anchor_delta`.
 
+use std::cell::RefCell;
+
 use crate::el::virtual_list::VirtualList;
+use crate::runtime::commit::measure::scratch::{
+    ScratchBuf, ScratchGuard, ScratchSlot, clear_ordered_paths, clear_shrink_map, map_cap_bytes,
+    ordered_paths_bytes, rest_slot, shrink_ordered_paths, take_slot, trim_slot,
+};
 use crate::runtime::commit::path::segment_matches_key;
 use crate::runtime::{HashMap, Node, virtual_layout_origin_between_in, virtual_omitted_under_in};
 
@@ -227,4 +233,43 @@ use crate::runtime::{HashMap, Node, virtual_layout_origin_between_in, virtual_om
         }
     }
     out
+}
+
+#[derive(Default)]
+pub(super) struct VirtualMeasureScratch {
+    pub(super) scrollport_ends: HashMap<(usize, bool), f64>,
+    pub(super) ordered: Vec<(usize, String)>,
+}
+
+impl ScratchBuf for VirtualMeasureScratch {
+    #[inline]
+    fn clear(&mut self) {
+        self.scrollport_ends.clear();
+        clear_ordered_paths(&mut self.ordered);
+    }
+    fn cap(&mut self) {
+        clear_shrink_map(&mut self.scrollport_ends, 32);
+        shrink_ordered_paths(&mut self.ordered, 16, 128);
+    }
+    fn trim(&mut self) {
+        clear_shrink_map(&mut self.scrollport_ends, 8);
+        shrink_ordered_paths(&mut self.ordered, 4, 64);
+    }
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        map_cap_bytes(&self.scrollport_ends).saturating_add(ordered_paths_bytes(&self.ordered))
+    }
+}
+
+rune_core::tls::thread_local! {
+    static VIRTUAL_MEASURE_SCRATCH: RefCell<ScratchSlot<VirtualMeasureScratch>> =
+        const { RefCell::new(ScratchSlot::new()) };
+}
+
+fn rest_virtual_measure_scratch() { rest_slot(&VIRTUAL_MEASURE_SCRATCH); }
+fn trim_virtual_measure_scratch() { trim_slot(&VIRTUAL_MEASURE_SCRATCH); }
+
+#[inline]
+pub(super) fn take_virtual_measure_scratch() -> ScratchGuard<VirtualMeasureScratch> {
+    take_slot(&VIRTUAL_MEASURE_SCRATCH, rest_virtual_measure_scratch, trim_virtual_measure_scratch)
 }

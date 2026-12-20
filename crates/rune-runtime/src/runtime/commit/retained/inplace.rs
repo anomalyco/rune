@@ -858,16 +858,14 @@ impl Measurement<'_> {
             );
         }
 
-        self.next_overrides = if self.prev_overrides.is_empty() {
-            HashMap::default()
-        } else {
-            let mut m = self.prev_overrides.clone();
-            for old in &scratch[1..] {
-                if old.geom_flags.has_local_override() { m.remove(&old.id); }
-            }
-            m
-        };
-        let old_interior_origins = self.prev_origins[start..end].to_vec(); place_spliced_subtree(taffy, self.nodes, &mut self.next_overrides, self.prev_origins, container_idx, end);
+        self.next_overrides.clear();
+        if !self.prev_overrides.is_empty() {
+            self.next_overrides.clone_from(self.prev_overrides);
+            for old in &scratch[1..] { if old.geom_flags.has_local_override() { self.next_overrides.remove(&old.id); } }
+        }
+        let mut old_interior_origins = self.memo_reuse.take_retained_origins_scratch();
+        old_interior_origins.extend_from_slice(&self.prev_origins[start..end]);
+        place_spliced_subtree(taffy, self.nodes, &mut self.next_overrides, self.prev_origins, container_idx, end);
         let bumped_reused_epoch = layout_in_place_interior_text(
             taffy,
             text,
@@ -901,7 +899,7 @@ impl Measurement<'_> {
                 pending,
                 inner_reused,
             );
-            return InPlaceAttempt::Fallback(RetainedFallbackReason::EnvironmentChanged);
+            self.memo_reuse.recycle_geom_scratch(old_interior_origins, HashMap::default(), true); return InPlaceAttempt::Fallback(RetainedFallbackReason::EnvironmentChanged);
         }
         self.node_index
             .set_last_solve_meta(computed, bumped_reused_epoch);
@@ -928,7 +926,7 @@ impl Measurement<'_> {
                 pending,
                 inner_reused,
             );
-            return InPlaceAttempt::Fallback(if !focus_ok {
+            self.memo_reuse.recycle_geom_scratch(old_interior_origins, HashMap::default(), true); return InPlaceAttempt::Fallback(if !focus_ok {
                 RetainedFallbackReason::FocusOrIme
             } else {
                 RetainedFallbackReason::LayoutBoundsChanged

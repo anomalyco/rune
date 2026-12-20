@@ -1,6 +1,51 @@
 //! Pure helper routines for growth-stack reconciliation: vertical margin resolution, order merging,
 //! end-riding predicates, and causal pinned-growth delta accounting.
+use std::cell::RefCell;
+
 use super::*;
+use crate::runtime::commit::measure::scratch::{
+    ScratchBuf, ScratchGuard, ScratchSlot, rest_slot, take_slot, trim_slot, vec_cap_bytes,
+};
+use crate::runtime::rest::shrink_clear;
+
+#[derive(Default)]
+pub(super) struct GrowthLocalScratch {
+    pub(super) out_of_flow_extra: Vec<NodeId>,
+    pub(super) causal_deltas: Vec<(NodeId, f64)>,
+}
+
+impl ScratchBuf for GrowthLocalScratch {
+    #[inline]
+    fn clear(&mut self) {
+        self.out_of_flow_extra.clear();
+        self.causal_deltas.clear();
+    }
+    fn cap(&mut self) {
+        shrink_clear(&mut self.out_of_flow_extra, 128);
+        shrink_clear(&mut self.causal_deltas, 128);
+    }
+    fn trim(&mut self) {
+        shrink_clear(&mut self.out_of_flow_extra, 16);
+        shrink_clear(&mut self.causal_deltas, 16);
+    }
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        vec_cap_bytes(&self.out_of_flow_extra).saturating_add(vec_cap_bytes(&self.causal_deltas))
+    }
+}
+
+rune_core::tls::thread_local! {
+    static GROWTH_LOCAL_SCRATCH: RefCell<ScratchSlot<GrowthLocalScratch>> =
+        const { RefCell::new(ScratchSlot::new()) };
+}
+
+fn rest_growth_local_scratch() { rest_slot(&GROWTH_LOCAL_SCRATCH); }
+fn trim_growth_local_scratch() { trim_slot(&GROWTH_LOCAL_SCRATCH); }
+
+#[inline]
+pub(super) fn take_growth_local_scratch() -> ScratchGuard<GrowthLocalScratch> {
+    take_slot(&GROWTH_LOCAL_SCRATCH, rest_growth_local_scratch, trim_growth_local_scratch)
+}
 
 #[inline]
 #[doc(hidden)] pub fn resolve_margin_len(raw: rune_layout::prelude::CompactLength, basis: f32) -> (f32, bool) {

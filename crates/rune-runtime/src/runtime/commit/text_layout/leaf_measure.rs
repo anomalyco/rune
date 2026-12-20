@@ -40,7 +40,7 @@ use super::*;
 /// with [`El::trailing_on_last_line`](crate::El::trailing_on_last_line).
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn compute_layout_with_trailing(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &[Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
-    compute_layout_inner(taffy, root, room, false, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, false, true, None, &mut MeasureScratch::default());
+    let mut scratch = scratch::take_measure_scratch(); compute_layout_inner(taffy, root, room, false, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, false, true, None, &mut scratch);
 }
 
 /// Like [`compute_layout_with_trailing`], measuring every non-empty unmasked `.secure()` text leaf
@@ -49,14 +49,14 @@ use super::*;
 #[cfg_attr(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn compute_layout_with_trailing_masked(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &[Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
-    compute_layout_inner(taffy, root, room, false, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, true, true, None, &mut MeasureScratch::default());
+    let mut scratch = scratch::take_measure_scratch(); compute_layout_inner(taffy, root, room, false, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, true, true, None, &mut scratch);
 }
 
 /// Like [`compute_layout_with_trailing`], releasing preserved layouts on re-measured leaves so
 /// `TextSystem`'s cache holds the sole `Rc` reference and can re-break in place without cloning.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn compute_layout_with_trailing_mut(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &mut [Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], departing_glides: Option<&mut crate::runtime::motion::tracks::DepartingGlides>) {
-    compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None, None, departing_glides, None), tables, text, scale, trailing_sizes, false, true, None, &mut MeasureScratch::default());
+    let mut scratch = scratch::take_measure_scratch(); compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None, None, departing_glides, None), tables, text, scale, trailing_sizes, false, true, None, &mut scratch);
 }
 
 /// Like [`compute_layout_with_trailing_mut`], also storing freshly measured `Alignment::Start`
@@ -65,14 +65,14 @@ use super::*;
 /// and recording `reused` leaves whose `ParagraphLayout` changed during measurement.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn compute_layout_with_trailing_for_solve(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &mut [Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], reused: &[memo_reuse::ReusedSpan], departing_glides: &mut crate::runtime::motion::tracks::DepartingGlides, para_changed: &mut ChangedParagraphs, has_secure: bool) {
-    compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None, Some(reused), Some(departing_glides), Some(para_changed)), tables, text, scale, trailing_sizes, false, has_secure, None, &mut MeasureScratch::default());
+    let mut scratch = scratch::take_measure_scratch(); compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None, Some(reused), Some(departing_glides), Some(para_changed)), tables, text, scale, trailing_sizes, false, has_secure, None, &mut scratch);
 }
 
 /// Like [`compute_layout_with_trailing_mut`], recording each released leaf's prior layout identity
 /// and elision into `released` (only for stale or width-moved wrapped leaves) for in-place reflow.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn compute_layout_with_trailing_live(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, subtree: bool, nodes: &mut [Node], tables: &types::NodeTables, overrides: &HashMap<NodeId, MRect>, range: std::ops::Range<usize>, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], released: &mut ReleasedTextMap) {
-    compute_layout_with_trailing_live_scratch(taffy, root, room, subtree, nodes, tables, overrides, range, None, text, scale, trailing_sizes, released, &mut MeasureScratch::default());
+    let mut scratch = scratch::take_measure_scratch(); compute_layout_with_trailing_live_scratch(taffy, root, room, subtree, nodes, tables, overrides, range, None, text, scale, trailing_sizes, released, &mut scratch);
 }
 
 /// Like [`compute_layout_with_trailing_live`], reusing caller-pooled `scratch` and optionally
@@ -86,7 +86,7 @@ use super::*;
 /// preserving its parent-space origin.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn compute_subtree_layout_with_trailing(taffy: &mut LayoutEngine, subroot: SlotId, room: Size<AvailableSpace>, nodes: &[Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
-    compute_layout_inner(taffy, subroot, room, true, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, false, true, None, &mut MeasureScratch::default());
+    let mut scratch = scratch::take_measure_scratch(); compute_layout_inner(taffy, subroot, room, true, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, false, true, None, &mut scratch);
 }
 
 #[inline]

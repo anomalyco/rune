@@ -11,7 +11,86 @@ use super::eligibility::{
     has_interior_scrollport, node_base_spliceable, node_has_external_layout_dep,
     node_input_eligible, node_subtree_spliceable, path_eq_or_under,
 };
+use std::cell::RefCell;
+
 use super::*;
+use crate::runtime::commit::measure::scratch::{
+    ScratchBuf, ScratchGuard, ScratchSlot, clear_shrink_set, rest_slot, set_cap_bytes, take_slot,
+    trim_slot, vec_cap_bytes,
+};
+use crate::runtime::rest::shrink_clear;
+
+#[derive(Default)]
+pub(super) struct RetainedSpliceScratch {
+    pub(super) dirty_ids: HashSet<u64>,
+    pub(super) extra_shader_reads: Vec<u64>,
+    pub(super) extra_layout_reads: layout_read::LayoutReads,
+    pub(super) parked_prev: Vec<(usize, Node)>,
+    pub(super) spine_nodes: Vec<(usize, usize)>,
+    pub(super) spine_siblings: Vec<(usize, usize)>,
+}
+
+impl ScratchBuf for RetainedSpliceScratch {
+    #[inline]
+    fn clear(&mut self) {
+        self.dirty_ids.clear();
+        self.extra_shader_reads.clear();
+        self.extra_layout_reads.clear();
+        self.parked_prev.clear();
+        self.spine_nodes.clear();
+        self.spine_siblings.clear();
+    }
+    fn cap(&mut self) {
+        clear_shrink_set(&mut self.dirty_ids, 64);
+        shrink_clear(&mut self.extra_shader_reads, 64);
+        shrink_clear(&mut self.extra_layout_reads, 64);
+        shrink_clear(&mut self.parked_prev, 32);
+        shrink_clear(&mut self.spine_nodes, 128);
+        shrink_clear(&mut self.spine_siblings, super::MAX_CHECKED_SIBLINGS);
+    }
+    fn trim(&mut self) {
+        clear_shrink_set(&mut self.dirty_ids, 16);
+        shrink_clear(&mut self.extra_shader_reads, 16);
+        shrink_clear(&mut self.extra_layout_reads, 16);
+        shrink_clear(&mut self.parked_prev, 8);
+        shrink_clear(&mut self.spine_nodes, 32);
+        shrink_clear(&mut self.spine_siblings, 32);
+    }
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        set_cap_bytes(&self.dirty_ids)
+            .saturating_add(vec_cap_bytes(&self.extra_shader_reads))
+            .saturating_add(vec_cap_bytes(&self.extra_layout_reads))
+            .saturating_add(vec_cap_bytes(&self.parked_prev))
+            .saturating_add(vec_cap_bytes(&self.spine_nodes))
+            .saturating_add(vec_cap_bytes(&self.spine_siblings))
+    }
+}
+
+rune_core::tls::thread_local! {
+    static RETAINED_SPLICE_SCRATCH: RefCell<ScratchSlot<RetainedSpliceScratch>> =
+        const { RefCell::new(ScratchSlot::new()) };
+}
+
+fn rest_retained_splice_scratch() { rest_slot(&RETAINED_SPLICE_SCRATCH); }
+fn trim_retained_splice_scratch() { trim_slot(&RETAINED_SPLICE_SCRATCH); }
+
+#[inline]
+pub(super) fn take_retained_splice_scratch() -> ScratchGuard<RetainedSpliceScratch> {
+    take_slot(&RETAINED_SPLICE_SCRATCH, rest_retained_splice_scratch, trim_retained_splice_scratch)
+}
+
+impl Measurement<'_> {
+    #[inline]
+    pub(super) fn splice_fallback(
+        &mut self,
+        reason: crate::memo::retained::RetainedFallbackReason,
+    ) -> super::SpliceOutcome {
+        self.retained.note_fallback(reason);
+        self.recycle_all_scratch();
+        super::SpliceOutcome::Fallback
+    }
+}
 
 #[inline]
 fn has_return_to(n: &Node) -> bool {

@@ -6,6 +6,7 @@ use crate::el::ElFlags;
 #[cfg(not(any(feature = "virtual-list", any(test, feature = "test-helpers"))))]
 #[doc(hidden)] pub use crate::runtime::virtual_list::measure_stub as virtuals;
 #[doc(hidden)] pub use virtuals::{collect_virtual_focus, collect_virtual_inputs, resize_proportion::ResizeProportions};
+pub(super) mod scratch;
 
 /// Which measurement pass a commit is on. The first pass trusts the last commit's geometry; a
 /// retry measures again because a virtual window fell short; past eight retries the pass is
@@ -44,17 +45,6 @@ impl Pass {
     #[doc(hidden)] pub fn forced(self) -> bool {
         matches!(self, Self::Forced)
     }
-}
-
-rune_core::tls::thread_local! {
-    static EMPTY_LAYOUT_RECTS: layout_read::LayoutRects = layout_read::LayoutRects::default();
-}
-
-/// Returns a shared empty `LayoutRects` without allocating fresh `Rc` boxes on every
-/// `MeasureMode::Light` live-resize pass.
-#[inline]
-fn empty_layout_rects() -> layout_read::LayoutRects {
-    EMPTY_LAYOUT_RECTS.with(Clone::clone)
 }
 
 #[derive(Clone, Copy)]
@@ -150,10 +140,11 @@ impl RuntimeCore {
             MeasureMode::Light { app, content_sizing, content_limits } => (
                 app, true, false, false, content_sizing, content_limits,
                 self.cx_viewport_metrics(),
-                None, None, empty_layout_rects(), false, true,
+                None, None, scratch::empty_layout_rects(), false, true,
             ),
         };
         let selection_active = full && !matches!(self.edit.selectable.phase, selectable::phase::Phase::Empty);
+        let (next_origins, next_overrides, windowed, kept_lists) = if full { self.commit.memo_reuse.take_measure_scratch() } else { (Vec::new(), HashMap::default(), HashMap::default(), Vec::new()) };
         let mut m = measurement!(self, {
             app, viewport: self.viewport, window_size, viewport_metrics, content_sizing, content_limits,
             selection_active, eager_scroll_cull_disabled: self.commit.eager_scroll_cull.disabled(),
@@ -161,12 +152,12 @@ impl RuntimeCore {
             caret, caret_read: false, window_size_read: cx::WindowSizeRead::NONE,
             wm_state: self.host.wm_state, wm_state_read: false, window_focused_read: false,
             primary_pointer: self.host.primary_pointer, primary_pointer_read: false,
-            edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, shortcuts_inhibit_status_read: false, blur_allowed_read: false, system_screen_reader_read: false, clock_generation_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
+            edr_headroom_read: false, shader_status_reads: Vec::new(), shader_reads_epoch: std::cell::Cell::new(None), network_status_read: false, shortcuts_inhibit_status_read: false, blur_allowed_read: false, system_screen_reader_read: false, clock_generation_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
             layout_seen, layout_reads: Vec::new(), a11y_active,
             a11y_view: (full && committing).then_some(&mut self.commit.reuse.a11y_view), view_reads: (full && committing && self.commit.record_view_reads).then_some(&mut self.commit.view_reads),
             nodes: &mut self.tree.nodes, present_len: self.commit.memo.present_len, committing, spare_nodes: &mut self.tree.spare_nodes,
             layout: &mut self.commit.layout, spare_layout: &mut self.commit.spare_layout, node_index: &mut self.tree.node_index,
-            path_ids: &mut self.tree.path_ids, tables: &mut self.tree.tables, prev_origins: &mut self.tree.root_origins, next_origins: Vec::new(), prev_overrides: &self.tree.local_overrides, exiting_boxes: &self.tree.exiting_boxes, hidden_boxes: &self.tree.hidden_boxes, next_overrides: HashMap::default(), memo: &mut self.commit.memo,
+            path_ids: &mut self.tree.path_ids, tables: &mut self.tree.tables, prev_origins: &mut self.tree.root_origins, next_origins, prev_overrides: &self.tree.local_overrides, exiting_boxes: &self.tree.exiting_boxes, hidden_boxes: &self.tree.hidden_boxes, next_overrides, memo: &mut self.commit.memo,
             memo_reuse: &mut self.commit.memo_reuse,
             next_id: &mut self.tree.next_id, scrolls: &mut self.scroll.scrolls, scroll_requests: &self.scroll.requests,
             resize_proportions: &mut self.commit.resize_proportions, touch_scroll: self.pointer.touch_scroll_mut(),
@@ -176,7 +167,7 @@ impl RuntimeCore {
             stats: &mut self.stats, key_diagnostics: &mut self.commit.key_diagnostics,
             portal_warnings: (full && committing).then_some(&mut self.commit.portal_warnings),
             focused: self.kbd.focus.path(), state_unchanged, pass: Pass::First, hold_windows,
-            windowed: HashMap::default(), kept_lists: Vec::new(),
+            windowed, kept_lists,
             released_layouts: &mut self.commit.apply_scratch.released_layouts, departing_glides: &mut self.commit.apply_scratch.departing_glides,
             panic: &mut self.commit.panic, frozen_texts: full.then_some(&self.edit.selectable.frozen_texts),
             reflow_widths: full.then_some(&self.motion.reflow_widths), motion: full.then_some(&self.motion),
@@ -201,6 +192,8 @@ impl Measurement<'_> {
 
     /// Builds a fresh `CxCore` initialized from this measurement's window and system facts.
     #[doc(hidden)] pub fn fresh_cx(&self) -> cx::CxCore {
+        let (shader_status_reads, shader_epoch) = scratch::take_shader_status_reads();
+        if self.shader_reads_epoch.get().is_none() { self.shader_reads_epoch.set(shader_epoch); }
         cx::CxCore {
             env: self.env,
             window_key: self.window_key.clone(),
@@ -257,13 +250,13 @@ impl Measurement<'_> {
             safe_area: self.safe_area,
             keyboard_inset: self.keyboard_inset,
             keyboard_inset_target: self.keyboard_inset_target,
-            keyboard_inset_read: Rc::new(std::cell::Cell::new(false)),
+            keyboard_inset_read: scratch::acquire_keyboard_inset_read(),
             popup_fallback_open: self.popup_fallback_open.clone(),
             keymap: self.keymap.clone(),
             edr_headroom: self.edr_headroom.clone(),
             edr_headroom_read: std::cell::Cell::new(false),
             shader_statuses: self.shader_statuses.clone(),
-            shader_status_reads: Default::default(),
+            shader_status_reads: std::cell::RefCell::new(shader_status_reads),
             network_status: self.network_status.clone(), network_status_read: std::cell::Cell::new(false), shortcuts_inhibit_status: self.shortcuts_inhibit_status.clone(), shortcuts_inhibit_status_read: std::cell::Cell::new(false), blur_allowed: self.blur_allowed.clone(), blur_allowed_read: std::cell::Cell::new(false), system_screen_reader: self.system_screen_reader.clone(), system_screen_reader_read: std::cell::Cell::new(false),
             clock_generation: self.clock_generation.clone(), clock_generation_read: std::cell::Cell::new(false),
             wall_now_ns: self.wall_now_ns.clone(),
@@ -417,7 +410,7 @@ impl Measurement<'_> {
 
     fn recycle_pass(&mut self, mut taffy: LayoutEngine, mut nodes: Vec<Node>, pending: Vec<memo_reuse::PendingFlat>, mut reused: Vec<memo_reuse::ReusedSpan>) {
         flatten::plain_reuse::restore_moved_and_undo(self.nodes, &mut nodes, self.prev_overrides, &self.next_overrides, self.exiting_boxes, self.hidden_boxes, &reused, self.departing_glides, &mut self.memo_reuse.defer_patch_undo, &mut taffy);
-        nodes.clear(); self.next_origins.clear();
+        nodes.clear(); self.next_origins.clear(); self.next_overrides.clear();
         *self.spare_nodes = nodes;
         reused.clear(); self.parked_scroll_seed = None; self.memo_reuse.parked.rollback_spliced(self.committing.then_some(&mut taffy));
         self.memo_reuse.pending_scratch = pending;
@@ -507,6 +500,7 @@ impl Measurement<'_> {
         if self.committing {
             self.stats.layout_commit_kind = Some("rebuild");
         }
+        self.recycle_windowed_scratch();
         // Exiting virtual subtrees still use their origin and measured extent while
         // fading. Runtime prunes this metadata with the retained scene nodes.
         Measured {
@@ -524,7 +518,7 @@ impl Measurement<'_> {
             wm_state_read: Some(self.wm_state_read), window_focused_read: Some(self.window_focused_read),
             primary_pointer_read: Some(self.primary_pointer_read),
             edr_headroom_read: Some(self.edr_headroom_read),
-            shader_status_reads: Some(self.shader_status_reads),
+            shader_status_reads: Some(self.shader_status_reads), shader_reads_epoch: self.shader_reads_epoch.get(),
             network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read), blur_allowed_read: Some(self.blur_allowed_read), system_screen_reader_read: Some(self.system_screen_reader_read),
             clock_generation_read: Some(self.clock_generation_read), keyboard_inset_read: Some(self.keyboard_inset_read),
             view_wall_wake: Some(self.view_wall_wake),
@@ -555,7 +549,7 @@ impl Measurement<'_> {
                 // worker invalidations arriving mid-build survive for the next frame.
                 self.retained.clear_pending();
             }
-            let cx = fresh_cx(self);
+            self.recycle_shader_reads_scratch(); let cx = fresh_cx(self);
             let recover = self.panic.enabled();
             let emptied = (cfg!(feature = "hot") || recover).then(|| self.memo.emptied());
             let view_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::View);
@@ -774,7 +768,7 @@ impl Measurement<'_> {
     #[doc(hidden)] pub window_size_read: Option<cx::WindowSizeRead>,
     #[doc(hidden)] pub wm_state_read: Option<bool>, #[doc(hidden)] pub window_focused_read: Option<bool>,
     #[doc(hidden)] pub primary_pointer_read: Option<bool>, #[doc(hidden)] pub edr_headroom_read: Option<bool>,
-    #[doc(hidden)] pub shader_status_reads: Option<Vec<u64>>,
+    #[doc(hidden)] pub shader_status_reads: Option<Vec<u64>>, pub(super) shader_reads_epoch: Option<scratch::ScratchEpoch>,
     #[doc(hidden)] pub network_status_read: Option<bool>, #[doc(hidden)] pub shortcuts_inhibit_status_read: Option<bool>, #[doc(hidden)] pub blur_allowed_read: Option<bool>, #[doc(hidden)] pub system_screen_reader_read: Option<bool>,
     #[doc(hidden)] pub clock_generation_read: Option<bool>, #[doc(hidden)] pub keyboard_inset_read: Option<bool>, #[doc(hidden)] pub view_wall_wake: Option<Option<i128>>,
     #[doc(hidden)] pub app_drag_read: Option<AppDragCommitRead>,
