@@ -19,7 +19,7 @@ use crate::event::{Event, LinkType, ReferenceDefinitions, Tag, TagEnd};
 use crate::options::Options;
 use crate::util::{is_space_or_tab, normalize_label};
 
-use delim::{DelimStack, DelimTag, flanking_flags};
+use delim::{DelimList, DelimStack, DelimTagNode, flanking_flags};
 use emit::emit_tokens;
 pub(crate) use links::is_valid_raw_label;
 use links::{extract_footnote_label, parse_inline_link, parse_link_label};
@@ -59,32 +59,36 @@ impl<'a> InlineCtx<'a, '_> {
     }
 }
 
-enum Tok<'a> {
+enum Tok {
     Text(Range<usize>),
     /// Unmodified slice emitted verbatim without bare-URL or smart-punctuation rewriting
     /// (used for backslash-escaped ASCII punctuation and angle-bracket autolinks).
     RawText(Range<usize>),
-    TextOwned(Cow<'a, str>, Range<usize>),
-    Code(Cow<'a, str>, Range<usize>),
-    InlineMath(Cow<'a, str>, Range<usize>),
-    DisplayMath(Cow<'a, str>, Range<usize>),
-    InlineHtml(Cow<'a, str>, Range<usize>),
-    FootnoteRef(Cow<'a, str>, Range<usize>),
+    TextOwned(usize, Range<usize>),
+    Code(usize, Range<usize>),
+    InlineMath(usize, Range<usize>),
+    DisplayMath(usize, Range<usize>),
+    InlineHtml(usize, Range<usize>),
+    FootnoteRef(usize, Range<usize>),
     SoftBreak(Range<usize>),
     HardBreak(Range<usize>),
     Delim {
         rem_start: usize,
         rem_end: usize,
-        after_open: Vec<DelimTag>,
-        before_close: Vec<DelimTag>,
+        after_open: DelimList,
+        before_close: DelimList,
     },
     Bracket {
         buf_start: usize,
         buf_end: usize,
     },
-    Start(Tag<'a>, Range<usize>, Range<usize>),
+    Start(usize, Range<usize>, Range<usize>),
     End(TagEnd, Range<usize>, Range<usize>),
 }
+
+const _: () = assert!(core::mem::size_of::<DelimList>() == 8);
+const _: () = assert!(core::mem::size_of::<Tok>() <= 48);
+const _: () = assert!(!core::mem::needs_drop::<Tok>());
 
 #[derive(Clone, Copy)]
 struct BracketEntry {
@@ -98,9 +102,9 @@ struct BracketEntry {
 
 /// Reusable per-document scratch buffers and lazily reset caches for inline parsing.
 ///
-/// `Tok<'a>` borrows only from the document source `src: &'a str` (never from `segs`), so
-/// splitting `segs` and `parse` lets `SegMap` borrow `segs` while `parse_segmap` mutably
-/// reuses `parse` with zero `unsafe`.
+/// `start_tags` and `strings` borrow only from the document source `src: &'a str` (never from
+/// `segs`), so splitting `segs` and `parse` lets `SegMap` borrow `segs` while `parse_segmap`
+/// mutably reuses `parse` with zero `unsafe`.
 #[derive(Default)]
 pub(crate) struct InlineScratch<'a> {
     segs: SegScratch,
@@ -109,7 +113,10 @@ pub(crate) struct InlineScratch<'a> {
 
 #[derive(Default)]
 struct ParseScratch<'a> {
-    toks: Vec<Tok<'a>>,
+    toks: Vec<Tok>,
+    start_tags: Vec<Tag<'a>>,
+    strings: Vec<Cow<'a, str>>,
+    delim_tags: Vec<DelimTagNode>,
     delims: DelimStack,
     brackets: Vec<BracketEntry>,
     open_kept: Vec<bool>,
@@ -125,6 +132,9 @@ impl ParseScratch<'_> {
     #[inline]
     fn clear(&mut self) {
         self.toks.clear();
+        self.start_tags.clear();
+        self.strings.clear();
+        self.delim_tags.clear();
         self.delims.clear();
         self.brackets.clear();
         self.open_kept.clear();
@@ -364,14 +374,6 @@ fn parse_segmap<'a>(
     let enable_smart = ctx.options.contains(Options::ENABLE_SMART_PUNCTUATION);
 
     scratch.clear();
-    let toks = &mut scratch.toks;
-    let delims = &mut scratch.delims;
-    let brackets = &mut scratch.brackets;
-    let open_kept = &mut scratch.open_kept;
-    let backticks = &mut scratch.backticks;
-    let backticks_dirty = &mut scratch.backticks_dirty;
-    let cache = &mut scratch.cache;
-    let cache_dirty = &mut scratch.cache_dirty;
     let mut next_bracket_id = 1usize;
     let mut min_valid_link_id = 0usize;
 
@@ -381,17 +383,17 @@ fn parse_segmap<'a>(
         match bytes[i] {
             b'\\' => {
                 if i + 1 < end && bytes[i + 1] == b'\n' {
-                    flush_text(toks, text_start, i);
-                    toks.push(Tok::HardBreak(segs.span(i, i + 2)));
+                    flush_text(&mut scratch.toks, text_start, i);
+                    scratch.toks.push(Tok::HardBreak(segs.span(i, i + 2)));
                     i += 2;
                     while i < end && is_space_or_tab(bytes[i]) {
                         i += 1;
                     }
                     text_start = i;
                 } else if i + 1 < end && bytes[i + 1].is_ascii_punctuation() {
-                    flush_text(toks, text_start, i);
+                    flush_text(&mut scratch.toks, text_start, i);
                     // Emit just the escaped character verbatim with its own source range.
-                    toks.push(Tok::RawText(i + 1..i + 2));
+                    scratch.toks.push(Tok::RawText(i + 1..i + 2));
                     i += 2;
                     text_start = i;
                 } else {
@@ -399,12 +401,12 @@ fn parse_segmap<'a>(
                 }
             }
             b'\n' => {
-                flush_text(toks, text_start, i);
-                let trailing = trim_trailing_spaces(toks, bytes);
+                flush_text(&mut scratch.toks, text_start, i);
+                let trailing = trim_trailing_spaces(&mut scratch.toks, bytes);
                 if trailing >= 2 {
-                    toks.push(Tok::HardBreak(segs.span(i - trailing, i + 1)));
+                    scratch.toks.push(Tok::HardBreak(segs.span(i - trailing, i + 1)));
                 } else {
-                    toks.push(Tok::SoftBreak(segs.span(i, i + 1)));
+                    scratch.toks.push(Tok::SoftBreak(segs.span(i, i + 1)));
                 }
                 i += 1;
                 while i < end && is_space_or_tab(bytes[i]) {
@@ -413,20 +415,21 @@ fn parse_segmap<'a>(
                 text_start = i;
             }
             b'`' => {
-                flush_text(toks, text_start, i);
+                flush_text(&mut scratch.toks, text_start, i);
                 let open_start = i;
                 while i < end && bytes[i] == b'`' {
                     i += 1;
                 }
                 let run_len = i - open_start;
-                *backticks_dirty = true;
-                let bt = backticks.get_or_insert_with(BacktickIndex::default);
+                scratch.backticks_dirty = true;
+                let bt = scratch.backticks.get_or_insert_with(BacktickIndex::default);
                 if let Some((close_start, close_end)) = bt.find_close(&bytes[..end], i, run_len) {
                     let code = normalize_code_span(segs, i, close_start);
-                    toks.push(Tok::Code(code, segs.span(open_start, close_end)));
+                    let idx = push_arena(&mut scratch.strings, code);
+                    scratch.toks.push(Tok::Code(idx, segs.span(open_start, close_end)));
                     i = close_end;
                 } else {
-                    toks.push(Tok::Text(open_start..i));
+                    scratch.toks.push(Tok::Text(open_start..i));
                 }
                 text_start = i;
             }
@@ -447,30 +450,30 @@ fn parse_segmap<'a>(
                 if !can_open && !can_close {
                     continue;
                 }
-                flush_text(toks, text_start, run_start);
-                let tok_idx = toks.len();
-                toks.push(Tok::Delim {
+                flush_text(&mut scratch.toks, text_start, run_start);
+                let tok_idx = scratch.toks.len();
+                scratch.toks.push(Tok::Delim {
                     rem_start: run_start,
                     rem_end: i,
-                    after_open: Vec::new(),
-                    before_close: Vec::new(),
+                    after_open: DelimList::EMPTY,
+                    before_close: DelimList::EMPTY,
                 });
-                delims.push(tok_idx, ch, run_len, can_open, can_close);
+                scratch.delims.push(tok_idx, ch, run_len, can_open, can_close);
                 text_start = i;
             }
             b'!' if i + 1 < end && bytes[i + 1] == b'[' => {
-                flush_text(toks, text_start, i);
-                let tok_idx = toks.len();
-                toks.push(Tok::Bracket {
+                flush_text(&mut scratch.toks, text_start, i);
+                let tok_idx = scratch.toks.len();
+                scratch.toks.push(Tok::Bracket {
                     buf_start: i,
                     buf_end: i + 2,
                 });
                 let id = next_bracket_id;
                 next_bracket_id += 1;
-                brackets.push(BracketEntry {
+                scratch.brackets.push(BracketEntry {
                     id,
                     tok_idx,
-                    delim_bottom: delims.tail(),
+                    delim_bottom: scratch.delims.tail(),
                     buf_start: i,
                     buf_end: i + 2,
                     is_image: true,
@@ -479,18 +482,18 @@ fn parse_segmap<'a>(
                 text_start = i;
             }
             b'[' => {
-                flush_text(toks, text_start, i);
-                let tok_idx = toks.len();
-                toks.push(Tok::Bracket {
+                flush_text(&mut scratch.toks, text_start, i);
+                let tok_idx = scratch.toks.len();
+                scratch.toks.push(Tok::Bracket {
                     buf_start: i,
                     buf_end: i + 1,
                 });
                 let id = next_bracket_id;
                 next_bracket_id += 1;
-                brackets.push(BracketEntry {
+                scratch.brackets.push(BracketEntry {
                     id,
                     tok_idx,
-                    delim_bottom: delims.tail(),
+                    delim_bottom: scratch.delims.tail(),
                     buf_start: i,
                     buf_end: i + 1,
                     is_image: false,
@@ -499,27 +502,19 @@ fn parse_segmap<'a>(
                 text_start = i;
             }
             b']' => {
-                flush_text(toks, text_start, i);
-                *cache_dirty = true;
+                flush_text(&mut scratch.toks, text_start, i);
+                scratch.cache_dirty = true;
                 i = handle_close_bracket(
-                    segs,
-                    end,
-                    i,
-                    ctx,
-                    toks,
-                    delims,
-                    brackets,
-                    next_bracket_id,
-                    &mut min_valid_link_id,
-                    cache,
+                    segs, end, i, ctx, scratch, next_bracket_id, &mut min_valid_link_id,
                 );
                 text_start = i;
             }
             b'<' => {
-                *cache_dirty = true;
-                if let Some((link_type, in_s, in_e, total_e)) = scan_autolink(&buf[..end], i, cache)
+                scratch.cache_dirty = true;
+                if let Some((link_type, in_s, in_e, total_e)) =
+                    scan_autolink(&buf[..end], i, &mut scratch.cache)
                 {
-                    flush_text(toks, text_start, i);
+                    flush_text(&mut scratch.toks, text_start, i);
                     let dest = segs.to_cow(in_s, in_e);
                     let full = segs.span(i, total_e);
                     let tag = Tag::Link {
@@ -528,18 +523,17 @@ fn parse_segmap<'a>(
                         title: Cow::Borrowed(""),
                         id: Cow::Borrowed(""),
                     };
-                    toks.push(Tok::Start(tag, full.clone(), i..in_s));
-                    toks.push(Tok::RawText(in_s..in_e));
-                    toks.push(Tok::End(TagEnd::Link, full, in_e..total_e));
+                    let tag_idx = push_arena(&mut scratch.start_tags, tag);
+                    scratch.toks.push(Tok::Start(tag_idx, full.clone(), i..in_s));
+                    scratch.toks.push(Tok::RawText(in_s..in_e));
+                    scratch.toks.push(Tok::End(TagEnd::Link, full, in_e..total_e));
                     min_valid_link_id = next_bracket_id;
                     i = total_e;
                     text_start = i;
-                } else if let Some(total_e) = scan_inline_html(&buf[..end], i, cache) {
-                    flush_text(toks, text_start, i);
-                    toks.push(Tok::InlineHtml(
-                        segs.to_raw_cow(i, total_e),
-                        segs.span(i, total_e),
-                    ));
+                } else if let Some(total_e) = scan_inline_html(&buf[..end], i, &mut scratch.cache) {
+                    flush_text(&mut scratch.toks, text_start, i);
+                    let idx = push_arena(&mut scratch.strings, segs.to_raw_cow(i, total_e));
+                    scratch.toks.push(Tok::InlineHtml(idx, segs.span(i, total_e)));
                     i = total_e;
                     text_start = i;
                 } else {
@@ -548,8 +542,9 @@ fn parse_segmap<'a>(
             }
             b'&' => {
                 if let Some((decoded, len)) = decode_entity(&buf[i..end]) {
-                    flush_text(toks, text_start, i);
-                    toks.push(Tok::TextOwned(decoded.into_cow(), segs.span(i, i + len)));
+                    flush_text(&mut scratch.toks, text_start, i);
+                    let idx = push_arena(&mut scratch.strings, decoded.into_cow());
+                    scratch.toks.push(Tok::TextOwned(idx, segs.span(i, i + len)));
                     i += len;
                     text_start = i;
                 } else {
@@ -557,16 +552,18 @@ fn parse_segmap<'a>(
                 }
             }
             b'$' if enable_math => {
-                *cache_dirty = true;
-                if let Some((display, in_s, in_e, total_e)) = scan_math(buf, i, end, cache) {
-                    flush_text(toks, text_start, i);
-                    let content = segs.to_cow(in_s, in_e);
+                scratch.cache_dirty = true;
+                if let Some((display, in_s, in_e, total_e)) =
+                    scan_math(buf, i, end, &mut scratch.cache)
+                {
+                    flush_text(&mut scratch.toks, text_start, i);
+                    let idx = push_arena(&mut scratch.strings, segs.to_cow(in_s, in_e));
                     let range = segs.span(i, total_e);
-                    if display {
-                        toks.push(Tok::DisplayMath(content, range));
+                    scratch.toks.push(if display {
+                        Tok::DisplayMath(idx, range)
                     } else {
-                        toks.push(Tok::InlineMath(content, range));
-                    }
+                        Tok::InlineMath(idx, range)
+                    });
                     i = total_e;
                     text_start = i;
                 } else {
@@ -576,26 +573,26 @@ fn parse_segmap<'a>(
             _ => i += 1,
         }
     }
-    flush_text(toks, text_start, end);
-    delims.process(toks, None);
-    emit_tokens(
-        toks,
-        segs,
-        ctx.options.bare_autolinks(),
-        enable_smart,
-        open_kept,
-        out,
-    );
+    flush_text(&mut scratch.toks, text_start, end);
+    scratch.delims.process(&mut scratch.toks, &mut scratch.delim_tags, None);
+    emit_tokens(scratch, segs, ctx.options.bare_autolinks(), enable_smart, out);
 }
 
 #[inline]
-fn flush_text(toks: &mut Vec<Tok<'_>>, start: usize, end: usize) {
+fn push_arena<T>(arena: &mut Vec<T>, value: T) -> usize {
+    let idx = arena.len();
+    arena.push(value);
+    idx
+}
+
+#[inline]
+fn flush_text(toks: &mut Vec<Tok>, start: usize, end: usize) {
     if start < end {
         toks.push(Tok::Text(start..end));
     }
 }
 
-fn trim_trailing_spaces(toks: &mut Vec<Tok<'_>>, bytes: &[u8]) -> usize {
+fn trim_trailing_spaces(toks: &mut Vec<Tok>, bytes: &[u8]) -> usize {
     let Some(Tok::Text(range)) = toks.last_mut() else {
         return 0;
     };
@@ -651,19 +648,16 @@ fn handle_close_bracket<'a>(
     end: usize,
     close_pos: usize,
     ctx: &mut InlineCtx<'a, '_>,
-    toks: &mut Vec<Tok<'a>>,
-    delims: &mut DelimStack,
-    brackets: &mut Vec<BracketEntry>,
+    scratch: &mut ParseScratch<'a>,
     next_bracket_id: usize,
     min_valid_link_id: &mut usize,
-    cache: &mut FailCache,
 ) -> usize {
-    let Some(bracket) = brackets.pop() else {
-        toks.push(Tok::Text(close_pos..close_pos + 1));
+    let Some(bracket) = scratch.brackets.pop() else {
+        scratch.toks.push(Tok::Text(close_pos..close_pos + 1));
         return close_pos + 1;
     };
     if !bracket.is_image && bracket.id < *min_valid_link_id {
-        toks.push(Tok::Text(close_pos..close_pos + 1));
+        scratch.toks.push(Tok::Text(close_pos..close_pos + 1));
         return close_pos + 1;
     }
 
@@ -682,9 +676,10 @@ fn handle_close_bracket<'a>(
                 if ctx.footnotes.contains(&norm) {
                     let cow = segs.to_cow(bracket.buf_end + 1, close_pos);
                     let range = segs.span(bracket.buf_start, after);
-                    toks[bracket.tok_idx] = Tok::FootnoteRef(cow, range);
-                    toks.truncate(bracket.tok_idx + 1);
-                    delims.remove_above(bracket.delim_bottom);
+                    let idx = push_arena(&mut scratch.strings, cow);
+                    scratch.toks[bracket.tok_idx] = Tok::FootnoteRef(idx, range);
+                    scratch.toks.truncate(bracket.tok_idx + 1);
+                    scratch.delims.remove_above(bracket.delim_bottom);
                     return after;
                 }
             }
@@ -693,7 +688,7 @@ fn handle_close_bracket<'a>(
 
     let mut matched: Option<(LinkType, Cow<'a, str>, Cow<'a, str>, Cow<'a, str>, usize)> = None;
     if after < end && bytes[after] == b'(' {
-        if let Some(pl) = parse_inline_link(buf, after, end, cache) {
+        if let Some(pl) = parse_inline_link(buf, after, end, &mut scratch.cache) {
             let dest = segs.unescape_to_cow(pl.dest_start, pl.dest_end);
             let title = if pl.has_title {
                 segs.unescape_to_cow(pl.title_start, pl.title_end)
@@ -707,7 +702,7 @@ fn handle_close_bracket<'a>(
     if matched.is_none() {
         let mut try_shortcut = true;
         if after < end && bytes[after] == b'[' {
-            if let Some((ls, le, label_end)) = parse_link_label(buf, after, end, cache) {
+            if let Some((ls, le, label_end)) = parse_link_label(buf, after, end, &mut scratch.cache) {
                 try_shortcut = false;
                 if ls == le {
                     let raw = &buf[bracket.buf_end..close_pos];
@@ -759,12 +754,12 @@ fn handle_close_bracket<'a>(
     }
 
     let Some((link_type, dest_url, title, id, end_pos)) = matched else {
-        toks.push(Tok::Text(close_pos..after));
+        scratch.toks.push(Tok::Text(close_pos..after));
         return after;
     };
 
-    delims.process(toks, bracket.delim_bottom);
-    delims.remove_above(bracket.delim_bottom);
+    scratch.delims.process(&mut scratch.toks, &mut scratch.delim_tags, bracket.delim_bottom);
+    scratch.delims.remove_above(bracket.delim_bottom);
     let full = segs.span(bracket.buf_start, end_pos);
     let tag = if bracket.is_image {
         Tag::Image {
@@ -782,8 +777,10 @@ fn handle_close_bracket<'a>(
         }
     };
     let tag_end = tag.to_end();
-    toks[bracket.tok_idx] = Tok::Start(tag, full.clone(), bracket.buf_start..bracket.buf_end);
-    toks.push(Tok::End(tag_end, full, close_pos..end_pos));
+    let tag_idx = push_arena(&mut scratch.start_tags, tag);
+    scratch.toks[bracket.tok_idx] =
+        Tok::Start(tag_idx, full.clone(), bracket.buf_start..bracket.buf_end);
+    scratch.toks.push(Tok::End(tag_end, full, close_pos..end_pos));
     if !bracket.is_image {
         *min_valid_link_id = next_bracket_id;
     }

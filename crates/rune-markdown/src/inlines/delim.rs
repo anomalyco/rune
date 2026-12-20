@@ -9,6 +9,9 @@ use crate::util::{
 
 use super::Tok;
 
+/// Sentinel arena index marking an empty or terminated [`DelimList`].
+const NONE: u32 = u32::MAX;
+
 /// A matched emphasis, strong, or strikethrough boundary attached to a delimiter token.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct DelimTag {
@@ -17,6 +20,118 @@ pub(super) struct DelimTag {
     pub(super) full_end: usize,
     pub(super) delim_start: usize,
     pub(super) delim_end: usize,
+}
+
+/// Flat arena node storing a [`DelimTag`] and intrusive singly-linked `next` index.
+///
+/// Storing `next: u32` next to `end: TagEnd` fits the link inside the tail padding after the four
+/// `usize` offsets on 64-bit targets (`40` bytes, matching [`DelimTag`]).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DelimTagNode {
+    full_start: usize,
+    full_end: usize,
+    delim_start: usize,
+    delim_end: usize,
+    next: u32,
+    end: TagEnd,
+}
+
+/// Compact 8-byte `Copy` handle to an intrusive singly-linked list of [`DelimTag`]s backed by a
+/// flat `Vec<DelimTagNode>` arena.
+///
+/// `after_open` uses `O(1)` [`Self::push_front`] so forward iteration emits tags in reverse match
+/// order; `before_close` uses `O(1)` [`Self::push_back`] so forward iteration emits tags in match
+/// order, even when pushes to distinct delimiter tokens interleave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DelimList {
+    head: u32,
+    tail: u32,
+}
+
+impl DelimList {
+    pub(super) const EMPTY: Self = Self {
+        head: NONE,
+        tail: NONE,
+    };
+
+    #[inline]
+    pub(super) fn push_front(&mut self, arena: &mut Vec<DelimTagNode>, tag: DelimTag) {
+        let Some(idx) = next_tag_index(arena.len()) else {
+            return;
+        };
+        arena.push(DelimTagNode {
+            full_start: tag.full_start,
+            full_end: tag.full_end,
+            delim_start: tag.delim_start,
+            delim_end: tag.delim_end,
+            next: self.head,
+            end: tag.end,
+        });
+        if self.head == NONE {
+            self.tail = idx;
+        }
+        self.head = idx;
+    }
+
+    #[inline]
+    pub(super) fn push_back(&mut self, arena: &mut Vec<DelimTagNode>, tag: DelimTag) {
+        let Some(idx) = next_tag_index(arena.len()) else {
+            return;
+        };
+        arena.push(DelimTagNode {
+            full_start: tag.full_start,
+            full_end: tag.full_end,
+            delim_start: tag.delim_start,
+            delim_end: tag.delim_end,
+            next: NONE,
+            end: tag.end,
+        });
+        if self.tail == NONE {
+            self.head = idx;
+        } else {
+            arena[self.tail as usize].next = idx;
+        }
+        self.tail = idx;
+    }
+
+    #[inline]
+    pub(super) fn iter(self, arena: &[DelimTagNode]) -> DelimListIter<'_> {
+        DelimListIter {
+            arena,
+            cur: self.head,
+        }
+    }
+}
+
+pub(super) struct DelimListIter<'a> {
+    arena: &'a [DelimTagNode],
+    cur: u32,
+}
+
+impl Iterator for DelimListIter<'_> {
+    type Item = DelimTag;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cur == NONE {
+            return None;
+        }
+        let node = self.arena[self.cur as usize];
+        self.cur = node.next;
+        Some(DelimTag {
+            end: node.end,
+            full_start: node.full_start,
+            full_end: node.full_end,
+            delim_start: node.delim_start,
+            delim_end: node.delim_end,
+        })
+    }
+}
+
+#[inline]
+pub(super) fn next_tag_index(len: usize) -> Option<u32> {
+    let idx = u32::try_from(len).ok()?;
+    (idx < NONE).then_some(idx)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -155,7 +270,12 @@ impl DelimStack {
     ///
     /// Uses `openers_bottom` keyed by `(delimiter, orig_len % 3, can_open)` and monotonic
     /// arena indices so every delimiter is visited a constant number of times (`O(n)`).
-    pub(super) fn process(&mut self, toks: &mut [Tok<'_>], stack_bottom: Option<usize>) {
+    pub(super) fn process(
+        &mut self,
+        toks: &mut [Tok],
+        delim_tags: &mut Vec<DelimTagNode>,
+        stack_bottom: Option<usize>,
+    ) {
         let mut closer_opt = match stack_bottom {
             Some(b) => self.entries[b].next,
             None => self.head,
@@ -186,6 +306,11 @@ impl DelimStack {
                 scan = op.prev;
             }
             if let Some(op_idx) = found {
+                // Ensure room for both `u32`-indexed nodes (`0..NONE`) before mutating either
+                // token so matched opener/closer pairs stay balanced even on huge inputs.
+                if next_tag_index(delim_tags.len().saturating_add(1)).is_none() {
+                    break;
+                }
                 let op = self.entries[op_idx];
                 let use_delims = if closer.ch == b'~' {
                     closer.orig_len
@@ -221,13 +346,16 @@ impl DelimStack {
                 } = &mut toks[op.tok_idx]
                 {
                     *rem_end = full_start;
-                    after_open.push(DelimTag {
-                        end: end_tag,
-                        full_start,
-                        full_end,
-                        delim_start: full_start,
-                        delim_end: op_rem_end,
-                    });
+                    after_open.push_front(
+                        delim_tags,
+                        DelimTag {
+                            end: end_tag,
+                            full_start,
+                            full_end,
+                            delim_start: full_start,
+                            delim_end: op_rem_end,
+                        },
+                    );
                 }
                 if let Tok::Delim {
                     rem_start,
@@ -236,13 +364,16 @@ impl DelimStack {
                 } = &mut toks[closer.tok_idx]
                 {
                     *rem_start = full_end;
-                    before_close.push(DelimTag {
-                        end: end_tag,
-                        full_start,
-                        full_end,
-                        delim_start: cl_rem_start,
-                        delim_end: full_end,
-                    });
+                    before_close.push_back(
+                        delim_tags,
+                        DelimTag {
+                            end: end_tag,
+                            full_start,
+                            full_end,
+                            delim_start: cl_rem_start,
+                            delim_end: full_end,
+                        },
+                    );
                 }
 
                 // Unlink every delimiter strictly between opener and closer in O(1).

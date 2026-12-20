@@ -3,13 +3,14 @@
 use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::mem;
 use core::ops::Range;
 
 use crate::MAX_NESTING_DEPTH;
 use crate::event::{Event, LinkType, Tag, TagEnd};
 use crate::util::replace_nul;
 
-use super::Tok;
+use super::{ParseScratch, Tok};
 use super::scan::{BareUrlCache, scan_bare_url};
 use super::segmap::SegMap;
 
@@ -78,13 +79,17 @@ impl<'a> Emitter<'a, '_> {
 /// literal buffer slices are coalesced before scanning so unmatched delimiter tokens inside
 /// a URL (such as `_` in `Rust_(lang)`) do not split the URL across separate scans.
 pub(super) fn emit_tokens<'a>(
-    toks: &mut Vec<Tok<'a>>,
+    scratch: &mut ParseScratch<'a>,
     segs: &SegMap<'a, '_>,
     bare_autolinks: bool,
     smart_punctuation: bool,
-    open_kept: &mut Vec<bool>,
     out: &mut Vec<(Event<'a>, Range<usize>)>,
 ) {
+    let toks = &mut scratch.toks;
+    let start_tags = &mut scratch.start_tags;
+    let strings = &mut scratch.strings;
+    let delim_tags = scratch.delim_tags.as_slice();
+    let open_kept = &mut scratch.open_kept;
     open_kept.clear();
     let mut em = Emitter {
         segs,
@@ -104,18 +109,21 @@ pub(super) fn emit_tokens<'a>(
                 em.flush();
                 em.segs.emit_text(r.start, r.end, em.out);
             }
-            Tok::TextOwned(s, r) => em.emit_raw(Event::Text(s), r),
-            Tok::Code(s, r) => em.emit_raw(Event::Code(s), r),
-            Tok::InlineMath(s, r) => em.emit_raw(Event::InlineMath(s), r),
-            Tok::DisplayMath(s, r) => em.emit_raw(Event::DisplayMath(s), r),
-            Tok::InlineHtml(s, r) => em.emit_raw(Event::InlineHtml(s), r),
-            Tok::FootnoteRef(s, r) => em.emit_raw(Event::FootnoteReference(s), r),
+            Tok::TextOwned(s, r) => em.emit_raw(Event::Text(take_cow(strings, s)), r),
+            Tok::Code(s, r) => em.emit_raw(Event::Code(take_cow(strings, s)), r),
+            Tok::InlineMath(s, r) => em.emit_raw(Event::InlineMath(take_cow(strings, s)), r),
+            Tok::DisplayMath(s, r) => em.emit_raw(Event::DisplayMath(take_cow(strings, s)), r),
+            Tok::InlineHtml(s, r) => em.emit_raw(Event::InlineHtml(take_cow(strings, s)), r),
+            Tok::FootnoteRef(s, r) => {
+                em.emit_raw(Event::FootnoteReference(take_cow(strings, s)), r);
+            }
             Tok::SoftBreak(r) => em.emit_raw(Event::SoftBreak, r),
             Tok::HardBreak(r) => em.emit_raw(Event::HardBreak, r),
             Tok::Bracket { buf_start, buf_end } => em.push_lit(buf_start, buf_end),
-            Tok::Start(tag, range, raw) => {
+            Tok::Start(tag_idx, range, raw) => {
                 if em.depth < MAX_NESTING_DEPTH {
                     em.flush();
+                    let tag = mem::replace(&mut start_tags[tag_idx], Tag::Emphasis);
                     if matches!(tag, Tag::Link { .. }) {
                         em.link_depth += 1;
                     }
@@ -145,7 +153,7 @@ pub(super) fn emit_tokens<'a>(
                 after_open,
                 before_close,
             } => {
-                for dt in before_close {
+                for dt in before_close.iter(delim_tags) {
                     if em.open_kept.pop().unwrap_or(false) {
                         em.flush();
                         em.depth = em.depth.saturating_sub(1);
@@ -156,7 +164,7 @@ pub(super) fn emit_tokens<'a>(
                     }
                 }
                 em.push_lit(rem_start, rem_end);
-                for dt in after_open.into_iter().rev() {
+                for dt in after_open.iter(delim_tags) {
                     if em.depth < MAX_NESTING_DEPTH {
                         em.flush();
                         let tag = match dt.end {
@@ -177,6 +185,13 @@ pub(super) fn emit_tokens<'a>(
         }
     }
     em.flush();
+    start_tags.clear();
+    strings.clear();
+}
+
+#[inline]
+fn take_cow<'a>(strings: &mut [Cow<'a, str>], idx: usize) -> Cow<'a, str> {
+    mem::replace(&mut strings[idx], Cow::Borrowed(""))
 }
 
 fn emit_plain<'a>(
