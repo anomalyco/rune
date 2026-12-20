@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::hash::Hash;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune::{El, GrowthSpec, ScrollSpec, StateRef, TextHighlight, col, memo, row};
 
@@ -14,6 +15,44 @@ use crate::{Kit, ScrollBar};
 type LogGetter<S> = Rc<dyn Fn(&S) -> &AnsiLog>;
 type LineHighlightsFn<S> = Rc<dyn Fn(&S, usize) -> Vec<TextHighlight>>;
 type AtBottomFn<S> = Rc<dyn Fn(&mut S, bool)>;
+
+fn next_stream_id() -> u64 {
+    static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+    loop {
+        let id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+/// Unique identity for one [`AnsiLog`] instance and clear epoch.
+///
+/// Intentionally non-`Copy` so `Clone` (and default `clone_from`) always mints a fresh ID and
+/// diverging clones never share [`LogView`] virtual-row state or [`rune::memo`] entries.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct StreamId(u64);
+
+impl StreamId {
+    #[inline]
+    pub(super) const fn get(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Default for StreamId {
+    #[inline]
+    fn default() -> Self {
+        Self(next_stream_id())
+    }
+}
+
+impl Clone for StreamId {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
 
 /// Virtualized, selectable streaming ANSI log view backed by [`El::virtual_rows`].
 ///
@@ -102,6 +141,7 @@ impl<S: 'static> LogView<S> {
     pub fn build(mut self, s: &S, k: &Kit) -> El {
         let log = (self.get)(s);
         let count = log.line_count();
+        let stream_id = log.stream_id();
         let structure_version = log.structure_version();
         let r = self.opts.resolve(log, k);
         let look = Rc::new(self.opts.into_row_look(k, &r, self.active_match_at));
@@ -129,28 +169,30 @@ impl<S: 'static> LogView<S> {
                     let Some(st) = st.cast::<S>() else {
                         return row().w_full().min_h(row_look.line_px);
                     };
-                    let Some(line) = row_get(st).line(i) else {
+                    let log = row_get(st);
+                    let Some(line) = log.line(i) else {
                         return row().w_full().min_h(row_look.line_px);
                     };
+                    let stream_id = log.stream_id();
                     let active_col =
                         row_look.active_match_at.and_then(|(row_idx, col_byte)| (row_idx == i).then_some(col_byte));
                     let display_idx = row_look.first_line.map(|_| i);
                     if let Some(hl_fn) = &line_hl {
                         if let Some(ver) = hl_ver {
                             let row_key = format_row_key(line.seq());
-                            let memo_ver = (line.revision(), row_look.hash, active_col, display_idx, ver);
+                            let memo_ver = (stream_id, line.revision(), row_look.hash, active_col, display_idx, i, ver);
                             memo(row_key, memo_ver, || row_look.build_row(line, i, hl_fn(st, i)))
                         } else {
                             row_look.build_row(line, i, hl_fn(st, i))
                         }
                     } else {
                         let row_key = format_row_key(line.seq());
-                        let memo_ver = (line.revision(), row_look.hash, active_col, display_idx);
+                        let memo_ver = (stream_id, line.revision(), row_look.hash, active_col, display_idx);
                         memo(row_key, memo_ver, || row_look.build_row(line, i, Vec::new()))
                     }
                 },
             )
-            .virtual_rows_version(structure_version)
+            .virtual_rows_version((stream_id, structure_version))
             .virtual_rows_append_only();
 
         let mut vp = col().key("scroll").w_full();

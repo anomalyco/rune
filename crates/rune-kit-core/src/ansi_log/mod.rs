@@ -39,6 +39,8 @@ mod parser;
 mod row;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod virtual_view_tests;
 mod view;
 mod virtual_view;
 
@@ -242,6 +244,7 @@ pub(super) struct LogBuffer {
     evicted: u64,
     line_open: bool,
     trailing_newline: bool,
+    stream_id: virtual_view::StreamId,
     structure_version: u64,
     content_revision: u64,
 }
@@ -330,6 +333,7 @@ impl LogBuffer {
             self.evicted = 0;
             self.line_open = false;
             self.trailing_newline = false;
+            self.stream_id = virtual_view::StreamId::default();
             self.bump_structure();
             self.bump_content();
         }
@@ -497,6 +501,11 @@ impl AnsiLog {
     #[inline]
     pub const fn structure_version(&self) -> u64 {
         self.buf.structure_version
+    }
+
+    #[inline]
+    pub(super) const fn stream_id(&self) -> u64 {
+        self.buf.stream_id.get()
     }
 
     /// Monotonic revision bumped on every visible content change.
