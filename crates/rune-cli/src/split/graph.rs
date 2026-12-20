@@ -9,6 +9,7 @@ use crate::CliError;
 use crate::args::error_fmt;
 use crate::split::abi::{SHARED_CHUNK_NAME, SplitPoint};
 use crate::split::dense::{DenseBitSet, DenseMap, check_dense_index, checked_dense_value};
+use crate::split::names::DenseNames;
 use crate::split::plan::{
     ChunkBuildCtx, ModulePlan, PlannedExport, PlannedExportTarget, build_chunk_plan,
     build_main_plan, plan_cross_module_exports,
@@ -165,7 +166,7 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
         }
         types
     };
-    let empty_shared = BTreeMap::new();
+    let empty_shared = DenseNames::new();
     let shared_ctx = ChunkBuildCtx {
         module,
         wbg: &wbg,
@@ -353,30 +354,41 @@ fn classify_wbindgen_descriptors(
         }
     }
 
-    let mut rev_callers: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let num_defs = module.bodies.len();
+    let mut rev_offsets = vec![0u32; num_defs + 1];
     for (def_idx, body) in module.bodies.iter().enumerate() {
         let caller = module.num_imported_funcs + def_idx as u32;
-        if is_excluded(caller) {
-            continue;
-        }
+        if is_excluded(caller) { continue; }
         let mut calls_describe = false;
         for_each_direct_call(module, body, |callee| {
             if describe_imports.contains(callee) {
                 calls_describe = true;
-            } else if callee >= module.num_imported_funcs {
-                rev_callers.entry(callee).or_default().push(caller);
+            } else if let Some(off) = module.defined_func_offset(callee) {
+                rev_offsets[off + 1] += 1;
             }
         });
-        if calls_describe && desc.pure_describe_funcs.insert(caller) {
-            queue.push_back(caller);
-        }
+        if calls_describe && desc.pure_describe_funcs.insert(caller) { queue.push_back(caller); }
     }
-
-    while let Some(callee) = queue.pop_front() {
-        if let Some(callers) = rev_callers.get(&callee) {
-            for &caller in callers {
-                if desc.pure_describe_funcs.insert(caller) {
-                    queue.push_back(caller);
+    for i in 0..num_defs { rev_offsets[i + 1] += rev_offsets[i]; }
+    if !queue.is_empty() && rev_offsets[num_defs] > 0 {
+        let mut rev_callers = vec![0u32; rev_offsets[num_defs] as usize];
+        let mut cursor = rev_offsets[..num_defs].to_vec();
+        for (def_idx, body) in module.bodies.iter().enumerate() {
+            let caller = module.num_imported_funcs + def_idx as u32;
+            if is_excluded(caller) { continue; }
+            for_each_direct_call(module, body, |callee| {
+                if !describe_imports.contains(callee)
+                    && let Some(off) = module.defined_func_offset(callee)
+                {
+                    rev_callers[cursor[off] as usize] = caller;
+                    cursor[off] += 1;
+                }
+            });
+        }
+        while let Some(callee) = queue.pop_front() {
+            if let Some(off) = module.defined_func_offset(callee) {
+                for &caller in &rev_callers[rev_offsets[off] as usize..rev_offsets[off + 1] as usize] {
+                    if desc.pure_describe_funcs.insert(caller) { queue.push_back(caller); }
                 }
             }
         }
@@ -759,8 +771,8 @@ fn enqueue_reloc(
 
 fn sort_funcs_canonical(module: &ParsedModule, funcs: &mut [u32]) {
     rune_core::sort::small_sort_unstable_by(funcs, |a, b| {
-        let na = module.func_names.get(a).map(String::as_str).unwrap_or("");
-        let nb = module.func_names.get(b).map(String::as_str).unwrap_or("");
+        let na = module.func_names.get(*a).unwrap_or("");
+        let nb = module.func_names.get(*b).unwrap_or("");
         (na, *a) < (nb, *b)
     });
 }
