@@ -3,6 +3,7 @@ use super::*;
 #[doc(hidden)] pub mod custom_elision;
 #[doc(hidden)] pub mod elision;
 #[doc(hidden)] pub mod leaf_measure;
+#[doc(hidden)] pub mod scratch;
 
 #[doc(hidden)] pub use custom_elision::{
     clamped_custom, clamped_custom_with_limit, custom_first_line_width,
@@ -19,9 +20,11 @@ use super::*;
 use elision::{cut_bounds, has_pill_overlap};
 #[doc(hidden)] pub use leaf_measure::{
     compute_layout_mut, compute_layout_with_trailing, compute_layout_with_trailing_for_solve,
-    compute_layout_with_trailing_live, compute_layout_with_trailing_mut,
-    compute_subtree_layout_with_trailing, layout_secure_placeholder,
+    compute_layout_with_trailing_live, compute_layout_with_trailing_live_scratch,
+    compute_layout_with_trailing_mut, compute_subtree_layout_with_trailing,
+    layout_secure_placeholder,
 };
+#[doc(hidden)] pub use scratch::MeasureScratch;
 #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use leaf_measure::{
     compute_layout_with_trailing_masked, layout_masked_secure_snapshot,

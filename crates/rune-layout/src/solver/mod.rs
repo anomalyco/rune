@@ -20,8 +20,8 @@ use crate::length::ExpandedDimension;
 use crate::store::{LayoutStore, SlotId};
 use crate::style::LayoutStyle;
 use crate::types::{
-    Baselines, Display, FlexDirection, LayoutInput, LayoutOutput, RequestedAxis, RunMode,
-    SizingMode,
+    Baselines, BoxSizing, Display, FlexDirection, LayoutInput, LayoutOutput, RequestedAxis,
+    RunMode, SizingMode,
 };
 
 use aspect::ContainerCtx;
@@ -269,16 +269,98 @@ fn fit_content_row_limit(style: &LayoutStyle, inputs: &LayoutInput) -> Option<f3
     Some(avail_w)
 }
 
+/// Canonicalizes `input` for cache lookup/storage when `style` has `size.width = Percent(pct)` and
+/// `max_size.width = Length(max_w)` with no other parent-width-dependent fields, and `parent_w`
+/// already reaches `max_w`.
+///
+/// Replaces `parent_size.width` with the smallest finite `canon_pw >= 0.0` satisfying
+/// `pct * canon_pw >= max_w` (rather than masking to `None`), so clamped queries never collide
+/// with `parent_size.width = None` (`NONE_BITS`) or with unclamped `parent_w < canon_pw`.
+#[inline]
+fn canonical_clamped_width_input(style: &LayoutStyle, input: &LayoutInput) -> Option<LayoutInput> {
+    let (pct, max_w) = style.clamped_percent_width_cap()?;
+    if let Some(min_w) = style.min_size().width.resolve_to_option(None)
+        && (!min_w.is_finite() || min_w > max_w)
+    {
+        return None;
+    }
+    let pw = input.parent_size.width?;
+    if !pw.is_finite() || pw < 0.0 {
+        return None;
+    }
+    let resolved = pct * pw;
+    if !resolved.is_finite() || resolved < max_w {
+        return None;
+    }
+    let outer_cap = if style.box_sizing() == BoxSizing::ContentBox {
+        let pad = style.padding();
+        let border = style.border();
+        let (pl, pr) = (pad.left.value(), pad.right.value());
+        let (bl, br) = (border.left.value(), border.right.value());
+        if pl < 0.0 || pr < 0.0 || bl < 0.0 || br < 0.0 {
+            return None;
+        }
+        let pb_w = pl + pr + bl + br;
+        let cap = max_w + pb_w;
+        if !pb_w.is_finite() || !cap.is_finite() || !(resolved + pb_w).is_finite() {
+            return None;
+        }
+        cap
+    } else {
+        max_w
+    };
+    let mut canon_pw = if pct == 1.0 {
+        max_w
+    } else {
+        let mut c = max_w / pct;
+        if pct * c < max_w {
+            c = c.next_up();
+        }
+        if !c.is_finite() || c < 0.0 {
+            return None;
+        }
+        let c_res = pct * c;
+        if !c_res.is_finite() || c_res < max_w {
+            return None;
+        }
+        c
+    };
+    if canon_pw == 0.0 {
+        canon_pw = 0.0;
+    }
+    let mut clamped = *input;
+    clamped.parent_size.width = Some(canon_pw);
+    if clamped.sizing_mode == SizingMode::InherentSize
+        && clamped.known_dimensions.width.is_none()
+        && let AvailableSpace::Definite(aw) = clamped.available_space.width
+        && aw.is_finite()
+        && aw >= outer_cap
+    {
+        clamped.available_space.width = AvailableSpace::Definite(outer_cap);
+    }
+    Some(clamped)
+}
+
 impl LayoutSolver<'_, '_> {
     #[inline]
-    pub(crate) fn cache_get(&mut self, slot: SlotId, input: &LayoutInput) -> Option<LayoutOutput> {
-        let idx = slot.0 as usize;
+    fn cache_key_args(&self, idx: usize, input: &LayoutInput) -> (bool, bool, Option<LayoutInput>) {
         let allow_mask = self.store.meta[idx].child_len() != 0 || self.leaf_parent_independent;
         let style = &self.store.styles[idx];
         let iw = allow_mask && style.ignores_parent_width();
         let ih = allow_mask && style.ignores_parent_height();
+        let clamped = (allow_mask && !iw)
+            .then(|| canonical_clamped_width_input(style, input))
+            .flatten();
+        (iw, ih, clamped)
+    }
+
+    #[inline]
+    pub(crate) fn cache_get(&mut self, slot: SlotId, input: &LayoutInput) -> Option<LayoutOutput> {
+        let idx = slot.0 as usize;
+        let (iw, ih, clamped) = self.cache_key_args(idx, input);
+        let key_input = clamped.as_ref().unwrap_or(input);
         let ov = self.store.cache_overflow[idx];
-        self.store.caches[idx].get_masked(ov, &self.store.cache_overflows, input, iw, ih)
+        self.store.caches[idx].get_masked(ov, &self.store.cache_overflows, key_input, iw, ih)
     }
 
     #[inline]
@@ -287,14 +369,12 @@ impl LayoutSolver<'_, '_> {
             return;
         }
         let idx = slot.0 as usize;
-        let allow_mask = self.store.meta[idx].child_len() != 0 || self.leaf_parent_independent;
-        let style = &self.store.styles[idx];
-        let iw = allow_mask && style.ignores_parent_width();
-        let ih = allow_mask && style.ignores_parent_height();
+        let (iw, ih, clamped) = self.cache_key_args(idx, input);
+        let key_input = clamped.as_ref().unwrap_or(input);
         self.store.caches[idx].store_masked(
             &mut self.store.cache_overflow[idx],
             &mut self.store.cache_overflows,
-            input,
+            key_input,
             out.clone(),
             iw,
             ih,

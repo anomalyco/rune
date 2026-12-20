@@ -324,10 +324,12 @@ impl RuntimeCore {
                 &self.tree.tables,
                 &self.tree.local_overrides,
                 subroot..sub_end,
+                use_indices.then_some(scratch.text_nodes.as_slice()),
                 &mut self.text,
                 scale,
                 &trailing_sizes,
                 &mut scratch.released_text,
+                &mut scratch.measure,
                 reuse_text,
             );
         }

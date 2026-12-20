@@ -669,3 +669,113 @@ fn live_height_virtual_rows_stays_zero_commit_inside_overscan_and_remounts_when_
     let mounted_row_30 = rt.elements().iter().any(|e| e.key.as_deref() == Some("vr_30"));
     assert!(mounted_row_30, "growing virtual viewport past overscan must mount newly visible rows");
 }
+
+#[test]
+fn live_width_guards_growth_active_and_reuses_measure_scratch() {
+    struct S {
+        side_w: Live<f32>,
+        wrap_w: Live<f32>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        row().w_full().h_full()
+            .child(el().key("side").w(100.0).h_full().live_width(&s.side_w).fill(PANEL))
+            .child(
+                col().key("fixed_growth").w(180.0).h_full().gap(4.0).growth(GrowthSpec::default())
+                    .child(el().key("f0").w_full().h(24.0).fill(PANEL))
+                    .child(el().key("f1").w_full().h(24.0).fill(PANEL)),
+            )
+            .child(
+                col().key("centered_growth").grow(1.0).min_w(0.0).h_full().center().growth(GrowthSpec::default())
+                    .child(col().key("capped_row").w_full().max_w(160.0).h(28.0).fill(ACCENT)),
+            )
+            .child(
+                col().key("wrap_growth").w(320.0).h_full().live_width(&s.wrap_w).gap(4.0).growth(GrowthSpec::default())
+                    .child(
+                        col().key("wrap_row").w_full().child(
+                            text("Long wrapped paragraph with enough words to force multiple line breaks when the container narrows sharply.")
+                                .key("wrap_txt")
+                                .wrap()
+                                .w_full()
+                                .font(TextStyle::new(14.0, 400.0))
+                                .color(WHITE),
+                        ),
+                    ),
+            )
+    }
+
+    let make = |force_full: bool| {
+        let mut rt = Runtime::new(
+            S { side_w: Live::new(100.0), wrap_w: Live::new(320.0) },
+            view,
+            (900.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        rt.check_live_only(false);
+        rt.set_system_reduced_motion(false);
+        rt.core_mut().frame.live_size_scratch.force_full_scan = force_full;
+        rt.frame(0.0);
+        for _ in 0..360 {
+            if !rt.frame(1.0 / 60.0) && !rt.motion.growth_active() {
+                break;
+            }
+        }
+        assert!(!rt.motion.growth_active(), "settled stacks must clear growth_active");
+        rt
+    };
+
+    let (mut rt, mut rt_full) = (make(false), make(true));
+    assert_eq!(rt.motion.stacks.len(), 3);
+    let commits0 = rt.stats.commits;
+    let h_wide = rect_of(&rt, "wrap_row")[3];
+
+    // Resizing an unrelated sibling (and shrinking a centered growth stack whose `max_w` row stays
+    // unchanged) must keep `growth_active == false` and leave `MeasureScratch` cleared and warm.
+    rt.state.side_w.set(140.0);
+    rt_full.state.side_w.set(140.0);
+    rt.frame(0.0);
+    rt_full.frame(0.0);
+    assert_eq!(rt.stats.commits, commits0);
+    assert_eq!(rect_of(&rt, "side")[2], 140.0);
+    assert_eq!(rect_of(&rt, "centered_growth")[2], 260.0);
+    assert_eq!(rect_of(&rt, "capped_row")[2], 160.0);
+    assert!(!rt.motion.growth_active(), "unchanged growth stacks must not flip growth_active");
+    let cap0 = {
+        let m = &rt.core().frame.live_size_scratch.measure;
+        assert!(m.prev_widths.is_empty() && m.min_content.is_empty() && m.min_content_width.is_empty() && m.dropped_in_measure.is_empty());
+        assert!(m.prev_widths.capacity() > 0, "prev_widths scratch should stay warm");
+        m.prev_widths.capacity()
+    };
+    let ptr0 = rt.core().frame.live_size_scratch.measure.prev_widths.as_ptr();
+
+    rt.state.side_w.set(180.0);
+    rt_full.state.side_w.set(180.0);
+    rt.frame(0.0);
+    rt_full.frame(0.0);
+    assert!(!rt.motion.growth_active(), "repeated unchanged live_width must keep growth_active false");
+    assert!(rt.core().frame.live_size_scratch.index_hits >= 1);
+    assert_eq!(rt.core().frame.live_size_scratch.measure.prev_widths.capacity(), cap0);
+    assert_eq!(rt.core().frame.live_size_scratch.measure.prev_widths.as_ptr(), ptr0);
+
+    // Narrowing `wrap_growth` so its row wraps taller must re-arm `growth_active` and match full scan.
+    rt.state.wrap_w.set(100.0);
+    rt_full.state.wrap_w.set(100.0);
+    rt.frame(0.0);
+    rt_full.frame(0.0);
+    assert!(rect_of(&rt, "wrap_row")[3] > h_wide + 10.0, "narrowing must wrap row taller");
+    assert!(rt.motion.growth_active(), "row height wrap during live_width must re-arm growth_active");
+    assert_rect_eq(rect_of(&rt, "wrap_row"), rect_of(&rt_full, "wrap_row"), "narrow parity");
+
+    // Repeated wide/narrow ticks must match full scan with zero stale scratch entries.
+    for w in [320.0, 120.0, 260.0] {
+        rt.state.wrap_w.set(w);
+        rt_full.state.wrap_w.set(w);
+        rt.frame(1.0 / 60.0);
+        rt_full.frame(1.0 / 60.0);
+        assert_eq!(rt.stats.commits, commits0);
+        assert_rect_eq(rect_of(&rt, "wrap_row"), rect_of(&rt_full, "wrap_row"), "repeated tick parity");
+    }
+    rt.core_mut().frame.live_size_scratch.rest();
+    assert!(rt.core().frame.live_size_scratch.measure.prev_widths.is_empty());
+    assert!(rt.core().frame.live_size_scratch.measure.prev_widths.capacity() <= 64);
+}

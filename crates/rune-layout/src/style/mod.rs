@@ -480,6 +480,43 @@ impl LayoutStyle {
         self.bm().is_none_or(BoxModelStyle::ignores_parent_width)
     }
 
+    /// Returns `(pct, max_w)` when `size.width` is a positive finite `Percent(pct)` (always stored
+    /// inline in `size_vals[0]`), `max_size.width` is a finite non-negative `Length(max_w)`
+    /// (inline `f16` or spilled in `OV_MAX_W`), and no other field on `self` resolves against
+    /// `parent_size.width` (matching [`Self::ignores_parent_width`]).
+    #[inline]
+    pub(crate) fn clamped_percent_width_cap(&self) -> Option<(f32, f32)> {
+        let t = self.len_tags;
+        if (t & 0b11) != 1
+            || ((t >> 4) & 0b11) == 1
+            || ((t >> 8) & 0b11) == 1
+            || (t & 0xF000) != 0
+        {
+            return None;
+        }
+        let max_w = if ((t >> 8) & 0b11) == 0 {
+            if !self.bm().is_none_or(BoxModelStyle::ignores_parent_width) {
+                return None;
+            }
+            unpack_f16(self.f16_vals[F16_MAX_W])
+        } else {
+            let bm = self.bm()?;
+            if !bm.ignores_parent_width() {
+                return None;
+            }
+            let ov = bm.overflow.as_deref()?;
+            if (ov.present & OV_MAX_W) == 0 || ov.max_tags[0] != CompactLength::LENGTH_TAG {
+                return None;
+            }
+            f32::from_bits(ov.max_vals[0])
+        };
+        let pct = f32::from_bits(self.size_vals[IDX_SIZE_W]);
+        if !pct.is_finite() || pct <= 0.0 || !max_w.is_finite() || max_w < 0.0 {
+            return None;
+        }
+        Some((pct, if max_w == 0.0 { 0.0 } else { max_w }))
+    }
+
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn ignores_parent_height(&self) -> bool {
         let t = self.len_tags;
