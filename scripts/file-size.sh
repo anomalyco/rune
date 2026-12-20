@@ -23,12 +23,99 @@ done
 
 measure() {
   git ls-files -z 'crates/*.rs' 'examples/*.rs' | xargs -0 awk '
-    function reset() { prod = 0; test = 0; st = 0; depth = 0; maxtest = 0; cur = 0 }
-    function braces(s,   t, o, c) {
-      gsub(/\\./, "", s); gsub(/"[^"]*"/, "", s); gsub(/\047.\047/, "", s)
+    function reset() {
+      prod = 0; test = 0; st = 0; depth = 0
+      attr = 0; pdepth = 0; bdepth = 0
+      head_seen = 0; item_kw = 0; semi_only = 0; body_opened = 0
+      maxtest = 0; cur = 0
+    }
+    function clean(s) {
+      sub(/\r$/, "", s)
+      gsub(/\\./, "", s); gsub(/\047.\047/, "", s); gsub(/"[^"]*"/, "", s)
       sub(/\/\/.*/, "", s)
-      t = s; o = gsub(/\{/, "", t); t = s; c = gsub(/\}/, "", t)
-      return o - c
+      return s
+    }
+    function strip_attrs(s,   i, n, ch) {
+      if (attr > 0) {
+        n = length(s)
+        for (i = 1; i <= n; i++) {
+          ch = substr(s, i, 1)
+          if (ch == "[") attr++
+          else if (ch == "]") { attr--; if (attr == 0) break }
+        }
+        if (attr > 0) return ""
+        s = substr(s, i + 1)
+      }
+      while (s ~ /^[ \t]*#\[/) {
+        sub(/^[ \t]*#\[/, "", s)
+        attr = 1; n = length(s)
+        for (i = 1; i <= n; i++) {
+          ch = substr(s, i, 1)
+          if (ch == "[") attr++
+          else if (ch == "]") { attr--; if (attr == 0) break }
+        }
+        if (attr > 0) return ""
+        s = substr(s, i + 1)
+      }
+      sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s)
+      return s
+    }
+    function begin_test() {
+      st = 1; cur = 0; depth = 0
+      attr = 0; pdepth = 0; bdepth = 0
+      head_seen = 0; item_kw = 0; semi_only = 0; body_opened = 0
+    }
+    function end_test() {
+      st = 0
+      if (cur > maxtest) maxtest = cur
+      cur = 0; depth = 0; attr = 0; pdepth = 0; bdepth = 0
+      head_seen = 0; item_kw = 0; semi_only = 0; body_opened = 0
+    }
+    function scan_test(s,   h, i, n, ch) {
+      if (!head_seen) {
+        s = strip_attrs(s)
+        if (s == "") return "continue"
+        head_seen = 1
+        h = s
+        sub(/^pub([ \t]*\([^)]*\))?[ \t]+/, "", h)
+        while (h ~ /^(default|unsafe|async|extern)[ \t]+/ || h ~ /^const[ \t]+(fn|unsafe|extern)([ \t]|$)/) {
+          sub(/^(default|unsafe|async|const|extern)[ \t]+/, "", h)
+        }
+        if (h ~ /^(static|type|use|let)([ \t(<{]|$)/ || (h ~ /^const([ \t]|$)/ && !(h ~ /^const[ \t]*\{/))) {
+          item_kw = 1; semi_only = 1
+        } else if (h ~ /^(fn|struct|enum|union|trait|impl|mod|macro_rules!|if|match|for|while|loop)([ \t(<{]|$)/) {
+          item_kw = 1
+        }
+      } else {
+        sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s)
+      }
+      n = length(s)
+      for (i = 1; i <= n; i++) {
+        ch = substr(s, i, 1)
+        if (ch == "{") {
+          if (!semi_only && depth == 0 && pdepth == 0 && bdepth == 0) body_opened = 1
+          depth++
+        } else if (ch == "}") {
+          depth--
+          if (depth < 0) return "prod"
+        } else if (depth == 0) {
+          if (ch == "(") pdepth++
+          else if (ch == ")") {
+            pdepth--
+            if (pdepth < 0) return "prod"
+          } else if (ch == "[") bdepth++
+          else if (ch == "]") {
+            bdepth--
+            if (bdepth < 0) return "prod"
+          }
+        }
+      }
+      if (depth == 0 && pdepth == 0 && bdepth == 0) {
+        if (body_opened) return "done"
+        if (s ~ /;$/) return "done"
+        if (!item_kw && !semi_only && s ~ /,$/) return "done"
+      }
+      return "continue"
     }
     function flush() {
       if (name != "") {
@@ -41,20 +128,20 @@ measure() {
     {
       if (testfile) { test++; cur++; next }
       if (st == 0) {
-        if ($0 ~ /^[ \t]*#\[cfg\(test\)\]/) { st = 1; cur = 1; test++; next }
+        if ($0 ~ /^[ \t]*#\[cfg\(test\)\]/) {
+          begin_test()
+          res = scan_test(clean($0))
+          if (res == "prod") { end_test(); prod++; next }
+          test++; cur++
+          if (res == "done") end_test()
+          next
+        }
         prod++; next
       }
+      res = scan_test(clean($0))
+      if (res == "prod") { end_test(); prod++; next }
       test++; cur++
-      if (st == 1) {                      # attribute seen, find the item head
-        if ($0 ~ /^[ \t]*#\[/) next
-        d = braces($0)
-        if (d > 0 || $0 ~ /\{/) { depth = d; st = (depth > 0) ? 2 : 0 }
-        else if ($0 ~ /;[ \t]*$/) st = 0
-        if (st == 0) { if (cur > maxtest) maxtest = cur; cur = 0 }
-        next
-      }
-      depth += braces($0)
-      if (depth <= 0) { st = 0; if (cur > maxtest) maxtest = cur; cur = 0 }
+      if (res == "done") end_test()
     }
     END { flush() }'
 }
