@@ -921,3 +921,52 @@ fn deferred_min_content_stays_eager_for_non_monotonic_wrapped_descendants() {
         );
     }
 }
+
+#[test]
+fn deferred_min_content_stays_eager_for_max_height_with_vertical_margin() {
+    for c_wrap in [FlexWrap::NoWrap, FlexWrap::Wrap] {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let s1 = add_node(
+            &mut st,
+            10,
+            10,
+            fixed(FlexDirection::Row, 10.0, 80.0),
+            None,
+            &[],
+        );
+        let s2k = add_node(
+            &mut st,
+            11,
+            11,
+            fixed(FlexDirection::Row, 10.0, 40.0),
+            None,
+            &[],
+        );
+        let mut s2s = LayoutStyle::rune_base(FlexDirection::Column);
+        s2s.set_overflow(Overflow::Visible, Overflow::Scroll);
+        let s2 = add_node(&mut st, 12, 12, s2s, None, &[s2k]);
+        let mut gs = LayoutStyle::rune_base(FlexDirection::Column);
+        gs.set_max_height(length(100.0));
+        gs.set_margin_top(50.0);
+        gs.set_flex_shrink(1.0);
+        let g = add_node(&mut st, 13, 13, gs, None, &[s1, s2]);
+        let mut cs = LayoutStyle::rune_base(FlexDirection::Column);
+        cs.set_flex_wrap(c_wrap);
+        cs.set_flex_shrink(1.0);
+        let c = add_node(&mut st, 14, 14, cs, None, &[g]);
+        let p = add_node(
+            &mut st,
+            1,
+            0,
+            fixed(FlexDirection::Column, 200.0, 500.0),
+            None,
+            &[c],
+        );
+        st.finish_flatten();
+        st.compute_layout(p, Size::MAX_CONTENT, |inp, _, s| {
+            compute_leaf_layout(inp, s, |_, _| Size::ZERO)
+        });
+        assert_eq!(st.box_layout(c).h, 130.0, "c_wrap={c_wrap:?}: C height");
+    }
+}

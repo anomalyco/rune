@@ -370,10 +370,13 @@ fn node_height_monotonic(st: &LayoutStyle, has_children: bool) -> bool {
     }
     if !st.is_inline_only() {
         let m = st.margin();
+        let (mt, mb) = (m.top.into_raw(), m.bottom.into_raw());
         let b = st.border();
         let sw = st.scrollbar_width();
-        if raw_is_neg_or_non_finite(m.top.into_raw())
-            || raw_is_neg_or_non_finite(m.bottom.into_raw())
+        let zero_or_auto = |r: CompactLength| r.is_auto() || ((r.is_length() || r.is_percent()) && r.value() == 0.0);
+        if raw_is_neg_or_non_finite(mt)
+            || raw_is_neg_or_non_finite(mb)
+            || (!(zero_or_auto(mt) && zero_or_auto(mb)) && !st.max_size().height.is_auto())
             || raw_is_neg_or_non_finite(b.top.into_raw())
             || raw_is_neg_or_non_finite(b.bottom.into_raw())
             || !sw.is_finite()
