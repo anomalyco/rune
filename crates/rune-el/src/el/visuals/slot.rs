@@ -314,12 +314,17 @@ impl VisualColdSlot {
         self.rare_get().and_then(|r| r.extra.get())
     }
 
-    /// Mutable access to an already-allocated [`VisualRareExtra`], returning `None` without
-    /// allocating or cloning shared `VisualExtra` / `VisualCold` / `VisualRare` boxes when
-    /// `VisualRareExtra` is absent.
+    /// Mutable access to an already-allocated [`VisualRareExtra`] only when `pred` holds, returning
+    /// `None` without allocating or CoW-cloning shared `VisualExtra` / `VisualCold` / `VisualRare`
+    /// / `VisualRareExtra` boxes when absent or when the target field is already at its default.
     #[inline(always)]
-    #[doc(hidden)] pub fn rare_extra_get_mut_if_some(&mut self) -> Option<&mut VisualRareExtra> {
-        self.rare_extra_get()?;
+    #[doc(hidden)] pub fn rare_extra_get_mut_if(
+        &mut self,
+        pred: impl FnOnce(&VisualRareExtra) -> bool,
+    ) -> Option<&mut VisualRareExtra> {
+        if !self.rare_extra_get().is_some_and(pred) {
+            return None;
+        }
         self.rare_get_mut_if_some().and_then(|r| r.extra.get_mut_if_some())
     }
 

@@ -68,7 +68,7 @@ impl std::ops::Deref for BuiltRc {
 mod seal;
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use seal::CLOSURE_BOX_BYTES;
-use seal::{SealFlags, opt_box_bytes, seal_memo_el};
+use seal::{SealFlags, opt_box_bytes, seal_memo_el, suppress_inner_memo_extras};
 
 /// The children a memo's placeholders share.
 #[derive(Clone)]
@@ -98,6 +98,10 @@ use seal::{SealFlags, opt_box_bytes, seal_memo_el};
     #[doc(hidden)] pub has_surface: bool,
     /// Whether any descendant mounts a [`RetainedRegion`](super::retained::RetainedRegion).
     #[doc(hidden)] pub has_retained: bool,
+    /// Whether any descendant (including inside nested memos) carries a populated `TextExtra` or
+    /// `VisualRareExtra` tail, so outer `Built::new` skips plain inner memos in O(1) when
+    /// deduplicating shared tails. Fits in existing struct padding (0 B growth on 64-bit).
+    #[doc(hidden)] pub has_extra_tail: bool,
 }
 
 impl El {
@@ -445,13 +449,13 @@ impl Built {
         let mut hashes = Vec::new();
         let mut closure_seen = rune_core::HashSet::default();
         let mut shared_extra_seen = rune_core::HashMap::default();
-        let (shared, shared_bytes, shared_closure_extra, child_max_sub, wrapped_built) = if el.children.is_empty() && let Some(built) = el.cold.take_memo() {
+        let (shared, shared_bytes, shared_closure_extra, child_max_sub, kids_has_nested_memo, wrapped_built) = if el.children.is_empty() && let Some(built) = el.cold.take_memo() {
             // Shares an inner memo's `Rc<Shared>` (and any unmodified root allocations); keep
             // `shared_bytes = 0` to avoid double-counting while propagating `max_subtree_bytes`
             // so the wrapper drops if the inner memo is oversized.
             let max_sub = built.max_subtree_bytes;
             let kids = built.children.clone();
-            (kids, 0, 0, max_sub, Some(built))
+            (kids, 0, 0, max_sub, false, Some(built))
         } else {
             el.expand_memo();
             let mut children = std::mem::take(&mut el.children);
@@ -488,10 +492,12 @@ impl Built {
                     has_pixels: kids_flags.has(SealFlags::HAS_PIXELS),
                     has_surface: kids_flags.has(SealFlags::HAS_SURFACE),
                     has_retained: kids_flags.has(SealFlags::HAS_RETAINED),
+                    has_extra_tail: kids_flags.has(SealFlags::HAS_EXTRA_TAIL),
                 }),
                 own_bytes,
                 kids_closure_extra,
                 kids_max_sub,
+                kids_flags.has(SealFlags::HAS_NESTED_MEMO),
                 None,
             )
         };
@@ -508,10 +514,22 @@ impl Built {
         let has_surface = shared.has_surface || root_seal.flags.has(SealFlags::HAS_SURFACE);
         let has_retained = shared.has_retained || root_seal.flags.has(SealFlags::HAS_RETAINED);
         let retained_siblings = build_retained_sibling_plan(&el, &shared);
-        let shared_extra_bytes = shared_extra_seen
-            .values()
-            .copied()
-            .fold(0usize, usize::saturating_add);
+        let shared_extra_bytes = if shared_extra_seen.is_empty() {
+            0
+        } else {
+            let has_nested_memo =
+                kids_has_nested_memo || root_seal.flags.has(SealFlags::HAS_NESTED_MEMO);
+            if wrapped_built.is_some() || has_nested_memo {
+                suppress_inner_memo_extras(
+                    &el,
+                    &shared.children,
+                    wrapped_built.as_deref(),
+                    has_nested_memo,
+                    &mut shared_extra_seen,
+                );
+            }
+            shared_extra_seen.values().copied().fold(0usize, usize::saturating_add)
+        };
         let own_bytes = std::mem::size_of::<Built>()
             .saturating_add(root_seal.own_bytes)
             .saturating_add(shared_bytes)

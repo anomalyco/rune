@@ -867,4 +867,53 @@ mod pool_tests {
         assert!(Cold::ptr_eq(&a_vc.rare.extra, &b_vc.rare.extra));
         assert_eq!(a_vc.rare.extra.strong_count(), 2);
     }
+
+    #[test]
+    fn shared_visual_rare_extra_clearers_skip_cow_when_already_default() {
+        const EMPTY_STOPS: &[(f32, Color)] = &[];
+        // Direct clone: no-op clearers must not CoW-clone VisualExtra, VisualCold, VisualRare, or VisualRareExtra.
+        let base = crate::el::el().outline(1.0, 2.0, Color::WHITE);
+        let direct = base
+            .clone()
+            .clear_mask()
+            .clear_motion_blur()
+            .motion_blur(crate::el::motion::MotionBlur::NONE)
+            .occludes(true)
+            .screen_box(false)
+            .backdrop_blur(0.0)
+            .border(0.0, Color::TRANSPARENT)
+            .border_sides([0.0; 4], Color::TRANSPARENT)
+            .border_linear_gradient(0.0, 0.0, EMPTY_STOPS);
+        assert!(crate::el::VisualColdSlot::extra_ptr_eq(&base.vis.cold, &direct.vis.cold));
+        assert_eq!(base.vis.cold.extra_strong_count(), 2);
+        drop(direct);
+
+        // Distinct VisualRare sharing Rc<VisualRareExtra> (`strong_count == 2`): default-field clearers
+        // and clip_rounded / border_sides / border writes must keep `VisualRareExtra` shared.
+        let forked = base
+            .clone()
+            .offset(2.0, 3.0)
+            .clear_mask()
+            .clear_motion_blur()
+            .motion_blur(crate::el::motion::MotionBlur::NONE)
+            .occludes(true)
+            .screen_box(false)
+            .clip_rounded(6.0)
+            .backdrop_blur(0.0)
+            .border_sides([1.0, 0.0, 1.0, 0.0], Color::WHITE)
+            .border(1.0, Color::WHITE)
+            .border_sides([1.0; 4], Color::WHITE)
+            .border_linear_gradient(0.0, 0.0, EMPTY_STOPS);
+        let a_rare = base.vis.cold.rare_get().unwrap();
+        let b_rare = forked.vis.cold.rare_get().unwrap();
+        assert!(Cold::ptr_eq(&a_rare.extra, &b_rare.extra));
+        assert_eq!(a_rare.extra.strong_count(), 2);
+        assert!(b_rare.border_sides.is_none());
+
+        // Non-default tail fields still detach and clear on the clone without mutating the original.
+        let with_mask = crate::el::el().mask_fade_x(0.1, 0.1);
+        let cleared = with_mask.clone().clear_mask();
+        assert!(with_mask.vis.cold.mask.is_some());
+        assert!(cleared.vis.cold.mask.is_none());
+    }
 }

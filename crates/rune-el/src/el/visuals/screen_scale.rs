@@ -182,7 +182,7 @@ impl El {
     pub fn screen_box(mut self, on: bool) -> Self {
         if on {
             self.vis.cold_mut().screen_box = true;
-        } else if let Some(extra) = self.vis.cold.rare_extra_get_mut_if_some() {
+        } else if let Some(extra) = self.vis.cold.rare_extra_get_mut_if(|ex| ex.screen_box) {
             extra.screen_box = false;
         }
         self
