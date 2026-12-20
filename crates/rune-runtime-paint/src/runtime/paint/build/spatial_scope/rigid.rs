@@ -59,7 +59,7 @@ pub(super) fn pure_scroll_blocks_rigid(rt: &RuntimeCore, len: usize) -> bool {
     let sp = &rt.paint.spatial;
     if !sp.entries[1..len].iter().any(|e| e.is_rigid_translate()) { return false; }
     if sp.rigid.scopes.is_empty() { return true; }
-    rt.scene.changed().iter().any(|p| sp.entries[1..len].iter().any(|e| e.is_rigid_translate() && e.node_id == p.node))
+    rt.scene.changed_ids().iter().any(|&id| sp.entries[1..len].iter().any(|e| e.is_rigid_translate() && e.node_id == id))
 }
 
 /// Returns `true` when descendant `i` uses unrebased `Scene` pose sources inside `RigidTranslate`.

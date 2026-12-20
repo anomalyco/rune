@@ -433,3 +433,355 @@ fn active_parent_instant_shift_keeps_resting_descendants_unpromoted_with_eager_p
     assert!(!lazy.is_resting(a_c2));
     assert_parity(&lazy, &eager, "parent-origin-spring");
 }
+
+#[test]
+fn parent_batched_resting_bfs_matches_eager_deep_leaves_pending_and_reordered() {
+    let mut lazy = Scene::new();
+    let mut eager = Scene::new();
+    for s in [&mut lazy, &mut eager] {
+        s.set_pixel_scale(1.5);
+    }
+
+    let root = NodeId(1);
+    let root_r = Rect::new(0.0, 0.0, 800.0, 600.0);
+    let root_slot = lazy.insert_lazy_resting(
+        root, None, None, root_r, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+    eager.insert(root, NodeSpec::new(root_r), Mount::Initial);
+
+    let mut all_ids = vec![root];
+    let mut containers = Vec::new();
+    let mut first_leaves = Vec::new();
+    let mut next_id = 2u64;
+    for c in 0..4usize {
+        let cid = NodeId(next_id);
+        next_id += 1;
+        let cr = Rect::new(8.0 + (c as f32) * 190.0, 12.0, 180.0, 400.0);
+        let cslot = lazy.insert_lazy_resting(
+            cid, Some(root), Some(root_slot), cr, 1.0, Corners::all(2.0), Color::TRANSPARENT, None,
+            false, 0.0,
+        );
+        eager.insert(cid, NodeSpec::new(cr).parent(root).radius(2.0), Mount::Initial);
+        all_ids.push(cid);
+        containers.push(cid);
+
+        for l in 0..8usize {
+            let lid = NodeId(next_id);
+            next_id += 1;
+            let lr = Rect::new(4.0, (l as f32) * 28.0, 160.0, 22.0);
+            let lslot = lazy.insert_lazy_resting(
+                lid, Some(cid), Some(cslot), lr, 1.0, Corners::ZERO, Color::TRANSPARENT, None,
+                false, 0.0,
+            );
+            eager.insert(lid, NodeSpec::new(lr).parent(cid), Mount::Initial);
+            all_ids.push(lid);
+            if l == 0 {
+                first_leaves.push(lid);
+            }
+            if l < 2 {
+                let gid = NodeId(next_id);
+                next_id += 1;
+                let gr = Rect::new(2.0, 2.0, 40.0, 14.0);
+                lazy.insert_lazy_resting(
+                    gid, Some(lid), Some(lslot), gr, 0.8, Corners::ZERO, Color::TRANSPARENT, None,
+                    false, 0.0,
+                );
+                eager.insert(gid, NodeSpec::new(gr).parent(lid).opacity(0.8), Mount::Initial);
+                all_ids.push(gid);
+            }
+        }
+    }
+
+    let assert_exact = |lazy: &Scene, eager: &Scene, ids: &[NodeId], label: &str| {
+        assert!(lazy.changed_ids().is_empty(), "{label}: unbounded changed_ids stays empty");
+        assert!(!lazy.changed_snapshots_truncated(), "{label}: unbounded never truncates");
+        assert_eq!(lazy.changed().len(), eager.changed().len(), "{label}: changed len");
+        for (lp, ep) in lazy.changed().iter().zip(eager.changed()) {
+            assert_presented_bits_eq(lp, ep, label);
+        }
+        assert_eq!(lazy.paint_changed(), eager.paint_changed(), "{label}: paint_changed");
+        for &id in ids {
+            assert_presented_bits_eq(
+                &lazy.presented(id).unwrap(),
+                &eager.presented(id).unwrap(),
+                &format!("{label}: presented({})", id.0),
+            );
+        }
+    };
+
+    lazy.frame_at(0.0);
+    eager.frame_at(0.0);
+    assert_eq!(lazy.materialized_len(), 0);
+
+    // 1. Fast path 1 (single pending root) with size-only root, shifted container, and
+    //    non-roundtripping edge frame on a leaf.
+    let edge_rect = Rect::new(1000.1, 0.0, 0.0001, 20.0);
+    for s in [&mut lazy, &mut eager] {
+        s.set_frame(root, Rect::new(0.0, 0.0, 840.0, 600.0), LayoutAnim::INSTANT);
+        s.set_frame(containers[1], Rect::new(210.0, 12.0, 180.0, 400.0), LayoutAnim::INSTANT);
+        s.set_frame(first_leaves[2], edge_rect, LayoutAnim::INSTANT);
+        s.frame_at(1.0 / 60.0);
+    }
+    assert_eq!(lazy.resting.bfs_queue.capacity(), 0, "fast path 1 skips per-child bfs_queue");
+    assert!(lazy.resting.batch_queue.is_empty());
+    assert!(lazy.resting.batch_queue.capacity() >= 1);
+    assert_exact(&lazy, &eager, &all_ids, "fast-path-1");
+
+    // 2. Fast path 2 (multiple sibling roots sharing one parent, monotonic slots).
+    for s in [&mut lazy, &mut eager] {
+        s.set_frame(containers[3], Rect::new(590.0, 20.0, 180.0, 400.0), LayoutAnim::INSTANT);
+        s.set_frame(containers[0], Rect::new(16.0, 12.0, 180.0, 400.0), LayoutAnim::INSTANT);
+        s.frame_at(2.0 / 60.0);
+    }
+    assert!(!lazy.resting.slots_reordered);
+    assert_eq!(lazy.resting.bfs_queue.capacity(), 0, "fast path 2 skips per-child bfs_queue");
+    assert_exact(&lazy, &eager, &all_ids, "fast-path-2-monotonic");
+
+    // 3. Fast path 2 with `slots_reordered == true` (recycle container 0's slot at tail).
+    let removed = containers[0];
+    let removed_set: Vec<NodeId> = all_ids
+        .iter()
+        .copied()
+        .filter(|&id| id.0 >= removed.0 && id.0 < containers[1].0)
+        .collect();
+    for s in [&mut lazy, &mut eager] {
+        s.unmount(removed);
+    }
+    all_ids.retain(|id| !removed_set.contains(id));
+    let tail_id = NodeId(next_id);
+    next_id += 1;
+    let tail_r = Rect::new(780.0, 12.0, 120.0, 200.0);
+    lazy.insert_lazy_resting(
+        tail_id, Some(root), None, tail_r, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+    eager.insert(tail_id, NodeSpec::new(tail_r).parent(root), Mount::Initial);
+    all_ids.push(tail_id);
+    let _ = next_id;
+    assert!(lazy.resting.slots_reordered, "recycled slot appended at tail sets slots_reordered");
+    lazy.frame_at(3.0 / 60.0);
+    eager.frame_at(3.0 / 60.0);
+
+    for s in [&mut lazy, &mut eager] {
+        s.set_frame(tail_id, Rect::new(790.0, 16.0, 120.0, 200.0), LayoutAnim::INSTANT);
+        s.set_frame(containers[2], Rect::new(400.0, 24.0, 180.0, 400.0), LayoutAnim::INSTANT);
+        s.frame_at(4.0 / 60.0);
+    }
+    assert_eq!(lazy.resting.bfs_queue.capacity(), 0);
+    assert_exact(&lazy, &eager, &all_ids, "fast-path-2-reordered");
+
+    lazy.shrink_to_live();
+    assert_eq!(lazy.resting.batch_queue.capacity(), 0);
+    assert_eq!(lazy.resting.pending_frames.capacity(), 0);
+}
+
+#[test]
+fn changed_snapshot_limit_bounds_out_preserves_ids_poses_and_trace_override() {
+    let build_resting_1001 = |limit: Option<usize>| -> (Scene, Vec<NodeId>, NodeId, Vec<NodeId>) {
+        let mut s = Scene::new();
+        s.set_pixel_scale(1.5);
+        s.set_changed_snapshot_limit(limit);
+        let root = NodeId(1);
+        let rs = s.insert_lazy_resting(
+            root, None, None, Rect::new(0.0, 0.0, 1000.0, 800.0), 1.0, Corners::ZERO,
+            Color::TRANSPARENT, None, false, 0.0,
+        );
+        let mut ids = vec![root];
+        let mut containers = Vec::with_capacity(10);
+        let mut nid = 2u64;
+        for c in 0..10usize {
+            let cid = NodeId(nid);
+            nid += 1;
+            let cr = Rect::new((c as f32) * 100.0, 0.0, 96.0, 760.0);
+            let cs = s.insert_lazy_resting(
+                cid, Some(root), Some(rs), cr, 1.0, Corners::all(1.0), Color::TRANSPARENT, None,
+                false, 0.0,
+            );
+            ids.push(cid);
+            containers.push(cid);
+            for l in 0..99usize {
+                let lid = NodeId(nid);
+                nid += 1;
+                let lr = Rect::new(2.0, (l as f32) * 7.0, 90.0, 6.0);
+                s.insert_lazy_resting(
+                    lid, Some(cid), Some(cs), lr, 1.0, Corners::ZERO, Color::TRANSPARENT, None,
+                    false, 0.0,
+                );
+                ids.push(lid);
+            }
+        }
+        s.frame_at(0.0);
+        (s, ids, root, containers)
+    };
+
+    let (mut unbounded, ids, root, containers) = build_resting_1001(None);
+    let (mut capped4, _, _, _) = build_resting_1001(Some(4));
+    let (mut capped0, _, _, _) = build_resting_1001(Some(0));
+    assert_eq!(ids.len(), 1001);
+
+    // 1. Resting fast path 1 with 1,001 emitted nodes: cap=4 and cap=0 match unbounded IDs/poses.
+    for s in [&mut unbounded, &mut capped4, &mut capped0] {
+        s.set_frame(root, Rect::new(12.0, 8.0, 1020.0, 800.0), LayoutAnim::INSTANT);
+        for &cid in containers.iter().step_by(3) {
+            s.set_frame(cid, Rect::new(1000.1, 4.0, 0.0001, 760.0), LayoutAnim::INSTANT);
+        }
+        s.frame_at(1.0 / 60.0);
+    }
+    let expected_ids: Vec<NodeId> = unbounded.changed().iter().map(|p| p.node).collect();
+    assert_eq!(expected_ids.len(), 1001);
+    assert_eq!(capped4.changed().len(), 4);
+    assert!(capped4.out.capacity() <= 4, "cap4 out capacity={}", capped4.out.capacity());
+    assert!(capped4.changed_snapshots_truncated());
+    for (a, b) in capped4.changed().iter().zip(&unbounded.changed()[..4]) {
+        assert_presented_bits_eq(a, b, "cap4-prefix");
+    }
+    assert_eq!(capped4.changed_ids(), expected_ids.as_slice());
+    assert_eq!(capped4.paint_changed(), unbounded.paint_changed());
+
+    assert!(capped0.changed().is_empty());
+    assert_eq!(capped0.out.capacity(), 0);
+    assert!(capped0.changed_snapshots_truncated());
+    assert_eq!(capped0.changed_ids(), expected_ids.as_slice());
+    assert_eq!(capped0.paint_changed(), unbounded.paint_changed());
+
+    for &id in &ids {
+        let ep = unbounded.presented(id).unwrap();
+        assert_presented_bits_eq(&capped4.presented(id).unwrap(), &ep, "cap4-pose");
+        assert_presented_bits_eq(&capped0.presented(id).unwrap(), &ep, "cap0-pose");
+    }
+
+    // 2. Post-frame `present()` while already truncated keeps `out` capped and appends IDs.
+    for s in [&mut unbounded, &mut capped4] {
+        s.land_frame(containers[0], Rect::new(20.0, 0.0, 96.0, 760.0));
+        s.present();
+    }
+    let expected_ids_after: Vec<NodeId> = unbounded.changed().iter().map(|p| p.node).collect();
+    assert_eq!(capped4.changed().len(), 4);
+    assert!(capped4.changed_snapshots_truncated());
+    assert_eq!(capped4.changed_ids(), expected_ids_after.as_slice());
+    assert_eq!(capped4.paint_changed(), unbounded.paint_changed());
+
+    // 3. `Some(256)` below limit (10 changing leaf nodes) does not truncate.
+    let (mut small_u, _, _, _) = build_resting_1001(None);
+    let (mut small_c, _, _, _) = build_resting_1001(Some(256));
+    for s in [&mut small_u, &mut small_c] {
+        for k in 0..10u64 {
+            s.set_frame(NodeId(3 + k), Rect::new(6.0, (k as f32) * 7.0, 90.0, 6.0), LayoutAnim::INSTANT);
+        }
+        s.frame_at(1.0 / 60.0);
+    }
+    assert_eq!(small_c.changed().len(), 10);
+    assert!(!small_c.changed_snapshots_truncated());
+    assert_eq!(small_c.changed_ids().len(), 10);
+    for (a, b) in small_c.changed().iter().zip(small_u.changed()) {
+        assert_presented_bits_eq(a, b, "cap256-10");
+    }
+
+    // 4. Scale change on capped resting tree stays bounded and preserves IDs/poses.
+    for s in [&mut unbounded, &mut capped4] {
+        s.set_pixel_scale(2.0);
+        s.frame_at(2.0 / 60.0);
+    }
+    let expected_scale_ids: Vec<NodeId> = unbounded.changed().iter().map(|p| p.node).collect();
+    assert_eq!(capped4.changed().len(), 4);
+    assert!(capped4.out.capacity() <= 4);
+    assert!(capped4.changed_snapshots_truncated());
+    assert_eq!(capped4.changed_ids(), expected_scale_ids.as_slice());
+    assert_eq!(capped4.paint_changed(), unbounded.paint_changed());
+    for &id in &ids {
+        assert_presented_bits_eq(&capped4.presented(id).unwrap(), &unbounded.presented(id).unwrap(), "cap4-scale");
+    }
+
+    // 5. Mixed active (plain + animated opacity/spring) + resting cascade with `Some(4)` matches
+    //    unbounded (including counter-slide omission from `paint_changed` and `Intent::OPACITY`).
+    let build_mixed = |limit: Option<usize>| -> (Scene, Vec<NodeId>) {
+        let mut s = Scene::new();
+        s.set_pixel_scale(1.5);
+        s.set_changed_snapshot_limit(limit);
+        let r = NodeId(1);
+        let a = NodeId(2);
+        s.insert(r, NodeSpec::new(Rect::new(0.0, 0.0, 400.0, 300.0)), Mount::Initial);
+        s.insert(a, NodeSpec::new(Rect::new(10.0, 10.0, 200.0, 200.0)).parent(r), Mount::Initial);
+        let mut mids = vec![r, a];
+        for k in 0..10u64 {
+            let pid = NodeId(10 + k);
+            s.insert(pid, NodeSpec::new(Rect::new(4.0, (k as f32) * 18.0, 80.0, 14.0)).parent(a), Mount::Initial);
+            mids.push(pid);
+        }
+        for k in 0..10u64 {
+            let rid = NodeId(30 + k);
+            s.insert_lazy_resting(
+                rid, Some(a), None, Rect::new(100.0, (k as f32) * 18.0, 80.0, 14.0), 1.0,
+                Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+            );
+            mids.push(rid);
+        }
+        s.frame_at(0.0);
+        (s, mids)
+    };
+    let (mut mix_u, mids) = build_mixed(None);
+    let (mut mix_c, _) = build_mixed(Some(4));
+    for s in [&mut mix_u, &mut mix_c] {
+        s.animate(NodeId(2), prop::OPACITY, 0.5, Spring::SMOOTH);
+        s.land_frame(NodeId(2), Rect::new(20.0, 10.0, 200.0, 200.0));
+        // Counter-slide one plain active child and one resting child so their world origin stays.
+        s.land_frame(NodeId(10), Rect::new(-6.0, 0.0, 80.0, 14.0));
+        s.land_frame(NodeId(30), Rect::new(90.0, 0.0, 80.0, 14.0));
+        s.frame_at(1.0 / 60.0);
+    }
+    assert_eq!(mix_c.changed().len(), 4);
+    assert!(mix_c.out.capacity() <= 4);
+    assert!(mix_c.changed_snapshots_truncated());
+    assert_eq!(mix_c.changed_ids(), mix_u.changed().iter().map(|p| p.node).collect::<Vec<_>>().as_slice());
+    assert_eq!(mix_c.paint_changed(), mix_u.paint_changed());
+    assert_ne!((mix_c.presented(NodeId(31)).unwrap().flags >> 16) & Intent::OPACITY, 0);
+    for &id in &mids {
+        assert_presented_bits_eq(&mix_c.presented(id).unwrap(), &mix_u.presented(id).unwrap(), "mixed-cap4");
+    }
+    // Size-only frame on the same active parent exercises `same_paint_pose_plain == true`.
+    for s in [&mut mix_u, &mut mix_c] {
+        s.land_frame(NodeId(2), Rect::new(20.0, 10.0, 220.0, 200.0));
+        s.frame_at(2.0 / 60.0);
+    }
+    assert_eq!(mix_c.changed().len(), 4);
+    assert!(mix_c.changed_snapshots_truncated());
+    assert_eq!(mix_c.changed_ids(), mix_u.changed().iter().map(|p| p.node).collect::<Vec<_>>().as_slice());
+    assert_eq!(mix_c.paint_changed(), mix_u.paint_changed());
+
+    // 6. Tracing overrides the snapshot cap while still recording `changed_ids`, and draining
+    //    `late` after `take_trace()` respects the cap again.
+    let (trace, _buf) = crate::MotionTrace::in_memory(&crate::TraceHeader {
+        launch: "cap-override".to_owned(),
+        width: 1020.0,
+        height: 800.0,
+        hz: 60.0,
+        scale: 2.0,
+    });
+    capped4.set_trace(Some(trace));
+    capped4.frame_at(3.0 / 60.0);
+    assert_eq!(capped4.changed().len(), 1001);
+    assert!(!capped4.changed_snapshots_truncated());
+    assert_eq!(capped4.changed_ids().len(), 1001);
+
+    capped4.land_frame(root, Rect::new(16.0, 8.0, 1020.0, 800.0));
+    capped4.present();
+    assert_eq!(capped4.late.len(), 1001);
+    drop(capped4.take_trace());
+    capped4.frame_at(4.0 / 60.0);
+    assert_eq!(capped4.changed().len(), 4);
+    assert!(capped4.changed_snapshots_truncated());
+    assert_eq!(capped4.changed_ids().len(), 1001);
+
+    // 7. `shrink_to_live` preserves unread outputs, trims idle buffers to `<= 256`, is idempotent.
+    let unread_ids = capped4.changed_ids().to_vec();
+    capped4.shrink_to_live();
+    assert_eq!(capped4.changed_ids(), unread_ids.as_slice());
+    capped4.frame_at(5.0 / 60.0);
+    assert!(capped4.changed().is_empty() && capped4.changed_ids().is_empty());
+    capped4.shrink_to_live();
+    assert!(capped4.out.capacity() <= 256);
+    assert!(capped4.changed_ids.capacity() <= 256);
+    assert!(capped4.paint_changed.capacity() <= 256);
+    let after = capped4.estimated_bytes();
+    capped4.shrink_to_live();
+    assert_eq!(capped4.estimated_bytes(), after, "shrink_to_live idempotent");
+}

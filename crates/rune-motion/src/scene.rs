@@ -654,6 +654,12 @@ pub struct Scene {
     #[cfg(test)]
     pub(super) force_full_present: bool,
     out: Vec<Presented>,
+    /// Complete emitted [`NodeId`] list mirroring `out` when `changed_snapshot_limit.is_some()`.
+    changed_ids: Vec<NodeId>,
+    /// Optional cap on [`Presented`] snapshots retained in `out` when no trace is attached.
+    changed_snapshot_limit: Option<usize>,
+    /// True when the current frame/present exceeded `changed_snapshot_limit` and omitted snapshots.
+    changed_snapshots_truncated: bool,
     /// Subset of `out` node ids whose paint-visible pose changed (or whose own tracks/props were
     /// marked dirty), skipping descendants cascaded from an ancestor whose origin stayed still.
     paint_changed: Vec<NodeId>,
@@ -742,6 +748,9 @@ impl Scene {
             #[cfg(test)]
             force_full_present: false,
             out: Vec::new(),
+            changed_ids: Vec::new(),
+            changed_snapshot_limit: None,
+            changed_snapshots_truncated: false,
             paint_changed: Vec::new(),
             late: Vec::new(),
             exiting: Vec::new(),

@@ -717,9 +717,10 @@ fn resting_bfs_scratch_reuses_capacity_across_resizes_and_trims_on_shrink_to_liv
     eager.frame_at(0.0);
     assert_eq!(lazy.materialized_len(), 0);
     assert_eq!(lazy.resting.bfs_queue.capacity(), 0);
+    assert_eq!(lazy.resting.batch_queue.capacity(), 0);
 
     let widths = [760.0f32, 720.0, 840.0, 680.0, 800.0];
-    let mut steady_bfs_cap = 0usize;
+    let mut steady_batch_cap = 0usize;
     let mut steady_roots_cap = 0usize;
     for (step, &w) in widths.iter().enumerate() {
         let rr = Rect::new(0.0, 0.0, w, (ROWS as f32) * 24.0);
@@ -741,24 +742,25 @@ fn resting_bfs_scratch_reuses_capacity_across_resizes_and_trims_on_shrink_to_liv
         for (lp, ep) in lazy.changed().iter().zip(eager.changed()) {
             assert_presented_eq(*lp, *ep, "resize-scratch");
         }
-        assert!(lazy.resting.bfs_queue.is_empty());
+        assert_eq!(lazy.resting.bfs_queue.capacity(), 0, "single-root fast path skips bfs_queue");
+        assert!(lazy.resting.batch_queue.is_empty());
         assert!(lazy.resting.pending_roots.is_empty());
         if step == 0 {
-            steady_bfs_cap = lazy.resting.bfs_queue.capacity();
+            steady_batch_cap = lazy.resting.batch_queue.capacity();
             steady_roots_cap = lazy.resting.pending_roots.capacity();
-            assert!(steady_bfs_cap >= ROWS, "bfs_queue retains capacity for wide tree");
+            assert!(steady_batch_cap >= 1 && steady_batch_cap < ROWS, "batch_queue skips leaf pushes: {steady_batch_cap}");
             assert!(steady_roots_cap >= 1, "pending_roots retains capacity");
         } else {
-            assert_eq!(lazy.resting.bfs_queue.capacity(), steady_bfs_cap, "bfs_queue reused without realloc");
+            assert_eq!(lazy.resting.batch_queue.capacity(), steady_batch_cap, "batch_queue reused without realloc");
             assert_eq!(lazy.resting.pending_roots.capacity(), steady_roots_cap, "pending_roots reused without realloc");
         }
     }
 
     let scratch_bytes = lazy
         .resting
-        .bfs_queue
+        .batch_queue
         .capacity()
-        .saturating_mul(size_of::<present::RestingBfsItem>())
+        .saturating_mul(size_of::<batch::RestingBatch>())
         .saturating_add(lazy.resting.pending_roots.capacity().saturating_mul(size_of::<u32>()));
     assert!(scratch_bytes > 0);
     assert!(lazy.resting.estimated_bytes() >= scratch_bytes);
@@ -766,6 +768,7 @@ fn resting_bfs_scratch_reuses_capacity_across_resizes_and_trims_on_shrink_to_liv
     let peak_bytes = lazy.estimated_bytes();
     lazy.shrink_to_live();
     assert_eq!(lazy.resting.bfs_queue.capacity(), 0, "shrink_to_live trims bfs_queue");
+    assert_eq!(lazy.resting.batch_queue.capacity(), 0, "shrink_to_live trims batch_queue");
     assert_eq!(lazy.resting.pending_roots.capacity(), 0, "shrink_to_live trims pending_roots");
     assert_eq!(lazy.resting.active_seeds.capacity(), 0, "shrink_to_live trims active_seeds");
     assert_eq!(lazy.resting.promoted_active.capacity(), 0, "shrink_to_live trims promoted_active");

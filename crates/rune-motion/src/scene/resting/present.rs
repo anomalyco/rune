@@ -4,8 +4,10 @@
 
 use std::collections::VecDeque;
 
+use super::batch::PendingCounter;
 use super::*;
 use crate::scene::sparse;
+use crate::snap::SnapScale;
 
 /// Total-order BFS rank within one depth for merging active, promoted, seeded, and resting items.
 /// `branch_birth == 0` marks a pre-active node in `Scene::order`; otherwise it holds the insertion
@@ -103,96 +105,79 @@ impl Scene {
             self.resting.pending_roots = roots;
             return;
         }
-        let mut queue = core::mem::take(&mut self.resting.bfs_queue);
-        queue.clear();
-        let mut next_seq = 0u32;
+        let pending_len = self.resting.pending_frames.len();
+        self.reserve_changed(pending_len);
+        self.paint_changed.reserve(pending_len);
+        let mut consumed = PendingCounter::default();
+        let p0 = self.resting.nodes[roots[0] as usize].parent;
         if roots.len() == 1 {
-            // Fast path 1: single maximal dirty resting root — direct single-queue BFS.
-            queue.push_back(RestingBfsItem::pending_root(0, roots[0], BfsKey::detached(1, 0)));
-            while let Some(item) = queue.pop_front() {
-                self.emit_or_traverse_resting_item(item, scale, false, &mut queue, &mut next_seq);
-            }
-        } else {
+            // Fast path 1: single maximal dirty resting root — parent-batched flat BFS.
+            self.present_pending_resting_batch(p0, Some(&roots), scale, &mut consumed);
+        } else if roots.iter().all(|&r| self.resting.nodes[r as usize].parent == p0) {
             // Fast path 2: all maximal dirty resting roots share one parent — sort slot indices in
             // O(K log K) while sibling lists stay strictly increasing, or walk the sibling list
             // once when recycled slots broke monotonicity.
-            let p0 = self.resting.nodes[roots[0] as usize].parent;
-            if roots.iter().all(|&r| self.resting.nodes[r as usize].parent == p0) {
-                if !self.resting.slots_reordered {
-                    sparse::sort_u32(&mut roots);
-                    roots.dedup();
-                    if queue.capacity() < roots.len() {
-                        queue.reserve(roots.len());
-                    }
-                    for &r in &roots {
-                        queue.push_back(RestingBfsItem::pending_root(0, r, BfsKey::detached(1, 0)));
-                    }
-                } else {
-                    let first = match decode_slot(p0) {
-                        None => self.resting.root_head,
-                        Some(SlotRef::Resting(pr)) => self.resting.nodes[pr].first_child,
-                        Some(SlotRef::Active(ap)) => self
-                            .resting
-                            .active_children
-                            .get(&(ap as u32))
-                            .map_or(NONE, |&(f, _)| f),
-                    };
-                    if queue.capacity() < roots.len() {
-                        queue.reserve(roots.len());
-                    }
-                    let mut c = first;
-                    while c != NONE {
-                        if self.resting.nodes[c as usize].has_pending_frame() {
-                            queue.push_back(RestingBfsItem::pending_root(0, c, BfsKey::detached(1, 0)));
-                        }
-                        c = self.resting.nodes[c as usize].next_sibling;
-                    }
-                }
-                while let Some(item) = queue.pop_front() {
-                    self.emit_or_traverse_resting_item(item, scale, false, &mut queue, &mut next_seq);
-                }
+            let ordered = if !self.resting.slots_reordered {
+                sparse::sort_u32(&mut roots);
+                roots.dedup();
+                Some(roots.as_slice())
             } else {
-                // General path: mark resting ancestors of maximal roots with `REST_SUBTREE_PENDING`
-                // and merge `active_seeds` with `queue` in exact `(depth, BfsKey)` tree order.
-                let mut active_seeds = core::mem::take(&mut self.resting.active_seeds);
-                self.seed_marked_resting_bfs(&roots, &mut queue, &mut active_seeds);
-                next_seq = queue.len() as u32;
-                let mut seed_idx = 0usize;
-                loop {
-                    let take_seed = match (active_seeds.get(seed_idx), queue.front()) {
-                        (None, None) => break,
-                        (Some(_), None) => true,
-                        (None, Some(_)) => false,
-                        (Some(&(ds, ap, slot)), Some(item)) => {
-                            let sk = BfsKey::resting(ap as usize, ds - 1, self.resting.births[slot as usize], seed_idx as u32);
-                            ds < item.depth || (ds == item.depth && self.cmp_bfs_key(sk, item.key).is_lt())
-                        }
-                    };
-                    if take_seed {
-                        let (depth, ap, slot) = active_seeds[seed_idx];
-                        seed_idx += 1;
-                        let key = BfsKey::resting(ap as usize, depth - 1, self.resting.births[slot as usize], next_seq);
-                        next_seq += 1;
-                        self.emit_or_traverse_resting_item(
-                            RestingBfsItem::pending_root(depth, slot, key),
-                            scale,
-                            false,
-                            &mut queue,
-                            &mut next_seq,
-                        );
-                    } else if let Some(item) = queue.pop_front() {
-                        self.emit_or_traverse_resting_item(item, scale, false, &mut queue, &mut next_seq);
+                None
+            };
+            self.present_pending_resting_batch(p0, ordered, scale, &mut consumed);
+        } else {
+            // General path: mark resting ancestors of maximal roots with `REST_SUBTREE_PENDING`
+            // and merge `active_seeds` with `queue` in exact `(depth, BfsKey)` tree order.
+            let mut queue = core::mem::take(&mut self.resting.bfs_queue);
+            queue.clear();
+            let mut active_seeds = core::mem::take(&mut self.resting.active_seeds);
+            self.seed_marked_resting_bfs(&roots, &mut queue, &mut active_seeds);
+            let mut next_seq = queue.len() as u32;
+            let mut seed_idx = 0usize;
+            let snap_scale = SnapScale::new(scale);
+            loop {
+                let take_seed = match (active_seeds.get(seed_idx), queue.front()) {
+                    (None, None) => break,
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (Some(&(ds, ap, slot)), Some(item)) => {
+                        let sk = BfsKey::resting(ap as usize, ds - 1, self.resting.births[slot as usize], seed_idx as u32);
+                        ds < item.depth || (ds == item.depth && self.cmp_bfs_key(sk, item.key).is_lt())
                     }
+                };
+                if take_seed {
+                    let (depth, ap, slot) = active_seeds[seed_idx];
+                    seed_idx += 1;
+                    let key = BfsKey::resting(ap as usize, depth - 1, self.resting.births[slot as usize], next_seq);
+                    next_seq += 1;
+                    self.emit_or_traverse_resting_item(
+                        RestingBfsItem::pending_root(depth, slot, key),
+                        snap_scale,
+                        false,
+                        &mut queue,
+                        &mut next_seq,
+                        &mut consumed,
+                    );
+                } else if let Some(item) = queue.pop_front() {
+                    self.emit_or_traverse_resting_item(
+                        item,
+                        snap_scale,
+                        false,
+                        &mut queue,
+                        &mut next_seq,
+                        &mut consumed,
+                    );
                 }
-                active_seeds.clear();
-                self.resting.active_seeds = active_seeds;
             }
+            active_seeds.clear();
+            self.resting.active_seeds = active_seeds;
+            queue.clear();
+            self.resting.bfs_queue = queue;
         }
         roots.clear();
         self.resting.pending_roots = roots;
-        queue.clear();
-        self.resting.bfs_queue = queue;
-        debug_assert!(self.resting.pending_frames.is_empty());
+        consumed.assert_eq(self.resting.pending_frames.len());
+        self.resting.pending_frames.clear();
     }
 
     /// Unified BFS presentation of sparse dirty active nodes (`self.dirty_slots`, sorted by
@@ -209,6 +194,13 @@ impl Scene {
 
     fn present_mixed(&mut self, scale: f32, reduced: bool, scale_changed: bool, use_all: bool) {
         self.resting.begin_cascaded_active_pass();
+        let pending_len = self.resting.pending_frames.len();
+        if pending_len > 0 {
+            self.reserve_changed(pending_len);
+            self.paint_changed.reserve(pending_len);
+        }
+        let snap_scale = SnapScale::new(scale);
+        let mut consumed = PendingCounter::default();
         let mut resting_queue = core::mem::take(&mut self.resting.bfs_queue);
         resting_queue.clear();
         let mut active_seeds = core::mem::take(&mut self.resting.active_seeds);
@@ -315,13 +307,14 @@ impl Scene {
                     next_seq += 1;
                     self.emit_or_traverse_resting_item(
                         RestingBfsItem::pending_root(depth, slot, key),
-                        scale, scale_changed, &mut resting_queue, &mut next_seq,
+                        snap_scale, scale_changed, &mut resting_queue, &mut next_seq, &mut consumed,
                     );
                 }
                 _ => {
                     if let Some(item) = resting_queue.pop_front() {
                         self.emit_or_traverse_resting_item(
-                            item, scale, scale_changed, &mut resting_queue, &mut next_seq,
+                            item, snap_scale, scale_changed, &mut resting_queue, &mut next_seq,
+                            &mut consumed,
                         );
                     }
                 }
@@ -340,7 +333,8 @@ impl Scene {
         self.resting.active_seeds = active_seeds;
         resting_queue.clear();
         self.resting.bfs_queue = resting_queue;
-        debug_assert!(self.resting.pending_frames.is_empty());
+        consumed.assert_eq(self.resting.pending_frames.len());
+        self.resting.pending_frames.clear();
     }
 
     #[inline]
@@ -435,7 +429,7 @@ impl Scene {
             if !self.resting.is_presented(&self.resting.nodes[ch as usize]) {
                 let child = &mut self.resting.nodes[ch as usize];
                 debug_assert!(!child.has_pending_frame() && !child.has_subtree_pending());
-                if parent_presented { child.set_ancestor_presented(true); }
+                if parent_presented && !child.ancestor_presented() { child.set_ancestor_presented(true); }
                 ch = next;
                 continue;
             }
@@ -580,13 +574,15 @@ impl Scene {
         self.resting.touched_active_parents = touched_active;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_or_traverse_resting_item(
         &mut self,
         item: RestingBfsItem,
-        scale: f32,
+        snap_scale: SnapScale,
         scale_changed: bool,
         queue: &mut VecDeque<RestingBfsItem>,
         next_seq: &mut u32,
+        consumed: &mut PendingCounter,
     ) {
         let r = item.slot;
         let rn_copy = self.resting.nodes[r as usize];
@@ -660,15 +656,11 @@ impl Scene {
             };
         debug_assert!(self.resting.is_presented(&rn_copy));
         let old_frame = rn_copy.frame;
-        let (own_dirty, new_frame) = if rn_copy.has_pending_frame() {
-            let next = self.resting.pending_frames.remove(&r).unwrap_or(old_frame);
-            let slot = &mut self.resting.nodes[r as usize];
-            slot.frame = next;
-            slot.set_pending_frame(false);
-            slot.set_edge_frame(!rect_edges_roundtrip_exact(next));
-            (true, next)
+        let (own_dirty, new_frame, own_disp) = if rn_copy.has_pending_frame() {
+            let (next, disp) = self.apply_pending_resting_frame(r, old_frame, consumed);
+            (true, next, Some(disp))
         } else {
-            (false, old_frame)
+            (false, old_frame, None)
         };
         if !parent_presented {
             self.enqueue_presented_children(
@@ -680,49 +672,33 @@ impl Scene {
         let old_oy = old_poy + f64::from(old_frame.y);
         let new_ox = new_pox + f64::from(new_frame.x);
         let new_oy = new_poy + f64::from(new_frame.y);
-        let disp = self.resting.nodes[r as usize].display_frame();
-        let shown = Rect::new(new_ox as f32, new_oy as f32, disp.w, disp.h);
-        let (radius, fill) = self.visuals.get(rn_copy.visual, rn_copy.id);
-        let parent_id = match decode_slot(rn_copy.parent) {
-            None => None,
-            Some(SlotRef::Active(ap)) => Some(self.nodes[ap].id),
-            Some(SlotRef::Resting(pr)) => Some(self.resting.nodes[pr].id),
-        };
-        let mut fl = 0u32;
-        if (own_dirty || scale_changed) && !parent_dirty {
-            fl |= flags::ANIMATED;
+        if rn_copy.ancestor_presented() != parent_dirty {
+            self.resting.nodes[r as usize].set_ancestor_presented(parent_dirty);
         }
-        if parent_dirty {
-            fl |= flags::ANCESTOR_ANIMATED | (anc_intent << 16);
+        if self.wants_changed_snapshot() {
+            let disp = own_disp.unwrap_or_else(|| rn_copy.display_frame());
+            let parent_id = match decode_slot(rn_copy.parent) {
+                None => None,
+                Some(SlotRef::Active(ap)) => Some(self.nodes[ap].id),
+                Some(SlotRef::Resting(pr)) => Some(self.resting.nodes[pr].id),
+            };
+            let mut fl = 0u32;
+            if (own_dirty || scale_changed) && !parent_dirty {
+                fl |= flags::ANIMATED;
+            }
+            if parent_dirty {
+                fl |= flags::ANCESTOR_ANIMATED | (anc_intent << 16);
+            }
+            self.emit_resting_snapshot(&rn_copy, parent_id, disp, new_ox, new_oy, fl, snap_scale);
+        } else {
+            self.record_changed_id_only(rn_copy.id);
         }
-        self.resting.nodes[r as usize].set_ancestor_presented(parent_dirty);
-        let p = Presented {
-            node: rn_copy.id,
-            parent: parent_id,
-            rect: snap_rect(shown, scale),
-            opacity: rn_copy.opacity.clamp(0.0, 1.0),
-            transform: Transform {
-                translate: Vec2::ZERO,
-                scale: Vec2::new(1.0, 1.0),
-                rotate: 0.0,
-            },
-            anchor: Vec2::new(shown.x + 0.5 * shown.w, shown.y + 0.5 * shown.h),
-            blur: 0.0,
-            radius,
-            fill,
-            mask: Mask::default(),
-            phase: Phase::Present,
-            in_flow: true,
-            flags: fl,
-            draw: 1.0,
-        };
-        self.out.push(p);
         let paint_dirty = own_dirty
             || scale_changed
             || old_ox.to_bits() != new_ox.to_bits()
             || old_oy.to_bits() != new_oy.to_bits();
         if paint_dirty {
-            self.paint_changed.push(p.node);
+            self.paint_changed.push(rn_copy.id);
         }
         self.enqueue_presented_children(
             rn_copy.first_child, item.depth + 1, item.key, false, true, (old_ox, old_oy), (new_ox, new_oy), anc_intent, queue, next_seq,
@@ -768,10 +744,18 @@ impl Scene {
             if !self.resting.is_presented(&rn) {
                 continue;
             }
-            self.resting.nodes[rs as usize].set_ancestor_presented(rn.parent != NONE);
-            if let Some(p) = self.presented_resting(rs as usize) {
-                self.paint_changed.push(p.node);
-                self.out.push(p);
+            let anc_pres = rn.parent != NONE;
+            if rn.ancestor_presented() != anc_pres {
+                self.resting.nodes[rs as usize].set_ancestor_presented(anc_pres);
+            }
+            if self.wants_changed_snapshot() {
+                if let Some(p) = self.presented_resting(rs as usize) {
+                    self.paint_changed.push(p.node);
+                    self.push_changed_snapshot(p);
+                }
+            } else if self.resting_world_pose(rs as usize).is_some() {
+                self.paint_changed.push(rn.id);
+                self.record_changed_id_only(rn.id);
             }
         }
     }

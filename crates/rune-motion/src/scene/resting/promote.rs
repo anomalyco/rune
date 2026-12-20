@@ -20,6 +20,9 @@ impl RestingStore {
         if self.bfs_queue.capacity() > 0 {
             self.bfs_queue = VecDeque::new();
         }
+        if self.batch_queue.capacity() > 0 {
+            self.batch_queue = Vec::new();
+        }
         if self.pending_roots.capacity() > 0 {
             self.pending_roots = Vec::new();
         }

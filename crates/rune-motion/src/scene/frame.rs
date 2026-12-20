@@ -152,10 +152,11 @@ impl Scene {
             self.rebuild_order();
         }
         self.out.clear();
+        self.changed_ids.clear();
+        self.changed_snapshots_truncated = false;
         self.paint_changed.clear();
         // Written first, so this frame's own values for the same nodes win.
-        self.paint_changed.extend(self.late.iter().map(|p| p.node));
-        self.out.append(&mut self.late);
+        self.drain_late_into_out();
         self.present_dirty();
         for k in 0..self.to_remove.len() {
             let i = self.to_remove[k] as usize;
@@ -272,7 +273,7 @@ impl Scene {
             });
             super::sparse::sort_slots_by_order(&mut self.dirty_slots, &self.order_pos, &self.order);
             self.dirty_slots.dedup();
-            self.out.reserve(self.dirty_slots.len());
+            self.reserve_changed(self.dirty_slots.len());
             if !scale_changed
                 && (self.resting.has_pending_frames() || !self.resting.active_children.is_empty())
             {
@@ -382,25 +383,45 @@ impl Scene {
             None
         };
         let prev = (!own).then(|| self.capture_prev_paint_pose(i)).flatten();
-        let (p, base_visual, node_anchor, cur_matches_base) = if let Some(local) = self.plain_active_frame(i) {
-            let (p, base_visual) = self.compute_plain(i, local, scale, own, parent_dirty);
-            self.store_last_pose_plain(i, p.opacity, p.flags, cascades);
-            (p, base_visual, Vec2::new(0.5, 0.5), true)
+        let emit_snapshot = self.wants_changed_snapshot();
+        let plain = self.plain_active_frame(i);
+        if !emit_snapshot
+            && let Some(local) = plain
+            && prev.as_ref().is_none_or(|pp| pp.extra.is_none() && pp.scale == scale)
+        {
+            let (id, _shown, opacity, fl) = self.update_plain_pose(i, local, own, parent_dirty);
+            self.store_last_pose_plain(i, opacity, fl, cascades);
+            self.record_changed_id_only(id);
+            if !prev.as_ref().is_some_and(|pp| {
+                let n = &self.nodes[i];
+                storage::same_paint_pose_plain(pp, n.world, n.origin, self.rests[i], opacity, fl)
+            }) {
+                self.paint_changed.push(id);
+            }
         } else {
-            let (p, base_visual, node_anchor) = self.compute(i, scale, reduced, own, parent_dirty);
-            self.store_last_pose(i, &p, cascades, base_visual);
-            (p, base_visual, node_anchor, !self.nodes[i].last.has_extra())
-        };
-        self.out.push(p);
-        let unchanged = prev.as_ref().is_some_and(|prev_pose| {
-            let n = &self.nodes[i];
-            storage::same_paint_pose_compact(
-                prev_pose, &p, n.world, n.origin, self.rests[i], scale, base_visual, node_anchor, n.generation,
-                cur_matches_base,
-            )
-        });
-        if !unchanged {
-            self.paint_changed.push(p.node);
+            let (p, base_visual, node_anchor, cur_matches_base) = if let Some(local) = plain {
+                let (p, base_visual) = self.compute_plain(i, local, scale, own, parent_dirty);
+                self.store_last_pose_plain(i, p.opacity, p.flags, cascades);
+                (p, base_visual, Vec2::new(0.5, 0.5), true)
+            } else {
+                let need_snap = emit_snapshot || prev.as_ref().is_some_and(|pp| pp.scale != scale);
+                let (p, base_visual, node_anchor) =
+                    self.compute(i, scale, reduced, own, parent_dirty, need_snap);
+                self.store_last_pose(i, &p, cascades, base_visual);
+                (p, base_visual, node_anchor, !self.nodes[i].last.has_extra())
+            };
+            let id = p.node;
+            let unchanged = prev.as_ref().is_some_and(|prev_pose| {
+                let n = &self.nodes[i];
+                storage::same_paint_pose_compact(
+                    prev_pose, &p, n.world, n.origin, self.rests[i], scale, base_visual,
+                    node_anchor, n.generation, cur_matches_base,
+                )
+            });
+            self.push_changed_snapshot(p);
+            if !unchanged {
+                self.paint_changed.push(id);
+            }
         }
         prev_active.map(|prev_pose| {
             let r = &self.rests[i];
@@ -526,20 +547,19 @@ impl Scene {
     }
 
     #[inline]
-    fn compute_plain(
-        &mut self, i: usize, local: Rect, scale: f32, own_dirty: bool, parent_dirty: bool,
-    ) -> (Presented, (Corners, Color)) {
+    fn update_plain_pose(
+        &mut self, i: usize, local: Rect, own_dirty: bool, parent_dirty: bool,
+    ) -> (NodeId, Rect, f32, u32) {
         let n = &self.nodes[i];
         debug_assert_eq!(n.hot_slot, NONE);
         let id = n.id;
         let parent = n.parent;
         let opacity = n.opacity.clamp(0.0, 1.0);
-        let (radius, fill) = self.visuals.get(n.visual, id);
-        let (parent_id, parent_ox64, parent_oy64, parent_rx64, parent_ry64) = if parent == NONE {
-            (None, 0.0, 0.0, 0.0, 0.0)
+        let (parent_ox64, parent_oy64, parent_rx64, parent_ry64) = if parent == NONE {
+            (0.0, 0.0, 0.0, 0.0)
         } else {
             let pr = &self.rests[parent as usize];
-            (Some(self.nodes[parent as usize].id), pr.origin_x, pr.origin_y, pr.rest_x, pr.rest_y)
+            (pr.origin_x, pr.origin_y, pr.rest_x, pr.rest_y)
         };
         let wx64 = parent_ox64 + f64::from(local.x);
         let wy64 = parent_oy64 + f64::from(local.y);
@@ -547,7 +567,6 @@ impl Scene {
         let shown_x64 = wx64 + 0.0;
         let shown_y64 = wy64 + 0.0;
         let shown = Rect::new(shown_x64 as f32, shown_y64 as f32, local.w, local.h);
-        let anchor = Vec2::new(shown.x + 0.5 * shown.w, shown.y + 0.5 * shown.h);
         let mut fl = 0u32;
         if own_dirty && !parent_dirty {
             fl |= flags::ANIMATED;
@@ -577,6 +596,18 @@ impl Scene {
             h: local.h,
             moving,
         };
+        (id, shown, opacity, fl)
+    }
+
+    #[inline]
+    fn compute_plain(
+        &mut self, i: usize, local: Rect, scale: f32, own_dirty: bool, parent_dirty: bool,
+    ) -> (Presented, (Corners, Color)) {
+        let (id, shown, opacity, fl) = self.update_plain_pose(i, local, own_dirty, parent_dirty);
+        let n = &self.nodes[i];
+        let (radius, fill) = self.visuals.get(n.visual, id);
+        let parent_id = (n.parent != NONE).then(|| self.nodes[n.parent as usize].id);
+        let anchor = Vec2::new(shown.x + 0.5 * shown.w, shown.y + 0.5 * shown.h);
         let out = Presented {
             node: id,
             parent: parent_id,
@@ -597,7 +628,7 @@ impl Scene {
     }
 
     fn compute(
-        &mut self, i: usize, scale: f32, reduced: bool, own_dirty: bool, parent_dirty: bool,
+        &mut self, i: usize, scale: f32, reduced: bool, own_dirty: bool, parent_dirty: bool, need_snap: bool,
     ) -> (Presented, (Corners, Color), Vec2) {
         let parent = self.nodes[i].parent;
         let (parent_origin_x64, parent_origin_y64) = if parent == NONE {
@@ -716,8 +747,8 @@ impl Scene {
         let in_flow = !self.presence_exiting(i) || !self.node_transition(i).pop_layout;
         let out = Presented {
             node: n.id,
-            parent: (parent != NONE).then(|| self.nodes[parent as usize].id),
-            rect: snap_rect(shown, scale),
+            parent: (need_snap && parent != NONE).then(|| self.nodes[parent as usize].id),
+            rect: if need_snap { snap_rect(shown, scale) } else { shown },
             opacity: (own_opacity * s[0]).clamp(0.0, 1.0),
             transform: Transform { translate: Vec2::ZERO, scale: Vec2::new(sc, sc), rotate: rotation },
             anchor,
