@@ -414,52 +414,52 @@ fn attach_virtual_keyboard_and_a11y(
         let focus_key = focus_key.clone();
         target = target.chain_on_key_handler(KeyHandler::from_erased(
             move |mut s: StateAccess<'_>, ev: &KeyEvent, tx: &mut Tx| {
-            if ctx.access(s.reborrow()).keyboard_lifted_id().is_some() {
-                if ev.key == Key::Tab && ctx.omits_container {
-                    if let Some((_, msg)) = ctx.access(s).keyboard_cancel_virtual(ctx.core.labels.as_ref()) {
-                        ctx.core.measure.virtual_measure().clear_lifted_focus_key();
-                        tx.announce(msg, LiveRegion::Polite);
+                if ctx.access(s.reborrow()).keyboard_lifted_id().is_some() {
+                    if ev.key == Key::Tab && ctx.omits_container {
+                        if let Some((_, msg)) = ctx.access(s).keyboard_cancel_virtual(ctx.core.labels.as_ref()) {
+                            ctx.core.measure.virtual_measure().clear_lifted_focus_key();
+                            tx.announce(msg, LiveRegion::Polite);
+                        }
+                        return false;
                     }
+                    return handle_lifted_key(s, ev, &ctx, tx);
+                }
+                let count = ctx.core.measure.virtual_measure().count();
+                let Some(live_index) = resolve_live_index(s.as_state_ref(), count, item.index, &item.item_id, &ctx.id_fn)
+                else {
+                    return false;
+                };
+                if ctx.draggable.as_ref().is_some_and(|p| !p(s.as_state_ref(), live_index)) {
                     return false;
                 }
-                return handle_lifted_key(s, ev, &ctx, tx);
-            }
-            let count = ctx.core.measure.virtual_measure().count();
-            let Some(live_index) = resolve_live_index(s.as_state_ref(), count, item.index, &item.item_id, &ctx.id_fn)
-            else {
-                return false;
-            };
-            if ctx.draggable.as_ref().is_some_and(|p| !p(s.as_state_ref(), live_index)) {
-                return false;
-            }
-            let self_focused =
-                tx.focused() == Some(focus_key.as_deref().unwrap_or(&item_key(&ctx.core.list_key, &item.item_id)));
-            if let Some(step) = direct_arrow_step(ev, ctx.core.keyboard_mode, self_focused) {
-                let mv = DirectMove {
-                    live_index,
-                    count,
-                    up: step == KeyboardStep::Up,
-                    focus_key: focus_key.as_deref(),
-                };
-                exec_virtual_direct(s, &ctx, &item, mv, tx);
-                return true;
-            }
-            if is_lift_trigger(ev, ctx.core.keyboard_mode, tx.key_repeat()) {
-                let msg = ctx.access(s).keyboard_lift_virtual(
-                    item.item_id.clone(),
-                    item.item_label.clone(),
-                    live_index,
-                    count,
-                    ctx.core.labels.as_ref(),
-                );
-                ctx.core.measure.virtual_measure().set_lifted_focus_key(&item.item_id, focus_key.as_deref());
-                if !ctx.omits_container {
-                    tx.focus(ctx.core.list_key.clone(), true);
+                let self_focused =
+                    tx.focused() == Some(focus_key.as_deref().unwrap_or(&item_key(&ctx.core.list_key, &item.item_id)));
+                if let Some(step) = direct_arrow_step(ev, ctx.core.keyboard_mode, self_focused) {
+                    let mv = DirectMove {
+                        live_index,
+                        count,
+                        up: step == KeyboardStep::Up,
+                        focus_key: focus_key.as_deref(),
+                    };
+                    exec_virtual_direct(s, &ctx, &item, mv, tx);
+                    return true;
                 }
-                tx.announce(msg, LiveRegion::Polite);
-                return true;
-            }
-            false
+                if is_lift_trigger(ev, ctx.core.keyboard_mode, tx.key_repeat()) {
+                    let msg = ctx.access(s).keyboard_lift_virtual(
+                        item.item_id.clone(),
+                        item.item_label.clone(),
+                        live_index,
+                        count,
+                        ctx.core.labels.as_ref(),
+                    );
+                    ctx.core.measure.virtual_measure().set_lifted_focus_key(&item.item_id, focus_key.as_deref());
+                    if !ctx.omits_container {
+                        tx.focus(ctx.core.list_key.clone(), true);
+                    }
+                    tx.announce(msg, LiveRegion::Polite);
+                    return true;
+                }
+                false
             },
         ));
     }

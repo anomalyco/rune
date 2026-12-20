@@ -465,52 +465,52 @@ fn attach_drag_handler(target: El, ctx: &Rc<DragHandlers>, item: &Rc<ItemRef>, u
     let item = item.clone();
     target.claims_drag_axis(false).drag_threshold(SLOP).on_drag_handler(DragHandler::from_erased(
         move |mut s: StateAccess<'_>, d: &mut Drag, tx: &mut Tx| {
-        let turn = ctx.measure.with_confinement_snapshot(|layout, drop_onto_flags, cross_group, group_locked| {
-            match d.phase {
-                Phase::Down => {
-                    ctx.measure.reset_scroll_resync();
-                    let rect = find_item_rect(layout, item.group_id.as_deref(), item.index, &item.item_id);
-                    let wp = d.window_point();
-                    let grab_offset = if use_item_rect_grab {
-                        match rect {
-                            Some(r) if r[2] > 0.0 && r[3] > 0.0 => [wp[0] - r[0], wp[1] - r[1]],
-                            _ => [d.start_x, d.start_y],
+            let turn = ctx.measure.with_confinement_snapshot(|layout, drop_onto_flags, cross_group, group_locked| {
+                match d.phase {
+                    Phase::Down => {
+                        ctx.measure.reset_scroll_resync();
+                        let rect = find_item_rect(layout, item.group_id.as_deref(), item.index, &item.item_id);
+                        let wp = d.window_point();
+                        let grab_offset = if use_item_rect_grab {
+                            match rect {
+                                Some(r) if r[2] > 0.0 && r[3] > 0.0 => [wp[0] - r[0], wp[1] - r[1]],
+                                _ => [d.start_x, d.start_y],
+                            }
+                        } else {
+                            [d.start_x, d.start_y]
+                        };
+                        let st = ctx.access(s.reborrow());
+                        let was_held = st.is_held();
+                        st.begin_pointer_down(
+                            item.item_id.clone(),
+                            item.item_label.clone(),
+                            item.group_id.clone(),
+                            item.index,
+                            wp,
+                            grab_offset,
+                            rect,
+                            layout.scroll_offset,
+                        );
+                        if let Some(ids) = &item.drag_ids {
+                            st.set_pressed_drag_ids(ids);
                         }
-                    } else {
-                        [d.start_x, d.start_y]
-                    };
-                    let st = ctx.access(s.reborrow());
-                    let was_held = st.is_held();
-                    st.begin_pointer_down(
-                        item.item_id.clone(),
-                        item.item_label.clone(),
-                        item.group_id.clone(),
-                        item.index,
-                        wp,
-                        grab_offset,
-                        rect,
-                        layout.scroll_offset,
-                    );
-                    if let Some(ids) = &item.drag_ids {
-                        st.set_pressed_drag_ids(ids);
+                        DragTurnOutcome::settled(Effects::none(), PointerCommit::None, !was_held)
                     }
-                    DragTurnOutcome::settled(Effects::none(), PointerCommit::None, !was_held)
+                    Phase::Move => {
+                        let allowed = ctx.compute_allowed_groups(s.reborrow(), layout, cross_group, group_locked);
+                        let src = LayoutDragSource { layout, drop_onto_flags, allowed_groups: allowed.as_deref() };
+                        ctx.step_drag_move(s.reborrow(), d.window_point(), tx, &src)
+                    }
+                    Phase::Up => {
+                        let allowed = ctx.compute_allowed_groups(s.reborrow(), layout, cross_group, group_locked);
+                        let src = LayoutDragSource { layout, drop_onto_flags, allowed_groups: allowed.as_deref() };
+                        ctx.refresh_before_up(s.reborrow(), d.cancelled(), d.window_point(), &src);
+                        let (effects, commit) = ctx.access(s.reborrow()).commit_pointer_up(d.cancelled(), layout);
+                        DragTurnOutcome::settled(effects, commit, true)
+                    }
                 }
-                Phase::Move => {
-                    let allowed = ctx.compute_allowed_groups(s.reborrow(), layout, cross_group, group_locked);
-                    let src = LayoutDragSource { layout, drop_onto_flags, allowed_groups: allowed.as_deref() };
-                    ctx.step_drag_move(s.reborrow(), d.window_point(), tx, &src)
-                }
-                Phase::Up => {
-                    let allowed = ctx.compute_allowed_groups(s.reborrow(), layout, cross_group, group_locked);
-                    let src = LayoutDragSource { layout, drop_onto_flags, allowed_groups: allowed.as_deref() };
-                    ctx.refresh_before_up(s.reborrow(), d.cancelled(), d.window_point(), &src);
-                    let (effects, commit) = ctx.access(s.reborrow()).commit_pointer_up(d.cancelled(), layout);
-                    DragTurnOutcome::settled(effects, commit, true)
-                }
-            }
-        });
-        ctx.finish_drag_turn(s, tx, turn, false, false);
+            });
+            ctx.finish_drag_turn(s, tx, turn, false, false);
         },
     ))
 }
@@ -534,53 +534,53 @@ fn attach_keyboard_and_a11y(
         let focus_key = focus_key.clone();
         target = target.chain_on_key_handler(KeyHandler::from_erased(
             move |mut s: StateAccess<'_>, ev: &KeyEvent, tx: &mut Tx| {
-            let effects = ctx.measure.with_confinement_snapshot(|layout, _, cross_group, group_locked| {
-                let lifted_here = ctx.access(s.reborrow()).keyboard_lifted_id() == Some(item.item_id.as_str());
-                let event = if lifted_here {
-                    match decode_lifted_key(ev, tx.key_repeat()) {
-                        Some(LiftedKey::Step(step)) => Some(SortableEvent::KeyboardStep(step)),
-                        Some(LiftedKey::Commit) => Some(SortableEvent::KeyboardCommit),
-                        Some(LiftedKey::Cancel) => Some(SortableEvent::Cancel),
-                        Some(LiftedKey::PageUp | LiftedKey::PageDown) | None => None,
-                    }
-                } else if let Some(step) = direct_arrow_step(
-                    ev,
-                    ctx.keyboard_mode,
-                    tx.focused() == Some(focus_key.as_deref().unwrap_or(&item_key(&ctx.list_key, &item.item_id))),
-                ) {
-                    Some(item.direct_move(step))
-                } else if is_lift_trigger(ev, ctx.keyboard_mode, tx.key_repeat()) {
-                    Some(SortableEvent::KeyboardLift {
-                        item_id: item.item_id.clone(),
-                        item_label: item.item_label.clone(),
-                        group: item.group_id.clone(),
-                        index: item.index,
-                    })
-                } else {
-                    None
-                }?;
-                let allowed = match &event {
-                    SortableEvent::KeyboardStep(_) | SortableEvent::KeyboardCommit => {
-                        ctx.compute_allowed_groups(s.reborrow(), layout, cross_group, group_locked)
-                    }
-                    SortableEvent::KeyboardDirectMove { .. } => allowed_groups_for(
-                        StateView::Erased(s.as_state_ref()),
-                        layout,
-                        Confinement { from_group: item.group_id.as_deref(), cross_group, group_locked },
-                        std::slice::from_ref(&item.item_id),
-                        ctx.can_move.as_ref(),
-                    ),
-                    _ => None,
-                };
-                Some(
-                    ctx.access(s.reborrow())
-                        .step_with_confinement(event, layout, ctx.labels.as_ref(), allowed.as_deref()),
-                )
-            });
-            let Some(effects) = effects else { return false };
-            let override_pair = focus_key.as_deref().map(|fk| (item.item_id.as_str(), fk));
-            ctx.apply_effects_with_focus(s, effects, tx, false, override_pair);
-            true
+                let effects = ctx.measure.with_confinement_snapshot(|layout, _, cross_group, group_locked| {
+                    let lifted_here = ctx.access(s.reborrow()).keyboard_lifted_id() == Some(item.item_id.as_str());
+                    let event = if lifted_here {
+                        match decode_lifted_key(ev, tx.key_repeat()) {
+                            Some(LiftedKey::Step(step)) => Some(SortableEvent::KeyboardStep(step)),
+                            Some(LiftedKey::Commit) => Some(SortableEvent::KeyboardCommit),
+                            Some(LiftedKey::Cancel) => Some(SortableEvent::Cancel),
+                            Some(LiftedKey::PageUp | LiftedKey::PageDown) | None => None,
+                        }
+                    } else if let Some(step) = direct_arrow_step(
+                        ev,
+                        ctx.keyboard_mode,
+                        tx.focused() == Some(focus_key.as_deref().unwrap_or(&item_key(&ctx.list_key, &item.item_id))),
+                    ) {
+                        Some(item.direct_move(step))
+                    } else if is_lift_trigger(ev, ctx.keyboard_mode, tx.key_repeat()) {
+                        Some(SortableEvent::KeyboardLift {
+                            item_id: item.item_id.clone(),
+                            item_label: item.item_label.clone(),
+                            group: item.group_id.clone(),
+                            index: item.index,
+                        })
+                    } else {
+                        None
+                    }?;
+                    let allowed = match &event {
+                        SortableEvent::KeyboardStep(_) | SortableEvent::KeyboardCommit => {
+                            ctx.compute_allowed_groups(s.reborrow(), layout, cross_group, group_locked)
+                        }
+                        SortableEvent::KeyboardDirectMove { .. } => allowed_groups_for(
+                            StateView::Erased(s.as_state_ref()),
+                            layout,
+                            Confinement { from_group: item.group_id.as_deref(), cross_group, group_locked },
+                            std::slice::from_ref(&item.item_id),
+                            ctx.can_move.as_ref(),
+                        ),
+                        _ => None,
+                    };
+                    Some(
+                        ctx.access(s.reborrow())
+                            .step_with_confinement(event, layout, ctx.labels.as_ref(), allowed.as_deref()),
+                    )
+                });
+                let Some(effects) = effects else { return false };
+                let override_pair = focus_key.as_deref().map(|fk| (item.item_id.as_str(), fk));
+                ctx.apply_effects_with_focus(s, effects, tx, false, override_pair);
+                true
             },
         ));
     }

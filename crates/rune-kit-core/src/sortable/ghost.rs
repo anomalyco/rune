@@ -81,14 +81,18 @@ pub(crate) fn extract_ghost_payload(
     items: &mut dyn Iterator<Item = super::items::SortableItem>,
     drag_id: &str,
 ) -> Option<GhostPayload> {
-    let item = items.find(|it| it.id == drag_id)?;
-    match item.ghost {
-        Some(custom) => Some(GhostPayload { content: custom.into_el(), is_custom: true }),
-        None => Some(GhostPayload {
-            content: item.content.into_el(super::items::SortableHandle::inert()),
-            is_custom: false,
-        }),
+    for item in items {
+        if item.id == drag_id {
+            return Some(match item.ghost {
+                Some(custom) => GhostPayload { content: custom.into_el(), is_custom: true },
+                None => GhostPayload {
+                    content: item.content.into_el(super::items::SortableHandle::inert()),
+                    is_custom: false,
+                },
+            });
+        }
     }
+    None
 }
 
 /// Applies optional horizontal axis locking and viewport/list bounds clamping to a window-space
