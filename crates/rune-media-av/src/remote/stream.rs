@@ -7,13 +7,14 @@ use super::fetch::{HttpRangeConfig, RangeFetcher};
 use super::prefetch::SeekCoalescer;
 use super::probe::HttpRangeStreamBuilder;
 use super::protocol::{ByteRange, ResourceValidators};
-use super::state::{RemoteClock, TransportMachine, TransportSnapshot, TransportState};
+use super::state::{
+    CancelSignal, RemoteClock, TransportMachine, TransportSnapshot, TransportState,
+};
 use super::url::ValidatedUrl;
 use crate::lock::lock;
 use crate::{ByteStream, MediaSource, MediaStream, Player, ThumbnailRequest};
 use std::fmt;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 mod reconnect;
@@ -38,7 +39,7 @@ struct StreamInner {
     mime: String,
     ext: String,
     waker: Option<rune_core::Waker>,
-    cancelled: AtomicBool,
+    cancelled: CancelSignal,
     state: Mutex<MutableState>,
 }
 
@@ -100,7 +101,7 @@ impl HttpRangeStream {
             mime,
             ext,
             waker,
-            cancelled: AtomicBool::new(false),
+            cancelled: CancelSignal::new(),
             state: Mutex::new(MutableState {
                 current_url,
                 headers,
@@ -190,19 +191,19 @@ impl HttpRangeStream {
     /// Signals cancellation, aborting any active retry backoff sleep immediately without wedging
     /// decoder threads.
     pub fn cancel(&self) {
-        self.inner.cancelled.store(true, Ordering::Release);
+        self.inner.cancelled.cancel();
         self.wake();
     }
 
     /// Clears the cancellation flag so the stream can resume serving reads.
     pub fn reset_cancel(&self) {
-        self.inner.cancelled.store(false, Ordering::Release);
+        self.inner.cancelled.reset();
     }
 
     /// Returns `true` if [`Self::cancel`] is active.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.inner.cancelled.load(Ordering::Acquire)
+        self.inner.cancelled.is_cancelled()
     }
 
     /// Proactively fetches and caches missing chunks covering `[offset, offset + len)`, returning

@@ -154,10 +154,17 @@ fn rune_device() -> Option<Arc<gpu::Device>> {
     loop {
         match gpu::device() {
             Ok(device) => return Some(device),
-            Err(_) if crate::native_surface::windows::presenting_device().is_none() && rune_core::time::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
+            Err(_) => {
+                let remaining = deadline.saturating_duration_since(rune_core::time::now());
+                if remaining.is_zero()
+                    || crate::native_surface::windows::presenting_device().is_some()
+                {
+                    return None;
+                }
+                if crate::native_surface::windows::wait_presenting_device(remaining).is_none() {
+                    return None;
+                }
             }
-            Err(_) => return None,
         }
     }
 }

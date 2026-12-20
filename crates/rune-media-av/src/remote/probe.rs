@@ -13,13 +13,13 @@ use super::protocol::{
     parse_retry_after_secs, validate_range_response,
 };
 use super::state::{
-    ReconnectDecision, ReconnectPolicy, RemoteClock, SystemClock, TransportMachine,
+    CancelSignal, ReconnectDecision, ReconnectPolicy, RemoteClock, SystemClock, TransportMachine,
+    sleep_with_cancel,
 };
 use super::stream::{HttpRangeStream, populate_cache_from_span};
 use super::url::{UrlPolicy, ValidatedUrl, validate_custom_header};
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 /// Builder for [`HttpRangeStream`].
 pub struct HttpRangeStreamBuilder {
@@ -253,7 +253,7 @@ fn probe_origin(
     validators: &mut ResourceValidators,
     transport: &mut TransportMachine,
 ) -> Result<ProbeOutcome, RemoteError> {
-    let never_cancelled = AtomicBool::new(false);
+    let never_cancelled = CancelSignal::new();
     let head_outcome = run_probe_request(
         fetcher,
         clock,
@@ -380,7 +380,7 @@ fn run_probe_request(
     headers: &[(String, String)],
     if_range: Option<String>,
     transport: &mut TransportMachine,
-    cancelled: &AtomicBool,
+    cancelled: &CancelSignal,
 ) -> Result<RedirectOutcome, RemoteError> {
     let mut attempt: u32 = 0;
     let started_ms = clock.now_ms();
@@ -427,7 +427,7 @@ fn run_probe_request(
         match transport.on_transient_failure(clock.now_ms(), started_ms, attempt, retry_after, false)
         {
             ReconnectDecision::Retry { backoff, .. } => {
-                if !clock.sleep_cancellable(backoff, cancelled) {
+                if !sleep_with_cancel(clock, backoff, cancelled) {
                     return Err(RemoteError::Cancelled);
                 }
             }
