@@ -912,4 +912,51 @@ fn evict_append_shifts_capped_list_in_sublinear_key_calls_and_fails_closed() {
     small.frame(1.0 / 60.0);
     assert!(KEY_CALLS.get() >= N, "full eviction must fail closed to full rekey, got {}", KEY_CALLS.get());
     assert_eq!(small.commit.virtuals()["scroll/rows-evict-fail"].index_of("z0"), Some(0));
+
+    // 2e. Rotating/reusing a just-evicted key in the tail fails closed to full rekey and preserves
+    //     existing measured height and birth commit (even when the rotated row lands offscreen).
+    struct Rot { keys: VecDeque<String>, evicted: u64, version: u64 }
+    fn rot_view(s: &Rot, _: &mut Cx<Rot>) -> El {
+        col().key("scroll").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(
+            col().key("rows-evict-rot").w_full().growth(GrowthSpec::default())
+                .virtual_rows(
+                    s.keys.len(),
+                    20.0,
+                    |s: &Rot, i| Cow::Borrowed(s.keys[i].as_str()),
+                    |s: &Rot, i| el().w_full().h(if s.keys[i] == "r0" { 37.0 } else { 20.0 }),
+                )
+                .virtual_rows_version(s.version)
+                .virtual_rows_append_only()
+                .virtual_rows_evicted(7, s.evicted),
+        )
+    }
+    const ROT_N: usize = 60;
+    let mut rot = Runtime::new(
+        Rot { keys: (0..ROT_N).map(|i| format!("r{i}")).collect(), evicted: 0, version: 0 },
+        rot_view,
+        (300.0, 200.0),
+        Env::default(),
+    );
+    rot.frame(0.0);
+    for _ in 0..4 { rot.frame(1.0 / 60.0); }
+    let born0 = rot.commit.virtuals()["scroll/rows-evict-rot"].born[0];
+    assert_eq!(rot.commit.virtuals()["scroll/rows-evict-rot"].height("r0"), 37.0);
+    rot.update(|s, _| s.keys.push_back(format!("r{ROT_N}")));
+    rot.frame(1.0 / 60.0);
+    #[cfg(debug_assertions)]
+    assert!(rot.commit.virtuals()["scroll/rows-evict-rot"].append_only_fast);
+    rot.update(|s, _| {
+        let front = s.keys.pop_front().unwrap();
+        s.keys.push_back(front);
+        s.evicted += 1;
+        s.version += 1;
+    });
+    rot.frame(1.0 / 60.0);
+    let vr = &rot.commit.virtuals()["scroll/rows-evict-rot"];
+    #[cfg(debug_assertions)]
+    assert!(!vr.append_only_fast, "reusing an evicted key must fail closed to full rekey");
+    assert_eq!(vr.index_of("r0"), Some(ROT_N));
+    assert!(!vr.is_mounted(ROT_N));
+    assert_eq!(vr.born[ROT_N], born0, "reused evicted key must preserve birth commit");
+    assert_eq!(vr.height("r0"), 37.0, "reused evicted key must preserve measured height");
 }

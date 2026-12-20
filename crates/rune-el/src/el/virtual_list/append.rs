@@ -54,12 +54,19 @@ impl VirtualList {
 
     /// Attempts the `O(drop_front + added + log N)` evicted-front append fast path for a 1D
     /// `El::virtual_rows_append_only` list when the caller's `(stream_id, evicted)` cursor
-    /// advanced by `drop_front`.
+    /// advanced by `drop_front` and the list is already fully hydrated (optional active `known`,
+    /// `estimates`, or `row_no_anchor` layers still shift linearly). When transitioning out of
+    /// `PrefixBootstrap` (`self.keys.len() < self.logical_item_count()`), the first eviction
+    /// performs a one-time `O(logical_len)` hydration of the remaining unhydrated tail (matching
+    /// [`Self::try_append_rows`]), and every subsequent evicting append on the hydrated list runs
+    /// in `O(drop_front + added + log N)`.
     ///
     /// Probes shifted surviving keys (`O(1)` in release, plus mounted surviving rows in debug) and
-    /// checks tail-key uniqueness (including any unhydrated `PrefixBootstrap` slice) before calling
-    /// `before_mutate` or mutating `self`. Returns `None` without modifying `self` when any check
-    /// fails so the caller falls back to full rekeying.
+    /// checks that `new_keys` (including any unhydrated `PrefixBootstrap` slice) contains no
+    /// internal duplicates and does not collide with any existing key in `self.keys` (including
+    /// evicted `0..drop_front`) before calling `before_mutate` or mutating `self`. Returns `None`
+    /// without modifying `self` when any check fails so the caller falls back to full rekeying
+    /// (preserving row state and reorder anchoring on rotated/reused keys).
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn try_evict_append_rows(
         &mut self,
@@ -110,42 +117,29 @@ impl VirtualList {
         let hydrated_count = surviving.saturating_sub(surviving_loaded);
         let new_keys = rows.collect_keys_range(state, surviving_loaded..new_len);
         let total_added = new_keys.len();
-        let (anchor, held) = {
-            let mut seen: Option<HashSet<&str>> = None;
-            if total_added == 1 {
-                if self.index_of(&new_keys[0]).is_some_and(|i| i >= drop_front) {
+        if total_added == 1 {
+            if self.index_of(&new_keys[0]).is_some() {
+                return None;
+            }
+        } else if total_added > 1 {
+            let mut seen = HashSet::with_capacity_and_hasher(total_added, Default::default());
+            for k in &new_keys {
+                if self.index_of(k).is_some() || !seen.insert(k.as_str()) {
                     return None;
                 }
-            } else if total_added > 1 {
-                let mut set = HashSet::with_capacity_and_hasher(total_added, Default::default());
-                for k in &new_keys {
-                    if self.index_of(k).is_some_and(|i| i >= drop_front) || !set.insert(k.as_str())
-                    {
-                        return None;
-                    }
-                }
-                seen = Some(set);
             }
-            before_mutate(self);
-            let in_new = |k: &str| match &seen {
-                Some(set) => set.contains(k),
-                None => new_keys.first().is_some_and(|only| only.as_str() == k),
-            };
-            let survives =
-                |k: &str| self.index_of(k).is_some_and(|i| i >= drop_front) || in_new(k);
+        }
+        before_mutate(self);
+        let (anchor, held) = {
+            let survives = |k: &str| self.index_of(k).is_some_and(|i| i >= drop_front);
             let anchor = offset.and_then(|o| self.first_visible_in_viewport(o, &survives));
             let held = offset
                 .is_none_or(|o| anchor.is_some() || self.any_visible_in_viewport(o, &survives));
-            let mut dropped = 0usize;
-            for i in 0..drop_front {
-                let old_key = self.keys[i].as_str();
-                if !in_new(old_key) {
-                    if dropped >= crate::memo::retention::vrow::MAX_DROPPED_VIRTUAL_TAGS {
-                        on_dropped(None);
-                        break;
-                    }
-                    on_dropped(Some(old_key));
-                    dropped += 1;
+            if drop_front > crate::memo::retention::vrow::MAX_DROPPED_VIRTUAL_TAGS {
+                on_dropped(None);
+            } else {
+                for k in self.keys.iter().take(drop_front) {
+                    on_dropped(Some(k.as_str()));
                 }
             }
             (anchor, held)
