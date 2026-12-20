@@ -19,37 +19,74 @@ struct Segment {
     identity: bool,
 }
 
+/// Reusable backing storage for non-contiguous [`SegMap`] builds (multi-line spans with
+/// stripped container prefixes or normalized line endings, and table cells containing `\|`).
+#[derive(Default)]
+pub(crate) struct SegScratch {
+    buf: String,
+    segments: Vec<Segment>,
+}
+
+#[cfg(test)]
+impl SegScratch {
+    pub(super) fn buf_addr_cap(&self) -> (usize, usize) {
+        (self.buf.as_ptr().addr(), self.buf.capacity())
+    }
+
+    pub(super) fn segments_addr_cap(&self) -> (usize, usize) {
+        (self.segments.as_ptr().addr(), self.segments.capacity())
+    }
+}
+
 /// Contiguous view of an inline span (one or more stripped lines, or a table cell) paired
 /// with an exact mapping back to source byte offsets.
 ///
 /// Single-line spans, plain multi-line paragraphs without container prefixes, and table
-/// cells without escaped pipes borrow `src` directly with zero heap allocation.
-pub(crate) struct SegMap<'a> {
+/// cells without escaped pipes borrow `src` directly with zero heap allocation; non-contiguous
+/// spans reuse the caller's [`SegScratch`].
+#[derive(Clone, Copy)]
+pub(crate) struct SegMap<'a, 'b> {
     src: &'a str,
-    buf: Cow<'a, str>,
+    buf: &'b str,
     fast_base: Option<usize>,
-    segments: Vec<Segment>,
+    segments: &'b [Segment],
 }
 
-impl<'a> SegMap<'a> {
+impl<'a, 'b> SegMap<'a, 'b> {
+    /// Builds a zero-copy [`SegMap`] directly borrowing `src[start..end]`.
+    #[inline]
+    pub(crate) fn from_borrowed(src: &'a str, start: usize, end: usize) -> Self
+    where
+        'a: 'b,
+    {
+        Self {
+            src,
+            buf: &src[start..end],
+            fast_base: Some(start),
+            segments: &[],
+        }
+    }
+
     /// Builds a [`SegMap`] covering `lines`, joining them with `'\n'`.
-    pub(crate) fn from_lines(src: &'a str, lines: &[SpanLine]) -> Self {
+    pub(crate) fn from_lines(
+        src: &'a str,
+        lines: &[SpanLine],
+        scratch: &'b mut SegScratch,
+    ) -> Self
+    where
+        'a: 'b,
+    {
         if lines.is_empty() {
             return Self {
                 src,
-                buf: Cow::Borrowed(""),
+                buf: "",
                 fast_base: Some(0),
-                segments: Vec::new(),
+                segments: &[],
             };
         }
         if lines.len() == 1 {
             let line = lines[0];
-            return Self {
-                src,
-                buf: Cow::Borrowed(&src[line.start..line.end]),
-                fast_base: Some(line.start),
-                segments: Vec::new(),
-            };
+            return Self::from_borrowed(src, line.start, line.end);
         }
         let bytes = src.as_bytes();
         let contiguous = lines
@@ -58,23 +95,20 @@ impl<'a> SegMap<'a> {
         if contiguous {
             let start = lines[0].start;
             let end = lines[lines.len() - 1].end;
-            return Self {
-                src,
-                buf: Cow::Borrowed(&src[start..end]),
-                fast_base: Some(start),
-                segments: Vec::new(),
-            };
+            return Self::from_borrowed(src, start, end);
         }
         let total: usize = lines.iter().map(|l| l.end - l.start + 1).sum();
-        let mut buf = String::with_capacity(total);
-        let mut segments = Vec::with_capacity(lines.len() * 2);
+        scratch.buf.clear();
+        scratch.buf.reserve(total);
+        scratch.segments.clear();
+        scratch.segments.reserve(lines.len() * 2);
         for (idx, &line) in lines.iter().enumerate() {
             if idx > 0 {
                 let prev = lines[idx - 1];
-                let bs = buf.len();
-                buf.push('\n');
+                let bs = scratch.buf.len();
+                scratch.buf.push('\n');
                 let is_lf = prev.nl_end == prev.end + 1 && bytes.get(prev.end) == Some(&b'\n');
-                segments.push(Segment {
+                scratch.segments.push(Segment {
                     buf_start: bs,
                     buf_end: bs + 1,
                     src_start: prev.end,
@@ -83,11 +117,11 @@ impl<'a> SegMap<'a> {
                 });
             }
             if line.start < line.end {
-                let bs = buf.len();
-                buf.push_str(&src[line.start..line.end]);
-                segments.push(Segment {
+                let bs = scratch.buf.len();
+                scratch.buf.push_str(&src[line.start..line.end]);
+                scratch.segments.push(Segment {
                     buf_start: bs,
-                    buf_end: buf.len(),
+                    buf_end: scratch.buf.len(),
                     src_start: line.start,
                     src_end: line.end,
                     identity: true,
@@ -96,9 +130,9 @@ impl<'a> SegMap<'a> {
         }
         Self {
             src,
-            buf: Cow::Owned(buf),
+            buf: scratch.buf.as_str(),
             fast_base: None,
-            segments,
+            segments: scratch.segments.as_slice(),
         }
     }
 
@@ -109,28 +143,28 @@ impl<'a> SegMap<'a> {
         start: usize,
         end: usize,
         has_escaped_pipe: bool,
-    ) -> Self {
+        scratch: &'b mut SegScratch,
+    ) -> Self
+    where
+        'a: 'b,
+    {
         if !has_escaped_pipe || start >= end {
-            return Self {
-                src,
-                buf: Cow::Borrowed(&src[start..end]),
-                fast_base: Some(start),
-                segments: Vec::new(),
-            };
+            return Self::from_borrowed(src, start, end);
         }
         let bytes = src.as_bytes();
-        let mut buf = String::with_capacity(end - start);
-        let mut segments = Vec::new();
+        scratch.buf.clear();
+        scratch.buf.reserve(end - start);
+        scratch.segments.clear();
         let mut chunk_start = start;
         let mut i = start;
         while i < end {
             if bytes[i] == b'\\' && i + 1 < end && bytes[i + 1] == b'|' {
                 if chunk_start < i {
-                    let bs = buf.len();
-                    buf.push_str(&src[chunk_start..i]);
-                    segments.push(Segment {
+                    let bs = scratch.buf.len();
+                    scratch.buf.push_str(&src[chunk_start..i]);
+                    scratch.segments.push(Segment {
                         buf_start: bs,
-                        buf_end: buf.len(),
+                        buf_end: scratch.buf.len(),
                         src_start: chunk_start,
                         src_end: i,
                         identity: true,
@@ -145,11 +179,11 @@ impl<'a> SegMap<'a> {
             i += 1;
         }
         if chunk_start < end {
-            let bs = buf.len();
-            buf.push_str(&src[chunk_start..end]);
-            segments.push(Segment {
+            let bs = scratch.buf.len();
+            scratch.buf.push_str(&src[chunk_start..end]);
+            scratch.segments.push(Segment {
                 buf_start: bs,
-                buf_end: buf.len(),
+                buf_end: scratch.buf.len(),
                 src_start: chunk_start,
                 src_end: end,
                 identity: true,
@@ -157,15 +191,15 @@ impl<'a> SegMap<'a> {
         }
         Self {
             src,
-            buf: Cow::Owned(buf),
+            buf: scratch.buf.as_str(),
             fast_base: None,
-            segments,
+            segments: scratch.segments.as_slice(),
         }
     }
 
     #[inline]
     pub(crate) fn as_str(&self) -> &str {
-        &self.buf
+        self.buf
     }
 
     /// Maps the inclusive start offset `buf_pos` to its source byte offset.

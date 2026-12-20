@@ -73,6 +73,24 @@ pub(super) struct DelimStack {
 }
 
 impl DelimStack {
+    /// Resets the stack for reuse across inline parses while retaining arena capacity.
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.head = None;
+        self.tail = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn entries_addr_cap(&self) -> (usize, usize) {
+        (self.entries.as_ptr().addr(), self.entries.capacity())
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.head.is_none() && self.tail.is_none()
+    }
+
     #[inline]
     pub(super) fn tail(&self) -> Option<usize> {
         self.tail
@@ -138,11 +156,14 @@ impl DelimStack {
     /// Uses `openers_bottom` keyed by `(delimiter, orig_len % 3, can_open)` and monotonic
     /// arena indices so every delimiter is visited a constant number of times (`O(n)`).
     pub(super) fn process(&mut self, toks: &mut [Tok<'_>], stack_bottom: Option<usize>) {
-        let mut openers_bottom = [stack_bottom; 18];
         let mut closer_opt = match stack_bottom {
             Some(b) => self.entries[b].next,
             None => self.head,
         };
+        if closer_opt.is_none() {
+            return;
+        }
+        let mut openers_bottom = [stack_bottom; 18];
         while let Some(closer_idx) = closer_opt {
             let closer = self.entries[closer_idx];
             if !closer.can_close {

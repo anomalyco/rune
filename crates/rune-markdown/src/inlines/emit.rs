@@ -14,10 +14,10 @@ use super::scan::{BareUrlCache, scan_bare_url};
 use super::segmap::SegMap;
 
 struct Emitter<'a, 'b> {
-    segs: &'b SegMap<'a>,
+    segs: &'b SegMap<'a, 'b>,
     bare_autolinks: bool,
     smart_punctuation: bool,
-    open_kept: Vec<bool>,
+    open_kept: &'b mut Vec<bool>,
     depth: usize,
     link_depth: usize,
     url_cache: BareUrlCache,
@@ -78,24 +78,26 @@ impl<'a> Emitter<'a, '_> {
 /// literal buffer slices are coalesced before scanning so unmatched delimiter tokens inside
 /// a URL (such as `_` in `Rust_(lang)`) do not split the URL across separate scans.
 pub(super) fn emit_tokens<'a>(
-    toks: Vec<Tok<'a>>,
-    segs: &SegMap<'a>,
+    toks: &mut Vec<Tok<'a>>,
+    segs: &SegMap<'a, '_>,
     bare_autolinks: bool,
     smart_punctuation: bool,
+    open_kept: &mut Vec<bool>,
     out: &mut Vec<(Event<'a>, Range<usize>)>,
 ) {
+    open_kept.clear();
     let mut em = Emitter {
         segs,
         bare_autolinks,
         smart_punctuation,
-        open_kept: Vec::new(),
+        open_kept,
         depth: 0,
         link_depth: 0,
         url_cache: BareUrlCache::default(),
         pending: None,
         out,
     };
-    for tok in toks {
+    for tok in toks.drain(..) {
         match tok {
             Tok::Text(r) => em.push_lit(r.start, r.end),
             Tok::RawText(r) => {
@@ -178,7 +180,7 @@ pub(super) fn emit_tokens<'a>(
 }
 
 fn emit_plain<'a>(
-    segs: &SegMap<'a>,
+    segs: &SegMap<'a, '_>,
     start: usize,
     end: usize,
     autolink: bool,
@@ -229,7 +231,7 @@ fn emit_plain<'a>(
 }
 
 fn emit_text_segment<'a>(
-    segs: &SegMap<'a>,
+    segs: &SegMap<'a, '_>,
     start: usize,
     end: usize,
     smart_punctuation: bool,
@@ -266,7 +268,7 @@ fn emit_text_segment<'a>(
 }
 
 fn emit_dash_run<'a>(
-    segs: &SegMap<'a>,
+    segs: &SegMap<'a, '_>,
     start: usize,
     end: usize,
     out: &mut Vec<(Event<'a>, Range<usize>)>,

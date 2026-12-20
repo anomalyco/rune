@@ -11,7 +11,7 @@ use crate::event::LinkType;
 use crate::util::is_ascii_ws;
 
 /// Monotonic failure watermarks preventing repeated scans to EOF when a closer is absent.
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub(super) struct FailCache {
     pub(super) no_angle_close: usize,
     pub(super) no_link_angle_close: usize,
@@ -26,7 +26,21 @@ pub(super) struct FailCache {
     pub(super) no_close_bracket: usize,
 }
 
+impl FailCache {
+    /// Resets every watermark to `0` so the cache can be reused for the next inline span.
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_clean(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 const SMALL_BACKTICK_MAX: usize = 32;
+const _: () = assert!(SMALL_BACKTICK_MAX <= u32::BITS as usize);
 
 /// Monotonic backtick-closer index backed by inline fixed-size arrays for run lengths
 /// `1..=32` (zero heap allocation in the common case), falling back to a single lazily
@@ -38,12 +52,42 @@ const SMALL_BACKTICK_MAX: usize = 32;
 pub(super) struct BacktickIndex {
     small_cursor: [usize; SMALL_BACKTICK_MAX],
     small_last: [usize; SMALL_BACKTICK_MAX],
+    /// Bitmask of `0..SMALL_BACKTICK_MAX` slots written since the last [`Self::clear`].
+    small_dirty: u32,
     scanned_to_eof: bool,
     overflow_built: bool,
     overflow: BTreeMap<usize, (usize, Vec<(usize, usize)>)>,
 }
 
 impl BacktickIndex {
+    /// Resets only the slots touched during the previous inline span (plus EOF/overflow flags).
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        let mut bits = self.small_dirty;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            self.small_cursor[idx] = 0;
+            self.small_last[idx] = 0;
+            bits &= bits - 1;
+        }
+        self.small_dirty = 0;
+        self.scanned_to_eof = false;
+        if self.overflow_built {
+            self.overflow.clear();
+            self.overflow_built = false;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_clean(&self) -> bool {
+        self.small_cursor == [0; SMALL_BACKTICK_MAX]
+            && self.small_last == [0; SMALL_BACKTICK_MAX]
+            && self.small_dirty == 0
+            && !self.scanned_to_eof
+            && !self.overflow_built
+            && self.overflow.is_empty()
+    }
+
     pub(super) fn find_close(
         &mut self,
         bytes: &[u8],
@@ -71,10 +115,12 @@ impl BacktickIndex {
                         let r_idx = run_len - 1;
                         if start > self.small_last[r_idx] {
                             self.small_last[r_idx] = start;
+                            self.small_dirty |= 1u32 << r_idx;
                         }
                     }
                     if run_len == len {
                         self.small_cursor[idx] = start;
+                        self.small_dirty |= 1u32 << idx;
                         return Some((start, i));
                     }
                 } else {
@@ -82,6 +128,7 @@ impl BacktickIndex {
                 }
             }
             self.small_cursor[idx] = bytes.len();
+            self.small_dirty |= 1u32 << idx;
             if scan_from == open_end {
                 self.scanned_to_eof = true;
             }
@@ -101,6 +148,7 @@ impl BacktickIndex {
                         let r_idx = run_len - 1;
                         if start > self.small_last[r_idx] {
                             self.small_last[r_idx] = start;
+                            self.small_dirty |= 1u32 << r_idx;
                         }
                     } else {
                         self.overflow

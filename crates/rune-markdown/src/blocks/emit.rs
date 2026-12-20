@@ -10,7 +10,7 @@ use core::ops::Range;
 use crate::event::{
     BlockQuoteKind, CodeBlockKind, Event, ReferenceDefinitions, Tag, TagEnd,
 };
-use crate::inlines::{self, InlineCtx};
+use crate::inlines::{self, InlineCtx, InlineScratch};
 use crate::options::Options;
 use crate::util::{is_ascii_ws, is_space_or_tab, replace_nul, trim_span, unescape_and_decode};
 
@@ -45,6 +45,7 @@ pub(super) fn emit<'a>(
         footnotes,
         ref_budget: inlines::default_ref_budget(src.len()),
     };
+    let mut scratch = InlineScratch::default();
     let mut autocompleted_cells = 0usize;
     let mut stack = Vec::new();
     let mut children = Vec::new();
@@ -164,7 +165,7 @@ pub(super) fn emit<'a>(
                             }),
                             range.clone(),
                         ));
-                        inlines::parse_lines(src, &lines, &mut ctx, &mut out);
+                        inlines::parse_lines(src, &lines, &mut ctx, &mut scratch, &mut out);
                         out.push((Event::End(TagEnd::Heading(level)), range));
                     }
                     NodeKind::Paragraph { mut lines } => {
@@ -184,7 +185,7 @@ pub(super) fn emit<'a>(
                             out.push((Event::TaskListMarker(checked), box_range));
                         }
                         if lines.iter().any(|l| l.start < l.end) {
-                            inlines::parse_lines(src, &lines, &mut ctx, &mut out);
+                            inlines::parse_lines(src, &lines, &mut ctx, &mut scratch, &mut out);
                         }
                         if !in_tight_item {
                             out.push((Event::End(TagEnd::Paragraph), range));
@@ -236,7 +237,7 @@ pub(super) fn emit<'a>(
                         for cell in header.into_iter().take(ncols) {
                             let cr = cell.raw_start..cell.raw_end;
                             out.push((Event::Start(Tag::TableCell), cr.clone()));
-                            inlines::parse_table_cell(src, cell, &mut ctx, &mut out);
+                            inlines::parse_table_cell(src, cell, &mut ctx, &mut scratch, &mut out);
                             out.push((Event::End(TagEnd::TableCell), cr));
                         }
                         out.push((Event::End(TagEnd::TableHead), header_range));
@@ -247,7 +248,7 @@ pub(super) fn emit<'a>(
                                 col += 1;
                                 let cr = cell.raw_start..cell.raw_end;
                                 out.push((Event::Start(Tag::TableCell), cr.clone()));
-                                inlines::parse_table_cell(src, cell, &mut ctx, &mut out);
+                                inlines::parse_table_cell(src, cell, &mut ctx, &mut scratch, &mut out);
                                 out.push((Event::End(TagEnd::TableCell), cr));
                             }
                             if !options.contains(Options::NO_TABLE_CELL_PADDING) {
