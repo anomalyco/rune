@@ -23,7 +23,7 @@ const PHASED_HOLD_SLACK: f64 = 1e-6;
 /// many seconds of the last and the pointer within this many points of where it began, as
 /// Chromium latches a wheel's scroll (`content/browser/renderer_host/input/
 /// mouse_wheel_phase_handler.cc`: `kDefaultMouseWheelLatchingTransaction`, `kWheelLatchingSlopRegion`).
-const RUN_IDLE: f64 = 0.5;
+#[doc(hidden)] pub const RUN_IDLE: f64 = 0.5;
 const RUN_SLOP: f32 = 10.0;
 
 /// The wheel or trackpad gesture in progress, and who has it. Its phase carries when its last

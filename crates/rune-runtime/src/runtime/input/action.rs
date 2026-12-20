@@ -222,6 +222,7 @@ use queue::{handler_name_for, stall_path};
     #[doc(hidden)] pub chain: Option<Vec<types::NodePath>>,
     #[doc(hidden)] pub ev: crate::WheelEvent,
     #[doc(hidden)] pub phased: bool,
+    #[doc(hidden)] pub sub_detent: bool,
 }
 
 // `Drag` and `DragRepeat` sit inline (`NodePath` + `Drag` + `PointerButton`, 188 B payload);
@@ -248,6 +249,7 @@ const _: () = assert!(std::mem::size_of::<Action>() <= 192);
     #[doc(hidden)] pub gesture: crate::machine::Attempt,
     #[doc(hidden)] pub ev: crate::WheelEvent,
     #[doc(hidden)] pub phased: bool,
+    #[doc(hidden)] pub sub_detent: bool,
 }
 
 fn invoke_drag(

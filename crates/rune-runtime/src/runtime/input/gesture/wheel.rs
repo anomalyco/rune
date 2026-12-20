@@ -148,9 +148,9 @@ impl RuntimeCore {
     /// `(redraw, claimed)` so `bridge.js` leaves unclaimed sideways swipes and overscroll
     /// un-prevented for the browser.
     #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn web_wheel_event(&mut self, ev: WheelEvent) -> (bool, bool) { self.web_wheel_event_with_source(ev, false) }
+    #[doc(hidden)] pub fn web_wheel_event(&mut self, ev: WheelEvent) -> (bool, bool) { self.web_wheel_event_with_source(ev, false, false) }
     #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn web_wheel_event_with_source(&mut self, ev: WheelEvent, source_known: bool) -> (bool, bool) {
+    #[doc(hidden)] pub fn web_wheel_event_with_source(&mut self, ev: WheelEvent, source_known: bool, sub_detent: bool) -> (bool, bool) {
         use crate::runtime::requests::WebWheelClaim;
 
         let (x, y) = self.locked_point(ev.x, ev.y);
@@ -180,8 +180,8 @@ impl RuntimeCore {
             let redraw = if claimed && ev.phase != GesturePhase::Moved {
                 let ev = { let mut _ev = ev; _ev.momentum = ev.momentum || self.scroll.wheel_momentum(); _ev };
                 let phased = self.scroll.wheel_phased();
-                if let Some(start) = self.offer_wheel(gesture, ev) {
-                    self.wheel_scroll_for(gesture, ev, phased, start);
+                if let Some(start) = self.offer_wheel(gesture, ev, sub_detent) {
+                    self.wheel_scroll_for(gesture, ev, phased, start, sub_detent);
                 }
                 true
             } else {
@@ -216,7 +216,7 @@ impl RuntimeCore {
                     self.finish_web_wheel_phase(ev, true);
                     return (false, true);
                 }
-                self.dispatch_claimed_web_wheel(gesture, ev, now, phased, source_known);
+                self.dispatch_claimed_web_wheel(gesture, ev, now, phased, source_known, sub_detent);
                 return (true, true);
             }
             Some(WebWheelClaim::Unclaimed { horizontal, positive }) => {
@@ -238,7 +238,7 @@ impl RuntimeCore {
         let start = WheelStart::At(start_node);
         if self.should_claim_web_wheel(gesture, ev, dx, dy, now, phased, start_node, source_known) {
             self.scroll.set_web_wheel_claim(gesture, WebWheelClaim::Claimed);
-            self.dispatch_claimed_web_wheel(gesture, ev, now, phased, source_known);
+            self.dispatch_claimed_web_wheel(gesture, ev, now, phased, source_known, sub_detent);
             (true, true)
         } else {
             let horizontal = dx.abs() > dy.abs();
@@ -316,7 +316,7 @@ impl RuntimeCore {
         gesture: Attempt,
         ev: WheelEvent,
         now: f64,
-        phased: bool, source_known: bool,
+        phased: bool, source_known: bool, sub_detent: bool,
     ) {
         self.dismiss_help_on_scroll();
         let notched = self.scroll.wheel_notched(now, ev.notch, source_known);
@@ -326,10 +326,10 @@ impl RuntimeCore {
             { let mut _ev = ev; _ev.notch = notched; _ev }
         };
         let ev = { let mut _ev = ev; _ev.momentum = ev.momentum || self.scroll.wheel_momentum(); _ev };
-        if !self.dismiss_modal_on_wheel(gesture, ev, phased)
-            && let Some(start) = self.offer_wheel(gesture, ev)
+        if !self.dismiss_modal_on_wheel(gesture, ev, phased, sub_detent)
+            && let Some(start) = self.offer_wheel(gesture, ev, sub_detent)
         {
-            self.wheel_scroll_for(gesture, ev, phased, start);
+            self.wheel_scroll_for(gesture, ev, phased, start, sub_detent);
         }
         self.finish_web_wheel_phase(ev, true);
     }
@@ -377,7 +377,7 @@ impl RuntimeCore {
 
     /// Queues `ev` for the `on_wheel` handlers it may go to (`None`), or leaves it to scrolling
     /// now, with where its chain starts when that was already found on the way.
-    #[doc(hidden)] pub fn offer_wheel(&mut self, gesture: Attempt, ev: WheelEvent) -> Option<WheelStart> {
+    #[doc(hidden)] pub fn offer_wheel(&mut self, gesture: Attempt, ev: WheelEvent, sub_detent: bool) -> Option<WheelStart> {
         // A delta queued this frame may yet be taken: later ones wait their turn behind it.
         let pending = self.wheel_queued(Some(gesture));
         if !pending && let Some(start) = self.wheel_forward_start(gesture) {
@@ -408,7 +408,7 @@ impl RuntimeCore {
             gesture,
             chain,
             ev,
-            phased,
+            phased, sub_detent,
         })));
         None
     }
@@ -428,10 +428,10 @@ impl RuntimeCore {
         gesture: Attempt,
         chain: Option<Vec<types::NodePath>>,
         ev: WheelEvent,
-        phased: bool,
+        phased: bool, sub_detent: bool,
         tx: &mut Tx,
     ) -> bool {
-        self.run_wheel_inner(app, gesture, chain, ev, phased, tx, true)
+        self.run_wheel_inner(app, gesture, chain, ev, phased, sub_detent, tx, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -441,7 +441,7 @@ impl RuntimeCore {
         gesture: Attempt,
         chain: Option<Vec<types::NodePath>>,
         ev: WheelEvent,
-        phased: bool,
+        phased: bool, sub_detent: bool,
         tx: &mut Tx,
         observe: bool,
     ) -> bool {
@@ -451,7 +451,7 @@ impl RuntimeCore {
         if let Some(start) = self.wheel_forward_start(gesture) {
             self.apply_wheel_prefs(tx);
             let scroll_fp = observe.then(|| self.scroll_obs_fingerprint()).flatten();
-            self.wheel_scroll_for(gesture, ev, phased, start);
+            self.wheel_scroll_for(gesture, ev, phased, start, sub_detent);
             if let Some(fp) = scroll_fp {
                 let handled = if self.scroll_obs_fingerprint() != Some(fp) {
                     PointerHandled::BuiltIn
@@ -554,7 +554,7 @@ impl RuntimeCore {
                 let scroll_fp = observe.then(|| self.scroll_obs_fingerprint()).flatten();
                 // Queued from an earlier frame: what lies under the pointer may have moved since.
                 let scroll_ev = event.as_deref().copied().unwrap_or(ev);
-                self.wheel_scroll_for(gesture, scroll_ev, phased, start);
+                self.wheel_scroll_for(gesture, scroll_ev, phased, start, sub_detent);
                 if let Some((handler_path, target_id)) = policy {
                     self.scroll.wheel_lock.set_forward_curve(gesture, None);
                     self.scroll.wheel_lock.park_policy_handler(gesture, target_id, handler_path);

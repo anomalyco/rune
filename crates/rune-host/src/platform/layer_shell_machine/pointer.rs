@@ -2,7 +2,7 @@
 //! Wayland backend (`vendor/winit/src/platform_impl/linux/wayland/seat/pointer/mod.rs`) and
 //! Rune's Linux wheel path (`input/host_events.rs`, `runtime/scroll/x.rs`).
 
-use crate::input::host_events::{CompactOptF32, WheelInput};
+use crate::input::host_events::{CompactOptF32, WheelInput, WheelSourceKind};
 use crate::machine::Effects;
 
 /// Window points per logical wheel detent on Linux (matches `runtime::scroll::x::LINE_POINTS`
@@ -248,6 +248,12 @@ impl State {
         precise,
         notch,
         pinch: true,
-        source_known: has_value120 || has_discrete || frame.source.is_some(),
+        source: if has_value120 && !matches!(frame.source, Some(AxisSource::Finger | AxisSource::Continuous)) {
+            WheelSourceKind::HiResWheel
+        } else if has_value120 || has_discrete || frame.source.is_some() {
+            WheelSourceKind::Known
+        } else {
+            WheelSourceKind::Unknown
+        },
     }))
 }

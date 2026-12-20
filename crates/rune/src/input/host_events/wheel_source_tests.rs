@@ -3,7 +3,7 @@ use winit::event::{MouseScrollDelta, MouseScrollSource};
 
 use crate::input::host_events::{
     CompactOptF32, WheelInput, WheelOutcome, line_delta_is_notch_for_source,
-    to_wheel_scroll_delta, wheel_core,
+    to_wheel_scroll_delta, wheel_core, wheel_source_kind,
 };
 use crate::{
     Cx, El, Env, GesturePhase, Mods, Runtime, ScrollSnapAlign, ScrollSnapType, ScrollSpec, col, el,
@@ -68,7 +68,7 @@ fn send_with_source(
                 precise,
                 notch,
                 pinch: true,
-                source_known: source != MouseScrollSource::Unknown,
+                source: wheel_source_kind(source, is_macos, is_win_or_linux),
             },
         ),
         WheelOutcome::Scrolled,
@@ -404,4 +404,258 @@ fn known_source_overrides_wheel_lock_latch_while_unknown_stays_latched() {
     send_with_source(&mut rt, MouseScrollDelta::LineDelta(0.0, -1.0), MouseScrollSource::Unknown, false, true);
     assert!(!rt.frame(DT), "unknown whole-line delta must stay latched Precise within 500 ms");
     assert!((scroll_y(&rt) - 270.0).abs() < 1e-3);
+}
+
+#[test]
+fn proximity_snap_moves_immediately_on_fractional_wheel_packet() {
+    fn snap_prox_view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(300.0, 300.0).child(
+            col()
+                .key("snap")
+                .size(300.0, 300.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .scroll_snap_type(ScrollSnapType::y_proximity())
+                .child(col().w_full().children((0..3).map(|_| {
+                    el().w_full().h(400.0).scroll_snap_align(ScrollSnapAlign::Start)
+                }))),
+        )
+    }
+    let mut rt = Runtime::new((), snap_prox_view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(150.0, 150.0);
+
+    // Single 0.125 detent (15 pt) must move immediately on Proximity (not wait for 8 packets).
+    send_with_source(&mut rt, MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel, false, true);
+    assert!(rt.frame(DT), "proximity snap must ease immediately on first fractional packet");
+    assert!(settle_frames(&mut rt, 60));
+    assert!((scroll_xy(&rt, "snap").0 - 15.0).abs() < 1e-3, "got {}", scroll_xy(&rt, "snap").0);
+}
+
+#[test]
+fn macos_slow_fractional_click_advances_mandatory_snap_immediately() {
+    fn snap_y_view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 200.0).child(
+            col()
+                .key("snap")
+                .size(200.0, 200.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .scroll_snap_type(ScrollSnapType::y_mandatory())
+                .child(col().w_full().children((0..5).map(|_| {
+                    el().w_full().h(200.0).scroll_snap_align(ScrollSnapAlign::Start)
+                }))),
+        )
+    }
+    let mut rt = Runtime::new((), snap_y_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 100.0);
+
+    // macOS AppKit sends fractional accelerated deltas (e.g. -0.1) for a single slow physical click.
+    send_with_source(&mut rt, MouseScrollDelta::LineDelta(0.0, -0.1), MouseScrollSource::Unknown, true, false);
+    assert!(rt.frame(DT), "macOS slow fractional click must ease immediately to next slide");
+    assert!(settle_frames(&mut rt, 60));
+    assert!((scroll_xy(&rt, "snap").0 - 200.0).abs() < 1e-3, "got {}", scroll_xy(&rt, "snap").0);
+
+    // Queued via a declined on_wheel handler (Action::Wheel) preserves sub_detent for both macOS and hi-res.
+    fn snap_y_declined(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 200.0).child(
+            col()
+                .key("snap")
+                .size(200.0, 200.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .scroll_snap_type(ScrollSnapType::y_mandatory())
+                .on_wheel(|_: &mut (), _, _| false)
+                .child(col().w_full().children((0..5).map(|_| {
+                    el().w_full().h(200.0).scroll_snap_align(ScrollSnapAlign::Start)
+                }))),
+        )
+    }
+    let mut rt_mac_q = Runtime::new((), snap_y_declined, (200.0, 200.0), Env::new(true, 1.0));
+    rt_mac_q.frame(0.0);
+    rt_mac_q.pointer_move(100.0, 100.0);
+    send_with_source(&mut rt_mac_q, MouseScrollDelta::LineDelta(0.0, -0.1), MouseScrollSource::Unknown, true, false);
+    rt_mac_q.frame(DT);
+    assert!(settle_frames(&mut rt_mac_q, 60));
+    assert!((scroll_xy(&rt_mac_q, "snap").0 - 200.0).abs() < 1e-3);
+
+    let mut rt_hires_q = Runtime::new((), snap_y_declined, (200.0, 200.0), Env::new(true, 1.0));
+    rt_hires_q.frame(0.0);
+    rt_hires_q.pointer_move(100.0, 100.0);
+    for _ in 0..7 {
+        send_with_source(&mut rt_hires_q, MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel, false, true);
+        rt_hires_q.frame(DT);
+        assert_eq!(scroll_xy(&rt_hires_q, "snap").0, 0.0);
+    }
+    send_with_source(&mut rt_hires_q, MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel, false, true);
+    rt_hires_q.frame(DT);
+    assert!(settle_frames(&mut rt_hires_q, 60));
+    assert!((scroll_xy(&rt_hires_q, "snap").0 - 200.0).abs() < 1e-3);
+}
+
+#[test]
+fn mandatory_snap_accumulator_resets_after_run_idle() {
+    fn snap_y_view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 200.0).child(
+            col()
+                .key("snap")
+                .size(200.0, 200.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .scroll_snap_type(ScrollSnapType::y_mandatory())
+                .child(col().w_full().children((0..5).map(|_| {
+                    el().w_full().h(200.0).scroll_snap_align(ScrollSnapAlign::Start)
+                }))),
+        )
+    }
+    let mut rt = Runtime::new((), snap_y_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 100.0);
+
+    for _ in 0..4 {
+        send_with_source(&mut rt, MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel, false, true);
+        rt.frame(DT);
+    }
+    assert_eq!(scroll_xy(&rt, "snap").0, 0.0);
+
+    // Advance past RUN_IDLE (0.5 s); prior 0.5 detent expires.
+    rt.frame(1.0);
+    for _ in 0..4 {
+        send_with_source(&mut rt, MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel, false, true);
+        rt.frame(DT);
+    }
+    assert_eq!(scroll_xy(&rt, "snap").0, 0.0, "expired partial detent must not carry over past RUN_IDLE");
+
+    for _ in 0..4 {
+        send_with_source(&mut rt, MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel, false, true);
+        rt.frame(DT);
+    }
+    assert!(settle_frames(&mut rt, 60));
+    assert!((scroll_xy(&rt, "snap").0 - 200.0).abs() < 1e-3);
+}
+
+#[test]
+fn mandatory_snap_clears_opposite_ticks_on_blocked_edge_and_chaining() {
+    fn snap_y_view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 200.0).child(
+            col()
+                .key("snap")
+                .size(200.0, 200.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .scroll_snap_type(ScrollSnapType::y_mandatory())
+                .child(col().w_full().children((0..5).map(|_| {
+                    el().w_full().h(200.0).scroll_snap_align(ScrollSnapAlign::Start)
+                }))),
+        )
+    }
+    // 1. Vertical blocked top edge: 4 down, 1 up into wall, 4 down must not sum to 1.0.
+    let mut rt = Runtime::new((), snap_y_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 100.0);
+    for _ in 0..4 {
+        send_with_source(&mut rt, MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel, false, true);
+        rt.frame(DT);
+    }
+    send_with_source(&mut rt, MouseScrollDelta::LineDelta(0.0, 0.125), MouseScrollSource::Wheel, false, true);
+    rt.frame(DT);
+    for _ in 0..4 {
+        send_with_source(&mut rt, MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel, false, true);
+        rt.frame(DT);
+    }
+    assert_eq!(scroll_xy(&rt, "snap").0, 0.0, "reversing into blocked top edge must clear prior ticks");
+    for _ in 0..4 {
+        send_with_source(&mut rt, MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel, false, true);
+        rt.frame(DT);
+    }
+    assert!(settle_frames(&mut rt, 60));
+    assert!((scroll_xy(&rt, "snap").0 - 200.0).abs() < 1e-3);
+
+    // 2. Horizontal blocked left edge (past WHEEL_IDLE so wheel_scroll_pick runs, within RUN_IDLE).
+    fn snap_x_view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 200.0).child(
+            col()
+                .key("snap")
+                .size(200.0, 200.0)
+                .scroll_x()
+                .scroll_snap_type(ScrollSnapType::x_mandatory())
+                .child(row().h_full().children((0..5).map(|_| {
+                    el().w(200.0).h_full().scroll_snap_align(ScrollSnapAlign::Start)
+                }))),
+        )
+    }
+    let mut rt_x = Runtime::new((), snap_x_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_x.frame(0.0);
+    rt_x.pointer_move(100.0, 100.0);
+    for _ in 0..4 {
+        send_with_source(&mut rt_x, MouseScrollDelta::LineDelta(-0.125, 0.0), MouseScrollSource::Wheel, false, true);
+        rt_x.frame(DT);
+    }
+    rt_x.frame(0.15);
+    send_with_source(&mut rt_x, MouseScrollDelta::LineDelta(0.125, 0.0), MouseScrollSource::Wheel, false, true);
+    rt_x.frame(DT);
+    for _ in 0..4 {
+        send_with_source(&mut rt_x, MouseScrollDelta::LineDelta(-0.125, 0.0), MouseScrollSource::Wheel, false, true);
+        rt_x.frame(DT);
+    }
+    assert_eq!(scroll_xy(&rt_x, "snap").1, 0.0, "reversing into blocked left edge must clear prior ticks");
+    for _ in 0..4 {
+        send_with_source(&mut rt_x, MouseScrollDelta::LineDelta(-0.125, 0.0), MouseScrollSource::Wheel, false, true);
+        rt_x.frame(DT);
+    }
+    assert!(settle_frames(&mut rt_x, 60));
+    assert!((scroll_xy(&rt_x, "snap").1 - 200.0).abs() < 1e-3);
+
+    // 3. Nested chaining: inner mandatory container at bottom (200) accumulates 4 up, then 1 down
+    //    chains to outer; inner's upward remainder is cleared even while staying within RUN_IDLE.
+    fn nested_view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 200.0).child(
+            col()
+                .key("outer")
+                .size(200.0, 200.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .w_full()
+                        .child(
+                            col()
+                                .key("inner")
+                                .size(200.0, 200.0)
+                                .scroll(ScrollSpec { stick_bottom: false })
+                                .scroll_snap_type(ScrollSnapType::y_mandatory())
+                                .child(col().w_full().children((0..2).map(|_| {
+                                    el().w_full().h(200.0).scroll_snap_align(ScrollSnapAlign::Start)
+                                }))),
+                        )
+                        .child(el().w_full().h(600.0)),
+                ),
+        )
+    }
+    let mut rt_c = Runtime::new((), nested_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_c.frame(0.0);
+    rt_c.pointer_move(100.0, 100.0);
+    send_with_source(&mut rt_c, MouseScrollDelta::LineDelta(0.0, -1.0), MouseScrollSource::Wheel, false, true);
+    assert!(settle_frames(&mut rt_c, 60));
+    assert!((scroll_xy(&rt_c, "inner").0 - 200.0).abs() < 1e-3);
+    assert_eq!(scroll_xy(&rt_c, "outer").0, 0.0);
+    rt_c.frame(1.0);
+
+    for _ in 0..4 {
+        send_with_source(&mut rt_c, MouseScrollDelta::LineDelta(0.0, 0.125), MouseScrollSource::Wheel, false, true);
+        rt_c.frame(DT);
+    }
+    send_with_source(&mut rt_c, MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel, false, true);
+    rt_c.frame(DT);
+    assert!(scroll_xy(&rt_c, "outer").0 > 0.0, "downward tick at inner bottom must chain to outer");
+    assert!((scroll_xy(&rt_c, "inner").0 - 200.0).abs() < 1e-3);
+
+    // Move pointer past RUN_SLOP (10 pt) to release outer's vertical run without waiting RUN_IDLE.
+    rt_c.pointer_move(120.0, 120.0);
+    for _ in 0..4 {
+        send_with_source(&mut rt_c, MouseScrollDelta::LineDelta(0.0, 0.125), MouseScrollSource::Wheel, false, true);
+        rt_c.frame(DT);
+    }
+    assert!((scroll_xy(&rt_c, "inner").0 - 200.0).abs() < 1e-3, "chaining down must clear inner's upward remainder");
+    for _ in 0..4 {
+        send_with_source(&mut rt_c, MouseScrollDelta::LineDelta(0.0, 0.125), MouseScrollSource::Wheel, false, true);
+        rt_c.frame(DT);
+    }
+    assert!(settle_frames(&mut rt_c, 60));
+    assert!(scroll_xy(&rt_c, "inner").0.abs() < 1e-3);
 }

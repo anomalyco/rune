@@ -359,7 +359,7 @@ impl RuntimeCore {
                 .at(x, y)
                 .momentum(momentum)
                 .time(Some(self.event_time_for(false)));
-            if self.dismiss_modal_on_wheel(self.scroll.wheel_gesture(), ev, phased) {
+            if self.dismiss_modal_on_wheel(self.scroll.wheel_gesture(), ev, phased, false) {
                 return;
             }
         }
@@ -424,9 +424,9 @@ impl RuntimeCore {
             return;
         };
         let (dy, snap_rem) = if snap_rigid {
-            let Some((d, rt, rd)) = self.consume_wheel_snap_delta(id, false, -f64::from(dy), ticks) else { return; };
-            (-d as f32, (rt, rd))
-        } else { (dy, (0.0, 0.0)) };
+            let Some((d, rem)) = self.consume_wheel_snap_delta(id, false, -f64::from(dy), ticks, now) else { return; };
+            (-d as f32, rem)
+        } else { (dy, (0.0, 0.0, f64::NEG_INFINITY)) };
         self.cancel_glide_reveal_for(id);
         self.interrupt_scroll_coast(Some((id, false)));
         let track_hand = self.tracks_hand_scroll_hover();
@@ -597,9 +597,11 @@ impl RuntimeCore {
             .map(|id| (id, true))
             .or_else(|| self.wheel_target(x, y, dy, start).map(|id| (id, false)));
         let Some((id, held)) = picked else {
+            self.clear_blocked_wheel_snaps(x, y, false, start, None, f64::from(dy), false);
             self.scroll.end_wheel_vertical();
             return None;
         };
+        if !held { self.clear_blocked_wheel_snaps(x, y, false, start, Some(id), f64::from(dy), false); }
         let stick = self
             .tree
             .node_index
@@ -712,7 +714,7 @@ impl RuntimeCore {
         let next = base - f64::from(dy);
         let raw_to = if next.is_finite() { next.clamp(0.0, max) } else { base };
         let to = self.tree.node_index.get(&id).copied()
-            .map_or(raw_to, |vi| self.snap_wheel_notch_target(vi, id, false, base, -f64::from(dy), max, ticks));
+            .map_or(raw_to, |vi| self.snap_wheel_notch_target(vi, id, false, base, -f64::from(dy), max, ticks, now));
         let track_hand = self.tracks_hand_scroll_hover();
         let Some(st) = self.scroll.scrolls.get_mut(&id) else {
             self.wheel_input_begins();

@@ -451,8 +451,9 @@ impl RuntimeCore {
                     chain,
                     ev,
                     phased,
+                    sub_detent,
                 } = *wheel;
-                self.run_wheel(app, gesture, chain, ev, phased, one)
+                self.run_wheel(app, gesture, chain, ev, phased, sub_detent, one)
             }
             Action::WheelRepost(repost) => self.run_wheel_repost(app, *repost, one),
             Action::Gesture(chain, gesture) => self.run_gesture(app, chain, gesture, one),

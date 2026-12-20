@@ -59,6 +59,11 @@ impl RuntimeCore {
         })
     }
 
+    #[inline]
+    fn snap_axis_mandatory(&self, i: usize, h: bool) -> bool {
+        self.snap_axis_active(i, h) && self.snap_spec(i).is_some_and(|s| s.snap_type.is_mandatory())
+    }
+
     /// Visits every live mounted descendant of scroll viewport `v` owned by `v`, stopping descent
     /// at nested scroll containers (`n.scroll.is_some()`, after visiting `n` itself per CSS Scroll
     /// Snap Level 1 §5.1). Zero allocations.
@@ -307,46 +312,98 @@ impl RuntimeCore {
     }
 
     /// Like [`Self::snap_step_target`], accumulating fractional sub-detent wheel packets
-    /// (`0 < |ticks| < 1`) until a full logical detent before stepping on snap-active axes.
+    /// (`0 < |ticks| < 1`) until a full logical detent only on `Mandatory` snap axes.
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn snap_wheel_notch_target(
-        &mut self, vi: usize, id: NodeId, h: bool, base: f64, delta: f64, max: f64, ticks: Option<f32>,
+        &mut self, vi: usize, id: NodeId, h: bool, base: f64, delta: f64, max: f64, ticks: Option<f32>, now: f64,
     ) -> f64 {
+        const EMPTY_REM: (f64, f64, f64) = (0.0, 0.0, f64::NEG_INFINITY);
         let max = clamp_max(max);
         let base = clean_intended(base, max);
         if !self.snap_axis_active(vi, h) {
+            if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.snap.clear_wheel_accum(h); }
             return if (base + delta).is_finite() { (base + delta).clamp(0.0, max) } else { base };
         }
-        let Some((step_d, rem_t, rem_d)) = self
-            .scroll
-            .scrolls
-            .get_mut(&id)
-            .and_then(|st| st.snap.consume_wheel_delta(h, delta, ticks))
-        else {
-            return base;
+        let (step_d, rem) = if self.snap_axis_mandatory(vi, h) {
+            let Some(st) = self.scroll.scrolls.get_mut(&id) else { return base };
+            if (delta < 0.0 && base <= 0.0) || (delta > 0.0 && base >= max) {
+                st.snap.clear_wheel_accum_if_opposite(h, delta);
+                return base;
+            }
+            let Some(out) = st.snap.consume_wheel_delta(h, delta, ticks, now) else { return base };
+            out
+        } else {
+            if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.snap.clear_wheel_accum(h); }
+            (delta, EMPTY_REM)
         };
         let raw_to = if (base + step_d).is_finite() { (base + step_d).clamp(0.0, max) } else { base };
         let snapped = self.snap_step_target(vi, h, base, raw_to, max, step_d.signum(), step_d != 0.0);
-        self.restore_wheel_snap_accum(id, h, (rem_t, rem_d));
+        self.restore_wheel_snap_accum(id, h, rem);
         snapped
     }
 
     /// Applies fractional sub-detent wheel accumulation for non-gliding notched scrolls
-    /// (`wheel_glide(false)` / reduced motion) on snap-active axes.
+    /// (`wheel_glide(false)` / reduced motion) on `Mandatory` snap axes only.
     #[doc(hidden)] pub fn consume_wheel_snap_delta(
-        &mut self, id: NodeId, h: bool, delta: f64, ticks: Option<f32>,
-    ) -> Option<(f64, f64, f64)> {
-        if !self.tree.node_index.get(&id).is_some_and(|&vi| self.snap_axis_active(vi, h)) {
-            return Some((delta, 0.0, 0.0));
+        &mut self, id: NodeId, h: bool, delta: f64, ticks: Option<f32>, now: f64,
+    ) -> Option<(f64, (f64, f64, f64))> {
+        const EMPTY_REM: (f64, f64, f64) = (0.0, 0.0, f64::NEG_INFINITY);
+        if !self.tree.node_index.get(&id).is_some_and(|&vi| self.snap_axis_mandatory(vi, h)) {
+            if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.snap.clear_wheel_accum(h); }
+            return Some((delta, EMPTY_REM));
         }
-        self.scroll.scrolls.get_mut(&id)?.snap.consume_wheel_delta(h, delta, ticks)
+        let st = self.scroll.scrolls.get_mut(&id)?;
+        let (cur, raw_max) = axis_cur_max(st, h);
+        let max = clamp_max(raw_max);
+        if (delta < 0.0 && cur <= 0.0) || (delta > 0.0 && cur >= max) {
+            st.snap.clear_wheel_accum_if_opposite(h, delta);
+            return None;
+        }
+        st.snap.consume_wheel_delta(h, delta, ticks, now)
     }
 
     /// Restores leftover fractional wheel-detent accumulation after a snap step records its hit.
     #[inline]
-    #[doc(hidden)] pub fn restore_wheel_snap_accum(&mut self, id: NodeId, h: bool, rem: (f64, f64)) {
+    #[doc(hidden)] pub fn restore_wheel_snap_accum(&mut self, id: NodeId, h: bool, rem: (f64, f64, f64)) {
         if (rem.0 != 0.0 || rem.1 != 0.0) && let Some(st) = self.scroll.scrolls.get_mut(&id) {
-            st.snap.set_wheel_accum(h, rem.0, rem.1);
+            st.snap.set_wheel_accum(h, rem.0, rem.1, rem.2);
+        }
+    }
+
+    /// Clears stale opposite-direction fractional wheel-detent accumulation on viewports skipped
+    /// along the scroll chain before `stop_id` (or all viewports when `stop_id` is `None`) when
+    /// blocked in `raw_delta`'s direction.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)] pub fn clear_blocked_wheel_snaps(
+        &mut self, x: f32, y: f32, horizontal: bool,
+        start: crate::runtime::gesture_dispatch::WheelStart,
+        stop_id: Option<NodeId>, raw_delta: f64, require_x_wheel: bool,
+    ) {
+        if !raw_delta.is_finite() || raw_delta == 0.0 { return; }
+        let mut at = match start {
+            crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
+            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y),
+        };
+        let mut handed = false;
+        while let Some(i) = at {
+            let id = self.tree.node(i).id;
+            if Some(id) == stop_id { break; }
+            if self.is_scroll_viewport(i, horizontal) {
+                let n = self.tree.node(i);
+                let eligible = !require_x_wheel || (n.scroll_axes == crate::el::ScrollAxes::X && n.scroll_edges.x_wheel);
+                if eligible && let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                    let off_delta = if horizontal && !require_x_wheel { st.x.toward(raw_delta) } else { -raw_delta };
+                    st.snap.clear_wheel_accum_if_opposite(horizontal, off_delta);
+                }
+                if eligible && self.node_overscroll(i, horizontal).stops_chaining() { break; }
+            }
+            let hand = (!handed)
+                .then(|| self.tree.node(i).wheel_scrolls.as_deref())
+                .flatten()
+                .and_then(|key| self.wheel_scroll_viewport(i, key))
+                .filter(|&j| j != i);
+            handed |= hand.is_some();
+            at = hand.or_else(|| self.tree.node(i).parent());
         }
     }
 

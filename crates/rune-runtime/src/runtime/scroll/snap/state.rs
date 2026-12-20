@@ -43,6 +43,8 @@ use super::*;
     #[doc(hidden)] pub wheel_ticks: [f64; 2],
     /// Accumulated raw scroll-offset delta (points) paired with [`Self::wheel_ticks`].
     #[doc(hidden)] pub wheel_delta: [f64; 2],
+    /// Clock timestamp (seconds) of the last accumulated sub-detent wheel packet per axis.
+    #[doc(hidden)] pub wheel_at: [f64; 2],
 }
 
 const _: () = assert!(
@@ -57,6 +59,7 @@ impl SnapState {
         self.was_coasting = [false; 2];
         self.wheel_ticks = [0.0; 2];
         self.wheel_delta = [0.0; 2];
+        self.wheel_at = [f64::NEG_INFINITY; 2];
     }
 
     #[inline]
@@ -77,42 +80,60 @@ impl SnapState {
         let a = usize::from(h);
         self.wheel_ticks[a] = 0.0;
         self.wheel_delta[a] = 0.0;
+        self.wheel_at[a] = f64::NEG_INFINITY;
     }
 
     #[inline]
-    #[doc(hidden)] pub fn set_wheel_accum(&mut self, h: bool, ticks: f64, delta: f64) {
+    #[doc(hidden)] pub fn clear_wheel_accum_if_opposite(&mut self, h: bool, off_delta: f64) {
+        let acc = self.wheel_ticks[usize::from(h)];
+        if acc != 0.0 && off_delta != 0.0 && off_delta.is_finite() && acc.signum() != off_delta.signum() {
+            self.clear_wheel_accum(h);
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_wheel_accum(&mut self, h: bool, ticks: f64, delta: f64, at: f64) {
         let a = usize::from(h);
         self.wheel_ticks[a] = ticks;
         self.wheel_delta[a] = delta;
+        self.wheel_at[a] = if (ticks != 0.0 || delta != 0.0) && at.is_finite() { at } else { f64::NEG_INFINITY };
     }
 
     /// Accumulates fractional sub-detent wheel packets (`0 < |ticks| < 1`) until a full logical
-    /// detent (`>= 1.0`) is reached so high-resolution wheels step scroll-snap containers once per
-    /// detent instead of once per sub-detent packet. Returns `Some((step_delta, rem_ticks,
-    /// rem_delta))` when a step should run, or `None` while still accumulating.
+    /// detent (`>= 1.0`) is reached so high-resolution wheels step mandatory scroll-snap
+    /// containers once per detent instead of once per sub-detent packet. Resets when the prior
+    /// packet expired past `RUN_IDLE`, on non-finite/backward clocks, or on direction reversal.
+    /// Returns `Some((step_delta, (rem_ticks, rem_delta, rem_at)))` when ready, or `None` while
+    /// still accumulating.
     #[doc(hidden)] pub fn consume_wheel_delta(
         &mut self,
         h: bool,
         delta: f64,
         ticks: Option<f32>,
-    ) -> Option<(f64, f64, f64)> {
+        now: f64,
+    ) -> Option<(f64, (f64, f64, f64))> {
         const EPS: f64 = 1e-4;
+        const EMPTY_REM: (f64, f64, f64) = (0.0, 0.0, f64::NEG_INFINITY);
         if !delta.is_finite() || delta == 0.0 {
-            return Some((0.0, 0.0, 0.0));
+            return Some((0.0, EMPTY_REM));
         }
         let Some(raw_t) = ticks.filter(|t| t.is_finite() && *t != 0.0) else {
             self.clear_wheel_accum(h);
-            return Some((delta, 0.0, 0.0));
+            return Some((delta, EMPTY_REM));
         };
         let mag = f64::from(raw_t).abs();
         if mag + EPS >= 1.0 {
             self.clear_wheel_accum(h);
-            return Some((delta, 0.0, 0.0));
+            return Some((delta, EMPTY_REM));
         }
         let signed_t = delta.signum() * mag;
         let a = usize::from(h);
-        let (mut acc_t, mut acc_d) = (self.wheel_ticks[a], self.wheel_delta[a]);
-        if acc_t != 0.0 && acc_t.signum() != signed_t.signum() {
+        let (mut acc_t, mut acc_d, prev_at) = (self.wheel_ticks[a], self.wheel_delta[a], self.wheel_at[a]);
+        let expired = !now.is_finite()
+            || !prev_at.is_finite()
+            || now < prev_at
+            || now - prev_at > crate::runtime::scroll_x::lock::RUN_IDLE;
+        if acc_t != 0.0 && (expired || acc_t.signum() != signed_t.signum()) {
             acc_t = 0.0;
             acc_d = 0.0;
         }
@@ -122,15 +143,19 @@ impl SnapState {
         if abs_t + EPS >= 1.0 {
             let whole = (abs_t + EPS).floor();
             let rem_abs = (abs_t - whole).max(0.0);
-            let (rem_t, rem_d) = if rem_abs <= EPS {
-                (0.0, 0.0)
+            let rem = if rem_abs <= EPS || !now.is_finite() {
+                EMPTY_REM
             } else {
-                (acc_t.signum() * rem_abs, acc_d * (rem_abs / abs_t))
+                (acc_t.signum() * rem_abs, acc_d * (rem_abs / abs_t), now)
             };
-            self.set_wheel_accum(h, rem_t, rem_d);
-            Some((acc_d - rem_d, rem_t, rem_d))
+            self.set_wheel_accum(h, rem.0, rem.1, rem.2);
+            Some((acc_d - rem.1, rem))
         } else {
-            self.set_wheel_accum(h, acc_t, acc_d);
+            if now.is_finite() {
+                self.set_wheel_accum(h, acc_t, acc_d, now);
+            } else {
+                self.clear_wheel_accum(h);
+            }
             None
         }
     }

@@ -2,7 +2,7 @@
 //! high-resolution mouse wheel support and v7 fallback (#5055).
 
 use crate::input::host_events::{
-    CompactOptF32, WheelInput, WheelOutcome, line_delta_is_notch, line_delta_is_notch_for_source,
+    CompactOptF32, WheelInput, WheelOutcome, WheelSourceKind, line_delta_is_notch, line_delta_is_notch_for_source,
     to_wheel_scroll_delta, wheel_core,
 };
 use crate::platform::layer_shell_machine::pointer as ls_pointer;
@@ -106,7 +106,7 @@ fn wayland_axis_value120_fractional_and_whole_detents_match_layer_shell() {
     .into_iter()
     .next()
     .expect("finger value120 effect");
-    assert!(!finger_wheel.notch);
+    assert!(!finger_wheel.notch && finger_wheel.source == WheelSourceKind::Known);
     assert!(!line_delta_is_notch_for_source(
         MouseScrollDelta::LineDelta(0.0, value120_to_lines(15)),
         MouseScrollSource::Touchpad,
@@ -138,7 +138,7 @@ fn wayland_axis_value120_fractional_and_whole_detents_match_layer_shell() {
                     cancelled: false,
                     precise: false,
                     notch,
-                    pinch: true, source_known: true,
+                    pinch: true, source: WheelSourceKind::HiResWheel,
                 },
             ),
             WheelOutcome::Scrolled,
@@ -178,7 +178,7 @@ fn wayland_axis_value120_fractional_and_whole_detents_match_layer_shell() {
                 cancelled: false,
                 precise: false,
                 notch,
-                pinch: true, source_known: true,
+                pinch: true, source: WheelSourceKind::HiResWheel,
             },
         ),
         WheelOutcome::Scrolled,
@@ -237,7 +237,7 @@ fn wayland_v7_discrete_fallback_matches_value120_detent() {
     .into_iter()
     .next()
     .expect("finger discrete effect");
-    assert!(!finger_disc.notch && finger_disc.source_known);
+    assert!(!finger_disc.notch && finger_disc.source == WheelSourceKind::Known);
 }
 
 #[test]
