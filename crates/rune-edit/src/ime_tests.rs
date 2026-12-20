@@ -482,3 +482,34 @@ fn ime_text_bounded_search_matches_full_scan_and_handles_edge_cases() {
         assert_eq!(ctx.start + ctx.text.len(), (at + CTX).min(n));
     }
 }
+
+#[test]
+fn ime_select_while_composing_updates_replacement_range_and_invalidates_display_map() {
+    let mut edit = TextEdit::new("可是新的化的位置跟我原本有問題啊");
+    edit.set_caret(12); // between "的" and "化"
+    let _ = edit.ime(&Ime::Preedit("話".into(), Some((0, 0)), Vec::new()));
+
+    // Warm PreeditMapCache at 12..12 and verify same-range Ime::Select still invalidates it.
+    assert!(matches!(edit.display_map_cow(), std::borrow::Cow::Borrowed(_)));
+    assert_eq!(edit.composition.preedit_map_cache().unwrap().get().unwrap().sel, (12, 12));
+    let _ = edit.ime(&Ime::Select(12..12));
+    assert!(edit.is_composing());
+    assert!(edit.composition.preedit_map_cache().unwrap().get().is_none());
+
+    // Warm again, then retarget the underlying replacement selection onto "化" (12..15).
+    assert!(matches!(edit.display_map_cow(), std::borrow::Cow::Borrowed(_)));
+    assert!(edit.composition.preedit_map_cache().unwrap().get().is_some());
+    let _ = edit.ime(&Ime::Select(12..15));
+    assert!(edit.is_composing());
+    assert_eq!(edit.preedit(), Some(("話", Some((0, 0)))));
+    assert_eq!(edit.range(), (12, 15));
+    assert!(edit.composition.preedit_map_cache().unwrap().get().is_none());
+
+    // Rebuilding the display map caches the new selection, and Commit replaces the confirmed span.
+    assert!(matches!(edit.display_map_cow(), std::borrow::Cow::Borrowed(_)));
+    assert_eq!(edit.composition.preedit_map_cache().unwrap().get().unwrap().sel, (12, 15));
+    let _ = edit.ime(&Ime::Commit("話".into()));
+    assert!(!edit.is_composing());
+    assert_eq!(edit.text, "可是新的話的位置跟我原本有問題啊");
+    assert_eq!(edit.range(), (15, 15));
+}

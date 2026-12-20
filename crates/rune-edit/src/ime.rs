@@ -270,10 +270,13 @@ pub(super) fn step<'a>(composition: &mut Composition, event: Event<'a>) -> Effec
         (Composition::Idle, Event::Ime(Ime::Select(range))) => {
             Effects::one(Effect::Select(range.clone()))
         }
-        // Mid-composition the input method converts what it already has.
-        (old @ Composition::Composing(_), Event::Ime(Ime::Select(_))) => {
+        // Mid-composition reconversion (such as Windows `IMR_CONFIRMRECONVERTSTRING` arriving
+        // while a composition is already open) moves the underlying replacement range while
+        // keeping the active composition intact and dropping its cached preedit display map.
+        (mut old @ Composition::Composing(_), Event::Ime(Ime::Select(range))) => {
+            old.forget_display_map();
             *composition = old;
-            Effects::none()
+            Effects::one(Effect::Select(range.clone()))
         }
         (old, Event::Ime(Ime::Enabled | Ime::Disabled)) => {
             *composition = old;
