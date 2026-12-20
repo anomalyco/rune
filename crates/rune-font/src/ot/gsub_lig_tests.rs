@@ -278,7 +278,7 @@ fn assert_lookup_budget_parity(
             let mut g_fast = input.to_vec();
             let mut g_plain = input.to_vec();
             let mut state = GsubRunState::new();
-            state.ensure_fresh(&mut g_fast, gdef, None, g_fast.len() >= 2);
+            state.ensure_fresh(&mut g_fast, gdef, None, true);
             let before = snap_gsub(&g_fast);
             let (mut lig_f, mut lig_p) = (1u16, 1u16);
             let (mut ed_f, mut ed_p) = (Vec::new(), Vec::new());

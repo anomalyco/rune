@@ -520,15 +520,16 @@ impl GsubRunState {
         }
     }
 
-    /// Populates `GlyphInfo::gdef_class`, `has_marks`, `digest`, and (when `need_lig_mask` is set)
+    /// Populates `GlyphInfo::gdef_class`, `has_marks`, `digest`, and (when `want_lig_mask` is set and `glyphs.len() >= 2`)
     /// the exact `gid < 2048` bitset and high-GID digest whenever dirty or missing `lig_mask`.
     pub(crate) fn ensure_fresh(
         &mut self,
         glyphs: &mut [GlyphInfo],
         gdef: Option<&Gdef<'_>>,
         ascii_luts: Option<(&[u16; 128], &[u8; 128])>,
-        need_lig_mask: bool,
+        want_lig_mask: bool,
     ) {
+        let need_lig_mask = want_lig_mask && glyphs.len() >= 2;
         if !self.dirty && (!need_lig_mask || self.has_lig_mask) {
             return;
         }

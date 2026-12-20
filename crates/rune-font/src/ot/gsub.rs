@@ -86,7 +86,7 @@ impl<'a> Gsub<'a> {
             if glyphs.is_empty() || *budget == 0 {
                 break;
             }
-            state.ensure_fresh(glyphs, gdef, ascii_luts, lig_luts.is_some() && glyphs.len() >= 2);
+            state.ensure_fresh(glyphs, gdef, ascii_luts, lig_luts.is_some());
             let digest = (e.digest != NO_DIGEST).then(|| digests.get(e.digest as usize)).flatten();
             let lig_lut = lig_luts.and_then(|luts| luts.get(e.index));
             if self.apply_lookup_inner(
