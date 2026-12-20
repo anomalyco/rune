@@ -373,12 +373,12 @@ impl FixedWrapCfg {
         let mut width = 0.0f32;
         let mut full_width = 0.0f32;
         let mut lines = 0u32;
-        let (_, w_lo, w_hi) =
-            self.for_each_visual_line_inner::<true, ()>(ascii, bytes, has_tab, pairs, |vl| {
+        let (w_lo, w_hi) =
+            self.for_each_visual_line_inner::<true>(ascii, bytes, has_tab, pairs, &mut |vl| {
                 width = width.max(vl.advance - vl.hanging);
                 full_width = full_width.max(vl.advance);
                 lines = lines.saturating_add(1);
-                ControlFlow::Continue(())
+                true
             });
         let lines = lines.max(1);
         let height = advance_waiting_y(0.0, lines, ascii.height) as f32;
@@ -387,27 +387,42 @@ impl FixedWrapCfg {
 
     /// Streams each visual line of a validated printable-ASCII (plus `\t` when fixed-pitch) source
     /// line `bytes`, stopping early if `f` returns [`ControlFlow::Break`].
+    #[inline]
     pub(crate) fn for_each_visual_line<R>(
         self,
         ascii: &AsciiLine,
         bytes: &[u8],
         has_tab: bool,
         pairs: Option<&AsciiPairCache>,
-        f: impl FnMut(FixedVisualLine) -> ControlFlow<R>,
+        mut f: impl FnMut(FixedVisualLine) -> ControlFlow<R>,
     ) -> ControlFlow<R> {
-        self.for_each_visual_line_inner::<false, R>(ascii, bytes, has_tab, pairs, f).0
+        let mut out = None;
+        self.for_each_visual_line_inner::<false>(ascii, bytes, has_tab, pairs, &mut |vl| {
+            match f(vl) {
+                ControlFlow::Continue(()) => true,
+                ControlFlow::Break(r) => {
+                    out = Some(r);
+                    false
+                }
+            }
+        });
+        match out {
+            Some(r) => ControlFlow::Break(r),
+            None => ControlFlow::Continue(()),
+        }
     }
 
-    fn for_each_visual_line_inner<const TRACK_BOUNDS: bool, R>(
+    #[inline(never)]
+    fn for_each_visual_line_inner<const TRACK_BOUNDS: bool>(
         self,
         ascii: &AsciiLine,
         bytes: &[u8],
         has_tab: bool,
         pairs: Option<&AsciiPairCache>,
-        mut f: impl FnMut(FixedVisualLine) -> ControlFlow<R>,
-    ) -> (ControlFlow<R>, f32, f32) {
+        f: &mut dyn FnMut(FixedVisualLine) -> bool,
+    ) -> (f32, f32) {
         if bytes.is_empty() {
-            let cf = f(FixedVisualLine {
+            f(FixedVisualLine {
                 start: 0,
                 end: 0,
                 start_col: 0,
@@ -415,10 +430,11 @@ impl FixedWrapCfg {
                 hanging: 0.0,
                 soft_wrap_end: false,
             });
-            return (cf, f32::INFINITY, 0.0);
+            return (f32::INFINITY, 0.0);
         }
         if self.proportional && !has_tab && !bytes.is_ascii() {
-            return (super::latin1::for_each_visual_line_latin1(self, ascii, bytes, f), f32::INFINITY, 0.0);
+            super::latin1::for_each_visual_line_latin1(self, ascii, bytes, f);
+            return (f32::INFINITY, 0.0);
         }
         let avail = self.max_width;
         if !TRACK_BOUNDS && !self.proportional && !has_tab && bytes.len() as f32 * ascii.widest <= avail {
@@ -427,7 +443,7 @@ impl FixedWrapCfg {
                 adv += ascii.advance[(b - 0x20) as usize];
             }
             if adv <= avail {
-                let cf = f(FixedVisualLine {
+                f(FixedVisualLine {
                     start: 0,
                     end: bytes.len(),
                     start_col: 0,
@@ -435,7 +451,7 @@ impl FixedWrapCfg {
                     hanging: 0.0,
                     soft_wrap_end: false,
                 });
-                return (cf, f32::INFINITY, 0.0);
+                return (f32::INFINITY, 0.0);
             }
         }
         let prop = self.proportional;
@@ -541,7 +557,7 @@ impl FixedWrapCfg {
                 emerg_break = None;
                 let hanging =
                     if has_tab { bp.trailing_ws } else { sum_ws_rev(bp.ws_start, bp.idx) };
-                if let ControlFlow::Break(r) = f(FixedVisualLine {
+                if !f(FixedVisualLine {
                     start: line_start,
                     end: bp.idx,
                     start_col: line_start_col,
@@ -549,7 +565,7 @@ impl FixedWrapCfg {
                     hanging,
                     soft_wrap_end: true,
                 }) {
-                    return (ControlFlow::Break(r), f32::INFINITY, 0.0);
+                    return (f32::INFINITY, 0.0);
                 }
                 line_start = bp.idx;
                 line_start_col = bp.col;
@@ -567,7 +583,7 @@ impl FixedWrapCfg {
                 }
                 let hanging =
                     if has_tab { bp.trailing_ws } else { sum_ws_rev(bp.ws_start, bp.idx) };
-                if let ControlFlow::Break(r) = f(FixedVisualLine {
+                if !f(FixedVisualLine {
                     start: line_start,
                     end: bp.idx,
                     start_col: line_start_col,
@@ -575,7 +591,7 @@ impl FixedWrapCfg {
                     hanging,
                     soft_wrap_end: true,
                 }) {
-                    return (ControlFlow::Break(r), f32::INFINITY, 0.0);
+                    return (f32::INFINITY, 0.0);
                 }
                 line_start = bp.idx;
                 line_start_col = bp.col;
@@ -619,7 +635,7 @@ impl FixedWrapCfg {
                 }
             }
             let hanging = raw_hang.map_or(0.0, |ca| ca - (ca - ca.min(cur_x - avail).max(0.0)));
-            if let ControlFlow::Break(r) = f(FixedVisualLine {
+            if !f(FixedVisualLine {
                 start: line_start,
                 end: bytes.len(),
                 start_col: line_start_col,
@@ -627,14 +643,13 @@ impl FixedWrapCfg {
                 hanging,
                 soft_wrap_end: false,
             }) {
-                return (ControlFlow::Break(r), f32::INFINITY, 0.0);
+                return (f32::INFINITY, 0.0);
             }
         }
-        let (out_lo, out_hi) = if TRACK_BOUNDS && valid && avail >= w_lo && avail < w_hi {
+        if TRACK_BOUNDS && valid && avail >= w_lo && avail < w_hi {
             (w_lo, w_hi)
         } else {
             (f32::INFINITY, 0.0)
-        };
-        (ControlFlow::Continue(()), out_lo, out_hi)
+        }
     }
 }

@@ -114,7 +114,7 @@ fn make_stream_input<'a>(
     }
 }
 
-struct StreamState<'a, F> {
+struct StreamState<'a, 'f> {
     t: &'a mut TextSystem,
     style: TextStyle,
     max_width: Option<f32>,
@@ -123,16 +123,16 @@ struct StreamState<'a, F> {
     ephemeral_primed: bool,
     empty_metrics: Option<(f32, f32, bool)>,
     y: f64,
-    on_line: F,
+    on_line: &'f mut dyn FnMut(MeasuredLineMetrics),
 }
 
-impl<F> Drop for StreamState<'_, F> {
+impl Drop for StreamState<'_, '_> {
     fn drop(&mut self) {
         self.t.layouts.clear_ephemeral();
     }
 }
 
-impl<F: FnMut(MeasuredLineMetrics)> StreamState<'_, F> {
+impl StreamState<'_, '_> {
     #[inline]
     fn emit_anchored(&mut self, range: Range<usize>, over: f32, lh: f32, quantize: bool) {
         // Matches `engine::breaker` line emission (`top`, `baseline`, `bottom`, `line_y += lh`).
@@ -464,6 +464,7 @@ impl<F: FnMut(MeasuredLineMetrics)> StreamState<'_, F> {
 /// Emits nothing when `text` is empty. When `secure` is `true`, the `AsciiLine` fast path and
 /// ephemeral reuse slot are bypassed and every chunk shapes in a throwaway `Keep::Secret` context.
 #[doc(hidden)]
+#[inline]
 pub fn stream_line_metrics_with(
     text: &str,
     style: TextStyle,
@@ -471,6 +472,18 @@ pub fn stream_line_metrics_with(
     options: RichLayoutOptions,
     secure: bool,
     mut on_line: impl FnMut(MeasuredLineMetrics),
+) {
+    stream_line_metrics_inner(text, style, max_width, options, secure, &mut on_line);
+}
+
+#[inline(never)]
+fn stream_line_metrics_inner(
+    text: &str,
+    style: TextStyle,
+    max_width: Option<f32>,
+    options: RichLayoutOptions,
+    secure: bool,
+    on_line: &mut dyn FnMut(MeasuredLineMetrics),
 ) {
     if text.is_empty() {
         return;
@@ -576,6 +589,7 @@ pub fn stream_line_metrics_with(
 /// Produces bit-identical `(range, line_height)` pairs to [`super::measure_line_metrics_with`].
 /// When `secure` is `true`, every chunk shapes in a throwaway `Keep::Secret` context.
 #[doc(hidden)]
+#[inline]
 pub fn measure_line_heights_with(
     text: &str,
     style: TextStyle,
@@ -584,7 +598,7 @@ pub fn measure_line_heights_with(
     secure: bool,
     mut on_line: impl FnMut(Range<usize>, f32),
 ) {
-    stream_line_metrics_with(text, style, max_width, options, secure, |m| {
+    stream_line_metrics_inner(text, style, max_width, options, secure, &mut |m| {
         on_line(m.range, m.line_height);
     });
 }

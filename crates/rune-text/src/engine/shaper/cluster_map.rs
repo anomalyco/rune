@@ -241,7 +241,7 @@ pub fn emit_shaped_run(
         bidi_level.is_rtl(),
         glyph_infos,
         glyph_positions,
-        |c| char_byte_offsets[c],
+        CharBytes::Table(char_byte_offsets),
         &mut run_advance,
         &mut run_multi_span,
     );
@@ -272,9 +272,13 @@ pub fn emit_shaped_run(
     });
 }
 
+#[derive(Clone, Copy)]
+enum CharBytes<'a> { Table(&'a [u32]), Ascii(usize) }
+
 /// Zero-allocation logical group walker emitting one `rune-font`-shaped slice directly into
 /// `builder` (shared by [`emit_shaped_run`] and [`emit_segmented_ascii_run`]).
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn emit_shaped_slice(
     builder: &mut ShapedParagraphBuilder,
     text: &str,
@@ -288,10 +292,11 @@ fn emit_shaped_slice(
     is_rtl: bool,
     glyph_infos: &[GlyphInfo],
     glyph_positions: &[GlyphPosition],
-    char_byte: impl Fn(usize) -> u32,
+    char_bytes: CharBytes<'_>,
     run_advance: &mut f32,
     run_multi_span: &mut bool,
 ) {
+    let char_byte = |c: usize| match char_bytes { CharBytes::Table(t) => t[c], CharBytes::Ascii(b) => (b + c) as u32 };
     let total_glyphs = glyph_infos.len();
     let next_grapheme = |s: usize, end: usize| -> usize {
         let mut ge = s + 1;
@@ -751,7 +756,7 @@ pub fn emit_segmented_ascii_run(
             false,
             &glyph_infos[glyph_cursor..g_end],
             &glyph_positions[glyph_cursor..g_end],
-            |c| (byte_range.start + d_start + c) as u32,
+            CharBytes::Ascii(byte_range.start + d_start),
             &mut run_advance,
             &mut run_multi_span,
         );
