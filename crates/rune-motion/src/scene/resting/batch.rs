@@ -202,7 +202,7 @@ impl Scene {
                 c = next_sib;
             }
         }
-        self.drain_resting_batches(snap_scale, &mut emit_snap, &mut batches, consumed);
+        self.drain_resting_batches::<false>(snap_scale, &mut emit_snap, &mut batches, consumed);
         batches.clear();
         self.resting.batch_queue = batches;
     }
@@ -252,12 +252,13 @@ impl Scene {
                 consumed,
             );
         }
-        self.drain_resting_batches(snap_scale, &mut emit_snap, &mut batches, consumed);
+        self.drain_resting_batches::<true>(snap_scale, &mut emit_snap, &mut batches, consumed);
         batches.clear();
         self.resting.batch_queue = batches;
     }
 
-    fn drain_resting_batches(
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn drain_resting_batches<const HAS_INTENT: bool>(
         &mut self,
         snap_scale: SnapScale,
         emit_snap: &mut bool,
@@ -291,7 +292,7 @@ impl Scene {
                     pid,
                     batch.parent_presented,
                     true,
-                    batch.anc_parent_intent,
+                    if HAS_INTENT { batch.anc_parent_intent } else { 0 },
                     snap_scale,
                     emit_snap,
                     batches,
