@@ -195,21 +195,31 @@ impl RuntimeCore {
     /// externally-polled paint inputs, so a subsequent quiet frame with an identical
     /// [`IdlePaintStamp`] is guaranteed to emit bit-identical instances and hit tables.
     #[doc(hidden)] pub fn idle_paint_eligible(&self) -> bool {
-        self.idle_paint_eligible_inner(false, false)
+        self.idle_paint_eligible_inner(false, false, false)
     }
 
     /// Like [`Self::idle_paint_eligible`], except allowing a steady `self.pointer.hover_held()`
-    /// during continuous spatial pure scrolling. Hover/hold changes still fail closed via
-    /// `IdlePaintStamp`, `hover_dirty`, or a due `scroll_hold_wake`.
-    #[doc(hidden)] pub fn idle_paint_eligible_for_spatial_scroll(&self) -> bool {
-        self.idle_paint_eligible_inner(false, true)
+    /// during continuous spatial pure scrolling, plus optional caller-verified `keep.moved` and
+    /// strictly-waiting (`Mode::Waiting`) animation tracks. Hover/hold changes still fail closed
+    /// via `IdlePaintStamp`, `hover_dirty`, or a due `scroll_hold_wake`.
+    #[doc(hidden)] pub fn idle_paint_eligible_for_spatial_scroll(
+        &self,
+        allow_moved: bool,
+        allow_tracks: bool,
+    ) -> bool {
+        self.idle_paint_eligible_inner(allow_moved, true, allow_tracks)
     }
 
     fn idle_paint_eligible_with_moved(&self, allow_slide_moved: bool) -> bool {
-        self.idle_paint_eligible_inner(allow_slide_moved, false)
+        self.idle_paint_eligible_inner(allow_slide_moved, false, false)
     }
 
-    fn idle_paint_eligible_inner(&self, allow_slide_moved: bool, allow_hover_held: bool) -> bool {
+    fn idle_paint_eligible_inner(
+        &self,
+        allow_slide_moved: bool,
+        allow_hover_held: bool,
+        allow_tracks: bool,
+    ) -> bool {
         // Inspect each wake lane separately (`raw_loop_wake`, `image_wake`, `scroll_hold_wake`)
         // instead of only the combined min `motion.loop_wake()`, so an earlier `scroll_hold_wake`
         // can never mask (or drop upon expiry) a pending delayed loop wake or animated-image wake.
@@ -234,10 +244,22 @@ impl RuntimeCore {
                         .is_some_and(|(_, blink_due)| (due - blink_due).abs() < 1e-6)
                         || self
                             .slack_hold_wake_at()
-                            .is_some_and(|slack_at| (at - slack_at).abs() < 1e-6))
+                            .is_some_and(|slack_at| (at - slack_at).abs() < 1e-6)
+                        || (allow_tracks
+                            && self
+                                .paint
+                                .spatial
+                                .waiting_wake_at
+                                .is_some_and(|wait_at| (at - wait_at).abs() < 1e-6)))
             }
         };
-        self.idle_paint_base_eligible(allow_slide_moved, false, false, false, allow_hover_held)
+        self.idle_paint_base_eligible(
+            allow_slide_moved,
+            false,
+            false,
+            allow_tracks,
+            allow_hover_held,
+        )
             && !self.motion.loops_active()
             && scroll_hold_ok
             && image_wake_ok

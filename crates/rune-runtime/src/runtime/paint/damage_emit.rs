@@ -175,7 +175,10 @@ impl HintRects {
 }
 
 #[inline] fn is_sticky_child_of(entries: &[SpatialEntry], sid: u16, parent: u16) -> bool {
-    sid != 0 && entries.get(usize::from(sid)).is_some_and(|e| e.is_sticky && e.parent == parent)
+    sid != 0 && entries.get(usize::from(sid)).is_some_and(|e| e.is_sticky() && e.parent == parent)
+}
+#[inline] fn is_live_rect(entries: &[SpatialEntry], sid: u16) -> bool {
+    sid != 0 && entries.get(usize::from(sid)).is_some_and(|e| e.is_live_rect())
 }
 #[inline] fn push_shifted_in_clip(rects: &mut HintRects, r: [u32; 4], src: [u32; 4], dx: i32, dy: i32, clip: [u32; 4]) -> bool {
     rects.push(r) && intersect_u32(r, src).is_none_or(|s| rects.push_opt(shift_rect_clamped(s, dx, dy, clip)))
@@ -215,13 +218,28 @@ fn try_build_scroll_blit(
         };
         if !push_shifted_in_clip(&mut rects, band, src_rect, dx, dy, clip_u) { return None; }
     }
+    for ch in &chunks[..first_pos] {
+        let ci = usize::from(ch.spatial_id);
+        if !is_live_rect(entries, ch.spatial_id) || node_eq_bits(*prev_nodes.get(ci)?, *cur_nodes.get(ci)?) { continue; }
+        let pw = try_chunk_world_rect(ch.local_bounds, prev_nodes.get(ci)?, size)?;
+        let cw = try_chunk_world_rect(ch.local_bounds, cur_nodes.get(ci)?, size)?;
+        if pw.is_some_and(|r| intersect_u32(r, clip_u).is_some()) || cw.is_some_and(|r| intersect_u32(r, clip_u).is_some())
+            || !rects.push_opt(pw) || !rects.push_opt(cw)
+        { return None; }
+    }
     for ch in &chunks[first_pos..] {
         if ch.spatial_id == sid_u16 { continue; }
         let ci = usize::from(ch.spatial_id);
         let pw = try_chunk_world_rect(ch.local_bounds, prev_nodes.get(ci)?, size)?;
         let cw = try_chunk_world_rect(ch.local_bounds, cur_nodes.get(ci)?, size)?;
-        if is_sticky_child_of(entries, ch.spatial_id, sid_u16) {
-            if pw.is_some_and(|r| !push_shifted_in_clip(&mut rects, r, src_rect, dx, dy, clip_u)) || !rects.push_opt(cw) { return None; }
+        let is_sticky = is_sticky_child_of(entries, ch.spatial_id, sid_u16);
+        let is_live = is_live_rect(entries, ch.spatial_id);
+        if is_sticky || is_live {
+            let moved_live = is_live && !node_eq_bits(*prev_nodes.get(ci)?, *cur_nodes.get(ci)?);
+            let overlaps = pw.is_some_and(|r| intersect_u32(r, clip_u).is_some()) || cw.is_some_and(|r| intersect_u32(r, clip_u).is_some());
+            if (is_sticky || moved_live || overlaps)
+                && (pw.is_some_and(|r| !push_shifted_in_clip(&mut rects, r, src_rect, dx, dy, clip_u)) || !rects.push_opt(cw))
+            { return None; }
             continue;
         }
         // Allow <= 2 px edge-touching AA bleed from flush siblings; fail closed on overlays.
@@ -246,7 +264,7 @@ fn push_changed_node(
     sid: usize, prev_nodes: &[SpatialNode], cur_nodes: &[SpatialNode], entries: &[SpatialEntry],
     prev_chunks: Option<&[PrevDrawChunk]>, cur_chunks: &[DrawChunk], size: (u32, u32), rects: &mut HintRects,
 ) -> Result<(), &'static str> {
-    if entries[sid].is_sticky {
+    if !entries[sid].is_scroll() {
         let sid_u16 = sid as u16;
         match prev_chunks {
             Some(pcs) => for ch in pcs.iter().filter(|c| c.spatial_id == sid_u16) { push_world(rects, ch.local_bounds, &prev_nodes[sid], size)?; },
@@ -275,12 +293,12 @@ fn push_changed_node(
     for sid in 1..len {
         if !node_eq_bits(prev_nodes[sid], sp.nodes[sid]) {
             any = true;
-            if !sp.entries[sid].is_sticky { moved += 1; cand = sid; }
+            if sp.entries[sid].is_scroll() { moved += 1; cand = sid; }
         }
     }
     if !any { return (FrameDamageHints::empty(prev_gen, frame_gen, size, stamp), Some(size)); }
     if moved == 1
-        && !(1..len).any(|s| sp.entries[s].is_sticky && sp.entries[s].parent != cand as u16 && !node_eq_bits(prev_nodes[s], sp.nodes[s]))
+        && !(1..len).any(|s| sp.entries[s].is_sticky() && sp.entries[s].parent != cand as u16 && !node_eq_bits(prev_nodes[s], sp.nodes[s]))
         && let Some((blit, rects)) = try_build_scroll_blit(cand, prev_nodes, &sp.nodes, &sp.entries, &sp.draw_chunks, sp.scroll_bg_safe_mask, size)
     {
         return (FrameDamageHints::new(rects.items, rects.len, Some(blit), None, size, prev_gen, frame_gen, stamp), Some(size));
@@ -295,7 +313,7 @@ fn push_changed_node(
 }
 
 #[inline] fn same_topology(entries: &[SpatialEntry], prev: &[PrevSpatialScope]) -> bool {
-    entries.len() == prev.len() && (1..entries.len()).all(|s| entries[s].node_id == prev[s].node_id && entries[s].is_sticky == prev[s].is_sticky)
+    entries.len() == prev.len() && (1..entries.len()).all(|s| entries[s].node_id == prev[s].node_id && entries[s].kind == prev[s].kind)
 }
 
 /// Tier 2 (`O(chunks + S)`, zero heap allocs): emits hints after a full spatial `build()` reading

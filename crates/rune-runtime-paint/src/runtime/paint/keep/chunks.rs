@@ -3,7 +3,7 @@
 //! Runs at the end of a full spatial `build()` pass (never on `try_spatial_pure_scroll` frames,
 //! which keep the prior chunks and revisions untouched with zero hashing or copying). Slices
 //! `RuntimeCore::instances` into maximal contiguous `spatial_id` runs keyed by stable
-//! `(owner_node_id, is_sticky, sub_ordinal)` IDs and preserves each unchanged chunk's monotonic
+//! `(owner_node_id, kind, sub_ordinal)` IDs and preserves each unchanged chunk's monotonic
 //! revision using its BLAKE3 content digest so unchanged scrollports stay resident on the GPU
 //! while sibling chrome edits upload only their own dirty slice.
 
@@ -26,8 +26,8 @@ const OPEN_EDGE: f32 = 1e6 - 1.0;
 const MAX_BG_INSPECT_INSTANCES: usize = 1024;
 
 #[inline]
-const fn chunk_id_for(owner_node_id: u64, is_sticky: bool, ordinal: u32) -> u64 {
-    let owner = owner_node_id.wrapping_mul(FX_K) ^ (is_sticky as u64);
+const fn chunk_id_for(owner_node_id: u64, kind: u8, ordinal: u32) -> u64 {
+    let owner = owner_node_id.wrapping_mul(FX_K) ^ (kind as u64);
     let mixed = owner ^ (ordinal as u64).wrapping_mul(ORD_K);
     let out = (mixed ^ (mixed >> 30)).wrapping_mul(FX_K);
     if out == 0 { 1 } else { out }
@@ -115,15 +115,15 @@ pub fn rebuild_spatial_draw_chunks(rt: &mut RuntimeCore) {
             end += 1;
         }
 
-        let (owner_node_id, is_sticky) = if sid == 0 {
-            (0u64, false)
+        let (owner_node_id, kind) = if sid == 0 {
+            (0u64, 0u8)
         } else {
             let e = &sp.entries[sid_idx];
-            (e.node_id.0, e.is_sticky)
+            (e.node_id.0, e.kind as u8)
         };
         let ord = ordinals[sid_idx];
         ordinals[sid_idx] = ord.saturating_add(1);
-        let mut chunk_id = chunk_id_for(owner_node_id, is_sticky, ord);
+        let mut chunk_id = chunk_id_for(owner_node_id, kind, ord);
         while sp.draw_chunks.iter().any(|c| c.chunk_id == chunk_id) {
             chunk_id = chunk_id.wrapping_add(1).max(1);
         }
@@ -257,7 +257,7 @@ fn compute_scroll_bg_safe_mask(
     };
     let len = entries.len().min(nodes.len()).min(MAX_SPATIAL_NODES);
     for sid in 1..len {
-        if entries[sid].is_sticky || entries[sid].parent != 0 {
+        if !entries[sid].is_scroll() || entries[sid].parent != 0 {
             continue;
         }
         let Some(clip_u) = exact_int_clip(nodes[sid].clip, size) else {
@@ -271,7 +271,7 @@ fn compute_scroll_bg_safe_mask(
             let is_own = ch.spatial_id == sid_u16
                 || entries
                     .get(usize::from(ch.spatial_id))
-                    .is_some_and(|e| e.is_sticky && e.parent == sid_u16);
+                    .is_some_and(|e| e.is_sticky() && e.parent == sid_u16);
             if is_own {
                 break;
             }

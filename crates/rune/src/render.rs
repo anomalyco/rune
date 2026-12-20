@@ -67,6 +67,9 @@ mod spatial_node_tests;
 #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
 #[path = "render/spatial_tree_tests.rs"]
 mod spatial_tree_tests;
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
+#[path = "render/spatial_live_rect_tests.rs"]
+mod spatial_live_rect_tests;
 #[cfg(test)]
 #[path = "render/test_suites.rs"]
 pub(crate) mod test_suites;
