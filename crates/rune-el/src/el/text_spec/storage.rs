@@ -271,7 +271,9 @@ impl Empty for TextExtra {
 #[inline] fn cow_cap_bytes(c: &std::borrow::Cow<'_, str>) -> usize { match c { std::borrow::Cow::Owned(s) => s.capacity(), std::borrow::Cow::Borrowed(_) => 0 } }
 
 impl TextRare {
-    fn own_retained_bytes(&self) -> usize {
+    /// Retained heap bytes owned directly by this `TextRare` box (excluding its `Rc` header and
+    /// any `TextExtra` tail), used when callers deduplicate shared `Rc<TextExtra>` separately.
+    pub(crate) fn own_retained_bytes(&self) -> usize {
         let mut bytes = std::mem::size_of::<Self>()
             + vec_cap_bytes(&self.links)
             + vec_cap_bytes(&self.uncopied)

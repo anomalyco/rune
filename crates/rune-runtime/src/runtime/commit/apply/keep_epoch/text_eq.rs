@@ -72,9 +72,14 @@ fn same_rich_copy_spec(a: &crate::el::RichCopySpec, b: &crate::el::RichCopySpec)
         && a.edit.forced_dir() == b.edit.forced_dir()
 }
 
+#[inline(always)]
+fn text_extra_reusable(extra: &crate::cold::Cold<crate::el::TextExtra>) -> bool {
+    extra.get().is_none_or(|e| e.live.is_none() && e.advance_in.is_none())
+}
+
 fn same_text_extra(a: &crate::cold::Cold<crate::el::TextExtra>, b: &crate::cold::Cold<crate::el::TextExtra>) -> bool {
     if crate::cold::Cold::ptr_eq(a, b) {
-        return a.get().is_none_or(|e| e.live.is_none() && e.advance_in.is_none());
+        return text_extra_reusable(a);
     }
     let crate::el::TextExtra {
         source, live, live_reflow,
@@ -160,7 +165,7 @@ fn same_text_extra(a: &crate::cold::Cold<crate::el::TextExtra>, b: &crate::cold:
 
 fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::Cold<crate::el::TextRare>) -> bool {
     if crate::cold::Cold::ptr_eq(a, b) {
-        return a.get().and_then(|r| r.extra.get()).is_none_or(|e| e.live.is_none() && e.advance_in.is_none());
+        return a.get().is_none_or(|r| text_extra_reusable(&r.extra));
     }
     let crate::el::TextRare {
         extra,
@@ -184,7 +189,7 @@ fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::C
 
 fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::Cold<crate::el::TextCold>) -> bool {
     if crate::cold::Cold::ptr_eq(a, b) {
-        return a.live.is_none();
+        return a.get().and_then(|c| c.rare.get()).is_none_or(|r| text_extra_reusable(&r.extra));
     }
     let crate::el::TextCold {
         rare, selection, copy_prefix, span_radius, text_indent, fade_em,
@@ -208,7 +213,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
 
 #[doc(hidden)] pub fn same_text_spec(a: &crate::cold::SharedBox<TextSpec>, b: &crate::cold::SharedBox<TextSpec>) -> bool {
     if crate::cold::SharedBox::ptr_eq(a, b) {
-        return a.cold.live.is_none();
+        return a.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| text_extra_reusable(&r.extra));
     }
     let TextSpec {
         content, spans, style_ref, cold, shape_key, color, shape_scale, reveal, max_lines, flags,
@@ -281,5 +286,28 @@ mod tests {
         let mut live_same_extra = TextSpec::new(TextStr::from_static("hello"));
         live_same_extra.cold.rare.extra = live_a.cold.rare.extra.clone();
         assert!(!same_text_spec(&live_box, &SharedBox::new(live_same_extra)));
+    }
+
+    #[test]
+    fn same_text_spec_rejects_advance_in_across_all_ptr_eq_tiers() {
+        let mut adv = TextSpec::new(TextStr::from_static("A"));
+        adv.cold.advance_in = Some((crate::text::Run::new("AV"), 0));
+        let adv_box = SharedBox::new(adv.clone());
+        // Pointer-equal SharedBox<TextSpec>.
+        assert!(!same_text_spec(&adv_box, &adv_box));
+        // Distinct TextSpec sharing Cold<TextCold>.
+        assert!(!same_text_spec(&adv_box, &SharedBox::new(adv.clone())));
+        // Distinct TextCold sharing Cold<TextRare>.
+        let mut same_rare = TextSpec::new(TextStr::from_static("A"));
+        same_rare.cold.rare = adv.cold.rare.clone();
+        assert!(!same_text_spec(&adv_box, &SharedBox::new(same_rare)));
+        // Distinct TextRare sharing Cold<TextExtra>.
+        let mut same_extra = TextSpec::new(TextStr::from_static("A"));
+        same_extra.cold.rare.extra = adv.cold.rare.extra.clone();
+        assert!(!same_text_spec(&adv_box, &SharedBox::new(same_extra)));
+        // Distinct TextExtra with equal advance_in.
+        let mut distinct = TextSpec::new(TextStr::from_static("A"));
+        distinct.cold.advance_in = Some((crate::text::Run::new("AV"), 0));
+        assert!(!same_text_spec(&adv_box, &SharedBox::new(distinct)));
     }
 }
