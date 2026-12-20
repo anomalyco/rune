@@ -25,6 +25,8 @@ pub(super) struct AuditState {
     pub fallback_next_mask: [u128; ASCII_COUNT],
     pub context_rules: Vec<ContextRule>,
     pub ignore_rules: Vec<ContextRule>,
+    pub ignore_anchor_unsafe: u128,
+    pub ignore_neighbor_unsafe: u128,
     pub pair_advances: Option<Vec<f32>>,
     pub any_skip_non_marks: bool,
     pub nested_unsafe: bool,
@@ -41,7 +43,7 @@ impl AuditState {
         Self {
             eligible: 0, ctx_unsafe: 0, edge_unsafe: 0, fallback_next_mask: [0; ASCII_COUNT],
             context_rules: Vec::new(), ignore_rules: Vec::new(), pair_advances: None,
-            any_skip_non_marks: false,
+            ignore_anchor_unsafe: 0, ignore_neighbor_unsafe: 0, any_skip_non_marks: false,
             nested_unsafe: false, max_back: 0, max_look: 0, max_input_tail: 0,
             gsub_active: Vec::new(), gsub_nested: Vec::new(), gpos_active: Vec::new(),
         }
@@ -212,7 +214,7 @@ pub(super) fn audit_rule_masks(
     mut rest_inputs: impl Iterator<Item = Result<u128, FontError>>,
     mut lookahead: impl Iterator<Item = Result<u128, FontError>>, skips: bool, st: &mut AuditState,
 ) -> Option<()> {
-    audit_rule_masks_inner(in0, &mut backtrack, &mut rest_inputs, &mut lookahead, skips, 0, st)
+    audit_rule_masks_inner(in0, &mut backtrack, &mut rest_inputs, &mut lookahead, skips, None, st)
 }
 
 #[inline]
@@ -222,13 +224,13 @@ pub(super) fn audit_rule_masks_with_ignore(
     mut lookahead: impl Iterator<Item = Result<u128, FontError>>,
     skips: bool, ignore_mask: u32, st: &mut AuditState,
 ) -> Option<()> {
-    audit_rule_masks_inner(in0, &mut backtrack, &mut rest_inputs, &mut lookahead, skips, ignore_mask, st)
+    audit_rule_masks_inner(in0, &mut backtrack, &mut rest_inputs, &mut lookahead, skips, (ignore_mask != 0).then_some(ignore_mask), st)
 }
 
 #[inline(never)]
 fn audit_rule_masks_inner(
     in0: u128, backtrack: &mut MaskIter<'_>, rest_inputs: &mut MaskIter<'_>,
-    lookahead: &mut MaskIter<'_>, skips: bool, ignore_mask: u32, st: &mut AuditState,
+    lookahead: &mut MaskIter<'_>, skips: bool, ignore_mask: Option<u32>, st: &mut AuditState,
 ) -> Option<()> {
     let hits = in0 & st.eligible;
     if hits == 0 { return Some(()); }
@@ -248,7 +250,7 @@ fn audit_rule_masks_inner(
     let first_back = (back_len > 0).then_some(back[0]);
     let first_rest = (rest_len > 0).then_some(rest[0]);
     let first_look = (look_len > 0).then_some(look[0]);
-    if total_pos == 2 && ignore_mask == 0 {
+    if total_pos == 2 && ignore_mask.is_none() {
         record_rule_pair_fallback(hits, first_back, first_rest, first_look, st);
         return Some(());
     }
@@ -261,7 +263,7 @@ fn audit_rule_masks_inner(
         let rule = ContextRule {
             in0: print_hits,
             adj_mask: compute_adj_mask(bl, rl, ll, &back, &rest, &look),
-            back_len: bl, rest_len: rl, look_len: ll, ignore_mask, back, rest, look,
+            back_len: bl, rest_len: rl, look_len: ll, ignore_mask: ignore_mask.unwrap_or(0), back, rest, look,
         };
         if push_or_merge_rule(&mut st.context_rules, rule) { return Some(()); }
     }
@@ -360,7 +362,7 @@ fn audit_seq(
 }
 
 /// Forward/backtrack reachability for `ignore sub` recording within one `ChainContextual` lookup.
-struct IgnoreCtx<'a> { fwd: &'a [Vec<GlyphId>], back: &'a [Vec<GlyphId>], in_excl: u128, excl: u128, bits: u32 }
+struct IgnoreCtx<'a> { orig: &'a [Vec<GlyphId>], fwd: &'a [Vec<GlyphId>], back: &'a [Vec<GlyphId>], in_excl: u128, excl: u128, bits: u32, seen: bool }
 fn exact_printable_mask(cov: &Coverage<'_>, sets: &[Vec<GlyphId>], elig: u128) -> u128 {
     if cov.is_empty() || elig == 0 { return 0; }
     let mut mask = 0_u128;
@@ -370,18 +372,27 @@ fn exact_printable_mask(cov: &Coverage<'_>, sets: &[Vec<GlyphId>], elig: u128) -
     }
     mask
 }
-fn fill_exact_masks<'a>(dst: &mut [u128], covs: impl Iterator<Item = Result<Coverage<'a>, FontError>>, sets: &[Vec<GlyphId>], elig: u128) -> bool {
-    for (d, c) in dst.iter_mut().zip(covs) { let Ok(cov) = c else { return false }; *d = exact_printable_mask(&cov, sets, elig); if *d == 0 { return false; } }
-    true
+fn fill_exact_masks<'a>(dst: &mut [u128], covs: impl Iterator<Item = Result<Coverage<'a>, FontError>>, ign: &IgnoreCtx<'_>, is_back: bool, base: u128, dropped: &mut u128) -> Option<bool> {
+    let (sets, elig, mut ok) = (if is_back { ign.back } else { ign.fwd }, base & !ign.excl, true);
+    for (d, c) in dst.iter_mut().zip(covs) {
+        let cov = c.ok()?; let raw = exact_printable_mask(&cov, ign.orig, base); if raw == 0 { return None; }
+        *d = exact_printable_mask(&cov, sets, elig); *dropped |= raw & !*d; ok &= *d != 0;
+    }
+    Some(ok)
 }
 fn record_chained_ignore(f3: &ChainedSequenceContextFormat3<'_>, ign: &mut IgnoreCtx<'_>, st: &mut AuditState) {
     let (backs, inputs, looks) = (f3.backtrack_coverages(), f3.input_coverages(), f3.lookahead_coverages());
     if inputs.len() != 1 || backs.len() > MAX_CTX_BACK || looks.len() > MAX_CTX_LOOK { return; }
     let (base, Some(Ok(in_cov))) = (st.eligible & PRINTABLE_MASK, inputs.iter().next()) else { return };
-    let (in0, mut back, mut look, ce) = (exact_printable_mask(&in_cov, ign.fwd, base & !ign.in_excl), [0_u128; MAX_CTX_BACK], [0_u128; MAX_CTX_LOOK], base & !ign.excl);
-    if in0 == 0 || !fill_exact_masks(&mut back, backs.iter(), ign.back, ce) || !fill_exact_masks(&mut look, looks.iter(), ign.fwd, ce) { return; }
-    let rule = ContextRule { in0, adj_mask: 0, back_len: backs.len() as u8, rest_len: 0, look_len: looks.len() as u8, ignore_mask: 0, back, rest: [0; MAX_CTX_REST], look };
-    if let Some(bit) = push_ignore_rule(&mut st.ignore_rules, rule) { ign.bits |= bit; }
+    let raw_in = exact_printable_mask(&in_cov, ign.orig, base); if raw_in == 0 { return; }
+    let (in0, mut back, mut look, mut drop_nb) = (exact_printable_mask(&in_cov, ign.fwd, base & !ign.in_excl), [0_u128; MAX_CTX_BACK], [0_u128; MAX_CTX_LOOK], 0_u128);
+    let (Some(b_ok), Some(l_ok)) = (fill_exact_masks(&mut back, backs.iter(), ign, true, base, &mut drop_nb), fill_exact_masks(&mut look, looks.iter(), ign, false, base, &mut drop_nb)) else { return };
+    ign.seen = true; st.ignore_anchor_unsafe |= raw_in & !in0; if in0 == 0 { return; }
+    st.ignore_neighbor_unsafe |= drop_nb;
+    if b_ok && l_ok {
+        let rule = ContextRule { in0, adj_mask: 0, back_len: backs.len() as u8, rest_len: 0, look_len: looks.len() as u8, ignore_mask: 0, back, rest: [0; MAX_CTX_REST], look };
+        if let Some(bit) = push_ignore_rule(&mut st.ignore_rules, rule) { ign.bits |= bit; }
+    }
 }
 
 fn audit_chained(
@@ -482,13 +493,7 @@ fn audit_chained(
             let in0 = idx.covered_mask(&it.next()?.ok()?, st.eligible);
             if in0 == 0 { return Some(()); }
             let elig = st.eligible;
-            audit_rule_masks_with_ignore(
-                in0,
-                f3.backtrack_coverages().iter().map(|c| c.map(|cov| idx.covered_mask(&cov, ALL_AUDITED_MASK))),
-                it.map(|c| c.map(|cov| idx.covered_mask(&cov, elig))),
-                f3.lookahead_coverages().iter().map(|c| c.map(|cov| idx.covered_mask(&cov, ALL_AUDITED_MASK))),
-                skips, ignore.map_or(0, |ign| ign.bits), st,
-            )?;
+            audit_rule_masks_inner(in0, &mut f3.backtrack_coverages().iter().map(|c| c.map(|cov| idx.covered_mask(&cov, ALL_AUDITED_MASK))), &mut it.map(|c| c.map(|cov| idx.covered_mask(&cov, elig))), &mut f3.lookahead_coverages().iter().map(|c| c.map(|cov| idx.covered_mask(&cov, ALL_AUDITED_MASK))), skips, ignore.and_then(|ign| (ign.bits != 0 || ign.seen).then_some(ign.bits)), st)?;
         }
     }
     Some(())
@@ -566,17 +571,12 @@ impl IgnoreTrack {
             for p in 0..=MAX_IGN_REACH {
                 let mut pass = false;
                 for &s in &singles { pass |= apply_single_reach(s, r, is_mark, ALL_AUDITED_MASK, &mut excl, false)?; }
-                grew |= pass;
-                if !pass { break; }
+                grew |= pass; if !pass { break; }
                 if p == MAX_IGN_REACH { self.poison = true; return Some(true); }
             }
             if grew { self.gidx = None; }
         }
-        if !ligs.is_empty() {
-            let r = self.reach.as_deref().unwrap_or(base);
-            let idx = GlyphIndex::from_sets(r, slot_to_byte);
-            for &s in &ligs { self.ns |= lig_reach_mask(s, r, &idx)?; }
-        }
+        if !ligs.is_empty() { let r = self.reach.as_deref().unwrap_or(base); let idx = GlyphIndex::from_sets(r, slot_to_byte); for &s in &ligs { self.ns |= lig_reach_mask(s, r, &idx)?; } }
         self.ns |= excl; self.in_excl |= excl; Some(grew)
     }
 }
@@ -707,16 +707,17 @@ fn audit_gsub_lookups_inner(
                 if track && !st.nested_unsafe && !st.any_skip_non_marks { tr.apply_nested(&lookups, &st.gsub_nested[prev..], reachable, is_mark)?; }
             }
             SubstitutionSubtables::ChainContextual(subs) => {
-                let (has_ign, seq_gt0, over) = if track { scan_chain_nested(subs, &mut nested)? } else { (false, false, false) };
-                if has_ign && lookup.lookup_flag().is_empty() {
+                let empty = lookup.lookup_flag().is_empty();
+                let (has_ign, seq_gt0, over) = if track { scan_chain_nested(subs, &mut nested)? } else { (empty, false, false) };
+                if has_ign && empty {
                     let (mut back, fwd) = (IgnoreTrack::default(), tr.reach.as_deref().unwrap_or(reachable));
-                    let grew = !over && back.apply_nested(&lookups, &nested, fwd, is_mark)?;
-                    let mut ign = (!seq_gt0 && !over && !back.poison && back.ns == 0 && back.in_excl == 0).then(|| IgnoreCtx {
-                        fwd, back: back.reach.as_deref().unwrap_or(fwd), in_excl: tr.in_excl, excl: tr.ns, bits: 0,
-                    });
-                    for sub in subs.iter() { audit_chained(&sub.ok()?, GlyphSets::Multi(reachable), &gidx, skips, ign.as_mut(), &mut audit_nested, st)?; }
+                    let grew = track && !over && back.apply_nested(&lookups, &nested, fwd, is_mark)?;
+                    let ok = track && !seq_gt0 && !over && !back.poison && back.ns == 0 && back.in_excl == 0;
+                    let mut ign = IgnoreCtx { orig: reachable, fwd, back: if ok { back.reach.as_deref().unwrap_or(fwd) } else { fwd }, in_excl: if ok { tr.in_excl } else { u128::MAX }, excl: tr.ns, bits: 0, seen: false };
+                    for sub in subs.iter() { audit_chained(&sub.ok()?, GlyphSets::Multi(reachable), &gidx, skips, Some(&mut ign), &mut audit_nested, st)?; }
+                    if ok && ign.seen { st.ignore_neighbor_unsafe |= tr.ns; }
                     if grew { tr.reach = back.reach; tr.gidx = None; }
-                    tr.ns |= back.ns; tr.in_excl |= back.in_excl; tr.poison |= over || back.poison;
+                    if track { tr.ns |= back.ns; tr.in_excl |= back.in_excl; tr.poison |= over || back.poison; }
                 } else {
                     for sub in subs.iter() { audit_chained(&sub.ok()?, GlyphSets::Multi(reachable), &gidx, skips, None, &mut audit_nested, st)?; }
                     if track && !st.nested_unsafe && !st.any_skip_non_marks { tr.poison |= over; if !tr.poison { tr.apply_nested(&lookups, &nested, reachable, is_mark)?; } }
