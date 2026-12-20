@@ -70,11 +70,13 @@ pub(super) fn collect_reachability(
         used_globals: &mut used_globals,
         worklist: &mut worklist,
     };
+    let mut locals: Vec<&str> = Vec::new();
     while let Some(decl) = walker.worklist.pop() {
-        let mut scopes: Vec<HashSet<&str>> = Vec::with_capacity(4);
-        let params: HashSet<&str> = decl.params.iter().map(|p| p.name.as_str()).collect();
-        scopes.push(params);
-        walker.walk_block(&decl.body, &mut scopes);
+        locals.clear();
+        for p in &decl.params {
+            walker.bind_local(p.name.as_str(), &mut locals);
+        }
+        walker.walk_block(&decl.body, &mut locals);
     }
 
     Reachability {
@@ -92,118 +94,120 @@ struct ReachabilityWalker<'a, 'b> {
 }
 
 impl<'a> ReachabilityWalker<'a, '_> {
-    fn walk_block(&mut self, stmts: &'a [Stmt], scopes: &mut Vec<HashSet<&'a str>>) {
-        scopes.push(HashSet::new());
-        for stmt in stmts {
-            self.walk_stmt(stmt, scopes);
+    fn bind_local(&self, name: &'a str, locals: &mut Vec<&'a str>) {
+        // Only names matching a module global can affect `Expr::Ident` reachability; keeping
+        // them deduplicated avoids heap growth for non-shadowing locals and nested shadows.
+        if self.globals.contains(name) && !locals.contains(&name) {
+            locals.push(name);
         }
-        scopes.pop();
     }
 
-    fn walk_stmt(&mut self, stmt: &'a Stmt, scopes: &mut Vec<HashSet<&'a str>>) {
+    fn walk_block(&mut self, stmts: &'a [Stmt], locals: &mut Vec<&'a str>) {
+        let mark = locals.len();
+        for stmt in stmts {
+            self.walk_stmt(stmt, locals);
+        }
+        locals.truncate(mark);
+    }
+
+    fn walk_stmt(&mut self, stmt: &'a Stmt, locals: &mut Vec<&'a str>) {
         match stmt {
-            Stmt::Block(stmts) => self.walk_block(stmts, scopes),
+            Stmt::Block(stmts) => self.walk_block(stmts, locals),
             Stmt::Let { name, init, .. } | Stmt::Const { name, init, .. } => {
-                self.walk_expr(init, scopes);
-                if let Some(scope) = scopes.last_mut() {
-                    scope.insert(name.as_str());
-                }
+                self.walk_expr(init, locals);
+                self.bind_local(name.as_str(), locals);
             }
             Stmt::Var { name, init, .. } => {
                 if let Some(expr) = init {
-                    self.walk_expr(expr, scopes);
+                    self.walk_expr(expr, locals);
                 }
-                if let Some(scope) = scopes.last_mut() {
-                    scope.insert(name.as_str());
-                }
+                self.bind_local(name.as_str(), locals);
             }
             Stmt::Assign { lhs, rhs, .. } => {
-                self.walk_expr(lhs, scopes);
-                self.walk_expr(rhs, scopes);
+                self.walk_expr(lhs, locals);
+                self.walk_expr(rhs, locals);
             }
-            Stmt::PhonyAssign { rhs, .. } | Stmt::Expr(rhs) => self.walk_expr(rhs, scopes),
-            Stmt::IncrDecr { lhs, .. } => self.walk_expr(lhs, scopes),
+            Stmt::PhonyAssign { rhs, .. } | Stmt::Expr(rhs) => self.walk_expr(rhs, locals),
+            Stmt::IncrDecr { lhs, .. } => self.walk_expr(lhs, locals),
             Stmt::Return { value, .. } => {
                 if let Some(expr) = value {
-                    self.walk_expr(expr, scopes);
+                    self.walk_expr(expr, locals);
                 }
             }
             Stmt::If { cond, then_body, else_body, .. } => {
-                self.walk_expr(cond, scopes);
-                self.walk_block(then_body, scopes);
+                self.walk_expr(cond, locals);
+                self.walk_block(then_body, locals);
                 if let Some(eb) = else_body {
-                    self.walk_block(eb, scopes);
+                    self.walk_block(eb, locals);
                 }
             }
             Stmt::For { init, cond, update, body, .. } => {
-                scopes.push(HashSet::new());
+                let mark = locals.len();
                 if let Some(init_stmt) = init {
-                    self.walk_stmt(init_stmt, scopes);
+                    self.walk_stmt(init_stmt, locals);
                 }
                 if let Some(cond_expr) = cond {
-                    self.walk_expr(cond_expr, scopes);
+                    self.walk_expr(cond_expr, locals);
                 }
                 if let Some(update_stmt) = update {
-                    self.walk_stmt(update_stmt, scopes);
+                    self.walk_stmt(update_stmt, locals);
                 }
-                self.walk_block(body, scopes);
-                scopes.pop();
+                self.walk_block(body, locals);
+                locals.truncate(mark);
             }
             Stmt::While { cond, body, .. } => {
-                self.walk_expr(cond, scopes);
-                self.walk_block(body, scopes);
+                self.walk_expr(cond, locals);
+                self.walk_block(body, locals);
             }
             Stmt::Loop { body, continuing, .. } => {
-                scopes.push(HashSet::new());
+                let mark = locals.len();
                 for s in body {
-                    self.walk_stmt(s, scopes);
+                    self.walk_stmt(s, locals);
                 }
                 if let Some(cont) = continuing {
                     for s in cont {
-                        self.walk_stmt(s, scopes);
+                        self.walk_stmt(s, locals);
                     }
                 }
-                scopes.pop();
+                locals.truncate(mark);
             }
             Stmt::Switch { selector, cases, .. } => {
-                self.walk_expr(selector, scopes);
+                self.walk_expr(selector, locals);
                 for case in cases {
                     for sel in &case.selectors {
-                        self.walk_expr(sel, scopes);
+                        self.walk_expr(sel, locals);
                     }
-                    self.walk_block(&case.body, scopes);
+                    self.walk_block(&case.body, locals);
                 }
             }
             Stmt::Break(_) | Stmt::Continue(_) | Stmt::Discard(_) => {}
         }
     }
 
-    fn walk_expr(&mut self, expr: &'a Expr, scopes: &[HashSet<&'a str>]) {
+    fn walk_expr(&mut self, expr: &'a Expr, locals: &[&'a str]) {
         match expr {
             Expr::Lit(_) => {}
             Expr::Ident(name) => {
                 let key = name.as_str();
-                if self.globals.contains(key)
-                    && !scopes.iter().rev().any(|scope| scope.contains(key))
-                {
+                if self.globals.contains(key) && !locals.contains(&key) {
                     self.used_globals.insert(key);
                 }
             }
             Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => {
-                self.walk_expr(expr, scopes);
+                self.walk_expr(expr, locals);
             }
             Expr::Binary { left, right, .. } | Expr::Index { base: left, index: right } => {
-                self.walk_expr(left, scopes);
-                self.walk_expr(right, scopes);
+                self.walk_expr(left, locals);
+                self.walk_expr(right, locals);
             }
             Expr::Call { callee, template_args, args } => {
                 for ta in template_args {
                     if let TemplateArg::Expr(expr) = ta {
-                        self.walk_expr(expr, scopes);
+                        self.walk_expr(expr, locals);
                     }
                 }
                 for arg in args {
-                    self.walk_expr(arg, scopes);
+                    self.walk_expr(arg, locals);
                 }
                 if let Some(&target) = self.fns.get(callee.as_str())
                     && self.visited_fns.insert(target.name.as_str())

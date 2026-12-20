@@ -76,6 +76,7 @@ pub(super) fn validate_all_bodies(
     let mut fn_usage: HashMap<&str, (Vec<usize>, Vec<&str>)> =
         HashMap::with_capacity(ast.functions.len());
     let mut deriv_fns: HashMap<&str, (String, Span)> = HashMap::new();
+    let mut scopes: Vec<(&str, Binding)> = Vec::new();
 
     for f in &ast.functions {
         let stage = f.attrs.iter().find_map(|a| match a.name.as_str() {
@@ -85,10 +86,10 @@ pub(super) fn validate_all_bodies(
             _ => None,
         });
         let ret_ty = fn_sigs[f.name.as_str()].ret_ty.clone();
-        let mut scope = HashMap::new();
+        scopes.clear();
         for (p, &is_ms_tex) in f.params.iter().zip(&fn_sigs[f.name.as_str()].param_ms) {
             let pt = ctx.resolve_type(&p.ty, p.span)?;
-            scope.insert(p.name.clone(), Binding { ty: pt, view: None, const_val: None, abs_vec: (false, false), is_ms_tex });
+            scopes.push((p.name.as_str(), Binding { ty: pt, view: None, const_val: None, abs_vec: (false, false), is_ms_tex }));
         }
         let mut bc = BodyChecker {
             ctx,
@@ -96,7 +97,7 @@ pub(super) fn validate_all_bodies(
             globals: &global_bindings,
             const_types: &const_types,
             abs_vecs: Some(&abs_vecs),
-            scopes: vec![scope],
+            scopes,
             ret_ty,
             stage,
             loop_depth: 0,
@@ -118,6 +119,7 @@ pub(super) fn validate_all_bodies(
             deriv_fns.insert(f.name.as_str(), deriv);
         }
         fn_usage.insert(f.name.as_str(), (bc.used_globals, bc.called_fns));
+        scopes = bc.scopes;
     }
     super::io::validate_entry_point_derivatives(ast, &fn_usage, &deriv_fns)?;
     super::io::validate_entry_point_bindings(ast, globals, &fn_usage)
@@ -129,7 +131,7 @@ pub(super) struct BodyChecker<'a> {
     globals: &'a HashMap<&'a str, (usize, Binding)>,
     const_types: &'a HashMap<&'a str, Type>,
     abs_vecs: Option<&'a HashMap<String, (bool, bool)>>,
-    scopes: Vec<HashMap<String, Binding>>,
+    scopes: Vec<(&'a str, Binding)>,
     ret_ty: Type,
     stage: Option<WgslStage>,
     loop_depth: u32,
@@ -167,12 +169,12 @@ impl<'a> BodyChecker<'a> {
         }
     }
 
+    fn find_local(&self, name: &str) -> Option<&Binding> {
+        self.scopes.iter().rev().find_map(|(k, b)| (*k == name).then_some(b))
+    }
+
     fn lookup_scalar_const(&self, name: &str) -> Option<ConstValue> {
-        for s in self.scopes.iter().rev() {
-            if let Some(b) = s.get(name) {
-                return b.const_val.flatten();
-            }
-        }
+        if let Some(b) = self.find_local(name) { return b.const_val.flatten(); }
         if self.globals.contains_key(name) {
             return None;
         }
@@ -180,14 +182,14 @@ impl<'a> BodyChecker<'a> {
     }
 
     fn lookup_abs_vec(&self, name: &str) -> (bool, bool) {
-        if let Some(b) = self.scopes.iter().rev().find_map(|s| s.get(name)) { return b.abs_vec; }
+        if let Some(b) = self.find_local(name) { return b.abs_vec; }
         if self.globals.contains_key(name) { return (false, false); }
         self.abs_vecs.map_or_else(|| tex_builtins::lookup_probe_abs_vec(name), |m| m.get(name).copied().unwrap_or((false, false)))
     }
 
     fn expr_is_ms_tex(&self, expr: &Expr) -> bool {
         let Expr::Ident(name) = expr else { return false };
-        if let Some(b) = self.scopes.iter().rev().find_map(|s| s.get(name)) { return b.is_ms_tex; }
+        if let Some(b) = self.find_local(name) { return b.is_ms_tex; }
         self.globals.get(name.as_str()).is_some_and(|(_, b)| b.is_ms_tex)
     }
 
@@ -202,23 +204,22 @@ impl<'a> BodyChecker<'a> {
                     .then(|| k.to_owned())
             })
             .collect();
-        for scope in &self.scopes {
-            for (k, b) in scope {
-                f16_names.remove(k);
-                match b.const_val {
-                    Some(Some(v)) => {
-                        composites.remove(k);
-                        consts.insert(k.clone(), v);
-                        if b.ty == Type::Scalar(Scalar::F16) { f16_names.insert(k.clone()); }
-                    }
-                    Some(None) => {
-                        consts.remove(k);
-                        composites.insert(k.clone());
-                    }
-                    None => {
-                        consts.remove(k);
-                        composites.remove(k);
-                    }
+        for (k, b) in &self.scopes {
+            let k = *k;
+            f16_names.remove(k);
+            match b.const_val {
+                Some(Some(v)) => {
+                    composites.remove(k);
+                    consts.insert(k.to_owned(), v);
+                    if b.ty == Type::Scalar(Scalar::F16) { f16_names.insert(k.to_owned()); }
+                }
+                Some(None) => {
+                    consts.remove(k);
+                    composites.insert(k.to_owned());
+                }
+                None => {
+                    consts.remove(k);
+                    composites.remove(k);
                 }
             }
         }
@@ -226,11 +227,7 @@ impl<'a> BodyChecker<'a> {
     }
 
     fn lookup(&mut self, name: &str) -> Option<Binding> {
-        for s in self.scopes.iter().rev() {
-            if let Some(b) = s.get(name) {
-                return Some(b.clone());
-            }
-        }
+        if let Some(b) = self.find_local(name) { return Some(b.clone()); }
         if let Some((idx, g)) = self.globals.get(name) {
             self.used_globals.push(*idx);
             return Some(g.clone());
@@ -243,22 +240,20 @@ impl<'a> BodyChecker<'a> {
         None
     }
 
-    fn insert_local(&mut self, name: String, binding: Binding) {
-        if let Some(top) = self.scopes.last_mut() {
-            top.insert(name, binding);
-        }
+    fn insert_local(&mut self, name: &'a str, binding: Binding) {
+        self.scopes.push((name, binding));
     }
 
-    fn check_block(&mut self, stmts: &[Stmt]) -> Result<(), WgslError> {
-        self.scopes.push(HashMap::new());
+    fn check_block(&mut self, stmts: &'a [Stmt]) -> Result<(), WgslError> {
+        let mark = self.scopes.len();
         for s in stmts {
             self.check_stmt(s)?;
         }
-        self.scopes.pop();
+        self.scopes.truncate(mark);
         Ok(())
     }
 
-    fn check_stmt(&mut self, stmt: &Stmt) -> Result<(), WgslError> {
+    fn check_stmt(&mut self, stmt: &'a Stmt) -> Result<(), WgslError> {
         self.depth += 1;
         let res = if self.depth > MAX_CHECK_DEPTH {
             Err(WgslError::at(ops::stmt_span(stmt), "expression exceeds maximum validation depth"))
@@ -279,7 +274,7 @@ impl<'a> BodyChecker<'a> {
         Ok(())
     }
 
-    fn check_stmt_inner(&mut self, stmt: &Stmt) -> Result<(), WgslError> {
+    fn check_stmt_inner(&mut self, stmt: &'a Stmt) -> Result<(), WgslError> {
         match stmt {
             Stmt::Block(stmts) => self.check_block(stmts),
             Stmt::Let { name, ty, init, span } => {
@@ -300,7 +295,7 @@ impl<'a> BodyChecker<'a> {
                 };
                 self.reject_runtime_array(name, &final_ty, *span)?;
                 let is_ms_tex = self.expr_is_ms_tex(init);
-                self.insert_local(name.clone(), Binding { ty: final_ty, view: None, const_val: None, abs_vec: (false, false), is_ms_tex });
+                self.insert_local(name.as_str(), Binding { ty: final_ty, view: None, const_val: None, abs_vec: (false, false), is_ms_tex });
                 Ok(())
             }
             Stmt::Const { name, ty, init, span } => {
@@ -329,7 +324,7 @@ impl<'a> BodyChecker<'a> {
                 };
                 self.reject_runtime_array(name, &final_ty, *span)?;
                 let abs_vec = if ty.is_none() { ops::vec_abstractness(&|n| consts.get(n).copied(), &|n| self.lookup_abs_vec(n), init) } else { (false, false) };
-                self.insert_local(name.clone(), Binding { ty: final_ty, view: None, const_val: Some(const_val), abs_vec, is_ms_tex: false });
+                self.insert_local(name.as_str(), Binding { ty: final_ty, view: None, const_val: Some(const_val), abs_vec, is_ms_tex: false });
                 Ok(())
             }
             Stmt::Var { name, ty, init, span } => {
@@ -359,7 +354,7 @@ impl<'a> BodyChecker<'a> {
                     }
                 };
                 self.reject_runtime_array(name, &final_ty, *span)?;
-                self.insert_local(name.clone(), Binding { ty: final_ty, view: Some((AddressSpace::Function, AccessMode::ReadWrite)), const_val: None, abs_vec: (false, false), is_ms_tex: false });
+                self.insert_local(name.as_str(), Binding { ty: final_ty, view: Some((AddressSpace::Function, AccessMode::ReadWrite)), const_val: None, abs_vec: (false, false), is_ms_tex: false });
                 Ok(())
             }
             Stmt::Assign { lhs, op, rhs, span } => {
@@ -430,14 +425,14 @@ impl<'a> BodyChecker<'a> {
                 Ok(())
             }
             Stmt::For { init, cond, update, body, span } => {
-                self.scopes.push(HashMap::new());
+                let mark = self.scopes.len();
                 if let Some(i) = init {
                     self.check_stmt(i)?;
                 }
                 if let Some(c) = cond {
                     let ct = self.check_expr(c, *span)?;
                     if ct != Type::Scalar(Scalar::Bool) {
-                        self.scopes.pop();
+                        self.scopes.truncate(mark);
                         return Err(WgslError::at(*span, format!("for condition must be bool, got {ct:?}")));
                     }
                 }
@@ -447,7 +442,7 @@ impl<'a> BodyChecker<'a> {
                 self.loop_depth += 1;
                 let res = self.check_block(body);
                 self.loop_depth -= 1;
-                self.scopes.pop();
+                self.scopes.truncate(mark);
                 res
             }
             Stmt::While { cond, body, span } => {
@@ -461,7 +456,7 @@ impl<'a> BodyChecker<'a> {
                 res
             }
             Stmt::Loop { body, continuing, .. } => {
-                self.scopes.push(HashMap::new());
+                let mark = self.scopes.len();
                 self.loop_depth += 1;
                 let mut res = Ok(());
                 for s in body {
@@ -479,7 +474,7 @@ impl<'a> BodyChecker<'a> {
                     self.continuing_loop_floor = prev_floor;
                 }
                 self.loop_depth -= 1;
-                self.scopes.pop();
+                self.scopes.truncate(mark);
                 res
             }
             Stmt::Switch { selector, cases, span } => self.check_switch(selector, cases, *span),
@@ -516,7 +511,7 @@ impl<'a> BodyChecker<'a> {
     fn check_switch(
         &mut self,
         selector: &Expr,
-        cases: &[SwitchCase],
+        cases: &'a [SwitchCase],
         span: Span,
     ) -> Result<(), WgslError> {
         let sel_ty = self.check_expr(selector, span)?;
@@ -719,7 +714,7 @@ impl<'a> BodyChecker<'a> {
                 for a in args {
                     arg_tys.push(self.check_expr(a, span)?);
                 }
-                if self.scopes.iter().rev().any(|s| s.contains_key(callee.as_str())) {
+                if self.find_local(callee).is_some() {
                     return Err(WgslError::at(
                         span,
                         format!("cannot call shadowed local '{callee}' as a function"),
