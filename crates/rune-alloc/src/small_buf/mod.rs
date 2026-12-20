@@ -155,34 +155,10 @@ impl<T, const N: usize> SmallBuf<T, N> {
     #[cold]
     #[inline(never)]
     fn grow_and_push(&mut self, value: T) {
-        let cap = N.saturating_mul(2).max(4);
-        if let Err(err) = self.try_spill_to_heap(cap) {
-            panic!("SmallBuf allocation failed: {err}");
-        }
-        if let SmallBufRepr::Heap(vec) = &mut self.0 {
-            vec.push(value);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn try_spill_to_heap(&mut self, capacity: usize) -> Result<(), TryReserveError> {
-        let SmallBufRepr::Inline { len, .. } = &self.0 else {
-            return Ok(());
-        };
-        let count = *len;
-        let mut vec = Vec::new();
-        vec.try_reserve(capacity.max(count))?;
         if let SmallBufRepr::Inline { buf, len } = &mut self.0 {
-            *len = 0;
-            for slot in &mut buf[..count] {
-                if let Some(item) = slot.take() {
-                    vec.push(item);
-                }
-            }
+            let vec = spill_and_push_inline(buf, len, value);
+            self.0 = SmallBufRepr::Heap(vec);
         }
-        self.0 = SmallBufRepr::Heap(vec);
-        Ok(())
     }
 
     /// Removes and returns the last element, or `None` if empty.
@@ -202,47 +178,22 @@ impl<T, const N: usize> SmallBuf<T, N> {
     }
 
     /// Removes and returns the element at `index`, preserving order.
+    #[inline]
     #[track_caller]
     pub fn remove(&mut self, index: usize) -> T {
         match &mut self.0 {
-            SmallBufRepr::Inline { buf, len } => {
-                assert!(
-                    index < *len,
-                    "removal index (is {index}) should be < len (is {})",
-                    *len
-                );
-                let removed = buf[index]
-                    .take()
-                    .expect("SmallBuf active slot must be occupied");
-                let old_len = *len;
-                buf[index..old_len].rotate_left(1);
-                *len = old_len - 1;
-                removed
-            }
+            SmallBufRepr::Inline { buf, len } => remove_inline(buf, len, index),
             SmallBufRepr::Heap(vec) => vec.remove(index),
         }
     }
 
     /// Removes and returns the element at `index`, swapping the last element
     /// into its slot in `O(1)` time.
+    #[inline]
     #[track_caller]
     pub fn swap_remove(&mut self, index: usize) -> T {
         match &mut self.0 {
-            SmallBufRepr::Inline { buf, len } => {
-                assert!(
-                    index < *len,
-                    "swap_remove index (is {index}) should be < len (is {})",
-                    *len
-                );
-                *len -= 1;
-                let last = buf[*len].take();
-                let removed = if index == *len {
-                    last
-                } else {
-                    core::mem::replace(&mut buf[index], last)
-                };
-                removed.expect("SmallBuf active slot must be occupied")
-            }
+            SmallBufRepr::Inline { buf, len } => swap_remove_inline(buf, len, index),
             SmallBufRepr::Heap(vec) => vec.swap_remove(index),
         }
     }
@@ -263,62 +214,42 @@ impl<T, const N: usize> SmallBuf<T, N> {
     /// If an element's `Drop` implementation panics, an unwind guard drops all
     /// remaining trailing elements in `new_len..old_len` and leaves
     /// `len == new_len` so no `Some` element is stranded outside `0..len`.
+    #[inline]
     pub fn truncate(&mut self, new_len: usize) {
-        struct TruncateGuard<'a, T> {
-            slots: &'a mut [Option<T>],
-            next: usize,
-        }
-        impl<T> Drop for TruncateGuard<'_, T> {
-            fn drop(&mut self) {
-                while self.next < self.slots.len() {
-                    let idx = self.next;
-                    self.next += 1;
-                    drop(self.slots[idx].take());
-                }
-            }
-        }
         match &mut self.0 {
-            SmallBufRepr::Inline { buf, len } => {
-                if new_len < *len {
-                    let old_len = core::mem::replace(len, new_len);
-                    let mut guard = TruncateGuard {
-                        slots: &mut buf[new_len..old_len],
-                        next: 0,
-                    };
-                    while guard.next < guard.slots.len() {
-                        let idx = guard.next;
-                        guard.next += 1;
-                        drop(guard.slots[idx].take());
-                    }
-                }
+            SmallBufRepr::Inline { buf, len } if new_len < *len => {
+                truncate_inline(buf, len, new_len);
             }
+            SmallBufRepr::Inline { .. } => {}
             SmallBufRepr::Heap(vec) => vec.truncate(new_len),
         }
     }
 
     /// Reserves capacity for at least `additional` more elements.
+    #[inline]
     #[track_caller]
     pub fn reserve(&mut self, additional: usize) {
         if let Err(err) = self.try_reserve(additional) {
-            panic!("SmallBuf allocation failed: {err}");
+            alloc_failed(err);
         }
     }
 
     /// Fallibly reserves capacity for at least `additional` more elements.
+    #[inline]
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
         match &mut self.0 {
-            SmallBufRepr::Inline { len, .. } => {
-                let needed = len.checked_add(additional).ok_or_else(capacity_overflow)?;
-                if needed <= N {
-                    return Ok(());
-                }
-                self.try_spill_to_heap(needed)
+            SmallBufRepr::Inline { len, .. } if additional <= N - *len => Ok(()),
+            SmallBufRepr::Inline { buf, len } => {
+                let vec = try_reserve_spill_inline(buf, len, additional)?;
+                self.0 = SmallBufRepr::Heap(vec);
+                Ok(())
             }
             SmallBufRepr::Heap(vec) => vec.try_reserve(additional),
         }
     }
 
     /// Retains only the elements specified by `f`.
+    #[inline]
     pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut f: F) {
         self.retain_mut(|item| f(item));
     }
@@ -328,54 +259,11 @@ impl<T, const N: usize> SmallBuf<T, N> {
     /// If `f` or an element's `Drop` panics, an unwind guard compacts the
     /// remaining unvisited elements directly after the kept prefix and restores
     /// `len` so no `Some` element is stranded outside `0..len`.
+    #[inline]
     pub fn retain_mut<F: FnMut(&mut T) -> bool>(&mut self, mut f: F) {
-        struct RetainGuard<'a, T> {
-            buf: &'a mut [Option<T>],
-            len: &'a mut usize,
-            read: usize,
-            write: usize,
-            orig_len: usize,
-        }
-        impl<T> Drop for RetainGuard<'_, T> {
-            fn drop(&mut self) {
-                while self.read < self.orig_len {
-                    if self.buf[self.read].is_some() {
-                        if self.write != self.read {
-                            self.buf.swap(self.write, self.read);
-                        }
-                        self.write += 1;
-                    }
-                    self.read += 1;
-                }
-                *self.len = self.write;
-            }
-        }
         match &mut self.0 {
-            SmallBufRepr::Inline { buf, len } => {
-                let orig_len = core::mem::replace(len, 0);
-                let mut guard = RetainGuard {
-                    buf,
-                    len,
-                    read: 0,
-                    write: 0,
-                    orig_len,
-                };
-                while guard.read < guard.orig_len {
-                    let keep = guard.buf[guard.read].as_mut().is_some_and(&mut f);
-                    let idx = guard.read;
-                    guard.read += 1;
-                    if keep {
-                        if guard.write != idx {
-                            guard.buf.swap(guard.write, idx);
-                        }
-                        guard.write += 1;
-                    } else {
-                        let dropped = guard.buf[idx].take();
-                        drop(dropped);
-                    }
-                }
-            }
-            SmallBufRepr::Heap(vec) => vec.retain_mut(f),
+            SmallBufRepr::Inline { buf, len } => retain_mut_inline(buf, len, &mut f),
+            SmallBufRepr::Heap(vec) => retain_mut_heap(vec, &mut f),
         }
     }
 
@@ -407,34 +295,22 @@ impl<T, const N: usize> SmallBuf<T, N> {
     ///
     /// Prefer [`Self::with_slice`] when consuming the buffer to borrow up to 12
     /// inline elements on the stack without allocating.
+    #[inline]
     pub fn make_slice(&mut self) -> &[T] {
-        if let SmallBufRepr::Inline { len, .. } = &self.0 {
-            let count = *len;
-            if count == 0 {
-                return &[];
-            }
-            if let Err(err) = self.try_spill_to_heap(count) {
-                panic!("SmallBuf allocation failed: {err}");
-            }
-        }
-        match &self.0 {
-            SmallBufRepr::Heap(vec) => vec.as_slice(),
-            SmallBufRepr::Inline { .. } => unreachable!(),
-        }
+        self.make_mut_slice()
     }
 
     /// Returns a contiguous mutable slice of all elements, spilling to the heap
     /// once if currently non-empty and inline. Returns `&mut []` without
     /// allocating when empty.
     pub fn make_mut_slice(&mut self) -> &mut [T] {
-        if let SmallBufRepr::Inline { len, .. } = &self.0 {
+        if let SmallBufRepr::Inline { buf, len } = &mut self.0 {
             let count = *len;
             if count == 0 {
                 return &mut [];
             }
-            if let Err(err) = self.try_spill_to_heap(count) {
-                panic!("SmallBuf allocation failed: {err}");
-            }
+            let vec = spill_inline_or_panic(buf, len, count);
+            self.0 = SmallBufRepr::Heap(vec);
         }
         match &mut self.0 {
             SmallBufRepr::Heap(vec) => vec.as_mut_slice(),
@@ -482,18 +358,11 @@ impl<T, const N: usize> SmallBuf<T, N> {
 
     /// Converts this buffer into a `Vec<T>`, reusing the allocation if already
     /// spilled.
+    #[inline]
     #[must_use]
     pub fn into_vec(self) -> Vec<T> {
         match self.0 {
-            SmallBufRepr::Inline { mut buf, len } => {
-                let mut vec = Vec::with_capacity(len);
-                for slot in &mut buf[..len] {
-                    if let Some(item) = slot.take() {
-                        vec.push(item);
-                    }
-                }
-                vec
-            }
+            SmallBufRepr::Inline { mut buf, len } => drain_into_vec(&mut buf[..len]),
             SmallBufRepr::Heap(vec) => vec,
         }
     }
@@ -502,31 +371,13 @@ impl<T, const N: usize> SmallBuf<T, N> {
 impl<T: Clone, const N: usize> SmallBuf<T, N> {
     /// Clones and appends all elements from `other`, spilling at most once if
     /// needed.
+    #[inline]
     pub fn extend_from_slice(&mut self, other: &[T]) {
-        if other.is_empty() {
-            return;
-        }
-        let spill_cap = match &mut self.0 {
-            SmallBufRepr::Inline { buf, len } => {
-                let needed = len
-                    .checked_add(other.len())
-                    .expect("SmallBuf capacity overflow");
-                if needed <= N {
-                    for item in other {
-                        buf[*len] = Some(item.clone());
-                        *len += 1;
-                    }
-                    return;
-                }
-                needed.max(N.saturating_mul(2)).max(4)
-            }
-            SmallBufRepr::Heap(vec) => {
-                vec.extend_from_slice(other);
+        if let SmallBufRepr::Inline { buf, len } = &mut self.0 {
+            let Some(vec) = extend_inline_or_spill(buf, len, other) else {
                 return;
-            }
-        };
-        if let Err(err) = self.try_spill_to_heap(spill_cap) {
-            panic!("SmallBuf allocation failed: {err}");
+            };
+            self.0 = SmallBufRepr::Heap(vec);
         }
         if let SmallBufRepr::Heap(vec) = &mut self.0 {
             vec.extend_from_slice(other);
@@ -545,13 +396,12 @@ impl<T: Clone, const N: usize> Clone for SmallBuf<T, N> {
     fn clone(&self) -> Self {
         match &self.0 {
             SmallBufRepr::Inline { buf, len } => {
-                let mut out = Self::new();
-                for slot in &buf[..*len] {
-                    if let Some(item) = slot {
-                        out.push(item.clone());
-                    }
-                }
-                out
+                let mut dst = [const { None }; N];
+                let out_len = clone_inline(&buf[..*len], &mut dst);
+                Self(SmallBufRepr::Inline {
+                    buf: dst,
+                    len: out_len,
+                })
             }
             SmallBufRepr::Heap(vec) => Self(SmallBufRepr::Heap(vec.clone())),
         }
@@ -564,7 +414,10 @@ impl<T, const N: usize> Index<usize> for SmallBuf<T, N> {
     #[inline]
     #[track_caller]
     fn index(&self, index: usize) -> &T {
-        self.get(index).expect("SmallBuf index out of bounds")
+        let Some(item) = self.get(index) else {
+            index_bounds_panic();
+        };
+        item
     }
 }
 
@@ -572,7 +425,10 @@ impl<T, const N: usize> IndexMut<usize> for SmallBuf<T, N> {
     #[inline]
     #[track_caller]
     fn index_mut(&mut self, index: usize) -> &mut T {
-        self.get_mut(index).expect("SmallBuf index out of bounds")
+        let Some(item) = self.get_mut(index) else {
+            index_bounds_panic();
+        };
+        item
     }
 }
 
@@ -627,6 +483,257 @@ impl<T, const N: usize> FromIterator<T> for SmallBuf<T, N> {
         out.extend(iter);
         out
     }
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn alloc_failed(err: TryReserveError) -> ! {
+    panic!("SmallBuf allocation failed: {err}");
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn capacity_overflow_panic() -> ! {
+    panic!("SmallBuf capacity overflow");
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn index_bounds_panic() -> ! {
+    panic!("SmallBuf index out of bounds");
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn index_out_of_bounds(kind: &str, index: usize, len: usize) -> ! {
+    panic!("{kind} index (is {index}) should be < len (is {len})");
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn empty_active_slot() -> ! {
+    panic!("SmallBuf active slot must be occupied");
+}
+
+#[cold]
+#[inline(never)]
+fn try_spill_inline<T>(
+    buf: &mut [Option<T>],
+    len: &mut usize,
+    capacity: usize,
+) -> Result<Vec<T>, TryReserveError> {
+    let count = *len;
+    let mut vec = Vec::new();
+    vec.try_reserve(capacity.max(count))?;
+    *len = 0;
+    for slot in &mut buf[..count] {
+        if let Some(item) = slot.take() {
+            vec.push(item);
+        }
+    }
+    Ok(vec)
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn spill_inline_or_panic<T>(buf: &mut [Option<T>], len: &mut usize, capacity: usize) -> Vec<T> {
+    match try_spill_inline(buf, len, capacity) {
+        Ok(vec) => vec,
+        Err(err) => alloc_failed(err),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn spill_and_push_inline<T>(buf: &mut [Option<T>], len: &mut usize, value: T) -> Vec<T> {
+    let cap = buf.len().saturating_mul(2).max(4);
+    let mut vec = spill_inline_or_panic(buf, len, cap);
+    vec.push(value);
+    vec
+}
+
+#[cold]
+#[inline(never)]
+fn try_reserve_spill_inline<T>(
+    buf: &mut [Option<T>],
+    len: &mut usize,
+    additional: usize,
+) -> Result<Vec<T>, TryReserveError> {
+    let needed = len.checked_add(additional).ok_or_else(capacity_overflow)?;
+    try_spill_inline(buf, len, needed)
+}
+
+#[inline(never)]
+#[track_caller]
+fn remove_inline<T>(buf: &mut [Option<T>], len: &mut usize, index: usize) -> T {
+    let old_len = *len;
+    if index >= old_len {
+        index_out_of_bounds("removal", index, old_len);
+    }
+    let Some(removed) = buf[index].take() else {
+        empty_active_slot();
+    };
+    buf[index..old_len].rotate_left(1);
+    *len = old_len - 1;
+    removed
+}
+
+#[inline(never)]
+#[track_caller]
+fn swap_remove_inline<T>(buf: &mut [Option<T>], len: &mut usize, index: usize) -> T {
+    let old_len = *len;
+    if index >= old_len {
+        index_out_of_bounds("swap_remove", index, old_len);
+    }
+    let last_idx = old_len - 1;
+    *len = last_idx;
+    let last = buf[last_idx].take();
+    let removed = if index == last_idx {
+        last
+    } else {
+        core::mem::replace(&mut buf[index], last)
+    };
+    let Some(item) = removed else {
+        empty_active_slot();
+    };
+    item
+}
+
+#[inline(never)]
+fn truncate_inline<T>(buf: &mut [Option<T>], len: &mut usize, new_len: usize) {
+    struct TruncateGuard<'a, T> {
+        slots: &'a mut [Option<T>],
+        next: usize,
+    }
+    impl<T> Drop for TruncateGuard<'_, T> {
+        fn drop(&mut self) {
+            while self.next < self.slots.len() {
+                let idx = self.next;
+                self.next += 1;
+                drop(self.slots[idx].take());
+            }
+        }
+    }
+    if new_len < *len {
+        let old_len = core::mem::replace(len, new_len);
+        let mut guard = TruncateGuard {
+            slots: &mut buf[new_len..old_len],
+            next: 0,
+        };
+        while guard.next < guard.slots.len() {
+            let idx = guard.next;
+            guard.next += 1;
+            drop(guard.slots[idx].take());
+        }
+    }
+}
+
+#[inline(never)]
+fn retain_mut_inline<T>(
+    buf: &mut [Option<T>],
+    len: &mut usize,
+    f: &mut dyn FnMut(&mut T) -> bool,
+) {
+    struct RetainGuard<'a, T> {
+        buf: &'a mut [Option<T>],
+        len: &'a mut usize,
+        read: usize,
+        write: usize,
+        orig_len: usize,
+    }
+    impl<T> Drop for RetainGuard<'_, T> {
+        fn drop(&mut self) {
+            while self.read < self.orig_len {
+                if self.buf[self.read].is_some() {
+                    if self.write != self.read {
+                        self.buf.swap(self.write, self.read);
+                    }
+                    self.write += 1;
+                }
+                self.read += 1;
+            }
+            *self.len = self.write;
+        }
+    }
+    let orig_len = core::mem::replace(len, 0);
+    let mut guard = RetainGuard {
+        buf,
+        len,
+        read: 0,
+        write: 0,
+        orig_len,
+    };
+    while guard.read < guard.orig_len {
+        let keep = guard.buf[guard.read].as_mut().is_some_and(&mut *f);
+        let idx = guard.read;
+        guard.read += 1;
+        if keep {
+            if guard.write != idx {
+                guard.buf.swap(guard.write, idx);
+            }
+            guard.write += 1;
+        } else {
+            let dropped = guard.buf[idx].take();
+            drop(dropped);
+        }
+    }
+}
+
+#[inline(never)]
+fn retain_mut_heap<T>(vec: &mut Vec<T>, f: &mut dyn FnMut(&mut T) -> bool) {
+    vec.retain_mut(f);
+}
+
+#[inline(never)]
+fn drain_into_vec<T>(slots: &mut [Option<T>]) -> Vec<T> {
+    let mut vec = Vec::with_capacity(slots.len());
+    for slot in slots {
+        if let Some(item) = slot.take() {
+            vec.push(item);
+        }
+    }
+    vec
+}
+
+#[inline(never)]
+fn extend_inline_or_spill<T: Clone>(
+    buf: &mut [Option<T>],
+    len: &mut usize,
+    other: &[T],
+) -> Option<Vec<T>> {
+    if other.is_empty() {
+        return None;
+    }
+    let Some(needed) = len.checked_add(other.len()) else {
+        capacity_overflow_panic();
+    };
+    if needed <= buf.len() {
+        for item in other {
+            buf[*len] = Some(item.clone());
+            *len += 1;
+        }
+        return None;
+    }
+    let spill_cap = needed.max(buf.len().saturating_mul(2)).max(4);
+    Some(spill_inline_or_panic(buf, len, spill_cap))
+}
+
+#[inline(never)]
+fn clone_inline<T: Clone>(src: &[Option<T>], dst: &mut [Option<T>]) -> usize {
+    let mut len = 0;
+    for slot in src {
+        if let Some(item) = slot {
+            dst[len] = Some(item.clone());
+            len += 1;
+        }
+    }
+    len
 }
 
 #[cfg(test)]

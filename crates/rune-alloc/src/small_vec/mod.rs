@@ -170,11 +170,10 @@ impl<T: Default + Copy, const N: usize> SmallVec<T, N> {
     #[cold]
     #[inline(never)]
     fn grow_and_push(&mut self, value: T) {
-        let cap = N.saturating_mul(2).max(4);
-        let mut vec = Vec::with_capacity(cap);
-        vec.extend_from_slice(self.as_slice());
-        vec.push(value);
-        self.0 = SmallVecRepr::Heap(vec);
+        if let SmallVecRepr::Inline { buf, len } = &self.0 {
+            let vec = spill_and_push_inline(buf, *len, value);
+            self.0 = SmallVecRepr::Heap(vec);
+        }
     }
 
     /// Removes and returns the last element, or `None` if empty.
@@ -194,25 +193,12 @@ impl<T: Default + Copy, const N: usize> SmallVec<T, N> {
     }
 
     /// Inserts `element` at `index`, shifting elements after it to the right.
+    #[inline]
     #[track_caller]
     pub fn insert(&mut self, index: usize, element: T) {
         match &mut self.0 {
             SmallVecRepr::Inline { buf, len } => {
-                assert!(
-                    index <= *len,
-                    "insertion index (is {index}) should be <= len (is {})",
-                    *len
-                );
-                if *len < N {
-                    buf.copy_within(index..*len, index + 1);
-                    buf[index] = element;
-                    *len += 1;
-                } else {
-                    let cap = N.saturating_mul(2).max(4);
-                    let mut vec = Vec::with_capacity(cap);
-                    vec.extend_from_slice(&buf[..index]);
-                    vec.push(element);
-                    vec.extend_from_slice(&buf[index..*len]);
+                if let Some(vec) = insert_inline(buf, len, index, element) {
                     self.0 = SmallVecRepr::Heap(vec);
                 }
             }
@@ -221,40 +207,22 @@ impl<T: Default + Copy, const N: usize> SmallVec<T, N> {
     }
 
     /// Removes and returns the element at `index`, preserving order.
+    #[inline]
     #[track_caller]
     pub fn remove(&mut self, index: usize) -> T {
         match &mut self.0 {
-            SmallVecRepr::Inline { buf, len } => {
-                assert!(
-                    index < *len,
-                    "removal index (is {index}) should be < len (is {})",
-                    *len
-                );
-                let removed = buf[index];
-                buf.copy_within(index + 1..*len, index);
-                *len -= 1;
-                removed
-            }
+            SmallVecRepr::Inline { buf, len } => remove_inline(buf, len, index),
             SmallVecRepr::Heap(vec) => vec.remove(index),
         }
     }
 
     /// Removes and returns the element at `index`, swapping the last element
     /// into its slot in `O(1)` time.
+    #[inline]
     #[track_caller]
     pub fn swap_remove(&mut self, index: usize) -> T {
         match &mut self.0 {
-            SmallVecRepr::Inline { buf, len } => {
-                assert!(
-                    index < *len,
-                    "swap_remove index (is {index}) should be < len (is {})",
-                    *len
-                );
-                *len -= 1;
-                let removed = buf[index];
-                buf[index] = buf[*len];
-                removed
-            }
+            SmallVecRepr::Inline { buf, len } => swap_remove_inline(buf, len, index),
             SmallVecRepr::Heap(vec) => vec.swap_remove(index),
         }
     }
@@ -267,17 +235,7 @@ impl<T: Default + Copy, const N: usize> SmallVec<T, N> {
         }
         match &mut self.0 {
             SmallVecRepr::Inline { buf, len } => {
-                let needed = len
-                    .checked_add(other.len())
-                    .expect("SmallVec capacity overflow");
-                if needed <= N {
-                    buf[*len..needed].copy_from_slice(other);
-                    *len = needed;
-                } else {
-                    let cap = needed.max(N.saturating_mul(2)).max(4);
-                    let mut vec = Vec::with_capacity(cap);
-                    vec.extend_from_slice(&buf[..*len]);
-                    vec.extend_from_slice(other);
+                if let Some(vec) = extend_from_slice_inline(buf, len, other) {
                     self.0 = SmallVecRepr::Heap(vec);
                 }
             }
@@ -286,24 +244,21 @@ impl<T: Default + Copy, const N: usize> SmallVec<T, N> {
     }
 
     /// Reserves capacity for at least `additional` more elements.
+    #[inline]
     #[track_caller]
     pub fn reserve(&mut self, additional: usize) {
         if let Err(err) = self.try_reserve(additional) {
-            panic!("SmallVec allocation failed: {err}");
+            alloc_failed(err);
         }
     }
 
     /// Fallibly reserves capacity for at least `additional` more elements.
+    #[inline]
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
         match &mut self.0 {
+            SmallVecRepr::Inline { len, .. } if additional <= N - *len => Ok(()),
             SmallVecRepr::Inline { buf, len } => {
-                let needed = len.checked_add(additional).ok_or_else(capacity_overflow)?;
-                if needed <= N {
-                    return Ok(());
-                }
-                let mut vec = Vec::new();
-                vec.try_reserve(needed)?;
-                vec.extend_from_slice(&buf[..*len]);
+                let vec = try_reserve_spill_inline(buf, *len, additional)?;
                 self.0 = SmallVecRepr::Heap(vec);
                 Ok(())
             }
@@ -312,6 +267,7 @@ impl<T: Default + Copy, const N: usize> SmallVec<T, N> {
     }
 
     /// Retains only the elements specified by `f`.
+    #[inline]
     pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut f: F) {
         self.retain_mut(|item| f(item));
     }
@@ -320,45 +276,11 @@ impl<T: Default + Copy, const N: usize> SmallVec<T, N> {
     ///
     /// If `f` panics, an unwind guard shifts the unvisited suffix back beside
     /// the compacted kept prefix and updates `len` so no element is duplicated.
+    #[inline]
     pub fn retain_mut<F: FnMut(&mut T) -> bool>(&mut self, mut f: F) {
-        struct RetainGuard<'a, T: Copy> {
-            buf: &'a mut [T],
-            len: &'a mut usize,
-            read: usize,
-            write: usize,
-            orig_len: usize,
-        }
-        impl<T: Copy> Drop for RetainGuard<'_, T> {
-            fn drop(&mut self) {
-                if self.write != self.read && self.read < self.orig_len {
-                    self.buf.copy_within(self.read..self.orig_len, self.write);
-                }
-                *self.len = self.write + (self.orig_len - self.read);
-            }
-        }
         match &mut self.0 {
-            SmallVecRepr::Inline { buf, len } => {
-                let orig_len = core::mem::replace(len, 0);
-                let mut guard = RetainGuard {
-                    buf,
-                    len,
-                    read: 0,
-                    write: 0,
-                    orig_len,
-                };
-                while guard.read < guard.orig_len {
-                    let keep = f(&mut guard.buf[guard.read]);
-                    let idx = guard.read;
-                    guard.read += 1;
-                    if keep {
-                        if guard.write != idx {
-                            guard.buf[guard.write] = guard.buf[idx];
-                        }
-                        guard.write += 1;
-                    }
-                }
-            }
-            SmallVecRepr::Heap(vec) => vec.retain_mut(f),
+            SmallVecRepr::Inline { buf, len } => retain_mut_inline(buf, len, &mut f),
+            SmallVecRepr::Heap(vec) => retain_mut_heap(vec, &mut f),
         }
     }
 
@@ -533,4 +455,178 @@ impl<T: Default + Copy, const N: usize> FromIterator<T> for SmallVec<T, N> {
         out.extend(iter);
         out
     }
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn alloc_failed(err: TryReserveError) -> ! {
+    panic!("SmallVec allocation failed: {err}");
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn capacity_overflow_panic() -> ! {
+    panic!("SmallVec capacity overflow");
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn insert_index_out_of_bounds(index: usize, len: usize) -> ! {
+    panic!("insertion index (is {index}) should be <= len (is {len})");
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn index_out_of_bounds(kind: &str, index: usize, len: usize) -> ! {
+    panic!("{kind} index (is {index}) should be < len (is {len})");
+}
+
+#[cold]
+#[inline(never)]
+fn spill_and_push_inline<T: Copy>(buf: &[T], len: usize, value: T) -> Vec<T> {
+    let cap = buf.len().saturating_mul(2).max(4);
+    let mut vec = Vec::with_capacity(cap);
+    vec.extend_from_slice(&buf[..len]);
+    vec.push(value);
+    vec
+}
+
+#[inline(never)]
+#[track_caller]
+fn insert_inline<T: Copy>(
+    buf: &mut [T],
+    len: &mut usize,
+    index: usize,
+    element: T,
+) -> Option<Vec<T>> {
+    let cur_len = *len;
+    if index > cur_len {
+        insert_index_out_of_bounds(index, cur_len);
+    }
+    if cur_len < buf.len() {
+        buf.copy_within(index..cur_len, index + 1);
+        buf[index] = element;
+        *len = cur_len + 1;
+        return None;
+    }
+    let cap = buf.len().saturating_mul(2).max(4);
+    let mut vec = Vec::with_capacity(cap);
+    vec.extend_from_slice(&buf[..index]);
+    vec.push(element);
+    vec.extend_from_slice(&buf[index..cur_len]);
+    Some(vec)
+}
+
+#[inline(never)]
+#[track_caller]
+fn remove_inline<T: Copy>(buf: &mut [T], len: &mut usize, index: usize) -> T {
+    let cur_len = *len;
+    if index >= cur_len {
+        index_out_of_bounds("removal", index, cur_len);
+    }
+    let removed = buf[index];
+    buf.copy_within(index + 1..cur_len, index);
+    *len = cur_len - 1;
+    removed
+}
+
+#[inline(never)]
+#[track_caller]
+fn swap_remove_inline<T: Copy>(buf: &mut [T], len: &mut usize, index: usize) -> T {
+    let cur_len = *len;
+    if index >= cur_len {
+        index_out_of_bounds("swap_remove", index, cur_len);
+    }
+    let last = cur_len - 1;
+    *len = last;
+    let removed = buf[index];
+    buf[index] = buf[last];
+    removed
+}
+
+#[inline(never)]
+fn extend_from_slice_inline<T: Copy>(
+    buf: &mut [T],
+    len: &mut usize,
+    other: &[T],
+) -> Option<Vec<T>> {
+    let cur_len = *len;
+    let Some(needed) = cur_len.checked_add(other.len()) else {
+        capacity_overflow_panic();
+    };
+    if needed <= buf.len() {
+        buf[cur_len..needed].copy_from_slice(other);
+        *len = needed;
+        return None;
+    }
+    let cap = needed.max(buf.len().saturating_mul(2)).max(4);
+    let mut vec = Vec::with_capacity(cap);
+    vec.extend_from_slice(&buf[..cur_len]);
+    vec.extend_from_slice(other);
+    Some(vec)
+}
+
+#[cold]
+#[inline(never)]
+fn try_reserve_spill_inline<T: Copy>(
+    buf: &[T],
+    len: usize,
+    additional: usize,
+) -> Result<Vec<T>, TryReserveError> {
+    let needed = len.checked_add(additional).ok_or_else(capacity_overflow)?;
+    let mut vec = Vec::new();
+    vec.try_reserve(needed)?;
+    vec.extend_from_slice(&buf[..len]);
+    Ok(vec)
+}
+
+#[inline(never)]
+fn retain_mut_inline<T: Copy>(
+    buf: &mut [T],
+    len: &mut usize,
+    f: &mut dyn FnMut(&mut T) -> bool,
+) {
+    struct RetainGuard<'a, T: Copy> {
+        buf: &'a mut [T],
+        len: &'a mut usize,
+        read: usize,
+        write: usize,
+        orig_len: usize,
+    }
+    impl<T: Copy> Drop for RetainGuard<'_, T> {
+        fn drop(&mut self) {
+            if self.write != self.read && self.read < self.orig_len {
+                self.buf.copy_within(self.read..self.orig_len, self.write);
+            }
+            *self.len = self.write + (self.orig_len - self.read);
+        }
+    }
+    let orig_len = core::mem::replace(len, 0);
+    let mut guard = RetainGuard {
+        buf,
+        len,
+        read: 0,
+        write: 0,
+        orig_len,
+    };
+    while guard.read < guard.orig_len {
+        let keep = f(&mut guard.buf[guard.read]);
+        let idx = guard.read;
+        guard.read += 1;
+        if keep {
+            if guard.write != idx {
+                guard.buf[guard.write] = guard.buf[idx];
+            }
+            guard.write += 1;
+        }
+    }
+}
+
+#[inline(never)]
+fn retain_mut_heap<T>(vec: &mut Vec<T>, f: &mut dyn FnMut(&mut T) -> bool) {
+    vec.retain_mut(f);
 }
