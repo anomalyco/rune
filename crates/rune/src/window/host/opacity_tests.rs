@@ -94,7 +94,7 @@ fn sample_runtime(start: crate::time::Instant) -> crate::Runtime<u32> {
         crate::el()
             .key("root")
             .size(*n as f32 + 24.0, 24.0)
-            .fill(crate::Color::WHITE)
+            .fill(if *n == 0 { crate::Color::WHITE } else { crate::Color::BLACK })
     }
     let mut rt = crate::Runtime::new(0u32, view, (200.0, 120.0), crate::Env::new(true, 1.0));
     rt.set_system_reduced_motion(false);
