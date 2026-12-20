@@ -205,12 +205,12 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
                         ));
                     }
                 }),
-                Some(atom) => {
+                Some(atom) if !atom.is_rich_only() => {
                     if let Err(e) = p.decode_val(&mut list, ctx, atom, val, &env, false) {
                         err = Some(e);
                     }
                 }
-                None => {
+                _ => {
                     if let Err(e) = super::unknown_prop(&env, Some("virtualList"), name) {
                         err = Some(e);
                     }

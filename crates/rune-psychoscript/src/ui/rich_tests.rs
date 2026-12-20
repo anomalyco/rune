@@ -6,7 +6,7 @@ use std::rc::Rc;
 use rune::{Cx, Env, Runtime, TouchPhase};
 
 use super::{APPLIED, AppliedRich};
-use crate::{Data, LogLevel, Script, ScriptOptions, Sources, Val};
+use crate::{Data, HostNode, LogLevel, Script, ScriptOptions, Sources, Val};
 
 type Logged = Rc<RefCell<Vec<(LogLevel, String)>>>;
 
@@ -696,6 +696,124 @@ module.exports = {
             row,
             &(true, prefix.to_owned(), 0, 0, 0),
             "case {idx} corrupted content or buffers: {row:?}"
+        );
+    }
+}
+
+#[test]
+fn host_node_preserves_check_unknown_for_rich_only_atoms_cached_and_uncached() {
+    let allow = HostNode::new("allowRich", |_| Ok(rune::el())).props(|n| {
+        matches!(
+            n,
+            "text" | "bold" | "italic" | "underline" | "strike" | "href"
+        )
+    });
+    let deny = HostNode::new("denyRich", |_| Ok(rune::el())).props(|_| false);
+    let open = HostNode::new("openRich", |_| Ok(rune::el()));
+
+    let src = r#"
+const ui = require("@rune/ui");
+const ALLOW_TEXT = Object.freeze({ text: "declared-unread", bold: true });
+const ALLOW_NULL = Object.freeze({ text: null, href: undefined });
+const DENY_TEXT = Object.freeze({ text: "x" });
+const DENY_NULL = Object.freeze({ text: null });
+const DENY_UNDEF = Object.freeze({ href: undefined });
+const DENY_BOLD = Object.freeze({ bold: true });
+let errs = [];
+function catchErr(fn) {
+    try { fn(); errs.push("OK"); } catch (e) { errs.push(e.message || String(e)); }
+}
+module.exports = {
+    render() {
+        errs = [];
+        ui.allowRich({ text: "a", bold: true, italic: true, underline: true, strike: true, href: "https://example.com" });
+        ui.allowRich({ text: null, bold: undefined });
+        ui.allowRich(ALLOW_TEXT);
+        ui.allowRich(ALLOW_TEXT);
+        ui.allowRich(ALLOW_NULL);
+        ui.allowRich(ALLOW_NULL);
+        ui.openRich({ text: "x", bold: null });
+        ui.openRich(ALLOW_TEXT);
+        ui.openRich(ALLOW_TEXT);
+        for (const obj of [
+            { text: "x" },
+            { text: null },
+            { href: undefined },
+            DENY_TEXT,
+            DENY_TEXT,
+            DENY_NULL,
+            DENY_NULL,
+            DENY_UNDEF,
+            DENY_UNDEF,
+            DENY_BOLD,
+            DENY_BOLD,
+        ]) {
+            catchErr(() => ui.denyRich(obj));
+        }
+        return ui.box({});
+    },
+    errs() { return errs; },
+};
+"#;
+    let script = Script::with_options(
+        "rich_host_node_test",
+        Sources::single(src),
+        ScriptOptions::new()
+            .node(allow)
+            .node(deny)
+            .node(open)
+            .strict_props(true),
+    );
+    assert!(
+        script.error().is_none(),
+        "start error: {:?}",
+        script.error()
+    );
+    let _el = script.render_uncached::<()>("render", false);
+    assert!(script.log().is_empty(), "unexpected logs: {:?}", script.log());
+    let Data::List(list) = script.query("errs", []).expect("errs") else {
+        panic!("expected error list");
+    };
+    let expected = [
+        "ui.denyRich: unknown prop `text`",
+        "ui.denyRich: unknown prop `text`",
+        "ui.denyRich: unknown prop `href`",
+        "ui.denyRich: unknown prop `text`",
+        "ui.denyRich: unknown prop `text`",
+        "ui.denyRich: unknown prop `text`",
+        "ui.denyRich: unknown prop `text`",
+        "ui.denyRich: unknown prop `href`",
+        "ui.denyRich: unknown prop `href`",
+        "ui.denyRich: unknown prop `bold`",
+        "ui.denyRich: unknown prop `bold`",
+    ];
+    assert_eq!(list.len(), expected.len(), "got {list:?}");
+    for (idx, want) in expected.iter().enumerate() {
+        let got = list[idx].as_str().expect("error string");
+        assert!(got.contains(want), "case {idx}: expected {want:?}, got {got:?}");
+    }
+}
+
+#[test]
+fn virtual_list_preserves_prefix_for_rich_only_atoms() {
+    for (prop, val) in [
+        ("text", r#""x""#),
+        ("text", "null"),
+        ("bold", "true"),
+        ("bold", "undefined"),
+        ("italic", "true"),
+        ("underline", "true"),
+        ("strike", "true"),
+        ("href", r#""https://example.com""#),
+    ] {
+        let src = format!(
+            r#"const ui = require("@rune/ui"); module.exports = {{ render() {{ return ui.virtualList({{ count: 0, renderRow() {{ return ui.box({{}}); }}, {prop}: {val} }}); }} }};"#
+        );
+        let want = format!("ui.virtualList: unknown prop `{prop}`");
+        let errs = strict_errors(&src);
+        assert!(
+            errs.iter().any(|e| e.contains(&want)),
+            "expected {want:?} for {prop}: {val}, got {errs:?}"
         );
     }
 }

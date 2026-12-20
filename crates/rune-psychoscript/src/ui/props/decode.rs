@@ -34,15 +34,7 @@ impl Props {
         is_text: bool,
     ) -> Result<(), String> {
         if raw.is_nullish() {
-            if matches!(
-                atom,
-                Atom::Text
-                    | Atom::Bold
-                    | Atom::Italic
-                    | Atom::Underline
-                    | Atom::Strike
-                    | Atom::Href
-            ) {
+            if atom.is_rich_only() {
                 return unknown_prop(env, None, atom.as_str());
             }
             return Ok(());

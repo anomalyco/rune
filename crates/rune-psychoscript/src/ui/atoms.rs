@@ -51,6 +51,15 @@ impl Atom {
     pub(crate) const fn as_str(self) -> &'static str {
         NAMES[self as usize].0
     }
+
+    /// Whether this [`Atom`] is valid only on `ui.rich` segment objects.
+    #[inline]
+    pub(crate) const fn is_rich_only(self) -> bool {
+        matches!(
+            self,
+            Self::Text | Self::Bold | Self::Italic | Self::Underline | Self::Strike | Self::Href
+        )
+    }
 }
 
 /// Compact prop key for custom `HostNode` entries: zero heap allocation for standard [`Atom`]
