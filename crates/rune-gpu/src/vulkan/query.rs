@@ -23,7 +23,7 @@ use super::command::{VulkanCommandEncoder, VulkanComputePass, VulkanRenderPass};
 use super::descriptors::VulkanTextureView;
 use super::device::{TextureMemoryKind, VulkanDeviceShared, VulkanTexture};
 use super::readback::VulkanBuffer;
-use super::copy_check::CopyTextureMeta;
+use super::copy_check::{BufferSpan, CopyTextureMeta};
 use super::sync::RetainedObject;
 use super::sync::pending_init::{is_full_texture_clear_range, is_full_texture_copy_overwrite};
 use super::{VulkanError, check_same_device, state_for_layout, validate_buffer_span};
@@ -401,16 +401,17 @@ impl VulkanCommandEncoder {
         if len == 0 {
             return Ok(());
         }
-        self.flush_pending_transfer_barrier();
+        let dst_span = BufferSpan::new(buffer.raw(), offset, offset + len);
+        if self.pending_transfer.needs_flush_before_write(dst_span) {
+            self.flush_pending_transfer_barrier();
+        }
         // SAFETY: `buffer` is bounds-checked, 4-byte aligned, and retained.
         unsafe {
-            self.shared
-                .raw
-                .cmd_fill_buffer(self.active, buffer.raw(), offset, len, 0);
+            self.shared.raw.cmd_fill_buffer(self.active, buffer.raw(), offset, len, 0);
         }
-        self.emit_transfer_write_barrier();
         self.uses.buffers.push(buffer.clone());
-        self.record_cmd(2);
+        self.record_cmd(1);
+        self.end_buffer_copy(BufferSpan::empty(), dst_span, buffer.usage());
         Ok(())
     }
 

@@ -19,6 +19,9 @@ use super::swapchain::VulkanSurfaceTexture;
 use super::sync::pending_init::{depth_stencil_clears_all_aspects, discard_transition_src_stage, is_full_texture_overwrite};
 use crate::types::{BufferUsages, Color, Extent3d, LoadOp, Operations, Origin3d, TextureAspect, TextureUsages};
 
+#[path = "barrier_batch.rs"]
+mod barrier_batch;
+use self::barrier_batch::ImageBarrierBatch;
 #[path = "pass.rs"]
 mod pass;
 pub use self::pass::{VulkanComputePass, VulkanRenderPass};
@@ -206,7 +209,7 @@ pub struct VulkanCommandEncoder {
     pub(crate) pass_binds: super::pass_state::VkPassBindState,
     /// Active render pass attachment extent `(width, height)` (cleared on pass end / `finish()`).
     pub(crate) active_render_extent: Option<(u32, u32)>,
-    /// Deferred barrier tracker for consecutive independent buffer-to-buffer copies.
+    /// Deferred barrier tracker for consecutive independent buffer copies and clears.
     pub(crate) pending_transfer: PendingTransferBatch,
     #[cfg(test)]
     pub(crate) transfer_write_barriers: u32,
@@ -257,11 +260,14 @@ impl VulkanCommandEncoder {
         if self.pending_post_pass_transitions.is_empty() { return; }
         let mut pending = self.scratch.as_mut().map_or_else(Vec::new, |s| core::mem::take(&mut s.flush_scratch));
         core::mem::swap(&mut self.pending_post_pass_transitions, &mut pending);
+        self.flush_pending_transfer_barrier();
+        let mut batch = ImageBarrierBatch::new();
         for (tex, bm, mc, bl, lc) in pending.drain(..) {
             if let Some(layout) = tex.post_write_shader_layout() {
-                self.transition_subresources(&tex, bm, mc, bl, lc, state_for_layout(layout));
+                self.collect_subresource_transitions(&tex, bm, mc, bl, lc, state_for_layout(layout), false, false, &mut batch);
             }
         }
+        batch.flush(|s, d, f, bs| self.emit_image_barriers(s, d, f, bs));
         scratch::clear_and_cap_vec(&mut pending);
         if let Some(s) = self.scratch.as_mut() {
             s.flush_scratch = pending;
@@ -303,7 +309,7 @@ impl VulkanCommandEncoder {
         if self.pending_transfer.clear() { self.emit_transfer_write_barrier(); self.record_cmd(1); }
     }
 
-    fn end_buffer_copy(&mut self, src: BufferSpan, dst: BufferSpan, dst_usage: BufferUsages) {
+    pub(crate) fn end_buffer_copy(&mut self, src: BufferSpan, dst: BufferSpan, dst_usage: BufferUsages) {
         if dst_usage.contains(BufferUsages::MAP_READ) { self.emit_transfer_write_barrier(); self.record_cmd(1); }
         else { self.pending_transfer.record(src, dst); }
     }
@@ -443,22 +449,26 @@ impl VulkanCommandEncoder {
         Ok(())
     }
 
-    pub(crate) fn transition_subresources(
-        &mut self, tex: &VulkanTexture, base_mip: u32, mip_count: u32, base_layer: u32, layer_count: u32, target: ImageAccessState,
-    ) {
-        self.transition_subresources_mode(tex, base_mip, mip_count, base_layer, layer_count, target, false, false);
+    pub(crate) fn transition_subresources(&mut self, tex: &VulkanTexture, base_mip: u32, mip_count: u32, base_layer: u32, layer_count: u32, target: ImageAccessState) {
+        self.transition_subresources_overwrite(tex, base_mip, mip_count, base_layer, layer_count, target, false);
     }
 
-    pub(crate) fn transition_subresources_overwrite(
-        &mut self, tex: &VulkanTexture, base_mip: u32, mip_count: u32, base_layer: u32, layer_count: u32, target: ImageAccessState, full_overwrite: bool,
-    ) {
-        self.transition_subresources_mode(tex, base_mip, mip_count, base_layer, layer_count, target, false, full_overwrite);
-    }
-
-    fn transition_subresources_mode(
-        &mut self, tex: &VulkanTexture, base_mip: u32, mip_count: u32, base_layer: u32, layer_count: u32, target: ImageAccessState, preserve_contents: bool, full_overwrite: bool,
-    ) {
+    pub(crate) fn transition_subresources_overwrite(&mut self, tex: &VulkanTexture, base_mip: u32, mip_count: u32, base_layer: u32, layer_count: u32, target: ImageAccessState, full_overwrite: bool) {
         self.flush_pending_transfer_barrier();
+        let mut batch = ImageBarrierBatch::new();
+        self.collect_subresource_transitions(tex, base_mip, mip_count, base_layer, layer_count, target, false, full_overwrite, &mut batch);
+        batch.flush(|s, d, f, bs| self.emit_image_barriers(s, d, f, bs));
+    }
+
+    fn emit_image_barriers(&mut self, src: vk::PipelineStageFlags, dst: vk::PipelineStageFlags, dep: vk::DependencyFlags, bs: &[vk::ImageMemoryBarrier]) {
+        // SAFETY: `self.active` is recording and every referenced texture is retained in `self.uses`.
+        unsafe { self.shared.raw.cmd_pipeline_barrier(self.active, src, dst, dep, &[], &[], bs) };
+        self.record_cmd(1);
+    }
+
+    fn collect_subresource_transitions(
+        &mut self, tex: &VulkanTexture, base_mip: u32, mip_count: u32, base_layer: u32, layer_count: u32, target: ImageAccessState, preserve_contents: bool, full_overwrite: bool, batch: &mut ImageBarrierBatch,
+    ) {
         let tex_key = Arc::as_ptr(&tex.inner).addr();
         let aspect = super::texture_aspect_flags(tex.format(), TextureAspect::All);
         for mip in base_mip..base_mip.saturating_add(mip_count) {
@@ -487,13 +497,11 @@ impl VulkanCommandEncoder {
                     entry.2 = target;
                     continue;
                 }
-                let barrier = vk::ImageMemoryBarrier { src_access_mask: prev.access, dst_access_mask: target.access, old_layout: prev.layout, new_layout: target.layout, src_queue_family_index: vk::QUEUE_FAMILY_IGNORED, dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED, image: tex.raw(), subresource_range: vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: mip, level_count: 1, base_array_layer: layer, layer_count: 1 }, ..Default::default() };
-                let src_stage = discard_transition_src_stage(is_first, prev);
-                // SAFETY: `self.active` is recording and `tex` is retained in `self.uses`.
-                unsafe { self.shared.raw.cmd_pipeline_barrier(self.active, src_stage, target.stage, vk::DependencyFlags::empty(), &[], &[], &[barrier]) };
                 if is_first { entry.3 = true; }
                 entry.2 = target;
-                self.record_cmd(1);
+                let barrier = barrier_batch::image_barrier(tex.raw(), aspect, mip, layer, prev, target);
+                let src_stage = discard_transition_src_stage(is_first, prev);
+                batch.push(src_stage, target.stage, vk::DependencyFlags::empty(), barrier, |s, d, f, bs| self.emit_image_barriers(s, d, f, bs));
             }
         }
         self.uses.touched_images.push(tex.raw());
@@ -671,10 +679,13 @@ impl VulkanCommandEncoder {
 
         self.flush_pending_transfer_barrier();
         before_begin(self)?;
+        self.flush_pending_transfer_barrier();
+        let mut batch = ImageBarrierBatch::new();
         for (tex, bm, mc, bl, lc, layout, preserve, full_overwrite) in staged_transitions {
-            self.transition_subresources_mode(&tex, bm, mc, bl, lc, state_for_layout(layout), preserve, full_overwrite);
+            self.collect_subresource_transitions(&tex, bm, mc, bl, lc, state_for_layout(layout), preserve, full_overwrite, &mut batch);
             if tex.post_write_shader_layout().is_some() { self.pending_post_pass_transitions.push((tex, bm, mc, bl, lc)); }
         }
+        batch.flush(|s, d, f, bs| self.emit_image_barriers(s, d, f, bs));
         for st in &staged_transient { self.record_transient_attachment(st); }
         self.uses.framebuffers.push(framebuffer);
         self.uses.views.extend(staged_views.into_iter().cloned());

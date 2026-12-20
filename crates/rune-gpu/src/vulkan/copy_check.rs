@@ -269,7 +269,7 @@ pub(crate) fn build_buf_img_copy_checked(
     }))
 }
 
-/// Maximum number of consecutive independent buffer copies tracked before flushing conservatively.
+/// Maximum number of consecutive independent buffer copies/clears tracked before flushing conservatively.
 pub(crate) const MAX_PENDING_SPANS: usize = 32;
 
 /// Half-open byte range `[start, end)` within a single `VkBuffer`.
@@ -288,17 +288,26 @@ impl BufferSpan {
         Self { buffer, start, end }
     }
 
+    /// Returns an empty `[0, 0)` sentinel span that never overlaps any buffer span.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn empty() -> Self {
+        Self::new(vk::Buffer::null(), 0, 0)
+    }
+
     /// Returns `true` when `self` and `other` share a buffer handle and have non-empty overlap.
     #[inline]
     #[must_use]
     pub(crate) const fn overlaps(self, other: Self) -> bool {
         self.buffer.as_raw() == other.buffer.as_raw()
+            && self.start < self.end
+            && other.start < other.end
             && self.start < other.end
             && other.start < self.end
     }
 }
 
-/// Bounded inline tracker for consecutive independent buffer-to-buffer copies whose trailing
+/// Bounded inline tracker for consecutive independent buffer copies and clears whose trailing
 /// global `TRANSFER -> ALL_COMMANDS | HOST` barrier has been deferred.
 ///
 /// # Non-aliasing invariant
@@ -324,11 +333,11 @@ impl PendingTransferBatch {
     #[inline]
     #[must_use]
     pub(crate) const fn new() -> Self {
-        const EMPTY: BufferSpan = BufferSpan::new(vk::Buffer::null(), 0, 0);
+        const EMPTY: BufferSpan = BufferSpan::empty();
         Self { reads: [EMPTY; MAX_PENDING_SPANS], writes: [EMPTY; MAX_PENDING_SPANS], len: 0 }
     }
 
-    /// Returns `true` when no copies await a deferred transfer-write barrier.
+    /// Returns `true` when no copies or clears await a deferred transfer-write barrier.
     #[inline]
     #[must_use]
     pub(crate) const fn is_empty(&self) -> bool {
@@ -355,7 +364,16 @@ impl PendingTransferBatch {
         false
     }
 
-    /// Records a non-conflicting copy after verifying [`Self::needs_flush_before`] returned `false`.
+    /// Returns `true` when recording a write-only transfer to `dst` (such as `vkCmdFillBuffer`)
+    /// requires flushing the deferred barrier first due to a WAW or WAR hazard against the
+    /// pending run, or because the inline span cap is full.
+    #[inline]
+    #[must_use]
+    pub(crate) fn needs_flush_before_write(&self, dst: BufferSpan) -> bool {
+        self.needs_flush_before(BufferSpan::empty(), dst)
+    }
+
+    /// Records a non-conflicting transfer after verifying `needs_flush_before*` returned `false`.
     pub(crate) fn record(&mut self, src: BufferSpan, dst: BufferSpan) {
         let idx = usize::from(self.len);
         debug_assert!(idx < MAX_PENDING_SPANS, "caller must flush before reaching MAX_PENDING_SPANS");
