@@ -1085,13 +1085,16 @@ def read_u32(buf: bytes, pos: int, end: int):
     return None, end
 
 
+VALID_EXPORT_KINDS = frozenset((0, 1, 2, 3, 4))
+
+
 def read_wasm_exports(path):
     if path is None or not path.is_file():
         return None
     data = path.read_bytes()
     if len(data) < 8 or data[:8] != b"\x00asm\x01\x00\x00\x00":
         return None
-    exports = set()
+    exports = None
     pos = 8
     n = len(data)
     while pos < n:
@@ -1104,6 +1107,9 @@ def read_wasm_exports(path):
         if sec_end > n:
             return None
         if sec_id == 7:
+            if exports is not None:
+                return None
+            exports = set()
             count, p = read_u32(data, pos, sec_end)
             if count is None:
                 return None
@@ -1111,14 +1117,22 @@ def read_wasm_exports(path):
                 name_len, p = read_u32(data, p, sec_end)
                 if name_len is None or p + name_len >= sec_end:
                     return None
-                exports.add(data[p : p + name_len].decode("utf-8", errors="replace"))
-                p += name_len + 1
+                try:
+                    name = data[p : p + name_len].decode("utf-8", errors="strict")
+                except UnicodeDecodeError:
+                    return None
+                p += name_len
+                if data[p] not in VALID_EXPORT_KINDS:
+                    return None
+                p += 1
                 idx, p = read_u32(data, p, sec_end)
                 if idx is None:
                     return None
-            return exports
+                exports.add(name)
+            if p != sec_end:
+                return None
         pos = sec_end
-    return exports
+    return exports if exports is not None else set()
 
 
 def is_internal_split_name(name: str, bridge_names: set) -> bool:
@@ -1131,23 +1145,64 @@ def is_internal_split_name(name: str, bridge_names: set) -> bool:
     )
 
 
+def scan_dts_braces(line: str, in_block_comment: bool):
+    delta = 0
+    quote = None
+    escaped = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_block_comment:
+            if ch == "*" and i + 1 < n and line[i + 1] == "/":
+                in_block_comment = False
+                i += 2
+                continue
+        elif quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+        else:
+            if ch == "/" and i + 1 < n and line[i + 1] == "/":
+                break
+            if ch == "/" and i + 1 < n and line[i + 1] == "*":
+                in_block_comment = True
+                i += 2
+                continue
+            if ch in ("'", '"', "`"):
+                quote = ch
+            elif ch == "{":
+                delta += 1
+            elif ch == "}":
+                delta -= 1
+        i += 1
+    return delta, in_block_comment
+
+
 def strip_internal_split_dts(text: str, bridge_names: set) -> str:
     out = []
     init_depth = 0
+    in_block_comment = False
     for line in text.splitlines(keepends=True):
+        was_in_block = in_block_comment
+        delta, in_block_comment = scan_dts_braces(line, in_block_comment)
         if init_depth == 0:
-            if INIT_OUTPUT_START_RE.match(line):
-                init_depth = line.count("{") - line.count("}")
+            if not was_in_block and INIT_OUTPUT_START_RE.match(line):
+                init_depth = max(0, delta)
                 out.append(line)
                 continue
-            m = EXPORT_DECL_RE.match(line)
-            if m and is_internal_split_name(m.group(1), bridge_names):
-                continue
+            if not was_in_block:
+                m = EXPORT_DECL_RE.match(line)
+                if m and is_internal_split_name(m.group(1), bridge_names):
+                    continue
             out.append(line)
             continue
         prev_depth = init_depth
-        init_depth += line.count("{") - line.count("}")
-        if prev_depth == 1:
+        init_depth = max(0, init_depth + delta)
+        if not was_in_block and prev_depth == 1:
             m = READONLY_DECL_RE.match(line)
             if m:
                 name = next(g for g in m.groups() if g is not None)

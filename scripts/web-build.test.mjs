@@ -4674,6 +4674,7 @@ test('--split strips internal split-bridge declarations using exact generated na
         const publicExports = [
             ['memory', 2, 0],
             ['start', 0, 0],
+            ['a}b', 0, 0],
             ['_mHsiBWzYr', 0, 0],
             ['_myHandler', 0, 0],
             ['_getStatus', 0, 0],
@@ -4766,6 +4767,11 @@ export interface InitOutput {
   readonly _myHandler: () => void;
   readonly _getStatus: () => void;
   readonly _s9Z8y7X6w: () => void;
+  readonly "a}b": number;
+  // } decoy line-comment brace
+  /*
+  } decoy block-comment brace
+  */
   readonly _m0A1b2C3d: (a: number) => number;
   readonly _g1a2B3c4D: WebAssembly.Global;
   readonly __rune_main_legacy: () => void;
@@ -4816,6 +4822,7 @@ BGDTS
             assert.ok(!bgDts.includes(forbidden), `app_bg.wasm.d.ts must strip ${forbidden}:\n${bgDts}`);
         }
         assert.ok(dts.includes('readonly __stack_pointer: number;'), 'class fields outside InitOutput must stay untouched');
+        assert.ok(initOutput.includes('readonly "a}b": number;'), 'quoted brace export inside InitOutput must be preserved');
         for (const kept of ['memory', 'start', '_mHsiBWzYr', '_myHandler', '_getStatus', '_s9Z8y7X6w', '_myHelper']) {
             const re = new RegExp(`\\b${kept}\\b`);
             assert.match(initOutput, re, `InitOutput must keep ${kept}:\n${dts}`);
@@ -4823,6 +4830,30 @@ BGDTS
         }
         assert.ok(dts.includes('export function releaseInstance(): void;'));
         assert.ok(!bgDts.includes('releaseInstance'));
+
+        // Malformed pre-split Wasm (truncated trailing section or invalid UTF-8 export name) falls
+        // back to an empty diff set so public exports like `_myHandler` are never stripped.
+        const validPre = readFileSync(preWasm);
+        const badUtf8Pre = Buffer.concat([
+            Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]),
+            Buffer.from(encodeSec(7, [0x01, 0x02, 0xff, 0xfe, 0x00, 0x00])),
+        ]);
+        for (const [label, badBytes] of [
+            ['truncated', Buffer.concat([validPre, Buffer.from([0x00, 0x05, 0x01])])],
+            ['bad-utf8', badUtf8Pre],
+        ]) {
+            writeFileSync(preWasm, badBytes);
+            const badOut = join(ws.dir, `bad-${label}`);
+            execFileSync('bash', [SCRIPT, 'demo', '--split', '--opt-level', 'none', '--no-html', '--out', badOut], {
+                cwd: ws.dir,
+                env: ws.env,
+            });
+            const badDts = readFileSync(join(badOut, 'app.d.ts'), 'utf8');
+            const badBgDts = readFileSync(join(badOut, 'app_bg.wasm.d.ts'), 'utf8');
+            assert.match(badDts, /\b_myHandler\b/, `${label}: app.d.ts must keep _myHandler`);
+            assert.match(badBgDts, /\b_myHandler\b/, `${label}: app_bg.wasm.d.ts must keep _myHandler`);
+        }
+        writeFileSync(preWasm, validPre);
 
         // Non-split builds leave `.d.ts` declarations untouched aside from appending releaseInstance().
         const singleOut = join(ws.dir, 'single-out');
