@@ -115,41 +115,43 @@ pub(super) fn skips_non_marks(flag: LookupFlag) -> bool {
 
 
 
-fn collect_masks<const N: usize>(
-    iter: impl Iterator<Item = Result<u128, FontError>>,
-) -> Option<Option<([u128; N], usize, u128)>> {
-    let (mut arr, mut len, mut union) = ([0_u128; N], 0_usize, 0_u128);
+fn collect_masks(
+    iter: &mut dyn Iterator<Item = Result<u128, FontError>>,
+    dst: &mut [u128],
+) -> Option<Option<(usize, u128)>> {
+    let (mut len, mut union) = (0_usize, 0_u128);
     for m in iter {
         let m = m.ok()?;
         if m == 0 {
             return Some(None);
         }
         union |= m;
-        if len < N {
-            arr[len] = m;
+        if len < dst.len() {
+            dst[len] = m;
         }
         len += 1;
     }
-    Some(Some((arr, len, union)))
+    Some(Some((len, union)))
 }
 
-fn visit_covered<S: AsRef<[GlyphId]>>(
-    sets: &[S],
+fn visit_covered<'a>(
+    sets_len: usize,
+    set_at: &dyn Fn(usize) -> &'a [GlyphId],
     idx: &GlyphIndex,
     cov: &Coverage<'_>,
     st: &mut PunctAudit,
-    mut f: impl FnMut(usize, u8, GlyphId, u16, &mut PunctAudit) -> Option<()>,
+    f: &mut dyn FnMut(usize, u8, GlyphId, u16, &mut PunctAudit) -> Option<()>,
 ) -> Option<()> {
     let cov_m = idx.covered_mask(cov, st.eligible_ap());
     if cov_m == 0 {
         return Some(());
     }
-    for (slot, gids) in sets.iter().enumerate() {
+    for slot in 0..sets_len {
         let tok = all_slot_tok(slot);
         if !has_byte(cov_m, tok) {
             continue;
         }
-        for &g in gids.as_ref() {
+        for &g in set_at(slot) {
             if !has_byte(st.eligible_ap(), tok) {
                 break;
             }
@@ -161,11 +163,12 @@ fn visit_covered<S: AsRef<[GlyphId]>>(
     Some(())
 }
 
+#[inline(never)]
 fn audit_punct_rule(
     in0: u128,
-    backtrack: impl Iterator<Item = Result<u128, FontError>>,
-    rest_inputs: impl Iterator<Item = Result<u128, FontError>>,
-    lookahead: impl Iterator<Item = Result<u128, FontError>>,
+    backtrack: &mut dyn Iterator<Item = Result<u128, FontError>>,
+    rest_inputs: &mut dyn Iterator<Item = Result<u128, FontError>>,
+    lookahead: &mut dyn Iterator<Item = Result<u128, FontError>>,
     skips: bool,
     st: &mut PunctAudit,
 ) -> Option<()> {
@@ -173,15 +176,20 @@ fn audit_punct_rule(
     if hits == 0 {
         return Some(());
     }
-    let Some((rest, rest_len, rest_union)) = collect_masks::<MAX_CTX_REST>(rest_inputs)? else {
+    let (mut rest, mut back, mut look) = (
+        [0_u128; MAX_CTX_REST],
+        [0_u128; MAX_CTX_BACK],
+        [0_u128; MAX_CTX_LOOK],
+    );
+    let Some((rest_len, rest_union)) = collect_masks(rest_inputs, &mut rest)? else {
         return Some(());
     };
-    let Some((back, back_len, back_union)) = collect_masks::<MAX_CTX_BACK>(backtrack)? else {
+    let Some((back_len, back_union)) = collect_masks(backtrack, &mut back)? else {
         st.ctx_unsafe |= hits;
         st.edge_unsafe |= hits;
         return Some(());
     };
-    let Some((look, look_len, look_union)) = collect_masks::<MAX_CTX_LOOK>(lookahead)? else {
+    let Some((look_len, look_union)) = collect_masks(lookahead, &mut look)? else {
         st.ctx_unsafe |= hits;
         st.edge_unsafe |= hits;
         return Some(());
@@ -275,6 +283,7 @@ fn audit_punct_rule(
     Some(())
 }
 
+#[inline]
 pub(super) fn audit_punct_seq<S: AsRef<[GlyphId]>>(
     ctx: &SequenceContext<'_>,
     sets: &[S],
@@ -282,10 +291,22 @@ pub(super) fn audit_punct_seq<S: AsRef<[GlyphId]>>(
     skips: bool,
     st: &mut PunctAudit,
 ) -> Option<()> {
+    audit_punct_seq_inner(ctx, sets.len(), &|slot| sets[slot].as_ref(), idx, skips, st)
+}
+
+#[inline(never)]
+fn audit_punct_seq_inner<'a>(
+    ctx: &SequenceContext<'_>,
+    sets_len: usize,
+    set_at: &dyn Fn(usize) -> &'a [GlyphId],
+    idx: &GlyphIndex,
+    skips: bool,
+    st: &mut PunctAudit,
+) -> Option<()> {
     match ctx {
         SequenceContext::Format1(f1) => {
             let rsets = f1.seq_rule_sets();
-            visit_covered(sets, idx, &f1.coverage(), st, |_, tok, _, ci, st| {
+            visit_covered(sets_len, set_at, idx, &f1.coverage(), st, &mut |_, tok, _, ci, st: &mut PunctAudit| {
                 let Some(rs) = rsets.get(usize::from(ci)).ok()? else {
                     return Some(());
                 };
@@ -297,11 +318,12 @@ pub(super) fn audit_punct_seq<S: AsRef<[GlyphId]>>(
                     let elig = st.eligible_ap();
                     audit_punct_rule(
                         1_u128 << tok,
-                        empty(),
-                        rule.input_sequence()
+                        &mut empty(),
+                        &mut rule
+                            .input_sequence()
                             .iter()
                             .map(|gid| Ok(idx.glyph_mask(gid, elig))),
-                        empty(),
+                        &mut empty(),
                         skips,
                         st,
                     )?;
@@ -317,12 +339,12 @@ pub(super) fn audit_punct_seq<S: AsRef<[GlyphId]>>(
             }
             let (cd, rsets) = (f2.class_def(), f2.class_seq_rule_sets());
             let cm = ClassMasks::build(idx, &cd, st.eligible_ap());
-            for (slot, gids) in sets.iter().enumerate() {
+            for slot in 0..sets_len {
                 let tok = all_slot_tok(slot);
                 if !has_byte(cov_m, tok) {
                     continue;
                 }
-                let slice = gids.as_ref();
+                let slice = set_at(slot);
                 for &g in slice {
                     if !has_byte(st.eligible_ap(), tok) {
                         break;
@@ -341,9 +363,9 @@ pub(super) fn audit_punct_seq<S: AsRef<[GlyphId]>>(
                         let elig = st.eligible_ap();
                         audit_punct_rule(
                             1_u128 << tok,
-                            empty(),
-                            rule.input_sequence().iter().map(|c| Ok(cm.mask(c, elig))),
-                            empty(),
+                            &mut empty(),
+                            &mut rule.input_sequence().iter().map(|c| Ok(cm.mask(c, elig))),
+                            &mut empty(),
                             skips,
                             st,
                         )?;
@@ -364,9 +386,9 @@ pub(super) fn audit_punct_seq<S: AsRef<[GlyphId]>>(
             let elig = st.eligible_ap();
             audit_punct_rule(
                 in0,
-                empty(),
-                it.map(|c| c.map(|cov| idx.covered_mask(&cov, elig))),
-                empty(),
+                &mut empty(),
+                &mut it.map(|c| c.map(|cov| idx.covered_mask(&cov, elig))),
+                &mut empty(),
                 skips,
                 st,
             )
@@ -374,6 +396,7 @@ pub(super) fn audit_punct_seq<S: AsRef<[GlyphId]>>(
     }
 }
 
+#[inline]
 pub(super) fn audit_punct_chained<S: AsRef<[GlyphId]>>(
     ctx: &ChainedSequenceContext<'_>,
     sets: &[S],
@@ -381,10 +404,22 @@ pub(super) fn audit_punct_chained<S: AsRef<[GlyphId]>>(
     skips: bool,
     st: &mut PunctAudit,
 ) -> Option<()> {
+    audit_punct_chained_inner(ctx, sets.len(), &|slot| sets[slot].as_ref(), idx, skips, st)
+}
+
+#[inline(never)]
+fn audit_punct_chained_inner<'a>(
+    ctx: &ChainedSequenceContext<'_>,
+    sets_len: usize,
+    set_at: &dyn Fn(usize) -> &'a [GlyphId],
+    idx: &GlyphIndex,
+    skips: bool,
+    st: &mut PunctAudit,
+) -> Option<()> {
     match ctx {
         ChainedSequenceContext::Format1(f1) => {
             let rsets = f1.chained_seq_rule_sets();
-            visit_covered(sets, idx, &f1.coverage(), st, |_, tok, _, ci, st| {
+            visit_covered(sets_len, set_at, idx, &f1.coverage(), st, &mut |_, tok, _, ci, st: &mut PunctAudit| {
                 let Some(rs) = rsets.get(usize::from(ci)).ok()? else {
                     return Some(());
                 };
@@ -396,13 +431,16 @@ pub(super) fn audit_punct_chained<S: AsRef<[GlyphId]>>(
                     let elig = st.eligible_ap();
                     audit_punct_rule(
                         1_u128 << tok,
-                        rule.backtrack_sequence()
+                        &mut rule
+                            .backtrack_sequence()
                             .iter()
                             .map(|gid| Ok(idx.glyph_mask(gid, ALL_AUDITED_AND_PUNCT_MASK))),
-                        rule.input_sequence()
+                        &mut rule
+                            .input_sequence()
                             .iter()
                             .map(|gid| Ok(idx.glyph_mask(gid, elig))),
-                        rule.lookahead_sequence()
+                        &mut rule
+                            .lookahead_sequence()
                             .iter()
                             .map(|gid| Ok(idx.glyph_mask(gid, ALL_AUDITED_AND_PUNCT_MASK))),
                         skips,
@@ -427,12 +465,12 @@ pub(super) fn audit_punct_chained<S: AsRef<[GlyphId]>>(
             let bcm = ClassMasks::build(idx, &bcd, ALL_AUDITED_AND_PUNCT_MASK);
             let icm = ClassMasks::build(idx, &icd, st.eligible_ap());
             let lcm = ClassMasks::build(idx, &lcd, ALL_AUDITED_AND_PUNCT_MASK);
-            for (slot, gids) in sets.iter().enumerate() {
+            for slot in 0..sets_len {
                 let tok = all_slot_tok(slot);
                 if !has_byte(cov_m, tok) {
                     continue;
                 }
-                let slice = gids.as_ref();
+                let slice = set_at(slot);
                 for &g in slice {
                     if !has_byte(st.eligible_ap(), tok) {
                         break;
@@ -451,9 +489,9 @@ pub(super) fn audit_punct_chained<S: AsRef<[GlyphId]>>(
                         let elig = st.eligible_ap();
                         audit_punct_rule(
                             1_u128 << tok,
-                            rule.backtrack_sequence().iter().map(|c| Ok(bcm.mask(c, ALL_AUDITED_AND_PUNCT_MASK))),
-                            rule.input_sequence().iter().map(|c| Ok(icm.mask(c, elig))),
-                            rule.lookahead_sequence().iter().map(|c| Ok(lcm.mask(c, ALL_AUDITED_AND_PUNCT_MASK))),
+                            &mut rule.backtrack_sequence().iter().map(|c| Ok(bcm.mask(c, ALL_AUDITED_AND_PUNCT_MASK))),
+                            &mut rule.input_sequence().iter().map(|c| Ok(icm.mask(c, elig))),
+                            &mut rule.lookahead_sequence().iter().map(|c| Ok(lcm.mask(c, ALL_AUDITED_AND_PUNCT_MASK))),
                             skips,
                             st,
                         )?;
@@ -474,11 +512,13 @@ pub(super) fn audit_punct_chained<S: AsRef<[GlyphId]>>(
             let elig = st.eligible_ap();
             audit_punct_rule(
                 in0,
-                f3.backtrack_coverages()
+                &mut f3
+                    .backtrack_coverages()
                     .iter()
                     .map(|c| c.map(|cov| idx.covered_mask(&cov, ALL_AUDITED_AND_PUNCT_MASK))),
-                it.map(|c| c.map(|cov| idx.covered_mask(&cov, elig))),
-                f3.lookahead_coverages()
+                &mut it.map(|c| c.map(|cov| idx.covered_mask(&cov, elig))),
+                &mut f3
+                    .lookahead_coverages()
                     .iter()
                     .map(|c| c.map(|cov| idx.covered_mask(&cov, ALL_AUDITED_AND_PUNCT_MASK))),
                 skips,
@@ -488,10 +528,22 @@ pub(super) fn audit_punct_chained<S: AsRef<[GlyphId]>>(
     }
 }
 
+#[inline]
 pub(super) fn audit_gsub_punct(
     gsub: &Gsub<'_>,
     active: &[u16],
     is_mark: &impl Fn(GlyphId) -> bool,
+    reach: &mut [Vec<GlyphId>],
+    st: &mut PunctAudit,
+) -> Option<()> {
+    audit_gsub_punct_inner(gsub, active, is_mark, reach, st)
+}
+
+#[inline(never)]
+fn audit_gsub_punct_inner(
+    gsub: &Gsub<'_>,
+    active: &[u16],
+    is_mark: &dyn Fn(GlyphId) -> bool,
     reach: &mut [Vec<GlyphId>],
     st: &mut PunctAudit,
 ) -> Option<()> {
@@ -551,7 +603,7 @@ pub(super) fn audit_gsub_punct(
                         continue;
                     }
                     let sets: &[Vec<GlyphId>] = reach;
-                    visit_covered(sets, &gidx, &cov, st, |s1, tok1, _, ci, st| {
+                    visit_covered(sets.len(), &|s| sets[s].as_slice(), &gidx, &cov, st, &mut |s1, tok1, _, ci, st: &mut PunctAudit| {
                         for lig in lsets.get(usize::from(ci)).ok()?.ligatures().iter() {
                             if !has_byte(st.eligible_ap(), tok1) {
                                 break;
@@ -567,9 +619,9 @@ pub(super) fn audit_gsub_punct(
                             let elig = st.eligible_ap();
                             audit_punct_rule(
                                 1_u128 << tok1,
-                                empty(),
-                                components.iter().map(|gid| Ok(gidx.glyph_mask(gid, elig))),
-                                empty(),
+                                &mut empty(),
+                                &mut components.iter().map(|gid| Ok(gidx.glyph_mask(gid, elig))),
+                                &mut empty(),
                                 false,
                                 st,
                             )?;
@@ -595,11 +647,11 @@ pub(super) fn audit_gsub_punct(
                     if in0 != 0 {
                         audit_punct_rule(
                             in0,
-                            sub.backtrack_coverages().iter().map(|c| {
+                            &mut sub.backtrack_coverages().iter().map(|c| {
                                 c.map(|cov| gidx.covered_mask(&cov, ALL_AUDITED_AND_PUNCT_MASK))
                             }),
-                            empty(),
-                            sub.lookahead_coverages().iter().map(|c| {
+                            &mut empty(),
+                            &mut sub.lookahead_coverages().iter().map(|c| {
                                 c.map(|cov| gidx.covered_mask(&cov, ALL_AUDITED_AND_PUNCT_MASK))
                             }),
                             skips,
