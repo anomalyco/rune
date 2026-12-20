@@ -755,6 +755,17 @@ fn label_in_name_mismatch_skips_values_and_checks_word_containment() {
                     .size(160.0, 32.0)
                     .child(text("Bridge")),
             )
+            // `labelled_by` compares visible text ("Project"), not the target's `.label()` override.
+            .child(el().key("override-lbl").label("Workspace").child(text("Project")))
+            .child(
+                row().key("combo-override-lbl")
+                    .role("combobox")
+                    .label("Workspace")
+                    .labelled_by("override-lbl")
+                    .focusable(true)
+                    .size(160.0, 32.0)
+                    .child(text("Bridge")),
+            )
     }
 
     let mut rt = Runtime::new((), view, (400.0, 640.0), Env::new(true, 2.0));
@@ -767,6 +778,7 @@ fn label_in_name_mismatch_skips_values_and_checks_word_containment() {
         "missing-word",
         "dup-word",
         "combo-bad-lbl",
+        "combo-override-lbl",
     ];
     assert_eq!(issues.len(), expected.len(), "got: {issues:#?}");
     for k in expected {
@@ -882,6 +894,21 @@ fn small_target_expands_for_textbox_wrapper_and_hit_box_only() {
                         ),
                 ),
             )
+            // 22x26 spinbutton inside 120x20 a11y_hit_box must not combine axes into 120x26.
+            .child(
+                row().role("group")
+                    .size(120.0, 20.0)
+                    .center_y()
+                    .a11y_hit_box()
+                    .child(
+                        row().key("seg-tall-in-short")
+                            .role("spinbutton")
+                            .label("Day")
+                            .focusable(true)
+                            .size(22.0, 26.0)
+                            .child(text("20")),
+                    ),
+            )
             // 16x16 standalone button inside 400x400 col is not expanded.
             .child(
                 col().size(400.0, 400.0).child(
@@ -894,10 +921,17 @@ fn small_target_expands_for_textbox_wrapper_and_hit_box_only() {
             )
     }
 
-    let mut rt = Runtime::new(State::default(), view, (420.0, 680.0), Env::new(true, 2.0));
+    let mut rt = Runtime::new(State::default(), view, (420.0, 720.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let issues = rt.a11y_audit();
-    let expected = ["ti-short", "ti-clear", "seg-picker", "seg-short", "standalone-tiny"];
+    let expected = [
+        "ti-short",
+        "ti-clear",
+        "seg-picker",
+        "seg-short",
+        "seg-tall-in-short",
+        "standalone-tiny",
+    ];
     assert_eq!(issues.len(), expected.len(), "got: {issues:#?}");
     for k in expected {
         assert!(

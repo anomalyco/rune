@@ -7,7 +7,7 @@ use crate::runtime::semantic::SemanticView;
 use crate::runtime::{HashMap, HashSet};
 
 use super::dump::{computed_name, visible_descendant_text};
-use super::node::{in_tree_visible, role as node_role, words as node_words};
+use super::node::{in_tree_visible, role as node_role};
 use super::roles;
 use super::text;
 use super::tree::{
@@ -400,22 +400,22 @@ impl AuditCx<'_> {
     }
 
     fn labelled_by_visible_text(&self, i: usize) -> Option<String> {
-        let target_key = self.view.node(i)
+        let raw = self.view.node(i)
             .a11y
             .more
             .as_deref()
-            .and_then(|m| m.labelled_by.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        let j = self.relations.keyed(self.view, i, target_key)?;
+            .and_then(|m| m.labelled_by.as_deref())?;
+        if raw.trim().is_empty() {
+            return None;
+        }
+        let j = self.relations.keyed(self.view, i, raw)?;
         if !in_tree_visible(self.view, j)
             || self.view.node_is_secure(j)
             || (self.modal_active && !self.view.modal_member(j))
         {
             return None;
         }
-        let text = node_words(self.view, j);
-        (!text.trim().is_empty()).then_some(text)
+        visible_runtime_text(self.view, j)
     }
 
     fn check_duplicate_siblings(&mut self, container: &AkNode, in_composite: bool, ancestor_secure: bool) {
@@ -603,13 +603,26 @@ fn subtract_alnum_words(counts: &mut HashMap<String, usize>, s: &str) {
 fn expand_hit_target_size(
     view: SemanticView<'_>,
     i: usize,
-    mut w: f32,
-    mut h: f32,
+    w: f32,
+    h: f32,
     modal_active: bool,
 ) -> (f32, f32) {
     let rn = view.node(i);
     let visible_anc = |anc: usize| {
         in_tree_visible(view, anc) && (!modal_active || view.modal_member(anc))
+    };
+    let (mut best_w, mut best_h) = (w, h);
+    let mut consider = |r: [f32; 4]| {
+        let (aw, ah) = (r[2], r[3]);
+        if !aw.is_finite() || !ah.is_finite() || aw <= 0.0 || ah <= 0.0 {
+            return;
+        }
+        let best_min = best_w.min(best_h);
+        let cand_min = aw.min(ah);
+        if cand_min > best_min || (cand_min == best_min && aw * ah > best_w * best_h) {
+            best_w = aw;
+            best_h = ah;
+        }
     };
     // Both `AkNode::bounds()` and `SemanticView::drawn_get` (`[x, y, w, h]`) are in logical points.
     if rn.input.is_some() {
@@ -619,8 +632,7 @@ fn expand_hit_target_size(
                 && view.textbox_input(anc) == Some(i)
                 && let Some(r) = view.drawn_get(anc)
             {
-                w = w.max(r[2]);
-                h = h.max(r[3]);
+                consider(r);
             }
             p = view.node(anc).parent();
         }
@@ -631,15 +643,14 @@ fn expand_hit_target_size(
         while let Some(anc) = p {
             if view.node(anc).a11y.is_hit_box() && visible_anc(anc) {
                 if let Some(r) = view.drawn_get(anc) {
-                    w = w.max(r[2]);
-                    h = h.max(r[3]);
+                    consider(r);
                 }
                 break;
             }
             p = view.node(anc).parent();
         }
     }
-    (w, h)
+    (best_w, best_h)
 }
 
 fn is_value_bearing_role(role: Role) -> bool {
