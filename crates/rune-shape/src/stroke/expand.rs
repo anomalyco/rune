@@ -157,19 +157,20 @@ pub(super) fn expand_stroke_into_impl(
                     }
                     all_direct = false;
                     any_planar = true;
-                    let mut raw = Vec::new();
+                    let raw = &mut scratch.ribbon.hybrid.raw;
+                    raw.clear();
                     for m_off in g_start as usize..(g_start + g_len) as usize {
                         let idx = scratch.dash.group_members[m_off];
                         let p = scratch.dash.pieces[idx];
                         let pts = &scratch.dash.pts[p.start as usize..(p.start + p.len) as usize];
-                        raw.extend(expand_piece_contours(
-                            pts, p.closed, p.dot_dir, hw, style.cap, style.join, miter_limit,
-                        ));
+                        expand_piece_contours(
+                            pts, p.closed, p.dot_dir, hw, style.cap, style.join, miter_limit, raw,
+                        );
                     }
                     if raw.is_empty() {
                         continue;
                     }
-                    if !triangulate_snapped_contours(&raw, anchor, out_verts, out_tris) {
+                    if !triangulate_snapped_contours(raw.as_slice(), anchor, out_verts, out_tris) {
                         return ExpandMode::Planar;
                     }
                 }
@@ -219,8 +220,10 @@ fn expand_single_piece_into(
         }
         DirectOutcome::Fallback => {}
     }
-    let raw = expand_piece_contours(pts, closed, dot_dir, hw, cap, join, miter_limit);
-    if !raw.is_empty() && !triangulate_snapped_contours(&raw, anchor, out_verts, out_tris) {
+    let raw = &mut ribbon.hybrid.raw;
+    raw.clear();
+    expand_piece_contours(pts, closed, dot_dir, hw, cap, join, miter_limit, raw);
+    if !raw.is_empty() && !triangulate_snapped_contours(raw.as_slice(), anchor, out_verts, out_tris) {
         return None;
     }
     Some(ExpandMode::Planar)

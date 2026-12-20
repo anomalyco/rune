@@ -8,6 +8,7 @@ use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook
 
 use crate::LineCap;
 
+use super::contours::ContourPool;
 use super::dash::DashScratch;
 use super::ribbon::{ACTIVE_TRIM_PTS, MAX_RETAINED_PTS, trim_vec};
 use super::{GEOM_EPS, LineJoin};
@@ -18,7 +19,7 @@ const ARC_TOLERANCE: f64 = 0.15;
 const MAX_CIRCLE_STEPS: usize = 64;
 const NO_EDGE: u32 = u32::MAX;
 
-/// Flat intrusive LIFO adjacency-list scratch for [`extract_snapped_boundary_loops`].
+/// Flat intrusive LIFO adjacency-list scratch for [`extract_snapped_boundary_loops_into`].
 ///
 /// Kept in a sibling TLS `RefCell` rather than inside `STROKE_SCRATCH` or `CONTOUR_SCRATCH` so
 /// callers holding either scratch mutably still hit the pool without fallback allocations.
@@ -162,30 +163,35 @@ fn try_push_miter(out: &mut Vec<[f64; 2]>, p: [f64; 2], n1: [f64; 2], n2: [f64; 
     }
 }
 
-/// Expands a zero-length subpath or zero-length dash dot according to `cap`.
-pub(super) fn expand_dot(center: [f64; 2], dir: [f64; 2], hw: f64, cap: LineCap) -> Vec<Vec<[f64; 2]>> {
+/// Appends the contour of a zero-length subpath or dash dot into `out` according to `cap`.
+pub(super) fn expand_dot_into(
+    center: [f64; 2],
+    dir: [f64; 2],
+    hw: f64,
+    cap: LineCap,
+    out: &mut ContourPool<[f64; 2]>,
+) {
     match cap {
-        LineCap::Butt => Vec::new(),
+        LineCap::Butt => {}
         LineCap::Square => {
             let len = dir[0].hypot(dir[1]);
             let d = if len > GEOM_EPS { [dir[0] / len, dir[1] / len] } else { [1.0, 0.0] };
             let n = [-d[1], d[0]];
-            vec![vec![
+            out.push_ring().extend_from_slice(&[
                 offset_pt(center, [-d[0] - n[0], -d[1] - n[1]], hw),
                 offset_pt(center, [d[0] - n[0], d[1] - n[1]], hw),
                 offset_pt(center, [d[0] + n[0], d[1] + n[1]], hw),
                 offset_pt(center, [-d[0] + n[0], -d[1] + n[1]], hw),
-            ]]
+            ]);
         }
         LineCap::Round => {
             let steps = arc_steps(hw, TAU).max(8);
-            let ring = (0..steps)
-                .map(|i| {
-                    let (s, c) = (TAU * (i as f64) / (steps as f64)).sin_cos();
-                    offset_pt(center, [c, s], hw)
-                })
-                .collect();
-            vec![ring]
+            let ring = out.push_ring();
+            ring.reserve(steps);
+            for i in 0..steps {
+                let (s, c) = (TAU * (i as f64) / (steps as f64)).sin_cos();
+                ring.push(offset_pt(center, [c, s], hw));
+            }
         }
     }
 }
@@ -355,15 +361,17 @@ fn is_collinear_forward_interior(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool 
     perp <= 1e-6
 }
 
-/// Traces closed oriented boundary loops from `tris`'s AA-flagged outer/hole edges using
-/// quantized world vertices recentered around `snap_anchor`.
-pub(super) fn extract_snapped_boundary_loops(
+/// Traces closed oriented boundary loops from `tris`'s AA-flagged outer/hole edges into `out`
+/// using quantized world vertices recentered around `snap_anchor`, reusing `out`'s inner buffers.
+pub(super) fn extract_snapped_boundary_loops_into(
     world_verts: &[[f32; 2]],
     tris: &[([usize; 3], u32)],
     snap_anchor: [f64; 2],
-) -> Vec<Vec<[f32; 2]>> {
+    out: &mut ContourPool<[f32; 2]>,
+) {
+    out.clear();
     if tris.is_empty() {
-        return Vec::new();
+        return;
     }
     with_joins_scratch(|scratch| {
         scratch.init(world_verts.len());
@@ -380,41 +388,51 @@ pub(super) fn extract_snapped_boundary_loops(
         }
         let edge_count = scratch.edges.len();
         if edge_count < 3 {
-            return Vec::new();
+            return;
         }
-        let mut loops = Vec::new();
+        let push_pt = |ring: &mut Vec<[f32; 2]>, idx: usize| {
+            let p = world_verts[idx];
+            let pt = [
+                (f64::from(p[0]) - snap_anchor[0]) as f32,
+                (f64::from(p[1]) - snap_anchor[1]) as f32,
+            ];
+            if pt[0].is_finite() && pt[1].is_finite() {
+                ring.push(pt);
+            }
+        };
         let mut step_guard = edge_count;
         for start in 0..world_verts.len() {
             while let Some(mut cur) = scratch.pop_edge(start) {
-                let mut ring = Vec::new();
+                let ring = out.push_ring();
                 let mut prev = start;
-                let push_pt = |ring: &mut Vec<[f32; 2]>, idx: usize| {
-                    let p = world_verts[idx];
-                    let pt = [
-                        (f64::from(p[0]) - snap_anchor[0]) as f32,
-                        (f64::from(p[1]) - snap_anchor[1]) as f32,
-                    ];
-                    if pt[0].is_finite() && pt[1].is_finite() {
-                        ring.push(pt);
-                    }
-                };
-                push_pt(&mut ring, prev);
+                push_pt(ring, prev);
                 while cur != start && step_guard > 0 {
                     step_guard -= 1;
-                    push_pt(&mut ring, cur);
+                    push_pt(ring, cur);
                     prev = cur;
                     let Some(next) = scratch.pop_edge(prev) else {
                         break;
                     };
                     cur = next;
                 }
-                if cur == start && ring.len() >= 3 {
-                    loops.push(ring);
+                if cur != start || ring.len() < 3 {
+                    out.pop_ring();
                 }
             }
         }
-        loops
-    })
+    });
+}
+
+#[cfg(test)]
+/// Owned-vector wrapper retained for `ribbon::scratch_tests`.
+pub(super) fn extract_snapped_boundary_loops(
+    world_verts: &[[f32; 2]],
+    tris: &[([usize; 3], u32)],
+    snap_anchor: [f64; 2],
+) -> Vec<Vec<[f32; 2]>> {
+    let mut out = ContourPool::new();
+    extract_snapped_boundary_loops_into(world_verts, tris, snap_anchor, &mut out);
+    out.into_vecs()
 }
 
 /// Clusters piece indices whose conservative AABBs overlap (within `extra_pad`, including
