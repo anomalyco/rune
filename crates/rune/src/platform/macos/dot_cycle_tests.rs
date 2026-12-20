@@ -555,6 +555,7 @@ fn dot_layer_background_color_encodes_srgb_wide_color_unmanaged_and_sanitizes_na
 crate::testing::register_main_thread_tests! {
     set_layer_srgb_color_uses_typed_cgcolor_encoding => set_layer_srgb_color_uses_typed_cgcolor_encoding_on_main,
     dot_layer_background_color_encodes_srgb_wide_color_unmanaged_and_sanitizes_nan => dot_layer_background_color_encodes_srgb_wide_color_unmanaged_and_sanitizes_nan_on_main,
+    caret_layers_detaches_host_layer_when_empty_and_on_clear => caret_layers_detaches_host_layer_when_empty_and_on_clear_on_main,
 }
 
 #[test]
@@ -612,4 +613,89 @@ fn caret_layers_marks_setup_failed_without_root_layer_and_resets_on_detach() {
     assert!(!(!was_failed_2 && layers.setup_failed()), "subsequent submit must not re-trigger recovery");
     layers.detach_all();
     assert!(!layers.setup_failed(), "detach_all must clear setup_failed for retry after recovery");
+}
+
+#[test]
+fn ca_carets_env_defaults_off_and_parses_truthy_values() {
+    use super::super::caret::{CA_CARETS_ENV, parse_ca_carets_env};
+
+    assert_eq!(CA_CARETS_ENV, "RUNE_CA_CARETS");
+    for v in [None, Some(""), Some("0"), Some("false"), Some("FALSE"), Some("no"), Some("NO"), Some("2")] {
+        assert!(!parse_ca_carets_env(v), "expected false for {v:?}");
+    }
+    for v in ["1", " 1 ", "true", "TRUE", "yes", "YES"] {
+        assert!(parse_ca_carets_env(Some(v)), "expected true for {v:?}");
+    }
+}
+
+#[test]
+fn caret_layers_detaches_host_layer_when_empty_and_on_clear() {
+    crate::testing::on_main();
+}
+
+fn caret_layers_detaches_host_layer_when_empty_and_on_clear_on_main(
+    _mtm: crate::testing::MainThreadMarker,
+) {
+    use super::super::caret::CaretLayers;
+    use crate::runtime::HostCaretDraw;
+    use rune_objc::foundation::NSUInteger;
+
+    let sublayer_count = |layer: &AnyObject| -> NSUInteger {
+        // SAFETY: `layer` is a live main-thread `CALayer`; `sublayers` is nil or a borrowed `NSArray`.
+        unsafe {
+            let subs: *mut AnyObject = msg_send![layer, sublayers];
+            if subs.is_null() { 0 } else { msg_send![subs, count] }
+        }
+    };
+    let root = new_ca_layer();
+    let draw = HostCaretDraw {
+        id: NodeId(11),
+        ordinal: 0,
+        rect: [10.0, 10.0, 2.0, 16.0],
+        clip: [0.0, 0.0, 100.0, 100.0],
+        color: Color::WHITE,
+        opacity: 1.0,
+        radius: 1.0,
+        started: 0.0,
+        on_secs: 0.56,
+        off_secs: 0.56,
+    };
+    let mut layers = CaretLayers::new(Rc::new(Cell::new(PresentFlag::default())));
+    assert_eq!(sublayer_count(&root), 0);
+
+    layers.sync_into_root_layer_for_test(&root, &[draw], 2.0, SRGB_SDR, 0.0, 1000.0);
+    assert_eq!(layers.slot_count(), 1);
+    assert_eq!(sublayer_count(&root), 1);
+    // SAFETY: retain host layer briefly to confirm its `superlayer` clears after empty sync.
+    let host_retained: Retained<AnyObject> = unsafe {
+        Retained::retain_raw(std::ptr::from_ref(layers.host_layer_for_test().unwrap()).cast_mut())
+            .unwrap()
+    };
+
+    layers.sync_into_root_layer_for_test(&root, &[], 2.0, SRGB_SDR, 0.1, 1000.1);
+    assert_eq!(layers.slot_count(), 0);
+    assert!(layers.host_layer_for_test().is_none());
+    assert_eq!(sublayer_count(&root), 0);
+    // SAFETY: `host_retained` is alive on the main thread.
+    unsafe {
+        let sup: *mut AnyObject = msg_send![&*host_retained, superlayer];
+        assert!(sup.is_null(), "empty sync must detach host_layer from root_layer");
+    }
+
+    // Re-syncing after empty detach recreates and attaches host_layer cleanly.
+    layers.sync_into_root_layer_for_test(&root, &[draw], 2.0, SRGB_SDR, 0.2, 1000.2);
+    assert_eq!(layers.slot_count(), 1);
+    assert!(layers.host_layer_for_test().is_some());
+    assert_eq!(sublayer_count(&root), 1);
+
+    // `clear()` also detaches host_layer, and a subsequent sync re-attaches it cleanly.
+    layers.clear();
+    assert_eq!(layers.slot_count(), 0);
+    assert!(layers.host_layer_for_test().is_none());
+    assert_eq!(sublayer_count(&root), 0);
+    layers.clear();
+    assert_eq!(sublayer_count(&root), 0);
+    layers.sync_into_root_layer_for_test(&root, &[draw], 2.0, SRGB_SDR, 0.3, 1000.3);
+    assert_eq!(layers.slot_count(), 1);
+    assert_eq!(sublayer_count(&root), 1);
 }

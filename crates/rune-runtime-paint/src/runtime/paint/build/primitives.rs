@@ -428,7 +428,7 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
             .checked_sub(1)
             .and_then(|k| self.paint.turn_scratch.get(k as usize))
             .is_some_and(|t| !t.axis_aligned_scale);
-        let ca_caret_eligible = self.paint.native_dot_cycles
+        let ca_caret_eligible = self.paint.native_carets
             && cfg!(any(feature = "retained-paint", test, feature = "test-helpers"))
             && self.tree.node(i).input.is_some()
             && self.paint.spatial.cur_sid_of(i) == 0

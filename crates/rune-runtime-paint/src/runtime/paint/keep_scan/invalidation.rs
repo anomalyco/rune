@@ -335,6 +335,7 @@ impl PaintStateKeepScanExt for state::PaintState {
             | acrylic
             | ((self.native_dot_cycles as u8) << 3)
             | ((self.suppress_under_punch as u8) << 4)
+            | ((self.native_carets as u8) << 5)
     }
 
     /// Whether the next paint has been forced fresh via `PaintKeep::off_once`.

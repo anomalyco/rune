@@ -321,3 +321,16 @@ fn quiet_timer_host_step_settles_skips_unchanged_and_reacquires_on_material_chan
     assert_eq!(host.last_gate, Some("quiet"));
     assert!(host.last_only_loops);
 }
+
+#[test]
+fn wants_native_carets_requires_env_windowed_healthy_and_dot_cycle_gate() {
+    let rt = crate::Runtime::new((), |_, _| crate::el(), (100.0, 100.0), crate::Env::default());
+    let core = rt.core();
+    assert!(!core.paint.native_carets);
+    assert!(!WindowFrame::wants_native_carets(false, false, core, false, false, false));
+    assert!(!WindowFrame::wants_native_carets(false, true, core, false, false, true));
+    assert!(!WindowFrame::wants_native_carets(false, false, core, false, true, true));
+    assert!(!WindowFrame::wants_native_carets(true, false, core, false, false, true));
+    assert!(!WindowFrame::wants_native_carets(false, false, core, true, false, true));
+    assert!(WindowFrame::wants_native_carets(false, false, core, false, false, true));
+}

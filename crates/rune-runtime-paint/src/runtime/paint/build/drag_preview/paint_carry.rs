@@ -39,6 +39,7 @@ struct SavedFast {
     raw_loop_wake: Option<(f64, f64)>,
     native_materials: bool,
     native_dot_cycles: bool,
+    native_carets: bool,
     wayland_blur_materials: bool,
     #[cfg(any(any(test, feature = "test-helpers"), all(target_os = "windows", feature = "windows-system-material")))]
     windows_acrylic_materials: bool,
@@ -114,6 +115,7 @@ impl Drop for PaintCarry<'_> {
         let paint = &mut self.core.paint;
         paint.native_materials = self.native_materials;
         paint.native_dot_cycles = self.native_dot_cycles;
+        paint.native_carets = self.native_carets;
         paint.wayland_blur_materials = self.wayland_blur_materials;
         #[cfg(any(any(test, feature = "test-helpers"), all(target_os = "windows", feature = "windows-system-material")))]
         {
@@ -252,6 +254,7 @@ impl PaintBuildDragPreviewPaintCarryCoreExt for RuntimeCore {
             raw_loop_wake,
             native_materials: std::mem::replace(&mut self.paint.native_materials, false),
             native_dot_cycles: std::mem::replace(&mut self.paint.native_dot_cycles, false),
+            native_carets: std::mem::replace(&mut self.paint.native_carets, false),
             wayland_blur_materials: std::mem::replace(&mut self.paint.wayland_blur_materials, false),
             #[cfg(any(any(test, feature = "test-helpers"), all(target_os = "windows", feature = "windows-system-material")))]
             windows_acrylic_materials: std::mem::replace(&mut self.paint.windows_acrylic_materials, false),

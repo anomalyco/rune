@@ -69,8 +69,8 @@ impl WindowFrame<'_> {
             }
             if caret_failed {
                 let rt = self.host.app.rt_mut();
-                rt.paint.set_native_dot_cycles(false);
-                if !rt.paint.host_carets().is_empty() || !rt.paint.host_dot_cycles().is_empty() {
+                rt.paint.set_native_carets(false);
+                if !rt.paint.host_carets().is_empty() {
                     self.state.ran_loop_step = false;
                     self.state.looped = None;
                     let more = self.host.app.frame(0.0);
@@ -83,7 +83,7 @@ impl WindowFrame<'_> {
                             color_space,
                             wide_color: crate::window::is_wide_color_config(&l.config),
                         };
-                        need_reacquire |= l.native.dot_cycles.update_draws(&[], scale, dc_color, &l.window, surface);
+                        need_reacquire |= l.native.dot_cycles.update_draws(self.host.app.rt().paint.host_dot_cycles(), scale, dc_color, &l.window, surface);
                     }
                 }
             }

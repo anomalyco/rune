@@ -167,7 +167,7 @@ use super::*;
             });
         if !caret_was_failed && native.carets.setup_failed() {
             let rt = host.app.rt_mut();
-            rt.paint.set_native_dot_cycles(false);
+            rt.paint.set_native_carets(false);
             rt.commit.dirty = true;
             l.window.request_redraw();
         }

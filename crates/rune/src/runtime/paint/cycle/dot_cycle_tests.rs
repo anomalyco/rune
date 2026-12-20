@@ -1037,7 +1037,7 @@ fn caret_blink_offloads_to_ca_and_suppresses_idle_wakes() {
         let mut rt = Runtime::new(S { edit, cover }, view, (200.0, 60.0), Env::new(true, 1.0));
         rt.core_mut().host.window_focused = Some(true);
         rt.core_mut().set_system_caret_blink(Some(CaretBlinkTiming { on: 0.56, off: 0.56 }));
-        rt.core_mut().paint.set_native_dot_cycles(native);
+        rt.core_mut().paint.set_native_dot_cycles(true); rt.core_mut().paint.set_native_carets(native);
         rt.frame(0.0);
         rt
     };
@@ -1072,15 +1072,15 @@ fn caret_blink_offloads_to_ca_and_suppresses_idle_wakes() {
     assert_eq!(ca_wakes, 0);
     assert_eq!(ca_frames, 1);
 
-    // Flipping native_dot_cycles off (capture/trace) immediately demotes back to GPU and arms wake.
-    ca.core_mut().paint.set_native_dot_cycles(false);
+    // Flipping native_carets off (capture/trace/fullscreen) immediately demotes back to GPU and arms wake.
+    ca.core_mut().paint.set_native_carets(false);
     ca.frame(0.1);
     assert!(ca.core().paint.host_carets().is_empty());
     assert!(has_red_caret(&ca));
     assert!(ca.wake_deadline().is_some());
 
-    // Re-enabling native_dot_cycles re-promotes with zero wakes.
-    ca.core_mut().paint.set_native_dot_cycles(true);
+    // Re-enabling native_carets re-promotes with zero wakes.
+    ca.core_mut().paint.set_native_carets(true);
     ca.frame(0.1);
     assert_eq!(ca.core().paint.host_carets().len(), 1);
     assert!(!has_red_caret(&ca));
@@ -1122,7 +1122,7 @@ fn caret_and_dot_cycle_overlap_preserves_paint_order() {
         let mut rt = Runtime::new(S { edit, dot_first }, view, (200.0, 60.0), Env::new(true, 1.0));
         rt.core_mut().host.window_focused = Some(true);
         rt.core_mut().set_system_caret_blink(Some(CaretBlinkTiming { on: 0.56, off: 0.56 }));
-        rt.core_mut().paint.set_native_dot_cycles(true);
+        rt.core_mut().paint.set_native_dot_cycles(true); rt.core_mut().paint.set_native_carets(true);
         rt.frame(0.0);
         (rt.core().paint.host_dot_cycles().len(), rt.core().paint.host_carets().len())
     };
@@ -1167,7 +1167,7 @@ fn caret_in_scrolled_viewport_tracks_scroll_and_dot_fallback_across_slot_boundar
     let mut rt = Runtime::new(S { edit }, view, (240.0, 220.0), Env::new(true, 1.0));
     rt.core_mut().host.window_focused = Some(true);
     rt.core_mut().set_system_caret_blink(Some(CaretBlinkTiming { on: 0.56, off: 0.56 }));
-    rt.core_mut().paint.set_native_dot_cycles(true);
+    rt.core_mut().paint.set_native_dot_cycles(true); rt.core_mut().paint.set_native_carets(true);
     rt.frame(0.0);
 
     assert!(rt.core().paint.host_dot_cycles().is_empty());
@@ -1207,7 +1207,7 @@ fn caret_inside_scroll_container_updates_without_drift_and_spatial_stays_on_gpu(
     let mut rt = Runtime::new(S { edit }, view, (240.0, 160.0), Env::new(true, 1.0));
     rt.core_mut().host.window_focused = Some(true);
     rt.core_mut().set_system_caret_blink(Some(CaretBlinkTiming { on: 0.56, off: 0.56 }));
-    rt.core_mut().paint.set_native_dot_cycles(true);
+    rt.core_mut().paint.set_native_carets(true);
     rt.frame(0.0);
 
     let has_red_gpu = |rt: &Runtime<S>| {

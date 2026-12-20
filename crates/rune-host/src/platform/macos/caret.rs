@@ -36,6 +36,23 @@ use crate::window::shell_hooks::PresentFlag;
 /// Animation key installed on each blinking caret bar `CALayer`.
 #[doc(hidden)] pub const ANIMATION_KEY: &str = "rune.caret_blink";
 
+/// Environment variable gating macOS Core Animation caret offload (default off; set `"1"` / `"true"` / `"TRUE"` / `"yes"` / `"YES"` to opt in).
+#[doc(hidden)] pub const CA_CARETS_ENV: &str = "RUNE_CA_CARETS";
+
+/// Parses [`CA_CARETS_ENV`], returning `true` only for explicit truthy values.
+#[inline]
+#[doc(hidden)] pub fn parse_ca_carets_env(val: Option<&str>) -> bool {
+    matches!(val.map(str::trim), Some("1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+/// Returns `true` when macOS Core Animation caret offload is explicitly enabled via
+/// [`CA_CARETS_ENV`] (default `false`; cached once via `OnceLock`).
+#[inline]
+#[doc(hidden)] pub fn ca_carets_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_ca_carets_env(rune_core::env::var(CA_CARETS_ENV).as_deref()))
+}
+
 /// Pure timing tuple `(begin_time, duration, on_frac, repeat_duration)` for a discrete caret
 /// blink `CAKeyframeAnimation`, or `None` when the cycle is already past [`IDLE_TIMEOUT_SECS`].
 #[inline]
@@ -405,14 +422,23 @@ impl CaretLayers {
         }
     }
 
+    fn detach_host_layer(&mut self) {
+        if let Some(host) = self.host_layer.take() {
+            // SAFETY: `host` is our own live `CALayer` on the main thread.
+            unsafe { let (): () = msg_send![&*host, removeFromSuperlayer]; }
+        }
+    }
+
     #[doc(hidden)] pub fn clear(&mut self) {
-        if self.slots.is_empty() { return; }
+        if self.slots.is_empty() && self.host_layer.is_none() { return; }
         if NSThread::is_main_thread() {
             let mut tx = Transaction::begin();
             for slot in self.slots.drain(..) { slot.detach(); }
+            self.detach_host_layer();
             tx.commit();
         } else {
             self.slots.clear();
+            self.host_layer = None;
         }
     }
 
@@ -420,10 +446,7 @@ impl CaretLayers {
         if NSThread::is_main_thread() {
             let mut tx = Transaction::begin();
             for slot in self.slots.drain(..) { slot.detach(); }
-            if let Some(host) = self.host_layer.take() {
-                // SAFETY: `host` is our own live `CALayer` on the main thread.
-                unsafe { let (): () = msg_send![&*host, removeFromSuperlayer]; }
-            }
+            self.detach_host_layer();
             tx.commit();
             self.release_present_flag();
         } else {
@@ -499,6 +522,7 @@ impl CaretLayers {
     ) {
         if draws.is_empty() {
             for slot in self.slots.drain(..) { slot.detach(); }
+            self.detach_host_layer();
             return;
         }
         let scale_f64 = f64::from(scale.max(1e-3));
@@ -506,8 +530,10 @@ impl CaretLayers {
             self.setup_failed = true;
             if NSThread::is_main_thread() {
                 for slot in self.slots.drain(..) { slot.detach(); }
+                self.detach_host_layer();
             } else {
                 self.slots.clear();
+                self.host_layer = None;
             }
             return;
         };
@@ -526,6 +552,7 @@ impl CaretLayers {
                 self.setup_failed = true;
                 for slot in next_slots { slot.detach(); }
                 for leftover in old_slots { leftover.detach(); }
+                self.detach_host_layer();
                 return;
             }
         }
@@ -535,6 +562,11 @@ impl CaretLayers {
 
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)] pub fn slot_count(&self) -> usize { self.slots.len() }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn host_layer_for_test(&self) -> Option<&AnyObject> {
+        self.host_layer.as_deref()
+    }
 
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)] pub fn sync_into_root_layer_for_test(
