@@ -7,8 +7,8 @@
 //! Intel/AMD GPUs (`!supportsFamily(Apple1)`), Apple Virtualization paravirtual GPUs
 //! (`Apple Paravirtual device`, which advertise `Apple1`..`Apple5` over a guest-to-host command
 //! proxy rather than direct Apple Silicon unified memory), and Apple Simulator Metal devices
-//! (`MTLSimDevice` / `MTLSimTexture`, which back `Shared` textures with a client-side CPU shadow
-//! buffer) keep `MTLStorageMode::Private` and staged GPU blits only, matching `wgpu-hal`.
+//! (which run Metal behind a simulator proxy rather than native Apple Silicon unified memory)
+//! keep `MTLStorageMode::Private` and staged GPU blits only, matching `wgpu-hal`.
 
 /// Whether `name` identifies an Apple paravirtualized Metal GPU (`Apple Paravirtual device`,
 /// `Apple Paravirtual device GPU`, etc.).
@@ -32,13 +32,12 @@ pub(crate) fn is_simulator_device(name: &str) -> bool {
 /// `simulator_target` flag (`cfg!(target_abi = "sim")`) so host and simulator paths can both be
 /// unit-tested.
 ///
-/// `MTLSimTexture` backs `MTLStorageMode::Shared` textures with a client-side CPU shadow buffer in
-/// the simulator process, so CPU `replaceRegion` uploads (for example, icon masks) flush dirtied
-/// pages to the host texture and overwrite earlier GPU-only `FillPass` glyph slots on those pages.
-/// Excluding both `simulator_target` (physical Apple Silicon hosts where `MTLSimDevice::name`
-/// forwards the host GPU name such as `"Apple M4 Max"`) and [`is_simulator_device`] (paravirtual
-/// CI names such as `"Apple iOS simulator GPU"`) routes simulators to `MTLStorageMode::Private`
-/// with GPU-ordered staged blits.
+/// Apple Simulator devices run Metal behind a simulator proxy rather than native Apple Silicon
+/// unified memory. Excluding both simulator build targets (`simulator_target`, covering physical
+/// Apple Silicon hosts where the reported device name may match the host GPU) and
+/// [`is_simulator_device`] (`"simulator"`, matching paravirtual/CI hosts) keeps simulator sampled
+/// textures in `MTLStorageMode::Private` with GPU-ordered staged uploads, matching
+/// `Apple Paravirtual device` and pre-`#7994` behavior.
 pub(crate) fn device_supports_shared_textures_for(
     apple_family: bool,
     simulator_target: bool,

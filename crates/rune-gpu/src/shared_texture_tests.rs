@@ -136,7 +136,8 @@ fn sampled_atlases_follow_device_shared_texture_support() {
     let apple_silicon = device_supports_shared_textures_for(true, false, "Apple M4");
     let paravirtual = device_supports_shared_textures_for(true, false, "Apple Paravirtual device");
     let simulator_target = device_supports_shared_textures_for(true, true, "Apple M4 Max");
-    let simulator_name = device_supports_shared_textures_for(true, false, "Apple iOS simulator GPU");
+    let simulator_name =
+        device_supports_shared_textures_for(true, false, "Apple iOS simulator GPU");
 
     assert!(!use_shared_texture(false, &windfoil_atlas));
     for sampled in [&glyph_atlas, &windfoil_atlas, &image_atlas, &outline_store, &stand_in, &astc_srgb, &bc7_srgb] {
