@@ -64,6 +64,9 @@ use super::*;
     #[doc(hidden)] pub shape_spliced: bool,
     #[doc(hidden)] pub quiet_patched: Vec<u32>,
     pub(super) seq_vals_scratch: Vec<f32>,
+    pub(super) slot_lookup: SlotLookup,
+    pub(super) opacity_plan_scratch: fast::OpacityPlan,
+    pub(super) offset_plan_scratch: offset::OffsetPlan,
     #[doc(hidden)] pub ambient_period: Option<f64>,
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
     #[doc(hidden)] pub rewind_changed: Vec<usize>,
@@ -95,6 +98,43 @@ use super::*;
     #[doc(hidden)] pub anchors: Vec<super::slide::Anchor>,
     #[doc(hidden)] pub next_anchors: Vec<super::slide::Anchor>,
     #[doc(hidden)] pub anchor: Option<(usize, super::slide::Anchor)>,
+}
+
+/// Whether `sorted` (ascending; duplicates permitted) contains any index in `[start, end)`.
+#[inline]
+pub(super) fn sorted_has_in_range(sorted: &[usize], start: usize, end: usize) -> bool {
+    sorted.get(sorted.partition_point(|&i| i < start)).is_some_and(|&i| i < end)
+}
+
+const SLOT_LOOKUP_THRESHOLD: usize = 16;
+
+/// Reusable per-plan scratch index preserving first-match order via `entry().or_insert(idx)`.
+#[derive(Default)]
+pub(super) struct SlotLookup {
+    map: rune_core::fx::FxHashMap<(u8, usize, u64), usize>,
+    built: u8,
+}
+
+impl SlotLookup {
+    #[inline] pub(super) fn take(keep: &mut crate::runtime::paint::state::PaintKeepSlot) -> Self {
+        let mut s = crate::runtime::paint::caches::PaintSlotExt::get_mut(keep)
+            .map_or_else(Self::default, |k| std::mem::take(&mut k.cycles.slot_lookup));
+        s.clear(); s
+    }
+    #[inline] pub(super) fn clear(&mut self) { if self.built != 0 { self.map.clear(); self.built = 0; } }
+    #[inline] pub(super) fn find<T>(&mut self, tag: u8, slots: &[T], multi: bool, want: (usize, u64), key: impl Fn(&T) -> Option<(usize, u64)>) -> Option<usize> {
+        debug_assert!(tag < 8);
+        if !multi || slots.len() <= SLOT_LOOKUP_THRESHOLD { return slots.iter().position(|s| key(s) == Some(want)); }
+        let bit = 1u8 << tag;
+        if (self.built & bit) == 0 {
+            self.built |= bit;
+            for (idx, s) in slots.iter().enumerate() { if let Some((a, b)) = key(s) { self.map.entry((tag, a, b)).or_insert(idx); } }
+        }
+        self.map.get(&(tag, want.0, want.1)).copied()
+    }
+    #[inline] pub(super) fn restore(mut self, keep: &mut crate::runtime::paint::state::PaintKeepSlot) {
+        if self.map.capacity() > 0 { self.clear(); crate::runtime::paint::caches::PaintSlotExt::or_insert(keep).cycles.slot_lookup = self; }
+    }
 }
 
 /// Minimum and maximum opacity stops of `curve` when its period and phase are finite, period is
@@ -355,18 +395,12 @@ impl Slot {
 
     #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers"))), allow(dead_code))]
     fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
-        if !self.has_rewind_target {
-            return;
-        }
+        if !self.has_rewind_target { return; }
         let n = &nodes[self.node];
-        if n.key.is_some() || n.trace_name.is_some() {
-            out.push(self.node);
-        }
+        if n.key.is_some() || n.trace_name.is_some() { out.push(self.node); }
         for &(child, _, _) in &self.descendants {
             let m = &nodes[child];
-            if m.key.is_some() || m.trace_name.is_some() {
-                out.push(child);
-            }
+            if m.key.is_some() || m.trace_name.is_some() { out.push(child); }
         }
     }
 }
@@ -441,94 +475,59 @@ impl CyclePaint {
 
     #[inline]
     #[doc(hidden)] pub fn retained_bytes(&self) -> usize {
+        let (op, off) = (&self.opacity_plan_scratch, &self.offset_plan_scratch);
         self.scrolls.capacity().saturating_mul(std::mem::size_of::<scroll::ScrollSlot>())
             + self.scrolls.iter().map(scroll::ScrollSlot::retained_bytes).sum::<usize>()
             + self.scroll_pool.capacity().saturating_mul(std::mem::size_of::<scroll::ScrollSlot>())
             + self.scroll_pool.iter().map(scroll::ScrollSlot::retained_bytes).sum::<usize>()
+            + self.slot_lookup.map.capacity().saturating_mul(std::mem::size_of::<((u8, usize, u64), usize)>() + 1)
+            + op.track_updates.capacity().saturating_add(op.live_updates.capacity()).saturating_mul(std::mem::size_of::<(usize, f32)>())
+            + op.fill_updates.capacity().saturating_mul(std::mem::size_of::<(usize, [f32; 4])>())
+            + off.track_updates.capacity().saturating_add(off.live_updates.capacity()).saturating_mul(std::mem::size_of::<offset::OffsetStep>())
     }
 
     #[doc(hidden)] pub fn rest(&mut self) {
-        use crate::runtime::rest::shrink_vec;
-        shrink_vec(&mut self.drawn_loops, 32);
-        shrink_vec(&mut self.slots, 16);
-        shrink_vec(&mut self.sequences, 16);
-        shrink_vec(&mut self.dot_cycles, 16);
-        shrink_vec(&mut self.rotations, 16);
-        shrink_vec(&mut self.slides, 16);
-        shrink_vec(&mut self.slide_shown, 64);
-        shrink_vec(&mut self.slide_glyphs, 256);
-        shrink_vec(&mut self.slide_glyph_outer, 256);
-        shrink_vec(&mut self.slide_poses, 16);
-        shrink_vec(&mut self.spliced_shape_ranges, 8);
-        shrink_vec(&mut self.icons, 16);
-        shrink_vec(&mut self.track_slots, 16);
-        shrink_vec(&mut self.fill_slots, 8);
-        shrink_vec(&mut self.offsets, 8);
-        self.scroll_pool.clear();
-        self.scroll_pool.shrink_to_fit();
-        shrink_vec(&mut self.scrolls, 8);
+        use crate::runtime::rest::{shrink_clear, shrink_map, shrink_vec};
+        shrink_vec(&mut self.drawn_loops, 32); shrink_vec(&mut self.slots, 16); shrink_vec(&mut self.sequences, 16); shrink_vec(&mut self.dot_cycles, 16);
+        shrink_vec(&mut self.rotations, 16); shrink_vec(&mut self.slides, 16); shrink_vec(&mut self.slide_poses, 16);
+        shrink_vec(&mut self.slide_shown, 64); shrink_vec(&mut self.slide_glyphs, 256); shrink_vec(&mut self.slide_glyph_outer, 256);
+        shrink_vec(&mut self.spliced_shape_ranges, 8); shrink_vec(&mut self.icons, 16);
+        shrink_vec(&mut self.track_slots, 16); shrink_vec(&mut self.fill_slots, 8); shrink_vec(&mut self.offsets, 8);
+        self.scroll_pool.clear(); self.scroll_pool.shrink_to_fit(); shrink_vec(&mut self.scrolls, 8);
         if let Some(cp) = self.caret_pulse.as_mut() { shrink_vec(&mut cp.rects, 2); }
-        shrink_vec(&mut self.quiet_patched, 16);
-        shrink_vec(&mut self.seq_vals_scratch, 16);
+        shrink_vec(&mut self.quiet_patched, 16); shrink_vec(&mut self.seq_vals_scratch, 16);
+        self.slot_lookup.map.clear(); self.slot_lookup.built = 0; shrink_map(&mut self.slot_lookup.map, 0);
+        self.opacity_plan_scratch.clear();
+        shrink_clear(&mut self.opacity_plan_scratch.track_updates, 0); shrink_clear(&mut self.opacity_plan_scratch.live_updates, 0); shrink_clear(&mut self.opacity_plan_scratch.fill_updates, 0);
+        shrink_clear(&mut self.offset_plan_scratch.track_updates, 0); shrink_clear(&mut self.offset_plan_scratch.live_updates, 0);
         #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
         { shrink_vec(&mut self.rewind_changed, 16); shrink_vec(&mut self.rewind_deltas, 16); }
-        shrink_vec(&mut self.anchors, 16);
-        shrink_vec(&mut self.next_anchors, 16);
+        shrink_vec(&mut self.anchors, 16); shrink_vec(&mut self.next_anchors, 16);
         if let Some(check) = self.check.as_mut() { shrink_vec(check, 64); }
     }
 
     #[doc(hidden)] pub fn begin(&mut self, generation: u64) {
-        self.paint += 1;
-        self.generation = generation;
-        self.drawn_loops.clear();
-        self.slots.clear();
-        self.slots_dirty = 0;
-        self.slots_dirty_overflow = false;
-        self.sequences.clear();
-        self.sequences_dirty = 0;
-        self.sequences_dirty_overflow = false;
-        self.dot_cycles.clear();
-        self.dot_cycle_count = 0;
-        self.dot_cycles_dirty = 0;
-        self.dot_cycles_dirty_overflow = false;
-        self.rotations.clear();
-        self.slides.clear();
-        self.slide_shown.clear();
-        self.slide_glyphs.clear();
-        self.slide_glyph_outer.clear();
-        self.slide_poses.clear();
-        self.spliced_shape_ranges.clear();
-        self.icons.clear();
-        self.track_slots.clear();
-        self.fill_slots.clear();
-        self.offsets.clear();
-        for mut sl in self.scrolls.drain(..) {
-            sl.clear_for_reuse();
-            self.scroll_pool.push(sl);
-        }
-        self.scroll_base_inh_clips_len = 0;
-        self.scroll_base_inh_cold_len = 0;
-        self.scroll_base_sticky_frames_len = 0;
-        self.caret_pulse = None;
-        self.open = None;
-        self.open_cycle = None;
-        self.open_track = None;
-        self.open_sequence = None;
-        self.missed = None;
-        self.opened = (usize::MAX, 0);
-        self.has_keyed_cycle = false;
-        self.has_inexact_rewind_cycle = false;
-        self.shape_spliced = false;
-        self.quiet_patched.clear();
-        self.seq_vals_scratch.clear();
+        self.paint += 1; self.generation = generation; self.drawn_loops.clear();
+        self.slots.clear(); self.slots_dirty = 0; self.slots_dirty_overflow = false;
+        self.sequences.clear(); self.sequences_dirty = 0; self.sequences_dirty_overflow = false;
+        self.dot_cycles.clear(); self.dot_cycle_count = 0; self.dot_cycles_dirty = 0; self.dot_cycles_dirty_overflow = false;
+        self.rotations.clear(); self.slides.clear(); self.slide_poses.clear();
+        self.slide_shown.clear(); self.slide_glyphs.clear(); self.slide_glyph_outer.clear();
+        self.spliced_shape_ranges.clear(); self.icons.clear();
+        self.track_slots.clear(); self.fill_slots.clear(); self.offsets.clear();
+        for mut sl in self.scrolls.drain(..) { sl.clear_for_reuse(); self.scroll_pool.push(sl); }
+        self.scroll_base_inh_clips_len = 0; self.scroll_base_inh_cold_len = 0; self.scroll_base_sticky_frames_len = 0;
+        self.caret_pulse = None; self.open = None; self.open_cycle = None; self.open_track = None; self.open_sequence = None;
+        self.missed = None; self.opened = (usize::MAX, 0);
+        self.has_keyed_cycle = false; self.has_inexact_rewind_cycle = false; self.shape_spliced = false;
+        self.quiet_patched.clear(); self.seq_vals_scratch.clear();
+        self.slot_lookup.clear(); self.opacity_plan_scratch.clear();
+        self.offset_plan_scratch.track_updates.clear(); self.offset_plan_scratch.live_updates.clear();
         #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
         { self.rewind_changed.clear(); self.rewind_deltas.clear(); }
-        self.mixed = false;
-        self.retained_conflict = false;
-        self.retained_capture_counts = [0; 7];
+        self.mixed = false; self.retained_conflict = false; self.retained_capture_counts = [0; 7];
         std::mem::swap(&mut self.anchors, &mut self.next_anchors);
-        self.next_anchors.clear();
-        self.anchor = None;
+        self.next_anchors.clear(); self.anchor = None;
     }
 
     #[doc(hidden)] pub fn other_deadline(&mut self) { self.mixed = true; }
@@ -546,16 +545,8 @@ impl CyclePaint {
         self.has_keyed_cycle |= has_rewind_target;
         self.has_inexact_rewind_cycle |= !rewind_exact;
         self.slots.push(Slot {
-            node,
-            curve,
-            scale,
-            opacity_scale,
-            hit_scale: opacity_scale,
-            paint_scale: Some(paint_scale),
-            kind: SlotKind::Rect { at, ink, ink_opaque, rect },
-            descendants: Vec::new(),
-            has_rewind_target,
-            rewind_exact,
+            node, curve, scale, opacity_scale, hit_scale: opacity_scale, paint_scale: Some(paint_scale),
+            kind: SlotKind::Rect { at, ink, ink_opaque, rect }, descendants: Vec::new(), has_rewind_target, rewind_exact,
         });
     }
 
@@ -614,12 +605,8 @@ impl CyclePaint {
             let next = s.opacity_scale * ratio;
             if next.is_finite() { s.hit_scale = next; }
         }
-        if let Some(s) = self.sequences.last_mut().filter(|s| s.node == node) {
-            s.sync_hit_scale(effective_opacity, hit_opacity);
-        }
-        if let Some(s) = self.track_slots.last_mut().filter(|s| s.node == node) {
-            s.sync_hit_scale(effective_opacity, hit_opacity);
-        }
+        if let Some(s) = self.sequences.last_mut().filter(|s| s.node == node) { s.sync_hit_scale(effective_opacity, hit_opacity); }
+        if let Some(s) = self.track_slots.last_mut().filter(|s| s.node == node) { s.sync_hit_scale(effective_opacity, hit_opacity); }
     }
 
     #[doc(hidden)] pub fn record_rotation(&mut self, node: usize, node_id: NodeId, at: usize, base_turn: f32, rect: [f32; 4], uv: [f32; 4]) {
