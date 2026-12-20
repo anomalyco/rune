@@ -10,6 +10,7 @@ use super::{
 
 const OVERLAY_PORTAL: RemountBoundaryBlocker =
     RemountBoundaryBlocker::CrossBoundary(CrossBoundarySubreason::OverlayPortal);
+const INLINE_TARGET_NAMES: usize = 8;
 
 /// Pre-move snapshot of an eligible reused empty exterior `OverlayTarget` leaf, verified before
 /// `EmitCtx::emit_range` replaces moved `self.nodes` entries with `moved_stub`s and re-validated
@@ -209,12 +210,15 @@ fn validate_empty_exterior_overlay_target(
 ) -> Result<Vec<ExteriorOverlayTarget>, RemountBoundaryBlocker> {
     let mut targets: Vec<ExteriorOverlayTarget> = Vec::new();
     let mut seen_target_names: Vec<&str> = Vec::new();
+    let mut seen_target_set: Option<std::collections::HashSet<&str>> = None;
     let mut duplicate_target = false;
     let mut any_portal_owner_or_root = false;
 
     for (idx, n) in nodes.iter().enumerate() {
         if let Some(parent_idx) = n.parent()
-            && targets.iter().any(|t| t.old_idx == parent_idx)
+            && targets
+                .binary_search_by_key(&parent_idx, |t| t.old_idx)
+                .is_ok()
         {
             return Err(OVERLAY_PORTAL);
         }
@@ -231,10 +235,21 @@ fn validate_empty_exterior_overlay_target(
                 if !(old_scroll_idx..old_scroll_end).contains(&idx) {
                     return Err(OVERLAY_PORTAL);
                 }
-            } else if seen_target_names.contains(&name) {
-                duplicate_target = true;
-            } else {
-                seen_target_names.push(name);
+            } else if !duplicate_target {
+                if let Some(seen) = seen_target_set.as_mut() {
+                    if !seen.insert(name) {
+                        duplicate_target = true;
+                    }
+                } else if seen_target_names.contains(&name) {
+                    duplicate_target = true;
+                } else if seen_target_names.len() == INLINE_TARGET_NAMES {
+                    let mut seen =
+                        std::collections::HashSet::with_capacity(INLINE_TARGET_NAMES * 2);
+                    seen.extend(seen_target_names.drain(..).chain(std::iter::once(name)));
+                    seen_target_set = Some(seen);
+                } else {
+                    seen_target_names.push(name);
+                }
             }
         }
 
@@ -259,6 +274,7 @@ fn validate_empty_exterior_overlay_target(
             idx,
             portal,
         )?;
+        debug_assert!(targets.last().is_none_or(|t| t.old_idx < entry.old_idx));
         targets.push(entry);
     }
 
