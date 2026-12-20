@@ -318,12 +318,15 @@ pub(crate) fn schedule_tail_publish_or_defer(state: Weak<State>) {
             finalize_ready_without_tail(st);
             return;
         }
-        if st.has_any_live_uploader() {
-            if !crate::decode::publish_tail_later(state) {
+        let has_uploader = st.has_any_live_uploader();
+        drop(st);
+        if has_uploader {
+            if !crate::decode::publish_tail_later(state.clone())
+                && let Some(st) = state.upgrade()
+            {
                 finalize_ready_without_tail(st);
             }
         } else {
-            drop(st);
             defer_pre_device_tail(state);
         }
     }
@@ -362,10 +365,14 @@ fn flush_pending_pre_device_tails_cold() {
                 continue;
             }
             if !state.has_any_live_uploader() {
+                drop(state);
                 requeue.push(weak);
                 continue;
             }
-            if !crate::decode::publish_tail_later(weak) {
+            drop(state);
+            if !crate::decode::publish_tail_later(weak.clone())
+                && let Some(state) = weak.upgrade()
+            {
                 finalize_ready_without_tail(state);
             }
         }

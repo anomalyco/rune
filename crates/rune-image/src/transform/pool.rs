@@ -23,9 +23,7 @@ pub(super) const MAX_WORKERS: usize = 8;
 /// Default worker concurrency cap (`available_parallelism().clamp(1, MAX_WORKERS)`).
 #[inline]
 pub(super) fn default_max_workers() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .clamp(1, MAX_WORKERS)
+    crate::decode::cached_parallelism().clamp(1, MAX_WORKERS)
 }
 
 /// Worker spawn function signature matching `rune_core::task::spawn` (injectable in tests).

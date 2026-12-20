@@ -797,3 +797,153 @@ fn wait_deferred_exits_after_uploader_unregisters_and_recovers_from_poison() {
     assert_eq!(p_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
     p_waiter.join().unwrap();
 }
+
+#[test]
+fn cached_parallelism_returns_at_least_one_and_is_stable() {
+    let n = crate::decode::cached_parallelism();
+    assert!(n >= 1);
+    assert_eq!(crate::decode::cached_parallelism(), n);
+    assert!(crate::decode::cached_parallelism_or(4) >= 1);
+}
+
+#[test]
+fn encoded_bytes_owned_borrows_without_copy_and_converts_lazily() {
+    let raw = vec![0x5Au8; 512];
+    let ptr = raw.as_ptr();
+    let owned = super::EncodedBytes::Owned(raw);
+    assert_eq!(owned.as_ptr(), ptr);
+    assert_eq!(owned.len(), 512);
+    let arc = owned.into_arc();
+    assert_eq!(arc.as_ref(), &[0x5Au8; 512][..]);
+
+    let shared_arc: Arc<[u8]> = Arc::from([1u8, 2, 3, 4].as_slice());
+    let shared_ptr = shared_arc.as_ptr();
+    let shared = super::EncodedBytes::Shared(shared_arc);
+    assert_eq!(shared.as_ptr(), shared_ptr);
+    assert_eq!(shared.into_arc().as_ptr(), shared_ptr);
+}
+
+#[test]
+fn read_regular_file_checked_max_reads_large_file_and_rejects_invalid() {
+    let dir = std::env::temp_dir().join(format!("rune-read-reg-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("payload.bin");
+    let data: Vec<u8> =
+        (0..(300 * 1024usize)).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+    std::fs::write(&path, &data).unwrap();
+
+    let got = crate::decode::read_regular_file_checked_max(&path, 512 * 1024)
+        .unwrap_or_else(|e| panic!("unexpected read error: {}", e.error));
+    assert_eq!(got, data);
+    assert!(got.capacity() >= data.len() && got.capacity() <= data.len() + 64);
+
+    let exact = crate::decode::read_regular_file_checked_max(&path, data.len() as u64)
+        .unwrap_or_else(|e| panic!("unexpected exact read error: {}", e.error));
+    assert_eq!(exact, data);
+
+    let Err(over) = crate::decode::read_regular_file_checked_max(&path, data.len() as u64 - 1)
+    else {
+        panic!("expected over-limit error");
+    };
+    assert!(over.error.0.contains("file is too large"), "unexpected: {}", over.error);
+
+    let Err(dir_err) = crate::decode::read_regular_file_checked_max(&dir, 1024) else {
+        panic!("expected directory error");
+    };
+    assert!(dir_err.error.0.contains("not a regular file"), "unexpected: {}", dir_err.error);
+
+    let Err(missing) = crate::decode::read_regular_file_checked_max(&dir.join("missing"), 1024)
+    else {
+        panic!("expected missing error");
+    };
+    assert!(missing.not_found);
+
+    #[cfg(unix)]
+    {
+        let link = dir.join("link.bin");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let linked = crate::decode::read_regular_file_checked_max(&link, 512 * 1024)
+            .unwrap_or_else(|e| panic!("unexpected symlink read error: {}", e.error));
+        assert_eq!(linked, data);
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn fail_close_guard_unblocks_waiters_and_drains_followers_on_panic() {
+    use std::sync::atomic::AtomicBool;
+
+    let root = Image::new(Arc::new(crate::State::new([0xD1; 32], crate::Pixels::new())));
+    let child = Image::new(Arc::new(crate::State::new([0xD2; 32], crate::Pixels::new())));
+    let grand = Image::new(Arc::new(crate::State::new([0xD3; 32], crate::Pixels::new())));
+
+    let rw = Arc::new(AtomicBool::new(false));
+    let cw = Arc::new(AtomicBool::new(false));
+    let gw = Arc::new(AtomicBool::new(false));
+    let mk_waker = |flag: &Arc<AtomicBool>| -> rune_core::Waker {
+        let f = Arc::clone(flag);
+        Arc::new(move || f.store(true, Ordering::Release))
+    };
+    if let crate::Followers::Decoding(list) = &mut *root.state().followers.lock().unwrap() {
+        list.push((Arc::downgrade(child.state()), mk_waker(&cw)));
+    }
+    if let crate::Followers::Decoding(list) = &mut *child.state().followers.lock().unwrap() {
+        list.push((Arc::downgrade(grand.state()), mk_waker(&gw)));
+    }
+
+    let spawn_waiter = |img: &Image| {
+        let img = img.clone();
+        let (tx, rx) = mpsc::channel();
+        let h = std::thread::spawn(move || {
+            tx.send(img.wait().map_err(|e| e.0.clone())).ok();
+        });
+        (h, rx)
+    };
+    let (hr, rxr) = spawn_waiter(&root);
+    let (hc, rxc) = spawn_waiter(&child);
+    let (hg, rxg) = spawn_waiter(&grand);
+
+    let root_weak = Arc::downgrade(root.state());
+    let root_waker = mk_waker(&rw);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = super::FailCloseGuard::new(root_weak, Some(root_waker), "simulated panic");
+        panic!("boom");
+    }));
+    assert!(res.is_err());
+
+    for (h, rx) in [(hr, rxr), (hc, rxc), (hg, rxg)] {
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Err("simulated panic".into())));
+        h.join().unwrap();
+    }
+    for img in [&root, &child, &grand] {
+        assert!(img.is_ready());
+        assert_eq!(img.state().ready_wait.state.load(Ordering::Acquire), crate::WAIT_READY);
+    }
+    assert!(rw.load(Ordering::Acquire) && cw.load(Ordering::Acquire) && gw.load(Ordering::Acquire));
+
+    let disarmed = Image::new(Arc::new(crate::State::new([0xD4; 32], crate::Pixels::new())));
+    super::FailCloseGuard::new(Arc::downgrade(disarmed.state()), None, "unused").disarm();
+    assert!(!disarmed.is_ready() && disarmed.error().is_none());
+
+    let ok_state = Arc::new(crate::State::new([0xD5; 32], crate::Pixels::new()));
+    let ok_img = Image::new(Arc::clone(&ok_state));
+    let ok_f1 = Image::new(Arc::new(crate::State::new([0xD6; 32], crate::Pixels::new())));
+    let ok_f2 = Image::new(Arc::new(crate::State::new([0xD7; 32], crate::Pixels::new())));
+    let panic_wake = rune_core::live::Wake::new(Arc::new(|| panic!("subscriber panic")));
+    let _sub = ok_f1.pixels().source.subscribe(&panic_wake);
+    let decoded = crate::mips::mip_chain(1, 1, &[1, 2, 3, 255]).unwrap();
+    ok_state.decoded.set(Ok(crate::DecodedSlot::Retained(Arc::new(decoded)))).ok();
+    ok_state.notify_wait_deferred();
+    if let crate::Followers::Decoding(list) = &mut *ok_state.followers.lock().unwrap() {
+        list.push((Arc::downgrade(ok_f1.state()), Arc::new(|| {})));
+        list.push((Arc::downgrade(ok_f2.state()), Arc::new(|| {})));
+    }
+    super::fail_close_state(ok_state, None, "tail panicked");
+    assert_eq!(ok_img.wait(), Ok([1, 1]));
+    assert_eq!(ok_f1.wait(), Ok([1, 1]));
+    assert_eq!(ok_f2.wait(), Ok([1, 1]));
+    assert_eq!(ok_img.state().ready_wait.state.load(Ordering::Acquire), crate::WAIT_READY);
+    assert_eq!(ok_f2.state().ready_wait.state.load(Ordering::Acquire), crate::WAIT_READY);
+}

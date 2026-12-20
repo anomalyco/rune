@@ -57,6 +57,7 @@ pub use raster::{RgbaImage, RgbaPixel};
 #[cfg(feature = "png")]
 pub use raster::{png_rgba_bytes, png_rgba_bytes_srgb, png_rgba8};
 
+use crate::image::EncodedBytes;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::image::Image;
 use crate::mips::{
@@ -173,33 +174,56 @@ pub(crate) fn reload_gpu_only_later(
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn enqueue_work(work: DecodeWork) -> bool {
-    let mut d = DECODING.lock().unwrap_or_else(|e| e.into_inner());
-    let seq = d.push(work);
-    let most = DECODERS.min(std::thread::available_parallelism().map_or(1, |n| n.get()));
-    if d.workers >= most {
-        return true;
+pub(crate) fn cached_parallelism_or(fallback: usize) -> usize {
+    static PARALLELISM: OnceLock<usize> = OnceLock::new();
+    match *PARALLELISM.get_or_init(|| std::thread::available_parallelism().map_or(0, |n| n.get())) { 0 => fallback, n => n }
+}
+
+/// Cached logical CPU count (at least `1`), queried once per process.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[inline]
+pub(crate) fn cached_parallelism() -> usize { cached_parallelism_or(1) }
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn fail_close_batch(items: Vec<queue::QueuedWork>, msg: &str) {
+    if items.is_empty() { return; }
+    let mut wakes = Vec::with_capacity(items.len());
+    for queued in items {
+        match queued.work {
+            DecodeWork::Job(job) => match job.target {
+                JobTarget::Image(weak) => if let Some(state) = weak.upgrade() {
+                    crate::image::fail_close_prepare(state, Some(job.waker), msg, &mut wakes);
+                },
+                JobTarget::Reload(handle) => handle.clear_reloading(),
+                JobTarget::Pixels { .. } => {}
+            },
+            DecodeWork::PublishTail(weak) => if let Some(state) = weak.upgrade() {
+                let waker = state.waker.clone();
+                crate::image::fail_close_prepare(state, waker, msg, &mut wakes);
+            },
+        }
     }
+    crate::image::fail_close_notify_all(wakes);
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn enqueue_work(work: DecodeWork) -> bool {
+    let most = DECODERS.min(cached_parallelism());
+    let mut d = DECODING.lock().unwrap_or_else(|e| e.into_inner());
+    d.push(work);
+    if d.workers >= most { return true; }
     d.workers += 1;
     drop(d);
     let err = match rune_core::task::spawn("rune-images", decode_jobs) {
         Ok(()) => return true,
         Err(err) => err,
     };
-    let mut dropped_work = None;
-    let has_worker = {
+    let (has_worker, dropped_work) = {
         let mut d = DECODING.lock().unwrap_or_else(|e| e.into_inner());
         d.workers -= 1;
-        if d.workers > 0 {
-            true
-        } else {
-            if let Some(pos) = d.pending.iter().rposition(|w| w.enqueued_seq == seq) {
-                dropped_work = Some(d.pending.swap_remove(pos).work);
-            }
-            false
-        }
+        if d.workers > 0 { (true, Vec::new()) } else { (false, std::mem::take(&mut d.pending)) }
     };
-    drop(dropped_work);
+    fail_close_batch(dropped_work, "image worker stopped");
     let severity = if has_worker {
         rune_core::diagnostic::DiagnosticSeverity::Degraded
     } else {
@@ -237,10 +261,12 @@ fn decode_jobs() {
             if respawn
                 && let Err(err) = rune_core::task::spawn("rune-images", decode_jobs)
             {
-                {
+                let stranded = {
                     let mut d = DECODING.lock().unwrap_or_else(|e| e.into_inner());
                     d.workers -= 1;
-                }
+                    if d.workers == 0 { std::mem::take(&mut d.pending) } else { Vec::new() }
+                };
+                fail_close_batch(stranded, "image worker stopped");
                 rune_core::diagnostic::emit(
                     rune_core::diagnostic::DiagnosticSubsystem::Image,
                     rune_core::diagnostic::DiagnosticSeverity::Error,
@@ -273,7 +299,9 @@ fn decode_jobs() {
         let job = match work {
             DecodeWork::PublishTail(weak) => {
                 if let Some(state) = weak.upgrade() {
+                    let guard = crate::image::FailCloseGuard::new(weak, None, "image tail publication panicked");
                     crate::gpu_upload::run_publish_tail_job(state);
+                    guard.disarm();
                 }
                 continue;
             }
@@ -317,6 +345,7 @@ fn decode_jobs() {
                     }
                     crate::image::DecodeOutcome::Followed(canonical) => {
                         enum AttachState { Decoding, AwaitingTail, Done }
+                        let guard = crate::image::FailCloseGuard::new(Arc::downgrade(&state), Some(job.waker.clone()), "image follower attach panicked");
                         let attach = {
                             let mut followers = canonical.followers.lock().unwrap_or_else(|e| e.into_inner());
                             match &mut *followers {
@@ -334,18 +363,18 @@ fn decode_jobs() {
                             }
                         };
                         match attach {
-                            AttachState::Decoding => {}
+                            AttachState::Decoding => guard.disarm(),
                             AttachState::AwaitingTail => {
                                 let pending = Image::new(state).populate_decoded_from_canonical_deferred(&canonical);
                                 drop(canonical);
+                                guard.disarm();
                                 pending.complete();
                             }
                             AttachState::Done => {
                                 let pending = Image::new(state).finish_from_canonical_pending(&canonical);
                                 drop(canonical);
-                                if let Some(pending) = pending {
-                                    pending.complete(Some(&job.waker));
-                                }
+                                guard.disarm();
+                                if let Some(pending) = pending { pending.complete(Some(&job.waker)); }
                             }
                         }
                     }
@@ -465,8 +494,17 @@ pub(crate) fn is_svg(bytes: &[u8]) -> bool {
     bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'<')
 }
 
+#[cfg(all(unix, any(feature = "avif", feature = "heif")))]
+const UNIX_O_NONBLOCK: Option<i32> = Some(libc::O_NONBLOCK);
+#[cfg(all(unix, not(any(feature = "avif", feature = "heif")), target_vendor = "apple"))]
+const UNIX_O_NONBLOCK: Option<i32> = Some(0x0004);
+#[cfg(all(unix, not(any(feature = "avif", feature = "heif")), any(target_os = "linux", target_os = "android"), any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm", target_arch = "aarch64", target_arch = "riscv64")))]
+const UNIX_O_NONBLOCK: Option<i32> = Some(0x0800);
+#[cfg(all(unix, not(any(feature = "avif", feature = "heif", target_vendor = "apple", all(any(target_os = "linux", target_os = "android"), any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm", target_arch = "aarch64", target_arch = "riscv64"))))))]
+const UNIX_O_NONBLOCK: Option<i32> = None;
+
 /// Reads a regular file up to [`MAX_ALLOC`] bytes, refusing directories, FIFOs, sockets and
-/// device files before and after opening so a special file cannot block or exhaust memory.
+/// device files (opening with `O_NONBLOCK` + `fstat` where supported) so special files cannot block.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn read_regular_file(path: &std::path::Path) -> Result<Vec<u8>, ImageError> {
     read_regular_file_checked(path).map_err(|f| f.error)
@@ -480,22 +518,35 @@ pub(crate) fn read_regular_file_checked(path: &std::path::Path) -> Result<Vec<u8
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn read_regular_file_checked_max(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, DecodeFailure> {
     use std::io::Read;
+    const MAX_PREALLOC: usize = 16 * 1024 * 1024;
     #[cfg(any(test, feature = "test-hooks"))]
     crate::ktx2::note_fs_op_on_current_thread();
     let err = |e: std::io::Error| {
         let msg = format!("{}: {e}", path.display());
         if e.kind() == std::io::ErrorKind::NotFound { DecodeFailure::not_found(msg) } else { DecodeFailure::from(ImageError(msg)) }
     };
-    let meta = std::fs::metadata(path).map_err(err)?;
-    if !meta.is_file() { return Err(DecodeFailure::from(ImageError(format!("{}: not a regular file", path.display())))); }
-    if meta.len() > max_bytes { return Err(DecodeFailure::from(ImageError(format!("{}: file is too large", path.display())))); }
-    let file = std::fs::File::open(path).map_err(err)?;
+    let not_reg = || DecodeFailure::from(ImageError(format!("{}: not a regular file", path.display())));
+    let too_large = || DecodeFailure::from(ImageError(format!("{}: file is too large", path.display())));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    let nonblocking = if let Some(f) = UNIX_O_NONBLOCK { std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, f); true } else { false };
+    #[cfg(not(unix))]
+    let nonblocking = false;
+    if !nonblocking {
+        let meta = std::fs::metadata(path).map_err(err)?;
+        if !meta.is_file() { return Err(not_reg()); }
+        if meta.len() > max_bytes { return Err(too_large()); }
+    }
+    let file = opts.open(path).map_err(err)?;
     let handle_meta = file.metadata().map_err(err)?;
-    if !handle_meta.is_file() { return Err(DecodeFailure::from(ImageError(format!("{}: not a regular file", path.display())))); }
-    let cap = handle_meta.len().min(max_bytes) as usize;
-    let mut out = Vec::with_capacity(cap.min(64 * 1024));
+    if !handle_meta.is_file() { return Err(not_reg()); }
+    if handle_meta.len() > max_bytes { return Err(too_large()); }
+    let cap = usize::try_from(handle_meta.len().min(max_bytes)).unwrap_or(MAX_PREALLOC).min(MAX_PREALLOC);
+    let mut out = Vec::new();
+    if out.try_reserve_exact(cap).is_err() { return Err(too_large()); }
     file.take(max_bytes.saturating_add(1)).read_to_end(&mut out).map_err(err)?;
-    if out.len() as u64 > max_bytes { return Err(DecodeFailure::from(ImageError(format!("{}: file is too large", path.display())))); }
+    if out.len() as u64 > max_bytes { return Err(too_large()); }
     Ok(out)
 }
 
@@ -527,14 +578,33 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded, ImageError> {
     decode_with_limits_alive(Arc::from(bytes), ImageLimits::new(), &|| true).expect("always alive")
 }
 
+fn may_be_animated(bytes: &[u8]) -> bool {
+    #[cfg(all(any(feature = "animated", test), not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
+    if bytes.starts_with(b"GIF8") { return true; }
+    #[cfg(all(any(feature = "animated", test), not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
+    if bytes.len() >= 21 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" && &bytes[12..16] == b"VP8X" && (bytes[20] & 0x02) != 0 { return true; }
+    #[cfg(feature = "png")]
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let mut pos = 8usize;
+        while pos + 12 <= bytes.len() {
+            let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
+            let Some(next) = (pos + 12).checked_add(len).filter(|&n| n <= bytes.len()) else { break };
+            match &bytes[pos + 4..pos + 8] { b"acTL" => return true, b"IDAT" | b"IEND" => break, _ => pos = next }
+        }
+    }
+    #[cfg(not(any(feature = "png", all(any(feature = "animated", test), not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")))))]
+    let _ = bytes;
+    false
+}
+
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn decode_scaled(bytes: &[u8], max_px: u32) -> Result<Decoded, ImageError> {
-    decode_alive(Arc::from(bytes), Some(ResizeTarget::max_square(max_px)), ImageLimits::new(), &crate::cache::SvgFontSnapshot::empty(), &|| true).expect("always alive")
+    decode_alive(EncodedBytes::Shared(Arc::from(bytes)), Some(ResizeTarget::max_square(max_px)), ImageLimits::new(), &crate::cache::SvgFontSnapshot::empty(), &|| true).expect("always alive")
 }
 
 pub(crate) fn decode_with_limits_alive(bytes: Arc<[u8]>, limits: ImageLimits, alive: &dyn Fn() -> bool) -> Option<Result<Decoded, ImageError>> {
-    decode_alive(bytes, None, limits, &crate::cache::SvgFontSnapshot::empty(), alive)
+    decode_alive(EncodedBytes::Shared(bytes), None, limits, &crate::cache::SvgFontSnapshot::empty(), alive)
 }
 
 fn finish_rgba_decoded_alive(
@@ -568,7 +638,7 @@ fn finish_rgba_decoded_alive(
 }
 
 pub(crate) fn decode_alive(
-    bytes: Arc<[u8]>,
+    bytes: EncodedBytes,
     resize: Option<ResizeTarget>,
     limits: ImageLimits,
     svg_fonts: &crate::cache::SvgFontSnapshot,
@@ -626,9 +696,9 @@ pub(crate) fn decode_alive(
         return finish_rgba_decoded_alive(w, h, rgba, gamut, resize, limits, alive);
     }
     let raster = {
-        let bytes: Arc<[u8]> = if bytes.starts_with(b"icns") {
+        let mut bytes = if bytes.starts_with(b"icns") {
             match icns_png_with_limits(&bytes, src_limits) {
-                Ok(b) => Arc::from(b),
+                Ok(b) => EncodedBytes::Shared(Arc::from(b)),
                 Err(e) => return Some(Err(e)),
             }
         } else {
@@ -641,6 +711,7 @@ pub(crate) fn decode_alive(
         if let Some(target) = resize
             && target.preserve_intrinsic
             && (limits.first_frame_only() || limits.stream_animations_over().is_none())
+            && may_be_animated(&bytes)
         {
             match animated::decode_first_frame_rgba(&bytes, src_limits) {
                 animated::AnimatedFirstFrame::Done(Ok((w, h, rgba, gamut))) => {
@@ -652,6 +723,7 @@ pub(crate) fn decode_alive(
         }
         if (resize.is_none() || !resize.is_some_and(|r| r.preserve_intrinsic) || limits.stream_animations_over().is_some())
             && (limits.first_frame_only() || resize.is_none() || limits.stream_animations_over().is_some())
+            && may_be_animated(&bytes)
         {
             let orig_size = resize.filter(|r| r.preserve_intrinsic).and_then(|_| {
                 crate::probe::probe_raster(&bytes, limits)
@@ -665,7 +737,8 @@ pub(crate) fn decode_alive(
                 }
                 _ => max_px,
             };
-            match animated::decode_with_limits(&bytes, anim_max_px, limits, alive) {
+            let shared = bytes.into_arc();
+            match animated::decode_with_limits(&shared, anim_max_px, limits, alive) {
                 animated::AnimatedDecode::Done(mut res) => {
                     if let (Ok(decoded), Some([ow, oh])) = (&mut res, orig_size)
                         && decoded.intrinsic.is_none()
@@ -675,7 +748,7 @@ pub(crate) fn decode_alive(
                     return Some(res);
                 }
                 animated::AnimatedDecode::Cancelled => return None,
-                animated::AnimatedDecode::NotAnimated => {}
+                animated::AnimatedDecode::NotAnimated => bytes = EncodedBytes::Shared(shared),
             }
         }
         if !alive() { return None; }
@@ -777,5 +850,63 @@ mod unwind_tests {
             "decoder slots leaked after panicking wakers"
         );
         assert_eq!(img.wait(), Ok([1, 1]));
+    }
+
+    #[test]
+    fn fail_close_batch_is_two_phase_and_animation_sniff_skips_stills() {
+        let a = Image::new(Arc::new(State::new([0xE9; 32], crate::Pixels::new())));
+        let b = Image::new(Arc::new(State::new([0xEA; 32], crate::Pixels::new())));
+        let b_for_waker = b.clone();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let waker_a: rune_core::Waker = Arc::new(move || {
+            let ready = b_for_waker.state().decoded.get().is_some()
+                && b_for_waker.state().ready_wait.state.load(std::sync::atomic::Ordering::Acquire) == crate::WAIT_READY;
+            if !ready {
+                seen_tx.send((None, Err(mpsc::RecvTimeoutError::Timeout))).ok();
+                return;
+            }
+            let same = Some(b_for_waker.wait().map_err(|e| e.0.clone()));
+            let b_ext = b_for_waker.clone();
+            let (etx, erx) = mpsc::channel();
+            let h = std::thread::spawn(move || { etx.send(b_ext.wait().map_err(|e| e.0.clone())).ok(); });
+            let ext = match erx.recv_timeout(Duration::from_secs(5)) {
+                Ok(res) => { h.join().ok(); Ok(res) }
+                Err(err) => Err(err),
+            };
+            seen_tx.send((same, ext)).ok();
+        });
+        let b_woke = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let b_woke_c = Arc::clone(&b_woke);
+        let mk = |img: &Image, waker: rune_core::Waker, seq: u64| queue::QueuedWork {
+            work: DecodeWork::Job(Job {
+                target: JobTarget::Image(Arc::downgrade(img.state())),
+                input: Input::Encoded(Arc::from(b"".as_slice())),
+                svg_fonts: crate::cache::SvgFontSnapshot::empty(),
+                waker,
+                ktx2_register: None,
+            }),
+            enqueued_seq: seq,
+        };
+        fail_close_batch(vec![
+            mk(&a, waker_a, 1),
+            mk(&b, Arc::new(move || b_woke_c.store(true, std::sync::atomic::Ordering::Release)), 2),
+        ], "image worker stopped");
+        let (same, ext) = seen_rx.recv_timeout(Duration::from_secs(5)).expect("waker_a must run");
+        assert_eq!(same, Some(Err("image worker stopped".into())), "B must already be WAIT_READY before waker_a");
+        assert_eq!(ext, Ok(Err("image worker stopped".into())), "external B.wait() must not time out inside waker_a");
+        assert!(b_woke.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(a.state().ready_wait.state.load(std::sync::atomic::Ordering::Acquire), crate::WAIT_READY);
+        assert_eq!(b.state().ready_wait.state.load(std::sync::atomic::Ordering::Acquire), crate::WAIT_READY);
+        assert_eq!(a.wait(), Err(&ImageError("image worker stopped".into())));
+
+        assert!(!may_be_animated(b"\xff\xd8\xff\xe0"));
+        assert!(!may_be_animated(b"RIFF\x10\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00"));
+        assert!(!may_be_animated(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x00IDAT\x00\x00\x00\x00"));
+        #[cfg(feature = "png")]
+        assert!(may_be_animated(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x00acTL\x00\x00\x00\x00"));
+        #[cfg(feature = "webp")]
+        assert!(may_be_animated(b"RIFF\x10\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02"));
+        #[cfg(feature = "gif")]
+        assert!(may_be_animated(b"GIF89a"));
     }
 }
