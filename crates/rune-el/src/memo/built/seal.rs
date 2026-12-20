@@ -28,6 +28,7 @@ fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
 
 impl SealFlags {
     #[doc(hidden)] pub const EMPTY: Self = Self(0);
+    const ALL: Self = Self(u16::MAX);
     pub const FOCUSED_INPUT: Self = Self(1 << 0);
     #[doc(hidden)] pub const DUPLICATE_KEYS: Self = Self(1 << 1);
     pub const HAS_PORTAL: Self = Self(1 << 2);
@@ -480,10 +481,65 @@ fn scan_portal_content_flags(
     }
 }
 
+pub(super) struct DeferredHandlers {
+    handlers: crate::cold::Cold<crate::el::Handlers>,
+    shared: crate::cold::Cold<crate::el::Handlers>,
+    shared_mid: bool,
+    shared_rare: bool,
+}
+
+pub(super) enum SealWork<'a> {
+    Children(std::slice::IterMut<'a, El>, SealFlags),
+    Portals(std::slice::IterMut<'a, crate::el::portal::PortalEntry>, SealFlags),
+    Handlers(DeferredHandlers),
+}
+
+#[inline]
+fn account_handlers(
+    h: &crate::el::Handlers,
+    shared: Option<&crate::el::Handlers>,
+    shared_mid: bool,
+    shared_rare: bool,
+    closure_seen: &mut rune_core::HashSet<usize>,
+) -> (usize, usize) {
+    if let Some(sh) = shared {
+        // Pre-seed shared closure pointers so CoW-cloned `Handlers` never double-count
+        // closures inherited from a wrapped inner memo.
+        let _ = sh.seal_heap_bytes(false, false, closure_seen);
+    }
+    h.seal_heap_bytes(shared_mid, shared_rare, closure_seen)
+}
+
+#[inline]
+fn push_seal_portal_descendants<'a>(
+    el: &'a mut El,
+    mask: SealFlags,
+    deferred_handlers: Option<DeferredHandlers>,
+    work: &mut Vec<SealWork<'a>>,
+) {
+    // LIFO order runs `p.portals` -> deferred host `handlers` -> `el.children`, matching the
+    // original recursive `seal_memo_el` order for `closure_seen` deduplication.
+    if !el.children.is_empty() {
+        work.push(SealWork::Children(el.children.iter_mut(), mask));
+    }
+    if let Some(deferred) = deferred_handlers {
+        work.push(SealWork::Handlers(deferred));
+    }
+    if let Some(r) = el.cold.rare_get_mut_if_some()
+        && let Some(p) = r.portal.as_deref_mut()
+        && !p.portals.is_empty()
+    {
+        work.push(SealWork::Portals(
+            p.portals.iter_mut(),
+            mask.intersect(SealFlags::PORTAL_PROPAGATE),
+        ));
+    }
+}
+
 /// Single-pass subtree sealing for [`Built::new`](super::Built::new): prekeys plain text shapes
 /// at `scale`, shrinks immutable `Vec` / `String` doubling slack on uniquely owned containers,
 /// checks duplicate sibling keys, computes every cached subtree flag, and accumulates
-/// `(own_heap_bytes, max_nested_subtree_bytes)` in one DFS walk.
+/// `(own_heap_bytes, max_nested_subtree_bytes)` in one iterative DFS walk.
 ///
 /// Excludes `size_of::<El>()` for `el` itself (counted by the enclosing `Box<[El]>` / `Vec<El>`
 /// or `Built`) and skips root allocations shared by pointer identity with an inner memo
@@ -494,6 +550,94 @@ fn scan_portal_content_flags(
 /// overwritten with `0` when owned by a wrapped or nested inner memo); callers sum its values once
 /// after sealing the whole `Built`. Uniquely owned tails are charged directly without touching
 /// `shared_extra_seen`.
+///
+/// Reuses `work` across siblings and traverses children and uniquely owned inline portal entries
+/// iteratively so deep element chains (e.g. Markdown's 510-blockquote cap -> ~1,020 nested `El`s)
+/// stay `O(1)` in call stack even when `rune-el` compiles at `opt-level = 0` in tests.
+pub(super) fn seal_memo_el_with<'a>(
+    el: &'a mut El,
+    scale: f32,
+    shared_root: Option<&El>,
+    hashes: &mut Vec<u64>,
+    closure_seen: &mut rune_core::HashSet<usize>,
+    shared_extra_seen: &mut rune_core::HashMap<usize, usize>,
+    work: &mut Vec<SealWork<'a>>,
+) -> SubtreeSeal {
+    work.clear();
+    let mut cur = el;
+    let mut shared = shared_root;
+    let mut mask = SealFlags::ALL;
+    let mut total = SubtreeSeal::default();
+    loop {
+        let (ns, has_portals, deferred_handlers) = seal_memo_node(
+            cur,
+            scale,
+            shared,
+            hashes,
+            closure_seen,
+            shared_extra_seen,
+        );
+        shared = None;
+        total.flags = total.flags.union(ns.flags.intersect(mask));
+        total.own_bytes = total.own_bytes.saturating_add(ns.own_bytes);
+        total.closure_extra = total.closure_extra.saturating_add(ns.closure_extra);
+        total.max_sub = total.max_sub.max(ns.max_sub);
+        if has_portals {
+            push_seal_portal_descendants(cur, mask, deferred_handlers, work);
+        } else {
+            debug_assert!(deferred_handlers.is_none());
+            if let Some((first, rest)) = cur.children.split_first_mut() {
+                if !rest.is_empty() {
+                    work.push(SealWork::Children(rest.iter_mut(), mask));
+                }
+                cur = first;
+                continue;
+            }
+        }
+        let mut next_item = None;
+        while let Some(task) = work.pop() {
+            match task {
+                SealWork::Children(mut it, next_mask) => {
+                    if let Some(child) = it.next() {
+                        if !it.as_slice().is_empty() {
+                            work.push(SealWork::Children(it, next_mask));
+                        }
+                        next_item = Some((child, next_mask));
+                        break;
+                    }
+                }
+                SealWork::Portals(mut it, next_mask) => {
+                    if let Some(entry) = it.next() {
+                        if !it.as_slice().is_empty() {
+                            work.push(SealWork::Portals(it, next_mask));
+                        }
+                        next_item = Some((&mut entry.content, next_mask));
+                        break;
+                    }
+                }
+                SealWork::Handlers(deferred) => {
+                    if let Some(h) = deferred.handlers.get() {
+                        let (own, extra) = account_handlers(
+                            h,
+                            deferred.shared.get(),
+                            deferred.shared_mid,
+                            deferred.shared_rare,
+                            closure_seen,
+                        );
+                        total.own_bytes = total.own_bytes.saturating_add(own);
+                        total.closure_extra = total.closure_extra.saturating_add(extra);
+                    }
+                }
+            }
+        }
+        let Some((next_el, next_mask)) = next_item else {
+            return total;
+        };
+        cur = next_el;
+        mask = next_mask;
+    }
+}
+
 #[doc(hidden)] pub fn seal_memo_el(
     el: &mut El,
     scale: f32,
@@ -502,6 +646,18 @@ fn scan_portal_content_flags(
     closure_seen: &mut rune_core::HashSet<usize>,
     shared_extra_seen: &mut rune_core::HashMap<usize, usize>,
 ) -> SubtreeSeal {
+    let mut work = Vec::new();
+    seal_memo_el_with(el, scale, shared_root, hashes, closure_seen, shared_extra_seen, &mut work)
+}
+
+fn seal_memo_node(
+    el: &mut El,
+    scale: f32,
+    shared_root: Option<&El>,
+    hashes: &mut Vec<u64>,
+    closure_seen: &mut rune_core::HashSet<usize>,
+    shared_extra_seen: &mut rune_core::HashMap<usize, usize>,
+) -> (SubtreeSeal, bool, Option<DeferredHandlers>) {
     // Prekey plain, non-input, non-cased text shapes at `scale` while uniquely owned.
     if el.cold.input.is_none()
         && let Some(t) = el.text.as_ref()
@@ -536,9 +692,9 @@ fn scan_portal_content_flags(
     }
 
     let mut flags = SealFlags::EMPTY;
-    let mut portal_bytes = 0usize;
     let mut closure_extra = 0usize;
-    let mut max_sub = el.cold.memo_ref().map_or(0, |b| b.max_subtree_bytes);
+    let max_sub = el.cold.memo_ref().map_or(0, |b| b.max_subtree_bytes);
+    let mut seal_portals = false;
     let (cold_shared, cold_rare_shared) = {
         let shared = shared_root.or_else(|| el.cold.memo_ref().map(|b| &b.root));
         let cs = shared.is_some_and(|r| crate::el::ElColdSlot::cold_ptr_eq(&el.cold, &r.cold));
@@ -563,13 +719,7 @@ fn scan_portal_content_flags(
                 if p.portals.capacity() > p.portals.len() {
                     p.portals.shrink_to_fit();
                 }
-                for entry in &mut p.portals {
-                    let ps = seal_memo_el(&mut entry.content, scale, None, hashes, closure_seen, shared_extra_seen);
-                    flags = flags.union(ps.flags.intersect(SealFlags::PORTAL_PROPAGATE));
-                    portal_bytes = portal_bytes.saturating_add(ps.own_bytes);
-                    closure_extra = closure_extra.saturating_add(ps.closure_extra);
-                    max_sub = max_sub.max(ps.max_sub);
-                }
+                seal_portals = true;
             }
         } else if let Some(c) = el.cold.get()
             && let Some(p) = c.portal.as_deref()
@@ -695,6 +845,7 @@ fn scan_portal_content_flags(
             }
         }
     }
+    let mut deferred_handlers = None;
     if let Some(h) = el.handlers.get() {
         if h.rare_get().is_some_and(|r| r.modal.is_some()) {
             flags.insert_if(SealFlags::NOT_REUSABLE, true);
@@ -714,14 +865,26 @@ fn scan_portal_content_flags(
                         )
                     })
                 });
-            if let Some(sh) = shared.and_then(|r| r.handlers.get()) {
-                // Pre-seed shared closure pointers so CoW-cloned `Handlers` never double-count
-                // closures inherited from a wrapped inner memo.
-                let _ = sh.seal_heap_bytes(false, false, closure_seen);
+            if seal_portals {
+                // Defer host handler accounting until after uniquely owned `p.portals` finish
+                // sealing so `closure_seen` deduplication matches the original recursive walk.
+                deferred_handlers = Some(DeferredHandlers {
+                    handlers: el.handlers.clone(),
+                    shared: shared.map_or(crate::cold::Cold::NONE, |r| r.handlers.clone()),
+                    shared_mid,
+                    shared_rare,
+                });
+            } else {
+                let (own, extra) = account_handlers(
+                    h,
+                    shared.and_then(|r| r.handlers.get()),
+                    shared_mid,
+                    shared_rare,
+                    closure_seen,
+                );
+                bytes = bytes.saturating_add(own);
+                closure_extra = closure_extra.saturating_add(extra);
             }
-            let (own, extra) = h.seal_heap_bytes(shared_mid, shared_rare, closure_seen);
-            bytes = bytes.saturating_add(own);
-            closure_extra = closure_extra.saturating_add(extra);
         }
     }
     if let Some(c) = el.cold.get() {
@@ -759,9 +922,7 @@ fn scan_portal_content_flags(
             }
         }
         if !cold_shared {
-            bytes = bytes
-                .saturating_add(cold_heap_bytes(c, cold_rare_shared))
-                .saturating_add(portal_bytes);
+            bytes = bytes.saturating_add(cold_heap_bytes(c, cold_rare_shared));
         }
     }
 
@@ -775,20 +936,16 @@ fn scan_portal_content_flags(
         }
     }
 
-    for child in &mut el.children {
-        let cs = seal_memo_el(child, scale, None, hashes, closure_seen, shared_extra_seen);
-        flags = flags.union(cs.flags);
-        bytes = bytes.saturating_add(cs.own_bytes);
-        closure_extra = closure_extra.saturating_add(cs.closure_extra);
-        max_sub = max_sub.max(cs.max_sub);
-    }
-
-    SubtreeSeal {
-        flags,
-        own_bytes: bytes,
-        closure_extra,
-        max_sub,
-    }
+    (
+        SubtreeSeal {
+            flags,
+            own_bytes: bytes,
+            closure_extra,
+            max_sub,
+        },
+        seal_portals,
+        deferred_handlers,
+    )
 }
 
 #[cfg(test)]
@@ -1315,5 +1472,79 @@ mod tests {
         scan_portal_content_flags(&empty_el, &mut full_flags, &mut visited);
         assert!(visited.is_none());
         assert_eq!(full_flags.0, SealFlags::PORTAL_PROPAGATE.0);
+    }
+
+    #[test]
+    fn seal_memo_handles_deep_nesting_and_portal_flag_masks_iteratively() {
+        const POPOVERS: crate::el::OverlayTarget = crate::el::OverlayTarget::new("deep-popovers");
+
+        let mut tree = el().portal(
+            POPOVERS,
+            col()
+                .child(el().key("dup"))
+                .child(el().key("dup"))
+                .child(el().overlay_target(POPOVERS))
+                .child(el().bind_path(|_, _| {})),
+        );
+        for _ in 0..2_048 {
+            tree = crate::el::row().child(el()).child(col().child(tree));
+        }
+        let (built, _) = super::super::Built::new(tree, 1.0, false, None);
+        assert!(built.has_portal);
+        assert!(built.has_path_bind);
+        assert!(!built.has_overlay_target);
+        assert!(!built.children.duplicate_keys);
+        assert!(!built.reusable);
+        assert!(built.own_bytes >= 2_048 * 3 * std::mem::size_of::<El>());
+    }
+
+    #[test]
+    fn seal_memo_accounts_portals_before_host_handlers_before_children() {
+        const POPOVERS: crate::el::OverlayTarget = crate::el::OverlayTarget::new("order-popovers");
+
+        let payload = [9u8; 256];
+        let shared_press = el().on_press(move |_: &mut ()| {
+            std::hint::black_box(payload);
+        });
+        let rc_hdr = 2 * std::mem::size_of::<usize>();
+        let portal_first = (rc_hdr + 256) - CLOSURE_BOX_BYTES;
+        let host_first = (2 * rc_hdr + 256) - 2 * CLOSURE_BOX_BYTES;
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!((portal_first, host_first), (208, 160));
+
+        // Portal shares the host's 256 B `on_press` while the host also adds an empty
+        // `on_secondary_press`: portal seals first (`208` B on 64-bit, not `160` B).
+        let host_with_portal = shared_press
+            .clone()
+            .on_secondary_press(|_: &mut (), _, _| {})
+            .portal(POPOVERS, shared_press.clone());
+        let (nested_portal_built, _) =
+            super::super::Built::new(col().child(host_with_portal.clone()), 1.0, false, None);
+        assert_eq!(nested_portal_built.closure_extra_bytes, portal_first);
+        let (root_portal_built, _) =
+            super::super::Built::new(host_with_portal, 1.0, false, None);
+        assert_eq!(root_portal_built.closure_extra_bytes, portal_first);
+
+        // Wrapped inner memo placeholder with an added portal still seals the portal before
+        // pre-seeding the inner memo's shared handlers and accounting the host's handlers.
+        let (inner, _) = super::super::Built::new(shared_press.clone(), 1.0, false, None);
+        let wrapped_portal = inner
+            .placeholder(None)
+            .on_secondary_press(|_: &mut (), _, _| {})
+            .portal(POPOVERS, shared_press.clone());
+        let (wrapped_built, _) =
+            super::super::Built::new(col().child(wrapped_portal), 1.0, false, None);
+        assert_eq!(wrapped_built.closure_extra_bytes, portal_first);
+
+        // With an empty portal and `shared_press` on a child, deferred host handlers still run
+        // before `el.children` (`160` B on 64-bit, not `208` B).
+        let host_then_child = shared_press
+            .clone()
+            .on_secondary_press(|_: &mut (), _, _| {})
+            .portal(POPOVERS, el())
+            .child(shared_press);
+        let (host_child_built, _) =
+            super::super::Built::new(col().child(host_then_child), 1.0, false, None);
+        assert_eq!(host_child_built.closure_extra_bytes, host_first);
     }
 }
