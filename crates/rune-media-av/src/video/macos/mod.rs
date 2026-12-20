@@ -580,20 +580,29 @@ fn tick() {
     // waker starting a newly created clip) sets `AUDIO_BUSY` back to `true` and is not overwritten
     // by a stale `false`.
     AUDIO_BUSY.store(false, Ordering::SeqCst);
-    let mut busy = false;
+    let mut any_busy = false;
     for clip in &live_audio_clips() {
-        busy |= step_audio(clip);
-        clip.settle(true);
+        // Isolate each clip so a panicking waker in `settle` (or `step_audio`) cannot skip
+        // remaining clips or prevent `AUDIO_BUSY` from being republished.
+        let Ok(still_busy) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step_audio(clip)))
+        else {
+            any_busy = true;
+            continue;
+        };
+        let settled =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| clip.settle(true))).is_ok();
+        any_busy |= still_busy || !settled;
     }
-    if busy {
+    if any_busy {
         AUDIO_BUSY.store(true, Ordering::SeqCst);
     }
 }
 
 extern "C" fn tick_trampoline(_: *mut std::ffi::c_void) {
-    if std::panic::catch_unwind(tick).is_err() {
-        eprintln!("rune: audio tick panicked");
-    }
+    // Catch panics before returning across `extern "C"` into libdispatch (which would abort), and
+    // avoid `eprintln!` here because stderr writes can panic on a closed pipe.
+    std::panic::catch_unwind(tick).ok();
     // SeqCst throughout: each side stores one flag, then loads the other.
     if AUDIO_BUSY.load(Ordering::SeqCst) {
         schedule_tick();

@@ -219,13 +219,13 @@ pub enum ReconnectDecision {
 
 /// Event-driven cancellation signal with a lock-free fast path.
 ///
-/// [`Self::cancel`] locks its mutex before setting the flag and calling
-/// [`std::sync::Condvar::notify_all`] so a concurrent waiter in [`Self::wait_timeout`] cannot
-/// observe `false` and miss the wakeup.
+/// [`Self::cancel`] locks its mutex, increments a wrapping cancellation epoch, sets the flag, and
+/// calls [`std::sync::Condvar::notify_all`] so a concurrent waiter in [`Self::wait_timeout`]
+/// cannot miss the wakeup even if [`Self::reset`] clears the flag before it reacquires the mutex.
 pub(super) struct CancelSignal {
     cancelled: AtomicBool,
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    gate: Mutex<()>,
+    gate: Mutex<u64>,
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     cv: Condvar,
 }
@@ -237,17 +237,19 @@ impl CancelSignal {
         Self {
             cancelled: AtomicBool::new(false),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            gate: Mutex::new(()),
+            gate: Mutex::new(0),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             cv: Condvar::new(),
         }
     }
 
-    /// Marks the signal cancelled and wakes every thread waiting in [`Self::wait_timeout`].
+    /// Marks the signal cancelled, increments the cancellation epoch, and wakes every thread
+    /// waiting in [`Self::wait_timeout`].
     pub(super) fn cancel(&self) {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
-            let _guard = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut guard = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            *guard = guard.wrapping_add(1);
             self.cancelled.store(true, Ordering::Release);
             self.cv.notify_all();
         }
@@ -279,7 +281,8 @@ impl CancelSignal {
     }
 
     /// Sleeps up to `duration` without polling, returning `false` if cancelled before or during
-    /// the wait, and `true` once `duration` elapses while uncancelled.
+    /// the wait (including when [`Self::reset`] runs before this waiter reacquires the mutex), and
+    /// `true` once `duration` elapses while uncancelled.
     #[must_use]
     pub(super) fn wait_timeout(&self, duration: Duration) -> bool {
         if self.is_cancelled() {
@@ -292,8 +295,9 @@ impl CancelSignal {
             }
             let deadline = now().checked_add(duration);
             let mut guard = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            let start_epoch = *guard;
             loop {
-                if self.is_cancelled() {
+                if self.is_cancelled() || *guard != start_epoch {
                     return false;
                 }
                 guard = match deadline {

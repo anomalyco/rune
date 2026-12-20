@@ -161,9 +161,7 @@ fn rune_device() -> Option<Arc<gpu::Device>> {
                 {
                     return None;
                 }
-                if crate::native_surface::windows::wait_presenting_device(remaining).is_none() {
-                    return None;
-                }
+                crate::native_surface::windows::wait_presenting_device(remaining)?;
             }
         }
     }
