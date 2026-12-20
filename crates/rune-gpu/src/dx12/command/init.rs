@@ -538,9 +538,7 @@ pub(crate) fn build_lazy_init_preamble(
             "CreateCommandAllocator(lazy_init_preamble)",
             "CreateCommandList(lazy_init_preamble)",
         )?;
-        for &buf in &bufs {
-            zero_buffers_direct(device, ring, list, &[buf], shadow, &mut scratch.retained)?;
-        }
+        zero_buffers_direct(device, ring, list, bufs.iter().copied(), shadow, &mut scratch.retained)?;
         for task in tasks {
             if let Some(view) = task.view {
                 emit_clear_direct(list, task.texture, &view, task.mip, task.layer, task.dsv_flags, shadow);

@@ -347,6 +347,10 @@ struct UploadRingInner {
 /// Persistently mapped `D3D12_HEAP_TYPE_UPLOAD` slab ring recycled by completed `u64` serial.
 pub struct UploadRing {
     inner: Mutex<UploadRingInner>,
+    /// Lazily created immutable OS-zeroed `ZERO_BUFFER_CHUNK`-byte `DEFAULT` buffer in `COMMON`
+    /// state (implicitly promoted to `COPY_SOURCE` on read and decayed back to `COMMON` at
+    /// `ExecuteCommandLists`) shared by buffer and texture zero-initialization.
+    zero_buffer: Mutex<Option<ID3D12Resource>>,
     /// Mirrors `!inner.staged.is_empty()` (updated strictly under `inner`).
     has_staged: AtomicBool,
     /// Mirrors `!inner.active.is_empty() || !inner.in_flight.is_empty()` (updated strictly under
@@ -369,6 +373,7 @@ impl UploadRing {
                 total_map_calls: 0,
                 total_uploads: 0,
             }),
+            zero_buffer: Mutex::new(None),
             has_staged: AtomicBool::new(false),
             has_active_or_in_flight: AtomicBool::new(false),
             #[cfg(test)]
@@ -376,6 +381,57 @@ impl UploadRing {
             #[cfg(test)]
             last_barrier_count: AtomicUsize::new(0),
         })
+    }
+
+    /// Returns a cloned handle to the shared, immutable, OS-zeroed `ZERO_BUFFER_CHUNK`-byte
+    /// `DEFAULT` buffer in `COMMON` state, lazily creating it once per ring.
+    pub(super) fn get_or_create_zero_buffer(
+        &self,
+        device: &ID3D12Device,
+    ) -> Result<ID3D12Resource, Dx12Error> {
+        let mut guard = self.zero_buffer.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(resource) = guard.as_ref() {
+            return Ok(resource.clone());
+        }
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: super::zero::ZERO_BUFFER_CHUNK,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let mut raw: Option<ID3D12Resource> = None;
+        // SAFETY: committed `DEFAULT` buffer with `D3D12_HEAP_FLAG_NONE` (omitting
+        // `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`), so WDDM guarantees zero-initialized backing pages
+        // before first GPU access. Buffers start in `D3D12_RESOURCE_STATE_COMMON` (avoiding
+        // `CREATERESOURCE_STATE_IGNORED` #1328) and implicitly promote to `COPY_SOURCE` and decay
+        // back to `COMMON` at `ExecuteCommandLists` across Direct, Compute, and Copy queues.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut raw,
+            )
+        }
+        .map_err(|e| Dx12Error::from_win("CreateCommittedResource(ZeroBuffer)", &e))?;
+        let resource = raw.ok_or_else(|| Dx12Error::OutOfMemory("null ZeroBuffer".into()))?;
+        *guard = Some(resource.clone());
+        Ok(resource)
+    }
+
+    /// Drops the cached `DEFAULT` zero buffer outside its mutex (used on device loss).
+    pub(crate) fn release_zero_buffer(&self) {
+        let dropped = self.zero_buffer.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(dropped);
     }
 
     #[inline]

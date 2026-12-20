@@ -1,5 +1,10 @@
 //! Zero-initialization helpers for recycled DX12 placed `DEFAULT` buffers and non-RT/DS textures,
-//! plus upload-backed full-subresource texture clears when no RTV/DSV descriptor exists.
+//! plus copy-backed full-subresource texture clears when no RTV/DSV descriptor exists.
+//!
+//! Copies source from the shared, immutable, OS-zeroed `256 KiB` `DEFAULT` VRAM buffer owned by
+//! [`UploadRing`] (eliminating CPU write-combined `memset(0)` and `UploadRing` slab churn), with
+//! an `UploadRing` fallback only for pathological rows wider than `256 KiB` or oversized
+//! depth/stencil planes that D3D12 requires copying as a single full subresource.
 
 #![allow(unsafe_code)]
 
@@ -14,14 +19,133 @@ use super::{
     resolve_dx12_texture_copy, resolve_texture_copy_plane, subsampled_mip_extent,
 };
 
-/// Upper bound on a single zero-fill upload slice; larger ranges repeat copies from one slice.
-const ZERO_BUFFER_CHUNK: u64 = 256 * 1024;
+/// Size in bytes of the shared immutable OS-zeroed `DEFAULT` zero buffer (`256 KiB`).
+pub(super) const ZERO_BUFFER_CHUNK: u64 = 256 * 1024;
 
-/// Prepared upload-backed zero copy for a single texture `(mip, layer, plane)` subresource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ZeroStripPlan {
+    strip_block_rows: u32,
+    strip_depth: u32,
+    /// `0` when served from the shared `DEFAULT` zero buffer; non-zero when a fallback
+    /// `UploadRing` slice of this byte size is required instead.
+    upload_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ZeroStrip {
+    dst_y: u32,
+    height: u32,
+    dst_z: u32,
+    depth: u32,
+}
+
+impl ZeroStripPlan {
+    fn for_each_strip(
+        self,
+        height_blocks: u32,
+        block_height: u32,
+        depth: u32,
+        mut emit: impl FnMut(ZeroStrip),
+    ) {
+        let mut z = 0;
+        while z < depth {
+            let z_count = (depth - z).min(self.strip_depth);
+            let mut y_block = 0;
+            while y_block < height_blocks {
+                let rows = (height_blocks - y_block).min(self.strip_block_rows);
+                emit(ZeroStrip {
+                    dst_y: y_block * block_height,
+                    height: rows * block_height,
+                    dst_z: z,
+                    depth: z_count,
+                });
+                y_block += rows;
+            }
+            z += z_count;
+        }
+    }
+}
+
+/// Computes strip block-row height, depth slices per copy, and optional fallback `UploadRing` byte
+/// size (`0` when the shared `chunk`-byte `DEFAULT` zero buffer suffices).
+///
+/// Returns `None` for empty subresources (`row_pitch == 0`, `height_blocks == 0`, or `depth == 0`).
+/// When `requires_full_subresource` is set (depth/stencil planes), oversized subresources are not
+/// split so the caller issues one full-subresource `CopyTextureRegion`. `row_align` rounds
+/// multi-strip `strip_block_rows` down to a multiple of `row_align` (e.g. `2` for 4:2:0 luma
+/// planes so every strip start and height stays even).
+fn plan_zero_strips(
+    row_pitch: u32,
+    height_blocks: u32,
+    depth: u32,
+    total_bytes: u64,
+    row_align: u32,
+    requires_full_subresource: bool,
+    chunk: u64,
+) -> Option<ZeroStripPlan> {
+    if row_pitch == 0 || height_blocks == 0 || depth == 0 {
+        return None;
+    }
+    if total_bytes <= chunk {
+        return Some(ZeroStripPlan {
+            strip_block_rows: height_blocks,
+            strip_depth: depth,
+            upload_bytes: 0,
+        });
+    }
+    if requires_full_subresource {
+        return Some(ZeroStripPlan {
+            strip_block_rows: height_blocks,
+            strip_depth: depth,
+            upload_bytes: total_bytes,
+        });
+    }
+    let row_bytes = u64::from(row_pitch);
+    let slice_bytes = row_bytes * u64::from(height_blocks);
+    if depth > 1 && slice_bytes <= chunk {
+        let strip_depth = u32::try_from(chunk / slice_bytes).unwrap_or(u32::MAX).min(depth);
+        return Some(ZeroStripPlan { strip_block_rows: height_blocks, strip_depth, upload_bytes: 0 });
+    }
+    let align = row_align.max(1);
+    let min_strip_rows = align.min(height_blocks);
+    let min_strip_bytes = row_bytes * u64::from(min_strip_rows);
+    if min_strip_bytes <= chunk {
+        let raw_rows = chunk / row_bytes;
+        let align_u64 = u64::from(align);
+        let aligned_rows = (raw_rows - (raw_rows % align_u64)).max(u64::from(min_strip_rows));
+        let strip_block_rows = u32::try_from(aligned_rows).unwrap_or(u32::MAX).min(height_blocks);
+        return Some(ZeroStripPlan { strip_block_rows, strip_depth: 1, upload_bytes: 0 });
+    }
+    Some(ZeroStripPlan {
+        strip_block_rows: min_strip_rows,
+        strip_depth: 1,
+        upload_bytes: min_strip_bytes,
+    })
+}
+
+enum ZeroCopySource {
+    Shared(ID3D12Resource),
+    Upload(UploadSlice),
+}
+
+/// Prepared zero copy for a single texture `(mip, layer, plane)` subresource.
 pub(crate) struct PreparedZeroSubresource {
     pub(crate) subresource: u32,
-    slice: UploadSlice,
-    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    source: Option<ZeroCopySource>,
+    format: DXGI_FORMAT,
+    fp_width: u32,
+    height_blocks: u32,
+    block_height: u32,
+    depth: u32,
+    row_pitch: u32,
+    plan: ZeroStripPlan,
+}
+
+#[inline]
+fn retain_zero_buffer(retained: &mut RetainedResources, resource: ID3D12Resource) {
+    if retained.raw_resources.last() != Some(&resource) {
+        retained.raw_resources.push(resource);
+    }
 }
 
 fn copy_zero_range(
@@ -29,22 +153,22 @@ fn copy_zero_range(
     dst: &ID3D12Resource,
     mut dst_offset: u64,
     mut remaining: u64,
-    zero: &UploadSlice,
+    src: &ID3D12Resource,
 ) {
-    let (src, src_offset, chunk) =
-        (&zero.upload_ref.resource, zero.upload_ref.offset, zero.upload_ref.size);
     while remaining > 0 {
-        let n = remaining.min(chunk);
-        // SAFETY: `dst_offset..dst_offset + n` lies within `dst` (in `COPY_DEST`), and `zero`
-        // points to a live, zero-filled `UPLOAD` slice retained until GPU fence completion.
-        unsafe { list.CopyBufferRegion(dst, dst_offset, src, src_offset, n) };
+        let n = remaining.min(ZERO_BUFFER_CHUNK);
+        // SAFETY: `dst_offset..dst_offset + n` lies within `dst` (in `COPY_DEST`), and `src` is
+        // the immutable OS-zeroed `ZERO_BUFFER_CHUNK`-byte `DEFAULT` buffer in `COMMON` state
+        // (implicitly promoted to `COPY_SOURCE` on read and decayed back to `COMMON` at
+        // `ExecuteCommandLists`) retained until GPU fence completion.
+        unsafe { list.CopyBufferRegion(dst, dst_offset, src, 0, n) };
         dst_offset += n;
         remaining -= n;
     }
 }
 
 /// Zero-fills the uncovered prefix `0..dst_offset` and suffix `(dst_offset + size)..aligned_size`
-/// of a `COPY_DEST` buffer `dst`, allocating no upload slice when `dst_offset == 0 && size == dst.aligned_size`.
+/// of a `COPY_DEST` buffer `dst`, emitting no copy when `dst_offset == 0 && size == dst.aligned_size`.
 pub(crate) fn zero_buffer_uncovered(
     device: &ID3D12Device,
     ring: &UploadRing,
@@ -57,32 +181,42 @@ pub(crate) fn zero_buffer_uncovered(
     let prefix = dst_offset.min(dst.aligned_size);
     let covered_end = dst_offset.saturating_add(size).min(dst.aligned_size);
     let suffix = dst.aligned_size.saturating_sub(covered_end);
-    let max_len = prefix.max(suffix);
-    if max_len == 0 {
+    if prefix == 0 && suffix == 0 {
         return Ok(());
     }
-    let mut zero = ring.alloc_upload_slice(device, max_len.min(ZERO_BUFFER_CHUNK), 4)?;
-    zero.as_mut_slice().fill(0);
+    let zero = ring.get_or_create_zero_buffer(device)?;
     copy_zero_range(list, &dst.resource, 0, prefix, &zero);
     copy_zero_range(list, &dst.resource, covered_end, suffix, &zero);
-    retained.upload_slices.push(zero);
+    retain_zero_buffer(retained, zero);
     Ok(())
 }
 
-/// Transitions and zero-fills the full `aligned_size` of each recycled buffer in `bufs` on `list`.
-pub(crate) fn zero_buffers_direct(
+/// Transitions and zero-fills the full `aligned_size` of each recycled buffer in `bufs` on `list`,
+/// acquiring and retaining the shared `DEFAULT` zero buffer at most once per batch.
+pub(crate) fn zero_buffers_direct<'a>(
     device: &ID3D12Device,
     ring: &UploadRing,
     list: &ID3D12GraphicsCommandList,
-    bufs: &[&Dx12Buffer],
+    bufs: impl IntoIterator<Item = &'a Dx12Buffer>,
     shadow: &mut LazyInitShadow,
     retained: &mut RetainedResources,
 ) -> Result<(), Dx12Error> {
-    for &buf in bufs {
+    let mut zero: Option<ID3D12Resource> = None;
+    for buf in bufs {
+        if buf.aligned_size > 0 && zero.is_none() {
+            zero = Some(ring.get_or_create_zero_buffer(device)?);
+        }
         shadow.save_buf_state(buf);
         buf.transition_on(list, D3D12_RESOURCE_STATE_COPY_DEST);
-        zero_buffer_uncovered(device, ring, list, buf, 0, 0, retained)?;
+        if buf.aligned_size > 0 {
+            if let Some(src) = &zero {
+                copy_zero_range(list, &buf.resource, 0, buf.aligned_size, src);
+            }
+        }
         retained.buffers.push(buf.clone());
+    }
+    if let Some(src) = zero {
+        retain_zero_buffer(retained, src);
     }
     Ok(())
 }
@@ -129,8 +263,10 @@ pub(crate) fn can_zero_via_copy(
     })
 }
 
-/// Allocates a 512-byte-aligned zero-filled upload slice and 256-byte-row-pitched footprint
-/// covering `(mip, layer, aspect)` of `texture` (block-padding small BC mips to full blocks).
+/// Prepares a 256-byte-row-pitched strip zero-copy plan covering `(mip, layer, aspect)` of
+/// `texture` (block-padding small BC mips to full blocks), backed by the shared `256 KiB`
+/// `DEFAULT` zero buffer when a strip fits and falling back to a 512-byte-aligned `UploadRing`
+/// slice otherwise.
 pub(crate) fn prepare_zero_texture_subresource(
     device: &ID3D12Device,
     ring: &UploadRing,
@@ -153,7 +289,7 @@ pub(crate) fn prepare_zero_texture_subresource(
     let fp_width = width_blocks
         .checked_mul(bw)
         .ok_or_else(|| Dx12Error::InvalidArgument("zero texture footprint width overflow".into()))?;
-    let fp_height = height_blocks
+    let _fp_height = height_blocks
         .checked_mul(bh)
         .ok_or_else(|| Dx12Error::InvalidArgument("zero texture footprint height overflow".into()))?;
     let fp_depth =
@@ -170,39 +306,67 @@ pub(crate) fn prepare_zero_texture_subresource(
         .checked_mul(u64::from(height_blocks))
         .and_then(|v| v.checked_mul(u64::from(fp_depth)))
         .ok_or_else(|| Dx12Error::InvalidArgument("zero texture byte size overflow".into()))?;
-    let mut slice = ring.alloc_upload_slice(
-        device,
-        total_bytes,
-        u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT),
-    )?;
-    slice.as_mut_slice().fill(0);
-    let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-        Offset: slice.upload_ref.offset,
-        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-            Format: resolved.footprint_format,
-            Width: fp_width,
-            Height: fp_height,
-            Depth: fp_depth,
-            RowPitch: row_pitch,
-        },
-    };
     let subresource = texture.calc_subresource_plane(mip, layer, resolved.plane);
-    Ok(PreparedZeroSubresource { subresource, slice, footprint })
+    let row_align = if texture.format.is_multi_planar_format() && resolved.plane == 0 { 2 } else { 1 };
+    let Some(plan) = plan_zero_strips(
+        row_pitch,
+        height_blocks,
+        fp_depth,
+        total_bytes,
+        row_align,
+        resolved.requires_full_subresource,
+        ZERO_BUFFER_CHUNK,
+    ) else {
+        return Ok(PreparedZeroSubresource {
+            subresource,
+            source: None,
+            format: resolved.footprint_format,
+            fp_width,
+            height_blocks,
+            block_height: bh,
+            depth: fp_depth,
+            row_pitch,
+            plan: ZeroStripPlan { strip_block_rows: 0, strip_depth: 0, upload_bytes: 0 },
+        });
+    };
+    let source = if plan.upload_bytes == 0 {
+        ZeroCopySource::Shared(ring.get_or_create_zero_buffer(device)?)
+    } else {
+        let mut slice = ring.alloc_upload_slice(
+            device,
+            plan.upload_bytes,
+            u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT),
+        )?;
+        slice.as_mut_slice().fill(0);
+        ZeroCopySource::Upload(slice)
+    };
+    Ok(PreparedZeroSubresource {
+        subresource,
+        source: Some(source),
+        format: resolved.footprint_format,
+        fp_width,
+        height_blocks,
+        block_height: bh,
+        depth: fp_depth,
+        row_pitch,
+        plan,
+    })
 }
 
-/// Emits a full-subresource `CopyTextureRegion` from `prepared` into `texture` (already in
-/// `COPY_DEST`) and retains both the upload slice and `texture` until GPU completion.
+/// Emits full-subresource `CopyTextureRegion` strip(s) from `prepared` into `texture` (already in
+/// `COPY_DEST`) and retains both the zero source and `texture` until GPU completion.
 pub(crate) fn copy_prepared_zero_subresource(
     list: &ID3D12GraphicsCommandList,
     texture: &Dx12Texture,
     prepared: PreparedZeroSubresource,
     retained: &mut RetainedResources,
 ) {
-    let src_loc = D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: `prepared.slice` outlives this call and is retained until GPU fence completion.
-        pResource: unsafe { borrow_interface_temporarily(&prepared.slice.upload_ref.resource) },
-        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+    let Some(source) = prepared.source else {
+        return;
+    };
+    let (src_res, src_offset) = match &source {
+        ZeroCopySource::Shared(res) => (res, 0),
+        ZeroCopySource::Upload(slice) => (&slice.upload_ref.resource, slice.upload_ref.offset),
     };
     let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: `texture` outlives this call and is retained until GPU fence completion.
@@ -210,14 +374,41 @@ pub(crate) fn copy_prepared_zero_subresource(
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: prepared.subresource },
     };
-    // SAFETY: validated full-subresource copy from a 512-byte-aligned zeroed slice into `COPY_DEST`.
-    unsafe { list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None) };
-    retained.upload_slices.push(prepared.slice);
+    prepared.plan.for_each_strip(prepared.height_blocks, prepared.block_height, prepared.depth, |strip| {
+        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: `src_res` stays owned by `source` across this loop and is retained below
+            // until GPU fence completion.
+            pResource: unsafe { borrow_interface_temporarily(src_res) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: src_offset,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: prepared.format,
+                        Width: prepared.fp_width,
+                        Height: strip.height,
+                        Depth: strip.depth,
+                        RowPitch: prepared.row_pitch,
+                    },
+                },
+            },
+        };
+        // SAFETY: validated 256-byte-row-pitched copy from a 512-byte-aligned zeroed source
+        // (either offset `0` of the immutable OS-zeroed `DEFAULT` buffer in `COMMON` state,
+        // implicitly promoted to `COPY_SOURCE`, or a zero-filled `UPLOAD` slice) into `COPY_DEST`.
+        // `strip.dst_y` and `strip.height` cannot overflow `u32` because `height_blocks * bh` was
+        // checked in `prepare_zero_texture_subresource`.
+        unsafe { list.CopyTextureRegion(&dst_loc, 0, strip.dst_y, strip.dst_z, &src_loc, None) };
+    });
+    match source {
+        ZeroCopySource::Shared(res) => retain_zero_buffer(retained, res),
+        ZeroCopySource::Upload(slice) => retained.upload_slices.push(slice),
+    }
     retained.textures.push(texture.clone());
 }
 
 /// Transitions and zero-fills the uninitialized plane(s) of `(mip, layer)` on a texture without
-/// an RTV/DSV clear view using upload-ring `CopyTextureRegion` copies.
+/// an RTV/DSV clear view using `CopyTextureRegion` copies.
 pub(crate) fn emit_non_rtds_zero_subresource(
     device: &ID3D12Device,
     ring: &UploadRing,
@@ -277,4 +468,138 @@ pub(crate) fn can_skip_non_rtds_init(
         && !dst.format.has_stencil_aspect()
         && (!dst.format.is_multi_planar_format() || all_planes)
         && is_full_subresource_slice(dst.dimension, mip_ext, origin, size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ZERO_BUFFER_CHUNK, ZeroStrip, ZeroStripPlan, plan_zero_strips};
+
+    fn collect_strips(plan: ZeroStripPlan, height_blocks: u32, bh: u32, depth: u32) -> Vec<ZeroStrip> {
+        let mut out = Vec::new();
+        plan.for_each_strip(height_blocks, bh, depth, |s| out.push(s));
+        out
+    }
+
+    fn plan(
+        row_pitch: u32,
+        height_blocks: u32,
+        depth: u32,
+        row_align: u32,
+        requires_full: bool,
+    ) -> Option<ZeroStripPlan> {
+        let total = u64::from(row_pitch) * u64::from(height_blocks) * u64::from(depth);
+        plan_zero_strips(row_pitch, height_blocks, depth, total, row_align, requires_full, ZERO_BUFFER_CHUNK)
+    }
+
+    #[test]
+    fn zero_strip_plan_covers_small_exact_and_normal_rgba8() {
+        // 1x1 RGBA8 -> single shared copy.
+        let small = plan(256, 1, 1, 1, false).expect("1x1");
+        assert_eq!(small, ZeroStripPlan { strip_block_rows: 1, strip_depth: 1, upload_bytes: 0 });
+        assert_eq!(collect_strips(small, 1, 1, 1), vec![ZeroStrip { dst_y: 0, height: 1, dst_z: 0, depth: 1 }]);
+
+        // Exact 256 KiB multiple (1024x64 RGBA8 -> 1 copy; 1024x128 -> 2 equal copies).
+        let exact1 = plan(4096, 64, 1, 1, false).expect("exact 256 KiB");
+        assert_eq!(exact1, ZeroStripPlan { strip_block_rows: 64, strip_depth: 1, upload_bytes: 0 });
+        let exact2 = plan(4096, 128, 1, 1, false).expect("exact 512 KiB");
+        assert_eq!(exact2, ZeroStripPlan { strip_block_rows: 64, strip_depth: 1, upload_bytes: 0 });
+        assert_eq!(
+            collect_strips(exact2, 128, 1, 1),
+            vec![
+                ZeroStrip { dst_y: 0, height: 64, dst_z: 0, depth: 1 },
+                ZeroStrip { dst_y: 64, height: 64, dst_z: 0, depth: 1 },
+            ],
+        );
+
+        // 1920x1080 RGBA8 (row_pitch = 7680): 31 strips of 34 rows + 1 strip of 26 rows = 1080.
+        let hd = plan(7680, 1080, 1, 1, false).expect("1080p");
+        assert_eq!(hd, ZeroStripPlan { strip_block_rows: 34, strip_depth: 1, upload_bytes: 0 });
+        let strips = collect_strips(hd, 1080, 1, 1);
+        assert_eq!(strips.len(), 32);
+        assert_eq!(strips[0], ZeroStrip { dst_y: 0, height: 34, dst_z: 0, depth: 1 });
+        assert_eq!(strips[31], ZeroStrip { dst_y: 1054, height: 26, dst_z: 0, depth: 1 });
+    }
+
+    #[test]
+    fn zero_strip_plan_handles_bc7_and_non_multiple_of_4_mips() {
+        // 1024x1024 BC7 (bw=bh=4, 256x256 blocks, row_pitch=4096): 4 strips of 64 block rows (256 px).
+        let bc = plan(4096, 256, 1, 1, false).expect("bc7");
+        assert_eq!(bc, ZeroStripPlan { strip_block_rows: 64, strip_depth: 1, upload_bytes: 0 });
+        assert_eq!(
+            collect_strips(bc, 256, 4, 1),
+            vec![
+                ZeroStrip { dst_y: 0, height: 256, dst_z: 0, depth: 1 },
+                ZeroStrip { dst_y: 256, height: 256, dst_z: 0, depth: 1 },
+                ZeroStrip { dst_y: 512, height: 256, dst_z: 0, depth: 1 },
+                ZeroStrip { dst_y: 768, height: 256, dst_z: 0, depth: 1 },
+            ],
+        );
+
+        // Non-multiple-of-4 BC7 mip 5x5 -> 2x2 blocks, padded to 8 px in a single strip.
+        let mip = plan(256, 2, 1, 1, false).expect("bc7 5x5");
+        assert_eq!(collect_strips(mip, 2, 4, 1), vec![ZeroStrip { dst_y: 0, height: 8, dst_z: 0, depth: 1 }]);
+
+        // Non-multiple-of-4 multi-strip BC7 (257 block rows): trailing 1-block (4 px) strip at y=1024.
+        let tail = plan(4096, 257, 1, 1, false).expect("bc7 tail");
+        let strips = collect_strips(tail, 257, 4, 1);
+        assert_eq!(strips.len(), 5);
+        assert_eq!(strips[4], ZeroStrip { dst_y: 1024, height: 4, dst_z: 0, depth: 1 });
+    }
+
+    #[test]
+    fn zero_strip_plan_handles_3d_planar_depth_and_wide_row_fallback() {
+        // 3D fitting within one 256 KiB chunk: 1 copy covering all 8 slices.
+        let vol_small = plan(256, 64, 8, 1, false).expect("3d small");
+        assert_eq!(
+            collect_strips(vol_small, 64, 1, 8),
+            vec![ZeroStrip { dst_y: 0, height: 64, dst_z: 0, depth: 8 }],
+        );
+
+        // 3D where each 64 KiB slice fits: batch 4 slices per copy across 10 slices.
+        let vol_med = plan(512, 128, 10, 1, false).expect("3d med");
+        assert_eq!(vol_med, ZeroStripPlan { strip_block_rows: 128, strip_depth: 4, upload_bytes: 0 });
+        assert_eq!(
+            collect_strips(vol_med, 128, 1, 10),
+            vec![
+                ZeroStrip { dst_y: 0, height: 128, dst_z: 0, depth: 4 },
+                ZeroStrip { dst_y: 0, height: 128, dst_z: 4, depth: 4 },
+                ZeroStrip { dst_y: 0, height: 128, dst_z: 8, depth: 2 },
+            ],
+        );
+
+        // 3D where a single slice exceeds 256 KiB: strip per depth slice.
+        let vol_big = plan(4096, 128, 2, 1, false).expect("3d big");
+        assert_eq!(vol_big, ZeroStripPlan { strip_block_rows: 64, strip_depth: 1, upload_bytes: 0 });
+        assert_eq!(
+            collect_strips(vol_big, 128, 1, 2),
+            vec![
+                ZeroStrip { dst_y: 0, height: 64, dst_z: 0, depth: 1 },
+                ZeroStrip { dst_y: 64, height: 64, dst_z: 0, depth: 1 },
+                ZeroStrip { dst_y: 0, height: 64, dst_z: 1, depth: 1 },
+                ZeroStrip { dst_y: 64, height: 64, dst_z: 1, depth: 1 },
+            ],
+        );
+
+        // Multi-planar 4:2:0 luma plane (row_align = 2): 262144 / 768 = 341 rounds down to 340.
+        let nv12 = plan(768, 1080, 1, 2, false).expect("nv12 luma");
+        assert_eq!(nv12, ZeroStripPlan { strip_block_rows: 340, strip_depth: 1, upload_bytes: 0 });
+        let nv12_strips = collect_strips(nv12, 1080, 1, 1);
+        assert!(nv12_strips.iter().all(|s| s.dst_y % 2 == 0 && s.height % 2 == 0));
+
+        // Depth/stencil full-subresource constraint: shared when <= 256 KiB, full upload otherwise.
+        let ds_small = plan(256, 64, 1, 1, true).expect("ds small");
+        assert_eq!(ds_small, ZeroStripPlan { strip_block_rows: 64, strip_depth: 1, upload_bytes: 0 });
+        let ds_large = plan(2048, 512, 1, 1, true).expect("ds large");
+        assert_eq!(ds_large, ZeroStripPlan { strip_block_rows: 512, strip_depth: 1, upload_bytes: 1_048_576 });
+
+        // Pathological row_pitch > 256 KiB: allocate 1 row and reuse across every row and slice.
+        let wide = plan(327_680, 3, 2, 1, false).expect("wide row");
+        assert_eq!(wide, ZeroStripPlan { strip_block_rows: 1, strip_depth: 1, upload_bytes: 327_680 });
+        assert_eq!(collect_strips(wide, 3, 1, 2).len(), 6);
+
+        // Empty subresources produce no strips.
+        assert_eq!(plan(0, 4, 1, 1, false), None);
+        assert_eq!(plan(256, 0, 1, 1, false), None);
+        assert_eq!(plan(256, 4, 0, 1, false), None);
+    }
 }

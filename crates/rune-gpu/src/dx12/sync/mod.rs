@@ -819,6 +819,7 @@ impl Dx12SyncState {
     fn drain_removed_and_reap(&self) {
         self.removed.store(true, Ordering::Release);
         self.cmd_pool.trim();
+        self.upload_ring.release_zero_buffer();
         self.drain.drain_on_removed();
         self.reap_and_run_callbacks(self.fence.completed());
         self.fail_and_run_pending_maps_on_loss();
