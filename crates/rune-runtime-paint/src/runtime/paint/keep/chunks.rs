@@ -9,7 +9,8 @@
 
 #![forbid(unsafe_code)]
 
-use rune_paint::{Instance, Kind, MAX_SPATIAL_NODES, SpatialNode};
+use rune_paint::shader_consts::{GROW_RECT_PAD, GROW_RECT_SOFT};
+use rune_paint::{Instance, Kind, MAX_SPATIAL_NODES, SpatialNode, unpack_kind_spatial};
 use rune_runtime::runtime::RuntimeCore;
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 use rune_runtime::runtime::paint::damage_emit::{
@@ -19,14 +20,14 @@ use rune_runtime::runtime::paint::damage_emit::{
     EMPTY_LOCAL_BOUNDS, UNBOUNDED_LOCAL_BOUNDS, bg_safe_set, exact_int_clip,
     try_chunk_world_rect, union_local_bounds, union_local_bounds_exact, vp_to_size,
 };
+use rune_runtime::runtime::paint::spatial::{DrawChunk, PrevDrawChunk, SpatialEntry, SpatialTree};
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
-use rune_runtime::runtime::paint::spatial::SpatialTree;
-use rune_runtime::runtime::paint::spatial::{DrawChunk, PrevDrawChunk, SpatialEntry};
+use super::PaintKeep;
 
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
 
-const _: () = assert!(std::mem::size_of::<Instance>() % 32 == 0);
+const _: () = assert!(std::mem::size_of::<Instance>() == 128);
 const _: () = assert!(std::mem::align_of::<Instance>() >= 4);
 
 const K0: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -53,34 +54,96 @@ const fn fmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// 4-lane 128-bit non-cryptographic content digest over a contiguous [`Instance`] slice.
-#[inline]
-fn chunk_digest(slice: &[Instance]) -> [u64; 2] {
-    let len = slice.len() as u64;
-    let (mut h0, mut h1, mut h2, mut h3) = (
-        S0 ^ len,
-        S1 ^ len.rotate_left(17),
-        S2 ^ len.rotate_left(33),
-        S3 ^ len.rotate_left(49),
-    );
-    for &[w0, w1, w2, w3, w4, w5, w6, w7] in bytemuck::cast_slice::<Instance, [u32; 8]>(slice) {
-        let a = u64::from(w0) | (u64::from(w1) << 32);
-        let b = u64::from(w2) | (u64::from(w3) << 32);
-        let c = u64::from(w4) | (u64::from(w5) << 32);
-        let d = u64::from(w6) | (u64::from(w7) << 32);
-        h0 = (h0.rotate_left(13) ^ a).wrapping_mul(K0);
-        h1 = (h1.rotate_left(13) ^ b).wrapping_mul(K1);
-        h2 = (h2.rotate_left(13) ^ c).wrapping_mul(K2);
-        h3 = (h3.rotate_left(13) ^ d).wrapping_mul(K3);
+/// Streaming 4-lane 128-bit non-cryptographic content digest over [`Instance`]s.
+struct ChunkHasher { h0: u64, h1: u64, h2: u64, h3: u64 }
+
+impl ChunkHasher {
+    #[inline(always)] const fn new() -> Self { Self { h0: S0, h1: S1, h2: S2, h3: S3 } }
+    #[inline(always)] fn push(&mut self, inst: &Instance) {
+        for &[w0, w1, w2, w3, w4, w5, w6, w7] in bytemuck::cast_ref::<Instance, [[u32; 8]; 4]>(inst) {
+            let (a, b) = (u64::from(w0) | (u64::from(w1) << 32), u64::from(w2) | (u64::from(w3) << 32));
+            let (c, d) = (u64::from(w4) | (u64::from(w5) << 32), u64::from(w6) | (u64::from(w7) << 32));
+            self.h0 = (self.h0.rotate_left(13) ^ a).wrapping_mul(K0);
+            self.h1 = (self.h1.rotate_left(13) ^ b).wrapping_mul(K1);
+            self.h2 = (self.h2.rotate_left(13) ^ c).wrapping_mul(K2);
+            self.h3 = (self.h3.rotate_left(13) ^ d).wrapping_mul(K3);
+        }
     }
-    let lo = fmix64(wymix(h0 ^ K1, h1 ^ K2) ^ wymix(h2 ^ len, h3 ^ K3));
-    let hi = fmix64(wymix(h1 ^ K3, h2 ^ K0) ^ wymix(h3 ^ len.rotate_left(29), h0 ^ K1));
-    [lo, hi]
+    #[inline(always)] const fn finish(self, len: usize) -> [u64; 2] {
+        let len = len as u64;
+        let (h0, h1) = (self.h0 ^ len, self.h1 ^ len.rotate_left(17));
+        let (h2, h3) = (self.h2 ^ len.rotate_left(33), self.h3 ^ len.rotate_left(49));
+        let lo = fmix64(wymix(h0 ^ K1, h1 ^ K2) ^ wymix(h2 ^ len, h3 ^ K3));
+        let hi = fmix64(wymix(h1 ^ K3, h2 ^ K0) ^ wymix(h3 ^ len.rotate_left(29), h0 ^ K1));
+        [lo, hi]
+    }
 }
+
+#[cfg(test)] #[inline] fn chunk_digest(slice: &[Instance]) -> [u64; 2] {
+    let mut h = ChunkHasher::new();
+    for inst in slice { h.push(inst); }
+    h.finish(slice.len())
+}
+
 const FX_K: u64 = 0x517c_c1b7_2722_0a95;
 const ORD_K: u64 = 0x9e37_79b9_7f4a_7c15;
 const OPEN_EDGE: f32 = 1e6 - 1.0;
+const LOCAL_COORD_LIMIT: f32 = 1.0e8;
 const MAX_BG_INSPECT_INSTANCES: usize = 1024;
+
+/// Deferred `f32` local-bounds accumulator with a single `floor`/`ceil` per chunk at finalize.
+struct LocalBoundsAcc { min_x: f32, min_y: f32, max_x: f32, max_y: f32, unbounded: bool }
+
+impl LocalBoundsAcc {
+    #[inline(always)] const fn new() -> Self {
+        Self { min_x: f32::INFINITY, min_y: f32::INFINITY, max_x: f32::NEG_INFINITY, max_y: f32::NEG_INFINITY, unbounded: false }
+    }
+    #[inline(always)] fn push_quad(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, clip: [f32; 4], pad: f32) {
+        if !(x1 > x0 && y1 > y0 && clip[2] > clip[0] && clip[3] > clip[1]) {
+            if [x0, y0, x1, y1].iter().chain(&clip).any(|v| v.is_nan()) { self.unbounded = true; }
+            return;
+        }
+        let (lx0, ly0, lx1, ly1) = (x0.max(clip[0]) - pad, y0.max(clip[1]) - pad, x1.min(clip[2]) + pad, y1.min(clip[3]) + pad);
+        if !(lx1 > lx0 && ly1 > ly0) { return; }
+        if !(lx0 >= -LOCAL_COORD_LIMIT && lx1 <= LOCAL_COORD_LIMIT && ly0 >= -LOCAL_COORD_LIMIT && ly1 <= LOCAL_COORD_LIMIT) {
+            self.unbounded = true; return;
+        }
+        (self.min_x, self.min_y, self.max_x, self.max_y) = (self.min_x.min(lx0), self.min_y.min(ly0), self.max_x.max(lx1), self.max_y.max(ly1));
+    }
+    #[inline(always)] fn push_damage_bounds(&mut self, inst: &Instance) {
+        if let Some((x0, y0, x1, y1)) = inst.damage_quad_bounds() { self.push_quad(x0, y0, x1, y1, inst.clip, 1.0); }
+        else if inst.clip.iter().any(|v| v.is_nan()) { self.unbounded = true; }
+    }
+    #[inline(always)] fn push_inst(&mut self, inst: &Instance, kind: Option<Kind>) {
+        if self.unbounded { return; }
+        match kind {
+            None => self.unbounded = true,
+            Some(Kind::Glyph) if inst.params[0] == 0.0 => {
+                let [rx, ry, rw, rh] = inst.rect;
+                self.push_quad(rx, ry, rx + rw, ry + rh, inst.clip, 1.0);
+            }
+            Some(Kind::Rect) => {
+                let [rx, ry, rw, rh] = inst.rect;
+                if is_flat_rect_fields(inst) && rx.trunc() == rx && ry.trunc() == ry && rw.trunc() == rw && rh.trunc() == rh {
+                    let c = inst.clip;
+                    let exact = (c[0].abs() >= OPEN_EDGE || c[0].trunc() == c[0]) && (c[1].abs() >= OPEN_EDGE || c[1].trunc() == c[1])
+                        && (c[2].abs() >= OPEN_EDGE || c[2].trunc() == c[2]) && (c[3].abs() >= OPEN_EDGE || c[3].trunc() == c[3]);
+                    self.push_quad(rx, ry, rx + rw, ry + rh, c, if exact { 0.0 } else { 1.0 });
+                } else if !(inst.uv[2] < 0.0) {
+                    let g = GROW_RECT_PAD + inst.params[2] * GROW_RECT_SOFT;
+                    self.push_quad(rx - g, ry - g, rx + rw + g, ry + rh + g, inst.clip, 1.0);
+                } else { self.push_damage_bounds(inst); }
+            }
+            Some(_) => self.push_damage_bounds(inst),
+        }
+    }
+    #[inline(always)] fn finish(self) -> [i32; 4] {
+        if self.unbounded { UNBOUNDED_LOCAL_BOUNDS }
+        else if self.max_x > self.min_x && self.max_y > self.min_y {
+            [self.min_x.floor() as i32, self.min_y.floor() as i32, self.max_x.ceil() as i32, self.max_y.ceil() as i32]
+        } else { EMPTY_LOCAL_BOUNDS }
+    }
+}
 
 #[inline]
 const fn is_chunk_ineligible_kind(kind: Option<Kind>) -> bool {
@@ -98,88 +161,58 @@ const fn chunk_id_for(owner_node_id: u64, kind: u8, ordinal: u32) -> u64 {
     if out == 0 { 1 } else { out }
 }
 
-/// Rebuilds `rt.paint.spatial`'s ordered [`DrawChunk`] table from `rt.instances` and the active
-/// `SpatialTree` entries, or clears it (failing closed to flat `prepare_ui`) when the frame is
-/// ineligible (layers, effects, backdrop blurs, native surfaces, snapshots, or out-of-range
-/// `spatial_id`s).
-#[doc(hidden)]
-pub fn rebuild_spatial_draw_chunks(rt: &mut RuntimeCore) {
-    let stamp = rt.instances_digest_key();
-    let eligible_frame = rt.paint.spatial.is_active()
-        && !rt.instances.is_empty()
-        && !rt.paint.is_snapshot()
-        && !rt.paint.is_masked_snapshot_pass()
-        && rt.surfaces.is_empty()
-        && rt.paint.element_shaders.is_empty()
-        && rt.paint.layer_masks.is_empty()
-        && rt.paint.layer_motion_blurs.is_empty()
-        && rt.paint.layer_scroll_fade_blurs.is_empty()
-        && rt.paint.layer_drop_shadows.is_empty()
-        && rt.paint.backdrop_filters.is_empty()
-        && rt.paint.effect_backdrops.is_empty();
-    if !eligible_frame {
-        rt.paint.spatial.clear_draw_chunks(true);
-        return;
+#[inline] fn abort_draw_chunks(sp: &mut SpatialTree, mut prev: Vec<PrevDrawChunk>, mut next_prev: Vec<PrevDrawChunk>, has_layer: bool) {
+    sp.draw_chunks.clear(); prev.clear(); next_prev.clear();
+    (sp.draw_chunks_stamp, sp.has_layer_effects_in_chunks, sp.prev_draw_chunks, sp.prev_draw_chunks_scratch) = ((0, 0, 0, 0), has_layer, prev, next_prev);
+}
+#[inline] fn find_prev_revision(prev: &[PrevDrawChunk], ci: usize, chunk_id: u64, sid: u16, len: usize, digest: [u64; 2]) -> Option<u64> {
+    let matches = |p: &&PrevDrawChunk| p.chunk_id == chunk_id && p.spatial_id == sid && p.len == len && p.digest == digest;
+    prev.get(ci).filter(matches).or_else(|| prev.iter().find(matches)).map(|p| p.revision)
+}
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+#[inline] fn active_clean_spans<'a>(sp: &SpatialTree, keep: Option<&'a PaintKeep>, prev_stamp: (u64, u64, u64, usize)) -> &'a [(u32, u32, u32)] {
+    if prev_stamp == (0, 0, 0, 0) || sp.retry_count != 0 { return &[]; }
+    match keep {
+        Some(k) if !k.swapped_from_bank && k.recording && !k.off_once && k.prev_instances_stamp == prev_stamp && !k.clean_inst_spans.is_empty() => &k.clean_inst_spans,
+        _ => &[],
     }
+}
+#[inline] fn try_skip_verbatim_chunk<'a>(instances: &[Instance], prev: &'a [PrevDrawChunk], clean_spans: &[(u32, u32, u32)], span_cursor: &mut usize, ci: usize, start: usize, sid: u16) -> Option<&'a PrevDrawChunk> {
+    if prev.is_empty() { return None; }
+    while *span_cursor < clean_spans.len() && (clean_spans[*span_cursor].0 as usize) + (clean_spans[*span_cursor].2 as usize) <= start { *span_cursor += 1; }
+    let &(sd, ss, sl) = clean_spans.get(*span_cursor)?;
+    let (sd, ss, sl) = (sd as usize, ss as usize, sl as usize);
+    if sd > start { return None; }
+    let (src, avail) = (ss + (start - sd), sl - (start - sd));
+    if src == usize::MAX { return None; }
+    let p = prev.get(ci).filter(|p| p.start == src).or_else(|| prev.iter().find(|p| p.start == src))?;
+    if p.len == 0 || p.len == usize::MAX || p.len > avail || p.spatial_id != sid || p.len > instances.len() - start { return None; }
+    if start + p.len < instances.len() && unpack_kind_spatial(instances[start + p.len].params[1]).1 == sid { return None; }
+    Some(p)
+}
 
-    let instances = &rt.instances;
-    let sp = &mut rt.paint.spatial;
+fn rebuild_spatial_draw_chunks_inner(
+    instances: &[Instance],
+    sp: &mut SpatialTree,
+    stamp: (u64, u64, u64, usize),
+    clean_spans: &[(u32, u32, u32)],
+    #[cfg_attr(not(debug_assertions), allow(unused_variables))] prev_keep_insts: Option<&[Instance]>,
+) {
     let mut prev = std::mem::take(&mut sp.prev_draw_chunks);
     let mut next_prev = std::mem::take(&mut sp.prev_draw_chunks_scratch);
     next_prev.clear();
     sp.draw_chunks.clear();
     let mut ordinals = [0u32; MAX_SPATIAL_NODES];
+    let (mut span_cursor, mut start) = (0usize, 0usize);
 
-    let mut start = 0usize;
     while start < instances.len() {
         let first = &instances[start];
-        if is_chunk_ineligible_kind(first.kind()) {
-            sp.draw_chunks.clear();
-            sp.draw_chunks_stamp = (0, 0, 0, 0);
-            sp.has_layer_effects_in_chunks = true;
-            prev.clear();
-            next_prev.clear();
-            (sp.prev_draw_chunks, sp.prev_draw_chunks_scratch) = (prev, next_prev);
-            return;
-        }
-        let sid = first.spatial_id();
+        let (first_kind, sid) = unpack_kind_spatial(first.params[1]);
+        if is_chunk_ineligible_kind(first_kind) { abort_draw_chunks(sp, prev, next_prev, true); return; }
         let sid_idx = usize::from(sid);
-        if sid_idx >= sp.entries.len() || sid_idx >= MAX_SPATIAL_NODES {
-            sp.draw_chunks.clear();
-            sp.draw_chunks_stamp = (0, 0, 0, 0);
-            sp.has_layer_effects_in_chunks = false;
-            prev.clear();
-            next_prev.clear();
-            (sp.prev_draw_chunks, sp.prev_draw_chunks_scratch) = (prev, next_prev);
-            return;
-        }
-        let mut local_bounds = EMPTY_LOCAL_BOUNDS;
-        accumulate_inst_local_bounds(&mut local_bounds, first);
-        let mut end = start + 1;
-        while end < instances.len() {
-            let inst = &instances[end];
-            if is_chunk_ineligible_kind(inst.kind()) {
-                sp.draw_chunks.clear();
-                sp.draw_chunks_stamp = (0, 0, 0, 0);
-                sp.has_layer_effects_in_chunks = true;
-                prev.clear();
-                next_prev.clear();
-                (sp.prev_draw_chunks, sp.prev_draw_chunks_scratch) = (prev, next_prev);
-                return;
-            }
-            if inst.spatial_id() != sid {
-                break;
-            }
-            accumulate_inst_local_bounds(&mut local_bounds, inst);
-            end += 1;
-        }
+        if sid_idx >= sp.entries.len() || sid_idx >= MAX_SPATIAL_NODES { abort_draw_chunks(sp, prev, next_prev, false); return; }
 
-        let (owner_node_id, kind) = if sid == 0 {
-            (0u64, 0u8)
-        } else {
-            let e = &sp.entries[sid_idx];
-            (e.node_id.0, e.kind as u8)
-        };
+        let (owner_node_id, kind) = if sid == 0 { (0u64, 0u8) } else { let e = &sp.entries[sid_idx]; (e.node_id.0, e.kind as u8) };
         let ord = ordinals[sid_idx];
         ordinals[sid_idx] = ord.saturating_add(1);
         let mut chunk_id = chunk_id_for(owner_node_id, kind, ord);
@@ -187,55 +220,92 @@ pub fn rebuild_spatial_draw_chunks(rt: &mut RuntimeCore) {
             chunk_id = chunk_id.wrapping_add(1).max(1);
         }
 
-        let slice = &instances[start..end];
-        let digest = chunk_digest(slice);
-        let len = slice.len();
-        let revision = if let Some(hit) = prev.iter().find(|p| {
-            p.chunk_id == chunk_id && p.spatial_id == sid && p.len == len && p.digest == digest
-        }) {
-            hit.revision
+        let ci = sp.draw_chunks.len();
+        let (end, local_bounds, digest, matched_rev) = if !clean_spans.is_empty()
+            && let Some(p) = try_skip_verbatim_chunk(instances, &prev, clean_spans, &mut span_cursor, ci, start, sid)
+        {
+            let next = start + p.len;
+            #[cfg(debug_assertions)]
+            if let Some(prev_insts) = prev_keep_insts {
+                debug_assert_eq!(bytemuck::cast_slice::<Instance, u8>(&instances[start..next]), bytemuck::cast_slice::<Instance, u8>(&prev_insts[p.start..p.start + p.len]), "spatial draw chunk verbatim-copy span diverged at dst={start} src={} len={}", p.start, p.len);
+            }
+            let rev = if p.chunk_id == chunk_id { Some(p.revision) } else { find_prev_revision(&prev, ci, chunk_id, sid, p.len, p.digest) };
+            (next, p.local_bounds, p.digest, rev)
         } else {
-            sp.next_chunk_rev = sp.next_chunk_rev.wrapping_add(1).max(1);
-            sp.next_chunk_rev
+            let (mut bounds, mut hasher, mut end) = (LocalBoundsAcc::new(), ChunkHasher::new(), start + 1);
+            bounds.push_inst(first, first_kind);
+            hasher.push(first);
+            while end < instances.len() {
+                let inst = &instances[end];
+                let (inst_kind, inst_sid) = unpack_kind_spatial(inst.params[1]);
+                if is_chunk_ineligible_kind(inst_kind) { abort_draw_chunks(sp, prev, next_prev, true); return; }
+                if inst_sid != sid { break; }
+                bounds.push_inst(inst, inst_kind);
+                hasher.push(inst);
+                end += 1;
+            }
+            let len = end - start;
+            let digest = hasher.finish(len);
+            (end, bounds.finish(), digest, find_prev_revision(&prev, ci, chunk_id, sid, len, digest))
         };
-        sp.draw_chunks.push(DrawChunk {
-            chunk_id,
-            revision,
-            spatial_id: sid,
-            range: start..end,
-            local_bounds,
-        });
-        next_prev.push(PrevDrawChunk {
-            chunk_id,
-            revision,
-            spatial_id: sid,
-            len,
-            digest,
-            local_bounds,
-        });
+
+        let len = end - start;
+        let revision = matched_rev.unwrap_or_else(|| { sp.next_chunk_rev = sp.next_chunk_rev.wrapping_add(1).max(1); sp.next_chunk_rev });
+        sp.draw_chunks.push(DrawChunk { chunk_id, revision, spatial_id: sid, range: start..end, local_bounds });
+        next_prev.push(PrevDrawChunk { chunk_id, revision, spatial_id: sid, start, len, digest, local_bounds });
         start = end;
     }
 
     // Keep prior chunks staged in `prev_draw_chunks_scratch` until `finish_spatial_frame` emits damage hints.
     (sp.prev_draw_chunks, sp.prev_draw_chunks_scratch) = (next_prev, prev);
-    sp.scroll_bg_safe_mask =
-        compute_scroll_bg_safe_mask(instances, &sp.draw_chunks, &sp.entries, &sp.nodes, sp.frame_vp);
+    sp.scroll_bg_safe_mask = compute_scroll_bg_safe_mask(instances, &sp.draw_chunks, &sp.entries, &sp.nodes, sp.frame_vp);
     sp.draw_chunks_stamp = stamp;
     sp.has_layer_effects_in_chunks = false;
 }
 
-#[inline]
-fn is_flat_rect_base(inst: &Instance) -> bool {
-    inst.kind() == Some(Kind::Rect)
-        && inst.fade == [0; 4]
-        && inst.params[0] == 0.0
-        && inst.params[2] == 0.0
-        && inst.radii == [0.0; 4]
-        && inst.border == [0.0; 4]
-        && inst.uv == [0.0; 4]
-        && inst.rect.iter().all(|v| v.is_finite())
-        && inst.rect[2] > 0.0
-        && inst.rect[3] > 0.0
+/// Rebuilds `rt.paint.spatial`'s ordered [`DrawChunk`] table from `rt.instances` and the active
+/// `SpatialTree` entries, or clears it (failing closed to flat `prepare_ui`) when the frame is
+/// ineligible (layers, effects, backdrop blurs, native surfaces, snapshots, or out-of-range
+/// `spatial_id`s).
+#[doc(hidden)]
+pub fn rebuild_spatial_draw_chunks(rt: &mut RuntimeCore) {
+    let stamp = rt.instances_digest_key();
+    let eligible_frame = rt.paint.spatial.is_active() && !rt.instances.is_empty() && !rt.paint.is_snapshot()
+        && !rt.paint.is_masked_snapshot_pass() && rt.surfaces.is_empty() && rt.paint.element_shaders.is_empty()
+        && rt.paint.layer_masks.is_empty() && rt.paint.layer_motion_blurs.is_empty()
+        && rt.paint.layer_scroll_fade_blurs.is_empty() && rt.paint.layer_drop_shadows.is_empty()
+        && rt.paint.backdrop_filters.is_empty() && rt.paint.effect_backdrops.is_empty();
+    if !eligible_frame {
+        rt.paint.spatial.clear_draw_chunks(true);
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        if let Some(k) = rt.paint.keep.get_mut() { k.clear_clean_inst_spans(); }
+        return;
+    }
+
+    let instances = &rt.instances;
+    let sp = &mut rt.paint.spatial;
+    let prev_chunks_stamp = std::mem::take(&mut sp.prev_draw_chunks_stamp);
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    let keep = rt.paint.keep.get();
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    let clean_spans = active_clean_spans(sp, keep, prev_chunks_stamp);
+    #[cfg(all(debug_assertions, any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+    let prev_keep_insts = if clean_spans.is_empty() { None } else { keep.map(|k| k.instances.as_slice()) };
+    #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+    let clean_spans: &[(u32, u32, u32)] = { let _ = prev_chunks_stamp; &[] };
+    #[cfg(not(all(debug_assertions, any(feature = "retained-paint", any(test, feature = "test-helpers")))))]
+    let prev_keep_insts: Option<&[Instance]> = None;
+
+    rebuild_spatial_draw_chunks_inner(instances, sp, stamp, clean_spans, prev_keep_insts);
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    if let Some(k) = rt.paint.keep.get_mut() { k.clean_inst_spans.clear(); }
+}
+
+#[inline(always)] fn is_flat_rect_base(inst: &Instance) -> bool { inst.kind() == Some(Kind::Rect) && is_flat_rect_fields(inst) }
+#[inline(always)] fn is_flat_rect_fields(inst: &Instance) -> bool {
+    inst.fade == [0; 4] && inst.params[0] == 0.0 && inst.params[2] == 0.0 && inst.radii == [0.0; 4]
+        && inst.border == [0.0; 4] && inst.uv == [0.0; 4] && inst.rect.iter().all(|v| v.is_finite())
+        && inst.rect[2] > 0.0 && inst.rect[3] > 0.0
 }
 
 #[inline]
@@ -613,6 +683,7 @@ impl LoopSpatialPatch {
                     prev.revision = rev;
                     // Invalidate cached digest length so the next full build allocates a fresh
                     // revision instead of matching pre-loop bytes after a revert.
+                    prev.start = usize::MAX;
                     prev.len = usize::MAX;
                 } else {
                     sp.prev_draw_chunks.clear();
@@ -702,45 +773,5 @@ impl LoopSpatialPatch {
 }
 
 #[cfg(test)]
-mod tests {
-    use bytemuck::Zeroable;
-
-    use super::{Instance, chunk_digest};
-
-    #[test]
-    fn chunk_digest_detects_bit_flips_signed_zero_and_swaps() {
-        let base = [Instance::zeroed(); 2];
-        let d0 = chunk_digest(&base);
-        assert_eq!(d0, chunk_digest(&base));
-        assert_ne!(d0, chunk_digest(&base[..1]));
-
-        // Single-bit flip in every byte (including bit 63 of every u64 lane).
-        for byte in [0usize, 7, 8, 15, 16, 23, 24, 31, 63, 127] {
-            for bit in [0u8, 7] {
-                let mut m = base;
-                bytemuck::bytes_of_mut(&mut m[0])[byte] ^= 1u8 << bit;
-                assert_ne!(chunk_digest(&m), d0, "missed flip byte={byte} bit={bit}");
-            }
-        }
-
-        // +0.0 vs -0.0.
-        let mut neg = base;
-        neg[0].rect[0] = -0.0;
-        assert_ne!(chunk_digest(&neg), d0);
-
-        // Swapped instances.
-        let mut a = base;
-        a[0].rect[0] = 1.0;
-        a[1].rect[0] = 2.0;
-        let mut b = a;
-        b.swap(0, 1);
-        assert_ne!(chunk_digest(&a), chunk_digest(&b));
-
-        // Swapped adjacent 64-bit lanes within one instance.
-        let mut l1 = base;
-        l1[0].rect = [1.0, 2.0, 3.0, 4.0];
-        let mut l2 = base;
-        l2[0].rect = [3.0, 4.0, 1.0, 2.0];
-        assert_ne!(chunk_digest(&l1), chunk_digest(&l2));
-    }
-}
+#[path = "chunks_tests.rs"]
+mod tests;

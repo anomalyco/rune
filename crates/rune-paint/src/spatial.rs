@@ -57,6 +57,27 @@ pub const fn unpack_spatial_id(v: f32) -> u16 {
     }
 }
 
+/// Decodes `(kind, spatial_id)` from `Instance::params[1]` in a single pass.
+///
+/// Equivalent to `(Kind::from_f32(v), unpack_spatial_id(v))`.
+#[inline(always)]
+pub const fn unpack_kind_spatial(v: f32) -> (Option<Kind>, u16) {
+    let bits = v.to_bits();
+    if (bits << 1) == 0 {
+        return (Some(Kind::Rect), 0);
+    }
+    if let Some(kind) = unpack_tagged_kind(bits) {
+        return (Some(kind), ((bits >> 4) & 0xFFFF) as u16);
+    }
+    let slot = crate::instance::kind_slot(bits);
+    let kind = if slot < crate::instance::KIND_SLOT_LUT.len() as u32 {
+        crate::instance::KIND_SLOT_LUT[slot as usize]
+    } else {
+        None
+    };
+    (kind, 0)
+}
+
 /// Maximum number of entries in a frame's GPU spatial table (slot `0` = identity; slots `1..=255`
 /// active).
 pub const MAX_SPATIAL_NODES: usize = 256;

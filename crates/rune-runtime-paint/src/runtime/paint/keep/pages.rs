@@ -188,6 +188,7 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
         k.hi = 0;
         k.kept = 0;
         k.unshifted_kept = 0;
+        k.clear_clean_inst_spans();
         k.reset_pass_telemetry();
         k.record_retained_retry();
         k.base_cache = None;

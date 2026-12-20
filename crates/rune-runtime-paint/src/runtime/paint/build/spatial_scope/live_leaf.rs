@@ -166,7 +166,13 @@ fn node_disallows_live_rect(rt: &RuntimeCore, i: usize) -> bool {
 /// Exclusive end index of `i`'s pre-order subtree (`TreeState::subtree_end` is inclusive).
 #[inline(always)]
 pub(super) fn subtree_end_excl(rt: &RuntimeCore, i: usize) -> usize {
-    (rt.tree.subtree_end(i) + 1).min(rt.tree.nodes.len())
+    let n = rt.tree.nodes.len();
+    if rt.tree.fresh_input_indices().is_some_and(|idx| idx.preorder)
+        && let Some(end) = rt.paint.keep.get().and_then(|k| k.subtree_end_for_gen(i, n, rt.tree.nodes_gen()))
+    {
+        return end.min(n);
+    }
+    (rt.tree.subtree_end(i) + 1).min(n)
 }
 
 /// Clears dangling `spatial_id` tags and hit spatial runs when a frame emitted only `LiveRect`

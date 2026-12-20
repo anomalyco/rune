@@ -364,6 +364,8 @@ impl PaintKeep {
         None
     }
     #[inline(always)]
+    #[doc(hidden)] pub fn invalidate_clean_inst_spans_from(&mut self, _from: usize) {}
+    #[inline(always)]
     #[doc(hidden)] pub fn invalidate(&mut self) {
         self.off_once = true;
     }

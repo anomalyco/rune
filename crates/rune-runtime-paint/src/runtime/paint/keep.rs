@@ -225,7 +225,7 @@ impl Default for PaintRec {
     pub(super) cur_bank_stamps: Vec<bank::BankStamp>,
     pub(super) prev_bank_stamps: Vec<bank::BankStamp>,
     pub(super) bank: bank::PaintBank,
-    pub(super) swapped_from_bank: bool,
+    pub(super) swapped_from_bank: bool, pub(super) prev_instances_stamp: (u64, u64, u64, usize), pub(super) clean_inst_spans: Vec<(u32, u32, u32)>,
     /// `nodes_gen` of `recs` / `prev` / `end` for O(1) same-topology `keep_begin` reuse.
     cur_nodes_gen: Option<u64>,
     prev_nodes_gen: Option<u64>,
@@ -362,7 +362,7 @@ impl PaintKeepCoreExt for RuntimeCore {
     /// of its subtrees are as last paint left them.
     fn keep_begin(&mut self, tree_order: bool, vp: [f32; 4], default_ring: Option<usize>, sel: &[(usize, usize, usize)], marks: &[(usize, usize, usize)]) {
         let k = self.paint.keep.or_insert();
-        k.pending_direct_fill = None;
+        k.pending_direct_fill = None; k.clean_inst_spans.clear();
         let retry_pass = std::mem::take(&mut k.in_retry);
         k.reset_pass_telemetry();
         k.frame_paint_passes = k.frame_paint_passes.saturating_add(1);
@@ -399,7 +399,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         if !retry_pass && !second && !is_snap && !flying && !has_lifted && !k.retained.has_prev() && !k.off_once
             && !self.paint.spatial.frame_enabled && !self.paint.spatial.prev_had_spatial && let Some(share_key) = key
         {
-            bank::maybe_swap_for_frame(k, &self.tree.nodes, share_key, atlas_stamp);
+            bank::maybe_swap_for_frame(k, &self.tree.nodes, share_key, atlas_stamp); if k.swapped_from_bank { k.prev_instances_stamp = (0, 0, 0, 0); }
         }
         let prev_stamp = k.atlas_stamp;
         let evicted_pages = k.page_track.begin(&self.text.atlas);

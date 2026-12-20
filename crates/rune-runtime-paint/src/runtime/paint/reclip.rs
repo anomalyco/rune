@@ -695,6 +695,7 @@ impl super::PaintKeep {
     #[doc(hidden)] pub fn invalidate(&mut self) {
         self.off_once = true;
         self.key = None;
+        self.clear_clean_inst_spans();
     }
 
     #[cfg(any(test, feature = "test-helpers"))]

@@ -222,6 +222,57 @@ impl PaintKeep {
         found
     }
 
+    /// Records a verbatim-copied byte-identical instance span `(dst, src, len)` from `self.instances`,
+    /// coalescing contiguous runs and staying `0 B` when the prior frame has no matching spatial chunks.
+    #[inline]
+    #[doc(hidden)] pub fn record_clean_inst_span(&mut self, dst: usize, src: usize, len: usize) {
+        if len == 0 || self.prev_instances_stamp == (0, 0, 0, 0) {
+            return;
+        }
+        let (Ok(d), Ok(s), Ok(l)) = (u32::try_from(dst), u32::try_from(src), u32::try_from(len)) else {
+            return;
+        };
+        if d.checked_add(l).is_none() || s.checked_add(l).is_none() {
+            return;
+        }
+        if let Some(last) = self.clean_inst_spans.last_mut() {
+            if last.0 + last.2 == d && last.1 + last.2 == s {
+                last.2 += l;
+                return;
+            }
+            if d < last.0 + last.2 {
+                self.invalidate_clean_inst_spans_from(dst);
+            }
+        }
+        self.clean_inst_spans.push((d, s, l));
+    }
+
+    /// Truncates or drops any recorded verbatim-copy instance span overlapping `from..`.
+    #[inline]
+    #[doc(hidden)] pub fn invalidate_clean_inst_spans_from(&mut self, from: usize) {
+        if self.clean_inst_spans.is_empty() {
+            return;
+        }
+        let from_u = u32::try_from(from).unwrap_or(u32::MAX);
+        while let Some(last) = self.clean_inst_spans.last_mut() {
+            if last.0 + last.2 <= from_u {
+                break;
+            }
+            if last.0 < from_u {
+                last.2 = from_u - last.0;
+                break;
+            }
+            self.clean_inst_spans.pop();
+        }
+    }
+
+    /// Clears recorded verbatim-copy instance spans and disables skipping for the current frame.
+    #[inline(always)]
+    #[doc(hidden)] pub fn clear_clean_inst_spans(&mut self) {
+        self.clean_inst_spans.clear();
+        self.prev_instances_stamp = (0, 0, 0, 0);
+    }
+
     /// Read-only view of the previous paint frame's swapped hit/help/drawn/inherited buffers.
     #[inline]
     #[doc(hidden)] pub fn prev_hit_geom(&self) -> PrevHitGeom<'_> {
@@ -243,8 +294,20 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
     /// Before a paint clears them: last paint's output and side tables become the record copies
     /// come from.
     fn keep_swap(&mut self) {
+        let prev_inst_stamp = self.instances_digest_key();
+        let sp_stamp = if self.paint.spatial.is_active() && !self.paint.spatial.has_layer_effects_in_chunks {
+            self.paint.spatial.draw_chunks_stamp
+        } else {
+            (0, 0, 0, 0)
+        };
         let had_markers = self.paint.has_compositor_markers;
         let k = self.paint.keep.or_insert();
+        k.prev_instances_stamp = if prev_inst_stamp != (0, 0, 0, 0) && prev_inst_stamp == sp_stamp {
+            prev_inst_stamp
+        } else {
+            (0, 0, 0, 0)
+        };
+        k.clean_inst_spans.clear();
         k.page_track.swap(&self.text.atlas);
         k.has_marks = had_markers;
         k.prev_has_outlines = k.has_outlines;

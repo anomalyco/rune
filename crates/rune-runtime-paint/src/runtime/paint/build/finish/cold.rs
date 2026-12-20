@@ -245,6 +245,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                     eff_brightness,
                     self.paint.srgb_blend,
                 );
+                if let Some(k) = self.paint.keep.get_mut() { k.invalidate_clean_inst_spans_from(first_instance); }
             }
             self.paint.keep.or_insert().cycles.drop_slot_for(i);
         }
@@ -257,6 +258,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                     matrix,
                     self.paint.srgb_blend,
                 );
+                if let Some(k) = self.paint.keep.get_mut() { k.invalidate_clean_inst_spans_from(first_instance); }
             }
             self.paint.keep.or_insert().cycles.drop_slot_for(i);
         }
@@ -294,6 +296,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                         crate::render::pack_fade(fade, fade_origin, instance.clip)
                     };
                 }
+                if let Some(k) = self.paint.keep.get_mut() { k.invalidate_clean_inst_spans_from(first_instance); }
             }
             if text_start.is_some() {
                 let text_clip = if self.tree.node(i).collapsing() && !self.tree.node(i).clips_both_axes() {
@@ -316,12 +319,14 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                 glyphs_clear,
                 text_start.and_then(|ts| ts.checked_sub(primitive_start)),
             );
+            if let Some(k) = self.paint.keep.get_mut() { k.invalidate_clean_inst_spans_from(primitive_start); }
         }
         // A faded effect slot's layer carries its clip; the slot and the layer's end don't.
         if let Some(at) = faded_slot {
             for instance in &mut self.instances[at..at + 2] {
                 instance.fade = [0; 4];
             }
+            if let Some(k) = self.paint.keep.get_mut() { k.invalidate_clean_inst_spans_from(at); }
         }
     }
 

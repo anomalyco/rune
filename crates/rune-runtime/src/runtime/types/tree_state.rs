@@ -646,10 +646,12 @@ impl TreeState {
     /// Index of the last node inside `root`'s contiguous pre-order subtree (`root` if leaf).
     #[inline]
     #[doc(hidden)] pub fn subtree_end(&self, root: usize) -> usize {
-        (root + 1..self.nodes.len())
-            .take_while(|&j| self.is_descendant(j, root))
-            .last()
-            .unwrap_or(root)
+        let (n, mut j) = (self.nodes.len(), root.saturating_add(1));
+        if j < n && self.fresh_input_indices().is_some_and(|idx| idx.preorder) {
+            while j < n && self.nodes[j].parent().is_some_and(|p| p >= root) { j += 1; }
+            return j - 1;
+        }
+        (j..n).take_while(|&k| self.is_descendant(k, root)).last().unwrap_or(root)
     }
 
     /// Direct child of `parent` before `end` whose path equals `path`.

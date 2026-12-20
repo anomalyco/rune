@@ -527,6 +527,7 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
                     g.slot.first_rect[1] += shift_px[1];
                     if shift_px != [0.0, 0.0] || !g.slot.matches_sample(self.clock, self.reduced_motion) {
                         g.slot.apply(self.clock, self.reduced_motion, &mut self.instances);
+                        self.paint.keep.or_insert().invalidate_clean_inst_spans_from(g.slot.first_inst);
                         g.slot.sampled_clock_bits = g.slot.spec.sample_clock(self.clock).to_bits();
                         g.slot.reduced_motion = self.reduced_motion;
                     }
@@ -735,9 +736,8 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
         for eb in &mut self.paint.effect_backdrops { if eb.at as usize >= at { eb.at += count as u32; } }
         self.paint.keep.or_insert().cycles.shift_after(at, count);
         self.paint.shift_selection_rect_indices_from(at, count);
-        self.paint.keep.or_insert().off_once = true;
-        self.paint.keep.or_insert().recording = false;
-        self.paint.keep.or_insert().dot_cycles.clear();
+        let k = self.paint.keep.or_insert();
+        (k.off_once, k.recording) = (true, false); k.dot_cycles.clear(); k.clear_clean_inst_spans();
     }
 
     #[inline]
