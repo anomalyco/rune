@@ -724,8 +724,7 @@ fn emit_split_run_decos(gr: GlyphRunView<'_>, window: &[(u32, u32, u32)], mut em
     let (mut cur_ink, mut cur_off, mut cur_w, mut cur_s, mut cur_e) = (0u32, 0.0f32, 0.0f32, u32::MAX, 0u32);
     let (mut pend_w, mut pend_s, mut pend_e, mut cx) = (0.0f32, u32::MAX, 0u32, gr.offset());
     for cl in gr.visual_clusters() {
-        let adv = cl.advance();
-        let cr = cl.text_range();
+        let (adv, cr) = (cl.advance(), cl.text_range());
         let (cs, ce) = (cr.start as u32, cr.end as u32);
         if rtl && cl.is_ligature_cont() {
             (pend_w, pend_s, pend_e) = (pend_w + adv, pend_s.min(cs), pend_e.max(ce));
@@ -743,8 +742,9 @@ fn emit_split_run_decos(gr: GlyphRunView<'_>, window: &[(u32, u32, u32)], mut em
         }
     }
     if pend_s != u32::MAX {
-        if cur_s == u32::MAX { (cur_ink, cur_off) = (deco_id_at(window, pend_s), cx); }
-        (cur_w, cur_s, cur_e) = (cur_w + pend_w, cur_s.min(pend_s), cur_e.max(pend_e));
+        let ink = deco_id_at(window, pend_s);
+        if cur_s != u32::MAX && ink == cur_ink { (cur_w, cur_s, cur_e) = (cur_w + pend_w, cur_s.min(pend_s), cur_e.max(pend_e)); }
+        else { if cur_ink != 0 { emit(cur_ink, cur_off, cur_w, cur_s, cur_e); } (cur_ink, cur_off, cur_w, cur_s, cur_e) = (ink, cx, pend_w, pend_s, pend_e); }
     }
     if cur_ink != 0 { emit(cur_ink, cur_off, cur_w, cur_s, cur_e); }
 }
@@ -954,5 +954,85 @@ mod deco_index_tests {
         let r_bg = decos.iter().find(|d| d.color == bg).expect("rtl bg");
         let r_ul = decos.iter().find(|d| d.color == ul).expect("rtl ul");
         assert!(r_bg.rect[0] > r_ul.rect[0], "RTL first word bg should sit right of ul: {decos:?}");
+    }
+
+    #[test]
+    fn orphaned_trailing_rtl_ligature_cont_resolves_own_span() {
+        use crate::engine::breaker::{GlyphSliceRecord, LineRecord, VisualItem};
+        use crate::engine::{BidiLevel, BreakReason, FontMetrics, ShapedCluster, ShapedParagraph, ShapedRun, Whitespace};
+
+        let rtl = BidiLevel::new(1);
+        let shaped = ShapedParagraph {
+            text_len: 6,
+            base_level: rtl,
+            quantize: true,
+            has_notdef: false,
+            runs: vec![ShapedRun {
+                byte_start: 0, byte_end: 6, cluster_start: 0, cluster_end: 3,
+                glyph_start: 0, glyph_end: 0, face_id: 0, span_id: 0, font_size: 14.0,
+                advance: 24.0, mono_shift_px: 0.0, metrics_index: 0, coords_start: 0,
+                coords_len: 0, bidi_level: rtl, synth_bold: false, flags: 0,
+            }],
+            clusters: vec![
+                ShapedCluster::new(0, 2, 8.0, 0, 0, false, Whitespace::None, false, false, false, true),
+                ShapedCluster::new(2, 2, 6.0, 0, 0, false, Whitespace::None, false, false, true, false),
+                ShapedCluster::new(4, 2, 10.0, 0, 0, false, Whitespace::None, false, false, false, true),
+            ],
+            glyphs: Vec::new(),
+            faces: Vec::new(),
+            font_metrics: vec![FontMetrics::fallback(14.0)],
+            normalized_coords: Vec::new(),
+            span_metrics: Vec::new(),
+            span_flags: Vec::new(),
+            style_span_ids: Vec::new(),
+            run_style_indices: vec![0],
+            para_base_levels: Vec::new(),
+            isolate_events: Vec::new(),
+            inline_boxes: Vec::new(),
+            logical_items: Vec::new(),
+            rare: None,
+        };
+        let mut layout = BrokenParagraph::default();
+        layout.shaped = std::sync::Arc::new(shaped);
+        // Visual left slice holds `[ب (4..6), ا (2..4, cont)]`; visual right slice holds `[ل (0..2, head)]`.
+        layout.glyph_slices = vec![
+            GlyphSliceRecord { run_index: 0, cluster_start: 1, cluster_end: 3 },
+            GlyphSliceRecord { run_index: 0, cluster_start: 0, cluster_end: 1 },
+        ];
+        layout.items = vec![
+            VisualItem::text_run(0.0, 16.0, 0, 0, rtl),
+            VisualItem::text_run(16.0, 8.0, 1, 0, rtl),
+        ];
+        layout.lines = vec![LineRecord::new(0, 2, BreakReason::None, 0.0, 12.0, 16.0, 24.0)];
+        layout.line_byte_ranges = vec![(0, 6)];
+        layout.width = 24.0;
+        layout.full_width = 24.0;
+        layout.height = 16.0;
+
+        let ts = TextSystem::default();
+        let c1 = Color { r: 0.9, g: 0.2, b: 0.2, a: 1.0 };
+        let c2 = Color { r: 0.2, g: 0.6, b: 0.9, a: 1.0 };
+        let mut out = Vec::new();
+
+        // Underline on `0..4` must include orphaned cont `2..4` (x=10..16), not drop it.
+        ts.decorations(&layout, &[Span::new(0, 4).underline(c1)], 1.0, [0.0, 0.0], &mut out);
+        let rects: Vec<_> = out.iter().map(|d| (d.rect, d.color)).collect();
+        assert_eq!(rects, vec![([10.0, 14.0, 6.0, 1.0], c1), ([16.0, 14.0, 8.0, 1.0], c1)]);
+
+        // Underline on `4..6` must stay on `4..6` (x=0..10) and not bleed onto orphaned cont `2..4`.
+        out.clear();
+        ts.decorations(&layout, &[Span::new(4, 6).underline(c1)], 1.0, [0.0, 0.0], &mut out);
+        let rects: Vec<_> = out.iter().map(|d| (d.rect, d.color)).collect();
+        assert_eq!(rects, vec![([0.0, 14.0, 10.0, 1.0], c1)]);
+
+        // Distinct spans on `0..4` and `4..6` keep separate colors and boundaries.
+        out.clear();
+        ts.decorations(&layout, &[Span::new(0, 4).underline(c1), Span::new(4, 6).underline(c2)], 1.0, [0.0, 0.0], &mut out);
+        let rects: Vec<_> = out.iter().map(|d| (d.rect, d.color)).collect();
+        assert_eq!(rects, vec![
+            ([0.0, 14.0, 10.0, 1.0], c2),
+            ([10.0, 14.0, 6.0, 1.0], c1),
+            ([16.0, 14.0, 8.0, 1.0], c1),
+        ]);
     }
 }
