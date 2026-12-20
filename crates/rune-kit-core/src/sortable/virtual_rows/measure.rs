@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
 use std::ops::Range;
 
@@ -43,9 +43,9 @@ pub(crate) struct VirtualDragSnapshot {
 
 /// Per-list live measurement state for [`SortableList::virtual_rows`](super::super::SortableList::virtual_rows).
 ///
-/// Tracks only mounted rows in a `BTreeMap<usize, VirtualRowEntry>` so view builds and pointer
-/// moves never allocate `O(count)` buffers, while cooperating with scroll-only `Remount` commits
-/// and `memo`/`region` row reuse.
+/// Tracks only mounted rows in a sorted `Vec<(usize, VirtualRowEntry)>` (strictly ascending
+/// indices) so view builds and pointer moves never allocate `O(count)` buffers, while cooperating
+/// with scroll-only `Remount` commits and `memo`/`region` row reuse.
 pub(crate) struct VirtualMeasure {
     count: Cell<usize>,
     estimated_row_height: Cell<f32>,
@@ -54,7 +54,7 @@ pub(crate) struct VirtualMeasure {
     cleared_for_gen: Cell<bool>,
     body_rect: Live<[f32; 4]>,
     visible_range: RefCell<Option<Range<usize>>>,
-    rows: RefCell<BTreeMap<usize, VirtualRowEntry>>,
+    rows: RefCell<Vec<(usize, VirtualRowEntry)>>,
     seed_rects: RefCell<HashMap<String, [f32; 4], BuildHasherDefault<rune_motion::Fx>>>,
     /// Sorted ascending original indices of `dragged_ids` captured on `Phase::Down` for O(log K)
     /// multi-item target resolution on `Phase::Move`.
@@ -86,7 +86,7 @@ impl VirtualMeasure {
             cleared_for_gen: Cell::new(false),
             body_rect: Live::new([0.0; 4]),
             visible_range: RefCell::new(None),
-            rows: RefCell::new(BTreeMap::new()),
+            rows: RefCell::new(Vec::new()),
             seed_rects: RefCell::new(HashMap::default()),
             drag_indices: RefCell::new(Vec::new()),
             drag_content: RefCell::new(None),
@@ -125,7 +125,8 @@ impl VirtualMeasure {
         self.cleared_for_gen.set(false);
         {
             let mut rows = self.rows.borrow_mut();
-            rows.retain(|&idx, _| idx < count);
+            let keep = rows.partition_point(|&(idx, _)| idx < count);
+            rows.truncate(keep);
         }
         {
             let mut visible = self.visible_range.borrow_mut();
@@ -156,18 +157,23 @@ impl VirtualMeasure {
         if build_gen == self.view_gen.get() && !self.cleared_for_gen.get() {
             let mut seeds = self.seed_rects.borrow_mut();
             seeds.clear();
-            for entry in rows.values() {
+            for (_, entry) in rows.drain(..) {
                 let r = entry.rect.get();
                 if rect_has_height(r) {
-                    seeds.insert(entry.id.clone(), r);
+                    seeds.insert(entry.id, r);
                 }
             }
-            rows.clear();
             self.cleared_for_gen.set(true);
         }
 
-        let prev_same_slot = rows
-            .get(&index)
+        let slot = if rows.last().is_none_or(|&(k, _)| k < index) {
+            Err(rows.len())
+        } else {
+            rows.binary_search_by_key(&index, |&(k, _)| k)
+        };
+        let prev_same_slot = slot
+            .ok()
+            .map(|pos| &rows[pos].1)
             .filter(|old| old.id == id)
             .map(|old| old.rect.get())
             .filter(|&r| rect_has_height(r));
@@ -175,10 +181,17 @@ impl VirtualMeasure {
         let newly_mounted = prev_same_slot.is_none() && prev_seeded.is_none();
         let seeded = prev_same_slot.or(prev_seeded).unwrap_or([0.0; 4]);
         let rect = Live::new(seeded);
-        rows.insert(
-            index,
-            VirtualRowEntry { id, rect: rect.clone(), allow_drop_onto, selected, item_draggable },
-        );
+        let entry = VirtualRowEntry { id, rect: rect.clone(), allow_drop_onto, selected, item_draggable };
+        match slot {
+            Ok(pos) => rows[pos].1 = entry,
+            Err(pos) => {
+                if pos == rows.len() {
+                    rows.push((index, entry));
+                } else {
+                    rows.insert(pos, (index, entry));
+                }
+            }
+        }
         (rect, newly_mounted)
     }
 
@@ -191,7 +204,7 @@ impl VirtualMeasure {
         *self.visible_range.borrow_mut() = Some(range);
         let mut rows = self.rows.borrow_mut();
         if rows.len() > limit {
-            rows.retain(|&idx, _| idx >= lo && idx < hi);
+            rows.retain(|&(idx, _)| idx >= lo && idx < hi);
         }
     }
 
@@ -207,7 +220,7 @@ impl VirtualMeasure {
         if let Some(range) = self.reported_visible_range() {
             return range.contains(&index);
         }
-        self.rows.borrow().contains_key(&index)
+        get_row(&self.rows.borrow(), index).is_some()
     }
 
     /// Computes a single PageUp/PageDown step size in rows from the visible range or viewport height.
@@ -228,7 +241,7 @@ impl VirtualMeasure {
     /// Reads the latest measured `[x, y, w, h]` rect for `item_id` (preferring `index`).
     pub(crate) fn item_rect(&self, index: usize, item_id: &str) -> Option<[f32; 4]> {
         let rows = self.rows.borrow();
-        if let Some(entry) = rows.get(&index)
+        if let Some(entry) = get_row(&rows, index)
             && entry.id == item_id
         {
             let r = entry.rect.get();
@@ -236,7 +249,7 @@ impl VirtualMeasure {
                 return Some(r);
             }
         }
-        rows.values().find_map(|entry| {
+        rows.iter().find_map(|(_, entry)| {
             if entry.id == item_id {
                 let r = entry.rect.get();
                 if rect_has_height(r) {
@@ -250,9 +263,7 @@ impl VirtualMeasure {
     /// Returns `false` only when `index` is currently mounted with matching `id` and its
     /// [`SortableItem::draggable`](super::super::SortableItem::draggable) flag was set to `false`.
     pub(crate) fn is_mounted_item_draggable(&self, index: usize, id: &str) -> bool {
-        self.rows
-            .borrow()
-            .get(&index)
+        get_row(&self.rows.borrow(), index)
             .filter(|entry| entry.id == id)
             .is_none_or(|entry| entry.item_draggable)
     }
@@ -265,7 +276,8 @@ impl VirtualMeasure {
         let mut indices = Vec::new();
         let mut id_refs: Vec<&str> = Vec::new();
         let mut seen: Option<HashSet<&str, BuildHasherDefault<rune_motion::Fx>>> = None;
-        for (&idx, entry) in rows.iter() {
+        for (idx, entry) in rows.iter() {
+            let idx = *idx;
             if !entry.selected || !entry.item_draggable || !is_draggable(idx) {
                 continue;
             }
@@ -356,19 +368,13 @@ impl VirtualMeasure {
             return ResolvedDragTarget::Gap { target: None, noop: true };
         }
         let rows = self.rows.borrow();
-        let vis = self.visible_range.borrow().clone();
-
-        let use_visible = vis.as_ref().is_some_and(|range| {
-            rows.range(range.start.min(count)..range.end.min(count))
-                .any(|(_, e)| rect_has_height(e.rect.get()))
-        });
-
-        let range = if use_visible {
-            let r = vis.expect("checked Some");
-            r.start.min(count)..r.end.min(count)
-        } else {
-            0..count
-        };
+        let vis_window = self
+            .visible_range
+            .borrow()
+            .as_ref()
+            .map(|range| rows_range(&rows, range.start.min(count)..range.end.min(count)))
+            .filter(|window| window.iter().any(|(_, e)| rect_has_height(e.rect.get())));
+        let window = vis_window.unwrap_or_else(|| rows_range(&rows, 0..count));
 
         let in_viewport = viewport_rect
             .filter(|&vr| rect_has_height(vr))
@@ -377,7 +383,7 @@ impl VirtualMeasure {
         let drag_set = (check_drop_onto && in_viewport).then(|| DragIdSet::new(dragged_ids));
 
         if let Some(ref drag_set) = drag_set {
-            for (_, entry) in rows.range(range.clone()) {
+            for (_, entry) in window {
                 if !entry.allow_drop_onto {
                     continue;
                 }
@@ -401,7 +407,8 @@ impl VirtualMeasure {
 
         let mut first_measured = false;
         let mut gap = 0usize;
-        for (&idx, entry) in rows.range(range) {
+        for (idx, entry) in window {
+            let idx = *idx;
             let r = entry.rect.get();
             if !rect_has_height(r) {
                 continue;
@@ -448,6 +455,18 @@ impl VirtualMeasure {
             noop,
         }
     }
+}
+
+fn get_row(rows: &[(usize, VirtualRowEntry)], index: usize) -> Option<&VirtualRowEntry> {
+    rows.binary_search_by_key(&index, |&(k, _)| k).ok().map(|pos| &rows[pos].1)
+}
+
+fn rows_range(rows: &[(usize, VirtualRowEntry)], range: Range<usize>) -> &[(usize, VirtualRowEntry)] {
+    if range.start >= range.end {
+        return &[];
+    }
+    let tail = &rows[rows.partition_point(|&(k, _)| k < range.start)..];
+    &tail[..tail.partition_point(|&(k, _)| k < range.end)]
 }
 
 /// Computes `(post_removal_to_index, is_noop)` for a multi-item drag from sorted, strictly
