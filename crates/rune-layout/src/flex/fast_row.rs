@@ -498,7 +498,7 @@ fn try_enter_fast_row_inner(
         };
     }
     solver.store.scratch.fast_children.truncate(fast_base);
-    if total_grow > 0.0
+    if (total_grow > 0.0 || has_shrink)
         && (has_auto_cross_leaf
             || !total_grow.is_finite()
             || bx.inner_w.is_none_or(|iw| total_w > iw)
@@ -510,7 +510,7 @@ fn try_enter_fast_row_inner(
     }
 
     let outer_w = match known.width {
-        Some(w) => if total_grow > 0.0 { bx.inner_w.unwrap_or(w) + bx.inset_sum.width } else { w },
+        Some(w) => if total_grow > 0.0 || has_shrink { bx.inner_w.unwrap_or(w) + bx.inset_sum.width } else { w },
         None => (total_w + bx.inset_sum.width).maybe_clamp(bx.min_sz.width, bx.max_sz.width).max(bx.pb_sum.width),
     };
     let outer_h = match known.height {

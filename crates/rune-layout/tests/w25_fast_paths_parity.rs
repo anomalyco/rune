@@ -798,60 +798,139 @@ fn fast_row_auto_cross_and_shrink_parity() {
 }
 
 #[test]
-fn fast_children_unwind_clears_scratch_and_recovers() {
-    let mut st = LayoutStore::new();
-    st.begin_commit();
-    let l0 = add_node(
-        &mut st,
-        10,
-        1,
-        LayoutStyle::rune_base(FlexDirection::Row),
-        Some(1),
-        &[],
-    );
-    let l1 = add_node(
-        &mut st,
-        11,
-        2,
-        LayoutStyle::rune_base(FlexDirection::Row),
-        Some(1),
-        &[],
-    );
-    let mut c0s = LayoutStyle::rune_base(FlexDirection::Column);
-    c0s.set_width(length(100.0));
-    let c0 = add_node(&mut st, 20, 0, c0s, None, &[l0, l1]);
-    let mut c1s = LayoutStyle::rune_base(FlexDirection::Column);
-    c1s.set_width(length(100.0));
-    let c1_leaf = add_node(
-        &mut st,
-        12,
-        3,
-        LayoutStyle::rune_base(FlexDirection::Row),
-        Some(1),
-        &[],
-    );
-    let c1 = add_node(&mut st, 21, 0, c1s, None, &[c1_leaf]);
-    let row = add_node(
-        &mut st,
-        30,
-        0,
-        LayoutStyle::rune_base(FlexDirection::Row),
-        None,
-        &[c0, c1],
-    );
-    let mut rs = LayoutStyle::rune_base(FlexDirection::Column);
-    rs.set_width(length(220.0));
-    let l2 = add_node(
-        &mut st,
-        13,
-        4,
-        LayoutStyle::rune_base(FlexDirection::Row),
-        Some(1),
-        &[],
-    );
-    let root = add_node(&mut st, 1, 0, rs, None, &[row, l2]);
-    st.finish_flatten();
+fn fast_row_fixed_cross_shrink_guards_parity() {
+    let run_pair =
+        |label: &str,
+         build: &dyn Fn(&mut LayoutStore, bool) -> (SlotId, Vec<SlotId>),
+         meas: fn(LayoutInput, Option<usize>, &LayoutStyle) -> LayoutOutput| {
+            let run = |slow: bool| {
+                let mut st = LayoutStore::new();
+                st.begin_commit();
+                let (root, slots) = build(&mut st, slow);
+                st.finish_flatten();
+                st.compute_layout(root, Size::MAX_CONTENT, meas);
+                (st, slots)
+            };
+            let (fast, fs) = run(false);
+            let (slow, ss) = run(true);
+            assert_tree_parity(&fast, &slow, &fs, &ss, label);
+            (fast, fs)
+        };
+    let zero = |inp: LayoutInput, _: Option<usize>, s: &LayoutStyle| {
+        compute_leaf_layout(inp, s, |_, _| Size::ZERO)
+    };
+    let sixty = |inp: LayoutInput, _: Option<usize>, s: &LayoutStyle| {
+        compute_leaf_layout(inp, s, |_, _| Size::new(60.0, 60.0))
+    };
 
+    // 1. ContentSize min_height on auto-height has_shrink row inside grow column (25 / 75).
+    let (fast, fs) = run_pair(
+        "row_shrink_content_min_h",
+        &|st, slow| {
+            let mut a = LayoutStyle::rune_base(FlexDirection::Row);
+            a.set_flex_grow(1.0);
+            a.set_flex_basis(length(0.0));
+            a.set_min_height(length(0.0));
+            let ka = add_node(st, 2, 1, a, None, &[]);
+            let mut inner = fixed(FlexDirection::Row, 50.0, 20.0);
+            inner.set_flex_shrink(1.0);
+            let ki = add_node(st, 4, 2, force_generic(inner, slow), None, &[]);
+            let mut b = LayoutStyle::rune_base(FlexDirection::Row);
+            b.set_width(length(200.0));
+            b.set_flex_grow(1.0);
+            b.set_min_height(length(50.0));
+            let kb = add_node(st, 3, 0, b, None, &[ki]);
+            let root = add_node(
+                st,
+                1,
+                0,
+                fixed(FlexDirection::Column, 200.0, 100.0),
+                None,
+                &[ka, kb],
+            );
+            (root, vec![root, ka, kb, ki])
+        },
+        zero,
+    );
+    assert_eq!(fast.box_layout(fs[1]).h.to_bits(), 25.0f32.to_bits());
+    assert_eq!(fast.box_layout(fs[2]).h.to_bits(), 75.0f32.to_bits());
+
+    // 2. Auto-height fitting has_shrink row + stretched auto-height contextless leaf (60.0).
+    let (fast, fs) = run_pair(
+        "row_shrink_ctxless_auto_cross",
+        &|st, slow| {
+            let mut a = fixed(FlexDirection::Row, 20.0, 10.0);
+            a.set_flex_shrink(1.0);
+            let mut b = LayoutStyle::rune_base(FlexDirection::Row);
+            b.set_width(length(20.0));
+            let ka = add_node(st, 2, 1, force_generic(a, slow), None, &[]);
+            let kb = add_node(st, 3, 2, force_generic(b, slow), None, &[]);
+            let mut rs = LayoutStyle::rune_base(FlexDirection::Row);
+            rs.set_width(length(100.0));
+            let root = add_node(st, 1, 0, rs, None, &[ka, kb]);
+            (root, vec![root, ka, kb])
+        },
+        sixty,
+    );
+    assert_eq!(fast.box_layout(fs[0]).h.to_bits(), 60.0f32.to_bits());
+
+    // 3. Fixed-cross fitting has_shrink row matches `(w - inset) + inset` bit-for-bit.
+    let (fast, fs) = run_pair(
+        "row_shrink_frac_outer_w",
+        &|st, slow| {
+            let mut a = fixed(FlexDirection::Row, 20.0, 20.0);
+            a.set_flex_shrink(1.0);
+            let ka = add_node(st, 2, 1, force_generic(a, slow), None, &[]);
+            let mut rs = fixed(FlexDirection::Row, 100.1, 40.0);
+            rs.set_pad_left(30.2);
+            let root = add_node(st, 1, 0, rs, None, &[ka]);
+            (root, vec![root, ka])
+        },
+        zero,
+    );
+    assert_eq!(fast.box_layout(fs[0]).w.to_bits(), 0x42c8_3332u32);
+}
+
+#[test]
+fn fast_children_unwind_clears_scratch_and_recovers() {
+    let build = |st: &mut LayoutStore, slow: bool| {
+        st.begin_commit();
+        let leaf = |st: &mut LayoutStore, k, i| {
+            add_node(
+                st,
+                k,
+                i,
+                force_generic(LayoutStyle::rune_base(FlexDirection::Row), slow),
+                Some(1),
+                &[],
+            )
+        };
+        let l0 = leaf(st, 10, 1);
+        let l1 = leaf(st, 11, 2);
+        let c1_leaf = leaf(st, 12, 3);
+        let l2 = leaf(st, 13, 4);
+        let mut c0s = LayoutStyle::rune_base(FlexDirection::Column);
+        c0s.set_width(length(100.0));
+        let c0 = add_node(st, 20, 0, force_generic(c0s, slow), None, &[l0, l1]);
+        let mut c1s = LayoutStyle::rune_base(FlexDirection::Column);
+        c1s.set_width(length(100.0));
+        let c1 = add_node(st, 21, 0, force_generic(c1s, slow), None, &[c1_leaf]);
+        let row = add_node(
+            st,
+            30,
+            0,
+            force_generic(LayoutStyle::rune_base(FlexDirection::Row), slow),
+            None,
+            &[c0, c1],
+        );
+        let mut rs = LayoutStyle::rune_base(FlexDirection::Column);
+        rs.set_width(length(220.0));
+        let root = add_node(st, 1, 0, rs, None, &[row, l2]);
+        st.finish_flatten();
+        (root, [root, row, c0, c1, l0, l1, l2])
+    };
+    let mut st = LayoutStore::new();
+    let (root, fslots) = build(&mut st, false);
     let res = catch_unwind(AssertUnwindSafe(|| {
         st.compute_layout(root, Size::MAX_CONTENT, |inp, ctx, s| {
             if ctx == Some(2) {
@@ -862,82 +941,11 @@ fn fast_children_unwind_clears_scratch_and_recovers() {
     }));
     assert!(res.is_err());
 
-    // Subsequent layout on the same store must succeed cleanly and match a fresh store.
     st.compute_layout(root, Size::MAX_CONTENT, wrap_measure);
     let mut fresh = LayoutStore::new();
-    fresh.begin_commit();
-    let fl0 = add_node(
-        &mut fresh,
-        10,
-        1,
-        force_generic(LayoutStyle::rune_base(FlexDirection::Row), true),
-        Some(1),
-        &[],
-    );
-    let fl1 = add_node(
-        &mut fresh,
-        11,
-        2,
-        force_generic(LayoutStyle::rune_base(FlexDirection::Row), true),
-        Some(1),
-        &[],
-    );
-    let mut fc0s = LayoutStyle::rune_base(FlexDirection::Column);
-    fc0s.set_width(length(100.0));
-    let fc0 = add_node(
-        &mut fresh,
-        20,
-        0,
-        force_generic(fc0s, true),
-        None,
-        &[fl0, fl1],
-    );
-    let mut fc1s = LayoutStyle::rune_base(FlexDirection::Column);
-    fc1s.set_width(length(100.0));
-    let fc1_leaf = add_node(
-        &mut fresh,
-        12,
-        3,
-        force_generic(LayoutStyle::rune_base(FlexDirection::Row), true),
-        Some(1),
-        &[],
-    );
-    let fc1 = add_node(
-        &mut fresh,
-        21,
-        0,
-        force_generic(fc1s, true),
-        None,
-        &[fc1_leaf],
-    );
-    let frow = add_node(
-        &mut fresh,
-        30,
-        0,
-        force_generic(LayoutStyle::rune_base(FlexDirection::Row), true),
-        None,
-        &[fc0, fc1],
-    );
-    let mut frs = LayoutStyle::rune_base(FlexDirection::Column);
-    frs.set_width(length(220.0));
-    let fl2 = add_node(
-        &mut fresh,
-        13,
-        4,
-        force_generic(LayoutStyle::rune_base(FlexDirection::Row), true),
-        Some(1),
-        &[],
-    );
-    let froot = add_node(&mut fresh, 1, 0, frs, None, &[frow, fl2]);
-    fresh.finish_flatten();
+    let (froot, sslots) = build(&mut fresh, true);
     fresh.compute_layout(froot, Size::MAX_CONTENT, wrap_measure);
-    assert_tree_parity(
-        &st,
-        &fresh,
-        &[root, row, c0, c1, l0, l1, l2],
-        &[froot, frow, fc0, fc1, fl0, fl1, fl2],
-        "post_unwind",
-    );
+    assert_tree_parity(&st, &fresh, &fslots, &sslots, "post_unwind");
 
     let aux_before = st.storage_stats().cold_aux_bytes;
     st.trim_in_place(true);
