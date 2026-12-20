@@ -423,6 +423,12 @@ fn canonical_table_preserves_web_and_warning_projections() {
     assert_eq!(focus_role(Role::Grid), "grid");
     assert_eq!(focus_role(Role::TreeGrid), "treegrid");
     assert_eq!(focus_role(Role::Document), "document");
+    assert_eq!(map("application", &cx()), Some(Role::Application));
+    assert_eq!(container_tag("application"), Some("div"));
+    assert_eq!(container_aria("application"), Some("application"));
+    assert_eq!(focus_role(Role::Application), "application");
+    assert_eq!(name(Role::Application), "application");
+    assert_eq!(intern_role("application"), Some("application"));
     assert_eq!(focus_role(Role::List), "group");
 }
 

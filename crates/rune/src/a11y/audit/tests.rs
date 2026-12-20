@@ -169,6 +169,21 @@ fn focus_role_mismatch_flags_proxy_and_non_focusable_controls_only() {
 }
 
 #[test]
+fn application_role_passes_audit_focusable_and_non_focusable() {
+    fn view(_: &(), cx: &mut Cx<()>) -> El {
+        cx.web_focus();
+        col().w_full().gap(8.0)
+            .child(el().key("app-map").role("application").label("Map").focusable(true).size(200.0, 200.0))
+            .child(el().key("app-static").role("application").size(200.0, 200.0))
+    }
+
+    let rt = run_frame(view);
+    let issues = rt.a11y_audit_with(&A11yAuditOptions::all());
+    assert!(issues.iter().all(|i| i.rule != A11yAuditRule::FocusRoleMismatch), "got: {issues:#?}");
+    assert!(issues.is_empty(), "got: {issues:#?}");
+}
+
+#[test]
 fn small_target_catches_unkeyed_on_press_and_respects_threshold() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col().w_full().gap(8.0)

@@ -310,6 +310,7 @@ const fn ak_meta(role: Role) -> AkRoleMeta {
         Role::Log => D.focus("log"),
         Role::Dialog => D.focus("dialog"),
         Role::AlertDialog => D.focus("alertdialog"),
+        Role::Application => D.focus("application"),
         Role::ListBox => D.focus("listbox"),
         Role::Menu => D.focus("menu"),
         Role::MenuBar => D.focus("menubar"),

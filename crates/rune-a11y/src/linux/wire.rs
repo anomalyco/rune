@@ -417,7 +417,7 @@ pub(crate) enum AtspiRole {
     Separator = 50, Slider = 51, SpinButton = 52, StatusBar = 54, Table = 55, TableCell = 56,
     Terminal = 60, ToggleButton = 62, ToolBar = 63, ToolTip = 64, Tree = 65, TreeTable = 66,
     Unknown = 67, Window = 69, Extended = 70, Header = 71, Footer = 72, Paragraph = 73,
-    Application = 75, Entry = 79, DocumentFrame = 82, Heading = 83,
+    Application = 75, Embedded = 78, Entry = 79, DocumentFrame = 82, Heading = 83,
     Section = 85, Form = 87, Link = 88, TableRow = 90, TreeItem = 91,
     DocumentWeb = 95, Comment = 97, ListBox = 98, Notification = 101, LevelBar = 103,
     BlockQuote = 105, Article = 109, Landmark = 110,

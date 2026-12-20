@@ -78,6 +78,7 @@ impl NodeWrapper<'_> {
         match self.0.role() {
             Role::Alert => AtspiRole::Notification,
             Role::AlertDialog => AtspiRole::Alert,
+            Role::Application => AtspiRole::Embedded,
             Role::Comment => AtspiRole::Section,
             Role::Article => AtspiRole::Article,
             Role::Banner | Role::Header => AtspiRole::Landmark,

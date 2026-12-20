@@ -200,4 +200,5 @@ impl RoleSpec {
     RoleSpec::role("definition", Role::Definition).container("dd"),
     RoleSpec::new("sidebar-grip", AkRole::Separator),
     RoleSpec::new("presentation", AkRole::Omit),
+    RoleSpec::role("application", Role::Application).aria_container(),
 ];

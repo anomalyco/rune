@@ -52,6 +52,7 @@ pub enum Role {
     UrlInput,
     Alert,
     AlertDialog,
+    Application,
     Article,
     Banner,
     Blockquote,
