@@ -115,6 +115,7 @@ impl MarkdownStyle {
         self.table_frame = None;
         self.table_rule = border;
         self.table_head_fill = header_fill;
+        self.invalidate_digest();
         self
     }
     /// The rounded outline around a table, or `None` for none; a rule then runs under the
@@ -122,11 +123,13 @@ impl MarkdownStyle {
     pub fn table_outline(mut self, outline: Option<Color>) -> Self {
         self.table_outline = outline;
         self.table_frame = None;
+        self.invalidate_digest();
         self
     }
     /// The hairline under the header and between rows.
     pub fn table_rules(mut self, c: Color) -> Self {
         self.table_rule = c;
+        self.invalidate_digest();
         self
     }
     /// A vertical hairline at the leading edge of every column after the first, the full height of
@@ -134,28 +137,33 @@ impl MarkdownStyle {
     /// right-to-left table it stands on each column's right edge.
     pub fn table_column_rules(mut self, c: Option<Color>) -> Self {
         self.table_col_rule = c;
+        self.invalidate_digest();
         self
     }
     /// An overlay drawn over a body row while the pointer is over it (`None` by default), as
     /// CSS's `tbody tr:hover`. The header row never takes it.
     pub fn table_row_hover(mut self, c: Option<Color>) -> Self {
         self.table_row_hover = c;
+        self.invalidate_digest();
         self
     }
     /// How columns narrow when a table is wider than its text column
     /// ([`TableShrink::Proportional`] by default).
     pub fn table_shrink(mut self, rule: TableShrink) -> Self {
         self.table_shrink = rule;
+        self.invalidate_digest();
         self
     }
     /// The header row's text colour (the body text colour by default).
     pub fn table_header_text(mut self, c: Color) -> Self {
         self.table_head_text = c;
+        self.invalidate_digest();
         self
     }
     /// The header row's fill alone (`table` sets it with the border).
     pub fn table_header_fill(mut self, c: Color) -> Self {
         self.table_head_fill = c;
+        self.invalidate_digest();
         self
     }
     /// The hairline under the header row, when it should stand out from the row rules, as a
@@ -163,23 +171,27 @@ impl MarkdownStyle {
     /// by default.
     pub fn table_header_rule(mut self, c: Color) -> Self {
         self.table_head_rule = Some(c);
+        self.invalidate_digest();
         self
     }
     /// The header row's weight (the strong weight by default), for a medium-weight `th` beside
     /// bold `strong` text.
     pub fn table_header_weight(mut self, w: f32) -> Self {
         self.table_head_weight = (w.is_finite() && w > 0.0).then_some(w);
+        self.invalidate_digest();
         self
     }
     /// Whether cells set figures at one width (OpenType `tnum`) so numbers line up down a
     /// column. On by default; only digits change.
     pub fn table_tabular_figures(mut self, on: bool) -> Self {
         self.table_tabular = on;
+        self.invalidate_digest();
         self
     }
     /// The narrowest a column shrinks to when its longest word is wider (120 points by default).
     pub fn table_min_column(mut self, points: f32) -> Self {
         self.table_min_column = pts(points);
+        self.invalidate_digest();
         self
     }
     /// The cells' font (the body font by default). The header takes it at the strong weight,
@@ -187,12 +199,14 @@ impl MarkdownStyle {
     /// style at 0.93 of its size.
     pub fn table_font(mut self, f: TextStyle) -> Self {
         self.table_font = Some(f);
+        self.invalidate_digest();
         self
     }
     /// Each cell's padding: `x` on the left and right, `y` above and below (10 and 6 points by
     /// default).
     pub fn table_cell_padding(mut self, x: f32, y: f32) -> Self {
         self.table_pad = [pts(x), pts(y)];
+        self.invalidate_digest();
         self
     }
     /// Whether the first column starts at the table's left edge, with no left padding, so its
@@ -200,6 +214,7 @@ impl MarkdownStyle {
     /// `padding-left: 0`. Off by default.
     pub fn table_flush_left(mut self, on: bool) -> Self {
         self.table_flush_left = on;
+        self.invalidate_digest();
         self
     }
     /// Tables that read like a data [`Table`](crate::Table) beside them: its cell font, cell
@@ -240,12 +255,14 @@ impl MarkdownStyle {
         self.table_frame = None;
         self.table_body = None;
         self.table_head_pad = None;
+        self.invalidate_digest();
         self
     }
     /// A rounded frame around the table in place of the outline: filled `fill`, with a
     /// half-point `ring` drawn inside its edge and `pad` points between the edge and the rows.
     pub fn table_frame(mut self, fill: Color, ring: Color, pad: f32) -> Self {
         self.table_frame = Some(TableFrame { fill, ring, pad: pts(pad) });
+        self.invalidate_digest();
         self
     }
     /// The body rows on a card of their own inside the frame: filled `fill`, rounded `radius`,
@@ -254,12 +271,14 @@ impl MarkdownStyle {
     /// rows only.
     pub fn table_body(mut self, fill: Color, radius: f32, shadows: &[rune::Shadow]) -> Self {
         self.table_body = Some(TableBody { fill, radius: pts(radius), shadows: shadows.to_vec() });
+        self.invalidate_digest();
         self
     }
     /// The header cells' padding, `x` on the left and right and `y` above and below (the body
     /// cells' [`Self::table_cell_padding`] by default).
     pub fn table_header_pad(mut self, x: f32, y: f32) -> Self {
         self.table_head_pad = Some([pts(x), pts(y)]);
+        self.invalidate_digest();
         self
     }
     /// Whether a table fills the text's width (a web table's `width: 100%`), the extra space
@@ -267,18 +286,21 @@ impl MarkdownStyle {
     /// as wide as its content. A table wider than the text shrinks or scrolls either way.
     pub fn table_full_width(mut self, on: bool) -> Self {
         self.table_full_width = on;
+        self.invalidate_digest();
         self
     }
     /// Whether cells follow their column's `:-:` and `--:` alignment (on by default). Off, every
     /// cell starts at its column's left, as a web table whose CSS sets `text-align: start`.
     pub fn table_column_align(mut self, on: bool) -> Self {
         self.table_align = on;
+        self.invalidate_digest();
         self
     }
     /// The space above and below a table (12 and 16 points by default). Like the other blocks'
     /// margins, it collapses with the space a neighbour wants, taking the larger.
     pub fn table_margin(mut self, top: f32, bottom: f32) -> Self {
         self.table_margin = [pts(top), pts(bottom)];
+        self.invalidate_digest();
         self
     }
     /// A table that scrolls sideways ([`Markdown::scroll_wide`] with [`Self::text_width`]) gets a
@@ -287,6 +309,7 @@ impl MarkdownStyle {
     /// while the pointer is over the thumb or drags it. None by default.
     pub fn table_scroll_bar(mut self, thumb: Color, thumb_hover: Color) -> Self {
         self.table_bar = Some([thumb, thumb_hover]);
+        self.invalidate_digest();
         self
     }
     /// A data table on a card, from the kit's tokens: the body rows on a raised `bg_base` card
@@ -300,6 +323,7 @@ impl MarkdownStyle {
             radius: 4.0,
             shadows: k.shadow_layers(&k.elevation.raised).collect(),
         });
+        self.invalidate_digest();
         self.table_frame(c.layer_01, c.border_muted, 2.0)
             .table_rules(c.border_muted)
             .table_header_text(c.text_faint)

@@ -25,7 +25,16 @@ impl<T: std::fmt::Debug> std::hash::Hash for HashFmt<T> {
 
 #[inline]
 pub(in crate::markdown) fn hash_style(s: &MarkdownStyle, include_text_width: bool, state: &mut impl std::hash::Hasher) {
-    hash_style_dyn(s, include_text_width, state);
+    let &(d0, d1) = s.cached_digest.get_or_init(|| {
+        let mut h = crate::markdown::memo::PairHasher::new();
+        hash_style_dyn(s, false, &mut h);
+        h.finish128()
+    });
+    state.write_u64(d0);
+    state.write_u64(d1);
+    if include_text_width {
+        s.text_width.map(f32_bits).hash(state);
+    }
 }
 
 #[inline(never)]
@@ -125,6 +134,7 @@ fn hash_style_dyn(s: &MarkdownStyle, include_text_width: bool, mut sink: &mut dy
             diagram,
             #[cfg(feature = "mermaid")]
             diagram_flowchart,
+            cached_digest: _,
     } = *s;
         (text, muted, accent, link_underline, code_bg, code_block_fill, code_block_border, quote_rule, rule).hash(state);
         (body, headings, heading_color, code_block, (code_text, plain_code_text, inline_code_text, strong_color), (shortcut_keycaps, shortcut_border), shell, link_hover, list_outside, list_nested.map(|n| n.map(f32_bits)), table_align).hash(state);
@@ -202,5 +212,131 @@ fn hash_style_dyn(s: &MarkdownStyle, include_text_width: bool, mut sink: &mut dy
 impl std::hash::Hash for MarkdownStyle {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         hash_style(self, true, state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn digest_of(s: &MarkdownStyle, include_text_width: bool) -> (u64, u64) {
+        let mut h = crate::markdown::memo::PairHasher::new();
+        hash_style(s, include_text_width, &mut h);
+        h.finish128()
+    }
+
+    fn assert_invalidates(
+        base: &MarkdownStyle,
+        base_digest: (u64, u64),
+        label: &str,
+        f: impl Fn(MarkdownStyle) -> MarkdownStyle,
+    ) {
+        let mutated = f(base.clone());
+        assert!(mutated.cached_digest.get().is_none(), "{label} must clear cached_digest");
+        let fresh = f(MarkdownStyle::neutral(true));
+        let got = digest_of(&mutated, true);
+        assert_eq!(got, digest_of(&fresh, true), "{label} must match freshly built digest");
+        assert_ne!(got, base_digest, "{label} must change digest");
+    }
+
+    #[test]
+    fn cached_digest_populates_clones_and_invalidates_on_builders() {
+        fn assert_traits<T: Clone + std::fmt::Debug + Send + Sync>() {}
+        assert_traits::<MarkdownStyle>();
+
+        let base = MarkdownStyle::neutral(true);
+        assert!(base.cached_digest.get().is_none());
+        let base_false = digest_of(&base, false);
+        assert_eq!(base_false, digest_of(&base, false));
+        let cached = base.cached_digest.get().copied();
+        assert!(cached.is_some());
+
+        let cloned = base.clone();
+        assert_eq!(cloned.cached_digest.get().copied(), cached);
+        let base_true = digest_of(&base, true);
+        assert_eq!(base_true, digest_of(&cloned, true));
+
+        let mut ha = std::collections::hash_map::DefaultHasher::new();
+        let mut hb = std::collections::hash_map::DefaultHasher::new();
+        base.hash(&mut ha);
+        MarkdownStyle::neutral(true).hash(&mut hb);
+        assert_eq!(ha.finish(), hb.finish());
+
+        let c1 = Color { r: 0.9, g: 0.2, b: 0.1, a: 1.0 };
+        let c2 = Color { r: 0.1, g: 0.5, b: 0.9, a: 1.0 };
+        let body = base.body_text_style();
+        let kit = Kit::neutral(true);
+
+        // One builder per `style_setters!` arm.
+        assert_invalidates(&base, base_true, "text", |s| s.text(c1));
+        assert_invalidates(&base, base_true, "heading_color", |s| s.heading_color(c1));
+        assert_invalidates(&base, base_true, "code_block_radius", |s| s.code_block_radius(2.0));
+        assert_invalidates(&base, base_true, "prose_width", |s| s.prose_width(420.0));
+        assert_invalidates(&base, base_true, "paragraph_margin", |s| s.paragraph_margin(4.0, 18.0));
+        assert_invalidates(&base, base_true, "diff", |s| s.diff(c1, c2));
+        assert_invalidates(&base, base_true, "diagram", |s| s.diagram(c1, c2, c1));
+        assert_invalidates(&base, base_true, "shell_code", |s| s.shell_code(c1, c2, c1));
+
+        // Non-macro builders in `style/builders.rs`.
+        assert_invalidates(&base, base_true, "link", |s| s.link(c1));
+        assert_invalidates(&base, base_true, "list", |s| s.list(24.0, 6.0));
+        assert_invalidates(&base, base_true, "inline_code_font", |s| s.inline_code_font(0.85, 500.0));
+        assert_invalidates(&base, base_true, "strong_weight", |s| s.strong_weight(500.0));
+        assert_invalidates(&base, base_true, "diagram_max_width", |s| s.diagram_max_width(400.0));
+        assert_invalidates(&base, base_true, "diagram_min_scale", |s| s.diagram_min_scale(0.5));
+        assert_invalidates(&base, base_true, "quote", |s| s.quote(c1, 3.0, 8.0, c2));
+        assert_invalidates(&base, base_true, "heading_level_color", |s| s.heading_level_color(1, c1));
+        assert_invalidates(&base, base_true, "heading_rule", |s| s.heading_rule(1, c1, 4.0));
+        assert_invalidates(&base, base_true, "heading_font", |s| s.heading_font(1, body));
+        assert_invalidates(&base, base_true, "heading_margin", |s| s.heading_margin(1, 10.0, 4.0));
+        assert_invalidates(&base, base_true, "diff_text_tint", |s| s.diff_text_tint(0.5));
+        assert_invalidates(&base, base_true, "syntax", |s| s.syntax(Syntax::Keyword, c1));
+        #[cfg(feature = "mermaid")]
+        {
+            let geom = rune_mermaid::FlowchartGeometry::default().rect_min_size([140.0, 32.0]);
+            assert_invalidates(&base, base_true, "diagram_flowchart_geometry", |s| {
+                s.diagram_flowchart_geometry(geom)
+            });
+        }
+
+        // Sibling-module builders (`link_icon`, `margin`, `table`, `task`).
+        assert_invalidates(&base, base_true, "link_icons", |s| s.link_icons(14.0, 4.0));
+        assert_invalidates(&base, base_true, "list_margin", |s| s.list_margin(10.0, 20.0));
+        assert_invalidates(&base, base_true, "quote_margin", |s| s.quote_margin(10.0, 20.0));
+        assert_invalidates(&base, base_true, "rule_margin", |s| s.rule_margin(10.0, 20.0));
+        assert_invalidates(&base, base_true, "table_outline", |s| s.table_outline(None));
+        assert_invalidates(&base, base_true, "table_rules", |s| s.table_rules(c1));
+        assert_invalidates(&base, base_true, "table_full_width", |s| s.table_full_width(true));
+        assert_invalidates(&base, base_true, "table_header_weight", |s| s.table_header_weight(500.0));
+        assert_invalidates(&base, base_true, "table_body", |s| s.table_body(c1, 4.0, &[]));
+        assert_invalidates(&base, base_true, "table_margin", |s| s.table_margin(2.0, 4.0));
+        assert_invalidates(&base, base_true, "table_scroll_bar", |s| s.table_scroll_bar(c1, c2));
+        assert_invalidates(&base, base_true, "table_card", |s| s.table_card(&kit));
+        assert_invalidates(&base, base_true, "task_active", |s| {
+            s.task_active(TaskActiveMark::Dash, c1, c2, c1)
+        });
+        assert_invalidates(&base, base_true, "task_checkbox", |s| {
+            s.task_checkbox(14.0, 3.0, 4.0, Some(2.0), c1, c2, c2, c1)
+        });
+
+        // Guarded no-op inputs preserve the cached digest.
+        assert_eq!(base.clone().inline_code_font(0.0, f32::NAN).cached_digest.get().copied(), cached);
+        assert_eq!(base.clone().strong_weight(f32::NAN).cached_digest.get().copied(), cached);
+        assert_eq!(base.clone().diagram_max_width(f32::NAN).cached_digest.get().copied(), cached);
+        assert_eq!(base.clone().diagram_min_scale(f32::NAN).cached_digest.get().copied(), cached);
+        assert_eq!(base.clone().diff_text_tint(f32::INFINITY).cached_digest.get().copied(), cached);
+
+        // `include_text_width == false` ignores `text_width`; `true` includes it.
+        let wide = base.clone().text_width(640.0);
+        assert!(wide.cached_digest.get().is_none(), "text_width must clear cached_digest");
+        let narrow = wide.clone().text_width(320.0);
+        assert_eq!(digest_of(&wide, false), base_false);
+        assert_eq!(digest_of(&narrow, false), base_false);
+        assert_ne!(digest_of(&wide, true), base_true);
+        assert_ne!(digest_of(&wide, true), digest_of(&narrow, true));
+        assert_eq!(
+            digest_of(&wide, true),
+            digest_of(&MarkdownStyle::neutral(true).text_width(640.0), true)
+        );
     }
 }

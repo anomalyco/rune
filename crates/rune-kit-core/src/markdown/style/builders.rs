@@ -5,35 +5,35 @@ use super::*;
 macro_rules! style_setters {
     () => {};
     ($(#[$m:meta])* [set] $f:ident($p:ident: $T:ty) => $($path:ident).+; $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = $p; self }
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = $p; self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
     ($(#[$m:meta])* [some] $f:ident($p:ident: $T:ty) => $($path:ident).+; $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = Some($p); self }
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = Some($p); self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
     ($(#[$m:meta])* [pts] $f:ident($p:ident: f32) => $($path:ident).+; $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $p: f32) -> Self { self.$($path).+ = crate::markdown::table::pts($p); self }
+        $(#[$m])* pub fn $f(mut self, $p: f32) -> Self { self.$($path).+ = crate::markdown::table::pts($p); self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
     ($(#[$m:meta])* [pos] $f:ident($p:ident: f32) => $($path:ident).+; $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $p: f32) -> Self { self.$($path).+ = ($p.is_finite() && $p > 0.0).then_some($p); self }
+        $(#[$m])* pub fn $f(mut self, $p: f32) -> Self { self.$($path).+ = ($p.is_finite() && $p > 0.0).then_some($p); self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
     ($(#[$m:meta])* [margin] $f:ident($a:ident: f32, $b:ident: f32) => $($path:ident).+; $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $a: f32, $b: f32) -> Self { self.$($path).+ = [crate::markdown::table::pts($a), crate::markdown::table::pts($b)]; self }
+        $(#[$m])* pub fn $f(mut self, $a: f32, $b: f32) -> Self { self.$($path).+ = [crate::markdown::table::pts($a), crate::markdown::table::pts($b)]; self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
     ($(#[$m:meta])* [pair] $f:ident($a:ident: $A:ty, $b:ident: $B:ty) => ($($pa:ident).+, $($pb:ident).+); $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $a: $A, $b: $B) -> Self { self.$($pa).+ = $a; self.$($pb).+ = $b; self }
+        $(#[$m])* pub fn $f(mut self, $a: $A, $b: $B) -> Self { self.$($pa).+ = $a; self.$($pb).+ = $b; self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
     ($(#[$m:meta])* [triple] $f:ident($a:ident: $A:ty, $b:ident: $B:ty, $c:ident: $C:ty) => ($($pa:ident).+, $($pb:ident).+, $($pc:ident).+); $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $a: $A, $b: $B, $c: $C) -> Self { self.$($pa).+ = $a; self.$($pb).+ = $b; self.$($pc).+ = $c; self }
+        $(#[$m])* pub fn $f(mut self, $a: $A, $b: $B, $c: $C) -> Self { self.$($pa).+ = $a; self.$($pb).+ = $b; self.$($pc).+ = $c; self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
     ($(#[$m:meta])* [val] $f:ident($($p:ident: $T:ty),+) => $($path:ident).+ = $e:expr; $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $($p: $T),+) -> Self { self.$($path).+ = $e; self }
+        $(#[$m])* pub fn $f(mut self, $($p: $T),+) -> Self { self.$($path).+ = $e; self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
 }
@@ -298,6 +298,7 @@ impl MarkdownStyle {
     pub fn link(mut self, c: Color) -> Self {
         self.accent = c;
         self.link_underline = c.alpha(0.4);
+        self.invalidate_digest();
         self
     }
     /// The column a list's markers sit centred in (32 by default), and the gap between its
@@ -305,6 +306,7 @@ impl MarkdownStyle {
     pub fn list(mut self, indent: f32, gap: f32) -> Self {
         self.list_indent = crate::markdown::table::pts(indent);
         self.list_gap = crate::markdown::table::pts(gap);
+        self.invalidate_digest();
         self
     }
     /// Inline code's size as a multiple of the surrounding text, and its weight (the family is
@@ -312,15 +314,18 @@ impl MarkdownStyle {
     pub fn inline_code_font(mut self, scale: f32, weight: f32) -> Self {
         if scale.is_finite() && scale > 0.0 {
             self.inline_code_scale = scale;
+            self.invalidate_digest();
         }
         if weight.is_finite() && weight > 0.0 {
             self.inline_code_weight = weight;
+            self.invalidate_digest();
         }
         self
     }
     pub fn strong_weight(mut self, w: f32) -> Self {
         if w.is_finite() && w > 0.0 {
             self.strong_weight = w;
+            self.invalidate_digest();
         }
         self
     }
@@ -330,6 +335,7 @@ impl MarkdownStyle {
     pub fn diagram_max_width(mut self, points: f32) -> Self {
         if points.is_finite() {
             self.diagram.max_width = points.max(120.0);
+            self.invalidate_digest();
         }
         self
     }
@@ -339,6 +345,7 @@ impl MarkdownStyle {
     pub fn diagram_min_scale(mut self, k: f32) -> Self {
         if k.is_finite() {
             self.diagram.min_scale = k.clamp(0.0, 1.0);
+            self.invalidate_digest();
         }
         self
     }
@@ -351,6 +358,7 @@ impl MarkdownStyle {
             pad: crate::markdown::table::pts(pad),
             text: Some(text),
         };
+        self.invalidate_digest();
         self
     }
     /// Heading text colour for a single heading `level` (1 to 6; out-of-range values clamp to
@@ -365,6 +373,7 @@ impl MarkdownStyle {
     pub fn heading_level_color(mut self, level: u8, c: Color) -> Self {
         let i = (level.clamp(1, 6) - 1) as usize;
         self.heading_level_colors[i] = Some(c);
+        self.invalidate_digest();
         self
     }
     /// A 1 pt bottom rule in `color` drawn `pad` points below headings of `level` (1 to 6;
@@ -379,6 +388,7 @@ impl MarkdownStyle {
     pub fn heading_rule(mut self, level: u8, color: Color, pad: f32) -> Self {
         let i = (level.clamp(1, 6) - 1) as usize;
         self.heading_rule[i] = Some((color, crate::markdown::table::pts(pad)));
+        self.invalidate_digest();
         self
     }
     /// The font of heading `level` (1 to 6; out-of-range values clamp to `1..=6`). Level 3 sets
@@ -386,6 +396,7 @@ impl MarkdownStyle {
     /// 1 to 3 or 1 to 4 cascade cleanly while levels 5 and 6 can be overridden independently.
     pub fn heading_font(mut self, level: u8, f: TextStyle) -> Self {
         set_heading(&mut self.headings, level, f);
+        self.invalidate_digest();
         self
     }
     /// The space above and below heading `level` (1 to 6; out-of-range values clamp to `1..=6`).
@@ -402,6 +413,7 @@ impl MarkdownStyle {
             level,
             [crate::markdown::table::pts(top), crate::markdown::table::pts(bottom)],
         );
+        self.invalidate_digest();
         self
     }
     /// Tints added and removed lines' text `amount` (0 to 1) of the way toward the theme's green
@@ -413,11 +425,13 @@ impl MarkdownStyle {
         let t = amount.clamp(0.0, 1.0);
         self.diff_add_text = tint(self.text, self.diff_hues[0], t);
         self.diff_remove_text = tint(self.text, self.diff_hues[1], t);
+        self.invalidate_digest();
         self
     }
     /// The colour of one kind of token in highlighted code blocks.
     pub fn syntax(mut self, kind: Syntax, c: Color) -> Self {
         self.syntax = self.syntax.with(kind, c);
+        self.invalidate_digest();
         self
     }
 }
@@ -440,6 +454,7 @@ impl MarkdownStyle {
         geometry: rune_mermaid::FlowchartGeometry,
     ) -> Self {
         self.diagram_flowchart = geometry;
+        self.invalidate_digest();
         self
     }
 }
