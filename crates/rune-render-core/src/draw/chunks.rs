@@ -1,20 +1,407 @@
 //! Persistent chunk-arena draw dispatch for [`Renderer::draw_instances_inner`].
 //!
 //! Draws the ordered `ChunkArena::active_chunks` intersecting a logical `range: Range<u32>`
-//! directly from `ChunkArena::buffer` using each chunk's cached [`RunKind`] and [`BatchBind`]
-//! tables while reusing [`crate::pass::PassRenderState`] deduplication and pinned pipelines.
+//! directly from `ChunkArena::buffer` using each chunk's cached [`RunKind`], [`BatchBind`], and
+//! content-local bounds tables while reusing [`crate::pass::PassRenderState`] deduplication and
+//! pinned pipelines. Whole chunks and 64-instance sub-blocks whose [`SpatialNode`]-projected bounds
+//! miss the pass's clamped scissor are skipped (failing closed to unculled on mixed, unknown, or
+//! non-finite inputs), while contiguous visible sub-blocks stay merged into one span per batch.
 
 #![forbid(unsafe_code)]
 
 use std::ops::Range;
 
 use super::runs::{
-    self, RunKind, RunPipeline, can_use_pinned, emit_span_draws, has_draw_pinned, pinned_mask,
+    self, RunKind, RunPipeline, SpanRunPolicy, can_use_pinned, emit_span_draws, has_draw_pinned,
+    pinned_mask,
 };
 use super::set_pipeline_preserving_style_block;
+use crate::pass::clamp_scissor;
 #[cfg(feature = "frame-profile")]
 use crate::pinned_forced;
-use crate::{ActivePass, BatchBind, Renderer, variant};
+use crate::upload::chunks::{CHUNK_BOUNDS_BLOCK, LocalBounds, shader_f32_finite};
+use crate::{ActivePass, BatchBind, MAX_SPATIAL_NODES, Renderer, SpatialNode, variant};
+
+/// Relative margin covering `f32` rounding divergence between CPU `f64` addition and GPU `f32`
+/// vertex evaluation (`> 8` ULPs of IEEE-754 `f32`, where `1 ULP <= 2^-23`).
+const F32_ROUND_REL: f64 = 1.0e-6;
+
+/// Effective window-space cull region for a single [`Renderer::draw_chunks_inner`] call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CullRect {
+    /// Cannot establish a valid cull region (non-finite origin, precision loss, or empty viewport).
+    Disabled,
+    /// Clamped scissor is empty; nothing in this pass can rasterize.
+    Empty,
+    /// Half-open window device-pixel box `[x0, y0, x1, y1)` in `f64` (`x0 < x1 && y0 < y1`).
+    Rect([f64; 4]),
+}
+
+/// [`SpatialNode`] evaluation result matching WGSL `base_vs` and `eval_spatial` (up to 4 hops).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ResolvedSpatial {
+    /// Hidden (`opacity <= 0.0` or `NaN`), inverted clip, or clip chain misses the cull rect.
+    Empty,
+    /// Non-finite or `>= 2^99` offset/clip on this node or a visited `fade_parent`; fail closed.
+    Unbounded,
+    /// Active translation and non-empty intersection of the pass cull rect with the padded
+    /// `1..=4`-hop clip chain.
+    Active { offset: [f64; 2], cull: [f64; 4] },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundsTest {
+    Culled,
+    Partial,
+    Contained,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ChunkCull {
+    /// Entire chunk (or its spatial clip chain) misses the cull rect; skip all batches.
+    Skip,
+    /// Draw every batch span in `lo..hi` without sub-block testing.
+    DrawAll,
+    /// Test cached 64-instance sub-blocks and emit merged contiguous visible spans.
+    /// `single` is `Some((offset, eff_cull))` when the whole chunk shares one active spatial node.
+    Blocks {
+        single: Option<([f64; 2], [f64; 4])>,
+        cull: [f64; 4],
+    },
+}
+
+/// Computes the window-space cull rect `[x0, y0, x1, y1)` from `target_frame(None)` and the pass's
+/// scissor/bound. Disables culling completely whenever `!unscaled_viewport` (framebuffer pixels
+/// may not map 1:1 to shader `g.viewport` coordinates, so a rotated glyph whose vertex clip is
+/// skipped in WGSL can still rasterize inside a framebuffer-space clip), or when `origin` is
+/// non-finite/loses `f64` precision or `frame_size` is empty.
+#[inline]
+fn effective_cull_rect(
+    origin: [f32; 2],
+    frame_size: [u32; 2],
+    scissor: Option<[u32; 4]>,
+    bound: Option<[u32; 4]>,
+    unscaled_viewport: bool,
+) -> CullRect {
+    if !unscaled_viewport
+        || !shader_f32_finite(origin[0])
+        || !shader_f32_finite(origin[1])
+        || frame_size[0] == 0
+        || frame_size[1] == 0
+    {
+        return CullRect::Disabled;
+    }
+    let vp = [0, 0, frame_size[0], frame_size[1]];
+    let clamped = clamp_scissor(clamp_scissor(scissor.unwrap_or(vp), bound), Some(vp));
+    if clamped[2] == 0 || clamped[3] == 0 {
+        return CullRect::Empty;
+    }
+    let x0 = f64::from(origin[0]) + f64::from(clamped[0]);
+    let y0 = f64::from(origin[1]) + f64::from(clamped[1]);
+    let x1 = x0 + f64::from(clamped[2]);
+    let y1 = y0 + f64::from(clamped[3]);
+    if !(x1 > x0 && y1 > y0) {
+        return CullRect::Disabled;
+    }
+    CullRect::Rect([x0, y0, x1, y1])
+}
+
+/// Resolves `raw_sid` against `nodes` and `cull`, mirroring WGSL `base_vs` (`sid >= 256` maps to
+/// slot `0` `IDENTITY`) and `eval_spatial` (cumulative `opacity` checked on `sn0` only; clip
+/// intersected across up to 4 `fade_parent` hops stopping at `0`; fail closed on non-finite or
+/// exponent `>= 0x7100_0000` `offset`/`clip`).
+fn resolve_spatial(nodes: &[SpatialNode], raw_sid: u16, cull: [f64; 4]) -> ResolvedSpatial {
+    if raw_sid == 0 || usize::from(raw_sid) >= MAX_SPATIAL_NODES {
+        return ResolvedSpatial::Active {
+            offset: [0.0, 0.0],
+            cull,
+        };
+    }
+    let sid = usize::from(raw_sid);
+    let Some(&sn0) = nodes.get(sid) else {
+        return ResolvedSpatial::Active {
+            offset: [0.0, 0.0],
+            cull,
+        };
+    };
+    // Mirrors WGSL `!(sn.opacity > 0.0)` while keeping `NaN` handling explicit.
+    if sn0.opacity.is_nan() || sn0.opacity <= 0.0 {
+        return ResolvedSpatial::Empty;
+    }
+    if !shader_f32_finite(sn0.offset[0]) || !shader_f32_finite(sn0.offset[1]) {
+        return ResolvedSpatial::Unbounded;
+    }
+    let offset = [f64::from(sn0.offset[0]), f64::from(sn0.offset[1])];
+    let mut eff = cull;
+    let mut cur = sid;
+    for _ in 0..4 {
+        let sn = nodes.get(cur).copied().unwrap_or(SpatialNode::IDENTITY);
+        if !sn.clip.iter().all(|&v| shader_f32_finite(v)) {
+            return ResolvedSpatial::Unbounded;
+        }
+        if sn.clip[2] <= sn.clip[0] || sn.clip[3] <= sn.clip[1] {
+            return ResolvedSpatial::Empty;
+        }
+        eff = [
+            eff[0].max(f64::from(sn.clip[0]) - 1.0),
+            eff[1].max(f64::from(sn.clip[1]) - 1.0),
+            eff[2].min(f64::from(sn.clip[2]) + 1.0),
+            eff[3].min(f64::from(sn.clip[3]) + 1.0),
+        ];
+        if !(eff[2] > eff[0] && eff[3] > eff[1]) {
+            return ResolvedSpatial::Empty;
+        }
+        let parent = ((sn.meta >> 8) & 0xFF) as usize;
+        if parent == 0 {
+            break;
+        }
+        cur = parent;
+    }
+    ResolvedSpatial::Active { offset, cull: eff }
+}
+
+#[inline]
+fn resolve_spatial_cached(
+    nodes: &[SpatialNode],
+    raw_sid: u16,
+    cull: [f64; 4],
+    cache: &mut Option<(u16, ResolvedSpatial)>,
+) -> ResolvedSpatial {
+    if let Some((cached_sid, resolved)) = *cache
+        && cached_sid == raw_sid
+    {
+        return resolved;
+    }
+    let resolved = resolve_spatial(nodes, raw_sid, cull);
+    *cache = Some((raw_sid, resolved));
+    resolved
+}
+
+#[inline]
+fn test_local_rect(rect: [f32; 4], offset: [f64; 2], cull: [f64; 4]) -> BoundsTest {
+    let (lx0, ly0, lx1, ly1) = (
+        f64::from(rect[0]),
+        f64::from(rect[1]),
+        f64::from(rect[2]),
+        f64::from(rect[3]),
+    );
+    let (ox, oy) = (offset[0], offset[1]);
+    let mx = 1.0 + lx0.abs().max(lx1.abs()).max(ox.abs()) * F32_ROUND_REL;
+    let my = 1.0 + ly0.abs().max(ly1.abs()).max(oy.abs()) * F32_ROUND_REL;
+    let wx0 = lx0 + ox - mx;
+    let wy0 = ly0 + oy - my;
+    let wx1 = lx1 + ox + mx;
+    let wy1 = ly1 + oy + my;
+    if wx1 <= cull[0] || wx0 >= cull[2] || wy1 <= cull[1] || wy0 >= cull[3] {
+        return BoundsTest::Culled;
+    }
+    if wx0 >= cull[0] && wy0 >= cull[1] && wx1 <= cull[2] && wy1 <= cull[3] {
+        return BoundsTest::Contained;
+    }
+    BoundsTest::Partial
+}
+
+fn plan_chunk_cull(
+    chunk_len: u32,
+    slot_len: u32,
+    bounds: LocalBounds,
+    block_bounds: &[LocalBounds],
+    nodes: &[SpatialNode],
+    cull_rect: CullRect,
+    cache: &mut Option<(u16, ResolvedSpatial)>,
+) -> ChunkCull {
+    let cull = match cull_rect {
+        CullRect::Empty => return ChunkCull::Skip,
+        CullRect::Disabled => return ChunkCull::DrawAll,
+        CullRect::Rect(c) => c,
+    };
+    if chunk_len != slot_len {
+        return ChunkCull::DrawAll;
+    }
+    let len_usize = slot_len as usize;
+    let has_blocks = len_usize > CHUNK_BOUNDS_BLOCK
+        && block_bounds.len() == len_usize.div_ceil(CHUNK_BOUNDS_BLOCK);
+    match bounds {
+        LocalBounds::Empty => ChunkCull::Skip,
+        LocalBounds::Unbounded => {
+            if has_blocks {
+                ChunkCull::Blocks { single: None, cull }
+            } else {
+                ChunkCull::DrawAll
+            }
+        }
+        LocalBounds::Bounded { spatial_id, rect } => {
+            match resolve_spatial_cached(nodes, spatial_id, cull, cache) {
+                ResolvedSpatial::Empty => ChunkCull::Skip,
+                ResolvedSpatial::Unbounded => ChunkCull::DrawAll,
+                ResolvedSpatial::Active { offset, cull: eff } => {
+                    match test_local_rect(rect, offset, eff) {
+                        BoundsTest::Culled => ChunkCull::Skip,
+                        BoundsTest::Contained => ChunkCull::DrawAll,
+                        BoundsTest::Partial => {
+                            if has_blocks {
+                                ChunkCull::Blocks {
+                                    single: Some((offset, eff)),
+                                    cull,
+                                }
+                            } else {
+                                ChunkCull::DrawAll
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn block_visible(
+    block: LocalBounds,
+    single: Option<([f64; 2], [f64; 4])>,
+    nodes: &[SpatialNode],
+    cull: [f64; 4],
+    cache: &mut Option<(u16, ResolvedSpatial)>,
+) -> bool {
+    match block {
+        LocalBounds::Empty => false,
+        LocalBounds::Unbounded => true,
+        LocalBounds::Bounded { spatial_id, rect } => {
+            if let Some((offset, eff)) = single {
+                return test_local_rect(rect, offset, eff) != BoundsTest::Culled;
+            }
+            match resolve_spatial_cached(nodes, spatial_id, cull, cache) {
+                ResolvedSpatial::Empty => false,
+                ResolvedSpatial::Unbounded => true,
+                ResolvedSpatial::Active { offset, cull: eff } => {
+                    test_local_rect(rect, offset, eff) != BoundsTest::Culled
+                }
+            }
+        }
+    }
+}
+
+/// Emits maximal contiguous sub-ranges of `span` whose 64-instance sub-blocks intersect the active
+/// cull rect (failing closed to visible for any `Unbounded` or missing entry).
+fn for_each_visible_span(
+    span: Range<u32>,
+    block_bounds: &[LocalBounds],
+    single: Option<([f64; 2], [f64; 4])>,
+    nodes: &[SpatialNode],
+    cull: [f64; 4],
+    cache: &mut Option<(u16, ResolvedSpatial)>,
+    mut emit: impl FnMut(Range<u32>),
+) {
+    if span.is_empty() {
+        return;
+    }
+    let start = span.start as usize;
+    let end = span.end as usize;
+    let first_blk = start / CHUNK_BOUNDS_BLOCK;
+    let last_blk = (end - 1) / CHUNK_BOUNDS_BLOCK;
+    let mut run_start: Option<u32> = None;
+    let mut run_end = 0u32;
+    for b in first_blk..=last_blk {
+        let blk_lo = b.saturating_mul(CHUNK_BOUNDS_BLOCK).max(start) as u32;
+        let blk_hi = b
+            .saturating_add(1)
+            .saturating_mul(CHUNK_BOUNDS_BLOCK)
+            .min(end) as u32;
+        let visible = block_bounds
+            .get(b)
+            .copied()
+            .is_none_or(|bb| block_visible(bb, single, nodes, cull, cache));
+        if visible {
+            if run_start.is_none() {
+                run_start = Some(blk_lo);
+            }
+            run_end = blk_hi;
+        } else if let Some(s) = run_start.take() {
+            emit(s..run_end);
+        }
+    }
+    if let Some(s) = run_start {
+        emit(s..run_end);
+    }
+}
+
+#[inline]
+fn span_has_any_visible_block(
+    span: &Range<u32>,
+    block_bounds: &[LocalBounds],
+    single: Option<([f64; 2], [f64; 4])>,
+    nodes: &[SpatialNode],
+    cull: [f64; 4],
+    cache: &mut Option<(u16, ResolvedSpatial)>,
+) -> bool {
+    if span.is_empty() {
+        return false;
+    }
+    let first_blk = (span.start as usize) / CHUNK_BOUNDS_BLOCK;
+    let last_blk = (span.end as usize - 1) / CHUNK_BOUNDS_BLOCK;
+    (first_blk..=last_blk).any(|b| {
+        block_bounds
+            .get(b)
+            .copied()
+            .is_none_or(|bb| block_visible(bb, single, nodes, cull, cache))
+    })
+}
+
+/// Runs [`emit_span_draws`] on the full unculled `span` first so run-length and hybrid pipeline
+/// heuristics select the exact same `(full_run, pipe_slot)` as an unculled draw, then intersects
+/// each emitted `full_run` with visible 64-instance sub-blocks (merging contiguous visible blocks).
+fn emit_culled_batch_runs(
+    kinds: &[RunKind],
+    span: Range<u32>,
+    pinned_ready: Option<[bool; variant::PINNED_SLOTS]>,
+    is_lcd_pass: bool,
+    force_split: bool,
+    policy: SpanRunPolicy,
+    chunk_cull: ChunkCull,
+    block_bounds: &[LocalBounds],
+    nodes: &[SpatialNode],
+    cache: &mut Option<(u16, ResolvedSpatial)>,
+    mut emit: impl FnMut(Range<u32>, &Range<u32>, RunPipeline),
+) {
+    match chunk_cull {
+        ChunkCull::Skip => {}
+        ChunkCull::DrawAll => {
+            emit_span_draws(
+                kinds,
+                span,
+                pinned_ready,
+                is_lcd_pass,
+                force_split,
+                policy,
+                |run, pipe_slot| {
+                    let full = run.clone();
+                    emit(run, &full, pipe_slot);
+                },
+            );
+        }
+        ChunkCull::Blocks { single, cull } => {
+            emit_span_draws(
+                kinds,
+                span,
+                pinned_ready,
+                is_lcd_pass,
+                force_split,
+                policy,
+                |run, pipe_slot| {
+                    for_each_visible_span(
+                        run.clone(),
+                        block_bounds,
+                        single,
+                        nodes,
+                        cull,
+                        cache,
+                        |sub_run| emit(sub_run, &run, pipe_slot),
+                    );
+                },
+            );
+        }
+    }
+}
 
 #[inline]
 fn resolve_lcd<'a>(
@@ -83,6 +470,18 @@ impl Renderer {
         let Some(chunk_buf) = arena.buffer.as_ref() else {
             return;
         };
+        let (origin, frame_size) = self.target_frame(None);
+        let cull_rect = effective_cull_rect(
+            origin,
+            frame_size,
+            pass.scissor(),
+            pass.bound(),
+            unscaled_viewport,
+        );
+        if matches!(cull_rect, CullRect::Empty) {
+            return;
+        }
+        let spatial_nodes = self.uploads.active_spatial_nodes();
         let sp_blocks = self.uploads.spatial_fast_path_blocks();
         let frame_pipeline = self.draw_pipeline(format, None);
         let lcd_pipeline = self.lcd.uber();
@@ -96,7 +495,6 @@ impl Renderer {
             true,
             format == self.format,
         );
-        let (origin, _) = self.target_frame(None);
         let opaque_safe = unscaled_viewport
             && origin[0].is_finite()
             && origin[1].is_finite()
@@ -127,6 +525,7 @@ impl Renderer {
         let buf_addr = std::ptr::from_ref(chunk_buf.buffer()).addr();
         let (raw_pass, state) = pass.pass_and_state();
         let mut local_draws: u32 = 0;
+        let mut last_spatial: Option<(u16, ResolvedSpatial)> = None;
         let first_chunk = arena
             .active_chunks
             .partition_point(|ac| ac.logical_start.saturating_add(ac.len) <= range.start);
@@ -142,12 +541,36 @@ impl Renderer {
             if lo >= hi {
                 continue;
             }
+            let chunk_cull = plan_chunk_cull(
+                ac.len,
+                slot.len,
+                slot.bounds,
+                &slot.block_bounds,
+                spatial_nodes,
+                cull_rect,
+                &mut last_spatial,
+            );
+            if matches!(chunk_cull, ChunkCull::Skip) {
+                continue;
+            }
             let first_batch = slot.batches.partition_point(|(b, _)| b.end <= lo);
             for (batch, bind_kind) in &slot.batches[first_batch..] {
                 if batch.start >= hi {
                     break;
                 }
                 let span = batch.start.max(lo)..batch.end.min(hi);
+                if let ChunkCull::Blocks { single, cull } = chunk_cull
+                    && !span_has_any_visible_block(
+                        &span,
+                        &slot.block_bounds,
+                        single,
+                        spatial_nodes,
+                        cull,
+                        &mut last_spatial,
+                    )
+                {
+                    continue;
+                }
                 let bind = match *bind_kind {
                     BatchBind::Image(page) => self
                         .images
@@ -172,14 +595,18 @@ impl Renderer {
                 if state.set_vertex(renderer_id, buf_addr) {
                     raw_pass.set_vertex_buffer(0, chunk_buf.slice(..));
                 }
-                emit_span_draws(
+                emit_culled_batch_runs(
                     &slot.kinds,
                     span,
                     pinned_ready,
                     is_lcd_pass,
                     force_split,
                     self.span_run_policy,
-                    |run, pipe_slot| {
+                    chunk_cull,
+                    &slot.block_bounds,
+                    spatial_nodes,
+                    &mut last_spatial,
+                    |sub_run, full_run, pipe_slot| {
                         let pipeline = resolve_wide_pipeline(
                             &self.pipeline,
                             frame_pipeline,
@@ -189,7 +616,7 @@ impl Renderer {
                             lcd_pipeline,
                             lcd_atlas_pipeline,
                             &slot.kinds,
-                            &run,
+                            full_run,
                         );
                         if set_pipeline_preserving_style_block(
                             state,
@@ -199,7 +626,7 @@ impl Renderer {
                             raw_pass.set_pipeline(pipeline);
                         }
                         local_draws = local_draws.saturating_add(1);
-                        raw_pass.draw(0..4, (ac.offset + run.start)..(ac.offset + run.end));
+                        raw_pass.draw(0..4, (ac.offset + sub_run.start)..(ac.offset + sub_run.end));
                     },
                 );
             }
@@ -207,3 +634,7 @@ impl Renderer {
         self.frame_draw_counters.add_draws(local_draws);
     }
 }
+
+#[cfg(test)]
+#[path = "chunks_tests.rs"]
+mod tests;
