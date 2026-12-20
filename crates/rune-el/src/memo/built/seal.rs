@@ -265,19 +265,15 @@ fn el_has_own_extra_tail(el: &El) -> bool {
     el.vis.cold.rare_extra_get().is_some() || text_extra_ref(el).is_some()
 }
 
+/// O(1) conservative check for whether `b` (its root, root portals, or descendants) may hold a
+/// populated `TextExtra` or `VisualRareExtra`. Returns `true` when `b.root` owns an inline portal
+/// instead of recursively re-scanning nested portal memos during sealing; `suppress_inner_memo_extras`
+/// uses a `visited` set when traversing those memos.
+#[inline]
 fn built_has_extra_tail(b: &super::Built) -> bool {
-    b.children.has_extra_tail || el_has_any_extra_tail(&b.root)
-}
-
-fn el_has_any_extra_tail(el: &El) -> bool {
-    el_has_own_extra_tail(el)
-        || el.cold.get().is_some_and(|c| {
-            c.portal
-                .as_deref()
-                .is_some_and(|p| p.portals.iter().any(|e| el_has_any_extra_tail(&e.content)))
-        })
-        || el.cold.memo_ref().is_some_and(built_has_extra_tail)
-        || el.children.iter().any(el_has_any_extra_tail)
+    b.children.has_extra_tail
+        || el_has_own_extra_tail(&b.root)
+        || b.root.flags.has(crate::el::ElFlags::HAS_PORTAL)
 }
 
 fn suppress_el_extras(

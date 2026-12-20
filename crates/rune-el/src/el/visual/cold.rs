@@ -910,6 +910,14 @@ mod pool_tests {
         assert_eq!(a_rare.extra.strong_count(), 2);
         assert!(b_rare.border_sides.is_none());
 
+        // Re-applying the same `clip_rounded` radius on a direct clone must not CoW-clone
+        // `VisualExtra` or `VisualCold`.
+        let clipped = crate::el::el().clip_rounded(6.0);
+        let same_clip = clipped.clone().clip_rounded(6.0);
+        assert!(crate::el::VisualColdSlot::extra_ptr_eq(&clipped.vis.cold, &same_clip.vis.cold));
+        assert!(crate::el::VisualColdSlot::cold_ptr_eq(&clipped.vis.cold, &same_clip.vis.cold));
+        assert_eq!(clipped.vis.cold.extra_strong_count(), 2);
+
         // Non-default tail fields still detach and clear on the clone without mutating the original.
         let with_mask = crate::el::el().mask_fade_x(0.1, 0.1);
         let cleared = with_mask.clone().clear_mask();

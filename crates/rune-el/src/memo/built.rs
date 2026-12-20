@@ -98,8 +98,9 @@ use seal::{SealFlags, opt_box_bytes, seal_memo_el, suppress_inner_memo_extras};
     #[doc(hidden)] pub has_surface: bool,
     /// Whether any descendant mounts a [`RetainedRegion`](super::retained::RetainedRegion).
     #[doc(hidden)] pub has_retained: bool,
-    /// Whether any descendant (including inside nested memos) carries a populated `TextExtra` or
-    /// `VisualRareExtra` tail, so outer `Built::new` skips plain inner memos in O(1) when
+    /// Whether any descendant (including inside nested memos) may carry a populated `TextExtra` or
+    /// `VisualRareExtra` tail (conservatively `true` when a nested memo root owns an inline portal
+    /// so sealing stays O(1)), letting outer `Built::new` skip plain inner memos in O(1) when
     /// deduplicating shared tails. Fits in existing struct padding (0 B growth on 64-bit).
     #[doc(hidden)] pub has_extra_tail: bool,
 }

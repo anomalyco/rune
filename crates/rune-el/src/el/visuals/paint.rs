@@ -551,7 +551,17 @@ impl El {
         if let Some(extra) = self.vis.cold.rare_extra_get_mut_if(|ex| ex.clip_corners.is_some()) {
             extra.clip_corners = None;
         }
-        rune_core::render_used::mark_layer_isolation(); self.vis.cold_mut().clip_radius = Some(radius.max(0.0));
+        rune_core::render_used::mark_layer_isolation();
+        let next = radius.max(0.0);
+        if self
+            .vis
+            .cold
+            .get()
+            .and_then(|c| c.clip_radius)
+            .is_none_or(|cur| cur.to_bits() != next.to_bits())
+        {
+            self.vis.cold_mut().clip_radius = Some(next);
+        }
         self
     }
 
