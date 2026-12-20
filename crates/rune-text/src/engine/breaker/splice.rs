@@ -123,7 +123,6 @@ pub(crate) fn rebreak_incremental_from(
         return None;
     }
     if old.lines.is_empty()
-        || old.lines.len() != old.line_byte_ranges.len()
         || old.items.len() != old.glyph_slices.len()
         || !old.large_line_item_lens.is_empty()
         || !old.shaped.inline_boxes.is_empty()
@@ -132,8 +131,8 @@ pub(crate) fn rebreak_incremental_from(
         || !new_shaped.isolate_events.is_empty()
         || !old.shaped.para_base_levels.is_empty()
         || !new_shaped.para_base_levels.is_empty()
-        || old.shaped.logical_items.len() != old.shaped.runs.len()
-        || new_shaped.logical_items.len() != new_shaped.runs.len()
+        || old.shaped.logical_item_count() != old.shaped.runs.len()
+        || new_shaped.logical_item_count() != new_shaped.runs.len()
         || new_shaped.runs.is_empty()
     {
         return None;
@@ -163,8 +162,8 @@ pub(crate) fn rebreak_incremental_from(
     }
 
     let k = old
-        .line_byte_ranges
-        .partition_point(|&(_, end)| (end as usize) <= diff.diff_start_byte);
+        .lines
+        .partition_point(|l| (l.byte_end as usize) <= diff.diff_start_byte);
     let keep_prefix = k.saturating_sub(1).min(old.lines.len().saturating_sub(1));
 
     let (start_item, start_cluster) = if keep_prefix == 0 {
@@ -173,8 +172,8 @@ pub(crate) fn rebreak_incremental_from(
         if old.lines[keep_prefix - 1].break_reason() == BreakReason::Explicit {
             return None;
         }
-        let start_byte = old.line_byte_ranges[keep_prefix].0;
-        if old.line_byte_ranges[keep_prefix - 1].1 != start_byte
+        let start_byte = old.lines[keep_prefix].byte_start;
+        if old.lines[keep_prefix - 1].byte_end != start_byte
             || (start_byte as usize) > diff.diff_start_byte
         {
             return None;
@@ -188,7 +187,8 @@ pub(crate) fn rebreak_incremental_from(
         if c.byte_start != start_byte || c.is_ligature_cont() {
             return None;
         }
-        if !matches!(new_shaped.logical_items.get(ri), Some(LogicalItem::TextRun(r)) if *r == ri as u32)
+        if ri >= new_shaped.logical_item_count()
+            || !matches!(new_shaped.logical_item(ri), LogicalItem::TextRun(r) if r == ri as u32)
         {
             return None;
         }
@@ -217,14 +217,12 @@ pub(crate) fn rebreak_incremental_from(
     target.invalidate_inline_glyphs();
     target.shaped = Arc::clone(new_shaped);
     target.lines.clear();
-    target.line_byte_ranges.clear();
     target.items.clear();
     target.glyph_slices.clear();
     target.line_extras.clear();
     target.large_line_item_lens.clear();
 
     target.lines.extend_from_slice(&old.lines[..keep_prefix]);
-    target.line_byte_ranges.extend_from_slice(&old.line_byte_ranges[..keep_prefix]);
     target.items.extend_from_slice(&old.items[..prefix_items]);
     target.glyph_slices.extend_from_slice(&old.glyph_slices[..prefix_items]);
     target.line_extras.extend_from_slice(&old.line_extras[..prefix_extras]);
@@ -233,7 +231,6 @@ pub(crate) fn rebreak_incremental_from(
         let mut sink = LineSink {
             shaped: &target.shaped,
             lines: &mut target.lines,
-            line_byte_ranges: &mut target.line_byte_ranges,
             items: &mut target.items,
             glyph_slices: &mut target.glyph_slices,
             line_extras: &mut target.line_extras,
@@ -273,7 +270,6 @@ pub(crate) fn rebreak_incremental_from(
     align::align_line_range(
         &target.shaped,
         &mut target.lines,
-        &target.line_byte_ranges,
         &mut target.line_extras,
         keep_prefix..mid_end_line,
         prefix_extras,
@@ -298,7 +294,6 @@ pub(crate) fn rebreak_incremental_from(
 
         let suffix_len = old.lines.len() - old_tail_line;
         target.lines.reserve(suffix_len);
-        target.line_byte_ranges.reserve(suffix_len);
         target.items.reserve(old.items.len() - old_tail_items);
         target.glyph_slices.reserve(old.glyph_slices.len() - old_tail_items);
 
@@ -316,12 +311,6 @@ pub(crate) fn rebreak_incremental_from(
                 index: shift_u32(it.index, d_slice)?,
                 kind_and_meta: it.kind_and_meta,
             });
-        }
-        for &(bs, be) in &old.line_byte_ranges[old_tail_line..] {
-            target.line_byte_ranges.push((
-                shift_u32(bs, diff.byte_delta)?,
-                shift_u32(be, diff.byte_delta)?,
-            ));
         }
 
         let old_tail_extra_start = old
@@ -343,6 +332,8 @@ pub(crate) fn rebreak_incremental_from(
                 let old_li = old_tail_line + rel;
                 let mut nrec = rec;
                 nrec.item_start = shift_u32(nrec.item_start, d_item)?;
+                nrec.byte_start = shift_u32(nrec.byte_start, diff.byte_delta)?;
+                nrec.byte_end = shift_u32(nrec.byte_end, diff.byte_delta)?;
                 if let Some(old_ep) = rec.extra_pos(old_li as u32, &old.line_extras) {
                     let new_ep = usize::try_from(old_ep as isize + extra_shift).ok()?;
                     nrec.set_extra_index(new_ep);
@@ -390,6 +381,8 @@ pub(crate) fn rebreak_incremental_from(
                 let new_li = usize::try_from(old_li as isize + d_lines).ok()?;
                 let mut nrec = old_rec;
                 nrec.item_start = shift_u32(nrec.item_start, d_item)?;
+                nrec.byte_start = shift_u32(nrec.byte_start, diff.byte_delta)?;
+                nrec.byte_end = shift_u32(nrec.byte_end, diff.byte_delta)?;
                 nrec.top = new_top;
                 nrec.baseline = new_baseline;
                 nrec.bottom = new_bottom;

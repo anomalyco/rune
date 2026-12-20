@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use super::super::shaped::{
-    L1Class, L1_ENTRY_INDEX_MASK, L1_ENTRY_X9_BIT, LogicalItem, ShapedCluster, ShapedFace,
+    L1Class, L1_ENTRY_INDEX_MASK, L1_ENTRY_X9_BIT, ShapedCluster, ShapedFace,
     ShapedParagraph, ShapedParagraphBuilder, ShapedRare, ShapedRun,
 };
 use super::super::unicode::Whitespace;
@@ -692,10 +692,6 @@ pub(super) fn splice_shaped_paragraph(
         );
     }
 
-    let logical_items: Vec<LogicalItem> = (0..emitter.runs.len() as u32)
-        .map(LogicalItem::TextRun)
-        .collect();
-
     let shaped = Arc::new(ShapedParagraph {
         text_len: new_text_len_u32,
         base_level: old.base_level,
@@ -714,14 +710,14 @@ pub(super) fn splice_shaped_paragraph(
         para_base_levels: Vec::new(),
         isolate_events: Vec::new(),
         inline_boxes: Vec::new(),
-        logical_items,
+        l1_resettable_clusters,
         rare: ShapedRare {
             cluster_style_indices,
             ligature_advances,
             large_cluster_byte_lens,
             large_cluster_glyph_lens,
             large_run_coords: emitter.large_run_coords,
-            l1_resettable_clusters,
+            logical_items: Vec::new(),
         }
         .into_non_empty_box(),
     });

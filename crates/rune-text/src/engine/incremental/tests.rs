@@ -142,7 +142,7 @@ fn assert_shaped_eq_0ulp(label: &str, a: &ShapedParagraph, b: &ShapedParagraph) 
         assert_eq!((ca, va.to_bits()), (cb, vb.to_bits()), "{label}: ligature_advances");
     }
     assert_eq!(a.l1_resettable_clusters(), b.l1_resettable_clusters(), "{label}: l1_resettable");
-    assert_eq!(a.logical_items, b.logical_items, "{label}: logical_items");
+    assert_eq!(a.logical_items(), b.logical_items(), "{label}: logical_items");
 }
 
 fn shape_cold(

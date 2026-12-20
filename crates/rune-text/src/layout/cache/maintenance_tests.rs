@@ -511,11 +511,14 @@ fn flushing_evict_debt_repoints_surviving_repeat_probe_and_pool_rejects_oversize
     assert!(rebroken.len() > 1);
     drop(rebroken);
 
-    // 2. Disproportionate buffer rejection (cap > 4 * est.max(4096)) and retained capacity carryover.
+    // 2. Disproportionate buffer rejection (cap > 4 * est.max(5120)) and retained capacity carryover.
+    // `clear_taking_shaped` frees boxed `InlineGlyphStorage` on recycle, so wrap narrowly to grow
+    // Stage-2 line/item/slice/extra capacity (~86 KiB at 14 px) above `4 * RECYCLE_MIN_EST_BYTES` (20 KiB)
+    // while keeping both Stage-2 (~86 KiB) and Stage-1 (~73 KiB) inside `RECYCLE_POOL_MAX_BYTES`.
     let mut ts = TextSystem::default();
-    let big = "Long streaming paragraph content ".repeat(140); // > 64 KiB real heap bytes
+    let big = "Long streaming paragraph content ".repeat(140); // 4,620 B (~73 KiB Stage-1)
     let big_shape = crate::shape_key(&big, &[], style, 1.0, false, &[]);
-    let big_layout = ts.layout_rich(&big, &[], style, 1.0, Some(400.0));
+    let big_layout = ts.layout_rich(&big, &[], style, 1.0, Some(40.0));
     ts.glyphs_in_lines_cached(&big_layout, 0..1, [0.0, 0.0], 1.0, false, &mut Vec::new());
     drop(big_layout);
     ts.end_commit();
@@ -525,7 +528,7 @@ fn flushing_evict_debt_repoints_surviving_repeat_probe_and_pool_rejects_oversize
     let big_cap = ts.layouts.recycled_gauge_bytes();
     assert!(big_cap > 64 * 1024);
 
-    // A tiny 12-byte label (4 * max(est, 4096) = 16 KiB << 133 KiB) must NOT hijack the big buffer.
+    // A tiny 12-byte label (4 * max(est, 5120) = 20 KiB) must NOT hijack the ~86 KiB Stage-2 buffer.
     drop(ts.layout_rich("tiny label!!", &[], style, 1.0, None));
     assert_eq!(
         ts.layouts.recycled_count(),
@@ -533,8 +536,8 @@ fn flushing_evict_debt_repoints_surviving_repeat_probe_and_pool_rejects_oversize
         "tiny label must reject disproportionate pooled buffer and leave it for big paragraphs",
     );
 
-    // A moderately sized paragraph (~45 KB est, so 4 * 45 KB = 180 KB >= 133 KB) DOES reuse the
-    // big buffer and carries forward its true retained capacity estimate (>= big_cap).
+    // A moderately sized paragraph (1,120 B, est = 45 KiB, 4 * est = 180 KiB) DOES reuse both
+    // pooled Stage-2 and Stage-1 buffers and carries forward their retained capacity (>= big_cap).
     let med = "Medium streaming paragraph content ".repeat(32);
     let med_layout = ts.layout_rich(&med, &[], style, 1.0, Some(400.0));
     assert_eq!(ts.layouts.recycled_count(), 0, "proportionate paragraph must reuse pooled buffer");

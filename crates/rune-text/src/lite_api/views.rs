@@ -166,7 +166,7 @@ impl BrokenParagraph {
             return None;
         }
         let b = byte_offset.min(u32::MAX as usize) as u32;
-        let idx = self.line_byte_ranges.partition_point(|&(_, end)| end <= b).min(self.lines.len() - 1);
+        let idx = self.lines.partition_point(|l| l.byte_end <= b).min(self.lines.len() - 1);
         self.line(idx)
     }
 
@@ -223,7 +223,7 @@ impl<'a> LineView<'a> {
     }
 
     pub fn text_range(self) -> Range<usize> {
-        self.broken.line_byte_ranges.get(self.line_index).map_or(0..0, |&(s, e)| s as usize..e as usize)
+        self.broken.lines.get(self.line_index).map_or(0..0, |l| l.byte_start as usize..l.byte_end as usize)
     }
 
     pub fn items(self) -> impl Iterator<Item = PositionedItem<'a>> + 'a { std::iter::empty() }

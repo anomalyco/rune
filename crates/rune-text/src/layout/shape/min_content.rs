@@ -191,9 +191,9 @@ fn single_ltr_run_flags(
         || !shaped.para_base_levels.is_empty()
         || !shaped.isolate_events.is_empty()
         || shaped.base_level.is_rtl()
-        || shaped.logical_items.len() != 1
+        || shaped.logical_item_count() != 1
         || shaped.runs.len() != 1
-        || !matches!(shaped.logical_items[0], LogicalItem::TextRun(0))
+        || !matches!(shaped.logical_item(0), LogicalItem::TextRun(0))
         || !shaped.cluster_style_indices().is_empty()
     {
         return None;

@@ -350,13 +350,14 @@ fn extract_padded_edges(
     if shaped.base_level.is_rtl()
         || !shaped.inline_boxes.is_empty()
         || !shaped.ligature_advances().is_empty()
-        || shaped.logical_items.len() != shaped.runs.len()
+        || shaped.logical_item_count() != shaped.runs.len()
         || shaped.clusters.len() != 3 + inner_len + 3
-        || !shaped
-            .logical_items
-            .iter()
-            .enumerate()
-            .all(|(i, it)| *it == LogicalItem::TextRun(i as u32))
+        || (!shaped.logical_items().is_empty()
+            && !shaped
+                .logical_items()
+                .iter()
+                .enumerate()
+                .all(|(i, it)| *it == LogicalItem::TextRun(i as u32)))
         || shaped.runs.iter().any(|r| r.bidi_level.is_rtl())
     {
         return None;

@@ -17,6 +17,11 @@ fn inline_struct_sizes_match_contract() {
     assert_eq!(std::mem::size_of::<BrokenRunMeta>(), 16);
     assert_eq!(std::mem::size_of::<Cell<PackedMask>>(), 8);
     assert_eq!(std::mem::size_of::<Cell<MaskEpochStamp>>(), 104);
+    assert_eq!(std::mem::size_of::<super::LineRecord>(), 32);
+    #[cfg(target_pointer_width = "64")]
+    assert!(std::mem::size_of::<super::BrokenParagraph>() <= 200);
+    #[cfg(target_pointer_width = "32")]
+    assert!(std::mem::size_of::<super::BrokenParagraph>() <= 128);
 }
 
 #[test]
@@ -70,19 +75,16 @@ fn oversized_paragraph_exceeding_32768_glyphs_leaves_inline_buffers_empty_and_st
     let big = "a".repeat(MAX_INLINE_GLYPHS + 16);
     let layout = ts.layout_rich(&big, &[], style, 1.0, None);
     assert!(!layout.has_inline_glyphs(), "inline storage starts unpopulated before first paint");
-    assert_eq!(layout.inline_glyphs.borrow().broken_glyphs.capacity(), 0);
+    assert!(layout.inline_glyphs.borrow().is_none());
 
-    // Cached emission falls back transparently to streaming with 0 B inline storage.
+    // Cached emission falls back transparently to streaming with 0 B boxed inline storage.
     let mut cached = Vec::new();
     let mut direct = Vec::new();
     ts.glyphs_in_lines_cached(&layout, 0..layout.len(), [0.0, 0.0], 1.0, false, &mut cached);
     assert!(!layout.has_inline_glyphs(), "paragraphs above 32,768 glyphs must skip inline storage");
-    {
-        let ig = layout.inline_glyphs.borrow();
-        assert_eq!(ig.broken_glyphs.capacity(), 0);
-        assert_eq!(ig.glyph_masks.capacity(), 0);
-        assert_eq!(ig.broken_runs.capacity(), 0);
-    }
+    assert!(layout.inline_glyphs.borrow().is_none());
+    assert!(layout.inline_glyphs_oversized.get());
+    assert_eq!(layout.borrow_inline_glyphs(&mut Vec::new()).1, 0);
     ts.glyphs_in_lines(&layout, 0..layout.len(), [0.0, 0.0], 1.0, false, &mut direct);
     assert_eq!(cached.len(), direct.len());
     assert!(cached.len() > MAX_INLINE_GLYPHS);
@@ -111,7 +113,7 @@ fn shared_broken_paragraph_invalidates_masks_across_fresh_text_systems() {
     ts1.glyphs_in_lines_cached(&shared, 0..shared.len(), [0.0, 0.0], 1.0, true, &mut q1);
     assert!(shared.has_inline_glyphs());
     assert!(!q1.is_empty());
-    assert_eq!(shared.mask_stamp.get().owner_id, ts1.atlas.owner_id);
+    assert_eq!(shared.inline_glyphs.borrow().as_deref().unwrap().mask_stamp.get().owner_id, ts1.atlas.owner_id);
     assert!(shared.placed_inline_mask_count() > 0);
 
     // Replaying the exact same Rc<BrokenParagraph> into a second fresh TextSystem must invalidate
@@ -119,7 +121,7 @@ fn shared_broken_paragraph_invalidates_masks_across_fresh_text_systems() {
     let before_ts2_rasterized = ts2.atlas.rasterized();
     let mut q2_cached = Vec::new();
     ts2.glyphs_in_lines_cached(&shared, 0..shared.len(), [0.0, 0.0], 1.0, true, &mut q2_cached);
-    assert_eq!(shared.mask_stamp.get().owner_id, ts2.atlas.owner_id);
+    assert_eq!(shared.inline_glyphs.borrow().as_deref().unwrap().mask_stamp.get().owner_id, ts2.atlas.owner_id);
     assert!(
         ts2.atlas.rasterized() > before_ts2_rasterized,
         "second TextSystem must rasterize glyphs into its own atlas instead of reusing ts1's slots",
@@ -150,4 +152,91 @@ fn shared_broken_paragraph_invalidates_masks_across_fresh_text_systems() {
         sig(&q1),
         "ts2's atlas UVs must not alias ts1's atlas UVs",
     );
+}
+
+#[test]
+fn boxed_inline_glyph_storage_starts_none_populates_and_drops_on_clear() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let mut bp = (*ts.layout_rich("Lazy boxed inline cache", &[], style, 1.0, None)).clone();
+    assert!(bp.inline_glyphs.borrow().is_none());
+    let base_bytes = bp.heap_bytes();
+
+    let (guard, delta) = bp.borrow_inline_glyphs(&mut Vec::new());
+    let boxed_bytes = guard.as_ref().expect("populated").heap_bytes();
+    assert_eq!(delta as usize, boxed_bytes);
+    drop(guard);
+    assert_eq!(bp.heap_bytes(), base_bytes + boxed_bytes);
+
+    bp.clear_inline_masks();
+    assert!(!bp.has_inline_mask_stamp());
+    assert_eq!(bp.heap_bytes(), base_bytes + boxed_bytes);
+
+    bp.invalidate_inline_glyphs();
+    assert!(bp.inline_glyphs.borrow().is_none());
+    assert!(!bp.inline_glyphs_oversized.get());
+    assert_eq!(bp.heap_bytes(), base_bytes);
+
+    assert!(bp.ensure_inline_glyphs(&mut Vec::new()));
+    bp.clear();
+    assert!(bp.inline_glyphs.borrow().is_none());
+    assert_eq!(bp.heap_bytes(), base_bytes);
+}
+
+#[test]
+fn moved_rebreak_after_paint_does_not_ratchet_layout_cache_bytes() {
+    use std::rc::Rc;
+
+    use crate::layout::cache::{LAYOUTS_GAUGE, layout_heap_bytes};
+
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let text = "Repeatedly resizing a painted paragraph must not ratchet inline glyph bytes. ".repeat(4);
+    let mut quads = Vec::new();
+    let mut prev_ptr: Option<usize> = None;
+    let mut prev_rebroken = ts.rebroken;
+    let mut steady_a: Option<u64> = None;
+
+    for (step, width) in [240.0_f32, 360.0, 240.0, 360.0, 240.0, 360.0, 240.0].into_iter().enumerate() {
+        ts.begin_frame();
+        let layout = ts.layout_rich(&text, &[], style, 1.0, Some(width));
+        assert!(layout.len() >= 2, "step {step}: width {width} must wrap to multiple lines");
+        assert!(!layout.has_inline_glyphs(), "step {step}: rebroken layout must drop inline_glyphs");
+        assert_eq!(ts.layouts.len(), 1, "step {step}: must move single cache entry in place");
+        let ptr = Rc::as_ptr(&layout).addr();
+        if let Some(p) = prev_ptr {
+            assert_eq!(ptr, p, "step {step}: Source::Moved must reuse RcBox allocation");
+            assert_eq!(ts.rebroken, prev_rebroken + 1, "step {step}: must rebreak once");
+        }
+        prev_ptr = Some(ptr);
+        prev_rebroken = ts.rebroken;
+
+        let expected_unpainted = layout_heap_bytes(&layout);
+        assert_eq!(ts.layouts.total_bytes() as usize, expected_unpainted, "step {step}: unpainted total_bytes");
+        assert_eq!(ts.layouts.values().next().unwrap().cost as usize, expected_unpainted, "step {step}: unpainted cost");
+
+        quads.clear();
+        ts.glyphs_in_lines_cached(&layout, 0..layout.len(), [0.0, 0.0], 1.0, false, &mut quads);
+        assert!(layout.has_inline_glyphs());
+        let inline_bytes = layout.inline_glyphs_heap_bytes();
+        assert!(inline_bytes > 0);
+        let expected_painted = layout_heap_bytes(&layout);
+        assert_eq!(expected_painted, expected_unpainted + inline_bytes);
+        assert_eq!(ts.layouts.total_bytes() as usize, expected_painted, "step {step}: painted total_bytes");
+        assert_eq!(ts.layouts.values().next().unwrap().cost as usize, expected_painted, "step {step}: painted cost");
+        if procwatch::gauges_enabled() {
+            assert_eq!(ts.layouts.tracked_active_bytes(), expected_painted, "step {step}: tracked_active_bytes");
+            assert!(LAYOUTS_GAUGE.get() >= expected_painted as i64, "step {step}: LAYOUTS_GAUGE");
+        }
+        if step >= 2 && width == 240.0 {
+            let total = ts.layouts.total_bytes();
+            if let Some(prev_a) = steady_a {
+                assert_eq!(total, prev_a, "step {step}: width-A total_bytes must not ratchet across cycles");
+            } else {
+                steady_a = Some(total);
+            }
+        }
+        drop(layout);
+        ts.end_commit();
+    }
 }

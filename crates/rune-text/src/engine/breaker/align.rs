@@ -59,7 +59,8 @@ pub fn plan_total_fit(
         b.inline_box.is_transparent_overlay() && b.inline_box.keep_with_next
     });
 
-    for (item_pos, &item) in shaped.logical_items.iter().enumerate() {
+    for item_pos in 0..shaped.logical_item_count() {
+        let item = shaped.logical_item(item_pos);
         match item {
             LogicalItem::InlineBox(bi) => {
                 let ib = shaped.inline_boxes[bi as usize].inline_box;
@@ -503,7 +504,6 @@ pub(super) fn slice_advance(shaped: &ShapedParagraph, start: usize, end: usize) 
 pub fn align_lines(
     shaped: &ShapedParagraph,
     lines: &mut [LineRecord],
-    line_byte_ranges: &[(u32, u32)],
     line_extras: &mut Vec<LineExtra>,
     default_line_width: f32,
     alignment: Alignment,
@@ -513,7 +513,6 @@ pub fn align_lines(
     align_line_range(
         shaped,
         lines,
-        line_byte_ranges,
         line_extras,
         0..len,
         0,
@@ -527,7 +526,6 @@ pub fn align_lines(
 pub(super) fn align_line_range(
     shaped: &ShapedParagraph,
     lines: &mut [LineRecord],
-    line_byte_ranges: &[(u32, u32)],
     line_extras: &mut Vec<LineExtra>,
     range: std::ops::Range<usize>,
     extra_sort_start: usize,
@@ -546,7 +544,7 @@ pub(super) fn align_line_range(
     let mut appended_unsorted = false;
     for line_idx in range {
         let line = &mut lines[line_idx];
-        let line_byte_start = line_byte_ranges.get(line_idx).map_or(0, |&(s, _)| s);
+        let line_byte_start = line.byte_start;
         let is_rtl = shaped.paragraph_level_at_byte(line_byte_start).is_rtl();
         let extra_pos = line.extra_pos(line_idx as u32, line_extras);
         let (indent, hanging, line_width, num_gaps) = if let Some(ep) = extra_pos {
