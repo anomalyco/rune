@@ -20,7 +20,7 @@ use super::pipeline::{CompactPrepareOutcome, supports_compact_glyphs};
 use crate::{Instance, Renderer};
 
 impl Renderer {
-    fn apply_compact_lifecycle(&mut self, event: CompactLifecycleEvent) {
+    pub(super) fn apply_compact_lifecycle(&mut self, event: CompactLifecycleEvent) {
         let mut prev_skipped = self.compact_glyphs.active().map_or_else(Vec::new, |cg| {
             #[cfg(not(target_arch = "wasm32"))]
             if matches!(event, CompactLifecycleEvent::FormatBuildStarted(_) | CompactLifecycleEvent::FormatBuildFinished) {
@@ -89,7 +89,8 @@ impl Renderer {
     }
 
     pub(crate) fn forget_compact_glyphs(&mut self) {
-        if let Some(cg) = self.compact_glyphs.active_mut() { cg.forget(); }
+        let keep = self.uploads.is_chunk_mode_active();
+        if let Some(cg) = self.compact_glyphs.active_mut() { cg.forget(); if !keep { cg.clear_chunk_usage(); } }
         #[cfg(not(any(feature = "uber-shaders", test)))]
         if let Some(s) = self.compact_glyphs.flat_shadows_slot_mut() { crate::draw::flat_shadows::forget_slot(s, false); }
     }
@@ -114,7 +115,7 @@ impl Renderer {
     pub fn mark_compact_glyphs_failed(&mut self) { self.apply_compact_lifecycle(CompactLifecycleEvent::Failed); }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn build_spawn_event(
+    pub(super) fn build_spawn_event(
         &self,
         device: &rune_gpu::Device,
         primary: rune_gpu::TextureFormat,
@@ -147,10 +148,8 @@ impl Renderer {
     ) {
         #[cfg(not(target_arch = "wasm32"))]
         let host_lost = self.is_host_lost_or_terminal_failed();
-        let Some(cg) = self.compact_glyphs.active_mut() else {
-            return;
-        };
-        if !cg.wide_skipped.is_empty() && cg.plan.has_lcd_runs() {
+        let Some(cg) = self.compact_glyphs.active_mut() else { return; };
+        if cg.has_skipped_wide() && cg.has_active_lcd() {
             let _ = cg.ensure_lcd_gray_fallback(device, self.uber_key, &self.bind_layout, format);
         }
         if cg.try_ensure_extra_cached(device, self.uber_key, format) {
@@ -160,7 +159,7 @@ impl Renderer {
         // immediately invoke `draw_range(pass, format, range)` without an intervening `prepare`.
         // Build synchronously (never dropping `Active(cg)` or its `wide_skipped_guard`); if
         // building fails, keep `Active(cg)` intact so the next `prepare` repairs `wide_skipped`.
-        if !cg.wide_skipped.is_empty() {
+        if cg.has_skipped_wide() {
             let _ = cg.ensure_extra_format(device, self.uber_key, &self.bind_layout, format);
             return;
         }
@@ -198,7 +197,7 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         let host_lost = self.is_host_lost_or_terminal_failed();
         let Some(cg) = self.compact_glyphs.active_mut() else { return true };
-        if !cg.wide_skipped.is_empty() && cg.plan.has_lcd_runs()
+        if cg.has_skipped_wide() && cg.has_active_lcd()
             && !(cg.ensure_lcd_gray_fallback(device, self.uber_key, &self.bind_layout, new_format)
                 && cg.ensure_lcd_gray_fallback(device, self.uber_key, &self.bind_layout, old_format))
         {
@@ -207,7 +206,7 @@ impl Renderer {
         if cg.try_promote_cached(device, self.uber_key, new_format) {
             return true;
         }
-        if !cg.wide_skipped.is_empty() {
+        if cg.has_skipped_wide() {
             return cg.promote_format(device, self.uber_key, &self.bind_layout, new_format);
         }
         #[cfg(target_arch = "wasm32")]
@@ -278,7 +277,7 @@ impl Renderer {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    let has_skipped = self.compact_glyphs.active().is_some_and(|cg| !cg.wide_skipped.is_empty());
+                    let has_skipped = self.compact_glyphs.active().is_some_and(CompactGlyphGpu::has_skipped_wide);
                     if host_lost {
                         Some(CompactLifecycleEvent::ResetToInactive)
                     } else if has_skipped {
@@ -325,9 +324,9 @@ impl Renderer {
     }
 
     pub(crate) fn shrink_compact_glyphs_if_oversized(&mut self, device: &rune_gpu::Device) -> bool {
-        let Some(cg) = self.compact_glyphs.active_mut() else {
-            return false;
-        };
+        let chunk_active = self.uploads.is_chunk_mode_active();
+        let Some(cg) = self.compact_glyphs.active_mut() else { return false; };
+        if chunk_active && cg.has_chunk_usage() { return false; }
         cg.shrink_gpu_buffers_if_oversized(device)
     }
 
@@ -508,6 +507,7 @@ impl Renderer {
         self.compact_glyph_draining.reap_finished();
         #[cfg(not(any(feature = "uber-shaders", test)))]
         if let Some(s) = self.compact_glyphs.flat_shadows_slot_mut() { crate::draw::flat_shadows::sync_slot(s, device, staging, instances); }
+        if let Some(cg) = self.compact_glyphs.active_mut() { cg.clear_chunk_usage(); }
         if !allow_compact || !self.compact_glyphs_allowed() {
             if let Some(cg) = self.compact_glyphs.active_mut() {
                 cg.clear_plan_preserving_skipped();
