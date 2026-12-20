@@ -126,6 +126,24 @@ impl Win {
         }
     }
 
+    /// Whether the native window is visible to the OS, treating pre-first-frame staging windows
+    /// and macOS miniaturized Dock windows (where AppKit reports `isVisible == false`) as visible.
+    #[doc(hidden)] pub fn is_visible_native(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        if matches!(&self.native.mode, crate::window::win32::handover::SurfaceMode::Cpu { cpu, .. } if cpu.show.is_some()) {
+            return true;
+        }
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+        if self.native.x11_pending_show.get().is_some() {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if self.is_minimized_native() {
+            return true;
+        }
+        self.window.is_visible().unwrap_or(true)
+    }
+
     #[doc(hidden)] pub fn show(&mut self, focus: bool) {
         #[cfg(target_os = "macos")]
         {
@@ -154,6 +172,8 @@ impl Win {
         // What it presented before it was hidden is gone, or never was: cloaked until it draws.
         #[cfg(target_os = "windows")]
         {
+            self.damage.reset();
+            self.presented = None;
             self.reset_cpu_pacing();
             let until = crate::time::now() + READY_FALLBACK;
             if self.is_full_screen() {

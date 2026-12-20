@@ -53,7 +53,7 @@ use super::keyboard::KeyEventBuilder;
 use super::keyboard::layout::LayoutCache;
 use super::pointer::handle_pointer_message;
 use super::raw_input;
-use super::state::{ImeState, MouseProperties, WindowAtomics, WindowFlags, WindowState};
+use super::state::{ImeState, MouseProperties, WindowFlags, WindowState};
 use super::window::InitData;
 use super::{
     DEVICE_ID, get_window_long, hiword, hwnd_to_window_id, loword, set_window_long,
@@ -70,7 +70,6 @@ pub(crate) enum ProcResult {
 /// Per-window userdata stored in `GWL_USERDATA` for `RuneWndProc`.
 pub(crate) struct WindowData {
     pub(crate) window_state: Arc<Mutex<WindowState>>,
-    pub(crate) atomics: Arc<WindowAtomics>,
     pub(crate) destroyed: Arc<AtomicBool>,
     pub(crate) event_loop_runner: EventLoopRunnerShared,
     pub(crate) key_event_builder: KeyEventBuilder,
@@ -396,35 +395,23 @@ pub(crate) unsafe fn public_window_callback_inner(
                 result = ProcResult::Value(0);
             }
             WM_SHOWWINDOW => {
-                userdata.atomics.visible.store(wparam != 0, Ordering::Relaxed);
-                MouseProperties::sync_os_cursor_for_window(
-                    &userdata.window_state,
-                    window,
-                    wparam == 0,
-                );
+                // Only `lparam == 0` is an explicit `ShowWindow`; `SW_OTHERZOOM`/`SW_OTHERUNZOOM`
+                // must not flip visibility, while parent hide/show arrives via `WM_WINDOWPOSCHANGED`.
+                if lparam == 0 {
+                    WindowState::sync_external_visibility(&userdata.window_state, window, wparam != 0);
+                }
                 result = ProcResult::DefWindowProc(wparam);
             }
             WM_WINDOWPOSCHANGED => {
                 let wp_ptr = std::ptr::with_exposed_provenance::<WINDOWPOS>(lparam as usize);
                 // SAFETY: `lparam` addresses a live `WINDOWPOS` during `WM_WINDOWPOSCHANGED`.
                 let wp = unsafe { wp_ptr.read() };
-                let sync_clear = if (wp.flags & SWP_SHOWWINDOW) != 0 {
-                    userdata.atomics.visible.store(true, Ordering::Relaxed);
-                    Some(false)
+                if (wp.flags & SWP_SHOWWINDOW) != 0 {
+                    WindowState::sync_external_visibility(&userdata.window_state, window, true);
                 } else if (wp.flags & SWP_HIDEWINDOW) != 0 {
-                    userdata.atomics.visible.store(false, Ordering::Relaxed);
-                    Some(true)
+                    WindowState::sync_external_visibility(&userdata.window_state, window, false);
                 } else if (wp.flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE) {
-                    Some(false)
-                } else {
-                    None
-                };
-                if let Some(clear_in_window) = sync_clear {
-                    MouseProperties::sync_os_cursor_for_window(
-                        &userdata.window_state,
-                        window,
-                        clear_in_window,
-                    );
+                    MouseProperties::sync_os_cursor_for_window(&userdata.window_state, window, false);
                 }
                 if (wp.flags & SWP_NOMOVE) == 0 {
                     userdata.send_window_event(

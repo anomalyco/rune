@@ -11,7 +11,8 @@ use rune_win32::Win32::Foundation::{HWND, RECT};
 use rune_win32::Win32::Graphics::Gdi::InvalidateRgn;
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, EnableMenuItem, GWL_EXSTYLE, GWL_STYLE, GetMenu, GetSystemMenu,
-    GetWindowLongW, GetWindowPlacement, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsZoomed,
+    GetWindowLongW, GetWindowPlacement, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible,
+    IsZoomed,
     MF_BYCOMMAND, MF_DISABLED, MF_ENABLED, SC_CLOSE, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
     SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREPOSITION, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
@@ -434,6 +435,26 @@ impl WindowState {
         let old_flags = self.window_flags;
         f(&mut self.window_flags);
         self.finish_window_flags_update(old_flags);
+    }
+
+    /// Updates cached `WindowFlags::VISIBLE` and `atomics.visible` from a Win32 visibility message,
+    /// then reconciles the OS cursor without holding `state`.
+    pub(crate) fn sync_external_visibility(state: &Mutex<Self>, window: HWND, visible: bool) {
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.set_window_flags_in_place(|f| f.set(WindowFlags::VISIBLE, visible));
+        }
+        MouseProperties::sync_os_cursor_for_window(state, window, !visible);
+    }
+
+    /// Reconciles cached visibility with live `WS_VISIBLE` before applying `ShowWindow` on delta,
+    /// dropping `state` inside `set_window_flags` before Win32 dispatches synchronous messages.
+    pub(crate) fn apply_set_visible(state: &Mutex<Self>, window: HWND, visible: bool) {
+        // SAFETY: queries live `WS_VISIBLE` on `window` without holding `state`.
+        let live_visible = unsafe { IsWindowVisible(window) } != 0;
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.set_window_flags_in_place(|f| f.set(WindowFlags::VISIBLE, live_visible));
+        Self::set_window_flags(guard, window, |f| f.set(WindowFlags::VISIBLE, visible));
     }
 
     #[inline]
