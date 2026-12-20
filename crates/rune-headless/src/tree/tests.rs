@@ -411,8 +411,9 @@ fn headless_tree_default_and_custom_labels_render_and_typeahead() {
         key: Key::Text("m".into()),
         mods: Mods::default(),
     });
-    assert_eq!(rt.state.tree.cursor(), Some("mango.rs"));
+    assert_eq!(rt.state.tree.cursor(), Some("hidden-item"));
     rt.frame(0.016);
+    assert_eq!(rt.state.tree.cursor(), Some("mango.rs"));
     assert_eq!(
         find_a11y(&rt.accessibility_json(), "files-item-mango.rs").expect("mango")["name"],
         "mango.rs"
@@ -489,11 +490,13 @@ fn headless_tree_default_and_custom_labels_render_and_typeahead() {
         key: Key::Text("z".into()),
         mods: Mods::default(),
     });
+    custom_rt.frame(0.016);
     assert_eq!(custom_rt.state.cursor(), Some("a"));
     custom_rt.state.type_ahead_mut().reset();
     custom_rt.key(KeyEvent {
         key: Key::Text("a".into()),
         mods: Mods::default(),
     });
+    custom_rt.frame(0.016);
     assert_eq!(custom_rt.state.cursor(), Some("b"));
 }
