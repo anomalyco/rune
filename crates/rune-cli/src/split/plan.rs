@@ -1,6 +1,6 @@
 //! Per-module import/export/element/data planning for `main`, `shared`, and feature chunks.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use wasmparser::{BinaryReader, ExternalKind, GlobalType, MemoryType, Operator, OperatorsReader, RelocationType, TableType};
@@ -11,7 +11,7 @@ use crate::split::abi::{
     MAIN_IMPORT_MODULE, MAIN_MODULE_NAME, SHARED_CHUNK_NAME, SHARED_IMPORT_MODULE,
 };
 use crate::split::dense::{DenseBitSet, DenseMap, check_dense_index};
-use crate::split::graph::{Owner, OwnerSlot, WbindgenDescriptors, func_slot};
+use crate::split::graph::{Owner, OwnerSlot, SlotMap, WbindgenDescriptors, func_slot};
 use crate::split::names::DenseNames;
 use crate::split::reloc::{LinkingSymbol, ParsedDataKind, ParsedModule, ParsedTable};
 
@@ -105,7 +105,7 @@ pub(crate) struct ExportMaps {
 pub(super) struct ChunkBuildCtx<'a> {
     pub module: &'a ParsedModule,
     pub wbg: &'a WbindgenDescriptors,
-    pub existing_slots: &'a BTreeMap<u32, u32>,
+    pub existing_slots: &'a SlotMap,
     pub shared_indirect_types: &'a DenseBitSet,
     pub all_table_slots: &'a Arc<DenseMap>,
     pub func_slots: &'a [OwnerSlot],
@@ -123,12 +123,12 @@ pub(super) fn plan_cross_module_exports(
     wbg: &WbindgenDescriptors,
     func_slots: &[OwnerSlot],
     shared_funcs: &[u32],
-    chunk_funcs: &BTreeMap<String, Vec<u32>>,
+    chunk_funcs: &[u32],
 ) -> Result<ExportMaps, CliError> {
     let (mut main_needed_funcs, mut main_needed_hosts, mut main_needed_globals, mut shared_needed_funcs) =
         (DenseBitSet::new(), DenseBitSet::new(), DenseBitSet::new(), DenseBitSet::new());
 
-    for &f in shared_funcs.iter().chain(chunk_funcs.values().flat_map(|v| v.iter())) {
+    for &f in shared_funcs.iter().chain(chunk_funcs) {
         if let Some(off) = module.defined_func_offset(f) {
             let body = &module.bodies[off];
             let caller_slot = func_slot(module.num_imported_funcs, func_slots, f);
@@ -270,7 +270,7 @@ pub(super) fn build_main_plan(
     exports: Vec<PlannedExport>,
     mut export_wrappers: Vec<PlannedExportWrapper>,
     wbg: &WbindgenDescriptors,
-    existing_slots: &BTreeMap<u32, u32>,
+    existing_slots: &SlotMap,
     all_table_slots: &Arc<DenseMap>,
     func_slots: &[OwnerSlot],
     dispatch_slots: &DenseMap,
@@ -322,7 +322,7 @@ pub(super) fn build_main_plan(
     // keep the slot populated via a forwarding wrapper thunk so `wasm-bindgen` rewrites its call.
     let mut active_elements = Vec::new();
     let mut used_names: Option<BTreeSet<String>> = None;
-    for (&slot, &func_idx) in existing_slots {
+    for (slot, func_idx) in existing_slots.iter() {
         if wbg.generic_import_shims.contains(func_idx)
             && wbg.runtime_table_referenced_shims.contains(func_idx)
         {
@@ -502,8 +502,8 @@ pub(super) fn build_chunk_plan(
         }
     }
 
-    let mut active_map = BTreeMap::new();
-    for (&slot, &func_idx) in ctx.existing_slots {
+    let mut active_map = SlotMap::new(ctx.existing_slots.limit);
+    for (slot, func_idx) in ctx.existing_slots.iter() {
         if ctx.wbg.is_compile_time_descriptor(func_idx) {
             continue;
         }
@@ -593,7 +593,7 @@ pub(super) fn build_chunk_plan(
         exports,
         start_func: None,
         active_elements: active_map
-            .into_iter()
+            .iter()
             .map(|(slot, f)| (slot, PlannedElemTarget::Func(f)))
             .collect(),
         data_segments: owned_data.to_vec(),

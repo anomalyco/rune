@@ -1,6 +1,6 @@
 //! Whole-module WebAssembly parser and LLVM `--emit-relocs` linking/relocation reader.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
 use wasmparser::{
@@ -250,20 +250,23 @@ impl ParsedModule {
             ));
         }
 
-        let needed: BTreeSet<&str> = self.split_points.iter().map(|p| p.symbol.as_str()).collect();
-        let mut sym_to_func: BTreeMap<&str, (u32, SymbolFlags)> = BTreeMap::new();
+        let mut sym_to_func: HashMap<&str, Option<(u32, SymbolFlags)>> =
+            self.split_points.iter().map(|p| (p.symbol.as_str(), None)).collect();
+        let mut remaining = sym_to_func.len();
         for sym in &self.linking.symbols {
-            if sym_to_func.len() == needed.len() { break; }
+            if remaining == 0 { break; }
             if let LinkingSymbol::Func { flags, index, name: Some(name) } = sym
-                && needed.contains(name.as_str())
+                && let Some(slot) = sym_to_func.get_mut(name.as_str())
+                && slot.is_none()
             {
-                sym_to_func.entry(name.as_str()).or_insert((*index, *flags));
+                *slot = Some((*index, *flags));
+                remaining -= 1;
             }
         }
 
         let mut resolved = BTreeMap::new();
         for point in &self.split_points {
-            let Some(&(func_idx, flags)) = sym_to_func.get(point.symbol.as_str()) else {
+            let Some((func_idx, flags)) = sym_to_func.get(point.symbol.as_str()).copied().flatten() else {
                 return Err(error_fmt(format_args!(
                     "split-point symbol `{}` (chunk `{}`) was not found in the `linking` function symbol table",
                     point.symbol, point.logical_name
