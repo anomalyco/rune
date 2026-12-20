@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use crate::html::{color::parse_font_color, extract_attr, is_safe_href, parse_style_marks};
 use crate::{Mark, MarkRange};
 
@@ -7,14 +9,18 @@ struct ActiveMark {
 }
 
 pub(super) struct TagMarks {
-    added_marks: Vec<Mark>,
-    suppressed_marks: Vec<Mark>,
+    added: Range<u32>,
+    suppressed: Range<u32>,
 }
 
 #[derive(Default)]
 pub(super) struct InlineMarks {
     active: Vec<ActiveMark>,
     ranges: Vec<MarkRange>,
+    to_add: Vec<Mark>,
+    to_suppress: Vec<Mark>,
+    added_arena: Vec<Mark>,
+    suppressed_arena: Vec<Mark>,
 }
 
 impl InlineMarks {
@@ -63,60 +69,61 @@ impl InlineMarks {
         in_pre: usize,
         keep_data_pills: bool,
     ) -> TagMarks {
-        let mut to_add = Vec::new();
-        let mut to_suppress = Vec::new();
+        self.to_add.clear();
+        self.to_suppress.clear();
+        let has_attrs = !attrs.trim_ascii().is_empty();
         match tag {
-            "b" | "strong" => to_add.push(Mark::Bold),
-            "i" | "em" => to_add.push(Mark::Italic),
-            "u" | "ins" => to_add.push(Mark::Underline),
-            "s" | "del" | "strike" => to_add.push(Mark::Strike),
-            "code" if in_pre == 0 => to_add.push(Mark::Code),
-            "a" => {
+            "b" | "strong" => self.to_add.push(Mark::Bold),
+            "i" | "em" => self.to_add.push(Mark::Italic),
+            "u" | "ins" => self.to_add.push(Mark::Underline),
+            "s" | "del" | "strike" => self.to_add.push(Mark::Strike),
+            "code" if in_pre == 0 => self.to_add.push(Mark::Code),
+            "a" if has_attrs => {
                 if let Some(href) = extract_attr(attrs, "href")
                     && is_safe_href(&href)
                 {
-                    to_add.push(Mark::Link(href.trim().to_owned()));
+                    self.to_add.push(Mark::Link(href.trim().to_owned()));
                 }
             }
-            "span" => {
-                if keep_data_pills
-                    && let Some(id) = extract_attr(attrs, "data-pill")
-                {
-                    to_add.push(Mark::Pill(id));
+            "span" if has_attrs && keep_data_pills => {
+                if let Some(id) = extract_attr(attrs, "data-pill") {
+                    self.to_add.push(Mark::Pill(id.into_owned()));
                 }
             }
-            "font" => {
+            "font" if has_attrs => {
                 if let Some(c) = extract_attr(attrs, "color").and_then(|v| parse_font_color(&v)) {
-                    to_add.push(Mark::Color(c));
+                    self.to_add.push(Mark::Color(c));
                 }
             }
             _ => {}
         }
-        if let Some(style) = extract_attr(attrs, "style") {
-            parse_style_marks(&style, &mut to_add, &mut to_suppress);
+        if has_attrs && let Some(style) = extract_attr(attrs, "style") {
+            parse_style_marks(&style, &mut self.to_add, &mut self.to_suppress);
             // The element's own style wins over its tag: Google Docs wraps a whole
             // paste in `<b style="font-weight:normal">`.
-            to_add.retain(|m| !to_suppress.iter().any(|r| r.same_kind(m)));
+            self.to_add.retain(|m| !self.to_suppress.iter().any(|r| r.same_kind(m)));
         }
         // Keep only the last declaration of each mark kind on the same element (e.g.
         // `<font color="red" style="color:blue">` or `style="color:red; color:blue"`)
         // so closing the element never restores a superseded value.
         let mut k = 0;
-        while k < to_add.len() {
-            if to_add[k + 1..]
+        while k < self.to_add.len() {
+            if self.to_add[k + 1..]
                 .iter()
-                .any(|later| later.same_kind(&to_add[k]))
+                .any(|later| later.same_kind(&self.to_add[k]))
             {
-                to_add.remove(k);
+                self.to_add.remove(k);
             } else {
                 k += 1;
             }
         }
 
-        let mut added_marks = Vec::new();
-        let mut suppressed_marks = Vec::new();
+        // `parse.rs` caps nesting at `MAX_DEPTH`, and each frame adds or suppresses at most one
+        // entry per `Mark` variant, keeping arena lengths far below `u32::MAX`.
+        let added_start = self.added_arena.len() as u32;
+        let suppressed_start = self.suppressed_arena.len() as u32;
 
-        for rem in to_suppress {
+        for rem in self.to_suppress.drain(..) {
             if let Some(idx) = self.active.iter().position(|a| a.mark.same_kind(&rem)) {
                 let popped = self.active.remove(idx);
                 if in_pre == 0 && popped.start < pos {
@@ -126,10 +133,10 @@ impl InlineMarks {
                         mark: popped.mark.clone(),
                     });
                 }
-                suppressed_marks.push(popped.mark);
+                self.suppressed_arena.push(popped.mark);
             }
         }
-        for m in to_add {
+        for m in self.to_add.drain(..) {
             if let Some(idx) = self.active.iter().position(|a| a.mark.same_kind(&m)) {
                 if self.active[idx].mark != m {
                     let old = self.active.remove(idx);
@@ -140,47 +147,61 @@ impl InlineMarks {
                             mark: old.mark.clone(),
                         });
                     }
-                    suppressed_marks.push(old.mark);
+                    self.suppressed_arena.push(old.mark);
                     self.active.push(ActiveMark {
                         mark: m.clone(),
                         start: pos,
                     });
-                    added_marks.push(m);
+                    self.added_arena.push(m);
                 }
             } else {
                 self.active.push(ActiveMark {
                     mark: m.clone(),
                     start: pos,
                 });
-                added_marks.push(m);
+                self.added_arena.push(m);
             }
         }
 
+        let added_end = self.added_arena.len() as u32;
+        let suppressed_end = self.suppressed_arena.len() as u32;
         TagMarks {
-            added_marks,
-            suppressed_marks,
+            added: added_start..added_end,
+            suppressed: suppressed_start..suppressed_end,
         }
     }
 
+    /// Closes a frame returned by [`Self::open`]. Callers must pair `close` in strict LIFO order
+    /// with `open` (matching `parse.rs`'s `stack.pop()`).
     pub(super) fn close(&mut self, tag_marks: TagMarks, pos: usize, in_pre: usize) {
-        for m in tag_marks.added_marks.into_iter().rev() {
-            if let Some(idx) = self.active.iter().rposition(|a| a.mark == m) {
-                let ended = self.active.remove(idx);
-                if in_pre == 0 && ended.start < pos {
-                    self.ranges.push(MarkRange {
-                        start: ended.start,
-                        end: pos,
-                        mark: ended.mark,
-                    });
+        let added_start = tag_marks.added.start as usize;
+        let added_end = tag_marks.added.end as usize;
+        debug_assert_eq!(added_end, self.added_arena.len());
+        if added_start < added_end {
+            for m in self.added_arena.drain(added_start..added_end).rev() {
+                if let Some(idx) = self.active.iter().rposition(|a| a.mark == m) {
+                    let ended = self.active.remove(idx);
+                    if in_pre == 0 && ended.start < pos {
+                        self.ranges.push(MarkRange {
+                            start: ended.start,
+                            end: pos,
+                            mark: ended.mark,
+                        });
+                    }
                 }
             }
         }
-        for sup in tag_marks.suppressed_marks {
-            if !self.active.iter().any(|a| a.mark.same_kind(&sup)) {
-                self.active.push(ActiveMark {
-                    mark: sup,
-                    start: pos,
-                });
+        let sup_start = tag_marks.suppressed.start as usize;
+        let sup_end = tag_marks.suppressed.end as usize;
+        debug_assert_eq!(sup_end, self.suppressed_arena.len());
+        if sup_start < sup_end {
+            for sup in self.suppressed_arena.drain(sup_start..sup_end) {
+                if !self.active.iter().any(|a| a.mark.same_kind(&sup)) {
+                    self.active.push(ActiveMark {
+                        mark: sup,
+                        start: pos,
+                    });
+                }
             }
         }
     }
