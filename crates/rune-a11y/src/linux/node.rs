@@ -113,6 +113,7 @@ impl PlatformNode {
     pub(crate) fn interfaces(&self) -> Result<InterfaceSet> { self.resolve(|n| Ok(NodeWrapper(&n).interfaces())) }
     pub(crate) fn n_actions(&self) -> Result<i32> { self.resolve(|n| Ok(NodeWrapper(&n).n_actions())) }
     pub(crate) fn action_name(&self, index: i32) -> Result<String> { self.resolve(|n| Ok(NodeWrapper(&n).get_action_name(index))) }
+    pub(crate) fn action_key_binding(&self, index: i32) -> Result<String> { self.resolve(|n| Ok(NodeWrapper(&n).get_action_key_binding(index))) }
 
     pub(crate) fn parent(&self) -> Result<NodeIdOrRoot> {
         self.resolve(|node| {
@@ -286,7 +287,7 @@ impl PlatformNode {
                 out.push(AtspiAction {
                     localized_name: wrapper.get_action_name(i as i32),
                     description: String::new(),
-                    key_binding: String::new(),
+                    key_binding: wrapper.get_action_key_binding(i as i32),
                 });
             }
             Ok(out)

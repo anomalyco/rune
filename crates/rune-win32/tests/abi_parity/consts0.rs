@@ -358,6 +358,7 @@ fn consts0() {
     check_val!(Win32::UI::Accessibility::ToggleState_Off);
     check_val!(Win32::UI::Accessibility::ToggleState_On);
     check_val!(Win32::UI::Accessibility::TreeScope_Descendants);
+    check_val!(Win32::UI::Accessibility::UIA_AcceleratorKeyPropertyId);
     check_val!(Win32::UI::Accessibility::UIA_AnnotationTypesAttributeId);
     check_val!(Win32::UI::Accessibility::UIA_AriaPropertiesPropertyId);
     check_val!(Win32::UI::Accessibility::UIA_AriaRolePropertyId);

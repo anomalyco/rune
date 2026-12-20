@@ -24,8 +24,10 @@ use crate::{
 
 use super::context::Context;
 use super::roles::{
-    NodeWrapper, Value, aria_current_str, can_be_focused, can_be_selected_via_click,
-    default_role_description, ns_role, ns_sub_role,
+    AX_KEY_SHORTCUTS_VALUE, AX_MENU_ITEM_CMD_CHAR, AX_MENU_ITEM_CMD_GLYPH,
+    AX_MENU_ITEM_CMD_MODIFIERS, NodeWrapper, ShortcutAttr, Value, aria_current_str,
+    can_be_focused, can_be_selected_via_click, default_role_description, ns_role, ns_sub_role,
+    shortcut_attr,
 };
 use super::table::{
     cell_range, container_rows, disclosed_by_row, disclosed_rows, disclosure_level,
@@ -466,17 +468,42 @@ impl PlatformNode {
     pub(super) fn accessibility_attribute_value(
         &self,
         attr: *const AnyObject,
-    ) -> Option<NSString> {
+    ) -> Option<Retained<NSObject>> {
+        let str_obj = |s: NSString| {
+            // SAFETY: `NSString` subclasses `NSObject` via CoreFoundation toll-free bridging.
+            unsafe { s.into_retained().cast::<NSObject>() }
+        };
+        let is_attr = |name| {
+            // SAFETY: `attr` is null or a valid Objective-C object from `accessibilityAttributeValue:`;
+            // `name` is a process-lifetime cached `NSString *`.
+            unsafe { ns_str_eq(attr, name) }
+        };
         self.resolve(|node| {
-            // SAFETY: `attr` is null or a valid Objective-C object from `accessibilityAttributeValue:`.
-            if unsafe { ns_str_eq(attr, ns_string!("AXARIACurrent")) } {
-                return aria_current_str(node).map(NSString::from_str);
+            if is_attr(ns_string!("AXARIACurrent")) {
+                return aria_current_str(node).map(NSString::from_str).map(str_obj);
             }
-            // SAFETY: `attr` is null or a valid Objective-C object from `accessibilityAttributeValue:`.
-            if unsafe { ns_str_eq(attr, ns_string!("AXLanguage")) } {
-                return node.language().map(NSString::from_str);
+            if is_attr(ns_string!("AXLanguage")) {
+                return node.language().map(NSString::from_str).map(str_obj);
             }
-            None
+            match shortcut_attr(node)? {
+                ShortcutAttr::MenuCmd(cmd) => {
+                    if is_attr(ns_string!(AX_MENU_ITEM_CMD_CHAR)) {
+                        Some(str_obj(NSString::from_str(&cmd.cmd_char)))
+                    } else if is_attr(ns_string!(AX_MENU_ITEM_CMD_MODIFIERS)) {
+                        // SAFETY: `NSNumber` subclasses `NSObject`.
+                        Some(unsafe { NSNumber::new_u32(cmd.modifiers).cast::<NSObject>() })
+                    } else if is_attr(ns_string!(AX_MENU_ITEM_CMD_GLYPH)) {
+                        // SAFETY: `NSNumber` subclasses `NSObject`.
+                        cmd.glyph.map(|g| unsafe { NSNumber::new_i32(g).cast::<NSObject>() })
+                    } else {
+                        None
+                    }
+                }
+                ShortcutAttr::KeyShortcuts(s) => {
+                    is_attr(ns_string!(AX_KEY_SHORTCUTS_VALUE))
+                        .then(|| str_obj(NSString::from_str(&s)))
+                }
+            }
         })
         .flatten()
     }

@@ -23,7 +23,7 @@ use crate::{Action, ActionData, ActionRequest, NodeId, NodeRef, Role, ScrollUnit
 use super::super::context::Context;
 use super::super::roles::{
     NodeWrapper, SCROLL_TO_VISIBLE_ACTION, aria_current_str, can_be_selected_via_click,
-    scroll_page_actions, supports_scroll_page_action,
+    custom_attribute_names, scroll_page_actions, supports_scroll_page_action,
 };
 use super::super::table::{
     cell_range, disclosed_by_row, disclosure_level, is_disclosing_row, is_expandable_control,
@@ -301,8 +301,11 @@ pub(super) fn selector_allowed(node: &NodeRef<'_>, selector: Sel) -> bool {
     if selector == sel!(isAccessibilityModal) {
         return node.is_dialog();
     }
-    if selector == sel!(accessibilityAttributeValue:) {
-        return aria_current_str(node).is_some() || node.language().is_some();
+    if selector == sel!(accessibilityAttributeValue:)
+        || selector == sel!(accessibilityAttributeNames)
+    {
+        return aria_current_str(node).is_some() || node.language().is_some()
+            || node.keyboard_shortcut().is_some();
     }
     if selector == sel!(accessibilityURL) {
         return node.supports_url();
@@ -355,6 +358,40 @@ pub(super) fn selector_allowed(node: &NodeRef<'_>, selector: Sel) -> bool {
 }
 
 impl super::PlatformNode {
+    pub(super) fn accessibility_attribute_names(&self) -> Option<Retained<NSArray>> {
+        let extras = self.resolve(custom_attribute_names)?;
+        // SAFETY: Forwards to `NSAccessibilityElement`'s default attribute-name list (`+0`)
+        // outside `self.resolve` so re-entrant `isAccessibilitySelectorAllowed:` queries never
+        // overlap with holding the tree borrow.
+        let raw_super: *mut NSArray = unsafe {
+            msg_send_super![
+                self.as_objc_ptr(),
+                class!(NSAccessibilityElement),
+                accessibilityAttributeNames
+            ]
+        };
+        // SAFETY: `raw_super` is null or a valid `+0` `NSArray *`.
+        let base = unsafe { Retained::retain_raw(raw_super) };
+        if extras.is_empty() {
+            return base;
+        }
+        let base_items = base.as_ref().map_or_else(Vec::new, |arr| arr.to_vec());
+        let mut ptrs: Vec<*const AnyObject> = Vec::with_capacity(base_items.len() + extras.len());
+        for item in &base_items {
+            ptrs.push(item.as_ptr().cast_const());
+        }
+        for name in extras {
+            // SAFETY: Every pointer in `ptrs` references a retained object in `base_items` or a
+            // process-lifetime cached `NSString *`; `name` is a process-lifetime `NSString *`.
+            if !ptrs.iter().any(|&p| unsafe { ns_str_eq(p, name) }) {
+                ptrs.push(name);
+            }
+        }
+        // SAFETY: Every pointer in `ptrs` is non-null and kept alive by `base_items` or
+        // `ns_string!` for the duration of `NSArray::from_ptrs`.
+        Some(unsafe { NSArray::from_ptrs(&ptrs) })
+    }
+
     pub(super) fn actions_custom_actions(&self) -> Option<Retained<NSArray>> {
         self.resolve(|node| {
             let custom_actions = node.data().custom_actions();

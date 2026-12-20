@@ -436,7 +436,7 @@ unsafe extern "C-unwind" fn imp_attribute_value(
         return ptr::null_mut();
     };
     node.accessibility_attribute_value(attr)
-        .map_or_else(ptr::null_mut, |s| s.into_retained().autorelease())
+        .map_or_else(ptr::null_mut, |r| r.autorelease().cast::<AnyObject>())
 }
 
 unsafe extern "C-unwind" fn imp_perform_action(
@@ -601,6 +601,11 @@ pub(super) fn class_and_offset() -> (&'static Class, isize) {
                 add_bool_ret!(b, sel!(isAccessibilityRequired), is_required);
                 add_bool_ret!(b, sel!(isAccessibilitySelected), is_selected);
                 add_bool_arg!(b, sel!(setAccessibilitySelected:), set_selected);
+                add_opt_retained!(
+                    b,
+                    sel!(accessibilityAttributeNames),
+                    accessibility_attribute_names
+                );
                 add_imp!(
                     b,
                     sel!(accessibilityAttributeValue:),
