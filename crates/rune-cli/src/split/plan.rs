@@ -1,6 +1,6 @@
 //! Per-module import/export/element/data planning for `main`, `shared`, and feature chunks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use wasmparser::{BinaryReader, ExternalKind, GlobalType, MemoryType, Operator, OperatorsReader, RelocationType, TableType};
@@ -10,7 +10,7 @@ use crate::args::error_fmt;
 use crate::split::abi::{
     MAIN_IMPORT_MODULE, MAIN_MODULE_NAME, SHARED_CHUNK_NAME, SHARED_IMPORT_MODULE,
 };
-use crate::split::dense::{DenseBitSet, DenseMap, check_dense_index};
+use crate::split::dense::{DenseBitSet, DenseMap, check_dense_index, checked_dense_value};
 use crate::split::graph::{Owner, OwnerSlot, SlotMap, WbindgenDescriptors, func_slot};
 use crate::split::names::DenseNames;
 use crate::split::reloc::{LinkingSymbol, ParsedDataKind, ParsedModule, ParsedTable};
@@ -157,7 +157,7 @@ pub(super) fn plan_cross_module_exports(
     }
 
     let (mut used_main, mut main_exports, mut main_export_wrappers) =
-        (BTreeSet::new(), Vec::new(), Vec::new());
+        (HashSet::new(), Vec::new(), Vec::new());
     let total_funcs = module.total_funcs() as usize;
     let total_globals = module.num_imported_globals as usize + module.defined_globals.len();
     let (mut main_func_names, mut main_global_names) =
@@ -212,7 +212,7 @@ pub(super) fn plan_cross_module_exports(
         let base = key
             .map(|(m, n)| compact_export_name("_h", &format!("{m}\0{n}")))
             .unwrap_or_else(|| format!("__rune_host_{f}"));
-        let name = unique_export_name(&base, &mut used_main);
+        let name = unique_name(&base, &mut used_main);
         let w_idx = main_export_wrappers.len();
         main_export_wrappers.push(PlannedExportWrapper { export_name: name.clone(), target_input_func: f });
         main_func_names.insert(f, name.clone());
@@ -222,21 +222,21 @@ pub(super) fn plan_cross_module_exports(
         if !main_func_names.contains_key(f) {
             let sym = module.func_names.get(f);
             if wbg.generic_import_shims.contains(f) {
-                let name = unique_export_name(&compact_or_fallback("_w", sym, "__rune_gen_", f), &mut used_main);
+                let name = unique_name(&compact_or_fallback("_w", sym, "__rune_gen_", f), &mut used_main);
                 let w_idx = main_export_wrappers.len();
                 main_export_wrappers.push(PlannedExportWrapper { export_name: name.clone(), target_input_func: f });
                 main_func_names.insert(f, name.clone());
                 main_exports.push(PlannedExport { name, target: PlannedExportTarget::Wrapper(w_idx) });
                 continue;
             }
-            let name = unique_export_name(&compact_or_fallback("_m", sym, "__rune_main_fn_", f), &mut used_main);
+            let name = unique_name(&compact_or_fallback("_m", sym, "__rune_main_fn_", f), &mut used_main);
             main_func_names.insert(f, name.clone());
             main_exports.push(PlannedExport { name, target: PlannedExportTarget::Func(f) });
         }
     }
     for g in sorted_by_symbol(&main_needed_globals, &module.global_names) {
         if !main_global_names.contains_key(g) {
-            let name = unique_export_name(&compact_or_fallback("_g", module.global_names.get(g), "__rune_main_global_", g), &mut used_main);
+            let name = unique_name(&compact_or_fallback("_g", module.global_names.get(g), "__rune_main_global_", g), &mut used_main);
             main_global_names.insert(g, name.clone());
             main_exports.push(PlannedExport { name, target: PlannedExportTarget::Global(g) });
         }
@@ -244,9 +244,9 @@ pub(super) fn plan_cross_module_exports(
     rune_core::sort::small_sort_unstable_by(&mut main_exports, |a, b| a.name < b.name);
 
     let (mut used_shared, mut shared_func_names, mut shared_exports) =
-        (BTreeSet::new(), DenseNames::with_limit(total_funcs), Vec::new());
+        (HashSet::new(), DenseNames::with_limit(total_funcs), Vec::new());
     for f in sorted_by_symbol(&shared_needed_funcs, &module.func_names) {
-        let name = unique_export_name(&compact_or_fallback("_s", module.func_names.get(f), "__rune_shared_fn_", f), &mut used_shared);
+        let name = unique_name(&compact_or_fallback("_s", module.func_names.get(f), "__rune_shared_fn_", f), &mut used_shared);
         shared_func_names.insert(f, name.clone());
         shared_exports.push(PlannedExport { name, target: PlannedExportTarget::Func(f) });
     }
@@ -276,15 +276,12 @@ pub(super) fn build_main_plan(
     dispatch_slots: &DenseMap,
     table_type: TableType,
 ) -> Result<ModulePlan, CliError> {
-    let (mut host_funcs, mut trampolines) = (DenseBitSet::new(), BTreeSet::new());
+    let (mut host_funcs, mut trampolines) = (DenseBitSet::new(), DenseBitSet::new());
     for &f in main_funcs {
         if let Some(off) = module.defined_func_offset(f) {
             for &callee in module.edges.direct_funcs(&module.bodies[off].direct_funcs) {
-                if callee < module.num_imported_funcs {
-                    host_funcs.insert(callee);
-                } else if let Some(slot) = dispatch_slots.get(callee) {
-                    trampolines.insert((callee, slot));
-                }
+                if callee < module.num_imported_funcs { host_funcs.insert(callee); }
+                else if dispatch_slots.contains_key(callee) { trampolines.insert(callee); }
             }
         }
     }
@@ -320,21 +317,29 @@ pub(super) fn build_main_plan(
     // `wasm-bindgen` descriptors (which `--keep-lld-exports` would otherwise keep GC-rooted).
     // If a generic import shim's slot is referenced outside descriptor functions or from data,
     // keep the slot populated via a forwarding wrapper thunk so `wasm-bindgen` rewrites its call.
-    let mut active_elements = Vec::new();
-    let mut used_names: Option<BTreeSet<String>> = None;
+    let (mut active_elements, mut used_names): (Vec<_>, Option<HashSet<String>>) = (Vec::new(), None);
+    let (total_funcs, mut wrapper_by_func) = (module.total_funcs() as usize, DenseMap::new());
+    let is_shim = |f| wbg.generic_import_shims.contains(f) && wbg.runtime_table_referenced_shims.contains(f);
+    let init = if !wbg.runtime_table_referenced_shims.is_empty() && !existing_slots.is_empty() { export_wrappers.as_slice() } else { &[] };
+    for (idx, w) in init.iter().enumerate() {
+        if is_shim(w.target_input_func) && !wrapper_by_func.contains_key(w.target_input_func) {
+            check_dense_index(w.target_input_func, total_funcs, "export wrapper function")?;
+            wrapper_by_func.insert(w.target_input_func, checked_dense_value(idx, "export wrapper")?);
+        }
+    }
     for (slot, func_idx) in existing_slots.iter() {
-        if wbg.generic_import_shims.contains(func_idx)
-            && wbg.runtime_table_referenced_shims.contains(func_idx)
-        {
-            let w_idx = export_wrappers.iter().position(|w| w.target_input_func == func_idx).unwrap_or_else(|| {
+        if is_shim(func_idx) {
+            let w_idx = if let Some(idx) = wrapper_by_func.get(func_idx) { idx as usize } else {
+                let idx = export_wrappers.len();
+                check_dense_index(func_idx, total_funcs, "export wrapper function")?;
+                wrapper_by_func.insert(func_idx, checked_dense_value(idx, "export wrapper")?);
                 let used = used_names.get_or_insert_with(|| {
                     exports.iter().map(|e| e.name.clone()).chain(export_wrappers.iter().map(|w| w.export_name.clone())).collect()
                 });
                 let base = compact_or_fallback("_w", module.func_names.get(func_idx), "__rune_gen_", func_idx);
-                let idx = export_wrappers.len();
-                export_wrappers.push(PlannedExportWrapper { export_name: unique_export_name(&base, used), target_input_func: func_idx });
+                export_wrappers.push(PlannedExportWrapper { export_name: unique_name(&base, used), target_input_func: func_idx });
                 idx
-            });
+            };
             active_elements.push((slot, PlannedElemTarget::Wrapper(w_idx)));
             continue;
         }
@@ -389,7 +394,7 @@ pub(super) fn build_main_plan(
         define_table,
         defined_globals,
         defined_funcs: main_funcs.to_vec(),
-        trampolines: trampolines.into_iter().collect(),
+        trampolines: trampolines.iter().filter_map(|c| dispatch_slots.get(c).map(|s| (c, s))).collect(),
         export_wrappers,
         exports,
         start_func: module.start_func.filter(|&f| func_slot(module.num_imported_funcs, func_slots, f) == OwnerSlot::Main),
@@ -417,7 +422,7 @@ pub(super) fn build_chunk_plan(
     };
     let (module, imported) = (ctx.module, ctx.module.num_imported_funcs);
     let (mut main_funcs, mut shared_funcs) = (DenseBitSet::new(), DenseBitSet::new());
-    let (mut trampolines, mut needed_globals) = (BTreeSet::new(), DenseBitSet::new());
+    let (mut trampolines, mut needed_globals) = (DenseBitSet::new(), DenseBitSet::new());
     let mut needs_memory = owned_data
         .iter()
         .any(|&d| matches!(module.data_segments[d as usize].kind, ParsedDataKind::Active { .. }));
@@ -442,12 +447,8 @@ pub(super) fn build_chunk_plan(
                         s if s == owner_slot => {}
                         OwnerSlot::Main => { main_funcs.insert(callee); }
                         OwnerSlot::Shared => { shared_funcs.insert(callee); }
-                        _ => {
-                            if let Some(slot) = ctx.dispatch_slots.get(callee) {
-                                trampolines.insert((callee, slot));
-                                needs_table = true;
-                            }
-                        }
+                        _ if ctx.dispatch_slots.contains_key(callee) => { trampolines.insert(callee); needs_table = true; }
+                        _ => {}
                     }
                 }
             }
@@ -588,7 +589,7 @@ pub(super) fn build_chunk_plan(
         define_table: None,
         defined_globals: Vec::new(),
         defined_funcs: owned_funcs.to_vec(),
-        trampolines: trampolines.into_iter().collect(),
+        trampolines: trampolines.iter().filter_map(|c| ctx.dispatch_slots.get(c).map(|s| (c, s))).collect(),
         export_wrappers: Vec::new(),
         exports,
         start_func: None,
@@ -781,6 +782,16 @@ fn sorted_by_symbol(ids: &DenseBitSet, names: &DenseNames) -> Vec<u32> {
     out
 }
 
+fn unique_name(base: &str, used: &mut HashSet<String>) -> String {
+    if !used.contains(base) { used.insert(base.to_owned()); return base.to_owned(); }
+    for n in 1u32.. {
+        let candidate = format!("{base}_{n}");
+        if !used.contains(candidate.as_str()) { used.insert(candidate.clone()); return candidate; }
+    }
+    unreachable!()
+}
+
+#[cfg(test)]
 pub(crate) fn unique_export_name(base: &str, used: &mut BTreeSet<String>) -> String {
     if used.insert(base.to_string()) {
         return base.to_string();
