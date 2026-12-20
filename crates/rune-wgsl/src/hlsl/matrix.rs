@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use super::HlslWriter;
@@ -135,10 +135,13 @@ pub(super) fn emit_cbuffer_mat_cx2(
     writeln!(out, "#define {ident} {sty}{c}x2({})", cols.join(", ")).ok();
 }
 
-fn collect_raw_storage_mats(ty: &Type, module: &ValidatedModule, out: &mut BTreeSet<(u8, u8)>) {
+fn collect_raw_storage_mats(ty: &Type, module: &ValidatedModule, out: &mut u16) {
     match ty {
         Type::Mat(c, r, Scalar::F32) => {
-            out.insert((*c, *r));
+            debug_assert!((2..=4).contains(c) && (2..=4).contains(r));
+            if (2..=4).contains(c) && (2..=4).contains(r) {
+                *out |= 1u16 << ((*c - 2) * 3 + (*r - 2));
+            }
         }
         Type::Array { elem, .. } => collect_raw_storage_mats(elem, module, out),
         Type::Struct(name) => {
@@ -182,30 +185,36 @@ fn collect_const_refs<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
 }
 
 pub(super) fn topo_sorted_consts(consts: &[ConstDecl]) -> Vec<&ConstDecl> {
-    let by_name: HashMap<&str, &ConstDecl> = consts.iter().map(|c| (c.name.as_str(), c)).collect();
-    let mut visited: HashSet<&str> = HashSet::with_capacity(consts.len());
+    let by_name: HashMap<&str, usize> =
+        consts.iter().enumerate().map(|(i, c)| (c.name.as_str(), i)).collect();
+    let mut visited = vec![false; consts.len()];
     let mut order: Vec<&ConstDecl> = Vec::with_capacity(consts.len());
-    let mut stack: Vec<(&ConstDecl, bool)> = Vec::new();
+    let mut stack: Vec<(usize, bool)> = Vec::new();
     let mut refs: Vec<&str> = Vec::new();
-    for c in consts {
-        if visited.contains(c.name.as_str()) {
+    for (i, c) in consts.iter().enumerate() {
+        let start_slot = by_name[c.name.as_str()];
+        if visited[start_slot] {
             continue;
         }
-        stack.push((c, false));
+        // Canonical last-wins slot keeps duplicate-name visits identical to HashSet<&str>.
+        let mut root_slot = Some(start_slot);
+        stack.push((i, false));
         while let Some((cur, done)) = stack.pop() {
             if done {
-                order.push(cur);
+                order.push(&consts[cur]);
                 continue;
             }
-            if !visited.insert(cur.name.as_str()) {
+            let slot = root_slot.take().unwrap_or(cur);
+            if visited[slot] {
                 continue;
             }
+            visited[slot] = true;
             stack.push((cur, true));
             refs.clear();
-            collect_const_refs(&cur.init, &mut refs);
+            collect_const_refs(&consts[cur].init, &mut refs);
             for &name in refs.iter().rev() {
                 if let Some(&dep) = by_name.get(name)
-                    && !visited.contains(name)
+                    && !visited[dep]
                 {
                     stack.push((dep, false));
                 }
@@ -258,7 +267,7 @@ pub(super) fn emit_cbuffer_global(
     Ok(())
 }
 
-fn record_array_mat_cx2(ty: &Type, needed: &mut BTreeSet<(u8, bool)>) {
+fn record_array_mat_cx2(ty: &Type, needed: &mut u8) {
     let mut cur = ty;
     let mut in_array = false;
     while let Type::Array { elem, .. } = cur {
@@ -266,13 +275,16 @@ fn record_array_mat_cx2(ty: &Type, needed: &mut BTreeSet<(u8, bool)>) {
         cur = elem;
     }
     if in_array && let Type::Mat(c, 2, sc) = *cur {
-        needed.insert((c, sc == Scalar::F16));
+        debug_assert!((2..=4).contains(&c));
+        if (2..=4).contains(&c) {
+            *needed |= 1u8 << ((c - 2) * 2 + u8::from(sc == Scalar::F16));
+        }
     }
 }
 
 impl<'a> HlslWriter<'a> {
     pub(super) fn write_cbuffer_mat_elem_helpers(&mut self) {
-        let mut needed: BTreeSet<(u8, bool)> = BTreeSet::new();
+        let mut needed = 0u8;
         for sn in &self.buffer_structs {
             if let Some(sl) = self.module.struct_layout(sn) {
                 for fl in &sl.fields {
@@ -287,43 +299,53 @@ impl<'a> HlslWriter<'a> {
                 record_array_mat_cx2(&g.ty, &mut needed);
             }
         }
-        for (c, is_f16) in needed {
-            let sc = if is_f16 { Scalar::F16 } else { Scalar::F32 };
-            let sty = hlsl_scalar(sc);
-            let sname = mat_elem_struct_name(c, sc);
-            let fields: Vec<String> = (0..c).map(|i| format!("{sty}2 col{i};")).collect();
-            let cols: Vec<String> = (0..c).map(|i| format!("_e.col{i}")).collect();
-            writeln!(self.out, "struct {sname} {{ {} }};", fields.join(" ")).ok();
-            writeln!(
-                self.out,
-                "{sty}{c}x2 {sname}_load({sname} _e) {{ return {sty}{c}x2({}); }}\n",
-                cols.join(", ")
-            )
-            .ok();
+        for c in 2..=4u8 {
+            for is_f16 in [false, true] {
+                if needed & (1u8 << ((c - 2) * 2 + u8::from(is_f16))) == 0 {
+                    continue;
+                }
+                let sc = if is_f16 { Scalar::F16 } else { Scalar::F32 };
+                let sty = hlsl_scalar(sc);
+                let sname = mat_elem_struct_name(c, sc);
+                let fields: Vec<String> = (0..c).map(|i| format!("{sty}2 col{i};")).collect();
+                let cols: Vec<String> = (0..c).map(|i| format!("_e.col{i}")).collect();
+                writeln!(self.out, "struct {sname} {{ {} }};", fields.join(" ")).ok();
+                writeln!(
+                    self.out,
+                    "{sty}{c}x2 {sname}_load({sname} _e) {{ return {sty}{c}x2({}); }}\n",
+                    cols.join(", ")
+                )
+                .ok();
+            }
         }
     }
 
     pub(super) fn write_raw_storage_mat_helpers(&mut self) {
-        let mut mats = BTreeSet::new();
+        let mut mats = 0u16;
         for ty in self.raw_storage.values() {
             collect_raw_storage_mats(ty, self.module, &mut mats);
         }
-        for (c, r) in mats {
-            let stride = if r == 2 { 8u32 } else { 16u32 };
-            writeln!(
-                self.out,
-                "void _rune_store_mat{c}x{r}(RWByteAddressBuffer _b, uint _off, float{c}x{r} _v) {{"
-            )
-            .ok();
-            for i in 0..c {
+        for c in 2..=4u8 {
+            for r in 2..=4u8 {
+                if mats & (1u16 << ((c - 2) * 3 + (r - 2))) == 0 {
+                    continue;
+                }
+                let stride = if r == 2 { 8u32 } else { 16u32 };
                 writeln!(
                     self.out,
-                    "    _b.Store{r}(_off + {}u, asuint(_v[{i}]));",
-                    u32::from(i) * stride
+                    "void _rune_store_mat{c}x{r}(RWByteAddressBuffer _b, uint _off, float{c}x{r} _v) {{"
                 )
                 .ok();
+                for i in 0..c {
+                    writeln!(
+                        self.out,
+                        "    _b.Store{r}(_off + {}u, asuint(_v[{i}]));",
+                        u32::from(i) * stride
+                    )
+                    .ok();
+                }
+                self.out.push_str("}\n\n");
             }
-            self.out.push_str("}\n\n");
         }
     }
 
