@@ -142,28 +142,122 @@ fn decode_fade(clip: [f32; 4], fade: [u32; 4]) -> ([f32; 4], [f32; 4]) {
     (widths, origins)
 }
 
-/// Residual signed radius required at `corner` (`0..4` = TL, TR, BR, BL) of `next_clip` so no
-/// pixel accepted by `next_clip`'s corner leaks outside `src_clip`'s rounded corner `raw_r`.
-///
-/// For an inset `(dx, dy)` where `next_clip`'s corner lies outside `src_clip`'s corner curve of
-/// effective extent `ext` (`|r|` for circular, `|r| * CONTINUOUS_K` for negative continuous
-/// corners), `rem = ext - max(dx, dy)` defines a circle centered at `(dx + rem, dy + rem)` whose
-/// distance to `(ext, ext)` is `|dx - dy| <= max(dx, dy)`, so by the triangle inequality it stays
-/// strictly inside `src_clip`'s corner curve (and is concentric when `dx == dy`).
 #[inline]
-fn residual_corner_radius(
-    src_clip: [f32; 4],
-    next_clip: [f32; 4],
-    raw_r: f32,
-    corner: usize,
-) -> f32 {
-    if raw_r.is_nan() || raw_r == 0.0 {
+fn ceil_f32(v: f64) -> f32 {
+    let f = v as f32;
+    if f64::from(f) < v { f.next_up() } else { f }
+}
+
+#[inline]
+fn floor_f32(v: f64) -> f32 {
+    let f = v as f32;
+    if f64::from(f) > v { f.next_down() } else { f }
+}
+
+#[inline]
+fn corner_extent_f64(src_clip: [f32; 4], raw_r: f32) -> f64 {
+    if !raw_r.is_finite() || raw_r == 0.0 {
         return 0.0;
     }
-    let src_half = (src_clip[2] - src_clip[0])
+    let half = (f64::from(src_clip[2]) - f64::from(src_clip[0]))
         .max(0.0)
-        .min((src_clip[3] - src_clip[1]).max(0.0))
+        .min((f64::from(src_clip[3]) - f64::from(src_clip[1])).max(0.0))
         * 0.5;
+    let mag = f64::from(raw_r.abs()).min(half);
+    if raw_r < 0.0 { mag * f64::from(shader_consts::CONTINUOUS_K) } else { mag }
+}
+
+/// Tightens `next` against `clip`'s inscribed rounded-corner arcs (`[tl, tr, br, bl]`), returning
+/// `[0.0; 4]` whenever `next` falls entirely outside any corner arc.
+#[inline]
+fn trim_rect_against_rounded_clip(mut next: [f32; 4], clip: [f32; 4], radii: [f32; 4]) -> [f32; 4] {
+    if clip_is_empty(next) {
+        return [0.0; 4];
+    }
+    for c in 0..4 {
+        let ext = corner_extent_f64(clip, radii[c]);
+        if ext <= 0.0 {
+            continue;
+        }
+        let (is_r, is_b) = (c == 1 || c == 2, c == 2 || c == 3);
+        let cx = if is_r { f64::from(clip[2]) - ext } else { f64::from(clip[0]) + ext };
+        let cy = if is_b { f64::from(clip[3]) - ext } else { f64::from(clip[1]) + ext };
+        let e2 = ext * ext;
+        let far_x = f64::from(if is_r { next[0] } else { next[2] });
+        let far_y = f64::from(if is_b { next[1] } else { next[3] });
+        let in_x = if is_r { far_x > cx } else { far_x < cx };
+        let in_y = if is_b { far_y > cy } else { far_y < cy };
+        if in_x && in_y && (cx - far_x).powi(2) + (cy - far_y).powi(2) >= e2 {
+            return [0.0; 4];
+        }
+        if in_x {
+            let span = (e2 - (cx - far_x).powi(2)).max(0.0).sqrt();
+            if is_b { next[3] = next[3].min(floor_f32(cy + span)); } else { next[1] = next[1].max(ceil_f32(cy - span)); }
+        }
+        if in_y {
+            let span = (e2 - (cy - far_y).powi(2)).max(0.0).sqrt();
+            if is_r { next[2] = next[2].min(floor_f32(cx + span)); } else { next[0] = next[0].max(ceil_f32(cx - span)); }
+        }
+        if clip_is_empty(next) {
+            return [0.0; 4];
+        }
+    }
+    next
+}
+
+/// Nudges `next` inward when corner `c` requires a residual radius larger than `max_r` (half the
+/// shorter side of `next`), which `sd_rounded` would otherwise clamp and leak.
+#[inline]
+fn nudge_overflowing_corner(mut next: [f32; 4], src: [f32; 4], raw_r: f32, c: usize, max_r: f32) -> [f32; 4] {
+    let ext = corner_extent_f64(src, raw_r);
+    if ext <= 0.0 {
+        return next;
+    }
+    let (is_r, is_b) = (c == 1 || c == 2, c == 2 || c == 3);
+    let cx = if is_r { f64::from(src[2]) - ext } else { f64::from(src[0]) + ext };
+    let cy = if is_b { f64::from(src[3]) - ext } else { f64::from(src[1]) + ext };
+    let in_x = if is_r { f64::from(next[0]) > cx } else { f64::from(next[2]) < cx };
+    let in_y = if is_b { f64::from(next[1]) > cy } else { f64::from(next[3]) < cy };
+    if in_x && in_y {
+        let t = ext * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        if is_r { next[2] = next[2].min(floor_f32(f64::from(src[2]) - t)); } else { next[0] = next[0].max(ceil_f32(f64::from(src[0]) + t)); }
+        if is_b { next[3] = next[3].min(floor_f32(f64::from(src[3]) - t)); } else { next[1] = next[1].max(ceil_f32(f64::from(src[1]) + t)); }
+        return next;
+    }
+    let cap_ext = if raw_r < 0.0 { f64::from(max_r) * f64::from(shader_consts::CONTINUOUS_K) } else { f64::from(max_r) };
+    let target = (ext - cap_ext).max(0.0);
+    let prev = next;
+    let shrink_y = next[2] - next[0] <= next[3] - next[1];
+    let apply = |n: &mut [f32; 4], d: f64| {
+        if shrink_y {
+            if is_b { n[3] = n[3].min(floor_f32(f64::from(src[3]) - d)); } else { n[1] = n[1].max(ceil_f32(f64::from(src[1]) + d)); }
+        } else if is_r {
+            n[2] = n[2].min(floor_f32(f64::from(src[2]) - d));
+        } else {
+            n[0] = n[0].max(ceil_f32(f64::from(src[0]) + d));
+        }
+    };
+    apply(&mut next, target);
+    if next == prev {
+        apply(&mut next, ext);
+    }
+    next
+}
+
+/// Residual signed nominal radius at `corner` (`0..4` = TL, TR, BR, BL) of `next_clip` so no pixel
+/// accepted by `next_clip`'s corner leaks outside `src_clip`'s rounded corner `raw_r`.
+///
+/// For an inset `(dx, dy)` outside `src_clip`'s corner arc of effective extent `ext` (`|r|` for
+/// circular, `|r| * CONTINUOUS_K` for negative continuous corners), `rem = ext - max(dx, dy)` stays
+/// inside `src_clip`'s curve by the triangle inequality (concentric when `dx == dy`). Continuous
+/// corners divide `rem` back by `CONTINUOUS_K` so `clip.wgsl`'s `sd_continuous` does not multiply
+/// by `CONTINUOUS_K` a second time.
+#[inline]
+fn residual_corner_radius(src_clip: [f32; 4], next_clip: [f32; 4], raw_r: f32, corner: usize) -> f32 {
+    if !raw_r.is_finite() || raw_r == 0.0 {
+        return 0.0;
+    }
+    let src_half = (src_clip[2] - src_clip[0]).max(0.0).min((src_clip[3] - src_clip[1]).max(0.0)) * 0.5;
     let mag = raw_r.abs().min(src_half);
     if mag <= 0.0 {
         return 0.0;
@@ -174,104 +268,116 @@ fn residual_corner_radius(
         2 => ((src_clip[2] - next_clip[2]).max(0.0), (src_clip[3] - next_clip[3]).max(0.0)),
         _ => ((next_clip[0] - src_clip[0]).max(0.0), (src_clip[3] - next_clip[3]).max(0.0)),
     };
-    if dx == 0.0 && dy == 0.0 {
-        return if raw_r < 0.0 { -mag } else { mag };
-    }
     let continuous = raw_r < 0.0;
+    if dx == 0.0 && dy == 0.0 {
+        return if continuous { -mag } else { mag };
+    }
     let ext = if continuous { mag * shader_consts::CONTINUOUS_K } else { mag };
     if dx >= ext || dy >= ext {
         return 0.0;
     }
-    let (ef, dxf, dyf) = (f64::from(ext), f64::from(dx), f64::from(dy));
-    let (rx, ry) = (ef - dxf, ef - dyf);
+    let (ef, rx, ry) = (f64::from(ext), f64::from(ext) - f64::from(dx), f64::from(ext) - f64::from(dy));
     if rx * rx + ry * ry <= ef * ef {
         return 0.0;
     }
     let rem = (ext - dx.max(dy)).max(0.0);
-    if continuous { -rem } else { rem }
+    if continuous { -(rem / shader_consts::CONTINUOUS_K) } else { rem }
 }
 
-/// Composes `outer_word` and `inner_word` rounded-clip radii onto `next_clip` (their intersection).
-/// Mixed non-zero corners are rounded **up** to `pack_clip_radii`'s quantization step (`0.5` or
-/// `2.0` px) so rounding cannot re-expose clipped pixels outside the stricter source arc.
+/// Tightens `next_clip` against `outer_word` and `inner_word` rounded clips and packs their
+/// conservative residual radii into `fade[3]`. Small or corner-only intersections that cannot be
+/// bounded by `r <= 0.5 * min(w, h)` are trimmed inward (or collapsed to `[0.0; 4]`), and mixed
+/// non-zero corners round **up** to `pack_clip_radii`'s `0.5` / `2.0` px step to prevent leakage.
 #[inline]
 fn compose_clip_radii(
     outer_clip: [f32; 4],
     outer_word: u32,
     inner_clip: [f32; 4],
     inner_word: u32,
-    next_clip: [f32; 4],
-) -> u32 {
+    mut next_clip: [f32; 4],
+) -> ([f32; 4], u32) {
     if outer_word == 0 && inner_word == 0 {
-        return 0;
+        return (next_clip, 0);
     }
     if inner_word == 0 && next_clip == outer_clip {
-        return outer_word;
+        return (next_clip, outer_word);
     }
     if outer_word == 0 && next_clip == inner_clip {
-        return inner_word;
+        return (next_clip, inner_word);
     }
     let outer_r = unpack_clip_radii(outer_word);
     let inner_r = unpack_clip_radii(inner_word);
+    let trim_both = |mut n: [f32; 4]| {
+        if outer_word != 0 { n = trim_rect_against_rounded_clip(n, outer_clip, outer_r); }
+        if inner_word != 0 { n = trim_rect_against_rounded_clip(n, inner_clip, inner_r); }
+        n
+    };
+    next_clip = trim_both(next_clip);
+    let mut overflow = false;
+    for _ in 0..8 {
+        if clip_is_empty(next_clip) {
+            return ([0.0; 4], 0);
+        }
+        overflow = false;
+        for c in 0..4 {
+            let max_r = (next_clip[2] - next_clip[0]).min(next_clip[3] - next_clip[1]) * 0.5;
+            if outer_word != 0 && residual_corner_radius(outer_clip, next_clip, outer_r[c], c).abs() > max_r {
+                next_clip = nudge_overflowing_corner(next_clip, outer_clip, outer_r[c], c, max_r);
+                overflow = true;
+                if clip_is_empty(next_clip) { return ([0.0; 4], 0); }
+            }
+            let max_r = (next_clip[2] - next_clip[0]).min(next_clip[3] - next_clip[1]) * 0.5;
+            if inner_word != 0 && residual_corner_radius(inner_clip, next_clip, inner_r[c], c).abs() > max_r {
+                next_clip = nudge_overflowing_corner(next_clip, inner_clip, inner_r[c], c, max_r);
+                overflow = true;
+                if clip_is_empty(next_clip) { return ([0.0; 4], 0); }
+            }
+        }
+        if !overflow {
+            break;
+        }
+        next_clip = trim_both(next_clip);
+    }
+    if overflow || clip_is_empty(next_clip) {
+        return ([0.0; 4], 0);
+    }
     let mut out = [0.0f32; 4];
     for c in 0..4 {
-        let or = if outer_word != 0 {
-            residual_corner_radius(outer_clip, next_clip, outer_r[c], c)
-        } else {
-            0.0
-        };
-        let ir = if inner_word != 0 {
-            residual_corner_radius(inner_clip, next_clip, inner_r[c], c)
-        } else {
-            0.0
-        };
+        let or = if outer_word != 0 { residual_corner_radius(outer_clip, next_clip, outer_r[c], c) } else { 0.0 };
+        let ir = if inner_word != 0 { residual_corner_radius(inner_clip, next_clip, inner_r[c], c) } else { 0.0 };
         out[c] = match (or < 0.0, ir < 0.0) {
             (true, true) => -or.abs().max(ir.abs()),
             (false, false) => or.abs().max(ir.abs()),
-            // `pack_clip_radii` encodes a single curve sign per clip; a continuous corner hugs the
-            // diagonal ~0.4% closer than a circular arc of equal nominal radius, so keep continuous
-            // and nudge the circular side slightly upward (1.02x) to prevent diagonal leakage.
+            // `pack_clip_radii` encodes one curve sign per clip; a continuous corner hugs the
+            // diagonal ~0.4% closer than a circular arc of equal radius, so nudge circular 1.02x.
             (true, false) => -or.abs().max(ir * 1.02),
             (false, true) => -ir.abs().max(or * 1.02),
         };
     }
-    let next_half = (next_clip[2] - next_clip[0])
-        .max(0.0)
-        .min((next_clip[3] - next_clip[1]).max(0.0))
-        * 0.5;
+    let next_half = (next_clip[2] - next_clip[0]).max(0.0).min((next_clip[3] - next_clip[1]).max(0.0)) * 0.5;
     let clamped = out.map(|v| {
         let m = v.abs().min(next_half);
         if m == 0.0 { 0.0 } else if v < 0.0 { -m } else { m }
     });
     if clamped[0] == clamped[1] && clamped[1] == clamped[2] && clamped[2] == clamped[3] {
-        return pack_clip_radii(next_clip, clamped);
+        return (next_clip, pack_clip_radii(next_clip, clamped));
     }
     let any_neg = clamped.iter().any(|&v| v < 0.0);
     let unified = clamped.map(|v| {
-        if v == 0.0 {
-            0.0
-        } else if any_neg && v > 0.0 {
-            (v * 1.02).min(next_half)
-        } else {
-            v.abs()
-        }
+        if v == 0.0 { 0.0 } else if any_neg && v > 0.0 { (v * 1.02).min(next_half) } else { v.abs() }
     });
-    const FINE_MAX: f32 =
-        shader_consts::CLIP_RADII_LANE_MASK as f32 * shader_consts::CLIP_RADII_FINE_STEP;
-    let max_r = unified.iter().fold(0.0f32, |m, &r| m.max(r));
-    let step = if max_r > FINE_MAX {
+    const FINE_MAX: f32 = shader_consts::CLIP_RADII_LANE_MASK as f32 * shader_consts::CLIP_RADII_FINE_STEP;
+    let step = if unified.iter().fold(0.0f32, |m, &r| m.max(r)) > FINE_MAX {
         shader_consts::CLIP_RADII_COARSE_STEP
     } else {
         shader_consts::CLIP_RADII_FINE_STEP
     };
     let quantized = unified.map(|m| {
-        if m == 0.0 {
-            return 0.0;
-        }
+        if m == 0.0 { return 0.0; }
         let up = ((m / step).ceil() * step).min(next_half);
         if any_neg { -up } else { up }
     });
-    pack_clip_radii(next_clip, quantized)
+    (next_clip, pack_clip_radii(next_clip, quantized))
 }
 
 /// Converts stop-tagged (`FADE_STOPS_BIT`) edges on a `Kind::Layer` marker to linear ramps
@@ -332,6 +438,11 @@ fn compose_clip_fade(
     }
     if next_clip == inner_clip && outer_fade == [0; 4] {
         return (inner_clip, inner_fade);
+    }
+    let (next_clip, radii_word) =
+        compose_clip_radii(outer_clip, outer_fade[3], inner_clip, inner_fade[3], next_clip);
+    if clip_is_empty(next_clip) {
+        return ([0.0; 4], [0; 4]);
     }
 
     let (mut widths, mut origins) = decode_fade(outer_clip, outer_fade);
@@ -408,8 +519,7 @@ fn compose_clip_fade(
     } else {
         pack_fade(widths, origins, next_clip)
     };
-    out_fade[3] =
-        compose_clip_radii(outer_clip, outer_fade[3], inner_clip, inner_fade[3], next_clip);
+    out_fade[3] = radii_word;
     (next_clip, out_fade)
 }
 

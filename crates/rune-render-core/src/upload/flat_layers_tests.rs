@@ -337,17 +337,56 @@ fn compose_clip_radii_inscribed_corners_never_leak_and_round_up() {
     let coarse = flatten_rounded_child(big, 100.0, ClipCurve::Circular, [1.3, 0.0, 220.0, 220.0]);
     assert_eq!(unpack_clip_radii(coarse.fade[3]), [100.0, 0.0, 0.0, 0.0]);
 
-    // Continuous corners also remain negative and never leak on a 1 px inset.
+    // Continuous corners divide `rem` back by `CONTINUOUS_K` (no double scaling): `(8.5, 8.5)` is
+    // kept on a 1 px inset of `r = -20` while every kept point stays inside the outer curve.
     let cont_clip = [1.0, 1.0, 99.0, 99.0];
     let cont = flatten_rounded_child(outer, 20.0, ClipCurve::Continuous, cont_clip);
     let cont_r = unpack_clip_radii(cont.fade[3]);
-    assert!(cont_r.iter().all(|&r| r < 0.0), "expected negative continuous radii: {cont_r:?}");
+    let expected_cont = -((20.0 * shader_consts::CONTINUOUS_K - 1.0) / shader_consts::CONTINUOUS_K);
+    assert!(
+        cont_r.iter().all(|&r| (r - expected_cont).abs() < 1e-3),
+        "expected {expected_cont}, got {cont_r:?}",
+    );
+    assert!(
+        sd_rounded_corner([8.5, 8.5], cont.clip, cont_r) <= 0.0,
+        "continuous 1 px inset must not overclip (8.5, 8.5): radii={cont_r:?}",
+    );
     for yi in 0..=80 {
         for xi in 0..=80 {
-            let p = [cont_clip[0] + xi as f32 * 0.5, cont_clip[1] + yi as f32 * 0.5];
-            if sd_rounded_corner(p, cont_clip, cont_r) <= 0.0 {
+            let p = [cont.clip[0] + xi as f32 * 0.5, cont.clip[1] + yi as f32 * 0.5];
+            if sd_rounded_corner(p, cont.clip, cont_r) <= 0.0 {
                 let d_out = sd_rounded_corner(p, outer, [-20.0; 4]);
                 assert!(d_out <= 1e-4, "continuous leak at {p:?}: d_out={d_out}, radii={cont_r:?}");
+            }
+        }
+    }
+
+    // Tiny corner intersections strictly outside the outer arc collapse to an empty clip.
+    for empty_child in [[0.0, 0.0, 4.0, 4.0], [96.0, 96.0, 100.0, 100.0]] {
+        let collapsed = flatten_rounded_child(outer, 20.0, ClipCurve::Circular, empty_child);
+        assert_eq!(collapsed.clip, [0.0; 4], "expected empty clip for {empty_child:?}");
+        assert_eq!(collapsed.fade[3], 0);
+    }
+
+    // Partially overlapping tiny corner intersection tightens inward so zero pixels leak while
+    // keeping `(7.5, 7.5)` inside the arc.
+    let partial = flatten_rounded_child(outer, 20.0, ClipCurve::Circular, [0.0, 0.0, 8.0, 8.0]);
+    let pr = unpack_clip_radii(partial.fade[3]);
+    assert!(partial.clip[2] > partial.clip[0] && partial.clip[3] > partial.clip[1]);
+    assert!(
+        sd_rounded_corner([7.5, 7.5], partial.clip, pr) <= 0.0,
+        "expected (7.5, 7.5) kept in {:?} with {pr:?}",
+        partial.clip,
+    );
+    for yi in 0..=40 {
+        for xi in 0..=40 {
+            let p = [
+                partial.clip[0] + (partial.clip[2] - partial.clip[0]) * (xi as f32 / 40.0),
+                partial.clip[1] + (partial.clip[3] - partial.clip[1]) * (yi as f32 / 40.0),
+            ];
+            if sd_rounded_corner(p, partial.clip, pr) <= 0.0 {
+                let d_out = sd_rounded_corner(p, outer, [20.0; 4]);
+                assert!(d_out <= 1e-4, "partial corner leak at {p:?}: d_out={d_out}, clip={:?}, radii={pr:?}", partial.clip);
             }
         }
     }
@@ -621,11 +660,14 @@ mod gpu {
         (glyph_count, instances)
     }
 
-    /// Exercises flattening under `Uber::FlatCore` with the real `rect_fast.wgsl` and
-    /// `glyph_compact_unfaded.wgsl` pipelines. (`with_uber_shaders_refused` makes `try_new` return
-    /// `Err(ShaderErrorKind::Rejected)`, and `pipelines.rs` only boots `Uber::FlatCore` directly
-    /// under `not(any(feature = "uber-shaders", test))`, so this test switches `renderer.uber`,
-    /// `renderer.pipeline`, and `cg.pipeline` onto the real flat-core pipelines.)
+    /// Exercises the `Uber::FlatCore` flattening trigger and the real compiled `rect_fast.wgsl`
+    /// and `glyph_compact_unfaded.wgsl` shaders. (`with_uber_shaders_refused` makes `try_new`
+    /// return `Err(ShaderErrorKind::Rejected)`, and both `pipelines.rs`'s `Uber::FlatCore` boot
+    /// and `draw.rs`'s `flat_shadows::draw_wide_flat_run` branch are gated on
+    /// `not(any(feature = "uber-shaders", test))`, so `cfg(test)` excludes `draw_wide_flat_run` —
+    /// which only executes in a `--no-default-features` non-test build. Switching `renderer.uber`,
+    /// `renderer.pipeline`, and `cg.pipeline` exercises the compiled flat-core shaders while the
+    /// `cg.wide_skipped` and `renderer.kinds` assertions verify no glyphs remain on the wide path.)
     #[test]
     fn flat_core_scroll_fade_layer_renders_glyphs_clips_and_updates() {
         let Some((device, queue)) = test_gpu() else {
