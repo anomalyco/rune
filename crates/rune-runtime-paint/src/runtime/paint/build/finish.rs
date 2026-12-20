@@ -406,7 +406,11 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                 } else {
                     let mut nc = *pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
                     nc.snap_parent = None;
-                    let cleared_idx = self.paint.store_inh_cold(parent_cold, nc);
+                    let hint = match self.paint.cleared_snap_parent_cold {
+                        Some((_, prev_cleared)) if prev_cleared != 0 => prev_cleared,
+                        _ => parent_cold,
+                    };
+                    let cleared_idx = inh::store_inh_cold_in(&mut self.paint.inh_cold, hint, &nc, true);
                     self.paint.cleared_snap_parent_cold = Some((parent_cold, cleared_idx));
                     cleared_idx
                 };

@@ -861,19 +861,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
 #[cold]
 #[inline(never)]
 fn store_inh_cold_in(inh_cold: &mut Vec<InhCold>, parent_cold: u32, cold: InhCold) -> u32 {
-    if cold == InhCold::DEFAULT {
-        return 0;
-    }
-    if parent_cold != 0 && inh_cold.get(parent_cold as usize - 1) == Some(&cold) {
-        return parent_cold;
-    }
-    let start = inh_cold.len().saturating_sub(8);
-    if let Some(off) = inh_cold[start..].iter().rposition(|c| *c == cold) {
-        return (start + off) as u32 + 1;
-    }
-    let idx = inh_cold.len() as u32 + 1;
-    inh_cold.push(cold);
-    idx
+    inh::store_inh_cold_in(inh_cold, parent_cold, &cold, true)
 }
 
 #[inline(always)]

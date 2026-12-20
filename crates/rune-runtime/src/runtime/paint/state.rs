@@ -777,14 +777,6 @@ impl PaintState {
     /// `parent_cold` or a recent matching tail entry.
     #[inline]
     #[doc(hidden)] pub fn store_inh_cold(&mut self, parent_cold: u32, cold: InhCold) -> u32 {
-        if cold == InhCold::DEFAULT { return 0; }
-        if parent_cold != 0 && self.inh_cold.get(parent_cold as usize - 1) == Some(&cold) { return parent_cold; }
-        let start = self.inh_cold.len().saturating_sub(8);
-        if let Some(off) = self.inh_cold[start..].iter().rposition(|c| *c == cold) {
-            return (start + off) as u32 + 1;
-        }
-        let idx = self.inh_cold.len() as u32 + 1;
-        self.inh_cold.push(cold);
-        idx
+        inh::store_inh_cold_in(&mut self.inh_cold, parent_cold, &cold, true)
     }
 }

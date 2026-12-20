@@ -30,16 +30,11 @@ fn intern_inh_cold_with_parent(
     parent_idx: Option<usize>,
     inh_scratch: &[Inh],
     inh_cold: &mut Vec<InhCold>,
-    val: InhCold,
+    val: &InhCold,
+    check_default: bool,
 ) -> u32 {
-    if val == InhCold::DEFAULT { return 0; }
     let parent_cold = parent_idx.map_or(0, |p| inh_scratch[p].cold);
-    if parent_cold != 0 && inh_cold.get(parent_cold as usize - 1) == Some(&val) { return parent_cold; }
-    let start = inh_cold.len().saturating_sub(8);
-    if let Some(off) = inh_cold[start..].iter().rposition(|c| *c == val) { return (start + off) as u32 + 1; }
-    let next_idx = inh_cold.len() as u32 + 1;
-    inh_cold.push(val);
-    next_idx
+    inh::store_inh_cold_in(inh_cold, parent_cold, val, check_default)
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
@@ -59,7 +54,7 @@ fn remap_kept_inh_cold_with_parent(
     } else if let Some(p) = parent_idx && p >= i && k_inh[o + (p - i)].cold == old {
         inh_scratch[p].cold
     } else {
-        let mapped = intern_inh_cold_with_parent(parent_idx, inh_scratch, inh_cold, k_inh_cold[old as usize - 1]);
+        let mapped = intern_inh_cold_with_parent(parent_idx, inh_scratch, inh_cold, &k_inh_cold[old as usize - 1], false);
         *last = (old, mapped);
         mapped
     }
@@ -282,7 +277,7 @@ fn shifted_child_inh_keys(
                 let mut cold = k.inh_cold[old_cold as usize - 1];
                 shift_scroll_y(&mut h, &mut cold.scroll_dy_err, &mut cold.scroll_rigid_err, plan, s, pow2);
                 if plan.snap_shift_int_delta != 0 { cold.snap_shift_int = cold.snap_shift_int.saturating_sub(plan.snap_shift_int_delta); }
-                let mapped = if cold == InhCold::DEFAULT { 0 } else { intern_inh_cold_with_parent(parent_idx, &paint.inh_scratch, &mut paint.inh_cold, cold) };
+                let mapped = intern_inh_cold_with_parent(parent_idx, &paint.inh_scratch, &mut paint.inh_cold, &cold, true);
                 h.cold = mapped;
                 if f32_same(h.dy, plan.new_dy) && f32_same(h.rigid[1], plan.new_rigid_y)
                     && let Some(enc) = mapped.checked_add(1)
@@ -304,7 +299,59 @@ fn shifted_child_inh_keys(
             };
             let shift_contain_x = plan.ddx != 0.0 && (plan.contain_x_shifted || d < self_contain_end);
             let shift_node_round = shift_round && d < round_end;
-            if has_hover || shift_node_round || plan.group_rect_moved || plan.fade_origin_changed || plan.growth_bottom_changed || rigid_glide_changed || shift_contain_x || cold_opt.is_some() {
+            let hover_only = (has_hover || plan.group_rect_moved)
+                && !plan.has_scroll_err
+                && !shift_node_round
+                && !plan.fade_origin_changed
+                && !plan.growth_bottom_changed
+                && !rigid_glide_changed
+                && !shift_contain_x;
+            let mut remap_cold = false;
+            if hover_only {
+                let n = &nodes[idx];
+                let is_owner = n.vis.tracks_hover_paint() || n.vis_flags.hover_group();
+                if !is_owner
+                    && !is_sib_root
+                    && old_h.clip_id != inh::CLIP_OVERFLOW
+                    && let Some(pr) = parent_idx
+                    && k.inh[o + (pr - i)].cold == old_cold
+                    && k.inh[o + (pr - i)].clip_id != inh::CLIP_OVERFLOW
+                    && paint.inh_scratch[pr].clip_id != inh::CLIP_OVERFLOW
+                {
+                    h.cold = paint.inh_scratch[pr].cold;
+                } else {
+                    let old_gr = if old_cold == 0 {
+                        inh::DEFAULT_GROUP_RECT
+                    } else {
+                        k.inh_cold[old_cold as usize - 1].group_rect
+                    };
+                    let new_gr = if is_owner {
+                        shift_hit(old_gr, plan)
+                    } else if is_sib_root {
+                        plan.outer_group_rect
+                    } else {
+                        let pc = paint.inh_scratch[parent_idx.unwrap()].cold;
+                        if pc == 0 { inh::DEFAULT_GROUP_RECT } else { paint.inh_cold[pc as usize - 1].group_rect }
+                    };
+                    if new_gr.map(f32::to_bits) == old_gr.map(f32::to_bits) {
+                        remap_cold = old_cold != 0;
+                    } else {
+                        let mut cold = if old_cold == 0 {
+                            InhCold::DEFAULT
+                        } else {
+                            k.inh_cold[old_cold as usize - 1]
+                        };
+                        cold.group_rect = new_gr;
+                        h.cold = intern_inh_cold_with_parent(
+                            parent_idx,
+                            &paint.inh_scratch,
+                            &mut paint.inh_cold,
+                            &cold,
+                            true,
+                        );
+                    }
+                }
+            } else if shift_node_round || plan.fade_origin_changed || plan.growth_bottom_changed || rigid_glide_changed || shift_contain_x || cold_opt.is_some() {
                 let mut cold = cold_opt.unwrap_or_else(|| if old_cold == 0 { InhCold::DEFAULT } else { k.inh_cold[old_cold as usize - 1] });
                 if has_hover || plan.group_rect_moved {
                     let n = &nodes[idx];
@@ -333,8 +380,11 @@ fn shifted_child_inh_keys(
                     cold.snap_contain[0] = shift_offset(cold.snap_contain[0], plan.ddx, s, pow2);
                 }
                 if shift_node_round { layers::shift_rounded_mask(&mut cold.rounded, plan.shift_x, plan.shift_y); }
-                h.cold = if cold == InhCold::DEFAULT { 0 } else { intern_inh_cold_with_parent(parent_idx, &paint.inh_scratch, &mut paint.inh_cold, cold) };
-            } else if old_cold != 0 {
+                h.cold = intern_inh_cold_with_parent(parent_idx, &paint.inh_scratch, &mut paint.inh_cold, &cold, true);
+            } else {
+                remap_cold = old_cold != 0;
+            }
+            if remap_cold {
                 h.cold = if old_cold == last_cold.0 {
                     last_cold.1
                 } else if let Some(&cached) = k.cold_remap.get(old_cold as usize - 1) && cached != 0 {
@@ -342,7 +392,13 @@ fn shifted_child_inh_keys(
                     last_cold = (old_cold, m);
                     m
                 } else {
-                    let m = remap_kept_inh_cold_with_parent(parent_idx, &paint.inh_scratch, &mut paint.inh_cold, &k.inh, &k.inh_cold, (i, o), old_cold, &mut last_cold);
+                    let m = if hover_only {
+                        let mapped = intern_inh_cold_with_parent(parent_idx, &paint.inh_scratch, &mut paint.inh_cold, &k.inh_cold[old_cold as usize - 1], false);
+                        last_cold = (old_cold, mapped);
+                        mapped
+                    } else {
+                        remap_kept_inh_cold_with_parent(parent_idx, &paint.inh_scratch, &mut paint.inh_cold, &k.inh, &k.inh_cold, (i, o), old_cold, &mut last_cold)
+                    };
                     if let Some(enc) = m.checked_add(1) && let Some(slot) = k.cold_remap.get_mut(old_cold as usize - 1) { *slot = enc; }
                     m
                 };
@@ -386,7 +442,7 @@ fn shifted_child_inh_keys(
                 let mut cur_cold = if h.cold == 0 { InhCold::DEFAULT } else { paint.inh_cold[h.cold as usize - 1] };
                 h.clip_id = inh::store_inh_clips_into(&mut paint.inh_clips, parent_cid, cur_c, cur_pc, &mut cur_cold);
                 if has_spill || h.clip_id == inh::CLIP_OVERFLOW {
-                    h.cold = intern_inh_cold_with_parent(parent_idx, &paint.inh_scratch, &mut paint.inh_cold, cur_cold);
+                    h.cold = intern_inh_cold_with_parent(parent_idx, &paint.inh_scratch, &mut paint.inh_cold, &cur_cold, true);
                 }
             }
         } else if old_h.clip_id != inh::CLIP_DEFAULT && old_h.clip_id != inh::CLIP_OVERFLOW {
@@ -404,7 +460,7 @@ fn shifted_child_inh_keys(
                 } else {
                     let mut cur_cold = if h.cold == 0 { InhCold::DEFAULT } else { paint.inh_cold[h.cold as usize - 1] };
                     h.clip_id = inh::store_inh_clips_into(&mut paint.inh_clips, parent_cid, c, pc, &mut cur_cold);
-                    h.cold = intern_inh_cold_with_parent(parent_idx, &paint.inh_scratch, &mut paint.inh_cold, cur_cold);
+                    h.cold = intern_inh_cold_with_parent(parent_idx, &paint.inh_scratch, &mut paint.inh_cold, &cur_cold, true);
                 }
             }
         }
