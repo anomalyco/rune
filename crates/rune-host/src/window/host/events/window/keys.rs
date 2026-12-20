@@ -210,6 +210,8 @@ impl Host {
             && let Some(dark) = crate::platform::preferences::reread_dark()
         {
             rt.set_system_dark(dark);
+            #[cfg(target_os = "macos")]
+            rt.set_system_accent(crate::platform::accent::current_for(dark));
         }
         self.secure_input.set(focused && self.life.uncovered() && rt.has_secure_focus());
         sync_chrome_core(rt, l, chrome, titlebar);

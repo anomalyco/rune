@@ -98,7 +98,11 @@ impl Host {
         let windows_tablet_changed;
         {
             let rt = self.app.rt_mut();
-            rt.set_system_accent(crate::system_accent());
+            if self.args.theme.is_none() && let Some(dark) = self.win.as_ref().and_then(|l| crate::platform::preferences::desktop_dark(&l.window)) {
+                rt.set_system_dark(dark);
+            }
+            let dark = rt.env.system_dark;
+            rt.set_system_accent(crate::platform::accent::current_for(dark));
             sync_scroll_bars_if_changed(rt, self.args.scroll_bars);
             rt.set_system_text_scale(crate::platform::text_scale::cached());
             #[cfg(target_os = "macos")]
@@ -118,9 +122,6 @@ impl Host {
                 rt.set_system_double_click_interval(crate::platform::preferences::double_click_interval());
                 rt.set_system_caret_blink(crate::platform::caret_blink::current());
                 rt.sync_os_hour_cycle(crate::platform::hour_cycle::cached());
-            }
-            if self.args.theme.is_none() && let Some(dark) = self.win.as_ref().and_then(|l| crate::platform::preferences::desktop_dark(&l.window)) {
-                rt.set_system_dark(dark);
             }
         }
         #[cfg(target_os = "windows")]

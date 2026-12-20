@@ -14,9 +14,30 @@ impl Host {
         let rt = self.app.rt_mut();
         let changed = rt.env.system_dark != dark;
         rt.set_system_dark(dark);
-        if changed && let Some(w) = &self.win {
+        #[cfg(target_os = "macos")]
+        let accent_changed = {
+            let accent = crate::platform::accent::current_for(dark);
+            let prev = rt.system_accent();
+            rt.set_system_accent(accent);
+            accent != prev
+        };
+        #[cfg(not(target_os = "macos"))]
+        let accent_changed = false;
+        if (changed || accent_changed) && let Some(w) = &self.win {
             w.request_redraw();
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ensure_macos_scheme_accent(&mut self) -> bool {
+        let scheme_dark = self.effective_menu_scheme().is_dark(self.app.rt().env.system_dark);
+        crate::platform::accent::ensure_polarity(scheme_dark);
+        let rt = self.app.rt_mut();
+        let dark = rt.env.system_dark;
+        let accent = crate::platform::accent::current_for(dark);
+        let prev = rt.system_accent();
+        rt.set_system_accent(accent);
+        accent != prev
     }
 
     #[doc(hidden)] pub fn set_color_scheme(&mut self, scheme: crate::ColorScheme) {
@@ -25,7 +46,11 @@ impl Host {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.sync_os_system_dark();
         self.apply_window_color_scheme();
-        if caption_dirty && !self.gpu_loss_failed() && let Some(w) = &self.win {
+        #[cfg(target_os = "macos")]
+        let accent_dirty = self.ensure_macos_scheme_accent();
+        #[cfg(not(target_os = "macos"))]
+        let accent_dirty = false;
+        if (caption_dirty || accent_dirty) && !self.gpu_loss_failed() && let Some(w) = &self.win {
             w.request_redraw();
         }
     }
@@ -406,6 +431,9 @@ impl Host {
         {
             crate::platform::macos::appearance::set_app_appearance(scheme);
             self.sync_os_system_dark();
+            if self.ensure_macos_scheme_accent() && !self.gpu_loss_failed() && let Some(w) = &self.win {
+                w.request_redraw();
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {

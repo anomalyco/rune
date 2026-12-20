@@ -59,6 +59,11 @@ impl OverlayCore {
         crate::overlay::runtime_hooks::shell_presenters::native_menu_adopt_standard_view();
         self.dark = crate::platform::preferences::window_dark(&window, None);
         app.rt_mut().set_system_dark(self.dark);
+        #[cfg(target_os = "macos")]
+        {
+            let dark = self.dark;
+            self.accent_changed(app.rt_mut(), crate::platform::accent::current_for(dark));
+        }
         if self.cursor.is_none() { self.cursor = Some(crate::cursor::os::OsCursor::new()); }
         // The surface first: on macOS it binds winit's view and its layer, which then move
         // into the panel.

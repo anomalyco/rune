@@ -453,6 +453,8 @@ impl AnyHost for OverlayHost {
                 return;
             }
             core.release_frame_hold();
+            #[cfg(target_os = "macos")]
+            core.accent_changed(app.rt_mut(), crate::platform::accent::current_for(dark));
             return core.theme_changed(app.rt_mut(), dark);
         }
         // Hidden too: the queued rects are delivered with the next shown frame.
