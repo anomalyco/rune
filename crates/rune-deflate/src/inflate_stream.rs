@@ -607,7 +607,8 @@ fn copy_match_within(out: &mut [u8], out_pos: usize, dist: usize, len: usize) {
     if dist >= len {
         out.copy_within(start..start + len, out_pos);
     } else if dist == 1 {
-        out[out_pos..out_pos + len].fill(out[start]);
+        let byte = out[start];
+        out[out_pos..out_pos + len].fill(byte);
     } else {
         // Overlapping match (`1 < dist < len`): exponential doubling uses `O(log len)` copies.
         let (mut avail, mut dst, mut rem) = (dist, out_pos, len);
