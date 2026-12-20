@@ -280,35 +280,30 @@ fn stationary_clipped_ancestors(rt: &RuntimeCore, parent: usize) -> bool {
     saw_clip
 }
 
+/// Whether `s` (ascending by `key`; duplicates permitted) contains a key in `[lo, hi)`.
+#[inline] fn sorted_key_in_range<T>(s: &[T], lo: u32, hi: u32, key: impl Fn(&T) -> u32) -> bool {
+    s.get(s.partition_point(|d| key(d) < lo)).is_some_and(|d| key(d) < hi)
+}
+
 fn range_conflicts(
     rt: &RuntimeCore, v: usize, end: usize, inst: &Range<usize>,
     recorded: &[OffsetTrackSlot], lists: &NodeLists, above_deps: &mut Option<Vec<usize>>,
 ) -> bool {
-    if rt.tree.has_above && above_deps.get_or_insert_with(|| rt.collect_above_dep_targets()).iter().any(|&d| d >= v && d < end) { return true; }
-    let hit = |s: &[usize]| s.iter().any(|&i| i >= v && i < end);
+    let hit = |s: &[usize]| sorted_has_in_range(s, v, end);
+    if rt.tree.has_above && hit(above_deps.get_or_insert_with(|| { let mut d = rt.collect_above_dep_targets(); rune_core::sort::sort_usize(&mut d); d.dedup(); d })) { return true; }
     if hit(&lists.on_visible) || hit(&lists.on_drawn_layout) || hit(&lists.on_screen_layout)
         || hit(&lists.on_layout) || hit(&lists.on_visible_rows) || hit(&lists.drawn_rect) || hit(&lists.reveal_caret) { return true; }
     let (c, p, is, ie) = (&rt.paint.keep.or_init().cycles, &rt.paint, inst.start as u32, inst.end as u32);
-    let in_r = |at: u32| at >= is && at < ie;
-    recorded.iter().any(|sl| sl.node < end && v < sl.end)
-        || c.scrolls.iter().any(|sl| sl.inst.start < inst.end && inst.start < sl.inst.end)
-        || c.track_slots.iter().any(|ts| ts.node < end && v < ts.end)
-        || c.fill_slots.iter().any(|fs| fs.node >= v && fs.node < end)
-        || c.slides.iter().any(|sl| sl.window < end && v < sl.end)
-        || c.slots.iter().any(|s| s.node >= v && s.node < end)
-        || c.sequences.iter().any(|s| s.node < end && v < s.end)
-        || c.dot_cycles.iter().any(|s| s.node >= v && s.node < end)
-        || c.rotations.iter().any(|r| r.node >= v && r.node < end)
-        || c.icons.iter().any(|ic| ic.at >= inst.start && ic.at < inst.end)
-        || c.caret_pulse.as_ref().is_some_and(|cp| cp.node >= v && cp.node < end)
-        || p.element_shaders.iter().any(|d| in_r(d.layer_instance))
-        || p.layer_masks.iter().any(|d| in_r(d.layer_instance))
-        || p.layer_motion_blurs.iter().any(|d| in_r(d.layer_instance))
-        || p.layer_scroll_fade_blurs.iter().any(|d| in_r(d.layer_instance))
-        || p.layer_drop_shadows.iter().any(|d| in_r(d.layer_instance))
-        || p.backdrop_filters.iter().any(|d| in_r(d.instance))
-        || p.effect_backdrops.iter().any(|d| in_r(d.at))
-        || p.selection_rect_indices.iter().any(|&i| i >= inst.start && i < inst.end)
+    let (ov, pt) = (|a: usize, b: usize| a < end && v < b, |i: usize| i >= v && i < end);
+    recorded.iter().any(|s| ov(s.node, s.end)) || c.scrolls.iter().any(|s| s.inst.start < inst.end && inst.start < s.inst.end)
+        || c.track_slots.iter().any(|s| ov(s.node, s.end)) || c.fill_slots.iter().any(|s| pt(s.node))
+        || c.slides.iter().any(|s| ov(s.window, s.end)) || c.slots.iter().any(|s| pt(s.node))
+        || c.sequences.iter().any(|s| ov(s.node, s.end)) || c.dot_cycles.iter().any(|s| ov(s.node, s.end))
+        || c.rotations.iter().any(|r| pt(r.node)) || c.icons.iter().any(|ic| ic.at >= inst.start && ic.at < inst.end) || c.caret_pulse.as_ref().is_some_and(|cp| pt(cp.node))
+        || sorted_key_in_range(&p.element_shaders, is, ie, |d| d.layer_instance) || sorted_key_in_range(&p.layer_masks, is, ie, |d| d.layer_instance)
+        || sorted_key_in_range(&p.layer_motion_blurs, is, ie, |d| d.layer_instance) || sorted_key_in_range(&p.layer_scroll_fade_blurs, is, ie, |d| d.layer_instance)
+        || sorted_key_in_range(&p.layer_drop_shadows, is, ie, |d| d.layer_instance) || sorted_key_in_range(&p.backdrop_filters, is, ie, |d| d.instance)
+        || sorted_key_in_range(&p.effect_backdrops, is, ie, |d| d.at) || sorted_has_in_range(&p.selection_rect_indices, inst.start, inst.end)
 }
 
 fn check_node_pose(rt: &RuntimeCore, ctx: &RecordCtx, j: usize, snap_boxes: &mut Vec<[f32; 4]>) -> Option<()> {
@@ -542,16 +537,16 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
         if has_active_tracks { super::fill::record_slots(self); }
         let lists = self.node_lists();
         if lists.live.is_empty() && !has_active_tracks { return; }
-        let mut candidates: Vec<usize> = Vec::new();
+        let mut candidates = Vec::new();
         for &i in &lists.live {
-            if self.tree.get_node(i).is_some_and(|n| n.live.iter().any(|b| b.property == Property::Offset && b.is_tween() && b.enter.is_none() && b.leave.is_none())) {
-                candidates.push(i);
-            }
+            if self.tree.get_node(i).is_some_and(|n| n.live.iter().any(|b| b.property == Property::Offset && b.is_tween() && b.enter.is_none() && b.leave.is_none())) { candidates.push(i); }
         }
         if has_active_tracks {
+            let live_len = candidates.len();
             for (nid, pid) in self.scene.store().active() {
-                if pid == rune_motion::prop::OFFSET.id && let Some(&i) = self.tree.node_index.get(&nid) && !candidates.contains(&i) { candidates.push(i); }
+                if pid == rune_motion::prop::OFFSET.id && let Some(&i) = self.tree.node_index.get(&nid) { candidates.push(i); }
             }
+            if candidates.len() > live_len && candidates.len() > 1 { rune_core::sort::sort_usize(&mut candidates); candidates.dedup(); }
         }
         if candidates.is_empty() { return; }
         let mut recorded = std::mem::take(&mut self.paint.keep.or_insert().cycles.offsets);
@@ -796,4 +791,39 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
     fn plan_offset_step(&self, idx: usize, next_off: [f32; 2]) -> Option<OffsetStep>;
     fn predict_offset_steps(&self, plan: &OffsetPlan, predicted: &mut [Instance]);
     fn apply_single_offset_slot(&mut self, step: OffsetStep, patched: &mut Vec<u32>);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sorted_key_in_range;
+    use super::super::sorted_has_in_range;
+
+    #[test]
+    fn sorted_range_helpers_match_linear_scan() {
+        let empty: &[(u32, u8)] = &[];
+        assert!(!sorted_key_in_range(empty, 0, 10, |d| d.0));
+        assert!(!sorted_key_in_range(empty, 0, 0, |d| d.0));
+        let samples: &[&[(u32, u8)]] = &[
+            &[(5, 0)],
+            &[(2, 0), (2, 1), (4, 2), (7, 3), (7, 4), (7, 5), (12, 6)],
+            &[(0, 0), (1, 1), (u32::MAX - 1, 2), (u32::MAX, 3)],
+        ];
+        let probes = [0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, u32::MAX - 1, u32::MAX];
+        for &s in samples {
+            for &lo in &probes {
+                for &hi in &probes {
+                    let want = s.iter().any(|d| d.0 >= lo && d.0 < hi);
+                    assert_eq!(sorted_key_in_range(s, lo, hi, |d| d.0), want, "lo={lo} hi={hi}");
+                }
+            }
+        }
+        let usize_s = [0usize, 3, 3, 9, usize::MAX];
+        for &(lo, hi, want) in &[
+            (0, 0, false), (4, 4, false), (9, 3, false), (0, 1, true), (1, 3, false),
+            (1, 4, true), (3, 4, true), (4, 9, false), (9, 10, true),
+            (10, usize::MAX, false), (usize::MAX, usize::MAX, false),
+        ] {
+            assert_eq!(sorted_has_in_range(&usize_s, lo, hi), want, "lo={lo} hi={hi}");
+        }
+    }
 }
