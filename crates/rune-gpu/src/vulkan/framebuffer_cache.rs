@@ -355,8 +355,9 @@ impl FramebufferCache {
 
 #[cfg(test)]
 mod tests {
-    use core::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Barrier, Mutex};
+    use core::time::Duration;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::thread;
 
     use rune_alloc::SmallVec;
@@ -646,16 +647,22 @@ mod tests {
 
     #[test]
     fn concurrent_view_retire_waits_for_mid_flight_fb_destroy() {
+        struct ReleaseOnDrop<'a>(&'a (Mutex<bool>, Condvar));
+        impl Drop for ReleaseOnDrop<'_> {
+            fn drop(&mut self) {
+                let (lock, cv) = self.0;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cv.notify_all();
+            }
+        }
+
         let cache = FramebufferCache::new();
         let sync = VulkanSync::new_fence_ring();
         let fb_a = vk::Framebuffer::from_raw(901);
         let fb_b = vk::Framebuffer::from_raw(902);
         let iv1 = vk::ImageView::from_raw(903);
         let log = Mutex::new(Vec::new());
-        let entered_fb = Barrier::new(2);
-        let b_started = Barrier::new(2);
-        let release_fb = Barrier::new(2);
-        let b_done = AtomicBool::new(false);
+        let release_fb = (Mutex::new(false), Condvar::new());
 
         assert!(matches!(
             cache.insert_and_enqueue(&sync, make_key(1, 32, 32, 1, &[1]), fb_a, 1, || false),
@@ -666,36 +673,52 @@ mod tests {
             InsertResult::Inserted { flush_serial: Some(0), .. }
         ));
 
-        thread::scope(|s| {
-            s.spawn(|| {
-                sync.flush_framebuffers_with(Some(0), || false, |fb| {
-                    entered_fb.wait();
-                    release_fb.wait();
-                    log.lock().unwrap().push(DestroyEvent::Fb(fb));
+        let (entered_fb_tx, entered_fb_rx) = mpsc::channel();
+        let (entered_b_tx, entered_b_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let (sync_ref, cache_ref, log_ref, release_ref) = (&sync, &cache, &log, &release_fb);
+
+        let (fb_entered, removed_by_b, b_wait_res) = thread::scope(|s| {
+            // Unconditionally wakes thread A even if an unwind occurs before the explicit drop.
+            let release_guard = ReleaseOnDrop(release_ref);
+            s.spawn(move || {
+                sync_ref.flush_framebuffers_with(Some(0), || false, |fb| {
+                    entered_fb_tx.send(()).ok();
+                    let (lock, cv) = release_ref;
+                    let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*released {
+                        released = cv.wait(released).unwrap_or_else(|e| e.into_inner());
+                    }
+                    log_ref.lock().unwrap_or_else(|e| e.into_inner()).push(DestroyEvent::Fb(fb));
                 });
             });
-            entered_fb.wait();
+            let fb_entered = entered_fb_rx.recv().is_ok();
 
-            s.spawn(|| {
-                b_started.wait();
-                assert_eq!(cache.remove_view_and_enqueue(&sync, 1, || false), None);
-                sync.retire_image_view_at_with(
+            s.spawn(move || {
+                let removed = cache_ref.remove_view_and_enqueue(sync_ref, 1, || false);
+                entered_b_tx.send(removed).ok();
+                sync_ref.retire_image_view_at_with(
                     0,
                     iv1,
                     || false,
-                    |fb| log.lock().unwrap().push(DestroyEvent::Fb(fb)),
-                    |iv| log.lock().unwrap().push(DestroyEvent::View(iv)),
+                    |fb| log_ref.lock().unwrap_or_else(|e| e.into_inner()).push(DestroyEvent::Fb(fb)),
+                    |iv| log_ref.lock().unwrap_or_else(|e| e.into_inner()).push(DestroyEvent::View(iv)),
                 );
-                b_done.store(true, Ordering::Release);
+                done_tx.send(()).ok();
             });
-            b_started.wait();
-            for _ in 0..8 {
-                thread::yield_now();
-            }
-            assert!(!b_done.load(Ordering::Acquire), "view destroy must wait for mid-flight fb destroy");
-            release_fb.wait();
+            let removed_by_b = entered_b_rx.recv().ok();
+            let b_wait_res = done_rx.recv_timeout(Duration::from_millis(50));
+            drop(release_guard);
+            (fb_entered, removed_by_b, b_wait_res)
         });
 
+        assert!(fb_entered, "thread A must enter destroy_framebuffer");
+        assert_eq!(removed_by_b, Some(None), "thread B must see v1 already removed by eviction");
+        assert!(
+            matches!(b_wait_res, Err(RecvTimeoutError::Timeout)),
+            "view destroy must wait for mid-flight fb destroy, got {b_wait_res:?}"
+        );
+        assert!(done_rx.try_recv().is_ok(), "thread B must finish once thread A completes");
         assert_eq!(*log.lock().unwrap(), vec![DestroyEvent::Fb(fb_a), DestroyEvent::View(iv1)]);
     }
 }
