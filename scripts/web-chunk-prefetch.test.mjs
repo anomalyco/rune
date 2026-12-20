@@ -9,6 +9,7 @@ import {
     SPLIT_PREFETCH_GLOBAL,
     SplitLoadError,
     createSplitLoader,
+    installSplitLoader,
 } from './web-chunk-loader.mjs';
 
 const encodeU32 = (n) => {
@@ -1045,4 +1046,145 @@ test('destroy() aborts in-flight fetches and rejects stalled header/body loads p
         () => bodyPromise,
         (err) => err instanceof SplitLoadError && err.code === 'FETCH',
     );
+});
+
+test('destroying a superseded loader with the same build ID preserves active loader globals and build ID (#10393)', () => {
+    const target = {};
+    const id = '0123456789abcdef';
+    const opts = {
+        global: target,
+        manifest: { build_id: id },
+        mainBuildId: id,
+    };
+
+    const first = installSplitLoader({}, opts);
+    const second = installSplitLoader({}, opts);
+    const activeLoad = target[SPLIT_LOAD_GLOBAL];
+    const activePrefetch = target[SPLIT_PREFETCH_GLOBAL];
+    const activeChunks = target[SPLIT_CHUNKS_GLOBAL];
+
+    first.destroy();
+
+    assert.equal(target[SPLIT_LOAD_GLOBAL], activeLoad);
+    assert.equal(target[SPLIT_PREFETCH_GLOBAL], activePrefetch);
+    assert.equal(target[SPLIT_CHUNKS_GLOBAL], activeChunks);
+    assert.equal(target[BUILD_ID_GLOBAL], id);
+
+    second.destroy();
+
+    assert.equal(SPLIT_LOAD_GLOBAL in target, false);
+    assert.equal(SPLIT_PREFETCH_GLOBAL in target, false);
+    assert.equal(SPLIT_CHUNKS_GLOBAL in target, false);
+    assert.equal(BUILD_ID_GLOBAL in target, false);
+});
+
+test('late bindMain() and getManifest() on a superseded loader do not overwrite the active loader build ID (#10393)', async () => {
+    const idA = 'aaaaaaaaaaaaaaaa';
+    const idB = 'bbbbbbbbbbbbbbbb';
+
+    // 1. Active loader already published idB; superseded loader binds late with idA.
+    const target = {};
+    const older = createSplitLoader({
+        global: target,
+        manifest: { build_id: idA },
+    });
+    const active = installSplitLoader({}, {
+        global: target,
+        manifest: { build_id: idB },
+        mainBuildId: idB,
+    });
+    try {
+        assert.equal(target[BUILD_ID_GLOBAL], idB);
+        older.bindMain({}, { mainBuildId: idA });
+        assert.equal(target[BUILD_ID_GLOBAL], idB);
+    } finally {
+        older.destroy();
+        active.destroy();
+    }
+
+    // 2. Active loader has not bound yet; superseded loader resolves manifest late with idA.
+    const target2 = {};
+    let resolveManifestStarted;
+    const manifestStarted = new Promise((resolve) => {
+        resolveManifestStarted = resolve;
+    });
+    let releaseManifest;
+    const manifestGate = new Promise((resolve) => {
+        releaseManifest = resolve;
+    });
+    const older2 = createSplitLoader({
+        global: target2,
+        manifestUrl: 'https://example.test/app/split-manifest.json',
+        mainBuildId: idA,
+        fetch: () => {
+            resolveManifestStarted();
+            return manifestGate;
+        },
+    });
+    const manifestPromise = older2.getManifest();
+    await manifestStarted;
+    const active2 = createSplitLoader({
+        global: target2,
+        manifest: { build_id: idB },
+    });
+    try {
+        releaseManifest({
+            ok: true,
+            status: 200,
+            json: async () => ({ build_id: idA, chunks: [] }),
+        });
+        await manifestPromise;
+        assert.equal(BUILD_ID_GLOBAL in target2, false);
+    } finally {
+        older2.destroy();
+        active2.destroy();
+    }
+});
+
+test('replacing an active loader clears its previously published build ID before the replacement binds (#10393)', () => {
+    const idA = '1111111111111111';
+    const idB = '2222222222222222';
+    const externalId = 'eeeeeeeeeeeeeeee';
+
+    // 1. Replacement before bind clears superseded loader's published build ID.
+    const target = {};
+    const first = installSplitLoader({}, {
+        global: target,
+        manifest: { build_id: idA },
+        mainBuildId: idA,
+    });
+    assert.equal(target[BUILD_ID_GLOBAL], idA);
+
+    const second = createSplitLoader({
+        global: target,
+        manifest: { build_id: idB },
+    });
+    try {
+        assert.equal(BUILD_ID_GLOBAL in target, false);
+        second.bindMain({}, { mainBuildId: idB });
+        assert.equal(target[BUILD_ID_GLOBAL], idB);
+    } finally {
+        first.destroy();
+        second.destroy();
+    }
+
+    // 2. Replacement preserves an externally written __runeBuildId that does not match the superseded loader's published ID.
+    const target2 = {};
+    const third = installSplitLoader({}, {
+        global: target2,
+        manifest: { build_id: idA },
+        mainBuildId: idA,
+    });
+    target2[BUILD_ID_GLOBAL] = externalId;
+    const fourth = createSplitLoader({
+        global: target2,
+        manifest: { build_id: idB },
+    });
+    try {
+        assert.equal(target2[BUILD_ID_GLOBAL], externalId);
+    } finally {
+        third.destroy();
+        fourth.destroy();
+    }
+    assert.equal(target2[BUILD_ID_GLOBAL], externalId);
 });

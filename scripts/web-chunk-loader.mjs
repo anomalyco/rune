@@ -13,6 +13,7 @@ export const BUILD_ID_SECTION = 'rune_build_id';
 export const DEFAULT_TIMEOUT_MS = 30_000;
 
 const SPLIT_MANIFEST = null;
+const PUBLISHED_BUILD_ID_SYMBOL = Symbol.for('rune.splitLoader.publishedBuildId');
 
 const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
 
@@ -379,14 +380,13 @@ export function createSplitLoader(options = {}) {
     });
 
     function publishBuildId(buildId) {
-        if (destroyed) return;
-        publishedBuildId = buildId;
-        if (target) {
-            try {
-                target[BUILD_ID_GLOBAL] = buildId;
-            } catch {
-                // Ignore non-writable global objects.
-            }
+        if (destroyed || !target) return;
+        try {
+            if (target[SPLIT_LOAD_GLOBAL] !== fn) return;
+            target[BUILD_ID_GLOBAL] = buildId;
+            publishedBuildId = buildId;
+        } catch {
+            // Ignore non-writable global objects.
         }
     }
 
@@ -842,13 +842,21 @@ export function createSplitLoader(options = {}) {
     }
 
     const fn = (chunkName, loadOptions) => load(chunkName, loadOptions);
+    Object.defineProperty(fn, PUBLISHED_BUILD_ID_SYMBOL, {
+        get: () => publishedBuildId,
+    });
     const prefetchFn = (chunkName, loadOptions) => prefetch(chunkName, loadOptions);
     const chunksFn = () => chunks();
     if (target) {
         try {
+            const prevHook = target[SPLIT_LOAD_GLOBAL];
+            const prevBuildId = typeof prevHook === 'function' ? prevHook[PUBLISHED_BUILD_ID_SYMBOL] : null;
             target[SPLIT_LOAD_GLOBAL] = fn;
             target[SPLIT_PREFETCH_GLOBAL] = prefetchFn;
             target[SPLIT_CHUNKS_GLOBAL] = chunksFn;
+            if (typeof prevBuildId === 'string' && target[BUILD_ID_GLOBAL] === prevBuildId) {
+                delete target[BUILD_ID_GLOBAL];
+            }
         } catch {
             // Ignore non-writable global objects.
         }
@@ -867,7 +875,8 @@ export function createSplitLoader(options = {}) {
         }
         if (target) {
             try {
-                if (target[SPLIT_LOAD_GLOBAL] === fn) {
+                const isActiveLoadHook = target[SPLIT_LOAD_GLOBAL] === fn;
+                if (isActiveLoadHook) {
                     delete target[SPLIT_LOAD_GLOBAL];
                 }
                 if (target[SPLIT_PREFETCH_GLOBAL] === prefetchFn) {
@@ -876,7 +885,7 @@ export function createSplitLoader(options = {}) {
                 if (target[SPLIT_CHUNKS_GLOBAL] === chunksFn) {
                     delete target[SPLIT_CHUNKS_GLOBAL];
                 }
-                if (publishedBuildId !== null && target[BUILD_ID_GLOBAL] === publishedBuildId) {
+                if (isActiveLoadHook && publishedBuildId !== null && target[BUILD_ID_GLOBAL] === publishedBuildId) {
                     delete target[BUILD_ID_GLOBAL];
                 }
             } catch {
