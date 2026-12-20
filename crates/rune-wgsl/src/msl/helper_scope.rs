@@ -303,30 +303,38 @@ fn promote_f16_const(ty: Type, is_f16: bool) -> Type {
     }
 }
 
+enum DepWork<'a> {
+    Expr(&'a Expr),
+    Arg(&'a TemplateArg),
+}
+
 impl<'a> MslWriter<'a> {
     /// Populates `self.const_tys` for every distinct module `const` (first-wins) in module scope
-    /// using an iterative post-order DFS with cycle guarding so forward references, deep chains,
-    /// and cyclic synthetic ASTs terminate in linear time without stack recursion across consts.
+    /// using an iterative Tarjan SCC traversal with an exhaustive expression/template-arg walk so
+    /// forward references and deep chains resolve in linear `O(V + E)` time without recursing
+    /// across constants, and every cycle member (including self-loops and overlapping cycles) is
+    /// recorded as `None`.
     pub(super) fn precompute_const_tys(&mut self) {
+        const RESOLVED: usize = usize::MAX;
         let consts = self.module.ast.consts.as_slice();
         if consts.is_empty() {
             return;
         }
         self.const_tys.reserve(consts.len());
         let mut const_idx: HashMap<&'a str, usize> = HashMap::with_capacity(consts.len());
-        // `state`: 0 = unvisited, 1 = visiting (on stack), 2 = resolved or shadowed duplicate.
-        let mut state = vec![0u8; consts.len()];
+        // `disc`: 0 = unvisited, `1..` = DFS discovery order, `RESOLVED` = typed or duplicate.
+        let mut disc = vec![0usize; consts.len()];
         let mut has_pending = false;
         for (i, c) in consts.iter().enumerate() {
             let name = c.name.as_str();
             if *const_idx.entry(name).or_insert(i) != i {
-                state[i] = 2;
+                disc[i] = RESOLVED;
                 continue;
             }
             if let Some(ty) = c.ty.as_ref().and_then(|t| self.resolve_type_expr(t)) {
                 let ty = promote_f16_const(ty, self.f16_consts.contains(name));
                 self.const_tys.insert(name, Some(ty));
-                state[i] = 2;
+                disc[i] = RESOLVED;
             } else {
                 has_pending = true;
             }
@@ -334,51 +342,104 @@ impl<'a> MslWriter<'a> {
         if !has_pending {
             return;
         }
+        let mut low = vec![0usize; consts.len()];
+        let mut on_stack = vec![false; consts.len()];
+        let mut self_loop = vec![false; consts.len()];
+        let mut tarjan: Vec<usize> = Vec::new();
+        let mut active: Vec<usize> = Vec::new();
         let mut stack: Vec<(usize, bool)> = Vec::new();
-        let mut work: Vec<&'a Expr> = Vec::new();
+        let mut work: Vec<DepWork<'a>> = Vec::new();
+        let mut next_disc = 1usize;
         for start in 0..consts.len() {
-            if state[start] != 0 {
+            if disc[start] != 0 {
                 continue;
             }
             stack.push((start, false));
             while let Some((idx, expanded)) = stack.pop() {
                 if expanded {
-                    let c = &consts[idx];
-                    let name = c.name.as_str();
-                    let is_f16 = self.f16_consts.contains(name);
-                    let ty = self.resolve_expr_type(&c.init).map(|t| promote_f16_const(t, is_f16));
-                    self.const_tys.insert(name, ty);
-                    state[idx] = 2;
+                    active.pop();
+                    let idx_low = low[idx];
+                    if let Some(&parent) = active.last() {
+                        low[parent] = low[parent].min(idx_low);
+                    }
+                    if idx_low == disc[idx]
+                        && let Some(start_pos) = tarjan.iter().rposition(|&m| m == idx)
+                    {
+                        let in_cycle = tarjan.len() - start_pos > 1;
+                        for member in tarjan.drain(start_pos..) {
+                            on_stack[member] = false;
+                            let c = &consts[member];
+                            let name = c.name.as_str();
+                            let ty = if in_cycle || self_loop[member] {
+                                None
+                            } else {
+                                let is_f16 = self.f16_consts.contains(name);
+                                self.resolve_expr_type(&c.init)
+                                    .map(|t| promote_f16_const(t, is_f16))
+                            };
+                            self.const_tys.insert(name, ty);
+                        }
+                    }
                     continue;
                 }
-                if state[idx] != 0 {
+                if disc[idx] != 0 {
+                    if on_stack[idx]
+                        && let Some(&parent) = active.last()
+                    {
+                        low[parent] = low[parent].min(disc[idx]);
+                    }
                     continue;
                 }
-                state[idx] = 1;
+                disc[idx] = next_disc;
+                low[idx] = next_disc;
+                next_disc += 1;
+                on_stack[idx] = true;
+                tarjan.push(idx);
+                active.push(idx);
                 stack.push((idx, true));
                 let dep_base = stack.len();
-                work.push(&consts[idx].init);
-                while let Some(expr) = work.pop() {
-                    match expr {
-                        Expr::Ident(n) => {
-                            let s = n.as_str();
-                            if !self.global_by_name.contains_key(s)
-                                && !self.module.overrides.contains_key(s)
-                                && let Some(&dep) = const_idx.get(s)
-                                && state[dep] == 0
-                            {
-                                stack.push((dep, false));
+                work.push(DepWork::Expr(&consts[idx].init));
+                while let Some(item) = work.pop() {
+                    match item {
+                        DepWork::Expr(expr) => match expr {
+                            Expr::Ident(n) => {
+                                let s = n.as_str();
+                                if !self.global_by_name.contains_key(s)
+                                    && !self.module.overrides.contains_key(s)
+                                    && let Some(&dep) = const_idx.get(s)
+                                {
+                                    if dep == idx {
+                                        self_loop[idx] = true;
+                                    } else if disc[dep] == 0 {
+                                        stack.push((dep, false));
+                                    } else if on_stack[dep] {
+                                        low[idx] = low[idx].min(disc[dep]);
+                                    }
+                                }
                             }
-                        }
-                        Expr::Unary { expr: inner, .. }
-                        | Expr::Member { base: inner, .. }
-                        | Expr::Index { base: inner, .. } => work.push(inner),
-                        Expr::Binary { left, right, .. } => {
-                            work.push(right);
-                            work.push(left);
-                        }
-                        Expr::Call { args, .. } => work.extend(args.iter().rev()),
-                        Expr::Lit(_) => {}
+                            Expr::Unary { expr: inner, .. }
+                            | Expr::Member { base: inner, .. } => work.push(DepWork::Expr(inner)),
+                            Expr::Binary { left, right, .. } => {
+                                work.push(DepWork::Expr(right));
+                                work.push(DepWork::Expr(left));
+                            }
+                            Expr::Index { base, index } => {
+                                work.push(DepWork::Expr(index));
+                                work.push(DepWork::Expr(base));
+                            }
+                            Expr::Call { template_args, args, .. } => {
+                                work.extend(args.iter().rev().map(DepWork::Expr));
+                                work.extend(template_args.iter().rev().map(DepWork::Arg));
+                            }
+                            Expr::Lit(_) => {}
+                        },
+                        DepWork::Arg(arg) => match arg {
+                            TemplateArg::Expr(e) => work.push(DepWork::Expr(e)),
+                            TemplateArg::Type(TypeExpr::Template { args, .. }) => {
+                                work.extend(args.iter().rev().map(DepWork::Arg));
+                            }
+                            TemplateArg::Type(TypeExpr::Named(_)) => {}
+                        },
                     }
                 }
                 stack[dep_base..].reverse();
