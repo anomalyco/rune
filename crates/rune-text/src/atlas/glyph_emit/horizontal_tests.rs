@@ -367,3 +367,86 @@ fn clipped_base_with_stacked_marks_crossing_band_edge_and_certified_bounds() {
     ts_ascii.glyphs_in_lines_in_x(&ascii_layout, 0..1, [-1000.0, 24.0], 1.0, false, 0.0..200.0, &mut out);
     assert_eq!(glyph_bounds_calls(), 0, "skipping non-zero-advance ASCII bases must do zero outline inspections");
 }
+
+#[test]
+fn certified_run_x_limits_cache_matches_cold_and_handles_collisions() {
+    assert_eq!(
+        super::lines::SYNTHETIC_OBLIQUE_TAN.to_bits(),
+        f32::from(crate::SYNTHETIC_OBLIQUE).to_radians().tan().abs().to_bits(),
+    );
+
+    let mut ts = local_text_system();
+    let band = 100.0..260.0;
+    for style in [
+        TextStyle::new(14.0, 400.0),
+        TextStyle::new(14.0, 400.0).italic(),
+        TextStyle::new(14.0, 400.0).mono(),
+        TextStyle::new(14.0, 400.0).mono().italic(),
+    ] {
+        let layout = ts.layout_rich("Hello 0123", &[], style, 1.5, None);
+        let gr = layout
+            .get(0)
+            .expect("line 0")
+            .items()
+            .find_map(|item| match item {
+                PositionedItem::GlyphRun(gr) => Some(gr),
+                _ => None,
+            })
+            .expect("glyph run");
+        let cold = certified_run_x_limits(&gr, 1.25, 3.0, &band).expect("cold certified bounds");
+        let warm = certified_run_x_limits(&gr, 1.25, 3.0, &band).expect("warm certified bounds");
+        assert_eq!((warm.0.to_bits(), warm.1.to_bits()), (cold.0.to_bits(), cold.1.to_bits()));
+
+        let run = gr.run();
+        let font = run.font();
+        let fr = rune_font::FontRef::from_index(font.blob.as_ref(), font.index).expect("sfnt");
+        let head = fr.head().expect("head");
+        let ppem = run.font_size() * 1.25;
+        let scale = ppem / f32::from(head.units_per_em);
+        let skew_pad = if run.synthesis().skew().is_some() {
+            f32::from(head.y_min.unsigned_abs().max(head.y_max.unsigned_abs()))
+                * scale
+                * f32::from(crate::SYNTHETIC_OBLIQUE).to_radians().tan().abs()
+        } else {
+            0.0
+        };
+        let bold_pad = if gr.synth_bold() { 0.08 * ppem + 2.0 } else { 0.0 };
+        let pad = 3.0 + skew_pad + bold_pad + 4.0;
+        let exp = (
+            band.start - ((f32::from(head.x_max) * scale).max(0.0) + pad),
+            band.end + ((-f32::from(head.x_min) * scale).max(0.0) + pad),
+        );
+        assert_eq!((cold.0.to_bits(), cold.1.to_bits()), (exp.0.to_bits(), exp.1.to_bits()));
+    }
+
+    // Distinct `(blob_id, index)` keys colliding into the same direct-mapped slot never alias.
+    let id_a = 0x1000_0001u64;
+    let id_b = id_a + 32;
+    assert_eq!(super::lines::run_x_limit_slot(id_a, 0), super::lines::run_x_limit_slot(id_b, 0));
+    assert_eq!(super::lines::run_x_limit_slot(id_a, 0), super::lines::run_x_limit_slot(id_a, 32));
+
+    let inter_meta = super::lines::run_x_limit_meta(id_a, 0, INTER).expect("Inter meta");
+    assert_eq!(super::lines::run_x_limit_meta(id_a, 0, &[]), Some(inter_meta));
+
+    let plex_meta = super::lines::run_x_limit_meta(id_b, 0, PLEX).expect("Plex meta");
+    assert_ne!(inter_meta, plex_meta);
+    assert_eq!(super::lines::run_x_limit_meta(id_b, 0, &[]), Some(plex_meta));
+    assert_eq!(super::lines::run_x_limit_meta(id_a, 0, INTER), Some(inter_meta));
+
+    // Same `blob_id` with colliding face index and ineligible/colour faces return `None`.
+    assert_eq!(super::lines::run_x_limit_meta(id_a, 32, INTER), None);
+    assert_eq!(super::lines::run_x_limit_meta(id_a, 0, INTER), Some(inter_meta));
+
+    let mut colr_sfnt = vec![0x00, 0x01, 0x00, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    colr_sfnt.extend_from_slice(b"COLR");
+    colr_sfnt.extend_from_slice(&0u32.to_be_bytes());
+    colr_sfnt.extend_from_slice(&28u32.to_be_bytes());
+    colr_sfnt.extend_from_slice(&4u32.to_be_bytes());
+    colr_sfnt.extend_from_slice(&[0u8; 4]);
+    assert_eq!(super::lines::run_x_limit_meta(0x1000_0003, 0, &colr_sfnt), None);
+    assert_eq!(super::lines::run_x_limit_meta(0x1000_0005, 0, &[0u8; 4]), None);
+
+    // Extreme blob IDs (`0` and `u64::MAX`) are valid keys, not empty-slot sentinels.
+    assert_eq!(super::lines::run_x_limit_meta(0, 0, INTER), Some(inter_meta));
+    assert_eq!(super::lines::run_x_limit_meta(u64::MAX, 0, PLEX), Some(plex_meta));
+}

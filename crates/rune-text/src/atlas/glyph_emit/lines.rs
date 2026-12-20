@@ -59,6 +59,105 @@ pub fn band_glyphs_exceed(layout: &BrokenParagraph, lines: Range<usize>, limit: 
     false
 }
 
+/// Precomputed `f32::from(SYNTHETIC_OBLIQUE).to_radians().tan().abs()` (`0x3e59_a86e` for `12°`).
+pub(super) const SYNTHETIC_OBLIQUE_TAN: f32 = 0.21255657;
+const _: () = assert!(SYNTHETIC_OBLIQUE == 12);
+
+const RUN_X_LIMIT_SLOTS: usize = 32;
+
+#[derive(Clone, Copy)]
+struct RunXLimitEntry {
+    blob_id: u64,
+    index: u32,
+    upem: u16,
+    x_min: i16,
+    x_max: i16,
+    y_ext: u16,
+    valid: bool,
+    eligible: bool,
+}
+
+impl RunXLimitEntry {
+    const EMPTY: Self = Self {
+        blob_id: 0,
+        index: 0,
+        upem: 0,
+        x_min: 0,
+        x_max: 0,
+        y_ext: 0,
+        valid: false,
+        eligible: false,
+    };
+}
+
+rune_core::tls::thread_local! {
+    static RUN_X_LIMIT_CACHE: std::cell::RefCell<[RunXLimitEntry; RUN_X_LIMIT_SLOTS]> =
+        const { std::cell::RefCell::new([RunXLimitEntry::EMPTY; RUN_X_LIMIT_SLOTS]) };
+}
+
+#[inline]
+pub(super) fn run_x_limit_slot(blob_id: u64, index: u32) -> usize {
+    (blob_id.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(index)) as usize
+        & (RUN_X_LIMIT_SLOTS - 1)
+}
+
+#[inline]
+pub(super) fn run_x_limit_meta(
+    blob_id: u64,
+    index: u32,
+    bytes: &[u8],
+) -> Option<(u16, i16, i16, u16)> {
+    let slot = run_x_limit_slot(blob_id, index);
+    let entry = match RUN_X_LIMIT_CACHE.with_borrow(|cache| {
+        let entry = cache[slot];
+        (entry.valid && entry.blob_id == blob_id && entry.index == index).then_some(entry)
+    }) {
+        Some(entry) => entry,
+        None => {
+            let entry = parse_run_x_limit_entry(blob_id, index, bytes);
+            RUN_X_LIMIT_CACHE.with_borrow_mut(|cache| cache[slot] = entry);
+            entry
+        }
+    };
+    entry
+        .eligible
+        .then_some((entry.upem, entry.x_min, entry.x_max, entry.y_ext))
+}
+
+#[cold]
+#[inline(never)]
+fn parse_run_x_limit_entry(blob_id: u64, index: u32, bytes: &[u8]) -> RunXLimitEntry {
+    let ineligible = RunXLimitEntry { blob_id, index, valid: true, ..RunXLimitEntry::EMPTY };
+    let Ok(font_ref) = FontRef::from_index(bytes, index) else {
+        return ineligible;
+    };
+    if font_ref.table_data(tags::COLR).is_some()
+        || font_ref.table_data(tags::SVG).is_some()
+        || font_ref.table_data(tags::CBDT).is_some()
+        || font_ref.table_data(tags::SBIX).is_some()
+    {
+        return ineligible;
+    }
+    let Ok(head) = font_ref.head() else {
+        return ineligible;
+    };
+    let upem = head.units_per_em;
+    let (x_min, x_max) = (head.x_min, head.x_max);
+    if upem == 0 || x_min > x_max || (x_min == 0 && x_max == 0) {
+        return ineligible;
+    }
+    RunXLimitEntry {
+        blob_id,
+        index,
+        upem,
+        x_min,
+        x_max,
+        y_ext: head.y_min.unsigned_abs().max(head.y_max.unsigned_abs()),
+        valid: true,
+        eligible: true,
+    }
+}
+
 /// Computes certified raster-space horizontal pen limits `(xb_lo, xb_hi)` for `glyph_run` from
 /// its font's `head` table bounding box (`x_min`/`x_max`, scaled by `font_size * k / upem`,
 /// plus oblique shear, synthetic bold, and `extra_pad`), so any glyph with `px < xb_lo || px > xb_hi`
@@ -80,20 +179,8 @@ pub fn certified_run_x_limits(
         return None;
     }
     let font = run.font();
-    let font_ref = FontRef::from_index(font.blob.as_ref(), font.index).ok()?;
-    if font_ref.table_data(tags::COLR).is_some()
-        || font_ref.table_data(tags::SVG).is_some()
-        || font_ref.table_data(tags::CBDT).is_some()
-        || font_ref.table_data(tags::SBIX).is_some()
-    {
-        return None;
-    }
-    let head = font_ref.head().ok()?;
-    let upem = head.units_per_em;
-    let (x_min, x_max) = (head.x_min, head.x_max);
-    if upem == 0 || x_min > x_max || (x_min == 0 && x_max == 0) {
-        return None;
-    }
+    let (upem, x_min, x_max, y_ext) =
+        run_x_limit_meta(font.blob.id(), font.index, font.blob.as_ref())?;
     let ppem = run.font_size() * k;
     let scale = ppem / f32::from(upem);
     if !scale.is_finite() || scale <= 0.0 {
@@ -102,8 +189,7 @@ pub fn certified_run_x_limits(
     let x_min_px = f32::from(x_min) * scale;
     let x_max_px = f32::from(x_max) * scale;
     let skew_pad = if run.synthesis().skew().is_some() {
-        let y_ext = f32::from(head.y_min.unsigned_abs().max(head.y_max.unsigned_abs()));
-        y_ext * scale * f32::from(SYNTHETIC_OBLIQUE).to_radians().tan().abs()
+        f32::from(y_ext) * scale * SYNTHETIC_OBLIQUE_TAN
     } else {
         0.0
     };
