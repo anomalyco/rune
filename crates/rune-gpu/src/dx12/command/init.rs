@@ -28,7 +28,6 @@ use crate::dx12::Dx12Error;
 use crate::dx12::sync::{Dx12SyncState, PendingPreamble};
 use crate::dx12::upload::{
     Dx12Buffer, Dx12Texture, Dx12TextureView, UploadRing, emit_non_rtds_zero_subresource,
-    zero_buffers_direct,
 };
 use crate::lazy_init::{Event, LazyInit, Subresource, SubresourceRange};
 use crate::types;
@@ -37,7 +36,7 @@ use crate::win_com::d3d12::*;
 #[cfg(all(test, not(feature = "test-gpu-noop")))]
 use super::clear::{d3d12_plane_count, dsv_clear_flags_for_aspect};
 use super::clear::{dsv_clear_planes, view_layer_range, view_mip_range};
-use super::{Dx12CommandBuffer, Dx12CommandEncoder, EncoderRecorder, RetainedResources};
+use super::{Dx12CommandBuffer, Dx12CommandEncoder, EncoderRecorder, RetainedResources, buf_init};
 
 /// Summary of one encoder's operations on a single `(mip, layer, plane)` slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -513,14 +512,8 @@ pub(crate) fn build_lazy_init_preamble(
     shadow: &mut LazyInitShadow,
 ) -> Result<(), Dx12Error> {
     let recorded = &cb.scratch.lazy_init_ops;
-    let bufs: SmallBuf<&Dx12Buffer, 8> = cb
-        .scratch
-        .initial_buf_states
-        .iter()
-        .map(|r| &r.buffer)
-        .filter(|b| shadow.buffer_needs_zero(b))
-        .collect();
-    if recorded.is_empty() && bufs.is_empty() { return Ok(()); }
+    let bufs = buf_init::collect_pending_buffer_inits(&cb.scratch.initial_buf_states, shadow);
+    if recorded.is_empty() && bufs.entries.is_empty() { return Ok(()); }
     let mut tasks: SmallBuf<ClearTask<'_>, 8> = SmallBuf::new();
     let mut updates: SmallVec<(usize, u32, u32, u32, bool), 16> = SmallVec::new();
     for (rec_idx, rec) in recorded.iter().enumerate() {
@@ -549,7 +542,7 @@ pub(crate) fn build_lazy_init_preamble(
             }
         }
     }
-    if !tasks.is_empty() || !bufs.is_empty() {
+    if !tasks.is_empty() || bufs.needs_zero_copy {
         let device = &sync.device;
         let ring = &sync.upload_ring;
         let (list, scratch) = preamble.get_or_open(
@@ -557,7 +550,7 @@ pub(crate) fn build_lazy_init_preamble(
             "CreateCommandList(lazy_init_preamble)",
         )?;
         let mut commands =
-            zero_buffers_direct(device, ring, list, bufs.iter().copied(), shadow, &mut scratch.retained)?;
+            buf_init::zero_pending_buffers(device, ring, list, &bufs, shadow, &mut scratch.retained)?;
         for task in tasks {
             if let Some(view) = task.view {
                 emit_clear_direct(list, task.texture, &view, task.mip, task.layer, task.dsv_flags, shadow);
@@ -572,7 +565,7 @@ pub(crate) fn build_lazy_init_preamble(
         }
         preamble.add_commands(commands);
     }
-    for buf in bufs { shadow.mark_buffer_zeroed(buf); }
+    for (buf, _) in bufs.entries { shadow.mark_buffer_zeroed(buf); }
     for (rec_idx, mip, layer, plane, final_init) in updates {
         let rec = &recorded[rec_idx];
         shadow.set(&rec.lazy, rec.mips, rec.layers, rec.planes, mip, layer, plane, final_init);
