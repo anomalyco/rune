@@ -15,7 +15,7 @@ use crate::el::{
     VisibleRowsDetailFn, VisibleRowsFn,
 };
 use crate::input::canvas_input::{
-    ButtonFn, GestureArenaFn, GestureArenaSpec, RotateFn, SmartMagnifyFn, TouchFn,
+    ButtonFn, GestureArenaFn, GestureArenaSetupFn, GestureArenaSpec, RotateFn, SmartMagnifyFn, TouchFn,
 };
 use crate::{
     ArenaOutput, DragOutcome, GestureArena, PointerButton, RotateEvent, SelectionChange, TouchEvent,
@@ -223,7 +223,7 @@ impl El {
 
     /// [`El::on_far_from_bottom_if`] accepting a pre-erased [`ScrollBoolHandler`] without an extra
     /// `Rc` allocation.
-    #[inline]
+    #[inline(never)]
     pub fn on_far_from_bottom_if_handler(
         mut self,
         min: f32,
@@ -243,7 +243,7 @@ impl El {
     ///
     /// Negative and `NaN` margins clamp to `0.0`. Return `true` from `handler` to rebuild the
     /// view, or `false` to skip rebuilding (matching [`El::on_scroll_tail_gap_if`]).
-    #[inline]
+    #[inline(never)]
     pub fn on_scroll_tail_gap_handler(mut self, margin: f32, handler: ScrollBoolHandler) -> Self {
         rune_core::render_used::mark_layer_isolation();
         self.handlers.on_far_from_bottom =
@@ -256,7 +256,7 @@ impl El {
     ///
     /// Negative and `NaN` thresholds clamp to `0.0`. Return `true` from `handler` to rebuild the
     /// view, or `false` to skip rebuilding (matching [`El::on_near_top_if`]).
-    #[inline]
+    #[inline(never)]
     pub fn on_near_top_handler(mut self, threshold: f32, handler: ScrollBoolHandler) -> Self {
         rune_core::render_used::mark_layer_isolation();
         self.handlers.on_near_top = Some((threshold.max(0.0), handler.0));
@@ -356,17 +356,11 @@ impl El {
     /// `Rc` allocation for the output callback.
     #[inline]
     pub fn on_gesture_arena_handler(
-        mut self,
+        self,
         setup: impl Fn(&mut GestureArena) + 'static,
         handler: GestureArenaHandler,
     ) -> Self {
-        rune_core::render_used::mark_layer_isolation();
-        self.handlers.gestures.get_or_insert_default().gesture_arena =
-            Some(Box::new(GestureArenaSpec {
-                setup: super::zst_cache::cached_handler_gesture_setup(setup),
-                handler: handler.0,
-            }));
-        self
+        self.set_gesture_arena_inner(super::zst_cache::cached_handler_gesture_setup(setup), handler.0)
     }
 
     /// Like [`El::on_gesture_arena_handler`], invoking `setup` only when `allow(window_pos, touch)`
@@ -375,21 +369,36 @@ impl El {
     #[doc(hidden)]
     #[inline]
     pub fn on_gesture_arena_handler_when(
-        mut self,
+        self,
         allow: impl Fn((f32, f32), bool) -> bool + 'static,
         setup: impl Fn(&mut GestureArena) + 'static,
         handler: GestureArenaHandler,
     ) -> Self {
+        let setup = <GestureArenaSetupFn as super::zst_cache::CachedHandler>::get_or_init::<
+            OnGestureArenaHandlerWhen,
+            (),
+            _,
+        >((allow, setup), |(allow, setup)| -> GestureArenaSetupFn {
+            Rc::new(move |arena, pos, touch| {
+                if allow(pos, touch) {
+                    setup(arena);
+                }
+            })
+        });
+        self.set_gesture_arena_inner(setup, handler.0)
+    }
+
+    #[inline(never)]
+    fn set_gesture_arena_inner(
+        mut self,
+        setup: GestureArenaSetupFn,
+        handler: GestureArenaFn,
+    ) -> Self {
         rune_core::render_used::mark_layer_isolation();
         self.handlers.gestures.get_or_insert_default().gesture_arena =
-            Some(Box::new(GestureArenaSpec {
-                setup: Rc::new(move |arena, pos, touch| {
-                    if allow(pos, touch) {
-                        setup(arena);
-                    }
-                }),
-                handler: handler.0,
-            }));
+            Some(Box::new(GestureArenaSpec { setup, handler }));
         self
     }
 }
+
+struct OnGestureArenaHandlerWhen;

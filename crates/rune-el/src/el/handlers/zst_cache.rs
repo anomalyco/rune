@@ -27,12 +27,13 @@ use rune_core::tls::LocalKey;
 
 use crate::edit::TextEdit;
 use crate::el::{
-    A11yActionFn, AnyPressFn, AtBottomFn, BackGestureFn, DragEndFn, DragFn, EditFn,
-    FieldMenuBuildFn, FieldMenuPickFn, HoverOffsetHandlerFn, InputCopyFn, InputKeyFn, InputPasteFn,
-    InputPressFn, LanguagesFn, LayoutTxFn, LinkHandlerFn, LinkHoverHandlerFn,
-    LinkSecondaryHandlerFn, MagicTapFn, PillPressFn, PointerEvent, PointerFn, PointerMotionFn,
-    PointerPress, PressFn, ScrollSnapFn, SelectionChangeFn, SetValueFn, StepFn, Tx,
-    VisibleRowsDetailFn, VisibleRowsFn, WindowFocusFn,
+    A11yActionFn, AnimCompleteFn, AnyPressFn, AtBottomFn, BackGestureFn, DragEndFn, DragFn,
+    DragOutFn, EditFn, FieldMenuBuildFn, FieldMenuPickFn, HoverOffsetHandlerFn, InputCopyFn,
+    InputKeyFn, InputPasteFn, InputPressFn, LanguagesFn, LayoutTxFn, LinkHandlerFn,
+    LinkHoverHandlerFn, LinkSecondaryHandlerFn, MagicTapFn, PillPressFn, PointerEvent, PointerFn,
+    PointerMotionFn, PointerPress, PressFn, ScrollSnapFn, SelectionChangeFn, SelectionMenuBuildFn,
+    SelectionMenuPickFn, SetValueFn, StepFn, SystemContextMenuBuildFn, Tx, VisibleRowsDetailFn,
+    VisibleRowsFn, WindowFocusFn,
 };
 use crate::input::canvas_input::{
     ButtonFn, GestureArenaFn, GestureArenaSetupFn, MagnifyFn, RotateFn, SmartMagnifyFn, TouchFn,
@@ -274,8 +275,8 @@ macro_rules! define_cached_handlers {
 }
 
 // Each entry must be a distinct underlying Rust `Rc<dyn Fn(...)>` type (identical aliases such as
-// `ActionFn` = `MagicTapFn`, `StepLimitFn` = `WindowFocusFn`, and `LinkFocusHandlerFn` =
-// `LinkHoverHandlerFn` share one slot and stay disjoint via their `Tag`).
+// `ActionFn` = `MagicTapFn`, `StepLimitFn` = `WindowFocusFn`, `LinkFocusHandlerFn` =
+// `LinkHoverHandlerFn`, and `SystemContextMenuActionFn` = `LinkHandlerFn` share one slot).
 define_cached_handlers! {
     PRESS_CACHE: PressFn,
     LAYOUT_TX_CACHE: LayoutTxFn,
@@ -317,6 +318,11 @@ define_cached_handlers! {
     PILL_PRESS_CACHE: PillPressFn,
     FIELD_MENU_BUILD_CACHE: FieldMenuBuildFn,
     FIELD_MENU_PICK_CACHE: FieldMenuPickFn,
+    DRAG_OUT_CACHE: DragOutFn,
+    ANIM_COMPLETE_CACHE: AnimCompleteFn,
+    SELECTION_MENU_BUILD_CACHE: SelectionMenuBuildFn,
+    SELECTION_MENU_PICK_CACHE: SelectionMenuPickFn,
+    SYSTEM_CONTEXT_MENU_BUILD_CACHE: SystemContextMenuBuildFn,
 }
 
 #[inline(never)]
