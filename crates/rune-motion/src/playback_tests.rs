@@ -296,24 +296,35 @@ fn pause_preserves_indefinite_auto_sample_time() {
     assert!(!held.advancing);
     assert!(!held.hold_end);
 
-    // Resuming Auto continues smoothly from 4.25 instead of jumping to wall time 10.0.
-    let resumed = clock.advance(AnimPlayback::AUTO, 3.0, true, 10.0, false);
-    assert_eq!(resumed.sample_t, 4.25);
-    assert!(resumed.advancing);
-    assert_eq!(resumed.velocity, 1.0);
-    assert!(!resumed.hold_end);
+    // Non-finite wall time while paused holds the current pose.
+    let nan_held = clock.advance(AnimPlayback::paused(), 3.0, true, f64::NAN, false);
+    assert_eq!(nan_held.sample_t, 4.25);
+    assert!(!nan_held.advancing);
 
-    let stepped = clock.advance(AnimPlayback::AUTO, 3.0, true, 10.5, false);
-    assert_eq!(stepped.sample_t, 4.75);
-    assert!(stepped.advancing);
-    assert_eq!(stepped.velocity, 1.0);
+    // Continuous resume via explicit Play wraps modulo `duration` (1.25 -> 1.75).
+    let mut play_clock = clock;
+    let resumed_play = play_clock.advance(AnimPlayback::play().looping(), 3.0, true, 10.0, false);
+    assert_eq!(resumed_play.sample_t, 1.25);
+    assert!(resumed_play.advancing);
+    assert_eq!(resumed_play.velocity, 1.0);
+    assert!(!resumed_play.hold_end);
+    let stepped_play = play_clock.advance(AnimPlayback::play().looping(), 3.0, true, 10.5, false);
+    assert_eq!(stepped_play.sample_t, 1.75);
+    assert!(stepped_play.advancing);
+    assert_eq!(stepped_play.velocity, 1.0);
 
-    // Backward wall time and non-finite timestamps after resume hold the current pose.
-    let back = clock.advance(AnimPlayback::AUTO, 3.0, true, 9.0, false);
-    assert_eq!(back.sample_t, 4.75);
-    assert!(back.advancing);
+    // Returning to indefinite Auto stays lockstep on the runtime clock.
+    let resumed_auto = clock.advance(AnimPlayback::AUTO, 3.0, true, 10.0, false);
+    assert_eq!(resumed_auto.sample_t, 10.0);
+    assert!(resumed_auto.advancing);
+    assert_eq!(resumed_auto.velocity, 1.0);
+    assert!(!resumed_auto.hold_end);
+    let stepped_auto = clock.advance(AnimPlayback::AUTO, 3.0, true, 10.5, false);
+    assert_eq!(stepped_auto.sample_t, 10.5);
+    assert!(stepped_auto.advancing);
+    assert_eq!(stepped_auto.velocity, 1.0);
     let nan_pause = clock.advance(AnimPlayback::paused(), 3.0, true, f64::NAN, false);
-    assert_eq!(nan_pause.sample_t, 4.75);
+    assert_eq!(nan_pause.sample_t, 10.5);
     assert!(!nan_pause.advancing);
 }
 
@@ -321,17 +332,17 @@ fn pause_preserves_indefinite_auto_sample_time() {
 fn pause_indefinite_auto_edge_cases_and_finite_behavior() {
     assert_eq!(PlaybackClock::default(), PlaybackClock::new());
 
-    // Catch-up on Auto -> Pause, direct Pause -> Auto resume, and subsequent Auto -> Pause.
+    // Catch-up on Auto -> Pause, lockstep Auto re-entry, and subsequent Auto -> Pause.
     let mut catch = PlaybackClock::new();
     assert_eq!(catch.advance(AnimPlayback::AUTO, 3.0, true, 1.0, false).sample_t, 1.0);
     let p1 = catch.advance(AnimPlayback::paused(), 3.0, true, 4.25, false);
     assert_eq!(p1.sample_t, 4.25);
     assert!(!p1.advancing);
     let r = catch.advance(AnimPlayback::AUTO, 3.0, true, 10.0, false);
-    assert_eq!(r.sample_t, 4.25);
+    assert_eq!(r.sample_t, 10.0);
     assert!(r.advancing);
     let p2 = catch.advance(AnimPlayback::paused(), 3.0, true, 10.5, false);
-    assert_eq!(p2.sample_t, 4.75);
+    assert_eq!(p2.sample_t, 10.5);
     assert!(!p2.advancing);
 
     // Pausing indefinite Auto exactly on `duration` preserves `hold_end == false`, while pausing
@@ -407,12 +418,12 @@ fn pause_indefinite_auto_edge_cases_and_finite_behavior() {
     assert_eq!(ls.advance(AnimPlayback::AUTO, 3.0, true, 1.0, false).sample_t, 1.0);
 
     let mut ov = PlaybackClock::new();
-    let _ = ov.advance(AnimPlayback::AUTO, 3.0, true, 4.25, false);
-    let _ = ov.advance(AnimPlayback::paused(), 3.0, true, 4.25, false);
-    let _ = ov.advance(AnimPlayback::AUTO, 3.0, true, -f64::MAX, false);
-    let ovs = ov.advance(AnimPlayback::AUTO, 3.0, true, f64::MAX, false);
-    assert_eq!(ovs.sample_t, 4.25);
-    assert!(ovs.advancing);
+    assert_eq!(ov.advance(AnimPlayback::AUTO, 3.0, true, f64::MAX, false).sample_t, f64::MAX);
+    let ovp = ov.advance(AnimPlayback::paused(), 3.0, true, f64::MAX, false);
+    assert_eq!(ovp.sample_t, f64::MAX);
+    assert!(!ovp.advancing);
+    let ov_play = ov.advance(AnimPlayback::play().looping(), 3.0, true, f64::MAX, false);
+    assert!(ov_play.sample_t.is_finite() && (0.0..=3.0).contains(&ov_play.sample_t));
 
     // Finite animations preserve existing pause behavior: `Play::once` clamps to `duration`,
     // and finite `Auto` holds its elapsed timestamp without advancing.
