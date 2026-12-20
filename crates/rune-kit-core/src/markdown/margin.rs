@@ -14,6 +14,7 @@ impl MarkdownStyle {
     /// ```
     pub fn list_margin(mut self, top: f32, bottom: f32) -> Self {
         self.block_margin[0] = [pts(top), pts(bottom)];
+        self.invalidate_digest();
         self
     }
     /// The space above and below a block quote (16 and 16 points by default), collapsed with a
@@ -25,6 +26,7 @@ impl MarkdownStyle {
     /// ```
     pub fn quote_margin(mut self, top: f32, bottom: f32) -> Self {
         self.block_margin[1] = [pts(top), pts(bottom)];
+        self.invalidate_digest();
         self
     }
     /// The space above and below a horizontal rule (32 and 32 points by default), collapsed with
@@ -36,6 +38,7 @@ impl MarkdownStyle {
     /// ```
     pub fn rule_margin(mut self, top: f32, bottom: f32) -> Self {
         self.block_margin[2] = [pts(top), pts(bottom)];
+        self.invalidate_digest();
         self
     }
 }

@@ -1,5 +1,7 @@
 //! [`MarkdownStyle`]: how markdown looks, and its builders.
 
+use std::sync::OnceLock;
+
 use rune::Anim;
 
 use super::*;
@@ -137,6 +139,9 @@ pub struct MarkdownStyle {
     pub(crate) diagram: DiagramPaint,
     #[cfg(feature = "mermaid")]
     pub(crate) diagram_flowchart: rune_mermaid::FlowchartGeometry,
+    /// Cached 128-bit `PairHasher` digest with `include_text_width == false`, cleared by every
+    /// mutator via [`Self::invalidate_digest`].
+    pub(super) cached_digest: OnceLock<(u64, u64)>,
 }
 
 /// A block quote's rule and text (see [`MarkdownStyle::quote`]).
@@ -357,7 +362,13 @@ impl MarkdownStyle {
             },
             #[cfg(feature = "mermaid")]
             diagram_flowchart: rune_mermaid::FlowchartGeometry::default(),
+            cached_digest: OnceLock::new(),
         }
+    }
+    /// Clears the cached style digest after mutating any field.
+    #[inline]
+    pub(super) fn invalidate_digest(&mut self) {
+        self.cached_digest = OnceLock::new();
     }
     /// Rune's neutral light or dark look ([`Kit::neutral`]'s tokens), for apps without a kit.
     pub fn neutral(dark: bool) -> MarkdownStyle {

@@ -81,6 +81,7 @@ impl MarkdownStyle {
     /// None by default.
     pub fn link_icons(mut self, size: f32, gap: f32) -> Self {
         self.link_icon = Some([size.max(0.0), gap.max(0.0)]);
+        self.invalidate_digest();
         self
     }
 }
