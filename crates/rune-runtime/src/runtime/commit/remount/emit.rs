@@ -126,22 +126,43 @@ impl Plan {
 }
 
 impl Node {
+    #[inline]
     #[doc(hidden)] pub fn take_moved(slot: &mut Self) -> Self {
+        Self::take_moved_inner(slot, true)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn take_moved_inner(slot: &mut Self, check_secure: bool) -> Self {
         debug_assert!(
             !slot.has_table_overflow(),
             "Node::take_moved must not replace a table-overflow slot with moved_stub"
         );
+        debug_assert!(
+            check_secure || !slot.is_secure(),
+            "Node::take_moved_inner(slot, false) called on a secure node"
+        );
         let stub = Self::moved_stub(slot);
         let mut n = std::mem::replace(slot, stub);
-        if n.is_secure() {
+        if check_secure && n.is_secure() {
             n.set_text_layout(None);
             n.set_elided(None);
             n.clear_tabular_layout();
-        } else if !n.text().is_some_and(|t| t.cold.live.is_some()) {
-            n.clear_tabular_layout();
+            n.clear_run_layout();
+        } else if let Some(rare) = n.cold.get().and_then(|c| c.rare.get()) {
+            let clear_tab =
+                rare.tabular_layout.is_some() && !n.text().is_some_and(|t| t.cold.live.is_some());
+            let clear_run = rare.run_layout.is_some();
+            if clear_tab || clear_run {
+                let rare_mut = n.cold_mut().rare_mut();
+                if clear_tab {
+                    rare_mut.tabular_layout = None;
+                }
+                if clear_run {
+                    rare_mut.run_layout = None;
+                }
+            }
         }
         n.clear_commit_marks();
-        n.clear_run_layout();
         n
     }
 

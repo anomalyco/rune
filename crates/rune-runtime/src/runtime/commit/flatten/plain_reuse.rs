@@ -575,7 +575,7 @@ fn match_plain_root(
 
 #[inline(always)]
 fn take_reused_node(slot: &mut Node, parent_idx: usize, virtual_mount: bool) -> Node {
-    let mut n = Node::take_moved(slot);
+    let mut n = Node::take_moved_inner(slot, false);
     n.flags.set(types::NodeFlags::REBUILT, true);
     n.flags.set(types::NodeFlags::REPAINTED, false);
     n.set_scale_track(false);

@@ -66,6 +66,8 @@ pub use solver::register_css_grid_layout;
 pub use store::BoxLayout;
 pub use store::LayoutStore;
 pub use store::ParkedSlotLayout;
+#[doc(hidden)]
+pub use store::PrevBoxesCursor;
 pub use store::SlotChildIter;
 pub use store::SlotId;
 pub use store::StorageStats;

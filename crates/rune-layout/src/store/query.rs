@@ -1,5 +1,7 @@
 //! Queries, dirty propagation, box-written tracking, and parking snapshots for [`LayoutStore`].
 
+use core::cell::Ref;
+
 use crate::cache::{CompactCache, NO_OVERFLOW};
 use crate::flex::cull::{ScrollCullTarget, normalize_pinned_children};
 use crate::geom::Size;
@@ -13,6 +15,99 @@ use super::{
     CommitPhase, LayoutStore, PARKED, PARKED_STAGED, ParkedSlotLayout, UNMOUNTED,
     UniformDirtyEvent, invalidate_uniform_grid_ancestor, is_mounted,
 };
+
+/// Borrowed monotonic-cursor reader over [`LayoutStore`]'s pre-commit `prev_boxes` log.
+///
+/// Holds a single shared `Ref` borrow across a scan, sorting an overflowing unsorted tail
+/// (`> 16` entries) once up front outside `CommitPhase::PartialFlattening` so concurrent
+/// [`LayoutStore::prev_box_layout`] reads never take a conflicting `borrow_mut`.
+#[doc(hidden)]
+pub struct PrevBoxesCursor<'a> {
+    store: &'a LayoutStore,
+    prev: Ref<'a, [(u32, BoxLayout)]>,
+    sorted_len: usize,
+    cursor: usize,
+    boxes_clean: bool,
+}
+
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
+fn lookup_prev_with_cursor(
+    prev: &[(u32, BoxLayout)],
+    sorted_len: usize,
+    cursor: &mut usize,
+    target: u32,
+) -> BoxLayout {
+    if prev.is_empty() {
+        return BoxLayout::ZERO;
+    }
+    if sorted_len > 0 {
+        let sorted = &prev[..sorted_len];
+        let cur = (*cursor).min(sorted_len - 1);
+        let cur_key = sorted[cur].0;
+        if cur_key == target {
+            *cursor = cur + 1;
+            return sorted[cur].1;
+        }
+        if target > cur_key {
+            let mut i = cur + 1;
+            let limit = (i + 8).min(sorted_len);
+            while i < limit && sorted[i].0 < target {
+                i += 1;
+            }
+            if i < sorted_len && sorted[i].0 == target {
+                *cursor = i + 1;
+                return sorted[i].1;
+            }
+            if i == sorted_len || sorted[i].0 > target {
+                *cursor = i;
+            } else {
+                match sorted[i..].binary_search_by_key(&target, |&(k, _)| k) {
+                    Ok(off) => {
+                        let idx = i + off;
+                        *cursor = idx + 1;
+                        return sorted[idx].1;
+                    }
+                    Err(off) => *cursor = i + off,
+                }
+            }
+        } else {
+            match sorted[..cur].binary_search_by_key(&target, |&(k, _)| k) {
+                Ok(idx) => {
+                    *cursor = idx + 1;
+                    return sorted[idx].1;
+                }
+                Err(idx) => *cursor = idx,
+            }
+        }
+    }
+    if sorted_len < prev.len() {
+        prev[sorted_len..]
+            .iter()
+            .find(|&&(k, _)| k == target)
+            .map_or(BoxLayout::ZERO, |&(_, b)| b)
+    } else {
+        BoxLayout::ZERO
+    }
+}
+
+impl PrevBoxesCursor<'_> {
+    /// Looks up `slot`'s pre-commit `BoxLayout`, matching [`LayoutStore::prev_box_layout`].
+    #[inline]
+    pub fn prev_box_layout(&mut self, slot: SlotId) -> BoxLayout {
+        if !self.boxes_clean || !self.store.is_box_written(slot) {
+            return self.store.try_box_layout(slot);
+        }
+        self.prev_box_layout_written(slot)
+    }
+
+    /// Looks up `slot`'s pre-commit `BoxLayout` when the caller has already verified
+    /// `boxes_clean_since_apply()` and `is_box_written(slot)`.
+    #[inline]
+    pub fn prev_box_layout_written(&mut self, slot: SlotId) -> BoxLayout {
+        debug_assert!(self.boxes_clean && self.store.is_box_written(slot));
+        lookup_prev_with_cursor(&self.prev, self.sorted_len, &mut self.cursor, slot.0)
+    }
+}
 
 impl LayoutStore {
     /// Number of currently mounted slots (excludes detached `PARKED` / `PARKED_STAGED` slots).
@@ -244,6 +339,33 @@ impl LayoutStore {
         self.prev_boxes_sorted_len.set(prev.len());
         prev.binary_search_by_key(&target, |&(k, _)| k)
             .map_or(BoxLayout::ZERO, |i| prev[i].1)
+    }
+
+    /// Opens a monotonic cursor borrowing `prev_boxes` once across a scan, matching
+    /// [`Self::prev_box_layout`] while keeping `CommitPhase::PartialFlattening` append-only.
+    #[doc(hidden)]
+    #[inline]
+    pub fn prev_boxes_cursor(&self) -> PrevBoxesCursor<'_> {
+        let boxes_clean = self.boxes_clean_since_apply;
+        if boxes_clean && self.phase != CommitPhase::PartialFlattening {
+            let needs_sort =
+                self.prev_boxes.borrow().len() - self.prev_boxes_sorted_len.get() > 16;
+            if needs_sort {
+                let mut prev = self.prev_boxes.borrow_mut();
+                prev.sort_unstable_by_key(|&(k, _)| k);
+                self.prev_boxes_sorted_len.set(prev.len());
+            }
+        }
+        let prev = Ref::map(self.prev_boxes.borrow(), Vec::as_slice);
+        let sorted_len = self.prev_boxes_sorted_len.get();
+        PrevBoxesCursor { store: self, prev, sorted_len, cursor: 0, boxes_clean }
+    }
+
+    /// Whether any retired-slot box snapshots are queued since the last `clear_box_written`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn has_retired_boxes(&self) -> bool {
+        !self.retired_boxes.borrow().is_empty()
     }
 
     #[inline]
@@ -822,5 +944,98 @@ mod tests {
         assert_eq!(after, vec![slots[20].0, slots[30].0]);
         assert!(!st.is_box_written(slots[25]));
         assert!(st.prev_box_layout(slots[20]).bit_eq(&saved_box(slots[20])));
+    }
+
+    #[test]
+    fn prev_boxes_cursor_matches_prev_box_layout_across_orders_tail_sort_and_partial() {
+        let check_all = |st: &LayoutStore, query: &[SlotId]| {
+            let mut cur = st.prev_boxes_cursor();
+            for &slot in query {
+                let expected = st.prev_box_layout(slot);
+                assert!(cur.prev_box_layout(slot).bit_eq(&expected));
+                if st.boxes_clean_since_apply() && st.is_box_written(slot) {
+                    assert!(cur.prev_box_layout_written(slot).bit_eq(&expected));
+                }
+            }
+        };
+
+        // 1. `!boxes_clean_since_apply` returns current `boxes[slot]`.
+        let mut dirty = LayoutStore::new();
+        dirty.begin_commit();
+        let m = dirty.begin_children();
+        let (s0, _) = dirty.sync_node(
+            1,
+            0,
+            LayoutStyle::rune_base(FlexDirection::Row),
+            None,
+            false,
+            m,
+            false,
+        );
+        dirty.finish_flatten();
+        dirty.boxes[s0.0 as usize] = saved_box(s0);
+        assert!(!dirty.boxes_clean_since_apply());
+        assert!(!dirty.has_retired_boxes());
+        check_all(&dirty, &[s0, SlotId(999)]);
+
+        // 2. Sorted prefix + exact 16-item unsorted tail (must not sort) + missing & unwritten slots.
+        let (mut st, slots) = make_store(64);
+        assert!(!st.has_retired_boxes());
+        for i in (2..=40).step_by(2) {
+            write_slot(&mut st, slots[i]);
+        }
+        assert_eq!(st.prev_boxes_sorted_len.get(), 20);
+        write_slot(&mut st, slots[1]);
+        for i in 41..56 {
+            write_slot(&mut st, slots[i]);
+        }
+        // Marked written as new without a `prev_boxes` entry -> must resolve to `ZERO`.
+        st.mark_new_box_written(slots[60].0 as usize);
+        assert_eq!(st.prev_boxes.borrow().len() - st.prev_boxes_sorted_len.get(), 16);
+
+        let mixed = [
+            slots[2],
+            slots[4],
+            slots[3],
+            slots[30], // gap > 8 triggers binary search
+            slots[30], // duplicate query triggers backward search
+            slots[1],  // in unsorted tail
+            slots[55], // end of unsorted tail
+            slots[60], // written without prev entry -> ZERO
+            slots[61], // unwritten -> saved_box
+            slots[0],  // jump to start (unwritten)
+            slots[40],
+            SlotId(999),
+        ];
+        check_all(&st, &slots);
+        check_all(&st, &mixed);
+        assert_eq!(st.prev_boxes_sorted_len.get(), 20);
+
+        // 3. 17th tail item triggers a single sort in `prev_boxes_cursor` without `BorrowMutError`.
+        write_slot(&mut st, slots[56]);
+        check_all(&st, &mixed);
+        assert_eq!(st.prev_boxes_sorted_len.get(), st.prev_boxes.borrow().len());
+        assert!(st.prev_boxes.borrow().windows(2).all(|w| w[0].0 < w[1].0));
+        check_all(&st, &slots);
+
+        // 4. `PartialFlattening` keeps `prev_boxes` append-only and unsorted past 16 tail items.
+        let (mut st, slots) = make_store(48);
+        write_slot(&mut st, slots[20]);
+        write_slot(&mut st, slots[30]);
+        st.begin_partial_commit([slots[0]]);
+        write_slot(&mut st, slots[25]);
+        for i in 1..=17 {
+            write_slot(&mut st, slots[i]);
+        }
+        let head: Vec<u32> = st.prev_boxes.borrow()[..3].iter().map(|&(k, _)| k).collect();
+        check_all(&st, &slots);
+        check_all(&st, &[slots[30], slots[25], slots[1], slots[17], slots[40], slots[20]]);
+        assert_eq!(st.prev_boxes_sorted_len.get(), 2);
+        assert_eq!(
+            st.prev_boxes.borrow()[..3].iter().map(|&(k, _)| k).collect::<Vec<_>>(),
+            head
+        );
+        st.abort_partial_commit();
+        check_all(&st, &[slots[20], slots[25], slots[30], slots[40]]);
     }
 }

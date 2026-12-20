@@ -234,6 +234,7 @@ impl Node {
     /// Zero-allocation placeholder left in `self.nodes` when a committing pass moves a
     /// `same_path` memo-reused node into the new `nodes` slice. Retains the last commit's
     /// identity, parent index, geometry and track flags that `apply` and retry restoration read.
+    #[inline]
     #[doc(hidden)] pub fn moved_stub(old: &Self) -> Self {
         Node {
             id: old.id,
@@ -368,10 +369,18 @@ impl Node {
     }
 
     /// Whether its text is a secret: marked secure, redacted, or a secure field.
+    #[inline]
     #[doc(hidden)] pub fn is_secure(&self) -> bool {
-        self.cold.get().is_some_and(|c| c.a11y.secure)
-            || self.text().is_some_and(|t| t.redacted)
-            || self.input.as_ref().is_some_and(|i| i.edit.is_secure())
+        let Some(ex) = self.cold.extra() else {
+            return false;
+        };
+        ex.cold.get().is_some_and(|c| {
+            c.a11y.secure
+                || c.rare
+                    .get()
+                    .and_then(|r| r.input.as_deref())
+                    .is_some_and(|i| i.edit.is_secure())
+        }) || ex.text.as_ref().is_some_and(|t| t.spec.redacted)
     }
     /// Whether this node's laid-out text holds unmasked secret plaintext rather than plain
     /// non-secret text or a hidden bullet mask.
