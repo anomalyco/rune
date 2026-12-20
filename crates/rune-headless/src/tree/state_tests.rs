@@ -651,3 +651,127 @@ fn right_and_left_arrow_navigation_stays_within_branch_when_children_or_parent_d
     assert_eq!(nested.handle_key_with_default_labels(&key(Key::Left), &mut tx), TreeKey::Handled);
     assert_eq!(nested.cursor(), Some("gp"));
 }
+
+#[test]
+fn expand_to_and_reveal_preserve_visible_version_when_unchanged() {
+    let mut st = TreeState::new();
+    for (parent, id, branch) in [
+        (None, "a", true),
+        (Some("a"), "b", true),
+        (Some("b"), "c", false),
+        (Some("b"), "d", false),
+        (None, "e", false),
+    ] {
+        assert!(st.insert(parent, id.to_owned(), branch));
+    }
+
+    let v0 = st.visible_version();
+    st.expand_to("c");
+    assert!(st.is_expanded("a") && st.is_expanded("b"));
+    assert_eq!(st.visible_row("c"), Some(2));
+    let v1 = st.visible_version();
+    assert_ne!(v1, v0);
+
+    // Sibling under already-open ancestors, root leaf, and missing key keep the cached version.
+    st.expand_to("d");
+    assert_eq!(st.visible_version(), v1);
+    assert_eq!(st.visible_row("d"), Some(3));
+    st.expand_to("e");
+    st.expand_to("missing");
+    assert_eq!(st.visible_version(), v1);
+
+    // `reveal` keeps the version when already visible, and rebuilds after collapsing an ancestor.
+    let mut tx = Tx::default();
+    assert!(st.reveal("d", &mut tx));
+    assert_eq!(st.cursor(), Some("d"));
+    assert_eq!(st.visible_version(), v1);
+    assert!(!st.reveal("missing", &mut tx));
+    assert_eq!(st.visible_version(), v1);
+
+    // Collapse grandparent while keeping inner parent open so `expand_to` must not stop early.
+    st.set_expanded("a", false);
+    assert_eq!(st.visible_row("c"), None);
+    let v2 = st.visible_version();
+    assert_ne!(v2, v1);
+    assert!(st.reveal("c", &mut tx));
+    assert!(st.is_expanded("a") && st.is_expanded("b"));
+    assert_eq!(st.visible_row("c"), Some(2));
+    let v3 = st.visible_version();
+    assert_ne!(v3, v2);
+
+    // No-op `set_expanded` and `expand_all` keep `visible_version`; re-closing still hoists.
+    st.set_expanded("a", true);
+    st.expand_all();
+    assert_eq!(st.visible_version(), v3);
+    st.set_expanded("b", false);
+    let v4 = st.visible_version();
+    assert_ne!(v4, v3);
+    st.select("c");
+    st.set_expanded("b", false);
+    assert_eq!(st.cursor(), Some("b"));
+    assert_eq!(st.visible_version(), v4);
+
+    // A no-op `expand_to` does not clear or mask a pending rebuild left by an earlier mutation.
+    st.expand_to("c");
+    let v5 = st.visible_version();
+    assert!(st.insert(Some("b"), "f".into(), false));
+    assert!(st.visible.borrow().is_none());
+    st.expand_to("f");
+    assert!(st.visible.borrow().is_none());
+    assert_ne!(st.visible_version(), v5);
+    assert_eq!(st.visible_row("f"), Some(4));
+}
+
+#[test]
+fn filtered_expand_to_skips_rebuild_when_visible_and_persists_open_state() {
+    let mut st = TreeState::new();
+    for (parent, id, branch) in [
+        (None, "a", true),
+        (Some("a"), "b", true),
+        (Some("b"), "c", false),
+        (Some("b"), "d", false),
+        (None, "e", false),
+    ] {
+        assert!(st.insert(parent, id.to_owned(), branch));
+    }
+
+    // Filter to `c` and `e` while underlying `a`/`b` start closed.
+    let ids = ["a", "b", "c", "d", "e"];
+    st.filter(&|i| matches!(ids[i], "c" | "e"));
+    assert_eq!(st.visible_row("c"), Some(2));
+    assert_eq!(st.visible_row("d"), None);
+    assert!(!st.nodes[0].open && !st.nodes[1].open);
+    let v0 = st.visible_version();
+
+    // Already-visible filtered leaf and root keep the version while persisting `node.open`.
+    st.expand_to("c");
+    st.expand_to("e");
+    assert_eq!(st.visible_version(), v0);
+    assert!(st.nodes[0].open && st.nodes[1].open);
+
+    // Expanding to a filtered-out leaf exposes it and bumps the version once.
+    st.expand_to("d");
+    assert_eq!(st.visible_row("d"), Some(3));
+    let v1 = st.visible_version();
+    assert_ne!(v1, v0);
+    st.expand_to("d");
+    assert_eq!(st.visible_version(), v1);
+
+    // Re-opening a branch collapsed inside the filter bumps the version once.
+    st.set_expanded("a", false);
+    assert_eq!(st.visible_row("d"), None);
+    let v2 = st.visible_version();
+    assert_ne!(v2, v1);
+    st.expand_to("d");
+    assert_eq!(st.visible_row("d"), Some(3));
+    let v3 = st.visible_version();
+    assert_ne!(v3, v2);
+    st.expand_to("d");
+    assert_eq!(st.visible_version(), v3);
+
+    // Clearing the filter keeps the persisted ancestor expansion for `c` and `d`.
+    st.clear_filter();
+    assert!(st.is_expanded("a") && st.is_expanded("b"));
+    assert_eq!(st.visible_row("c"), Some(2));
+    assert_eq!(st.visible_row("d"), Some(3));
+}
