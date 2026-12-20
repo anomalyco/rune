@@ -354,6 +354,14 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         self.map.get(key).map(|s| &s.value)
     }
 
+    /// Returns a reference to the stored key equal to `key` without counting it as used.
+    pub(crate) fn get_key<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<&K>
+    where
+        K: Borrow<Q>,
+    {
+        self.map.get_key_value(key).map(|(k, _)| k)
+    }
+
     /// Drops `key`, returning whether it was there.
     pub(crate) fn remove<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> bool
     where

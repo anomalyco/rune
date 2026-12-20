@@ -115,7 +115,7 @@ fn cache_budget_counts_actual_ast_heap_bytes_and_enforces_cap() {
     for i in 0..8 {
         commit();
         let s: String = (0..60).map(|j| format!("doc {i} para {j} **bold** `x`\n\n")).collect();
-        let parsed = parse_full(&s, super::parser::parse_doc_with_refs, false, Dialect::default(), None);
+        let parsed = parse_full(&s, super::parser::parse_doc_with_refs, false, Dialect::default(), None, true);
         let key = CacheKey::new(s.into(), Dialect::default(), None, i as u64);
         let b = bytes::parsed_heap_bytes(&key, &parsed);
         evict_test.docs.insert(key, parsed, b);
@@ -167,7 +167,7 @@ fn cache_recent_ring_trims_oversized_capacity_on_trim_and_rest() {
     let dialect = Dialect::default();
     for i in 0..8 {
         let s = format!("recent ring probe {i}");
-        let parsed = parse_full(&s, super::parser::parse_doc_with_refs, false, dialect, None);
+        let parsed = parse_full(&s, super::parser::parse_doc_with_refs, false, dialect, None, true);
         let mut h = FxStreamHasher::new();
         write_src_bytes(&mut h, s.as_bytes());
         let hash = finish_key_hash(&h, dialect, None);
@@ -195,7 +195,7 @@ fn cache_recent_ring_trims_oversized_capacity_on_trim_and_rest() {
 
 fn insert_weighted_doc(cache: &mut Cache, src: &str, weight: usize) -> Rc<str> {
     let dialect = Dialect::default();
-    let parsed = parse_full(src, super::parser::parse_doc_with_refs, false, dialect, None);
+    let parsed = parse_full(src, super::parser::parse_doc_with_refs, false, dialect, None, true);
     let mut h = FxStreamHasher::new();
     write_src_bytes(&mut h, src.as_bytes());
     let hash = finish_key_hash(&h, dialect, None);
@@ -301,6 +301,105 @@ fn unchanged_markdown_rebuild_after_rest_hits_root_memo() {
             assert_eq!(crate::syntax::cache_stats(), (0, 0), "unchanged rebuild after rest must not re-highlight");
             assert_eq!(crate::syntax::shared_span_cache_stats(), (0, 0, 0));
         }
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn lazy_meta_materializes_on_demand_extend_and_updates_budget_and_rest() {
+    std::thread::spawn(|| {
+        let mut rt =
+            rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+        rt.invalidate();
+        rt.frame(0.01);
+
+        let dialect = Dialect::default();
+        let src: String = (0..40)
+            .map(|i| format!("Paragraph {i} with **bold** and [link {i}](https://example.test/{i}).\n\n"))
+            .collect();
+
+        // 1. `need_meta = false` omits `PreBlock` metadata and records `meta_bytes == 0`.
+        let (doc_lazy, meta_lazy) = doc_cached_for_render(&src, dialect, None, false);
+        assert_eq!(doc_lazy.0.len(), 40);
+        assert!(meta_lazy.is_empty());
+        let without_meta = CACHE.with_borrow(|c| {
+            let entry = c.peek(&src, dialect).expect("cached lazy entry");
+            assert!(entry.meta.is_empty());
+            assert_eq!(entry.meta_bytes, 0);
+            let exp = c.expected_bytes(&src, dialect).expect("expected bytes");
+            assert_eq!(c.docs.bytes(), exp);
+            assert_eq!(c.docs.gauge_bytes(), exp + c.docs.table_bytes());
+            exp
+        });
+
+        // 2. A subsequent `doc_cached_with_meta` hits the cache without re-parsing, materializes
+        // exact `PreBlock` metadata, and updates both `Budget::bytes` and the gauge lease.
+        let p0 = parses();
+        let (doc_full, meta_full) = doc_cached_with_meta(&src, dialect);
+        assert_eq!(parses(), p0, "meta upgrade must hit existing cache entry without re-parsing");
+        assert_eq!(meta_full.len(), doc_full.0.len());
+        for (i, b) in doc_full.0.iter().enumerate() {
+            let fresh = super::super::memo::precompute_block(b, doc_full.4.get(i));
+            assert_eq!(meta_full[i].digest, fresh.digest, "meta digest mismatch at block {i}");
+        }
+        let with_meta = CACHE.with_borrow(|c| {
+            let mut entry = c.peek(&src, dialect).expect("upgraded entry").clone();
+            assert_eq!(entry.meta.len(), doc_full.0.len());
+            assert!(entry.meta_bytes > 0);
+            assert!(!entry.ensure_meta(), "ensure_meta must be idempotent once populated");
+            let exp = c.expected_bytes(&src, dialect).expect("expected upgraded bytes");
+            assert!(exp > without_meta + 128, "upgraded entry must charge meta bytes: {without_meta} -> {exp}");
+            assert_eq!(c.docs.bytes(), exp);
+            assert_eq!(c.docs.gauge_bytes(), exp + c.docs.table_bytes());
+            exp
+        });
+
+        // 3. Extending a deferred `need_meta = false` prefix materializes metadata cleanly.
+        let prefix = "Alpha paragraph.\n\nBeta paragraph.\n\n";
+        let extended = format!("{prefix}Gamma paragraph.\n\n");
+        let (_, pm) = doc_cached_for_render(prefix, dialect, None, false);
+        assert!(pm.is_empty());
+        let (ed, em) = doc_cached_for_render(&extended, dialect, None, false);
+        let fresh_ext = super::super::parser::parse_doc_with(&extended, dialect);
+        assert_eq!(*ed.0, fresh_ext.0);
+        assert_eq!(em.len(), ed.0.len());
+        for (i, b) in ed.0.iter().enumerate() {
+            assert_eq!(em[i].digest, super::super::memo::precompute_block(b, ed.4.get(i)).digest);
+        }
+        CACHE.with_borrow(|c| {
+            let expected_sum: usize =
+                [src.as_str(), prefix, extended.as_str()].into_iter().filter_map(|s| c.expected_bytes(s, dialect)).sum();
+            assert_eq!(c.docs.bytes(), expected_sum);
+            assert_eq!(c.docs.gauge_bytes(), expected_sum + c.docs.table_bytes());
+        });
+
+        // 4. `Cache::rest()` keeps a deferred entry that fits under the docs budget and evicts it
+        // once `ensure_meta()` pushes its tracked weight past `docs_bytes`.
+        let target = without_meta + (with_meta - without_meta) / 2;
+        let mut bounded = Cache::new((target * 4) / 3);
+        let mut parsed = parse_full(&src, super::super::parser::parse_doc_with_refs, false, dialect, None, false);
+        assert!(parsed.meta.is_empty());
+        let mut h = FxStreamHasher::new();
+        write_src_bytes(&mut h, src.as_bytes());
+        let key = CacheKey::new(copy_src_rc(&src), dialect, None, finish_key_hash(&h, dialect, None));
+        let b_no_meta = bytes::parsed_heap_bytes(&key, &parsed);
+        bounded.docs.insert(key.clone(), parsed.clone(), b_no_meta);
+        bounded.max_len = src.len();
+        bounded.rest();
+        assert!(bounded.peek(&src, dialect).is_some(), "deferred entry below limit must survive rest()");
+        assert_eq!(bounded.docs.bytes(), b_no_meta);
+        assert_eq!(bounded.docs.gauge_bytes(), b_no_meta + bounded.docs.table_bytes());
+
+        assert!(parsed.ensure_meta());
+        let b_with_meta = bytes::parsed_heap_bytes(&key, &parsed);
+        assert!(b_with_meta > b_no_meta);
+        bounded.docs.insert(key, parsed, b_with_meta);
+        assert_eq!(bounded.docs.bytes(), b_with_meta);
+        assert_eq!(bounded.docs.gauge_bytes(), b_with_meta + bounded.docs.table_bytes());
+        bounded.rest();
+        assert!(bounded.peek(&src, dialect).is_none(), "upgraded oversized entry must evict on rest()");
+        assert_eq!((bounded.docs.bytes(), bounded.docs.gauge_bytes(), bounded.max_len), (0, 0, 0));
     })
     .join()
     .unwrap();

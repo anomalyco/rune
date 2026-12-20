@@ -219,7 +219,27 @@ fn trim_rc_vec_slack<T>(rc: &mut Rc<Vec<T>>) {
     }
 }
 
+fn build_meta(blocks: &[Block], maps: &[BlockMap]) -> (Vec<Rc<super::memo::PreBlock>>, usize) {
+    let meta: Vec<Rc<super::memo::PreBlock>> =
+        blocks.iter().enumerate().map(|(i, b)| super::memo::precompute_block(b, maps.get(i))).collect();
+    let meta_bytes: usize = meta.iter().map(|p| p.heap_bytes()).sum();
+    (meta, meta_bytes)
+}
+
 impl Parsed {
+    /// Materializes precomputed [`PreBlock`](super::memo::PreBlock) metadata when it was omitted
+    /// by a `need_meta = false` parse. Returns `true` if metadata was populated.
+    pub(super) fn ensure_meta(&mut self) -> bool {
+        let (blocks, _, _, _, maps) = &self.doc;
+        if self.meta.len() == blocks.len() {
+            return false;
+        }
+        let (meta, meta_bytes) = build_meta(blocks, maps);
+        self.meta = Rc::new(meta);
+        self.meta_bytes = meta_bytes;
+        true
+    }
+
     /// Releases excess capacity (> 25% slack) on uniquely owned top-level vectors while idle
     /// without cloning shared `Rc`s or invalidating cached content.
     pub(super) fn trim_slack(&mut self) {
@@ -401,20 +421,36 @@ pub fn parse_cached(src: &str) -> Rc<Vec<Block>> { doc_cached(src).0 }
 
 /// [`parse_with`] memoised by `(src, dialect)` on this thread, sharing the parse cache with
 /// [`Markdown`], [`find_with`], and [`Rendered::new_with`].
-pub fn parse_cached_with(src: &str, dialect: Dialect) -> Rc<Vec<Block>> { doc_cached_with_meta(src, dialect).0.0 }
+pub fn parse_cached_with(src: &str, dialect: Dialect) -> Rc<Vec<Block>> {
+    doc_cached_for_render(src, dialect, None, false).0.0
+}
 
 /// [`parse_with_transform`] memoised by `(src, dialect, transform)` on this thread, sharing the
 /// parse cache with [`Markdown`], [`find_with_transform`], and [`Rendered::new_with_transform`].
 pub fn parse_cached_with_transform(src: &str, dialect: Dialect, transform: &InputTransform) -> Rc<Vec<Block>> {
-    doc_cached_with_transform(src, dialect, Some(transform)).0.0
+    doc_cached_for_render(src, dialect, Some(transform), false).0.0
 }
 
-pub(super) fn doc_cached(src: &str) -> Doc { doc_cached_with_meta(src, Dialect::default()).0 }
+pub(super) fn doc_cached(src: &str) -> Doc { doc_cached_for_render(src, Dialect::default(), None, false).0 }
 
-pub(super) fn doc_cached_with_meta(src: &str, dialect: Dialect) -> (Doc, Meta) { doc_cached_with_transform(src, dialect, None) }
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn doc_cached_with_meta(src: &str, dialect: Dialect) -> (Doc, Meta) {
+    doc_cached_for_render(src, dialect, None, true)
+}
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn doc_cached_with_transform(src: &str, dialect: Dialect, transform: Option<&InputTransform>) -> (Doc, Meta) {
-    let (doc, meta, _) = cached_in(&CACHE, src, super::parser::parse_doc_with_refs, false, dialect, transform);
+    doc_cached_for_render(src, dialect, transform, true)
+}
+
+pub(super) fn doc_cached_for_render(
+    src: &str,
+    dialect: Dialect,
+    transform: Option<&InputTransform>,
+    need_meta: bool,
+) -> (Doc, Meta) {
+    let (doc, meta, _) =
+        cached_in(&CACHE, src, super::parser::parse_doc_with_refs, false, dialect, transform, need_meta);
     (doc, meta)
 }
 
@@ -434,7 +470,7 @@ pub(super) fn stream_cached_with_chunks(src: &str, dialect: Dialect) -> (Doc, Me
 }
 
 pub(super) fn stream_cached_with_transform(src: &str, dialect: Dialect, transform: Option<&InputTransform>) -> (Doc, Meta, Chunks) {
-    cached_in(&STREAMS, src, super::stream::parse_streaming_with_refs, true, dialect, transform)
+    cached_in(&STREAMS, src, super::stream::parse_streaming_with_refs, true, dialect, transform, true)
 }
 
 fn cached_in(
@@ -444,6 +480,7 @@ fn cached_in(
     streaming: bool,
     dialect: Dialect,
     transform: Option<&InputTransform>,
+    need_meta: bool,
 ) -> (Doc, Meta, Chunks) {
     let transform_id = transform.map(InputTransform::id);
     let mut candidates = Candidates::new();
@@ -452,8 +489,27 @@ fn cached_in(
     let hit = tls.with_borrow_mut(|c| {
         if src.len() <= c.max_len {
             let lookup = c.lookup_key(src, dialect, transform_id);
-            if let Some(hit) = c.docs.get(&lookup as &dyn CacheLookup) {
-                return Some((hit.doc.clone(), hit.meta.clone(), hit.chunks.clone()));
+            let lookup_ref: &dyn CacheLookup = &lookup;
+            let hit = c.docs.get(lookup_ref).map(|p| {
+                if need_meta && p.meta.len() != p.doc.0.len() {
+                    Err(p.clone())
+                } else {
+                    Ok((p.doc.clone(), p.meta.clone(), p.chunks.clone()))
+                }
+            });
+            match hit {
+                Some(Ok(out)) => return Some(out),
+                Some(Err(mut parsed)) => {
+                    parsed.ensure_meta();
+                    if let Some(existing_key) = c.docs.get_key(lookup_ref).cloned() {
+                        let new_bytes = bytes::parsed_heap_bytes(&existing_key, &parsed);
+                        if c.docs.insert(existing_key, parsed.clone(), new_bytes) {
+                            c.trim_recent();
+                        }
+                    }
+                    return Some((parsed.doc, parsed.meta, parsed.chunks));
+                }
+                None => {}
             }
         }
         // Sort matching recent indices by descending length before verifying `starts_with`.
@@ -504,25 +560,32 @@ fn cached_in(
     // Run any user-supplied transform and parsing outside the TLS `RefCell` borrow so re-entrant
     // cache reads inside a transform closure cannot panic on double-borrow.
     let parsed = extend
-        .and_then(|(owned, plan)| match plan {
-            ExtendPlan::DeepTail { base_len, cut_start, min_cols, cut_fallback } => {
-                if transform.is_some_and(|t| !t.is_identity(&src[cut_start..])) {
-                    let (cut_idx, cut, eof_scan) = cut_fallback?;
-                    extend_owned(owned, base_len, cut_idx, cut, eof_scan, src, parse, streaming, dialect, transform, false)
-                } else {
-                    #[cfg(test)]
-                    REPARSED_BLOCKS.with(|n| n.set(n.get() + 1));
-                    Some(extend_eof_deep_tail_owned(owned, base_len, (cut_start, min_cols), src, streaming))
+        .and_then(|(mut owned, plan)| {
+            owned.ensure_meta();
+            match plan {
+                ExtendPlan::DeepTail { base_len, cut_start, min_cols, cut_fallback } => {
+                    if transform.is_some_and(|t| !t.is_identity(&src[cut_start..])) {
+                        let (cut_idx, cut, eof_scan) = cut_fallback?;
+                        extend_owned(
+                            owned, base_len, cut_idx, cut, eof_scan, src, parse, streaming, dialect, transform, false,
+                        )
+                    } else {
+                        #[cfg(test)]
+                        REPARSED_BLOCKS.with(|n| n.set(n.get() + 1));
+                        Some(extend_eof_deep_tail_owned(owned, base_len, (cut_start, min_cols), src, streaming))
+                    }
+                }
+                ExtendPlan::TableTail { base_len, open, eof_scan } => {
+                    table_tail::extend_table_tail_owned(owned, base_len, open, eof_scan, src, parse, streaming, dialect)
+                }
+                ExtendPlan::Cut { base_len, cut_idx, cut, eof_scan } => {
+                    extend_owned(
+                        owned, base_len, cut_idx, cut, eof_scan, src, parse, streaming, dialect, transform, false,
+                    )
                 }
             }
-            ExtendPlan::TableTail { base_len, open, eof_scan } => {
-                table_tail::extend_table_tail_owned(owned, base_len, open, eof_scan, src, parse, streaming, dialect)
-            }
-            ExtendPlan::Cut { base_len, cut_idx, cut, eof_scan } => {
-                extend_owned(owned, base_len, cut_idx, cut, eof_scan, src, parse, streaming, dialect, transform, false)
-            }
         })
-        .unwrap_or_else(|| parse_full(src, parse, streaming, dialect, transform));
+        .unwrap_or_else(|| parse_full(src, parse, streaming, dialect, transform, need_meta));
     tls.with_borrow_mut(|c| {
         // A stream's earlier strings are dead once it grows, unless something drew one this
         // commit; skip entries already dropped above to avoid redundant lookups.
@@ -556,6 +619,7 @@ fn parse_full(
     streaming: bool,
     dialect: Dialect,
     transform: Option<&InputTransform>,
+    need_meta: bool,
 ) -> Parsed {
     #[cfg(test)]
     PARSES.with(|p| p.set((p.get().0 + 1, p.get().1)));
@@ -577,10 +641,8 @@ fn parse_full(
     trim_vec(&mut maps, streaming);
     #[cfg(test)]
     REPARSED_BLOCKS.with(|n| n.set(n.get() + blocks.len()));
-    let meta: Vec<Rc<super::memo::PreBlock>> =
-        blocks.iter().enumerate().map(|(i, b)| super::memo::precompute_block(b, maps.get(i))).collect();
+    let (meta, meta_bytes) = if need_meta || streaming { build_meta(&blocks, &maps) } else { (Vec::new(), 0) };
     let ast_bytes = bytes::doc_ast_bytes(&blocks, &maps, &sources);
-    let meta_bytes: usize = meta.iter().map(|p| p.heap_bytes()).sum();
     let mut chunks = super::render::ChunkIndex::default();
     if streaming { chunks.sync(0, &blocks, &meta, &sources, &tasks, &maps); }
     let eof_deep_tail = if !edited { detect_eof_deep_tail(src, &blocks, &maps) } else { None };

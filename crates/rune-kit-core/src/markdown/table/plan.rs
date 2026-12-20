@@ -56,7 +56,7 @@ impl Markdown {
     /// prose before scrolling long words.
     pub fn table_plan(self, block_index: usize, style: &MarkdownStyle) -> Option<TablePlan> {
         let src = self.src.as_str();
-        let (doc, meta, _, _, keys) = self.prepare_document(src, false);
+        let (doc, meta, _, _, keys) = self.prepare_document(src, false, true);
         let data = rows(&doc, &meta, block_index)?;
         let key = if keys.is_empty() {
             format!("b{block_index}")

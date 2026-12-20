@@ -108,6 +108,9 @@ pub(super) struct Renderer<'a> {
     /// Whether this non-streaming render settles a document whose trailing paragraph was already
     /// laid out under `ParaJustify::Greedy` while streaming in this runtime.
     pub(super) settled_greedy_tail: bool,
+    /// Whether nested `rune::memo::cached` entries are reachable across frames (false for
+    /// non-windowed, non-stable documents already wrapped in the outer whole-document digest memo).
+    pub(super) allow_inner_memo: bool,
     /// 4-slot per-draw cache of settled inline-code [`PadStyle`] keyed by `(font, MetricsKey)`.
     pub(super) pad_cache: PadCache,
 }
@@ -377,6 +380,23 @@ pub(super) fn finish_view_doc_id((scope, row, ord): (u64, u64, u32)) -> u64 {
     hash_of((4u8, scope, row, ord))
 }
 
+/// Formats an ASCII `<prefix><n>` key into a caller-provided stack buffer without allocating.
+#[inline]
+pub(super) fn fmt_prefixed_usize(buf: &mut [u8; 24], prefix: u8, mut n: usize) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    i -= 1;
+    buf[i] = prefix;
+    std::str::from_utf8(&buf[i..]).expect("ASCII key")
+}
+
 /// A renderer over `cfg` and `style` for tests: the per-draw state a real draw starts empty.
 #[cfg(test)]
 pub(super) fn test_renderer<'a>(
@@ -405,6 +425,7 @@ pub(super) fn test_renderer<'a>(
         trailing_last_line: RefCell::new(None),
         flow: Cell::default(),
         settled_greedy_tail: false,
+        allow_inner_memo: true,
         pad_cache: PadCache::default(),
     }
 }

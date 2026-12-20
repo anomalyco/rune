@@ -643,7 +643,7 @@ fn verified_cache_bounds_active_rest_eviction_and_exact_gauge_accounting() {
     let dialect = Dialect::default();
     let make_entry = |src: &str, epoch: u64| -> VerifiedEntry {
         let parsed =
-            super::super::parse_full(src, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None);
+            super::super::parse_full(src, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None, true);
         VerifiedEntry { epoch, len: src.len(), parsed, backing: None }
     };
 
@@ -727,7 +727,7 @@ fn verified_cache_rest_and_trim_shrink_buffer_slack_while_keeping_active_entries
     for i in 0..15u64 {
         let s = format!("# Cold {i}\n\nParagraph {i}.");
         let parsed =
-            super::super::parse_full(&s, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None);
+            super::super::parse_full(&s, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None, true);
         let sk = VerifiedSlotKey { source_id: 1000 + i, dialect, transform_id: None };
         cache.insert(sk, VerifiedEntry { epoch: 1, len: s.len(), parsed, backing: None });
     }
@@ -738,7 +738,7 @@ fn verified_cache_rest_and_trim_shrink_buffer_slack_while_keeping_active_entries
     commit();
     let live_src = "# Active Stream\n\nStill visible at rest.";
     let mut parsed =
-        super::super::parse_full(live_src, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None);
+        super::super::parse_full(live_src, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None, true);
     Rc::get_mut(&mut parsed.doc.0).unwrap().reserve(512);
     Rc::get_mut(&mut parsed.doc.4).unwrap().reserve(512);
     Rc::get_mut(&mut parsed.meta).unwrap().reserve(512);
@@ -781,7 +781,7 @@ fn verified_cache_rest_and_trim_shrink_buffer_slack_while_keeping_active_entries
     // `SWEEP_INTERVAL` commits while keeping the entry warm and gauge accounting exact.
     let quiet_src = "# Quiet Stream\n\nFinished streaming but still within TTL.";
     let mut q_parsed =
-        super::super::parse_full(quiet_src, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None);
+        super::super::parse_full(quiet_src, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None, true);
     Rc::get_mut(&mut q_parsed.doc.0).unwrap().reserve(512);
     Rc::get_mut(&mut q_parsed.doc.4).unwrap().reserve(512);
     Rc::get_mut(&mut q_parsed.meta).unwrap().reserve(512);
@@ -833,7 +833,7 @@ fn verified_cache_wall_clock_trim_evicts_abandoned_trims_quiet_slack_and_protect
         let dialect = Dialect::default();
         let make_entry = |src: &str, reserve: usize| -> (VerifiedEntry, Option<CopySourceSnap>) {
             let mut parsed =
-                super::super::parse_full(src, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None);
+                super::super::parse_full(src, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None, true);
             let (backing, snap) = if reserve > 0 {
                 Rc::get_mut(&mut parsed.doc.0).unwrap().reserve(reserve);
                 Rc::get_mut(&mut parsed.meta).unwrap().reserve(reserve);

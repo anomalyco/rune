@@ -400,7 +400,8 @@ impl Renderer<'_> {
         }
         let mut line_start = 0usize;
         let last = src.bytes().filter(|&b| b == b'\n').count();
-        let memo_base = (open && all_hl.is_empty() && last >= DIFF_LINE_MEMO_MIN).then(|| self.base_hash());
+        let memo_base =
+            (self.allow_inner_memo && open && all_hl.is_empty() && last >= DIFF_LINE_MEMO_MIN).then(|| self.base_hash());
         for (n, raw_line) in src.split('\n').enumerate() {
             let raw_len = raw_line.len();
             let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);

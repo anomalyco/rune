@@ -371,7 +371,7 @@ impl Renderer<'_> {
         style: impl FnOnce(El) -> El,
         build: impl FnOnce() -> El,
     ) -> El {
-        match settled.then(digest).flatten() {
+        match (settled && self.allow_inner_memo).then(digest).flatten() {
             Some(digest) => rune::memo::cached(digest, || {
                 super::memo::note_block_build();
                 style(build())
@@ -726,7 +726,7 @@ impl Renderer<'_> {
             // Under WidestFirst, every cell grows from zero at one rate up to its natural width so
             // flex freezing gives short columns their content's width first; in a full-width table,
             // hidden gaps with proportional growth hand out any width left after every cell stops.
-            let cell = col().key(rows::fmt_prefixed_usize(&mut key_buf, b'c', j)).role(cell_role).column_index(j + 1);
+            let cell = col().key(render::fmt_prefixed_usize(&mut key_buf, b'c', j)).role(cell_role).column_index(j + 1);
             let cell = match (widths.and_then(|w| w.get(j)), full, self.scroll_wide, widest_first) {
                 (Some(w), ..) => cell.w(*w),
                 (None, false, _, true) => cell.grow(1.0).min_w(*min).max_w(natural.max(*min)),

@@ -1,9 +1,8 @@
 //! Explicit stack for rendering nested blocks, block quotes and lists.
 
-use super::window::default_block_key_cow;
 use super::{cap_prose_width, is_prose_block, list_container, list_item_gap, list_real_count};
 use crate::markdown::render::chunks::{BlockCursor, LEAF_SIZE, note_memo_lookup};
-use crate::markdown::render::{Flow, Lead, Renderer, collapsed};
+use crate::markdown::render::{Flow, Lead, Renderer, collapsed, fmt_prefixed_usize};
 use crate::markdown::{Block, BlockMap, MarkdownStyle, QuoteFrame, TaskState, bidi, memo, plain};
 use rune::{El, col, el, row};
 use std::borrow::Cow;
@@ -49,12 +48,27 @@ fn push_child_hinted(parent: &mut El, child: El, remaining: usize) {
     parent.push_child(child);
 }
 
+pub(super) enum BlockKey {
+    Default(usize),
+    Custom(String),
+}
+
+impl BlockKey {
+    #[inline]
+    fn as_str<'a>(&'a self, buf: &'a mut [u8; 24]) -> &'a str {
+        match self {
+            Self::Default(i) => fmt_prefixed_usize(buf, b'b', *i),
+            Self::Custom(s) => s.as_str(),
+        }
+    }
+}
+
 fn finish_block_el(
     child_el: El,
     dir: Option<rune::Direction>,
     prose_width: Option<f32>,
     prose_center: bool,
-    key: Cow<'static, str>,
+    key: &str,
     top: f32,
 ) -> El {
     let drawn = if child_el.key_ref().is_some() {
@@ -84,7 +98,7 @@ pub(super) enum RenderFrame<'a> {
         after_heading: bool,
         last_dir: Option<rune::Direction>,
         col: El,
-        pending: Option<(Cow<'static, str>, f32, bool, bool, Option<rune::Direction>)>,
+        pending: Option<(BlockKey, f32, bool, bool, Option<rune::Direction>)>,
     },
     Quote {
         quote_block: &'a Block,
@@ -332,15 +346,16 @@ impl Renderer<'_> {
             match top_frame {
                 RenderFrame::Blocks { blocks, pre, maps, names, base_idx, top_level, trailing_end, trailing_row: _, in_item, open_tail, allow_memo, idx, prev_mb, after_heading, last_dir, col: cur_col, pending } => {
                     if let Some(child_el) = ret.take() {
-                        let (key, top, prose, cap_prose, own) = pending.take().unwrap();
+                        let (key_slot, top, prose, cap_prose, own) = pending.take().unwrap();
                         let dir = prose.then(|| own.or(*last_dir)).flatten();
                         if own.is_some() { *last_dir = own; }
+                        let mut key_buf = [0u8; 24];
                         let drawn = finish_block_el(
                             child_el,
                             dir,
                             self.s.prose_width.filter(|_| cap_prose),
                             self.s.prose_center,
-                            key,
+                            key_slot.as_str(&mut key_buf),
                             top,
                         );
                         push_child_hinted(cur_col, drawn, blocks.len().saturating_sub(idx.saturating_sub(1)));
@@ -380,13 +395,15 @@ impl Renderer<'_> {
                         if *top_level {
                             self.current_top_block.set(abs_i);
                         }
-                        let key = if names.is_empty() {
-                            default_block_key_cow(abs_i)
+                        let key_slot = if names.is_empty() {
+                            BlockKey::Default(abs_i)
                         } else {
-                            Cow::Owned(std::mem::take(&mut names[i]))
+                            BlockKey::Custom(std::mem::take(&mut names[i]))
                         };
+                        let mut key_buf = [0u8; 24];
+                        let key = key_slot.as_str(&mut key_buf);
                         if *top_level && self.on_task.is_some() && !self.tasks_read_only {
-                            self.current_block_key.replace(Rc::from(&*key));
+                            self.current_block_key.replace(Rc::from(key));
                         }
                         if abs_i > 0 { self.flow.set(Flow { lead: None, ..self.flow.get() }); }
                         let map = maps_slice.get(i).unwrap_or(EMPTY);
@@ -413,7 +430,7 @@ impl Renderer<'_> {
                             let (src_at, src_n) = (self.next_source.get(), pb.map_or_else(|| memo::source_count(b), |p| p.src_n() as usize));
                             let (diff_at, diff_n) = (self.next_diff.get(), pb.map_or_else(|| memo::diff_count(b), |p| p.diff_n() as usize));
                             let (task_at, task_n) = (self.next_task.get(), pb.map_or_else(|| memo::task_count(b), |p| p.task_n() as usize));
-                            if let Some(digest) = self.settled_block_digest(b, pb, map, &key, top, dir, cap_prose, (src_at, src_n), (task_at, task_n)) {
+                            if let Some(digest) = self.settled_block_digest(b, pb, map, key, top, dir, cap_prose, (src_at, src_n), (task_at, task_n)) {
                                 note_memo_lookup();
                                 let cached_el = rune::memo::cached(digest, || {
                                     memo::note_block_build();
@@ -445,7 +462,7 @@ impl Renderer<'_> {
                         let am = *allow_memo;
                         match b {
                             Block::Quote(inner) => {
-                                *pending = Some((key, top, prose, cap_prose, own));
+                                *pending = Some((key_slot, top, prose, cap_prose, own));
                                 let inner_maps = match map { BlockMap::Quote(m) => m.as_slice(), _ => &[][..] };
                                 let q = self.s.quote;
                                 let saved = self.flow.get();
@@ -457,7 +474,7 @@ impl Renderer<'_> {
                                 break;
                             }
                             Block::List { start, items } => {
-                                *pending = Some((key, top, prose, cap_prose, own));
+                                *pending = Some((key_slot, top, prose, cap_prose, own));
                                 let item_maps = match map { BlockMap::List(m) => m.as_slice(), _ => &[][..] };
                                 let saved = self.flow.get();
                                 stack.push(RenderFrame::list(self.s, own, *start, items, pb.map(memo::PreBlock::items), item_maps, saved, child_open_tail, am));
@@ -465,7 +482,7 @@ impl Renderer<'_> {
                                 break;
                             }
                             _ => {
-                                let mut child_el = self.leaf_block(b, pb, map, *top_level, child_open_tail, &key);
+                                let mut child_el = self.leaf_block(b, pb, map, *top_level, child_open_tail, key);
                                 if let (true, Block::Para(_), Some(lines)) = (child_open_tail, b, self.reveal_lines) {
                                     child_el = self.revealing(child_el, lines);
                                 }
