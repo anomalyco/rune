@@ -202,6 +202,11 @@ fn reserve_quarter_octave_slow<T>(v: &mut Vec<T>, additional: usize) {
     /// cleared when `prune_path_ids()` strips parked entries so `parked_id_count()` never hides
     /// detached `Picked` paths.
     #[doc(hidden)] pub parked_paths_exact: bool,
+    /// Cached `built_matches` result while `nodes_gen != built_nodes_gen`, cleared by
+    /// `nodes_changed` and `note_built` (fits in `parked_paths_exact`'s tail padding).
+    built_matches_cache: std::cell::Cell<Option<bool>>,
+    #[cfg(any(test, feature = "test-helpers"))]
+    built_matches_scans: std::cell::Cell<u32>,
     /// `rune.runtime.nodes` heap-breakdown lease (cold tail keeps hot fields inside `disp8`).
     nodes_gauge: procwatch::Lease,
     /// Reused pointer-dedup scratch for `retained_bytes_with_memo` so repeat `rest()` allocates 0.
@@ -393,6 +398,9 @@ impl TreeState {
             pinned_unmounted_paths: Vec::new(),
             retired_paths: Vec::new(),
             parked_paths_exact: true,
+            built_matches_cache: std::cell::Cell::new(None),
+            #[cfg(any(test, feature = "test-helpers"))]
+            built_matches_scans: std::cell::Cell::new(0),
             nodes_gauge: procwatch::Lease::empty(&NODES_GAUGE),
             seen_scratch: std::cell::RefCell::new(HashSet::default()),
         }
@@ -507,48 +515,6 @@ impl TreeState {
         self.input_indices
             .is_fresh(self.nodes_gen, &self.nodes)
             .then_some(&self.input_indices)
-    }
-
-    /// `nodes` may be replaced or their ids renumbered.
-    #[inline]
-    #[doc(hidden)] pub fn nodes_changed(&mut self) {
-        self.nodes_gen = self.nodes_gen.wrapping_add(1);
-    }
-    /// Bumped by [`Self::nodes_changed`]: unchanged, `nodes` are the nodes they were.
-    #[inline]
-    #[doc(hidden)] pub fn nodes_gen(&self) -> u64 {
-        self.nodes_gen
-    }
-
-    /// Whether `nodes` are the nodes the last build indexed its scratch by.
-    #[inline]
-    #[doc(hidden)] pub fn built_matches(&self) -> bool {
-        let same = || {
-            self.nodes
-                .iter()
-                .map(|n| n.id)
-                .eq(self.built_ids.iter().copied())
-        };
-        if self.nodes_gen == self.built_nodes_gen {
-            debug_assert!(
-                same(),
-                "nodes changed since the build without `nodes_changed`"
-            );
-            return true;
-        }
-        same()
-    }
-
-    /// A build indexed its scratch by `nodes`.
-    #[inline]
-    #[doc(hidden)] pub fn note_built(&mut self) {
-        if self.nodes_gen == self.built_nodes_gen {
-            return;
-        }
-        self.built_ids.clear();
-        reserve_quarter_octave(&mut self.built_ids, self.nodes.len());
-        self.built_ids.extend(self.nodes.iter().map(|n| n.id));
-        self.built_nodes_gen = self.nodes_gen;
     }
 
     #[inline]

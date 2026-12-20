@@ -7,10 +7,77 @@ use super::super::topo::debug_verify_topo;
 use super::super::topo::{decode, is_ancestor_or_eq, next_skip_unbounded};
 use super::{
     ChildrenIter, ChildrenRevIter, Node, NodeSlot, PreorderCursor, PreorderIter, SlotTopo,
-    TreeState, rebuild_topo,
+    TreeState, rebuild_topo, reserve_quarter_octave,
 };
 
 impl TreeState {
+    /// `nodes` may be replaced or their ids renumbered.
+    #[inline]
+    #[doc(hidden)]
+    pub fn nodes_changed(&mut self) {
+        self.nodes_gen = self.nodes_gen.wrapping_add(1);
+        *self.built_matches_cache.get_mut() = None;
+    }
+
+    /// Bumped by [`Self::nodes_changed`]: unchanged, `nodes` are the nodes they were.
+    #[inline]
+    #[doc(hidden)]
+    pub fn nodes_gen(&self) -> u64 {
+        self.nodes_gen
+    }
+
+    /// Whether `nodes` are the nodes the last build indexed its scratch by.
+    #[inline]
+    #[doc(hidden)]
+    pub fn built_matches(&self) -> bool {
+        let same = || {
+            self.nodes.len() == self.built_ids.len()
+                && self
+                    .nodes
+                    .iter()
+                    .zip(&self.built_ids)
+                    .all(|(n, &id)| n.id == id)
+        };
+        if self.nodes_gen == self.built_nodes_gen {
+            debug_assert!(
+                same(),
+                "nodes changed since the build without `nodes_changed`"
+            );
+            return true;
+        }
+        if let Some(matched) = self.built_matches_cache.get() {
+            return matched;
+        }
+        #[cfg(any(test, feature = "test-helpers"))]
+        self.built_matches_scans
+            .set(self.built_matches_scans.get().wrapping_add(1));
+        let matched = same();
+        self.built_matches_cache.set(Some(matched));
+        matched
+    }
+
+    /// A build indexed its scratch by `nodes`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn note_built(&mut self) {
+        *self.built_matches_cache.get_mut() = None;
+        if self.nodes_gen == self.built_nodes_gen {
+            return;
+        }
+        self.built_ids.clear();
+        reserve_quarter_octave(&mut self.built_ids, self.nodes.len());
+        self.built_ids.extend(self.nodes.iter().map(|n| n.id));
+        self.built_nodes_gen = self.nodes_gen;
+    }
+
+    /// Number of full `nodes`-vs-`built_ids` comparisons performed by [`Self::built_matches`].
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn built_matches_scans(&self) -> u32 {
+        self.built_matches_scans.get()
+    }
+
     #[inline(always)]
     fn debug_assert_topo_synced(&self) {
         debug_assert_eq!(
