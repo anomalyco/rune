@@ -18,6 +18,8 @@ mod latin1_ctx;
 mod punct;
 pub mod segment;
 #[cfg(test)]
+mod context_tests;
+#[cfg(test)]
 mod ivar_tests;
 #[cfg(test)]
 mod punct_tests;
@@ -147,6 +149,8 @@ pub fn scan_plain_ascii(bytes: &[u8]) -> Option<u128> {
 pub struct AsciiShapeTable {
     id: Option<NonZeroU64>,
     pub(crate) eligible_mask: u128,
+    /// Subset of `eligible_mask` safe as raw-`cmap` outer pre/post context when shaping sub-runs.
+    pub(super) outer_ctx_eligible_mask: u128,
     pub(crate) non_ascii_context_unsafe_mask: u128,
     pub(crate) edge_context_unsafe_mask: u128,
     pub(crate) fallback_first_mask: u128,
@@ -175,80 +179,6 @@ impl AsciiShapeTable {
     #[inline]
     pub(crate) fn id(&self) -> Option<NonZeroU64> {
         self.id
-    }
-
-    /// Returns whether `bytes` can be shaped bit-for-bit identically to `rune-font` directly.
-    #[inline]
-    pub fn can_shape(
-        &self,
-        bytes: &[u8],
-        used_mask: u128,
-        text_is_plain_ascii: bool,
-        whole_text: bool,
-    ) -> bool {
-        let mut allowed = self.eligible_mask;
-        if !text_is_plain_ascii {
-            allowed &= !self.non_ascii_context_unsafe_mask;
-        }
-        if !whole_text {
-            allowed &= !self.edge_context_unsafe_mask;
-        }
-        if (used_mask & !allowed) != 0 {
-            return false;
-        }
-        if (used_mask & self.fallback_first_mask) == 0
-            || (used_mask & self.fallback_second_mask) == 0
-        {
-            return true;
-        }
-        if (used_mask & self.pair_first_mask) != 0 && (used_mask & self.pair_second_mask) != 0 {
-            for pair in bytes.windows(2) {
-                let b0 = pair[0];
-                if b0 >= ASCII_START
-                    && b0 <= ASCII_END
-                    && pair[1] < 128
-                    && has_byte(self.fallback_next_mask[usize::from(b0 - ASCII_START)], pair[1])
-                {
-                    return false;
-                }
-            }
-        }
-        if let Some(ctx) = self.context_rules.as_deref() {
-            let (active, active_in0) = ctx.active_for(used_mask);
-            if active != 0 {
-                for (i, &raw) in bytes.iter().enumerate() {
-                    let b = context::normalize_byte(raw);
-                    if b >= ASCII_START
-                        && b <= ASCII_END
-                        && has_byte(active_in0, b)
-                        && ctx.matches_any_at(bytes, i, active)
-                    {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
-    }
-
-    /// Dispatches to [`Self::can_shape`] for pure ASCII or the extended UI punctuation check when
-    /// `used_mask` carries any virtual punctuation bit (`0x10..=0x19`).
-    #[inline]
-    pub(crate) fn can_shape_or_punct(
-        &self,
-        bytes: &[u8],
-        used_mask: u128,
-        text_is_plain_ascii: bool,
-        text_is_ascii_or_ui_punct: bool,
-        whole_text: bool,
-    ) -> bool {
-        if (used_mask & punct::PUNCT_VIRTUAL_MASK) == 0 {
-            self.can_shape(bytes, used_mask, text_is_plain_ascii, whole_text)
-        } else {
-            self.punct.get().and_then(Option::as_deref).is_some_and(|p| {
-                punct::can_shape_with_punct(self, p, bytes, used_mask, text_is_ascii_or_ui_punct, whole_text)
-            })
-        }
     }
 
     #[cfg(test)]
@@ -439,6 +369,7 @@ impl AsciiShapeTable {
         Self {
             id: next_table_id(),
             eligible_mask: self.eligible_mask,
+            outer_ctx_eligible_mask: self.outer_ctx_eligible_mask,
             non_ascii_context_unsafe_mask: self.non_ascii_context_unsafe_mask,
             edge_context_unsafe_mask: self.edge_context_unsafe_mask,
             fallback_first_mask: self.pair_first_mask,
@@ -1070,6 +1001,8 @@ fn build_inner(
         &is_mark,
     )
     .map(Box::new);
+    let outer_ctx_eligible_mask =
+        context::outer_ctx_eligible_mask(st.eligible, gpos.as_ref(), &st.gpos_active, &reachable);
     let punct_seed = (!include_punct).then(|| {
         Box::new(PunctSeed::from_parts(
             std::mem::take(&mut st.gsub_active),
@@ -1130,6 +1063,7 @@ fn build_inner(
     Some((Box::new(AsciiShapeTable {
         id: next_table_id(),
         eligible_mask: st.eligible,
+        outer_ctx_eligible_mask,
         non_ascii_context_unsafe_mask: st.ctx_unsafe & st.eligible,
         edge_context_unsafe_mask: st.edge_unsafe & st.eligible,
         fallback_first_mask,

@@ -185,7 +185,7 @@ impl GraphemeCluster {
 }
 
 pub use super::face_select::{face_covers_ascii, select_face_for_cluster};
-pub(super) use super::face_select::{FaceBucketCache, face_covers_ascii_or_punct, select_face_for_cluster_cached};
+pub(super) use super::face_select::{FaceBucketCache, select_face_for_cluster_cached};
 
 /// Emits a `rune-font`-shaped run into `builder`, splitting multi-grapheme ligatures in both LTR
 /// and RTL (cluster `0` owns glyphs; clusters `0..g` share `1/g` advance; `1..g` carry

@@ -735,6 +735,7 @@ fn padded_edit_window_matches_full_can_shape_for_max_17_byte_rule() {
     let table = AsciiShapeTable {
         id: None,
         eligible_mask: PRINTABLE_MASK,
+        outer_ctx_eligible_mask: PRINTABLE_MASK,
         non_ascii_context_unsafe_mask: 0,
         edge_context_unsafe_mask: 0,
         fallback_first_mask: anchor_mask | bit(b'-'),
@@ -826,6 +827,7 @@ fn plan_segments_single_span_and_multi_span_clean_byte_thresholds() {
         AsciiShapeTable {
             id: None,
             eligible_mask: PRINTABLE_MASK,
+            outer_ctx_eligible_mask: PRINTABLE_MASK,
             non_ascii_context_unsafe_mask: 0,
             edge_context_unsafe_mask: 0,
             fallback_first_mask: bit(b'-'),

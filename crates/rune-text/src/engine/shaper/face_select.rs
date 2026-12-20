@@ -9,20 +9,122 @@ use crate::fonts::blob::FontBlob;
 use crate::fonts::collection::{FaceInfo, FamilyId, FontCollection, matching};
 use crate::fonts::locale::{Attributes, Language, Script};
 
+use super::super::BidiLevel;
 use super::super::analyze::Analysis;
-use super::super::ascii_table::{ASCII_START, PUNCT_CHARS, scan_plain_ascii, scan_punct_bits};
+use super::super::ascii_table::{
+    ASCII_END, ASCII_START, PRINTABLE_MASK, PUNCT_CHARS, scan_plain_ascii, scan_punct_bits,
+};
+use super::super::shaped::ShapedParagraphBuilder;
 use super::super::spans::FlattenedSpans;
 use super::cluster_map::{Coverage, GraphemeCluster, SelectedFace};
 use super::{Shaper, window};
 
+pub(super) const ASCII_COV_CACHE_SLOTS: usize = 16;
+
+#[derive(Clone, Copy, Default)]
+struct AsciiCovEntry {
+    mask: u128,
+    blob_id: u64,
+    face_index: u32,
+    punct_mask: u16,
+    has_charmap: bool,
+}
+
+/// Small inline per-[`Shaper`] LRU cache of printable-ASCII and admitted UI-punctuation `cmap`
+/// coverage bitmasks keyed by `(blob_id, face_index)` and invalidated on `FontCollection` epoch
+/// changes or [`Shaper::clear_caches`] (zero TLS, zero heap allocation).
+#[derive(Default)]
+struct AsciiCoverageCache {
+    entries: [AsciiCovEntry; ASCII_COV_CACHE_SLOTS],
+    len: u8,
+    epoch: Option<u64>,
+    #[cfg(test)]
+    misses: usize,
+}
+
+impl AsciiCoverageCache {
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        self.epoch = None;
+    }
+
+    #[inline]
+    fn sync_epoch(&mut self, epoch: u64) {
+        if self.epoch != Some(epoch) {
+            self.len = 0;
+            self.epoch = Some(epoch);
+        }
+    }
+
+    #[inline]
+    fn get_or_insert(&mut self, face: &FaceInfo) -> Option<(u128, u16)> {
+        let blob_id = face.blob().id();
+        let face_index = face.index();
+        let len = usize::from(self.len);
+        for i in 0..len {
+            let entry = self.entries[i];
+            if entry.blob_id == blob_id && entry.face_index == face_index {
+                if i > 0 {
+                    self.entries.copy_within(0..i, 1);
+                    self.entries[0] = entry;
+                }
+                return entry.has_charmap.then_some((entry.mask, entry.punct_mask));
+            }
+        }
+        self.insert_slow(face, blob_id, face_index)
+    }
+
+    #[cold]
+    fn insert_slow(
+        &mut self,
+        face: &FaceInfo,
+        blob_id: u64,
+        face_index: u32,
+    ) -> Option<(u128, u16)> {
+        #[cfg(test)]
+        {
+            self.misses = self.misses.saturating_add(1);
+        }
+        let entry = match face.charmap_index().charmap(face.blob().data()) {
+            Some(cm) => {
+                let mut mask = 0_u128;
+                for b in ASCII_START..=ASCII_END {
+                    if cm.map(u32::from(b)).is_some_and(|g| g != 0) {
+                        mask |= 1_u128 << b;
+                    }
+                }
+                let mut punct_mask = 0_u16;
+                for (slot, &ch) in PUNCT_CHARS.iter().enumerate() {
+                    if cm.map(ch).is_some_and(|g| g != 0) {
+                        punct_mask |= 1_u16 << slot;
+                    }
+                }
+                AsciiCovEntry { mask, blob_id, face_index, punct_mask, has_charmap: true }
+            }
+            None => AsciiCovEntry { mask: 0, blob_id, face_index, punct_mask: 0, has_charmap: false },
+        };
+        let keep = usize::from(self.len).min(ASCII_COV_CACHE_SLOTS - 1);
+        if keep > 0 {
+            self.entries.copy_within(0..keep, 1);
+        }
+        self.entries[0] = entry;
+        self.len = (keep + 1) as u8;
+        entry.has_charmap.then_some((entry.mask, entry.punct_mask))
+    }
+}
+
 /// Flat per-shape scratch cache of matched `(FamilyId, Attributes)` face slices, avoiding repeated
 /// `FontCollection` read-lock acquisitions and `visit_matching_faces` scans across clusters.
+/// Also holds the cross-shape inline [`AsciiCoverageCache`], invalidated only on collection epoch
+/// changes or [`Self::clear_and_shrink`].
 #[derive(Default)]
 pub(super) struct FaceBucketCache {
     buckets: Vec<(FamilyId, Attributes, u32, u32)>,
     faces: Vec<FaceInfo>,
     last_query: Option<(u32, bool, bool, Script)>,
     collection_epoch: Option<u64>,
+    ascii_cov: AsciiCoverageCache,
 }
 
 impl FaceBucketCache {
@@ -41,6 +143,7 @@ impl FaceBucketCache {
         self.faces.shrink_to(0);
         self.last_query = None;
         self.collection_epoch = None;
+        self.ascii_cov.clear();
     }
 
     #[inline]
@@ -49,12 +152,78 @@ impl FaceBucketCache {
             + self.faces.capacity() * std::mem::size_of::<FaceInfo>()
     }
 
+    #[cfg(test)]
     #[inline]
     fn get_faces(&self, fid: FamilyId, attrs: Attributes) -> Option<&[FaceInfo]> {
-        let attrs = matching::sanitize_attributes(attrs);
-        let &(_, _, s, e) = self.buckets.iter().find(|&&(f, a, _, _)| f == fid && a == attrs)?;
-        Some(&self.faces[s as usize..e as usize])
+        get_faces_in(&self.buckets, &self.faces, fid, attrs)
     }
+
+    /// Cached check for whether `face` covers every printable ASCII byte and admitted UI
+    /// punctuation slot in `used_mask`, synced against `collection_epoch`.
+    #[inline]
+    pub(super) fn face_covers_ascii_or_punct(
+        &mut self,
+        collection_epoch: u64,
+        face: &FaceInfo,
+        used_mask: u128,
+        ascii_covered: bool,
+    ) -> bool {
+        let punct_bits = scan_punct_bits(used_mask);
+        if ascii_covered && punct_bits == 0 {
+            return true;
+        }
+        self.ascii_cov.sync_epoch(collection_epoch);
+        let Some((mask, punct_mask)) = self.ascii_cov.get_or_insert(face) else {
+            return false;
+        };
+        let need_ascii = if ascii_covered { 0 } else { used_mask & PRINTABLE_MASK };
+        (need_ascii & !mask) == 0 && (punct_bits & !punct_mask) == 0
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn ascii_cov_misses(&self) -> usize {
+        self.ascii_cov.misses
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn ascii_cov_len(&self) -> usize {
+        usize::from(self.ascii_cov.len)
+    }
+}
+
+#[inline]
+fn get_faces_in<'a>(
+    buckets: &[(FamilyId, Attributes, u32, u32)],
+    faces: &'a [FaceInfo],
+    fid: FamilyId,
+    attrs: Attributes,
+) -> Option<&'a [FaceInfo]> {
+    let attrs = matching::sanitize_attributes(attrs);
+    let &(_, _, s, e) = buckets.iter().find(|&&(f, a, _, _)| f == fid && a == attrs)?;
+    Some(&faces[s as usize..e as usize])
+}
+
+/// Evaluates `win_policy` for `(blob, idx)`, returning `None` to abort windowed shaping or
+/// `Some(require_ascii_table)` when the face is permitted.
+#[inline]
+pub(super) fn face_allowed(
+    win_policy: Option<window::WindowPolicy<'_>>,
+    blob: &FontBlob,
+    idx: u32,
+) -> Option<bool> {
+    let Some(pol) = win_policy else {
+        return Some(false);
+    };
+    let window_safe = match pol.verified_faces {
+        Some(vf) => vf.iter().find(|f| f.blob_id == blob.id() && f.face_index == idx)?.window_safe,
+        None => super::super::incremental::face_is_window_safe(blob.data(), idx),
+    };
+    if !window_safe && !pol.require_ascii_table {
+        return None;
+    }
+    Some(pol.require_ascii_table)
 }
 
 /// Evaluates `face` against `cluster` and updates `best`, returning `Break` on complete coverage.
@@ -65,12 +234,24 @@ fn probe_face_coverage(
     attrs: Attributes,
     is_emoji: bool,
     cluster: &GraphemeCluster,
+    ascii_cov: Option<&mut AsciiCoverageCache>,
     best: &mut Option<(SelectedFace, Coverage)>,
 ) -> ControlFlow<()> {
-    let Some(cm) = face.charmap_index().charmap(face.blob().data()) else {
-        return ControlFlow::Continue(());
+    let cov = if let Some(cov_cache) = ascii_cov
+        && let &[(ch, false, true)] = cluster.chars.as_slice()
+        && (ch as u32) >= u32::from(ASCII_START)
+        && (ch as u32) <= u32::from(ASCII_END)
+    {
+        let Some((mask, _)) = cov_cache.get_or_insert(face) else {
+            return ControlFlow::Continue(());
+        };
+        Coverage { covered: u8::from((mask & (1_u128 << (ch as u8))) != 0), total: 1, direct: true }
+    } else {
+        let Some(cm) = face.charmap_index().charmap(face.blob().data()) else {
+            return ControlFlow::Continue(());
+        };
+        cluster.coverage(&cm)
     };
-    let cov = cluster.coverage(&cm);
     let better = match best {
         None => true,
         Some((_, bc)) => cov > *bc,
@@ -145,7 +326,7 @@ fn select_face_for_cluster_split(
         script,
         language,
         family_buf,
-        |fid, face| probe_face_coverage(fid, face, attrs, is_emoji, cluster, *best_cell.borrow_mut()),
+        |fid, face| probe_face_coverage(fid, face, attrs, is_emoji, cluster, None, *best_cell.borrow_mut()),
         || has_usable_coverage(&best_cell.borrow()),
     );
     best.map(|(f, _)| f)
@@ -182,6 +363,7 @@ pub(super) fn select_face_for_cluster_cached(
     cache: &mut FaceBucketCache,
 ) -> Option<SelectedFace> {
     let epoch = collection.mutation_epoch();
+    cache.ascii_cov.sync_epoch(epoch);
     if cache.collection_epoch != Some(epoch) {
         cache.begin_shape();
         cache.collection_epoch = Some(epoch);
@@ -210,10 +392,13 @@ pub(super) fn select_face_for_cluster_cached(
         cache.last_query = Some(query);
     }
     let mut best: Option<(SelectedFace, Coverage)> = None;
+    let FaceBucketCache { buckets, faces: bucket_faces, ascii_cov, .. } = cache;
     for &fid in family_buf.iter() {
-        let Some(faces) = cache.get_faces(fid, attrs) else { continue };
+        let Some(faces) = get_faces_in(buckets, bucket_faces, fid, attrs) else { continue };
         for face in faces {
-            if probe_face_coverage(fid, face, attrs, is_emoji, cluster, &mut best).is_break() {
+            if probe_face_coverage(fid, face, attrs, is_emoji, cluster, Some(&mut *ascii_cov), &mut best)
+                .is_break()
+            {
                 return best.map(|(f, _)| f);
             }
         }
@@ -228,32 +413,11 @@ pub(super) fn select_face_for_cluster_cached(
 
 /// Checks if a single face covers every printable ASCII byte in `used_mask`.
 pub fn face_covers_ascii(face: &FaceInfo, used_mask: u128) -> bool {
-    face_covers_ascii_or_punct(face, used_mask & super::super::ascii_table::PRINTABLE_MASK, false)
-}
-
-/// Checks if `face` covers every printable ASCII byte and admitted UI punctuation slot in
-/// `used_mask`. When `ascii_covered` is `true`, printable ASCII (`0x20..=0x7E`) is already known
-/// covered by the caller's primary-face hint, so only UI punctuation bits are probed.
-pub(super) fn face_covers_ascii_or_punct(face: &FaceInfo, used_mask: u128, ascii_covered: bool) -> bool {
-    let punct_bits = scan_punct_bits(used_mask);
-    if ascii_covered && punct_bits == 0 {
-        return true;
-    }
     let Some(cm) = face.charmap_index().charmap(face.blob().data()) else { return false };
-    if !ascii_covered {
-        for b in ASCII_START..=0x7E_u8 {
-            if (used_mask & (1_u128 << b)) != 0 && cm.map(u32::from(b)).is_none_or(|g| g == 0) {
-                return false;
-            }
-        }
-    }
-    let mut rem = punct_bits;
-    while rem != 0 {
-        let slot = rem.trailing_zeros() as usize;
-        if cm.map(PUNCT_CHARS[slot]).is_none_or(|g| g == 0) {
+    for b in ASCII_START..=ASCII_END {
+        if (used_mask & (1_u128 << b)) != 0 && cm.map(u32::from(b)).is_none_or(|g| g == 0) {
             return false;
         }
-        rem &= rem - 1;
     }
     true
 }
@@ -261,6 +425,169 @@ pub(super) fn face_covers_ascii_or_punct(face: &FaceInfo, used_mask: u128, ascii
 const PRE_TRAK_SCRATCH_CAP_LIMIT: usize = 256;
 
 impl Shaper {
+    /// Shapes a plain-ASCII LTR Latin segment with mixed font queries by grouping contiguous
+    /// grapheme-aligned spans that share `same_font_query_as`, resolving each homogeneous sub-run
+    /// once via [`Self::select_ascii_face`], and merging adjacent sub-runs that resolve to the
+    /// same [`SelectedFace`] instance. Sub-runs whose primary matching face misses an ASCII glyph
+    /// fall back to per-cluster selection while keeping the active run face live for merging.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn shape_ascii_font_runs(
+        &mut self,
+        text: &str,
+        analysis: &Analysis,
+        flattened: &FlattenedSpans<'_, '_>,
+        byte_range: Range<usize>,
+        char_range: Range<usize>,
+        script: Script,
+        bidi_level: BidiLevel,
+        collection: &FontCollection,
+        builder: &mut ShapedParagraphBuilder,
+        grew: &mut bool,
+        allow_segmented_ascii: bool,
+        win_policy: Option<window::WindowPolicy<'_>>,
+    ) -> bool {
+        let infos = analysis.char_info();
+        let seg_bytes = &text.as_bytes()[byte_range.clone()];
+        let style_indices = &flattened.char_style_indices[char_range.clone()];
+        let len = style_indices.len();
+        debug_assert_eq!(seg_bytes.len(), len);
+        let require_ascii = win_policy.is_some_and(|p| p.require_ascii_table);
+
+        let mut run_start = 0_usize;
+        let mut cur_face: Option<SelectedFace> = None;
+        let mut cur_req_ascii = false;
+        let mut cur_mask: Option<u128> = None;
+        let mut c = 0_usize;
+
+        while c < len {
+            let sub_si = style_indices[c];
+            let sub_style = &flattened.styles[sub_si as usize];
+            let mut sub_mask = 1_u128 << seg_bytes[c];
+            let mut sub_end = c + 1;
+            while sub_end < len {
+                if infos[char_range.start + sub_end].is_grapheme_start() {
+                    let si = style_indices[sub_end];
+                    if si != sub_si && !flattened.styles[si as usize].same_font_query_as(sub_style) {
+                        break;
+                    }
+                }
+                sub_mask |= 1_u128 << seg_bytes[sub_end];
+                sub_end += 1;
+            }
+
+            if let Some(next_face) = self.select_ascii_face(collection, sub_style, sub_mask) {
+                let Some(next_req) =
+                    face_allowed(win_policy, next_face.face.blob(), next_face.face.index())
+                else {
+                    return false;
+                };
+                if let Some(prev) = &cur_face
+                    && prev.same_instance(&next_face)
+                    && prev.is_emoji == next_face.is_emoji
+                {
+                    if let Some(m) = &mut cur_mask {
+                        *m |= sub_mask;
+                    }
+                } else {
+                    if let Some(face) = cur_face.take() {
+                        let rb = (byte_range.start + run_start)..(byte_range.start + c);
+                        let rc = (char_range.start + run_start)..(char_range.start + c);
+                        let rs = style_indices[run_start];
+                        if !self.shape_single_run(
+                            text, analysis, flattened, &flattened.styles[rs as usize], rs, rb, rc,
+                            script, bidi_level, face, cur_mask, builder, grew,
+                            allow_segmented_ascii, cur_req_ascii,
+                        ) {
+                            return false;
+                        }
+                    }
+                    run_start = c;
+                    cur_face = Some(next_face);
+                    cur_req_ascii = next_req;
+                    cur_mask = Some(sub_mask);
+                }
+                c = sub_end;
+                continue;
+            }
+
+            if require_ascii {
+                return false;
+            }
+            let mut gc = c;
+            while gc < sub_end {
+                let mut g_end = gc + 1;
+                while g_end < sub_end && !infos[char_range.start + g_end].is_grapheme_start() {
+                    g_end += 1;
+                }
+                let g_si = style_indices[gc];
+                let g_style = &flattened.styles[g_si as usize];
+                self.cluster_scratch.populate(
+                    text,
+                    infos,
+                    (char_range.start + gc)..(char_range.start + g_end),
+                    (byte_range.start + gc)..(byte_range.start + g_end),
+                );
+                let Some(next_face) = select_face_for_cluster_cached(
+                    collection,
+                    g_si,
+                    &g_style.families,
+                    g_style.families.explicit_len(),
+                    g_style.attributes(),
+                    script,
+                    g_style.locale,
+                    &self.cluster_scratch,
+                    &mut self.family_scratch,
+                    &mut self.face_buckets,
+                ) else {
+                    cur_mask = None;
+                    gc = g_end;
+                    continue;
+                };
+                let Some(next_req) =
+                    face_allowed(win_policy, next_face.face.blob(), next_face.face.index())
+                else {
+                    return false;
+                };
+                if let Some(prev) = &cur_face
+                    && prev.same_instance(&next_face)
+                    && prev.is_emoji == next_face.is_emoji
+                {
+                    cur_mask = None;
+                } else {
+                    if let Some(face) = cur_face.take() {
+                        let rb = (byte_range.start + run_start)..(byte_range.start + gc);
+                        let rc = (char_range.start + run_start)..(char_range.start + gc);
+                        let rs = style_indices[run_start];
+                        if !self.shape_single_run(
+                            text, analysis, flattened, &flattened.styles[rs as usize], rs, rb, rc,
+                            script, bidi_level, face, cur_mask, builder, grew,
+                            allow_segmented_ascii, cur_req_ascii,
+                        ) {
+                            return false;
+                        }
+                    }
+                    run_start = gc;
+                    cur_face = Some(next_face);
+                    cur_req_ascii = next_req;
+                    cur_mask = None;
+                }
+                gc = g_end;
+            }
+            c = sub_end;
+        }
+
+        if let Some(face) = cur_face {
+            let rb = (byte_range.start + run_start)..byte_range.end;
+            let rc = (char_range.start + run_start)..char_range.end;
+            let rs = style_indices[run_start];
+            return self.shape_single_run(
+                text, analysis, flattened, &flattened.styles[rs as usize], rs, rb, rc, script,
+                bidi_level, face, cur_mask, builder, grew, allow_segmented_ascii, cur_req_ascii,
+            );
+        }
+        true
+    }
+
     /// Takes the reusable pre-selected exact-spacing scratch buffer for one cold layout pass.
     #[inline]
     pub(crate) fn take_pre_trak_scratch(&mut self) -> Vec<(Range<usize>, f32)> {

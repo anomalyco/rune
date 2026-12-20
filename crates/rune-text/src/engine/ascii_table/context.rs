@@ -8,7 +8,15 @@
 
 #![forbid(unsafe_code)]
 
-use super::{ASCII_COUNT, ASCII_END, ASCII_START, PRINTABLE_MASK, has_byte};
+use std::ops::Range;
+
+use rune_font::GlyphId;
+use rune_font::audit::{Gpos, PositionSubtables};
+
+use super::{
+    ASCII_COUNT, ASCII_END, ASCII_START, AsciiShapeTable, PRINTABLE_MASK, has_byte, punct,
+    scan_plain_ascii, slot_to_byte,
+};
 
 pub(super) const MAX_CTX_BACK: usize = 6;
 pub(super) const MAX_CTX_REST: usize = 4;
@@ -336,7 +344,13 @@ impl ContextRuleSet {
     }
 
     #[inline]
-    fn ignores_at(&self, bytes: &[u8], i: usize, mut mask: u32) -> bool {
+    fn ignores_at(
+        &self,
+        bytes: &[u8],
+        i: usize,
+        mut mask: u32,
+        ignore_bounds: Range<usize>,
+    ) -> bool {
         let Some(&raw) = bytes.get(i) else {
             return false;
         };
@@ -346,7 +360,9 @@ impl ContextRuleSet {
         while mask != 0 {
             let idx = mask.trailing_zeros() as usize;
             let ign = &self.ignores[idx];
-            if has_byte(ign.in0, raw) && rule_matches_exact_at(ign, bytes, i) {
+            if has_byte(ign.in0, raw)
+                && rule_matches_exact_at(ign, bytes, i, ignore_bounds.clone())
+            {
                 return true;
             }
             mask &= mask - 1;
@@ -357,6 +373,19 @@ impl ContextRuleSet {
     /// Returns `true` if any non-ignored rule in `cand` matches `bytes` anchored at `i`.
     #[inline]
     pub(super) fn matches_any_at(&self, bytes: &[u8], i: usize, cand: u64) -> bool {
+        self.matches_any_in_bounds(bytes, i, cand, 0..bytes.len())
+    }
+
+    /// Like [`Self::matches_any_at`], refusing `ignore sub` suppression that reaches outside
+    /// `ignore_bounds` (so outer raw-`cmap` context fails closed instead of suppressing a rule).
+    #[inline]
+    pub(super) fn matches_any_in_bounds(
+        &self,
+        bytes: &[u8],
+        i: usize,
+        cand: u64,
+        ignore_bounds: Range<usize>,
+    ) -> bool {
         let Some(&raw) = bytes.get(i) else {
             return false;
         };
@@ -369,7 +398,8 @@ impl ContextRuleSet {
             let idx = mask.trailing_zeros() as usize;
             let rule = &self.rules[idx];
             if rule_matches_at(rule, bytes, i)
-                && (rule.ignore_mask == 0 || !self.ignores_at(bytes, i, rule.ignore_mask))
+                && (rule.ignore_mask == 0
+                    || !self.ignores_at(bytes, i, rule.ignore_mask, ignore_bounds.clone()))
             {
                 return true;
             }
@@ -379,8 +409,22 @@ impl ContextRuleSet {
     }
 
     /// Returns the longest non-ignored matching rule's `(1 + rest_len).max(2)` at `i`, or `0`.
+    #[cfg(test)]
     #[inline]
     pub(super) fn max_match_input_len_at(&self, bytes: &[u8], i: usize, cand: u64) -> usize {
+        self.max_match_input_len_in_bounds(bytes, i, cand, 0..bytes.len())
+    }
+
+    /// Like [`Self::max_match_input_len_at`], restricting `ignore sub` suppression strictly to
+    /// `ignore_bounds`.
+    #[inline]
+    pub(super) fn max_match_input_len_in_bounds(
+        &self,
+        bytes: &[u8],
+        i: usize,
+        cand: u64,
+        ignore_bounds: Range<usize>,
+    ) -> usize {
         let Some(&raw) = bytes.get(i) else {
             return 0;
         };
@@ -394,7 +438,8 @@ impl ContextRuleSet {
             let idx = mask.trailing_zeros() as usize;
             let rule = &self.rules[idx];
             if rule_matches_at(rule, bytes, i)
-                && (rule.ignore_mask == 0 || !self.ignores_at(bytes, i, rule.ignore_mask))
+                && (rule.ignore_mask == 0
+                    || !self.ignores_at(bytes, i, rule.ignore_mask, ignore_bounds.clone()))
             {
                 best = best.max((1 + usize::from(rule.rest_len)).max(2));
             }
@@ -423,10 +468,20 @@ impl ContextRuleSet {
 }
 
 #[inline]
-fn rule_matches_exact_at(rule: &ContextRule, bytes: &[u8], i: usize) -> bool {
+fn rule_matches_exact_at(
+    rule: &ContextRule,
+    bytes: &[u8],
+    i: usize,
+    ignore_bounds: Range<usize>,
+) -> bool {
     let bl = usize::from(rule.back_len);
     let ll = usize::from(rule.look_len);
-    if i < bl || bytes.len().saturating_sub(i) < 1 + ll {
+    if i < ignore_bounds.start
+        || i >= ignore_bounds.end
+        || ignore_bounds.end > bytes.len()
+        || i - ignore_bounds.start < bl
+        || ignore_bounds.end - i < 1 + ll
+    {
         return false;
     }
     for k in 0..bl {
@@ -476,4 +531,244 @@ fn rule_matches_at(rule: &ContextRule, bytes: &[u8], i: usize) -> bool {
         }
     }
     true
+}
+
+/// Returns `true` when `(b0, b1)` is recorded as a 2-byte fallback pair on `table`.
+#[inline]
+pub(super) fn pair_triggers_fallback(table: &AsciiShapeTable, b0: u8, b1: u8) -> bool {
+    b0 >= ASCII_START
+        && b0 <= ASCII_END
+        && b1 < 128
+        && has_byte(table.fallback_next_mask[usize::from(b0 - ASCII_START)], b1)
+}
+
+/// Returns the subset of `eligible` safe to inspect in outer `rune-font` pre/post context.
+///
+/// `rune-font` maps pre/post context via raw `cmap` without `SingleSubst`. `GSUB` auditing covers
+/// every glyph in `reachable` (including `cmap`), whereas `audit_gpos_lookups` indexes only
+/// post-`GSUB` `slot_gid`, so when any active `GPOS` lookup is contextual or chaining-contextual
+/// any slot whose `SingleSubst` set differs from its raw `cmap` glyph is excluded fail-closed.
+pub(super) fn outer_ctx_eligible_mask(
+    eligible: u128,
+    gpos: Option<&Gpos<'_>>,
+    gpos_active: &[u16],
+    reachable: &[Vec<GlyphId>],
+) -> u128 {
+    if gpos_active.is_empty() {
+        return eligible;
+    }
+    let needs_raw_cmap_match = gpos.is_some_and(|g| {
+        let Ok(lookups) = g.lookup_list() else {
+            return true;
+        };
+        gpos_active.iter().any(|&i| {
+            lookups.get(usize::from(i)).ok().and_then(|l| l.subtables().ok()).is_none_or(|s| {
+                matches!(
+                    s,
+                    PositionSubtables::Contextual(_) | PositionSubtables::ChainContextual(_)
+                )
+            })
+        })
+    });
+    if !needs_raw_cmap_match {
+        return eligible;
+    }
+    let mut mask = eligible;
+    for (slot, set) in reachable.iter().enumerate() {
+        if set.len() != 1 {
+            mask &= !(1_u128 << slot_to_byte(slot));
+        }
+    }
+    mask
+}
+
+/// Verified plain-ASCII outer-context slice surrounding a sub-run inside a larger buffer.
+pub(super) struct ContextWindow<'a> {
+    pub bytes: &'a [u8],
+    pub local_start: usize,
+    pub local_end: usize,
+    pub ctx_mask: u128,
+}
+
+impl AsciiShapeTable {
+    /// Returns the up-to-[`rune_font::MAX_CONTEXT_CODEPOINTS`] padded plain-ASCII slice around
+    /// `run_range` when every inspected pre/post byte is plain ASCII in `outer_ctx_eligible_mask`.
+    #[inline]
+    pub(super) fn outer_context_window<'a>(
+        &self,
+        full_bytes: &'a [u8],
+        run_range: Range<usize>,
+        used_mask: u128,
+    ) -> Option<ContextWindow<'a>> {
+        let pad = rune_font::MAX_CONTEXT_CODEPOINTS;
+        let ctx_start = run_range.start.saturating_sub(pad);
+        let ctx_end = run_range.end.saturating_add(pad).min(full_bytes.len());
+        let pre_mask = scan_plain_ascii(&full_bytes[ctx_start..run_range.start])?;
+        let post_mask = scan_plain_ascii(&full_bytes[run_range.end..ctx_end])?;
+        if ((pre_mask | post_mask) & !self.outer_ctx_eligible_mask) != 0 {
+            return None;
+        }
+        Some(ContextWindow {
+            bytes: &full_bytes[ctx_start..ctx_end],
+            local_start: run_range.start - ctx_start,
+            local_end: run_range.end - ctx_start,
+            ctx_mask: used_mask | pre_mask | post_mask,
+        })
+    }
+
+    /// Returns whether `bytes` can be shaped bit-for-bit identically to `rune-font` directly.
+    #[inline]
+    pub fn can_shape(
+        &self,
+        bytes: &[u8],
+        used_mask: u128,
+        text_is_plain_ascii: bool,
+        whole_text: bool,
+    ) -> bool {
+        let mut allowed = self.eligible_mask;
+        if !text_is_plain_ascii {
+            allowed &= !self.non_ascii_context_unsafe_mask;
+        }
+        if !whole_text {
+            allowed &= !self.edge_context_unsafe_mask;
+        }
+        if (used_mask & !allowed) != 0 {
+            return false;
+        }
+        self.can_shape_inner(bytes, 0..bytes.len(), used_mask)
+    }
+
+    /// Like [`Self::can_shape`], inspecting up to [`rune_font::MAX_CONTEXT_CODEPOINTS`] bytes of
+    /// surrounding `full_bytes` context on each side of `run_range` so sub-runs touching
+    /// `edge_context_unsafe_mask` stay on the fast path whenever their actual outer context does
+    /// not trigger any 2-byte fallback pair or contextual rule (and refusing `ignore sub`
+    /// suppression that crosses `run_range` boundaries).
+    #[inline]
+    pub fn can_shape_in_context(
+        &self,
+        full_bytes: &[u8],
+        run_range: Range<usize>,
+        used_mask: u128,
+        text_is_plain_ascii: bool,
+    ) -> bool {
+        let Some(run_bytes) = full_bytes.get(run_range.clone()) else {
+            return false;
+        };
+        let whole_text = run_range.start == 0 && run_range.end == full_bytes.len();
+        if whole_text || (used_mask & self.edge_context_unsafe_mask) == 0 {
+            return self.can_shape(run_bytes, used_mask, text_is_plain_ascii, whole_text);
+        }
+        let mut allowed = self.eligible_mask;
+        if !text_is_plain_ascii {
+            allowed &= !self.non_ascii_context_unsafe_mask;
+        }
+        if (used_mask & !allowed) != 0 {
+            return false;
+        }
+        if run_bytes.is_empty() {
+            return true;
+        }
+        let Some(win) = self.outer_context_window(full_bytes, run_range, used_mask) else {
+            return false;
+        };
+        self.can_shape_inner(win.bytes, win.local_start..win.local_end, win.ctx_mask)
+    }
+
+    #[inline]
+    fn can_shape_inner(&self, ctx_bytes: &[u8], local: Range<usize>, ctx_mask: u128) -> bool {
+        if (ctx_mask & self.fallback_first_mask) == 0
+            || (ctx_mask & self.fallback_second_mask) == 0
+        {
+            return true;
+        }
+        if (ctx_mask & self.pair_first_mask) != 0 && (ctx_mask & self.pair_second_mask) != 0 {
+            let pair_start = local.start.saturating_sub(1);
+            let pair_end = local.end.min(ctx_bytes.len().saturating_sub(1));
+            for i in pair_start..pair_end {
+                if pair_triggers_fallback(self, ctx_bytes[i], ctx_bytes[i + 1]) {
+                    return false;
+                }
+            }
+        }
+        if let Some(ctx) = self.context_rules.as_deref() {
+            let (active, active_in0) = ctx.active_for(ctx_mask);
+            if active != 0 {
+                for i in local.clone() {
+                    let b = normalize_byte(ctx_bytes[i]);
+                    if b >= ASCII_START
+                        && b <= ASCII_END
+                        && has_byte(active_in0, b)
+                        && ctx.matches_any_in_bounds(ctx_bytes, i, active, local.clone())
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Dispatches to [`Self::can_shape`] for pure ASCII or the extended UI punctuation check when
+    /// `used_mask` carries any virtual punctuation bit (`0x10..=0x19`).
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn can_shape_or_punct(
+        &self,
+        bytes: &[u8],
+        used_mask: u128,
+        text_is_plain_ascii: bool,
+        text_is_ascii_or_ui_punct: bool,
+        whole_text: bool,
+    ) -> bool {
+        if (used_mask & punct::PUNCT_VIRTUAL_MASK) == 0 {
+            self.can_shape(bytes, used_mask, text_is_plain_ascii, whole_text)
+        } else {
+            self.punct.get().and_then(Option::as_deref).is_some_and(|p| {
+                punct::can_shape_with_punct(
+                    self,
+                    p,
+                    bytes,
+                    used_mask,
+                    text_is_ascii_or_ui_punct,
+                    whole_text,
+                )
+            })
+        }
+    }
+
+    /// Dispatches to [`Self::can_shape`] / [`Self::can_shape_in_context`] for pure ASCII or the
+    /// extended UI punctuation check when `used_mask` carries any virtual punctuation bit
+    /// (`0x10..=0x19`).
+    #[inline]
+    pub(crate) fn can_shape_or_punct_in_context(
+        &self,
+        full_bytes: &[u8],
+        run_range: Range<usize>,
+        used_mask: u128,
+        text_is_plain_ascii: bool,
+        text_is_ascii_or_ui_punct: bool,
+        whole_text: bool,
+    ) -> bool {
+        let Some(run_bytes) = full_bytes.get(run_range.clone()) else {
+            return false;
+        };
+        if (used_mask & punct::PUNCT_VIRTUAL_MASK) == 0 {
+            if whole_text {
+                self.can_shape(run_bytes, used_mask, text_is_plain_ascii, true)
+            } else {
+                self.can_shape_in_context(full_bytes, run_range, used_mask, text_is_plain_ascii)
+            }
+        } else {
+            self.punct.get().and_then(Option::as_deref).is_some_and(|p| {
+                punct::can_shape_with_punct(
+                    self,
+                    p,
+                    run_bytes,
+                    used_mask,
+                    text_is_ascii_or_ui_punct,
+                    whole_text,
+                )
+            })
+        }
+    }
 }
