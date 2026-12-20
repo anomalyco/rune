@@ -103,6 +103,8 @@ fn a_clickable_row_keeps_its_clicks_hover_press_and_menu() {
     assert_eq!((rt.state.row_presses, rt.state.row_doubles), (3, 1));
     assert_eq!(rt.selected_text(), Some(w("open")));
     wait(&mut rt);
+    rt.update(|_, tx| tx.clear_text_selection());
+    tick(&mut rt);
 
     // A drag that selects text is a selection, not a press.
     let left = find(&rt, "rowtext").rect[0] + 0.5;

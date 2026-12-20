@@ -4,7 +4,7 @@
 //! of one text alone goes without its prefix.
 
 use rune::{Cx, El, Env, Runtime, TextStyle, col, text};
-use crate::support::{command, drag, glyphs, wait};
+use crate::support::{command, drag, glyphs, tick, wait};
 
 fn view(_: &(), _: &mut Cx<()>) -> El {
     let style = TextStyle::new(14.0, 400.0).lh(20.0);
@@ -49,10 +49,14 @@ fn a_whole_single_text_keeps_its_prefix_and_partial_goes_without() {
     drag(&mut rt, (two[0].0 - 1.0, two[0].1), after(two[2]));
     assert_eq!(rt.selected_text().as_deref(), Some("- two"));
     wait(&mut rt);
+    rt.update(|_, tx| tx.clear_text_selection());
+    tick(&mut rt);
     // Partial single text (from start or from inside) drops its copy_prefix.
     drag(&mut rt, (two[0].0 - 1.0, two[0].1), after(two[1]));
     assert_eq!(rt.selected_text().as_deref(), Some("tw"));
     wait(&mut rt);
+    rt.update(|_, tx| tx.clear_text_selection());
+    tick(&mut rt);
     drag(&mut rt, before(two[1]), after(two[2]));
     assert_eq!(rt.selected_text().as_deref(), Some("wo"));
     wait(&mut rt);
