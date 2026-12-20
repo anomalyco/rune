@@ -518,13 +518,9 @@ fn abort_dispose_session(
 }
 
 impl Vm {
-    pub(crate) fn new(
-        base: Base,
-        compiled: &Compiled,
-        clock: f64,
-    ) -> Result<(Vm, Rc<ModuleLoader>), ScriptError> {
+    pub(crate) fn new(base: Base, compiled: &Compiled, clock: f64) -> (Vm, Rc<ModuleLoader>) {
         let Base {
-            mut session,
+            session,
             id,
             view,
             modules,
@@ -534,13 +530,6 @@ impl Vm {
         } = base;
         session.with_user_data_mut::<Sched, _>(|s| s.set_clock(clock));
         let loader = ModuleLoader::new(compiled.clone(), modules);
-        let entry = compiled.entry.clone();
-        session
-            .with_ctx(|ctx| {
-                let root_require = loader.make_require(ctx, entry);
-                ctx.set_global("require", root_require);
-            })
-            .map_err(ScriptError::from)?;
         let vm = Vm {
             session: RefCell::new(session),
             id,
@@ -556,7 +545,7 @@ impl Vm {
             dispose_abort,
             disposed: Cell::new(false),
         };
-        Ok((vm, loader))
+        (vm, loader)
     }
 
     /// Aborts the VM's disposal `AbortSignal` (`task.signal`) once on hot reload or teardown,

@@ -1,7 +1,7 @@
 //! Integration tests for booting `prelude.js` through PsychoScript's shared `Runtime::boot_modules`
 //! `BootImage`: cross-VM isolation, lazy `console` retirement, reload disposal, and heap metering.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -884,4 +884,106 @@ module.exports = {
         d2.protos_shared < d1.protos_shared,
         "second script must report strictly less protos_shared than first (d1={d1:?}, d2={d2:?})"
     );
+}
+
+/// Fresh boots (`old.is_none()`) skip the post-swap full GC when live reachable heap stays below
+/// `memory_limit / 2`, while hot reloads (`old.is_some()`) and fresh boots at or above
+/// `memory_limit / 2` still run full GC immediately. `memory_limit(0)` clamps to 1 byte (not
+/// unlimited) and is rejected during boot.
+#[test]
+fn fresh_boot_skips_full_gc_below_half_limit_and_collects_on_reload_or_pressure() {
+    struct DropFlag(Rc<Cell<bool>>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    let probes: Rc<RefCell<Vec<Rc<Cell<bool>>>>> = Rc::new(RefCell::new(Vec::new()));
+    let make_opts = |limit: Option<usize>| {
+        let probes = Rc::clone(&probes);
+        let opts = ScriptOptions::new().setup(move |host| {
+            let probes = Rc::clone(&probes);
+            let make = host.ctx().new_local_fn("makeProbe", move |ctx, _| {
+                let dropped = Rc::new(Cell::new(false));
+                probes.borrow_mut().push(Rc::clone(&dropped));
+                let guard = DropFlag(dropped);
+                Ok(ctx.new_local_fn("ephemeral", move |_, _| {
+                    let _keep = &guard;
+                    Ok(Val::UNDEFINED)
+                }))
+            });
+            host.global("makeProbe", make);
+            Ok(())
+        });
+        match limit {
+            Some(bytes) => opts.memory_limit(bytes),
+            None => opts,
+        }
+    };
+
+    let heavy_src = r#"
+const keep = "x".repeat(131072);
+makeProbe();
+module.exports = { render() { return null; }, len() { return keep.length; } };
+"#;
+    let small_src = r#"
+makeProbe();
+module.exports = { render() { return null; } };
+"#;
+
+    // 1. Fresh boot well below the default 64 MiB limit skips the unconditional full GC.
+    let low = Script::with_options("boot_gc_low", Sources::single(heavy_src), make_opts(None));
+    assert!(low.error().is_none(), "low start: {:?}", low.error());
+    assert_eq!(probes.borrow().len(), 1);
+    let live = low.memory();
+    assert!(live >= 262_144, "expected retained string in live heap (live={live})");
+    assert!(
+        live < (64 << 20) / 2,
+        "expected default boot well below half limit (live={live})"
+    );
+    assert!(
+        !probes.borrow()[0].get(),
+        "fresh boot below memory_limit / 2 must skip full GC"
+    );
+    low.collect_garbage();
+    assert!(
+        probes.borrow()[0].get(),
+        "explicit collect_garbage must reclaim the unreferenced boot probe"
+    );
+
+    // 2. Hot reload (old.is_some()) still runs full GC even when live heap is tiny.
+    low.reload(Sources::single(small_src)).expect("reload");
+    assert_eq!(probes.borrow().len(), 2);
+    assert!(
+        probes.borrow()[1].get(),
+        "reload must run full GC even below memory_limit / 2"
+    );
+
+    // 3. Fresh boot at or above memory_limit / 2 runs full GC immediately.
+    let tight_limit = live + live / 2;
+    let tight = Script::with_options(
+        "boot_gc_tight",
+        Sources::single(heavy_src),
+        make_opts(Some(tight_limit)),
+    );
+    assert!(tight.error().is_none(), "tight start: {:?}", tight.error());
+    assert_eq!(probes.borrow().len(), 3);
+    assert!(
+        tight.memory() >= tight_limit / 2,
+        "expected tight boot at or above half limit (live={}, limit={tight_limit})",
+        tight.memory()
+    );
+    assert!(
+        probes.borrow()[2].get(),
+        "fresh boot at or above memory_limit / 2 must run full GC"
+    );
+
+    // 4. memory_limit(0) clamps to 1 byte (never unlimited).
+    let zero = Script::with_options(
+        "boot_gc_zero",
+        Sources::single("module.exports = { render() { return null; } };"),
+        ScriptOptions::new().memory_limit(0),
+    );
+    assert!(zero.error().is_some(), "memory_limit(0) must not be treated as unlimited");
 }
