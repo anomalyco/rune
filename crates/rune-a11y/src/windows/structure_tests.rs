@@ -608,3 +608,22 @@ fn separator_splitter_and_list_marker_uia_control_types_and_aria_roles() {
     assert_eq!(as_i32(&get_prop(&ctx, NodeId(3), UIA_ControlTypePropertyId)), UIA_TextControlTypeId);
     assert_eq!(get_prop(&ctx, NodeId(3), UIA_AriaRolePropertyId).vt(), VT_EMPTY);
 }
+
+#[test]
+fn application_role_maps_to_uia_pane_and_application_aria_role() {
+    use core::mem::ManuallyDrop;
+    use rune_core::com::BStr;
+    use rune_win32::Win32::System::Variant::VT_BSTR;
+
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1)]);
+    let mut app = Node::new(Role::Application);
+    app.set_label("Map");
+    let ctx = make_context(vec![(NodeId(0), root), (NodeId(1), app)], NodeId(0));
+    assert_eq!(as_i32(&get_prop(&ctx, NodeId(1), UIA_ControlTypePropertyId)), UIA_PaneControlTypeId);
+    let aria = get_prop(&ctx, NodeId(1), UIA_AriaRolePropertyId);
+    assert_eq!(aria.vt(), VT_BSTR);
+    // SAFETY: `vt()` was verified to be `VT_BSTR`; `ManuallyDrop` borrows without freeing.
+    let bstr = ManuallyDrop::new(unsafe { BStr::from_raw(aria.as_raw().Anonymous.Anonymous.Anonymous.bstrVal) });
+    assert_eq!(bstr.to_string_lossy(), "application");
+}

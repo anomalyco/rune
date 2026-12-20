@@ -122,6 +122,7 @@ pub(crate) fn ns_role(node: &NodeRef<'_>) -> *const AnyObject {
             Role::TimeInput => ns_string!("AXTimeField"),
             Role::Alert => NSAccessibilityGroupRole,
             Role::AlertDialog => NSAccessibilityWindowRole,
+            Role::Application => NSAccessibilityGroupRole,
             Role::Article => NSAccessibilityGroupRole,
             Role::Banner => NSAccessibilityGroupRole,
             Role::Blockquote => NSAccessibilityGroupRole,
@@ -199,6 +200,7 @@ pub(crate) fn ns_sub_role(node: &NodeRef<'_>) -> Option<*const AnyObject> {
         match role {
             Role::Alert => Some(ns_string!("AXApplicationAlert")),
             Role::AlertDialog => Some(NSAccessibilityDialogSubrole),
+            Role::Application => Some(ns_string!("AXWebApplication")),
             Role::Article => Some(ns_string!("AXDocumentArticle")),
             Role::Banner => Some(ns_string!("AXLandmarkBanner")),
             Role::Button if node.toggled().is_some() => Some(NSAccessibilityToggleSubrole),

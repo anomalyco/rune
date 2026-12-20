@@ -515,3 +515,23 @@ fn fx_backed_selection_coalescing_and_dbus_encoded_maps_preserve_results() {
     let rels = adapter.platform_node(NodeId(2)).relation_set(|id| id).unwrap();
     assert_eq!(rels.get(&RelationType::ControllerFor).map(Vec::as_slice), Some(&[NodeId(3)][..]));
 }
+
+#[test]
+fn application_role_maps_to_embedded_78_not_application_75() {
+    use super::super::wire::AtspiRole;
+
+    let (adapter, _log) = build_adapter(TreeUpdate {
+        nodes: vec![
+            (NodeId(0), with_children(Role::Window, &[NodeId(1)])),
+            (NodeId(1), Node::new(Role::Application)),
+        ],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Full,
+    });
+    assert_eq!(adapter.platform_node(NodeId(1)).role().unwrap(), AtspiRole::Embedded);
+    assert_eq!(AtspiRole::Embedded as u32, 78);
+    assert_eq!(adapter.platform_root().role(), AtspiRole::Application);
+    assert_eq!(AtspiRole::Application as u32, 75);
+}

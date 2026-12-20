@@ -190,6 +190,7 @@ fn canonical_aria_role(role: Role) -> Option<&'static str> {
         Role::Article => "article",
         Role::Feed => "feed",
         Role::Figure => "figure",
+        Role::Application => "application",
         Role::Document => "document",
         Role::Note => "note",
         Role::Image => "img",

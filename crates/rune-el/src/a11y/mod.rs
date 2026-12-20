@@ -16,7 +16,7 @@ pub enum Role {
     TextInput, Button, DefaultButton, Pane, RowHeader, ColumnHeader, RowGroup, List, Table,
     Switch, Menu, MultilineTextInput, SearchInput, DateInput, DateTimeInput, WeekInput, MonthInput,
     TimeInput, EmailInput, NumberInput, PasswordInput, PhoneNumberInput, UrlInput, Alert,
-    AlertDialog, Article, Banner, Blockquote, Canvas, Code, ColorWell, ComboBox, EditableComboBox,
+    AlertDialog, Application, Article, Banner, Blockquote, Canvas, Code, ColorWell, ComboBox, EditableComboBox,
     Complementary, Comment, ContentInfo, Definition, DescriptionList, Details, Dialog, Document,
     Feed, Figure, Footer, Form, Grid, GridCell, Group, Header, Heading, ListBox, Log, Main,
     MenuBar, MenuItemCheckBox, MenuItemRadio, Meter, Navigation, Note, ProgressIndicator,

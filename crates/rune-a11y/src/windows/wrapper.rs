@@ -60,7 +60,7 @@ impl NodeWrapper<'_> {
             Role::Button | Role::DefaultButton | Role::Switch | Role::ColorWell => {
                 UIA_ButtonControlTypeId
             }
-            Role::Pane | Role::ScrollView | Role::TabPanel | Role::Timer => UIA_PaneControlTypeId,
+            Role::Pane | Role::Application | Role::ScrollView | Role::TabPanel | Role::Timer => UIA_PaneControlTypeId,
             Role::List | Role::DescriptionList | Role::ListBox => UIA_ListControlTypeId,
             Role::Table => UIA_TableControlTypeId,
             Role::Menu => UIA_MenuControlTypeId,
@@ -100,6 +100,7 @@ impl NodeWrapper<'_> {
         match self.node.role() {
             Role::Alert => Some("alert"),
             Role::AlertDialog => Some("alertdialog"),
+            Role::Application => Some("application"),
             Role::Article => Some("article"),
             Role::Banner | Role::Header => Some("banner"),
             Role::Button | Role::DefaultButton => Some("button"),

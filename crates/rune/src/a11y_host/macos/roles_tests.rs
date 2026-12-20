@@ -160,6 +160,12 @@ fn feed_role_preserves_accesskit_feed_and_maps_to_ax_group_on_macos() {
 }
 
 #[test]
+fn application_role_maps_to_ax_group_and_web_application_subrole() {
+    assert_eq!(ns_role_rhs("Application"), "NSAccessibilityGroupRole,");
+    assert!(MACOS_ROLES_RS.contains("Role::Application => Some(ns_string!(\"AXWebApplication\")),"));
+}
+
+#[test]
 fn catalog_roles_never_map_to_unknown_on_macos() {
     // Sanity check: the ns_role parser detects NSAccessibilityUnknownRole arms.
     assert!(
