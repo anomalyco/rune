@@ -311,7 +311,7 @@ pub(super) fn try_open_spatial_rigid_translate(
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 #[cold]
 #[inline(never)]
-pub(super) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: bool) {
+pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: bool) {
     const FROM_SCENE: u8 = SCAN_CLEAN;
     let s = rt.env.scale;
     if !same_topo || !(s.is_finite() && s > 0.0) || n == 0 { return; }
