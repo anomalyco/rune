@@ -6,7 +6,7 @@ use crate::runtime::paint::PaintSlotExt;
 use crate::runtime::rect::intersect;
 
 use super::super::reclip::{inset_fade_safe, safe_with_old};
-use super::{Inh, InhCold, Node, RuntimeCore, ScaleMotion, ShiftNode, ShiftRec, f32_same, grid, is_pow2_scale, pixel_snap, shift_offset};
+use super::{Inh, InhCold, Node, RuntimeCore, ScaleMotion, ShiftNode, ShiftRec, f32_same, f64_same, grid, is_pow2_scale, pixel_snap, shift_offset};
 
 /// Subtree contains an `El::paint_contained(origin)` node (`PaintContain::Origin`).
 #[doc(hidden)] pub const CONTAIN_ORIGIN: u8 = 1 << 0;
@@ -101,6 +101,46 @@ fn match_eff_opacity_shift_base(
     if is_offscreen && (sr.flags & super::SHIFT_OFF) != 0 && (sr.flags & (super::INNER_CLIP | super::HAS_LAYER)) == 0
         && r.inst_empty() && (r.range_mask & (super::super::RANGE_IMAGES | super::super::RANGE_HIT_ANY)) == 0
     { super::ShiftMode::Offscreen } else { super::ShiftMode::Visible }
+}
+
+/// True when all coordinate, scroll-residual, rigid-glide, and snap-layer inputs match verbatim
+/// (0-ULP, zero delta) so a stationary isolating-layer opacity fade needs neither `grid()` checks,
+/// scroll-magnitude caps, nor compensated vertical scroll-error rebasing.
+#[cold]
+#[inline(never)]
+#[doc(hidden)] pub fn stationary_fade_coords_ok(
+    pinh: &Inh,
+    sr_origin: [f32; 4],
+    pcold: &InhCold,
+    old_cold: &InhCold,
+    old_entering_cold: &InhCold,
+    s: f32,
+) -> bool {
+    pinh.dx.is_finite()
+        && pinh.dy.is_finite()
+        && pinh.rigid[0].is_finite()
+        && pinh.rigid[1].is_finite()
+        && (pinh.dx * s).is_finite()
+        && (pinh.dy * s).is_finite()
+        && (pinh.rigid[0] * s).is_finite()
+        && (pinh.rigid[1] * s).is_finite()
+        && pinh.dx.to_bits() == sr_origin[0].to_bits()
+        && pinh.dy.to_bits() == sr_origin[1].to_bits()
+        && pinh.rigid[0].to_bits() == sr_origin[2].to_bits()
+        && pinh.rigid[1].to_bits() == sr_origin[3].to_bits()
+        && f64_same(pcold.scroll_dy_err, old_cold.scroll_dy_err)
+        && f64_same(pcold.scroll_rigid_err, old_cold.scroll_rigid_err)
+        && f64_same(pcold.scroll_dy_err, old_entering_cold.scroll_dy_err)
+        && f64_same(pcold.scroll_rigid_err, old_entering_cold.scroll_rigid_err)
+        && pcold.snap_layer == 0
+        && old_cold.snap_layer == 0
+        && old_entering_cold.snap_layer == 0
+        && pcold.snap_steady[0].to_bits() == old_entering_cold.snap_steady[0].to_bits()
+        && pcold.snap_contain[0].to_bits() == old_entering_cold.snap_contain[0].to_bits()
+        && pcold.rigid_corr[0].is_finite()
+        && pcold.rigid_corr[1].is_finite()
+        && rigid_glide_eq(old_cold.rigid_gliding, old_cold.rigid_corr, pcold.rigid_gliding, pcold.rigid_corr)
+        && rigid_glide_eq(old_entering_cold.rigid_gliding, old_entering_cold.rigid_corr, pcold.rigid_gliding, pcold.rigid_corr)
 }
 
 /// Bit-exact equality for `Option<f32>` (distinguishes `-0.0` / `+0.0` and `NaN` payloads).
@@ -241,6 +281,13 @@ fn match_eff_opacity_shift_base(
     #[doc(hidden)] pub outer_snap_steady_x: f32,
     #[doc(hidden)] pub outer_snap_contain_x: f32,
     #[doc(hidden)] pub snap_layer: u32,
+}
+
+impl ContainPlan {
+    #[inline(always)]
+    #[doc(hidden)] pub const fn stationary(pcold: &InhCold) -> Self {
+        Self { contain_x_shifted: false, outer_snap_steady_x: pcold.snap_steady[0], outer_snap_contain_x: pcold.snap_contain[0], snap_layer: 0 }
+    }
 }
 
 /// Classifies node `i`'s own `paint_contain` configuration during `note_painted`.

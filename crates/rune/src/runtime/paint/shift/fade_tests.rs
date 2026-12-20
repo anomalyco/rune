@@ -790,3 +790,183 @@ fn mixed_card_scroll_and_fade_rebase_parity() {
         }
     }
 }
+#[test]
+fn large_exiting_subtree_reuses_descendants_across_fade_and_restores_hits_on_reenter() {
+    let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+    fn view(open: &bool, _: &mut Cx<bool>) -> El {
+        let body = if *open {
+            col().key("viewer").size(320.0, 240.0).scroll(ScrollSpec { stick_bottom: false })
+                .transition(crate::Transition::opacity())
+                .child(col().key("md_root").w(300.0).gap(2.0).children((0..40).map(|i| {
+                    row().key(format!("p-{i}")).size(280.0, 10.0).fill(rgb(0.2, 0.25, 0.3)).hit()
+                        .child(el().key(format!("b-{i}")).size(12.0, 6.0).fill(Color::WHITE))
+                })))
+        } else {
+            col().key("start").size(320.0, 240.0).child(el().key("st").size(16.0, 16.0).fill(Color::BLACK))
+        };
+        col().key("root").size(320.0, 240.0).child(body)
+    }
+
+    let assert_exit_info = |copy: &Runtime<bool>, fresh: &Runtime<bool>, label: &str| {
+        for key in ["viewer", "md_root", "p-0"] {
+            let find = |rt: &Runtime<bool>| {
+                rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && e.exiting)
+                    .unwrap_or_else(|| panic!("{label}: missing exiting element {key:?}"))
+            };
+            assert_eq!(find(copy).opacity.to_bits(), find(fresh).opacity.to_bits(), "{label}: ElementInfo {key:?}");
+        }
+    };
+
+    let (mut strict, mut copy, mut fresh) = new_triple(true, view, (320.0, 240.0));
+    step_triple(&mut strict, &mut copy, &mut fresh, 0.0);
+    step_triple(&mut strict, &mut copy, &mut fresh, DT);
+
+    let (v_start, v_end) = subtree_range(&copy, "viewer");
+    let viewer_ids: Vec<_> = copy.tree.nodes[v_start..v_end].iter().map(|n| n.id).collect();
+    let p0_present = node_idx_by_key(&copy, "p-0");
+    let p0_id = copy.tree.nodes[p0_present].id;
+    let p0_own_present = super::super::scan::own_key(copy.core(), p0_present);
+    assert!(copy.hit.hits.iter().any(|(id, _)| *id == p0_id), "p-0 must hit while present");
+
+    // Frame t: swap large viewer (> 64 nodes) for a tiny 2-node placeholder.
+    for r in [&mut strict, &mut copy, &mut fresh] { r.update(|open, _| *open = false); }
+    step_triple(&mut strict, &mut copy, &mut fresh, DT);
+    assert!(!copy.scene.exiting().is_empty(), "viewer must animate its exit");
+    let (vi, mi, p0_exit) = (node_idx_by_key(&copy, "viewer"), node_idx_by_key(&copy, "md_root"), node_idx_by_key(&copy, "p-0"));
+    let range = subtree_range(&copy, "md_root");
+    let limit = (copy.tree.nodes.len() / 4).max(64);
+    assert!(range.1 - range.0 > limit, "exiting subtree ({}) must exceed scan limit ({limit})", range.1 - range.0);
+    {
+        let flags = &copy.paint.keep.or_init().scan_flags;
+        assert_ne!(flags[vi] & super::super::SCAN_DYNAMIC_EXCL, 0, "exiting root must be excluded");
+        assert_eq!(flags[mi] & super::super::SCAN_DYNAMIC_EXCL, 0, "exiting descendant must stay unmarked");
+    }
+    assert_ne!(super::super::scan::own_key(copy.core(), p0_exit), p0_own_present, "own_key bit 5 must flip on exit");
+    assert_eq!(copy.paint_keep_last_kept(), 0, "exit-0 must repaint descendants after bit-5 flip");
+    assert!(copy.hit.hits.iter().all(|(id, _)| !viewer_ids.contains(id)), "exit-0 must drop exiting hits");
+    assert_eq!(strict.paint_keep_mismatches(), 0, "exit-0 strict mismatch");
+    super::tests::assert_matches_fresh(&mut copy, &mut fresh, "exit-0");
+    assert_exit_info(&copy, &fresh, "exit-0");
+
+    // Frames t+1..: exiting descendants reuse PaintKeep across the isolating opacity fade.
+    let mut copied_frames = 0usize;
+    #[cfg(debug_assertions)]
+    let mut reused_frames = 0usize;
+    for f in 1..40 {
+        step_triple(&mut strict, &mut copy, &mut fresh, DT);
+        assert!(!copy.scene.exiting().is_empty(), "exit-{f}: viewer finished before reuse");
+        assert_eq!(strict.paint_keep_mismatches(), 0, "exit-{f}: strict mismatch");
+        let vh = copy.paint.inh_scratch[node_idx_by_key(&copy, "viewer")];
+        let range = subtree_range(&copy, "md_root");
+        let label = format!("exit-{f}");
+        assert_fade_parity(&mut copy, &mut fresh, Some(range), &[], &label);
+        assert_exit_info(&copy, &fresh, &label);
+        assert!(copy.hit.hits.iter().all(|(id, _)| !viewer_ids.contains(id)), "{label}: stale exiting hit");
+        if vh.opacity > contain::EFF_OPACITY_MIN && vh.opacity < 0.99 && copy.paint_keep_last_kept() >= range.1 - range.0 {
+            copied_frames += 1;
+        }
+        #[cfg(debug_assertions)]
+        if strict.paint.keep.or_init().verify_shift[node_idx_by_key(&strict, "md_root")]
+            .is_some_and(|p| p.eff_opacity_base_xor != 0)
+        {
+            reused_frames += 1;
+        }
+        if copied_frames >= 3 { break; }
+    }
+    assert!(copied_frames >= 1, "expected PaintKeep reuse of exiting descendants during fade");
+    #[cfg(debug_assertions)]
+    assert!(reused_frames >= 1, "expected eff_opacity shift reuse during exit fade");
+
+    // Re-enter while still exiting: exit cancels, bit 5 flips back, and hits return immediately.
+    for r in [&mut strict, &mut copy, &mut fresh] { r.update(|open, _| *open = true); }
+    step_triple(&mut strict, &mut copy, &mut fresh, DT);
+    let p0_re = node_idx_by_key(&copy, "p-0");
+    assert!(!copy.core().subtree_exiting(p0_re), "re-entered p-0 must leave exiting subtree");
+    assert_eq!(super::super::scan::own_key(copy.core(), p0_re), p0_own_present, "own_key bit 5 must flip back");
+    assert!(copy.hit.hits.iter().any(|(id, _)| *id == copy.tree.nodes[p0_re].id), "re-enter must restore hits");
+    assert_eq!(strict.paint_keep_mismatches(), 0, "reenter strict mismatch");
+    super::tests::assert_matches_fresh(&mut copy, &mut fresh, "reenter");
+}
+
+#[test]
+fn exiting_subtree_blocks_cycle_fill_offset_and_direct_live_fill_slots() {
+    use crate::{Live, ManualClock, Spring, Transition, Tween};
+    use std::time::Duration;
+
+    let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+    struct State { open: bool, color: Color, tw: Tween<[f32; 2]>, live: Live<Color> }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().key("root").size(200.0, 140.0).fill(rgb(0.1, 0.1, 0.1));
+        if s.open {
+            root = root
+                .child(
+                    col().key("panel").size(160.0, 80.0).transition(Transition::opacity())
+                        .child(el().key("swatch").size(40.0, 20.0).fill(s.color))
+                        .child(el().key("mover").absolute(10.0, 30.0).size(40.0, 20.0).fill(rgb(0.2, 0.6, 0.9)).live_offset(&s.tw))
+                        .child(el().key("pad").size(40.0, 20.0).fill(rgb(0.15, 0.15, 0.15))),
+                )
+                .child(
+                    col().key("solo").size(60.0, 30.0).transition(Transition::opacity())
+                        .child(el().key("lamp").size(32.0, 20.0).live_fill(&s.live)),
+                );
+        }
+        root
+    }
+
+    let make = |strict: bool, copies: bool| {
+        let state = State {
+            open: true,
+            color: rgb(0.2, 0.3, 0.8),
+            tw: Tween::linear([0.0, 0.0], [40.0, 0.0], Duration::from_millis(400)),
+            live: Live::new(rgb(0.3, 0.7, 0.4)),
+        };
+        let mut rt = Runtime::new(state, view, (200.0, 140.0), Env::new(true, 1.0));
+        rt.set_system_reduced_motion(false);
+        rt.set_live_visible(true);
+        rt.core_mut().wall_start = Some(crate::time::now());
+        let mut clock = ManualClock::new(60.0);
+        clock.seek(1.0);
+        rt.core_mut().frame.set_test_clock(clock);
+        if strict { rt.set_paint_keep_strict(true); }
+        if copies { rt.set_paint_keep_copies(true); }
+        rt.frame(0.0);
+        rt
+    };
+
+    let (mut strict, mut copy, mut fresh) = (make(true, false), make(false, true), make(false, false));
+    let seek = |rt: &mut Runtime<State>, t: f64| rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(t);
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.update(|s, tx| { s.color = rgb(0.9, 0.2, 0.2); tx.color_motion(Spring::new(0.8, 0.0)); });
+        seek(r, 1.0 + DT);
+    }
+    step_triple(&mut strict, &mut copy, &mut fresh, DT);
+    for r in [&mut strict, &mut copy, &mut fresh] { r.update(|s, _| s.open = false); }
+
+    for step in 0..4u32 {
+        let t = 1.0 + f64::from(step + 2) * DT;
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            seek(r, t);
+            r.state.live.set(rgb(0.8, 0.2 + 0.1 * step as f32, 0.3));
+        }
+        step_triple(&mut strict, &mut copy, &mut fresh, DT);
+        assert!(!copy.scene.exiting().is_empty(), "step={step}: panel must still be exiting");
+        let (pi, si, mi, li) = (
+            node_idx_by_key(&copy, "panel"), node_idx_by_key(&copy, "swatch"),
+            node_idx_by_key(&copy, "mover"), node_idx_by_key(&copy, "lamp"),
+        );
+        let core = copy.core(); assert!(core.subtree_exiting(si) && core.subtree_exiting(mi) && core.subtree_exiting(li));
+        {
+            let flags = &copy.paint.keep.or_init().scan_flags;
+            assert_ne!(flags[pi] & super::super::SCAN_DYNAMIC_EXCL, 0);
+            assert_eq!(flags[si] & super::super::SCAN_DYNAMIC_EXCL, 0);
+            assert_eq!(flags[mi] & super::super::SCAN_DYNAMIC_EXCL, 0);
+        }
+        copy.core_mut().record_offset_slots([0.0, 0.0, 200.0, 140.0]);
+        let k = copy.paint.keep.or_init();
+        assert!(k.cycles.fill_slots.is_empty(), "step={step}: exiting fill slot must be rejected");
+        assert!(k.cycles.offsets.is_empty(), "step={step}: exiting offset slot must be rejected");
+        assert!(k.direct_fill_slots.is_empty(), "step={step}: exiting direct live_fill must be rejected");
+        assert_eq!(strict.paint_keep_mismatches(), 0, "step={step}: strict mismatch");
+        super::tests::assert_matches_fresh(&mut copy, &mut fresh, &format!("exit-cycle-{step}"));
+    }
+}

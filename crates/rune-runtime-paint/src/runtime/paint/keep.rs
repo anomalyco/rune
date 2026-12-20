@@ -239,6 +239,7 @@ impl Default for PaintRec {
     #[doc(hidden)] pub end_nodes_gen: Option<u64>,
     same_topo: scan::SameTopoState,
     prev_plain_own: Option<u64>,
+    prev_exiting_start: u32,
     prev_any_screen_box: bool,
     prev_lifted_gen: Option<u64>,
     prev_paint_epoch: Option<u32>,
@@ -443,7 +444,7 @@ impl PaintKeepCoreExt for RuntimeCore {
             return;
         }
         if !k.recording {
-            k.prev_plain_own = None;
+            k.prev_plain_own = None; k.prev_exiting_start = 0;
             k.prev_cache_spans.clear();
             k.prev_cache_overflow = true;
             k.prev_growth_dirty.clear();
@@ -588,7 +589,7 @@ impl PaintKeepCoreExt for RuntimeCore {
             struct_same
         };
         let (has_sticky, prev_has_sticky) = (self.tree.has_sticky, k.prev_has_sticky);
-        let (prev_plain_own, prev_any_screen_box, prev_lifted_gen) = (k.prev_plain_own, k.prev_any_screen_box, k.prev_lifted_gen);
+        let (prev_plain_own, prev_exiting_start, prev_any_screen_box, prev_lifted_gen) = (k.prev_plain_own, k.prev_exiting_start as usize, k.prev_any_screen_box, k.prev_lifted_gen);
         scan::fill_fits(self, clean_spans_ok && preserve_fits);
         self.prepare_virtual_origins(n);
         if !self.paint.keep.or_init().on {
@@ -598,6 +599,7 @@ impl PaintKeepCoreExt for RuntimeCore {
             let state::PaintState { cache_inside_scratch, growth_dirty_nodes, growth_dirty_overflow, keep, .. } = &mut self.paint;
             let k = keep.or_insert();
             k.prev_plain_own = first_plain_own;
+            k.prev_exiting_start = if first_plain_own.is_some() { u32::MAX } else { 0 };
             k.prev_growth_dirty.clear();
             if first_plain_own.is_some() && !*growth_dirty_overflow {
                 if first_sparse_growth {
@@ -691,6 +693,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         };
         let lifted_ok = prev_lifted_gen.is_none() || (has_lifted && prev_lifted_gen == Some(layer_order_gen));
         let any_screen_box = prev_any_screen_box || self.paint.keep.or_init().prev_any_screen_box;
+        let exiting_limit = prev_exiting_start.min(scan_ctx.exiting_start);
         let fast_clean_own = (same_topo
             && reuse_end
             && (clean_spans_ok || (non_commit_clean && n > 0))
@@ -705,7 +708,8 @@ impl PaintKeepCoreExt for RuntimeCore {
             && !any_screen_box
             && !self.paint.keep.or_init().prev_growth_dirty_overflow
             && prev_plain_own.is_some()
-            && prev_plain_own == scan_ctx.plain_own)
+            && prev_plain_own == scan_ctx.plain_own
+            && (n == 0 || exiting_limit > 0))
             .then_some(scan_ctx.plain_own)
             .flatten();
         let (mut clean_idx, mut vs_idx, mut vl_idx, mut cache_idx, mut i) = (0usize, 0usize, 0usize, 0usize, 0usize);
@@ -770,6 +774,7 @@ impl PaintKeepCoreExt for RuntimeCore {
                             chunk_end = chunk_end.min(g as usize);
                         }
                     }
+                    chunk_end = chunk_end.min(exiting_limit);
                     if chunk_end > i {
                         scan::finish_clean_span_fast(self, &scan_ctx, i, chunk_end, default_own);
                         i = chunk_end;
@@ -830,6 +835,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         if !reuse_end { k.open.clear(); }
         k.end_nodes_gen = Some(nodes_gen);
         k.prev_plain_own = (!scan_ctx.has_modal).then_some(scan_ctx.plain_own).flatten();
+        k.prev_exiting_start = if k.prev_plain_own.is_some() { scan_ctx.exiting_start.min(u32::MAX as usize) as u32 } else { 0 };
         k.prev_growth_dirty.clear();
         if k.prev_plain_own.is_some() && !*growth_dirty_overflow {
             if scan_ctx.has_sparse_growth_dirty {

@@ -422,25 +422,24 @@ fn mark_own_inh_handle_chain(nodes: &[Node], shift: &mut [ShiftRec], idx: usize,
             || sr_origin[3].abs() >= 8192.0
             || pcold.snap_shift_int != 0
             || old_cold.snap_shift_int != 0);
-    let has_scroll_err = raw_scroll_err || deep_scroll_y || origin_rebase_y != 0.0;
+    let (old_group_rect, old_fade_origin, old_paint_fade_origin) = (old_entering_cold.group_rect, old_entering_cold.fade_origin, old_entering_cold.paint_fade_origin);
+    let clip_edges = super::reclip::changed_edges(old_outer_clip, pinh_clip, old_outer_paint_clip, pinh_paint_clip);
+    let clip_changed = clip_edges != 0;
+    let fade_edges = super::reclip::fade_origin_changed_edges(old_fade_origin, pcold.fade_origin, old_paint_fade_origin, pcold.paint_fade_origin);
+    let fade_origin_changed = fade_edges != 0;
+    let group_rect_moved = pcold.group_rect.map(f32::to_bits) != old_group_rect.map(f32::to_bits);
+    let stationary_fade = eff_opacity_base_xor != 0 && !r.has_marker() && origin_rebase_y == 0.0
+        && !clip_changed && !fade_origin_changed && !group_rect_moved && !growth_bottom_changed && !rigid_glide_changed
+        && contain::stationary_fade_coords_ok(pinh, sr_origin, pcold, old_cold, old_entering_cold, s);
+    let no_row_shift = rt.paint.row_dy.is_empty() && (rt.motion.stacks.is_empty() || rt.commit.virtuals.is_empty());
+    let has_scroll_err = !(stationary_fade && no_row_shift) && (raw_scroll_err || deep_scroll_y || origin_rebase_y != 0.0);
     if has_scroll_err
         && (!pcold.in_scroll
             || rt.tree.node(i).scroll.is_some()
             || !f32_same(old_h.dy, sr_origin[1])
             || !f32_same(old_h.rigid[1], sr_origin[3])
             || (sr.flags & HAS_NON_UNIFORM_SCROLL_CHILD) != 0)
-    {
-        return None;
-    }
-    let (old_group_rect, old_fade_origin, old_paint_fade_origin) = (
-        old_entering_cold.group_rect,
-        old_entering_cold.fade_origin,
-        old_entering_cold.paint_fade_origin,
-    );
-    let clip_edges = super::reclip::changed_edges(old_outer_clip, pinh_clip, old_outer_paint_clip, pinh_paint_clip);
-    let clip_changed = clip_edges != 0;
-    let fade_edges = super::reclip::fade_origin_changed_edges(old_fade_origin, pcold.fade_origin, old_paint_fade_origin, pcold.paint_fade_origin);
-    let fade_origin_changed = fade_edges != 0;
+    { return None; }
     if (clip_changed || fade_origin_changed) && super::reclip::blocked_by_sticky(rt, i) { return None; }
     let ddx = pinh.dx - sr_origin[0];
     let ddy = if origin_rebase_y != 0.0 {
@@ -471,7 +470,6 @@ fn mark_own_inh_handle_chain(nodes: &[Node], shift: &mut [ShiftRec], idx: usize,
         }
         f64::from(ddy)
     };
-    let group_rect_moved = pcold.group_rect.map(f32::to_bits) != old_group_rect.map(f32::to_bits);
     let group_rect_rigid = pcold.group_rect == [old_group_rect[0] + ddx, old_group_rect[1] + ddy, old_group_rect[2] + ddx, old_group_rect[3] + ddy];
     if !group_rect_rigid && (pcold.group_hidden || (sr.flags & INNER_GROUP_HIDDEN) != 0) {
         return None;
@@ -486,35 +484,21 @@ fn mark_own_inh_handle_chain(nodes: &[Node], shift: &mut [ShiftRec], idx: usize,
     // integer pixel shifts stay bit-exact via `quantize_rigid_y`, and `recompute_drawn_y`
     // recomputes `drawn` and hit-rect vertical bounds directly from `scene.presented` unless
     // exact pow2 scale deltas preserve 0-ULP `old[1] + ddy` identity directly.
-    if grid(pinh.dx, s) != pinh.dx || grid(sr_origin[0], s) != sr_origin[0] {
-        return None;
-    }
+    if !stationary_fade && (grid(pinh.dx, s) != pinh.dx || grid(sr_origin[0], s) != sr_origin[0]) { return None; }
     let recompute_drawn_y = if has_scroll_err {
-        let exact_pow2_delta = is_pow2_scale(s)
-            && f64_same(pcold.scroll_dy_err, old_cold.scroll_dy_err)
-            && f64::from(ddy) == ddy64
-            && grid(pinh.dy, s) == pinh.dy
-            && grid(sr_origin[1], s) == sr_origin[1];
+        let exact_pow2_delta = is_pow2_scale(s) && f64_same(pcold.scroll_dy_err, old_cold.scroll_dy_err)
+            && f64::from(ddy) == ddy64 && grid(pinh.dy, s) == pinh.dy && grid(sr_origin[1], s) == sr_origin[1];
         (ddy != 0.0 || origin_rebase_y != 0.0) && !exact_pow2_delta
     } else {
-        if grid(pinh.dy, s) != pinh.dy || grid(sr_origin[1], s) != sr_origin[1] {
-            return None;
-        }
+        if !stationary_fade && (grid(pinh.dy, s) != pinh.dy || grid(sr_origin[1], s) != sr_origin[1]) { return None; }
         false
     };
     let max_mag_x = if is_pow2_scale(s) { 65536.0 } else { 8192.0 };
-    let max_mag_y = if is_pow2_scale(s) || (has_scroll_err && pcold.in_scroll) {
-        65536.0
-    } else {
-        8192.0
-    };
-    if pinh.dx.abs() >= max_mag_x || pinh.dy.abs() >= max_mag_y
+    let max_mag_y = if is_pow2_scale(s) || (has_scroll_err && pcold.in_scroll) { 65536.0 } else { 8192.0 };
+    if !stationary_fade && (pinh.dx.abs() >= max_mag_x || pinh.dy.abs() >= max_mag_y
         || sr_origin[0].abs() >= max_mag_x || sr_origin[1].abs() >= max_mag_y
         || pinh.rigid[0].abs() >= max_mag_x || pinh.rigid[1].abs() >= max_mag_y
-        || sr_origin[2].abs() >= max_mag_x || sr_origin[3].abs() >= max_mag_y
-    {
-        return None;
-    }
+        || sr_origin[2].abs() >= max_mag_x || sr_origin[3].abs() >= max_mag_y) { return None; }
     let ddx_px = ddx * s;
     let ddy_px = if has_scroll_err { (ddy64 * f64::from(s)) as f32 } else { ddy * s };
     let new_rx = pixel_snap::quantize_px(pinh.rigid[0] * s);
@@ -577,11 +561,9 @@ fn mark_own_inh_handle_chain(nodes: &[Node], shift: &mut [ShiftRec], idx: usize,
     } else if (old_entering_cold.growth_bottom.is_some() || pcold.growth_bottom.is_some())
         && !contain::growth_bottom_bounds_ok(sr, old_entering_cold.growth_bottom, pcold.growth_bottom, ddy_px, shift_y)
     { return None; }
-    let contain_plan = contain::verify_shift(
-        rt, sr, sr_origin, pinh, pcold, old_entering_cold, old_h.rigid[0],
-        (ddx, ddy, ddx_px, ddy_px, shift_x, shift_y),
-        has_scroll_err, s, is_pow2_scale(s),
-    )?;
+    let contain_plan = if stationary_fade && !has_scroll_err { contain::ContainPlan::stationary(pcold) } else {
+        contain::verify_shift(rt, sr, sr_origin, pinh, pcold, old_entering_cold, old_h.rigid[0], (ddx, ddy, ddx_px, ddy_px, shift_x, shift_y), has_scroll_err, s, is_pow2_scale(s))?
+    };
     if rigid_glide_changed && contain_plan.contain_x_shifted { return None; }
 
     let (eff_ddx, eff_ddy, eff_dpx_x, eff_dpx_y) = if !is_offscreen && rigid_glide_changed {
@@ -612,11 +594,9 @@ fn mark_own_inh_handle_chain(nodes: &[Node], shift: &mut [ShiftRec], idx: usize,
         return None;
     }
     let vis_clip = pinh_paint_clip;
-    let (mode, edge_clipped) = if eff_opacity_base_xor != 0 && !r.has_marker()
-        && ddx == 0.0 && ddy == 0.0 && shift_x == 0.0 && shift_y == 0.0 && origin_rebase_y == 0.0
-        && !clip_changed && !fade_origin_changed && vp_edges == 0 && !group_rect_moved
-        && !growth_bottom_changed && !rigid_glide_changed && !contain_plan.contain_x_shifted && !has_scroll_err && pcold.snap_layer == 0
-    { (contain::stationary_fade_mode(r, sr, is_offscreen), false) } else if (sr.flags & ANY_SEEN) == 0 {
+    let (mode, edge_clipped) = if stationary_fade && shift_x == 0.0 && shift_y == 0.0 && vp_edges == 0 && !contain_plan.contain_x_shifted && !has_scroll_err {
+        (contain::stationary_fade_mode(r, sr, is_offscreen), false)
+    } else if (sr.flags & ANY_SEEN) == 0 {
         if !offscreen_still_hidden(rt, i, r, sr, vis_clip, vp, vp_edges, fade_origin_changed, ddx_px, ddy_px) {
             return None;
         }
