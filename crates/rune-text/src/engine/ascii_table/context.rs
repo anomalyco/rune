@@ -751,7 +751,7 @@ impl AsciiShapeTable {
         run_range: Range<usize>,
         used_mask: u128,
         text_is_plain_ascii: bool,
-        text_is_ascii_or_ui_punct: bool,
+        _text_is_ascii_or_ui_punct: bool,
         whole_text: bool,
     ) -> bool {
         let Some(run_bytes) = full_bytes.get(run_range.clone()) else {
@@ -763,16 +763,12 @@ impl AsciiShapeTable {
             } else {
                 self.can_shape_in_context(full_bytes, run_range.clone(), used_mask, text_is_plain_ascii)
                     || self.punct.get().and_then(Option::as_deref).is_some_and(|p| {
-                        punct::can_shape_with_punct_in_context(
-                            self, p, full_bytes, run_range, used_mask, text_is_ascii_or_ui_punct,
-                        )
+                        punct::can_shape_with_punct_in_context(self, p, full_bytes, run_range, used_mask)
                     })
             }
         } else {
             self.punct.get().and_then(Option::as_deref).is_some_and(|p| {
-                punct::can_shape_with_punct_in_context(
-                    self, p, full_bytes, run_range, used_mask, text_is_ascii_or_ui_punct,
-                )
+                punct::can_shape_with_punct_in_context(self, p, full_bytes, run_range, used_mask)
             })
         }
     }

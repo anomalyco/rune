@@ -474,7 +474,7 @@ pub(in super::super) fn can_shape_with_punct(
     whole_text: bool,
 ) -> bool {
     let mut allowed = table.eligible_mask | punct.eligible_u128();
-    if !text_is_ascii_or_ui_punct {
+    if !whole_text || !text_is_ascii_or_ui_punct {
         allowed &= !(table.non_ascii_context_unsafe_mask | punct.ctx_unsafe_mask);
     }
     if !whole_text {
@@ -494,7 +494,6 @@ pub(in super::super) fn can_shape_with_punct_in_context(
     full_bytes: &[u8],
     run_range: Range<usize>,
     used_mask: u128,
-    text_is_ascii_or_ui_punct: bool,
 ) -> bool {
     let Some(run_bytes) = full_bytes.get(run_range.clone()) else {
         return false;
@@ -502,18 +501,18 @@ pub(in super::super) fn can_shape_with_punct_in_context(
     if (used_mask & !(table.eligible_mask | punct.eligible_u128())) != 0 {
         return false;
     }
-    if run_bytes.is_empty() {
-        return true;
+    if run_bytes.is_empty() || (run_range.start == 0 && run_range.end == full_bytes.len()) {
+        return check_punct_run(table, punct, &[], run_bytes, &[], used_mask, used_mask);
     }
-    let is_true_whole = run_range.start == 0 && run_range.end == full_bytes.len();
+    // Never mask out `non_ascii_context_unsafe_mask` / `ctx_unsafe_mask` on sub-runs even when
+    // the full text is ASCII+UI-punct: if all visible punct slots were dropped before or mid-GPOS,
+    // later contextual GPOS lookups referencing a dropped UI-punct scalar are only recorded in
+    // `table.non_ascii_context_unsafe_mask` and must still inspect the 5-scalar outer window.
     let unsafe_mask = table.edge_context_unsafe_mask
         | punct.edge_unsafe_mask
-        | if is_true_whole || text_is_ascii_or_ui_punct {
-            0
-        } else {
-            table.non_ascii_context_unsafe_mask | punct.ctx_unsafe_mask
-        };
-    if is_true_whole || (used_mask & unsafe_mask) == 0 {
+        | table.non_ascii_context_unsafe_mask
+        | punct.ctx_unsafe_mask;
+    if (used_mask & unsafe_mask) == 0 {
         return check_punct_run(table, punct, &[], run_bytes, &[], used_mask, used_mask);
     }
     let outer_elig = table.outer_ctx_eligible_mask | punct.outer_ctx_eligible_u128();

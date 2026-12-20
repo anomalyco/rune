@@ -6,7 +6,8 @@
 use std::sync::Arc;
 
 use rune_font::{
-    Direction, FontRef, SFNT_TRUETYPE, ShapePlan, ShaperData, Tag, UnicodeBuffer, tags,
+    Direction, FontRef, SFNT_TRUETYPE, ShapeOptions, ShapePlan, ShaperData, Tag, UnicodeBuffer,
+    tags,
 };
 
 use crate::engine::unicode::Whitespace;
@@ -319,13 +320,17 @@ fn inline_code_chips_and_letter_spacing_match_0ulp() {
         }
 
         // Custom `letter_spacing` on `CodePad` expands `U+202F` while leaving `U+2066`/`U+2069` at 0.
+        // `build_shaper_features` disables `liga/clig/dlig/hlig` when `letter_spacing != 0`,
+        // creating a distinct `PlanKey`, so warm that plan up to exercise `emit_punct` directly.
+        let mut ls_base = base.clone();
+        ls_base.letter_spacing = 1.25;
+        drop(shape_spans(&mut fast, &col, &ls_base, &[], WARM_ASCII, BaseDirection::Ltr));
+        drop(shape_spans(&mut fast, &col, &ls_base, &[], "a\u{202f}b", BaseDirection::Ltr));
         let pad_text = "Run \u{202f}\u{202f}\u{2066}code\u{2069}\u{202f}\u{202f} in text.";
-        let mut open = base.clone();
+        let mut open = ls_base.clone();
         open.range = 4..13;
-        open.letter_spacing = 1.25;
-        let mut close = base.clone();
+        let mut close = ls_base;
         close.range = 17..26;
-        close.letter_spacing = 1.25;
         let plain = shape_spans(&mut reference, &col, &base, &[], pad_text, BaseDirection::Ltr);
         let hits0 = fast.shaper.ascii_hits;
         let harf0 = fast.shaper.harf_bytes_submitted();
@@ -578,4 +583,53 @@ fn synthetic_sfnt_hidden_ignorable_guards_and_empty_gpos_cache() {
     assert_eq!(c1.punct_table(), u.punct_table());
     assert_eq!(c2.punct_table(), u.punct_table());
     assert_eq!(cache.punct_gpos_hits(), 1);
+
+    // (g) Dropping the only visible punct (`U+00B7`) mid-GPOS while hidden `11..=13` survive must
+    // not let `text_is_ascii_or_ui_punct = true` skip outer-context checks for a later GPOS
+    // `ChainContextual` lookup (`pos [U+00B7] A' <+200>`) recorded only in `non_ascii_context_unsafe_mask`.
+    let mut ts = synth_base_tables(true, 500);
+    let mut sub12 = Vec::new();
+    for v in [12_u16, 0] { pu16(&mut sub12, v); }
+    for v in [52_u32, 0, 3, 0x20, 0x7E, 1, 0x00B7, 0x00B7, u32::from(GID_NNBSP), 0x200B, 0x200B, u32::from(GID_ZWSP)] {
+        pu32(&mut sub12, v);
+    }
+    let mut cmap = Vec::new();
+    for v in [0_u16, 1, 3, 10] { pu16(&mut cmap, v); }
+    pu32(&mut cmap, 12);
+    cmap.extend_from_slice(&sub12);
+    ts.retain(|(tag, _)| *tag != tags::CMAP);
+    ts.push((tags::CMAP, cmap));
+    let lk0 = build_lookup(2, &[&build_pair_fmt1(GID_NNBSP, ascii_gid(b'B'), 0x0004, 0x0004, &[-10], &[-10])]);
+    let mut chain = Vec::new();
+    for v in [3_u16, 1, 18, 1, 24, 0, 1, 0, 2] { pu16(&mut chain, v); }
+    chain.extend_from_slice(&cov1(&[GID_NNBSP]));
+    chain.extend_from_slice(&cov1(&[ascii_gid(b'A')]));
+    let lk1 = build_lookup(8, &[&chain]);
+    let mut sp200 = vec![0_u8, 1, 0, 8, 0, 4];
+    pi16(&mut sp200, 200);
+    sp200.extend_from_slice(&cov1(&[ascii_gid(b'A')]));
+    let lk2 = build_lookup(1, &[&sp200]);
+    ts.push((tags::GPOS, build_ot_latn(tags::KERN, &[0, 1], &[lk0, lk1, lk2])));
+    let bytes = build_sfnt(ts);
+    let font = FontRef::from_index(&bytes, 0).unwrap();
+    let data = ShaperData::new(&font);
+    let shaper = data.shaper(&font).build();
+    let plan = ShapePlan::for_shaper(&shaper, Direction::LeftToRight, Some(tags::LATN), None, &[]).unwrap();
+    let (t, mut buf) = AsciiShapeTable::build(&bytes, 0, &shaper, &plan, None, &[], UnicodeBuffer::new());
+    let t = t.expect("eligible table with surviving hidden slots");
+    assert_eq!(t.punct_eligible_mask(), DEFAULT_IGNORABLE_PUNCT_MASK);
+    assert!(has_byte(t.non_ascii_context_unsafe_mask, b'A'));
+    assert!(!has_byte(t.edge_context_unsafe_mask, b'A'));
+    assert!(!has_byte(t.punct_table().expect("punct").edge_unsafe_mask, b'A'));
+    buf.clear();
+    buf.add('A', 0);
+    buf.set_pre_context("\u{00B7}");
+    buf.set_direction(Direction::LeftToRight);
+    buf.set_script(tags::LATN);
+    let gbuf = shaper.shape(buf, ShapeOptions::new().plan(Some(&plan)));
+    assert_eq!(gbuf.glyph_positions()[0].x_advance, 700, "rune-font must apply pos [U+00B7] A' <+200>");
+    let mdot_a = "\u{00B7}A";
+    assert!(!t.can_shape_or_punct_in_context(mdot_a.as_bytes(), 2..3, 1_u128 << b'A', false, true, false));
+    assert!(!t.can_shape_or_punct_in_context("\u{00B7}\u{200b}A".as_bytes(), 2..6, scan_plain_ascii_or_punct("\u{200b}A".as_bytes()).unwrap(), false, true, false));
+    assert!(t.can_shape_or_punct_in_context("     A".as_bytes(), 5..6, 1_u128 << b'A', false, true, false));
 }
