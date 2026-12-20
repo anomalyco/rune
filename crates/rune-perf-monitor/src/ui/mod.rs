@@ -437,13 +437,32 @@ impl<'a> PerfPanel<'a> {
         on_action: impl Fn(&mut S, PerfAction, &mut Tx) + 'static,
     ) -> El {
         if !self.state.is_visible() {
-            return el().key("perf-panel-hidden").size(0.0, 0.0);
+            return hidden_panel();
         }
+        let window_size = cx.window_size();
+        let theme = self
+            .theme
+            .unwrap_or_else(|| PerfTheme::for_dark(cx.system_dark()));
+        let renderer_kind = self
+            .renderer_override
+            .unwrap_or_else(|| cx.renderer_kind());
+        let action_sink = self.state.action_sink();
+        action_sink.set(on_action);
+        self.view_inner(window_size, theme, renderer_kind, action_sink)
+    }
+
+    #[inline(never)]
+    fn view_inner(
+        self,
+        (win_w, win_h): (f32, f32),
+        theme: PerfTheme,
+        renderer_kind: rune::RendererKind,
+        action_sink: state::ActionSink,
+    ) -> El {
         let snapshot = self
             .state
             .snapshot()
             .unwrap_or_else(|| Rc::new(PanelSnapshot::default()));
-        let (win_w, win_h) = cx.window_size();
         let [raw_w, raw_h] = self.viewport.unwrap_or([win_w, win_h]);
         let avail_w = (raw_w.is_finite() && raw_w > 0.0).then_some(raw_w);
         let avail_h = (raw_h.is_finite() && raw_h > 0.0).then_some(raw_h);
@@ -459,13 +478,9 @@ impl<'a> PerfPanel<'a> {
         } else {
             saved_layout
         };
-        let theme = self
-            .theme
-            .unwrap_or_else(|| PerfTheme::for_dark(cx.system_dark()));
         let _ = self.fast_paths;
         let live_bars = self.state.allows_live_bars();
         let observer = self.state.observer();
-        let renderer_kind = self.renderer_override.unwrap_or_else(|| cx.renderer_kind());
         let display_hz = self
             .display_hz_override
             .filter(|hz| hz.is_finite() && *hz > 0.0)
@@ -492,9 +507,7 @@ impl<'a> PerfPanel<'a> {
             (StageMode::Avg, Some(ps)) => (&ps.avg_spans, ps.avg_top_system),
             (_, None) => (self.attribution.spans, None),
         };
-        let action_sink = self.state.action_sink();
-        action_sink.set(on_action);
-        let view_ctx: PanelViewCtx<'_, S> = PanelViewCtx {
+        let view_ctx = PanelViewCtx {
             title: self.title,
             theme,
             pub_rev: self.state.pub_rev(),
@@ -517,7 +530,6 @@ impl<'a> PerfPanel<'a> {
             forced_compact,
             close_shortcut_hint: self.close_shortcut_hint.as_deref(),
             on_action: action_sink,
-            _state: std::marker::PhantomData,
         };
         match effective_layout {
             PerfLayout::BottomTape => layout_tape::render_bottom_tape(&view_ctx),
@@ -526,6 +538,11 @@ impl<'a> PerfPanel<'a> {
             PerfLayout::RightFull => layout_full::render_right_full(&view_ctx),
         }
     }
+}
+
+#[inline(never)]
+fn hidden_panel() -> El {
+    el().key("perf-panel-hidden").size(0.0, 0.0)
 }
 
 pub(crate) use widgets::{

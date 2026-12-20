@@ -3,7 +3,6 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::marker::PhantomData;
 use std::rc::Rc;
 
 mod icons;
@@ -12,7 +11,7 @@ use icons::{
     ChevronDir, bolt_shape, chevron_rtl_pair_shape, chevron_shape, close_shape, copy_shape,
     dock_bottom_shape, dock_right_shape, download_shape, pause_shape, play_shape, reset_shape,
 };
-use rune::{Color, Direction, El, Shape, Side, Tx, col, el, row, text};
+use rune::{Color, Direction, El, Shape, Side, col, el, row, text};
 
 use crate::ui::charts::{ChartOpts, PerfChartKind, StageMode, build_shape_with_budget};
 use crate::ui::dock::PerfLayout;
@@ -28,7 +27,7 @@ use crate::ui::theme::{PerfTheme, typo};
 use crate::ui::{PerfAction, PerfAttribution, PerfByteGauge, PerfSpanEntry};
 use crate::{Capture, Control};
 
-pub(crate) struct PanelViewCtx<'a, S: 'static> {
+pub(crate) struct PanelViewCtx<'a> {
     pub title: &'a str,
     pub theme: PerfTheme,
     pub pub_rev: u64,
@@ -51,12 +50,11 @@ pub(crate) struct PanelViewCtx<'a, S: 'static> {
     pub forced_compact: bool,
     pub close_shortcut_hint: Option<&'a str>,
     pub on_action: ActionSink,
-    pub _state: PhantomData<fn(&mut S)>,
 }
 
-pub(crate) fn chart_el<S: 'static>(
+pub(crate) fn chart_el(
     key: &str,
-    ctx: &PanelViewCtx<'_, S>,
+    ctx: &PanelViewCtx<'_>,
     kind: PerfChartKind,
     opts: ChartOpts,
 ) -> El {
@@ -166,9 +164,9 @@ pub(crate) fn v_rule_h(key: &str, h: f32, theme: &PerfTheme) -> El {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn ghost_button<S: 'static>(
+pub(crate) fn ghost_button(
     key: &str,
-    ctx: &PanelViewCtx<'_, S>,
+    ctx: &PanelViewCtx<'_>,
     label: &'static str,
     a11y_label: &'static str,
     help: &'static str,
@@ -177,7 +175,6 @@ pub(crate) fn ghost_button<S: 'static>(
     action: PerfAction,
 ) -> El {
     let theme = &ctx.theme;
-    let sink = ctx.on_action.clone();
     let active = toggle == Some(true);
     let fg = if active {
         active_color.unwrap_or(theme.text_chrome)
@@ -205,7 +202,7 @@ pub(crate) fn ghost_button<S: 'static>(
         .press(theme.surface_press)
         .hover_motion(rune::tok::motion::INSTANT, rune::tok::motion::INSTANT_EXIT)
         .shrink_by(0.0)
-        .on_press(move |s: &mut S, tx: &mut Tx| sink.dispatch(s, action, tx))
+        .on_press(ctx.on_action.press_handler(action))
         .child(
             text(label)
                 .font(if active { typo::MICRO_MED } else { typo::MICRO })
@@ -216,9 +213,9 @@ pub(crate) fn ghost_button<S: 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn icon_button<S: 'static>(
+fn icon_button(
     key: &str,
-    ctx: &PanelViewCtx<'_, S>,
+    ctx: &PanelViewCtx<'_>,
     a11y_label: &'static str,
     help: impl Into<String>,
     size: f32,
@@ -243,13 +240,12 @@ fn icon_button<S: 'static>(
         .focusable(!disabled)
         .focus_ring(1.5, 1.0, theme.focus_ring);
     if !disabled {
-        let sink = ctx.on_action.clone();
         btn = btn
             .press_on_return()
             .hover(theme.surface_hover)
             .press(theme.surface_press)
             .hover_motion(rune::tok::motion::INSTANT, rune::tok::motion::INSTANT_EXIT)
-            .on_press(move |s: &mut S, tx: &mut Tx| sink.dispatch(s, action, tx));
+            .on_press(ctx.on_action.press_handler(action));
     }
     btn.child(glyph)
 }
@@ -266,9 +262,9 @@ fn freeze_strings(frozen: bool) -> (&'static str, &'static str, Control) {
     }
 }
 
-pub(crate) fn freeze_icon_button<S: 'static>(
+pub(crate) fn freeze_icon_button(
     key: &str,
-    ctx: &PanelViewCtx<'_, S>,
+    ctx: &PanelViewCtx<'_>,
     capture: Capture,
     size: f32,
     icon_size: f32,
@@ -301,9 +297,9 @@ pub(crate) fn freeze_icon_button<S: 'static>(
     btn
 }
 
-pub(crate) fn export_icon_button<S: 'static>(
+pub(crate) fn export_icon_button(
     key: &str,
-    ctx: &PanelViewCtx<'_, S>,
+    ctx: &PanelViewCtx<'_>,
     has_frames: bool,
     size: f32,
     icon_size: f32,
@@ -337,9 +333,9 @@ pub(crate) fn export_icon_button<S: 'static>(
     )
 }
 
-pub(crate) fn dock_icon_button<S: 'static>(
+pub(crate) fn dock_icon_button(
     key: &str,
-    ctx: &PanelViewCtx<'_, S>,
+    ctx: &PanelViewCtx<'_>,
     target: PerfLayout,
     size: f32,
     icon_size: f32,
@@ -376,7 +372,7 @@ pub(crate) fn dock_icon_button<S: 'static>(
 
 /// Three crisp `20×20 pt` footer icon buttons in Column 1 (`Frame`):
 /// auto-freeze trigger (bolt), clear rolling window (reset), and copy plain-text summary.
-pub(crate) fn frame_footer_controls<S: 'static>(ctx: &PanelViewCtx<'_, S>, capture: Capture) -> El {
+pub(crate) fn frame_footer_controls(ctx: &PanelViewCtx<'_>, capture: Capture) -> El {
     let theme = &ctx.theme;
     let armed = capture == Capture::ArmedTrigger;
     let bolt_color = if armed { theme.amber } else { theme.icon_weak };
@@ -433,9 +429,9 @@ pub(crate) fn frame_footer_controls<S: 'static>(ctx: &PanelViewCtx<'_, S>, captu
         .child(copy)
 }
 
-fn toggle_and_close_buttons<S: 'static>(
+fn toggle_and_close_buttons(
     edge_key: &str,
-    ctx: &PanelViewCtx<'_, S>,
+    ctx: &PanelViewCtx<'_>,
     layout: PerfLayout,
     size: f32,
     icon_size: f32,
@@ -522,7 +518,7 @@ fn toggle_and_close_buttons<S: 'static>(
 }
 
 /// Exact horizontal width of the pixel-locked bottom-edge dock (`[Dock?] [Pause] [Export?] [Toggle?] [Close]`).
-pub(crate) fn bottom_dock_width<S: 'static>(ctx: &PanelViewCtx<'_, S>, include_dock: bool) -> f32 {
+pub(crate) fn bottom_dock_width(ctx: &PanelViewCtx<'_>, include_dock: bool) -> f32 {
     let mut n = 2usize; // Pause + Close
     if include_dock {
         n += 1;
@@ -552,7 +548,7 @@ struct DockMemoKey<'a> {
 }
 
 impl<'a> DockMemoKey<'a> {
-    fn new<S: 'static>(ctx: &PanelViewCtx<'a, S>, layout: PerfLayout, top_bits: u32) -> Self {
+    fn new(ctx: &PanelViewCtx<'a>, layout: PerfLayout, top_bits: u32) -> Self {
         let w = &ctx.snapshot.window;
         Self {
             layout,
@@ -572,8 +568,8 @@ impl<'a> DockMemoKey<'a> {
 
 /// Pixel-locked bottom-edge chrome dock pinned flush-right in both `BottomFull` and `BottomTape`
 /// so `[Pause] [Export] [Collapse/Expand] [Close]` keep identical horizontal coordinates across toggle.
-pub(crate) fn pinned_bottom_dock<S: 'static>(
-    ctx: &PanelViewCtx<'_, S>,
+pub(crate) fn pinned_bottom_dock(
+    ctx: &PanelViewCtx<'_>,
     layout: PerfLayout,
     top: f32,
 ) -> El {
@@ -622,7 +618,7 @@ pub(crate) fn pinned_bottom_dock<S: 'static>(
 }
 
 /// Exact horizontal width of the right-edge dock in `RightFull`.
-pub(crate) fn right_full_dock_width<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> f32 {
+pub(crate) fn right_full_dock_width(ctx: &PanelViewCtx<'_>) -> f32 {
     let mut n = 3usize; // Dock + Pause + Close
     if ctx.export_enabled {
         n += 1;
@@ -635,7 +631,7 @@ pub(crate) fn right_full_dock_width<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> f3
 
 /// Pinned right-edge dock for `RightFull` (`[Dock] [Pause] [Export?] [Collapse?] [Close]`) and
 /// `RightTape` (`[Expand] [Close]`, or `[Dock] [Close]` when narrow auto-compact hides expand).
-pub(crate) fn pinned_right_dock<S: 'static>(ctx: &PanelViewCtx<'_, S>, layout: PerfLayout) -> El {
+pub(crate) fn pinned_right_dock(ctx: &PanelViewCtx<'_>, layout: PerfLayout) -> El {
     let w = &ctx.snapshot.window;
     let dock_ver = DockMemoKey::new(ctx, layout, 0);
     rune::memo("perf-right-controls", dock_ver, || {

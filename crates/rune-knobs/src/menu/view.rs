@@ -2,11 +2,12 @@
 //! searchable group/knob menu, and the anchored multi-choice option menu.
 
 use rune::{
-    Align, Color, Curve, El, ScrollSpec, Side, TextStyle, Tx, col, edit_access, el, icon, row,
-    spacer, text, text_input,
+    Align, BoolHandler, Color, Curve, El, ScrollSpec, Side, StateAccess, TextStyle, Tx, col, el,
+    icon, row, spacer, text, text_input,
 };
 
 use super::{Event, Hit, Menu, choice_anchor_key, group_hits};
+use crate::lens::KnobsLens;
 use crate::{
     Group, Knobs, Style, icons,
     rows::{CHIP, DIGITS, LABEL, PAD, VALUE},
@@ -31,11 +32,11 @@ pub(crate) enum Host<'a> {
 /// Compact group picker bar at the top of the panel, replacing the horizontal tab row.
 /// When `steppers` is true (the floating overlay panel), appends quiet `‹` / `›` buttons beside
 /// the selector pill for single-click wrapping between groups.
-pub(crate) fn group_picker<S: 'static>(
+pub(crate) fn group_picker(
     k: &Knobs,
     groups: &'static [Group],
     st: Style,
-    lens: fn(&mut S) -> &mut Knobs,
+    lens: &KnobsLens,
     preserve_focus: bool,
     steppers: bool,
 ) -> El {
@@ -60,15 +61,15 @@ pub(crate) fn group_picker<S: 'static>(
         .radius(7.0)
         .fill(if open { st.fill_selected } else { st.inset })
         .hover(st.fill_hover)
-        .on_press(move |s: &mut S, tx: &mut Tx| {
+        .on_press(lens.press(move |k, tx| {
             tx.instant();
             let ret = tx.focused().filter(|_| !tx.text_focused());
-            lens(s).step_menu(Event::ToggleGroups {
+            k.step_menu(Event::ToggleGroups {
                 groups,
                 current: cur_name,
                 return_to: ret,
             });
-        })
+        }))
         .child(
             text(label_text)
                 .font(CHIP)
@@ -97,10 +98,10 @@ pub(crate) fn group_picker<S: 'static>(
             .radius(6.0)
             .center()
             .hover(st.fill_hover)
-            .on_press(move |s: &mut S, tx: &mut Tx| {
+            .on_press(lens.press(move |k, tx| {
                 tx.instant();
-                lens(s).step_group(groups, back);
-            })
+                k.step_group(groups, back);
+            }))
             .child(icon(glyph, 12.0).color(st.fg3))
     };
 
@@ -122,11 +123,11 @@ pub(crate) fn group_picker<S: 'static>(
 }
 
 /// Out-of-flow backdrop + anchored menu for whichever popover is currently open.
-pub(crate) fn overlays<S: 'static>(
+pub(crate) fn overlays(
     k: &Knobs,
     groups: &'static [Group],
     st: Style,
-    lens: fn(&mut S) -> &mut Knobs,
+    lens: &KnobsLens,
     host: Host<'_>,
 ) -> Vec<El> {
     let full_window = !matches!(host, Host::Inline);
@@ -147,33 +148,33 @@ pub(crate) fn overlays<S: 'static>(
     }
 }
 
-fn backdrop_el<S: 'static>(
+fn backdrop_el(
     key: &'static str,
     anchor: &str,
     full_window: bool,
-    lens: fn(&mut S) -> &mut Knobs,
+    lens: &KnobsLens,
 ) -> El {
     let b = el().key(key).role("none");
     let b = if full_window { b.w_full().h_full() } else { b.w(16384.0).h(16384.0) };
     b.anchored_backdrop(anchor)
         .press_on_down()
         .wheel_dismiss_below(true)
-        .on_press(move |s: &mut S, tx: &mut Tx| {
+        .on_press(lens.press(|k, tx| {
             tx.instant();
-            lens(s).close_menu();
-        })
-        .on_secondary_press(move |s: &mut S, _, tx: &mut Tx| {
+            k.close_menu();
+        }))
+        .on_secondary_press_local_handler(lens.pointer(|k, _, tx| {
             tx.instant();
-            lens(s).close_menu();
-        })
+            k.close_menu();
+        }))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn group_overlay<S: 'static>(
+fn group_overlay(
     k: &Knobs,
     groups: &'static [Group],
     st: Style,
-    lens: fn(&mut S) -> &mut Knobs,
+    lens: &KnobsLens,
     edit: &rune::TextEdit,
     cursor: usize,
     return_to: &str,
@@ -194,12 +195,12 @@ fn group_overlay<S: 'static>(
         .caret(st.fg2, st.fg.alpha(0.22))
         .grow(1.0)
         .min_w(0.0)
-        .on_edit(edit_access(move |s: &mut S| lens(s).group_edit_mut()))
-        .on_input_key(move |s: &mut S, ev, tx: &mut Tx| lens(s).handle_menu_key(groups, ev, tx))
-        .on_input_change(move |s: &mut S, tx: &mut Tx| {
+        .on_edit_handler(lens.edit(Knobs::group_edit_mut))
+        .on_input_key_handler(lens.key(move |k, ev, tx| k.handle_menu_key(groups, ev, tx)))
+        .on_input_change_handler(lens.press(move |k, tx| {
             tx.instant();
-            lens(s).step_menu(Event::QueryEdited { groups });
-        });
+            k.step_menu(Event::QueryEdited { groups });
+        }));
 
     let search = row()
         .key("knobs-group-search")
@@ -300,22 +301,21 @@ fn group_overlay<S: 'static>(
                 }
             };
             let row_el = row_el
-                .on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
+                .on_hover_change_handler(lens.hover(move |k, inside, tx| {
                     tx.instant();
-                    let k = lens(s);
                     if inside {
                         k.step_menu(Event::Hover(idx));
                         k.hover = Some(gname.to_owned());
                     } else if k.hover.as_deref() == Some(gname) {
                         k.hover = None;
                     }
-                })
-                .on_press(move |s: &mut S, tx: &mut Tx| {
+                }))
+                .on_press(lens.press(move |k, tx| {
                     tx.instant();
-                    if let Some(target) = lens(s).pick_hit(groups, hit) {
+                    if let Some(target) = k.pick_hit(groups, hit) {
                         tx.scroll_into_view(target);
                     }
-                });
+                }));
             list = list.child(row_el);
         }
     }
@@ -334,12 +334,16 @@ fn group_overlay<S: 'static>(
         .hover_motion_within(Curve::Instant, Curve::Instant)
         .anchored_fit("knobs-group", Side::Bottom, Align::Start, 4.0)
         .anchored_round()
-        .key_layer(move |s: &mut S, ev, tx: &mut Tx| lens(s).handle_menu_key(groups, ev, tx))
-        .on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
-            if !inside {
-                tx.instant();
-                lens(s).hover = None;
-            }
+        .key_layer_handler(lens.key(move |k, ev, tx| k.handle_menu_key(groups, ev, tx)))
+        .on_hover_change_handler({
+            let lens = lens.clone();
+            BoolHandler::from_erased(move |mut state: StateAccess<'_>, inside: bool, tx: &mut Tx| {
+                lens.assert_state(state.reborrow());
+                if !inside {
+                    tx.instant();
+                    lens.get_mut(state).hover = None;
+                }
+            })
         })
         .child(search)
         .child(el().key("rule").w_full().h(0.5).fill(st.border))
@@ -349,11 +353,11 @@ fn group_overlay<S: 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn choice_overlay<S: 'static>(
+fn choice_overlay(
     k: &Knobs,
     groups: &'static [Group],
     st: Style,
-    lens: fn(&mut S) -> &mut Knobs,
+    lens: &KnobsLens,
     group: &str,
     knob: &str,
     cursor: usize,
@@ -415,9 +419,8 @@ fn choice_overlay<S: 'static>(
             .radius(6.0)
             .fill(if lit { st.fill_hover } else { Color::TRANSPARENT })
             .hover(st.fill_hover)
-            .on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
+            .on_hover_change_handler(lens.hover(move |k, inside, tx| {
                 tx.instant();
-                let k = lens(s);
                 if inside {
                     k.step_menu(Event::Hover(j));
                     k.hot = Some(kname.to_owned());
@@ -425,10 +428,9 @@ fn choice_overlay<S: 'static>(
                 } else if k.hot_opt.as_ref().is_some_and(|(n, o)| *n == kname && *o == j) {
                     k.hot_opt = None;
                 }
-            })
-            .on_press(move |s: &mut S, tx: &mut Tx| {
+            }))
+            .on_press(lens.press(move |k, tx| {
                 tx.instant();
-                let k = lens(s);
                 k.change(&d, d.choice_value(j));
                 if k.group.as_deref() != Some(gname) {
                     k.group = Some(gname.to_owned());
@@ -437,7 +439,7 @@ fn choice_overlay<S: 'static>(
                 k.at = Some(crate::tree::Node::Knob(gi, ki));
                 k.kbd = true;
                 k.close_menu();
-            })
+            }))
             .child(
                 text(label)
                     .font(CHIP)
@@ -475,7 +477,7 @@ fn choice_overlay<S: 'static>(
         .hover_motion_within(Curve::Instant, Curve::Instant)
         .anchored_fit(&anchor, Side::Bottom, Align::End, 4.0)
         .anchored_round()
-        .key_layer(move |s: &mut S, ev, tx: &mut Tx| lens(s).handle_menu_key(groups, ev, tx))
+        .key_layer_handler(lens.key(move |k, ev, tx| k.handle_menu_key(groups, ev, tx)))
         .child(list);
 
     vec![backdrop, menu]

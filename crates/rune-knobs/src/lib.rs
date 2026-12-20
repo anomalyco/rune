@@ -43,6 +43,8 @@ mod drag;
 #[cfg(feature = "panel")]
 mod icons;
 mod keys;
+#[cfg(feature = "panel")]
+mod lens;
 mod menu;
 mod presets;
 #[cfg(feature = "panel")]
