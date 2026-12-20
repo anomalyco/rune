@@ -11,6 +11,9 @@
 
 use std::ops::Range;
 
+use super::compact_glyph::chunks::{
+    ChunkDrawOp, for_each_chunk_draw_op, resolve_chunk_compact_unfaded,
+};
 use super::runs::{
     self, RunKind, RunPipeline, SpanRunPolicy, can_use_pinned, emit_span_draws, has_draw_pinned,
     pinned_mask,
@@ -20,7 +23,7 @@ use crate::pass::clamp_scissor;
 #[cfg(feature = "frame-profile")]
 use crate::pinned_forced;
 use crate::upload::chunks::{CHUNK_BOUNDS_BLOCK, LocalBounds, shader_f32_finite};
-use crate::{ActivePass, BatchBind, MAX_SPATIAL_NODES, Renderer, SpatialNode, variant};
+use crate::{ActivePass, BatchBind, Blend, MAX_SPATIAL_NODES, Renderer, SpatialNode, variant};
 
 /// Relative margin covering `f32` rounding divergence between CPU `f64` addition and GPU `f32`
 /// vertex evaluation (`> 8` ULPs of IEEE-754 `f32`, where `1 ULP <= 2^-23`).
@@ -28,7 +31,7 @@ const F32_ROUND_REL: f64 = 1.0e-6;
 
 /// Effective window-space cull region for a single [`Renderer::draw_chunks_inner`] call.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum CullRect {
+pub(crate) enum CullRect {
     /// Cannot establish a valid cull region (non-finite origin, precision loss, or empty viewport).
     Disabled,
     /// Clamped scissor is empty; nothing in this pass can rasterize.
@@ -39,7 +42,7 @@ enum CullRect {
 
 /// [`SpatialNode`] evaluation result matching WGSL `base_vs` and `eval_spatial` (up to 4 hops).
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum ResolvedSpatial {
+pub(crate) enum ResolvedSpatial {
     /// Hidden (`opacity <= 0.0` or `NaN`), inverted clip, or clip chain misses the cull rect.
     Empty,
     /// Non-finite or `>= 2^99` offset/clip on this node or a visited `fade_parent`; fail closed.
@@ -57,7 +60,7 @@ enum BoundsTest {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum ChunkCull {
+pub(crate) enum ChunkCull {
     /// Entire chunk (or its spatial clip chain) misses the cull rect; skip all batches.
     Skip,
     /// Draw every batch span in `lo..hi` without sub-block testing.
@@ -201,7 +204,7 @@ fn test_local_rect(rect: [f32; 4], offset: [f64; 2], cull: [f64; 4]) -> BoundsTe
     BoundsTest::Partial
 }
 
-fn plan_chunk_cull(
+pub(crate) fn plan_chunk_cull(
     chunk_len: u32,
     slot_len: u32,
     bounds: LocalBounds,
@@ -283,7 +286,7 @@ fn block_visible(
 
 /// Emits maximal contiguous sub-ranges of `span` whose 64-instance sub-blocks intersect the active
 /// cull rect (failing closed to visible for any `Unbounded` or missing entry).
-fn for_each_visible_span(
+pub(crate) fn for_each_visible_span(
     span: Range<u32>,
     block_bounds: &[LocalBounds],
     single: Option<([f64; 2], [f64; 4])>,
@@ -350,7 +353,7 @@ fn span_has_any_visible_block(
 /// Runs [`emit_span_draws`] on the full unculled `span` first so run-length and hybrid pipeline
 /// heuristics select the exact same `(full_run, pipe_slot)` as an unculled draw, then intersects
 /// each emitted `full_run` with visible 64-instance sub-blocks (merging contiguous visible blocks).
-fn emit_culled_batch_runs(
+pub(crate) fn emit_culled_batch_runs(
     kinds: &[RunKind],
     span: Range<u32>,
     pinned_ready: Option<[bool; variant::PINNED_SLOTS]>,
@@ -467,9 +470,10 @@ impl Renderer {
         let Some(arena) = self.uploads.chunks.as_deref() else {
             return;
         };
-        let Some(chunk_buf) = arena.buffer.as_ref() else {
+        if !arena.is_active() {
             return;
-        };
+        }
+        let chunk_buf = arena.buffer.as_ref();
         let (origin, frame_size) = self.target_frame(None);
         let cull_rect = effective_cull_rect(
             origin,
@@ -521,8 +525,15 @@ impl Renderer {
         let force_split = false;
         #[cfg(feature = "frame-profile")]
         let force_split = pinned_forced() == Some(true);
+        let compact_gpu_gen = arena.compact_gpu_generation();
+        let compact_gpu = self.compact_glyphs.active().filter(|cg| {
+            self.vertex_entry == "vs"
+                && self.layer_blend(None) != Blend::PlusLighter
+                && cg.buffer_generation() == compact_gpu_gen
+                && cg.pipeline_for(format).is_some()
+        });
         let renderer_id = self.layers.descriptor_commit.renderer_id();
-        let buf_addr = std::ptr::from_ref(chunk_buf.buffer()).addr();
+        let wide_buf_addr = chunk_buf.map(|b| std::ptr::from_ref(b.buffer()).addr());
         let (raw_pass, state) = pass.pass_and_state();
         let mut local_draws: u32 = 0;
         let mut last_spatial: Option<(u16, ResolvedSpatial)> = None;
@@ -592,12 +603,12 @@ impl Renderer {
                 if state.set_group0(renderer_id, std::ptr::from_ref(bind).addr()) {
                     raw_pass.set_bind_group(0, bind, &[]);
                 }
-                if state.set_vertex(renderer_id, buf_addr) {
-                    raw_pass.set_vertex_buffer(0, chunk_buf.slice(..));
-                }
-                emit_culled_batch_runs(
+                let slot_compact = slot.compact.as_deref();
+                let compact_runs = slot_compact.map_or(&[][..], |c| c.runs.as_slice());
+                for_each_chunk_draw_op(
                     &slot.kinds,
                     span,
+                    compact_runs,
                     pinned_ready,
                     is_lcd_pass,
                     force_split,
@@ -606,27 +617,108 @@ impl Renderer {
                     &slot.block_bounds,
                     spatial_nodes,
                     &mut last_spatial,
-                    |sub_run, full_run, pipe_slot| {
-                        let pipeline = resolve_wide_pipeline(
-                            &self.pipeline,
-                            frame_pipeline,
-                            pinned_slice,
-                            pipe_slot,
-                            is_lcd_pass,
-                            lcd_pipeline,
-                            lcd_atlas_pipeline,
-                            &slot.kinds,
+                    |op| match op {
+                        ChunkDrawOp::Wide {
+                            wide_range,
                             full_run,
-                        );
-                        if set_pipeline_preserving_style_block(
-                            state,
-                            renderer_id,
-                            std::ptr::from_ref(pipeline).addr(),
-                        ) {
-                            raw_pass.set_pipeline(pipeline);
+                            pipe_slot,
+                            ..
+                        } => {
+                            let (Some(cb), Some(addr)) = (chunk_buf, wide_buf_addr) else {
+                                return;
+                            };
+                            if state.set_vertex(renderer_id, addr) {
+                                raw_pass.set_vertex_buffer(0, cb.slice(..));
+                            }
+                            let pipeline = resolve_wide_pipeline(
+                                &self.pipeline,
+                                frame_pipeline,
+                                pinned_slice,
+                                pipe_slot,
+                                is_lcd_pass,
+                                lcd_pipeline,
+                                lcd_atlas_pipeline,
+                                &slot.kinds,
+                                &full_run,
+                            );
+                            if set_pipeline_preserving_style_block(
+                                state,
+                                renderer_id,
+                                std::ptr::from_ref(pipeline).addr(),
+                            ) {
+                                raw_pass.set_pipeline(pipeline);
+                            }
+                            local_draws = local_draws.saturating_add(1);
+                            raw_pass.draw(
+                                0..4,
+                                (ac.offset + wide_range.start)..(ac.offset + wide_range.end),
+                            );
                         }
-                        local_draws = local_draws.saturating_add(1);
-                        raw_pass.draw(0..4, (ac.offset + sub_run.start)..(ac.offset + sub_run.end));
+                        ChunkDrawOp::Compact {
+                            run_idx,
+                            compact_range,
+                            ..
+                        } => {
+                            let (Some(cslot), Some(cg)) = (slot_compact, compact_gpu) else {
+                                debug_assert!(
+                                    false,
+                                    "compact glyph pipeline unavailable for chunk format {format:?} while wide instances are compacted",
+                                );
+                                return;
+                            };
+                            let run = cslot.runs[run_idx];
+                            let unfaded = resolve_chunk_compact_unfaded(
+                                run.unfaded,
+                                sp_blocks.1,
+                                cslot.run_spatial_id(run_idx),
+                                &self.uploads,
+                            );
+                            let compact_pipe = if run.is_lcd {
+                                if is_lcd_pass {
+                                    cg.lcd_pipeline_for_run(format, unfaded)
+                                } else {
+                                    cg.lcd_gray_pipeline_for(format)
+                                }
+                            } else {
+                                cg.pipeline_for_run(format, unfaded)
+                            };
+                            let Some(compact_pipe) = compact_pipe else {
+                                debug_assert!(
+                                    false,
+                                    "compact glyph variant pipeline unavailable for chunk format {format:?} (lcd={}, unfaded={})",
+                                    run.is_lcd,
+                                    unfaded,
+                                );
+                                return;
+                            };
+                            if set_pipeline_preserving_style_block(
+                                state,
+                                renderer_id,
+                                std::ptr::from_ref(compact_pipe).addr(),
+                            ) {
+                                raw_pass.set_pipeline(compact_pipe);
+                            }
+                            let compact_buf_addr =
+                                std::ptr::from_ref(cg.vertex_buffer.buffer()).addr();
+                            if state.set_vertex(renderer_id, compact_buf_addr) {
+                                raw_pass.set_vertex_buffer(0, cg.vertex_buffer.slice(..));
+                            }
+                            let style_bg_addr = std::ptr::from_ref(&cg.style_bind_group).addr();
+                            let style_block = cslot.style_offset + run.style_block;
+                            if state.set_style_block(renderer_id, style_bg_addr, style_block) {
+                                raw_pass.set_bind_group(
+                                    1,
+                                    &cg.style_bind_group,
+                                    &[cg.dynamic_offset(style_block)],
+                                );
+                            }
+                            local_draws = local_draws.saturating_add(1);
+                            raw_pass.draw(
+                                0..4,
+                                (cslot.glyph_offset + compact_range.start)
+                                    ..(cslot.glyph_offset + compact_range.end),
+                            );
+                        }
                     },
                 );
             }

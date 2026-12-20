@@ -345,10 +345,10 @@ impl CompactGlyphState {
                     return drain_effect(job.retire());
                 }
                 match std::mem::replace(self, Self::Building(job)) {
-                    Self::Active(cg) => forget_effect(!cg.wide_skipped.is_empty()),
+                    Self::Active(cg) => forget_effect(cg.has_skipped_wide()),
                     Self::Building(mut old) => drain_effect(old.retire()),
                     Self::ActiveBuilding { gpu, mut building } => {
-                        teardown_effects(!gpu.wide_skipped.is_empty(), building.retire())
+                        teardown_effects(gpu.has_skipped_wide(), building.retire())
                     }
                     Self::Inactive(_) | Self::Unsupported => Effects::none(),
                 }
@@ -404,31 +404,31 @@ impl CompactGlyphState {
                     unreachable!()
                 };
                 *self = Self::Building(building);
-                forget_effect(!gpu.wide_skipped.is_empty())
+                forget_effect(gpu.has_skipped_wide())
             }
             CompactLifecycleEvent::Activated(gpu) => {
                 if matches!(self, Self::Unsupported) {
                     return Effects::none();
                 }
                 match std::mem::replace(self, Self::Active(gpu)) {
-                    Self::Active(old) => forget_effect(!old.wide_skipped.is_empty()),
+                    Self::Active(old) => forget_effect(old.has_skipped_wide()),
                     #[cfg(not(target_arch = "wasm32"))]
                     Self::Building(mut old) => drain_effect(old.retire()),
                     #[cfg(not(target_arch = "wasm32"))]
                     Self::ActiveBuilding {
                         gpu: old,
                         mut building,
-                    } => teardown_effects(!old.wide_skipped.is_empty(), building.retire()),
+                    } => teardown_effects(old.has_skipped_wide(), building.retire()),
                     Self::Inactive(_) | Self::Unsupported => Effects::none(),
                 }
             }
             CompactLifecycleEvent::Failed => match std::mem::replace(self, Self::Unsupported) {
-                Self::Active(cg) => forget_effect(!cg.wide_skipped.is_empty()),
+                Self::Active(cg) => forget_effect(cg.has_skipped_wide()),
                 #[cfg(not(target_arch = "wasm32"))]
                 Self::Building(mut old) => drain_effect(old.retire()),
                 #[cfg(not(target_arch = "wasm32"))]
                 Self::ActiveBuilding { gpu, mut building } => {
-                    teardown_effects(!gpu.wide_skipped.is_empty(), building.retire())
+                    teardown_effects(gpu.has_skipped_wide(), building.retire())
                 }
                 Self::Inactive(_) | Self::Unsupported => Effects::none(),
             },
@@ -437,12 +437,12 @@ impl CompactGlyphState {
                     return Effects::none();
                 }
                 match std::mem::replace(self, Self::Inactive(CompactGlyphPlan::default())) {
-                    Self::Active(cg) => forget_effect(!cg.wide_skipped.is_empty()),
+                    Self::Active(cg) => forget_effect(cg.has_skipped_wide()),
                     #[cfg(not(target_arch = "wasm32"))]
                     Self::Building(mut old) => drain_effect(old.retire()),
                     #[cfg(not(target_arch = "wasm32"))]
                     Self::ActiveBuilding { gpu, mut building } => {
-                        teardown_effects(!gpu.wide_skipped.is_empty(), building.retire())
+                        teardown_effects(gpu.has_skipped_wide(), building.retire())
                     }
                     Self::Inactive(_) | Self::Unsupported => Effects::none(),
                 }
@@ -485,7 +485,7 @@ impl CompactGlyphState {
                     else {
                         unreachable!()
                     };
-                    teardown_effects(!gpu.wide_skipped.is_empty(), building.retire())
+                    teardown_effects(gpu.has_skipped_wide(), building.retire())
                 }
                 Self::Active(_) => {
                     let next = if supported {
@@ -496,7 +496,7 @@ impl CompactGlyphState {
                     let Self::Active(cg) = std::mem::replace(self, next) else {
                         unreachable!()
                     };
-                    forget_effect(!cg.wide_skipped.is_empty())
+                    forget_effect(cg.has_skipped_wide())
                 }
                 _ => Effects::none(),
             },

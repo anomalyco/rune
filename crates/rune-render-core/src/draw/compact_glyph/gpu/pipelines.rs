@@ -322,7 +322,7 @@ impl CompactGlyphGpu {
         extra: &[(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)],
         include_primary: bool,
     ) -> Option<Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>> {
-        if self.wide_skipped.is_empty() || !self.plan.has_lcd_runs() {
+        if !self.has_skipped_wide() || !self.has_active_lcd() {
             return Some(Vec::new());
         }
         let mut out = Vec::with_capacity(usize::from(include_primary) + extra.len());
@@ -531,6 +531,7 @@ impl CompactGlyphGpu {
         self.lcd_pipeline = lcd_pipeline;
         self.lcd_unfaded_pipeline = lcd_unfaded;
         self.lcd_gray_pipelines = next_lcd_gray;
+        self.failed_formats.clear_all();
         true
     }
 }

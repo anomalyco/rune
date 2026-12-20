@@ -753,7 +753,7 @@ impl CompactGlyphGpu {
                 next_extra_unfaded.push((fmt, u));
             }
         }
-        let next_lcd_gray = if !self.wide_skipped.is_empty() && self.plan.has_lcd_runs() {
+        let next_lcd_gray = if self.has_skipped_wide() && self.has_active_lcd() {
             let include_primary = !matches!(lcd_pipeline, CompactLcdPipeline::Built(_));
             let Some(grays) =
                 Self::try_collect_cached_lcd_gray(device, uber_key, primary, extra, include_primary)
@@ -774,7 +774,7 @@ impl CompactGlyphGpu {
         self.extra_unfaded_pipelines = next_extra_unfaded;
         self.lcd_pipeline = lcd_pipeline;
         self.lcd_unfaded_pipeline = lcd_unfaded;
-        self.lcd_gray_pipelines = next_lcd_gray;
+        self.lcd_gray_pipelines = next_lcd_gray; self.failed_formats.clear_all();
         true
     }
 }

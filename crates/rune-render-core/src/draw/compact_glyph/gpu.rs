@@ -6,6 +6,17 @@ mod pipelines;
 
 use std::num::NonZeroU64;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn next_compact_buffer_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    loop {
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        if next != 0 {
+            return next;
+        }
+    }
+}
 
 use rune_staging::{GrowBuffer, Staging};
 
@@ -113,6 +124,11 @@ pub struct CompactGlyphGpu {
     style_block_stride: u64,
     style_capacity_blocks: u32,
     force_recreate: bool,
+    buffer_generation: u64,
+    chunk_used_glyphs: u64,
+    chunk_used_style_blocks: u32,
+    chunk_has_lcd_runs: bool,
+    pub(super) failed_formats: super::chunks::FailedCompactFormats,
     pub(super) pipeline_format: rune_gpu::TextureFormat,
     pub pipeline: rune_gpu::RenderPipeline,
     /// Optional SIMD32 unfaded gray-glyph pipeline (`glyph_compact_unfaded.wgsl`) for `pipeline_format`.
@@ -217,6 +233,11 @@ impl CompactGlyphGpu {
             style_block_stride,
             style_capacity_blocks,
             force_recreate: false,
+            buffer_generation: next_compact_buffer_generation(),
+            chunk_used_glyphs: 0,
+            chunk_used_style_blocks: 0,
+            chunk_has_lcd_runs: false,
+            failed_formats: super::chunks::FailedCompactFormats::default(),
             pipeline_format,
             pipeline,
             unfaded_pipeline,
@@ -266,6 +287,128 @@ impl CompactGlyphGpu {
     }
 
     #[inline]
+    pub(crate) fn has_skipped_wide(&self) -> bool {
+        !self.wide_skipped.is_empty() || self.chunk_used_glyphs > 0
+    }
+
+    #[inline]
+    pub(crate) fn has_active_lcd(&self) -> bool {
+        self.plan.has_lcd_runs() || self.chunk_has_lcd_runs
+    }
+
+    #[inline]
+    pub(crate) const fn has_chunk_usage(&self) -> bool {
+        self.chunk_used_glyphs > 0
+    }
+
+    #[inline]
+    pub(crate) fn clear_chunk_usage(&mut self) {
+        self.chunk_used_glyphs = 0;
+        self.chunk_used_style_blocks = 0;
+        self.chunk_has_lcd_runs = false;
+    }
+
+    #[inline]
+    pub(crate) fn set_chunk_usage(&mut self, glyphs: u64, style_blocks: u32, has_lcd: bool) {
+        self.chunk_used_glyphs = glyphs;
+        self.chunk_used_style_blocks = style_blocks;
+        self.chunk_has_lcd_runs = has_lcd;
+    }
+
+    #[inline]
+    pub(crate) const fn buffer_generation(&self) -> u64 {
+        self.buffer_generation
+    }
+
+    #[inline]
+    fn bump_buffer_generation(&mut self) {
+        self.buffer_generation = next_compact_buffer_generation();
+    }
+
+    #[inline]
+    pub(crate) const fn style_block_stride(&self) -> u64 {
+        self.style_block_stride
+    }
+
+    #[inline]
+    pub(crate) const fn style_capacity_blocks(&self) -> u32 {
+        self.style_capacity_blocks
+    }
+
+    #[inline]
+    pub(crate) const fn has_force_recreate(&self) -> bool {
+        self.force_recreate
+    }
+
+    /// Ensures the shared vertex and style buffers can hold `needed_glyphs` and `needed_blocks`
+    /// for `ChunkArena` sub-allocations. Returns `true` if either GPU buffer was replaced.
+    pub(crate) fn ensure_chunk_buffers(
+        &mut self,
+        device: &rune_gpu::Device,
+        needed_glyphs: usize,
+        needed_blocks: u32,
+        force_recreate: bool,
+    ) -> bool {
+        let force = std::mem::take(&mut self.force_recreate) || force_recreate;
+        let mut replaced = self
+            .vertex_buffer
+            .ensure_or_recreate(device, needed_glyphs, force);
+        let blocks = needed_blocks.max(1);
+        if force || blocks > self.style_capacity_blocks {
+            if blocks > self.style_capacity_blocks {
+                self.style_capacity_blocks = blocks.checked_next_power_of_two().unwrap_or(blocks);
+            }
+            let (sb, bg) = Self::style_buffer_and_bind(
+                device,
+                &self.style_bgl,
+                self.style_capacity_blocks,
+                self.style_block_stride,
+            );
+            self.style_buffer = sb;
+            self.style_bind_group = bg;
+            replaced = true;
+        }
+        if replaced {
+            self.apply_sync(CompactSyncEvent::BuffersRecreated);
+            self.bump_buffer_generation();
+        }
+        replaced
+    }
+
+    /// Stages one dirty chunk's packed `24 B` glyph slice and aligned `4 KiB` style blocks at the
+    /// allocated offsets inside the shared compact GPU buffers. Returns bytes written to staging.
+    pub(crate) fn write_chunk_compact(
+        &self,
+        staging: &Staging,
+        glyph_offset: u32,
+        glyphs: &[CompactGlyphInstance],
+        style_block_offset: u32,
+        style_blocks: u32,
+        styles: &[CompactGlyphStyle],
+    ) -> u64 {
+        let mut bytes = 0u64;
+        if !glyphs.is_empty() {
+            let off = u64::from(glyph_offset).saturating_mul(COMPACT_GLYPH_BYTES);
+            let raw = bytemuck::cast_slice(glyphs);
+            staging.write_buffer(self.vertex_buffer.buffer(), off, raw);
+            bytes = bytes.saturating_add(raw.len() as u64);
+        }
+        for b in 0..style_blocks {
+            let b_start = (b as usize) * COMPACT_MAX_STYLES;
+            let b_end = (b_start + COMPACT_MAX_STYLES).min(styles.len());
+            if b_start >= b_end {
+                break;
+            }
+            let off = u64::from(style_block_offset.saturating_add(b))
+                .saturating_mul(self.style_block_stride);
+            let raw = bytemuck::cast_slice(&styles[b_start..b_end]);
+            staging.write_buffer(&self.style_buffer, off, raw);
+            bytes = bytes.saturating_add(raw.len() as u64);
+        }
+        bytes
+    }
+
+    #[inline]
     pub fn dynamic_offset(&self, block: u32) -> u32 {
         let byte_offset = u64::from(block).saturating_mul(self.style_block_stride);
         debug_assert!(
@@ -291,6 +434,7 @@ impl CompactGlyphGpu {
         retained_glyphs: usize,
     ) -> (u64, u64) {
         self.last_uploaded = rune_core::time::now();
+        self.clear_chunk_usage();
         if self.plan.is_empty() {
             self.prev_glyphs.clear();
             self.prev_styles.clear();
@@ -300,26 +444,12 @@ impl CompactGlyphGpu {
         }
 
         let force_recreate = std::mem::take(&mut self.force_recreate);
-        if self.vertex_buffer.ensure_or_recreate(device, self.plan.glyphs.len(), force_recreate) {
-            self.apply_sync(CompactSyncEvent::BuffersRecreated);
-        }
-        let needed_blocks = self.plan.style_blocks.max(1);
-        if force_recreate || needed_blocks > self.style_capacity_blocks {
-            if needed_blocks > self.style_capacity_blocks {
-                self.style_capacity_blocks = needed_blocks
-                    .checked_next_power_of_two()
-                    .unwrap_or(needed_blocks);
-            }
-            let (sb, bg) = Self::style_buffer_and_bind(
-                device,
-                &self.style_bgl,
-                self.style_capacity_blocks,
-                self.style_block_stride,
-            );
-            self.style_buffer = sb;
-            self.style_bind_group = bg;
-            self.apply_sync(CompactSyncEvent::BuffersRecreated);
-        }
+        let _ = self.ensure_chunk_buffers(
+            device,
+            self.plan.glyphs.len(),
+            self.plan.style_blocks,
+            force_recreate,
+        );
 
         let mut uploaded_glyphs = 0u64;
         let mut uploaded_style_bytes = 0u64;
@@ -388,6 +518,9 @@ impl CompactGlyphGpu {
         } else {
             self.prev_styles.truncate(new_s.len());
         }
+        if uploaded_glyphs > 0 || uploaded_style_bytes > 0 {
+            self.bump_buffer_generation();
+        }
         self.apply_sync(CompactSyncEvent::UploadedWithShadow);
         self.sync_gauge();
         (uploaded_glyphs, uploaded_style_bytes)
@@ -411,10 +544,11 @@ impl CompactGlyphGpu {
     pub fn buffer_residency(&self) -> (u64, u64, u64, u64) {
         let vb_alloc = self.vertex_buffer.buffer().size();
         let vb_used = (self.plan.uploaded_glyph_count() as u64)
+            .max(self.chunk_used_glyphs)
             .saturating_mul(COMPACT_GLYPH_BYTES)
             .min(vb_alloc);
         let sb_alloc = self.style_buffer.size();
-        let sb_used = u64::from(self.plan.style_blocks)
+        let sb_used = u64::from(self.plan.style_blocks.max(self.chunk_used_style_blocks))
             .saturating_mul(self.style_block_stride)
             .min(sb_alloc);
         (vb_alloc, vb_used, sb_alloc, sb_used)
@@ -427,6 +561,7 @@ impl CompactGlyphGpu {
             + self.flushed_ranges_scratch.capacity() * std::mem::size_of::<Range<usize>>()
             + self.prev_glyphs.capacity() * std::mem::size_of::<CompactGlyphInstance>()
             + self.prev_styles.capacity() * std::mem::size_of::<CompactGlyphStyle>()
+            + self.failed_formats.heap_bytes()
     }
 
     #[inline]
@@ -468,14 +603,26 @@ impl CompactGlyphGpu {
     /// Shrinks oversized GPU vertex and style buffers with 4x hysteresis. Returns `true` when
     /// any GPU buffer was replaced (caller must forget upload baselines).
     pub fn shrink_gpu_buffers_if_oversized(&mut self, device: &rune_gpu::Device) -> bool {
-        let used_glyph_bytes =
-            (self.plan.uploaded_glyph_count() as u64).saturating_mul(COMPACT_GLYPH_BYTES);
+        let used_glyphs = (self.plan.uploaded_glyph_count() as u64).max(self.chunk_used_glyphs);
+        let used_blocks = self.plan.style_blocks.max(self.chunk_used_style_blocks);
+        self.shrink_chunk_buffers_if_oversized(device, used_glyphs, used_blocks)
+    }
+
+    /// Shrinks oversized compact GPU buffers against explicit `(used_glyphs, used_blocks)`
+    /// high-water marks (4x hysteresis). Returns `true` when either buffer was replaced.
+    pub(crate) fn shrink_chunk_buffers_if_oversized(
+        &mut self,
+        device: &rune_gpu::Device,
+        used_glyphs: u64,
+        used_blocks: u32,
+    ) -> bool {
+        let used_glyph_bytes = used_glyphs.saturating_mul(COMPACT_GLYPH_BYTES);
         let mut gpu_replaced = self.vertex_buffer.shrink_if_oversized(
             device,
             used_glyph_bytes,
             COMPACT_GLYPH_BUFFER_MIN_BYTES,
         );
-        let used_blocks = self.plan.style_blocks.max(1);
+        let used_blocks = used_blocks.max(1);
         if self.style_capacity_blocks > 1
             && self.style_capacity_blocks >= used_blocks.saturating_mul(4)
         {
@@ -498,6 +645,7 @@ impl CompactGlyphGpu {
         }
         if gpu_replaced {
             self.apply_sync(CompactSyncEvent::BuffersRecreated);
+            self.bump_buffer_generation();
         }
         gpu_replaced
     }
