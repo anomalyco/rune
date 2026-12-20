@@ -1,5 +1,5 @@
 use crate::expand::{expand_split, split_symbol_name};
-use crate::tokens::{Delim, SpanId, Tok, format_toks, lex_str};
+use crate::tokens::{CachedTemplate, Delim, SpanId, Tok, format_toks, lex_str};
 
 fn expand_str(attr: &str, item: &str) -> Result<String, String> {
     let attr_toks = lex_str(attr).expect("test attr lex");
@@ -280,4 +280,180 @@ fn compile_error_tokens_end_with_semicolon() {
     let toks = crate::tokens::compile_error_tokens(&err);
     assert_eq!(format_toks(&toks), ":: core :: compile_error ! (\"boom\") ;");
     assert!(toks.iter().all(|t| t.span() == SpanId(9)));
+}
+
+#[test]
+fn omits_redundant_async_braces_and_preserves_body_span_and_inner_attr_safety() {
+    let simple = expand_str(
+        "\"dashboard\"",
+        "pub async fn load() -> PageModule { build_module() }",
+    )
+    .expect("simple expansion should succeed");
+    assert_eq!(simple.matches("async move { build_module () }").count(), 2);
+    assert!(!simple.contains("async move { {"));
+
+    let rebind = expand_str("", "async fn add((a, b): (i32, i32)) -> i32 { a + b }")
+        .expect("rebind expansion should succeed");
+    assert_eq!(
+        rebind
+            .matches("async move { let (a , b) = __rune_split_arg_0 ; a + b }")
+            .count(),
+        2
+    );
+    assert!(!rebind.contains("async move { {"));
+
+    let inner_attr_no_rebind = expand_str("", "async fn bare() -> i32 { #![allow(unused)] 1 }")
+        .expect("inner attr without rebind should succeed");
+    assert_eq!(
+        inner_attr_no_rebind
+            .matches("async move { #! [allow (unused)] 1 }")
+            .count(),
+        2
+    );
+
+    let inner_attr_rebind = expand_str(
+        "",
+        "async fn with_attr(mut x: i32) -> i32 { #![allow(unused)] x += 1; x }",
+    )
+    .expect("inner attr with rebind should succeed");
+    assert_eq!(
+        inner_attr_rebind
+            .matches("async move { let mut x = x ; { #! [allow (unused)] x += 1 ; x } }")
+            .count(),
+        2
+    );
+
+    let item_rebind = expand_str(
+        "",
+        "async fn with_item(mut x: i32) -> i32 { fn x() -> i32 { 1 } x() }",
+    )
+    .expect("item with rebind should succeed");
+    assert_eq!(
+        item_rebind
+            .matches("async move { let mut x = x ; { fn x () -> i32 { 1 } x () } }")
+            .count(),
+        2
+    );
+
+    let const_expr = expand_str("", "async fn with_const(mut x: i32) -> i32 { const { 1 } + x }")
+        .expect("const expr with rebind should succeed");
+    assert_eq!(
+        const_expr
+            .matches("async move { let mut x = x ; const { 1 } + x }")
+            .count(),
+        2
+    );
+
+    let weak_kw = expand_str("", "async fn with_union(mut union: i32) -> u32 { union as u32 }")
+        .expect("weak keyword with rebind should succeed");
+    assert_eq!(
+        weak_kw
+            .matches("async move { let mut union = union ; union as u32 }")
+            .count(),
+        2
+    );
+
+    let body_span = SpanId(99);
+    let item = vec![
+        Tok::Ident("async".into(), SpanId(1)),
+        Tok::Ident("fn".into(), SpanId(2)),
+        Tok::Ident("run".into(), SpanId(3)),
+        Tok::Group(Delim::Paren, Vec::new(), SpanId(4)),
+        Tok::Group(Delim::Brace, lex_str("build_module()").unwrap(), body_span),
+    ];
+    let expanded = expand_split(&[], &item).expect("span expansion should succeed");
+    fn count_flat_async_bodies(toks: &[Tok], target: SpanId) -> usize {
+        let mut count = 0;
+        for (idx, tok) in toks.iter().enumerate() {
+            if tok.is_ident("async")
+                && toks.get(idx + 1).is_some_and(|t| t.is_ident("move"))
+                && let Some(Tok::Group(Delim::Brace, inner, sid)) = toks.get(idx + 2)
+                && *sid == target
+                && !matches!(inner.as_slice(), [Tok::Group(Delim::Brace, _, _)])
+            {
+                count += 1;
+            }
+            if let Tok::Group(_, inner, _) = tok {
+                count += count_flat_async_bodies(inner, target);
+            }
+        }
+        count
+    }
+    assert_eq!(count_flat_async_bodies(&expanded, body_span), 2);
+}
+
+#[test]
+fn cached_template_reuses_lexed_tokens_and_is_send_sync() {
+    fn assert_send_sync<T: Send + Sync + 'static>() {}
+    assert_send_sync::<CachedTemplate>();
+    assert_send_sync::<std::sync::OnceLock<Vec<Tok>>>();
+
+    static TMPL: CachedTemplate = CachedTemplate::new("let $name = $val;");
+    let first = TMPL.tokens();
+    let second = TMPL.tokens();
+    assert!(core::ptr::eq(first.as_ptr(), second.as_ptr()));
+    assert_eq!(first.len(), second.len());
+
+    let a = TMPL.expand(&[
+        ("name", &[Tok::Ident("x".into(), SpanId::default())]),
+        ("val", &[Tok::Lit("1".into(), SpanId::default())]),
+    ]);
+    let b = TMPL.expand(&[
+        ("name", &[Tok::Ident("y".into(), SpanId::default())]),
+        ("val", &[Tok::Lit("2".into(), SpanId::default())]),
+    ]);
+    assert_eq!(format_toks(&a), "let x = 1 ;");
+    assert_eq!(format_toks(&b), "let y = 2 ;");
+}
+
+#[test]
+fn preserves_inner_block_for_qualified_fn_and_macros_after_rebinds() {
+    let cases = [
+        (
+            "async fn f(mut x: i32) -> i32 { async unsafe fn x() -> i32 { 1 } unsafe { x().await } }",
+            "async move { let mut x = x ; { async unsafe fn x () -> i32 { 1 } unsafe { x () . await } } }",
+        ),
+        (
+            r#"async fn f(mut x: i32) -> i32 { async extern "Rust" fn x() -> i32 { 1 } x().await }"#,
+            r#"async move { let mut x = x ; { async extern "Rust" fn x () -> i32 { 1 } x () . await } }"#,
+        ),
+        (
+            r#"async fn f(mut x: i32) -> i32 { async unsafe extern "C" fn x() -> i32 { 1 } unsafe { x().await } }"#,
+            r#"async move { let mut x = x ; { async unsafe extern "C" fn x () -> i32 { 1 } unsafe { x () . await } } }"#,
+        ),
+        (
+            r#"async fn f(mut x: i32) -> i32 { const extern "C" fn x() -> i32 { 1 } x() }"#,
+            r#"async move { let mut x = x ; { const extern "C" fn x () -> i32 { 1 } x () } }"#,
+        ),
+        (
+            "async fn f(mut x: i32) -> i32 { define_x!(); x }",
+            "async move { let mut x = x ; { define_x ! () ; x } }",
+        ),
+        (
+            "async fn f(mut x: i32) -> i32 { ::pkg::define_x! {} x }",
+            "async move { let mut x = x ; { :: pkg :: define_x ! {} x } }",
+        ),
+        (
+            r#"async fn f((x, _): (i32, i32)) -> String { format!("{x}") }"#,
+            r#"async move { let (x , _) = __rune_split_arg_0 ; { format ! ("{x}") } }"#,
+        ),
+        (
+            "async fn f(mut x: i32) -> bool { x != 0 }",
+            "async move { let mut x = x ; x != 0 }",
+        ),
+    ];
+    for (item, expected) in cases {
+        let out = expand_str("", item).expect("expansion should succeed");
+        assert_eq!(out.matches(expected).count(), 2, "for item: {item}\n{out}");
+    }
+
+    let macro_no_rebind = expand_str("", r#"async fn f(id: u32) -> String { format!("{id}") }"#)
+        .expect("tail macro without rebind should succeed");
+    assert_eq!(
+        macro_no_rebind
+            .matches(r#"async move { format ! ("{id}") }"#)
+            .count(),
+        2
+    );
+    assert!(!macro_no_rebind.contains("async move { {"));
 }
