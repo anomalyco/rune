@@ -207,9 +207,10 @@ pub(crate) fn collect_text_runs(
                 }
             }
             Frame::Child(nid, mut style) => {
-                match &doc.node(nid).kind {
+                match doc.node(nid).kind {
                     NodeKind::Text(raw) => {
-                        let text = stream_svg_ws(raw, style.xml_space_preserve, &mut ws_state);
+                        let text =
+                            stream_svg_ws(doc.str(raw), style.xml_space_preserve, &mut ws_state);
                         if !text.is_empty() {
                             runs.push(TextSpanRun {
                                 text,
@@ -222,7 +223,7 @@ pub(crate) fn collect_text_runs(
                         }
                     }
                     NodeKind::Element { ns: NsKind::Svg, tag, .. } => {
-                        let t = tag.as_ref();
+                        let t = doc.str(tag);
                         if !matches!(t, "tspan" | "tref" | "a" | "textPath") {
                             continue;
                         }

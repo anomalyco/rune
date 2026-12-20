@@ -1,5 +1,7 @@
 //! Zero-recursion pull-style XML tokenizer for SVG documents with bounded entity expansion.
 
+use std::borrow::Cow;
+
 use crate::limits::SvgError;
 
 use super::entity::{
@@ -7,27 +9,28 @@ use super::entity::{
     is_name_byte, parse_markup_entity_ref, scan_doctype, skip_ws,
 };
 
-/// A raw XML attribute parsed from an opening tag.
+/// A raw XML attribute parsed from an opening tag, borrowing from the input when unescaped.
 #[derive(Clone, Debug)]
-pub(crate) struct RawAttr {
-    pub(crate) prefix: Box<str>,
-    pub(crate) local: Box<str>,
-    pub(crate) value: Box<str>,
+pub(crate) struct RawAttr<'a> {
+    pub(crate) prefix: &'a str,
+    pub(crate) local: &'a str,
+    pub(crate) value: Cow<'a, str>,
 }
 
 /// Tokens yielded iteratively by [`XmlScanner`].
-pub(crate) enum XmlToken {
+pub(crate) enum XmlToken<'a> {
+    /// Opening (or self-closing) tag; raw attributes are written into the scratch buffer passed
+    /// to [`XmlScanner::next_token`].
     OpenTag {
-        prefix: Box<str>,
-        local: Box<str>,
-        attrs: Vec<RawAttr>,
+        prefix: &'a str,
+        local: &'a str,
         self_closing: bool,
     },
     CloseTag {
-        prefix: Box<str>,
-        local: Box<str>,
+        prefix: &'a str,
+        local: &'a str,
     },
-    Text(String),
+    Text(Cow<'a, str>),
 }
 
 /// Iterative pull tokenizer with explicit entity expansion frame stack (zero call-stack recursion).
@@ -40,10 +43,10 @@ pub(crate) struct XmlScanner<'a> {
 }
 
 impl<'a> XmlScanner<'a> {
+    /// Creates a scanner over `input` (callers strip any single leading UTF-8 BOM first).
     pub(crate) fn new(input: &'a str, max_bytes: usize) -> Self {
-        let stripped = input.strip_prefix('\u{FEFF}').unwrap_or(input);
         Self {
-            frames: vec![(stripped.as_bytes(), 0)],
+            frames: vec![(input.as_bytes(), 0)],
             entities: EntityTable::default(),
             max_bytes,
             expanded_bytes: 0,
@@ -52,7 +55,13 @@ impl<'a> XmlScanner<'a> {
     }
 
     /// Returns the next XML token, or `Ok(None)` at EOF.
-    pub(crate) fn next_token(&mut self) -> Result<Option<XmlToken>, SvgError> {
+    ///
+    /// For [`XmlToken::OpenTag`], clears and populates `raw_attrs` in place so callers reuse one
+    /// scratch buffer across tags.
+    pub(crate) fn next_token(
+        &mut self,
+        raw_attrs: &mut Vec<RawAttr<'a>>,
+    ) -> Result<Option<XmlToken<'a>>, SvgError> {
         loop {
             let Some((src, mut pos)) = self.frames.pop() else {
                 return Ok(None);
@@ -80,7 +89,7 @@ impl<'a> XmlScanner<'a> {
                     let text = std::str::from_utf8(&src[start..start + end])
                         .map_err(|_| SvgError::new("SVG is not UTF-8"))?;
                     self.frames.push((src, start + end + 3));
-                    return Ok(Some(XmlToken::Text(text.to_string())));
+                    return Ok(Some(XmlToken::Text(Cow::Borrowed(text))));
                 }
                 if src[pos..].starts_with(b"<?") {
                     let Some(end) = find_bytes(&src[pos + 2..], b"?>") else {
@@ -106,18 +115,18 @@ impl<'a> XmlScanner<'a> {
                     self.frames.push((src, next));
                     return Ok(Some(XmlToken::CloseTag { prefix, local }));
                 }
-                let (prefix, local, attrs, self_closing, next) = parse_open_tag(
+                let (prefix, local, self_closing, next) = parse_open_tag(
                     src,
                     pos + 1,
                     &self.entities,
                     self.max_bytes,
                     &mut self.expanded_bytes,
+                    raw_attrs,
                 )?;
                 self.frames.push((src, next));
                 return Ok(Some(XmlToken::OpenTag {
                     prefix,
                     local,
-                    attrs,
                     self_closing,
                 }));
             }
@@ -148,7 +157,7 @@ impl<'a> XmlScanner<'a> {
                         if pos > start {
                             let chunk = std::str::from_utf8(&src[start..pos])
                                 .map_err(|_| SvgError::new("SVG is not UTF-8"))?;
-                            let decoded = decode_xml_text(
+                            let decoded = decode_text_cow(
                                 chunk,
                                 &self.entities,
                                 self.max_bytes,
@@ -169,7 +178,7 @@ impl<'a> XmlScanner<'a> {
             let raw = std::str::from_utf8(&src[start..pos])
                 .map_err(|_| SvgError::new("SVG is not UTF-8"))?;
             self.frames.push((src, pos));
-            let decoded = decode_xml_text(
+            let decoded = decode_text_cow(
                 raw,
                 &self.entities,
                 self.max_bytes,
@@ -180,14 +189,23 @@ impl<'a> XmlScanner<'a> {
     }
 }
 
-fn split_qname(qname: &str) -> (Box<str>, Box<str>) {
-    match qname.split_once(':') {
-        Some((p, l)) => (p.into(), l.into()),
-        None => ("".into(), qname.into()),
+fn decode_text_cow<'a>(
+    raw: &'a str,
+    entities: &EntityTable<'_>,
+    max_bytes: usize,
+    expanded_bytes: &mut usize,
+) -> Result<Cow<'a, str>, SvgError> {
+    if !raw.as_bytes().contains(&b'&') {
+        return Ok(Cow::Borrowed(raw));
     }
+    decode_xml_text(raw, entities, max_bytes, expanded_bytes).map(Cow::Owned)
 }
 
-fn parse_close_tag(src: &[u8], mut pos: usize) -> Result<(Box<str>, Box<str>, usize), SvgError> {
+fn split_qname(qname: &str) -> (&str, &str) {
+    qname.split_once(':').unwrap_or(("", qname))
+}
+
+fn parse_close_tag(src: &[u8], mut pos: usize) -> Result<(&str, &str, usize), SvgError> {
     pos = skip_ws(src, pos);
     let name_start = pos;
     while pos < src.len() && is_name_byte(src[pos]) {
@@ -206,13 +224,15 @@ fn parse_close_tag(src: &[u8], mut pos: usize) -> Result<(Box<str>, Box<str>, us
     Ok((prefix, local, pos + 1))
 }
 
-fn parse_open_tag(
-    src: &[u8],
+fn parse_open_tag<'a>(
+    src: &'a [u8],
     mut pos: usize,
     entities: &EntityTable<'_>,
     max_bytes: usize,
     expanded_bytes: &mut usize,
-) -> Result<(Box<str>, Box<str>, Vec<RawAttr>, bool, usize), SvgError> {
+    attrs: &mut Vec<RawAttr<'a>>,
+) -> Result<(&'a str, &'a str, bool, usize), SvgError> {
+    attrs.clear();
     let name_start = pos;
     while pos < src.len() && is_name_byte(src[pos]) {
         pos += 1;
@@ -223,7 +243,6 @@ fn parse_open_tag(
     let qname =
         std::str::from_utf8(&src[name_start..pos]).map_err(|_| SvgError::new("SVG is not UTF-8"))?;
     let (prefix, local) = split_qname(qname);
-    let mut attrs = Vec::new();
 
     loop {
         pos = skip_ws(src, pos);
@@ -231,10 +250,10 @@ fn parse_open_tag(
             return Err(SvgError::new("SVG: unterminated opening tag"));
         }
         if src[pos] == b'>' {
-            return Ok((prefix, local, attrs, false, pos + 1));
+            return Ok((prefix, local, false, pos + 1));
         }
         if src[pos..].starts_with(b"/>") {
-            return Ok((prefix, local, attrs, true, pos + 2));
+            return Ok((prefix, local, true, pos + 2));
         }
         let attr_start = pos;
         while pos < src.len() && is_name_byte(src[pos]) {
@@ -264,12 +283,12 @@ fn parse_open_tag(
         let raw_val = std::str::from_utf8(&src[val_start..pos])
             .map_err(|_| SvgError::new("SVG is not UTF-8"))?;
         pos += 1;
-        let decoded = decode_xml_text(raw_val, entities, max_bytes, expanded_bytes)?;
+        let decoded = decode_text_cow(raw_val, entities, max_bytes, expanded_bytes)?;
         let (ap, al) = split_qname(attr_qname);
         attrs.push(RawAttr {
             prefix: ap,
             local: al,
-            value: decoded.into_boxed_str(),
+            value: decoded,
         });
     }
 }
